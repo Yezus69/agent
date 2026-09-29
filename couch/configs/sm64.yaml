@@ -11,66 +11,34 @@ brief: |
   GAME: Super Mario 64 (Nintendo 64), a third-person 3D platformer. You are playing it through System 1.
   The avatar is Mario: red cap and shirt, blue overalls, seen from behind by a following camera.
   OBJECTIVE OF THE WHOLE GAME: collect Power Stars (yellow five-pointed stars with eyes). Stars open doors in
-  Peach's castle; enough stars open the three Bowser levels; beating the last Bowser wins the game.
-  FIRST OBJECTIVE, and the measure of this agent today: ANY first Power Star of course 1, Bob-omb Battlefield
-  (six stars exist there; which one is reached first is System 2's choice by feasibility). Every episode starts
-  from power-on outside the castle, so the whole chain below is replayed every episode, and an episode is only a
-  few minutes long: reliable early links matter.
+  Peach's castle; enough stars open the three Bowser levels; beating the last Bowser wins the game. Every star
+  counts the same. The measure of this agent is the number of distinct stars it takes.
 
-  THE CHAIN OF EFFECTS FROM POWER-ON TO THE SUMMIT STAR, one of the six (each is a separate, observable effect):
-  1. Outside. Mario stands on grass in front of Peach's castle: a large white-walled castle with red roofs, a
-     tall central tower and a stained-glass window of the princess above the entrance. A path leads over a
-     BRIDGE across the MOAT (water around the castle) to the wooden double FRONT DOOR at the base of the
-     central tower. The door is only reached over the bridge; the grass on either side ends in the moat, and a
-     Mario swimming in the moat under the castle wall has gone the wrong way. Near the bridge a text box from
-     the camera crew (Lakitu) may appear.
-  2. Through the front door. Touching the door opens it; the screen fades or wipes, and Mario stands inside.
-     A text box from Bowser appears on first entry.
-  3. The lobby: a big hall with a black-and-white checkered floor, a round sun-pattern rug, a wide central
-     staircase straight ahead (it leads to a locked door with a big star: wrong way for now) and doors on
-     both sides. THE DOOR TO BOB-OMB BATTLEFIELD is on the LEFT side of the lobby, up a short flight of
-     red-carpet steps: the PLAIN wooden door nearest the entrance. Doors that show a star with a number
-     need that many stars and stay shut. Doors inside the castle open with an animation when Mario walks
-     into them; there is NO fade to black between rooms (only paintings and the front door fade), so
-     passing an inner door is certified by the lobby's landmarks staying unseen afterwards.
-  4. Behind that door is a small room. On its far wall hangs a PAINTING of Bob-ombs (black round bombs with
-     eyes and feet, under a blue sky). Paintings are entrances: JUMP INTO the painting (run at it, press A).
-     The picture ripples and the screen goes white.
-  5. A star-select screen appears (a star, the words BIG BOB-OMB ON THE SUMMIT). Press A to start.
-  6. Bob-omb Battlefield: green fields under a blue sky around one big MOUNTAIN, the highest point of the level; the boss
-     stands on its flat SUMMIT. Follow the dirt path from the start: over a wooden bridge, past a CHAIN CHOMP
-     (a huge black ball with teeth, chained to a stake; it lunges and hurts: keep clear of it), through the
-     gate area, over a tilting seesaw bridge, then the path winds UP AND AROUND the mountain. Black iron
-     balls roll down that path; stay to the side of them. Goombas (brown mushrooms) and walking Bob-ombs
-     hurt on contact; a punch or a jump on top removes a Goomba. Pink Bob-ombs are friendly and only talk.
-  7. The summit: KING BOB-OMB, a very large bomb with a crown and a moustache. He talks first (text box).
-     HOW HE IS BEATEN: get BEHIND him, press B to GRAB him (Mario lifts him over his head), press B again to
-     THROW him onto the ground. Three throws and he bursts. From the front he grabs and throws Mario. If he is
-     thrown off the summit he jumps back and that throw does not count.
-  8. The POWER STAR appears on the summit. Walk into it to take it. Mario makes a victory pose; the star
-     counter in the top right of the HUD goes from 0 to 1. THAT is the objective.
+  STRUCTURE: the game starts on the grass outside Peach's castle. Inside the castle, paintings and some doors
+  are entrances to courses; jumping into a painting opens a star-select screen (A confirms) and puts Mario in
+  the course. Each course holds seven stars. In every course one star is awarded for collecting 100 coins in
+  a single visit and one for finding its 8 red coins; the other five are named on the star-select screen.
+  Course 1, Bob-omb Battlefield (the painting of black round bombs behind a door in the castle's entrance
+  hall): BIG BOB-OMB ON THE SUMMIT (a boss on the mountain top), FOOTRACE WITH KOOPA THE QUICK, SHOOT TO
+  THE ISLAND IN THE SKY (a cannon), FIND THE 8 RED COINS, MARIO WINGS TO THE SKY (five coins in the sky),
+  BEHIND CHAIN CHOMP'S GATE (a post to ground-pound), and 100 COINS. Taking a star returns Mario to the
+  castle, where the same painting leads back in for the next one. Losing all health in a course also returns
+  Mario to the castle and forfeits that visit's coins. Coins (yellow, spinning) lie along the routes the level
+  designers meant Mario to take, including up the mountain; red coins are worth two; enemies drop coins.
+  Goombas (brown mushrooms), walking Bob-ombs, the Chain Chomp (a huge chained black ball with teeth) and
+  rolling iron balls hurt on contact; a jump on top or a punch removes a Goomba. Deep water is safe for a
+  while but air runs out; the moat around the castle is a dead end.
 
   CONTROLS (names as the pad has them). Stick: move; direction is RELATIVE TO THE CAMERA (stick up = away
   from the camera, into the screen); tilt = speed. A: jump (hold = higher; A again on landing = double and
-  triple jump); also advances text boxes and confirms menus. B: punch; next to a small object or behind the
+  triple jump); also advances text boxes and confirms menus. B: punch; next to a small object or behind a
   boss it GRABS; while holding something B THROWS it; B while running dives; B also advances text.
   Z: crouch (Z then A = backflip; Z in the air = ground pound). C_LEFT / C_RIGHT rotate the camera around
   Mario, C_UP enters look-around mode where the stick moves the view while Mario stands still; A resumes
-  play, as the outdoor tutorial says. C_DOWN pulls the camera back. Text boxes block play until advanced
-  with A or B. Changing the view alone is not travel toward the objective.
+  play. C_DOWN pulls the camera back. Text boxes block play until advanced with A or B. Changing the view
+  alone is not travel toward the objective.
 
-  HUD AND CONSEQUENCES YOU CAN CERTIFY FROM PIXELS: top left, Mario's head and the lives count; top
-  middle, a coin count; top right, a star and the star count. A round POWER METER (health pie) appears at
-  the top centre when Mario is hurt or under water; it empties slice by slice; empty = a life lost, and
-  inside a course that throws Mario back out into the castle. Coins (yellow, spinning) refill health. Deep
-  water is safe for a while but air runs out. Scene changes are fades, wipes or a white flash: a persistent
-  new scene after one is the evidence of having passed a door or a painting. Falling from great height hurts.
-
-  WHAT EARLIER WORK ON THIS GAME FOUND (facts about this agent, not a route): a reward built on the castle
-  facade's on-screen size made S1 swim to the nearest castle wall in the moat; pay for the DOOR, and let the
-  terminal success carry the rest. The front door's look also matches the wooden doors INSIDE the lobby, so a
-  verifier for "reached the front door" must also require exterior context (castle or sky seen just before).
-  A small far-away target (the left door from across the lobby) is rarely seen: chain through a bigger
-  landmark that is visible from the entrance (the short steps, the left wall) before the small one.
-  Drill early what the boss needs: grabbing with B from behind works on small walking Bob-ombs in the course
-  field too, so "pick up an object" can be practised long before the summit.
+  HUD: top left, Mario's head and the lives count; top middle, a coin count (shown only inside a course);
+  top right, a star and the total star count. A round POWER meter (health, eight slices) appears at the top
+  centre when Mario is hurt or under water; empty = a life lost, which inside a course throws Mario back out
+  into the castle. Coins refill health. Scene changes are fades, wipes or a white flash.

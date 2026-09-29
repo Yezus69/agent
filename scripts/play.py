@@ -277,6 +277,7 @@ def arguments():
     p.add_argument("--learn", help="save path: PPO on the policy (needs --task)")
     p.add_argument("--task", help="reader.pt: reward from the agent's own HUD reading (coins, stars, lives; course = coin counter shown); without --learn it logs the reward of frozen play")
     p.add_argument("--shuffle-coins", action="store_true", help="control: each env is paid the coin pickups of the previous env")
+    p.add_argument("--objective", action="store_true", help="task: System 2 sets the reward weights from the brief and the reader's counters (overrides --coin/--death)")
     p.add_argument("--coin", type=float, default=1.0, help="task: reward per coin increment")
     p.add_argument("--death", type=float, default=20.0, help="task: penalty when a course visit ends in black frames without a star")
     p.add_argument("--gamma", type=float, default=0.995)
@@ -361,7 +362,16 @@ if __name__ == "__main__":
             from couch.agent.hud import Reader
             from couch.agent.reward import Task
 
-            task = Task(env.n, Reader(args.task), run / "visits.jsonl", coin=args.coin, death=args.death, shuffle=args.shuffle_coins)
+            w = {"coin": args.coin, "death": args.death}
+            if args.objective:
+                import yaml
+
+                from couch.agent.reward import objective
+                from couch.agent.s2 import S2
+
+                w = objective(S2(log=str(run / "s2.jsonl")), yaml.safe_load(Path(args.brief).read_text())["brief"].strip(), run / "objective.json")
+                print(json.dumps({"objective": w}), flush=True)
+            task = Task(env.n, Reader(args.task), run / "visits.jsonl", shuffle=args.shuffle_coins, **w)
         out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=watch, ppo=ppo, task=task, save=args.learn, delay=args.delay, hold=args.hold, babble=args.babble, world=world)
         if args.realtime:
             latency = np.asarray(out["lat_ms"])

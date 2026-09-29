@@ -2,6 +2,24 @@ import json
 
 import numpy as np
 
+OBJECTIVE = ("{brief}\n\nYou are System 2 of this agent. System 1 reads these counters off the screen every tick: {counters}. It learns by reinforcement from the "
+             "rewards defined here and from nothing else, and it learns only from rewards it meets often (several times a minute): a reward it has never received "
+             "teaches it nothing, however large. Choose the counter whose rise is the objective, and the counters whose rise pays often on the way to it, weighted so "
+             "the objective itself pays the most. Reply only JSON: {{\"progress\": {{\"<counter>\": <reward per unit gained>}}, \"success\": \"<counter>\", "
+             "\"success_reward\": <number>, \"life_lost_cost\": <number>, \"why\": \"<at most 20 words>\"}}. Progress pays per unit gained inside one visit to a "
+             "level; a life lost ends the visit.")
+
+
+def objective(s2, brief, log, counters=("coins", "stars", "lives", "health")):
+    a = s2.ask(OBJECTIVE.format(brief=brief, counters=", ".join(counters)), key="objective", effort="medium").result(300)
+    if not isinstance(a, dict):
+        raise RuntimeError("System 2 gave no objective")
+    prog = a.get("progress") if isinstance(a.get("progress"), dict) else {}
+    w = {"coin": float(prog.get("coins", 0) or 0), "star": float(a.get("success_reward", 0) or 0) if a.get("success") == "stars" else 0.0, "death": abs(float(a.get("life_lost_cost", 0) or 0))}
+    with open(log, "w") as f:
+        f.write(json.dumps({"answer": a, "weights": w}, indent=1))
+    return w
+
 
 class Task:
     def __init__(self, n, reader, log, coin=1.0, star=50.0, death=20.0, entry=5.0, cap=8, arm=50, off=10, dark=20, agree=3, sure=10, settle=30, shuffle=False):
