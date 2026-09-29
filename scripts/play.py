@@ -135,6 +135,14 @@ class Errands:
         here = (t["level"] == self.level) & ~d
         self.inside = np.where(here, self.inside + 1, 0)
         self.rest = np.maximum(self.rest - 1, 0)
+        if self.arm == "oracle":
+            self.world.oracle[:] = -1
+            for i in np.flatnonzero(self.goal >= 0):
+                g = self.pos[self.goal[i]]
+                th = np.arctan2(g[0] - pos[i, 0], g[2] - pos[i, 2]) - float(t["cam_yaw"][i]) * 2 * np.pi / 65536
+                sx, sy = np.sin(th), -np.cos(th)
+                k = max(abs(sx), abs(sy))
+                self.world.oracle[i] = int(round(sy / k * 2) + 2) * 5 + int(round(sx / k * 2) + 2)
         for i in range(self.n):
             if self.goal[i] >= 0:
                 dist = float(np.linalg.norm(pos[i] - self.pos[self.goal[i]]))
@@ -181,6 +189,42 @@ def bank(model, prep, held, every=5, level=9, device="cuda"):
         z = torch.cat([m.encode(torch.as_tensor(np.asarray(pooled[idx[s:s + 4096]]), device=device), torch.as_tensor(np.asarray(win[idx[s:s + 4096]]), device=device),
                                 torch.as_tensor(np.asarray(misc[idx[s:s + 4096]]), device=device)) for s in range(0, len(idx), 4096)])
     return z, np.asarray(tel)[idx, 1:4].astype(np.float64)
+
+
+class Gate:
+    def __init__(self, frontier, watch, level=9):
+        self.frontier, self.watch, self.level = frontier, watch, level
+
+    def __call__(self, t, d):
+        self.watch(t, d)
+        self.frontier(d, (t["level"] == self.level) & ~d)
+
+    def stats(self):
+        return self.frontier.stats()
+
+
+def seed_cells(model, prep, r, every=50, device="cuda"):
+    import torch
+
+    from couch.agent.world import World, cover
+
+    cache = Path(model).with_suffix(f".cells_r{r:g}.pt")
+    if cache.exists():
+        c = torch.load(cache, map_location=device)
+        return c["C"], c["n"]
+
+    m = World.load(model, device)
+    d = Path(prep)
+    ok = np.asarray(np.load(d / "ok.npy", mmap_mode="r"))
+    idx = np.flatnonzero(ok)[::every]
+    pooled, win, misc = (np.load(d / f"{k}.npy", mmap_mode="r") for k in ("pooled", "win", "misc"))
+    with torch.no_grad():
+        Z = torch.cat([m.encode(torch.as_tensor(np.asarray(pooled[idx[s:s + 4096]]), device=device), torch.as_tensor(np.asarray(win[idx[s:s + 4096]]), device=device),
+                                torch.as_tensor(np.asarray(misc[idx[s:s + 4096]]), device=device)) for s in range(0, len(idx), 4096)])
+        Z = Z[torch.randperm(len(Z), generator=torch.Generator().manual_seed(0)).to(device)]
+        C, n = cover(m, Z, r, bs=128)
+    torch.save({"C": C, "n": n * every}, cache)
+    return C, n * every
 
 
 def pool(prep, n=1024, seed=0):
@@ -255,9 +299,13 @@ def arguments():
     p.add_argument("--world", help="world model .pt (scripts/world.py): errands to remembered views of held-out episodes, chosen and scored by evaluation-only telemetry")
     p.add_argument("--world-prep", default="runs/w1/prep")
     p.add_argument("--world-held", default="r3_,b9_")
-    p.add_argument("--arm", default="world", choices=("world", "shuf", "habit"))
+    p.add_argument("--arm", default="world", choices=("world", "shuf", "habit", "oracle", "frontier", "uniform"))
+    p.add_argument("--cell", type=float, default=3.0, help="frontier: place-cell radius in the world model's quasimetric")
     p.add_argument("--errand", default="800,4000,300,300", help="lo,hi distance (units), ticks, success radius")
     p.add_argument("--commit", type=int, default=4)
+    p.add_argument("--via", action="store_true", help="aim at remembered waypoint cells that minimise d(now, w) + d(w, goal) when the goal is beyond one hop")
+    p.add_argument("--hop", default="2,10", help="via: waypoint distance band in the quasimetric")
+    p.add_argument("--critic", help="progress critic .pt (scripts/world.py critic): choose chunks by predicted progress toward the goal instead of the dynamics step")
     p.add_argument("--hold", type=float, default=0.0, help="lock-step only: repeat the previous pad with this probability per env and tick (real-time late decisions proxy)")
     return p
 
@@ -288,9 +336,17 @@ if __name__ == "__main__":
     if args.world:
         from couch.agent.world import Return
 
-        world = Return(env.n, args.world, "runs/s2/spot/mario_v2.pt", pool(args.world_prep, seed=args.seed), commit=args.commit)
+        world = Return(env.n, args.world, "runs/s2/spot/mario_v2.pt", pool(args.world_prep, seed=args.seed), commit=args.commit, critic=args.critic,
+                       cells=seed_cells(args.world, args.world_prep, args.cell)[0] if args.via else None, hop=tuple(float(x) for x in args.hop.split(",")))
         lo, hi, ticks, radius = (float(x) for x in args.errand.split(","))
-        watch = Errands(run, env.n, world, bank(args.world, args.world_prep, args.world_held.split(",")), args.arm, lo, hi, int(ticks), radius, seed=args.seed, watch=miles)
+        if args.arm in ("frontier", "uniform"):
+            from couch.agent.world import Frontier
+
+            cells, visits = seed_cells(args.world, args.world_prep, args.cell)
+            (run / "seed_cells.json").write_text(json.dumps({"cells": int(len(cells)), "r": args.cell}))
+            watch = Gate(Frontier(env.n, world, cells, visits, r=args.cell, alpha=0.0 if args.arm == "uniform" else 1.0, seed=args.seed, log=run / "frontier.jsonl"), miles)
+        else:
+            watch = Errands(run, env.n, world, bank(args.world, args.world_prep, args.world_held.split(",")), args.arm, lo, hi, int(ticks), radius, seed=args.seed, watch=miles)
     try:
         net = Policy.load(args.policy, "cuda")
         if args.drill and not net.cfg["gmap"]:

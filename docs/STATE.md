@@ -1,9 +1,54 @@
-# State (2026-09-29 09:00 CDT)
+# State (2026-09-29 12:00 CDT)
 
 Goal and rules: AGENTS.md. History (every session note, pre-registration, result) is in git; tags `pre-trim-2026-09-28`,
 `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`. Stars taken by the general architecture so far: 0.
 
-## Start here: facts measured 2026-09-28 night before building (existing data; verified by a 4-critic adversarial panel)
+## Start here (2026-09-29): a learned return skill from own experience (world model + quasimetric)
+Diagnosis: every star path needs RETURN, getting back to where the agent has been (practice at the post, climb a little further each
+try), under natural resets only. Nothing in the tree could (route replay, maps, view graphs failed; the M actor reaches 2 s screen points).
+The agent's memory tops out at y 2,140 (90% of 634k course frames at or below the plateau, 768; summit 4,242).
+
+Mechanism (couch/agent/world.py, scripts/world.py; runs/w1, runs/w2):
+- World: per-tick encoder of the agent's own senses (DINOv3 tokens pooled 8x10, the token window at the feet, feet, last 4 pads) -> 512-d
+  place latent with an interval quasimetric (IQE 32x16), trained QRL-style on runs/w1/prep (1.75M ticks = 49 game-hours of the caches):
+  spread random pairs (softplus cap 300), keep consecutive ticks within 1 (Huber violations, multiplicative dual; an additive dual ratchets
+  lambda to 25k and squashes all distances), plus latent dynamics over 12-tick own chunks. 30k steps = 11 min on one 4090.
+- The dynamics must see the encoder's hidden view features: the place latent is orientation-blind (dynamics MSE equals copy without them,
+  5x better with them). Critic (world.Critic): predicts progress d(z_t, g) - d(z_t+12, g) of a chunk toward any goal, densely supervised.
+- Return (world.Return, scripts/play.py --world): every 4 ticks score 1,024 remembered own chunks (C buttons excluded) by the dynamics +
+  distance (or --critic) and play the best; --via aims at a remembered waypoint cell minimising d(now, w) + d(w, goal) when the goal is
+  beyond one hop. Loop: perception 21-33 ms, planner 4-20 ms for 12 envs (lock-step).
+
+Measured (telemetry only chooses and scores; held-out episodes r3_, b9_):
+- Offline: cross-episode place AUC (<300 vs >1,500 units apart) 0.95 (w1) / 0.89 (w2) with no positions in training; d monotone in true
+  distance (1.0 ~ 100 units, 2.9 ~ 450, 7.4 ~ 1,300; beyond ~2,000 units it jumps to ~270 = another region). Steering of the chosen chunk
+  within 45 deg of the goal direction on random remembered goals 800-4,000 units away: critic 46.4%, dynamics 37.9%, random 24%.
+- Online errands (12 envs x 20 min per arm, r5a habits from power-on, a held-out remembered view 800-4,000 units away, 30 s, hit within
+  300 units; scripts/world.py compare/look):
+
+  | arm | seed 31101 | seed 31102 |
+  |---|---|---|
+  | WORLD (goal view) | 33.2% (365); 800-1,600 units 62.9% | 24.6% (321); 33.3% |
+  | SHUF (another goal's view, scored on the assigned goal) | 11.9% (303) | 14.3% (287) |
+  | HABIT (r5a alone, scored on the same goals) | 18.5% (330) | 20.8% (308) |
+  | CRITIC (progress critic chooses) | 29.8% (315) | |
+
+  CIs: WORLD-SHUF [+0.144, +0.279] and [+0.035, +0.171] (goal-directed on both seeds); WORLD-HABIT [+0.067, +0.222] and [-0.039, +0.111]
+  (beats the habits' own wandering on one seed only); WORLD-CRITIC [-0.054, +0.118]. Path plots (runs/w2/*/look_errands.png): hits are
+  direct paths; failures wander, stick to walls, or head off; SHUF hits are routes that happened to pass. HABIT is a strong baseline because
+  goals come from past habit play along its routes.
+- Dead this session: AWR policy extraction from own data (goal ignored even with view features: steering with the real and a decoy goal
+  equal); frontier v0 (return to rarely visited cells + random own chunks: 8.6 new places per 10k course ticks vs 7.3 for habits, while the
+  errand arms explored 19-22: goal-directed travel to spread-out places is the better explorer).
+
+## Next (in order)
+1. Return reliability: the compass-oracle ceiling (diagnostic, telemetry steering) and --via waypoints are running (runs/w2/or_world,
+   via_world). If the oracle is far above 33%, steering is the lever; if not, terrain (walls, cliffs, the elevator) is.
+2. Frontier loop v1 on the return skill: goal-directed travel to rarely visited cells (two-way distance cells, --via), then System 2
+   (Luna) picks among thumbnails of remembered places by the brief (it recognises, it cannot navigate). Score new places and height.
+3. Close the loop: record features during play, refit World + critic between rounds (11 + 3 min), measure return and coverage per round.
+
+## Facts measured 2026-09-28 night on the M engine (verified by a 4-critic adversarial panel)
 1. M's five event heads agree everywhere: spread of arrive p median 0.0004, p90 0.04, on random mashed pads 0.0002; corr(spread, mean)
    0.7-0.9; pairwise logit corr 0.985. Head disagreement is not epistemic uncertainty. Thompson/UCB/Plan2Explore over these heads is dead.
 2. Imagination inside M cannot create the first raised landing: best of 806 programs gives arrive p median 0.74 on level goals (real 19.5%)
@@ -17,7 +62,7 @@ Goal and rules: AGENTS.md. History (every session note, pre-registration, result
    any act, 7-13% ever within 20 px). E2 already had a no-veto path (--explore-act 0.3, ~230 acts per round) and produced 0. Removing the
    veto (P1) is not the missing piece. The funnel's walls in order: approach (getting within reach), target supply, the label.
 
-## The engine as it stands: a learned actor replaced the program menu (built and measured 2026-09-28 night)
+## The earlier engine: M + a learned screen-point actor (built and measured 2026-09-28 night)
 Actor (couch/agent/actor.py, scripts/actor.py; commits f120cf3..961f070): for a remembered context and a goal (screen point + verb), score
 K real own chunks (192 go / 96 jump / 32 pound, verb = the chunk's own press pattern) under the max of two independently trained Ms
 (pessimistic; runs/e2/learn/m2 and runs/e1/m1), take the argmin trajectory distance over settled ticks 12-30 (+0.3 px/tick tie-break),
@@ -80,32 +125,8 @@ The dataset stays in CPU memory. Search is cheap (9k rows x 64 chunks x 2 models
   drops it); tick-0 sampling restores presses (jump 7.7-13.7% vs the planner's 9.5%). The imitation target (first 12 pads of the best
   chunk) encodes press timing poorly; a press-tick head or a softmin-weighted target is the next modelling step.
 
-## What this means
-The engine's first mechanism works where positives are dense: the reach skill is learned from the agent's own chunks and M's judgment,
-generalises to new seeds, and beats the hand-made menu 4-5x on go goals; in practice mode it also beats the menu on jump. It is amortised
-search over own experience, so it cannot leave the data manifold; its ceiling is the search it distils (11.6 px vs 32-42 px). The full
-practice loop (play -> extract -> refit with guard -> re-search -> distil -> play) runs end to end, but four rounds of own play did not raise
-the skill: the learning curve is flat within a measured noise floor. More of the same practice is not the next step. The three walls of
-the raised/post exam (target supply, the label, M's raised knowledge) are untouched.
-
-## Candidate next steps (one mechanism per session; funnel first; 30-min loops)
-1. Why the curve is flat, measured before any new mechanism: (a) distillation gap: train the actor on its own search targets with a
-   softmin-weighted target and more capacity, judged by the same offline protocol; if the held cost drops toward 12 px and the online go
-   rate rises, the ceiling was the distil, not the data; (b) data coverage: count how many practice-round contexts fall outside the old
-   data's coverage (nearest-neighbour distance in M's context encoding); if few, practice must be steered to new places (goals far from
-   the feet, System 2 targets), not more of the same; (c) a press-tick head so argmax plans press A.
-2. Evaluation noise: a curve point needs >= 12 envs x 30 min per mode (CI half-width ~5 points); budget rounds accordingly, or evaluate
-   every second round.
-3. Target supply for acts (general): own-sense candidates from parallax (points whose flow disagrees with the ground flow under the feet
-   while moving); count per env-minute in runs/e2/learn/cache first (>= 5 per env-minute or approach stays the wall).
-4. A success label for "on top of": the object's DINO prototype under the settled feet + parallax agreement; audit on the 43 telemetry
-   raised landings and the 8 E2 falls before any count.
-5. Verb -> press pattern from the brief by System 2 (one cached call) instead of the drill's hand-written A/Z rules; S2-judged outcome heads
-   for verbs whose success is a visible change (post sinks, box breaks).
-6. The 15 s world model (the owner's target): a recurrent latent trained to predict its own next inputs; M is a 2-4 s reach predictor with
-   no observation model and cannot be lengthened into it.
-
 ## What works (in the tree, measured)
+- World + Return (top section): quasimetric place memory from own play; return to remembered views 25-33% vs shuffled 12-14%.
 - Consequence model M, couch/agent/forward.py (trajectory head + 5 bootstrap event heads): landed-vs-missed AUC 0.868 on 559 held-out
   attempts; ranks the played chunk above 79% of foreign chunks for raised landings; trajectory error ~16 px at 1 s. Predictor only.
 - Actor (above). Planner (couch/agent/planner.py Planner): the 806-program menu, kept only as the evaluation baseline; delete when the actor
@@ -122,11 +143,13 @@ the raised/post exam (target supply, the label, M's raised knowledge) are untouc
 Dreamer/RSSM "mind" (5.23M decisions, 0 stars), view graphs, route replay, maps/SfM/relocalisers, VLM progress rankings, RND/novelty rewards,
 PPO on self-set drill rewards, hindsight goal imitation (learns "repeat the previous action"), S2-labelled landing heads, success-gated
 planning, VLM direct motor control, NitroGen, head-spread exploration over shared-trunk heads, dynamics backprop through M without an
-on-manifold constraint, counting raised landings with the screen-space hit label, removing the veto alone (P1).
+on-manifold constraint, counting raised landings with the screen-space hit label, removing the veto alone (P1), AWR goal-conditioned policy
+extraction from own undirected data (ignores the goal), frontier by local novelty + random own chunks (explores no more than habits).
 
-## Artifacts (runs/ is gitignored)
-Actor: runs/a1/actor.pt (66k slice), runs/a1/full{,_s1,_s2}/actor.pt (all data, seeds 0/1/2), runs/a1/actor2/actor.pt (+ own round), runs/a1/m3/forward.pt (M refit), runs/c1/a4/actor.pt + runs/c1/m4/forward.pt (after four rounds).
-S2 arms: runs/a1/s2/{ACTOR,SHUF,PLAN,FULL,ACTOR2,FULLP,PRACTICE2,VAR_S1,VAR_S2,INIT,FINAL,FINAL_SHUF} (PRACTICE: 5-min fragment, GPU fault). Curve: runs/c1 (r1-r5 play/eval films, m1-m4 with their .data.npz, a1-a4, learn.jsonl; the raw cache was deleted for disk). Models: runs/s1/r5a/policy.pt, runs/s3/d5/policy.pt, runs/e1/m1/forward.pt,
-runs/e2/learn/m1,m2/forward.pt, runs/s2/spot/{post_v3c,star_v1,mario_v2}.pt, runs/t1/hud/reader.pt. M data: runs/fm3/forward.data.npz,
-runs/s3/fm4/{b3/forward,forward,b5,b6,b7}.data.npz, runs/e2/learn/m1,m2/forward.data.npz (714k anchors, 3.06M queries together).
-Caches: runs/b2, runs/s3, runs/e2/learn, runs/a1 (cache dirs; b1 and c1 caches deleted, their samples live in the M data files). E1/E2 records: runs/e1, runs/e2 {PREREG,RESULT}.md.
+## Artifacts (runs/ is gitignored; 2026-09-29 cleanup deleted every film and eval-arm recording, 110 GB)
+World: runs/w1/prep (features of 1.75M own ticks + evaluation-only telemetry), runs/w2/world_dyn.pt (best: rebalanced fit + view-conditioned
+dynamics; .cells_r3.pt cache), runs/w2/critic.pt, runs/w1/world*.pt (first fit). Online arms: runs/w2/{ab_,rep_,cr_,via_,or_}* (errands.jsonl,
+eval_trace, look_errands.png). Models: runs/s1/r5a/policy.pt (habits), runs/s3/d5/policy.pt, runs/e1/m1, runs/e2/learn/m1,m2, runs/c1/m1-m4,
+runs/a1/m3 (forward.pt + .data.npz), actors runs/a1/{actor.pt,full*,actor2}, runs/c1/a1-a4, spot heads runs/s2/spot/*.pt, HUD runs/t1/hud.
+M data: runs/fm3, runs/s3/fm4/{b3/forward,forward,b5,b6,b7}.data.npz, runs/e2/learn/m1,m2 (714k anchors). Caches (DINO tokens, feet, flow,
+pads per tick): runs/s3/cache, runs/e2/learn/cache, runs/a1/cache; eval_trace telemetry kept beside each run and aligned tick for tick.

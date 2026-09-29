@@ -29,7 +29,7 @@ def features(tok, feet, pad):
 
 
 def iqe(x, y, k):
-    x, y = x.unflatten(-1, (k, -1)), y.unflatten(-1, (k, -1))
+    x, y = torch.broadcast_tensors(x.unflatten(-1, (k, -1)), y.unflatten(-1, (k, -1)))
     lo, order = x.sort(-1)
     hi = torch.maximum(x, y).gather(-1, order)
     run = hi.cummax(-1).values
@@ -76,6 +76,32 @@ class World(nn.Module):
         m = cls(**c["cfg"])
         own = m.state_dict()
         m.load_state_dict({k: v for k, v in c["net"].items() if k in own and own[k].shape == v.shape}, strict=False)
+        return m.to(device).eval()
+
+
+class Critic(nn.Module):
+    def __init__(self, z=512, h=512, g=512):
+        super().__init__()
+        self.cfg = {"z": z, "h": h, "g": g}
+        self.ctx = nn.Sequential(nn.Linear(3 * z + h, g), nn.GELU(), nn.Linear(g, g))
+        self.inp, self.gru = nn.Linear(2 + NB, 64), nn.GRU(64, g, batch_first=True)
+        self.head = nn.Sequential(nn.Linear(2 * g, g), nn.GELU(), nn.Linear(g, 1))
+
+    def forward(self, z, x, zg, chunk):
+        c = self.ctx(torch.cat([z, zg, zg - z, x], -1))
+        r = chunk.shape[0] // c.shape[0]
+        c = c.repeat_interleave(r, 0)
+        y, _ = self.gru(self.inp(chunk), c[None].contiguous())
+        return self.head(torch.cat([y[:, -1], c], -1))[:, 0]
+
+    def save(self, path, **extra):
+        torch.save({"cfg": self.cfg, "net": self.state_dict(), **extra}, path)
+
+    @classmethod
+    def load(cls, path, device="cuda"):
+        c = torch.load(path, map_location="cpu", weights_only=False)
+        m = cls(**c["cfg"])
+        m.load_state_dict(c["net"])
         return m.to(device).eval()
 
 
@@ -128,22 +154,39 @@ def observe(tok, fh, ph):
 
 
 class Return:
-    def __init__(self, n, model, feet, pool, device="cuda", commit=4, hold=8):
+    def __init__(self, n, model, feet, pool, device="cuda", commit=4, hold=8, critic=None, cells=None, hop=(2.0, 10.0)):
         from collections import deque
 
         from couch.agent.spot import Spot
 
         self.n, self.dev, self.commit, self.hold = n, device, commit, hold
         self.m, self.feet = World.load(model, device), Spot(feet, device)
+        self.critic = Critic.load(critic, device) if critic else None
+        self.cells, self.hop = cells, hop
         self.pool = torch.as_tensor(pool, device=device).long()
         self.cands = chunks(self.pool)
         self.fh, self.ph = [deque(maxlen=HIST + 1) for _ in range(n)], [deque(maxlen=HIST) for _ in range(n)]
         self.aim, self.plan = [None] * n, [None] * n
         self.pos, self.left = np.zeros(n, int), np.zeros(n, int)
         self.plans, self.q = 0, []
+        self.z, self.ready, self.wander = torch.zeros(n, self.m.cfg["k"] * self.m.cfg["m"], device=device), np.zeros(n, bool), np.zeros(n, bool)
+        self.oracle = np.full(n, -1)
+        self.rng = np.random.default_rng(17)
 
     def set(self, i, z):
         self.aim[i], self.plan[i], self.left[i] = z, None, 0
+
+    def via(self, z, zg):
+        if self.cells is None:
+            return zg
+        lo, hi = self.hop
+        dz = self.m.dist(z[:, None], self.cells[None])
+        dg = self.m.dist(self.cells[None], zg[:, None])
+        direct = self.m.dist(z, zg)
+        cost = torch.where((dz >= lo) & (dz <= hi) & (dg < direct[:, None] - lo), dz + dg, torch.full_like(dz, float("inf")))
+        best, k = cost.min(1)
+        use = torch.isfinite(best) & (direct > hi)
+        return torch.where(use[:, None], self.cells[k], zg)
 
     @torch.no_grad()
     def __call__(self, act, tok, patches, d, live):
@@ -156,13 +199,25 @@ class Return:
                 self.plan[i], self.left[i] = None, 0
             if live[i]:
                 self.fh[i].append(fb[i])
-        run = [i for i in range(self.n) if self.aim[i] is not None and live[i] and len(self.fh[i]) == HIST + 1 and len(self.ph[i]) == HIST and self.left[i] <= 0]
+        self.ready = np.array([bool(live[i]) and len(self.fh[i]) == HIST + 1 and len(self.ph[i]) == HIST for i in range(self.n)])
+        allr = np.flatnonzero(self.ready)
+        run = [i for i in allr if self.aim[i] is not None and self.left[i] <= 0]
+        if len(allr):
+            obs = observe(tok[allr], np.stack([np.stack(self.fh[i]) for i in allr]), np.stack([np.stack(self.ph[i]) for i in allr]))
+            za, xa = self.m.encode(*obs, hidden=True)
+            self.z[torch.as_tensor(allr, device=self.dev)] = za
+        for i in range(self.n):
+            if self.wander[i] and self.aim[i] is None and self.left[i] <= 0 and live[i]:
+                self.plan[i], self.pos[i], self.left[i] = self.pool[int(self.rng.integers(len(self.pool)))].cpu().numpy(), 0, K
         if run:
-            obs = observe(tok[run], np.stack([np.stack(self.fh[i]) for i in run]), np.stack([np.stack(self.ph[i]) for i in run]))
-            z, x = self.m.encode(*obs, hidden=True)
+            sel = torch.as_tensor([int(np.flatnonzero(allr == i)[0]) for i in run], device=self.dev)
+            z, x = za[sel], xa[sel]
             R = len(self.cands)
-            zp = self.m.step(z, self.cands.repeat(len(run), 1, 1), x)
-            q = self.m.dist(zp, torch.stack([self.aim[i] for i in run]).repeat_interleave(R, 0)).view(len(run), R)
+            zg = self.via(z, torch.stack([self.aim[i] for i in run]))
+            if self.critic is not None:
+                q = -self.critic(z, x, zg, self.cands.repeat(len(run), 1, 1)).view(len(run), R)
+            else:
+                q = self.m.dist(self.m.step(z, self.cands.repeat(len(run), 1, 1), x), zg.repeat_interleave(R, 0)).view(len(run), R)
             best = q.argmin(1)
             now = self.m.dist(z, torch.stack([self.aim[i] for i in run])).cpu().numpy()
             for k, i in enumerate(run):
@@ -172,12 +227,15 @@ class Return:
                 self.q.append((float(now[k]), float(q[k, best[k]])))
             self.plans += len(run)
         for i in range(self.n):
-            if self.aim[i] is None:
+            if self.aim[i] is None and not self.wander[i]:
                 self.plan[i], self.left[i] = None, 0
             elif self.plan[i] is not None and self.left[i] > 0:
                 out[i] = torch.as_tensor(self.plan[i][self.pos[i], :out.shape[1]], device=out.device, dtype=out.dtype)
                 self.pos[i] += 1
                 self.left[i] -= 1
+        for i in np.flatnonzero(self.oracle >= 0):
+            out[i] = 0
+            out[i, 0] = int(self.oracle[i])
         sent = out.cpu().numpy()
         for i in range(self.n):
             if live[i]:
@@ -187,3 +245,93 @@ class Return:
     def stats(self):
         q, self.q = self.q, []
         return {"world_plans": len(q), "world_d_now": round(float(np.median([x[0] for x in q])), 1) if q else None, "world_d_next": round(float(np.median([x[1] for x in q])), 1) if q else None}
+
+
+def sym(m, a, b):
+    return torch.maximum(m.dist(a[:, None], b[None]), m.dist(b[None], a[:, None]))
+
+
+def cover(m, Z, r, bs=4096, cap=50000):
+    C, n = Z[:1].clone(), [0]
+    for s in range(0, len(Z), bs):
+        z = Z[s:s + bs]
+        d = torch.cat([sym(m, z, C[c:c + 1024]) for c in range(0, len(C), 1024)], 1)
+        best, k = d.min(1)
+        new = []
+        for i in torch.nonzero(best > r).flatten().tolist():
+            if new and float(sym(m, z[i:i + 1], torch.stack(new)).min()) <= r:
+                continue
+            new.append(z[i])
+        if new and len(C) < cap:
+            C = torch.cat([C, torch.stack(new)])
+        n += [0] * (len(C) - len(n))
+        for kk in k[best <= r].tolist():
+            n[kk] += 1
+    return C, torch.as_tensor(n, dtype=torch.float32, device=Z.device)
+
+
+class Frontier:
+    def __init__(self, n, ret, cells, visits, r=3.0, hit=2.0, go=300, explore=100, near=40.0, alpha=1.0, seed=0, log=None):
+        self.n, self.ret, self.C, self.v = n, ret, cells, visits
+        self.r, self.hit, self.go, self.explore, self.near, self.alpha, self.log = r, hit, go, explore, near, alpha, log
+        self.rng = np.random.default_rng([seed, 31])
+        self.phase, self.goal, self.t = ["idle"] * n, np.full(n, -1), np.zeros(n, int)
+        self.born, self.window = 0, []
+
+    def pick(self, z):
+        d = sym(self.ret.m, z[None], self.C)[0]
+        ok = torch.nonzero((d > 2 * self.r) & (d < self.near)).flatten()
+        if not len(ok):
+            return -1
+        w = (1.0 / (self.v[ok] + 1).sqrt()) ** self.alpha
+        return int(ok[torch.multinomial(w / w.sum(), 1)])
+
+    def __call__(self, d, live):
+        z, ready = self.ret.z, self.ret.ready
+        run = [i for i in range(self.n) if ready[i] and live[i]]
+        if run:
+            zz = z[run]
+            dist = torch.cat([sym(self.ret.m, zz, self.C[c:c + 4096]) for c in range(0, len(self.C), 4096)], 1)
+            best, k = dist.min(1)
+            for j, i in enumerate(run):
+                if float(best[j]) > self.r:
+                    self.C = torch.cat([self.C, zz[j:j + 1]])
+                    self.v = torch.cat([self.v, torch.ones(1, device=self.v.device)])
+                    self.born += 1
+                else:
+                    self.v[k[j]] += 1
+        for i in range(self.n):
+            if d[i] or not live[i]:
+                if self.phase[i] == "go":
+                    self.end(i, "reset")
+                self.phase[i], self.t[i] = "idle", 0
+                self.ret.set(i, None)
+                self.ret.wander[i] = False
+                continue
+            self.t[i] += 1
+            if self.phase[i] == "go":
+                near = float(sym(self.ret.m, z[i:i + 1], self.C[self.goal[i]:self.goal[i] + 1])) if ready[i] else 1e9
+                if near < self.hit or self.t[i] >= self.go:
+                    self.end(i, "hit" if near < self.hit else "timeout")
+                    self.phase[i], self.t[i] = "explore", 0
+                    self.ret.set(i, None)
+                    self.ret.wander[i] = True
+            elif self.phase[i] == "explore" and self.t[i] >= self.explore:
+                self.phase[i], self.t[i] = "idle", 0
+                self.ret.wander[i] = False
+            elif self.phase[i] == "idle" and ready[i]:
+                g = self.pick(z[i])
+                if g >= 0:
+                    self.phase[i], self.goal[i], self.t[i] = "go", g, 0
+                    self.ret.set(i, self.C[g])
+
+    def end(self, i, how):
+        row = {"env": int(i), "cell": int(self.goal[i]), "ticks": int(self.t[i]), "end": how, "cells": int(len(self.C))}
+        self.window.append(row)
+        if self.log:
+            with open(self.log, "a") as f:
+                f.write(__import__("json").dumps(row) + "\n")
+
+    def stats(self):
+        w, self.window, b, self.born = self.window, [], self.born, 0
+        return {"frontier_goes": len(w), "frontier_hits": sum(r["end"] == "hit" for r in w), "cells": int(len(self.C)), "new_cells": b}

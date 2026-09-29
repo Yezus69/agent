@@ -296,6 +296,90 @@ def dyn(a):
     m.save(a.out, prep=a.prep, base=a.model)
 
 
+def critic(a):
+    from couch.agent.world import Critic
+
+    torch.manual_seed(a.seed)
+    rng = np.random.default_rng(a.seed)
+    D = Data(a.prep, a.held.split(","))
+    m = World.load(a.model)
+    Z, X = encode(m, D, np.arange(len(D.seg)), hidden=True)
+    Z, X = Z.half(), X.half()
+    c = Critic().cuda()
+    opt = torch.optim.AdamW(c.parameters(), a.lr, weight_decay=1e-4)
+    sch = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.steps, pct_start=0.03)
+    t0 = time.time()
+    for s in range(a.steps):
+        i = rng.choice(D.train, a.bs)
+        j = goals(D, i, rng, 0.5)
+        it, jt = torch.as_tensor(i, device="cuda"), torch.as_tensor(j, device="cuda")
+        z, x, z1, zg = Z[it].float(), X[it].float(), Z[it + K].float(), Z[jt].float()
+        with torch.no_grad():
+            d0 = m.dist(z, zg)
+            prog = (d0 - m.dist(z1, zg)) / a.scale
+            w = (d0 < a.near).float()
+        pred = c(z, x, zg, D.chunk(i))
+        loss = (F.smooth_l1_loss(pred, prog, reduction="none") * w).sum() / w.sum().clamp(min=1)
+        opt.zero_grad()
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(c.parameters(), 1.0)
+        opt.step()
+        sch.step()
+        if s % 1000 == 0 or s == a.steps - 1:
+            with torch.no_grad():
+                corr = float(torch.corrcoef(torch.stack([pred[w > 0], prog[w > 0]]))[0, 1])
+            print(json.dumps({"step": s, "sec": round(time.time() - t0), "loss": round(float(loss), 4), "corr": round(corr, 3), "used": round(float(w.mean()), 3)}), flush=True)
+    c.save(a.out, model=a.model, scale=a.scale)
+
+
+@torch.no_grad()
+def critic_eval(a):
+    from couch.agent.world import Critic
+
+    rng = np.random.default_rng(a.seed)
+    D = Data(a.prep, a.held.split(","))
+    m, c = World.load(a.model), Critic.load(a.critic)
+    tel = D.tel
+    pool = D.test[np.isfinite(tel[D.test, 1]) & (tel[D.test, 0] == a.level)]
+    cand = rng.choice(D.train, a.cands)
+    ch = D.chunk(cand)
+    res = {}
+    for name in ("hindsight", "random_course"):
+        i = rng.choice(pool, 3000)
+        if name == "hindsight":
+            j = goals(D, i, rng, 0.0, 40, 400)
+            keep = D.seg[j] == D.seg[i]
+        else:
+            j = rng.choice(pool, 3000)
+            keep = D.file[j] != D.file[i]
+        dx, dz = tel[j, 1] - tel[i, 1], tel[j, 3] - tel[i, 3]
+        gap = np.hypot(dx, dz)
+        keep &= (gap > 800) & (gap < 4000) & np.isfinite(gap)
+        i, j, dx, dz = i[keep], j[keep], dx[keep], dz[keep]
+        want = np.arctan2(dx, dz)
+        cam = tel[i, 4] * 2 * math.pi / 65536
+        (z, x), zg = encode(m, D, i, hidden=True), encode(m, D, j)
+        n = len(i)
+        qc = torch.stack([c(z, x, zg, ch[k:k + 1].expand(n, -1, -1).reshape(n, K, -1)) for k in range(len(cand))], 1)
+        qt = torch.stack([m.dist(m.step(z, ch[k:k + 1].expand(n, -1, -1).reshape(n, K, -1), x), zg) for k in range(len(cand))], 1)
+        s = ch[:, :4, :2].mean(1).cpu().numpy()
+        yaw = np.arctan2(s[:, 0], -s[:, 1]) + cam[:, None]
+        moving = np.hypot(s[:, 0], s[:, 1]) > 0.3
+        own = D.chunk(i)[:, :4, :2].mean(1).cpu().numpy()
+        row = {"n": int(n)}
+        for k, b in (("critic", qc.argmax(1)), ("world_step", qt.argmin(1))):
+            b = b.cpu().numpy()
+            e = yaw_err(yaw[np.arange(n), b], want)
+            mv = moving[b]
+            row[k] = {"moving": round(float(mv.mean()), 3), "within45": round(float((e[mv] < math.pi / 4).mean()), 3), "err_deg_med": round(float(np.degrees(np.median(e[mv]))), 1)}
+        e_own = yaw_err(np.arctan2(own[:, 0], -own[:, 1]) + cam, want)
+        row["played_within45"] = round(float((e_own < math.pi / 4).mean()), 3)
+        row["random_within45"] = round(float((yaw_err(yaw[:, moving], want[:, None]) < math.pi / 4).mean()), 3)
+        res[name] = row
+    print(json.dumps(res, indent=1))
+    Path(a.critic).with_suffix(".eval.json").write_text(json.dumps(res, indent=1))
+
+
 def goals(D, i, rng, rand=0.3, lo=12, hi=600):
     n = len(D.seg)
     j = i + np.exp(rng.uniform(np.log(lo), np.log(hi), len(i))).astype(int)
@@ -434,6 +518,32 @@ def compare(a):
     print(json.dumps(res, indent=1))
 
 
+def coverage(a):
+    tel = np.asarray(np.load(Path(a.prep) / "tel.npy", mmap_mode="r"))
+    mem = tel[np.isfinite(tel[:, 1]) & (tel[:, 0] == a.level)]
+    cell = lambda x, y, z: set(zip((x // a.grid).astype(int), (z // a.grid).astype(int), (y // a.band).astype(int)))
+    known = cell(mem[:, 1], mem[:, 2], mem[:, 3])
+    res = {"memory_cells": len(known), "memory_y_max": round(float(mem[:, 2].max()))}
+    for run in a.runs.split(","):
+        seen, ticks, ymax, above, eps = set(), 0, -1e9, {1500: 0, 2000: 0}, []
+        for f in sorted((Path(run) / "eval_trace").glob("*.npz")):
+            t = np.load(f)
+            s = t["level"] == a.level
+            if not s.any():
+                continue
+            x, y, z = t["x"][s], t["y"][s], t["z"][s]
+            seen |= cell(x, y, z)
+            ticks += int(s.sum())
+            ymax = max(ymax, float(y.max()))
+            eps.append(float(y.max()))
+            for k in above:
+                above[k] += int((y > k).sum())
+        new = seen - known
+        res[Path(run).name] = {"course_ticks": ticks, "cells": len(seen), "new_cells": len(new), "new_per_10k_ticks": round(1e4 * len(new) / max(ticks, 1), 2), "y_max": round(ymax),
+                               "episode_y_max_med": round(float(np.median(eps))) if eps else None, "ticks_above": above}
+    print(json.dumps(res, indent=1))
+
+
 def look(a):
     import matplotlib
 
@@ -523,8 +633,33 @@ if __name__ == "__main__":
     v.add_argument("--seed", type=int, default=1)
     c = sub.add_parser("compare")
     c.add_argument("--runs", required=True)
+    k = sub.add_parser("critic")
+    k.add_argument("--prep", required=True)
+    k.add_argument("--model", required=True)
+    k.add_argument("--out", required=True)
+    k.add_argument("--held", default="r3_,b9_")
+    k.add_argument("--steps", type=int, default=20000)
+    k.add_argument("--bs", type=int, default=1024)
+    k.add_argument("--lr", type=float, default=3e-4)
+    k.add_argument("--scale", type=float, default=2.0)
+    k.add_argument("--near", type=float, default=60.0)
+    k.add_argument("--seed", type=int, default=0)
+    ke = sub.add_parser("critic-eval")
+    ke.add_argument("--prep", required=True)
+    ke.add_argument("--model", required=True)
+    ke.add_argument("--critic", required=True)
+    ke.add_argument("--held", default="r3_,b9_")
+    ke.add_argument("--level", type=int, default=9)
+    ke.add_argument("--cands", type=int, default=256)
+    ke.add_argument("--seed", type=int, default=1)
+    o = sub.add_parser("coverage")
+    o.add_argument("--runs", required=True)
+    o.add_argument("--prep", default="runs/w1/prep")
+    o.add_argument("--level", type=int, default=9)
+    o.add_argument("--grid", type=float, default=500.0)
+    o.add_argument("--band", type=float, default=250.0)
     l = sub.add_parser("look")
     l.add_argument("--run", required=True)
     l.add_argument("--n", type=int, default=25)
     a = p.parse_args()
-    {"compare": compare, "look": look, "prep": prep, "fit": fit, "eval": evaluate, "guide": guide, "guide-eval": guide_eval, "dyn": dyn}[a.cmd](a)
+    {"critic": critic, "critic-eval": critic_eval, "compare": compare, "coverage": coverage, "look": look, "prep": prep, "fit": fit, "eval": evaluate, "guide": guide, "guide-eval": guide_eval, "dyn": dyn}[a.cmd](a)
