@@ -53,7 +53,7 @@ def test_task_scripted(tmp_path):
     w = scripted(T)
     q, R, E, ON = run(w, T, log=tmp_path / "visits.jsonl")
     want = np.zeros((T, 3))
-    want[12, 0], want[22, 0], want[52, 0], want[69, 0] = 6, 2, 3, 50
+    want[12, 0], want[22, 0], want[69, 0] = 6, 2, 50
     want[10, 1], want[39, 1] = 5, -20
     np.testing.assert_allclose(R, want)
     assert np.flatnonzero(E[:, 0]).tolist() == [79] and np.flatnonzero(E[:, 1]).tolist() == [39, 50] and not E[:, 2].any()
@@ -61,9 +61,9 @@ def test_task_scripted(tmp_path):
     assert ON[9:39, 1].all() and not ON[39:, 1].any() and not ON[:, 2].any()
     rows = [json.loads(x) for x in (tmp_path / "visits.jsonl").read_text().splitlines()]
     assert rows == [{"env": 1, "entry": 9, "ticks": 30, "coins": 0, "picks": 0, "valid": 1.0, "dark": True, "star": False},
-                    {"env": 0, "entry": 11, "ticks": 68, "coins": 9, "picks": 6, "valid": round(67 / 68, 3), "dark": False, "star": True}], rows
+                    {"env": 0, "entry": 11, "ticks": 68, "coins": 3, "picks": 3, "valid": round(67 / 68, 3), "dark": False, "star": True}], rows
     s = q.stats()
-    assert s["visits"] == 2 and s["picks"] == 6 and s["dark_ends"] == 1 and s["hud_deaths"] == 1 and s["stars"] == 1 and s["coins_max"] == 9, s
+    assert s["visits"] == 2 and s["picks"] == 3 and s["dark_ends"] == 1 and s["hud_deaths"] == 1 and s["stars"] == 1 and s["coins_max"] == 3, s
     assert q.label(2) == ("net", "c5s0l4")
 
 
@@ -83,9 +83,9 @@ def test_task_flicker(tmp_path):
     w = World(1, T)
     w.course[:, 0] = True
     w.coins[20:23, 0], w.coins[30:, 0] = 6, 2
-    _, R, _, _ = run(w, T, log=tmp_path / "visits.jsonl", settle=5)
+    _, R, _, _ = run(w, T, log=tmp_path / "visits.jsonl")
     want = np.zeros((T, 1))
-    want[10, 0], want[22, 0], want[32, 0] = 5, 3, 2
+    want[10, 0], want[32, 0] = 5, 2
     np.testing.assert_allclose(R, want)
     w = World(1, T)
     w.course[:, 0] = True

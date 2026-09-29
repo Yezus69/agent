@@ -24,12 +24,12 @@ def objective(s2, brief, log, counters=("coins", "stars", "lives", "health")):
 
 
 class Task:
-    def __init__(self, n, reader, log, coin=1.0, star=50.0, death=20.0, entry=5.0, cap=3, arm=50, off=10, dark=20, agree=3, sure=10, settle=30, shuffle=False):
+    def __init__(self, n, reader, log, coin=1.0, star=50.0, death=20.0, entry=5.0, cap=3, arm=50, off=10, dark=20, agree=3, sure=10, jump=30, shuffle=False):
         self.reader, self.log = reader, log
         self.coin, self.star, self.death, self.entry, self.cap, self.arm, self.off, self.dark, self.shuffle = coin, star, death, entry, cap, arm, off, dark, shuffle
-        self.agree, self.settle = {"coins": agree, "stars": sure, "lives": sure}, settle
+        self.agree, self.jump = {"coins": agree, "stars": sure, "lives": sure}, jump
         self.on, self.black, self.seen_black, self.due, self.entered = (np.zeros(n, bool) for _ in range(5))
-        self.onrun, self.offrun, self.low, self.bank = (np.zeros(n, int) for _ in range(4))
+        self.onrun, self.offrun, self.high, self.bank = (np.zeros(n, int) for _ in range(4))
         self.prev = {k: np.full(n, -1) for k in self.agree}
         self.same = {k: np.zeros(n, int) for k in self.agree}
         self.val = {k: np.full(n, -1) for k in self.agree}
@@ -60,14 +60,15 @@ class Task:
         start, stop = ~was & (self.onrun >= self.arm), was & (self.offrun >= self.off)
         self.seen_black |= was & self.black
         for i in np.flatnonzero(start):
-            self.t[i], self.at[i], self.coins[i], self.picks[i], self.starred[i], self.valid[i], self.seen_black[i], self.low[i] = 0, self.clock[i], -1, 0, False, 0, False, 0
+            self.t[i], self.at[i], self.coins[i], self.picks[i], self.starred[i], self.valid[i], self.seen_black[i], self.high[i] = 0, self.clock[i], -1, 0, False, 0, False, 0
         self.on = (was | start) & ~stop
         cv = new["coins"]
         self.coins = np.where(self.on & (cv >= 0) & (self.coins < 0), cv, self.coins)
-        self.low = np.where(self.on & (cv >= 0) & (cv < self.coins), self.low + 1, 0)
-        self.coins = np.where(self.low >= self.settle, cv, self.coins)
-        picks = np.clip(np.where((cv >= 0) & (self.coins >= 0), cv - self.coins, 0), 0, self.cap) * was
-        self.coins = np.where(self.on & (cv >= 0) & (self.coins >= 0), np.maximum(self.coins, cv), self.coins)
+        rise = np.where((cv >= 0) & (self.coins >= 0), cv - self.coins, 0)
+        self.high = np.where(self.on & (rise > self.cap), self.high + 1, 0)
+        ok = self.on & (rise > 0) & ((rise <= self.cap) | (self.high >= self.jump))
+        picks = np.where(ok, np.minimum(rise, self.cap), 0) * was
+        self.coins = np.where(ok, cv, self.coins)
         st = new["stars"]
         starev = (st >= 0) & (self.smax >= 0) & (st > self.smax)
         self.smax = np.where(st >= 0, np.maximum(self.smax, st), self.smax)
