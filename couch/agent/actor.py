@@ -54,11 +54,10 @@ class Actor(nn.Module):
 
     def plan(self, hc, q0, verb, sample=False, gen=None):
         ls, lb = self(hc, q0, verb)
+        s, b = ls.argmax(-1), (lb > 0).long()
         if sample:
-            s = torch.multinomial(F.softmax(ls, -1).flatten(0, 1), 1, generator=gen).view(ls.shape[:2])
-            b = (torch.rand(lb.shape, device=lb.device, generator=gen) < torch.sigmoid(lb)).long()
-        else:
-            s, b = ls.argmax(-1), (lb > 0).long()
+            s[:, 0] = torch.multinomial(F.softmax(ls[:, 0], -1), 1, generator=gen)[:, 0]
+            b[:, 0] = (torch.rand(lb[:, 0].shape, device=lb.device, generator=gen) < torch.sigmoid(lb[:, 0])).long()
         return torch.cat([s[..., None], b], -1)
 
     def chunks(self, pad, k, nb=NB):
@@ -84,14 +83,15 @@ def targets(models, D, pools, rows, k, chunks, bs=256, dev="cuda", gen=None, log
     out = {"row": [], "verb": [], "pad": [], "cost": [], "best": []}
     for s in range(0, len(rows), bs):
         i = rows[s:s + bs]
-        C, Q, Q0 = D["ctx"][D["a"][i]], D["q"][i], D["q0"][i]
-        prev = D["ctx"][D["a"][i], -(2 + NB):]
+        a = D["a"][i]
+        C, Q, Q0 = D["ctx"][a].to(dev), D["q"][i].to(dev), D["q0"][i].to(dev)
+        prev = C[:, -(2 + NB):]
         for v, (pool, n) in enumerate(pools):
-            j = pool[torch.randint(len(pool), (len(i), n), generator=gen, device=dev)]
-            ch = chunks[j.flatten(), :k]
-            cost = score(models, C, Q, Q0, ch, prev)
+            j = pool[torch.randint(len(pool), (len(i), n), generator=gen)]
+            ch = chunks[j.flatten(), :k].to(dev)
+            cost = score(models, C, Q, Q0, ch, prev).cpu()
             b = cost.argmin(1)
-            best = j[torch.arange(len(i), device=dev), b]
+            best = j[torch.arange(len(i)), b]
             out["row"].append(i), out["verb"].append(torch.full_like(i, v)), out["best"].append(best), out["cost"].append(cost.gather(1, b[:, None])[:, 0])
             ch = chunks[best, :PLAN]
             out["pad"].append(torch.cat([cells(ch)[..., None], (ch[..., 2:2 + BTN] > 0).long()], -1))
@@ -107,12 +107,12 @@ def fit(m, D, T, steps=4000, bs=1024, lr=3e-4, seed=0, dev="cuda", log=print, he
     sch = torch.optim.lr_scheduler.OneCycleLR(opt, lr, total_steps=steps, pct_start=0.05)
     n = len(T["row"])
     for s in range(steps):
-        i = torch.randint(n, (bs,), device=dev)
+        i = torch.randint(n, (bs,))
         r = T["row"][i]
         with torch.no_grad():
-            hc = m.encode(D["ctx"][D["a"][r]], D["q"][r])
-        ls, lb = actor(hc, D["q0"][r], F.one_hot(T["verb"][i], len(VERBS)).float())
-        pad = T["pad"][i]
+            hc = m.encode(D["ctx"][D["a"][r]].to(dev), D["q"][r].to(dev))
+        ls, lb = actor(hc, D["q0"][r].to(dev), F.one_hot(T["verb"][i], len(VERBS)).float().to(dev))
+        pad = T["pad"][i].to(dev)
         loss = F.cross_entropy(ls.flatten(0, 1), pad[..., 0].flatten()) + F.binary_cross_entropy_with_logits(lb, pad[..., 1:].float())
         opt.zero_grad()
         loss.backward()
@@ -128,15 +128,14 @@ def fit(m, D, T, steps=4000, bs=1024, lr=3e-4, seed=0, dev="cuda", log=print, he
 
 @torch.no_grad()
 def nll(m, actor, D, T, dev, n=4096, seed=1):
-    g = torch.Generator(device=dev).manual_seed(seed)
-    i = torch.randperm(len(T["row"]), generator=g, device=dev)[:n]
+    g = torch.Generator().manual_seed(seed)
+    i = torch.randperm(len(T["row"]), generator=g)[:n]
     r = T["row"][i]
-    hc = m.encode(D["ctx"][D["a"][r]], D["q"][r])
-    verb = F.one_hot(T["verb"][i], len(VERBS)).float()
-    pad = T["pad"][i]
+    verb = F.one_hot(T["verb"][i], len(VERBS)).float().to(dev)
+    pad = T["pad"][i].to(dev)
     out = {}
-    for name, q0 in (("real", D["q0"][r]), ("decoy", D["q0"][r[torch.randperm(len(r), generator=g, device=dev)]])):
-        ls, lb = actor(hc, q0, verb)
+    for name, rq in (("real", r), ("decoy", r[torch.randperm(len(r), generator=g)])):
+        ls, lb = actor(m.encode(D["ctx"][D["a"][r]].to(dev), D["q"][rq].to(dev)), D["q0"][rq].to(dev), verb)
         out[name] = round(float(F.cross_entropy(ls.flatten(0, 1), pad[..., 0].flatten()) + F.binary_cross_entropy_with_logits(lb, pad[..., 1:].float())), 4)
         out[f"{name}_acc0"] = round(float((ls[:, 0].argmax(-1) == pad[:, 0, 0]).float().mean()), 3)
     return out

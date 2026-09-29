@@ -14,12 +14,23 @@ from couch.agent.actor import BTN, PLAN, VERBS, Actor, cells, fit, nll, score, t
 from couch.agent.forward import NB, Forward, pads, programs
 
 DEV = "cuda"
-KEYS = ("ctx", "chunk", "a", "q", "y", "m", "q0")
+KEYS = ("ctx", "chunk", "a", "q", "q0")
 
 
-def load(path, sets):
-    z = np.load(path)
-    return {s: {k: torch.as_tensor(z[f"{s}.{k}"], device=DEV) for k in KEYS} for s in sets if f"{s}.ctx" in z.files}
+def load(paths, sets):
+    out = {}
+    for path in paths.split(","):
+        z = np.load(path)
+        for s in sets:
+            if f"{s}.ctx" not in z.files:
+                continue
+            d = {k: torch.as_tensor(z[f"{s}.{k}"]) for k in KEYS}
+            if s in out:
+                d["a"] = d["a"] + len(out[s]["ctx"])
+                out[s] = {k: torch.cat([out[s][k], d[k]]) for k in KEYS}
+            else:
+                out[s] = d
+    return out
 
 
 def pools(D, k, n):
@@ -40,26 +51,29 @@ def stats(pad, prev_a):
 
 @torch.no_grad()
 def evaluate(m, models, actor, D, P, pl, chunks, n=1500, seed=0):
-    g = torch.Generator(device=DEV).manual_seed(seed)
-    idx = torch.randperm(len(D["q"]), generator=g, device=DEV)[:n]
-    C, Q, Q0 = D["ctx"][D["a"][idx]], D["q"][idx], D["q0"][idx]
-    prev = D["ctx"][D["a"][idx], -(2 + NB):]
+    g = torch.Generator().manual_seed(seed)
+    gd = torch.Generator(device=DEV).manual_seed(seed)
+    idx = torch.randperm(len(D["q"]), generator=g)[:n]
+    C, Q, Q0 = D["ctx"][D["a"][idx]].to(DEV), D["q"][idx].to(DEV), D["q0"][idx].to(DEV)
+    prev = C[:, -(2 + NB):]
     hc = m.encode(C, Q)
     res = {}
-    played = score(models, C, Q, Q0, D["chunk"][D["a"][idx], :m.k], prev)[:, 0]
+    played = score(models, C, Q, Q0, D["chunk"][D["a"][idx], :m.k].to(DEV), prev)[:, 0]
     best806, rand806 = [], []
     for j in range(0, n, 8):
         c = score(models, C[j:j + 8], Q[j:j + 8], Q0[j:j + 8], P.repeat(min(8, n - j), 1, 1), prev[j:j + 8])
-        best806.append(c.min(1).values), rand806.append(c[:, torch.randint(len(P), (1,), generator=g, device=DEV)][:, 0])
+        best806.append(c.min(1).values), rand806.append(c[:, torch.randint(len(P), (1,), generator=gd, device=DEV)][:, 0])
     best806, rand806 = torch.cat(best806), torch.cat(rand806)
-    cache = stats(torch.cat([cells(D["chunk"][D["a"][idx], :PLAN])[..., None], (D["chunk"][D["a"][idx], :PLAN, 2:2 + BTN] > 0).long()], -1), prev[:, 2])
+    pc = D["chunk"][D["a"][idx], :PLAN].to(DEV)
+    cache = stats(torch.cat([cells(pc)[..., None], (pc[..., 2:2 + BTN] > 0).long()], -1), prev[:, 2])
     for v, name in enumerate(VERBS):
         verb = F.one_hot(torch.full((n,), v, device=DEV), len(VERBS)).float()
         pool, k = pl[v]
-        j = pool[torch.randint(len(pool), (n, k), generator=g, device=DEV)]
-        bestk = score(models, C, Q, Q0, chunks[j.flatten(), :m.k], prev).min(1).values
+        j = pool[torch.randint(len(pool), (n, k), generator=g)]
+        bestk = torch.cat([score(models, C[s:s + 32], Q[s:s + 32], Q0[s:s + 32], chunks[j[s:s + 32].flatten(), :m.k].to(DEV), prev[s:s + 32]).min(1).values for s in range(0, n, 32)])
         row = {"cache_pads": cache, "played": {}, "best806": {}, "rand806": {}, "bestK": {}}
-        plans = {"exploit": actor.plan(hc, Q0, verb), "sample": actor.plan(hc, Q0, verb, True, g), "decoy": actor.plan(hc, Q0[torch.randperm(n, generator=g, device=DEV)], verb)}
+        perm = torch.randperm(n, generator=g).to(DEV)
+        plans = {"exploit": actor.plan(hc, Q0, verb), "sample": actor.plan(hc, Q0, verb, True, gd), "decoy": actor.plan(m.encode(C, Q[perm]), Q0[perm], verb)}
         costs = {}
         for mode, pad in plans.items():
             ch = actor.chunks(pad, m.k)
@@ -76,7 +90,7 @@ def evaluate(m, models, actor, D, P, pl, chunks, n=1500, seed=0):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--models", required=True, help="scoring consequence models, comma separated; the first one's encoder feeds the actor")
-    p.add_argument("--data", required=True)
+    p.add_argument("--data", required=True, help="forward .data.npz files, comma separated (train sets are concatenated)")
     p.add_argument("--out", required=True)
     p.add_argument("--buttons", default="A,B,Z,C_LEFT,C_RIGHT")
     p.add_argument("--rows", type=int, default=200000)
@@ -96,18 +110,18 @@ def main():
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     log = lambda r: (print(json.dumps(r), flush=True), open(out.with_suffix(".jsonl"), "a").write(json.dumps(r) + "\n"))
-    gen = torch.Generator(device=DEV).manual_seed(a.seed)
+    gen = torch.Generator().manual_seed(a.seed)
     pl = pools(D["train"], m.k, tuple(int(x) for x in a.k.split(",")))
     log({"pools": {VERBS[i]: int(len(pool)) for i, (pool, _) in enumerate(pl)}, "held": {VERBS[i]: int((verb_of(D[a.held]["chunk"][:, :m.k]) == i).sum()) for i in range(len(VERBS))}})
     t0 = time.time()
     tfile = out.with_suffix(".targets.pt")
     if tfile.exists():
-        T = {k: v.to(DEV) for k, v in torch.load(tfile, map_location="cpu").items()}
+        T = torch.load(tfile, map_location="cpu")
     else:
-        rows = torch.randperm(len(D["train"]["q"]), generator=gen, device=DEV)[:a.rows]
+        rows = torch.randperm(len(D["train"]["q"]), generator=gen)[:a.rows]
         T = targets(models, D["train"], pl, rows, m.k, D["train"]["chunk"], gen=gen, log=log)
-        torch.save({k: v.cpu() for k, v in T.items()}, tfile)
-    H = targets(models, D[a.held], pl, torch.randperm(len(D[a.held]["q"]), generator=gen, device=DEV)[:6000], m.k, D["train"]["chunk"], gen=gen, log=log)
+        torch.save(T, tfile)
+    H = targets(models, D[a.held], pl, torch.randperm(len(D[a.held]["q"]), generator=gen)[:6000], m.k, D["train"]["chunk"], gen=gen, log=log)
     log({"targets_min": round((time.time() - t0) / 60, 1), "n": int(len(T["row"])), "cost_med": {VERBS[v]: round(float(T["cost"][T["verb"] == v].median()), 1) for v in range(len(VERBS))}})
     if a.eval_only:
         actor = Actor.load(out, DEV)

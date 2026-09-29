@@ -124,9 +124,9 @@ class Act(Sense):
                 p = np.zeros((plan.shape[1], 1 + self.nb), np.int64)
                 p[:, self.cols] = plan[j]
                 last = self.pads[i][-1]
-                edge = (p[0, self.a] > 0 and last[self.a] == 0) or (p[0, self.z] > 0 and last[self.z] == 0)
+                edge = bool((p[0, self.a] > 0 and last[self.a] == 0) or (p[0, self.z] > 0 and last[self.z] == 0))
                 self.plan[i], self.pos[i], self.left[i] = p, 0, self.lock if edge else 1
-                self.locks += edge
+                self.locks += int(edge)
                 self.plans += 1
         return self.emit(out, todo)
 
