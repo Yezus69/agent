@@ -123,10 +123,10 @@ class Act(Sense):
             for j, i in enumerate(run):
                 p = np.zeros((plan.shape[1], 1 + self.nb), np.int64)
                 p[:, self.cols] = plan[j]
-                last = self.pads[i][-1]
-                edge = bool((p[0, self.a] > 0 and last[self.a] == 0) or (p[0, self.z] > 0 and last[self.z] == 0))
-                self.plan[i], self.pos[i], self.left[i] = p, 0, self.lock if edge else 1
-                self.locks += int(edge)
+                held = np.concatenate([self.pads[i][-1][None, [self.a, self.z]], p[:-1][:, [self.a, self.z]]])
+                press = np.flatnonzero(((p[:, [self.a, self.z]] > 0) & (held == 0)).any(1))
+                self.plan[i], self.pos[i], self.left[i] = p, 0, int(press[0]) + self.lock if len(press) else 1
+                self.locks += int(len(press) > 0)
                 self.plans += 1
         return self.emit(out, todo)
 
