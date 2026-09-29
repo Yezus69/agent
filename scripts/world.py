@@ -423,98 +423,6 @@ def goals(D, i, rng, rand=0.3, lo=12, hi=600):
     return j
 
 
-def guide(a):
-    from couch.agent.world import Guide
-
-    torch.manual_seed(a.seed)
-    rng = np.random.default_rng(a.seed)
-    D = Data(a.prep, a.held.split(","))
-    m = World.load(a.model)
-    Z, X = encode(m, D, np.arange(len(D.seg)), hidden=True)
-    Z, X = Z.half(), X.half()
-    g = Guide().cuda()
-    opt = torch.optim.AdamW(g.parameters(), a.lr, weight_decay=1e-4)
-    sch = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.steps, pct_start=0.03)
-    ar = torch.arange(K, device="cuda")
-    t0 = time.time()
-    for s in range(a.steps):
-        i = rng.choice(D.train, a.bs)
-        j = goals(D, i, rng, a.rand)
-        it, jt = torch.as_tensor(i, device="cuda"), torch.as_tensor(j, device="cuda")
-        z, z1, zg = Z[it].float(), Z[it + K].float(), Z[jt].float()
-        with torch.no_grad():
-            adv = m.dist(z, zg) - m.dist(z1, zg)
-            w = torch.exp((a.beta * (adv - adv.mean()) / (adv.std() + 1e-6)).clamp(max=math.log(a.wmax)))
-        ls, lb = g(z, zg, X[it].float(), X[jt].float(), D.misc[it])
-        pad = D.pad[it[:, None] + ar]
-        ce = F.cross_entropy(ls.flatten(0, 1), pad[..., 0].flatten(), reduction="none").view(len(i), K).sum(1)
-        ce = ce + F.binary_cross_entropy_with_logits(lb, pad[..., 1:].float(), reduction="none").sum((1, 2))
-        loss = (w * ce).sum() / w.sum()
-        opt.zero_grad()
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(g.parameters(), 1.0)
-        opt.step()
-        sch.step()
-        if s % 1000 == 0 or s == a.steps - 1:
-            print(json.dumps({"step": s, "sec": round(time.time() - t0), "loss": round(float(loss), 3), "w_max": round(float(w.max()), 2), "adv_pos": round(float((adv > 0).float().mean()), 3)} | decoy(g, D, Z, X, rng)), flush=True)
-    g.save(a.out, model=a.model)
-
-
-@torch.no_grad()
-def decoy(g, D, Z, X, rng, n=4096):
-    i = rng.choice(D.test, n)
-    j = goals(D, i, rng, 0.0, 12, 120)
-    it = torch.as_tensor(i, device="cuda")
-    pad = D.pad[it[:, None] + torch.arange(K, device="cuda")]
-    out = {}
-    for name, jj in (("real", j), ("decoy", rng.permutation(j))):
-        jt = torch.as_tensor(jj, device="cuda")
-        ls, lb = g(Z[it].float(), Z[jt].float(), X[it].float(), X[jt].float(), D.misc[it])
-        out[f"nll_{name}"] = round(float(F.cross_entropy(ls.flatten(0, 1), pad[..., 0].flatten()) * K + F.binary_cross_entropy_with_logits(lb, pad[..., 1:].float(), reduction="none").sum((1, 2)).mean()), 3)
-    return out
-
-
-@torch.no_grad()
-def guide_eval(a):
-    from couch.agent.world import Guide
-
-    rng = np.random.default_rng(a.seed)
-    D = Data(a.prep, a.held.split(","))
-    m, g = World.load(a.model), Guide.load(a.guide)
-    tel = D.tel
-    pool = D.test[np.isfinite(tel[D.test, 1]) & (tel[D.test, 0] == a.level)]
-    res = {}
-    for name in ("hindsight", "random_course"):
-        i = rng.choice(pool, 4000)
-        if name == "hindsight":
-            j = goals(D, i, rng, 0.0, 40, 400)
-            keep = D.seg[j] == D.seg[i]
-        else:
-            j = rng.choice(pool, 4000)
-            keep = D.file[j] != D.file[i]
-        dx, dz = tel[j, 1] - tel[i, 1], tel[j, 3] - tel[i, 3]
-        gap = np.hypot(dx, dz)
-        keep &= (gap > 800) & (gap < 4000) & np.isfinite(gap)
-        i, j, dx, dz = i[keep], j[keep], dx[keep], dz[keep]
-        want = np.arctan2(dx, dz)
-        cam = tel[i, 4] * 2 * math.pi / 65536
-        (z, x), (zg, xg) = encode(m, D, i, hidden=True), encode(m, D, j, hidden=True)
-        it = torch.as_tensor(i, device="cuda")
-        plan = g.plan(z, zg, x, xg, D.misc[it]).cpu().numpy()
-        perm = torch.randperm(len(zg), device="cuda")
-        dec = g.plan(z, zg[perm], x, xg[perm], D.misc[it]).cpu().numpy()
-        own = D.pad[it[:, None] + torch.arange(K, device="cuda")].cpu().numpy()
-        row = {"n": int(len(i))}
-        for k, p in (("guide", plan), ("decoy_goal", dec), ("played", own)):
-            s = XY[p[:, :4, 0]].mean(1).numpy()
-            mv = np.hypot(s[:, 0], s[:, 1]) > 0.3
-            e = yaw_err(np.arctan2(s[:, 0], -s[:, 1]) + cam, want)
-            row[k] = {"moving": round(float(mv.mean()), 3), "within45": round(float((e[mv] < math.pi / 4).mean()), 3), "err_deg_med": round(float(np.degrees(np.median(e[mv]))), 1)}
-        res[name] = row
-    print(json.dumps(res, indent=1))
-    Path(a.guide).with_suffix(".eval.json").write_text(json.dumps(res, indent=1))
-
-
 BINS = (800, 1200, 1600, 2000, 2400, 2800, 3400, 4001)
 
 
@@ -668,18 +576,6 @@ if __name__ == "__main__":
     e.add_argument("--held", default="r3_,b9_")
     e.add_argument("--level", type=int, default=9)
     e.add_argument("--seed", type=int, default=1)
-    u = sub.add_parser("guide")
-    u.add_argument("--prep", required=True)
-    u.add_argument("--model", required=True)
-    u.add_argument("--out", required=True)
-    u.add_argument("--held", default="r3_,b9_")
-    u.add_argument("--steps", type=int, default=20000)
-    u.add_argument("--bs", type=int, default=1024)
-    u.add_argument("--lr", type=float, default=3e-4)
-    u.add_argument("--beta", type=float, default=1.0)
-    u.add_argument("--wmax", type=float, default=20.0)
-    u.add_argument("--rand", type=float, default=0.3)
-    u.add_argument("--seed", type=int, default=0)
     y = sub.add_parser("dyn")
     y.add_argument("--prep", required=True)
     y.add_argument("--model", required=True)
@@ -690,13 +586,6 @@ if __name__ == "__main__":
     y.add_argument("--lr", type=float, default=1e-3)
     y.add_argument("--wq", type=float, default=0.1)
     y.add_argument("--seed", type=int, default=0)
-    v = sub.add_parser("guide-eval")
-    v.add_argument("--prep", required=True)
-    v.add_argument("--model", required=True)
-    v.add_argument("--guide", required=True)
-    v.add_argument("--held", default="r3_,b9_")
-    v.add_argument("--level", type=int, default=9)
-    v.add_argument("--seed", type=int, default=1)
     c = sub.add_parser("compare")
     c.add_argument("--runs", required=True)
     k = sub.add_parser("critic")
@@ -729,4 +618,4 @@ if __name__ == "__main__":
     l.add_argument("--run", required=True)
     l.add_argument("--n", type=int, default=25)
     a = p.parse_args()
-    {"merge": merge, "critic": critic, "critic-eval": critic_eval, "compare": compare, "coverage": coverage, "look": look, "prep": prep, "fit": fit, "eval": evaluate, "guide": guide, "guide-eval": guide_eval, "dyn": dyn}[a.cmd](a)
+    {"merge": merge, "critic": critic, "critic-eval": critic_eval, "compare": compare, "coverage": coverage, "look": look, "prep": prep, "fit": fit, "eval": evaluate, "dyn": dyn}[a.cmd](a)

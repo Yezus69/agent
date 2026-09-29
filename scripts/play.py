@@ -193,12 +193,15 @@ def bank(model, prep, held, every=5, level=9, device="cuda"):
 
 
 class Gate:
-    def __init__(self, frontier, watch, level=9):
-        self.frontier, self.watch, self.level = frontier, watch, level
+    def __init__(self, frontier, watch, level=9, warm=0):
+        self.frontier, self.watch, self.level, self.warm = frontier, watch, level, warm
+        self.inside = np.zeros(frontier.n, int)
 
     def __call__(self, t, d):
         self.watch(t, d)
-        self.frontier(d, (t["level"] == self.level) & ~d)
+        here = (t["level"] == self.level) & ~d
+        self.inside = np.where(here, self.inside + 1, 0)
+        self.frontier(d, here & (self.inside >= self.warm))
 
     def stats(self):
         return self.frontier.stats()
@@ -276,27 +279,7 @@ def arguments():
     p.add_argument("--shuffle-coins", action="store_true", help="control: each env is paid the coin pickups of the previous env")
     p.add_argument("--coin", type=float, default=1.0, help="task: reward per coin increment")
     p.add_argument("--death", type=float, default=20.0, help="task: penalty when a course visit ends in black frames without a star")
-    p.add_argument("--drill", help="feet head (Spot .pt): self-set goals (a screen point tracked by optical flow + a verb) inside the course (latched by --task's HUD reader); reward = own feet reaching the goal")
-    p.add_argument("--verbs", default="0.5,0.3,0.2", help="drill: probabilities of go,jump,pound")
-    p.add_argument("--shuffle-goals", action="store_true", help="drill control: the network sees another env's goal; success is measured on its own")
     p.add_argument("--gamma", type=float, default=0.995)
-    p.add_argument("--director", help="text file with System 2's task: Luna names the next visible target and verb on live frames (asynchronous) and it becomes a drill goal")
-    p.add_argument("--director-every", type=int, default=40, help="ticks between System 2 calls per env")
-    p.add_argument("--no-self-goals", action="store_true", help="drill: only System 2 sets goals")
-    p.add_argument("--verify", action="store_true", help="director: a second independent call on the whole frame with the point ringed must say yes before the point becomes a goal (runs/s3/s2prec: precision 0.39 -> 0.92, recall 0.93 -> 0.85)")
-    p.add_argument("--memory", type=int, default=0, help="director: ticks System 1 remembers System 2's target as a DINOv3 prototype of the asked frame and re-finds it on live frames (0 = off)")
-    p.add_argument("--match", type=float, default=0.55, help="memory: centred cosine needed to re-find the target")
-    p.add_argument("--sight", help="drill: JSON list of {head, verb, at, k, name}: System 1's own detectors of objects System 2 named (Spot heads trained on its labels of own frames); a detection held k ticks becomes a goal with that verb at base - at*height")
-    p.add_argument("--mpc", help="forward model .pt: goals are executed by a 10 Hz planner over the learned forward model (with --actor: its encoder feeds the actor)")
-    p.add_argument("--actor", help="actor .pt (scripts/actor.py): goals are executed by the learned actor instead of the program menu; needs --mpc")
-    p.add_argument("--practice", action="store_true", help="actor: sample the first pad from the actor's distribution instead of taking its argmax")
-    p.add_argument("--practice-from", type=int, help="actor: sample only in envs with index >= this (argmax below): one arm measures both modes on the same worlds")
-    p.add_argument("--land", type=float, default=12.0, help="mpc: act when the verb's program is predicted to land within this many px of the goal (depth-weighted)")
-    p.add_argument("--pound-z", default="6", help="mpc: ticks after the jump press at which pound programs press Z (a vocabulary of timings; the planner and practice choose by predicted landing)")
-    p.add_argument("--explore-near", type=float, default=40.0, help="mpc practice: only when the feet are within this many px (depth-weighted) of the goal's ground point")
-    p.add_argument("--explore-act", type=float, default=0.0, help="mpc, data collection only: near a jump/pound goal's ground point, try one of the 4 best acts with this probability even when none is predicted to land (practice that teaches the forward model)")
-    p.add_argument("--p-land", type=float, default=0.5, help="mpc with an event model: act when a program's predicted probability of the event at the goal is at least this")
-    p.add_argument("--thompson", action="store_true", help="mpc with an event model: each decision scores candidates with one randomly drawn ensemble head (practice)")
     p.add_argument("--warm", action="store_true", help="keep the GPU clock up with a light background kernel stream (real time)")
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--beta-off", type=float, default=1.0)
@@ -308,6 +291,9 @@ def arguments():
     p.add_argument("--arm", default="world", choices=("world", "shuf", "habit", "oracle", "frontier", "uniform"))
     p.add_argument("--s2", action="store_true", help="frontier: System 2 picks which remembered place to return to from thumbnails and the brief")
     p.add_argument("--brief", default="couch/configs/sm64.yaml")
+    p.add_argument("--near", type=float, default=40.0, help="frontier: farthest remembered cell (quasimetric) it may pick")
+    p.add_argument("--explore", type=int, default=100, help="frontier: ticks of random own chunks after each return")
+    p.add_argument("--frontier-warm", type=int, default=0, help="frontier: course ticks the habits play before the frontier takes over")
     p.add_argument("--cell", type=float, default=3.0, help="frontier: place-cell radius in the world model's quasimetric")
     p.add_argument("--errand", default="800,4000,300,300", help="lo,hi distance (units), ticks, success radius")
     p.add_argument("--commit", type=int, default=4)
@@ -327,8 +313,6 @@ if __name__ == "__main__":
         p.error("--learn needs --task")
     if args.babble and args.learn:
         p.error("--babble records data; it does not combine with --learn")
-    if args.actor and not args.mpc:
-        p.error("--actor needs --mpc")
     from couch.agent.play import fly
     from couch.agent.policy import Policy
 
@@ -361,15 +345,14 @@ if __name__ == "__main__":
                 from couch.agent.s2 import S2
 
                 s2, brief = S2(log=str(run / "s2.jsonl")), yaml.safe_load(Path(args.brief).read_text())["brief"].strip()
-            watch = Gate(Frontier(env.n, world, cells, visits, r=args.cell, alpha=0.0 if args.arm == "uniform" else 1.0, seed=args.seed, log=run / "frontier.jsonl", s2=s2, brief=brief), miles)
+            watch = Gate(Frontier(env.n, world, cells, visits, r=args.cell, alpha=0.0 if args.arm == "uniform" else 1.0, seed=args.seed, log=run / "frontier.jsonl", s2=s2, brief=brief,
+                                  near=args.near, explore=args.explore), miles, warm=args.frontier_warm)
         else:
             watch = Errands(run, env.n, world, bank(args.world, args.world_prep, args.world_held.split(",")), args.arm, lo, hi, int(ticks), radius, seed=args.seed, watch=miles)
     try:
         net = Policy.load(args.policy, "cuda")
-        if args.drill and not net.cfg["gmap"]:
-            net = net.grow(1)
         net.path = str(Path(args.policy).resolve())
-        ppo = task = mpc = None
+        ppo = task = None
         if args.learn:
             from couch.agent.ppo import PPO
 
@@ -378,30 +361,8 @@ if __name__ == "__main__":
             from couch.agent.hud import Reader
             from couch.agent.reward import Task
 
-            if args.drill:
-                from couch.agent.drill import Drill
-
-                hud = Task(env.n, Reader(args.task), run / "visits.jsonl", coin=0, star=0, death=0, entry=0)
-                director = None
-                if args.director:
-                    from couch.agent.director import Director
-                    from couch.agent.s2 import S2
-
-                    (run / "director_task.txt").write_text(Path(args.director).read_text())
-                    director = Director(env.n, S2(log=str(run / "s2.jsonl")), Path(args.director).read_text().strip(), run / "director.jsonl", every=args.director_every, verify=args.verify, shots=run / "director_shots")
-                task = Drill(env.n, args.drill, lambda e, f, p, d: hud(e, f, p, d)[2], run / "drill.jsonl", seed=args.seed, p=tuple(map(float, args.verbs.split(","))), buttons=tuple(env.buttons), shuffle=args.shuffle_goals, explore=0.2 if args.learn else 0.0,
-                             director=director, self_goals=not args.no_self_goals, memory=args.memory, match=args.match, sight=args.sight)
-            else:
-                task = Task(env.n, Reader(args.task), run / "visits.jsonl", coin=args.coin, death=args.death, shuffle=args.shuffle_coins)
-        if args.actor:
-            from couch.agent.planner import Act
-
-            mpc = Act(env.n, args.mpc, args.actor, tuple(env.buttons), seed=args.seed, near=args.explore_near, sample=args.practice if args.practice_from is None else np.arange(env.n) >= args.practice_from)
-        elif args.mpc:
-            from couch.agent.planner import Planner
-
-            mpc = Planner(env.n, args.mpc, tuple(env.buttons), land=args.land, explore=args.explore_act, near=args.explore_near, seed=args.seed, zs=tuple(int(x) for x in args.pound_z.split(",")), p=args.p_land, thompson=args.thompson)
-        out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=watch, ppo=ppo, task=task, save=args.learn, delay=args.delay, hold=args.hold, babble=args.babble, mpc=mpc, world=world)
+            task = Task(env.n, Reader(args.task), run / "visits.jsonl", coin=args.coin, death=args.death, shuffle=args.shuffle_coins)
+        out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=watch, ppo=ppo, task=task, save=args.learn, delay=args.delay, hold=args.hold, babble=args.babble, world=world)
         if args.realtime:
             latency = np.asarray(out["lat_ms"])
             latency = latency[np.isfinite(latency)]

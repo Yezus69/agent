@@ -22,11 +22,11 @@ def entropy(stick, btn):
     return -(F.softmax(stick.float(), -1) * F.log_softmax(stick.float(), -1)).sum(-1) - (p * torch.log(p + 1e-6) + (1 - p) * torch.log(1 - p + 1e-6)).sum(-1)
 
 
-def unroll(net, tok, prev, h, first, goal=None, gmap=None):
+def unroll(net, tok, prev, h, first, goal=None):
     out = []
     for t in range(len(tok)):
         h = h * (1 - first[t].float())[None, :, None]
-        s, b, v, h = net(tok[t:t + 1], prev[t:t + 1], None if goal is None else goal[t:t + 1], h, None if gmap is None else gmap[t:t + 1])
+        s, b, v, h = net(tok[t:t + 1], prev[t:t + 1], None if goal is None else goal[t:t + 1], h)
         out.append((s[0], b[0], v[0]))
     return [torch.stack(x) for x in zip(*out)]
 
@@ -46,16 +46,14 @@ class PPO:
     def start(self, h, hp):
         self.h0, self.hp0, self.buf = h.detach().clone(), hp.detach().clone(), []
 
-    def add(self, tok, prev, act, lp, v, r, done, first, on, goal=None, gmap=None):
+    def add(self, tok, prev, act, lp, v, r, done, first, on, goal=None):
         n, dev = tok.shape[0], tok.device
         goal = torch.zeros(n, self.net.cfg["goal"], device=dev) if goal is None else torch.as_tensor(goal, device=dev, dtype=torch.float32)
-        gmap = torch.zeros(n, 0, device=dev) if gmap is None else torch.as_tensor(gmap, device=dev, dtype=torch.float16).flatten(1)
-        self.buf.append((tok.half(), prev, act, lp, v, torch.as_tensor(r, device=dev, dtype=torch.float32), torch.as_tensor(done, device=dev), torch.as_tensor(first, device=dev), torch.as_tensor(on, device=dev, dtype=torch.bool), goal, gmap))
+        self.buf.append((tok.half(), prev, act, lp, v, torch.as_tensor(r, device=dev, dtype=torch.float32), torch.as_tensor(done, device=dev), torch.as_tensor(first, device=dev), torch.as_tensor(on, device=dev, dtype=torch.bool), goal))
         return len(self.buf) >= self.T
 
     def update(self, v_last):
-        tok, prev, act, lp, v, r, done, first, on, goal, gmap = [torch.stack(x) for x in zip(*self.buf)]
-        gmap = gmap if gmap.shape[-1] else None
+        tok, prev, act, lp, v, r, done, first, on, goal = [torch.stack(x) for x in zip(*self.buf)]
         adv, g = torch.zeros_like(r), torch.zeros_like(r[0])
         nv = v_last
         for t in reversed(range(len(r))):
@@ -70,11 +68,11 @@ class PPO:
             sd = (((adv - mu) ** 2 * m).sum() / n).sqrt()
             adv = (adv - mu) / (sd + 1e-6)
         with torch.no_grad():
-            s0, b0, _ = unroll(self.prior, tok, prev, self.hp0, first, goal, gmap)
+            s0, b0, _ = unroll(self.prior, tok, prev, self.hp0, first, goal)
         stats = {}
         self.net.train()
         for _ in range(self.epochs):
-            s, b, val = unroll(self.net, tok, prev, self.h0, first, goal, gmap)
+            s, b, val = unroll(self.net, tok, prev, self.h0, first, goal)
             ratio = (logp(s, b, act) - lp).exp()
             pg = -torch.min(ratio * adv, ratio.clamp(1 - self.clip, 1 + self.clip) * adv)
             vl = (val - ret) ** 2
@@ -86,7 +84,7 @@ class PPO:
             loss.backward()
             torch.nn.utils.clip_grad_norm_(self.net.parameters(), 1.0)
             self.opt.step()
-            stats = {"loss": float(loss), "pg": float((pg * m).sum() / n), "v": float((vl * m).sum() / n), "kl_on": float((k * m).sum() / n), "kl_off": float((k * (1 - m)).sum() / (1 - m).sum().clamp(min=1)), "on": int(m.sum()), "ret": float((r * m).sum())}
+            stats = {"loss": float(loss.detach()), "pg": float((pg * m).sum() / n), "v": float((vl * m).sum() / n), "kl_on": float((k * m).sum() / n), "kl_off": float((k * (1 - m)).sum() / (1 - m).sum().clamp(min=1)), "on": int(m.sum()), "ret": float((r * m).sum())}
         self.net.eval()
         self.updates += 1
         return stats

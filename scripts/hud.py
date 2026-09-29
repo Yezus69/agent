@@ -24,7 +24,18 @@ def decode(b):
     return np.asarray(Image.open(io.BytesIO(b)).convert("RGB"))
 
 
-def sample(runs, n, out, seed=0):
+def late(scene):
+    c, out, s = scene == "course", [], None
+    for t in range(len(c) + 1):
+        if t < len(c) and c[t] and s is None:
+            s = t
+        elif (t == len(c) or not c[t]) and s is not None:
+            out.extend(range((s + t) // 2, t))
+            s = None
+    return np.array(out, int)
+
+
+def sample(runs, n, out, seed=0, course=False):
     rng = np.random.default_rng(seed)
     files = [f for r in runs for f in sorted(glob.glob(f"{r}/episodes/e*_*.npz"))]
     per = max(1, n // max(len(files), 1))
@@ -33,7 +44,10 @@ def sample(runs, n, out, seed=0):
         jp, tick = decisions(f)
         if not len(jp):
             continue
-        idx = set(rng.choice(len(jp), min(per, len(jp)), replace=False).tolist())
+        pool = late(np.load(f)["scene"]) if course else np.arange(len(jp))
+        if not len(pool):
+            continue
+        idx = set(rng.choice(pool, min(per, len(pool)), replace=False).tolist())
         for i in sorted(idx):
             picks.append(jp[i])
             src.append(f"{f}:{int(tick[i])}")
@@ -351,6 +365,7 @@ if __name__ == "__main__":
     s.add_argument("--n", type=int, default=2400)
     s.add_argument("--out", required=True)
     s.add_argument("--seed", type=int, default=0)
+    s.add_argument("--course", action="store_true", help="only the second half of each stretch the agent itself read as a course visit (higher counts)")
     for name in ("label", "check"):
         s = sub.add_parser(name)
         s.add_argument("--frames", required=True)
@@ -379,7 +394,7 @@ if __name__ == "__main__":
         s.add_argument("--k", type=int, default=40)
     a = ap.parse_args()
     if a.cmd == "sample":
-        sample(a.runs, a.n, a.out, a.seed)
+        sample(a.runs, a.n, a.out, a.seed, a.course)
     elif a.cmd == "label":
         only = {k for k, v in json.loads(Path(a.only).read_text()).items() if isinstance(v.get("hud"), list) and "power" in v["hud"] and "coins" in v["hud"]} if a.only else None
         label(a.frames, a.out, a.workers, a.limit, a.per, only=only, plain=a.plain)

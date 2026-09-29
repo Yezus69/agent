@@ -3,10 +3,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from couch.agent.forward import NB, pads
-
-K, HIST = 12, 4
+K, HIST, NB = 12, 4, 5
 W, H = 320, 240
+
+
+def pads(p):
+    s = p[..., 0].astype(np.float32)
+    return np.concatenate([np.stack([(s % 5 - 2) / 2, (s // 5 - 2) / 2], -1), p[..., 1:1 + NB].astype(np.float32)], -1)
 
 
 def features(tok, feet, pad):
@@ -93,32 +96,6 @@ class Critic(nn.Module):
         c = c.repeat_interleave(r, 0)
         y, _ = self.gru(self.inp(chunk), c[None].contiguous())
         return self.head(torch.cat([y[:, -1], c], -1))[:, 0]
-
-    def save(self, path, **extra):
-        torch.save({"cfg": self.cfg, "net": self.state_dict(), **extra}, path)
-
-    @classmethod
-    def load(cls, path, device="cuda"):
-        c = torch.load(path, map_location="cpu", weights_only=False)
-        m = cls(**c["cfg"])
-        m.load_state_dict(c["net"])
-        return m.to(device).eval()
-
-
-class Guide(nn.Module):
-    def __init__(self, z=512, hid=1024, k=K, nb=NB):
-        super().__init__()
-        self.cfg = {"z": z, "hid": hid, "k": k, "nb": nb}
-        self.net = nn.Sequential(nn.Linear(3 * z + 2 * 512 + 9 + HIST * (2 + NB), hid), nn.GELU(), nn.Linear(hid, hid), nn.GELU(), nn.Linear(hid, hid), nn.GELU())
-        self.stick, self.btn = nn.Linear(hid, k * 25), nn.Linear(hid, k * nb)
-
-    def forward(self, z, zg, x, xg, misc):
-        x = self.net(torch.cat([z, zg, zg - z, x, xg, misc], -1))
-        return self.stick(x).view(-1, self.cfg["k"], 25), self.btn(x).view(-1, self.cfg["k"], self.cfg["nb"])
-
-    def plan(self, z, zg, x, xg, misc):
-        s, b = self(z, zg, x, xg, misc)
-        return torch.cat([s.argmax(-1, keepdim=True), (b > 0).long()], -1)
 
     def save(self, path, **extra):
         torch.save({"cfg": self.cfg, "net": self.state_dict(), **extra}, path)
