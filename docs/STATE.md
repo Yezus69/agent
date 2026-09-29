@@ -52,9 +52,13 @@ shuffled-coin control (`--shuffle-coins`: each env is paid the previous env's pi
   coin-trained checkpoint (t1/real, phase 1, phase 2) is suspect, so phase 3 restarts from the habits.
 - Phase 3 (from 18:52 CDT): REAL3 (runs/k1/real3, GPU 1, seed 23001) = PPO on coins from runs/s1/r5a; FRONT2 (runs/k1/front2, GPU 2, seed
   23002) = the same plus the world-model frontier and System 2 chooser. Same reader v5, weights, 18,000-tick episodes.
-Expected: pickups per course-minute and max coins per visit rise in both without runaway increments (picks <= coins per visit); FRONT2
-leaves the pit (course_y_max, new cells). Kill an arm whose max coins per visit stays <= 6 after 90 min. Next reader: label the flicker
-frames (consecutive readings that disagree) as hard examples -> v6.
+- Reader v6 (runs/k1/hud/reader_v6.pt, 19:12): +570 frames at reading-change points of the phase-1/2 runs labelled by System 2. On those
+  hard frames it agrees with System 2 87% (v5 65%) and changes its reading between consecutive frames 38% of the time, the rate at which
+  System 2 says the count truly changes there (40%); v5 62%. Held-out coin value 83.5% (label noise remains).
+- Phase 3b (from ~19:20 CDT): REAL4 (runs/k1/real4, GPU 1, seed 24001) and FRONT3 (runs/k1/front3, GPU 2, seed 24002) continue from the
+  phase-3 checkpoints (runs/k1/ck/real3_end.pt, front2_end.pt; 12 min each) with reader v6, all else as phase 3.
+Expected: pickups per course-minute and max coins per visit rise in both without runaway increments (picks <= coins per visit); FRONT3
+leaves the pit (course_y_max, new cells). Kill an arm whose max coins per visit stays <= 6 after 90 min.
 Frozen evaluation: runs/k1/eval.sh <gpu> <seed> <minutes> <reader> name=policy ... (12 envs per arm in parallel, 18,000-tick episodes,
 visits by the reader; hud.py score has System 2 read visit-end frames; stars from Milestones).
 
