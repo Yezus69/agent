@@ -193,13 +193,13 @@ def bank(model, prep, held, every=5, level=9, device="cuda"):
 
 
 class Gate:
-    def __init__(self, frontier, watch, level=9, warm=0):
-        self.frontier, self.watch, self.level, self.warm = frontier, watch, level, warm
+    def __init__(self, frontier, watch, level=9, warm=0, own=None):
+        self.frontier, self.watch, self.level, self.warm, self.own = frontier, watch, level, warm, own
         self.inside = np.zeros(frontier.n, int)
 
     def __call__(self, t, d):
         self.watch(t, d)
-        here = (t["level"] == self.level) & ~d
+        here = (np.asarray(self.own(), bool) if self.own else (t["level"] == self.level)) & ~d
         self.inside = np.where(here, self.inside + 1, 0)
         self.frontier(d, here & (self.inside >= self.warm))
 
@@ -374,6 +374,8 @@ if __name__ == "__main__":
                 w = objective(S2(log=str(run / "s2.jsonl")), yaml.safe_load(Path(args.brief).read_text())["brief"].strip(), args.objective)
             print(json.dumps({"weights": w}), flush=True)
             task = Task(env.n, Reader(args.task), run / "visits.jsonl", shuffle=args.shuffle_coins, **w)
+            if isinstance(watch, Gate):
+                watch.own = task.active
         out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=watch, ppo=ppo, task=task, save=args.learn, delay=args.delay, hold=args.hold, babble=args.babble, world=world)
         if args.realtime:
             latency = np.asarray(out["lat_ms"])
