@@ -97,7 +97,7 @@ the raised/post exam (target supply, the label, M's raised knowledge) are untouc
 2. Evaluation noise: a curve point needs >= 12 envs x 30 min per mode (CI half-width ~5 points); budget rounds accordingly, or evaluate
    every second round.
 3. Target supply for acts (general): own-sense candidates from parallax (points whose flow disagrees with the ground flow under the feet
-   while moving); count per env-minute in runs/e2/learn/cache and runs/c1/cache first (>= 5 per env-minute or approach stays the wall).
+   while moving); count per env-minute in runs/e2/learn/cache first (>= 5 per env-minute or approach stays the wall).
 4. A success label for "on top of": the object's DINO prototype under the settled feet + parallax agreement; audit on the 43 telemetry
    raised landings and the 8 E2 falls before any count.
 5. Verb -> press pattern from the brief by System 2 (one cached call) instead of the drill's hand-written A/Z rules; S2-judged outcome heads
@@ -126,7 +126,7 @@ on-manifold constraint, counting raised landings with the screen-space hit label
 
 ## Artifacts (runs/ is gitignored)
 Actor: runs/a1/actor.pt (66k slice), runs/a1/full{,_s1,_s2}/actor.pt (all data, seeds 0/1/2), runs/a1/actor2/actor.pt (+ own round), runs/a1/m3/forward.pt (M refit), runs/c1/a4/actor.pt + runs/c1/m4/forward.pt (after four rounds).
-S2 arms: runs/a1/s2/{ACTOR,SHUF,PLAN,FULL,ACTOR2,FULLP,PRACTICE2,VAR_S1,VAR_S2,INIT,FINAL,FINAL_SHUF} (PRACTICE: 5-min fragment, GPU fault). Curve: runs/c1 (r1-r5 play/eval, m1-m4, a1-a4, cache, learn.jsonl). Models: runs/s1/r5a/policy.pt, runs/s3/d5/policy.pt, runs/e1/m1/forward.pt,
+S2 arms: runs/a1/s2/{ACTOR,SHUF,PLAN,FULL,ACTOR2,FULLP,PRACTICE2,VAR_S1,VAR_S2,INIT,FINAL,FINAL_SHUF} (PRACTICE: 5-min fragment, GPU fault). Curve: runs/c1 (r1-r5 play/eval films, m1-m4 with their .data.npz, a1-a4, learn.jsonl; the raw cache was deleted for disk). Models: runs/s1/r5a/policy.pt, runs/s3/d5/policy.pt, runs/e1/m1/forward.pt,
 runs/e2/learn/m1,m2/forward.pt, runs/s2/spot/{post_v3c,star_v1,mario_v2}.pt, runs/t1/hud/reader.pt. M data: runs/fm3/forward.data.npz,
 runs/s3/fm4/{b3/forward,forward,b5,b6,b7}.data.npz, runs/e2/learn/m1,m2/forward.data.npz (714k anchors, 3.06M queries together).
-Caches: runs/b1, runs/b2, runs/s3, runs/e2/learn, runs/a1 (cache dirs). E1/E2 records: runs/e1, runs/e2 {PREREG,RESULT}.md.
+Caches: runs/b2, runs/s3, runs/e2/learn, runs/a1 (cache dirs; b1 and c1 caches deleted, their samples live in the M data files). E1/E2 records: runs/e1, runs/e2 {PREREG,RESULT}.md.
