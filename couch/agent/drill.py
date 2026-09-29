@@ -208,7 +208,7 @@ class Drill:
         black = frames[:, ::8, ::8].mean((1, 2, 3)) < self.dark
         p, base, _ = self.feet(patches)
         p, base = p.float().cpu().numpy(), base.float().cpu().numpy()
-        self.seen = p >= self.feet.thr
+        self.seen, self.conf = p >= self.feet.thr, p
         self.fu, self.fv = np.where(self.seen, base[:, 0], self.fu), np.where(self.seen, base[:, 1], self.fv)
         feet = [np.array([self.fu[i], self.fv[i]]) if self.seen[i] else None for i in range(n)]
         live = course & ~black & ~d

@@ -172,13 +172,19 @@ def edges(x, prev=None):
     return x & ~p
 
 
-def events(y, m, chunk, prev, land=LAND, depth=DEPTH, air=AIR, zl=ZL):
-    k = y.shape[1]
+def quiet(chunk, prev, air=AIR, zl=ZL):
+    k = chunk.shape[1]
     ea, ez = edges(chunk[..., 2], prev[:, 2]).float(), edges(chunk[..., 4], prev[:, 4]).float()
     ca, cz = F.pad(ea.cumsum(1), (1, 0)), F.pad(ez.cumsum(1), (1, 0))
-    j = torch.arange(k, device=y.device)
+    j = torch.arange(k, device=chunk.device)
     hi = (j + 2).clamp(max=k)
-    ok = (ca[:, hi] - ca[:, (j - air + 2).clamp(0, k)] == 0) & (cz[:, hi] - cz[:, (j - zl + 2).clamp(0, k)] == 0)
+    return (ca[:, hi] - ca[:, (j - air + 2).clamp(0, k)] == 0) & (cz[:, hi] - cz[:, (j - zl + 2).clamp(0, k)] == 0), ea
+
+
+def events(y, m, chunk, prev, land=LAND, depth=DEPTH, air=AIR, zl=ZL):
+    k = y.shape[1]
+    ok, ea = quiet(chunk, prev, air, zl)
+    j = torch.arange(k, device=y.device)
     d = torch.hypot(y[..., 0], depth * y[..., 1])
     near = (d < land) & m
     good = ok & m & (j >= START)

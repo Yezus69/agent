@@ -145,7 +145,9 @@ def arguments():
     p.add_argument("--memory", type=int, default=0, help="director: ticks System 1 remembers System 2's target as a DINOv3 prototype of the asked frame and re-finds it on live frames (0 = off)")
     p.add_argument("--match", type=float, default=0.55, help="memory: centred cosine needed to re-find the target")
     p.add_argument("--sight", help="drill: JSON list of {head, verb, at, k, name}: System 1's own detectors of objects System 2 named (Spot heads trained on its labels of own frames); a detection held k ticks becomes a goal with that verb at base - at*height")
-    p.add_argument("--mpc", help="forward model .pt: goals are executed by a 10 Hz planner over the learned forward model")
+    p.add_argument("--mpc", help="forward model .pt: goals are executed by a 10 Hz planner over the learned forward model (with --actor: its encoder feeds the actor)")
+    p.add_argument("--actor", help="actor .pt (scripts/actor.py): goals are executed by the learned actor instead of the program menu; needs --mpc")
+    p.add_argument("--practice", action="store_true", help="actor: sample pads from the actor's distribution instead of taking its argmax")
     p.add_argument("--land", type=float, default=12.0, help="mpc: act when the verb's program is predicted to land within this many px of the goal (depth-weighted)")
     p.add_argument("--pound-z", default="6", help="mpc: ticks after the jump press at which pound programs press Z (a vocabulary of timings; the planner and practice choose by predicted landing)")
     p.add_argument("--explore-near", type=float, default=40.0, help="mpc practice: only when the feet are within this many px (depth-weighted) of the goal's ground point")
@@ -167,6 +169,8 @@ if __name__ == "__main__":
         p.error("--learn needs --task")
     if args.babble and args.learn:
         p.error("--babble records data; it does not combine with --learn")
+    if args.actor and not args.mpc:
+        p.error("--actor needs --mpc")
     from couch.agent.play import fly
     from couch.agent.policy import Policy
 
@@ -209,7 +213,11 @@ if __name__ == "__main__":
                              director=director, self_goals=not args.no_self_goals, memory=args.memory, match=args.match, sight=args.sight)
             else:
                 task = Task(env.n, Reader(args.task), run / "visits.jsonl", coin=args.coin, death=args.death, shuffle=args.shuffle_coins)
-        if args.mpc:
+        if args.actor:
+            from couch.agent.planner import Act
+
+            mpc = Act(env.n, args.mpc, args.actor, tuple(env.buttons), seed=args.seed, near=args.explore_near, sample=args.practice)
+        elif args.mpc:
             from couch.agent.planner import Planner
 
             mpc = Planner(env.n, args.mpc, tuple(env.buttons), land=args.land, explore=args.explore_act, near=args.explore_near, seed=args.seed, zs=tuple(int(x) for x in args.pound_z.split(",")), p=args.p_land, thompson=args.thompson)
