@@ -329,6 +329,8 @@ class Frontier:
                         self.thumb[len(self.C) - 1] = np.ascontiguousarray(self.ret.frames[i]).copy()
                 else:
                     self.v[k[j]] += 1
+                    if self.s2 is not None and self.ret.frames is not None and int(k[j]) not in self.thumb:
+                        self.thumb[int(k[j])] = np.ascontiguousarray(self.ret.frames[i]).copy()
         for i in range(self.n):
             if d[i] or not live[i]:
                 if self.phase[i] == "go":
