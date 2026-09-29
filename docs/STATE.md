@@ -27,14 +27,22 @@ and max coins per visit read by System 2 on visit-end frames (`scripts/hud.py sc
 shuffled-coin control (`--shuffle-coins`: each env is paid the previous env's pickups).
 
 ## Running (runs/k1)
-- REAL (GPU 1, seed 21001) and CONTROL (GPU 2, seed 21002, shuffled coins): 24 envs, 9,000-tick episodes, parent runs/t1/real/policy.pt
-  (26 min of coin PPO from r5a on 2026-09-27: pickups 0.34 -> 2-3 per course-minute, never evaluated frozen), reader v4 (reads 0-9 only),
-  coin 1 / star 50 / death 5. Purpose: first learning phase + frames with two-digit coin counts for the reader.
-- Reader v5: labels of late in-course frames (`hud.py sample --course`) by System 2, refit, checked by eye; then both arms relaunch from
-  their checkpoints with reader v5, 18,000-tick episodes and System 2's weights.
-Expected: coins per course-minute rises over hours in REAL and not in CONTROL; max coins per visit climbs toward 100; a coin star is the
-first star. Kill: REAL's pickups per course-minute not above CONTROL's after 60 min of matched play; or the reader disagrees with System 2
-on >10% of two-digit frames.
+- Phase 1 (18:36-19:00 CDT, runs/k1/real, control): REAL (own coin increments) and CONTROL (shuffled coins) from runs/t1/real/policy.pt,
+  24 envs, 9,000-tick episodes, reader v4, coin 1 / star 50 / death 5. Purpose: first learning + frames for the reader. Found by looking
+  (runs/k1/hud/sheet_k1.png): reader v4 misread 8 of 30 in-course frames (labels had 1-14 examples of most digits) and the agent spends
+  nearly all its course time in the brown elevator pit the s1 rounds taught the habits, which holds ~5 coins.
+- Reader v5 (runs/k1/hud/reader_v5.pt): +716 late in-course frames labelled by System 2 (rule-free sheets), fit on 2,244 frames: 29/30 by
+  eye on random in-course frames (v4 22/30; System 2 itself 28/30). Held-out coin value 79%, dominated by label noise (System 2 writes
+  coins 0 where no counter is drawn) and the rare glyphs 6-9; refit as the agent's counts grow (hud.py sample --course, label --plain, fit).
+- Phase 2 (from 19:03 CDT, runs/k1/real2, control2): from the phase-1 checkpoints (runs/k1/ck/*_p1.pt), 18,000-tick episodes, reader v5,
+  System 2's weights from the route-free brief (runs/k1/objective.json: coins 0.1, star 10, life -1 -> normalized coin 1 / star 100 /
+  death 10; entry 5 once per episode), paid increments capped at 3 per agreed reading. Seeds 22001/22002, 24 envs each, one GPU each.
+Expected: coins per course-minute rises over hours in REAL and not in CONTROL; max coins per visit climbs; the agent leaves the pit
+(course_y_max and new places in the sealed telemetry). Kill: REAL's pickups per course-minute not above CONTROL's after 60 min of matched
+play. If coverage stalls in the pit: exploration by return to rarely visited remembered places (world.py Frontier, own-sense course gate)
+between coin runs, and System 2 choosing far remembered places with coins in view.
+Frozen evaluation: runs/k1/eval.sh <gpu> <seed> <minutes> <reader> name=policy ... (12 envs per arm in parallel, 18,000-tick episodes,
+visits by the reader; hud.py score has System 2 read visit-end frames; stars from Milestones).
 
 ## Facts still true (measured earlier, details in git)
 - Habits r5a reach the course ~85% of episodes; course entry median 1,600 ticks; ~0.6 deaths per 4,500-tick episode; memory tops at y 2,140
