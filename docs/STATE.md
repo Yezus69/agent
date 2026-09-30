@@ -57,8 +57,20 @@ shuffled-coin control (`--shuffle-coins`: each env is paid the previous env's pi
   System 2 says the count truly changes there (40%); v5 62%. Held-out coin value 83.5% (label noise remains).
 - Phase 3b (from ~19:20 CDT): REAL4 (runs/k1/real4, GPU 1, seed 24001) and FRONT3 (runs/k1/front3, GPU 2, seed 24002) continue from the
   phase-3 checkpoints (runs/k1/ck/real3_end.pt, front2_end.pt; 12 min each) with reader v6, all else as phase 3.
-Expected: pickups per course-minute and max coins per visit rise in both without runaway increments (picks <= coins per visit); FRONT3
-leaves the pit (course_y_max, new cells). Kill an arm whose max coins per visit stays <= 6 after 90 min.
+- FRONT3 had been launched on the 2080 Ti by a shell-chain mistake (the export reached only the first background job); relaunched as
+  FRONT4 on the free 4090 (19:40).
+- REAL4 at 45 min (20:25): 38 visits up to 15,170 ticks, 224,000 course ticks, 0 coins, 15 deaths in 24 episodes: the agent stands still
+  against a grassy wall for whole visits (runs/k1/hud/sheet_real4.png). The death weight System 2 chose (10 coins per life) made the
+  "avoid dying" agent again (the 09-27 lesson, then at -20). FRONT4 at 40 min: 65 pickups in 132k course ticks (0.25-0.40 per course-
+  minute), max 8 coins per visit, course_y_max up to 1,457, 30 deaths in 24 episodes, ~10 frontier trips and ~10 System 2 choices per
+  minute; it also latches false course visits while swimming in the castle moat (reader course flag on the power meter).
+- System 2 revised its weights from that outcome (runs/k1/objective2.json): coins 1, star 10, life lost 0.1, "reduce the life penalty so
+  exploration beats hiding". Phase 4 (from 20:35): REAL5 (runs/k1/real5, PCI 1, seed 25001, from r5a) and FRONT5 (runs/k1/front5, PCI 2,
+  seed 25002, from FRONT4's checkpoint) on those weights, reader v6.
+Expected: REAL5 moves and its pickups per course-minute rise; FRONT5's max coins per visit passes 8. Kill an arm that stands still (visits
+> 5 min with 0 coins) after 45 min. In preparation: an approach signal toward the object System 2 names as progress (coins), from its boxes
+on own frames -> a Spot head -> the Task pays the growth of the nearest coin since the last pickup (the s1 mechanism that learned the
+pit -> elevator -> plateau -> Chomp chain in 4 rounds).
 Frozen evaluation: runs/k1/eval.sh <gpu> <seed> <minutes> <reader> name=policy ... (12 envs per arm in parallel, 18,000-tick episodes,
 visits by the reader; hud.py score has System 2 read visit-end frames; stars from Milestones).
 
