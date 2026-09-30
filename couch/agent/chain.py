@@ -257,7 +257,7 @@ class Labeller:
         self.s2, self.game, self.cap, self.rate, self.per, self.wait, self.every, self.inflight = s2, game, cap, rate, per, wait, every, inflight
         self.path = Path(path) if path else None
         self.q = {w: deque(maxlen=4 * queue if w == "random" else queue) for w in WHY}
-        self.focus, self.rng, self.bank = focus, np.random.default_rng([seed, 43]), None
+        self.focus, self.rng, self.banks, self.seen = focus, np.random.default_rng([seed, 43]), {}, set()
         self.audits, self.looks, self.jobs, self.sent = deque(maxlen=64), deque(), [], deque()
         self.store, self.hist, self.conf, self.kinds = [], {}, {}, {}
         self.calls = {"sheet": 0, "look": 0, "audit": 0, "failed": 0}
@@ -324,9 +324,11 @@ class Labeller:
             if head is None:
                 return None
             batch = [s for q in self.q.values() for s in q if s["conds"] == head["conds"]][:self.per]
-            if head["why"] == "random" and self.bank is not None and self.rng.random() < self.focus:
+            known = [t for t, _ in head["conds"] if t in self.banks]
+            if head["why"] == "random" and known and self.rng.random() < self.focus:
+                t = min(known, key=lambda t: len(self.banks[t]))
                 cand = [s for s in self.q["random"] if s["conds"] == head["conds"]]
-                batch = [cand[k] for k in np.argsort(-(np.stack([s["f"] for s in cand]) @ self.bank.T).max(1))[:self.per]]
+                batch = [cand[k] for k in np.argsort(-(np.stack([s["f"] for s in cand]) @ self.banks[t].T).max(1))[:self.per]]
             if len(batch) < self.per and not self.flush and now - min(s["t"] for s in batch) < self.wait:
                 return None
             for w, q in self.q.items():
@@ -383,12 +385,13 @@ class Labeller:
         with self.lock:
             self.kinds |= dict(s["conds"])
             self.store.append(row)
-            if 1 in row["lab"].values():
-                self.grow([pooled(row["cur"])])
+            for t, v in row["lab"].items():
+                if v == 1:
+                    self.grow(t, pooled(row["cur"]))
             self.evict()
 
-    def grow(self, fs):
-        self.bank = np.stack(fs) if self.bank is None else np.vstack([self.bank] + [f[None] for f in fs])
+    def grow(self, t, f):
+        self.banks[t] = f[None] if t not in self.banks else np.vstack([self.banks[t], f[None]])
 
     def evict(self):
         while len(self.store) > self.cap:
@@ -415,19 +418,24 @@ class Labeller:
                      jpg=np.frombuffer(b"".join(s["jpg"] for s in new), np.uint8), off=np.cumsum([0] + [len(s["jpg"]) for s in new]),
                      bjpg=np.frombuffer(b"".join(s["bjpg"] for s in new), np.uint8), boff=np.cumsum([0] + [len(s["bjpg"]) for s in new]))
         os.replace(tmp, out)
+        self.seen.add(str(out.resolve()))
 
     def load(self, path):
         p = Path(path)
         for f in sorted(p.glob("part_*.npz")) if p.is_dir() else [p]:
+            if str(f.resolve()) in self.seen:
+                continue
+            self.seen.add(str(f.resolve()))
             z = np.load(f)
             cur, prev, lab, why, src, j, o, bj, bo = (z[k] for k in ("cur", "prev", "lab", "why", "src", "jpg", "off", "bjpg", "boff"))
             with self.lock:
                 self.kinds |= json.loads(str(z["kinds"]))
                 self.store.extend({"cur": cur[k], "prev": prev[k], "lab": json.loads(str(lab[k])), "why": str(why[k]), "src": str(src[k]), "jpg": j[o[k]:o[k + 1]].tobytes(),
                                    "bjpg": bj[bo[k]:bo[k + 1]].tobytes(), "saved": True} for k in range(len(src)))
-                pos = [k for k in range(len(src)) if 1 in json.loads(str(lab[k])).values()]
-                if pos:
-                    self.grow([pooled(cur[k]) for k in pos])
+                for k in range(len(src)):
+                    for t, v in json.loads(str(lab[k])).items():
+                        if v == 1:
+                            self.grow(t, pooled(cur[k]))
                 self.evict()
 
     def tensors(self, texts, device, rows=None):
@@ -451,11 +459,12 @@ class Labeller:
 
 
 class Chain:
-    def __init__(self, n, s2=None, brief="", run=None, chain=None, judge=None, stores=(), taken=(), device="cuda", rate=40, base=1 / 30, hold=3, lag=20, band=0.3, cool=50, top=32.0, seed=0, embedder=embed):
+    def __init__(self, n, s2=None, brief="", run=None, chain=None, judge=None, stores=(), taken=(), share=(), device="cuda", rate=40, base=1 / 30, hold=3, lag=20, band=0.3, cool=50, top=32.0, seed=0, embedder=embed):
         self.n, self.s2, self.brief, self.dev, self.run = n, s2, brief, torch.device(device), Path(run) if run else None
         self.base, self.need, self.lag, self.band, self.cool, self.top, self.embedder = base, hold, lag, band, cool, top, embedder
         self.rng = np.random.default_rng([seed, 41])
         self.lab = Labeller(s2, self.run / "store" if self.run else None, brief, rate=rate)
+        self.share = tuple(share)
         for p in stores:
             self.lab.load(p)
         self.chains, self.asks, key = [], {}, frozenset(taken)
@@ -597,6 +606,8 @@ class Chain:
                     if q["kind"] != "counter" and q["text"] not in texts:
                         texts.append(q["text"])
                         kinds.append(q["kind"])
+            for d in self.share:
+                self.lab.load(d)
             cur, prev, lab, groups = self.lab.tensors(texts, self.dev)
             if len(lab) < 64 or not (lab == 1).any():
                 return None

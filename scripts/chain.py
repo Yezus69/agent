@@ -110,8 +110,9 @@ def label(a):
 def fit(a):
     import torch
 
-    lab = Labeller()
-    lab.load(a.store)
+    lab = Labeller(cap=10 ** 6)
+    for st in a.store.split(","):
+        lab.load(st)
     chain = json.loads(Path(a.chain).read_text()) if a.chain else None
     texts = [q["text"] for q in chain["conditions"] if q["kind"] != "counter"] if chain else list(lab.kinds)
     kinds = [lab.kinds.get(t, "frame") for t in texts]
