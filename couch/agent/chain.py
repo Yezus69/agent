@@ -627,10 +627,10 @@ class Labeller:
 
 class Chain:
     def __init__(self, n, s2=None, brief="", run=None, chain=None, judge=None, stores=(), taken=(), share=(), device="cuda", rate=40, base=1 / 30, hold=3, lag=20, band=0.3, cool=50, top=32.0, seed=0, embedder=embed,
-                 objects=(), pw=2.0, ph=48.0, gamma=0.998, boxes=0.5, flip=mirror, compact=True, verify=False):
+                 objects=(), pw=2.0, ph=48.0, gamma=0.998, boxes=0.5, flip=mirror, compact=True, verify=False, pot=False):
         self.n, self.s2, self.brief, self.dev, self.run = n, s2, brief, torch.device(device), Path(run) if run else None
         self.base, self.need, self.lag, self.band, self.cool, self.top, self.embedder = base, hold, lag, band, cool, top, embedder
-        self.verify, self.pending = verify, [None] * n
+        self.verify, self.pending, self.pot = verify, [None] * n, pot
         self.rng = np.random.default_rng([seed, 41])
         self.lab = Labeller(s2, self.run / "store" if self.run else None, brief, rate=rate, objects=self.run / "objects" if self.run else None, boxes=boxes, device=str(self.dev), compact=compact)
         self.share, self.flip, self.ver, self.built = tuple(share), flip, 0, 0
@@ -807,12 +807,17 @@ class Chain:
                 self.best[i] = {}
             objs = {int(c["obj"][k]) for k in range(self.stage[i], K) if 0 <= c["obj"][k] < len(spots)} if alive[i] and not d[i] else set()
             vs = {j: min(size[i, j] / self.ph, 1.0) for j in objs}
+            if self.pot:
+                v = max(vs.values(), default=0.0)
+                r[i] += self.pw * (v - self.phi[i]) if alive[i] and not d[i] else 0.0
+                self.phi[i] = v
+                vs = {}
             for j, v in vs.items():
                 b = self.best[i].get(j, 0.0)
                 if v > b:
                     r[i] += self.pw * (v - b)
                     self.best[i][j] = v
-            self.phi[i] = max(vs.values(), default=0.0)
+            self.phi[i] = self.phi[i] if self.pot else max(vs.values(), default=0.0)
             if stars[i] >= 0:
                 if 0 <= self.smax[i] < stars[i]:
                     self.taken[i] = self.taken[i] | {c["star"]}

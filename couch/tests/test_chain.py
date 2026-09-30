@@ -205,6 +205,23 @@ def test_object_potential():
     np.testing.assert_allclose(np.array(r)[:, 0], [0, 0.5, 0.5, 1.0, 0, 0, 2.0], atol=1e-6)
 
 
+def test_object_hold():
+    c, j = rig()
+    b = Box(2)
+    c.spots, c.names, c.pot = [b], [b.text], True
+    c.chains[0]["obj"] = np.array([0] + [-1] * (len(c.chains[0]["conditions"]) - 1))
+    c.pw, c.ph = 2.0, 48.0
+    r = [tick(c)[0].copy()]
+    for h in (12.0, 24.0, 96.0, 6.0):
+        b.h[:] = h
+        r.append(tick(c)[0].copy())
+    b.h[:] = 48.0
+    r.append(tick(c)[0].copy())
+    r.append(tick(c, d=(1, 0))[0].copy())
+    r.append(tick(c)[0].copy())
+    np.testing.assert_allclose(np.array(r)[:, 0], [0, 0.5, 0.5, 1.0, -1.75, 1.75, 0, 2.0], atol=1e-6)
+
+
 OBJ = dict(CHAIN, conditions=[dict(CHAIN["conditions"][0], object="the red door"), dict(CHAIN["conditions"][1], object="the thing")] + CHAIN["conditions"][2:])
 
 
