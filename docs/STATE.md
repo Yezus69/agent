@@ -88,6 +88,7 @@ Tonight's runs (runs/e1..e6, both 4090s, 24 envs each, from r5a; telemetry only 
   E20 (from E18b's 40-min checkpoint, before the leak): 18/22 and 15/23 course episodes within 300, 35 and 28 near-post ticks per
   episode, pit pounds 1.5 and 7.5, pounds near the post 8 and 7 (two within 52-82 units of its axis), post pounds 0.
   E21 (1d1ec17, ../agent_run16) = E20 continued with the ordering rule.
+- Built but not run in-game: `--explore RATE` archives and mutates 8-30 tick near-objective segments, replays them without PPO ratios, and retains them for SIL; CPU tests only. The old frontier duration flag is now `--frontier-explore`.
 
 Known dead weight: the world-model `Return`/`Frontier` path substitutes actions and records the policy's log-prob (wrong behaviour
 policy for PPO); do not combine it with --learn.

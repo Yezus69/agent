@@ -83,7 +83,7 @@ class PPO:
         self.rows = []
         self.sealed = False
 
-    def add(self, tok, prev, act, lp, v, r, done, first, on, goal=None, event=None, h=None, floor=None, stay=None):
+    def add(self, tok, prev, act, lp, v, r, done, first, on, goal=None, event=None, h=None, floor=None, stay=None, imitate=None):
         n, dev = tok.shape[0], tok.device
         goal = torch.zeros(n, self.net.cfg["goal"], device=dev) if goal is None else torch.as_tensor(goal, device=dev, dtype=torch.float32)
         event = torch.zeros(n, device=dev, dtype=torch.bool) if event is None else torch.as_tensor(event, device=dev, dtype=torch.bool)
@@ -93,6 +93,8 @@ class PPO:
         row = tuple(x.detach().clone() for x in row)
         self.buf.append(row)
         saved = {k: row[j].to("cpu", copy=True) for k, j in (("tok", 0), ("prev", 1), ("act", 2), ("r", 5), ("done", 6), ("first", 7), ("on", 8), ("goal", 9))}
+        if imitate is not None:
+            saved["imitate"] = torch.as_tensor(imitate, device=dev, dtype=torch.bool).detach().to("cpu", copy=True)
         saved["h"] = torch.zeros(n, self.net.cfg["hid"]) if h is None else h.detach().reshape(n, -1).to("cpu", copy=True)
         self.history.append(saved)
         self.rows.append((saved, h is None))
@@ -163,15 +165,17 @@ class PPO:
             seg = self.sil[int(torch.randint(len(self.sil), ()))]
             t = max(0, len(seg["r"]) - 128) if j < 4 else int(torch.randint(max(1, len(seg["r"]) - 128 + 1), ()))
             part = {}
-            for k in ("tok", "prev", "act", "first", "on", "goal", "ret"):
+            for k in ("tok", "prev", "act", "first", "goal", "ret"):
                 x = seg[k][t:t + 128]
                 part[k] = torch.cat([x, x.new_zeros(128 - len(x), *x.shape[1:])])
+            x = seg.get("imitate", seg["on"])[t:t + 128]
+            part["imitate"] = torch.cat([x, x.new_zeros(128 - len(x), *x.shape[1:])])
             batch.append(part)
             hs.append(seg["h"][t])
-        tok, prev, act, first, on, goal, ret = [torch.stack([part[k] for part in batch], 1).to(dev) for k in ("tok", "prev", "act", "first", "on", "goal", "ret")]
+        tok, prev, act, first, goal, ret, imitate = [torch.stack([part[k] for part in batch], 1).to(dev) for k in ("tok", "prev", "act", "first", "goal", "ret", "imitate")]
         h = torch.stack(hs)[None].to(dev)
         s, b, v = unroll(self.net, tok, prev, h, first, goal)
-        m, n = on.float(), on.sum().clamp(min=1)
+        m, n = imitate.float(), imitate.sum().clamp(min=1)
         adv = (ret - v).clamp(min=0)
         loss = self.sil_w * ((-logp(s, b, act) * adv.detach().clamp(max=5) + 0.5 * adv.square()) * m).sum() / n
         self.opt.zero_grad()
@@ -222,7 +226,9 @@ class PPO:
         for _ in range(self.epochs):
             s, b, val, ahead, y = unroll(self.net, tok, prev, self.h0, first, goal, aux=True, states=True)
             self._states(y)
-            ratio = (logp(s, b, act, floor, prev, stay) - lp).exp()
+            now = logp(s, b, act, floor, prev, stay)
+            ratio = torch.ones_like(now)
+            ratio[on] = (now[on] - lp[on]).exp()
             pg = -torch.min(ratio * adv, ratio.clamp(1 - self.clip, 1 + self.clip) * adv)
             vl = (val - ret) ** 2
             k = kl(s, b, s0, b0)

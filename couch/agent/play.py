@@ -130,9 +130,11 @@ def log(run, row):
         fh.write(json.dumps(row) + "\n")
 
 
-def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None, ppo=None, task=None, save=None, save_every=20, delay=0, hold=0.0, babble=0.0, world=None, chain=None, refit=0.0, revise=0.0, keep=600, snap=10.0, pipe=False, base=None):
+def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None, ppo=None, task=None, save=None, save_every=20, delay=0, hold=0.0, babble=0.0, world=None, chain=None, refit=0.0, revise=0.0, keep=600, snap=10.0, pipe=False, base=None, explore=None):
     if pipe and (delay or hold):
         raise ValueError("pipe does not combine with delay or hold")
+    if explore is not None and (delay or hold):
+        raise ValueError("explore does not combine with delay or hold")
     pipe = pipe and hasattr(env, "send") and hasattr(env, "recv")
     run, dev, n = Path(run), torch.device(device), env.n
     buttons = getattr(env, "buttons", ())
@@ -205,11 +207,27 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                 act = torch.where(torch.as_tensor(own, device=dev)[:, None], act, base.sample(sb, bb, temperature, gen))
             if world is not None:
                 act = world(act, tok, patches, d, live, seen)
+            exploring = np.zeros(n, bool)
+            feats = None
+            if explore is not None:
+                feats = F.normalize(patches.float().mean(1), dim=-1).cpu().numpy()
+                for i in range(n):
+                    if d[i] or (not near[i] and explore.away[i] >= 5):
+                        explore.abort(i)
+                    if near[i] and not d[i] and live[i]:
+                        explore.propose(i, feats[i])
+                    a = explore.act(i)
+                    if a is not None and not d[i] and live[i]:
+                        act[i] = torch.as_tensor(a, device=dev, dtype=act.dtype)
+                        exploring[i] = True
             sync()
             c2 = time.perf_counter()
             if ppo:
-                ready = pending is not None and ppo.add(*pending, r, end | d, *pending_tail[:2], goal=pending_tail[2], event=ev, h=pending_tail[3], floor=pending_tail[4], stay=pending_tail[5])
+                extra = {} if pending is None or len(pending_tail) == 6 else {"imitate": pending_tail[6]}
+                ready = pending is not None and ppo.add(*pending, r, end | d, *pending_tail[:2], goal=pending_tail[2], event=ev, h=pending_tail[3], floor=pending_tail[4], stay=pending_tail[5], **extra)
                 for i, back, reward in confirmations:
+                    if explore is not None:
+                        explore.credit(i, back)
                     if ppo.late(i, back, reward):
                         ppo.keep(i, 600)
                     else:
@@ -232,7 +250,8 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     fresh = False
                 _, _, _, hp2 = ppo.prior.step(tok, prev, goal, hp)
                 on = np.asarray(task.active(), bool) | (stage >= 1)
-                pending, pending_tail = (tok, prev, act, logp(st, bt, act, fl, prev, sy), v), (d.copy(), on, goal, h, fl, sy)
+                tail = (d.copy(), on & ~exploring, goal, h, fl, sy)
+                pending, pending_tail = (tok, prev, act, logp(st, bt, act, fl, prev, sy), v), tail if explore is None else tail + (on | exploring,)
             pad[:] = 0
             pad[:, :act.shape[1]] = act.cpu().numpy()
             babbled = np.zeros(n, bool)
@@ -241,6 +260,9 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                 babbled = bo & np.asarray(task.active(), bool)
                 pad[babbled] = pb[babbled]
                 act = torch.as_tensor(pad[:, :act.shape[1]], device=dev, dtype=act.dtype)
+            if explore is not None:
+                for i in range(n):
+                    explore.observe(i, feats[i], pad[i, :act.shape[1]], near[i], chain.phi[i])
             lv = torch.as_tensor(live, device=dev)
             h, prev = torch.where(lv[None, :, None], h2, h), torch.where(lv[:, None], act, prev)
             if base is not None:
@@ -282,6 +304,8 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     if revise and last - revised >= revise * 60:
                         revised = last
                         chain.revise()
+                if explore is not None:
+                    row["explore"] = explore.stats()
                 if save and snap and last - snapped >= snap * 60:
                     snapped = last
                     ck = run / "ck"
