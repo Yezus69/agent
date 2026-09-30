@@ -434,7 +434,7 @@ class Labeller:
 
 
 class Chain:
-    def __init__(self, n, s2=None, brief="", run=None, chain=None, judge=None, stores=(), taken=(), device="cuda", rate=40, base=1 / 300, hold=3, lag=20, band=0.3, cool=50, top=32.0, seed=0, embedder=embed):
+    def __init__(self, n, s2=None, brief="", run=None, chain=None, judge=None, stores=(), taken=(), device="cuda", rate=40, base=1 / 100, hold=3, lag=20, band=0.3, cool=50, top=32.0, seed=0, embedder=embed):
         self.n, self.s2, self.brief, self.dev, self.run = n, s2, brief, torch.device(device), Path(run) if run else None
         self.base, self.need, self.lag, self.band, self.cool, self.top, self.embedder = base, hold, lag, band, cool, top, embedder
         self.rng = np.random.default_rng([seed, 41])
