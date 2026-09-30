@@ -299,8 +299,8 @@ def test_add_legacy_goal_and_event_copy():
     ready = ppo.add(tok[0], prev[0], prev[0], torch.zeros(2), torch.zeros(2), [0, 0], [False, False], first[0], [True, True], goal[0], event=event, h=h)
     event.zero_()
     tok.zero_()
-    assert ready and ppo.buf[0][-1].tolist() == [True, False]
-    assert torch.equal(ppo.buf[0][-2], goal[0]) and ppo.history[0]["tok"].abs().sum() > 0
+    assert ready and ppo.buf[0][-2].tolist() == [True, False]
+    assert torch.equal(ppo.buf[0][-3], goal[0]) and ppo.history[0]["tok"].abs().sum() > 0
 
 
 def test_floor_sampling_matches_logp():
@@ -318,3 +318,17 @@ def test_floor_sampling_matches_logp():
     want = torch.stack([ps[0].log() + q[0].log() + (1 - q[1]).log() + q[2].log(), ps[3].log() + (1 - q[0]).log() + q[1].log() + (1 - q[2]).log(), ps[7].log() + q.log().sum()])
     assert torch.allclose(lp, want, atol=1e-5)
     assert torch.allclose(logp(stick, btn, torch.tensor([[2, 1, 0, 1]]), 0.0), logp(stick, btn, torch.tensor([[2, 1, 0, 1]])))
+
+
+def test_per_env_floor():
+    import torch
+    from couch.agent.policy import Policy
+    from couch.agent.ppo import logp
+    stick, btn = torch.zeros(2, 25), torch.full((2, 3), -20.0)
+    fl = torch.tensor([0.0, 0.1])
+    g = torch.Generator().manual_seed(3)
+    acts = torch.stack([Policy.sample(stick, btn, 1.0, g, fl) for _ in range(4000)])
+    assert (acts[:, 0, 1:] == 0).all() and abs(float(acts[:, 1, 1:].float().mean()) - 0.1) < 0.02
+    a = torch.tensor([[3, 1, 0, 0], [3, 1, 0, 0]])
+    lp = logp(stick, btn, a, fl)
+    assert lp[0] < -15 and abs(float(lp[1]) - float(torch.log(torch.tensor(1 / 25)) + torch.log(torch.tensor(0.1)) + 2 * torch.log(torch.tensor(0.9)))) < 1e-4

@@ -5,13 +5,14 @@ import torch
 import torch.nn.functional as F
 
 
-def logp(stick, btn, act, floor=0.0):
+def logp(stick, btn, act, floor=None):
     b = act[..., 1:].float()
-    if not floor:
+    if floor is None or (not torch.is_tensor(floor) and not floor):
         s = F.log_softmax(stick.float(), -1).gather(-1, act[..., :1]).squeeze(-1)
         return s + (b * F.logsigmoid(btn.float()) + (1 - b) * F.logsigmoid(-btn.float())).sum(-1)
-    s = (F.softmax(stick.float(), -1) * (1 - floor) + floor / stick.shape[-1]).gather(-1, act[..., :1]).squeeze(-1).log()
-    q = floor + (1 - 2 * floor) * torch.sigmoid(btn.float())
+    f = torch.as_tensor(floor, device=stick.device, dtype=torch.float32)[..., None]
+    s = (F.softmax(stick.float(), -1) * (1 - f) + f / stick.shape[-1]).gather(-1, act[..., :1]).squeeze(-1).log()
+    q = f + (1 - 2 * f) * torch.sigmoid(btn.float())
     return s + (b * q.log() + (1 - b) * (1 - q).log()).sum(-1)
 
 
@@ -72,11 +73,12 @@ class PPO:
         self.h0, self.hp0, self.buf = h.detach().clone(), hp.detach().clone(), []
         self.rows = []
 
-    def add(self, tok, prev, act, lp, v, r, done, first, on, goal=None, event=None, h=None):
+    def add(self, tok, prev, act, lp, v, r, done, first, on, goal=None, event=None, h=None, floor=None):
         n, dev = tok.shape[0], tok.device
         goal = torch.zeros(n, self.net.cfg["goal"], device=dev) if goal is None else torch.as_tensor(goal, device=dev, dtype=torch.float32)
         event = torch.zeros(n, device=dev, dtype=torch.bool) if event is None else torch.as_tensor(event, device=dev, dtype=torch.bool)
-        row = (tok.half(), prev.long(), act.long(), lp, v, torch.as_tensor(r, device=dev, dtype=torch.float32), torch.as_tensor(done, device=dev, dtype=torch.bool), torch.as_tensor(first, device=dev, dtype=torch.bool), torch.as_tensor(on, device=dev, dtype=torch.bool), goal, event)
+        floor = torch.zeros(n, device=dev) if floor is None else torch.as_tensor(floor, device=dev, dtype=torch.float32).expand(n)
+        row = (tok.half(), prev.long(), act.long(), lp, v, torch.as_tensor(r, device=dev, dtype=torch.float32), torch.as_tensor(done, device=dev, dtype=torch.bool), torch.as_tensor(first, device=dev, dtype=torch.bool), torch.as_tensor(on, device=dev, dtype=torch.bool), goal, event, floor)
         row = tuple(x.detach().clone() for x in row)
         self.buf.append(row)
         saved = {k: row[j].to("cpu", copy=True) for k, j in (("tok", 0), ("prev", 1), ("act", 2), ("r", 5), ("done", 6), ("first", 7), ("on", 8), ("goal", 9))}
@@ -102,7 +104,7 @@ class PPO:
         if not any(missing for _, missing in self.rows):
             return
         if y is None:
-            tok, prev, _, _, _, _, _, first, _, goal, _ = [torch.stack(x) for x in zip(*self.buf)]
+            tok, prev, _, _, _, _, _, first, _, goal, _, _ = [torch.stack(x) for x in zip(*self.buf)]
             y, _ = self.net.features(tok, prev, goal, self.h0, first)
         hs = torch.cat([self.h0, y[:-1]]).detach().cpu()
         for t, (row, missing) in enumerate(self.rows):
@@ -144,7 +146,7 @@ class PPO:
         s, b, v = unroll(self.net, tok, prev, h, first, goal)
         m, n = on.float(), on.sum().clamp(min=1)
         adv = (ret - v).clamp(min=0)
-        loss = self.sil_w * ((-logp(s, b, act, getattr(self.net, "floor", 0.0)) * adv.detach().clamp(max=5) + 0.5 * adv.square()) * m).sum() / n
+        loss = self.sil_w * ((-logp(s, b, act) * adv.detach().clamp(max=5) + 0.5 * adv.square()) * m).sum() / n
         self.opt.zero_grad()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(self.net.parameters(), 1.0)
@@ -152,7 +154,7 @@ class PPO:
         return {"sil_loss": float(loss.detach()), "sil_adv": float((adv.detach() * m).sum() / n)}
 
     def update(self, v_last):
-        tok, prev, act, lp, v, r, done, first, on, goal, event = [torch.stack(x) for x in zip(*self.buf)]
+        tok, prev, act, lp, v, r, done, first, on, goal, event, floor = [torch.stack(x) for x in zip(*self.buf)]
         target, valid = future(event, done)
         am = valid.float() * on[..., None]
         an = am.sum().clamp(min=1)
@@ -176,7 +178,7 @@ class PPO:
         for _ in range(self.epochs):
             s, b, val, ahead, y = unroll(self.net, tok, prev, self.h0, first, goal, aux=True, states=True)
             self._states(y)
-            ratio = (logp(s, b, act, getattr(self.net, "floor", 0.0)) - lp).exp()
+            ratio = (logp(s, b, act, floor) - lp).exp()
             pg = -torch.min(ratio * adv, ratio.clamp(1 - self.clip, 1 + self.clip) * adv)
             vl = (val - ret) ** 2
             k = kl(s, b, s0, b0)
