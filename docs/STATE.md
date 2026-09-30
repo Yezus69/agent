@@ -88,6 +88,16 @@ Tonight's runs (runs/e1..e6, both 4090s, 24 envs each, from r5a; telemetry only 
   E20 (from E18b's 40-min checkpoint, before the leak): 18/22 and 15/23 course episodes within 300, 35 and 28 near-post ticks per
   episode, pit pounds 1.5 and 7.5, pounds near the post 8 and 7 (two within 52-82 units of its axis), post pounds 0.
   E21 (1d1ec17, ../agent_run16) = E20 continued with the ordering rule.
+- 07:00-10:30: approach target = the next two grounded conditions' objects (a revision's 'grassy starting patch' object saturated
+  closeness at the spawn; the star through the closed gate pulled Mario to the fence). Consults (Sol xhigh, Astra xhigh, blind): Astra
+  found that a verification returning after a death was dropped (a pound then a Chomp bite = no pay; fixed 216ab99); both proposed
+  search over own experience near the bottleneck. Sol built `--explore` (34d843e; review fixed a pad-width crash): archive of own
+  8-30 tick near-objective pad segments, replay of mutated copies from similar starts, explorer ticks imitated by SIL but kept out of
+  PPO ratios. E24b (explorer 0.1) vs E23a (same policy, no explorer): pounds within 300 units of the post 0.89 vs 0.25 per course
+  episode, closest pound starts 52/69 vs 106 units from the post axis; still 0 on the post. E24b crashed at minute 50: a share refit
+  loaded DINOv3 lazily in the labeller thread and transformers' bfloat16 load flipped torch's global default dtype under the main
+  thread (fixed ac54d92: encoder warmed in the main thread). Label-store lists trimmed to recent stores (20 -> ~10 min startup).
+  E26 (ac54d92, ../agent_run20): explorer on both arms (a from E25a at 0.2, b from E24b at 0.1).
 - Built but not run in-game: `--explore RATE` archives and mutates 8-30 tick near-objective segments, replays them without PPO ratios, and retains them for SIL; CPU tests only. The old frontier duration flag is now `--frontier-explore`.
 
 Known dead weight: the world-model `Return`/`Frontier` path substitutes actions and records the policy's log-prob (wrong behaviour
