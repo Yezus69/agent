@@ -767,7 +767,7 @@ class Chain:
                 if v > b:
                     r[i] += self.pw * (v - b)
                     self.best[i][j] = v
-            self.phi[i] = self.pw * max(vs.values(), default=0.0)
+            self.phi[i] = max(vs.values(), default=0.0)
             if stars[i] >= 0:
                 if 0 <= self.smax[i] < stars[i]:
                     self.taken[i] = self.taken[i] | {c["star"]}
