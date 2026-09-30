@@ -327,7 +327,7 @@ def patches(jpgs, device, fallback=None, chunk=256):
     for a in range(0, len(idx), chunk):
         part = idx[a:a + chunk]
         for k, v in zip(part, encode(np.stack([unjpg(jpgs[k]) for k in part]), device).cpu().numpy()):
-            out[k] = v
+            out[k] = v.copy()
     return [o if o is not None else fallback[k] for k, o in enumerate(out)]
 
 
@@ -551,7 +551,7 @@ class Labeller:
         for f in sorted(self.objects.glob("*/part_*.npz")):
             z = np.load(f)
             name, box, src, j, o = str(z["name"]), z["box"], z["src"], z["jpg"], z["off"]
-            cur = z["cur"] if "cur" in z.files else patches([j[o[k]:o[k + 1]].tobytes() for k in range(len(src))], self.device)
+            cur = [x.copy() for x in z["cur"]] if "cur" in z.files else patches([j[o[k]:o[k + 1]].tobytes() for k in range(len(src))], self.device)
             self.want(name)
             with self.lock:
                 for k in range(len(src)):
@@ -569,7 +569,7 @@ class Labeller:
             z = np.load(f)
             lab, why, src, j, o, bj, bo = (z[k] for k in ("lab", "why", "src", "jpg", "off", "bjpg", "boff"))
             if "cur" in z.files:
-                cur, prev = z["cur"], z["prev"]
+                cur, prev = [x.copy() for x in z["cur"]], [x.copy() for x in z["prev"]]
             else:
                 cur = patches([j[o[k]:o[k + 1]].tobytes() for k in range(len(src))], self.device)
                 prev = patches([bj[bo[k]:bo[k + 1]].tobytes() for k in range(len(src))], self.device, cur)
