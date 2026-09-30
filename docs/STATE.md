@@ -28,6 +28,7 @@ Throughput: JPEG round trip on the GPU (plain torch replica of cv2), 24 envs 250
 runs/k1/hud/reader_v6.pt --learn <out> --chain <json> --judge <pt> --stores <dir> --star 100 --death 1`; frozen eval adds `--no-s2`.
 Score post interactions from evaluation-only telemetry: `scripts/score.py <run>` (pounds_on_post, released, stars). Parent r5a (64 eps):
 49 course, 43 plateau, 18 within 300 of the post, 2 on top, 0 pounds, 0 releases, 0 stars.
+Lock-step `--pipe` overlaps game steps with inference using one-tick action latency; CPU FakeEnv tests cover alignment and resets. Throughput and gameplay with it are unmeasured.
 Known dead weight: the world-model `Return`/`Frontier` path substitutes actions and records the policy's log-prob (wrong behaviour
 policy for PPO); do not combine it with --learn.
 

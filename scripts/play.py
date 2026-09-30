@@ -261,6 +261,7 @@ def arguments():
     p.add_argument("--minutes", type=float, required=True)
     p.add_argument("--envs", type=int, default=16)
     p.add_argument("--realtime", action="store_true")
+    p.add_argument("--pipe", action="store_true", help="lock-step only: overlap the game step with inference using one-tick action latency")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--episodes", type=int, default=0)
     p.add_argument("--film", type=int, default=4)
@@ -320,6 +321,8 @@ def arguments():
 if __name__ == "__main__":
     p = arguments()
     args = p.parse_args()
+    if args.pipe and (args.realtime or args.delay or args.hold):
+        p.error("--pipe is lock-step only and does not combine with --delay or --hold")
     if args.learn and not args.task:
         p.error("--learn needs --task")
     if args.chain and not args.task:
@@ -404,7 +407,7 @@ if __name__ == "__main__":
             chain = Chain(env.n, s2, yaml.safe_load(Path(args.brief).read_text())["brief"].strip(), run, None if args.chain == "ask" else args.chain, args.judge,
                           [x for x in args.stores.split(",") if x], rate=0 if args.no_s2 else args.rate, seed=args.seed)
         out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=watch, ppo=ppo, task=task, save=args.learn, delay=args.delay, hold=args.hold, babble=args.babble, world=world,
-                  chain=chain, refit=0.0 if args.no_s2 else args.refit, revise=0.0 if args.no_s2 else args.revise)
+                  chain=chain, refit=0.0 if args.no_s2 else args.refit, revise=0.0 if args.no_s2 else args.revise, pipe=args.pipe)
         if chain is not None:
             chain.close()
         if args.realtime:

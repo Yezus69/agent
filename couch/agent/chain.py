@@ -203,6 +203,11 @@ def fit_judge(cur, prev, labels, texts, kinds, groups=None, steps=None, batch=12
     return j.state() | {"held": ho.tolist()}
 
 
+def pooled(cur):
+    f = np.asarray(cur, np.float32).mean(0)
+    return f / (np.linalg.norm(f) + 1e-6)
+
+
 def board(rows, pair):
     h, w = rows[0][0].shape[:2]
     img = Image.new("RGB", ((2 if pair else 1) * w, len(rows) * (h + 14)))
@@ -248,10 +253,11 @@ def parse_look(a):
 
 
 class Labeller:
-    def __init__(self, s2=None, path=None, game="", cap=6000, rate=40, per=4, wait=60.0, every=180.0, queue=128, inflight=12):
+    def __init__(self, s2=None, path=None, game="", cap=6000, rate=40, per=4, wait=60.0, every=180.0, queue=128, inflight=12, focus=0.7, seed=0):
         self.s2, self.game, self.cap, self.rate, self.per, self.wait, self.every, self.inflight = s2, game, cap, rate, per, wait, every, inflight
         self.path = Path(path) if path else None
-        self.q = {w: deque(maxlen=queue) for w in WHY}
+        self.q = {w: deque(maxlen=4 * queue if w == "random" else queue) for w in WHY}
+        self.focus, self.rng, self.bank = focus, np.random.default_rng([seed, 43]), None
         self.audits, self.looks, self.jobs, self.sent = deque(maxlen=64), deque(), [], deque()
         self.store, self.hist, self.conf, self.kinds = [], {}, {}, {}
         self.calls = {"sheet": 0, "look": 0, "audit": 0, "failed": 0}
@@ -263,7 +269,7 @@ class Labeller:
 
     def offer(self, i, tick, frame, cur, prev, why, conds, before=None, src=None):
         with self.lock:
-            self.q[why].append({"now": frame, "before": before, "cur": cur, "prev": prev, "why": why, "conds": tuple(conds), "src": src or f"env{i}:{tick}", "t": time.time(), "lab": {}, "wait": 0})
+            self.q[why].append({"now": frame, "before": before, "cur": cur, "prev": prev, "why": why, "conds": tuple(conds), "src": src or f"env{i}:{tick}", "t": time.time(), "lab": {}, "wait": 0, "f": pooled(cur)})
 
     def audit(self, i, tick, cond, frame, cur, prev, before=None):
         with self.lock:
@@ -318,6 +324,9 @@ class Labeller:
             if head is None:
                 return None
             batch = [s for q in self.q.values() for s in q if s["conds"] == head["conds"]][:self.per]
+            if head["why"] == "random" and self.bank is not None and self.rng.random() < self.focus:
+                cand = [s for s in self.q["random"] if s["conds"] == head["conds"]]
+                batch = [cand[k] for k in np.argsort(-(np.stack([s["f"] for s in cand]) @ self.bank.T).max(1))[:self.per]]
             if len(batch) < self.per and not self.flush and now - min(s["t"] for s in batch) < self.wait:
                 return None
             for w, q in self.q.items():
@@ -374,7 +383,12 @@ class Labeller:
         with self.lock:
             self.kinds |= dict(s["conds"])
             self.store.append(row)
+            if 1 in row["lab"].values():
+                self.grow([pooled(row["cur"])])
             self.evict()
+
+    def grow(self, fs):
+        self.bank = np.stack(fs) if self.bank is None else np.vstack([self.bank] + [f[None] for f in fs])
 
     def evict(self):
         while len(self.store) > self.cap:
@@ -411,6 +425,9 @@ class Labeller:
                 self.kinds |= json.loads(str(z["kinds"]))
                 self.store.extend({"cur": cur[k], "prev": prev[k], "lab": json.loads(str(lab[k])), "why": str(why[k]), "src": str(src[k]), "jpg": j[o[k]:o[k + 1]].tobytes(),
                                    "bjpg": bj[bo[k]:bo[k + 1]].tobytes(), "saved": True} for k in range(len(src)))
+                pos = [k for k in range(len(src)) if 1 in json.loads(str(lab[k])).values()]
+                if pos:
+                    self.grow([pooled(cur[k]) for k in pos])
                 self.evict()
 
     def tensors(self, texts, device, rows=None):
@@ -434,7 +451,7 @@ class Labeller:
 
 
 class Chain:
-    def __init__(self, n, s2=None, brief="", run=None, chain=None, judge=None, stores=(), taken=(), device="cuda", rate=40, base=1 / 100, hold=3, lag=20, band=0.3, cool=50, top=32.0, seed=0, embedder=embed):
+    def __init__(self, n, s2=None, brief="", run=None, chain=None, judge=None, stores=(), taken=(), device="cuda", rate=40, base=1 / 30, hold=3, lag=20, band=0.3, cool=50, top=32.0, seed=0, embedder=embed):
         self.n, self.s2, self.brief, self.dev, self.run = n, s2, brief, torch.device(device), Path(run) if run else None
         self.base, self.need, self.lag, self.band, self.cool, self.top, self.embedder = base, hold, lag, band, cool, top, embedder
         self.rng = np.random.default_rng([seed, 41])

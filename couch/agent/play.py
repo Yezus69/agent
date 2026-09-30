@@ -130,7 +130,10 @@ def log(run, row):
         fh.write(json.dumps(row) + "\n")
 
 
-def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None, ppo=None, task=None, save=None, save_every=20, delay=0, hold=0.0, babble=0.0, world=None, chain=None, refit=0.0, revise=0.0, keep=600, snap=10.0):
+def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None, ppo=None, task=None, save=None, save_every=20, delay=0, hold=0.0, babble=0.0, world=None, chain=None, refit=0.0, revise=0.0, keep=600, snap=10.0, pipe=False):
+    if pipe and (delay or hold):
+        raise ValueError("pipe does not combine with delay or hold")
+    pipe = pipe and hasattr(env, "send") and hasattr(env, "recv")
     run, dev, n = Path(run), torch.device(device), env.n
     buttons = getattr(env, "buttons", ())
     bab = Babble(n, env.factors, [b.startswith("C_") for b in buttons] + [False] * (len(env.factors) - 1 - len(buttons)), babble, seed) if babble else None
@@ -147,6 +150,9 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
     hp, pending, fresh = h.clone(), None, True
     goal, ev, stage, total, fitted, snapped, revised = None, np.zeros(n, bool), np.zeros(n, int), 0, time.time(), time.time(), time.time()
     frames = env.step(pad)
+    if pipe:
+        d, frames = env.dones(), frames.copy()
+    babbled = np.zeros(n, bool)
     queue, sent, lag, late = [pad.copy() for _ in range(delay)], pad.copy(), np.random.default_rng(seed + 1), np.zeros(n, bool)
     last = time.time()
     clock = {k: [] for k in ("see", "net", "rec", "step")}
@@ -154,9 +160,17 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
     try:
         while time.time() - t0 < minutes * 60 and not (episodes and done >= episodes) and not (run / "STOP").exists():
             c0 = time.perf_counter()
-            d, live = env.dones(), env.live()
+            if not pipe:
+                d = env.dones()
+            live = env.live()
             if watch:
                 watch(env.telem(), d)
+            if pipe:
+                pad[d], pad[d, 0] = 0, 12
+                sent = pad.copy()
+                sent_babbled = babbled & ~d
+                env.send(sent)
+                prev = torch.as_tensor(sent[:, :1 + len(net.buttons)], device=dev)
             for i in np.flatnonzero(d):
                 rec.close(i, {"ticks": int(etick[i])})
                 etick[i], done = 0, done + 1
@@ -215,7 +229,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     target += f"k{stage[i]}" if chain is not None else ""
                     rec.decision(i, etick[i], scene, target, frames[i])
                 if i < film and live[i] and etick[i] % stride == 0:
-                    rec.frame(i, etick[i], pad[i].copy(), frames[i], babbled[i])
+                    rec.frame(i, etick[i], (sent if pipe else pad)[i].copy(), frames[i], (sent_babbled if pipe else babbled)[i])
             etick += live
             total += int(live.sum())
             c4 = time.perf_counter()
@@ -223,7 +237,11 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                 queue.append(pad.copy())
                 late = (lag.random(n) < hold) & ~d
                 sent = np.where(late[:, None], sent, queue.pop(0))
-            frames = env.step(sent if delay or hold else pad)
+            if pipe:
+                frames = env.recv()
+                d, frames = env.dones(), frames.copy()
+            else:
+                frames = env.step(sent if delay or hold else pad)
             for k, a, b in (("see", c0, c1), ("net", c1, c2), ("rec", c2, c4), ("step", c4, time.perf_counter())):
                 clock[k].append(b - a)
             lat = env.latency_ms() if hasattr(env, "latency_ms") else None

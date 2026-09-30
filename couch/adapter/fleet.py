@@ -247,12 +247,18 @@ class ShardedFleet:
             out.append(c.recv())
         return out
 
-    def step(self, actions):
+    def send(self, actions):
         self._acts[:] = actions
         for c in self.conns:
             c.send(-1)
+
+    def recv(self):
         self.work_s = self._recv(self.conns)
         return self.frames
+
+    def step(self, actions):
+        self.send(actions)
+        return self.recv()
 
     def dones(self):
         return self._dones.copy()

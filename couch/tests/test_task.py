@@ -1,6 +1,7 @@
 import json
 
 import numpy as np
+import pytest
 import torch
 
 from couch.agent.reward import Task
@@ -100,18 +101,35 @@ class FakeEnv:
         self.w, self.run, self.n, self.T = w, run, w.n, T
         self.factors, self.buttons, self.frame_hw = [25, 2, 2, 2, 2, 2], BUTTONS, (240, 320)
         self.k, self.sent = 0, []
+        self.ticks, self.events, self.frames = [], [], self.w.frames()
+        self._dones = self.w.done[0].copy()
 
-    def step(self, pad):
+    def send(self, pad):
+        self.events.append("send")
         if self.k:
             self.sent.append(pad.copy())
-            self.w.t = min(self.k, self.T - 1)
+            self.ticks.append(self.k)
+        t = self.w.t
+        self.w.t = min(self.k, self.T - 1)
+        self.frames[:] = self.w.frames()
+        self.frames[:, 0, 0] = self.w.t % 256
+        self._dones[:] = self.w.done[self.w.t]
+        self.w.t = t
+
+    def recv(self):
+        self.events.append("recv")
+        self.w.t = min(self.k, self.T - 1)
         self.k += 1
         if len(self.sent) >= self.T:
             (self.run / "STOP").touch()
-        return self.w.frames()
+        return self.frames
+
+    def step(self, pad):
+        self.send(pad)
+        return self.recv()
 
     def dones(self):
-        return self.w.done[self.w.t]
+        return self._dones.copy()
 
     def live(self):
         return np.ones(self.n, bool)
@@ -124,7 +142,16 @@ class Eyes:
         return x.half(), x.mean(1).half()
 
 
-def test_fly_task(tmp_path):
+@pytest.mark.parametrize("kw", [{"delay": 1}, {"hold": 0.5}])
+def test_fly_pipe_delay(tmp_path, kw):
+    from couch.agent.play import fly
+
+    with pytest.raises(ValueError, match="pipe does not combine"):
+        fly(None, tmp_path, 1, None, device="cpu", pipe=True, **kw)
+
+
+@pytest.mark.parametrize("pipe", [False, True])
+def test_fly_task(tmp_path, monkeypatch, pipe):
     from couch.agent.play import fly
     from couch.agent.policy import Policy
     from couch.agent.ppo import PPO
@@ -139,8 +166,8 @@ def test_fly_task(tmp_path):
     net = Policy(BUTTONS, torch.zeros(768), torch.randn(768, 8) * 0.05, emb=16, hid=32)
     ppo = PPO(net, T=32)
     q = Task(n, w.read, tmp_path / "visits.jsonl", arm=10)
-    rec = {"samp": [], "add": []}
-    sample, add = net.sample, ppo.add
+    rec = {"samp": [], "add": [], "step": [], "frames": []}
+    sample, add, step = net.sample, ppo.add, net.step
 
     def spy_sample(*a):
         out = sample(*a)
@@ -148,19 +175,54 @@ def test_fly_task(tmp_path):
         return out
 
     def spy_add(*a, **k):
-        rec["add"].append((a[2].clone(), np.array(a[5]), np.array(a[8])))
+        rec["add"].append((a[2].clone(), np.array(a[5]), np.array(a[8]), a[3].clone(), np.array(a[6]), np.array(a[7]), a[1].clone()))
         return add(*a, **k)
 
-    net.sample, ppo.add = spy_sample, spy_add
-    fly(env, tmp_path, 5, net, film=1, device="cpu", eyes=Eyes(), ppo=ppo, task=q)
+    def spy_step(tok, prev, goal, h):
+        env.events.append("net")
+        out = step(tok, prev, goal, h)
+        rec["step"].append((prev.clone(), h.clone(), out[0].clone(), out[1].clone()))
+        return out
+
+    def spy_roundtrip(frames):
+        env.events.append("see")
+        rec["frames"].append(frames[:, 0, 0, 0].clone())
+        return frames
+
+    net.sample, ppo.add, net.step = spy_sample, spy_add, spy_step
+    monkeypatch.setattr("couch.agent.play.roundtrip", spy_roundtrip)
+    fly(env, tmp_path, 5, net, film=1, device="cpu", eyes=Eyes(), ppo=ppo, task=q, pipe=pipe)
     assert len(env.sent) == T and ppo.updates >= 8, (len(env.sent), ppo.updates)
     sent = np.stack(env.sent)[:, :, :6]
     samp = torch.stack(rec["samp"]).numpy()
-    assert (sent == samp).all()
-    acts = torch.stack([a for a, _, _ in rec["add"]]).numpy()
-    assert (acts == sent[:len(acts)]).all()
-    r = np.stack([x for _, x, _ in rec["add"]])
-    on = np.stack([x for _, _, x in rec["add"]])
+    want = samp.copy()
+    if pipe:
+        want[1:] = samp[:-1]
+        want[0] = 0
+        want[0, :, 0] = 12
+        want[w.done] = np.array([12, 0, 0, 0, 0, 0])
+        np.testing.assert_array_equal(torch.stack([x[0] for x in rec["step"]]).numpy(), sent)
+        assert env.events[2:] == [x for _ in range(T) for x in ("send", "see", "net", "recv")]
+    else:
+        assert env.events[2:] == [x for _ in range(T) for x in ("see", "net", "send", "recv")]
+    np.testing.assert_array_equal(sent, want)
+    assert env.ticks == list(range(1, T + 1))
+    np.testing.assert_array_equal(torch.stack(rec["frames"]).numpy(), np.repeat((np.arange(T) % 256)[:, None], n, axis=1))
+    acts = torch.stack([x[0] for x in rec["add"]]).numpy()
+    np.testing.assert_array_equal(acts, samp[:len(acts)])
+    from couch.agent.ppo import logp
+
+    for t, row in enumerate(rec["add"]):
+        torch.testing.assert_close(row[3], logp(*rec["step"][t][2:], rec["samp"][t]))
+        torch.testing.assert_close(row[6], rec["step"][t][0])
+    assert not rec["step"][150][1][:, 0].any()
+    np.testing.assert_array_equal(np.stack([x[4] for x in rec["add"]]), w.done[1:])
+    np.testing.assert_array_equal(np.stack([x[5] for x in rec["add"]]), w.done[:-1])
+    _, expected_r, _, expected_on = run(w, T, log=tmp_path / "expected.jsonl")
+    r = np.stack([x[1] for x in rec["add"]])
+    on = np.stack([x[2] for x in rec["add"]])
+    np.testing.assert_allclose(r, expected_r[1:])
+    np.testing.assert_array_equal(on, expected_on[:-1])
     assert r[:, 0].sum() >= 5 + 7 and r[:, 2].sum() == 0 and on[20:140, :2].all() and not on[:, 2].any(), (r.sum(0), on.mean(0))
     paid = np.flatnonzero(r[:, 0] > 0)
     assert on[paid, 0].all(), paid

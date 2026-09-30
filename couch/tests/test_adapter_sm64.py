@@ -135,6 +135,30 @@ def test_stick_cells():
     assert len(set(STICK.values())) == 17 and all(0 <= c < 25 for c in STICK.values())
 
 
+def test_sharded_fleet_send_recv():
+    from types import SimpleNamespace
+
+    from couch.adapter.fleet import ShardedFleet
+
+    calls = []
+    fleet = ShardedFleet.__new__(ShardedFleet)
+    fleet._acts = np.zeros((2, 3), np.int32)
+    fleet.frames = np.zeros((2, 4, 6, 3), np.uint8)
+    fleet.conns = [SimpleNamespace(send=lambda cmd, i=i: calls.append(("send", i, cmd)),
+                                   poll=lambda timeout, i=i: calls.append(("poll", i, timeout)) or True,
+                                   recv=lambda i=i: calls.append(("recv", i)) or float(i + 1)) for i in range(2)]
+    pad = np.arange(6).reshape(2, 3)
+    fleet.send(pad)
+    np.testing.assert_array_equal(fleet._acts, pad)
+    assert calls == [("send", 0, -1), ("send", 1, -1)]
+    assert fleet.recv() is fleet.frames and fleet.work_s == [1.0, 2.0]
+    expected = [("send", 0, -1), ("send", 1, -1), ("poll", 0, 300), ("recv", 0), ("poll", 1, 300), ("recv", 1)]
+    assert calls == expected
+    calls.clear()
+    assert fleet.step(pad + 1) is fleet.frames and calls == expected
+    np.testing.assert_array_equal(fleet._acts, pad + 1)
+
+
 def test_action_spec():
     spec = Sm64.action_spec
     assert spec.factors == [("stick_l", "grid", 25), ("btn", "tap_hold", 14)] and len(spec.names["btn"]) == 14
