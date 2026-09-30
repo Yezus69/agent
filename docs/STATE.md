@@ -53,6 +53,16 @@ Tonight's runs (runs/e1..e6, both 4090s, 24 envs each, from r5a; telemetry only 
   Spot.top's topmost cell instead of the detector's trained peak (E8: 1.0-1.2% of plateau time within 600 units of the post vs parent 3.9%).
 - Live experiments run from git worktree snapshots (../agent_runN with junctions runs/ and binaries/ -> this tree) so development here
   cannot change a live run. E10 (00:36, ../agent_run5, 9120c0e): all of the above, --pw 6.
+- E10/E11 findings: the post detector's box saturates early (the trailing camera keeps the post ~31 px at 1,000-1,500 units and ~70-85 px
+  beside it), so approach is now full at 96 px (--ph) and the near-objective gate is on the normalised size (>= 0.5). E11a (01:04, from
+  r5a) LEARNED THE APPROACH: within 300 units of the post in 36/45 course episodes at 50 min (parent 18/49), 0 pounds; Chomp bites killed
+  it ~2x per episode; near the post Mario mostly walks into it (71% walking, 11.5% airborne).
+- Luna-verified payments built (c8c89ef, --verify, Sol): heads only nominate, Luna confirms, credit lands at the candidate tick via a
+  one-rollout PPO lag (--rollout 256). E12/E13 (from E11a's policy) looked broken in the castle: a frozen diagnostic showed the cause is
+  E11a's drifted castle chain (castle entry median 541 -> 1,745 ticks under PPO), not the new code.
+- Frozen base (1a5eb3d, --base): the parent r5a acts outside the objective (not in a course visit and before the chain's first
+  condition); the learner acts and learns only where it is trained. E14 (02:46, ../agent_run9): learner from E11a, base r5a, verify,
+  a: floor 0.15 stay 0.3, b: floor 0.05 stay 0.75.
 
 Known dead weight: the world-model `Return`/`Frontier` path substitutes actions and records the policy's log-prob (wrong behaviour
 policy for PPO); do not combine it with --learn.
