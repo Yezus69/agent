@@ -201,7 +201,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             act = net.sample(st, bt, temperature, gen, fl, prev, sy)
             if base is not None:
                 sb, bb, _, hb2 = base.step(base.tokens(patches), prev, None, hb)
-                own = np.asarray(task.active(), bool) | (stage >= 1) | chain.free()
+                own = np.asarray(task.active(), bool) | (stage >= 1) | (chain.free() if chain is not None else False)
                 act = torch.where(torch.as_tensor(own, device=dev)[:, None], act, base.sample(sb, bb, temperature, gen))
             if world is not None:
                 act = world(act, tok, patches, d, live, seen)

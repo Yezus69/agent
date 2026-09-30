@@ -540,3 +540,23 @@ def test_verify_needs_recent_object_and_names_it():
         c.lab.step()
         tick(c)
     assert len(s2.jobs) == n <= 3
+
+
+def test_probe_near_objective_without_nomination():
+    c, j, s2 = verifying(cool=1)
+    b = Box(2)
+    c.spots, c.names, c.probe = [b], [b.text], 4
+    c.chains[0]["obj"] = np.array([0] + [-1] * (len(c.chains[0]["conditions"]) - 1))
+    j.logit[:] = -9
+    tick(c)
+    c.lab.step()
+    assert s2.jobs == []
+    b.h[:] = 96.0
+    c.phi[:] = 1.0
+    tick(c)
+    c.lab.step()
+    assert len(s2.jobs) == 2 and all(k == "verify" for k, *_ in s2.jobs)
+    s2.jobs[0][3].set_result({"true": True})
+    c.lab.step()
+    out = tick(c)
+    assert out[4] and out[4][0][0] == 0 and out[4][0][2] == 2.0 and out[3][0] == 1

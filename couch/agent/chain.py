@@ -629,10 +629,10 @@ class Labeller:
 
 class Chain:
     def __init__(self, n, s2=None, brief="", run=None, chain=None, judge=None, stores=(), taken=(), share=(), device="cuda", rate=40, base=1 / 30, hold=3, lag=20, band=0.3, cool=50, top=32.0, seed=0, embedder=embed,
-                 objects=(), pw=2.0, ph=48.0, gamma=0.998, boxes=0.5, flip=mirror, compact=True, verify=False, pot=False, recent=100):
+                 objects=(), pw=2.0, ph=48.0, gamma=0.998, boxes=0.5, flip=mirror, compact=True, verify=False, pot=False, recent=100, probe=0):
         self.n, self.s2, self.brief, self.dev, self.run = n, s2, brief, torch.device(device), Path(run) if run else None
         self.base, self.need, self.lag, self.band, self.cool, self.top, self.embedder = base, hold, lag, band, cool, top, embedder
-        self.verify, self.pending, self.pot, self.recent, self.seen = verify, [None] * n, pot, recent, np.full((n, 64), -10 ** 9)
+        self.verify, self.pending, self.pot, self.recent, self.seen, self.probe = verify, [None] * n, pot, recent, np.full((n, 64), -10 ** 9), probe
         self.rng = np.random.default_rng([seed, 41])
         self.lab = Labeller(s2, self.run / "store" if self.run else None, brief, rate=rate, objects=self.run / "objects" if self.run else None, boxes=boxes, device=str(self.dev), compact=compact)
         self.share, self.flip, self.ver, self.built = tuple(share), flip, 0, 0
@@ -784,7 +784,7 @@ class Chain:
                         p = float(prob[i, j]) if j >= 0 and (q["kind"] == "frame" or self.age[i] > self.lag) else 0.0
                         if self.verify:
                             o = c["obj"][k]
-                            if not d[i] and j >= 0 and (q["kind"] == "frame" or self.age[i] > self.lag) and p >= (thr[j] if np.isfinite(thr[j]) else self.band) and self.pending[i] is None and self.wait[i] <= 0 and self.lab.s2 is not None                                     and (o < 0 or self.t - self.seen[i, o] <= self.recent):
+                            if not d[i] and j >= 0 and (q["kind"] == "frame" or self.age[i] > self.lag) and p >= (thr[j] if np.isfinite(thr[j]) else self.band) and self.pending[i] is None and self.wait[i] <= 0 and self.lab.s2 is not None and (o < 0 or self.t - self.seen[i, o] <= self.recent):
                                 f = self.offer(i, patches, prev, frames, before, "verify", c, k)
                                 self.pending[i], self.wait[i] = (int(self.cid[i]), k, self.t, f), self.cool
                             continue
@@ -795,6 +795,14 @@ class Chain:
                             self.wait[i] = self.cool
                     if hit:
                         fired.append(k)
+                if self.verify and self.probe and self.pending[i] is None and self.wait[i] <= 0 and not d[i] and self.phi[i] >= 0.5 and self.lab.s2 is not None:
+                    ks = [k for k in range(self.stage[i], K) if conds[k]["kind"] != "counter" and c["obj"][k] >= 0 and self.t - self.seen[i, c["obj"][k]] <= self.recent
+                          and (conds[k]["kind"] == "frame" or self.age[i] > self.lag)]
+                    if ks:
+                        ps = [float(prob[i, col[conds[k]["text"]]]) if prob is not None and conds[k]["text"] in col else 0.0 for k in ks]
+                        k = ks[int(np.argmax(ps))] if max(ps) >= self.band else ks[self.rng.integers(len(ks))]
+                        f = self.offer(i, patches, prev, frames, before, "verify", c, k)
+                        self.pending[i], self.wait[i] = (int(self.cid[i]), k, self.t, f), self.probe
                 if fired:
                     r[i] = sum(0.0 if k == K - 1 else min(2.0 * 2 ** k, self.top) for k in fired)
                     self.stage[i], ev[i] = max(fired) + 1, True
