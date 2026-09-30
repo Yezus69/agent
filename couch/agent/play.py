@@ -1,5 +1,6 @@
 import io
 import json
+import math
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -8,6 +9,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import torch
+import torch.nn.functional as F
 from PIL import Image
 
 from couch.agent.ppo import logp
@@ -24,8 +26,36 @@ def cvjpeg(rgb, quality=80):
     return cv2.imencode(".jpg", np.ascontiguousarray(rgb[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, quality])[1].tobytes()
 
 
-def roundtrip(rgb):
-    return cv2.imdecode(np.frombuffer(cvjpeg(rgb), np.uint8), cv2.IMREAD_COLOR)[..., ::-1]
+LUMA = torch.tensor([16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62,
+                     18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99]).view(8, 8)
+CHROMA = torch.full((8, 8), 99)
+CHROMA[:4, :4] = torch.tensor([[17, 18, 24, 47], [18, 21, 26, 66], [24, 26, 56, 99], [47, 66, 99, 99]])
+DCT = torch.tensor([[math.sqrt((1 + (u > 0)) / 8) * math.cos((2 * x + 1) * u * math.pi / 16) for x in range(8)] for u in range(8)])
+
+
+def dct(p, q):
+    n, c, h, w = p.shape
+    b = (p - 128).view(n, c, h // 8, 8, w // 8, 8).transpose(3, 4)
+    d = DCT.to(p)
+    k = (d @ b @ d.T / q).round() * q
+    return (d.T @ k @ d + 128).round().clamp(0, 255).transpose(3, 4).reshape(n, c, h, w)
+
+
+def fancy(c):
+    p = F.pad(c, (1, 1, 1, 1), mode="replicate")
+    v = torch.stack([3 * p[..., 1:-1, :] + p[..., :-2, :], 3 * p[..., 1:-1, :] + p[..., 2:, :]], -2).flatten(-3, -2)
+    return torch.stack([3 * v[..., 1:-1] + v[..., :-2] + 8, 3 * v[..., 1:-1] + v[..., 2:] + 7], -1).flatten(-2).div(16).floor()
+
+
+def roundtrip(x, quality=80):
+    s = 5000 // quality if quality < 50 else 200 - 2 * quality
+    ql, qc = (((t * s + 50) // 100).clamp(1, 255).float().to(x.device) for t in (LUMA, CHROMA))
+    h, w = x.shape[1:3]
+    r, g, b = F.pad(x.permute(0, 3, 1, 2).float(), (0, -w % 16, 0, -h % 16), mode="replicate").unbind(1)
+    y = dct((0.299 * r + 0.587 * g + 0.114 * b).round()[:, None], ql)[:, 0]
+    c = torch.stack([-0.168736 * r - 0.331264 * g + 0.5 * b, 0.5 * r - 0.418688 * g - 0.081312 * b], 1).add(128).round()
+    cb, cr = fancy(dct(F.avg_pool2d(c, 2).round(), qc)).sub(128).unbind(1)
+    return torch.stack([y + (1.402 * cr).round(), y + (-0.344136 * cb - 0.714136 * cr + 0.5).floor(), y + (1.772 * cb).round()], -1)[:, :h, :w].clamp(0, 255).to(torch.uint8)
 
 
 class Babble:
@@ -108,7 +138,6 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
     eyes = eyes or Eyes(dev, env.frame_hw, batch_size=n)
     rec = Recorder(run, n, film, stride, {"policy": str(getattr(net, "path", "")), "temperature": temperature})
     gen = torch.Generator(dev).manual_seed(seed)
-    pool = ThreadPoolExecutor(8)
     pad = np.zeros((n, len(env.factors)), np.int64)
     pad[:, 0] = 12
     h = torch.zeros(1, n, net.cfg["hid"], device=dev)
@@ -134,8 +163,9 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             hpre, hppre = h, hp
             h, hp = h * ~dm[None, :, None], hp * ~dm[None, :, None]
             prev = torch.where(dm[:, None], start, prev)
-            seen = np.stack(list(pool.map(roundtrip, frames)))
+            seen = roundtrip(torch.from_numpy(frames).to(dev))
             patches, _ = eyes(seen)
+            seen = seen.cpu().numpy()
             sync()
             c1 = time.perf_counter()
             tok = net.tokens(patches)
@@ -202,7 +232,6 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
         for i in range(n):
             rec.close(i, {"ticks": int(etick[i]), "censored": True})
         rec.saver.shutdown()
-        pool.shutdown()
         if world is not None and getattr(world, "record", None):
             for i in range(n):
                 world.flush(i)
