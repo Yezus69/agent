@@ -454,7 +454,7 @@ def test_verify_clip_snapshot():
 
 
 @pytest.mark.parametrize("finish_first", [True, False])
-def test_verify_life_end_drops_reply(finish_first):
+def test_verify_after_life_end_credits_without_stage(finish_first):
     c, j, s2 = verifying()
     j.logit[0, 0] = 9
     tick(c)
@@ -463,11 +463,13 @@ def test_verify_life_end_drops_reply(finish_first):
         s2.jobs[0][3].set_result({"true": True})
         c.lab.step()
     out = tick(c, d=(1, 0))
-    assert c.pending[0] is None and out[4] == [] and not out[1].any()
     if not finish_first:
+        assert out[4] == [] and c.pending[0] is not None
         s2.jobs[0][3].set_result({"true": True})
         c.lab.step()
-    assert tick(c)[4] == [] and c.stage.tolist() == [0, 0] and not c.chains[0]["reached"].any()
+        out = tick(c)
+    assert [x[0] for x in out[4]] == [0] and out[4][0][2] == 2.0 and not out[1].any()
+    assert c.pending[0] is None and c.stage.tolist() == [0, 0] and c.chains[0]["reached"][0] == 1
 
 
 def test_verify_counters_and_chain_change_drop_pending():
