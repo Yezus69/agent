@@ -72,7 +72,7 @@ class PPO:
         self.buf, self.updates = [], 0
         self.aux_w, self.sil_w, self.H = aux_w, sil_w, H
         self.history, self.rows, self.sil = deque(), [], deque()
-        self.history_bytes, self.sil_bytes, self.sil_cap, self.sil_limit = 0, 0, 400, 2_500_000_000
+        self.history_bytes, self.sil_bytes, self.sil_cap, self.sil_limit = 0, 0, 400, 1_500_000_000
 
     def start(self, h, hp):
         self._states()

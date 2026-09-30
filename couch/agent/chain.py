@@ -321,22 +321,22 @@ def mirror(frames, device, batch=32):
     return encode(frames[:, :, ::-1], device, batch)
 
 
-def patches(jpgs, device, fallback=None):
+def patches(jpgs, device, fallback=None, chunk=256):
     idx = [k for k, b in enumerate(jpgs) if len(b)]
     out = [None] * len(jpgs)
-    if idx:
-        p = encode(np.stack([unjpg(jpgs[k]) for k in idx]), device).cpu().numpy()
-        for k, v in zip(idx, p):
+    for a in range(0, len(idx), chunk):
+        part = idx[a:a + chunk]
+        for k, v in zip(part, encode(np.stack([unjpg(jpgs[k]) for k in part]), device).cpu().numpy()):
             out[k] = v
     return [o if o is not None else fallback[k] for k, o in enumerate(out)]
 
 
 class Labeller:
-    def __init__(self, s2=None, path=None, game="", cap=6000, rate=40, per=4, wait=60.0, every=180.0, queue=128, inflight=24, focus=0.7, seed=0, objects=None, boxes=0.5, ocap=3000, device=None, compact=True):
+    def __init__(self, s2=None, path=None, game="", cap=3000, rate=40, per=4, wait=60.0, every=180.0, queue=128, inflight=24, focus=0.7, seed=0, objects=None, boxes=0.5, ocap=3000, device=None, compact=True):
         self.s2, self.game, self.cap, self.rate, self.per, self.wait, self.every, self.inflight = s2, game, cap, rate, per, wait, every, inflight
         self.device, self.compact = device or ("cuda" if torch.cuda.is_available() else "cpu"), compact
         self.path, self.objects, self.boxes, self.ocap = Path(path) if path else None, Path(objects) if objects else None, boxes, ocap
-        self.q, self.bq, self.objs = {w: deque(maxlen=4 * queue if w == "random" else queue) for w in WHY}, deque(maxlen=2 * queue), {}
+        self.q, self.bq, self.objs = {w: deque(maxlen=2 * queue if w == "random" else queue) for w in WHY}, deque(maxlen=2 * queue), {}
         self.focus, self.rng, self.banks, self.seen = focus, np.random.default_rng([seed, 43]), {}, set()
         self.audits, self.looks, self.jobs, self.sent = deque(maxlen=64), deque(), [], deque()
         self.store, self.hist, self.conf, self.kinds = [], {}, {}, {}
