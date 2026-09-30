@@ -169,3 +169,29 @@ def test_embed_deterministic():
     b = embed(["the star counter rises by 1"])
     assert a.shape == (2, 64) and a.dtype == np.float32 and np.allclose(np.linalg.norm(a, axis=1), 1, atol=1e-5)
     assert np.array_equal(a[1], b[0]) and abs(float(a[0] @ a[1])) < 0.99
+
+
+class Box:
+    text, thr = "the thing", 0.5
+
+    def __init__(self, n):
+        self.h = torch.zeros(n)
+
+    def top(self, patches, thr):
+        return (self.h > 0).float(), None, self.h
+
+
+def test_object_potential():
+    c, j = rig()
+    b = Box(2)
+    c.spots, c.names = [b], [b.text]
+    c.chains[0]["obj"] = np.array([0] + [-1] * (len(c.chains[0]["conditions"]) - 1))
+    c.pw, c.ph, c.gamma = 2.0, 48.0, 1.0
+    r = [tick(c)[0].copy()]
+    for h in (12.0, 24.0, 96.0, 6.0):
+        b.h[:] = h
+        r.append(tick(c)[0].copy())
+    r.append(tick(c, d=(1, 0))[0].copy())
+    b.h[:] = 48.0
+    r.append(tick(c)[0].copy())
+    np.testing.assert_allclose(np.array(r)[:, 0], [0, 0.5, 0.5, 1.0, -1.75, 0, 0], atol=1e-6)

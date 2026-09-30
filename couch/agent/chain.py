@@ -37,6 +37,11 @@ SHEET = ("{game}\n\nYou label frames of this agent's own play. The image shows {
 PAIR = " Each row shows the frame 2 s EARLIER on the left and the frame NOW on the right; a statement is about NOW unless it describes a change."
 LOOK = ("{game}\n\nYou label frames of this agent's own play. {what} Is this statement true {about}? \"{text}\" Look at the whole image carefully; true only if it clearly holds. Reply only JSON: "
         "{{\"true\": true or false or null (null = the image does not let you tell), \"why\": \"<at most 12 words>\"}}")
+OBJECTS = (" System 1 has detectors for these objects: {names}. Give every condition an \"object\": the name, copied exactly from that list, of the thing the "
+           "avatar must get close to or reach for that condition, or null.")
+ATTACH = ("A game-playing agent's reward is this ordered chain of conditions: {conds}. Its System 1 has detectors for these objects: {names}. For each condition, "
+          "which object must the avatar get close to or reach for it to hold? Reply only JSON: {{\"objects\": [one entry per condition, in order: a name copied "
+          "exactly from the list, or null]}}")
 EMBED, LM = {}, {}
 
 
@@ -50,6 +55,11 @@ def tri(x):
     if isinstance(x, str):
         x = {"true": True, "yes": True, "false": False, "no": False}.get(x.strip().lower())
     return 1 if x is True else 0 if x is False else -1
+
+
+def obj(c):
+    o = c.get("object")
+    return " ".join(o.split())[:100] if isinstance(o, str) and o.strip() and o.strip().lower() != "null" else None
 
 
 def repair(a):
@@ -70,17 +80,19 @@ def repair(a):
                 continue
             if c.get("counter") not in COUNTERS or gain < 1:
                 continue
-            out.append({"text": text, "kind": "counter", "counter": c["counter"], "gain": gain})
+            out.append({"text": text, "kind": "counter", "counter": c["counter"], "gain": gain, "object": obj(c)})
         else:
-            out.append({"text": text, "kind": c["kind"], "counter": None, "gain": None})
+            out.append({"text": text, "kind": c["kind"], "counter": None, "gain": None, "object": obj(c)})
         seen.add(text.lower())
     if not out:
         return None
     return {"star": str(a.get("star") or "?")[:80], "where": str(a.get("where") or "")[:80], "conditions": out[:8] + [last], "why": str(a.get("why") or "")[:300]}
 
 
-def ask_author(s2, brief, taken, notes="", counters=("coins", "stars", "lives", "health"), effort="high", keep=None):
+def ask_author(s2, brief, taken, notes="", counters=("coins", "stars", "lives", "health"), effort="high", keep=None, objects=()):
     text = AUTHOR.format(brief=brief, counters=", ".join(counters), taken=", ".join(taken) if taken else "none", notes=f" Outcome of the last chain: {notes}" if notes else "")
+    if objects:
+        text += OBJECTS.format(names=json.dumps(list(objects)))
     if keep:
         text += (f" REVISION: keep the objective {json.dumps(keep)} and revise its chain only. Keep the exact text of every condition the agent reaches (its "
                  "recogniser keeps what it learned); where the count of lives drops sharply from one condition to the next, insert smaller steps it can stumble on; "
@@ -88,8 +100,17 @@ def ask_author(s2, brief, taken, notes="", counters=("coins", "stars", "lives", 
     return s2.ask(text, key="revise" if keep else "author", effort=effort)
 
 
-def author(s2, brief, taken, notes="", effort="high", timeout=600):
-    a = ask_author(s2, brief, taken, notes, effort=effort).result(timeout)
+def attach(s2, c, names, timeout=300):
+    a = s2.ask(ATTACH.format(names=json.dumps(list(names)), conds=json.dumps([q["text"] for q in c["conditions"]])), key="attach", effort="medium").result(timeout)
+    got = a.get("objects") if isinstance(a, dict) else None
+    if isinstance(got, list) and len(got) == len(c["conditions"]):
+        for q, o in zip(c["conditions"], got):
+            q["object"] = o if o in names else None
+    return c
+
+
+def author(s2, brief, taken, notes="", effort="high", timeout=600, objects=()):
+    a = ask_author(s2, brief, taken, notes, effort=effort, objects=objects).result(timeout)
     c = repair(a)
     return c | {"answer": a} if c else None
 
@@ -459,21 +480,32 @@ class Labeller:
 
 
 class Chain:
-    def __init__(self, n, s2=None, brief="", run=None, chain=None, judge=None, stores=(), taken=(), share=(), device="cuda", rate=40, base=1 / 30, hold=3, lag=20, band=0.3, cool=50, top=32.0, seed=0, embedder=embed):
+    def __init__(self, n, s2=None, brief="", run=None, chain=None, judge=None, stores=(), taken=(), share=(), device="cuda", rate=40, base=1 / 30, hold=3, lag=20, band=0.3, cool=50, top=32.0, seed=0, embedder=embed,
+                 objects=(), pw=2.0, ph=48.0, gamma=0.998):
         self.n, self.s2, self.brief, self.dev, self.run = n, s2, brief, torch.device(device), Path(run) if run else None
         self.base, self.need, self.lag, self.band, self.cool, self.top, self.embedder = base, hold, lag, band, cool, top, embedder
         self.rng = np.random.default_rng([seed, 41])
         self.lab = Labeller(s2, self.run / "store" if self.run else None, brief, rate=rate)
         self.share = tuple(share)
+        from couch.agent.spot import Spot
+
+        self.spots = [Spot(o, device) for o in objects]
+        self.names, self.pw, self.ph, self.gamma = [sp.text for sp in self.spots], pw, ph, gamma
+        self.tgt, self.phi = np.full(n, -1), np.zeros(n)
         for p in stores:
             self.lab.load(p)
         self.chains, self.asks, key = [], {}, frozenset(taken)
         chain = json.loads(Path(chain).read_text()) if isinstance(chain, (str, Path)) else chain
-        chain = chain or (author(s2, brief, sorted(key)) if s2 is not None else None)
+        chain = chain or (author(s2, brief, sorted(key), objects=self.names) if s2 is not None else None)
         if chain is None:
             raise RuntimeError("System 2 wrote no chain")
+        if self.names and s2 is not None and not any("object" in q for q in chain["conditions"]):
+            chain = attach(s2, chain, self.names)
+            if self.run is not None:
+                self.run.mkdir(parents=True, exist_ok=True)
+                (self.run / "chain_objects.json").write_text(json.dumps(chain, indent=1))
         self.asks[key] = self.add(chain, key)
-        self.cid, self.stage, self.age, self.wait, self.hold = np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros((n, 8), int)
+        self.cid, self.stage, self.age, self.wait, self.hold = np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros((n, 16), int)
         self.taken, self.smax = [key] * n, np.full(n, -1)
         self.rev = None
         self.ring, self.frames, self.t, self.head, self.fitting = None, [None] * (lag + 1), 0, (None, {}, np.zeros(0)), False
@@ -481,7 +513,8 @@ class Chain:
             self.set(Judge.load(judge, self.dev))
 
     def add(self, c, key):
-        c = {k: c[k] for k in ("star", "where", "conditions", "why")} | {"key": key, "goal": self.embedder([q["text"] for q in c["conditions"]]), "lives": 0, "ticks": 0, "reached": np.zeros(len(c["conditions"]), int)}
+        c = {k: c[k] for k in ("star", "where", "conditions", "why")} | {"key": key, "goal": self.embedder([q["text"] for q in c["conditions"]]), "lives": 0, "ticks": 0, "reached": np.zeros(len(c["conditions"]), int),
+                                                                         "obj": np.array([self.names.index(q.get("object")) if q.get("object") in self.names else -1 for q in c["conditions"]])}
         self.chains.append(c)
         if self.run is not None:
             self.run.mkdir(parents=True, exist_ok=True)
@@ -496,7 +529,7 @@ class Chain:
         if self.s2 is None or self.rev is not None:
             return
         c = self.chains[int(np.bincount(self.cid).argmax())]
-        self.rev = (c["key"], ask_author(self.s2, self.brief, sorted(c["key"]), self.notes(), keep=c["star"]))
+        self.rev = (c["key"], ask_author(self.s2, self.brief, sorted(c["key"]), self.notes(), keep=c["star"], objects=self.names))
 
     def poll(self):
         if self.rev is not None and self.rev[1].done():
@@ -516,7 +549,7 @@ class Chain:
                 c = repair(a.result())
                 a = self.asks[key] = self.add(c, key) if c else time.time()
             if (a is None or (isinstance(a, float) and time.time() - a > 120)) and self.s2 is not None:
-                self.asks[key] = ask_author(self.s2, self.brief, sorted(key), self.notes())
+                self.asks[key] = ask_author(self.s2, self.brief, sorted(key), self.notes(), objects=self.names)
             elif isinstance(a, int):
                 self.cid[i], self.stage[i], self.hold[i] = a, 0, 0
 
@@ -538,6 +571,11 @@ class Chain:
         with torch.no_grad():
             prob = torch.sigmoid(judge(patches, prev).float()).cpu().numpy() if judge is not None else None
         r, ev, goal = np.zeros(n, np.float32), np.zeros(n, bool), np.zeros((n, self.chains[0]["goal"].shape[1]), np.float32)
+        size = np.zeros((n, len(self.spots)), np.float32)
+        with torch.no_grad():
+            for j, sp in enumerate(self.spots):
+                p, _, h = sp.top(patches, sp.thr)
+                size[:, j] = (h * (p > 0)).float().cpu().numpy()
         for i in range(n):
             c = self.chains[self.cid[i]]
             if d[i]:
@@ -575,6 +613,12 @@ class Chain:
                 elif self.rng.random() < self.base:
                     self.offer(i, patches, prev, frames, before, "random", c)
             goal[i] = c["goal"][min(self.stage[i], K - 1)]
+            ks = [k for k in range(self.stage[i], K) if c["obj"][k] >= 0] if alive[i] and not d[i] else []
+            tgt = int(c["obj"][ks[0]]) if ks else -1
+            phi = self.pw * min(size[i, tgt] / self.ph, 1.0) if tgt >= 0 else 0.0
+            if tgt >= 0 and tgt == self.tgt[i]:
+                r[i] += self.gamma * phi - self.phi[i]
+            self.tgt[i], self.phi[i] = tgt, phi
             if stars[i] >= 0:
                 if 0 <= self.smax[i] < stars[i]:
                     self.taken[i] = self.taken[i] | {c["star"]}
