@@ -1,4 +1,4 @@
-# State (2026-09-29 evening CDT)
+# State (2026-09-30 early CDT)
 
 Goal and rules: AGENTS.md. History in git; tags `pre-coins-2026-09-29` (the deleted screen-point stack), `pre-trim-2026-09-28`,
 `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`. Stars taken by the general architecture so far: 0.
@@ -63,6 +63,21 @@ Tonight's runs (runs/e1..e6, both 4090s, 24 envs each, from r5a; telemetry only 
 - Frozen base (1a5eb3d, --base): the parent r5a acts outside the objective (not in a course visit and before the chain's first
   condition); the learner acts and learns only where it is trained. E14 (02:46, ../agent_run9): learner from E11a, base r5a, verify,
   a: floor 0.15 stay 0.3, b: floor 0.05 stay 0.75.
+- 2026-09-30 night: two core blockers found in E14/E15 traces (telemetry, evaluation only).
+  (1) Dwell: Mario was within 300 units of the post for ~200 of ~300k course ticks per run; the once-per-life ratchet pays the first
+  approach and nothing for staying. -> `--pot`: holding potential pw*(phi_t - phi_{t-1}) on the remaining conditions' objects (no charge
+  at a life end), so leaving the objective costs what reaching it paid (b93ac75).
+  (2) False verified payments: E15a paid 'The wooden post sinks lower' 6x and 'directly above' 6x with 0 real pounds (contact sheet: the
+  pit's checkerboard elevator pole, signposts) and PPO learned it: 1,351 pounds in the pit in 31 episodes. -> identity checks (fbe1fc0):
+  an object-attached condition is a candidate only if that object's detector saw it in the same env within 100 ticks (the post
+  detector scores 0.00 on every false frame and fires on ~half of the true 'beside' ones); the look names the object and asks System 2
+  to find it first (recheck of E15a's 13 'sinks' confirmations: 2 stay true, both the elevator, both blocked by the detector gate).
+  Also: the frozen base is released for a chain whose first condition was never reached in 20 lives (a later star elsewhere).
+- E17 (04:5x, ../agent_run12, fbe1fc0, from E14's end policies): --pot + identity gate + base release; a floor 0.15 stay 0.3, b floor
+  0.25 stay 0.5. Watch: runs/e17/watch.py (near-post ticks and pit pounds per course episode, post pounds, paid per condition).
+  Kill: near-post ticks per course episode not >= 3x E15a's 24 within ~15 episodes, or pit pounds not falling.
+  Open risk: no store holds a single TRUE 'post sinks' positive (0 real pounds ever), so the Judge may not nominate the first real
+  pound; if telemetry shows a post pound that was not paid, nominate from System 2 near the objective instead of the head.
 
 Known dead weight: the world-model `Return`/`Frontier` path substitutes actions and records the policy's log-prob (wrong behaviour
 policy for PPO); do not combine it with --learn.
