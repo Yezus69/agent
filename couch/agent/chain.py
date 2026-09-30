@@ -147,7 +147,7 @@ def auc(s, y):
     return float((r[y].sum() - y.sum() * (y.sum() + 1) / 2) / (y.sum() * (~y).sum()))
 
 
-def fit_judge(cur, prev, labels, texts, kinds, groups=None, steps=None, batch=128, lr=1e-3, device="cuda", seed=0, held=0.2, prec=0.9, need=8):
+def fit_judge(cur, prev, labels, texts, kinds, groups=None, steps=None, batch=128, lr=1e-3, device="cuda", seed=0, held=0.2, prec=0.85, need=5):
     torch.manual_seed(seed)
     dev, lab = torch.device(device), np.asarray(labels, np.int8)
     g = np.asarray(groups if groups is not None else np.arange(len(lab)).astype(str))

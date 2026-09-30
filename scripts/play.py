@@ -403,7 +403,7 @@ if __name__ == "__main__":
             from couch.agent.chain import Chain
             from couch.agent.s2 import S2
 
-            s2 = None if args.no_s2 else S2(log=str(run / "s2.jsonl"), timeout=90.0)
+            s2 = None if args.no_s2 else S2(log=str(run / "s2.jsonl"), timeout=90.0, workers=24)
             chain = Chain(env.n, s2, yaml.safe_load(Path(args.brief).read_text())["brief"].strip(), run, None if args.chain == "ask" else args.chain, args.judge,
                           [x for x in args.stores.split(",") if x], rate=0 if args.no_s2 else args.rate, seed=args.seed)
         out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=watch, ppo=ppo, task=task, save=args.learn, delay=args.delay, hold=args.hold, babble=args.babble, world=world,
