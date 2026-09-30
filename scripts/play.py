@@ -281,8 +281,9 @@ def arguments():
     p.add_argument("--approach", help="task: Spot head (scripts/object.py) of the object System 2 named as progress; the growth of the nearest one since the last pickup is paid")
     p.add_argument("--approach-w", type=float, default=0.05, help="task: reward per pixel of growth of the named object (16 px ~ one coin)")
     p.add_argument("--coin", type=float, default=1.0, help="task: reward per coin increment")
+    p.add_argument("--star", type=float, default=50.0, help="task: reward per new star (the HUD star count rising)")
     p.add_argument("--death", type=float, default=20.0, help="task: penalty when a course visit ends in black frames without a star")
-    p.add_argument("--gamma", type=float, default=0.995)
+    p.add_argument("--gamma", type=float, default=0.998)
     p.add_argument("--warm", action="store_true", help="keep the GPU clock up with a light background kernel stream (real time)")
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--beta-off", type=float, default=1.0)
@@ -306,6 +307,13 @@ def arguments():
     p.add_argument("--hop", default="2,10", help="via: waypoint distance band in the quasimetric")
     p.add_argument("--critic", help="progress critic .pt (scripts/world.py critic): choose chunks by predicted progress toward the goal instead of the dynamics step")
     p.add_argument("--hold", type=float, default=0.0, help="lock-step only: repeat the previous pad with this probability per env and tick (real-time late decisions proxy)")
+    p.add_argument("--chain", help="task: System 2's condition chain json (or 'ask': System 2 writes it from the brief); its conditions pay staged rewards through System 1's judge heads and their text is the policy's goal")
+    p.add_argument("--judge", help="chain: judge heads .pt to start from")
+    p.add_argument("--stores", default="", help="chain: comma-separated labelled stores (npz) to start the labeller with")
+    p.add_argument("--refit", type=float, default=15.0, help="chain: minutes between judge refits on the labeller's store")
+    p.add_argument("--no-s2", action="store_true", help="chain: thinker off (no labels, audits or new chains; frozen evaluation)")
+    p.add_argument("--rate", type=float, default=40, help="chain: System 2 label calls per minute")
+    p.add_argument("--revise", type=float, default=45.0, help="chain: minutes between System 2 revisions of the chain from its funnel counts")
     return p
 
 
@@ -314,6 +322,8 @@ if __name__ == "__main__":
     args = p.parse_args()
     if args.learn and not args.task:
         p.error("--learn needs --task")
+    if args.chain and not args.task:
+        p.error("--chain needs --task")
     if args.babble and args.learn:
         p.error("--babble records data; it does not combine with --learn")
     from couch.agent.play import fly
@@ -353,7 +363,7 @@ if __name__ == "__main__":
         else:
             watch = Errands(run, env.n, world, bank(args.world, args.world_prep, args.world_held.split(",")), args.arm, lo, hi, int(ticks), radius, seed=args.seed, watch=miles)
     try:
-        net = Policy.load(args.policy, "cuda")
+        net = Policy.upgrade(args.policy, 64, "cuda") if args.chain and Policy.load(args.policy).cfg["goal"] != 64 else Policy.load(args.policy, "cuda")
         net.path = str(Path(args.policy).resolve())
         ppo = task = None
         if args.learn:
@@ -364,7 +374,7 @@ if __name__ == "__main__":
             from couch.agent.hud import Reader
             from couch.agent.reward import Task
 
-            w = {"coin": args.coin, "death": args.death}
+            w = {"coin": args.coin, "death": args.death, "star": args.star}
             if args.objective and Path(args.objective).exists():
                 w = json.loads(Path(args.objective).read_text())["weights"]
             elif args.objective:
@@ -383,7 +393,20 @@ if __name__ == "__main__":
             task = Task(env.n, Reader(args.task), run / "visits.jsonl", shuffle=args.shuffle_coins, approach=approach, approach_w=args.approach_w, **w)
             if isinstance(watch, Gate):
                 watch.own = task.active
-        out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=watch, ppo=ppo, task=task, save=args.learn, delay=args.delay, hold=args.hold, babble=args.babble, world=world)
+        chain = None
+        if args.chain:
+            import yaml
+
+            from couch.agent.chain import Chain
+            from couch.agent.s2 import S2
+
+            s2 = None if args.no_s2 else S2(log=str(run / "s2.jsonl"), timeout=90.0)
+            chain = Chain(env.n, s2, yaml.safe_load(Path(args.brief).read_text())["brief"].strip(), run, None if args.chain == "ask" else args.chain, args.judge,
+                          [x for x in args.stores.split(",") if x], rate=0 if args.no_s2 else args.rate, seed=args.seed)
+        out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=watch, ppo=ppo, task=task, save=args.learn, delay=args.delay, hold=args.hold, babble=args.babble, world=world,
+                  chain=chain, refit=0.0 if args.no_s2 else args.refit, revise=0.0 if args.no_s2 else args.revise)
+        if chain is not None:
+            chain.close()
         if args.realtime:
             latency = np.asarray(out["lat_ms"])
             latency = latency[np.isfinite(latency)]

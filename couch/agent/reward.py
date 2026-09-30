@@ -37,6 +37,7 @@ class Task:
         self.smax, self.coins, self.clock = np.full(n, -1), np.full(n, -1), np.full(n, -1)
         self.t, self.at, self.picks, self.valid, self.starred = np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool)
         self.deaths, self.window = 0, []
+        self.hud = {"picks": np.zeros(n, int), "star": np.zeros(n, bool), "stars": np.full(n, -1)}
 
     def reset(self, i):
         for k in self.agree:
@@ -101,6 +102,7 @@ class Task:
             self.close(i, bool(dark[i]))
             new["coins"][i], raw["coins"][i], self.same["coins"][i] = -1, -1, 0
         self.val, self.prev = new, raw
+        self.hud = {"picks": np.asarray(picks, int).copy(), "star": starev.copy(), "stars": new["stars"].copy()}
         return r.astype(np.float32), stop | d, self.on.copy()
 
     def close(self, i, dark):

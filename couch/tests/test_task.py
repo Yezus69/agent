@@ -147,9 +147,9 @@ def test_fly_task(tmp_path):
         rec["samp"].append(out.clone())
         return out
 
-    def spy_add(*a):
+    def spy_add(*a, **k):
         rec["add"].append((a[2].clone(), np.array(a[5]), np.array(a[8])))
-        return add(*a)
+        return add(*a, **k)
 
     net.sample, ppo.add = spy_sample, spy_add
     fly(env, tmp_path, 5, net, film=1, device="cpu", eyes=Eyes(), ppo=ppo, task=q)

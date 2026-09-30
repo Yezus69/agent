@@ -3,28 +3,33 @@
 Goal and rules: AGENTS.md. History in git; tags `pre-coins-2026-09-29` (the deleted screen-point stack), `pre-trim-2026-09-28`,
 `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`. Stars taken by the general architecture so far: 0.
 
-## Start here: the requirements were the wall (2026-09-29 evening, Fable)
-Seven weeks and ~12 architectures aimed at stars whose progress the agent cannot see (the post sinks, the King is thrown: nothing on the
-screen the agent reads changes until the star), so every learner starved (STATE history: "no general success generator"). Two changes,
-both to requirements, not to learners:
-1. THE OBJECTIVE IS CHOSEN FOR VERIFIABLE PROGRESS. The game's own HUD counters, read by the agent (a CNN distilled from System 2 reading
-   whole own frames, `couch/agent/hud.py`), are the reward; System 2 picks the weights from a route-free brief and the learner's constraint
-   ("it learns only from rewards it meets often") (`couch/agent/reward.py objective`, `scripts/play.py --objective`). In SM64 that makes the
-   100-coin star and the 8-red-coin star the first stars (two of course 1's seven, 30 of the game's 120): every coin is a certified +1, coin
-   trails mark the designers' routes including up the mountain, a death forfeits the visit's coins. In Fortnite or CoD the same reader
-   reads eliminations, damage, placement. The old brief carried a hand-written route to the summit star; System 2, asked with it, called
-   coins "incidental"; with the game described instead of a route it pays coins 0.1 / death 2 / star 10 (second ask 0.01 / 0.1 / 1).
-2. EPISODES ARE LIVES, NOT SIX-MINUTE POWER CYCLES. With 4,500-tick episodes only 47% of ticks were inside the course (castle chain median
-   1,600 ticks) and no visit could last long enough for 100 coins; episodes are now 9,000 ticks and will be 18,000. Death is the only reset.
-Deleted (Musk step 2; all in `pre-coins-2026-09-29`): consequence model M, actor, 806-program planner, drills, Director, Sight, hindsight
-distillation, learn.py rounds, the AWR guide, the goal-map/gated policy plumbing, three task files, three tests. 7,756 -> 3,186 lines.
-Kept: fleet, DINOv3, the one network + PPO, HUD reader + Task, System 2 client + labeller, world model + quasimetric return (for red coins
-and far places later), feet head, evaluation (Milestones, hud.py score, world.py compare).
-
-The loop now: `scripts/play.py --task <reader> --learn <out> --objective` = PPO on the one recurrent network inside the lock-step fleet,
-reward from its own HUD reading, KL to the parent weights, System 2 weights. Evaluation: frozen arms on new seeds, coins per course-minute
-and max coins per visit read by System 2 on visit-end frames (`scripts/hud.py score`), stars from the sealed telemetry (Milestones), a
-shuffled-coin control (`--shuffle-coins`: each env is paid the previous env's pickups).
+## Start here: one loop for all 120 stars (2026-09-29 night, Opus 5.5 + GPT-6.1 Sol + GPT-6 Astra)
+Owner's ask: ALL stars with one general architecture (Fortnite / GTA Online must make sense too), System 2 used to the full, System 1
+stronger than System 2 and improving fast with its help. Six independent designs (Sol xhigh, Sol high, Astra xhigh, three Opus angles) and a
+git-history red team converged on one loop; it is built:
+1. System 2 writes the objective as a CHAIN of visible conditions for the next star (`couch/agent/chain.py AUTHOR`; its own pretrained
+   knowledge, route-free brief, no buttons or directions): frame facts, before/after clip facts, counter rises, last = the star counter.
+   Prompt is game-agnostic: fine steps at the one precise interaction, every counter change on the way, no conditions true for long
+   stretches. First chain (Luna, high effort, runs/c2/chain1.json): grassy start -> beside the Chomp's post -> directly above the post ->
+   post sinks (clip) -> Chomp free and gate open (clip) -> Power Star beyond the gate -> next to the star -> stars +1.
+2. System 1 learns the conditions: a `Judge` head over DINOv3 patches of now and 2 s earlier, trained on System 2's labels of the agent's own
+   frames (numbered sheets + a second look on every positive), refit every 15 min on the growing store; per-condition thresholds for
+   held-out precision >= 0.9.
+3. Staged reward, once per life (visit): condition k pays 2*2^k (cap 32) when it holds 3 ticks; the HUD star count (reader) pays 100; coins
+   1; a lost life 1. Every paid frame is audited by System 2; a condition below 0.75 audited precision is suspended until refit on the hard
+   negatives (the lesson of the farmed coin flicker).
+4. The one network (`policy.py`) is told the condition it works toward: its text embedded (local embeddinggemma-300m, fixed projection to
+   64-d) is the goal input (`Policy.upgrade`: zero-init goal weights, parent outputs exact). PPO (gamma 0.998, lam 0.97, batched unroll
+   12-16x faster) + self-imitation of the 600 ticks before every stage >= 2 payment or star (`PPO.keep`) + an `ahead` head predicting the
+   next staged event within 1.5/5/15 s (the owner's ~15 s future). KL to r5a 0.02 in play, 1.0 outside it.
+5. System 2 revises the chain every 45 min from the funnel (lives reaching each condition per hour, audited precision). When the star
+   count rises the env's taken list grows and System 2 writes the next chain (per save state), so the same loop moves star to star.
+Throughput: JPEG round trip on the GPU (plain torch replica of cv2), 24 envs 250 -> 423 ticks/s. Run: `scripts/play.py --task
+runs/k1/hud/reader_v6.pt --learn <out> --chain <json> --judge <pt> --stores <dir> --star 100 --death 1`; frozen eval adds `--no-s2`.
+Score post interactions from evaluation-only telemetry: `scripts/score.py <run>` (pounds_on_post, released, stars). Parent r5a (64 eps):
+49 course, 43 plateau, 18 within 300 of the post, 2 on top, 0 pounds, 0 releases, 0 stars.
+Known dead weight: the world-model `Return`/`Frontier` path substitutes actions and records the policy's log-prob (wrong behaviour
+policy for PPO); do not combine it with --learn.
 
 ## This session (runs/k1; every run stopped)
 - Phase 1 (17:36-18:00 CDT, runs/k1/real, control): REAL (own coin increments) and CONTROL (shuffled coins) from runs/t1/real/policy.pt,

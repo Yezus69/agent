@@ -130,7 +130,7 @@ def log(run, row):
         fh.write(json.dumps(row) + "\n")
 
 
-def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None, ppo=None, task=None, save=None, save_every=20, delay=0, hold=0.0, babble=0.0, world=None):
+def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None, ppo=None, task=None, save=None, save_every=20, delay=0, hold=0.0, babble=0.0, world=None, chain=None, refit=0.0, revise=0.0, keep=600, snap=10.0):
     run, dev, n = Path(run), torch.device(device), env.n
     buttons = getattr(env, "buttons", ())
     bab = Babble(n, env.factors, [b.startswith("C_") for b in buttons] + [False] * (len(env.factors) - 1 - len(buttons)), babble, seed) if babble else None
@@ -145,6 +145,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
     prev = start.repeat(n, 1)
     etick, done, lats, t0 = np.zeros(n, int), 0, [], time.time()
     hp, pending, fresh = h.clone(), None, True
+    goal, ev, stage, total, fitted, snapped, revised = None, np.zeros(n, bool), np.zeros(n, int), 0, time.time(), time.time(), time.time()
     frames = env.step(pad)
     queue, sent, lag, late = [pad.copy() for _ in range(delay)], pad.copy(), np.random.default_rng(seed + 1), np.zeros(n, bool)
     last = time.time()
@@ -171,25 +172,31 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             tok = net.tokens(patches)
             if task:
                 r, end, _ = task(env, seen, patches, d)
-            st, bt, v, h2 = net.step(tok, prev, None, h)
+                if chain is not None:
+                    rc, ev, g, stage = chain(patches, seen, task.hud, end | d, live)
+                    r, ev, goal = r + rc, ev | task.hud["star"], torch.as_tensor(g, device=dev)
+            st, bt, v, h2 = net.step(tok, prev, goal, h)
             act = net.sample(st, bt, temperature, gen)
             if world is not None:
                 act = world(act, tok, patches, d, live, seen)
             sync()
             c2 = time.perf_counter()
             if ppo:
-                if pending is not None and ppo.add(*pending, r, end | d, *pending_tail):
+                if pending is not None and ppo.add(*pending, r, end | d, *pending_tail[:2], goal=pending_tail[2], event=ev, h=pending_tail[3]):
                     stats = ppo.update(v)
                     fresh = True
                     log(run, {"minutes": round((time.time() - t0) / 60, 1), "update": ppo.updates} | stats | task.stats())
                     if save and ppo.updates % save_every == 0:
                         net.save(save)
+                if pending is not None and chain is not None:
+                    for i in np.flatnonzero(ev & ((stage >= 2) | task.hud["star"])):
+                        ppo.keep(i, keep)
                 if fresh:
                     ppo.start(hpre, hppre)
                     fresh = False
-                _, _, _, hp2 = ppo.prior.step(tok, prev, None, hp)
-                on = np.asarray(task.active(), bool).copy()
-                pending, pending_tail = (tok, prev, act, logp(st, bt, act), v), (d.copy(), on)
+                _, _, _, hp2 = ppo.prior.step(tok, prev, goal, hp)
+                on = np.asarray(task.active(), bool) | (stage >= 1)
+                pending, pending_tail = (tok, prev, act, logp(st, bt, act), v), (d.copy(), on, goal, h)
             pad[:] = 0
             pad[:, :act.shape[1]] = act.cpu().numpy()
             babbled = np.zeros(n, bool)
@@ -205,10 +212,12 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             for i in range(n):
                 if live[i] and etick[i] % 10 == 0:
                     scene, target = task.label(i) if task else ("net", "")
+                    target += f"k{stage[i]}" if chain is not None else ""
                     rec.decision(i, etick[i], scene, target, frames[i])
                 if i < film and live[i] and etick[i] % stride == 0:
                     rec.frame(i, etick[i], pad[i].copy(), frames[i], babbled[i])
             etick += live
+            total += int(live.sum())
             c4 = time.perf_counter()
             if delay or hold:
                 queue.append(pad.copy())
@@ -222,7 +231,22 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                 lats.extend(lat[np.isfinite(lat)].tolist())
             if time.time() - last >= 60:
                 last = time.time()
-                row = {"minutes": round((last - t0) / 60, 1), "episodes": done, "ticks": int(etick.sum())}
+                row = {"minutes": round((last - t0) / 60, 1), "episodes": done, "ticks": int(etick.sum()), "total": total, "tps": round(total / (last - t0), 1)}
+                if chain is not None:
+                    row |= {"chain": chain.stats()}
+                    if refit and last - fitted >= refit * 60:
+                        fitted = last
+                        chain.refit(block=False)
+                    if revise and last - revised >= revise * 60:
+                        revised = last
+                        chain.revise()
+                if save and snap and last - snapped >= snap * 60:
+                    snapped = last
+                    ck = run / "ck"
+                    ck.mkdir(exist_ok=True)
+                    net.save(ck / f"policy_{round((last - t0) / 60):04d}.pt")
+                    if (run / "judge.pt").exists():
+                        __import__("shutil").copy(run / "judge.pt", ck / f"judge_{round((last - t0) / 60):04d}.pt")
                 if hasattr(env, "deadline_stats"):
                     row |= {"deadlines": env.deadline_stats(), "latency_ms": np.percentile(lats, [50, 99]).round(1).tolist() if lats else None}
                 row |= {"loop_ms": {k: np.percentile(v, [50, 99, 100]).__mul__(1000).round(1).tolist() for k, v in clock.items() if v}}
