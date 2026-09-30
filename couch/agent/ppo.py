@@ -1,4 +1,5 @@
 import copy
+from collections import deque
 
 import torch
 import torch.nn.functional as F
@@ -22,17 +23,33 @@ def entropy(stick, btn):
     return -(F.softmax(stick.float(), -1) * F.log_softmax(stick.float(), -1)).sum(-1) - (p * torch.log(p + 1e-6) + (1 - p) * torch.log(1 - p + 1e-6)).sum(-1)
 
 
-def unroll(net, tok, prev, h, first, goal=None):
-    out = []
-    for t in range(len(tok)):
-        h = h * (1 - first[t].float())[None, :, None]
-        s, b, v, h = net(tok[t:t + 1], prev[t:t + 1], None if goal is None else goal[t:t + 1], h)
-        out.append((s[0], b[0], v[0]))
-    return [torch.stack(x) for x in zip(*out)]
+def unroll(net, tok, prev, h, first, goal=None, aux=False, states=False):
+    y, _ = net.features(tok, prev, goal, h, first)
+    out = [net.stick(y), net.btn(y), net.value(y)[..., 0]]
+    if aux:
+        out.append(net.ahead(y))
+    if states:
+        out.append(y)
+    return out
+
+
+def future(event, done):
+    target = torch.zeros(*event.shape, 3, device=event.device)
+    mask = torch.zeros_like(target, dtype=torch.bool)
+    horizons = torch.tensor([15, 50, 150], device=event.device)
+    dist, seen = torch.full_like(done[0], 150, dtype=torch.long), torch.zeros_like(done[0], dtype=torch.long)
+    ended = torch.zeros_like(done[0], dtype=torch.bool)
+    for t in reversed(range(len(event))):
+        dist = torch.where(event[t], 0, torch.where(done[t], 150, dist + 1))
+        seen = torch.where(done[t], 1, seen + 1)
+        ended = done[t] | ended
+        hit = dist[:, None] < horizons
+        target[t], mask[t] = hit.float(), hit | (seen[:, None] >= horizons) | ended[:, None]
+    return target, mask
 
 
 class PPO:
-    def __init__(self, net, T=128, lr=1e-4, gamma=0.995, lam=0.95, clip=0.2, epochs=3, ent=0.003, beta_on=0.02, beta_off=1.0, warm=3):
+    def __init__(self, net, T=128, lr=1e-4, gamma=0.998, lam=0.97, clip=0.2, epochs=3, ent=0.003, beta_on=0.02, beta_off=1.0, warm=3, aux_w=0.1, sil_w=0.2, H=600):
         for m in net.modules():
             if isinstance(m, torch.nn.Dropout):
                 m.p = 0.0
@@ -42,18 +59,99 @@ class PPO:
         self.opt = torch.optim.Adam(net.parameters(), lr=lr)
         self.T, self.gamma, self.lam, self.clip, self.epochs, self.ent, self.beta_on, self.beta_off, self.warm = T, gamma, lam, clip, epochs, ent, beta_on, beta_off, warm
         self.buf, self.updates = [], 0
+        self.aux_w, self.sil_w, self.H = aux_w, sil_w, H
+        self.history, self.rows, self.sil = deque(), [], deque()
+        self.history_bytes, self.sil_bytes, self.sil_cap, self.sil_limit = 0, 0, 400, 2_500_000_000
 
     def start(self, h, hp):
+        self._states()
         self.h0, self.hp0, self.buf = h.detach().clone(), hp.detach().clone(), []
+        self.rows = []
 
-    def add(self, tok, prev, act, lp, v, r, done, first, on, goal=None):
+    def add(self, tok, prev, act, lp, v, r, done, first, on, goal=None, event=None, h=None):
         n, dev = tok.shape[0], tok.device
         goal = torch.zeros(n, self.net.cfg["goal"], device=dev) if goal is None else torch.as_tensor(goal, device=dev, dtype=torch.float32)
-        self.buf.append((tok.half(), prev, act, lp, v, torch.as_tensor(r, device=dev, dtype=torch.float32), torch.as_tensor(done, device=dev), torch.as_tensor(first, device=dev), torch.as_tensor(on, device=dev, dtype=torch.bool), goal))
+        event = torch.zeros(n, device=dev, dtype=torch.bool) if event is None else torch.as_tensor(event, device=dev, dtype=torch.bool)
+        row = (tok.half(), prev.long(), act.long(), lp, v, torch.as_tensor(r, device=dev, dtype=torch.float32), torch.as_tensor(done, device=dev, dtype=torch.bool), torch.as_tensor(first, device=dev, dtype=torch.bool), torch.as_tensor(on, device=dev, dtype=torch.bool), goal, event)
+        row = tuple(x.detach().clone() for x in row)
+        self.buf.append(row)
+        saved = {k: row[j].to("cpu", copy=True) for k, j in (("tok", 0), ("prev", 1), ("act", 2), ("r", 5), ("done", 6), ("first", 7), ("on", 8), ("goal", 9))}
+        saved["h"] = torch.zeros(n, self.net.cfg["hid"]) if h is None else h.detach().reshape(n, -1).to("cpu", copy=True)
+        self.history.append(saved)
+        self.rows.append((saved, h is None))
+        self.history_bytes += self._bytes(saved)
+        while len(self.history) > self.H:
+            self.history_bytes -= self._bytes(self.history.popleft())
+        self._trim()
         return len(self.buf) >= self.T
 
+    @staticmethod
+    def _bytes(row):
+        return sum(x.numel() * x.element_size() for x in row.values())
+
+    def _trim(self):
+        while self.sil and (len(self.sil) > self.sil_cap or self.sil_bytes + self.history_bytes > self.sil_limit):
+            self.sil_bytes -= self._bytes(self.sil.popleft())
+
+    @torch.no_grad()
+    def _states(self, y=None):
+        if not any(missing for _, missing in self.rows):
+            return
+        if y is None:
+            tok, prev, _, _, _, _, _, first, _, goal, _ = [torch.stack(x) for x in zip(*self.buf)]
+            y, _ = self.net.features(tok, prev, goal, self.h0, first)
+        hs = torch.cat([self.h0, y[:-1]]).detach().cpu()
+        for t, (row, missing) in enumerate(self.rows):
+            if missing:
+                row["h"].copy_(hs[t])
+        self.rows = [(row, False) for row, _ in self.rows]
+
+    def keep(self, i, n):
+        if not 0 < n <= self.H:
+            raise ValueError(n)
+        self._states()
+        rows = list(self.history)[-n:]
+        if not rows:
+            return
+        seg = {k: torch.stack([row[k][i] for row in rows]) for k in rows[0]}
+        ret, g = torch.zeros_like(seg["r"]), torch.zeros_like(seg["r"][0])
+        for t in reversed(range(len(ret))):
+            g = seg["r"][t] + self.gamma * g * (~seg["done"][t]).float()
+            ret[t] = g
+        seg["ret"] = ret
+        self.sil.append(seg)
+        self.sil_bytes += self._bytes(seg)
+        self._trim()
+
+    def _imitate(self):
+        dev = next(self.net.parameters()).device
+        batch, hs = [], []
+        for _ in range(8):
+            seg = self.sil[int(torch.randint(len(self.sil), ()))]
+            t = int(torch.randint(max(1, len(seg["r"]) - 128 + 1), ()))
+            part = {}
+            for k in ("tok", "prev", "act", "first", "on", "goal", "ret"):
+                x = seg[k][t:t + 128]
+                part[k] = torch.cat([x, x.new_zeros(128 - len(x), *x.shape[1:])])
+            batch.append(part)
+            hs.append(seg["h"][t])
+        tok, prev, act, first, on, goal, ret = [torch.stack([part[k] for part in batch], 1).to(dev) for k in ("tok", "prev", "act", "first", "on", "goal", "ret")]
+        h = torch.stack(hs)[None].to(dev)
+        s, b, v = unroll(self.net, tok, prev, h, first, goal)
+        m, n = on.float(), on.sum().clamp(min=1)
+        adv = (ret - v).clamp(min=0)
+        loss = self.sil_w * ((-logp(s, b, act) * adv.detach().clamp(max=5) + 0.5 * adv.square()) * m).sum() / n
+        self.opt.zero_grad()
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(self.net.parameters(), 1.0)
+        self.opt.step()
+        return {"sil_loss": float(loss.detach()), "sil_adv": float((adv.detach() * m).sum() / n)}
+
     def update(self, v_last):
-        tok, prev, act, lp, v, r, done, first, on, goal = [torch.stack(x) for x in zip(*self.buf)]
+        tok, prev, act, lp, v, r, done, first, on, goal, event = [torch.stack(x) for x in zip(*self.buf)]
+        target, valid = future(event, done)
+        am = valid.float() * on[..., None]
+        an = am.sum().clamp(min=1)
         adv, g = torch.zeros_like(r), torch.zeros_like(r[0])
         nv = v_last
         for t in reversed(range(len(r))):
@@ -72,19 +170,25 @@ class PPO:
         stats = {}
         self.net.train()
         for _ in range(self.epochs):
-            s, b, val = unroll(self.net, tok, prev, self.h0, first, goal)
+            s, b, val, ahead, y = unroll(self.net, tok, prev, self.h0, first, goal, aux=True, states=True)
+            self._states(y)
             ratio = (logp(s, b, act) - lp).exp()
             pg = -torch.min(ratio * adv, ratio.clamp(1 - self.clip, 1 + self.clip) * adv)
             vl = (val - ret) ** 2
             k = kl(s, b, s0, b0)
             beta = torch.where(on, self.beta_on, self.beta_off)
             policy = 0.0 if self.updates < self.warm else ((pg - self.ent * entropy(s, b)) * m).sum() / n
-            loss = policy + 0.5 * (vl * m).sum() / n + (beta * k).mean()
+            aux = (F.binary_cross_entropy_with_logits(ahead, target, reduction="none") * am).sum() / an
+            loss = policy + 0.5 * (vl * m).sum() / n + (beta * k).mean() + self.aux_w * aux
             self.opt.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(self.net.parameters(), 1.0)
             self.opt.step()
-            stats = {"loss": float(loss.detach()), "pg": float((pg * m).sum() / n), "v": float((vl * m).sum() / n), "kl_on": float((k * m).sum() / n), "kl_off": float((k * (1 - m)).sum() / (1 - m).sum().clamp(min=1)), "on": int(m.sum()), "ret": float((r * m).sum())}
+            with torch.no_grad():
+                stats = {"loss": float(loss), "pg": float((pg * m).sum() / n), "v": float((vl * m).sum() / n), "kl_on": float((k * m).sum() / n), "kl_off": float((k * (1 - m)).sum() / (1 - m).sum().clamp(min=1)), "on": int(m.sum()), "ret": float((r * m).sum()), "aux": float(aux), "aux_n": int(am.sum())}
+        stats.update({"sil_n": len(self.sil), "sil_adv": 0.0, "sil_loss": 0.0})
+        if self.sil:
+            stats.update(self._imitate())
         self.net.eval()
         self.updates += 1
         return stats

@@ -17,17 +17,33 @@ class Policy(nn.Module):
         self.stick_in, self.btn_in, self.goal_in = nn.Embedding(STICK, 64), nn.Linear(nb, 64), nn.Linear(goal, 64)
         self.gru = nn.GRU(emb + 128, hid)
         self.stick, self.btn, self.value = nn.Linear(hid, STICK), nn.Linear(hid, nb), nn.Linear(hid, 1)
+        self.ahead = nn.Linear(hid, 3)
 
     def tokens(self, patches):
         return ((patches.float() - self.mean) @ self.W).view(len(patches), *GRID, -1)
 
-    def forward(self, tok, prev, goal=None, h=None):
+    def features(self, tok, prev, goal=None, h=None, first=None):
         T, B = tok.shape[:2]
         x = self.eye(tok.float().flatten(0, 1).permute(0, 3, 1, 2)).view(T, B, -1)
         a = self.stick_in(prev[..., 0].long()) + self.btn_in(prev[..., 1:].float())
         g = self.goal_in(torch.zeros(T, B, self.cfg["goal"], device=tok.device) if goal is None else goal.float())
-        y, h = self.gru(torch.cat([x, F.gelu(a), g], -1), h)
-        return self.stick(y), self.btn(y), self.value(y)[..., 0], h
+        x = torch.cat([x, F.gelu(a), g], -1)
+        if first is None:
+            return self.gru(x, h)
+        h = x.new_zeros(1, B, self.cfg["hid"]) if h is None else h
+        cuts = [0] + first.any(-1).nonzero().flatten().tolist()
+        cuts = sorted(set(cuts)) + [T]
+        out = []
+        for t, end in zip(cuts, cuts[1:]):
+            h = h * (1 - first[t].float())[None, :, None]
+            y, h = self.gru(x[t:end], h)
+            out.append(y)
+        return torch.cat(out), h
+
+    def forward(self, tok, prev, goal=None, h=None, aux=False, first=None):
+        y, h = self.features(tok, prev, goal, h, first)
+        out = (self.stick(y), self.btn(y), self.value(y)[..., 0], h)
+        return (*out, self.ahead(y)) if aux else out
 
     @torch.no_grad()
     def step(self, tok, prev, goal=None, h=None):
@@ -50,5 +66,17 @@ class Policy(nn.Module):
     def load(cls, path, device="cpu"):
         c = torch.load(path, map_location="cpu", weights_only=False)
         net = cls(c["cfg"]["buttons"], c["net"]["mean"], c["net"]["W"], **{k: v for k, v in c["cfg"].items() if k in ("goal", "emb", "hid", "drop")})
+        for k in ("ahead.weight", "ahead.bias"):
+            c["net"].setdefault(k, net.state_dict()[k])
         net.load_state_dict(c["net"])
+        return net.to(device).eval()
+
+    @classmethod
+    def upgrade(cls, path, goal=64, device="cpu"):
+        parent = cls.load(path)
+        cfg = {**parent.cfg, "goal": goal}
+        net = cls(mean=parent.mean, W=parent.W, **cfg)
+        old = parent.state_dict()
+        net.load_state_dict({k: old[k] if k in old and old[k].shape == v.shape else v for k, v in net.state_dict().items()})
+        nn.init.zeros_(net.goal_in.weight)
         return net.to(device).eval()

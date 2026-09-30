@@ -1,0 +1,303 @@
+import copy
+
+import pytest
+import torch
+
+from couch.agent.policy import Policy
+from couch.agent.ppo import PPO, future, logp, unroll
+
+BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT")
+
+
+@pytest.fixture(autouse=True)
+def seed():
+    torch.manual_seed(7)
+
+
+def policy(goal=16):
+    return Policy(BUTTONS, torch.zeros(48), torch.randn(48, 8), goal=goal, emb=16, hid=32).eval()
+
+
+def inputs(net, T=7, B=3):
+    tok = torch.randn(T, B, 15, 20, net.W.shape[1]).half()
+    prev = torch.cat([torch.randint(25, (T, B, 1)), torch.randint(2, (T, B, len(BUTTONS)))], -1)
+    goal = torch.randn(T, B, net.cfg["goal"])
+    h = torch.randn(1, B, net.cfg["hid"])
+    first = torch.rand(T, B) < 0.3
+    return tok, prev, goal, h, first
+
+
+def old_unroll(net, tok, prev, h, first, goal):
+    out = []
+    for t in range(len(tok)):
+        h = h * (1 - first[t].float())[None, :, None]
+        s, b, v, h = net(tok[t:t + 1], prev[t:t + 1], None if goal is None else goal[t:t + 1], h)
+        out.append((s[0], b[0], v[0]))
+    return [torch.stack(x) for x in zip(*out)]
+
+
+def old_save(net, path):
+    torch.save({"cfg": net.cfg, "net": {k: v for k, v in net.state_dict().items() if not k.startswith("ahead.")}}, path)
+
+
+def test_upgrade_exact(tmp_path):
+    parent = policy()
+    path = tmp_path / "parent.pt"
+    old_save(parent, path)
+    upgraded = Policy.upgrade(path, goal=64, device="cpu")
+    tok, prev, _, h, _ = inputs(parent)
+    with torch.no_grad():
+        before = parent(tok, prev, h=h)
+        after = upgraded(tok, prev, torch.randn(*tok.shape[:2], 64), h)
+    assert upgraded.cfg == {**parent.cfg, "goal": 64}
+    assert torch.count_nonzero(upgraded.goal_in.weight) == 0
+    for a, b in zip(before, after):
+        assert (a - b).abs().max().item() == 0
+    for k, v in parent.state_dict().items():
+        if k != "goal_in.weight" and not k.startswith("ahead."):
+            assert torch.equal(v, upgraded.state_dict()[k])
+
+
+def test_checkpoint_load(tmp_path):
+    net = policy(64)
+    path = tmp_path / "policy.pt"
+    with torch.no_grad():
+        net.ahead.weight.fill_(3)
+    net.save(path)
+    loaded = Policy.load(path)
+    for k, v in net.state_dict().items():
+        assert torch.equal(v, loaded.state_dict()[k])
+    old = policy()
+    old_save(old, path)
+    loaded = Policy.load(path)
+    assert loaded.cfg["goal"] == 16 and loaded.ahead.out_features == 3
+    for k, v in old.state_dict().items():
+        if not k.startswith("ahead."):
+            assert torch.equal(v, loaded.state_dict()[k])
+    c = torch.load(path, weights_only=False)
+    del c["net"]["gru.weight_ih_l0"]
+    torch.save(c, path)
+    with pytest.raises(RuntimeError):
+        Policy.load(path)
+
+
+def test_aux_and_step_api():
+    net = policy()
+    tok, prev, goal, h, _ = inputs(net)
+    out = net(tok, prev, goal, h)
+    aux = net(tok, prev, goal, h, aux=True)
+    assert len(out) == 4 and len(aux) == 5 and aux[-1].shape == (*tok.shape[:2], 3)
+    for a, b in zip(out, aux):
+        assert torch.equal(a, b)
+    step = net.step(tok[0], prev[0], goal[0], h)
+    single = net(tok[:1], prev[:1], goal[:1], h)
+    assert len(step) == 4
+    for a, b in zip(step[:3], single[:3]):
+        assert torch.equal(a, b[0])
+    assert torch.equal(step[3], single[3])
+
+
+@pytest.mark.parametrize("resets", ["none", "random", "all"])
+@pytest.mark.parametrize("goals", [False, True])
+def test_unroll_equivalent(resets, goals):
+    net = policy()
+    tok, prev, goal, h, first = inputs(net)
+    if resets != "random":
+        first.fill_(resets == "all")
+    goal = goal if goals else None
+    calls = []
+    with torch.no_grad():
+        expected = old_unroll(net, tok, prev, h, first, goal)
+        hook = net.eye.register_forward_hook(lambda *args: calls.append(1))
+        actual = unroll(net, tok, prev, h, first, goal)
+        hook.remove()
+    assert len(calls) == 1
+    for a, b in zip(expected, actual):
+        torch.testing.assert_close(a, b, atol=1e-4, rtol=0)
+
+
+def test_unroll_gradients_and_resets():
+    net = policy()
+    other = copy.deepcopy(net)
+    tok, prev, goal, h, first = inputs(net)
+    first[0] = True
+    h.requires_grad_()
+    expected = old_unroll(net, tok, prev, h, first, goal)
+    actual = unroll(other, tok, prev, h, first, goal)
+    sum(x.square().sum() for x in expected).backward()
+    sum(x.square().sum() for x in actual).backward()
+    assert torch.count_nonzero(h.grad) == 0
+    for a, b in zip(net.parameters(), other.parameters()):
+        if a.grad is not None:
+            torch.testing.assert_close(a.grad, b.grad, atol=1e-4, rtol=1e-4)
+
+
+def test_future_windows():
+    T, B = 170, 4
+    event = torch.zeros(T, B, dtype=torch.bool)
+    done = torch.zeros_like(event)
+    event[14, 0], event[49, 0], event[149, 0], event[169, 1], event[40, 2], event[70, 3] = True, True, True, True, True, True
+    done[35, 2], done[70, 3] = True, True
+    target, valid = future(event, done)
+    for t in range(T):
+        for b in range(B):
+            for j, horizon in enumerate((15, 50, 150)):
+                hit, ended = False, False
+                end = min(t + horizon, T)
+                for k in range(t, end):
+                    hit |= bool(event[k, b])
+                    if done[k, b]:
+                        ended = True
+                        break
+                assert bool(target[t, b, j]) == hit
+                assert bool(valid[t, b, j]) == (hit or ended or t + horizon <= T)
+    assert not target[0, 2].any()
+    assert target[70, 3].all() and valid[70, 3].all()
+    assert target[-1, 1].all() and valid[-1, 1].all()
+    assert not valid[-1, 0].any()
+
+
+def rollout(ppo, T=6, B=2, explicit_h=True, on=True):
+    net = ppo.net
+    tok, prev, goal, h, first = inputs(net, T, B)
+    ppo.start(h, h + 1)
+    rows = []
+    with torch.no_grad():
+        for t in range(T):
+            before = h.clone()
+            h = h * (~first[t])[None, :, None]
+            s, b, v, h = net.step(tok[t], prev[t], goal[t], h)
+            act = net.sample(s, b)
+            r = torch.arange(B).float() + t
+            done = torch.full((B,), t == T // 2, dtype=torch.bool)
+            event = torch.full((B,), t == T - 1, dtype=torch.bool)
+            ppo.add(tok[t], prev[t], act, logp(s, b, act), v, r, done, first[t], torch.full((B,), on), goal[t], event=event, h=before if explicit_h else None)
+            rows.append((before, r, done, act))
+    return rows
+
+
+def test_ppo_defaults():
+    ppo = PPO(policy())
+    assert (ppo.gamma, ppo.lam, ppo.T, ppo.epochs, ppo.ent, ppo.clip, ppo.beta_on, ppo.beta_off, ppo.warm, ppo.aux_w, ppo.sil_w, ppo.H) == (0.998, 0.97, 128, 3, 0.003, 0.2, 0.02, 1.0, 3, 0.1, 0.2, 600)
+    assert ppo.opt.param_groups[0]["lr"] == 1e-4
+    assert all(not p.requires_grad for p in ppo.prior.parameters())
+
+
+@pytest.mark.parametrize("explicit_h", [True, False])
+def test_history_hidden_returns_and_copy(explicit_h):
+    ppo = PPO(policy(), T=6, H=5)
+    rows = rollout(ppo, explicit_h=explicit_h)
+    ppo.keep(1, 5)
+    seg = ppo.sil[0]
+    assert len(ppo.history) == 5 and seg["tok"].dtype == torch.float16 and seg["tok"].device.type == "cpu"
+    torch.testing.assert_close(seg["h"], torch.cat([row[0][:, 1] for row in rows[1:]]), atol=1e-4, rtol=0)
+    expected = []
+    for t in range(1, 6):
+        total, discount = 0.0, 1.0
+        for k in range(t, 6):
+            total += discount * rows[k][1][1].item()
+            if rows[k][2][1]:
+                break
+            discount *= ppo.gamma
+        expected.append(total)
+    torch.testing.assert_close(seg["ret"], torch.tensor(expected))
+    saved = seg["tok"].clone()
+    for row in ppo.history:
+        row["tok"].zero_()
+    assert torch.equal(saved, seg["tok"])
+    assert ppo.history_bytes + ppo.sil_bytes < 3_000_000_000
+    with pytest.raises(ValueError):
+        ppo.keep(0, 6)
+
+
+def test_history_survives_start_and_caps():
+    ppo = PPO(policy(), T=3, H=5)
+    rollout(ppo, T=3, explicit_h=False)
+    rollout(ppo, T=3)
+    ppo.keep(0, 5)
+    assert len(ppo.sil[0]["r"]) == 5
+    ppo.sil_cap = 2
+    for i in range(4):
+        ppo.keep(i % 2, 1)
+    assert len(ppo.sil) == 2
+    size = ppo._bytes(ppo.sil[-1])
+    ppo.sil_limit = ppo.history_bytes + size
+    ppo._trim()
+    assert len(ppo.sil) == 1 and ppo.sil_bytes == size
+
+
+def test_update_aux_sil_and_old_stats():
+    ppo = PPO(policy(64), T=6, epochs=1, warm=0)
+    rollout(ppo)
+    ppo.keep(0, 6)
+    before = ppo.net.ahead.weight.detach().clone()
+    prior = copy.deepcopy(ppo.prior.state_dict())
+    stats = ppo.update(torch.zeros(2))
+    assert {"loss", "pg", "v", "kl_on", "kl_off", "on", "ret", "aux", "aux_n", "sil_n", "sil_adv", "sil_loss"} <= stats.keys()
+    assert stats["sil_n"] == 1 and stats["sil_adv"] > 0 and stats["sil_loss"] > 0 and stats["aux_n"] > 0
+    assert ppo.updates == 1 and not ppo.net.training
+    assert not torch.equal(before, ppo.net.ahead.weight)
+    assert ppo.opt.state[ppo.net.stick.weight]["step"] == 2
+    for k, v in prior.items():
+        assert torch.equal(v, ppo.prior.state_dict()[k])
+    assert all(torch.isfinite(torch.tensor(x)) for x in stats.values())
+
+
+def test_off_ticks_only_kl():
+    ppo = PPO(policy(), T=6, epochs=1, warm=0, beta_off=0)
+    rollout(ppo, on=False)
+    before = copy.deepcopy(ppo.net.state_dict())
+    stats = ppo.update(torch.zeros(2))
+    assert stats["on"] == 0 and stats["aux_n"] == 0 and stats["sil_n"] == 0
+    for k, v in before.items():
+        assert torch.equal(v, ppo.net.state_dict()[k])
+
+
+def test_off_ticks_prior_regularization():
+    ppo = PPO(policy(), T=6, epochs=1, warm=0)
+    rollout(ppo, on=False)
+    with torch.no_grad():
+        ppo.net.stick.bias[0] += 1
+    before = ppo.net.stick.bias.detach().clone()
+    stats = ppo.update(torch.zeros(2))
+    assert stats["kl_off"] > 0 and stats["on"] == 0
+    assert ppo.net.stick.bias[0] < before[0]
+
+
+def test_sil_long_segment_start_and_on_mask(monkeypatch):
+    ppo = PPO(policy(), T=140, epochs=1, sil_w=0.2)
+    rollout(ppo, T=140, B=1)
+    ppo.keep(0, 140)
+    seg = ppo.sil[0]
+    seg["on"].zero_()
+    captured = []
+
+    def capture(net, tok, prev, h, first, goal):
+        captured.append((tok.clone(), h.clone(), goal.clone()))
+        return unroll(net, tok, prev, h, first, goal)
+
+    monkeypatch.setattr("couch.agent.ppo.unroll", capture)
+    monkeypatch.setattr(torch, "randint", lambda high, size: torch.tensor(high - 1))
+    before = copy.deepcopy(ppo.net.state_dict())
+    stats = ppo._imitate()
+    assert stats["sil_adv"] == 0 and stats["sil_loss"] == 0
+    tok, h, goal = captured[0]
+    assert tok.shape[:2] == (128, 8)
+    for i in range(8):
+        assert torch.equal(tok[:, i], seg["tok"][12:])
+        assert torch.equal(goal[:, i], seg["goal"][12:])
+        assert torch.equal(h[0, i], seg["h"][12])
+    for k, v in before.items():
+        assert torch.equal(v, ppo.net.state_dict()[k])
+
+
+def test_add_legacy_goal_and_event_copy():
+    ppo = PPO(policy(), T=1)
+    tok, prev, goal, h, first = inputs(ppo.net, T=1, B=2)
+    ppo.start(h, h)
+    event = torch.tensor([True, False])
+    ready = ppo.add(tok[0], prev[0], prev[0], torch.zeros(2), torch.zeros(2), [0, 0], [False, False], first[0], [True, True], goal[0], event=event, h=h)
+    event.zero_()
+    tok.zero_()
+    assert ready and ppo.buf[0][-1].tolist() == [True, False]
+    assert torch.equal(ppo.buf[0][-2], goal[0]) and ppo.history[0]["tok"].abs().sum() > 0
