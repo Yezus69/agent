@@ -30,7 +30,7 @@ AUTHOR = ("{brief}\n\nYou are System 2 of this agent. System 1 plays in real tim
           "ordinary play already meets in many lives. No buttons, no stick directions, no routes or sequences of inputs: only what the screen shows. "
           "Kinds: \"frame\" = true of one frame (where the avatar is, what it stands on or next to, what the screen shows); \"clip\" = a change of one object between "
           "the frame 2 s earlier and now (pushed lower, broken, opened, picked up); \"counter\" = a counter rises by gain at once (one pickup). The last condition is "
-          "always the star counter rising by 1. Name every object unambiguously (whose it is or where it is), so no condition can be true of a similar object elsewhere. Stars already taken: {taken}.{notes} Choose the star to take next: the one whose chain this agent can complete "
+          "always the star counter rising by 1. Name every object unambiguously (whose it is or where it is), so no condition can be true of a similar object elsewhere. Prefer facts a single frame shows (where the avatar is, what it stands on, its pose on an object) over changes between two frames: the camera and other things often hide a change, so state each fine step at the precise interaction as a fact one frame can confirm. Stars already taken: {taken}.{notes} Choose the star to take next: the one whose chain this agent can complete "
           "soonest. Reply only JSON: {{\"star\": \"<name>\", \"where\": \"<course or castle>\", \"conditions\": [{{\"text\": \"<at most 15 words>\", \"kind\": "
           "\"frame\" or \"clip\" or \"counter\", \"counter\": \"coins\" or \"stars\" or null, \"gain\": <int or null>}}], \"why\": \"<at most 25 words>\"}}")
 RULE = ("Every object in a statement means that object of the objective above, not a similar object elsewhere (another post, platform, door or enemy). A statement "
@@ -810,7 +810,8 @@ class Chain:
                           and (conds[k]["kind"] == "frame" or self.age[i] > self.lag)]
                     if ks:
                         ps = [float(prob[i, col[conds[k]["text"]]]) if prob is not None and conds[k]["text"] in col else 0.0 for k in ks]
-                        k = ks[int(np.argmax(ps))] if max(ps) >= self.band else ks[-1] if self.rng.random() < 0.7 else ks[self.rng.integers(len(ks))]
+                        low = [k for k in ks if c["reached"][k] == min(c["reached"][x] for x in ks)]
+                        k = ks[int(np.argmax(ps))] if max(ps) >= self.band else low[self.rng.integers(len(low))]
                         f = self.offer(i, patches, prev, frames, before, "verify", c, k)
                         self.pending[i], self.wait[i] = (int(self.cid[i]), k, self.t, f, self.life[i]), self.probe
                 if fired:
