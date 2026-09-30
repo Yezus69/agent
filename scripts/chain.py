@@ -167,6 +167,34 @@ def sheet(a, per=6, w=320, h=240):
     print(a.out)
 
 
+def look(a, w=320, h=240):
+    chains = [json.loads(x) for x in open(Path(a.run) / "chains.jsonl")]
+    ev = []
+    for f in sorted(glob.glob(f"{a.run}/episodes/e*_*.npz")):
+        z = np.load(f)
+        k = np.array([int(m.group(1)) if (m := re.search(r"k(\d+)$", str(g))) else 0 for g in z["target"]])
+        for i in np.flatnonzero(k[1:] > k[:-1]) + 1:
+            ev.append((int(k[i]), f, int(i)))
+    ev.sort(key=lambda e: -e[0])
+    rng = np.random.default_rng(0)
+    by = {}
+    for e in ev:
+        by.setdefault(e[0], []).append(e)
+    rows = [x for k in sorted(by, reverse=True) for x in [by[k][j] for j in rng.permutation(len(by[k]))[:a.per]]][:a.rows]
+    img = Image.new("RGB", (3 * w, max(len(rows), 1) * (h + 14)), (0, 0, 0))
+    d = ImageDraw.Draw(img)
+    conds = chains[-1]["conditions"]
+    for r, (k, f, i) in enumerate(rows):
+        z = np.load(f)
+        jp, off = z["jpg"], z["off"]
+        for c, j in enumerate((i - 2, i - 1, i)):
+            if j >= 0:
+                img.paste(Image.fromarray(unjpg(jp[off[j]:off[j + 1]].tobytes())).resize((w, h)), (c * w, r * (h + 14) + 14))
+        d.text((3, r * (h + 14) + 1), f"stage {k} reached: {conds[k - 1]['text'] if k - 1 < len(conds) else '?'}   {Path(f).stem} tick {int(z['tick'][i])}", fill=(255, 255, 0))
+    img.save(a.out)
+    print(json.dumps({"events": {int(k): len(v) for k, v in sorted(by.items())}, "shown": len(rows), "out": a.out}))
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -195,5 +223,10 @@ if __name__ == "__main__":
     s.add_argument("--store", required=True)
     s.add_argument("--judge", required=True)
     s.add_argument("--out", required=True)
+    s = sub.add_parser("look")
+    s.add_argument("--run", required=True)
+    s.add_argument("--out", required=True)
+    s.add_argument("--per", type=int, default=4)
+    s.add_argument("--rows", type=int, default=16)
     a = ap.parse_args()
-    {"author": write_chain, "label": label, "fit": fit, "sheet": sheet}[a.cmd](a)
+    {"author": write_chain, "label": label, "fit": fit, "sheet": sheet, "look": look}[a.cmd](a)
