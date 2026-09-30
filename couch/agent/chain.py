@@ -776,6 +776,7 @@ class Chain:
                 c["ticks"] += 1
                 self.wait[i] -= 1
                 fired = []
+                nxt = [k for k in range(self.stage[i], K) if conds[k]["kind"] != "counter" and c["obj"][k] >= 0][:2]
                 for k in range(self.stage[i], K):
                     q = conds[k]
                     if q["kind"] == "counter":
@@ -785,7 +786,7 @@ class Chain:
                         p = float(prob[i, j]) if j >= 0 and (q["kind"] == "frame" or self.age[i] > self.lag) else 0.0
                         if self.verify:
                             o = c["obj"][k]
-                            if not d[i] and j >= 0 and (q["kind"] == "frame" or self.age[i] > self.lag) and p >= (thr[j] if np.isfinite(thr[j]) else self.band) and self.pending[i] is None and self.wait[i] <= 0 and self.lab.s2 is not None and 0 <= o and self.t - self.seen[i, o] <= self.recent:
+                            if not d[i] and j >= 0 and (q["kind"] == "frame" or self.age[i] > self.lag) and p >= (thr[j] if np.isfinite(thr[j]) else self.band) and self.pending[i] is None and self.wait[i] <= 0 and self.lab.s2 is not None and k in nxt and self.t - self.seen[i, o] <= self.recent:
                                 f = self.offer(i, patches, prev, frames, before, "verify", c, k)
                                 self.pending[i], self.wait[i] = (int(self.cid[i]), k, self.t, f), self.cool
                             continue
@@ -797,7 +798,7 @@ class Chain:
                     if hit:
                         fired.append(k)
                 if self.verify and self.probe and self.pending[i] is None and self.wait[i] <= 0 and not d[i] and self.phi[i] >= 0.5 and self.lab.s2 is not None:
-                    ks = [k for k in range(self.stage[i], K) if conds[k]["kind"] != "counter" and c["obj"][k] >= 0 and self.t - self.seen[i, c["obj"][k]] <= self.recent
+                    ks = [k for k in nxt if self.t - self.seen[i, c["obj"][k]] <= self.recent
                           and (conds[k]["kind"] == "frame" or self.age[i] > self.lag)]
                     if ks:
                         ps = [float(prob[i, col[conds[k]["text"]]]) if prob is not None and conds[k]["text"] in col else 0.0 for k in ks]

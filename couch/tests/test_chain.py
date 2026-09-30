@@ -575,3 +575,18 @@ def test_dwell_pays_closeness_each_tick():
     r = [tick(c)[0][0] for _ in range(3)]
     np.testing.assert_allclose(r, [0.05] * 3, atol=1e-6)
     assert tick(c, d=(1, 0))[0][0] == 0.0
+
+
+def test_verify_only_next_two_grounded_conditions():
+    c, j, s2 = verifying(cool=1)
+    c.chains[0]["obj"] = np.array([0, -1, -1, -1][:len(c.chains[0]["conditions"])])
+    j.logit[0, :] = 9
+    tick(c)
+    c.lab.step()
+    assert len(s2.jobs) == 1 and '"a"' in s2.jobs[0][1]
+    c.chains[0]["obj"] = np.array([-2, 0, -1, -1][:len(c.chains[0]["conditions"])])
+    c.pending[0] = None
+    for _ in range(3):
+        tick(c)
+    c.lab.step()
+    assert '"b"' in s2.jobs[-1][1]
