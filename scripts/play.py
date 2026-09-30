@@ -425,7 +425,7 @@ if __name__ == "__main__":
 
             s2 = None if args.no_s2 else S2(log=str(run / "s2.jsonl"), timeout=90.0, workers=24)
             chain = Chain(env.n, s2, yaml.safe_load(Path(args.brief).read_text())["brief"].strip(), run, None if args.chain == "ask" else args.chain, args.judge,
-                          [x for x in args.stores.split(",") if x], share=[x for x in args.share.split(",") if x], objects=[x for x in args.objects.split(",") if x], rate=0 if args.no_s2 else args.rate, seed=args.seed, gamma=args.gamma, pw=args.pw, ph=args.ph, verify=args.verify, pot=args.pot, probe=args.probe, dwell=args.dwell)
+                          [x for x in args.stores.split(",") if x], share=[x for x in args.share.split(",") if x], objects=[x for x in args.objects.split(",") if x], rate=0 if args.no_s2 else args.rate, seed=args.seed, gamma=args.gamma, pw=args.pw, ph=args.ph, verify=args.verify, pot=args.pot, probe=args.probe, dwell=args.dwell, warm=True)
         explore = None
         if args.explore:
             from couch.agent.explore import Explore
