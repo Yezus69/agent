@@ -317,7 +317,7 @@ def encode(frames, device, batch=32):
         os.environ.setdefault("HF_HUB_OFFLINE", "1")
         from transformers import AutoModel
 
-        DINO[device] = AutoModel.from_pretrained(NAME, dtype=torch.bfloat16).to(device).eval().requires_grad_(False)
+        DINO[device] = AutoModel.from_pretrained(NAME, dtype=torch.float32).to(device=device, dtype=torch.bfloat16).eval().requires_grad_(False)
     with torch.no_grad():
         return torch.cat([DINO[device](pixel_values=prep(np.ascontiguousarray(frames[a:a + batch]), device).to(torch.bfloat16)).last_hidden_state[:, 5:].half() for a in range(0, len(frames), batch)])
 

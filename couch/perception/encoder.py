@@ -27,7 +27,7 @@ class Encoder:
         self.hw = tuple(hw)
         self.R, self.C = hw[0] // 16, hw[1] // 16
         self.P = self.R * self.C
-        self.model = AutoModel.from_pretrained(name, dtype=torch.bfloat16).to(self.device).eval().requires_grad_(False)
+        self.model = AutoModel.from_pretrained(name, dtype=torch.float32).to(device=self.device, dtype=torch.bfloat16).eval().requires_grad_(False)
         self.static_in = torch.zeros(batch_size, 3, *self.hw, device=self.device, dtype=torch.bfloat16)
         s = torch.cuda.Stream(self.device)
         s.wait_stream(torch.cuda.current_stream(self.device))
