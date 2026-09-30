@@ -98,6 +98,16 @@ Tonight's runs (runs/e1..e6, both 4090s, 24 envs each, from r5a; telemetry only 
   loaded DINOv3 lazily in the labeller thread and transformers' bfloat16 load flipped torch's global default dtype under the main
   thread (fixed ac54d92: encoder warmed in the main thread). Label-store lists trimmed to recent stores (20 -> ~10 min startup).
   E26 (ac54d92, ../agent_run20): explorer on both arms (a from E25a at 0.2, b from E24b at 0.1).
+- 11:00-13:40: FIRST REAL POUNDS ON THE POST (E26a, E26b, E27b; telemetry post top 205 -> 140), none paid: 'post sinks' needed
+  'beside' verified first in the same life and its 2 s clip window closed before any check. Fixes: all grounded steps about the current
+  object pay in any order; clip conditions are verified against an anchor (first clear view of the object in this life, >= 0.8 size;
+  lives reset the course) so a pound stays verifiable; probes pick the furthest step 70% of the time; the change rule says judge height
+  against fixed things, not screen size (E28b paid one anchored 'sinks' on a camera-distance difference). E28 collapsed after System 2's
+  45-min revision turned step 0 into a coin-counter step: stage >= 1 handed the castle grounds to the learner (83%/56% of time there,
+  course 21/24 -> 6/24), and PPO had been training on the base's castle actions with the learner's log-probs. Now the base drives
+  everywhere off-course unless the chain is released, and PPO rows are on only where the learner acted (11ad49e). Pounds on the post so
+  far: ~1 per 24-48 course episodes per arm with the explorer. Restarting every ~45 min to ship fixes has kept any run under ~1 h of
+  continuous learning; E29 (11ad49e, ../agent_run23, from E28's start policies) is meant to run for hours.
 - Built but not run in-game: `--explore RATE` archives and mutates 8-30 tick near-objective segments, replays them without PPO ratios, and retains them for SIL; CPU tests only. The old frontier duration flag is now `--frontier-explore`.
 
 Known dead weight: the world-model `Return`/`Frontier` path substitutes actions and records the policy's log-prob (wrong behaviour
