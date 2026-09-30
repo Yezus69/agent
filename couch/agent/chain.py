@@ -35,7 +35,8 @@ AUTHOR = ("{brief}\n\nYou are System 2 of this agent. System 1 plays in real tim
           "\"frame\" or \"clip\" or \"counter\", \"counter\": \"coins\" or \"stars\" or null, \"gain\": <int or null>}}], \"why\": \"<at most 25 words>\"}}")
 RULE = ("Every object in a statement means that object of the objective above, not a similar object elsewhere (another post, platform, door or enemy). A statement "
         "about a change is true only if that object itself changed between EARLIER and NOW; a different view of it because the camera or the avatar moved, or a different "
-        "moving object, makes it false.")
+        "moving object, makes it false. Judge a change in size or height against fixed things right beside the object (ground, fence, wall, "
+        "other fixed objects), never by its size on screen: the camera may be nearer or farther in the two frames.")
 SHEET = ("{game}\n\n{context}You label frames of this agent's own play. The image shows {n} numbered samples of the game screen, one per row, the number at the top left of each row.{pair} For EVERY sample decide whether "
          "each statement below is true: true, false, or null when the image does not let you tell. True only when the image clearly shows it. " + RULE + "\n{statements}\n"
          "Reply only JSON: a list of {n} objects {{\"sample\": <1-{n}>, \"answers\": [<{m} values, each true, false or null, in statement order>]}}.")
