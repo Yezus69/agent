@@ -108,6 +108,17 @@ Tonight's runs (runs/e1..e6, both 4090s, 24 envs each, from r5a; telemetry only 
   everywhere off-course unless the chain is released, and PPO rows are on only where the learner acted (11ad49e). Pounds on the post so
   far: ~1 per 24-48 course episodes per arm with the explorer. Restarting every ~45 min to ship fixes has kept any run under ~1 h of
   continuous learning; E29 (11ad49e, ../agent_run23, from E28's start policies) is meant to run for hours.
+- 14:00-19:30: MEASURED on the 4 filmed real pounds: Luna confirms 0/16 two-frame 'post sinks' pairs (camera, Chomp, Mario hide a one-
+  third height change) but 'Mario stands on top of the wooden post' on 3/4 pound frames and 0/12 before/after/control frames. -> AUTHOR
+  rule: prefer facts one frame shows; Luna re-authored the Chomp chain (runs/c3/chain3.json: next to post -> on top -> ground-pound pose
+  above -> lands crouched on post -> gate open -> next to star -> stars+1). Also: releasing the base on 'no progress on step 0' handed the
+  castle to the learner when a revision made step 0 undetectable (release now needs no progress on any step); DINOv3 loaded lazily in
+  bfloat16 in a thread flipped torch's global default dtype (load float32 then cast); one pending check per env with ~12 s latency hid
+  the 1-2 s on-top moments (probes: up to 3 in flight, least-achieved step, every 10 ticks); Luna answered true against its own reason
+  ('crouched beside the post') -> the look asks for the description first (recheck: pose-above 47 -> 18 true, lands-crouched 4 -> 0).
+  E34a (best so far): course 51/54, post reached 51/51, 166 near-post ticks per episode, on top in 27 episodes, 101 pounds near the
+  post, 1 real pound on it. E35 (507d759, ../agent_run28) continues E34 with the reason-first look. Disk: unused HF models deleted
+  (~65 GB), monitors keep the newest 150 films per arm.
 - Built but not run in-game: `--explore RATE` archives and mutates 8-30 tick near-objective segments, replays them without PPO ratios, and retains them for SIL; CPU tests only. The old frontier duration flag is now `--frontier-explore`.
 
 Known dead weight: the world-model `Return`/`Frontier` path substitutes actions and records the policy's log-prob (wrong behaviour
