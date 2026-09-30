@@ -60,8 +60,8 @@ def test_task_scripted(tmp_path):
     assert ON[11:79, 0].all() and not ON[:11, 0].any() and not ON[79:, 0].any()
     assert ON[9:39, 1].all() and not ON[39:, 1].any() and not ON[:, 2].any()
     rows = [json.loads(x) for x in (tmp_path / "visits.jsonl").read_text().splitlines()]
-    assert rows == [{"env": 1, "entry": 9, "ticks": 30, "coins": 0, "picks": 0, "valid": 1.0, "dark": True, "star": False},
-                    {"env": 0, "entry": 11, "ticks": 68, "coins": 3, "picks": 3, "valid": round(67 / 68, 3), "dark": False, "star": True}], rows
+    assert rows == [{"env": 1, "entry": 9, "ticks": 30, "coins": 0, "picks": 0, "valid": 1.0, "dark": True, "star": False, "near": 0.0},
+                    {"env": 0, "entry": 11, "ticks": 68, "coins": 3, "picks": 3, "valid": round(67 / 68, 3), "dark": False, "star": True, "near": 0.0}], rows
     s = q.stats()
     assert s["visits"] == 2 and s["picks"] == 3 and s["dark_ends"] == 1 and s["hud_deaths"] == 1 and s["stars"] == 1 and s["coins_max"] == 3, s
     assert q.label(2) == ("net", "c5s0l4")
@@ -166,3 +166,33 @@ def test_fly_task(tmp_path):
     assert on[paid, 0].all(), paid
     rows = [json.loads(x) for x in (tmp_path / "visits.jsonl").read_text().splitlines()]
     assert rows and rows[0]["env"] == 0 and rows[0]["picks"] >= 4, rows
+
+
+class Near:
+    thr = 0.5
+
+    def __init__(self, sizes):
+        self.sizes, self.t = sizes, 0
+
+    def top(self, patches, thr):
+        s = torch.as_tensor(self.sizes[self.t], dtype=torch.float32)
+        return (s > 0).float(), None, s
+
+
+def test_task_approach(tmp_path):
+    T = 60
+    w = World(1, T)
+    w.course[:, 0] = True
+    sizes = np.zeros((T, 1))
+    sizes[15:20, 0], sizes[20:25, 0], sizes[25:30, 0], sizes[35:, 0] = 10, 20, 5, 12
+    w.coins[30:, 0] = 1
+    near = Near(sizes)
+    q = Task(1, w.read, tmp_path / "v.jsonl", arm=10, approach=near, approach_w=0.1, approach_cap=8)
+    R = np.zeros(T)
+    for t in range(T):
+        w.t = near.t = t
+        R[t] = q(None, w.frames(), np.zeros(1), w.done[t])[0][0]
+    want = np.zeros(T)
+    want[10], want[15], want[20], want[32], want[35] = 5, 0.8, 0.8, 1, 0.8
+    np.testing.assert_allclose(R, want)
+    assert q.stats()["visits"] == 0 and round(float(q.near[0]), 2) == 2.4

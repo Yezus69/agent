@@ -6,8 +6,8 @@ OBJECTIVE = ("{brief}\n\nYou are System 2 of this agent. System 1 reads these co
              "rewards defined here and from nothing else, and it learns only from rewards it meets often (several times a minute): a reward it has never received "
              "teaches it nothing, however large. Choose the counter whose rise is the objective, and the counters whose rise pays often on the way to it, weighted so "
              "the objective itself pays the most. Reply only JSON: {{\"progress\": {{\"<counter>\": <reward per unit gained>}}, \"success\": \"<counter>\", "
-             "\"success_reward\": <number>, \"life_lost_cost\": <number>, \"why\": \"<at most 20 words>\"}}. Progress pays per unit gained inside one visit to a "
-             "level; a life lost ends the visit.")
+             "\"success_reward\": <number>, \"life_lost_cost\": <number>, \"object\": \"<the thing on screen to reach to gain the progress counter, at most 8 words>\", "
+             "\"why\": \"<at most 20 words>\"}}. Progress pays per unit gained inside one visit to a level; a life lost ends the visit.")
 
 
 def objective(s2, brief, log, counters=("coins", "stars", "lives", "health")):
@@ -24,8 +24,9 @@ def objective(s2, brief, log, counters=("coins", "stars", "lives", "health")):
 
 
 class Task:
-    def __init__(self, n, reader, log, coin=1.0, star=50.0, death=20.0, entry=5.0, cap=3, arm=50, off=10, dark=20, agree=3, sure=10, jump=30, shuffle=False):
+    def __init__(self, n, reader, log, coin=1.0, star=50.0, death=20.0, entry=5.0, cap=3, arm=50, off=10, dark=20, agree=3, sure=10, jump=30, shuffle=False, approach=None, approach_w=0.05, approach_cap=8.0):
         self.reader, self.log = reader, log
+        self.approach, self.aw, self.acap, self.amax, self.near = approach, approach_w, approach_cap, np.zeros(n), np.zeros(n)
         self.coin, self.star, self.death, self.entry, self.cap, self.arm, self.off, self.dark, self.shuffle = coin, star, death, entry, cap, arm, off, dark, shuffle
         self.agree, self.jump = {"coins": agree, "stars": sure, "lives": sure}, jump
         self.on, self.black, self.seen_black, self.due, self.entered = (np.zeros(n, bool) for _ in range(5))
@@ -60,7 +61,7 @@ class Task:
         start, stop = ~was & (self.onrun >= self.arm), was & (self.offrun >= self.off)
         self.seen_black |= was & self.black
         for i in np.flatnonzero(start):
-            self.t[i], self.at[i], self.coins[i], self.picks[i], self.starred[i], self.valid[i], self.seen_black[i], self.high[i] = 0, self.clock[i], -1, 0, False, 0, False, 0
+            self.t[i], self.at[i], self.coins[i], self.picks[i], self.starred[i], self.valid[i], self.seen_black[i], self.high[i], self.amax[i], self.near[i] = 0, self.clock[i], -1, 0, False, 0, False, 0, 0.0, 0.0
         self.on = (was | start) & ~stop
         cv = new["coins"]
         self.coins = np.where(self.on & (cv >= 0) & (self.coins < 0), cv, self.coins)
@@ -82,7 +83,15 @@ class Task:
             self.bank = np.where(was, 0, self.bank)
         else:
             paid = picks
-        r = self.coin * paid + self.star * starev + self.entry * self.due - self.death * dark
+        near = np.zeros(len(d))
+        if self.approach is not None and patches is not None:
+            p, _, h = self.approach.top(patches, self.approach.thr)
+            size = (h * (p > 0)).float().cpu().numpy()
+            gain = np.clip(size - self.amax, 0, self.acap) * was * ~self.black
+            self.amax = np.where(picks > 0, 0.0, np.maximum(self.amax, size))
+            near = self.aw * gain
+            self.near += near
+        r = self.coin * paid + self.star * starev + self.entry * self.due - self.death * dark + near
         self.due = start & ~self.entered
         self.entered |= start
         self.t += self.on
@@ -95,7 +104,7 @@ class Task:
         return r.astype(np.float32), stop | d, self.on.copy()
 
     def close(self, i, dark):
-        row = {"env": int(i), "entry": int(self.at[i]), "ticks": int(self.t[i]), "coins": int(self.coins[i]), "picks": int(self.picks[i]), "valid": round(float(self.valid[i] / max(self.t[i], 1)), 3), "dark": dark, "star": bool(self.starred[i])}
+        row = {"env": int(i), "entry": int(self.at[i]), "ticks": int(self.t[i]), "coins": int(self.coins[i]), "picks": int(self.picks[i]), "valid": round(float(self.valid[i] / max(self.t[i], 1)), 3), "dark": dark, "star": bool(self.starred[i]), "near": round(float(self.near[i]), 2)}
         self.window.append(row)
         with open(self.log, "a") as f:
             f.write(json.dumps(row) + "\n")
@@ -109,5 +118,5 @@ class Task:
     def stats(self):
         w, self.window, deaths, self.deaths = self.window, [], self.deaths, 0
         ticks = sum(x["ticks"] for x in w)
-        return {"visits": len(w), "picks": sum(x["picks"] for x in w), "picks_per_min": round(600 * sum(x["picks"] for x in w) / max(ticks, 1), 2), "coins_med": float(np.median([x["coins"] for x in w])) if w else None,
+        return {"visits": len(w), "picks": sum(x["picks"] for x in w), "near": round(sum(x["near"] for x in w), 1), "picks_per_min": round(600 * sum(x["picks"] for x in w) / max(ticks, 1), 2), "coins_med": float(np.median([x["coins"] for x in w])) if w else None,
                 "coins_max": max((x["coins"] for x in w), default=None), "dark_ends": sum(x["dark"] for x in w), "hud_deaths": deaths, "stars": sum(x["star"] for x in w), "valid": round(float(np.mean([x["valid"] for x in w])), 3) if w else None}
