@@ -502,3 +502,12 @@ def test_verification_priority_and_budget():
     lab.sent.clear()
     lab.step()
     assert [j[0] for j in s2.jobs] == ["verify", "audit"]
+
+
+def test_free_after_unreached_lives():
+    c, j = rig()
+    assert not c.free().any()
+    c.chains[0]["lives"] = 20
+    assert c.free().all()
+    c.chains[0]["reached"][0] = 1
+    assert not c.free().any()
