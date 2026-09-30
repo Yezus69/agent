@@ -67,10 +67,17 @@ shuffled-coin control (`--shuffle-coins`: each env is paid the previous env's pi
 - System 2 revised its weights from that outcome (runs/k1/objective2.json): coins 1, star 10, life lost 0.1, "reduce the life penalty so
   exploration beats hiding". Phase 4 (from 20:35): REAL5 (runs/k1/real5, PCI 1, seed 25001, from r5a) and FRONT5 (runs/k1/front5, PCI 2,
   seed 25002, from FRONT4's checkpoint) on those weights, reader v6.
-Expected: REAL5 moves and its pickups per course-minute rise; FRONT5's max coins per visit passes 8. Kill an arm that stands still (visits
-> 5 min with 0 coins) after 45 min. In preparation: an approach signal toward the object System 2 names as progress (coins), from its boxes
-on own frames -> a Spot head -> the Task pays the growth of the nearest coin since the last pickup (the s1 mechanism that learned the
-pit -> elevator -> plateau -> Chomp chain in 4 rounds).
+- FRONT5 (from FRONT4's checkpoint) never reached the course (0 of 24 envs at 15 min, 2-8 in the castle, the rest on the grounds): 45 min
+  of PPO under the 10-coin death weight with frontier pads recorded as own actions had destroyed the castle chain. Stopped at 21:05. The
+  frontier line restarts from the habits when a GPU is free.
+- Coin head (runs/k1/hud/coin_v1.pt, scripts/object.py): System 2 boxes "the nearest coin" on 994 own frames (random in-course frames: 6%
+  have a coin; frames 1-3 decisions before an own pickup: 19%); 140 boxes; held-out F1 0.77 at threshold 0.15, median box error 3.6 px
+  (runs/k1/hud/sheet_coinboxes.png: the boxes are right, and the pit floor holds coins the agent walks past). Fires on 0 of 30 random
+  frames (conservative).
+- APPROACH (from 21:07, runs/k1/appr, PCI 2, seed 26001, from r5a): REAL5's recipe plus the approach term (play.py --approach: 0.05 per px
+  of growth of the nearest coin since the last pickup, at most 8 px per tick; the s1 mechanism).
+Expected: APPROACH's pickups per course-minute pass REAL5's within 60 min and its policy walks to coins in view (contact sheet); REAL5
+tests PPO alone on the revised weights. Kill an arm that stands still (visits > 5 min with 0 coins) after 45 min.
 Frozen evaluation: runs/k1/eval.sh <gpu> <seed> <minutes> <reader> name=policy ... (12 envs per arm in parallel, 18,000-tick episodes,
 visits by the reader; hud.py score has System 2 read visit-end frames; stars from Milestones).
 
