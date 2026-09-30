@@ -5,10 +5,14 @@ import torch
 import torch.nn.functional as F
 
 
-def logp(stick, btn, act):
-    s = F.log_softmax(stick.float(), -1).gather(-1, act[..., :1]).squeeze(-1)
+def logp(stick, btn, act, floor=0.0):
     b = act[..., 1:].float()
-    return s + (b * F.logsigmoid(btn.float()) + (1 - b) * F.logsigmoid(-btn.float())).sum(-1)
+    if not floor:
+        s = F.log_softmax(stick.float(), -1).gather(-1, act[..., :1]).squeeze(-1)
+        return s + (b * F.logsigmoid(btn.float()) + (1 - b) * F.logsigmoid(-btn.float())).sum(-1)
+    s = (F.softmax(stick.float(), -1) * (1 - floor) + floor / stick.shape[-1]).gather(-1, act[..., :1]).squeeze(-1).log()
+    q = floor + (1 - 2 * floor) * torch.sigmoid(btn.float())
+    return s + (b * q.log() + (1 - b) * (1 - q).log()).sum(-1)
 
 
 def kl(stick, btn, s0, b0):
@@ -140,7 +144,7 @@ class PPO:
         s, b, v = unroll(self.net, tok, prev, h, first, goal)
         m, n = on.float(), on.sum().clamp(min=1)
         adv = (ret - v).clamp(min=0)
-        loss = self.sil_w * ((-logp(s, b, act) * adv.detach().clamp(max=5) + 0.5 * adv.square()) * m).sum() / n
+        loss = self.sil_w * ((-logp(s, b, act, getattr(self.net, "floor", 0.0)) * adv.detach().clamp(max=5) + 0.5 * adv.square()) * m).sum() / n
         self.opt.zero_grad()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(self.net.parameters(), 1.0)
@@ -172,7 +176,7 @@ class PPO:
         for _ in range(self.epochs):
             s, b, val, ahead, y = unroll(self.net, tok, prev, self.h0, first, goal, aux=True, states=True)
             self._states(y)
-            ratio = (logp(s, b, act) - lp).exp()
+            ratio = (logp(s, b, act, getattr(self.net, "floor", 0.0)) - lp).exp()
             pg = -torch.min(ratio * adv, ratio.clamp(1 - self.clip, 1 + self.clip) * adv)
             vl = (val - ret) ** 2
             k = kl(s, b, s0, b0)

@@ -301,3 +301,20 @@ def test_add_legacy_goal_and_event_copy():
     tok.zero_()
     assert ready and ppo.buf[0][-1].tolist() == [True, False]
     assert torch.equal(ppo.buf[0][-2], goal[0]) and ppo.history[0]["tok"].abs().sum() > 0
+
+
+def test_floor_sampling_matches_logp():
+    import torch
+    from couch.agent.policy import Policy
+    from couch.agent.ppo import logp
+    torch.manual_seed(0)
+    stick, btn = torch.randn(1, 25) * 3, torch.tensor([[-12.0, 0.0, 9.0]])
+    g = torch.Generator().manual_seed(1)
+    acts = torch.cat([Policy.sample(stick, btn, 1.0, g, 0.02) for _ in range(20000)])
+    assert abs(float((acts[:, 1] == 1).float().mean()) - 0.02) < 0.005 and abs(float((acts[:, 3] == 1).float().mean()) - 0.98) < 0.005
+    lp = logp(stick.expand(3, -1), btn.expand(3, -1), torch.tensor([[0, 1, 0, 1], [3, 0, 1, 0], [7, 1, 1, 1]]), 0.02)
+    ps = torch.softmax(stick, -1)[0] * 0.98 + 0.02 / 25
+    q = 0.02 + 0.96 * torch.sigmoid(btn[0])
+    want = torch.stack([ps[0].log() + q[0].log() + (1 - q[1]).log() + q[2].log(), ps[3].log() + (1 - q[0]).log() + q[1].log() + (1 - q[2]).log(), ps[7].log() + q.log().sum()])
+    assert torch.allclose(lp, want, atol=1e-5)
+    assert torch.allclose(logp(stick, btn, torch.tensor([[2, 1, 0, 1]]), 0.0), logp(stick, btn, torch.tensor([[2, 1, 0, 1]])))

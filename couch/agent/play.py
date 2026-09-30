@@ -190,7 +190,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     rc, ev, g, stage = chain(patches, seen, task.hud, end | d, live)
                     r, ev, goal = r + rc, ev | task.hud["star"], torch.as_tensor(g, device=dev)
             st, bt, v, h2 = net.step(tok, prev, goal, h)
-            act = net.sample(st, bt, temperature, gen)
+            act = net.sample(st, bt, temperature, gen, getattr(net, "floor", 0.0))
             if world is not None:
                 act = world(act, tok, patches, d, live, seen)
             sync()
@@ -210,7 +210,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     fresh = False
                 _, _, _, hp2 = ppo.prior.step(tok, prev, goal, hp)
                 on = np.asarray(task.active(), bool) | (stage >= 1)
-                pending, pending_tail = (tok, prev, act, logp(st, bt, act), v), (d.copy(), on, goal, h)
+                pending, pending_tail = (tok, prev, act, logp(st, bt, act, getattr(net, "floor", 0.0)), v), (d.copy(), on, goal, h)
             pad[:] = 0
             pad[:, :act.shape[1]] = act.cpu().numpy()
             babbled = np.zeros(n, bool)
