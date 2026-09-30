@@ -26,7 +26,7 @@ reward from its own HUD reading, KL to the parent weights, System 2 weights. Eva
 and max coins per visit read by System 2 on visit-end frames (`scripts/hud.py score`), stars from the sealed telemetry (Milestones), a
 shuffled-coin control (`--shuffle-coins`: each env is paid the previous env's pickups).
 
-## Running (runs/k1)
+## This session (runs/k1; every run stopped)
 - Phase 1 (17:36-18:00 CDT, runs/k1/real, control): REAL (own coin increments) and CONTROL (shuffled coins) from runs/t1/real/policy.pt,
   24 envs, 9,000-tick episodes, reader v4, coin 1 / star 50 / death 5. Purpose: first learning + frames for the reader. Found by looking
   (runs/k1/hud/sheet_k1.png): reader v4 misread 8 of 30 in-course frames (labels had 1-14 examples of most digits) and the agent spends
@@ -76,8 +76,18 @@ shuffled-coin control (`--shuffle-coins`: each env is paid the previous env's pi
   frames (conservative).
 - APPROACH (from 21:07, runs/k1/appr, PCI 2, seed 26001, from r5a): REAL5's recipe plus the approach term (play.py --approach: 0.05 per px
   of growth of the nearest coin since the last pickup, at most 8 px per tick; the s1 mechanism).
-Expected: APPROACH's pickups per course-minute pass REAL5's within 60 min and its policy walks to coins in view (contact sheet); REAL5
-tests PPO alone on the revised weights. Kill an arm that stands still (visits > 5 min with 0 coins) after 45 min.
+- Killed by the owner at 21:35 (all runs stopped, no game processes left). Last numbers: REAL5 at 31 min 0.24 pickups per course-minute,
+  max 8 coins per visit, one episode to y 2,345 (above the remembered 2,140), 8 deaths in 12 episodes; APPROACH at 13 min, too early.
+  No frozen evaluation was run. Stars: 0.
+- Owner's questions and the answers given (21:20-21:40): with infinite compute the code as it stands gets at most the 100-coin star (and
+  only with the reader relabel loop automated); the five precision stars have no success generator. What changes that: (1) return that
+  works at any range (graph over remembered cells with measured hop reliabilities, hop controller practised on its own trips; the one
+  number: arrival at any remembered cell, target 60%+), (2) an archive of every new cell with the trajectory that reached it, explored by
+  return-then-explore, so first successes (on the post, holding the King) are new cells kept for being new, not events anyone labels,
+  (3) the policy trained on its own archive (self-imitation to cells) plus PPO on the counters, (4) the reader relabel loop automated.
+  Other games: nothing per game in the loop; damage numbers play the role of coins; hard parts are real-time-only experience, tick rate
+  against humans, non-stationary opponents.
+
 Frozen evaluation: runs/k1/eval.sh <gpu> <seed> <minutes> <reader> name=policy ... (12 envs per arm in parallel, 18,000-tick episodes,
 visits by the reader; hud.py score has System 2 read visit-end frames; stars from Milestones).
 
