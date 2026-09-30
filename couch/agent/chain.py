@@ -809,7 +809,7 @@ class Chain:
                           and (conds[k]["kind"] == "frame" or self.age[i] > self.lag)]
                     if ks:
                         ps = [float(prob[i, col[conds[k]["text"]]]) if prob is not None and conds[k]["text"] in col else 0.0 for k in ks]
-                        k = ks[int(np.argmax(ps))] if max(ps) >= self.band else ks[self.rng.integers(len(ks))]
+                        k = ks[int(np.argmax(ps))] if max(ps) >= self.band else ks[-1] if self.rng.random() < 0.7 else ks[self.rng.integers(len(ks))]
                         f = self.offer(i, patches, prev, frames, before, "verify", c, k)
                         self.pending[i], self.wait[i] = (int(self.cid[i]), k, self.t, f, self.life[i]), self.probe
                 if fired:
@@ -832,6 +832,9 @@ class Chain:
             nx = self.nxt(c, self.stage[i])
             objs = {int(c["obj"][k]) for k in nx if c["obj"][k] < len(spots)} if alive[i] and not d[i] else set()
             vs = {j: min(size[i, j] / self.ph, 1.0) for j in objs}
+            for j, v in vs.items():
+                if v >= 0.8 and j not in self.anchor[i]:
+                    self.anchor[i][j] = (np.array(frames[i]), patches[i].half().cpu().numpy())
             if self.pot:
                 v = max(vs.values(), default=0.0)
                 r[i] += self.pw * (v - self.phi[i]) if alive[i] and not d[i] else 0.0
