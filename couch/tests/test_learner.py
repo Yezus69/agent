@@ -299,8 +299,8 @@ def test_add_legacy_goal_and_event_copy():
     ready = ppo.add(tok[0], prev[0], prev[0], torch.zeros(2), torch.zeros(2), [0, 0], [False, False], first[0], [True, True], goal[0], event=event, h=h)
     event.zero_()
     tok.zero_()
-    assert ready and ppo.buf[0][-2].tolist() == [True, False]
-    assert torch.equal(ppo.buf[0][-3], goal[0]) and ppo.history[0]["tok"].abs().sum() > 0
+    assert ready and ppo.buf[0][-3].tolist() == [True, False]
+    assert torch.equal(ppo.buf[0][-4], goal[0]) and ppo.history[0]["tok"].abs().sum() > 0
 
 
 def test_floor_sampling_matches_logp():
@@ -332,3 +332,20 @@ def test_per_env_floor():
     a = torch.tensor([[3, 1, 0, 0], [3, 1, 0, 0]])
     lp = logp(stick, btn, a, fl)
     assert lp[0] < -15 and abs(float(lp[1]) - float(torch.log(torch.tensor(1 / 25)) + torch.log(torch.tensor(0.1)) + 2 * torch.log(torch.tensor(0.9)))) < 1e-4
+
+
+def test_sticky_sampling_matches_logp():
+    import torch
+    from couch.agent.policy import Policy
+    from couch.agent.ppo import logp
+    stick, btn = torch.zeros(1, 25), torch.tensor([[-20.0, 20.0]])
+    prev = torch.tensor([[7, 1, 0]])
+    g = torch.Generator().manual_seed(5)
+    acts = torch.cat([Policy.sample(stick, btn, 1.0, g, torch.tensor([0.05]), prev, torch.tensor([0.75])) for _ in range(20000)])
+    ps = 0.75 + 0.25 / 25
+    assert abs(float((acts[:, 0] == 7).float().mean()) - ps) < 0.01
+    qa, qb = 0.75 + 0.25 * 0.05, 0.25 * 0.95
+    assert abs(float(acts[:, 1].float().mean()) - qa) < 0.01 and abs(float(acts[:, 2].float().mean()) - qb) < 0.01
+    lp = logp(stick, btn, torch.tensor([[7, 1, 1]]), torch.tensor([0.05]), prev, torch.tensor([0.75]))
+    assert abs(float(lp) - float(torch.log(torch.tensor(ps * qa * qb)))) < 1e-4
+    assert torch.allclose(logp(stick, btn, torch.tensor([[7, 1, 1]]), None, prev, torch.tensor([0.0])), logp(stick, btn, torch.tensor([[7, 1, 1]])))

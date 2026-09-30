@@ -275,6 +275,7 @@ def arguments():
     p.add_argument("--babble", type=float, default=0.0)
     p.add_argument("--policy", required=True)
     p.add_argument("--temperature", type=float, default=1.0)
+    p.add_argument("--stay", type=float, default=0.0, help="near the objective each control factor repeats the previous tick's value with this probability (inside the policy distribution; PPO's log-probs include it)")
     p.add_argument("--floor", type=float, default=0.0, help="every button keeps at least this press probability and the stick this share of uniform choice, inside the policy's own distribution (PPO's log-probs include it)")
     p.add_argument("--learn", help="save path: PPO on the policy (needs --task)")
     p.add_argument("--task", help="reader.pt: reward from the agent's own HUD reading (coins, stars, lives; course = coin counter shown); without --learn it logs the reward of frozen play")
@@ -371,7 +372,7 @@ if __name__ == "__main__":
     try:
         net = Policy.upgrade(args.policy, 64, "cuda") if args.chain and Policy.load(args.policy).cfg["goal"] != 64 else Policy.load(args.policy, "cuda")
         net.path = str(Path(args.policy).resolve())
-        net.floor = args.floor
+        net.floor, net.stay = args.floor, args.stay
         ppo = task = None
         if args.learn:
             from couch.agent.ppo import PPO

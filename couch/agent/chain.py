@@ -305,7 +305,7 @@ def pack(bs, key="jpg", off="off"):
     return {key: np.frombuffer(b"".join(bs), np.uint8), off: np.cumsum([0] + [len(b) for b in bs])}
 
 
-def mirror(frames, device, batch=32):
+def encode(frames, device, batch=32):
     from couch.perception.encoder import NAME, prep
 
     if device not in DINO:
@@ -314,12 +314,27 @@ def mirror(frames, device, batch=32):
 
         DINO[device] = AutoModel.from_pretrained(NAME, dtype=torch.bfloat16).to(device).eval().requires_grad_(False)
     with torch.no_grad():
-        return torch.cat([DINO[device](pixel_values=prep(frames[a:a + batch, :, ::-1], device).to(torch.bfloat16)).last_hidden_state[:, 5:].half() for a in range(0, len(frames), batch)])
+        return torch.cat([DINO[device](pixel_values=prep(np.ascontiguousarray(frames[a:a + batch]), device).to(torch.bfloat16)).last_hidden_state[:, 5:].half() for a in range(0, len(frames), batch)])
+
+
+def mirror(frames, device, batch=32):
+    return encode(frames[:, :, ::-1], device, batch)
+
+
+def patches(jpgs, device, fallback=None):
+    idx = [k for k, b in enumerate(jpgs) if len(b)]
+    out = [None] * len(jpgs)
+    if idx:
+        p = encode(np.stack([unjpg(jpgs[k]) for k in idx]), device).cpu().numpy()
+        for k, v in zip(idx, p):
+            out[k] = v
+    return [o if o is not None else fallback[k] for k, o in enumerate(out)]
 
 
 class Labeller:
-    def __init__(self, s2=None, path=None, game="", cap=6000, rate=40, per=4, wait=60.0, every=180.0, queue=128, inflight=24, focus=0.7, seed=0, objects=None, boxes=0.5, ocap=3000):
+    def __init__(self, s2=None, path=None, game="", cap=6000, rate=40, per=4, wait=60.0, every=180.0, queue=128, inflight=24, focus=0.7, seed=0, objects=None, boxes=0.5, ocap=3000, device=None, compact=True):
         self.s2, self.game, self.cap, self.rate, self.per, self.wait, self.every, self.inflight = s2, game, cap, rate, per, wait, every, inflight
+        self.device, self.compact = device or ("cuda" if torch.cuda.is_available() else "cpu"), compact
         self.path, self.objects, self.boxes, self.ocap = Path(path) if path else None, Path(objects) if objects else None, boxes, ocap
         self.q, self.bq, self.objs = {w: deque(maxlen=4 * queue if w == "random" else queue) for w in WHY}, deque(maxlen=2 * queue), {}
         self.focus, self.rng, self.banks, self.seen = focus, np.random.default_rng([seed, 43]), {}, set()
@@ -515,12 +530,12 @@ class Labeller:
             for s in new + [r for v in objs.values() for r in v]:
                 s["saved"] = True
         if new and self.path is not None:
-            self.part(self.path, cur=np.stack([s["cur"] for s in new]), prev=np.stack([s["prev"] for s in new]), lab=np.array([json.dumps(s["lab"]) for s in new]),
+            self.part(self.path, **({} if self.compact else {"cur": np.stack([s["cur"] for s in new]), "prev": np.stack([s["prev"] for s in new])}), lab=np.array([json.dumps(s["lab"]) for s in new]),
                       why=np.array([s["why"] for s in new]), src=np.array([s["src"] for s in new]), kinds=np.array(json.dumps(self.kinds)),
                       **pack([s["jpg"] for s in new]), **pack([s["bjpg"] for s in new], "bjpg", "boff"))
         for k, rows in objs.items():
             if rows and self.objects is not None:
-                self.part(self.objects / self.objs[k]["slug"], name=np.array(k), cur=np.stack([r["cur"] for r in rows]), src=np.array([r["src"] for r in rows]),
+                self.part(self.objects / self.objs[k]["slug"], name=np.array(k), **({} if self.compact else {"cur": np.stack([r["cur"] for r in rows])}), src=np.array([r["src"] for r in rows]),
                           box=np.array([r["box"] or (np.nan,) * 4 for r in rows], np.float32), **pack([r["jpg"] for r in rows]))
 
     def part(self, d, **arrays):
@@ -535,7 +550,8 @@ class Labeller:
     def load_objects(self):
         for f in sorted(self.objects.glob("*/part_*.npz")):
             z = np.load(f)
-            name, cur, box, src, j, o = str(z["name"]), z["cur"], z["box"], z["src"], z["jpg"], z["off"]
+            name, box, src, j, o = str(z["name"]), z["box"], z["src"], z["jpg"], z["off"]
+            cur = z["cur"] if "cur" in z.files else patches([j[o[k]:o[k + 1]].tobytes() for k in range(len(src))], self.device)
             self.want(name)
             with self.lock:
                 for k in range(len(src)):
@@ -551,7 +567,12 @@ class Labeller:
                 continue
             self.seen.add(str(f.resolve()))
             z = np.load(f)
-            cur, prev, lab, why, src, j, o, bj, bo = (z[k] for k in ("cur", "prev", "lab", "why", "src", "jpg", "off", "bjpg", "boff"))
+            lab, why, src, j, o, bj, bo = (z[k] for k in ("lab", "why", "src", "jpg", "off", "bjpg", "boff"))
+            if "cur" in z.files:
+                cur, prev = z["cur"], z["prev"]
+            else:
+                cur = patches([j[o[k]:o[k + 1]].tobytes() for k in range(len(src))], self.device)
+                prev = patches([bj[bo[k]:bo[k + 1]].tobytes() for k in range(len(src))], self.device, cur)
             with self.lock:
                 self.kinds |= json.loads(str(z["kinds"]))
                 self.store.extend({"cur": cur[k], "prev": prev[k], "lab": json.loads(str(lab[k])), "why": str(why[k]), "src": str(src[k]), "jpg": j[o[k]:o[k + 1]].tobytes(),
@@ -584,11 +605,11 @@ class Labeller:
 
 class Chain:
     def __init__(self, n, s2=None, brief="", run=None, chain=None, judge=None, stores=(), taken=(), share=(), device="cuda", rate=40, base=1 / 30, hold=3, lag=20, band=0.3, cool=50, top=32.0, seed=0, embedder=embed,
-                 objects=(), pw=2.0, ph=48.0, gamma=0.998, boxes=0.5, flip=mirror):
+                 objects=(), pw=2.0, ph=48.0, gamma=0.998, boxes=0.5, flip=mirror, compact=True):
         self.n, self.s2, self.brief, self.dev, self.run = n, s2, brief, torch.device(device), Path(run) if run else None
         self.base, self.need, self.lag, self.band, self.cool, self.top, self.embedder = base, hold, lag, band, cool, top, embedder
         self.rng = np.random.default_rng([seed, 41])
-        self.lab = Labeller(s2, self.run / "store" if self.run else None, brief, rate=rate, objects=self.run / "objects" if self.run else None, boxes=boxes)
+        self.lab = Labeller(s2, self.run / "store" if self.run else None, brief, rate=rate, objects=self.run / "objects" if self.run else None, boxes=boxes, device=str(self.dev), compact=compact)
         self.share, self.flip, self.ver, self.built = tuple(share), flip, 0, 0
         from couch.agent.spot import Spot
 

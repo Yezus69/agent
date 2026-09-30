@@ -51,14 +51,18 @@ class Policy(nn.Module):
         return s[0], b[0], v[0], h
 
     @staticmethod
-    def sample(stick, btn, temperature=1.0, gen=None, floor=0.0):
+    def sample(stick, btn, temperature=1.0, gen=None, floor=0.0, prev=None, stay=0.0):
         if temperature <= 0:
             return torch.cat([stick.argmax(-1, keepdim=True), (btn > 0).long()], -1)
         f = torch.as_tensor(floor, device=stick.device, dtype=torch.float32)[..., None]
         p = torch.softmax(stick.float() / temperature, -1) * (1 - f) + f / stick.shape[-1]
         s = torch.multinomial(p, 1, generator=gen)
         b = (torch.rand(btn.shape, device=btn.device, generator=gen) < f + (1 - 2 * f) * torch.sigmoid(btn.float() / temperature)).long()
-        return torch.cat([s, b], -1)
+        a = torch.cat([s, b], -1)
+        if prev is None or (not torch.is_tensor(stay) and not stay):
+            return a
+        keep = torch.rand(a.shape, device=a.device, generator=gen) < torch.as_tensor(stay, device=a.device, dtype=torch.float32)[..., None]
+        return torch.where(keep, prev.long(), a)
 
     def save(self, path, **extra):
         torch.save({"cfg": self.cfg, "net": self.state_dict(), **extra}, path)

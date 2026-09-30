@@ -129,7 +129,7 @@ class FakeS2:
 
 def test_labeller_second_look_and_audit(tmp_path):
     s2 = FakeS2([{"sample": 1, "answers": [True, False]}, {"sample": 2, "answers": [True, True]}], {"true": False})
-    lab = Labeller(None, tmp_path / "store", "G", wait=0.0)
+    lab = Labeller(None, tmp_path / "store", "G", wait=0.0, compact=False)
     lab.s2 = s2
     conds = (("a", "frame"), ("b", "clip"))
     for k in range(2):
@@ -144,7 +144,7 @@ def test_labeller_second_look_and_audit(tmp_path):
     lab.step()
     assert lab.store[-1]["lab"] == {"a": 1} and list(lab.hist["a"]) == [1] and lab.positives("a") == 1
     lab.save()
-    back = Labeller(None, tmp_path / "store")
+    back = Labeller(None, tmp_path / "store", compact=False)
     assert len(back.store) == 3 and back.store[-1]["lab"] == {"a": 1} and back.kinds == {"a": "frame", "b": "clip"}
     cur, prev, y, g = back.tensors(["a", "b"], "cpu")
     assert cur.shape == (3, 300, 8) and y.tolist() == [[0, 0], [0, 0], [1, -1]] and g == ["env0", "env1", "env0"]
@@ -246,7 +246,7 @@ def test_unknown_object_registers_and_blocks(tmp_path):
 def test_labeller_boxes(tmp_path):
     boxes = [{"box": [100, 60, 300, 260], "n": 1}, {"box": None, "n": 0}, {"box": [200, 100, 400, 300], "n": 1}, {"box": [1, 2, 3]}]
     s2 = FakeS2([{"sample": k, "answers": [False]} for k in range(1, 5)], {"true": False}, boxes)
-    lab = Labeller(None, tmp_path / "store", "G", wait=0.0, rate=4, objects=tmp_path / "objects")
+    lab = Labeller(None, tmp_path / "store", "G", wait=0.0, rate=4, objects=tmp_path / "objects", compact=False)
     lab.s2, lab.focus = s2, 1.0
     frame = np.zeros((240, 320, 3), np.uint8)
 
@@ -273,7 +273,7 @@ def test_labeller_boxes(tmp_path):
     assert s2.asked[4:] == ["box", "box", "sheet"] and lab.calls["box"] == 4
     assert [(r["src"], r["box"]) for r in o["rows"]][2:] == [("env0:9", (100, 50, 200, 150))] and lab.nbox("red door") == 2
     lab.save()
-    back = Labeller(None, tmp_path / "store", objects=tmp_path / "objects")
+    back = Labeller(None, tmp_path / "store", objects=tmp_path / "objects", compact=False)
     rows = back.objs["red door"]["rows"]
     assert [(r["src"], r["box"]) for r in rows] == [(r["src"], r["box"]) for r in o["rows"]] and back.nbox("red door") == 2 and back.pending() == ["red door"]
     assert np.array_equal(rows[2]["cur"], cur(0)) and rows[2]["jpg"] == o["rows"][2]["jpg"]
@@ -294,7 +294,7 @@ def scene(rng, h=None, r=8, col=10):
 def test_detector_fit_and_pay(tmp_path):
     torch.manual_seed(0)
     rng, n = np.random.default_rng(0), 16
-    c = Chain(n, chain=OBJ, run=tmp_path, device="cpu", base=0.0, lag=2, embedder=eye, flip=None)
+    c = Chain(n, chain=OBJ, run=tmp_path, device="cpu", base=0.0, lag=2, embedder=eye, flip=None, compact=False)
     c.set(Fake(n))
     o = c.lab.objs["the red door"]
     for k in range(200):
@@ -313,5 +313,5 @@ def test_detector_fit_and_pay(tmp_path):
     assert c.chains[0]["obj"].tolist() == [0, -2, -1, -1] and c.lab.pending() == ["the thing"]
     r = [step(h) for h in (None, 16, 64, None)]
     assert abs(r[0]) < 0.3 and r[1] > 0.8 and r[2] > 0.2 and abs(r[3]) < 1e-6, r
-    back = Chain(n, chain=OBJ, run=tmp_path, device="cpu", base=0.0, lag=2, embedder=eye, flip=None)
+    back = Chain(n, chain=OBJ, run=tmp_path, device="cpu", base=0.0, lag=2, embedder=eye, flip=None, compact=False)
     assert back.names == ["the red door"] and back.chains[0]["obj"].tolist() == [0, -2, -1, -1] and back.lab.pending() == ["the thing"]

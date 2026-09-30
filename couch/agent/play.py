@@ -190,28 +190,30 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     rc, ev, g, stage = chain(patches, seen, task.hud, end | d, live)
                     r, ev, goal = r + rc, ev | task.hud["star"], torch.as_tensor(g, device=dev)
             st, bt, v, h2 = net.step(tok, prev, goal, h)
-            fl = torch.as_tensor(getattr(net, "floor", 0.0) * (chain.phi >= 1.0 if chain is not None else np.ones(n)), device=dev, dtype=torch.float32)
-            act = net.sample(st, bt, temperature, gen, fl)
+            near = chain.phi >= 1.0 if chain is not None else np.ones(n, bool)
+            fl = torch.as_tensor(getattr(net, "floor", 0.0) * near, device=dev, dtype=torch.float32)
+            sy = torch.as_tensor(getattr(net, "stay", 0.0) * near, device=dev, dtype=torch.float32)
+            act = net.sample(st, bt, temperature, gen, fl, prev, sy)
             if world is not None:
                 act = world(act, tok, patches, d, live, seen)
             sync()
             c2 = time.perf_counter()
             if ppo:
-                if pending is not None and ppo.add(*pending, r, end | d, *pending_tail[:2], goal=pending_tail[2], event=ev, h=pending_tail[3], floor=pending_tail[4]):
+                if pending is not None and ppo.add(*pending, r, end | d, *pending_tail[:2], goal=pending_tail[2], event=ev, h=pending_tail[3], floor=pending_tail[4], stay=pending_tail[5]):
                     stats = ppo.update(v)
                     fresh = True
                     log(run, {"minutes": round((time.time() - t0) / 60, 1), "update": ppo.updates} | stats | task.stats())
                     if save and ppo.updates % save_every == 0:
                         net.save(save)
                 if pending is not None and chain is not None:
-                    for i in np.flatnonzero(ev & ((stage >= 2) | task.hud["star"])):
+                    for i in np.flatnonzero((ev & ((stage >= 2) | task.hud["star"])) | ((np.asarray(task.hud["picks"]) > 0) & near)):
                         ppo.keep(i, keep)
                 if fresh:
                     ppo.start(hpre, hppre)
                     fresh = False
                 _, _, _, hp2 = ppo.prior.step(tok, prev, goal, hp)
                 on = np.asarray(task.active(), bool) | (stage >= 1)
-                pending, pending_tail = (tok, prev, act, logp(st, bt, act, fl), v), (d.copy(), on, goal, h, fl)
+                pending, pending_tail = (tok, prev, act, logp(st, bt, act, fl, prev, sy), v), (d.copy(), on, goal, h, fl, sy)
             pad[:] = 0
             pad[:, :act.shape[1]] = act.cpu().numpy()
             babbled = np.zeros(n, bool)
