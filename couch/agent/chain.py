@@ -688,7 +688,7 @@ class Chain:
         return len(self.chains) - 1
 
     def free(self, lives=20):
-        return np.array([self.chains[k]["lives"] >= lives and self.chains[k]["reached"][0] == 0 for k in self.cid])
+        return np.array([self.chains[k]["lives"] >= lives and self.chains[k]["reached"].sum() == 0 for k in self.cid])
 
     def index(self, conds):
         return np.array([self.names.index(q["object"]) if q.get("object") in self.names else -2 if q.get("object") else -1 for q in conds])
