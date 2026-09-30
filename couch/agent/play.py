@@ -201,9 +201,10 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             fl = torch.as_tensor(getattr(net, "floor", 0.0) * near, device=dev, dtype=torch.float32)
             sy = torch.as_tensor(getattr(net, "stay", 0.0) * near, device=dev, dtype=torch.float32)
             act = net.sample(st, bt, temperature, gen, fl, prev, sy)
+            own = None
             if base is not None:
                 sb, bb, _, hb2 = base.step(base.tokens(patches), prev, None, hb)
-                own = np.asarray(task.active(), bool) | (stage >= 1) | (chain.free() if chain is not None else False)
+                own = np.asarray(task.active(), bool) | (chain.free() if chain is not None else False)
                 act = torch.where(torch.as_tensor(own, device=dev)[:, None], act, base.sample(sb, bb, temperature, gen))
             if world is not None:
                 act = world(act, tok, patches, d, live, seen)
@@ -249,7 +250,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     ppo.start(hpre, hppre)
                     fresh = False
                 _, _, _, hp2 = ppo.prior.step(tok, prev, goal, hp)
-                on = np.asarray(task.active(), bool) | (stage >= 1)
+                on = own if own is not None else np.asarray(task.active(), bool) | (stage >= 1)
                 tail = (d.copy(), on & ~exploring, goal, h, fl, sy)
                 pending, pending_tail = (tok, prev, act, logp(st, bt, act, fl, prev, sy), v), tail if explore is None else tail + (on | exploring,)
             pad[:] = 0

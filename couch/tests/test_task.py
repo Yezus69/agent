@@ -324,7 +324,7 @@ def test_fly_base_acts_off_objective(tmp_path):
     fly(env, tmp_path, 5, net, film=1, device="cpu", eyes=Eyes(), ppo=ppo, task=q, base=base)
     sent = np.stack(env.sent)[:, :, :6]
     mine, theirs = torch.stack(rec["net"]).numpy(), torch.stack(rec["base"]).numpy()
-    m = np.stack(on[::2])[:len(sent)]
+    m = np.stack(on)[:len(sent)]
     assert (sent[~m] == theirs[:len(sent)][~m]).all() and (sent[m] == mine[:len(sent)][m]).all() and m[:, 0].any() and (~m).any()
 
 
