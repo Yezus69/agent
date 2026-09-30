@@ -29,6 +29,18 @@ runs/k1/hud/reader_v6.pt --learn <out> --chain <json> --judge <pt> --stores <dir
 Score post interactions from evaluation-only telemetry: `scripts/score.py <run>` (pounds_on_post, released, stars). Parent r5a (64 eps):
 49 course, 43 plateau, 18 within 300 of the post, 2 on top, 0 pounds, 0 releases, 0 stars.
 Lock-step `--pipe` overlaps game steps with inference using one-tick action latency; CPU FakeEnv tests cover alignment and resets. Throughput and gameplay with it are unmeasured.
+Tonight's runs (runs/e1..e6, both 4090s, 24 envs each, from r5a; telemetry only in scripts/score.py):
+- E1 (21:37): label supply was the wall: 3,100 labels in 10 min, 0-4 positives per condition (random frames rarely show the post).
+- E2 (21:52, --pipe + similarity-focused labels): 423 -> 456 ticks/s per GPU with both running (+40%); 'beside the post' 3 -> 23
+  positives in 10 min, still no threshold (2 of 24 held out). Plateau 21/21 and 13/21: the one-tick latency does not hurt the habits.
+- E3/E4 (22:15/22:18): 24 System 2 workers, need 5 held-out positives, shared stores, --floor 0.02 on every button. The parent pressed
+  Z, C_LEFT, C_RIGHT 0 times in 26,390 recorded ticks, so a ground pound was impossible; but a floor everywhere wrecked navigation
+  (E4 plateau 0/16 and 1/12, deaths doubled). Auditor works: 'beside the post' audited 2/6, 'grassy start' suspended at 0.33.
+- E5 (22:35): approach potential on the objects System 2 attached (post, Power Star heads from earlier Luna boxes): same wreck (floor).
+- E6 (22:58, code snapshot 6233b00 run from ../agent_run so development does not touch live runs): floor only when the current
+  condition's object is close (potential >= 1). First 12 episodes: plateau 9/12 (back to habit level), within 300 of the post 4, pounds 0.
+- Built meanwhile (ccd8656, not yet in a run): online object detectors (System 2 boxes objects it names, heads fitted at refit).
+
 Known dead weight: the world-model `Return`/`Frontier` path substitutes actions and records the policy's log-prob (wrong behaviour
 policy for PPO); do not combine it with --learn.
 
