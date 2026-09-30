@@ -352,6 +352,10 @@ def verifying(cool=50):
     j, s2 = Fake(2), VerifyS2()
     c.set(j)
     c.lab.s2 = s2
+    seen = Box(2)
+    seen.h[:] = 96.0
+    c.spots, c.names, c.pw = [seen], [seen.text], 0.0
+    c.chains[0]["obj"] = np.array([-1 if q["kind"] == "counter" else 0 for q in c.chains[0]["conditions"]])
     return c, j, s2
 
 

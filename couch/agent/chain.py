@@ -785,7 +785,7 @@ class Chain:
                         p = float(prob[i, j]) if j >= 0 and (q["kind"] == "frame" or self.age[i] > self.lag) else 0.0
                         if self.verify:
                             o = c["obj"][k]
-                            if not d[i] and j >= 0 and (q["kind"] == "frame" or self.age[i] > self.lag) and p >= (thr[j] if np.isfinite(thr[j]) else self.band) and self.pending[i] is None and self.wait[i] <= 0 and self.lab.s2 is not None and (o < 0 or self.t - self.seen[i, o] <= self.recent):
+                            if not d[i] and j >= 0 and (q["kind"] == "frame" or self.age[i] > self.lag) and p >= (thr[j] if np.isfinite(thr[j]) else self.band) and self.pending[i] is None and self.wait[i] <= 0 and self.lab.s2 is not None and 0 <= o and self.t - self.seen[i, o] <= self.recent:
                                 f = self.offer(i, patches, prev, frames, before, "verify", c, k)
                                 self.pending[i], self.wait[i] = (int(self.cid[i]), k, self.t, f), self.cool
                             continue
