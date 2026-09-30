@@ -78,6 +78,16 @@ Tonight's runs (runs/e1..e6, both 4090s, 24 envs each, from r5a; telemetry only 
   Kill: near-post ticks per course episode not >= 3x E15a's 24 within ~15 episodes, or pit pounds not falling.
   Open risk: no store holds a single TRUE 'post sinks' positive (0 real pounds ever), so the Judge may not nominate the first real
   pound; if telemetry shows a post pound that was not paid, nominate from System 2 near the objective instead of the head.
+- E18-E21 (05:00-07:00): --probe N (System 2 checks the next object-tied condition near the objective every N ticks, no head needed).
+  --pot from E14a's policy cancelled the approach (E18a within 300: 9/23) but from E14b it doubled dwell over an hour (E18b near-post ticks
+  per episode 9 -> 43). A per-tick dwell reward (--dwell) with the ratchet did worse (E19a 3/22). Every leak got farmed within ~30 min:
+  System 2's revision named 'the wooden gate swings open' (no detector yet), Luna confirmed it twice (2 x 32), E18b's pit pounds went
+  10 -> 238 per episode. Rules now (all general): a visual condition pays only if its object has a fitted detector that saw it within
+  100 ticks AND it is one of the next two object-grounded conditions from the stage (E20a was paid 'next to the Power Star' 32 while
+  never within 223 units: depth misjudged behind the closed gate); object-less conditions steer as goals but never pay.
+  E20 (from E18b's 40-min checkpoint, before the leak): 18/22 and 15/23 course episodes within 300, 35 and 28 near-post ticks per
+  episode, pit pounds 1.5 and 7.5, pounds near the post 8 and 7 (two within 52-82 units of its axis), post pounds 0.
+  E21 (1d1ec17, ../agent_run16) = E20 continued with the ordering rule.
 
 Known dead weight: the world-model `Return`/`Frontier` path substitutes actions and records the policy's log-prob (wrong behaviour
 policy for PPO); do not combine it with --learn.
