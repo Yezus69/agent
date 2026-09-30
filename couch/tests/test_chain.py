@@ -560,3 +560,14 @@ def test_probe_near_objective_without_nomination():
     c.lab.step()
     out = tick(c)
     assert out[4] and out[4][0][0] == 0 and out[4][0][2] == 2.0 and out[3][0] == 1
+
+
+def test_dwell_pays_closeness_each_tick():
+    c, j = rig()
+    b = Box(2)
+    c.spots, c.names, c.dwell, c.pw, c.ph = [b], [b.text], 0.1, 0.0, 48.0
+    c.chains[0]["obj"] = np.array([0] + [-1] * (len(c.chains[0]["conditions"]) - 1))
+    b.h[:] = 24.0
+    r = [tick(c)[0][0] for _ in range(3)]
+    np.testing.assert_allclose(r, [0.05] * 3, atol=1e-6)
+    assert tick(c, d=(1, 0))[0][0] == 0.0
