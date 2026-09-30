@@ -511,3 +511,32 @@ def test_free_after_unreached_lives():
     assert c.free().all()
     c.chains[0]["reached"][0] = 1
     assert not c.free().any()
+
+
+def test_verify_needs_recent_object_and_names_it():
+    c, j, s2 = verifying(cool=1)
+    b = Box(2)
+    c.spots, c.names, c.recent = [b], [b.text], 3
+    c.chains[0]["obj"] = np.array([0] + [-1] * (len(c.chains[0]["conditions"]) - 1))
+    c.chains[0]["conditions"][0]["object"] = b.text
+    j.logit[0, 0] = 9
+    tick(c)
+    c.lab.step()
+    assert s2.jobs == [] and c.pending[0] is None
+    b.h[:] = 40.0
+    tick(c)
+    b.h[:] = 0.0
+    c.lab.step()
+    assert len(s2.jobs) == 1 and f"first find {b.text} itself" in s2.jobs[0][1]
+    for _ in range(6):
+        for job in s2.jobs:
+            job[3].done() or job[3].set_result({"true": False})
+        c.lab.step()
+        tick(c)
+    n = len(s2.jobs)
+    for _ in range(5):
+        for job in s2.jobs:
+            job[3].done() or job[3].set_result({"true": False})
+        c.lab.step()
+        tick(c)
+    assert len(s2.jobs) == n <= 3

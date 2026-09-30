@@ -39,8 +39,9 @@ RULE = ("Every object in a statement means that object of the objective above, n
 SHEET = ("{game}\n\n{context}You label frames of this agent's own play. The image shows {n} numbered samples of the game screen, one per row, the number at the top left of each row.{pair} For EVERY sample decide whether "
          "each statement below is true: true, false, or null when the image does not let you tell. True only when the image clearly shows it. " + RULE + "\n{statements}\n"
          "Reply only JSON: a list of {n} objects {{\"sample\": <1-{n}>, \"answers\": [<{m} values, each true, false or null, in statement order>]}}.")
+IDENT = " The object in this statement is {obj}: first find {obj} itself in NOW; if only a similar object is there, the statement is false."
 PAIR = " Each row shows the frame 2 s EARLIER on the left and the frame NOW on the right; a statement is about NOW unless it describes a change."
-LOOK = ("{game}\n\n{context}You label frames of this agent's own play. {what} Is this statement true {about}? \"{text}\" " + RULE + " Look at the whole image carefully; true only if it clearly holds. Reply only JSON: "
+LOOK = ("{game}\n\n{context}You label frames of this agent's own play. {what} Is this statement true {about}? \"{text}\" " + RULE + "{ident} Look at the whole image carefully; true only if it clearly holds. Reply only JSON: "
         "{{\"true\": true or false or null (null = the image does not let you tell), \"why\": \"<at most 12 words>\"}}")
 OBJECTS = (" System 1 has detectors for these objects: {names}. Give every condition an \"object\": the one thing visible on the screen that the avatar must "
            "get close to or reach for that condition to hold: its name copied exactly from that list when it is there, otherwise a new name of at most 8 words "
@@ -374,14 +375,14 @@ class Labeller:
     def nbox(self, name):
         return len(self.banks.get(("box", name), ()))
 
-    def audit(self, i, tick, cond, frame, cur, prev, before=None):
+    def audit(self, i, tick, cond, frame, cur, prev, before=None, obj=None):
         with self.lock:
-            self.audits.append({"now": frame, "before": before, "cur": cur, "prev": prev, "why": "paid", "conds": (tuple(cond),), "src": f"env{i}:{tick}", "t": time.time(), "lab": {}, "wait": 0})
+            self.audits.append({"now": frame, "before": before, "cur": cur, "prev": prev, "why": "paid", "conds": (tuple(cond),), "src": f"env{i}:{tick}", "t": time.time(), "lab": {}, "wait": 0, "obj": obj})
 
-    def verify(self, i, tick, cond, frame, cur, prev, before=None):
+    def verify(self, i, tick, cond, frame, cur, prev, before=None, obj=None):
         f = Future()
         with self.lock:
-            self.verifies.append({"now": frame, "before": before, "cur": cur, "prev": prev, "why": "verify", "conds": (tuple(cond),), "src": f"env{i}:{tick}", "t": time.time(), "lab": {}, "wait": 0, "fut": f})
+            self.verifies.append({"now": frame, "before": before, "cur": cur, "prev": prev, "why": "verify", "conds": (tuple(cond),), "src": f"env{i}:{tick}", "t": time.time(), "lab": {}, "wait": 0, "fut": f, "obj": obj})
         return f
 
     def precision(self, t):
@@ -462,7 +463,8 @@ class Labeller:
         what = "The image shows the frame 2 s EARLIER (left) and the frame NOW (right) of the game screen." if pair else "The image shows one frame of the game screen."
         self.calls[tag] += 1
         img = board([(s["now"], s["before"])], True) if pair else s["now"]
-        return self.s2.ask(LOOK.format(game=self.game, context=self.context, what=what, about="of the change from EARLIER to NOW" if pair else "of this frame", text=text), [img], key=tag), tag, (s, text)
+        return self.s2.ask(LOOK.format(game=self.game, context=self.context, what=what, about="of the change from EARLIER to NOW" if pair else "of this frame", text=text,
+                                        ident=IDENT.format(obj=s["obj"]) if s.get("obj") else ""), [img], key=tag), tag, (s, text)
 
     def box(self, name):
         o, bank = self.objs[name], self.banks.get(("box", name))
@@ -627,10 +629,10 @@ class Labeller:
 
 class Chain:
     def __init__(self, n, s2=None, brief="", run=None, chain=None, judge=None, stores=(), taken=(), share=(), device="cuda", rate=40, base=1 / 30, hold=3, lag=20, band=0.3, cool=50, top=32.0, seed=0, embedder=embed,
-                 objects=(), pw=2.0, ph=48.0, gamma=0.998, boxes=0.5, flip=mirror, compact=True, verify=False, pot=False):
+                 objects=(), pw=2.0, ph=48.0, gamma=0.998, boxes=0.5, flip=mirror, compact=True, verify=False, pot=False, recent=100):
         self.n, self.s2, self.brief, self.dev, self.run = n, s2, brief, torch.device(device), Path(run) if run else None
         self.base, self.need, self.lag, self.band, self.cool, self.top, self.embedder = base, hold, lag, band, cool, top, embedder
-        self.verify, self.pending, self.pot = verify, [None] * n, pot
+        self.verify, self.pending, self.pot, self.recent, self.seen = verify, [None] * n, pot, recent, np.full((n, 64), -10 ** 9)
         self.rng = np.random.default_rng([seed, 41])
         self.lab = Labeller(s2, self.run / "store" if self.run else None, brief, rate=rate, objects=self.run / "objects" if self.run else None, boxes=boxes, device=str(self.dev), compact=compact)
         self.share, self.flip, self.ver, self.built = tuple(share), flip, 0, 0
@@ -673,7 +675,7 @@ class Chain:
             if o and o not in self.names:
                 self.lab.want(o, [q["text"] for q in c["conditions"] if q.get("object") == o and q["kind"] != "counter"])
         self.chains.append(c)
-        self.lab.context = f"The agent's objective is {json.dumps(c['star'])} in {c['where']}; its steps: " + "; ".join(q["text"] for q in c["conditions"]) + ". "
+        self.lab.context = f"The agent's objective is {json.dumps(c['star'])} in {c['where']}; its steps: " + "; ".join(q["text"] + (f" (object: {q['object']})" if q.get("object") else "") for q in c["conditions"]) + ". "
         if self.run is not None:
             self.run.mkdir(parents=True, exist_ok=True)
             with open(self.run / "chains.jsonl", "a") as fh:
@@ -749,6 +751,7 @@ class Chain:
             for j in {int(j) for ci in np.unique(self.cid) for j in self.chains[ci]["obj"] if 0 <= j < len(spots)}:
                 p, _, h = spots[j](patches)
                 size[:, j] = (h * (p >= spots[j].thr)).float().cpu().numpy()
+        self.seen[:, :size.shape[1]][size > 0] = self.t
         for i in range(n):
             c = self.chains[self.cid[i]]
             if d[i]:
@@ -780,7 +783,8 @@ class Chain:
                         j = col.get(q["text"], -1)
                         p = float(prob[i, j]) if j >= 0 and (q["kind"] == "frame" or self.age[i] > self.lag) else 0.0
                         if self.verify:
-                            if not d[i] and j >= 0 and (q["kind"] == "frame" or self.age[i] > self.lag) and p >= (thr[j] if np.isfinite(thr[j]) else self.band) and self.pending[i] is None and self.wait[i] <= 0 and self.lab.s2 is not None:
+                            o = c["obj"][k]
+                            if not d[i] and j >= 0 and (q["kind"] == "frame" or self.age[i] > self.lag) and p >= (thr[j] if np.isfinite(thr[j]) else self.band) and self.pending[i] is None and self.wait[i] <= 0 and self.lab.s2 is not None                                     and (o < 0 or self.t - self.seen[i, o] <= self.recent):
                                 f = self.offer(i, patches, prev, frames, before, "verify", c, k)
                                 self.pending[i], self.wait[i] = (int(self.cid[i]), k, self.t, f), self.cool
                             continue
@@ -837,9 +841,9 @@ class Chain:
         if k is None:
             self.lab.offer(*args, why, conds, b)
         elif why == "verify":
-            return self.lab.verify(*args[:2], (c["conditions"][k]["text"], c["conditions"][k]["kind"]), args[2], args[3].copy(), args[4].copy(), b)
+            return self.lab.verify(*args[:2], (c["conditions"][k]["text"], c["conditions"][k]["kind"]), args[2], args[3].copy(), args[4].copy(), b, c["conditions"][k].get("object"))
         else:
-            self.lab.audit(*args[:2], (c["conditions"][k]["text"], c["conditions"][k]["kind"]), *args[2:], b)
+            self.lab.audit(*args[:2], (c["conditions"][k]["text"], c["conditions"][k]["kind"]), *args[2:], b, c["conditions"][k].get("object"))
 
     def refit(self, block=True, **kw):
         if not block:
