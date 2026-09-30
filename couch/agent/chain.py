@@ -822,7 +822,8 @@ class Chain:
             goal[i] = c["goal"][min(self.stage[i], K - 1)]
             if d[i]:
                 self.best[i] = {}
-            objs = {int(c["obj"][k]) for k in range(self.stage[i], K) if 0 <= c["obj"][k] < len(spots)} if alive[i] and not d[i] else set()
+            nx = [k for k in range(self.stage[i], K) if conds[k]["kind"] != "counter" and c["obj"][k] >= 0][:2]
+            objs = {int(c["obj"][k]) for k in nx if c["obj"][k] < len(spots)} if alive[i] and not d[i] else set()
             vs = {j: min(size[i, j] / self.ph, 1.0) for j in objs}
             if self.pot:
                 v = max(vs.values(), default=0.0)
