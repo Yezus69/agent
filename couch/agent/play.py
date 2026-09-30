@@ -311,6 +311,8 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     ck = run / "ck"
                     ck.mkdir(exist_ok=True)
                     net.save(ck / f"policy_{round((last - t0) / 60):04d}.pt")
+                    if explore is not None:
+                        explore.save(run / "explore.pt")
                     if (run / "judge.pt").exists():
                         __import__("shutil").copy(run / "judge.pt", ck / f"judge_{round((last - t0) / 60):04d}.pt")
                 if hasattr(env, "deadline_stats"):

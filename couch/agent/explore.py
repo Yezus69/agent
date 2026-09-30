@@ -127,6 +127,12 @@ class Explore:
     def abort(self, i):
         self.executing[i], self.at[i] = None, 0
 
+    def save(self, path):
+        __import__("torch").save({"archive": self.archive}, path)
+
+    def load(self, path):
+        self.archive = [x for x in __import__("torch").load(path, weights_only=False)["archive"] if len(x["start"]) == self.dim][:self.cap]
+
     def stats(self):
         return {"executions": self.started, "archive": len(self.archive),
                 "best": max((x["score"] for x in self.archive), default=None)}

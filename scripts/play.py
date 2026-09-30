@@ -317,6 +317,7 @@ def arguments():
     p.add_argument("--hold", type=float, default=0.0, help="lock-step only: repeat the previous pad with this probability per env and tick (real-time late decisions proxy)")
     p.add_argument("--chain", help="task: System 2's condition chain json (or 'ask': System 2 writes it from the brief); its conditions pay staged rewards through System 1's judge heads and their text is the policy's goal")
     p.add_argument("--explore", type=float, default=0.0, help="chain: chance per near-objective tick of executing a mutated archived near-miss")
+    p.add_argument("--explore-from", help="chain: explorer archive (.pt) to start from")
     p.add_argument("--judge", help="chain: judge heads .pt to start from")
     p.add_argument("--verify", action="store_true", help="chain: System 2 confirms visual payments at their original tick; PPO trains one rollout late")
     p.add_argument("--stores", default="", help="chain: comma-separated labelled stores (npz) to start the labeller with")
@@ -431,6 +432,8 @@ if __name__ == "__main__":
             from couch.agent.explore import Explore
 
             explore = Explore(env.n, net.mean.numel(), rate=args.explore, seed=args.seed)
+            if args.explore_from:
+                explore.load(args.explore_from)
         out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=watch, ppo=ppo, task=task, save=args.learn, delay=args.delay, hold=args.hold, babble=args.babble, world=world,
                   chain=chain, refit=0.0 if args.no_s2 else args.refit, revise=0.0 if args.no_s2 else args.revise, base=Policy.load(args.base, "cuda") if args.base else None, pipe=args.pipe, explore=explore)
         if chain is not None:

@@ -64,3 +64,16 @@ def test_explorer_rows_are_sil_but_not_ppo():
     ppo.keep(0, 6)
     stats = ppo.update(torch.zeros(1))
     assert stats["on"] == 0 and stats["sil_adv"] > 0 and stats["sil_loss"] > 0
+
+
+def test_archive_round_trip(tmp_path):
+    from couch.agent.explore import Explore
+    x = Explore(2, 4, length=(2, 4), rate=1.0)
+    for t in range(3):
+        x.observe(0, np.eye(4)[t % 4], np.array([12, 1, 0]), True, 1.0)
+    x.observe(0, np.eye(4)[0], np.array([12, 0, 0]), False, 0.0)
+    assert x.archive
+    x.save(tmp_path / "a.pt")
+    y = Explore(2, 4, length=(2, 4), rate=1.0)
+    y.load(tmp_path / "a.pt")
+    assert len(y.archive) == len(x.archive) and np.array_equal(y.archive[0]["pads"], x.archive[0]["pads"])
