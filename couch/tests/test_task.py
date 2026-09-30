@@ -298,3 +298,31 @@ def test_fly_verification_before_update(tmp_path, monkeypatch, pipe):
     assert kept == [(0, 600, 7)]
     assert ppo.sil[0]["r"].tolist() == [0, 7, 0, 0, 0, 0, 0, 0]
     assert not any("late_missed" in row for row in (tmp_path / "log.jsonl").read_text().splitlines())
+
+
+def test_fly_base_acts_off_objective(tmp_path):
+    from couch.agent.play import fly
+    from couch.agent.policy import Policy
+    from couch.agent.ppo import PPO
+
+    torch.manual_seed(1)
+    T, n = 120, 3
+    w = World(n, T)
+    w.course[40:, 0] = True
+    env = FakeEnv(w, tmp_path, T)
+    net = Policy(BUTTONS, torch.zeros(768), torch.randn(768, 8) * 0.05, emb=16, hid=32)
+    base = Policy(BUTTONS, torch.zeros(768), torch.randn(768, 8) * 0.05, emb=16, hid=32).eval()
+    ppo = PPO(net, T=32)
+    q = Task(n, w.read, tmp_path / "visits.jsonl", arm=10)
+    rec = {"net": [], "base": []}
+    sn, sb = net.sample, base.sample
+    net.sample = lambda *a: rec["net"].append(sn(*a)) or rec["net"][-1]
+    base.sample = lambda *a: rec["base"].append(sb(*a)) or rec["base"][-1]
+    on = []
+    active = q.active
+    q.active = lambda: on.append(active().copy()) or on[-1]
+    fly(env, tmp_path, 5, net, film=1, device="cpu", eyes=Eyes(), ppo=ppo, task=q, base=base)
+    sent = np.stack(env.sent)[:, :, :6]
+    mine, theirs = torch.stack(rec["net"]).numpy(), torch.stack(rec["base"]).numpy()
+    m = np.stack(on[::2])[:len(sent)]
+    assert (sent[~m] == theirs[:len(sent)][~m]).all() and (sent[m] == mine[:len(sent)][m]).all() and m[:, 0].any() and (~m).any()

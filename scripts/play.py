@@ -275,6 +275,7 @@ def arguments():
     p.add_argument("--babble", type=float, default=0.0)
     p.add_argument("--policy", required=True)
     p.add_argument("--temperature", type=float, default=1.0)
+    p.add_argument("--base", help="frozen policy that acts wherever the learner is not trained (outside the objective: not in a course visit and before the chain's first condition), so learning cannot erode the navigation it does not control")
     p.add_argument("--stay", type=float, default=0.0, help="near the objective each control factor repeats the previous tick's value with this probability (inside the policy distribution; PPO's log-probs include it)")
     p.add_argument("--floor", type=float, default=0.0, help="every button keeps at least this press probability and the stick this share of uniform choice, inside the policy's own distribution (PPO's log-probs include it)")
     p.add_argument("--learn", help="save path: PPO on the policy (needs --task)")
@@ -418,7 +419,7 @@ if __name__ == "__main__":
             chain = Chain(env.n, s2, yaml.safe_load(Path(args.brief).read_text())["brief"].strip(), run, None if args.chain == "ask" else args.chain, args.judge,
                           [x for x in args.stores.split(",") if x], share=[x for x in args.share.split(",") if x], objects=[x for x in args.objects.split(",") if x], rate=0 if args.no_s2 else args.rate, seed=args.seed, gamma=args.gamma, pw=args.pw, ph=args.ph, verify=args.verify)
         out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=watch, ppo=ppo, task=task, save=args.learn, delay=args.delay, hold=args.hold, babble=args.babble, world=world,
-                  chain=chain, refit=0.0 if args.no_s2 else args.refit, revise=0.0 if args.no_s2 else args.revise, pipe=args.pipe)
+                  chain=chain, refit=0.0 if args.no_s2 else args.refit, revise=0.0 if args.no_s2 else args.revise, base=Policy.load(args.base, "cuda") if args.base else None, pipe=args.pipe)
         if chain is not None:
             chain.close()
         if args.realtime:

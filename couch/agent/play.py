@@ -130,7 +130,7 @@ def log(run, row):
         fh.write(json.dumps(row) + "\n")
 
 
-def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None, ppo=None, task=None, save=None, save_every=20, delay=0, hold=0.0, babble=0.0, world=None, chain=None, refit=0.0, revise=0.0, keep=600, snap=10.0, pipe=False):
+def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None, ppo=None, task=None, save=None, save_every=20, delay=0, hold=0.0, babble=0.0, world=None, chain=None, refit=0.0, revise=0.0, keep=600, snap=10.0, pipe=False, base=None):
     if pipe and (delay or hold):
         raise ValueError("pipe does not combine with delay or hold")
     pipe = pipe and hasattr(env, "send") and hasattr(env, "recv")
@@ -148,6 +148,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
     prev = start.repeat(n, 1)
     etick, done, lats, t0 = np.zeros(n, int), 0, [], time.time()
     hp, pending, fresh = h.clone(), None, True
+    hb = torch.zeros(1, n, base.cfg["hid"], device=dev) if base is not None else None
     goal, ev, stage, total, fitted, snapped, revised = None, np.zeros(n, bool), np.zeros(n, int), 0, time.time(), time.time(), time.time()
     frames = env.step(pad)
     if pipe:
@@ -177,6 +178,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             dm = torch.as_tensor(d, device=dev)
             hpre, hppre = h, hp
             h, hp = h * ~dm[None, :, None], hp * ~dm[None, :, None]
+            hb = hb * ~dm[None, :, None] if hb is not None else None
             prev = torch.where(dm[:, None], start, prev)
             seen = roundtrip(torch.from_numpy(frames).to(dev))
             patches, _ = eyes(seen)
@@ -197,6 +199,10 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             fl = torch.as_tensor(getattr(net, "floor", 0.0) * near, device=dev, dtype=torch.float32)
             sy = torch.as_tensor(getattr(net, "stay", 0.0) * near, device=dev, dtype=torch.float32)
             act = net.sample(st, bt, temperature, gen, fl, prev, sy)
+            if base is not None:
+                sb, bb, _, hb2 = base.step(base.tokens(patches), prev, None, hb)
+                own = np.asarray(task.active(), bool) | (stage >= 1)
+                act = torch.where(torch.as_tensor(own, device=dev)[:, None], act, base.sample(sb, bb, temperature, gen))
             if world is not None:
                 act = world(act, tok, patches, d, live, seen)
             sync()
@@ -237,6 +243,8 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                 act = torch.as_tensor(pad[:, :act.shape[1]], device=dev, dtype=act.dtype)
             lv = torch.as_tensor(live, device=dev)
             h, prev = torch.where(lv[None, :, None], h2, h), torch.where(lv[:, None], act, prev)
+            if base is not None:
+                hb = torch.where(lv[None, :, None], hb2, hb)
             if ppo:
                 hp = torch.where(lv[None, :, None], hp2, hp)
             for i in range(n):
