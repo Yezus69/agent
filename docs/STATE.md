@@ -18,6 +18,8 @@ git-history red team converged on one loop; it is built:
 3. Staged reward, once per life (visit): condition k pays 2*2^k (cap 32) when it holds 3 ticks; the HUD star count (reader) pays 100; coins
    1; a lost life 1. Every paid frame is audited by System 2; a condition below 0.75 audited precision is suspended until refit on the hard
    negatives (the lesson of the farmed coin flicker).
+   Optional `--verify`: System 2 confirms visual candidates before payment; PPO credits their original tick and trains one rollout late.
+   Counters stay immediate. CPU checks only so far; gameplay benefit unknown. Replies beyond the retained rollouts log `late_missed`.
 4. The one network (`policy.py`) is told the condition it works toward: its text embedded (local embeddinggemma-300m, fixed projection to
    64-d) is the goal input (`Policy.upgrade`: zero-init goal weights, parent outputs exact). PPO (gamma 0.998, lam 0.97, batched unroll
    12-16x faster) + self-imitation of the 600 ticks before every stage >= 2 payment or star (`PPO.keep`) + an `ahead` head predicting the

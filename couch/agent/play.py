@@ -184,10 +184,13 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             sync()
             c1 = time.perf_counter()
             tok = net.tokens(patches)
+            confirmations = []
             if task:
                 r, end, _ = task(env, seen, patches, d)
                 if chain is not None:
-                    rc, ev, g, stage = chain(patches, seen, task.hud, end | d, live)
+                    out = chain(patches, seen, task.hud, end | d, live)
+                    rc, ev, g, stage = out[:4]
+                    confirmations = out[4] if len(out) == 5 else []
                     r, ev, goal = r + rc, ev | task.hud["star"], torch.as_tensor(g, device=dev)
             st, bt, v, h2 = net.step(tok, prev, goal, h)
             near = chain.phi >= 0.5 if chain is not None else np.ones(n, bool)
@@ -199,14 +202,24 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             sync()
             c2 = time.perf_counter()
             if ppo:
-                if pending is not None and ppo.add(*pending, r, end | d, *pending_tail[:2], goal=pending_tail[2], event=ev, h=pending_tail[3], floor=pending_tail[4], stay=pending_tail[5]):
+                ready = pending is not None and ppo.add(*pending, r, end | d, *pending_tail[:2], goal=pending_tail[2], event=ev, h=pending_tail[3], floor=pending_tail[4], stay=pending_tail[5])
+                for i, back, reward in confirmations:
+                    if ppo.late(i, back, reward):
+                        ppo.keep(i, 600)
+                    else:
+                        log(run, {"late_missed": {"env": int(i), "back": int(back), "reward": float(reward)}})
+                if ready:
                     stats = ppo.update(v)
                     fresh = True
-                    log(run, {"minutes": round((time.time() - t0) / 60, 1), "update": ppo.updates} | stats | task.stats())
-                    if save and ppo.updates % save_every == 0:
-                        net.save(save)
+                    if stats is not None:
+                        log(run, {"minutes": round((time.time() - t0) / 60, 1), "update": ppo.updates} | stats | task.stats())
+                        if save and ppo.updates % save_every == 0:
+                            net.save(save)
                 if pending is not None and chain is not None:
-                    for i in np.flatnonzero((ev & ((stage >= 2) | task.hud["star"])) | ((np.asarray(task.hud["picks"]) > 0) & near)):
+                    immediate = ev.copy()
+                    for i, _, _ in confirmations:
+                        immediate[i] = task.hud["star"][i]
+                    for i in np.flatnonzero((immediate & ((stage >= 2) | task.hud["star"])) | ((np.asarray(task.hud["picks"]) > 0) & near)):
                         ppo.keep(i, keep)
                 if fresh:
                     ppo.start(hpre, hppre)

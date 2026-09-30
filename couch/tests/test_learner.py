@@ -349,3 +349,68 @@ def test_sticky_sampling_matches_logp():
     lp = logp(stick, btn, torch.tensor([[7, 1, 1]]), torch.tensor([0.05]), prev, torch.tensor([0.75]))
     assert abs(float(lp) - float(torch.log(torch.tensor(ps * qa * qb)))) < 1e-4
     assert torch.allclose(logp(stick, btn, torch.tensor([[7, 1, 1]]), None, prev, torch.tensor([0.0])), logp(stick, btn, torch.tensor([[7, 1, 1]])))
+
+
+@pytest.mark.parametrize("explicit_h", [True, False])
+def test_lagged_update_equivalent(monkeypatch, explicit_h):
+    net = policy()
+    immediate = PPO(copy.deepcopy(net), T=6, epochs=2, warm=0)
+    delayed = PPO(copy.deepcopy(net), T=6, epochs=2, warm=0, lag=1)
+    torch.manual_seed(11)
+    rollout(immediate, explicit_h=explicit_h)
+    torch.manual_seed(11)
+    rollout(delayed, explicit_h=explicit_h)
+    h0, hp0 = delayed.h0.clone(), delayed.hp0.clone()
+    lp = torch.stack([row[3] for row in delayed.buf])
+    assert delayed.update(torch.full((2,), 999.0)) is None and delayed.updates == 0
+    first = delayed.previous
+    rollout(delayed, explicit_h=explicit_h)
+    bootstrap = delayed.buf[0][4].clone()
+    current = delayed.buf
+    captured, update = [], delayed._update
+
+    def spy(v):
+        captured.append((v.clone(), delayed.h0.clone(), delayed.hp0.clone(), torch.stack([row[3] for row in delayed.buf])))
+        return update(v)
+
+    monkeypatch.setattr(delayed, "_update", spy)
+    expected = immediate.update(bootstrap)
+    actual = delayed.update(torch.full((2,), -999.0))
+    assert expected == actual and delayed.updates == 1 and delayed.previous[0] is current
+    for a, b in zip(captured[0], (bootstrap, h0, hp0, lp)):
+        assert torch.equal(a, b)
+    for k, v in immediate.net.state_dict().items():
+        assert torch.equal(v, delayed.net.state_dict()[k])
+    assert all(not missing for _, missing in first[3])
+
+
+def test_late_rollout_rows_and_history():
+    ppo = PPO(policy(), T=3, epochs=1, lag=1)
+    rollout(ppo, T=3)
+    old = ppo.buf
+    assert ppo.update(torch.zeros(2)) is None
+    assert ppo.late(0, 0, 1)
+    rollout(ppo, T=3)
+    current = ppo.buf
+    assert ppo.late(1, 0, 10) and ppo.late(1, 2, 20)
+    assert ppo.late(0, 3, 30) and ppo.late(0, 5, 40)
+    assert not ppo.late(0, 6, 50) and not ppo.late(0, -1, 50) and not ppo.late(2, 0, 50)
+    assert [row[5].tolist() for row in old] == [[40, 1], [1, 2], [33, 3]]
+    assert [row[5].tolist() for row in current] == [[0, 21], [1, 2], [2, 13]]
+    assert [row["r"].tolist() for row in ppo.history] == [row[5].tolist() for row in old + current]
+    ppo.keep(0, 6)
+    assert ppo.sil[0]["r"].tolist() == [40, 1, 33, 0, 1, 2]
+    assert ppo.update(torch.zeros(2))["ret"] == 80
+    assert not ppo.late(0, 3, 100) and ppo.late(0, 2, 5)
+    ppo.start(torch.zeros_like(ppo.h0), torch.zeros_like(ppo.hp0))
+    assert ppo.late(0, 0, 7) and not ppo.late(0, 3, 100)
+    assert [row[5][0].item() for row in old] == [40, 1, 33]
+    assert [row[5][0].item() for row in current] == [5, 1, 9]
+
+
+def test_late_immediate_rollout_expiry():
+    ppo = PPO(policy(), T=3, epochs=1)
+    rollout(ppo, T=3)
+    assert ppo.late(0, 0, 4) and ppo.late(1, 2, 8)
+    assert ppo.update(torch.zeros(2))["ret"] == 21
+    assert not ppo.late(0, 0, 1) and not ppo.late(0, 3, 1)

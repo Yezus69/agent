@@ -258,3 +258,43 @@ def test_task_approach(tmp_path):
     want[10], want[15], want[20], want[32], want[35] = 5, 0.8, 0.8, 1, 0.8
     np.testing.assert_allclose(R, want)
     assert q.stats()["visits"] == 0 and round(float(q.near[0]), 2) == 2.4
+
+
+@pytest.mark.parametrize("pipe", [False, True])
+def test_fly_verification_before_update(tmp_path, monkeypatch, pipe):
+    from couch.agent.play import fly
+    from couch.agent.policy import Policy
+    from couch.agent.ppo import PPO
+
+    class Confirm:
+        def __init__(self):
+            self.t, self.phi = 0, np.zeros(1)
+
+        def __call__(self, patches, frames, hud, d, live):
+            self.t += 1
+            confirmed = [(0, 6, 7.0)] if self.t == 9 else []
+            return np.zeros(1), np.array([bool(confirmed)]), np.zeros((1, 16)), np.array([int(self.t >= 9)]), confirmed
+
+    w = World(1, 13)
+    env = FakeEnv(w, tmp_path, 13)
+    net = Policy(BUTTONS, torch.zeros(768), torch.randn(768, 8) * 0.05, emb=16, hid=32)
+    ppo = PPO(net, T=4, epochs=1, lag=1)
+    q = Task(1, w.read, tmp_path / "visits.jsonl")
+    chain, captured, kept = Confirm(), [], []
+    update, keep = ppo._update, ppo.keep
+
+    def spy_update(v):
+        captured.append(torch.stack([row[5] for row in ppo.buf]))
+        return update(v)
+
+    def spy_keep(i, n):
+        kept.append((i, n, ppo.history[1]["r"].item()))
+        return keep(i, n)
+
+    ppo._update, ppo.keep = spy_update, spy_keep
+    monkeypatch.setattr("couch.agent.play.roundtrip", lambda frames: frames)
+    fly(env, tmp_path, 1, net, film=0, device="cpu", eyes=Eyes(), ppo=ppo, task=q, chain=chain, pipe=pipe)
+    assert captured[0][:, 0].tolist() == [0, 7, 0, 0]
+    assert kept == [(0, 600, 7)]
+    assert ppo.sil[0]["r"].tolist() == [0, 7, 0, 0, 0, 0, 0, 0]
+    assert not any("late_missed" in row for row in (tmp_path / "log.jsonl").read_text().splitlines())

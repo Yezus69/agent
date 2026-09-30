@@ -60,7 +60,9 @@ def future(event, done):
 
 
 class PPO:
-    def __init__(self, net, T=128, lr=1e-4, gamma=0.998, lam=0.97, clip=0.2, epochs=3, ent=0.003, beta_on=0.02, beta_off=1.0, warm=3, aux_w=0.1, sil_w=0.2, H=600):
+    def __init__(self, net, T=128, lr=1e-4, gamma=0.998, lam=0.97, clip=0.2, epochs=3, ent=0.003, beta_on=0.02, beta_off=1.0, warm=3, aux_w=0.1, sil_w=0.2, H=600, lag=0):
+        if lag not in (0, 1):
+            raise ValueError(lag)
         for m in net.modules():
             if isinstance(m, torch.nn.Dropout):
                 m.p = 0.0
@@ -70,6 +72,7 @@ class PPO:
         self.opt = torch.optim.Adam(net.parameters(), lr=lr)
         self.T, self.gamma, self.lam, self.clip, self.epochs, self.ent, self.beta_on, self.beta_off, self.warm = T, gamma, lam, clip, epochs, ent, beta_on, beta_off, warm
         self.buf, self.updates = [], 0
+        self.lag, self.previous, self.sealed = lag, None, False
         self.aux_w, self.sil_w, self.H = aux_w, sil_w, H
         self.history, self.rows, self.sil = deque(), [], deque()
         self.history_bytes, self.sil_bytes, self.sil_cap, self.sil_limit = 0, 0, 400, 1_500_000_000
@@ -78,6 +81,7 @@ class PPO:
         self._states()
         self.h0, self.hp0, self.buf = h.detach().clone(), hp.detach().clone(), []
         self.rows = []
+        self.sealed = False
 
     def add(self, tok, prev, act, lp, v, r, done, first, on, goal=None, event=None, h=None, floor=None, stay=None):
         n, dev = tok.shape[0], tok.device
@@ -97,6 +101,22 @@ class PPO:
             self.history_bytes -= self._bytes(self.history.popleft())
         self._trim()
         return len(self.buf) >= self.T
+
+    def late(self, i, back, r):
+        if back < 0:
+            return False
+        rows = [] if self.sealed else self.buf
+        saved = [] if self.sealed else self.rows
+        if back >= len(rows):
+            back -= len(rows)
+            if self.previous is None:
+                return False
+            rows, _, _, saved = self.previous
+        if back >= len(rows) or not 0 <= i < len(rows[0][5]):
+            return False
+        rows[-1 - back][5][i] += r
+        saved[-1 - back][0]["r"][i] += r
+        return True
 
     @staticmethod
     def _bytes(row):
@@ -161,6 +181,23 @@ class PPO:
         return {"sil_loss": float(loss.detach()), "sil_adv": float((adv.detach() * m).sum() / n)}
 
     def update(self, v_last):
+        if not self.lag:
+            stats = self._update(v_last)
+            self.sealed = True
+            return stats
+        self._states()
+        current = self.buf, self.h0, self.hp0, self.rows
+        stats = None
+        if self.previous is not None:
+            self.buf, self.h0, self.hp0, self.rows = self.previous
+            try:
+                stats = self._update(current[0][0][4])
+            finally:
+                self.buf, self.h0, self.hp0, self.rows = current
+        self.previous, self.sealed = current, True
+        return stats
+
+    def _update(self, v_last):
         tok, prev, act, lp, v, r, done, first, on, goal, event, floor, stay = [torch.stack(x) for x in zip(*self.buf)]
         target, valid = future(event, done)
         am = valid.float() * on[..., None]

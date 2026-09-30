@@ -289,6 +289,7 @@ def arguments():
     p.add_argument("--gamma", type=float, default=0.998)
     p.add_argument("--warm", action="store_true", help="keep the GPU clock up with a light background kernel stream (real time)")
     p.add_argument("--lr", type=float, default=1e-4)
+    p.add_argument("--rollout", type=int, default=128, help="PPO rollout length in ticks (with --verify, System 2's late confirmations can be credited up to one rollout back)")
     p.add_argument("--beta-off", type=float, default=1.0)
     p.add_argument("--delay", type=int, default=0, help="lock-step only: apply each pad this many ticks late (real-time latency proxy)")
     p.add_argument("--world", help="world model .pt (scripts/world.py): errands to remembered views of held-out episodes, chosen and scored by evaluation-only telemetry")
@@ -312,6 +313,7 @@ def arguments():
     p.add_argument("--hold", type=float, default=0.0, help="lock-step only: repeat the previous pad with this probability per env and tick (real-time late decisions proxy)")
     p.add_argument("--chain", help="task: System 2's condition chain json (or 'ask': System 2 writes it from the brief); its conditions pay staged rewards through System 1's judge heads and their text is the policy's goal")
     p.add_argument("--judge", help="chain: judge heads .pt to start from")
+    p.add_argument("--verify", action="store_true", help="chain: System 2 confirms visual payments at their original tick; PPO trains one rollout late")
     p.add_argument("--stores", default="", help="chain: comma-separated labelled stores (npz) to start the labeller with")
     p.add_argument("--refit", type=float, default=15.0, help="chain: minutes between judge refits on the labeller's store")
     p.add_argument("--no-s2", action="store_true", help="chain: thinker off (no labels, audits or new chains; frozen evaluation)")
@@ -333,6 +335,8 @@ if __name__ == "__main__":
         p.error("--learn needs --task")
     if args.chain and not args.task:
         p.error("--chain needs --task")
+    if args.verify and not args.chain:
+        p.error("--verify needs --chain")
     if args.babble and args.learn:
         p.error("--babble records data; it does not combine with --learn")
     from couch.agent.play import fly
@@ -379,7 +383,7 @@ if __name__ == "__main__":
         if args.learn:
             from couch.agent.ppo import PPO
 
-            ppo = PPO(net, lr=args.lr, beta_off=args.beta_off, gamma=args.gamma)
+            ppo = PPO(net, T=args.rollout, lr=args.lr, beta_off=args.beta_off, gamma=args.gamma, lag=int(args.verify))
         if args.task:
             from couch.agent.hud import Reader
             from couch.agent.reward import Task
@@ -412,7 +416,7 @@ if __name__ == "__main__":
 
             s2 = None if args.no_s2 else S2(log=str(run / "s2.jsonl"), timeout=90.0, workers=24)
             chain = Chain(env.n, s2, yaml.safe_load(Path(args.brief).read_text())["brief"].strip(), run, None if args.chain == "ask" else args.chain, args.judge,
-                          [x for x in args.stores.split(",") if x], share=[x for x in args.share.split(",") if x], objects=[x for x in args.objects.split(",") if x], rate=0 if args.no_s2 else args.rate, seed=args.seed, gamma=args.gamma, pw=args.pw, ph=args.ph)
+                          [x for x in args.stores.split(",") if x], share=[x for x in args.share.split(",") if x], objects=[x for x in args.objects.split(",") if x], rate=0 if args.no_s2 else args.rate, seed=args.seed, gamma=args.gamma, pw=args.pw, ph=args.ph, verify=args.verify)
         out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=watch, ppo=ppo, task=task, save=args.learn, delay=args.delay, hold=args.hold, babble=args.babble, world=world,
                   chain=chain, refit=0.0 if args.no_s2 else args.refit, revise=0.0 if args.no_s2 else args.revise, pipe=args.pipe)
         if chain is not None:

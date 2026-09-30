@@ -318,3 +318,170 @@ def test_detector_fit_and_pay(tmp_path):
     assert abs(r[0]) < 0.3 and r[1] > 0.8 and r[2] > 0.2 and abs(r[3]) < 1e-6, r
     back = Chain(n, chain=OBJ, run=tmp_path, device="cpu", base=0.0, lag=2, embedder=eye, flip=None, compact=False)
     assert back.names == ["the red door"] and back.chains[0]["obj"].tolist() == [0, -2, -1, -1] and back.lab.pending() == ["the thing"]
+
+
+class VerifyS2:
+    def __init__(self):
+        self.jobs = []
+
+    def ask(self, text, frames=(), key=None):
+        f = Future()
+        self.jobs.append((key, text, [x.copy() for x in frames], f))
+        return f
+
+
+def verifying(cool=50):
+    c = Chain(2, chain=CHAIN, device="cpu", base=0.0, lag=2, embedder=eye, verify=True, cool=cool)
+    j, s2 = Fake(2), VerifyS2()
+    c.set(j)
+    c.lab.s2 = s2
+    return c, j, s2
+
+
+def test_verify_payment_and_positive(tmp_path):
+    c, j, s2 = verifying()
+    c.lab.path, c.lab.compact = tmp_path, False
+    c.lab.hist["a"] = [0] * 8
+    j.logit[0, 0] = 9
+    out = tick(c)
+    assert out[0].tolist() == [0, 0] and out[3].tolist() == [0, 0] and out[4] == []
+    c.lab.step()
+    assert len(s2.jobs) == 1 and s2.jobs[0][0] == "verify"
+    assert '"a"' in s2.jobs[0][1] and "whole image carefully" in s2.jobs[0][1]
+    tick(c)
+    tick(c)
+    s2.jobs[0][3].set_result({"true": True})
+    c.lab.step()
+    out = tick(c)
+    assert out[0].tolist() == [0, 0] and out[1].tolist() == [True, False]
+    assert out[3].tolist() == [1, 0] and out[2][0].argmax() == 1 and out[4] == [(0, 3, 2.0)]
+    assert c.chains[0]["reached"].tolist() == [1, 0, 0, 0] and c.pending[0] is None
+    assert c.lab.store[-1]["lab"] == {"a": 1} and c.lab.store[-1]["why"] == "verify" and c.lab.store[-1]["src"] == "env0:1"
+    assert tick(c)[4] == []
+    c.lab.save()
+    assert Labeller(None, tmp_path, compact=False).store[-1]["lab"] == {"a": 1}
+
+
+@pytest.mark.parametrize("answer, labels", [({"true": False}, [{"a": 0}]), ({"true": None}, []), (None, [])])
+def test_verify_negative_and_unknown(answer, labels):
+    c, j, s2 = verifying()
+    j.logit[0, 0] = 9
+    tick(c)
+    c.lab.step()
+    s2.jobs[0][3].set_result(answer)
+    c.lab.step()
+    out = tick(c)
+    assert out[0].tolist() == [0, 0] and not out[1].any() and out[3].tolist() == [0, 0] and out[4] == []
+    assert c.pending[0] is None and [row["lab"] for row in c.lab.store] == labels
+    assert not c.chains[0]["reached"].any()
+
+
+def test_verify_cooldown_pending_and_threshold():
+    c, j, s2 = verifying(cool=3)
+    j.logit[:, 0] = -0.4
+    assert tick(c)[4] == [] and c.pending == [None, None]
+    j.thr[:] = np.inf
+    c.set(j)
+    tick(c)
+    assert all(p is not None for p in c.pending)
+    c.lab.step()
+    for _ in range(6):
+        tick(c)
+        c.lab.step()
+    assert len(s2.jobs) == 2 and len(c.lab.jobs) == 2
+    for _, _, _, f in s2.jobs:
+        f.set_result({"true": False})
+    c.lab.step()
+    tick(c)
+    c.lab.step()
+    assert len(s2.jobs) == 4
+    for _, _, _, f in s2.jobs[2:]:
+        f.set_result({"true": False})
+    c.lab.step()
+    for _ in range(2):
+        tick(c)
+        c.lab.step()
+    assert len(s2.jobs) == 4
+    tick(c)
+    c.lab.step()
+    assert len(s2.jobs) == 6
+
+
+def test_verify_clip_snapshot():
+    c, j, s2 = verifying()
+    j.logit[0, 1] = 9
+    frame = np.zeros((2, 240, 320, 3), np.uint8)
+    patches = torch.zeros(2, 300, 8)
+    for t in range(1, 4):
+        frame.fill(t)
+        patches.fill_(t)
+        c(patches, frame, {}, [False, False], [True, True])
+        assert (c.pending[0] is not None) == (t == 3)
+    s = c.lab.verifies[0]
+    assert s["conds"] == (("b", "clip"),)
+    frame.fill(99)
+    patches.fill_(99)
+    tick(c, patches=patches)
+    assert np.all(s["now"] == 3) and np.all(s["before"] == 1)
+    assert np.all(s["cur"] == 3) and np.all(s["prev"] == 1)
+    c.lab.step()
+    assert "EARLIER (left)" in s2.jobs[0][1] and s2.jobs[0][2][0].shape == (254, 640, 3)
+    s2.jobs[0][3].set_result({"true": True})
+    c.lab.step()
+    out = tick(c)
+    assert out[4] == [(0, 2, 4.0)] and out[3].tolist() == [2, 0]
+
+
+@pytest.mark.parametrize("finish_first", [True, False])
+def test_verify_life_end_drops_reply(finish_first):
+    c, j, s2 = verifying()
+    j.logit[0, 0] = 9
+    tick(c)
+    c.lab.step()
+    if finish_first:
+        s2.jobs[0][3].set_result({"true": True})
+        c.lab.step()
+    out = tick(c, d=(1, 0))
+    assert c.pending[0] is None and out[4] == [] and not out[1].any()
+    if not finish_first:
+        s2.jobs[0][3].set_result({"true": True})
+        c.lab.step()
+    assert tick(c)[4] == [] and c.stage.tolist() == [0, 0] and not c.chains[0]["reached"].any()
+
+
+def test_verify_counters_and_chain_change_drop_pending():
+    c, j, s2 = verifying()
+    j.logit[:, 0] = 9
+    tick(c)
+    old = c.pending.copy()
+    out = tick(c, picks=(2, 0), star=(0, 1))
+    assert out[0].tolist() == [8, 0] and out[1].all() and out[3].tolist() == [3, 4] and out[4] == []
+    assert c.pending == [None, None] and all(p[3].cancelled() for p in old)
+    c, j, s2 = verifying()
+    j.logit[0, 0] = 9
+    tick(c)
+    c.lab.step()
+    s2.jobs[0][3].set_result({"true": True})
+    c.lab.step()
+    c.cid[0] = c.add(dict(CHAIN, star="T"), frozenset())
+    assert tick(c)[4] == [] and c.stage[0] == 0 and c.pending[0] is None
+
+
+def test_verification_priority_and_budget():
+    s2 = VerifyS2()
+    lab = Labeller(None, rate=1, wait=0.0)
+    lab.s2 = s2
+    frame, cur = np.zeros((240, 320, 3), np.uint8), np.zeros((300, 8), np.float16)
+    lab.offer(0, 0, frame, cur, cur, "event", (("a", "frame"),))
+    lab.audit(0, 1, ("a", "frame"), frame, cur, cur)
+    f = lab.verify(0, 2, ("a", "frame"), frame, cur, cur)
+    lab.step()
+    assert [j[0] for j in s2.jobs] == ["verify"] and lab.busy() == 3
+    s2.jobs[0][3].set_result({"true": False})
+    lab.step()
+    assert f.result() == 0 and len(s2.jobs) == 1 and lab.store[-1]["lab"] == {"a": 0}
+    cancelled = lab.verify(0, 3, ("a", "frame"), frame, cur, cur)
+    cancelled.cancel()
+    lab.sent.clear()
+    lab.step()
+    assert [j[0] for j in s2.jobs] == ["verify", "audit"]

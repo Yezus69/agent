@@ -339,8 +339,9 @@ class Labeller:
         self.q, self.bq, self.objs = {w: deque(maxlen=2 * queue if w == "random" else queue) for w in WHY}, deque(maxlen=2 * queue), {}
         self.focus, self.rng, self.banks, self.seen = focus, np.random.default_rng([seed, 43]), {}, set()
         self.audits, self.looks, self.jobs, self.sent = deque(maxlen=64), deque(), [], deque()
+        self.verifies = deque()
         self.store, self.hist, self.conf, self.kinds = [], {}, {}, {}
-        self.calls = {"sheet": 0, "look": 0, "audit": 0, "box": 0, "failed": 0}
+        self.calls = {"sheet": 0, "look": 0, "audit": 0, "verify": 0, "box": 0, "failed": 0}
         self.lock, self.saving, self.last, self.flush, self.alive = threading.Lock(), threading.Lock(), time.time(), False, s2 is not None
         if self.path is not None and self.path.exists():
             self.load(self.path)
@@ -373,6 +374,12 @@ class Labeller:
         with self.lock:
             self.audits.append({"now": frame, "before": before, "cur": cur, "prev": prev, "why": "paid", "conds": (tuple(cond),), "src": f"env{i}:{tick}", "t": time.time(), "lab": {}, "wait": 0})
 
+    def verify(self, i, tick, cond, frame, cur, prev, before=None):
+        f = Future()
+        with self.lock:
+            self.verifies.append({"now": frame, "before": before, "cur": cur, "prev": prev, "why": "verify", "conds": (tuple(cond),), "src": f"env{i}:{tick}", "t": time.time(), "lab": {}, "wait": 0, "fut": f})
+        return f
+
     def precision(self, t):
         h = self.hist.get(t)
         return float(np.mean(h)) if h else None
@@ -385,7 +392,7 @@ class Labeller:
         return sum(s["lab"].get(t) == 1 for s in self.store)
 
     def busy(self):
-        return len(self.jobs) + len(self.looks) + len(self.audits) + sum(len(q) for q in self.q.values())
+        return len(self.jobs) + len(self.looks) + len(self.audits) + len(self.verifies) + sum(len(q) for q in self.q.values())
 
     def loop(self):
         while self.alive:
@@ -413,6 +420,10 @@ class Labeller:
 
     def next(self, now):
         with self.lock:
+            while self.verifies:
+                s = self.verifies.popleft()
+                if not s["fut"].cancelled():
+                    return self.look(s, *s["conds"][0], "verify")
             if self.audits:
                 s = self.audits.popleft()
                 return self.look(s, *s["conds"][0], "audit")
@@ -496,6 +507,13 @@ class Labeller:
             s["lab"][t], s["wait"] = v, s["wait"] - 1
             if not s["wait"]:
                 self.commit(s)
+        elif tag == "verify":
+            if v >= 0:
+                s["lab"] = {t: v}
+                self.commit(s)
+            f = s["fut"]
+            if f.set_running_or_notify_cancel():
+                f.set_result(v)
         elif v >= 0:
             self.hist.setdefault(t, deque(maxlen=20)).append(v)
             s["lab"] = {t: v}
@@ -595,7 +613,7 @@ class Labeller:
         return cur, prev, lab, [s["src"].split(":")[0] for s in st]
 
     def stats(self):
-        return {"labelled": len(self.store), "queued": {w: len(q) for w, q in self.q.items()} | {"looks": len(self.looks), "audits": len(self.audits), "boxes": len(self.bq)}, "inflight": len(self.jobs), "calls": dict(self.calls)}
+        return {"labelled": len(self.store), "queued": {w: len(q) for w, q in self.q.items()} | {"looks": len(self.looks), "audits": len(self.audits), "verifies": len(self.verifies), "boxes": len(self.bq)}, "inflight": len(self.jobs), "calls": dict(self.calls)}
 
     def close(self):
         self.alive = False
@@ -605,9 +623,10 @@ class Labeller:
 
 class Chain:
     def __init__(self, n, s2=None, brief="", run=None, chain=None, judge=None, stores=(), taken=(), share=(), device="cuda", rate=40, base=1 / 30, hold=3, lag=20, band=0.3, cool=50, top=32.0, seed=0, embedder=embed,
-                 objects=(), pw=2.0, ph=48.0, gamma=0.998, boxes=0.5, flip=mirror, compact=True):
+                 objects=(), pw=2.0, ph=48.0, gamma=0.998, boxes=0.5, flip=mirror, compact=True, verify=False):
         self.n, self.s2, self.brief, self.dev, self.run = n, s2, brief, torch.device(device), Path(run) if run else None
         self.base, self.need, self.lag, self.band, self.cool, self.top, self.embedder = base, hold, lag, band, cool, top, embedder
+        self.verify, self.pending = verify, [None] * n
         self.rng = np.random.default_rng([seed, 41])
         self.lab = Labeller(s2, self.run / "store" if self.run else None, brief, rate=rate, objects=self.run / "objects" if self.run else None, boxes=boxes, device=str(self.dev), compact=compact)
         self.share, self.flip, self.ver, self.built = tuple(share), flip, 0, 0
@@ -706,7 +725,7 @@ class Chain:
         if self.ring is None:
             self.ring = torch.zeros((L,) + tuple(patches.shape), dtype=torch.float16, device=patches.device)
         self.ring[self.t % L].copy_(patches)
-        self.frames[self.t % L] = frames
+        self.frames[self.t % L] = frames.copy() if self.verify else frames
         self.age = np.where(d, 0, self.age) + 1
         ok = torch.as_tensor(self.age > self.lag, device=patches.device)
         prev, before = torch.where(ok[:, None, None], self.ring[(self.t + 1) % L], patches.half()), self.frames[(self.t + 1) % L]
@@ -715,6 +734,7 @@ class Chain:
         with torch.no_grad():
             prob = torch.sigmoid(judge(patches, prev).float()).cpu().numpy() if judge is not None else None
         r, ev, goal = np.zeros(n, np.float32), np.zeros(n, bool), np.zeros((n, self.chains[0]["goal"].shape[1]), np.float32)
+        confirmed = []
         spots = self.spots
         size = np.zeros((n, len(spots)), np.float32)
         with torch.no_grad():
@@ -726,6 +746,18 @@ class Chain:
             if d[i]:
                 c["lives"] += 1
                 self.stage[i], self.hold[i] = 0, 0
+            pending = self.pending[i]
+            if pending is not None:
+                ci, k, tick, f = pending
+                if d[i] or ci != self.cid[i] or k < self.stage[i]:
+                    f.cancel()
+                    self.pending[i] = None
+                elif f.done():
+                    self.pending[i] = None
+                    if not f.cancelled() and f.result() == 1:
+                        confirmed.append((i, self.t - tick, 0.0 if k == len(c["conditions"]) - 1 else min(2.0 * 2 ** k, self.top)))
+                        self.stage[i], ev[i] = k + 1, True
+                        c["reached"][k] += 1
             conds = c["conditions"]
             K = len(conds)
             if alive[i]:
@@ -739,6 +771,11 @@ class Chain:
                     else:
                         j = col.get(q["text"], -1)
                         p = float(prob[i, j]) if j >= 0 and (q["kind"] == "frame" or self.age[i] > self.lag) else 0.0
+                        if self.verify:
+                            if not d[i] and j >= 0 and (q["kind"] == "frame" or self.age[i] > self.lag) and p >= (thr[j] if np.isfinite(thr[j]) else self.band) and self.pending[i] is None and self.wait[i] <= 0 and self.lab.s2 is not None:
+                                f = self.offer(i, patches, prev, frames, before, "verify", c, k)
+                                self.pending[i], self.wait[i] = (int(self.cid[i]), k, self.t, f), self.cool
+                            continue
                         self.hold[i, k] = self.hold[i, k] + 1 if j >= 0 and p >= thr[j] and not self.lab.suspended(q["text"]) else 0
                         hit = self.hold[i, k] >= self.need
                         if k == self.stage[i] and j >= 0 and self.band <= p < thr[j] and self.wait[i] <= 0:
@@ -753,6 +790,9 @@ class Chain:
                         c["reached"][k] += 1
                         if conds[k]["kind"] != "counter":
                             self.offer(i, patches, prev, frames, before, "paid", c, k)
+                    if self.pending[i] is not None and self.pending[i][1] < self.stage[i]:
+                        self.pending[i][3].cancel()
+                        self.pending[i] = None
                 if picks[i] > 0 or star[i]:
                     self.offer(i, patches, prev, frames, before, "event", c)
                 elif self.rng.random() < self.base:
@@ -772,7 +812,8 @@ class Chain:
                 if 0 <= self.smax[i] < stars[i]:
                     self.taken[i] = self.taken[i] | {c["star"]}
                 self.smax[i] = max(self.smax[i], int(stars[i]))
-        return r, ev, goal, self.stage.copy()
+        out = r, ev, goal, self.stage.copy()
+        return (*out, confirmed) if self.verify else out
 
     def offer(self, i, patches, prev, frames, before, why, c, k=None):
         conds = tuple((q["text"], q["kind"]) for q in c["conditions"] if q["kind"] != "counter")
@@ -782,6 +823,8 @@ class Chain:
         args = (i, self.t, np.array(frames[i]), patches[i].half().cpu().numpy(), prev[i].half().cpu().numpy())
         if k is None:
             self.lab.offer(*args, why, conds, b)
+        elif why == "verify":
+            return self.lab.verify(*args[:2], (c["conditions"][k]["text"], c["conditions"][k]["kind"]), args[2], args[3].copy(), args[4].copy(), b)
         else:
             self.lab.audit(*args[:2], (c["conditions"][k]["text"], c["conditions"][k]["kind"]), *args[2:], b)
 
