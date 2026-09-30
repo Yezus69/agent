@@ -34,8 +34,10 @@ def fit(X, boxes, steps=3000, batch=64, lr=1e-3, device="cuda", seed=0):
     O = torch.as_tensor(np.stack([t[1] for t in T]), device=device)
     K = torch.as_tensor([t[2] for t in T], device=device)
     P = torch.as_tensor([t[3] for t in T], device=device)
-    flat = X.float().reshape(-1, X.shape[-1])
-    mu, sd = flat.mean(0), flat.std(0) + 1e-6
+    m = X.shape[0] * X.shape[1]
+    moment = lambda f: sum(f(X[a:a + 256].float().reshape(-1, X.shape[-1])).sum(0) for a in range(0, len(X), 256))
+    mu = moment(lambda x: x) / m
+    sd = (moment(lambda x: (x - mu) ** 2) / (m - 1)).sqrt() + 1e-6
     head = Head(X.shape[-1]).to(device)
     opt = torch.optim.AdamW(head.parameters(), lr, weight_decay=1e-2)
     for s in range(steps):
@@ -57,7 +59,7 @@ def fit(X, boxes, steps=3000, batch=64, lr=1e-3, device="cuda", seed=0):
 
 class Spot:
     def __init__(self, path, device="cuda"):
-        v = torch.load(path, map_location="cpu", weights_only=False)
+        v = path if isinstance(path, dict) else torch.load(path, map_location="cpu", weights_only=False)
         self.head = Head(v["d"]).to(device).eval()
         self.head.load_state_dict(v["head"])
         self.mu, self.sd, self.thr, self.text = v["mu"].to(device), v["sd"].to(device), float(v.get("thr", 0.5)), v.get("text", "")

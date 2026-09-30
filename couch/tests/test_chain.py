@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 import torch
 
-from couch.agent.chain import STAR, Chain, Judge, Labeller, embed, fit_judge, parse_look, parse_sheet, repair
+from couch.agent.chain import STAR, Chain, Judge, Labeller, ask_author, attach, embed, fit_judge, obj, parse_box, parse_look, parse_sheet, repair
 
 CHAIN = {"star": "S", "where": "course", "why": "", "conditions": [
     {"text": "a", "kind": "frame", "counter": None, "gain": None},
@@ -22,16 +22,20 @@ class Fake:
         return self.logit.clone()
 
 
+def eye(t):
+    return np.eye(len(t), 64, dtype=np.float32)
+
+
 def rig(n=2, lag=2):
-    c = Chain(n, chain=CHAIN, device="cpu", base=0.0, lag=lag, embedder=lambda t: np.eye(len(t), 64, dtype=np.float32))
+    c = Chain(n, chain=CHAIN, device="cpu", base=0.0, lag=lag, embedder=eye)
     j = Fake(n)
     c.set(j)
     return c, j
 
 
-def tick(c, d=(0, 0), picks=(0, 0), star=(0, 0), stars=(-1, -1)):
+def tick(c, d=(0, 0), picks=(0, 0), star=(0, 0), stars=(-1, -1), patches=None):
     n = c.n
-    return c(torch.zeros(n, 300, 8), np.zeros((n, 240, 320, 3), np.uint8), {"picks": np.array(picks), "star": np.array(star, bool), "stars": np.array(stars)}, np.array(d, bool), np.ones(n, bool))
+    return c(torch.zeros(n, 300, 8) if patches is None else patches, np.zeros((n, 240, 320, 3), np.uint8), {"picks": np.array(picks), "star": np.array(star, bool), "stars": np.array(stars)}, np.array(d, bool), np.ones(n, bool))
 
 
 def test_staged_payment():
@@ -112,13 +116,14 @@ def test_parse():
 
 
 class FakeS2:
-    def __init__(self, sheet, look):
-        self.sheet, self.look, self.asked = sheet, look, []
+    def __init__(self, sheet, look, box=(), attach=None):
+        self.sheet, self.look, self.box, self.attach, self.asked, self.texts = sheet, look, list(box), attach, [], []
 
     def ask(self, text, frames=(), key=None, **kw):
         self.asked.append(key)
+        self.texts.append(text)
         f = Future()
-        f.set_result(self.sheet if key == "sheet" else self.look)
+        f.set_result(self.sheet if key == "sheet" else self.box.pop(0) if key == "box" else self.attach if key == "attach" else self.look)
         return f
 
 
@@ -195,3 +200,117 @@ def test_object_potential():
     b.h[:] = 48.0
     r.append(tick(c)[0].copy())
     np.testing.assert_allclose(np.array(r)[:, 0], [0, 0.5, 0.5, 1.0, -1.75, 0, 0], atol=1e-6)
+
+
+OBJ = dict(CHAIN, conditions=[dict(CHAIN["conditions"][0], object="the red door"), dict(CHAIN["conditions"][1], object="the thing")] + CHAIN["conditions"][2:])
+
+
+def test_object_names():
+    names = ["the wooden post the Chain Chomp is chained to"]
+    assert obj({"object": "The wooden post the chain chomp is chained to"}, names) == names[0]
+    assert obj({"object": " the  big\nred door of the castle with a star "}, names) == "the big red door of the castle with"
+    assert obj({"object": "null"}) is None and obj({}) is None and obj(None) is None
+    assert repair({"conditions": [{"text": "x", "kind": "frame", "object": "a Door"}]}, names)["conditions"][0]["object"] == "a Door"
+    s2 = FakeS2(None, None, attach={"objects": ["THE WOODEN POST THE CHAIN CHOMP IS CHAINED TO", "the painting", None, "null"]})
+    c = attach(s2, {"conditions": [{"text": t} for t in "abcd"]}, names)
+    assert [q["object"] for q in c["conditions"]] == [names[0], "the painting", None, None]
+    ask_author(s2, "B", [])
+    assert "detectors for these objects: []" in s2.texts[-1] and "otherwise a new name of at most 8 words" in s2.texts[-1]
+    assert parse_box({"box": [100, 60, 300, 260], "n": 1}) == (50, 30, 150, 130) and parse_box({"box": None}) is None
+    assert parse_box({"box": [600, 400, 700, 500]}) == (300, 200, 320, 240)
+    assert all(parse_box(a) is False for a in (None, "x", {}, {"box": [1, 2, 3]}, {"box": ["a", 1, 2, 3]}, {"box": [10, 10, 5, 20]}))
+
+
+def test_unknown_object_registers_and_blocks(tmp_path):
+    c = Chain(2, chain=OBJ, run=tmp_path, device="cpu", base=0.0, lag=2, embedder=eye)
+    j = Fake(2)
+    c.set(j)
+    assert c.chains[0]["obj"].tolist() == [-2, -2, -1, -1] and c.known() == ["the red door", "the thing"]
+    assert {k: o["texts"] for k, o in c.lab.objs.items()} == {"the red door": {"a"}, "the thing": {"b"}} and c.lab.pending() == ["the red door", "the thing"]
+    b = Box(2)
+    c.spots, c.names, c.ver = [b], [b.text], c.ver + 1
+    tick(c)
+    assert c.chains[0]["obj"].tolist() == [-2, 0, -1, -1]
+    for h in (12.0, 48.0, 96.0):
+        b.h[:] = h
+        assert tick(c)[0][0] == 0
+    j.logit[0, 0] = 9.0
+    assert [tick(c)[0][0] for _ in range(3)] == [0, 0, 2]
+    b.h[:] = 24.0
+    assert tick(c)[0][0] == pytest.approx(0.998 - 2)
+    b.h[:] = 48.0
+    assert tick(c)[0][0] == pytest.approx(2 * 0.998 - 1)
+
+
+def test_labeller_boxes(tmp_path):
+    boxes = [{"box": [100, 60, 300, 260], "n": 1}, {"box": None, "n": 0}, {"box": [200, 100, 400, 300], "n": 1}, {"box": [1, 2, 3]}]
+    s2 = FakeS2([{"sample": k, "answers": [False]} for k in range(1, 5)], {"true": False}, boxes)
+    lab = Labeller(None, tmp_path / "store", "G", wait=0.0, rate=4, objects=tmp_path / "objects")
+    lab.s2, lab.focus = s2, 1.0
+    frame = np.zeros((240, 320, 3), np.uint8)
+
+    def cur(k):
+        x = np.zeros((300, 8), np.float16)
+        x[:, k] = 1
+        return x
+
+    offer = lambda k, t: lab.offer(k, t, frame, cur(k), cur(k), "random", (("a", "frame"),))
+    offer(0, 0)
+    assert not lab.bq
+    lab.want("red door", ["a"])
+    for k in range(4):
+        offer(k, k)
+    lab.step()
+    lab.step()
+    o = lab.objs["red door"]
+    assert s2.asked == ["box", "box", "sheet", "sheet"] and len(lab.store) == 5 and '"red door" that is nearest to the avatar' in s2.texts[0]
+    assert [(r["src"], r["box"]) for r in o["rows"]] == [("env0:0", (50, 30, 150, 130)), ("env1:1", None)] and lab.nbox("red door") == 1
+    lab.sent.clear()
+    offer(0, 9)
+    lab.step()
+    lab.step()
+    assert s2.asked[4:] == ["box", "box", "sheet"] and lab.calls["box"] == 4
+    assert [(r["src"], r["box"]) for r in o["rows"]][2:] == [("env0:9", (100, 50, 200, 150))] and lab.nbox("red door") == 2
+    lab.save()
+    back = Labeller(None, tmp_path / "store", objects=tmp_path / "objects")
+    rows = back.objs["red door"]["rows"]
+    assert [(r["src"], r["box"]) for r in rows] == [(r["src"], r["box"]) for r in o["rows"]] and back.nbox("red door") == 2 and back.pending() == ["red door"]
+    assert np.array_equal(rows[2]["cur"], cur(0)) and rows[2]["jpg"] == o["rows"][2]["jpg"]
+    offer(1, 10)
+    o["fit"] = True
+    offer(2, 11)
+    assert not lab.bq and not lab.pending()
+
+
+def scene(rng, h=None, r=8, col=10):
+    x = rng.normal(size=(15, 20, 8)).astype(np.float32)
+    if h:
+        x[r, col, 0] += 6
+        x[r, col, 1] += h / 16
+    return x.reshape(300, 8).astype(np.float16)
+
+
+def test_detector_fit_and_pay(tmp_path):
+    torch.manual_seed(0)
+    rng, n = np.random.default_rng(0), 16
+    c = Chain(n, chain=OBJ, run=tmp_path, device="cpu", base=0.0, lag=2, embedder=eye, flip=None)
+    c.set(Fake(n))
+    o = c.lab.objs["the red door"]
+    for k in range(200):
+        h, r, col = (rng.uniform(16, 64), int(rng.integers(4, 15)), int(rng.integers(1, 19))) if k % 3 == 0 else (None, 0, 0)
+        o["rows"].append({"cur": scene(rng, h, r, col), "box": (col * 16.0, r * 16 + 8 - h, col * 16 + 16.0, r * 16 + 8.0) if h else None, "src": f"env{k % 8}:{k * 600}", "jpg": b"", "saved": False})
+    called = []
+    c.detectors = lambda: called.append(1)
+    assert c.refit() is None and called == [1]
+    del c.detectors
+    c.detectors(need=80, steps=10)
+    assert not o["fit"] and o["report"]["f1"] is None and c.names == []
+    c.detectors(steps=120, batch=16, lr=3e-3)
+    assert o["fit"] and o["report"]["f1"] >= 0.8 and c.names == ["the red door"] and (tmp_path / "objects" / o["slug"] / "head.pt").exists()
+    step = lambda h: c(torch.from_numpy(np.stack([scene(rng, h) for _ in range(n)])), np.zeros((n, 240, 320, 3), np.uint8), {}, np.zeros(n, bool), np.ones(n, bool))[0].mean()
+    step(None)
+    assert c.chains[0]["obj"].tolist() == [0, -2, -1, -1] and c.lab.pending() == ["the thing"]
+    r = [step(h) for h in (None, 16, 64, None)]
+    assert abs(r[0]) < 0.3 and r[1] > 0.8 and r[2] > 0.2 and r[3] < -1.2, r
+    back = Chain(n, chain=OBJ, run=tmp_path, device="cpu", base=0.0, lag=2, embedder=eye, flip=None)
+    assert back.names == ["the red door"] and back.chains[0]["obj"].tolist() == [0, -2, -1, -1] and back.lab.pending() == ["the thing"]

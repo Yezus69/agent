@@ -5,6 +5,7 @@ from transformers import AutoModel
 
 MEAN = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
 STD = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
+NAME = "facebook/dinov3-vitb16-pretrain-lvd1689m"
 
 
 def prep(rgb, device=None, long_side=320):
@@ -21,7 +22,7 @@ def prep(rgb, device=None, long_side=320):
 
 
 class Encoder:
-    def __init__(self, device, hw=(240, 320), name="facebook/dinov3-vitb16-pretrain-lvd1689m", batch_size=1):
+    def __init__(self, device, hw=(240, 320), name=NAME, batch_size=1):
         self.device = torch.device(device)
         self.hw = tuple(hw)
         self.R, self.C = hw[0] // 16, hw[1] // 16
