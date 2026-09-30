@@ -30,14 +30,17 @@ AUTHOR = ("{brief}\n\nYou are System 2 of this agent. System 1 plays in real tim
           "ordinary play already meets in many lives. No buttons, no stick directions, no routes or sequences of inputs: only what the screen shows. "
           "Kinds: \"frame\" = true of one frame (where the avatar is, what it stands on or next to, what the screen shows); \"clip\" = a change of one object between "
           "the frame 2 s earlier and now (pushed lower, broken, opened, picked up); \"counter\" = a counter rises by gain at once (one pickup). The last condition is "
-          "always the star counter rising by 1. Stars already taken: {taken}.{notes} Choose the star to take next: the one whose chain this agent can complete "
+          "always the star counter rising by 1. Name every object unambiguously (whose it is or where it is), so no condition can be true of a similar object elsewhere. Stars already taken: {taken}.{notes} Choose the star to take next: the one whose chain this agent can complete "
           "soonest. Reply only JSON: {{\"star\": \"<name>\", \"where\": \"<course or castle>\", \"conditions\": [{{\"text\": \"<at most 15 words>\", \"kind\": "
           "\"frame\" or \"clip\" or \"counter\", \"counter\": \"coins\" or \"stars\" or null, \"gain\": <int or null>}}], \"why\": \"<at most 25 words>\"}}")
-SHEET = ("{game}\n\nYou label frames of this agent's own play. The image shows {n} numbered samples of the game screen, one per row, the number at the top left of each row.{pair} For EVERY sample decide whether "
-         "each statement below is true: true, false, or null when the image does not let you tell. True only when the image clearly shows it.\n{statements}\n"
+RULE = ("Every object in a statement means that object of the objective above, not a similar object elsewhere (another post, platform, door or enemy). A statement "
+        "about a change is true only if that object itself changed between EARLIER and NOW; a different view of it because the camera or the avatar moved, or a different "
+        "moving object, makes it false.")
+SHEET = ("{game}\n\n{context}You label frames of this agent's own play. The image shows {n} numbered samples of the game screen, one per row, the number at the top left of each row.{pair} For EVERY sample decide whether "
+         "each statement below is true: true, false, or null when the image does not let you tell. True only when the image clearly shows it. " + RULE + "\n{statements}\n"
          "Reply only JSON: a list of {n} objects {{\"sample\": <1-{n}>, \"answers\": [<{m} values, each true, false or null, in statement order>]}}.")
 PAIR = " Each row shows the frame 2 s EARLIER on the left and the frame NOW on the right; a statement is about NOW unless it describes a change."
-LOOK = ("{game}\n\nYou label frames of this agent's own play. {what} Is this statement true {about}? \"{text}\" Look at the whole image carefully; true only if it clearly holds. Reply only JSON: "
+LOOK = ("{game}\n\n{context}You label frames of this agent's own play. {what} Is this statement true {about}? \"{text}\" " + RULE + " Look at the whole image carefully; true only if it clearly holds. Reply only JSON: "
         "{{\"true\": true or false or null (null = the image does not let you tell), \"why\": \"<at most 12 words>\"}}")
 OBJECTS = (" System 1 has detectors for these objects: {names}. Give every condition an \"object\": the one thing visible on the screen that the avatar must "
            "get close to or reach for that condition to hold: its name copied exactly from that list when it is there, otherwise a new name of at most 8 words "
@@ -334,6 +337,7 @@ def patches(jpgs, device, fallback=None, chunk=256):
 class Labeller:
     def __init__(self, s2=None, path=None, game="", cap=3000, rate=40, per=4, wait=60.0, every=180.0, queue=128, inflight=24, focus=0.7, seed=0, objects=None, boxes=0.5, ocap=3000, device=None, compact=True):
         self.s2, self.game, self.cap, self.rate, self.per, self.wait, self.every, self.inflight = s2, game, cap, rate, per, wait, every, inflight
+        self.context = ""
         self.device, self.compact = device or ("cuda" if torch.cuda.is_available() else "cpu"), compact
         self.path, self.objects, self.boxes, self.ocap = Path(path) if path else None, Path(objects) if objects else None, boxes, ocap
         self.q, self.bq, self.objs = {w: deque(maxlen=2 * queue if w == "random" else queue) for w in WHY}, deque(maxlen=2 * queue), {}
@@ -451,14 +455,14 @@ class Labeller:
         pair = any(k == "clip" for _, k in conds)
         lines = "\n".join(f"{k + 1}. {t}" + (" (a change from EARLIER to NOW)" if kd == "clip" else "") for k, (t, kd) in enumerate(conds))
         self.calls["sheet"] += 1
-        return self.s2.ask(SHEET.format(game=self.game, n=len(batch), pair=PAIR if pair else "", statements=lines, m=len(conds)), [board([(s["now"], s["before"]) for s in batch], pair)], key="sheet"), "sheet", batch
+        return self.s2.ask(SHEET.format(game=self.game, context=self.context, n=len(batch), pair=PAIR if pair else "", statements=lines, m=len(conds)), [board([(s["now"], s["before"]) for s in batch], pair)], key="sheet"), "sheet", batch
 
     def look(self, s, text, kind, tag):
         pair = kind == "clip"
         what = "The image shows the frame 2 s EARLIER (left) and the frame NOW (right) of the game screen." if pair else "The image shows one frame of the game screen."
         self.calls[tag] += 1
         img = board([(s["now"], s["before"])], True) if pair else s["now"]
-        return self.s2.ask(LOOK.format(game=self.game, what=what, about="of the change from EARLIER to NOW" if pair else "of this frame", text=text), [img], key=tag), tag, (s, text)
+        return self.s2.ask(LOOK.format(game=self.game, context=self.context, what=what, about="of the change from EARLIER to NOW" if pair else "of this frame", text=text), [img], key=tag), tag, (s, text)
 
     def box(self, name):
         o, bank = self.objs[name], self.banks.get(("box", name))
@@ -669,6 +673,7 @@ class Chain:
             if o and o not in self.names:
                 self.lab.want(o, [q["text"] for q in c["conditions"] if q.get("object") == o and q["kind"] != "counter"])
         self.chains.append(c)
+        self.lab.context = f"The agent's objective is {json.dumps(c['star'])} in {c['where']}; its steps: " + "; ".join(q["text"] for q in c["conditions"]) + ". "
         if self.run is not None:
             self.run.mkdir(parents=True, exist_ok=True)
             with open(self.run / "chains.jsonl", "a") as fh:
