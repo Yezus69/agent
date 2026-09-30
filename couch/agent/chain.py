@@ -634,7 +634,7 @@ class Chain:
         self.n, self.s2, self.brief, self.dev, self.run = n, s2, brief, torch.device(device), Path(run) if run else None
         self.base, self.need, self.lag, self.band, self.cool, self.top, self.embedder = base, hold, lag, band, cool, top, embedder
         self.verify, self.pending, self.pot, self.recent, self.seen, self.probe = verify, [None] * n, pot, recent, np.full((n, 64), -10 ** 9), probe
-        self.life, self.anchor, self.cand = np.zeros(n, int), [{} for _ in range(n)], [None] * n
+        self.life, self.anchor, self.cand, self.probes = np.zeros(n, int), [{} for _ in range(n)], [None] * n, [[] for _ in range(n)]
         self.dwell = dwell
         self.rng = np.random.default_rng([seed, 41])
         if warm:
@@ -762,22 +762,9 @@ class Chain:
             if d[i]:
                 c["lives"] += 1
                 self.stage[i], self.hold[i], self.life[i], self.anchor[i] = 0, 0, self.life[i] + 1, {}
-            pending = self.pending[i]
-            if pending is not None:
-                ci, k, tick, f, life = pending
-                same = life == self.life[i]
-                if ci != self.cid[i] or (same and k < self.stage[i]):
-                    f.cancel()
-                    self.pending[i] = None
-                elif f.done():
-                    self.pending[i] = None
-                    if not f.cancelled() and f.result() == 1:
-                        confirmed.append((i, self.t - tick, 0.0 if k == len(c["conditions"]) - 1 else min(2.0 * 2 ** k, self.top)))
-                        c["reached"][k] += 1
-                        if same and self.cand[i] is not None and self.cand[i][0] >= 0:
-                            self.anchor[i][self.cand[i][0]] = self.cand[i][1:]
-                        if same:
-                            self.stage[i], ev[i] = k + 1, True
+            if self.pending[i] is not None and not self.settle(i, c, self.pending[i], ev, confirmed):
+                self.pending[i] = None
+            self.probes[i] = [x for x in self.probes[i] if self.settle(i, c, x, ev, confirmed)]
             conds = c["conditions"]
             K = len(conds)
             if alive[i]:
@@ -796,7 +783,7 @@ class Chain:
                             o = c["obj"][k]
                             if not d[i] and j >= 0 and (q["kind"] == "frame" or self.age[i] > self.lag) and p >= (thr[j] if np.isfinite(thr[j]) else self.band) and self.pending[i] is None and self.wait[i] <= 0 and self.lab.s2 is not None and k in nxt and self.t - self.seen[i, o] <= self.recent:
                                 f = self.offer(i, patches, prev, frames, before, "verify", c, k)
-                                self.pending[i], self.wait[i] = (int(self.cid[i]), k, self.t, f, self.life[i]), self.cool
+                                self.pending[i], self.wait[i] = (int(self.cid[i]), k, self.t, f, self.life[i], self.cand[i]), self.cool
                             continue
                         self.hold[i, k] = self.hold[i, k] + 1 if j >= 0 and p >= thr[j] and not self.lab.suspended(q["text"]) else 0
                         hit = self.hold[i, k] >= self.need
@@ -805,15 +792,16 @@ class Chain:
                             self.wait[i] = self.cool
                     if hit:
                         fired.append(k)
-                if self.verify and self.probe and self.pending[i] is None and self.wait[i] <= 0 and not d[i] and self.phi[i] >= 0.5 and self.lab.s2 is not None:
+                if self.verify and self.probe and len(self.probes[i]) < 3 and self.wait[i] <= 0 and not d[i] and self.phi[i] >= 0.5 and self.lab.s2 is not None:
                     ks = [k for k in nxt if self.t - self.seen[i, c["obj"][k]] <= self.recent
-                          and (conds[k]["kind"] == "frame" or self.age[i] > self.lag)]
+                          and (conds[k]["kind"] == "frame" or self.age[i] > self.lag) and k not in [x[1] for x in self.probes[i] + [self.pending[i] or (0, -1)]]]
                     if ks:
                         ps = [float(prob[i, col[conds[k]["text"]]]) if prob is not None and conds[k]["text"] in col else 0.0 for k in ks]
                         low = [k for k in ks if c["reached"][k] == min(c["reached"][x] for x in ks)]
                         k = ks[int(np.argmax(ps))] if max(ps) >= self.band else low[self.rng.integers(len(low))]
                         f = self.offer(i, patches, prev, frames, before, "verify", c, k)
-                        self.pending[i], self.wait[i] = (int(self.cid[i]), k, self.t, f, self.life[i]), self.probe
+                        self.wait[i] = self.probe
+                        self.probes[i].append((int(self.cid[i]), k, self.t, f, self.life[i], self.cand[i]))
                 if fired:
                     r[i] = sum(0.0 if k == K - 1 else min(2.0 * 2 ** k, self.top) for k in fired)
                     self.stage[i], ev[i] = max(fired) + 1, True
@@ -824,6 +812,10 @@ class Chain:
                     if self.pending[i] is not None and self.pending[i][4] == self.life[i] and self.pending[i][1] < self.stage[i]:
                         self.pending[i][3].cancel()
                         self.pending[i] = None
+                    for x in self.probes[i]:
+                        if x[4] == self.life[i] and x[1] < self.stage[i]:
+                            x[3].cancel()
+                    self.probes[i] = [x for x in self.probes[i] if not x[3].cancelled()]
                 if picks[i] > 0 or star[i]:
                     self.offer(i, patches, prev, frames, before, "event", c)
                 elif self.rng.random() < self.base:
@@ -855,6 +847,23 @@ class Chain:
                 self.smax[i] = max(self.smax[i], int(stars[i]))
         out = r, ev, goal, self.stage.copy()
         return (*out, confirmed) if self.verify else out
+
+    def settle(self, i, c, x, ev, confirmed):
+        ci, k, tick, f, life, cand = x
+        same = life == self.life[i]
+        if ci != self.cid[i] or (same and k < self.stage[i]):
+            f.cancel()
+            return False
+        if not f.done():
+            return True
+        if not f.cancelled() and f.result() == 1:
+            confirmed.append((i, self.t - tick, 0.0 if k == len(c["conditions"]) - 1 else min(2.0 * 2 ** k, self.top)))
+            c["reached"][k] += 1
+            if same:
+                if cand is not None and cand[0] >= 0:
+                    self.anchor[i][cand[0]] = cand[1:]
+                self.stage[i], ev[i] = max(self.stage[i], k + 1), True
+        return False
 
     def nxt(self, c, stage):
         g = [k for k in range(stage, len(c["conditions"])) if c["conditions"][k]["kind"] != "counter" and c["obj"][k] >= 0]

@@ -617,3 +617,15 @@ def test_clip_verify_compares_with_anchor_and_same_object_steps_skip():
     s = c.lab.verifies[-1]
     assert s["conds"] == (("b", "clip"),) and np.all(s["before"] == 7) and np.all(s["prev"] == 7)
     assert c.nxt(c.chains[0], 0) == [0, 1]
+
+
+def test_probes_overlap_up_to_three_distinct_steps():
+    c, j, s2 = verifying(cool=1)
+    c.probe, c.phi[:] = 1, 1.0
+    j.logit[:] = -9
+    for _ in range(6):
+        c.phi[:] = 1.0
+        tick(c)
+        c.lab.step()
+    ks = [x[1] for x in c.probes[0]]
+    assert len(ks) == len(set(ks)) == 2 and c.pending[0] is None
