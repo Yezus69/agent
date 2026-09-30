@@ -43,7 +43,8 @@ SHEET = ("{game}\n\n{context}You label frames of this agent's own play. The imag
 IDENT = " The object in this statement is {obj}: first find {obj} itself in NOW; if only a similar object is there, the statement is false."
 PAIR = " Each row shows the frame 2 s EARLIER on the left and the frame NOW on the right; a statement is about NOW unless it describes a change."
 LOOK = ("{game}\n\n{context}You label frames of this agent's own play. {what} Is this statement true {about}? \"{text}\" " + RULE + "{ident} Look at the whole image carefully; true only if it clearly holds. Reply only JSON: "
-        "{{\"true\": true or false or null (null = the image does not let you tell), \"why\": \"<at most 12 words>\"}}")
+        "{{\"why\": \"<at most 15 words: what the image shows about the statement>\", \"true\": true only if that description states the statement exactly, "
+        "false otherwise, or null (the image does not let you tell)}}")
 OBJECTS = (" System 1 has detectors for these objects: {names}. Give every condition an \"object\": the one thing visible on the screen that the avatar must "
            "get close to or reach for that condition to hold: its name copied exactly from that list when it is there, otherwise a new name of at most 8 words "
            "for that thing (System 1 learns to detect it from your boxes of its own frames), or null when no single object matters.")
