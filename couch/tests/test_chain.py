@@ -199,7 +199,7 @@ def test_object_potential():
     r.append(tick(c, d=(1, 0))[0].copy())
     b.h[:] = 48.0
     r.append(tick(c)[0].copy())
-    np.testing.assert_allclose(np.array(r)[:, 0], [0, 0.5, 0.5, 1.0, -1.75, 0, 0], atol=1e-6)
+    np.testing.assert_allclose(np.array(r)[:, 0], [0, 0.5, 0.5, 1.0, 0, 0, 2.0], atol=1e-6)
 
 
 OBJ = dict(CHAIN, conditions=[dict(CHAIN["conditions"][0], object="the red door"), dict(CHAIN["conditions"][1], object="the thing")] + CHAIN["conditions"][2:])
@@ -231,15 +231,16 @@ def test_unknown_object_registers_and_blocks(tmp_path):
     c.spots, c.names, c.ver = [b], [b.text], c.ver + 1
     tick(c)
     assert c.chains[0]["obj"].tolist() == [-2, 0, -1, -1]
-    for h in (12.0, 48.0, 96.0):
+    for h, want in ((12.0, 0.5), (48.0, 1.5), (96.0, 0.0)):
         b.h[:] = h
-        assert tick(c)[0][0] == 0
+        assert tick(c)[0][0] == pytest.approx(want)
     j.logit[0, 0] = 9.0
     assert [tick(c)[0][0] for _ in range(3)] == [0, 0, 2]
     b.h[:] = 24.0
-    assert tick(c)[0][0] == pytest.approx(0.998 - 2)
+    assert tick(c)[0][0] == 0
+    tick(c, d=(1, 0))
     b.h[:] = 48.0
-    assert tick(c)[0][0] == pytest.approx(2 * 0.998 - 1)
+    assert tick(c)[0][0] == pytest.approx(2.0)
 
 
 def test_labeller_boxes(tmp_path):
@@ -311,6 +312,6 @@ def test_detector_fit_and_pay(tmp_path):
     step(None)
     assert c.chains[0]["obj"].tolist() == [0, -2, -1, -1] and c.lab.pending() == ["the thing"]
     r = [step(h) for h in (None, 16, 64, None)]
-    assert abs(r[0]) < 0.3 and r[1] > 0.8 and r[2] > 0.2 and r[3] < -1.2, r
+    assert abs(r[0]) < 0.3 and r[1] > 0.8 and r[2] > 0.2 and abs(r[3]) < 1e-6, r
     back = Chain(n, chain=OBJ, run=tmp_path, device="cpu", base=0.0, lag=2, embedder=eye, flip=None)
     assert back.names == ["the red door"] and back.chains[0]["obj"].tolist() == [0, -2, -1, -1] and back.lab.pending() == ["the thing"]

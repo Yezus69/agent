@@ -318,7 +318,7 @@ def mirror(frames, device, batch=32):
 
 
 class Labeller:
-    def __init__(self, s2=None, path=None, game="", cap=6000, rate=40, per=4, wait=60.0, every=180.0, queue=128, inflight=12, focus=0.7, seed=0, objects=None, boxes=0.5, ocap=3000):
+    def __init__(self, s2=None, path=None, game="", cap=6000, rate=40, per=4, wait=60.0, every=180.0, queue=128, inflight=24, focus=0.7, seed=0, objects=None, boxes=0.5, ocap=3000):
         self.s2, self.game, self.cap, self.rate, self.per, self.wait, self.every, self.inflight = s2, game, cap, rate, per, wait, every, inflight
         self.path, self.objects, self.boxes, self.ocap = Path(path) if path else None, Path(objects) if objects else None, boxes, ocap
         self.q, self.bq, self.objs = {w: deque(maxlen=4 * queue if w == "random" else queue) for w in WHY}, deque(maxlen=2 * queue), {}
@@ -601,7 +601,7 @@ class Chain:
         for k in self.names:
             if k in self.lab.objs:
                 self.lab.objs[k]["fit"] = True
-        self.tgt, self.phi = np.full(n, -1), np.zeros(n)
+        self.best, self.phi = [{} for _ in range(n)], np.zeros(n)
         for p in stores:
             self.lab.load(p)
         self.chains, self.asks, key = [], {}, frozenset(taken)
@@ -737,12 +737,16 @@ class Chain:
                 elif self.rng.random() < self.base:
                     self.offer(i, patches, prev, frames, before, "random", c)
             goal[i] = c["goal"][min(self.stage[i], K - 1)]
-            ks = [k for k in range(self.stage[i], K) if c["obj"][k] != -1] if alive[i] and not d[i] else []
-            tgt = int(c["obj"][ks[0]]) if ks and 0 <= c["obj"][ks[0]] < len(spots) else -1
-            phi = self.pw * min(size[i, tgt] / self.ph, 1.0) if tgt >= 0 else 0.0
-            if tgt >= 0 and tgt == self.tgt[i]:
-                r[i] += self.gamma * phi - self.phi[i]
-            self.tgt[i], self.phi[i] = tgt, phi
+            if d[i]:
+                self.best[i] = {}
+            objs = {int(c["obj"][k]) for k in range(self.stage[i], K) if 0 <= c["obj"][k] < len(spots)} if alive[i] and not d[i] else set()
+            vs = {j: min(size[i, j] / self.ph, 1.0) for j in objs}
+            for j, v in vs.items():
+                b = self.best[i].get(j, 0.0)
+                if v > b:
+                    r[i] += self.pw * (v - b)
+                    self.best[i][j] = v
+            self.phi[i] = self.pw * max(vs.values(), default=0.0)
             if stars[i] >= 0:
                 if 0 <= self.smax[i] < stars[i]:
                     self.taken[i] = self.taken[i] | {c["star"]}
