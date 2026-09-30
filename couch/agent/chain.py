@@ -460,7 +460,7 @@ class Labeller:
 
     def look(self, s, text, kind, tag):
         pair = kind == "clip"
-        what = "The image shows the frame 2 s EARLIER (left) and the frame NOW (right) of the game screen." if pair else "The image shows one frame of the game screen."
+        what = "The image shows an EARLIER frame (left) and the frame NOW (right) of the game screen." if pair else "The image shows one frame of the game screen."
         self.calls[tag] += 1
         img = board([(s["now"], s["before"])], True) if pair else s["now"]
         return self.s2.ask(LOOK.format(game=self.game, context=self.context, what=what, about="of the change from EARLIER to NOW" if pair else "of this frame", text=text,
@@ -633,7 +633,7 @@ class Chain:
         self.n, self.s2, self.brief, self.dev, self.run = n, s2, brief, torch.device(device), Path(run) if run else None
         self.base, self.need, self.lag, self.band, self.cool, self.top, self.embedder = base, hold, lag, band, cool, top, embedder
         self.verify, self.pending, self.pot, self.recent, self.seen, self.probe = verify, [None] * n, pot, recent, np.full((n, 64), -10 ** 9), probe
-        self.life = np.zeros(n, int)
+        self.life, self.anchor, self.cand = np.zeros(n, int), [{} for _ in range(n)], [None] * n
         self.dwell = dwell
         self.rng = np.random.default_rng([seed, 41])
         if warm:
@@ -760,7 +760,7 @@ class Chain:
             c = self.chains[self.cid[i]]
             if d[i]:
                 c["lives"] += 1
-                self.stage[i], self.hold[i], self.life[i] = 0, 0, self.life[i] + 1
+                self.stage[i], self.hold[i], self.life[i], self.anchor[i] = 0, 0, self.life[i] + 1, {}
             pending = self.pending[i]
             if pending is not None:
                 ci, k, tick, f, life = pending
@@ -773,6 +773,8 @@ class Chain:
                     if not f.cancelled() and f.result() == 1:
                         confirmed.append((i, self.t - tick, 0.0 if k == len(c["conditions"]) - 1 else min(2.0 * 2 ** k, self.top)))
                         c["reached"][k] += 1
+                        if same and self.cand[i] is not None and self.cand[i][0] >= 0:
+                            self.anchor[i][self.cand[i][0]] = self.cand[i][1:]
                         if same:
                             self.stage[i], ev[i] = k + 1, True
             conds = c["conditions"]
@@ -781,7 +783,7 @@ class Chain:
                 c["ticks"] += 1
                 self.wait[i] -= 1
                 fired = []
-                nxt = [k for k in range(self.stage[i], K) if conds[k]["kind"] != "counter" and c["obj"][k] >= 0][:2]
+                nxt = self.nxt(c, self.stage[i])
                 for k in range(self.stage[i], K):
                     q = conds[k]
                     if q["kind"] == "counter":
@@ -827,7 +829,7 @@ class Chain:
             goal[i] = c["goal"][min(self.stage[i], K - 1)]
             if d[i]:
                 self.best[i] = {}
-            nx = [k for k in range(self.stage[i], K) if conds[k]["kind"] != "counter" and c["obj"][k] >= 0][:2]
+            nx = self.nxt(c, self.stage[i])
             objs = {int(c["obj"][k]) for k in nx if c["obj"][k] < len(spots)} if alive[i] and not d[i] else set()
             vs = {j: min(size[i, j] / self.ph, 1.0) for j in objs}
             if self.pot:
@@ -849,12 +851,21 @@ class Chain:
         out = r, ev, goal, self.stage.copy()
         return (*out, confirmed) if self.verify else out
 
+    def nxt(self, c, stage):
+        g = [k for k in range(stage, len(c["conditions"])) if c["conditions"][k]["kind"] != "counter" and c["obj"][k] >= 0]
+        return [k for k in g if c["obj"][k] == c["obj"][g[0]]] if g else []
+
     def offer(self, i, patches, prev, frames, before, why, c, k=None):
         conds = tuple((q["text"], q["kind"]) for q in c["conditions"] if q["kind"] != "counter")
         if not conds:
             return
         b = before[i].copy() if before is not None and self.age[i] > self.lag else None
         args = (i, self.t, np.array(frames[i]), patches[i].half().cpu().numpy(), prev[i].half().cpu().numpy())
+        if why == "verify":
+            o = int(c["obj"][k])
+            self.cand[i] = (o, args[2], args[3])
+            if c["conditions"][k]["kind"] == "clip" and o in self.anchor[i]:
+                b, args = self.anchor[i][o][0].copy(), args[:4] + (self.anchor[i][o][1],)
         if k is None:
             self.lab.offer(*args, why, conds, b)
         elif why == "verify":

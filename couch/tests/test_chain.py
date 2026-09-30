@@ -446,7 +446,7 @@ def test_verify_clip_snapshot():
     assert np.all(s["now"] == 3) and np.all(s["before"] == 1)
     assert np.all(s["cur"] == 3) and np.all(s["prev"] == 1)
     c.lab.step()
-    assert "EARLIER (left)" in s2.jobs[0][1] and s2.jobs[0][2][0].shape == (254, 640, 3)
+    assert "EARLIER frame (left)" in s2.jobs[0][1] and s2.jobs[0][2][0].shape == (254, 640, 3)
     s2.jobs[0][3].set_result({"true": True})
     c.lab.step()
     out = tick(c)
@@ -592,3 +592,28 @@ def test_verify_only_next_two_grounded_conditions():
         tick(c)
     c.lab.step()
     assert '"b"' in s2.jobs[-1][1]
+
+
+def test_clip_verify_compares_with_anchor_and_same_object_steps_skip():
+    c, j, s2 = verifying(cool=1)
+    frame = np.zeros((2, 240, 320, 3), np.uint8)
+    patches = torch.zeros(2, 300, 8)
+
+    def step(v):
+        frame.fill(v)
+        patches.fill_(v)
+        return c(patches, frame, {}, [False, False], [True, True])
+
+    j.logit[0, 0] = 9
+    step(7)
+    c.lab.step()
+    s2.jobs[0][3].set_result({"true": True})
+    c.lab.step()
+    step(8)
+    assert c.stage[0] == 1 and 0 in c.anchor[0] and np.all(c.anchor[0][0][0] == 7)
+    j.logit[0, 0], j.logit[0, 1] = -9, 9
+    for v in range(20, 26):
+        step(v)
+    s = c.lab.verifies[-1]
+    assert s["conds"] == (("b", "clip"),) and np.all(s["before"] == 7) and np.all(s["prev"] == 7)
+    assert c.nxt(c.chains[0], 0) == [0, 1]
