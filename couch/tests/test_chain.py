@@ -185,6 +185,9 @@ class Box:
     def top(self, patches, thr):
         return (self.h > 0).float(), None, self.h
 
+    def __call__(self, patches):
+        return (self.h > 0).float(), None, self.h
+
 
 def test_object_potential():
     c, j = rig()

@@ -719,8 +719,8 @@ class Chain:
         size = np.zeros((n, len(spots)), np.float32)
         with torch.no_grad():
             for j in {int(j) for ci in np.unique(self.cid) for j in self.chains[ci]["obj"] if 0 <= j < len(spots)}:
-                p, _, h = spots[j].top(patches, spots[j].thr)
-                size[:, j] = (h * (p > 0)).float().cpu().numpy()
+                p, _, h = spots[j](patches)
+                size[:, j] = (h * (p >= spots[j].thr)).float().cpu().numpy()
         for i in range(n):
             c = self.chains[self.cid[i]]
             if d[i]:
