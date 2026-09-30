@@ -40,6 +40,17 @@ Tonight's runs (runs/e1..e6, both 4090s, 24 envs each, from r5a; telemetry only 
 - E6 (22:58, code snapshot 6233b00 run from ../agent_run so development does not touch live runs): floor only when the current
   condition's object is close (potential >= 1). First 12 episodes: plateau 9/12 (back to habit level), within 300 of the post 4, pounds 0.
 - Built meanwhile (ccd8656, not yet in a run): online object detectors (System 2 boxes objects it names, heads fitted at refit).
+- E6 contact sheet (runs/e6/near_post.png): Mario reaches the post under the red coin and STANDS IDLE while the Chomp bites: the
+  telescoping approach potential saturated at 48 px, so standing beside the post was optimal. -> per-life ratchet over every remaining
+  condition's object (never negative), floor 0.05 near the objective (E7), then sticky exploration near it (--stay 0.75, from a GPT-6.1 Sol
+  xhigh critique) and SIL on counter rises near it (E8).
+- 23:40 the disk filled (label stores saved two DINOv3 patch grids per sample, 0.92 MB, ~22 GB/h per run): E7 crashed. Stores now keep
+  JPEGs + labels only (patches recomputed at load); old stores converted 49.7 -> 2.0 GB; a disk guard writes STOP below 15 GB.
+- E8/E9: learners committed 45-69 GB each (pagefile 38 GB): loaded samples were numpy views into whole 118 MB chunks, kept alive by any
+  surviving positive. Fixed (9120c0e): E10 learners 14.4 GB commit, 7.5 GB resident, flat. Also the approach reward had read boxes at
+  Spot.top's topmost cell instead of the detector's trained peak (E8: 1.0-1.2% of plateau time within 600 units of the post vs parent 3.9%).
+- Live experiments run from git worktree snapshots (../agent_runN with junctions runs/ and binaries/ -> this tree) so development here
+  cannot change a live run. E10 (00:36, ../agent_run5, 9120c0e): all of the above, --pw 6.
 
 Known dead weight: the world-model `Return`/`Frontier` path substitutes actions and records the policy's log-prob (wrong behaviour
 policy for PPO); do not combine it with --learn.
