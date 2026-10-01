@@ -37,8 +37,8 @@ class Milestones:
         self.deaths, self.dying = np.zeros(n, int), np.zeros(n, bool)
         self.base, self.smax, self.events = np.full(n, -1), np.full(n, -1), [[] for _ in range(n)]
         self.total = {"episodes": 0, "castle": 0, "course": 0, "star": 0}
-        self.post = {"near": 0, "stand": 0, "stand_ticks": 0, "pounds_on_post": 0, "pounds_near": 0, "windows": 0}
-        self.top, self.win, self.pl = np.zeros(n, bool), np.zeros(n, bool), np.zeros(n, bool)
+        self.post = {"near": 0, "stand": 0, "stand_ticks": 0, "hang": 0, "pounds_on_post": 0, "pounds_near": 0, "windows": 0, "releases": 0}
+        self.top, self.win, self.pl, self.hg, self.rel = (np.zeros(n, bool) for _ in range(5))
         self.window = self.total | {"course_height_max": None}
         self.available = None
         self.height_available = None
@@ -86,7 +86,12 @@ class Milestones:
 
             c, a = (t["level"] == EVAL_COURSE) & ~d, t["action"]
             dd, y, air = np.hypot(t["x"] - EVAL_POST[0], t["z"] - EVAL_POST[2]), t["y"] - EVAL_POST[1], (a & 0x800) > 0
-            top, win, pl = c & (dd < 60) & (y > 130) & (y < 230) & ~air, c & (dd < 45) & (y > 205) & air, c & (a == EVAL_POUND_LAND)
+            ledge = np.isin(a & 0x1FF, (0x14B, 0x14C, 0x14D, 0x14E, 0x14F)) & c & (dd < 90)
+            top, win, pl = c & (dd < 60) & (y > 130) & (y < 230) & ~air & ~ledge, c & (dd < 45) & (y > 205) & air, c & (a == EVAL_POUND_LAND)
+            rel = c & (a == 0x20001306) & (dd < 250)
+            self.post["hang"] += int((ledge & ~self.hg).sum())
+            self.post["releases"] += int((rel & ~self.rel).sum())
+            self.hg, self.rel = ledge, rel
             new = pl & ~self.pl
             self.post["near"] += int((c & (dd < 300) & (y > -60)).sum())
             self.post["stand"] += int((top & ~self.top).sum())
