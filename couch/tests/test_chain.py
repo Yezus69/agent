@@ -637,6 +637,7 @@ def test_clean_advice_keeps_known_buttons():
     got = clean([{"stick": "still", "try": ["A", "Z", "X"], "avoid": ["C_LEFT", "A"]}, "bad"], 2, ("A", "B", "Z", "C_LEFT"))["advice"]
     assert got == [{"still": True, "try": ["A", "Z"], "avoid": ["C_LEFT"]}, {"still": False, "try": [], "avoid": []}]
     assert clean(None, 2, ("A",))["advice"] == [{"still": False, "try": [], "avoid": []}] * 2
+    assert clean(got, 2, ("A", "B", "Z", "C_LEFT"))["advice"] == got
 
 
 def test_advice_follows_head_and_stays_pay():

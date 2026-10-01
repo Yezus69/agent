@@ -151,7 +151,7 @@ def clean(got, n, buttons):
     for g in got if isinstance(got, list) and len(got) == n else [{}] * n:
         g = g if isinstance(g, dict) else {}
         pick = lambda k: sorted({b for b in g.get(k) or [] if b in buttons}) if isinstance(g.get(k), list) else []
-        out.append({"still": g.get("stick") == "still", "try": pick("try"), "avoid": [b for b in pick("avoid") if b not in pick("try")]})
+        out.append({"still": g.get("stick") == "still" or g.get("still") is True, "try": pick("try"), "avoid": [b for b in pick("avoid") if b not in pick("try")]})
     return {"advice": out}
 
 
