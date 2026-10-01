@@ -56,6 +56,9 @@ Sol xhigh and Astra xhigh audited the tree independently; both: NO. Verified def
   there. System 2's 45-min revisions churn (15:27 had the gate-break clip and the star step; 16:12 dropped both: its films pick
   lives by furthest verified condition and no release was ever verified). Revisions now every 90 min. P2 stalled on its own
   state (0 pounds in 70 min) and restarts as a fork of P3's state (policy, judge, programs, chain; its own seed). 16:25.
+- Eval fact (decomp levels/bob/script.c): the Chomp star floats at (1550, 1200, 300), 432 above the enclosure floor (y 768) and is
+  there before the gate breaks (so the star detector's hits near the post are real); a single jump does not reach it, a
+  backflip or double jump under it does. That last move is System 2's to discover (chain step 'beside the star', programs).
 - Disk filled to 0 bytes at 08:15 and crashed both arms; episode frames of finished runs and an old learn cache were deleted.
 - Releases so far (eval telemetry): 3 (P2b e08_00011, P3 e05_00007, P3 e19_00010); after each Mario never came within 660 units of
   the star (drops into the pit, learned route back up). Relaunch with lookahead 2 so the star's condition/potential is live once seen.
