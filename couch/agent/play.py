@@ -270,7 +270,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     fresh = False
                 _, _, _, hp2 = ppo.prior.step(tok, prev, goal, hp)
                 on = own if own is not None else np.asarray(task.active(), bool) | (stage >= 1)
-                pending, pending_tail = (tok, prev, act, logp(st, bt, act, fl, prev, sy), v), (d.copy(), on & ~advised & ~programmed, goal, h, fl, sy, on | advised | programmed, teach, teach_mask)
+                pending, pending_tail = (tok, prev, act, logp(st, bt, act, fl, prev, sy), v), (d.copy(), on & ~advised & ~programmed, goal, h, fl, sy, (on | advised) & ~programmed, teach, teach_mask)
             pad[:] = 0
             pad[:, :act.shape[1]] = act.cpu().numpy()
             babbled = np.zeros(n, bool)

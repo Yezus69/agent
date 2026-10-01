@@ -95,7 +95,7 @@ def test_fly_program_and_shadow(tmp_path, monkeypatch, pipe, rho):
         assert success.sum() >= len(success) - r.failed
         assert r.versions[0]["score"] == 8
         for t, row in enumerate(ppo.history):
-            assert (row["on"].any() or row["imitate"].any()) and (row["on"].any() or success[t])
+            assert not (success[t] and (row["on"].any() or row["imitate"].any()))
     else:
         assert all(row["teach_mask"].all() and row["teach"][0, :2].tolist() == [14, 1] for row in ppo.history)
         ppo.beta_on = ppo.beta_off = ppo.aux_w = 0
