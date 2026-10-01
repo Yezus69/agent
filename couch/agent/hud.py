@@ -5,8 +5,8 @@ import torch.nn.functional as F
 
 SCENES = ("grounds", "castle", "course", "menu", "other")
 SHOWN = ("lives", "coins", "stars", "power")
-FIELDS = {"black": 2, "text": 2, "scene": len(SCENES), "coins": 33, "stars": 22, "lives": 22, "health": 10, "shown": 8}
-SLOTS = {"coins": 3, "stars": 2, "lives": 2}
+FIELDS = {"black": 2, "text": 2, "scene": len(SCENES), "coins": 33, "stars": 33, "lives": 22, "health": 10, "shown": 8}
+SLOTS = {"coins": 3, "stars": 3, "lives": 2}
 
 
 def digits(value, slots):
@@ -99,12 +99,19 @@ def value(d):
     return v if n and all(c == 10 for c in d.tolist()[n:]) else -1
 
 
+def migrate(sd):
+    w = sd["where"]
+    if len(w) == 7:
+        sd = dict(sd, where=torch.cat([w[:5], w[4:5], w[5:]]))
+    return sd
+
+
 class Reader:
     def __init__(self, path, device="cuda"):
         v = torch.load(path, map_location="cpu", weights_only=False)
         self.device = torch.device(device)
         self.head = Head().to(self.device).eval()
-        self.head.load_state_dict(v["head"])
+        self.head.load_state_dict(migrate(v["head"]))
 
     @torch.no_grad()
     def logits(self, frames):

@@ -3,6 +3,26 @@
 Goal and rules: AGENTS.md. History in git; tags `pre-coins-2026-09-29` (the deleted screen-point stack), `pre-trim-2026-09-28`,
 `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`. Stars taken by the general architecture so far: 0.
 
+## Limit audit (2026-10-01 06:00 CDT; owner: "given infinite compute the same code must take all stars, no per-star routes")
+Sol xhigh and Astra xhigh audited the tree independently; both: NO. Verified defects and what changed:
+- Shaping was not policy-invariant (stage pays per life never repaid, approach ratchet, dwell, coins never repaid): farmable, and coin
+  pickups would outvalue any star more than ~64 s away. Now one potential per env: stage bank + approach closeness (gamma*Phi'-Phi),
+  paid back when the life ends or the chain switches; coins banked per course visit and paid back at its end. Only the HUD star (and
+  the death cost) is unshaped reward.
+- Strong-look rejections did not reach training (Luna positives were committed first): held positives now wait for the strong look,
+  which commits the frame as 1 or 0 and records it in the condition's precision history.
+- The frozen base owned all off-course control (no goal input), so the learner could never learn to reach another painting/door:
+  now the learner also drives off-course in a random half of lives (PPO with the strong off-course KL), the base drives the rest.
+- taken stars were never persisted (now <run>/taken.json); the 65th detector crashed a fixed array (now grows); objects stopped
+  sampling after 3,000 rows (now until fitted); program versions were ranked by any payment (now by reaching the best tier any
+  version reached; HUD star wins of a program are distilled); the star reader had 2 slots (now 3, migrated) but its second slot sits
+  on blank HUD space: reading >= 10 stars still needs an online reader refit from System 2 labels (open).
+- Deleted: advice, options, kicks, paid stays, dwell, ratchet, world-model return controller and its runner harness.
+- Still open for the limit: separate acting from learning for real-time games; online HUD refit; star identity from the game's own
+  screens; persistent global exploration beyond the 0.02 floor.
+- Releases so far (eval telemetry): 3 (P2b e08_00011, P3 e05_00007, P3 e19_00010); after each Mario never came within 660 units of
+  the star (drops into the pit, learned route back up). Relaunch with lookahead 2 so the star's condition/potential is live once seen.
+
 ## Success-generator session (2026-09-30 22:00 CDT on, Opus 5.5 + GPT-6.1 Sol + GPT-6 Astra)
 Panel (Sol xhigh, Astra xhigh, 4 Opus angles, blind): all agree the precise step is retaining contact on the post; System 2's sanctioned
 code capability (AGENTS.md) is the strongest prior generator; claims only for frozen S1 with the thinker off.

@@ -136,151 +136,6 @@ class Milestones:
         self.last, self.window = time.time(), {k: 0 if v is not None else None for k, v in self.total.items()} | {"course_height_max": None}
 
 
-class Errands:
-    def __init__(self, run, n, world, bank, arm, lo, hi, ticks, radius, cool=30, warm=50, level=9, seed=0, watch=None):
-        self.path, self.n, self.world, self.arm, self.watch = Path(run) / "errands.jsonl", n, world, arm, watch
-        self.z, self.x, self.pos = bank
-        self.lo, self.hi, self.ticks, self.radius, self.cool, self.warm, self.level = lo, hi, ticks, radius, cool, warm, level
-        self.rng = np.random.default_rng([seed, 23])
-        self.goal, self.t, self.d0, self.dmin, self.t0 = np.full(n, -1), np.zeros(n, int), np.zeros(n), np.zeros(n), np.zeros(n, int)
-        self.inside, self.rest, self.window = np.zeros(n, int), np.zeros(n, int), []
-
-    def close(self, i, end, dist):
-        row = {"env": int(i), "arm": self.arm, "goal": int(self.goal[i]), "d0": round(float(self.d0[i])), "dmin": round(float(self.dmin[i])), "dend": round(float(dist)), "ticks": int(self.t[i]), "end": end, "hit": end == "hit",
-               "trace": f"e{i:02d}_{self.watch.traced[i]:05d}", "t0": int(self.t0[i]), "gpos": [round(float(x)) for x in self.pos[self.goal[i]]]}
-        self.window.append(row)
-        with open(self.path, "a") as f:
-            f.write(json.dumps(row) + chr(10))
-        self.goal[i], self.rest[i] = -1, self.cool
-        self.world.set(i, None)
-
-    def __call__(self, t, d):
-        if self.watch:
-            self.watch(t, d)
-        pos = np.stack([t["x"], t["y"], t["z"]], 1).astype(np.float64)
-        here = (t["level"] == self.level) & ~d
-        self.inside = np.where(here, self.inside + 1, 0)
-        self.rest = np.maximum(self.rest - 1, 0)
-        if self.arm == "oracle":
-            self.world.oracle[:] = -1
-            for i in np.flatnonzero(self.goal >= 0):
-                g = self.pos[self.goal[i]]
-                th = np.arctan2(g[0] - pos[i, 0], g[2] - pos[i, 2]) - float(t["cam_yaw"][i]) * 2 * np.pi / 65536
-                sx, sy = np.sin(th), -np.cos(th)
-                k = max(abs(sx), abs(sy))
-                self.world.oracle[i] = int(round(sy / k * 2) + 2) * 5 + int(round(sx / k * 2) + 2)
-        for i in range(self.n):
-            if self.goal[i] >= 0:
-                dist = float(np.linalg.norm(pos[i] - self.pos[self.goal[i]]))
-                self.t[i] += 1
-                self.dmin[i] = min(self.dmin[i], dist)
-                if not here[i]:
-                    self.close(i, "left", dist)
-                elif dist < self.radius:
-                    self.close(i, "hit", dist)
-                elif self.t[i] >= self.ticks:
-                    self.close(i, "timeout", dist)
-            elif self.inside[i] >= self.warm and self.rest[i] == 0:
-                gap = np.linalg.norm(self.pos - pos[i], axis=1)
-                ok = np.flatnonzero((gap >= self.lo) & (gap <= self.hi))
-                if not len(ok):
-                    continue
-                j = int(self.rng.choice(ok))
-                self.goal[i], self.t[i], self.d0[i], self.dmin[i], self.t0[i] = j, 0, gap[j], gap[j], len(self.watch.trace[i]) - 1
-                if self.arm == "world":
-                    self.world.set(i, self.z[j], self.x[j])
-                elif self.arm == "shuf":
-                    k = int(self.rng.choice(ok))
-                    self.world.set(i, self.z[k], self.x[k])
-
-    def stats(self):
-        w, self.window = self.window, []
-        done = [r for r in w if r["end"] != "left"]
-        return {"errands": len(w), "hits": sum(r["hit"] for r in w), "left": len(w) - len(done), "hit_rate": round(sum(r["hit"] for r in done) / max(len(done), 1), 3),
-                "gain_med": round(float(np.median([r["d0"] - r["dmin"] for r in done])), 1) if done else None}
-
-
-def bank(model, prep, held, every=5, level=9, device="cuda"):
-    import torch
-
-    from couch.agent.world import World
-
-    m = World.load(model.split(",")[0], device)
-    d = Path(prep)
-    names = json.loads((d / "files.json").read_text())
-    ok, file, tel = (np.load(d / f"{k}.npy", mmap_mode="r") for k in ("ok", "file", "tel"))
-    hold = np.array([any(nm.startswith(h) for h in held) for nm in names])
-    idx = np.flatnonzero(np.asarray(ok) & hold[np.asarray(file)] & (np.asarray(tel)[:, 0] == level))[::every]
-    pooled, win, misc = (np.load(d / f"{k}.npy", mmap_mode="r") for k in ("pooled", "win", "misc"))
-    with torch.no_grad():
-        out = [m.encode(torch.as_tensor(np.asarray(pooled[idx[s:s + 4096]]), device=device), torch.as_tensor(np.asarray(win[idx[s:s + 4096]]), device=device),
-                        torch.as_tensor(np.asarray(misc[idx[s:s + 4096]]), device=device), hidden=True) for s in range(0, len(idx), 4096)]
-    return torch.cat([o[0] for o in out]), torch.cat([o[1] for o in out]), np.asarray(tel)[idx, 1:4].astype(np.float64)
-
-
-class Gate:
-    def __init__(self, frontier, watch, level=9, warm=0, own=None):
-        self.frontier, self.watch, self.level, self.warm, self.own = frontier, watch, level, warm, own
-        self.inside = np.zeros(frontier.n, int)
-
-    def __call__(self, t, d):
-        self.watch(t, d)
-        here = (np.asarray(self.own(), bool) if self.own else (t["level"] == self.level)) & ~d
-        self.inside = np.where(here, self.inside + 1, 0)
-        self.frontier(d, here & (self.inside >= self.warm))
-
-    def stats(self):
-        return self.frontier.stats()
-
-
-def seed_cells(model, prep, r, held=("r3_", "b9_"), every=50, device="cuda"):
-    import torch
-
-    from couch.agent.world import World, cover
-
-    model = model.split(",")[0]
-    cache = Path(model).with_suffix(f".cells_r{r:g}_train.pt")
-    if cache.exists():
-        c = torch.load(cache, map_location=device)
-        return c["C"], c["n"]
-
-    m = World.load(model, device)
-    d = Path(prep)
-    ok = np.asarray(np.load(d / "ok.npy", mmap_mode="r"))
-    names = json.loads((d / "files.json").read_text())
-    hold = np.array([any(nm.startswith(h) for h in held) for nm in names])
-    idx = np.flatnonzero(ok & ~hold[np.asarray(np.load(d / "file.npy", mmap_mode="r"))])[::every]
-    pooled, win, misc = (np.load(d / f"{k}.npy", mmap_mode="r") for k in ("pooled", "win", "misc"))
-    with torch.no_grad():
-        Z = torch.cat([m.encode(torch.as_tensor(np.asarray(pooled[idx[s:s + 4096]]), device=device), torch.as_tensor(np.asarray(win[idx[s:s + 4096]]), device=device),
-                                torch.as_tensor(np.asarray(misc[idx[s:s + 4096]]), device=device)) for s in range(0, len(idx), 4096)])
-        Z = Z[torch.randperm(len(Z), generator=torch.Generator().manual_seed(0)).to(device)]
-        C, n = cover(m, Z, r, bs=128)
-    torch.save({"C": C, "n": n * every}, cache)
-    return C, n * every
-
-
-def pool(prep, n=1024, seed=0, length=None):
-    d = Path(prep)
-    pad, ok, file = (np.load(d / f"{k}.npy", mmap_mode="r") for k in ("pad", "ok", "file"))
-    pad, ok, file = np.asarray(pad), np.asarray(ok), np.asarray(file)
-    from couch.agent.world import K
-
-    L = length or K
-    c = np.concatenate([[0], np.cumsum(ok.astype(np.int64))])
-    i = np.arange(len(ok) - L)
-    good = ((c[i + L] - c[i]) == L) & (file[i] == file[i + L - 1])
-    rng = np.random.default_rng([seed, 29])
-    out = []
-    for j in rng.permutation(np.flatnonzero(good)):
-        ch = pad[j:j + L]
-        if (ch[:, 4:] == 0).all():
-            out.append(ch)
-        if len(out) == n:
-            break
-    return np.stack(out).astype(np.int64)
-
-
 def arguments():
     p = argparse.ArgumentParser()
     p.add_argument("--run", required=True)
@@ -301,7 +156,8 @@ def arguments():
     p.add_argument("--babble", type=float, default=0.0)
     p.add_argument("--policy", required=True)
     p.add_argument("--temperature", type=float, default=1.0)
-    p.add_argument("--base", help="frozen policy that acts wherever the learner is not trained (outside the objective: not in a course visit and before the chain's first condition), so learning cannot erode the navigation it does not control")
+    p.add_argument("--base", help="frozen policy that acts outside a course visit in the lives the learner does not own there (--own); the learner's own off-course ticks train with the strong KL --beta-off")
+    p.add_argument("--own", type=float, default=0.5, help="with --base: share of lives in which the learner also acts outside a course visit")
     p.add_argument("--stay", type=float, default=0.0, help="near the objective each control factor repeats the previous tick's value with this probability (inside the policy distribution; PPO's log-probs include it)")
     p.add_argument("--floor", type=float, default=0.0, help="every button keeps at least this press probability and the stick this share of uniform choice, inside the policy's own distribution (PPO's log-probs include it)")
     p.add_argument("--learn", help="save path: PPO on the policy (needs --task)")
@@ -314,40 +170,15 @@ def arguments():
     p.add_argument("--star", type=float, default=50.0, help="task: reward per new star (the HUD star count rising)")
     p.add_argument("--death", type=float, default=20.0, help="task: penalty when a course visit ends in black frames without a star")
     p.add_argument("--gamma", type=float, default=0.998)
-    p.add_argument("--pot", action="store_true")
     p.add_argument("--probe", type=int, default=0)
-    p.add_argument("--dwell", type=float, default=0.0)
     p.add_argument("--warm", action="store_true", help="keep the GPU clock up with a light background kernel stream (real time)")
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--rollout", type=int, default=128, help="PPO rollout length in ticks (with --verify, System 2's late confirmations can be credited up to one rollout back)")
     p.add_argument("--beta-off", type=float, default=1.0)
     p.add_argument("--delay", type=int, default=0, help="lock-step only: apply each pad this many ticks late (real-time latency proxy)")
-    p.add_argument("--world", help="world model .pt (scripts/world.py): errands to remembered views of held-out episodes, chosen and scored by evaluation-only telemetry")
-    p.add_argument("--world-prep", default="runs/w1/prep")
-    p.add_argument("--world-held", default="r3_,b9_")
-    p.add_argument("--pool-prep", default="runs/w1/prep", help="the remembered chunks the controller chooses from (fixed across arms)")
-    p.add_argument("--arm", default="world", choices=("world", "shuf", "habit", "oracle", "frontier", "uniform"))
-    p.add_argument("--s2", action="store_true", help="frontier: System 2 picks which remembered place to return to from thumbnails and the brief")
     p.add_argument("--brief", default="couch/configs/sm64.yaml")
-    p.add_argument("--near", type=float, default=40.0, help="frontier: farthest remembered cell (quasimetric) it may pick")
-    p.add_argument("--frontier-explore", type=int, default=100, help="frontier: ticks of random own chunks after each return")
-    p.add_argument("--frontier-warm", type=int, default=0, help="frontier: course ticks the habits play before the frontier takes over")
-    p.add_argument("--cell", type=float, default=3.0, help="frontier: place-cell radius in the world model's quasimetric")
-    p.add_argument("--errand", default="800,4000,300,300", help="lo,hi distance (units), ticks, success radius")
-    p.add_argument("--commit", type=int, default=4)
-    p.add_argument("--horizon", type=int, default=1, help="world: score real own sequences of this many 12-tick segments by chaining the dynamics")
-    p.add_argument("--via", action="store_true", help="aim at remembered waypoint cells that minimise d(now, w) + d(w, goal) when the goal is beyond one hop")
-    p.add_argument("--record", action="store_true", help="world: save the world model's per-tick input features of every env (runs/<run>/feats) for refits")
-    p.add_argument("--hop", default="2,10", help="via: waypoint distance band in the quasimetric")
-    p.add_argument("--critic", help="progress critic .pt (scripts/world.py critic): choose chunks by predicted progress toward the goal instead of the dynamics step")
     p.add_argument("--hold", type=float, default=0.0, help="lock-step only: repeat the previous pad with this probability per env and tick (real-time late decisions proxy)")
     p.add_argument("--chain", help="task: System 2's condition chain json (or 'ask': System 2 writes it from the brief); its conditions pay staged rewards through System 1's judge heads and their text is the policy's goal")
-    p.add_argument("--advice", help="chain: System 2's exploration advice per condition (json from an earlier run's advice.jsonl row, or 'ask'): while S1's head says a condition holds, the stick rests if advised and advised buttons are tried; those ticks train by self-imitation, not PPO ratios")
-    p.add_argument("--try-p", type=float, default=0.3, help="advice: press probability floor of an advised button")
-    p.add_argument("--stay-pay", type=float, default=0.0, help="advice: reward per System-2-confirmed tick in a reached condition System 2 advised holding still (probed every --probe ticks near its object)")
-    p.add_argument("--option", type=float, default=0.0, help="advice: per near-objective tick, chance of trying the advice of the first object-grounded condition System 2 advised holding still with buttons to try, for 8-25 ticks")
-    p.add_argument("--kick", action="store_true", help="advice: the agent's own press, near the objective, of a button System 2 advised trying at the first hold-still condition (and not at the condition before it) starts that advice as an option")
-    p.add_argument("--opt-len", default="8,25", help="advice option length range in ticks")
     p.add_argument("--distill", type=float, default=0.0, help="program: a verified reward of at least this, credited to a program attempt, makes S1 self-imitate that attempt's ticks (0 = programs never teach S1)")
     p.add_argument("--ahead", type=int, default=0, help="chain: probes, verifications and the approach also cover the first condition of this many next objects (so a step that skips the current object's unverifiable ones can still be seen)")
     p.add_argument("--strong", help="chain: a stronger System 2 model (e.g. gpt-6-astra) must also confirm, on the same frame, every verified frame condition paying >= --strong-min before it pays or advances the chain")
@@ -384,8 +215,6 @@ if __name__ == "__main__":
         p.error("--chain needs --task")
     if args.verify and not args.chain:
         p.error("--verify needs --chain")
-    if (args.advice or args.stay_pay) and not args.chain:
-        p.error("--advice and --stay-pay need --chain")
     if args.babble and args.learn:
         p.error("--babble records data; it does not combine with --learn")
     if (args.program or args.program_src) and (not args.task or args.delay or args.hold):
@@ -407,29 +236,6 @@ if __name__ == "__main__":
         warm("cuda")
     env = make_env(args, run)
     miles = watch = Milestones(run, env.n)
-    world = None
-    if args.world:
-        from couch.agent.world import Return
-
-        world = Return(env.n, args.world, "runs/s2/spot/mario_v2.pt", pool(args.pool_prep, seed=args.seed, length=12 * args.horizon), commit=args.commit, critic=args.critic, horizon=args.horizon,
-                       cells=seed_cells(args.world, args.world_prep, args.cell)[0] if args.via else None, hop=tuple(float(x) for x in args.hop.split(",")), record=str(run / "feats") if args.record else None)
-        lo, hi, ticks, radius = (float(x) for x in args.errand.split(","))
-        if args.arm in ("frontier", "uniform"):
-            from couch.agent.world import Frontier
-
-            cells, visits = seed_cells(args.world, args.world_prep, args.cell)
-            (run / "seed_cells.json").write_text(json.dumps({"cells": int(len(cells)), "r": args.cell}))
-            s2 = brief = None
-            if args.s2:
-                import yaml
-
-                from couch.agent.s2 import S2
-
-                s2, brief = S2(log=str(run / "s2.jsonl")), yaml.safe_load(Path(args.brief).read_text())["brief"].strip()
-            watch = Gate(Frontier(env.n, world, cells, visits, r=args.cell, alpha=0.0 if args.arm == "uniform" else 1.0, seed=args.seed, log=run / "frontier.jsonl", s2=s2, brief=brief,
-                                  near=args.near, explore=args.frontier_explore), miles, warm=args.frontier_warm)
-        else:
-            watch = Errands(run, env.n, world, bank(args.world, args.world_prep, args.world_held.split(",")), args.arm, lo, hi, int(ticks), radius, seed=args.seed, watch=miles)
     try:
         net = Policy.upgrade(args.policy, 64, "cuda") if args.chain and Policy.load(args.policy).cfg["goal"] != 64 else Policy.load(args.policy, "cuda")
         net.path = str(Path(args.policy).resolve())
@@ -459,9 +265,7 @@ if __name__ == "__main__":
                 from couch.agent.spot import Spot
 
                 approach = Spot(args.approach, "cuda")
-            task = Task(env.n, Reader(args.task), run / "visits.jsonl", shuffle=args.shuffle_coins, approach=approach, approach_w=args.approach_w, **w)
-            if isinstance(watch, Gate):
-                watch.own = task.active
+            task = Task(env.n, Reader(args.task), run / "visits.jsonl", shuffle=args.shuffle_coins, approach=approach, approach_w=args.approach_w, gamma=args.gamma, **w)
         chain = None
         if args.chain:
             import yaml
@@ -471,7 +275,7 @@ if __name__ == "__main__":
 
             s2 = None if args.no_s2 else S2(log=str(run / "s2.jsonl"), timeout=90.0, workers=24)
             chain = Chain(env.n, s2, yaml.safe_load(Path(args.brief).read_text())["brief"].strip(), run, None if args.chain == "ask" else args.chain, args.judge,
-                          [x for x in args.stores.split(",") if x], share=[x for x in args.share.split(",") if x], objects=[x for x in args.objects.split(",") if x], rate=0 if args.no_s2 else args.rate, seed=args.seed, gamma=args.gamma, pw=args.pw, ph=args.ph, verify=args.verify, pot=args.pot, probe=args.probe, dwell=args.dwell, warm=True, advice=args.advice, buttons=env.buttons, stay=args.stay_pay, opt=args.option, kick=args.kick, opt_len=tuple(int(x) for x in args.opt_len.split(",")), ahead=args.ahead,
+                          [x for x in args.stores.split(",") if x], share=[x for x in args.share.split(",") if x], objects=[x for x in args.objects.split(",") if x], rate=0 if args.no_s2 else args.rate, seed=args.seed, gamma=args.gamma, pw=args.pw, ph=args.ph, verify=args.verify, probe=args.probe, warm=True, ahead=args.ahead,
                           strong=S2(model=args.strong, log=str(run / "strong.jsonl"), timeout=180.0, workers=6) if args.strong and not args.no_s2 else None, strong_min=args.strong_min)
         program = None
         if args.program or args.program_src:
@@ -488,8 +292,8 @@ if __name__ == "__main__":
                 program.add(Path(args.program_src).read_text())
             if coach and not program.versions:
                 coach.request(program)
-        out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=watch, ppo=ppo, task=task, save=args.learn, delay=args.delay, hold=args.hold, babble=args.babble, world=world,
-                  chain=chain, refit=0.0 if args.no_s2 else args.refit, revise=0.0 if args.no_s2 else args.revise, base=Policy.load(args.base, "cuda") if args.base else None, pipe=args.pipe, try_p=args.try_p, restart=args.restart if args.task else 0, distill=args.distill, program=program)
+        out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=watch, ppo=ppo, task=task, save=args.learn, delay=args.delay, hold=args.hold, babble=args.babble,
+                  chain=chain, refit=0.0 if args.no_s2 else args.refit, revise=0.0 if args.no_s2 else args.revise, base=Policy.load(args.base, "cuda") if args.base else None, own=args.own, pipe=args.pipe, restart=args.restart if args.task else 0, distill=args.distill, program=program)
         if chain is not None:
             chain.close()
         if args.realtime:

@@ -84,7 +84,7 @@ class PPO:
         self.rows = []
         self.sealed = False
 
-    def add(self, tok, prev, act, lp, v, r, done, first, on, goal=None, event=None, h=None, floor=None, stay=None, imitate=None, teach=None, teach_mask=None):
+    def add(self, tok, prev, act, lp, v, r, done, first, on, goal=None, event=None, h=None, floor=None, stay=None, imitate=None, teach=None, teach_mask=None, far=None):
         n, dev = tok.shape[0], tok.device
         goal = torch.zeros(n, self.net.cfg["goal"], device=dev) if goal is None else torch.as_tensor(goal, device=dev, dtype=torch.float32)
         event = torch.zeros(n, device=dev, dtype=torch.bool) if event is None else torch.as_tensor(event, device=dev, dtype=torch.bool)
@@ -92,7 +92,9 @@ class PPO:
         stay = torch.zeros(n, device=dev) if stay is None else torch.as_tensor(stay, device=dev, dtype=torch.float32).expand(n)
         teach = torch.zeros_like(act) if teach is None else torch.as_tensor(teach, device=dev, dtype=torch.long)
         teach_mask = torch.zeros(n, device=dev, dtype=torch.bool) if teach_mask is None else torch.as_tensor(teach_mask, device=dev, dtype=torch.bool)
-        row = (tok.half(), prev.long(), act.long(), lp, v, torch.as_tensor(r, device=dev, dtype=torch.float32), torch.as_tensor(done, device=dev, dtype=torch.bool), torch.as_tensor(first, device=dev, dtype=torch.bool), torch.as_tensor(on, device=dev, dtype=torch.bool), goal, event, floor, stay)
+        on = torch.as_tensor(on, device=dev, dtype=torch.bool)
+        far = ~on if far is None else torch.as_tensor(far, device=dev, dtype=torch.bool)
+        row = (tok.half(), prev.long(), act.long(), lp, v, torch.as_tensor(r, device=dev, dtype=torch.float32), torch.as_tensor(done, device=dev, dtype=torch.bool), torch.as_tensor(first, device=dev, dtype=torch.bool), on, goal, event, floor, stay, far)
         row = tuple(x.detach().clone() for x in row)
         self.buf.append(row)
         saved = {k: row[j].to("cpu", copy=True) for k, j in (("tok", 0), ("prev", 1), ("act", 2), ("r", 5), ("done", 6), ("first", 7), ("on", 8), ("goal", 9))}
@@ -206,7 +208,7 @@ class PPO:
         return stats
 
     def _update(self, v_last):
-        tok, prev, act, lp, v, r, done, first, on, goal, event, floor, stay = [torch.stack(x) for x in zip(*self.buf)]
+        tok, prev, act, lp, v, r, done, first, on, goal, event, floor, stay, far = [torch.stack(x) for x in zip(*self.buf)]
         teach, teach_mask = [torch.stack([row[k] for row, _ in self.rows]).to(tok.device) for k in ("teach", "teach_mask")]
         target, valid = future(event, done)
         am = valid.float() * on[..., None]
@@ -237,7 +239,7 @@ class PPO:
             pg = -torch.min(ratio * adv, ratio.clamp(1 - self.clip, 1 + self.clip) * adv)
             vl = (val - ret) ** 2
             k = kl(s, b, s0, b0)
-            beta = torch.where(on, self.beta_on, self.beta_off)
+            beta = torch.where(far, self.beta_off, self.beta_on)
             policy = 0.0 if self.updates < self.warm else ((pg - self.ent * entropy(s, b)) * m).sum() / n
             aux = (F.binary_cross_entropy_with_logits(ahead, target, reduction="none") * am).sum() / an
             loss = policy + 0.5 * (vl * m).sum() / n + (beta * k).mean() + self.aux_w * aux

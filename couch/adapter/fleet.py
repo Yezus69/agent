@@ -55,7 +55,7 @@ def saved_stars(path):
 
 
 def carry_save(src, dst):
-    if saved_stars(src) > saved_stars(dst):
+    if 0 <= saved_stars(src) >= saved_stars(dst):
         Path(dst).parent.mkdir(parents=True, exist_ok=True)
         Path(dst).write_bytes(Path(src).read_bytes())
 

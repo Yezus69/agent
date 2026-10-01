@@ -54,8 +54,9 @@ def bounded_range(*args):
 class Sandbox:
     def __init__(self, source, budget=0.002):
         tree = ast.parse(source)
-        if len(source) > 16000 or len(list(ast.walk(tree))) > 2000:
+        if len(source) > 48000 or len(list(ast.walk(tree))) > 8000:
             raise ValueError("program too large")
+        helpers = {x.name for x in tree.body if isinstance(x, ast.FunctionDef)}
         for node in ast.walk(tree):
             if type(node).__name__ not in NODES or isinstance(node, ast.Name) and node.id.startswith("_"):
                 raise ValueError(f"forbidden {type(node).__name__}")
@@ -63,12 +64,15 @@ class Sandbox:
                 raise ValueError(f"forbidden attribute {node.attr}")
             if isinstance(node, ast.Call):
                 f = node.func
-                if not (isinstance(f, ast.Name) and f.id in BUILTINS or isinstance(f, ast.Attribute) and f.attr in [*MATH, "get", "append"]):
+                if not (isinstance(f, ast.Name) and f.id in [*BUILTINS, *helpers] or isinstance(f, ast.Attribute) and f.attr in [*MATH, "get", "append"]):
                     raise ValueError("forbidden call")
-            if isinstance(node, ast.FunctionDef) and (node not in tree.body or node.name not in ("when", "act") or node.decorator_list or node.returns or node.args.posonlyargs or node.args.kwonlyargs or any(a.annotation for a in node.args.args) or node.args.defaults or node.args.kw_defaults or node.args.vararg or node.args.kwarg or [a.arg for a in node.args.args] != ["see", "mem", "P"]):
-                raise ValueError("define only when(see, mem, P) and act(see, mem, P)")
-        if len(tree.body) != 3 or not isinstance(tree.body[0], ast.Assign) or len(tree.body[0].targets) != 1 or not isinstance(tree.body[0].targets[0], ast.Name) or tree.body[0].targets[0].id != "PARAMS" or {getattr(x, "name", None) for x in tree.body[1:]} != {"when", "act"}:
-            raise ValueError("PARAMS literal followed by when and act required")
+            if isinstance(node, ast.FunctionDef) and (node not in tree.body or node.decorator_list or node.returns or node.args.posonlyargs or node.args.kwonlyargs or any(a.annotation for a in node.args.args) or node.args.kw_defaults or node.args.vararg or node.args.kwarg
+                                                      or node.name in ("when", "act") and ([a.arg for a in node.args.args] != ["see", "mem", "P"] or node.args.defaults)):
+                raise ValueError("functions only at top level; when(see, mem, P) and act(see, mem, P) take exactly these arguments")
+        names = [getattr(x, "name", None) for x in tree.body[1:]]
+        if not isinstance(tree.body[0], ast.Assign) or len(tree.body[0].targets) != 1 or not isinstance(tree.body[0].targets[0], ast.Name) or tree.body[0].targets[0].id != "PARAMS" or names.count("when") != 1 or names.count("act") != 1 \
+                or not all(isinstance(x, ast.FunctionDef) or isinstance(x, ast.Assign) and all(isinstance(t, ast.Name) and t.id != "PARAMS" for t in x.targets) for x in tree.body[1:]):
+            raise ValueError("PARAMS literal first, then constants and functions including when and act")
         self.space = ast.literal_eval(tree.body[0].value)
         if not isinstance(self.space, dict) or not 2 <= len(self.space) <= 8 or any(not isinstance(k, str) or not isinstance(v, (list, tuple)) or len(v) != 2 or not all(isinstance(x, (int, float)) and math.isfinite(x) for x in v) or v[0] >= v[1] for k, v in self.space.items()):
             raise ValueError("PARAMS needs 2-8 finite ranges")
@@ -136,12 +140,12 @@ class Runner:
             self.serial, self.tick = state["serial"], state.get("tick", 0)
             self.failed, self.missed = state.get("failures", 0), state.get("credit_missed", 0)
             for v in state["versions"]:
-                self.add(v["source"], v)
+                self.add(v["source"], v if "hist" in v else v | {"attempts": 0, "wins": 0, "score": 0.0, "hist": {}})
 
     def add(self, source, state=None):
         box = Sandbox(source)
         lo, hi = np.array(list(box.space.values()), float).T
-        v = state or {"source": source, "mean": ((lo + hi) / 2).tolist(), "std": ((hi - lo) / 2).tolist(), "attempts": 0, "wins": 0, "score": 0.0, "batch": []}
+        v = state or {"source": source, "mean": ((lo + hi) / 2).tolist(), "std": ((hi - lo) / 2).tolist(), "attempts": 0, "wins": 0, "score": 0.0, "batch": [], "hist": {}}
         self.versions.append(v | {"sandbox": box})
         if state is None:
             self.persist()
@@ -189,6 +193,7 @@ class Runner:
         v["attempts"] += 1
         v["wins"] += a["outcome"] > 0
         v["score"] += a["outcome"]
+        v["hist"][str(a["outcome"])] = v["hist"].get(str(a["outcome"]), 0) + 1
         v["batch"].append({k: a[k] for k in ("params", "outcome", "id")})
         if len(v["batch"]) == 24:
             self.refit(v)
@@ -216,6 +221,8 @@ class Runner:
             v = self.versions[a["version"]]
             v["wins"] += int(a["outcome"] > 0) - int(old > 0)
             v["score"] += a["outcome"] - old
+            v["hist"][str(old)] -= 1
+            v["hist"][str(a["outcome"])] = v["hist"].get(str(a["outcome"]), 0) + 1
             for b in v["batch"]:
                 if b["id"] == a["id"]:
                     b["outcome"] = a["outcome"]
@@ -227,8 +234,12 @@ class Runner:
         self.record(a)
         return a
 
+    def top(self):
+        tier = max((float(k) for v in self.versions for k, c in v["hist"].items() if c > 0), default=0.0)
+        return [sum(c for k, c in v["hist"].items() if float(k) >= tier / 2) if tier > 0 else 0 for v in self.versions]
+
     def live(self):
-        rate = [(v["wins"] + 1) / (v["attempts"] + 2) for v in self.versions]
+        rate = [(w + 1) / (v["attempts"] + 2) for w, v in zip(self.top(), self.versions)]
         best = max([r for r, v in zip(rate, self.versions) if v["attempts"] >= 30] or [0.0])
         return [j for j, v in enumerate(self.versions) if v["attempts"] < 300 or rate[j] >= 0.25 * best]
 
@@ -270,7 +281,8 @@ class Runner:
                     eligible = [j for j in live_v if self.versions[j]["sandbox"].call("when", see, {}, dict(zip(self.versions[j]["sandbox"].space, self.versions[j]["mean"])))]
                     if not eligible:
                         continue
-                    j = max(eligible, key=lambda j: self.rng.beta(1 + self.versions[j]["wins"], 1 + self.versions[j]["attempts"] - self.versions[j]["wins"]))
+                    w = self.top()
+                    j = max(eligible, key=lambda j: self.rng.beta(1 + w[j], 1 + self.versions[j]["attempts"] - w[j]))
                     v = self.versions[j]
                     if self.rng.random() < self.rho:
                         lo, hi = np.array(list(v["sandbox"].space.values()), float).T
@@ -307,7 +319,7 @@ class Runner:
         return pads, used, teach, mask
 
     def stats(self):
-        return {"failures": self.failed, "credit_missed": self.missed, "active": sum(a is not None for a in self.active), "coach_error": getattr(self.coach, "error", None), "versions": [{"attempts": v["attempts"], "wins": v["wins"], "mean_score": v["score"] / max(1, v["attempts"]), "mean": v["mean"], "std": v["std"], "call_ms": v["sandbox"].ms} for v in self.versions]}
+        return {"failures": self.failed, "credit_missed": self.missed, "active": sum(a is not None for a in self.active), "coach_error": getattr(self.coach, "error", None), "versions": [{"attempts": v["attempts"], "top": w, "hist": v["hist"], "mean": v["mean"], "std": v["std"], "call_ms": v["sandbox"].ms} for w, v in zip(self.top(), self.versions)]}
 
     def close(self):
         for i in range(self.n):

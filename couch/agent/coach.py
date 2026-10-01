@@ -102,8 +102,8 @@ class Coach:
         for attempt in range(2):
             try:
                 answer = self.s2.ask(text, frames, effort=self.effort).result(600)
-                if not isinstance(answer, dict) or not isinstance(answer.get("source"), str) or not isinstance(answer.get("why"), str):
-                    raise ValueError("reply must contain source and why strings")
+                if not isinstance(answer, dict) or not isinstance(answer.get("source"), str):
+                    raise ValueError("reply must contain a source string")
                 Sandbox(answer["source"])
                 return answer
             except Exception as e:
