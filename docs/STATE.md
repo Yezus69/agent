@@ -51,6 +51,11 @@ Sol xhigh and Astra xhigh audited the tree independently; both: NO. Verified def
   the star floats ~430 above the ground there, out of a single jump's reach). First time the agent reached the star.
   P2's first film-informed revision (Astra): uses the red coin on top of the post (coins +2, HUD-verified) as the on-top step,
   then the pound pose, the post visibly sinking (clip), beside the star beyond the broken gate.
+- 14:40-16:20: P3 4 more releases (#6-#9); after #8 (e00_00028) Mario walked through the broken gate into the pen 217 ticks
+  after the release and stood under the star (xz 11 units), wall-kicked once (y 841) and left: the star is out of a jump's reach
+  there. System 2's 45-min revisions churn (15:27 had the gate-break clip and the star step; 16:12 dropped both: its films pick
+  lives by furthest verified condition and no release was ever verified). Revisions now every 90 min. P2 stalled on its own
+  state (0 pounds in 70 min) and restarts as a fork of P3's state (policy, judge, programs, chain; its own seed). 16:25.
 - Disk filled to 0 bytes at 08:15 and crashed both arms; episode frames of finished runs and an old learn cache were deleted.
 - Releases so far (eval telemetry): 3 (P2b e08_00011, P3 e05_00007, P3 e19_00010); after each Mario never came within 660 units of
   the star (drops into the pit, learned route back up). Relaunch with lookahead 2 so the star's condition/potential is live once seen.
