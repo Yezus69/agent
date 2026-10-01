@@ -380,9 +380,9 @@ def test_lagged_update_equivalent(monkeypatch, explicit_h):
     current = delayed.buf
     captured, update = [], delayed._update
 
-    def spy(v):
-        captured.append((v.clone(), delayed.h0.clone(), delayed.hp0.clone(), torch.stack([row[3] for row in delayed.buf])))
-        return update(v)
+    def spy(v, buf, h0, hp0, rows):
+        captured.append((v.clone(), h0.clone(), hp0.clone(), torch.stack([row[3] for row in buf])))
+        return update(v, buf, h0, hp0, rows)
 
     monkeypatch.setattr(delayed, "_update", spy)
     expected = immediate.update(bootstrap)

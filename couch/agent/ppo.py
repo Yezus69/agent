@@ -1,4 +1,5 @@
 import copy
+import threading
 from collections import deque
 
 import torch
@@ -77,6 +78,7 @@ class PPO:
         self.teach_w = teach_w
         self.history, self.rows, self.sil = deque(), [], deque()
         self.history_bytes, self.sil_bytes, self.sil_cap, self.sil_limit = 0, 0, 400, 1_500_000_000
+        self.worker, self.results = None, deque()
 
     def start(self, h, hp):
         self._states()
@@ -135,17 +137,18 @@ class PPO:
             self.sil_bytes -= self._bytes(self.sil.popleft())
 
     @torch.no_grad()
-    def _states(self, y=None):
-        if not any(missing for _, missing in self.rows):
+    def _states(self, y=None, buf=None, h0=None, rows=None):
+        buf, h0, rows = (self.buf, getattr(self, "h0", None), self.rows) if rows is None else (buf, h0, rows)
+        if not any(missing for _, missing in rows):
             return
         if y is None:
-            tok, prev, _, _, _, _, _, first, _, goal, *_ = [torch.stack(x) for x in zip(*self.buf)]
-            y, _ = self.net.features(tok, prev, goal, self.h0, first)
-        hs = torch.cat([self.h0, y[:-1]]).detach().cpu()
-        for t, (row, missing) in enumerate(self.rows):
+            tok, prev, _, _, _, _, _, first, _, goal, *_ = [torch.stack(x) for x in zip(*buf)]
+            y, _ = self.net.features(tok, prev, goal, h0, first)
+        hs = torch.cat([h0, y[:-1]]).detach().cpu()
+        for t, (row, missing) in enumerate(rows):
             if missing:
                 row["h"].copy_(hs[t])
-        self.rows = [(row, False) for row, _ in self.rows]
+        rows[:] = [(row, False) for row, _ in rows]
 
     def keep(self, i, n):
         if not 0 < n <= self.H:
@@ -190,26 +193,27 @@ class PPO:
         self.opt.step()
         return {"sil_loss": float(loss.detach()), "sil_adv": float((adv.detach() * m).sum() / n)}
 
-    def update(self, v_last):
+    def update(self, v_last, wait=True):
         if not self.lag:
-            stats = self._update(v_last)
+            stats = self._update(v_last, self.buf, self.h0, self.hp0, self.rows)
             self.sealed = True
             return stats
         self._states()
         current = self.buf, self.h0, self.hp0, self.rows
-        stats = None
-        if self.previous is not None:
-            self.buf, self.h0, self.hp0, self.rows = self.previous
-            try:
-                stats = self._update(current[0][0][4])
-            finally:
-                self.buf, self.h0, self.hp0, self.rows = current
-        self.previous, self.sealed = current, True
-        return stats
+        job, self.previous, self.sealed = self.previous, current, True
+        if job is None:
+            return None
+        if wait:
+            return self._update(current[0][0][4], *job)
+        if self.worker is not None:
+            self.worker.join()
+        self.worker = threading.Thread(target=lambda: self.results.append(self._update(current[0][0][4], *job)), daemon=True)
+        self.worker.start()
+        return None
 
-    def _update(self, v_last):
-        tok, prev, act, lp, v, r, done, first, on, goal, event, floor, stay, far = [torch.stack(x) for x in zip(*self.buf)]
-        teach, teach_mask = [torch.stack([row[k] for row, _ in self.rows]).to(tok.device) for k in ("teach", "teach_mask")]
+    def _update(self, v_last, buf, h0, hp0, rows):
+        tok, prev, act, lp, v, r, done, first, on, goal, event, floor, stay, far = [torch.stack(x) for x in zip(*buf)]
+        teach, teach_mask = [torch.stack([row[k] for row, _ in rows]).to(tok.device) for k in ("teach", "teach_mask")]
         target, valid = future(event, done)
         am = valid.float() * on[..., None]
         an = am.sum().clamp(min=1)
@@ -227,12 +231,12 @@ class PPO:
             sd = (((adv - mu) ** 2 * m).sum() / n).sqrt()
             adv = (adv - mu) / (sd + 1e-6)
         with torch.no_grad():
-            s0, b0, _ = unroll(self.prior, tok, prev, self.hp0, first, goal)
+            s0, b0, _ = unroll(self.prior, tok, prev, hp0, first, goal)
         stats = {}
         self.net.train()
         for _ in range(self.epochs):
-            s, b, val, ahead, y = unroll(self.net, tok, prev, self.h0, first, goal, aux=True, states=True)
-            self._states(y)
+            s, b, val, ahead, y = unroll(self.net, tok, prev, h0, first, goal, aux=True, states=True)
+            self._states(y, buf, h0, rows)
             now = logp(s, b, act, floor, prev, stay)
             ratio = torch.ones_like(now)
             ratio[on] = (now[on] - lp[on]).exp()

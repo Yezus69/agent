@@ -1,4 +1,5 @@
 import json
+import threading
 
 import numpy as np
 import pytest
@@ -285,9 +286,9 @@ def test_fly_verification_before_update(tmp_path, monkeypatch, pipe):
     chain, captured, kept = Confirm(), [], []
     update, keep = ppo._update, ppo.keep
 
-    def spy_update(v):
-        captured.append(torch.stack([row[5] for row in ppo.buf]))
-        return update(v)
+    def spy_update(v, buf, h0, hp0, rows):
+        captured.append(torch.stack([row[5] for row in buf]))
+        return update(v, buf, h0, hp0, rows)
 
     def spy_keep(i, n):
         kept.append((i, n, ppo.history[1]["r"].item()))
@@ -410,3 +411,32 @@ def test_relabel_reads_changes_and_refits(tmp_path):
     assert fit["live"] == 8 and fit["base"] == 8 and (r.reader is not None) == fit["accepted"]
     back = Relabel(s2, [], tmp_path / "hud", device="cpu")
     assert len(back.rows) == 8 and len(back.jpgs) == 8
+
+
+def test_fly_background_learner(tmp_path, monkeypatch):
+    from couch.agent.play import fly
+    from couch.agent.policy import Policy
+    from couch.agent.ppo import PPO
+
+    torch.manual_seed(0)
+    T, n = 300, 3
+    w = World(n, T)
+    w.course[5:, :2] = True
+    w.coins[:, 0] = np.arange(T) // 25
+    env = FakeEnv(w, tmp_path, T)
+    net = Policy(BUTTONS, torch.zeros(768), torch.randn(768, 8) * 0.05, emb=16, hid=32)
+    ppo = PPO(net, T=32, lag=1)
+    before = {k: v.clone() for k, v in net.state_dict().items()}
+    acted = []
+    sample = Policy.sample
+
+    def spy(*a, **k):
+        acted.append(threading.current_thread() is threading.main_thread())
+        return sample(*a, **k)
+
+    monkeypatch.setattr(Policy, "sample", staticmethod(spy))
+    monkeypatch.setattr("couch.agent.play.roundtrip", lambda frames: frames)
+    fly(env, tmp_path, 5, net, film=0, device="cpu", eyes=Eyes(), ppo=ppo, task=Task(n, w.read, tmp_path / "visits.jsonl", arm=10), background=True)
+    rows = [json.loads(l) for l in open(tmp_path / "log.jsonl") if '"update"' in l]
+    assert ppo.updates >= 3 and ppo.updates - 1 <= len(rows) <= ppo.updates and all(acted)
+    assert any(not torch.equal(before[k], v) for k, v in net.state_dict().items())

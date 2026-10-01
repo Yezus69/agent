@@ -246,7 +246,7 @@ if __name__ == "__main__":
         if args.learn:
             from couch.agent.ppo import PPO
 
-            ppo = PPO(net, T=args.rollout, lr=args.lr, beta_off=args.beta_off, gamma=args.gamma, lag=int(args.verify), teach_w=args.teach_w)
+            ppo = PPO(net, T=args.rollout, lr=args.lr, beta_off=args.beta_off, gamma=args.gamma, lag=int(args.verify or args.realtime), teach_w=args.teach_w)
         if args.task:
             from couch.agent.hud import Reader
             from couch.agent.reward import Task
@@ -301,7 +301,7 @@ if __name__ == "__main__":
             if coach and not program.versions:
                 coach.request(program)
         out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=watch, ppo=ppo, task=task, save=args.learn, delay=args.delay, hold=args.hold, babble=args.babble,
-                  chain=chain, refit=0.0 if args.no_s2 else args.refit, revise=0.0 if args.no_s2 else args.revise, base=Policy.load(args.base, "cuda") if args.base else None, own=args.own, pipe=args.pipe, restart=args.restart if args.task else 0, distill=args.distill, program=program)
+                  chain=chain, refit=0.0 if args.no_s2 else args.refit, revise=0.0 if args.no_s2 else args.revise, base=Policy.load(args.base, "cuda") if args.base else None, own=args.own, background=args.realtime, pipe=args.pipe, restart=args.restart if args.task else 0, distill=args.distill, program=program)
         if chain is not None:
             chain.close()
         if args.realtime:

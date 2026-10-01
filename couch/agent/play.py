@@ -130,7 +130,7 @@ def log(run, row):
         fh.write(json.dumps(row) + "\n")
 
 
-def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None, ppo=None, task=None, save=None, save_every=20, delay=0, hold=0.0, babble=0.0, chain=None, refit=0.0, revise=0.0, keep=600, snap=10.0, pipe=False, base=None, own=0.5, restart=0, program=None, distill=0.0):
+def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None, ppo=None, task=None, save=None, save_every=20, delay=0, hold=0.0, babble=0.0, chain=None, refit=0.0, revise=0.0, keep=600, snap=10.0, pipe=False, base=None, own=0.5, restart=0, program=None, distill=0.0, background=False):
     if pipe and (delay or hold):
         raise ValueError("pipe does not combine with delay or hold")
     if program is not None and (delay or hold):
@@ -140,6 +140,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
     buttons = getattr(env, "buttons", ())
     bab = Babble(n, env.factors, [b.startswith("C_") for b in buttons] + [False] * (len(env.factors) - 1 - len(buttons)), babble, seed) if babble else None
     assert tuple(net.buttons) == tuple(env.buttons), (net.buttons, env.buttons)
+    actor = __import__("copy").deepcopy(net).eval() if ppo and background else net
     eyes = eyes or Eyes(dev, env.frame_hw, batch_size=n)
     rec = Recorder(run, n, film, stride, {"policy": str(getattr(net, "path", "")), "temperature": temperature})
     gen = torch.Generator(dev).manual_seed(seed)
@@ -192,7 +193,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             seen = seen.cpu().numpy()
             sync()
             c1 = time.perf_counter()
-            tok = net.tokens(patches)
+            tok = actor.tokens(patches)
             confirmations = []
             program_hits = np.zeros(n, bool)
             if task:
@@ -219,7 +220,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     program_hits[i] = bool(a) and reward > 0
                     if a and distill and task.hud["star"][i]:
                         wins.append((i, a))
-            st, bt, v, h2 = net.step(tok, prev, goal, h)
+            st, bt, v, h2 = actor.step(tok, prev, goal, h)
             near = chain.near >= 0.5 if chain is not None else np.ones(n, bool)
             fl = torch.full((n,), getattr(net, "floor", 0.0), device=dev, dtype=torch.float32)
             sy = torch.as_tensor(getattr(net, "stay", 0.0) * near, device=dev, dtype=torch.float32)
@@ -247,12 +248,17 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     else:
                         log(run, {"late_missed": {"env": int(i), "back": int(back), "reward": float(reward)}})
                 if ready:
-                    stats = ppo.update(v)
+                    ppo.results.append(ppo.update(v, wait=not background))
                     fresh = True
-                    if stats is not None:
-                        log(run, {"minutes": round((time.time() - t0) / 60, 1), "update": ppo.updates} | stats | task.stats())
-                        if save and ppo.updates % save_every == 0:
-                            net.save(save)
+                while ppo.results:
+                    stats = ppo.results.popleft()
+                    if stats is None:
+                        continue
+                    if background:
+                        actor.load_state_dict(net.state_dict())
+                    log(run, {"minutes": round((time.time() - t0) / 60, 1), "update": ppo.updates} | stats | task.stats())
+                    if save and ppo.updates % save_every == 0:
+                        net.save(save)
                 if pending is not None and chain is not None:
                     immediate = ev.copy()
                     for i, *_ in confirmations:
@@ -346,6 +352,8 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
         for i in range(n):
             rec.close(i, {"ticks": int(etick[i]), "censored": True})
         rec.saver.shutdown()
+        if ppo and ppo.worker is not None:
+            ppo.worker.join()
         if ppo and save:
             net.save(save)
     return {"episodes": done, "lat_ms": lats}
