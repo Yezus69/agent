@@ -12,7 +12,9 @@ Objective chain: {conditions}
 Fitted objects: {objects}
 Controller button names: {buttons}
 {api}
-Write a practice program that makes the hard step of this objective happen as often as possible.
+Write a practice program that makes the hard step of this objective happen as often as possible, and that carries the objective through to the
+end: once the hard step has worked (the next visible condition holds), it steers to the reward or exit that the objective names (using the fitted
+detectors) and collects it, instead of handing control back.
 Design for imperfect perception: the detectors are coarse (16-pixel grid) and can drop out or fire on look-alikes, and fine contact (standing on,
 touching, being exactly above something) is not reliably visible. Prefer attempts that stay productive when perception is wrong, for example
 repeating a whole interaction cycle in place a few times before re-aligning, and avoid steering on noisy signals during the precise moment.
