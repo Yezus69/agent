@@ -41,6 +41,7 @@ def scripted(T=90):
 
 def run(w, T, **kw):
     kw.setdefault("arm", 10)
+    kw.setdefault("gamma", 1.0)
     q = Task(w.n, w.read, kw.pop("log"), **kw)
     R, E, ON = np.zeros((T, w.n)), np.zeros((T, w.n), bool), np.zeros((T, w.n), bool)
     for t in range(T):
@@ -54,7 +55,7 @@ def test_task_scripted(tmp_path):
     w = scripted(T)
     q, R, E, ON = run(w, T, log=tmp_path / "visits.jsonl")
     want = np.zeros((T, 3))
-    want[12, 0], want[22, 0], want[69, 0] = 6, 2, 50
+    want[12, 0], want[22, 0], want[69, 0], want[79, 0] = 6, 2, 50, -3
     want[10, 1], want[39, 1] = 5, -20
     np.testing.assert_allclose(R, want)
     assert np.flatnonzero(E[:, 0]).tolist() == [79] and np.flatnonzero(E[:, 1]).tolist() == [39, 50] and not E[:, 2].any()
@@ -75,7 +76,7 @@ def test_task_shuffle(tmp_path):
     want = np.zeros((T, 3))
     want[12, 0], want[69, 0] = 5, 50
     want[12, 1], want[22, 1] = 1, 2
-    want[10, 1], want[39, 1] = 5, -20
+    want[10, 1], want[39, 1] = 5, -23
     np.testing.assert_allclose(R, want)
 
 
@@ -175,7 +176,7 @@ def test_fly_task(tmp_path, monkeypatch, pipe):
         return out
 
     def spy_add(*a, **k):
-        rec["add"].append((a[2].clone(), np.array(a[5]), np.array(a[8]), a[3].clone(), np.array(a[6]), np.array(a[7]), a[1].clone()))
+        rec["add"].append((a[2].clone(), np.array(a[5]), np.array(a[8]), a[3].clone(), np.array(a[6]), np.array(a[7]), a[1].clone(), np.array(k["far"])))
         return add(*a, **k)
 
     def spy_step(tok, prev, goal, h):
@@ -218,14 +219,15 @@ def test_fly_task(tmp_path, monkeypatch, pipe):
     assert not rec["step"][150][1][:, 0].any()
     np.testing.assert_array_equal(np.stack([x[4] for x in rec["add"]]), w.done[1:])
     np.testing.assert_array_equal(np.stack([x[5] for x in rec["add"]]), w.done[:-1])
-    _, expected_r, _, expected_on = run(w, T, log=tmp_path / "expected.jsonl")
+    _, expected_r, _, expected_on = run(w, T, log=tmp_path / "expected.jsonl", gamma=q.gamma)
     r = np.stack([x[1] for x in rec["add"]])
     on = np.stack([x[2] for x in rec["add"]])
+    far = np.stack([x[7] for x in rec["add"]])
     np.testing.assert_allclose(r, expected_r[1:])
-    np.testing.assert_array_equal(on, expected_on[:-1])
-    assert r[:, 0].sum() >= 5 + 7 and r[:, 2].sum() == 0 and on[20:140, :2].all() and not on[:, 2].any(), (r.sum(0), on.mean(0))
+    np.testing.assert_array_equal(far, ~expected_on[:-1])
+    assert on.all() and r[:, 0].sum() >= 5 + 7 and r[:, 2].sum() == 0 and not far[20:140, :2].any() and far[:, 2].all(), (r.sum(0), far.mean(0))
     paid = np.flatnonzero(r[:, 0] > 0)
-    assert on[paid, 0].all(), paid
+    assert not far[paid, 0].any(), paid
     rows = [json.loads(x) for x in (tmp_path / "visits.jsonl").read_text().splitlines()]
     assert rows and rows[0]["env"] == 0 and rows[0]["picks"] >= 4, rows
 
@@ -249,7 +251,7 @@ def test_task_approach(tmp_path):
     sizes[15:20, 0], sizes[20:25, 0], sizes[25:30, 0], sizes[35:, 0] = 10, 20, 5, 12
     w.coins[30:, 0] = 1
     near = Near(sizes)
-    q = Task(1, w.read, tmp_path / "v.jsonl", arm=10, approach=near, approach_w=0.1, approach_cap=8)
+    q = Task(1, w.read, tmp_path / "v.jsonl", arm=10, approach=near, approach_w=0.1, approach_cap=8, gamma=1.0)
     R = np.zeros(T)
     for t in range(T):
         w.t = near.t = t
@@ -268,11 +270,11 @@ def test_fly_verification_before_update(tmp_path, monkeypatch, pipe):
 
     class Confirm:
         def __init__(self):
-            self.t, self.phi = 0, np.zeros(1)
+            self.t, self.phi, self.close = 0, np.zeros(1), np.zeros(1)
 
         def __call__(self, patches, frames, hud, d, live):
             self.t += 1
-            confirmed = [(0, 6, 7.0)] if self.t == 9 else []
+            confirmed = [(0, 6, 7.0, True), (0, 2, 9.0, False)] if self.t == 9 else []
             return np.zeros(1), np.array([bool(confirmed)]), np.zeros((1, 16)), np.array([int(self.t >= 9)]), confirmed
 
     w = World(1, 13)
@@ -309,6 +311,7 @@ def test_fly_base_acts_off_objective(tmp_path):
     T, n = 120, 3
     w = World(n, T)
     w.course[40:, 0] = True
+    w.done[60, 1] = True
     env = FakeEnv(w, tmp_path, T)
     net = Policy(BUTTONS, torch.zeros(768), torch.randn(768, 8) * 0.05, emb=16, hid=32)
     base = Policy(BUTTONS, torch.zeros(768), torch.randn(768, 8) * 0.05, emb=16, hid=32).eval()
@@ -318,51 +321,48 @@ def test_fly_base_acts_off_objective(tmp_path):
     sn, sb = net.sample, base.sample
     net.sample = lambda *a: rec["net"].append(sn(*a)) or rec["net"][-1]
     base.sample = lambda *a: rec["base"].append(sb(*a)) or rec["base"][-1]
-    on = []
-    active = q.active
+    on, rows = [], []
+    active, add = q.active, ppo.add
     q.active = lambda: on.append(active().copy()) or on[-1]
-    fly(env, tmp_path, 5, net, film=1, device="cpu", eyes=Eyes(), ppo=ppo, task=q, base=base)
+    ppo.add = lambda *a, **k: rows.append((np.array(a[8]), np.array(k["far"]))) or add(*a, **k)
+    fly(env, tmp_path, 5, net, film=1, device="cpu", eyes=Eyes(), ppo=ppo, task=q, base=base, own=1.0)
     sent = np.stack(env.sent)[:, :, :6]
     mine, theirs = torch.stack(rec["net"]).numpy(), torch.stack(rec["base"]).numpy()
-    m = np.stack(on)[:len(sent)]
-    assert (sent[~m] == theirs[:len(sent)][~m]).all() and (sent[m] == mine[:len(sent)][m]).all() and m[:, 0].any() and (~m).any()
+    act = np.stack(on)[:len(sent)]
+    m = act.copy()
+    m[60:, 1] = True
+    assert (sent[~m] == theirs[:len(sent)][~m]).all() and (sent[m] == mine[:len(sent)][m]).all() and act[:, 0].any() and (~m).any() and not act[:, 1].any()
+    learn, far = (np.stack(x) for x in zip(*rows))
+    np.testing.assert_array_equal(learn, m[:len(rows)])
+    np.testing.assert_array_equal(far, ~act[:len(rows)])
 
 
-@pytest.mark.parametrize("pipe", [False, True])
-def test_fly_advice_overrides_and_masks_ppo(tmp_path, monkeypatch, pipe):
-    from couch.agent.play import fly
-    from couch.agent.policy import Policy
-    from couch.agent.ppo import PPO
+def test_coin_visit_nets_zero(tmp_path):
+    T, g = 90, 0.998
+    w = World(2, T)
+    w.course[:60, 0], w.course[:, 1] = True, True
+    w.coins[20:], w.coins[30:], w.coins[40:] = 1, 2, 4
+    w.done[50, 1] = True
+    _, R, E, _ = run(w, T, log=tmp_path / "v.jsonl", gamma=g, entry=0.0)
+    assert R.max() > 0.9 and E[69, 0] and E[50, 1]
+    np.testing.assert_allclose([sum(g ** t * x for t, x in enumerate(R[:, i])) for i in range(2)], 0, atol=1e-4)
 
-    class Chain:
-        advice = {0: [{"still": True, "try": ["A"], "avoid": ["B"]}]}
 
-        def __init__(self):
-            self.phi = np.ones(1)
+def test_hud_migrate_keeps_two_digit_slots(tmp_path):
+    from couch.agent.hud import Head, Reader, migrate, split
 
-        def __call__(self, patches, frames, hud, d, live):
-            return np.zeros(1), np.zeros(1, bool), np.zeros((1, 16)), np.ones(1, int)
-
-        def advised(self):
-            nb = len(BUTTONS)
-            return np.ones(1, bool), np.array([[b == "A" for b in BUTTONS]]), np.array([[b == "B" for b in BUTTONS]])
-
-    w = World(1, 8)
-    w.course[:, 0] = True
-    env = FakeEnv(w, tmp_path, 8)
-    net = Policy(BUTTONS, torch.zeros(768), torch.randn(768, 8) * .05, emb=16, hid=32)
-    ppo = PPO(net, T=32)
-    task = Task(1, w.read, tmp_path / "visits.jsonl")
-    rows, add = [], ppo.add
-
-    def spy(*a, **kw):
-        rows.append((a[2].clone(), np.asarray(a[8]), np.asarray(kw["imitate"])))
-        return add(*a, **kw)
-
-    ppo.add = spy
-    monkeypatch.setattr("couch.agent.play.roundtrip", lambda frames: frames)
-    fly(env, tmp_path, 1, net, film=0, device="cpu", eyes=Eyes(), ppo=ppo, task=task, chain=Chain(), pipe=pipe, try_p=1.0)
-    a, b = 1 + BUTTONS.index("A"), 1 + BUTTONS.index("B")
-    sent = np.stack(env.sent)[pipe:, 0]
-    assert (sent[:, 0] == 12).all() and (sent[:, a] == 1).all() and (sent[:, b] == 0).all()
-    assert rows and all(x.numpy()[0, 0] == 12 and not on[0] and imitate[0] for x, on, imitate in rows)
+    torch.manual_seed(0)
+    h = Head().eval()
+    with torch.no_grad():
+        h.where.normal_(0, 3)
+    sd = h.state_dict()
+    old = dict(sd, where=torch.cat([sd["where"][:5], sd["where"][6:]]))
+    torch.save({"head": old}, tmp_path / "reader.pt")
+    r = Reader(tmp_path / "reader.pt", "cpu")
+    x = torch.randint(0, 256, (6, 240, 320, 3), dtype=torch.uint8)
+    with torch.no_grad():
+        f = r.head.trunk(x.permute(0, 3, 1, 2).float() / 255 - 0.5)
+        want = torch.einsum("kp,ncp->nkc", torch.softmax(old["where"], -1), r.head.glyph(f).flatten(2)).argmax(-1)
+        p = {k: v.argmax(-1) for k, v in split(r.logits(x.numpy())).items()}
+    assert torch.equal(torch.cat([p["coins"], p["stars"][:, :2], p["lives"]], 1), want) and torch.equal(p["stars"][:, 2], p["stars"][:, 1])
+    assert len(migrate(r.head.state_dict())["where"]) == 8

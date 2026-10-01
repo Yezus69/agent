@@ -267,3 +267,25 @@ def test_live_smoke(tmp_path):
         print(f"boot {boot_s:.2f}s tick {ms:.2f}ms reset {reset_s:.2f}s")
     finally:
         ad.close()
+
+
+def test_carry_save_on_equal_stars(tmp_path):
+    from couch.adapter.fleet import carry_save, saved_stars
+
+    def save(path, stars, tag):
+        f = bytearray(0x38)
+        f[12:12 + stars], f[40] = b"\x01" * stars, tag
+        f[0x34:0x36] = b"AD"
+        f[0x36:0x38] = (sum(f[:0x36]) & 0xFFFF).to_bytes(2, "little")
+        path.write_bytes(bytes(f))
+        return path
+
+    src, dst, new = save(tmp_path / "a.bin", 2, 1), save(tmp_path / "b.bin", 2, 2), tmp_path / "new" / "c.bin"
+    carry_save(src, dst)
+    assert dst.read_bytes() == src.read_bytes() and saved_stars(dst) == 2
+    carry_save(save(src, 1, 3), dst)
+    assert saved_stars(dst) == 2
+    carry_save(tmp_path / "missing.bin", new)
+    assert not new.exists()
+    carry_save(src, new)
+    assert saved_stars(new) == 1

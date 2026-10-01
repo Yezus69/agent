@@ -220,7 +220,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     if a and distill and task.hud["star"][i]:
                         wins.append((i, a))
             st, bt, v, h2 = net.step(tok, prev, goal, h)
-            near = chain.phi >= 0.5 if chain is not None else np.ones(n, bool)
+            near = chain.close >= 0.5 if chain is not None else np.ones(n, bool)
             fl = torch.full((n,), getattr(net, "floor", 0.0), device=dev, dtype=torch.float32)
             sy = torch.as_tensor(getattr(net, "stay", 0.0) * near, device=dev, dtype=torch.float32)
             act = net.sample(st, bt, temperature, gen, fl, prev, sy)

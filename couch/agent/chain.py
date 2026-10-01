@@ -668,7 +668,7 @@ class Chain:
         for k in self.names:
             if k in self.lab.objs:
                 self.lab.objs[k]["fit"] = True
-        self.phi, self.bank, self.debt = np.zeros(n), np.zeros(n), np.zeros(n)
+        self.phi, self.bank, self.debt, self.close = np.zeros(n), np.zeros(n), np.zeros(n), np.zeros(n)
         for p in stores:
             self.lab.load(p)
         if not taken and self.run is not None and (self.run / "taken.json").exists():
@@ -827,7 +827,7 @@ class Chain:
                             self.wait[i] = self.cool
                     if hit:
                         fired.append(k)
-                if self.verify and self.probe and len(self.probes[i]) < 3 and self.wait[i] <= 0 and not d[i] and self.phi[i] >= 0.5 and self.lab.s2 is not None:
+                if self.verify and self.probe and len(self.probes[i]) < 3 and self.wait[i] <= 0 and not d[i] and self.close[i] >= 0.5 and self.lab.s2 is not None:
                     ks = [k for k in nxt if self.t - self.seen[i, c["obj"][k]] <= self.recent
                           and (conds[k]["kind"] == "frame" or self.age[i] > self.lag) and k not in [x[1] for x in self.probes[i] + [self.pending[i] or (0, -1)]]]
                     if ks:
@@ -863,7 +863,8 @@ class Chain:
                 for j, v in vs.items():
                     if v >= 0.8 and j not in self.anchor[i]:
                         self.anchor[i][j] = (np.array(frames[i]), patches[i].half().cpu().numpy())
-                self.phi[i] = max((v * 2.0 ** (ks[j] - self.stage[i]) for j, v in vs.items()), default=0.0)
+                self.close[i] = max(vs.values(), default=0.0)
+                self.phi[i] = max((v * self.pay(c, ks[j]) / self.top for j, v in vs.items()), default=0.0)
                 if not d[i]:
                     r[i] += self.gamma * (self.bank[i] + self.pw * self.phi[i]) - p0
             goal[i] = c["goal"][min(self.stage[i], K - 1)]

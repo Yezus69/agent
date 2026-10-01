@@ -157,7 +157,7 @@ def test_future_windows():
     assert not valid[-1, 0].any()
 
 
-def rollout(ppo, T=6, B=2, explicit_h=True, on=True):
+def rollout(ppo, T=6, B=2, explicit_h=True, on=True, far=None):
     net = ppo.net
     tok, prev, goal, h, first = inputs(net, T, B)
     ppo.start(h, h + 1)
@@ -171,7 +171,7 @@ def rollout(ppo, T=6, B=2, explicit_h=True, on=True):
             r = torch.arange(B).float() + t
             done = torch.full((B,), t == T // 2, dtype=torch.bool)
             event = torch.full((B,), t == T - 1, dtype=torch.bool)
-            ppo.add(tok[t], prev[t], act, logp(s, b, act), v, r, done, first[t], torch.full((B,), on), goal[t], event=event, h=before if explicit_h else None)
+            ppo.add(tok[t], prev[t], act, logp(s, b, act), v, r, done, first[t], torch.full((B,), on), goal[t], event=event, h=before if explicit_h else None, far=None if far is None else torch.full((B,), far))
             rows.append((before, r, done, act))
     return rows
 
@@ -264,6 +264,17 @@ def test_off_ticks_prior_regularization():
     assert ppo.net.stick.bias[0] < before[0]
 
 
+@pytest.mark.parametrize("far", [False, True])
+def test_far_ticks_use_off_kl(far):
+    ppo = PPO(policy(), T=6, epochs=1, warm=10, beta_on=0.0)
+    rollout(ppo, far=far)
+    with torch.no_grad():
+        ppo.net.stick.bias[0] += 1
+    before = ppo.net.stick.bias.detach().clone()
+    stats = ppo.update(torch.zeros(2))
+    assert stats["on"] == 12 and bool(ppo.net.stick.bias[0] < before[0]) == far
+
+
 def test_sil_long_segment_start_and_on_mask(monkeypatch):
     ppo = PPO(policy(), T=140, epochs=1, sil_w=0.2)
     rollout(ppo, T=140, B=1)
@@ -299,8 +310,8 @@ def test_add_legacy_goal_and_event_copy():
     ready = ppo.add(tok[0], prev[0], prev[0], torch.zeros(2), torch.zeros(2), [0, 0], [False, False], first[0], [True, True], goal[0], event=event, h=h)
     event.zero_()
     tok.zero_()
-    assert ready and ppo.buf[0][-3].tolist() == [True, False]
-    assert torch.equal(ppo.buf[0][-4], goal[0]) and ppo.history[0]["tok"].abs().sum() > 0
+    assert ready and ppo.buf[0][-4].tolist() == [True, False] and ppo.buf[0][-1].tolist() == [False, False]
+    assert torch.equal(ppo.buf[0][-5], goal[0]) and ppo.history[0]["tok"].abs().sum() > 0
 
 
 def test_floor_sampling_matches_logp():

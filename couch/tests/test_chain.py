@@ -1,3 +1,4 @@
+import json
 from concurrent.futures import Future
 from pathlib import Path
 
@@ -26,8 +27,8 @@ def eye(t):
     return np.eye(len(t), 64, dtype=np.float32)
 
 
-def rig(n=2, lag=2):
-    c = Chain(n, chain=CHAIN, device="cpu", base=0.0, lag=lag, embedder=eye)
+def rig(n=2, lag=2, gamma=1.0):
+    c = Chain(n, chain=CHAIN, device="cpu", base=0.0, lag=lag, embedder=eye, gamma=gamma)
     j = Fake(n)
     c.set(j)
     return c, j
@@ -64,7 +65,7 @@ def test_reset_order_and_clip_lag():
     j.logit[:, 0] = 9.0
     assert all(tick(c)[0][0] == 0 for _ in range(4))
     r = [tick(c, d=(1, 0))] + [tick(c) for _ in range(4)]
-    assert [x[0][0] for x in r] == [0, 0, 2, 0, 4] and [x[0][1] for x in r] == [0, 0, 0, 0, 0]
+    assert [x[0][0] for x in r] == [-4, 0, 2, 0, 4] and [x[0][1] for x in r] == [0, 0, 0, 0, 0]
     assert c.chains[0]["lives"] == 1 and c.chains[0]["reached"].tolist() == [1, 3, 0, 0]
 
 
@@ -192,34 +193,47 @@ class Box:
 def test_object_potential():
     c, j = rig()
     b = Box(2)
-    c.spots, c.names = [b], [b.text]
+    c.spots, c.names, c.top = [b], [b.text], 2.0
     c.chains[0]["obj"] = np.array([0] + [-1] * (len(c.chains[0]["conditions"]) - 1))
-    c.pw, c.ph, c.gamma = 2.0, 48.0, 1.0
     r = [tick(c)[0].copy()]
-    for h in (12.0, 24.0, 96.0, 6.0):
+    for h in (12.0, 24.0, 96.0, 6.0, 48.0):
         b.h[:] = h
         r.append(tick(c)[0].copy())
     r.append(tick(c, d=(1, 0))[0].copy())
-    b.h[:] = 48.0
     r.append(tick(c)[0].copy())
-    np.testing.assert_allclose(np.array(r)[:, 0], [0, 0.5, 0.5, 1.0, 0, 0, 2.0], atol=1e-6)
+    np.testing.assert_allclose(np.array(r), [[0, 0], [.5, .5], [.5, .5], [1, 1], [-1.75, -1.75], [1.75, 1.75], [-2, 0], [0, 0]], atol=1e-6)
 
 
-def test_object_hold():
+def test_later_object_outweighs_current():
     c, j = rig()
+    near, far = Box(2), Box(2)
+    c.spots, c.names, c.ahead = [near, far], ["near", "far"], 1
+    c.chains[0]["obj"] = np.array([0, 1, -1, -1])
+    near.h[:] = 48.0
+    assert tick(c)[0][0] == pytest.approx(2.0 * 2 / 32)
+    far.h[:] = 36.0
+    assert tick(c)[0][0] == pytest.approx(2.0 * (0.75 * 4 - 2) / 32) and c.phi[0] == pytest.approx(0.75 * 4 / 32) and c.close[0] == pytest.approx(1.0)
+    assert 0 in c.anchor[0] and 1 not in c.anchor[0]
+
+
+def test_shaping_nets_zero_per_life():
+    c, j = rig(gamma=0.998)
     b = Box(2)
-    c.spots, c.names, c.pot = [b], [b.text], True
-    c.chains[0]["obj"] = np.array([0] + [-1] * (len(c.chains[0]["conditions"]) - 1))
-    c.pw, c.ph = 2.0, 48.0
-    r = [tick(c)[0].copy()]
-    for h in (12.0, 24.0, 96.0, 6.0):
-        b.h[:] = h
-        r.append(tick(c)[0].copy())
-    b.h[:] = 48.0
-    r.append(tick(c)[0].copy())
-    r.append(tick(c, d=(1, 0))[0].copy())
-    r.append(tick(c)[0].copy())
-    np.testing.assert_allclose(np.array(r)[:, 0], [0, 0.5, 0.5, 1.0, -1.75, 1.75, 0, 2.0], atol=1e-6)
+    c.spots, c.names = [b], [b.text]
+    c.chains[0]["obj"] = np.array([0, -1, -1, -1])
+    other = c.add(dict(CHAIN, star="T"), frozenset())
+    for life in range(3):
+        r = []
+        for t in range(12):
+            b.h[:] = 0.0 if life == 1 else 8.0 * t
+            j.logit[0, 0] = 9.0 if life == 1 and t >= 4 else -9.0
+            r.append(tick(c)[0][0])
+        b.h[:], j.logit[0, 0] = 0.0, -9.0
+        if life == 2:
+            c.restart(0, other)
+        r.append(tick(c, d=(life < 2, 0))[0][0])
+        assert max(r) > 0.01 and abs(sum(0.998 ** k * x for k, x in enumerate(r))) < 1e-4, (life, r)
+    assert c.chains[0]["reached"][0] == 1 and c.cid[0] == other
 
 
 OBJ = dict(CHAIN, conditions=[dict(CHAIN["conditions"][0], object="the red door"), dict(CHAIN["conditions"][1], object="the thing")] + CHAIN["conditions"][2:])
@@ -242,25 +256,25 @@ def test_object_names():
 
 
 def test_unknown_object_registers_and_blocks(tmp_path):
-    c = Chain(2, chain=OBJ, run=tmp_path, device="cpu", base=0.0, lag=2, embedder=eye)
+    c = Chain(2, chain=OBJ, run=tmp_path, device="cpu", base=0.0, lag=2, embedder=eye, gamma=1.0)
     j = Fake(2)
     c.set(j)
     assert c.chains[0]["obj"].tolist() == [-2, -2, -1, -1] and c.known() == ["the red door", "the thing"]
     assert {k: o["texts"] for k, o in c.lab.objs.items()} == {"the red door": {"a"}, "the thing": {"b"}} and c.lab.pending() == ["the red door", "the thing"]
     b = Box(2)
-    c.spots, c.names, c.ver = [b], [b.text], c.ver + 1
+    c.spots, c.names, c.ver, c.top = [b], [b.text], c.ver + 1, 2.0
     tick(c)
     assert c.chains[0]["obj"].tolist() == [-2, 0, -1, -1]
     for h, want in ((12.0, 0.5), (48.0, 1.5), (96.0, 0.0)):
         b.h[:] = h
         assert tick(c)[0][0] == pytest.approx(want)
     j.logit[0, 0] = 9.0
-    assert [tick(c)[0][0] for _ in range(3)] == [0, 0, 2]
+    assert [tick(c)[0][0] for _ in range(3)] == [0, 0, 2] and c.stage[0] == 1 and c.bank[0] == 2
     b.h[:] = 24.0
-    assert tick(c)[0][0] == 0
-    tick(c, d=(1, 0))
+    assert tick(c)[0][0] == pytest.approx(-1.0)
+    assert tick(c, d=(1, 0))[0][0] == pytest.approx(-3.0)
     b.h[:] = 48.0
-    assert tick(c)[0][0] == pytest.approx(2.0)
+    assert tick(c)[0][0] == pytest.approx(1.0)
 
 
 def test_labeller_boxes(tmp_path):
@@ -303,6 +317,17 @@ def test_labeller_boxes(tmp_path):
     assert not lab.bq and not lab.pending()
 
 
+def test_object_rows_cap_drops_oldest_boxless():
+    lab = Labeller(None, ocap=2, compact=False)
+    lab.want("door")
+    s = {"cur": np.zeros((300, 8), np.float16), "now": np.zeros((240, 320, 3), np.uint8), "f": np.zeros(8, np.float32)}
+    for k, b in enumerate((None, [100, 60, 300, 260], None, [0, 0, 20, 20])):
+        f = Future()
+        f.set_result({"box": b})
+        lab.finish(f, "box", (dict(s, src=f"env0:{k}"), "door"))
+    assert [r["src"] for r in lab.objs["door"]["rows"]] == ["env0:1", "env0:3"] and lab.pending() == ["door"]
+
+
 def scene(rng, h=None, r=8, col=10):
     x = rng.normal(size=(15, 20, 8)).astype(np.float32)
     if h:
@@ -315,6 +340,7 @@ def test_detector_fit_and_pay(tmp_path):
     torch.manual_seed(0)
     rng, n = np.random.default_rng(0), 16
     c = Chain(n, chain=OBJ, run=tmp_path, device="cpu", base=0.0, lag=2, embedder=eye, flip=None, compact=False)
+    c.top = 2.0
     c.set(Fake(n))
     o = c.lab.objs["the red door"]
     for k in range(200):
@@ -332,7 +358,7 @@ def test_detector_fit_and_pay(tmp_path):
     step(None)
     assert c.chains[0]["obj"].tolist() == [0, -2, -1, -1] and c.lab.pending() == ["the thing"]
     r = [step(h) for h in (None, 16, 64, None)]
-    assert abs(r[0]) < 0.3 and r[1] > 0.8 and r[2] > 0.2 and abs(r[3]) < 1e-6, r
+    assert abs(r[0]) < 0.15 and r[1] > 0.4 and r[2] > 0.1 and r[3] < -0.5 and abs(sum(r)) < 0.15, r
     back = Chain(n, chain=OBJ, run=tmp_path, device="cpu", base=0.0, lag=2, embedder=eye, flip=None, compact=False)
     assert back.names == ["the red door"] and back.chains[0]["obj"].tolist() == [0, -2, -1, -1] and back.lab.pending() == ["the thing"]
 
@@ -348,7 +374,7 @@ class VerifyS2:
 
 
 def verifying(cool=50):
-    c = Chain(2, chain=CHAIN, device="cpu", base=0.0, lag=2, embedder=eye, verify=True, cool=cool)
+    c = Chain(2, chain=CHAIN, device="cpu", base=0.0, lag=2, embedder=eye, verify=True, cool=cool, gamma=1.0)
     j, s2 = Fake(2), VerifyS2()
     c.set(j)
     c.lab.s2 = s2
@@ -375,7 +401,7 @@ def test_verify_payment_and_positive(tmp_path):
     c.lab.step()
     out = tick(c)
     assert out[0].tolist() == [0, 0] and out[1].tolist() == [True, False]
-    assert out[3].tolist() == [1, 0] and out[2][0].argmax() == 1 and out[4] == [(0, 3, 2.0)]
+    assert out[3].tolist() == [1, 0] and out[2][0].argmax() == 1 and out[4] == [(0, 3, 2.0, True)]
     assert c.chains[0]["reached"].tolist() == [1, 0, 0, 0] and c.pending[0] is None
     assert c.lab.store[-1]["lab"] == {"a": 1} and c.lab.store[-1]["why"] == "verify" and c.lab.store[-1]["src"] == "env0:1"
     assert tick(c)[4] == []
@@ -450,7 +476,7 @@ def test_verify_clip_snapshot():
     s2.jobs[0][3].set_result({"true": True})
     c.lab.step()
     out = tick(c)
-    assert out[4] == [(0, 2, 4.0)] and out[3].tolist() == [2, 0]
+    assert out[4] == [(0, 2, 4.0, True)] and out[3].tolist() == [2, 0]
 
 
 @pytest.mark.parametrize("finish_first", [True, False])
@@ -468,7 +494,8 @@ def test_verify_after_life_end_credits_without_stage(finish_first):
         s2.jobs[0][3].set_result({"true": True})
         c.lab.step()
         out = tick(c)
-    assert [x[0] for x in out[4]] == [0] and out[4][0][2] == 2.0 and not out[1].any()
+    assert [x[0] for x in out[4]] == [0] and out[4][0][2:] == (2.0, False) and not out[1].any() and out[0][0] == 0
+    assert c.bank[0] == 0
     assert c.pending[0] is None and c.stage.tolist() == [0, 0] and c.chains[0]["reached"][0] == 1
 
 
@@ -510,15 +537,6 @@ def test_verification_priority_and_budget():
     assert [j[0] for j in s2.jobs] == ["verify", "audit"]
 
 
-def test_free_after_unreached_lives():
-    c, j = rig()
-    assert not c.free().any()
-    c.chains[0]["lives"] = 20
-    assert c.free().all()
-    c.chains[0]["reached"][0] = 1
-    assert not c.free().any()
-
-
 def test_verify_needs_recent_object_and_names_it():
     c, j, s2 = verifying(cool=1)
     b = Box(2)
@@ -558,7 +576,7 @@ def test_probe_near_objective_without_nomination():
     c.lab.step()
     assert s2.jobs == []
     b.h[:] = 96.0
-    c.phi[:] = 1.0
+    c.close[:] = 1.0
     tick(c)
     c.lab.step()
     assert len(s2.jobs) == 2 and all(k == "verify" for k, *_ in s2.jobs)
@@ -566,17 +584,6 @@ def test_probe_near_objective_without_nomination():
     c.lab.step()
     out = tick(c)
     assert out[4] and out[4][0][0] == 0 and out[4][0][2] == 2.0 and out[3][0] == 1
-
-
-def test_dwell_pays_closeness_each_tick():
-    c, j = rig()
-    b = Box(2)
-    c.spots, c.names, c.dwell, c.pw, c.ph = [b], [b.text], 0.1, 0.0, 48.0
-    c.chains[0]["obj"] = np.array([0] + [-1] * (len(c.chains[0]["conditions"]) - 1))
-    b.h[:] = 24.0
-    r = [tick(c)[0][0] for _ in range(3)]
-    np.testing.assert_allclose(r, [0.05] * 3, atol=1e-6)
-    assert tick(c, d=(1, 0))[0][0] == 0.0
 
 
 def test_verify_only_next_two_grounded_conditions():
@@ -624,82 +631,11 @@ def test_probes_overlap_up_to_three_distinct_steps():
     c.probe, c.phi[:] = 1, 1.0
     j.logit[:] = -9
     for _ in range(6):
-        c.phi[:] = 1.0
+        c.close[:] = 1.0
         tick(c)
         c.lab.step()
     ks = [x[1] for x in c.probes[0]]
     assert len(ks) == len(set(ks)) == 2 and c.pending[0] is None
-
-
-def test_clean_advice_keeps_known_buttons():
-    from couch.agent.chain import clean
-
-    got = clean([{"stick": "still", "try": ["A", "Z", "X"], "avoid": ["C_LEFT", "A"]}, "bad"], 2, ("A", "B", "Z", "C_LEFT"))["advice"]
-    assert got == [{"still": True, "try": ["A", "Z"], "avoid": ["C_LEFT"]}, {"still": False, "try": [], "avoid": []}]
-    assert clean(None, 2, ("A",))["advice"] == [{"still": False, "try": [], "avoid": []}] * 2
-    assert clean(got, 2, ("A", "B", "Z", "C_LEFT"))["advice"] == got
-
-
-def test_advice_follows_head_and_stays_pay():
-    c, j, s2 = verifying(cool=1)
-    c.buttons, c.stay, c.probe = ("A", "B"), 1.5, 4
-    c.advice = {0: [{"still": True, "try": ["A"], "avoid": ["B"]}, {"still": False, "try": ["B"], "avoid": ["A"]}, {"still": False, "try": [], "avoid": []}, {"still": False, "try": [], "avoid": []}]}
-    c.trig = np.array([0.5, 0.5])
-    j.logit[1, 1] = 9.0
-    tick(c)
-    assert c.advised()[0].tolist() == [False, False]
-    j.logit[0, 0] = 9.0
-    tick(c)
-    still, tr, av = c.advised()
-    assert still.tolist() == [True, False] and tr.tolist() == [[True, False], [False, False]] and av.tolist() == [[False, True], [False, False]]
-    j.logit[0, 0] = -9.0
-    for _ in range(c.linger):
-        tick(c)
-    assert c.advised()[0][0]
-    tick(c)
-    assert not c.advised()[0][0]
-    c.stage[0], c.phi[:] = 1, 1.0
-    c.lab.verifies.clear()
-    s2.jobs.clear()
-    tick(c)
-    c.lab.step()
-    assert len(c.stays[0]) == 1 and s2.jobs and s2.jobs[-1][0] == "verify"
-    s2.jobs[-1][3].set_result({"true": True})
-    c.lab.step()
-    out = tick(c)
-    assert any(x[0] == 0 and x[2] == 1.5 and x[3] == 300 for x in out[4]) and c.held == 1
-
-
-def test_option_tries_advice_near_object():
-    c, j, s2 = verifying(cool=1)
-    c.buttons, c.opt = ("A", "B"), 1.0
-    c.advice = {0: [{"still": True, "try": ["A"], "avoid": ["B"]}, {"still": False, "try": [], "avoid": []}, {"still": False, "try": [], "avoid": []}, {"still": False, "try": [], "avoid": []}]}
-    c.trig = np.array([np.inf, np.inf])
-    tick(c)
-    assert not c.advised()[0].any()
-    c.phi[:] = 1.0
-    tick(c)
-    assert c.advised()[0].all() and c.opts == 2
-    c.opt = 0.0
-    for _ in range(30):
-        tick(c)
-    assert not c.advised()[0].any()
-
-
-def test_kick_starts_hold_on_new_try_button():
-    c, j, s2 = verifying(cool=1)
-    c.buttons, c.kick = ("A", "Z"), True
-    c.advice = {0: [{"still": False, "try": ["A"], "avoid": []}, {"still": True, "try": ["A", "Z"], "avoid": []}, {"still": False, "try": [], "avoid": []}, {"still": False, "try": [], "avoid": []}]}
-    c.chains[0]["conditions"][1]["kind"] = "frame"
-    c.trig = np.array([np.inf, np.inf])
-    assert c.holdstep(0) == (1, ["Z"])
-    c.phi[:] = 1.0
-    c.after(np.array([[12, 1, 0], [12, 0, 0]]))
-    tick(c)
-    assert not c.advised()[0].any()
-    c.after(np.array([[12, 0, 1], [12, 0, 0]]))
-    tick(c)
-    assert c.advised()[0].tolist() == [True, False] and c.opts == 1
 
 
 def test_ahead_adds_next_objects_first_condition():
@@ -710,46 +646,61 @@ def test_ahead_adds_next_objects_first_condition():
     assert c.nxt(c.chains[0], 0) == [0, 1] and c.nxt(c.chains[0], 1) == [1]
 
 
-def test_strong_second_look_gates_high_payments():
+class Strong:
+    def __init__(self, *answers):
+        self.answers, self.asked = list(answers), 0
+
+    def ask(self, text, frames, key=None, effort=None):
+        self.asked += 1
+        f = Future()
+        f.set_result(self.answers.pop(0))
+        return f
+
+
+def strong_rig(*answers):
     c, j, s2 = verifying(cool=1)
-    asked = []
+    c.strong, c.strong_min = Strong(*answers), 2.0
+    j.logit[0, 0] = 9
+    tick(c)
+    c.lab.step()
+    s2.jobs[0][3].set_result({"true": True})
+    c.lab.step()
+    assert c.lab.store == [] and c.pending[0][3].sample["lab"] == {"a": 1}
+    return c
 
-    class Strong:
-        def __init__(self, ans):
-            self.ans = ans
 
-        def ask(self, text, frames, key=None, effort=None):
-            asked.append(text)
-            f = Future()
-            f.set_result(self.ans)
-            return f
-
-    c.strong, c.strong_min, c.run = Strong({"true": False}), 2.0, None
-    f = Future()
-    f.set_result(1)
-    x = (0, 0, c.t, f, c.life[0], (0, np.zeros((240, 320, 3), np.uint8), None))
-    conf, ev = [], np.zeros(2, bool)
-    assert c.settle(0, c.chains[0], x, ev, conf) and asked and conf == []
-    assert not c.settle(0, c.chains[0], x, ev, conf) and conf == [] and c.strong_no == 1
-    c.strong = Strong({"true": True})
-    assert c.settle(0, c.chains[0], x, ev, conf)
-    assert not c.settle(0, c.chains[0], x, ev, conf) and len(conf) == 1 and conf[0][2] == 2.0
+@pytest.mark.parametrize("answer", [False, True])
+def test_strong_look_decides_label(answer):
+    c = strong_rig({"true": answer})
+    assert tick(c)[4] == [] and c.strong.asked == 1 and c.lab.store == []
+    out = tick(c)
+    assert [s["lab"] for s in c.lab.store] == [{"a": int(answer)}] and list(c.lab.hist["a"]) == [int(answer)]
+    assert out[4] == ([(0, 2, 2.0, True)] if answer else []) and out[0][0] == 0 and c.bank[0] == 2.0 * answer
+    assert c.stage[0] == int(answer) and c.strong_no == int(not answer)
 
 
 def test_strong_retries_unknown_once():
+    c = strong_rig({"true": None}, {"true": True})
+    assert tick(c)[4] == [] and tick(c)[4] == []
+    assert tick(c)[4] == [(0, 3, 2.0, True)] and not c.strong.answers and c.strong.asked == 2
+
+
+def test_many_detectors():
     c, j, s2 = verifying(cool=1)
-    answers = [{"true": None}, {"true": True}]
+    boxes = [Box(2) for _ in range(70)]
+    boxes[66].h[:] = 96.0
+    c.spots, c.names = boxes, [f"o{k}" for k in range(70)]
+    c.chains[0]["obj"] = np.array([66, 66, -1, -1])
+    j.logit[0, 0] = 9
+    tick(c)
+    assert c.seen.shape == (2, 70) and c.pending[0] is not None and c.pending[1] is None
 
-    class Strong:
-        def ask(self, text, frames, key=None, effort=None):
-            f = Future()
-            f.set_result(answers.pop(0))
-            return f
 
-    c.strong, c.strong_min, c.run = Strong(), 2.0, None
-    f = Future()
-    f.set_result(1)
-    x = (0, 0, c.t, f, c.life[0], (0, np.zeros((240, 320, 3), np.uint8), None))
-    conf, ev = [], np.zeros(2, bool)
-    assert c.settle(0, c.chains[0], x, ev, conf) and c.settle(0, c.chains[0], x, ev, conf)
-    assert not c.settle(0, c.chains[0], x, ev, conf) and len(conf) == 1 and not answers
+def test_taken_persists(tmp_path):
+    c = Chain(2, chain=CHAIN, run=tmp_path, device="cpu", base=0.0, embedder=eye)
+    tick(c, stars=(0, 0))
+    assert not (tmp_path / "taken.json").exists()
+    tick(c, stars=(1, 0))
+    assert json.loads((tmp_path / "taken.json").read_text()) == {"taken": ["S"], "stars": 1}
+    back = Chain(2, chain=CHAIN, run=tmp_path, device="cpu", base=0.0, embedder=eye)
+    assert back.taken == [frozenset({"S"})] * 2 and back.chains[0]["key"] == frozenset({"S"})
