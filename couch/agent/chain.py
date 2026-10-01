@@ -649,7 +649,7 @@ class Labeller:
 
 class Chain:
     def __init__(self, n, s2=None, brief="", run=None, chain=None, judge=None, stores=(), taken=(), share=(), device="cuda", rate=40, base=1 / 30, hold=3, lag=20, band=0.3, cool=50, top=32.0, seed=0, embedder=embed,
-                 objects=(), pw=2.0, ph=48.0, gamma=0.998, boxes=0.5, flip=mirror, compact=True, verify=False, recent=100, probe=0, warm=False, ahead=0, strong=None, strong_min=32.0):
+                 objects=(), pw=2.0, ph=48.0, gamma=1.0, boxes=0.5, flip=mirror, compact=True, verify=False, recent=100, probe=0, warm=False, ahead=0, strong=None, strong_min=32.0):
         self.n, self.s2, self.brief, self.dev, self.run = n, s2, brief, torch.device(device), Path(run) if run else None
         self.base, self.need, self.lag, self.band, self.cool, self.top, self.embedder = base, hold, lag, band, cool, top, embedder
         self.verify, self.pending, self.recent, self.seen, self.probe = verify, [None] * n, recent, np.full((n, 0), -10 ** 9), probe

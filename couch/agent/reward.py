@@ -24,7 +24,7 @@ def objective(s2, brief, log, counters=("coins", "stars", "lives", "health")):
 
 
 class Task:
-    def __init__(self, n, reader, log, coin=1.0, star=50.0, death=20.0, entry=5.0, cap=3, arm=50, off=10, dark=20, agree=3, sure=10, jump=30, shuffle=False, approach=None, approach_w=0.05, approach_cap=8.0, gamma=0.998, relabel=None):
+    def __init__(self, n, reader, log, coin=1.0, star=50.0, death=20.0, entry=5.0, cap=3, arm=50, off=10, dark=20, agree=3, sure=10, jump=30, shuffle=False, approach=None, approach_w=0.05, approach_cap=8.0, gamma=1.0, relabel=None):
         self.reader, self.log, self.gamma, self.cbank, self.cbest, self.relabel = reader, log, gamma, np.zeros(n), np.zeros(n), relabel
         self.approach, self.aw, self.acap, self.amax, self.near = approach, approach_w, approach_cap, np.zeros(n), np.zeros(n)
         self.coin, self.star, self.death, self.entry, self.cap, self.arm, self.off, self.dark, self.shuffle = coin, star, death, entry, cap, arm, off, dark, shuffle

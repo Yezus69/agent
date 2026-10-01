@@ -273,7 +273,7 @@ if __name__ == "__main__":
                 from couch.agent.s2 import S2
 
                 relabel = Relabel(S2(log=str(run / "hud_s2.jsonl"), timeout=120.0), [x.split(":") for x in args.hud_base.split(",")], run / "hud", every=args.hud_refit)
-            task = Task(env.n, Reader(args.task), run / "visits.jsonl", shuffle=args.shuffle_coins, approach=approach, approach_w=args.approach_w, gamma=args.gamma, relabel=relabel, **w)
+            task = Task(env.n, Reader(args.task), run / "visits.jsonl", shuffle=args.shuffle_coins, approach=approach, approach_w=args.approach_w, relabel=relabel, **w)
         chain = None
         if args.chain:
             import yaml
@@ -283,7 +283,7 @@ if __name__ == "__main__":
 
             s2 = None if args.no_s2 else S2(log=str(run / "s2.jsonl"), timeout=90.0, workers=24)
             chain = Chain(env.n, s2, yaml.safe_load(Path(args.brief).read_text())["brief"].strip(), run, None if args.chain == "ask" else args.chain, args.judge,
-                          [x for x in args.stores.split(",") if x], share=[x for x in args.share.split(",") if x], objects=[x for x in args.objects.split(",") if x], rate=0 if args.no_s2 else args.rate, seed=args.seed, gamma=args.gamma, pw=args.pw, ph=args.ph, verify=args.verify, probe=args.probe, warm=True, ahead=args.ahead,
+                          [x for x in args.stores.split(",") if x], share=[x for x in args.share.split(",") if x], objects=[x for x in args.objects.split(",") if x], rate=0 if args.no_s2 else args.rate, seed=args.seed, pw=args.pw, ph=args.ph, verify=args.verify, probe=args.probe, warm=True, ahead=args.ahead,
                           strong=S2(model=args.strong, log=str(run / "strong.jsonl"), timeout=180.0, workers=6) if args.strong and not args.no_s2 else None, strong_min=args.strong_min)
         program = None
         if args.program or args.program_src:
