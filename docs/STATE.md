@@ -32,8 +32,13 @@ Sol xhigh and Astra xhigh audited the tree independently; both: NO. Verified def
   press about every second and cut near-post time 2-5x. Now: undiscounted shaping, per-episode banks (unfarmable: each condition
   pays once per 30-min episode, the star-taking path collects all of them), approach toward the current condition's object,
   floor 0.002, learner drives off-course in half the lives. Kept: runs/p{2,3}/b/averse_0940.pt (the per-life policies).
-- Running from 09:50 (code 44358ee, ../agent_run57, `runs/p{2,3}/launch_c.sh`). Kill: 90 min without a release in either;
-  4 h without a HUD star.
+- 09:50-10:33 (44358ee): P3 4 post pounds, 1 release (e10_00017: after it Mario dropped into the pit beside the pen and rode the
+  elevator for the rest of the life, as after every release so far: 4 releases, never within 660 units of the star). The chain
+  has no verifiable release step ('gate open, with Mario beside it' needs Mario at the gate first). Both arms then crashed
+  together on a game boot timeout when their episode rollovers coincided; boots now wait 300 s and the arms start ~15 min apart.
+- System 2 logging: Codex app-servers log errors only (RUST_LOG=error) into ~/.codex-s2-sqlite, which drops its log DB past 2 GB.
+- Running from 10:40 (code e1f3f8e, ../agent_run58): P3 then P2 (`runs/p{2,3}/launch_c.sh`). Kill: 90 min without a release in
+  either; 4 h without a HUD star. Next: let System 2 revise the chain from its own funnel (--revise) at the next relaunch.
 - Disk filled to 0 bytes at 08:15 and crashed both arms; episode frames of finished runs and an old learn cache were deleted.
 - Releases so far (eval telemetry): 3 (P2b e08_00011, P3 e05_00007, P3 e19_00010); after each Mario never came within 660 units of
   the star (drops into the pit, learned route back up). Relaunch with lookahead 2 so the star's condition/potential is live once seen.
