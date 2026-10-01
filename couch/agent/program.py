@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 
 API = """Define PARAMS = {name: [lo, hi]} with 2-8 finite numeric ranges, when(see, mem, P) -> bool, and act(see, mem, P) -> {'stick': int 0..24, 'buttons': [button names], 'done': bool}, or None to return control.
-Stick is a row-major 5x5 grid: column horizontal, row vertical; 12 rests; 0=(-2,-2), 4=(2,-2), 20=(-2,2), 24=(2,2), magnitude=max(abs(column-2),abs(row-2)).
+Stick is a row-major 5x5 grid, cell = row*5 + column: column 0 = stick fully left, 4 = fully right; row 0 = stick pulled fully DOWN (toward the player), row 4 = pushed fully UP (away from the player); 12 rests at centre; rows/columns 1 and 3 are half tilts, so 22 = full up, 2 = full down, 10 = full left, 14 = full right. Screen y grows downward, so stick UP is NOT screen-down.
 Called at 10 Hz. Each call has 2 ms; exceptions or overruns end the attempt. Maximum 150 ticks. see is a fresh plain dict: t (ticks since attempt start, 0 for shadow), life_t (ticks since reset),
 objs {fitted object name: {x,y,w,h,top,bottom,score}} in 320x240 screen pixels; x,y are box center, bottom is detector base y, top=bottom-h; width is unknown (w=0). Every fitted detector is included,
 even at low confidence. me {x,y,score} is the avatar's bottom-center. facts maps condition text to S1 probability. hud has coins,stars,lives,health (-1 means unknown). prev is the last pad
