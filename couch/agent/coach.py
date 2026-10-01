@@ -16,6 +16,8 @@ Write a practice program that makes the hard step of this objective happen as of
 Design for imperfect perception: the detectors are coarse (16-pixel grid) and can drop out or fire on look-alikes, and fine contact (standing on,
 touching, being exactly above something) is not reliably visible. Prefer attempts that stay productive when perception is wrong, for example
 repeating a whole interaction cycle in place a few times before re-aligning, and avoid steering on noisy signals during the precise moment.
+Many objectives need the same interaction several times in a row (hits, presses, stomps); once the program is in position, keep repeating the
+full cycle in place until the objective's next visible condition holds or the position is clearly lost, rather than stopping after a fixed count.
 Declare 2-8 tunable PARAMS with ranges; the harness tunes them on verified outcomes. No prose.
 If the program needs to see something that has no fitted detector, name it in "objects" (short unambiguous names); System 1 then learns a
 detector from your own boxes of its frames (typically 20-40 minutes) and it appears in see.objs under that name; until then it is absent.
