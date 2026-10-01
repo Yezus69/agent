@@ -1,7 +1,33 @@
-# State (2026-09-30 early CDT)
+# State (2026-09-30 night CDT)
 
 Goal and rules: AGENTS.md. History in git; tags `pre-coins-2026-09-29` (the deleted screen-point stack), `pre-trim-2026-09-28`,
 `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`. Stars taken by the general architecture so far: 0.
+
+## START HERE (next session): build the success generator (owner's decision 2026-09-30 night)
+Owner: ALL SM64 stars with ONE architecture that must also suit very different games (Fortnite/GTA Online against humans, hard
+single-player action games such as Bloodborne). Multiple stars this session would be the proof; all 120 is the bar. All compute is stopped.
+Verdict on the condition-chain loop below (E1-E37, ~26 h on two 4090s): it gets the agent TO the objective but cannot generate success at
+a precise interaction. Measured at its best (E35a, 96 episodes): course 91/96, post reached 90/91, ~165 ticks/episode within 300 units of
+Chain Chomp's post, Mario on top of the post in 45 episodes, ~3 ground pounds per episode within 300 units, but ~1 pound ON the post per
+50-90 course episodes (a release needs 3 in one life). 31/34 'on top' arrivals are passes mid-jump; 45% of near-post pounds start 1-2
+ticks after takeoff (what a 0.25 random-Z floor produces): nothing has learned to pound. Standing stays on the post top: 23 in 282
+episodes, only 7 last >= 4 ticks. Most of the session went into closing reward leaks (every looser verification rule was farmed by PPO
+within ~30 min); see the dated notes below. A design panel (Sol xhigh, Astra xhigh, 2 Opus angles + 2 critics) ranked: held-perch
+reward (failed its own supply gate, 7 < 8 stays), counterfactual press labels from an 'under-me' head (~13% overall), retrying option
+with S1-advanced phase, recurrent off-policy Q over joint pads; all agree the loop alone gives ~0 stars.
+What the next session must build: a SUCCESS GENERATOR, i.e. a general way to practise a rare precise interaction many times with
+accurate feedback without savestates. AGENTS.md's sanctioned answer is imagination inside the agent's own world model started from
+remembered moments; real outcomes stay System-2-verified single-frame facts; skills end in S1 weights. It must be designed against the
+dead ends listed below (a Dreamer/RSSM mind, success-gated planning, backprop through a consequence model, screen-space landing labels
+all failed here before): say why the new design avoids each, and gate it with an offline/<=30 min test before GPU hours.
+Keep (reusable, measured): object-grounded verification (detector saw the object within 100 ticks + System 2 single-frame look,
+description first, object named) ordered by object (chain.py nxt/settle); probes (up to 3 in flight, least-achieved step); approach
+potential on the next steps' objects (--pot); frozen base off-course (--base runs/s1/r5a/policy.pt); explorer archive (--explore,
+--explore-from); DINOv3 loaded float32 then cast (thread-safe). Best checkpoints: runs/e35/a/policy.pt (+ explore.pt), Luna's
+single-frame Chomp chain runs/c3/chain3.json, detectors runs/s2/spot/post_v3c.pt, star_v2.pt, runs/e3x/*/objects (gate, start grass).
+Leave System 2 chain revisions off (--revise 0): every revision reintroduced unverifiable two-frame steps. Operations: live runs from
+worktree snapshots ../agent_runN (junctions runs/, binaries/ -> this tree; NEVER `git worktree remove`/rm -rf them without deleting the
+junctions first: it would follow them into runs/); monitors prune films to the newest 150 per arm; disk guard at 15 GB.
 
 ## Start here: one loop for all 120 stars (2026-09-29 night, Opus 5.5 + GPT-6.1 Sol + GPT-6 Astra)
 Owner's ask: ALL stars with one general architecture (Fortnite / GTA Online must make sense too), System 2 used to the full, System 1

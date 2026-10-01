@@ -1,6 +1,6 @@
 # Agent
 
-Goal: ONE agent architecture that learns to play any game with extremely sparse reward from the screen and the controller. SM64 is the first proof (enter the castle, the painting, climb, beat King Bob-omb, take the Power Star); the same code must make sense for online games such as Fortnite or CoD against humans. Per game there is an adapter (frames in, pad out) and a text brief, nothing else. Anything that works for one stage or one game only is a detour.
+Goal: ONE agent architecture that learns to play any game with extremely sparse reward from the screen and the controller. SM64 is the first proof (enter the castle, the painting, climb, beat King Bob-omb, take the Power Star); the same code must make sense for online games such as Fortnite or CoD against humans and for hard single-player action games such as Bloodborne (precise timing, bosses), and in the end take ALL 120 SM64 stars. Per game there is an adapter (frames in, pad out) and a text brief, nothing else. Anything that works for one stage or one game only is a detour.
 
 Read `docs/STATE.md` first: the system as it stands, what is measured, and the open System 1 problem. All earlier session notes, pre-registrations, run scripts and results are at git tag `pre-trim-2026-09-28` (older: `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`). `runs/` is untracked working data (models, caches, films) and stays out of git.
 
