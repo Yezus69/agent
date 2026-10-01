@@ -238,7 +238,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             if program is not None:
                 last_pad = [{"stick": int(p[0]), "buttons": [b for b, v in zip(buttons, p[1:]) if v]} for p in prev.cpu().numpy()]
                 see = program.see(patches, chain, task, last_pad, program.life, stage)
-                pp, programmed, teach, teach_mask = program(see, ptick + int(pipe), (end | d) if task else d, live, seen, (~advised & (own if own is not None else True)) if world is None else np.zeros(n, bool))
+                pp, programmed, teach, teach_mask = program(see, ptick + int(pipe), (end | d) if task else d, live & (own if own is not None else True), seen, (~advised & (own if own is not None else True)) if world is None else np.zeros(n, bool))
                 act = torch.where(torch.as_tensor(programmed, device=dev)[:, None], torch.as_tensor(pp, device=dev), act)
             sync()
             c2 = time.perf_counter()
