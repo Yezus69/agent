@@ -149,7 +149,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
     etick, done, lats, t0, blind, restarts = np.zeros(n, int), 0, [], time.time(), np.zeros(n, int), 0
     hp, pending, fresh = h.clone(), None, True
     hb = torch.zeros(1, n, base.cfg["hid"], device=dev) if base is not None else None
-    goal, ev, stage, total, fitted, snapped, revised = None, np.zeros(n, bool), np.zeros(n, int), 0, time.time(), time.time(), time.time()
+    goal, ev, stage, total, fitted, snapped, revised = None, np.zeros(n, bool), np.zeros(n, int), 0, time.time() - max(refit - 2, 0) * 60, time.time(), time.time()
     frames = env.step(pad)
     if pipe:
         d, frames = env.dones(), frames.copy()
