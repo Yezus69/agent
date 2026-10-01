@@ -855,12 +855,15 @@ class Chain:
                     self.offer(i, patches, prev, frames, before, "event", c)
                 elif self.rng.random() < self.base:
                     self.offer(i, patches, prev, frames, before, "random", c)
-                nx = self.nxt(c, self.stage[i])
-                vs = {j: min(size[i, j] / self.ph, 1.0) for j in {int(c["obj"][k]) for k in nx if c["obj"][k] < len(spots)}}
+                ks = {}
+                for k in self.nxt(c, self.stage[i]):
+                    if c["obj"][k] < len(spots):
+                        ks.setdefault(int(c["obj"][k]), k)
+                vs = {j: min(size[i, j] / self.ph, 1.0) for j in ks}
                 for j, v in vs.items():
                     if v >= 0.8 and j not in self.anchor[i]:
                         self.anchor[i][j] = (np.array(frames[i]), patches[i].half().cpu().numpy())
-                self.phi[i] = max(vs.values(), default=0.0)
+                self.phi[i] = max((v * 2.0 ** (ks[j] - self.stage[i]) for j, v in vs.items()), default=0.0)
                 if not d[i]:
                     r[i] += self.gamma * (self.bank[i] + self.pw * self.phi[i]) - p0
             goal[i] = c["goal"][min(self.stage[i], K - 1)]
