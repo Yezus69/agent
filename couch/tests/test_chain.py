@@ -733,3 +733,25 @@ def test_close_still_closes(tmp_path):
     c = Chain(2, chain=CHAIN, run=tmp_path, device="cpu", base=0.0, embedder=eye)
     tick(c)
     c.close()
+
+
+def test_strong_look_sees_clip_pair():
+    c, j, s2 = verifying(cool=1)
+    seen = []
+
+    class Pair(Strong):
+        def ask(self, text, frames, key=None, effort=None):
+            seen.append((text, np.asarray(frames[0])))
+            return super().ask(text, frames, key, effort)
+
+    c.strong, c.strong_min = Pair({"true": True}), 2.0
+    f = Future()
+    f.set_result(1)
+    f.sample = {"lab": {"b": 1}, "cur": np.zeros((300, 8), np.float16), "prev": np.zeros((300, 8), np.float16), "why": "verify", "src": "env0:1", "now": np.zeros((240, 320, 3), np.uint8), "before": np.zeros((240, 320, 3), np.uint8), "conds": (("b", "clip"),)}
+    now, before = np.full((240, 320, 3), 200, np.uint8), np.full((240, 320, 3), 50, np.uint8)
+    x = (0, 1, c.t, f, c.life[0], (-1, now, None, before))
+    ev, confirmed = np.zeros(2, bool), []
+    assert c.settle(0, c.chains[0], x, ev, confirmed) is True
+    text, img = seen[0]
+    assert "EARLIER frame (left) and the frame NOW (right)" in text and img.shape[1] == 640 and img[100, 100, 0] == 50 and img[100, 420, 0] == 200
+    assert c.settle(0, c.chains[0], x, ev, confirmed) is False and confirmed == [(0, 0, 4.0, True)] and c.lab.store[-1]["lab"] == {"b": 1}

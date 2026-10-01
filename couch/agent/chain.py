@@ -918,13 +918,16 @@ class Chain:
             g = self.sp.get(id(f))
             if g is None:
                 q = c["conditions"][k]
-                text = LOOK.format(game=self.lab.game, context=self.lab.context, what="The image shows one frame of the game screen.", about="of this frame", text=q["text"],
+                pair = q["kind"] == "clip" and cand[3] is not None
+                what = "The image shows an EARLIER frame (left) and the frame NOW (right) of the game screen." if pair else "The image shows one frame of the game screen."
+                text = LOOK.format(game=self.lab.game, context=self.lab.context, what=what, about="of the change from EARLIER to NOW" if pair else "of this frame", text=q["text"],
                                    ident=IDENT.format(obj=q["object"]) if q.get("object") else "")
-                img = cand[1]
+                img = np.asarray(board([(cand[1], cand[3])], True)) if pair else cand[1]
                 if self.run is not None:
                     (self.run / "strong").mkdir(exist_ok=True)
-                    img = self.run / "strong" / f"{self.t}_{i}_{k}.jpg"
-                    Image.fromarray(np.ascontiguousarray(cand[1])).resize((640, 480), Image.NEAREST).save(img, quality=92)
+                    path = self.run / "strong" / f"{self.t}_{i}_{k}.jpg"
+                    Image.fromarray(np.ascontiguousarray(img)).resize((1280 if pair else 640, 480 if not pair else int(480 * img.shape[0] / img.shape[1] * 2)), Image.NEAREST).save(path, quality=92)
+                    img = path
                 self.sp[id(f)] = (self.strong.ask(text, [img], key="strong", effort="medium"), text, img, 0)
                 self.strong_n += 1
                 return True
@@ -951,7 +954,7 @@ class Chain:
                 self.bank[i] += pay if k not in self.paid[i] else 0.0
                 self.paid[i].add(k)
                 if cand is not None and cand[0] >= 0:
-                    self.anchor[i][cand[0]] = cand[1:]
+                    self.anchor[i][cand[0]] = cand[1:3]
                 self.stage[i], ev[i] = max(self.stage[i], k + 1), True
         return False
 
@@ -967,13 +970,13 @@ class Chain:
         args = (i, self.t, np.array(frames[i]), patches[i].half().cpu().numpy(), prev[i].half().cpu().numpy())
         if why == "verify":
             o = int(c["obj"][k])
-            self.cand[i] = (o, args[2], args[3])
             if c["conditions"][k]["kind"] == "clip" and o in self.anchor[i]:
                 b, args = self.anchor[i][o][0].copy(), args[:4] + (self.anchor[i][o][1],)
+            self.cand[i] = (o, args[2], args[3], b)
         if k is None:
             self.lab.offer(*args, why, conds, b)
         elif why == "verify":
-            hold = self.strong is not None and self.pay(c, k) >= self.strong_min and c["conditions"][k]["kind"] == "frame"
+            hold = self.strong is not None and self.pay(c, k) >= self.strong_min
             return self.lab.verify(*args[:2], (c["conditions"][k]["text"], c["conditions"][k]["kind"]), args[2], args[3].copy(), args[4].copy(), b, c["conditions"][k].get("object"), hold)
         else:
             self.lab.audit(*args[:2], (c["conditions"][k]["text"], c["conditions"][k]["kind"]), *args[2:], b, c["conditions"][k].get("object"))
