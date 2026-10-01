@@ -13,6 +13,9 @@ Fitted objects: {objects}
 Controller button names: {buttons}
 {api}
 Write a practice program that makes the hard step of this objective happen as often as possible.
+Design for imperfect perception: the detectors are coarse (16-pixel grid) and can drop out or fire on look-alikes, and fine contact (standing on,
+touching, being exactly above something) is not reliably visible. Prefer attempts that stay productive when perception is wrong, for example
+repeating a whole interaction cycle in place a few times before re-aligning, and avoid steering on noisy signals during the precise moment.
 Declare 2-8 tunable PARAMS with ranges; the harness tunes them on verified outcomes. No prose.
 Reply only JSON {{"source": "...", "why": "..."}}.
 """
