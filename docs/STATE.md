@@ -25,13 +25,15 @@ Sol xhigh and Astra xhigh audited the tree independently; both: NO. Verified def
   refits the HUD reader, swapping it in only if held-out accuracy does not drop.
 - Real time (`--realtime`): PPO trains in a background thread while an actor copy keeps playing (lock-step unchanged).
 - Still open for the limit: HUD counters derived from the brief (the reader's schema is SM64's).
-- Per-life pay-back was a mistake in practice: 40 min of it made both arms avoid the Chain Chomp (5-8x less time within 300 units
-  of the post, 15-20 vs 93-190 pound attempts at 35 min). Now progress and coins bank once per 30-min episode (paid back at the
-  episode reset, still unfarmable), and the approach potential follows the current condition's object only (the star visible in
-  its pen pulled Mario off the post). Those 40-min policies are kept as runs/p{2,3}/b/averse_0940.pt.
-- Running from 08:30 (code 60115bb, ../agent_run55): P3 (GPU 1) from its 06:36 snapshot (its best stretch: 9 post pounds and a
-  release in 30 min) and P2 (GPU 2) from its 06:45 snapshot, each resuming its own judge, labels, objects and programs
-  (`runs/p{2,3}/launch_c.sh`). Kill: 90 min without a release in either; 4 h without a HUD star.
+- Measured this morning (each in ~25 min from the same snapshots): per-life pay-back made both arms avoid the Chain Chomp
+  (5-8x less time near the post); the discounted form gamma*Phi'-Phi with per-episode banks drained (gamma-1)*Phi each tick, a
+  cost the value net cannot see (rollout returns -100..-150, KL 0.35-0.55 in 25 min); undiscounted Phi'-Phi with per-episode
+  banks keeps KL at 0.08-0.11 (learner in the castle or not: same); a global exploration floor of 0.02 means a random button
+  press about every second and cut near-post time 2-5x. Now: undiscounted shaping, per-episode banks (unfarmable: each condition
+  pays once per 30-min episode, the star-taking path collects all of them), approach toward the current condition's object,
+  floor 0.002, learner drives off-course in half the lives. Kept: runs/p{2,3}/b/averse_0940.pt (the per-life policies).
+- Running from 09:50 (code 44358ee, ../agent_run57, `runs/p{2,3}/launch_c.sh`). Kill: 90 min without a release in either;
+  4 h without a HUD star.
 - Disk filled to 0 bytes at 08:15 and crashed both arms; episode frames of finished runs and an old learn cache were deleted.
 - Releases so far (eval telemetry): 3 (P2b e08_00011, P3 e05_00007, P3 e19_00010); after each Mario never came within 660 units of
   the star (drops into the pit, learned route back up). Relaunch with lookahead 2 so the star's condition/potential is live once seen.
