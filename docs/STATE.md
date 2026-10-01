@@ -23,8 +23,8 @@ Sol xhigh and Astra xhigh audited the tree independently; both: NO. Verified def
 - When an env's star count rises the strong System 2 names the star it saw collected; taken stars are per env (each env has its own
   save); next chains are authored by the strong model; `--hud-refit 30` relabels the agent's own frames where a reading changed and
   refits the HUD reader, swapping it in only if held-out accuracy does not drop.
-- Still open for the limit: separate acting from learning for real-time games; HUD counters derived from the brief (the reader's
-  schema is SM64's); persistent global exploration beyond the 0.02 floor.
+- Real time (`--realtime`): PPO trains in a background thread while an actor copy keeps playing (lock-step unchanged).
+- Still open for the limit: HUD counters derived from the brief (the reader's schema is SM64's).
 - Running from 07:20 (code 7400b72, ../agent_run52): P3 (GPU 1) and P2 (GPU 2) resume their own state (policy, judge, labels,
   objects, programs) with `runs/p{2,3}/launch_c.sh`. Kill: 90 min without a release in either; 4 h without a HUD star.
 - Releases so far (eval telemetry): 3 (P2b e08_00011, P3 e05_00007, P3 e19_00010); after each Mario never came within 660 units of
