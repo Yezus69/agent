@@ -41,7 +41,11 @@ Sol xhigh and Astra xhigh audited the tree independently; both: NO. Verified def
   the brief, the strong author (Astra) writes a consequence chain instead: beside the Chain Chomp, beside the post, the post sinks
   (above half / below half / completely: clips), the gate breaks apart (clip), beside the star, stars+1 (runs/f1/chain_astra.json);
   after 'sinks completely' the next object is the gate. Luna confirmed sinking clips with no pound on the post, so the strong look
-  now also checks clips (EARLIER/NOW pair) paying >= 32. Running from 12:25 (code 3388927, ../agent_run59): both arms on that chain.
+  now also checks clips (EARLIER/NOW pair) paying >= 32. 12:25-13:35 both arms on that chain: stands on top 24 -> 1-5 and post
+  pounds 10 -> 0-2 (it has no 'stands on top' step, which is the step System 1 reaches; my morning prompt edit had told the author
+  to prefer consequences over poses). Author prompt now asks for both (poses into the interaction, then its visible changes);
+  revisions show the strong model a contact sheet of the agent's furthest lives from their furthest condition onward.
+- Running from 13:40 (code e89f452, ../agent_run60): both arms on chain3 with System 2 revising it every 45 min (--revise 45).
 - Disk filled to 0 bytes at 08:15 and crashed both arms; episode frames of finished runs and an old learn cache were deleted.
 - Releases so far (eval telemetry): 3 (P2b e08_00011, P3 e05_00007, P3 e19_00010); after each Mario never came within 660 units of
   the star (drops into the pit, learned route back up). Relaunch with lookahead 2 so the star's condition/potential is live once seen.
