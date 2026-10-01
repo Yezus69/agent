@@ -48,7 +48,10 @@ class Task:
         v = self.reader(frames)
         if self.relabel is not None:
             self.relabel.current = self.reader
-            self.relabel.offer(frames, v)
+            try:
+                self.relabel.offer(frames, v)
+            except Exception as e:
+                print(json.dumps({"relabel_error": f"{type(e).__name__} {str(e)[:200]}"}), flush=True)
             if self.relabel.reader is not None:
                 self.reader, self.relabel.reader = self.relabel.reader, None
         self.readout = {k: np.asarray(v[k]).copy() for k in ("coins", "stars", "lives", "health")}

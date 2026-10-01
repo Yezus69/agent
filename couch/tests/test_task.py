@@ -381,6 +381,7 @@ def test_relabel_reads_changes_and_refits(tmp_path):
             self.n = 0
 
         def ask(self, text, images, key=None):
+            assert all(isinstance(x, np.ndarray) and x.ndim == 3 for x in images)
             self.n += 1
             f = Future()
             f.set_result([{"frame": j + 1, "black": False, "text_box": False, "scene": "course", "coins": 3, "stars": 12, "lives": 4, "health": 8, "hud": ["lives", "coins", "stars"]} for j in range(4)])

@@ -221,7 +221,7 @@ class Relabel:
             self.sent.popleft()
         while len(self.sent) < self.calls and len(self.pool) >= self.per:
             batch = [self.pool.popleft() for _ in range(self.per)]
-            self.jobs.append((self.s2.ask(READ.format(n=len(batch)), [sheet([decode(b) for _, b in batch])], key="hud"), batch))
+            self.jobs.append((self.s2.ask(READ.format(n=len(batch)), [np.asarray(sheet([decode(b) for _, b in batch]))], key="hud"), batch))
             self.sent.append(now)
         if self.fitting is None and self.fresh >= self.need and now - self.last >= self.every:
             self.last, self.fresh = now, 0
