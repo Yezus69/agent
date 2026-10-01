@@ -658,7 +658,7 @@ class Labeller:
 
 class Chain:
     def __init__(self, n, s2=None, brief="", run=None, chain=None, judge=None, stores=(), taken=(), share=(), device="cuda", rate=40, base=1 / 30, hold=3, lag=20, band=0.3, cool=50, top=32.0, seed=0, embedder=embed,
-                 objects=(), pw=2.0, ph=48.0, gamma=0.998, boxes=0.5, flip=mirror, compact=True, verify=False, pot=False, recent=100, probe=0, dwell=0.0, warm=False, advice=None, buttons=(), stay=0.0, linger=3, opt=0.0, opt_len=(8, 25), kick=False, ahead=0):
+                 objects=(), pw=2.0, ph=48.0, gamma=0.998, boxes=0.5, flip=mirror, compact=True, verify=False, pot=False, recent=100, probe=0, dwell=0.0, warm=False, advice=None, buttons=(), stay=0.0, linger=3, opt=0.0, opt_len=(8, 25), kick=False, ahead=0, strong=None, strong_min=32.0):
         self.n, self.s2, self.brief, self.dev, self.run = n, s2, brief, torch.device(device), Path(run) if run else None
         self.base, self.need, self.lag, self.band, self.cool, self.top, self.embedder = base, hold, lag, band, cool, top, embedder
         self.verify, self.pending, self.pot, self.recent, self.seen, self.probe = verify, [None] * n, pot, recent, np.full((n, 64), -10 ** 9), probe
@@ -698,6 +698,7 @@ class Chain:
         self.opt, self.opt_len, self.opt_k, self.opt_left, self.adv_h, self.opts = opt, opt_len, np.full(n, -1), np.zeros(n, int), np.full(n, -1), 0
         self.kick, self.kicked = kick, np.zeros(n, bool)
         self.ahead = ahead
+        self.strong, self.strong_min, self.sp, self.strong_n, self.strong_no = strong, strong_min, {}, 0, 0
         self.asks[key] = self.add(chain, key)
         if advice is not None:
             self.advise(self.asks[key], advice)
@@ -970,8 +971,28 @@ class Chain:
             return False
         if not f.done():
             return True
+        pay = 0.0 if k == len(c["conditions"]) - 1 else min(2.0 * 2 ** k, self.top)
+        if not f.cancelled() and f.result() == 1 and self.strong is not None and pay >= self.strong_min and c["conditions"][k]["kind"] == "frame" and cand is not None:
+            g = self.sp.get(id(f))
+            if g is None:
+                q = c["conditions"][k]
+                text = LOOK.format(game=self.lab.game, context=self.lab.context, what="The image shows one frame of the game screen.", about="of this frame", text=q["text"],
+                                   ident=IDENT.format(obj=q["object"]) if q.get("object") else "")
+                self.sp[id(f)] = self.strong.ask(text, [cand[1]], key="strong", effort="medium")
+                self.strong_n += 1
+                return True
+            if not g.done():
+                return True
+            del self.sp[id(f)]
+            try:
+                ok = parse_look(g.result()) == 1
+            except Exception:
+                ok = False
+            if not ok:
+                self.strong_no += 1
+                return False
         if not f.cancelled() and f.result() == 1:
-            confirmed.append((i, self.t - tick, 0.0 if k == len(c["conditions"]) - 1 else min(2.0 * 2 ** k, self.top)))
+            confirmed.append((i, self.t - tick, pay))
             c["reached"][k] += 1
             if same:
                 if cand is not None and cand[0] >= 0:
@@ -1079,7 +1100,7 @@ class Chain:
                 rows.append({"chain": int(ci), "k": k, "text": t[:48], "paid": int(c["reached"][k]), "audits": len(h), "prec": round(float(np.mean(h)), 2) if h else None,
                              "susp": self.lab.suspended(t), "pos": self.lab.positives(t), "thr": round(float(thr[j]), 3) if j >= 0 and np.isfinite(thr[j]) else None})
         objs = {k[:40]: {"boxes": self.lab.nbox(k), "frames": len(o["rows"]), "fit": o["fit"], "f1": (o["report"] or {}).get("f1")} for k, o in list(self.lab.objs.items())}
-        return {"chains": len(self.chains), "stage_mean": round(float(self.stage.mean()), 2), "held": self.held, "advised": int((self.adv >= 0).sum()), "options": self.opts, "conds": rows, "objects": objs} | self.lab.stats() | (self.s2.stats() if self.s2 is not None else {})
+        return {"chains": len(self.chains), "stage_mean": round(float(self.stage.mean()), 2), "held": self.held, "advised": int((self.adv >= 0).sum()), "options": self.opts, "strong": [self.strong_n, self.strong_no], "conds": rows, "objects": objs} | self.lab.stats() | (self.s2.stats() if self.s2 is not None else {})
 
     def notes(self):
         c = self.chains[int(np.bincount(self.cid).argmax())]
