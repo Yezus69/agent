@@ -118,7 +118,7 @@ class Sm64Process:
         executable: Path = STRICT_EXE,
         framebuffer: tuple[int, int] = (320, 240),
         visible: bool = False,
-        connect_timeout: float = 90.0,
+        connect_timeout: float = 300.0,
         exclusive: bool = True,
         dxgi_adapter: int | None = None,
     ) -> None:

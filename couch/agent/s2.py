@@ -51,7 +51,12 @@ class S2:
         cmd = [binary(), "app-server", "-c", 'web_search="disabled"', "-c", 'approval_policy="never"', "-c", 'sandbox_mode="read-only"', "-c", "notify=[]"]
         for f in OFF:
             cmd += ["--disable", f]
-        env = dict(os.environ, CODEX_SQLITE_HOME=os.environ.get("CODEX_SQLITE_HOME", str(Path.home() / ".codex-s2-sqlite")))
+        env = dict(os.environ, CODEX_SQLITE_HOME=os.environ.get("CODEX_SQLITE_HOME", str(Path.home() / ".codex-s2-sqlite")), RUST_LOG=os.environ.get("RUST_LOG", "error"))
+        for f in sorted(Path(env["CODEX_SQLITE_HOME"]).glob("logs_*.sqlite*")) if sum(f.stat().st_size for f in Path(env["CODEX_SQLITE_HOME"]).glob("logs_*.sqlite*")) > 2 ** 31 else ():
+            try:
+                f.unlink()
+            except OSError:
+                pass
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1, env=env)
         self.n, self.calls, self.turns = 0, {}, {}
         threading.Thread(target=self.read, args=(self.p, self.calls, self.turns), daemon=True).start()
