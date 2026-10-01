@@ -37,6 +37,8 @@ class Milestones:
         self.deaths, self.dying = np.zeros(n, int), np.zeros(n, bool)
         self.base, self.smax, self.events = np.full(n, -1), np.full(n, -1), [[] for _ in range(n)]
         self.total = {"episodes": 0, "castle": 0, "course": 0, "star": 0}
+        self.post = {"near": 0, "stand": 0, "stand_ticks": 0, "pounds_on_post": 0, "pounds_near": 0, "windows": 0}
+        self.top, self.win, self.pl = np.zeros(n, bool), np.zeros(n, bool), np.zeros(n, bool)
         self.window = self.total | {"course_height_max": None}
         self.available = None
         self.height_available = None
@@ -79,6 +81,20 @@ class Milestones:
         if "x" in t.dtype.names:
             for i in range(len(t)):
                 self.trace[i].append(t[i])
+        if "action" in t.dtype.names and "level" in t.dtype.names:
+            from score import EVAL_COURSE, EVAL_POST, EVAL_POUND_LAND
+
+            c, a = (t["level"] == EVAL_COURSE) & ~d, t["action"]
+            dd, y, air = np.hypot(t["x"] - EVAL_POST[0], t["z"] - EVAL_POST[2]), t["y"] - EVAL_POST[1], (a & 0x800) > 0
+            top, win, pl = c & (dd < 60) & (y > 130) & (y < 230) & ~air, c & (dd < 45) & (y > 205) & air, c & (a == EVAL_POUND_LAND)
+            new = pl & ~self.pl
+            self.post["near"] += int((c & (dd < 300) & (y > -60)).sum())
+            self.post["stand"] += int((top & ~self.top).sum())
+            self.post["stand_ticks"] += int(top.sum())
+            self.post["windows"] += int((win & ~self.win).sum())
+            self.post["pounds_on_post"] += int((new & (dd < 90) & (y > 100)).sum())
+            self.post["pounds_near"] += int((new & (dd < 300)).sum())
+            self.top, self.win, self.pl = top, win, pl
         self.tick += 1
         st = t["stars"].astype(int)
         self.base = np.where(self.base < 0, st, self.base)
@@ -104,7 +120,7 @@ class Milestones:
         self.flush()
 
     def flush(self):
-        row = {"minutes": round((time.time() - self.t0) / 60, 1), "window": self.window, "total": self.total, "open_castle": int(self.castle.sum()) if self.available else None, "open_course": int(self.course.sum()) if self.available else None}
+        row = {"minutes": round((time.time() - self.t0) / 60, 1), "window": self.window, "total": self.total, "post": dict(self.post), "open_castle": int(self.castle.sum()) if self.available else None, "open_course": int(self.course.sum()) if self.available else None}
         with open(self.path, "a") as f:
             f.write(json.dumps(row) + chr(10))
         self.last, self.window = time.time(), {k: 0 if v is not None else None for k, v in self.total.items()} | {"course_height_max": None}
