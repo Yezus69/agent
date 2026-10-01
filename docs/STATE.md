@@ -41,6 +41,11 @@ code capability (AGENTS.md) is the strongest prior generator; claims only for fr
 - FIRST TWO-POUND LIFE (P2b, Astra's program pool, episode e12_00006, telemetry): pound on the post (top 205 -> 140), stay, straight
   jump + pound (140 -> 75), then Mario walked off before the third. P2b: 2 post pounds in 33 course episodes. P3 = a copy of P2b's
   program pool and policy on GPU 1 (Sol's P1b had 0 pounds in its last 25 min).
+- FIRST CHAIN CHOMP RELEASE (P2b e08_00011, telemetry): pounds on the post at ticks 2968/2982/2996 (top 205 -> 140 -> 75, the program's
+  14-tick in-place cycle), release cutscene at 2997; Mario then got within 660 units of the star, no star. By 04:45: P2b 4 post pounds,
+  2 two-pound lives, 1 release; P3 5 pounds, 2 two-pound lives. Luna's 'gate open' confirmations via --ahead were false (pit, elevator,
+  fence); --strong gpt-6-astra now second-checks every verified fact paying >= 32 (rejected 8/8 of those frames). Coach brief now asks
+  programs to carry the objective to the reward after the hard step.
 
 ## START HERE (previous handoff): build the success generator (owner's decision 2026-09-30 night)
 Owner: ALL SM64 stars with ONE architecture that must also suit very different games (Fortnite/GTA Online against humans, hard
