@@ -3,7 +3,26 @@
 Goal and rules: AGENTS.md. History in git; tags `pre-coins-2026-09-29` (the deleted screen-point stack), `pre-trim-2026-09-28`,
 `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`. Stars taken by the general architecture so far: 0.
 
-## START HERE (next session): build the success generator (owner's decision 2026-09-30 night)
+## Success-generator session (2026-09-30 22:00 CDT on, Opus 5.5 + GPT-6.1 Sol + GPT-6 Astra)
+Panel (Sol xhigh, Astra xhigh, 4 Opus angles, blind): all agree the precise step is retaining contact on the post; System 2's sanctioned
+code capability (AGENTS.md) is the strongest prior generator; claims only for frozen S1 with the thinker off.
+- Telemetry (eval only, E32-E36): a ground pound started within ~45 units of the post axis lands on it (3/3); 48-110 units bounce off
+  (0/~180). Airborne windows within 45 units above the top: 42 in 255 course episodes, 32 of them one tick. Stands on top last a
+  median 1 tick and always end with a jump off; after all 8 real pounds ever, Mario left within 2-6 ticks (0/8 second pounds).
+- `--floor 0.25` was the main saboteur (red team): uniform stick noise and C buttons ~40% of near-post ticks. F1b (floor 0, no advice,
+  from E35a): 3 pounds on the post in 24 course episodes (~6x E35a), stands 8, windows 10 in ~30 min.
+- G0 (offline): Luna's single-frame 'Mario stands on top of the post' precision 0.54 (airborne-above frames look the same); the S1
+  Judge head on its labels reaches no threshold (AUC 0.61-0.77 vs telemetry); ~40% of stored positives are other objects.
+- Built: System 2 exploration advice per condition (`--advice`, only 'hold still' conditions apply; `--option` tries it at random near
+  the objective: F1a3 0 post pounds, dropped), paid stays (`--stay-pay`), per-env restart when the HUD is unseen (`--restart 300`;
+  69/96 E35a episodes sat on game-over screens), live eval tally in eval_milestones.jsonl, tape explorer deleted.
+- System 2 practice programs (`--program`, couch/agent/program.py + coach.py, built by Sol): System 2 writes a sandboxed closed-loop
+  program over S1's detectors/avatar head/facts/HUD and the raw pad; CEM tunes its PARAMS on verified credits; Sol revises every 20 min
+  from a best/worst contact sheet; program ticks are imitated and their shadow actions on S1's states teach S1 (DAgger). P1 (from E35a,
+  F1b's loop + programs) running on GPU 1 beside F1b.
+- System 2's next chain after the Chomp star (runs/f1/chain_next.json): King Bob-omb (the mountain has never been climbed).
+
+## START HERE (previous handoff): build the success generator (owner's decision 2026-09-30 night)
 Owner: ALL SM64 stars with ONE architecture that must also suit very different games (Fortnite/GTA Online against humans, hard
 single-player action games such as Bloodborne). Multiple stars this session would be the proof; all 120 is the bar. All compute is stopped.
 Verdict on the condition-chain loop below (E1-E37, ~26 h on two 4090s): it gets the agent TO the objective but cannot generate success at
