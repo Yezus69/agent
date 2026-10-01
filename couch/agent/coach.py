@@ -21,6 +21,7 @@ Current source and per-version statistics: {versions}
 Per-parameter bin success rates: {bins}
 Contact sheet: each row shows start, middle, end; first four are best, last four worst.
 Rows and attempt log lines: {rows}
+Each row's "trace" lists, per tick of that attempt, [t, me [x, y, score], objs {name: [x, bottom, h, score]}, pad sent [stick, buttons...]].
 Write a competing version; previous versions remain available.
 """
 
@@ -60,7 +61,7 @@ class Coach:
             candidates = sorted([a for a in recent if a["scored"] and (run / f"attempt_{a['id']}.jpg").exists()], key=lambda a: a["outcome"])
             selected = list(reversed(candidates[-4:])) + candidates[:4]
             images = [(a, cv2.imread(str(run / f"attempt_{a['id']}.jpg"))) for a in selected]
-            selected = [a for a, img in images if img is not None]
+            selected = [a | {"trace": a.get("trace", [])[:60]} for a, img in images if img is not None]
             if selected:
                 frames = [np.concatenate([img[..., ::-1] for _, img in images if img is not None], 0)]
             text += REVISE.format(versions=json.dumps(versions), bins=json.dumps(bins), rows=json.dumps(selected))

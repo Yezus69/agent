@@ -16,7 +16,7 @@ API = """Define PARAMS = {name: [lo, hi]} with 2-8 finite numeric ranges, when(s
 Stick is a row-major 5x5 grid, cell = row*5 + column: column 0 = stick fully left, 4 = fully right; row 0 = stick pulled fully DOWN (toward the player), row 4 = pushed fully UP (away from the player); 12 rests at centre; rows/columns 1 and 3 are half tilts, so 22 = full up, 2 = full down, 10 = full left, 14 = full right. Screen y grows downward, so stick UP is NOT screen-down.
 Called at 10 Hz. Each call has 2 ms; exceptions or overruns end the attempt. Maximum 150 ticks. see is a fresh plain dict: t (ticks since attempt start, 0 for shadow), life_t (ticks since reset),
 objs {fitted object name: {x,y,w,h,top,bottom,score}} in 320x240 screen pixels; x,y are box center, bottom is detector base y, top=bottom-h; width is unknown (w=0). Every fitted detector is included,
-even at low confidence. me {x,y,score} is the avatar's bottom-center. facts maps condition text to S1 probability. hud has coins,stars,lives,health (-1 means unknown). prev is the last pad
+even at low confidence. me {x,y,score} is the avatar's bottom-center. facts maps condition text to S1 probability (S1's own learned recognisers: some are unreliable; prefer objs/me geometry for precise checks). hud has coins,stars,lives,health (-1 means unknown). prev is the last pad
 {'stick':cell,'buttons':[names]}. stage is the objective chain stage. No hidden game state.
 mem is a private mutable dict, reset for each attempt; P contains sampled float parameters. when must be observational; shadow act uses separate memory and the CEM mean on S1 states.
 Use only functions, if/for, ordinary assignments (no +=), plain dict/list/tuple literals, arithmetic (no power), comparisons, indexing and the builtins abs,min,max,round,int,float,len,range,enumerate,zip,sum,
@@ -114,6 +114,12 @@ class See:
                  "me": dict(zip(("x", "y", "score"), map(float, me[i]))),
                  "facts": {name: float(prob[i]) for name, prob in facts.items()},
                  "hud": {k: float(hud.get(k, [-1] * len(prev))[i]) for k in ("coins", "stars", "lives", "health")}, "prev": prev[i]} for i in range(len(prev))]
+
+
+def trace(see, pad):
+    o = {k[:12]: [round(v["x"]), round(v["bottom"]), round(v["h"]), round(v["score"], 2)] for k, v in see.get("objs", {}).items() if v["score"] >= 0.1}
+    me = see.get("me")
+    return [see.get("t"), [round(me["x"]), round(me["y"]), round(me["score"], 2)] if me else None, o, pad]
 
 
 class Runner:
@@ -234,6 +240,9 @@ class Runner:
         used, mask = np.zeros(self.n, bool), np.zeros(self.n, bool)
         if self.coach:
             self.coach.poll(self)
+            if (self.run / "REVISE").exists():
+                (self.run / "REVISE").unlink(missing_ok=True)
+                self.revised = 0
             if self.revise and time.time() - self.revised >= self.revise * 60:
                 self.revised = time.time()
                 self.coach.request(self)
@@ -274,6 +283,7 @@ class Runner:
                         a["frames"].append(cv2.imencode(".jpg", np.ascontiguousarray(frames[i][..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 80])[1])
                     value = self.versions[a["version"]]["sandbox"].call("act", see, a["mem"], a["params"].copy())
                     pad = self.pad(value)
+                    a.setdefault("trace", []).append(trace(see, pad))
                     if pad is not None:
                         pads[i], used[i] = pad, True
                     if value is None or value.get("done", False) or see["t"] >= 149:
