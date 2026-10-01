@@ -211,11 +211,11 @@ class Runner:
             self.missed += 1
             return False
         old = a["outcome"]
-        a["outcome"] += float(reward)
+        a["outcome"] = max(a["outcome"], float(reward))
         if a["scored"]:
             v = self.versions[a["version"]]
             v["wins"] += int(a["outcome"] > 0) - int(old > 0)
-            v["score"] += reward
+            v["score"] += a["outcome"] - old
             for b in v["batch"]:
                 if b["id"] == a["id"]:
                     b["outcome"] = a["outcome"]
