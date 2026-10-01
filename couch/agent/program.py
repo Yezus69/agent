@@ -119,7 +119,7 @@ class See:
 def trace(see, pad):
     o = {k[:12]: [round(v["x"]), round(v["bottom"]), round(v["h"]), round(v["score"], 2)] for k, v in see.get("objs", {}).items() if v["score"] >= 0.1}
     me = see.get("me")
-    return [see.get("t"), [round(me["x"]), round(me["y"]), round(me["score"], 2)] if me else None, o, pad]
+    return [see.get("t"), [round(me["x"]), round(me["y"]), round(me["score"], 2)] if me else None, o, pad, see.get("hud", {}).get("health", -1)]
 
 
 class Runner:
@@ -290,6 +290,10 @@ class Runner:
                     value = self.versions[a["version"]]["sandbox"].call("act", see, a["mem"], a["params"].copy())
                     pad = self.pad(value)
                     a.setdefault("trace", []).append(trace(see, pad))
+                    hp = see.get("hud", {}).get("health", -1)
+                    if hp is not None and hp >= 0:
+                        a["h0"] = a.get("h0", hp)
+                        a["damage"] = max(a.get("damage", 0), a["h0"] - hp)
                     if pad is not None:
                         pads[i], used[i] = pad, True
                     if value is None or value.get("done", False) or see["t"] >= 149:

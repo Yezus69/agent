@@ -26,7 +26,8 @@ Current source and per-version statistics: {versions}
 Per-parameter bin success rates: {bins}
 Contact sheet: each row shows up to 8 evenly spaced frames of one attempt, start to end; first four rows are the best attempts, last four the worst.
 Rows and attempt log lines: {rows}
-Each row's "trace" lists, per tick of that attempt, [t, me [x, y, score], objs {{name: [x, bottom, h, score]}}, pad sent [stick, buttons...]].
+Each row's "trace" lists, per tick of that attempt, [t, me [x, y, score], objs {{name: [x, bottom, h, score]}}, pad sent [stick, buttons...], health (HUD power meter, -1 unknown)]; "damage" is the health lost during the attempt.
+Check what interrupts the failed attempts (hazards, enemies, falls) in the sheet and traces; fitted detectors may include hazards.
 Write a competing version; previous versions remain available.
 """
 
