@@ -179,3 +179,15 @@ def test_coach_objects_request_detectors(tmp_path):
     coach.poll(r)
     assert wanted == ["the big ball"] and len(r.versions) == 1
     r.close()
+
+
+def test_weak_versions_retire(tmp_path):
+    r = Runner(1, BUTTONS, tmp_path)
+    r.add(SOURCE)
+    r.add(SOURCE)
+    r.versions[0].update(attempts=1000, wins=2)
+    r.versions[1].update(attempts=40, wins=8)
+    assert r.live() == [1]
+    r.versions[0].update(wins=200)
+    assert r.live() == [0, 1]
+    r.close()

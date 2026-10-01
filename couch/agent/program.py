@@ -227,6 +227,11 @@ class Runner:
         self.record(a)
         return a
 
+    def live(self):
+        rate = [(v["wins"] + 1) / (v["attempts"] + 2) for v in self.versions]
+        best = max([r for r, v in zip(rate, self.versions) if v["attempts"] >= 30] or [0.0])
+        return [j for j, v in enumerate(self.versions) if v["attempts"] < 300 or rate[j] >= 0.25 * best]
+
     def pad(self, value):
         if value is None:
             return None
@@ -261,7 +266,8 @@ class Runner:
             self.life[i] += 1
             try:
                 if self.active[i] is None:
-                    eligible = [j for j, v in enumerate(self.versions) if v["sandbox"].call("when", see, {}, dict(zip(v["sandbox"].space, v["mean"])))]
+                    live_v = self.live()
+                    eligible = [j for j in live_v if self.versions[j]["sandbox"].call("when", see, {}, dict(zip(self.versions[j]["sandbox"].space, self.versions[j]["mean"])))]
                     if not eligible:
                         continue
                     j = max(eligible, key=lambda j: self.rng.beta(1 + self.versions[j]["wins"], 1 + self.versions[j]["attempts"] - self.versions[j]["wins"]))
