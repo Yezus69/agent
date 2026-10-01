@@ -191,3 +191,11 @@ def test_weak_versions_retire(tmp_path):
     r.versions[0].update(wins=200)
     assert r.live() == [0, 1]
     r.close()
+
+
+def test_object_effects_split_attempts():
+    from couch.agent.coach import effects
+    a = {"trace": [[0, [100, 200, 1.0], {"ball": [105, 205, 20, 0.9]}, None, 8]], "damage": 3, "outcome": 0}
+    b = {"trace": [[0, [100, 200, 1.0], {"ball": [300, 200, 20, 0.9]}, None, 8]], "damage": 0, "outcome": 4}
+    e = effects([a, b])["ball"]
+    assert e["near"] == {"attempts": 1, "damaged": 1.0, "won": 0.0} and e["never"] == {"attempts": 1, "damaged": 0.0, "won": 1.0}

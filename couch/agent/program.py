@@ -117,7 +117,7 @@ class See:
 
 
 def trace(see, pad):
-    o = {k[:12]: [round(v["x"]), round(v["bottom"]), round(v["h"]), round(v["score"], 2)] for k, v in see.get("objs", {}).items() if v["score"] >= 0.1}
+    o = {k[:40]: [round(v["x"]), round(v["bottom"]), round(v["h"]), round(v["score"], 2)] for k, v in see.get("objs", {}).items() if v["score"] >= 0.1}
     me = see.get("me")
     return [see.get("t"), [round(me["x"]), round(me["y"]), round(me["score"], 2)] if me else None, o, pad, see.get("hud", {}).get("health", -1)]
 

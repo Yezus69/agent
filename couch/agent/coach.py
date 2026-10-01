@@ -28,8 +28,31 @@ Contact sheet: each row shows up to 8 evenly spaced frames of one attempt, start
 Rows and attempt log lines: {rows}
 Each row's "trace" lists, per tick of that attempt, [t, me [x, y, score], objs {{name: [x, bottom, h, score]}}, pad sent [stick, buttons...], health (HUD power meter, -1 unknown)]; "damage" is the health lost during the attempt.
 Check what interrupts the failed attempts (hazards, enemies, falls) in the sheet and traces; fitted detectors may include hazards.
+Per fitted object, how recent attempts went when that object came within 40 px of the avatar versus never: {effects}
 Write a competing version; previous versions remain available.
 """
+
+
+def effects(attempts, near=40.0):
+    out = {}
+    for a in attempts:
+        close = {}
+        for row in a.get("trace") or []:
+            me, objs = row[1], row[2]
+            if not me:
+                continue
+            for name, (x, bottom, h, score) in objs.items():
+                if score >= 0.3:
+                    d = ((x - me[0]) ** 2 + ((bottom - h / 2) - (me[1] - 10)) ** 2) ** 0.5
+                    close[name] = min(close.get(name, 1e9), d)
+        names = set(out) | set(close)
+        for name in names:
+            k = "near" if close.get(name, 1e9) <= near else "never"
+            g = out.setdefault(name, {"near": [0, 0, 0], "never": [0, 0, 0]})[k]
+            g[0] += 1
+            g[1] += a.get("damage", 0) > 0
+            g[2] += a.get("outcome", 0) > 0
+    return {n: {k: {"attempts": v[0], "damaged": round(v[1] / max(v[0], 1), 2), "won": round(v[2] / max(v[0], 1), 2)} for k, v in g.items()} for n, g in out.items()}
 
 
 class Coach:
@@ -70,7 +93,7 @@ class Coach:
             selected = [a | {"trace": a.get("trace", [])[:60]} for a, img in images if img is not None]
             if selected:
                 frames = [np.concatenate([img[..., ::-1] for _, img in images if img is not None], 0)]
-            text += REVISE.format(versions=json.dumps(versions), bins=json.dumps(bins), rows=json.dumps(selected))
+            text += REVISE.format(versions=json.dumps(versions), bins=json.dumps(bins), rows=json.dumps(selected), effects=json.dumps(effects(recent)))
         for attempt in range(2):
             try:
                 answer = self.s2.ask(text, frames, effort=self.effort).result(600)
