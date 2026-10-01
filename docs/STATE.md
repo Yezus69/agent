@@ -21,6 +21,19 @@ code capability (AGENTS.md) is the strongest prior generator; claims only for fr
   from a best/worst contact sheet; program ticks are imitated and their shadow actions on S1's states teach S1 (DAgger). P1 (from E35a,
   F1b's loop + programs) running on GPU 1 beside F1b.
 - System 2's next chain after the Chomp star (runs/f1/chain_next.json): King Bob-omb (the mountain has never been climbed).
+- Perception check (telemetry-scored): S1's own feet head + post box in screen space cannot tell on/above the post top either (best
+  precision 0.25, recall 0.42 on 12 positives in 1,467 near-post frames). Every real pound so far was followed by Mario walking off
+  (0x440 walk -> 0x88C freefall) or a Chain Chomp knockback (0x8B0, health -3) within 2-5 ticks.
+- Program loop facts (P1/P1b/P2b, 02:00-03:30): System 2 (Sol, Astra) writes and revises controllers from traces and contact sheets
+  and fixes its own bugs (inverted stick axis once the API stated the convention; stale-stage triggers; detector look-alikes). Both
+  models independently converged on 'repeat whole jump+pound cycles in place before re-aligning' once the brief said perception of
+  contact is unreliable. Program ticks must NOT be imitated wholesale (P1: KL 1.23 from E35a in 13 min, approach lost); only verified
+  wins are distilled (--distill 30). Attempt score = furthest verified step (sums were dominated by 'next to the post').
+- Harness bugs found by looking (all fixed, tested): advice double-cleaned from file (every 'still' false: F1a3 and F2 tested nothing),
+  advice applied to every condition (a2: 'avoid Z' near the post), programs acting on castle-grounds trees (detector look-alike),
+  F2's Z-kick firing on every Z press near the post (cost arrivals), ledge hangs counted as stands in the tally.
+- Running (03:30): P1b (System 2 = gpt-6.1-sol) and P2b (gpt-6-astra), each 24 envs from F1b's policy, --program --rho 0.8
+  --revise-program 15 --distill 30 --ahead 1, floor 0. F1b baseline: 5 post pounds in 60 course episodes, never 2 in one life.
 
 ## START HERE (previous handoff): build the success generator (owner's decision 2026-09-30 night)
 Owner: ALL SM64 stars with ONE architecture that must also suit very different games (Fortnite/GTA Online against humans, hard
