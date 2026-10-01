@@ -34,6 +34,13 @@ code capability (AGENTS.md) is the strongest prior generator; claims only for fr
   F2's Z-kick firing on every Z press near the post (cost arrivals), ledge hangs counted as stands in the tally.
 - Running (03:30): P1b (System 2 = gpt-6.1-sol) and P2b (gpt-6-astra), each 24 envs from F1b's policy, --program --rho 0.8
   --revise-program 15 --distill 30 --ahead 1, floor 0. F1b baseline: 5 post pounds in 60 course episodes, never 2 in one life.
+- Later (to 03:00 Oct 1): attempt films showed the Chain Chomp biting Mario in most attempts (61/80 attempts lost health); an S1
+  Chomp detector was fitted from System 2's boxes (runs/s2/spot/chomp_v1.pt, held-out F1 0.915 vs those boxes); revisions now get
+  per-attempt damage, health in traces and per-object near/never damage and win rates; System 2 can name objects for S1 to learn;
+  weak program versions retire. rho 0.8 hurt (0 pounds), back to 0.5.
+- FIRST TWO-POUND LIFE (P2b, Astra's program pool, episode e12_00006, telemetry): pound on the post (top 205 -> 140), stay, straight
+  jump + pound (140 -> 75), then Mario walked off before the third. P2b: 2 post pounds in 33 course episodes. P3 = a copy of P2b's
+  program pool and policy on GPU 1 (Sol's P1b had 0 pounds in its last 25 min).
 
 ## START HERE (previous handoff): build the success generator (owner's decision 2026-09-30 night)
 Owner: ALL SM64 stars with ONE architecture that must also suit very different games (Fortnite/GTA Online against humans, hard
