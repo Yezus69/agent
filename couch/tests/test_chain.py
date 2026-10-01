@@ -201,7 +201,7 @@ def test_object_potential():
         r.append(tick(c)[0].copy())
     r.append(tick(c, d=(1, 0))[0].copy())
     r.append(tick(c)[0].copy())
-    np.testing.assert_allclose(np.array(r), [[0, 0], [.5, .5], [.5, .5], [1, 1], [-1.75, -1.75], [1.75, 1.75], [-2, 0], [0, 0]], atol=1e-6)
+    np.testing.assert_allclose(np.array(r), [[0, 0], [.25, .25], [.25, .25], [.5, .5], [-.875, -.875], [.875, .875], [-1, 0], [0, 0]], atol=1e-6)
 
 
 def test_later_object_outweighs_current():
@@ -210,9 +210,9 @@ def test_later_object_outweighs_current():
     c.spots, c.names, c.ahead = [near, far], ["near", "far"], 1
     c.chains[0]["obj"] = np.array([0, 1, -1, -1])
     near.h[:] = 48.0
-    assert tick(c)[0][0] == pytest.approx(2.0 * 2 / 32)
+    assert tick(c)[0][0] == pytest.approx(1.0)
     far.h[:] = 36.0
-    assert tick(c)[0][0] == pytest.approx(2.0 * (0.75 * 4 - 2) / 32) and c.phi[0] == pytest.approx(0.75 * 4 / 32) and c.near[0] == pytest.approx(1.0)
+    assert tick(c)[0][0] == pytest.approx(0.5) and c.phi[0] == pytest.approx(0.75) and c.near[0] == pytest.approx(1.0)
     assert 0 in c.anchor[0] and 1 not in c.anchor[0]
 
 

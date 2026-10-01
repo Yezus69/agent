@@ -880,7 +880,8 @@ class Chain:
                     if v >= 0.8 and j not in self.anchor[i]:
                         self.anchor[i][j] = (np.array(frames[i]), patches[i].half().cpu().numpy())
                 self.near[i] = max(vs.values(), default=0.0)
-                self.phi[i] = max((v * self.pay(c, ks[j]) / self.top for j, v in vs.items()), default=0.0)
+                last = max((k for k, q in enumerate(conds) if q["kind"] != "counter"), default=0)
+                self.phi[i] = max((v * 2.0 ** (ks[j] - last) for j, v in vs.items()), default=0.0)
                 if not d[i]:
                     r[i] += self.gamma * (self.bank[i] + self.pw * self.phi[i]) - p0
             goal[i] = c["goal"][min(self.stage[i], K - 1)]
