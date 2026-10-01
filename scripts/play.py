@@ -349,6 +349,7 @@ def arguments():
     p.add_argument("--kick", action="store_true", help="advice: the agent's own press, near the objective, of a button System 2 advised trying at the first hold-still condition (and not at the condition before it) starts that advice as an option")
     p.add_argument("--opt-len", default="8,25", help="advice option length range in ticks")
     p.add_argument("--distill", type=float, default=0.0, help="program: a verified reward of at least this, credited to a program attempt, makes S1 self-imitate that attempt's ticks (0 = programs never teach S1)")
+    p.add_argument("--ahead", type=int, default=0, help="chain: probes, verifications and the approach also cover the first condition of this many next objects (so a step that skips the current object's unverifiable ones can still be seen)")
     p.add_argument("--restart", type=int, default=0, help="restart a game whose HUD the reader has not seen for this many ticks (game over, title, menus)")
     p.add_argument("--judge", help="chain: judge heads .pt to start from")
     p.add_argument("--verify", action="store_true", help="chain: System 2 confirms visual payments at their original tick; PPO trains one rollout late")
@@ -468,7 +469,7 @@ if __name__ == "__main__":
 
             s2 = None if args.no_s2 else S2(log=str(run / "s2.jsonl"), timeout=90.0, workers=24)
             chain = Chain(env.n, s2, yaml.safe_load(Path(args.brief).read_text())["brief"].strip(), run, None if args.chain == "ask" else args.chain, args.judge,
-                          [x for x in args.stores.split(",") if x], share=[x for x in args.share.split(",") if x], objects=[x for x in args.objects.split(",") if x], rate=0 if args.no_s2 else args.rate, seed=args.seed, gamma=args.gamma, pw=args.pw, ph=args.ph, verify=args.verify, pot=args.pot, probe=args.probe, dwell=args.dwell, warm=True, advice=args.advice, buttons=env.buttons, stay=args.stay_pay, opt=args.option, kick=args.kick, opt_len=tuple(int(x) for x in args.opt_len.split(",")))
+                          [x for x in args.stores.split(",") if x], share=[x for x in args.share.split(",") if x], objects=[x for x in args.objects.split(",") if x], rate=0 if args.no_s2 else args.rate, seed=args.seed, gamma=args.gamma, pw=args.pw, ph=args.ph, verify=args.verify, pot=args.pot, probe=args.probe, dwell=args.dwell, warm=True, advice=args.advice, buttons=env.buttons, stay=args.stay_pay, opt=args.option, kick=args.kick, opt_len=tuple(int(x) for x in args.opt_len.split(",")), ahead=args.ahead)
         program = None
         if args.program or args.program_src:
             import yaml

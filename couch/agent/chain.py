@@ -658,7 +658,7 @@ class Labeller:
 
 class Chain:
     def __init__(self, n, s2=None, brief="", run=None, chain=None, judge=None, stores=(), taken=(), share=(), device="cuda", rate=40, base=1 / 30, hold=3, lag=20, band=0.3, cool=50, top=32.0, seed=0, embedder=embed,
-                 objects=(), pw=2.0, ph=48.0, gamma=0.998, boxes=0.5, flip=mirror, compact=True, verify=False, pot=False, recent=100, probe=0, dwell=0.0, warm=False, advice=None, buttons=(), stay=0.0, linger=3, opt=0.0, opt_len=(8, 25), kick=False):
+                 objects=(), pw=2.0, ph=48.0, gamma=0.998, boxes=0.5, flip=mirror, compact=True, verify=False, pot=False, recent=100, probe=0, dwell=0.0, warm=False, advice=None, buttons=(), stay=0.0, linger=3, opt=0.0, opt_len=(8, 25), kick=False, ahead=0):
         self.n, self.s2, self.brief, self.dev, self.run = n, s2, brief, torch.device(device), Path(run) if run else None
         self.base, self.need, self.lag, self.band, self.cool, self.top, self.embedder = base, hold, lag, band, cool, top, embedder
         self.verify, self.pending, self.pot, self.recent, self.seen, self.probe = verify, [None] * n, pot, recent, np.full((n, 64), -10 ** 9), probe
@@ -697,6 +697,7 @@ class Chain:
         self.adv, self.adv_t, self.stays, self.last_stay, self.held = np.full(n, -1), np.zeros(n, int), [[] for _ in range(n)], np.zeros(n, int), 0
         self.opt, self.opt_len, self.opt_k, self.opt_left, self.adv_h, self.opts = opt, opt_len, np.full(n, -1), np.zeros(n, int), np.full(n, -1), 0
         self.kick, self.kicked = kick, np.zeros(n, bool)
+        self.ahead = ahead
         self.asks[key] = self.add(chain, key)
         if advice is not None:
             self.advise(self.asks[key], advice)
@@ -980,7 +981,7 @@ class Chain:
 
     def nxt(self, c, stage):
         g = [k for k in range(stage, len(c["conditions"])) if c["conditions"][k]["kind"] != "counter" and c["obj"][k] >= 0]
-        return [k for k in g if c["obj"][k] == c["obj"][g[0]]] if g else []
+        return [k for k in g if c["obj"][k] == c["obj"][g[0]]] + [k for k in g if c["obj"][k] != c["obj"][g[0]]][:self.ahead] if g else []
 
     def offer(self, i, patches, prev, frames, before, why, c, k=None):
         conds = tuple((q["text"], q["kind"]) for q in c["conditions"] if q["kind"] != "counter")

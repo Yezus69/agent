@@ -700,3 +700,11 @@ def test_kick_starts_hold_on_new_try_button():
     c.after(np.array([[12, 0, 1], [12, 0, 0]]))
     tick(c)
     assert c.advised()[0].tolist() == [True, False] and c.opts == 1
+
+
+def test_ahead_adds_next_objects_first_condition():
+    c, j, s2 = verifying()
+    c.chains[0]["obj"] = np.array([0, 1, -1, -1])
+    assert c.nxt(c.chains[0], 0) == [0]
+    c.ahead = 1
+    assert c.nxt(c.chains[0], 0) == [0, 1] and c.nxt(c.chains[0], 1) == [1]
