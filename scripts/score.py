@@ -27,7 +27,22 @@ def episode(f):
             "ledge": int(((np.diff((a == EVAL_LEDGE_GRAB).astype(int)) == 1) & (d[1:] < 150)).sum()), "ontop": int((c & (d < 80) & (y > 150)).sum()),
             "pounds_on_post": len(on), "post_ticks": [int(k) for k in on], "sink": sorted(set(int(round((205 - y[k]) / 65)) for k in on)), "released": bool(((a == EVAL_NPC_DIALOG) & (d < 250)).any()),
             "star_d": float(np.hypot(t["x"] - EVAL_STAR[0], t["z"] - EVAL_STAR[1])[c].min()), "gp_near": int(sum(d[k] < 300 for k in land)),
-            "deaths": int((np.diff(((t["flags"] & 2) != 0).astype(int)) == 1).sum()), "star": bool(t["stars"].max() > t["stars"][0])}
+            "deaths": int((np.diff(((t["flags"] & 2) != 0).astype(int)) == 1).sum()), "star": bool(t["stars"].max() > t["stars"][0]),
+            "windows": windows(c & (d < 45) & (y > 205) & ((a & 0x800) > 0)), "stand_top": int((c[1:] & (d[1:] < 60) & (y[1:] > 130) & (y[1:] < 230) & ((a[1:] & 0x800) == 0) & ~(c[:-1] & (d[:-1] < 60) & (y[:-1] > 130) & (y[:-1] < 230) & ((a[:-1] & 0x800) == 0))).sum()),
+            "to_post": to_post(c, (d < 300) & (y > -60))}
+
+
+def windows(m):
+    return int((m[1:] & ~m[:-1]).sum() + m[0])
+
+
+def to_post(c, near):
+    out = []
+    for e in np.flatnonzero(c[1:] & ~c[:-1]) + 1:
+        w = np.flatnonzero(near[e:])
+        if len(w) and c[e:e + w[0]].all():
+            out.append(int(w[0]))
+    return out
 
 
 def tops(t, c):
@@ -78,7 +93,8 @@ def score(run):
          "ontop_eps": sum(r["ontop"] > 0 for r in c), "gp_near": sum(r["gp_near"] for r in c), "pounds_on_post": sum(r["pounds_on_post"] for r in c), "eps_with_pound": sum(r["pounds_on_post"] > 0 for r in c),
          "max_sink": max([max(r["sink"]) + 1 for r in c if r["sink"]] or [0]), "released": sum(r["released"] for r in c), "star_within300": sum(r["star_d"] < 300 for r in c),
          "course_hours": round(sum(r["course_ticks"] for r in c) / 36000, 3), "tops": sum(len(r["tops"]) for r in c), "top_hits": top_hits(run, c), "top_hits_all": top_hits(run, c, ("s2", "mem", "self", "sight"))["hits"],
-         "deaths": sum(r["deaths"] for r in c), "course_stars": sum(r["star"] for r in c), "stars_gained": sum(e.get("stars_gained", int(e.get("star", 0))) for e in E),
+         "deaths": sum(r["deaths"] for r in c), "windows": sum(r["windows"] for r in c), "stand_top": sum(r["stand_top"] for r in c),
+         "near_ticks_per_course_ep": round(sum(r["t300"] for r in c) / max(len(c), 1), 1), "to_post_med": float(np.median([x for r in c for x in r["to_post"]])) if any(r["to_post"] for r in c) else None, "course_stars": sum(r["star"] for r in c), "stars_gained": sum(e.get("stars_gained", int(e.get("star", 0))) for e in E),
          "star_events": [ev for e in E for ev in e.get("star_events", [])],
          "y_max": {"med": float(np.median(ys)) if len(ys) else None, "p90": float(np.percentile(ys, 90)) if len(ys) else None, "gt1500": int((ys > 1500).sum()), "gt2500": int((ys > 2500).sum()), "max": float(ys.max()) if len(ys) else None},
          "goals": goals(run)}
