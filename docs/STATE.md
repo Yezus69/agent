@@ -59,6 +59,10 @@ Sol xhigh and Astra xhigh audited the tree independently; both: NO. Verified def
 - Eval fact (decomp levels/bob/script.c): the Chomp star floats at (1550, 1200, 300), 432 above the enclosure floor (y 768) and is
   there before the gate breaks (so the star detector's hits near the post are real); a single jump does not reach it, a
   backflip or double jump under it does. That last move is System 2's to discover (chain step 'beside the star', programs).
+- 16:25-17:45 on System 2's revised chains: pounding fell (P3 4, P2 1 in 65 min; P2 KL 0.24); the most productive stretch was
+  the unrevised chain3 (13:55-15:30: 10 pounds, 4 releases, 2 reached the star). Timed revisions swap the goal texts S1 is
+  conditioned on and reset recognisers; a revision must be gated on evidence and keep reached texts. 17:50: both arms back on
+  chain3, --revise 0. Releases so far: 11; three reached the spot under the star (e04_00027, e00_00028, e05_00032).
 - Disk filled to 0 bytes at 08:15 and crashed both arms; episode frames of finished runs and an old learn cache were deleted.
 - Releases so far (eval telemetry): 3 (P2b e08_00011, P3 e05_00007, P3 e19_00010); after each Mario never came within 660 units of
   the star (drops into the pit, learned route back up). Relaunch with lookahead 2 so the star's condition/potential is live once seen.
