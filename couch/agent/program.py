@@ -225,7 +225,7 @@ class Runner:
                     self.refit(v, v["last_batch"])
             self.persist()
         self.record(a)
-        return True
+        return a
 
     def pad(self, value):
         if value is None:

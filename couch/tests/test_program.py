@@ -134,3 +134,27 @@ def test_coach_retry_and_competing_versions(tmp_path):
     coach.poll(r)
     assert s2.calls == 2 and len(r.versions) == 2
     r.close()
+
+
+def test_verified_win_teaches_attempt(tmp_path, monkeypatch):
+    from couch.agent.play import fly
+    from couch.agent.policy import Policy
+    from couch.agent.ppo import PPO
+    from couch.agent.reward import Task
+
+    w = World(1, 40)
+    w.course[:] = True
+    class Chain:
+        phi = np.zeros(1)
+        t = 0
+        def __call__(self, *args):
+            self.t += 1
+            return np.zeros(1), np.zeros(1, bool), np.zeros((1, 16)), np.zeros(1, int), [(0, 3, 50.0, 600)] if self.t == 20 else []
+    net = Policy(BUTTONS, torch.zeros(768), torch.randn(768, 8) * .05, emb=16, hid=32)
+    ppo = PPO(net, T=64)
+    env = FakeEnv(w, tmp_path, 40)
+    r = Runner(1, BUTTONS, tmp_path / "program", rho=1, see=lambda *args: [{}])
+    r.add(SOURCE.replace("'done': True", "'done': False"))
+    monkeypatch.setattr("couch.agent.play.roundtrip", lambda x: x)
+    fly(env, tmp_path, 1, net, film=0, device="cpu", eyes=Eyes(), task=Task(1, w.read, tmp_path / "visits.jsonl", arm=1), ppo=ppo, chain=Chain(), program=r, distill=30.0)
+    assert ppo.sil and bool(ppo.sil[-1]["imitate"].any())

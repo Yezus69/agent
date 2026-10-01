@@ -130,7 +130,7 @@ def log(run, row):
         fh.write(json.dumps(row) + "\n")
 
 
-def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None, ppo=None, task=None, save=None, save_every=20, delay=0, hold=0.0, babble=0.0, world=None, chain=None, refit=0.0, revise=0.0, keep=600, snap=10.0, pipe=False, base=None, try_p=0.3, restart=0, program=None):
+def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None, ppo=None, task=None, save=None, save_every=20, delay=0, hold=0.0, babble=0.0, world=None, chain=None, refit=0.0, revise=0.0, keep=600, snap=10.0, pipe=False, base=None, try_p=0.3, restart=0, program=None, distill=0.0):
     if pipe and (delay or hold):
         raise ValueError("pipe does not combine with delay or hold")
     if program is not None and (delay or hold):
@@ -205,9 +205,12 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     for i in np.flatnonzero(blind >= restart):
                         env.request(i)
                         blind[i], restarts = 0, restarts + 1
+            wins = []
             if program is not None and task:
                 for i, back, reward, *k in confirmations:
-                    program.credit(i, ptick - back - 1, reward)
+                    a = program.credit(i, ptick - back - 1, reward)
+                    if a and distill and reward >= distill:
+                        wins.append((i, a))
                 for i in np.flatnonzero((task.hud["picks"] > 0) | task.hud["star"]):
                     reward = task.coin * task.hud["picks"][i] + task.star * task.hud["star"][i]
                     program_hits[i] = program.credit(int(i), ptick - 1, reward) and reward > 0
@@ -267,6 +270,12 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                 if pending is not None and program is not None:
                     for i in np.flatnonzero(program_hits):
                         ppo.keep(i, keep)
+                    rows = list(ppo.history)
+                    for i, a in wins:
+                        end = a["end"] if a["end"] is not None else ptick - 1
+                        for t in range(max(a["start"], ptick - len(rows)), min(end, ptick - 1) + 1):
+                            rows[len(rows) - (ptick - t)]["imitate"][i] = True
+                        ppo.keep(i, min(len(rows), ptick - a["start"]))
                 if fresh:
                     ppo.start(hpre, hppre)
                     fresh = False

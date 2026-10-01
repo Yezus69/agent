@@ -343,6 +343,7 @@ def arguments():
     p.add_argument("--option", type=float, default=0.0, help="advice: per near-objective tick, chance of trying the advice of the first object-grounded condition System 2 advised holding still with buttons to try, for 8-25 ticks")
     p.add_argument("--kick", action="store_true", help="advice: the agent's own press, near the objective, of a button System 2 advised trying at the first hold-still condition (and not at the condition before it) starts that advice as an option")
     p.add_argument("--opt-len", default="8,25", help="advice option length range in ticks")
+    p.add_argument("--distill", type=float, default=0.0, help="program: a verified reward of at least this, credited to a program attempt, makes S1 self-imitate that attempt's ticks (0 = programs never teach S1)")
     p.add_argument("--restart", type=int, default=0, help="restart a game whose HUD the reader has not seen for this many ticks (game over, title, menus)")
     p.add_argument("--judge", help="chain: judge heads .pt to start from")
     p.add_argument("--verify", action="store_true", help="chain: System 2 confirms visual payments at their original tick; PPO trains one rollout late")
@@ -479,7 +480,7 @@ if __name__ == "__main__":
             if coach and not program.versions:
                 coach.request(program)
         out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=watch, ppo=ppo, task=task, save=args.learn, delay=args.delay, hold=args.hold, babble=args.babble, world=world,
-                  chain=chain, refit=0.0 if args.no_s2 else args.refit, revise=0.0 if args.no_s2 else args.revise, base=Policy.load(args.base, "cuda") if args.base else None, pipe=args.pipe, try_p=args.try_p, restart=args.restart if args.task else 0, program=program)
+                  chain=chain, refit=0.0 if args.no_s2 else args.refit, revise=0.0 if args.no_s2 else args.revise, base=Policy.load(args.base, "cuda") if args.base else None, pipe=args.pipe, try_p=args.try_p, restart=args.restart if args.task else 0, distill=args.distill, program=program)
         if chain is not None:
             chain.close()
         if args.realtime:
