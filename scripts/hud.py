@@ -12,6 +12,7 @@ from PIL import Image, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
+from couch.agent.hud import KEYS, READ, sheet
 
 
 def decisions(path):
@@ -56,15 +57,6 @@ def sample(runs, n, out, seed=0, course=False):
     print(json.dumps({"files": len(files), "frames": len(picks), "out": out}), flush=True)
 
 
-READ = ("The image shows {n} numbered frames of Super Mario 64 (Nintendo 64), each upscaled 2x, the number written above each frame. For EVERY frame read the "
-        "heads-up display and the scene. In this game the HUD shows the lives count next to Mario's head at the top left, the star count at the top right, a coin "
-        "counter (coin icon, x, number) at the top only while Mario is inside a course, and a round POWER meter at the top centre only while Mario is hurt or under water. "
-        "Answer with JSON only: a list of {n} objects with keys frame (1-{n}), black (bool: the frame is black or a fade with no game view), text_box (bool: a dialogue "
-        "or message box is on screen), scene (\"grounds\" outside the castle, \"castle\" inside the castle, \"course\" inside a course level, \"menu\" for star select, pause, "
-        "title or score screens, \"other\"), coins (int, the coin count shown; null when no coin counter is shown), stars (int or null), lives (int or null), "
-        "health (int 0-8 slices left in the POWER meter when it is shown; 8 when Mario is in play and it is not shown; null otherwise), "
-        "hud (list of the HUD elements actually visible in the frame, among \"lives\", \"coins\", \"stars\", \"power\"). "
-        "Read the digits exactly as displayed; never guess a number you cannot read.")
 PLAIN = ("This is one frame of Super Mario 64 (Nintendo 64), upscaled 2x. List the HUD elements actually drawn in this frame and read their numbers. Answer with JSON only: "
          "{\"hud\": list among \"lives\" (Mario's head, x and a number at the top left), \"coins\" (a coin icon, x and a number at the top), \"stars\" (a star icon, x and a number at the top right), "
          "\"power\" (the round POWER meter), \"coins\": int or null, \"stars\": int or null, \"lives\": int or null, \"health\": int 0-8 slices left in the POWER meter or null, "
@@ -74,7 +66,6 @@ SHEET = ("The image shows {n} numbered frames of Super Mario 64 (Nintendo 64), e
          "top left; \"coins\": a coin icon, x and a number at the top; \"stars\": a star icon, x and a number at the top right; \"power\": the round POWER meter), coins (int or null), "
          "stars (int or null), lives (int or null), health (int 0-8 slices left in the POWER meter, or null), text_box (bool), black (bool: black or a fade with no game view). "
          "Report only what is drawn on the screen; do not infer anything from the scene.")
-KEYS = ("black", "text_box", "scene", "coins", "stars", "lives", "health", "hud")
 
 
 def label(frames_npz, out, workers=8, limit=0, per=4, model="gpt-6-luna", only=None, plain=False):
@@ -90,12 +81,7 @@ def label(frames_npz, out, workers=8, limit=0, per=4, model="gpt-6-luna", only=N
 
     def one(k):
         ims = [decode(jpg[off[i]:off[i + 1]].tobytes()) for i in chunks[k]]
-        h, w = ims[0].shape[0] * 2, ims[0].shape[1] * 2
-        img = Image.new("RGB", (2 * w, ((len(ims) + 1) // 2) * (h + 24)))
-        for j, im in enumerate(ims):
-            x, y = (j % 2) * w, (j // 2) * (h + 24)
-            img.paste(Image.fromarray(im).resize((w, h), Image.NEAREST), (x, y + 24))
-            ImageDraw.Draw(img).text((x + 6, y + 4), f"#{j + 1}", fill=(255, 255, 0))
+        img = sheet(ims)
         p = d / f"{k}.png"
         img.save(p)
         a = ask(p, (PLAIN if per == 1 else (SHEET if plain else READ).format(n=len(ims))), model=model, tag="hud", timeout=3)

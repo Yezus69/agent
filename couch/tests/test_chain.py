@@ -701,6 +701,29 @@ def test_taken_persists(tmp_path):
     tick(c, stars=(0, 0))
     assert not (tmp_path / "taken.json").exists()
     tick(c, stars=(1, 0))
-    assert json.loads((tmp_path / "taken.json").read_text()) == {"taken": ["S"], "stars": 1}
+    assert json.loads((tmp_path / "taken.json").read_text()) == {"envs": [["S"], []], "stars": [1, 0]}
     back = Chain(2, chain=CHAIN, run=tmp_path, device="cpu", base=0.0, embedder=eye)
-    assert back.taken == [frozenset({"S"})] * 2 and back.chains[0]["key"] == frozenset({"S"})
+    assert back.taken == [frozenset({"S"}), frozenset()] and back.chains[0]["key"] in (frozenset({"S"}), frozenset())
+
+
+def test_star_is_named_by_system2(tmp_path):
+    class Namer:
+        def __init__(self, a):
+            self.a, self.texts = a, []
+
+        def ask(self, text, images=(), key=None, effort=None):
+            self.texts.append(text)
+            f = Future()
+            f.set_result(self.a)
+            return f
+
+    for a, want in (({"star": "Big Bob-omb on the Summit", "sure": True}, {"Big Bob-omb on the Summit"}), ({"star": "X", "sure": False}, {"S"})):
+        c = Chain(2, chain=CHAIN, run=tmp_path, device="cpu", base=0.0, lag=1, embedder=eye, verify=True)
+        c.strong = Namer(a)
+        tick(c, stars=(0, 0))
+        tick(c, stars=(0, 0))
+        tick(c, stars=(1, 0))
+        tick(c, stars=(1, 0))
+        assert c.taken[0] == frozenset(want) and "it was trying to take" in c.strong.texts[0]
+        assert json.loads((tmp_path / "taken.json").read_text())["envs"][0] == sorted(want)
+        (tmp_path / "taken.json").unlink()

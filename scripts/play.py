@@ -167,6 +167,8 @@ def arguments():
     p.add_argument("--approach", help="task: Spot head (scripts/object.py) of the object System 2 named as progress; the growth of the nearest one since the last pickup is paid")
     p.add_argument("--approach-w", type=float, default=0.05, help="task: reward per pixel of growth of the named object (16 px ~ one coin)")
     p.add_argument("--coin", type=float, default=1.0, help="task: reward per coin increment")
+    p.add_argument("--hud-refit", type=float, default=0.0, help="task: minutes between refits of the HUD reader on System 2's readings of the agent's own frames where a reading changed (0 = never); a refit replaces the reader only if held-out accuracy does not drop")
+    p.add_argument("--hud-base", default="runs/k1/hud/frames_k1.npz:runs/k1/hud/labels_k1.json,runs/k1/hud/frames_flicker.npz:runs/k1/hud/labels_flicker.json")
     p.add_argument("--star", type=float, default=50.0, help="task: reward per new star (the HUD star count rising)")
     p.add_argument("--death", type=float, default=20.0, help="task: penalty when a course visit ends in black frames without a star")
     p.add_argument("--gamma", type=float, default=0.998)
@@ -265,7 +267,13 @@ if __name__ == "__main__":
                 from couch.agent.spot import Spot
 
                 approach = Spot(args.approach, "cuda")
-            task = Task(env.n, Reader(args.task), run / "visits.jsonl", shuffle=args.shuffle_coins, approach=approach, approach_w=args.approach_w, gamma=args.gamma, **w)
+            relabel = None
+            if args.hud_refit and not args.no_s2:
+                from couch.agent.hud import Relabel
+                from couch.agent.s2 import S2
+
+                relabel = Relabel(S2(log=str(run / "hud_s2.jsonl"), timeout=120.0), [x.split(":") for x in args.hud_base.split(",")], run / "hud", every=args.hud_refit)
+            task = Task(env.n, Reader(args.task), run / "visits.jsonl", shuffle=args.shuffle_coins, approach=approach, approach_w=args.approach_w, gamma=args.gamma, relabel=relabel, **w)
         chain = None
         if args.chain:
             import yaml

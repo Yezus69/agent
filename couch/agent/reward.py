@@ -24,8 +24,8 @@ def objective(s2, brief, log, counters=("coins", "stars", "lives", "health")):
 
 
 class Task:
-    def __init__(self, n, reader, log, coin=1.0, star=50.0, death=20.0, entry=5.0, cap=3, arm=50, off=10, dark=20, agree=3, sure=10, jump=30, shuffle=False, approach=None, approach_w=0.05, approach_cap=8.0, gamma=0.998):
-        self.reader, self.log, self.gamma, self.cbank = reader, log, gamma, np.zeros(n)
+    def __init__(self, n, reader, log, coin=1.0, star=50.0, death=20.0, entry=5.0, cap=3, arm=50, off=10, dark=20, agree=3, sure=10, jump=30, shuffle=False, approach=None, approach_w=0.05, approach_cap=8.0, gamma=0.998, relabel=None):
+        self.reader, self.log, self.gamma, self.cbank, self.relabel = reader, log, gamma, np.zeros(n), relabel
         self.approach, self.aw, self.acap, self.amax, self.near = approach, approach_w, approach_cap, np.zeros(n), np.zeros(n)
         self.coin, self.star, self.death, self.entry, self.cap, self.arm, self.off, self.dark, self.shuffle = coin, star, death, entry, cap, arm, off, dark, shuffle
         self.agree, self.jump = {"coins": agree, "stars": sure, "lives": sure}, jump
@@ -46,6 +46,11 @@ class Task:
 
     def __call__(self, env, frames, patches, d):
         v = self.reader(frames)
+        if self.relabel is not None:
+            self.relabel.current = self.reader
+            self.relabel.offer(frames, v)
+            if self.relabel.reader is not None:
+                self.reader, self.relabel.reader = self.relabel.reader, None
         self.readout = {k: np.asarray(v[k]).copy() for k in ("coins", "stars", "lives", "health")}
         self.shown = np.asarray(v["shown"]).any(1)
         self.clock = np.where(d, 0, self.clock + 1)

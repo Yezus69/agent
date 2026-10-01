@@ -366,3 +366,46 @@ def test_hud_migrate_keeps_two_digit_slots(tmp_path):
         p = {k: v.argmax(-1) for k, v in split(r.logits(x.numpy())).items()}
     assert torch.equal(torch.cat([p["coins"], p["stars"][:, :2], p["lives"]], 1), want) and torch.equal(p["stars"][:, 2], p["stars"][:, 1])
     assert len(migrate(r.head.state_dict())["where"]) == 8
+
+
+def test_relabel_reads_changes_and_refits(tmp_path):
+    import io
+    from concurrent.futures import Future
+
+    from PIL import Image
+
+    from couch.agent.hud import Head, Reader, Relabel
+
+    class S2:
+        def __init__(self):
+            self.n = 0
+
+        def ask(self, text, images, key=None):
+            self.n += 1
+            f = Future()
+            f.set_result([{"frame": j + 1, "black": False, "text_box": False, "scene": "course", "coins": 3, "stars": 12, "lives": 4, "health": 8, "hud": ["lives", "coins", "stars"]} for j in range(4)])
+            return f
+
+    jpg = lambda x: (lambda b: (Image.fromarray(x).save(b, "JPEG"), b.getvalue())[1])(io.BytesIO())
+    rng = np.random.default_rng(0)
+    frames = [rng.integers(0, 255, (240, 320, 3), dtype=np.uint8) for _ in range(8)]
+    js = [jpg(f) for f in frames]
+    np.savez(tmp_path / "base.npz", src=np.array([f"e{k}:0" for k in range(8)]), jpg=np.frombuffer(b"".join(js), np.uint8), off=np.cumsum([0] + [len(b) for b in js]))
+    (tmp_path / "base.json").write_text(json.dumps({f"e{k}:0": {"coins": 1, "stars": 0, "lives": 4, "hud": ["lives", "coins", "stars"]} for k in range(8)}))
+    torch.save({"head": Head().state_dict()}, tmp_path / "r.pt")
+    s2 = S2()
+    r = Relabel(s2, [(tmp_path / "base.npz", tmp_path / "base.json")], tmp_path / "hud", every=0.0, need=8, rate=0.0, device="cpu", steps=5)
+    r.current = Reader(tmp_path / "r.pt", "cpu")
+    read = lambda c: {"coins": np.full(2, c), "stars": np.zeros(2, int), "lives": np.full(2, 4)}
+    r.offer(np.stack(frames[:2]), read(0))
+    assert not r.pool
+    for c in range(1, 5):
+        r.offer(np.stack(frames[:2]), read(c))
+    assert s2.n == 2 and len(r.rows) == 4
+    r.offer(np.stack(frames[:2]), read(5))
+    assert len(r.rows) == 8 and r.rows[next(iter(r.rows))]["stars"] == 12 and r.fitting is not None
+    r.fitting.join()
+    fit = json.loads((tmp_path / "hud" / "fits.json").read_text())[0]
+    assert fit["live"] == 8 and fit["base"] == 8 and (r.reader is not None) == fit["accepted"]
+    back = Relabel(s2, [], tmp_path / "hud", device="cpu")
+    assert len(back.rows) == 8 and len(back.jpgs) == 8

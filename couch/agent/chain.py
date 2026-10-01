@@ -5,7 +5,7 @@ import re
 import threading
 import time
 import zlib
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import Future
 from pathlib import Path
 
@@ -54,6 +54,8 @@ ATTACH = ("A game-playing agent's reward is this ordered chain of conditions: {c
 BOX = ("{game}\n\nThis is one 640x480 frame of this agent's own play. Answer JSON only: {{\"box\": [x1, y1, x2, y2] or null, \"n\": <int>}}. box = the bounding "
        "box, in pixels of this image, of the \"{name}\" that is nearest to the avatar (the character the player controls); pick the largest one on screen if unsure; "
        "never the icon in the HUD; null if none is visible. n = how many are visible. Be strict: only the object itself.")
+NAME = ("{game}\n\nThe image shows the game screen 2 s EARLIER (left) and NOW (right) of this agent's own play. Its star counter just rose by one; it was trying to take "
+        "{star}. Which star did it actually collect? Reply only JSON: {{\"star\": \"<that star's name as the game lists it>\", \"sure\": true or false}}")
 EMBED, LM, DINO = {}, {}, {}
 
 
@@ -671,9 +673,12 @@ class Chain:
         self.phi, self.bank, self.debt, self.close = np.zeros(n), np.zeros(n), np.zeros(n), np.zeros(n)
         for p in stores:
             self.lab.load(p)
+        envs = None
         if not taken and self.run is not None and (self.run / "taken.json").exists():
-            taken = json.loads((self.run / "taken.json").read_text())["taken"]
-        self.chains, self.asks, key = [], {}, frozenset(taken)
+            t = json.loads((self.run / "taken.json").read_text())
+            envs = [frozenset(x) for x in t["envs"]] if "envs" in t else [frozenset(t["taken"])] * n
+            envs = envs if len(envs) == n else None
+        self.chains, self.asks, key = [], {}, Counter(envs).most_common(1)[0][0] if envs else frozenset(taken)
         chain = json.loads(Path(chain).read_text()) if isinstance(chain, (str, Path)) else chain
         chain = chain or (author(s2, brief, sorted(key), objects=self.known()) if s2 is not None else None)
         if chain is None:
@@ -687,7 +692,7 @@ class Chain:
         self.strong, self.strong_min, self.sp, self.strong_n, self.strong_no = strong, strong_min, {}, 0, 0
         self.asks[key] = self.add(chain, key)
         self.cid, self.stage, self.age, self.wait, self.hold = np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros((n, 16), int)
-        self.taken, self.smax = [key] * n, np.full(n, -1)
+        self.taken, self.smax, self.naming = envs or [key] * n, np.full(n, -1), []
         self.rev = None
         self.ring, self.frames, self.t, self.head, self.fitting = None, [None] * (lag + 1), 0, (None, {}, np.zeros(0)), False
         self.trig = np.zeros(0)
@@ -722,13 +727,24 @@ class Chain:
         if self.s2 is None or self.rev is not None:
             return
         c = self.chains[int(np.bincount(self.cid).argmax())]
-        self.rev = (c["key"], ask_author(self.s2, self.brief, sorted(c["key"]), self.notes(), keep=c["star"], objects=self.known()))
+        self.rev = (c["key"], ask_author(self.strong or self.s2, self.brief, sorted(c["key"]), self.notes(), keep=c["star"], objects=self.known()))
 
     def poll(self):
         if self.built != self.ver:
             self.built = self.ver
             for c in self.chains:
                 c["obj"] = self.index(c["conditions"])
+        for x in [x for x in self.naming if x[2].done()]:
+            self.naming.remove(x)
+            i, guess, f = x
+            try:
+                a = f.result()
+            except Exception:
+                a = None
+            name = " ".join(str(a.get("star") or "").split())[:80] if isinstance(a, dict) and a.get("sure") is True else ""
+            if name and guess in self.taken[i] and name.lower() != guess.lower():
+                self.taken[i] = (self.taken[i] - {guess}) | {name}
+                self.keep()
         if self.rev is not None and self.rev[1].done():
             key, f = self.rev
             self.rev, c = None, repair(f.result(), self.known())
@@ -746,7 +762,7 @@ class Chain:
                 c = repair(a.result(), self.known())
                 a = self.asks[key] = self.add(c, key) if c else time.time()
             if (a is None or (isinstance(a, float) and time.time() - a > 120)) and self.s2 is not None:
-                self.asks[key] = ask_author(self.s2, self.brief, sorted(key), self.notes(), objects=self.known())
+                self.asks[key] = ask_author(self.strong or self.s2, self.brief, sorted(key), self.notes(), objects=self.known())
             elif isinstance(a, int):
                 self.restart(i, a)
 
@@ -871,11 +887,18 @@ class Chain:
             if stars[i] >= 0:
                 if 0 <= self.smax[i] < stars[i]:
                     self.taken[i] = self.taken[i] | {c["star"]}
-                    if self.run is not None:
-                        (self.run / "taken.json").write_text(json.dumps({"taken": sorted(self.taken[i]), "stars": int(stars[i])}))
+                    asker = self.strong or self.s2
+                    if asker is not None and before is not None:
+                        self.naming.append((i, c["star"], asker.ask(NAME.format(game=self.lab.game, star=json.dumps(c["star"])), [board([(frames[i], before[i])], True)], key="name", effort="medium")))
+                    self.smax[i] = int(stars[i])
+                    self.keep()
                 self.smax[i] = max(self.smax[i], int(stars[i]))
         out = r, ev, goal, self.stage.copy()
         return (*out, confirmed) if self.verify else out
+
+    def keep(self):
+        if self.run is not None:
+            (self.run / "taken.json").write_text(json.dumps({"envs": [sorted(t) for t in self.taken], "stars": [int(x) for x in self.smax]}))
 
     def pay(self, c, k):
         return 0.0 if k == len(c["conditions"]) - 1 else min(2.0 * 2 ** k, self.top)
