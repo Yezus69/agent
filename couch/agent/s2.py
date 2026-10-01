@@ -51,7 +51,8 @@ class S2:
         cmd = [binary(), "app-server", "-c", 'web_search="disabled"', "-c", 'approval_policy="never"', "-c", 'sandbox_mode="read-only"', "-c", "notify=[]"]
         for f in OFF:
             cmd += ["--disable", f]
-        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1)
+        env = dict(os.environ, CODEX_SQLITE_HOME=os.environ.get("CODEX_SQLITE_HOME", str(Path.home() / ".codex-s2-sqlite")))
+        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1, env=env)
         self.n, self.calls, self.turns = 0, {}, {}
         threading.Thread(target=self.read, args=(self.p, self.calls, self.turns), daemon=True).start()
         self.rpc("initialize", {"clientInfo": {"name": "couch-s2", "version": "1"}}).result(60)
