@@ -171,8 +171,9 @@ def sheet(ims):
 
 
 def unpack(path):
-    z = np.load(path)
-    return [(str(z["src"][i]), z["jpg"][z["off"][i]:z["off"][i + 1]].tobytes()) for i in range(len(z["off"]) - 1)]
+    with np.load(path) as z:
+        src, jpg, off = z["src"], z["jpg"], z["off"]
+    return [(str(src[i]), jpg[off[i]:off[i + 1]].tobytes()) for i in range(len(off) - 1)]
 
 
 def decode(b):

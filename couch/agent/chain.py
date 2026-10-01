@@ -670,7 +670,7 @@ class Chain:
         for k in self.names:
             if k in self.lab.objs:
                 self.lab.objs[k]["fit"] = True
-        self.phi, self.bank, self.debt, self.near = np.zeros(n), np.zeros(n), np.zeros(n), np.zeros(n)
+        self.phi, self.bank, self.debt, self.near, self.paid = np.zeros(n), np.zeros(n), np.zeros(n), np.zeros(n), [set() for _ in range(n)]
         for p in stores:
             self.lab.load(p)
         envs = None
@@ -768,11 +768,12 @@ class Chain:
 
     def restart(self, i, k):
         self.debt[i] += self.bank[i] + self.pw * self.phi[i]
-        self.cid[i], self.stage[i], self.hold[i], self.bank[i], self.phi[i] = k, 0, 0, 0.0, 0.0
+        self.cid[i], self.stage[i], self.hold[i], self.bank[i], self.phi[i], self.paid[i] = k, 0, 0, 0.0, 0.0, set()
 
-    def __call__(self, patches, frames, hud, d, alive):
+    def __call__(self, patches, frames, hud, d, alive, reset=None):
         n, L = self.n, self.lag + 1
         d, alive = np.asarray(d, bool), np.asarray(alive, bool)
+        reset = d if reset is None else np.asarray(reset, bool)
         hud = hud or {}
         picks, star, stars = np.asarray(hud.get("picks", np.zeros(n, int))), np.asarray(hud.get("star", np.zeros(n, bool)), bool), np.asarray(hud.get("stars", np.full(n, -1)))
         self.poll()
@@ -809,8 +810,11 @@ class Chain:
             c = self.chains[self.cid[i]]
             if d[i]:
                 c["lives"] += 1
-                r[i] -= self.bank[i] + self.pw * self.phi[i]
-                self.bank[i], self.phi[i] = 0.0, 0.0
+                r[i] -= self.pw * self.phi[i]
+                self.phi[i] = 0.0
+            if reset[i]:
+                r[i] -= self.bank[i]
+                self.bank[i], self.paid[i] = 0.0, set()
                 self.stage[i], self.hold[i], self.life[i], self.anchor[i] = 0, 0, self.life[i] + 1, {}
             if self.pending[i] is not None and not self.settle(i, c, self.pending[i], ev, confirmed):
                 self.pending[i] = None
@@ -854,7 +858,8 @@ class Chain:
                         self.wait[i] = self.probe
                         self.probes[i].append((int(self.cid[i]), k, self.t, f, self.life[i], self.cand[i]))
                 if fired:
-                    self.bank[i] += sum(self.pay(c, k) for k in fired)
+                    self.bank[i] += sum(self.pay(c, k) for k in fired if k not in self.paid[i])
+                    self.paid[i] |= set(fired)
                     self.stage[i], ev[i] = max(fired) + 1, True
                     for k in fired:
                         c["reached"][k] += 1
@@ -871,19 +876,14 @@ class Chain:
                     self.offer(i, patches, prev, frames, before, "event", c)
                 elif self.rng.random() < self.base:
                     self.offer(i, patches, prev, frames, before, "random", c)
-                ks = {}
-                for k in self.nxt(c, self.stage[i]):
-                    if c["obj"][k] < len(spots):
-                        ks.setdefault(int(c["obj"][k]), k)
-                vs = {j: min(size[i, j] / self.ph, 1.0) for j in ks}
+                nx = self.nxt(c, self.stage[i])
+                vs = {j: min(size[i, j] / self.ph, 1.0) for j in {int(c["obj"][k]) for k in nx if c["obj"][k] < len(spots)}}
                 for j, v in vs.items():
                     if v >= 0.8 and j not in self.anchor[i]:
                         self.anchor[i][j] = (np.array(frames[i]), patches[i].half().cpu().numpy())
                 self.near[i] = max(vs.values(), default=0.0)
-                last = max((k for k, q in enumerate(conds) if q["kind"] != "counter"), default=0)
-                self.phi[i] = max((v * 2.0 ** (ks[j] - last) for j, v in vs.items()), default=0.0)
-                if not d[i]:
-                    r[i] += self.gamma * (self.bank[i] + self.pw * self.phi[i]) - p0
+                self.phi[i] = vs.get(int(c["obj"][nx[0]]), 0.0) if nx else 0.0
+                r[i] += self.gamma * (self.bank[i] + self.pw * self.phi[i]) - p0
             goal[i] = c["goal"][min(self.stage[i], K - 1)]
             if stars[i] >= 0:
                 if 0 <= self.smax[i] < stars[i]:
@@ -948,7 +948,8 @@ class Chain:
             c["reached"][k] += 1
             confirmed.append((i, self.t - tick, pay, same))
             if same:
-                self.bank[i] += pay
+                self.bank[i] += pay if k not in self.paid[i] else 0.0
+                self.paid[i].add(k)
                 if cand is not None and cand[0] >= 0:
                     self.anchor[i][cand[0]] = cand[1:]
                 self.stage[i], ev[i] = max(self.stage[i], k + 1), True

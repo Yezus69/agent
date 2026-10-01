@@ -201,18 +201,18 @@ def test_object_potential():
         r.append(tick(c)[0].copy())
     r.append(tick(c, d=(1, 0))[0].copy())
     r.append(tick(c)[0].copy())
-    np.testing.assert_allclose(np.array(r), [[0, 0], [.25, .25], [.25, .25], [.5, .5], [-.875, -.875], [.875, .875], [-1, 0], [0, 0]], atol=1e-6)
+    np.testing.assert_allclose(np.array(r), [[0, 0], [.5, .5], [.5, .5], [1, 1], [-1.75, -1.75], [1.75, 1.75], [0, 0], [0, 0]], atol=1e-6)
 
 
-def test_later_object_outweighs_current():
+def test_potential_follows_current_object():
     c, j = rig()
     near, far = Box(2), Box(2)
     c.spots, c.names, c.ahead = [near, far], ["near", "far"], 1
     c.chains[0]["obj"] = np.array([0, 1, -1, -1])
     near.h[:] = 48.0
-    assert tick(c)[0][0] == pytest.approx(1.0)
+    assert tick(c)[0][0] == pytest.approx(2.0)
     far.h[:] = 36.0
-    assert tick(c)[0][0] == pytest.approx(0.5) and c.phi[0] == pytest.approx(0.75) and c.near[0] == pytest.approx(1.0)
+    assert tick(c)[0][0] == pytest.approx(0.0) and c.phi[0] == pytest.approx(1.0) and c.near[0] == pytest.approx(1.0)
     assert 0 in c.anchor[0] and 1 not in c.anchor[0]
 
 
@@ -272,7 +272,7 @@ def test_unknown_object_registers_and_blocks(tmp_path):
     assert [tick(c)[0][0] for _ in range(3)] == [0, 0, 2] and c.stage[0] == 1 and c.bank[0] == 2
     b.h[:] = 24.0
     assert tick(c)[0][0] == pytest.approx(-1.0)
-    assert tick(c, d=(1, 0))[0][0] == pytest.approx(-3.0)
+    assert tick(c, d=(1, 0))[0][0] == pytest.approx(-2.0)
     b.h[:] = 48.0
     assert tick(c)[0][0] == pytest.approx(1.0)
 

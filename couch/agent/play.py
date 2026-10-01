@@ -199,7 +199,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             if task:
                 r, end, _ = task(env, seen, patches, d)
                 if chain is not None:
-                    out = chain(patches, seen, task.hud, end | d, live)
+                    out = chain(patches, seen, task.hud, end | d, live, d)
                     rc, ev, g, stage = out[:4]
                     confirmations = out[4] if len(out) == 5 else []
                     r, ev, goal = r + rc, ev | task.hud["star"], torch.as_tensor(g, device=dev)

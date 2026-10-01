@@ -56,7 +56,7 @@ def test_task_scripted(tmp_path):
     w = scripted(T)
     q, R, E, ON = run(w, T, log=tmp_path / "visits.jsonl")
     want = np.zeros((T, 3))
-    want[12, 0], want[22, 0], want[69, 0], want[79, 0] = 6, 2, 50, -3
+    want[12, 0], want[22, 0], want[69, 0] = 6, 2, 50
     want[10, 1], want[39, 1] = 5, -20
     np.testing.assert_allclose(R, want)
     assert np.flatnonzero(E[:, 0]).tolist() == [79] and np.flatnonzero(E[:, 1]).tolist() == [39, 50] and not E[:, 2].any()
@@ -77,7 +77,7 @@ def test_task_shuffle(tmp_path):
     want = np.zeros((T, 3))
     want[12, 0], want[69, 0] = 5, 50
     want[12, 1], want[22, 1] = 1, 2
-    want[10, 1], want[39, 1] = 5, -23
+    want[10, 1], want[39, 1], want[50, 1] = 5, -20, -3
     np.testing.assert_allclose(R, want)
 
 
@@ -273,7 +273,7 @@ def test_fly_verification_before_update(tmp_path, monkeypatch, pipe):
         def __init__(self):
             self.t, self.phi, self.near = 0, np.zeros(1), np.zeros(1)
 
-        def __call__(self, patches, frames, hud, d, live):
+        def __call__(self, patches, frames, hud, d, live, reset=None):
             self.t += 1
             confirmed = [(0, 6, 7.0, True), (0, 2, 9.0, False)] if self.t == 9 else []
             return np.zeros(1), np.array([bool(confirmed)]), np.zeros((1, 16)), np.array([int(self.t >= 9)]), confirmed
@@ -338,15 +338,17 @@ def test_fly_base_acts_off_objective(tmp_path):
     np.testing.assert_array_equal(far, ~act[:len(rows)])
 
 
-def test_coin_visit_nets_zero(tmp_path):
-    T, g = 90, 0.998
-    w = World(2, T)
-    w.course[:60, 0], w.course[:, 1] = True, True
-    w.coins[20:], w.coins[30:], w.coins[40:] = 1, 2, 4
-    w.done[50, 1] = True
+def test_coins_pay_once_per_episode(tmp_path):
+    T, g = 160, 0.998
+    w = World(1, T)
+    w.course[:60, 0], w.course[80:150, 0] = True, True
+    w.coins[20:60, 0], w.coins[30:60, 0], w.coins[40:60, 0] = 1, 2, 4
+    w.coins[80:, 0] = 0
+    w.coins[100:, 0], w.coins[110:, 0], w.coins[120:, 0] = 2, 4, 6
+    w.done[155, 0] = True
     _, R, E, _ = run(w, T, log=tmp_path / "v.jsonl", gamma=g, entry=0.0)
-    assert R.max() > 0.9 and E[69, 0] and E[50, 1]
-    np.testing.assert_allclose([sum(g ** t * x for t, x in enumerate(R[:, i])) for i in range(2)], 0, atol=1e-4)
+    assert R[:60, 0].max() > 0.9 and R[60:115, 0].max() < 0.01 and R[115:125, 0].max() > 1.5 and R[155, 0] < -5.9
+    assert abs(sum(g ** t * x for t, x in enumerate(R[:, 0]))) < 1e-4
 
 
 def test_hud_migrate_keeps_two_digit_slots(tmp_path):
