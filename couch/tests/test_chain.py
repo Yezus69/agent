@@ -666,3 +666,19 @@ def test_advice_follows_head_and_stays_pay():
     c.lab.step()
     out = tick(c)
     assert any(x[0] == 0 and x[2] == 1.5 and x[3] == 300 for x in out[4]) and c.held == 1
+
+
+def test_option_tries_advice_near_object():
+    c, j, s2 = verifying(cool=1)
+    c.buttons, c.opt = ("A", "B"), 1.0
+    c.advice = {0: [{"still": True, "try": ["A"], "avoid": ["B"]}, {"still": False, "try": [], "avoid": []}, {"still": False, "try": [], "avoid": []}, {"still": False, "try": [], "avoid": []}]}
+    c.trig = np.array([np.inf, np.inf])
+    tick(c)
+    assert not c.advised()[0].any()
+    c.phi[:] = 1.0
+    tick(c)
+    assert c.advised()[0].all() and c.opts == 2
+    c.opt = 0.0
+    for _ in range(30):
+        tick(c)
+    assert not c.advised()[0].any()

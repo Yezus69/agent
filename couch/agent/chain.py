@@ -658,7 +658,7 @@ class Labeller:
 
 class Chain:
     def __init__(self, n, s2=None, brief="", run=None, chain=None, judge=None, stores=(), taken=(), share=(), device="cuda", rate=40, base=1 / 30, hold=3, lag=20, band=0.3, cool=50, top=32.0, seed=0, embedder=embed,
-                 objects=(), pw=2.0, ph=48.0, gamma=0.998, boxes=0.5, flip=mirror, compact=True, verify=False, pot=False, recent=100, probe=0, dwell=0.0, warm=False, advice=None, buttons=(), stay=0.0, linger=3):
+                 objects=(), pw=2.0, ph=48.0, gamma=0.998, boxes=0.5, flip=mirror, compact=True, verify=False, pot=False, recent=100, probe=0, dwell=0.0, warm=False, advice=None, buttons=(), stay=0.0, linger=3, opt=0.0, opt_len=(8, 25)):
         self.n, self.s2, self.brief, self.dev, self.run = n, s2, brief, torch.device(device), Path(run) if run else None
         self.base, self.need, self.lag, self.band, self.cool, self.top, self.embedder = base, hold, lag, band, cool, top, embedder
         self.verify, self.pending, self.pot, self.recent, self.seen, self.probe = verify, [None] * n, pot, recent, np.full((n, 64), -10 ** 9), probe
@@ -695,6 +695,7 @@ class Chain:
                 (self.run / "chain_objects.json").write_text(json.dumps(chain, indent=1))
         self.buttons, self.stay, self.linger, self.advice = tuple(buttons), stay, linger, {}
         self.adv, self.adv_t, self.stays, self.last_stay, self.held = np.full(n, -1), np.zeros(n, int), [[] for _ in range(n)], np.zeros(n, int), 0
+        self.opt, self.opt_len, self.opt_k, self.opt_left, self.adv_h, self.opts = opt, opt_len, np.full(n, -1), np.zeros(n, int), np.full(n, -1), 0
         self.asks[key] = self.add(chain, key)
         if advice is not None:
             self.advise(self.asks[key], advice)
@@ -832,7 +833,7 @@ class Chain:
                     confirmed.append((i, self.t - x[1], self.stay, 300))
                     self.held += 1
             if d[i]:
-                self.adv[i] = -1
+                self.adv[i], self.adv_h[i], self.opt_left[i] = -1, -1, 0
             conds = c["conditions"]
             K = len(conds)
             if alive[i]:
@@ -871,11 +872,19 @@ class Chain:
                         self.wait[i] = self.probe
                         self.probes[i].append((int(self.cid[i]), k, self.t, f, self.life[i], self.cand[i]))
                 adv = self.advice.get(int(self.cid[i]), [])
+                hk = -1
                 if adv and prob is not None:
                     on = [k for k in range(min(K, len(adv))) if (adv[k]["still"] or adv[k]["try"] or adv[k]["avoid"]) and conds[k]["kind"] == "frame" and col.get(conds[k]["text"], -1) >= 0
                           and prob[i, col[conds[k]["text"]]] >= self.trig[col[conds[k]["text"]]] and (c["obj"][k] < 0 or self.t - self.seen[i, c["obj"][k]] <= self.recent)]
                     self.adv_t[i] = 0 if on else self.adv_t[i] + 1
-                    self.adv[i] = max(on) if on else (self.adv[i] if self.adv_t[i] <= self.linger else -1)
+                    self.adv_h[i] = max(on) if on else self.adv_h[i]
+                    hk = self.adv_h[i] if self.adv_t[i] <= self.linger else -1
+                if self.opt and adv and not d[i] and self.phi[i] >= 0.5 and self.opt_left[i] <= 0 and self.rng.random() < self.opt:
+                    ks = [k for k in range(min(K, len(adv))) if adv[k]["still"] and adv[k]["try"] and conds[k]["kind"] == "frame" and c["obj"][k] >= 0]
+                    if ks:
+                        self.opt_k[i], self.opt_left[i], self.opts = min(ks), self.rng.integers(self.opt_len[0], self.opt_len[1] + 1), self.opts + 1
+                self.adv[i] = hk if hk >= 0 else (self.opt_k[i] if self.opt_left[i] > 0 else -1)
+                self.opt_left[i] = max(self.opt_left[i] - 1, 0)
                 if self.stay and self.lab.s2 is not None and not d[i] and self.phi[i] >= 0.5 and len(self.stays[i]) < 2 and self.t - self.last_stay[i] >= max(self.probe, 5):
                     ks = [k for k in range(min(self.stage[i], K, len(adv))) if adv[k]["still"] and conds[k]["kind"] == "frame" and c["obj"][k] >= 0 and self.t - self.seen[i, c["obj"][k]] <= self.recent]
                     if ks:
@@ -1044,7 +1053,7 @@ class Chain:
                 rows.append({"chain": int(ci), "k": k, "text": t[:48], "paid": int(c["reached"][k]), "audits": len(h), "prec": round(float(np.mean(h)), 2) if h else None,
                              "susp": self.lab.suspended(t), "pos": self.lab.positives(t), "thr": round(float(thr[j]), 3) if j >= 0 and np.isfinite(thr[j]) else None})
         objs = {k[:40]: {"boxes": self.lab.nbox(k), "frames": len(o["rows"]), "fit": o["fit"], "f1": (o["report"] or {}).get("f1")} for k, o in list(self.lab.objs.items())}
-        return {"chains": len(self.chains), "stage_mean": round(float(self.stage.mean()), 2), "held": self.held, "advised": int((self.adv >= 0).sum()), "conds": rows, "objects": objs} | self.lab.stats() | (self.s2.stats() if self.s2 is not None else {})
+        return {"chains": len(self.chains), "stage_mean": round(float(self.stage.mean()), 2), "held": self.held, "advised": int((self.adv >= 0).sum()), "options": self.opts, "conds": rows, "objects": objs} | self.lab.stats() | (self.s2.stats() if self.s2 is not None else {})
 
     def notes(self):
         c = self.chains[int(np.bincount(self.cid).argmax())]
