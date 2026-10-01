@@ -119,6 +119,12 @@ Tonight's runs (runs/e1..e6, both 4090s, 24 envs each, from r5a; telemetry only 
   E34a (best so far): course 51/54, post reached 51/51, 166 near-post ticks per episode, on top in 27 episodes, 101 pounds near the
   post, 1 real pound on it. E35 (507d759, ../agent_run28) continues E34 with the reason-first look. Disk: unused HF models deleted
   (~65 GB), monitors keep the newest 150 films per arm.
+- 19:30-22:30: E35a (96 episodes): post reached 90/91 course episodes, Mario on top in 45, 295 pounds within 300 units, 2 real pounds
+  on the post. 31/34 'on top' arrivals are passes over the top mid-jump (~2 ticks above it); pounds mostly start 100-300 units away.
+  Less exploration near the objective hurt (E36b floor .1/stay .3: on top 1/27, 26 pounds near vs floor .25/.5). System 2's 90-min
+  revision again reintroduced a two-frame step ('post visibly driven lower', paid 5x vs 2 real pounds) and 'gate open' (2x, no
+  release): revisions are off (--revise 0) until a revision cannot add unverifiable steps. A shadow cue in the look did not
+  discriminate near misses (1/12 vs 2/12). E37: both arms from E35a, fixed chain3, explorer 0.2 / 0.3.
 - Built but not run in-game: `--explore RATE` archives and mutates 8-30 tick near-objective segments, replays them without PPO ratios, and retains them for SIL; CPU tests only. The old frontier duration flag is now `--frontier-explore`.
 
 Known dead weight: the world-model `Return`/`Frontier` path substitutes actions and records the policy's log-prob (wrong behaviour
