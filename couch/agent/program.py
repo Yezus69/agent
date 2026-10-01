@@ -179,7 +179,7 @@ class Runner:
             self.record(a)
 
     def film(self, ident, frames):
-        cv2.imwrite(str(self.run / f"attempt_{ident}.jpg"), np.concatenate([cv2.imdecode(frames[j], cv2.IMREAD_COLOR) for j in (0, len(frames) // 2, -1)], 1))
+        cv2.imwrite(str(self.run / f"attempt_{ident}.jpg"), np.concatenate([cv2.imdecode(frames[int(j)], cv2.IMREAD_COLOR) for j in np.linspace(0, len(frames) - 1, 8)], 1))
 
     def score(self, a):
         if a["scored"]:

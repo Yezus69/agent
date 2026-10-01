@@ -22,7 +22,7 @@ Reply only JSON {{"source": "...", "why": "..."}}.
 REVISE = """Improve the practice program using these verified attempts. Keep the same API.
 Current source and per-version statistics: {versions}
 Per-parameter bin success rates: {bins}
-Contact sheet: each row shows start, middle, end; first four are best, last four worst.
+Contact sheet: each row shows up to 8 evenly spaced frames of one attempt, start to end; first four rows are the best attempts, last four the worst.
 Rows and attempt log lines: {rows}
 Each row's "trace" lists, per tick of that attempt, [t, me [x, y, score], objs {{name: [x, bottom, h, score]}}, pad sent [stick, buttons...]].
 Write a competing version; previous versions remain available.
