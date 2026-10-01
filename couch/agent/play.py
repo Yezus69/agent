@@ -130,9 +130,11 @@ def log(run, row):
         fh.write(json.dumps(row) + "\n")
 
 
-def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None, ppo=None, task=None, save=None, save_every=20, delay=0, hold=0.0, babble=0.0, world=None, chain=None, refit=0.0, revise=0.0, keep=600, snap=10.0, pipe=False, base=None, try_p=0.3, restart=0):
+def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None, ppo=None, task=None, save=None, save_every=20, delay=0, hold=0.0, babble=0.0, world=None, chain=None, refit=0.0, revise=0.0, keep=600, snap=10.0, pipe=False, base=None, try_p=0.3, restart=0, program=None):
     if pipe and (delay or hold):
         raise ValueError("pipe does not combine with delay or hold")
+    if program is not None and (delay or hold):
+        raise ValueError("program does not combine with delay or hold")
     pipe = pipe and hasattr(env, "send") and hasattr(env, "recv")
     run, dev, n = Path(run), torch.device(device), env.n
     buttons = getattr(env, "buttons", ())
@@ -158,6 +160,9 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
     last = time.time()
     clock = {k: [] for k in ("see", "net", "rec", "step")}
     sync = torch.cuda.synchronize if dev.type == "cuda" else (lambda: None)
+    ptick = program.tick + 31 if program is not None else 0
+    if program is not None and chain is not None:
+        chain.program = True
     try:
         while time.time() - t0 < minutes * 60 and not (episodes and done >= episodes) and not (run / "STOP").exists():
             c0 = time.perf_counter()
@@ -187,6 +192,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             c1 = time.perf_counter()
             tok = net.tokens(patches)
             confirmations = []
+            program_hits = np.zeros(n, bool)
             if task:
                 r, end, _ = task(env, seen, patches, d)
                 if chain is not None:
@@ -199,6 +205,12 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     for i in np.flatnonzero(blind >= restart):
                         env.request(i)
                         blind[i], restarts = 0, restarts + 1
+            if program is not None and task:
+                for i, back, reward, *k in confirmations:
+                    program.credit(i, ptick - back - 1, reward)
+                for i in np.flatnonzero((task.hud["picks"] > 0) | task.hud["star"]):
+                    reward = task.coin * task.hud["picks"][i] + task.star * task.hud["star"][i]
+                    program_hits[i] = program.credit(int(i), ptick - 1, reward) and reward > 0
             st, bt, v, h2 = net.step(tok, prev, goal, h)
             near = chain.phi >= 0.5 if chain is not None else np.ones(n, bool)
             fl = torch.as_tensor(getattr(net, "floor", 0.0) * near, device=dev, dtype=torch.float32)
@@ -222,10 +234,16 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     a[:, 1:1 + nb] = torch.where(torch.as_tensor(tr, device=dev), torch.maximum(a[:, 1:1 + nb], press), a[:, 1:1 + nb])
                     a[:, 1:1 + nb] = torch.where(torch.as_tensor(av, device=dev), 0, a[:, 1:1 + nb])
                     act = torch.where(m[:, None], a, act)
+            programmed, teach, teach_mask = np.zeros(n, bool), None, None
+            if program is not None:
+                last_pad = [{"stick": int(p[0]), "buttons": [b for b, v in zip(buttons, p[1:]) if v]} for p in prev.cpu().numpy()]
+                see = program.see(patches, chain, task, last_pad, program.life, stage)
+                pp, programmed, teach, teach_mask = program(see, ptick + int(pipe), (end | d) if task else d, live, seen, (~advised & (own if own is not None else True)) if world is None else np.zeros(n, bool))
+                act = torch.where(torch.as_tensor(programmed, device=dev)[:, None], torch.as_tensor(pp, device=dev), act)
             sync()
             c2 = time.perf_counter()
             if ppo:
-                ready = pending is not None and ppo.add(*pending, r, end | d, *pending_tail[:2], goal=pending_tail[2], event=ev, h=pending_tail[3], floor=pending_tail[4], stay=pending_tail[5], imitate=pending_tail[6])
+                ready = pending is not None and ppo.add(*pending, r, end | d, *pending_tail[:2], goal=pending_tail[2], event=ev, h=pending_tail[3], floor=pending_tail[4], stay=pending_tail[5], imitate=pending_tail[6], teach=pending_tail[7], teach_mask=pending_tail[8])
                 for i, back, reward, *k in confirmations:
                     if ppo.late(i, back, reward):
                         ppo.keep(i, k[0] if k else 600)
@@ -240,22 +258,25 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                             net.save(save)
                 if pending is not None and chain is not None:
                     immediate = ev.copy()
-                    for i, _, _ in confirmations:
+                    for i, *_ in confirmations:
                         immediate[i] = task.hud["star"][i]
                     for i in np.flatnonzero((immediate & ((stage >= 2) | task.hud["star"])) | ((np.asarray(task.hud["picks"]) > 0) & near)):
+                        ppo.keep(i, keep)
+                if pending is not None and program is not None:
+                    for i in np.flatnonzero(program_hits):
                         ppo.keep(i, keep)
                 if fresh:
                     ppo.start(hpre, hppre)
                     fresh = False
                 _, _, _, hp2 = ppo.prior.step(tok, prev, goal, hp)
                 on = own if own is not None else np.asarray(task.active(), bool) | (stage >= 1)
-                pending, pending_tail = (tok, prev, act, logp(st, bt, act, fl, prev, sy), v), (d.copy(), on & ~advised, goal, h, fl, sy, on | advised)
+                pending, pending_tail = (tok, prev, act, logp(st, bt, act, fl, prev, sy), v), (d.copy(), on & ~advised & ~programmed, goal, h, fl, sy, on | advised | programmed, teach, teach_mask)
             pad[:] = 0
             pad[:, :act.shape[1]] = act.cpu().numpy()
             babbled = np.zeros(n, bool)
             if bab is not None and task is not None:
                 pb, bo = bab(pad.copy())
-                babbled = bo & np.asarray(task.active(), bool)
+                babbled = bo & np.asarray(task.active(), bool) & ~programmed
                 pad[babbled] = pb[babbled]
                 act = torch.as_tensor(pad[:, :act.shape[1]], device=dev, dtype=act.dtype)
             lv = torch.as_tensor(live, device=dev)
@@ -272,6 +293,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                 if i < film and live[i] and etick[i] % stride == 0:
                     rec.frame(i, etick[i], (sent if pipe else pad)[i].copy(), frames[i], (sent_babbled if pipe else babbled)[i])
             etick += live
+            ptick += 1
             total += int(live.sum())
             c4 = time.perf_counter()
             if delay or hold:
@@ -299,6 +321,8 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     if revise and last - revised >= revise * 60:
                         revised = last
                         chain.revise()
+                if program is not None:
+                    row["program"] = program.stats()
                 if restart:
                     row["restarts"] = restarts
                 if save and snap and last - snapped >= snap * 60:
@@ -314,6 +338,8 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                 clock = {k: [] for k in clock}
                 log(run, row | (task.stats() if task and not ppo else {}) | (world.stats() | watch.stats() if world is not None else {}))
     finally:
+        if program is not None:
+            program.close()
         for i in range(n):
             rec.close(i, {"ticks": int(etick[i]), "censored": True})
         rec.saver.shutdown()

@@ -348,6 +348,12 @@ def arguments():
     p.add_argument("--pw", type=float, default=2.0, help="chain: approach reward per named object per life (paid as its box grows past its best this life, full at 48 px)")
     p.add_argument("--objects", default="", help="chain: comma-separated Spot heads (named objects boxed by System 2 on own frames); System 2 attaches one to each condition and the growth of its box pays an approach potential")
     p.add_argument("--revise", type=float, default=45.0, help="chain: minutes between System 2 revisions of the chain from its funnel counts")
+    p.add_argument("--program", action="store_true", help="System 2 writes competing closed-loop practice programs")
+    p.add_argument("--program-src", help="initial saved practice program source")
+    p.add_argument("--rho", type=float, default=0.5)
+    p.add_argument("--revise-program", type=float, default=20.0, help="minutes between program revisions; 0 disables")
+    p.add_argument("--teach-w", type=float, default=0.5)
+    p.add_argument("--program-model", default="gpt-6.1-sol")
     return p
 
 
@@ -366,6 +372,12 @@ if __name__ == "__main__":
         p.error("--advice and --stay-pay need --chain")
     if args.babble and args.learn:
         p.error("--babble records data; it does not combine with --learn")
+    if (args.program or args.program_src) and (not args.task or args.delay or args.hold):
+        p.error("programs need --task and do not combine with --delay or --hold")
+    if args.program and args.no_s2 and not args.program_src:
+        p.error("--program --no-s2 needs --program-src")
+    if not 0 <= args.rho <= 1:
+        p.error("--rho must be between 0 and 1")
     from couch.agent.play import fly
     from couch.agent.policy import Policy
 
@@ -410,7 +422,7 @@ if __name__ == "__main__":
         if args.learn:
             from couch.agent.ppo import PPO
 
-            ppo = PPO(net, T=args.rollout, lr=args.lr, beta_off=args.beta_off, gamma=args.gamma, lag=int(args.verify))
+            ppo = PPO(net, T=args.rollout, lr=args.lr, beta_off=args.beta_off, gamma=args.gamma, lag=int(args.verify), teach_w=args.teach_w)
         if args.task:
             from couch.agent.hud import Reader
             from couch.agent.reward import Task
@@ -444,8 +456,23 @@ if __name__ == "__main__":
             s2 = None if args.no_s2 else S2(log=str(run / "s2.jsonl"), timeout=90.0, workers=24)
             chain = Chain(env.n, s2, yaml.safe_load(Path(args.brief).read_text())["brief"].strip(), run, None if args.chain == "ask" else args.chain, args.judge,
                           [x for x in args.stores.split(",") if x], share=[x for x in args.share.split(",") if x], objects=[x for x in args.objects.split(",") if x], rate=0 if args.no_s2 else args.rate, seed=args.seed, gamma=args.gamma, pw=args.pw, ph=args.ph, verify=args.verify, pot=args.pot, probe=args.probe, dwell=args.dwell, warm=True, advice=args.advice, buttons=env.buttons, stay=args.stay_pay, opt=args.option)
+        program = None
+        if args.program or args.program_src:
+            import yaml
+
+            from couch.agent.coach import Coach
+            from couch.agent.program import Runner, See
+            from couch.agent.s2 import S2
+            from couch.agent.spot import Spot
+
+            coach = Coach(S2(model=args.program_model, effort="high", log=str(run / "program_s2.jsonl"), timeout=900), yaml.safe_load(Path(args.brief).read_text())["brief"].strip(), chain, env.buttons) if not args.no_s2 else None
+            program = Runner(env.n, env.buttons, run / "program", args.rho, args.seed, See(Spot("runs/s2/spot/mario_v2.pt", "cuda")), coach, args.revise_program)
+            if args.program_src and not program.versions:
+                program.add(Path(args.program_src).read_text())
+            if coach and not program.versions:
+                coach.request(program)
         out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=watch, ppo=ppo, task=task, save=args.learn, delay=args.delay, hold=args.hold, babble=args.babble, world=world,
-                  chain=chain, refit=0.0 if args.no_s2 else args.refit, revise=0.0 if args.no_s2 else args.revise, base=Policy.load(args.base, "cuda") if args.base else None, pipe=args.pipe, try_p=args.try_p, restart=args.restart if args.task else 0)
+                  chain=chain, refit=0.0 if args.no_s2 else args.refit, revise=0.0 if args.no_s2 else args.revise, base=Policy.load(args.base, "cuda") if args.base else None, pipe=args.pipe, try_p=args.try_p, restart=args.restart if args.task else 0, program=program)
         if chain is not None:
             chain.close()
         if args.realtime:

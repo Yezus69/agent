@@ -810,14 +810,19 @@ class Chain:
         judge, col, thr = self.head
         with torch.no_grad():
             prob = torch.sigmoid(judge(patches, prev).float()).cpu().numpy() if judge is not None else None
+        self.program_facts = {text: prob[:, j] for text, j in col.items()} if prob is not None else {}
         r, ev, goal = np.zeros(n, np.float32), np.zeros(n, bool), np.zeros((n, self.chains[0]["goal"].shape[1]), np.float32)
         confirmed = []
         spots = self.spots
         size = np.zeros((n, len(spots)), np.float32)
         with torch.no_grad():
-            for j in {int(j) for ci in np.unique(self.cid) for j in self.chains[ci]["obj"] if 0 <= j < len(spots)}:
-                p, _, h = spots[j](patches)
+            self.program_boxes = {}
+            js = range(len(spots)) if getattr(self, "program", False) else {int(j) for ci in np.unique(self.cid) for j in self.chains[ci]["obj"] if 0 <= j < len(spots)}
+            for j in js:
+                p, b, h = spots[j](patches)
                 size[:, j] = (h * (p >= spots[j].thr)).float().cpu().numpy()
+                if getattr(self, "program", False):
+                    self.program_boxes[spots[j].text] = torch.stack([b[:, 0], b[:, 1] - h / 2, h * 0, h, b[:, 1] - h, b[:, 1], p], 1).float().cpu().numpy()
         self.seen[:, :size.shape[1]][size > 0] = self.t
         for i in range(n):
             c = self.chains[self.cid[i]]

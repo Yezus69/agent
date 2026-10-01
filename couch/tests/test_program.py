@@ -1,0 +1,136 @@
+import json
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from couch.agent.program import Runner, Sandbox, See
+from couch.tests.test_task import BUTTONS, Eyes, FakeEnv, World
+
+SOURCE = """PARAMS = {'gain': [0, 1], 'other': [0, 1]}
+def when(see, mem, P):
+    return True
+def act(see, mem, P):
+    return {'stick': 14, 'buttons': ['A'], 'done': True}
+"""
+
+
+@pytest.mark.parametrize("bad", ["import os\n", "while True:\n    pass\n", "exec('pass')\n", "x = math.__dict__\n", "x = see.__class__\n", SOURCE.replace("see, mem, P", "see: act({}, {}, {}), mem, P")])
+def test_sandbox_rejects(bad):
+    with pytest.raises(ValueError):
+        Sandbox(bad + SOURCE)
+
+
+def test_sandbox_budget_and_sequence_bound():
+    for body in ("for i in range(256):\n        for j in range(256):\n            mem['x'] = i + j", "mem['x'] = 'x' * 1000000000"):
+        box = Sandbox(SOURCE.replace("return {'stick':", body + "\n    return {'stick':"))
+        with pytest.raises((TimeoutError, ValueError)):
+            box.call("act", {}, {}, {"gain": 0, "other": 0})
+        assert box.failures == 1
+
+
+def test_cem_credit_and_resume(tmp_path):
+    r = Runner(1, BUTTONS, tmp_path, rho=1, seed=6)
+    r.add(SOURCE)
+    initial = r.versions[0]["mean"][0]
+    for t in range(24):
+        r.rho = 1
+        r([{}], t * 32, [False], [True])
+        a = r.closed[0][-1]
+        assert r.credit(0, t * 32 + 3, a["params"]["gain"])
+        r.rho = 0
+        r([{}], t * 32 + 31, [False], [True])
+    assert r.versions[0]["attempts"] == 24 and r.versions[0]["mean"][0] > initial + .2
+    mean = r.versions[0]["mean"]
+    r.close()
+    restored = Runner(1, BUTTONS, tmp_path)
+    assert restored.versions[0]["mean"] == mean and restored.versions[0]["attempts"] == 24
+    restored.close()
+    assert json.loads((tmp_path / "program.jsonl").read_text().splitlines()[-1])["scored"]
+
+
+def test_credit_prefers_containing_attempt_and_reset(tmp_path):
+    r = Runner(1, BUTTONS, tmp_path, rho=1)
+    r.add(SOURCE)
+    r([{}], 0, [False], [True])
+    r([{}], 1, [False], [True])
+    assert r.credit(0, 0, 5) and r.credit(0, 3, 7)
+    assert [a["outcome"] for a in r.closed[0]] == [5, 7]
+    r([{}], 4, [True], [True])
+    assert r.credit(0, 0, 2) and not r.credit(0, 35, 1)
+    for t in range(5, 17):
+        r([{}], t, [False], [True])
+    assert r.credit(0, 4, 3) and len(r.closed[0]) > 8
+    r.close()
+
+
+@pytest.mark.parametrize("pipe", [False, True])
+@pytest.mark.parametrize("rho", [0, 1])
+def test_fly_program_and_shadow(tmp_path, monkeypatch, pipe, rho):
+    from couch.agent.play import fly
+    from couch.agent.policy import Policy
+    from couch.agent.ppo import PPO
+    from couch.agent.reward import Task
+
+    w = World(1, 12)
+    w.course[:] = True
+    w.coins[3:] = 1
+    class Chain:
+        phi = np.zeros(1)
+        t = 0
+        def __call__(self, *args):
+            self.t += 1
+            return np.full(1, 99), np.zeros(1, bool), np.zeros((1, 16)), np.zeros(1, int), [(0, 6, 7, 600)] if self.t == 9 else []
+    net = Policy(BUTTONS, torch.zeros(768), torch.randn(768, 8) * .05, emb=16, hid=32)
+    ppo = PPO(net, T=32)
+    env = FakeEnv(w, tmp_path, 12)
+    r = Runner(1, BUTTONS, tmp_path / "program", rho=rho, see=lambda *args: [{}])
+    r.add(SOURCE)
+    monkeypatch.setattr("couch.agent.play.roundtrip", lambda x: x)
+    fly(env, tmp_path, 1, net, film=0, device="cpu", eyes=Eyes(), task=Task(1, w.read, tmp_path / "visits.jsonl", arm=1), ppo=ppo, chain=Chain(), program=r, pipe=pipe)
+    if rho:
+        sent = np.stack(env.sent)[int(pipe):, 0, :6]
+        success = (sent == [14, 1, 0, 0, 0, 0]).all(1)
+        assert success.sum() >= len(success) - r.failed
+        assert r.versions[0]["score"] == 8
+        for t, row in enumerate(ppo.history):
+            assert (row["on"].any() or row["imitate"].any()) and (row["on"].any() or success[t])
+    else:
+        assert all(row["teach_mask"].all() and row["teach"][0, :2].tolist() == [14, 1] for row in ppo.history)
+        ppo.beta_on = ppo.beta_off = ppo.aux_w = 0
+        before = net.stick.bias.detach().clone()
+        stats = ppo.update(torch.zeros(1))
+        assert stats["teach_n"] == len(ppo.buf) and net.stick.bias[14] > before[14]
+
+
+def test_see_plain_coordinates():
+    chain = SimpleNamespace(program_boxes={"object": np.array([[10, 20, 0, 8, 16, 24, .9]])}, program_facts={"condition": np.array([.7])})
+    task = SimpleNamespace(readout={"coins": [3], "stars": [1], "lives": [4], "health": [8]})
+    seen = See(lambda p: (torch.tensor([.8]), torch.tensor([[30., 40.]]), torch.tensor([10.])))(None, chain, task, [{"stick": 12, "buttons": []}], [9], [2])[0]
+    assert seen["objs"]["object"]["bottom"] == 24 and seen["me"]["y"] == 40 and seen["hud"]["coins"] == 3
+    json.dumps(seen)
+
+
+def test_coach_retry_and_competing_versions(tmp_path):
+    from concurrent.futures import Future
+    from couch.agent.coach import Coach
+    class S2:
+        def __init__(self):
+            self.calls = 0
+        def ask(self, text, frames, effort):
+            self.calls += 1
+            f = Future()
+            f.set_result({"source": "import os" if self.calls == 1 else SOURCE, "why": "test"})
+            return f
+        def close(self):
+            pass
+    s2 = S2()
+    coach = Coach(s2, "brief", None, BUTTONS)
+    r = Runner(1, BUTTONS, tmp_path, coach=coach)
+    r.add(SOURCE)
+    coach.request(r)
+    coach.pending.result(10)
+    coach.poll(r)
+    assert s2.calls == 2 and len(r.versions) == 2
+    r.close()
