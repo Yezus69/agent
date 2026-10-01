@@ -724,7 +724,7 @@ def test_strong_second_look_gates_high_payments():
             f.set_result(self.ans)
             return f
 
-    c.strong, c.strong_min = Strong({"true": False}), 2.0
+    c.strong, c.strong_min, c.run = Strong({"true": False}), 2.0, None
     f = Future()
     f.set_result(1)
     x = (0, 0, c.t, f, c.life[0], (0, np.zeros((240, 320, 3), np.uint8), None))
@@ -734,3 +734,22 @@ def test_strong_second_look_gates_high_payments():
     c.strong = Strong({"true": True})
     assert c.settle(0, c.chains[0], x, ev, conf)
     assert not c.settle(0, c.chains[0], x, ev, conf) and len(conf) == 1 and conf[0][2] == 2.0
+
+
+def test_strong_retries_unknown_once():
+    c, j, s2 = verifying(cool=1)
+    answers = [{"true": None}, {"true": True}]
+
+    class Strong:
+        def ask(self, text, frames, key=None, effort=None):
+            f = Future()
+            f.set_result(answers.pop(0))
+            return f
+
+    c.strong, c.strong_min, c.run = Strong(), 2.0, None
+    f = Future()
+    f.set_result(1)
+    x = (0, 0, c.t, f, c.life[0], (0, np.zeros((240, 320, 3), np.uint8), None))
+    conf, ev = [], np.zeros(2, bool)
+    assert c.settle(0, c.chains[0], x, ev, conf) and c.settle(0, c.chains[0], x, ev, conf)
+    assert not c.settle(0, c.chains[0], x, ev, conf) and len(conf) == 1 and not answers

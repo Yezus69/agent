@@ -978,16 +978,26 @@ class Chain:
                 q = c["conditions"][k]
                 text = LOOK.format(game=self.lab.game, context=self.lab.context, what="The image shows one frame of the game screen.", about="of this frame", text=q["text"],
                                    ident=IDENT.format(obj=q["object"]) if q.get("object") else "")
-                self.sp[id(f)] = self.strong.ask(text, [cand[1]], key="strong", effort="medium")
+                img = cand[1]
+                if self.run is not None:
+                    (self.run / "strong").mkdir(exist_ok=True)
+                    img = self.run / "strong" / f"{self.t}_{i}_{k}.jpg"
+                    Image.fromarray(np.ascontiguousarray(cand[1])).resize((640, 480), Image.NEAREST).save(img, quality=92)
+                self.sp[id(f)] = (self.strong.ask(text, [img], key="strong", effort="medium"), text, img, 0)
                 self.strong_n += 1
                 return True
+            g, text, img, tries = g
             if not g.done():
                 return True
-            del self.sp[id(f)]
             try:
-                ok = parse_look(g.result()) == 1
+                a = g.result()
             except Exception:
-                ok = False
+                a = None
+            if isinstance(a, dict) and a.get("true") is None and tries == 0:
+                self.sp[id(f)] = (self.strong.ask(text, [img], key="strong", effort="medium"), text, img, 1)
+                return True
+            del self.sp[id(f)]
+            ok = parse_look(a) == 1
             if not ok:
                 self.strong_no += 1
                 return False
