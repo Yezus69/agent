@@ -222,7 +222,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                         wins.append((i, a))
             st, bt, v, h2 = actor.step(tok, prev, goal, h)
             near = chain.near >= 0.5 if chain is not None else np.ones(n, bool)
-            fl = torch.full((n,), getattr(net, "floor", 0.0), device=dev, dtype=torch.float32)
+            fl = torch.as_tensor(np.where(chain.frontier() if chain is not None else np.zeros(n, bool), getattr(net, "frontier", 0.0), getattr(net, "floor", 0.0)), device=dev, dtype=torch.float32)
             sy = torch.as_tensor(getattr(net, "stay", 0.0) * near, device=dev, dtype=torch.float32)
             act = net.sample(st, bt, temperature, gen, fl, prev, sy)
             active = np.asarray(task.active(), bool) if task else np.ones(n, bool)

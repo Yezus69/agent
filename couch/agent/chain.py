@@ -1076,6 +1076,10 @@ class Chain:
             self.spots, self.names = self.spots + [sp], self.names + [name]
             o["fit"], self.ver = True, self.ver + 1
 
+    def frontier(self):
+        best = np.array([1 + max((k for k in range(len(c["reached"])) if c["reached"][k] > 0), default=-1) for c in self.chains])
+        return (self.stage > 1) & (self.stage >= best[self.cid])
+
     def stats(self):
         judge, col, thr = self.head
         rows = []

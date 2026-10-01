@@ -755,3 +755,13 @@ def test_strong_look_sees_clip_pair():
     text, img = seen[0]
     assert "EARLIER frame (left) and the frame NOW (right)" in text and img.shape[1] == 640 and img[100, 100, 0] == 50 and img[100, 420, 0] == 200
     assert c.settle(0, c.chains[0], x, ev, confirmed) is False and confirmed == [(0, 0, 4.0, True)] and c.lab.store[-1]["lab"] == {"b": 1}
+
+
+def test_frontier_is_the_furthest_stage_reached():
+    c, j = rig()
+    assert not c.frontier().any()
+    c.chains[0]["reached"][:2] = [3, 1]
+    c.stage[:] = [2, 1]
+    assert c.frontier().tolist() == [True, False]
+    c.chains[0]["reached"][2] = 1
+    assert not c.frontier().any()

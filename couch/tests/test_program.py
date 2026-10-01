@@ -90,6 +90,9 @@ def test_fly_program_and_shadow(tmp_path, monkeypatch, pipe, rho):
     w.coins[3:] = 1
     class Chain:
         phi = near = np.zeros(1)
+
+        def frontier(self):
+            return np.zeros(1, bool)
         t = 0
         def __call__(self, *args):
             self.t += 1
@@ -160,6 +163,9 @@ def test_verified_win_teaches_attempt(tmp_path, monkeypatch, hud):
     w.stars[20:] = int(hud)
     class Chain:
         phi = near = np.zeros(1)
+
+        def frontier(self):
+            return np.zeros(1, bool)
         t = 0
         def __call__(self, *args):
             self.t += 1

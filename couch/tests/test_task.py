@@ -273,6 +273,9 @@ def test_fly_verification_before_update(tmp_path, monkeypatch, pipe):
         def __init__(self):
             self.t, self.phi, self.near = 0, np.zeros(1), np.zeros(1)
 
+        def frontier(self):
+            return np.zeros(1, bool)
+
         def __call__(self, patches, frames, hud, d, live, reset=None):
             self.t += 1
             confirmed = [(0, 6, 7.0, True), (0, 2, 9.0, False)] if self.t == 9 else []
