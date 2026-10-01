@@ -37,8 +37,9 @@ class Milestones:
         self.deaths, self.dying = np.zeros(n, int), np.zeros(n, bool)
         self.base, self.smax, self.events = np.full(n, -1), np.full(n, -1), [[] for _ in range(n)]
         self.total = {"episodes": 0, "castle": 0, "course": 0, "star": 0}
-        self.post = {"near": 0, "stand": 0, "stand_ticks": 0, "hang": 0, "pounds_on_post": 0, "pounds_near": 0, "windows": 0, "releases": 0}
+        self.post = {"near": 0, "stand": 0, "stand_ticks": 0, "hang": 0, "pounds_on_post": 0, "pounds_near": 0, "windows": 0, "releases": 0, "max_in_life": 0, "lives_2plus": 0}
         self.top, self.win, self.pl, self.hg, self.rel = (np.zeros(n, bool) for _ in range(5))
+        self.life_pounds = np.zeros(n, int)
         self.window = self.total | {"course_height_max": None}
         self.available = None
         self.height_available = None
@@ -97,7 +98,11 @@ class Milestones:
             self.post["stand"] += int((top & ~self.top).sum())
             self.post["stand_ticks"] += int(top.sum())
             self.post["windows"] += int((win & ~self.win).sum())
-            self.post["pounds_on_post"] += int((new & (dd < 90) & (y > 100)).sum())
+            onp = new & (dd < 90) & (y > 100)
+            self.post["pounds_on_post"] += int(onp.sum())
+            self.life_pounds = np.where(d | ((t["flags"] & 2) != 0) | ~c, 0, self.life_pounds + onp)
+            self.post["lives_2plus"] += int(((self.life_pounds == 2) & onp).sum())
+            self.post["max_in_life"] = max(self.post["max_in_life"], int(self.life_pounds.max()))
             self.post["pounds_near"] += int((new & (dd < 300)).sum())
             self.top, self.win, self.pl = top, win, pl
         self.tick += 1
