@@ -30,7 +30,7 @@ AUTHOR = ("{brief}\n\nYou are System 2 of this agent. System 1 plays in real tim
           "ordinary play already meets in many lives. No buttons, no stick directions, no routes or sequences of inputs: only what the screen shows. "
           "Kinds: \"frame\" = true of one frame (where the avatar is, what it stands on or next to, what the screen shows); \"clip\" = a change of one object between "
           "the frame 2 s earlier and now (pushed lower, broken, opened, picked up); \"counter\" = a counter rises by gain at once (one pickup). The last condition is "
-          "always the star counter rising by 1. Name every object unambiguously (whose it is or where it is), so no condition can be true of a similar object elsewhere. State each fine step as something the screen confirms unambiguously: where the avatar's exact pose or position on a small object is hard to see, use the change the interaction causes instead. Stars already taken: {taken}.{notes} Choose the star to take next: the one whose chain this agent can complete "
+          "always the star counter rising by 1. Name every object unambiguously (whose it is or where it is), so no condition can be true of a similar object elsewhere. For the precise interaction write BOTH kinds of step: the avatar's positions and poses that lead into it (on, above or holding the object: facts one frame shows, which the learner can reach by trying), and then each visible change it causes (a clip), which confirms it. Stars already taken: {taken}.{notes} Choose the star to take next: the one whose chain this agent can complete "
           "soonest. Reply only JSON: {{\"star\": \"<name>\", \"where\": \"<course or castle>\", \"conditions\": [{{\"text\": \"<at most 15 words>\", \"kind\": "
           "\"frame\" or \"clip\" or \"counter\", \"counter\": \"coins\" or \"stars\" or null, \"gain\": <int or null>}}], \"why\": \"<at most 25 words>\"}}")
 RULE = ("Every object in a statement means that object of the objective above, not a similar object elsewhere (another post, platform, door or enemy). A statement "
@@ -115,14 +115,41 @@ def repair(a, names=()):
     return {"star": str(a.get("star") or "?")[:80], "where": str(a.get("where") or "")[:80], "conditions": out[:8] + [last], "why": str(a.get("why") or "")[:300]}
 
 
-def ask_author(s2, brief, taken, notes="", counters=("coins", "stars", "lives", "health"), effort="high", keep=None, objects=()):
+def ask_author(s2, brief, taken, notes="", counters=("coins", "stars", "lives", "health"), effort="high", keep=None, objects=(), films=None):
     text = AUTHOR.format(brief=brief, counters=", ".join(counters), taken=", ".join(taken) if taken else "none", notes=f" Outcome of the last chain: {notes}" if notes else "")
     text += OBJECTS.format(names=json.dumps(list(objects)))
     if keep:
         text += (f" REVISION: keep the objective {json.dumps(keep)} and revise its chain only. Keep the exact text of every condition the agent reaches (its "
                  "recogniser keeps what it learned); where the count of lives drops sharply from one condition to the next, insert smaller steps it can stumble on; "
                  "drop conditions that never pay after many lives.")
-    return s2.ask(text, key="revise" if keep else "author", effort=effort)
+    if films is not None:
+        text += (" The image shows the agent's own play: one row per life among those that got furthest, 8 frames left to right from the moment it "
+                 "reached its furthest condition through about the next minute. Look at what happens there and write the chain so that every step after it "
+                 "is something this play can reach and the screen confirms.")
+    return s2.ask(text, [films] if films is not None else [], key="revise" if keep else "author", effort=effort)
+
+
+def films(episodes, rows=6, recent=60, span=600):
+    best = []
+    for f in sorted(Path(episodes).glob("e*_*.npz"), key=lambda f: f.stat().st_mtime)[-recent:]:
+        try:
+            with np.load(f) as z:
+                k = np.array([int(m.group(1)) if (m := re.search(r"k(\d+)$", str(t))) else -1 for t in z["target"]])
+                if len(k) and k.max() > 0:
+                    a = int(np.argmax(k == k.max()))
+                    pick = np.linspace(a, min(a + span // 10, len(k) - 1), 8).astype(int)
+                    best.append((int(k.max()), f.stat().st_mtime, [z["jpg"][z["off"][j]:z["off"][j + 1]].tobytes() for j in pick]))
+        except Exception:
+            continue
+    best = sorted(best, key=lambda x: (x[0], x[1]), reverse=True)[:rows]
+    if not best:
+        return None
+    ims = [[Image.open(io.BytesIO(b)).convert("RGB").resize((160, 120)) for b in row[2]] for row in best]
+    sheet = Image.new("RGB", (8 * 160, len(ims) * 120))
+    for r, row in enumerate(ims):
+        for c, im in enumerate(row):
+            sheet.paste(im, (c * 160, r * 120))
+    return np.asarray(sheet)
 
 
 def attach(s2, c, names, timeout=300):
@@ -727,7 +754,8 @@ class Chain:
         if self.s2 is None or self.rev is not None:
             return
         c = self.chains[int(np.bincount(self.cid).argmax())]
-        self.rev = (c["key"], ask_author(self.strong or self.s2, self.brief, sorted(c["key"]), self.notes(), keep=c["star"], objects=self.known()))
+        sheet = films(self.run / "episodes") if self.run is not None else None
+        self.rev = (c["key"], ask_author(self.strong or self.s2, self.brief, sorted(c["key"]), self.notes(), keep=c["star"], objects=self.known(), films=sheet))
 
     def poll(self):
         if self.built != self.ver:
