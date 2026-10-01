@@ -1,4 +1,4 @@
-# State (2026-09-30 night CDT)
+# State (2026-10-01 morning CDT)
 
 Goal and rules: AGENTS.md. History in git; tags `pre-coins-2026-09-29` (the deleted screen-point stack), `pre-trim-2026-09-28`,
 `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`. Stars taken by the general architecture so far: 0.
@@ -18,8 +18,15 @@ Sol xhigh and Astra xhigh audited the tree independently; both: NO. Verified def
   version reached; HUD star wins of a program are distilled); the star reader had 2 slots (now 3, migrated) but its second slot sits
   on blank HUD space: reading >= 10 stars still needs an online reader refit from System 2 labels (open).
 - Deleted: advice, options, kicks, paid stays, dwell, ratchet, world-model return controller and its runner harness.
-- Still open for the limit: separate acting from learning for real-time games; online HUD refit; star identity from the game's own
-  screens; persistent global exploration beyond the 0.02 floor.
+- Approach potential: each next object's closeness is worth its first remaining condition's pay share (pay/top), so a visible later
+  object (the star) outweighs an earlier one (the released post) and reaching a condition always nets positive.
+- When an env's star count rises the strong System 2 names the star it saw collected; taken stars are per env (each env has its own
+  save); next chains are authored by the strong model; `--hud-refit 30` relabels the agent's own frames where a reading changed and
+  refits the HUD reader, swapping it in only if held-out accuracy does not drop.
+- Still open for the limit: separate acting from learning for real-time games; HUD counters derived from the brief (the reader's
+  schema is SM64's); persistent global exploration beyond the 0.02 floor.
+- Running from 07:20 (code 7400b72, ../agent_run52): P3 (GPU 1) and P2 (GPU 2) resume their own state (policy, judge, labels,
+  objects, programs) with `runs/p{2,3}/launch_c.sh`. Kill: 90 min without a release in either; 4 h without a HUD star.
 - Releases so far (eval telemetry): 3 (P2b e08_00011, P3 e05_00007, P3 e19_00010); after each Mario never came within 660 units of
   the star (drops into the pit, learned route back up). Relaunch with lookahead 2 so the star's condition/potential is live once seen.
 
