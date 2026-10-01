@@ -21,7 +21,7 @@ Current source and per-version statistics: {versions}
 Per-parameter bin success rates: {bins}
 Contact sheet: each row shows start, middle, end; first four are best, last four worst.
 Rows and attempt log lines: {rows}
-Each row's "trace" lists, per tick of that attempt, [t, me [x, y, score], objs {name: [x, bottom, h, score]}, pad sent [stick, buttons...]].
+Each row's "trace" lists, per tick of that attempt, [t, me [x, y, score], objs {{name: [x, bottom, h, score]}}, pad sent [stick, buttons...]].
 Write a competing version; previous versions remain available.
 """
 
