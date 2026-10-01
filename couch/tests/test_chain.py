@@ -212,7 +212,7 @@ def test_later_object_outweighs_current():
     near.h[:] = 48.0
     assert tick(c)[0][0] == pytest.approx(2.0 * 2 / 32)
     far.h[:] = 36.0
-    assert tick(c)[0][0] == pytest.approx(2.0 * (0.75 * 4 - 2) / 32) and c.phi[0] == pytest.approx(0.75 * 4 / 32) and c.close[0] == pytest.approx(1.0)
+    assert tick(c)[0][0] == pytest.approx(2.0 * (0.75 * 4 - 2) / 32) and c.phi[0] == pytest.approx(0.75 * 4 / 32) and c.near[0] == pytest.approx(1.0)
     assert 0 in c.anchor[0] and 1 not in c.anchor[0]
 
 
@@ -576,7 +576,7 @@ def test_probe_near_objective_without_nomination():
     c.lab.step()
     assert s2.jobs == []
     b.h[:] = 96.0
-    c.close[:] = 1.0
+    c.near[:] = 1.0
     tick(c)
     c.lab.step()
     assert len(s2.jobs) == 2 and all(k == "verify" for k, *_ in s2.jobs)
@@ -631,7 +631,7 @@ def test_probes_overlap_up_to_three_distinct_steps():
     c.probe, c.phi[:] = 1, 1.0
     j.logit[:] = -9
     for _ in range(6):
-        c.close[:] = 1.0
+        c.near[:] = 1.0
         tick(c)
         c.lab.step()
     ks = [x[1] for x in c.probes[0]]
@@ -727,3 +727,9 @@ def test_star_is_named_by_system2(tmp_path):
         assert c.taken[0] == frozenset(want) and "it was trying to take" in c.strong.texts[0]
         assert json.loads((tmp_path / "taken.json").read_text())["envs"][0] == sorted(want)
         (tmp_path / "taken.json").unlink()
+
+
+def test_close_still_closes(tmp_path):
+    c = Chain(2, chain=CHAIN, run=tmp_path, device="cpu", base=0.0, embedder=eye)
+    tick(c)
+    c.close()

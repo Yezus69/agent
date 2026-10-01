@@ -270,7 +270,7 @@ def test_fly_verification_before_update(tmp_path, monkeypatch, pipe):
 
     class Confirm:
         def __init__(self):
-            self.t, self.phi, self.close = 0, np.zeros(1), np.zeros(1)
+            self.t, self.phi, self.near = 0, np.zeros(1), np.zeros(1)
 
         def __call__(self, patches, frames, hud, d, live):
             self.t += 1
