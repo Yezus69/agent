@@ -37,8 +37,11 @@ Sol xhigh and Astra xhigh audited the tree independently; both: NO. Verified def
   has no verifiable release step ('gate open, with Mario beside it' needs Mario at the gate first). Both arms then crashed
   together on a game boot timeout when their episode rollovers coincided; boots now wait 300 s and the arms start ~15 min apart.
 - System 2 logging: Codex app-servers log errors only (RUST_LOG=error) into ~/.codex-s2-sqlite, which drops its log DB past 2 GB.
-- Running from 10:40 (code e1f3f8e, ../agent_run58): P3 then P2 (`runs/p{2,3}/launch_c.sh`). Kill: 90 min without a release in
-  either; 4 h without a HUD star. Next: let System 2 revise the chain from its own funnel (--revise) at the next relaunch.
+- 10:40-12:25 on chain3 (Luna's chain): P3 10 post pounds, releases #5 and #6, Mario again never went to the star. Asked fresh from
+  the brief, the strong author (Astra) writes a consequence chain instead: beside the Chain Chomp, beside the post, the post sinks
+  (above half / below half / completely: clips), the gate breaks apart (clip), beside the star, stars+1 (runs/f1/chain_astra.json);
+  after 'sinks completely' the next object is the gate. Luna confirmed sinking clips with no pound on the post, so the strong look
+  now also checks clips (EARLIER/NOW pair) paying >= 32. Running from 12:25 (code 3388927, ../agent_run59): both arms on that chain.
 - Disk filled to 0 bytes at 08:15 and crashed both arms; episode frames of finished runs and an old learn cache were deleted.
 - Releases so far (eval telemetry): 3 (P2b e08_00011, P3 e05_00007, P3 e19_00010); after each Mario never came within 660 units of
   the star (drops into the pit, learned route back up). Relaunch with lookahead 2 so the star's condition/potential is live once seen.
