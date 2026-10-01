@@ -658,7 +658,7 @@ class Labeller:
 
 class Chain:
     def __init__(self, n, s2=None, brief="", run=None, chain=None, judge=None, stores=(), taken=(), share=(), device="cuda", rate=40, base=1 / 30, hold=3, lag=20, band=0.3, cool=50, top=32.0, seed=0, embedder=embed,
-                 objects=(), pw=2.0, ph=48.0, gamma=0.998, boxes=0.5, flip=mirror, compact=True, verify=False, pot=False, recent=100, probe=0, dwell=0.0, warm=False, advice=None, buttons=(), stay=0.0, linger=3, opt=0.0, opt_len=(8, 25)):
+                 objects=(), pw=2.0, ph=48.0, gamma=0.998, boxes=0.5, flip=mirror, compact=True, verify=False, pot=False, recent=100, probe=0, dwell=0.0, warm=False, advice=None, buttons=(), stay=0.0, linger=3, opt=0.0, opt_len=(8, 25), kick=False):
         self.n, self.s2, self.brief, self.dev, self.run = n, s2, brief, torch.device(device), Path(run) if run else None
         self.base, self.need, self.lag, self.band, self.cool, self.top, self.embedder = base, hold, lag, band, cool, top, embedder
         self.verify, self.pending, self.pot, self.recent, self.seen, self.probe = verify, [None] * n, pot, recent, np.full((n, 64), -10 ** 9), probe
@@ -696,6 +696,7 @@ class Chain:
         self.buttons, self.stay, self.linger, self.advice = tuple(buttons), stay, linger, {}
         self.adv, self.adv_t, self.stays, self.last_stay, self.held = np.full(n, -1), np.zeros(n, int), [[] for _ in range(n)], np.zeros(n, int), 0
         self.opt, self.opt_len, self.opt_k, self.opt_left, self.adv_h, self.opts = opt, opt_len, np.full(n, -1), np.zeros(n, int), np.full(n, -1), 0
+        self.kick, self.kicked = kick, np.zeros(n, bool)
         self.asks[key] = self.add(chain, key)
         if advice is not None:
             self.advise(self.asks[key], advice)
@@ -744,6 +745,24 @@ class Chain:
                 a = adv[self.adv[i]]
                 still[i], tr[i], av[i] = a["still"], [b in a["try"] for b in self.buttons], [b in a["avoid"] for b in self.buttons]
         return still, tr, av
+
+    def holdstep(self, ci):
+        adv, conds = self.advice.get(int(ci), []), self.chains[int(ci)]["conditions"]
+        ks = [k for k in range(min(len(conds), len(adv))) if adv[k]["still"] and adv[k]["try"] and conds[k]["kind"] == "frame" and self.chains[int(ci)]["obj"][k] >= 0]
+        if not ks:
+            return -1, []
+        k = ks[0]
+        new = [b for b in adv[k]["try"] if not (k and b in adv[k - 1]["try"])]
+        return k, new or adv[k]["try"]
+
+    def after(self, act):
+        if not self.kick:
+            return
+        act = np.asarray(act)
+        for i in range(self.n):
+            k, keys = self.holdstep(self.cid[i])
+            if k >= 0 and self.phi[i] >= 0.5 and any(act[i, 1 + self.buttons.index(b)] for b in keys):
+                self.kicked[i] = True
 
     def free(self, lives=20):
         return np.array([self.chains[k]["lives"] >= lives and self.chains[k]["reached"].sum() == 0 for k in self.cid])
@@ -884,10 +903,11 @@ class Chain:
                     self.adv_t[i] = 0 if on else self.adv_t[i] + 1
                     self.adv_h[i] = max(on) if on else self.adv_h[i]
                     hk = self.adv_h[i] if self.adv_t[i] <= self.linger else -1
-                if self.opt and adv and not d[i] and self.phi[i] >= 0.5 and self.opt_left[i] <= 0 and self.rng.random() < self.opt:
-                    ks = [k for k in range(min(K, len(adv))) if adv[k]["still"] and adv[k]["try"] and conds[k]["kind"] == "frame" and c["obj"][k] >= 0]
-                    if ks:
-                        self.opt_k[i], self.opt_left[i], self.opts = min(ks), self.rng.integers(self.opt_len[0], self.opt_len[1] + 1), self.opts + 1
+                if (self.opt or self.kick) and adv and not d[i] and self.phi[i] >= 0.5 and self.opt_left[i] <= 0 and (self.kicked[i] or self.rng.random() < self.opt):
+                    k = self.holdstep(self.cid[i])[0]
+                    if k >= 0:
+                        self.opt_k[i], self.opt_left[i], self.opts = k, self.rng.integers(self.opt_len[0], self.opt_len[1] + 1), self.opts + 1
+                self.kicked[i] = False
                 self.adv[i] = hk if hk >= 0 else (self.opt_k[i] if self.opt_left[i] > 0 else -1)
                 self.opt_left[i] = max(self.opt_left[i] - 1, 0)
                 if self.stay and self.lab.s2 is not None and not d[i] and self.phi[i] >= 0.5 and len(self.stays[i]) < 2 and self.t - self.last_stay[i] >= max(self.probe, 5):

@@ -683,3 +683,19 @@ def test_option_tries_advice_near_object():
     for _ in range(30):
         tick(c)
     assert not c.advised()[0].any()
+
+
+def test_kick_starts_hold_on_new_try_button():
+    c, j, s2 = verifying(cool=1)
+    c.buttons, c.kick = ("A", "Z"), True
+    c.advice = {0: [{"still": False, "try": ["A"], "avoid": []}, {"still": True, "try": ["A", "Z"], "avoid": []}, {"still": False, "try": [], "avoid": []}, {"still": False, "try": [], "avoid": []}]}
+    c.chains[0]["conditions"][1]["kind"] = "frame"
+    c.trig = np.array([np.inf, np.inf])
+    assert c.holdstep(0) == (1, ["Z"])
+    c.phi[:] = 1.0
+    c.after(np.array([[12, 1, 0], [12, 0, 0]]))
+    tick(c)
+    assert not c.advised()[0].any()
+    c.after(np.array([[12, 0, 1], [12, 0, 0]]))
+    tick(c)
+    assert c.advised()[0].tolist() == [True, False] and c.opts == 1

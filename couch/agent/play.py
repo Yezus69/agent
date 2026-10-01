@@ -234,6 +234,8 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     a[:, 1:1 + nb] = torch.where(torch.as_tensor(tr, device=dev), torch.maximum(a[:, 1:1 + nb], press), a[:, 1:1 + nb])
                     a[:, 1:1 + nb] = torch.where(torch.as_tensor(av, device=dev), 0, a[:, 1:1 + nb])
                     act = torch.where(m[:, None], a, act)
+            if chain is not None and hasattr(chain, "after"):
+                chain.after(act.cpu().numpy())
             programmed, teach, teach_mask = np.zeros(n, bool), None, None
             if program is not None:
                 last_pad = [{"stick": int(p[0]), "buttons": [b for b, v in zip(buttons, p[1:]) if v]} for p in prev.cpu().numpy()]
