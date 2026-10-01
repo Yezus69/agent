@@ -642,8 +642,9 @@ def test_clean_advice_keeps_known_buttons():
 def test_advice_follows_head_and_stays_pay():
     c, j, s2 = verifying(cool=1)
     c.buttons, c.stay, c.probe = ("A", "B"), 1.5, 4
-    c.advice = {0: [{"still": True, "try": ["A"], "avoid": ["B"]}, {"still": False, "try": [], "avoid": []}, {"still": False, "try": [], "avoid": []}, {"still": False, "try": [], "avoid": []}]}
+    c.advice = {0: [{"still": True, "try": ["A"], "avoid": ["B"]}, {"still": False, "try": ["B"], "avoid": ["A"]}, {"still": False, "try": [], "avoid": []}, {"still": False, "try": [], "avoid": []}]}
     c.trig = np.array([0.5, 0.5])
+    j.logit[1, 1] = 9.0
     tick(c)
     assert c.advised()[0].tolist() == [False, False]
     j.logit[0, 0] = 9.0

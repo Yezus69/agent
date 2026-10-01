@@ -874,7 +874,7 @@ class Chain:
                 adv = self.advice.get(int(self.cid[i]), [])
                 hk = -1
                 if adv and prob is not None:
-                    on = [k for k in range(min(K, len(adv))) if (adv[k]["still"] or adv[k]["try"] or adv[k]["avoid"]) and conds[k]["kind"] == "frame" and col.get(conds[k]["text"], -1) >= 0
+                    on = [k for k in range(min(K, len(adv))) if adv[k]["still"] and conds[k]["kind"] == "frame" and col.get(conds[k]["text"], -1) >= 0
                           and prob[i, col[conds[k]["text"]]] >= self.trig[col[conds[k]["text"]]] and (c["obj"][k] < 0 or self.t - self.seen[i, c["obj"][k]] <= self.recent)]
                     self.adv_t[i] = 0 if on else self.adv_t[i] + 1
                     self.adv_h[i] = max(on) if on else self.adv_h[i]
