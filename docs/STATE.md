@@ -46,6 +46,11 @@ Sol xhigh and Astra xhigh audited the tree independently; both: NO. Verified def
   to prefer consequences over poses). Author prompt now asks for both (poses into the interaction, then its visible changes);
   revisions show the strong model a contact sheet of the agent's furthest lives from their furthest condition onward.
 - Running from 13:40 (code e89f452, ../agent_run60): both arms on chain3 with System 2 revising it every 45 min (--revise 45).
+- 14:00-14:40: P3 6 post pounds and releases #6/#7 in 35 min. After #7 (e04_00027, release at tick 5498) Mario fell into the pit,
+  climbed out, wandered and at tick ~10500 walked into the white-walled pen and stood under the star (x/z within 15 units;
+  the star floats ~430 above the ground there, out of a single jump's reach). First time the agent reached the star.
+  P2's first film-informed revision (Astra): uses the red coin on top of the post (coins +2, HUD-verified) as the on-top step,
+  then the pound pose, the post visibly sinking (clip), beside the star beyond the broken gate.
 - Disk filled to 0 bytes at 08:15 and crashed both arms; episode frames of finished runs and an old learn cache were deleted.
 - Releases so far (eval telemetry): 3 (P2b e08_00011, P3 e05_00007, P3 e19_00010); after each Mario never came within 660 units of
   the star (drops into the pit, learned route back up). Relaunch with lookahead 2 so the star's condition/potential is live once seen.
