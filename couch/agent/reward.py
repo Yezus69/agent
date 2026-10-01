@@ -46,6 +46,7 @@ class Task:
 
     def __call__(self, env, frames, patches, d):
         v = self.reader(frames)
+        self.shown = np.asarray(v["shown"]).any(1)
         self.clock = np.where(d, 0, self.clock + 1)
         for i in np.flatnonzero(d):
             if self.on[i]:

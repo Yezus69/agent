@@ -113,12 +113,13 @@ class Fleet:
         self.pool.shutdown()
 
 
-def _views(fb, tb, ab, db, n, hw):
+def _views(fb, tb, ab, db, wb, n, hw):
     return (
         np.frombuffer(fb, np.uint8).reshape(n, *hw, 3),
         np.frombuffer(tb, TELEMS[len(tb) // n]),
         np.frombuffer(ab, np.int32).reshape(n, -1),
         np.frombuffer(db, np.bool_),
+        np.frombuffer(wb, np.bool_),
     )
 
 
@@ -132,7 +133,7 @@ def quiet_close(fleet):
 def _work(k, lo, hi, n, run_dir, seed, framebuffer, adapters, exe, first, episode_ticks, prefix, cols, factors, bufs, conn):
     sm64_process.kill_children_with_parent()
     sm64_process.PORTS = itertools.cycle([20000 + 1000 * k + (os.getpid() + j) % 1000 for j in range(1000)])
-    frames, telem, acts, dones = _views(*bufs, n, framebuffer[::-1])
+    frames, telem, acts, dones, wants = _views(*bufs, n, framebuffer[::-1])
     rng, pool, m = np.random.default_rng([seed, k]), ThreadPoolExecutor(1), hi - lo
     adapters = tuple(adapters[(lo + j) % len(adapters)] for j in range(len(adapters)))
     full = np.zeros((m, 15), np.int64)
@@ -177,6 +178,12 @@ def _work(k, lo, hi, n, run_dir, seed, framebuffer, adapters, exe, first, episod
                 spare = pool.submit(boot, ep)
             dones[lo:hi] = left == 0
             if left:
+                for j in np.flatnonzero(wants[lo:hi]):
+                    try:
+                        fleet._reset(int(j))
+                    except (OSError, EOFError, sm64_process.Sm64BridgeError) as error:
+                        print(f"shard {k}: restart of env {lo + j} failed ({error!r})", flush=True)
+                    wants[lo + j], dones[lo + j] = False, True
                 full[:, cols] = acts[lo:hi]
                 full[:, cols[1:]] *= 2
                 try:
@@ -225,8 +232,9 @@ class ShardedFleet:
             mp.RawArray("B", n * sm64_process.artifact(Path(exe))["telem_bytes"]),
             mp.RawArray("i", n * len(cols)),
             mp.RawArray("B", n),
+            mp.RawArray("B", n),
         )
-        self.frames, self._telem, self._acts, self._dones = _views(*bufs, n, self.frame_hw)
+        self.frames, self._telem, self._acts, self._dones, self._wants = _views(*bufs, n, self.frame_hw)
         self.cuts = np.linspace(0, n, shards + 1).astype(int)
         self.conns, self.procs = [], []
         for k, (lo, hi) in enumerate(zip(self.cuts[:-1], self.cuts[1:])):
@@ -271,6 +279,9 @@ class ShardedFleet:
 
     def latency_ms(self):
         return None
+
+    def request(self, i):
+        self._wants[i] = True
 
     def reset(self, i):
         c = self.conns[int(np.searchsorted(self.cuts, i, "right")) - 1]

@@ -54,6 +54,12 @@ ATTACH = ("A game-playing agent's reward is this ordered chain of conditions: {c
 BOX = ("{game}\n\nThis is one 640x480 frame of this agent's own play. Answer JSON only: {{\"box\": [x1, y1, x2, y2] or null, \"n\": <int>}}. box = the bounding "
        "box, in pixels of this image, of the \"{name}\" that is nearest to the avatar (the character the player controls); pick the largest one on screen if unsure; "
        "never the icon in the HUD; null if none is visible. n = how many are visible. Be strict: only the object itself.")
+ADVISE = ("{brief}\n\nYou are System 2 of this agent. System 1 plays in real time and learns by trying the pad's controls; it recognises on its own when each "
+          "condition below holds. Objective: {star} in {where}. Conditions on the way: {conds}. For each condition, say how System 1 should explore WHILE it holds, "
+          "using only these controls: stick, {buttons}. \"stick\": \"still\" if the stick should rest at centre while the condition holds because moving would undo it, "
+          "otherwise \"free\". \"try\": the buttons worth pressing often while it holds to reach the next condition. \"avoid\": the buttons that would only undo it "
+          "or waste time there. No sequences, timings or directions. Reply only JSON: {{\"advice\": [one object per condition, in order: {{\"stick\": \"still\" or "
+          "\"free\", \"try\": [<button names>], \"avoid\": [<button names>], \"why\": \"<at most 12 words>\"}}]}}")
 EMBED, LM, DINO = {}, {}, {}
 
 
@@ -132,6 +138,22 @@ def attach(s2, c, names, timeout=300):
     return c
 
 
+def advise(s2, brief, c, buttons, effort="high", timeout=600):
+    conds = [q["text"] for q in c["conditions"]]
+    a = s2.ask(ADVISE.format(brief=brief, star=json.dumps(c["star"]), where=c["where"], conds=json.dumps(conds), buttons=", ".join(buttons)), key="advise", effort=effort).result(timeout)
+    got = a.get("advice") if isinstance(a, dict) else None
+    return clean(got, len(conds), buttons) | {"answer": a}
+
+
+def clean(got, n, buttons):
+    out = []
+    for g in got if isinstance(got, list) and len(got) == n else [{}] * n:
+        g = g if isinstance(g, dict) else {}
+        pick = lambda k: sorted({b for b in g.get(k) or [] if b in buttons}) if isinstance(g.get(k), list) else []
+        out.append({"still": g.get("stick") == "still", "try": pick("try"), "avoid": [b for b in pick("avoid") if b not in pick("try")]})
+    return {"advice": out}
+
+
 def author(s2, brief, taken, notes="", effort="high", timeout=600, objects=()):
     a = ask_author(s2, brief, taken, notes, effort=effort, objects=objects).result(timeout)
     c = repair(a, objects)
@@ -158,7 +180,7 @@ def embed(texts, name="unsloth/embeddinggemma-300m", dim=64, seed=0):
 class Judge(nn.Module):
     def __init__(self, texts, kinds, d=768, h=128):
         super().__init__()
-        self.texts, self.kinds, self.thr, self.report = list(texts), list(kinds), np.full(len(texts), np.inf), []
+        self.texts, self.kinds, self.thr, self.trig, self.report = list(texts), list(kinds), np.full(len(texts), np.inf), np.full(len(texts), np.inf), []
         self.net = nn.Sequential(nn.Conv2d(2 * d, h, 1), nn.GELU(), nn.Conv2d(h, h, 3, 2, 1), nn.GELU())
         self.out = nn.Sequential(nn.Dropout(0.2), nn.Linear(2 * h, len(texts)))
         self.register_buffer("mu", torch.zeros(2 * d))
@@ -170,7 +192,7 @@ class Judge(nn.Module):
         return self.out(torch.cat([y.mean((2, 3)), y.amax((2, 3))], 1))
 
     def state(self):
-        return {"texts": self.texts, "kinds": self.kinds, "d": self.mu.numel() // 2, "h": self.out[1].in_features // 2, "state": self.state_dict(), "thr": self.thr.tolist(), "report": self.report}
+        return {"texts": self.texts, "kinds": self.kinds, "d": self.mu.numel() // 2, "h": self.out[1].in_features // 2, "state": self.state_dict(), "thr": self.thr.tolist(), "trig": self.trig.tolist(), "report": self.report}
 
     def save(self, path):
         torch.save(self.state(), path)
@@ -180,7 +202,7 @@ class Judge(nn.Module):
         v = v if isinstance(v, dict) else torch.load(v, map_location="cpu", weights_only=False)
         j = cls(v["texts"], v["kinds"], v["d"], v["h"])
         j.load_state_dict(v["state"])
-        j.thr, j.report = np.array(v["thr"], float), v["report"]
+        j.thr, j.trig, j.report = np.array(v["thr"], float), np.array(v.get("trig", v["thr"]), float), v["report"]
         return j.to(device).eval()
 
 
@@ -191,7 +213,7 @@ def auc(s, y):
     return float((r[y].sum() - y.sum() * (y.sum() + 1) / 2) / (y.sum() * (~y).sum()))
 
 
-def fit_judge(cur, prev, labels, texts, kinds, groups=None, steps=None, batch=128, lr=1e-3, device="cuda", seed=0, held=0.2, prec=0.85, need=5):
+def fit_judge(cur, prev, labels, texts, kinds, groups=None, steps=None, batch=128, lr=1e-3, device="cuda", seed=0, held=0.2, prec=0.85, need=5, trig=0.6):
     torch.manual_seed(seed)
     dev, lab = torch.device(device), np.asarray(labels, np.int8)
     g = np.asarray(groups if groups is not None else np.arange(len(lab)).astype(str))
@@ -238,6 +260,10 @@ def fit_judge(cur, prev, labels, texts, kinds, groups=None, steps=None, batch=12
             o = np.argsort(-sk)
             tp = np.cumsum(yy[o])
             ok = np.flatnonzero(tp / np.arange(1, len(o) + 1) >= prec)
+            low = np.flatnonzero(tp / np.arange(1, len(o) + 1) >= trig)
+            if len(low):
+                j.trig[k] = float(sk[o][low.max()])
+                row |= {"trig": round(j.trig[k], 4), "trig_rec": round(float(tp[low.max()] / yy.sum()), 3)}
             if len(ok):
                 c = ok.max()
                 j.thr[k] = float(sk[o][c])
@@ -631,7 +657,7 @@ class Labeller:
 
 class Chain:
     def __init__(self, n, s2=None, brief="", run=None, chain=None, judge=None, stores=(), taken=(), share=(), device="cuda", rate=40, base=1 / 30, hold=3, lag=20, band=0.3, cool=50, top=32.0, seed=0, embedder=embed,
-                 objects=(), pw=2.0, ph=48.0, gamma=0.998, boxes=0.5, flip=mirror, compact=True, verify=False, pot=False, recent=100, probe=0, dwell=0.0, warm=False):
+                 objects=(), pw=2.0, ph=48.0, gamma=0.998, boxes=0.5, flip=mirror, compact=True, verify=False, pot=False, recent=100, probe=0, dwell=0.0, warm=False, advice=None, buttons=(), stay=0.0, linger=3):
         self.n, self.s2, self.brief, self.dev, self.run = n, s2, brief, torch.device(device), Path(run) if run else None
         self.base, self.need, self.lag, self.band, self.cool, self.top, self.embedder = base, hold, lag, band, cool, top, embedder
         self.verify, self.pending, self.pot, self.recent, self.seen, self.probe = verify, [None] * n, pot, recent, np.full((n, 64), -10 ** 9), probe
@@ -666,11 +692,16 @@ class Chain:
             if self.run is not None:
                 self.run.mkdir(parents=True, exist_ok=True)
                 (self.run / "chain_objects.json").write_text(json.dumps(chain, indent=1))
+        self.buttons, self.stay, self.linger, self.advice = tuple(buttons), stay, linger, {}
+        self.adv, self.adv_t, self.stays, self.last_stay, self.held = np.full(n, -1), np.zeros(n, int), [[] for _ in range(n)], np.zeros(n, int), 0
         self.asks[key] = self.add(chain, key)
+        if advice is not None:
+            self.advise(self.asks[key], advice)
         self.cid, self.stage, self.age, self.wait, self.hold = np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros((n, 16), int)
         self.taken, self.smax = [key] * n, np.full(n, -1)
         self.rev = None
         self.ring, self.frames, self.t, self.head, self.fitting = None, [None] * (lag + 1), 0, (None, {}, np.zeros(0)), False
+        self.trig = np.zeros(0)
         if judge:
             self.set(Judge.load(judge, self.dev))
 
@@ -688,6 +719,30 @@ class Chain:
                 fh.write(json.dumps({k: c[k] for k in ("star", "where", "conditions", "why")} | {"taken": sorted(key), "index": len(self.chains) - 1}) + "\n")
         return len(self.chains) - 1
 
+    def advise(self, ci, src="ask"):
+        c, a = self.chains[ci], None
+        if src != "ask" and Path(src).exists():
+            a = json.loads(Path(src).read_text())
+            a = a if len(a.get("advice", [])) == len(c["conditions"]) else None
+        if a is None and self.s2 is not None:
+            a = advise(self.s2, self.brief, c, self.buttons)
+        if a is None:
+            return
+        self.advice[ci] = clean(a["advice"], len(c["conditions"]), self.buttons)["advice"]
+        if self.run is not None:
+            with open(self.run / "advice.jsonl", "a") as fh:
+                fh.write(json.dumps({"chain": ci, "star": c["star"], "advice": self.advice[ci], "answer": a.get("answer")}) + "\n")
+
+    def advised(self):
+        n, nb = self.n, len(self.buttons)
+        still, tr, av = np.zeros(n, bool), np.zeros((n, nb), bool), np.zeros((n, nb), bool)
+        for i in np.flatnonzero(self.adv >= 0):
+            adv = self.advice.get(int(self.cid[i]), [])
+            if self.adv[i] < len(adv):
+                a = adv[self.adv[i]]
+                still[i], tr[i], av[i] = a["still"], [b in a["try"] for b in self.buttons], [b in a["avoid"] for b in self.buttons]
+        return still, tr, av
+
     def free(self, lives=20):
         return np.array([self.chains[k]["lives"] >= lives and self.chains[k]["reached"].sum() == 0 for k in self.cid])
 
@@ -699,6 +754,7 @@ class Chain:
 
     def set(self, judge):
         self.head = (judge, {t: k for k, t in enumerate(judge.texts)}, np.asarray(judge.thr, float))
+        self.trig = np.minimum(np.asarray(getattr(judge, "trig", judge.thr), float), self.head[2])
 
     def revise(self):
         if self.s2 is None or self.rev is not None:
@@ -718,7 +774,7 @@ class Chain:
                 self.asks[key] = k = self.add(c, key)
                 for i in range(self.n):
                     if self.taken[i] == key:
-                        self.cid[i], self.stage[i], self.hold[i] = k, 0, 0
+                        self.cid[i], self.stage[i], self.hold[i], self.adv[i] = k, 0, 0, -1
         for i in range(self.n):
             key = self.taken[i]
             if key == self.chains[self.cid[i]]["key"]:
@@ -730,7 +786,10 @@ class Chain:
             if (a is None or (isinstance(a, float) and time.time() - a > 120)) and self.s2 is not None:
                 self.asks[key] = ask_author(self.s2, self.brief, sorted(key), self.notes(), objects=self.known())
             elif isinstance(a, int):
-                self.cid[i], self.stage[i], self.hold[i] = a, 0, 0
+                self.cid[i], self.stage[i], self.hold[i], self.adv[i] = a, 0, 0, -1
+                if self.advice and a not in self.advice and self.s2 is not None:
+                    self.advice[a] = []
+                    threading.Thread(target=self.advise, args=(a,), daemon=True).start()
 
     def __call__(self, patches, frames, hud, d, alive):
         n, L = self.n, self.lag + 1
@@ -766,6 +825,13 @@ class Chain:
             if self.pending[i] is not None and not self.settle(i, c, self.pending[i], ev, confirmed):
                 self.pending[i] = None
             self.probes[i] = [x for x in self.probes[i] if self.settle(i, c, x, ev, confirmed)]
+            for x in [x for x in self.stays[i] if x[2].done()]:
+                self.stays[i].remove(x)
+                if not x[2].cancelled() and x[2].result() == 1:
+                    confirmed.append((i, self.t - x[1], self.stay, 300))
+                    self.held += 1
+            if d[i]:
+                self.adv[i] = -1
             conds = c["conditions"]
             K = len(conds)
             if alive[i]:
@@ -803,6 +869,17 @@ class Chain:
                         f = self.offer(i, patches, prev, frames, before, "verify", c, k)
                         self.wait[i] = self.probe
                         self.probes[i].append((int(self.cid[i]), k, self.t, f, self.life[i], self.cand[i]))
+                adv = self.advice.get(int(self.cid[i]), [])
+                if adv and prob is not None:
+                    on = [k for k in range(min(K, len(adv))) if (adv[k]["still"] or adv[k]["try"] or adv[k]["avoid"]) and conds[k]["kind"] == "frame" and col.get(conds[k]["text"], -1) >= 0
+                          and prob[i, col[conds[k]["text"]]] >= self.trig[col[conds[k]["text"]]] and (c["obj"][k] < 0 or self.t - self.seen[i, c["obj"][k]] <= self.recent)]
+                    self.adv_t[i] = 0 if on else self.adv_t[i] + 1
+                    self.adv[i] = max(on) if on else (self.adv[i] if self.adv_t[i] <= self.linger else -1)
+                if self.stay and self.lab.s2 is not None and not d[i] and self.phi[i] >= 0.5 and len(self.stays[i]) < 2 and self.t - self.last_stay[i] >= max(self.probe, 5):
+                    ks = [k for k in range(min(self.stage[i], K, len(adv))) if adv[k]["still"] and conds[k]["kind"] == "frame" and c["obj"][k] >= 0 and self.t - self.seen[i, c["obj"][k]] <= self.recent]
+                    if ks:
+                        self.stays[i].append((max(ks), self.t, self.offer(i, patches, prev, frames, before, "verify", c, max(ks))))
+                        self.last_stay[i] = self.t
                 if fired:
                     r[i] = sum(0.0 if k == K - 1 else min(2.0 * 2 ** k, self.top) for k in fired)
                     self.stage[i], ev[i] = max(fired) + 1, True
@@ -966,7 +1043,7 @@ class Chain:
                 rows.append({"chain": int(ci), "k": k, "text": t[:48], "paid": int(c["reached"][k]), "audits": len(h), "prec": round(float(np.mean(h)), 2) if h else None,
                              "susp": self.lab.suspended(t), "pos": self.lab.positives(t), "thr": round(float(thr[j]), 3) if j >= 0 and np.isfinite(thr[j]) else None})
         objs = {k[:40]: {"boxes": self.lab.nbox(k), "frames": len(o["rows"]), "fit": o["fit"], "f1": (o["report"] or {}).get("f1")} for k, o in list(self.lab.objs.items())}
-        return {"chains": len(self.chains), "stage_mean": round(float(self.stage.mean()), 2), "conds": rows, "objects": objs} | self.lab.stats() | (self.s2.stats() if self.s2 is not None else {})
+        return {"chains": len(self.chains), "stage_mean": round(float(self.stage.mean()), 2), "held": self.held, "advised": int((self.adv >= 0).sum()), "conds": rows, "objects": objs} | self.lab.stats() | (self.s2.stats() if self.s2 is not None else {})
 
     def notes(self):
         c = self.chains[int(np.bincount(self.cid).argmax())]

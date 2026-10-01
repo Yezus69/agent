@@ -329,41 +329,23 @@ def test_fly_base_acts_off_objective(tmp_path):
 
 
 @pytest.mark.parametrize("pipe", [False, True])
-def test_fly_explorer_overrides_and_masks_ppo(tmp_path, monkeypatch, pipe):
+def test_fly_advice_overrides_and_masks_ppo(tmp_path, monkeypatch, pipe):
     from couch.agent.play import fly
     from couch.agent.policy import Policy
     from couch.agent.ppo import PPO
 
     class Chain:
+        advice = {0: [{"still": True, "try": ["A"], "avoid": ["B"]}]}
+
         def __init__(self):
             self.phi = np.ones(1)
 
         def __call__(self, patches, frames, hud, d, live):
             return np.zeros(1), np.zeros(1, bool), np.zeros((1, 16)), np.ones(1, int)
 
-    class Explorer:
-        away = np.zeros(1, int)
-
-        def __init__(self):
-            self.rows = []
-
-        def propose(self, i, feature):
-            pass
-
-        def act(self, i):
-            return np.array([0, 1, 1, 1, 1, 1])
-
-        def observe(self, i, feature, pad, near, score):
-            self.rows.append(pad.copy())
-
-        def abort(self, i):
-            pass
-
-        def credit(self, i, back):
-            pass
-
-        def stats(self):
-            return {}
+        def advised(self):
+            nb = len(BUTTONS)
+            return np.ones(1, bool), np.array([[b == "A" for b in BUTTONS]]), np.array([[b == "B" for b in BUTTONS]])
 
     w = World(1, 8)
     w.course[:, 0] = True
@@ -371,7 +353,7 @@ def test_fly_explorer_overrides_and_masks_ppo(tmp_path, monkeypatch, pipe):
     net = Policy(BUTTONS, torch.zeros(768), torch.randn(768, 8) * .05, emb=16, hid=32)
     ppo = PPO(net, T=32)
     task = Task(1, w.read, tmp_path / "visits.jsonl")
-    explore, rows, add = Explorer(), [], ppo.add
+    rows, add = [], ppo.add
 
     def spy(*a, **kw):
         rows.append((a[2].clone(), np.asarray(a[8]), np.asarray(kw["imitate"])))
@@ -379,9 +361,8 @@ def test_fly_explorer_overrides_and_masks_ppo(tmp_path, monkeypatch, pipe):
 
     ppo.add = spy
     monkeypatch.setattr("couch.agent.play.roundtrip", lambda frames: frames)
-    fly(env, tmp_path, 1, net, film=0, device="cpu", eyes=Eyes(), ppo=ppo, task=task, chain=Chain(), explore=explore, pipe=pipe)
-    want = np.array([0, 1, 1, 1, 1, 1])
-    sent = np.stack(env.sent)[:, 0, :6]
-    assert np.stack(explore.rows).shape[1] == 6 and (np.stack(explore.rows) == want).all()
-    assert (sent[pipe:] == want).all()
-    assert rows and all((a.numpy()[0] == want).all() and not on[0] and imitate[0] for a, on, imitate in rows)
+    fly(env, tmp_path, 1, net, film=0, device="cpu", eyes=Eyes(), ppo=ppo, task=task, chain=Chain(), pipe=pipe, try_p=1.0)
+    a, b = 1 + BUTTONS.index("A"), 1 + BUTTONS.index("B")
+    sent = np.stack(env.sent)[pipe:, 0]
+    assert (sent[:, 0] == 12).all() and (sent[:, a] == 1).all() and (sent[:, b] == 0).all()
+    assert rows and all(x.numpy()[0, 0] == 12 and not on[0] and imitate[0] for x, on, imitate in rows)

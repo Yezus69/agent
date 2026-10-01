@@ -629,3 +629,40 @@ def test_probes_overlap_up_to_three_distinct_steps():
         c.lab.step()
     ks = [x[1] for x in c.probes[0]]
     assert len(ks) == len(set(ks)) == 2 and c.pending[0] is None
+
+
+def test_clean_advice_keeps_known_buttons():
+    from couch.agent.chain import clean
+
+    got = clean([{"stick": "still", "try": ["A", "Z", "X"], "avoid": ["C_LEFT", "A"]}, "bad"], 2, ("A", "B", "Z", "C_LEFT"))["advice"]
+    assert got == [{"still": True, "try": ["A", "Z"], "avoid": ["C_LEFT"]}, {"still": False, "try": [], "avoid": []}]
+    assert clean(None, 2, ("A",))["advice"] == [{"still": False, "try": [], "avoid": []}] * 2
+
+
+def test_advice_follows_head_and_stays_pay():
+    c, j, s2 = verifying(cool=1)
+    c.buttons, c.stay, c.probe = ("A", "B"), 1.5, 4
+    c.advice = {0: [{"still": True, "try": ["A"], "avoid": ["B"]}, {"still": False, "try": [], "avoid": []}, {"still": False, "try": [], "avoid": []}, {"still": False, "try": [], "avoid": []}]}
+    c.trig = np.array([0.5, 0.5])
+    tick(c)
+    assert c.advised()[0].tolist() == [False, False]
+    j.logit[0, 0] = 9.0
+    tick(c)
+    still, tr, av = c.advised()
+    assert still.tolist() == [True, False] and tr.tolist() == [[True, False], [False, False]] and av.tolist() == [[False, True], [False, False]]
+    j.logit[0, 0] = -9.0
+    for _ in range(c.linger):
+        tick(c)
+    assert c.advised()[0][0]
+    tick(c)
+    assert not c.advised()[0][0]
+    c.stage[0], c.phi[:] = 1, 1.0
+    c.lab.verifies.clear()
+    s2.jobs.clear()
+    tick(c)
+    c.lab.step()
+    assert len(c.stays[0]) == 1 and s2.jobs and s2.jobs[-1][0] == "verify"
+    s2.jobs[-1][3].set_result({"true": True})
+    c.lab.step()
+    out = tick(c)
+    assert any(x[0] == 0 and x[2] == 1.5 and x[3] == 300 for x in out[4]) and c.held == 1
