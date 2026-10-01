@@ -17,7 +17,9 @@ Design for imperfect perception: the detectors are coarse (16-pixel grid) and ca
 touching, being exactly above something) is not reliably visible. Prefer attempts that stay productive when perception is wrong, for example
 repeating a whole interaction cycle in place a few times before re-aligning, and avoid steering on noisy signals during the precise moment.
 Declare 2-8 tunable PARAMS with ranges; the harness tunes them on verified outcomes. No prose.
-Reply only JSON {{"source": "...", "why": "..."}}.
+If the program needs to see something that has no fitted detector, name it in "objects" (short unambiguous names); System 1 then learns a
+detector from your own boxes of its frames (typically 20-40 minutes) and it appears in see.objs under that name; until then it is absent.
+Reply only JSON {{"source": "...", "why": "...", "objects": [<names>]}}.
 """
 REVISE = """Improve the practice program using these verified attempts. Keep the same API.
 Current source and per-version statistics: {versions}
@@ -85,6 +87,9 @@ class Coach:
             try:
                 answer = future.result()
                 runner.add(answer["source"])
+                for name in answer.get("objects") or []:
+                    if isinstance(name, str) and name.strip() and self.chain is not None and hasattr(self.chain, "lab") and name.strip() not in self.chain.names:
+                        self.chain.lab.want(" ".join(name.split())[:80])
                 runner.writer.submit((runner.run / f"program_{len(runner.versions) - 1}.json").write_text, json.dumps(answer))
                 self.error = None
             except Exception as e:

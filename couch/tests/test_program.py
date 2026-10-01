@@ -158,3 +158,24 @@ def test_verified_win_teaches_attempt(tmp_path, monkeypatch):
     monkeypatch.setattr("couch.agent.play.roundtrip", lambda x: x)
     fly(env, tmp_path, 1, net, film=0, device="cpu", eyes=Eyes(), task=Task(1, w.read, tmp_path / "visits.jsonl", arm=1), ppo=ppo, chain=Chain(), program=r, distill=30.0)
     assert ppo.sil and bool(ppo.sil[-1]["imitate"].any())
+
+
+def test_coach_objects_request_detectors(tmp_path):
+    from concurrent.futures import Future
+    from couch.agent.coach import Coach
+    class S2:
+        def ask(self, text, frames, effort):
+            f = Future()
+            f.set_result({"source": SOURCE, "why": "t", "objects": ["the  big ball", "known", 3]})
+            return f
+        def close(self):
+            pass
+    wanted = []
+    chain = SimpleNamespace(chains=[], names=["known"], lab=SimpleNamespace(want=wanted.append))
+    coach = Coach(S2(), "brief", chain, BUTTONS)
+    r = Runner(1, BUTTONS, tmp_path, coach=coach)
+    coach.request(r)
+    coach.pending.result(10)
+    coach.poll(r)
+    assert wanted == ["the big ball"] and len(r.versions) == 1
+    r.close()
