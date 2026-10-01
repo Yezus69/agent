@@ -57,8 +57,9 @@ BOX = ("{game}\n\nThis is one 640x480 frame of this agent's own play. Answer JSO
 ADVISE = ("{brief}\n\nYou are System 2 of this agent. System 1 plays in real time and learns by trying the pad's controls; it recognises on its own when each "
           "condition below holds. Objective: {star} in {where}. Conditions on the way: {conds}. For each condition, say how System 1 should explore WHILE it holds, "
           "using only these controls: stick, {buttons}. \"stick\": \"still\" if the stick should rest at centre while the condition holds because moving would undo it, "
-          "otherwise \"free\". \"try\": the buttons worth pressing often while it holds to reach the next condition. \"avoid\": the buttons that would only undo it "
-          "or waste time there. No sequences, timings or directions. Reply only JSON: {{\"advice\": [one object per condition, in order: {{\"stick\": \"still\" or "
+          "otherwise \"free\". \"try\": EVERY button that, pressed while this condition holds, can help bring about the NEXT condition (it may take several "
+          "buttons, in any order or combination; think through what the next condition needs). \"avoid\": buttons that would only undo this condition or waste time "
+          "there. No sequences, timings or directions. Reply only JSON: {{\"advice\": [one object per condition, in order: {{\"stick\": \"still\" or "
           "\"free\", \"try\": [<button names>], \"avoid\": [<button names>], \"why\": \"<at most 12 words>\"}}]}}")
 EMBED, LM, DINO = {}, {}, {}
 
