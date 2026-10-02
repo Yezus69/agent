@@ -881,7 +881,7 @@ class Chain:
         self.cid, self.stage, self.age, self.wait, self.hold = np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros((n, most), int)
         self.asks[key] = self.add(chain, key)
         self.smax, self.naming, self.reads, self.lost = np.full(n, -1), [], [], 0
-        self.kept, self.checks, self.checked, self.recheck, self.votes, self.admitted, self.kfalse = {}, [], np.zeros(n, int), 6000, {}, set(), {}
+        self.kept, self.checks, self.checked, self.recheck, self.votes, self.admitted, self.kfalse, self.kdue = {}, [], np.zeros(n, int), 6000, {}, set(), {}, [[] for _ in range(n)]
         if self.run is not None and (self.run / "taken.json").exists():
             t = json.loads((self.run / "taken.json").read_text())
             self.kept, self.admitted = dict(t.get("kept", {})), set(t.get("admitted", []))
@@ -1111,13 +1111,17 @@ class Chain:
                 ring = [f for _, f in self.past[i]][-20::2]
                 if len(ring) >= 2:
                     self.reads.append((i, asker.ask(PROGRESS.format(game=self.lab.game, n=len(ring), step=2), [strip(ring, [f"-{2 * (len(ring) - k)} s" for k in range(len(ring))])], key="progress", effort="medium")))
-            for i in np.flatnonzero(alive & (self.t - self.checked >= self.recheck)):
+            for i in np.flatnonzero(alive & ((self.t - self.checked >= self.recheck) | np.array([bool(q) and self.t >= q[0] for q in self.kdue]))):
+                if any(x[0] == i for x in self.checks):
+                    continue
                 c = self.chains[self.cid[i]]
                 names = [t for t in self.taken[i] if t in self.kept]
                 goal = c if c.get("kept") and not within(scoped(c["star"], c["where"]), self.taken[i]) else None
                 ring = [f for _, f in self.past[i]][-20::2]
                 self.checked[i] = self.t
-                if (names or goal is not None) and len(ring) >= 2 and not any(x[0] == i for x in self.checks):
+                if self.kdue[i] and self.t >= self.kdue[i][0]:
+                    self.kdue[i].pop(0)
+                if (names or goal is not None) and len(ring) >= 2:
                     facts = "; ".join(f"{k + 1}. {f}" for k, f in enumerate([self.kept[t] for t in names] + ([goal["kept"]] if goal is not None else [])))
                     self.checks.append((i, names, goal, asker.ask(KEPT.format(game=self.lab.game, n=len(ring), step=2, facts=facts), [strip(ring, [f"-{2 * (len(ring) - k)} s" for k in range(len(ring))])], key="kept", effort="medium")))
         judge, col, thr, trig = self.head
@@ -1151,15 +1155,16 @@ class Chain:
                 c["lives"] += 1
                 r[i] -= self.pw * self.phi[i]
                 self.phi[i], self.fresh[i] = 0.0, True
+                self.kfalse.pop(i, None)
+                self.kdue[i] = []
+                if i in self.votes:
+                    self.votes[i] = {k: v for k, v in self.votes[i].items() if k in self.taken[i]}
             if reset[i]:
                 r[i] -= self.bank[i]
                 self.bank[i], self.paid[i], self.fired[i] = 0.0, set(), {}
                 self.stage[i], self.hold[i], self.life[i], self.anchor[i], self.born[i] = 0, 0, self.life[i] + 1, {}, self.t
                 self.last_fire[i] = -10 ** 9
                 self.past[i].clear()
-                self.kfalse.pop(i, None)
-                if i in self.votes:
-                    self.votes[i] = {k: v for k, v in self.votes[i].items() if k in self.taken[i]}
             if self.pending[i] is not None and not self.settle(i, c, self.pending[i], ev, confirmed):
                 self.pending[i] = None
             self.probes[i] = [x for x in self.probes[i] if self.settle(i, c, x, ev, confirmed)]
@@ -1255,6 +1260,8 @@ class Chain:
         c["reached"][k] += 1
         if k + 1 > c["best"]:
             c["best"], c["best_tick"] = k + 1, c["ticks"]
+        if c.get("kept") and k == len(c["conditions"]) - 2:
+            self.kdue[i] = [self.t, self.t + 100, self.t + 600]
         p = None if patch is None else patch.half().cpu().numpy().copy() if torch.is_tensor(patch) else np.asarray(patch)
         self.fired[i][k] = (None if frame is None else np.array(frame), p, self.t)
         self.last_fire[i, k] = self.t

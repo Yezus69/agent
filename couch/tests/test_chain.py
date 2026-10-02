@@ -1463,3 +1463,37 @@ def test_duplicate_name_from_another_area_does_not_credit_the_objective():
     tick(c, stars=(3, 0))
     tick(c, stars=(3, 0))
     assert c.taken[0] == ["secret star (slide)", "S (slide)"]
+
+
+def test_kept_reads_follow_the_pre_terminal_step_within_the_visit(tmp_path):
+    key_chain = {"star": "the switch", "where": "tower", "why": "", "kept": "the red switch sits flat in its base", "conditions": [
+        {"text": "a", "kind": "frame", "counter": None, "gain": None, "object": None},
+        {"text": "b", "kind": "clip", "counter": None, "gain": None, "object": None}]}
+    c = Chain(2, chain=key_chain, run=tmp_path, device="cpu", base=0.0, lag=1, embedder=eye, verify=True)
+    c.set(Fake(2))
+    c.strong = Namer({"holds": [False]}, {"holds": [True]}, {"holds": [True]})
+    c.recheck = 10 ** 9
+    for _ in range(45):
+        tick(c)
+    assert c.strong.texts == []
+    c.fire(0, c.chains[0], 0, np.zeros((240, 320, 3), np.uint8), torch.zeros(300, 8))
+    c.paid[0].add(0)
+    assert c.kdue[0] == [c.t, c.t + 100, c.t + 600]
+    tick(c)
+    assert len(c.strong.texts) == 1 and c.kdue[0] == [c.t + 99, c.t + 599]
+    tick(c)
+    assert c.kfalse[0] == (0, 0) and len(c.strong.texts) == 1
+    for _ in range(100):
+        tick(c)
+    assert len(c.strong.texts) == 2 and c.votes[0] == {"the switch": 1} and c.taken[0] == []
+    for _ in range(500):
+        tick(c)
+    assert len(c.strong.texts) == 3 and c.taken[0] == ["the switch (tower)"] and "the switch (tower)" in c.admitted and c.kdue[0] == []
+    c.strong = Namer({"holds": [False]}, {"holds": [True]}, {"holds": [True]})
+    c.fire(1, c.chains[0], 0, np.zeros((240, 320, 3), np.uint8), torch.zeros(300, 8))
+    c.paid[1].add(0)
+    tick(c)
+    tick(c)
+    assert c.kfalse[1] == (0, 0) and c.kdue[1]
+    tick(c, d=(0, 1))
+    assert 1 not in c.kfalse and c.kdue[1] == [] and c.votes.get(1, {}) == {} and c.stage[1] == 0
