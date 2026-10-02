@@ -514,3 +514,36 @@ def test_referee_confirms_rises_reads_at_starts_and_visit_ends(tmp_path):
     assert q2.conf[0] == -1 and q2.pend[0][0] == 11 and not q2.hud["star"][0] and q2.ask_due[0]
     q2(None, w.frames(), None, np.ones(1, bool))
     assert q2.conf[0] == -1 and q2.ask_due[0] and 0 not in q2.referee.jobs and 0 not in q2.pend
+
+
+def test_referee_retries_a_change_rejected_or_unread(tmp_path):
+    from concurrent.futures import Future
+
+    from couch.agent.hud import Referee
+
+    class S2:
+        def __init__(self):
+            self.asked, self.pending = [], None
+
+        def ask(self, text, images, key=None, effort=None):
+            self.asked.append(text)
+            self.pending = Future()
+            return self.pending
+
+    T = 60
+    w = World(1, T)
+    w.course[:, 0] = True
+    w.stars[:, 0] = 9
+    w.stars[20:, 0] = 10
+    s2 = S2()
+    q = Task(1, w.read, tmp_path / "v.jsonl", arm=10, gamma=1.0, referee=Referee(s2, cool=100))
+    for t in range(T):
+        w.t = t
+        if t == 2:
+            s2.pending.set_result([{"frame": 1, "stars": None, "lives": 4, "coins": 0, "hud": ["lives", "coins"]}])
+        q(None, w.frames(), None, w.done[t])
+    assert len(s2.asked) == 1 and q.ask_due[0] and q.conf[0] == -1
+    q.referee.cool = 1
+    w.t = 59
+    q(None, w.frames(), None, np.zeros(1, bool))
+    assert len(s2.asked) == 2

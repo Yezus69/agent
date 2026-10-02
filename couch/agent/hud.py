@@ -304,6 +304,8 @@ class Referee:
                 continue
             if self.relabel is not None:
                 self.relabel.rows[src], self.relabel.jpgs[src], self.relabel.fresh = {q: o.get(q) for q in KEYS}, b, self.relabel.fresh + 1
+            if not (isinstance(o.get(self.keys[0]), (int, float)) and o[self.keys[0]] >= 0):
+                out.append((i, None, None, None, int(clock[i] - t0), b))
             for k in self.keys:
                 v = o.get(k)
                 if isinstance(v, (int, float)) and v >= 0:

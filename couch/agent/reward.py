@@ -56,7 +56,10 @@ class Task:
             try:
                 self.relabel.offer(frames, v)
             except Exception as e:
-                print(json.dumps({"relabel_error": f"{type(e).__name__} {str(e)[:200]}"}), flush=True)
+                try:
+                    print(json.dumps({"relabel_error": f"{type(e).__name__} {str(e)[:200]}"}), flush=True)
+                except OSError:
+                    pass
             if self.relabel.reader is not None:
                 self.reader, self.relabel.reader = self.relabel.reader, None
         self.readout = {k: np.asarray(v[k]).copy() for k in ("coins", "stars", "lives", "health")}
@@ -93,8 +96,7 @@ class Task:
                 new[k] = np.array([self.referee.value(i, k, int(v)) for i, v in enumerate(new[k])])
             changed = ~d & np.any([(raw_new[k] != self.rval[k]) & (raw_new[k] >= 0) & (self.rval[k] >= 0) for k in self.referee.keys], 0)
             for i in np.flatnonzero(changed | (self.ask_due & self.shown & ~self.black & ~d)):
-                if self.referee.offer(int(i), frames[i], {k: int(new[k][i]) for k in self.referee.keys}, {k: int(raw_new[k][i]) for k in self.referee.keys}, int(self.clock[i])):
-                    self.ask_due[i] = False
+                self.ask_due[i] = not self.referee.offer(int(i), frames[i], {k: int(new[k][i]) for k in self.referee.keys}, {k: int(raw_new[k][i]) for k in self.referee.keys}, int(self.clock[i]))
             for k in self.referee.keys:
                 self.rval[k] = raw_new[k]
         c = np.asarray(v["course"], bool) & (raw["coins"] >= 0) & ~self.black & ~d

@@ -296,9 +296,13 @@ def test_versions_retire_out_of_the_live_pool(tmp_path):
     assert [bool(v.get("retired")) for v in r.versions[:5]] == [False, True, True, True, False] and r.versions[1]["sandbox"] is None and r.versions[0]["sandbox"] is not None
     r.active[0] = None
     r.retire(r.live())
-    assert r.versions[0]["retired"] and r.stats()["retired"] == 4 and len(r.stats()["versions"]) == 16 and len(r.top()) == 20
+    assert r.versions[0]["retired"] and r.stats()["retired"] == 4 and len(r.stats()["versions"]) == 16 and len(r.top()) == 20 and r.pool == list(range(4, 20))
+    from couch.agent.coach import compact
+
+    assert [row["version"] for row in compact(r)] == list(range(4, 20))
     r.persist()
     r.writer.shutdown(wait=True)
     back = Runner(1, BUTTONS, tmp_path / "program", rho=1)
-    assert len(back.versions) == 20 and back.versions[1]["retired"] and "source" not in back.versions[1] and back.live() == list(range(4, 20))
+    assert len(back.versions) == 20 and back.versions[1]["retired"] and "source" not in back.versions[1] and back.live() == list(range(4, 20)) and back.pool == list(range(4, 20))
+    assert (tmp_path / "program" / "programs_retired.jsonl").exists() and not (tmp_path / "program" / "program.jsonl").exists()
     r.refit(r.versions[1])

@@ -129,7 +129,7 @@ def trace(see, pad):
 class Runner:
     def __init__(self, n, buttons, run, rho=0.5, seed=0, see=None, coach=None, revise=20):
         self.n, self.buttons, self.run, self.rho, self.see = n, tuple(buttons), Path(run), rho, see
-        self.rng, self.versions, self.active = np.random.default_rng(seed), [], [None] * n
+        self.rng, self.versions, self.active, self.pool = np.random.default_rng(seed), [], [None] * n, []
         self.closed, self.shadow, self.life = [deque() for _ in range(n)], [{} for _ in range(n)], np.zeros(n, int)
         self.coach, self.revise, self.revised = coach, revise, time.time()
         self.tick, self.serial, self.failed, self.missed = 0, 0, 0, 0
@@ -150,6 +150,7 @@ class Runner:
         lo, hi = np.array(list(box.space.values()), float).T
         v = state or {"source": source, "mean": ((lo + hi) / 2).tolist(), "std": ((hi - lo) / 2).tolist(), "attempts": 0, "wins": 0, "score": 0.0, "batch": [], "hist": {}}
         self.versions.append(v | {"sandbox": box})
+        self.pool.append(len(self.versions) - 1)
         if state is None:
             self.persist()
 
@@ -160,10 +161,12 @@ class Runner:
 
     def retire(self, live_v):
         busy = {a["version"] for a in self.active if a is not None}
-        for j, v in enumerate(self.versions):
-            if j not in live_v and j not in busy and not v.get("retired"):
+        for j in list(self.pool):
+            v = self.versions[j]
+            if j not in live_v and j not in busy:
                 v["retired"], v["sandbox"] = True, None
-                self.writer.submit(self.write, json.dumps({"retired": j, "attempts": v["attempts"], "wins": v["wins"], "score": v["score"], "hist": v["hist"], "mean": v["mean"]}))
+                self.pool.remove(j)
+                self.writer.submit(self.write, json.dumps({"retired": j, "attempts": v["attempts"], "wins": v["wins"], "score": v["score"], "hist": v["hist"], "mean": v["mean"]}), "programs_retired.jsonl")
 
     def state(self, text):
         path = self.run / "programs.tmp"
@@ -177,8 +180,8 @@ class Runner:
         row = {k: v for k, v in a.items() if k not in ("mem", "frames")}
         self.writer.submit(self.write, json.dumps(row))
 
-    def write(self, line, most=20000):
-        path = self.run / "program.jsonl"
+    def write(self, line, name="program.jsonl", most=20000):
+        path = self.run / name
         try:
             with open(path, "a") as f:
                 f.write(line + "\n")
@@ -261,14 +264,18 @@ class Runner:
         return a
 
     def top(self):
-        tier = max((float(k) for v in self.versions if not v.get("retired") for k, c in v["hist"].items() if c > 0), default=0.0)
-        return [sum(c for k, c in v["hist"].items() if float(k) >= tier / 2) if tier > 0 and not v.get("retired") else 0 for v in self.versions]
+        tier = max((float(k) for j in self.pool for k, c in self.versions[j]["hist"].items() if c > 0), default=0.0)
+        out = [0] * len(self.versions)
+        for j in self.pool:
+            out[j] = sum(c for k, c in self.versions[j]["hist"].items() if float(k) >= tier / 2) if tier > 0 else 0
+        return out
 
     def live(self, most=16):
-        rate = [(w + 1) / (v["attempts"] + 2) for w, v in zip(self.top(), self.versions)]
-        best = max([r for r, v in zip(rate, self.versions) if v["attempts"] >= 30 and not v.get("retired")] or [0.0])
-        proven = [j for j, v in enumerate(self.versions) if not v.get("retired") and v["attempts"] >= 300 and rate[j] >= 0.25 * best]
-        fresh = [j for j, v in enumerate(self.versions) if not v.get("retired") and v["attempts"] < 300]
+        top = self.top()
+        rate = {j: (top[j] + 1) / (self.versions[j]["attempts"] + 2) for j in self.pool}
+        best = max([rate[j] for j in self.pool if self.versions[j]["attempts"] >= 30] or [0.0])
+        proven = [j for j in self.pool if self.versions[j]["attempts"] >= 300 and rate[j] >= 0.25 * best]
+        fresh = [j for j in self.pool if self.versions[j]["attempts"] < 300]
         return sorted(proven[-most:] + fresh[-max(most - len(proven[-most:]), 4):])
 
     def pad(self, value):
@@ -349,7 +356,7 @@ class Runner:
 
     def stats(self):
         return {"failures": self.failed, "credit_missed": self.missed, "active": sum(a is not None for a in self.active), "coach_error": getattr(self.coach, "error", None), "retired": sum(bool(v.get("retired")) for v in self.versions),
-                "versions": [{"attempts": v["attempts"], "top": w, "hist": v["hist"], "mean": v["mean"], "std": v["std"], "call_ms": v["sandbox"].ms} for w, v in zip(self.top(), self.versions) if not v.get("retired")]}
+                "versions": [{"attempts": self.versions[j]["attempts"], "top": top[j], "hist": self.versions[j]["hist"], "mean": self.versions[j]["mean"], "std": self.versions[j]["std"], "call_ms": self.versions[j]["sandbox"].ms} for top in [self.top()] for j in self.pool]}
 
     def close(self):
         for i in range(self.n):

@@ -62,11 +62,13 @@ def effects(attempts, near=40.0):
 
 def compact(runner, show=8):
     live, top = set(runner.live()), runner.top()
-    rate = [(w + 1) / (v["attempts"] + 2) for w, v in zip(top, runner.versions)]
-    order = sorted(range(len(runner.versions)), key=lambda j: -rate[j])
-    shown = set(order[:3]) | {len(runner.versions) - 1} | set([j for j in order if j in live][:show - 4])
+    pool = [j for j, v in enumerate(runner.versions) if v.get("sandbox") is not None]
+    rate = {j: (top[j] + 1) / (runner.versions[j]["attempts"] + 2) for j in pool}
+    order = sorted(pool, key=lambda j: -rate[j])
+    shown = set(order[:3]) | set(pool[-1:]) | set([j for j in order if j in live][:show - 4])
     out = []
-    for j, v in enumerate(runner.versions):
+    for j in pool:
+        v = runner.versions[j]
         row = {"version": j, "live": j in live, "attempts": v["attempts"], "wins": v["wins"], "top_tier": top[j], "mean_score": v["score"] / max(1, v["attempts"]), "hist": v["hist"],
                "space": v["sandbox"].space, "params": {k: [round(m, 4), round(sd, 4)] for k, m, sd in zip(v["sandbox"].space, v["mean"], v["std"])}}
         if j in shown:

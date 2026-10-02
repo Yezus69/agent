@@ -76,6 +76,13 @@ PROGRESS = ("{game}\n\nThe image shows {n} frames of this agent's own play, left
 EMBED, LM, DINO = {}, {}, {}
 
 
+def say(**row):
+    try:
+        print(json.dumps(row), flush=True)
+    except OSError:
+        pass
+
+
 def norm(s):
     return " ".join(re.sub(r"[^a-z0-9() ]+", " ", re.sub(r"['\u2019]", "", str(s).lower())).split())
 
@@ -509,7 +516,7 @@ class Labeller:
             try:
                 self.step()
             except Exception as e:
-                print(json.dumps({"labeller_error": f"{type(e).__name__} {str(e)[:200]}"}), flush=True)
+                say(labeller_error=f"{type(e).__name__} {str(e)[:200]}")
             time.sleep(0.2)
 
     def step(self):
@@ -881,7 +888,7 @@ class Chain:
         self.cid, self.stage, self.age, self.wait, self.hold = np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros((n, most), int)
         self.asks[key] = self.add(chain, key)
         self.smax, self.naming, self.reads, self.lost = np.full(n, -1), [], [], 0
-        self.kept, self.checks, self.checked, self.recheck, self.votes, self.admitted, self.kfalse, self.kdue = {}, [], np.zeros(n, int), 6000, {}, set(), {}, [[] for _ in range(n)]
+        self.kept, self.checks, self.checked, self.recheck, self.votes, self.admitted, self.kfalse, self.kdue, self.visit = {}, [], np.zeros(n, int), 6000, {}, set(), {}, [[] for _ in range(n)], np.zeros(n, int)
         if self.run is not None and (self.run / "taken.json").exists():
             t = json.loads((self.run / "taken.json").read_text())
             self.kept, self.admitted = dict(t.get("kept", {})), set(t.get("admitted", []))
@@ -915,7 +922,7 @@ class Chain:
                 with open(self.run / "chains.jsonl", "a") as fh:
                     fh.write(json.dumps({q: c[q] for q in ("star", "where", "conditions", "why")} | {"taken": sorted(key), "index": k}) + "\n")
             except OSError as e:
-                print(json.dumps({"chains_error": str(e)[:200]}), flush=True)
+                say(chains_error=str(e)[:200])
         self.alive_chains(set(self.cid.tolist()) | {k})
         return k
 
@@ -985,20 +992,22 @@ class Chain:
                 a = None
             name = " ".join(str(a.get("star") or "").split())[:80] if isinstance(a, dict) and a.get("sure") is True else ""
             how = c["conditions"][-1].get("counter") or "stars"
-            where = a.get("where") if isinstance(a.get("where"), str) else ""
+            where = a.get("where") if isinstance(a, dict) and isinstance(a.get("where"), str) else ""
             if name and within(scoped(name, where), self.taken[i]) and not within(scoped(c["star"], c["where"]), self.taken[i]) and (not norm(where) or norm(where) == norm(c["where"])):
                 self.record(i, c["star"], how, c["where"], c.get("kept"))
             elif not (name and self.record(i, name, how, a.get("where") or "")):
                 c["rises"] += 1
         for x in [x for x in self.checks if x[3].done()]:
             self.checks.remove(x)
-            i, names, goal, f = x
+            i, names, goal, f, stamp = x
+            if stamp != (int(self.cid[i]), int(self.visit[i])):
+                goal = None
             try:
                 a = f.result()
             except Exception:
                 a = None
             holds = a.get("holds") if isinstance(a, dict) else None
-            if not isinstance(holds, list) or len(holds) != len(names) + (goal is not None):
+            if not isinstance(holds, list) or len(holds) != len(names) + (stamp[0] == int(self.cid[i]) and bool(x[2]) and x[2].get("kept") is not None):
                 continue
             votes = self.votes.setdefault(i, {})
             for nm, h in zip(names + ([goal["star"]] if goal is not None else []), holds):
@@ -1007,10 +1016,10 @@ class Chain:
                     continue
                 cur, step = votes.get(nm, 0), 1 if v == 1 else -1
                 votes[nm] = cur + step if cur * step >= 0 else step
-                if nm in names and v == 1:
+                if nm in names and votes[nm] >= 2:
                     self.admitted.add(nm)
                 if goal is not None and nm == goal["star"] and v == 0:
-                    self.kfalse[i] = (int(self.cid[i]), int(self.life[i]))
+                    self.kfalse[i] = stamp
             gone = [nm for nm in names if votes.get(nm, 0) <= -2]
             for nm in gone:
                 votes.pop(nm, None)
@@ -1019,7 +1028,7 @@ class Chain:
             real = [nm for nm in gone if nm in self.admitted]
             if real and self.forget(i, real):
                 self.keep()
-            armed = self.kfalse.get(i) == (int(self.cid[i]), int(self.life[i])) and (len(goal["conditions"]) < 2 or len(goal["conditions"]) - 2 in self.paid[i]) if goal is not None else False
+            armed = self.kfalse.get(i) == (int(self.cid[i]), int(self.visit[i])) and (len(goal["conditions"]) < 2 or len(goal["conditions"]) - 2 in self.paid[i]) if goal is not None else False
             if goal is not None and votes.get(goal["star"], 0) >= 2 and armed:
                 votes.pop(goal["star"], None)
                 self.kfalse.pop(i, None)
@@ -1123,7 +1132,7 @@ class Chain:
                     self.kdue[i].pop(0)
                 if (names or goal is not None) and len(ring) >= 2:
                     facts = "; ".join(f"{k + 1}. {f}" for k, f in enumerate([self.kept[t] for t in names] + ([goal["kept"]] if goal is not None else [])))
-                    self.checks.append((i, names, goal, asker.ask(KEPT.format(game=self.lab.game, n=len(ring), step=2, facts=facts), [strip(ring, [f"-{2 * (len(ring) - k)} s" for k in range(len(ring))])], key="kept", effort="medium")))
+                    self.checks.append((i, names, goal, asker.ask(KEPT.format(game=self.lab.game, n=len(ring), step=2, facts=facts), [strip(ring, [f"-{2 * (len(ring) - k)} s" for k in range(len(ring))])], key="kept", effort="medium"), (int(self.cid[i]), int(self.visit[i]))))
         judge, col, thr, trig = self.head
         with torch.no_grad():
             prob = torch.sigmoid(judge(patches, prev).float()).cpu().numpy() if judge is not None else None
@@ -1156,7 +1165,7 @@ class Chain:
                 r[i] -= self.pw * self.phi[i]
                 self.phi[i], self.fresh[i] = 0.0, True
                 self.kfalse.pop(i, None)
-                self.kdue[i] = []
+                self.kdue[i], self.visit[i] = [], self.visit[i] + 1
                 if i in self.votes:
                     self.votes[i] = {k: v for k, v in self.votes[i].items() if k in self.taken[i]}
             if reset[i]:
@@ -1273,7 +1282,7 @@ class Chain:
             (self.run / "taken.json").write_text(json.dumps({"envs": [list(t) for t in self.taken], "by": {k: v for k, v in self.by.items() if any(k in t for t in self.taken)}, "kept": {k: v for k, v in self.kept.items() if any(k in t for t in self.taken)},
                                                              "admitted": sorted(k for k in self.admitted if any(k in t for t in self.taken)), "stars": [int(x) for x in self.smax]}))
         except OSError as e:
-            print(json.dumps({"keep_error": str(e)[:200]}), flush=True)
+            say(keep_error=str(e)[:200])
 
     def pay(self, c, k):
         if k == len(c["conditions"]) - 1:
@@ -1436,7 +1445,7 @@ class Chain:
             try:
                 self.detectors()
             except Exception as e:
-                print(json.dumps({"detector_error": f"{type(e).__name__} {str(e)[:200]}"}), flush=True)
+                say(detector_error=f"{type(e).__name__} {str(e)[:200]}")
             texts, kinds = [], []
             for ci in np.unique(self.cid):
                 for q in self.chains[ci]["conditions"]:
@@ -1484,7 +1493,7 @@ class Chain:
             del Xt
             f, t = max((2 * ((p >= t) & y[te]).sum() / max((p >= t).sum() + y[te].sum(), 1), t) for t in np.linspace(0.05, 0.95, 19))
             rep |= {"f1": round(float(f), 3), "thr": round(float(t), 2)}
-            print(json.dumps({"detector": name} | rep), flush=True)
+            say(detector=name, **rep)
             if f < f1:
                 continue
             sp.thr = float(t)

@@ -1289,6 +1289,11 @@ def test_kept_fact_recheck_forgets_a_lost_achievement(tmp_path):
     for _ in range(41):
         tick(c)
     assert len(c.strong.texts) == 2 and c.taken[0] == ["the switch (tower)", "S"] and "the switch (tower)" not in c.kept and c.lost == 0
+    c.kept["the switch (tower)"] = "the red switch sits flat in its base"
+    c.strong = Namer({"holds": [True]}, {"holds": [False]}, {"holds": [False]})
+    for _ in range(123):
+        tick(c)
+    assert "the switch (tower)" not in c.admitted and "the switch (tower)" not in c.kept and c.taken[0] == ["the switch (tower)", "S"]
     c.kept["the switch (tower)"], c.admitted = "the red switch sits flat in its base", {"the switch (tower)"}
     for _ in range(82):
         tick(c)
@@ -1497,3 +1502,34 @@ def test_kept_reads_follow_the_pre_terminal_step_within_the_visit(tmp_path):
     assert c.kfalse[1] == (0, 0) and c.kdue[1]
     tick(c, d=(0, 1))
     assert 1 not in c.kfalse and c.kdue[1] == [] and c.votes.get(1, {}) == {} and c.stage[1] == 0
+
+
+def test_stale_kept_reply_after_a_visit_end_does_not_arm():
+    key_chain = {"star": "the switch", "where": "tower", "why": "", "kept": "the red switch sits flat in its base", "conditions": [
+        {"text": "a", "kind": "frame", "counter": None, "gain": None, "object": None},
+        {"text": "b", "kind": "clip", "counter": None, "gain": None, "object": None}]}
+    c = Chain(1, chain=key_chain, device="cpu", base=0.0, lag=1, embedder=eye, verify=True)
+    c.set(Fake(1))
+    c.recheck = 10 ** 9
+    s2 = VerifyS2()
+    c.strong = s2
+    for _ in range(45):
+        c(torch.zeros(1, 300, 8), np.zeros((1, 240, 320, 3), np.uint8), {}, np.zeros(1, bool), np.ones(1, bool))
+    c.fire(0, c.chains[0], 0, np.zeros((240, 320, 3), np.uint8), torch.zeros(300, 8))
+    c.paid[0].add(0)
+    c(torch.zeros(1, 300, 8), np.zeros((1, 240, 320, 3), np.uint8), {}, np.zeros(1, bool), np.ones(1, bool))
+    assert len(s2.jobs) == 1 and s2.jobs[0][0] == "kept" and c.checks[0][4] == (0, 0)
+    c(torch.zeros(1, 300, 8), np.zeros((1, 240, 320, 3), np.uint8), {}, np.ones(1, bool), np.ones(1, bool))
+    assert c.visit[0] == 1
+    s2.jobs[0][3].set_result({"holds": [False]})
+    c(torch.zeros(1, 300, 8), np.zeros((1, 240, 320, 3), np.uint8), {}, np.zeros(1, bool), np.ones(1, bool))
+    assert 0 not in c.kfalse and c.votes.get(0, {}) == {}
+
+
+def test_failed_name_answer_counts_as_an_unnamed_rise():
+    c, j = rig()
+    c.strong = Namer(None)
+    tick(c, stars=(0, 0))
+    tick(c, stars=(1, 0))
+    tick(c, stars=(1, 0))
+    assert c.taken[0] == [] and c.chains[0]["rises"] == 1
