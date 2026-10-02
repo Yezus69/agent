@@ -42,6 +42,8 @@ SHEET = ("{game}\n\n{context}You label frames of this agent's own play. The imag
          "Reply only JSON: a list of {n} objects {{\"sample\": <1-{n}>, \"answers\": [<{m} values, each true, false or null, in statement order>]}}.")
 IDENT = " The object in this statement is {obj}: first find {obj} itself in NOW; if only a similar object is there, the statement is false."
 PAIR = " Each row shows the frame 2 s EARLIER on the left and the frame NOW on the right; a statement is about NOW unless it describes a change."
+STRIP = ("The image shows four frames of the game screen, left to right: EARLIER (the first clear view of the object in this life), then about 6 s ago, "
+         "about 3 s ago, and NOW. A statement about a change is about EARLIER to NOW; the middle frames show how it happened.")
 LOOK = ("{game}\n\n{context}You label frames of this agent's own play. {what} Is this statement true {about}? \"{text}\" " + RULE + "{ident} Look at the whole image carefully; true only if it clearly holds. Reply only JSON: "
         "{{\"why\": \"<at most 15 words: what the image shows about the statement>\", \"true\": true only if that description states the statement exactly, "
         "false otherwise, or null (the image does not let you tell)}}")
@@ -299,6 +301,16 @@ def board(rows, pair):
     return np.asarray(img)
 
 
+def strip(frames, labels):
+    h, w = frames[0].shape[:2]
+    img = Image.new("RGB", (len(frames) * w, h + 14))
+    d = ImageDraw.Draw(img)
+    for k, (f, label) in enumerate(zip(frames, labels)):
+        img.paste(Image.fromarray(f), (k * w, 14))
+        d.text((k * w + 4, 1), label, fill=(255, 255, 0))
+    return np.asarray(img)
+
+
 def jpg(rgb):
     if rgb is None:
         return b""
@@ -414,10 +426,10 @@ class Labeller:
         with self.lock:
             self.audits.append({"now": frame, "before": before, "cur": cur, "prev": prev, "why": "paid", "conds": (tuple(cond),), "src": f"env{i}:{tick}", "t": time.time(), "lab": {}, "wait": 0, "obj": obj})
 
-    def verify(self, i, tick, cond, frame, cur, prev, before=None, obj=None, hold=False):
+    def verify(self, i, tick, cond, frame, cur, prev, before=None, obj=None, hold=False, seq=None):
         f = Future()
         with self.lock:
-            self.verifies.append({"now": frame, "before": before, "cur": cur, "prev": prev, "why": "verify", "conds": (tuple(cond),), "src": f"env{i}:{tick}", "t": time.time(), "lab": {}, "wait": 0, "fut": f, "obj": obj, "hold": hold})
+            self.verifies.append({"now": frame, "before": before, "cur": cur, "prev": prev, "why": "verify", "conds": (tuple(cond),), "src": f"env{i}:{tick}", "t": time.time(), "lab": {}, "wait": 0, "fut": f, "obj": obj, "hold": hold, "seq": seq})
         return f
 
     def decide(self, s, ok):
@@ -501,9 +513,10 @@ class Labeller:
 
     def look(self, s, text, kind, tag):
         pair = kind == "clip"
-        what = "The image shows an EARLIER frame (left) and the frame NOW (right) of the game screen." if pair else "The image shows one frame of the game screen."
+        seq = pair and s.get("seq") is not None
+        what = STRIP if seq else "The image shows an EARLIER frame (left) and the frame NOW (right) of the game screen." if pair else "The image shows one frame of the game screen."
         self.calls[tag] += 1
-        img = board([(s["now"], s["before"])], True) if pair else s["now"]
+        img = s["seq"] if seq else board([(s["now"], s["before"])], True) if pair else s["now"]
         return self.s2.ask(LOOK.format(game=self.game, context=self.context, what=what, about="of the change from EARLIER to NOW" if pair else "of this frame", text=text,
                                         ident=IDENT.format(obj=s["obj"]) if s.get("obj") else ""), [img], key=tag), tag, (s, text)
 
@@ -716,7 +729,8 @@ class Chain:
                 self.run.mkdir(parents=True, exist_ok=True)
                 (self.run / "chain_objects.json").write_text(json.dumps(chain, indent=1))
         self.ahead = ahead
-        self.strong, self.strong_min, self.sp, self.strong_n, self.strong_no = strong, strong_min, {}, 0, 0
+        self.strong, self.strong_min, self.sp, self.strong_n, self.strong_no, self.strong_null = strong, strong_min, {}, 0, 0, 0
+        self.past = [deque(maxlen=10) for _ in range(n)]
         self.asks[key] = self.add(chain, key)
         self.cid, self.stage, self.age, self.wait, self.hold = np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros((n, 16), int)
         self.taken, self.smax, self.naming = envs or [key] * n, np.full(n, -1), []
@@ -813,6 +827,9 @@ class Chain:
         ok = torch.as_tensor(self.age > self.lag, device=patches.device)
         prev, before = torch.where(ok[:, None, None], self.ring[(self.t + 1) % L], patches.half()), self.frames[(self.t + 1) % L]
         self.t += 1
+        if self.verify and self.t % 10 == 0:
+            for i in range(n):
+                self.past[i].append((self.t, np.array(frames[i])))
         judge, col, thr = self.head
         with torch.no_grad():
             prob = torch.sigmoid(judge(patches, prev).float()).cpu().numpy() if judge is not None else None
@@ -844,6 +861,7 @@ class Chain:
                 r[i] -= self.bank[i]
                 self.bank[i], self.paid[i] = 0.0, set()
                 self.stage[i], self.hold[i], self.life[i], self.anchor[i] = 0, 0, self.life[i] + 1, {}
+                self.past[i].clear()
             if self.pending[i] is not None and not self.settle(i, c, self.pending[i], ev, confirmed):
                 self.pending[i] = None
             self.probes[i] = [x for x in self.probes[i] if self.settle(i, c, x, ev, confirmed)]
@@ -946,15 +964,16 @@ class Chain:
             g = self.sp.get(id(f))
             if g is None:
                 q = c["conditions"][k]
+                seq = q["kind"] == "clip" and len(cand) > 4 and cand[4] is not None
                 pair = q["kind"] == "clip" and cand[3] is not None
-                what = "The image shows an EARLIER frame (left) and the frame NOW (right) of the game screen." if pair else "The image shows one frame of the game screen."
-                text = LOOK.format(game=self.lab.game, context=self.lab.context, what=what, about="of the change from EARLIER to NOW" if pair else "of this frame", text=q["text"],
+                what = STRIP if seq else "The image shows an EARLIER frame (left) and the frame NOW (right) of the game screen." if pair else "The image shows one frame of the game screen."
+                text = LOOK.format(game=self.lab.game, context=self.lab.context, what=what, about="of the change from EARLIER to NOW" if pair or seq else "of this frame", text=q["text"],
                                    ident=IDENT.format(obj=q["object"]) if q.get("object") else "")
-                img = np.asarray(board([(cand[1], cand[3])], True)) if pair else cand[1]
+                img = cand[4] if seq else np.asarray(board([(cand[1], cand[3])], True)) if pair else cand[1]
                 if self.run is not None:
                     (self.run / "strong").mkdir(exist_ok=True)
                     path = self.run / "strong" / f"{self.t}_{i}_{k}.jpg"
-                    Image.fromarray(np.ascontiguousarray(img)).resize((1280 if pair else 640, 480 if not pair else int(480 * img.shape[0] / img.shape[1] * 2)), Image.NEAREST).save(path, quality=92)
+                    Image.fromarray(np.ascontiguousarray(img)).resize((2 * img.shape[1], 2 * img.shape[0]), Image.NEAREST).save(path, quality=92)
                     img = path
                 self.sp[id(f)] = (self.strong.ask(text, [img], key="strong", effort="medium"), text, img, 0)
                 self.strong_n += 1
@@ -970,7 +989,11 @@ class Chain:
                 self.sp[id(f)] = (self.strong.ask(text, [img], key="strong", effort="medium"), text, img, 1)
                 return True
             del self.sp[id(f)]
-            ok = parse_look(a) == 1
+            v = parse_look(a)
+            if v == -1:
+                self.strong_null += 1
+                return False
+            ok = v == 1
             self.lab.decide(held, ok)
             if not ok:
                 self.strong_no += 1
@@ -996,18 +1019,28 @@ class Chain:
             return
         b = before[i].copy() if before is not None and self.age[i] > self.lag else None
         args = (i, self.t, np.array(frames[i]), patches[i].half().cpu().numpy(), prev[i].half().cpu().numpy())
+        seq = None
         if why == "verify":
             o = int(c["obj"][k])
-            if c["conditions"][k]["kind"] == "clip" and o in self.anchor[i]:
-                b, args = self.anchor[i][o][0].copy(), args[:4] + (self.anchor[i][o][1],)
-            self.cand[i] = (o, args[2], args[3], b)
+            if c["conditions"][k]["kind"] == "clip":
+                if o in self.anchor[i]:
+                    b, args = self.anchor[i][o][0].copy(), args[:4] + (self.anchor[i][o][1],)
+                seq = self.strip(i, b, args[2])
+            self.cand[i] = (o, args[2], args[3], b, seq)
         if k is None:
             self.lab.offer(*args, why, conds, b)
         elif why == "verify":
             hold = self.strong is not None and self.pay(c, k) >= self.strong_min
-            return self.lab.verify(*args[:2], (c["conditions"][k]["text"], c["conditions"][k]["kind"]), args[2], args[3].copy(), args[4].copy(), b, c["conditions"][k].get("object"), hold)
+            return self.lab.verify(*args[:2], (c["conditions"][k]["text"], c["conditions"][k]["kind"]), args[2], args[3].copy(), args[4].copy(), b, c["conditions"][k].get("object"), hold, seq)
         else:
             self.lab.audit(*args[:2], (c["conditions"][k]["text"], c["conditions"][k]["kind"]), *args[2:], b, c["conditions"][k].get("object"))
+
+    def strip(self, i, b, now):
+        past = [f for t, f in self.past[i] if t <= self.t - 30]
+        if b is None and not past or len(self.past[i]) < 2:
+            return None
+        pick = lambda back: min(self.past[i], key=lambda x: abs(x[0] - (self.t - back)))[1] if self.past[i] else now
+        return strip([b if b is not None else past[0], pick(60), pick(30), now], ("EARLIER", "6 s ago", "3 s ago", "NOW"))
 
     def refit(self, block=True, **kw):
         if not block:
@@ -1091,7 +1124,7 @@ class Chain:
                 rows.append({"chain": int(ci), "k": k, "text": t[:48], "paid": int(c["reached"][k]), "audits": len(h), "prec": round(float(np.mean(h)), 2) if h else None,
                              "susp": self.lab.suspended(t), "pos": self.lab.positives(t), "thr": round(float(thr[j]), 3) if j >= 0 and np.isfinite(thr[j]) else None})
         objs = {k[:40]: {"boxes": self.lab.nbox(k), "frames": len(o["rows"]), "fit": o["fit"], "f1": (o["report"] or {}).get("f1")} for k, o in list(self.lab.objs.items())}
-        return {"chains": len(self.chains), "stage_mean": round(float(self.stage.mean()), 2), "bank": round(float(self.bank.mean()), 2), "strong": [self.strong_n, self.strong_no], "conds": rows, "objects": objs} | self.lab.stats() | (self.s2.stats() if self.s2 is not None else {})
+        return {"chains": len(self.chains), "stage_mean": round(float(self.stage.mean()), 2), "bank": round(float(self.bank.mean()), 2), "strong": [self.strong_n, self.strong_no, self.strong_null], "conds": rows, "objects": objs} | self.lab.stats() | (self.s2.stats() if self.s2 is not None else {})
 
     def notes(self):
         c = self.chains[int(np.bincount(self.cid).argmax())]

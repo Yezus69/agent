@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import torch
 
-from couch.agent.chain import STAR, Chain, Judge, Labeller, ask_author, attach, embed, fit_judge, obj, parse_box, parse_look, parse_sheet, repair
+from couch.agent.chain import STAR, Chain, Judge, Labeller, ask_author, attach, embed, fit_judge, obj, parse_box, parse_look, parse_sheet, repair, strip
 
 CHAIN = {"star": "S", "where": "course", "why": "", "conditions": [
     {"text": "a", "kind": "frame", "counter": None, "gain": None},
@@ -765,3 +765,57 @@ def test_frontier_is_the_furthest_stage_reached():
     assert c.frontier().tolist() == [True, False]
     c.chains[0]["reached"][2] = 1
     assert not c.frontier().any()
+
+
+def test_verify_clip_sends_strip_and_stores_single_frame():
+    c, j, s2 = verifying()
+    frame = np.zeros((2, 240, 320, 3), np.uint8)
+    patches = torch.zeros(2, 300, 8)
+    for t in range(1, 80):
+        frame.fill(t)
+        patches.fill_(t)
+        c(patches, frame, {}, [False, False], [True, True])
+    assert len(c.past[0]) == 7 and c.past[0][-1][0] == 70 and np.all(c.past[0][-1][1] == 70)
+    j.logit[0, 1] = 9
+    frame.fill(80)
+    patches.fill_(80)
+    c(patches, frame, {}, [False, False], [True, True])
+    s = c.lab.verifies[0]
+    assert s["now"].shape == (240, 320, 3) and np.all(s["now"] == 80) and s["seq"].shape == (254, 1280, 3)
+    assert s["seq"][100, 100, 0] == 1 and s["seq"][100, 420, 0] == 20 and s["seq"][100, 740, 0] == 50 and s["seq"][100, 1060, 0] == 80
+    assert c.cand[0][4] is s["seq"]
+    c.lab.step()
+    assert "four frames of the game screen" in s2.jobs[0][1] and "change from EARLIER to NOW" in s2.jobs[0][1] and s2.jobs[0][2][0].shape == (254, 1280, 3)
+    c(patches, frame, {}, [True, False], [True, True])
+    assert len(c.past[0]) == 0 and len(c.past[1]) == 8
+
+
+def test_strong_null_drops_sample_without_label():
+    c = strong_rig({"true": None}, {"true": None})
+    assert tick(c)[4] == [] and tick(c)[4] == []
+    out = tick(c)
+    assert out[4] == [] and c.strong.asked == 2 and c.lab.store == [] and "a" not in c.lab.hist
+    assert c.strong_null == 1 and c.strong_no == 0 and c.stage[0] == 0 and c.stats()["strong"] == [1, 0, 1]
+
+
+def test_strong_look_sees_strip():
+    c, j, s2 = verifying(cool=1)
+    seen = []
+
+    class Seq(Strong):
+        def ask(self, text, frames, key=None, effort=None):
+            seen.append((text, np.asarray(frames[0])))
+            return super().ask(text, frames, key, effort)
+
+    c.strong, c.strong_min = Seq({"true": True}), 2.0
+    f = Future()
+    f.set_result(1)
+    f.sample = {"lab": {"b": 1}, "cur": np.zeros((300, 8), np.float16), "prev": np.zeros((300, 8), np.float16), "why": "verify", "src": "env0:1", "now": np.zeros((240, 320, 3), np.uint8), "before": np.zeros((240, 320, 3), np.uint8), "conds": (("b", "clip"),)}
+    now, before = np.full((240, 320, 3), 200, np.uint8), np.full((240, 320, 3), 50, np.uint8)
+    seq = strip([before, now, now, now], ("EARLIER", "6 s ago", "3 s ago", "NOW"))
+    x = (0, 1, c.t, f, c.life[0], (-1, now, None, before, seq))
+    ev, confirmed = np.zeros(2, bool), []
+    assert c.settle(0, c.chains[0], x, ev, confirmed) is True
+    text, img = seen[0]
+    assert "four frames of the game screen" in text and "change from EARLIER to NOW" in text and img.shape == (254, 1280, 3) and img[100, 100, 0] == 50 and img[100, 1060, 0] == 200
+    assert c.settle(0, c.chains[0], x, ev, confirmed) is False and confirmed == [(0, 0, 4.0, True)]

@@ -1,7 +1,30 @@
-# State (2026-10-01 morning CDT)
+# State (2026-10-01 night CDT)
 
 Goal and rules: AGENTS.md. History in git; tags `pre-coins-2026-09-29` (the deleted screen-point stack), `pre-trim-2026-09-28`,
 `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`. Stars taken by the general architecture so far: 0.
+
+## Harness/JEV assessment and the fixes it led to (2026-10-01 evening)
+Owner asked whether JEV/Clef decision models should be System 1 and whether ARC-AGI-3 harness ideas (retained reasoning, Schema's executable
+world models) transfer. Verdict (16-agent review + file checks; memory harness-jev-assessment-2026-10-01): JEV is never System 1 (every demo
+decides over RAM state with harness-made options, frozen weights, image decisions zero-shot, ~0.2-0.35 s per decision on a 4090); the ARC gains
+belong to games that wait. Facts found on disk: the Coach sent all program versions every call (889 KB; 6 of 65 calls died input_too_large);
+every P2/P3 launch had --teach-w 0; the brief's "Z then A = backflip" was never tried in 745,589 attempt ticks; 12 telemetry releases, none
+credited by the agent's own loop (the gate breaks 7-9 s after the release trigger, during a cutscene; the live clip look spans 2 s).
+Fixed/built (968d0e8 and after): (1) ppo.keep(i, n, back, tier): a kept segment ends at the EVENT tick (late confirmations used to archive the
+20-45 s after the event, i.e. Mario leaving the post); successes paying >= 8 go to a permanent tiered memory (<run>/memory/*.npz, loaded on restart,
+cap 256, the last 256 ticks each) and self-imitation draws segments in proportion to pay; --shuffle-memory is the control (same windows moved
+before the event). (2) Coach: compact payload (sources only for live/best/newest versions), one retained System 2 thread per run (6 turns, then a
+fresh thread seeded with the model's own notes, persisted in program/notes.json). (3) Clip verification: the look (and the strong look) sees a
+4-frame strip (first clear view of the object this life, 6 s ago, 3 s ago, now) instead of a 2 s pair; a null strong answer is dropped (it was
+committed as a negative label and counted against the condition's precision: 28 of 208 strong looks in P3). (4) scripts/oracle.py: telemetry-
+scored offline test of a clip condition on stored decision frames around events vs near-objective controls.
+Measured offline (Astra, the 11 stored releases vs 100 near-post controls, runs/oracle): frames within 2 s of the trigger 0/11 confirmed;
+4-frame strip over 9 s 7/11 confirmed, 0/98 false; pair 9 s apart 6/11, 0/98. The misses: the gate out of view in the last frame.
+Frozen eval of runs/p3/b/best_1546.pt with the thinker off (12 envs, 50 min, runs/eval/off1546): PENDING.
+Running: A/B permanent memory vs shuffled control (runs/m1/mem, runs/m1/ctl), 6 h each, both from best_1546 + chain_1527 + P3's program pool,
+--frontier 0.2, --revise 0, then a thinker-off eval on new seeds. Expected: memory arm >= 2x control on pounds ON the post per course episode and
+the first two-pound life by System 1 alone. Odds (mine): 30%; a first HUD star within 12 GPU-hours: 10% (the backflip under the star still has to
+be sampled once). Kill at 3 h if < 2x over >= 24 course episodes each, kl_on > 0.3, near-post ticks per episode halve, or runs/ grows > 2 GB/h.
 
 ## Limit audit (2026-10-01 06:00 CDT; owner: "given infinite compute the same code must take all stars, no per-star routes")
 Sol xhigh and Astra xhigh audited the tree independently; both: NO. Verified defects and what changed:
