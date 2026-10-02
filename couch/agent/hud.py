@@ -181,14 +181,14 @@ def decode(b):
 
 
 class Relabel:
-    def __init__(self, s2, base, out, every=30.0, need=100, per=4, cap=2000, rate=0.002, calls=6, seed=0, device="cuda", steps=3000):
+    def __init__(self, s2, base, out, every=30.0, need=100, per=4, cap=2000, rate=0.002, calls=6, seed=0, device="cuda", steps=3000, keep=4000):
         self.s2, self.base, self.out, self.every, self.need, self.per, self.rate, self.calls, self.device, self.steps = s2, base, Path(out), every * 60, need, per, rate, calls, device, steps
         self.rng, self.pool, self.jobs, self.sent = np.random.default_rng([seed, 47]), deque(maxlen=cap), [], deque()
         self.prev, self.reader, self.current, self.fitting, self.last, self.tick, self.fits = None, None, None, None, time.time(), 0, []
         self.out.mkdir(parents=True, exist_ok=True)
         self.rows = {k: v for k, v in (json.loads((self.out / "labels.json").read_text()) if (self.out / "labels.json").exists() else {}).items()}
         self.jpgs = dict(unpack(self.out / "frames.npz")) if (self.out / "frames.npz").exists() else {}
-        self.fresh = 0
+        self.fresh, self.keep = 0, keep
 
     def offer(self, frames, read):
         key = np.stack([np.asarray(read[k]) for k in SLOTS], 1)
@@ -233,6 +233,9 @@ class Relabel:
             self.fitting = None
 
     def save(self):
+        for k in list(self.rows)[:max(0, len(self.rows) - self.keep)]:
+            self.rows.pop(k, None)
+            self.jpgs.pop(k, None)
         (self.out / "labels.json").write_text(json.dumps(self.rows))
         srcs = list(self.jpgs)
         np.savez(self.out / "frames.npz", src=np.array(srcs), jpg=np.frombuffer(b"".join(self.jpgs[k] for k in srcs), np.uint8), off=np.cumsum([0] + [len(self.jpgs[k]) for k in srcs]))
@@ -247,6 +250,9 @@ class Relabel:
         v = fit(X[~held], {k: t[~held] for k, t in T.items()}, steps=self.steps, device=self.device)
         path = self.out / f"reader_{len(self.fits):03d}.pt"
         torch.save(v, path)
+        for old in sorted(self.out.glob("reader_*.pt"))[:-10]:
+            if not any(f.get("accepted") and f["path"] == str(old) for f in self.fits[-10:]):
+                old.unlink(missing_ok=True)
         new, old = Reader(path, self.device), current or self.current
         Th = {k: torch.as_tensor(t[held], device=self.device) for k, t in T.items()}
         nb, part = len(base), np.flatnonzero(held)
@@ -264,16 +270,22 @@ class Relabel:
 class Referee:
     def __init__(self, s2, relabel=None, keys=("stars", "lives"), cool=100):
         self.s2, self.relabel, self.keys, self.cool = s2, relabel, tuple(keys), cool
-        self.jobs, self.override, self.last, self.calls, self.changed = {}, {}, {}, 0, 0
+        self.jobs, self.override, self.last, self.calls, self.changed, self.n = {}, {}, {}, 0, 0, 0
 
-    def offer(self, i, frame, read, raw, clock):
-        if i in self.jobs or clock - self.last.get(i, -10 ** 9) < self.cool:
-            return
-        self.last[i] = clock
+    def reset(self, i):
+        self.override.pop(i, None)
+        self.last.pop(i, None)
+        self.jobs.pop(i, None)
+
+    def offer(self, i, frame, read, raw, clock, force=False):
+        if i in self.jobs or (not force and clock - self.last.get(i, -10 ** 9) < self.cool):
+            return False
+        self.last[i], self.n = clock, self.n + 1
         b = io.BytesIO()
         Image.fromarray(np.ascontiguousarray(frame)).save(b, "JPEG", quality=90)
-        self.jobs[i] = (self.s2.ask(READ.format(n=1), [np.asarray(sheet([np.asarray(frame)]))], key="hud", effort="low"), dict(read), dict(raw), clock, f"ref{clock}:{i}", b.getvalue())
+        self.jobs[i] = (self.s2.ask(READ.format(n=1), [np.asarray(sheet([np.asarray(frame)]))], key="hud", effort="low"), dict(read), dict(raw), clock, f"ref{self.n}:{i}", b.getvalue())
         self.calls += 1
+        return True
 
     def poll(self, clock):
         out = []
@@ -288,15 +300,17 @@ class Referee:
             rows = a if isinstance(a, list) else [a] if isinstance(a, dict) else []
             o = rows[0] if rows and isinstance(rows[0], dict) else None
             if o is None:
+                out.append((i, None, None, None, int(clock[i] - t0), b))
                 continue
             if self.relabel is not None:
                 self.relabel.rows[src], self.relabel.jpgs[src], self.relabel.fresh = {q: o.get(q) for q in KEYS}, b, self.relabel.fresh + 1
             for k in self.keys:
                 v = o.get(k)
-                if isinstance(v, (int, float)) and v >= 0 and int(v) != read[k]:
-                    self.override.setdefault(i, {})[k] = (raw[k], int(v))
-                    self.changed += 1
-                    out.append((i, k, read[k], int(v), int(clock[i] - t0)))
+                if isinstance(v, (int, float)) and v >= 0:
+                    if int(v) != read[k]:
+                        self.override.setdefault(i, {})[k] = (raw[k], int(v))
+                        self.changed += read[k] >= 0
+                    out.append((i, k, read[k], int(v), int(clock[i] - t0), b))
         return out
 
     def value(self, i, k, reader):

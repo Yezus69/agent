@@ -131,8 +131,11 @@ class Recorder:
 
 def log(run, row):
     print(json.dumps(row), flush=True)
-    with open(Path(run) / "log.jsonl", "a") as fh:
-        fh.write(json.dumps(row) + "\n")
+    try:
+        with open(Path(run) / "log.jsonl", "a") as fh:
+            fh.write(json.dumps(row) + "\n")
+    except OSError:
+        pass
 
 
 def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None, ppo=None, task=None, save=None, save_every=20, delay=0, hold=0.0, babble=0.0, chain=None, refit=0.0, revise=0.0, keep=600, snap=10.0, pipe=False, restart=0, program=None, distill=0.0, background=False, retain=40, disk_min=10.0):
@@ -237,23 +240,26 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             sync()
             c2 = time.perf_counter()
             if ppo:
-                if task:
-                    for i in np.flatnonzero(task.hud["late"] > 0):
-                        back = int(task.hud["late"][i])
-                        if ppo.late(i, back, task.star):
-                            r[i] -= task.star
-                            ppo.keep(i, keep, back, task.star)
-                        else:
-                            log(run, {"late_missed": {"env": int(i), "back": back, "reward": float(task.star), "star": True}})
+                lates = [int(i) for i in np.flatnonzero(task.hud["late"] > 0)] if task else []
+                for i in lates:
+                    r[i] -= task.star
                 ready = pending is not None and ppo.add(*pending, r, end | d, *pending_tail[:2], goal=pending_tail[2], event=ev, h=pending_tail[3], floor=pending_tail[4], stay=pending_tail[5], imitate=pending_tail[6], teach=pending_tail[7], teach_mask=pending_tail[8], far=pending_tail[9])
+                for i in lates:
+                    back = int(task.hud["late"][i])
+                    if not ppo.late(i, back, task.star):
+                        log(run, {"late_missed": {"env": int(i), "back": back, "reward": float(task.star), "star": True}})
+                        back = 0
+                        ppo.late(i, 0, task.star)
+                    ppo.keep(i, keep, back, task.star)
                 for i, back, reward, same in confirmations:
                     if not same:
                         continue
-                    if ppo.late(i, back, reward):
-                        if reward > 0:
-                            ppo.keep(i, keep, back, reward)
-                    else:
+                    if not ppo.late(i, back, reward):
                         log(run, {"late_missed": {"env": int(i), "back": int(back), "reward": float(reward)}})
+                        back = 0
+                        ppo.late(i, 0, reward)
+                    if reward > 0:
+                        ppo.keep(i, keep, back, reward)
                 if ready:
                     ppo.results.append(ppo.update(v, wait=not background))
                     fresh = True
@@ -351,13 +357,16 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                 if save and snap and last - snapped >= snap * 60:
                     snapped = last
                     ck = run / "ck"
-                    ck.mkdir(exist_ok=True)
-                    net.save(ck / f"policy_{round((last - t0) / 60):04d}.pt")
-                    if (run / "judge.pt").exists():
-                        __import__("shutil").copy(run / "judge.pt", ck / f"judge_{round((last - t0) / 60):04d}.pt")
-                    for kind in ("policy", "judge"):
-                        for old in sorted(ck.glob(f"{kind}_*.pt"))[:-48]:
-                            old.unlink(missing_ok=True)
+                    try:
+                        ck.mkdir(exist_ok=True)
+                        net.save(ck / f"policy_{round((last - t0) / 60):04d}.pt")
+                        if (run / "judge.pt").exists():
+                            __import__("shutil").copy(run / "judge.pt", ck / f"judge_{round((last - t0) / 60):04d}.pt")
+                        for kind in ("policy", "judge"):
+                            for old in sorted(ck.glob(f"{kind}_*.pt"))[:-48]:
+                                old.unlink(missing_ok=True)
+                    except OSError as e:
+                        log(run, {"snapshot_error": str(e)[:200]})
                 if hasattr(env, "deadline_stats"):
                     row |= {"deadlines": env.deadline_stats(), "latency_ms": np.percentile(lats, [50, 99]).round(1).tolist() if lats else None}
                 row |= {"loop_ms": {k: np.percentile(v, [50, 99, 100]).__mul__(1000).round(1).tolist() for k, v in clock.items() if v}}

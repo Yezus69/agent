@@ -124,6 +124,7 @@ class PPO:
     def late(self, i, back, r):
         if back < 0:
             return False
+        orig = back
         rows = [] if self.sealed else self.buf
         saved = [] if self.sealed else self.rows
         if back >= len(rows):
@@ -132,6 +133,10 @@ class PPO:
                 return False
             rows, _, _, saved = self.previous
         if back >= len(rows) or not 0 <= i < len(rows[0][5]):
+            hist = len(self.history) - 1 - orig
+            if 0 <= hist < len(self.history) and 0 <= i < len(self.history[hist]["r"]):
+                self.history[hist]["r"][i] += r
+                return True
             return False
         rows[-1 - back][5][i] += r
         saved[-1 - back][0]["r"][i] += r
@@ -207,7 +212,7 @@ class PPO:
         files = [f for f in self.memory.glob("*.npz") if re.fullmatch(r"\d+\.\d_\d+", f.stem)]
         files = sorted(files, key=lambda f: (-float(f.stem.split("_")[0]), f.stem))
         self.serial = 1 + max([int(f.stem.split("_")[1]) for f in files], default=-1)
-        want = {"tok": self.net.W.shape[1], "h": self.net.cfg["hid"], "goal": self.net.cfg["goal"]}
+        want = {"tok": self.net.W.shape[1], "h": self.net.cfg["hid"], "goal": self.net.cfg["goal"], "act": 1 + len(self.net.buttons), "prev": 1 + len(self.net.buttons)}
         for f in files[:self.gold_cap]:
             try:
                 with np.load(f) as z:

@@ -432,43 +432,58 @@ def test_blue_coin_rise_reaches_the_chain_uncapped(tmp_path):
     assert rises[25] == 5 and picks[25] == 3 and sum(rises) == 5 and sum(picks) == 3 and entries.index(True) == 9 and sum(entries) == 1
 
 
-def test_referee_overrides_the_reader_and_credits_the_rise_late(tmp_path):
+def test_referee_confirms_rises_reads_at_starts_and_visit_ends(tmp_path):
     from concurrent.futures import Future
 
     from couch.agent.hud import Referee
 
     class S2:
         def __init__(self):
-            self.asked, self.answer = [], None
+            self.asked, self.pending = [], None
 
         def ask(self, text, images, key=None, effort=None):
             self.asked.append((text, images[0].shape))
-            f = Future()
-            if self.answer is not None:
-                f.set_result(self.answer)
-            self.pending = f
-            return f
+            self.pending = Future()
+            return self.pending
 
-    T = 80
+    def answer(f, stars, lives):
+        f.set_result([{"frame": 1, "stars": stars, "lives": lives, "coins": 0, "hud": ["lives", "coins", "stars"]}])
+
+    T = 100
     w = World(1, T)
-    w.course[:, 0] = True
+    w.course[:70, 0] = True
     w.stars[:, 0] = 9
     w.stars[30:, 0] = 1
     w.lives[50:, 0] = 2
     s2 = S2()
     ref = Referee(s2, cool=5)
-    q = Task(1, w.read, tmp_path / "v.jsonl", arm=10, gamma=1.0, referee=ref)
-    R, late, stars = [], [], []
+    q = Task(1, w.read, tmp_path / "v.jsonl", arm=10, gamma=1.0, referee=ref, death=0.0, entry=0.0)
+    R, late, stars, asks = [], [], [], []
     for t in range(T):
         w.t = t
+        if t == 5:
+            answer(s2.pending, 9, 4)
         if t == 45:
-            s2.pending.set_result([{"frame": 1, "stars": 10, "lives": 4, "coins": 0, "hud": ["lives", "coins", "stars"]}])
+            answer(s2.pending, 10, 4)
         if t == 62:
-            s2.pending.set_result([{"frame": 1, "stars": 10, "lives": 2, "coins": 0, "hud": ["lives", "coins", "stars"]}])
+            answer(s2.pending, 10, 2)
+        if t == 85:
+            answer(s2.pending, 11, 2)
         R.append(q(None, w.frames(), None, w.done[t])[0][0])
         late.append(int(q.hud["late"][0]))
         stars.append(int(q.hud["stars"][0]))
-    assert len(s2.asked) == 2 and "read the heads-up display" in s2.asked[0][0] and s2.asked[0][1][2] == 3
-    assert stars[38] == 9 and stars[39] == 1 and stars[45] == 10 and stars[79] == 10 and q.smax[0] == 10
-    assert np.flatnonzero(np.array(R) >= 50).tolist() == [45] and late[45] == 6 and sum(late) == 6
-    assert q.val["lives"][0] == 2 and ref.stats() == {"referee_calls": 2, "referee_changed": 1, "referee_pending": 0}
+        asks.append(len(s2.asked))
+    assert asks[0] == 1 and asks[38] == 1 and asks[39] == 2 and asks[59] == 3 and asks[79] == 3 and asks[80] == 4 and asks[-1] == 4
+    assert "read the heads-up display" in s2.asked[0][0] and s2.asked[0][1][2] == 3
+    assert stars[38] == 9 and stars[39] == 9 and stars[44] == 9 and stars[45] == 10 and stars[84] == 10 and stars[85] == 11 and q.conf[0] == 11
+    assert np.flatnonzero(np.array(R) >= 50).tolist() == [45, 85] and late[45] == 6 and late[85] == 5 and sum(late) == 11
+    assert q.val["lives"][0] == 2 and ref.stats() == {"referee_calls": 4, "referee_changed": 2, "referee_pending": 0}
+    assert q.hud["star_frame"] == {} and len(set(j[3] for j in [])) == 0
+    w.t = 85
+    q2 = Task(1, w.read, tmp_path / "v2.jsonl", arm=10, gamma=1.0, referee=Referee(s2, cool=5))
+    q2(None, w.frames(), None, np.zeros(1, bool))
+    answer(s2.pending, 11, 2)
+    q2(None, w.frames(), None, np.zeros(1, bool))
+    assert q2.conf[0] == 11 and not q2.hud["star"][0]
+    q2(None, w.frames(), None, np.ones(1, bool))
+    assert q2.conf[0] == -1 and q2.ask_due[0] and 0 not in q2.referee.jobs

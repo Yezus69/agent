@@ -283,7 +283,7 @@ def test_unknown_object_registers_and_blocks(tmp_path):
     c = Chain(2, chain=OBJ, run=tmp_path, device="cpu", base=0.0, lag=2, embedder=eye, gamma=1.0)
     j = Fake(2)
     c.set(j)
-    assert c.chains[0]["obj"].tolist() == [-2, -2, -1, -1] and c.known() == ["the red door", "the thing"]
+    assert c.chains[0]["obj"].tolist() == [-2, -3, -1, -1] and c.known() == ["the red door", "the thing"]
     assert {k: o["texts"] for k, o in c.lab.objs.items()} == {"the red door": {"a"}, "the thing": {"b"}} and c.lab.pending() == ["the red door", "the thing"]
     b = Box(2)
     c.spots, c.names, c.ver, c.top = [b], [b.text], c.ver + 1, 2.0
@@ -381,20 +381,25 @@ def test_object_rows_cap_drops_oldest_boxless():
     assert [r["src"] for r in lab.objs["door"]["rows"]] == ["env0:1", "env0:3"] and lab.pending() == ["door"] and lab.objs["door"]["nulls"] == 0
 
 
-def test_store_evicts_by_chain_age_and_keeps_negatives():
+def test_store_evicts_dead_texts_first_and_keeps_negatives():
     lab = Labeller(None, cap=6)
-    lab.live = {"B"}
+    lab.live = {"b"}
     cur = np.zeros((300, 8), np.float16)
     for k in range(4):
         lab.commit({"now": None, "before": None, "cur": cur, "prev": cur, "lab": {"a": 1}, "why": "random", "ctx": "A", "src": f"env0:{k}", "conds": (("a", "frame"),)})
     for k in range(4, 12):
-        lab.commit({"now": None, "before": None, "cur": cur, "prev": cur, "lab": {"a": int(k % 2 == 0)}, "why": "random", "ctx": "B", "src": f"env0:{k}", "conds": (("a", "frame"),)})
+        lab.commit({"now": None, "before": None, "cur": cur, "prev": cur, "lab": {"b": int(k % 2 == 0)}, "why": "random", "ctx": "B", "src": f"env0:{k}", "conds": (("b", "frame"),)})
     srcs = [s["src"] for s in lab.store]
-    assert len(lab.store) == 6 and not any(s["ctx"] == "A" for s in lab.store) and srcs == [f"env0:{k}" for k in range(6, 12)]
+    assert len(lab.store) == 6 and not any("a" in s["lab"] for s in lab.store) and srcs == [f"env0:{k}" for k in range(6, 12)]
     for k in range(12, 20):
-        lab.commit({"now": None, "before": None, "cur": cur, "prev": cur, "lab": {"a": 1}, "why": "random", "ctx": "B", "src": f"env0:{k}", "conds": (("a", "frame"),)})
-    neg = [s["src"] for s in lab.store if s["lab"]["a"] == 0]
+        lab.commit({"now": None, "before": None, "cur": cur, "prev": cur, "lab": {"b": 1}, "why": "random", "ctx": "B", "src": f"env0:{k}", "conds": (("b", "frame"),)})
+    neg = [s["src"] for s in lab.store if s["lab"]["b"] == 0]
     assert len(lab.store) == 6 and len(neg) == 3 and lab.stats()["negatives"] == 3
+    for x in lab.store:
+        x["saved"] = True
+    lab.store[0]["saved"] = False
+    lab.commit({"now": None, "before": None, "cur": cur, "prev": cur, "lab": {"b": 1}, "why": "random", "ctx": "B", "src": "env0:99", "conds": (("b", "frame"),)})
+    assert lab.store[0]["saved"] is False and len(lab.store) == 6
 
 
 def scene(rng, h=None, r=8, col=10):
@@ -788,7 +793,7 @@ def test_taken_persists(tmp_path):
     assert not (tmp_path / "taken.json").exists()
     tick(c, stars=(1, 0))
     tick(c, stars=(1, 0))
-    assert json.loads((tmp_path / "taken.json").read_text()) == {"envs": [["S"], []], "by": {"S": "stars"}, "stars": [1, 0]}
+    assert json.loads((tmp_path / "taken.json").read_text()) == {"envs": [["S"], []], "by": {"S": "stars"}, "kept": {}, "stars": [1, 0]}
     back = Chain(2, chain=None, run=tmp_path, device="cpu", base=0.0, embedder=eye)
     assert back.taken == [["S"], []] and back.by == {"S": "stars"} and back.chains[0]["star"] == "S" and back.chains[0]["key"] == frozenset()
     assert len((tmp_path / "chains.jsonl").read_text().splitlines()) == 2
@@ -820,7 +825,7 @@ def test_progress_read_rebuilds_taken_and_count_drop_forgets_newest(tmp_path):
     c(torch.zeros(2, 300, 8), np.zeros((2, 240, 320, 3), np.uint8), {"stars": np.array([2, 0]), "entry": np.array([True, False])}, np.zeros(2, bool), np.ones(2, bool))
     assert len(c.strong.images) == 1 and "ending just before the avatar entered" in c.strong.texts[0]
     tick(c, stars=(2, 0))
-    assert c.taken[0] == ["S", "R"] and c.by["R"] == "listed" and c.lost == 1 and c.key(0) == frozenset({"S", "R"})
+    assert c.taken[0] == ["S", "R (L)"] and c.by["R (L)"] == "listed" and c.lost == 1 and c.key(0) == frozenset({"S", "R (L)"})
     tick(c, d=(1, 0), stars=(-1, -1))
     tick(c, stars=(1, 0))
     assert c.taken[0] == ["S"] and c.smax[0] == 1 and c.lost == 2
@@ -881,14 +886,14 @@ def test_clip_terminal_earns_and_authors_next(tmp_path):
     tick(c)
     assert c.strong.asked == 1
     out = tick(c)
-    assert out[4] == [(0, 3, 50.0, True)] and c.taken[0] == ["the key"] and c.by["the key"] == "clip" and c.taken[1] == []
+    assert out[4] == [(0, 3, 50.0, True)] and c.taken[0] == ["the key (lair)"] and c.by["the key (lair)"] == "clip" and c.taken[1] == [] and c.bank[0] == 2.0
     c.strong, c.s2 = None, s2
-    assert json.loads((tmp_path / "taken.json").read_text())["envs"] == [["the key"], []]
+    assert json.loads((tmp_path / "taken.json").read_text())["envs"] == [["the key (lair)"], []]
     tick(c)
-    assert s2.jobs[-1][0] == "author" and "Already earned: the key" in s2.jobs[-1][1] and "NEXT THING THE GAME LETS IT EARN" in s2.jobs[-1][1]
+    assert s2.jobs[-1][0] == "author" and "Already earned: the key (lair)" in s2.jobs[-1][1] and "NEXT THING THE GAME LETS IT EARN" in s2.jobs[-1][1]
     s2.jobs[-1][3].set_result(dict(CHAIN, star="T"))
     tick(c)
-    assert c.cid.tolist() == [1, 0] and c.chains[1]["key"] == frozenset({"the key"})
+    assert c.cid.tolist() == [1, 0] and c.chains[1]["key"] == frozenset({"the key (lair)"})
 
 
 def test_terminal_clip_needs_verification():
@@ -1172,7 +1177,7 @@ def test_each_sample_carries_its_chain_context():
     tick(c)
     tick(c)
     c.lab.step()
-    assert 'objective is "T" in elsewhere' in s2.texts[-1] and c.lab.live == {c.chains[other]["context"]}
+    assert 'objective is "T" in elsewhere' in s2.texts[-1] and c.lab.live == {"a", "b"}
 
 
 def test_verify_queue_is_capped_and_evicted_futures_cancel():
@@ -1192,3 +1197,123 @@ def test_samples_do_not_alias_the_tick_patches():
     s = c.lab.q["random"][0]
     big.fill_(7)
     assert s["cur"].max() == 0 and s["prev"].max() == 0 and not np.shares_memory(s["cur"], big.numpy())
+
+
+def test_scoped_names_match_tolerantly():
+    from couch.agent.chain import same, scoped, within
+
+    assert scoped("Through the Jet Stream", "Jolly Roger Bay") == "Through the Jet Stream (Jolly Roger Bay)" and scoped("Jolly Roger Bay 100 coins", "Jolly Roger Bay") == "Jolly Roger Bay 100 coins"
+    assert same("Through the Jet Stream (Jolly Roger Bay)", "through the jet stream") and not same("Through the Jet Stream (Jolly Roger Bay)", "Through the Jet Stream (Dire, Dire Docks)")
+    assert within("S", ["s (L)"]) and not within("Q (M)", ["Q (L)"])
+    c, j = rig()
+    assert c.record(0, "Through the Jet Stream", "stars", "Jolly Roger Bay") and c.record(0, "Through the Jet Stream", "stars", "Dire, Dire Docks")
+    assert not c.record(0, "through the jet stream", "stars", "") and len(c.taken[0]) == 2
+
+
+def test_author_forget_drops_an_earned_name(tmp_path):
+    c = Chain(2, chain=CHAIN, run=tmp_path, device="cpu", base=0.0, embedder=eye, stall=0.5)
+    c.set(Fake(2))
+    s2 = VerifyS2()
+    c.s2 = s2
+    c.taken[0] = c.taken[1] = ["the key (lair)"]
+    c.by["the key (lair)"] = "clip"
+    tick(c)
+    assert s2.jobs[-1][0] == "author" and "Already earned: the key (lair)" in s2.jobs[-1][1]
+    s2.jobs[-1][3].set_result(dict(CHAIN, star="T", forget=["the key"]))
+    tick(c)
+    tick(c)
+    assert c.taken == [[], []] and c.cid.tolist() == [1, 1] and c.chains[1]["forget"] == ["the key"] and c.lost == 2
+
+
+def test_final_clip_after_the_life_ended_still_credits():
+    key_chain = {"star": "the key", "where": "lair", "why": "", "conditions": [
+        {"text": "a", "kind": "frame", "counter": None, "gain": None, "object": None},
+        {"text": "b", "kind": "clip", "counter": None, "gain": None, "object": None}]}
+    c = Chain(2, chain=key_chain, device="cpu", base=0.0, lag=2, embedder=eye, verify=True, cool=1, gamma=1.0, earn=50.0)
+    j, s2 = Fake(2), VerifyS2()
+    c.set(j)
+    c.lab.s2 = s2
+    j.logit[0, 0] = 9
+    tick(c)
+    c.lab.step()
+    s2.jobs[0][3].set_result({"true": True})
+    c.lab.step()
+    tick(c)
+    j.logit[0, 0], j.logit[0, 1] = -9, 9
+    tick(c)
+    c.lab.step()
+    assert '"b"' in s2.jobs[-1][1]
+    out = tick(c, d=(1, 0))
+    assert out[4] == [] and c.pending[0] is not None
+    s2.jobs[-1][3].set_result({"true": True})
+    c.lab.step()
+    out = tick(c)
+    assert out[4] == [(0, 2, 50.0, True)] and c.taken[0] == ["the key (lair)"] and c.stage[0] == 0 and c.bank[0] == 0.0
+
+
+def test_unfitted_objects_keep_their_own_ids():
+    c, j, s2 = verifying(cool=1)
+    c.chains[0]["conditions"][0]["object"], c.chains[0]["conditions"][1]["object"] = "the door", "the switch"
+    c.chains[0]["obj"] = c.index(c.chains[0]["conditions"])
+    assert c.chains[0]["obj"].tolist() == [-2, -3, -1, -1] and c.nxt(c.chains[0], 0) == [0]
+    c.ahead = 1
+    assert c.nxt(c.chains[0], 0) == [0, 1] and not c.chained(0, c.chains[0], 1) and c.chained(0, c.chains[0], 0)
+    c.paid[0].add(0)
+    assert c.chained(0, c.chains[0], 1)
+
+
+def test_parts_pruned_by_rows(tmp_path):
+    lab = Labeller(None, tmp_path / "store", cap=4, compact=True)
+    cur = np.zeros((300, 8), np.float16)
+    for k in range(40):
+        lab.commit({"now": None, "before": None, "cur": cur, "prev": cur, "lab": {"a": 1}, "why": "random", "ctx": "", "src": f"env0:{k}", "conds": (("a", "frame"),)})
+        if k % 5 == 4:
+            lab.save()
+    files = sorted((tmp_path / "store").glob("part_*.npz"))
+    rows = sum(len(np.load(f)["src"]) for f in files)
+    assert 16 <= rows < 21 and files[-1].name == "part_00007.npz" and len(files) == 4
+
+
+def test_kept_fact_recheck_forgets_a_lost_achievement(tmp_path):
+    c = Chain(2, chain=CHAIN, run=tmp_path, device="cpu", base=0.0, lag=1, embedder=eye, verify=True)
+    c.recheck = 40
+    c.taken[0], c.by, c.kept = ["the switch (tower)", "S"], {"the switch (tower)": "clip", "S": "stars"}, {"the switch (tower)": "the red switch sits flat in its base"}
+    c.keep()
+    assert json.loads((tmp_path / "taken.json").read_text())["kept"] == {"the switch (tower)": "the red switch sits flat in its base"}
+    c.strong = Namer({"holds": [False]})
+    for _ in range(45):
+        tick(c)
+    assert len(c.strong.texts) == 1 and "1. the red switch sits flat in its base" in c.strong.texts[0] and "holds NOW" in c.strong.texts[0]
+    tick(c)
+    assert c.taken[0] == ["S"] and c.lost == 1 and c.key(0) == frozenset({"S"})
+    back = Chain(2, chain=None, run=tmp_path, device="cpu", base=0.0, embedder=eye)
+    assert back.kept == {}
+    c.strong = Namer({"holds": [None]})
+    c.taken[0], c.kept = ["the switch (tower)"], {"the switch (tower)": "x"}
+    for _ in range(45):
+        tick(c)
+    tick(c)
+    assert c.taken[0] == ["the switch (tower)"] and len(c.strong.texts) == 1
+
+
+def test_repair_keeps_the_kept_fact_only_for_clip_terminals():
+    c = repair({"star": "the switch", "conditions": [{"text": "a", "kind": "frame"}, {"text": "the switch sinks and stays down", "kind": "clip"}], "kept": "the switch sits flat"})
+    assert c["kept"] == "the switch sits flat" and c["conditions"][-1]["kind"] == "clip"
+    c = repair({"star": "S", "conditions": [{"text": "a", "kind": "frame"}, {"text": "star", "kind": "counter", "counter": "stars", "gain": 1}], "kept": "x"})
+    assert c["kept"] is None
+
+
+def test_probes_follow_progress_without_a_fitted_object():
+    c, j, s2 = verifying(cool=1)
+    c.spots, c.names, c.probe, c.follow = [], [], 1, 5
+    c.chains[0]["obj"] = c.index(c.chains[0]["conditions"])
+    c.chains[0]["conditions"][0]["object"] = c.chains[0]["conditions"][1]["object"] = "the lever"
+    c.chains[0]["obj"] = c.index(c.chains[0]["conditions"])
+    j.logit[:] = -9
+    for _ in range(4):
+        tick(c)
+    assert c.probes[0] == []
+    c.fire(0, c.chains[0], 0, np.zeros((240, 320, 3), np.uint8), torch.zeros(300, 8))
+    c.stage[0] = 1
+    tick(c)
+    assert len(c.probes[0]) == 1 and c.probes[0][0][1] == 1

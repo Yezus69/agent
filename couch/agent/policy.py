@@ -94,6 +94,6 @@ class Policy(nn.Module):
                 net.btn_in.weight[:, idx] = old["btn_in.weight"]
                 net.btn.weight.zero_()
                 net.btn.weight[idx] = old["btn.weight"]
-                net.btn.bias.fill_(-20.0)
+                net.btn.bias.fill_(-4.0)
                 net.btn.bias[idx] = old["btn.bias"]
         return net.to(device).eval()

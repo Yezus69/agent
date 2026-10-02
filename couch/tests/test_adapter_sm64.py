@@ -282,6 +282,10 @@ def test_carry_save_on_equal_stars(tmp_path):
 
     src, dst, new = save(tmp_path / "a.bin", 2, 1), save(tmp_path / "b.bin", 2, 2), tmp_path / "new" / "c.bin"
     carry_save(src, dst)
+    assert dst.read_bytes()[40] == 2 and saved_stars(dst) == 2
+    import os
+    os.utime(src, (os.path.getmtime(dst) + 5, os.path.getmtime(dst) + 5))
+    carry_save(src, dst)
     assert dst.read_bytes() == src.read_bytes() and saved_stars(dst) == 2
     carry_save(save(src, 1, 3), dst)
     assert saved_stars(dst) == 2

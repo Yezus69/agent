@@ -54,7 +54,6 @@ def main():
     p.add_argument("--objects", type=int, default=50)
     p.add_argument("--cap", type=int, default=3000)
     p.add_argument("--ocap", type=int, default=3000)
-    p.add_argument("--parts", type=int, default=64)
     p.add_argument("--every", type=float, default=20.0)
     a = p.parse_args()
     rng = np.random.default_rng(0)
@@ -65,7 +64,7 @@ def main():
     run.mkdir(parents=True, exist_ok=True)
     s2 = FakeS2(names, rng)
     c = Chain(a.envs, s2, "G", run, chain, device="cpu", base=0.2, lag=2, embedder=lambda t: np.eye(len(t), 64, dtype=np.float32), verify=True, cool=1, probe=1, strong=s2, strong_min=2.0)
-    c.lab.cap, c.lab.ocap, c.lab.parts, c.lab.wait, c.lab.every, c.lab.rate, c.lab.inflight = a.cap, a.ocap, a.parts, 0.0, 20.0, 4000, 64
+    c.lab.cap, c.lab.ocap, c.lab.wait, c.lab.every, c.lab.rate, c.lab.inflight = a.cap, a.ocap, 0.0, 20.0, 4000, 64
     for nm in names:
         c.lab.want(nm, [q["text"] for q in conds if q.get("object") == nm])
     frames = np.zeros((a.envs, 240, 320, 3), np.uint8)

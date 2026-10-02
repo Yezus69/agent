@@ -36,7 +36,9 @@ AUTHOR = ("{brief}\n\nYou are System 2 of this agent. System 1 plays in real tim
           "the achievement itself as the screen shows it being earned: a counter rising (for a star: the star counter rises by 1) or a clip of the kept change (the key held up, the switch staying pressed, the cannon lid open, the boss gone). "
           "Name every object unambiguously (whose it is or where it is), so no condition can be true of a similar object elsewhere. For the precise interaction write BOTH kinds of step: the avatar's positions and poses that lead into it (on, above or holding the object: facts one frame shows, which the learner can reach by trying), and then each visible change it causes (a clip), which confirms it. Already earned: {taken}.{notes} "
           "Reply only JSON: {{\"star\": \"<the achievement's name as the game lists it>\", \"where\": \"<course, room or area>\", \"conditions\": [{{\"text\": \"<at most 15 words>\", \"kind\": "
-          "\"frame\" or \"clip\" or \"counter\", \"counter\": \"coins\" or \"stars\" or null, \"gain\": <int or null>}}], \"why\": \"<at most 25 words>\"}}")
+          "\"frame\" or \"clip\" or \"counter\", \"counter\": \"coins\" or \"stars\" or null, \"gain\": <int or null>}}], \"kept\": \"<for an achievement that is not a counted reward: one frame fact "
+          "that stays true of the screen for as long as the game holds it (the switch sits flat in its base, the door stands open), at most 15 words; else null>\", \"forget\": [<names from the earned list that the game "
+          "shows it does NOT hold, judging from the outcome of the last chain; usually empty>], \"why\": \"<at most 25 words>\"}}")
 RULE = ("Every object in a statement means that object of the objective above, not a similar object elsewhere (another post, platform, door or enemy). A statement "
         "about a change is true only if that object itself changed between EARLIER and NOW; a different view of it because the camera or the avatar moved, or a different "
         "moving object, makes it false. Judge a change in size or height against fixed things right beside the object (ground, fence, wall, "
@@ -46,7 +48,7 @@ SHEET = ("{game}\n\n{context}You label frames of this agent's own play. The imag
          "Reply only JSON: a list of {n} objects {{\"sample\": <1-{n}>, \"answers\": [<{m} values, each true, false or null, in statement order>]}}.")
 IDENT = " The object in this statement is {obj}: first find {obj} itself in NOW; if only a similar object is there, the statement is false."
 PAIR = " Each row shows the frame 2 s EARLIER on the left and the frame NOW on the right; a statement is about NOW unless it describes a change."
-STRIP = ("The image shows four frames of the game screen, left to right: EARLIER (the first clear view of the object in this life), then about 6 s ago, "
+STRIP = ("The image shows four frames of the game screen, left to right: EARLIER (the moment the previous step was reached, else the first clear view of the object in this life), then about 6 s ago, "
          "about 3 s ago, and NOW. A statement about a change is about EARLIER to NOW; the middle frames show how it happened.")
 LOOK = ("{game}\n\n{context}You label frames of this agent's own play. {what} Is this statement true {about}? \"{text}\" " + RULE + "{ident} Look at the whole image carefully; true only if it clearly holds. Reply only JSON: "
         "{{\"why\": \"<at most 15 words: what the image shows about the statement>\", \"true\": true only if that description states the statement exactly, "
@@ -62,8 +64,11 @@ BOX = ("{game}\n\nThis is one 640x480 frame of this agent's own play. Answer JSO
        "box, in pixels of this image, of the \"{name}\" that is nearest to the avatar (the character the player controls); pick the largest one on screen if unsure; "
        "never the icon in the HUD; null if none is visible. n = how many are visible. Be strict: only the object itself.")
 NAME = ("{game}\n\nThe image shows the game screen 2 s EARLIER (left) and NOW (right) of this agent's own play. Its {counter} counter just rose; it was working toward "
-        "{star}. Which reward did it actually just earn? Reply only JSON: {{\"star\": \"<that reward's name as the game lists it>\", \"sure\": true only if the frames "
-        "show which one it is, false otherwise}}")
+        "{star}. Which reward did it actually just earn? Reply only JSON: {{\"star\": \"<that reward's name as the game lists it>\", \"where\": \"<the course or area it belongs to>\", "
+        "\"sure\": true only if the frames show which one it is, false otherwise}}")
+KEPT = ("{game}\n\nThe image shows {n} frames of this agent's own play, left to right, one every {step} s. The agent believes the game holds these changes; for each, if the frames "
+        "show the thing the statement is about, say whether the statement holds NOW: {facts}. Reply only JSON: {{\"holds\": [<one entry per statement in order: true, false, or null when the "
+        "frames do not show that thing>]}}")
 PROGRESS = ("{game}\n\nThe image shows {n} frames of this agent's own play, left to right, one every {step} s, ending just before the avatar entered a level or area. "
             "If any frame shows the game's own list of that level's rewards marking which are already earned, read it. Reply only JSON: {{\"shown\": true or false, "
             "\"level\": \"<the level's name as listed, or null>\", \"earned\": [<names of the rewards marked as already earned, exactly as the game lists them>], "
@@ -72,7 +77,22 @@ EMBED, LM, DINO = {}, {}, {}
 
 
 def norm(s):
-    return " ".join(str(s).lower().split())
+    return " ".join(re.sub(r"[^a-z0-9() ]+", " ", re.sub(r"['\u2019]", "", str(s).lower())).split())
+
+
+def scoped(name, where):
+    name, where = " ".join(str(name).split())[:80], " ".join(str(where or "").split())[:60]
+    return f"{name} ({where})" if where and norm(where) not in norm(name) else name
+
+
+def same(a, b):
+    a, b = norm(a), norm(b)
+    (ba, sa), (bb, sb) = (x.rsplit(" (", 1) if x.endswith(")") and " (" in x else (x, "") for x in (a, b))
+    return a == b or (ba == bb and (not sa or not sb or sa == sb))
+
+
+def within(name, names):
+    return any(same(name, t) for t in names)
 
 
 def read_brief(path):
@@ -135,7 +155,9 @@ def repair(a, names=(), most=16):
     if not out and last is None:
         return None
     out = out[:most - 1] + [last or dict(STAR, object=None)]
-    return {"star": str(a.get("star") or "?")[:80], "where": str(a.get("where") or "")[:80], "conditions": out, "why": str(a.get("why") or "")[:300]}
+    forget = [" ".join(x.split())[:80] for x in a.get("forget", []) if isinstance(x, str) and x.strip()] if isinstance(a.get("forget"), list) else []
+    kept = " ".join(str(a.get("kept")).split()[:20]) if isinstance(a.get("kept"), str) and a["kept"].strip() and a["kept"].strip().lower() != "null" else None
+    return {"star": str(a.get("star") or "?")[:80], "where": str(a.get("where") or "")[:80], "conditions": out, "why": str(a.get("why") or "")[:300], "forget": forget[:8], "kept": kept if out[-1]["kind"] == "clip" else None}
 
 
 def ask_author(s2, brief, taken, notes="", counters=("coins", "stars", "lives", "health"), effort="high", keep=None, objects=(), films=None):
@@ -409,8 +431,8 @@ def patches(jpgs, device, fallback=None, chunk=256):
 
 
 class Labeller:
-    def __init__(self, s2=None, path=None, game="", cap=3000, rate=40, per=4, wait=60.0, every=180.0, queue=128, inflight=24, focus=0.7, seed=0, objects=None, boxes=0.5, ocap=3000, device=None, compact=True, vis=8, parts=64):
-        self.s2, self.game, self.cap, self.rate, self.per, self.wait, self.every, self.inflight, self.vis, self.parts = s2, game, cap, rate, per, wait, every, inflight, vis, parts
+    def __init__(self, s2=None, path=None, game="", cap=3000, rate=40, per=4, wait=60.0, every=180.0, queue=128, inflight=24, focus=0.7, seed=0, objects=None, boxes=0.5, ocap=3000, device=None, compact=True, vis=8):
+        self.s2, self.game, self.cap, self.rate, self.per, self.wait, self.every, self.inflight, self.vis = s2, game, cap, rate, per, wait, every, inflight, vis
         self.live = set()
         self.device, self.compact = device or ("cuda" if torch.cuda.is_available() else "cpu"), compact
         self.path, self.objects, self.boxes, self.ocap = Path(path) if path else None, Path(objects) if objects else None, boxes, ocap
@@ -420,7 +442,8 @@ class Labeller:
         self.verifies = deque()
         self.store, self.hist, self.conf, self.kinds = [], {}, {}, {}
         self.calls = {"sheet": 0, "look": 0, "audit": 0, "verify": 0, "box": 0, "failed": 0, "nulls": 0}
-        self.lock, self.saving, self.last, self.flush, self.alive = threading.Lock(), threading.Lock(), time.time(), False, s2 is not None
+        self.lock, self.saving, self.last, self.flush, self.alive = threading.Lock(), threading.RLock(), time.time(), False, s2 is not None
+        self.live_objs, self.disk = None, {}
         if self.path is not None and self.path.exists():
             self.load(self.path)
         if self.objects is not None and self.objects.exists():
@@ -439,7 +462,7 @@ class Labeller:
             o["texts"] |= set(texts)
 
     def pending(self):
-        return [k for k, o in self.objs.items() if not o["fit"]]
+        return [k for k, o in self.objs.items() if not o["fit"] and (self.live_objs is None or k in self.live_objs)]
 
     def nbox(self, name):
         return len(self.banks.get(("box", name), ()))
@@ -617,14 +640,16 @@ class Labeller:
                 self.commit(s)
         elif tag == "verify":
             f = s["fut"]
-            if v >= 0:
-                s["lab"] = {t: v}
-                if v == 1 and s["hold"]:
-                    f.sample = s
-                else:
-                    self.commit(s)
-            if f.set_running_or_notify_cancel():
-                f.set_result(v)
+            try:
+                if v >= 0:
+                    s["lab"] = {t: v}
+                    if v == 1 and s["hold"]:
+                        f.sample = s
+                    else:
+                        self.commit(s)
+            finally:
+                if f.set_running_or_notify_cancel():
+                    f.set_result(v)
         elif v >= 0:
             self.hist.setdefault(t, deque(maxlen=20)).append(v)
             s["lab"] = {t: v}
@@ -640,24 +665,25 @@ class Labeller:
                     self.grow(t, pooled(row["cur"]))
             self.evict()
 
-    def grow(self, t, f):
-        self.banks[t] = f[None] if t not in self.banks else np.vstack([self.banks[t], f[None]])
+    def grow(self, t, f, most=4000):
+        b = self.banks.get(t)
+        self.banks[t] = f[None] if b is None else np.vstack([b[1 - most:] if len(b) >= most else b, f[None]])
 
     def evict(self):
-        if len(self.store) <= self.cap:
-            return
-        if any(not x["saved"] for x in self.store) and self.path is not None:
-            self.dump(*self.unsaved())
         while len(self.store) > self.cap:
-            pos = [1 in x["lab"].values() for x in self.store]
-            dead = next((k for k, x in enumerate(self.store) if self.live and x["ctx"] not in self.live), None)
-            victim = dead if dead is not None else next(k for k, p in enumerate(pos) if p == (sum(pos) > len(pos) // 2))
+            saved = [k for k, x in enumerate(self.store) if x["saved"]]
+            if not saved:
+                if self.path is not None:
+                    self.dump(*self.unsaved())
+                saved = list(range(len(self.store)))
+            pos = [1 in self.store[k]["lab"].values() for k in saved]
+            dead = next((k for k in saved if self.live and not any(t in self.live for t in self.store[k]["lab"])), None)
+            victim = dead if dead is not None else saved[next(j for j, p in enumerate(pos) if p == (sum(pos) > len(pos) // 2))]
             del self.store[victim]
 
     def save(self):
-        with self.saving:
-            self.last = time.time()
-            self.write()
+        self.last = time.time()
+        self.write()
 
     def write(self):
         with self.lock:
@@ -672,6 +698,10 @@ class Labeller:
         return new, objs
 
     def dump(self, new, objs):
+        with self.saving:
+            self.dump_(new, objs)
+
+    def dump_(self, new, objs):
         if new and self.path is not None:
             self.part(self.path, **({} if self.compact else {"cur": np.stack([s["cur"] for s in new]), "prev": np.stack([s["prev"] for s in new])}), lab=np.array([json.dumps(s["lab"]) for s in new]),
                       why=np.array([s["why"] for s in new]), ctx=np.array([s["ctx"] for s in new]), src=np.array([s["src"] for s in new]), kinds=np.array(json.dumps(self.kinds)),
@@ -690,8 +720,25 @@ class Labeller:
             np.savez(fh, **arrays)
         os.replace(tmp, out)
         self.seen.add(str(out.resolve()))
-        for f in have[:max(0, len(have) + 1 - self.parts)]:
-            f.unlink(missing_ok=True)
+        rows = self.disk.setdefault(str(d), {})
+        rows[str(out)] = len(arrays["src"])
+        for f in have:
+            if str(f) not in rows:
+                try:
+                    with np.load(f) as z:
+                        rows[str(f)] = len(z["src"])
+                except Exception:
+                    rows[str(f)] = 0
+        keep = 4 * (self.cap if d == self.path else self.ocap)
+        for f in have:
+            if sum(rows.values()) - rows.get(str(f), 0) < keep:
+                break
+            try:
+                f.unlink(missing_ok=True)
+                rows.pop(str(f), None)
+                self.seen.discard(str(f.resolve()))
+            except OSError:
+                pass
 
     def load_objects(self):
         for f in sorted(self.objects.glob("*/part_*.npz")):
@@ -755,7 +802,7 @@ class Labeller:
 
 class Chain:
     def __init__(self, n, s2=None, brief="", run=None, chain=None, judge=None, stores=(), taken=(), share=(), device="cuda", rate=40, base=1 / 30, hold=3, lag=20, band=0.3, cool=50, top=32.0, seed=0, embedder=embed,
-                 objects=(), pw=2.0, ph=48.0, gamma=1.0, boxes=0.5, flip=mirror, compact=True, verify=False, recent=100, probe=0, warm=False, ahead=0, strong=None, strong_min=32.0, stall=48.0, earn=100.0, keep_strong=500):
+                 objects=(), pw=2.0, ph=48.0, gamma=1.0, boxes=0.5, flip=mirror, compact=True, verify=False, recent=100, probe=0, warm=False, ahead=0, strong=None, strong_min=32.0, stall=48.0, earn=100.0, keep_strong=500, most=16):
         self.n, self.s2, self.brief, self.dev, self.run = n, s2, brief, torch.device(device), Path(run) if run else None
         self.base, self.need, self.lag, self.band, self.cool, self.top, self.embedder = base, hold, lag, band, cool, top, embedder
         self.verify, self.pending, self.recent, self.seen, self.probe = verify, [None] * n, recent, np.full((n, 0), -10 ** 9), probe
@@ -783,7 +830,10 @@ class Chain:
         if not taken and self.run is not None and (self.run / "taken.json").exists():
             t = json.loads((self.run / "taken.json").read_text())
             envs = [list(x) for x in t["envs"]] if "envs" in t else [list(t["taken"])] * n
-            envs, self.by = (envs if len(envs) == n else None), dict(t.get("by", {}))
+            if len(envs) != n:
+                common = Counter(tuple(x) for x in envs).most_common(1)[0][0]
+                envs = [list(common)] * n
+            self.by = {k: v for k, v in t.get("by", {}).items()} | {k: "stars" for x in envs for k in x if k not in t.get("by", {})}
         self.taken = envs or [list(taken)] * n
         self.chains, self.asks, key = [], {}, Counter(frozenset(t) for t in self.taken).most_common(1)[0][0]
         chain = json.loads(Path(chain).read_text()) if isinstance(chain, (str, Path)) else chain
@@ -791,6 +841,8 @@ class Chain:
             old = [json.loads(x) for x in (self.run / "chains.jsonl").read_text().splitlines() if x.strip()]
             chain = next((c for c in reversed(old) if frozenset(c.get("taken", ())) == key), old[-1] if old else None)
             key = frozenset(chain.get("taken", key)) if chain else key
+        if chain is not None:
+            chain = repair(chain, self.known(), most) or chain
         chain = chain or (author(s2, brief, sorted(key), objects=self.known()) if s2 is not None else None)
         if chain is None:
             raise RuntimeError("System 2 wrote no chain")
@@ -803,13 +855,15 @@ class Chain:
         self.strong, self.strong_min, self.strong_n, self.strong_no, self.strong_null = strong, strong_min, 0, 0, 0
         self.strong_files = deque(maxlen=max(keep_strong, 1))
         self.past, self.follow, self.last_hit = [deque(maxlen=30) for _ in range(n)], 100, np.full((n, 0), -10 ** 9)
-        self.last_fire, self.fired, self.born, self.fresh = np.full((n, 16), -10 ** 9), [{} for _ in range(n)], np.zeros(n, int), np.ones(n, bool)
+        self.last_fire, self.fired, self.born, self.fresh = np.full((n, most), -10 ** 9), [{} for _ in range(n)], np.zeros(n, int), np.ones(n, bool)
+        self.cid, self.stage, self.age, self.wait, self.hold = np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros((n, most), int)
         self.asks[key] = self.add(chain, key)
-        self.cid, self.stage, self.age, self.wait, self.hold = np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros((n, 16), int)
         self.smax, self.naming, self.reads, self.lost = np.full(n, -1), [], [], 0
+        self.kept, self.checks, self.checked, self.recheck = {}, [], np.zeros(n, int), 6000
+        if self.run is not None and (self.run / "taken.json").exists():
+            self.kept = dict(json.loads((self.run / "taken.json").read_text()).get("kept", {}))
         self.rev = None
-        self.ring, self.frames, self.t, self.head, self.fitting = None, [None] * (lag + 1), 0, (None, {}, np.zeros(0)), False
-        self.trig = np.zeros(0)
+        self.ring, self.frames, self.t, self.head, self.fitting = None, [None] * (lag + 1), 0, (None, {}, np.zeros(0), np.zeros(0)), False
         if judge:
             self.set(Judge.load(judge, self.dev))
 
@@ -818,31 +872,41 @@ class Chain:
 
     def add(self, c, key):
         c = {k: c[k] for k in ("star", "where", "conditions", "why")} | {"key": key, "goal": self.embedder([q["text"] for q in c["conditions"]]), "lives": 0, "ticks": 0, "reached": np.zeros(len(c["conditions"]), int),
-                                                                         "obj": self.index(c["conditions"]), "best": 0, "best_tick": 0, "rises": 0}
+                                                                         "obj": self.index(c["conditions"]), "best": 0, "best_tick": 0, "rises": 0, "forget": list(c.get("forget", ())), "kept": c.get("kept")}
         c["context"] = f"The agent's objective is {json.dumps(c['star'])} in {c['where']}; its steps: " + "; ".join(q["text"] + (f" (object: {q['object']})" if q.get("object") else "") for q in c["conditions"]) + ". "
         for o in dict.fromkeys(q.get("object") for q in c["conditions"]):
             if o and o not in self.names:
                 self.lab.want(o, [q["text"] for q in c["conditions"] if q.get("object") == o and q["kind"] != "counter"])
         self.chains.append(c)
-        if len(c["conditions"]) > self.hold.shape[1] if hasattr(self, "hold") else False:
+        k = len(self.chains) - 1
+        if len(c["conditions"]) > self.hold.shape[1]:
             self.hold = np.concatenate([self.hold, np.zeros((self.n, len(c["conditions"]) - self.hold.shape[1]), int)], 1)
             self.last_fire = np.concatenate([self.last_fire, np.full((self.n, len(c["conditions"]) - self.last_fire.shape[1]), -10 ** 9)], 1)
         if self.run is not None:
             self.run.mkdir(parents=True, exist_ok=True)
             with open(self.run / "chains.jsonl", "a") as fh:
-                fh.write(json.dumps({k: c[k] for k in ("star", "where", "conditions", "why")} | {"taken": sorted(key), "index": len(self.chains) - 1}) + "\n")
-        self.lab.live = {self.chains[k]["context"] for k in set(self.cid.tolist()) | {len(self.chains) - 1}} if hasattr(self, "cid") else {c["context"]}
-        return len(self.chains) - 1
+                fh.write(json.dumps({q: c[q] for q in ("star", "where", "conditions", "why")} | {"taken": sorted(key), "index": k}) + "\n")
+        self.alive_chains(set(self.cid.tolist()) | {k})
+        return k
+
+    def alive_chains(self, ids):
+        self.lab.live = {q["text"] for j in ids for q in self.chains[j]["conditions"] if q["kind"] != "counter"}
+        self.lab.live_objs = {q["object"] for j in ids for q in self.chains[j]["conditions"] if q.get("object")}
+        with self.lab.lock:
+            for k, o in self.lab.objs.items():
+                if k not in self.lab.live_objs and len(o["rows"]) > 200:
+                    del o["rows"][:len(o["rows"]) - 200]
 
     def index(self, conds):
-        return np.array([self.names.index(q["object"]) if q.get("object") in self.names else -2 if q.get("object") else -1 for q in conds])
+        new = list(dict.fromkeys(q["object"] for q in conds if q.get("object") and q["object"] not in self.names))
+        return np.array([self.names.index(q["object"]) if q.get("object") in self.names else -2 - new.index(q["object"]) if q.get("object") else -1 for q in conds])
 
     def known(self):
         return list(dict.fromkeys(self.names + list(self.lab.objs)))
 
     def set(self, judge):
-        self.head = (judge, {t: k for k, t in enumerate(judge.texts)}, np.asarray(judge.thr, float))
-        self.trig = np.minimum(np.asarray(getattr(judge, "trig", judge.thr), float), self.head[2])
+        thr = np.asarray(judge.thr, float)
+        self.head = (judge, {t: k for k, t in enumerate(judge.texts)}, thr, np.minimum(np.asarray(getattr(judge, "trig", judge.thr), float), thr))
 
     def revise(self):
         if self.s2 is None or self.rev is not None:
@@ -851,15 +915,27 @@ class Chain:
         sheet = films(self.run / "episodes") if self.run is not None else None
         self.rev = (c["key"], ask_author(self.strong or self.s2, self.brief, sorted(c["key"]), self.notes(c), keep=c["star"], objects=self.known(), films=sheet))
 
-    def record(self, i, name, how):
-        if norm(name) in {norm(t) for t in self.taken[i]}:
+    def record(self, i, name, how, where="", kept=None):
+        name = scoped(name, where)
+        if within(name, self.taken[i]):
             return False
         self.taken[i] = self.taken[i] + [name]
         self.by[name] = how
+        if kept:
+            self.kept[name] = kept
         c = self.chains[self.cid[i]]
         c["best_tick"] = c["ticks"]
         self.keep()
         return True
+
+    def forget(self, i, names):
+        before = len(self.taken[i])
+        self.taken[i] = [t for t in self.taken[i] if not within(t, names)]
+        self.lost += before - len(self.taken[i])
+        return before != len(self.taken[i])
+
+    def which(self, c):
+        return next(k for k, x in enumerate(self.chains) if x is c)
 
     def poll(self):
         if self.built != self.ver:
@@ -875,9 +951,21 @@ class Chain:
                 a = None
             name = " ".join(str(a.get("star") or "").split())[:80] if isinstance(a, dict) and a.get("sure") is True else ""
             if name:
-                self.record(i, name, c["conditions"][-1].get("counter") or "stars")
+                self.record(i, name, c["conditions"][-1].get("counter") or "stars", a.get("where") or "")
             else:
                 c["rises"] += 1
+        for x in [x for x in self.checks if x[2].done()]:
+            self.checks.remove(x)
+            i, names, f = x
+            try:
+                a = f.result()
+            except Exception:
+                a = None
+            holds = a.get("holds") if isinstance(a, dict) else None
+            if isinstance(holds, list) and len(holds) == len(names):
+                gone = [nm for nm, h in zip(names, holds) if tri(h) == 0]
+                if gone and self.forget(i, gone):
+                    self.keep()
         for x in [x for x in self.reads if x[1].done()]:
             self.reads.remove(x)
             i, f = x
@@ -887,12 +975,13 @@ class Chain:
                 a = None
             if not (isinstance(a, dict) and a.get("shown") is True):
                 continue
-            earned, unearned = parse_names(a, "earned"), {norm(u) for u in parse_names(a, "unearned")}
+            level = a.get("level") if isinstance(a.get("level"), str) else ""
+            earned, unearned = [scoped(e, level) for e in parse_names(a, "earned")], [scoped(u, level) for u in parse_names(a, "unearned")]
             before = list(self.taken[i])
-            self.taken[i] = [t for t in self.taken[i] if norm(t) not in unearned]
+            self.taken[i] = [t for t in self.taken[i] if not within(t, unearned)]
             self.lost += len(before) - len(self.taken[i])
             for e in earned:
-                if norm(e) not in {norm(t) for t in self.taken[i]}:
+                if not within(e, self.taken[i]):
                     self.taken[i], self.by[e] = self.taken[i] + [e], "listed"
             if self.taken[i] != before:
                 self.keep()
@@ -913,8 +1002,17 @@ class Chain:
             if isinstance(a, Future):
                 if not a.done():
                     continue
-                c = repair(a.result(), self.known())
+                try:
+                    c = repair(a.result(), self.known())
+                except Exception:
+                    c = None
                 a = self.asks[key] = self.add(c, key) if c else time.time()
+                if c and c["forget"]:
+                    for j in range(self.n):
+                        if self.key(j) == key and self.forget(j, c["forget"]):
+                            self.asks[self.key(j)] = a
+                    self.keep()
+                    continue
             if isinstance(a, int):
                 if a != self.cid[i]:
                     self.restart(i, a)
@@ -925,7 +1023,7 @@ class Chain:
         self.debt[i] += self.bank[i] + self.pw * self.phi[i]
         self.cid[i], self.stage[i], self.hold[i], self.bank[i], self.phi[i], self.paid[i], self.fired[i] = k, 0, 0, 0.0, 0.0, set(), {}
         self.last_fire[i] = -10 ** 9
-        self.lab.live = {self.chains[j]["context"] for j in set(self.cid.tolist())}
+        self.alive_chains(set(self.cid.tolist()))
 
     def __call__(self, patches, frames, hud, d, alive, reset=None):
         n, L = self.n, self.lag + 1
@@ -933,7 +1031,7 @@ class Chain:
         reset = d if reset is None else np.asarray(reset, bool)
         hud = hud or {}
         picks, star, stars = np.asarray(hud.get("picks", np.zeros(n, int))), np.asarray(hud.get("star", np.zeros(n, bool)), bool), np.asarray(hud.get("stars", np.full(n, -1)))
-        rise, entry = np.asarray(hud.get("rise", picks)), np.asarray(hud.get("entry", np.zeros(n, bool)), bool)
+        rise, entry, star_frame = np.asarray(hud.get("rise", picks)), np.asarray(hud.get("entry", np.zeros(n, bool)), bool), hud.get("star_frame") or {}
         self.poll()
         if self.ring is None:
             self.ring = torch.zeros((L,) + tuple(patches.shape), dtype=torch.float16, device=patches.device)
@@ -952,14 +1050,21 @@ class Chain:
                 ring = [f for _, f in self.past[i]][-20::2]
                 if len(ring) >= 2:
                     self.reads.append((i, asker.ask(PROGRESS.format(game=self.lab.game, n=len(ring), step=2), [strip(ring, [f"-{2 * (len(ring) - k)} s" for k in range(len(ring))])], key="progress", effort="medium")))
-        judge, col, thr = self.head
+            for i in np.flatnonzero(alive & (self.t - self.checked >= self.recheck)):
+                names = [t for t in self.taken[i] if t in self.kept]
+                ring = [f for _, f in self.past[i]][-20::2]
+                self.checked[i] = self.t
+                if names and len(ring) >= 2 and not any(x[0] == i for x in self.checks):
+                    facts = "; ".join(f"{k + 1}. {self.kept[t]}" for k, t in enumerate(names))
+                    self.checks.append((i, names, asker.ask(KEPT.format(game=self.lab.game, n=len(ring), step=2, facts=facts), [strip(ring, [f"-{2 * (len(ring) - k)} s" for k in range(len(ring))])], key="kept", effort="medium")))
+        judge, col, thr, trig = self.head
         with torch.no_grad():
             prob = torch.sigmoid(judge(patches, prev).float()).cpu().numpy() if judge is not None else None
         self.program_facts = {text: prob[:, j] for text, j in col.items()} if prob is not None else {}
         if prob is not None:
             if self.last_hit.shape[1] != prob.shape[1]:
                 self.last_hit = np.full((n, prob.shape[1]), -10 ** 9)
-            self.last_hit[prob >= np.where(np.isfinite(thr), thr, self.trig)[None, :prob.shape[1]]] = self.t
+            self.last_hit[prob >= np.where(np.isfinite(thr), thr, trig)[None, :prob.shape[1]]] = self.t
         r, ev, goal = np.zeros(n, np.float32), np.zeros(n, bool), np.zeros((n, self.chains[0]["goal"].shape[1]), np.float32)
         confirmed = []
         spots = self.spots
@@ -1019,7 +1124,7 @@ class Chain:
                             self.wait[i] = self.cool
                     if hit:
                         fired.append(k)
-                if self.verify and self.probe and len(self.probes[i]) < 3 and self.wait[i] <= 0 and not d[i] and self.near[i] >= 0.5 and self.lab.s2 is not None:
+                if self.verify and self.probe and len(self.probes[i]) < 3 and self.wait[i] <= 0 and not d[i] and (self.near[i] >= 0.5 or self.t - self.last_fire[i].max() <= self.follow) and self.lab.s2 is not None:
                     ks = [k for k in nxt if self.grounded(i, c, k) and self.chained(i, c, k) and self.follows(i, c, k, col)
                           and (conds[k]["kind"] == "frame" or self.age[i] > self.lag) and k not in [x[1] for x in self.probes[i] + [self.pending[i] or (0, -1)]]]
                     if ks:
@@ -1069,7 +1174,8 @@ class Chain:
                     self.smax[i] = int(stars[i])
                 elif 0 <= self.smax[i] < stars[i]:
                     if asker is not None:
-                        self.naming.append((i, c, asker.ask(NAME.format(game=self.lab.game, counter="stars", star=json.dumps(c["star"])), [board([(frames[i], before[i] if before is not None else frames[i])], True)], key="name", effort="medium")))
+                        now = unjpg(star_frame[i]) if star_frame.get(i) else frames[i]
+                        self.naming.append((i, c, asker.ask(NAME.format(game=self.lab.game, counter="stars", star=json.dumps(c["star"])), [board([(now, before[i] if before is not None and not star_frame.get(i) else now)], True)], key="name", effort="medium")))
                     else:
                         c["rises"] += 1
                     c["best_tick"] = c["ticks"]
@@ -1088,8 +1194,12 @@ class Chain:
         self.last_fire[i, k] = self.t
 
     def keep(self):
-        if self.run is not None:
-            (self.run / "taken.json").write_text(json.dumps({"envs": [list(t) for t in self.taken], "by": {k: v for k, v in self.by.items() if any(k in t for t in self.taken)}, "stars": [int(x) for x in self.smax]}))
+        if self.run is None:
+            return
+        try:
+            (self.run / "taken.json").write_text(json.dumps({"envs": [list(t) for t in self.taken], "by": {k: v for k, v in self.by.items() if any(k in t for t in self.taken)}, "kept": {k: v for k, v in self.kept.items() if any(k in t for t in self.taken)}, "stars": [int(x) for x in self.smax]}))
+        except OSError as e:
+            print(json.dumps({"keep_error": str(e)[:200]}), flush=True)
 
     def pay(self, c, k):
         if k == len(c["conditions"]) - 1:
@@ -1148,11 +1258,12 @@ class Chain:
                 self.strong_no += 1
                 return False
         if not f.cancelled() and f.result() == 1:
-            if k == len(c["conditions"]) - 1 and c["conditions"][k]["kind"] == "clip" and (self.strong is None or held is not None):
-                self.record(i, c["star"], "clip")
-            confirmed.append((i, self.t - tick, pay, same))
+            final = k == len(c["conditions"]) - 1 and c["conditions"][k]["kind"] == "clip" and (self.strong is None or held is not None)
+            if final:
+                self.record(i, c["star"], "clip", c["where"], c.get("kept"))
+            confirmed.append((i, self.t - tick, pay, same or final))
             if same:
-                self.bank[i] += pay if k not in self.paid[i] else 0.0
+                self.bank[i] += pay if k not in self.paid[i] and not final else 0.0
                 self.paid[i].add(k)
                 if cand is not None and cand[0] >= 0:
                     self.anchor[i][cand[0]] = (*cand[1:3], self.t)
@@ -1183,7 +1294,7 @@ class Chain:
 
     def chained(self, i, c, k):
         o = int(c["obj"][k])
-        first = next((j for j in range(len(c["conditions"])) if c["obj"][j] == o), k) if o >= 0 else k
+        first = next((j for j in range(len(c["conditions"])) if c["obj"][j] == o), k) if o != -1 else k
         prev = [j for j in range(first) if c["obj"][j] != -1 and c["obj"][j] != o]
         if not prev:
             return True
@@ -1312,7 +1423,7 @@ class Chain:
         return (self.stage > 1) & (self.stage >= best[self.cid])
 
     def stats(self):
-        judge, col, thr = self.head
+        judge, col, thr, _ = self.head
         rows = []
         for ci in np.unique(self.cid):
             c = self.chains[ci]
@@ -1334,7 +1445,7 @@ class Chain:
         for k, q in enumerate(c["conditions"]):
             p = self.lab.precision(q["text"])
             rows.append(f"{k + 1}. {q['text']}: {c['reached'][k]} ({c['reached'][k] / h:.1f} per hour)" + (f", audited precision {p:.2f}" if p is not None else "") + (", suspended" if self.lab.suspended(q["text"]) else ""))
-        envs = [i for i in range(self.n) if self.cid[i] == self.chains.index(c)]
+        envs = [i for i in range(self.n) if self.cid[i] == self.which(c)]
         unnamed = max(int(self.smax[envs].max()) - len([t for t in self.taken[envs[0]] if self.by.get(t) in ("stars", "listed")]), 0) if envs and self.smax[envs].max() >= 0 else 0
         extra = f" The counter rose {c['rises']} times without the earned reward being identified; {unnamed} counted rewards are not in the earned list." if c["rises"] or unnamed else ""
         return (f"chain for {c['star']}: {c['lives']} lives in {c['ticks'] / 36000:.1f} env-hours, no new condition reached for {(c['ticks'] - c['best_tick']) / 36000:.1f} env-hours; lives reaching each condition: "

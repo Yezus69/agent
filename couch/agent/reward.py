@@ -35,16 +35,17 @@ class Task:
         self.rval = {k: np.full(n, -1) for k in self.agree}
         self.same = {k: np.zeros(n, int) for k in self.agree}
         self.val = {k: np.full(n, -1) for k in self.agree}
-        self.smax, self.coins, self.clock = np.full(n, -1), np.full(n, -1), np.full(n, -1)
+        self.smax, self.coins, self.clock, self.conf, self.ask_due = np.full(n, -1), np.full(n, -1), np.full(n, -1), np.full(n, -1), np.ones(n, bool)
         self.t, self.at, self.picks, self.valid, self.starred = np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool)
         self.deaths, self.window = 0, []
-        self.hud = {"picks": np.zeros(n, int), "rise": np.zeros(n, int), "star": np.zeros(n, bool), "stars": np.full(n, -1), "entry": np.zeros(n, bool), "late": np.zeros(n, int)}
+        self.hud = {"picks": np.zeros(n, int), "rise": np.zeros(n, int), "star": np.zeros(n, bool), "stars": np.full(n, -1), "entry": np.zeros(n, bool), "late": np.zeros(n, int), "star_frame": {}}
 
     def reset(self, i):
         for k in self.agree:
             self.prev[k][i], self.val[k][i], self.same[k][i], self.rval[k][i] = -1, -1, 0, -1
+        self.conf[i], self.ask_due[i] = -1, True
         if self.referee is not None:
-            self.referee.override.pop(i, None)
+            self.referee.reset(i)
         self.on[i], self.onrun[i], self.offrun[i], self.smax[i], self.bank[i], self.due[i], self.entered[i], self.coins[i] = False, 0, 0, -1, 0, False, False, -1
 
     def __call__(self, env, frames, patches, d):
@@ -70,19 +71,25 @@ class Task:
         for k, need in self.agree.items():
             self.same[k] = np.where((raw[k] == self.prev[k]) & (raw[k] >= 0), self.same[k] + 1, 1)
             new[k] = np.where(self.same[k] >= need, raw[k], self.val[k])
-        late = np.zeros(len(d), int)
+        late, confirmed, frame_at = np.zeros(len(d), int), np.zeros(len(d), bool), {}
+        self.black = frames[:, ::8, ::8].mean((1, 2, 3)) < self.dark
         if self.referee is not None:
-            for i, k, _, strong, back in self.referee.poll(self.clock):
-                if k == "stars" and strong > self.smax[i] >= 0:
-                    late[i] = back
+            for i, k, _, strong, back, b in self.referee.poll(self.clock):
+                if k is None:
+                    self.ask_due[i] = True
+                elif k == "stars" and not d[i]:
+                    if 0 <= self.conf[i] < strong:
+                        confirmed[i], late[i], frame_at[i] = True, back, b
+                    self.conf[i] = strong
             raw_new = {k: new[k].copy() for k in self.referee.keys}
             for k in self.referee.keys:
                 new[k] = np.array([self.referee.value(i, k, int(v)) for i, v in enumerate(new[k])])
-            for i in np.flatnonzero(~d & np.any([(raw_new[k] != self.rval[k]) & (raw_new[k] >= 0) & (self.rval[k] >= 0) for k in self.referee.keys], 0)):
-                self.referee.offer(int(i), frames[i], {k: int(new[k][i]) for k in self.referee.keys}, {k: int(raw_new[k][i]) for k in self.referee.keys}, int(self.clock[i]))
+            changed = ~d & np.any([(raw_new[k] != self.rval[k]) & (raw_new[k] >= 0) & (self.rval[k] >= 0) for k in self.referee.keys], 0)
+            for i in np.flatnonzero(changed | (self.ask_due & self.shown & ~self.black & ~d)):
+                if self.referee.offer(int(i), frames[i], {k: int(new[k][i]) for k in self.referee.keys}, {k: int(raw_new[k][i]) for k in self.referee.keys}, int(self.clock[i]), force=bool(self.ask_due[i])):
+                    self.ask_due[i] = False
             for k in self.referee.keys:
                 self.rval[k] = raw_new[k]
-        self.black = frames[:, ::8, ::8].mean((1, 2, 3)) < self.dark
         c = np.asarray(v["course"], bool) & (raw["coins"] >= 0) & ~self.black & ~d
         self.onrun, self.offrun = np.where(c, self.onrun + 1, 0), np.where(c, 0, self.offrun + 1)
         was = self.on.copy()
@@ -100,8 +107,9 @@ class Task:
         picks = np.minimum(gained, self.cap)
         self.coins = np.where(ok, cv, self.coins)
         st = new["stars"]
-        starev = (st >= 0) & (self.smax >= 0) & (st > self.smax)
+        starev = confirmed if self.referee is not None else (st >= 0) & (self.smax >= 0) & (st > self.smax)
         self.smax = np.where(st >= 0, np.maximum(self.smax, st), self.smax)
+        self.ask_due |= stop
         lv = new["lives"]
         self.deaths += int(((lv >= 0) & (self.val["lives"] >= 0) & (lv < self.val["lives"])).sum())
         self.starred |= starev
@@ -134,7 +142,8 @@ class Task:
             self.close(i, bool(dark[i]))
             new["coins"][i], raw["coins"][i], self.same["coins"][i] = -1, -1, 0
         self.val, self.prev = new, raw
-        self.hud = {"picks": np.asarray(picks, int).copy(), "rise": np.asarray(gained, int).copy(), "star": starev.copy(), "stars": new["stars"].copy(), "entry": start.copy(), "late": np.where(starev, late, 0)}
+        shown_stars = np.where(self.conf >= 0, self.conf, -1) if self.referee is not None else new["stars"]
+        self.hud = {"picks": np.asarray(picks, int).copy(), "rise": np.asarray(gained, int).copy(), "star": starev.copy(), "stars": shown_stars.copy(), "entry": start.copy(), "late": np.where(starev, late, 0), "star_frame": frame_at}
         return r.astype(np.float32), stop | d, self.on.copy()
 
     def close(self, i, dark):

@@ -118,10 +118,12 @@ class Milestones:
         if time.time() - self.last >= self.every:
             self.flush()
 
-    def save(self, i, censored):
+    def save(self, i, censored, keep=40):
         if self.trace[i]:
             r = np.array(self.trace[i])
             np.savez(self.path.parent / "eval_trace" / f"e{i:02d}_{self.traced[i]:05d}.npz", censored=censored, **{k: r[k] for k in r.dtype.names if k in ("level", "area", "flags", "stars", "x", "y", "z", "fvel", "action", "health", "face_yaw", "cam_yaw", "cam", "focus")})
+            for old in sorted((self.path.parent / "eval_trace").glob(f"e{i:02d}_?????.npz"))[:-keep]:
+                old.unlink(missing_ok=True)
         self.trace[i], self.traced[i] = [], self.traced[i] + 1
 
     def close(self):
@@ -209,6 +211,7 @@ def arguments():
     p.add_argument("--teach-w", type=float, default=0.5)
     p.add_argument("--shuffle-memory", action="store_true", help="control: every success kept in the permanent memory is replaced by an earlier window of the same length from the same env, ending before the event")
     p.add_argument("--program-model", default="gpt-6.1-sol")
+    p.add_argument("--avatar", default="runs/s2/spot/mario_v2.pt", help="program: the avatar feet head (a Spot fitted on System 2's boxes of own frames)")
     return p
 
 
@@ -221,9 +224,9 @@ if __name__ == "__main__":
         p.error("--learn needs --task")
     if args.resume:
         run = Path(args.run)
-        args.policy = args.policy if args.policy and Path(args.policy).exists() else str(run / "policy.pt")
-        args.judge = args.judge or (str(run / "judge.pt") if (run / "judge.pt").exists() else None)
-        args.chain = args.chain or ("ask" if (run / "chains.jsonl").exists() else None)
+        args.policy = str(run / "policy.pt") if (run / "policy.pt").exists() else args.policy
+        args.judge = str(run / "judge.pt") if (run / "judge.pt").exists() else args.judge
+        args.chain = "ask" if (run / "chains.jsonl").exists() else args.chain
     if args.chain and not args.task:
         p.error("--chain needs --task")
     if args.verify and not args.chain:
@@ -318,7 +321,7 @@ if __name__ == "__main__":
             from couch.agent.spot import Spot
 
             coach = Coach(S2(model=args.program_model, effort="high", log=str(run / "program_s2.jsonl"), timeout=900), yaml.safe_load(Path(args.brief).read_text())["brief"].strip(), chain, env.buttons) if not args.no_s2 else None
-            program = Runner(env.n, env.buttons, run / "program", args.rho, args.seed, See(Spot("runs/s2/spot/mario_v2.pt", "cuda")), coach, args.revise_program)
+            program = Runner(env.n, env.buttons, run / "program", args.rho, args.seed, See(Spot(args.avatar, "cuda")), coach, args.revise_program)
             if args.program_src and not program.versions:
                 program.add(Path(args.program_src).read_text())
             if coach and not program.versions:
