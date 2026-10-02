@@ -27,10 +27,20 @@ the honest reading is "no transfer shown", not "transfer refuted").
 Review of the day's diff (two Opus readers, fixed in f482f50): the shuffled control's 600-tick windows never fit its non-overlap check (it stored
 nothing); program-win segments could end before the credited row; a 0 pay could reach the replay sampler; --pipe off-by-one in the win rows;
 no-anchor strips were out of order. Both arms were restarted on the corrected snapshot ../agent_run64 (f482f50).
-Running (from 23:40 CDT Oct 1; launch: runs/m1/launch.sh <mem|ctl> <pci gpu>; watcher runs/m1/watch.py every 15 min -> runs/m1/watch.jsonl,
-writes STOP on kl_on > 0.3 x3 or disk < 15 GB): A/B permanent memory (runs/m1/mem, GPU 2) vs shuffled control (runs/m1/ctl, GPU 1), 6 h each,
-both from best_1546 + chain_1527 + P3's program pool, --frontier 0.2, --revise 0, programs on (--distill 30, --teach-w 0), then the thinker-off
-eval on new seeds (runs/m1/eval.sh). Expected: memory arm >= 2x control on pounds ON the post per course episode and
+A/B (from 23:30/23:40 CDT Oct 1, ../agent_run64; launch runs/m1/launch.sh; watcher runs/m1/watch.py): permanent memory (runs/m1/mem, GPU 2) vs
+shuffled control (runs/m1/ctl, GPU 1), both from best_1546 + chain_1527 + P3's program pool, --frontier 0.2, --revise 0, programs on.
+KILLED at 3 h by the pre-registered rule (02:50 Oct 2): telemetry pounds ON the post per course episode 3/43 = 0.07 (memory) vs 6/47 = 0.128
+(control), 1 release each, 0 stars; kl_on 0.03-0.09 both; near-post ticks ~304 per course episode both; memory arm sil_adv 8.7 (the replay had
+a strong signal: 43 tier-32 'stands on top' segments, 43 tier-18 red-coin segments, 2 'beside the star') and it still did not pound more; the
+memory arm stood under the star in 7 course episodes (parent eval 2) and never jumped high enough. Then the thinker-off evals of both 3 h policies
+(runs/m1/eval_mem, runs/m1/eval_ctl, 12 envs x 50 min, new seeds): PENDING.
+Found by LOOKING at the gate strips (runs/m1/mem/strong/*_5.jpg): the gate detector fires on castle-grounds fences, so the per-life anchor (first
+clear view of the object) is a fence by the moat, and every gate strip/pair is EARLIER = fence, NOW = course: Luna nominated 'gate broken open'
+37/41 times per arm (all false), the strong model rejected all, and the one real release per arm was never credited. Half of all verify calls
+(3,591 of 6,835) were gate looks. Fix needed (general): an anchor and a probe for an object only count when the object's detection is consistent
+with the chain's stage (the object of a later condition cannot be anchored before the earlier conditions' object has been reached this life) and
+a look-alike detection outside the objective's area must not set the anchor; the strip then starts at the first clear view AFTER the preceding
+condition fired. Expected: memory arm >= 2x control on pounds ON the post per course episode and
 the first two-pound life by System 1 alone. Odds (mine): 30%; a first HUD star within 12 GPU-hours: 10% (the backflip under the star still has to
 be sampled once). Kill at 3 h if < 2x over >= 24 course episodes each, kl_on > 0.3, near-post ticks per episode halve, or runs/ grows > 2 GB/h.
 
