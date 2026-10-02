@@ -1406,18 +1406,19 @@ def test_duplicate_sure_name_records_the_objective_and_forget_rekeys(tmp_path):
     c.set(Fake(2))
     c.by["secret star (slide)"] = "stars"
     assert c.chains[0]["key"] == frozenset({"secret star (slide)"})
+    c.chains[0]["where"] = "slide"
     c.strong = Namer({"star": "secret star", "where": "slide", "sure": True})
     tick(c, stars=(1, 1))
     tick(c, stars=(2, 1))
     tick(c, stars=(2, 1))
-    assert c.taken[0] == ["secret star (slide)", "S (course)"] and c.chains[0]["rises"] == 0
+    assert c.taken[0] == ["secret star (slide)", "S (slide)"] and c.chains[0]["rises"] == 0
     tick(c, stars=(3, 1))
     tick(c, stars=(3, 1))
-    assert c.taken[0] == ["secret star (slide)", "S (course)"] and c.chains[0]["rises"] == 1
+    assert c.taken[0] == ["secret star (slide)", "S (slide)"] and c.chains[0]["rises"] == 1
     s2 = VerifyS2()
     c.s2, c.strong = s2, None
     tick(c)
-    assert len(s2.jobs) == 1 and "Already earned: S (course), secret star (slide)" in s2.jobs[0][1]
+    assert len(s2.jobs) == 1 and "Already earned: S (slide), secret star (slide)" in s2.jobs[0][1]
     s2.jobs[0][3].set_result(dict(CHAIN, star="T", forget=["S"]))
     tick(c)
     assert c.taken[0] == ["secret star (slide)"] and c.chains[1]["key"] == frozenset({"secret star (slide)"}) and c.asks[frozenset({"secret star (slide)"})] == 1
@@ -1425,3 +1426,29 @@ def test_duplicate_sure_name_records_the_objective_and_forget_rekeys(tmp_path):
     assert c.cid.tolist() == [1, 1] and len(s2.jobs) == 1
     c.refund(0, 5.0)
     assert c.bank[0] == 0.0
+
+
+def test_same_text_different_object_gets_its_own_column():
+    c, j = rig()
+    other = dict(CHAIN, star="T", conditions=[dict(CHAIN["conditions"][0], object="the lever"), dict(CHAIN["conditions"][1], object="the lever")] + CHAIN["conditions"][2:])
+    c.chains[0]["conditions"][0]["object"], c.chains[0]["conditions"][1]["object"] = "the door", None
+    k = c.add(other, frozenset({"X"}))
+    assert [q["text"] for q in c.chains[k]["conditions"]] == ["a (the lever)", "b (the lever)", "two coins", "star"]
+    again = c.add(dict(CHAIN, star="U"), frozenset({"Y"}))
+    assert [q["text"] for q in c.chains[again]["conditions"][:2]] == ["a", "b"]
+
+
+def test_duplicate_name_from_another_area_does_not_credit_the_objective():
+    c, j = rig()
+    c.taken[0] = ["secret star (slide)"]
+    c.by["secret star (slide)"] = "stars"
+    c.strong = Namer({"star": "secret star", "where": "slide", "sure": True})
+    c.chains[0]["where"] = "fortress"
+    tick(c, stars=(1, 0))
+    tick(c, stars=(2, 0))
+    tick(c, stars=(2, 0))
+    assert c.taken[0] == ["secret star (slide)"] and c.chains[0]["rises"] == 1
+    c.chains[0]["where"] = "slide"
+    tick(c, stars=(3, 0))
+    tick(c, stars=(3, 0))
+    assert c.taken[0] == ["secret star (slide)", "S (slide)"]

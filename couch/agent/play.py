@@ -130,8 +130,8 @@ class Recorder:
 
 
 def log(run, row):
-    print(json.dumps(row), flush=True)
     try:
+        print(json.dumps(row), flush=True)
         with open(Path(run) / "log.jsonl", "a") as fh:
             fh.write(json.dumps(row) + "\n")
     except OSError:
@@ -223,7 +223,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     a = program.credit(int(i), ptick - 1 - int(task.hud["late"][i]), reward)
                     program_hits[i], program_pay[i] = bool(a) and reward > 0, reward
                     if a and distill and task.hud["star"][i]:
-                        wins.append((i, a, 0))
+                        wins.append((i, a, int(task.hud["late"][i])))
             st, bt, v, h2 = actor.step(tok, prev, goal, h)
             near = chain.near >= 0.5 if chain is not None else np.ones(n, bool)
             fl = torch.as_tensor(np.where(chain.frontier() if chain is not None else np.zeros(n, bool), getattr(net, "frontier", 0.0), getattr(net, "floor", 0.0)), device=dev, dtype=torch.float32)
@@ -248,9 +248,8 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     back = int(task.hud["late"][i])
                     if not ppo.late(i, back, task.star):
                         log(run, {"late_missed": {"env": int(i), "back": back, "reward": float(task.star), "star": True}})
-                        back = 0
                         ppo.late(i, 0, task.star)
-                    ppo.keep(i, keep, back, task.star)
+                    ppo.keep(i, keep, min(back, max(len(ppo.history) - 1, 0)), task.star)
                 for i, back, reward, same, final in confirmations:
                     if not same:
                         continue
@@ -292,7 +291,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                         ppo.keep(i, keep, 0, max(float(r[i]), 1.0))
                 if pending is not None and program is not None:
                     for i in np.flatnonzero(program_hits):
-                        ppo.keep(i, keep, 0, max(float(program_pay[i]), 1.0))
+                        ppo.keep(i, keep, min(int(task.hud["late"][i]), max(len(ppo.history) - 1, 0)), max(float(program_pay[i]), 1.0))
                     for i, a, back in wins:
                         n_rows = min(len(rows) - back, pt - back - a["start"], ppo.H)
                         if n_rows > 0:

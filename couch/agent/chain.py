@@ -35,7 +35,7 @@ AUTHOR = ("{brief}\n\nYou are System 2 of this agent. System 1 plays in real tim
           "first seen clearly in this life, judged on frames spanning about the last 10 s (pushed lower, broken, opened, picked up; a change that takes a few seconds to show counts); \"counter\" = a counter rises by gain at once (one pickup). The LAST condition is "
           "the achievement itself as the screen shows it being earned: a counter rising (for a star: the star counter rises by 1) or a clip of the kept change (the key held up, the switch staying pressed, the cannon lid open, the boss gone). "
           "Name every object unambiguously (whose it is or where it is), so no condition can be true of a similar object elsewhere. For the precise interaction write BOTH kinds of step: the avatar's positions and poses that lead into it (on, above or holding the object: facts one frame shows, which the learner can reach by trying), and then each visible change it causes (a clip), which confirms it. Already earned: {taken}.{notes} "
-          "Reply only JSON: {{\"star\": \"<the achievement's name as the game lists it>\", \"where\": \"<course, room or area>\", \"conditions\": [{{\"text\": \"<at most 15 words>\", \"kind\": "
+          "Reply only JSON: {{\"star\": \"<the achievement's name as the game lists it; when the game gives several rewards of one area the same caption, add what earns this one>\", \"where\": \"<course, room or area>\", \"conditions\": [{{\"text\": \"<at most 15 words>\", \"kind\": "
           "\"frame\" or \"clip\" or \"counter\", \"counter\": \"coins\" or \"stars\" or null, \"gain\": <int or null>}}], \"kept\": \"<one frame fact that stays true of the screen for as long as the "
           "game holds this achievement and is false before (the switch sits flat in its base, the door stands open, the star no longer floats at its place), at most 15 words; null if nothing on screen shows it>\", "
           "\"forget\": [<names from the earned list that the game shows it does NOT hold, judging from the outcome of the last chain; usually empty>], \"why\": \"<at most 25 words>\"}}")
@@ -64,8 +64,8 @@ BOX = ("{game}\n\nThis is one 640x480 frame of this agent's own play. Answer JSO
        "box, in pixels of this image, of the \"{name}\" that is nearest to the avatar (the character the player controls); pick the largest one on screen if unsure; "
        "never the icon in the HUD; null if none is visible. n = how many are visible. Be strict: only the object itself.")
 NAME = ("{game}\n\nThe image shows the game screen 2 s EARLIER (left) and NOW (right) of this agent's own play. Its {counter} counter just rose; it was working toward "
-        "{star}. Which reward did it actually just earn? Reply only JSON: {{\"star\": \"<that reward's name as the game lists it>\", \"where\": \"<the course or area it belongs to>\", "
-        "\"sure\": true only if the frames show which one it is, false otherwise}}")
+        "{star}. Which reward did it actually just earn? Reply only JSON: {{\"star\": \"<that reward's name as the game lists it; when several rewards of that area share a caption, add what earns this one>\", "
+        "\"where\": \"<the course or area it belongs to>\", \"sure\": true only if the frames show which one it is, false otherwise}}")
 KEPT = ("{game}\n\nThe image shows {n} frames of this agent's own play, left to right, one every {step} s. Each statement below is about one exact thing of the game (the one named, "
         "where it is), not a similar thing elsewhere; a similar thing elsewhere does not count. For each statement, if the frames clearly show that exact thing, say whether the statement "
         "holds NOW: {facts}. Reply only JSON: {{\"holds\": [<one entry per statement in order: true, false, or null when the frames do not show that exact thing or do not let you tell>]}}")
@@ -894,6 +894,10 @@ class Chain:
         return frozenset(self.taken[i])
 
     def add(self, c, key):
+        used = {q["text"]: q.get("object") for j in set(self.cid.tolist()) for q in self.chains[j]["conditions"]} if self.chains else {}
+        for q in c["conditions"]:
+            if q["kind"] != "counter" and q["text"] in used and used[q["text"]] != q.get("object") and q.get("object"):
+                q["text"] = f"{q['text']} ({q['object']})"[:120]
         c = {k: c[k] for k in ("star", "where", "conditions", "why")} | {"key": key, "goal": self.embedder([q["text"] for q in c["conditions"]]), "lives": 0, "ticks": 0, "reached": np.zeros(len(c["conditions"]), int),
                                                                          "obj": self.index(c["conditions"]), "best": 0, "best_tick": 0, "rises": 0, "forget": list(c.get("forget", ())), "kept": c.get("kept")}
         c["context"] = f"The agent's objective is {json.dumps(c['star'])} in {c['where']}; its steps: " + "; ".join(q["text"] + (f" (object: {q['object']})" if q.get("object") else "") for q in c["conditions"]) + ". "
@@ -981,7 +985,8 @@ class Chain:
                 a = None
             name = " ".join(str(a.get("star") or "").split())[:80] if isinstance(a, dict) and a.get("sure") is True else ""
             how = c["conditions"][-1].get("counter") or "stars"
-            if name and within(scoped(name, a.get("where") or ""), self.taken[i]) and not within(scoped(c["star"], c["where"]), self.taken[i]):
+            where = a.get("where") if isinstance(a.get("where"), str) else ""
+            if name and within(scoped(name, where), self.taken[i]) and not within(scoped(c["star"], c["where"]), self.taken[i]) and (not norm(where) or norm(where) == norm(c["where"])):
                 self.record(i, c["star"], how, c["where"], c.get("kept"))
             elif not (name and self.record(i, name, how, a.get("where") or "")):
                 c["rises"] += 1
@@ -1284,13 +1289,16 @@ class Chain:
                                    ident=IDENT.format(obj=q["object"]) if q.get("object") else "")
                 img = cand[4] if seq else np.asarray(board([(cand[1], cand[3])], True)) if pair else cand[1]
                 if self.run is not None:
-                    (self.run / "strong").mkdir(exist_ok=True)
-                    path = self.run / "strong" / f"{self.t}_{i}_{k}.jpg"
-                    Image.fromarray(np.ascontiguousarray(img)).resize((2 * img.shape[1], 2 * img.shape[0]), Image.NEAREST).save(path, quality=92)
-                    if len(self.strong_files) == self.strong_files.maxlen:
-                        Path(self.strong_files[0]).unlink(missing_ok=True)
-                    self.strong_files.append(str(path))
-                    img = path
+                    try:
+                        (self.run / "strong").mkdir(exist_ok=True)
+                        path = self.run / "strong" / f"{self.t}_{i}_{k}.jpg"
+                        Image.fromarray(np.ascontiguousarray(img)).resize((2 * img.shape[1], 2 * img.shape[0]), Image.NEAREST).save(path, quality=92)
+                        if len(self.strong_files) == self.strong_files.maxlen:
+                            Path(self.strong_files[0]).unlink(missing_ok=True)
+                        self.strong_files.append(str(path))
+                        img = path
+                    except OSError:
+                        pass
                 f.strong = (self.strong.ask(text, [img], key="strong", effort="medium"), text, img, 0)
                 self.strong_n += 1
                 return True
