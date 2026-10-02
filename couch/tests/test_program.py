@@ -231,14 +231,14 @@ def test_top_tier_beats_many_small(tmp_path):
     r.add(SOURCE)
     r.versions[0].update(attempts=1000, wins=900, hist={"0": 100, "1.0": 900})
     r.versions[1].update(attempts=40, wins=2, hist={"0": 38, "8.0": 2})
-    assert r.top() == [0, 2] and r.live() == [1]
+    assert r.top() == {0: 0, 1: 2} and r.live() == [1]
     r.close()
     state = json.loads((tmp_path / "programs.json").read_text())
     for v in state["versions"]:
         del v["hist"]
     (tmp_path / "programs.json").write_text(json.dumps(state))
     back = Runner(1, BUTTONS, tmp_path)
-    assert [(v["attempts"], v["wins"], v["hist"]) for v in back.versions] == [(0, 0, {})] * 2 and back.top() == [0, 0]
+    assert [(v["attempts"], v["wins"], v["hist"]) for v in back.versions] == [(0, 0, {})] * 2 and back.top() == {0: 0, 1: 0}
     back.close()
 
 
@@ -296,7 +296,7 @@ def test_versions_retire_out_of_the_live_pool(tmp_path):
     assert [bool(v.get("retired")) for v in r.versions[:5]] == [False, True, True, True, False] and r.versions[1]["sandbox"] is None and r.versions[0]["sandbox"] is not None
     r.active[0] = None
     r.retire(r.live())
-    assert r.versions[0]["retired"] and r.stats()["retired"] == 4 and len(r.stats()["versions"]) == 16 and len(r.top()) == 20 and r.pool == list(range(4, 20))
+    assert r.versions[0]["retired"] and r.stats()["retired"] == 4 and len(r.stats()["versions"]) == 16 and sorted(r.top()) == list(range(4, 20)) and r.pool == list(range(4, 20))
     from couch.agent.coach import compact
 
     assert [row["version"] for row in compact(r)] == list(range(4, 20))

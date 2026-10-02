@@ -265,10 +265,7 @@ class Runner:
 
     def top(self):
         tier = max((float(k) for j in self.pool for k, c in self.versions[j]["hist"].items() if c > 0), default=0.0)
-        out = [0] * len(self.versions)
-        for j in self.pool:
-            out[j] = sum(c for k, c in self.versions[j]["hist"].items() if float(k) >= tier / 2) if tier > 0 else 0
-        return out
+        return {j: sum(c for k, c in self.versions[j]["hist"].items() if float(k) >= tier / 2) if tier > 0 else 0 for j in self.pool}
 
     def live(self, most=16):
         top = self.top()

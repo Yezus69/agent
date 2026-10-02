@@ -892,6 +892,7 @@ class Chain:
         self.asks[key] = self.add(chain, key)
         self.smax, self.naming, self.reads, self.lost = np.full(n, -1), [], [], 0
         self.kept, self.checks, self.checked, self.recheck, self.votes, self.admitted, self.kfalse, self.kdue, self.visit, self.vborn = {}, [], np.zeros(n, int), 6000, {}, set(), {}, [[] for _ in range(n)], np.zeros(n, int), np.zeros(n, int)
+        self.first = [{} for _ in range(n)]
         if self.run is not None and (self.run / "taken.json").exists():
             t = json.loads((self.run / "taken.json").read_text())
             self.kept, self.admitted = dict(t.get("kept", {})), set(t.get("admitted", []))
@@ -1117,7 +1118,6 @@ class Chain:
         hud = hud or {}
         picks, star, stars = np.asarray(hud.get("picks", np.zeros(n, int))), np.asarray(hud.get("star", np.zeros(n, bool)), bool), np.asarray(hud.get("stars", np.full(n, -1)))
         rise, entry, star_frame = np.asarray(hud.get("rise", picks)), np.asarray(hud.get("entry", np.zeros(n, bool)), bool), hud.get("star_frame") or {}
-        self.poll()
         if self.ring is None:
             self.ring = torch.zeros((L,) + tuple(patches.shape), dtype=torch.float16, device=patches.device)
         self.ring[self.t % L].copy_(patches)
@@ -1126,6 +1126,12 @@ class Chain:
         ok = torch.as_tensor(self.age > self.lag, device=patches.device)
         prev, before = torch.where(ok[:, None, None], self.ring[(self.t + 1) % L], patches.half()), self.frames[(self.t + 1) % L]
         self.t += 1
+        for i in np.flatnonzero(d):
+            self.kfalse.pop(i, None)
+            self.kdue[i], self.visit[i], self.vborn[i] = [], self.visit[i] + 1, self.t
+            if i in self.votes:
+                self.votes[i] = {k: v for k, v in self.votes[i].items() if k in self.taken[i]}
+        self.poll()
         if self.t % 10 == 0:
             for i in range(n):
                 self.past[i].append((self.t, np.array(frames[i])))
@@ -1147,7 +1153,7 @@ class Chain:
                 if self.kdue[i] and self.t >= self.kdue[i][0][0]:
                     kind = self.kdue[i].pop(0)[1]
                 if kind == "flip" and goal is not None and len(ring) >= 2:
-                    a = self.earlier(i, c, len(c["conditions"]) - 2, self.vborn[i])
+                    a = self.earlier(i, c, len(c["conditions"]) - 2, self.vborn[i], first=True)
                     before = a[0] if a is not None else next((f for t, f in self.past[i] if t >= self.vborn[i]), self.past[i][0][1])
                     frames_ = [before] + ring[-5:]
                     stamp = (int(self.cid[i]), int(self.visit[i]))
@@ -1187,14 +1193,10 @@ class Chain:
                 c["lives"] += 1
                 r[i] -= self.pw * self.phi[i]
                 self.phi[i], self.fresh[i] = 0.0, True
-                self.kfalse.pop(i, None)
-                self.kdue[i], self.visit[i], self.vborn[i] = [], self.visit[i] + 1, self.t
-                if i in self.votes:
-                    self.votes[i] = {k: v for k, v in self.votes[i].items() if k in self.taken[i]}
             if reset[i]:
                 r[i] -= self.bank[i]
                 self.bank[i], self.paid[i], self.fired[i] = 0.0, set(), {}
-                self.stage[i], self.hold[i], self.life[i], self.anchor[i], self.born[i] = 0, 0, self.life[i] + 1, {}, self.t
+                self.stage[i], self.hold[i], self.life[i], self.anchor[i], self.first[i], self.born[i] = 0, 0, self.life[i] + 1, {}, {}, self.t
                 self.last_fire[i] = -10 ** 9
                 self.past[i].clear()
             if self.pending[i] is not None and not self.settle(i, c, self.pending[i], ev, confirmed):
@@ -1261,6 +1263,7 @@ class Chain:
                 for j, v in vs.items():
                     if v >= 0.8 and j not in self.anchor[i] and self.chained(i, c, next(k for k in nx if c["obj"][k] == j)):
                         self.anchor[i][j] = (np.array(frames[i]), patches[i].half().cpu().numpy().copy(), self.t)
+                        self.first[i].setdefault(j, self.anchor[i][j])
                 self.near[i] = max(vs.values(), default=0.0)
                 self.phi[i] = vs.get(int(c["obj"][nx[0]]), 0.0) if nx else 0.0
                 r[i] += self.gamma * (self.bank[i] + self.pw * self.phi[i]) - p0
@@ -1416,12 +1419,12 @@ class Chain:
         o = c["obj"][g[0]]
         return [k for k in g if c["obj"][k] == o] + [k for k in g if c["obj"][k] != o][:self.ahead]
 
-    def earlier(self, i, c, k, since=None):
+    def earlier(self, i, c, k, since=None, first=False):
         o, since = int(c["obj"][k]), self.born[i] if since is None else since
         prev = [j for j in sorted(self.fired[i]) if j < k and self.fired[i][j][2] >= since and self.fired[i][j][0] is not None and self.fired[i][j][1] is not None]
         if prev:
             return self.fired[i][prev[-1]]
-        a = self.anchor[i].get(o)
+        a = (self.first[i] if first else self.anchor[i]).get(o)
         return a if a is not None and a[2] >= since else None
 
     def offer(self, i, patches, prev, frames, before, why, c, k=None):

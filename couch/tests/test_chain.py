@@ -1535,3 +1535,65 @@ def test_failed_name_answer_counts_as_an_unnamed_rise():
     tick(c, stars=(1, 0))
     tick(c, stars=(1, 0))
     assert c.taken[0] == [] and c.chains[0]["rises"] == 1
+
+
+def test_kept_reply_ready_on_the_visit_end_tick_does_not_record():
+    key_chain = {"star": "the switch", "where": "tower", "why": "", "kept": "the red switch sits flat in its base", "conditions": [
+        {"text": "a", "kind": "frame", "counter": None, "gain": None, "object": None},
+        {"text": "b", "kind": "clip", "counter": None, "gain": None, "object": None}]}
+    c = Chain(1, chain=key_chain, device="cpu", base=0.0, lag=1, embedder=eye, verify=True)
+    c.set(Fake(1))
+    c.recheck = 10 ** 9
+    s2 = VerifyS2()
+    c.strong = s2
+    step = lambda d=False: c(torch.zeros(1, 300, 8), np.zeros((1, 240, 320, 3), np.uint8), {}, np.array([d]), np.ones(1, bool))
+    for _ in range(45):
+        step()
+    c.fire(0, c.chains[0], 0, np.zeros((240, 320, 3), np.uint8), torch.zeros(300, 8))
+    c.paid[0].add(0)
+    step()
+    s2.jobs[0][3].set_result({"earlier": False, "now": True})
+    step()
+    assert c.kfalse[0] == (0, 0) and c.votes[0] == {"the switch": 1}
+    for _ in range(100):
+        step()
+    assert len(s2.jobs) == 2 and s2.jobs[1][0] == "kept"
+    s2.jobs[1][3].set_result({"holds": [True]})
+    step(d=True)
+    assert c.taken[0] == [] and 0 not in c.kfalse and c.votes.get(0, {}) == {} and c.visit[0] == 1
+
+
+def test_flip_uses_the_first_clear_view_not_the_pose_frame():
+    key_chain = {"star": "the switch", "where": "tower", "why": "", "kept": "the red switch sits flat in its base", "conditions": [
+        {"text": "a", "kind": "frame", "counter": None, "gain": None, "object": "the thing"},
+        {"text": "b", "kind": "clip", "counter": None, "gain": None, "object": "the thing"}]}
+    c = Chain(1, chain=key_chain, device="cpu", base=0.0, lag=1, embedder=eye, verify=True, cool=1)
+    j, s2 = Fake(1), VerifyS2()
+    c.set(j)
+    c.lab.s2 = s2
+    c.recheck = 10 ** 9
+    box = Box(1)
+    c.spots, c.names, c.pw = [box], [box.text], 0.0
+    c.chains[0]["obj"] = c.index(c.chains[0]["conditions"])
+    frame, patches = np.zeros((1, 240, 320, 3), np.uint8), torch.zeros(1, 300, 8)
+
+    def step(v, d=False):
+        frame.fill(v)
+        patches.fill_(v)
+        return c(patches, frame, {}, [d], [True])
+
+    for v in range(1, 45):
+        step(v)
+    box.h[:] = 96.0
+    step(50)
+    assert 0 in c.anchor[0] and np.all(c.first[0][0][0] == 50)
+    j.logit[0, 0] = 9
+    step(60)
+    c.lab.step()
+    s2.jobs[0][3].set_result({"true": True})
+    c.lab.step()
+    c.strong = Namer({"earlier": False, "now": True})
+    step(70)
+    assert np.all(c.anchor[0][0][0] == 60) and np.all(c.first[0][0][0] == 50) and c.kdue[0][0][1] == "flip"
+    step(71)
+    assert len(c.strong.images) == 1 and c.strong.images[0][0][100, 100, 0] == 50
