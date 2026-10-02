@@ -81,10 +81,19 @@ Round 3 (after the Codex and Opus rechecks of d9d0e25/eb9d747; commits 1053e7e..
   (per-tick cost bounded); the attempt log is bounded; visits/eval/snapshot/chain writes never kill the loop. A confirmation that lands after
   both PPO rollouts: a terminal is paid now and kept, a chain step is refunded from the bank (no net loss); forgetting re-keys the replacement
   chain so its later stall requests are consumed.
-- Declined: one Judge column per condition text across chains (the author names objects unambiguously); the stall clock resets on any counter
-  rise; the referee reads lives changes too; program versions are not bound to the chain they were written for (the pool cap bounds the cost).
-  Known remaining per-game piece: the HUD reader's prompt and scene schema (couch/agent/hud.py) are SM64's; deriving the HUD schema from the
-  brief is the open item from the limit audit, it does not block SM64 stars.
+Rounds 4-5 (after the final Codex/Opus rechecks of a49beed; commits e0fba00 and after): a kept fact is admitted only after it read false
+  before the achievement and true after it (only admitted facts record the objective or forget an earned name; a fact that reads false twice
+  before ever reading true is dropped, the achievement stays: an absence fact cannot record a key that never existed, a translucent re-shown
+  star cannot forget a real one). Every change of the referee's confirmed star count needs two agreeing strong reads. Program versions that leave
+  the live set retire (sandbox freed, stub kept), so the per-tick scan and the pool are bounded. A scoped and an unscoped name no longer block
+  each other (the HUD count reconciles a double entry); the author and the namer add what earns a reward when several rewards of one area share
+  a caption; a duplicate sure name credits the chain's objective only in the same area; a condition text reused by a live chain for a different
+  object gets the object appended (one Judge column per statement). Prints and strong-look image writes never kill the loop; late-star memory
+  is kept at the star's tick.
+- Declined: the stall clock resets on any counter rise; the referee reads lives changes too; program versions are not bound to the chain they
+  were written for (the pool cap and retirement bound the cost). Known remaining per-game piece: the HUD reader's prompt and scene schema
+  (couch/agent/hud.py READ, SCENES) are SM64's; deriving the HUD schema from the brief is the open item from the limit audit, it does not block
+  SM64 stars (AGENTS.md allows a per-game adapter and brief; the owner decides whether this piece must move into couch/configs before the run).
 Done next: two independent models re-run the audit on this HEAD. If they find no ceiling: the ONE run below. Not to do: JEV/Clef, new
 architectures, replay tweaks, hand-edited chains, anything in "Not to restart".
 NEXT RUN (pre-registered; owner decides the budget): two arms x 24 envs from runs/p3/b/best_1546.pt (upgraded to the full pad) with
