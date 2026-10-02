@@ -1315,15 +1315,26 @@ def test_kept_fact_of_the_objective_records_the_achievement_after_two_reads(tmp_
     assert len(c.strong.texts) == 2 and c.taken[0] == [] and c.votes[0] == {"the switch": 1}
     for _ in range(41):
         tick(c)
-    assert len(c.strong.texts) == 4 and c.taken[0] == [] and c.votes[0] == {"the switch": 2} and not c.chains[0].get("kept_false")
+    assert len(c.strong.texts) == 4 and c.taken[0] == [] and c.votes[0] == {"the switch": 2} and 0 not in c.kfalse
     c.strong = Namer({"holds": [False]})
     for _ in range(41):
         tick(c)
-    assert c.chains[0]["kept_false"] and c.votes[0] == {"the switch": -1}
+    assert c.kfalse[0] == (0, 0) and c.votes[0] == {"the switch": -1}
     c.strong = Namer({"holds": [True]})
     for _ in range(82):
         tick(c)
+    assert c.taken[0] == [] and c.votes[0] == {"the switch": 2}
+    c.paid[0].add(0)
+    for _ in range(41):
+        tick(c)
     assert c.taken[0] == ["the switch (tower)"] and c.by["the switch (tower)"] == "clip" and c.kept["the switch (tower)"] == "the red switch sits flat in its base" and "the switch (tower)" in c.admitted
+    assert c.taken[1] == [] and c.kfalse.get(1) == (0, 0)
+    c.paid[1].add(0)
+    tick(c, d=(0, 1))
+    assert 1 not in c.kfalse and c.votes[1] == {}
+    for _ in range(45):
+        tick(c)
+    assert c.taken[1] == []
     for _ in range(41):
         tick(c)
     assert "1. the red switch sits flat in its base" in c.strong.texts[-1]

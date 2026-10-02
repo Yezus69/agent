@@ -37,7 +37,7 @@ AUTHOR = ("{brief}\n\nYou are System 2 of this agent. System 1 plays in real tim
           "Name every object unambiguously (whose it is or where it is), so no condition can be true of a similar object elsewhere. For the precise interaction write BOTH kinds of step: the avatar's positions and poses that lead into it (on, above or holding the object: facts one frame shows, which the learner can reach by trying), and then each visible change it causes (a clip), which confirms it. Already earned: {taken}.{notes} "
           "Reply only JSON: {{\"star\": \"<the achievement's name as the game lists it; when the game gives several rewards of one area the same caption, add what earns this one>\", \"where\": \"<course, room or area>\", \"conditions\": [{{\"text\": \"<at most 15 words>\", \"kind\": "
           "\"frame\" or \"clip\" or \"counter\", \"counter\": \"coins\" or \"stars\" or null, \"gain\": <int or null>}}], \"kept\": \"<one frame fact that stays true of the screen for as long as the "
-          "game holds this achievement and is false before (the switch sits flat in its base, the door stands open, the star no longer floats at its place), at most 15 words; null if nothing on screen shows it>\", "
+          "game holds this achievement and is false before (the switch sits flat in its base, the door stands open, the cannon lid lies open), at most 15 words; null if nothing on screen shows it>\", "
           "\"forget\": [<names from the earned list that the game shows it does NOT hold, judging from the outcome of the last chain; usually empty>], \"why\": \"<at most 25 words>\"}}")
 RULE = ("Every object in a statement means that object of the objective above, not a similar object elsewhere (another post, platform, door or enemy). A statement "
         "about a change is true only if that object itself changed between EARLIER and NOW; a different view of it because the camera or the avatar moved, or a different "
@@ -881,7 +881,7 @@ class Chain:
         self.cid, self.stage, self.age, self.wait, self.hold = np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros((n, most), int)
         self.asks[key] = self.add(chain, key)
         self.smax, self.naming, self.reads, self.lost = np.full(n, -1), [], [], 0
-        self.kept, self.checks, self.checked, self.recheck, self.votes, self.admitted = {}, [], np.zeros(n, int), 6000, {}, set()
+        self.kept, self.checks, self.checked, self.recheck, self.votes, self.admitted, self.kfalse = {}, [], np.zeros(n, int), 6000, {}, set(), {}
         if self.run is not None and (self.run / "taken.json").exists():
             t = json.loads((self.run / "taken.json").read_text())
             self.kept, self.admitted = dict(t.get("kept", {})), set(t.get("admitted", []))
@@ -1010,7 +1010,7 @@ class Chain:
                 if nm in names and v == 1:
                     self.admitted.add(nm)
                 if goal is not None and nm == goal["star"] and v == 0:
-                    goal["kept_false"] = True
+                    self.kfalse[i] = (int(self.cid[i]), int(self.life[i]))
             gone = [nm for nm in names if votes.get(nm, 0) <= -2]
             for nm in gone:
                 votes.pop(nm, None)
@@ -1019,8 +1019,10 @@ class Chain:
             real = [nm for nm in gone if nm in self.admitted]
             if real and self.forget(i, real):
                 self.keep()
-            if goal is not None and votes.get(goal["star"], 0) >= 2 and goal.get("kept_false"):
+            armed = self.kfalse.get(i) == (int(self.cid[i]), int(self.life[i])) and (len(goal["conditions"]) < 2 or len(goal["conditions"]) - 2 in self.paid[i]) if goal is not None else False
+            if goal is not None and votes.get(goal["star"], 0) >= 2 and armed:
                 votes.pop(goal["star"], None)
+                self.kfalse.pop(i, None)
                 if self.record(i, goal["star"], goal["conditions"][-1].get("counter") or "clip", goal["where"], goal.get("kept")):
                     self.admitted.add(scoped(goal["star"], goal["where"]))
         for x in [x for x in self.reads if x[1].done()]:
@@ -1155,6 +1157,9 @@ class Chain:
                 self.stage[i], self.hold[i], self.life[i], self.anchor[i], self.born[i] = 0, 0, self.life[i] + 1, {}, self.t
                 self.last_fire[i] = -10 ** 9
                 self.past[i].clear()
+                self.kfalse.pop(i, None)
+                if i in self.votes:
+                    self.votes[i] = {k: v for k, v in self.votes[i].items() if k in self.taken[i]}
             if self.pending[i] is not None and not self.settle(i, c, self.pending[i], ev, confirmed):
                 self.pending[i] = None
             self.probes[i] = [x for x in self.probes[i] if self.settle(i, c, x, ev, confirmed)]
