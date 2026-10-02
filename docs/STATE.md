@@ -69,6 +69,8 @@ Sol xhigh and Astra xhigh audited the tree independently; both: NO. Verified def
 - 19:40: both arms had degraded (P3 0 pounds in 65 min on chain3 after the revised-chain hours). Restarted both from P3's
   15:46 snapshot (ck/policy_0110 -> best_1546.pt, its most productive stretch) with the chain it had then (System 2's 15:27
   revision: red coin +2, on top, gate breaks (clip), beside the star), no revisions; P2 adds --frontier 0.2.
+- 19:50 owner stopped the session: 0 stars. Every arm stopped (state saved). Best snapshot: runs/p3/b/best_1546.pt with
+  runs/p3/b/chain_1527.json. Unsolved: the higher jump under the star (3 visits, never tried).
 - Disk filled to 0 bytes at 08:15 and crashed both arms; episode frames of finished runs and an old learn cache were deleted.
 - Releases so far (eval telemetry): 3 (P2b e08_00011, P3 e05_00007, P3 e19_00010); after each Mario never came within 660 units of
   the star (drops into the pit, learned route back up). Relaunch with lookahead 2 so the star's condition/potential is live once seen.
