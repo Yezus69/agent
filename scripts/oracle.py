@@ -13,7 +13,7 @@ from score import EVAL_COURSE, EVAL_NPC_DIALOG, EVAL_POST, EVAL_POUND_LAND
 
 from couch.agent.chain import IDENT, LOOK, RULE, parse_look, read_brief
 
-SEQ = "The image shows {n} consecutive frames of the game screen, left to right, about 1 s apart, ending just after a moment of the agent's play."
+SEQ = "The image shows {n} frames of the game screen, left to right, taken at {when} relative to a moment of the agent's play; the first is EARLIER and the last is NOW."
 
 
 def frames(path, ticks):
@@ -28,13 +28,13 @@ def frames(path, ticks):
         return out
 
 
-def strip(ims, label):
+def strip(ims, labels):
     h, w = ims[0].shape[:2]
     img = Image.new("RGB", (len(ims) * w, h + 14))
     d = ImageDraw.Draw(img)
-    for k, im in enumerate(ims):
+    for k, (im, label) in enumerate(zip(ims, labels)):
         img.paste(Image.fromarray(im), (k * w, 14))
-        d.text((k * w + 4, 1), f"{label} {k + 1}" if k == 0 else f"{k + 1}", fill=(255, 255, 0))
+        d.text((k * w + 4, 1), label, fill=(255, 255, 0))
     return np.asarray(img)
 
 
@@ -106,11 +106,11 @@ def main():
                 rows.append({"label": label, "episode": ep, "tick": t, "answer": None, "skipped": True})
                 continue
             if args.format == "pair":
-                img = strip([ims[0], ims[-1]], "EARLIER/NOW")
+                img = strip([ims[0], ims[-1]], ("EARLIER", "NOW"))
                 what, about = "The image shows an EARLIER frame (left) and the frame NOW (right) of the game screen.", "of the change from EARLIER to NOW"
             else:
-                img = strip(ims, label[0].upper())
-                what, about = SEQ.format(n=len(ims)), "of what happens across these frames"
+                img = strip(ims, ["EARLIER"] + [f"{o / 10:+.0f} s" for o in offs[1:-1]] + ["NOW"])
+                what, about = SEQ.format(n=len(ims), when=", ".join(f"{o / 10:+.0f} s" for o in offs)), "of the change from EARLIER to NOW"
             text = LOOK.format(game=read_brief(args.brief), context=context, what=what, about=about, text=q["text"], ident=IDENT.format(obj=q["object"]) if q.get("object") else "")
             path = out / f"{label}_{Path(ep).stem}_{t}.jpg"
             Image.fromarray(img).save(path, quality=92)
