@@ -42,13 +42,36 @@ a course or an object.
 8. Counter gain: Task reports the accepted uncapped rise (hud "rise") and caps only the paid coins; a counter condition compares its gain to the
    rise. Check: test_blue_coin_rise_reaches_the_chain_uncapped (+5 fires, reward 3), test_counter_condition_uses_uncapped_rise.
 Bugs: the KL prior is a snapshot of the learner every --prior-every (50) updates (test_prior_snapshots_every_n_updates) and --base/--own are gone
-(the learner owns every tick); every labelled sample carries its own chain's context and store rows are keyed by it (test_each_sample_carries_
-its_chain_context); the strong look's future rides on the verify future, never an id (test_strong_future_travels_with_the_verify_future); the
-HUD reader has a referee: whenever the agreed stars or lives reading changes the strong model reads that frame, its value wins while the reader
-keeps reading the same thing, a rise it finds is paid at the original tick (PPO.late) with the kept segment ending there, and its readings feed
---hud-refit (test_referee_overrides_the_reader_and_credits_the_rise_late). Deviation from the audit's wording: no synthetic multi-digit
-pretraining (the HUD font's geometry would be game knowledge in code); the referee + refit is the general mechanism and the labelled frames
-have no two-digit example anyway (coins <= 8, stars 0).
+(the learner owns every tick); every labelled sample carries its own chain's context (test_each_sample_carries_its_chain_context); the strong
+look's future rides on the verify future, never an id (test_strong_future_travels_with_the_verify_future); the HUD reader has a referee (the
+general form of "the strong model reads the counters"): the strong model reads the first shown HUD of every episode, the first shown HUD after
+every course visit, and every frame where the agreed stars/lives reading changes; its value is what the loop sees (Task.hud stars = the confirmed
+count, -1 before the baseline read), a rise is paid only when the strong read confirms it, at the original tick (PPO.late, the kept segment ends
+there, NAME sees the frame at the rise), and its readings feed --hud-refit (test_referee_confirms_rises_reads_at_starts_and_visit_ends).
+Deviation from the audit's wording: no synthetic multi-digit pretraining (the HUD font's geometry would be game knowledge in code; the labelled
+frames have no two-digit example anyway); the referee + refit is the mechanism, so a 10+ or 100+ count is read correctly from the first episode.
+Round 2 (after a 61-agent adversarial review of the diff, a Codex Astra xhigh audit and an Opus audit of HEAD 1e991f4; commits 1053e7e..e14fdae):
+- Achievements are scoped by area ("name (area)": NAME returns where, PROGRESS uses the level it read) and matched tolerantly (same base name,
+  compatible scope, punctuation and apostrophes ignored), so two courses' same-named rewards are two entries (Codex ceiling 2).
+- An achievement is a revisable belief: the author gives, for a clip terminal, a "kept" frame fact that stays true while the game holds it; every
+  6000 ticks per env the strong model is asked on a 20 s strip whether each kept fact of the earned list holds (KEPT), false = forgotten; the
+  author may also list "forget" names the game shows it does not hold (Codex ceiling 3, Opus C2). A clip terminal pays --earn unshaped at its tick
+  even when the life ended before the look landed (it was a loan through the bank before).
+- Unfitted objects keep distinct ids (-2, -3, ...) so chained()/nxt() tell them apart; probes also fire right after the previous condition fired,
+  without a fitted object nearby, so a never-seen object's step gets its first look.
+- Bounded for real: eviction prefers already-saved rows and dead texts (not dead contexts: kept condition texts keep their labels), writes only in
+  the labeller thread with lock taken before saving (a lock-order inversion deadlocked the bound run), store/object part files pruned by rows
+  (4x cap), objects of chains no live chain uses retire (200 rows, files dropped; back when named again; objects wanted directly stay pinned),
+  look/verify queues capped (evicted verify futures cancel so no pending slot sticks), banks 4000 per text, HUD labels 4000 and reader files 10,
+  eval traces 40 per env, logs/snapshots/taken.json never kill the loop on a full disk; samples copy their patch slices (a CPU view pinned the
+  whole tick's array).
+- PPO.late falls back to the history rows (1024 ticks) and a missed late credit is paid now and kept; the memory loader checks the pad width;
+  new buttons start at bias -4 (1.8%, learnable: -20 saturated the sigmoid); carry_save prefers the newer file on equal star bits; --resume
+  prefers the run's own policy/judge/chain; the Judge head is published as one tuple; notes() finds its chain by identity; a failed stall
+  re-author retries after 120 s; the program avatar head is --avatar.
+- Declined: one Judge column per condition text across chains (the author names objects unambiguously); the stall clock resets on any counter
+  rise; the referee reads lives changes too. Known remaining per-game piece: the HUD reader's prompt and scene schema (couch/agent/hud.py) are
+  SM64's; deriving the HUD schema from the brief is the open item from the limit audit, it does not block SM64 stars.
 Done next: two independent models re-run the audit on this HEAD. If they find no ceiling: the ONE run below. Not to do: JEV/Clef, new
 architectures, replay tweaks, hand-edited chains, anything in "Not to restart".
 NEXT RUN (pre-registered; owner decides the budget): two arms x 24 envs from runs/p3/b/best_1546.pt (upgraded to the full pad) with
