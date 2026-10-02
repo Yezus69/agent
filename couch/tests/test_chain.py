@@ -819,3 +819,25 @@ def test_strong_look_sees_strip():
     text, img = seen[0]
     assert "four frames of the game screen" in text and "change from EARLIER to NOW" in text and img.shape == (254, 1280, 3) and img[100, 100, 0] == 50 and img[100, 1060, 0] == 200
     assert c.settle(0, c.chains[0], x, ev, confirmed) is False and confirmed == [(0, 0, 4.0, True)]
+
+
+def test_strip_uses_only_frames_after_the_anchor():
+    c, j, s2 = verifying()
+    frame = np.zeros((2, 240, 320, 3), np.uint8)
+    patches = torch.zeros(2, 300, 8)
+    for t in range(1, 60):
+        frame.fill(t)
+        patches.fill_(t)
+        c(patches, frame, {}, [False, False], [True, True])
+    c.anchor[0][0] = (np.full((240, 320, 3), 7, np.uint8), np.zeros((300, 8), np.float16), 45)
+    assert c.strip(0, c.anchor[0][0][0], frame[0], 45) is None
+    for t in range(60, 80):
+        frame.fill(t)
+        patches.fill_(t)
+        c(patches, frame, {}, [False, False], [True, True])
+    seq = c.strip(0, c.anchor[0][0][0], frame[0], 45)
+    assert seq[100, 100, 0] == 7 and seq[100, 420, 0] == 50 and seq[100, 740, 0] == 50 and seq[100, 1060, 0] == 79
+    seq = c.strip(0, None, frame[0])
+    assert seq[100, 100, 0] == 10 and seq[100, 420, 0] == 20 and seq[100, 740, 0] == 50
+    c.anchor[0].clear()
+    assert c.strip(0, None, frame[0], 75) is None

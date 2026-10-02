@@ -926,7 +926,7 @@ class Chain:
                 vs = {j: min(size[i, j] / self.ph, 1.0) for j in {int(c["obj"][k]) for k in nx if c["obj"][k] < len(spots)}}
                 for j, v in vs.items():
                     if v >= 0.8 and j not in self.anchor[i]:
-                        self.anchor[i][j] = (np.array(frames[i]), patches[i].half().cpu().numpy())
+                        self.anchor[i][j] = (np.array(frames[i]), patches[i].half().cpu().numpy(), self.t)
                 self.near[i] = max(vs.values(), default=0.0)
                 self.phi[i] = vs.get(int(c["obj"][nx[0]]), 0.0) if nx else 0.0
                 r[i] += self.gamma * (self.bank[i] + self.pw * self.phi[i]) - p0
@@ -1005,7 +1005,7 @@ class Chain:
                 self.bank[i] += pay if k not in self.paid[i] else 0.0
                 self.paid[i].add(k)
                 if cand is not None and cand[0] >= 0:
-                    self.anchor[i][cand[0]] = cand[1:3]
+                    self.anchor[i][cand[0]] = (*cand[1:3], self.t)
                 self.stage[i], ev[i] = max(self.stage[i], k + 1), True
         return False
 
@@ -1025,7 +1025,9 @@ class Chain:
             if c["conditions"][k]["kind"] == "clip":
                 if o in self.anchor[i]:
                     b, args = self.anchor[i][o][0].copy(), args[:4] + (self.anchor[i][o][1],)
-                seq = self.strip(i, b, args[2])
+                    seq = self.strip(i, b, args[2], self.anchor[i][o][2])
+                else:
+                    seq = self.strip(i, None, args[2])
             self.cand[i] = (o, args[2], args[3], b, seq)
         if k is None:
             self.lab.offer(*args, why, conds, b)
@@ -1035,12 +1037,14 @@ class Chain:
         else:
             self.lab.audit(*args[:2], (c["conditions"][k]["text"], c["conditions"][k]["kind"]), *args[2:], b, c["conditions"][k].get("object"))
 
-    def strip(self, i, b, now):
-        past = [f for t, f in self.past[i] if t <= self.t - 30]
-        if b is None and not past or len(self.past[i]) < 2:
+    def strip(self, i, b, now, since=-1):
+        ring = [(t, f) for t, f in self.past[i] if t >= since]
+        if b is None and ring:
+            b, ring = ring[0][1], ring[1:]
+        if b is None or len(ring) < 2:
             return None
-        pick = lambda back: min(self.past[i], key=lambda x: abs(x[0] - (self.t - back)))[1] if self.past[i] else now
-        return strip([b if b is not None else past[0], pick(60), pick(30), now], ("EARLIER", "6 s ago", "3 s ago", "NOW"))
+        pick = lambda back: min(ring, key=lambda x: abs(x[0] - (self.t - back)))[1]
+        return strip([b, pick(60), pick(30), now], ("EARLIER", "6 s ago", "3 s ago", "NOW"))
 
     def refit(self, block=True, **kw):
         if not block:
