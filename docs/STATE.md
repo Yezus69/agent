@@ -106,6 +106,7 @@ Rounds 6-7 (Codex Astra's fresh audit of 5627034 found NO CEILING but six bugs; 
   it must happen before the run.
 Done next: two independent models re-run the audit on this HEAD. If they find no ceiling: the ONE run below. Not to do: JEV/Clef, new
 architectures, replay tweaks, hand-edited chains, anything in "Not to restart".
+LAUNCHED 2026-10-02 12:37 CDT as runs/c6 (snapshot ../agent_run65 at e110973; runs/c6/launch.sh; arm a = permanent memory on PCI GPU 2, arm b = --shuffle-memory on PCI GPU 1 started 15 min later; runs/c6/watch.py every 10 min writes runs/c6/watch.jsonl and STOP files on kl_on > 0.3 x3 or disk < 12 GB; the 2 h kill criteria below are judged from its two-hour row). Old runs' films/traces/saves were deleted first (29 -> 49 GB free).
 NEXT RUN (pre-registered; owner decides the budget): two arms x 24 envs from runs/p3/b/best_1546.pt (upgraded to the full pad) with
 runs/c4/chain_strip.json, the m1 launch flags (runs/m1/launch.sh) minus --base/--own/--buttons, plus --stall 48 --retain 40 --disk-min 10; arm
 B --shuffle-memory. Expected: the loop's OWN paid counts for the three sink clips >= 5 per arm-hour and the first self-credited release; kill at
