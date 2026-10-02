@@ -214,13 +214,13 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                         blind[i], restarts = 0, restarts + 1
             wins, program_pay = [], np.zeros(n)
             if program is not None and task:
-                for i, back, reward, same in confirmations:
+                for i, back, reward, same, final in confirmations:
                     a = program.credit(i, ptick - back - 1, reward)
                     if a and distill and reward >= distill:
                         wins.append((i, a, back))
                 for i in np.flatnonzero((task.hud["picks"] > 0) | task.hud["star"]):
                     reward = task.coin * task.hud["picks"][i] + task.star * task.hud["star"][i]
-                    a = program.credit(int(i), ptick - 1, reward)
+                    a = program.credit(int(i), ptick - 1 - int(task.hud["late"][i]), reward)
                     program_hits[i], program_pay[i] = bool(a) and reward > 0, reward
                     if a and distill and task.hud["star"][i]:
                         wins.append((i, a, 0))
@@ -251,15 +251,17 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                         back = 0
                         ppo.late(i, 0, task.star)
                     ppo.keep(i, keep, back, task.star)
-                for i, back, reward, same in confirmations:
+                for i, back, reward, same, final in confirmations:
                     if not same:
                         continue
                     if not ppo.late(i, back, reward):
-                        log(run, {"late_missed": {"env": int(i), "back": int(back), "reward": float(reward)}})
-                        back = 0
-                        ppo.late(i, 0, reward)
+                        log(run, {"late_missed": {"env": int(i), "back": int(back), "reward": float(reward), "final": final}})
+                        if final:
+                            ppo.late(i, 0, reward)
+                        else:
+                            chain.refund(i, reward)
                     if reward > 0:
-                        ppo.keep(i, keep, back, reward)
+                        ppo.keep(i, keep, min(back, len(ppo.history) - 1), reward)
                 if ready:
                     ppo.results.append(ppo.update(v, wait=not background))
                     fresh = True
@@ -271,7 +273,10 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                         actor.load_state_dict(net.state_dict())
                     log(run, {"minutes": round((time.time() - t0) / 60, 1), "update": ppo.updates} | stats | task.stats())
                     if save and ppo.updates % save_every == 0:
-                        net.save(save)
+                        try:
+                            net.save(save)
+                        except OSError as e:
+                            log(run, {"save_error": str(e)[:200]})
                 if pending is not None and program is not None:
                     rows, pt = list(ppo.history), ptick + int(pipe)
                     for i, a, back in wins:

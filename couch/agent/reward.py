@@ -35,7 +35,7 @@ class Task:
         self.rval = {k: np.full(n, -1) for k in self.agree}
         self.same = {k: np.zeros(n, int) for k in self.agree}
         self.val = {k: np.full(n, -1) for k in self.agree}
-        self.smax, self.coins, self.clock, self.conf, self.ask_due = np.full(n, -1), np.full(n, -1), np.full(n, -1), np.full(n, -1), np.ones(n, bool)
+        self.smax, self.coins, self.clock, self.conf, self.ask_due, self.lower = np.full(n, -1), np.full(n, -1), np.full(n, -1), np.full(n, -1), np.ones(n, bool), np.full(n, -1)
         self.t, self.at, self.picks, self.valid, self.starred = np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool)
         self.deaths, self.window = 0, []
         self.hud = {"picks": np.zeros(n, int), "rise": np.zeros(n, int), "star": np.zeros(n, bool), "stars": np.full(n, -1), "entry": np.zeros(n, bool), "late": np.zeros(n, int), "star_frame": {}}
@@ -43,7 +43,7 @@ class Task:
     def reset(self, i):
         for k in self.agree:
             self.prev[k][i], self.val[k][i], self.same[k][i], self.rval[k][i] = -1, -1, 0, -1
-        self.conf[i], self.ask_due[i] = -1, True
+        self.conf[i], self.ask_due[i], self.lower[i] = -1, True, -1
         if self.referee is not None:
             self.referee.reset(i)
         self.on[i], self.onrun[i], self.offrun[i], self.smax[i], self.bank[i], self.due[i], self.entered[i], self.coins[i] = False, 0, 0, -1, 0, False, False, -1
@@ -80,13 +80,16 @@ class Task:
                 elif k == "stars" and not d[i]:
                     if 0 <= self.conf[i] < strong:
                         confirmed[i], late[i], frame_at[i] = True, back, b
-                    self.conf[i] = strong
+                    if strong < self.conf[i] and strong != self.lower[i]:
+                        self.lower[i] = strong
+                    else:
+                        self.conf[i], self.lower[i] = strong, -1
             raw_new = {k: new[k].copy() for k in self.referee.keys}
             for k in self.referee.keys:
                 new[k] = np.array([self.referee.value(i, k, int(v)) for i, v in enumerate(new[k])])
             changed = ~d & np.any([(raw_new[k] != self.rval[k]) & (raw_new[k] >= 0) & (self.rval[k] >= 0) for k in self.referee.keys], 0)
             for i in np.flatnonzero(changed | (self.ask_due & self.shown & ~self.black & ~d)):
-                if self.referee.offer(int(i), frames[i], {k: int(new[k][i]) for k in self.referee.keys}, {k: int(raw_new[k][i]) for k in self.referee.keys}, int(self.clock[i]), force=bool(self.ask_due[i])):
+                if self.referee.offer(int(i), frames[i], {k: int(new[k][i]) for k in self.referee.keys}, {k: int(raw_new[k][i]) for k in self.referee.keys}, int(self.clock[i])):
                     self.ask_due[i] = False
             for k in self.referee.keys:
                 self.rval[k] = raw_new[k]
@@ -149,8 +152,11 @@ class Task:
     def close(self, i, dark):
         row = {"env": int(i), "entry": int(self.at[i]), "ticks": int(self.t[i]), "coins": int(self.coins[i]), "picks": int(self.picks[i]), "valid": round(float(self.valid[i] / max(self.t[i], 1)), 3), "dark": dark, "star": bool(self.starred[i]), "near": round(float(self.near[i]), 2)}
         self.window.append(row)
-        with open(self.log, "a") as f:
-            f.write(json.dumps(row) + "\n")
+        try:
+            with open(self.log, "a") as f:
+                f.write(json.dumps(row) + "\n")
+        except OSError:
+            pass
 
     def active(self):
         return self.on

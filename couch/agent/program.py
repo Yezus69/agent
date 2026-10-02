@@ -156,16 +156,29 @@ class Runner:
 
     def state(self, text):
         path = self.run / "programs.tmp"
-        path.write_text(text)
-        path.replace(self.run / "programs.json")
+        try:
+            path.write_text(text)
+            path.replace(self.run / "programs.json")
+        except OSError:
+            pass
 
     def record(self, a):
         row = {k: v for k, v in a.items() if k not in ("mem", "frames")}
         self.writer.submit(self.write, json.dumps(row))
 
-    def write(self, line):
-        with open(self.run / "program.jsonl", "a") as f:
-            f.write(line + "\n")
+    def write(self, line, most=20000):
+        path = self.run / "program.jsonl"
+        try:
+            with open(path, "a") as f:
+                f.write(line + "\n")
+            self.written = getattr(self, "written", 0) + 1
+            if self.written >= most:
+                lines = path.read_text().splitlines()[-most // 2:]
+                path.with_suffix(".tmp").write_text("\n".join(lines) + "\n")
+                path.with_suffix(".tmp").replace(path)
+                self.written = 0
+        except OSError:
+            pass
 
     def finish(self, i, end):
         a, self.active[i] = self.active[i], None
@@ -238,10 +251,12 @@ class Runner:
         tier = max((float(k) for v in self.versions for k, c in v["hist"].items() if c > 0), default=0.0)
         return [sum(c for k, c in v["hist"].items() if float(k) >= tier / 2) if tier > 0 else 0 for v in self.versions]
 
-    def live(self):
+    def live(self, most=16):
         rate = [(w + 1) / (v["attempts"] + 2) for w, v in zip(self.top(), self.versions)]
         best = max([r for r, v in zip(rate, self.versions) if v["attempts"] >= 30] or [0.0])
-        return [j for j, v in enumerate(self.versions) if v["attempts"] < 300 or rate[j] >= 0.25 * best]
+        proven = [j for j, v in enumerate(self.versions) if v["attempts"] >= 300 and rate[j] >= 0.25 * best]
+        fresh = [j for j, v in enumerate(self.versions) if v["attempts"] < 300]
+        return sorted(proven[-most:] + fresh[-max(most - len(proven[-most:]), 4):])
 
     def pad(self, value):
         if value is None:

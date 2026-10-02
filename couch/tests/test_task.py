@@ -278,7 +278,7 @@ def test_fly_verification_before_update(tmp_path, monkeypatch, pipe):
 
         def __call__(self, patches, frames, hud, d, live, reset=None):
             self.t += 1
-            confirmed = [(0, 6, 7.0, True), (0, 2, 9.0, False)] if self.t == 9 else []
+            confirmed = [(0, 6, 7.0, True, False), (0, 2, 9.0, False, False)] if self.t == 9 else []
             return np.zeros(1), np.array([bool(confirmed)]), np.zeros((1, 16)), np.array([int(self.t >= 9)]), confirmed
 
     w = World(1, 13)
@@ -478,6 +478,31 @@ def test_referee_confirms_rises_reads_at_starts_and_visit_ends(tmp_path):
     assert stars[38] == 9 and stars[39] == 9 and stars[44] == 9 and stars[45] == 10 and stars[84] == 10 and stars[85] == 11 and q.conf[0] == 11
     assert np.flatnonzero(np.array(R) >= 50).tolist() == [45, 85] and late[45] == 6 and late[85] == 5 and sum(late) == 11
     assert q.val["lives"][0] == 2 and ref.stats() == {"referee_calls": 4, "referee_changed": 2, "referee_pending": 0}
+    w.t = 85
+    q3 = Task(1, w.read, tmp_path / "v3.jsonl", arm=10, gamma=1.0, referee=Referee(s2, cool=5))
+    q3(None, w.frames(), None, np.zeros(1, bool))
+    answer(s2.pending, 11, 2)
+    q3(None, w.frames(), None, np.zeros(1, bool))
+    assert q3.conf[0] == 11
+    q3.ask_due[0] = True
+    q3.clock[0] += 10
+    q3(None, w.frames(), None, np.zeros(1, bool))
+    answer(s2.pending, 7, 2)
+    q3(None, w.frames(), None, np.zeros(1, bool))
+    assert q3.conf[0] == 11 and q3.lower[0] == 7
+    q3.ask_due[0] = True
+    q3.clock[0] += 10
+    q3(None, w.frames(), None, np.zeros(1, bool))
+    answer(s2.pending, 7, 2)
+    q3(None, w.frames(), None, np.zeros(1, bool))
+    assert q3.conf[0] == 7 and q3.lower[0] == -1
+    q3.ask_due[0] = True
+    n0 = len(s2.asked)
+    for _ in range(30):
+        q3(None, w.frames(), None, np.zeros(1, bool))
+        if s2.pending is not None and not s2.pending.done():
+            s2.pending.set_result(None)
+    assert 4 <= len(s2.asked) - n0 <= 7
     assert q.hud["star_frame"] == {} and len(set(j[3] for j in [])) == 0
     w.t = 85
     q2 = Task(1, w.read, tmp_path / "v2.jsonl", arm=10, gamma=1.0, referee=Referee(s2, cool=5))

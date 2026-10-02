@@ -96,7 +96,7 @@ def test_fly_program_and_shadow(tmp_path, monkeypatch, pipe, rho):
         t = 0
         def __call__(self, *args):
             self.t += 1
-            return np.full(1, 99), np.zeros(1, bool), np.zeros((1, 16)), np.zeros(1, int), [(0, 6, 7, True)] if self.t == 9 else []
+            return np.full(1, 99), np.zeros(1, bool), np.zeros((1, 16)), np.zeros(1, int), [(0, 6, 7, True, False)] if self.t == 9 else []
     net = Policy(BUTTONS, torch.zeros(768), torch.randn(768, 8) * .05, emb=16, hid=32)
     ppo = PPO(net, T=32)
     env = FakeEnv(w, tmp_path, 12)
@@ -180,7 +180,7 @@ def test_verified_win_teaches_attempt(tmp_path, monkeypatch, hud):
         t = 0
         def __call__(self, *args):
             self.t += 1
-            return np.zeros(1), np.zeros(1, bool), np.zeros((1, 16)), np.zeros(1, int), [(0, 3, 50.0, True)] if self.t == 20 and not hud else []
+            return np.zeros(1), np.zeros(1, bool), np.zeros((1, 16)), np.zeros(1, int), [(0, 3, 50.0, True, False)] if self.t == 20 and not hud else []
     net = Policy(BUTTONS, torch.zeros(768), torch.randn(768, 8) * .05, emb=16, hid=32)
     ppo = PPO(net, T=64)
     env = FakeEnv(w, tmp_path, 40)

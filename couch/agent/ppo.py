@@ -124,7 +124,6 @@ class PPO:
     def late(self, i, back, r):
         if back < 0:
             return False
-        orig = back
         rows = [] if self.sealed else self.buf
         saved = [] if self.sealed else self.rows
         if back >= len(rows):
@@ -133,10 +132,6 @@ class PPO:
                 return False
             rows, _, _, saved = self.previous
         if back >= len(rows) or not 0 <= i < len(rows[0][5]):
-            hist = len(self.history) - 1 - orig
-            if 0 <= hist < len(self.history) and 0 <= i < len(self.history[hist]["r"]):
-                self.history[hist]["r"][i] += r
-                return True
             return False
         rows[-1 - back][5][i] += r
         saved[-1 - back][0]["r"][i] += r

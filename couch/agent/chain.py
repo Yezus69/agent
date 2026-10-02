@@ -36,9 +36,9 @@ AUTHOR = ("{brief}\n\nYou are System 2 of this agent. System 1 plays in real tim
           "the achievement itself as the screen shows it being earned: a counter rising (for a star: the star counter rises by 1) or a clip of the kept change (the key held up, the switch staying pressed, the cannon lid open, the boss gone). "
           "Name every object unambiguously (whose it is or where it is), so no condition can be true of a similar object elsewhere. For the precise interaction write BOTH kinds of step: the avatar's positions and poses that lead into it (on, above or holding the object: facts one frame shows, which the learner can reach by trying), and then each visible change it causes (a clip), which confirms it. Already earned: {taken}.{notes} "
           "Reply only JSON: {{\"star\": \"<the achievement's name as the game lists it>\", \"where\": \"<course, room or area>\", \"conditions\": [{{\"text\": \"<at most 15 words>\", \"kind\": "
-          "\"frame\" or \"clip\" or \"counter\", \"counter\": \"coins\" or \"stars\" or null, \"gain\": <int or null>}}], \"kept\": \"<for an achievement that is not a counted reward: one frame fact "
-          "that stays true of the screen for as long as the game holds it (the switch sits flat in its base, the door stands open), at most 15 words; else null>\", \"forget\": [<names from the earned list that the game "
-          "shows it does NOT hold, judging from the outcome of the last chain; usually empty>], \"why\": \"<at most 25 words>\"}}")
+          "\"frame\" or \"clip\" or \"counter\", \"counter\": \"coins\" or \"stars\" or null, \"gain\": <int or null>}}], \"kept\": \"<one frame fact that stays true of the screen for as long as the "
+          "game holds this achievement and is false before (the switch sits flat in its base, the door stands open, the star no longer floats at its place), at most 15 words; null if nothing on screen shows it>\", "
+          "\"forget\": [<names from the earned list that the game shows it does NOT hold, judging from the outcome of the last chain; usually empty>], \"why\": \"<at most 25 words>\"}}")
 RULE = ("Every object in a statement means that object of the objective above, not a similar object elsewhere (another post, platform, door or enemy). A statement "
         "about a change is true only if that object itself changed between EARLIER and NOW; a different view of it because the camera or the avatar moved, or a different "
         "moving object, makes it false. Judge a change in size or height against fixed things right beside the object (ground, fence, wall, "
@@ -66,9 +66,9 @@ BOX = ("{game}\n\nThis is one 640x480 frame of this agent's own play. Answer JSO
 NAME = ("{game}\n\nThe image shows the game screen 2 s EARLIER (left) and NOW (right) of this agent's own play. Its {counter} counter just rose; it was working toward "
         "{star}. Which reward did it actually just earn? Reply only JSON: {{\"star\": \"<that reward's name as the game lists it>\", \"where\": \"<the course or area it belongs to>\", "
         "\"sure\": true only if the frames show which one it is, false otherwise}}")
-KEPT = ("{game}\n\nThe image shows {n} frames of this agent's own play, left to right, one every {step} s. The agent believes the game holds these changes; for each, if the frames "
-        "show the thing the statement is about, say whether the statement holds NOW: {facts}. Reply only JSON: {{\"holds\": [<one entry per statement in order: true, false, or null when the "
-        "frames do not show that thing>]}}")
+KEPT = ("{game}\n\nThe image shows {n} frames of this agent's own play, left to right, one every {step} s. Each statement below is about one exact thing of the game (the one named, "
+        "where it is), not a similar thing elsewhere; a similar thing elsewhere does not count. For each statement, if the frames clearly show that exact thing, say whether the statement "
+        "holds NOW: {facts}. Reply only JSON: {{\"holds\": [<one entry per statement in order: true, false, or null when the frames do not show that exact thing or do not let you tell>]}}")
 PROGRESS = ("{game}\n\nThe image shows {n} frames of this agent's own play, left to right, one every {step} s, ending just before the avatar entered a level or area. "
             "If any frame shows the game's own list of that level's rewards marking which are already earned, read it. Reply only JSON: {{\"shown\": true or false, "
             "\"level\": \"<the level's name as listed, or null>\", \"earned\": [<names of the rewards marked as already earned, exactly as the game lists them>], "
@@ -157,7 +157,7 @@ def repair(a, names=(), most=16):
     out = out[:most - 1] + [last or dict(STAR, object=None)]
     forget = [" ".join(x.split())[:80] for x in a.get("forget", []) if isinstance(x, str) and x.strip()] if isinstance(a.get("forget"), list) else []
     kept = " ".join(str(a.get("kept")).split()[:20]) if isinstance(a.get("kept"), str) and a["kept"].strip() and a["kept"].strip().lower() != "null" else None
-    return {"star": str(a.get("star") or "?")[:80], "where": str(a.get("where") or "")[:80], "conditions": out, "why": str(a.get("why") or "")[:300], "forget": forget[:8], "kept": kept if out[-1]["kind"] == "clip" else None}
+    return {"star": str(a.get("star") or "?")[:80], "where": str(a.get("where") or "")[:80], "conditions": out, "why": str(a.get("why") or "")[:300], "forget": forget[:8], "kept": kept}
 
 
 def ask_author(s2, brief, taken, notes="", counters=("coins", "stars", "lives", "health"), effort="high", keep=None, objects=(), films=None):
@@ -877,7 +877,7 @@ class Chain:
         self.cid, self.stage, self.age, self.wait, self.hold = np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros((n, most), int)
         self.asks[key] = self.add(chain, key)
         self.smax, self.naming, self.reads, self.lost = np.full(n, -1), [], [], 0
-        self.kept, self.checks, self.checked, self.recheck = {}, [], np.zeros(n, int), 6000
+        self.kept, self.checks, self.checked, self.recheck, self.votes = {}, [], np.zeros(n, int), 6000, {}
         if self.run is not None and (self.run / "taken.json").exists():
             self.kept = dict(json.loads((self.run / "taken.json").read_text()).get("kept", {}))
         self.rev = None
@@ -901,9 +901,12 @@ class Chain:
             self.hold = np.concatenate([self.hold, np.zeros((self.n, len(c["conditions"]) - self.hold.shape[1]), int)], 1)
             self.last_fire = np.concatenate([self.last_fire, np.full((self.n, len(c["conditions"]) - self.last_fire.shape[1]), -10 ** 9)], 1)
         if self.run is not None:
-            self.run.mkdir(parents=True, exist_ok=True)
-            with open(self.run / "chains.jsonl", "a") as fh:
-                fh.write(json.dumps({q: c[q] for q in ("star", "where", "conditions", "why")} | {"taken": sorted(key), "index": k}) + "\n")
+            try:
+                self.run.mkdir(parents=True, exist_ok=True)
+                with open(self.run / "chains.jsonl", "a") as fh:
+                    fh.write(json.dumps({q: c[q] for q in ("star", "where", "conditions", "why")} | {"taken": sorted(key), "index": k}) + "\n")
+            except OSError as e:
+                print(json.dumps({"chains_error": str(e)[:200]}), flush=True)
         self.alive_chains(set(self.cid.tolist()) | {k})
         return k
 
@@ -937,6 +940,14 @@ class Chain:
     def record(self, i, name, how, where="", kept=None):
         name = scoped(name, where)
         if within(name, self.taken[i]):
+            old = next((t for t in self.taken[i] if same(t, name) and "(" not in t), None)
+            if old is None or "(" not in name:
+                return False
+            self.taken[i] = [name if t == old else t for t in self.taken[i]]
+            self.by[name] = self.by.pop(old, how)
+            if old in self.kept:
+                self.kept[name] = self.kept.pop(old)
+            self.keep()
             return False
         self.taken[i] = self.taken[i] + [name]
         self.by[name] = how
@@ -946,6 +957,9 @@ class Chain:
         c["best_tick"] = c["ticks"]
         self.keep()
         return True
+
+    def refund(self, i, pay):
+        self.bank[i] = max(self.bank[i] - pay, 0.0)
 
     def forget(self, i, names):
         before = len(self.taken[i])
@@ -969,22 +983,35 @@ class Chain:
             except Exception:
                 a = None
             name = " ".join(str(a.get("star") or "").split())[:80] if isinstance(a, dict) and a.get("sure") is True else ""
-            if name:
-                self.record(i, name, c["conditions"][-1].get("counter") or "stars", a.get("where") or "")
-            else:
+            how = c["conditions"][-1].get("counter") or "stars"
+            if name and within(scoped(name, a.get("where") or ""), self.taken[i]) and not within(scoped(c["star"], c["where"]), self.taken[i]):
+                self.record(i, c["star"], how, c["where"], c.get("kept"))
+            elif not (name and self.record(i, name, how, a.get("where") or "")):
                 c["rises"] += 1
-        for x in [x for x in self.checks if x[2].done()]:
+        for x in [x for x in self.checks if x[3].done()]:
             self.checks.remove(x)
-            i, names, f = x
+            i, names, goal, f = x
             try:
                 a = f.result()
             except Exception:
                 a = None
             holds = a.get("holds") if isinstance(a, dict) else None
-            if isinstance(holds, list) and len(holds) == len(names):
-                gone = [nm for nm, h in zip(names, holds) if tri(h) == 0]
-                if gone and self.forget(i, gone):
-                    self.keep()
+            if not isinstance(holds, list) or len(holds) != len(names) + (goal is not None):
+                continue
+            votes = self.votes.setdefault(i, {})
+            for nm, h in zip(names + ([goal["star"]] if goal is not None else []), holds):
+                v = tri(h)
+                if v >= 0:
+                    cur, step = votes.get(nm, 0), 1 if v == 1 else -1
+                    votes[nm] = cur + step if cur * step >= 0 else step
+            gone = [nm for nm in names if votes.get(nm, 0) <= -2]
+            if gone and self.forget(i, gone):
+                for nm in gone:
+                    votes.pop(nm, None)
+                self.keep()
+            if goal is not None and votes.get(goal["star"], 0) >= 2:
+                votes.pop(goal["star"], None)
+                self.record(i, goal["star"], goal["conditions"][-1].get("counter") or "clip", goal["where"], goal.get("kept"))
         for x in [x for x in self.reads if x[1].done()]:
             self.reads.remove(x)
             i, f = x
@@ -1031,6 +1058,7 @@ class Chain:
                     for j in range(self.n):
                         if self.key(j) == key and self.forget(j, c["forget"]):
                             self.asks[self.key(j)] = a
+                            self.chains[a]["key"] = self.key(j)
                     self.keep()
                     continue
             if isinstance(a, int):
@@ -1071,12 +1099,14 @@ class Chain:
                 if len(ring) >= 2:
                     self.reads.append((i, asker.ask(PROGRESS.format(game=self.lab.game, n=len(ring), step=2), [strip(ring, [f"-{2 * (len(ring) - k)} s" for k in range(len(ring))])], key="progress", effort="medium")))
             for i in np.flatnonzero(alive & (self.t - self.checked >= self.recheck)):
+                c = self.chains[self.cid[i]]
                 names = [t for t in self.taken[i] if t in self.kept]
+                goal = c if c.get("kept") and not within(scoped(c["star"], c["where"]), self.taken[i]) else None
                 ring = [f for _, f in self.past[i]][-20::2]
                 self.checked[i] = self.t
-                if names and len(ring) >= 2 and not any(x[0] == i for x in self.checks):
-                    facts = "; ".join(f"{k + 1}. {self.kept[t]}" for k, t in enumerate(names))
-                    self.checks.append((i, names, asker.ask(KEPT.format(game=self.lab.game, n=len(ring), step=2, facts=facts), [strip(ring, [f"-{2 * (len(ring) - k)} s" for k in range(len(ring))])], key="kept", effort="medium")))
+                if (names or goal is not None) and len(ring) >= 2 and not any(x[0] == i for x in self.checks):
+                    facts = "; ".join(f"{k + 1}. {f}" for k, f in enumerate([self.kept[t] for t in names] + ([goal["kept"]] if goal is not None else [])))
+                    self.checks.append((i, names, goal, asker.ask(KEPT.format(game=self.lab.game, n=len(ring), step=2, facts=facts), [strip(ring, [f"-{2 * (len(ring) - k)} s" for k in range(len(ring))])], key="kept", effort="medium")))
         judge, col, thr, trig = self.head
         with torch.no_grad():
             prob = torch.sigmoid(judge(patches, prev).float()).cpu().numpy() if judge is not None else None
@@ -1281,7 +1311,7 @@ class Chain:
             final = k == len(c["conditions"]) - 1 and c["conditions"][k]["kind"] == "clip" and (self.strong is None or held is not None)
             if final:
                 self.record(i, c["star"], "clip", c["where"], c.get("kept"))
-            confirmed.append((i, self.t - tick, pay, same or final))
+            confirmed.append((i, self.t - tick, pay, same or final, final))
             if same:
                 self.bank[i] += pay if k not in self.paid[i] and not final else 0.0
                 self.paid[i].add(k)

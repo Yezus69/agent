@@ -482,7 +482,7 @@ def test_verify_payment_and_positive(tmp_path):
     c.lab.step()
     out = tick(c)
     assert out[0].tolist() == [0, 0] and out[1].tolist() == [True, False]
-    assert out[3].tolist() == [1, 0] and out[2][0].argmax() == 1 and out[4] == [(0, 3, 2.0, True)]
+    assert out[3].tolist() == [1, 0] and out[2][0].argmax() == 1 and out[4] == [(0, 3, 2.0, True, False)]
     assert c.chains[0]["reached"].tolist() == [1, 0, 0, 0] and c.pending[0] is None
     assert c.lab.store[-1]["lab"] == {"a": 1} and c.lab.store[-1]["why"] == "verify" and c.lab.store[-1]["src"] == "env0:1"
     assert tick(c)[4] == []
@@ -558,7 +558,7 @@ def test_verify_clip_snapshot():
     s2.jobs[0][3].set_result({"true": True})
     c.lab.step()
     out = tick(c)
-    assert out[4] == [(0, 2, 4.0, True)] and out[3].tolist() == [2, 0]
+    assert out[4] == [(0, 2, 4.0, True, False)] and out[3].tolist() == [2, 0]
 
 
 @pytest.mark.parametrize("finish_first", [True, False])
@@ -576,7 +576,7 @@ def test_verify_after_life_end_credits_without_stage(finish_first):
         s2.jobs[0][3].set_result({"true": True})
         c.lab.step()
         out = tick(c)
-    assert [x[0] for x in out[4]] == [0] and out[4][0][2:] == (2.0, False) and not out[1].any() and out[0][0] == 0
+    assert [x[0] for x in out[4]] == [0] and out[4][0][2:] == (2.0, False, False) and not out[1].any() and out[0][0] == 0
     assert c.bank[0] == 0
     assert c.pending[0] is None and c.stage.tolist() == [0, 0] and c.chains[0]["reached"][0] == 1
 
@@ -765,14 +765,14 @@ def test_strong_look_decides_label(answer):
     assert tick(c)[4] == [] and c.strong.asked == 1 and c.lab.store == []
     out = tick(c)
     assert [s["lab"] for s in c.lab.store] == [{"a": int(answer)}] and list(c.lab.hist["a"]) == [int(answer)]
-    assert out[4] == ([(0, 2, 2.0, True)] if answer else []) and out[0][0] == 0 and c.bank[0] == 2.0 * answer
+    assert out[4] == ([(0, 2, 2.0, True, False)] if answer else []) and out[0][0] == 0 and c.bank[0] == 2.0 * answer
     assert c.stage[0] == int(answer) and c.strong_no == int(not answer)
 
 
 def test_strong_retries_unknown_once():
     c = strong_rig({"true": None}, {"true": True})
     assert tick(c)[4] == [] and tick(c)[4] == []
-    assert tick(c)[4] == [(0, 3, 2.0, True)] and not c.strong.answers and c.strong.asked == 2
+    assert tick(c)[4] == [(0, 3, 2.0, True, False)] and not c.strong.answers and c.strong.asked == 2
 
 
 def test_many_detectors():
@@ -886,7 +886,7 @@ def test_clip_terminal_earns_and_authors_next(tmp_path):
     tick(c)
     assert c.strong.asked == 1
     out = tick(c)
-    assert out[4] == [(0, 3, 50.0, True)] and c.taken[0] == ["the key (lair)"] and c.by["the key (lair)"] == "clip" and c.taken[1] == [] and c.bank[0] == 2.0
+    assert out[4] == [(0, 3, 50.0, True, True)] and c.taken[0] == ["the key (lair)"] and c.by["the key (lair)"] == "clip" and c.taken[1] == [] and c.bank[0] == 2.0
     c.strong, c.s2 = None, s2
     assert json.loads((tmp_path / "taken.json").read_text())["envs"] == [["the key (lair)"], []]
     tick(c)
@@ -932,7 +932,7 @@ def test_strong_look_sees_clip_pair():
     assert c.settle(0, c.chains[0], x, ev, confirmed) is True
     text, img = seen[0]
     assert "EARLIER frame (left) and the frame NOW (right)" in text and img.shape[1] == 640 and img[100, 100, 0] == 50 and img[100, 420, 0] == 200
-    assert c.settle(0, c.chains[0], x, ev, confirmed) is False and confirmed == [(0, 0, 4.0, True)] and c.lab.store[-1]["lab"] == {"b": 1}
+    assert c.settle(0, c.chains[0], x, ev, confirmed) is False and confirmed == [(0, 0, 4.0, True, False)] and c.lab.store[-1]["lab"] == {"b": 1}
 
 
 def test_frontier_is_the_furthest_stage_reached():
@@ -997,7 +997,7 @@ def test_strong_look_sees_strip():
     assert c.settle(0, c.chains[0], x, ev, confirmed) is True
     text, img = seen[0]
     assert "four frames of the game screen" in text and "change from EARLIER to NOW" in text and img.shape == (254, 1280, 3) and img[100, 100, 0] == 50 and img[100, 1060, 0] == 200
-    assert c.settle(0, c.chains[0], x, ev, confirmed) is False and confirmed == [(0, 0, 4.0, True)]
+    assert c.settle(0, c.chains[0], x, ev, confirmed) is False and confirmed == [(0, 0, 4.0, True, False)]
 
 
 def test_strip_uses_only_frames_after_the_anchor():
@@ -1136,7 +1136,7 @@ def test_ungrounded_condition_pays_through_the_look():
     s2.jobs[0][3].set_result({"true": True})
     c.lab.step()
     out = tick(c)
-    assert out[4] == [(0, 1, 2.0, True)] and c.stage[0] == 1
+    assert out[4] == [(0, 1, 2.0, True, False)] and c.stage[0] == 1
     j.logit[0, 0], j.logit[0, 1] = -9, 9
     for _ in range(3):
         tick(c)
@@ -1248,7 +1248,7 @@ def test_final_clip_after_the_life_ended_still_credits():
     s2.jobs[-1][3].set_result({"true": True})
     c.lab.step()
     out = tick(c)
-    assert out[4] == [(0, 2, 50.0, True)] and c.taken[0] == ["the key (lair)"] and c.stage[0] == 0 and c.bank[0] == 0.0
+    assert out[4] == [(0, 2, 50.0, True, True)] and c.taken[0] == ["the key (lair)"] and c.stage[0] == 0 and c.bank[0] == 0.0
 
 
 def test_unfitted_objects_keep_their_own_ids():
@@ -1283,9 +1283,12 @@ def test_kept_fact_recheck_forgets_a_lost_achievement(tmp_path):
     c.strong = Namer({"holds": [False]})
     for _ in range(45):
         tick(c)
-    assert len(c.strong.texts) == 1 and "1. the red switch sits flat in its base" in c.strong.texts[0] and "holds NOW" in c.strong.texts[0]
+    assert len(c.strong.texts) == 1 and "1. the red switch sits flat in its base" in c.strong.texts[0] and "holds NOW" in c.strong.texts[0] and "not a similar thing elsewhere" in c.strong.texts[0]
     tick(c)
-    assert c.taken[0] == ["S"] and c.lost == 1 and c.key(0) == frozenset({"S"})
+    assert c.taken[0] == ["the switch (tower)", "S"] and c.votes[0] == {"the switch (tower)": -1}
+    for _ in range(41):
+        tick(c)
+    assert len(c.strong.texts) == 2 and c.taken[0] == ["S"] and c.lost == 1 and c.key(0) == frozenset({"S"})
     back = Chain(2, chain=None, run=tmp_path, device="cpu", base=0.0, embedder=eye)
     assert back.kept == {}
     c.strong = Namer({"holds": [None]})
@@ -1296,11 +1299,38 @@ def test_kept_fact_recheck_forgets_a_lost_achievement(tmp_path):
     assert c.taken[0] == ["the switch (tower)"] and len(c.strong.texts) == 1
 
 
-def test_repair_keeps_the_kept_fact_only_for_clip_terminals():
+def test_kept_fact_of_the_objective_records_the_achievement_after_two_reads(tmp_path):
+    key_chain = {"star": "the switch", "where": "tower", "why": "", "kept": "the red switch sits flat in its base", "conditions": [
+        {"text": "a", "kind": "frame", "counter": None, "gain": None, "object": None},
+        {"text": "b", "kind": "clip", "counter": None, "gain": None, "object": None}]}
+    c = Chain(2, chain=key_chain, run=tmp_path, device="cpu", base=0.0, lag=1, embedder=eye, verify=True)
+    c.recheck = 40
+    c.strong = Namer({"holds": [True]})
+    for _ in range(45):
+        tick(c)
+    assert len(c.strong.texts) == 2 and c.taken[0] == [] and c.votes[0] == {"the switch": 1}
+    for _ in range(41):
+        tick(c)
+    assert len(c.strong.texts) == 4 and c.taken[0] == ["the switch (tower)"] and c.by["the switch (tower)"] == "clip" and c.kept["the switch (tower)"] == "the red switch sits flat in its base"
+    for _ in range(45):
+        tick(c)
+    assert len(c.strong.texts) == 6 and "1. the red switch sits flat in its base" in c.strong.texts[4]
+
+
+def test_scoped_name_upgrades_an_unscoped_one():
+    c, j = rig()
+    assert c.record(0, "100 coins", "stars", "") and c.taken[0] == ["100 coins"]
+    assert not c.record(0, "100 coins", "stars", "Bob-omb Battlefield") and c.taken[0] == ["100 coins (Bob-omb Battlefield)"] and c.by == {"100 coins (Bob-omb Battlefield)": "stars"}
+    assert c.record(0, "100 coins", "stars", "Whomp's Fortress") and len(c.taken[0]) == 2
+    assert not c.record(0, "100 coins", "stars", "") and len(c.taken[0]) == 2
+
+
+def test_repair_keeps_the_kept_fact():
     c = repair({"star": "the switch", "conditions": [{"text": "a", "kind": "frame"}, {"text": "the switch sinks and stays down", "kind": "clip"}], "kept": "the switch sits flat"})
     assert c["kept"] == "the switch sits flat" and c["conditions"][-1]["kind"] == "clip"
     c = repair({"star": "S", "conditions": [{"text": "a", "kind": "frame"}, {"text": "star", "kind": "counter", "counter": "stars", "gain": 1}], "kept": "x"})
-    assert c["kept"] is None
+    assert c["kept"] == "x"
+    assert repair({"star": "S", "conditions": [{"text": "a", "kind": "frame"}], "kept": "null"})["kept"] is None
 
 
 def test_probes_follow_progress_without_a_fitted_object():
@@ -1356,3 +1386,29 @@ def test_retired_objects_free_their_rows_and_files(tmp_path):
     c.asks[frozenset()] = k
     tick(c)
     assert "ghost" in lab.pending() and lab.objs["ghost"]["retired"] is False
+
+
+def test_duplicate_sure_name_records_the_objective_and_forget_rekeys(tmp_path):
+    c = Chain(2, chain=CHAIN, run=tmp_path, device="cpu", base=0.0, embedder=eye, taken=["secret star (slide)"])
+    c.set(Fake(2))
+    c.by["secret star (slide)"] = "stars"
+    assert c.chains[0]["key"] == frozenset({"secret star (slide)"})
+    c.strong = Namer({"star": "secret star", "where": "slide", "sure": True})
+    tick(c, stars=(1, 1))
+    tick(c, stars=(2, 1))
+    tick(c, stars=(2, 1))
+    assert c.taken[0] == ["secret star (slide)", "S (course)"] and c.chains[0]["rises"] == 0
+    tick(c, stars=(3, 1))
+    tick(c, stars=(3, 1))
+    assert c.taken[0] == ["secret star (slide)", "S (course)"] and c.chains[0]["rises"] == 1
+    s2 = VerifyS2()
+    c.s2, c.strong = s2, None
+    tick(c)
+    assert len(s2.jobs) == 1 and "Already earned: S (course), secret star (slide)" in s2.jobs[0][1]
+    s2.jobs[0][3].set_result(dict(CHAIN, star="T", forget=["S"]))
+    tick(c)
+    assert c.taken[0] == ["secret star (slide)"] and c.chains[1]["key"] == frozenset({"secret star (slide)"}) and c.asks[frozenset({"secret star (slide)"})] == 1
+    tick(c)
+    assert c.cid.tolist() == [1, 1] and len(s2.jobs) == 1
+    c.refund(0, 5.0)
+    assert c.bank[0] == 0.0

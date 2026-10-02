@@ -277,8 +277,8 @@ class Referee:
         self.last.pop(i, None)
         self.jobs.pop(i, None)
 
-    def offer(self, i, frame, read, raw, clock, force=False):
-        if i in self.jobs or (not force and clock - self.last.get(i, -10 ** 9) < self.cool):
+    def offer(self, i, frame, read, raw, clock):
+        if i in self.jobs or clock - self.last.get(i, -10 ** 9) < self.cool:
             return False
         self.last[i], self.n = clock, self.n + 1
         b = io.BytesIO()
