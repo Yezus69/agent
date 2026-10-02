@@ -882,7 +882,7 @@ class Chain:
                         p = float(prob[i, j]) if j >= 0 and (q["kind"] == "frame" or self.age[i] > self.lag) else 0.0
                         if self.verify:
                             o = c["obj"][k]
-                            if not d[i] and j >= 0 and (q["kind"] == "frame" or self.age[i] > self.lag) and p >= (thr[j] if np.isfinite(thr[j]) else self.band) and self.pending[i] is None and self.wait[i] <= 0 and self.lab.s2 is not None and k in nxt and self.t - self.seen[i, o] <= self.recent:
+                            if not d[i] and j >= 0 and (q["kind"] == "frame" or self.age[i] > self.lag) and p >= (thr[j] if np.isfinite(thr[j]) else self.band) and self.pending[i] is None and self.wait[i] <= 0 and self.lab.s2 is not None and k in nxt and self.t - self.seen[i, o] <= self.recent and self.chained(i, c, o):
                                 f = self.offer(i, patches, prev, frames, before, "verify", c, k)
                                 self.pending[i], self.wait[i] = (int(self.cid[i]), k, self.t, f, self.life[i], self.cand[i]), self.cool
                             continue
@@ -894,7 +894,7 @@ class Chain:
                     if hit:
                         fired.append(k)
                 if self.verify and self.probe and len(self.probes[i]) < 3 and self.wait[i] <= 0 and not d[i] and self.near[i] >= 0.5 and self.lab.s2 is not None:
-                    ks = [k for k in nxt if self.t - self.seen[i, c["obj"][k]] <= self.recent
+                    ks = [k for k in nxt if self.t - self.seen[i, c["obj"][k]] <= self.recent and self.chained(i, c, int(c["obj"][k]))
                           and (conds[k]["kind"] == "frame" or self.age[i] > self.lag) and k not in [x[1] for x in self.probes[i] + [self.pending[i] or (0, -1)]]]
                     if ks:
                         ps = [float(prob[i, col[conds[k]["text"]]]) if prob is not None and conds[k]["text"] in col else 0.0 for k in ks]
@@ -925,7 +925,7 @@ class Chain:
                 nx = self.nxt(c, self.stage[i])
                 vs = {j: min(size[i, j] / self.ph, 1.0) for j in {int(c["obj"][k]) for k in nx if c["obj"][k] < len(spots)}}
                 for j, v in vs.items():
-                    if v >= 0.8 and j not in self.anchor[i]:
+                    if v >= 0.8 and j not in self.anchor[i] and self.chained(i, c, j):
                         self.anchor[i][j] = (np.array(frames[i]), patches[i].half().cpu().numpy(), self.t)
                 self.near[i] = max(vs.values(), default=0.0)
                 self.phi[i] = vs.get(int(c["obj"][nx[0]]), 0.0) if nx else 0.0
@@ -1008,6 +1008,13 @@ class Chain:
                     self.anchor[i][cand[0]] = (*cand[1:3], self.t)
                 self.stage[i], ev[i] = max(self.stage[i], k + 1), True
         return False
+
+    def chained(self, i, c, o):
+        first = next((k for k in range(len(c["conditions"])) if c["obj"][k] == o), None)
+        if first is None:
+            return True
+        objs = {int(c["obj"][k]) for k in range(first) if 0 <= c["obj"][k] < self.seen.shape[1] and c["obj"][k] != o}
+        return not objs or any(self.t - self.seen[i, j] <= self.recent for j in objs)
 
     def nxt(self, c, stage):
         g = [k for k in range(stage, len(c["conditions"])) if c["conditions"][k]["kind"] != "counter" and c["obj"][k] >= 0]

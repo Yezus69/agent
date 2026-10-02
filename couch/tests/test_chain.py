@@ -841,3 +841,28 @@ def test_strip_uses_only_frames_after_the_anchor():
     assert seq[100, 100, 0] == 10 and seq[100, 420, 0] == 20 and seq[100, 740, 0] == 50
     c.anchor[0].clear()
     assert c.strip(0, None, frame[0], 75) is None
+
+
+def test_later_object_needs_an_earlier_object_seen_recently():
+    c, j, s2 = verifying(cool=1)
+    a, b = Box(2), Box(2)
+    b.text = "the other thing"
+    c.spots, c.names, c.recent = [a, b], [a.text, b.text], 5
+    c.chains[0]["obj"] = np.array([0, 1, -1, -1])
+    c.chains[0]["conditions"][1]["object"] = b.text
+    c.stage[:] = 1
+    b.h[:] = 96.0
+    j.logit[0, 1] = 9
+    for _ in range(4):
+        tick(c)
+    c.lab.step()
+    assert s2.jobs == [] and c.pending[0] is None and 1 not in c.anchor[0]
+    a.h[:] = 96.0
+    tick(c)
+    a.h[:] = 0.0
+    tick(c)
+    c.lab.step()
+    assert 1 in c.anchor[0] and c.pending[0] is not None and len(s2.jobs) == 1 and '"b"' in s2.jobs[0][1]
+    assert c.chained(0, c.chains[0], 1) and c.chained(0, c.chains[0], 0)
+    c.t += 10
+    assert not c.chained(0, c.chains[0], 1) and c.chained(0, c.chains[0], 0)
