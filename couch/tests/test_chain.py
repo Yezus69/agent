@@ -1623,3 +1623,18 @@ def test_flip_read_does_not_shadow_the_batched_before_frames():
     assert len(c.strong.texts) == 1 and c.pending[1] is not None
     s = c.lab.verifies[-1]
     assert s["before"].shape == (240, 320, 3) and np.all(s["before"] == 44) and np.all(s["now"] == 46)
+
+
+def test_object_names_reconcile_with_known_detectors(tmp_path):
+    names = ["the wooden post the Chain Chomp is chained to", "the yellow Power Star"]
+    chain = {"star": "S", "where": "course", "why": "", "conditions": [
+        {"text": "on the post", "kind": "frame", "counter": None, "gain": None, "object": "Chain Chomp's wooden tethering post"},
+        {"text": "post sinks", "kind": "clip", "counter": None, "gain": None, "object": "Chain Chomp's wooden tethering post"},
+        {"text": "beside the gate", "kind": "frame", "counter": None, "gain": None, "object": "Iron gate enclosing the star"},
+        dict(STAR, object=None)]}
+    s2 = FakeS2(None, None, attach={"objects": ["the wooden post the Chain Chomp is chained to", "THE WOODEN POST THE CHAIN CHOMP IS CHAINED TO", "a brand new thing", "the yellow Power Star"]})
+    c = attach(s2, json.loads(json.dumps(chain)), names, keep=True)
+    assert [q["object"] for q in c["conditions"]] == [names[0], names[0], "Iron gate enclosing the star", None]
+    assert "(object: Chain Chomp\'s wooden tethering post)".replace("\\", "") in s2.texts[-1] or "object: Chain Chomp" in s2.texts[-1]
+    c = attach(s2, json.loads(json.dumps(chain)), names, keep=False)
+    assert [q["object"] for q in c["conditions"]] == [names[0], names[0], "a brand new thing", names[1]]

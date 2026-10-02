@@ -211,12 +211,15 @@ def films(episodes, rows=6, recent=60, span=600):
     return np.asarray(sheet)
 
 
-def attach(s2, c, names, timeout=300):
-    a = s2.ask(ATTACH.format(names=json.dumps(list(names)), conds=json.dumps([q["text"] for q in c["conditions"]])), key="attach", effort="medium").result(timeout)
+def attach(s2, c, names, timeout=300, keep=False):
+    conds = [q["text"] + (f" (object: {q['object']})" if keep and q.get("object") else "") for q in c["conditions"]]
+    a = s2.ask(ATTACH.format(names=json.dumps(list(names)), conds=json.dumps(conds)), key="attach", effort="medium").result(timeout)
     got = a.get("objects") if isinstance(a, dict) else None
     if isinstance(got, list) and len(got) == len(c["conditions"]):
         for q, o in zip(c["conditions"], got):
-            q["object"] = obj(o, names)
+            o = obj(o, names)
+            if not keep or (o in names and q.get("object") and q["object"] not in names):
+                q["object"] = o
     return c
 
 
@@ -878,8 +881,8 @@ class Chain:
         chain = chain or (author(s2, brief, sorted(key), objects=self.known()) if s2 is not None else None)
         if chain is None:
             raise RuntimeError("System 2 wrote no chain")
-        if s2 is not None and not any("object" in q for q in chain["conditions"]):
-            chain = attach(s2, chain, self.known())
+        if s2 is not None and (not any("object" in q for q in chain["conditions"]) or (self.names and any(q.get("object") and q["object"] not in self.names for q in chain["conditions"]))):
+            chain = attach(s2, chain, self.known(), keep=any("object" in q for q in chain["conditions"]))
             if self.run is not None:
                 self.run.mkdir(parents=True, exist_ok=True)
                 (self.run / "chain_objects.json").write_text(json.dumps(chain, indent=1))
