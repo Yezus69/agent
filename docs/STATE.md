@@ -40,6 +40,20 @@ transferred exactly what it was fed (the tier-32 'stands on top' pose: the sheet
 nothing pounds, because nothing in the chain pays for a pound: the red coin pays for passing through it, 'stands on top' is a pose, and the only
 consequence step (the gate) was void. Permanent memory + pay-weighted replay stays (it is cheap and correct) but it is not a success generator;
 the missing piece is still an exact credit for the precise interaction itself.
+Measured offline afterwards (Astra, the 43 stored telemetry pounds ON the post vs 100 near-post controls; strip = first clear view 10 s before the
+landing, 6 s and 3 s before, 2 s after; runs/oracle/astra_pound_*): a single sink is confirmed 31/43 with 0/100 false (corrected prompt 30/43,
+3/100; a pair 12 s apart 24/43, 1/99). The live 2 s pair never saw a sink (Luna 0/16). So each pound now has a referee at ~0.7 recall and 0-3%
+false positives. Built on that (5f01ed7, and the follows rule): a consequence clip is offered only within 10 s of its pose step's recogniser
+firing (`Chain.follows`, walking back over same-object clips to the nearest frame step) and only while the chain's earlier objects were seen
+recently (`Chain.chained`); the author prompt now says a clip may take a few seconds to show. Astra then authored runs/c4/chain_strip.json for
+this star: red coin +2, stands on top, post sinks to its first position (clip), to its second (clip), flush (clip), gate shatters (clip), head
+level with the star (frame), star +1: one credit per pound, which is what every earlier chain lacked.
+NEXT RUN (not launched; the owner decides the budget): the loop from runs/p3/b/best_1546.pt with runs/c4/chain_strip.json, --verify --strong
+gpt-6-astra --ahead 2 --probe 10 --revise 0, permanent memory on, programs on (P3's pool), two arms x 24 envs (B: --shuffle-memory). Expected:
+the loop's OWN paid counts for the three sink clips >= 5 per arm-hour (P3: 0 verifiable sinks in 20 h) and the first self-credited release;
+kill at 2 h if the sink clips paid 0 with >= 5 telemetry pounds on the post, if a second strong look rejects > 30% of sink pays (farmed), or
+kl_on > 0.3. Odds (mine): sink credits flow 60%; a loop-credited release 35%; a star within 12 GPU-hours 15% (the 'head level with the star'
+step needs the backflip, which 'stands on top' + the frontier floor may or may not produce).
 Found by LOOKING at the gate strips (runs/m1/mem/strong/*_5.jpg): the gate detector fires on castle-grounds fences, so the per-life anchor (first
 clear view of the object) is a fence by the moat, and every gate strip/pair is EARLIER = fence, NOW = course: Luna nominated 'gate broken open'
 37/41 times per arm (all false), the strong model rejected all, and the one real release per arm was never credited. Half of all verify calls

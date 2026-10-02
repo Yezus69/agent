@@ -21,9 +21,9 @@ def write_chain(a):
 
     brief = read_brief(a.brief)
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
-    s2 = S2(log=str(Path(a.out).with_suffix(".s2.jsonl")), timeout=600)
+    s2 = S2(model=a.model, log=str(Path(a.out).with_suffix(".s2.jsonl")), timeout=900)
     try:
-        c = author(s2, brief, a.taken, a.notes, effort=a.effort)
+        c = author(s2, brief, a.taken, a.notes, effort=a.effort, timeout=900)
     finally:
         s2.close()
     if c is None:
@@ -205,6 +205,7 @@ if __name__ == "__main__":
     s.add_argument("--taken", nargs="*", default=[])
     s.add_argument("--notes", default="")
     s.add_argument("--effort", default="medium")
+    s.add_argument("--model", default="gpt-6-luna")
     s = sub.add_parser("label")
     s.add_argument("--runs", nargs="+", required=True)
     s.add_argument("--chain", required=True)

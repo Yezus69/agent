@@ -28,8 +28,8 @@ AUTHOR = ("{brief}\n\nYou are System 2 of this agent. System 1 plays in real tim
           "condition with that gain). After the interaction, include what makes the reward appear and the reward seen up close. Never use a condition that stays "
           "true through long stretches of ordinary play (being inside a level, a room or an area): it carries no progress. The first condition should be one that "
           "ordinary play already meets in many lives. No buttons, no stick directions, no routes or sequences of inputs: only what the screen shows. "
-          "Kinds: \"frame\" = true of one frame (where the avatar is, what it stands on or next to, what the screen shows); \"clip\" = a change of one object between "
-          "the frame 2 s earlier and now (pushed lower, broken, opened, picked up); \"counter\" = a counter rises by gain at once (one pickup). The last condition is "
+          "Kinds: \"frame\" = true of one frame (where the avatar is, what it stands on or next to, what the screen shows); \"clip\" = a change of one object since it was "
+          "first seen clearly in this life, judged on frames spanning about the last 10 s (pushed lower, broken, opened, picked up; a change that takes a few seconds to show counts); \"counter\" = a counter rises by gain at once (one pickup). The last condition is "
           "always the star counter rising by 1. Name every object unambiguously (whose it is or where it is), so no condition can be true of a similar object elsewhere. For the precise interaction write BOTH kinds of step: the avatar's positions and poses that lead into it (on, above or holding the object: facts one frame shows, which the learner can reach by trying), and then each visible change it causes (a clip), which confirms it. Stars already taken: {taken}.{notes} Choose the star to take next: the one whose chain this agent can complete "
           "soonest. Reply only JSON: {{\"star\": \"<name>\", \"where\": \"<course or castle>\", \"conditions\": [{{\"text\": \"<at most 15 words>\", \"kind\": "
           "\"frame\" or \"clip\" or \"counter\", \"counter\": \"coins\" or \"stars\" or null, \"gain\": <int or null>}}], \"why\": \"<at most 25 words>\"}}")
@@ -730,7 +730,7 @@ class Chain:
                 (self.run / "chain_objects.json").write_text(json.dumps(chain, indent=1))
         self.ahead = ahead
         self.strong, self.strong_min, self.sp, self.strong_n, self.strong_no, self.strong_null = strong, strong_min, {}, 0, 0, 0
-        self.past = [deque(maxlen=10) for _ in range(n)]
+        self.past, self.follow, self.last_hit = [deque(maxlen=10) for _ in range(n)], 100, np.full((n, 0), -10 ** 9)
         self.asks[key] = self.add(chain, key)
         self.cid, self.stage, self.age, self.wait, self.hold = np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros((n, 16), int)
         self.taken, self.smax, self.naming = envs or [key] * n, np.full(n, -1), []
@@ -834,6 +834,10 @@ class Chain:
         with torch.no_grad():
             prob = torch.sigmoid(judge(patches, prev).float()).cpu().numpy() if judge is not None else None
         self.program_facts = {text: prob[:, j] for text, j in col.items()} if prob is not None else {}
+        if prob is not None:
+            if self.last_hit.shape[1] != prob.shape[1]:
+                self.last_hit = np.full((n, prob.shape[1]), -10 ** 9)
+            self.last_hit[prob >= np.where(np.isfinite(thr), thr, self.trig)[None, :prob.shape[1]]] = self.t
         r, ev, goal = np.zeros(n, np.float32), np.zeros(n, bool), np.zeros((n, self.chains[0]["goal"].shape[1]), np.float32)
         confirmed = []
         spots = self.spots
@@ -882,7 +886,7 @@ class Chain:
                         p = float(prob[i, j]) if j >= 0 and (q["kind"] == "frame" or self.age[i] > self.lag) else 0.0
                         if self.verify:
                             o = c["obj"][k]
-                            if not d[i] and j >= 0 and (q["kind"] == "frame" or self.age[i] > self.lag) and p >= (thr[j] if np.isfinite(thr[j]) else self.band) and self.pending[i] is None and self.wait[i] <= 0 and self.lab.s2 is not None and k in nxt and self.t - self.seen[i, o] <= self.recent and self.chained(i, c, o):
+                            if not d[i] and j >= 0 and (q["kind"] == "frame" or self.age[i] > self.lag) and p >= (thr[j] if np.isfinite(thr[j]) else self.band) and self.pending[i] is None and self.wait[i] <= 0 and self.lab.s2 is not None and k in nxt and self.t - self.seen[i, o] <= self.recent and self.chained(i, c, o) and self.follows(i, c, k, col):
                                 f = self.offer(i, patches, prev, frames, before, "verify", c, k)
                                 self.pending[i], self.wait[i] = (int(self.cid[i]), k, self.t, f, self.life[i], self.cand[i]), self.cool
                             continue
@@ -894,7 +898,7 @@ class Chain:
                     if hit:
                         fired.append(k)
                 if self.verify and self.probe and len(self.probes[i]) < 3 and self.wait[i] <= 0 and not d[i] and self.near[i] >= 0.5 and self.lab.s2 is not None:
-                    ks = [k for k in nxt if self.t - self.seen[i, c["obj"][k]] <= self.recent and self.chained(i, c, int(c["obj"][k]))
+                    ks = [k for k in nxt if self.t - self.seen[i, c["obj"][k]] <= self.recent and self.chained(i, c, int(c["obj"][k])) and self.follows(i, c, k, col)
                           and (conds[k]["kind"] == "frame" or self.age[i] > self.lag) and k not in [x[1] for x in self.probes[i] + [self.pending[i] or (0, -1)]]]
                     if ks:
                         ps = [float(prob[i, col[conds[k]["text"]]]) if prob is not None and conds[k]["text"] in col else 0.0 for k in ks]
@@ -1008,6 +1012,18 @@ class Chain:
                     self.anchor[i][cand[0]] = (*cand[1:3], self.t)
                 self.stage[i], ev[i] = max(self.stage[i], k + 1), True
         return False
+
+    def follows(self, i, c, k, col):
+        q = c["conditions"][k]
+        if q["kind"] != "clip" or not q.get("object"):
+            return True
+        for p in reversed(c["conditions"][:k]):
+            if p.get("object") != q["object"]:
+                return True
+            if p["kind"] == "frame":
+                j = col.get(p["text"], -1)
+                return j >= 0 and j < self.last_hit.shape[1] and self.t - self.last_hit[i, j] <= self.follow
+        return True
 
     def chained(self, i, c, o):
         first = next((k for k in range(len(c["conditions"])) if c["obj"][k] == o), None)

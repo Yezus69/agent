@@ -457,6 +457,7 @@ def test_verify_cooldown_pending_and_threshold():
 def test_verify_clip_snapshot():
     c, j, s2 = verifying()
     j.logit[0, 1] = 9
+    c.chains[0]["conditions"][0]["object"] = None
     frame = np.zeros((2, 240, 320, 3), np.uint8)
     patches = torch.zeros(2, 300, 8)
     for t in range(1, 4):
@@ -769,6 +770,7 @@ def test_frontier_is_the_furthest_stage_reached():
 
 def test_verify_clip_sends_strip_and_stores_single_frame():
     c, j, s2 = verifying()
+    c.chains[0]["conditions"][0]["object"] = None
     frame = np.zeros((2, 240, 320, 3), np.uint8)
     patches = torch.zeros(2, 300, 8)
     for t in range(1, 80):
@@ -866,3 +868,23 @@ def test_later_object_needs_an_earlier_object_seen_recently():
     assert c.chained(0, c.chains[0], 1) and c.chained(0, c.chains[0], 0)
     c.t += 10
     assert not c.chained(0, c.chains[0], 1) and c.chained(0, c.chains[0], 0)
+
+
+def test_consequence_clip_follows_its_pose():
+    c, j, s2 = verifying()
+    for q in c.chains[0]["conditions"][:2]:
+        q["object"] = c.names[0]
+    c.follow, c.stage[:] = 5, 1
+    j.logit[0, 1] = 9
+    for _ in range(4):
+        tick(c)
+    assert c.pending[0] is None and not c.follows(0, c.chains[0], 1, c.head[1])
+    j.logit[0, 0] = 9
+    tick(c)
+    j.logit[0, 0] = -9
+    assert c.follows(0, c.chains[0], 1, c.head[1])
+    for _ in range(2):
+        tick(c)
+    assert c.pending[0] is not None and c.pending[0][1] == 1
+    c.t += 10
+    assert not c.follows(0, c.chains[0], 1, c.head[1]) and c.follows(0, c.chains[0], 0, c.head[1])
