@@ -35,7 +35,9 @@ a course or an object.
    64; Recorder keeps --retain (40) episodes per env; strong images the newest 500; gold files the gold cap; ck/ the newest 48; recording stops
    below --disk-min GB (10) and the loop never does; an S2 outage already degrades to thinker-off (every answer None); `--resume` continues a run
    from its dir (policy, judge, last chain for the save's key, stores, objects, memory, taken). Check: scripts/bound.py (24 envs, 50 named
-   objects, fast fake S2, 30 min CPU): RSS and run-dir size plateau once the caps are hit (numbers in runs/c5/bound/bound.jsonl).
+   objects of which 14 live, fast fake S2 answering every call at once, 30 min CPU, ~2900 sheets, 50k looks, 33k verifies, 26k boxes):
+   RSS 2.8 GB at 1 min, 4.0-4.5 GB from the store cap (minute 2) to minute 29 (4.4 GB at the end); run dir 86 MB -> 1.19 GB, levelling as the
+   14 live objects' row caps fill (store 324 MB, objects 863 MB, strong 34 MB); runs/c5/bound/bound.jsonl.
 7. Buttons: Policy.upgrade(path, goal, buttons) adds buttons (zero-init input columns, zero output rows with bias -20): the parent's outputs are
    exact on its buttons and the new ones press at ~0; the runner's --buttons defaults to the adapter's full pad and upgrades any checkpoint that
    lacks buttons. Check: test_upgrade_adds_buttons_with_exact_old_outputs.
@@ -69,9 +71,20 @@ Round 2 (after a 61-agent adversarial review of the diff, a Codex Astra xhigh au
   new buttons start at bias -4 (1.8%, learnable: -20 saturated the sigmoid); carry_save prefers the newer file on equal star bits; --resume
   prefers the run's own policy/judge/chain; the Judge head is published as one tuple; notes() finds its chain by identity; a failed stall
   re-author retries after 120 s; the program avatar head is --avatar.
+Round 3 (after the Codex and Opus rechecks of d9d0e25/eb9d747; commits 1053e7e..): the kept-state check is symmetric: every 10 min per env
+  the strong model is asked whether the kept facts of the earned list AND the current objective's kept fact hold on a 20 s strip (look-alikes
+  excluded); two agreeing reads record the objective (so a once-only change the clip missed is still recorded from the state it left) or
+  forget an earned name (so one wrong answer never forgets); kept facts may describe any terminal (a star no longer floating at its place).
+  A sure NAME answer that duplicates an earned entry (two rewards shown with one caption in one area) records the chain's own objective when
+  that is new; a scoped name upgrades an unscoped one. The referee lowers the confirmed count only on two agreeing reads (a low misread cannot
+  pay a false rise) and a failed read retries once per cooldown (no storm when S2 is down). The live program pool is capped at 16 versions
+  (per-tick cost bounded); the attempt log is bounded; visits/eval/snapshot/chain writes never kill the loop. A confirmation that lands after
+  both PPO rollouts: a terminal is paid now and kept, a chain step is refunded from the bank (no net loss); forgetting re-keys the replacement
+  chain so its later stall requests are consumed.
 - Declined: one Judge column per condition text across chains (the author names objects unambiguously); the stall clock resets on any counter
-  rise; the referee reads lives changes too. Known remaining per-game piece: the HUD reader's prompt and scene schema (couch/agent/hud.py) are
-  SM64's; deriving the HUD schema from the brief is the open item from the limit audit, it does not block SM64 stars.
+  rise; the referee reads lives changes too; program versions are not bound to the chain they were written for (the pool cap bounds the cost).
+  Known remaining per-game piece: the HUD reader's prompt and scene schema (couch/agent/hud.py) are SM64's; deriving the HUD schema from the
+  brief is the open item from the limit audit, it does not block SM64 stars.
 Done next: two independent models re-run the audit on this HEAD. If they find no ceiling: the ONE run below. Not to do: JEV/Clef, new
 architectures, replay tweaks, hand-edited chains, anything in "Not to restart".
 NEXT RUN (pre-registered; owner decides the budget): two arms x 24 envs from runs/p3/b/best_1546.pt (upgraded to the full pad) with
