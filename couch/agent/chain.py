@@ -1154,8 +1154,8 @@ class Chain:
                     kind = self.kdue[i].pop(0)[1]
                 if kind == "flip" and goal is not None and len(ring) >= 2:
                     a = self.earlier(i, c, len(c["conditions"]) - 2, self.vborn[i], first=True)
-                    before = a[0] if a is not None else next((f for t, f in self.past[i] if t >= self.vborn[i]), self.past[i][0][1])
-                    frames_ = [before] + ring[-5:]
+                    base = a[0] if a is not None else next((f for t, f in self.past[i] if t >= self.vborn[i]), self.past[i][0][1])
+                    frames_ = [base] + ring[-5:]
                     stamp = (int(self.cid[i]), int(self.visit[i]))
                     self.checks.append((i, [], goal, asker.ask(FLIP.format(game=self.lab.game, n=len(frames_), step=2, fact=goal["kept"]), [strip(frames_, ["EARLIER"] + [f"-{2 * (len(frames_) - 1 - k)} s" for k in range(1, len(frames_))])], key="flip", effort="medium"), stamp, "flip"))
                     continue

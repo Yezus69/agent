@@ -1597,3 +1597,29 @@ def test_flip_uses_the_first_clear_view_not_the_pose_frame():
     assert np.all(c.anchor[0][0][0] == 60) and np.all(c.first[0][0][0] == 50) and c.kdue[0][0][1] == "flip"
     step(71)
     assert len(c.strong.images) == 1 and c.strong.images[0][0][100, 100, 0] == 50
+
+
+def test_flip_read_does_not_shadow_the_batched_before_frames():
+    key_chain = {"star": "the switch", "where": "tower", "why": "", "kept": "the red switch sits flat in its base", "conditions": [
+        {"text": "a", "kind": "frame", "counter": None, "gain": None, "object": None},
+        {"text": "b", "kind": "clip", "counter": None, "gain": None, "object": None}]}
+    c = Chain(2, chain=key_chain, device="cpu", base=0.0, lag=2, embedder=eye, verify=True, cool=1)
+    j, s2 = Fake(2), VerifyS2()
+    c.set(j)
+    c.lab.s2 = s2
+    c.recheck = 10 ** 9
+    c.strong = Namer({"earlier": False, "now": True})
+    frame, patches = np.zeros((2, 240, 320, 3), np.uint8), torch.zeros(2, 300, 8)
+    for v in range(1, 46):
+        frame.fill(v)
+        patches.fill_(v)
+        c(patches, frame, {}, [False, False], [True, True])
+    c.fire(0, c.chains[0], 0, np.zeros((240, 320, 3), np.uint8), torch.zeros(300, 8))
+    c.paid[0].add(0)
+    j.logit[1, 0] = 9
+    frame.fill(46)
+    patches.fill_(46)
+    c(patches, frame, {}, [False, False], [True, True])
+    assert len(c.strong.texts) == 1 and c.pending[1] is not None
+    s = c.lab.verifies[-1]
+    assert s["before"].shape == (240, 320, 3) and np.all(s["before"] == 44) and np.all(s["now"] == 46)
