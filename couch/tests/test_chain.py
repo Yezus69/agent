@@ -1483,23 +1483,25 @@ def test_kept_reads_follow_the_pre_terminal_step_within_the_visit(tmp_path):
     assert c.strong.texts == []
     c.fire(0, c.chains[0], 0, np.zeros((240, 320, 3), np.uint8), torch.zeros(300, 8))
     c.paid[0].add(0)
-    assert c.kdue[0] == [c.t, c.t + 100, c.t + 600]
+    assert c.kdue[0] == [(c.t, "flip"), (c.t + 100, "now"), (c.t + 600, "now")]
+    c.strong = Namer({"earlier": False, "now": True}, {"holds": [True]}, {"holds": [True]})
     tick(c)
-    assert len(c.strong.texts) == 1 and c.kdue[0] == [c.t + 99, c.t + 599]
+    assert len(c.strong.texts) == 1 and "EARLIER (a moment before the agent reached its latest step)" in c.strong.texts[0] and c.kdue[0] == [(c.t + 99, "now"), (c.t + 599, "now")]
+    assert c.strong.images[0][0].shape == (254, 320 * 6, 3) or c.strong.images[0][0].shape[0] == 254
     tick(c)
-    assert c.kfalse[0] == (0, 0) and len(c.strong.texts) == 1
+    assert c.kfalse[0] == (0, 0) and c.votes[0] == {"the switch": 1} and len(c.strong.texts) == 1
     for _ in range(100):
         tick(c)
-    assert len(c.strong.texts) == 2 and c.votes[0] == {"the switch": 1} and c.taken[0] == []
+    assert len(c.strong.texts) == 2 and c.taken[0] == ["the switch (tower)"] and "the switch (tower)" in c.admitted
     for _ in range(500):
         tick(c)
-    assert len(c.strong.texts) == 3 and c.taken[0] == ["the switch (tower)"] and "the switch (tower)" in c.admitted and c.kdue[0] == []
-    c.strong = Namer({"holds": [False]}, {"holds": [True]}, {"holds": [True]})
+    assert len(c.strong.texts) == 3 and c.kdue[0] == []
+    c.strong = Namer({"earlier": True, "now": True}, {"holds": [True]}, {"holds": [True]})
     c.fire(1, c.chains[0], 0, np.zeros((240, 320, 3), np.uint8), torch.zeros(300, 8))
     c.paid[1].add(0)
     tick(c)
     tick(c)
-    assert c.kfalse[1] == (0, 0) and c.kdue[1]
+    assert 1 not in c.kfalse and c.votes[1] == {"the switch": 1} and c.kdue[1]
     tick(c, d=(0, 1))
     assert 1 not in c.kfalse and c.kdue[1] == [] and c.votes.get(1, {}) == {} and c.stage[1] == 0
 
@@ -1518,10 +1520,10 @@ def test_stale_kept_reply_after_a_visit_end_does_not_arm():
     c.fire(0, c.chains[0], 0, np.zeros((240, 320, 3), np.uint8), torch.zeros(300, 8))
     c.paid[0].add(0)
     c(torch.zeros(1, 300, 8), np.zeros((1, 240, 320, 3), np.uint8), {}, np.zeros(1, bool), np.ones(1, bool))
-    assert len(s2.jobs) == 1 and s2.jobs[0][0] == "kept" and c.checks[0][4] == (0, 0)
+    assert len(s2.jobs) == 1 and s2.jobs[0][0] == "flip" and c.checks[0][4] == (0, 0)
     c(torch.zeros(1, 300, 8), np.zeros((1, 240, 320, 3), np.uint8), {}, np.ones(1, bool), np.ones(1, bool))
     assert c.visit[0] == 1
-    s2.jobs[0][3].set_result({"holds": [False]})
+    s2.jobs[0][3].set_result({"earlier": False, "now": True})
     c(torch.zeros(1, 300, 8), np.zeros((1, 240, 320, 3), np.uint8), {}, np.zeros(1, bool), np.ones(1, bool))
     assert 0 not in c.kfalse and c.votes.get(0, {}) == {}
 

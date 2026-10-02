@@ -69,6 +69,9 @@ NAME = ("{game}\n\nThe image shows the game screen 2 s EARLIER (left) and NOW (r
 KEPT = ("{game}\n\nThe image shows {n} frames of this agent's own play, left to right, one every {step} s. Each statement below is about one exact thing of the game (the one named, "
         "where it is), not a similar thing elsewhere; a similar thing elsewhere does not count. For each statement, if the frames clearly show that exact thing, say whether the statement "
         "holds NOW: {facts}. Reply only JSON: {{\"holds\": [<one entry per statement in order: true, false, or null when the frames do not show that exact thing or do not let you tell>]}}")
+FLIP = ("{game}\n\nThe image shows {n} frames of this agent's own play, left to right: EARLIER (a moment before the agent reached its latest step), then the last frames up to NOW, one every "
+        "{step} s. The statement below is about one exact thing of the game (the one named, where it is), not a similar thing elsewhere. Statement: {fact}. Reply only JSON: {{\"earlier\": true or "
+        "false (did the statement hold at EARLIER), or null when EARLIER does not show that exact thing; \"now\": true or false (does it hold NOW), or null when NOW does not show it}}")
 PROGRESS = ("{game}\n\nThe image shows {n} frames of this agent's own play, left to right, one every {step} s, ending just before the avatar entered a level or area. "
             "If any frame shows the game's own list of that level's rewards marking which are already earned, read it. Reply only JSON: {{\"shown\": true or false, "
             "\"level\": \"<the level's name as listed, or null>\", \"earned\": [<names of the rewards marked as already earned, exactly as the game lists them>], "
@@ -999,17 +1002,29 @@ class Chain:
                 c["rises"] += 1
         for x in [x for x in self.checks if x[3].done()]:
             self.checks.remove(x)
-            i, names, goal, f, stamp = x
+            i, names, goal, f, stamp, kind = x
             if stamp != (int(self.cid[i]), int(self.visit[i])):
                 goal = None
             try:
                 a = f.result()
             except Exception:
                 a = None
-            holds = a.get("holds") if isinstance(a, dict) else None
-            if not isinstance(holds, list) or len(holds) != len(names) + (stamp[0] == int(self.cid[i]) and bool(x[2]) and x[2].get("kept") is not None):
-                continue
             votes = self.votes.setdefault(i, {})
+            if kind == "flip":
+                if goal is None or not isinstance(a, dict):
+                    continue
+                e, now = tri(a.get("earlier")), tri(a.get("now"))
+                if e == 0:
+                    self.kfalse[i] = stamp
+                if now >= 0:
+                    cur, step = votes.get(goal["star"], 0), 1 if now == 1 else -1
+                    votes[goal["star"]] = cur + step if cur * step >= 0 else step
+                holds = []
+                names = []
+            else:
+                holds = a.get("holds") if isinstance(a, dict) else None
+                if not isinstance(holds, list) or len(holds) != len(names) + (stamp[0] == int(self.cid[i]) and bool(x[2]) and x[2].get("kept") is not None):
+                    continue
             for nm, h in zip(names + ([goal["star"]] if goal is not None else []), holds):
                 v = tri(h)
                 if v < 0:
@@ -1120,7 +1135,7 @@ class Chain:
                 ring = [f for _, f in self.past[i]][-20::2]
                 if len(ring) >= 2:
                     self.reads.append((i, asker.ask(PROGRESS.format(game=self.lab.game, n=len(ring), step=2), [strip(ring, [f"-{2 * (len(ring) - k)} s" for k in range(len(ring))])], key="progress", effort="medium")))
-            for i in np.flatnonzero(alive & ((self.t - self.checked >= self.recheck) | np.array([bool(q) and self.t >= q[0] for q in self.kdue]))):
+            for i in np.flatnonzero(alive & ((self.t - self.checked >= self.recheck) | np.array([bool(q) and self.t >= q[0][0] for q in self.kdue]))):
                 if any(x[0] == i for x in self.checks):
                     continue
                 c = self.chains[self.cid[i]]
@@ -1128,11 +1143,19 @@ class Chain:
                 goal = c if c.get("kept") and not within(scoped(c["star"], c["where"]), self.taken[i]) else None
                 ring = [f for _, f in self.past[i]][-20::2]
                 self.checked[i] = self.t
-                if self.kdue[i] and self.t >= self.kdue[i][0]:
-                    self.kdue[i].pop(0)
+                kind = "now"
+                if self.kdue[i] and self.t >= self.kdue[i][0][0]:
+                    kind = self.kdue[i].pop(0)[1]
+                if kind == "flip" and goal is not None and len(ring) >= 2:
+                    a = self.earlier(i, c, len(c["conditions"]) - 2)
+                    before = a[0] if a is not None else self.past[i][0][1]
+                    frames_ = [before] + ring[-5:]
+                    stamp = (int(self.cid[i]), int(self.visit[i]))
+                    self.checks.append((i, [], goal, asker.ask(FLIP.format(game=self.lab.game, n=len(frames_), step=2, fact=goal["kept"]), [strip(frames_, ["EARLIER"] + [f"-{2 * (len(frames_) - 1 - k)} s" for k in range(1, len(frames_))])], key="flip", effort="medium"), stamp, "flip"))
+                    continue
                 if (names or goal is not None) and len(ring) >= 2:
                     facts = "; ".join(f"{k + 1}. {f}" for k, f in enumerate([self.kept[t] for t in names] + ([goal["kept"]] if goal is not None else [])))
-                    self.checks.append((i, names, goal, asker.ask(KEPT.format(game=self.lab.game, n=len(ring), step=2, facts=facts), [strip(ring, [f"-{2 * (len(ring) - k)} s" for k in range(len(ring))])], key="kept", effort="medium"), (int(self.cid[i]), int(self.visit[i]))))
+                    self.checks.append((i, names, goal, asker.ask(KEPT.format(game=self.lab.game, n=len(ring), step=2, facts=facts), [strip(ring, [f"-{2 * (len(ring) - k)} s" for k in range(len(ring))])], key="kept", effort="medium"), (int(self.cid[i]), int(self.visit[i])), "now"))
         judge, col, thr, trig = self.head
         with torch.no_grad():
             prob = torch.sigmoid(judge(patches, prev).float()).cpu().numpy() if judge is not None else None
@@ -1270,7 +1293,7 @@ class Chain:
         if k + 1 > c["best"]:
             c["best"], c["best_tick"] = k + 1, c["ticks"]
         if c.get("kept") and k == len(c["conditions"]) - 2:
-            self.kdue[i] = [self.t, self.t + 100, self.t + 600]
+            self.kdue[i] = [(self.t, "flip"), (self.t + 100, "now"), (self.t + 600, "now")]
         p = None if patch is None else patch.half().cpu().numpy().copy() if torch.is_tensor(patch) else np.asarray(patch)
         self.fired[i][k] = (None if frame is None else np.array(frame), p, self.t)
         self.last_fire[i, k] = self.t
