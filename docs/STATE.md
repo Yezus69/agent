@@ -20,9 +20,17 @@ committed as a negative label and counted against the condition's precision: 28 
 scored offline test of a clip condition on stored decision frames around events vs near-objective controls.
 Measured offline (Astra, the 11 stored releases vs 100 near-post controls, runs/oracle): frames within 2 s of the trigger 0/11 confirmed;
 4-frame strip over 9 s 7/11 confirmed, 0/98 false; pair 9 s apart 6/11, 0/98. The misses: the gate out of view in the last frame.
-Frozen eval of runs/p3/b/best_1546.pt with the thinker off (12 envs, 50 min, runs/eval/off1546): PENDING.
-Running: A/B permanent memory vs shuffled control (runs/m1/mem, runs/m1/ctl), 6 h each, both from best_1546 + chain_1527 + P3's program pool,
---frontier 0.2, --revise 0, then a thinker-off eval on new seeds. Expected: memory arm >= 2x control on pounds ON the post per course episode and
+Frozen eval of runs/p3/b/best_1546.pt with the thinker off (12 envs, 50 min, runs/eval/off1546, telemetry): 44 episodes, 28 in the course, all 28
+within 300 of the post, 170 near-post ticks per course episode, 54 pounds near the post, 0 ON it, 0 releases, 0 stars: the program era's pounds
+did not reach System 1's weights at a detectable level (thinker-on P3 was 0.09 per course episode; 0 in 28 is within Poisson noise of that, so
+the honest reading is "no transfer shown", not "transfer refuted").
+Review of the day's diff (two Opus readers, fixed in f482f50): the shuffled control's 600-tick windows never fit its non-overlap check (it stored
+nothing); program-win segments could end before the credited row; a 0 pay could reach the replay sampler; --pipe off-by-one in the win rows;
+no-anchor strips were out of order. Both arms were restarted on the corrected snapshot ../agent_run64 (f482f50).
+Running (from 23:40 CDT Oct 1; launch: runs/m1/launch.sh <mem|ctl> <pci gpu>; watcher runs/m1/watch.py every 15 min -> runs/m1/watch.jsonl,
+writes STOP on kl_on > 0.3 x3 or disk < 15 GB): A/B permanent memory (runs/m1/mem, GPU 2) vs shuffled control (runs/m1/ctl, GPU 1), 6 h each,
+both from best_1546 + chain_1527 + P3's program pool, --frontier 0.2, --revise 0, programs on (--distill 30, --teach-w 0), then the thinker-off
+eval on new seeds (runs/m1/eval.sh). Expected: memory arm >= 2x control on pounds ON the post per course episode and
 the first two-pound life by System 1 alone. Odds (mine): 30%; a first HUD star within 12 GPU-hours: 10% (the backflip under the star still has to
 be sampled once). Kill at 3 h if < 2x over >= 24 course episodes each, kl_on > 0.3, near-post ticks per episode halve, or runs/ grows > 2 GB/h.
 
