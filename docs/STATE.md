@@ -32,8 +32,14 @@ shuffled control (runs/m1/ctl, GPU 1), both from best_1546 + chain_1527 + P3's p
 KILLED at 3 h by the pre-registered rule (02:50 Oct 2): telemetry pounds ON the post per course episode 3/43 = 0.07 (memory) vs 6/47 = 0.128
 (control), 1 release each, 0 stars; kl_on 0.03-0.09 both; near-post ticks ~304 per course episode both; memory arm sil_adv 8.7 (the replay had
 a strong signal: 43 tier-32 'stands on top' segments, 43 tier-18 red-coin segments, 2 'beside the star') and it still did not pound more; the
-memory arm stood under the star in 7 course episodes (parent eval 2) and never jumped high enough. Then the thinker-off evals of both 3 h policies
-(runs/m1/eval_mem, runs/m1/eval_ctl, 12 envs x 50 min, new seeds): PENDING.
+memory arm stood under the star in 7 course episodes (parent eval 2) and never jumped high enough. Thinker-off evals of both 3 h policies (12 envs x 50 min,
+new seeds, telemetry): parent 28 course episodes, 0 pounds on the post, stands on top 2, on-top episodes 6, 170 near-post ticks per episode;
+memory 39 course episodes, 0 pounds, stands 7, on-top episodes 14, 125 near-post ticks; control 33 course episodes, 0 pounds, stands 0, on-top
+episodes 6, 91 near-post ticks. The expectation (>= 2x pounds ON the post, a two-pound life by System 1 alone) was NOT met: the memory replay
+transferred exactly what it was fed (the tier-32 'stands on top' pose: the sheet shows Mario landing on the post for 1-3 ticks and leaving) and
+nothing pounds, because nothing in the chain pays for a pound: the red coin pays for passing through it, 'stands on top' is a pose, and the only
+consequence step (the gate) was void. Permanent memory + pay-weighted replay stays (it is cheap and correct) but it is not a success generator;
+the missing piece is still an exact credit for the precise interaction itself.
 Found by LOOKING at the gate strips (runs/m1/mem/strong/*_5.jpg): the gate detector fires on castle-grounds fences, so the per-life anchor (first
 clear view of the object) is a fence by the moat, and every gate strip/pair is EARLIER = fence, NOW = course: Luna nominated 'gate broken open'
 37/41 times per arm (all false), the strong model rejected all, and the one real release per arm was never credited. Half of all verify calls
