@@ -246,17 +246,19 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                 ready = pending is not None and ppo.add(*pending, r, end | d, *pending_tail[:2], goal=pending_tail[2], event=ev, h=pending_tail[3], floor=pending_tail[4], stay=pending_tail[5], imitate=pending_tail[6], teach=pending_tail[7], teach_mask=pending_tail[8], far=pending_tail[9])
                 for i in lates:
                     back = int(task.hud["late"][i])
-                    if not ppo.late(i, back, task.star):
-                        log(run, {"late_missed": {"env": int(i), "back": back, "reward": float(task.star), "star": True}})
-                        ppo.late(i, 0, task.star)
+                    got = ppo.late(i, back, task.star)
+                    if got is not True:
+                        log(run, {"late_missed": {"env": int(i), "back": back, "reward": float(task.star), "star": True, "archived": got == "history"}})
+                        ppo.late(i, 0, task.star, archive=got is False)
                     ppo.keep(i, keep, min(back, max(len(ppo.history) - 1, 0)), task.star)
                 for i, back, reward, same, final in confirmations:
                     if not same:
                         continue
-                    if not ppo.late(i, back, reward):
-                        log(run, {"late_missed": {"env": int(i), "back": int(back), "reward": float(reward), "final": final}})
+                    got = ppo.late(i, back, reward)
+                    if got is not True:
+                        log(run, {"late_missed": {"env": int(i), "back": int(back), "reward": float(reward), "final": final, "archived": got == "history"}})
                         if final:
-                            ppo.late(i, 0, reward)
+                            ppo.late(i, 0, reward, archive=got is False)
                         else:
                             chain.refund(i, reward)
                     if reward > 0:

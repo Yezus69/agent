@@ -121,7 +121,7 @@ class PPO:
         self._trim()
         return len(self.buf) >= self.T
 
-    def late(self, i, back, r):
+    def late(self, i, back, r, archive=True):
         if back < 0:
             return False
         orig, rows = back, [] if self.sealed else self.buf
@@ -135,9 +135,11 @@ class PPO:
             h = len(self.history) - 1 - orig
             if 0 <= h < len(self.history) and 0 <= i < len(self.history[h]["r"]):
                 self.history[h]["r"][i] += r
+                return "history"
             return False
         rows[-1 - back][5][i] += r
-        saved[-1 - back][0]["r"][i] += r
+        if archive:
+            saved[-1 - back][0]["r"][i] += r
         return True
 
     @staticmethod

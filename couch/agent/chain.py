@@ -891,7 +891,7 @@ class Chain:
         self.cid, self.stage, self.age, self.wait, self.hold = np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros((n, most), int)
         self.asks[key] = self.add(chain, key)
         self.smax, self.naming, self.reads, self.lost = np.full(n, -1), [], [], 0
-        self.kept, self.checks, self.checked, self.recheck, self.votes, self.admitted, self.kfalse, self.kdue, self.visit = {}, [], np.zeros(n, int), 6000, {}, set(), {}, [[] for _ in range(n)], np.zeros(n, int)
+        self.kept, self.checks, self.checked, self.recheck, self.votes, self.admitted, self.kfalse, self.kdue, self.visit, self.vborn = {}, [], np.zeros(n, int), 6000, {}, set(), {}, [[] for _ in range(n)], np.zeros(n, int), np.zeros(n, int)
         if self.run is not None and (self.run / "taken.json").exists():
             t = json.loads((self.run / "taken.json").read_text())
             self.kept, self.admitted = dict(t.get("kept", {})), set(t.get("admitted", []))
@@ -1147,8 +1147,8 @@ class Chain:
                 if self.kdue[i] and self.t >= self.kdue[i][0][0]:
                     kind = self.kdue[i].pop(0)[1]
                 if kind == "flip" and goal is not None and len(ring) >= 2:
-                    a = self.earlier(i, c, len(c["conditions"]) - 2)
-                    before = a[0] if a is not None else self.past[i][0][1]
+                    a = self.earlier(i, c, len(c["conditions"]) - 2, self.vborn[i])
+                    before = a[0] if a is not None else next((f for t, f in self.past[i] if t >= self.vborn[i]), self.past[i][0][1])
                     frames_ = [before] + ring[-5:]
                     stamp = (int(self.cid[i]), int(self.visit[i]))
                     self.checks.append((i, [], goal, asker.ask(FLIP.format(game=self.lab.game, n=len(frames_), step=2, fact=goal["kept"]), [strip(frames_, ["EARLIER"] + [f"-{2 * (len(frames_) - 1 - k)} s" for k in range(1, len(frames_))])], key="flip", effort="medium"), stamp, "flip"))
@@ -1188,7 +1188,7 @@ class Chain:
                 r[i] -= self.pw * self.phi[i]
                 self.phi[i], self.fresh[i] = 0.0, True
                 self.kfalse.pop(i, None)
-                self.kdue[i], self.visit[i] = [], self.visit[i] + 1
+                self.kdue[i], self.visit[i], self.vborn[i] = [], self.visit[i] + 1, self.t
                 if i in self.votes:
                     self.votes[i] = {k: v for k, v in self.votes[i].items() if k in self.taken[i]}
             if reset[i]:
@@ -1416,12 +1416,13 @@ class Chain:
         o = c["obj"][g[0]]
         return [k for k in g if c["obj"][k] == o] + [k for k in g if c["obj"][k] != o][:self.ahead]
 
-    def earlier(self, i, c, k):
-        o = int(c["obj"][k])
-        prev = [j for j in sorted(self.fired[i]) if j < k and self.fired[i][j][2] >= self.born[i] and self.fired[i][j][0] is not None and self.fired[i][j][1] is not None]
+    def earlier(self, i, c, k, since=None):
+        o, since = int(c["obj"][k]), self.born[i] if since is None else since
+        prev = [j for j in sorted(self.fired[i]) if j < k and self.fired[i][j][2] >= since and self.fired[i][j][0] is not None and self.fired[i][j][1] is not None]
         if prev:
             return self.fired[i][prev[-1]]
-        return self.anchor[i].get(o)
+        a = self.anchor[i].get(o)
+        return a if a is not None and a[2] >= since else None
 
     def offer(self, i, patches, prev, frames, before, why, c, k=None):
         conds = tuple((q["text"], q["kind"]) for q in c["conditions"] if q["kind"] != "counter")

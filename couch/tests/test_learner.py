@@ -413,9 +413,9 @@ def test_late_rollout_rows_and_history():
     ppo.keep(0, 6)
     assert ppo.sil[0]["r"].tolist() == [40, 1, 33, 0, 1, 2]
     assert ppo.update(torch.zeros(2))["ret"] == 80
-    assert not ppo.late(0, 3, 100) and ppo.late(0, 2, 5)
+    assert ppo.late(0, 3, 100) == "history" and ppo.late(0, 2, 5)
     ppo.start(torch.zeros_like(ppo.h0), torch.zeros_like(ppo.hp0))
-    assert ppo.late(0, 0, 7) and not ppo.late(0, 3, 100)
+    assert ppo.late(0, 0, 7) and ppo.late(0, 3, 100) == "history"
     assert [row[5][0].item() for row in old] == [40, 1, 33]
     assert [row[5][0].item() for row in current] == [5, 1, 9]
 
@@ -581,5 +581,7 @@ def test_late_reaches_both_rollouts_only():
         rollout(ppo, T=2)
         ppo.update(torch.zeros(2))
     assert len(ppo.history) == 6 and len(ppo.buf) == 2 and len(ppo.previous[0]) == 2
-    assert ppo.late(0, 1, 7.0) and ppo.previous[0][0][5][0].item() == 7.0 and not ppo.late(0, 2, 7.0) and not ppo.late(5, 0, 7.0)
-    assert ppo.late(1, 0, 3.0) and ppo.previous[0][1][5][1].item() == 5.0
+    assert ppo.late(0, 1, 7.0) is True and ppo.previous[0][0][5][0].item() == 7.0 and ppo.late(0, 2, 7.0) == "history" and ppo.history[3]["r"][0].item() == 1.0 + 7.0 and ppo.late(5, 0, 7.0) is False
+    assert ppo.late(1, 0, 3.0) is True and ppo.previous[0][1][5][1].item() == 5.0
+    before = ppo.history[-1]["r"][1].item()
+    assert ppo.late(1, 0, 2.0, archive=False) is True and ppo.previous[0][1][5][1].item() == 7.0 and ppo.history[-1]["r"][1].item() == before
