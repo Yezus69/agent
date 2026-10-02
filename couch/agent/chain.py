@@ -409,8 +409,8 @@ def patches(jpgs, device, fallback=None, chunk=256):
 
 
 class Labeller:
-    def __init__(self, s2=None, path=None, game="", cap=3000, rate=40, per=4, wait=60.0, every=180.0, queue=128, inflight=24, focus=0.7, seed=0, objects=None, boxes=0.5, ocap=3000, device=None, compact=True, vis=8):
-        self.s2, self.game, self.cap, self.rate, self.per, self.wait, self.every, self.inflight, self.vis = s2, game, cap, rate, per, wait, every, inflight, vis
+    def __init__(self, s2=None, path=None, game="", cap=3000, rate=40, per=4, wait=60.0, every=180.0, queue=128, inflight=24, focus=0.7, seed=0, objects=None, boxes=0.5, ocap=3000, device=None, compact=True, vis=8, parts=64):
+        self.s2, self.game, self.cap, self.rate, self.per, self.wait, self.every, self.inflight, self.vis, self.parts = s2, game, cap, rate, per, wait, every, inflight, vis, parts
         self.live = set()
         self.device, self.compact = device or ("cuda" if torch.cuda.is_available() else "cpu"), compact
         self.path, self.objects, self.boxes, self.ocap = Path(path) if path else None, Path(objects) if objects else None, boxes, ocap
@@ -645,7 +645,7 @@ class Labeller:
         if len(self.store) <= self.cap:
             return
         if any(not x["saved"] for x in self.store) and self.path is not None:
-            self.write()
+            self.dump(*self.unsaved())
         while len(self.store) > self.cap:
             pos = [1 in x["lab"].values() for x in self.store]
             dead = next((k for k, x in enumerate(self.store) if self.live and x["ctx"] not in self.live), None)
@@ -659,10 +659,17 @@ class Labeller:
 
     def write(self):
         with self.lock:
-            new = [s for s in self.store if not s["saved"]]
-            objs = {k: [r for r in o["rows"] if not r["saved"]] for k, o in self.objs.items()}
-            for s in new + [r for v in objs.values() for r in v]:
-                s["saved"] = True
+            new, objs = self.unsaved()
+        self.dump(new, objs)
+
+    def unsaved(self):
+        new = [s for s in self.store if not s["saved"]]
+        objs = {k: [r for r in o["rows"] if not r["saved"]] for k, o in self.objs.items()}
+        for s in new + [r for v in objs.values() for r in v]:
+            s["saved"] = True
+        return new, objs
+
+    def dump(self, new, objs):
         if new and self.path is not None:
             self.part(self.path, **({} if self.compact else {"cur": np.stack([s["cur"] for s in new]), "prev": np.stack([s["prev"] for s in new])}), lab=np.array([json.dumps(s["lab"]) for s in new]),
                       why=np.array([s["why"] for s in new]), ctx=np.array([s["ctx"] for s in new]), src=np.array([s["src"] for s in new]), kinds=np.array(json.dumps(self.kinds)),
@@ -674,12 +681,15 @@ class Labeller:
 
     def part(self, d, **arrays):
         d.mkdir(parents=True, exist_ok=True)
-        out = d / f"part_{len(list(d.glob('part_*.npz'))):05d}.npz"
+        have = sorted(d.glob("part_*.npz"))
+        out = d / f"part_{1 + max((int(f.stem[5:]) for f in have), default=-1):05d}.npz"
         tmp = out.with_suffix(".tmp")
         with open(tmp, "wb") as fh:
             np.savez(fh, **arrays)
         os.replace(tmp, out)
         self.seen.add(str(out.resolve()))
+        for f in have[:max(0, len(have) + 1 - self.parts)]:
+            f.unlink(missing_ok=True)
 
     def load_objects(self):
         for f in sorted(self.objects.glob("*/part_*.npz")):

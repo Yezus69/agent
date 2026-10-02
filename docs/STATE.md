@@ -1,60 +1,61 @@
 # State (2026-10-01 night CDT)
 
-## START HERE: close the eight ceilings before any run (2026-10-02; the owner's bar: given infinite compute the same code takes all 120 stars)
-Read AGENTS.md and docs/STATE.md first. Bar (owner): given infinite compute the SAME code must take all 120 SM64 stars, no per-star or per-course
-code, no telemetry or savestates in the loop. Stars taken by this architecture so far: 0. An audit of HEAD 6509209 (4 hunters, 4 refuters,
-2026-10-02) found the ceilings below; infinite compute removes none of them. NO GPU RUN until every item is closed and its CPU check passes.
-Each fix is one general mechanism; if a fix needs the name of a star, a course or an object, it is wrong.
-
-Ceilings (close in this order; each has a <= 30 min CPU check with a number; FakeEnv in couch/tests is the harness):
-1. Terminal = HUD star rise only (chain.py STAR/repair, COUNTERS): keys, cap switches, cannons, bosses are invisible, so ~80 stars behind the
-   two key doors can never start. Fix: a chain ends on any persistent game change the strong model confirms on the agent's own frames (a counter
-   rise OR a strong-verified clip of the named reward being taken); the per-save achievement list (today `taken`) records either kind; the author
-   is asked for "the next thing the game lets you earn", not "the next star". Check: author 5 chains with the keyless stars taken -> >= 4 name a
-   key/boss/switch with a clip terminal that repair() keeps; FakeEnv: a clip terminal fires, enters the list, and poll() authors the next chain.
-2. Attribution and stall: any star rise is credited to the chain's target (chain.py ~939), NAME only corrects when "sure", and nothing ever
-   abandons a chain (poll() re-authors only when `taken` changes; --revise 0). One incidental, unsaved or unread star stalls that save forever.
-   Fix: progress comes from what the game shows: at every course entry the strong look reads the star-select screen (collected acts) and the
-   castle count, `taken[i]` is rebuilt from it, a rise is attributed only to a star that read confirms; poll() re-authors WITHOUT keep= when the
-   furthest verified stage has not advanced in K env-hours (notes() has the funnel). Check: FakeEnv, stub NAME sure=false, raise the count ->
-   taken follows the read, not the target; 20,000 ticks without a rise -> cid changes.
-3. Save desync: the fleet copies the per-env save ~2 boot-times before the episode ends (fleet.py boot/carry_save), so stars taken in the last
-   10-30% of an episode vanish from the next one; `smax` is monotone. Fix: copy the save at the swap after the old fleet's last frame; at every
-   episode start set the env's count from the first agreed HUD reading and let smax follow (down too), dropping the newest names from an ordered
-   `taken`. Check: FakeEnv with a save written after the spare boots -> present next episode.
-4. Verification cannot cross scenes or time: chained()/follows() (added 2026-10-02) gate on detector hits within 10 s, follows() only on the S1
-   head, and repair() caps chains at 8+1 in one episode; a key -> door or switch -> course objective is unverifiable. Fix: gate on the chain's own
-   progress (the previous grounded condition fired this episode, or its object was seen at any time this episode); a clip's EARLIER frame is the
-   frame at which the preceding condition fired; follows() reads one per-env per-step clock fed by the head OR a verified/strong-confirmed pose OR
-   the step firing; a chain may start from a previous achievement. Keep the look-alike protection (fence anchors) in IDENT + the strong look.
-   Check: FakeEnv two-area chain verifies; the 43 stored pounds re-scored unchanged (scripts/oracle.py).
-5. No drive toward anything never seen, and the box scheduler pins on the never-visible object (chain.py next(): min nbox; nulls add rows but no
-   box), so no further detector is ever fitted and every course after the habit route is unreachable. Fix: box scheduling round-robin weighted by
-   1/(1+consecutive nulls), nulls not counted as rows, boxes only on frames a cheap look says show the object; near the objective, conditions with
-   unfitted or no object are verifiable with the look itself as the detector (IDENT names it); the author grounds a route through the castle with
-   on-screen intermediate objects (door, stairs, painting). Check: m1/mem's log replayed through the new scheduler -> every pending object gets
-   calls; FakeEnv: a condition with no detector pays through the look.
-6. Unbounded state with no in-tree retention: object rows keep 460 KB DINO patches x 3,000 per object in RAM and re-encode at start (OOM by
-   ~star 20-30); the label store evicts rows without a positive first (every stored row has a positive: the Judge never sees a negative);
-   episodes, strong images and gold files grow without limit; an S2 outage fails calls; progress lives in three unlinked places. Fix: object rows
-   keep JPEG + box only, capped, dropped once fitted; the store evicts by chain age with half the cap reserved for negatives and saves before
-   evicting; Recorder keeps the newest N episodes per env; PPO prunes memory files to gold_cap; fly() checks free disk and stops recording, never
-   the loop; an S2 outage = thinker off; one --resume <run> reuses sims/, taken, policy, judge, store, programs. Check: RSS and disk bounded over
-   a 30 min CPU FakeEnv run with 50 objects named.
-7. The pad has no C_UP/C_DOWN (every checkpoint is A,B,Z,C_LEFT,C_RIGHT and Policy.upgrade cannot add buttons): the wing-cap tower and its stars
-   are unreachable. Fix: Policy.upgrade for buttons (copy parent weights, zero-init new btn_in columns, new btn rows with a large negative bias so
-   parent outputs are exact) and launch with the adapter's full pad. Check: upgraded net equals the parent on the old buttons, new buttons ~0.
-8. Counter gain cap: Task caps picks at 3 (reward.py cap), so a blue-coin (+5) or multi-coin step never fires. Fix: carry the accepted uncapped
-   rise in task.hud and compare the condition's gain to it; cap only the paid coin reward. Check: FakeEnv +5 -> condition fires, reward 3.
-Real bugs found alongside (fix in the same pass): the KL prior copy never moves (ppo.py prior = deepcopy at init; make it an EMA/periodic
-snapshot so beta_off is a trust region, and drop --base/--own: the learner owns every tick); one Labeller.context string for all chains (carry the
-objective text with each sample, key store rows by chain); strong-look answers keyed by id(f) of a dropped Future (attach the strong future to
-the verify future, pop on every cancel path); the star reader never saw a two-digit count (pre-train on synthetic multi-digit HUD frames; a reader
-change of stars/lives is read by the strong model at once and its value wins; a rise is final only when the strong NAME look is sure, and the
-kept segment ends at that frame).
-Done: when two independent models re-run the audit on the new HEAD and find no ceiling, run ONE pre-registered run (STATE.md "NEXT RUN") with its
-kill criteria; judge by frozen-weights play on new seeds with the thinker off and LOOK at the films. Do not restart anything in STATE.md's "Not to
-restart"; no JEV/Clef; no new architectures; no replay tweaks; no hand-edited chains.
+## START HERE (2026-10-02 afternoon CDT): the eight ceilings are closed in the tree; two re-audits, then the ONE run
+Bar (owner): given infinite compute the SAME code takes all 120 SM64 stars, no per-star or per-course code, no telemetry or savestates in the
+loop. Stars taken by this architecture so far: 0. The 2026-10-02 audit of 6509209 found eight ceilings that infinite compute does not remove;
+all eight and the four bugs beside them are closed in commits 11b209d, a548601 and after, each with its CPU check. Nothing below names a star,
+a course or an object.
+1. Terminal: a chain ends on the achievement itself: a counter rise (the star counter) OR a strong-verified clip of the kept change (a key held up,
+   a switch staying pressed, a boss gone). repair() keeps a final clip as the terminal when the author wrote no star counter; a clip terminal pays
+   --earn (100) and never fires without verification. The per-save list `taken` (ordered, newest last, with how each was earned: stars/listed/clip)
+   is what the author sees as "Already earned"; the prompt asks for THE NEXT THING THE GAME LETS IT EARN. Check: 5 Astra chains with the 32 keyless
+   stars listed as earned (runs/c5/author_k*.json): 5/5 name a switch or a boss key, every one ends in a clip terminal repair() kept; FakeEnv
+   test_clip_terminal_earns_and_authors_next: the clip fires, enters the list, poll() authors the next chain.
+2. Attribution and stall: a counter rise is credited to a name only when the strong NAME look is sure (else counted as an unnamed rise in the
+   author's notes); at every course entry the strong look reads the last 20 s for the game's own list of that level's rewards (PROGRESS) and
+   rebuilds the list from it (unearned names drop, listed ones enter); at every episode start the newest counted names drop when the HUD count is
+   lower; a chain whose furthest reached condition has not advanced for --stall env-hours (48) is re-authored WITHOUT keep (the funnel and the
+   unnamed rises are in the notes). Checks: test_star_is_named_by_system2, test_progress_read_rebuilds_taken_and_count_drop_forgets_newest,
+   test_stall_reauthors_without_keep.
+3. Save desync: at the shard swap the worker compares each env's save in the old fleet's dir with the copy the spare booted from; a save that is
+   newer (bytes differ, star bits not lower) is carried and that env alone is rebooted (fleet.sync_saves). Check: test_worker_carries_a_save_
+   written_after_the_spare_booted drives _work with a fake game: a save written after the spare booted is the one the next episode plays with.
+4. Cross-scene verification: chained() gates on the chain's own progress this life (an earlier condition fired or its object was seen since the
+   life began), EARLIER for a clip is the frame at which the previous condition fired (then the first clear view), follows() reads the head OR
+   the condition's own firing/confirmation, chains may hold 16 conditions, a chain may start from a previous achievement (its key). LOOK/IDENT/
+   RULE/STRIP are byte-identical to 6509209, so the 43 stored pounds re-score unchanged by construction. Check: test_two_area_chain_verifies_and_
+   earlier_is_the_previous_fire, test_later_object_needs_an_earlier_object_this_life, test_consequence_clip_follows_its_pose.
+5. Box scheduler and the never-seen: the sheet asks "<object> is visible in NOW" for up to 8 pending objects; only frames the sheet calls visible
+   are boxed, a false answer is a free negative row; pending objects are served with probability 1/(1+consecutive nulls); conditions whose object
+   has no detector are verified by the look itself (IDENT names it) when they are the current step, near the objective, or right after the
+   previous step fired; the author is told to begin a chain in another area with the on-screen things on the way. Checks: test_box_scheduler_is_
+   not_pinned_by_an_invisible_object (240 budgeted boxes: ghost << seen/3), test_ungrounded_condition_pays_through_the_look.
+6. Bounded state: object rows keep JPEG+box only (encoded at fit time), capped per object and dropped once fitted; the store evicts dead-chain
+   rows first then the majority class, half the cap stays for negatives, unsaved rows are written first; store/object part files keep the newest
+   64; Recorder keeps --retain (40) episodes per env; strong images the newest 500; gold files the gold cap; ck/ the newest 48; recording stops
+   below --disk-min GB (10) and the loop never does; an S2 outage already degrades to thinker-off (every answer None); `--resume` continues a run
+   from its dir (policy, judge, last chain for the save's key, stores, objects, memory, taken). Check: scripts/bound.py (24 envs, 50 named
+   objects, fast fake S2, 30 min CPU): RSS and run-dir size plateau once the caps are hit (numbers in runs/c5/bound/bound.jsonl).
+7. Buttons: Policy.upgrade(path, goal, buttons) adds buttons (zero-init input columns, zero output rows with bias -20): the parent's outputs are
+   exact on its buttons and the new ones press at ~0; the runner's --buttons defaults to the adapter's full pad and upgrades any checkpoint that
+   lacks buttons. Check: test_upgrade_adds_buttons_with_exact_old_outputs.
+8. Counter gain: Task reports the accepted uncapped rise (hud "rise") and caps only the paid coins; a counter condition compares its gain to the
+   rise. Check: test_blue_coin_rise_reaches_the_chain_uncapped (+5 fires, reward 3), test_counter_condition_uses_uncapped_rise.
+Bugs: the KL prior is a snapshot of the learner every --prior-every (50) updates (test_prior_snapshots_every_n_updates) and --base/--own are gone
+(the learner owns every tick); every labelled sample carries its own chain's context and store rows are keyed by it (test_each_sample_carries_
+its_chain_context); the strong look's future rides on the verify future, never an id (test_strong_future_travels_with_the_verify_future); the
+HUD reader has a referee: whenever the agreed stars or lives reading changes the strong model reads that frame, its value wins while the reader
+keeps reading the same thing, a rise it finds is paid at the original tick (PPO.late) with the kept segment ending there, and its readings feed
+--hud-refit (test_referee_overrides_the_reader_and_credits_the_rise_late). Deviation from the audit's wording: no synthetic multi-digit
+pretraining (the HUD font's geometry would be game knowledge in code); the referee + refit is the general mechanism and the labelled frames
+have no two-digit example anyway (coins <= 8, stars 0).
+Done next: two independent models re-run the audit on this HEAD. If they find no ceiling: the ONE run below. Not to do: JEV/Clef, new
+architectures, replay tweaks, hand-edited chains, anything in "Not to restart".
+NEXT RUN (pre-registered; owner decides the budget): two arms x 24 envs from runs/p3/b/best_1546.pt (upgraded to the full pad) with
+runs/c4/chain_strip.json, the m1 launch flags (runs/m1/launch.sh) minus --base/--own/--buttons, plus --stall 48 --retain 40 --disk-min 10; arm
+B --shuffle-memory. Expected: the loop's OWN paid counts for the three sink clips >= 5 per arm-hour and the first self-credited release; kill at
+2 h if the sink clips paid 0 with >= 5 telemetry pounds on the post, if a second strong look rejects > 30% of sink pays, or kl_on > 0.3. Judge by
+frozen-weights play on new seeds with the thinker off (scripts/play.py --no-s2) and LOOK at the films.
 
 Goal and rules: AGENTS.md. History in git; tags `pre-coins-2026-09-29` (the deleted screen-point stack), `pre-trim-2026-09-28`,
 `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`. Stars taken by the general architecture so far: 0.
