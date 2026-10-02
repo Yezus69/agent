@@ -95,6 +95,10 @@ def within(name, names):
     return any(same(name, t) for t in names)
 
 
+def clash(name, names):
+    return any(same(name, t) and (("(" in t) == ("(" in name)) for t in names)
+
+
 def read_brief(path):
     import yaml
 
@@ -877,9 +881,10 @@ class Chain:
         self.cid, self.stage, self.age, self.wait, self.hold = np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros((n, most), int)
         self.asks[key] = self.add(chain, key)
         self.smax, self.naming, self.reads, self.lost = np.full(n, -1), [], [], 0
-        self.kept, self.checks, self.checked, self.recheck, self.votes = {}, [], np.zeros(n, int), 6000, {}
+        self.kept, self.checks, self.checked, self.recheck, self.votes, self.admitted = {}, [], np.zeros(n, int), 6000, {}, set()
         if self.run is not None and (self.run / "taken.json").exists():
-            self.kept = dict(json.loads((self.run / "taken.json").read_text()).get("kept", {}))
+            t = json.loads((self.run / "taken.json").read_text())
+            self.kept, self.admitted = dict(t.get("kept", {})), set(t.get("admitted", []))
         self.rev = None
         self.ring, self.frames, self.t, self.head, self.fitting = None, [None] * (lag + 1), 0, (None, {}, np.zeros(0), np.zeros(0)), False
         if judge:
@@ -939,15 +944,7 @@ class Chain:
 
     def record(self, i, name, how, where="", kept=None):
         name = scoped(name, where)
-        if within(name, self.taken[i]):
-            old = next((t for t in self.taken[i] if same(t, name) and "(" not in t), None)
-            if old is None or "(" not in name:
-                return False
-            self.taken[i] = [name if t == old else t for t in self.taken[i]]
-            self.by[name] = self.by.pop(old, how)
-            if old in self.kept:
-                self.kept[name] = self.kept.pop(old)
-            self.keep()
+        if clash(name, self.taken[i]):
             return False
         self.taken[i] = self.taken[i] + [name]
         self.by[name] = how
@@ -1001,17 +998,26 @@ class Chain:
             votes = self.votes.setdefault(i, {})
             for nm, h in zip(names + ([goal["star"]] if goal is not None else []), holds):
                 v = tri(h)
-                if v >= 0:
-                    cur, step = votes.get(nm, 0), 1 if v == 1 else -1
-                    votes[nm] = cur + step if cur * step >= 0 else step
+                if v < 0:
+                    continue
+                cur, step = votes.get(nm, 0), 1 if v == 1 else -1
+                votes[nm] = cur + step if cur * step >= 0 else step
+                if nm in names and v == 1:
+                    self.admitted.add(nm)
+                if goal is not None and nm == goal["star"] and v == 0:
+                    goal["kept_false"] = True
             gone = [nm for nm in names if votes.get(nm, 0) <= -2]
-            if gone and self.forget(i, gone):
-                for nm in gone:
-                    votes.pop(nm, None)
+            for nm in gone:
+                votes.pop(nm, None)
+                if nm not in self.admitted:
+                    self.kept.pop(nm, None)
+            real = [nm for nm in gone if nm in self.admitted]
+            if real and self.forget(i, real):
                 self.keep()
-            if goal is not None and votes.get(goal["star"], 0) >= 2:
+            if goal is not None and votes.get(goal["star"], 0) >= 2 and goal.get("kept_false"):
                 votes.pop(goal["star"], None)
-                self.record(i, goal["star"], goal["conditions"][-1].get("counter") or "clip", goal["where"], goal.get("kept"))
+                if self.record(i, goal["star"], goal["conditions"][-1].get("counter") or "clip", goal["where"], goal.get("kept")):
+                    self.admitted.add(scoped(goal["star"], goal["where"]))
         for x in [x for x in self.reads if x[1].done()]:
             self.reads.remove(x)
             i, f = x
@@ -1247,7 +1253,8 @@ class Chain:
         if self.run is None:
             return
         try:
-            (self.run / "taken.json").write_text(json.dumps({"envs": [list(t) for t in self.taken], "by": {k: v for k, v in self.by.items() if any(k in t for t in self.taken)}, "kept": {k: v for k, v in self.kept.items() if any(k in t for t in self.taken)}, "stars": [int(x) for x in self.smax]}))
+            (self.run / "taken.json").write_text(json.dumps({"envs": [list(t) for t in self.taken], "by": {k: v for k, v in self.by.items() if any(k in t for t in self.taken)}, "kept": {k: v for k, v in self.kept.items() if any(k in t for t in self.taken)},
+                                                             "admitted": sorted(k for k in self.admitted if any(k in t for t in self.taken)), "stars": [int(x) for x in self.smax]}))
         except OSError as e:
             print(json.dumps({"keep_error": str(e)[:200]}), flush=True)
 

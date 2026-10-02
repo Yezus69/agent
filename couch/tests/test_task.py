@@ -461,41 +461,43 @@ def test_referee_confirms_rises_reads_at_starts_and_visit_ends(tmp_path):
     R, late, stars, asks = [], [], [], []
     for t in range(T):
         w.t = t
-        if t == 5:
+        if t in (3, 7):
             answer(s2.pending, 9, 4)
-        if t == 45:
+        if t in (45, 50):
             answer(s2.pending, 10, 4)
         if t == 62:
             answer(s2.pending, 10, 2)
-        if t == 85:
+        if t in (85, 90):
             answer(s2.pending, 11, 2)
         R.append(q(None, w.frames(), None, w.done[t])[0][0])
         late.append(int(q.hud["late"][0]))
         stars.append(int(q.hud["stars"][0]))
         asks.append(len(s2.asked))
-    assert asks[0] == 1 and asks[38] == 1 and asks[39] == 2 and asks[59] == 3 and asks[79] == 3 and asks[80] == 4 and asks[-1] == 4
+    assert asks[0] == 1 and asks[4] == 1 and asks[5] == 2 and asks[38] == 2 and asks[39] == 3 and asks[45] == 4 and asks[59] == 5 and asks[79] == 5 and asks[80] == 6 and asks[85] == 7 and asks[-1] == 7
     assert "read the heads-up display" in s2.asked[0][0] and s2.asked[0][1][2] == 3
-    assert stars[38] == 9 and stars[39] == 9 and stars[44] == 9 and stars[45] == 10 and stars[84] == 10 and stars[85] == 11 and q.conf[0] == 11
-    assert np.flatnonzero(np.array(R) >= 50).tolist() == [45, 85] and late[45] == 6 and late[85] == 5 and sum(late) == 11
-    assert q.val["lives"][0] == 2 and ref.stats() == {"referee_calls": 4, "referee_changed": 2, "referee_pending": 0}
+    assert stars[6] == -1 and stars[7] == 9 and stars[49] == 9 and stars[50] == 10 and stars[89] == 10 and stars[90] == 11 and q.conf[0] == 11
+    assert np.flatnonzero(np.array(R) >= 50).tolist() == [50, 90] and late[50] == 11 and late[90] == 10 and sum(late) == 21
+    assert q.val["lives"][0] == 2 and ref.stats() == {"referee_calls": 7, "referee_changed": 2, "referee_pending": 0}
     w.t = 85
     q3 = Task(1, w.read, tmp_path / "v3.jsonl", arm=10, gamma=1.0, referee=Referee(s2, cool=5))
-    q3(None, w.frames(), None, np.zeros(1, bool))
-    answer(s2.pending, 11, 2)
-    q3(None, w.frames(), None, np.zeros(1, bool))
-    assert q3.conf[0] == 11
-    q3.ask_due[0] = True
-    q3.clock[0] += 10
-    q3(None, w.frames(), None, np.zeros(1, bool))
-    answer(s2.pending, 7, 2)
-    q3(None, w.frames(), None, np.zeros(1, bool))
-    assert q3.conf[0] == 11 and q3.lower[0] == 7
-    q3.ask_due[0] = True
-    q3.clock[0] += 10
-    q3(None, w.frames(), None, np.zeros(1, bool))
-    answer(s2.pending, 7, 2)
-    q3(None, w.frames(), None, np.zeros(1, bool))
-    assert q3.conf[0] == 7 and q3.lower[0] == -1
+
+    def read(value, lives=2):
+        q3.ask_due[0] = True
+        q3.clock[0] += 10
+        q3(None, w.frames(), None, np.zeros(1, bool))
+        answer(s2.pending, value, lives)
+        q3(None, w.frames(), None, np.zeros(1, bool))
+
+    read(11)
+    assert q3.conf[0] == -1 and q3.pend[0][0] == 11 and q3.ask_due[0]
+    read(11)
+    assert q3.conf[0] == 11 and 0 not in q3.pend
+    read(7)
+    assert q3.conf[0] == 11 and q3.pend[0][0] == 7
+    read(12)
+    assert q3.conf[0] == 11 and q3.pend[0][0] == 12 and not q3.hud["star"][0]
+    read(12)
+    assert q3.conf[0] == 12 and q3.hud["star"][0] and 0 not in q3.pend
     q3.ask_due[0] = True
     n0 = len(s2.asked)
     for _ in range(30):
@@ -509,6 +511,6 @@ def test_referee_confirms_rises_reads_at_starts_and_visit_ends(tmp_path):
     q2(None, w.frames(), None, np.zeros(1, bool))
     answer(s2.pending, 11, 2)
     q2(None, w.frames(), None, np.zeros(1, bool))
-    assert q2.conf[0] == 11 and not q2.hud["star"][0]
+    assert q2.conf[0] == -1 and q2.pend[0][0] == 11 and not q2.hud["star"][0] and q2.ask_due[0]
     q2(None, w.frames(), None, np.ones(1, bool))
-    assert q2.conf[0] == -1 and q2.ask_due[0] and 0 not in q2.referee.jobs
+    assert q2.conf[0] == -1 and q2.ask_due[0] and 0 not in q2.referee.jobs and 0 not in q2.pend

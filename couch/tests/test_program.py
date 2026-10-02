@@ -284,3 +284,21 @@ def test_coach_retained_thread_notes_and_compact_payload(tmp_path):
     fresh.pending.result(10)
     assert "the post needs three pounds" not in fresh.s2.asked[0][1] and fresh.notes == "second"
     r.close()
+
+
+def test_versions_retire_out_of_the_live_pool(tmp_path):
+    r = Runner(1, BUTTONS, tmp_path / "program", rho=1)
+    for k in range(20):
+        r.add(SOURCE)
+    assert len(r.versions) == 20 and len(r.live()) == 16 and r.live() == list(range(4, 20))
+    r.active[0] = {"version": 0}
+    r.retire(r.live())
+    assert [bool(v.get("retired")) for v in r.versions[:5]] == [False, True, True, True, False] and r.versions[1]["sandbox"] is None and r.versions[0]["sandbox"] is not None
+    r.active[0] = None
+    r.retire(r.live())
+    assert r.versions[0]["retired"] and r.stats()["retired"] == 4 and len(r.stats()["versions"]) == 16 and len(r.top()) == 20
+    r.persist()
+    r.writer.shutdown(wait=True)
+    back = Runner(1, BUTTONS, tmp_path / "program", rho=1)
+    assert len(back.versions) == 20 and back.versions[1]["retired"] and "source" not in back.versions[1] and back.live() == list(range(4, 20))
+    r.refit(r.versions[1])

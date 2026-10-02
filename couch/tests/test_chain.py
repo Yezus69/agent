@@ -793,7 +793,7 @@ def test_taken_persists(tmp_path):
     assert not (tmp_path / "taken.json").exists()
     tick(c, stars=(1, 0))
     tick(c, stars=(1, 0))
-    assert json.loads((tmp_path / "taken.json").read_text()) == {"envs": [["S"], []], "by": {"S": "stars"}, "kept": {}, "stars": [1, 0]}
+    assert json.loads((tmp_path / "taken.json").read_text()) == {"envs": [["S"], []], "by": {"S": "stars"}, "kept": {}, "admitted": [], "stars": [1, 0]}
     back = Chain(2, chain=None, run=tmp_path, device="cpu", base=0.0, embedder=eye)
     assert back.taken == [["S"], []] and back.by == {"S": "stars"} and back.chains[0]["star"] == "S" and back.chains[0]["key"] == frozenset()
     assert len((tmp_path / "chains.jsonl").read_text().splitlines()) == 2
@@ -1207,7 +1207,7 @@ def test_scoped_names_match_tolerantly():
     assert within("S", ["s (L)"]) and not within("Q (M)", ["Q (L)"])
     c, j = rig()
     assert c.record(0, "Through the Jet Stream", "stars", "Jolly Roger Bay") and c.record(0, "Through the Jet Stream", "stars", "Dire, Dire Docks")
-    assert not c.record(0, "through the jet stream", "stars", "") and len(c.taken[0]) == 2
+    assert c.record(0, "through the jet stream", "stars", "") and len(c.taken[0]) == 3 and not c.record(0, "Through the Jet Stream", "stars", "jolly roger bay")
 
 
 def test_author_forget_drops_an_earned_name(tmp_path):
@@ -1288,7 +1288,11 @@ def test_kept_fact_recheck_forgets_a_lost_achievement(tmp_path):
     assert c.taken[0] == ["the switch (tower)", "S"] and c.votes[0] == {"the switch (tower)": -1}
     for _ in range(41):
         tick(c)
-    assert len(c.strong.texts) == 2 and c.taken[0] == ["S"] and c.lost == 1 and c.key(0) == frozenset({"S"})
+    assert len(c.strong.texts) == 2 and c.taken[0] == ["the switch (tower)", "S"] and "the switch (tower)" not in c.kept and c.lost == 0
+    c.kept["the switch (tower)"], c.admitted = "the red switch sits flat in its base", {"the switch (tower)"}
+    for _ in range(82):
+        tick(c)
+    assert c.taken[0] == ["S"] and c.lost == 1 and c.key(0) == frozenset({"S"})
     back = Chain(2, chain=None, run=tmp_path, device="cpu", base=0.0, embedder=eye)
     assert back.kept == {}
     c.strong = Namer({"holds": [None]})
@@ -1311,18 +1315,27 @@ def test_kept_fact_of_the_objective_records_the_achievement_after_two_reads(tmp_
     assert len(c.strong.texts) == 2 and c.taken[0] == [] and c.votes[0] == {"the switch": 1}
     for _ in range(41):
         tick(c)
-    assert len(c.strong.texts) == 4 and c.taken[0] == ["the switch (tower)"] and c.by["the switch (tower)"] == "clip" and c.kept["the switch (tower)"] == "the red switch sits flat in its base"
-    for _ in range(45):
+    assert len(c.strong.texts) == 4 and c.taken[0] == [] and c.votes[0] == {"the switch": 2} and not c.chains[0].get("kept_false")
+    c.strong = Namer({"holds": [False]})
+    for _ in range(41):
         tick(c)
-    assert len(c.strong.texts) == 6 and "1. the red switch sits flat in its base" in c.strong.texts[4]
+    assert c.chains[0]["kept_false"] and c.votes[0] == {"the switch": -1}
+    c.strong = Namer({"holds": [True]})
+    for _ in range(82):
+        tick(c)
+    assert c.taken[0] == ["the switch (tower)"] and c.by["the switch (tower)"] == "clip" and c.kept["the switch (tower)"] == "the red switch sits flat in its base" and "the switch (tower)" in c.admitted
+    for _ in range(41):
+        tick(c)
+    assert "1. the red switch sits flat in its base" in c.strong.texts[-1]
 
 
-def test_scoped_name_upgrades_an_unscoped_one():
+def test_scoped_and_unscoped_names_do_not_block_each_other():
     c, j = rig()
     assert c.record(0, "100 coins", "stars", "") and c.taken[0] == ["100 coins"]
-    assert not c.record(0, "100 coins", "stars", "Bob-omb Battlefield") and c.taken[0] == ["100 coins (Bob-omb Battlefield)"] and c.by == {"100 coins (Bob-omb Battlefield)": "stars"}
-    assert c.record(0, "100 coins", "stars", "Whomp's Fortress") and len(c.taken[0]) == 2
-    assert not c.record(0, "100 coins", "stars", "") and len(c.taken[0]) == 2
+    assert c.record(0, "100 coins", "stars", "Bob-omb Battlefield") and c.taken[0] == ["100 coins", "100 coins (Bob-omb Battlefield)"]
+    assert c.record(0, "100 coins", "stars", "Whomp's Fortress") and len(c.taken[0]) == 3
+    assert not c.record(0, "100 coins", "stars", "") and not c.record(0, "100 COINS", "stars", "bob-omb battlefield") and len(c.taken[0]) == 3
+    assert c.forget(0, ["100 coins"]) and c.taken[0] == []
 
 
 def test_repair_keeps_the_kept_fact():

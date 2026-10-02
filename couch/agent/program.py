@@ -140,7 +140,10 @@ class Runner:
             self.serial, self.tick = state["serial"], state.get("tick", 0)
             self.failed, self.missed = state.get("failures", 0), state.get("credit_missed", 0)
             for v in state["versions"]:
-                self.add(v["source"], v if "hist" in v else v | {"attempts": 0, "wins": 0, "score": 0.0, "hist": {}})
+                if v.get("retired"):
+                    self.versions.append(v | {"sandbox": None, "batch": [], "last_batch": []})
+                else:
+                    self.add(v["source"], v if "hist" in v else v | {"attempts": 0, "wins": 0, "score": 0.0, "hist": {}})
 
     def add(self, source, state=None):
         box = Sandbox(source)
@@ -151,8 +154,16 @@ class Runner:
             self.persist()
 
     def persist(self):
-        data = {"serial": self.serial, "tick": self.tick, "failures": self.failed, "credit_missed": self.missed, "versions": [{k: x for k, x in v.items() if k != "sandbox"} for v in self.versions]}
+        data = {"serial": self.serial, "tick": self.tick, "failures": self.failed, "credit_missed": self.missed,
+                "versions": [{k: x for k, x in v.items() if k != "sandbox" and (not v.get("retired") or k not in ("source", "batch", "last_batch"))} for v in self.versions]}
         self.writer.submit(self.state, json.dumps(data))
+
+    def retire(self, live_v):
+        busy = {a["version"] for a in self.active if a is not None}
+        for j, v in enumerate(self.versions):
+            if j not in live_v and j not in busy and not v.get("retired"):
+                v["retired"], v["sandbox"] = True, None
+                self.writer.submit(self.write, json.dumps({"retired": j, "attempts": v["attempts"], "wins": v["wins"], "score": v["score"], "hist": v["hist"], "mean": v["mean"]}))
 
     def state(self, text):
         path = self.run / "programs.tmp"
@@ -216,6 +227,8 @@ class Runner:
         self.persist()
 
     def refit(self, v, batch=None):
+        if v.get("sandbox") is None:
+            return
         elite = sorted(v["batch"] if batch is None else batch, key=lambda a: a["outcome"], reverse=True)[:6]
         x = np.array([list(a["params"].values()) for a in elite])
         lo, hi = np.array(list(v["sandbox"].space.values()), float).T
@@ -248,14 +261,14 @@ class Runner:
         return a
 
     def top(self):
-        tier = max((float(k) for v in self.versions for k, c in v["hist"].items() if c > 0), default=0.0)
-        return [sum(c for k, c in v["hist"].items() if float(k) >= tier / 2) if tier > 0 else 0 for v in self.versions]
+        tier = max((float(k) for v in self.versions if not v.get("retired") for k, c in v["hist"].items() if c > 0), default=0.0)
+        return [sum(c for k, c in v["hist"].items() if float(k) >= tier / 2) if tier > 0 and not v.get("retired") else 0 for v in self.versions]
 
     def live(self, most=16):
         rate = [(w + 1) / (v["attempts"] + 2) for w, v in zip(self.top(), self.versions)]
-        best = max([r for r, v in zip(rate, self.versions) if v["attempts"] >= 30] or [0.0])
-        proven = [j for j, v in enumerate(self.versions) if v["attempts"] >= 300 and rate[j] >= 0.25 * best]
-        fresh = [j for j, v in enumerate(self.versions) if v["attempts"] < 300]
+        best = max([r for r, v in zip(rate, self.versions) if v["attempts"] >= 30 and not v.get("retired")] or [0.0])
+        proven = [j for j, v in enumerate(self.versions) if not v.get("retired") and v["attempts"] >= 300 and rate[j] >= 0.25 * best]
+        fresh = [j for j, v in enumerate(self.versions) if not v.get("retired") and v["attempts"] < 300]
         return sorted(proven[-most:] + fresh[-max(most - len(proven[-most:]), 4):])
 
     def pad(self, value):
@@ -277,6 +290,8 @@ class Runner:
             if self.revise and time.time() - self.revised >= self.revise * 60:
                 self.revised = time.time()
                 self.coach.request(self)
+        live_v = self.live()
+        self.retire(live_v)
         for i in range(self.n):
             if reset[i]:
                 self.finish(i, tick - 1)
@@ -292,7 +307,6 @@ class Runner:
             self.life[i] += 1
             try:
                 if self.active[i] is None:
-                    live_v = self.live()
                     eligible = [j for j in live_v if self.versions[j]["sandbox"].call("when", see, {}, dict(zip(self.versions[j]["sandbox"].space, self.versions[j]["mean"])))]
                     if not eligible:
                         continue
@@ -334,7 +348,8 @@ class Runner:
         return pads, used, teach, mask
 
     def stats(self):
-        return {"failures": self.failed, "credit_missed": self.missed, "active": sum(a is not None for a in self.active), "coach_error": getattr(self.coach, "error", None), "versions": [{"attempts": v["attempts"], "top": w, "hist": v["hist"], "mean": v["mean"], "std": v["std"], "call_ms": v["sandbox"].ms} for w, v in zip(self.top(), self.versions)]}
+        return {"failures": self.failed, "credit_missed": self.missed, "active": sum(a is not None for a in self.active), "coach_error": getattr(self.coach, "error", None), "retired": sum(bool(v.get("retired")) for v in self.versions),
+                "versions": [{"attempts": v["attempts"], "top": w, "hist": v["hist"], "mean": v["mean"], "std": v["std"], "call_ms": v["sandbox"].ms} for w, v in zip(self.top(), self.versions) if not v.get("retired")]}
 
     def close(self):
         for i in range(self.n):
