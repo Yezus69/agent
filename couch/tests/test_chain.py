@@ -1333,3 +1333,26 @@ def test_failed_stall_reauthor_is_retried(tmp_path):
     c.asks[frozenset()] -= 200
     tick(c)
     assert len(s2.jobs) == 2 and s2.jobs[1][0] == "author"
+
+
+def test_retired_objects_free_their_rows_and_files(tmp_path):
+    c = Chain(2, chain=OBJ, run=tmp_path, device="cpu", base=0.0, lag=2, embedder=eye)
+    c.set(Fake(2))
+    lab = c.lab
+    lab.want("ghost", ["x"], pinned=False)
+    lab.want("pinned one")
+    for k in range(300):
+        lab.row("ghost", {"src": f"env0:{k}", "now": np.zeros((240, 320, 3), np.uint8), "f": np.zeros(8, np.float32)}, None)
+    lab.save()
+    assert len(list((tmp_path / "objects" / lab.objs["ghost"]["slug"]).glob("part_*.npz"))) == 1 and "ghost" not in lab.pending() and "pinned one" in lab.pending()
+    lab.live_objs = lab.live_objs | {"ghost"}
+    assert "ghost" in lab.pending()
+    c.alive_chains({0})
+    assert lab.objs["ghost"]["retired"] and len(lab.objs["ghost"]["rows"]) == 200 and "ghost" not in lab.pending() and lab.objs["the red door"]["retired"] is False
+    assert not list((tmp_path / "objects" / lab.objs["ghost"]["slug"]).glob("part_*.npz"))
+    lab.save()
+    assert len(list((tmp_path / "objects" / lab.objs["ghost"]["slug"]).glob("part_*.npz"))) == 1
+    k = c.add(dict(CHAIN, star="G", conditions=[dict(CHAIN["conditions"][0], object="ghost")] + CHAIN["conditions"][1:]), frozenset())
+    c.asks[frozenset()] = k
+    tick(c)
+    assert "ghost" in lab.pending() and lab.objs["ghost"]["retired"] is False

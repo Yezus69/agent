@@ -456,13 +456,14 @@ class Labeller:
         with self.lock:
             self.q[why].append(s)
 
-    def want(self, name, texts=()):
+    def want(self, name, texts=(), pinned=True):
         with self.lock:
-            o = self.objs.setdefault(name, {"slug": slug(name), "rows": [], "texts": set(), "fit": False, "report": None, "nulls": 0, "calls": 0})
+            o = self.objs.setdefault(name, {"slug": slug(name), "rows": [], "texts": set(), "fit": False, "report": None, "nulls": 0, "calls": 0, "pinned": False})
             o["texts"] |= set(texts)
+            o["pinned"] = o["pinned"] or pinned
 
     def pending(self):
-        return [k for k, o in self.objs.items() if not o["fit"] and (self.live_objs is None or k in self.live_objs)]
+        return [k for k, o in self.objs.items() if not o["fit"] and (self.live_objs is None or k in self.live_objs or o.get("pinned"))]
 
     def nbox(self, name):
         return len(self.banks.get(("box", name), ()))
@@ -744,13 +745,30 @@ class Labeller:
         for f in sorted(self.objects.glob("*/part_*.npz")):
             z = np.load(f)
             name, box, src, j, o = str(z["name"]), z["box"], z["src"], z["jpg"], z["off"]
-            self.want(name)
+            self.want(name, pinned=False)
             with self.lock:
                 rows = self.objs[name]["rows"]
                 for k in range(len(src)):
                     b = None if np.isnan(box[k]).any() else tuple(box[k].tolist())
                     rows.append({"box": b, "src": str(src[k]), "jpg": j[o[k]:o[k + 1]].tobytes(), "saved": True})
                 del rows[:max(0, len(rows) - self.ocap)]
+
+    def retire(self, name, keep=200):
+        o = self.objs[name]
+        with self.lock:
+            del o["rows"][:max(0, len(o["rows"]) - keep)]
+            for r in o["rows"]:
+                r["saved"] = False
+            o["retired"] = True
+        if self.objects is not None:
+            with self.saving:
+                d = self.objects / o["slug"]
+                for f in d.glob("part_*.npz"):
+                    try:
+                        f.unlink()
+                    except OSError:
+                        pass
+                self.disk.pop(str(d), None)
 
     def rows_x(self, rows, device):
         feats = patches([r["jpg"] for r in rows], device)
@@ -876,7 +894,7 @@ class Chain:
         c["context"] = f"The agent's objective is {json.dumps(c['star'])} in {c['where']}; its steps: " + "; ".join(q["text"] + (f" (object: {q['object']})" if q.get("object") else "") for q in c["conditions"]) + ". "
         for o in dict.fromkeys(q.get("object") for q in c["conditions"]):
             if o and o not in self.names:
-                self.lab.want(o, [q["text"] for q in c["conditions"] if q.get("object") == o and q["kind"] != "counter"])
+                self.lab.want(o, [q["text"] for q in c["conditions"] if q.get("object") == o and q["kind"] != "counter"], pinned=False)
         self.chains.append(c)
         k = len(self.chains) - 1
         if len(c["conditions"]) > self.hold.shape[1]:
@@ -892,10 +910,11 @@ class Chain:
     def alive_chains(self, ids):
         self.lab.live = {q["text"] for j in ids for q in self.chains[j]["conditions"] if q["kind"] != "counter"}
         self.lab.live_objs = {q["object"] for j in ids for q in self.chains[j]["conditions"] if q.get("object")}
-        with self.lab.lock:
-            for k, o in self.lab.objs.items():
-                if k not in self.lab.live_objs and len(o["rows"]) > 200:
-                    del o["rows"][:len(o["rows"]) - 200]
+        for k, o in list(self.lab.objs.items()):
+            if k not in self.lab.live_objs and not o["fit"] and not o.get("retired") and not o.get("pinned"):
+                self.lab.retire(k)
+            elif k in self.lab.live_objs:
+                o["retired"] = False
 
     def index(self, conds):
         new = list(dict.fromkeys(q["object"] for q in conds if q.get("object") and q["object"] not in self.names))
