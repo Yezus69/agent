@@ -1317,3 +1317,19 @@ def test_probes_follow_progress_without_a_fitted_object():
     c.stage[0] = 1
     tick(c)
     assert len(c.probes[0]) == 1 and c.probes[0][0][1] == 1
+
+
+def test_failed_stall_reauthor_is_retried(tmp_path):
+    c = Chain(2, chain=CHAIN, run=tmp_path, device="cpu", base=0.0, embedder=eye, stall=0.5)
+    c.set(Fake(2))
+    s2 = VerifyS2()
+    c.s2 = s2
+    c.chains[0]["ticks"] = 18010
+    tick(c)
+    assert len(s2.jobs) == 1
+    s2.jobs[0][3].set_result(None)
+    tick(c)
+    assert len(s2.jobs) == 1 and isinstance(c.asks[frozenset()], float) and c.chains[0]["stalled"]
+    c.asks[frozenset()] -= 200
+    tick(c)
+    assert len(s2.jobs) == 2 and s2.jobs[1][0] == "author"

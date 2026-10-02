@@ -992,10 +992,11 @@ class Chain:
                 self.asks[key] = self.add(c, key)
         if self.s2 is not None:
             for ci in set(self.cid.tolist()):
-                c = self.chains[ci]
-                if c["ticks"] - c["best_tick"] > self.stall and not isinstance(self.asks.get(c["key"]), Future):
+                c, a = self.chains[ci], self.asks.get(self.chains[ci]["key"])
+                stalled = c["ticks"] - c["best_tick"] > self.stall or (c.get("stalled") and isinstance(a, float) and time.time() - a > 120)
+                if stalled and not isinstance(a, Future):
                     self.asks[c["key"]] = ask_author(self.strong or self.s2, self.brief, sorted(c["key"]), self.notes(c), objects=self.known())
-                    c["best_tick"] = c["ticks"]
+                    c["best_tick"], c["stalled"] = c["ticks"], True
         for i in range(self.n):
             key = self.key(i)
             a = self.asks.get(key)
