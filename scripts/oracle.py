@@ -9,7 +9,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from score import EVAL_COURSE, EVAL_NPC_DIALOG, EVAL_POST
+from score import EVAL_COURSE, EVAL_NPC_DIALOG, EVAL_POST, EVAL_POUND_LAND
 
 from couch.agent.chain import IDENT, LOOK, RULE, parse_look, read_brief
 
@@ -38,7 +38,7 @@ def strip(ims, label):
     return np.asarray(img)
 
 
-def events(arms, within=250):
+def events(arms, event="release", within=250):
     pos, neg = [], []
     for arm in arms:
         for p in sorted(glob.glob(f"{arm}/eval_trace/*.npz")):
@@ -46,16 +46,21 @@ def events(arms, within=250):
                 if "action" not in z.files:
                     continue
                 c = z["level"] == EVAL_COURSE
-                dd = np.hypot(z["x"] - EVAL_POST[0], z["z"] - EVAL_POST[2])
-                rel = np.flatnonzero((z["action"] == EVAL_NPC_DIALOG) & (dd < within) & c)
-                near = np.flatnonzero(c & (dd < 300))
+                a = z["action"]
+                dd, y = np.hypot(z["x"] - EVAL_POST[0], z["z"] - EVAL_POST[2]), z["y"] - EVAL_POST[1]
+                if event == "release":
+                    hits = np.flatnonzero((a == EVAL_NPC_DIALOG) & (dd < within) & c)[:1]
+                else:
+                    land = np.flatnonzero(np.diff((a == EVAL_POUND_LAND).astype(int)) == 1) + 1
+                    hits = np.array([k for k in land if dd[k] < 90 and y[k] > 100 and c[k]], int)
+                near = np.flatnonzero(c & (dd < 300) & (dd > 0))
             ep = Path(arm) / "episodes" / Path(p).name
             if not ep.exists():
                 continue
-            if len(rel):
-                pos.append((str(ep), int(rel[0])))
+            for t in hits:
+                pos.append((str(ep), int(t)))
             for t in near[(near % 10 == 0)]:
-                if not len(rel) or abs(int(t) - int(rel[0])) > 300:
+                if all(abs(int(t) - int(h)) > 300 for h in hits):
                     neg.append((str(ep), int(t)))
     return pos, neg
 
@@ -70,6 +75,9 @@ def main():
     p.add_argument("--format", choices=("seq", "pair"), default="seq")
     p.add_argument("--span", default="-10,0,10,20", help="frame offsets in ticks from the event for seq; pair uses the first and last")
     p.add_argument("--controls", type=int, default=100)
+    p.add_argument("--event", choices=("release", "pound"), default="release")
+    p.add_argument("--text", help="override the condition text")
+    p.add_argument("--object", help="override the condition's object")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--brief", default="couch/configs/sm64.yaml")
     p.add_argument("--out", required=True)
@@ -77,10 +85,14 @@ def main():
     from couch.agent.s2 import S2
 
     c = json.loads(Path(args.chain).read_text())
-    q = c["conditions"][args.k]
+    q = dict(c["conditions"][args.k])
+    if args.text:
+        q["text"] = args.text
+    if args.object:
+        q["object"] = args.object
     context = f"The agent's objective is {json.dumps(c['star'])} in {c['where']}; its steps: " + "; ".join(x["text"] + (f" (object: {x['object']})" if x.get("object") else "") for x in c["conditions"]) + ". "
     offs = [int(x) for x in args.span.split(",")]
-    pos, neg = events(args.arms)
+    pos, neg = events(args.arms, args.event)
     rng = np.random.default_rng(args.seed)
     neg = [neg[i] for i in rng.choice(len(neg), min(args.controls, len(neg)), replace=False)]
     out = Path(args.out)
@@ -110,7 +122,7 @@ def main():
     tp = sum(r.get("true") is True for r in rows if r["label"] == "release")
     fp = sum(r.get("true") is True for r in rows if r["label"] == "control")
     n_pos, n_neg = sum(r["label"] == "release" and not r.get("skipped") for r in rows), sum(r["label"] == "control" and not r.get("skipped") for r in rows)
-    summary = {"model": args.model, "format": args.format, "condition": q["text"], "releases": n_pos, "confirmed": tp, "controls": n_neg, "false_positives": fp, "s2": s2.stats()}
+    summary = {"model": args.model, "format": args.format, "event": args.event, "condition": q["text"], "releases": n_pos, "confirmed": tp, "controls": n_neg, "false_positives": fp, "s2": s2.stats()}
     (out / "results.json").write_text(json.dumps({"summary": summary, "rows": rows}, indent=1))
     print(json.dumps(summary), flush=True)
 
