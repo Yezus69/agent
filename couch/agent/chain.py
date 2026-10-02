@@ -18,20 +18,24 @@ from PIL import Image, ImageDraw
 GRID, KINDS, COUNTERS, WHY = (15, 20), ("frame", "clip", "counter"), ("coins", "stars"), ("event", "uncertain", "random")
 STAR = {"text": "the star counter rises by 1", "kind": "counter", "counter": "stars", "gain": 1}
 AUTHOR = ("{brief}\n\nYou are System 2 of this agent. System 1 plays in real time and reads these counters off the screen every tick: {counters}. It learns by "
-          "reinforcement only from rewards it meets often: a reward it has never received teaches it nothing. You do not steer it; you write its reward for the next "
-          "star as an ordered CHAIN of conditions. Each condition is a fact visible on the screen that a small recogniser can check on the agent's own 320x240 frames. "
-          "The agent is paid when a condition first holds in a life, more for later ones, and pays it all back when the life ends without the star; every life starts again at the first condition. Write 5-8 conditions "
+          "reinforcement only from rewards it meets often: a reward it has never received teaches it nothing. You do not steer it; you write its reward for the NEXT "
+          "THING THE GAME LETS IT EARN as an ordered CHAIN of conditions. An achievement is any change the game keeps once made (a star or other counted reward, a key, "
+          "a switch pressed, a cannon or door opened, a boss beaten, an item kept); choose the one this agent can complete soonest given what it already has. "
+          "Each condition is a fact visible on the screen that a small recogniser can check on the agent's own 320x240 frames. "
+          "The agent is paid when a condition first holds in a life, more for later ones, and pays it all back when the life ends without the achievement; every life starts again at the first condition. Write 5-10 conditions "
           "so that each one first holds within about 10-20 s of play after the previous one: the learner meets a condition by trying things, so a step it cannot "
-          "stumble on by chance teaches it nothing. The hard part of most stars is one precise interaction with one object (standing on it, hitting it, grabbing "
+          "stumble on by chance teaches it nothing. If the achievement is in another area (another level, room or building), begin with the on-screen things the "
+          "avatar must reach to get there (a door, stairs, a painting, a pipe, an entrance), each a frame condition with that thing as its object. The hard part of most achievements is one precise interaction with one object (standing on it, hitting it, grabbing "
           "it, entering it): spend most conditions there: the avatar right next to that object, the avatar on, touching, holding or right above it, and each visible "
           "change the interaction causes. Include every counter change the game gives on the way (a special pickup that adds several coins at once is a counter "
           "condition with that gain). After the interaction, include what makes the reward appear and the reward seen up close. Never use a condition that stays "
           "true through long stretches of ordinary play (being inside a level, a room or an area): it carries no progress. The first condition should be one that "
           "ordinary play already meets in many lives. No buttons, no stick directions, no routes or sequences of inputs: only what the screen shows. "
           "Kinds: \"frame\" = true of one frame (where the avatar is, what it stands on or next to, what the screen shows); \"clip\" = a change of one object since it was "
-          "first seen clearly in this life, judged on frames spanning about the last 10 s (pushed lower, broken, opened, picked up; a change that takes a few seconds to show counts); \"counter\" = a counter rises by gain at once (one pickup). The last condition is "
-          "always the star counter rising by 1. Name every object unambiguously (whose it is or where it is), so no condition can be true of a similar object elsewhere. For the precise interaction write BOTH kinds of step: the avatar's positions and poses that lead into it (on, above or holding the object: facts one frame shows, which the learner can reach by trying), and then each visible change it causes (a clip), which confirms it. Stars already taken: {taken}.{notes} Choose the star to take next: the one whose chain this agent can complete "
-          "soonest. Reply only JSON: {{\"star\": \"<name>\", \"where\": \"<course or castle>\", \"conditions\": [{{\"text\": \"<at most 15 words>\", \"kind\": "
+          "first seen clearly in this life, judged on frames spanning about the last 10 s (pushed lower, broken, opened, picked up; a change that takes a few seconds to show counts); \"counter\" = a counter rises by gain at once (one pickup). The LAST condition is "
+          "the achievement itself as the screen shows it being earned: a counter rising (for a star: the star counter rises by 1) or a clip of the kept change (the key held up, the switch staying pressed, the cannon lid open, the boss gone). "
+          "Name every object unambiguously (whose it is or where it is), so no condition can be true of a similar object elsewhere. For the precise interaction write BOTH kinds of step: the avatar's positions and poses that lead into it (on, above or holding the object: facts one frame shows, which the learner can reach by trying), and then each visible change it causes (a clip), which confirms it. Already earned: {taken}.{notes} "
+          "Reply only JSON: {{\"star\": \"<the achievement's name as the game lists it>\", \"where\": \"<course, room or area>\", \"conditions\": [{{\"text\": \"<at most 15 words>\", \"kind\": "
           "\"frame\" or \"clip\" or \"counter\", \"counter\": \"coins\" or \"stars\" or null, \"gain\": <int or null>}}], \"why\": \"<at most 25 words>\"}}")
 RULE = ("Every object in a statement means that object of the objective above, not a similar object elsewhere (another post, platform, door or enemy). A statement "
         "about a change is true only if that object itself changed between EARLIER and NOW; a different view of it because the camera or the avatar moved, or a different "
@@ -47,6 +51,7 @@ STRIP = ("The image shows four frames of the game screen, left to right: EARLIER
 LOOK = ("{game}\n\n{context}You label frames of this agent's own play. {what} Is this statement true {about}? \"{text}\" " + RULE + "{ident} Look at the whole image carefully; true only if it clearly holds. Reply only JSON: "
         "{{\"why\": \"<at most 15 words: what the image shows about the statement>\", \"true\": true only if that description states the statement exactly, "
         "false otherwise, or null (the image does not let you tell)}}")
+VISIBLE = "{obj} is visible in NOW (the object itself in the scene, not a HUD icon)"
 OBJECTS = (" System 1 has detectors for these objects: {names}. Give every condition an \"object\": the one thing visible on the screen that the avatar must "
            "get close to or reach for that condition to hold: its name copied exactly from that list when it is there, otherwise a new name of at most 8 words "
            "for that thing (System 1 learns to detect it from your boxes of its own frames), or null when no single object matters.")
@@ -56,9 +61,18 @@ ATTACH = ("A game-playing agent's reward is this ordered chain of conditions: {c
 BOX = ("{game}\n\nThis is one 640x480 frame of this agent's own play. Answer JSON only: {{\"box\": [x1, y1, x2, y2] or null, \"n\": <int>}}. box = the bounding "
        "box, in pixels of this image, of the \"{name}\" that is nearest to the avatar (the character the player controls); pick the largest one on screen if unsure; "
        "never the icon in the HUD; null if none is visible. n = how many are visible. Be strict: only the object itself.")
-NAME = ("{game}\n\nThe image shows the game screen 2 s EARLIER (left) and NOW (right) of this agent's own play. Its star counter just rose by one; it was trying to take "
-        "{star}. Which star did it actually collect? Reply only JSON: {{\"star\": \"<that star's name as the game lists it>\", \"sure\": true or false}}")
+NAME = ("{game}\n\nThe image shows the game screen 2 s EARLIER (left) and NOW (right) of this agent's own play. Its {counter} counter just rose; it was working toward "
+        "{star}. Which reward did it actually just earn? Reply only JSON: {{\"star\": \"<that reward's name as the game lists it>\", \"sure\": true only if the frames "
+        "show which one it is, false otherwise}}")
+PROGRESS = ("{game}\n\nThe image shows {n} frames of this agent's own play, left to right, one every {step} s, ending just before the avatar entered a level or area. "
+            "If any frame shows the game's own list of that level's rewards marking which are already earned, read it. Reply only JSON: {{\"shown\": true or false, "
+            "\"level\": \"<the level's name as listed, or null>\", \"earned\": [<names of the rewards marked as already earned, exactly as the game lists them>], "
+            "\"unearned\": [<names of the rewards listed but not yet earned>]}}; with shown false leave both lists empty.")
 EMBED, LM, DINO = {}, {}, {}
+
+
+def norm(s):
+    return " ".join(str(s).lower().split())
 
 
 def read_brief(path):
@@ -90,17 +104,21 @@ def block(src, ticks=600):
     return f"{a}:{int(t) // ticks}" if t.isdigit() else src
 
 
-def repair(a, names=()):
+def terminal(q):
+    return q["kind"] == "clip" or (q["kind"] == "counter" and q["counter"] == "stars")
+
+
+def repair(a, names=(), most=16):
     if not isinstance(a, dict):
         return None
-    out, seen, last = [], set(), dict(STAR)
+    out, seen, last = [], set(), None
     for c in a.get("conditions") if isinstance(a.get("conditions"), list) else []:
         text = " ".join(str(c.get("text") or "").split()[:20]) if isinstance(c, dict) else ""
         if not text or c.get("kind") not in KINDS or text.lower() in seen:
             continue
         if c["kind"] == "counter":
             if c.get("counter") == "stars":
-                last["text"] = text
+                last = dict(STAR, text=text, object=obj(c, names))
                 continue
             try:
                 gain = int(c.get("gain"))
@@ -112,9 +130,12 @@ def repair(a, names=()):
         else:
             out.append({"text": text, "kind": c["kind"], "counter": None, "gain": None, "object": obj(c, names)})
         seen.add(text.lower())
-    if not out:
+    if last is None and out and out[-1]["kind"] == "clip":
+        last = out.pop()
+    if not out and last is None:
         return None
-    return {"star": str(a.get("star") or "?")[:80], "where": str(a.get("where") or "")[:80], "conditions": out[:8] + [last], "why": str(a.get("why") or "")[:300]}
+    out = out[:most - 1] + [last or dict(STAR, object=None)]
+    return {"star": str(a.get("star") or "?")[:80], "where": str(a.get("where") or "")[:80], "conditions": out, "why": str(a.get("why") or "")[:300]}
 
 
 def ask_author(s2, brief, taken, notes="", counters=("coins", "stars", "lives", "health"), effort="high", keep=None, objects=(), films=None):
@@ -341,6 +362,11 @@ def parse_look(a):
     return tri(a.get("true")) if isinstance(a, dict) else -1
 
 
+def parse_names(a, key):
+    v = a.get(key) if isinstance(a, dict) else None
+    return [" ".join(x.split())[:80] for x in v if isinstance(x, str) and x.strip()] if isinstance(v, list) else []
+
+
 def parse_box(a, w=GRID[1] * 16, h=GRID[0] * 16):
     b = a.get("box", False) if isinstance(a, dict) else False
     if b is None or b is False:
@@ -383,9 +409,9 @@ def patches(jpgs, device, fallback=None, chunk=256):
 
 
 class Labeller:
-    def __init__(self, s2=None, path=None, game="", cap=3000, rate=40, per=4, wait=60.0, every=180.0, queue=128, inflight=24, focus=0.7, seed=0, objects=None, boxes=0.5, ocap=3000, device=None, compact=True):
-        self.s2, self.game, self.cap, self.rate, self.per, self.wait, self.every, self.inflight = s2, game, cap, rate, per, wait, every, inflight
-        self.context = ""
+    def __init__(self, s2=None, path=None, game="", cap=3000, rate=40, per=4, wait=60.0, every=180.0, queue=128, inflight=24, focus=0.7, seed=0, objects=None, boxes=0.5, ocap=3000, device=None, compact=True, vis=8):
+        self.s2, self.game, self.cap, self.rate, self.per, self.wait, self.every, self.inflight, self.vis = s2, game, cap, rate, per, wait, every, inflight, vis
+        self.live = set()
         self.device, self.compact = device or ("cuda" if torch.cuda.is_available() else "cpu"), compact
         self.path, self.objects, self.boxes, self.ocap = Path(path) if path else None, Path(objects) if objects else None, boxes, ocap
         self.q, self.bq, self.objs = {w: deque(maxlen=2 * queue if w == "random" else queue) for w in WHY}, deque(maxlen=2 * queue), {}
@@ -393,7 +419,7 @@ class Labeller:
         self.audits, self.looks, self.jobs, self.sent = deque(maxlen=64), deque(), [], deque()
         self.verifies = deque()
         self.store, self.hist, self.conf, self.kinds = [], {}, {}, {}
-        self.calls = {"sheet": 0, "look": 0, "audit": 0, "verify": 0, "box": 0, "failed": 0}
+        self.calls = {"sheet": 0, "look": 0, "audit": 0, "verify": 0, "box": 0, "failed": 0, "nulls": 0}
         self.lock, self.saving, self.last, self.flush, self.alive = threading.Lock(), threading.Lock(), time.time(), False, s2 is not None
         if self.path is not None and self.path.exists():
             self.load(self.path)
@@ -402,18 +428,14 @@ class Labeller:
         if self.alive:
             threading.Thread(target=self.loop, daemon=True).start()
 
-    def offer(self, i, tick, frame, cur, prev, why, conds, before=None, src=None):
-        s = {"now": frame, "before": before, "cur": cur, "prev": prev, "why": why, "conds": tuple(conds), "src": src or f"env{i}:{tick}", "t": time.time(), "lab": {}, "wait": 0, "f": pooled(cur)}
+    def offer(self, i, tick, frame, cur, prev, why, conds, before=None, src=None, ctx=""):
+        s = {"now": frame, "before": before, "cur": cur, "prev": prev, "why": why, "conds": tuple(conds), "ctx": ctx, "src": src or f"env{i}:{tick}", "t": time.time(), "lab": {}, "wait": 0, "f": pooled(cur)}
         with self.lock:
             self.q[why].append(s)
-            if self.pending():
-                self.bq.append(s)
-            else:
-                self.bq.clear()
 
     def want(self, name, texts=()):
         with self.lock:
-            o = self.objs.setdefault(name, {"slug": slug(name), "rows": [], "texts": set(), "fit": False, "report": None})
+            o = self.objs.setdefault(name, {"slug": slug(name), "rows": [], "texts": set(), "fit": False, "report": None, "nulls": 0, "calls": 0})
             o["texts"] |= set(texts)
 
     def pending(self):
@@ -422,14 +444,14 @@ class Labeller:
     def nbox(self, name):
         return len(self.banks.get(("box", name), ()))
 
-    def audit(self, i, tick, cond, frame, cur, prev, before=None, obj=None):
+    def audit(self, i, tick, cond, frame, cur, prev, before=None, obj=None, ctx=""):
         with self.lock:
-            self.audits.append({"now": frame, "before": before, "cur": cur, "prev": prev, "why": "paid", "conds": (tuple(cond),), "src": f"env{i}:{tick}", "t": time.time(), "lab": {}, "wait": 0, "obj": obj})
+            self.audits.append({"now": frame, "before": before, "cur": cur, "prev": prev, "why": "paid", "conds": (tuple(cond),), "ctx": ctx, "src": f"env{i}:{tick}", "t": time.time(), "lab": {}, "wait": 0, "obj": obj})
 
-    def verify(self, i, tick, cond, frame, cur, prev, before=None, obj=None, hold=False, seq=None):
+    def verify(self, i, tick, cond, frame, cur, prev, before=None, obj=None, hold=False, seq=None, ctx=""):
         f = Future()
         with self.lock:
-            self.verifies.append({"now": frame, "before": before, "cur": cur, "prev": prev, "why": "verify", "conds": (tuple(cond),), "src": f"env{i}:{tick}", "t": time.time(), "lab": {}, "wait": 0, "fut": f, "obj": obj, "hold": hold, "seq": seq})
+            self.verifies.append({"now": frame, "before": before, "cur": cur, "prev": prev, "why": "verify", "conds": (tuple(cond),), "ctx": ctx, "src": f"env{i}:{tick}", "t": time.time(), "lab": {}, "wait": 0, "fut": f, "obj": obj, "hold": hold, "seq": seq})
         return f
 
     def decide(self, s, ok):
@@ -487,17 +509,19 @@ class Labeller:
                 return self.look(s, *s["conds"][0], "audit")
             if self.looks:
                 return self.look(*self.looks.popleft(), "look")
-            todo = self.pending() if self.bq and sum(t == "box" for _, t in self.sent) < self.boxes * self.rate else []
+            todo = [k for k in self.pending() if any(nm == k for _, nm in self.bq)] if sum(t == "box" for _, t in self.sent) < self.boxes * self.rate else []
             if todo:
-                return self.box(min(todo, key=lambda k: (self.nbox(k), len(self.objs[k]["rows"]))))
+                w = np.array([1.0 / (1 + self.objs[k]["nulls"]) for k in todo])
+                return self.box(todo[int(self.rng.choice(len(todo), p=w / w.sum()))])
             head = next((q[0] for q in self.q.values() if q), None)
             if head is None:
                 return None
-            batch = [s for q in self.q.values() for s in q if s["conds"] == head["conds"]][:self.per]
+            same = lambda s: s["conds"] == head["conds"] and s["ctx"] == head["ctx"]
+            batch = [s for q in self.q.values() for s in q if same(s)][:self.per]
             known = [t for t, _ in head["conds"] if t in self.banks]
             if head["why"] == "random" and known and self.rng.random() < self.focus:
                 t = min(known, key=lambda t: len(self.banks[t]))
-                cand = [s for s in self.q["random"] if s["conds"] == head["conds"]]
+                cand = [s for s in self.q["random"] if same(s)]
                 batch = [cand[k] for k in np.argsort(-(np.stack([s["f"] for s in cand]) @ self.banks[t].T).max(1))[:self.per]]
             if len(batch) < self.per and not self.flush and now - min(s["t"] for s in batch) < self.wait:
                 return None
@@ -505,11 +529,15 @@ class Labeller:
                 keep = [s for s in q if all(s is not b for b in batch)]
                 q.clear()
                 q.extend(keep)
+            vis = sorted(self.pending(), key=lambda k: self.objs[k]["calls"])[:self.vis]
+            for k in vis:
+                self.objs[k]["calls"] += 1
         conds = head["conds"]
         pair = any(k == "clip" for _, k in conds)
-        lines = "\n".join(f"{k + 1}. {t}" + (" (a change from EARLIER to NOW)" if kd == "clip" else "") for k, (t, kd) in enumerate(conds))
+        lines = [f"{k + 1}. {t}" + (" (a change from EARLIER to NOW)" if kd == "clip" else "") for k, (t, kd) in enumerate(conds)]
+        lines += [f"{len(conds) + k + 1}. {VISIBLE.format(obj=name)}" for k, name in enumerate(vis)]
         self.calls["sheet"] += 1
-        return self.s2.ask(SHEET.format(game=self.game, context=self.context, n=len(batch), pair=PAIR if pair else "", statements=lines, m=len(conds)), [board([(s["now"], s["before"]) for s in batch], pair)], key="sheet"), "sheet", batch
+        return self.s2.ask(SHEET.format(game=self.game, context=head["ctx"], n=len(batch), pair=PAIR if pair else "", statements="\n".join(lines), m=len(lines)), [board([(s["now"], s["before"]) for s in batch], pair)], key="sheet"), "sheet", (batch, vis)
 
     def look(self, s, text, kind, tag):
         pair = kind == "clip"
@@ -517,18 +545,28 @@ class Labeller:
         what = STRIP if seq else "The image shows an EARLIER frame (left) and the frame NOW (right) of the game screen." if pair else "The image shows one frame of the game screen."
         self.calls[tag] += 1
         img = s["seq"] if seq else board([(s["now"], s["before"])], True) if pair else s["now"]
-        return self.s2.ask(LOOK.format(game=self.game, context=self.context, what=what, about="of the change from EARLIER to NOW" if pair else "of this frame", text=text,
+        return self.s2.ask(LOOK.format(game=self.game, context=s["ctx"], what=what, about="of the change from EARLIER to NOW" if pair else "of this frame", text=text,
                                         ident=IDENT.format(obj=s["obj"]) if s.get("obj") else ""), [img], key=tag), tag, (s, text)
 
     def box(self, name):
-        o, bank = self.objs[name], self.banks.get(("box", name))
-        if bank is None and any(t in self.banks for t in o["texts"]):
-            bank = np.vstack([self.banks[t] for t in o["texts"] if t in self.banks])
-        k = int((np.stack([s["f"] for s in self.bq]) @ bank.T).max(1).argmax()) if bank is not None and self.rng.random() < self.focus else 0
-        s = self.bq[k]
+        cand = [k for k, (_, nm) in enumerate(self.bq) if nm == name]
+        bank = self.banks.get(("box", name))
+        k = cand[int((np.stack([self.bq[j][0]["f"] for j in cand]) @ bank.T).max(1).argmax())] if bank is not None and self.rng.random() < self.focus else cand[0]
+        s = self.bq[k][0]
         del self.bq[k]
         self.calls["box"] += 1
         return self.s2.ask(BOX.format(game=self.game, name=name), [s["now"]], key="box"), "box", (s, name)
+
+    def row(self, name, s, b):
+        o = self.objs[name]
+        rows = o["rows"]
+        rows.append({"box": b, "src": s["src"], "jpg": s["jpg"] if "jpg" in s else jpg(s["now"]), "saved": False})
+        if len(rows) > self.ocap:
+            del rows[next((k for k, r in enumerate(rows) if r["box"] is None), 0)]
+        if b is None:
+            self.calls["nulls"] += 1
+        else:
+            self.grow(("box", name), s["f"])
 
     def finish(self, f, tag, x):
         try:
@@ -539,19 +577,16 @@ class Labeller:
         if tag == "box":
             s, name = x
             b = parse_box(a)
-            if b is not False:
-                row = {"cur": s["cur"], "box": b, "src": s["src"], "jpg": jpg(s["now"]), "saved": False}
-                with self.lock:
-                    rows = self.objs[name]["rows"]
-                    rows.append(row)
-                    if len(rows) > self.ocap:
-                        del rows[next((k for k, r in enumerate(rows) if r["box"] is None), 0)]
-                    if b is not None:
-                        self.grow(("box", name), s["f"])
+            with self.lock:
+                o = self.objs[name]
+                if b is not False:
+                    o["nulls"] = 0 if b is not None else o["nulls"] + 1
+                    self.row(name, s, b)
             return
         if tag == "sheet":
-            conds = x[0]["conds"]
-            for s, ans in zip(x, parse_sheet(a, len(x), len(conds))):
+            batch, vis = x
+            conds = batch[0]["conds"]
+            for s, ans in zip(batch, parse_sheet(a, len(batch), len(conds) + len(vis))):
                 if ans is None:
                     continue
                 for (t, kd), v in zip(conds, ans):
@@ -559,6 +594,14 @@ class Labeller:
                     if v == 1:
                         s["wait"] += 1
                         self.looks.append((s, t, kd))
+                with self.lock:
+                    for name, v in zip(vis, ans[len(conds):]):
+                        if name not in self.objs or self.objs[name]["fit"]:
+                            continue
+                        if v == 1:
+                            self.bq.append((s, name))
+                        elif v == 0:
+                            self.row(name, s, None)
                 if not s["wait"]:
                     self.commit(s)
             return
@@ -586,7 +629,7 @@ class Labeller:
             self.commit(s)
 
     def commit(self, s):
-        row = {"cur": s["cur"], "prev": s["prev"], "lab": dict(s["lab"]), "why": s["why"], "src": s["src"], "jpg": jpg(s["now"]), "bjpg": jpg(s["before"]), "saved": False}
+        row = {"cur": s["cur"], "prev": s["prev"], "lab": dict(s["lab"]), "why": s["why"], "ctx": s.get("ctx", ""), "src": s["src"], "jpg": jpg(s["now"]), "bjpg": jpg(s["before"]), "saved": False}
         with self.lock:
             self.kinds |= dict(s["conds"])
             self.store.append(row)
@@ -599,8 +642,15 @@ class Labeller:
         self.banks[t] = f[None] if t not in self.banks else np.vstack([self.banks[t], f[None]])
 
     def evict(self):
+        if len(self.store) <= self.cap:
+            return
+        if any(not x["saved"] for x in self.store) and self.path is not None:
+            self.write()
         while len(self.store) > self.cap:
-            del self.store[next((k for k, x in enumerate(self.store) if 1 not in x["lab"].values()), 0)]
+            pos = [1 in x["lab"].values() for x in self.store]
+            dead = next((k for k, x in enumerate(self.store) if self.live and x["ctx"] not in self.live), None)
+            victim = dead if dead is not None else next(k for k, p in enumerate(pos) if p == (sum(pos) > len(pos) // 2))
+            del self.store[victim]
 
     def save(self):
         with self.saving:
@@ -615,11 +665,11 @@ class Labeller:
                 s["saved"] = True
         if new and self.path is not None:
             self.part(self.path, **({} if self.compact else {"cur": np.stack([s["cur"] for s in new]), "prev": np.stack([s["prev"] for s in new])}), lab=np.array([json.dumps(s["lab"]) for s in new]),
-                      why=np.array([s["why"] for s in new]), src=np.array([s["src"] for s in new]), kinds=np.array(json.dumps(self.kinds)),
+                      why=np.array([s["why"] for s in new]), ctx=np.array([s["ctx"] for s in new]), src=np.array([s["src"] for s in new]), kinds=np.array(json.dumps(self.kinds)),
                       **pack([s["jpg"] for s in new]), **pack([s["bjpg"] for s in new], "bjpg", "boff"))
         for k, rows in objs.items():
             if rows and self.objects is not None:
-                self.part(self.objects / self.objs[k]["slug"], name=np.array(k), **({} if self.compact else {"cur": np.stack([r["cur"] for r in rows])}), src=np.array([r["src"] for r in rows]),
+                self.part(self.objects / self.objs[k]["slug"], name=np.array(k), src=np.array([r["src"] for r in rows]),
                           box=np.array([r["box"] or (np.nan,) * 4 for r in rows], np.float32), **pack([r["jpg"] for r in rows]))
 
     def part(self, d, **arrays):
@@ -635,14 +685,17 @@ class Labeller:
         for f in sorted(self.objects.glob("*/part_*.npz")):
             z = np.load(f)
             name, box, src, j, o = str(z["name"]), z["box"], z["src"], z["jpg"], z["off"]
-            cur = [x.copy() for x in z["cur"]] if "cur" in z.files else patches([j[o[k]:o[k + 1]].tobytes() for k in range(len(src))], self.device)
             self.want(name)
             with self.lock:
+                rows = self.objs[name]["rows"]
                 for k in range(len(src)):
                     b = None if np.isnan(box[k]).any() else tuple(box[k].tolist())
-                    self.objs[name]["rows"].append({"cur": cur[k], "box": b, "src": str(src[k]), "jpg": j[o[k]:o[k + 1]].tobytes(), "saved": True})
-                    if b is not None:
-                        self.grow(("box", name), pooled(cur[k]))
+                    rows.append({"box": b, "src": str(src[k]), "jpg": j[o[k]:o[k + 1]].tobytes(), "saved": True})
+                del rows[:max(0, len(rows) - self.ocap)]
+
+    def rows_x(self, rows, device):
+        feats = patches([r["jpg"] for r in rows], device)
+        return torch.from_numpy(np.stack(feats)).to(device)
 
     def load(self, path):
         p = Path(path)
@@ -652,6 +705,7 @@ class Labeller:
             self.seen.add(str(f.resolve()))
             z = np.load(f)
             lab, why, src, j, o, bj, bo = (z[k] for k in ("lab", "why", "src", "jpg", "off", "bjpg", "boff"))
+            ctx = z["ctx"] if "ctx" in z.files else np.array([""] * len(src))
             if "cur" in z.files:
                 cur, prev = [x.copy() for x in z["cur"]], [x.copy() for x in z["prev"]]
             else:
@@ -659,7 +713,7 @@ class Labeller:
                 prev = patches([bj[bo[k]:bo[k + 1]].tobytes() for k in range(len(src))], self.device, cur)
             with self.lock:
                 self.kinds |= json.loads(str(z["kinds"]))
-                self.store.extend({"cur": cur[k], "prev": prev[k], "lab": json.loads(str(lab[k])), "why": str(why[k]), "src": str(src[k]), "jpg": j[o[k]:o[k + 1]].tobytes(),
+                self.store.extend({"cur": cur[k], "prev": prev[k], "lab": json.loads(str(lab[k])), "why": str(why[k]), "ctx": str(ctx[k]), "src": str(src[k]), "jpg": j[o[k]:o[k + 1]].tobytes(),
                                    "bjpg": bj[bo[k]:bo[k + 1]].tobytes(), "saved": True} for k in range(len(src)))
                 for k in range(len(src)):
                     for t, v in json.loads(str(lab[k])).items():
@@ -679,7 +733,7 @@ class Labeller:
         return cur, prev, lab, [s["src"].split(":")[0] for s in st]
 
     def stats(self):
-        return {"labelled": len(self.store), "queued": {w: len(q) for w, q in self.q.items()} | {"looks": len(self.looks), "audits": len(self.audits), "verifies": len(self.verifies), "boxes": len(self.bq)}, "inflight": len(self.jobs), "calls": dict(self.calls)}
+        return {"labelled": len(self.store), "negatives": sum(1 not in s["lab"].values() for s in self.store), "queued": {w: len(q) for w, q in self.q.items()} | {"looks": len(self.looks), "audits": len(self.audits), "verifies": len(self.verifies), "boxes": len(self.bq)}, "inflight": len(self.jobs), "calls": dict(self.calls)}
 
     def close(self):
         self.alive = False
@@ -689,7 +743,7 @@ class Labeller:
 
 class Chain:
     def __init__(self, n, s2=None, brief="", run=None, chain=None, judge=None, stores=(), taken=(), share=(), device="cuda", rate=40, base=1 / 30, hold=3, lag=20, band=0.3, cool=50, top=32.0, seed=0, embedder=embed,
-                 objects=(), pw=2.0, ph=48.0, gamma=1.0, boxes=0.5, flip=mirror, compact=True, verify=False, recent=100, probe=0, warm=False, ahead=0, strong=None, strong_min=32.0):
+                 objects=(), pw=2.0, ph=48.0, gamma=1.0, boxes=0.5, flip=mirror, compact=True, verify=False, recent=100, probe=0, warm=False, ahead=0, strong=None, strong_min=32.0, stall=48.0, earn=100.0, keep_strong=500):
         self.n, self.s2, self.brief, self.dev, self.run = n, s2, brief, torch.device(device), Path(run) if run else None
         self.base, self.need, self.lag, self.band, self.cool, self.top, self.embedder = base, hold, lag, band, cool, top, embedder
         self.verify, self.pending, self.recent, self.seen, self.probe = verify, [None] * n, recent, np.full((n, 0), -10 ** 9), probe
@@ -709,17 +763,22 @@ class Chain:
         self.names, self.pw, self.ph, self.gamma = [sp.text for sp in self.spots], pw, ph, gamma
         for k in self.names:
             if k in self.lab.objs:
-                self.lab.objs[k]["fit"] = True
+                self.lab.objs[k]["fit"], self.lab.objs[k]["rows"] = True, []
         self.phi, self.bank, self.debt, self.near, self.paid = np.zeros(n), np.zeros(n), np.zeros(n), np.zeros(n), [set() for _ in range(n)]
         for p in stores:
             self.lab.load(p)
-        envs = None
+        envs, self.by = None, {}
         if not taken and self.run is not None and (self.run / "taken.json").exists():
             t = json.loads((self.run / "taken.json").read_text())
-            envs = [frozenset(x) for x in t["envs"]] if "envs" in t else [frozenset(t["taken"])] * n
-            envs = envs if len(envs) == n else None
-        self.chains, self.asks, key = [], {}, Counter(envs).most_common(1)[0][0] if envs else frozenset(taken)
+            envs = [list(x) for x in t["envs"]] if "envs" in t else [list(t["taken"])] * n
+            envs, self.by = (envs if len(envs) == n else None), dict(t.get("by", {}))
+        self.taken = envs or [list(taken)] * n
+        self.chains, self.asks, key = [], {}, Counter(frozenset(t) for t in self.taken).most_common(1)[0][0]
         chain = json.loads(Path(chain).read_text()) if isinstance(chain, (str, Path)) else chain
+        if chain is None and self.run is not None and (self.run / "chains.jsonl").exists():
+            old = [json.loads(x) for x in (self.run / "chains.jsonl").read_text().splitlines() if x.strip()]
+            chain = next((c for c in reversed(old) if frozenset(c.get("taken", ())) == key), old[-1] if old else None)
+            key = frozenset(chain.get("taken", key)) if chain else key
         chain = chain or (author(s2, brief, sorted(key), objects=self.known()) if s2 is not None else None)
         if chain is None:
             raise RuntimeError("System 2 wrote no chain")
@@ -728,30 +787,39 @@ class Chain:
             if self.run is not None:
                 self.run.mkdir(parents=True, exist_ok=True)
                 (self.run / "chain_objects.json").write_text(json.dumps(chain, indent=1))
-        self.ahead = ahead
-        self.strong, self.strong_min, self.sp, self.strong_n, self.strong_no, self.strong_null = strong, strong_min, {}, 0, 0, 0
-        self.past, self.follow, self.last_hit = [deque(maxlen=10) for _ in range(n)], 100, np.full((n, 0), -10 ** 9)
+        self.ahead, self.stall, self.earn = ahead, int(stall * 36000), earn
+        self.strong, self.strong_min, self.strong_n, self.strong_no, self.strong_null = strong, strong_min, 0, 0, 0
+        self.strong_files = deque(maxlen=max(keep_strong, 1))
+        self.past, self.follow, self.last_hit = [deque(maxlen=30) for _ in range(n)], 100, np.full((n, 0), -10 ** 9)
+        self.last_fire, self.fired, self.born, self.fresh = np.full((n, 16), -10 ** 9), [{} for _ in range(n)], np.zeros(n, int), np.ones(n, bool)
         self.asks[key] = self.add(chain, key)
         self.cid, self.stage, self.age, self.wait, self.hold = np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros((n, 16), int)
-        self.taken, self.smax, self.naming = envs or [key] * n, np.full(n, -1), []
+        self.smax, self.naming, self.reads, self.lost = np.full(n, -1), [], [], 0
         self.rev = None
         self.ring, self.frames, self.t, self.head, self.fitting = None, [None] * (lag + 1), 0, (None, {}, np.zeros(0)), False
         self.trig = np.zeros(0)
         if judge:
             self.set(Judge.load(judge, self.dev))
 
+    def key(self, i):
+        return frozenset(self.taken[i])
+
     def add(self, c, key):
         c = {k: c[k] for k in ("star", "where", "conditions", "why")} | {"key": key, "goal": self.embedder([q["text"] for q in c["conditions"]]), "lives": 0, "ticks": 0, "reached": np.zeros(len(c["conditions"]), int),
-                                                                         "obj": self.index(c["conditions"])}
+                                                                         "obj": self.index(c["conditions"]), "best": 0, "best_tick": 0, "rises": 0}
+        c["context"] = f"The agent's objective is {json.dumps(c['star'])} in {c['where']}; its steps: " + "; ".join(q["text"] + (f" (object: {q['object']})" if q.get("object") else "") for q in c["conditions"]) + ". "
         for o in dict.fromkeys(q.get("object") for q in c["conditions"]):
             if o and o not in self.names:
                 self.lab.want(o, [q["text"] for q in c["conditions"] if q.get("object") == o and q["kind"] != "counter"])
         self.chains.append(c)
-        self.lab.context = f"The agent's objective is {json.dumps(c['star'])} in {c['where']}; its steps: " + "; ".join(q["text"] + (f" (object: {q['object']})" if q.get("object") else "") for q in c["conditions"]) + ". "
+        if len(c["conditions"]) > self.hold.shape[1] if hasattr(self, "hold") else False:
+            self.hold = np.concatenate([self.hold, np.zeros((self.n, len(c["conditions"]) - self.hold.shape[1]), int)], 1)
+            self.last_fire = np.concatenate([self.last_fire, np.full((self.n, len(c["conditions"]) - self.last_fire.shape[1]), -10 ** 9)], 1)
         if self.run is not None:
             self.run.mkdir(parents=True, exist_ok=True)
             with open(self.run / "chains.jsonl", "a") as fh:
                 fh.write(json.dumps({k: c[k] for k in ("star", "where", "conditions", "why")} | {"taken": sorted(key), "index": len(self.chains) - 1}) + "\n")
+        self.lab.live = {self.chains[k]["context"] for k in set(self.cid.tolist()) | {len(self.chains) - 1}} if hasattr(self, "cid") else {c["context"]}
         return len(self.chains) - 1
 
     def index(self, conds):
@@ -769,7 +837,17 @@ class Chain:
             return
         c = self.chains[int(np.bincount(self.cid).argmax())]
         sheet = films(self.run / "episodes") if self.run is not None else None
-        self.rev = (c["key"], ask_author(self.strong or self.s2, self.brief, sorted(c["key"]), self.notes(), keep=c["star"], objects=self.known(), films=sheet))
+        self.rev = (c["key"], ask_author(self.strong or self.s2, self.brief, sorted(c["key"]), self.notes(c), keep=c["star"], objects=self.known(), films=sheet))
+
+    def record(self, i, name, how):
+        if norm(name) in {norm(t) for t in self.taken[i]}:
+            return False
+        self.taken[i] = self.taken[i] + [name]
+        self.by[name] = how
+        c = self.chains[self.cid[i]]
+        c["best_tick"] = c["ticks"]
+        self.keep()
+        return True
 
     def poll(self):
         if self.built != self.ver:
@@ -778,39 +856,64 @@ class Chain:
                 c["obj"] = self.index(c["conditions"])
         for x in [x for x in self.naming if x[2].done()]:
             self.naming.remove(x)
-            i, guess, f = x
+            i, c, f = x
             try:
                 a = f.result()
             except Exception:
                 a = None
             name = " ".join(str(a.get("star") or "").split())[:80] if isinstance(a, dict) and a.get("sure") is True else ""
-            if name and guess in self.taken[i] and name.lower() != guess.lower():
-                self.taken[i] = (self.taken[i] - {guess}) | {name}
+            if name:
+                self.record(i, name, c["conditions"][-1].get("counter") or "stars")
+            else:
+                c["rises"] += 1
+        for x in [x for x in self.reads if x[1].done()]:
+            self.reads.remove(x)
+            i, f = x
+            try:
+                a = f.result()
+            except Exception:
+                a = None
+            if not (isinstance(a, dict) and a.get("shown") is True):
+                continue
+            earned, unearned = parse_names(a, "earned"), {norm(u) for u in parse_names(a, "unearned")}
+            before = list(self.taken[i])
+            self.taken[i] = [t for t in self.taken[i] if norm(t) not in unearned]
+            self.lost += len(before) - len(self.taken[i])
+            for e in earned:
+                if norm(e) not in {norm(t) for t in self.taken[i]}:
+                    self.taken[i], self.by[e] = self.taken[i] + [e], "listed"
+            if self.taken[i] != before:
                 self.keep()
         if self.rev is not None and self.rev[1].done():
             key, f = self.rev
             self.rev, c = None, repair(f.result(), self.known())
             if c:
-                self.asks[key] = k = self.add(c, key)
-                for i in range(self.n):
-                    if self.taken[i] == key:
-                        self.restart(i, k)
+                self.asks[key] = self.add(c, key)
+        if self.s2 is not None:
+            for ci in set(self.cid.tolist()):
+                c = self.chains[ci]
+                if c["ticks"] - c["best_tick"] > self.stall and not isinstance(self.asks.get(c["key"]), Future):
+                    self.asks[c["key"]] = ask_author(self.strong or self.s2, self.brief, sorted(c["key"]), self.notes(c), objects=self.known())
+                    c["best_tick"] = c["ticks"]
         for i in range(self.n):
-            key = self.taken[i]
-            if key == self.chains[self.cid[i]]["key"]:
-                continue
+            key = self.key(i)
             a = self.asks.get(key)
-            if isinstance(a, Future) and a.done():
+            if isinstance(a, Future):
+                if not a.done():
+                    continue
                 c = repair(a.result(), self.known())
                 a = self.asks[key] = self.add(c, key) if c else time.time()
-            if (a is None or (isinstance(a, float) and time.time() - a > 120)) and self.s2 is not None:
-                self.asks[key] = ask_author(self.strong or self.s2, self.brief, sorted(key), self.notes(), objects=self.known())
-            elif isinstance(a, int):
-                self.restart(i, a)
+            if isinstance(a, int):
+                if a != self.cid[i]:
+                    self.restart(i, a)
+            elif key != self.chains[self.cid[i]]["key"] and (a is None or time.time() - a > 120) and self.s2 is not None:
+                self.asks[key] = ask_author(self.strong or self.s2, self.brief, sorted(key), self.notes(self.chains[self.cid[i]]), objects=self.known())
 
     def restart(self, i, k):
         self.debt[i] += self.bank[i] + self.pw * self.phi[i]
-        self.cid[i], self.stage[i], self.hold[i], self.bank[i], self.phi[i], self.paid[i] = k, 0, 0, 0.0, 0.0, set()
+        self.cid[i], self.stage[i], self.hold[i], self.bank[i], self.phi[i], self.paid[i], self.fired[i] = k, 0, 0, 0.0, 0.0, set(), {}
+        self.last_fire[i] = -10 ** 9
+        self.lab.live = {self.chains[j]["context"] for j in set(self.cid.tolist())}
 
     def __call__(self, patches, frames, hud, d, alive, reset=None):
         n, L = self.n, self.lag + 1
@@ -818,6 +921,7 @@ class Chain:
         reset = d if reset is None else np.asarray(reset, bool)
         hud = hud or {}
         picks, star, stars = np.asarray(hud.get("picks", np.zeros(n, int))), np.asarray(hud.get("star", np.zeros(n, bool)), bool), np.asarray(hud.get("stars", np.full(n, -1)))
+        rise, entry = np.asarray(hud.get("rise", picks)), np.asarray(hud.get("entry", np.zeros(n, bool)), bool)
         self.poll()
         if self.ring is None:
             self.ring = torch.zeros((L,) + tuple(patches.shape), dtype=torch.float16, device=patches.device)
@@ -827,9 +931,15 @@ class Chain:
         ok = torch.as_tensor(self.age > self.lag, device=patches.device)
         prev, before = torch.where(ok[:, None, None], self.ring[(self.t + 1) % L], patches.half()), self.frames[(self.t + 1) % L]
         self.t += 1
-        if self.verify and self.t % 10 == 0:
+        if self.t % 10 == 0:
             for i in range(n):
                 self.past[i].append((self.t, np.array(frames[i])))
+        asker = self.strong or self.s2
+        if asker is not None:
+            for i in np.flatnonzero(entry):
+                ring = [f for _, f in self.past[i]][-20::2]
+                if len(ring) >= 2:
+                    self.reads.append((i, asker.ask(PROGRESS.format(game=self.lab.game, n=len(ring), step=2), [strip(ring, [f"-{2 * (len(ring) - k)} s" for k in range(len(ring))])], key="progress", effort="medium")))
         judge, col, thr = self.head
         with torch.no_grad():
             prob = torch.sigmoid(judge(patches, prev).float()).cpu().numpy() if judge is not None else None
@@ -860,11 +970,12 @@ class Chain:
             if d[i]:
                 c["lives"] += 1
                 r[i] -= self.pw * self.phi[i]
-                self.phi[i] = 0.0
+                self.phi[i], self.fresh[i] = 0.0, True
             if reset[i]:
                 r[i] -= self.bank[i]
-                self.bank[i], self.paid[i] = 0.0, set()
-                self.stage[i], self.hold[i], self.life[i], self.anchor[i] = 0, 0, self.life[i] + 1, {}
+                self.bank[i], self.paid[i], self.fired[i] = 0.0, set(), {}
+                self.stage[i], self.hold[i], self.life[i], self.anchor[i], self.born[i] = 0, 0, self.life[i] + 1, {}, self.t
+                self.last_fire[i] = -10 ** 9
                 self.past[i].clear()
             if self.pending[i] is not None and not self.settle(i, c, self.pending[i], ev, confirmed):
                 self.pending[i] = None
@@ -880,13 +991,12 @@ class Chain:
                 for k in range(self.stage[i], K):
                     q = conds[k]
                     if q["kind"] == "counter":
-                        hit = bool(star[i]) if q["counter"] == "stars" else picks[i] >= q["gain"]
+                        hit = bool(star[i]) if q["counter"] == "stars" else rise[i] >= q["gain"]
                     else:
                         j = col.get(q["text"], -1)
                         p = float(prob[i, j]) if j >= 0 and (q["kind"] == "frame" or self.age[i] > self.lag) else 0.0
-                        if self.verify:
-                            o = c["obj"][k]
-                            if not d[i] and j >= 0 and (q["kind"] == "frame" or self.age[i] > self.lag) and p >= (thr[j] if np.isfinite(thr[j]) else self.band) and self.pending[i] is None and self.wait[i] <= 0 and self.lab.s2 is not None and k in nxt and self.t - self.seen[i, o] <= self.recent and self.chained(i, c, o) and self.follows(i, c, k, col):
+                        if self.verify or k == K - 1:
+                            if self.verify and not d[i] and j >= 0 and (q["kind"] == "frame" or self.age[i] > self.lag) and p >= (thr[j] if np.isfinite(thr[j]) else self.band) and self.pending[i] is None and self.wait[i] <= 0 and self.lab.s2 is not None and k in nxt and self.grounded(i, c, k) and self.chained(i, c, k) and self.follows(i, c, k, col):
                                 f = self.offer(i, patches, prev, frames, before, "verify", c, k)
                                 self.pending[i], self.wait[i] = (int(self.cid[i]), k, self.t, f, self.life[i], self.cand[i]), self.cool
                             continue
@@ -898,7 +1008,7 @@ class Chain:
                     if hit:
                         fired.append(k)
                 if self.verify and self.probe and len(self.probes[i]) < 3 and self.wait[i] <= 0 and not d[i] and self.near[i] >= 0.5 and self.lab.s2 is not None:
-                    ks = [k for k in nxt if self.t - self.seen[i, c["obj"][k]] <= self.recent and self.chained(i, c, int(c["obj"][k])) and self.follows(i, c, k, col)
+                    ks = [k for k in nxt if self.grounded(i, c, k) and self.chained(i, c, k) and self.follows(i, c, k, col)
                           and (conds[k]["kind"] == "frame" or self.age[i] > self.lag) and k not in [x[1] for x in self.probes[i] + [self.pending[i] or (0, -1)]]]
                     if ks:
                         ps = [float(prob[i, col[conds[k]["text"]]]) if prob is not None and conds[k]["text"] in col else 0.0 for k in ks]
@@ -912,7 +1022,7 @@ class Chain:
                     self.paid[i] |= set(fired)
                     self.stage[i], ev[i] = max(fired) + 1, True
                     for k in fired:
-                        c["reached"][k] += 1
+                        self.fire(i, c, k, frames[i], patches[i])
                         if conds[k]["kind"] != "counter":
                             self.offer(i, patches, prev, frames, before, "paid", c, k)
                     if self.pending[i] is not None and self.pending[i][4] == self.life[i] and self.pending[i][1] < self.stage[i]:
@@ -926,33 +1036,53 @@ class Chain:
                     self.offer(i, patches, prev, frames, before, "event", c)
                 elif self.rng.random() < self.base:
                     self.offer(i, patches, prev, frames, before, "random", c)
-                nx = self.nxt(c, self.stage[i])
-                vs = {j: min(size[i, j] / self.ph, 1.0) for j in {int(c["obj"][k]) for k in nx if c["obj"][k] < len(spots)}}
+                nx = self.nxt(c, self.stage[i], fitted=True)
+                vs = {j: min(size[i, j] / self.ph, 1.0) for j in {int(c["obj"][k]) for k in nx if 0 <= c["obj"][k] < len(spots)}}
                 for j, v in vs.items():
-                    if v >= 0.8 and j not in self.anchor[i] and self.chained(i, c, j):
+                    if v >= 0.8 and j not in self.anchor[i] and self.chained(i, c, next(k for k in nx if c["obj"][k] == j)):
                         self.anchor[i][j] = (np.array(frames[i]), patches[i].half().cpu().numpy(), self.t)
                 self.near[i] = max(vs.values(), default=0.0)
                 self.phi[i] = vs.get(int(c["obj"][nx[0]]), 0.0) if nx else 0.0
                 r[i] += self.gamma * (self.bank[i] + self.pw * self.phi[i]) - p0
             goal[i] = c["goal"][min(self.stage[i], K - 1)]
             if stars[i] >= 0:
-                if 0 <= self.smax[i] < stars[i]:
-                    self.taken[i] = self.taken[i] | {c["star"]}
-                    asker = self.strong or self.s2
-                    if asker is not None and before is not None:
-                        self.naming.append((i, c["star"], asker.ask(NAME.format(game=self.lab.game, star=json.dumps(c["star"])), [board([(frames[i], before[i])], True)], key="name", effort="medium")))
+                if self.fresh[i]:
+                    self.fresh[i] = False
+                    counted = [t for t in self.taken[i] if self.by.get(t) in ("stars", "listed")]
+                    if stars[i] < len(counted):
+                        drop = set(counted[int(stars[i]):])
+                        self.taken[i] = [t for t in self.taken[i] if t not in drop]
+                        self.lost += len(drop)
+                        self.keep()
+                    self.smax[i] = int(stars[i])
+                elif 0 <= self.smax[i] < stars[i]:
+                    if asker is not None:
+                        self.naming.append((i, c, asker.ask(NAME.format(game=self.lab.game, counter="stars", star=json.dumps(c["star"])), [board([(frames[i], before[i] if before is not None else frames[i])], True)], key="name", effort="medium")))
+                    else:
+                        c["rises"] += 1
+                    c["best_tick"] = c["ticks"]
                     self.smax[i] = int(stars[i])
                     self.keep()
                 self.smax[i] = max(self.smax[i], int(stars[i]))
         out = r, ev, goal, self.stage.copy()
         return (*out, confirmed) if self.verify else out
 
+    def fire(self, i, c, k, frame, patch):
+        c["reached"][k] += 1
+        if k + 1 > c["best"]:
+            c["best"], c["best_tick"] = k + 1, c["ticks"]
+        p = None if patch is None else patch.half().cpu().numpy() if torch.is_tensor(patch) else np.asarray(patch)
+        self.fired[i][k] = (None if frame is None else np.array(frame), p, self.t)
+        self.last_fire[i, k] = self.t
+
     def keep(self):
         if self.run is not None:
-            (self.run / "taken.json").write_text(json.dumps({"envs": [sorted(t) for t in self.taken], "stars": [int(x) for x in self.smax]}))
+            (self.run / "taken.json").write_text(json.dumps({"envs": [list(t) for t in self.taken], "by": {k: v for k, v in self.by.items() if any(k in t for t in self.taken)}, "stars": [int(x) for x in self.smax]}))
 
     def pay(self, c, k):
-        return 0.0 if k == len(c["conditions"]) - 1 else min(2.0 * 2 ** k, self.top)
+        if k == len(c["conditions"]) - 1:
+            return self.earn if c["conditions"][k]["kind"] == "clip" else 0.0
+        return min(2.0 * 2 ** k, self.top)
 
     def settle(self, i, c, x, ev, confirmed):
         ci, k, tick, f, life, cand = x
@@ -965,21 +1095,24 @@ class Chain:
         pay = self.pay(c, k)
         held = getattr(f, "sample", None)
         if not f.cancelled() and f.result() == 1 and held is not None:
-            g = self.sp.get(id(f))
+            g = getattr(f, "strong", None)
             if g is None:
                 q = c["conditions"][k]
                 seq = q["kind"] == "clip" and len(cand) > 4 and cand[4] is not None
                 pair = q["kind"] == "clip" and cand[3] is not None
                 what = STRIP if seq else "The image shows an EARLIER frame (left) and the frame NOW (right) of the game screen." if pair else "The image shows one frame of the game screen."
-                text = LOOK.format(game=self.lab.game, context=self.lab.context, what=what, about="of the change from EARLIER to NOW" if pair or seq else "of this frame", text=q["text"],
+                text = LOOK.format(game=self.lab.game, context=c["context"], what=what, about="of the change from EARLIER to NOW" if pair or seq else "of this frame", text=q["text"],
                                    ident=IDENT.format(obj=q["object"]) if q.get("object") else "")
                 img = cand[4] if seq else np.asarray(board([(cand[1], cand[3])], True)) if pair else cand[1]
                 if self.run is not None:
                     (self.run / "strong").mkdir(exist_ok=True)
                     path = self.run / "strong" / f"{self.t}_{i}_{k}.jpg"
                     Image.fromarray(np.ascontiguousarray(img)).resize((2 * img.shape[1], 2 * img.shape[0]), Image.NEAREST).save(path, quality=92)
+                    if len(self.strong_files) == self.strong_files.maxlen:
+                        Path(self.strong_files[0]).unlink(missing_ok=True)
+                    self.strong_files.append(str(path))
                     img = path
-                self.sp[id(f)] = (self.strong.ask(text, [img], key="strong", effort="medium"), text, img, 0)
+                f.strong = (self.strong.ask(text, [img], key="strong", effort="medium"), text, img, 0)
                 self.strong_n += 1
                 return True
             g, text, img, tries = g
@@ -990,9 +1123,9 @@ class Chain:
             except Exception:
                 a = None
             if isinstance(a, dict) and a.get("true") is None and tries == 0:
-                self.sp[id(f)] = (self.strong.ask(text, [img], key="strong", effort="medium"), text, img, 1)
+                f.strong = (self.strong.ask(text, [img], key="strong", effort="medium"), text, img, 1)
                 return True
-            del self.sp[id(f)]
+            f.strong = None
             v = parse_look(a)
             if v == -1:
                 self.strong_null += 1
@@ -1003,38 +1136,60 @@ class Chain:
                 self.strong_no += 1
                 return False
         if not f.cancelled() and f.result() == 1:
-            c["reached"][k] += 1
+            if k == len(c["conditions"]) - 1 and c["conditions"][k]["kind"] == "clip" and (self.strong is None or held is not None):
+                self.record(i, c["star"], "clip")
             confirmed.append((i, self.t - tick, pay, same))
             if same:
                 self.bank[i] += pay if k not in self.paid[i] else 0.0
                 self.paid[i].add(k)
                 if cand is not None and cand[0] >= 0:
                     self.anchor[i][cand[0]] = (*cand[1:3], self.t)
+                self.fire(i, c, k, cand[1] if cand is not None else None, cand[2] if cand is not None else None)
                 self.stage[i], ev[i] = max(self.stage[i], k + 1), True
+            else:
+                c["reached"][k] += 1
         return False
+
+    def grounded(self, i, c, k):
+        o = int(c["obj"][k])
+        if o >= 0:
+            return self.t - self.seen[i, o] <= self.recent
+        return self.near[i] >= 0.5 or k == self.stage[i] or (k > 0 and self.t - self.last_fire[i, k - 1] <= self.follow)
 
     def follows(self, i, c, k, col):
         q = c["conditions"][k]
         if q["kind"] != "clip" or not q.get("object"):
             return True
-        for p in reversed(c["conditions"][:k]):
-            if p.get("object") != q["object"]:
+        for p, cond in reversed(list(enumerate(c["conditions"][:k]))):
+            if cond.get("object") != q["object"]:
                 return True
-            if p["kind"] == "frame":
-                j = col.get(p["text"], -1)
-                return j >= 0 and j < self.last_hit.shape[1] and self.t - self.last_hit[i, j] <= self.follow
+            if cond["kind"] == "frame":
+                j = col.get(cond["text"], -1)
+                hit = self.last_hit[i, j] if 0 <= j < self.last_hit.shape[1] else -10 ** 9
+                return self.t - max(hit, self.last_fire[i, p]) <= self.follow
         return True
 
-    def chained(self, i, c, o):
-        first = next((k for k in range(len(c["conditions"])) if c["obj"][k] == o), None)
-        if first is None:
+    def chained(self, i, c, k):
+        o = int(c["obj"][k])
+        first = next((j for j in range(len(c["conditions"])) if c["obj"][j] == o), k) if o >= 0 else k
+        prev = [j for j in range(first) if c["obj"][j] != -1 and c["obj"][j] != o]
+        if not prev:
             return True
-        objs = {int(c["obj"][k]) for k in range(first) if 0 <= c["obj"][k] < self.seen.shape[1] and c["obj"][k] != o}
-        return not objs or any(self.t - self.seen[i, j] <= self.recent for j in objs)
+        return any(j in self.paid[i] for j in prev) or any(0 <= c["obj"][j] < self.seen.shape[1] and self.seen[i, int(c["obj"][j])] >= self.born[i] for j in prev)
 
-    def nxt(self, c, stage):
-        g = [k for k in range(stage, len(c["conditions"])) if c["conditions"][k]["kind"] != "counter" and c["obj"][k] >= 0]
-        return [k for k in g if c["obj"][k] == c["obj"][g[0]]] + [k for k in g if c["obj"][k] != c["obj"][g[0]]][:self.ahead] if g else []
+    def nxt(self, c, stage, fitted=False):
+        g = [k for k in range(stage, len(c["conditions"])) if c["conditions"][k]["kind"] != "counter" and (c["obj"][k] >= 0 or not fitted)]
+        if not g:
+            return []
+        o = c["obj"][g[0]]
+        return [k for k in g if c["obj"][k] == o] + [k for k in g if c["obj"][k] != o][:self.ahead]
+
+    def earlier(self, i, c, k):
+        o = int(c["obj"][k])
+        prev = [j for j in sorted(self.fired[i]) if j < k and self.fired[i][j][2] >= self.born[i] and self.fired[i][j][0] is not None and self.fired[i][j][1] is not None]
+        if prev:
+            return self.fired[i][prev[-1]]
+        return self.anchor[i].get(o)
 
     def offer(self, i, patches, prev, frames, before, why, c, k=None):
         conds = tuple((q["text"], q["kind"]) for q in c["conditions"] if q["kind"] != "counter")
@@ -1046,19 +1201,20 @@ class Chain:
         if why == "verify":
             o = int(c["obj"][k])
             if c["conditions"][k]["kind"] == "clip":
-                if o in self.anchor[i]:
-                    b, args = self.anchor[i][o][0].copy(), args[:4] + (self.anchor[i][o][1],)
-                    seq = self.strip(i, b, args[2], self.anchor[i][o][2])
+                a = self.earlier(i, c, k)
+                if a is not None:
+                    b, args = a[0].copy(), args[:4] + (a[1],)
+                    seq = self.strip(i, b, args[2], a[2])
                 else:
                     seq = self.strip(i, None, args[2])
             self.cand[i] = (o, args[2], args[3], b, seq)
         if k is None:
-            self.lab.offer(*args, why, conds, b)
+            self.lab.offer(*args, why, conds, b, ctx=c["context"])
         elif why == "verify":
-            hold = self.strong is not None and self.pay(c, k) >= self.strong_min
-            return self.lab.verify(*args[:2], (c["conditions"][k]["text"], c["conditions"][k]["kind"]), args[2], args[3].copy(), args[4].copy(), b, c["conditions"][k].get("object"), hold, seq)
+            hold = self.strong is not None and (self.pay(c, k) >= self.strong_min or k == len(c["conditions"]) - 1)
+            return self.lab.verify(*args[:2], (c["conditions"][k]["text"], c["conditions"][k]["kind"]), args[2], args[3].copy(), args[4].copy(), b, c["conditions"][k].get("object"), hold, seq, ctx=c["context"])
         else:
-            self.lab.audit(*args[:2], (c["conditions"][k]["text"], c["conditions"][k]["kind"]), *args[2:], b, c["conditions"][k].get("object"))
+            self.lab.audit(*args[:2], (c["conditions"][k]["text"], c["conditions"][k]["kind"]), *args[2:], b, c["conditions"][k].get("object"), ctx=c["context"])
 
     def strip(self, i, b, now, since=-1):
         ring = [(t, f) for t, f in self.past[i] if t >= since]
@@ -1116,14 +1272,16 @@ class Chain:
             if y.sum() < need or len(rows) < frames or y[te].sum() < held:
                 continue
             tr, te = np.flatnonzero(~te), np.flatnonzero(te)
-            X, B = torch.from_numpy(np.stack([rows[i]["cur"] for i in tr])).to(self.dev), [rows[i]["box"] for i in tr]
+            X, B = self.lab.rows_x([rows[i] for i in tr], self.dev), [rows[i]["box"] for i in tr]
             if self.flip is not None:
                 X = torch.cat([X, self.flip(np.stack([unjpg(rows[i]["jpg"]) for i in tr]), self.dev).to(X.dtype)])
                 B += [None if b is None else (W - b[2], b[1], W - b[0], b[3]) for b in B]
             v = fit(X, B, device=self.dev, **({"steps": int(np.clip(30 * len(X) // 64, 300, 3000))} | kw)) | {"text": name}
             del X
             sp = Spot(v, self.dev)
-            p = torch.cat([sp(torch.from_numpy(np.stack([rows[i]["cur"] for i in te[a:a + 256]])).to(self.dev))[0] for a in range(0, len(te), 256)]).cpu().numpy()
+            Xt = self.lab.rows_x([rows[i] for i in te], self.dev)
+            p = torch.cat([sp(Xt[a:a + 256])[0] for a in range(0, len(te), 256)]).cpu().numpy()
+            del Xt
             f, t = max((2 * ((p >= t) & y[te]).sum() / max((p >= t).sum() + y[te].sum(), 1), t) for t in np.linspace(0.05, 0.95, 19))
             rep |= {"f1": round(float(f), 3), "thr": round(float(t), 2)}
             print(json.dumps({"detector": name} | rep), flush=True)
@@ -1134,7 +1292,8 @@ class Chain:
                 (self.lab.objects / o["slug"]).mkdir(parents=True, exist_ok=True)
                 torch.save(v | {"thr": sp.thr, "report": rep}, self.lab.objects / o["slug"] / "head.pt")
             self.spots, self.names = self.spots + [sp], self.names + [name]
-            o["fit"], self.ver = True, self.ver + 1
+            with self.lab.lock:
+                o["fit"], o["rows"], self.ver = True, [], self.ver + 1
 
     def frontier(self):
         best = np.array([1 + max((k for k in range(len(c["reached"])) if c["reached"][k] > 0), default=-1) for c in self.chains])
@@ -1150,17 +1309,24 @@ class Chain:
                 h = self.lab.hist.get(t) or ()
                 rows.append({"chain": int(ci), "k": k, "text": t[:48], "paid": int(c["reached"][k]), "audits": len(h), "prec": round(float(np.mean(h)), 2) if h else None,
                              "susp": self.lab.suspended(t), "pos": self.lab.positives(t), "thr": round(float(thr[j]), 3) if j >= 0 and np.isfinite(thr[j]) else None})
-        objs = {k[:40]: {"boxes": self.lab.nbox(k), "frames": len(o["rows"]), "fit": o["fit"], "f1": (o["report"] or {}).get("f1")} for k, o in list(self.lab.objs.items())}
-        return {"chains": len(self.chains), "stage_mean": round(float(self.stage.mean()), 2), "bank": round(float(self.bank.mean()), 2), "strong": [self.strong_n, self.strong_no, self.strong_null], "conds": rows, "objects": objs} | self.lab.stats() | (self.s2.stats() if self.s2 is not None else {})
-
-    def notes(self):
+        objs = {k[:40]: {"boxes": self.lab.nbox(k), "frames": len(o["rows"]), "nulls": o["nulls"], "fit": o["fit"], "f1": (o["report"] or {}).get("f1")} for k, o in list(self.lab.objs.items())}
         c = self.chains[int(np.bincount(self.cid).argmax())]
+        return {"chains": len(self.chains), "stage_mean": round(float(self.stage.mean()), 2), "bank": round(float(self.bank.mean()), 2), "strong": [self.strong_n, self.strong_no, self.strong_null],
+                "taken": sorted({t for ts in self.taken for t in ts}), "rises": int(sum(x["rises"] for x in self.chains)), "lost": self.lost, "since_best": round((c["ticks"] - c["best_tick"]) / 36000, 2),
+                "conds": rows, "objects": objs} | self.lab.stats() | (self.s2.stats() if self.s2 is not None else {})
+
+    def notes(self, c=None):
+        c = c or self.chains[int(np.bincount(self.cid).argmax())]
         h = max(c["ticks"] / 36000, 1e-9)
         rows = []
         for k, q in enumerate(c["conditions"]):
             p = self.lab.precision(q["text"])
             rows.append(f"{k + 1}. {q['text']}: {c['reached'][k]} ({c['reached'][k] / h:.1f} per hour)" + (f", audited precision {p:.2f}" if p is not None else "") + (", suspended" if self.lab.suspended(q["text"]) else ""))
-        return f"chain for {c['star']}: {c['lives']} lives in {c['ticks'] / 36000:.1f} env-hours; lives reaching each condition: " + "; ".join(rows) + "."
+        envs = [i for i in range(self.n) if self.cid[i] == self.chains.index(c)]
+        unnamed = max(int(self.smax[envs].max()) - len([t for t in self.taken[envs[0]] if self.by.get(t) in ("stars", "listed")]), 0) if envs and self.smax[envs].max() >= 0 else 0
+        extra = f" The counter rose {c['rises']} times without the earned reward being identified; {unnamed} counted rewards are not in the earned list." if c["rises"] or unnamed else ""
+        return (f"chain for {c['star']}: {c['lives']} lives in {c['ticks'] / 36000:.1f} env-hours, no new condition reached for {(c['ticks'] - c['best_tick']) / 36000:.1f} env-hours; lives reaching each condition: "
+                + "; ".join(rows) + "." + extra + " If you keep this objective, keep the exact text of every condition the agent reached.")
 
     def close(self):
         self.lab.close()

@@ -37,7 +37,7 @@ class Task:
         self.smax, self.coins, self.clock = np.full(n, -1), np.full(n, -1), np.full(n, -1)
         self.t, self.at, self.picks, self.valid, self.starred = np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool)
         self.deaths, self.window = 0, []
-        self.hud = {"picks": np.zeros(n, int), "star": np.zeros(n, bool), "stars": np.full(n, -1)}
+        self.hud = {"picks": np.zeros(n, int), "rise": np.zeros(n, int), "star": np.zeros(n, bool), "stars": np.full(n, -1), "entry": np.zeros(n, bool)}
 
     def reset(self, i):
         for k in self.agree:
@@ -81,7 +81,8 @@ class Task:
         rise = np.where((cv >= 0) & (self.coins >= 0), cv - self.coins, 0)
         self.high = np.where(self.on & (rise > self.cap), self.high + 1, 0)
         ok = self.on & (rise > 0) & ((rise <= self.cap) | (self.high >= self.jump))
-        picks = np.where(ok, np.minimum(rise, self.cap), 0) * was
+        gained = np.where(ok, rise, 0) * was
+        picks = np.minimum(gained, self.cap)
         self.coins = np.where(ok, cv, self.coins)
         st = new["stars"]
         starev = (st >= 0) & (self.smax >= 0) & (st > self.smax)
@@ -118,7 +119,7 @@ class Task:
             self.close(i, bool(dark[i]))
             new["coins"][i], raw["coins"][i], self.same["coins"][i] = -1, -1, 0
         self.val, self.prev = new, raw
-        self.hud = {"picks": np.asarray(picks, int).copy(), "star": starev.copy(), "stars": new["stars"].copy()}
+        self.hud = {"picks": np.asarray(picks, int).copy(), "rise": np.asarray(gained, int).copy(), "star": starev.copy(), "stars": new["stars"].copy(), "entry": start.copy()}
         return r.astype(np.float32), stop | d, self.on.copy()
 
     def close(self, i, dark):

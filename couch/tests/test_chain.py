@@ -87,12 +87,29 @@ def test_new_chain_on_star_rise():
     c, j = rig()
     other = dict(CHAIN, star="T")
     tick(c, stars=(0, 0))
-    c.asks[frozenset({"S"})] = f = Future()
     tick(c, stars=(1, 0))
-    assert c.taken[0] == frozenset({"S"}) and c.taken[1] == frozenset() and c.cid.tolist() == [0, 0]
+    assert c.taken == [[], []] and c.chains[0]["rises"] == 1 and c.cid.tolist() == [0, 0]
+    c.strong = Namer({"star": "S", "sure": True})
+    tick(c, stars=(2, 0))
+    c.asks[frozenset({"S"})] = f = Future()
+    tick(c)
+    assert c.taken[0] == ["S"] and c.taken[1] == [] and c.by == {"S": "stars"} and c.cid.tolist() == [0, 0]
     f.set_result(other)
     tick(c)
     assert c.cid.tolist() == [1, 0] and c.chains[1]["star"] == "T" and c.chains[1]["key"] == frozenset({"S"})
+    assert "rose 1 times without" in c.notes(c.chains[0])
+
+
+class Namer:
+    def __init__(self, *answers):
+        self.answers, self.texts, self.images = list(answers), [], []
+
+    def ask(self, text, images=(), key=None, effort=None):
+        self.texts.append(text)
+        self.images.append(images)
+        f = Future()
+        f.set_result(self.answers.pop(0) if len(self.answers) > 1 else self.answers[0])
+        return f
 
 
 def test_repair():
@@ -104,9 +121,15 @@ def test_repair():
         {"text": "star grabbed", "kind": "counter", "counter": "stars", "gain": 1}, {"text": "post lower", "kind": "clip"}]}
     c = repair(a)
     assert [q["text"] for q in c["conditions"]] == ["Mario near the gate", "red coin", "post lower", "star grabbed"]
-    assert c["conditions"][1]["gain"] == 2 and c["conditions"][-1] == {"text": "star grabbed", "kind": "counter", "counter": "stars", "gain": 1}
+    assert c["conditions"][1]["gain"] == 2 and c["conditions"][-1] == {"text": "star grabbed", "kind": "counter", "counter": "stars", "gain": 1, "object": None}
     c = repair({"conditions": [{"text": f"c{k}", "kind": "frame"} for k in range(9)]})
-    assert len(c["conditions"]) == 9 and c["conditions"][-1] == STAR
+    assert len(c["conditions"]) == 10 and c["conditions"][-1] == dict(STAR, object=None)
+    c = repair({"star": "the key", "conditions": [{"text": "beside the boss", "kind": "frame"}, {"text": "the boss falls", "kind": "clip"}, {"text": "Mario holds the key up", "kind": "clip"}]})
+    assert [q["text"] for q in c["conditions"]] == ["beside the boss", "the boss falls", "Mario holds the key up"] and c["conditions"][-1]["kind"] == "clip"
+    c = repair({"conditions": [{"text": "the lid opens", "kind": "clip"}, {"text": "x", "kind": "frame"}]})
+    assert [q["kind"] for q in c["conditions"]] == ["clip", "frame", "counter"]
+    c = repair({"conditions": [{"text": f"c{k}", "kind": "frame"} for k in range(30)]})
+    assert len(c["conditions"]) == 16
 
 
 def test_parse():
@@ -230,6 +253,7 @@ def test_shaping_nets_zero_per_life():
             r.append(tick(c)[0][0])
         b.h[:], j.logit[0, 0] = 0.0, -9.0
         if life == 2:
+            c.asks[frozenset()] = other
             c.restart(0, other)
         r.append(tick(c, d=(life < 2, 0))[0][0])
         assert max(r) > 0.01 and abs(sum(0.998 ** k * x for k, x in enumerate(r))) < 1e-4, (life, r)
@@ -277,10 +301,11 @@ def test_unknown_object_registers_and_blocks(tmp_path):
     assert tick(c)[0][0] == pytest.approx(1.0)
 
 
-def test_labeller_boxes(tmp_path):
-    boxes = [{"box": [100, 60, 300, 260], "n": 1}, {"box": None, "n": 0}, {"box": [200, 100, 400, 300], "n": 1}, {"box": [1, 2, 3]}]
-    s2 = FakeS2([{"sample": k, "answers": [False]} for k in range(1, 5)], {"true": False}, boxes)
-    lab = Labeller(None, tmp_path / "store", "G", wait=0.0, rate=4, objects=tmp_path / "objects", compact=False)
+def test_labeller_boxes_follow_visibility(tmp_path):
+    boxes = [{"box": [100, 60, 300, 260], "n": 1}, {"box": None, "n": 0}, {"box": [200, 100, 400, 300], "n": 1}]
+    sheet = [{"sample": 1, "answers": [False, True]}, {"sample": 2, "answers": [False, True]}, {"sample": 3, "answers": [False, False]}, {"sample": 4, "answers": [False, None]}]
+    s2 = FakeS2(sheet, {"true": False}, boxes)
+    lab = Labeller(None, tmp_path / "store", "G", wait=0.0, rate=8, objects=tmp_path / "objects", compact=False)
     lab.s2, lab.focus = s2, 1.0
     frame = np.zeros((240, 320, 3), np.uint8)
 
@@ -289,43 +314,87 @@ def test_labeller_boxes(tmp_path):
         x[:, k] = 1
         return x
 
-    offer = lambda k, t: lab.offer(k, t, frame, cur(k), cur(k), "random", (("a", "frame"),))
-    offer(0, 0)
-    assert not lab.bq
+    offer = lambda k, t: lab.offer(k, t, frame, cur(k), cur(k), "random", (("a", "frame"),), ctx="C ")
     lab.want("red door", ["a"])
     for k in range(4):
         offer(k, k)
     lab.step()
+    assert s2.asked == ["sheet"] and "2. red door is visible in NOW" in s2.texts[0] and s2.texts[0].startswith("G\n\nC You label") and not lab.bq
     lab.step()
     o = lab.objs["red door"]
-    assert s2.asked == ["box", "box", "sheet", "sheet"] and len(lab.store) == 5 and '"red door" that is nearest to the avatar' in s2.texts[0]
-    assert [(r["src"], r["box"]) for r in o["rows"]] == [("env0:0", (50, 30, 150, 130)), ("env1:1", None)] and lab.nbox("red door") == 1
-    lab.sent.clear()
-    offer(0, 9)
+    assert [nm for _, nm in lab.bq] == [] and s2.asked[1:] == ["box", "box"] and '"red door" that is nearest to the avatar' in s2.texts[1]
+    assert [(r["src"], r["box"]) for r in o["rows"]] == [("env2:2", None)] and len(lab.store) == 4
     lab.step()
-    lab.step()
-    assert s2.asked[4:] == ["box", "box", "sheet"] and lab.calls["box"] == 4
-    assert [(r["src"], r["box"]) for r in o["rows"]][2:] == [("env0:9", (100, 50, 200, 150))] and lab.nbox("red door") == 2
+    assert sorted((r["src"], r["box"]) for r in o["rows"]) == [("env0:0", (50, 30, 150, 130)), ("env1:1", None), ("env2:2", None)] and lab.nbox("red door") == 1
+    assert o["nulls"] in (0, 1) and lab.calls["nulls"] == 2 and all("cur" not in r for r in o["rows"])
     lab.save()
     back = Labeller(None, tmp_path / "store", objects=tmp_path / "objects", compact=False)
     rows = back.objs["red door"]["rows"]
-    assert [(r["src"], r["box"]) for r in rows] == [(r["src"], r["box"]) for r in o["rows"]] and back.nbox("red door") == 2 and back.pending() == ["red door"]
-    assert np.array_equal(rows[2]["cur"], cur(0)) and rows[2]["jpg"] == o["rows"][2]["jpg"]
-    offer(1, 10)
+    assert sorted((r["src"], r["box"]) for r in rows) == sorted((r["src"], r["box"]) for r in o["rows"]) and back.pending() == ["red door"] and back.store[0]["ctx"] == "C "
+    s2.sheet = [{"sample": 1, "answers": [False, True]}]
+    offer(0, 9)
     o["fit"] = True
-    offer(2, 11)
-    assert not lab.bq and not lab.pending()
+    lab.sent.clear()
+    lab.step()
+    assert "visible" not in s2.texts[-1] and not lab.pending()
+
+
+def test_box_scheduler_is_not_pinned_by_an_invisible_object():
+    class S2:
+        def __init__(self):
+            self.boxes = {"seen": 0, "ghost": 0}
+
+        def ask(self, text, frames=(), key=None, **kw):
+            f = Future()
+            if key == "box":
+                name = "ghost" if '"ghost"' in text else "seen"
+                self.boxes[name] += 1
+                f.set_result({"box": None if name == "ghost" else [100, 60, 300, 260], "n": 1})
+            else:
+                f.set_result([{"sample": k, "answers": [False, True, True]} for k in range(1, 5)])
+            return f
+
+    s2 = S2()
+    lab = Labeller(None, rate=8, wait=0.0, inflight=1000, boxes=0.5)
+    lab.s2 = s2
+    lab.want("seen", ["a"])
+    lab.want("ghost", ["a"])
+    frame, cur = np.zeros((240, 320, 3), np.uint8), np.zeros((300, 8), np.float16)
+    for round_ in range(60):
+        lab.sent.clear()
+        for k in range(4):
+            lab.offer(k, round_ * 4 + k, frame, cur, cur, "random", (("a", "frame"),))
+        for _ in range(12):
+            lab.step()
+    assert s2.boxes["seen"] >= 150 and 5 <= s2.boxes["ghost"] < s2.boxes["seen"] / 3, s2.boxes
+    assert lab.objs["ghost"]["nulls"] >= 5 and lab.nbox("seen") == s2.boxes["seen"]
 
 
 def test_object_rows_cap_drops_oldest_boxless():
     lab = Labeller(None, ocap=2, compact=False)
     lab.want("door")
-    s = {"cur": np.zeros((300, 8), np.float16), "now": np.zeros((240, 320, 3), np.uint8), "f": np.zeros(8, np.float32)}
+    s = {"now": np.zeros((240, 320, 3), np.uint8), "f": np.zeros(8, np.float32)}
     for k, b in enumerate((None, [100, 60, 300, 260], None, [0, 0, 20, 20])):
         f = Future()
         f.set_result({"box": b})
         lab.finish(f, "box", (dict(s, src=f"env0:{k}"), "door"))
-    assert [r["src"] for r in lab.objs["door"]["rows"]] == ["env0:1", "env0:3"] and lab.pending() == ["door"]
+    assert [r["src"] for r in lab.objs["door"]["rows"]] == ["env0:1", "env0:3"] and lab.pending() == ["door"] and lab.objs["door"]["nulls"] == 0
+
+
+def test_store_evicts_by_chain_age_and_keeps_negatives():
+    lab = Labeller(None, cap=6)
+    lab.live = {"B"}
+    cur = np.zeros((300, 8), np.float16)
+    for k in range(4):
+        lab.commit({"now": None, "before": None, "cur": cur, "prev": cur, "lab": {"a": 1}, "why": "random", "ctx": "A", "src": f"env0:{k}", "conds": (("a", "frame"),)})
+    for k in range(4, 12):
+        lab.commit({"now": None, "before": None, "cur": cur, "prev": cur, "lab": {"a": int(k % 2 == 0)}, "why": "random", "ctx": "B", "src": f"env0:{k}", "conds": (("a", "frame"),)})
+    srcs = [s["src"] for s in lab.store]
+    assert len(lab.store) == 6 and not any(s["ctx"] == "A" for s in lab.store) and srcs == [f"env0:{k}" for k in range(6, 12)]
+    for k in range(12, 20):
+        lab.commit({"now": None, "before": None, "cur": cur, "prev": cur, "lab": {"a": 1}, "why": "random", "ctx": "B", "src": f"env0:{k}", "conds": (("a", "frame"),)})
+    neg = [s["src"] for s in lab.store if s["lab"]["a"] == 0]
+    assert len(lab.store) == 6 and len(neg) == 3 and lab.stats()["negatives"] == 3
 
 
 def scene(rng, h=None, r=8, col=10):
@@ -336,16 +405,23 @@ def scene(rng, h=None, r=8, col=10):
     return x.reshape(300, 8).astype(np.float16)
 
 
-def test_detector_fit_and_pay(tmp_path):
+def test_detector_fit_and_pay(tmp_path, monkeypatch):
     torch.manual_seed(0)
     rng, n = np.random.default_rng(0), 16
     c = Chain(n, chain=OBJ, run=tmp_path, device="cpu", base=0.0, lag=2, embedder=eye, flip=None, compact=False)
     c.top = 2.0
     c.set(Fake(n))
     o = c.lab.objs["the red door"]
+
+    def blob(x):
+        b = __import__("io").BytesIO()
+        np.save(b, x)
+        return b.getvalue()
+
+    monkeypatch.setattr("couch.agent.chain.patches", lambda jpgs, device, fallback=None, chunk=256: [np.load(__import__("io").BytesIO(b)) for b in jpgs])
     for k in range(200):
         h, r, col = (rng.uniform(16, 64), int(rng.integers(4, 15)), int(rng.integers(1, 19))) if k % 3 == 0 else (None, 0, 0)
-        o["rows"].append({"cur": scene(rng, h, r, col), "box": (col * 16.0, r * 16 + 8 - h, col * 16 + 16.0, r * 16 + 8.0) if h else None, "src": f"env{k % 8}:{k * 600}", "jpg": b"", "saved": False})
+        o["rows"].append({"box": (col * 16.0, r * 16 + 8 - h, col * 16 + 16.0, r * 16 + 8.0) if h else None, "src": f"env{k % 8}:{k * 600}", "jpg": blob(scene(rng, h, r, col)), "saved": False})
     called = []
     c.detectors = lambda: called.append(1)
     assert c.refit() is None and called == [1]
@@ -353,7 +429,7 @@ def test_detector_fit_and_pay(tmp_path):
     c.detectors(need=80, steps=10)
     assert not o["fit"] and o["report"]["f1"] is None and c.names == []
     c.detectors(steps=120, batch=16, lr=3e-3)
-    assert o["fit"] and o["report"]["f1"] >= 0.8 and c.names == ["the red door"] and (tmp_path / "objects" / o["slug"] / "head.pt").exists()
+    assert o["fit"] and o["rows"] == [] and o["report"]["f1"] >= 0.8 and c.names == ["the red door"] and (tmp_path / "objects" / o["slug"] / "head.pt").exists()
     step = lambda h: c(torch.from_numpy(np.stack([scene(rng, h) for _ in range(n)])), np.zeros((n, 240, 320, 3), np.uint8), {}, np.zeros(n, bool), np.ones(n, bool))[0].mean()
     step(None)
     assert c.chains[0]["obj"].tolist() == [0, -2, -1, -1] and c.lab.pending() == ["the thing"]
@@ -367,7 +443,7 @@ class VerifyS2:
     def __init__(self):
         self.jobs = []
 
-    def ask(self, text, frames=(), key=None):
+    def ask(self, text, frames=(), key=None, effort=None):
         f = Future()
         self.jobs.append((key, text, [x.copy() for x in frames], f))
         return f
@@ -514,7 +590,7 @@ def test_verify_counters_and_chain_change_drop_pending():
     c.lab.step()
     s2.jobs[0][3].set_result({"true": True})
     c.lab.step()
-    c.cid[0] = c.add(dict(CHAIN, star="T"), frozenset())
+    c.cid[0] = c.asks[frozenset()] = c.add(dict(CHAIN, star="T"), frozenset())
     assert tick(c)[4] == [] and c.stage[0] == 0 and c.pending[0] is None
 
 
@@ -599,7 +675,15 @@ def test_verify_only_next_two_grounded_conditions():
     for _ in range(3):
         tick(c)
     c.lab.step()
-    assert '"b"' in s2.jobs[-1][1]
+    assert '"a"' in s2.jobs[-1][1] and c.pending[0][1] == 0
+    s2.jobs[-1][3].set_result({"true": True})
+    c.lab.step()
+    tick(c)
+    assert c.stage[0] == 1
+    for _ in range(3):
+        tick(c)
+    c.lab.step()
+    assert '"b"' in s2.jobs[-1][1] and c.pending[0][1] == 1
 
 
 def test_clip_verify_compares_with_anchor_and_same_object_steps_skip():
@@ -699,35 +783,123 @@ def test_many_detectors():
 
 def test_taken_persists(tmp_path):
     c = Chain(2, chain=CHAIN, run=tmp_path, device="cpu", base=0.0, embedder=eye)
+    c.strong = Namer({"star": "S", "sure": True})
     tick(c, stars=(0, 0))
     assert not (tmp_path / "taken.json").exists()
     tick(c, stars=(1, 0))
-    assert json.loads((tmp_path / "taken.json").read_text()) == {"envs": [["S"], []], "stars": [1, 0]}
-    back = Chain(2, chain=CHAIN, run=tmp_path, device="cpu", base=0.0, embedder=eye)
-    assert back.taken == [frozenset({"S"}), frozenset()] and back.chains[0]["key"] in (frozenset({"S"}), frozenset())
+    tick(c, stars=(1, 0))
+    assert json.loads((tmp_path / "taken.json").read_text()) == {"envs": [["S"], []], "by": {"S": "stars"}, "stars": [1, 0]}
+    back = Chain(2, chain=None, run=tmp_path, device="cpu", base=0.0, embedder=eye)
+    assert back.taken == [["S"], []] and back.by == {"S": "stars"} and back.chains[0]["star"] == "S" and back.chains[0]["key"] == frozenset()
+    assert len((tmp_path / "chains.jsonl").read_text().splitlines()) == 2
+    (tmp_path / "chains.jsonl").unlink()
+    with pytest.raises(RuntimeError):
+        Chain(2, chain=None, run=tmp_path, device="cpu", base=0.0, embedder=eye)
 
 
 def test_star_is_named_by_system2(tmp_path):
-    class Namer:
-        def __init__(self, a):
-            self.a, self.texts = a, []
-
-        def ask(self, text, images=(), key=None, effort=None):
-            self.texts.append(text)
-            f = Future()
-            f.set_result(self.a)
-            return f
-
-    for a, want in (({"star": "Big Bob-omb on the Summit", "sure": True}, {"Big Bob-omb on the Summit"}), ({"star": "X", "sure": False}, {"S"})):
+    for a, want, rises in (({"star": "Big Bob-omb on the Summit", "sure": True}, ["Big Bob-omb on the Summit"], 0), ({"star": "X", "sure": False}, [], 1)):
         c = Chain(2, chain=CHAIN, run=tmp_path, device="cpu", base=0.0, lag=1, embedder=eye, verify=True)
         c.strong = Namer(a)
         tick(c, stars=(0, 0))
         tick(c, stars=(0, 0))
         tick(c, stars=(1, 0))
         tick(c, stars=(1, 0))
-        assert c.taken[0] == frozenset(want) and "it was trying to take" in c.strong.texts[0]
-        assert json.loads((tmp_path / "taken.json").read_text())["envs"][0] == sorted(want)
+        assert c.taken[0] == want and "it was working toward" in c.strong.texts[0] and c.chains[0]["rises"] == rises
+        assert json.loads((tmp_path / "taken.json").read_text())["envs"][0] == want
         (tmp_path / "taken.json").unlink()
+
+
+def test_progress_read_rebuilds_taken_and_count_drop_forgets_newest(tmp_path):
+    c = Chain(2, chain=CHAIN, run=tmp_path, device="cpu", base=0.0, lag=1, embedder=eye, verify=True)
+    c.taken[0], c.by = ["S", "Q"], {"S": "stars", "Q": "stars"}
+    tick(c, stars=(2, 0))
+    c.strong = Namer({"shown": True, "level": "L", "earned": ["R", "s"], "unearned": ["Q"]})
+    for _ in range(30):
+        tick(c, stars=(2, 0))
+    c(torch.zeros(2, 300, 8), np.zeros((2, 240, 320, 3), np.uint8), {"stars": np.array([2, 0]), "entry": np.array([True, False])}, np.zeros(2, bool), np.ones(2, bool))
+    assert len(c.strong.images) == 1 and "ending just before the avatar entered" in c.strong.texts[0]
+    tick(c, stars=(2, 0))
+    assert c.taken[0] == ["S", "R"] and c.by["R"] == "listed" and c.lost == 1 and c.key(0) == frozenset({"S", "R"})
+    tick(c, d=(1, 0), stars=(-1, -1))
+    tick(c, stars=(1, 0))
+    assert c.taken[0] == ["S"] and c.smax[0] == 1 and c.lost == 2
+    tick(c, d=(1, 0), stars=(-1, -1))
+    tick(c, stars=(5, 0))
+    assert c.taken[0] == ["S"] and c.smax[0] == 5 and "4 counted rewards are not in the earned list" in c.notes(c.chains[0])
+
+
+def test_stall_reauthors_without_keep(tmp_path):
+    c = Chain(2, chain=CHAIN, run=tmp_path, device="cpu", base=0.0, embedder=eye, stall=0.5)
+    c.set(Fake(2))
+    s2 = VerifyS2()
+    c.s2 = s2
+    for _ in range(10):
+        tick(c)
+    assert c.chains[0]["ticks"] == 20 and s2.jobs == []
+    c.chains[0]["ticks"] = 18010
+    tick(c)
+    assert len(s2.jobs) == 1 and s2.jobs[0][0] == "author" and "REVISION" not in s2.jobs[0][1] and "no new condition reached for 0.5 env-hours" in s2.jobs[0][1]
+    tick(c)
+    assert len(s2.jobs) == 1 and c.cid.tolist() == [0, 0]
+    s2.jobs[0][3].set_result(dict(CHAIN, star="T"))
+    tick(c)
+    assert c.cid.tolist() == [1, 1] and c.chains[1]["star"] == "T" and c.chains[1]["key"] == frozenset()
+
+
+def test_clip_terminal_earns_and_authors_next(tmp_path):
+    key_chain = {"star": "the key", "where": "lair", "why": "", "conditions": [
+        {"text": "a", "kind": "frame", "counter": None, "gain": None, "object": None},
+        {"text": "b", "kind": "clip", "counter": None, "gain": None, "object": None}]}
+    c = Chain(2, chain=key_chain, run=tmp_path, device="cpu", base=0.0, lag=2, embedder=eye, verify=True, cool=1, gamma=1.0, earn=50.0)
+    j, s2 = Fake(2), VerifyS2()
+    c.set(j)
+    c.lab.s2 = s2
+    assert c.pay(c.chains[0], 1) == 50.0 and c.chains[0]["conditions"][-1]["kind"] == "clip"
+    j.logit[0, 1] = 9
+    for _ in range(4):
+        tick(c)
+    c.lab.step()
+    assert s2.jobs == [] and c.pending[0] is None
+    j.logit[0, 0] = 9
+    c.strong, c.strong_min = Strong({"true": True}), 1000.0
+    tick(c)
+    c.lab.step()
+    assert len(s2.jobs) == 1 and '"a"' in s2.jobs[0][1]
+    s2.jobs[0][3].set_result({"true": True})
+    c.lab.step()
+    tick(c)
+    assert c.stage[0] == 1
+    j.logit[0, 0] = -9
+    tick(c)
+    c.lab.step()
+    assert len(s2.jobs) == 2 and '"b"' in s2.jobs[1][1]
+    s2.jobs.pop(0)
+    s2.jobs[0][3].set_result({"true": True})
+    c.lab.step()
+    assert c.pending[0][3].sample is not None
+    tick(c)
+    assert c.strong.asked == 1
+    out = tick(c)
+    assert out[4] == [(0, 3, 50.0, True)] and c.taken[0] == ["the key"] and c.by["the key"] == "clip" and c.taken[1] == []
+    c.strong, c.s2 = None, s2
+    assert json.loads((tmp_path / "taken.json").read_text())["envs"] == [["the key"], []]
+    tick(c)
+    assert s2.jobs[-1][0] == "author" and "Already earned: the key" in s2.jobs[-1][1] and "NEXT THING THE GAME LETS IT EARN" in s2.jobs[-1][1]
+    s2.jobs[-1][3].set_result(dict(CHAIN, star="T"))
+    tick(c)
+    assert c.cid.tolist() == [1, 0] and c.chains[1]["key"] == frozenset({"the key"})
+
+
+def test_terminal_clip_needs_verification():
+    key_chain = {"star": "the key", "where": "lair", "why": "", "conditions": [
+        {"text": "a", "kind": "frame", "counter": None, "gain": None},
+        {"text": "b", "kind": "clip", "counter": None, "gain": None}]}
+    c = Chain(2, chain=key_chain, device="cpu", base=0.0, lag=2, embedder=eye)
+    j = Fake(2)
+    c.set(j)
+    j.logit[:, 1] = 9
+    assert all(tick(c)[0][0] == 0 for _ in range(8)) and c.taken == [[], []] and c.stage.tolist() == [0, 0]
 
 
 def test_close_still_closes(tmp_path):
@@ -845,7 +1017,7 @@ def test_strip_uses_only_frames_after_the_anchor():
     assert c.strip(0, None, frame[0], 75) is None
 
 
-def test_later_object_needs_an_earlier_object_seen_recently():
+def test_later_object_needs_an_earlier_object_this_life():
     c, j, s2 = verifying(cool=1)
     a, b = Box(2), Box(2)
     b.text = "the other thing"
@@ -866,8 +1038,65 @@ def test_later_object_needs_an_earlier_object_seen_recently():
     c.lab.step()
     assert 1 in c.anchor[0] and c.pending[0] is not None and len(s2.jobs) == 1 and '"b"' in s2.jobs[0][1]
     assert c.chained(0, c.chains[0], 1) and c.chained(0, c.chains[0], 0)
-    c.t += 10
+    c.t += 1000
+    assert c.chained(0, c.chains[0], 1)
+    tick(c, d=(1, 0))
     assert not c.chained(0, c.chains[0], 1) and c.chained(0, c.chains[0], 0)
+    c.paid[0].add(0)
+    assert c.chained(0, c.chains[0], 1)
+
+
+def test_two_area_chain_verifies_and_earlier_is_the_previous_fire():
+    two = {"star": "S", "where": "castle then course", "why": "", "conditions": [
+        {"text": "door", "kind": "frame", "counter": None, "gain": None, "object": "the door"},
+        {"text": "switch", "kind": "frame", "counter": None, "gain": None, "object": "the switch"},
+        {"text": "pressed", "kind": "clip", "counter": None, "gain": None, "object": "the switch"},
+        STAR]}
+    c = Chain(1, chain=two, device="cpu", base=0.0, lag=2, embedder=eye, verify=True, cool=1, gamma=1.0, recent=5)
+    c.follow = 5
+    j, s2 = Fake(1), VerifyS2()
+    j.texts, j.thr, j.logit = ["door", "switch", "pressed"], np.array([0.5] * 3), torch.full((1, 3), -9.0)
+    c.set(j)
+    c.lab.s2 = s2
+    door, switch = Box(1), Box(1)
+    door.text, switch.text = "the door", "the switch"
+    c.spots, c.names, c.pw = [door, switch], [door.text, switch.text], 0.0
+    c.chains[0]["obj"] = c.index(c.chains[0]["conditions"])
+    frame, patches = np.zeros((1, 240, 320, 3), np.uint8), torch.zeros(1, 300, 8)
+
+    def step(v, d=False):
+        frame.fill(v)
+        patches.fill_(v)
+        return c(patches, frame, {}, [d], [True])
+
+    door.h[:] = 96.0
+    j.logit[0, 0] = 9
+    step(1)
+    c.lab.step()
+    assert len(s2.jobs) == 1 and '"door"' in s2.jobs[0][1]
+    s2.jobs[0][3].set_result({"true": True})
+    c.lab.step()
+    step(2)
+    assert c.stage[0] == 1 and 0 in c.fired[0] and np.all(c.fired[0][0][0] == 1)
+    door.h[:], j.logit[0, 0] = 0.0, -9
+    for v in range(3, 60):
+        step(v)
+    switch.h[:] = 96.0
+    j.logit[0, 1] = 9
+    step(60)
+    c.lab.step()
+    assert c.pending[0] is not None and c.pending[0][1] == 1 and '"switch"' in s2.jobs[-1][1]
+    s2.jobs[-1][3].set_result({"true": True})
+    c.lab.step()
+    step(61)
+    assert c.stage[0] == 2 and np.all(c.fired[0][1][0] == 60)
+    j.logit[0, 1], j.logit[0, 2] = -9, 9
+    for v in range(62, 66):
+        step(v)
+    s = c.lab.verifies[-1]
+    assert s["conds"] == (("pressed", "clip"),) and np.all(s["before"] == 60) and np.all(s["prev"] == 60) and c.follows(0, c.chains[0], 2, c.head[1])
+    c.t += 100
+    assert not c.follows(0, c.chains[0], 2, c.head[1])
 
 
 def test_consequence_clip_follows_its_pose():
@@ -888,3 +1117,59 @@ def test_consequence_clip_follows_its_pose():
     assert c.pending[0] is not None and c.pending[0][1] == 1
     c.t += 10
     assert not c.follows(0, c.chains[0], 1, c.head[1]) and c.follows(0, c.chains[0], 0, c.head[1])
+
+
+def test_ungrounded_condition_pays_through_the_look():
+    c, j, s2 = verifying(cool=1)
+    c.spots, c.names = [], []
+    c.chains[0]["obj"] = np.array([-2, -2, -1, -1])
+    c.chains[0]["conditions"][0]["object"] = c.chains[0]["conditions"][1]["object"] = "the new thing"
+    j.logit[0, 0] = 9
+    tick(c)
+    c.lab.step()
+    assert len(s2.jobs) == 1 and "first find the new thing itself" in s2.jobs[0][1]
+    s2.jobs[0][3].set_result({"true": True})
+    c.lab.step()
+    out = tick(c)
+    assert out[4] == [(0, 1, 2.0, True)] and c.stage[0] == 1
+    j.logit[0, 0], j.logit[0, 1] = -9, 9
+    for _ in range(3):
+        tick(c)
+    c.lab.step()
+    assert c.pending[0] is not None and c.pending[0][1] == 1 and '"b"' in s2.jobs[-1][1]
+
+
+def test_counter_condition_uses_uncapped_rise():
+    c, j = rig()
+    c.chains[0]["conditions"][2]["gain"] = 5
+    out = c(torch.zeros(2, 300, 8), np.zeros((2, 240, 320, 3), np.uint8), {"picks": np.array([3, 3]), "rise": np.array([5, 4])}, np.zeros(2, bool), np.ones(2, bool))
+    assert out[0].tolist() == [8, 0] and out[3].tolist() == [3, 0]
+    out = c(torch.zeros(2, 300, 8), np.zeros((2, 240, 320, 3), np.uint8), {"picks": np.array([0, 3])}, np.zeros(2, bool), np.ones(2, bool))
+    assert out[0].tolist() == [0, 0]
+
+
+def test_strong_future_travels_with_the_verify_future():
+    c = strong_rig({"true": True})
+    f = c.pending[0][3]
+    tick(c)
+    assert isinstance(getattr(f, "strong", None), tuple) and c.strong.asked == 1
+    c.cid[0] = c.asks[frozenset()] = c.add(dict(CHAIN, star="T"), frozenset())
+    out = tick(c)
+    assert out[4] == [] and (c.pending[0] is None or c.pending[0][0] == 1) and f.strong is not None and c.stage[0] == 0 and c.strong.asked == 1
+
+
+def test_each_sample_carries_its_chain_context():
+    c, j = rig()
+    s2 = FakeS2([{"sample": 1, "answers": [False, False]}], {"true": False})
+    c.lab.s2, c.lab.wait = s2, 0.0
+    other = c.add(dict(CHAIN, star="T", where="elsewhere"), frozenset())
+    c.asks[frozenset()] = 0
+    c.base = 1.0
+    tick(c)
+    c.lab.step()
+    assert len(s2.texts) == 1 and 'objective is "S" in course' in s2.texts[0]
+    c.asks[frozenset()] = other
+    tick(c)
+    tick(c)
+    c.lab.step()
+    assert 'objective is "T" in elsewhere' in s2.texts[-1] and c.lab.live == {c.chains[other]["context"]}

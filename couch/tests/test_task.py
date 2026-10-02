@@ -445,3 +445,23 @@ def test_fly_background_learner(tmp_path, monkeypatch):
     rows = [json.loads(l) for l in open(tmp_path / "log.jsonl") if '"update"' in l]
     assert ppo.updates >= 3 and ppo.updates - 1 <= len(rows) <= ppo.updates and all(acted)
     assert any(not torch.equal(before[k], v) for k, v in net.state_dict().items())
+
+
+def test_blue_coin_rise_reaches_the_chain_uncapped(tmp_path):
+    T = 60
+    w = World(1, T)
+    w.course[:, 0] = True
+    w.coins[20:, 0] = 5
+    q, R, _, _ = run(w, T, log=tmp_path / "v.jsonl", cap=3, jump=4)
+    hits = np.flatnonzero(R[:, 0] > 0)
+    assert hits.tolist() == [10, 25] and R[25, 0] == 3
+    w.t = 25
+    q2 = Task(1, w.read, tmp_path / "v2.jsonl", arm=10, gamma=1.0, cap=3, jump=4)
+    rises, picks, entries = [], [], []
+    for t in range(T):
+        w.t = t
+        q2(None, w.frames(), None, w.done[t])
+        rises.append(int(q2.hud["rise"][0]))
+        picks.append(int(q2.hud["picks"][0]))
+        entries.append(bool(q2.hud["entry"][0]))
+    assert rises[25] == 5 and picks[25] == 3 and sum(rises) == 5 and sum(picks) == 3 and entries.index(True) == 9 and sum(entries) == 1
