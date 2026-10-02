@@ -90,10 +90,20 @@ Rounds 4-5 (after the final Codex/Opus rechecks of a49beed; commits e0fba00 and 
   a caption; a duplicate sure name credits the chain's objective only in the same area; a condition text reused by a live chain for a different
   object gets the object appended (one Judge column per statement). Prints and strong-look image writes never kill the loop; late-star memory
   is kept at the star's tick.
-- Declined: the stall clock resets on any counter rise; the referee reads lives changes too; program versions are not bound to the chain they
-  were written for (the pool cap and retirement bound the cost). Known remaining per-game piece: the HUD reader's prompt and scene schema
-  (couch/agent/hud.py READ, SCENES) are SM64's; deriving the HUD schema from the brief is the open item from the limit audit, it does not block
-  SM64 stars (AGENTS.md allows a per-game adapter and brief; the owner decides whether this piece must move into couch/configs before the run).
+Rounds 6-7 (Codex Astra's fresh audit of 5627034 found NO CEILING but six bugs; the Opus auditor kept C2 open on timing; commits 36f4b00..7fd53f5):
+  kept reads of the objective are event-driven: when the step before the terminal fires, a FLIP read compares a stored EARLIER frame of this life
+  (an earlier step's fired frame, else the object's first clear view) with NOW in one strong read (false then true arms and votes), then NOW reads
+  at +10 s and +60 s give the second vote; the arming and the objective's votes clear at every visit end; kept replies carry the request's chain
+  and visit and stale ones are ignored; an earned name's fact is admitted only after two agreeing true reads. A retired program version no longer
+  breaks the Coach (compact skips it, retirement records in their own file, a pool index for top/live); a failed name answer counts as an unnamed
+  rise instead of crashing; error prints never throw on a full disk; a confirmation beyond both PPO rollouts still reaches the archived segment's
+  returns; a referee change rejected by the cooldown or answered without the counter is retried.
+  Auditors' last verdicts on this tree: Opus (three rounds): NO CEILING FOUND at 7fd53f5 (C4 not a star ceiling, a placement issue); Codex Astra (fresh thread, three rounds): NO CEILING FOUND at 5627034, rechecked through 57afbab; its last launch blocker (the flip read's baseline shadowing the batched before frames) is fixed in 107b595 with a regression test. pytest: 187 passed.
+- Declined: the stall clock resets on any counter rise (Astra agrees); the referee reads lives changes too (Astra agrees); program versions are
+  not bound to the chain they were written for (Astra agrees; the pool index bounds the cost). Known remaining per-game piece: the HUD reader's
+  prompt and scene schema (couch/agent/hud.py READ, SCENES) are SM64's; both auditors agree it is not an SM64-star ceiling; it breaks AGENTS.md's
+  placement rule (adapter + brief only) and the fix is a move into couch/configs or the adapter with no behaviour change: the owner decides whether
+  it must happen before the run.
 Done next: two independent models re-run the audit on this HEAD. If they find no ceiling: the ONE run below. Not to do: JEV/Clef, new
 architectures, replay tweaks, hand-edited chains, anything in "Not to restart".
 NEXT RUN (pre-registered; owner decides the budget): two arms x 24 envs from runs/p3/b/best_1546.pt (upgraded to the full pad) with
