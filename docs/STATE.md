@@ -63,6 +63,9 @@ Sol xhigh and Astra xhigh audited the tree independently; both: NO. Verified def
   the unrevised chain3 (13:55-15:30: 10 pounds, 4 releases, 2 reached the star). Timed revisions swap the goal texts S1 is
   conditioned on and reset recognisers; a revision must be gated on evidence and keep reached texts. 17:50: both arms back on
   chain3, --revise 0. Releases so far: 11; three reached the spot under the star (e04_00027, e00_00028, e05_00032).
+- 19:15: P2 runs frontier exploration (--frontier 0.2, code 04c470b, ../agent_run61): an env at the furthest chain stage any env
+  has reached samples with floor 0.2 (elsewhere 0.002), so Mario under the star tries random A/Z combinations (a backflip
+  reaches it). Release #12 (P2 e14_00039) came within 256 of the star. P3 control without it.
 - Disk filled to 0 bytes at 08:15 and crashed both arms; episode frames of finished runs and an old learn cache were deleted.
 - Releases so far (eval telemetry): 3 (P2b e08_00011, P3 e05_00007, P3 e19_00010); after each Mario never came within 660 units of
   the star (drops into the pit, learned route back up). Relaunch with lookahead 2 so the star's condition/potential is live once seen.
