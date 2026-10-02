@@ -306,41 +306,6 @@ def test_fly_verification_before_update(tmp_path, monkeypatch, pipe):
     assert not any("late_missed" in row for row in (tmp_path / "log.jsonl").read_text().splitlines())
 
 
-def test_fly_base_acts_off_objective(tmp_path):
-    from couch.agent.play import fly
-    from couch.agent.policy import Policy
-    from couch.agent.ppo import PPO
-
-    torch.manual_seed(1)
-    T, n = 120, 3
-    w = World(n, T)
-    w.course[40:, 0] = True
-    w.done[60, 1] = True
-    env = FakeEnv(w, tmp_path, T)
-    net = Policy(BUTTONS, torch.zeros(768), torch.randn(768, 8) * 0.05, emb=16, hid=32)
-    base = Policy(BUTTONS, torch.zeros(768), torch.randn(768, 8) * 0.05, emb=16, hid=32).eval()
-    ppo = PPO(net, T=32)
-    q = Task(n, w.read, tmp_path / "visits.jsonl", arm=10)
-    rec = {"net": [], "base": []}
-    sn, sb = net.sample, base.sample
-    net.sample = lambda *a: rec["net"].append(sn(*a)) or rec["net"][-1]
-    base.sample = lambda *a: rec["base"].append(sb(*a)) or rec["base"][-1]
-    on, rows = [], []
-    active, add = q.active, ppo.add
-    q.active = lambda: on.append(active().copy()) or on[-1]
-    ppo.add = lambda *a, **k: rows.append((np.array(a[8]), np.array(k["far"]))) or add(*a, **k)
-    fly(env, tmp_path, 5, net, film=1, device="cpu", eyes=Eyes(), ppo=ppo, task=q, base=base, own=1.0)
-    sent = np.stack(env.sent)[:, :, :6]
-    mine, theirs = torch.stack(rec["net"]).numpy(), torch.stack(rec["base"]).numpy()
-    act = np.stack(on)[:len(sent)]
-    m = act.copy()
-    m[60:, 1] = True
-    assert (sent[~m] == theirs[:len(sent)][~m]).all() and (sent[m] == mine[:len(sent)][m]).all() and act[:, 0].any() and (~m).any() and not act[:, 1].any()
-    learn, far = (np.stack(x) for x in zip(*rows))
-    np.testing.assert_array_equal(learn, m[:len(rows)])
-    np.testing.assert_array_equal(far, ~act[:len(rows)])
-
-
 def test_coins_pay_once_per_episode(tmp_path):
     T, g = 160, 0.998
     w = World(1, T)
@@ -465,3 +430,45 @@ def test_blue_coin_rise_reaches_the_chain_uncapped(tmp_path):
         picks.append(int(q2.hud["picks"][0]))
         entries.append(bool(q2.hud["entry"][0]))
     assert rises[25] == 5 and picks[25] == 3 and sum(rises) == 5 and sum(picks) == 3 and entries.index(True) == 9 and sum(entries) == 1
+
+
+def test_referee_overrides_the_reader_and_credits_the_rise_late(tmp_path):
+    from concurrent.futures import Future
+
+    from couch.agent.hud import Referee
+
+    class S2:
+        def __init__(self):
+            self.asked, self.answer = [], None
+
+        def ask(self, text, images, key=None, effort=None):
+            self.asked.append((text, images[0].shape))
+            f = Future()
+            if self.answer is not None:
+                f.set_result(self.answer)
+            self.pending = f
+            return f
+
+    T = 80
+    w = World(1, T)
+    w.course[:, 0] = True
+    w.stars[:, 0] = 9
+    w.stars[30:, 0] = 1
+    w.lives[50:, 0] = 2
+    s2 = S2()
+    ref = Referee(s2, cool=5)
+    q = Task(1, w.read, tmp_path / "v.jsonl", arm=10, gamma=1.0, referee=ref)
+    R, late, stars = [], [], []
+    for t in range(T):
+        w.t = t
+        if t == 45:
+            s2.pending.set_result([{"frame": 1, "stars": 10, "lives": 4, "coins": 0, "hud": ["lives", "coins", "stars"]}])
+        if t == 62:
+            s2.pending.set_result([{"frame": 1, "stars": 10, "lives": 2, "coins": 0, "hud": ["lives", "coins", "stars"]}])
+        R.append(q(None, w.frames(), None, w.done[t])[0][0])
+        late.append(int(q.hud["late"][0]))
+        stars.append(int(q.hud["stars"][0]))
+    assert len(s2.asked) == 2 and "read the heads-up display" in s2.asked[0][0] and s2.asked[0][1][2] == 3
+    assert stars[38] == 9 and stars[39] == 1 and stars[45] == 10 and stars[79] == 10 and q.smax[0] == 10
+    assert np.flatnonzero(np.array(R) >= 50).tolist() == [45] and late[45] == 6 and sum(late) == 6
+    assert q.val["lives"][0] == 2 and ref.stats() == {"referee_calls": 2, "referee_changed": 1, "referee_pending": 0}

@@ -289,3 +289,106 @@ def test_carry_save_on_equal_stars(tmp_path):
     assert not new.exists()
     carry_save(src, new)
     assert saved_stars(new) == 1
+
+
+def valid_save(path, stars, tag=0):
+    f = bytearray(0x38)
+    f[12:12 + stars], f[40] = b"\x01" * stars, tag
+    f[0x34:0x36] = b"AD"
+    f[0x36:0x38] = (sum(f[:0x36]) & 0xFFFF).to_bytes(2, "little")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(bytes(f))
+    return bytes(f)
+
+
+def test_fresher_and_sync_saves(tmp_path):
+    from couch.adapter.fleet import SAVE, fresher, sync_saves
+
+    class Fleet:
+        n = 2
+
+        def __init__(self):
+            self.resets = []
+
+        def _reset(self, j):
+            self.resets.append(j)
+
+    old, new = tmp_path / "old", tmp_path / "new"
+    a = valid_save(old / "sim0" / SAVE, 3, 1)
+    valid_save(new / "sim0" / SAVE, 2, 2)
+    valid_save(old / "sim1" / SAVE, 1, 3)
+    valid_save(new / "sim1" / SAVE, 1, 3)
+    assert fresher(old / "sim0" / SAVE, new / "sim0" / SAVE) and not fresher(old / "sim1" / SAVE, new / "sim1" / SAVE)
+    assert not fresher(new / "sim0" / SAVE, old / "sim0" / SAVE) and not fresher(tmp_path / "none", new / "sim0" / SAVE) and fresher(old / "sim0" / SAVE, tmp_path / "none")
+    fleet = Fleet()
+    assert sync_saves(old, new, fleet) == [0] and fleet.resets == [0] and (new / "sim0" / SAVE).read_bytes() == a
+    assert sync_saves(old, new, fleet) == [] and fleet.resets == [0]
+
+
+def test_worker_carries_a_save_written_after_the_spare_booted(tmp_path, monkeypatch):
+    import multiprocessing as mp
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from couch.adapter import fleet as fl
+    from couch.adapter.fleet import SAVE, TELEM
+
+    fleets = []
+
+    class Sim:
+        def __init__(self, d):
+            self.d, self.frame = d, type("F", (), {"rgb": np.zeros((4, 6, 3), np.uint8)})()
+            self.booted = (d / SAVE).read_bytes() if (d / SAVE).exists() else None
+            self.telem = b"\0" * TELEM.itemsize
+
+        def set_pad(self, a):
+            pass
+
+        def acks(self):
+            return []
+
+        def get_frame(self):
+            return self.frame
+
+    class Fleet:
+        def __init__(self, m, d, seed, framebuffer, adapters, exe):
+            time.sleep(0.05)
+            self.n, self.d, self.resets = m, Path(d), []
+            self.sims = [Sim(self.d / f"sim{j}") for j in range(m)]
+            self.pool = ThreadPoolExecutor(m)
+            fleets.append(self)
+
+        def telem(self):
+            return np.zeros(self.n, TELEM)
+
+        def send(self, full):
+            pass
+
+        def _reset(self, j):
+            self.resets.append(j)
+            self.sims[j] = Sim(self.d / f"sim{j}")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(fl, "Fleet", Fleet)
+    monkeypatch.setattr(fl.sm64_process, "kill_children_with_parent", lambda: None)
+    n, fb = 1, (6, 4)
+    bufs = (mp.RawArray("B", n * 6 * 4 * 3), mp.RawArray("B", n * TELEM.itemsize), mp.RawArray("i", n * 2), mp.RawArray("B", n), mp.RawArray("B", n))
+    a, b = mp.Pipe()
+    old = valid_save(tmp_path / "w0a" / "sim0" / SAVE, 1, 1)
+    t = threading.Thread(target=fl._work, args=(0, 0, 1, n, str(tmp_path), 0, fb, (0,), "exe", 3, 3, (0, 0), [0, 1], [25, 2], bufs, b), daemon=True)
+    t.start()
+    assert a.recv() > 0 and len(fleets) == 1 and fleets[0].sims[0].booted == old
+    a.send(-1)
+    a.recv()
+    time.sleep(0.3)
+    assert len(fleets) == 2 and fleets[1].sims[0].booted == old
+    new = valid_save(tmp_path / "w0a" / "sim0" / SAVE, 2, 7)
+    for _ in range(2):
+        a.send(-1)
+        a.recv()
+    assert np.frombuffer(bufs[3], np.bool_)[0]
+    assert fleets[1].resets == [0] and fleets[1].sims[0].booted == new and (tmp_path / "w0b" / "sim0" / SAVE).read_bytes() == new
+    a.send(None)
+    t.join(5)

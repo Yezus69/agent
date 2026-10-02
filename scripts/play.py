@@ -149,15 +149,17 @@ def arguments():
     p.add_argument("--shards", type=int, default=8)
     p.add_argument("--episode-ticks", type=int, default=3600)
     p.add_argument("--adapters", default="0")
-    p.add_argument("--buttons", default="A,B,Z")
+    p.add_argument("--buttons", default="A,B,Z,C_LEFT,C_RIGHT,C_UP,C_DOWN", help="the adapter's pad; a checkpoint with fewer buttons is upgraded (new buttons start unpressed, old outputs exact)")
     p.add_argument("--exe")
     p.add_argument("--no-stagger", action="store_true")
     p.add_argument("--stride", type=int, default=5)
     p.add_argument("--babble", type=float, default=0.0)
-    p.add_argument("--policy", required=True)
+    p.add_argument("--policy", help="checkpoint to play or learn from (with --resume: the run's policy.pt)")
     p.add_argument("--temperature", type=float, default=1.0)
-    p.add_argument("--base", help="frozen policy that acts outside a course visit in the lives the learner does not own there (--own); the learner's own off-course ticks train with the strong KL --beta-off")
-    p.add_argument("--own", type=float, default=0.5, help="with --base: share of lives in which the learner also acts outside a course visit")
+    p.add_argument("--prior-every", type=int, default=50, help="PPO updates between snapshots of the KL prior (the trust region follows the learner; 0 = frozen at the start)")
+    p.add_argument("--resume", action="store_true", help="continue a run: policy, judge, chain, stores, objects, memory, programs and the earned list come from --run")
+    p.add_argument("--retain", type=int, default=40, help="episode files kept per env (older ones are deleted)")
+    p.add_argument("--disk-min", type=float, default=10.0, help="GB of free disk below which recording stops (the loop never does)")
     p.add_argument("--stay", type=float, default=0.0, help="near the objective each control factor repeats the previous tick's value with this probability (inside the policy distribution; PPO's log-probs include it)")
     p.add_argument("--frontier", type=float, default=0.0, help="exploration floor while an env stands at the furthest chain stage any env has reached in this chain (Go-Explore: explore hardest at the frontier)")
     p.add_argument("--floor", type=float, default=0.0, help="every button keeps at least this press probability and the stick this share of uniform choice, inside the policy's own distribution (PPO's log-probs include it)")
@@ -181,7 +183,9 @@ def arguments():
     p.add_argument("--delay", type=int, default=0, help="lock-step only: apply each pad this many ticks late (real-time latency proxy)")
     p.add_argument("--brief", default="couch/configs/sm64.yaml")
     p.add_argument("--hold", type=float, default=0.0, help="lock-step only: repeat the previous pad with this probability per env and tick (real-time late decisions proxy)")
-    p.add_argument("--chain", help="task: System 2's condition chain json (or 'ask': System 2 writes it from the brief); its conditions pay staged rewards through System 1's judge heads and their text is the policy's goal")
+    p.add_argument("--chain", help="task: System 2's condition chain json (or 'ask': System 2 writes it from the brief, or the run's last chain with --resume); its conditions pay staged rewards through System 1's judge heads and their text is the policy's goal")
+    p.add_argument("--stall", type=float, default=48.0, help="chain: env-hours without a new condition reached after which System 2 is asked for a fresh chain (free to change the objective)")
+    p.add_argument("--earn", type=float, default=100.0, help="chain: reward when the chain's final condition is a strong-verified clip of a kept change (a key, a switch, a boss); a counter terminal is paid by --star")
     p.add_argument("--distill", type=float, default=0.0, help="program: a verified reward of at least this, credited to a program attempt, makes S1 self-imitate that attempt's ticks (0 = programs never teach S1)")
     p.add_argument("--ahead", type=int, default=0, help="chain: probes, verifications and the approach also cover the first condition of this many next objects (so a step that skips the current object's unverifiable ones can still be seen)")
     p.add_argument("--strong", help="chain: a stronger System 2 model (e.g. gpt-6-astra) must also confirm, on the same frame, every verified frame condition paying >= --strong-min before it pays or advances the chain")
@@ -215,6 +219,11 @@ if __name__ == "__main__":
         p.error("--pipe is lock-step only and does not combine with --delay or --hold")
     if args.learn and not args.task:
         p.error("--learn needs --task")
+    if args.resume:
+        run = Path(args.run)
+        args.policy = args.policy if args.policy and Path(args.policy).exists() else str(run / "policy.pt")
+        args.judge = args.judge or (str(run / "judge.pt") if (run / "judge.pt").exists() else None)
+        args.chain = args.chain or ("ask" if (run / "chains.jsonl").exists() else None)
     if args.chain and not args.task:
         p.error("--chain needs --task")
     if args.verify and not args.chain:
@@ -238,17 +247,25 @@ if __name__ == "__main__":
         from couch.agent.signals import warm
 
         warm("cuda")
+    if not args.policy:
+        p.error("--policy is required (or --resume with a policy.pt in --run)")
     env = make_env(args, run)
     miles = watch = Milestones(run, env.n)
     try:
-        net = Policy.upgrade(args.policy, 64, "cuda") if args.chain and Policy.load(args.policy).cfg["goal"] != 64 else Policy.load(args.policy, "cuda")
+        cfg = Policy.load(args.policy).cfg
+        goal = 64 if args.chain else cfg["goal"]
+        net = Policy.upgrade(args.policy, goal, env.buttons, "cuda") if cfg["goal"] != goal or tuple(cfg["buttons"]) != tuple(env.buttons) else Policy.load(args.policy, "cuda")
         net.path = str(Path(args.policy).resolve())
         net.floor, net.stay, net.frontier = args.floor, args.stay, args.frontier
-        ppo = task = None
+        ppo = task = strong = None
         if args.learn:
             from couch.agent.ppo import PPO
 
-            ppo = PPO(net, T=args.rollout, lr=args.lr, beta_off=args.beta_off, gamma=args.gamma, lag=int(args.verify or args.realtime), teach_w=args.teach_w, memory=run / "memory", shuffle=args.shuffle_memory, H=1024)
+            ppo = PPO(net, T=args.rollout, lr=args.lr, beta_off=args.beta_off, gamma=args.gamma, lag=int(args.verify or args.realtime), teach_w=args.teach_w, memory=run / "memory", shuffle=args.shuffle_memory, H=1024, prior_every=args.prior_every)
+        if args.strong and not args.no_s2:
+            from couch.agent.s2 import S2
+
+            strong = S2(model=args.strong, log=str(run / "strong.jsonl"), timeout=180.0, workers=6)
         if args.task:
             from couch.agent.hud import Reader
             from couch.agent.reward import Task
@@ -269,13 +286,17 @@ if __name__ == "__main__":
                 from couch.agent.spot import Spot
 
                 approach = Spot(args.approach, "cuda")
-            relabel = None
+            relabel = referee = None
             if args.hud_refit and not args.no_s2:
                 from couch.agent.hud import Relabel
                 from couch.agent.s2 import S2
 
                 relabel = Relabel(S2(log=str(run / "hud_s2.jsonl"), timeout=120.0), [x.split(":") for x in args.hud_base.split(",")], run / "hud", every=args.hud_refit)
-            task = Task(env.n, Reader(args.task), run / "visits.jsonl", shuffle=args.shuffle_coins, approach=approach, approach_w=args.approach_w, relabel=relabel, **w)
+            if strong is not None:
+                from couch.agent.hud import Referee
+
+                referee = Referee(strong, relabel)
+            task = Task(env.n, Reader(args.task), run / "visits.jsonl", shuffle=args.shuffle_coins, approach=approach, approach_w=args.approach_w, relabel=relabel, referee=referee, **w)
         chain = None
         if args.chain:
             import yaml
@@ -286,7 +307,7 @@ if __name__ == "__main__":
             s2 = None if args.no_s2 else S2(log=str(run / "s2.jsonl"), timeout=90.0, workers=24)
             chain = Chain(env.n, s2, yaml.safe_load(Path(args.brief).read_text())["brief"].strip(), run, None if args.chain == "ask" else args.chain, args.judge,
                           [x for x in args.stores.split(",") if x], share=[x for x in args.share.split(",") if x], objects=[x for x in args.objects.split(",") if x], rate=0 if args.no_s2 else args.rate, seed=args.seed, pw=args.pw, ph=args.ph, verify=args.verify, probe=args.probe, warm=True, ahead=args.ahead,
-                          strong=S2(model=args.strong, log=str(run / "strong.jsonl"), timeout=180.0, workers=6) if args.strong and not args.no_s2 else None, strong_min=args.strong_min)
+                          strong=strong, strong_min=args.strong_min, stall=args.stall, earn=args.earn)
         program = None
         if args.program or args.program_src:
             import yaml
@@ -303,7 +324,7 @@ if __name__ == "__main__":
             if coach and not program.versions:
                 coach.request(program)
         out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=watch, ppo=ppo, task=task, save=args.learn, delay=args.delay, hold=args.hold, babble=args.babble,
-                  chain=chain, refit=0.0 if args.no_s2 else args.refit, revise=0.0 if args.no_s2 else args.revise, base=Policy.load(args.base, "cuda") if args.base else None, own=args.own, background=args.realtime, pipe=args.pipe, restart=args.restart if args.task else 0, distill=args.distill, program=program)
+                  chain=chain, refit=0.0 if args.no_s2 else args.refit, revise=0.0 if args.no_s2 else args.revise, background=args.realtime, pipe=args.pipe, restart=args.restart if args.task else 0, distill=args.distill, program=program, retain=args.retain, disk_min=args.disk_min)
         if chain is not None:
             chain.close()
         if args.realtime:

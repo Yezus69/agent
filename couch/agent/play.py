@@ -86,32 +86,37 @@ class Babble:
 
 
 class Recorder:
-    def __init__(self, run, n, film, stride=5, tags=None):
+    def __init__(self, run, n, film, stride=5, tags=None, keep=40):
         self.path = Path(run) / "episodes"
         self.path.mkdir(parents=True, exist_ok=True)
-        self.n, self.film, self.stride, self.tags = n, film, stride, tags or {}
+        self.n, self.film, self.stride, self.tags, self.keep, self.off = n, film, stride, tags or {}, keep, False
         self.pool, self.saver = ThreadPoolExecutor(8), ThreadPoolExecutor(1)
         self.ep = np.array([1 + max([int(p.stem.split("_")[1]) for p in self.path.glob(f"e{i:02d}_?????.npz")], default=-1) for i in range(n)])
         self.rows = [[] for _ in range(n)]
         self.frames = [[] for _ in range(n)]
 
     def decision(self, i, tick, scene, target, frame):
-        self.rows[i].append((tick, scene, target, self.pool.submit(jpeg, frame.copy()), float(frame[::4, ::4].mean())))
+        if not self.off:
+            self.rows[i].append((tick, scene, target, self.pool.submit(jpeg, frame.copy()), float(frame[::4, ::4].mean())))
 
     def frame(self, i, tick, pad, frame, babble=False):
-        self.frames[i].append((tick, pad, self.pool.submit(cvjpeg, frame.copy()), babble))
+        if not self.off:
+            self.frames[i].append((tick, pad, self.pool.submit(cvjpeg, frame.copy()), babble))
 
     def close(self, i, outcome):
-        self.saver.submit(self.save, self.rows[i], self.frames[i], self.path / f"e{i:02d}_{self.ep[i]:05d}.npz", outcome)
+        self.saver.submit(self.save, self.rows[i], self.frames[i], self.path / f"e{i:02d}_{self.ep[i]:05d}.npz", outcome, i)
         self.rows[i], self.frames[i] = [], []
         self.ep[i] += 1
 
-    def save(self, rows, frames, path, outcome):
+    def save(self, rows, frames, path, outcome, i=None):
         if not rows:
             return
         with open(path.with_suffix(".tmp"), "wb") as fh:
             self.write(rows, frames, fh, outcome)
         os.replace(path.with_suffix(".tmp"), path)
+        if self.keep and i is not None:
+            for old in sorted(self.path.glob(f"e{i:02d}_?????.npz"))[:-self.keep]:
+                old.unlink(missing_ok=True)
 
     def write(self, rows, frames, path, outcome):
         jp = [r[3].result() for r in rows]
@@ -130,7 +135,7 @@ def log(run, row):
         fh.write(json.dumps(row) + "\n")
 
 
-def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None, ppo=None, task=None, save=None, save_every=20, delay=0, hold=0.0, babble=0.0, chain=None, refit=0.0, revise=0.0, keep=600, snap=10.0, pipe=False, base=None, own=0.5, restart=0, program=None, distill=0.0, background=False):
+def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None, ppo=None, task=None, save=None, save_every=20, delay=0, hold=0.0, babble=0.0, chain=None, refit=0.0, revise=0.0, keep=600, snap=10.0, pipe=False, restart=0, program=None, distill=0.0, background=False, retain=40, disk_min=10.0):
     if pipe and (delay or hold):
         raise ValueError("pipe does not combine with delay or hold")
     if program is not None and (delay or hold):
@@ -142,7 +147,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
     assert tuple(net.buttons) == tuple(env.buttons), (net.buttons, env.buttons)
     actor = __import__("copy").deepcopy(net).eval() if ppo and background else net
     eyes = eyes or Eyes(dev, env.frame_hw, batch_size=n)
-    rec = Recorder(run, n, film, stride, {"policy": str(getattr(net, "path", "")), "temperature": temperature})
+    rec = Recorder(run, n, film, stride, {"policy": str(getattr(net, "path", "")), "temperature": temperature}, keep=retain)
     gen = torch.Generator(dev).manual_seed(seed)
     pad = np.zeros((n, len(env.factors)), np.int64)
     pad[:, 0] = 12
@@ -150,9 +155,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
     start = torch.tensor(pad[0, :1 + len(net.buttons)], device=dev)
     prev = start.repeat(n, 1)
     etick, done, lats, t0, blind, restarts = np.zeros(n, int), 0, [], time.time(), np.zeros(n, int), 0
-    mine, coin = np.zeros(n, bool), np.random.default_rng([seed, 11])
     hp, pending, fresh = h.clone(), None, True
-    hb = torch.zeros(1, n, base.cfg["hid"], device=dev) if base is not None else None
     goal, ev, stage, total, fitted, snapped, revised = None, np.zeros(n, bool), np.zeros(n, int), 0, time.time() - max(refit - 2, 0) * 60, time.time(), time.time()
     frames = env.step(pad)
     if pipe:
@@ -185,8 +188,6 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             dm = torch.as_tensor(d, device=dev)
             hpre, hppre = h, hp
             h, hp = h * ~dm[None, :, None], hp * ~dm[None, :, None]
-            hb = hb * ~dm[None, :, None] if hb is not None else None
-            mine = np.where(d, coin.random(n) < own, mine)
             prev = torch.where(dm[:, None], start, prev)
             seen = roundtrip(torch.from_numpy(frames).to(dev))
             patches, _ = eyes(seen)
@@ -226,10 +227,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             sy = torch.as_tensor(getattr(net, "stay", 0.0) * near, device=dev, dtype=torch.float32)
             act = net.sample(st, bt, temperature, gen, fl, prev, sy)
             active = np.asarray(task.active(), bool) if task else np.ones(n, bool)
-            own_mask = active | mine if base is not None else np.ones(n, bool)
-            if base is not None:
-                sb, bb, _, hb2 = base.step(base.tokens(patches), prev, None, hb)
-                act = torch.where(torch.as_tensor(own_mask, device=dev)[:, None], act, base.sample(sb, bb, temperature, gen))
+            own_mask = np.ones(n, bool)
             programmed, teach, teach_mask = np.zeros(n, bool), None, None
             if program is not None:
                 last_pad = [{"stick": int(p[0]), "buttons": [b for b, v in zip(buttons, p[1:]) if v]} for p in prev.cpu().numpy()]
@@ -239,6 +237,14 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             sync()
             c2 = time.perf_counter()
             if ppo:
+                if task:
+                    for i in np.flatnonzero(task.hud["late"] > 0):
+                        back = int(task.hud["late"][i])
+                        if ppo.late(i, back, task.star):
+                            r[i] -= task.star
+                            ppo.keep(i, keep, back, task.star)
+                        else:
+                            log(run, {"late_missed": {"env": int(i), "back": back, "reward": float(task.star), "star": True}})
                 ready = pending is not None and ppo.add(*pending, r, end | d, *pending_tail[:2], goal=pending_tail[2], event=ev, h=pending_tail[3], floor=pending_tail[4], stay=pending_tail[5], imitate=pending_tail[6], teach=pending_tail[7], teach_mask=pending_tail[8], far=pending_tail[9])
                 for i, back, reward, same in confirmations:
                     if not same:
@@ -270,6 +276,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     immediate = ev.copy()
                     for i, *_ in confirmations:
                         immediate[i] = task.hud["star"][i]
+                    immediate &= task.hud["late"] == 0
                     for i in np.flatnonzero((immediate & ((stage >= 2) | task.hud["star"])) | ((np.asarray(task.hud["picks"]) > 0) & near)):
                         ppo.keep(i, keep, 0, max(float(r[i]), 1.0))
                 if pending is not None and program is not None:
@@ -295,8 +302,6 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                 act = torch.as_tensor(pad[:, :act.shape[1]], device=dev, dtype=act.dtype)
             lv = torch.as_tensor(live, device=dev)
             h, prev = torch.where(lv[None, :, None], h2, h), torch.where(lv[:, None], act, prev)
-            if base is not None:
-                hb = torch.where(lv[None, :, None], hb2, hb)
             if ppo:
                 hp = torch.where(lv[None, :, None], hp2, hp)
             for i in range(n):
@@ -326,7 +331,11 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                 lats.extend(lat[np.isfinite(lat)].tolist())
             if time.time() - last >= 60:
                 last = time.time()
-                row = {"minutes": round((last - t0) / 60, 1), "episodes": done, "ticks": int(etick.sum()), "total": total, "tps": round(total / (last - t0), 1)}
+                free = __import__("shutil").disk_usage(run).free / 2 ** 30
+                if (free < disk_min) != rec.off:
+                    rec.off = free < disk_min
+                    log(run, {"disk_free_gb": round(free, 1), "recording": not rec.off})
+                row = {"minutes": round((last - t0) / 60, 1), "episodes": done, "ticks": int(etick.sum()), "total": total, "tps": round(total / (last - t0), 1), "disk_free_gb": round(free, 1)}
                 if chain is not None:
                     row |= {"chain": chain.stats()}
                     if refit and last - fitted >= refit * 60:

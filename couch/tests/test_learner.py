@@ -1,5 +1,6 @@
 import copy
 
+import numpy as np
 import pytest
 import torch
 
@@ -178,7 +179,7 @@ def rollout(ppo, T=6, B=2, explicit_h=True, on=True, far=None):
 
 def test_ppo_defaults():
     ppo = PPO(policy())
-    assert (ppo.gamma, ppo.lam, ppo.T, ppo.epochs, ppo.ent, ppo.clip, ppo.beta_on, ppo.beta_off, ppo.warm, ppo.aux_w, ppo.sil_w, ppo.H) == (0.998, 0.97, 128, 3, 0.003, 0.2, 0.02, 1.0, 3, 0.1, 0.2, 600)
+    assert (ppo.gamma, ppo.lam, ppo.T, ppo.epochs, ppo.ent, ppo.clip, ppo.beta_on, ppo.beta_off, ppo.warm, ppo.aux_w, ppo.sil_w, ppo.H, ppo.prior_every) == (0.998, 0.97, 128, 3, 0.003, 0.2, 0.02, 1.0, 3, 0.1, 0.2, 600, 50)
     assert ppo.opt.param_groups[0]["lr"] == 1e-4
     assert all(not p.requires_grad for p in ppo.prior.parameters())
 
@@ -512,3 +513,63 @@ def test_shuffle_fits_long_windows_and_zero_tier_is_safe(tmp_path):
     other = PPO(policy(), T=8, H=8, memory=tmp_path / "memory")
     ppo.saver = None
     assert other.gold == [] and other.serial == 0
+
+
+def test_upgrade_adds_buttons_with_exact_old_outputs(tmp_path):
+    parent = policy(64)
+    path = tmp_path / "parent.pt"
+    parent.save(path)
+    wide = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN")
+    up = Policy.upgrade(path, 64, wide, device="cpu")
+    assert up.buttons == wide and up.cfg["buttons"] == list(wide) and up.cfg["goal"] == 64
+    tok, prev, goal, h, _ = inputs(parent)
+    wide_prev = torch.cat([prev, torch.zeros(*prev.shape[:2], 2, dtype=prev.dtype)], -1)
+    with torch.no_grad():
+        s0, b0, v0, h0 = parent(tok, prev, goal, h)
+        s1, b1, v1, h1 = up(tok, wide_prev, goal, h)
+    assert torch.equal(s0, s1) and torch.equal(v0, v1) and torch.equal(h0, h1) and torch.equal(b0, b1[..., :5])
+    assert (torch.sigmoid(b1[..., 5:]) < 1e-6).all()
+    with pytest.raises(ValueError):
+        Policy.upgrade(path, 64, ("A", "B"), device="cpu")
+    both = Policy.upgrade(path, 16, wide, device="cpu")
+    assert both.cfg["goal"] == 16 and torch.count_nonzero(both.goal_in.weight) == 0
+    same = Policy.upgrade(path, device="cpu")
+    for k, v in parent.state_dict().items():
+        assert torch.equal(v, same.state_dict()[k])
+
+
+def test_prior_snapshots_every_n_updates():
+    ppo = PPO(policy(), T=6, epochs=1, warm=0, prior_every=2)
+    rollout(ppo)
+    ppo.update(torch.zeros(2))
+    assert any(not torch.equal(a, b) for a, b in zip(ppo.net.state_dict().values(), ppo.prior.state_dict().values()))
+    rollout(ppo)
+    ppo.update(torch.zeros(2))
+    for a, b in zip(ppo.net.state_dict().values(), ppo.prior.state_dict().values()):
+        assert torch.equal(a, b)
+    assert all(not p.requires_grad for p in ppo.prior.parameters())
+
+
+def test_gold_files_pruned_to_cap(tmp_path):
+    ppo = PPO(policy(), T=4, H=4, memory=tmp_path / "memory", gold=8.0, gold_cap=2, gold_len=2)
+    rollout(ppo, T=4, B=1)
+    for tier in (9.0, 30.0, 20.0, 40.0):
+        ppo.keep(0, 2, 0, tier)
+    ppo.saver.shutdown(wait=True)
+    names = sorted(f.name for f in (tmp_path / "memory").glob("*.npz"))
+    assert names == ["00030.0_000001.npz", "00040.0_000003.npz"] and [float(s["tier"]) for s in ppo.gold] == [30.0, 40.0]
+
+
+def test_recorder_keeps_newest_and_can_stop(tmp_path):
+    from couch.agent.play import Recorder
+
+    rec = Recorder(tmp_path, 1, film=0, keep=2)
+    for ep in range(4):
+        rec.decision(0, 0, "net", "", np.zeros((4, 6, 3), np.uint8))
+        rec.close(0, {})
+    rec.saver.shutdown(wait=True)
+    assert sorted(f.name for f in (tmp_path / "episodes").glob("*.npz")) == ["e00_00002.npz", "e00_00003.npz"]
+    rec.off = True
+    rec.decision(0, 0, "net", "", np.zeros((4, 6, 3), np.uint8))
+    rec.frame(0, 0, np.zeros(3), np.zeros((4, 6, 3), np.uint8))
+    assert rec.rows == [[]] and rec.frames == [[]]

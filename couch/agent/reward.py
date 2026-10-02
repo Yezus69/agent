@@ -24,24 +24,27 @@ def objective(s2, brief, log, counters=("coins", "stars", "lives", "health")):
 
 
 class Task:
-    def __init__(self, n, reader, log, coin=1.0, star=50.0, death=20.0, entry=5.0, cap=3, arm=50, off=10, dark=20, agree=3, sure=10, jump=30, shuffle=False, approach=None, approach_w=0.05, approach_cap=8.0, gamma=1.0, relabel=None):
-        self.reader, self.log, self.gamma, self.cbank, self.cbest, self.relabel = reader, log, gamma, np.zeros(n), np.zeros(n), relabel
+    def __init__(self, n, reader, log, coin=1.0, star=50.0, death=20.0, entry=5.0, cap=3, arm=50, off=10, dark=20, agree=3, sure=10, jump=30, shuffle=False, approach=None, approach_w=0.05, approach_cap=8.0, gamma=1.0, relabel=None, referee=None):
+        self.reader, self.log, self.gamma, self.cbank, self.cbest, self.relabel, self.referee = reader, log, gamma, np.zeros(n), np.zeros(n), relabel, referee
         self.approach, self.aw, self.acap, self.amax, self.near = approach, approach_w, approach_cap, np.zeros(n), np.zeros(n)
         self.coin, self.star, self.death, self.entry, self.cap, self.arm, self.off, self.dark, self.shuffle = coin, star, death, entry, cap, arm, off, dark, shuffle
         self.agree, self.jump = {"coins": agree, "stars": sure, "lives": sure}, jump
         self.on, self.black, self.seen_black, self.due, self.entered = (np.zeros(n, bool) for _ in range(5))
         self.onrun, self.offrun, self.high, self.bank = (np.zeros(n, int) for _ in range(4))
         self.prev = {k: np.full(n, -1) for k in self.agree}
+        self.rval = {k: np.full(n, -1) for k in self.agree}
         self.same = {k: np.zeros(n, int) for k in self.agree}
         self.val = {k: np.full(n, -1) for k in self.agree}
         self.smax, self.coins, self.clock = np.full(n, -1), np.full(n, -1), np.full(n, -1)
         self.t, self.at, self.picks, self.valid, self.starred = np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool)
         self.deaths, self.window = 0, []
-        self.hud = {"picks": np.zeros(n, int), "rise": np.zeros(n, int), "star": np.zeros(n, bool), "stars": np.full(n, -1), "entry": np.zeros(n, bool)}
+        self.hud = {"picks": np.zeros(n, int), "rise": np.zeros(n, int), "star": np.zeros(n, bool), "stars": np.full(n, -1), "entry": np.zeros(n, bool), "late": np.zeros(n, int)}
 
     def reset(self, i):
         for k in self.agree:
-            self.prev[k][i], self.val[k][i], self.same[k][i] = -1, -1, 0
+            self.prev[k][i], self.val[k][i], self.same[k][i], self.rval[k][i] = -1, -1, 0, -1
+        if self.referee is not None:
+            self.referee.override.pop(i, None)
         self.on[i], self.onrun[i], self.offrun[i], self.smax[i], self.bank[i], self.due[i], self.entered[i], self.coins[i] = False, 0, 0, -1, 0, False, False, -1
 
     def __call__(self, env, frames, patches, d):
@@ -67,6 +70,18 @@ class Task:
         for k, need in self.agree.items():
             self.same[k] = np.where((raw[k] == self.prev[k]) & (raw[k] >= 0), self.same[k] + 1, 1)
             new[k] = np.where(self.same[k] >= need, raw[k], self.val[k])
+        late = np.zeros(len(d), int)
+        if self.referee is not None:
+            for i, k, _, strong, back in self.referee.poll(self.clock):
+                if k == "stars" and strong > self.smax[i] >= 0:
+                    late[i] = back
+            raw_new = {k: new[k].copy() for k in self.referee.keys}
+            for k in self.referee.keys:
+                new[k] = np.array([self.referee.value(i, k, int(v)) for i, v in enumerate(new[k])])
+            for i in np.flatnonzero(~d & np.any([(raw_new[k] != self.rval[k]) & (raw_new[k] >= 0) & (self.rval[k] >= 0) for k in self.referee.keys], 0)):
+                self.referee.offer(int(i), frames[i], {k: int(new[k][i]) for k in self.referee.keys}, {k: int(raw_new[k][i]) for k in self.referee.keys}, int(self.clock[i]))
+            for k in self.referee.keys:
+                self.rval[k] = raw_new[k]
         self.black = frames[:, ::8, ::8].mean((1, 2, 3)) < self.dark
         c = np.asarray(v["course"], bool) & (raw["coins"] >= 0) & ~self.black & ~d
         self.onrun, self.offrun = np.where(c, self.onrun + 1, 0), np.where(c, 0, self.offrun + 1)
@@ -119,7 +134,7 @@ class Task:
             self.close(i, bool(dark[i]))
             new["coins"][i], raw["coins"][i], self.same["coins"][i] = -1, -1, 0
         self.val, self.prev = new, raw
-        self.hud = {"picks": np.asarray(picks, int).copy(), "rise": np.asarray(gained, int).copy(), "star": starev.copy(), "stars": new["stars"].copy(), "entry": start.copy()}
+        self.hud = {"picks": np.asarray(picks, int).copy(), "rise": np.asarray(gained, int).copy(), "star": starev.copy(), "stars": new["stars"].copy(), "entry": start.copy(), "late": np.where(starev, late, 0)}
         return r.astype(np.float32), stop | d, self.on.copy()
 
     def close(self, i, dark):
@@ -138,4 +153,4 @@ class Task:
         w, self.window, deaths, self.deaths = self.window, [], self.deaths, 0
         ticks = sum(x["ticks"] for x in w)
         return {"visits": len(w), "picks": sum(x["picks"] for x in w), "near": round(sum(x["near"] for x in w), 1), "picks_per_min": round(600 * sum(x["picks"] for x in w) / max(ticks, 1), 2), "coins_med": float(np.median([x["coins"] for x in w])) if w else None,
-                "coins_max": max((x["coins"] for x in w), default=None), "dark_ends": sum(x["dark"] for x in w), "hud_deaths": deaths, "stars": sum(x["star"] for x in w), "valid": round(float(np.mean([x["valid"] for x in w])), 3) if w else None}
+                "coins_max": max((x["coins"] for x in w), default=None), "dark_ends": sum(x["dark"] for x in w), "hud_deaths": deaths, "stars": sum(x["star"] for x in w), "valid": round(float(np.mean([x["valid"] for x in w])), 3) if w else None} | (self.referee.stats() if self.referee is not None else {})

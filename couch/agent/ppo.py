@@ -65,7 +65,7 @@ def future(event, done):
 
 
 class PPO:
-    def __init__(self, net, T=128, lr=1e-4, gamma=0.998, lam=0.97, clip=0.2, epochs=3, ent=0.003, beta_on=0.02, beta_off=1.0, warm=3, aux_w=0.1, sil_w=0.2, H=600, lag=0, teach_w=0.5, memory=None, gold=8.0, gold_cap=256, gold_len=256, shuffle=False):
+    def __init__(self, net, T=128, lr=1e-4, gamma=0.998, lam=0.97, clip=0.2, epochs=3, ent=0.003, beta_on=0.02, beta_off=1.0, warm=3, aux_w=0.1, sil_w=0.2, H=600, lag=0, teach_w=0.5, memory=None, gold=8.0, gold_cap=256, gold_len=256, shuffle=False, prior_every=50):
         if lag not in (0, 1):
             raise ValueError(lag)
         for m in net.modules():
@@ -82,7 +82,7 @@ class PPO:
         self.teach_w = teach_w
         self.history, self.rows, self.sil, self.gold = deque(), [], deque(), []
         self.history_bytes, self.sil_bytes, self.sil_cap, self.sil_limit = 0, 0, 400, 1_500_000_000
-        self.gold_min, self.gold_cap, self.gold_len, self.serial, self.shuffle = gold, gold_cap, gold_len, 0, shuffle
+        self.gold_min, self.gold_cap, self.gold_len, self.serial, self.shuffle, self.prior_every = gold, gold_cap, gold_len, 0, shuffle, prior_every
         self.memory, self.saver = Path(memory) if memory else None, ThreadPoolExecutor(1) if memory else None
         self.worker, self.results = None, deque()
         if self.memory is not None:
@@ -196,10 +196,12 @@ class PPO:
         self.gold.sort(key=lambda s: float(s["tier"]))
         del self.gold[:max(0, len(self.gold) - self.gold_cap)]
 
-    @staticmethod
-    def _save(seg, path):
+    def _save(self, seg, path):
         np.savez(path.with_suffix(".tmp.npz"), **{k: v.numpy() for k, v in seg.items()})
         path.with_suffix(".tmp.npz").replace(path)
+        files = sorted((f for f in self.memory.glob("*.npz") if re.fullmatch(r"\d+\.\d_\d+", f.stem)), key=lambda f: (-float(f.stem.split("_")[0]), f.stem))
+        for f in files[self.gold_cap:]:
+            f.unlink(missing_ok=True)
 
     def _load(self):
         files = [f for f in self.memory.glob("*.npz") if re.fullmatch(r"\d+\.\d_\d+", f.stem)]
@@ -312,4 +314,6 @@ class PPO:
             stats.update(self._imitate())
         self.net.eval()
         self.updates += 1
+        if self.prior_every and self.updates % self.prior_every == 0:
+            self.prior.load_state_dict(self.net.state_dict())
         return stats

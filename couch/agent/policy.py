@@ -77,11 +77,23 @@ class Policy(nn.Module):
         return net.to(device).eval()
 
     @classmethod
-    def upgrade(cls, path, goal=64, device="cpu"):
+    def upgrade(cls, path, goal=None, buttons=None, device="cpu"):
         parent = cls.load(path)
-        cfg = {**parent.cfg, "goal": goal}
-        net = cls(mean=parent.mean, W=parent.W, **cfg)
-        old = parent.state_dict()
+        goal = parent.cfg["goal"] if goal is None else goal
+        buttons = tuple(parent.buttons) if buttons is None else tuple(buttons)
+        if any(b not in buttons for b in parent.buttons):
+            raise ValueError((parent.buttons, buttons))
+        net = cls(buttons, parent.mean, parent.W, **{k: v for k, v in parent.cfg.items() if k in ("emb", "hid", "drop")}, goal=goal)
+        old, idx = parent.state_dict(), [buttons.index(b) for b in parent.buttons]
         net.load_state_dict({k: old[k] if k in old and old[k].shape == v.shape else v for k, v in net.state_dict().items()})
-        nn.init.zeros_(net.goal_in.weight)
+        with torch.no_grad():
+            if goal != parent.cfg["goal"]:
+                net.goal_in.weight.zero_()
+            if buttons != tuple(parent.buttons):
+                net.btn_in.weight.zero_()
+                net.btn_in.weight[:, idx] = old["btn_in.weight"]
+                net.btn.weight.zero_()
+                net.btn.weight[idx] = old["btn.weight"]
+                net.btn.bias.fill_(-20.0)
+                net.btn.bias[idx] = old["btn.bias"]
         return net.to(device).eval()

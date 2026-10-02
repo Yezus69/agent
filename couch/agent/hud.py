@@ -259,3 +259,49 @@ class Relabel:
         (self.out / "fits.json").write_text(json.dumps(self.fits))
         if ok:
             self.reader = new
+
+
+class Referee:
+    def __init__(self, s2, relabel=None, keys=("stars", "lives"), cool=100):
+        self.s2, self.relabel, self.keys, self.cool = s2, relabel, tuple(keys), cool
+        self.jobs, self.override, self.last, self.calls, self.changed = {}, {}, {}, 0, 0
+
+    def offer(self, i, frame, read, raw, clock):
+        if i in self.jobs or clock - self.last.get(i, -10 ** 9) < self.cool:
+            return
+        self.last[i] = clock
+        b = io.BytesIO()
+        Image.fromarray(np.ascontiguousarray(frame)).save(b, "JPEG", quality=90)
+        self.jobs[i] = (self.s2.ask(READ.format(n=1), [np.asarray(sheet([np.asarray(frame)]))], key="hud", effort="low"), dict(read), dict(raw), clock, f"ref{clock}:{i}", b.getvalue())
+        self.calls += 1
+
+    def poll(self, clock):
+        out = []
+        for i, (f, read, raw, t0, src, b) in list(self.jobs.items()):
+            if not f.done():
+                continue
+            del self.jobs[i]
+            try:
+                a = f.result()
+            except Exception:
+                a = None
+            rows = a if isinstance(a, list) else [a] if isinstance(a, dict) else []
+            o = rows[0] if rows and isinstance(rows[0], dict) else None
+            if o is None:
+                continue
+            if self.relabel is not None:
+                self.relabel.rows[src], self.relabel.jpgs[src], self.relabel.fresh = {q: o.get(q) for q in KEYS}, b, self.relabel.fresh + 1
+            for k in self.keys:
+                v = o.get(k)
+                if isinstance(v, (int, float)) and v >= 0 and int(v) != read[k]:
+                    self.override.setdefault(i, {})[k] = (raw[k], int(v))
+                    self.changed += 1
+                    out.append((i, k, read[k], int(v), int(clock[i] - t0)))
+        return out
+
+    def value(self, i, k, reader):
+        o = self.override.get(i, {}).get(k)
+        return o[1] if o is not None and o[0] == reader else reader
+
+    def stats(self):
+        return {"referee_calls": self.calls, "referee_changed": self.changed, "referee_pending": len(self.jobs)}

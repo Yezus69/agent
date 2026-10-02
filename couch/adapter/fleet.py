@@ -60,6 +60,22 @@ def carry_save(src, dst):
         Path(dst).write_bytes(Path(src).read_bytes())
 
 
+def fresher(src, dst):
+    src, dst = Path(src), Path(dst)
+    return src.exists() and (not dst.exists() or src.read_bytes() != dst.read_bytes()) and 0 <= saved_stars(src) >= saved_stars(dst)
+
+
+def sync_saves(old_dir, new_dir, fleet):
+    moved = []
+    for j in range(fleet.n):
+        src, dst = Path(old_dir) / f"sim{j}" / SAVE, Path(new_dir) / f"sim{j}" / SAVE
+        if fresher(src, dst):
+            carry_save(src, dst)
+            fleet._reset(j)
+            moved.append(j)
+    return moved
+
+
 class Fleet:
     def __init__(self, n, run_dir, seed, framebuffer=(320, 240), adapters=(None,), exe=sm64_process.STRICT_EXE):
         self.n = n
@@ -156,7 +172,7 @@ def _work(k, lo, hi, n, run_dir, seed, framebuffer, adapters, exe, first, episod
             fleet.sims[j].get_frame()
 
         list(fleet.pool.map(play, range(m)))
-        return fleet, time.perf_counter() - t0
+        return fleet, time.perf_counter() - t0, d
 
     def emit():
         for j, sim in enumerate(fleet.sims):
@@ -164,7 +180,7 @@ def _work(k, lo, hi, n, run_dir, seed, framebuffer, adapters, exe, first, episod
         telem[lo:hi] = fleet.telem()
 
     ep, spare, dt, left = 0, None, None, first
-    fleet, boot_s = boot(0)
+    fleet, boot_s, fdir = boot(0)
     try:
         emit()
         conn.send(boot_s)
@@ -197,7 +213,13 @@ def _work(k, lo, hi, n, run_dir, seed, framebuffer, adapters, exe, first, episod
                     if spare is None:
                         ep += 1
                         spare = pool.submit(boot, ep)
-            old, (fleet, boot_s), spare, left = fleet, spare.result(), None, episode_ticks
+            old, odir, (fleet, boot_s, fdir), spare, left = fleet, fdir, spare.result(), None, episode_ticks
+            try:
+                moved = sync_saves(odir, fdir, fleet)
+            except (OSError, EOFError, sm64_process.Sm64BridgeError) as error:
+                moved = f"failed ({error!r})"
+            if moved:
+                print(f"shard {k}: saves written after the spare booted carried into envs {moved}", flush=True)
             pool.submit(quiet_close, old)
             emit()
             conn.send(time.perf_counter() - now)
