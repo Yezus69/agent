@@ -416,7 +416,7 @@ class Labeller:
         self.path, self.objects, self.boxes, self.ocap = Path(path) if path else None, Path(objects) if objects else None, boxes, ocap
         self.q, self.bq, self.objs = {w: deque(maxlen=2 * queue if w == "random" else queue) for w in WHY}, deque(maxlen=2 * queue), {}
         self.focus, self.rng, self.banks, self.seen = focus, np.random.default_rng([seed, 43]), {}, set()
-        self.audits, self.looks, self.jobs, self.sent = deque(maxlen=64), deque(), [], deque()
+        self.audits, self.looks, self.jobs, self.sent = deque(maxlen=64), deque(maxlen=4 * queue), [], deque()
         self.verifies = deque()
         self.store, self.hist, self.conf, self.kinds = [], {}, {}, {}
         self.calls = {"sheet": 0, "look": 0, "audit": 0, "verify": 0, "box": 0, "failed": 0, "nulls": 0}
@@ -452,6 +452,8 @@ class Labeller:
         f = Future()
         with self.lock:
             self.verifies.append({"now": frame, "before": before, "cur": cur, "prev": prev, "why": "verify", "conds": (tuple(cond),), "ctx": ctx, "src": f"env{i}:{tick}", "t": time.time(), "lab": {}, "wait": 0, "fut": f, "obj": obj, "hold": hold, "seq": seq})
+            while len(self.verifies) > 2 * self.inflight:
+                self.verifies.popleft()["fut"].cancel()
         return f
 
     def decide(self, s, ok):
@@ -1050,7 +1052,7 @@ class Chain:
                 vs = {j: min(size[i, j] / self.ph, 1.0) for j in {int(c["obj"][k]) for k in nx if 0 <= c["obj"][k] < len(spots)}}
                 for j, v in vs.items():
                     if v >= 0.8 and j not in self.anchor[i] and self.chained(i, c, next(k for k in nx if c["obj"][k] == j)):
-                        self.anchor[i][j] = (np.array(frames[i]), patches[i].half().cpu().numpy(), self.t)
+                        self.anchor[i][j] = (np.array(frames[i]), patches[i].half().cpu().numpy().copy(), self.t)
                 self.near[i] = max(vs.values(), default=0.0)
                 self.phi[i] = vs.get(int(c["obj"][nx[0]]), 0.0) if nx else 0.0
                 r[i] += self.gamma * (self.bank[i] + self.pw * self.phi[i]) - p0
@@ -1081,7 +1083,7 @@ class Chain:
         c["reached"][k] += 1
         if k + 1 > c["best"]:
             c["best"], c["best_tick"] = k + 1, c["ticks"]
-        p = None if patch is None else patch.half().cpu().numpy() if torch.is_tensor(patch) else np.asarray(patch)
+        p = None if patch is None else patch.half().cpu().numpy().copy() if torch.is_tensor(patch) else np.asarray(patch)
         self.fired[i][k] = (None if frame is None else np.array(frame), p, self.t)
         self.last_fire[i, k] = self.t
 
@@ -1206,7 +1208,7 @@ class Chain:
         if not conds:
             return
         b = before[i].copy() if before is not None and self.age[i] > self.lag else None
-        args = (i, self.t, np.array(frames[i]), patches[i].half().cpu().numpy(), prev[i].half().cpu().numpy())
+        args = (i, self.t, np.array(frames[i]), patches[i].half().cpu().numpy().copy(), prev[i].half().cpu().numpy().copy())
         seq = None
         if why == "verify":
             o = int(c["obj"][k])

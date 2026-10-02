@@ -1173,3 +1173,22 @@ def test_each_sample_carries_its_chain_context():
     tick(c)
     c.lab.step()
     assert 'objective is "T" in elsewhere' in s2.texts[-1] and c.lab.live == {c.chains[other]["context"]}
+
+
+def test_verify_queue_is_capped_and_evicted_futures_cancel():
+    lab = Labeller(None, inflight=2)
+    frame, cur = np.zeros((240, 320, 3), np.uint8), np.zeros((300, 8), np.float16)
+    fs = [lab.verify(0, t, ("a", "frame"), frame, cur, cur) for t in range(6)]
+    assert len(lab.verifies) == 4 and fs[0].cancelled() and fs[1].cancelled() and not fs[2].cancelled()
+    lab.looks.extend([(None, "a", "frame")] * 600)
+    assert len(lab.looks) == 512
+
+
+def test_samples_do_not_alias_the_tick_patches():
+    c, j = rig()
+    c.base = 1.0
+    big = torch.zeros(2, 300, 8)
+    tick(c, patches=big)
+    s = c.lab.q["random"][0]
+    big.fill_(7)
+    assert s["cur"].max() == 0 and s["prev"].max() == 0 and not np.shares_memory(s["cur"], big.numpy())
