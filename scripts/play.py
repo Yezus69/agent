@@ -203,6 +203,7 @@ def arguments():
     p.add_argument("--rho", type=float, default=0.5)
     p.add_argument("--revise-program", type=float, default=20.0, help="minutes between program revisions; 0 disables")
     p.add_argument("--teach-w", type=float, default=0.5)
+    p.add_argument("--shuffle-memory", action="store_true", help="control: every success kept in the permanent memory is replaced by an earlier window of the same length from the same env, ending before the event")
     p.add_argument("--program-model", default="gpt-6.1-sol")
     return p
 
@@ -247,7 +248,7 @@ if __name__ == "__main__":
         if args.learn:
             from couch.agent.ppo import PPO
 
-            ppo = PPO(net, T=args.rollout, lr=args.lr, beta_off=args.beta_off, gamma=args.gamma, lag=int(args.verify or args.realtime), teach_w=args.teach_w)
+            ppo = PPO(net, T=args.rollout, lr=args.lr, beta_off=args.beta_off, gamma=args.gamma, lag=int(args.verify or args.realtime), teach_w=args.teach_w, memory=run / "memory", shuffle=args.shuffle_memory)
         if args.task:
             from couch.agent.hud import Reader
             from couch.agent.reward import Task

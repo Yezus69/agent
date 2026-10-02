@@ -293,16 +293,16 @@ def test_fly_verification_before_update(tmp_path, monkeypatch, pipe):
         captured.append(torch.stack([row[5] for row in buf]))
         return update(v, buf, h0, hp0, rows)
 
-    def spy_keep(i, n):
-        kept.append((i, n, ppo.history[1]["r"].item()))
-        return keep(i, n)
+    def spy_keep(i, n, back=0, tier=1.0):
+        kept.append((i, n, back, tier, ppo.history[1]["r"].item()))
+        return keep(i, n, back, tier)
 
     ppo._update, ppo.keep = spy_update, spy_keep
     monkeypatch.setattr("couch.agent.play.roundtrip", lambda frames: frames)
     fly(env, tmp_path, 1, net, film=0, device="cpu", eyes=Eyes(), ppo=ppo, task=q, chain=chain, pipe=pipe)
     assert captured[0][:, 0].tolist() == [0, 7, 0, 0]
-    assert kept == [(0, 600, 7)]
-    assert ppo.sil[0]["r"].tolist() == [0, 7, 0, 0, 0, 0, 0, 0]
+    assert kept == [(0, 600, 6, 7.0, 7)]
+    assert ppo.sil[0]["r"].tolist() == [0, 7] and float(ppo.sil[0]["tier"]) == 7
     assert not any("late_missed" in row for row in (tmp_path / "log.jsonl").read_text().splitlines())
 
 

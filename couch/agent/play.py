@@ -208,7 +208,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     for i in np.flatnonzero(blind >= restart):
                         env.request(i)
                         blind[i], restarts = 0, restarts + 1
-            wins = []
+            wins, program_pay = [], np.zeros(n)
             if program is not None and task:
                 for i, back, reward, same in confirmations:
                     a = program.credit(i, ptick - back - 1, reward)
@@ -217,7 +217,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                 for i in np.flatnonzero((task.hud["picks"] > 0) | task.hud["star"]):
                     reward = task.coin * task.hud["picks"][i] + task.star * task.hud["star"][i]
                     a = program.credit(int(i), ptick - 1, reward)
-                    program_hits[i] = bool(a) and reward > 0
+                    program_hits[i], program_pay[i] = bool(a) and reward > 0, reward
                     if a and distill and task.hud["star"][i]:
                         wins.append((i, a))
             st, bt, v, h2 = actor.step(tok, prev, goal, h)
@@ -244,7 +244,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     if not same:
                         continue
                     if ppo.late(i, back, reward):
-                        ppo.keep(i, keep)
+                        ppo.keep(i, keep, back, reward)
                     else:
                         log(run, {"late_missed": {"env": int(i), "back": int(back), "reward": float(reward)}})
                 if ready:
@@ -264,16 +264,17 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     for i, *_ in confirmations:
                         immediate[i] = task.hud["star"][i]
                     for i in np.flatnonzero((immediate & ((stage >= 2) | task.hud["star"])) | ((np.asarray(task.hud["picks"]) > 0) & near)):
-                        ppo.keep(i, keep)
+                        ppo.keep(i, keep, 0, max(float(r[i]), 1.0))
                 if pending is not None and program is not None:
                     for i in np.flatnonzero(program_hits):
-                        ppo.keep(i, keep)
+                        ppo.keep(i, keep, 0, max(float(program_pay[i]), 1.0))
                     rows = list(ppo.history)
                     for i, a in wins:
-                        end = a["end"] if a["end"] is not None else ptick - 1
-                        for t in range(max(a["start"], ptick - len(rows)), min(end, ptick - 1) + 1):
+                        end = min(a["end"] if a["end"] is not None else ptick - 1, ptick - 1)
+                        for t in range(max(a["start"], ptick - len(rows)), end + 1):
                             rows[len(rows) - (ptick - t)]["imitate"][i] = True
-                        ppo.keep(i, min(len(rows), ptick - a["start"]))
+                        if end >= a["start"] and ptick - 1 - end < len(rows):
+                            ppo.keep(i, min(len(rows) - (ptick - 1 - end), end - a["start"] + 1), ptick - 1 - end, max(float(a["outcome"]), 1.0))
                 if fresh:
                     ppo.start(hpre, hppre)
                     fresh = False

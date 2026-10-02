@@ -127,19 +127,30 @@ def test_see_plain_coordinates():
     json.dumps(seen)
 
 
+class FakeS2:
+    def __init__(self, answers=None):
+        self.calls, self.threads, self.asked, self.answers = 0, 0, [], answers
+
+    def thread(self):
+        self.threads += 1
+        return f"t{self.threads}"
+
+    def ask(self, text, frames, thread=None, effort=None):
+        from concurrent.futures import Future
+        self.calls += 1
+        self.asked.append((thread, text))
+        f = Future()
+        a = self.answers.pop(0) if self.answers else {"source": "import os" if self.calls == 1 else SOURCE}
+        f.set_result(a)
+        return f
+
+    def close(self):
+        pass
+
+
 def test_coach_retry_and_competing_versions(tmp_path):
-    from concurrent.futures import Future
     from couch.agent.coach import Coach
-    class S2:
-        def __init__(self):
-            self.calls = 0
-        def ask(self, text, frames, effort):
-            self.calls += 1
-            f = Future()
-            f.set_result({"source": "import os" if self.calls == 1 else SOURCE})
-            return f
-        def close(self):
-            pass
+    S2 = FakeS2
     s2 = S2()
     coach = Coach(s2, "brief", None, BUTTONS)
     r = Runner(1, BUTTONS, tmp_path, coach=coach)
@@ -177,14 +188,15 @@ def test_verified_win_teaches_attempt(tmp_path, monkeypatch, hud):
     r.add(SOURCE.replace("'done': True", "'done': False"))
     monkeypatch.setattr("couch.agent.play.roundtrip", lambda x: x)
     fly(env, tmp_path, 1, net, film=0, device="cpu", eyes=Eyes(), task=Task(1, w.read, tmp_path / "visits.jsonl", arm=1), ppo=ppo, chain=Chain(), program=r, distill=30.0)
-    assert ppo.sil and bool(ppo.sil[-1]["imitate"].any())
+    seg = ppo.gold[-1]
+    assert not ppo.sil and float(seg["tier"]) == 50 and bool(seg["imitate"].any()) and bool(seg["imitate"][-1])
 
 
 def test_coach_objects_request_detectors(tmp_path):
-    from concurrent.futures import Future
     from couch.agent.coach import Coach
-    class S2:
-        def ask(self, text, frames, effort):
+    class S2(FakeS2):
+        def ask(self, text, frames, thread=None, effort=None):
+            from concurrent.futures import Future
             f = Future()
             f.set_result({"source": SOURCE, "why": "t", "objects": ["the  big ball", "known", 3]})
             return f
@@ -236,3 +248,39 @@ def test_object_effects_split_attempts():
     b = {"trace": [[0, [100, 200, 1.0], {"ball": [300, 200, 20, 0.9]}, None, 8]], "damage": 0, "outcome": 4}
     e = effects([a, b])["ball"]
     assert e["near"] == {"attempts": 1, "damaged": 1.0, "won": 0.0} and e["never"] == {"attempts": 1, "damaged": 0.0, "won": 1.0}
+
+
+def test_coach_retained_thread_notes_and_compact_payload(tmp_path):
+    from couch.agent.coach import Coach, compact
+    s2 = FakeS2([{"source": SOURCE, "notes": "the post needs three pounds"}, None, {"source": SOURCE, "notes": "second"}, {"source": SOURCE}, {"source": SOURCE}, {"source": SOURCE}, {"source": SOURCE}, {"source": SOURCE}])
+    coach = Coach(s2, "brief", None, BUTTONS, turns=3)
+    r = Runner(1, BUTTONS, tmp_path, coach=coach)
+    for _ in range(12):
+        r.add(SOURCE)
+    for j, v in enumerate(r.versions):
+        v["attempts"], v["hist"] = 400, {"32.0": 3 if j == 5 else 0}
+    rows = compact(r)
+    assert len(rows) == 12 and sum("source" in x for x in rows) <= 8 and "source" in rows[5] and "source" in rows[11]
+    assert all("batch" not in x and "space" in x and x["params"]["gain"] == [0.5, 0.5] for x in rows)
+    coach.request(r)
+    coach.pending.result(10)
+    coach.poll(r)
+    assert coach.notes == "the post needs three pounds" and s2.asked[0][0] == "t1" and "notes from earlier" not in s2.asked[0][1]
+    r.writer.shutdown(wait=True)
+    r.writer = __import__("concurrent.futures").futures.ThreadPoolExecutor(1)
+    assert json.loads((tmp_path / "notes.json").read_text())["notes"] == "the post needs three pounds"
+    coach.request(r)
+    coach.pending.result(10)
+    coach.poll(r)
+    assert [a[0] for a in s2.asked[1:3]] == ["t1", "t2"] and "the post needs three pounds" in s2.asked[2][1] and coach.notes == "second"
+    assert "Per-version statistics" in s2.asked[1][1] and len(s2.asked[1][1]) < 40000
+    for _ in range(3):
+        coach.request(r)
+        coach.pending.result(10)
+        coach.poll(r)
+    assert [a[0] for a in s2.asked[3:6]] == ["t2", "t2", "t3"] and coach.error is None
+    fresh = Coach(FakeS2([{"source": SOURCE}]), "brief", None, BUTTONS)
+    fresh.request(r)
+    fresh.pending.result(10)
+    assert "the post needs three pounds" not in fresh.s2.asked[0][1] and fresh.notes == "second"
+    r.close()

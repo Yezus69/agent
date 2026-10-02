@@ -425,3 +425,73 @@ def test_late_immediate_rollout_expiry():
     assert ppo.late(0, 0, 4) and ppo.late(1, 2, 8)
     assert ppo.update(torch.zeros(2))["ret"] == 21
     assert not ppo.late(0, 0, 1) and not ppo.late(0, 3, 1)
+
+
+def test_keep_back_ends_at_event_and_tiers(tmp_path):
+    ppo = PPO(policy(), T=8, H=8, memory=tmp_path / "memory", gold=8.0, gold_len=3)
+    rows = rollout(ppo, T=8, B=2)
+    assert ppo.late(0, 2, 50)
+    ppo.keep(0, 4, 2, 50)
+    assert len(ppo.sil) == 0 and len(ppo.gold) == 1
+    seg = ppo.gold[0]
+    assert float(seg["tier"]) == 50 and len(seg["r"]) == 3
+    assert seg["r"][-1].item() == rows[5][1][0].item() + 50
+    torch.testing.assert_close(seg["h"], torch.cat([row[0][:, 0] for row in rows[3:6]]), atol=1e-4, rtol=0)
+    ppo.keep(1, 3, 0, 1.0)
+    assert len(ppo.sil) == 1 and float(ppo.sil[0]["tier"]) == 1 and ppo.sil[0]["r"][-1].item() == rows[7][1][1].item()
+    ppo.keep(1, 3, 7, 1.0)
+    assert len(ppo.sil) == 2 and len(ppo.sil[1]["r"]) == 1
+    ppo.keep(1, 3, 8, 1.0)
+    assert len(ppo.sil) == 2
+    with pytest.raises(ValueError):
+        ppo.keep(0, 3, -1)
+    ppo.saver.shutdown(wait=True)
+    files = sorted((tmp_path / "memory").glob("*.npz"))
+    assert len(files) == 1 and files[0].name.startswith("00050.0_000000")
+    again = PPO(policy(), T=8, H=8, memory=tmp_path / "memory")
+    assert len(again.gold) == 1 and float(again.gold[0]["tier"]) == 50 and again.serial == 1
+    for k, v in seg.items():
+        assert torch.equal(v, again.gold[0][k])
+
+
+def test_gold_never_trimmed_and_capped():
+    ppo = PPO(policy(), T=3, H=5, gold=8.0, gold_cap=2)
+    rollout(ppo, T=3)
+    for tier in (9.0, 32.0, 16.0):
+        ppo.keep(0, 2, 0, tier)
+    assert [float(s["tier"]) for s in ppo.gold] == [16.0, 32.0]
+    ppo.keep(0, 2, 0, 1.0)
+    ppo.sil_cap = 0
+    ppo._trim()
+    assert len(ppo.sil) == 0 and len(ppo.gold) == 2
+
+
+def test_imitate_draws_by_pay(monkeypatch):
+    ppo = PPO(policy(), T=140, epochs=1)
+    rollout(ppo, T=140, B=1)
+    ppo.keep(0, 140, 0, 1.0)
+    ppo.keep(0, 140, 0, 100.0)
+    weights = []
+    real = torch.multinomial
+
+    def spy(w, n, replacement=False):
+        weights.append(w.clone())
+        return real(w, n, replacement=replacement)
+
+    monkeypatch.setattr(torch, "multinomial", spy)
+    ppo._imitate()
+    assert weights[0].tolist() == [1.0, 100.0]
+
+
+def test_shuffled_memory_control_moves_off_the_event():
+    ppo = PPO(policy(), T=8, H=8, gold=8.0, shuffle=True)
+    rows = rollout(ppo, T=8, B=1)
+    assert ppo.late(0, 1, 50)
+    ppo.keep(0, 3, 1, 50)
+    ppo.keep(0, 7, 1, 50)
+    assert len(ppo.gold) == 1 and len(ppo.sil) == 0
+    seg = ppo.gold[0]
+    assert len(seg["r"]) == 3 and float(seg["tier"]) == 50 and (seg["r"] < 50).all()
+    assert seg["r"][-1].item() in [row[1][0].item() for row in rows[2:4]]
+    ppo.keep(0, 2, 0, 1.0)
+    assert len(ppo.sil) == 1 and ppo.sil[0]["r"][-1].item() == rows[7][1][0].item()

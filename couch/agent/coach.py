@@ -24,10 +24,10 @@ full cycle in place until the objective's next visible condition holds or the po
 Declare 2-8 tunable PARAMS with ranges; the harness tunes them on verified outcomes. No prose.
 If the program needs to see something that has no fitted detector, name it in "objects" (short unambiguous names); System 1 then learns a
 detector from your own boxes of its frames (typically 20-40 minutes) and it appears in see.objs under that name; until then it is absent.
-Reply only JSON {{"source": "...", "why": "...", "objects": [<names>]}}.
+Reply only JSON {{"source": "...", "why": "...", "objects": [<names>], "notes": "<at most 80 words for your future self: what you have learned about this objective, what worked, what did not, what to try next>"}}.
 """
 REVISE = """Improve the practice program using these verified attempts. Keep the same API.
-Current source and per-version statistics: {versions}
+Per-version statistics (sources only for the live, best and newest versions; you wrote the others earlier): {versions}
 Per-parameter bin success rates: {bins}
 Contact sheet: each row shows up to 8 evenly spaced frames of one attempt, start to end; first four rows are the best attempts, last four the worst.
 Rows and attempt log lines: {rows}
@@ -60,19 +60,51 @@ def effects(attempts, near=40.0):
     return {n: {k: {"attempts": v[0], "damaged": round(v[1] / max(v[0], 1), 2), "won": round(v[2] / max(v[0], 1), 2)} for k, v in g.items()} for n, g in out.items()}
 
 
+def compact(runner, show=8):
+    live, top = set(runner.live()), runner.top()
+    rate = [(w + 1) / (v["attempts"] + 2) for w, v in zip(top, runner.versions)]
+    order = sorted(range(len(runner.versions)), key=lambda j: -rate[j])
+    shown = set(order[:3]) | {len(runner.versions) - 1} | set([j for j in order if j in live][:show - 4])
+    out = []
+    for j, v in enumerate(runner.versions):
+        row = {"version": j, "live": j in live, "attempts": v["attempts"], "wins": v["wins"], "top_tier": top[j], "mean_score": v["score"] / max(1, v["attempts"]), "hist": v["hist"],
+               "space": v["sandbox"].space, "params": {k: [round(m, 4), round(sd, 4)] for k, m, sd in zip(v["sandbox"].space, v["mean"], v["std"])}}
+        if j in shown:
+            row["source"] = v["source"]
+        out.append(row)
+    return out
+
+
 class Coach:
-    def __init__(self, s2, brief, chain, buttons, effort="high"):
+    def __init__(self, s2, brief, chain, buttons, effort="high", turns=6):
         self.s2, self.brief, self.chain, self.buttons, self.effort = s2, brief, chain, buttons, effort
         self.pool, self.pending, self.error = ThreadPoolExecutor(1), None, None
+        self.tid, self.turn, self.turns, self.notes = None, 0, turns, None
 
     def request(self, runner):
         if self.pending is not None:
             return
+        if self.notes is None:
+            path = runner.run / "notes.json"
+            self.notes = json.loads(path.read_text()).get("notes", "") if path.exists() else ""
         conditions = [c["conditions"] for c in self.chain.chains] if self.chain is not None else []
         names = self.chain.names if self.chain is not None else []
-        versions = json.loads(json.dumps([{k: x for k, x in v.items() if k != "sandbox"} for v in runner.versions]))
+        versions = json.loads(json.dumps(compact(runner)))
         text = WRITE.format(brief=self.brief, conditions=json.dumps(conditions), objects=json.dumps(names), buttons=json.dumps(self.buttons), api=API)
         self.pending = self.pool.submit(self.write, runner.run, text, versions)
+
+    def ask(self, text, frames):
+        for _ in range(2):
+            if self.tid is None or self.turn >= self.turns:
+                self.tid, self.turn = self.s2.thread(), 0
+                if self.notes:
+                    text = f"Your notes from earlier revisions of this objective: {self.notes}\n\n" + text
+            self.turn += 1
+            answer = self.s2.ask(text, frames, thread=self.tid, effort=self.effort).result(600)
+            if answer is not None:
+                return answer
+            self.tid = None
+        return None
 
     def write(self, run, text, versions):
         frames = []
@@ -86,9 +118,11 @@ class Coach:
                             rows[a["id"]] = a
             recent = list(rows.values())[-200:]
             bins = []
-            for j, v in enumerate(versions):
-                v["mean_score"] = v["score"] / max(1, v["attempts"])
-                for k, (lo, hi) in Sandbox(v["source"]).space.items():
+            for v in versions:
+                j = v["version"]
+                for k, (lo, hi) in v.pop("space").items():
+                    if "source" not in v:
+                        continue
                     for b in range(4):
                         group = [a for a in recent if a["scored"] and a["version"] == j and min(3, int(4 * (a["params"][k] - lo) / (hi - lo))) == b]
                         bins.append({"version": j, "param": k, "range": [lo + b * (hi - lo) / 4, lo + (b + 1) * (hi - lo) / 4], "n": len(group), "success": sum(a["outcome"] > 0 for a in group) / max(1, len(group))})
@@ -101,7 +135,7 @@ class Coach:
             text += REVISE.format(versions=json.dumps(versions), bins=json.dumps(bins), rows=json.dumps(selected), effects=json.dumps(effects(recent)))
         for attempt in range(2):
             try:
-                answer = self.s2.ask(text, frames, effort=self.effort).result(600)
+                answer = self.ask(text, frames)
                 if not isinstance(answer, dict) or not isinstance(answer.get("source"), str):
                     raise ValueError("reply must contain a source string")
                 Sandbox(answer["source"])
@@ -116,6 +150,9 @@ class Coach:
             try:
                 answer = future.result()
                 runner.add(answer["source"])
+                if isinstance(answer.get("notes"), str) and answer["notes"].strip():
+                    self.notes = " ".join(answer["notes"].split())[:800]
+                    runner.writer.submit((runner.run / "notes.json").write_text, json.dumps({"notes": self.notes}))
                 for name in answer.get("objects") or []:
                     if isinstance(name, str) and name.strip() and self.chain is not None and hasattr(self.chain, "lab") and name.strip() not in self.chain.names:
                         self.chain.lab.want(" ".join(name.split())[:80])

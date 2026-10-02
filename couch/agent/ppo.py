@@ -1,7 +1,10 @@
 import copy
 import threading
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -61,7 +64,7 @@ def future(event, done):
 
 
 class PPO:
-    def __init__(self, net, T=128, lr=1e-4, gamma=0.998, lam=0.97, clip=0.2, epochs=3, ent=0.003, beta_on=0.02, beta_off=1.0, warm=3, aux_w=0.1, sil_w=0.2, H=600, lag=0, teach_w=0.5):
+    def __init__(self, net, T=128, lr=1e-4, gamma=0.998, lam=0.97, clip=0.2, epochs=3, ent=0.003, beta_on=0.02, beta_off=1.0, warm=3, aux_w=0.1, sil_w=0.2, H=600, lag=0, teach_w=0.5, memory=None, gold=8.0, gold_cap=256, gold_len=256, shuffle=False):
         if lag not in (0, 1):
             raise ValueError(lag)
         for m in net.modules():
@@ -76,9 +79,14 @@ class PPO:
         self.lag, self.previous, self.sealed = lag, None, False
         self.aux_w, self.sil_w, self.H = aux_w, sil_w, H
         self.teach_w = teach_w
-        self.history, self.rows, self.sil = deque(), [], deque()
+        self.history, self.rows, self.sil, self.gold = deque(), [], deque(), []
         self.history_bytes, self.sil_bytes, self.sil_cap, self.sil_limit = 0, 0, 400, 1_500_000_000
+        self.gold_min, self.gold_cap, self.gold_len, self.serial, self.shuffle = gold, gold_cap, gold_len, 0, shuffle
+        self.memory, self.saver = Path(memory) if memory else None, ThreadPoolExecutor(1) if memory else None
         self.worker, self.results = None, deque()
+        if self.memory is not None:
+            self.memory.mkdir(parents=True, exist_ok=True)
+            self._load()
 
     def start(self, h, hp):
         self._states()
@@ -150,11 +158,16 @@ class PPO:
                 row["h"].copy_(hs[t])
         rows[:] = [(row, False) for row, _ in rows]
 
-    def keep(self, i, n):
-        if not 0 < n <= self.H:
-            raise ValueError(n)
+    def keep(self, i, n, back=0, tier=1.0):
+        if not 0 < n <= self.H or back < 0:
+            raise ValueError((n, back))
         self._states()
-        rows = list(self.history)[-n:]
+        rows = list(self.history)
+        if self.shuffle and tier >= self.gold_min:
+            if len(rows) - back - 2 * n < 0:
+                return
+            back += n + int(torch.randint(len(rows) - back - 2 * n + 1, ()))
+        rows = rows[max(0, len(rows) - back - n):len(rows) - back]
         if not rows:
             return
         seg = {k: torch.stack([row[k][i] for row in rows]) for k in rows[0]}
@@ -162,16 +175,45 @@ class PPO:
         for t in reversed(range(len(ret))):
             g = seg["r"][t] + self.gamma * g * (~seg["done"][t]).float()
             ret[t] = g
-        seg["ret"] = ret
+        seg["ret"], seg["tier"] = ret, torch.tensor(float(tier))
+        if tier >= self.gold_min:
+            seg = {k: v[-self.gold_len:] if v.dim() else v for k, v in seg.items()}
+            self._gold(seg)
+            if self.saver is not None:
+                self.saver.submit(self._save, seg, self.memory / f"{float(tier):07.1f}_{self.serial:06d}.npz")
+            self.serial += 1
+            return
         self.sil.append(seg)
         self.sil_bytes += self._bytes(seg)
         self._trim()
 
+    def _gold(self, seg):
+        self.gold.append(seg)
+        self.gold.sort(key=lambda s: float(s["tier"]))
+        del self.gold[:max(0, len(self.gold) - self.gold_cap)]
+
+    @staticmethod
+    def _save(seg, path):
+        np.savez(path.with_suffix(".tmp.npz"), **{k: v.numpy() for k, v in seg.items()})
+        path.with_suffix(".tmp.npz").replace(path)
+
+    def _load(self):
+        files = sorted(self.memory.glob("*.npz"), key=lambda f: (-float(f.stem.split("_")[0]), f.stem))
+        self.serial = 1 + max([int(f.stem.split("_")[1]) for f in files if f.stem.count("_") == 1 and f.stem.split("_")[1].isdigit()], default=-1)
+        for f in files[:self.gold_cap]:
+            try:
+                with np.load(f) as z:
+                    self._gold({k: torch.from_numpy(z[k]) for k in z.files})
+            except Exception:
+                continue
+
     def _imitate(self):
         dev = next(self.net.parameters()).device
         batch, hs = [], []
+        pool = list(self.sil) + self.gold
+        picks = torch.multinomial(torch.tensor([float(s["tier"]) for s in pool]), 8, replacement=True)
         for j in range(8):
-            seg = self.sil[int(torch.randint(len(self.sil), ()))]
+            seg = pool[int(picks[j])]
             t = max(0, len(seg["r"]) - 128) if j < 4 else int(torch.randint(max(1, len(seg["r"]) - 128 + 1), ()))
             part = {}
             for k in ("tok", "prev", "act", "first", "goal", "ret"):
@@ -256,9 +298,9 @@ class PPO:
             self.opt.step()
             with torch.no_grad():
                 stats = {"loss": float(loss), "pg": float((pg * m).sum() / n), "v": float((vl * m).sum() / n), "kl_on": float((k * m).sum() / n), "kl_off": float((k * (1 - m)).sum() / (1 - m).sum().clamp(min=1)), "on": int(m.sum()), "ret": float((r * m).sum()), "aux": float(aux), "aux_n": int(am.sum())}
-        stats.update({"sil_n": len(self.sil), "sil_adv": 0.0, "sil_loss": 0.0})
+        stats.update({"sil_n": len(self.sil), "gold_n": len(self.gold), "sil_adv": 0.0, "sil_loss": 0.0})
         stats.update({"teach_loss": float(teaching.detach()), "teach_n": int(teach_mask.sum())})
-        if self.sil:
+        if self.sil or self.gold:
             stats.update(self._imitate())
         self.net.eval()
         self.updates += 1
