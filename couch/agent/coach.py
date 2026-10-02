@@ -93,14 +93,18 @@ class Coach:
         text = WRITE.format(brief=self.brief, conditions=json.dumps(conditions), objects=json.dumps(names), buttons=json.dumps(self.buttons), api=API)
         self.pending = self.pool.submit(self.write, runner.run, text, versions)
 
-    def ask(self, text, frames):
+    def ask(self, base, frames):
         for _ in range(2):
+            text = base
             if self.tid is None or self.turn >= self.turns:
                 self.tid, self.turn = self.s2.thread(), 0
                 if self.notes:
-                    text = f"Your notes from earlier revisions of this objective: {self.notes}\n\n" + text
+                    text = f"Your notes from earlier revisions of this objective: {self.notes}\n\n" + base
             self.turn += 1
-            answer = self.s2.ask(text, frames, thread=self.tid, effort=self.effort).result(600)
+            try:
+                answer = self.s2.ask(text, frames, thread=self.tid, effort=self.effort).result(getattr(self.s2, "timeout", 540) + 60)
+            except Exception:
+                answer = None
             if answer is not None:
                 return answer
             self.tid = None

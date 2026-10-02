@@ -489,9 +489,26 @@ def test_shuffled_memory_control_moves_off_the_event():
     assert ppo.late(0, 1, 50)
     ppo.keep(0, 3, 1, 50)
     ppo.keep(0, 7, 1, 50)
+    ppo.keep(0, 7, 9, 50)
     assert len(ppo.gold) == 1 and len(ppo.sil) == 0
     seg = ppo.gold[0]
     assert len(seg["r"]) == 3 and float(seg["tier"]) == 50 and (seg["r"] < 50).all()
     assert seg["r"][-1].item() in [row[1][0].item() for row in rows[2:4]]
     ppo.keep(0, 2, 0, 1.0)
     assert len(ppo.sil) == 1 and ppo.sil[0]["r"][-1].item() == rows[7][1][0].item()
+
+
+def test_shuffle_fits_long_windows_and_zero_tier_is_safe(tmp_path):
+    ppo = PPO(policy(), T=8, H=8, gold=8.0, gold_len=3, shuffle=True)
+    rows = rollout(ppo, T=8, B=1)
+    assert ppo.late(0, 6, 50)
+    ppo.keep(0, 8, 6, 50)
+    assert len(ppo.gold) == 1 and len(ppo.gold[0]["r"]) == 3 and (ppo.gold[0]["r"] < 50).all()
+    assert ppo.gold[0]["r"][-1].item() in [row[1][0].item() for row in rows[4:8]]
+    ppo.keep(0, 3, 0, 0.0)
+    assert abs(float(ppo.sil[0]["tier"]) - 1e-3) < 1e-9
+    (tmp_path / "memory").mkdir()
+    (tmp_path / "memory" / "junk.npz").write_bytes(b"x")
+    other = PPO(policy(), T=8, H=8, memory=tmp_path / "memory")
+    ppo.saver = None
+    assert other.gold == [] and other.serial == 0

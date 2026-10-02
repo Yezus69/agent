@@ -213,13 +213,13 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                 for i, back, reward, same in confirmations:
                     a = program.credit(i, ptick - back - 1, reward)
                     if a and distill and reward >= distill:
-                        wins.append((i, a))
+                        wins.append((i, a, back))
                 for i in np.flatnonzero((task.hud["picks"] > 0) | task.hud["star"]):
                     reward = task.coin * task.hud["picks"][i] + task.star * task.hud["star"][i]
                     a = program.credit(int(i), ptick - 1, reward)
                     program_hits[i], program_pay[i] = bool(a) and reward > 0, reward
                     if a and distill and task.hud["star"][i]:
-                        wins.append((i, a))
+                        wins.append((i, a, 0))
             st, bt, v, h2 = actor.step(tok, prev, goal, h)
             near = chain.near >= 0.5 if chain is not None else np.ones(n, bool)
             fl = torch.as_tensor(np.where(chain.frontier() if chain is not None else np.zeros(n, bool), getattr(net, "frontier", 0.0), getattr(net, "floor", 0.0)), device=dev, dtype=torch.float32)
@@ -244,7 +244,8 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     if not same:
                         continue
                     if ppo.late(i, back, reward):
-                        ppo.keep(i, keep, back, reward)
+                        if reward > 0:
+                            ppo.keep(i, keep, back, reward)
                     else:
                         log(run, {"late_missed": {"env": int(i), "back": int(back), "reward": float(reward)}})
                 if ready:
@@ -259,6 +260,12 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     log(run, {"minutes": round((time.time() - t0) / 60, 1), "update": ppo.updates} | stats | task.stats())
                     if save and ppo.updates % save_every == 0:
                         net.save(save)
+                if pending is not None and program is not None:
+                    rows, pt = list(ppo.history), ptick + int(pipe)
+                    for i, a, back in wins:
+                        end = min(a["end"] if a["end"] is not None else pt - 1, pt - 1 - back)
+                        for t in range(max(a["start"], pt - len(rows)), end + 1):
+                            rows[len(rows) - (pt - t)]["imitate"][i] = True
                 if pending is not None and chain is not None:
                     immediate = ev.copy()
                     for i, *_ in confirmations:
@@ -268,13 +275,10 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                 if pending is not None and program is not None:
                     for i in np.flatnonzero(program_hits):
                         ppo.keep(i, keep, 0, max(float(program_pay[i]), 1.0))
-                    rows = list(ppo.history)
-                    for i, a in wins:
-                        end = min(a["end"] if a["end"] is not None else ptick - 1, ptick - 1)
-                        for t in range(max(a["start"], ptick - len(rows)), end + 1):
-                            rows[len(rows) - (ptick - t)]["imitate"][i] = True
-                        if end >= a["start"] and ptick - 1 - end < len(rows):
-                            ppo.keep(i, min(len(rows) - (ptick - 1 - end), end - a["start"] + 1), ptick - 1 - end, max(float(a["outcome"]), 1.0))
+                    for i, a, back in wins:
+                        n_rows = min(len(rows) - back, pt - back - a["start"], ppo.H)
+                        if n_rows > 0:
+                            ppo.keep(i, n_rows, back, max(float(a["outcome"]), 1.0))
                 if fresh:
                     ppo.start(hpre, hppre)
                     fresh = False

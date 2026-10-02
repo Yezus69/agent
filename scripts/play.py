@@ -248,7 +248,7 @@ if __name__ == "__main__":
         if args.learn:
             from couch.agent.ppo import PPO
 
-            ppo = PPO(net, T=args.rollout, lr=args.lr, beta_off=args.beta_off, gamma=args.gamma, lag=int(args.verify or args.realtime), teach_w=args.teach_w, memory=run / "memory", shuffle=args.shuffle_memory)
+            ppo = PPO(net, T=args.rollout, lr=args.lr, beta_off=args.beta_off, gamma=args.gamma, lag=int(args.verify or args.realtime), teach_w=args.teach_w, memory=run / "memory", shuffle=args.shuffle_memory, H=1024)
         if args.task:
             from couch.agent.hud import Reader
             from couch.agent.reward import Task

@@ -1,4 +1,5 @@
 import copy
+import re
 import threading
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -163,21 +164,24 @@ class PPO:
             raise ValueError((n, back))
         self._states()
         rows = list(self.history)
-        if self.shuffle and tier >= self.gold_min:
-            if len(rows) - back - 2 * n < 0:
-                return
-            back += n + int(torch.randint(len(rows) - back - 2 * n + 1, ()))
-        rows = rows[max(0, len(rows) - back - n):len(rows) - back]
-        if not rows:
+        if back >= len(rows):
             return
+        gold = tier >= self.gold_min
+        if gold:
+            n = min(n, self.gold_len)
+        if self.shuffle and gold:
+            ends = [e for e in range(len(rows) - n + 1) if e >= back + n or e + n <= back]
+            if not ends:
+                return
+            back = ends[int(torch.randint(len(ends), ()))]
+        rows = rows[max(0, len(rows) - back - n):len(rows) - back]
         seg = {k: torch.stack([row[k][i] for row in rows]) for k in rows[0]}
         ret, g = torch.zeros_like(seg["r"]), torch.zeros_like(seg["r"][0])
         for t in reversed(range(len(ret))):
             g = seg["r"][t] + self.gamma * g * (~seg["done"][t]).float()
             ret[t] = g
-        seg["ret"], seg["tier"] = ret, torch.tensor(float(tier))
-        if tier >= self.gold_min:
-            seg = {k: v[-self.gold_len:] if v.dim() else v for k, v in seg.items()}
+        seg["ret"], seg["tier"] = ret, torch.tensor(max(float(tier), 1e-3))
+        if gold:
             self._gold(seg)
             if self.saver is not None:
                 self.saver.submit(self._save, seg, self.memory / f"{float(tier):07.1f}_{self.serial:06d}.npz")
@@ -198,11 +202,15 @@ class PPO:
         path.with_suffix(".tmp.npz").replace(path)
 
     def _load(self):
-        files = sorted(self.memory.glob("*.npz"), key=lambda f: (-float(f.stem.split("_")[0]), f.stem))
-        self.serial = 1 + max([int(f.stem.split("_")[1]) for f in files if f.stem.count("_") == 1 and f.stem.split("_")[1].isdigit()], default=-1)
+        files = [f for f in self.memory.glob("*.npz") if re.fullmatch(r"\d+\.\d_\d+", f.stem)]
+        files = sorted(files, key=lambda f: (-float(f.stem.split("_")[0]), f.stem))
+        self.serial = 1 + max([int(f.stem.split("_")[1]) for f in files], default=-1)
+        want = {"tok": self.net.W.shape[1], "h": self.net.cfg["hid"], "goal": self.net.cfg["goal"]}
         for f in files[:self.gold_cap]:
             try:
                 with np.load(f) as z:
+                    if any(z[k].shape[-1] != v for k, v in want.items()):
+                        continue
                     self._gold({k: torch.from_numpy(z[k]) for k in z.files})
             except Exception:
                 continue
@@ -211,7 +219,7 @@ class PPO:
         dev = next(self.net.parameters()).device
         batch, hs = [], []
         pool = list(self.sil) + self.gold
-        picks = torch.multinomial(torch.tensor([float(s["tier"]) for s in pool]), 8, replacement=True)
+        picks = torch.multinomial(torch.tensor([float(s["tier"]) for s in pool]).clamp(min=1e-6), 8, replacement=True)
         for j in range(8):
             seg = pool[int(picks[j])]
             t = max(0, len(seg["r"]) - 128) if j < 4 else int(torch.randint(max(1, len(seg["r"]) - 128 + 1), ()))
