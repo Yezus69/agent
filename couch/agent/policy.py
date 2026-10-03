@@ -96,19 +96,20 @@ class Policy(nn.Module):
     def combine(self, adv, mode):
         return (adv / self.sigma.clamp(min=1e-3) * W.to(adv)[mode.long()]).sum(-1)
 
-    def candidates(self, lg, hd, prev, k, gen=None):
+    def candidates(self, lg, hd, prev, k, gen=None, fresh=False):
         E = lambda x, m: x.expand(m, *prev.shape[:-1], x.shape[-1])
         F_ = len(self.factors)
-        return torch.cat([self.sample(E(lg, k - k // 2), E(hd, k - k // 2), E(prev, k - k // 2), gen), self.sample(E(self.prior[:-F_], k // 2), E(self.prior[-F_:], k // 2), E(prev, k // 2), gen)])
+        hold = E(self.prior[-F_:], k // 2) - 1e9 * fresh
+        return torch.cat([self.sample(E(lg, k - k // 2), E(hd, k - k // 2), E(prev, k - k // 2), gen), self.sample(E(self.prior[:-F_], k // 2), hold, E(prev, k // 2), gen)])
 
     @torch.no_grad()
     def act(self, h, c, mode, prev, gen=None, pick=0):
         lg, hd = self.policy(h, c)
         if not pick:
             return self.sample(lg, hd, prev, gen)
-        cand = self.candidates(lg, hd, prev, pick, gen)
+        cand = self.candidates(lg, hd, prev, pick, gen, fresh=True)
         a = self.combine(self.advantage(h, cand, c), mode)
-        k = torch.multinomial(F.softmax(a.T, -1), 1, generator=gen)[:, 0]
+        k = a.argmax(0)
         return cand[k, torch.arange(len(k), device=k.device)]
 
     def dist(self, logits, hold):

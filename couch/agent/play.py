@@ -74,7 +74,7 @@ class Goals:
             rows = go.nonzero().flatten()
             idx = nv.pick(nv.z[rows], self.near)
             show = nv.pick(nv.z[rows], self.near) if self.shuffle else idx
-            ok = (idx >= 0) & (show >= 0)
+            ok = (idx >= 0) & (show >= 0) & ((idx == show) | (1 - (nv.zp[idx] * nv.zp[show]).sum(-1) > 2 * nv.tau))
             rows, idx, show = rows[ok], idx[ok], show[ok]
             self.target[rows], self.shown[rows] = nv.protos[idx].float(), nv.protos[show].float()
             self.mode[rows], self.left[rows] = 1, self.reach

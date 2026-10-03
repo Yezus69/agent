@@ -110,28 +110,28 @@ class Learner:
             a = net.sample(lg.expand(4, *lg.shape), hd.expand(4, *hd.shape), pv[n:].expand(4, *pv[n:].shape), self.gen)
             v = net.value(net.q(Y[n:], a, c, self.target)).amin(-2).mean(0)
             G = nstep(r, stop, v, self.gamma, n)
-        mask = torch.ones(2 * B, 3, device=self.dev)
-        mask[:, 1] = mode == 1
+        mask = torch.ones(tr, 2 * B, 3, device=self.dev)
+        mask[..., 1] = mode == 1
         logits = net.q(Y[:tr], at, c)
         ce = -(twohot(G, net.bins)[..., None, :, :] * F.log_softmax(logits.float(), -1)).sum(-1).mean(-2)
-        per = (ce * mask).sum((0, 1)) / (tr * mask.sum(0)).clamp(min=1)
+        per = (ce * mask).sum((0, 1)) / mask.sum((0, 1)).clamp(min=1)
         Yd = Y[:tr].detach()
         lg, hd = net.policy(Yd, c)
         with torch.no_grad():
             cand = torch.cat([net.candidates(lg, hd, pv[:tr], K, self.gen), at[None]])
             adv = net.advantage(Yd, cand, c)
-            var = (adv ** 2 * mask).sum((0, 1, 2)) / ((K + 1) * tr * mask.sum(0)).clamp(min=1)
-            self.var = torch.where(mask.sum(0) > 0, 0.99 * self.var + 0.01 * var, self.var)
+            var = (adv ** 2 * mask).sum((0, 1, 2)) / ((K + 1) * mask.sum((0, 1))).clamp(min=1)
+            self.var = torch.where(mask.sum((0, 1)) > 0, 0.99 * self.var + 0.01 * var, self.var)
             net.sigma.copy_((self.var / (1 - 0.99 ** (self.updates + 1))).sqrt())
             wts = F.softmax(net.combine(adv, mode), 0)
         E = lambda x: x.expand(K + 1, *x.shape)
         ent = net.entropy(lg, hd).mean()
         actor = -(wts * net.logp(E(lg), E(hd), cand, E(pv[:tr]))).sum(0).mean() - 0.003 * ent
         wm, cos = self.world(y, pad, cls, first, b["ok"])
-        q = (net.value(logits.detach()).mean(-2) * mask).sum((0, 1)) / (tr * mask.sum(0)).clamp(min=1)
+        q = (net.value(logits.detach()).mean(-2) * mask).sum((0, 1)) / mask.sum((0, 1)).clamp(min=1)
         hind = (kind == 0).float()
         stats = {"loss_task": per[0], "loss_goal": per[1], "loss_explore": per[2], "q_task": q[0], "q_goal": q[1], "q_explore": q[2], "actor": actor, "ent": ent, "wm": wm,
-                 "arrival": (arrived[bu + 1:, B:].any(0) * hind).sum() / hind.sum().clamp(min=1)} | cos
+                 "arrival": (arrived[bu + 1:, B:].any(0) * hind).sum() / hind.sum().clamp(min=1), "at_goal": (arrived[bu:bu + tr, B:].float().mean(0) * hind).sum() / hind.sum().clamp(min=1)} | cos
         return per.sum() + actor + wm, stats
 
     def world(self, y, pad, cls, first, ok):

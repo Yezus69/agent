@@ -41,7 +41,7 @@ def test_candidates_mix_actor_and_fixed_prior_and_logp_is_exact():
     assert cand.shape == (7, 3, 4, 3) and all(torch.allclose(lp[k], net.logp(lg, hd, cand[k], prev)) for k in range(7))
     lg, hd, prev = torch.tensor([50.0, -50, -50, -50, -50, 0, 0, 0, 0]).expand(2000, 9), torch.full((2000, 3), -50.0), torch.full((2000, 3), 1)
     cand = net.candidates(lg, hd, prev, 2)
-    assert float((cand[0, :, 0] == 0).float().mean()) > 0.95 and 0.85 < float((cand[1, :, 0] == 1).float().mean()) < 0.97 and "prior" not in dict(net.named_parameters())
+    assert float((cand[0, :, 0] == 0).float().mean()) > 0.95 and 0.85 < float((cand[1, :, 0] == 1).float().mean()) < 0.97 and 0.15 < float((net.candidates(lg, hd, prev, 2, fresh=True)[1, :, 0] == 1).float().mean()) < 0.28 and "prior" not in dict(net.named_parameters())
 
 
 def test_support_bound():
