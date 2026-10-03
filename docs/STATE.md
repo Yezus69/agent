@@ -50,7 +50,21 @@ architecture so far: 0.
   first-person 1.3%; between refits cells still grow 400-1,200 per minute (states new to the current phi). Whether this drives the
   agent anywhere is what e1 tests.
 
-## e1 (LAUNCHED 2026-10-03 01:37 CDT): does the same fresh network learn power-on -> Bob-omb Battlefield?
+## e1 RESULT (stopped 04:37 CDT by the pre-registered hour-3 rule): local novelty explores more, toward the moat, not the castle
+2.73M ticks per arm. Hour 3 castle entries REAL 1 vs SHUFFLED 2 (rule: REAL >= 10 and >= 2x). Course 0 in every arm, stars 0. Per hour
+from training traces (episodes >= 8,000 ticks), castle entries realA 5/0/0, realB 2/1/1, shufA 0/0/0, shufB 21/4/2; swim share REAL
+0.43-0.48 -> 0.59-0.67, SHUFFLED 0.12-0.40 -> 0.33-0.52; 500-unit ground cells per episode REAL ~195-205 vs SHUFFLED ~106-141 (1.8x
+coverage). Novelty pay per minute halved and stayed down (no farm), entropy 2.2-2.6, first-person < 5% (REAL). Looked at (realA e01_00024):
+Mario walks ~1 min, passes the castle wall at 92 s, and swims the moat for the rest of the episode. Reading: the temporal-cell drive is
+a real, unfarmable coverage drive, but it is myopic; the moat is the largest cheap pool of unseen places and absorbs it, as the old notes
+said ("frontier by local novelty explores no more than habits; goal-directed travel explores 2.5x more"; "the moat sink"). With infinite
+compute it saturates and moves on; at this budget it does not reach the castle. Weights: runs/e1/*/policy.pt, novelty.pt.
+Next (proposed, not built): goal-directed exploration in the same network (Go-Explore without state restore): condition the policy on a
+remembered cell (its phi embedding), pick goals at the frontier (low-count cells, far in temporal distance), pay progress toward the goal
+in phi space and arrival, then explore from there with the novelty bonus. The project measured goal-directed return working before
+(quasimetric return 42% vs 12% shuffled). Open for the owner: whether System 2 may pick goals (e.g. from the brief) or only S1's counts.
+
+## e1 setup (LAUNCHED 2026-10-03 01:37 CDT): does the same fresh network learn power-on -> Bob-omb Battlefield?
 runs/e1/launch.sh from the worktree ../agent_e1 at b2926de (binary copied, no junctions), launched detached (Start-Process) so the session
 cannot kill it. 4 x 12 envs, 480 min, fresh weights, thinker off, --wipe 1, 9,000-tick episodes; REAL (realA seed 101 GPU 1, realB 102
 GPU 2) vs SHUFFLED novelty (shufA 101 GPU 2, shufB 102 GPU 1: paid another env's novelty), paired init. ~274 ticks/s per arm.
