@@ -114,6 +114,7 @@ class Coach:
         self.pool, self.direct_job, self.fit_job, self.fit_at = ThreadPoolExecutor(4), None, None, 0
         self.last_director, self.last_promise, self.wake, self.first_wake, self.closed = 0.0, time.monotonic(), False, False, False
         self.audited, self.looked, self.guarded, self.frontier_id = set(), False, False, None
+        self.gate = threading.Lock()
         self.promise_rows = [json.loads(line) for line in (self.dir / "promise.jsonl").read_text().splitlines()] if (self.dir / "promise.jsonl").exists() else []
         self._frontier_changed()
 
@@ -191,49 +192,50 @@ class Coach:
             self.strips_sent, self.watched = self.strips_sent + 1, self.watched + 8
 
     def _poll(self, now):
-        live = {e["id"] for e in self.config["events"]}
-        for jobs, kind in ((self.clerks, "clerk"), (self.seconds, "second"), (self.promise_jobs, "promise")):
-            for job in [j for j in jobs if j.get("future") is not None and j["future"].done()]:
-                jobs.remove(job)
-                answer = valid(job["future"], job["schema"])
-                if answer is None:
-                    self.promise_failed += kind == "promise"
-                    self.strips_failed += kind != "promise"
-                    continue
-                if kind == "clerk":
-                    for row in answer["events"]:
-                        if row["answer"] != "yes" or (job["env"], job["episode"], row["id"]) in self.confirmed or row["id"] not in live:
-                            continue
-                        event = next(e for e in job["events"] if e["id"] == row["id"])
-                        second = self._launch(SECOND.format(brief=self.game["brief"], **event), [(r[2], f"#{j + 1}") for j, r in enumerate(job["rows"])], SECOND_SCHEMA, self.second)
-                        second.update(strip=job, event=event, frame=row["frame"], sent=now)
-                        self.seconds.append(second)
-                elif kind == "second":
-                    strip, event = job["strip"], job["event"]
-                    if answer["answer"] != "yes":
-                        self.reject_count[event["id"]] += 1
-                        row, collection = {"id": event["id"], "strip": strip, "frame": job["frame"]}, self.rejected
+        with self.gate:
+            live = {e["id"] for e in self.config["events"]}
+            for jobs, kind in ((self.clerks, "clerk"), (self.seconds, "second"), (self.promise_jobs, "promise")):
+                for job in [j for j in jobs if j.get("future") is not None and j["future"].done()]:
+                    jobs.remove(job)
+                    answer = valid(job["future"], job["schema"])
+                    if answer is None:
+                        self.promise_failed += kind == "promise"
+                        self.strips_failed += kind != "promise"
+                        continue
+                    if kind == "clerk":
+                        for row in answer["events"]:
+                            if row["answer"] != "yes" or (job["env"], job["episode"], row["id"]) in self.confirmed or row["id"] not in live:
+                                continue
+                            event = next(e for e in job["events"] if e["id"] == row["id"])
+                            second = self._launch(SECOND.format(brief=self.game["brief"], **event), [(r[2], f"#{j + 1}") for j, r in enumerate(job["rows"])], SECOND_SCHEMA, self.second)
+                            second.update(strip=job, event=event, frame=row["frame"], sent=now)
+                            self.seconds.append(second)
+                    elif kind == "second":
+                        strip, event = job["strip"], job["event"]
+                        if answer["answer"] != "yes":
+                            self.reject_count[event["id"]] += 1
+                            row, collection = {"id": event["id"], "strip": strip, "frame": job["frame"]}, self.rejected
+                        else:
+                            key = (strip["env"], strip["episode"], event["id"])
+                            if key in self.confirmed or event["id"] not in live:
+                                continue
+                            self.wake |= not self.ticks[event["id"]]
+                            self.confirmed.add(key)
+                            shown = strip["rows"][job["frame"] - 1]
+                            target = (strip["env"] + self.n // 2) % self.n if "events" in self.shuffle else strip["env"]
+                            self.credit_late += not self.credit(target, shown[1], self.weight)
+                            row = {"env": strip["env"], "episode": strip["episode"], "tick": shown[1], "id": event["id"], "clerk_secs": job["sent"] - strip["sent"], "second_secs": now - job["sent"]}
+                            self._append("confirmed.jsonl", row)
+                            self.ticks[event["id"]].append(shown[1])
+                            self.ages.append(now - strip["wall"])
+                            row, collection = row | {"frame": shown[2]}, self.confirmations
+                        collection.append(row)
+                        collection[:] = [r for r in collection if r["id"] != event["id"]] + [r for r in collection if r["id"] == event["id"]][-48:]
                     else:
-                        key = (strip["env"], strip["episode"], event["id"])
-                        if key in self.confirmed or event["id"] not in live:
-                            continue
-                        self.wake |= not self.ticks[event["id"]]
-                        self.confirmed.add(key)
-                        shown = strip["rows"][job["frame"] - 1]
-                        target = (strip["env"] + self.n // 2) % self.n if "events" in self.shuffle else strip["env"]
-                        self.credit_late += not self.credit(target, shown[1], self.weight)
-                        row = {"env": strip["env"], "episode": strip["episode"], "tick": shown[1], "id": event["id"], "clerk_secs": job["sent"] - strip["sent"], "second_secs": now - job["sent"]}
-                        self._append("confirmed.jsonl", row)
-                        self.ticks[event["id"]].append(shown[1])
-                        self.ages.append(now - strip["wall"])
-                        row, collection = row | {"frame": shown[2]}, self.confirmations
-                    collection.append(row)
-                    collection[:] = [r for r in collection if r["id"] != event["id"]] + [r for r in collection if r["id"] == event["id"]][-48:]
-                else:
-                    for row in answer["frames"]:
-                        out = {"event": job["event"], "uid": job["cells"][row["frame"] - 1], "label": row["label"]}
-                        self.promise_rows.append(out)
-                        self._append("promise.jsonl", out)
+                        for row in answer["frames"]:
+                            out = {"event": job["event"], "uid": job["cells"][row["frame"] - 1], "label": row["label"]}
+                            self.promise_rows.append(out)
+                            self._append("promise.jsonl", out)
         if self.direct_job is not None and self.direct_job.done():
             self.director_failed += int(self.direct_job.exception() is not None)
             self.direct_job = None
@@ -379,9 +381,10 @@ class Coach:
             if self.guarded or len(removed) > 1 or removed[0] not in self.audited or not isinstance(args.get("reason"), str) or not args["reason"].strip():
                 raise ValueError("one confirmed edit per wake requires its event sheet and a reason")
             self.guarded = True
-        self.config = {"version": self.config["version"] + 1, "events": events, "sinks": sinks}
-        self.known.update({e["id"]: dict(e) for e in events})
-        self._write_events()
+        with self.gate:
+            self.config = {"version": self.config["version"] + 1, "events": events, "sinks": sinks}
+            self.known.update({e["id"]: dict(e) for e in events})
+            self._write_events()
 
     def _sheet_rows(self, what):
         if isinstance(what, str) and what.startswith(("event:", "rejected:")):
