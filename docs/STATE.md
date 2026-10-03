@@ -1,4 +1,30 @@
-# State (2026-10-01 night CDT)
+# State (2026-10-02 evening CDT)
+
+## c6 RESULT (2026-10-02 18:05 CDT): the run never reached the course; it tested nothing about the chain or the star
+CAUSE (c7, measured 22:20): best_1546 cannot get from the castle grounds into Bob-omb Battlefield on its own. Every run that reached the course
+had the frozen navigator r5a driving off-course (1a5eb3d: all of it; 4c356b7: half the lives, --base r5a --own 0.5); a548601 deleted --base
+and c6 was the first run without it, and chain_strip has no step that pays for reaching the course. Frozen, thinker off, 12 envs, seed 92001,
+9000-tick episodes, course = level 9 in telemetry: best_1546 alone 0/48 (c6 code, 5 buttons, chain_1527), 0/48 (full pad), 0/48 and 0/48
+(c6's chain, either pad), 0/36 (m1's code f482f50, no base); best_1546 + base r5a own 0.5 on m1's code 16/27 (the 1546 eval's 28/44 was this);
+r5a alone on c6's code 21/30 (median 250 s to the course). The full pad is a second, smaller fault: C_UP at bias -4 puts Mario in first-person
+look mode 6-8% of ticks; it is not why the course was never reached (0/48 with 5 buttons too). The c6 hypothesis list below (pad, chain) was
+wrong; I gave "neither" 5%. Looked at (pad5_old e01_00001): Mario swims the moat for minutes, drowns, enters the lobby, stands at the Bob-omb
+painting for ~70 s and never jumps in. Next, the owner's call: any rerun must start from a policy that reaches the course frozen with the
+thinker off (check it in 10 min before launching), either by putting the navigation back into the one network (distil r5a's off-course play
+into the learner, or a chain whose first condition is reaching the course so PPO is paid for it) or by restoring the frozen base.
+Stopped at ~5.3 h per arm on the owner's request (the session that launched it ran out of usage; its watcher died at 14:38). Telemetry
+(scripts/score.py on eval_trace): arm a 96 episodes, arm b 114: Bob-omb Battlefield entered 0 times in either (castle 38/96, 43/114);
+0 pounds, 0 releases, 0 stars; the sink clips paid 0; the last PPO update (315 min) had return 0, sil_n 0, gold_n 0, kl_on 0.002: no
+signal ever reached the learner. The parent best_1546 frozen with the thinker off (runs/eval/off1546) entered the castle 36/44 and the course
+28/44. Broken from the first episode (castle ~40% at every episode index), so a launch difference, not forgetting. Seen in the traces:
+first-person look mode (ACT_FIRST_PERSON) 5.7% / 9.5% of ticks with 2,796 / 4,943 entries (parent 0) and 60-75% of ticks swimming in the moat.
+Two launch differences from every run that reached the course: (1) --buttons dropped, so Policy.upgrade added C_UP and C_DOWN at btn.bias -4
+(sigmoid 1.8% per tick + floor 0.002: C-Up about every 5 s); (2) chain_strip's first condition is the red coin, not "stands on the grass where
+Bob-omb Battlefield begins", and the condition text is the policy's goal input. The frontier floor is not it (it needs stage > 1).
+Codex went ~63% -> 70%+ of the weekly meter on this run; the Codex app-servers leaked ~174 node_repl processes.
+c7 (launched 21:34 CDT, runs/c7/all.sh): frozen thinker-off 2x2 pad (5 vs full) x chain (chain_1527 vs c6's chain), 12 envs x 25 min each,
+seed 92001, snapshot ../agent_run65 (7c14d3c). Expected: pad5+1527 >= 50% course episodes; full+c6 ~0; pad cause -> full+1527 << pad5+1527;
+chain cause -> pad5+c6 << pad5+1527. Odds (mine): pad 55%, chain 20%, both 20%, neither 5%. Result: neither (see CAUSE above).
 
 ## START HERE (2026-10-02 afternoon CDT): the eight ceilings are closed in the tree; two re-audits, then the ONE run
 Bar (owner): given infinite compute the SAME code takes all 120 SM64 stars, no per-star or per-course code, no telemetry or savestates in the
