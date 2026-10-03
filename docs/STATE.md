@@ -38,16 +38,27 @@ architecture so far: 0.
   used frames from a policy that had not yet exploited the bonus: a gate must include the adversarial case.
 - This reproduces the old dead end ("view novelty pays turning", RND/novelty rewards). In a 3D game where the agent controls the
   camera, appearance novelty is not place novelty.
-- Next: temporal-distance novelty (reachability): an embedding trained on own trajectories so that frames within a few seconds are close;
-  a frame pays when it is far in that space from everything remembered. Camera spins and underwater wobble are reachable in seconds,
-  so they collapse; the embedding keeps training on wherever the agent dwells, so farmed variety dries up. Gate it offline on the
-  adversarial smoke3 frames (underwater + held camera) and the in-course frames, then a 12-min live run must show cells saturating.
+- Temporal-distance novelty (reachability) is the answer tried next: an embedding trained on own trajectories so that frames within a few
+  seconds are close; a frame pays when it is far in that space from everything remembered. Camera spins and underwater wobble are
+  reachable in seconds, so they collapse.
 
-## First experiment (not launched): the same network learns power-on -> Bob-omb Battlefield
-4 x 12 envs, 8 h, fresh weights, thinker off, new game every boot (--wipe 1), 9,000-tick episodes; REAL vs SHUFFLED novelty (each env
-paid another env's), two seeds, paired init. Frozen evals at 0/4/8 h on new seeds (48 episodes per checkpoint per seed), LOOK at films.
-Expected REAL castle >= 40% and course >= 10% at 8 h, SHUFFLED castle <= 15%, course <= 2%. Kill: first-person share > 25% or cells
-growing linearly at 1 h; REAL castle entries in hour 3 under 2x SHUFFLED.
+- Temporal-distance cells (phi = MLP on CLS, InfoNCE on own pairs within 5 s): offline on the farmed frames, new cells per 100 frames
+  7.2 -> 3.3 -> 2.5 across episodes (raw CLS 23 -> 24 -> 18) with 90% of course frames still new cells. Live with phi trained online every
+  160 ticks the review found metric churn (90% of new cells were revisits under a fixed phi). Now (b2926de): phi fit on a run-long
+  reservoir at refits (1/3/9 min, then ~18 min) and frozen between; refits re-cluster and merge cells (counts summed). Live 15 min: merges
+  2,169 -> 1,696 and 6,865 -> 1,621 at the refits, novelty pay 20-37 -> 12-17 per minute after the second refit, entropy 2.0-2.4,
+  first-person 1.3%; between refits cells still grow 400-1,200 per minute (states new to the current phi). Whether this drives the
+  agent anywhere is what e1 tests.
+
+## e1 (LAUNCHED 2026-10-03 01:37 CDT): does the same fresh network learn power-on -> Bob-omb Battlefield?
+runs/e1/launch.sh from the worktree ../agent_e1 at b2926de (binary copied, no junctions), launched detached (Start-Process) so the session
+cannot kill it. 4 x 12 envs, 480 min, fresh weights, thinker off, --wipe 1, 9,000-tick episodes; REAL (realA seed 101 GPU 1, realB 102
+GPU 2) vs SHUFFLED novelty (shufA 101 GPU 2, shufB 102 GPU 1: paid another env's novelty), paired init. ~274 ticks/s per arm.
+Watcher runs/e1/watch.py (every 10 min -> watch.jsonl, STOP files): entropy < 0.3, first-person > 25% after 1 h, REAL novelty pay per
+minute rising > 1.5x its first 30 min, disk < 15 GB, hour 3 REAL castle entries < 10 or < 2x SHUFFLED. Expected at hours 7-8: REAL
+castle >= 30%, course >= 5% of training episodes; SHUFFLED castle <= 15%, course <= 2%. Odds (mine): REAL castle >= 2x SHUFFLED with
+CI excluding 0: 40%; REAL course >= 5%: 20%; no difference: 40%. Then frozen evals of the 8 h policies on new seeds (--no-stagger,
+learning off) and films.
 
 ## Facts still true (measured earlier)
 - r5a (habits, old lineage) reaches the course ~70-85% of episodes, median ~250 s; a learned quasimetric return-to-view worked (42% vs
