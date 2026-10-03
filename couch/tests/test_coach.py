@@ -134,6 +134,24 @@ def test_event_removed_while_its_second_look_is_pending_is_not_paid(tmp_path):
     coach.close()
 
 
+def test_rewording_inherits_confirmations_promise_labels_and_does_not_wake(tmp_path):
+    yes = {"events": [{"id": "door", "answer": "yes", "frame": 3}]}
+    coach, credits = make(tmp_path, FakeS2([yes, {"answer": "yes"}]))
+    offers(coach)
+    pump(coach, 71, lambda: len(credits) == 1)
+    coach.promise_rows.append({"event": "door", "uid": 1000, "label": "toward"})
+    coach.looked, coach.audited, coach.wake = True, {"door"}, False
+    reworded = {"id": "door2", "text": "inside the hall behind the door", "question": "Is the player inside the hall?"}
+    assert coach._tool("set_events", {"events": [reworded], "sinks": ["water"], "reason": "wording"})[0].startswith("saved")
+    assert coach.root("door2") == "door" and coach._window(0, 0) == [] and (0, 0, "door") in coach.confirmed
+    assert [r["uid"] for r in coach.promise_rows if r["event"] == coach.root("door2")] == [1000]
+    coach.s2.answers.extend([{"events": [{"id": "door2", "answer": "yes", "frame": 2}]}, {"answer": "yes"}])
+    offers(coach, 100, episode=True)
+    pump(coach, 171, lambda: len(credits) == 2)
+    assert len(credits) == 2 and not coach.wake
+    coach.close()
+
+
 def test_rejected_and_event_shuffle(tmp_path):
     yes = {"events": [{"id": "door", "answer": "yes", "frame": 1}]}
     reject, _ = make(tmp_path, FakeS2([yes, {"answer": "no"}]))
@@ -190,7 +208,7 @@ def test_promise_weights_gate_and_shuffle(tmp_path):
     coach, _ = make(tmp_path, cells=cells)
     coach.promise_rows = rows
     wait_fit(coach)
-    assert torch.equal(cells.promise[:6], torch.tensor([0.1, 1.0, 2.0, 0.1, 1.0, 2.0]))
+    assert torch.equal(cells.promise[:6], torch.tensor([0.0, 1.0, 2.0, 0.0, 1.0, 2.0]))
     coach.close()
     flat = Cells(60, 6)
     gated, _ = make(tmp_path, cells=flat)
@@ -289,7 +307,7 @@ def test_promise_uses_permanent_uids_across_index_permutations(tmp_path):
     order = torch.roll(torch.arange(cells.size), 11)
     cells.uid[:cells.size], cells.protos[:cells.size] = cells.uid[order].clone(), cells.protos[order].clone()
     coach._poll(time.monotonic())
-    expected = torch.tensor([(0.1, 1.0, 2.0)[int(uid - 1000) % 3] for uid in cells.uid[:cells.size]])
+    expected = torch.tensor([(0.0, 1.0, 2.0)[int(uid - 1000) % 3] for uid in cells.uid[:cells.size]])
     assert torch.equal(cells.promise[:cells.size], expected)
     coach.close()
 

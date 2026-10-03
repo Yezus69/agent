@@ -31,13 +31,13 @@ The next thing this player has not yet done: '{text}'.
 The attached image shows 4 numbered frames (#1-#4, upscaled 2x) of this game. Judge each frame alone. For each frame answer "toward" (the frame shows the place where this happens, or something the player must reach or pass to get there: the building, door, entrance, path or object that leads to it), "sink" (a place or state the player cannot leave quickly and that makes no progress{sinks}), or "neither".
 Answer with JSON only: {{"frames": [{{"frame": 1, "label": ...}}, ...]}} with one entry per frame.'''
 ROLE = '''{brief}
-You are the Director for an agent that learns this game from its own play, with no human data. You never press buttons, write routes, or judge distance or progress. A cheap vision model (the Clerk) watches ALL of the agent's play as strips: 8 consecutive frames of one episode, 1 second apart. For each event on your list it answers yes / no / unsure; a yes that a second model confirms pays the agent once per episode. The agent will repeat whatever makes the Clerk say yes, so an event the Clerk can wrongly see in ordinary play will be farmed: a wrong event definition is worse than a missing event. Your levers: the EVENT list (in progress order, from power-on to the game's objective; each event has id, text = the visible fact on screen (places, objects, screens, HUD elements that are SEEN, with at least two details that together single it out from ordinary play), question = a yes/no question a viewer of an 8-frame strip can answer from the frames alone), the SINK list (short visual descriptions of places or states the agent cannot leave quickly and that make no progress), and your notes (your only memory between wakes). An event must only become true by making progress: never list a fact that is already true at power-on or that ordinary wandering shows (seeing a building from outside is not an event; being inside it is). At your first wake write the ordered list from your knowledge of this game: SMALL steps from where the agent is now (each next event reachable within about a minute of play from the previous one, starting with the very first thing a new player must do), and coarser steps far ahead that you refine when the agent gets close; keep the list dense around the last confirmed event. The Clerk is only asked about the next three unconfirmed events of each episode, so a later event cannot be paid early. Your definitions must match what this camera actually shows, so look at sheets of the agent's own frames before you write or change anything, and at every wake check frontier(rare), frontier(common) and rejected:<id> sheets, and correct an event's wording as soon as own frames of it exist. Name as a sink any place where frontier(common) shows the agent spending its time without progress, and remove a sink only when own frames show the agent leaving it quickly. Use one tool per turn and finish with done.'''
+You are the Director for an agent that learns this game from its own play, with no human data. You never press buttons, write routes, or judge distance or progress. A cheap vision model (the Clerk) watches ALL of the agent's play as strips: 8 consecutive frames of one episode, 1 second apart. For each event on your list it answers yes / no / unsure; a yes that a second model confirms pays the agent once per episode. The agent will repeat whatever makes the Clerk say yes, so an event the Clerk can wrongly see in ordinary play will be farmed: a wrong event definition is worse than a missing event. Your levers: the EVENT list (in progress order, from power-on to the game's objective; each event has id, text = the visible fact on screen (places, objects, screens, HUD elements that are SEEN, with at least two details that together single it out from ordinary play), question = a yes/no question a viewer of an 8-frame strip can answer from the frames alone), the SINK list (each sink is a visual state recognisable in ONE frame, such as being in water or in a pit, where the agent makes no progress and cannot leave quickly; never a behaviour over time), and your notes (your only memory between wakes). An event must only become true by making progress: never list a fact that is already true at power-on or that ordinary wandering shows (seeing a building from outside is not an event; being inside it is). At your first wake write the ordered list from your knowledge of this game: SMALL steps from where the agent is now (each next event reachable within about a minute of play from the previous one, starting with the very first thing a new player must do), and coarser steps far ahead that you refine when the agent gets close; keep the list dense around the last confirmed event. The Clerk is only asked about the next three unconfirmed events of each episode, so a later event cannot be paid early. Your definitions must match what this camera actually shows, so look at sheets of the agent's own frames before you write or change anything, and at every wake check frontier(rare), frontier(common) and rejected:<id> sheets, and correct an event's wording as soon as own frames of it exist. Name as a sink any place where frontier(common) shows the agent spending its time without progress, and remove a sink only when own frames show the agent leaving it quickly. Use one tool per turn and finish with done.'''
 TOOLS = '''TOOLS:
 stats(): event, strip, cell, and throughput statistics.
 sheet(what): 12 frames; what = recent | event:<id> | rejected:<id> | before_end | random.
 strip(env, episode, tick): eight frames beginning at that stored address.
 frontier(what): 12 archive cells with visit counts and promise labels; what = rare (the rarest places reached: a new stage shows up there first) | common (where the agent spends most of its time: sinks show up there).
-set_events(events, sinks, reason optional): replace lists; each event has id, text, question; ids are immutable. Audit event:<id> and give a reason to replace or remove one confirmed event per wake.
+set_events(events, sinks, reason optional): replace lists; each event has id, text, question; ids are immutable. Audit event:<id> and give a reason to replace or remove one confirmed event per wake; a new id put at the same list position as a removed one is a rewording of it and inherits its confirmations.
 note(text): replace your notes, up to 4 KB.
 done(summary): finish this wake.'''
 
@@ -140,10 +140,13 @@ class Coach:
         self.pool.submit(asked)
         return job
 
+    def root(self, eid):
+        return self.config.get("roots", {}).get(eid, eid)
+
     def _window(self, env, episode):
         events = self.config["events"]
-        highest = max((j for j, e in enumerate(events) if (env, episode, e["id"]) in self.confirmed), default=-1)
-        return [e for j, e in enumerate(events) if j <= highest + 3 and (env, episode, e["id"]) not in self.confirmed]
+        highest = max((j for j, e in enumerate(events) if (env, episode, self.root(e["id"])) in self.confirmed), default=-1)
+        return [e for j, e in enumerate(events) if j <= highest + 3 and (env, episode, self.root(e["id"])) not in self.confirmed]
 
     def offer(self, frames, tick, clear):
         now, self.tick = time.monotonic(), int(tick)
@@ -204,7 +207,7 @@ class Coach:
                         continue
                     if kind == "clerk":
                         for row in answer["events"]:
-                            if row["answer"] != "yes" or (job["env"], job["episode"], row["id"]) in self.confirmed or row["id"] not in live:
+                            if row["answer"] != "yes" or (job["env"], job["episode"], self.root(row["id"])) in self.confirmed or row["id"] not in live:
                                 continue
                             event = next(e for e in job["events"] if e["id"] == row["id"])
                             second = self._launch(SECOND.format(brief=self.game["brief"], **event), [(r[2], f"#{j + 1}") for j, r in enumerate(job["rows"])], SECOND_SCHEMA, self.second)
@@ -216,17 +219,17 @@ class Coach:
                             self.reject_count[event["id"]] += 1
                             row, collection = {"id": event["id"], "strip": strip, "frame": job["frame"]}, self.rejected
                         else:
-                            key = (strip["env"], strip["episode"], event["id"])
+                            key = (strip["env"], strip["episode"], self.root(event["id"]))
                             if key in self.confirmed or event["id"] not in live:
                                 continue
-                            self.wake |= not self.ticks[event["id"]]
+                            self.wake |= not self.ticks[key[2]]
                             self.confirmed.add(key)
                             shown = strip["rows"][job["frame"] - 1]
                             target = (strip["env"] + self.n // 2) % self.n if "events" in self.shuffle else strip["env"]
                             self.credit_late += not self.credit(target, shown[1], self.weight)
                             row = {"env": strip["env"], "episode": strip["episode"], "tick": shown[1], "id": event["id"], "clerk_secs": job["sent"] - strip["sent"], "second_secs": now - job["sent"]}
                             self._append("confirmed.jsonl", row)
-                            self.ticks[event["id"]].append(shown[1])
+                            self.ticks[key[2]].append(shown[1])
                             self.ages.append(now - strip["wall"])
                             row, collection = row | {"frame": shown[2]}, self.confirmations
                         collection.append(row)
@@ -252,8 +255,8 @@ class Coach:
 
     def _frontier_changed(self):
         recent = set(self.episode_order[-50:])
-        event = next((e for e in self.config["events"] if sum((i, ep, e["id"]) in self.confirmed for i, ep in recent) / max(1, len(recent)) < 0.2), None)
-        eid = event["id"] if event else None
+        event = next((e for e in self.config["events"] if sum((i, ep, self.root(e["id"])) in self.confirmed for i, ep in recent) / max(1, len(recent)) < 0.2), None)
+        eid = self.root(event["id"]) if event else None
         if eid != self.frontier_id:
             self.frontier_id, self.fit_at = eid, 0
             self.cells.promise[:self.cells.size] = 1.0
@@ -263,8 +266,8 @@ class Coach:
         event = self._frontier_changed()
         if event is None or not self.cells.size:
             return
-        labelled = {r["uid"] for r in self.promise_rows if r["event"] == event["id"]}
-        pending = {uid for j in self.promise_jobs if j["event"] == event["id"] for uid in j["cells"]}
+        labelled = {r["uid"] for r in self.promise_rows if r["event"] == self.frontier_id}
+        pending = {uid for j in self.promise_jobs if j["event"] == self.frontier_id for uid in j["cells"]}
         uids = self.cells.uid[:self.cells.size].cpu().tolist()
         ids = [uids[i] for i in self.cells.count[:self.cells.size].argsort().cpu().tolist() if uids[i] in self.cells.jpg and uids[i] not in labelled | pending][:32]
         for start in range(0, len(ids), 4):
@@ -272,7 +275,7 @@ class Coach:
             shape = schema({"frame": {"type": "integer", "minimum": 1, "maximum": len(cells)}, "label": {"enum": ["toward", "sink", "neither"]}}, "frames", len(cells))
             prompt = PROMISE.format(brief=self.game["brief"], text=event["text"], sinks="".join(f"; for example: {s}" for s in self.config["sinks"]))
             job = self._launch(prompt, [(self.cells.jpg[uid], f"#{j + 1} uid={uid}") for j, uid in enumerate(cells)], shape, self.clerk)
-            job.update(event=event["id"], cells=cells)
+            job.update(event=self.frontier_id, cells=cells)
             self.promise_jobs.append(job)
             self.promise_sent += 1
 
@@ -302,11 +305,11 @@ class Coach:
             opt.step()
         pred = (z @ w + b).argmax(1)
         accepted = float((pred[held] == truth).float().mean()) > float((truth == torch.bincount(y, minlength=3).argmax()).float().mean())
-        weights = {uid: (0.1, 1.0, 2.0)[labels.get(i, int(pred[i]))] for i, uid in enumerate(uids)} if accepted else None
+        weights = {uid: (0.0, 1.0, 2.0)[labels.get(i, int(pred[i]))] for i, uid in enumerate(uids)} if accepted else None
         return event, weights
 
     def _start_director(self, now):
-        if self.wake and self.direct_job is None:
+        if self.wake and self.direct_job is None and (not self.last_director or now - self.last_director >= 300):
             self.wake, self.last_director, self.direct_job = False, now, background(self._direct)
 
     def _direct(self):
@@ -377,13 +380,15 @@ class Coach:
             ids.add(e["id"])
         if any(not isinstance(s, str) or not s.strip() for s in sinks):
             raise ValueError("sinks must be non-empty strings")
-        removed = [e["id"] for e in self.config["events"] if e["id"] not in ids and any(k[2] == e["id"] for k in self.confirmed)]
+        removed = [e["id"] for e in self.config["events"] if e["id"] not in ids and any(k[2] == self.root(e["id"]) for k in self.confirmed)]
         if removed:
             if self.guarded or len(removed) > 1 or removed[0] not in self.audited or not isinstance(args.get("reason"), str) or not args["reason"].strip():
                 raise ValueError("one confirmed edit per wake requires its event sheet and a reason")
             self.guarded = True
         with self.gate:
-            self.config = {"version": self.config["version"] + 1, "events": events, "sinks": sinks}
+            old = self.config["events"]
+            roots = self.config.get("roots", {}) | {e["id"]: self.root(old[j]["id"]) for j, e in enumerate(events) if j < len(old) and old[j]["id"] not in ids and e["id"] not in {o["id"] for o in old}}
+            self.config = {"version": self.config["version"] + 1, "events": events, "sinks": sinks, "roots": roots}
             self.known.update({e["id"]: dict(e) for e in events})
             self._write_events()
 
@@ -407,9 +412,9 @@ class Coach:
 
     def _director_stats(self):
         recent, before = set(self.episode_order[-50:]), set(self.episode_order[:-50])
-        events = {e["id"]: {"last50": sum((i, ep, e["id"]) in self.confirmed for i, ep in recent),
-            "before": sum((i, ep, e["id"]) in self.confirmed for i, ep in before),
-            "median_tick": float(np.median(self.ticks[e["id"]])) if self.ticks[e["id"]] else None, "rejected": self.reject_count[e["id"]]} for e in self.config["events"]}
+        events = {e["id"]: {"last50": sum((i, ep, self.root(e["id"])) in self.confirmed for i, ep in recent),
+            "before": sum((i, ep, self.root(e["id"])) in self.confirmed for i, ep in before),
+            "median_tick": float(np.median(self.ticks[self.root(e["id"])])) if self.ticks[self.root(e["id"])] else None, "rejected": self.reject_count[e["id"]]} for e in self.config["events"]}
         labels = {r["uid"]: r["label"] for r in self.promise_rows if r["event"] == self.frontier_id}
         return self.stats() | {"events": events, "last50_episodes": len(recent), "before_episodes": len(before), "cells": self.cells.size,
             "sink_share": list(labels.values()).count("sink") / max(1, len(labels)), "toward_share": list(labels.values()).count("toward") / max(1, len(labels)),

@@ -120,7 +120,8 @@ class Novelty:
         self.z = self.embed(cls)
         idx = self.cells(self.z, cls, frames)
         first = ~self.seen[self.rows, idx]
-        pay = self.beta * first * (1 + self.count[idx]).rsqrt() * self.promise[idx] * ~clear
+        w = self.promise[idx]
+        pay = self.beta * first * torch.where(w > 1, 1.0, (1 + self.count[idx]).rsqrt()) * w * ~clear
         self.seen[self.rows, idx] = True
         self.count.index_add_(0, idx[first], torch.ones(int(first.sum()), device=self.count.device))
         return pay.roll(self.n // 2) if self.shuffle else pay
