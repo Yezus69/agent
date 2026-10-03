@@ -96,25 +96,71 @@ def test_ppo_update_runs():
     assert stats["update"] == 1 and math.isfinite(stats["pg"]) and not ppo.rows
 
 
-def test_novelty_pays_once_per_cell_per_episode_and_decays():
-    nv = Novelty(1, d=4, tau=0.1, beta=1.0, cap=8, device="cpu")
-    a, near, far = torch.tensor([[1.0, 0, 0, 0]]), torch.tensor([[1.0, 0.1, 0, 0]]), torch.tensor([[0, 1.0, 0, 0]])
-    no, yes = np.zeros(1, bool), np.ones(1, bool)
-    assert float(nv(a, no)[0]) == 1.0 and float(nv(near, no)[0]) == 0 and nv.size == 1
-    assert float(nv(far, no)[0]) == 1.0 and nv.size == 2
-    assert float(nv(a, no)[0]) == 0
-    assert float(nv(a, yes)[0]) == 0
-    assert float(nv(far, no)[0]) == pytest.approx(1 / math.sqrt(2))
+def tiny(n=1, **kw):
+    return Novelty(n, d=8, z=4, tau=0.3, beta=1.0, window=3, ring=64, pairs=512, cap=64, device="cpu", **kw)
+
+
+def test_novelty_warms_then_pays_once_per_cell_per_episode():
+    torch.manual_seed(0)
+    nv, no, yes = tiny(warm=300), np.zeros(1, bool), np.ones(1, bool)
+    walk = torch.randn(300, 1, 8)
+    assert all(float(nv(walk[k], no, no)[0]) == 0 for k in range(299)) and nv.loss is None
+    nv(walk[299], no, no)
+    assert nv.loss is not None and nv.kept > 256
+    x = torch.randn(1, 8) * 10
+    pays = [float(nv(x, no, no)[0]) for _ in range(3)]
+    assert pays[0] > 0 and pays[1] == pays[2] == 0
+    assert float(nv(x, yes, yes)[0]) == 0
     nv.seen[:] = False
-    assert float(nv(a, no)[0]) == pytest.approx(1 / math.sqrt(3))
+    assert float(nv(x, no, no)[0]) == pytest.approx(1 / math.sqrt(3), rel=1e-4)
+
+
+def test_recluster_merges_counts_and_seen_and_keeps_cells_apart():
+    torch.manual_seed(0)
+    nv = tiny(n=2, warm=10 ** 9)
+    base = torch.randn(6, 8)
+    nv.protos[:6] = torch.cat([base[:3], base[:3] + 1e-3]).half()
+    nv.count[:6] = torch.tensor([1.0, 2, 3, 4, 5, 6])
+    nv.seen[0, 3], nv.seen[1, 1], nv.size = True, True, 6
+    nv.recluster()
+    assert nv.size == 3 and nv.merged == 3 and torch.allclose(nv.count[:3], torch.tensor([5.0, 7, 9]))
+    assert bool(nv.seen[0, 0]) and bool(nv.seen[1, 1]) and int(nv.seen.sum()) == 2
+    z = nv.zp[:3]
+    assert float((z @ z.T).fill_diagonal_(-1).max()) < 1 - nv.tau
+
+
+def test_reservoir_pairs_stay_inside_episodes():
+    torch.manual_seed(0)
+    nv = tiny(warm=10 ** 9)
+    for k in range(200):
+        nv(torch.full((1, 8), float(k)), np.zeros(1, bool), np.array([k % 10 == 0]))
+    m = min(nv.kept, nv.M)
+    a, b = nv.pa[:m, 0].float(), nv.pb[:m, 0].float()
+    assert m > 100 and bool(((b - a >= 1) & (b - a <= 3) & (a // 10 == b // 10)).all())
 
 
 def test_novelty_shuffle_routes_another_envs_pay():
-    a, b = (Novelty(2, d=4, tau=0.1, beta=1.0, cap=8, device="cpu", shuffle=s) for s in (False, True))
-    x = torch.tensor([[1.0, 0, 0, 0], [0, 1.0, 0, 0]])
-    a(x, np.zeros(2, bool)), b(x, np.zeros(2, bool))
-    y = torch.tensor([[0, 0, 1.0, 0], [0, 1.0, 0, 0]])
-    assert torch.allclose(a(y, np.zeros(2, bool)).flip(0), b(y, np.zeros(2, bool)))
+    torch.manual_seed(0)
+    a = tiny(n=2, warm=300)
+    torch.manual_seed(0)
+    b = tiny(n=2, warm=300, shuffle=True)
+    walk = torch.randn(300, 2, 8)
+    for k in range(300):
+        a(walk[k], np.zeros(2, bool), np.zeros(2, bool))
+        b(walk[k], np.zeros(2, bool), np.zeros(2, bool))
+    x = torch.randn(2, 8) * 10
+    assert torch.allclose(a(x, np.zeros(2, bool), np.zeros(2, bool)).flip(0), b(x, np.zeros(2, bool), np.zeros(2, bool)))
+
+
+def test_temporal_embedding_learns_neighbours():
+    torch.manual_seed(0)
+    nv = Novelty(4, d=16, z=8, window=5, ring=400, pairs=4000, warm=10 ** 9, device="cpu")
+    places = torch.randn(40, 16)
+    for k in range(400):
+        nv(places[(k // 10) % 40].expand(4, -1) + 0.3 * torch.randn(4, 16), np.zeros(4, bool), np.zeros(4, bool))
+    nv.fit(300, batch=64)
+    z, z2 = nv.embed(places + 0.3 * torch.randn(40, 16)), nv.embed(places + 0.3 * torch.randn(40, 16))
+    assert float((z * z2).sum(1).mean()) > float((z @ z2.T).fill_diagonal_(0).sum() / (40 * 39)) + 0.3
 
 
 class Fake:

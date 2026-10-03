@@ -12,7 +12,7 @@ KEEP = ("level", "area", "flags", "stars", "x", "y", "z", "fvel", "action", "hea
 
 
 class Milestones:
-    def __init__(self, run, n, keep=40):
+    def __init__(self, run, n, keep=200):
         self.dir, self.keep = Path(run) / "eval_trace", keep
         self.dir.mkdir(parents=True, exist_ok=True)
         self.trace = [[] for _ in range(n)]
@@ -57,7 +57,7 @@ def arguments():
     p.add_argument("--learn", help="save path: PPO on the agent's own experience")
     p.add_argument("--reader", default="runs/k1/hud/reader_v6.pt")
     p.add_argument("--wipe", type=float, default=1.0, help="probability per boot that an env starts a new game (1 = no save carried)")
-    p.add_argument("--tau", type=float, default=0.1, help="novelty cell radius (cosine distance of DINOv3 CLS)")
+    p.add_argument("--tau", type=float, default=0.3, help="novelty cell radius in the temporal embedding (cosine distance)")
     p.add_argument("--beta", type=float, default=0.01)
     p.add_argument("--shuffle-novelty", action="store_true", help="control: each env is paid another env's novelty")
     p.add_argument("--novelty", help="novelty.pt to start from (cells and their visit counts)")

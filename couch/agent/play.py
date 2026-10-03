@@ -82,13 +82,13 @@ def fly(env, run, minutes, net, reward, novelty=None, ppo=None, save=None, seed=
                 d = env.dones()
             w = env.wiped() if hasattr(env, "wiped") else np.zeros(n, bool)
             live = env.live()
+            clear = d & ~asked
+            asked &= ~d
             if watch:
-                watch(env.telem(), d)
+                watch(env.telem(), clear)
             if pipe:
                 pad[d] = start
                 env.send(pad)
-            clear = d & ~asked
-            asked &= ~d
             for i in np.flatnonzero(d):
                 rec.close(i, {"ticks": int(etick[i])})
                 etick[i], done = 0, done + 1
@@ -99,7 +99,7 @@ def fly(env, run, minutes, net, reward, novelty=None, ppo=None, save=None, seed=
             r, counts, shown = reward(frames, d, w)
             sums["r_obj"] += float(r.sum())
             if novelty is not None:
-                ri = novelty(cls, clear).cpu().numpy()
+                ri = novelty(cls, clear, d).cpu().numpy()
                 sums["r_int"] += float(ri.sum())
                 r = r + ri
             if restart and hasattr(env, "request"):
@@ -130,7 +130,7 @@ def fly(env, run, minutes, net, reward, novelty=None, ppo=None, save=None, seed=
                 free = shutil.disk_usage(run).free / 2 ** 30
                 rec.off = free < disk_min
                 row = {"minutes": round((last - t0) / 60, 1), "episodes": done, "total": total, "tps": round(total / (last - t0), 1), "restarts": restarts, "disk_free_gb": round(free, 1)}
-                row |= {k: round(v, 3) for k, v in sums.items()} | reward.stats() | stats | ({"cells": novelty.size} if novelty is not None else {})
+                row |= {k: round(v, 3) for k, v in sums.items()} | reward.stats() | stats | ({"cells": novelty.size, "merged": novelty.merged, "phi_loss": novelty.loss} if novelty is not None else {})
                 if hasattr(env, "deadline_stats"):
                     row["deadlines"] = env.deadline_stats()
                 sums, stats = {k: 0.0 for k in sums}, {}

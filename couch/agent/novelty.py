@@ -1,37 +1,107 @@
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
 
 class Novelty:
-    def __init__(self, n, d=768, tau=0.1, beta=0.01, cap=100000, shuffle=False, device="cuda"):
-        self.protos, self.count = torch.zeros(cap, d, device=device), torch.zeros(cap, device=device)
-        self.seen = torch.zeros(n, cap, dtype=torch.bool, device=device)
-        self.n, self.size, self.tau, self.beta, self.cap, self.shuffle = n, 0, tau, beta, cap, shuffle
+    def __init__(self, n, d=768, z=64, tau=0.3, beta=0.01, window=50, ring=3000, pairs=100000, cap=100000, warm=2000, every=36000, shuffle=False, device="cuda"):
+        self.phi = nn.Sequential(nn.Linear(d, 512), nn.GELU(), nn.Linear(512, z)).to(device)
+        self.opt = torch.optim.Adam(self.phi.parameters(), 1e-3)
+        self.ring, self.ep = torch.zeros(n, ring, d, dtype=torch.half, device=device), torch.zeros(n, ring, dtype=torch.long, device=device)
+        self.pa, self.pb = (torch.zeros(pairs, d, dtype=torch.half, device=device) for _ in range(2))
+        self.protos, self.zp = torch.zeros(cap, d, dtype=torch.half, device=device), torch.zeros(cap, z, device=device)
+        self.count, self.seen = torch.zeros(cap, device=device), torch.zeros(n, cap, dtype=torch.bool, device=device)
+        self.episode, self.rows = torch.zeros(n, dtype=torch.long, device=device), torch.arange(n, device=device)
+        self.n, self.t, self.size, self.kept, self.loss, self.merged, self.next = n, 0, 0, 0, None, 0, warm
+        self.tau, self.beta, self.window, self.R, self.M, self.cap, self.every, self.shuffle = tau, beta, window, ring, pairs, cap, every, shuffle
 
-    def cells(self, x):
-        best, idx = (x @ self.protos[:self.size].T).max(1) if self.size else (torch.full((len(x),), -1.0, device=x.device), torch.zeros(len(x), dtype=torch.long, device=x.device))
+    def embed(self, x):
+        with torch.no_grad():
+            return torch.cat([F.normalize(self.phi(x[s:s + 8192].float()), dim=-1) for s in range(0, len(x), 8192)]) if len(x) else self.zp[:0]
+
+    def remember(self, k=4):
+        span, dev = min(self.t, self.R), self.ring.device
+        if span <= self.window + 1:
+            return
+        i = torch.randint(self.n, (k,), device=dev)
+        a = self.t - span + torch.randint(span - self.window, (k,), device=dev)
+        p = a + torch.randint(1, self.window + 1, (k,), device=dev)
+        ok = self.ep[i, a % self.R] == self.ep[i, p % self.R]
+        i, a, p = i[ok], a[ok], p[ok]
+        slot = self.kept + torch.arange(len(i), device=dev)
+        slot = torch.where(slot < self.M, slot, (torch.rand(len(i), device=dev) * (slot + 1)).long())
+        keep = slot < self.M
+        self.pa[slot[keep]], self.pb[slot[keep]] = self.ring[i[keep], a[keep] % self.R], self.ring[i[keep], p[keep] % self.R]
+        self.kept += len(i)
+
+    def fit(self, steps, batch=256, temp=0.1):
+        m = min(self.kept, self.M)
+        if m < batch:
+            return
+        for _ in range(steps):
+            j = torch.randint(m, (batch,), device=self.pa.device)
+            za, zb = (F.normalize(self.phi(x[j].float()), dim=-1) for x in (self.pa, self.pb))
+            loss = F.cross_entropy(za @ zb.T / temp, torch.arange(batch, device=za.device))
+            self.opt.zero_grad()
+            loss.backward()
+            self.opt.step()
+            self.loss = float(loss.detach())
+        self.recluster()
+
+    def recluster(self):
+        z = self.embed(self.protos[:self.size])
+        lead, keep, home = torch.zeros_like(z), [], torch.zeros(self.size, dtype=torch.long, device=z.device)
+        for i in range(self.size):
+            if keep:
+                b, j = (lead[:len(keep)] @ z[i]).max(0)
+                if 1 - b <= self.tau:
+                    home[i] = j
+                    continue
+            lead[len(keep)], home[i] = z[i], len(keep)
+            keep.append(i)
+        k = len(keep)
+        count = torch.zeros(k, device=z.device).index_add_(0, home, self.count[:self.size])
+        seen = torch.zeros(self.n, k, device=z.device).index_add_(1, home, self.seen[:, :self.size].float()) > 0
+        idx = torch.tensor(keep, dtype=torch.long, device=z.device)
+        self.protos[:k], self.zp[:k], self.count[:k], self.seen[:, :k] = self.protos[idx], z[idx], count, seen
+        self.count[k:self.size], self.seen[:, k:self.size] = 0, False
+        self.merged, self.size = self.merged + self.size - k, k
+
+    def cells(self, z, x):
+        best, idx = (z @ self.zp[:self.size].T).max(1) if self.size else (torch.full((len(z),), -1.0, device=z.device), torch.zeros(len(z), dtype=torch.long, device=z.device))
         for i in torch.nonzero(1 - best > self.tau).flatten().tolist():
             if self.size:
-                b, j = (self.protos[:self.size] @ x[i]).max(0)
+                b, j = (self.zp[:self.size] @ z[i]).max(0)
                 if 1 - b <= self.tau or self.size >= self.cap:
                     idx[i] = j
                     continue
-            self.protos[self.size], idx[i], self.size = x[i], self.size, self.size + 1
+            self.protos[self.size], self.zp[self.size], idx[i], self.size = x[i].half(), z[i], self.size, self.size + 1
         return idx
 
-    def __call__(self, cls, clear):
-        clear = torch.as_tensor(clear, device=self.seen.device)
+    def __call__(self, cls, clear, boot):
+        clear, boot = (torch.as_tensor(v, device=self.ring.device) for v in (clear, boot))
+        self.episode += boot
+        self.ring[:, self.t % self.R], self.ep[:, self.t % self.R] = cls.half(), self.episode
+        self.t += 1
+        self.remember()
         self.seen[clear] = False
-        idx, rows = self.cells(F.normalize(cls.float(), dim=-1)), torch.arange(self.n, device=self.seen.device)
-        first = ~self.seen[rows, idx]
+        if self.t >= self.next:
+            self.fit(500 if self.loss is None else 1000)
+            self.next = min(3 * self.t, self.t + self.every)
+        if self.loss is None:
+            return torch.zeros(self.n, device=cls.device)
+        idx = self.cells(self.embed(cls), cls)
+        first = ~self.seen[self.rows, idx]
         pay = self.beta * first * (1 + self.count[idx]).rsqrt() * ~clear
-        self.seen[rows, idx] = True
+        self.seen[self.rows, idx] = True
         self.count.index_add_(0, idx[first], torch.ones(int(first.sum()), device=self.count.device))
         return pay.roll(self.n // 2) if self.shuffle else pay
 
     def state(self):
-        return {"protos": self.protos[:self.size].cpu(), "count": self.count[:self.size].cpu(), "tau": self.tau}
+        return {"phi": self.phi.state_dict(), "protos": self.protos[:self.size].cpu(), "count": self.count[:self.size].cpu(), "tau": self.tau}
 
     def load(self, s):
-        self.size = len(s["protos"])
+        self.phi.load_state_dict(s["phi"])
+        self.size, self.loss = len(s["protos"]), 0.0
         self.protos[:self.size], self.count[:self.size] = s["protos"].to(self.protos), s["count"].to(self.count)
+        self.zp[:self.size] = self.embed(self.protos[:self.size])
