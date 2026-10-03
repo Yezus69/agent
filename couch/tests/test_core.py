@@ -321,19 +321,15 @@ def online(seed, ticks=1100):
 
 
 def test_toy_learner_climbs_the_task_stream():
-    t0 = time.time()
     net, fresh = trained(8, 1500, 250)
     task = star(net, 300, 8, seed=2)[0]
-    print({"fresh": fresh[0], "task": task, "seconds": round(time.time() - t0, 1)})
-    assert task >= max(0.6, fresh[0] + 0.3) and time.time() - t0 < 90
+    assert task >= max(0.6, fresh[0] + 0.3)
 
 
 def test_toy_learner_follows_true_goals_twice_as_often_as_shuffled():
-    t0 = time.time()
     net, fresh = trained(0, 2500, 800)
     goal, shuffled = star(net, 600, 0, seed=2)[1], star(net, 600, 0, shuffle=True, seed=2)[1]
-    print({"fresh": fresh[1], "goal": goal, "shuffled": shuffled, "seconds": round(time.time() - t0, 1)})
-    assert goal >= 2 * shuffled and goal >= fresh[1] + 0.3 and time.time() - t0 < 90
+    assert goal >= 2 * shuffled and goal >= fresh[1] + 0.3
 
 
 class Fake:

@@ -94,7 +94,7 @@ class Policy(nn.Module):
         return v - v.mean(0)
 
     def combine(self, adv, mode):
-        return (adv / self.sigma.clamp(min=0.01) * W.to(adv)[mode.long()]).sum(-1)
+        return (adv / self.sigma.clamp(min=1e-3) * W.to(adv)[mode.long()]).sum(-1)
 
     def candidates(self, lg, hd, prev, k, gen=None):
         E = lambda x, m: x.expand(m, *prev.shape[:-1], x.shape[-1])

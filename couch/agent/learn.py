@@ -125,11 +125,12 @@ class Learner:
             net.sigma.copy_((self.var / (1 - 0.99 ** (self.updates + 1))).sqrt())
             wts = F.softmax(net.combine(adv, mode), 0)
         E = lambda x: x.expand(K + 1, *x.shape)
-        actor = -(wts * net.logp(E(lg), E(hd), cand, E(pv[:tr]))).sum(0).mean() - 0.003 * net.entropy(lg, hd).mean()
+        ent = net.entropy(lg, hd).mean()
+        actor = -(wts * net.logp(E(lg), E(hd), cand, E(pv[:tr]))).sum(0).mean() - 0.003 * ent
         wm, cos = self.world(y, pad, cls, first, b["ok"])
         q = (net.value(logits.detach()).mean(-2) * mask).sum((0, 1)) / (tr * mask.sum(0)).clamp(min=1)
         hind = (kind == 0).float()
-        stats = {"loss_task": per[0], "loss_goal": per[1], "loss_explore": per[2], "q_task": q[0], "q_goal": q[1], "q_explore": q[2], "actor": actor, "wm": wm,
+        stats = {"loss_task": per[0], "loss_goal": per[1], "loss_explore": per[2], "q_task": q[0], "q_goal": q[1], "q_explore": q[2], "actor": actor, "ent": ent, "wm": wm,
                  "arrival": (arrived[bu + 1:, B:].any(0) * hind).sum() / hind.sum().clamp(min=1)} | cos
         return per.sum() + actor + wm, stats
 
