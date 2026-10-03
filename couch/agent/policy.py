@@ -2,36 +2,63 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from couch.agent.replay import Tokens
+
 COUNTERS = ("coins", "stars", "lives", "health")
+W = torch.tensor([[1.0, 0.0, 0.3], [0.3, 1.0, 0.0], [0.3, 0.0, 1.0]])
 
 
 def floor(k):
     return 0.01 if k > 2 else 0.004
 
 
+def symlog(x):
+    return torch.sign(x) * torch.log1p(x.abs())
+
+
+def symexp(x):
+    return torch.sign(x) * torch.expm1(x.abs())
+
+
+def start_pad(factors):
+    return [factors[0] // 2] + [0] * (len(factors) - 1)
+
+
+def mlp(i, w, o):
+    return nn.Sequential(nn.Linear(i, w), nn.LayerNorm(w), nn.GELU(), nn.Linear(w, w), nn.LayerNorm(w), nn.GELU(), nn.Linear(w, o))
+
+
 class Policy(nn.Module):
-    def __init__(self, factors, grid=(15, 20), d=768, proj=64, emb=256, hid=512):
+    def __init__(self, factors, grid=(15, 20), d=768, k=64, ch=128, emb=512, hid=512, z=64, width=512, bins=101):
         super().__init__()
-        self.factors, self.grid, self.d = list(factors), tuple(grid), d
-        self.cfg = {"factors": self.factors, "grid": list(grid), "d": d, "proj": proj, "emb": emb, "hid": hid}
-        self.eye = nn.Sequential(nn.Conv2d(d, proj, 1), nn.GELU(), nn.Conv2d(proj, 64, 3, 1, 1), nn.GELU(), nn.Conv2d(64, 128, 3, 2, 1), nn.GELU(),
-                                 nn.Conv2d(128, 128, 3, 2, 1), nn.GELU(), nn.AdaptiveAvgPool2d((4, 5)), nn.Flatten(), nn.Linear(2560, emb), nn.GELU())
-        self.pad_in, self.count_in = nn.Linear(sum(factors), 128), nn.Linear(2 * len(COUNTERS), 32)
+        self.factors, self.grid, self.d, self.z = list(factors), tuple(grid), d, z
+        self.cfg = {"factors": self.factors, "grid": list(grid), "d": d, "k": k, "ch": ch, "emb": emb, "hid": hid, "z": z, "width": width, "bins": bins}
+        A, c = sum(factors), z + 3
+        self.tokens = Tokens(d, k, grid)
+        self.eye = nn.Sequential(nn.Conv2d(k, ch // 2, 3, 1, 1), nn.GELU(), nn.Conv2d(ch // 2, ch, 3, 2, 1), nn.GELU(), nn.Conv2d(ch, ch, 3, 2, 1), nn.GELU(),
+                                 nn.AdaptiveAvgPool2d((4, 5)), nn.Flatten(), nn.Linear(20 * ch, emb), nn.LayerNorm(emb))
+        self.pad_in, self.count_in = nn.Linear(A, 128), nn.Linear(2 * len(COUNTERS), 32)
         self.gru = nn.GRU(emb + 160, hid)
-        self.logits, self.hold, self.value, self.ahead = nn.Linear(hid, sum(factors)), nn.Linear(hid, len(factors)), nn.Linear(hid, 1), nn.Linear(hid, 3 * d)
+        self.actor = mlp(hid + c, width, A + len(factors))
+        self.critics = nn.ModuleList(mlp(hid + A + c, width, 3 * bins) for _ in range(2))
+        self.wm_in, self.wm, self.wm_out = nn.Linear(A, 128), nn.GRU(128, hid), nn.Linear(hid, d)
+        self.register_buffer("sigma", torch.ones(3))
+        self.register_buffer("bins", torch.linspace(-1, 1, bins) * symlog(torch.tensor(20.0)), persistent=False)
         with torch.no_grad():
-            for m in (self.logits, self.hold, self.value):
+            for m in (self.actor[-1], *(q[-1] for q in self.critics)):
                 m.weight.zero_()
                 m.bias.zero_()
             ends = torch.tensor(self.factors).cumsum(0)
-            self.logits.bias[ends[torch.tensor(self.factors) == 2] - 1] = -3.5
-            self.hold.bias.fill_(2.2)
+            self.actor[-1].bias[ends[torch.tensor(self.factors) == 2] - 1] = -3.5
+            self.actor[-1].bias[A:] = 2.2
+
+    def onehot(self, a):
+        return torch.cat([F.one_hot(a[..., j].long(), k) for j, k in enumerate(self.factors)], -1).float()
 
     def features(self, tok, prev, counts, h=None, first=None):
         T, B = tok.shape[:2]
-        x = self.eye(tok.reshape(T * B, *self.grid, self.d).permute(0, 3, 1, 2).float()).view(T, B, -1)
-        p = torch.cat([F.one_hot(prev[..., j].long(), k) for j, k in enumerate(self.factors)], -1).float()
-        x = torch.cat([x, F.gelu(self.pad_in(p)), F.gelu(self.count_in(counts.float()))], -1)
+        x = self.eye(tok.flatten(0, 1).permute(0, 3, 1, 2)).view(T, B, -1)
+        x = torch.cat([x, F.gelu(self.pad_in(self.onehot(prev))), F.gelu(self.count_in(counts.float()))], -1)
         h = x.new_zeros(1, B, self.cfg["hid"]) if h is None else h
         if first is None:
             return self.gru(x, h)
@@ -43,14 +70,40 @@ class Policy(nn.Module):
             out.append(y)
         return torch.cat(out), h
 
-    def heads(self, y):
-        return self.logits(y), self.hold(y), self.value(y)[..., 0]
-
     @torch.no_grad()
     def step(self, tok, prev, counts, h=None):
-        y, h = self.features(tok[None], prev[None], counts[None], h)
-        lg, hd, v = self.heads(y[0])
-        return lg, hd, v, h
+        return self.features(tok[None], prev[None], counts[None], h)[1]
+
+    def ctx(self, g, mode):
+        return torch.cat([g.float(), F.one_hot(mode.long(), 3).float()], -1)
+
+    def policy(self, h, c):
+        out = self.actor(torch.cat([h, c.expand(*h.shape[:-1], -1)], -1))
+        return out[..., :-len(self.factors)], out[..., -len(self.factors):]
+
+    def q(self, h, a, c, critics=None):
+        x = torch.cat([h.expand(*a.shape[:-1], -1), self.onehot(a), c.expand(*a.shape[:-1], -1)], -1)
+        return torch.stack([m(x).unflatten(-1, (3, -1)) for m in critics or self.critics], -3)
+
+    def value(self, logits):
+        return symexp((F.softmax(logits.float(), -1) * self.bins).sum(-1))
+
+    def advantage(self, h, cand, c):
+        v = self.value(self.q(h, cand, c)).amin(-2)
+        return v - v.mean(0)
+
+    def combine(self, adv, mode):
+        return (adv / self.sigma.clamp(min=0.01) * W.to(adv)[mode.long()]).sum(-1)
+
+    @torch.no_grad()
+    def act(self, h, c, mode, prev, gen=None, pick=0):
+        lg, hd = self.policy(h, c)
+        if not pick:
+            return self.sample(lg, hd, prev, gen)
+        cand = self.sample(lg.expand(pick, *lg.shape), hd.expand(pick, *hd.shape), prev.expand(pick, *prev.shape), gen)
+        a = self.combine(self.advantage(h, cand, c), mode)
+        k = torch.multinomial(F.softmax(a.T, -1), 1, generator=gen)[:, 0]
+        return cand[k, torch.arange(len(k), device=k.device)]
 
     def dist(self, logits, hold):
         qs = [(1 - floor(k)) * F.softmax(x.float(), -1) + floor(k) / k for k, x in zip(self.factors, logits.split(self.factors, -1))]

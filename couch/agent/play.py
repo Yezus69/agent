@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import shutil
@@ -5,16 +6,12 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import cv2
 import numpy as np
 import torch
 
-from couch.agent.policy import counters
+from couch.agent.novelty import jpeg
+from couch.agent.policy import counters, start_pad
 from couch.perception.encoder import Eyes
-
-
-def jpeg(rgb, quality=80):
-    return cv2.imencode(".jpg", np.ascontiguousarray(rgb[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, quality])[1].tobytes()
 
 
 class Recorder:
@@ -52,6 +49,45 @@ class Recorder:
             old.unlink(missing_ok=True)
 
 
+class Goals:
+    def __init__(self, n, task, d, z, novelty=None, near=256, shuffle=False, reach=600, rest=300, device="cuda"):
+        self.task, self.novelty, self.near, self.shuffle, self.reach, self.rest, self.z = torch.as_tensor(task, device=device), novelty, near, shuffle, reach, rest, z
+        self.mode, self.left = torch.where(self.task, 0, 2), torch.zeros(n, dtype=torch.long, device=device)
+        self.target, self.shown = torch.zeros(n, d, device=device), torch.zeros(n, d, device=device)
+        self.counts = {"picks": 0, "arrived": 0, "timeouts": 0}
+
+    def __call__(self, dm):
+        nv = self.novelty
+        on = nv is not None and nv.z is not None
+        goal = self.mode == 1
+        if on:
+            hit = goal & (1 - (nv.z * nv.embed(self.target)).sum(-1) <= nv.tau)
+        else:
+            hit = torch.zeros_like(goal)
+        self.left -= 1
+        end = ~self.task & ((self.left <= 0) | dm | hit)
+        self.counts["arrived"] += int(hit.sum())
+        self.counts["timeouts"] += int((goal & (self.left <= 0) & ~hit & ~dm).sum())
+        go = end & ((self.mode == 2) | dm)
+        self.mode, self.left = torch.where(end, 2, self.mode), torch.where(end, self.rest, self.left)
+        if on and go.any():
+            rows = go.nonzero().flatten()
+            idx = nv.pick(nv.z[rows], self.near)
+            show = nv.pick(nv.z[rows], self.near) if self.shuffle else idx
+            ok = (idx >= 0) & (show >= 0)
+            rows, idx, show = rows[ok], idx[ok], show[ok]
+            self.target[rows], self.shown[rows] = nv.protos[idx].float(), nv.protos[show].float()
+            self.mode[rows], self.left[rows] = 1, self.reach
+            self.counts["picks"] += len(rows)
+        goal = self.mode == 1
+        g = nv.embed(self.shown) * goal[:, None] if on else torch.zeros(len(goal), self.z, device=goal.device)
+        return g, self.mode, self.target * goal[:, None]
+
+    def stats(self):
+        out, self.counts = self.counts, {k: 0 for k in self.counts}
+        return out
+
+
 def log(run, row):
     try:
         print(json.dumps(row), flush=True)
@@ -61,21 +97,26 @@ def log(run, row):
         pass
 
 
-def fly(env, run, minutes, net, reward, novelty=None, ppo=None, save=None, seed=0, film=4, stride=1, pipe=True, restart=300, retain=40, disk_min=10.0, watch=None, snap=10.0, device="cuda"):
+def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None, coach=None, goals=False, task_envs=None, pick=0, commit=1, near=256, shuffle_goals=False,
+        min_ratio=0.0, save=None, seed=0, film=4, stride=1, pipe=True, restart=300, retain=40, disk_min=10.0, watch=None, snap=10.0, device="cuda"):
     run, dev, n = Path(run), torch.device(device), env.n
     pipe = pipe and hasattr(env, "send")
     eyes, rec, gen = Eyes(dev, env.frame_hw, batch_size=n), Recorder(run, n, film, stride, retain), torch.Generator(dev).manual_seed(seed)
-    start = np.zeros(len(env.factors), np.int64)
-    start[0] = 12
+    start = np.array(start_pad(env.factors))
     pad, h = np.tile(start, (n, 1)), torch.zeros(1, n, net.cfg["hid"], device=dev)
     prev = torch.as_tensor(pad, device=dev)
-    etick, blind, asked = np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool)
-    done = total = restarts = 0
+    ctl = Goals(n, np.arange(n) < (n // 4 if task_envs is None else task_envs), net.d, net.z, novelty if goals else None, near, shuffle_goals, device=dev)
+    lock = learner.lock if learner is not None else contextlib.nullcontext()
+    etick, blind, asked, held, born = np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool), np.zeros(n, int), np.ones(n, bool)
+    done = total = restarts = tick = 0
     sums = {"r_obj": 0.0, "r_int": 0.0}
+    ready = bool(net.tokens.ready)
     t0 = last = snapped = time.time()
-    pending, stats = None, {}
     frames = env.step(pad).copy()
     d = env.dones()
+    if learner is not None:
+        learner.bank = (novelty.frozen, novelty.protos[:novelty.size].clone(), novelty.tau)
+        learner.begin()
     try:
         while time.time() - t0 < minutes * 60 and not (run / "STOP").exists():
             if not pipe:
@@ -90,37 +131,52 @@ def fly(env, run, minutes, net, reward, novelty=None, ppo=None, save=None, seed=
                 pad[d] = start
                 env.send(pad)
             for i in np.flatnonzero(d):
-                rec.close(i, {"ticks": int(etick[i])})
-                etick[i], done = 0, done + 1
+                rec.close(i, {"ticks": int(etick[i]), "wiped": bool(born[i])})
+                etick[i], born[i], done = 0, w[i], done + 1
             dm = torch.as_tensor(d, device=dev)
             h = h * ~dm[None, :, None]
             prev = torch.where(dm[:, None], torch.as_tensor(start, device=dev), torch.as_tensor(pad, device=dev) if pipe else prev)
             patches, cls = eyes(frames)
             r, counts, shown = reward(frames, d, w)
             sums["r_obj"] += float(r.sum())
-            if novelty is not None:
-                ri = novelty(cls, clear, d).cpu().numpy()
-                sums["r_int"] += float(ri.sum())
-                r = r + ri
+            ri = novelty(cls, clear, d, frames) if novelty is not None else torch.zeros(n, device=dev)
+            sums["r_int"] += float(ri.sum())
             if restart and hasattr(env, "request"):
                 blind = np.where(shown | d, 0, blind + 1)
                 for i in np.flatnonzero(blind >= restart):
                     env.request(i)
                     blind[i], asked[i], restarts = 0, True, restarts + 1
+            if coach is not None:
+                coach.offer(frames, tick, clear)
+            fresh = not ready and net.tokens.offer(patches)
+            if fresh:
+                ready, h = True, h * 0
+                if learner is not None:
+                    learner.net.tokens.load_state_dict(net.tokens.state_dict())
+            tok = net.tokens.encode(patches) if ready else None
+            g, mode, goal = ctl(dm)
             cnt = counters(counts).to(dev)
-            lg, hd, v, h2 = net.step(patches, prev, cnt, h)
-            if ppo is not None and pending is not None and ppo.add(*pending, r, w):
-                stats = ppo.update(v)
-            act = net.sample(lg, hd, prev, gen)
-            if ppo is not None:
-                pending = (h, patches, cls, prev, act, net.logp(lg, hd, act, prev), v, cnt, torch.as_tensor(d, device=dev))
+            with lock:
+                h2 = net.step(net.tokens.decode(tok) if ready else torch.zeros(n, *net.grid, net.cfg["k"], device=dev), prev, cnt, h)
+                act = net.act(h2[0], net.ctx(g, mode), mode, prev, gen, pick)
+            due = (held <= 0) | d | ~live
+            held = np.where(due, commit, held) - 1
             lv = torch.as_tensor(live, device=dev)
-            h, prev = torch.where(lv[None, :, None], h2, h), torch.where(lv[:, None], act, prev)
+            act = torch.where(torch.as_tensor(due, device=dev)[:, None] & lv[:, None], act, prev)
+            if ready and replay is not None:
+                replay.add(tick, tok, cls, act, cnt, dm | fresh, w, r, ri, h[0], goal, mode)
+            h, prev = torch.where(lv[None, :, None], h2, h), act
             pad = act.cpu().numpy()
             for i in np.flatnonzero(live):
                 rec.add(i, etick[i], f"c{counts[i, 0]}s{counts[i, 1]}", pad[i], frames[i])
             etick += live
             total += int(live.sum())
+            tick += 1
+            if learner is not None:
+                if tick % 100 == 0:
+                    learner.bank = (novelty.frozen, novelty.protos[:novelty.size].clone(), novelty.tau)
+                while learner.behind(min_ratio):
+                    time.sleep(0.002)
             if pipe:
                 frames, d = env.recv().copy(), env.dones()
             else:
@@ -129,27 +185,34 @@ def fly(env, run, minutes, net, reward, novelty=None, ppo=None, save=None, seed=
                 last = time.time()
                 free = shutil.disk_usage(run).free / 2 ** 30
                 rec.off = free < disk_min
-                row = {"minutes": round((last - t0) / 60, 1), "episodes": done, "total": total, "tps": round(total / (last - t0), 1), "restarts": restarts, "disk_free_gb": round(free, 1)}
-                row |= {k: round(v, 3) for k, v in sums.items()} | reward.stats() | stats | ({"cells": novelty.size, "merged": novelty.merged, "phi_loss": novelty.loss} if novelty is not None else {})
+                row = {"minutes": round((last - t0) / 60, 1), "tick": tick, "episodes": done, "total": total, "tps": round(total / (last - t0), 1), "restarts": restarts,
+                       "disk_free_gb": round(free, 1)}
+                row |= {k: round(v, 3) for k, v in sums.items()} | reward.stats() | ctl.stats() | (learner.stats() if learner is not None else {})
+                row |= ({"cells": novelty.size, "merged": novelty.merged, "phi_loss": novelty.loss} if novelty is not None else {}) | (coach.stats() if coach is not None else {})
                 if hasattr(env, "deadline_stats"):
                     row["deadlines"] = env.deadline_stats()
-                sums, stats = {k: 0.0 for k in sums}, {}
+                sums = {k: 0.0 for k in sums}
                 log(run, row)
                 reward.save()
                 if save and last - snapped >= snap * 60:
                     snapped = last
                     (run / "ck").mkdir(exist_ok=True)
-                    net.save(run / "ck" / f"policy_{round((last - t0) / 60):04d}.pt")
-                    net.save(save)
+                    with lock:
+                        net.save(run / "ck" / f"policy_{round((last - t0) / 60):04d}.pt")
+                        net.save(save)
                     if novelty is not None:
                         torch.save(novelty.state(), run / "novelty.pt")
     finally:
+        if learner is not None:
+            learner.close()
+        if coach is not None:
+            coach.close()
         for i in range(n):
-            rec.close(i, {"ticks": int(etick[i]), "censored": True})
+            rec.close(i, {"ticks": int(etick[i]), "wiped": bool(born[i]), "censored": True})
         rec.saver.shutdown()
         reward.save()
         if save:
             net.save(save)
         if novelty is not None:
             torch.save(novelty.state(), run / "novelty.pt")
-    return {"episodes": done}
+    return {"episodes": done, "ticks": tick}

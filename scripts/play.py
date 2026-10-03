@@ -1,7 +1,11 @@
 import argparse
+import glob
 import json
 import os
 import sys
+import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -43,7 +47,7 @@ class Milestones:
 def arguments():
     p = argparse.ArgumentParser()
     p.add_argument("--run", required=True)
-    p.add_argument("--minutes", type=float, required=True)
+    p.add_argument("--minutes", type=float, default=0.0)
     p.add_argument("--envs", type=int, default=12)
     p.add_argument("--shards", type=int, default=4)
     p.add_argument("--seed", type=int, default=0)
@@ -54,16 +58,28 @@ def arguments():
     p.add_argument("--no-pipe", action="store_true")
     p.add_argument("--no-stagger", action="store_true")
     p.add_argument("--policy", help="checkpoint to play or continue; fresh weights when absent")
-    p.add_argument("--learn", help="save path: PPO on the agent's own experience")
+    p.add_argument("--learn", help="save path: the off-policy learner trains on a replay of all own experience")
     p.add_argument("--reader", default="runs/k1/hud/reader_v6.pt")
     p.add_argument("--wipe", type=float, default=1.0, help="probability per boot that an env starts a new game (1 = no save carried)")
     p.add_argument("--tau", type=float, default=0.3, help="novelty cell radius in the temporal embedding (cosine distance)")
     p.add_argument("--beta", type=float, default=0.01)
     p.add_argument("--shuffle-novelty", action="store_true", help="control: each env is paid another env's novelty")
-    p.add_argument("--novelty", help="novelty.pt to start from (cells and their visit counts)")
-    p.add_argument("--rollout", type=int, default=160)
-    p.add_argument("--lr", type=float, default=2.5e-4)
-    p.add_argument("--gamma", type=float, default=0.999)
+    p.add_argument("--novelty", help="novelty.pt to start from (cells and their visit counts); frozen when not learning")
+    p.add_argument("--goals", action="store_true", help="envs past --task-envs alternate goal mode (a picked archive cell) and explore mode")
+    p.add_argument("--task-envs", type=int, help="envs that always play task mode (default envs // 4)")
+    p.add_argument("--shuffle-goals", action="store_true", help="control: the policy is shown another picked cell than the one arrival is measured on")
+    p.add_argument("--near", type=int, default=256, help="goal cells are picked among this many nearest cells in the temporal embedding")
+    p.add_argument("--pick", type=int, default=0, help="sample this many pads and choose by softmax of the critics' combined advantage")
+    p.add_argument("--commit", type=int, default=1, help="hold each chosen pad for this many ticks")
+    p.add_argument("--cap", type=int, default=60000, help="replay ticks per env")
+    p.add_argument("--warm", type=int, default=20000, help="env-ticks in the replay before the learner starts")
+    p.add_argument("--ratio", type=float, default=64.0, help="max trained ticks per collected env-tick")
+    p.add_argument("--min-ratio", type=float, default=0.0, help="lock-step only: the fleet waits until the learner has trained this many ticks per collected tick")
+    p.add_argument("--sync", type=float, default=10.0, help="seconds between weight copies to the acting network")
+    p.add_argument("--lr", type=float, default=1e-4)
+    p.add_argument("--learn-device", default="cuda")
+    p.add_argument("--films", help="glob of recorded episodes with per-tick films: fill the replay from them in time order, then train --offline minutes, no game")
+    p.add_argument("--offline", type=float, default=0.0)
     p.add_argument("--film", type=int, default=4)
     p.add_argument("--stride", type=int, default=1)
     p.add_argument("--restart", type=int, default=300)
@@ -85,46 +101,119 @@ def make_env(args, run):
     return make(args.envs, run / "sims", args.seed, shards=args.shards, stagger=not args.no_stagger, wipe=args.wipe, **kw)
 
 
+def offline(args, run, net, novelty, replay, learner, reward):
+    import cv2
+    import torch
+
+    from couch.agent.play import log
+    from couch.agent.policy import counters, start_pad
+    from couch.perception.encoder import Eyes
+
+    todo, n, dev, pool = deque(sorted(glob.glob(args.films), key=os.path.getmtime)), replay.n, torch.device("cuda"), ThreadPoolExecutor(8)
+    if not todo:
+        sys.exit(f"no films match {args.films}")
+
+    def take():
+        while todo:
+            z = np.load(todo.popleft())
+            if len(z["film_tick"]) > 1 and (np.diff(z["film_tick"]) == 1).all():
+                return [z["film_pad"], z["film_jpg"], z["film_off"], json.loads(str(z["outcome"])).get("wiped", True), 0]
+        return None
+
+    def frame(lane):
+        return cv2.imdecode(lane[1][lane[2][lane[4]]:lane[2][lane[4] + 1]], cv2.IMREAD_COLOR)[..., ::-1]
+
+    lanes, tick, start = [take() for _ in range(n)], 0, torch.tensor(start_pad(net.factors), device=dev)
+    h, prev, eyes = torch.zeros(1, n, net.cfg["hid"], device=dev), start.repeat(n, 1), None
+    while all(lane is not None for lane in lanes):
+        frames = np.stack(list(pool.map(frame, lanes)))
+        eyes = eyes or Eyes(dev, frames.shape[1:3], batch_size=n)
+        boot = np.array([lane[4] == 0 for lane in lanes])
+        wiped = boot & np.array([lane[3] for lane in lanes])
+        patches, cls = eyes(frames)
+        r, counts, _ = reward(frames, boot, wiped)
+        ri = novelty(cls, boot, boot, frames)
+        bm = torch.as_tensor(boot, device=dev)
+        h, prev = h * ~bm[None, :, None], torch.where(bm[:, None], start, prev)
+        act = torch.as_tensor(np.stack([lane[0][lane[4]] for lane in lanes]), device=dev).long()
+        if bool(net.tokens.ready) or net.tokens.offer(patches):
+            tok, cnt = net.tokens.encode(patches), counters(counts).to(dev)
+            h2 = net.step(net.tokens.decode(tok), prev, cnt, h)
+            replay.add(tick, tok, cls, act, cnt, bm, wiped, r, ri, h[0], torch.zeros_like(cls), torch.full((n,), 2, device=dev))
+            h, tick = h2, tick + 1
+        prev = act
+        for i, lane in enumerate(lanes):
+            lane[4] += 1
+            if lane[4] == len(lane[0]):
+                lanes[i] = take()
+        if tick and tick % 1000 == 0:
+            log(run, {"fill_tick": tick, "films_left": len(todo), "cells": novelty.size, "phi_loss": novelty.loss})
+    learner.net.load_state_dict(net.state_dict())
+    learner.bank, _ = (novelty.frozen, novelty.protos[:novelty.size].clone(), novelty.tau), learner.stats()
+    for m in range(int(args.offline)):
+        learner.run(time.time() + 60)
+        log(run, {"minutes": m + 1, "fill_ticks": tick} | learner.stats())
+    learner.net.save(args.learn)
+    torch.save(novelty.state(), run / "novelty.pt")
+
+
 if __name__ == "__main__":
     args = arguments().parse_args()
-    if args.learn and args.realtime:
-        sys.exit("learning runs lock-step; real time is for frozen evaluation")
+    if args.films and not args.learn:
+        sys.exit("--films needs --learn (the checkpoint path)")
+    import copy
+
     import torch
 
     from couch.agent.hud import Reader
+    from couch.agent.learn import GAMMA, Learner
     from couch.agent.novelty import Novelty
     from couch.agent.play import fly
     from couch.agent.policy import Policy
-    from couch.agent.ppo import PPO
+    from couch.agent.replay import Replay
     from couch.agent.reward import Reward
     from couch.configs import load
 
     run = Path(args.run)
     run.mkdir(parents=True, exist_ok=True)
     (run / "args.json").write_text(json.dumps(vars(args), indent=1))
-    env = make_env(args, run)
-    watch = Milestones(run, env.n)
+    torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = torch.backends.cudnn.benchmark = True
+    factors = [25] + [2] * len(args.buttons.split(","))
+    env = None if args.films else make_env(args, run)
+    n = args.envs if env is None else env.n
+    watch = None if env is None else Milestones(run, n)
     try:
-        grid = tuple(v // 16 for v in env.frame_hw)
+        grid = (15, 20) if env is None else tuple(v // 16 for v in env.frame_hw)
         torch.manual_seed(args.seed)
-        net = Policy.load(args.policy, "cuda") if args.policy else Policy(env.factors, grid).cuda().eval()
-        if net.factors != list(env.factors):
-            sys.exit(f"policy factors {net.factors} != adapter factors {env.factors}")
-        ppo = novelty = None
-        if args.learn:
-            ppo = PPO(net, T=args.rollout, lr=args.lr, gamma=args.gamma)
-            novelty = Novelty(env.n, tau=args.tau, beta=args.beta, shuffle=args.shuffle_novelty)
+        net = Policy.load(args.policy, "cuda") if args.policy else Policy(factors, grid).cuda().eval()
+        if net.factors != factors:
+            sys.exit(f"policy factors {net.factors} != adapter factors {factors}")
+        novelty = replay = learner = None
+        if args.learn or args.goals or args.novelty:
+            novelty = Novelty(n, tau=args.tau, beta=args.beta, shuffle=args.shuffle_novelty)
             if args.novelty:
                 novelty.load(torch.load(args.novelty, weights_only=False))
+            if not args.learn:
+                novelty.next = float("inf")
+        if args.learn:
+            replay = Replay(n, args.cap, factors, grid, net.cfg["k"], net.d, net.cfg["hid"])
+            print(json.dumps({"replay_bytes_per_tick": replay.bytes, "replay_gb": round(replay.bytes * args.cap * n / 2 ** 30, 2)}), flush=True)
+            learner = Learner(copy.deepcopy(net).to(args.learn_device), replay, act=None if env is None else net, device=args.learn_device, lr=args.lr, warm=args.warm,
+                              ratio=args.ratio, sync=args.sync, seed=args.seed)
         game, relabel = load("sm64"), None
         if args.s2:
             from couch.agent.hud import Relabel
             from couch.agent.s2 import S2
 
             relabel = Relabel(S2(log=str(run / "s2.jsonl"), timeout=120.0), game["hud_prompt"], [x.split(":") for x in args.hud_base.split(",")], run / "hud")
-        reward = Reward(env.n, Reader(args.reader), game["counters"], run / "ledger.json", relabel, gamma=args.gamma)
-        fly(env, run, args.minutes, net, reward, novelty, ppo, args.learn, seed=args.seed, film=args.film, stride=args.stride, pipe=not args.no_pipe and not args.realtime,
-            restart=args.restart, retain=args.retain, disk_min=args.disk_min, watch=watch)
+        reward = Reward(n, Reader(args.reader), game["counters"], run / "ledger.json", relabel, gamma=GAMMA[0])
+        if env is None:
+            offline(args, run, net, novelty, replay, learner, reward)
+        else:
+            fly(env, run, args.minutes, net, reward, novelty, learner, replay, goals=args.goals, task_envs=args.task_envs, pick=args.pick, commit=args.commit, near=args.near,
+                shuffle_goals=args.shuffle_goals, min_ratio=0.0 if args.realtime else args.min_ratio, save=args.learn, seed=args.seed, film=args.film, stride=args.stride,
+                pipe=not args.no_pipe and not args.realtime, restart=args.restart, retain=args.retain, disk_min=args.disk_min, watch=watch)
     finally:
-        watch.close()
-        env.close()
+        if env is not None:
+            watch.close()
+            env.close()

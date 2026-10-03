@@ -1,0 +1,194 @@
+import copy
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import torch
+import torch.nn.functional as F
+
+from couch.agent.policy import start_pad, symlog
+
+GAMMA = (0.9997, 0.9995, 0.99)
+
+
+def nstep(r, stop, v, gamma, n):
+    T = len(v)
+    g, live = torch.zeros_like(v), torch.ones_like(v)
+    for j in range(n):
+        g = g + live * gamma ** j * r[j:j + T]
+        live = live * ~stop[j:j + T]
+    return g + live * gamma ** n * v
+
+
+def twohot(x, bins):
+    x = symlog(x).clamp(bins[0], bins[-1])
+    i = torch.searchsorted(bins, x.contiguous()).clamp(1, len(bins) - 1)
+    w = ((x - bins[i - 1]) / (bins[i] - bins[i - 1]))[..., None]
+    return F.one_hot(i - 1, len(bins)) * (1 - w) + F.one_hot(i, len(bins)) * w
+
+
+def reach(first, ok, t, k, j=slice(None)):
+    seg = first.long().cumsum(0)
+    return (seg[t + k, j] == seg[t, j]) & ok[t + k, j]
+
+
+class Learner:
+    def __init__(self, net, replay, act=None, device="cuda", B=32, burn=40, train=80, n=10, K=16, near=15, far=(50, 150), later=(10, 1200), lr=1e-4, warm=20000,
+                 ratio=64.0, sync=10.0, seed=0):
+        self.net, self.replay, self.act, self.dev = net.train(), replay, act, torch.device(device)
+        self.B, self.burn, self.train, self.n, self.K, self.near, self.far, self.later = B, burn, train, n, K, near, far, later
+        self.L, self.ahead, self.warm, self.ratio, self.sync = burn + train + n, max(near, *far) - n, warm, ratio, sync
+        self.target = copy.deepcopy(net.critics).requires_grad_(False)
+        net.eye.to(memory_format=torch.channels_last)
+        decay = [p for m in (net.eye, net.pad_in, net.count_in, net.gru, net.critics) for p in m.parameters()]
+        rest = [p for p in net.parameters() if all(p is not q for q in decay)]
+        self.opt = torch.optim.AdamW([{"params": decay, "weight_decay": 0.05}, {"params": rest, "weight_decay": 0.0}], lr=lr, foreach=True)
+        self.start = torch.tensor(start_pad(net.factors), device=self.dev)
+        self.gamma = torch.tensor(GAMMA, device=self.dev)
+        self.gen = torch.Generator(self.dev).manual_seed(seed)
+        self.lock, self.bank, self.phi, self.stop, self.error, self.thread = threading.Lock(), None, (None, None), False, None, None
+        self.updates, self.trained, self.var = 0, 0, torch.zeros(3, device=self.dev)
+        self.sums, self.t0, self.u0 = {}, time.time(), 0
+
+    def context(self, b):
+        phi, protos, tau = self.bank
+        if self.phi[0] is not phi:
+            self.phi = (phi, copy.deepcopy(phi).to(self.dev))
+        phi, B = self.phi[1], self.B
+        u = torch.rand(B, device=self.dev, generator=self.gen)
+        kind, gcls = torch.where(u >= 0.8, 2, ((u >= 0.6) & bool(len(protos))).long()), b["goal"].float()
+        if len(protos):
+            gcls = torch.where((kind == 1)[:, None], protos[torch.randint(len(protos), (B,))].to(self.dev).float(), gcls)
+        with torch.no_grad():
+            g = F.normalize(phi(gcls), dim=-1) * (kind < 2)[:, None]
+            z = F.normalize(phi(b["cls"][:self.L].float()), dim=-1)
+        arrived = (1 - (z * g).sum(-1) <= tau) & (kind < 2)
+        mode = torch.cat([torch.zeros_like(kind), torch.where(kind < 2, 1, 2)])
+        return torch.cat([torch.zeros_like(g), g]), mode, torch.cat([torch.zeros_like(arrived), arrived], 1), kind
+
+    def fetch(self):
+        b = self.replay.sample(self.B, self.L, self.ahead, self.burn, self.later)
+        return b if b is None or self.dev.type == "cpu" else {k: v.pin_memory() for k, v in b.items()}
+
+    def update(self, b=None):
+        b = self.fetch() if b is None else b
+        if b is None:
+            return None
+        b = {k: v.to(self.dev, non_blocking=True) for k, v in b.items()}
+        loss, stats = self.losses(b)
+        self.opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(self.net.parameters(), 1.0)
+        self.opt.step()
+        with torch.no_grad():
+            torch._foreach_lerp_(list(self.target.parameters()), list(self.net.critics.parameters()), 0.005)
+        self.updates, self.trained = self.updates + 1, self.trained + self.B * self.train
+        for k, x in stats.items():
+            self.sums[k] = self.sums.get(k, 0.0) + x.detach().float()
+        return stats
+
+    def losses(self, b):
+        net, B, L, bu, tr, n, K = self.net, self.B, self.L, self.burn, self.train, self.n, self.K
+        tok, first, pad, cls = net.tokens.decode(b["tok"]), b["first"], b["pad"].long(), b["cls"]
+        prev = torch.where(first[:L, :, None], self.start, torch.cat([b["pad0"][None].long(), pad[:L - 1]]))
+        cnt, h = b["counts"], b["h"][None].float()
+        with torch.no_grad():
+            _, h = net.features(tok[:bu], prev[:bu], cnt[:bu], h, first[:bu])
+        y, h = net.features(tok[bu:bu + tr], prev[bu:bu + tr], cnt[bu:bu + tr], h, first[bu:bu + tr])
+        with torch.no_grad():
+            y2, _ = net.features(tok[bu + tr:], prev[bu + tr:], cnt[bu + tr:], h, first[bu + tr:L])
+        g, mode, arrived, kind = self.context(b)
+        c = net.ctx(g, mode)
+        two = lambda x: torch.cat([x, x], 1)
+        P = slice(bu + 1, L)
+        r = two(torch.stack([b["r_task"][P], torch.full_like(b["r_nov"][P], -0.01), b["r_nov"][P]], -1))
+        stop = torch.stack([two(b["wiped"][P]), two(first[P]) | arrived[P], two(first[P])], -1)
+        Y, at, pv = two(torch.cat([y, y2])), two(pad[bu:bu + tr]), two(prev[bu:L])
+        with torch.no_grad():
+            lg, hd = net.policy(Y[n:], c)
+            a = net.sample(lg.expand(4, *lg.shape), hd.expand(4, *hd.shape), pv[n:].expand(4, *pv[n:].shape), self.gen)
+            v = net.value(net.q(Y[n:], a, c, self.target)).amin(-2).mean(0)
+            G = nstep(r, stop, v, self.gamma, n)
+        mask = torch.ones(2 * B, 3, device=self.dev)
+        mask[:, 1] = mode == 1
+        logits = net.q(Y[:tr], at, c)
+        ce = -(twohot(G, net.bins)[..., None, :, :] * F.log_softmax(logits.float(), -1)).sum(-1).mean(-2)
+        per = (ce * mask).sum((0, 1)) / (tr * mask.sum(0)).clamp(min=1)
+        Yd = Y[:tr].detach()
+        lg, hd = net.policy(Yd, c)
+        with torch.no_grad():
+            cand = torch.cat([net.sample(lg.expand(K, *lg.shape), hd.expand(K, *hd.shape), pv[:tr].expand(K, *pv[:tr].shape), self.gen), at[None]])
+            adv = net.advantage(Yd, cand, c)
+            var = (adv ** 2 * mask).sum((0, 1, 2)) / ((K + 1) * tr * mask.sum(0)).clamp(min=1)
+            self.var = torch.where(mask.sum(0) > 0, 0.99 * self.var + 0.01 * var, self.var)
+            net.sigma.copy_((self.var / (1 - 0.99 ** (self.updates + 1))).sqrt())
+            wts = F.softmax(net.combine(adv, mode), 0)
+        E = lambda x: x.expand(K + 1, *x.shape)
+        actor = -(wts * net.logp(E(lg), E(hd), cand, E(pv[:tr]))).sum(0).mean() - 0.003 * net.entropy(lg, hd).mean()
+        wm, cos = self.world(y, pad, cls, first, b["ok"])
+        q = (net.value(logits.detach()).mean(-2) * mask).sum((0, 1)) / (tr * mask.sum(0)).clamp(min=1)
+        hind = (kind == 0).float()
+        stats = {"loss_task": per[0], "loss_goal": per[1], "loss_explore": per[2], "q_task": q[0], "q_goal": q[1], "q_explore": q[2], "actor": actor, "wm": wm,
+                 "arrival": (arrived[bu + 1:, B:].any(0) * hind).sum() / hind.sum().clamp(min=1)} | cos
+        return per.sum() + actor + wm, stats
+
+    def world(self, y, pad, cls, first, ok):
+        net, bu, tr, B = self.net, self.burn, self.train, self.B
+        t = torch.arange(bu, bu + tr, device=self.dev)
+        x = torch.stack([pad[t + k] for k in range(self.near)])
+        out, _ = net.wm(F.gelu(net.wm_in(net.onehot(x.flatten(1, 2)))), y.reshape(1, tr * B, -1))
+        hit = torch.stack([reach(first, ok, t, k) for k in range(1, self.near + 1)])
+        cs = F.cosine_similarity(net.wm_out(out).view(self.near, tr, B, -1), torch.stack([cls[t + k] for k in range(1, self.near + 1)]).float(), dim=-1)
+        loss = ((1 - cs) * hit).sum() / hit.sum().clamp(min=1)
+        i, j = torch.randint(tr, (16,), device=self.dev, generator=self.gen), torch.randint(B, (16,), device=self.dev, generator=self.gen)
+        u = bu + i + torch.arange(max(self.far), device=self.dev)[:, None]
+        out, _ = net.wm(F.gelu(net.wm_in(net.onehot(pad[u, j]))), y[i, j][None])
+        cos = {f"cos_{k}": (cs[k - 1] * hit[k - 1]).sum() / hit[k - 1].sum().clamp(min=1) for k in (1, self.near)}
+        for k in self.far:
+            m = reach(first, ok, bu + i, k, j)
+            c = F.cosine_similarity(net.wm_out(out[k - 1]), cls[bu + i + k, j].float(), dim=-1)
+            loss = loss + ((1 - c) * m).sum() / m.sum().clamp(min=1) / len(self.far)
+            cos[f"cos_{k}"] = (c * m).sum() / m.sum().clamp(min=1)
+        return loss, cos
+
+    def stats(self):
+        now, u = time.time(), self.updates
+        out = {k: round(float(v) / max(u - self.u0, 1), 4) for k, v in self.sums.items()}
+        out |= {"updates": u, "ups": round((u - self.u0) / (now - self.t0), 2), "replayed_per_tick": round(self.trained / max(self.replay.added(), 1), 2),
+                "sigma": [round(float(s), 4) for s in self.net.sigma]}
+        self.sums, self.t0, self.u0 = {}, now, u
+        if self.error is not None:
+            raise self.error
+        return out
+
+    def run(self, until=None):
+        try:
+            while not self.stop and until is None and self.replay.added() < self.warm:
+                time.sleep(0.1)
+            with ThreadPoolExecutor(1) as pool:
+                last, nxt = time.time(), pool.submit(self.fetch)
+                while not self.stop and (until is None or time.time() < until):
+                    if until is None and self.trained > self.ratio * self.replay.added():
+                        time.sleep(0.005)
+                        continue
+                    b, nxt = nxt.result(), pool.submit(self.fetch)
+                    self.update(b)
+                    if self.act is not None and time.time() - last >= self.sync:
+                        last = time.time()
+                        with self.lock:
+                            self.act.load_state_dict(self.net.state_dict())
+        except Exception as e:
+            self.error = e
+            raise
+
+    def begin(self):
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.stop = True
+        if self.thread is not None:
+            self.thread.join()
+
+    def behind(self, need):
+        return self.thread is not None and self.thread.is_alive() and self.updates > 0 and self.trained < need * self.replay.added()
