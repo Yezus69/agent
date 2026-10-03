@@ -95,10 +95,10 @@ def contact(rows, cols=3):
     return np.asarray(out)
 
 class Coach:
-    def __init__(self, s2, game, dir, n, credit, cells, shuffle=(), seed=0, clerk="gpt-6-luna", second="gpt-6.1-sol", director="gpt-6-astra", every=1200.0, weight=0.05):
+    def __init__(self, s2, game, dir, n, credit, cells, shuffle=(), seed=0, clerk="gpt-6-luna", second="gpt-6.1-sol", director="gpt-6-astra", every=1200.0, weight=0.05, flight=16):
         self.s2, self.game, self.dir, self.n, self.credit, self.cells = s2, game, Path(dir), n, credit, cells
         self.shuffle, self.rng, self.clerk, self.second, self.director = set(shuffle), np.random.default_rng(seed), clerk, second, director
-        self.every, self.weight, self.flight, self.max_age, self.promise_every = every, weight, 16, 60.0, 120.0
+        self.every, self.weight, self.flight, self.max_age, self.promise_every = every, weight, flight, 60.0, 120.0
         self.dir.mkdir(parents=True, exist_ok=True)
         (self.dir / "events").mkdir(exist_ok=True)
         self.config = json.loads((self.dir / "events.json").read_text()) if (self.dir / "events.json").exists() else {"version": 0, "events": [], "sinks": []}
@@ -191,6 +191,7 @@ class Coach:
             self.strips_sent, self.watched = self.strips_sent + 1, self.watched + 8
 
     def _poll(self, now):
+        live = {e["id"] for e in self.config["events"]}
         for jobs, kind in ((self.clerks, "clerk"), (self.seconds, "second"), (self.promise_jobs, "promise")):
             for job in [j for j in jobs if j.get("future") is not None and j["future"].done()]:
                 jobs.remove(job)
@@ -201,7 +202,7 @@ class Coach:
                     continue
                 if kind == "clerk":
                     for row in answer["events"]:
-                        if row["answer"] != "yes" or (job["env"], job["episode"], row["id"]) in self.confirmed:
+                        if row["answer"] != "yes" or (job["env"], job["episode"], row["id"]) in self.confirmed or row["id"] not in live:
                             continue
                         event = next(e for e in job["events"] if e["id"] == row["id"])
                         second = self._launch(SECOND.format(brief=self.game["brief"], **event), [(r[2], f"#{j + 1}") for j, r in enumerate(job["rows"])], SECOND_SCHEMA, self.second)
@@ -214,7 +215,7 @@ class Coach:
                         row, collection = {"id": event["id"], "strip": strip, "frame": job["frame"]}, self.rejected
                     else:
                         key = (strip["env"], strip["episode"], event["id"])
-                        if key in self.confirmed:
+                        if key in self.confirmed or event["id"] not in live:
                             continue
                         self.wake |= not self.ticks[event["id"]]
                         self.confirmed.add(key)

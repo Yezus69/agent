@@ -231,7 +231,7 @@ if __name__ == "__main__":
             (run / "s2").mkdir(exist_ok=True)
             if args.events and not (run / "s2" / "events.json").exists():
                 shutil.copy(args.events, run / "s2" / "events.json")
-            coach = Coach(S2(log=str(run / "s2_coach.jsonl"), timeout=180.0, workers=16), game, run / "s2", n, credit=replay.credit, cells=novelty,
+            coach = Coach(S2(log=str(run / "s2_coach.jsonl"), timeout=180.0, workers=28), game, run / "s2", n, credit=replay.credit, cells=novelty, flight=24,
                           shuffle=[x for x in args.shuffle_coach.split(",") if x], seed=args.seed, every=args.coach_every)
         if env is None:
             offline(args, run, net, novelty, replay, learner, reward)

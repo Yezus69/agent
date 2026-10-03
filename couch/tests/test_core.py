@@ -149,6 +149,17 @@ def test_nstep_cuts_at_wipes_and_arrival():
     assert float(nstep(r, stop, v, gamma, n)[0, 0, 1]) == pytest.approx(float(r[0, 0, 1]))
 
 
+def test_goal_stream_boot_before_arrival_is_worse_than_any_arrival():
+    from couch.agent.learn import GAMMA
+
+    gamma, n = torch.tensor(GAMMA), 10
+    step, fail = -0.01, -0.01 / (1 - GAMMA[1])
+    r, stop, v = torch.full((n, 2, 3), step), torch.zeros(n, 2, 3, dtype=torch.bool), torch.zeros(1, 2, 3)
+    r[0, 0, 1], stop[0, 0, 1], stop[n - 1, 1, 1] = fail, True, True
+    out = nstep(r, stop, v, gamma, n)[0, :, 1]
+    assert float(out[0]) == pytest.approx(fail) and float(out[0]) < float(out[1]) < 0
+
+
 def test_twohot_symlog_round_trip():
     x = torch.tensor([-20.0, -3.5, -0.013, 0.0, 0.004, 1.0, 7.3, 20.0])
     bins = small().bins

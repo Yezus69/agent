@@ -102,7 +102,7 @@ class Learner:
         c = net.ctx(g, mode)
         two = lambda x: torch.cat([x, x], 1)
         P = slice(bu + 1, L)
-        r = two(torch.stack([b["r_task"][P], torch.full_like(b["r_nov"][P], -0.01), b["r_nov"][P]], -1))
+        r = two(torch.stack([b["r_task"][P], torch.where(first[P], -0.01 / (1 - GAMMA[1]), -0.01), b["r_nov"][P]], -1))
         stop = torch.stack([two(b["wiped"][P]), two(first[P]) | arrived[P], two(first[P])], -1)
         Y, at, pv = two(torch.cat([y, y2])), two(pad[bu:bu + tr]), two(prev[bu:L])
         with torch.no_grad():

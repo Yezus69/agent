@@ -40,7 +40,7 @@ def parse(text):
 class S2:
     def __init__(self, model="gpt-6-luna", effort="low", log=None, max_weekly=90, instructions=QUIET, workers=12, timeout=40.0):
         self.model, self.effort, self.log, self.max_weekly, self.instructions, self.timeout = model, effort, log, max_weekly, instructions, timeout
-        self.lock, self.boot = threading.Lock(), threading.Lock()
+        self.lock, self.boot, self.closed = threading.Lock(), threading.Lock(), False
         self.dir = Path(tempfile.mkdtemp(prefix="s2_"))
         self.count, self.fails, self.streak, self.restarts, self.secs, self.weekly = 0, 0, 0, 0, [], None
         self.pool = ThreadPoolExecutor(workers)
@@ -65,9 +65,9 @@ class S2:
 
     def restart(self):
         with self.boot:
-            if self.streak < 5:
+            if self.streak < 5 or self.closed:
                 return
-            self.close()
+            self.close(False)
             self.restarts, self.streak = self.restarts + 1, 0
             self.start()
 
@@ -182,6 +182,7 @@ class S2:
         s = np.array(self.secs[-500:]) if self.secs else np.zeros(1)
         return {"s2_calls": self.count, "s2_fails": self.fails, "s2_restarts": self.restarts, "s2_p50": round(float(np.median(s)), 2), "s2_p90": round(float(np.percentile(s, 90)), 2), "s2_weekly": self.weekly}
 
-    def close(self):
+    def close(self, final=True):
+        self.closed = final
         if self.p.poll() is None:
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.p.pid)], capture_output=True)

@@ -121,6 +121,19 @@ def test_strips_second_look_once_per_episode_and_boot(tmp_path):
     coach.close()
 
 
+def test_event_removed_while_its_second_look_is_pending_is_not_paid(tmp_path):
+    held = Future()
+    s2 = FakeS2([{"events": [{"id": "door", "answer": "yes", "frame": 3}]}, held])
+    coach, credits = make(tmp_path, s2)
+    offers(coach)
+    pump(coach, 71, lambda: len(coach.seconds) == 1 and coach.seconds[0].get("future") is not None)
+    coach.config = {"version": 1, "events": [], "sinks": []}
+    held.set_result({"answer": "yes"})
+    pump(coach, 72, lambda: not coach.seconds)
+    assert credits == [] and not coach.confirmed
+    coach.close()
+
+
 def test_rejected_and_event_shuffle(tmp_path):
     yes = {"events": [{"id": "door", "answer": "yes", "frame": 1}]}
     reject, _ = make(tmp_path, FakeS2([yes, {"answer": "no"}]))
