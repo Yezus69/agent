@@ -16,15 +16,6 @@ SCENES = ("grounds", "castle", "course", "menu", "other")
 SHOWN = ("lives", "coins", "stars", "power")
 FIELDS = {"black": 2, "text": 2, "scene": len(SCENES), "coins": 33, "stars": 33, "lives": 22, "health": 10, "shown": 8}
 SLOTS = {"coins": 3, "stars": 3, "lives": 2}
-READ = ("The image shows {n} numbered frames of Super Mario 64 (Nintendo 64), each upscaled 2x, the number written above each frame. For EVERY frame read the "
-        "heads-up display and the scene. In this game the HUD shows the lives count next to Mario's head at the top left, the star count at the top right, a coin "
-        "counter (coin icon, x, number) at the top only while Mario is inside a course, and a round POWER meter at the top centre only while Mario is hurt or under water. "
-        "Answer with JSON only: a list of {n} objects with keys frame (1-{n}), black (bool: the frame is black or a fade with no game view), text_box (bool: a dialogue "
-        "or message box is on screen), scene (\"grounds\" outside the castle, \"castle\" inside the castle, \"course\" inside a course level, \"menu\" for star select, pause, "
-        "title or score screens, \"other\"), coins (int, the coin count shown; null when no coin counter is shown), stars (int or null), lives (int or null), "
-        "health (int 0-8 slices left in the POWER meter when it is shown; 8 when Mario is in play and it is not shown; null otherwise), "
-        "hud (list of the HUD elements actually visible in the frame, among \"lives\", \"coins\", \"stars\", \"power\"). "
-        "Read the digits exactly as displayed; never guess a number you cannot read.")
 KEYS = ("black", "text_box", "scene", "coins", "stars", "lives", "health", "hud")
 
 
@@ -181,8 +172,8 @@ def decode(b):
 
 
 class Relabel:
-    def __init__(self, s2, base, out, every=30.0, need=100, per=4, cap=2000, rate=0.002, calls=6, seed=0, device="cuda", steps=3000, keep=4000):
-        self.s2, self.base, self.out, self.every, self.need, self.per, self.rate, self.calls, self.device, self.steps = s2, base, Path(out), every * 60, need, per, rate, calls, device, steps
+    def __init__(self, s2, prompt, base, out, every=30.0, need=100, per=4, cap=2000, rate=0.002, calls=6, seed=0, device="cuda", steps=3000, keep=4000):
+        self.prompt, self.s2, self.base, self.out, self.every, self.need, self.per, self.rate, self.calls, self.device, self.steps = s2, base, Path(out), every * 60, need, per, rate, calls, device, steps
         self.rng, self.pool, self.jobs, self.sent = np.random.default_rng([seed, 47]), deque(maxlen=cap), [], deque()
         self.prev, self.reader, self.current, self.fitting, self.last, self.tick, self.fits = None, None, None, None, time.time(), 0, []
         self.out.mkdir(parents=True, exist_ok=True)
@@ -222,7 +213,7 @@ class Relabel:
             self.sent.popleft()
         while len(self.sent) < self.calls and len(self.pool) >= self.per:
             batch = [self.pool.popleft() for _ in range(self.per)]
-            self.jobs.append((self.s2.ask(READ.format(n=len(batch)), [np.asarray(sheet([decode(b) for _, b in batch]))], key="hud"), batch))
+            self.jobs.append((self.s2.ask(self.prompt.format(n=len(batch)), [np.asarray(sheet([decode(b) for _, b in batch]))], key="hud"), batch))
             self.sent.append(now)
         if self.fitting is None and self.fresh >= self.need and now - self.last >= self.every:
             self.last, self.fresh = now, 0
@@ -265,59 +256,3 @@ class Relabel:
         (self.out / "fits.json").write_text(json.dumps(self.fits))
         if ok:
             self.reader = new
-
-
-class Referee:
-    def __init__(self, s2, relabel=None, keys=("stars", "lives"), cool=100):
-        self.s2, self.relabel, self.keys, self.cool = s2, relabel, tuple(keys), cool
-        self.jobs, self.override, self.last, self.calls, self.changed, self.n = {}, {}, {}, 0, 0, 0
-
-    def reset(self, i):
-        self.override.pop(i, None)
-        self.last.pop(i, None)
-        self.jobs.pop(i, None)
-
-    def offer(self, i, frame, read, raw, clock):
-        if i in self.jobs or clock - self.last.get(i, -10 ** 9) < self.cool:
-            return False
-        self.last[i], self.n = clock, self.n + 1
-        b = io.BytesIO()
-        Image.fromarray(np.ascontiguousarray(frame)).save(b, "JPEG", quality=90)
-        self.jobs[i] = (self.s2.ask(READ.format(n=1), [np.asarray(sheet([np.asarray(frame)]))], key="hud", effort="low"), dict(read), dict(raw), clock, f"ref{self.n}:{i}", b.getvalue())
-        self.calls += 1
-        return True
-
-    def poll(self, clock):
-        out = []
-        for i, (f, read, raw, t0, src, b) in list(self.jobs.items()):
-            if not f.done():
-                continue
-            del self.jobs[i]
-            try:
-                a = f.result()
-            except Exception:
-                a = None
-            rows = a if isinstance(a, list) else [a] if isinstance(a, dict) else []
-            o = rows[0] if rows and isinstance(rows[0], dict) else None
-            if o is None:
-                out.append((i, None, None, None, int(clock[i] - t0), b))
-                continue
-            if self.relabel is not None:
-                self.relabel.rows[src], self.relabel.jpgs[src], self.relabel.fresh = {q: o.get(q) for q in KEYS}, b, self.relabel.fresh + 1
-            if not (isinstance(o.get(self.keys[0]), (int, float)) and o[self.keys[0]] >= 0):
-                out.append((i, None, None, None, int(clock[i] - t0), b))
-            for k in self.keys:
-                v = o.get(k)
-                if isinstance(v, (int, float)) and v >= 0:
-                    if int(v) != read[k]:
-                        self.override.setdefault(i, {})[k] = (raw[k], int(v))
-                        self.changed += read[k] >= 0
-                    out.append((i, k, read[k], int(v), int(clock[i] - t0), b))
-        return out
-
-    def value(self, i, k, reader):
-        o = self.override.get(i, {}).get(k)
-        return o[1] if o is not None and o[0] == reader else reader
-
-    def stats(self):
-        return {"referee_calls": self.calls, "referee_changed": self.changed, "referee_pending": len(self.jobs)}

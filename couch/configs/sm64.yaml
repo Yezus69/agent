@@ -1,6 +1,5 @@
 adapter:
   module: couch.adapter.sm64
-  executable: binaries/sm64.us.strict.exe
   framebuffer: [320, 240]
   boot: couch/adapter/sm64_boot.yaml
   native_fps: 30
@@ -8,37 +7,30 @@ adapter:
   probe_fixup: {confirm: A, after: [START, C_UP]}
 avatar: Mario, the small man in a red cap and red shirt with blue overalls
 brief: |
-  GAME: Super Mario 64 (Nintendo 64), a third-person 3D platformer. You are playing it through System 1.
-  The avatar is Mario: red cap and shirt, blue overalls, seen from behind by a following camera.
-  OBJECTIVE OF THE WHOLE GAME: collect Power Stars (yellow five-pointed stars with eyes). Stars open doors in
-  Peach's castle; enough stars open the three Bowser levels; beating the last Bowser wins the game. Every star
-  counts the same. The measure of this agent is the number of distinct stars it takes.
-
-  STRUCTURE: the game starts on the grass outside Peach's castle. Inside the castle, paintings and some doors
-  are entrances to courses; jumping into a painting opens a star-select screen (A confirms) and puts Mario in
-  the course. Each course holds seven stars. In every course one star is awarded for collecting 100 coins in
-  a single visit and one for finding its 8 red coins; the other five are named on the star-select screen.
-  Course 1, Bob-omb Battlefield (the painting of black round bombs behind a door in the castle's entrance
-  hall): BIG BOB-OMB ON THE SUMMIT (a boss on the mountain top), FOOTRACE WITH KOOPA THE QUICK, SHOOT TO
-  THE ISLAND IN THE SKY (a cannon), FIND THE 8 RED COINS, MARIO WINGS TO THE SKY (five coins in the sky),
-  BEHIND CHAIN CHOMP'S GATE (a post to ground-pound), and 100 COINS. Taking a star returns Mario to the
-  castle, where the same painting leads back in for the next one. Losing all health in a course also returns
-  Mario to the castle and forfeits that visit's coins. Coins (yellow, spinning) lie along the routes the level
-  designers meant Mario to take, including up the mountain; red coins are worth two; enemies drop coins.
-  Goombas (brown mushrooms), walking Bob-ombs, the Chain Chomp (a huge chained black ball with teeth) and
-  rolling iron balls hurt on contact; a jump on top or a punch removes a Goomba. Deep water is safe for a
-  while but air runs out; the moat around the castle is a dead end.
-
-  CONTROLS (names as the pad has them). Stick: move; direction is RELATIVE TO THE CAMERA (stick up = away
-  from the camera, into the screen); tilt = speed. A: jump (hold = higher; A again on landing = double and
-  triple jump); also advances text boxes and confirms menus. B: punch; next to a small object or behind a
-  boss it GRABS; while holding something B THROWS it; B while running dives; B also advances text.
-  Z: crouch (Z then A = backflip; Z in the air = ground pound). C_LEFT / C_RIGHT rotate the camera around
-  Mario, C_UP enters look-around mode where the stick moves the view while Mario stands still; A resumes
-  play. C_DOWN pulls the camera back. Text boxes block play until advanced with A or B. Changing the view
-  alone is not travel toward the objective.
-
-  HUD: top left, Mario's head and the lives count; top middle, a coin count (shown only inside a course);
-  top right, a star and the total star count. A round POWER meter (health, eight slices) appears at the top
-  centre when Mario is hurt or under water; empty = a life lost, which inside a course throws Mario back out
-  into the castle. Coins refill health. Scene changes are fades, wipes or a white flash.
+  GAME: Super Mario 64 (Nintendo 64), a third-person 3D platformer.
+  OBJECTIVE OF THE WHOLE GAME: collect Power Stars. The star counter at the top right of the screen counts them; every
+  distinct star counts once. Stars open doors; enough stars lead to the last Bowser, and beating him wins the game.
+  STRUCTURE (from the game's manual): the game starts outside Peach's castle. Courses are entered from inside the castle;
+  each course has several stars, one for 100 coins in a single visit and one for its 8 red coins. Taking a star or losing
+  all health returns Mario to the castle.
+  CONTROLS: stick moves Mario relative to the camera. A jumps (and advances text and confirms menus); B punches, grabs and
+  throws; Z crouches (Z in the air = ground pound). C_LEFT / C_RIGHT rotate the camera, C_UP enters a look-around view
+  (A resumes play), C_DOWN pulls the camera back.
+  HUD: top left, Mario's head and the lives count; top middle, a coin count (only inside a course); top right, the star
+  count. A round POWER meter (health, eight slices) appears at the top centre when Mario is hurt or under water.
+counters:
+  stars: objective
+  coins: progress
+  lives: ignore
+  health: ignore
+hud_prompt: >-
+  The image shows {n} numbered frames of Super Mario 64 (Nintendo 64), each upscaled 2x, the number written above each frame.
+  For EVERY frame read the heads-up display and the scene. In this game the HUD shows the lives count next to Mario's head at the
+  top left, the star count at the top right, a coin counter (coin icon, x, number) at the top only while Mario is inside a course,
+  and a round POWER meter at the top centre only while Mario is hurt or under water. Answer with JSON only: a list of {n} objects
+  with keys frame (1-{n}), black (bool: the frame is black or a fade with no game view), text_box (bool: a dialogue or message box
+  is on screen), scene ("grounds" outside the castle, "castle" inside the castle, "course" inside a course level, "menu" for star
+  select, pause, title or score screens, "other"), coins (int, the coin count shown; null when no coin counter is shown), stars
+  (int or null), lives (int or null), health (int 0-8 slices left in the POWER meter when it is shown; 8 when Mario is in play and
+  it is not shown; null otherwise), hud (list of the HUD elements actually visible in the frame, among "lives", "coins", "stars",
+  "power"). Read the digits exactly as displayed; never guess a number you cannot read.

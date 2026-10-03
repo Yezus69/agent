@@ -25,8 +25,6 @@ class Encoder:
     def __init__(self, device, hw=(240, 320), name=NAME, batch_size=1):
         self.device = torch.device(device)
         self.hw = tuple(hw)
-        self.R, self.C = hw[0] // 16, hw[1] // 16
-        self.P = self.R * self.C
         self.model = AutoModel.from_pretrained(name, dtype=torch.float32).to(device=self.device, dtype=torch.bfloat16).eval().requires_grad_(False)
         self.static_in = torch.zeros(batch_size, 3, *self.hw, device=self.device, dtype=torch.bfloat16)
         s = torch.cuda.Stream(self.device)
@@ -49,3 +47,17 @@ class Encoder:
             out = self.model(pixel_values=x.to(torch.bfloat16)).last_hidden_state
         return out[:, 5:], out[:, 0]
 
+
+class Eyes:
+    def __init__(self, device, hw=(240, 320), batch_size=1):
+        self.device = torch.device(device)
+        self.hw = tuple(16 * (int(v) // 16) for v in hw)
+        self.encoder = Encoder(self.device, self.hw, batch_size=batch_size)
+
+    @torch.inference_mode()
+    def __call__(self, frames):
+        x = prep(frames, self.device, long_side=max(self.hw))
+        if tuple(x.shape[-2:]) != self.hw:
+            x = tf.interpolate(x, self.hw, mode="bilinear", align_corners=False, antialias=True)
+        patches, cls = self.encoder(x)
+        return patches.half(), cls.half()

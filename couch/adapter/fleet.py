@@ -66,9 +66,9 @@ def fresher(src, dst):
     return src.exists() and (not dst.exists() or src.read_bytes() != dst.read_bytes()) and 0 <= saved_stars(src) >= saved_stars(dst)
 
 
-def sync_saves(old_dir, new_dir, fleet):
+def sync_saves(old_dir, new_dir, fleet, skip=()):
     moved = []
-    for j in range(fleet.n):
+    for j in (j for j in range(fleet.n) if j not in skip):
         src, dst = Path(old_dir) / f"sim{j}" / SAVE, Path(new_dir) / f"sim{j}" / SAVE
         if fresher(src, dst):
             carry_save(src, dst)
@@ -130,27 +130,30 @@ class Fleet:
         self.pool.shutdown()
 
 
-def _views(fb, tb, ab, db, wb, n, hw):
+def _views(fb, tb, ab, db, wb, xb, n, hw):
     return (
         np.frombuffer(fb, np.uint8).reshape(n, *hw, 3),
         np.frombuffer(tb, TELEMS[len(tb) // n]),
         np.frombuffer(ab, np.int32).reshape(n, -1),
         np.frombuffer(db, np.bool_),
         np.frombuffer(wb, np.bool_),
+        np.frombuffer(xb, np.bool_),
     )
 
 
-def quiet_close(fleet):
+def quiet_close(fleet, wipe=()):
     try:
         fleet.close()
     except (OSError, EOFError, sm64_process.Sm64BridgeError):
         pass
+    for path in wipe:
+        Path(path).unlink(missing_ok=True)
 
 
-def _work(k, lo, hi, n, run_dir, seed, framebuffer, adapters, exe, first, episode_ticks, prefix, cols, factors, bufs, conn):
+def _work(k, lo, hi, n, run_dir, seed, framebuffer, adapters, exe, first, episode_ticks, prefix, cols, factors, wipe, bufs, conn):
     sm64_process.kill_children_with_parent()
     sm64_process.PORTS = itertools.cycle([20000 + 1000 * k + (os.getpid() + j) % 1000 for j in range(1000)])
-    frames, telem, acts, dones, wants = _views(*bufs, n, framebuffer[::-1])
+    frames, telem, acts, dones, wants, wiped = _views(*bufs, n, framebuffer[::-1])
     rng, pool, m = np.random.default_rng([seed, k]), ThreadPoolExecutor(1), hi - lo
     adapters = tuple(adapters[(lo + j) % len(adapters)] for j in range(len(adapters)))
     full = np.zeros((m, 15), np.int64)
@@ -158,8 +161,12 @@ def _work(k, lo, hi, n, run_dir, seed, framebuffer, adapters, exe, first, episod
     def boot(ep):
         t0 = time.perf_counter()
         d, old = (Path(run_dir) / f"w{k}{'ab'[(ep + j) % 2]}" for j in (0, 1))
+        fresh = np.flatnonzero(rng.random(m) < wipe)
         for j in range(m):
-            carry_save(old / f"sim{j}" / SAVE, d / f"sim{j}" / SAVE)
+            if j in fresh:
+                (d / f"sim{j}" / SAVE).unlink(missing_ok=True)
+            else:
+                carry_save(old / f"sim{j}" / SAVE, d / f"sim{j}" / SAVE)
         fleet = Fleet(m, d, seed + (lo << 16) + ep, framebuffer, adapters, exe)
         ks = rng.integers(prefix[0], prefix[1] + 1, m)
         a = np.zeros((prefix[1], m, 15), np.int64)
@@ -173,7 +180,7 @@ def _work(k, lo, hi, n, run_dir, seed, framebuffer, adapters, exe, first, episod
             fleet.sims[j].get_frame()
 
         list(fleet.pool.map(play, range(m)))
-        return fleet, time.perf_counter() - t0, d
+        return fleet, time.perf_counter() - t0, d, fresh
 
     def emit():
         for j, sim in enumerate(fleet.sims):
@@ -181,7 +188,7 @@ def _work(k, lo, hi, n, run_dir, seed, framebuffer, adapters, exe, first, episod
         telem[lo:hi] = fleet.telem()
 
     ep, spare, dt, left = 0, None, None, first
-    fleet, boot_s, fdir = boot(0)
+    fleet, boot_s, fdir, _ = boot(0)
     try:
         emit()
         conn.send(boot_s)
@@ -193,7 +200,7 @@ def _work(k, lo, hi, n, run_dir, seed, framebuffer, adapters, exe, first, episod
             if spare is None and left * dt <= 2 * boot_s:
                 ep += 1
                 spare = pool.submit(boot, ep)
-            dones[lo:hi] = left == 0
+            dones[lo:hi], wiped[lo:hi] = left == 0, False
             if left:
                 for j in np.flatnonzero(wants[lo:hi]):
                     try:
@@ -214,14 +221,15 @@ def _work(k, lo, hi, n, run_dir, seed, framebuffer, adapters, exe, first, episod
                     if spare is None:
                         ep += 1
                         spare = pool.submit(boot, ep)
-            old, odir, (fleet, boot_s, fdir), spare, left = fleet, fdir, spare.result(), None, episode_ticks
+            old, odir, (fleet, boot_s, fdir, fresh), spare, left = fleet, fdir, spare.result(), None, episode_ticks
+            wiped[lo + fresh] = True
             try:
-                moved = sync_saves(odir, fdir, fleet)
+                moved = sync_saves(odir, fdir, fleet, skip=fresh)
             except (OSError, EOFError, sm64_process.Sm64BridgeError) as error:
                 moved = f"failed ({error!r})"
             if moved:
                 print(f"shard {k}: saves written after the spare booted carried into envs {moved}", flush=True)
-            pool.submit(quiet_close, old)
+            pool.submit(quiet_close, old, [odir / f"sim{j}" / SAVE for j in fresh])
             emit()
             conn.send(time.perf_counter() - now)
     finally:
@@ -245,6 +253,7 @@ class ShardedFleet:
         buttons=("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN"),
         stagger=True,
         exe=sm64_process.STRICT_EXE,
+        wipe=0.0,
     ):
         assert "START" not in buttons
         self.n, self.factors, self.frame_hw = n, [25] + [2] * len(buttons), framebuffer[::-1]
@@ -256,14 +265,15 @@ class ShardedFleet:
             mp.RawArray("i", n * len(cols)),
             mp.RawArray("B", n),
             mp.RawArray("B", n),
+            mp.RawArray("B", n),
         )
-        self.frames, self._telem, self._acts, self._dones, self._wants = _views(*bufs, n, self.frame_hw)
+        self.frames, self._telem, self._acts, self._dones, self._wants, self._wiped = _views(*bufs, n, self.frame_hw)
         self.cuts = np.linspace(0, n, shards + 1).astype(int)
         self.conns, self.procs = [], []
         for k, (lo, hi) in enumerate(zip(self.cuts[:-1], self.cuts[1:])):
             a, b = mp.Pipe()
             first = episode_ticks * (shards + k + 1) // (2 * shards) if stagger else episode_ticks
-            args = (k, lo, hi, n, str(run_dir), seed, framebuffer, adapters, exe, first, episode_ticks, prefix, cols, self.factors, bufs, b)
+            args = (k, lo, hi, n, str(run_dir), seed, framebuffer, adapters, exe, first, episode_ticks, prefix, cols, self.factors, wipe, bufs, b)
             p = mp.Process(target=_work, args=args, daemon=True)
             p.start()
             self.conns.append(a)
@@ -293,6 +303,9 @@ class ShardedFleet:
 
     def dones(self):
         return self._dones.copy()
+
+    def wiped(self):
+        return self._wiped.copy()
 
     def live(self):
         return np.ones(self.n, bool)

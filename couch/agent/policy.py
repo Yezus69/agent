@@ -2,98 +2,92 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-STICK, NEUTRAL, GRID = 25, 12, (15, 20)
+COUNTERS = ("coins", "stars", "lives", "health")
+
+
+def floor(k):
+    return 0.01 if k > 2 else 0.004
 
 
 class Policy(nn.Module):
-    def __init__(self, buttons, mean, W, goal=16, emb=256, hid=512, drop=0.1):
+    def __init__(self, factors, grid=(15, 20), d=768, proj=64, emb=256, hid=512):
         super().__init__()
-        self.buttons, self.cfg = tuple(buttons), {"buttons": list(buttons), "goal": goal, "emb": emb, "hid": hid, "drop": drop}
-        self.register_buffer("mean", torch.as_tensor(mean, dtype=torch.float32))
-        self.register_buffer("W", torch.as_tensor(W, dtype=torch.float32))
-        d, nb = self.W.shape[1], len(buttons)
-        self.eye = nn.Sequential(nn.Conv2d(d, 64, 3, 1, 1), nn.GELU(), nn.Conv2d(64, 128, 3, 2, 1), nn.GELU(), nn.Conv2d(128, 128, 3, 2, 1), nn.GELU(),
-                                 nn.Flatten(), nn.Dropout(drop), nn.Linear(128 * 4 * 5, emb), nn.GELU())
-        self.stick_in, self.btn_in, self.goal_in = nn.Embedding(STICK, 64), nn.Linear(nb, 64), nn.Linear(goal, 64)
-        self.gru = nn.GRU(emb + 128, hid)
-        self.stick, self.btn, self.value = nn.Linear(hid, STICK), nn.Linear(hid, nb), nn.Linear(hid, 1)
-        self.ahead = nn.Linear(hid, 3)
+        self.factors, self.grid, self.d = list(factors), tuple(grid), d
+        self.cfg = {"factors": self.factors, "grid": list(grid), "d": d, "proj": proj, "emb": emb, "hid": hid}
+        self.eye = nn.Sequential(nn.Conv2d(d, proj, 1), nn.GELU(), nn.Conv2d(proj, 64, 3, 1, 1), nn.GELU(), nn.Conv2d(64, 128, 3, 2, 1), nn.GELU(),
+                                 nn.Conv2d(128, 128, 3, 2, 1), nn.GELU(), nn.AdaptiveAvgPool2d((4, 5)), nn.Flatten(), nn.Linear(2560, emb), nn.GELU())
+        self.pad_in, self.count_in = nn.Linear(sum(factors), 128), nn.Linear(2 * len(COUNTERS), 32)
+        self.gru = nn.GRU(emb + 160, hid)
+        self.logits, self.hold, self.value, self.ahead = nn.Linear(hid, sum(factors)), nn.Linear(hid, len(factors)), nn.Linear(hid, 1), nn.Linear(hid, 3 * d)
+        with torch.no_grad():
+            for m in (self.logits, self.hold, self.value):
+                m.weight.zero_()
+                m.bias.zero_()
+            ends = torch.tensor(self.factors).cumsum(0)
+            self.logits.bias[ends[torch.tensor(self.factors) == 2] - 1] = -3.5
+            self.hold.bias.fill_(2.2)
 
-    def tokens(self, patches):
-        return ((patches.float() - self.mean) @ self.W).view(len(patches), *GRID, -1)
-
-    def features(self, tok, prev, goal=None, h=None, first=None):
+    def features(self, tok, prev, counts, h=None, first=None):
         T, B = tok.shape[:2]
-        x = self.eye(tok.float().flatten(0, 1).permute(0, 3, 1, 2)).view(T, B, -1)
-        a = self.stick_in(prev[..., 0].long()) + self.btn_in(prev[..., 1:].float())
-        g = self.goal_in(torch.zeros(T, B, self.cfg["goal"], device=tok.device) if goal is None else goal.float())
-        x = torch.cat([x, F.gelu(a), g], -1)
+        x = self.eye(tok.reshape(T * B, *self.grid, self.d).permute(0, 3, 1, 2).float()).view(T, B, -1)
+        p = torch.cat([F.one_hot(prev[..., j].long(), k) for j, k in enumerate(self.factors)], -1).float()
+        x = torch.cat([x, F.gelu(self.pad_in(p)), F.gelu(self.count_in(counts.float()))], -1)
+        h = x.new_zeros(1, B, self.cfg["hid"]) if h is None else h
         if first is None:
             return self.gru(x, h)
-        h = x.new_zeros(1, B, self.cfg["hid"]) if h is None else h
-        cuts = [0] + first.any(-1).nonzero().flatten().tolist()
-        cuts = sorted(set(cuts)) + [T]
+        cuts = sorted({0, *first.any(-1).nonzero().flatten().tolist()}) + [T]
         out = []
         for t, end in zip(cuts, cuts[1:]):
-            h = h * (1 - first[t].float())[None, :, None]
+            h = h * (~first[t])[None, :, None]
             y, h = self.gru(x[t:end], h)
             out.append(y)
         return torch.cat(out), h
 
-    def forward(self, tok, prev, goal=None, h=None, aux=False, first=None):
-        y, h = self.features(tok, prev, goal, h, first)
-        out = (self.stick(y), self.btn(y), self.value(y)[..., 0], h)
-        return (*out, self.ahead(y)) if aux else out
+    def heads(self, y):
+        return self.logits(y), self.hold(y), self.value(y)[..., 0]
 
     @torch.no_grad()
-    def step(self, tok, prev, goal=None, h=None):
-        s, b, v, h = self(tok[None], prev[None], None if goal is None else goal[None], h)
-        return s[0], b[0], v[0], h
+    def step(self, tok, prev, counts, h=None):
+        y, h = self.features(tok[None], prev[None], counts[None], h)
+        lg, hd, v = self.heads(y[0])
+        return lg, hd, v, h
 
-    @staticmethod
-    def sample(stick, btn, temperature=1.0, gen=None, floor=0.0, prev=None, stay=0.0):
-        if temperature <= 0:
-            return torch.cat([stick.argmax(-1, keepdim=True), (btn > 0).long()], -1)
-        f = torch.as_tensor(floor, device=stick.device, dtype=torch.float32)[..., None]
-        p = torch.softmax(stick.float() / temperature, -1) * (1 - f) + f / stick.shape[-1]
-        s = torch.multinomial(p, 1, generator=gen)
-        b = (torch.rand(btn.shape, device=btn.device, generator=gen) < f + (1 - 2 * f) * torch.sigmoid(btn.float() / temperature)).long()
-        a = torch.cat([s, b], -1)
-        if prev is None or (not torch.is_tensor(stay) and not stay):
-            return a
-        keep = torch.rand(a.shape, device=a.device, generator=gen) < torch.as_tensor(stay, device=a.device, dtype=torch.float32)[..., None]
-        return torch.where(keep, prev.long(), a)
+    def dist(self, logits, hold):
+        qs = [(1 - floor(k)) * F.softmax(x.float(), -1) + floor(k) / k for k, x in zip(self.factors, logits.split(self.factors, -1))]
+        return qs, 0.02 + 0.96 * torch.sigmoid(hold.float())
 
-    def save(self, path, **extra):
-        torch.save({"cfg": self.cfg, "net": self.state_dict(), **extra}, path)
+    def logp(self, logits, hold, act, prev):
+        qs, keep = self.dist(logits, hold)
+        out = 0.0
+        for j, q in enumerate(qs):
+            same = (act[..., j] == prev[..., j]).float()
+            out = out + torch.log(keep[..., j] * same + (1 - keep[..., j]) * q.gather(-1, act[..., j:j + 1].long()).squeeze(-1))
+        return out
+
+    def entropy(self, logits, hold):
+        qs, _ = self.dist(logits, hold)
+        return sum(-(q * q.log()).sum(-1) for k, q in zip(self.factors, qs) if k > 2)
+
+    def sample(self, logits, hold, prev, gen=None):
+        qs, keep = self.dist(logits, hold)
+        cols = []
+        for j, q in enumerate(qs):
+            s = torch.multinomial(q.reshape(-1, q.shape[-1]), 1, generator=gen).view(q.shape[:-1])
+            stay = torch.rand(s.shape, device=s.device, generator=gen) < keep[..., j]
+            cols.append(torch.where(stay, prev[..., j].long(), s))
+        return torch.stack(cols, -1)
+
+    def save(self, path):
+        torch.save({"cfg": self.cfg, "net": self.state_dict()}, path)
 
     @classmethod
     def load(cls, path, device="cpu"):
         c = torch.load(path, map_location="cpu", weights_only=False)
-        net = cls(c["cfg"]["buttons"], c["net"]["mean"], c["net"]["W"], **{k: v for k, v in c["cfg"].items() if k in ("goal", "emb", "hid", "drop")})
-        for k in ("ahead.weight", "ahead.bias"):
-            c["net"].setdefault(k, net.state_dict()[k])
+        net = cls(**c["cfg"])
         net.load_state_dict(c["net"])
         return net.to(device).eval()
 
-    @classmethod
-    def upgrade(cls, path, goal=None, buttons=None, device="cpu"):
-        parent = cls.load(path)
-        goal = parent.cfg["goal"] if goal is None else goal
-        buttons = tuple(parent.buttons) if buttons is None else tuple(buttons)
-        if any(b not in buttons for b in parent.buttons):
-            raise ValueError((parent.buttons, buttons))
-        net = cls(buttons, parent.mean, parent.W, **{k: v for k, v in parent.cfg.items() if k in ("emb", "hid", "drop")}, goal=goal)
-        old, idx = parent.state_dict(), [buttons.index(b) for b in parent.buttons]
-        net.load_state_dict({k: old[k] if k in old and old[k].shape == v.shape else v for k, v in net.state_dict().items()})
-        with torch.no_grad():
-            if goal != parent.cfg["goal"]:
-                net.goal_in.weight.zero_()
-            if buttons != tuple(parent.buttons):
-                net.btn_in.weight.zero_()
-                net.btn_in.weight[:, idx] = old["btn_in.weight"]
-                net.btn.weight.zero_()
-                net.btn.weight[idx] = old["btn.weight"]
-                net.btn.bias.fill_(-4.0)
-                net.btn.bias[idx] = old["btn.bias"]
-        return net.to(device).eval()
+
+def counters(values):
+    v = torch.as_tensor(values, dtype=torch.float32)
+    return torch.cat([torch.log1p(v.clamp(min=0)) / 5, (v >= 0).float()], -1)

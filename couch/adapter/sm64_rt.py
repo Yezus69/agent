@@ -14,7 +14,7 @@ from couch.adapter.sm64 import BUTTONS, MASKS, Sm64, stick_xy
 from couch.adapter.sm64_process import STRICT_EXE, Sm64BridgeError
 
 
-EXE = STRICT_EXE.parent / "v3" / STRICT_EXE.name
+EXE = STRICT_EXE
 PAD_BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN")
 RECORD = struct.Struct("!4sHHIQbbHQ")
 VERSION = 5

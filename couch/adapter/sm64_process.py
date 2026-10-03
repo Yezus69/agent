@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 
 REPO = Path(__file__).resolve().parents[2]
-STRICT_EXE = REPO / "binaries" / ("sm64.us.strict.exe" if sys.platform.startswith("win") else "sm64.us.strict")
+STRICT_EXE = REPO / "binaries" / "v3" / ("sm64.us.strict.exe" if sys.platform.startswith("win") else "sm64.us.strict")
 TELEM_BYTES = {"TELEMv1": 24, "TELEMv2": 64}
 _PORTS, _PORT_LOCK = set(), threading.Lock()
 PORTS = None
