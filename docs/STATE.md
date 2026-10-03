@@ -1,83 +1,90 @@
-# State (2026-10-03 CDT)
+# State (2026-10-03 evening CDT)
 
-Goal and rules: AGENTS.md. Everything before the one-network rebuild (condition chains, judges, referees, programs, coaches, Spot
-detectors, the world-model scripts, every measurement and pre-registration) is at tag `pre-one-2026-10-03`; older tags
-`pre-coins-2026-09-29`, `pre-trim-2026-09-28`, `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`. Stars taken by the general
-architecture so far: 0.
+Goal and rules: AGENTS.md. History by tag: `pre-replay-2026-10-03` (one network + PPO + temporal-cell novelty, the e1 result),
+`pre-one-2026-10-03` (chains, judges, programs), older `pre-coins-2026-09-29`, `pre-trim-2026-09-28`, `pre-map-2026-09-25`,
+`pre-cleanup-2026-09-20`, `couch-final`. Stars taken by the general architecture so far: 0.
 
-## Why the old system had a ceiling (measured 2026-10-02)
-- The pre-registered run c6 (5.3 h, two arms) never entered Bob-omb Battlefield in 210 episodes; the learner's return was 0 the whole run.
-- Cause (c7, frozen, thinker off, 12 envs): best_1546 alone reaches the course 0/48 (either pad, either chain) and 0/36 on older code;
-  with the frozen navigator r5a driving off-course 16/27; r5a alone 21/30. Every earlier course arrival was r5a's (--base), deleted in
-  a548601. Nothing paid the learner off-course and nothing drove exploration, so a skill outside the chain, once lost, never came back.
-- Reward existed only where System 2 wrote a chain step; the chain had none for reaching the course. Competence sat in programs (all 12
-  Chomp releases) and never reached S1's weights (0 frozen pounds). C_UP at bias -4 put Mario in first-person 6-8% of ticks.
+## Why this rebuild (owner, 2026-10-03: upgrade S1 and S2 together; built by Opus 5.5, GPT-6 Astra and GPT-6.1 Sol under Fable's command)
+- e1: PPO climbed what was paid (1.8x ground coverage, no farm) but the hill was wrong (moat) and every tick was used once: castle ~0,
+  course 0 in 2.7M ticks per arm. System 2 only taught the HUD reader; none of its game knowledge reached S1.
+- Design round: five blind designs (Fable, Astra, Sol, two Opus), then cross verdicts. Unanimous: replay instead of PPO, fixed-projection
+  tokens, goal-conditioned exploration on temporal-distance cells, S2 never paid for fine progress. Dreamer imagination (three of five
+  proposals) was left out of v1: its proponents gave it < 50% over replay alone, 0.3-1 updates/s estimated on this box, and this repo
+  measured a learned model exploited twice. A paid per-frame progress ladder was killed by measurement (below).
 
-## The system now (one network, own experience only)
-- `couch/agent/policy.py`: fresh-init network. Frozen DINOv3 patch tokens (15x20x768) -> trainable 1x1 projection -> conv eye -> GRU-512;
-  inputs also the previous pad and the agreed HUD counters. One categorical per adapter factor (stick 25, each button 2) with a floor inside
-  the distribution and a learned hold (repeat the previous value with prob 0.02-0.98); exact log-probs. Heads: value and CLS at +1.5/5/15 s.
-- `couch/agent/reward.py`: the brief's counter schema. Objective (stars): +1 per change of the 30-tick-agreed count against a per-save
-  ledger (a star the game did not keep is paid back at the next boot's lower read; a misread pays itself back). Progress (coins):
-  potential gamma*phi' - phi (cannot be farmed). Lives/health: inputs only.
-- `couch/agent/novelty.py`: exploration drive (see the open problem). `couch/agent/ppo.py`: recurrent PPO on own rollouts (T=160, GAE
-  0.999/0.95, bootstrap across reboots of a kept save, cut only at a wipe), future loss 0.1; no KL prior, no imitation of anything.
-- `couch/adapter/fleet.py`: lock-step fleet; `--wipe p` starts a new game with probability p per boot (both save copies deleted, the
-  learner gets a wiped flag). System 2 (`s2.py` + `hud.Relabel`, `--s2`) only teaches the HUD reader on own frames; S1 never reads it.
-- `scripts/play.py` (train/eval), `scripts/score.py` (castle/door/course/cells/first-person per episode, bootstrap CI vs a control),
-  `scripts/film.py` (contact sheets). The game binary is `binaries/v3` (restored 2026-10-02 from extern/sm64-port/build after the
-  snapshot cleanup deleted it through a junction; see its manifest). 11,092 -> ~2,900 lines.
-- Measured: 415 ticks/s per 12-env learner on one 4090 (3.9 GB), 29 CPU tests pass.
+## The system now (S2 authors the hill from what it sees, S1 climbs it from a replay of all its own experience)
+S1 (`couch/agent`: policy.py, replay.py, learn.py, novelty.py, reward.py, play.py)
+- Senses: frozen DINOv3 patches -> PCA-64 fit once on own first frames -> int8 15x20x64. Replay ring in RAM: 21.8 KB per env-tick
+  (tokens, CLS, pad, counters, flags, r_task, r_nov, GRU state), 60,000 ticks x 12 envs = 14.6 GiB. Nothing is thrown away until it wraps.
+- One network, 6.8M parameters: conv eye -> GRU-512 belief (goal-free, so one stored state serves every relabelled goal); actor (factor
+  categoricals, floor, learned hold) and twin two-hot critics read the belief plus a context (goal embedding, mode). Three reward
+  streams, one critic head each: task (star ledger + coin potential + late event credit, gamma 0.9997), goal (-0.01 per tick until
+  arrival in the goal's temporal-distance cell, a boot before arrival carries the failure value, gamma 0.9995), explore (novelty x
+  promise, gamma 0.99). World model: GRU rollout from the belief with the actual pads predicting DINOv3 CLS at +1..15, +50, +150 ticks.
+- Learner thread (never blocks acting; real-time learning allowed): batches of 32 x (40 burn-in + 80 trained), every sequence trained in
+  the task context and one more (hindsight goal / archive cell / explore), 10-step returns, bootstrap = mean over pads sampled from the
+  actor of the min of EMA twins. Actor = advantage-softmax over 8 pads from itself + 8 from a fixed broad prior + the logged pad
+  (the prior half fixed an actor collapse: toy goal arrival 0.93-0.99 vs 0.18-0.30 shuffled on 5/5 online seeds, 2/5 before).
+- Acting: first n/4 envs task mode, the rest explore mode. `--goals` (Go-Explore without restore) exists and is OFF: see G-GOAL.
+S2 (`couch/agent/coach.py`, s2.py; a tool loop our code drives, backend-agnostic, no shell, telemetry unreachable by construction)
+- Director (gpt-6-astra, wakes at start, every 15 min, and at an event's first confirmation; <= 12 tool turns; notes.md is its memory):
+  tools stats / sheet (recent, random, before_end, event:<id>, rejected:<id>) / strip / frontier (rare, common) / set_events / note.
+  It writes EVENTS (visible facts, in progress order, each with a yes/no question) and SINKS. Guards: it must look at a sheet before any
+  edit; a confirmed event changes only after its audit sheet, with a reason, one per wake; ids are immutable; every version on disk.
+- Clerk (gpt-6-luna) watches play as strips of 8 consecutive 1 Hz frames, asked only about the next 3 unconfirmed events of that
+  env's episode; a yes goes to a second look (gpt-6.1-sol); yes + yes pays +0.05 once per event per SCHEDULED episode, written into the
+  stored transition at the first shown frame (`Replay.credit`). Newest strips first, <= 24 in flight, older than 60 s dropped and counted.
+- Promise: the Clerk labels archive cells toward / sink / neither relative to the first event that < 20% of recent episodes confirmed;
+  a linear head on the cell's CLS (accepted only above the majority class on held-out cells) weights novelty pay and goal sampling
+  (2.0 / 0.1 / 1.0). It never pays reward.
+Controls: `--shuffle-coach events` (credit to env i + n/2 at the same tick), `promise` (labels permuted), `--shuffle-goals`,
+`--shuffle-novelty`. Tests: 53 CPU tests (`python -m pytest couch/tests -q`), including two toy learning tests of the whole learner.
+Size: couch/agent 1,725 lines (coach 429), scripts 359, tests 800.
 
-## The open problem: an exploration drive the policy cannot farm (measured 2026-10-03)
-- Patch-token SimHash counts (the synthesis design): fail. At 10-14 bits the grounds alone fill the code space and a course frame has 0
-  codes never seen on the grounds (median); at 16 bits standing still makes 2.2 new codes per tick vs 7 per course frame.
-- Frame-level CLS cells (leader clustering, radius 0.1 cosine): pass offline (course frames 0.25 from all grounds frames vs grounds
-  p99 0.17; swimming/standing/first-person no more novel than walking) and FAIL live: in 11 min the learner held C_UP 99% and C_LEFT
-  70% and dived in the moat; cells grew linearly (2,700/min, 30k at 11 min), novelty pay did not decay, castle 0%. The offline gate
-  used frames from a policy that had not yet exploited the bonus: a gate must include the adversarial case.
-- This reproduces the old dead end ("view novelty pays turning", RND/novelty rewards). In a 3D game where the agent controls the
-  camera, appearance novelty is not place novelty.
-- Temporal-distance novelty (reachability) is the answer tried next: an embedding trained on own trajectories so that frames within a few
-  seconds are close; a frame pays when it is far in that space from everything remembered. Camera spins and underwater wobble are
-  reachable in seconds, so they collapse.
+## Measured today (own e1 frames; telemetry only for scoring)
+- Single frames against a 16-step ladder written by Astra, labelled by Luna: inside-castle precision 0.95 / recall 0.55, the real
+  arrival view called "basement" 41%, 8-15% of grounds frames called "in the course" (3-5% after a DINO student). Not payable.
+- Strips with events the Director wrote after seeing own frames (380 strips): castle entry found 60/60, timing exact on 51; precision
+  0.90 Clerk alone, ~0.98 with the second look (7% of true positives lost); never-true events 0/380 except "in the course" 8/320 on
+  plain lawn (all 8 rejected by the second look; now also impossible by the 3-event window); adversarial strips (moat, held camera) 0/60.
+- Promise: toward 1.00 / 0.69 / 0.44 / 0.17 for land frames < 800 / 800-1,600 / 1,600-2,500 / > 4,000 units from the door, water 0.02
+  (new wording; the first wording collapsed to ~0 once the next event was indoors). Sink needs the Director's description: with it
+  precision 0.96 / recall 0.54 on water, without it recall 0.12-0.33.
+- Cost and speed: Luna 5-10 s per call (p90 14 s under load), ~6,500 calls per arm-hour; a full day of probes, smokes and two
+  rehearsals moved the Codex week from 3% to 4%.
+- Learner: 10.3 updates/s alone on a 4090; with a 12-env fleet on the same GPU ~200 ticks/s and 3.7 updates/s (each tick replayed
+  ~45-60 times). Astra's review found two real bugs (a boot before arrival scored better than arriving late; a removed event could
+  still be paid), both fixed with regression tests.
+- Rehearsal (30 min, fresh weights): Clerk watched 95% of play, 0 failed calls, label age 26 s, promise head fit. One castle entry,
+  confirmed and credited; looked at: Mario drowned, respawned on the porch, walked in, read Bowser's message, walked out. The Director
+  audited it with the full strip and rewrote the event from the real room. It also deleted the moat sink (it could not see where the
+  agent spends time; frontier(common) now shows it).
 
-- Temporal-distance cells (phi = MLP on CLS, InfoNCE on own pairs within 5 s): offline on the farmed frames, new cells per 100 frames
-  7.2 -> 3.3 -> 2.5 across episodes (raw CLS 23 -> 24 -> 18) with 90% of course frames still new cells. Live with phi trained online every
-  160 ticks the review found metric churn (90% of new cells were revisits under a fixed phi). Now (b2926de): phi fit on a run-long
-  reservoir at refits (1/3/9 min, then ~18 min) and frozen between; refits re-cluster and merge cells (counts summed). Live 15 min: merges
-  2,169 -> 1,696 and 6,865 -> 1,621 at the refits, novelty pay 20-37 -> 12-17 per minute after the second refit, entropy 2.0-2.4,
-  first-person 1.3%; between refits cells still grow 400-1,200 per minute (states new to the current phi). Whether this drives the
-  agent anywhere is what e1 tests.
+## G-GOAL (pre-registered: frozen goal arrival >= 2x a shuffled goal, else goals stay off): FAILED
+Trained offline 50 min (22,029 updates) on ~860k own ticks of e1 films, then frozen play, 12 envs x 10 min, goals among the 256 nearest
+cells, 600-tick timeout, arrival by the agent's own cell test: actor sampling 113/280 = 0.404 true vs 103/277 = 0.372 shuffled;
+critic pick (16 candidates, 8-tick commit) 91/228 = 0.399 vs 75/220 = 0.341. Wandering reaches a near cell ~35% of the time and the
+goal adds 3-6 points. The toy shows the code can follow goals; in SM64 the goal input is nearly ignored, as in three earlier attempts.
+Suspects, unmeasured: per-tick Q differences below critic noise at 10 Hz (the critic scores one tick of a pad, the commit holds it for
+8), goals too near to need direction, 50 minutes of training. Runs: runs/g1_off, runs/g1_{actor,pick}_{real,shuf}.
 
-## e1 RESULT (stopped 04:37 CDT by the pre-registered hour-3 rule): local novelty explores more, toward the moat, not the castle
-2.73M ticks per arm. Hour 3 castle entries REAL 1 vs SHUFFLED 2 (rule: REAL >= 10 and >= 2x). Course 0 in every arm, stars 0. Per hour
-from training traces (episodes >= 8,000 ticks), castle entries realA 5/0/0, realB 2/1/1, shufA 0/0/0, shufB 21/4/2; swim share REAL
-0.43-0.48 -> 0.59-0.67, SHUFFLED 0.12-0.40 -> 0.33-0.52; 500-unit ground cells per episode REAL ~195-205 vs SHUFFLED ~106-141 (1.8x
-coverage). Novelty pay per minute halved and stayed down (no farm), entropy 2.2-2.6, first-person < 5% (REAL). Looked at (realA e01_00024):
-Mario walks ~1 min, passes the castle wall at 92 s, and swims the moat for the rest of the episode. Reading: the temporal-cell drive is
-a real, unfarmable coverage drive, but it is myopic; the moat is the largest cheap pool of unseen places and absorbs it, as the old notes
-said ("frontier by local novelty explores no more than habits; goal-directed travel explores 2.5x more"; "the moat sink"). With infinite
-compute it saturates and moves on; at this budget it does not reach the castle. Weights: runs/e1/*/policy.pt, novelty.pt.
-Next (proposed, not built): goal-directed exploration in the same network (Go-Explore without state restore): condition the policy on a
-remembered cell (its phi embedding), pick goals at the frontier (low-count cells, far in temporal distance), pay progress toward the goal
-in phi space and arrival, then explore from there with the novelty bonus. The project measured goal-directed return working before
-(quasimetric return 42% vs 12% shuffled). Open for the owner: whether System 2 may pick goals (e.g. from the brief) or only S1's counts.
+## x1 (LAUNCHED 2026-10-03 16:42 CDT, 180 min): does S2's knowledge move S1?
+runs/x1/launch.sh from this worktree, detached. REAL (GPU 1) vs SHUF (GPU 2: `--shuffle-coach events,promise`), 12 envs each, seed
+201 (paired init), fresh weights, new game every boot, 9,000-tick episodes, no goals, events seeded from the Director's list of the
+strip probe (runs/x1/events_seed.json). Watcher runs/x1/watch.py every 10 min -> watch.jsonl; STOP on a traceback, a silent log,
+first-person > 25%, disk < 15 GB, and at minute 90 if REAL castle entries in the last hour < 8 or < 2x SHUF.
+Expected in hour 3: REAL castle entries >= 20 per hour (of ~80 episodes), SHUF <= 5; course 0-2; stars 0. Odds (mine): REAL >= 2x SHUF
+with >= 20 entries 35%; a smaller real difference 25%; no difference 40%. Known risk: dying in the moat respawns Mario at the door, so
+"enter the castle" may be learned through a death. Then frozen evals on new seeds, thinker off, and films.
 
-## e1 setup (LAUNCHED 2026-10-03 01:37 CDT): does the same fresh network learn power-on -> Bob-omb Battlefield?
-runs/e1/launch.sh from the worktree ../agent_e1 at b2926de (binary copied, no junctions), launched detached (Start-Process) so the session
-cannot kill it. 4 x 12 envs, 480 min, fresh weights, thinker off, --wipe 1, 9,000-tick episodes; REAL (realA seed 101 GPU 1, realB 102
-GPU 2) vs SHUFFLED novelty (shufA 101 GPU 2, shufB 102 GPU 1: paid another env's novelty), paired init. ~274 ticks/s per arm.
-Watcher runs/e1/watch.py (every 10 min -> watch.jsonl, STOP files): entropy < 0.3, first-person > 25% after 1 h, REAL novelty pay per
-minute rising > 1.5x its first 30 min, disk < 15 GB, hour 3 REAL castle entries < 10 or < 2x SHUFFLED. Expected at hours 7-8: REAL
-castle >= 30%, course >= 5% of training episodes; SHUFFLED castle <= 15%, course <= 2%. Odds (mine): REAL castle >= 2x SHUFFLED with
-CI excluding 0: 40%; REAL course >= 5%: 20%; no difference: 40%. Then frozen evals of the 8 h policies on new seeds (--no-stagger,
-learning off) and films.
-
-## Facts still true (measured earlier)
-- r5a (habits, old lineage) reaches the course ~70-85% of episodes, median ~250 s; a learned quasimetric return-to-view worked (42% vs
-  12% shuffled); System 2 names visible targets well but cannot judge progress or navigate; the real-time fleet holds 10 Hz (p99 45 ms).
+## Open
+1. Goal-following in SM64 (G-GOAL). Next cheapest tests: far goals only; a critic over held pads (semi-MDP, the form that measured
+   42% vs 12%); longer training. Until it passes, exploration is promise-weighted novelty.
+2. Imagination (G-IMAG): add imagined branches only if a three-arm test (replay / + imagination / + imagination with shuffled model
+   actions) shows a frozen control gain; cosine alone is not evidence (+150-tick cosine is already 0.89 because the background is static).
+3. hud.py still hard-codes SM64's counters and scenes; the Director should author the counter schema as it authors events.
+4. The two shuffles should also be run apart (events only, promise only) once x1 shows an effect.
 
 ## Kept data (runs/ is gitignored)
-runs/k1/hud (reader_v6 + S2-labelled own frames, the reward sensor); runs/s2/spot, runs/p3/b, runs/s1/r5a, runs/e34 (old weights, unused
-by the new code, kept until the owner says otherwise); runs/smoke3 (the adversarial frames for the novelty gate).
+runs/k1/hud (reader_v6 + labels, the reward sensor); runs/e1 (own play: films and traces, used for today's probes and G-GOAL);
+runs/g1_* (goal gate); runs/x0_reh, x0_reh2 (rehearsals); runs/x1 (live); runs/s2/spot, p3/b, s1/r5a, e34 (old weights, unused).
