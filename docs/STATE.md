@@ -60,22 +60,42 @@ Size: couch/agent 1,725 lines (coach 429), scripts 359, tests 800.
   audited it with the full strip and rewrote the event from the real room. It also deleted the moat sink (it could not see where the
   agent spends time; frontier(common) now shows it).
 
-## G-GOAL (pre-registered: frozen goal arrival >= 2x a shuffled goal, else goals stay off): FAILED
-Trained offline 50 min (22,029 updates) on ~860k own ticks of e1 films, then frozen play, 12 envs x 10 min, goals among the 256 nearest
-cells, 600-tick timeout, arrival by the agent's own cell test: actor sampling 113/280 = 0.404 true vs 103/277 = 0.372 shuffled;
-critic pick (16 candidates, 8-tick commit) 91/228 = 0.399 vs 75/220 = 0.341. Wandering reaches a near cell ~35% of the time and the
-goal adds 3-6 points. The toy shows the code can follow goals; in SM64 the goal input is nearly ignored, as in three earlier attempts.
-Suspects, unmeasured: per-tick Q differences below critic noise at 10 Hz (the critic scores one tick of a pad, the commit holds it for
-8), goals too near to need direction, 50 minutes of training. Runs: runs/g1_off, runs/g1_{actor,pick}_{real,shuf}.
+## G-GOAL (pre-registered: frozen goal arrival >= 2x a shuffled goal, else goals stay off): NOT PASSED, but goal-following is now real
+Trained offline 50 min (22,029 updates) on ~860k own ticks of e1 films, then frozen play, 12 envs, goals among the 256 nearest cells,
+600-tick timeout, arrival by the agent's own cell test.
+- First attempt: actor sampling 113/280 = 0.404 true vs 103/277 = 0.372 shuffled; critic pick (soft, sticky candidates, commit 8)
+  91/228 = 0.399 vs 75/220 = 0.341. Nothing.
+- Root-cause consult (Astra and Sol, opposed angles) agreed: the prior half of the candidates went through the hold (39% of sets
+  offered no other stick direction), the pick was a soft sample, and the decoy could overlap the target's cell. Fixed: fresh prior
+  candidates and the best candidate at acting time, a decoy at least 2 tau from the target.
+- Second attempt, same checkpoint: commit 8: 71/197 = 0.360 true vs 36/163 = 0.221 decoy (1.63x, ~3 standard errors); commit 1:
+  69/196 = 0.352 vs 52/173 = 0.301. The critic carries goal information and an 8-tick commit uses it; still under 2x, so goals stay off.
+- Tried on the toy and reverted: masking rows already at the goal (0.74 vs 0.39; they carry the stay-or-leave signal) and a raw-space
+  value read-out (0.60 vs 0.40; tail bins at +-20 amplify noise at these reward scales). Kept state: 0.95 vs 0.13.
+- Not yet tried: a critic over held pads (score the 8-tick option that is executed), far goals only, longer training.
+Runs: runs/g1_off, runs/g1_{actor,pick}_{real,shuf}, runs/g2_{c8,c1}_{real,shuf}.
 
-## x1 (LAUNCHED 2026-10-03 16:42 CDT, 180 min): does S2's knowledge move S1?
-runs/x1/launch.sh from this worktree, detached. REAL (GPU 1) vs SHUF (GPU 2: `--shuffle-coach events,promise`), 12 envs each, seed
-201 (paired init), fresh weights, new game every boot, 9,000-tick episodes, no goals, events seeded from the Director's list of the
-strip probe (runs/x1/events_seed.json). Watcher runs/x1/watch.py every 10 min -> watch.jsonl; STOP on a traceback, a silent log,
-first-person > 25%, disk < 15 GB, and at minute 90 if REAL castle entries in the last hour < 8 or < 2x SHUF.
-Expected in hour 3: REAL castle entries >= 20 per hour (of ~80 episodes), SHUF <= 5; course 0-2; stars 0. Odds (mine): REAL >= 2x SHUF
-with >= 20 entries 35%; a smaller real difference 25%; no difference 40%. Known risk: dying in the moat respawns Mario at the door, so
-"enter the castle" may be learned through a death. Then frozen evals on new seeds, thinker off, and films.
+## x1 (16:42-17:36, stopped by me at minute 55 for a harness defect, before its minute-90 rule): no S2 effect
+REAL vs SHUF (`--shuffle-coach events,promise`), 12 envs each, seed 201, fresh weights, no goals. At the stop: castle entries 7 of 33
+completed episodes (REAL) vs 7 of 39 (SHUF); swim share 54-66% vs 43-62%; ~1 death per episode in both; both arms enter the castle
+~20% of episodes (e1's PPO: ~2%), mostly by drowning and respawning at the door. Events confirmed 6 vs 12; Codex week 4% -> 7%.
+Why S2 did nothing, found in the run's own files:
+- Director loop: a reworded event got a new id, counted as a first confirmation, woke the Director, which reworded again (94 calls and
+  9 versions in 50 min in one arm); each rewording re-paid the event and reset the promise labels.
+- Sinks written as behaviours over time ("repeatedly swims until the meter empties") cannot be judged on one cell frame: 3-13% of
+  cells labelled sink while the agent swam half the time.
+- Promise weights never reached NEW cells (written only to cells existing at the last fit), and the first visit is where novelty pays.
+- Event credit is rare (6 in 55 min) and the sink weight was 0.1, toward 2.0 with count decay: too weak against the moat's supply.
+Fixed (commits 6df5e72, next): rewordings inherit confirmations, labels and the first-confirmation wake; wakes >= 300 s apart; sinks
+must be single-frame; sink cells pay 0, toward cells pay every episode without count decay; the accepted promise head weighs a cell at
+creation. What the Director did well: it found the moat, the perimeter slopes and a lobby corner as sinks from frontier(common), and
+rewrote the castle event from real frames.
+
+## x2 (LAUNCHED 2026-10-03 17:56 CDT, 120 min): the same question with the harness fixed
+runs/x2/launch.sh, REAL (GPU 1) vs SHUF (GPU 2), 12 envs, seed 202, fresh weights, no goals, same seed events. Watcher runs/x2/watch.py
+every 10 min. Kill at minute 60 unless, over the last 30 min of completed episodes, REAL swim share <= SHUF - 0.15 or REAL castle
+entries >= 8 and >= 1.5x SHUF. Expected at minute 120: REAL swim share < 0.30 vs SHUF ~0.50, REAL share of grounds time within 1,500
+units of the door 2x SHUF, castle entries REAL >= 1.5x SHUF. Odds (mine): swim separation 55%; castle >= 1.5x 35%; nothing 35%.
 
 ## Open
 1. Goal-following in SM64 (G-GOAL). Next cheapest tests: far goals only; a critic over held pads (semi-MDP, the form that measured
