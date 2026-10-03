@@ -190,6 +190,17 @@ def test_novelty_warms_then_pays_once_per_cell_per_episode_times_promise():
     assert float(nv(x, no, no)[0]) == pytest.approx(0.5 / 2, rel=1e-4)
 
 
+def test_promise_head_weighs_a_cell_when_it_is_created():
+    nv = tiny()
+    nv.loss, d = 0.0, nv.protos.shape[1]
+    nv.head = (torch.zeros(d, 3), torch.tensor([5.0, 0.0, 0.0]), torch.tensor([0.0, 1.0, 2.0]))
+    pay = nv(torch.randn(1, d), np.zeros(1, bool), np.zeros(1, bool))
+    assert nv.size == 1 and float(nv.promise[0]) == 0.0 and float(pay[0]) == 0.0
+    nv.head = (torch.zeros(d, 3), torch.tensor([0.0, 0.0, 5.0]), torch.tensor([0.0, 1.0, 2.0]))
+    pay = nv(-nv.protos[:1].float(), np.zeros(1, bool), np.zeros(1, bool))
+    assert nv.size == 2 and float(nv.promise[1]) == 2.0 and float(pay[0]) == pytest.approx(2 * nv.beta)
+
+
 def test_recluster_merges_counts_seen_and_survivors_keep_uid_jpg_promise():
     torch.manual_seed(0)
     nv = tiny(n=2, warm=10 ** 9)

@@ -244,10 +244,12 @@ class Coach:
             self.direct_job = None
         if self.fit_job is not None and self.fit_job.done():
             try:
-                event, weights = self.fit_job.result()
+                event, weights, head = self.fit_job.result()
                 if weights is not None and event == self.frontier_id:
-                    values = [weights.get(uid, 1.0) for uid in self.cells.uid[:self.cells.size].cpu().tolist()]
+                    now_ = self.cells.promise[:self.cells.size].cpu().tolist()
+                    values = [weights.get(uid, now_[i]) for i, uid in enumerate(self.cells.uid[:self.cells.size].cpu().tolist())]
                     self.cells.promise[:self.cells.size] = torch.tensor(values, device=self.cells.promise.device)
+                    self.cells.head = tuple(v.to(self.cells.promise.device) for v in head)
                     self.promise_fits += 1
             except Exception:
                 self.promise_failed += 1
@@ -259,7 +261,7 @@ class Coach:
         eid = self.root(event["id"]) if event else None
         if eid != self.frontier_id:
             self.frontier_id, self.fit_at = eid, 0
-            self.cells.promise[:self.cells.size] = 1.0
+            self.cells.promise[:self.cells.size], self.cells.head = 1.0, None
         return event
 
     def _start_promise(self):
@@ -306,7 +308,7 @@ class Coach:
         pred = (z @ w + b).argmax(1)
         accepted = float((pred[held] == truth).float().mean()) > float((truth == torch.bincount(y, minlength=3).argmax()).float().mean())
         weights = {uid: (0.0, 1.0, 2.0)[labels.get(i, int(pred[i]))] for i, uid in enumerate(uids)} if accepted else None
-        return event, weights
+        return event, weights, (w.detach(), b.detach(), torch.tensor([0.0, 1.0, 2.0]))
 
     def _start_director(self, now):
         if self.wake and self.direct_job is None and (not self.last_director or now - self.last_director >= 300):

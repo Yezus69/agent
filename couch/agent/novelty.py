@@ -22,7 +22,7 @@ class Novelty:
         self.promise, self.chosen, self.uid, self.jpg, self.z = torch.ones(cap, device=device), torch.zeros(cap, device=device), torch.zeros(cap, dtype=torch.long, device=device), {}, None
         self.frozen = copy.deepcopy(self.phi).requires_grad_(False)
         self.episode, self.rows = torch.zeros(n, dtype=torch.long, device=device), torch.arange(n, device=device)
-        self.n, self.t, self.size, self.kept, self.loss, self.merged, self.next, self.uids = n, 0, 0, 0, None, 0, warm, 0
+        self.n, self.t, self.size, self.kept, self.loss, self.merged, self.next, self.uids, self.head = n, 0, 0, 0, None, 0, warm, 0, None
         self.tau, self.beta, self.window, self.R, self.M, self.cap, self.every, self.shuffle = tau, beta, window, ring, pairs, cap, every, shuffle
 
     def embed(self, x):
@@ -90,7 +90,8 @@ class Novelty:
                     continue
             if frames is not None:
                 self.jpg[self.uids] = jpeg(frames[i])
-            self.uid[self.size], self.uids = self.uids, self.uids + 1
+            self.uid[self.size], self.uids, h = self.uids, self.uids + 1, self.head
+            self.promise[self.size] = 1.0 if h is None else h[2][(F.normalize(x[i].float(), dim=0) @ h[0] + h[1]).argmax()]
             self.protos[self.size], self.zp[self.size], idx[i], self.size = x[i].half(), z[i], self.size, self.size + 1
         return idx
 
