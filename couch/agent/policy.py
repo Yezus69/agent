@@ -5,7 +5,7 @@ import torch.nn.functional as F
 from couch.agent.replay import Tokens
 
 COUNTERS = ("coins", "stars", "lives", "health")
-W = torch.tensor([[1.0, 0.0, 0.3], [0.3, 1.0, 0.0], [0.3, 0.0, 1.0]])
+W = torch.tensor([[1.0, 0.0, 0.3], [0.0, 1.0, 0.0], [0.3, 0.0, 1.0]])
 
 
 def floor(k):
@@ -51,6 +51,7 @@ class Policy(nn.Module):
             ends = torch.tensor(self.factors).cumsum(0)
             self.actor[-1].bias[ends[torch.tensor(self.factors) == 2] - 1] = -3.5
             self.actor[-1].bias[A:] = 2.2
+        self.register_buffer("prior", self.actor[-1].bias.detach().clone(), persistent=False)
 
     def onehot(self, a):
         return torch.cat([F.one_hot(a[..., j].long(), k) for j, k in enumerate(self.factors)], -1).float()
@@ -95,12 +96,17 @@ class Policy(nn.Module):
     def combine(self, adv, mode):
         return (adv / self.sigma.clamp(min=0.01) * W.to(adv)[mode.long()]).sum(-1)
 
+    def candidates(self, lg, hd, prev, k, gen=None):
+        E = lambda x, m: x.expand(m, *prev.shape[:-1], x.shape[-1])
+        F_ = len(self.factors)
+        return torch.cat([self.sample(E(lg, k - k // 2), E(hd, k - k // 2), E(prev, k - k // 2), gen), self.sample(E(self.prior[:-F_], k // 2), E(self.prior[-F_:], k // 2), E(prev, k // 2), gen)])
+
     @torch.no_grad()
     def act(self, h, c, mode, prev, gen=None, pick=0):
         lg, hd = self.policy(h, c)
         if not pick:
             return self.sample(lg, hd, prev, gen)
-        cand = self.sample(lg.expand(pick, *lg.shape), hd.expand(pick, *hd.shape), prev.expand(pick, *prev.shape), gen)
+        cand = self.candidates(lg, hd, prev, pick, gen)
         a = self.combine(self.advantage(h, cand, c), mode)
         k = torch.multinomial(F.softmax(a.T, -1), 1, generator=gen)[:, 0]
         return cand[k, torch.arange(len(k), device=k.device)]

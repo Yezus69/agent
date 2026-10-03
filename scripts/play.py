@@ -86,6 +86,10 @@ def arguments():
     p.add_argument("--retain", type=int, default=40)
     p.add_argument("--disk-min", type=float, default=10.0)
     p.add_argument("--s2", action="store_true", help="System 2 reads own frames and refits the HUD reader during the run")
+    p.add_argument("--coach", action="store_true", help="System 2 watches all play as strips, credits confirmed events into the replay and labels cell promise (needs --learn)")
+    p.add_argument("--shuffle-coach", default="", help="controls, comma list of events,promise: events credited to another env, promise labels permuted across cells")
+    p.add_argument("--coach-every", type=float, default=900.0, help="seconds between Director wakes")
+    p.add_argument("--events", help="events.json authored by the Director in an earlier run; copied to <run>/s2/events.json when that file does not exist")
     p.add_argument("--hud-base", default="runs/k1/hud/frames_k1.npz:runs/k1/hud/labels_k1.json,runs/k1/hud/frames_flicker.npz:runs/k1/hud/labels_flicker.json")
     return p
 
@@ -120,34 +124,45 @@ def offline(args, run, net, novelty, replay, learner, reward):
                 return [z["film_pad"], z["film_jpg"], z["film_off"], json.loads(str(z["outcome"])).get("wiped", True), 0]
         return None
 
-    def frame(lane):
-        return cv2.imdecode(lane[1][lane[2][lane[4]]:lane[2][lane[4] + 1]], cv2.IMREAD_COLOR)[..., ::-1]
+    def frame(at):
+        lane, t = at
+        return cv2.imdecode(lane[1][lane[2][t]:lane[2][t + 1]], cv2.IMREAD_COLOR)[..., ::-1]
 
-    lanes, tick, start = [take() for _ in range(n)], 0, torch.tensor(start_pad(net.factors), device=dev)
-    h, prev, eyes = torch.zeros(1, n, net.cfg["hid"], device=dev), start.repeat(n, 1), None
-    while all(lane is not None for lane in lanes):
-        frames = np.stack(list(pool.map(frame, lanes)))
-        eyes = eyes or Eyes(dev, frames.shape[1:3], batch_size=n)
-        boot = np.array([lane[4] == 0 for lane in lanes])
-        wiped = boot & np.array([lane[3] for lane in lanes])
+    def chunk(size=16):
+        rows = []
+        while len(rows) < size and all(lane is not None for lane in lanes):
+            rows.append([(lane, lane[4]) for lane in lanes])
+            for i, lane in enumerate(lanes):
+                lane[4] += 1
+                if lane[4] == len(lane[0]):
+                    lanes[i] = take()
+        return rows, np.stack(list(pool.map(frame, [at for row in rows for at in row]))) if rows else None
+
+    lanes, tick, start, bg = [take() for _ in range(n)], 0, torch.tensor(start_pad(net.factors), device=dev), ThreadPoolExecutor(1)
+    h, prev, eyes, nxt, last = torch.zeros(1, n, net.cfg["hid"], device=dev), start.repeat(n, 1), None, bg.submit(chunk), (time.time(), 0)
+    while (got := nxt.result())[0]:
+        (rows, frames), nxt = got, bg.submit(chunk)
+        eyes = eyes or Eyes(dev, frames.shape[1:3], batch_size=len(frames))
         patches, cls = eyes(frames)
-        r, counts, _ = reward(frames, boot, wiped)
-        ri = novelty(cls, boot, boot, frames)
-        bm = torch.as_tensor(boot, device=dev)
-        h, prev = h * ~bm[None, :, None], torch.where(bm[:, None], start, prev)
-        act = torch.as_tensor(np.stack([lane[0][lane[4]] for lane in lanes]), device=dev).long()
-        if bool(net.tokens.ready) or net.tokens.offer(patches):
-            tok, cnt = net.tokens.encode(patches), counters(counts).to(dev)
-            h2 = net.step(net.tokens.decode(tok), prev, cnt, h)
-            replay.add(tick, tok, cls, act, cnt, bm, wiped, r, ri, h[0], torch.zeros_like(cls), torch.full((n,), 2, device=dev))
-            h, tick = h2, tick + 1
-        prev = act
-        for i, lane in enumerate(lanes):
-            lane[4] += 1
-            if lane[4] == len(lane[0]):
-                lanes[i] = take()
-        if tick and tick % 1000 == 0:
-            log(run, {"fill_tick": tick, "films_left": len(todo), "cells": novelty.size, "phi_loss": novelty.loss})
+        reads = reward.reader(frames)
+        for k, row in enumerate(rows):
+            s = slice(k * n, (k + 1) * n)
+            boot = np.array([t == 0 for _, t in row])
+            wiped = boot & np.array([lane[3] for lane, _ in row])
+            r, counts, _ = reward(frames[s], boot, wiped, {f: v[s] for f, v in reads.items()})
+            ri = novelty(cls[s], boot, boot, frames[s])
+            bm = torch.as_tensor(boot, device=dev)
+            h, prev = h * ~bm[None, :, None], torch.where(bm[:, None], start, prev)
+            act = torch.as_tensor(np.stack([lane[0][t] for lane, t in row]), device=dev).long()
+            if bool(net.tokens.ready) or net.tokens.offer(patches[s]):
+                tok, cnt = net.tokens.encode(patches[s]), counters(counts).to(dev)
+                h2 = net.step(net.tokens.decode(tok), prev, cnt, h)
+                replay.add(tick, tok, cls[s], act, cnt, bm, wiped, r, ri, h[0])
+                h, tick = h2, tick + 1
+                if tick % 1000 == 0:
+                    log(run, {"fill_tick": tick, "frames_per_s": round(n * (tick - last[1]) / (time.time() - last[0])), "films_left": len(todo), "cells": novelty.size, "phi_loss": novelty.loss})
+                    last = (time.time(), tick)
+            prev = act
     learner.net.load_state_dict(net.state_dict())
     learner.bank, _ = (novelty.frozen, novelty.protos[:novelty.size].clone(), novelty.tau), learner.stats()
     for m in range(int(args.offline)):
@@ -159,8 +174,8 @@ def offline(args, run, net, novelty, replay, learner, reward):
 
 if __name__ == "__main__":
     args = arguments().parse_args()
-    if args.films and not args.learn:
-        sys.exit("--films needs --learn (the checkpoint path)")
+    if (args.films or args.coach) and not args.learn:
+        sys.exit("--films and --coach need --learn")
     import copy
 
     import torch
@@ -206,11 +221,22 @@ if __name__ == "__main__":
             from couch.agent.s2 import S2
 
             relabel = Relabel(S2(log=str(run / "s2.jsonl"), timeout=120.0), game["hud_prompt"], [x.split(":") for x in args.hud_base.split(",")], run / "hud")
-        reward = Reward(n, Reader(args.reader), game["counters"], run / "ledger.json", relabel, gamma=GAMMA[0])
+        reward, coach = Reward(n, Reader(args.reader), game["counters"], run / "ledger.json", relabel, gamma=GAMMA[0]), None
+        if args.coach:
+            import shutil
+
+            from couch.agent.coach import Coach
+            from couch.agent.s2 import S2
+
+            (run / "s2").mkdir(exist_ok=True)
+            if args.events and not (run / "s2" / "events.json").exists():
+                shutil.copy(args.events, run / "s2" / "events.json")
+            coach = Coach(S2(log=str(run / "s2_coach.jsonl"), timeout=180.0, workers=16), game, run / "s2", n, credit=replay.credit, cells=novelty,
+                          shuffle=[x for x in args.shuffle_coach.split(",") if x], seed=args.seed, every=args.coach_every)
         if env is None:
             offline(args, run, net, novelty, replay, learner, reward)
         else:
-            fly(env, run, args.minutes, net, reward, novelty, learner, replay, goals=args.goals, task_envs=args.task_envs, pick=args.pick, commit=args.commit, near=args.near,
+            fly(env, run, args.minutes, net, reward, novelty, learner, replay, coach, goals=args.goals, task_envs=args.task_envs, pick=args.pick, commit=args.commit, near=args.near,
                 shuffle_goals=args.shuffle_goals, min_ratio=0.0 if args.realtime else args.min_ratio, save=args.learn, seed=args.seed, film=args.film, stride=args.stride,
                 pipe=not args.no_pipe and not args.realtime, restart=args.restart, retain=args.retain, disk_min=args.disk_min, watch=watch)
     finally:

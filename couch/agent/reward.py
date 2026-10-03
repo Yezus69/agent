@@ -16,8 +16,8 @@ class Reward:
         self.raw, self.same, self.val = ({k: np.full(n, x, int) for k in COUNTERS} for x in (-1, 0, -1))
         self.phi, self.gained, self.refunded = np.zeros(n), 0, 0
 
-    def __call__(self, frames, boot, wiped):
-        v = self.reader(frames)
+    def __call__(self, frames, boot, wiped, v=None):
+        v = self.reader(frames) if v is None else v
         if self.relabel is not None:
             self.relabel.current = self.reader
             self.relabel.offer(frames, v)

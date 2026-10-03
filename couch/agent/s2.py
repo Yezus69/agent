@@ -120,8 +120,8 @@ class S2:
             self.weekly = None
         return self.weekly
 
-    def thread(self, instructions=None):
-        r = self.rpc("thread/start", {"model": self.model, "ephemeral": True, "approvalPolicy": "never", "sandbox": "read-only", "cwd": str(self.dir), "developerInstructions": instructions or self.instructions}).result(20)
+    def thread(self, instructions=None, model=None):
+        r = self.rpc("thread/start", {"model": model or self.model, "ephemeral": True, "approvalPolicy": "never", "sandbox": "read-only", "cwd": str(self.dir), "developerInstructions": instructions or self.instructions}).result(20)
         return r["result"]["thread"]["id"]
 
     def image(self, frame, scale=2):
@@ -130,16 +130,16 @@ class S2:
         cv2.imwrite(str(p), np.ascontiguousarray(f[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 92])
         return p
 
-    def ask(self, text, frames=(), thread=None, schema=None, effort=None, key=None, scale=2):
+    def ask(self, text, frames=(), thread=None, schema=None, effort=None, key=None, scale=2, model=None):
         paths = [self.image(x, scale) if isinstance(x, np.ndarray) else Path(x) for x in frames]
-        return self.pool.submit(self.call, text, paths, thread, schema, effort, key)
+        return self.pool.submit(self.call, text, paths, thread, schema, effort, key, model)
 
-    def call(self, text, paths, thread, schema, effort, key):
+    def call(self, text, paths, thread, schema, effort, key, model=None):
         t0, tid, ans, status = time.time(), None, None, "error"
         try:
             if self.count and self.count % 500 == 0 and (self.meter() or 0) >= self.max_weekly:
                 raise RuntimeError(f"codex weekly {self.weekly}% >= {self.max_weekly}%")
-            tid = thread or self.thread()
+            tid = thread or self.thread(model=model)
             f = Future()
             self.turns[tid] = (f, [])
             params = {"threadId": tid, "input": [{"type": "text", "text": text, "text_elements": []}] + [{"type": "localImage", "path": str(p.resolve())} for p in paths], "effort": effort or self.effort}

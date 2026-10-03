@@ -32,13 +32,16 @@ def test_sampling_matches_logp():
         assert abs(emp - p) < 4 * math.sqrt(p * (1 - p) / 100000) + 1e-3, (act, emp, p)
 
 
-def test_logp_of_sampled_candidates_is_exact():
+def test_candidates_mix_actor_and_fixed_prior_and_logp_is_exact():
     net = small()
     lg, hd, prev = torch.randn(3, 4, 9), torch.randn(3, 4, 3), torch.randint(0, 2, (3, 4, 3))
     E = lambda x: x.expand(7, *x.shape)
-    cand = net.sample(E(lg), E(hd), E(prev))
+    cand = net.candidates(lg, hd, prev, 7)
     lp = net.logp(E(lg), E(hd), cand, E(prev))
     assert cand.shape == (7, 3, 4, 3) and all(torch.allclose(lp[k], net.logp(lg, hd, cand[k], prev)) for k in range(7))
+    lg, hd, prev = torch.tensor([50.0, -50, -50, -50, -50, 0, 0, 0, 0]).expand(2000, 9), torch.full((2000, 3), -50.0), torch.full((2000, 3), 1)
+    cand = net.candidates(lg, hd, prev, 2)
+    assert float((cand[0, :, 0] == 0).float().mean()) > 0.95 and 0.85 < float((cand[1, :, 0] == 1).float().mean()) < 0.97 and "prior" not in dict(net.named_parameters())
 
 
 def test_support_bound():
@@ -95,13 +98,13 @@ def filled(ticks=25, cap=10, n=2, boots=()):
     rp = Replay(n, cap, (5, 2), grid=(1, 1), k=2, d=4, hid=3)
     for t in range(ticks):
         rp.add(t, torch.zeros(n, 1, 1, 2, dtype=torch.int8), torch.full((n, 4), float(t)), torch.full((n, 2), t % 5), torch.zeros(n, 8), torch.full((n,), t in boots),
-               torch.zeros(n, dtype=torch.bool), torch.zeros(n), torch.full((n,), float(t)), torch.zeros(n, 3), torch.zeros(n, 4), torch.zeros(n))
+               torch.zeros(n, dtype=torch.bool), torch.zeros(n), torch.full((n,), float(t)), torch.zeros(n, 3))
     return rp
 
 
 def test_replay_wraps_credits_only_inside_and_windows_stay_written():
     rp = filled()
-    assert rp.bytes == 2 + 8 + 2 + 16 + 1 + 1 + 4 + 4 + 6 + 8 + 1 and rp.added() == 50
+    assert rp.bytes == 2 + 8 + 2 + 16 + 1 + 1 + 4 + 4 + 6 and rp.added() == 50
     assert sorted(rp.r_nov[:, 0].tolist()) == list(range(15, 25))
     assert not rp.credit(1, 14, 1.0) and not rp.credit(0, 25, 1.0) and rp.credit(1, 20, 2.0) and float(rp.r_task[0, 1]) == 2.0
     torch.manual_seed(0)
@@ -122,6 +125,7 @@ def test_hindsight_goal_stays_in_life_and_ahead_masked_at_boots():
     b = rp.sample(500, 6, 4, skip=2, later=(1, 30), hot=0.0)
     s0, goal = b["r_nov"][0], b["goal"][:, 0]
     assert bool(((goal > s0 + 2) | (goal == s0 + 2)).all()) and bool(((s0 + 2 >= 20) | (goal < 20)).all()) and bool((goal <= 39).all())
+    assert torch.equal(b["hind"], goal > s0 + 2) and not bool(b["hind"][s0 + 2 == 19].any()) and bool((s0 + 2 == 19).any())
     first, ok = b["first"], b["ok"]
     m = reach(first, ok, 0, torch.arange(1, 10)[:, None].expand(9, 500), torch.arange(500))
     tick = s0 + torch.arange(1, 10)[:, None]
@@ -246,7 +250,7 @@ def test_temporal_embedding_learns_neighbours():
     assert float((z * z2).sum(1).mean()) > float((z @ z2.T).fill_diagonal_(0).sum() / (40 * 39)) + 0.3
 
 
-def star(net, ticks, tasks, replay=None, shuffle=False, n=8, arms=4, depth=2, limit=(20, 20), seed=0):
+def star(net, ticks, tasks, replay=None, shuffle=False, learner=None, n=8, arms=4, depth=2, limit=(20, 20), seed=0):
     g, size = torch.Generator().manual_seed(1), 1 + arms * depth
     views, cls = torch.randn(size, 6, 16, generator=g), torch.linalg.qr(torch.randn(16, 16, generator=g))[0][:size].contiguous()
     gen, task, still = torch.Generator().manual_seed(seed), torch.arange(n) < tasks, torch.tensor([2, 0])
@@ -267,13 +271,15 @@ def star(net, ticks, tasks, replay=None, shuffle=False, n=8, arms=4, depth=2, li
         h2 = net.step(net.tokens.decode(tok), prev, torch.zeros(n, 8), h)
         act = net.act(h2[0], net.ctx(cls[shown] * ~task[:, None], mode), mode, prev, gen)
         if replay is not None:
-            replay.add(t, tok, cls[pos], act, torch.zeros(n, 8), boot, boot, r, torch.zeros(n), h[0], cls[goal] * ~task[:, None], mode)
+            replay.add(t, tok, cls[pos], act, torch.zeros(n, 8), boot, boot, r, torch.zeros(n), h[0])
         h, prev, k = h2, act, act[:, 0]
         arm, a, d = k - (k > 2).long(), (pos - 1).clamp(min=0) // depth, (pos - 1).clamp(min=0) % depth + 1
         d = torch.where(pos == 0, (k != 2).long(), torch.where(k == 2, d, torch.where(arm == a, (d + 1).clamp(max=depth), d - 1)))
         pos = torch.where(d == 0, 0, 1 + torch.where(pos == 0, arm, a) * depth + d - 1)
         left -= 1
         boot = (left == 0) | (r > 0) | hit
+        if learner is not None and replay.added() >= learner.warm:
+            learner.update()
     return wins / max(float(starts[0]), 1), arrivals / max(float(starts[1]), 1)
 
 
@@ -295,6 +301,12 @@ def trained(tasks, ticks, updates, seed=0):
     for _ in range(updates):
         learner.update()
     return net, fresh
+
+
+def online(seed, ticks=1100):
+    net, rp, learner = toy(seed)
+    star(net, ticks, 0, rp, learner=learner, seed=seed)
+    return star(net, 600, 0, seed=2)[1], star(net, 600, 0, shuffle=True, seed=2)[1]
 
 
 def test_toy_learner_climbs_the_task_stream():

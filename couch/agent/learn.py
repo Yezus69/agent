@@ -57,6 +57,7 @@ class Learner:
         phi, B = self.phi[1], self.B
         u = torch.rand(B, device=self.dev, generator=self.gen)
         kind, gcls = torch.where(u >= 0.8, 2, ((u >= 0.6) & bool(len(protos))).long()), b["goal"].float()
+        kind = torch.where((kind == 0) & ~b["hind"], 2, kind)
         if len(protos):
             gcls = torch.where((kind == 1)[:, None], protos[torch.randint(len(protos), (B,))].to(self.dev).float(), gcls)
         with torch.no_grad():
@@ -117,7 +118,7 @@ class Learner:
         Yd = Y[:tr].detach()
         lg, hd = net.policy(Yd, c)
         with torch.no_grad():
-            cand = torch.cat([net.sample(lg.expand(K, *lg.shape), hd.expand(K, *hd.shape), pv[:tr].expand(K, *pv[:tr].shape), self.gen), at[None]])
+            cand = torch.cat([net.candidates(lg, hd, pv[:tr], K, self.gen), at[None]])
             adv = net.advantage(Yd, cand, c)
             var = (adv ** 2 * mask).sum((0, 1, 2)) / ((K + 1) * tr * mask.sum(0)).clamp(min=1)
             self.var = torch.where(mask.sum(0) > 0, 0.99 * self.var + 0.01 * var, self.var)

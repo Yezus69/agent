@@ -42,8 +42,8 @@ class Replay:
         z = lambda dt, *s: torch.zeros(cap, n, *s, dtype=dt)
         self.tok, self.cls, self.pad, self.counts = z(torch.int8, *grid, k), z(torch.half, d), z(torch.int8, len(factors)), z(torch.half, 8)
         self.first, self.wiped, self.r_task, self.r_nov = z(torch.bool), z(torch.bool), z(torch.float32), z(torch.float32)
-        self.h, self.goal, self.mode = z(torch.half, hid), z(torch.half, d), z(torch.int8)
-        self.fields = ("tok", "cls", "pad", "counts", "first", "wiped", "r_task", "r_nov", "h", "goal", "mode")
+        self.h = z(torch.half, hid)
+        self.fields = ("tok", "cls", "pad", "counts", "first", "wiped", "r_task", "r_nov", "h")
         self.bytes = sum(getattr(self, f)[0, 0].numel() * getattr(self, f).element_size() for f in self.fields)
         self.n, self.cap, self.lo, self.head, self.lock = n, cap, 0, 0, threading.Lock()
 
@@ -91,5 +91,5 @@ class Replay:
             stop = row("first", (tt % cap) * n + e[:, None]) | (tt >= head)
             kmax = torch.where(stop.any(1), stop.int().argmax(1), later[1])
             k = torch.minimum((later[0] * (later[1] / later[0]) ** torch.rand(B)).long(), kmax)
-            out["goal"] = row("cls", ((t0 + k) % cap) * n + e)
+            out["goal"], out["hind"] = row("cls", ((t0 + k) % cap) * n + e), kmax > 0
         return out

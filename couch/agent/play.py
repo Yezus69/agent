@@ -80,8 +80,7 @@ class Goals:
             self.mode[rows], self.left[rows] = 1, self.reach
             self.counts["picks"] += len(rows)
         goal = self.mode == 1
-        g = nv.embed(self.shown) * goal[:, None] if on else torch.zeros(len(goal), self.z, device=goal.device)
-        return g, self.mode, self.target * goal[:, None]
+        return nv.embed(self.shown) * goal[:, None] if on else torch.zeros(len(goal), self.z, device=goal.device), self.mode
 
     def stats(self):
         out, self.counts = self.counts, {k: 0 for k in self.counts}
@@ -154,7 +153,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
                 if learner is not None:
                     learner.net.tokens.load_state_dict(net.tokens.state_dict())
             tok = net.tokens.encode(patches) if ready else None
-            g, mode, goal = ctl(dm)
+            g, mode = ctl(dm)
             cnt = counters(counts).to(dev)
             with lock:
                 h2 = net.step(net.tokens.decode(tok) if ready else torch.zeros(n, *net.grid, net.cfg["k"], device=dev), prev, cnt, h)
@@ -164,7 +163,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
             lv = torch.as_tensor(live, device=dev)
             act = torch.where(torch.as_tensor(due, device=dev)[:, None] & lv[:, None], act, prev)
             if ready and replay is not None:
-                replay.add(tick, tok, cls, act, cnt, dm | fresh, w, r, ri, h[0], goal, mode)
+                replay.add(tick, tok, cls, act, cnt, dm | fresh, w, r, ri, h[0])
             h, prev = torch.where(lv[None, :, None], h2, h), act
             pad = act.cpu().numpy()
             for i in np.flatnonzero(live):
