@@ -5,7 +5,7 @@ programs), older `pre-coins-2026-09-29`, `pre-trim-2026-09-28`, `pre-map-2026-09
 Branch `fusion` (9c0f573) holds the Director/Clerk harness the owner rejected; branch `review` is the system described here.
 Stars taken by the general architecture so far: 0. Course entries without telemetry in the loop: 0. Castle entries without a
 death on System 2's reward alone: 263 of 1,401 episodes (x3 real v2) against 5 of 1,164 with shuffled labels.
-Owner (2026-10-04): this code will not take all 120 stars at any compute. Agreed; the structural blockers are listed under Open.
+Owner (2026-10-04): this code will not take all 120 stars at any compute. Agreed; the ceilings and the core problems are in the next section.
 
 ## Next session (owner, 2026-10-04): make the code satisfy the bar
 Mandate, in his words: "research and complete the system where the same code takes all 120 stars given infinite compute ... the code
