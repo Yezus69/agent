@@ -97,14 +97,6 @@ class Sm64:
         out, self._acks = self._acks, []
         return out
 
-    def reset(self) -> None:
-        self.get_frame()
-        self.proc.close()
-        self.proc.seed += 1
-        self.pending = 0
-        self._acks = []
-        self._boot()
-
     def close(self) -> None:
         self.proc.close()
 

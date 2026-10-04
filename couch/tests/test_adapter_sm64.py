@@ -218,16 +218,6 @@ def test_telem_passthrough(adapter):
     assert struct.unpack("<IhhBBhfff", ad.telem)[1:3] == (16, 1) and len(ad.telem) == 24
 
 
-def test_reset_relaunches_with_next_seed(adapter):
-    ad, games = adapter
-    ad.set_pad(pad(A=1))
-    ad.reset()
-    assert games[0].lines[-1].startswith(b"QUIT") and len(games) == 2 and games[1].seed == 8
-    assert acts(games[1]) == acts(games[0])[: len(acts(games[1]))] and len(acts(games[1])) == len(acts(games[0])) - 2
-    assert ad.get_frame().frame_id == BOOT_FRAMES and ad.acks() == [] and ad.pending == 0
-    assert ad.set_pad(pad()) == 2 and ad.get_frame().frame_id == BOOT_FRAMES + 3
-
-
 def test_close_quits_and_releases_lease(adapter):
     ad, games = adapter
     ad.close()
@@ -260,39 +250,9 @@ def test_live_smoke(tmp_path):
         assert len(acks) == 30 and acks[0].release_ns == acks[0].apply_ns + 2 * 100_000_000 // 3
         assert [a.apply_ns for a in acks] == [frame_ns(i) for i in ids[:-1]]
         assert len(ad.telem) == 24
-        t = time.perf_counter()
-        ad.reset()
-        reset_s = time.perf_counter() - t
-        assert ad.get_frame().frame_id == ids[0] and ad.get_frame().rgb.shape == (240, 320, 3)
-        print(f"boot {boot_s:.2f}s tick {ms:.2f}ms reset {reset_s:.2f}s")
+        print(f"boot {boot_s:.2f}s tick {ms:.2f}ms")
     finally:
         ad.close()
-
-
-def test_carry_save_on_equal_stars(tmp_path):
-    from couch.adapter.fleet import carry_save, saved_stars
-
-    def save(path, stars, tag):
-        f = bytearray(0x38)
-        f[12:12 + stars], f[40] = b"\x01" * stars, tag
-        f[0x34:0x36] = b"AD"
-        f[0x36:0x38] = (sum(f[:0x36]) & 0xFFFF).to_bytes(2, "little")
-        path.write_bytes(bytes(f))
-        return path
-
-    src, dst, new = save(tmp_path / "a.bin", 2, 1), save(tmp_path / "b.bin", 2, 2), tmp_path / "new" / "c.bin"
-    carry_save(src, dst)
-    assert dst.read_bytes()[40] == 2 and saved_stars(dst) == 2
-    import os
-    os.utime(src, (os.path.getmtime(dst) + 5, os.path.getmtime(dst) + 5))
-    carry_save(src, dst)
-    assert dst.read_bytes() == src.read_bytes() and saved_stars(dst) == 2
-    carry_save(save(src, 1, 3), dst)
-    assert saved_stars(dst) == 2
-    carry_save(tmp_path / "missing.bin", new)
-    assert not new.exists()
-    carry_save(src, new)
-    assert saved_stars(new) == 1
 
 
 def valid_save(path, stars, tag=0):
@@ -305,244 +265,255 @@ def valid_save(path, stars, tag=0):
     return bytes(f)
 
 
-def test_fresher_and_sync_saves(tmp_path):
-    from couch.adapter.fleet import SAVE, fresher, sync_saves
-
-    class Fleet:
-        n = 2
-
-        def __init__(self):
-            self.resets = []
-
-        def _reset(self, j):
-            self.resets.append(j)
-
-    old, new = tmp_path / "old", tmp_path / "new"
-    a = valid_save(old / "sim0" / SAVE, 3, 1)
-    valid_save(new / "sim0" / SAVE, 2, 2)
-    valid_save(old / "sim1" / SAVE, 1, 3)
-    valid_save(new / "sim1" / SAVE, 1, 3)
-    assert fresher(old / "sim0" / SAVE, new / "sim0" / SAVE) and not fresher(old / "sim1" / SAVE, new / "sim1" / SAVE)
-    assert not fresher(new / "sim0" / SAVE, old / "sim0" / SAVE) and not fresher(tmp_path / "none", new / "sim0" / SAVE) and fresher(old / "sim0" / SAVE, tmp_path / "none")
-    fleet = Fleet()
-    assert sync_saves(old, new, fleet) == [0] and fleet.resets == [0] and (new / "sim0" / SAVE).read_bytes() == a
-    assert sync_saves(old, new, fleet) == [] and fleet.resets == [0]
-
-
-def test_worker_carries_a_save_written_after_the_spare_booted(tmp_path, monkeypatch):
-    import multiprocessing as mp
-    import threading
-    from concurrent.futures import ThreadPoolExecutor
+@pytest.fixture
+def lockstep(tmp_path, monkeypatch):
+    from types import SimpleNamespace
 
     from couch.adapter import fleet as fl
-    from couch.adapter.fleet import SAVE, TELEM
 
-    fleets = []
+    sims, fleets = [], []
 
     class Sim:
-        def __init__(self, d):
-            self.d, self.frame = d, type("F", (), {"rgb": np.zeros((4, 6, 3), np.uint8)})()
-            self.booted = (d / SAVE).read_bytes() if (d / SAVE).exists() else None
-            self.telem = b"\0" * TELEM.itemsize
+        def __init__(self, instance_dir, seed, exe, **kw):
+            self.d = Path(instance_dir)
+            assert all(s.closed for s in sims if s.d == self.d)
+            self.d.mkdir(parents=True, exist_ok=True)
+            self.booted = (self.d / fl.SAVE).read_bytes() if (self.d / fl.SAVE).exists() else None
+            self.frame = SimpleNamespace(rgb=np.zeros((4, 6, 3), np.uint8))
+            self.proc = SimpleNamespace(telem_bytes=fl.TELEM.itemsize)
+            self.telem = b"\0" * fl.TELEM.itemsize
+            self.pads, self.fail, self.closed = [], None, False
+            sims.append(self)
 
-        def set_pad(self, a):
-            pass
+        def set_pad(self, action):
+            if self.fail == "send":
+                raise m.Sm64BridgeError("simulated process failure")
+            self.pads.append(action.copy())
+
+        def get_frame(self):
+            if self.fail == "recv":
+                raise EOFError("simulated process failure")
+            return self.frame
 
         def acks(self):
             return []
 
-        def get_frame(self):
-            return self.frame
-
-    class Fleet:
-        def __init__(self, m, d, seed, framebuffer, adapters, exe):
-            time.sleep(0.05)
-            self.n, self.d, self.resets = m, Path(d), []
-            self.sims = [Sim(self.d / f"sim{j}") for j in range(m)]
-            self.pool = ThreadPoolExecutor(m)
-            fleets.append(self)
-
-        def telem(self):
-            return np.zeros(self.n, TELEM)
-
-        def send(self, full):
-            pass
-
-        def _reset(self, j):
-            self.resets.append(j)
-            self.sims[j] = Sim(self.d / f"sim{j}")
-
         def close(self):
-            pass
+            self.closed = True
 
-    monkeypatch.setattr(fl, "Fleet", Fleet)
+    monkeypatch.setattr(fl, "Sm64", Sim)
+    monkeypatch.setattr(fl.mp, "Process", threading.Thread)
+    monkeypatch.setattr(fl.sm64_process, "artifact", lambda exe: {"telem_bytes": fl.TELEM.itemsize})
     monkeypatch.setattr(fl.sm64_process, "kill_children_with_parent", lambda: None)
-    n, fb = 1, (6, 4)
-    bufs = (mp.RawArray("B", n * 6 * 4 * 3), mp.RawArray("B", n * TELEM.itemsize), mp.RawArray("i", n * 2), mp.RawArray("B", n), mp.RawArray("B", n), mp.RawArray("B", n))
-    a, b = mp.Pipe()
-    old = valid_save(tmp_path / "w0a" / "sim0" / SAVE, 1, 1)
-    t = threading.Thread(target=fl._work, args=(0, 0, 1, n, str(tmp_path), 0, fb, (0,), "exe", 3, 3, (0, 0), [0, 1], [25, 2], 0.0, bufs, b), daemon=True)
-    t.start()
-    assert a.recv() > 0 and len(fleets) == 1 and fleets[0].sims[0].booted == old
-    a.send(-1)
-    a.recv()
-    time.sleep(0.3)
-    assert len(fleets) == 2 and fleets[1].sims[0].booted == old
-    new = valid_save(tmp_path / "w0a" / "sim0" / SAVE, 2, 7)
-    for _ in range(2):
-        a.send(-1)
-        a.recv()
-    assert np.frombuffer(bufs[3], np.bool_)[0]
-    assert fleets[1].resets == [0] and fleets[1].sims[0].booted == new and (tmp_path / "w0b" / "sim0" / SAVE).read_bytes() == new
-    a.send(None)
-    t.join(5)
+    monkeypatch.setattr(fl.sm64_process, "PORTS", None)
+
+    def make(shards=1):
+        fleet = fl.make(2, tmp_path, 7, shards=shards, framebuffer=(6, 4), adapters=(0,), prefix=(1, 1))
+        fleets.append(fleet)
+        return fleet
+
+    yield make, sims
+    for fleet in fleets:
+        if any(p.is_alive() for p in fleet.procs):
+            fleet.close()
 
 
-def test_worker_wipe_starts_a_new_game_and_flags_it(tmp_path, monkeypatch):
-    import multiprocessing as mp
-    import threading
-    from concurrent.futures import ThreadPoolExecutor
+@pytest.mark.parametrize("failure", ["send", "recv"])
+def test_worker_keeps_saves_and_flags_process_starts_once(lockstep, tmp_path, monkeypatch, failure):
+    from couch.adapter.fleet import SAVE
 
-    from couch.adapter import fleet as fl
-    from couch.adapter.fleet import SAVE, TELEM
-
-    fleets = []
-
-    class Sim:
-        def __init__(self, d):
-            self.frame = type("F", (), {"rgb": np.zeros((4, 6, 3), np.uint8)})()
-            self.booted = (d / SAVE).read_bytes() if (d / SAVE).exists() else None
-            self.telem = b"\0" * TELEM.itemsize
-
-        def set_pad(self, a):
-            pass
-
-        def acks(self):
-            return []
-
-        def get_frame(self):
-            return self.frame
-
-    class Fleet:
-        def __init__(self, m, d, seed, framebuffer, adapters, exe):
-            self.n, self.d = m, Path(d)
-            self.sims = [Sim(self.d / f"sim{j}") for j in range(m)]
-            self.pool = ThreadPoolExecutor(m)
-            fleets.append(self)
-
-        def telem(self):
-            return np.zeros(self.n, TELEM)
-
-        def send(self, full):
-            pass
-
-        def _reset(self, j):
-            raise AssertionError(j)
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(fl, "Fleet", Fleet)
-    monkeypatch.setattr(fl.sm64_process, "kill_children_with_parent", lambda: None)
-    n = 1
-    bufs = tuple(mp.RawArray(t, k) for t, k in (("B", n * 6 * 4 * 3), ("B", n * TELEM.itemsize), ("i", n * 2), ("B", n), ("B", n), ("B", n)))
-    a, b = mp.Pipe()
-    valid_save(tmp_path / "w0a" / "sim0" / SAVE, 3)
-    valid_save(tmp_path / "w0b" / "sim0" / SAVE, 3)
-    t = threading.Thread(target=fl._work, args=(0, 0, 1, n, str(tmp_path), 0, (6, 4), (0,), "exe", 3, 3, (0, 0), [0, 1], [25, 2], 1.0, bufs, b), daemon=True)
-    t.start()
-    a.recv()
-    assert fleets[0].sims[0].booted is None
-    wiped = []
+    paths = [tmp_path / f"sim{j}" / SAVE for j in range(2)]
+    data = [valid_save(p, j + 1, j) for j, p in enumerate(paths)]
+    stamps = [p.stat().st_mtime_ns for p in paths]
+    monkeypatch.setattr(Path, "unlink", lambda *a, **kw: pytest.fail("adapter deleted a file"))
+    monkeypatch.setattr(Path, "write_bytes", lambda *a, **kw: pytest.fail("adapter rewrote a file"))
+    make, sims = lockstep
+    fleet = make()
+    action = np.zeros((2, len(fleet.factors)), np.int32)
+    action[:, 0] = 12
+    fleet.step(action)
+    assert fleet.dones().tolist() == [True, True] and len(sims) == 2
+    fleet.step(action)
+    assert not fleet.dones().any() and len(sims) == 2
+    sims[0].fail = failure
+    fleet.step(action)
+    assert fleet.dones().tolist() == [True, True] and len(sims) == 4
+    assert all(s.closed for s in sims[:2])
+    assert sorted(s.d for s in sims[:2]) == sorted(s.d for s in sims[2:])
+    assert [s.booted for s in sorted(sims[2:], key=lambda s: s.d)] == data
+    assert all(len(s.pads) >= 1 for s in sims[2:])
     for _ in range(4):
-        a.send(-1)
-        a.recv()
-        wiped.append(bool(np.frombuffer(bufs[5], np.bool_)[0]))
-    a.send(None)
-    t.join(5)
-    assert len(fleets) >= 2 and all(f.sims[0].booted is None for f in fleets) and True in wiped
-    assert not (tmp_path / "w0a" / "sim0" / SAVE).exists() and not (tmp_path / "w0b" / "sim0" / SAVE).exists()
+        fleet.step(action)
+        assert not fleet.dones().any()
+    assert [p.read_bytes() for p in paths] == data
+    assert [p.stat().st_mtime_ns for p in paths] == stamps
 
 
-def test_relaunch_boots_a_new_game_beside_the_old_one_and_only_a_wipe_deletes_the_save(games, tmp_path):
-    from couch.adapter.fleet import SAVE, Fleet
+def test_second_fleet_reuses_directories_across_shards_and_start_factor(lockstep, tmp_path):
+    from couch.adapter.fleet import SAVE
 
-    fleet = Fleet(2, tmp_path, 0, exe=tmp_path / "sm64.us.strict.exe")
-    for j in range(2):
-        (tmp_path / f"sim{j}" / SAVE).write_bytes(b"x")
-    old = fleet.sims[0]
-    new = fleet.relaunch(0, True)
-    assert old.proc.alive and new.proc.alive and new.proc.instance_dir == old.proc.instance_dir and new.proc.seed == old.proc.seed + 1
-    assert not (tmp_path / "sim0" / SAVE).exists()
-    fleet.swap(0, new)
-    kept = fleet.relaunch(1, False)
-    assert (tmp_path / "sim1" / SAVE).exists()
-    fleet.swap(1, kept)
-    fleet.pool.shutdown()
-    assert fleet.sims == [new, kept] and not old.proc.alive and new.proc.alive
-    fleet.close()
+    make, sims = lockstep
+    first = make()
+    dirs = sorted(s.d for s in sims)
+    data = [valid_save(d / SAVE, j + 1) for j, d in enumerate(dirs)]
+    first.close()
+    second = make(shards=2)
+    resumed = sorted(sims[2:], key=lambda s: s.d)
+    assert [s.d for s in resumed] == dirs and [s.booted for s in resumed] == data
+    assert second.buttons == ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
+    assert second.factors == [25] + [2] * len(second.buttons)
+    action = np.zeros((2, len(second.factors)), np.int32)
+    action[:, 0], action[:, -1] = 12, 1
+    second.send(action)
+    assert second.recv().shape == (2, 4, 6, 3)
+    assert [s.pads[-1][4] for s in sims[2:]] == [2, 2]
+    assert sorted(tmp_path.iterdir()) == [tmp_path / "sim0", tmp_path / "sim1"]
 
 
-def test_worker_relaunches_a_requested_env_in_the_background_and_flags_only_a_wipe(tmp_path, monkeypatch):
-    import multiprocessing as mp
-    from concurrent.futures import ThreadPoolExecutor
+def test_fleet_start_reaches_game(games, tmp_path):
+    from couch.adapter.fleet import Fleet
 
-    from couch.adapter import fleet as fl
-    from couch.adapter.fleet import TELEM
+    fleet = Fleet(1, tmp_path, 0, exe=tmp_path / "sm64.us.strict.exe")
+    try:
+        action = pad(START=2)[None]
+        fleet.step(action)
+        assert acts(games[0])[-1] == (0, 0, 0x1000, 3) and action[0, 4] == 2
+    finally:
+        fleet.close()
 
-    class Sim:
-        frame, telem = type("F", (), {"rgb": np.zeros((4, 6, 3), np.uint8)})(), b"\0" * TELEM.itemsize
 
-        def set_pad(self, a):
-            pass
+@pytest.fixture
+def realtime(tmp_path, monkeypatch):
+    from types import SimpleNamespace
 
-        def acks(self):
-            return []
+    from couch.adapter import sm64_rt as rt
+    from couch.adapter.fleet import SAVE
 
-        def get_frame(self):
-            return self.frame
+    sims, fleets, now = [], [], [0]
 
-    class Fleet:
-        def __init__(self, m, d, seed, framebuffer, adapters, exe):
-            self.n, self.sims, self.pool, self.made = m, [Sim() for _ in range(m)], ThreadPoolExecutor(m), []
-            fleets.append(self)
+    def sleep(seconds):
+        now[0] += round(seconds * 1e9)
 
-        def telem(self):
-            return np.zeros(self.n, TELEM)
+    class Game:
+        def __init__(self, instance_dir, seed, start=True, **kw):
+            self.d = Path(instance_dir)
+            assert all(s.closed for s in sims if s.d == self.d)
+            self.d.mkdir(parents=True, exist_ok=True)
+            self.booted = (self.d / SAVE).read_bytes() if (self.d / SAVE).exists() else None
+            self._seq, self.closed, self.fail = 1, False, None
+            self._ready = threading.Event()
+            self.pads = []
+            sims.append(self)
+            if start:
+                self.start()
 
-        def send(self, full):
-            pass
+        def start(self, wait=True):
+            self._ready.set()
 
-        def relaunch(self, j, wipe):
-            time.sleep(0.2)
-            self.made.append((j, wipe))
-            return Sim()
+        def act(self, sx, sy, buttons):
+            if self.fail == "send":
+                raise m.Sm64BridgeError("simulated process failure")
+            self.pads.append((sx, sy, buttons))
+            self._seq += 1
+            return now[0]
 
-        def swap(self, j, sim):
-            self.sims[j] = sim
+        def newest(self):
+            if self.fail == "recv":
+                raise m.Sm64BridgeError("simulated reader failure")
+            meta = dict.fromkeys(rt.META, 0)
+            meta.update(frame_seq=self._seq, applied_action_seq=self._seq, capture_ns=now[0], dropped_frames=0)
+            return np.zeros((4, 6, 3), np.uint8), meta
 
         def close(self):
-            pass
+            self.closed = True
 
-    fleets = []
-    monkeypatch.setattr(fl, "Fleet", Fleet)
-    monkeypatch.setattr(fl.sm64_process, "kill_children_with_parent", lambda: None)
-    n = 2
-    bufs = tuple(mp.RawArray(t, k) for t, k in (("B", n * 6 * 4 * 3), ("B", n * TELEM.itemsize), ("i", n * 2), ("B", n), ("B", n), ("B", n)))
-    _, _, _, dones, wants, wiped = fl._views(*bufs, n, (4, 6))
-    a, b = mp.Pipe()
-    t = threading.Thread(target=fl._work, args=(0, 0, 2, n, str(tmp_path), 0, (6, 4), (0,), "exe", 1000, 1000, (0, 0), [0, 1], [25, 2], 1.0, bufs, b), daemon=True)
-    t.start()
-    a.recv()
-    first = list(fleets[0].sims)
-    wants[0], wants[1], seen = 2, 1, []
-    for _ in range(25):
-        a.send(-1)
-        a.recv()
-        seen.append((dones.copy(), wiped.copy()))
-        time.sleep(0.03)
-    a.send(None)
-    t.join(5)
-    d, w = np.array([x[0] for x in seen]), np.array([x[1] for x in seen])
-    assert d.sum(0).tolist() == [1, 1] and w.sum(0).tolist() == [1, 0] and (d[:, 0] == w[:, 0]).all() and not d[:2].any() and not wants.any()
-    assert len(fleets) == 1 and sorted(fleets[0].made) == [(0, True), (1, False)] and all(x is not y for x, y in zip(first, fleets[0].sims))
+    monkeypatch.setattr(rt, "RtGame", Game)
+    monkeypatch.setattr(rt, "time", SimpleNamespace(perf_counter_ns=lambda: now[0], sleep=sleep))
+
+    def make():
+        fleet = rt.RtFleet(2, tmp_path, 7, framebuffer=(6, 4), prefix=(0, 0))
+        fleets.append(fleet)
+        return fleet
+
+    yield make, sims
+    for fleet in fleets:
+        fleet.close()
+
+
+@pytest.mark.parametrize("failure", ["send", "recv"])
+def test_rt_keeps_saves_and_flags_process_starts_once(realtime, tmp_path, monkeypatch, failure):
+    from couch.adapter.fleet import SAVE
+
+    paths = [tmp_path / f"sim{j}" / SAVE for j in range(2)]
+    data = [valid_save(p, j + 1) for j, p in enumerate(paths)]
+    stamps = [p.stat().st_mtime_ns for p in paths]
+    monkeypatch.setattr(Path, "unlink", lambda *a, **kw: pytest.fail("adapter deleted a file"))
+    monkeypatch.setattr(Path, "write_bytes", lambda *a, **kw: pytest.fail("adapter rewrote a file"))
+    make, sims = realtime
+    fleet = make()
+    action = np.zeros((2, len(fleet.factors)), np.int32)
+    action[:, 0], action[:, -1] = 12, 1
+    assert fleet.step(action).shape == (2, 4, 6, 3) and fleet.dones().tolist() == [True, True]
+    assert fleet.buttons[-1] == "START" and fleet.factors == [25] + [2] * len(fleet.buttons)
+    first = fleet.sims.copy()
+    assert [s.pads[-1][2] for s in first] == [0x1000, 0x1000]
+    np.testing.assert_array_equal(fleet.executed_actions(), action)
+    fleet.step(action)
+    assert not fleet.dones().any()
+    first[0].fail = failure
+    fleet.submit(action)
+    if failure == "send":
+        fleet._boots[0].result(timeout=2)
+    fleet.step(action)
+    if not fleet.live()[0]:
+        fleet._boots[0].result(timeout=2)
+        fleet.step(action)
+    assert fleet.dones().tolist() == [True, False] and len(sims) == 3
+    assert first[0].closed and fleet.sims[0].d == first[0].d and fleet.sims[0].booted == data[0]
+    for _ in range(4):
+        fleet.step(action)
+        assert not fleet.dones().any() and fleet.live().all()
+    assert len(sims) == 3 and [p.read_bytes() for p in paths] == data
+    assert [p.stat().st_mtime_ns for p in paths] == stamps
+    assert fleet.late_actions().tolist() == [False, False]
+    assert fleet.deadline_stats()["late_decisions"] == 0
+
+
+def test_second_rt_fleet_reuses_directories(realtime):
+    from couch.adapter.fleet import SAVE
+
+    make, sims = realtime
+    first = make()
+    action = np.zeros((2, len(first.factors)), np.int32)
+    action[:, 0] = 12
+    first.step(action)
+    dirs = [s.d for s in first.sims]
+    data = [valid_save(d / SAVE, j + 1) for j, d in enumerate(dirs)]
+    first.close()
+    second = make()
+    second.step(action)
+    assert [s.d for s in second.sims] == dirs and [s.booted for s in second.sims] == data
+    assert second.dones().tolist() == [True, True]
+
+
+@pytest.mark.parametrize("rt_first", [False, True])
+def test_fleets_share_save_lineages(lockstep, realtime, tmp_path, rt_first):
+    from couch.adapter.fleet import SAVE
+
+    lock_make, lock_sims = lockstep
+    rt_make, _ = realtime
+    action = np.zeros((2, 9), np.int32)
+    action[:, 0] = 12
+    first = rt_make() if rt_first else lock_make(shards=2)
+    first.step(action)
+    paths = [tmp_path / f"sim{j}" / SAVE for j in range(2)]
+    data = [valid_save(path, j + 1) for j, path in enumerate(paths)]
+    first.close()
+    second = lock_make(shards=1) if rt_first else rt_make()
+    second.step(action)
+    if rt_first:
+        assert [s.booted for s in sorted(lock_sims[-2:], key=lambda s: s.d)] == data
+    else:
+        assert [s.booted for s in second.sims] == data
+    assert [path.read_bytes() for path in paths] == data
+    assert sorted(tmp_path.iterdir()) == [path.parent for path in paths]

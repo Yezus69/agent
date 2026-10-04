@@ -1,7 +1,6 @@
 import select
 import socket
 import struct
-import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -9,13 +8,12 @@ from pathlib import Path
 
 import numpy as np
 
-from couch.adapter.fleet import SAVE, carry_save
 from couch.adapter.sm64 import BUTTONS, MASKS, Sm64, stick_xy
 from couch.adapter.sm64_process import STRICT_EXE, Sm64BridgeError
 
 
 EXE = STRICT_EXE
-PAD_BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN")
+PAD_BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
 RECORD = struct.Struct("!4sHHIQbbHQ")
 VERSION = 5
 HEADER = struct.Struct("!4sHHIIHHHH7QIIQHHfffIHHHHf")
@@ -36,8 +34,8 @@ class RtGame:
         if len(prefix) != 2 or not 0 <= prefix[0] <= prefix[1]:
             raise ValueError("prefix must be a nonnegative inclusive range")
         masks = np.array([MASKS[BUTTONS.index(b)] for b in buttons], np.int64)
-        if "START" in buttons or len(set(buttons)) != len(buttons):
-            raise ValueError("buttons must be distinct and exclude START")
+        if len(set(buttons)) != len(buttons):
+            raise ValueError("buttons must be distinct")
         self._closed = False
         self._rt = False
         self._error = None
@@ -185,26 +183,25 @@ class RtGame:
 class RtFleet:
     def __init__(
         self, n, run_dir, seed, tick_hz=10, framebuffer=(320, 240), adapters=(0,),
-        episode_ticks=2400, prefix=(30, 100), buttons=PAD_BUTTONS, exe=EXE,
+        prefix=(30, 100), buttons=PAD_BUTTONS, exe=EXE,
     ):
-        if n < 1 or int(n) != n or not adapters or not 10 <= tick_hz <= 30 or episode_ticks < 1:
-            raise ValueError("need n >= 1, adapters, 10 <= tick_hz <= 30, episode_ticks >= 1")
+        if n < 1 or int(n) != n or not adapters or not 10 <= tick_hz <= 30:
+            raise ValueError("need n >= 1, adapters, 10 <= tick_hz <= 30")
         self.n, self.buttons = int(n), tuple(buttons)
         self.factors, self.frame_hw = [25] + [2] * len(buttons), tuple(framebuffer[::-1])
         self._masks = np.array([MASKS[BUTTONS.index(b)] for b in buttons], np.int64)
-        if "START" in buttons or len(set(buttons)) != len(buttons):
-            raise ValueError("buttons must be distinct and exclude START")
+        if len(set(buttons)) != len(buttons):
+            raise ValueError("buttons must be distinct")
         self._sticks = np.array([stick_xy(i) for i in range(25)], np.int64)
-        self._seed, self._hz, self._limit = seed, tick_hz, episode_ticks
+        self._seed, self._hz = seed, tick_hz
         self._framebuffer, self._adapters = framebuffer, adapters
         self._prefix, self._exe = prefix, exe
         Path(run_dir).mkdir(parents=True, exist_ok=True)
-        self._dir = Path(tempfile.mkdtemp(prefix="rt-", dir=run_dir))
+        self._dir = Path(run_dir)
         self._closed = False
         self.sims = [None] * n
         self._boots = [None] * n
-        self._episodes = np.zeros(n, np.int64)
-        self._ticks = np.zeros(n, np.int64)
+        self._restarts = np.zeros(n, np.int64)
         self._dones = np.zeros(n, bool)
         self._latency = np.full(n, np.nan)
         self._ages = np.zeros(n)
@@ -238,6 +235,7 @@ class RtFleet:
                 if not game._ready.wait(10):
                     raise Sm64BridgeError("no real-time frame within 10 seconds of ARM")
                 self._capture(i)
+            self._dones[:] = True
             self._epoch = time.perf_counter_ns()
             self._boundary = 0
             self._age(self._epoch)
@@ -250,14 +248,16 @@ class RtFleet:
             previous.close()
         if self._closed:
             return None
-        ep = int(self._episodes[i])
-        if ep:
-            carry_save(self._dir / f"sim{i}" / f"ep{ep - 1}" / SAVE, self._dir / f"sim{i}" / f"ep{ep}" / SAVE)
         return RtGame(
-            self._dir / f"sim{i}" / f"ep{ep}", (self._seed + (i << 16) + ep) & 0xFFFFFFFF,
+            self._dir / f"sim{i}", (self._seed + (i << 16) + int(self._restarts[i])) & 0xFFFFFFFF,
             framebuffer=self._framebuffer, prefix=self._prefix, buttons=self.buttons,
             dxgi_adapter=self._adapters[i % len(self._adapters)], exe=self._exe, start=start,
         )
+
+    def _restart(self, i, game):
+        self.sims[i] = None
+        self._restarts[i] += 1
+        self._boots[i] = self._pool.submit(self._boot, i, game)
 
     def _capture(self, i):
         game = self.sims[i]
@@ -283,6 +283,7 @@ class RtFleet:
             or np.any(actions < 0) or np.any(actions >= self.factors)
         ):
             raise ValueError("actions must be integer [n, 1+nb] within the action factors")
+        self._dones[:] = False
         if self._epoch is None:
             self._start()
         now = time.perf_counter_ns()
@@ -293,7 +294,6 @@ class RtFleet:
         elapsed = self._boundary - previous_boundary
         self._deadline = self._epoch + round(self._boundary * 1_000_000_000 / self._hz)
         self._latency.fill(np.nan)
-        self._dones[:] = False
         self._late[:] = False
         for i, game in enumerate(self.sims):
             if game is not None:
@@ -302,10 +302,13 @@ class RtFleet:
                     self._submitted[i] = actions[i]
                 sx, sy = self._sticks[self._submitted[i, 0]]
                 pad = self._submitted[i, 1:] @ self._masks
-                sent = game.act(int(sx), int(sy), int(pad))
+                try:
+                    sent = game.act(int(sx), int(sy), int(pad))
+                except (OSError, EOFError, Sm64BridgeError):
+                    self._restart(i, game)
+                    continue
                 self._actions[i][game._seq] = self._submitted[i].copy()
                 self._latency[i] = (sent - self._meta[i]["capture_ns"]) / 1e6
-                self._ticks[i] += elapsed
                 self._decisions[i] += 1
                 self._late_total[i] += int(self._late[i])
                 self._intervals[i] += elapsed
@@ -319,22 +322,20 @@ class RtFleet:
         while (left := self._deadline - time.perf_counter_ns()) > 0:
             time.sleep(left / 1e9)
         for i, game in enumerate(self.sims):
-            if game is not None:
-                self._capture(i)
-                if self._ticks[i] >= self._limit:
-                    self.sims[i] = None
-                    self._episodes[i] += 1
-                    self._boots[i] = self._pool.submit(self._boot, i, game)
-            elif self._boots[i].done():
-                self.sims[i] = self._boots[i].result()
-                self._boots[i] = None
-                self._ticks[i] = 0
-                self._dones[i] = True
-                self._executed[i] = 0
-                self._executed[i, 0] = 12
-                self._submitted[i] = self._executed[i]
-                self._actions[i] = {1: self._executed[i].copy()}
-                self._capture(i)
+            try:
+                if game is None and self._boots[i].done():
+                    game = self.sims[i] = self._boots[i].result()
+                    self._boots[i] = None
+                    self._executed[i] = 0
+                    self._executed[i, 0] = 12
+                    self._submitted[i] = self._executed[i]
+                    self._actions[i] = {1: self._executed[i].copy()}
+                    self._dones[i] = True
+                if game is not None:
+                    self._capture(i)
+            except (OSError, EOFError, Sm64BridgeError):
+                self._restart(i, game)
+                self._dones[i] = False
         self._age(time.perf_counter_ns())
         self._deadline = None
         return self.frames
