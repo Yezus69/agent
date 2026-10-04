@@ -94,6 +94,12 @@ class Replay:
                 self.stamp[tick % self.cap] = tick
             self.head = tick + 1
 
+    def pay(self, e, t, v):
+        with self.lock:
+            t = t if max(self.lo, self.head - self.cap) <= t < self.head else self.head - 1
+            self.r_task[t % self.cap, e] += float(v)
+        return t
+
     def frame(self, t, e):
         return cv2.imdecode(self.jpg[t % self.cap, e, :int(self.size[t % self.cap, e])], cv2.IMREAD_COLOR)[..., ::-1]
 
@@ -138,7 +144,7 @@ class Replay:
                                        self.first[t].any(-1).nonzero().flatten().tolist())
                 self.tok[j], self.cls[j], self.h[j] = tok.to(self.dev), cls.view(len(t), n, -1).to(self.dev), (torch.cat([h, y[:-1]]) * ~first[..., None]).half().to(self.dev)
                 h, prev = last, pad[-1]
-        return (self.head - a) / (time.time() - t0)
+        return (self.head - a) / max(time.time() - t0, 1e-6)
 
     def sample(self, B, L, ahead, skip=0, later=(10, 1200), hot=0.25, margin=32):
         with self.lock:

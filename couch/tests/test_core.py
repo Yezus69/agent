@@ -13,9 +13,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from couch.agent.hud import Relabel, decode
 from couch.agent.learn import Learner, nstep, ranking, reach, twohot
 from couch.agent.novelty import Novelty, jpeg
-from couch.agent.play import Recorder
+from couch.agent.play import PIECE, Recorder
 from couch.agent.policy import COUNTERS, Policy, counters
 from couch.agent.replay import HOST, Replay, Tokens
 from couch.agent.review import BODY, SCHEMA, Review, keyed
@@ -533,6 +534,93 @@ def test_death_is_a_lives_drop_of_one_outside_boots():
     assert go(1, 10, boot=True) == 0 and go(3, 10) == 0 and go(1, 10) == 0
 
 
+class Teacher:
+    def __init__(self, *reads, hold=()):
+        self.reads, self.hold, self.asked, self.held = list(reads), hold, [], []
+
+    def ask(self, text, frames, key=None):
+        f, reads = Future(), self.reads.pop(0)
+        answer = None if reads is None else [{"frame": j + 1, "stars": s} for j, s in enumerate(reads)]
+        self.asked.append((text, frames[0]))
+        if len(self.asked) - 1 in self.hold:
+            self.held.append((f, answer))
+        else:
+            f.set_result(answer)
+        return f
+
+    def release(self):
+        for f, a in self.held:
+            f.set_result(a)
+
+
+def taught(tmp_path, teacher, stars, ticks, ledger=None, **kw):
+    fake, rl = Fake(1), Relabel(teacher, "{n}", [], tmp_path / "hud", **{"rate": 0.0, "calls": 0} | kw)
+    rw, paid = Reward(1, fake, {"stars": "objective"}, ledger, rl, sure=3, agree=1), []
+    for t in range(ticks):
+        fake.v["stars"][:] = stars(t)
+        assert rw(np.full((1, 16, 16, 3), 3 * t, np.uint8), np.array([t == 0]), t)[0][0] == 0
+        paid += [(t, *x) for x in rw.late]
+    return rw, rl, paid
+
+
+def test_with_a_teacher_its_first_verdict_is_the_baseline_and_pays_nothing_and_a_later_change_pays_against_it(tmp_path):
+    teacher = Teacher([3, 3], [4, 4])
+    rw, rl, paid = taught(tmp_path, teacher, lambda t: 6 if t < 20 else 4, 40)
+    assert paid == [(24, 0, 22, 1.0)] and rw.L.tolist() == [4] and rw.moved.tolist() == [22] and len(teacher.asked) == 2
+    assert {k: v["stars"] for k, v in rl.rows.items()} == {"live0:0": 3, "live2:0": 3, "live12:0": 4, "live22:0": 4} and (rw.claims, rw.false, rw.gained, rw.refunded) == (2, 0, 1, 0)
+
+
+def test_a_false_star_claim_pays_nothing_and_is_not_resent_while_the_student_keeps_reading_it(tmp_path):
+    teacher = Teacher([0, 0], [0, 0])
+    rw, rl, paid = taught(tmp_path, teacher, lambda t: 6 * (t >= 10), 60)
+    assert paid == [] and rw.L.tolist() == [0] and [a[0] for a in teacher.asked] == ["2", "2"] and not rw.open[0]
+    assert {k: v["stars"] for k, v in rl.rows.items()} == {"live0:0": 0, "live2:0": 0, "live12:0": 0} and [abs(decode(rl.jpgs[f"live{t}:0"]).mean() - 3 * t) < 2 for t in (2, 12)] == [True, True]
+    assert rw.stats() == {"stars_gained": 0, "stars_refunded": 0, "deaths": 0, "ledger": 0, "claims": 2, "claims_false": 1, "claims_dropped": 0}
+
+
+def test_disagreeing_or_failed_reads_are_retried_once_on_the_same_frames_then_dropped_and_the_reading_is_claimed_again(tmp_path):
+    teacher = Teacher([0, 0], [0, 6], None, [0, 0])
+    rw, rl, paid = taught(tmp_path, teacher, lambda t: 6 * (t >= 10), 60)
+    a = [x[1] for x in teacher.asked]
+    assert paid == [] and rw.L.tolist() == [0] and len(a) == 4 and np.array_equal(a[1], a[2]) and not np.array_equal(a[2], a[3]) and not rw.open[0]
+    assert {"live5:0", "live15:0"} <= set(rl.rows) and rw.claimed.tolist() == [6] and (rw.claims, rw.false, rw.dropped) == (3, 1, 1)
+
+
+def test_a_sampled_label_that_differs_from_the_ledger_opens_a_claim_whose_verdict_moves_the_ledger(tmp_path):
+    (tmp_path / "l.json").write_text("[0]")
+    teacher = Teacher([1], [1, 1], [1, 1])
+    rw, rl, paid = taught(tmp_path, teacher, lambda t: 0, 20, tmp_path / "l.json", rate=1.0, per=1, calls=1, cap=1)
+    assert paid == [(3, 0, 1, 1.0)] and rw.L.tolist() == [1] and [a[0] for a in teacher.asked] == ["1", "2", "2"]
+    assert set(rl.rows) == {"live0:0", "live1:0", "live3:0"} and (rw.claims, rw.false, rw.dropped, rw.gained) == (2, 1, 0, 1)
+
+
+def test_a_confirmed_claim_pays_at_its_row_or_the_newest_row_moves_the_ledger_and_keeps_the_ticks_up_to_it(tmp_path, monkeypatch):
+    import couch.agent.play as play
+
+    net, fake, teacher, clock = small((5, 2)), Fake(2), Teacher([0, 0], [0, 0], [1, 1], [2, 2], hold=(3,)), [-1]
+    net.tokens.fit(torch.randn(500, 8))
+    rw, rp = Reward(2, fake, {"stars": "objective"}, relabel=Relabel(teacher, "{n}", [], tmp_path / "hud", rate=0.0, calls=0), sure=3, agree=1), ring(tmp_path)
+
+    def step(pad):
+        clock[0] += 1
+        fake.v["stars"][:] = int(clock[0] >= 15), 2 * (clock[0] >= 20)
+        if clock[0] == 45:
+            teacher.release()
+        if clock[0] == 47:
+            (tmp_path / "STOP").touch()
+        return np.full((2, 32, 48, 3), clock[0], np.uint8)
+
+    env = SimpleNamespace(n=2, frame_hw=(32, 48), factors=[5, 2], step=step, dones=lambda: np.full(2, clock[0] == 0), live=lambda: np.ones(2, bool))
+    monkeypatch.setattr(play, "Eyes", lambda *a, **kw: eyes)
+    assert play.fly(env, tmp_path, 1, net, rw, replay=rp, device="cpu")["ticks"] == 47
+    assert rw.L.tolist() == [1, 2] and rw.moved.tolist() == [17, 22] and set(rw.relabel.rows) == {f"live{t}:{e}" for e in (0, 1) for t in (0, 2)} | {"live7:0", "live17:0", "live12:1", "live22:1"}
+    assert sorted(p.name for p in (tmp_path / "stars").iterdir()) == ["e00_000000017.npz", "e01_000000045.npz"]
+    for e, z, t0, v in ((0, 17, 0, 1), (1, 45, 26, 2)):
+        d = np.load(tmp_path / "stars" / f"e{e:02d}_{z:09d}.npz")
+        assert d["tick"][-1] == z and t0 <= d["tick"][0] <= t0 + 1 and np.array_equal(np.diff(d["tick"]), np.ones(len(d["tick"]) - 1)) and d["r_task"].tolist() == [0] * (len(d["tick"]) - 1) + [v]
+    assert rp.r_task[:, 0].abs().sum() == 0 and rp.r_task[:, 1].nonzero().flatten().tolist() == [45 % 20] and float(rp.r_task[45 % 20, 1]) == 2
+
+
 def test_key_frames_hold_40_to_48_at_least_two_seconds_apart():
     rng = np.random.default_rng(0)
     for n in (200, 900, 4000):
@@ -709,24 +797,23 @@ def test_a_checkpoint_older_than_the_frame_ring_moves_lo_past_the_rows_written_a
     assert int(b["r_nov"].min()) == 16 and bool(b["cls"].any(-1)[b["ok"]].all()) and bool(b["goal"].any(-1).all()) and bool(b["h"].any(-1).all())
 
 
-def test_a_life_that_gains_a_star_is_kept_at_full_rate_from_its_first_tick_in_the_ring_to_the_star_tick(tmp_path):
+def test_a_star_keeps_the_ticks_up_to_it_that_the_ring_still_holds_at_full_rate_through_a_death(tmp_path):
     fake, rp, rec, rng = Fake(2), ring(tmp_path, cap=25), Recorder(tmp_path, 2, 0), np.random.default_rng(0)
-    rw, born, kept = Reward(2, fake, {"stars": "objective"}, sure=3, agree=1), np.zeros(2, int), []
+    rw, kept = Reward(2, fake, {"stars": "objective"}, sure=3, agree=1), []
     for t in range(33):
         fake.v["lives"][:], fake.v["stars"][:] = (4 - (t >= 8), 4), (int(t >= 20), int(t >= 30))
         r, counts, died = rw(None, np.full(2, t == 0))
-        new, jp, pad, cnt = (t == 0) | died | (r > 0), pictures(rng), torch.randint(0, 2, (2, 2)), counters(counts)
+        jp, pad, cnt = pictures(rng), torch.randint(0, 2, (2, 2)), counters(counts)
         rp.add(t, torch.zeros(2, 2, 3, 4, dtype=torch.int8), torch.zeros(2, 8), pad, cnt, torch.full((2,), t == 0), torch.as_tensor(r), torch.zeros(2), torch.zeros(2, 16), jp)
         kept.append((jp, pad, cnt.half()))
         for i in np.flatnonzero(r > 0):
-            rec.star(rp, i, born[i], t)
-        born[new] = t
+            rec.star(rp, i, t - PIECE + 1, t)
     rec.saver.shutdown()
     assert sorted(p.name for p in rec.stars.iterdir()) == ["e00_000000022.npz", "e01_000000032.npz"]
-    for e, ticks in ((0, range(8, 23)), (1, range(8, 33))):
+    for e, ticks in ((0, range(0, 23)), (1, range(8, 33))):
         z = np.load(rec.stars / f"e{e:02d}_{ticks[-1]:09d}.npz")
         rows = np.split(z["jpg"], np.cumsum(z["size"])[:-1])
-        assert z["tick"].tolist() == list(ticks) and z["r_task"].tolist() == [0] * (len(ticks) - 1) + [1] and not z["first"].any()
+        assert z["tick"].tolist() == list(ticks) and z["r_task"].tolist() == [0] * (len(ticks) - 1) + [1] and z["first"].tolist() == [t == 0 for t in ticks]
         assert len(rows) == len(ticks) and all(a.tobytes() == kept[t][0][e] for a, t in zip(rows, ticks))
         assert np.array_equal(z["pad"], np.stack([kept[t][1][e].numpy() for t in ticks])) and np.array_equal(z["counts"], np.stack([kept[t][2][e].numpy() for t in ticks]))
 

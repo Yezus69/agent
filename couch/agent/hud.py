@@ -172,34 +172,44 @@ def decode(b):
     return np.asarray(Image.open(io.BytesIO(b)).convert("RGB"))
 
 
+def encode(im):
+    b = io.BytesIO()
+    Image.fromarray(np.ascontiguousarray(im)).save(b, "JPEG", quality=90)
+    return b.getvalue()
+
+
 class Relabel:
-    def __init__(self, s2, prompt, base, out, every=30.0, need=100, per=4, cap=2000, rate=0.002, calls=6, seed=0, device="cuda", steps=8000, keep=4000):
-        self.prompt, self.s2, self.base, self.out, self.every, self.need, self.per, self.rate, self.calls, self.device, self.steps = s2, base, Path(out), every * 60, need, per, rate, calls, device, steps
-        self.rng, self.pool, self.jobs, self.sent = np.random.default_rng([seed, 47]), deque(maxlen=cap), [], deque()
-        self.prev, self.reader, self.current, self.fitting, self.last, self.tick, self.fits = None, None, None, None, time.time(), 0, []
+    def __init__(self, s2, prompt, base, out, every=30.0, need=100, per=4, cap=2000, rate=0.0002, calls=2, checks=4, seed=0, device="cuda", steps=8000, keep=4000):
+        self.s2, self.prompt, self.base, self.out, self.every, self.need, self.per, self.rate, self.calls, self.checks, self.device, self.steps = s2, prompt, base, Path(out), every * 60, need, per, rate, calls, checks, device, steps
+        self.rng, self.pool, self.jobs, self.sent, self.asked, self.claims = np.random.default_rng([seed, 47]), deque(maxlen=cap), [], deque(), deque(), deque()
+        self.prev, self.reader, self.current, self.fitting, self.last, self.fits, self.seen, self.verdicts = None, None, None, None, time.time(), [], [], []
         self.out.mkdir(parents=True, exist_ok=True)
         self.rows = {k: v for k, v in (json.loads((self.out / "labels.json").read_text()) if (self.out / "labels.json").exists() else {}).items()}
         self.jpgs = dict(unpack(self.out / "frames.npz")) if (self.out / "frames.npz").exists() else {}
         self.fresh, self.keep = 0, keep
 
-    def offer(self, frames, read):
+    def offer(self, frames, read, tick):
         key = np.stack([np.asarray(read[k]) for k in SLOTS], 1)
         pick = self.rng.random(len(frames)) < self.rate
         if self.prev is not None:
             pick |= (key != self.prev).any(1)
-        self.prev, self.tick = key, self.tick + 1
-        for i in np.flatnonzero(pick):
-            b = io.BytesIO()
-            Image.fromarray(np.ascontiguousarray(frames[i])).save(b, "JPEG", quality=90)
-            self.pool.append((f"live{self.tick}:{i}", b.getvalue()))
+        self.prev = key
+        self.pool.extend((i, tick, encode(frames[i])) for i in np.flatnonzero(pick))
         self.step()
+
+    def claim(self, e, shots):
+        self.claims.append(([(e, t, encode(im)) for t, im in shots], 0))
+
+    def ask(self, batch):
+        return self.s2.ask(self.prompt.format(n=len(batch)), [np.asarray(sheet([decode(b) for _, _, b in batch]))], key="hud")
 
     def step(self):
         now = time.time()
         for job in [j for j in self.jobs if j[0].done()]:
             self.jobs.remove(job)
+            (f, batch, tries), got = job, {}
             try:
-                a = job[0].result()
+                a = f.result()
             except Exception:
                 a = None
             for o in a if isinstance(a, list) else []:
@@ -207,14 +217,28 @@ class Relabel:
                     j = int(o.get("frame", 0)) - 1
                 except (TypeError, ValueError, AttributeError):
                     continue
-                if 0 <= j < len(job[1]):
-                    src, b = job[1][j]
-                    self.rows[src], self.jpgs[src], self.fresh = {q: o.get(q) for q in KEYS}, b, self.fresh + 1
-        while self.sent and now - self.sent[0] > 60:
-            self.sent.popleft()
+                if 0 <= j < len(batch):
+                    e, t, b = batch[j]
+                    self.rows[f"live{t}:{e}"], self.jpgs[f"live{t}:{e}"], self.fresh, got[j] = {q: o.get(q) for q in KEYS}, b, self.fresh + 1, o.get("stars")
+            stars = [s if type(s) is int and s >= 0 else None for s in map(got.get, range(len(batch)))]
+            if tries is None:
+                self.seen += [(e, t, s) for (e, t, _), s in zip(batch, stars) if s is not None]
+            elif stars[0] is not None and stars.count(stars[0]) == len(stars):
+                self.verdicts.append((*batch[-1][:2], stars[0]))
+            elif tries == 0:
+                self.claims.appendleft((batch, 1))
+            else:
+                self.verdicts.append((*batch[-1][:2], None))
+        for q in (self.sent, self.asked):
+            while q and now - q[0] > 60:
+                q.popleft()
+        while len(self.asked) < self.checks and self.claims:
+            batch, tries = self.claims.popleft()
+            self.jobs.append((self.ask(batch), batch, tries))
+            self.asked.append(now)
         while len(self.sent) < self.calls and len(self.pool) >= self.per:
             batch = [self.pool.popleft() for _ in range(self.per)]
-            self.jobs.append((self.s2.ask(self.prompt.format(n=len(batch)), [np.asarray(sheet([decode(b) for _, b in batch]))], key="hud"), batch))
+            self.jobs.append((self.ask(batch), batch, None))
             self.sent.append(now)
         if self.fitting is None and self.fresh >= self.need and now - self.last >= self.every:
             self.last, self.fresh = now, 0
@@ -233,8 +257,7 @@ class Relabel:
         np.savez(self.out / "frames.npz", src=np.array(srcs), jpg=np.frombuffer(b"".join(self.jpgs[k] for k in srcs), np.uint8), off=np.cumsum([0] + [len(self.jpgs[k]) for k in srcs]))
 
     def refit(self, rows, jpgs, current=None):
-        base = [(k, b, json.loads(Path(lj).read_text())) for fz, lj in self.base for k, b in unpack(fz)]
-        base = [(k, b, lab[k]) for k, b, lab in base if k in lab]
+        base = [(k, b, lab[k]) for fz, lj in self.base for lab in [json.loads(Path(lj).read_text())] for k, b in unpack(fz) if k in lab]
         live = [(k, jpgs[k], rows[k]) for k in sorted(rows) if k in jpgs]
         held = np.array([zlib.crc32(k.split(":")[0].encode()) % 5 == 0 for k, _, _ in base] + [j % 5 == 0 for j in range(len(live))])
         X = np.stack([decode(b) for _, b, _ in base + live])
