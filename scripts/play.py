@@ -71,7 +71,7 @@ def arguments():
     p.add_argument("--shuffle-goals", action="store_true", help="control: the policy is shown another picked cell than the one arrival is measured on")
     p.add_argument("--near", type=int, default=256, help="goal cells are picked among this many nearest cells in the temporal embedding")
     p.add_argument("--pick", type=int, default=0, help="sample this many pads and play the one with the best combined advantage")
-    p.add_argument("--commit", type=int, help="hold each chosen pad for this many ticks; the goal critic scores pads held this long (default 8 with --goals, else 1)")
+    p.add_argument("--commit", type=int, help="hold each chosen pad for this many ticks; every critic scores pads held this long, bootstrapped with the pick (default 8 with --goals, else 1)")
     p.add_argument("--cap", type=int, default=60000, help="replay ticks per env")
     p.add_argument("--warm", type=int, default=20000, help="env-ticks in the replay before the learner starts")
     p.add_argument("--ratio", type=float, default=64.0, help="max trained ticks per collected env-tick")
@@ -224,7 +224,7 @@ if __name__ == "__main__":
         if args.learn:
             replay = Replay(n, args.cap, factors, grid, net.cfg["k"], net.d, net.cfg["hid"])
             print(json.dumps({"replay_bytes_per_tick": replay.bytes, "replay_gb": round(replay.bytes * args.cap * n / 2 ** 30, 2)}), flush=True)
-            learner = Learner(copy.deepcopy(net).to(args.learn_device), replay, act=None if env is None else net, device=args.learn_device, commit=args.commit, lr=args.lr, warm=args.warm,
+            learner = Learner(copy.deepcopy(net).to(args.learn_device), replay, act=None if env is None else net, device=args.learn_device, K=args.pick or 16, commit=args.commit, lr=args.lr, warm=args.warm,
                               ratio=args.ratio, sync=args.sync, seed=args.seed, review=review)
         relabel = None
         if args.s2:

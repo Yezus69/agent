@@ -44,6 +44,7 @@ class Policy(nn.Module):
         self.wm_in, self.wm, self.wm_out = nn.Linear(A, 128), nn.GRU(128, hid), nn.Linear(hid, d)
         self.progress = nn.Sequential(nn.Dropout(0.1), nn.Linear(d, 256), nn.GELU(), nn.Dropout(0.2), nn.Linear(256, 1), nn.Sigmoid())
         self.register_buffer("sigma", torch.ones(4))
+        self.register_buffer("pay", torch.zeros(4))
         self.register_buffer("bins", torch.linspace(-1, 1, bins) * symlog(torch.tensor(20.0)), persistent=False)
         with torch.no_grad():
             for m in (self.actor[-1], *(q[-1] for q in self.critics)):
@@ -95,7 +96,7 @@ class Policy(nn.Module):
         return v - v.mean(0)
 
     def combine(self, adv, mode):
-        return (adv / self.sigma.clamp(min=1e-3) * W.to(adv)[mode.long()]).sum(-1)
+        return (adv / self.sigma.clamp(min=1e-3) * W.to(adv)[mode.long()] * (self.pay >= 1e-7)).sum(-1)
 
     def candidates(self, lg, hd, prev, k, gen=None, fresh=False):
         E = lambda x, m: x.expand(m, *prev.shape[:-1], x.shape[-1])

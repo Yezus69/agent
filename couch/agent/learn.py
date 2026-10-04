@@ -150,23 +150,26 @@ class Learner:
         stop = torch.stack([cut, two(first[P]) | arrived[P], two(first[P]), cut], -1)
         Y, at, pv = two(torch.cat([y, y2])), two(pad[bu:bu + tr]), two(prev[bu:L])
         with torch.no_grad():
+            net.pay.lerp_(r.abs().mean((0, 1)), 0.01)
             lg, hd = net.policy(Y, c)
             a = net.sample(lg.expand(4, *lg.shape), hd.expand(4, *hd.shape), pv.expand(4, *pv.shape), self.gen)
             v = net.value(net.q(Y, a, c, self.target)).amin(-2).mean(0)
-            G, A = nstep(r, stop, v[n:], self.gamma, n), credit(r, stop, v, self.gamma, tr)
-            C, sg = self.commit, stop[:, B:, 1]
-            Yc, cc = Y[C:C + tr, B:], c[B:]
+            G, A, C = nstep(r, stop, v[n:], self.gamma, n), credit(r, stop, v, self.gamma, tr), self.commit
+            o = slice(0 if C > 1 else B, None)
+            Yc, cc = Y[C:C + tr, o], c[o]
             lg, hd = net.policy(Yc, cc)
-            best = net.value(net.q(Yc, net.candidates(lg, hd, pv[C:C + tr, B:], K, self.gen, fresh=True), cc, self.target)).amin(-2)[..., 1].amax(0)
-            G[:, B:, 1] = nstep(r[:, B:, 1], sg, best, GAMMA[1], C)
-            held, live = torch.ones_like(sg[:tr]), torch.ones_like(sg[:tr])
+            qc = net.value(net.q(Yc, net.candidates(lg, hd, pv[C:C + tr, o], K, self.gen, fresh=True), cc, self.target)).amin(-2)
+            if C > 1:
+                G = nstep(r, stop, torch.take_along_dim(qc, net.combine(qc - qc.mean(0), mode).argmax(0)[None, ..., None], 0)[0], self.gamma, C)
+            else:
+                G[:, B:, 1] = nstep(r[:, B:, 1], stop[:, B:, 1], qc[..., 1].amax(0), GAMMA[1], C)
+            held, live = torch.ones_like(stop[:tr]), torch.ones_like(stop[:tr])
             for j in range(C):
-                held &= ~live | (pad[bu + j:bu + j + tr] == pad[bu:bu + tr]).all(-1)
-                live &= ~sg[j:j + tr]
+                held &= ~live | two((pad[bu + j:bu + j + tr] == pad[bu:bu + tr]).all(-1))[..., None]
+                live &= ~stop[j:j + tr]
         mask = torch.ones(tr, 2 * B, len(GAMMA), device=self.dev)
         mask[..., 1] = mode == 1
-        fit = mask.clone()
-        fit[:, B:, 1] *= held
+        fit = mask * held
         logits = net.q(Y[:tr], at, c)
         ce = -(twohot(G, net.bins)[..., None, :, :] * F.log_softmax(logits.float(), -1)).sum(-1).mean(-2)
         per = (ce * fit).sum((0, 1)) / fit.sum((0, 1)).clamp(min=1)
@@ -193,7 +196,7 @@ class Learner:
         stats = {f"{k}_{s}": x[i] for k, x in (("loss", per), ("q", q), ("adv", sd)) for i, s in enumerate(("task", "goal", "explore", "prog"))}
         stats |= {"actor": actor, "ent": ent, "wm": wm, "w_mean": w.sum() / ks, "w_max": w.max(),
                  "logp_adv": F.cosine_similarity(centred(lp.detach()), centred(adv), 0),
-                 "option_rows": fit[..., 1].sum() / mask[..., 1].sum().clamp(min=1),
+                 "option_rows": fit.sum() / mask.sum().clamp(min=1),
                  "arrival": (arrived[bu + 1:, B:].any(0) * hind).sum() / hind.sum().clamp(min=1), "at_goal": (arrived[bu:bu + tr, B:].float().mean(0) * hind).sum() / hind.sum().clamp(min=1)} | cos | prog
         return per.sum() + actor + wm + pl, stats
 
@@ -234,7 +237,7 @@ class Learner:
         now, u = time.time(), self.updates
         out = {k: round(float(v) / max(u - self.u0, 1), 4) for k, v in self.sums.items()}
         out |= {"updates": u, "ups": round((u - self.u0) / (now - self.t0), 2), "replayed_per_tick": round(self.trained / max(self.replay.added(), 1), 2),
-                "sigma": [round(float(s), 4) for s in self.net.sigma], "prog_paid_labels": self.paid_labels} | self.health
+                "sigma": [round(float(s), 4) for s in self.net.sigma], "pay": [float(f"{float(s):.2g}") for s in self.net.pay], "prog_paid_labels": self.paid_labels} | self.health
         self.sums, self.t0, self.u0 = {}, now, u
         if self.error is not None:
             raise self.error

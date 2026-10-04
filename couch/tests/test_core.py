@@ -17,7 +17,7 @@ import torch.nn.functional as F
 from couch.agent.learn import Learner, nstep, ranking, reach, shaped, twohot
 from couch.agent.novelty import Novelty
 from couch.agent.play import Stall, fly
-from couch.agent.policy import COUNTERS, Policy, counters, symexp, symlog
+from couch.agent.policy import COUNTERS, W, Policy, counters, symexp, symlog
 from couch.agent.replay import Replay, Tokens
 from couch.agent.review import BODY, SCHEMA, Review, keyed
 from couch.agent.reward import Reward
@@ -383,6 +383,62 @@ def test_the_prog_advantage_of_a_pad_discounts_at_0_99():
     w, learner, _ = credited([1.0] * 16, 12, prog=True)
     a = w[:12 - 2 - learner.burn + 1].log()
     assert bool((a > 0.5).all()) and torch.allclose(a[:-1] / a[1:], torch.full_like(a[1:], 0.99 * 0.95), atol=1e-4)
+
+
+def test_every_stream_scores_a_held_pad_by_its_c_step_return_bootstrapped_with_the_picked_candidate_and_unheld_rows_are_masked(monkeypatch):
+    import couch.agent.learn as learn
+    from couch.agent.learn import GAMMA
+
+    net, rp, learner = toy()
+    star(copy.deepcopy(net), 500, 8, rp)
+    B, bu, tr, C, L, hid = learner.B, learner.burn, learner.train, learner.commit, learner.L, net.cfg["hid"]
+    b = rp.sample(B, L, learner.ahead, bu, learner.later)
+    for k in ("r_task", "r_nov", "cut", "first"):
+        b[k].zero_()
+    b["pad"][:] = torch.tensor([2, 0], dtype=torch.int8)
+    b["pad"][9:, :2] = torch.tensor([3, 0], dtype=torch.int8)
+    b["cut"][9, 1] = True
+    b["r_task"][[6, 8, 10, 12]] = torch.tensor([1.0, -0.5, 2.0, 0.25])[:, None]
+    one = torch.tensor([[0.1, -1.0, 6.0, 0.05], [0.5, -0.2, 0.1, 0.15], [0.2, -0.8, 0.2, 0.25], [0.9, -0.9, 0.3, 0.35], [1.0, -0.5, 0.4, 0.45]])
+    two = one.clone()
+    two[:, 0] = torch.tensor([0.2, 0.4, 0.3, 0.7, 0.2])
+    learner.target = [lambda x, tab=tab: twohot(tab[x[..., hid:hid + 5].argmax(-1)], net.bins).log().flatten(-2) for tab in (one, two)]
+    cand = torch.tensor([[0, 0], [1, 0], [2, 0], [3, 0], [4, 0], [0, 1], [1, 1], [2, 1]])
+    net.candidates = lambda lg, hd, prev, k, gen=None, fresh=False: cand[:, None, None].expand(k, *prev.shape[:-1], 2)
+    goal = torch.arange(2 * B) >= B
+    learner.context = lambda b: (torch.zeros(2 * B, net.z), goal.long(), torch.zeros(L, 2 * B, dtype=torch.bool), torch.zeros(B, dtype=torch.long))
+    q, leaf, seen = net.q, [], []
+    net.q = lambda h, a, c, critics=None: q(h, a, c, critics) if critics is not None else leaf.append(torch.zeros(*a.shape[:-1], 2, 4, len(net.bins), requires_grad=True)) or leaf[0]
+    monkeypatch.setattr(learn, "twohot", lambda x, bins: seen.append(x) or twohot(x, bins))
+    loss, _ = learner.losses(b)
+    loss.backward()
+    G, fit = seen[0], leaf[0].grad.abs().sum((-3, -1)) > 0
+    for t, e in itertools.product(range(tr), range(2 * B)):
+        acc, live = 0.0, True
+        for j in range(C):
+            acc += live * GAMMA[0] ** j * float(b["r_task"][bu + 1 + t + j, e % B])
+            live = live and not bool(b["cut"][bu + 1 + t + j, e % B])
+        assert float(G[t, e, 0]) == pytest.approx(acc + live * GAMMA[0] ** C * (0.4 if e >= B else 0.7), abs=1e-4)
+    assert torch.allclose(G[..., 2], torch.where(goal, 0.1, 0.3).expand(tr, -1) * GAMMA[2] ** C, atol=1e-4)
+    want = torch.ones(tr, 2 * B, 4, dtype=torch.bool)
+    want[2:5, [0, B]] = False
+    want[2:5, [1, B + 1], 1:3] = False
+    want[:, :B, 1] = False
+    assert torch.equal(fit, want) and float(net.pay[0]) > 1e-7 and float(net.pay[1]) > 1e-7 and float(net.pay[2]) == 0 == float(net.pay[3])
+
+
+def test_an_unpaid_stream_contributes_exactly_zero_to_combine():
+    net = small()
+    net.pay.copy_(torch.tensor([1e-3, 0.0, 5e-8, 1.0]))
+    net.sigma.copy_(torch.tensor([0.5, 2.0, 0.01, 1.5]))
+    g = torch.Generator().manual_seed(0)
+    adv, mode = torch.randn(6, 5, 4, generator=g), torch.tensor([0, 1, 2, 0, 2])
+    noise, paid = adv.clone(), adv.clone()
+    noise[..., 1:3] = 1e4 * torch.randn(6, 5, 2, generator=g)
+    paid[..., 0] += 1.0
+    out = net.combine(adv, mode)
+    assert torch.equal(out, net.combine(noise, mode)) and torch.allclose(out, (adv / net.sigma * W[mode] * torch.tensor([1.0, 0, 0, 1])).sum(-1)) and bool((out[:, mode == 1] == 0).all())
+    assert bool((net.combine(paid, mode) != out)[:, mode != 1].all())
 
 
 class Fake:
