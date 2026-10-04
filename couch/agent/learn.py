@@ -7,7 +7,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from couch.agent.policy import start_pad, symlog
+from couch.agent.policy import start_pad
 from couch.agent.replay import move
 
 GAMMA = (0.9997, 0.9995, 0.99)
@@ -30,7 +30,7 @@ def credit(r, stop, v, gamma, tr, lam=0.95):
 
 
 def twohot(x, bins):
-    x = symlog(x).clamp(bins[0], bins[-1])
+    x = x.clamp(bins[0], bins[-1])
     i = torch.searchsorted(bins, x.contiguous()).clamp(1, len(bins) - 1)
     w = ((x - bins[i - 1]) / (bins[i] - bins[i - 1]))[..., None]
     return F.one_hot(i - 1, len(bins)) * (1 - w) + F.one_hot(i, len(bins)) * w

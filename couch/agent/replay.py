@@ -1,3 +1,4 @@
+import itertools
 import os
 import threading
 import time
@@ -11,6 +12,7 @@ import torch.nn as nn
 
 SLOT = 24576
 HOST = ("pad", "counts", "first", "r_task", "r_nov", "size")
+LIFE = ("size", "pad", "counts", "r_task", "first")
 
 
 def store(obj, path):
@@ -63,11 +65,12 @@ class Replay:
         self.pad, self.counts, self.first, self.r_task, self.r_nov, self.size = z(torch.int8, len(factors)), z(torch.half, 8), z(torch.bool), z(torch.float32), z(torch.float32), z(torch.int32)
         self.fields = ("tok", "cls", "pad", "counts", "first", "r_task", "r_nov", "h")
         self.bytes = sum(getattr(self, f)[0, 0].numel() * getattr(self, f).element_size() for f in self.fields + ("size",))
-        self.jpg = None if frames is None else np.lib.format.open_memmap(frames, "r+" if Path(frames).exists() else "w+", np.uint8, (cap, n, slot))
+        ring = lambda f, dt, *s: np.lib.format.open_memmap(f, "r+" if Path(f).exists() else "w+", dt, (cap, *s))
+        self.jpg, self.stamp = (None, None) if frames is None else (ring(frames, np.uint8, n, slot), ring(Path(frames).with_suffix(".tick.npy"), np.int64))
         self.n, self.cap, self.slot, self.lo, self.head, self.lock = n, cap, slot, 0, 0, threading.Lock()
 
     def added(self):
-        return (self.head - self.lo) * self.n
+        return self.head * self.n
 
     def add(self, tick, *values):
         *values, jpgs = values
@@ -83,24 +86,37 @@ class Replay:
             for f, v in values.items():
                 getattr(self, f)[tick % self.cap].copy_(v)
             if self.jpg is not None:
+                self.stamp[tick % self.cap] = -1
                 for e, b in enumerate(jpgs):
                     if len(b) > self.slot:
                         b = cv2.imencode(".jpg", cv2.imdecode(np.frombuffer(b, np.uint8), cv2.IMREAD_COLOR), [cv2.IMWRITE_JPEG_QUALITY, 50])[1].tobytes()
                     self.jpg[tick % self.cap, e, :len(b)], self.size[tick % self.cap, e] = np.frombuffer(b, np.uint8), len(b)
+                self.stamp[tick % self.cap] = tick
             self.head = tick + 1
 
     def frame(self, t, e):
         return cv2.imdecode(self.jpg[t % self.cap, e, :int(self.size[t % self.cap, e])], cv2.IMREAD_COLOR)[..., ::-1]
 
+    def life(self, e, a, z):
+        with self.lock:
+            t = np.arange(max(a, self.lo, self.head - self.cap), z + 1)
+            cols = {f: getattr(self, f)[t % self.cap, e].numpy() for f in LIFE}
+        jpg = [self.jpg[j, e, :k].tobytes() for j, k in zip(t % self.cap, cols["size"])]
+        ok = self.stamp[t % self.cap] == t
+        return {f: v[ok] for f, v in cols.items()} | {"tick": t[ok], "jpg": np.frombuffer(b"".join(itertools.compress(jpg, ok)), np.uint8)}
+
     def save(self, path):
         self.jpg.flush()
+        self.stamp.flush()
         store({f: getattr(self, f) for f in HOST} | {"lo": self.lo, "head": self.head}, path)
 
     def load(self, path):
         s = torch.load(path, weights_only=False)
         for f in HOST:
             getattr(self, f).copy_(s[f])
-        self.lo, self.head = s["lo"], s["head"]
+        t = np.arange(max(s["lo"], s["head"] - self.cap), s["head"])
+        bad = t[self.stamp[t % self.cap] != t]
+        self.lo, self.head = int(bad[-1]) + 1 if len(bad) else s["lo"], s["head"]
 
     @torch.no_grad()
     def refill(self, eyes, net, chunk=16):

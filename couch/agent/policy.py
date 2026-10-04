@@ -11,10 +11,6 @@ def floor(k):
     return 0.01 if k > 2 else 0.004
 
 
-def symlog(x):
-    return torch.sign(x) * torch.log1p(x.abs())
-
-
 def symexp(x):
     return torch.sign(x) * torch.expm1(x.abs())
 
@@ -44,7 +40,7 @@ class Policy(nn.Module):
         self.progress = nn.Sequential(nn.Dropout(0.1), nn.Linear(d, 256), nn.GELU(), nn.Dropout(0.2), nn.Linear(256, 1), nn.Sigmoid())
         self.register_buffer("sigma", torch.ones(3))
         self.register_buffer("pay", torch.zeros(3))
-        self.register_buffer("bins", torch.linspace(-20, 20, bins), persistent=False)
+        self.register_buffer("bins", symexp(torch.linspace(-20, 20, bins)), persistent=False)
         with torch.no_grad():
             for m in (self.actor[-1], *(q[-1] for q in self.critics)):
                 m.weight.zero_()
@@ -57,7 +53,7 @@ class Policy(nn.Module):
     def onehot(self, a):
         return torch.cat([F.one_hot(a[..., j].long(), k) for j, k in enumerate(self.factors)], -1).float()
 
-    def features(self, tok, prev, counts, h=None, first=None, cuts=None):
+    def features(self, tok, prev, counts, h=None, first=None, cuts=()):
         T, B = tok.shape[:2]
         x = self.eye(tok.flatten(0, 1).permute(0, 3, 1, 2)).view(T, B, -1)
         x = torch.cat([x, F.gelu(self.pad_in(self.onehot(prev))), F.gelu(self.count_in(counts.float()))], -1)
@@ -88,7 +84,8 @@ class Policy(nn.Module):
         return torch.stack([m(x).unflatten(-1, (3, -1)) for m in critics or self.critics], -3)
 
     def value(self, logits):
-        return symexp((F.softmax(logits.float(), -1) * self.bins).sum(-1))
+        x, m = F.softmax(logits.float(), -1) * self.bins, len(self.bins) // 2
+        return (x[..., :m].flip(-1) + x[..., -m:]).sum(-1)
 
     def advantage(self, h, cand, c):
         v = self.value(self.q(h, cand, c)).amin(-2)

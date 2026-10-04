@@ -18,9 +18,15 @@ from couch.perception.encoder import Eyes
 PIECE = 9000
 
 
+def dump(path, **cols):
+    with open(path.with_suffix(".tmp"), "wb") as fh:
+        np.savez(fh, **cols)
+    os.replace(path.with_suffix(".tmp"), path)
+
+
 class Recorder:
     def __init__(self, run, n, film, stride=1, keep=40):
-        self.path = Path(run) / "episodes"
+        self.path, self.stars = Path(run) / "episodes", Path(run) / "stars"
         self.path.mkdir(parents=True, exist_ok=True)
         self.film, self.stride, self.keep, self.off = film, stride, keep, False
         self.saver = ThreadPoolExecutor(1)
@@ -43,14 +49,16 @@ class Recorder:
 
     def save(self, rows, frames, path, outcome, i):
         jp, fj = [r[2] for r in rows], [r[2] for r in frames]
-        with open(path.with_suffix(".tmp"), "wb") as fh:
-            np.savez(fh, tick=np.array([r[0] for r in rows], np.int32), scene=np.array([r[1] for r in rows], "U24"), target=np.array(["" for _ in rows], "U24"),
-                     jpg=np.frombuffer(b"".join(jp), np.uint8), off=np.cumsum([0] + [len(x) for x in jp]), film_tick=np.array([r[0] for r in frames], np.int32),
-                     film_pad=np.array([r[1] for r in frames] or np.zeros((0, 0)), np.int8), film_jpg=np.frombuffer(b"".join(fj), np.uint8),
-                     film_off=np.cumsum([0] + [len(x) for x in fj]), outcome=np.array(json.dumps(outcome)), phi=np.array([r[3] for r in rows], np.float32))
-        os.replace(path.with_suffix(".tmp"), path)
+        dump(path, tick=np.array([r[0] for r in rows], np.int32), scene=np.array([r[1] for r in rows], "U24"), target=np.array(["" for _ in rows], "U24"),
+             jpg=np.frombuffer(b"".join(jp), np.uint8), off=np.cumsum([0] + [len(x) for x in jp]), film_tick=np.array([r[0] for r in frames], np.int32),
+             film_pad=np.array([r[1] for r in frames] or np.zeros((0, 0)), np.int8), film_jpg=np.frombuffer(b"".join(fj), np.uint8),
+             film_off=np.cumsum([0] + [len(x) for x in fj]), outcome=np.array(json.dumps(outcome)), phi=np.array([r[3] for r in rows], np.float32))
         for old in sorted(self.path.glob(f"e{i:02d}_?????.npz"))[:-self.keep]:
             old.unlink(missing_ok=True)
+
+    def star(self, replay, i, a, z):
+        self.stars.mkdir(exist_ok=True)
+        self.saver.submit(lambda: dump(self.stars / f"e{i:02d}_{z:09d}.npz", **replay.life(i, a, z)))
 
 
 class Goals:
@@ -110,9 +118,9 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
     prev = torch.as_tensor(pad, device=dev)
     ctl = Goals(n, np.arange(n) < (n // 2 if task_envs is None else task_envs), net.d, net.z, novelty if goals else None, near, shuffle_goals, device=dev)
     lock = learner.lock if learner is not None else contextlib.nullcontext()
-    etick, held = np.zeros(n, int), np.zeros(n, int)
     lives = total = 0
     tick, hour = replay.head if replay is not None else 0, int(spent // 3600)
+    etick, held, born = np.zeros(n, int), np.zeros(n, int), np.full(n, tick)
     sums = {"r_obj": 0.0, "r_int": 0.0}
     ready = bool(net.tokens.ready)
     t0 = last = snapped = time.time()
@@ -188,6 +196,9 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
                 frames = env.step(pad).copy()
             if ready and replay is not None:
                 replay.add(tick, tok, cls, env.executed_actions() if hasattr(env, "executed_actions") else act, cnt, dm | fresh, r, ri, h[0], jp)
+                for i in np.flatnonzero(r > 0):
+                    rec.star(replay, i, born[i], tick)
+            born[new] = tick
             h, prev = torch.where(lv[None, :, None], h2, h), act
             for i in np.flatnonzero(live):
                 rec.add(i, etick[i], f"c{counts[i, 0]}s{counts[i, 1]}", pad[i], jp[i], prog[i])

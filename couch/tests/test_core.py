@@ -14,7 +14,8 @@ import torch.nn.functional as F
 
 from couch.agent.learn import Learner, nstep, ranking, reach, twohot
 from couch.agent.novelty import Novelty, jpeg
-from couch.agent.policy import COUNTERS, Policy, counters, symexp, symlog
+from couch.agent.play import Recorder
+from couch.agent.policy import COUNTERS, Policy, counters
 from couch.agent.replay import HOST, Replay, Tokens
 from couch.agent.review import BODY, SCHEMA, Review, keyed
 from couch.agent.reward import Reward
@@ -167,13 +168,19 @@ def test_goal_stream_boot_before_arrival_is_worse_than_any_arrival():
     assert float(out[0]) == pytest.approx(fail) and float(out[0]) < float(out[1]) < 0
 
 
-def test_twohot_symlog_round_trip():
-    x = torch.tensor([-20.0, -3.5, -0.013, 0.0, 0.004, 1.0, 7.3, 20.0, 500.0, 1e6])
-    bins = small().bins
-    t = twohot(x, bins)
+def test_twohot_round_trips_in_value_space_and_uniform_logits_decode_to_exactly_zero():
+    net, x = small(), torch.tensor([-20.0, -3.5, -0.013, 0.0, 0.004, 1.0, 7.3, 20.0, 500.0, 1e6])
+    t = twohot(x, net.bins)
     assert torch.allclose(t.sum(-1), torch.ones(10)) and int((t > 0).sum(-1).max()) <= 2
-    assert torch.allclose(symexp((t * bins).sum(-1)), x, rtol=1e-5, atol=1e-4) and torch.allclose(symexp(symlog(x)), x, rtol=1e-6, atol=1e-5)
-    assert float(twohot(torch.tensor([1e10]), bins)[0, -1]) == 1.0
+    assert torch.allclose(net.value(t.log()), x, rtol=1e-5, atol=1e-4) and float(twohot(torch.tensor([1e10]), net.bins)[0, -1]) == 1.0
+    assert float(net.value(torch.zeros(3, len(net.bins))).abs().max()) == 0
+
+
+def test_a_tenth_chance_of_20_decodes_to_2_and_outranks_a_certain_1():
+    net = small()
+    t = twohot(torch.tensor([20.0, 0.0, 1.0]), net.bins)
+    v = net.value(torch.stack([0.1 * t[0] + 0.9 * t[1], t[2]]).log())
+    assert float(v[0]) == pytest.approx(2.0, rel=1e-5) and float(v[1]) == pytest.approx(1.0, rel=1e-5) and float(v[0]) > float(v[1])
 
 
 def tiny(n=1, **kw):
@@ -637,14 +644,26 @@ def test_phi_trains_on_review_labels_only_when_a_review_exists():
     assert float(learner.sums["prog_loss"]) > 0 and not torch.equal(phi["1.weight"], net.progress.state_dict()["1.weight"])
 
 
+def eyes(f):
+    x = torch.as_tensor(np.ascontiguousarray(f)).float()
+    return (x.view(len(f), 6, -1)[..., :8] / 255).half(), (x.view(len(f), 8, -1).mean(-1) / 255).half()
+
+
+def pictures(rng):
+    return [jpeg(np.repeat(np.repeat(rng.integers(0, 255, (8, 12, 3), dtype=np.uint8), 4, 0), 4, 1)) for _ in range(2)]
+
+
+def ring(tmp_path, cap=20):
+    return Replay(2, cap, (5, 2), grid=(2, 3), k=4, d=8, hid=16, frames=tmp_path / "frames.npy", slot=3000)
+
+
 def test_replay_frames_and_host_columns_survive_a_restart_and_refill_rederives_tokens_cls_and_beliefs(tmp_path):
     net = small((5, 2))
     net.tokens.fit(torch.randn(500, 8))
-    eyes = lambda f: ((torch.as_tensor(np.ascontiguousarray(f)).float().view(len(f), 6, -1)[..., :8] / 255).half(), (torch.as_tensor(np.ascontiguousarray(f)).float().view(len(f), 8, -1).mean(-1) / 255).half())
-    rng, make = np.random.default_rng(0), lambda: Replay(2, 20, (5, 2), grid=(2, 3), k=4, d=8, hid=16, frames=tmp_path / "frames.npy", slot=3000)
+    rng, make = np.random.default_rng(0), lambda: ring(tmp_path)
     rp, h, prev, start, seen = make(), torch.zeros(1, 2, 16), torch.tensor([[2, 0], [2, 0]]), torch.tensor([2, 0]), []
     for t in range(30):
-        jp = [jpeg(np.repeat(np.repeat(rng.integers(0, 255, (8, 12, 3), dtype=np.uint8), 4, 0), 4, 1)) for _ in range(2)]
+        jp = pictures(rng)
         seen.append(np.stack([cv2.imdecode(np.frombuffer(b, np.uint8), cv2.IMREAD_COLOR)[..., ::-1] for b in jp]))
         patches, cls = eyes(seen[-1])
         first, act, cnt = torch.tensor([t in (0, 12), t in (0, 17)]), torch.randint(0, 2, (2, 2)), torch.full((2, 8), 0.5)
@@ -660,3 +679,43 @@ def test_replay_frames_and_host_columns_survive_a_restart_and_refill_rederives_t
     assert all(np.array_equal(back.frame(t, e), seen[t][e]) for t in range(10, 30) for e in range(2))
     assert back.refill(eyes, net) > 0 and torch.equal(back.tok, rp.tok) and torch.equal(back.cls, rp.cls)
     assert all(torch.allclose(back.h[t % 20, e].float(), rp.h[t % 20, e].float(), atol=1e-3) for e, t0 in ((0, 12), (1, 17)) for t in range(t0, 30))
+
+
+def test_a_checkpoint_older_than_the_frame_ring_moves_lo_past_the_rows_written_after_it(tmp_path):
+    net = small((5, 2))
+    net.tokens.fit(torch.randn(500, 8))
+    rng, rp = np.random.default_rng(0), ring(tmp_path)
+    for t in range(35):
+        if t == 30:
+            rp.save(tmp_path / "replay.pt")
+        rp.add(t, torch.zeros(2, 2, 3, 4, dtype=torch.int8), torch.zeros(2, 8), torch.zeros(2, 2), torch.zeros(2, 8), torch.full((2,), t == 0), torch.full((2,), float(t == 14)),
+               torch.full((2,), float(t)), torch.zeros(2, 16), pictures(rng))
+    back, read = ring(tmp_path), []
+    back.load(tmp_path / "replay.pt")
+    back.frame = lambda t, e: read.append(t) or Replay.frame(back, t, e)
+    assert (back.lo, back.head) == (15, 30) and back.refill(eyes, net) > 0 and sorted(set(read)) == sorted(t % 20 for t in range(15, 30))
+    torch.manual_seed(0)
+    b = back.sample(300, 4, 3, skip=1, later=(1, 5), hot=1.0, margin=0)
+    assert int(b["r_nov"].min()) == 16 and bool(b["cls"].any(-1)[b["ok"]].all()) and bool(b["goal"].any(-1).all()) and bool(b["h"].any(-1).all())
+
+
+def test_a_life_that_gains_a_star_is_kept_at_full_rate_from_its_first_tick_in_the_ring_to_the_star_tick(tmp_path):
+    fake, rp, rec, rng = Fake(2), ring(tmp_path, cap=25), Recorder(tmp_path, 2, 0), np.random.default_rng(0)
+    rw, born, kept = Reward(2, fake, {"stars": "objective"}, sure=3, agree=1), np.zeros(2, int), []
+    for t in range(33):
+        fake.v["lives"][:], fake.v["stars"][:] = (4 - (t >= 8), 4), (int(t >= 20), int(t >= 30))
+        r, counts, died = rw(None, np.full(2, t == 0))
+        new, jp, pad, cnt = (t == 0) | died | (r > 0), pictures(rng), torch.randint(0, 2, (2, 2)), counters(counts)
+        rp.add(t, torch.zeros(2, 2, 3, 4, dtype=torch.int8), torch.zeros(2, 8), pad, cnt, torch.full((2,), t == 0), torch.as_tensor(r), torch.zeros(2), torch.zeros(2, 16), jp)
+        kept.append((jp, pad, cnt.half()))
+        for i in np.flatnonzero(r > 0):
+            rec.star(rp, i, born[i], t)
+        born[new] = t
+    rec.saver.shutdown()
+    assert sorted(p.name for p in rec.stars.iterdir()) == ["e00_000000022.npz", "e01_000000032.npz"]
+    for e, ticks in ((0, range(8, 23)), (1, range(8, 33))):
+        z = np.load(rec.stars / f"e{e:02d}_{ticks[-1]:09d}.npz")
+        rows = np.split(z["jpg"], np.cumsum(z["size"])[:-1])
+        assert z["tick"].tolist() == list(ticks) and z["r_task"].tolist() == [0] * (len(ticks) - 1) + [1] and not z["first"].any()
+        assert len(rows) == len(ticks) and all(a.tobytes() == kept[t][0][e] for a, t in zip(rows, ticks))
+        assert np.array_equal(z["pad"], np.stack([kept[t][1][e].numpy() for t in ticks])) and np.array_equal(z["counts"], np.stack([kept[t][2][e].numpy() for t in ticks]))
