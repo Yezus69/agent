@@ -120,7 +120,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
     lock = learner.lock if learner is not None else contextlib.nullcontext()
     lives = total = 0
     tick, hour = replay.head if replay is not None else 0, int(spent // 3600)
-    etick, held, born = np.zeros(n, int), np.zeros(n, int), np.full(n, tick)
+    etick, held = np.zeros(n, int), np.zeros(n, int)
     sums = {"r_obj": 0.0, "r_int": 0.0}
     ready = bool(net.tokens.ready)
     t0 = last = snapped = time.time()
@@ -159,10 +159,10 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
             h = h * ~dm[None, :, None]
             prev = torch.where(dm[:, None], torch.as_tensor(start, device=dev), torch.as_tensor(pad, device=dev) if pipe else prev)
             patches, cls = eyes(frames)
-            r, counts, died = reward(frames, d)
-            new = d | died | (r > 0)
+            r, counts, died = reward(frames, d, tick)
+            new = d | died
             piece = new | (etick >= PIECE)
-            sums["r_obj"] += float(r.sum())
+            sums["r_obj"] += float(r.sum()) + sum(p for _, _, p in reward.late)
             ri = novelty(cls, new, new) if novelty is not None else torch.zeros(n, device=dev)
             sums["r_int"] += ri.sum()
             jp = list(enc)
@@ -196,9 +196,9 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
                 frames = env.step(pad).copy()
             if ready and replay is not None:
                 replay.add(tick, tok, cls, env.executed_actions() if hasattr(env, "executed_actions") else act, cnt, dm | fresh, r, ri, h[0], jp)
-                for i in np.flatnonzero(r > 0):
-                    rec.star(replay, i, born[i], tick)
-            born[new] = tick
+                for e, t, p in [(e, replay.pay(e, t, p), p) for e, t, p in reward.late] + [(i, tick, r[i]) for i in np.flatnonzero(r > 0)]:
+                    if p > 0:
+                        rec.star(replay, e, t - PIECE + 1, t)
             h, prev = torch.where(lv[None, :, None], h2, h), act
             for i in np.flatnonzero(live):
                 rec.add(i, etick[i], f"c{counts[i, 0]}s{counts[i, 1]}", pad[i], jp[i], prog[i])

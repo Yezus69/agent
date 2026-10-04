@@ -94,6 +94,12 @@ class Replay:
                 self.stamp[tick % self.cap] = tick
             self.head = tick + 1
 
+    def pay(self, e, t, v):
+        with self.lock:
+            t = t if max(self.lo, self.head - self.cap) <= t < self.head else self.head - 1
+            self.r_task[t % self.cap, e] += float(v)
+        return t
+
     def frame(self, t, e):
         return cv2.imdecode(self.jpg[t % self.cap, e, :int(self.size[t % self.cap, e])], cv2.IMREAD_COLOR)[..., ::-1]
 

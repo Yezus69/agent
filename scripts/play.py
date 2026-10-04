@@ -76,7 +76,7 @@ def arguments():
     p.add_argument("--stride", type=int, default=1)
     p.add_argument("--retain", type=int, default=40)
     p.add_argument("--disk-min", type=float, default=10.0)
-    p.add_argument("--s2", action="store_true", help="System 2 reads own frames and refits the HUD reader during the run")
+    p.add_argument("--s2", action="store_true", help="System 2 is the sensor of record for the star count: a change the HUD reader claims is paid, at the claim's tick, only when System 2 reads one count on both of two frames of it; its labels of own frames refit the HUD reader during the run")
     p.add_argument("--review", action="store_true", help="System 2 reviews each finished life as key frames; its progress labels train the progress network (needs --learn)")
     p.add_argument("--shuffle-review", action="store_true", help="control: progress labels permuted across the frames of each review")
     p.add_argument("--hud-base", default="runs/k1/hud/frames_k1.npz:runs/k1/hud/labels_k1.json,runs/k1/hud/frames_flicker.npz:runs/k1/hud/labels_flicker.json")
