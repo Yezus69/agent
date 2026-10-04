@@ -14,7 +14,7 @@ class Reward:
         saved = json.loads(self.path.read_text()) if self.path and self.path.exists() else []
         self.L = np.array(saved, float) if len(saved) == n else np.zeros(n)
         self.raw, self.same, self.val = ({k: np.full(n, x, int) for k in COUNTERS} for x in (-1, 0, -1))
-        self.phi, self.gained, self.refunded = np.zeros(n), 0, 0
+        self.phi, self.gained, self.refunded, self.lives, self.deaths = np.zeros(n), 0, 0, np.full(n, -1), 0
 
     def __call__(self, frames, boot, wiped, v=None):
         v = self.reader(frames) if v is None else v
@@ -37,14 +37,16 @@ class Reward:
         phi = self.coin * sum(np.maximum(self.val[k], 0) for k in self.progress)
         r = self.star * delta + self.gamma * phi - self.phi
         self.phi = phi
-        shown = np.asarray(v["shown"], bool).any(1) & ~black
-        return r.astype(np.float32), np.stack([self.val[k] for k in COUNTERS], 1), shown
+        shown, now = np.asarray(v["shown"], bool).any(1) & ~black, self.val["lives"]
+        died = ~boot & (now >= 0) & (self.lives >= 0) & (now == self.lives - 1)
+        self.lives, self.deaths = np.where(boot, -1, np.where(now >= 0, now, self.lives)), self.deaths + int(died.sum())
+        return r.astype(np.float32), np.stack([self.val[k] for k in COUNTERS], 1), shown, died
 
     def save(self):
         if self.path:
             self.path.write_text(json.dumps(self.L.tolist()))
 
     def stats(self):
-        out = {"stars_gained": self.gained, "stars_refunded": self.refunded, "ledger": int(self.L.sum()), "progress_mean": float(self.phi.mean() / self.coin)}
-        self.gained = self.refunded = 0
+        out = {"stars_gained": self.gained, "stars_refunded": self.refunded, "deaths": self.deaths, "ledger": int(self.L.sum()), "progress_mean": float(self.phi.mean() / self.coin)}
+        self.gained = self.refunded = self.deaths = 0
         return out

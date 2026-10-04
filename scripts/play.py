@@ -12,6 +12,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("KMP_BLOCKTIME", "0")
 KEEP = ("level", "area", "flags", "stars", "x", "y", "z", "fvel", "action", "health")
 
 
@@ -149,7 +150,7 @@ def offline(args, run, net, novelty, replay, learner, reward):
             s = slice(k * n, (k + 1) * n)
             boot = np.array([t == 0 for _, t in row])
             wiped = boot & np.array([lane[3] for lane, _ in row])
-            r, counts, _ = reward(frames[s], boot, wiped, {f: v[s] for f, v in reads.items()})
+            r, counts, _, died = reward(frames[s], boot, wiped, {f: v[s] for f, v in reads.items()})
             ri = novelty(cls[s], boot, boot, frames[s])
             bm = torch.as_tensor(boot, device=dev)
             h, prev = h * ~bm[None, :, None], torch.where(bm[:, None], start, prev)
@@ -157,7 +158,7 @@ def offline(args, run, net, novelty, replay, learner, reward):
             if bool(net.tokens.ready) or net.tokens.offer(patches[s]):
                 tok, cnt = net.tokens.encode(patches[s]), counters(counts).to(dev)
                 h2 = net.step(net.tokens.decode(tok), prev, cnt, h)
-                replay.add(tick, tok, cls[s], act, cnt, bm, wiped, r, ri, h[0])
+                replay.add(tick, tok, cls[s], act, cnt, bm, wiped | died, r, ri, h[0])
                 h, tick = h2, tick + 1
                 if tick % 1000 == 0:
                     log(run, {"fill_tick": tick, "frames_per_s": round(n * (tick - last[1]) / (time.time() - last[0])), "films_left": len(todo), "cells": novelty.size, "phi_loss": novelty.loss})
@@ -194,6 +195,7 @@ if __name__ == "__main__":
     run.mkdir(parents=True, exist_ok=True)
     (run / "args.json").write_text(json.dumps(vars(args), indent=1))
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = torch.backends.cudnn.benchmark = True
+    torch.set_num_threads(4)
     factors = [25] + [2] * len(args.buttons.split(","))
     env = None if args.films else make_env(args, run)
     n = args.envs if env is None else env.n

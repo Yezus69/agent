@@ -124,7 +124,7 @@ class Novelty:
         w = self.promise[idx]
         pay = self.beta * first * torch.where(w > 1, 1.0, (1 + self.count[idx]).rsqrt()) * w * ~clear
         self.seen[self.rows, idx] = True
-        self.count.index_add_(0, idx[first], torch.ones(int(first.sum()), device=self.count.device))
+        self.count.index_add_(0, idx, first.float())
         return pay.roll(self.n // 2) if self.shuffle else pay
 
     def state(self):

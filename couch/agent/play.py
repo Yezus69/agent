@@ -66,8 +66,8 @@ class Goals:
             hit = torch.zeros_like(goal)
         self.left -= 1
         end = ~self.task & ((self.left <= 0) | dm | hit)
-        self.counts["arrived"] += int(hit.sum())
-        self.counts["timeouts"] += int((goal & (self.left <= 0) & ~hit & ~dm).sum())
+        self.counts["arrived"] += hit.sum()
+        self.counts["timeouts"] += (goal & (self.left <= 0) & ~hit & ~dm).sum()
         go = end & ((self.mode == 2) | dm)
         self.mode, self.left = torch.where(end, 2, self.mode), torch.where(end, self.rest, self.left)
         if on and go.any():
@@ -83,7 +83,7 @@ class Goals:
         return nv.embed(self.shown) * goal[:, None] if on else torch.zeros(len(goal), self.z, device=goal.device), self.mode
 
     def stats(self):
-        out, self.counts = self.counts, {k: 0 for k in self.counts}
+        out, self.counts = {k: int(v) for k, v in self.counts.items()}, {k: 0 for k in self.counts}
         return out
 
 
@@ -136,17 +136,17 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
             h = h * ~dm[None, :, None]
             prev = torch.where(dm[:, None], torch.as_tensor(start, device=dev), torch.as_tensor(pad, device=dev) if pipe else prev)
             patches, cls = eyes(frames)
-            r, counts, shown = reward(frames, d, w)
+            r, counts, shown, died = reward(frames, d, w)
             sums["r_obj"] += float(r.sum())
             ri = novelty(cls, clear, d, frames) if novelty is not None else torch.zeros(n, device=dev)
-            sums["r_int"] += float(ri.sum())
+            sums["r_int"] += ri.sum()
             if restart and hasattr(env, "request"):
                 blind = np.where(shown | d, 0, blind + 1)
                 for i in np.flatnonzero(blind >= restart):
                     env.request(i)
                     blind[i], asked[i], restarts = 0, True, restarts + 1
             if coach is not None:
-                coach.offer(frames, tick, clear)
+                coach.offer(frames, tick, clear, died)
             fresh = not ready and net.tokens.offer(patches)
             if fresh:
                 ready, h = True, h * 0
@@ -163,7 +163,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
             lv = torch.as_tensor(live, device=dev)
             act = torch.where(torch.as_tensor(due, device=dev)[:, None] & lv[:, None], act, prev)
             if ready and replay is not None:
-                replay.add(tick, tok, cls, act, cnt, dm | fresh, w, r, ri, h[0])
+                replay.add(tick, tok, cls, act, cnt, dm | fresh, w | died, r, ri, h[0])
             h, prev = torch.where(lv[None, :, None], h2, h), act
             pad = act.cpu().numpy()
             for i in np.flatnonzero(live):
@@ -186,7 +186,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
                 rec.off = free < disk_min
                 row = {"minutes": round((last - t0) / 60, 1), "tick": tick, "episodes": done, "total": total, "tps": round(total / (last - t0), 1), "restarts": restarts,
                        "disk_free_gb": round(free, 1)}
-                row |= {k: round(v, 3) for k, v in sums.items()} | reward.stats() | ctl.stats() | (learner.stats() if learner is not None else {})
+                row |= {k: round(float(v), 3) for k, v in sums.items()} | reward.stats() | ctl.stats() | (learner.stats() if learner is not None else {})
                 row |= ({"cells": novelty.size, "merged": novelty.merged, "phi_loss": novelty.loss} if novelty is not None else {}) | (coach.stats() if coach is not None else {})
                 if hasattr(env, "deadline_stats"):
                     row["deadlines"] = env.deadline_stats()

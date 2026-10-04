@@ -108,21 +108,22 @@ def test_replay_wraps_credits_only_inside_and_windows_stay_written():
     assert sorted(rp.r_nov[:, 0].tolist()) == list(range(15, 25))
     assert not rp.credit(1, 14, 1.0) and not rp.credit(0, 25, 1.0) and rp.credit(1, 20, 2.0) and float(rp.r_task[0, 1]) == 2.0
     torch.manual_seed(0)
-    b = rp.sample(300, 4, 3, skip=1, later=(1, 5), hot=0.0)
+    b = rp.sample(300, 4, 3, skip=1, later=(1, 5), hot=0.0, margin=0)
     t = b["r_nov"]
     assert bool((t[1:] - t[:-1] == 1).all()) and int(t[0].min()) == 16 and int(t[-1].max()) == 24
     assert torch.equal(b["pad0"][:, 0].long(), (t[0] - 1).long() % 5)
     tt, ok = t[0] + torch.arange(7)[:, None], b["ok"]
     assert torch.equal(ok, tt < 25) and torch.equal(b["cls"][..., 0][ok], tt[ok].half())
-    hot = rp.sample(300, 4, 3, skip=1, later=(1, 5), hot=1.0)
+    hot = rp.sample(300, 4, 3, skip=1, later=(1, 5), hot=1.0, margin=0)
     assert bool((hot["r_task"][2:] == 2.0).any(0).all())
-    assert rp.sample(1, 10, 0) is None
+    assert rp.sample(1, 10, 0, margin=0) is None and rp.sample(1, 4, 0, margin=6) is None
+    assert int(filled(ticks=60, cap=50).sample(300, 4, 0, later=(1, 5), margin=32)["r_nov"][0].min()) == 10 + 1 + 32
 
 
 def test_hindsight_goal_stays_in_life_and_ahead_masked_at_boots():
     rp = filled(ticks=40, cap=40, n=1, boots=(20,))
     torch.manual_seed(0)
-    b = rp.sample(500, 6, 4, skip=2, later=(1, 30), hot=0.0)
+    b = rp.sample(500, 6, 4, skip=2, later=(1, 30), hot=0.0, margin=0)
     s0, goal = b["r_nov"][0], b["goal"][:, 0]
     assert bool(((goal > s0 + 2) | (goal == s0 + 2)).all()) and bool(((s0 + 2 >= 20) | (goal < 20)).all()) and bool((goal <= 39).all())
     assert torch.equal(b["hind"], goal > s0 + 2) and not bool(b["hind"][s0 + 2 == 19].any()) and bool((s0 + 2 == 19).any())
@@ -379,6 +380,31 @@ def test_star_ledger_pays_once_refunds_and_wipes(tmp_path):
     assert run(rw, fake, 0, 40, boot=True, wiped=True) == 0
     rw.save()
     assert Reward(1, fake, {"stars": "objective"}, tmp_path / "l.json").L[0] == 0
+
+
+def test_death_is_a_lives_drop_of_one_outside_boots():
+    fake = Fake(1)
+    rw = Reward(1, fake, {"stars": "objective"})
+
+    def go(lives, ticks, boot=False, black=False):
+        fake.v["lives"][:], fake.v["black"][:] = lives, black
+        return sum(bool(rw(None, np.array([boot and t == 0]), np.array([False]))[3][0]) for t in range(ticks))
+
+    assert go(4, 10) == 0 and go(3, 10) == 1 and go(3, 10) == 0
+    assert go(3, 5, black=True) == 0 and go(2, 10) == 1
+    assert go(1, 10, boot=True) == 0 and go(3, 10) == 0 and go(1, 10) == 0
+
+
+def test_task_return_stops_at_a_death():
+    fake = Fake(1)
+    rw = Reward(1, fake, {"stars": "objective"})
+    died = []
+    for lives in [4] * 10 + [3] * 10:
+        fake.v["lives"][:] = lives
+        died.append(bool(rw(None, np.array([False]), np.array([False]))[3][0]))
+    D, n, cut = died.index(True), 6, torch.tensor(died)
+    G = nstep(torch.ones(19, 1), cut[1:, None], torch.full((14, 1), 100.0), 1.0, n)
+    assert sum(died) == 1 and float(G[D - 3, 0]) == 3 and float(G[D - n - 1, 0]) == n + 100
 
 
 def test_coin_flicker_cannot_farm():
