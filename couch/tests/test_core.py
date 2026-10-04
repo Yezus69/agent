@@ -330,29 +330,40 @@ def test_toy_learner_follows_true_goals_twice_as_often_as_shuffled():
     assert goal >= 2 * shuffled and goal >= fresh[1] + 0.3
 
 
-def credited(spikes, at):
+def credited(spikes, at, wipe=None):
     net, rp, learner = toy()
     star(copy.deepcopy(net), 500, 8, rp)
     b = rp.sample(learner.B, learner.L, learner.ahead, learner.burn, learner.later)
     for k in ("r_task", "r_nov", "cut", "first"):
         b[k].zero_()
     b["r_task"][at] = torch.tensor(spikes)
+    if wipe is not None:
+        b["first"][wipe] = b["cut"][wipe] = True
     x = torch.ones(learner.train, 2 * learner.B, requires_grad=True)
     net.logp = lambda *a: x
     learner.losses(b)[0].backward()
-    return -x.grad[:, :learner.B] * x.numel(), learner.burn
+    return -x.grad[:, :learner.B] * x.numel(), learner
 
 
 def test_the_pad_logged_at_row_t_is_credited_from_the_reward_stored_at_row_t_plus_2():
-    w, bu = credited([1.0] * 16, 12)
+    w, learner = credited([1.0] * 16, 12)
+    bu = learner.burn
     t = 12 - 2 - bu
     assert bool((w.argmax(0) == t).all()) and bool((w[:t + 1].diff(dim=0) > 0).all()) and 1.5 < float(w[t, 0]) < 20
     assert torch.allclose(w[t + 1:], torch.ones_like(w[t + 1:]), atol=1e-4) and torch.allclose(w, w[:, :1].expand_as(w))
 
 
 def test_actor_weights_rise_with_the_advantage_and_are_capped_at_20():
-    w, bu = credited([-1.0] + [float(k) for k in range(14)] + [1000.0], 12)
+    w, learner = credited([-1.0] + [float(k) for k in range(14)] + [1000.0], 12)
+    bu = learner.burn
     assert bool((w[12 - 2 - bu].diff() > 0).all()) and float(w[12 - 2 - bu, 0]) < 1 and float(w.max()) == 20 and float(w[12 - 2 - bu, -1]) == 20
+
+
+def test_the_two_pads_the_pipeline_discards_before_a_new_game_get_no_actor_weight_and_no_say_in_sigma():
+    w, learner = credited([1000.0] * 16, 16, wipe=15)
+    t = 15 - learner.burn
+    assert bool((w[t - 2:t] == 0).all()) and float(w[0, 0]) > 0 and torch.allclose(torch.cat([w[:t - 2], w[t:]]), torch.full((len(w) - 2, 16), float(w[0, 0])))
+    assert float(learner.net.sigma[0]) < 1e-3
 
 
 class Fake:

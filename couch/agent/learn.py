@@ -170,15 +170,18 @@ class Learner:
         ce = -(twohot(G, net.bins)[..., None, :, :] * F.log_softmax(logits.float(), -1)).sum(-1).mean(-2)
         per = (ce * fit).sum((0, 1)) / fit.sum((0, 1)).clamp(min=1)
         lg, hd = net.policy(Y[:tr].detach(), c)
+        keep = two(~(first[bu + 1:bu + tr + 1] | first[bu + 2:bu + tr + 2])).float()
         with torch.no_grad():
-            k = mask.sum((0, 1))
-            m1, m2 = (A * mask).sum((0, 1)) / k.clamp(min=1), (A ** 2 * mask).sum((0, 1)) / k.clamp(min=1)
+            kept = mask * keep[..., None]
+            k = kept.sum((0, 1))
+            m1, m2 = (A * kept).sum((0, 1)) / k.clamp(min=1), (A ** 2 * kept).sum((0, 1)) / k.clamp(min=1)
             self.var = torch.where(k > 0, 0.99 * self.var + 0.01 * m2, self.var)
             net.sigma.copy_((self.var / (1 - 0.99 ** (self.updates + 1))).sqrt())
             adv = net.combine(A, mode)
-            w = adv.exp().clamp(max=20)
-        lp = net.logp(lg, hd, at, pv[:tr])
-        actor, ent = -(w * lp).mean(), net.entropy(lg, hd).mean()
+            w = adv.exp().clamp(max=20) * keep
+        lp, ks = net.logp(lg, hd, at, pv[:tr]), keep.sum().clamp(min=1)
+        actor, ent = -(w * lp).sum() / ks, net.entropy(lg, hd).mean()
+        centred = lambda x: ((x - (x * keep).sum() / ks) * keep).flatten()
         wm, cos = self.world(y, pad, cls, first, b["ok"])
         q = (net.value(logits.detach()).mean(-2) * mask).sum((0, 1)) / mask.sum((0, 1)).clamp(min=1)
         hind = (kind == 0).float()
@@ -187,8 +190,8 @@ class Learner:
         prog = {"prog_loss": pl, "prog_mean": p.mean(), "prog_share": f.abs().sum() / (f.abs().sum() + b["r_task"][P].abs().sum()).clamp(min=1e-9)} if p is not None else {"prog_loss": pl}
         sd = (m2 - m1 ** 2).clamp(min=0).sqrt()
         stats = {"loss_task": per[0], "loss_goal": per[1], "loss_explore": per[2], "q_task": q[0], "q_goal": q[1], "q_explore": q[2], "actor": actor, "ent": ent, "wm": wm,
-                 "adv_task": sd[0], "adv_goal": sd[1], "adv_explore": sd[2], "w_mean": w.mean(), "w_max": w.max(),
-                 "logp_adv": F.cosine_similarity((lp - lp.mean()).detach().flatten(), (adv - adv.mean()).flatten(), 0),
+                 "adv_task": sd[0], "adv_goal": sd[1], "adv_explore": sd[2], "w_mean": w.sum() / ks, "w_max": w.max(),
+                 "logp_adv": F.cosine_similarity(centred(lp.detach()), centred(adv), 0),
                  "option_rows": fit[..., 1].sum() / mask[..., 1].sum().clamp(min=1),
                  "arrival": (arrived[bu + 1:, B:].any(0) * hind).sum() / hind.sum().clamp(min=1), "at_goal": (arrived[bu:bu + tr, B:].float().mean(0) * hind).sum() / hind.sum().clamp(min=1)} | cos | prog
         return per.sum() + actor + wm + pl, stats
