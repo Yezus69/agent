@@ -144,7 +144,7 @@ class Replay:
                                        self.first[t].any(-1).nonzero().flatten().tolist())
                 self.tok[j], self.cls[j], self.h[j] = tok.to(self.dev), cls.view(len(t), n, -1).to(self.dev), (torch.cat([h, y[:-1]]) * ~first[..., None]).half().to(self.dev)
                 h, prev = last, pad[-1]
-        return (self.head - a) / (time.time() - t0)
+        return (self.head - a) / max(time.time() - t0, 1e-6)
 
     def sample(self, B, L, ahead, skip=0, later=(10, 1200), hot=0.25, margin=32):
         with self.lock:

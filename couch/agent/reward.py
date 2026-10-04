@@ -49,15 +49,17 @@ class Reward:
     def check(self, frames, s, tick):
         rl, L = self.relabel, self.L
         self.past.append(frames)
-        base = (L < 0) & (s >= 0)
-        L[base], self.moved[base], self.late = s[base], tick, []
+        self.late = []
         for e, t, v in rl.verdicts:
             self.open[e], self.false, self.dropped = False, self.false + int(v == L[e]), self.dropped + int(v is None)
-            if v is not None and v != L[e]:
-                self.late.append((e, t, v - L[e]))
+            if v is None:
+                self.claimed[e] = -1
+            elif v != L[e]:
+                if L[e] >= 0:
+                    self.late.append((e, t, v - L[e]))
                 L[e], self.moved[e] = v, t
-        want = {e: x for e, t, x in rl.seen if L[e] >= 0 and x != L[e] and t > self.moved[e]}
-        want |= {e: s[e] for e in np.flatnonzero((s >= 0) & (L >= 0) & (s != L) & (s != self.claimed))}
+        want = {e: x for e, t, x in rl.seen if x != L[e] and t > self.moved[e]}
+        want |= {e: s[e] for e in np.flatnonzero((s >= 0) & (s != L) & (s != self.claimed))}
         rl.verdicts, rl.seen = [], []
         for e, x in want.items():
             if not self.open[e]:

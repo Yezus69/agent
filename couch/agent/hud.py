@@ -257,8 +257,7 @@ class Relabel:
         np.savez(self.out / "frames.npz", src=np.array(srcs), jpg=np.frombuffer(b"".join(self.jpgs[k] for k in srcs), np.uint8), off=np.cumsum([0] + [len(self.jpgs[k]) for k in srcs]))
 
     def refit(self, rows, jpgs, current=None):
-        base = [(k, b, json.loads(Path(lj).read_text())) for fz, lj in self.base for k, b in unpack(fz)]
-        base = [(k, b, lab[k]) for k, b, lab in base if k in lab]
+        base = [(k, b, lab[k]) for fz, lj in self.base for lab in [json.loads(Path(lj).read_text())] for k, b in unpack(fz) if k in lab]
         live = [(k, jpgs[k], rows[k]) for k in sorted(rows) if k in jpgs]
         held = np.array([zlib.crc32(k.split(":")[0].encode()) % 5 == 0 for k, _, _ in base] + [j % 5 == 0 for j in range(len(live))])
         X = np.stack([decode(b) for _, b, _ in base + live])

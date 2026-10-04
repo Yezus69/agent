@@ -563,19 +563,27 @@ def taught(tmp_path, teacher, stars, ticks, ledger=None, **kw):
     return rw, rl, paid
 
 
+def test_with_a_teacher_its_first_verdict_is_the_baseline_and_pays_nothing_and_a_later_change_pays_against_it(tmp_path):
+    teacher = Teacher([3, 3], [4, 4])
+    rw, rl, paid = taught(tmp_path, teacher, lambda t: 6 if t < 20 else 4, 40)
+    assert paid == [(24, 0, 22, 1.0)] and rw.L.tolist() == [4] and rw.moved.tolist() == [22] and len(teacher.asked) == 2
+    assert {k: v["stars"] for k, v in rl.rows.items()} == {"live0:0": 3, "live2:0": 3, "live12:0": 4, "live22:0": 4} and (rw.claims, rw.false, rw.gained, rw.refunded) == (2, 0, 1, 0)
+
+
 def test_a_false_star_claim_pays_nothing_and_is_not_resent_while_the_student_keeps_reading_it(tmp_path):
-    teacher = Teacher([0, 0])
+    teacher = Teacher([0, 0], [0, 0])
     rw, rl, paid = taught(tmp_path, teacher, lambda t: 6 * (t >= 10), 60)
-    assert paid == [] and rw.L.tolist() == [0] and [a[0] for a in teacher.asked] == ["2"] and not rw.open[0]
-    assert {k: v["stars"] for k, v in rl.rows.items()} == {"live2:0": 0, "live12:0": 0} and [abs(decode(rl.jpgs[f"live{t}:0"]).mean() - 3 * t) < 2 for t in (2, 12)] == [True, True]
-    assert rw.stats() == {"stars_gained": 0, "stars_refunded": 0, "deaths": 0, "ledger": 0, "claims": 1, "claims_false": 1, "claims_dropped": 0}
+    assert paid == [] and rw.L.tolist() == [0] and [a[0] for a in teacher.asked] == ["2", "2"] and not rw.open[0]
+    assert {k: v["stars"] for k, v in rl.rows.items()} == {"live0:0": 0, "live2:0": 0, "live12:0": 0} and [abs(decode(rl.jpgs[f"live{t}:0"]).mean() - 3 * t) < 2 for t in (2, 12)] == [True, True]
+    assert rw.stats() == {"stars_gained": 0, "stars_refunded": 0, "deaths": 0, "ledger": 0, "claims": 2, "claims_false": 1, "claims_dropped": 0}
 
 
-def test_disagreeing_or_failed_reads_are_retried_once_on_the_same_frames_then_dropped(tmp_path):
-    teacher = Teacher([0, 6], None)
+def test_disagreeing_or_failed_reads_are_retried_once_on_the_same_frames_then_dropped_and_the_reading_is_claimed_again(tmp_path):
+    teacher = Teacher([0, 0], [0, 6], None, [0, 0])
     rw, rl, paid = taught(tmp_path, teacher, lambda t: 6 * (t >= 10), 60)
-    assert paid == [] and rw.L.tolist() == [0] and len(teacher.asked) == 2 and np.array_equal(teacher.asked[0][1], teacher.asked[1][1]) and not rw.open[0]
-    assert (rw.claims, rw.false, rw.dropped) == (1, 0, 1)
+    a = [x[1] for x in teacher.asked]
+    assert paid == [] and rw.L.tolist() == [0] and len(a) == 4 and np.array_equal(a[1], a[2]) and not np.array_equal(a[2], a[3]) and not rw.open[0]
+    assert {"live5:0", "live15:0"} <= set(rl.rows) and rw.claimed.tolist() == [6] and (rw.claims, rw.false, rw.dropped) == (3, 1, 1)
 
 
 def test_a_sampled_label_that_differs_from_the_ledger_opens_a_claim_whose_verdict_moves_the_ledger(tmp_path):
@@ -589,7 +597,7 @@ def test_a_sampled_label_that_differs_from_the_ledger_opens_a_claim_whose_verdic
 def test_a_confirmed_claim_pays_at_its_row_or_the_newest_row_moves_the_ledger_and_keeps_the_ticks_up_to_it(tmp_path, monkeypatch):
     import couch.agent.play as play
 
-    net, fake, teacher, clock = small((5, 2)), Fake(2), Teacher([1, 1], [2, 2], hold=(1,)), [-1]
+    net, fake, teacher, clock = small((5, 2)), Fake(2), Teacher([0, 0], [0, 0], [1, 1], [2, 2], hold=(3,)), [-1]
     net.tokens.fit(torch.randn(500, 8))
     rw, rp = Reward(2, fake, {"stars": "objective"}, relabel=Relabel(teacher, "{n}", [], tmp_path / "hud", rate=0.0, calls=0), sure=3, agree=1), ring(tmp_path)
 
@@ -605,7 +613,7 @@ def test_a_confirmed_claim_pays_at_its_row_or_the_newest_row_moves_the_ledger_an
     env = SimpleNamespace(n=2, frame_hw=(32, 48), factors=[5, 2], step=step, dones=lambda: np.full(2, clock[0] == 0), live=lambda: np.ones(2, bool))
     monkeypatch.setattr(play, "Eyes", lambda *a, **kw: eyes)
     assert play.fly(env, tmp_path, 1, net, rw, replay=rp, device="cpu")["ticks"] == 47
-    assert rw.L.tolist() == [1, 2] and rw.moved.tolist() == [17, 22] and set(rw.relabel.rows) == {"live7:0", "live17:0", "live12:1", "live22:1"}
+    assert rw.L.tolist() == [1, 2] and rw.moved.tolist() == [17, 22] and set(rw.relabel.rows) == {f"live{t}:{e}" for e in (0, 1) for t in (0, 2)} | {"live7:0", "live17:0", "live12:1", "live22:1"}
     assert sorted(p.name for p in (tmp_path / "stars").iterdir()) == ["e00_000000017.npz", "e01_000000045.npz"]
     for e, z, t0, v in ((0, 17, 0, 1), (1, 45, 26, 2)):
         d = np.load(tmp_path / "stars" / f"e{e:02d}_{z:09d}.npz")
