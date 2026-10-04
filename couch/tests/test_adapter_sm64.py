@@ -307,8 +307,8 @@ def lockstep(tmp_path, monkeypatch):
     monkeypatch.setattr(fl.sm64_process, "kill_children_with_parent", lambda: None)
     monkeypatch.setattr(fl.sm64_process, "PORTS", None)
 
-    def make(shards=1):
-        fleet = fl.make(2, tmp_path, 7, shards=shards, framebuffer=(6, 4), adapters=(0,), prefix=(1, 1))
+    def make(shards=1, prefix=(1, 1)):
+        fleet = fl.make(2, tmp_path, 7, shards=shards, framebuffer=(6, 4), adapters=(0,), prefix=prefix)
         fleets.append(fleet)
         return fleet
 
@@ -316,6 +316,24 @@ def lockstep(tmp_path, monkeypatch):
     for fleet in fleets:
         if any(p.is_alive() for p in fleet.procs):
             fleet.close()
+
+
+def test_the_boot_prefix_presses_random_buttons_but_never_start(lockstep, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from couch.adapter import sm64_rt as rt
+
+    make, sims = lockstep
+    make(prefix=(200, 200))
+    assert len(sims) == 2 and all(len(s.pads) == 200 and not any(p[4] for p in s.pads) and any(p[1] == 2 for p in s.pads) for s in sims)
+    sent = []
+    monkeypatch.setattr(rt.Sm64, "__init__", lambda self, *a, **kw: setattr(self, "proc", SimpleNamespace(sock=None)) or setattr(self, "repeat", 3))
+    monkeypatch.setattr(rt.Sm64, "_send", lambda self, sx, sy, buttons, repeat: sent.append(buttons))
+    monkeypatch.setattr(rt.Sm64, "get_frame", lambda self: None)
+    monkeypatch.setattr(rt.RtGame, "close", lambda self: None)
+    with pytest.raises(AttributeError):
+        rt.RtGame(tmp_path, 7, prefix=(200, 200))
+    assert len(sent) == 200 and not any(b & 0x1000 for b in sent) and any(b & 0x8000 for b in sent)
 
 
 @pytest.mark.parametrize("failure", ["send", "recv"])

@@ -54,7 +54,7 @@ class RtGame:
             rng = np.random.default_rng(seed)
             for _ in range(int(rng.integers(prefix[0], prefix[1] + 1))):
                 sx, sy = stick_xy(int(rng.integers(25)))
-                pad = int(masks @ rng.integers(2, size=len(masks)))
+                pad = int(masks @ rng.integers(2, size=len(masks))) & ~int(MASKS[BUTTONS.index("START")])
                 self.sim._send(sx, sy, pad, self.sim.repeat)
                 self.sim.get_frame()
             self.sock = self.sim.proc.sock

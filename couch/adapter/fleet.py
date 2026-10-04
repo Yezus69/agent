@@ -106,6 +106,7 @@ def _work(k, lo, hi, n, run_dir, seed, framebuffer, adapters, exe, prefix, cols,
         a = np.zeros((prefix[1], m, 15), np.int64)
         a[:, :, cols] = rng.integers(0, factors, (prefix[1], m, len(factors)))
         a[:, :, cols[1:]] *= 2
+        a[:, :, 1 + BUTTONS.index("START")] = 0
 
         def play(j):
             for t in range(ks[j]):
