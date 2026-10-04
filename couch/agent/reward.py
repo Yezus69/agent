@@ -1,5 +1,6 @@
 import json
 import os
+import time
 from collections import deque
 from pathlib import Path
 
@@ -46,10 +47,8 @@ class Reward:
         self.lives, self.deaths = np.where(boot, -1, np.where(now >= 0, now, self.lives)), self.deaths + int(died.sum())
         return delta.astype(np.float32), np.stack([self.val[k] for k in COUNTERS], 1), died
 
-    def check(self, frames, s, tick):
-        rl, L = self.relabel, self.L
-        self.past.append(frames)
-        self.late = []
+    def settle(self):
+        rl, L, self.late = self.relabel, self.L, []
         for e, t, v in rl.verdicts:
             self.open[e], self.false, self.dropped = False, self.false + int(v == L[e]), self.dropped + int(v is None)
             if v is None:
@@ -58,14 +57,29 @@ class Reward:
                 if L[e] >= 0:
                     self.late.append((e, t, v - L[e]))
                 L[e], self.moved[e] = v, t
+        rl.verdicts = []
+        return self.late
+
+    def check(self, frames, s, tick):
+        rl, L = self.relabel, self.L
+        self.past.append(frames)
+        self.settle()
         want = {e: x for e, t, x in rl.seen if x != L[e] and t > self.moved[e]}
         want |= {e: s[e] for e in np.flatnonzero((s >= 0) & (s != L) & (s != self.claimed))}
-        rl.verdicts, rl.seen = [], []
+        rl.seen = []
         for e, x in want.items():
             if not self.open[e]:
                 self.open[e], self.claimed[e], self.claims = True, x, self.claims + 1
                 rl.claim(e, [(tick - len(self.past) + 1, self.past[0][e]), (tick, frames[e])])
         return np.zeros(len(s))
+
+    def drain(self, wait=60.0):
+        late, t0 = [], time.time()
+        while self.open.any() and time.time() - t0 < wait:
+            time.sleep(0.05)
+            self.relabel.step(True)
+            late += self.settle()
+        self.late = late
 
     def save(self):
         if self.path:

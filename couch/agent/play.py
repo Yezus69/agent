@@ -142,6 +142,11 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
             (run / "ck").mkdir(exist_ok=True)
             shutil.copyfile(save, run / "ck" / f"policy_{round(seconds / 60):04d}.pt")
 
+    def credit(r):
+        for e, t, p in [(e, replay.pay(e, t, p), p) for e, t, p in reward.late] + [(i, tick, r[i]) for i in np.flatnonzero(r > 0)]:
+            if p > 0:
+                rec.star(replay, e, t - PIECE + 1, t)
+
     frames = env.step(pad).copy()
     d = env.dones()
     if learner is not None:
@@ -196,9 +201,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
                 frames = env.step(pad).copy()
             if ready and replay is not None:
                 replay.add(tick, tok, cls, env.executed_actions() if hasattr(env, "executed_actions") else act, cnt, dm | fresh, r, ri, h[0], jp)
-                for e, t, p in [(e, replay.pay(e, t, p), p) for e, t, p in reward.late] + [(i, tick, r[i]) for i in np.flatnonzero(r > 0)]:
-                    if p > 0:
-                        rec.star(replay, e, t - PIECE + 1, t)
+                credit(r)
             h, prev = torch.where(lv[None, :, None], h2, h), act
             for i in np.flatnonzero(live):
                 rec.add(i, etick[i], f"c{counts[i, 0]}s{counts[i, 1]}", pad[i], jp[i], prog[i])
@@ -235,6 +238,9 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
             learner.close()
         if review is not None:
             review.close()
+        reward.drain()
+        if ready and replay is not None:
+            credit(np.zeros(n))
         for i in range(n):
             rec.close(i, {"ticks": int(etick[i]), "censored": True})
         rec.saver.shutdown()
