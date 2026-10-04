@@ -21,6 +21,13 @@ def nstep(r, stop, v, gamma, n):
     return g + live * gamma ** n * v
 
 
+def credit(r, stop, v, gamma, tr, lam=0.95):
+    d, A = r + gamma * ~stop * v[1:] - v[:-1], [torch.zeros_like(v[0])]
+    for t in reversed(range(len(d))):
+        A.append(d[t] + gamma * lam * ~stop[t] * A[-1])
+    return torch.stack(A[:0:-1])[1:tr + 1]
+
+
 def twohot(x, bins):
     x = symlog(x).clamp(bins[0], bins[-1])
     i = torch.searchsorted(bins, x.contiguous()).clamp(1, len(bins) - 1)
@@ -142,10 +149,10 @@ class Learner:
         stop = torch.stack([two(b["cut"][P]), two(first[P]) | arrived[P], two(first[P])], -1)
         Y, at, pv = two(torch.cat([y, y2])), two(pad[bu:bu + tr]), two(prev[bu:L])
         with torch.no_grad():
-            lg, hd = net.policy(Y[n:], c)
-            a = net.sample(lg.expand(4, *lg.shape), hd.expand(4, *hd.shape), pv[n:].expand(4, *pv[n:].shape), self.gen)
-            v = net.value(net.q(Y[n:], a, c, self.target)).amin(-2).mean(0)
-            G = nstep(r, stop, v, self.gamma, n)
+            lg, hd = net.policy(Y, c)
+            a = net.sample(lg.expand(4, *lg.shape), hd.expand(4, *hd.shape), pv.expand(4, *pv.shape), self.gen)
+            v = net.value(net.q(Y, a, c, self.target)).amin(-2).mean(0)
+            G, A = nstep(r, stop, v[n:], self.gamma, n), credit(r, stop, v, self.gamma, tr)
             C, sg = self.commit, stop[:, B:, 1]
             Yc, cc = Y[C:C + tr, B:], c[B:]
             lg, hd = net.policy(Yc, cc)
@@ -162,25 +169,26 @@ class Learner:
         logits = net.q(Y[:tr], at, c)
         ce = -(twohot(G, net.bins)[..., None, :, :] * F.log_softmax(logits.float(), -1)).sum(-1).mean(-2)
         per = (ce * fit).sum((0, 1)) / fit.sum((0, 1)).clamp(min=1)
-        Yd = Y[:tr].detach()
-        lg, hd = net.policy(Yd, c)
+        lg, hd = net.policy(Y[:tr].detach(), c)
         with torch.no_grad():
-            cand = torch.cat([net.candidates(lg, hd, pv[:tr], K, self.gen), at[None]])
-            adv = net.advantage(Yd, cand, c)
-            var = (adv ** 2 * mask).sum((0, 1, 2)) / ((K + 1) * mask.sum((0, 1))).clamp(min=1)
-            self.var = torch.where(mask.sum((0, 1)) > 0, 0.99 * self.var + 0.01 * var, self.var)
+            k = mask.sum((0, 1))
+            m1, m2 = (A * mask).sum((0, 1)) / k.clamp(min=1), (A ** 2 * mask).sum((0, 1)) / k.clamp(min=1)
+            self.var = torch.where(k > 0, 0.99 * self.var + 0.01 * m2, self.var)
             net.sigma.copy_((self.var / (1 - 0.99 ** (self.updates + 1))).sqrt())
-            wts = F.softmax(net.combine(adv, mode), 0)
-        E = lambda x: x.expand(K + 1, *x.shape)
-        ent = net.entropy(lg, hd).mean()
-        actor = -(wts * net.logp(E(lg), E(hd), cand, E(pv[:tr]))).sum(0).mean() - 0.003 * ent
+            adv = net.combine(A, mode)
+            w = adv.exp().clamp(max=20)
+        lp = net.logp(lg, hd, at, pv[:tr])
+        actor, ent = -(w * lp).mean(), net.entropy(lg, hd).mean()
         wm, cos = self.world(y, pad, cls, first, b["ok"])
         q = (net.value(logits.detach()).mean(-2) * mask).sum((0, 1)) / mask.sum((0, 1)).clamp(min=1)
         hind = (kind == 0).float()
         got = self.review.batch(128) if self.review is not None else None
         pl = ranking(net.progress, *(v.to(self.dev, non_blocking=True) for v in got)) if got is not None else torch.zeros((), device=self.dev)
         prog = {"prog_loss": pl, "prog_mean": p.mean(), "prog_share": f.abs().sum() / (f.abs().sum() + b["r_task"][P].abs().sum()).clamp(min=1e-9)} if p is not None else {"prog_loss": pl}
+        sd = (m2 - m1 ** 2).clamp(min=0).sqrt()
         stats = {"loss_task": per[0], "loss_goal": per[1], "loss_explore": per[2], "q_task": q[0], "q_goal": q[1], "q_explore": q[2], "actor": actor, "ent": ent, "wm": wm,
+                 "adv_task": sd[0], "adv_goal": sd[1], "adv_explore": sd[2], "w_mean": w.mean(), "w_max": w.max(),
+                 "logp_adv": F.cosine_similarity((lp - lp.mean()).detach().flatten(), (adv - adv.mean()).flatten(), 0),
                  "option_rows": fit[..., 1].sum() / mask[..., 1].sum().clamp(min=1),
                  "arrival": (arrived[bu + 1:, B:].any(0) * hind).sum() / hind.sum().clamp(min=1), "at_goal": (arrived[bu:bu + tr, B:].float().mean(0) * hind).sum() / hind.sum().clamp(min=1)} | cos | prog
         return per.sum() + actor + wm + pl, stats

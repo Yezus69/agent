@@ -162,6 +162,8 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
             due = (held <= 0) | d | ~live
             held = np.where(due, commit, held) - 1
             lv = torch.as_tensor(live, device=dev)
+            if learner is not None:
+                act = torch.where(torch.rand(n, 1, device=dev, generator=gen) < 0.2, net.sample(*net.prior.expand(n, -1).split([sum(net.factors), len(net.factors)], -1), prev, gen), act)
             act = torch.where(torch.as_tensor(due, device=dev)[:, None] & lv[:, None], act, prev)
             if ready and replay is not None:
                 replay.add(tick, tok, cls, act, cnt, dm | fresh, w | died, r, ri, h[0], up, died)

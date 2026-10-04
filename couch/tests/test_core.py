@@ -330,6 +330,31 @@ def test_toy_learner_follows_true_goals_twice_as_often_as_shuffled():
     assert goal >= 2 * shuffled and goal >= fresh[1] + 0.3
 
 
+def credited(spikes, at):
+    net, rp, learner = toy()
+    star(copy.deepcopy(net), 500, 8, rp)
+    b = rp.sample(learner.B, learner.L, learner.ahead, learner.burn, learner.later)
+    for k in ("r_task", "r_nov", "cut", "first"):
+        b[k].zero_()
+    b["r_task"][at] = torch.tensor(spikes)
+    x = torch.ones(learner.train, 2 * learner.B, requires_grad=True)
+    net.logp = lambda *a: x
+    learner.losses(b)[0].backward()
+    return -x.grad[:, :learner.B] * x.numel(), learner.burn
+
+
+def test_the_pad_logged_at_row_t_is_credited_from_the_reward_stored_at_row_t_plus_2():
+    w, bu = credited([1.0] * 16, 12)
+    t = 12 - 2 - bu
+    assert bool((w.argmax(0) == t).all()) and bool((w[:t + 1].diff(dim=0) > 0).all()) and 1.5 < float(w[t, 0]) < 20
+    assert torch.allclose(w[t + 1:], torch.ones_like(w[t + 1:]), atol=1e-4) and torch.allclose(w, w[:, :1].expand_as(w))
+
+
+def test_actor_weights_rise_with_the_advantage_and_are_capped_at_20():
+    w, bu = credited([-1.0] + [float(k) for k in range(14)] + [1000.0], 12)
+    assert bool((w[12 - 2 - bu].diff() > 0).all()) and float(w[12 - 2 - bu, 0]) < 1 and float(w.max()) == 20 and float(w[12 - 2 - bu, -1]) == 20
+
+
 class Fake:
     def __init__(self, n):
         self.v = {"coins": np.full(n, -1), "stars": np.full(n, -1), "lives": np.full(n, 4), "health": np.full(n, 8), "black": np.zeros(n, bool), "shown": np.ones((n, 4), bool)}
