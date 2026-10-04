@@ -1,5 +1,6 @@
 import copy
 import itertools
+import json
 import math
 import threading
 import time
@@ -619,6 +620,31 @@ def test_a_confirmed_claim_pays_at_its_row_or_the_newest_row_moves_the_ledger_an
         d = np.load(tmp_path / "stars" / f"e{e:02d}_{z:09d}.npz")
         assert d["tick"][-1] == z and t0 <= d["tick"][0] <= t0 + 1 and np.array_equal(np.diff(d["tick"]), np.ones(len(d["tick"]) - 1)) and d["r_task"].tolist() == [0] * (len(d["tick"]) - 1) + [v]
     assert rp.r_task[:, 0].abs().sum() == 0 and rp.r_task[:, 1].nonzero().flatten().tolist() == [45 % 20] and float(rp.r_task[45 % 20, 1]) == 2
+
+
+def test_a_claim_open_at_a_stop_is_paid_at_its_own_row_before_the_checkpoint_is_written(tmp_path, monkeypatch):
+    import couch.agent.play as play
+
+    net, fake, teacher, clock = small((5, 2)), Fake(2), Teacher([0, 0], [0, 0], [1, 1], hold=(2,)), [-1]
+    net.tokens.fit(torch.randn(500, 8))
+    rw, rp = Reward(2, fake, {"stars": "objective"}, tmp_path / "ledger.json", Relabel(teacher, "{n}", [], tmp_path / "hud", rate=0.0, calls=0), sure=3, agree=1), ring(tmp_path)
+
+    def step(pad):
+        clock[0] += 1
+        fake.v["stars"][:] = int(clock[0] >= 15), 0
+        if clock[0] == 20:
+            (tmp_path / "STOP").touch()
+            threading.Timer(0.5, teacher.release).start()
+        return np.full((2, 32, 48, 3), clock[0], np.uint8)
+
+    env = SimpleNamespace(n=2, frame_hw=(32, 48), factors=[5, 2], step=step, dones=lambda: np.full(2, clock[0] == 0), live=lambda: np.ones(2, bool))
+    monkeypatch.setattr(play, "Eyes", lambda *a, **kw: eyes)
+    t0 = time.time()
+    assert play.fly(env, tmp_path, 1, net, rw, tiny(2), Learner(copy.deepcopy(net), rp, **KW), rp, save=tmp_path / "policy.pt", device="cpu")["ticks"] == 20 and time.time() - t0 < 30
+    saved = torch.load(tmp_path / "replay.pt", weights_only=False)
+    assert json.loads((tmp_path / "ledger.json").read_text()) == [1, 0] and saved["head"] == 20 and saved["r_task"][:, 0].nonzero().flatten().tolist() == [17] and float(saved["r_task"][17, 0]) == 1
+    z = np.load(tmp_path / "stars" / "e00_000000017.npz")
+    assert sorted(p.name for p in (tmp_path / "stars").iterdir()) == ["e00_000000017.npz"] and z["tick"].tolist() == list(range(18)) and z["r_task"].tolist() == [0] * 17 + [1]
 
 
 def test_key_frames_hold_40_to_48_at_least_two_seconds_apart():

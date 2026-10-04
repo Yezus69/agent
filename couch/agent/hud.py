@@ -203,7 +203,7 @@ class Relabel:
     def ask(self, batch):
         return self.s2.ask(self.prompt.format(n=len(batch)), [np.asarray(sheet([decode(b) for _, _, b in batch]))], key="hud")
 
-    def step(self):
+    def step(self, final=False):
         now = time.time()
         for job in [j for j in self.jobs if j[0].done()]:
             self.jobs.remove(job)
@@ -236,6 +236,8 @@ class Relabel:
             batch, tries = self.claims.popleft()
             self.jobs.append((self.ask(batch), batch, tries))
             self.asked.append(now)
+        if final:
+            return
         while len(self.sent) < self.calls and len(self.pool) >= self.per:
             batch = [self.pool.popleft() for _ in range(self.per)]
             self.jobs.append((self.ask(batch), batch, None))
