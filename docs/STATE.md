@@ -91,13 +91,36 @@ must be single-frame; sink cells pay 0, toward cells pay every episode without c
 creation. What the Director did well: it found the moat, the perimeter slopes and a lobby corner as sinks from frontier(common), and
 rewrote the castle event from real frames.
 
-## x2 (LAUNCHED 2026-10-03 17:56 CDT, 120 min): the same question with the harness fixed
-runs/x2/launch.sh, REAL (GPU 1) vs SHUF (GPU 2), 12 envs, seed 202, fresh weights, no goals, same seed events. Watcher runs/x2/watch.py
-every 10 min. Kill at minute 60 unless, over the last 30 min of completed episodes, REAL swim share <= SHUF - 0.15 or REAL castle
-entries >= 8 and >= 1.5x SHUF. Expected at minute 120: REAL swim share < 0.30 vs SHUF ~0.50, REAL share of grounds time within 1,500
-units of the door 2x SHUF, castle entries REAL >= 1.5x SHUF. Odds (mine): swim separation 55%; castle >= 1.5x 35%; nothing 35%.
+## x2 (17:56-19:56, 120 min, the same question with the harness fixed): S2 changed behaviour, by paying for drowning
+REAL vs SHUF, 12 envs, seed 202, fresh weights, no goals. Its minute-60 rule passed on swim share (0.485 vs 0.677). At minute 81:
+episodes with a castle entry REAL 10/48 vs SHUF 6/57 (+0.10, CI [-0.04, 0.24]); course 0; 6,887 S2 calls -> 51 credits of +0.05.
+An independent check of the traces: in e1, x1 and x2 NO episode came within 1,500 units of the door before its first death; every
+approach followed a death (dying respawns Mario at the door). REAL died 1.39 times per episode vs 0.83: the bridge, mat and hall
+credits were collected after the respawn, so the event reward reinforced dying. Looked at: REAL walks ~4 min, drowns, respawns at the
+porch, enters; SHUF swims the whole episode. Throughput audit: 110-131 ticks/s while learning (350-480 frozen); causes: OMP workers
+spin-waiting (4-5 cores per arm), the ring lock held during an 80 MB gather, actor and learner on one GPU, the replay ratio cap.
+Pointing probe: S2 boxes the castle door correctly when it is on screen (5% of own frames), fails on the lobby's star door (4/18).
+
+## Owner's redirect (2026-10-03 evening) and the design it implies (NOT built)
+Owner: the event list, the Director's notes and the promise labels are a dictionary in files that is looked up at run time; that is
+not a trained agent, it will not carry to a boss fight, to all 120 stars or to another game, and old mechanisms are not to be
+resurrected. Knowledge must end in the system's trained weights; learning means more backprop.
+What follows (Fable): the one thing a teacher has to give a reinforcement learner is JUDGMENT of the learner's own attempts; the rest
+is backprop. So System 2 becomes a judge and nothing else: it is shown pairs of short clips of the agent's own play (from the replay,
+on-policy, some from matched situations) with the brief and answers which is better for the player's objective. A reward network on
+the belief state is trained on those preferences (Bradley-Terry over clip sums); the critic and actor are trained on that reward plus
+the game's own counters, with a death ending the return; the replay is re-scored as the reward network improves (the learner already
+recomputes its streams at sample time). No events, Director, notes, promise labels or second look; nothing S2 wrote is read at run
+time; with S2 off the agent keeps what it learned. This is preference-based RL (Christiano et al. 2017 learned Atari and locomotion
+behaviours from a few thousand human judgments); the Clerk can give that many per hour. In today's design round Sol proposed this
+family and I dropped it for the event list. Unknown, measure first: S2's accuracy on clip pairs (coarse differences are likely
+fine: strips 0.90-0.98; fine differences were 0.59 on single frames) and whether on-policy re-judging outruns exploitation.
+More backprop: one network that is never reset, learner on its own GPU at 7-10 updates/s with 24 envs, world-model head trained on
+every tick; imagination behind G-IMAG.
 
 ## Open
+0. Build the judge + reward network above and delete coach.py's event/promise machinery; first gate: preference accuracy on clip pairs
+   from existing films against telemetry.
 1. Goal-following in SM64 (G-GOAL). Next cheapest tests: far goals only; a critic over held pads (semi-MDP, the form that measured
    42% vs 12%); longer training. Until it passes, exploration is promise-weighted novelty.
 2. Imagination (G-IMAG): add imagined branches only if a three-arm test (replay / + imagination / + imagination with shuffled model
