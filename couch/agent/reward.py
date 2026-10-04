@@ -73,9 +73,9 @@ class Reward:
                 rl.claim(e, [(tick - len(self.past) + 1, self.past[0][e]), (tick, frames[e])])
         return np.zeros(len(s))
 
-    def drain(self, wait=60.0):
-        late, t0 = [], time.time()
-        while self.open.any() and time.time() - t0 < wait:
+    def drain(self):
+        late = []
+        while self.open.any():
             time.sleep(0.05)
             self.relabel.step(True)
             late += self.settle()
