@@ -117,12 +117,25 @@ time; with S2 off the agent keeps what it learned. This is preference-based RL (
 behaviours from a few thousand human judgments); the Clerk can give that many per hour. In today's design round Sol proposed this
 family and I dropped it for the event list. Unknown, measure first: S2's accuracy on clip pairs (coarse differences are likely
 fine: strips 0.90-0.98; fine differences were 0.59 on single frames) and whether on-policy re-judging outruns exploitation.
+MEASURED the same evening (260 pairs of 6-second own clips, truth from telemetry): the judge is NOT usable as a dense reward.
+gpt-6-luna: coarse situation pairs 48%, navigation 60%, water 80%, death 67%, a false preference on 68% of no-difference pairs,
+order-swap consistency 54% (it favours the second clip). gpt-6.1-sol: 35 of 36 right when it commits, but answers "same" on 38% of
+coarse, 50% of navigation and 81% of water pairs. Looked at: progress that is not visible in the frames (distance behind a hill,
+a camera jammed on a wall) cannot be judged by anyone; lives on the HUD leak history. Four measurements today agree: S2 recognises
+clear OUTCOMES (strips 0.90-0.98; sol 35/36) and never fine progress. So the dense signal cannot come from S2 in any form; it has to
+come from the agent's own experience. The one learning result that moved today is of that kind: goal-following from hindsight on own
+play went from nothing to 0.360 vs 0.221 after 50 minutes of offline training of a 6.8M network.
+Proposed next (owner has not approved): put the compute into S1's self-supervised competence on one never-reset network (reach any
+remembered state: option critic + commit acting online; predict consequences; far more updates), and keep S2 only as an outcome
+recogniser with the stronger model's committed answers, distilled into a reward network, to say which reached states are worth
+returning to and extending. No lists or notes. No known method learns an arbitrary sparse-reward 3D game in hours without
+demonstrations; this is research, not a schedule.
 More backprop: one network that is never reset, learner on its own GPU at 7-10 updates/s with 24 envs, world-model head trained on
 every tick; imagination behind G-IMAG.
 
 ## Open
-0. Build the judge + reward network above and delete coach.py's event/promise machinery; first gate: preference accuracy on clip pairs
-   from existing films against telemetry.
+0. Delete coach.py's event/promise/Director machinery (owner). Decide with the owner: S1 self-supervised competence first (goal
+   gate with the option critic online), S2 reduced to committed outcome judgments from the stronger model.
 1. Goal-following in SM64 (G-GOAL). Next cheapest tests: far goals only; a critic over held pads (semi-MDP, the form that measured
    42% vs 12%); longer training. Until it passes, exploration is promise-weighted novelty.
 2. Imagination (G-IMAG): add imagined branches only if a three-arm test (replay / + imagination / + imagination with shuffled model
