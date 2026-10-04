@@ -43,7 +43,9 @@ castle in view (detect: Phi from a frozen snapshot rises while the telemetry doo
 One network, never reset: frozen DINOv3 patches -> fixed PCA-64 tokens -> conv eye -> GRU-512 belief; actor; twin two-hot critics with
 four reward streams: task (the game's own counters, 0.9997), goal (-0.01 per tick until arrival at a hindsight goal, 0.9995), explore
 (novelty, 0.99), prog (Phi differences, 0.99); world-model head. Replay ring of all own experience, learner thread on the second GPU
-(24 envs: 430-510 env-ticks/s, 7 updates/s of 32 x 80 ticks). Mode weights over the streams: task mode (1, 0, 0.3, 1).
+(24 envs: 410-510 env-ticks/s, 6.5-7 updates/s of 32 x 80 ticks). Mode weights over the streams: task mode (1, 0, 0.3, 1).
+Acting while learning: the best of 16 candidate pads by the held-pad critics, held 8 ticks; a game restarts when the env's best
+progress has not risen for 120 s (`--stall`).
 The oracle bench (branch `diag-oracle` in worktree .claude/worktrees/agent-a926f4475d61d45c2, NEVER merged, never a result):
 `--oracle` pays Phi(t+1) - Phi(t) from telemetry (1 at the castle door, 2 at the Bob-omb painting, 3 at the summit; -Phi on dying).
 It measures the learner alone; run it before blaming System 2. Episode-end Phi and castle-entry share per 10 minutes:
@@ -57,21 +59,39 @@ It measures the learner alone; run it before blaming System 2. Episode-end Phi a
   38%, 33%, 39%, 33%. Better, then flat: with discount 0.9997 the sum of progress differences telescopes to "where I end up minus
   where I am" and the advantage of climbing cancels (task Q drifted to -0.10).
 - h3, the same with the progress reward on a 0.99 discount: episode-end Phi 0.26, 0.32, 0.59, 0.74, 0.63, 0.89, 1.02, 1.11 per
-  10 minutes (door = 1.0); castle 8%, 25%, 44%, 55%, 33%, 52%, 67%, 57%; course entries in 3%, 7% and 10% of episodes in three of
-  the last five windows (the first course entries of this architecture; oracle reward, so not a result); task Q stays near 0;
-  still rising at minute 80; deaths 0.6-1.1 per episode; actor entropy flat near 2.82 and corr(log pi, advantage) about 0.01,
-  so the actor is still slow.
+  10 minutes; castle entry 8% -> 57-67%, a course entry in 3-10% of late episodes; task Q stays near 0. BUT only 3.8% of episodes
+  enter the castle before any death (0.78 deaths per episode): the rise is drowning, the respawn at the door and a learned walk
+  inside. The best Phi in the first 60 s of an episode did not improve (0.32, 0.36, 0.36, 0.36 per 20 minutes; a straight run to
+  the door takes 15 s). One attempt at that run per 9000-tick episode, then 40-50% of all ticks in the moat: about 213 attempts
+  in 80 minutes. The learner is still NOT a fast hill-climber, and its practice is in the wrong place.
+- h4 (04:03-05:43): `--stall 120`: an env whose best progress has not risen by 0.02 for 120 s starts a new game at once (the
+  fleet boots the new game in the background and swaps it in). About 600 episodes in 50 minutes and no gain: best Phi by tick 100 / 200 / 300 stayed
+  0.16-0.19 / 0.22-0.25 / 0.27-0.29, median ticks to Phi 0.3 stayed 380-490 (a directed run needs about 50), door before a
+  death about 1%; the same flat numbers hold for h3 and for x3 real. The actor was not learning which stick direction pays
+  (corr(log pi, advantage) 0.01-0.02 in every run). More attempts were not the missing piece.
+- h5 (05:23-06:10): search at decision time. Every critic head scores the logged pad HELD for 8 ticks (C-step return plus a
+  bootstrap that evaluates the acting rule), and acting plays the best of 16 candidates (half actor, half fresh prior) for 8
+  ticks (`--pick 16 --commit 8`); the actor distils the picks. A stream that has never paid is gated out of the sums (its
+  normalised critic noise had the same weight as the paying stream; this hit x3 real). Per 10 minutes: median ticks to Phi 0.3
+  240, 48, 54, 43, 40; best Phi by tick 100: 0.22, 0.44, 0.45, 0.52, 0.55; by tick 300: 0.36, 0.53, 0.55, 0.58, 0.61; door
+  before a death 0%, 1%, 4%, 1%, 12%; actor entropy 2.8 -> 1.66. The directed run is learned within 10-20 minutes. What is
+  left on the bench is the moat: the Euclidean oracle pulls straight into the water beside the bridge (swim share 0.3-0.4).
+  Decisions come every 0.8 s; a commit length chosen per option is the general form and is not built.
 Kept from before: goal-following gate G-GOAL not passed (0.36 vs 0.22 with an 8-tick commit; goals stay off); a death (HUD lives
 down by one) ends the task return; the HUD reader gave one false death in a dialog box (h1).
-Tests: 52 CPU tests incl. two toy learning tests (task 0.76; goal 0.54 vs 0.14 shuffled). Size: couch/agent 1,518 lines, scripts/play.py 244.
+Tests: 59 CPU tests incl. two toy learning tests (task 0.77; goal 0.54 vs 0.14 shuffled).
 
 ## Open
-1. x3 (runs/x3, `launch.sh real|shuf <minutes>`, watch.py): the first live run of the review loop, real labels vs labels permuted
-   within each call. REAL started 02:03 on 2026-10-04 (minute 16: 37 reviews done, 0 failed, 1,436 labels, held-out pair
-   accuracy 0.80, Phi paid); SHUF follows. Expected: pre-death closest approach to the door and castle entries without a prior
-   death better than the control, odds 40%; a course entry within 2 h, 10%. Look at the sheets for camping before believing Phi.
-2. System 1 is still slow on the bench. Next on the bench, one at a time: AWR temperature, the oracle paid through the prog stream
-   instead of the gamma hack, a longer run to saturation.
+1. x3 real (02:03-04:03, the first live run of the review loop, 24 task-mode envs, no stall restart): mechanically sound (302
+   reviews, 0 failed, 11,900 labels, held-out pair accuracy 0.81, 2 points of the Codex week) and NO effect on play: true
+   episode-end progress flat near 0.2, castle entry in 7.4% of episodes (0.9% before a death), no course entry. Looked at: a fast
+   approach in the first 40 s, a fall into the moat beside the bridge, 14 minutes of swimming with Phi 0.00-0.16. The shuffled arm
+   was not run: while the learner cannot climb even the oracle from the start, the control cannot inform. Rerun real vs shuffled
+   (`runs/x3/launch.sh real|shuf <minutes>`, now with `--stall 120`) once the bench shows castle entries before a death.
+2. x3 real v2 (from 06:10): the same review loop with `--pick 16 --commit 8 --stall 120` and the empty-stream gate. Expected:
+   median ticks to true Phi 0.3 below 300 by minute 60 (v1 about 700), castle entries before a death above 5% (v1 0.9%),
+   odds 50%; a course entry within 2 h, 10%. Then the shuffled arm. Bench next: option length chosen by the picker; the
+   oracle paid through the prog stream instead of the discount hack; a geodesic potential is not worth building.
 3. Phi is single-frame; a short temporal context may remove the camera-view component. The reviewer could also name the next
    objective in words (a later layer: language-conditioned goals from hindsight labels); not built.
 4. hud.py still hard-codes SM64's counters; the lives reader misfires in dialog boxes.
