@@ -83,6 +83,14 @@ Kept from before: goal-following gate G-GOAL not passed (0.36 vs 0.22 with an 8-
 down by one) ends the task return; the HUD reader gave one false death in a dialog box (h1).
 Tests: 59 CPU tests incl. two toy learning tests (task 0.77; goal 0.54 vs 0.14 shuffled).
 
+## Verified (do not re-test unless the named files changed since the commit)
+- Learner climbs a perfect dense reward (oracle bench h5, diag-oracle 2ff7f83 = review b46e615 + oracle): directed run in 10-20
+  minutes, door before a death 23% by minute 50-60. Depends on couch/agent/learn.py, policy.py, play.py, replay.py.
+- System 2's whole-episode review carries progress (probe: sol 0.67, distilled 0.72 held-out) and drives play (x3 real v2 vs shuf at
+  review b46e615: 263 of 1,401 vs 5 of 1,164 castle entries before a death). Depends on couch/agent/review.py and the above.
+- Saved network to continue from: runs/x3/real/policy.pt + novelty.pt (110 minutes of training, 18,088 labels); load with
+  `--policy` and `--novelty`. No network in this architecture has trained longer; the launch scripts do not resume yet.
+
 ## Open
 0. Structural blockers to the bar (all 120 stars with the same code), none removable by compute: every new game wipes the save and
    the stall rule restarts after 120 s, so stars never accumulate; Phi is one scalar from one frame and neither Phi nor the
