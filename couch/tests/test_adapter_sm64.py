@@ -462,3 +462,87 @@ def test_worker_wipe_starts_a_new_game_and_flags_it(tmp_path, monkeypatch):
     t.join(5)
     assert len(fleets) >= 2 and all(f.sims[0].booted is None for f in fleets) and True in wiped
     assert not (tmp_path / "w0a" / "sim0" / SAVE).exists() and not (tmp_path / "w0b" / "sim0" / SAVE).exists()
+
+
+def test_relaunch_boots_a_new_game_beside_the_old_one_and_only_a_wipe_deletes_the_save(games, tmp_path):
+    from couch.adapter.fleet import SAVE, Fleet
+
+    fleet = Fleet(2, tmp_path, 0, exe=tmp_path / "sm64.us.strict.exe")
+    for j in range(2):
+        (tmp_path / f"sim{j}" / SAVE).write_bytes(b"x")
+    old = fleet.sims[0]
+    new = fleet.relaunch(0, True)
+    assert old.proc.alive and new.proc.alive and new.proc.instance_dir == old.proc.instance_dir and new.proc.seed == old.proc.seed + 1
+    assert not (tmp_path / "sim0" / SAVE).exists()
+    fleet.swap(0, new)
+    kept = fleet.relaunch(1, False)
+    assert (tmp_path / "sim1" / SAVE).exists()
+    fleet.swap(1, kept)
+    fleet.pool.shutdown()
+    assert fleet.sims == [new, kept] and not old.proc.alive and new.proc.alive
+    fleet.close()
+
+
+def test_worker_relaunches_a_requested_env_in_the_background_and_flags_only_a_wipe(tmp_path, monkeypatch):
+    import multiprocessing as mp
+    from concurrent.futures import ThreadPoolExecutor
+
+    from couch.adapter import fleet as fl
+    from couch.adapter.fleet import TELEM
+
+    class Sim:
+        frame, telem = type("F", (), {"rgb": np.zeros((4, 6, 3), np.uint8)})(), b"\0" * TELEM.itemsize
+
+        def set_pad(self, a):
+            pass
+
+        def acks(self):
+            return []
+
+        def get_frame(self):
+            return self.frame
+
+    class Fleet:
+        def __init__(self, m, d, seed, framebuffer, adapters, exe):
+            self.n, self.sims, self.pool, self.made = m, [Sim() for _ in range(m)], ThreadPoolExecutor(m), []
+            fleets.append(self)
+
+        def telem(self):
+            return np.zeros(self.n, TELEM)
+
+        def send(self, full):
+            pass
+
+        def relaunch(self, j, wipe):
+            time.sleep(0.2)
+            self.made.append((j, wipe))
+            return Sim()
+
+        def swap(self, j, sim):
+            self.sims[j] = sim
+
+        def close(self):
+            pass
+
+    fleets = []
+    monkeypatch.setattr(fl, "Fleet", Fleet)
+    monkeypatch.setattr(fl.sm64_process, "kill_children_with_parent", lambda: None)
+    n = 2
+    bufs = tuple(mp.RawArray(t, k) for t, k in (("B", n * 6 * 4 * 3), ("B", n * TELEM.itemsize), ("i", n * 2), ("B", n), ("B", n), ("B", n)))
+    _, _, _, dones, wants, wiped = fl._views(*bufs, n, (4, 6))
+    a, b = mp.Pipe()
+    t = threading.Thread(target=fl._work, args=(0, 0, 2, n, str(tmp_path), 0, (6, 4), (0,), "exe", 1000, 1000, (0, 0), [0, 1], [25, 2], 1.0, bufs, b), daemon=True)
+    t.start()
+    a.recv()
+    first = list(fleets[0].sims)
+    wants[0], wants[1], seen = 2, 1, []
+    for _ in range(25):
+        a.send(-1)
+        a.recv()
+        seen.append((dones.copy(), wiped.copy()))
+        time.sleep(0.03)
+    a.send(None)
+    t.join(5)
+    d, w = np.array([x[0] for x in seen]), np.array([x[1] for x in seen])
+    assert d.sum(0).tolist() == [1, 1] and w.sum(0).tolist() == [1, 0] and (d[:, 0] == w[:, 0]).all() and not d[:2].any() and not wants.any()
+    assert len(fleets) == 1 and sorted(fleets[0].made) == [(0, True), (1, False)] and all(x is not y for x, y in zip(first, fleets[0].sims))

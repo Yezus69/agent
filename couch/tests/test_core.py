@@ -1,9 +1,12 @@
 import copy
+import importlib.util
+import inspect
 import itertools
 import math
 import threading
 import time
 from concurrent.futures import Future
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -13,6 +16,7 @@ import torch.nn.functional as F
 
 from couch.agent.learn import Learner, nstep, ranking, reach, shaped, twohot
 from couch.agent.novelty import Novelty
+from couch.agent.play import Stall, fly
 from couch.agent.policy import COUNTERS, Policy, counters, symexp, symlog
 from couch.agent.replay import Replay, Tokens
 from couch.agent.review import BODY, SCHEMA, Review, keyed
@@ -490,10 +494,10 @@ class Judge:
         return self.weekly
 
 
-def reviewed(plan, shuffle=False, rows=120):
+def reviewed(plan, shuffle=False, rows=120, seed=0):
     gate, n = threading.Event(), len(plan)
     judge = Judge([list(x) for x in plan], gate)
-    rv = Review(judge, "BRIEF", n, d=16, shuffle=shuffle)
+    rv = Review(judge, "BRIEF", n, d=16, shuffle=shuffle, seed=seed)
     walk = torch.tensor(np.cumsum(np.random.default_rng(1).normal(size=(rows, n, 16)), 0) + 20, dtype=torch.float32)
     frames, t0 = np.random.default_rng(2).integers(0, 255, (n, 24, 32, 3), dtype=np.uint8), time.time()
     for t in range(10 * rows + 1):
@@ -527,6 +531,38 @@ def test_review_shuffle_permutes_progress_within_a_call():
     keep, s = keyed(walk[:, 0].half().float().numpy()), rv.set
     assert torch.equal(s["y"].sort().values, torch.arange(len(keep)) * 2 / 100) and not torch.equal(s["y"], torch.arange(len(keep)) * 2 / 100)
     assert torch.equal(s["cls"], walk[keep, 0].half()) and rv.count(True) == len(keep)
+
+
+def test_short_games_are_reviewed_down_to_12_key_frames_and_shorter_ones_skipped():
+    for rows, done in ((50, 1), (20, 0)):
+        rv, judge, walk, _ = reviewed(((0,),), rows=rows)
+        k = keyed(walk[:, 0].half().float().numpy())
+        assert (rv.done, rv.skipped, len(judge.asked)) == (done, 1 - done, done) and (12 <= len(k) < 40 if done else len(k) < 12)
+        assert rv.count(True) == done * len(k) and (not done or len(judge.asked[0][2]["key"]["ticks"]) == len(k))
+
+
+def test_games_ending_beyond_four_reviews_in_flight_are_skipped_at_random_across_envs():
+    skipped = set()
+    for seed in range(6):
+        rv, judge, _, (_, flying, _) = reviewed([(0,)] * 6, seed=seed)
+        assert flying == 4 and (rv.calls, rv.done, rv.skipped) == (4, 4, 2)
+        skipped |= set(range(6)) - {a[2]["key"]["env"] for a in judge.asked}
+    assert len(skipped) >= 4
+
+
+def test_a_stalled_env_restarts_once_and_its_clock_resets_a_rising_one_never_and_a_death_restarts_the_clock():
+    clock, fired = Stall(4, 50), []
+    for t in range(100):
+        p = np.array([0.5, 0.011 * t, 0.5, 0.5 + 0.02 * (t % 2)])
+        fired += [(t, int(i)) for i in clock(p, np.array([False, False, t == 40, False]))]
+        if t == 51:
+            assert clock.still[0] == 0 and clock.top[0] == -np.inf
+    assert fired == [(51, 0), (51, 3), (91, 2)] and clock.count == 3
+    assert inspect.signature(fly).parameters["stall"].default == 0
+    spec = importlib.util.spec_from_file_location("play_script", Path(__file__).resolve().parents[2] / "scripts" / "play.py")
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    assert script.arguments().parse_args(["--run", "x"]).stall == 0
 
 
 def ranks(x):

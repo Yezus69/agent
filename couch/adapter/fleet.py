@@ -124,6 +124,16 @@ class Fleet:
         sim.proc.close()
         sim.reset()
 
+    def relaunch(self, i, wipe):
+        p = self.sims[i].proc
+        if wipe:
+            (p.instance_dir / SAVE).unlink(missing_ok=True)
+        return Sm64(p.instance_dir, p.seed + 1, p.executable, framebuffer=p.framebuffer, exclusive=p.exclusive, dxgi_adapter=p.dxgi_adapter)
+
+    def swap(self, i, sim):
+        self.pool.submit(self.sims[i].close)
+        self.sims[i] = sim
+
     def close(self):
         for sim in self.sims:
             sim.close()
@@ -136,7 +146,7 @@ def _views(fb, tb, ab, db, wb, xb, n, hw):
         np.frombuffer(tb, TELEMS[len(tb) // n]),
         np.frombuffer(ab, np.int32).reshape(n, -1),
         np.frombuffer(db, np.bool_),
-        np.frombuffer(wb, np.bool_),
+        np.frombuffer(wb, np.uint8),
         np.frombuffer(xb, np.bool_),
     )
 
@@ -187,7 +197,7 @@ def _work(k, lo, hi, n, run_dir, seed, framebuffer, adapters, exe, first, episod
             frames[lo + j] = sim.get_frame().rgb
         telem[lo:hi] = fleet.telem()
 
-    ep, spare, dt, left = 0, None, None, first
+    ep, spare, dt, left, fix = 0, None, None, first, {}
     fleet, boot_s, fdir, _ = boot(0)
     try:
         emit()
@@ -203,11 +213,16 @@ def _work(k, lo, hi, n, run_dir, seed, framebuffer, adapters, exe, first, episod
             dones[lo:hi], wiped[lo:hi] = left == 0, False
             if left:
                 for j in np.flatnonzero(wants[lo:hi]):
-                    try:
-                        fleet._reset(int(j))
-                    except (OSError, EOFError, sm64_process.Sm64BridgeError) as error:
-                        print(f"shard {k}: restart of env {lo + j} failed ({error!r})", flush=True)
-                    wants[lo + j], dones[lo + j] = False, True
+                    if j not in fix:
+                        fix[j] = (wipe := bool(wants[lo + j] == 2)), fleet.pool.submit(fleet.relaunch, int(j), wipe)
+                    elif fix[j][1].done():
+                        wipe, f = fix.pop(j)
+                        try:
+                            fleet.swap(int(j), f.result())
+                            dones[lo + j], wiped[lo + j] = True, wipe
+                        except (OSError, EOFError, sm64_process.Sm64BridgeError) as error:
+                            print(f"shard {k}: restart of env {lo + j} failed ({error!r})", flush=True)
+                        wants[lo + j] = 0
                 full[:, cols] = acts[lo:hi]
                 full[:, cols[1:]] *= 2
                 try:
@@ -222,6 +237,9 @@ def _work(k, lo, hi, n, run_dir, seed, framebuffer, adapters, exe, first, episod
                         ep += 1
                         spare = pool.submit(boot, ep)
             old, odir, (fleet, boot_s, fdir, fresh), spare, left = fleet, fdir, spare.result(), None, episode_ticks
+            for _, f in fix.values():
+                pool.submit(lambda f: f.result().close(), f)
+            fix, wants[lo:hi] = {}, 0
             wiped[lo + fresh] = True
             try:
                 moved = sync_saves(odir, fdir, fleet, skip=fresh)
@@ -316,8 +334,8 @@ class ShardedFleet:
     def latency_ms(self):
         return None
 
-    def request(self, i):
-        self._wants[i] = True
+    def request(self, i, wipe=False):
+        self._wants[i] = 1 + wipe
 
     def reset(self, i):
         c = self.conns[int(np.searchsorted(self.cuts, i, "right")) - 1]

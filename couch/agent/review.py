@@ -55,18 +55,21 @@ def sheets(frames, labels):
 
 class Review:
     def __init__(self, s2, brief, n, d=768, shuffle=False, model="gpt-6.1-sol", effort="medium", flight=4, seed=0):
-        self.s2, self.brief, self.shuffle, self.model, self.effort, self.rng, self.lock = s2, brief, shuffle, model, effort, np.random.default_rng(seed), threading.Lock()
+        self.s2, self.brief, self.shuffle, self.model, self.effort, self.flight, self.rng, self.lock = s2, brief, shuffle, model, effort, flight, np.random.default_rng(seed), threading.Lock()
         self.rows, self.pool, self.enc = [[] for _ in range(n)], ThreadPoolExecutor(flight), ThreadPoolExecutor(2)
         self.calls = self.done = self.failed = self.skipped = self.flying = 0
         self.set = {"cls": torch.zeros(0, d, dtype=torch.half), "y": torch.zeros(0), "stars": torch.zeros(0, dtype=torch.long), "blocks": torch.zeros(0, 3, dtype=torch.long)}
 
     def offer(self, frames, cls, stars, tick, new):
-        for i in np.flatnonzero(new):
-            if self.rows[i]:
-                with self.lock:
-                    self.flying += 1
+        ends = [i for i in np.flatnonzero(new) if self.rows[i]]
+        if ends:
+            with self.lock:
+                go = sorted(self.rng.permutation(ends)[:max(self.flight - self.flying, 0)])
+                self.flying, self.skipped = self.flying + len(go), self.skipped + len(ends) - len(go)
+            for i in go:
                 self.pool.submit(self.review, self.calls, int(i), self.rows[i])
                 self.calls += 1
+        for i in np.flatnonzero(new):
             self.rows[i] = []
         if tick % 10 == 0:
             x = cls.detach().half().cpu()
@@ -77,7 +80,7 @@ class Review:
         out = "failed"
         try:
             keep = keyed(torch.stack([r[1] for r in rows]).float().numpy())
-            if len(keep) < 40:
+            if len(keep) < 12:
                 out = "skipped"
                 return
             frames = [cv2.imdecode(np.frombuffer(rows[k][0].result(), np.uint8), cv2.IMREAD_COLOR)[..., ::-1] for k in keep]

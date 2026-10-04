@@ -87,6 +87,19 @@ class Goals:
         return out
 
 
+class Stall:
+    def __init__(self, n, ticks, rise=0.02):
+        self.ticks, self.rise, self.top, self.still, self.count = ticks, rise, np.full(n, -np.inf), np.zeros(n, int), 0
+
+    def __call__(self, p, reset):
+        self.top = np.where(reset, -np.inf, self.top)
+        up = p > self.top + self.rise
+        self.top, self.still = np.where(up, p, self.top), np.where(up, 0, self.still + 1)
+        out = np.flatnonzero(self.still > self.ticks)
+        self.top[out], self.still[out], self.count = -np.inf, 0, self.count + len(out)
+        return out
+
+
 def log(run, row):
     try:
         print(json.dumps(row), flush=True)
@@ -97,7 +110,7 @@ def log(run, row):
 
 
 def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None, review=None, goals=False, task_envs=None, pick=0, commit=1, near=256, shuffle_goals=False,
-        min_ratio=0.0, save=None, seed=0, film=4, stride=1, pipe=True, restart=300, retain=40, disk_min=10.0, watch=None, snap=10.0, device="cuda"):
+        min_ratio=0.0, save=None, seed=0, film=4, stride=1, pipe=True, restart=300, retain=40, disk_min=10.0, watch=None, snap=10.0, stall=0, device="cuda"):
     run, dev, n = Path(run), torch.device(device), env.n
     pipe = pipe and hasattr(env, "send")
     eyes, rec, gen = Eyes(dev, env.frame_hw, batch_size=n), Recorder(run, n, film, stride, retain), torch.Generator(dev).manual_seed(seed)
@@ -106,6 +119,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
     prev = torch.as_tensor(pad, device=dev)
     ctl = Goals(n, np.arange(n) < (n // 4 if task_envs is None else task_envs), net.d, net.z, novelty if goals else None, near, shuffle_goals, device=dev)
     lock = learner.lock if learner is not None else contextlib.nullcontext()
+    clock = Stall(n, 10 * stall) if stall and hasattr(env, "request") else None
     etick, blind, asked, held, born = np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool), np.zeros(n, int), np.ones(n, bool)
     done = total = restarts = tick = 0
     sums = {"r_obj": 0.0, "r_int": 0.0}
@@ -169,6 +183,9 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
                 replay.add(tick, tok, cls, act, cnt, dm | fresh, w | died, r, ri, h[0], up, died)
             h, prev = torch.where(lv[None, :, None], h2, h), act
             pad, prog = act.cpu().numpy(), prog.cpu().numpy()
+            if clock is not None and learner is not None and learner.paid_labels >= learner.need:
+                for i in clock(prog, d | died):
+                    env.request(i, True)
             for i in np.flatnonzero(live):
                 rec.add(i, etick[i], f"c{counts[i, 0]}s{counts[i, 1]}", pad[i], frames[i], prog[i])
             etick += live
@@ -188,7 +205,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
                 free = shutil.disk_usage(run).free / 2 ** 30
                 rec.off = free < disk_min
                 row = {"minutes": round((last - t0) / 60, 1), "tick": tick, "episodes": done, "total": total, "tps": round(total / (last - t0), 1), "restarts": restarts,
-                       "disk_free_gb": round(free, 1)}
+                       "stalls": clock.count if clock is not None else 0, "disk_free_gb": round(free, 1)}
                 row |= {k: round(float(v), 3) for k, v in sums.items()} | reward.stats() | ctl.stats() | (learner.stats() if learner is not None else {})
                 row |= {"cells": novelty.size, "merged": novelty.merged, "phi_loss": novelty.loss} if novelty is not None else {}
                 if review is not None:

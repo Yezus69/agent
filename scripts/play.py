@@ -84,6 +84,7 @@ def arguments():
     p.add_argument("--film", type=int, default=4)
     p.add_argument("--stride", type=int, default=1)
     p.add_argument("--restart", type=int, default=300)
+    p.add_argument("--stall", type=float, default=0.0, help="an env starts a new game (wiped) when progress (Phi, once it pays) has not risen by 0.02 over its best since the last new game or death for this many seconds (0 = off)")
     p.add_argument("--retain", type=int, default=40)
     p.add_argument("--disk-min", type=float, default=10.0)
     p.add_argument("--s2", action="store_true", help="System 2 reads own frames and refits the HUD reader during the run")
@@ -237,7 +238,7 @@ if __name__ == "__main__":
         else:
             fly(env, run, args.minutes, net, reward, novelty, learner, replay, review, goals=args.goals, task_envs=args.task_envs, pick=args.pick, commit=args.commit, near=args.near,
                 shuffle_goals=args.shuffle_goals, min_ratio=0.0 if args.realtime else args.min_ratio, save=args.learn, seed=args.seed, film=args.film, stride=args.stride,
-                pipe=not args.no_pipe and not args.realtime, restart=args.restart, retain=args.retain, disk_min=args.disk_min, watch=watch)
+                pipe=not args.no_pipe and not args.realtime, restart=args.restart, retain=args.retain, disk_min=args.disk_min, watch=watch, stall=args.stall)
     finally:
         if env is not None:
             watch.close()
