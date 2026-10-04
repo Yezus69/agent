@@ -1,16 +1,15 @@
 import argparse
 import glob
 import json
-from pathlib import Path
 
 import numpy as np
 
 GROUNDS, CASTLE, COURSE, FIRST_PERSON = 16, 6, 9, 0x0C000227
 
 
-def episode(path, min_ticks):
+def episode(path):
     t = np.load(path)
-    if len(t["level"]) < min_ticks or bool(t["censored"]):
+    if bool(t["censored"]):
         return None
     lv, a = t["level"], t["action"]
     dying = np.flatnonzero(np.diff(((t["flags"] & 2) != 0).astype(int)) == 1)
@@ -22,9 +21,7 @@ def episode(path, min_ticks):
 
 
 def score(run):
-    cfg = Path(run) / "args.json"
-    full = json.loads(cfg.read_text())["episode_ticks"] if cfg.exists() else 1000
-    eps = [e for e in (episode(f, int(0.9 * full)) for f in sorted(glob.glob(f"{run}/eval_trace/*.npz"))) if e]
+    eps = [e for e in (episode(f) for f in sorted(glob.glob(f"{run}/eval_trace/*.npz"))) if e]
     if not eps:
         return {"run": run, "episodes": 0}, []
     mean = lambda k: round(float(np.mean([e[k] for e in eps])), 3)

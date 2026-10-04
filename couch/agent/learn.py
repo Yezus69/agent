@@ -8,8 +8,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from couch.agent.policy import start_pad, symlog
+from couch.agent.replay import move
 
-GAMMA = (0.9997, 0.9995, 0.99, 0.99)
+GAMMA = (0.9997, 0.9995, 0.99)
 
 
 def nstep(r, stop, v, gamma, n):
@@ -35,11 +36,6 @@ def twohot(x, bins):
     return F.one_hot(i - 1, len(bins)) * (1 - w) + F.one_hot(i, len(bins)) * w
 
 
-def shaped(p, first, up, dead, kappa=1.0):
-    d0, d1 = dead[:-1], dead[1:]
-    return torch.where(d1 & ~d0 & ~first[1:], -p[1:], torch.where(first[1:] | up[1:] | d0 | d1, 0.0, kappa * p[1:] - p[:-1]))
-
-
 def ranking(phi, x, y, ok):
     p, k = phi(x.float()).squeeze(-1), len(ok)
     pair = F.softplus(-10 * torch.sign(y[:k] - y[k:]) * (p[:k] - p[k:]))
@@ -51,26 +47,28 @@ def reach(first, ok, t, k, j=slice(None)):
     return (seg[t + k, j] == seg[t, j]) & ok[t + k, j]
 
 
+def part(cuts, a, z):
+    return [t - a for t in cuts if a <= t < z]
+
+
 class Learner:
-    def __init__(self, net, replay, act=None, device="cuda", B=32, burn=40, train=80, n=10, K=16, near=15, far=(50, 150), later=(10, 1200), commit=8, lr=1e-4,
-                 warm=20000, ratio=64.0, sync=10.0, seed=0, review=None, kappa=1.0, snap=120.0, need=480):
+    def __init__(self, net, replay, act=None, device="cuda", B=64, burn=40, train=80, n=10, K=16, near=15, far=(50, 150), later=(10, 1200), commit=8, lr=1e-4,
+                 warm=20000, ratio=64.0, sync=10.0, seed=0, review=None, goals=False):
         assert 1 <= commit <= n
         self.net, self.replay, self.act, self.dev, self.commit = net.train(), replay, act, torch.device(device), commit
         self.B, self.burn, self.train, self.n, self.K, self.near, self.far, self.later = B, burn, train, n, K, near, far, later
         self.L, self.ahead, self.warm, self.ratio, self.sync = burn + train + n, max(near, *far) - n, warm, ratio, sync
         self.target = copy.deepcopy(net.critics).requires_grad_(False)
         net.eye.to(memory_format=torch.channels_last)
-        decay = [p for m in (net.eye, net.pad_in, net.count_in, net.gru, net.critics) for p in m.parameters() if p.ndim >= 2]
-        rest = [p for p in net.parameters() if all(p is not q for q in decay)]
-        self.opt = torch.optim.AdamW([{"params": decay, "weight_decay": 0.05}, {"params": rest, "weight_decay": 0.0}], lr=lr, foreach=True)
+        decay, rest = [p for p in net.parameters() if p.ndim >= 2], [p for p in net.parameters() if p.ndim < 2]
+        self.opt = torch.optim.AdamW([{"params": decay, "weight_decay": 0.05}, {"params": rest, "weight_decay": 0.0}], lr=lr, betas=(0.99, 0.99), foreach=True)
         self.start = torch.tensor(start_pad(net.factors), device=self.dev)
         self.gamma = torch.tensor(GAMMA, device=self.dev)
         self.gen = torch.Generator(self.dev).manual_seed(seed)
-        self.lock, self.bank, self.phi, self.stop, self.error, self.thread = threading.Lock(), None, (None, None), False, None, None
+        self.lock, self.busy, self.bank, self.phi, self.stop, self.error, self.thread = threading.Lock(), threading.Lock(), None, (None, None), False, None, None
         self.updates, self.trained, self.var = 0, 0, torch.zeros(len(GAMMA), device=self.dev)
         self.sums, self.t0, self.u0 = {}, time.time(), 0
-        self.review, self.kappa, self.snap, self.need, self.fixed, self.health = review, kappa, snap, need, None, {}
-        self.paid, self.paid_at, self.paid_labels = copy.deepcopy(net.progress).requires_grad_(False).eval(), time.time(), 0
+        self.review, self.goals, self.health = review, goals, {}
 
     def context(self, b):
         phi, protos, tau = self.bank
@@ -78,10 +76,10 @@ class Learner:
             self.phi = (phi, copy.deepcopy(phi).to(self.dev))
         phi, B = self.phi[1], self.B
         u = torch.rand(B, device=self.dev, generator=self.gen)
-        kind, gcls = torch.where(u >= 0.8, 2, ((u >= 0.6) & bool(len(protos))).long()), b["goal"].float()
+        kind, gcls = torch.where((u >= 0.8) | (not self.goals), 2, ((u >= 0.6) & bool(len(protos))).long()), b["goal"].float()
         kind = torch.where((kind == 0) & ~b["hind"], 2, kind)
-        if len(protos):
-            gcls = torch.where((kind == 1)[:, None], protos[torch.randint(len(protos), (B,))].to(self.dev).float(), gcls)
+        if self.goals and len(protos):
+            gcls = torch.where((kind == 1)[:, None], protos[torch.randint(len(protos), (B,), device=protos.device)].to(self.dev).float(), gcls)
         with torch.no_grad():
             g = F.normalize(phi(gcls), dim=-1) * (kind < 2)[:, None]
             z = F.normalize(phi(b["cls"][:self.L].float()), dim=-1)
@@ -90,17 +88,14 @@ class Learner:
         return torch.cat([torch.zeros_like(g), g]), mode, torch.cat([torch.zeros_like(arrived), arrived], 1), kind
 
     def fetch(self):
-        b = self.replay.sample(self.B, self.L, self.ahead, self.burn, self.later)
-        return b if b is None or self.dev.type == "cpu" else {k: v.pin_memory() for k, v in b.items()}
+        return self.replay.sample(self.B, self.L, self.ahead, self.burn, self.later)
 
     def update(self, b=None):
         b = self.fetch() if b is None else b
         if b is None:
             return None
-        b = {k: v.to(self.dev, non_blocking=True) for k, v in b.items()}
-        self.fixed = b if self.fixed is None else self.fixed
         if self.updates % 1000 == 0:
-            self.health = self.diagnose(self.fixed)
+            self.health = self.diagnose(b)
         loss, stats = self.losses(b)
         self.opt.zero_grad(set_to_none=True)
         loss.backward()
@@ -108,9 +103,6 @@ class Learner:
         self.opt.step()
         with torch.no_grad():
             torch._foreach_lerp_(list(self.target.parameters()), list(self.net.critics.parameters()), 0.005)
-        if self.review is not None and time.time() - self.paid_at >= self.snap:
-            self.paid.load_state_dict(self.net.progress.state_dict())
-            self.paid_at, self.paid_labels = time.time(), self.review.count()
         self.updates, self.trained = self.updates + 1, self.trained + self.B * self.train
         for k, x in stats.items():
             self.sums[k] = self.sums.get(k, 0.0) + x.detach().float()
@@ -122,32 +114,22 @@ class Learner:
         prev = torch.where(first[:L, :, None], self.start, torch.cat([b["pad0"][None].long(), pad[:L - 1]]))
         cnt, h = b["counts"], b["h"][None].float()
         with torch.no_grad():
-            _, h = net.features(tok[:bu], prev[:bu], cnt[:bu], h, first[:bu])
-        y, h = net.features(tok[bu:bu + tr], prev[bu:bu + tr], cnt[bu:bu + tr], h, first[bu:bu + tr])
+            _, h = net.features(tok[:bu], prev[:bu], cnt[:bu], h, first[:bu], part(b["cuts"], 0, bu))
+        y, h = net.features(tok[bu:bu + tr], prev[bu:bu + tr], cnt[bu:bu + tr], h, first[bu:bu + tr], part(b["cuts"], bu, bu + tr))
         return tok, first, pad, prev, cnt, y, h
-
-    def bonus(self, b):
-        bu, L = self.burn, self.L
-        if self.review is None or self.paid_labels < self.need:
-            return torch.zeros_like(b["r_task"][bu + 1:L]), None
-        with torch.no_grad():
-            p = self.paid(b["cls"][bu:L].float()).squeeze(-1)
-        return shaped(p, b["first"][bu:L], b["up"][bu:L], b["dead"][bu:L], self.kappa), p
 
     def losses(self, b):
         net, B, L, bu, tr, n, K = self.net, self.B, self.L, self.burn, self.train, self.n, self.K
         tok, first, pad, prev, cnt, y, h = self.unroll(b)
         cls = b["cls"]
         with torch.no_grad():
-            y2, _ = net.features(tok[bu + tr:], prev[bu + tr:], cnt[bu + tr:], h, first[bu + tr:L])
+            y2, _ = net.features(tok[bu + tr:], prev[bu + tr:], cnt[bu + tr:], h, first[bu + tr:L], part(b["cuts"], bu + tr, L))
         g, mode, arrived, kind = self.context(b)
         c = net.ctx(g, mode)
         two = lambda x: torch.cat([x, x], 1)
         P = slice(bu + 1, L)
-        f, p = self.bonus(b)
-        r = two(torch.stack([b["r_task"][P], torch.where(first[P], -0.01 / (1 - GAMMA[1]), -0.01), b["r_nov"][P], f], -1))
-        cut = two(b["cut"][P])
-        stop = torch.stack([cut, two(first[P]) | arrived[P], two(first[P]), cut], -1)
+        r, f = two(torch.stack([b["r_task"][P], torch.where(first[P], -0.01 / (1 - GAMMA[1]), -0.01), b["r_nov"][P]], -1)), two(first[P])
+        stop = torch.stack([f, f | arrived[P], f], -1)
         Y, at, pv = two(torch.cat([y, y2])), two(pad[bu:bu + tr]), two(prev[bu:L])
         with torch.no_grad():
             net.pay.lerp_(r.abs().mean((0, 1)), 0.01)
@@ -190,14 +172,13 @@ class Learner:
         q = (net.value(logits.detach()).mean(-2) * mask).sum((0, 1)) / mask.sum((0, 1)).clamp(min=1)
         hind = (kind == 0).float()
         got = self.review.batch(128) if self.review is not None else None
-        pl = ranking(net.progress, *(v.to(self.dev, non_blocking=True) for v in got)) if got is not None else torch.zeros((), device=self.dev)
-        prog = {"prog_loss": pl, "prog_mean": p.mean(), "prog_share": f.abs().sum() / (f.abs().sum() + b["r_task"][P].abs().sum()).clamp(min=1e-9)} if p is not None else {"prog_loss": pl}
+        pl = ranking(net.progress, *(move(v, self.dev) for v in got)) if got is not None else torch.zeros((), device=self.dev)
         sd = (m2 - m1 ** 2).clamp(min=0).sqrt()
-        stats = {f"{k}_{s}": x[i] for k, x in (("loss", per), ("q", q), ("adv", sd)) for i, s in enumerate(("task", "goal", "explore", "prog"))}
+        stats = {f"{k}_{s}": x[i] for k, x in (("loss", per), ("q", q), ("adv", sd)) for i, s in enumerate(("task", "goal", "explore"))}
         stats |= {"actor": actor, "ent": ent, "wm": wm, "w_mean": w.sum() / ks, "w_max": w.max(),
                  "logp_adv": F.cosine_similarity(centred(lp.detach()), centred(adv), 0),
-                 "option_rows": fit.sum() / mask.sum().clamp(min=1),
-                 "arrival": (arrived[bu + 1:, B:].any(0) * hind).sum() / hind.sum().clamp(min=1), "at_goal": (arrived[bu:bu + tr, B:].float().mean(0) * hind).sum() / hind.sum().clamp(min=1)} | cos | prog
+                 "option_rows": fit.sum() / mask.sum().clamp(min=1), "prog_loss": pl,
+                 "arrival": (arrived[bu + 1:, B:].any(0) * hind).sum() / hind.sum().clamp(min=1), "at_goal": (arrived[bu:bu + tr, B:].float().mean(0) * hind).sum() / hind.sum().clamp(min=1)} | cos
         return per.sum() + actor + wm + pl, stats
 
     def world(self, y, pad, cls, first, ok):
@@ -226,22 +207,32 @@ class Learner:
         c = net.ctx(y.new_zeros(len(y), net.z), torch.zeros(len(y), dtype=torch.long, device=y.device))
         a = net.onehot(b["pad"][self.burn:self.burn + tr].flatten(0, 1))
         hidden = lambda m, x: [x := layer(x) for layer in m[:-1]][2::3]
-        dormant = lambda acts: float(torch.cat([(h.abs() < 0.01).all(0) for h in acts]).float().mean())
+        dormant = lambda acts: float(torch.cat([h.amax(0) < 0.01 for h in acts]).float().mean())
         s = torch.linalg.svdvals(y)
         gain = lambda ms: float(torch.cat([m.weight for m in ms if isinstance(m, nn.LayerNorm)]).mean())
+        mag = lambda m: float(torch.cat([p.abs().flatten() for p in m.parameters() if p.ndim >= 2]).mean())
         return {"dormant_actor": dormant(hidden(net.actor, torch.cat([y, c], -1))), "dormant_critic": dormant([h for q in net.critics for h in hidden(q, torch.cat([y, a, c], -1))]),
                 "gru_saturated": float((y.abs() > 0.99).all(0).float().mean()), "belief_srank": int((s.cumsum(0) / s.sum() < 0.99).sum()) + 1,
-                "ln_eye": gain(net.eye), "ln_critic": gain([m for q in net.critics for m in q])}
+                "ln_eye": gain(net.eye), "ln_critic": gain([m for q in net.critics for m in q]), "w_actor": mag(net.actor), "w_critic": mag(net.critics), "w_gru": mag(net.gru)}
 
     def stats(self):
         now, u = time.time(), self.updates
         out = {k: round(float(v) / max(u - self.u0, 1), 4) for k, v in self.sums.items()}
         out |= {"updates": u, "ups": round((u - self.u0) / (now - self.t0), 2), "replayed_per_tick": round(self.trained / max(self.replay.added(), 1), 2),
-                "sigma": [round(float(s), 4) for s in self.net.sigma], "pay": [float(f"{float(s):.2g}") for s in self.net.pay], "prog_paid_labels": self.paid_labels} | self.health
+                "sigma": [round(float(s), 4) for s in self.net.sigma], "pay": [float(f"{float(s):.2g}") for s in self.net.pay]} | self.health
         self.sums, self.t0, self.u0 = {}, now, u
         if self.error is not None:
             raise self.error
         return out
+
+    def state(self):
+        return copy.deepcopy({"opt": self.opt.state_dict(), "target": self.target.state_dict(), "updates": self.updates, "trained": self.trained, "var": self.var, "gen": self.gen.get_state()})
+
+    def load(self, s):
+        self.opt.load_state_dict(s["opt"])
+        self.target.load_state_dict(s["target"])
+        self.updates, self.trained, self.u0, self.var = s["updates"], s["trained"], s["updates"], s["var"].to(self.dev)
+        self.gen.set_state(s["gen"])
 
     def run(self, until=None):
         if self.dev.type == "cuda":
@@ -256,11 +247,12 @@ class Learner:
                         time.sleep(0.005)
                         continue
                     b, nxt = nxt.result(), pool.submit(self.fetch)
-                    self.update(b)
+                    with self.busy:
+                        self.update(b)
                     if self.act is not None and time.time() - last >= self.sync:
-                        last = time.time()
+                        last, sd = time.time(), {k: v.to(next(self.act.parameters()).device, non_blocking=True) for k, v in self.net.state_dict().items()}
                         with self.lock:
-                            self.act.load_state_dict(self.net.state_dict())
+                            self.act.load_state_dict(sd)
         except Exception as e:
             self.error = e
             raise

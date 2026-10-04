@@ -118,10 +118,16 @@ class Novelty:
         return pay.roll(self.n // 2) if self.shuffle else pay
 
     def state(self):
-        return {"phi": self.phi.state_dict(), "protos": self.protos[:self.size].cpu(), "count": self.count[:self.size].cpu(), "tau": self.tau}
+        m = min(self.kept, self.M)
+        return {"phi": self.phi.state_dict(), "protos": self.protos[:self.size].cpu(), "count": self.count[:self.size].cpu(), "tau": self.tau, "pa": self.pa[:m].cpu(), "pb": self.pb[:m].cpu(),
+                "kept": self.kept, "opt": self.opt.state_dict(), "t": self.t, "next": self.next}
 
     def load(self, s):
         self.phi.load_state_dict(s["phi"])
         self.size, self.loss = len(s["protos"]), 0.0
         self.protos[:self.size], self.count[:self.size] = s["protos"].to(self.protos), s["count"].to(self.count)
         self.zp[:self.size], self.frozen = self.embed(self.protos[:self.size]), copy.deepcopy(self.phi).requires_grad_(False)
+        m = len(s["pa"])
+        self.pa[:m], self.pb[:m], self.kept, self.t, self.next = s["pa"].to(self.pa), s["pb"].to(self.pb), s["kept"], s["t"], s["next"]
+        self.ep.copy_(-1 - torch.arange(self.R))
+        self.opt.load_state_dict(s["opt"])

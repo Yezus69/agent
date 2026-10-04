@@ -1,7 +1,25 @@
+import os
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
+import cv2
+import numpy as np
 import torch
 import torch.nn as nn
+
+SLOT = 24576
+HOST = ("pad", "counts", "first", "r_task", "r_nov", "size")
+
+
+def store(obj, path):
+    torch.save(obj, f"{path}.tmp")
+    os.replace(f"{path}.tmp", path)
+
+
+def move(x, dev):
+    return x.pin_memory().to(dev, non_blocking=True) if dev.type == "cuda" else x
 
 
 class Tokens(nn.Module):
@@ -38,38 +56,73 @@ class Tokens(nn.Module):
 
 
 class Replay:
-    def __init__(self, n, cap, factors, grid=(15, 20), k=64, d=768, hid=512, before=70, after=30):
-        z = lambda dt, *s: torch.zeros(cap, n, *s, dtype=dt)
-        self.tok, self.cls, self.pad, self.counts = z(torch.int8, *grid, k), z(torch.half, d), z(torch.int8, len(factors)), z(torch.half, 8)
-        self.first, self.cut, self.r_task, self.r_nov = z(torch.bool), z(torch.bool), z(torch.float32), z(torch.float32)
-        self.h, self.up, self.dead = z(torch.half, hid), z(torch.bool), z(torch.bool)
-        self.fields = ("tok", "cls", "pad", "counts", "first", "cut", "r_task", "r_nov", "h", "up", "dead")
-        self.bytes = sum(getattr(self, f)[0, 0].numel() * getattr(self, f).element_size() for f in self.fields)
-        self.n, self.cap, self.lo, self.head, self.lock = n, cap, 0, 0, threading.Lock()
-        self.before, self.after, self.born, self.until = before, after, torch.zeros(n, dtype=torch.long), torch.full((n,), -1)
+    def __init__(self, n, cap, factors, grid=(15, 20), k=64, d=768, hid=512, device="cpu", frames=None, slot=SLOT):
+        self.dev = torch.device(device)
+        z = lambda dt, *s, dev="cpu": torch.zeros(cap, n, *s, dtype=dt, device=dev)
+        self.tok, self.cls, self.h = z(torch.int8, *grid, k, dev=self.dev), z(torch.half, d, dev=self.dev), z(torch.half, hid, dev=self.dev)
+        self.pad, self.counts, self.first, self.r_task, self.r_nov, self.size = z(torch.int8, len(factors)), z(torch.half, 8), z(torch.bool), z(torch.float32), z(torch.float32), z(torch.int32)
+        self.fields = ("tok", "cls", "pad", "counts", "first", "r_task", "r_nov", "h")
+        self.bytes = sum(getattr(self, f)[0, 0].numel() * getattr(self, f).element_size() for f in self.fields + ("size",))
+        self.jpg = None if frames is None else np.lib.format.open_memmap(frames, "r+" if Path(frames).exists() else "w+", np.uint8, (cap, n, slot))
+        self.n, self.cap, self.slot, self.lo, self.head, self.lock = n, cap, slot, 0, 0, threading.Lock()
 
     def added(self):
         return (self.head - self.lo) * self.n
 
     def add(self, tick, *values):
-        values = [torch.as_tensor(v) for v in values]
-        on = [v for v in values if v.is_cuda]
+        *values, jpgs = values
+        values = dict(zip(self.fields, map(torch.as_tensor, values), strict=True))
+        on = [f for f, v in values.items() if f in HOST and v.is_cuda]
         if on:
-            got = iter(torch.cat([v.reshape(-1).view(torch.uint8) for v in on]).cpu().split([v.numel() * v.element_size() for v in on]))
-            values = [next(got).view(v.dtype).view(v.shape) if v.is_cuda else v for v in values]
+            got = iter(torch.cat([values[f].reshape(-1).view(torch.uint8) for f in on]).cpu().split([values[f].numel() * values[f].element_size() for f in on]))
+            values |= {f: next(got).view(values[f].dtype).view(values[f].shape) for f in on}
         with self.lock:
             if self.head == self.lo:
                 self.lo = self.head = tick
             assert tick == self.head, (tick, self.head)
-            first, died = values[4].bool(), values[-1].bool()
-            self.born = torch.where(first, tick, self.born)
-            self.until = torch.where(died, tick + self.after, torch.where(first, -1, self.until))
-            values[-1] = self.until >= tick
-            for f, v in zip(self.fields, values, strict=True):
+            for f, v in values.items():
                 getattr(self, f)[tick % self.cap].copy_(v)
-            for e in died.nonzero().flatten().tolist():
-                self.dead[torch.arange(max(tick - self.before, int(self.born[e]), self.lo, tick - self.cap + 1), tick) % self.cap, e] = True
+            if self.jpg is not None:
+                for e, b in enumerate(jpgs):
+                    if len(b) > self.slot:
+                        b = cv2.imencode(".jpg", cv2.imdecode(np.frombuffer(b, np.uint8), cv2.IMREAD_COLOR), [cv2.IMWRITE_JPEG_QUALITY, 50])[1].tobytes()
+                    self.jpg[tick % self.cap, e, :len(b)], self.size[tick % self.cap, e] = np.frombuffer(b, np.uint8), len(b)
             self.head = tick + 1
+
+    def frame(self, t, e):
+        return cv2.imdecode(self.jpg[t % self.cap, e, :int(self.size[t % self.cap, e])], cv2.IMREAD_COLOR)[..., ::-1]
+
+    def save(self, path):
+        self.jpg.flush()
+        store({f: getattr(self, f) for f in HOST} | {"lo": self.lo, "head": self.head}, path)
+
+    def load(self, path):
+        s = torch.load(path, weights_only=False)
+        for f in HOST:
+            getattr(self, f).copy_(s[f])
+        self.lo, self.head = s["lo"], s["head"]
+
+    @torch.no_grad()
+    def refill(self, eyes, net, chunk=16):
+        from couch.agent.policy import start_pad
+
+        dev, t0, a, n = net.sigma.device, time.time(), max(self.lo, self.head - self.cap), self.n
+        start, h = torch.tensor(start_pad(net.factors), device=dev), torch.zeros(1, n, net.cfg["hid"], device=dev)
+        firsts, pads, counts = self.first.to(dev), self.pad.to(dev).long(), self.counts.to(dev)
+        prev, ticks = start.expand(n, -1), [torch.arange(s, min(s + chunk, self.head)) % self.cap for s in range(a, self.head, chunk)]
+        with ThreadPoolExecutor(8) as pool:
+            load = lambda t: pool.map(lambda te: self.frame(*te), [(int(i), e) for i in t for e in range(n)])
+            got = load(ticks[0]) if ticks else None
+            for k, t in enumerate(ticks):
+                cur, got = got, load(ticks[k + 1]) if k + 1 < len(ticks) else None
+                patches, cls = eyes(np.stack(list(cur)))
+                i, j = t.to(dev, non_blocking=True), t.to(self.dev, non_blocking=True)
+                tok, first, pad = net.tokens.encode(patches).view(len(t), n, *net.grid, -1), firsts[i], pads[i]
+                y, last = net.features(net.tokens.decode(tok), torch.where(first[..., None], start, torch.cat([prev[None], pad[:-1]])), counts[i], h, first,
+                                       self.first[t].any(-1).nonzero().flatten().tolist())
+                self.tok[j], self.cls[j], self.h[j] = tok.to(self.dev), cls.view(len(t), n, -1).to(self.dev), (torch.cat([h, y[:-1]]) * ~first[..., None]).half().to(self.dev)
+                h, prev = last, pad[-1]
+        return (self.head - a) / (time.time() - t0)
 
     def sample(self, B, L, ahead, skip=0, later=(10, 1200), hot=0.25, margin=32):
         with self.lock:
@@ -89,12 +142,14 @@ class Replay:
         t = s[None] + torch.arange(L + ahead)[:, None]
         idx = (t % cap) * n + e
         row = lambda f, i: getattr(self, f).flatten(0, 1).index_select(0, i.flatten()).view(*i.shape, *getattr(self, f).shape[2:])
-        out = {f: row(f, idx) for f in ("cls", "pad", "first")} | {f: row(f, idx[:L]) for f in ("tok", "counts", "cut", "r_task", "r_nov", "up", "dead")}
-        out["ok"], out["h"], out["pad0"] = t < head, row("h", (s % cap) * n + e), row("pad", ((s - 1) % cap) * n + e)
         t0 = s + skip
         tt = t0[:, None] + torch.arange(1, later[1] + 1)
         stop = row("first", (tt % cap) * n + e[:, None]) | (tt >= head)
         kmax = torch.where(stop.any(1), stop.int().argmax(1), later[1])
         k = torch.minimum((later[0] * (later[1] / later[0]) ** torch.rand(B)).long(), kmax)
-        out["goal"], out["hind"] = row("cls", ((t0 + k) % cap) * n + e), kmax > 0
-        return out
+        out = {f: row(f, idx) for f in ("pad", "first")} | {f: row(f, idx[:L]) for f in ("counts", "r_task", "r_nov")}
+        out |= {"ok": t < head, "pad0": row("pad", ((s - 1) % cap) * n + e), "hind": kmax > 0}
+        cuts = out["first"].any(-1).nonzero().flatten().tolist()
+        i, w, g = move(torch.cat([idx.flatten(), (s % cap) * n + e, ((t0 + k) % cap) * n + e]), self.dev).split([idx.numel(), B, B])
+        out = {f: move(v, self.dev) for f, v in out.items()} | {"cls": row("cls", i.view(idx.shape)), "tok": row("tok", i.view(idx.shape)[:L]), "h": row("h", w), "goal": row("cls", g)}
+        return out | {"cuts": cuts}

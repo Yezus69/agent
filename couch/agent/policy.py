@@ -2,10 +2,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from couch.agent.replay import Tokens
+from couch.agent.replay import Tokens, store
 
 COUNTERS = ("coins", "stars", "lives", "health")
-W = torch.tensor([[1.0, 0.0, 0.3, 1.0], [0.0, 1.0, 0.0, 0.0], [0.3, 0.0, 1.0, 0.3]])
 
 
 def floor(k):
@@ -29,7 +28,7 @@ def mlp(i, w, o):
 
 
 class Policy(nn.Module):
-    def __init__(self, factors, grid=(15, 20), d=768, k=64, ch=128, emb=512, hid=512, z=64, width=512, bins=101):
+    def __init__(self, factors, grid=(15, 20), d=768, k=64, ch=128, emb=512, hid=512, z=64, width=512, bins=255):
         super().__init__()
         self.factors, self.grid, self.d, self.z = list(factors), tuple(grid), d, z
         self.cfg = {"factors": self.factors, "grid": list(grid), "d": d, "k": k, "ch": ch, "emb": emb, "hid": hid, "z": z, "width": width, "bins": bins}
@@ -40,12 +39,12 @@ class Policy(nn.Module):
         self.pad_in, self.count_in = nn.Linear(A, 128), nn.Linear(2 * len(COUNTERS), 32)
         self.gru = nn.GRU(emb + 160, hid)
         self.actor = mlp(hid + c, width, A + len(factors))
-        self.critics = nn.ModuleList(mlp(hid + A + c, width, 4 * bins) for _ in range(2))
+        self.critics = nn.ModuleList(mlp(hid + A + c, width, 3 * bins) for _ in range(2))
         self.wm_in, self.wm, self.wm_out = nn.Linear(A, 128), nn.GRU(128, hid), nn.Linear(hid, d)
         self.progress = nn.Sequential(nn.Dropout(0.1), nn.Linear(d, 256), nn.GELU(), nn.Dropout(0.2), nn.Linear(256, 1), nn.Sigmoid())
-        self.register_buffer("sigma", torch.ones(4))
-        self.register_buffer("pay", torch.zeros(4))
-        self.register_buffer("bins", torch.linspace(-1, 1, bins) * symlog(torch.tensor(20.0)), persistent=False)
+        self.register_buffer("sigma", torch.ones(3))
+        self.register_buffer("pay", torch.zeros(3))
+        self.register_buffer("bins", torch.linspace(-20, 20, bins), persistent=False)
         with torch.no_grad():
             for m in (self.actor[-1], *(q[-1] for q in self.critics)):
                 m.weight.zero_()
@@ -58,14 +57,14 @@ class Policy(nn.Module):
     def onehot(self, a):
         return torch.cat([F.one_hot(a[..., j].long(), k) for j, k in enumerate(self.factors)], -1).float()
 
-    def features(self, tok, prev, counts, h=None, first=None):
+    def features(self, tok, prev, counts, h=None, first=None, cuts=None):
         T, B = tok.shape[:2]
         x = self.eye(tok.flatten(0, 1).permute(0, 3, 1, 2)).view(T, B, -1)
         x = torch.cat([x, F.gelu(self.pad_in(self.onehot(prev))), F.gelu(self.count_in(counts.float()))], -1)
         h = x.new_zeros(1, B, self.cfg["hid"]) if h is None else h
         if first is None:
             return self.gru(x, h)
-        cuts = sorted({0, *first.any(-1).nonzero().flatten().tolist()}) + [T]
+        cuts = sorted({0, *cuts}) + [T]
         out = []
         for t, end in zip(cuts, cuts[1:]):
             h = h * (~first[t])[None, :, None]
@@ -86,7 +85,7 @@ class Policy(nn.Module):
 
     def q(self, h, a, c, critics=None):
         x = torch.cat([h.expand(*a.shape[:-1], -1), self.onehot(a), c.expand(*a.shape[:-1], -1)], -1)
-        return torch.stack([m(x).unflatten(-1, (4, -1)) for m in critics or self.critics], -3)
+        return torch.stack([m(x).unflatten(-1, (3, -1)) for m in critics or self.critics], -3)
 
     def value(self, logits):
         return symexp((F.softmax(logits.float(), -1) * self.bins).sum(-1))
@@ -96,7 +95,7 @@ class Policy(nn.Module):
         return v - v.mean(0)
 
     def combine(self, adv, mode):
-        return (adv / self.sigma.clamp(min=1e-3) * W.to(adv)[mode.long()] * (self.pay >= 1e-7)).sum(-1)
+        return (adv / self.sigma.clamp(min=1e-3) * F.one_hot(mode.long(), 3) * (self.pay >= 1e-7)).sum(-1)
 
     def candidates(self, lg, hd, prev, k, gen=None, fresh=False):
         E = lambda x, m: x.expand(m, *prev.shape[:-1], x.shape[-1])
@@ -139,8 +138,8 @@ class Policy(nn.Module):
             cols.append(torch.where(stay, prev[..., j].long(), s))
         return torch.stack(cols, -1)
 
-    def save(self, path, labels=None):
-        torch.save({"cfg": self.cfg, "net": self.state_dict(), "labels": labels}, path)
+    def save(self, path, **extra):
+        store({"cfg": self.cfg, "net": self.state_dict(), **extra}, path)
 
     @classmethod
     def load(cls, path, device="cpu"):
