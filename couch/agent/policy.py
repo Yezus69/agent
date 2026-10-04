@@ -42,6 +42,7 @@ class Policy(nn.Module):
         self.actor = mlp(hid + c, width, A + len(factors))
         self.critics = nn.ModuleList(mlp(hid + A + c, width, 3 * bins) for _ in range(2))
         self.wm_in, self.wm, self.wm_out = nn.Linear(A, 128), nn.GRU(128, hid), nn.Linear(hid, d)
+        self.progress = nn.Sequential(nn.Dropout(0.1), nn.Linear(d, 256), nn.GELU(), nn.Dropout(0.2), nn.Linear(256, 1), nn.Sigmoid())
         self.register_buffer("sigma", torch.ones(3))
         self.register_buffer("bins", torch.linspace(-1, 1, bins) * symlog(torch.tensor(20.0)), persistent=False)
         with torch.no_grad():
@@ -137,8 +138,8 @@ class Policy(nn.Module):
             cols.append(torch.where(stay, prev[..., j].long(), s))
         return torch.stack(cols, -1)
 
-    def save(self, path):
-        torch.save({"cfg": self.cfg, "net": self.state_dict()}, path)
+    def save(self, path, labels=None):
+        torch.save({"cfg": self.cfg, "net": self.state_dict(), "labels": labels}, path)
 
     @classmethod
     def load(cls, path, device="cpu"):

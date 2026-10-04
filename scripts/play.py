@@ -87,10 +87,8 @@ def arguments():
     p.add_argument("--retain", type=int, default=40)
     p.add_argument("--disk-min", type=float, default=10.0)
     p.add_argument("--s2", action="store_true", help="System 2 reads own frames and refits the HUD reader during the run")
-    p.add_argument("--coach", action="store_true", help="System 2 watches all play as strips, credits confirmed events into the replay and labels cell promise (needs --learn)")
-    p.add_argument("--shuffle-coach", default="", help="controls, comma list of events,promise: events credited to another env, promise labels permuted across cells")
-    p.add_argument("--coach-every", type=float, default=900.0, help="seconds between Director wakes")
-    p.add_argument("--events", help="events.json authored by the Director in an earlier run; copied to <run>/s2/events.json when that file does not exist")
+    p.add_argument("--review", action="store_true", help="System 2 reviews each finished game as key frames; its progress labels train the progress network that pays the task stream (needs --learn)")
+    p.add_argument("--shuffle-review", action="store_true", help="control: progress labels permuted across the frames of each review")
     p.add_argument("--hud-base", default="runs/k1/hud/frames_k1.npz:runs/k1/hud/labels_k1.json,runs/k1/hud/frames_flicker.npz:runs/k1/hud/labels_flicker.json")
     return p
 
@@ -150,15 +148,15 @@ def offline(args, run, net, novelty, replay, learner, reward):
             s = slice(k * n, (k + 1) * n)
             boot = np.array([t == 0 for _, t in row])
             wiped = boot & np.array([lane[3] for lane, _ in row])
-            r, counts, _, died = reward(frames[s], boot, wiped, {f: v[s] for f, v in reads.items()})
-            ri = novelty(cls[s], boot, boot, frames[s])
+            r, counts, _, died, up = reward(frames[s], boot, wiped, {f: v[s] for f, v in reads.items()})
+            ri = novelty(cls[s], boot, boot)
             bm = torch.as_tensor(boot, device=dev)
             h, prev = h * ~bm[None, :, None], torch.where(bm[:, None], start, prev)
             act = torch.as_tensor(np.stack([lane[0][t] for lane, t in row]), device=dev).long()
             if bool(net.tokens.ready) or net.tokens.offer(patches[s]):
                 tok, cnt = net.tokens.encode(patches[s]), counters(counts).to(dev)
                 h2 = net.step(net.tokens.decode(tok), prev, cnt, h)
-                replay.add(tick, tok, cls[s], act, cnt, bm, wiped | died, r, ri, h[0])
+                replay.add(tick, tok, cls[s], act, cnt, bm, wiped | died, r, ri, h[0], up, died)
                 h, tick = h2, tick + 1
                 if tick % 1000 == 0:
                     log(run, {"fill_tick": tick, "frames_per_s": round(n * (tick - last[1]) / (time.time() - last[0])), "films_left": len(todo), "cells": novelty.size, "phi_loss": novelty.loss})
@@ -176,8 +174,8 @@ def offline(args, run, net, novelty, replay, learner, reward):
 if __name__ == "__main__":
     args = arguments().parse_args()
     args.commit = args.commit or (8 if args.goals else 1)
-    if (args.films or args.coach) and not args.learn:
-        sys.exit("--films and --coach need --learn")
+    if (args.films or args.review) and not args.learn:
+        sys.exit("--films and --review need --learn")
     import copy
 
     import torch
@@ -206,7 +204,16 @@ if __name__ == "__main__":
         net = Policy.load(args.policy, "cuda") if args.policy else Policy(factors, grid).cuda().eval()
         if net.factors != factors:
             sys.exit(f"policy factors {net.factors} != adapter factors {factors}")
-        novelty = replay = learner = None
+        novelty = replay = learner = review = None
+        game = load("sm64")
+        if args.review:
+            from couch.agent.review import Review
+            from couch.agent.s2 import S2
+
+            review = Review(S2(log=str(run / "reviews.jsonl"), workers=4, timeout=300.0), game["brief"], n, shuffle=args.shuffle_review, seed=args.seed)
+            saved = torch.load(args.policy, weights_only=False).get("labels") if args.policy else None
+            if saved is not None:
+                review.load(saved)
         if args.learn or args.goals or args.novelty:
             novelty = Novelty(n, tau=args.tau, beta=args.beta, shuffle=args.shuffle_novelty)
             if args.novelty:
@@ -217,29 +224,18 @@ if __name__ == "__main__":
             replay = Replay(n, args.cap, factors, grid, net.cfg["k"], net.d, net.cfg["hid"])
             print(json.dumps({"replay_bytes_per_tick": replay.bytes, "replay_gb": round(replay.bytes * args.cap * n / 2 ** 30, 2)}), flush=True)
             learner = Learner(copy.deepcopy(net).to(args.learn_device), replay, act=None if env is None else net, device=args.learn_device, commit=args.commit, lr=args.lr, warm=args.warm,
-                              ratio=args.ratio, sync=args.sync, seed=args.seed)
-        game, relabel = load("sm64"), None
+                              ratio=args.ratio, sync=args.sync, seed=args.seed, review=review)
+        relabel = None
         if args.s2:
             from couch.agent.hud import Relabel
             from couch.agent.s2 import S2
 
             relabel = Relabel(S2(log=str(run / "s2.jsonl"), timeout=120.0), game["hud_prompt"], [x.split(":") for x in args.hud_base.split(",")], run / "hud")
-        reward, coach = Reward(n, Reader(args.reader), game["counters"], run / "ledger.json", relabel, gamma=GAMMA[0]), None
-        if args.coach:
-            import shutil
-
-            from couch.agent.coach import Coach
-            from couch.agent.s2 import S2
-
-            (run / "s2").mkdir(exist_ok=True)
-            if args.events and not (run / "s2" / "events.json").exists():
-                shutil.copy(args.events, run / "s2" / "events.json")
-            coach = Coach(S2(log=str(run / "s2_coach.jsonl"), timeout=180.0, workers=28), game, run / "s2", n, credit=replay.credit, cells=novelty, flight=24,
-                          shuffle=[x for x in args.shuffle_coach.split(",") if x], seed=args.seed, every=args.coach_every)
+        reward = Reward(n, Reader(args.reader), game["counters"], run / "ledger.json", relabel, gamma=GAMMA[0])
         if env is None:
             offline(args, run, net, novelty, replay, learner, reward)
         else:
-            fly(env, run, args.minutes, net, reward, novelty, learner, replay, coach, goals=args.goals, task_envs=args.task_envs, pick=args.pick, commit=args.commit, near=args.near,
+            fly(env, run, args.minutes, net, reward, novelty, learner, replay, review, goals=args.goals, task_envs=args.task_envs, pick=args.pick, commit=args.commit, near=args.near,
                 shuffle_goals=args.shuffle_goals, min_ratio=0.0 if args.realtime else args.min_ratio, save=args.learn, seed=args.seed, film=args.film, stride=args.stride,
                 pipe=not args.no_pipe and not args.realtime, restart=args.restart, retain=args.retain, disk_min=args.disk_min, watch=watch)
     finally:

@@ -38,14 +38,15 @@ class Tokens(nn.Module):
 
 
 class Replay:
-    def __init__(self, n, cap, factors, grid=(15, 20), k=64, d=768, hid=512):
+    def __init__(self, n, cap, factors, grid=(15, 20), k=64, d=768, hid=512, before=70, after=30):
         z = lambda dt, *s: torch.zeros(cap, n, *s, dtype=dt)
         self.tok, self.cls, self.pad, self.counts = z(torch.int8, *grid, k), z(torch.half, d), z(torch.int8, len(factors)), z(torch.half, 8)
         self.first, self.cut, self.r_task, self.r_nov = z(torch.bool), z(torch.bool), z(torch.float32), z(torch.float32)
-        self.h = z(torch.half, hid)
-        self.fields = ("tok", "cls", "pad", "counts", "first", "cut", "r_task", "r_nov", "h")
+        self.h, self.up, self.dead = z(torch.half, hid), z(torch.bool), z(torch.bool)
+        self.fields = ("tok", "cls", "pad", "counts", "first", "cut", "r_task", "r_nov", "h", "up", "dead")
         self.bytes = sum(getattr(self, f)[0, 0].numel() * getattr(self, f).element_size() for f in self.fields)
         self.n, self.cap, self.lo, self.head, self.lock = n, cap, 0, 0, threading.Lock()
+        self.before, self.after, self.born, self.until = before, after, torch.zeros(n, dtype=torch.long), torch.full((n,), -1)
 
     def added(self):
         return (self.head - self.lo) * self.n
@@ -60,16 +61,15 @@ class Replay:
             if self.head == self.lo:
                 self.lo = self.head = tick
             assert tick == self.head, (tick, self.head)
+            first, died = values[4].bool(), values[-1].bool()
+            self.born = torch.where(first, tick, self.born)
+            self.until = torch.where(died, tick + self.after, torch.where(first, -1, self.until))
+            values[-1] = self.until >= tick
             for f, v in zip(self.fields, values, strict=True):
                 getattr(self, f)[tick % self.cap].copy_(v)
+            for e in died.nonzero().flatten().tolist():
+                self.dead[torch.arange(max(tick - self.before, int(self.born[e]), self.lo, tick - self.cap + 1), tick) % self.cap, e] = True
             self.head = tick + 1
-
-    def credit(self, env, tick, amount):
-        with self.lock:
-            if not max(self.lo, self.head - self.cap) <= tick < self.head:
-                return False
-            self.r_task[tick % self.cap, env] += amount
-            return True
 
     def sample(self, B, L, ahead, skip=0, later=(10, 1200), hot=0.25, margin=32):
         with self.lock:
@@ -89,7 +89,7 @@ class Replay:
         t = s[None] + torch.arange(L + ahead)[:, None]
         idx = (t % cap) * n + e
         row = lambda f, i: getattr(self, f).flatten(0, 1).index_select(0, i.flatten()).view(*i.shape, *getattr(self, f).shape[2:])
-        out = {f: row(f, idx) for f in ("cls", "pad", "first")} | {f: row(f, idx[:L]) for f in ("tok", "counts", "cut", "r_task", "r_nov")}
+        out = {f: row(f, idx) for f in ("cls", "pad", "first")} | {f: row(f, idx[:L]) for f in ("tok", "counts", "cut", "r_task", "r_nov", "up", "dead")}
         out["ok"], out["h"], out["pad0"] = t < head, row("h", (s % cap) * n + e), row("pad", ((s - 1) % cap) * n + e)
         t0 = s + skip
         tt = t0[:, None] + torch.arange(1, later[1] + 1)

@@ -40,7 +40,7 @@ class Reward:
         shown, now = np.asarray(v["shown"], bool).any(1) & ~black, self.val["lives"]
         died = ~boot & (now >= 0) & (self.lives >= 0) & (now == self.lives - 1)
         self.lives, self.deaths = np.where(boot, -1, np.where(now >= 0, now, self.lives)), self.deaths + int(died.sum())
-        return r.astype(np.float32), np.stack([self.val[k] for k in COUNTERS], 1), shown, died
+        return r.astype(np.float32), np.stack([self.val[k] for k in COUNTERS], 1), shown, died, delta > 0
 
     def save(self):
         if self.path:

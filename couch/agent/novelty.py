@@ -18,11 +18,10 @@ class Novelty:
         self.ring, self.ep = torch.zeros(n, ring, d, dtype=torch.half, device=device), torch.zeros(n, ring, dtype=torch.long, device=device)
         self.pa, self.pb = (torch.zeros(pairs, d, dtype=torch.half, device=device) for _ in range(2))
         self.protos, self.zp = torch.zeros(cap, d, dtype=torch.half, device=device), torch.zeros(cap, z, device=device)
-        self.count, self.seen = torch.zeros(cap, device=device), torch.zeros(n, cap, dtype=torch.bool, device=device)
-        self.promise, self.chosen, self.uid, self.jpg, self.z = torch.ones(cap, device=device), torch.zeros(cap, device=device), torch.zeros(cap, dtype=torch.long, device=device), {}, None
+        self.count, self.seen, self.z = torch.zeros(cap, device=device), torch.zeros(n, cap, dtype=torch.bool, device=device), None
         self.frozen = copy.deepcopy(self.phi).requires_grad_(False)
         self.episode, self.rows = torch.zeros(n, dtype=torch.long, device=device), torch.arange(n, device=device)
-        self.n, self.t, self.size, self.kept, self.loss, self.merged, self.next, self.uids, self.head = n, 0, 0, 0, None, 0, warm, 0, None
+        self.n, self.t, self.size, self.kept, self.loss, self.merged, self.next = n, 0, 0, 0, None, 0, warm
         self.tau, self.beta, self.window, self.R, self.M, self.cap, self.every, self.shuffle = tau, beta, window, ring, pairs, cap, every, shuffle
 
     def embed(self, x):
@@ -71,16 +70,14 @@ class Novelty:
             lead[len(keep)], home[i] = z[i], len(keep)
             keep.append(i)
         k = len(keep)
-        count, chosen = (torch.zeros(k, device=z.device).index_add_(0, home, x[:self.size]) for x in (self.count, self.chosen))
+        count = torch.zeros(k, device=z.device).index_add_(0, home, self.count[:self.size])
         seen = torch.zeros(self.n, k, device=z.device).index_add_(1, home, self.seen[:, :self.size].float()) > 0
         idx = torch.tensor(keep, dtype=torch.long, device=z.device)
-        self.protos[:k], self.zp[:k], self.count[:k], self.chosen[:k], self.seen[:, :k] = self.protos[idx], z[idx], count, chosen, seen
-        self.promise[:k], self.uid[:k] = self.promise[idx], self.uid[idx]
-        self.count[k:self.size], self.chosen[k:self.size], self.promise[k:self.size], self.seen[:, k:self.size] = 0, 0, 1, False
-        self.jpg = {u: self.jpg[u] for u in self.uid[:k].tolist() if u in self.jpg}
+        self.protos[:k], self.zp[:k], self.count[:k], self.seen[:, :k] = self.protos[idx], z[idx], count, seen
+        self.count[k:self.size], self.seen[:, k:self.size] = 0, False
         self.merged, self.size = self.merged + self.size - k, k
 
-    def cells(self, z, x, frames=None):
+    def cells(self, z, x):
         best, idx = (z @ self.zp[:self.size].T).max(1) if self.size else (torch.full((len(z),), -1.0, device=z.device), torch.zeros(len(z), dtype=torch.long, device=z.device))
         for i in torch.nonzero(1 - best > self.tau).flatten().tolist():
             if self.size:
@@ -88,10 +85,6 @@ class Novelty:
                 if 1 - b <= self.tau or self.size >= self.cap:
                     idx[i] = j
                     continue
-            if frames is not None:
-                self.jpg[self.uids] = jpeg(frames[i])
-            self.uid[self.size], self.uids, h = self.uids, self.uids + 1, self.head
-            self.promise[self.size] = 1.0 if h is None else h[2][(F.normalize(x[i].float(), dim=0) @ h[0] + h[1]).argmax()]
             self.protos[self.size], self.zp[self.size], idx[i], self.size = x[i].half(), z[i], self.size, self.size + 1
         return idx
 
@@ -100,13 +93,11 @@ class Novelty:
             return torch.full((len(z),), -1, dtype=torch.long, device=z.device)
         sim = z @ self.zp[:self.size].T
         sim, top = sim.masked_fill(1 - sim <= self.tau, -2).topk(min(k, self.size), 1)
-        w = (self.promise / (1 + self.count).sqrt() / (1 + self.chosen).sqrt())[top] * (sim > -2)
+        w = (1 + self.count).rsqrt()[top] * (sim > -2)
         ok = w.sum(1) > 0
-        idx = torch.where(ok, top.gather(1, torch.multinomial(w + ~ok[:, None], 1)).squeeze(1), -1)
-        self.chosen.index_add_(0, idx[ok], torch.ones(int(ok.sum()), device=z.device))
-        return idx
+        return torch.where(ok, top.gather(1, torch.multinomial(w + ~ok[:, None], 1)).squeeze(1), -1)
 
-    def __call__(self, cls, clear, boot, frames=None):
+    def __call__(self, cls, clear, boot):
         clear, boot = (torch.as_tensor(v, device=self.ring.device) for v in (clear, boot))
         self.episode += boot
         self.ring[:, self.t % self.R], self.ep[:, self.t % self.R] = cls.half(), self.episode
@@ -119,22 +110,18 @@ class Novelty:
         if self.loss is None:
             return torch.zeros(self.n, device=cls.device)
         self.z = self.embed(cls)
-        idx = self.cells(self.z, cls, frames)
+        idx = self.cells(self.z, cls)
         first = ~self.seen[self.rows, idx]
-        w = self.promise[idx]
-        pay = self.beta * first * torch.where(w > 1, 1.0, (1 + self.count[idx]).rsqrt()) * w * ~clear
+        pay = self.beta * first * (1 + self.count[idx]).rsqrt() * ~clear
         self.seen[self.rows, idx] = True
         self.count.index_add_(0, idx, first.float())
         return pay.roll(self.n // 2) if self.shuffle else pay
 
     def state(self):
-        return {"phi": self.phi.state_dict(), "protos": self.protos[:self.size].cpu(), "count": self.count[:self.size].cpu(), "tau": self.tau,
-                "promise": self.promise[:self.size].cpu(), "chosen": self.chosen[:self.size].cpu(), "uid": self.uid[:self.size].cpu(), "uids": self.uids, "jpg": dict(self.jpg)}
+        return {"phi": self.phi.state_dict(), "protos": self.protos[:self.size].cpu(), "count": self.count[:self.size].cpu(), "tau": self.tau}
 
     def load(self, s):
         self.phi.load_state_dict(s["phi"])
         self.size, self.loss = len(s["protos"]), 0.0
         self.protos[:self.size], self.count[:self.size] = s["protos"].to(self.protos), s["count"].to(self.count)
-        self.promise[:self.size], self.chosen[:self.size], self.jpg = s.get("promise", 1.0), s.get("chosen", 0.0), dict(s.get("jpg", {}))
-        self.uid[:self.size], self.uids = s.get("uid", torch.arange(self.size)), s.get("uids", self.size)
         self.zp[:self.size], self.frozen = self.embed(self.protos[:self.size]), copy.deepcopy(self.phi).requires_grad_(False)
