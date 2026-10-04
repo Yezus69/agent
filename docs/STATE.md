@@ -3,7 +3,9 @@
 Goal and rules: AGENTS.md. History by tag: `pre-replay-2026-10-03` (one network + PPO), `pre-one-2026-10-03` (chains, judges,
 programs), older `pre-coins-2026-09-29`, `pre-trim-2026-09-28`, `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`.
 Branch `fusion` (9c0f573) holds the Director/Clerk harness the owner rejected; branch `review` is the system described here.
-Stars taken by the general architecture so far: 0. Course entries without telemetry in the loop: 0.
+Stars taken by the general architecture so far: 0. Course entries without telemetry in the loop: 0. Castle entries without a
+death on System 2's reward alone: 263 of 1,401 episodes (x3 real v2) against 5 of 1,164 with shuffled labels.
+Owner (2026-10-04): this code will not take all 120 stars at any compute. Agreed; the structural blockers are listed under Open.
 
 ## What the owner asked (2026-10-03) and what the night measured
 1. "The 6-second clip test could be flawed; LLMs are smart given enough context and a clear goal." He was right. The probes that made
@@ -82,16 +84,30 @@ down by one) ends the task return; the HUD reader gave one false death in a dial
 Tests: 59 CPU tests incl. two toy learning tests (task 0.77; goal 0.54 vs 0.14 shuffled).
 
 ## Open
+0. Structural blockers to the bar (all 120 stars with the same code), none removable by compute: every new game wipes the save and
+   the stall rule restarts after 120 s, so stars never accumulate; Phi is one scalar from one frame and neither Phi nor the
+   controller is told which objective is pursued; the plain-difference reward can lock onto a mislabelled place (the 3-star door
+   message box scored 0.24); decisions come every 0.8 s; rare button sequences appear only by chance among 16 candidates; System
+   1 remembers about 12-15 s.
 1. x3 real (02:03-04:03, the first live run of the review loop, 24 task-mode envs, no stall restart): mechanically sound (302
    reviews, 0 failed, 11,900 labels, held-out pair accuracy 0.81, 2 points of the Codex week) and NO effect on play: true
    episode-end progress flat near 0.2, castle entry in 7.4% of episodes (0.9% before a death), no course entry. Looked at: a fast
    approach in the first 40 s, a fall into the moat beside the bridge, 14 minutes of swimming with Phi 0.00-0.16. The shuffled arm
    was not run: while the learner cannot climb even the oracle from the start, the control cannot inform. Rerun real vs shuffled
    (`runs/x3/launch.sh real|shuf <minutes>`, now with `--stall 120`) once the bench shows castle entries before a death.
-2. x3 real v2 (from 06:10): the same review loop with `--pick 16 --commit 8 --stall 120` and the empty-stream gate. Expected:
-   median ticks to true Phi 0.3 below 300 by minute 60 (v1 about 700), castle entries before a death above 5% (v1 0.9%),
-   odds 50%; a course entry within 2 h, 10%. Then the shuffled arm. Bench next: option length chosen by the picker; the
-   oracle paid through the prog stream instead of the discount hack; a geodesic potential is not worth building.
+2. x3 real v2 (06:11-08:00, 110 min; the review loop with `--pick 16 --commit 8 --stall 120` and the empty-stream gate; System
+   2's Phi is the only progress signal, telemetry scores only): castle entered BEFORE any death in 0%, 2.5%, 3.7%, 26%, 40%, 30%,
+   17%, 9%, 10%, 26%, 32% of the episodes of successive 10-minute windows (about 263 of 1,401 episodes; v1: 3 of 324); deaths
+   0.00-0.02 per episode; median ticks to true Phi 0.3: 1302, 196, 97, 80, 72, then 70-150; swim share 0.15-0.19 in the good
+   windows, 0.56-0.66 in the dip at minutes 60-90, 0.12 at the end. No course entry, no star. 461 reviews, 0 failed, 18,088
+   labels, held-out pair accuracy 0.79-0.81, 2 points of the Codex week. Looked at (minute 59-62): one episode runs from the
+   start over the bridge, through the door and the lobby to a star door that needs 3 stars and stays in its message box; five
+   run into the lake and restart on stall. CONTROL x3 shuf (08:00-09:36, stopped by the owner at minute 97 of 110; the same
+   run with each review's labels permuted across its frames): castle before a death in 5 of 1,164 episodes (0%, 1.8%, 0%, 0%,
+   0%, 0.8%, 0%, 0%, 0.8%, 0.8% per window), median ticks to true Phi 0.3 between 125 and 2,500 with no trend, held-out pair
+   accuracy 0.49. The effect is System 2's labels: 18.8% vs 0.4% of episodes.
+   Next: the reviewer's labels inside the castle now accumulate; watch whether Phi leads to the Bob-omb door. On the bench:
+   option length chosen by the picker (decisions every 0.8 s are too slow for fights); the oracle paid through the prog stream.
 3. Phi is single-frame; a short temporal context may remove the camera-view component. The reviewer could also name the next
    objective in words (a later layer: language-conditioned goals from hindsight labels); not built.
 4. hud.py still hard-codes SM64's counters; the lives reader misfires in dialog boxes.
