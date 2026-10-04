@@ -4,6 +4,7 @@ import math
 import threading
 import time
 from concurrent.futures import Future
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -344,7 +345,7 @@ def test_toy_learner_climbs_the_task_stream():
 
 
 def test_toy_learner_follows_true_goals_twice_as_often_as_shuffled():
-    net, fresh = trained(0, 2500, 2400, goals=True)
+    net, fresh = trained(0, 2500, 1200, goals=True)
     goal, shuffled = star(net, 600, 0, pick=8, commit=4, seed=2)[1], star(net, 600, 0, shuffle=True, pick=8, commit=4, seed=2)[1]
     assert goal >= 2 * shuffled and goal >= fresh[1] + 0.3
 
@@ -477,6 +478,15 @@ def test_a_resumed_learner_makes_the_same_next_update_as_an_uninterrupted_one():
     assert all(torch.equal(one[k], two[k]) for k in one) and all(torch.equal(p, q) for p, q in zip(net.state_dict().values(), twin.state_dict().values()))
     assert (back.updates, back.trained) == (learner.updates, learner.trained) and torch.equal(back.var, learner.var)
     assert {"dormant_actor", "dormant_critic", "gru_saturated", "belief_srank", "ln_eye", "ln_critic", "w_actor", "w_critic", "w_gru"} <= set(learner.stats())
+
+
+def test_a_learner_that_fails_to_start_raises_its_error_from_stats():
+    _, _, learner = toy()
+    learner.dev = torch.device("cuda")
+    with pytest.raises(ValueError, match="specified index"):
+        learner.run()
+    with pytest.raises(ValueError, match="specified index"):
+        learner.stats()
 
 
 class Fake:
@@ -719,3 +729,19 @@ def test_a_life_that_gains_a_star_is_kept_at_full_rate_from_its_first_tick_in_th
         assert z["tick"].tolist() == list(ticks) and z["r_task"].tolist() == [0] * (len(ticks) - 1) + [1] and not z["first"].any()
         assert len(rows) == len(ticks) and all(a.tobytes() == kept[t][0][e] for a, t in zip(rows, ticks))
         assert np.array_equal(z["pad"], np.stack([kept[t][1][e].numpy() for t in ticks])) and np.array_equal(z["counts"], np.stack([kept[t][2][e].numpy() for t in ticks]))
+
+
+def test_every_checkpoint_carries_the_review_labels_it_started_from_when_no_reviewer_runs(tmp_path, monkeypatch):
+    import couch.agent.play as play
+
+    rv, net = Review(None, "", 2, d=8), small((5, 2))
+    rv.store(1, torch.randn(40, 8), list(range(40)), [0] * 40)
+    env = SimpleNamespace(n=2, frame_hw=(32, 48), factors=[5, 2], step=lambda pad: np.zeros((2, 32, 48, 3), np.uint8), dones=lambda: np.ones(2, bool), live=lambda: np.ones(2, bool))
+    monkeypatch.setattr(play, "Eyes", lambda *a, **kw: eyes)
+    (tmp_path / "STOP").touch()
+    labels = rv.state()
+    for _ in range(2):
+        rp = ring(tmp_path)
+        play.fly(env, tmp_path, 1, net, Reward(2, Fake(2), {"stars": "objective"}), tiny(2), Learner(copy.deepcopy(net), rp, **KW), rp, save=tmp_path / "policy.pt", labels=labels, device="cpu")
+        labels = torch.load(tmp_path / "policy.pt", weights_only=False)["labels"]
+        assert labels["calls"] == rv.calls and all(torch.equal(labels[k], v) for k, v in rv.set.items())

@@ -61,7 +61,7 @@ class Learner:
         self.target = copy.deepcopy(net.critics).requires_grad_(False)
         net.eye.to(memory_format=torch.channels_last)
         decay, rest = [p for p in net.parameters() if p.ndim >= 2], [p for p in net.parameters() if p.ndim < 2]
-        self.opt = torch.optim.AdamW([{"params": decay, "weight_decay": 0.05}, {"params": rest, "weight_decay": 0.0}], lr=lr, betas=(0.99, 0.99), foreach=True)
+        self.opt = torch.optim.AdamW([{"params": decay, "weight_decay": 0.05}, {"params": rest, "weight_decay": 0.0}], lr=lr, betas=(0.9, 0.99), foreach=True)
         self.start = torch.tensor(start_pad(net.factors), device=self.dev)
         self.gamma = torch.tensor(GAMMA, device=self.dev)
         self.gen = torch.Generator(self.dev).manual_seed(seed)
@@ -216,13 +216,13 @@ class Learner:
                 "ln_eye": gain(net.eye), "ln_critic": gain([m for q in net.critics for m in q]), "w_actor": mag(net.actor), "w_critic": mag(net.critics), "w_gru": mag(net.gru)}
 
     def stats(self):
+        if self.error is not None:
+            raise self.error
         now, u = time.time(), self.updates
         out = {k: round(float(v) / max(u - self.u0, 1), 4) for k, v in self.sums.items()}
         out |= {"updates": u, "ups": round((u - self.u0) / (now - self.t0), 2), "replayed_per_tick": round(self.trained / max(self.replay.added(), 1), 2),
                 "sigma": [round(float(s), 4) for s in self.net.sigma], "pay": [float(f"{float(s):.2g}") for s in self.net.pay]} | self.health
         self.sums, self.t0, self.u0 = {}, now, u
-        if self.error is not None:
-            raise self.error
         return out
 
     def state(self):
@@ -234,16 +234,16 @@ class Learner:
         self.updates, self.trained, self.u0, self.var = s["updates"], s["trained"], s["updates"], s["var"].to(self.dev)
         self.gen.set_state(s["gen"])
 
-    def run(self, until=None):
-        if self.dev.type == "cuda":
-            torch.cuda.set_device(self.dev)
+    def run(self):
         try:
-            while not self.stop and until is None and self.replay.added() < self.warm:
+            if self.dev.type == "cuda":
+                torch.cuda.set_device(self.dev)
+            while not self.stop and self.replay.added() < self.warm:
                 time.sleep(0.1)
             with ThreadPoolExecutor(1) as pool:
                 last, nxt = time.time(), pool.submit(self.fetch)
-                while not self.stop and (until is None or time.time() < until):
-                    if until is None and self.trained > self.ratio * self.replay.added():
+                while not self.stop:
+                    if self.trained > self.ratio * self.replay.added():
                         time.sleep(0.005)
                         continue
                     b, nxt = nxt.result(), pool.submit(self.fetch)

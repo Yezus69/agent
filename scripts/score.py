@@ -4,7 +4,7 @@ import json
 
 import numpy as np
 
-GROUNDS, CASTLE, COURSE, FIRST_PERSON = 16, 6, 9, 0x0C000227
+CASTLE, COURSE, FIRST_PERSON = 6, 9, 0x0C000227
 
 
 def episode(path):

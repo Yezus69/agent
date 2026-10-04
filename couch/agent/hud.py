@@ -90,6 +90,7 @@ def fit(X, T, steps=3000, batch=64, lr=1e-3, device="cuda", seed=0):
     for s in range(steps):
         i = torch.randint(len(X), (batch,), device=device)
         x = X[i].float() * (0.85 + 0.3 * torch.rand(batch, 1, 1, 1, device=device)) + 20 * (torch.rand(batch, 1, 1, 3, device=device) - 0.5)
+        x = torch.roll(x, (int(torch.randint(-2, 3, ())), int(torch.randint(-3, 4, ()))), (1, 2))
         l = loss(head(x.clamp(0, 255)), {k: v[i] for k, v in T.items()})
         opt.zero_grad()
         l.backward()
@@ -172,7 +173,7 @@ def decode(b):
 
 
 class Relabel:
-    def __init__(self, s2, prompt, base, out, every=30.0, need=100, per=4, cap=2000, rate=0.002, calls=6, seed=0, device="cuda", steps=3000, keep=4000):
+    def __init__(self, s2, prompt, base, out, every=30.0, need=100, per=4, cap=2000, rate=0.002, calls=6, seed=0, device="cuda", steps=8000, keep=4000):
         self.prompt, self.s2, self.base, self.out, self.every, self.need, self.per, self.rate, self.calls, self.device, self.steps = s2, base, Path(out), every * 60, need, per, rate, calls, device, steps
         self.rng, self.pool, self.jobs, self.sent = np.random.default_rng([seed, 47]), deque(maxlen=cap), [], deque()
         self.prev, self.reader, self.current, self.fitting, self.last, self.tick, self.fits = None, None, None, None, time.time(), 0, []

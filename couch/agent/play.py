@@ -109,7 +109,7 @@ def log(run, row):
 
 
 def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None, review=None, goals=False, task_envs=None, pick=0, commit=1, near=256, shuffle_goals=False,
-        min_ratio=0.0, save=None, seed=0, film=4, stride=1, pipe=True, retain=40, disk_min=10.0, watch=None, snap=10.0, spent=0.0, device="cuda"):
+        min_ratio=0.0, save=None, seed=0, film=4, stride=1, pipe=True, retain=40, disk_min=10.0, watch=None, snap=10.0, spent=0.0, labels=None, device="cuda"):
     run, dev, n = Path(run), torch.device(device), env.n
     pipe = pipe and hasattr(env, "send")
     eyes, rec, gen, pool = Eyes(dev, env.frame_hw, batch_size=n), Recorder(run, n, film, stride, retain), torch.Generator(dev).manual_seed(seed), ThreadPoolExecutor(8)
@@ -136,7 +136,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
         with learner.busy:
             twin, state = copy.deepcopy(learner.net), learner.state()
         seconds = spent + time.time() - t0
-        twin.save(save, labels=review.state() if review is not None else None, learner=state, clock={"tick": tick, "seconds": seconds})
+        twin.save(save, labels=review.state() if review is not None else labels, learner=state, clock={"tick": tick, "seconds": seconds})
         if seconds // 3600 > hour:
             hour = int(seconds // 3600)
             (run / "ck").mkdir(exist_ok=True)
