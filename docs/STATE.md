@@ -94,6 +94,8 @@ rewrote the castle event from real frames.
 ## x2 (17:56-19:56, 120 min, the same question with the harness fixed): S2 changed behaviour, by paying for drowning
 REAL vs SHUF, 12 envs, seed 202, fresh weights, no goals. Its minute-60 rule passed on swim share (0.485 vs 0.677). At minute 81:
 episodes with a castle entry REAL 10/48 vs SHUF 6/57 (+0.10, CI [-0.04, 0.24]); course 0; 6,887 S2 calls -> 51 credits of +0.05.
+Final (minute 121): castle-entry episodes REAL 12/75 vs SHUF 9/90; last hour 10/45 vs 4/51 with 0.76 vs 0.29 deaths per episode;
+course 0, stars 0; swim share converged (0.45 vs 0.48); Codex week 7% -> 9%. Policies: runs/x2/{real,shuf}/policy.pt.
 An independent check of the traces: in e1, x1 and x2 NO episode came within 1,500 units of the door before its first death; every
 approach followed a death (dying respawns Mario at the door). REAL died 1.39 times per episode vs 0.83: the bridge, mat and hall
 credits were collected after the respawn, so the event reward reinforced dying. Looked at: REAL walks ~4 min, drowns, respawns at the
