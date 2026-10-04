@@ -33,9 +33,10 @@ def reach(first, ok, t, k, j=slice(None)):
 
 
 class Learner:
-    def __init__(self, net, replay, act=None, device="cuda", B=32, burn=40, train=80, n=10, K=16, near=15, far=(50, 150), later=(10, 1200), lr=1e-4, warm=20000,
-                 ratio=64.0, sync=10.0, seed=0):
-        self.net, self.replay, self.act, self.dev = net.train(), replay, act, torch.device(device)
+    def __init__(self, net, replay, act=None, device="cuda", B=32, burn=40, train=80, n=10, K=16, near=15, far=(50, 150), later=(10, 1200), commit=8, lr=1e-4,
+                 warm=20000, ratio=64.0, sync=10.0, seed=0):
+        assert 1 <= commit <= n
+        self.net, self.replay, self.act, self.dev, self.commit = net.train(), replay, act, torch.device(device), commit
         self.B, self.burn, self.train, self.n, self.K, self.near, self.far, self.later = B, burn, train, n, K, near, far, later
         self.L, self.ahead, self.warm, self.ratio, self.sync = burn + train + n, max(near, *far) - n, warm, ratio, sync
         self.target = copy.deepcopy(net.critics).requires_grad_(False)
@@ -110,11 +111,22 @@ class Learner:
             a = net.sample(lg.expand(4, *lg.shape), hd.expand(4, *hd.shape), pv[n:].expand(4, *pv[n:].shape), self.gen)
             v = net.value(net.q(Y[n:], a, c, self.target)).amin(-2).mean(0)
             G = nstep(r, stop, v, self.gamma, n)
+            C, sg = self.commit, stop[:, B:, 1]
+            Yc, cc = Y[C:C + tr, B:], c[B:]
+            lg, hd = net.policy(Yc, cc)
+            best = net.value(net.q(Yc, net.candidates(lg, hd, pv[C:C + tr, B:], K, self.gen, fresh=True), cc, self.target)).amin(-2)[..., 1].amax(0)
+            G[:, B:, 1] = nstep(r[:, B:, 1], sg, best, GAMMA[1], C)
+            held, live = torch.ones_like(sg[:tr]), torch.ones_like(sg[:tr])
+            for j in range(C):
+                held &= ~live | (pad[bu + j:bu + j + tr] == pad[bu:bu + tr]).all(-1)
+                live &= ~sg[j:j + tr]
         mask = torch.ones(tr, 2 * B, 3, device=self.dev)
         mask[..., 1] = mode == 1
+        fit = mask.clone()
+        fit[:, B:, 1] *= held
         logits = net.q(Y[:tr], at, c)
         ce = -(twohot(G, net.bins)[..., None, :, :] * F.log_softmax(logits.float(), -1)).sum(-1).mean(-2)
-        per = (ce * mask).sum((0, 1)) / mask.sum((0, 1)).clamp(min=1)
+        per = (ce * fit).sum((0, 1)) / fit.sum((0, 1)).clamp(min=1)
         Yd = Y[:tr].detach()
         lg, hd = net.policy(Yd, c)
         with torch.no_grad():
@@ -131,6 +143,7 @@ class Learner:
         q = (net.value(logits.detach()).mean(-2) * mask).sum((0, 1)) / mask.sum((0, 1)).clamp(min=1)
         hind = (kind == 0).float()
         stats = {"loss_task": per[0], "loss_goal": per[1], "loss_explore": per[2], "q_task": q[0], "q_goal": q[1], "q_explore": q[2], "actor": actor, "ent": ent, "wm": wm,
+                 "option_rows": fit[..., 1].sum() / mask[..., 1].sum().clamp(min=1),
                  "arrival": (arrived[bu + 1:, B:].any(0) * hind).sum() / hind.sum().clamp(min=1), "at_goal": (arrived[bu:bu + tr, B:].float().mean(0) * hind).sum() / hind.sum().clamp(min=1)} | cos
         return per.sum() + actor + wm, stats
 

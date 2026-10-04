@@ -272,11 +272,11 @@ def test_temporal_embedding_learns_neighbours():
     assert float((z * z2).sum(1).mean()) > float((z @ z2.T).fill_diagonal_(0).sum() / (40 * 39)) + 0.3
 
 
-def star(net, ticks, tasks, replay=None, shuffle=False, learner=None, n=8, arms=4, depth=2, limit=(20, 20), seed=0):
+def star(net, ticks, tasks, replay=None, shuffle=False, learner=None, pick=0, commit=1, edge=4, n=8, arms=4, depth=2, limit=(24, 24), seed=0):
     g, size = torch.Generator().manual_seed(1), 1 + arms * depth
     views, cls = torch.randn(size, 6, 16, generator=g), torch.linalg.qr(torch.randn(16, 16, generator=g))[0][:size].contiguous()
     gen, task, still = torch.Generator().manual_seed(seed), torch.arange(n) < tasks, torch.tensor([2, 0])
-    pos, left, goal, shown = (torch.zeros(n, dtype=torch.long) for _ in range(4))
+    pos, left, goal, shown, run, held = (torch.zeros(n, dtype=torch.long) for _ in range(6))
     h, prev, boot = torch.zeros(1, n, net.cfg["hid"]), still.repeat(n, 1), torch.ones(n, dtype=torch.bool)
     wins, arrivals, starts = 0, 0, torch.zeros(2)
     for t in range(ticks):
@@ -291,13 +291,17 @@ def star(net, ticks, tasks, replay=None, shuffle=False, learner=None, n=8, arms=
             net.tokens.offer(patches)
         tok, mode = net.tokens.encode(patches), torch.where(task, 0, 1)
         h2 = net.step(net.tokens.decode(tok), prev, torch.zeros(n, 8), h)
-        act = net.act(h2[0], net.ctx(cls[shown] * ~task[:, None], mode), mode, prev, gen)
+        due = (held <= 0) | boot
+        act = torch.where(due[:, None], net.act(h2[0], net.ctx(cls[shown] * ~task[:, None], mode), mode, prev, gen, pick), prev)
+        held = torch.where(due, commit, held) - 1
         if replay is not None:
             replay.add(t, tok, cls[pos], act, torch.zeros(n, 8), boot, boot, r, torch.zeros(n), h[0])
-        h, prev, k = h2, act, act[:, 0]
+        k = act[:, 0]
+        run = torch.where(k == prev[:, 0], run + 1, 1)
+        h, prev, go = h2, act, run >= edge
         arm, a, d = k - (k > 2).long(), (pos - 1).clamp(min=0) // depth, (pos - 1).clamp(min=0) % depth + 1
         d = torch.where(pos == 0, (k != 2).long(), torch.where(k == 2, d, torch.where(arm == a, (d + 1).clamp(max=depth), d - 1)))
-        pos = torch.where(d == 0, 0, 1 + torch.where(pos == 0, arm, a) * depth + d - 1)
+        pos, run = torch.where(go, torch.where(d == 0, 0, 1 + torch.where(pos == 0, arm, a) * depth + d - 1), pos), torch.where(go, 0, run)
         left -= 1
         boot = (left == 0) | (r > 0) | hit
         if learner is not None and replay.added() >= learner.warm:
@@ -310,13 +314,14 @@ def toy(seed=0):
     net = Policy((5, 2), grid=(2, 3), d=16, k=4, ch=8, emb=32, hid=32, z=16, width=64)
     net.tokens.need = 400
     rp = Replay(8, 4000, (5, 2), grid=(2, 3), k=4, d=16, hid=32)
-    learner = Learner(net, rp, device="cpu", B=16, burn=4, train=12, n=5, K=8, near=3, far=(6, 10), later=(2, 20), lr=1e-3, warm=400, seed=seed)
+    learner = Learner(net, rp, device="cpu", B=16, burn=4, train=12, n=5, K=8, near=3, far=(6, 10), later=(2, 20), commit=4, lr=1e-3, warm=400, seed=seed)
     learner.bank = (nn.Identity(), torch.linalg.qr(torch.randn(16, 16, generator=torch.Generator().manual_seed(1)))[0][:9], 0.3)
     return net, rp, learner
 
 
-def trained(tasks, ticks, updates, seed=0):
-    net, rp, learner = toy(seed)
+def trained(tasks, ticks, updates, seed=0, learner=None):
+    net, rp, made = toy(seed)
+    learner = learner(net, rp) if learner else made
     behaviour = copy.deepcopy(net)
     fresh = star(behaviour, ticks, tasks, rp, seed=seed)
     net.tokens.load_state_dict(behaviour.tokens.state_dict())
@@ -325,10 +330,11 @@ def trained(tasks, ticks, updates, seed=0):
     return net, fresh
 
 
-def online(seed, ticks=1100):
-    net, rp, learner = toy(seed)
-    star(net, ticks, 0, rp, learner=learner, seed=seed)
-    return star(net, 600, 0, seed=2)[1], star(net, 600, 0, shuffle=True, seed=2)[1]
+def online(seed, ticks=1100, learner=None):
+    net, rp, made = toy(seed)
+    learner = learner(net, rp) if learner else made
+    star(net, ticks, 0, rp, learner=learner, pick=8, commit=4, seed=seed)
+    return star(net, 600, 0, pick=8, commit=4, seed=2)[1], star(net, 600, 0, shuffle=True, pick=8, commit=4, seed=2)[1]
 
 
 def test_toy_learner_climbs_the_task_stream():
@@ -339,7 +345,7 @@ def test_toy_learner_climbs_the_task_stream():
 
 def test_toy_learner_follows_true_goals_twice_as_often_as_shuffled():
     net, fresh = trained(0, 2500, 800)
-    goal, shuffled = star(net, 600, 0, seed=2)[1], star(net, 600, 0, shuffle=True, seed=2)[1]
+    goal, shuffled = star(net, 600, 0, pick=8, commit=4, seed=2)[1], star(net, 600, 0, shuffle=True, pick=8, commit=4, seed=2)[1]
     assert goal >= 2 * shuffled and goal >= fresh[1] + 0.3
 
 
