@@ -5,7 +5,7 @@ import torch.nn.functional as F
 from couch.agent.replay import Tokens
 
 COUNTERS = ("coins", "stars", "lives", "health")
-W = torch.tensor([[1.0, 0.0, 0.3], [0.0, 1.0, 0.0], [0.3, 0.0, 1.0]])
+W = torch.tensor([[1.0, 0.0, 0.3, 1.0], [0.0, 1.0, 0.0, 0.0], [0.3, 0.0, 1.0, 0.3]])
 
 
 def floor(k):
@@ -40,10 +40,10 @@ class Policy(nn.Module):
         self.pad_in, self.count_in = nn.Linear(A, 128), nn.Linear(2 * len(COUNTERS), 32)
         self.gru = nn.GRU(emb + 160, hid)
         self.actor = mlp(hid + c, width, A + len(factors))
-        self.critics = nn.ModuleList(mlp(hid + A + c, width, 3 * bins) for _ in range(2))
+        self.critics = nn.ModuleList(mlp(hid + A + c, width, 4 * bins) for _ in range(2))
         self.wm_in, self.wm, self.wm_out = nn.Linear(A, 128), nn.GRU(128, hid), nn.Linear(hid, d)
         self.progress = nn.Sequential(nn.Dropout(0.1), nn.Linear(d, 256), nn.GELU(), nn.Dropout(0.2), nn.Linear(256, 1), nn.Sigmoid())
-        self.register_buffer("sigma", torch.ones(3))
+        self.register_buffer("sigma", torch.ones(4))
         self.register_buffer("bins", torch.linspace(-1, 1, bins) * symlog(torch.tensor(20.0)), persistent=False)
         with torch.no_grad():
             for m in (self.actor[-1], *(q[-1] for q in self.critics)):
@@ -85,7 +85,7 @@ class Policy(nn.Module):
 
     def q(self, h, a, c, critics=None):
         x = torch.cat([h.expand(*a.shape[:-1], -1), self.onehot(a), c.expand(*a.shape[:-1], -1)], -1)
-        return torch.stack([m(x).unflatten(-1, (3, -1)) for m in critics or self.critics], -3)
+        return torch.stack([m(x).unflatten(-1, (4, -1)) for m in critics or self.critics], -3)
 
     def value(self, logits):
         return symexp((F.softmax(logits.float(), -1) * self.bins).sum(-1))

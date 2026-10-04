@@ -159,7 +159,7 @@ def test_goal_stream_boot_before_arrival_is_worse_than_any_arrival():
 
     gamma, n = torch.tensor(GAMMA), 10
     step, fail = -0.01, -0.01 / (1 - GAMMA[1])
-    r, stop, v = torch.full((n, 2, 3), step), torch.zeros(n, 2, 3, dtype=torch.bool), torch.zeros(1, 2, 3)
+    r, stop, v = torch.full((n, 2, 4), step), torch.zeros(n, 2, 4, dtype=torch.bool), torch.zeros(1, 2, 4)
     r[0, 0, 1], stop[0, 0, 1], stop[n - 1, 1, 1] = fail, True, True
     out = nstep(r, stop, v, gamma, n)[0, :, 1]
     assert float(out[0]) == pytest.approx(fail) and float(out[0]) < float(out[1]) < 0
@@ -330,23 +330,26 @@ def test_toy_learner_follows_true_goals_twice_as_often_as_shuffled():
     assert goal >= 2 * shuffled and goal >= fresh[1] + 0.3
 
 
-def credited(spikes, at, wipe=None):
+def credited(spikes, at, wipe=None, prog=False):
     net, rp, learner = toy()
     star(copy.deepcopy(net), 500, 8, rp)
     b = rp.sample(learner.B, learner.L, learner.ahead, learner.burn, learner.later)
     for k in ("r_task", "r_nov", "cut", "first"):
         b[k].zero_()
-    b["r_task"][at] = torch.tensor(spikes)
+    f = torch.zeros_like(b["r_task"][learner.burn + 1:learner.L])
+    (f[at - learner.burn - 1] if prog else b["r_task"][at]).copy_(torch.tensor(spikes))
+    learner.bonus = lambda b: (f, f)
     if wipe is not None:
         b["first"][wipe] = b["cut"][wipe] = True
     x = torch.ones(learner.train, 2 * learner.B, requires_grad=True)
     net.logp = lambda *a: x
-    learner.losses(b)[0].backward()
-    return -x.grad[:, :learner.B] * x.numel(), learner
+    loss, stats = learner.losses(b)
+    loss.backward()
+    return -x.grad[:, :learner.B] * x.numel(), learner, stats
 
 
 def test_the_pad_logged_at_row_t_is_credited_from_the_reward_stored_at_row_t_plus_2():
-    w, learner = credited([1.0] * 16, 12)
+    w, learner, _ = credited([1.0] * 16, 12)
     bu = learner.burn
     t = 12 - 2 - bu
     assert bool((w.argmax(0) == t).all()) and bool((w[:t + 1].diff(dim=0) > 0).all()) and 1.5 < float(w[t, 0]) < 20
@@ -354,16 +357,28 @@ def test_the_pad_logged_at_row_t_is_credited_from_the_reward_stored_at_row_t_plu
 
 
 def test_actor_weights_rise_with_the_advantage_and_are_capped_at_20():
-    w, learner = credited([-1.0] + [float(k) for k in range(14)] + [1000.0], 12)
+    w, learner, _ = credited([-1.0] + [float(k) for k in range(14)] + [1000.0], 12)
     bu = learner.burn
     assert bool((w[12 - 2 - bu].diff() > 0).all()) and float(w[12 - 2 - bu, 0]) < 1 and float(w.max()) == 20 and float(w[12 - 2 - bu, -1]) == 20
 
 
 def test_the_two_pads_the_pipeline_discards_before_a_new_game_get_no_actor_weight_and_no_say_in_sigma():
-    w, learner = credited([1000.0] * 16, 16, wipe=15)
+    w, learner, _ = credited([1000.0] * 16, 16, wipe=15)
     t = 15 - learner.burn
     assert bool((w[t - 2:t] == 0).all()) and float(w[0, 0]) > 0 and torch.allclose(torch.cat([w[:t - 2], w[t:]]), torch.full((len(w) - 2, 16), float(w[0, 0])))
     assert float(learner.net.sigma[0]) < 1e-3
+
+
+def test_progress_pay_lands_in_the_prog_stream_and_the_game_counters_in_the_task_stream():
+    _, _, paid = credited([1.0] * 16, 12, prog=True)
+    _, _, game = credited([1.0] * 16, 12)
+    assert float(paid["adv_task"]) < 1e-6 and float(paid["adv_prog"]) > 0.1 and float(game["adv_prog"]) < 1e-6 and float(game["adv_task"]) > 0.1
+
+
+def test_the_prog_advantage_of_a_pad_discounts_at_0_99():
+    w, learner, _ = credited([1.0] * 16, 12, prog=True)
+    a = w[:12 - 2 - learner.burn + 1].log()
+    assert bool((a > 0.5).all()) and torch.allclose(a[:-1] / a[1:], torch.full_like(a[1:], 0.99 * 0.95), atol=1e-4)
 
 
 class Fake:

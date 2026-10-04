@@ -9,7 +9,7 @@ import torch.nn.functional as F
 
 from couch.agent.policy import start_pad, symlog
 
-GAMMA = (0.9997, 0.9995, 0.99)
+GAMMA = (0.9997, 0.9995, 0.99, 0.99)
 
 
 def nstep(r, stop, v, gamma, n):
@@ -67,7 +67,7 @@ class Learner:
         self.gamma = torch.tensor(GAMMA, device=self.dev)
         self.gen = torch.Generator(self.dev).manual_seed(seed)
         self.lock, self.bank, self.phi, self.stop, self.error, self.thread = threading.Lock(), None, (None, None), False, None, None
-        self.updates, self.trained, self.var = 0, 0, torch.zeros(3, device=self.dev)
+        self.updates, self.trained, self.var = 0, 0, torch.zeros(len(GAMMA), device=self.dev)
         self.sums, self.t0, self.u0 = {}, time.time(), 0
         self.review, self.kappa, self.snap, self.need, self.fixed, self.health = review, kappa, snap, need, None, {}
         self.paid, self.paid_at, self.paid_labels = copy.deepcopy(net.progress).requires_grad_(False).eval(), time.time(), 0
@@ -145,8 +145,9 @@ class Learner:
         two = lambda x: torch.cat([x, x], 1)
         P = slice(bu + 1, L)
         f, p = self.bonus(b)
-        r = two(torch.stack([b["r_task"][P] + f, torch.where(first[P], -0.01 / (1 - GAMMA[1]), -0.01), b["r_nov"][P]], -1))
-        stop = torch.stack([two(b["cut"][P]), two(first[P]) | arrived[P], two(first[P])], -1)
+        r = two(torch.stack([b["r_task"][P], torch.where(first[P], -0.01 / (1 - GAMMA[1]), -0.01), b["r_nov"][P], f], -1))
+        cut = two(b["cut"][P])
+        stop = torch.stack([cut, two(first[P]) | arrived[P], two(first[P]), cut], -1)
         Y, at, pv = two(torch.cat([y, y2])), two(pad[bu:bu + tr]), two(prev[bu:L])
         with torch.no_grad():
             lg, hd = net.policy(Y, c)
@@ -162,7 +163,7 @@ class Learner:
             for j in range(C):
                 held &= ~live | (pad[bu + j:bu + j + tr] == pad[bu:bu + tr]).all(-1)
                 live &= ~sg[j:j + tr]
-        mask = torch.ones(tr, 2 * B, 3, device=self.dev)
+        mask = torch.ones(tr, 2 * B, len(GAMMA), device=self.dev)
         mask[..., 1] = mode == 1
         fit = mask.clone()
         fit[:, B:, 1] *= held
@@ -189,8 +190,8 @@ class Learner:
         pl = ranking(net.progress, *(v.to(self.dev, non_blocking=True) for v in got)) if got is not None else torch.zeros((), device=self.dev)
         prog = {"prog_loss": pl, "prog_mean": p.mean(), "prog_share": f.abs().sum() / (f.abs().sum() + b["r_task"][P].abs().sum()).clamp(min=1e-9)} if p is not None else {"prog_loss": pl}
         sd = (m2 - m1 ** 2).clamp(min=0).sqrt()
-        stats = {"loss_task": per[0], "loss_goal": per[1], "loss_explore": per[2], "q_task": q[0], "q_goal": q[1], "q_explore": q[2], "actor": actor, "ent": ent, "wm": wm,
-                 "adv_task": sd[0], "adv_goal": sd[1], "adv_explore": sd[2], "w_mean": w.sum() / ks, "w_max": w.max(),
+        stats = {f"{k}_{s}": x[i] for k, x in (("loss", per), ("q", q), ("adv", sd)) for i, s in enumerate(("task", "goal", "explore", "prog"))}
+        stats |= {"actor": actor, "ent": ent, "wm": wm, "w_mean": w.sum() / ks, "w_max": w.max(),
                  "logp_adv": F.cosine_similarity(centred(lp.detach()), centred(adv), 0),
                  "option_rows": fit[..., 1].sum() / mask[..., 1].sum().clamp(min=1),
                  "arrival": (arrived[bu + 1:, B:].any(0) * hind).sum() / hind.sum().clamp(min=1), "at_goal": (arrived[bu:bu + tr, B:].float().mean(0) * hind).sum() / hind.sum().clamp(min=1)} | cos | prog
