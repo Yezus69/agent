@@ -114,7 +114,7 @@ class Coach:
         self.pool, self.direct_job, self.fit_job, self.fit_at = ThreadPoolExecutor(4), None, None, 0
         self.last_director, self.last_promise, self.wake, self.first_wake, self.closed = 0.0, time.monotonic(), False, False, False
         self.audited, self.looked, self.guarded, self.frontier_id = set(), False, False, None
-        self.gate = threading.Lock()
+        self.gate, self.dead = threading.Lock(), set()
         self.promise_rows = [json.loads(line) for line in (self.dir / "promise.jsonl").read_text().splitlines()] if (self.dir / "promise.jsonl").exists() else []
         self._frontier_changed()
 
@@ -144,11 +144,12 @@ class Coach:
         return self.config.get("roots", {}).get(eid, eid)
 
     def _window(self, env, episode):
-        events = self.config["events"]
+        events = [] if env in self.dead else self.config["events"]
         highest = max((j for j, e in enumerate(events) if (env, episode, self.root(e["id"])) in self.confirmed), default=-1)
         return [e for j, e in enumerate(events) if j <= highest + 3 and (env, episode, self.root(e["id"])) not in self.confirmed]
 
-    def offer(self, frames, tick, clear):
+    def offer(self, frames, tick, clear, died=None):
+        self.dead = (self.dead | set(np.flatnonzero(died).tolist()) if died is not None else self.dead) - set(np.flatnonzero(clear).tolist())
         now, self.tick = time.monotonic(), int(tick)
         self.first_tick = self.tick if self.first_tick is None else self.first_tick
         self._poll(now)

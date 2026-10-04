@@ -125,6 +125,12 @@ a camera jammed on a wall) cannot be judged by anyone; lives on the HUD leak his
 clear OUTCOMES (strips 0.90-0.98; sol 35/36) and never fine progress. So the dense signal cannot come from S2 in any form; it has to
 come from the agent's own experience. The one learning result that moved today is of that kind: goal-following from hindsight on own
 play went from nothing to 0.360 vs 0.221 after 50 minutes of offline training of a 6.8M network.
+Done the same evening (general, kept under any design): one learner with 24 envs, acting on one GPU and learning on the other
+(`CUDA_VISIBLE_DEVICES=1,2 ... --envs 24 --shards 8 --learn-device cuda:1`): 430-480 env-ticks/s and 6.7 updates/s (was 110-131 and
+2.8 per 12-env arm); the learner thread still shares Python's GIL with acting (10.3/s alone). A death (HUD lives count down by one)
+ends the task return and an env that died gets no event credit until its next scheduled episode. A goal critic over held pads
+(`--commit`): toy online 0.53-0.88 true vs 0.08-0.11 shuffled (per-tick critic 0.48-0.78); needs on-policy commit data, only ~8% of
+e1's ticks hold the full pad 8 ticks. 57 tests pass.
 Proposed next (owner has not approved): put the compute into S1's self-supervised competence on one never-reset network (reach any
 remembered state: option critic + commit acting online; predict consequences; far more updates), and keep S2 only as an outcome
 recogniser with the stronger model's committed answers, distilled into a reward network, to say which reached states are worth
