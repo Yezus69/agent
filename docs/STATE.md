@@ -7,6 +7,41 @@ Stars taken by the general architecture so far: 0. Course entries without teleme
 death on System 2's reward alone: 263 of 1,401 episodes (x3 real v2) against 5 of 1,164 with shuffled labels.
 Owner (2026-10-04): this code will not take all 120 stars at any compute. Agreed; the structural blockers are listed under Open.
 
+## Next session (owner, 2026-10-04): make the code satisfy the bar
+Mandate, in his words: "research and complete the system where the same code takes all 120 stars given infinite compute ... the code
+as it stands will not take all 120 stars at any amount of compute ... solve the core problems that will enable same code getting all
+120 stars given enough compute." This is the Bitter Lesson as a test: only learning and search improve with compute; every hand-built
+piece is a ceiling. Test for any piece: with 100 times more compute, does it get better by itself, or does it stay as written?
+Do not open with a new mechanism. Do not re-test what "Verified" lists. When Astra and Sol both disagree with Fable, their position
+is the default (Fable overrode them twice on 2026-10-03/04 for a faster short-term gain; the owner called it out).
+Ceilings in the code today (file:line from a full read on 2026-10-04):
+- The game save is deleted at every new game and every stall restart, so stars never accumulate (scripts/play.py --wipe 1,
+  --episode-ticks 9000; couch/adapter/fleet.py:174-177, 243; couch/agent/play.py:186-188). Only the first 15 minutes of the game exist.
+- Every run starts from a random network; no network has trained longer than 110 minutes; launch scripts never pass `--policy`.
+- 99% of the reward the agent receives is the reviewer progress difference (kappa 1.0, learn.py:38-40, 56): not objective-preserving,
+  so the agent is capped by System 2. Phi reads one frame (policy.py:45); nothing tells Phi or the controller which objective is
+  pursued (context in task mode is zeros, policy.py:80-81, play.py:83).
+- Decisions every 8 ticks from 16 one-step candidates, half from a prior frozen at initialisation (play.py:176-181,
+  policy.py:56, 101-115). The world model is trained (learn.py:203-220) and never used to choose.
+- Stall restart after 120 s without a 0.02 rise of Phi (play.py:90-100); death window of fixed length (replay.py:62-71); key-frame
+  rule, 480-label rule, novelty cells at a fixed tau: thresholds that stay as written.
+- Memory: the belief is trained on 80-tick windows (learn.py:55, 60); the replay keeps 50 minutes per env (--cap 30000).
+- System 2 runs on a weekly API meter (2 points per 110 minutes), so it does not scale with our compute; its place, events and next
+  advice are discarded; SM64 counters are hard-coded (policy.py:7, reward.py, hud.py).
+- Waste and bugs: half of every batch trains goal and explore contexts that are never played (learn.py:80-90); the actor advantage is
+  per tick while the critics value 8-tick holds (learn.py:156-187); hot sampling follows "has coins" (replay.py:80); the System 2
+  budget guard runs only on every 500th call (s2.py:140); a restarted game skips the random start and is cut at the next boundary.
+Core problems to solve (problems, not designs):
+1. Accumulation: a persistent game save; one network that resumes and trains continuously; long runs.
+2. The objective is the game reward (stars). Any System 2 signal must preserve it and be optional: thinker off must still learn.
+3. Search: choose every tick by search with the learned model, with a budget that is a compute knob.
+4. Exploration that reaches the whole game from natural resets only: how practice gets to the frontier. This is the research core.
+5. Memory over minutes (red coins, races, 100 coins).
+6. Compute leverage: updates per second, model size, fleet throughput, a System 2 that scales with our GPUs.
+Proposed meaning of done (Fable; the owner may change it): a written argument, piece by piece, that nothing hand-built caps the path
+from compute to stars; a measured slope on the fixed ladder (door, castle, course, first star) where more compute goes further; a
+thinker-off run that still learns.
+
 ## What the owner asked (2026-10-03) and what the night measured
 1. "The 6-second clip test could be flawed; LLMs are smart given enough context and a clear goal." He was right. The probes that made
    me write "the dense signal cannot come from System 2" showed it one frame or 6 frames at low effort.
@@ -92,11 +127,6 @@ Tests: 59 CPU tests incl. two toy learning tests (task 0.77; goal 0.54 vs 0.14 s
   `--policy` and `--novelty`. No network in this architecture has trained longer; the launch scripts do not resume yet.
 
 ## Open
-0. Structural blockers to the bar (all 120 stars with the same code), none removable by compute: every new game wipes the save and
-   the stall rule restarts after 120 s, so stars never accumulate; Phi is one scalar from one frame and neither Phi nor the
-   controller is told which objective is pursued; the plain-difference reward can lock onto a mislabelled place (the 3-star door
-   message box scored 0.24); decisions come every 0.8 s; rare button sequences appear only by chance among 16 candidates; System
-   1 remembers about 12-15 s.
 1. x3 real (02:03-04:03, the first live run of the review loop, 24 task-mode envs, no stall restart): mechanically sound (302
    reviews, 0 failed, 11,900 labels, held-out pair accuracy 0.81, 2 points of the Codex week) and NO effect on play: true
    episode-end progress flat near 0.2, castle entry in 7.4% of episodes (0.9% before a death), no course entry. Looked at: a fast
