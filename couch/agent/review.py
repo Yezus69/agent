@@ -63,10 +63,10 @@ def sheets(frames, labels):
 class Review:
     def __init__(self, s2, brief, n, buttons, span=120, d=768, shuffle=False, model="gpt-6.1-sol", effort="medium", flight=4, seed=0, ring=None):
         self.s2, self.brief, self.buttons, self.schema, self.span, self.shuffle, self.model, self.effort, self.flight = s2, brief, list(buttons), schema(buttons), span, shuffle, model, effort, flight
-        self.rng, self.lock, self.rows, self.ready, self.pool, self.advice = np.random.default_rng(seed), threading.Lock(), [[] for _ in range(n)], {}, ThreadPoolExecutor(flight), []
+        self.rng, self.lock, self.rows, self.ready, self.pool = np.random.default_rng(seed), threading.Lock(), [[] for _ in range(n)], {}, ThreadPoolExecutor(flight)
         self.ring, self.near, self.closer = ring, [], 0
         self.calls = self.done = self.failed = self.skipped = self.flying = 0
-        self.set = {"cls": torch.zeros(0, d, dtype=torch.half), "togo": torch.zeros(0), "stars": torch.zeros(0, dtype=torch.long), "blocks": torch.zeros(0, 3, dtype=torch.long)}
+        self.set = {"cls": torch.zeros(0, d, dtype=torch.half), "togo": torch.zeros(0), "stars": torch.zeros(0, dtype=torch.long), "pad": torch.zeros(0, 1 + len(buttons), dtype=torch.int8), "blocks": torch.zeros(0, 3, dtype=torch.long)}
 
     def offer(self, jpgs, cls, stars, tick, new):
         for i, row in enumerate(self.rows):
@@ -107,7 +107,7 @@ class Review:
                     if at is None and self.ring is not None and len(self.set["togo"]) and min(togo) / 100 <= float(torch.quantile(self.set["togo"][-20000:], 0.1)):
                         with self.lock:
                             self.near = (self.near + [(env, stars[int(np.argmin(togo))], ticks[int(np.argmin(togo))])])[-8:]
-                    return self.store(call, env, ticks, cls, togo, stars,
+                    return self.store(call, cls, togo, stars,
                                       [[-1 if x["stick"] == "unknown" else stick_cell(x["stick"], x["tilt"] == "half")] + [int(b in x["buttons"]) for b in self.buttons] for x in f])
         finally:
             with self.lock:
@@ -115,19 +115,13 @@ class Review:
                 self.flying -= 1
             self.s2.meter()
 
-    def store(self, call, env, ticks, cls, togo, stars, pads):
+    def store(self, call, cls, togo, stars, pads):
         y, pads = torch.tensor(togo, dtype=torch.float32).clamp(min=0) / 100, torch.tensor(pads, dtype=torch.int8)
         with self.lock:
             p = torch.from_numpy(self.rng.permutation(len(y))) if self.shuffle else torch.arange(len(y))
             y, pads, s = y[p], pads[p], self.set
             self.set = {"cls": torch.cat([s["cls"], cls.half()]), "togo": torch.cat([s["togo"], y]), "stars": torch.cat([s["stars"], torch.tensor(stars, dtype=torch.long)]),
-                        "blocks": torch.cat([s["blocks"], torch.tensor([[call, len(s["togo"]), len(y)]])])}
-            self.advice += [(env, t, a) for t, a in zip(ticks, pads)]
-
-    def take(self):
-        with self.lock:
-            out, self.advice = self.advice, []
-        return out
+                        "pad": torch.cat([s["pad"], pads]), "blocks": torch.cat([s["blocks"], torch.tensor([[call, len(s["togo"]), len(y)]])])}
 
     def blocks(self, s, held=False):
         return s["blocks"][(s["blocks"][:, 0] % 10 == 0) == held]
@@ -142,6 +136,14 @@ class Review:
         b = b[torch.randint(len(b), (k,))]
         i, j = (b[:, 1] + (torch.rand(k) * b[:, 2]).long() for _ in range(2))
         return s["cls"][torch.cat([i, j])], s["togo"][torch.cat([i, j])], s["stars"][i] == s["stars"][j]
+
+    def pads(self, k=256):
+        s = self.set
+        if not len(b := self.blocks(s)):
+            return None
+        b, rate = b[torch.randint(len(b), (k,))], s["pad"][:, 1:].float().mean(0).clamp(1e-6, 1 - 1e-6)
+        i = b[:, 1] + (torch.rand(k) * b[:, 2]).long()
+        return s["cls"][i], s["pad"][i], torch.stack([(0.5 / rate) ** 0.5, (0.5 / (1 - rate)) ** 0.5])
 
     @torch.no_grad()
     def accuracy(self, phi):

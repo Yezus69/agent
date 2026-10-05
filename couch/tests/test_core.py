@@ -16,7 +16,7 @@ import torch.nn.functional as F
 
 from couch.adapter.base import stick_cell
 from couch.agent.hud import Relabel, decode
-from couch.agent.learn import Learner, nstep, ranking, reach, shaped, twohot
+from couch.agent.learn import Learner, advising, nstep, ranking, reach, shaped, twohot
 from couch.agent.novelty import Novelty, jpeg
 from couch.agent.play import PIECE, Recorder
 from couch.agent.policy import COUNTERS, Policy, counters
@@ -114,7 +114,7 @@ def filled(ticks=25, cap=10, n=2, boots=()):
 
 def test_replay_wraps_and_windows_stay_written():
     rp = filled()
-    assert rp.bytes == 2 + 8 + 2 + 16 + 1 + 4 + 4 + 6 + 4 + 2 and rp.added() == 50
+    assert rp.bytes == 2 + 8 + 2 + 16 + 1 + 4 + 4 + 6 + 4 and rp.added() == 50
     assert sorted(rp.r_nov[:, 0].tolist()) == list(range(15, 25))
     rp.r_task[0, 1] = 2.0
     torch.manual_seed(0)
@@ -367,7 +367,7 @@ def credited(spikes, at, boot=None):
     b["r_task"][at] = torch.tensor(spikes)
     if boot is not None:
         b["first"][boot], b["cuts"] = True, [boot]
-    x, learner.advice = torch.ones(learner.train, 2 * learner.B, requires_grad=True), 0.0
+    x = torch.ones(learner.train, 2 * learner.B, requires_grad=True)
     net.logp = lambda *a: x
     loss, stats = learner.losses(b)
     loss.backward()
@@ -464,52 +464,62 @@ def test_the_progress_reward_is_the_decrease_of_predicted_time_to_go_and_zero_ac
     assert torch.allclose(shaped(p, first, star, 0.5)[0], torch.tensor([0.55, 0.5]))
 
 
-def spied(learner, b):
-    net, outs = learner.net, []
+def test_soft_is_one_distribution_per_factor_and_mimic_of_a_one_hot_target_is_minus_logp():
+    net, g = small(), torch.Generator().manual_seed(0)
+    soft = net.soft(net.advice(torch.randn(6, 8, generator=g)))
+    assert [tuple(s.shape) for s in soft] == [(6, 5), (6, 2), (6, 2)] and all(torch.allclose(s.sum(-1), torch.ones(6)) and bool((s > 0).all()) for s in soft)
+    lg, hd, act, prev = torch.randn(6, 9, generator=g), torch.randn(6, 3, generator=g), torch.randint(0, 2, (6, 3), generator=g), torch.randint(0, 2, (6, 3), generator=g)
+    assert torch.allclose(net.mimic(lg, hd, prev, [F.one_hot(act[:, j], k).float() for j, k in enumerate(net.factors)]), -net.logp(lg, hd, act, prev))
+
+
+def advised():
+    net, rp, learner = toy()
+    star(copy.deepcopy(net), 500, 8, rp)
+    learner.review, learner.need = Review(None, "", 1, ("A",), d=16), 40
+    learner.review.store(1, torch.randn(40, 16), list(range(40)), [0] * 40, [[3, 1]] * 40)
+    return net, rp, learner
+
+
+def test_the_advice_term_is_zero_before_need_labels_reaches_only_the_explore_rows_and_trains_the_belief():
+    net, rp, learner = advised()
+    B, L, outs = learner.B, learner.L, []
+    mode = torch.cat([torch.zeros(B, dtype=torch.long), 1 + torch.arange(B) % 2])
+    learner.context = lambda b: (torch.zeros(2 * B, net.z), mode, torch.zeros(L, 2 * B, dtype=torch.bool), torch.full((B,), 2))
+    b = rp.sample(B, L, learner.ahead, learner.burn, learner.later)
+    assert learner.losses(b)[1]["advice"].item() == 0
 
     def spy(h, c):
         lg, hd = Policy.policy(net, h, c)
-        if torch.is_grad_enabled():
-            lg, hd = lg.detach().requires_grad_(), hd.detach().requires_grad_()
-            outs.append((lg, hd))
+        if lg.requires_grad:
+            lg.retain_grad()
+            outs.append((c, lg))
         return lg, hd
 
-    net.policy = spy
+    net.policy, learner.paid_labels = spy, 40
+    with torch.no_grad():
+        net.actor[-1].weight.normal_(0, 0.1)
     stats = learner.losses(b)[1]
-    del net.policy
-    return stats, outs
+    net.zero_grad()
+    stats["advice"].backward()
+    got = torch.cat([c[lg.grad.abs().sum((0, 2)) > 0, -3:].argmax(-1) for c, lg in outs if lg.grad is not None])
+    assert stats["advice"].item() > 0 and got.tolist() == [2] * (B // 2) and float(net.gru.weight_hh_l0.grad.abs().sum()) > 0 and float(net.eye[0].weight.grad.abs().sum()) > 0
 
 
-def test_the_advice_loss_is_zero_without_labels_never_reaches_the_exploit_half_and_an_unknown_stick_trains_only_the_buttons():
-    net, rp, learner = toy()
-    star(copy.deepcopy(net), 500, 8, rp)
-    b, B = rp.sample(learner.B, learner.L, learner.ahead, learner.burn, learner.later), learner.B
-    stats, _ = spied(learner, b)
-    assert stats["advice"].item() == 0 and float(stats["advice_share"]) == 0
-    for pad in ([3, 1], [-1, 1]):
-        b["adv"][:] = torch.tensor(pad, dtype=torch.int8)
-        stats, ((lg, hd),) = spied(learner, b)
-        stats["advice"].backward()
-        assert stats["advice"].item() > 0 and float(stats["advice_share"]) == 1 and float(lg.grad[:, :B].abs().max()) == float(hd.grad[:, :B].abs().max()) == 0
-        assert float(lg.grad[:, B:, 5:].abs().min()) > 0 and float(hd.grad[:, B:, 1].abs().min()) > 0
-        assert (float(lg.grad[:, B:, :5].abs().max()) > 0) == (float(hd.grad[:, B:, 0].abs().max()) > 0) == (pad[0] >= 0)
-
-
-def test_two_hundred_updates_on_advised_ticks_raise_the_explore_actors_probability_of_the_advised_pad():
+def test_two_hundred_updates_raise_the_explore_actors_probability_of_the_advice_heads_pad():
     probs = []
     for weight in (1.0, 0.0):
-        net, rp, learner = toy()
-        star(copy.deepcopy(net), 500, 8, rp)
-        learner.advice, rp.adv[:] = weight, torch.tensor([3, 1], dtype=torch.int8)
+        net, rp, learner = advised()
+        learner.advice, learner.snap = weight, 0.0
         for _ in range(200):
             learner.update()
         torch.manual_seed(5)
         b = rp.sample(learner.B, learner.L, learner.ahead, learner.burn, learner.later)
         with torch.no_grad():
-            u = learner.unroll(b)
+            u, head = learner.unroll(b), net.soft(learner.told(b["cls"].float()))
             lg, hd = net.policy(u[5], net.ctx(torch.zeros(learner.B, net.z), torch.full((learner.B,), 2)))
             probs.append(float(net.logp(lg, hd, torch.tensor([3, 1]).expand(*lg.shape[:2], 2), u[3][learner.burn:learner.burn + learner.train]).exp().mean()))
-    assert probs[0] > max(0.2, 20 * probs[1])
+        assert bool((head[0].argmax(-1) == 3).all()) and bool((head[1][..., 1] > 0.5).all()) and learner.paid_labels == 40
+    assert probs[0] > max(0.05, 20 * probs[1])
 
 
 def test_exploit_plays_stars_explore_plays_stars_novelty_and_progress_and_an_unpaid_stream_contributes_exactly_zero():
@@ -762,20 +772,17 @@ def test_review_stores_time_to_go_and_advised_pads_retries_an_incomplete_answer_
     for call, a, m in s["blocks"].tolist():
         k = keep[call]
         assert m == len(k) and torch.equal(s["togo"][a:a + m], torch.arange(m) * 2 / 100) and s["stars"][a:a + m].tolist() == [int(r >= 60) for r in k]
-        assert torch.equal(s["cls"][a:a + m], walk[k, call].half())
+        assert torch.equal(s["cls"][a:a + m], walk[k, call].half()) and s["pad"][a:a + m].tolist() == [told(j) for j in range(m)] and s["pad"].dtype == torch.int8
     assert sorted(s["blocks"][:, 0].tolist()) == [0, 1] and rv.count(True) == len(keep[0]) and rv.count() == len(keep[1])
-    got = rv.take()
-    assert sorted((e, t, a.tolist()) for e, t, a in got) == sorted((e, 10 * k, told(j)) for e in range(2) for j, k in enumerate(keep[e])) and rv.take() == []
-    assert [a.tolist() for _, _, a in got[:10]] == [[12, 1, 0], [22, 0, 1], [24, 0, 0], [14, 1, 1], [4, 1, 0], [2, 0, 1], [0, 0, 0], [10, 1, 1], [20, 1, 0], [-1, 0, 1]]
+    assert s["pad"][:10].tolist() == [[12, 1, 0], [22, 0, 1], [24, 0, 0], [14, 1, 1], [4, 1, 0], [2, 0, 1], [0, 0, 0], [10, 1, 1], [20, 1, 0], [-1, 0, 1]]
     assert rv.stats()["review_flying"] == 0 and rv.stats()["s2_weekly"] == 7
 
 
 def test_review_shuffle_permutes_time_to_go_and_advised_pads_together_within_a_call():
     rv, _, walk, _ = reviewed(((0,),), shuffle=True)
-    keep, s, got = keyed(walk[:, 0].half().float().numpy()), rv.set, rv.take()
+    keep, s = keyed(walk[:, 0].half().float().numpy()), rv.set
     src = (s["togo"] * 50).round().long().tolist()
-    assert sorted(src) == list(range(len(keep))) and src != list(range(len(keep)))
-    assert [t for _, t, _ in got] == [10 * k for k in keep] and [a.tolist() for _, _, a in got] == [told(i) for i in src]
+    assert sorted(src) == list(range(len(keep))) and src != list(range(len(keep))) and s["pad"].tolist() == [told(i) for i in src]
     assert torch.equal(s["cls"], walk[keep, 0].half()) and rv.count(True) == len(keep)
 
 
@@ -783,11 +790,24 @@ def test_a_long_life_is_reviewed_in_windows_of_span_rows_and_a_window_of_one_key
     rv, judge, walk, _ = reviewed(((0, 0, 0),), rows=70, span=30)
     ticks = [a[2]["key"]["ticks"] for a in sorted(judge.asked, key=lambda a: a[2]["key"]["call"])]
     assert (rv.calls, rv.done, rv.skipped) == (3, 3, 0) and [(t[0], t[-1] <= z) for t, z in zip(ticks, (290, 590, 690))] == [(0, True), (300, True), (600, True)]
-    assert [t for _, t, _ in sorted(rv.take(), key=lambda x: x[1])] == sorted(sum(ticks, [])) and rv.count() + rv.count(True) == len(sum(ticks, []))
+    assert rv.count() + rv.count(True) == len(sum(ticks, [])) == len(rv.set["pad"])
     rv, judge, _, _ = reviewed(((0,),), rows=1)
-    assert (rv.done, rv.skipped, judge.asked[0][2]["key"]["ticks"], rv.set["togo"].tolist(), [(e, t, a.tolist()) for e, t, a in rv.take()]) == (1, 0, [0], [0.0], [(0, 0, [12, 1, 0])])
-    rv.store(1, 0, [5, 6], torch.randn(2, 16), [-5, 250], [0, 0], [[12, 0, 0], [2, 1, 1]])
-    assert rv.set["togo"][-2:].tolist() == [0.0, 2.5]
+    assert (rv.done, rv.skipped, judge.asked[0][2]["key"]["ticks"], rv.set["togo"].tolist(), rv.set["pad"].tolist()) == (1, 0, [0], [0.0], [[12, 1, 0]])
+    rv.store(1, torch.randn(2, 16), [-5, 250], [0, 0], [[12, 0, 0], [2, 1, 1]])
+    assert rv.set["togo"][-2:].tolist() == [0.0, 2.5] and rv.set["pad"][-2:].tolist() == [[12, 0, 0], [2, 1, 1]]
+
+
+def test_pads_draws_train_labels_with_their_cls_and_weights_each_button_by_the_square_root_of_its_on_rate_over_the_whole_set():
+    rv, x = Review(None, "", 1, ("A", "B"), d=8), torch.randn(40, 8)
+    pads = [[-1 if j % 7 == 0 else j % 25, int(j % 4 == 0), int(j == 3)] for j in range(40)]
+    rv.store(10, torch.randn(40, 8), [0] * 40, [0] * 40, [[0, 0, 0]] * 40)
+    assert rv.pads() is None
+    rv.store(1, x, [0] * 40, [0] * 40, pads)
+    cls, pad, w = rv.pads()
+    hit, rate = cls[:, None] == x.half(), torch.tensor([10 / 80, 1 / 80])
+    i = hit.all(-1).float().argmax(1)
+    assert len(cls) == 256 and bool(hit.all(-1).any(1).all()) and len(set(i.tolist())) > 30 and torch.equal(pad, torch.tensor(pads, dtype=torch.int8)[i])
+    assert torch.allclose(w, torch.stack([(0.5 / rate) ** 0.5, (0.5 / (1 - rate)) ** 0.5]))
 
 
 class Ring:
@@ -809,8 +829,9 @@ def test_a_review_that_reaches_the_lowest_tenth_of_time_to_go_is_followed_by_a_c
             time.sleep(0.005)
     ticks = [a[2]["key"]["ticks"] for a in judge.asked]
     assert (rv.calls, rv.done, rv.closer, len(rv.near)) == (4, 4, 1, 1) and ticks[2] == list(range(240, 360, 3)) and ticks[0][0] == 0 and ticks[1][0] == 300 and ticks[3][0] == 600
-    assert rv.near[0][0] == 0 and rv.near[0][2] == 600 and sorted(t for _, t, _ in rv.take()) == sorted(sum(ticks, []))
-    assert rv.count() + rv.count(True) == len(sum(ticks, [])) and rv.stats()["review_closer"] == 1
+    (a, m), = [(a, m) for c, a, m in rv.set["blocks"].tolist() if c == judge.asked[2][2]["key"]["call"]]
+    assert rv.near[0][0] == 0 and rv.near[0][2] == 600 and m == 40 and rv.set["pad"][a:a + m].tolist() == [told(j) for j in range(40)]
+    assert rv.count() + rv.count(True) == len(sum(ticks, [])) == len(rv.set["pad"]) and rv.stats()["review_closer"] == 1
 
 
 def test_windows_beyond_four_reviews_in_flight_wait_for_a_free_call_and_only_a_window_replaced_by_its_envs_next_one_is_skipped():
@@ -842,7 +863,7 @@ def test_progress_network_learns_an_ordering_from_noisy_labels_and_not_from_shuf
         rv = Review(None, "", 1, ("A",), d=32, shuffle=shuffle)
         for call in range(40):
             z = torch.rand(44, generator=g).sort().values
-            rv.store(call, 0, range(44), scene(z), ((z + 0.15 * torch.randn(44, generator=g)) * 100).round().tolist(), [0] * 44, [[12, 0]] * 44)
+            rv.store(call, scene(z), ((z + 0.15 * torch.randn(44, generator=g)) * 100).round().tolist(), [0] * 44, [[12, 0]] * 44)
         phi = Policy((5, 2), grid=(2, 3), d=32, k=4, ch=8, emb=16, hid=16, z=4, width=32).progress
         opt = torch.optim.Adam(phi.parameters(), 1e-3)
         for _ in range(200):
@@ -865,7 +886,7 @@ def test_rankings_difference_term_ignores_each_reviews_offset_its_anchor_is_a_te
     rv = Review(None, "", 1, ("A",), d=32)
     for call, off in ((1, 1.5), (2, 0.2)):
         z = torch.rand(44, generator=g)
-        rv.store(call, 0, range(44), scene(z), ((z + off) * 100).tolist(), [0] * 44, [[12, 0]] * 44)
+        rv.store(call, scene(z), ((z + off) * 100).tolist(), [0] * 44, [[12, 0]] * 44)
     torch.manual_seed(0)
     phi, loss = Policy((5, 2), grid=(2, 3), d=32, k=4, ch=8, emb=16, hid=16, z=4, width=32).progress.eval(), []
     for shift in (0.0, 0.7):
@@ -887,6 +908,24 @@ def test_rankings_difference_term_ignores_each_reviews_offset_its_anchor_is_a_te
     assert 0.85 < slope < 1.15 and float((p - p.mean() - slope * (z - z.mean())).std()) < 0.1
 
 
+def test_the_advice_head_presses_a_button_advised_once_in_200_labels_in_that_view_and_nowhere_else_and_not_with_unit_weights():
+    out = []
+    for unit in (False, True):
+        torch.manual_seed(0)
+        rv, head, x = Review(None, "", 1, ("A",), d=16), Policy((5, 2), grid=(2, 3), d=16, k=4, ch=8, emb=16, hid=16, z=4, width=32).advice, torch.randn(40, 16).repeat_interleave(5, 0)
+        rv.store(1, x, [0] * 200, [0] * 200, [[j % 5, int(j == 2)] for j in range(200)])
+        opt = torch.optim.Adam(head.parameters(), 1e-3)
+        for _ in range(400):
+            cls, pad, w = rv.pads()
+            loss = advising(head, cls, pad, torch.ones_like(w) if unit else w)
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+        with torch.no_grad():
+            out.append(torch.sigmoid(head.eval()(x)[:, -1]))
+    assert float(out[0][2]) > 0.5 and float(out[0][5:].max()) < 0.05 and float(out[1][2]) < 0.5
+
+
 def test_phi_trains_on_review_labels_only_when_a_review_exists_and_is_paid_from_a_snapshot_once_the_reviewer_holds_need_labels():
     net, rp, learner = toy()
     star(copy.deepcopy(net), 500, 8, rp)
@@ -894,7 +933,7 @@ def test_phi_trains_on_review_labels_only_when_a_review_exists_and_is_paid_from_
     learner.update()
     assert float(learner.sums["prog_loss"]) == 0 and all(torch.equal(v, net.progress.state_dict()[k]) for k, v in phi.items())
     learner.review, learner.need, learner.snap = Review(None, "", 1, ("A",), d=16), 40, 0.0
-    learner.review.store(1, 0, range(40), torch.randn(40, 16), list(range(40)), [0] * 40, [[12, 0]] * 40)
+    learner.review.store(1, torch.randn(40, 16), list(range(40)), [0] * 40, [[2, 0]] * 40)
     learner.update()
     assert float(learner.sums["prog_loss"]) > 0 and not torch.equal(phi["1.weight"], net.progress.state_dict()["1.weight"]) and float(learner.sums["prog_share"]) == 0
     assert learner.paid_labels == 40 and all(torch.equal(v, net.progress.state_dict()[k]) for k, v in learner.paid.state_dict().items()) and float(net.pay[3]) == 0
@@ -957,28 +996,6 @@ def test_a_checkpoint_older_than_the_frame_ring_moves_lo_past_the_rows_written_a
     assert int(b["r_nov"].min()) == 16 and bool(b["cls"].any(-1)[b["ok"]].all()) and bool(b["goal"].any(-1).all()) and bool(b["h"].any(-1).all())
 
 
-def test_advice_labels_only_its_own_tick_inside_the_ring_survives_a_restart_is_sampled_and_is_cleared_when_the_slot_is_reused(tmp_path):
-    rng, rp = np.random.default_rng(0), ring(tmp_path, cap=10)
-    add = lambda t: rp.add(t, torch.zeros(2, 2, 3, 4, dtype=torch.int8), torch.zeros(2, 8), torch.zeros(2, 2), torch.zeros(2, 8), torch.full((2,), t == 0), torch.zeros(2),
-                           torch.tensor([t, 100.0 + t]), torch.zeros(2, 16), pictures(rng))
-    for t in range(15):
-        add(t)
-    assert bool((rp.adv == -1).all())
-    for e, t, pad in ((0, 7, [3, 1]), (1, 14, [-1, 0]), (0, 4, [1, 1]), (1, 15, [2, 1])):
-        rp.advise(e, t, torch.tensor(pad, dtype=torch.int8))
-    assert (rp.adv >= 0).any(-1).nonzero().tolist() == [[4, 1], [7, 0]] and rp.adv[7, 0].tolist() == [3, 1] and rp.adv[4, 1].tolist() == [-1, 0]
-    rp.save(tmp_path / "replay.pt")
-    back = ring(tmp_path, cap=10)
-    back.load(tmp_path / "replay.pt")
-    torch.manual_seed(0)
-    b = back.sample(300, 4, 3, skip=1, later=(1, 5), hot=0.0, margin=0)
-    t, e = (b["r_nov"] % 100).long(), (b["r_nov"] // 100).long()
-    assert torch.equal(back.adv, rp.adv) and b["adv"].shape == (4, 300, 2) and torch.equal(b["adv"], rp.adv[t % 10, e]) and bool((b["adv"] >= 0).any())
-    for t in range(15, 18):
-        add(t)
-    assert rp.adv[7].tolist() == [[-1, -1], [-1, -1]] and rp.adv[4, 1].tolist() == [-1, 0] and int((rp.adv >= 0).any(-1).sum()) == 1
-
-
 def test_a_star_keeps_the_ticks_up_to_it_that_the_ring_still_holds_at_full_rate_through_a_death(tmp_path):
     fake, rp, rec, rng = Fake(2), ring(tmp_path, cap=25), Recorder(tmp_path, 2, 0), np.random.default_rng(0)
     rw, kept = Reward(2, fake, {"stars": "objective"}, sure=3, agree=1), []
@@ -1004,7 +1021,7 @@ def test_every_checkpoint_carries_the_review_labels_it_started_from_when_no_revi
     import couch.agent.play as play
 
     rv, net = Review(None, "", 2, ("A",), d=8), small((5, 2))
-    rv.store(1, 0, range(40), torch.randn(40, 8), list(range(40)), [0] * 40, [[12, 0]] * 40)
+    rv.store(1, torch.randn(40, 8), list(range(40)), [0] * 40, [[12, 0]] * 40)
     env = SimpleNamespace(n=2, frame_hw=(32, 48), factors=[5, 2], step=lambda pad: np.zeros((2, 32, 48, 3), np.uint8), dones=lambda: np.ones(2, bool), live=lambda: np.ones(2, bool))
     monkeypatch.setattr(play, "Eyes", lambda *a, **kw: eyes)
     (tmp_path / "STOP").touch()

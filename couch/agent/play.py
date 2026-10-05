@@ -207,8 +207,6 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
             if ready and replay is not None:
                 replay.add(tick, tok, cls, env.executed_actions() if hasattr(env, "executed_actions") else act, cnt, dm | fresh, r, ri, h[0], jp)
                 credit(r)
-                for e, t, p in review.take() if review is not None else ():
-                    replay.advise(e, t, p)
             h, prev = torch.where(lv[None, :, None], h2, h), act
             for i in np.flatnonzero(live):
                 rec.add(i, etick[i], f"c{counts[i, 0]}s{counts[i, 1]}", pad[i], jp[i], prog[i])
@@ -248,8 +246,6 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
         reward.drain()
         if ready and replay is not None:
             credit(np.zeros(n))
-            for e, t, p in review.take() if review is not None else ():
-                replay.advise(e, t, p)
         for i in range(n):
             rec.close(i, {"ticks": int(etick[i]), "censored": True})
         rec.saver.shutdown()
