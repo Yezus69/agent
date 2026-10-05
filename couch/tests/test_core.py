@@ -480,7 +480,7 @@ def advised():
     return net, rp, learner
 
 
-def test_the_advice_term_is_zero_before_need_labels_reaches_only_the_explore_rows_and_trains_the_belief():
+def test_the_advice_term_is_zero_before_need_labels_reaches_only_the_explore_rows_and_leaves_the_belief_alone():
     net, rp, learner = advised()
     B, L, outs = learner.B, learner.L, []
     mode = torch.cat([torch.zeros(B, dtype=torch.long), 1 + torch.arange(B) % 2])
@@ -502,7 +502,7 @@ def test_the_advice_term_is_zero_before_need_labels_reaches_only_the_explore_row
     net.zero_grad()
     stats["advice"].backward()
     got = torch.cat([c[lg.grad.abs().sum((0, 2)) > 0, -3:].argmax(-1) for c, lg in outs if lg.grad is not None])
-    assert stats["advice"].item() > 0 and got.tolist() == [2] * (B // 2) and float(net.gru.weight_hh_l0.grad.abs().sum()) > 0 and float(net.eye[0].weight.grad.abs().sum()) > 0
+    assert stats["advice"].item() > 0 and got.tolist() == [2] * (B // 2) and net.gru.weight_hh_l0.grad is None and net.eye[0].weight.grad is None and float(net.actor[0].weight.grad.abs().sum()) > 0
 
 
 def test_two_hundred_updates_raise_the_explore_actors_probability_of_the_advice_heads_pad():

@@ -196,7 +196,7 @@ class Learner:
             w = adv.exp().clamp(max=20) * keep
         lp, ks = net.logp(lg, hd, at, pv[:tr]), keep.sum().clamp(min=1)
         actor, ent = -(w * lp).sum() / ks, net.entropy(lg, hd).mean()
-        heed = self.heed(cls[bu:bu + tr], Y[:tr, B:], c[B:], pv[:tr, B:], (mode[B:] == 2).float())
+        heed = self.heed(cls[bu:bu + tr], Y[:tr, B:].detach(), c[B:], pv[:tr, B:], (mode[B:] == 2).float())
         centred = lambda x: ((x - (x * keep).sum() / ks) * keep).flatten()
         wm, cos = self.world(y, pad, cls, first, b["ok"])
         q = (net.value(logits.detach()).mean(-2) * mask).sum((0, 1)) / mask.sum((0, 1)).clamp(min=1)
