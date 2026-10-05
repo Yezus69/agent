@@ -164,27 +164,26 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
             h = h * ~dm[None, :, None]
             prev = torch.where(dm[:, None], torch.as_tensor(start, device=dev), torch.as_tensor(pad, device=dev) if pipe else prev)
             patches, cls = eyes(frames)
-            r, counts, died = reward(frames, d, tick)
-            new = d | died
-            piece = new | (etick >= PIECE)
+            r, counts, _ = reward(frames, d, tick)
+            piece = d | (etick >= PIECE)
             sums["r_obj"] += float(r.sum()) + sum(p for _, _, p in reward.late)
-            ri = novelty(cls, new, new) if novelty is not None else torch.zeros(n, device=dev)
+            ri = novelty(cls, d, d) if novelty is not None else torch.zeros(n, device=dev)
             sums["r_int"] += ri.sum()
             jp = list(enc)
             if watch:
                 watch(tel, piece)
             for i in np.flatnonzero(piece):
                 rec.close(i, {"ticks": int(etick[i])})
-            etick[piece], lives = 0, lives + int(new.sum())
+            etick[piece], lives = 0, lives + int(d.sum())
             if review is not None:
-                review.offer(jp, cls, reward.L, tick, new)
+                review.offer(jp, cls, reward.L, tick, d)
             fresh = not ready and net.tokens.offer(patches)
             if fresh:
                 ready, h = True, h * 0
                 if learner is not None:
                     learner.net.tokens.load_state_dict(net.tokens.state_dict())
             tok = net.tokens.encode(patches) if ready else None
-            g, mode = ctl(torch.as_tensor(new, device=dev))
+            g, mode = ctl(dm)
             cnt = counters(counts).to(dev)
             with lock, torch.no_grad():
                 h2 = net.step(net.tokens.decode(tok) if ready else torch.zeros(n, *net.grid, net.cfg["k"], device=dev), prev, cnt, h)
