@@ -102,12 +102,12 @@ class Policy(nn.Module):
         return torch.cat([self.sample(E(lg, k - k // 2), E(hd, k - k // 2), E(prev, k - k // 2), gen), self.sample(E(self.prior[:-F_], k // 2), hold, E(prev, k // 2), gen)])
 
     @torch.no_grad()
-    def act(self, h, c, mode, prev, gen=None, pick=0, direct=0.0):
+    def act(self, h, c, mode, prev, gen=None, pick=0):
         lg, hd = self.policy(h, c)
         if not pick:
             return self.sample(lg, hd, prev, gen)
         cand = self.candidates(lg, hd, prev, pick, gen, fresh=True)
-        k = torch.where(torch.rand(len(prev), device=prev.device, generator=gen) < direct, 0, self.combine(self.advantage(h, cand, c), mode).argmax(0))
+        k = self.combine(self.advantage(h, cand, c), mode).argmax(0)
         return cand[k, torch.arange(len(k), device=k.device)]
 
     def dist(self, logits, hold):

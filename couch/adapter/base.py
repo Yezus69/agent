@@ -30,8 +30,8 @@ def stick_dir(cell: int) -> tuple[float, float, int]:
     return i / n, j / n, max(abs(i), abs(j))
 
 
-def stick_cell(name: str) -> int:
-    return 12 + 2 * (("right" in name) - ("left" in name)) + 10 * (("up" in name) - ("down" in name))
+def stick_cell(name: str, half: bool = False) -> int:
+    return 12 + (2 - half) * (("right" in name) - ("left" in name) + 5 * (("up" in name) - ("down" in name)))
 
 
 @dataclass(frozen=True)

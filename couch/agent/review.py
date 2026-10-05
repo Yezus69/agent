@@ -14,7 +14,8 @@ BODY = ("You are reviewing a recording of one play session of this game in order
         "(0 = objective completed). A player who is off the route, held in a menu or a message, in a dead end, falling, drowning or dying needs the extra seconds it takes to get "
         "back on the route. state: one of ok, danger, dying, stuck. stick and buttons: the controller input a competent player would hold for the next second from "
         "exactly that frame to get on with the next objective; stick is the direction to push it as the controls of the brief define it (up = forward, away from the camera; "
-        "none = centred; unknown = the frame does not show which way to go), buttons the buttons to press during that second (empty when none). Then events: moments where "
+        "none = centred; unknown = the frame does not show which way to go) and tilt how far: full, or half for slow, precise movement; buttons the buttons to press during that "
+        "second (empty when none). Then events: moments where "
         "something was achieved or lost (frame index, what). Then next: what the player should do next from the last frame, one sentence.")
 STICKS = ["none", "up", "up-right", "right", "down-right", "down", "down-left", "left", "up-left", "unknown"]
 STATE = {"type": "string", "enum": ["ok", "danger", "dying", "stuck"]}
@@ -27,8 +28,8 @@ except OSError:
 
 
 def schema(buttons):
-    frame = {"type": "object", "properties": {"i": {"type": "integer"}, "place": {"type": "string"}, "togo": {"type": "integer"}, "state": STATE, "stick": {"type": "string", "enum": STICKS},
-                                              "buttons": {"type": "array", "items": {"type": "string", "enum": list(buttons)}}}, "required": ["i", "place", "togo", "state", "stick", "buttons"], "additionalProperties": False}
+    frame = {"type": "object", "properties": {"i": {"type": "integer"}, "place": {"type": "string"}, "togo": {"type": "integer"}, "state": STATE, "stick": {"type": "string", "enum": STICKS}, "tilt": {"type": "string", "enum": ["full", "half"]},
+                                              "buttons": {"type": "array", "items": {"type": "string", "enum": list(buttons)}}}, "required": ["i", "place", "togo", "state", "stick", "tilt", "buttons"], "additionalProperties": False}
     return {"type": "object", "properties": {"frames": {"type": "array", "items": frame}, "events": {"type": "array", "items": EVENT}, "next": {"type": "string"}}, "required": ["frames", "events", "next"], "additionalProperties": False}
 
 
@@ -95,7 +96,7 @@ class Review:
                 if set(got) >= set(range(1, len(keep) + 1)):
                     out, f = "done", [got[j + 1] for j in range(len(keep))]
                     return self.store(call, env, [rows[k][3] for k in keep], torch.stack([rows[k][1] for k in keep]), [x["togo"] for x in f], [rows[k][2] for k in keep],
-                                      [[-1 if x["stick"] == "unknown" else stick_cell(x["stick"])] + [int(b in x["buttons"]) for b in self.buttons] for x in f])
+                                      [[-1 if x["stick"] == "unknown" else stick_cell(x["stick"], x["tilt"] == "half")] + [int(b in x["buttons"]) for b in self.buttons] for x in f])
         finally:
             with self.lock:
                 setattr(self, out, getattr(self, out) + 1)

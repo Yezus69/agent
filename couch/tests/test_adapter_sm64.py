@@ -134,7 +134,7 @@ def test_stick_cells():
     assert stick_xy(23) == (57, 114) and stick_dir(23)[2] == 2
     assert len(set(STICK.values())) == 17 and all(0 <= c < 25 for c in STICK.values())
     names = ("none", "up", "up-right", "right", "down-right", "down", "down-left", "left", "up-left")
-    assert [stick_cell(s) for s in names] == [12, 22, 24, 14, 4, 2, 0, 10, 20]
+    assert [stick_cell(s) for s in names] == [12, 22, 24, 14, 4, 2, 0, 10, 20] and [stick_cell(s, True) for s in names] == [12, 17, 18, 13, 8, 7, 6, 11, 16]
     assert [stick_xy(stick_cell(s)) for s in names] == [(0, 0), (0, 127), (90, 90), (127, 0), (90, -90), (0, -127), (-90, -90), (-127, 0), (-90, 90)]
 
 

@@ -64,7 +64,7 @@ def arguments():
     p.add_argument("--shuffle-goals", action="store_true", help="control: the policy is shown another picked cell than the one arrival is measured on")
     p.add_argument("--near", type=int, default=256, help="goal cells are picked among this many nearest cells in the temporal embedding")
     p.add_argument("--pick", type=int, default=0, help="sample this many pads and play the one with the best combined advantage")
-    p.add_argument("--direct", type=float, default=0.5, help="share of picked decisions that play the actor's own sample instead of the critics' pick")
+    p.add_argument("--direct", type=float, default=0.5, help="share of decision blocks in which the actor plays its own sample every tick instead of one pad picked by the critics and held")
     p.add_argument("--commit", type=int, help="hold each chosen pad for this many ticks; every critic scores pads held this long, bootstrapped with the pick (default 8 with --goals, else 1)")
     p.add_argument("--cap", type=int, default=30000, help="replay ticks per env")
     p.add_argument("--warm", type=int, default=20000, help="env-ticks in the replay before the learner starts")

@@ -115,7 +115,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
     eyes, rec, gen, pool = Eyes(dev, env.frame_hw, batch_size=n), Recorder(run, n, film, stride, retain), torch.Generator(dev).manual_seed(seed), ThreadPoolExecutor(8)
     start = np.array(start_pad(env.factors))
     pad, h = np.tile(start, (n, 1)), torch.zeros(1, n, net.cfg["hid"], device=dev)
-    prev = torch.as_tensor(pad, device=dev)
+    prev, own = torch.as_tensor(pad, device=dev), torch.zeros(n, dtype=torch.bool, device=dev)
     ctl = Goals(n, np.arange(n) < (n // 2 if task_envs is None else task_envs), net.d, net.z, novelty if goals else None, near, shuffle_goals, device=dev)
     lock = learner.lock if learner is not None else contextlib.nullcontext()
     lives = total = 0
@@ -187,14 +187,18 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
             cnt = counters(counts).to(dev)
             with lock, torch.no_grad():
                 h2 = net.step(net.tokens.decode(tok) if ready else torch.zeros(n, *net.grid, net.cfg["k"], device=dev), prev, cnt, h)
-                act = net.act(h2[0], net.ctx(g, mode), mode, prev, gen, pick, direct)
+                c = net.ctx(g, mode)
+                act = net.act(h2[0], c, mode, prev, gen, pick)
+                mine = net.act(h2[0], c, mode, prev, gen) if pick else act
                 prog = net.progress(cls.float()).squeeze(-1)
             due = (held <= 0) | d | ~live
             held = np.where(due, commit, held) - 1
-            lv = torch.as_tensor(live, device=dev)
+            lv, dt = torch.as_tensor(live, device=dev), torch.as_tensor(due, device=dev)
+            if pick:
+                own = torch.where(dt, torch.rand(n, device=dev, generator=gen) < direct, own)
             if learner is not None and not pick:
                 act = torch.where(torch.rand(n, 1, device=dev, generator=gen) < 0.2, net.sample(*net.prior.expand(n, -1).split([sum(net.factors), len(net.factors)], -1), prev, gen), act)
-            act = torch.where(torch.as_tensor(due, device=dev)[:, None] & lv[:, None], act, prev)
+            act = torch.where(lv[:, None], torch.where(own[:, None], mine, torch.where(dt[:, None], act, prev)), prev)
             pad, prog = act.cpu().numpy(), prog.cpu().numpy()
             if not pipe:
                 frames = env.step(pad).copy()
