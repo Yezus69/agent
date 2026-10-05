@@ -109,7 +109,7 @@ class Review:
             y, pads, s = y[p], pads[p], self.set
             self.set = {"cls": torch.cat([s["cls"], cls.half()]), "togo": torch.cat([s["togo"], y]), "stars": torch.cat([s["stars"], torch.tensor(stars, dtype=torch.long)]),
                         "blocks": torch.cat([s["blocks"], torch.tensor([[call, len(s["togo"]), len(y)]])])}
-            self.advice += [(env, int(t), a) for t, a in zip(ticks, pads)]
+            self.advice += [(env, t, a) for t, a in zip(ticks, pads)]
 
     def take(self):
         with self.lock:
