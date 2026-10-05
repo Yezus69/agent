@@ -177,7 +177,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
                 rec.close(i, {"ticks": int(etick[i])})
             etick[piece], lives = 0, lives + int(new.sum())
             if review is not None:
-                review.offer(jp, cls, reward.L, tick, piece)
+                review.offer(jp, cls, reward.L, tick, new)
             fresh = not ready and net.tokens.offer(patches)
             if fresh:
                 ready, h = True, h * 0
@@ -202,6 +202,8 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
             if ready and replay is not None:
                 replay.add(tick, tok, cls, env.executed_actions() if hasattr(env, "executed_actions") else act, cnt, dm | fresh, r, ri, h[0], jp)
                 credit(r)
+                for e, t, p in review.take() if review is not None else ():
+                    replay.advise(e, t, p)
             h, prev = torch.where(lv[None, :, None], h2, h), act
             for i in np.flatnonzero(live):
                 rec.add(i, etick[i], f"c{counts[i, 0]}s{counts[i, 1]}", pad[i], jp[i], prog[i])

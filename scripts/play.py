@@ -77,8 +77,8 @@ def arguments():
     p.add_argument("--retain", type=int, default=40)
     p.add_argument("--disk-min", type=float, default=10.0)
     p.add_argument("--s2", action="store_true", help="System 2 is the sensor of record for the star count: a change the HUD reader claims is paid, at the claim's tick, only when System 2 reads one count on both of two frames of it; its labels of own frames refit the HUD reader during the run")
-    p.add_argument("--review", action="store_true", help="System 2 reviews each finished life as key frames; its progress labels train the progress network (needs --learn)")
-    p.add_argument("--shuffle-review", action="store_true", help="control: progress labels permuted across the frames of each review")
+    p.add_argument("--review", action="store_true", help="System 2 reviews each life in windows of up to 120 s as key frames; its time-to-go labels train the progress network and its advised pads label the key frames' ticks (needs --learn)")
+    p.add_argument("--shuffle-review", action="store_true", help="control: time-to-go labels and advised pads permuted together across the key frames of each review")
     p.add_argument("--hud-base", default="runs/k1/hud/frames_k1.npz:runs/k1/hud/labels_k1.json,runs/k1/hud/frames_flicker.npz:runs/k1/hud/labels_flicker.json")
     return p
 
@@ -136,7 +136,7 @@ if __name__ == "__main__":
             from couch.agent.review import Review
             from couch.agent.s2 import S2
 
-            review = Review(S2(log=str(run / "reviews.jsonl"), workers=4, timeout=300.0), game["brief"], n, shuffle=args.shuffle_review, seed=args.seed)
+            review = Review(S2(log=str(run / "reviews.jsonl"), workers=4, timeout=300.0), game["brief"], n, args.buttons.split(","), shuffle=args.shuffle_review, seed=args.seed)
             if ck.get("labels") is not None:
                 review.load(ck["labels"])
         if args.learn or args.goals or args.novelty:

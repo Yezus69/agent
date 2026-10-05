@@ -38,8 +38,7 @@ def twohot(x, bins):
 
 def ranking(phi, x, y, ok):
     p, k = phi(x.float()).squeeze(-1), len(ok)
-    pair = F.softplus(-10 * torch.sign(y[:k] - y[k:]) * (p[:k] - p[k:]))
-    return F.mse_loss(p, y) + 0.1 * (pair * ok).sum() / ok.sum().clamp(min=1)
+    return ((p[:k] - p[k:] - y[:k] + y[k:]) ** 2 * ok).sum() / ok.sum().clamp(min=1)
 
 
 def reach(first, ok, t, k, j=slice(None)):

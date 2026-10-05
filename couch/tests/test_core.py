@@ -14,13 +14,14 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from couch.adapter.base import stick_cell
 from couch.agent.hud import Relabel, decode
 from couch.agent.learn import Learner, nstep, ranking, reach, twohot
 from couch.agent.novelty import Novelty, jpeg
 from couch.agent.play import PIECE, Recorder
 from couch.agent.policy import COUNTERS, Policy, counters
 from couch.agent.replay import HOST, Replay, Tokens
-from couch.agent.review import BODY, SCHEMA, Review, keyed
+from couch.agent.review import BODY, STICKS, Review, keyed, schema
 from couch.agent.reward import Reward
 
 
@@ -113,7 +114,7 @@ def filled(ticks=25, cap=10, n=2, boots=()):
 
 def test_replay_wraps_and_windows_stay_written():
     rp = filled()
-    assert rp.bytes == 2 + 8 + 2 + 16 + 1 + 4 + 4 + 6 + 4 and rp.added() == 50
+    assert rp.bytes == 2 + 8 + 2 + 16 + 1 + 4 + 4 + 6 + 4 + 2 and rp.added() == 50
     assert sorted(rp.r_nov[:, 0].tolist()) == list(range(15, 25))
     rp.r_task[0, 1] = 2.0
     torch.manual_seed(0)
@@ -662,7 +663,7 @@ class Judge:
     def ask(self, text, frames, **kw):
         self.asked.append((text, frames, kw))
         f, m, short = Future(), len(kw["key"]["ticks"]), self.plan[kw["key"]["env"]].pop(0)
-        answer = {"frames": [{"i": i + 1, "place": "", "progress": 2 * i, "state": "ok"} for i in range(m - short)], "events": [], "next": ""}
+        answer = {"frames": [{"i": i + 1, "place": "", "togo": 2 * i, "state": "ok", "stick": STICKS[i % 10], "buttons": [["A"], ["B"], [], ["B", "A"]][i % 4]} for i in range(m - short)], "events": [], "next": ""}
         threading.Thread(target=lambda: (self.gate.wait(), f.set_result(answer)), daemon=True).start()
         return f
 
@@ -670,51 +671,64 @@ class Judge:
         return self.weekly
 
 
-def reviewed(plan, shuffle=False, rows=120, seed=0):
+def told(i):
+    return [-1 if i % 10 == 9 else stick_cell(STICKS[i % 10]), int(i % 4 in (0, 3)), int(i % 4 in (1, 3))]
+
+
+def reviewed(plan, shuffle=False, rows=120, seed=0, span=120):
     gate, n = threading.Event(), len(plan)
     judge = Judge([list(x) for x in plan], gate)
-    rv = Review(judge, "BRIEF", n, d=16, shuffle=shuffle, seed=seed)
+    rv = Review(judge, "BRIEF", n, ("A", "B"), span=span, d=16, shuffle=shuffle, seed=seed)
     walk = torch.tensor(np.cumsum(np.random.default_rng(1).normal(size=(rows, n, 16)), 0) + 20, dtype=torch.float32)
     jp, t0 = [jpeg(f) for f in np.random.default_rng(2).integers(0, 255, (n, 24, 32, 3), dtype=np.uint8)], time.time()
     for t in range(10 * rows + 1):
         rv.offer(jp, walk[min(t // 10, rows - 1)], np.full(n, int(t >= 5 * rows)), t, np.full(n, t == 10 * rows))
-    took, flying, before = time.time() - t0, rv.flying, len(rv.set["y"])
+    took, flying, before = time.time() - t0, rv.flying, len(rv.set["togo"])
     gate.set()
     while rv.flying:
         time.sleep(0.01)
     return rv, judge, walk, (took, flying, before)
 
 
-def test_review_stores_labels_retries_an_incomplete_answer_once_and_never_blocks():
+def test_review_stores_time_to_go_and_advised_pads_retries_an_incomplete_answer_once_and_never_blocks():
     rv, judge, walk, (took, flying, before) = reviewed(((0,), (1, 0), (1, 1)))
     assert took < 2 and flying == 3 and before == 0 and (rv.calls, rv.done, rv.failed) == (3, 2, 1)
     assert [sum(a[2]["key"]["env"] == e for a in judge.asked) for e in range(3)] == [1, 2, 2]
     text, frames, kw = next(a for a in judge.asked if a[2]["key"]["env"] == 0)
     keep = [keyed(walk[:, e].half().float().numpy()) for e in range(2)]
-    assert text == "BRIEF\n" + BODY.replace("Below are N frames", f"Below are {len(keep[0])} frames") and kw["schema"] == SCHEMA and (kw["model"], kw["effort"]) == ("gpt-6.1-sol", "medium")
+    assert text == "BRIEF\n" + BODY.replace("Below are N frames", f"Below are {len(keep[0])} frames") and kw["schema"] == schema(("A", "B")) and (kw["model"], kw["effort"]) == ("gpt-6.1-sol", "medium")
+    assert kw["schema"]["properties"]["frames"]["items"]["properties"]["buttons"]["items"]["enum"] == ["A", "B"] and "unknown = the frame does not show which way to go" in text
     assert len(frames) == -(-len(keep[0]) // 12) and frames[0].shape[1] == 4 * 640 and kw["key"]["ticks"] == [10 * k for k in keep[0]]
     s = rv.set
     for call, a, m in s["blocks"].tolist():
         k = keep[call]
-        assert m == len(k) and torch.equal(s["y"][a:a + m], torch.arange(m) * 2 / 100) and s["stars"][a:a + m].tolist() == [int(r >= 60) for r in k]
+        assert m == len(k) and torch.equal(s["togo"][a:a + m], torch.arange(m) * 2 / 100) and s["stars"][a:a + m].tolist() == [int(r >= 60) for r in k]
         assert torch.equal(s["cls"][a:a + m], walk[k, call].half())
     assert sorted(s["blocks"][:, 0].tolist()) == [0, 1] and rv.count(True) == len(keep[0]) and rv.count() == len(keep[1])
+    got = rv.take()
+    assert sorted((e, t, a.tolist()) for e, t, a in got) == sorted((e, 10 * k, told(j)) for e in range(2) for j, k in enumerate(keep[e])) and rv.take() == []
+    assert [a.tolist() for _, _, a in got[:10]] == [[12, 1, 0], [22, 0, 1], [24, 0, 0], [14, 1, 1], [4, 1, 0], [2, 0, 1], [0, 0, 0], [10, 1, 1], [20, 1, 0], [-1, 0, 1]]
     assert rv.stats()["review_flying"] == 0 and rv.stats()["s2_weekly"] == 7
 
 
-def test_review_shuffle_permutes_progress_within_a_call():
+def test_review_shuffle_permutes_time_to_go_and_advised_pads_together_within_a_call():
     rv, _, walk, _ = reviewed(((0,),), shuffle=True)
-    keep, s = keyed(walk[:, 0].half().float().numpy()), rv.set
-    assert torch.equal(s["y"].sort().values, torch.arange(len(keep)) * 2 / 100) and not torch.equal(s["y"], torch.arange(len(keep)) * 2 / 100)
+    keep, s, got = keyed(walk[:, 0].half().float().numpy()), rv.set, rv.take()
+    src = (s["togo"] * 50).round().long().tolist()
+    assert sorted(src) == list(range(len(keep))) and src != list(range(len(keep)))
+    assert [t for _, t, _ in got] == [10 * k for k in keep] and [a.tolist() for _, _, a in got] == [told(i) for i in src]
     assert torch.equal(s["cls"], walk[keep, 0].half()) and rv.count(True) == len(keep)
 
 
-def test_short_games_are_reviewed_down_to_12_key_frames_and_shorter_ones_skipped():
-    for rows, done in ((50, 1), (20, 0)):
-        rv, judge, walk, _ = reviewed(((0,),), rows=rows)
-        k = keyed(walk[:, 0].half().float().numpy())
-        assert (rv.done, rv.skipped, len(judge.asked)) == (done, 1 - done, done) and (12 <= len(k) < 40 if done else len(k) < 12)
-        assert rv.count(True) == done * len(k) and (not done or len(judge.asked[0][2]["key"]["ticks"]) == len(k))
+def test_a_long_life_is_reviewed_in_windows_of_span_rows_and_a_window_of_one_key_frame_is_reviewed():
+    rv, judge, walk, _ = reviewed(((0, 0, 0),), rows=70, span=30)
+    ticks = [a[2]["key"]["ticks"] for a in sorted(judge.asked, key=lambda a: a[2]["key"]["call"])]
+    assert (rv.calls, rv.done, rv.skipped) == (3, 3, 0) and [(t[0], t[-1] <= z) for t, z in zip(ticks, (290, 590, 690))] == [(0, True), (300, True), (600, True)]
+    assert [t for _, t, _ in sorted(rv.take(), key=lambda x: x[1])] == sorted(sum(ticks, [])) and rv.count() + rv.count(True) == len(sum(ticks, []))
+    rv, judge, _, _ = reviewed(((0,),), rows=1)
+    assert (rv.done, rv.skipped, judge.asked[0][2]["key"]["ticks"], rv.set["togo"].tolist(), [(e, t, a.tolist()) for e, t, a in rv.take()]) == (1, 0, [0], [0.0], [(0, 0, [12, 1, 0])])
+    rv.store(1, 0, [5, 6], torch.randn(2, 16), [-5, 250], [0, 0], [[12, 0, 0], [2, 1, 1]])
+    assert rv.set["togo"][-2:].tolist() == [0.0, 2.5]
 
 
 def test_games_ending_beyond_four_reviews_in_flight_are_skipped_at_random_across_envs():
@@ -737,10 +751,10 @@ def test_progress_network_learns_an_ordering_from_noisy_labels_and_not_from_shuf
     rho, acc = [], []
     for shuffle in (False, True):
         torch.manual_seed(0)
-        rv = Review(None, "", 1, d=32, shuffle=shuffle)
+        rv = Review(None, "", 1, ("A",), d=32, shuffle=shuffle)
         for call in range(40):
             z = torch.rand(44, generator=g).sort().values
-            rv.store(call, scene(z), ((z + 0.15 * torch.randn(44, generator=g)) * 100).round().tolist(), [0] * 44)
+            rv.store(call, 0, range(44), scene(z), ((z + 0.15 * torch.randn(44, generator=g)) * 100).round().tolist(), [0] * 44, [[12, 0]] * 44)
         phi = Policy((5, 2), grid=(2, 3), d=32, k=4, ch=8, emb=16, hid=16, z=4, width=32).progress
         opt = torch.optim.Adam(phi.parameters(), 1e-3)
         for _ in range(200):
@@ -756,14 +770,42 @@ def test_progress_network_learns_an_ordering_from_noisy_labels_and_not_from_shuf
     assert rho[0] > 0.8 and abs(rho[1]) < 0.3 and acc[0] > 0.75
 
 
+def test_ranking_ignores_each_reviews_offset_and_phi_recovers_the_differences_from_two_reviews_with_different_offsets():
+    g = torch.Generator().manual_seed(0)
+    u = F.normalize(torch.randn(32, generator=g), dim=0)
+    scene = lambda z: 4 * z[:, None] * u + 0.1 * torch.randn(len(z), 32, generator=g)
+    rv = Review(None, "", 1, ("A",), d=32)
+    for call, off in ((1, 1.5), (2, 0.2)):
+        z = torch.rand(44, generator=g)
+        rv.store(call, 0, range(44), scene(z), ((z + off) * 100).tolist(), [0] * 44, [[12, 0]] * 44)
+    torch.manual_seed(0)
+    phi, loss = Policy((5, 2), grid=(2, 3), d=32, k=4, ch=8, emb=16, hid=16, z=4, width=32).progress.eval(), []
+    for shift in (0.0, 0.7):
+        rv.set["togo"][44:] += shift
+        torch.manual_seed(1)
+        loss.append(float(ranking(phi, *rv.batch(128)).detach()))
+    assert loss[0] > 0.05 and loss[1] == pytest.approx(loss[0], rel=1e-5)
+    opt = torch.optim.Adam(phi.train().parameters(), 1e-3)
+    for _ in range(400):
+        step = ranking(phi, *rv.batch(128))
+        opt.zero_grad()
+        step.backward()
+        opt.step()
+    z = torch.rand(500, generator=g)
+    with torch.no_grad():
+        p = phi.eval()(scene(z)).squeeze(-1)
+    slope = float(((p - p.mean()) * (z - z.mean())).sum() / ((z - z.mean()) ** 2).sum())
+    assert 0.85 < slope < 1.15 and float((p - p.mean() - slope * (z - z.mean())).std()) < 0.1
+
+
 def test_phi_trains_on_review_labels_only_when_a_review_exists():
     net, rp, learner = toy()
     star(copy.deepcopy(net), 500, 8, rp)
     phi = copy.deepcopy(net.progress.state_dict())
     learner.update()
     assert float(learner.sums["prog_loss"]) == 0 and all(torch.equal(v, net.progress.state_dict()[k]) for k, v in phi.items())
-    learner.review = Review(None, "", 1, d=16)
-    learner.review.store(1, torch.randn(40, 16), list(range(40)), [0] * 40)
+    learner.review = Review(None, "", 1, ("A",), d=16)
+    learner.review.store(1, 0, range(40), torch.randn(40, 16), list(range(40)), [0] * 40, [[12, 0]] * 40)
     learner.update()
     assert float(learner.sums["prog_loss"]) > 0 and not torch.equal(phi["1.weight"], net.progress.state_dict()["1.weight"])
 
@@ -823,6 +865,28 @@ def test_a_checkpoint_older_than_the_frame_ring_moves_lo_past_the_rows_written_a
     assert int(b["r_nov"].min()) == 16 and bool(b["cls"].any(-1)[b["ok"]].all()) and bool(b["goal"].any(-1).all()) and bool(b["h"].any(-1).all())
 
 
+def test_advice_labels_only_its_own_tick_inside_the_ring_survives_a_restart_is_sampled_and_is_cleared_when_the_slot_is_reused(tmp_path):
+    rng, rp = np.random.default_rng(0), ring(tmp_path, cap=10)
+    add = lambda t: rp.add(t, torch.zeros(2, 2, 3, 4, dtype=torch.int8), torch.zeros(2, 8), torch.zeros(2, 2), torch.zeros(2, 8), torch.full((2,), t == 0), torch.zeros(2),
+                           torch.tensor([t, 100.0 + t]), torch.zeros(2, 16), pictures(rng))
+    for t in range(15):
+        add(t)
+    assert bool((rp.adv == -1).all())
+    for e, t, pad in ((0, 7, [3, 1]), (1, 14, [-1, 0]), (0, 4, [1, 1]), (1, 15, [2, 1])):
+        rp.advise(e, t, torch.tensor(pad, dtype=torch.int8))
+    assert (rp.adv >= 0).any(-1).nonzero().tolist() == [[4, 1], [7, 0]] and rp.adv[7, 0].tolist() == [3, 1] and rp.adv[4, 1].tolist() == [-1, 0]
+    rp.save(tmp_path / "replay.pt")
+    back = ring(tmp_path, cap=10)
+    back.load(tmp_path / "replay.pt")
+    torch.manual_seed(0)
+    b = back.sample(300, 4, 3, skip=1, later=(1, 5), hot=0.0, margin=0)
+    t, e = (b["r_nov"] % 100).long(), (b["r_nov"] // 100).long()
+    assert torch.equal(back.adv, rp.adv) and b["adv"].shape == (4, 300, 2) and torch.equal(b["adv"], rp.adv[t % 10, e]) and bool((b["adv"] >= 0).any())
+    for t in range(15, 18):
+        add(t)
+    assert rp.adv[7].tolist() == [[-1, -1], [-1, -1]] and rp.adv[4, 1].tolist() == [-1, 0] and int((rp.adv >= 0).any(-1).sum()) == 1
+
+
 def test_a_star_keeps_the_ticks_up_to_it_that_the_ring_still_holds_at_full_rate_through_a_death(tmp_path):
     fake, rp, rec, rng = Fake(2), ring(tmp_path, cap=25), Recorder(tmp_path, 2, 0), np.random.default_rng(0)
     rw, kept = Reward(2, fake, {"stars": "objective"}, sure=3, agree=1), []
@@ -847,8 +911,8 @@ def test_a_star_keeps_the_ticks_up_to_it_that_the_ring_still_holds_at_full_rate_
 def test_every_checkpoint_carries_the_review_labels_it_started_from_when_no_reviewer_runs(tmp_path, monkeypatch):
     import couch.agent.play as play
 
-    rv, net = Review(None, "", 2, d=8), small((5, 2))
-    rv.store(1, torch.randn(40, 8), list(range(40)), [0] * 40)
+    rv, net = Review(None, "", 2, ("A",), d=8), small((5, 2))
+    rv.store(1, 0, range(40), torch.randn(40, 8), list(range(40)), [0] * 40, [[12, 0]] * 40)
     env = SimpleNamespace(n=2, frame_hw=(32, 48), factors=[5, 2], step=lambda pad: np.zeros((2, 32, 48, 3), np.uint8), dones=lambda: np.ones(2, bool), live=lambda: np.ones(2, bool))
     monkeypatch.setattr(play, "Eyes", lambda *a, **kw: eyes)
     (tmp_path / "STOP").touch()
