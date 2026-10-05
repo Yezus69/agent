@@ -149,6 +149,8 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
 
     frames = env.step(pad).copy()
     d = env.dones()
+    if review is not None:
+        review.ring = replay
     if learner is not None:
         learner.bank = (novelty.frozen, novelty.protos[:novelty.size].clone(), novelty.tau)
         learner.begin()

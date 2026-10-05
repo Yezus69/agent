@@ -107,6 +107,12 @@ class Replay:
             if max(self.lo, self.head - self.cap) <= t < self.head:
                 self.adv[t % self.cap, e] = torch.as_tensor(pad)
 
+    def span(self, e, a, z, step):
+        with self.lock:
+            t = [x for x in range(a, z, step) if max(self.lo, self.head - self.cap) <= x < self.head and self.stamp[x % self.cap] == x]
+            cls = self.cls[torch.tensor(t, device=self.dev) % self.cap, e].cpu()
+        return t, [self.frame(x, e) for x in t], cls
+
     def frame(self, t, e):
         return cv2.imdecode(self.jpg[t % self.cap, e, :int(self.size[t % self.cap, e])], cv2.IMREAD_COLOR)[..., ::-1]
 

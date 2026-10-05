@@ -61,9 +61,10 @@ def sheets(frames, labels):
 
 
 class Review:
-    def __init__(self, s2, brief, n, buttons, span=120, d=768, shuffle=False, model="gpt-6.1-sol", effort="medium", flight=4, seed=0):
+    def __init__(self, s2, brief, n, buttons, span=120, d=768, shuffle=False, model="gpt-6.1-sol", effort="medium", flight=4, seed=0, ring=None):
         self.s2, self.brief, self.buttons, self.schema, self.span, self.shuffle, self.model, self.effort, self.flight = s2, brief, list(buttons), schema(buttons), span, shuffle, model, effort, flight
         self.rng, self.lock, self.rows, self.ready, self.pool, self.advice = np.random.default_rng(seed), threading.Lock(), [[] for _ in range(n)], {}, ThreadPoolExecutor(flight), []
+        self.ring, self.near, self.closer = ring, [], 0
         self.calls = self.done = self.failed = self.skipped = self.flying = 0
         self.set = {"cls": torch.zeros(0, d, dtype=torch.half), "togo": torch.zeros(0), "stars": torch.zeros(0, dtype=torch.long), "blocks": torch.zeros(0, 3, dtype=torch.long)}
 
@@ -71,31 +72,42 @@ class Review:
         for i, row in enumerate(self.rows):
             if row and (new[i] or len(row) >= self.span):
                 self.skipped, self.ready[i], self.rows[i] = self.skipped + (i in self.ready), row, []
-        if self.ready:
+        if self.ready or self.near:
             with self.lock:
-                go = sorted(self.rng.permutation(list(self.ready))[:max(self.flight - self.flying, 0)].tolist())
-                self.flying += len(go)
-            for i in go:
-                self.pool.submit(self.review, self.calls, i, self.ready.pop(i))
+                free = max(self.flight - self.flying, 0)
+                near, self.near = self.near[::-1][:(free + 1) // 2], self.near[:-((free + 1) // 2) or len(self.near)]
+                go = sorted(self.rng.permutation(list(self.ready))[:free - len(near)].tolist())
+                self.flying, self.closer = self.flying + len(go) + len(near), self.closer + len(near)
+            for i, rows, at in [(i, self.ready.pop(i), None) for i in go] + near:
+                self.pool.submit(self.review, self.calls, i, rows, at)
                 self.calls += 1
         if tick % 10 == 0:
             x = cls.detach().half().cpu()
             for i, row in enumerate(self.rows):
                 row.append((jpgs[i], x[i], int(stars[i]), int(tick)))
 
-    def review(self, call, env, rows):
+    def review(self, call, env, rows, at=None):
         out = "failed"
         try:
-            keep = keyed(torch.stack([r[1] for r in rows]).float().numpy())
-            frames = [cv2.imdecode(np.frombuffer(rows[k][0], np.uint8), cv2.IMREAD_COLOR)[..., ::-1] for k in keep]
-            pics, text = sheets(frames, [f"#{j + 1}  {k // 60:02d}:{k % 60:02d}" for j, k in enumerate(keep)]), self.brief + "\n" + BODY.replace("N frames", f"{len(keep)} frames")
+            if at is None:
+                keep = keyed(torch.stack([r[1] for r in rows]).float().numpy())
+                ticks, cls, stars = [rows[k][3] for k in keep], torch.stack([rows[k][1] for k in keep]), [rows[k][2] for k in keep]
+                frames = [cv2.imdecode(np.frombuffer(rows[k][0], np.uint8), cv2.IMREAD_COLOR)[..., ::-1] for k in keep]
+            else:
+                ticks, frames, cls = self.ring.span(env, at - 60, at + 60, 3)
+                stars = [rows] * len(ticks)
+            pics = sheets(frames, [f"#{j + 1}  {(t - ticks[0]) // 600:02d}:{(t - ticks[0]) % 600 / 10:04.1f}" for j, t in enumerate(ticks)])
+            text = self.brief + "\n" + BODY.replace("N frames", f"{len(ticks)} frames")
             for attempt in range(2):
-                key = {"call": call, "env": env, "attempt": attempt, "ticks": [rows[k][3] for k in keep]}
-                a = self.s2.ask(text, pics, schema=self.schema, effort=self.effort, model=self.model, key=key, scale=1).result()
+                a = self.s2.ask(text, pics, schema=self.schema, effort=self.effort, model=self.model, key={"call": call, "env": env, "attempt": attempt, "ticks": ticks}, scale=1).result()
                 got = {f["i"]: f for f in (a or {}).get("frames", [])}
-                if set(got) >= set(range(1, len(keep) + 1)):
-                    out, f = "done", [got[j + 1] for j in range(len(keep))]
-                    return self.store(call, env, [rows[k][3] for k in keep], torch.stack([rows[k][1] for k in keep]), [x["togo"] for x in f], [rows[k][2] for k in keep],
+                if ticks and set(got) >= set(range(1, len(ticks) + 1)):
+                    out, f = "done", [got[j + 1] for j in range(len(ticks))]
+                    togo = [x["togo"] for x in f]
+                    if at is None and self.ring is not None and len(self.set["togo"]) and min(togo) / 100 <= float(torch.quantile(self.set["togo"][-20000:], 0.1)):
+                        with self.lock:
+                            self.near = (self.near + [(env, stars[int(np.argmin(togo))], ticks[int(np.argmin(togo))])])[-8:]
+                    return self.store(call, env, ticks, cls, togo, stars,
                                       [[-1 if x["stick"] == "unknown" else stick_cell(x["stick"], x["tilt"] == "half")] + [int(b in x["buttons"]) for b in self.buttons] for x in f])
         finally:
             with self.lock:
@@ -141,7 +153,7 @@ class Review:
         return round(hit / total, 3) if total else None
 
     def stats(self, phi=None):
-        return {"review_calls": self.calls, "review_done": self.done, "review_failed": self.failed, "review_skipped": self.skipped, "review_flying": self.flying, "labels": self.count(),
+        return {"review_calls": self.calls, "review_done": self.done, "review_failed": self.failed, "review_skipped": self.skipped, "review_flying": self.flying, "review_closer": self.closer, "labels": self.count(),
                 "val_labels": self.count(True), "val_pair_acc": self.accuracy(phi) if phi is not None else None, "s2_weekly": self.s2.weekly}
 
     def state(self):

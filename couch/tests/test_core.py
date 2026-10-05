@@ -790,6 +790,29 @@ def test_a_long_life_is_reviewed_in_windows_of_span_rows_and_a_window_of_one_key
     assert rv.set["togo"][-2:].tolist() == [0.0, 2.5]
 
 
+class Ring:
+    def span(self, e, a, z, step):
+        t = [x for x in range(a, z, step) if x >= 0]
+        return t, [np.zeros((24, 32, 3), np.uint8) for _ in t], torch.randn(len(t), 16).half()
+
+
+def test_a_review_that_reaches_the_lowest_tenth_of_time_to_go_is_followed_by_a_closer_one_of_the_ring_around_that_frame():
+    gate = threading.Event()
+    gate.set()
+    judge = Judge([[0] * 6], gate)
+    rv = Review(judge, "BRIEF", 1, ("A", "B"), span=30, d=16, ring=Ring())
+    walk = torch.tensor(np.cumsum(np.random.default_rng(1).normal(size=(70, 1, 16)), 0) + 20, dtype=torch.float32)
+    jp = [jpeg(np.zeros((24, 32, 3), np.uint8))]
+    for t in range(701):
+        rv.offer(jp, walk[min(t // 10, 69)], np.zeros(1, int), t, np.full(1, t == 700))
+        while rv.flying:
+            time.sleep(0.005)
+    ticks = [a[2]["key"]["ticks"] for a in judge.asked]
+    assert (rv.calls, rv.done, rv.closer, len(rv.near)) == (4, 4, 1, 1) and ticks[2] == list(range(240, 360, 3)) and ticks[0][0] == 0 and ticks[1][0] == 300 and ticks[3][0] == 600
+    assert rv.near[0][0] == 0 and rv.near[0][2] == 600 and sorted(t for _, t, _ in rv.take()) == sorted(sum(ticks, []))
+    assert rv.count() + rv.count(True) == len(sum(ticks, [])) and rv.stats()["review_closer"] == 1
+
+
 def test_windows_beyond_four_reviews_in_flight_wait_for_a_free_call_and_only_a_window_replaced_by_its_envs_next_one_is_skipped():
     waiting = set()
     for seed in range(6):
