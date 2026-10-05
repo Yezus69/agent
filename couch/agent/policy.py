@@ -38,6 +38,7 @@ class Policy(nn.Module):
         self.critics = nn.ModuleList(mlp(hid + A + c, width, 4 * bins) for _ in range(2))
         self.wm_in, self.wm, self.wm_out = nn.Linear(A, 128), nn.GRU(128, hid), nn.Linear(hid, d)
         self.progress = nn.Sequential(nn.Dropout(0.1), nn.Linear(d, 256), nn.GELU(), nn.Dropout(0.2), nn.Linear(256, 1))
+        self.advice = nn.Sequential(nn.Dropout(0.1), nn.Linear(d, 512), nn.GELU(), nn.Dropout(0.2), nn.Linear(512, factors[0] + len(factors) - 1))
         self.register_buffer("sigma", torch.ones(4))
         self.register_buffer("pay", torch.zeros(4))
         self.register_buffer("bins", symexp(torch.linspace(-9, 9, bins)), persistent=False)
@@ -114,13 +115,21 @@ class Policy(nn.Module):
         qs = [(1 - floor(k)) * F.softmax(x.float(), -1) + floor(k) / k for k, x in zip(self.factors, logits.split(self.factors, -1))]
         return qs, 0.02 + 0.96 * torch.sigmoid(hold.float())
 
-    def logp(self, logits, hold, act, prev, mask=None):
+    def logp(self, logits, hold, act, prev):
         qs, keep = self.dist(logits, hold)
         out = 0.0
         for j, q in enumerate(qs):
             same = (act[..., j] == prev[..., j]).float()
-            out = out + (1.0 if mask is None else mask[..., j]) * torch.log(keep[..., j] * same + (1 - keep[..., j]) * q.gather(-1, act[..., j:j + 1].long()).squeeze(-1))
+            out = out + torch.log(keep[..., j] * same + (1 - keep[..., j]) * q.gather(-1, act[..., j:j + 1].long()).squeeze(-1))
         return out
+
+    def soft(self, out):
+        p = torch.sigmoid(out[..., self.factors[0]:].float())
+        return [F.softmax(out[..., :self.factors[0]].float(), -1), *torch.stack([1 - p, p], -1).unbind(-2)]
+
+    def mimic(self, logits, hold, prev, soft):
+        qs, keep = self.dist(logits, hold)
+        return sum(-(t * torch.log(keep[..., j, None] * F.one_hot(prev[..., j].long(), k) + (1 - keep[..., j, None]) * q)).sum(-1) for j, (k, t, q) in enumerate(zip(self.factors, soft, qs)))
 
     def entropy(self, logits, hold):
         qs, _ = self.dist(logits, hold)

@@ -45,6 +45,12 @@ def ranking(phi, x, y, ok):
     return ((p[:k] - p[k:] - y[:k] + y[k:]) ** 2 * ok).sum() / ok.sum().clamp(min=1) + 0.1 * F.mse_loss(p, y)
 
 
+def advising(head, x, pad, w):
+    out, k, known = head(x.float()), pad.shape[1] - 1, pad[:, 0] >= 0
+    ce = (F.cross_entropy(out[:, :-k], pad[:, 0].long().clamp(min=0), reduction="none") * known).sum() / known.sum().clamp(min=1)
+    return ce + F.binary_cross_entropy_with_logits(out[:, -k:], pad[:, 1:].float(), torch.where(pad[:, 1:] > 0, w[0], w[1]))
+
+
 def reach(first, ok, t, k, j=slice(None)):
     seg = first.long().cumsum(0)
     return (seg[t + k, j] == seg[t, j]) & ok[t + k, j]
@@ -72,7 +78,8 @@ class Learner:
         self.updates, self.trained, self.var = 0, 0, torch.zeros(len(GAMMA), device=self.dev)
         self.sums, self.t0, self.u0 = {}, time.time(), 0
         self.review, self.goals, self.kappa, self.snap, self.need, self.advice, self.health = review, goals, kappa, snap, need, advice, {}
-        self.paid, self.paid_at, self.paid_labels = copy.deepcopy(net.progress).requires_grad_(False).eval(), time.time(), review.count() if review is not None else 0
+        self.paid, self.told = (copy.deepcopy(m).requires_grad_(False).eval() for m in (net.progress, net.advice))
+        self.paid_at, self.paid_labels = time.time(), review.count() if review is not None else 0
 
     def context(self, b):
         phi, protos, tau = self.bank
@@ -109,6 +116,7 @@ class Learner:
             torch._foreach_lerp_(list(self.target.parameters()), list(self.net.critics.parameters()), 0.005)
         if self.review is not None and time.time() - self.paid_at >= self.snap:
             self.paid.load_state_dict(self.net.progress.state_dict())
+            self.told.load_state_dict(self.net.advice.state_dict())
             self.paid_at, self.paid_labels = time.time(), self.review.count()
         self.updates, self.trained = self.updates + 1, self.trained + self.B * self.train
         for k, x in stats.items():
@@ -131,6 +139,13 @@ class Learner:
             return torch.zeros_like(b["r_task"][bu + 1:L])
         with torch.no_grad():
             return shaped(self.paid(b["cls"][bu:L].float()).squeeze(-1), b["first"][bu:L], b["r_task"][bu:L] != 0, self.kappa)
+
+    def heed(self, cls, h, c, prev, on):
+        if self.review is None or self.paid_labels < self.need:
+            return torch.zeros((), device=self.dev)
+        with torch.no_grad():
+            soft = self.net.soft(self.told(cls.float()))
+        return (self.net.mimic(*self.net.policy(h, c), prev, soft) * on).sum() / (on.sum() * len(h)).clamp(min=1)
 
     def losses(self, b):
         net, B, L, bu, tr, n, K = self.net, self.B, self.L, self.burn, self.train, self.n, self.K
@@ -181,24 +196,22 @@ class Learner:
             w = adv.exp().clamp(max=20) * keep
         lp, ks = net.logp(lg, hd, at, pv[:tr]), keep.sum().clamp(min=1)
         actor, ent = -(w * lp).sum() / ks, net.entropy(lg, hd).mean()
-        told = b["adv"][bu:bu + tr].long()
-        lab = (told >= 0) & (mode[B:] == 2)[None, :, None]
-        on = lab.any(-1)
-        heed = -net.logp(lg[:, B:], hd[:, B:], told.clamp(min=0), pv[:tr, B:], lab.float()).sum() / on.sum().clamp(min=1)
+        heed = self.heed(cls[bu:bu + tr], Y[:tr, B:], c[B:], pv[:tr, B:], (mode[B:] == 2).float())
         centred = lambda x: ((x - (x * keep).sum() / ks) * keep).flatten()
         wm, cos = self.world(y, pad, cls, first, b["ok"])
         q = (net.value(logits.detach()).mean(-2) * mask).sum((0, 1)) / mask.sum((0, 1)).clamp(min=1)
         hind = (kind == 0).float()
-        got = self.review.batch(128) if self.review is not None else None
+        got, ad = (self.review.batch(128), self.review.pads(256)) if self.review is not None else (None, None)
         pl = ranking(net.progress, *(move(v, self.dev) for v in got)) if got is not None else torch.zeros((), device=self.dev)
+        af = advising(net.advice, *(move(v, self.dev) for v in ad)) if ad is not None else torch.zeros((), device=self.dev)
         sd = (m2 - m1 ** 2).clamp(min=0).sqrt()
         stats = {f"{k}_{s}": x[i] for k, x in (("loss", per), ("q", q), ("adv", sd)) for i, s in enumerate(("task", "goal", "explore", "prog"))}
         stats |= {"actor": actor, "ent": ent, "wm": wm, "w_mean": w.sum() / ks, "w_max": w.max(),
                  "logp_adv": F.cosine_similarity(centred(lp.detach()), centred(adv), 0),
                  "option_rows": fit.sum() / mask.sum().clamp(min=1), "prog_loss": pl, "prog_share": sh.abs().sum() / (sh.abs().sum() + b["r_task"][P].abs().sum()).clamp(min=1e-9),
-                 "advice": heed, "advice_share": on.float().mean(),
+                 "advice": heed, "advice_fit": af,
                  "arrival": (arrived[bu + 1:, B:].any(0) * hind).sum() / hind.sum().clamp(min=1), "at_goal": (arrived[bu:bu + tr, B:].float().mean(0) * hind).sum() / hind.sum().clamp(min=1)} | cos
-        return per.sum() + actor + wm + pl + self.advice * heed, stats
+        return per.sum() + actor + wm + pl + af + self.advice * heed, stats
 
     def world(self, y, pad, cls, first, ok):
         net, bu, tr, B = self.net, self.burn, self.train, self.B
