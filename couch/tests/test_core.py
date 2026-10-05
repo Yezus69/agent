@@ -905,7 +905,7 @@ def test_the_coach_waits_for_20_reviews_writes_one_note_an_hour_retries_a_failed
     assert coached(rv, 3870, 1) == ["note 3", "objective 3", 3870, 1, 0, 4] and coached(rv, 3880, 1)[-1] == 4
 
 
-def test_a_switch_or_a_new_count_starts_a_label_epoch_that_alone_feeds_count_batch_pads_and_accuracy_and_a_kept_objective_keeps_the_epoch():
+def test_a_switch_starts_a_label_epoch_that_alone_feeds_count_batch_pads_and_accuracy_drops_labels_made_under_the_old_note_and_a_kept_objective_or_a_new_count_keeps_it():
     rv, phi = Review(Coach(note(1), note(2, True), note(3), note(4)), "", 1, ("A",), d=16, every=10.0), nn.Linear(16, 1)
     rv.store(1, torch.randn(40, 16), list(range(40)), [0] * 40, [[3, 1]] * 40)
     rv.store(10, torch.randn(40, 16), list(range(40)), [0] * 40, [[3, 1]] * 40)
@@ -913,9 +913,11 @@ def test_a_switch_or_a_new_count_starts_a_label_epoch_that_alone_feeds_count_bat
     assert coached(rv, 100, 0)[:5] == ["note 1", "objective 1", 100, 0, 0] and (rv.count(), rv.count(True)) == (40, 40) and rv.accuracy(phi) is not None
     assert coached(rv, 200, 0)[:5] == ["note 2", "objective 2", 200, 0, 80] and (rv.count(), rv.count(True), rv.batch(), rv.pads(), rv.accuracy(phi)) == (0, 0, None, None, None)
     x = torch.randn(40, 16)
-    rv.store(2, x, list(range(40)), [0] * 40, [[7, 0]] * 40)
+    rv.store(9, x, list(range(40)), [0] * 40, [[7, 0]] * 40, 0)
+    assert len(rv.set["togo"]) == 80
+    rv.store(2, x, list(range(40)), [0] * 40, [[7, 0]] * 40, 80)
     assert rv.count() == 40 and bool((rv.batch()[0][:, None] == x.half()).all(-1).any(1).all()) and bool((rv.pads()[1][:, 0] == 7).all()) and rv.accuracy(phi) is None
-    assert coached(rv, 300, 0)[:5] == ["note 3", "objective 3", 300, 0, 80] and coached(rv, 310, 1)[:5] == ["note 4", "objective 4", 310, 1, 120] and rv.count() == 0 and len(rv.set["togo"]) == 120
+    assert coached(rv, 300, 0)[:5] == ["note 3", "objective 3", 300, 0, 80] and coached(rv, 310, 1)[:5] == ["note 4", "objective 4", 310, 1, 80] and rv.count() == 40 and len(rv.set["togo"]) == 120
 
 
 def test_closer_reviews_follow_the_lowest_tenth_of_the_current_epochs_time_to_go_and_none_follow_while_the_epoch_is_empty():

@@ -124,7 +124,9 @@ class Review:
             a = self.s2.ask(text, [], schema=NOTE, effort="high", model=self.model, key={"coach": round(seconds), "stars": stars}).result()
             with self.lock:
                 if a:
-                    self.note, self.objective, self.noted, self.at, self.since = a["note"], a["objective"], seconds, stars, len(self.set["togo"]) if a["switch"] or stars != self.at else self.since
+                    self.note, self.objective, self.noted, self.at = a["note"], a["objective"], seconds, stars
+                    if a["switch"]:
+                        self.since, self.near = len(self.set["togo"]), []
         finally:
             self.coaching = False
 
@@ -140,6 +142,7 @@ class Review:
                 stars = [rows] * len(ticks)
             pics = sheets(frames, [f"#{j + 1}  {(t - ticks[0]) // 600:02d}:{(t - ticks[0]) % 600 / 10:04.1f}" for j, t in enumerate(ticks)])
             text = self.brief + "\n" + (HEAD + self.note + "\n" if self.note else "") + BODY.replace("N frames", f"{len(ticks)} frames")
+            epoch = self.since
             for attempt in range(2):
                 a = self.s2.ask(text, pics, schema=self.schema, effort=self.effort, model=self.model, key={"call": call, "env": env, "attempt": attempt, "ticks": ticks}, scale=1).result()
                 got = {f["i"]: f for f in (a or {}).get("frames", [])}
@@ -148,19 +151,21 @@ class Review:
                     togo = [x["togo"] for x in f]
                     with self.lock:
                         self.memo.append((seconds, [x["place"] for x in f], togo, [e["what"] for e in a["events"]], a["next"]))
-                        if at is None and self.ring is not None and len(t := self.set["togo"][max(self.since, len(self.set["togo"]) - 20000):]) and min(togo) / 100 <= float(torch.quantile(t, 0.1)):
+                        if at is None and self.ring is not None and epoch == self.since and len(t := self.set["togo"][max(self.since, len(self.set["togo"]) - 20000):]) and min(togo) / 100 <= float(torch.quantile(t, 0.1)):
                             self.near = (self.near + [(env, stars[int(np.argmin(togo))], ticks[int(np.argmin(togo))])])[-8:]
                     return self.store(call, cls, togo, stars,
-                                      [[-1 if x["stick"] == "unknown" else stick_cell(x["stick"], x["tilt"] == "half")] + [int(b in x["buttons"]) for b in self.buttons] for x in f])
+                                      [[-1 if x["stick"] == "unknown" else stick_cell(x["stick"], x["tilt"] == "half")] + [int(b in x["buttons"]) for b in self.buttons] for x in f], epoch)
         finally:
             with self.lock:
                 setattr(self, out, getattr(self, out) + 1)
                 self.flying -= 1
             self.s2.meter()
 
-    def store(self, call, cls, togo, stars, pads):
+    def store(self, call, cls, togo, stars, pads, epoch=None):
         y, pads = torch.tensor(togo, dtype=torch.float32).clamp(min=0) / 100, torch.tensor(pads, dtype=torch.int8)
         with self.lock:
+            if epoch not in (None, self.since):
+                return
             p = torch.from_numpy(self.rng.permutation(len(y))) if self.shuffle else torch.arange(len(y))
             y, pads, s = y[p], pads[p], self.set
             self.set = {"cls": torch.cat([s["cls"], cls.half()]), "togo": torch.cat([s["togo"], y]), "stars": torch.cat([s["stars"], torch.tensor(stars, dtype=torch.long)]),
