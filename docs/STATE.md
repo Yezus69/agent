@@ -1,11 +1,12 @@
-# State (2026-10-04 night CDT)
+# State (2026-10-05 morning CDT)
 
 Goal and rules: AGENTS.md. History by tag: `pre-replay-2026-10-03` (one network + PPO), `pre-one-2026-10-03` (chains, judges,
 programs), older `pre-coins-2026-09-29`, `pre-trim-2026-09-28`, `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`.
 Branch `review` is the system described here.
-Stars taken by the general architecture so far: 0. Course entries without telemetry in the loop: 1 (2026-10-04, collector run
-g0, env 17: the network trained on System 2's reward walked to the Bob-omb painting and played 196 s in the course; kept in
-runs/k1/first_course). The bar (the same code takes all 120 stars given enough compute) is NOT met.
+Stars taken by the general architecture so far: 0. Since run n1 (2026-10-05) the agent goes from power-on through the castle,
+the painting and the star select into Bob-omb Battlefield and to the Chain Chomp by itself, about five minutes after each
+game over, with no telemetry in the loop; before that night the count of course entries was 1. The bar (the same code takes
+all 120 stars given enough compute) is NOT met: it has not pounded the Chain Chomp's post once.
 
 ## Owner's ruling (2026-10-04 night)
 Priors are allowed and must be used: System 2's general intelligence drives play, reliably, with its full output flowing into
@@ -14,36 +15,47 @@ proposals, never reward". The day before this ruling the reward that drove play 
 failed its gate, and nothing trained; do not repeat that: a playing agent measured on castle / course / star exists at every
 step, and the signal that drives play is never removed before its replacement plays better.
 
-## How System 2 is used now (commits 569409e, 78a7fa3, 2b34bf0, cf2839b; 77 CPU tests)
-Every life is reviewed in windows of at most 120 s (40-48 key frames in time order, gpt-6.1-sol medium, about 50 s a call,
+## How System 2 is used now (branch `review`, 76 CPU tests)
+Every env is reviewed in windows of at most 120 s (40-48 key frames in time order, gpt-6.1-sol medium, about 65 s a call,
 4 calls in flight; a finished window waits for a free call). Per key frame System 2 returns the place, `togo` (seconds a
 competent player still needs for the next objective), a state, and the pad it would press: stick (8 directions, none, or
-unknown) and buttons.
-- Reward: Phi (MLP on the frozen CLS) is trained only on within-review pair differences of togo; the progress stream pays
-  the decrease of Phi between consecutive ticks (zero across a process start and at a star tick; a death costs the time it
-  loses), from a copy of Phi refreshed every 120 s once 480 labels exist. Explore arm: stars + 0.3 novelty + progress,
-  16 held pads scored by the critics. Exploit arm: stars only.
-- Advice: the advised pad labels its key frame's tick in the replay; the explore half of the actor gets -log pi(advised pad)
-  there (per factor, the stick skipped when unknown). Half of the picked decisions play the actor's own sample (`--direct`).
+unknown), tilt (full or half) and buttons.
+- Reward: Phi (MLP on the frozen CLS) is trained on within-review pair differences of togo plus a tenth of the absolute
+  error; the progress stream pays the decrease of Phi between consecutive ticks (zero across a process start and at a star
+  tick; a death costs the time it loses), from a copy of Phi refreshed every 120 s once 480 labels exist. System 2 arm:
+  stars + 0.3 novelty + progress. Stars-only arm: stars.
+- Advice: the advised pad labels its key frame's tick in the replay; the System 2 arm's half of the actor batch gets
+  -log pi(advised pad) there (per factor, the stick skipped when unknown).
+- Acting: decision blocks of 8 ticks; in half of them one pad picked by the critics among 16 is held, in the other half the
+  actor plays a fresh sample of its own every tick (`--direct`).
+- Closer reviews: when a review's lowest togo is in the lowest tenth of the last 20,000 labels, System 2 also gets the 12 s
+  of the replay ring around that frame at 0.3 s spacing (up to half of the free calls).
+- A life boundary is a process start only (the HUD reader's lives count flickers inside the course).
 Measured on stored own play before building (probes with contact sheets):
-- The 0-100 progress used until now is not comparable between reviews (painting room 3-7 in one review, 27-35 in others;
-  course start below the lobby). Seconds-to-go has the right order inside every review and the same differences between
-  reviews (grounds -> lobby ~13 s, lobby -> painting room 10-25 s, room -> course 17-25 s) with a free offset per review.
+- The 0-100 progress used until 2026-10-04 is not comparable between reviews (painting room 3-7 in one review, 27-35 in
+  others). Seconds-to-go has the right order inside every review and the same differences between reviews, with a free
+  offset per review of about 20 s.
 - The advised pad is right wherever it can be checked by eye: pause menu -> START, text box -> A, look-around view -> A,
-  under water -> stick back + A, door in view -> toward it, camera facing away -> stick down. Two independent calls on the
-  same frames agree on the stick exactly in ~75% and within 45 degrees in ~92%; `unknown` is used in 0-6 of 40 frames.
-- The old one-sentence `next` advice was right in every review and was never used; the agent sat in pause menus, the
-  look-around view and text boxes for minutes.
-Review of the build (Astra): no error in reward sign, label tick, factor or actor half; two stop/resume defects fixed.
-Not verified: that the actor follows the advice in the real game, and any gain in play. Run n1 measures both.
+  under water -> stick back + A, door in view -> toward it, airborne beside the post -> Z. Two independent calls on the same
+  frames agree on the stick exactly in ~75% and within 45 degrees in ~92%.
+Reviews of the code: Astra four times (build: two stop/resume defects fixed; night changes: the lock-step one-tick pad delay
+named, known, left; closer reviews: ship); Astra and Sol attacked the design before the build (advice on the key frame's
+tick only, `unknown`, direct decisions: all taken).
 
-## Run n1 (started 2026-10-04 23:43, 720 minutes; `runs/n1/launch.sh`, hourly table `runs/n1/watch.py`, sheets `look.py`)
-24 lock-step envs, 8 on stars only and 16 on the System 2 arm, from yesterday's 110-minute network (critic heads and Phi new,
-the 20,263 old progress labels dropped: wrong scale and direction for the new target), `--pick 16 --commit 8 --review --s2`.
-Baseline, same network without System 2 (g0, 45 minutes): 23% of play time inside the castle, 0.25% in the course, one
-course entry in 1,416 env-minutes. Stop rule: at 3 hours, if the System 2 arm is not above that baseline in castle time or
-its entropy stays under 0.5, stop and look at sheets before anything else. No new mechanism while it runs; if it stalls in
-one place, the first thing to change is what System 2 is asked, not the learner.
+## Run n1 (started 2026-10-04 23:43; `runs/n1/launch.sh`, `report.py`, `look.py`; stop with `touch runs/n1/STOP`)
+24 lock-step envs from the 2026-10-03 network (critic heads and Phi new, old progress labels dropped), `--pick 16 --commit 8
+--direct 0.5 --review --s2`; 16 envs on the System 2 arm and 8 on stars only until 02:50, then 22 and 2.
+From the evaluation traces (never used in training), time moving inside the course, System 2 arm: hour 1 0.4%, hour 2 50%,
+hour 3 65%, hours 7-10 62-69%; stars-only arm 0% for six hours (then it follows by imitating the shared replay); the six
+envs switched to the System 2 arm at 02:50 went from 0% to 57% within an hour. Baseline, same network without System 2
+(g0): 0.25% in the course. Course entries per hour 136-169. Real deaths about 45 an hour.
+What the run showed and what was changed for it, in order: all envs end a window on the same tick (windows queue); Phi put
+the course above the painting room (weak absolute anchor); 958 false deaths an hour cut the windows to seconds (boundary =
+process start); after a game over the file-select cursor overshot for minutes, 27% of the frames (per-tick own blocks and
+half tilt: 1%); four hours at the Chain Chomp's post without a pound (closer reviews, from 09:32).
+There is no save file before the first star, so every restart of the run puts Mario back outside the castle.
+Open at the time of writing: the ground pound of the post. System 2's plan (in its own `next` text) is the star behind the
+Chain Chomp's gate, not King Bob-omb; its togo is lowest (9-20 s) at the post and Mario is hit there again and again.
 
 ## What still caps the code
 1. Phi and the advice see one frame (CLS) or the 80-tick belief, not the objective: with more than one star the same view
