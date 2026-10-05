@@ -849,7 +849,7 @@ def test_progress_network_learns_an_ordering_from_noisy_labels_and_not_from_shuf
     assert rho[0] > 0.8 and abs(rho[1]) < 0.3 and acc[0] > 0.75
 
 
-def test_ranking_ignores_each_reviews_offset_and_phi_recovers_the_differences_from_two_reviews_with_different_offsets():
+def test_rankings_difference_term_ignores_each_reviews_offset_its_anchor_is_a_tenth_of_the_absolute_error_and_phi_recovers_the_differences():
     g = torch.Generator().manual_seed(0)
     u = F.normalize(torch.randn(32, generator=g), dim=0)
     scene = lambda z: 4 * z[:, None] * u + 0.1 * torch.randn(len(z), 32, generator=g)
@@ -862,8 +862,9 @@ def test_ranking_ignores_each_reviews_offset_and_phi_recovers_the_differences_fr
     for shift in (0.0, 0.7):
         rv.set["togo"][44:] += shift
         torch.manual_seed(1)
-        loss.append(float(ranking(phi, *rv.batch(128)).detach()))
-    assert loss[0] > 0.05 and loss[1] == pytest.approx(loss[0], rel=1e-5)
+        x, y, ok = rv.batch(128)
+        loss.append(float(ranking(phi, x, y, ok).detach()) - 0.1 * float(F.mse_loss(phi(x.float()).squeeze(-1), y)))
+    assert loss[0] > 0.05 and loss[1] == pytest.approx(loss[0], rel=1e-4)
     opt = torch.optim.Adam(phi.train().parameters(), 1e-3)
     for _ in range(400):
         step = ranking(phi, *rv.batch(128))

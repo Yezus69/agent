@@ -42,7 +42,7 @@ def shaped(p, first, star, kappa=1.0):
 
 def ranking(phi, x, y, ok):
     p, k = phi(x.float()).squeeze(-1), len(ok)
-    return ((p[:k] - p[k:] - y[:k] + y[k:]) ** 2 * ok).sum() / ok.sum().clamp(min=1)
+    return ((p[:k] - p[k:] - y[:k] + y[k:]) ** 2 * ok).sum() / ok.sum().clamp(min=1) + 0.1 * F.mse_loss(p, y)
 
 
 def reach(first, ok, t, k, j=slice(None)):
