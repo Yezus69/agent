@@ -178,7 +178,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
                 rec.close(i, {"ticks": int(etick[i])})
             etick[piece], lives = 0, lives + int(d.sum())
             if review is not None:
-                review.offer(jp, cls, reward.L, tick, d)
+                review.offer(jp, cls, reward.L, tick, d, spent + time.time() - t0)
             fresh = not ready and net.tokens.offer(patches)
             if fresh:
                 ready, h = True, h * 0
@@ -228,6 +228,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
                 row |= {k: round(float(v), 3) for k, v in sums.items()} | reward.stats() | ctl.stats() | (learner.stats() if learner is not None else {})
                 row |= {"cells": novelty.size, "merged": novelty.merged, "phi_loss": novelty.loss} if novelty is not None else {}
                 if review is not None:
+                    review.coach(spent + last - t0, int(reward.L.clip(min=0).sum()))
                     with lock:
                         row |= review.stats(net.progress)
                 if hasattr(env, "deadline_stats"):
