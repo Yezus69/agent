@@ -8,22 +8,27 @@ on every count above 0). The bar (the same code takes all 120 stars given enough
 listed first.
 
 ## What still caps the code (in order of work)
-1. The pad is not chosen by the learned model. The tree still holds the held-pad Q critics, best-of-16 pick, the fixed 8-tick
-   commit, a prior frozen at initialisation and advantage-weighted cloning (learn.py, policy.py `candidates`/`act`). Under the
-   new pure arms this learner collapses: stick entropy 1.2 -> 0.1-0.4 within minutes, one pad per env (smoke test runs/b0).
-   Slice 2 deletes all of it (spec below).
+1. The pad is not chosen by a learned model that works. Slice 2 (search in the latent model every tick) is built and reviewed
+   on branch `worktree-agent-a814aa418c6c102fa` (not merged), and its model FAILED its pre-registered gate: after 30 minutes
+   of offline training on the collector's ring it barely uses the pads (CLS-cosine margin of true over shuffled pads at most
+   0.016 against the 0.02 required; worse than "the frame does not change" up to 4 ticks ahead; 1 of 18 predicted archive
+   cells right on the contact sheet). The search is not run on that model. Experiment M1 (below) asks whether training compute
+   or a residual readout fixes it. Until a model passes, `review` still holds the slice-1 learner (held-pad Q, pick, AWR),
+   which collapses to one pad per env within minutes under `--pick 16` and holds its entropy under `--pick 0`.
 2. Nothing brings practice back to the frontier after a death except the value of the novelty stream at discount 0.99
-   (a 10 s horizon). Slice 3: return-and-explore over a directed graph of own transitions.
-3. The objective sensor. The distilled reader invents stars (it read the counter "0" over sand as "6" for 30+ ticks, twice,
-   paying +6 and refunding -6) and cannot follow the HUD layout change at 100 stars (it returns wrong numbers there). In
-   flight: a change of the count is a claim that pays only when the teacher confirms it on two whole frames. Still open: a
-   position-free reader before any save nears 100; the reader's calibration set came from hand-made save files (see Owner).
+   (a 10 s horizon). Slice 3: return-and-explore over a directed graph of own transitions. The archive's cells are noisy
+   (the real frame's cell flips between near-identical frames), which slice 3 must face first.
+3. The objective sensor is now the teacher: with `--s2` a change of the star count is a claim that pays, at the claim's tick,
+   only when System 2 reads the same count on two whole frames; the baseline is the teacher's too; open claims are drained
+   before a clean stop (Astra: ship; live: 4 baselines confirmed, nothing invented in 6 minutes, where the student alone
+   invented three +6 in 3 minutes). Still open: without `--s2` the student pays directly and invents stars; the student cannot
+   read 100+ (it returns wrong numbers there); its calibration frames came from hand-made save files (see Owner).
 4. Memory and perception: the belief is trained on 80-tick windows; the token PCA is fitted once on the first ~13 s of play
    and frozen; there is no trainable pixel path. The frames are now durable, so both can be redone from source.
-5. System 2 has no part in the running system until slice 3 (Phi as a prior on which remembered target to practise), and it
-   runs on a weekly API meter. A local open-weight thinker waits for the new box.
-6. Real time: the checkpoint write and the novelty refit run on the acting thread (about 1 s every 10 min; fine in lock-step,
-   not at 10 Hz against humans); the actor's credit is aligned for the lock-step one-tick delay only.
+5. System 2 has no part in play until slice 3 (Phi as a prior on which remembered target to practise), and it runs on a
+   weekly API meter (the sensor's use is small: 183 calls did not move the meter). A local thinker waits for the new box.
+6. Real time: the checkpoint write and the novelty refit run on the acting thread; the actor's credit is aligned for the
+   lock-step one-tick delay only; the search's fallback after a missed tick reacts one tick late.
 
 ## Design of record (2026-10-04; Astra, Sol, Opus and Fable: blind round, cross round, attack on the slice-2 spec)
 The six core problems and the answer each got. Where Astra and Sol agreed, that is what stands.
@@ -47,7 +52,7 @@ What stays hand-built and why it does not cap: checkpoint and storage machinery 
 (any share with every arm present reaches everything, it only costs a constant); budgets and horizons (flags).
 
 ## Slice 1 (done, on `review`): accumulation and the objective
-Commits 1c72262 (agent side, Opus), 46071b3 (adapter, Sol, reviewed by Astra), f5339ed, 3fff174, bf0a432. 64 CPU tests.
+Commits 1c72262 (agent side, Opus), 46071b3 (adapter, Sol, reviewed by Astra), f5339ed, 3fff174, bf0a432, then the sensor a41e02a..9ffff38 (Opus, reviewed by Astra). 70 CPU tests.
 - Adapter: each env lives in `run/sims/sim{i}` for both fleets; a/b folders, wipes, timed relaunch, `request()`, the START
   mask are gone; START is the last button; a process start or in-place restart is flagged on its first tick.
   Bug found and gone with it: fleet.py reassigned the shard's `wipe` setting (after one stall restart every env of the shard
@@ -65,26 +70,36 @@ labels and saves (refill 227 ticks/s); a killed game process restarts in place o
 stamps match. Measured on synthetic data: 8.9 updates/s at B = 64 (45k trained ticks/s) against 8.05 at B = 32 (20.6k).
 The saved 110-minute network was migrated by meaning (START rows new, critic heads new, labels kept) and is the start point.
 
-## Slice 2 (specified, attacked by Astra and Sol, not built): the model chooses every tick
-Value V(belief, context, horizon) and a task-reward head on arrival replace Q; the intrinsic rewards are computed in
-imagination from the archive (predicted CLS -> cell), not learned; model unroll with consistency, CLS, reward and value
-losses at depth D = search depth; planner `--plan N,D,J`: actor rollouts plus the shifted incumbent, elites, fresh and
-prefix-continued proposals each round, a joint elite pad executed and its joint probability logged; V-trace with gamma = 1
-along a horizon countdown that reaches 0 (value 0 there by construction); rows with unknown behaviour probability train the
-model only; uniform replay; actor trained only by reanalyse; no continual backprop until a plasticity loss is measured.
-Requirement from today's collapse: with uninformative heads the distillation target equals the prior in expectation.
-Gates, pre-registered: G-MODEL (offline on the collector's ring: true pads against pads shuffled across columns; kill if the
-model ignores actions) and G-SEARCH (oracle bench, one run, groups of envs that differ only in search budget, then the frozen
-checkpoint on new games with a shuffled-model control and contact sheets; kill if no group beats actor-only).
-Slice 3: return-and-explore with its return gate. Slice 4: window memory, pixel path, PCA versioning.
+## Slice 2 (built on a branch, reviewed, model gate failed): the model chooses every tick
+Branch `worktree-agent-a814aa418c6c102fa` (Opus; attacked as a spec and reviewed as code by Astra and Sol). Net deletion in
+learn.py, policy.py and play.py. Value V(belief, arm, horizon) and a task-reward head on arrival replace Q; the novelty reward
+is computed in imagination from the archive (predicted CLS -> cell), not learned; model unroll at depth D = search depth with
+consistency, CLS, reward and value losses; `--plan N,D,J`: actor rollouts plus the shifted incumbent, the top N/8 choose
+prefixes for later rounds, candidates weighted w = softmax(score * sqrt(N)); the executed pad is drawn from w (or an
+independent actor sample with eps) and its exact joint log-probability is stored (`mu`, NaN when unknown); V-trace with
+gamma = 1 along a horizon countdown that reaches 0 (value 0 there by construction); actor trained only by reanalyse with
+- sum (w_i - 1/N) log pi and a trust region to a slow copy of itself (weight 0.03, hand-set on a toy); uniform replay; goal
+stream, Goals and hot sampling deleted; support symexp(linspace(-9, 9, 255)); the whole search captured as a CUDA graph.
+Measured: toy task 0.14 -> 0.97 with the planner (distilled actor 0.64-0.94); with a 1e-3 systematic score error and no trust
+region the actor collapses in 300 updates (Adam follows any consistent gradient at full rate), with it the drift is 0.4%;
+the +-20 support decodes with noise 0.1-0.5, +-9 with 1.6e-4; search 22 ms per tick for 24 envs at 64,16,2 (203 ms before
+the graph), 40 ms with DINOv3; learner 8.2 updates/s with reanalyse 64.
+G-MODEL (pre-registered) on the collector's ring, 30 minutes offline, 4,096 held-out samples: KILL (numbers in item 1).
+M1 (pre-registered, running 2026-10-04 night): 120 minutes offline per arm, gate every 30 minutes; arm A the same objective,
+arm B predicts the CHANGE of the CLS. Adopt an arm if by 120 minutes it is at or above persistence at every k >= 4, its margin
+over shuffled pads at k = 16 is >= 0.02, and both grew. If neither: CLS alone is the wrong target; the next model predicts
+the patch tokens the eye consumes and adds an inverse-dynamics term.
+G-SEARCH (oracle bench, groups of envs that differ only in search budget, frozen checkpoint with a shuffled-model control)
+waits for a model that passes. Slice 3: return-and-explore with its return gate. Slice 4: window memory, pixel path, PCA.
 
 ## Owner: things to know or decide
 - The star reader was calibrated on frames booted from hand-made save files (121 displayed counts, labels by System 2 reading
   whole frames, known counts used only for scoring; those frames never enter a replay). Sol accepted this isolated to the
   sensor; Astra objects on principle (own experience only). Fable took Sol's side. Say if you want it removed.
 - Betas: Astra and Sol asked for (0.99, 0.99) from Dohare's thesis; measured 3x slower on the goal toy; (0.9, 0.99) taken.
-- The 4-hour slice-1 run was cancelled after the smoke test showed the collapse; a 45-minute collector (runs/g0) fills the
-  ring for G-MODEL instead.
+- The 4-hour slice-1 run was cancelled after the smoke test showed the collapse; a 45-minute collector (runs/g0, 24 envs,
+  no pick: 320 ticks/s, 6-9 updates/s, entropy held, castle entered in 23% of life pieces) filled the ring for G-MODEL.
+- No network trained on the game for more than 45 minutes today; the GPUs ran gates and offline model training instead.
 
 ## Kept from before (still true; numbers in git history)
 - System 2's whole-episode review carries progress (sol 0.67 pooled, distilled Phi 0.72 held-out; one frame per call -0.11)
