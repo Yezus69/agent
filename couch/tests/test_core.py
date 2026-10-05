@@ -54,6 +54,20 @@ def test_candidates_mix_actor_and_fixed_prior_and_logp_is_exact():
     assert float((cand[0, :, 0] == 0).float().mean()) > 0.95 and 0.85 < float((cand[1, :, 0] == 1).float().mean()) < 0.97 and 0.15 < float((net.candidates(lg, hd, prev, 2, fresh=True)[1, :, 0] == 1).float().mean()) < 0.28 and "prior" not in dict(net.named_parameters())
 
 
+def test_a_picked_decision_plays_the_actors_own_sample_with_probability_direct_and_otherwise_the_critics_argmax():
+    net = small()
+    for q in net.critics:
+        nn.init.normal_(q[-1].weight)
+    net.pay.fill_(1.0)
+    h, mode, prev = torch.randn(64, 16), torch.full((64,), 2), torch.randint(0, 2, (64, 3))
+    c = net.ctx(torch.zeros(64, 4), mode)
+    with torch.no_grad():
+        cand = net.candidates(*net.policy(h, c), prev, 8, torch.Generator().manual_seed(3), fresh=True)
+        best = cand[net.combine(net.advantage(h, cand, c), mode).argmax(0), torch.arange(64)]
+    one, zero = (net.act(h, c, mode, prev, torch.Generator().manual_seed(3), 8, d) for d in (1.0, 0.0))
+    assert torch.equal(one, cand[0]) and torch.equal(zero, best) and not torch.equal(cand[0], best)
+
+
 def test_support_bound():
     net = small()
     lg, hd = torch.tensor([[50.0, -50, -50, -50, -50, 50, -50, -50, 50]]), torch.tensor([[50.0, 50, 50]])

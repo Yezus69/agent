@@ -64,6 +64,7 @@ def arguments():
     p.add_argument("--shuffle-goals", action="store_true", help="control: the policy is shown another picked cell than the one arrival is measured on")
     p.add_argument("--near", type=int, default=256, help="goal cells are picked among this many nearest cells in the temporal embedding")
     p.add_argument("--pick", type=int, default=0, help="sample this many pads and play the one with the best combined advantage")
+    p.add_argument("--direct", type=float, default=0.5, help="share of picked decisions that play the actor's own sample instead of the critics' pick")
     p.add_argument("--commit", type=int, help="hold each chosen pad for this many ticks; every critic scores pads held this long, bootstrapped with the pick (default 8 with --goals, else 1)")
     p.add_argument("--cap", type=int, default=30000, help="replay ticks per env")
     p.add_argument("--warm", type=int, default=20000, help="env-ticks in the replay before the learner starts")
@@ -164,7 +165,7 @@ if __name__ == "__main__":
 
             relabel = Relabel(S2(log=str(run / "s2.jsonl"), timeout=120.0), game["hud_prompt"], [x.split(":") for x in args.hud_base.split(",")], run / "hud")
         reward = Reward(n, Reader(args.reader), game["counters"], run / "ledger.json", relabel)
-        fly(env, run, args.minutes, net, reward, novelty, learner, replay, review, goals=args.goals, task_envs=args.task_envs, pick=args.pick, commit=args.commit, near=args.near,
+        fly(env, run, args.minutes, net, reward, novelty, learner, replay, review, goals=args.goals, task_envs=args.task_envs, pick=args.pick, direct=args.direct, commit=args.commit, near=args.near,
             shuffle_goals=args.shuffle_goals, min_ratio=0.0 if args.realtime else args.min_ratio, save=args.learn, seed=args.seed, film=args.film, stride=args.stride,
             pipe=not args.no_pipe and not args.realtime, retain=args.retain, disk_min=args.disk_min, watch=watch, spent=ck["clock"]["seconds"] if resume else 0.0, labels=ck.get("labels"))
     finally:
