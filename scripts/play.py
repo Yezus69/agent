@@ -79,6 +79,7 @@ def arguments():
     p.add_argument("--s2", action="store_true", help="System 2 is the sensor of record for the star count: a change the HUD reader claims is paid, at the claim's tick, only when System 2 reads one count on both of two frames of it; its labels of own frames refit the HUD reader during the run")
     p.add_argument("--review", action="store_true", help="System 2 reviews each life in windows of up to 120 s as key frames; its time-to-go labels train the progress network and its advised pads label the key frames' ticks (needs --learn)")
     p.add_argument("--shuffle-review", action="store_true", help="control: time-to-go labels and advised pads permuted together across the key frames of each review")
+    p.add_argument("--advice", type=float, default=1.0, help="weight of -log pi(advised pad) on the explore actor at the advised ticks (0 switches it off)")
     p.add_argument("--hud-base", default="runs/k1/hud/frames_k1.npz:runs/k1/hud/labels_k1.json,runs/k1/hud/frames_flicker.npz:runs/k1/hud/labels_flicker.json")
     return p
 
@@ -150,7 +151,7 @@ if __name__ == "__main__":
             replay = Replay(n, args.cap, factors, grid, net.cfg["k"], net.d, net.cfg["hid"], args.learn_device, run / "frames.npy")
             print(json.dumps({"replay_bytes_per_tick": replay.bytes, "replay_gb": round(replay.bytes * args.cap * n / 2 ** 30, 2), "frames_gb": round(replay.jpg.nbytes / 2 ** 30, 2)}), flush=True)
             learner = Learner(copy.deepcopy(net).to(args.learn_device), replay, act=net, device=args.learn_device, K=args.pick or 16, commit=args.commit, lr=args.lr, warm=args.warm,
-                              ratio=args.ratio, sync=args.sync, seed=args.seed, review=review, goals=args.goals)
+                              ratio=args.ratio, sync=args.sync, seed=args.seed, review=review, goals=args.goals, advice=args.advice)
             if resume:
                 learner.load(ck["learner"])
             if resume and (run / "replay.pt").exists():

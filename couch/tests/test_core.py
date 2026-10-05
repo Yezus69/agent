@@ -16,7 +16,7 @@ import torch.nn.functional as F
 
 from couch.adapter.base import stick_cell
 from couch.agent.hud import Relabel, decode
-from couch.agent.learn import Learner, nstep, ranking, reach, twohot
+from couch.agent.learn import Learner, nstep, ranking, reach, shaped, twohot
 from couch.agent.novelty import Novelty, jpeg
 from couch.agent.play import PIECE, Recorder
 from couch.agent.policy import COUNTERS, Policy, counters
@@ -166,16 +166,16 @@ def test_goal_stream_boot_before_arrival_is_worse_than_any_arrival():
 
     gamma, n = torch.tensor(GAMMA), 10
     step, fail = -0.01, -0.01 / (1 - GAMMA[1])
-    r, stop, v = torch.full((n, 2, 3), step), torch.zeros(n, 2, 3, dtype=torch.bool), torch.zeros(1, 2, 3)
+    r, stop, v = torch.full((n, 2, 4), step), torch.zeros(n, 2, 4, dtype=torch.bool), torch.zeros(1, 2, 4)
     r[0, 0, 1], stop[0, 0, 1], stop[n - 1, 1, 1] = fail, True, True
     out = nstep(r, stop, v, gamma, n)[0, :, 1]
     assert float(out[0]) == pytest.approx(fail) and float(out[0]) < float(out[1]) < 0
 
 
 def test_twohot_round_trips_in_value_space_and_uniform_logits_decode_to_exactly_zero():
-    net, x = small(), torch.tensor([-20.0, -3.5, -0.013, 0.0, 0.004, 1.0, 7.3, 20.0, 500.0, 1e6])
+    net, x = small(), torch.tensor([-20.0, -3.5, -0.013, 0.0, 0.004, 1.0, 7.3, 20.0, 500.0, 8000.0])
     t = twohot(x, net.bins)
-    assert torch.allclose(t.sum(-1), torch.ones(10)) and int((t > 0).sum(-1).max()) <= 2
+    assert torch.allclose(t.sum(-1), torch.ones(10)) and int((t > 0).sum(-1).max()) <= 2 and float(net.bins[-1]) == pytest.approx(math.expm1(9))
     assert torch.allclose(net.value(t.log()), x, rtol=1e-5, atol=1e-4) and float(twohot(torch.tensor([1e10]), net.bins)[0, -1]) == 1.0
     assert float(net.value(torch.zeros(3, len(net.bins))).abs().max()) == 0
 
@@ -367,7 +367,7 @@ def credited(spikes, at, boot=None):
     b["r_task"][at] = torch.tensor(spikes)
     if boot is not None:
         b["first"][boot], b["cuts"] = True, [boot]
-    x = torch.ones(learner.train, 2 * learner.B, requires_grad=True)
+    x, learner.advice = torch.ones(learner.train, 2 * learner.B, requires_grad=True), 0.0
     net.logp = lambda *a: x
     loss, stats = learner.losses(b)
     loss.backward()
@@ -407,7 +407,7 @@ def test_every_stream_scores_a_held_pad_by_its_c_step_return_bootstrapped_with_t
     b["pad"][9:, :2] = torch.tensor([3, 0], dtype=torch.int8)
     b["first"][9, 1], b["cuts"] = True, [9]
     b["r_task"][[6, 8, 10, 12]] = torch.tensor([1.0, -0.5, 2.0, 0.25])[:, None]
-    one = torch.tensor([[0.1, -1.0, 6.0], [0.5, -0.2, 0.1], [0.2, -0.8, 0.2], [0.9, -0.9, 0.3], [1.0, -0.5, 0.4]])
+    one = torch.tensor([[0.1, -1.0, 6.0, 0.6], [0.5, -0.2, 0.1, -0.3], [0.2, -0.8, 0.2, 0.5], [0.9, -0.9, 0.3, -0.1], [1.0, -0.5, 0.4, 0.8]])
     two = one.clone()
     two[:, 0] = torch.tensor([0.2, 0.4, 0.3, 0.7, 0.2])
     learner.target = [lambda x, tab=tab: twohot(tab[x[..., hid:hid + 5].argmax(-1)], net.bins).log().flatten(-2) for tab in (one, two)]
@@ -416,7 +416,7 @@ def test_every_stream_scores_a_held_pad_by_its_c_step_return_bootstrapped_with_t
     goal = torch.arange(2 * B) >= B
     learner.context = lambda b: (torch.zeros(2 * B, net.z), goal.long(), torch.zeros(L, 2 * B, dtype=torch.bool), torch.zeros(B, dtype=torch.long))
     q, leaf, seen = net.q, [], []
-    net.q = lambda h, a, c, critics=None: q(h, a, c, critics) if critics is not None else leaf.append(torch.zeros(*a.shape[:-1], 2, 3, len(net.bins), requires_grad=True)) or leaf[0]
+    net.q = lambda h, a, c, critics=None: q(h, a, c, critics) if critics is not None else leaf.append(torch.zeros(*a.shape[:-1], 2, 4, len(net.bins), requires_grad=True)) or leaf[0]
     monkeypatch.setattr(learn, "twohot", lambda x, bins: seen.append(x) or twohot(x, bins))
     loss, _ = learner.losses(b)
     loss.backward()
@@ -428,10 +428,11 @@ def test_every_stream_scores_a_held_pad_by_its_c_step_return_bootstrapped_with_t
             live = live and not bool(b["first"][bu + 1 + t + j, e % B])
         assert float(G[t, e, 0]) == pytest.approx(acc + live * GAMMA[0] ** C * (0.4 if e >= B else 0.7), abs=1e-4)
         assert float(G[t, e, 2]) == pytest.approx(live * GAMMA[2] ** C * (0.1 if e >= B else 0.3), abs=1e-4)
-    want = torch.ones(tr, 2 * B, 3, dtype=torch.bool)
+        assert float(G[t, e, 3]) == pytest.approx(live * GAMMA[3] ** C * (-0.3 if e >= B else -0.1), abs=1e-4)
+    want = torch.ones(tr, 2 * B, 4, dtype=torch.bool)
     want[2:5, [0, B]] = False
     want[:, :B, 1] = False
-    assert torch.equal(fit, want) and float(net.pay[0]) > 1e-7 and float(net.pay[1]) > 1e-7 and float(net.pay[2]) == 0
+    assert torch.equal(fit, want) and float(net.pay[0]) > 1e-7 and float(net.pay[1]) > 1e-7 and float(net.pay[2]) == float(net.pay[3]) == 0
 
 
 def test_the_task_return_runs_through_a_death_and_stops_at_a_process_start(monkeypatch):
@@ -448,23 +449,81 @@ def test_the_task_return_runs_through_a_death_and_stops_at_a_process_start(monke
         assert bool(died[0]) == (t == 8) and float(r[0]) == (t == 11)
         b["r_task"][t, :2], b["first"][t, :2] = float(r[0]), t == 0
     b["first"][10, 1], b["cuts"] = True, [0, 10]
-    learner.target = [lambda x: x.new_zeros(*x.shape[:-1], 3 * len(net.bins))] * 2
+    learner.target = [lambda x: x.new_zeros(*x.shape[:-1], 4 * len(net.bins))] * 2
     monkeypatch.setattr(learn, "twohot", lambda x, bins: seen.append(x) or twohot(x, bins))
     learner.losses(b)
     t = 8 - learner.burn - 1
     assert float(seen[0][t, 0, 0]) == pytest.approx(GAMMA[0] ** 3, abs=1e-4) and float(seen[0][t, 1, 0]) == 0
 
 
-def test_each_mode_plays_only_its_own_stream_and_an_unpaid_stream_contributes_exactly_zero():
+def test_the_progress_reward_is_the_decrease_of_predicted_time_to_go_and_zero_across_a_process_start_and_at_a_star_tick():
+    p = torch.tensor([[0.9, 0.9], [0.7, 0.8], [0.75, 0.6], [0.4, 0.5], [0.3, 0.45]])
+    first, star = torch.zeros(5, 2, dtype=torch.bool), torch.zeros(5, 2, dtype=torch.bool)
+    first[2, 1], star[3, 0] = True, True
+    assert torch.allclose(shaped(p, first, star), torch.tensor([[0.2, 0.1], [-0.05, 0.0], [0.0, 0.1], [0.1, 0.05]]))
+    assert torch.allclose(shaped(p, first, star, 0.5)[0], torch.tensor([0.55, 0.5]))
+
+
+def spied(learner, b):
+    net, outs = learner.net, []
+
+    def spy(h, c):
+        lg, hd = Policy.policy(net, h, c)
+        if torch.is_grad_enabled():
+            lg, hd = lg.detach().requires_grad_(), hd.detach().requires_grad_()
+            outs.append((lg, hd))
+        return lg, hd
+
+    net.policy = spy
+    stats = learner.losses(b)[1]
+    del net.policy
+    return stats, outs
+
+
+def test_the_advice_loss_is_zero_without_labels_never_reaches_the_exploit_half_and_an_unknown_stick_trains_only_the_buttons():
+    net, rp, learner = toy()
+    star(copy.deepcopy(net), 500, 8, rp)
+    b, B = rp.sample(learner.B, learner.L, learner.ahead, learner.burn, learner.later), learner.B
+    stats, _ = spied(learner, b)
+    assert stats["advice"].item() == 0 and float(stats["advice_share"]) == 0
+    for pad in ([3, 1], [-1, 1]):
+        b["adv"][:] = torch.tensor(pad, dtype=torch.int8)
+        stats, ((lg, hd),) = spied(learner, b)
+        stats["advice"].backward()
+        assert stats["advice"].item() > 0 and float(stats["advice_share"]) == 1 and float(lg.grad[:, :B].abs().max()) == float(hd.grad[:, :B].abs().max()) == 0
+        assert float(lg.grad[:, B:, 5:].abs().min()) > 0 and float(hd.grad[:, B:, 1].abs().min()) > 0
+        assert (float(lg.grad[:, B:, :5].abs().max()) > 0) == (float(hd.grad[:, B:, 0].abs().max()) > 0) == (pad[0] >= 0)
+
+
+def test_two_hundred_updates_on_advised_ticks_raise_the_explore_actors_probability_of_the_advised_pad():
+    probs = []
+    for weight in (1.0, 0.0):
+        net, rp, learner = toy()
+        star(copy.deepcopy(net), 500, 8, rp)
+        learner.advice, rp.adv[:] = weight, torch.tensor([3, 1], dtype=torch.int8)
+        for _ in range(200):
+            learner.update()
+        torch.manual_seed(5)
+        b = rp.sample(learner.B, learner.L, learner.ahead, learner.burn, learner.later)
+        with torch.no_grad():
+            u = learner.unroll(b)
+            lg, hd = net.policy(u[5], net.ctx(torch.zeros(learner.B, net.z), torch.full((learner.B,), 2)))
+            probs.append(float(net.logp(lg, hd, torch.tensor([3, 1]).expand(*lg.shape[:2], 2), u[3][learner.burn:learner.burn + learner.train]).exp().mean()))
+    assert probs[0] > max(0.2, 20 * probs[1])
+
+
+def test_exploit_plays_stars_explore_plays_stars_novelty_and_progress_and_an_unpaid_stream_contributes_exactly_zero():
     net = small()
-    net.pay.copy_(torch.tensor([1e-3, 0.0, 1.0]))
-    net.sigma.copy_(torch.tensor([0.5, 2.0, 0.25]))
+    net.pay.copy_(torch.tensor([1e-3, 0.0, 1.0, 1.0]))
+    net.sigma.copy_(torch.tensor([0.5, 2.0, 0.25, 4.0]))
     g = torch.Generator().manual_seed(0)
-    adv, mode = torch.randn(6, 5, 3, generator=g), torch.tensor([0, 1, 2, 0, 2])
-    out = net.combine(adv, mode)
-    own = adv.gather(-1, mode.expand(6, 5)[..., None]).squeeze(-1) / net.sigma[mode] * torch.tensor([1.0, 0.0, 1.0])[mode]
-    other = adv + 1e4 * torch.randn(6, 5, 3, generator=g) * (torch.arange(3) != mode[:, None])
-    assert torch.allclose(out, own) and bool((out[:, mode == 1] == 0).all()) and torch.equal(net.combine(other, mode), out)
+    adv, mode = torch.randn(6, 5, 4, generator=g), torch.tensor([0, 1, 2, 0, 2])
+    out, z = net.combine(adv, mode), adv / net.sigma
+    want = (z * torch.tensor([[1.0, 0, 0, 0], [0, 0, 0, 0], [1, 0, 0.3, 1], [1, 0, 0, 0], [1, 0, 0.3, 1]])).sum(-1)
+    other = adv + 1e4 * torch.randn(6, 5, 4, generator=g) * torch.tensor([[0.0, 1, 1, 1], [1, 1, 1, 1], [0, 1, 0, 0], [0, 1, 1, 1], [0, 1, 0, 0]])
+    assert torch.allclose(out, want) and torch.allclose(net.combine(other, mode), out)
+    net.pay[3] = 0
+    assert torch.allclose(net.combine(adv, mode)[:, 2], z[:, 2, 0] + 0.3 * z[:, 2, 2])
 
 
 def test_a_resumed_learner_makes_the_same_next_update_as_an_uninterrupted_one():
@@ -798,16 +857,19 @@ def test_ranking_ignores_each_reviews_offset_and_phi_recovers_the_differences_fr
     assert 0.85 < slope < 1.15 and float((p - p.mean() - slope * (z - z.mean())).std()) < 0.1
 
 
-def test_phi_trains_on_review_labels_only_when_a_review_exists():
+def test_phi_trains_on_review_labels_only_when_a_review_exists_and_is_paid_from_a_snapshot_once_the_reviewer_holds_need_labels():
     net, rp, learner = toy()
     star(copy.deepcopy(net), 500, 8, rp)
     phi = copy.deepcopy(net.progress.state_dict())
     learner.update()
     assert float(learner.sums["prog_loss"]) == 0 and all(torch.equal(v, net.progress.state_dict()[k]) for k, v in phi.items())
-    learner.review = Review(None, "", 1, ("A",), d=16)
+    learner.review, learner.need, learner.snap = Review(None, "", 1, ("A",), d=16), 40, 0.0
     learner.review.store(1, 0, range(40), torch.randn(40, 16), list(range(40)), [0] * 40, [[12, 0]] * 40)
     learner.update()
-    assert float(learner.sums["prog_loss"]) > 0 and not torch.equal(phi["1.weight"], net.progress.state_dict()["1.weight"])
+    assert float(learner.sums["prog_loss"]) > 0 and not torch.equal(phi["1.weight"], net.progress.state_dict()["1.weight"]) and float(learner.sums["prog_share"]) == 0
+    assert learner.paid_labels == 40 and all(torch.equal(v, net.progress.state_dict()[k]) for k, v in learner.paid.state_dict().items()) and float(net.pay[3]) == 0
+    learner.update()
+    assert float(learner.sums["prog_share"]) > 0 and float(net.pay[3]) > 0
 
 
 def eyes(f):
