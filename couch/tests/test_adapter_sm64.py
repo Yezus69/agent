@@ -11,7 +11,7 @@ import pytest
 import yaml
 
 from couch.adapter import sm64_process as m
-from couch.adapter.base import STICK, stick_dir
+from couch.adapter.base import STICK, stick_cell, stick_dir
 from couch.adapter.sm64 import BOOT, MASKS, Sm64, frame_ns, stick_xy
 
 HELLO = b'{"type":"hello","protocol":2,"telem":"TELEMv1","telem_bytes":24,"seed_required":true}\n{"type":"ready"}\n'
@@ -133,6 +133,9 @@ def test_stick_cells():
     assert stick_xy(STICK["half_back_right"]) == (28, -28) and stick_xy(STICK["half_forward_left"]) == (-28, 28)
     assert stick_xy(23) == (57, 114) and stick_dir(23)[2] == 2
     assert len(set(STICK.values())) == 17 and all(0 <= c < 25 for c in STICK.values())
+    names = ("none", "up", "up-right", "right", "down-right", "down", "down-left", "left", "up-left")
+    assert [stick_cell(s) for s in names] == [12, 22, 24, 14, 4, 2, 0, 10, 20]
+    assert [stick_xy(stick_cell(s)) for s in names] == [(0, 0), (0, 127), (90, 90), (127, 0), (90, -90), (0, -127), (-90, -90), (-127, 0), (-90, 90)]
 
 
 def test_sharded_fleet_send_recv():
