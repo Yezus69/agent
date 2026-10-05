@@ -72,7 +72,7 @@ class Learner:
         self.updates, self.trained, self.var = 0, 0, torch.zeros(len(GAMMA), device=self.dev)
         self.sums, self.t0, self.u0 = {}, time.time(), 0
         self.review, self.goals, self.kappa, self.snap, self.need, self.advice, self.health = review, goals, kappa, snap, need, advice, {}
-        self.paid, self.paid_at, self.paid_labels = copy.deepcopy(net.progress).requires_grad_(False).eval(), time.time(), 0
+        self.paid, self.paid_at, self.paid_labels = copy.deepcopy(net.progress).requires_grad_(False).eval(), time.time(), review.count() if review is not None else 0
 
     def context(self, b):
         phi, protos, tau = self.bank

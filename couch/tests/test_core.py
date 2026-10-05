@@ -804,13 +804,19 @@ def test_a_long_life_is_reviewed_in_windows_of_span_rows_and_a_window_of_one_key
     assert rv.set["togo"][-2:].tolist() == [0.0, 2.5]
 
 
-def test_games_ending_beyond_four_reviews_in_flight_are_skipped_at_random_across_envs():
-    skipped = set()
+def test_windows_beyond_four_reviews_in_flight_wait_for_a_free_call_and_only_a_window_replaced_by_its_envs_next_one_is_skipped():
+    waiting = set()
     for seed in range(6):
         rv, judge, _, (_, flying, _) = reviewed([(0,)] * 6, seed=seed)
-        assert flying == 4 and (rv.calls, rv.done, rv.skipped) == (4, 4, 2)
-        skipped |= set(range(6)) - {a[2]["key"]["env"] for a in judge.asked}
-    assert len(skipped) >= 4
+        assert flying == 4 and (rv.calls, rv.done, rv.skipped) == (4, 4, 0) and len(rv.ready) == 2
+        waiting |= set(rv.ready)
+    assert len(waiting) >= 4
+    rv, judge, _, _ = reviewed([(0, 0)] * 6, rows=70, span=30)
+    assert (rv.calls, rv.done, rv.skipped, len(rv.ready)) == (4, 4, 8, 6)
+    rv.offer(None, None, None, 1, np.zeros(6, bool))
+    while rv.flying:
+        time.sleep(0.01)
+    assert (rv.calls, rv.done, len(rv.ready)) == (8, 8, 2) and all(a[2]["key"]["ticks"][0] == 600 for a in judge.asked[4:])
 
 
 def ranks(x):

@@ -243,6 +243,8 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
         reward.drain()
         if ready and replay is not None:
             credit(np.zeros(n))
+            for e, t, p in review.take() if review is not None else ():
+                replay.advise(e, t, p)
         for i in range(n):
             rec.close(i, {"ticks": int(etick[i]), "censored": True})
         rec.saver.shutdown()

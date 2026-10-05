@@ -5,7 +5,6 @@ import torch.nn.functional as F
 from couch.agent.replay import Tokens, store
 
 COUNTERS = ("coins", "stars", "lives", "health")
-W = torch.tensor([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.3, 1.0]])
 
 
 def floor(k):
@@ -42,6 +41,7 @@ class Policy(nn.Module):
         self.register_buffer("sigma", torch.ones(4))
         self.register_buffer("pay", torch.zeros(4))
         self.register_buffer("bins", symexp(torch.linspace(-9, 9, bins)), persistent=False)
+        self.register_buffer("W", torch.tensor([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.3, 1.0]]), persistent=False)
         with torch.no_grad():
             for m in (self.actor[-1], *(q[-1] for q in self.critics)):
                 m.weight.zero_()
@@ -93,7 +93,7 @@ class Policy(nn.Module):
         return v - v.mean(0)
 
     def combine(self, adv, mode):
-        return (adv / self.sigma.clamp(min=1e-3) * W.to(adv)[mode.long()] * (self.pay >= 1e-7)).sum(-1)
+        return (adv / self.sigma.clamp(min=1e-3) * self.W[mode.long()] * (self.pay >= 1e-7)).sum(-1)
 
     def candidates(self, lg, hd, prev, k, gen=None, fresh=False):
         E = lambda x, m: x.expand(m, *prev.shape[:-1], x.shape[-1])

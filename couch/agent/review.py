@@ -62,21 +62,21 @@ def sheets(frames, labels):
 class Review:
     def __init__(self, s2, brief, n, buttons, span=120, d=768, shuffle=False, model="gpt-6.1-sol", effort="medium", flight=4, seed=0):
         self.s2, self.brief, self.buttons, self.schema, self.span, self.shuffle, self.model, self.effort, self.flight = s2, brief, list(buttons), schema(buttons), span, shuffle, model, effort, flight
-        self.rng, self.lock, self.rows, self.pool, self.advice = np.random.default_rng(seed), threading.Lock(), [[] for _ in range(n)], ThreadPoolExecutor(flight), []
+        self.rng, self.lock, self.rows, self.ready, self.pool, self.advice = np.random.default_rng(seed), threading.Lock(), [[] for _ in range(n)], {}, ThreadPoolExecutor(flight), []
         self.calls = self.done = self.failed = self.skipped = self.flying = 0
         self.set = {"cls": torch.zeros(0, d, dtype=torch.half), "togo": torch.zeros(0), "stars": torch.zeros(0, dtype=torch.long), "blocks": torch.zeros(0, 3, dtype=torch.long)}
 
     def offer(self, jpgs, cls, stars, tick, new):
-        ends = [i for i, row in enumerate(self.rows) if row and (new[i] or len(row) >= self.span)]
-        if ends:
+        for i, row in enumerate(self.rows):
+            if row and (new[i] or len(row) >= self.span):
+                self.skipped, self.ready[i], self.rows[i] = self.skipped + (i in self.ready), row, []
+        if self.ready:
             with self.lock:
-                go = sorted(self.rng.permutation(ends)[:max(self.flight - self.flying, 0)])
-                self.flying, self.skipped = self.flying + len(go), self.skipped + len(ends) - len(go)
+                go = sorted(self.rng.permutation(list(self.ready))[:max(self.flight - self.flying, 0)].tolist())
+                self.flying += len(go)
             for i in go:
-                self.pool.submit(self.review, self.calls, int(i), self.rows[i])
+                self.pool.submit(self.review, self.calls, i, self.ready.pop(i))
                 self.calls += 1
-        for i in ends:
-            self.rows[i] = []
         if tick % 10 == 0:
             x = cls.detach().half().cpu()
             for i, row in enumerate(self.rows):
@@ -91,7 +91,7 @@ class Review:
             for attempt in range(2):
                 key = {"call": call, "env": env, "attempt": attempt, "ticks": [rows[k][3] for k in keep]}
                 a = self.s2.ask(text, pics, schema=self.schema, effort=self.effort, model=self.model, key=key, scale=1).result()
-                got = {f.get("i"): f for f in (a or {}).get("frames", []) if isinstance(f, dict) and isinstance(f.get("togo"), (int, float)) and f.get("stick") in STICKS and isinstance(f.get("buttons"), list)}
+                got = {f["i"]: f for f in (a or {}).get("frames", [])}
                 if set(got) >= set(range(1, len(keep) + 1)):
                     out, f = "done", [got[j + 1] for j in range(len(keep))]
                     return self.store(call, env, [rows[k][3] for k in keep], torch.stack([rows[k][1] for k in keep]), [x["togo"] for x in f], [rows[k][2] for k in keep],
