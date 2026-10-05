@@ -64,6 +64,7 @@ def arguments():
     p.add_argument("--shuffle-goals", action="store_true", help="control: the policy is shown another picked cell than the one arrival is measured on")
     p.add_argument("--near", type=int, default=256, help="goal cells are picked among this many nearest cells in the temporal embedding")
     p.add_argument("--pick", type=int, default=0, help="sample this many pads and play the one with the best combined advantage")
+    p.add_argument("--direct", type=float, default=0.5, help="share of picked decisions that play the actor's own sample instead of the critics' pick")
     p.add_argument("--commit", type=int, help="hold each chosen pad for this many ticks; every critic scores pads held this long, bootstrapped with the pick (default 8 with --goals, else 1)")
     p.add_argument("--cap", type=int, default=30000, help="replay ticks per env")
     p.add_argument("--warm", type=int, default=20000, help="env-ticks in the replay before the learner starts")
@@ -77,8 +78,9 @@ def arguments():
     p.add_argument("--retain", type=int, default=40)
     p.add_argument("--disk-min", type=float, default=10.0)
     p.add_argument("--s2", action="store_true", help="System 2 is the sensor of record for the star count: a change the HUD reader claims is paid, at the claim's tick, only when System 2 reads one count on both of two frames of it; its labels of own frames refit the HUD reader during the run")
-    p.add_argument("--review", action="store_true", help="System 2 reviews each finished life as key frames; its progress labels train the progress network (needs --learn)")
-    p.add_argument("--shuffle-review", action="store_true", help="control: progress labels permuted across the frames of each review")
+    p.add_argument("--review", action="store_true", help="System 2 reviews each life in windows of up to 120 s as key frames; its time-to-go labels train the progress network and its advised pads label the key frames' ticks (needs --learn)")
+    p.add_argument("--shuffle-review", action="store_true", help="control: time-to-go labels and advised pads permuted together across the key frames of each review")
+    p.add_argument("--advice", type=float, default=1.0, help="weight of -log pi(advised pad) on the explore actor at the advised ticks (0 switches it off)")
     p.add_argument("--hud-base", default="runs/k1/hud/frames_k1.npz:runs/k1/hud/labels_k1.json,runs/k1/hud/frames_flicker.npz:runs/k1/hud/labels_flicker.json")
     return p
 
@@ -136,7 +138,7 @@ if __name__ == "__main__":
             from couch.agent.review import Review
             from couch.agent.s2 import S2
 
-            review = Review(S2(log=str(run / "reviews.jsonl"), workers=4, timeout=300.0), game["brief"], n, shuffle=args.shuffle_review, seed=args.seed)
+            review = Review(S2(log=str(run / "reviews.jsonl"), workers=4, timeout=300.0), game["brief"], n, args.buttons.split(","), shuffle=args.shuffle_review, seed=args.seed)
             if ck.get("labels") is not None:
                 review.load(ck["labels"])
         if args.learn or args.goals or args.novelty:
@@ -150,7 +152,7 @@ if __name__ == "__main__":
             replay = Replay(n, args.cap, factors, grid, net.cfg["k"], net.d, net.cfg["hid"], args.learn_device, run / "frames.npy")
             print(json.dumps({"replay_bytes_per_tick": replay.bytes, "replay_gb": round(replay.bytes * args.cap * n / 2 ** 30, 2), "frames_gb": round(replay.jpg.nbytes / 2 ** 30, 2)}), flush=True)
             learner = Learner(copy.deepcopy(net).to(args.learn_device), replay, act=net, device=args.learn_device, K=args.pick or 16, commit=args.commit, lr=args.lr, warm=args.warm,
-                              ratio=args.ratio, sync=args.sync, seed=args.seed, review=review, goals=args.goals)
+                              ratio=args.ratio, sync=args.sync, seed=args.seed, review=review, goals=args.goals, advice=args.advice)
             if resume:
                 learner.load(ck["learner"])
             if resume and (run / "replay.pt").exists():
@@ -163,7 +165,7 @@ if __name__ == "__main__":
 
             relabel = Relabel(S2(log=str(run / "s2.jsonl"), timeout=120.0), game["hud_prompt"], [x.split(":") for x in args.hud_base.split(",")], run / "hud")
         reward = Reward(n, Reader(args.reader), game["counters"], run / "ledger.json", relabel)
-        fly(env, run, args.minutes, net, reward, novelty, learner, replay, review, goals=args.goals, task_envs=args.task_envs, pick=args.pick, commit=args.commit, near=args.near,
+        fly(env, run, args.minutes, net, reward, novelty, learner, replay, review, goals=args.goals, task_envs=args.task_envs, pick=args.pick, direct=args.direct, commit=args.commit, near=args.near,
             shuffle_goals=args.shuffle_goals, min_ratio=0.0 if args.realtime else args.min_ratio, save=args.learn, seed=args.seed, film=args.film, stride=args.stride,
             pipe=not args.no_pipe and not args.realtime, retain=args.retain, disk_min=args.disk_min, watch=watch, spent=ck["clock"]["seconds"] if resume else 0.0, labels=ck.get("labels"))
     finally:

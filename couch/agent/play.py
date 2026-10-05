@@ -108,7 +108,7 @@ def log(run, row):
         pass
 
 
-def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None, review=None, goals=False, task_envs=None, pick=0, commit=1, near=256, shuffle_goals=False,
+def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None, review=None, goals=False, task_envs=None, pick=0, direct=0.0, commit=1, near=256, shuffle_goals=False,
         min_ratio=0.0, save=None, seed=0, film=4, stride=1, pipe=True, retain=40, disk_min=10.0, watch=None, snap=10.0, spent=0.0, labels=None, device="cuda"):
     run, dev, n = Path(run), torch.device(device), env.n
     pipe = pipe and hasattr(env, "send")
@@ -177,7 +177,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
                 rec.close(i, {"ticks": int(etick[i])})
             etick[piece], lives = 0, lives + int(new.sum())
             if review is not None:
-                review.offer(jp, cls, reward.L, tick, piece)
+                review.offer(jp, cls, reward.L, tick, new)
             fresh = not ready and net.tokens.offer(patches)
             if fresh:
                 ready, h = True, h * 0
@@ -188,7 +188,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
             cnt = counters(counts).to(dev)
             with lock, torch.no_grad():
                 h2 = net.step(net.tokens.decode(tok) if ready else torch.zeros(n, *net.grid, net.cfg["k"], device=dev), prev, cnt, h)
-                act = net.act(h2[0], net.ctx(g, mode), mode, prev, gen, pick)
+                act = net.act(h2[0], net.ctx(g, mode), mode, prev, gen, pick, direct)
                 prog = net.progress(cls.float()).squeeze(-1)
             due = (held <= 0) | d | ~live
             held = np.where(due, commit, held) - 1
@@ -202,6 +202,8 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
             if ready and replay is not None:
                 replay.add(tick, tok, cls, env.executed_actions() if hasattr(env, "executed_actions") else act, cnt, dm | fresh, r, ri, h[0], jp)
                 credit(r)
+                for e, t, p in review.take() if review is not None else ():
+                    replay.advise(e, t, p)
             h, prev = torch.where(lv[None, :, None], h2, h), act
             for i in np.flatnonzero(live):
                 rec.add(i, etick[i], f"c{counts[i, 0]}s{counts[i, 1]}", pad[i], jp[i], prog[i])

@@ -6,22 +6,30 @@ import numpy as np
 import torch
 from PIL import Image, ImageDraw, ImageFont
 
+from couch.adapter.base import stick_cell
+
 BODY = ("You are reviewing a recording of one play session of this game in order to coach the player, who is a beginner. Below are N frames from the session in time order; "
         "the band above each frame gives its index and the time since the session began. Use everything you know about this game. For every frame give: place (where the player "
-        "is, a few words); progress, an integer 0-100: how close the player is at that moment to completing the next objective of the brief, judged as how much of the remaining "
-        "route and work a competent player would still have from exactly there (0 = no better than a fresh start, or worse; 100 = objective completed). Two frames in the same area "
-        "must differ when one is closer to the next step of the route than the other. A player who is off the route, in a dead end, falling, drowning or dying is lower than one at "
-        "the same distance on the route. state: one of ok, danger, dying, stuck. Then events: moments where something was achieved or lost (frame index, what). Then next: what the "
-        "player should do next from the last frame, one sentence.")
+        "is, a few words); togo, an integer: the seconds of play a competent player would still need from exactly that frame to complete the next objective of the brief "
+        "(0 = objective completed). A player who is off the route, held in a menu or a message, in a dead end, falling, drowning or dying needs the extra seconds it takes to get "
+        "back on the route. state: one of ok, danger, dying, stuck. stick and buttons: the controller input a competent player would hold for the next second from "
+        "exactly that frame to get on with the next objective; stick is the direction to push it as the controls of the brief define it (up = forward, away from the camera; "
+        "none = centred; unknown = the frame does not show which way to go), buttons the buttons to press during that second (empty when none). Then events: moments where "
+        "something was achieved or lost (frame index, what). Then next: what the player should do next from the last frame, one sentence.")
+STICKS = ["none", "up", "up-right", "right", "down-right", "down", "down-left", "left", "up-left", "unknown"]
 STATE = {"type": "string", "enum": ["ok", "danger", "dying", "stuck"]}
-FRAME = {"type": "object", "properties": {"i": {"type": "integer"}, "place": {"type": "string"}, "progress": {"type": "integer"}, "state": STATE}, "required": ["i", "place", "progress", "state"], "additionalProperties": False}
 EVENT = {"type": "object", "properties": {"i": {"type": "integer"}, "what": {"type": "string"}}, "required": ["i", "what"], "additionalProperties": False}
-SCHEMA = {"type": "object", "properties": {"frames": {"type": "array", "items": FRAME}, "events": {"type": "array", "items": EVENT}, "next": {"type": "string"}}, "required": ["frames", "events", "next"], "additionalProperties": False}
 BAND = 44
 try:
     FONT = ImageFont.truetype("arial.ttf", 30)
 except OSError:
     FONT = ImageFont.load_default(30)
+
+
+def schema(buttons):
+    frame = {"type": "object", "properties": {"i": {"type": "integer"}, "place": {"type": "string"}, "togo": {"type": "integer"}, "state": STATE, "stick": {"type": "string", "enum": STICKS},
+                                              "buttons": {"type": "array", "items": {"type": "string", "enum": list(buttons)}}}, "required": ["i", "place", "togo", "state", "stick", "buttons"], "additionalProperties": False}
+    return {"type": "object", "properties": {"frames": {"type": "array", "items": frame}, "events": {"type": "array", "items": EVENT}, "next": {"type": "string"}}, "required": ["frames", "events", "next"], "additionalProperties": False}
 
 
 def keyed(c, lo=40, hi=48):
@@ -52,14 +60,14 @@ def sheets(frames, labels):
 
 
 class Review:
-    def __init__(self, s2, brief, n, d=768, shuffle=False, model="gpt-6.1-sol", effort="medium", flight=4, seed=0):
-        self.s2, self.brief, self.shuffle, self.model, self.effort, self.flight, self.rng, self.lock = s2, brief, shuffle, model, effort, flight, np.random.default_rng(seed), threading.Lock()
-        self.rows, self.pool = [[] for _ in range(n)], ThreadPoolExecutor(flight)
+    def __init__(self, s2, brief, n, buttons, span=120, d=768, shuffle=False, model="gpt-6.1-sol", effort="medium", flight=4, seed=0):
+        self.s2, self.brief, self.buttons, self.schema, self.span, self.shuffle, self.model, self.effort, self.flight = s2, brief, list(buttons), schema(buttons), span, shuffle, model, effort, flight
+        self.rng, self.lock, self.rows, self.pool, self.advice = np.random.default_rng(seed), threading.Lock(), [[] for _ in range(n)], ThreadPoolExecutor(flight), []
         self.calls = self.done = self.failed = self.skipped = self.flying = 0
-        self.set = {"cls": torch.zeros(0, d, dtype=torch.half), "y": torch.zeros(0), "stars": torch.zeros(0, dtype=torch.long), "blocks": torch.zeros(0, 3, dtype=torch.long)}
+        self.set = {"cls": torch.zeros(0, d, dtype=torch.half), "togo": torch.zeros(0), "stars": torch.zeros(0, dtype=torch.long), "blocks": torch.zeros(0, 3, dtype=torch.long)}
 
     def offer(self, jpgs, cls, stars, tick, new):
-        ends = [i for i in np.flatnonzero(new) if self.rows[i]]
+        ends = [i for i, row in enumerate(self.rows) if row and (new[i] or len(row) >= self.span)]
         if ends:
             with self.lock:
                 go = sorted(self.rng.permutation(ends)[:max(self.flight - self.flying, 0)])
@@ -67,7 +75,7 @@ class Review:
             for i in go:
                 self.pool.submit(self.review, self.calls, int(i), self.rows[i])
                 self.calls += 1
-        for i in np.flatnonzero(new):
+        for i in ends:
             self.rows[i] = []
         if tick % 10 == 0:
             x = cls.detach().half().cpu()
@@ -78,30 +86,35 @@ class Review:
         out = "failed"
         try:
             keep = keyed(torch.stack([r[1] for r in rows]).float().numpy())
-            if len(keep) < 12:
-                out = "skipped"
-                return
             frames = [cv2.imdecode(np.frombuffer(rows[k][0], np.uint8), cv2.IMREAD_COLOR)[..., ::-1] for k in keep]
             pics, text = sheets(frames, [f"#{j + 1}  {k // 60:02d}:{k % 60:02d}" for j, k in enumerate(keep)]), self.brief + "\n" + BODY.replace("N frames", f"{len(keep)} frames")
             for attempt in range(2):
                 key = {"call": call, "env": env, "attempt": attempt, "ticks": [rows[k][3] for k in keep]}
-                a = self.s2.ask(text, pics, schema=SCHEMA, effort=self.effort, model=self.model, key=key, scale=1).result()
-                got = {f.get("i"): f.get("progress") for f in (a or {}).get("frames", []) if isinstance(f, dict) and isinstance(f.get("progress"), (int, float))}
+                a = self.s2.ask(text, pics, schema=self.schema, effort=self.effort, model=self.model, key=key, scale=1).result()
+                got = {f.get("i"): f for f in (a or {}).get("frames", []) if isinstance(f, dict) and isinstance(f.get("togo"), (int, float)) and f.get("stick") in STICKS and isinstance(f.get("buttons"), list)}
                 if set(got) >= set(range(1, len(keep) + 1)):
-                    out = "done"
-                    return self.store(call, torch.stack([rows[k][1] for k in keep]), [got[j + 1] for j in range(len(keep))], [rows[k][2] for k in keep])
+                    out, f = "done", [got[j + 1] for j in range(len(keep))]
+                    return self.store(call, env, [rows[k][3] for k in keep], torch.stack([rows[k][1] for k in keep]), [x["togo"] for x in f], [rows[k][2] for k in keep],
+                                      [[-1 if x["stick"] == "unknown" else stick_cell(x["stick"])] + [int(b in x["buttons"]) for b in self.buttons] for x in f])
         finally:
             with self.lock:
                 setattr(self, out, getattr(self, out) + 1)
                 self.flying -= 1
             self.s2.meter()
 
-    def store(self, call, cls, y, stars):
-        y = torch.tensor(y, dtype=torch.float32).clamp(0, 100) / 100
+    def store(self, call, env, ticks, cls, togo, stars, pads):
+        y, pads = torch.tensor(togo, dtype=torch.float32).clamp(min=0) / 100, torch.tensor(pads, dtype=torch.int8)
         with self.lock:
-            y, s = y[torch.from_numpy(self.rng.permutation(len(y)))] if self.shuffle else y, self.set
-            self.set = {"cls": torch.cat([s["cls"], cls.half()]), "y": torch.cat([s["y"], y]), "stars": torch.cat([s["stars"], torch.tensor(stars, dtype=torch.long)]),
-                        "blocks": torch.cat([s["blocks"], torch.tensor([[call, len(s["y"]), len(y)]])])}
+            p = torch.from_numpy(self.rng.permutation(len(y))) if self.shuffle else torch.arange(len(y))
+            y, pads, s = y[p], pads[p], self.set
+            self.set = {"cls": torch.cat([s["cls"], cls.half()]), "togo": torch.cat([s["togo"], y]), "stars": torch.cat([s["stars"], torch.tensor(stars, dtype=torch.long)]),
+                        "blocks": torch.cat([s["blocks"], torch.tensor([[call, len(s["togo"]), len(y)]])])}
+            self.advice += [(env, t, a) for t, a in zip(ticks, pads)]
+
+    def take(self):
+        with self.lock:
+            out, self.advice = self.advice, []
+        return out
 
     def blocks(self, s, held=False):
         return s["blocks"][(s["blocks"][:, 0] % 10 == 0) == held]
@@ -115,13 +128,13 @@ class Review:
             return None
         b = b[torch.randint(len(b), (k,))]
         i, j = (b[:, 1] + (torch.rand(k) * b[:, 2]).long() for _ in range(2))
-        return s["cls"][torch.cat([i, j])], s["y"][torch.cat([i, j])], (s["stars"][i] == s["stars"][j]) & (s["y"][i] != s["y"][j])
+        return s["cls"][torch.cat([i, j])], s["togo"][torch.cat([i, j])], s["stars"][i] == s["stars"][j]
 
     @torch.no_grad()
     def accuracy(self, phi):
         s, dev, hit, total = self.set, next(phi.parameters()).device, 0, 0
         for _, a, m in self.blocks(s, True).tolist():
-            p, y, st = phi(s["cls"][a:a + m].to(dev).float()).squeeze(-1).cpu(), s["y"][a:a + m], s["stars"][a:a + m]
+            p, y, st = phi(s["cls"][a:a + m].to(dev).float()).squeeze(-1).cpu(), s["togo"][a:a + m], s["stars"][a:a + m]
             ok = (st[:, None] == st) & (y[:, None] > y)
             hit, total = hit + int((ok & (p[:, None] > p)).sum()), total + int(ok.sum())
         return round(hit / total, 3) if total else None

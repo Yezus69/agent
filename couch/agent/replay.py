@@ -11,7 +11,7 @@ import torch
 import torch.nn as nn
 
 SLOT = 24576
-HOST = ("pad", "counts", "first", "r_task", "r_nov", "size")
+HOST = ("pad", "counts", "first", "r_task", "r_nov", "size", "adv")
 LIFE = ("size", "pad", "counts", "r_task", "first")
 
 
@@ -63,8 +63,9 @@ class Replay:
         z = lambda dt, *s, dev="cpu": torch.zeros(cap, n, *s, dtype=dt, device=dev)
         self.tok, self.cls, self.h = z(torch.int8, *grid, k, dev=self.dev), z(torch.half, d, dev=self.dev), z(torch.half, hid, dev=self.dev)
         self.pad, self.counts, self.first, self.r_task, self.r_nov, self.size = z(torch.int8, len(factors)), z(torch.half, 8), z(torch.bool), z(torch.float32), z(torch.float32), z(torch.int32)
+        self.adv = z(torch.int8, len(factors)).fill_(-1)
         self.fields = ("tok", "cls", "pad", "counts", "first", "r_task", "r_nov", "h")
-        self.bytes = sum(getattr(self, f)[0, 0].numel() * getattr(self, f).element_size() for f in self.fields + ("size",))
+        self.bytes = sum(getattr(self, f)[0, 0].numel() * getattr(self, f).element_size() for f in self.fields + ("size", "adv"))
         ring = lambda f, dt, *s: np.lib.format.open_memmap(f, "r+" if Path(f).exists() else "w+", dt, (cap, *s))
         self.jpg, self.stamp = (None, None) if frames is None else (ring(frames, np.uint8, n, slot), ring(Path(frames).with_suffix(".tick.npy"), np.int64))
         self.n, self.cap, self.slot, self.lo, self.head, self.lock = n, cap, slot, 0, 0, threading.Lock()
@@ -85,6 +86,7 @@ class Replay:
             assert tick == self.head, (tick, self.head)
             for f, v in values.items():
                 getattr(self, f)[tick % self.cap].copy_(v)
+            self.adv[tick % self.cap] = -1
             if self.jpg is not None:
                 self.stamp[tick % self.cap] = -1
                 for e, b in enumerate(jpgs):
@@ -99,6 +101,11 @@ class Replay:
             t = t if max(self.lo, self.head - self.cap) <= t < self.head else self.head - 1
             self.r_task[t % self.cap, e] += float(v)
         return t
+
+    def advise(self, e, t, pad):
+        with self.lock:
+            if max(self.lo, self.head - self.cap) <= t < self.head:
+                self.adv[t % self.cap, e] = torch.as_tensor(pad)
 
     def frame(self, t, e):
         return cv2.imdecode(self.jpg[t % self.cap, e, :int(self.size[t % self.cap, e])], cv2.IMREAD_COLOR)[..., ::-1]
@@ -169,7 +176,7 @@ class Replay:
         stop = row("first", (tt % cap) * n + e[:, None]) | (tt >= head)
         kmax = torch.where(stop.any(1), stop.int().argmax(1), later[1])
         k = torch.minimum((later[0] * (later[1] / later[0]) ** torch.rand(B)).long(), kmax)
-        out = {f: row(f, idx) for f in ("pad", "first")} | {f: row(f, idx[:L]) for f in ("counts", "r_task", "r_nov")}
+        out = {f: row(f, idx) for f in ("pad", "first")} | {f: row(f, idx[:L]) for f in ("counts", "r_task", "r_nov", "adv")}
         out |= {"ok": t < head, "pad0": row("pad", ((s - 1) % cap) * n + e), "hind": kmax > 0}
         cuts = out["first"].any(-1).nonzero().flatten().tolist()
         i, w, g = move(torch.cat([idx.flatten(), (s % cap) * n + e, ((t0 + k) % cap) * n + e]), self.dev).split([idx.numel(), B, B])

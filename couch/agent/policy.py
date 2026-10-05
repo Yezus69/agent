@@ -5,6 +5,7 @@ import torch.nn.functional as F
 from couch.agent.replay import Tokens, store
 
 COUNTERS = ("coins", "stars", "lives", "health")
+W = torch.tensor([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.3, 1.0]])
 
 
 def floor(k):
@@ -35,12 +36,12 @@ class Policy(nn.Module):
         self.pad_in, self.count_in = nn.Linear(A, 128), nn.Linear(2 * len(COUNTERS), 32)
         self.gru = nn.GRU(emb + 160, hid)
         self.actor = mlp(hid + c, width, A + len(factors))
-        self.critics = nn.ModuleList(mlp(hid + A + c, width, 3 * bins) for _ in range(2))
+        self.critics = nn.ModuleList(mlp(hid + A + c, width, 4 * bins) for _ in range(2))
         self.wm_in, self.wm, self.wm_out = nn.Linear(A, 128), nn.GRU(128, hid), nn.Linear(hid, d)
-        self.progress = nn.Sequential(nn.Dropout(0.1), nn.Linear(d, 256), nn.GELU(), nn.Dropout(0.2), nn.Linear(256, 1), nn.Sigmoid())
-        self.register_buffer("sigma", torch.ones(3))
-        self.register_buffer("pay", torch.zeros(3))
-        self.register_buffer("bins", symexp(torch.linspace(-20, 20, bins)), persistent=False)
+        self.progress = nn.Sequential(nn.Dropout(0.1), nn.Linear(d, 256), nn.GELU(), nn.Dropout(0.2), nn.Linear(256, 1))
+        self.register_buffer("sigma", torch.ones(4))
+        self.register_buffer("pay", torch.zeros(4))
+        self.register_buffer("bins", symexp(torch.linspace(-9, 9, bins)), persistent=False)
         with torch.no_grad():
             for m in (self.actor[-1], *(q[-1] for q in self.critics)):
                 m.weight.zero_()
@@ -81,7 +82,7 @@ class Policy(nn.Module):
 
     def q(self, h, a, c, critics=None):
         x = torch.cat([h.expand(*a.shape[:-1], -1), self.onehot(a), c.expand(*a.shape[:-1], -1)], -1)
-        return torch.stack([m(x).unflatten(-1, (3, -1)) for m in critics or self.critics], -3)
+        return torch.stack([m(x).unflatten(-1, (4, -1)) for m in critics or self.critics], -3)
 
     def value(self, logits):
         x, m = F.softmax(logits.float(), -1) * self.bins, len(self.bins) // 2
@@ -92,7 +93,7 @@ class Policy(nn.Module):
         return v - v.mean(0)
 
     def combine(self, adv, mode):
-        return (adv / self.sigma.clamp(min=1e-3) * F.one_hot(mode.long(), 3) * (self.pay >= 1e-7)).sum(-1)
+        return (adv / self.sigma.clamp(min=1e-3) * W.to(adv)[mode.long()] * (self.pay >= 1e-7)).sum(-1)
 
     def candidates(self, lg, hd, prev, k, gen=None, fresh=False):
         E = lambda x, m: x.expand(m, *prev.shape[:-1], x.shape[-1])
@@ -101,25 +102,24 @@ class Policy(nn.Module):
         return torch.cat([self.sample(E(lg, k - k // 2), E(hd, k - k // 2), E(prev, k - k // 2), gen), self.sample(E(self.prior[:-F_], k // 2), hold, E(prev, k // 2), gen)])
 
     @torch.no_grad()
-    def act(self, h, c, mode, prev, gen=None, pick=0):
+    def act(self, h, c, mode, prev, gen=None, pick=0, direct=0.0):
         lg, hd = self.policy(h, c)
         if not pick:
             return self.sample(lg, hd, prev, gen)
         cand = self.candidates(lg, hd, prev, pick, gen, fresh=True)
-        a = self.combine(self.advantage(h, cand, c), mode)
-        k = a.argmax(0)
+        k = torch.where(torch.rand(len(prev), device=prev.device, generator=gen) < direct, 0, self.combine(self.advantage(h, cand, c), mode).argmax(0))
         return cand[k, torch.arange(len(k), device=k.device)]
 
     def dist(self, logits, hold):
         qs = [(1 - floor(k)) * F.softmax(x.float(), -1) + floor(k) / k for k, x in zip(self.factors, logits.split(self.factors, -1))]
         return qs, 0.02 + 0.96 * torch.sigmoid(hold.float())
 
-    def logp(self, logits, hold, act, prev):
+    def logp(self, logits, hold, act, prev, mask=None):
         qs, keep = self.dist(logits, hold)
         out = 0.0
         for j, q in enumerate(qs):
             same = (act[..., j] == prev[..., j]).float()
-            out = out + torch.log(keep[..., j] * same + (1 - keep[..., j]) * q.gather(-1, act[..., j:j + 1].long()).squeeze(-1))
+            out = out + (1.0 if mask is None else mask[..., j]) * torch.log(keep[..., j] * same + (1 - keep[..., j]) * q.gather(-1, act[..., j:j + 1].long()).squeeze(-1))
         return out
 
     def entropy(self, logits, hold):
