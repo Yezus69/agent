@@ -1,3 +1,4 @@
+import collections
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -17,6 +18,14 @@ BODY = ("You are reviewing a recording of one play session of this game in order
         "none = centred; unknown = the frame does not show which way to go) and tilt how far: full, or half for slow, precise movement; buttons the buttons to press during that "
         "second (empty when none). Then events: moments where "
         "something was achieved or lost (frame index, what). Then next: what the player should do next from the last frame, one sentence.")
+HEAD = "COACH'S NOTE (your own, from earlier recordings of this player; follow its objective): "
+ASK = ("You are the coach of this player. Each recording you review is at most two minutes long and you never see more than one, so this digest of your own earlier reviews is your only "
+       "memory. Write the coach's note that will be shown to you at the top of every future review: what the player can already do reliably, where exactly they are stuck and for how "
+       "long, which objective they should pursue next and why (stay with the current one or switch to another that suits what this player can and cannot do), and the two or three most "
+       "important tactical instructions for it. At most 130 words, plain sentences. Change the objective only when the evidence (since the previous note, if there is one) shows that the "
+       "current one is not working for this player, or it was completed. objective: its name in a few words. switch: true only when this objective differs from the one of the previous "
+       "note or, when there is none, from the one your reviews have been steering to.")
+NOTE = {"type": "object", "properties": {"note": {"type": "string"}, "objective": {"type": "string"}, "switch": {"type": "boolean"}}, "required": ["note", "objective", "switch"], "additionalProperties": False}
 STICKS = ["none", "up", "up-right", "right", "down-right", "down", "down-left", "left", "up-left", "unknown"]
 STATE = {"type": "string", "enum": ["ok", "danger", "dying", "stuck"]}
 EVENT = {"type": "object", "properties": {"i": {"type": "integer"}, "what": {"type": "string"}}, "required": ["i", "what"], "additionalProperties": False}
@@ -61,14 +70,15 @@ def sheets(frames, labels):
 
 
 class Review:
-    def __init__(self, s2, brief, n, buttons, span=120, d=768, shuffle=False, model="gpt-6.1-sol", effort="medium", flight=4, seed=0, ring=None):
+    def __init__(self, s2, brief, n, buttons, span=120, d=768, shuffle=False, model="gpt-6.1-sol", effort="medium", flight=4, seed=0, ring=None, every=3600.0):
         self.s2, self.brief, self.buttons, self.schema, self.span, self.shuffle, self.model, self.effort, self.flight = s2, brief, list(buttons), schema(buttons), span, shuffle, model, effort, flight
         self.rng, self.lock, self.rows, self.ready, self.pool = np.random.default_rng(seed), threading.Lock(), [[] for _ in range(n)], {}, ThreadPoolExecutor(flight)
-        self.ring, self.near, self.closer = ring, [], 0
+        self.ring, self.near, self.closer, self.every, self.memo, self.coaching = ring, [], 0, every, [], False
+        self.since, self.note, self.objective, self.noted, self.at = 0, "", "", 0.0, 0
         self.calls = self.done = self.failed = self.skipped = self.flying = 0
         self.set = {"cls": torch.zeros(0, d, dtype=torch.half), "togo": torch.zeros(0), "stars": torch.zeros(0, dtype=torch.long), "pad": torch.zeros(0, 1 + len(buttons), dtype=torch.int8), "blocks": torch.zeros(0, 3, dtype=torch.long)}
 
-    def offer(self, jpgs, cls, stars, tick, new):
+    def offer(self, jpgs, cls, stars, tick, new, seconds):
         for i, row in enumerate(self.rows):
             if row and (new[i] or len(row) >= self.span):
                 self.skipped, self.ready[i], self.rows[i] = self.skipped + (i in self.ready), row, []
@@ -79,14 +89,46 @@ class Review:
                 go = sorted(self.rng.permutation(list(self.ready))[:free - len(near)].tolist())
                 self.flying, self.closer = self.flying + len(go) + len(near), self.closer + len(near)
             for i, rows, at in [(i, self.ready.pop(i), None) for i in go] + near:
-                self.pool.submit(self.review, self.calls, i, rows, at)
+                self.pool.submit(self.review, self.calls, i, rows, at, seconds)
                 self.calls += 1
         if tick % 10 == 0:
             x = cls.detach().half().cpu()
             for i, row in enumerate(self.rows):
                 row.append((jpgs[i], x[i], int(stars[i]), int(tick)))
 
-    def review(self, call, env, rows, at=None):
+    def coach(self, seconds, stars):
+        with self.lock:
+            m = self.memo = [r for r in self.memo if r[0] > seconds - 10800]
+            if self.coaching or len(m) < 20 or self.note and seconds - self.noted < self.every and stars == self.at:
+                return
+            places, events, nexts = collections.defaultdict(list), [e for r in m for e in r[3]], [r[4] for r in m]
+            for r in m:
+                for p, t in zip(r[1], r[2]):
+                    places[p].append(t)
+            text = "\n".join([self.brief, f"The player has now played {seconds / 3600:.1f} hours ({len(m)} reviewed recordings in the last 3 hours across {len(self.rows)} parallel sessions of the "
+                              f"same player). Objectives completed so far (the brief's counter, summed over the sessions): {stars}.",
+                              f"Your previous coach's note, written {round((seconds - self.noted) / 60)} minutes ago, named the objective \"{self.objective}\": {self.note}" if self.note else "There is no previous coach's note.",
+                              "Your own estimates of the seconds a competent player would still need, over all reviewed frames, hour by hour:"]
+                             + [f"hours {(seconds - 3600 * (k + 1)) / 3600:.1f} to {(seconds - 3600 * k) / 3600:.1f}: median {int(np.median(t))} s, lowest tenth {int(np.percentile(t, 10))} s, lowest {min(t)} s"
+                                for k in (2, 1, 0) if (t := [x for r in m if seconds - 3600 * (k + 1) < r[0] <= seconds - 3600 * k for x in r[2]])]
+                             + ["Where the player was in the last 3 hours (your place labels, number of frames, median seconds still needed):"]
+                             + [f"- {p}: {len(t)} frames, {int(np.median(t))} s" for p, t in sorted(places.items(), key=lambda kv: -len(kv[1]))[:30]]
+                             + ["Most frequent kinds of events you reported in the last 3 hours:"] + [f"- {k} ...: {c}" for k, c in collections.Counter(" ".join(e.lower().split()[:4]) for e in events).most_common(14)]
+                             + ["A random sample of the events you reported in the last 3 hours:"] + ["- " + events[i] for i in self.rng.permutation(len(events))[:40]]
+                             + ["Your advice at the end of five recent recordings:"] + ["- " + nexts[i] for i in self.rng.permutation(len(nexts))[:5]] + [ASK])
+            self.coaching = True
+            self.pool.submit(self.advise, text, seconds, stars)
+
+    def advise(self, text, seconds, stars):
+        try:
+            a = self.s2.ask(text, [], schema=NOTE, effort="high", model=self.model, key={"coach": round(seconds), "stars": stars}).result()
+            with self.lock:
+                if a:
+                    self.note, self.objective, self.noted, self.at, self.since = a["note"], a["objective"], seconds, stars, len(self.set["togo"]) if a["switch"] or stars != self.at else self.since
+        finally:
+            self.coaching = False
+
+    def review(self, call, env, rows, at, seconds):
         out = "failed"
         try:
             if at is None:
@@ -97,15 +139,16 @@ class Review:
                 ticks, frames, cls = self.ring.span(env, at - 60, at + 60, 3)
                 stars = [rows] * len(ticks)
             pics = sheets(frames, [f"#{j + 1}  {(t - ticks[0]) // 600:02d}:{(t - ticks[0]) % 600 / 10:04.1f}" for j, t in enumerate(ticks)])
-            text = self.brief + "\n" + BODY.replace("N frames", f"{len(ticks)} frames")
+            text = self.brief + "\n" + (HEAD + self.note + "\n" if self.note else "") + BODY.replace("N frames", f"{len(ticks)} frames")
             for attempt in range(2):
                 a = self.s2.ask(text, pics, schema=self.schema, effort=self.effort, model=self.model, key={"call": call, "env": env, "attempt": attempt, "ticks": ticks}, scale=1).result()
                 got = {f["i"]: f for f in (a or {}).get("frames", [])}
                 if ticks and set(got) >= set(range(1, len(ticks) + 1)):
                     out, f = "done", [got[j + 1] for j in range(len(ticks))]
                     togo = [x["togo"] for x in f]
-                    if at is None and self.ring is not None and len(self.set["togo"]) and min(togo) / 100 <= float(torch.quantile(self.set["togo"][-20000:], 0.1)):
-                        with self.lock:
+                    with self.lock:
+                        self.memo.append((seconds, [x["place"] for x in f], togo, [e["what"] for e in a["events"]], a["next"]))
+                        if at is None and self.ring is not None and len(t := self.set["togo"][max(self.since, len(self.set["togo"]) - 20000):]) and min(togo) / 100 <= float(torch.quantile(t, 0.1)):
                             self.near = (self.near + [(env, stars[int(np.argmin(togo))], ticks[int(np.argmin(togo))])])[-8:]
                     return self.store(call, cls, togo, stars,
                                       [[-1 if x["stick"] == "unknown" else stick_cell(x["stick"], x["tilt"] == "half")] + [int(b in x["buttons"]) for b in self.buttons] for x in f])
@@ -124,7 +167,7 @@ class Review:
                         "pad": torch.cat([s["pad"], pads]), "blocks": torch.cat([s["blocks"], torch.tensor([[call, len(s["togo"]), len(y)]])])}
 
     def blocks(self, s, held=False):
-        return s["blocks"][(s["blocks"][:, 0] % 10 == 0) == held]
+        return s["blocks"][((s["blocks"][:, 0] % 10 == 0) == held) & (s["blocks"][:, 1] >= self.since)]
 
     def count(self, held=False):
         return int(self.blocks(self.set, held)[:, 2].sum())
@@ -155,14 +198,16 @@ class Review:
         return round(hit / total, 3) if total else None
 
     def stats(self, phi=None):
-        return {"review_calls": self.calls, "review_done": self.done, "review_failed": self.failed, "review_skipped": self.skipped, "review_flying": self.flying, "review_closer": self.closer, "labels": self.count(),
-                "val_labels": self.count(True), "val_pair_acc": self.accuracy(phi) if phi is not None else None, "s2_weekly": self.s2.weekly}
+        return {"review_calls": self.calls, "review_done": self.done, "review_failed": self.failed, "review_skipped": self.skipped, "review_flying": self.flying, "review_closer": self.closer,
+                "labels": len(self.set["togo"]), "epoch_labels": self.count(), "val_labels": self.count(True), "val_pair_acc": self.accuracy(phi) if phi is not None else None, "objective": self.objective,
+                "s2_weekly": self.s2.weekly}
 
     def state(self):
-        return dict(self.set) | {"calls": self.calls}
+        return dict(self.set) | {"calls": self.calls, "since": self.since, "note": self.note, "objective": self.objective, "noted": self.noted, "at": self.at, "memo": self.memo}
 
     def load(self, s):
         self.calls, self.set = int(s["calls"]), {k: s[k] for k in self.set}
+        self.since, self.note, self.objective, self.noted, self.at, self.memo = s.get("since", 0), s.get("note", ""), s.get("objective", ""), s.get("noted", 0.0), s.get("at", 0), s.get("memo", [])
 
     def close(self):
         self.pool.shutdown(wait=False, cancel_futures=True)

@@ -21,7 +21,7 @@ from couch.agent.novelty import Novelty, jpeg
 from couch.agent.play import PIECE, Recorder
 from couch.agent.policy import COUNTERS, Policy, counters
 from couch.agent.replay import HOST, Replay, Tokens
-from couch.agent.review import BODY, STICKS, Review, keyed, schema
+from couch.agent.review import ASK, BODY, HEAD, NOTE, STICKS, Review, keyed, schema
 from couch.agent.reward import Reward
 
 
@@ -726,13 +726,14 @@ def test_key_frames_hold_40_to_48_at_least_two_seconds_apart():
 
 
 class Judge:
-    def __init__(self, plan, gate):
-        self.plan, self.gate, self.asked, self.weekly = plan, gate, [], 7
+    def __init__(self, plan, gate, add=0):
+        self.plan, self.gate, self.asked, self.weekly, self.add = plan, gate, [], 7, add
 
     def ask(self, text, frames, **kw):
         self.asked.append((text, frames, kw))
         f, m, short = Future(), len(kw["key"]["ticks"]), self.plan[kw["key"]["env"]].pop(0)
-        answer = {"frames": [{"i": i + 1, "place": "", "togo": 2 * i, "state": "ok", "stick": STICKS[i % 10], "tilt": ("full", "half")[i % 20 >= 10], "buttons": [["A"], ["B"], [], ["B", "A"]][i % 4]} for i in range(m - short)], "events": [], "next": ""}
+        answer = {"frames": [{"i": i + 1, "place": f"place {i % 3}", "togo": 2 * i + self.add, "state": "ok", "stick": STICKS[i % 10], "tilt": ("full", "half")[i % 20 >= 10], "buttons": [["A"], ["B"], [], ["B", "A"]][i % 4]}
+                             for i in range(m - short)], "events": [{"i": 1, "what": "took a coin"}], "next": "go on"}
         threading.Thread(target=lambda: (self.gate.wait(), f.set_result(answer)), daemon=True).start()
         return f
 
@@ -751,7 +752,7 @@ def reviewed(plan, shuffle=False, rows=120, seed=0, span=120):
     walk = torch.tensor(np.cumsum(np.random.default_rng(1).normal(size=(rows, n, 16)), 0) + 20, dtype=torch.float32)
     jp, t0 = [jpeg(f) for f in np.random.default_rng(2).integers(0, 255, (n, 24, 32, 3), dtype=np.uint8)], time.time()
     for t in range(10 * rows + 1):
-        rv.offer(jp, walk[min(t // 10, rows - 1)], np.full(n, int(t >= 5 * rows)), t, np.full(n, t == 10 * rows))
+        rv.offer(jp, walk[min(t // 10, rows - 1)], np.full(n, int(t >= 5 * rows)), t, np.full(n, t == 10 * rows), t / 10)
     took, flying, before = time.time() - t0, rv.flying, len(rv.set["togo"])
     gate.set()
     while rv.flying:
@@ -824,7 +825,7 @@ def test_a_review_that_reaches_the_lowest_tenth_of_time_to_go_is_followed_by_a_c
     walk = torch.tensor(np.cumsum(np.random.default_rng(1).normal(size=(70, 1, 16)), 0) + 20, dtype=torch.float32)
     jp = [jpeg(np.zeros((24, 32, 3), np.uint8))]
     for t in range(701):
-        rv.offer(jp, walk[min(t // 10, 69)], np.zeros(1, int), t, np.full(1, t == 700))
+        rv.offer(jp, walk[min(t // 10, 69)], np.zeros(1, int), t, np.full(1, t == 700), t / 10)
         while rv.flying:
             time.sleep(0.005)
     ticks = [a[2]["key"]["ticks"] for a in judge.asked]
@@ -843,10 +844,142 @@ def test_windows_beyond_four_reviews_in_flight_wait_for_a_free_call_and_only_a_w
     assert len(waiting) >= 4
     rv, judge, _, _ = reviewed([(0, 0)] * 6, rows=70, span=30)
     assert (rv.calls, rv.done, rv.skipped, len(rv.ready)) == (4, 4, 8, 6)
-    rv.offer(None, None, None, 1, np.zeros(6, bool))
+    rv.offer(None, None, None, 1, np.zeros(6, bool), 0.0)
     while rv.flying:
         time.sleep(0.01)
     assert (rv.calls, rv.done, len(rv.ready)) == (8, 8, 2) and all(a[2]["key"]["ticks"][0] == 600 for a in judge.asked[4:])
+
+
+def test_every_stored_review_is_remembered_at_the_runs_clock_and_a_coachs_note_heads_every_later_review():
+    gate = threading.Event()
+    gate.set()
+    judge, jp = Judge([[0, 0]], gate), [jpeg(np.zeros((24, 32, 3), np.uint8))]
+    rv = Review(judge, "BRIEF", 1, ("A", "B"), span=30, d=16)
+    walk = torch.tensor(np.cumsum(np.random.default_rng(1).normal(size=(60, 1, 16)), 0) + 20, dtype=torch.float32)
+    for t in range(601):
+        if t == 400:
+            rv.note = "Cross the bridge."
+        rv.offer(jp, walk[min(t // 10, 59)], np.zeros(1, int), t, np.full(1, t == 600), 1000 + t / 10)
+        while rv.flying:
+            time.sleep(0.005)
+    m = [len(a[2]["key"]["ticks"]) for a in judge.asked]
+    assert [a[0] for a in judge.asked] == ["BRIEF\n" + BODY.replace("N frames", f"{m[0]} frames"), "BRIEF\n" + HEAD + "Cross the bridge.\n" + BODY.replace("N frames", f"{m[1]} frames")]
+    assert rv.memo == [(1000 + t / 10, [f"place {i % 3}" for i in range(k)], [2 * i for i in range(k)], ["took a coin"], "go on") for t, k in zip((291, 591), m)]
+
+
+class Coach:
+    def __init__(self, *notes):
+        self.notes, self.asked, self.weekly = list(notes), [], 7
+
+    def ask(self, text, frames, **kw):
+        self.asked.append((text, frames, kw))
+        f = Future()
+        f.set_result(self.notes.pop(0))
+        return f
+
+
+def note(k, switch=False):
+    return {"note": f"note {k}", "objective": f"objective {k}", "switch": switch}
+
+
+def remember(rv, seconds, place="lawn", togo=(30, 40, 50)):
+    rv.memo += [(s, [place] * len(togo), list(togo), [f"event at {s}"], f"next at {s}") for s in seconds]
+
+
+def coached(rv, seconds, stars):
+    rv.coach(seconds, stars)
+    while rv.coaching:
+        time.sleep(0.005)
+    return [rv.note, rv.objective, rv.noted, rv.at, rv.since, len(rv.s2.asked)]
+
+
+def test_the_coach_waits_for_20_reviews_writes_one_note_an_hour_retries_a_failed_call_a_minute_later_and_writes_at_once_when_the_count_changes():
+    rv = Review(Coach(note(1), None, note(2), note(3)), "BRIEF", 2, ("A",), d=8)
+    remember(rv, range(100, 119))
+    assert coached(rv, 200, 0) == ["", "", 0.0, 0, 0, 0]
+    remember(rv, [119])
+    assert coached(rv, 200, 0) == coached(rv, 3799, 0) == ["note 1", "objective 1", 200, 0, 0, 1]
+    text, frames, kw = rv.s2.asked[0]
+    assert text.startswith("BRIEF\n") and text.endswith("\n" + ASK) and frames == [] and (kw["schema"], kw["effort"], kw["model"]) == (NOTE, "high", "gpt-6.1-sol")
+    assert coached(rv, 3800, 0) == ["note 1", "objective 1", 200, 0, 0, 2] and coached(rv, 3860, 0) == ["note 2", "objective 2", 3860, 0, 0, 3]
+    assert coached(rv, 3870, 1) == ["note 3", "objective 3", 3870, 1, 0, 4] and coached(rv, 3880, 1)[-1] == 4
+
+
+def test_a_switch_or_a_new_count_starts_a_label_epoch_that_alone_feeds_count_batch_pads_and_accuracy_and_a_kept_objective_keeps_the_epoch():
+    rv, phi = Review(Coach(note(1), note(2, True), note(3), note(4)), "", 1, ("A",), d=16, every=10.0), nn.Linear(16, 1)
+    rv.store(1, torch.randn(40, 16), list(range(40)), [0] * 40, [[3, 1]] * 40)
+    rv.store(10, torch.randn(40, 16), list(range(40)), [0] * 40, [[3, 1]] * 40)
+    remember(rv, range(20))
+    assert coached(rv, 100, 0)[:5] == ["note 1", "objective 1", 100, 0, 0] and (rv.count(), rv.count(True)) == (40, 40) and rv.accuracy(phi) is not None
+    assert coached(rv, 200, 0)[:5] == ["note 2", "objective 2", 200, 0, 80] and (rv.count(), rv.count(True), rv.batch(), rv.pads(), rv.accuracy(phi)) == (0, 0, None, None, None)
+    x = torch.randn(40, 16)
+    rv.store(2, x, list(range(40)), [0] * 40, [[7, 0]] * 40)
+    assert rv.count() == 40 and bool((rv.batch()[0][:, None] == x.half()).all(-1).any(1).all()) and bool((rv.pads()[1][:, 0] == 7).all()) and rv.accuracy(phi) is None
+    assert coached(rv, 300, 0)[:5] == ["note 3", "objective 3", 300, 0, 80] and coached(rv, 310, 1)[:5] == ["note 4", "objective 4", 310, 1, 120] and rv.count() == 0 and len(rv.set["togo"]) == 120
+
+
+def test_closer_reviews_follow_the_lowest_tenth_of_the_current_epochs_time_to_go_and_none_follow_while_the_epoch_is_empty():
+    gate = threading.Event()
+    gate.set()
+    rv = Review(Judge([[0] * 3], gate, add=50), "", 1, ("A", "B"), d=16, ring=Ring())
+    rows = [(jpeg(np.zeros((24, 32, 3), np.uint8)), x, 0, 10 * t) for t, x in enumerate(torch.randn(30, 16).half())]
+    rv.store(1, torch.randn(40, 16), [0] * 40, [0] * 40, [[0, 0, 0]] * 40)
+    rv.review(1, 0, rows, None, 0.0)
+    rv.since = len(rv.set["togo"])
+    rv.review(2, 0, rows, None, 0.0)
+    assert (rv.done, len(rv.near)) == (2, 0)
+    rv.since = len(rv.set["togo"])
+    rv.store(3, torch.randn(40, 16), [100] * 40, [0] * 40, [[0, 0, 0]] * 40)
+    rv.review(4, 0, rows, None, 0.0)
+    assert (rv.done, len(rv.near)) == (3, 1) and float(torch.quantile(rv.set["togo"][-20000:], 0.1)) < 0.5
+
+
+def test_from_the_first_snapshot_after_a_switch_the_learner_pays_no_progress_and_no_advice_until_the_new_epoch_holds_need_labels():
+    net, rp, learner = advised()
+    rv, learner.snap = learner.review, 0.0
+    rv.s2 = Coach(note(1, True))
+    learner.update()
+    paid = lambda s: (bool(s["prog_share"] > 0), bool(s["advice"] > 0))
+    assert paid(learner.update()) == (True, True)
+    remember(rv, range(20))
+    coached(rv, 100, 0)
+    assert rv.since == 40 and paid(learner.update()) == (True, True) and learner.paid_labels == 0
+    s = learner.update()
+    assert paid(s) == (False, False) and float(s["prog_loss"]) == float(s["advice_fit"]) == 0
+    rv.store(1, torch.randn(39, 16), list(range(39)), [0] * 39, [[3, 1]] * 39)
+    learner.update()
+    s = learner.update()
+    assert paid(s) == (False, False) and bool(s["prog_loss"] > 0) and bool(s["advice_fit"] > 0) and learner.paid_labels == 39
+    rv.store(1, torch.randn(1, 16), [0], [0], [[3, 1]])
+    learner.update()
+    assert paid(learner.update()) == (True, True) and learner.paid_labels == 40
+
+
+def test_the_coachs_memory_note_and_epoch_round_trip_through_a_checkpoint_and_an_older_state_without_them_loads(tmp_path):
+    rv = Review(None, "", 1, ("A",), d=8)
+    rv.store(1, torch.randn(40, 8), list(range(40)), [0] * 40, [[12, 0]] * 40)
+    remember(rv, [5.0, 6.0])
+    rv.since, rv.note, rv.objective, rv.noted, rv.at = 40, "n", "o", 6.0, 2
+    torch.save(rv.state(), tmp_path / "labels.pt")
+    s = torch.load(tmp_path / "labels.pt", weights_only=False)
+    back, old = Review(None, "", 1, ("A",), d=8), Review(None, "", 1, ("A",), d=8)
+    back.load(s)
+    old.load({k: v for k, v in s.items() if k not in ("since", "note", "objective", "noted", "at", "memo")})
+    assert (back.since, back.note, back.objective, back.noted, back.at, back.memo, back.count()) == (40, "n", "o", 6.0, 2, rv.memo, 0)
+    assert (old.since, old.note, old.objective, old.noted, old.at, old.memo, old.count()) == (0, "", "", 0.0, 0, [], 40) and all(torch.equal(old.set[k], v) for k, v in rv.set.items())
+
+
+def test_the_digest_holds_the_previous_note_three_hourly_lines_of_time_to_go_and_no_place_older_than_3_hours():
+    rv, t = Review(Coach(note(2)), "BRIEF", 24, ("A",), d=8), 4 * 3600.0
+    remember(rv, [t - 3 * 3600 - 60], place="old place")
+    for k, togo in ((2, (100, 90, 80)), (1, (60, 50, 40)), (0, (30, 20, 10))):
+        remember(rv, [t - 3600 * k - 600 - s for s in range(7)], place=f"place {k}", togo=togo)
+    rv.note, rv.objective, rv.noted = "Keep left.", "the tower", t - 7200
+    coached(rv, t, 0)
+    text = rv.s2.asked[0][0]
+    assert "\nYour previous coach's note, written 120 minutes ago, named the objective \"the tower\": Keep left.\n" in text and "old place" not in text and len(rv.memo) == 21
+    assert "\nhours 1.0 to 2.0: median 90 s, lowest tenth 80 s, lowest 80 s\nhours 2.0 to 3.0: median 50 s, lowest tenth 40 s, lowest 40 s\nhours 3.0 to 4.0: median 20 s, lowest tenth 10 s, lowest 10 s\n" in text
+    assert "(21 reviewed recordings in the last 3 hours across 24 parallel sessions of the same player)" in text and "\n- place 0: 21 frames, 20 s\n" in text
 
 
 def ranks(x):
