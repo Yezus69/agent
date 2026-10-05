@@ -24,8 +24,12 @@ unknown), tilt (full or half) and buttons.
   error; the progress stream pays the decrease of Phi between consecutive ticks (zero across a process start and at a star
   tick; a death costs the time it loses), from a copy of Phi refreshed every 120 s once 480 labels exist. System 2 arm:
   stars + 0.3 novelty + progress. Stars-only arm: stars.
-- Advice: the advised pad labels its key frame's tick in the replay; the System 2 arm's half of the actor batch gets
-  -log pi(advised pad) there (per factor, the stick skipped when unknown).
+- Advice: the advised pads are a permanent label column; a head on the frozen CLS is trained on every label ever, buttons
+  weighted by the square root of their inverse frequency, and on every tick the System 2 arm's half of the actor batch gets
+  the cross-entropy between a frozen copy of that head and the actor's next-pad distribution (belief detached). Measured
+  offline on held-out reviews: stick exact 62%, within 45 degrees 81% (System 2 against itself 75% / 92%), START 0.99
+  against 0.0006, Z 0.23 against 0.004 (plain weights: Z never predicted). Before 2026-10-05 13:00 the pads lived in the
+  34-minute replay ring: 4,324 labels in it, none with Z, out of 99,000 produced.
 - Acting: decision blocks of 8 ticks; in half of them one pad picked by the critics among 16 is held, in the other half the
   actor plays a fresh sample of its own every tick (`--direct`).
 - Closer reviews: when a review's lowest togo is in the lowest tenth of the last 20,000 labels, System 2 also gets the 12 s
@@ -52,7 +56,9 @@ envs switched to the System 2 arm at 02:50 went from 0% to 57% within an hour. B
 What the run showed and what was changed for it, in order: all envs end a window on the same tick (windows queue); Phi put
 the course above the painting room (weak absolute anchor); 958 false deaths an hour cut the windows to seconds (boundary =
 process start); after a game over the file-select cursor overshot for minutes, 27% of the frames (per-tick own blocks and
-half tilt: 1%); four hours at the Chain Chomp's post without a pound (closer reviews, from 09:32).
+half tilt: 1%); four hours at the Chain Chomp's post without a pound (closer reviews, from 09:32); the advised pads
+expired with the replay ring and the rare ones (Z above the post: 22 labels in 13 hours) never reached the actor (the advice
+head, from 12:57).
 There is no save file before the first star, so every restart of the run puts Mario back outside the castle.
 Open at the time of writing: the ground pound of the post. System 2's plan (in its own `next` text) is the star behind the
 Chain Chomp's gate, not King Bob-omb; its togo is lowest (9-20 s) at the post and Mario is hit there again and again.
@@ -67,8 +73,9 @@ Chain Chomp's gate, not King Bob-omb; its togo is lowest (9-20 s) at the post an
 4. The star sensor: without `--s2` the student reader pays directly and invents stars; it cannot read 100+; its calibration
    frames came from hand-made save files (owner's decision pending).
 5. System 2 runs on a weekly API meter (about 2% of the week per 465 reviews; n1 will use roughly 15-20%).
-6. Memory and perception: 80-tick training windows, PCA fitted once, no trainable pixel path; the actor's advice loss does
-   not reach the eye or the GRU (the belief is detached there, as for the AWR term).
+6. Memory and perception: 80-tick training windows, PCA fitted once, no trainable pixel path. The advice term must not
+   train the belief at weight 1: eight minutes of it took the GRU from 0 to 14% saturated units and the actor from 6% to 46%
+   dormant units (run n1, 12:45; rolled back).
 7. Nothing stops the agent from erasing its own save in the file menu; the signed ledger would charge it.
 
 ## Kept facts (numbers in git history)
