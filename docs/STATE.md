@@ -1,4 +1,4 @@
-# State (2026-10-05 night CDT)
+# State (2026-10-06 14:00 CDT, handoff to the new computer)
 
 Goal and rules: AGENTS.md. History by tag: `pre-replay-2026-10-03` (one network + PPO), `pre-one-2026-10-03` (chains, judges,
 programs), older `pre-coins-2026-09-29`, `pre-trim-2026-09-28`, `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`.
@@ -8,6 +8,27 @@ the painting and the star select into Bob-omb Battlefield and to the Chain Chomp
 game over, with no telemetry in the loop; before that night the count of course entries was 1. The bar (the same code takes
 all 120 stars given enough compute) is NOT met: in 22.5 hours it hit the post twice (about 1,100 pounds an hour landed up to
 400 units away) and never climbed above the first stretch of the mountain path.
+
+## Handoff (2026-10-06 14:00): everything stopped; the owner moves to a new Linux box
+Where it stands: 33.5 hours of run n1 over 2026-10-05/06, 0 stars. Navigation from power-on to the Chain Chomp is learned.
+No action-scale skill is learned yet (the bridge crossing, the climb, the post pound). The last change, the actor's
+push-down on judged losses (628c77e, live 07:24-13:51), halved falls per review in four hours and made System 2's net
+credit per hour positive for the first time (+359, +75, +532 in its last three hours), without a crossing-rate rise, a
+climb or a pound by the stop. The coach alternates between the two objectives about every three hours.
+What to carry to the new machine (`runs/` is untracked): `runs/n1/policy.pt` (network + learner state + 358k labels +
+the coach's memory, 13:51), `runs/n1/novelty.pt`, `runs/n1/replay.pt` with `runs/n1/frames.npy` (the 34-minute ring,
+14 GB; without it the resume refills nothing and starts a fresh ring), `runs/n1/reviews.jsonl` (every System 2 answer),
+`runs/n1/ledger.json`, `runs/n1/sims` (the 24 game saves; no save file exists before the first star, so a fresh start
+costs only the ~5 minutes back to the Chomp), `runs/k1/hud/reader_v8.pt` (the HUD reader), and `runs/n1/ck/stop7`
+(before direct credit) and `stop8` (before the actor push-down) as rollback points. Evaluation scripts worth keeping:
+`runs/n1/{credit,falls,climb,pounds,look}.py` (eval traces + reviews.jsonl), `runs/n1/launch.sh` (the exact flags),
+the migrations `migrate4.py` (Phi -> credit column) and `migrate5.py` (coach notes). The bench is in the tree:
+`scripts/bench.py --run runs/n1 --ck runs/n1/ck/stop8 --unlike 0,3`.
+The fleet is Windows-only today (`binaries/v3`, MSYS2 make, see its manifest); on Linux the game must be built first.
+Next session, in order: (1) run `scripts/bench.py` on the saved ring before any learner change; (2) the coach's
+three-hour alternation (give it the learning-side trend, or let the objective set the label epoch only, not the
+credits); (3) the objective as an input to the advice head and the critics (cap 1 below); (4) coverage: System 2 sees a
+third of the play at 4 calls in flight (1.5 Codex points an hour; the week's meter stood at 60% at the stop).
 
 ## Owner's ruling (2026-10-04 night)
 Priors are allowed and must be used: System 2's general intelligence drives play, reliably, with its full output flowing into
