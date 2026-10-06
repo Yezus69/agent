@@ -32,7 +32,7 @@ unknown), tilt (full or half) and buttons.
   5-minute piece). Astra and Sol, asked independently, both put the fix here. System 2 arm: stars + 0.3 novelty +
   progress. Stars-only arm: stars. A review built under an older coach's note pays nothing; credits already in the ring
   stay until the ring overwrites them (34 min).
-- The coach's note (from 17:50): every stored review is remembered for 3 hours (seconds, places, togo, events, next). Once an
+- The coach's note (from 17:50; its own note history in the digest from 2026-10-06 01:00): every stored review is remembered for 3 hours (seconds, places, togo, events, next). Once an
   hour, or at once when the star count changes, System 2 reads a digest of its own reviews (hours played, the previous note,
   togo per hour, the 30 most visited places, event kinds, samples) and writes a note naming the objective; it is shown at the
   top of every later review. A switch starts a label epoch: the advice head and the closer threshold use the new epoch
@@ -80,6 +80,14 @@ credit (`runs/n1/credit.py` measures it: credits per hour, pound landings within
 the course with the entry transition excluded). System 2 saw 34% of the play (5,050 reviews, 816 closer). The summit epoch
 (17.2-19.2 h) put the agent at the mountain's foot: about a minute above height 1,500 across 24 envs in 4 hours, max 1,755.
 Heights read from the traces must exclude 15 s after a level change: the course-entry camera reports 1,746.
+Direct credit, 2026-10-06 00:00-05:12 (stopped, `ck/stop8`): the coach, now shown its own note history (ca502a8), kept the
+summit for five consecutive notes and named the bridge falls as the blocker. System 2's credit at the bridge is clean:
+frames with a fall -12.9 s (97% negative, 1,186 of them in 4 h), frames with a crossing +4.4 s (98% positive), other
+bridge frames +0.6. The agent still fell about 300 times an hour, flat, for 4.5 hours; heights 1,050-1,300; net credit
+per hour negative. System 2 is not the bottleneck for this skill; the learner is. Next: an offline check on the saved ring
+(train on the fixed credited data, measure whether the actor separates the fall intervals from the crossing intervals),
+before any further live mechanism. Candidates: critics train only on the 17% of rows with a held pad (`option_rows`), so
+the per-tick play never trains them; exp(advantage) weights cannot push away from a bad pad.
 
 ## What still caps the code
 1. The advice head sees one frame (CLS), the critics the 80-tick belief, neither the objective: with more than one star
