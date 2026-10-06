@@ -146,7 +146,7 @@ def test_hindsight_goal_stays_in_life_and_ahead_masked_at_boots():
 
 def test_credit_spreads_each_intervals_value_over_its_ticks_ignores_the_first_skips_overwritten_ticks_a_later_review_replaces_it_and_sample_returns_it():
     rp = filled()
-    assert rp.credit(1, [12, 16, 20, 24], [5.0, 0.8, -0.4, 0.2]) == 10 and rp.credit(0, [16, 18], [5.0, 0.4]) == 2 and rp.credit(1, [18, 20], [9.0, 0.6]) == 2
+    assert rp.credit(1, [12, 16, 20, 24], [5.0, 0.8, -0.4, 0.2]) == 10 and rp.credit(0, [16, 18], [5.0, 0.4]) == 2 and rp.credit(1, [18, 20], [9.0, 0.6]) == 2 and rp.credit(1, [18, 22], [9.0, 2.0], over=False) == 4
     want = torch.tensor([[0, 0, 0.2, 0.2, 0, 0, 0, 0, 0, 0], [0.2, 0.2, -0.1, -0.1, 0.3, 0.3, 0.05, 0.05, 0.05, 0.05]]).T
     assert torch.allclose(rp.r_rev[torch.arange(15, 25) % 10], want)
     rp.r_nov[:, 1] += 100

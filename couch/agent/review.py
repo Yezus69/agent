@@ -155,7 +155,7 @@ class Review:
                     with self.lock:
                         self.memo.append((seconds, [x["place"] for x in f], togo, [e["what"] for e in a["events"]], a["next"]))
                         if self.ring is not None and epoch == self.since:
-                            self.ring.credit(env, ticks, credit[:1] + self.rng.permutation(credit[1:]).tolist() if self.shuffle else credit)
+                            self.ring.credit(env, ticks, credit[:1] + self.rng.permutation(credit[1:]).tolist() if self.shuffle else credit, at is not None)
                             if at is None and len(t := self.set["togo"][max(self.since, len(self.set["togo"]) - 20000):]) and min(togo) / 100 <= float(torch.quantile(t, 0.1)):
                                 self.near = (self.near + [(env, stars[int(np.argmin(togo))], ticks[int(np.argmin(togo))])])[-8:]
                     return self.store(call, cls, togo, stars,

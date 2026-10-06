@@ -101,12 +101,12 @@ class Replay:
             self.r_task[t % self.cap, e] += float(v)
         return t
 
-    def credit(self, e, ticks, vals):
+    def credit(self, e, ticks, vals, over=True):
         with self.lock:
             lo, paid = max(self.lo, self.head - self.cap), 0
             for a, b, v in zip(ticks, ticks[1:], vals[1:]):
-                t = torch.arange(max(a + 1, lo), min(b + 1, self.head))
-                self.r_rev[t % self.cap, e] = v / (b - a)
+                t = torch.arange(max(a + 1, lo), min(b + 1, self.head)) % self.cap
+                self.r_rev[t, e] = torch.where(over | (self.r_rev[t, e] == 0), v / (b - a), self.r_rev[t, e])
                 paid += len(t)
         return paid
 
