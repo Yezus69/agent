@@ -13,7 +13,10 @@ BODY = ("You are reviewing a recording of one play session of this game in order
         "the band above each frame gives its index and the time since the session began. Use everything you know about this game. For every frame give: place (where the player "
         "is, a few words); togo, an integer: the seconds of play a competent player would still need from exactly that frame to complete the next objective of the brief "
         "(0 = objective completed). A player who is off the route, held in a menu or a message, in a dead end, falling, drowning or dying needs the extra seconds it takes to get "
-        "back on the route. state: one of ok, danger, dying, stuck. stick and buttons: the controller input a competent player would hold for the next second from "
+        "back on the route. credit, an integer: the seconds by which the player's own actions between the previous frame and this one brought the objective closer, that is how much the "
+        "seconds a competent player would still need fell because of what the player did; negative when ground was lost (the player fell, died, was knocked back, wandered off or "
+        "lost what they held), 0 when nothing changed or it cannot be told, and 0 for the first frame; every achievement or loss listed under events must show in the credit of its "
+        "frame. state: one of ok, danger, dying, stuck. stick and buttons: the controller input a competent player would hold for the next second from "
         "exactly that frame to get on with the next objective; stick is the direction to push it as the controls of the brief define it (up = forward, away from the camera; "
         "none = centred; unknown = the frame does not show which way to go) and tilt how far: full, or half for slow, precise movement; buttons the buttons to press during that "
         "second (empty when none). Then events: moments where "
@@ -37,8 +40,8 @@ except OSError:
 
 
 def schema(buttons):
-    frame = {"type": "object", "properties": {"i": {"type": "integer"}, "place": {"type": "string"}, "togo": {"type": "integer"}, "state": STATE, "stick": {"type": "string", "enum": STICKS}, "tilt": {"type": "string", "enum": ["full", "half"]},
-                                              "buttons": {"type": "array", "items": {"type": "string", "enum": list(buttons)}}}, "required": ["i", "place", "togo", "state", "stick", "tilt", "buttons"], "additionalProperties": False}
+    frame = {"type": "object", "properties": {"i": {"type": "integer"}, "place": {"type": "string"}, "togo": {"type": "integer"}, "credit": {"type": "integer"}, "state": STATE, "stick": {"type": "string", "enum": STICKS}, "tilt": {"type": "string", "enum": ["full", "half"]},
+                                              "buttons": {"type": "array", "items": {"type": "string", "enum": list(buttons)}}}, "required": ["i", "place", "togo", "credit", "state", "stick", "tilt", "buttons"], "additionalProperties": False}
     return {"type": "object", "properties": {"frames": {"type": "array", "items": frame}, "events": {"type": "array", "items": EVENT}, "next": {"type": "string"}}, "required": ["frames", "events", "next"], "additionalProperties": False}
 
 
@@ -148,11 +151,13 @@ class Review:
                 got = {f["i"]: f for f in (a or {}).get("frames", [])}
                 if ticks and set(got) >= set(range(1, len(ticks) + 1)):
                     out, f = "done", [got[j + 1] for j in range(len(ticks))]
-                    togo = [x["togo"] for x in f]
+                    togo, credit = [x["togo"] for x in f], [x["credit"] / 100 for x in f]
                     with self.lock:
                         self.memo.append((seconds, [x["place"] for x in f], togo, [e["what"] for e in a["events"]], a["next"]))
-                        if at is None and self.ring is not None and epoch == self.since and len(t := self.set["togo"][max(self.since, len(self.set["togo"]) - 20000):]) and min(togo) / 100 <= float(torch.quantile(t, 0.1)):
-                            self.near = (self.near + [(env, stars[int(np.argmin(togo))], ticks[int(np.argmin(togo))])])[-8:]
+                        if self.ring is not None and epoch == self.since:
+                            self.ring.credit(env, ticks, credit[:1] + self.rng.permutation(credit[1:]).tolist() if self.shuffle else credit)
+                            if at is None and len(t := self.set["togo"][max(self.since, len(self.set["togo"]) - 20000):]) and min(togo) / 100 <= float(torch.quantile(t, 0.1)):
+                                self.near = (self.near + [(env, stars[int(np.argmin(togo))], ticks[int(np.argmin(togo))])])[-8:]
                     return self.store(call, cls, togo, stars,
                                       [[-1 if x["stick"] == "unknown" else stick_cell(x["stick"], x["tilt"] == "half")] + [int(b in x["buttons"]) for b in self.buttons] for x in f], epoch)
         finally:
@@ -177,14 +182,6 @@ class Review:
     def count(self, held=False):
         return int(self.blocks(self.set, held)[:, 2].sum())
 
-    def batch(self, k=128):
-        s = self.set
-        if not len(b := self.blocks(s)):
-            return None
-        b = b[torch.randint(len(b), (k,))]
-        i, j = (b[:, 1] + (torch.rand(k) * b[:, 2]).long() for _ in range(2))
-        return s["cls"][torch.cat([i, j])], s["togo"][torch.cat([i, j])], s["stars"][i] == s["stars"][j]
-
     def pads(self, k=256):
         s = self.set
         if not len(b := self.blocks(s)):
@@ -193,19 +190,9 @@ class Review:
         i = b[:, 1] + (torch.rand(k) * b[:, 2]).long()
         return s["cls"][i], s["pad"][i], torch.stack([(0.5 / rate) ** 0.5, (0.5 / (1 - rate)) ** 0.5])
 
-    @torch.no_grad()
-    def accuracy(self, phi):
-        s, dev, hit, total = self.set, next(phi.parameters()).device, 0, 0
-        for _, a, m in self.blocks(s, True).tolist():
-            p, y, st = phi(s["cls"][a:a + m].to(dev).float()).squeeze(-1).cpu(), s["togo"][a:a + m], s["stars"][a:a + m]
-            ok = (st[:, None] == st) & (y[:, None] > y)
-            hit, total = hit + int((ok & (p[:, None] > p)).sum()), total + int(ok.sum())
-        return round(hit / total, 3) if total else None
-
-    def stats(self, phi=None):
+    def stats(self):
         return {"review_calls": self.calls, "review_done": self.done, "review_failed": self.failed, "review_skipped": self.skipped, "review_flying": self.flying, "review_closer": self.closer,
-                "labels": len(self.set["togo"]), "epoch_labels": self.count(), "val_labels": self.count(True), "val_pair_acc": self.accuracy(phi) if phi is not None else None, "objective": self.objective,
-                "s2_weekly": self.s2.weekly}
+                "labels": len(self.set["togo"]), "epoch_labels": self.count(), "val_labels": self.count(True), "objective": self.objective, "s2_weekly": self.s2.weekly}
 
     def state(self):
         return dict(self.set) | {"calls": self.calls, "since": self.since, "note": self.note, "objective": self.objective, "noted": self.noted, "at": self.at, "memo": self.memo}

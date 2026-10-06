@@ -37,7 +37,6 @@ class Policy(nn.Module):
         self.actor = mlp(hid + c, width, A + len(factors))
         self.critics = nn.ModuleList(mlp(hid + A + c, width, 4 * bins) for _ in range(2))
         self.wm_in, self.wm, self.wm_out = nn.Linear(A, 128), nn.GRU(128, hid), nn.Linear(hid, d)
-        self.progress = nn.Sequential(nn.Dropout(0.1), nn.Linear(d, 256), nn.GELU(), nn.Dropout(0.2), nn.Linear(256, 1))
         self.advice = nn.Sequential(nn.Dropout(0.1), nn.Linear(d, 512), nn.GELU(), nn.Dropout(0.2), nn.Linear(512, factors[0] + len(factors) - 1))
         self.register_buffer("sigma", torch.ones(4))
         self.register_buffer("pay", torch.zeros(4))

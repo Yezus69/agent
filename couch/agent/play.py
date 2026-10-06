@@ -33,11 +33,11 @@ class Recorder:
         self.ep = np.array([1 + max([int(p.stem.split("_")[1]) for p in self.path.glob(f"e{i:02d}_?????.npz")], default=-1) for i in range(n)])
         self.rows, self.frames = [[] for _ in range(n)], [[] for _ in range(n)]
 
-    def add(self, i, tick, label, pad, jpg, phi):
+    def add(self, i, tick, label, pad, jpg):
         if self.off:
             return
         if tick % 10 == 0:
-            self.rows[i].append((tick, label, jpg, phi))
+            self.rows[i].append((tick, label, jpg))
         if i < self.film and tick % self.stride == 0:
             self.frames[i].append((tick, pad.copy(), jpg))
 
@@ -52,7 +52,7 @@ class Recorder:
         dump(path, tick=np.array([r[0] for r in rows], np.int32), scene=np.array([r[1] for r in rows], "U24"), target=np.array(["" for _ in rows], "U24"),
              jpg=np.frombuffer(b"".join(jp), np.uint8), off=np.cumsum([0] + [len(x) for x in jp]), film_tick=np.array([r[0] for r in frames], np.int32),
              film_pad=np.array([r[1] for r in frames] or np.zeros((0, 0)), np.int8), film_jpg=np.frombuffer(b"".join(fj), np.uint8),
-             film_off=np.cumsum([0] + [len(x) for x in fj]), outcome=np.array(json.dumps(outcome)), phi=np.array([r[3] for r in rows], np.float32))
+             film_off=np.cumsum([0] + [len(x) for x in fj]), outcome=np.array(json.dumps(outcome)))
         for old in sorted(self.path.glob(f"e{i:02d}_?????.npz"))[:-self.keep]:
             old.unlink(missing_ok=True)
 
@@ -192,7 +192,6 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
                 c = net.ctx(g, mode)
                 act = net.act(h2[0], c, mode, prev, gen, pick)
                 mine = net.act(h2[0], c, mode, prev, gen) if pick else act
-                prog = net.progress(cls.float()).squeeze(-1)
             due = (held <= 0) | d | ~live
             held = np.where(due, commit, held) - 1
             lv, dt = torch.as_tensor(live, device=dev), torch.as_tensor(due, device=dev)
@@ -201,7 +200,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
             if learner is not None and not pick:
                 act = torch.where(torch.rand(n, 1, device=dev, generator=gen) < 0.2, net.sample(*net.prior.expand(n, -1).split([sum(net.factors), len(net.factors)], -1), prev, gen), act)
             act = torch.where(lv[:, None], torch.where(own[:, None], mine, torch.where(dt[:, None], act, prev)), prev)
-            pad, prog = act.cpu().numpy(), prog.cpu().numpy()
+            pad = act.cpu().numpy()
             if not pipe:
                 frames = env.step(pad).copy()
             if ready and replay is not None:
@@ -209,7 +208,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
                 credit(r)
             h, prev = torch.where(lv[None, :, None], h2, h), act
             for i in np.flatnonzero(live):
-                rec.add(i, etick[i], f"c{counts[i, 0]}s{counts[i, 1]}", pad[i], jp[i], prog[i])
+                rec.add(i, etick[i], f"c{counts[i, 0]}s{counts[i, 1]}", pad[i], jp[i])
             etick += live
             total += int(live.sum())
             tick += 1
@@ -229,8 +228,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
                 row |= {"cells": novelty.size, "merged": novelty.merged, "phi_loss": novelty.loss} if novelty is not None else {}
                 if review is not None:
                     review.coach(spent + last - t0, int(reward.L.clip(min=0).sum()))
-                    with lock:
-                        row |= review.stats(net.progress)
+                    row |= review.stats()
                 if hasattr(env, "deadline_stats"):
                     row["deadlines"] = env.deadline_stats()
                 sums = {k: 0.0 for k in sums}
