@@ -872,7 +872,7 @@ class Ring:
         t = [x for x in range(a, z, step) if x >= 0]
         return t, [np.zeros((24, 32, 3), np.uint8) for _ in t], torch.randn(len(t), 16).half()
 
-    def credit(self, e, ticks, vals):
+    def credit(self, e, ticks, vals, over=True):
         return 0
 
 
@@ -923,7 +923,7 @@ def test_every_stored_review_is_remembered_at_the_runs_clock_and_a_coachs_note_h
             time.sleep(0.005)
     m = [len(a[2]["key"]["ticks"]) for a in judge.asked]
     assert [a[0] for a in judge.asked] == ["BRIEF\n" + BODY.replace("N frames", f"{m[0]} frames"), "BRIEF\n" + HEAD + "Cross the bridge.\n" + BODY.replace("N frames", f"{m[1]} frames")]
-    assert rv.memo == [(1000 + t / 10, [f"place {i % 3}" for i in range(k)], [2 * i for i in range(k)], ["took a coin"], "go on") for t, k in zip((291, 591), m)]
+    assert rv.memo == [(1000 + t / 10, [f"place {i % 3}" for i in range(k)], [2 * i for i in range(k)], ["took a coin"], "go on", "") for t, k in zip((291, 591), m)]
 
 
 class Coach:
@@ -941,8 +941,8 @@ def note(k, switch=False):
     return {"note": f"note {k}", "objective": f"objective {k}", "switch": switch}
 
 
-def remember(rv, seconds, place="lawn", togo=(30, 40, 50)):
-    rv.memo += [(s, [place] * len(togo), list(togo), [f"event at {s}"], f"next at {s}") for s in seconds]
+def remember(rv, seconds, place="lawn", togo=(30, 40, 50), objective=""):
+    rv.memo += [(s, [place] * len(togo), list(togo), [f"event at {s}"], f"next at {s}", objective) for s in seconds]
 
 
 def coached(rv, seconds, stars):
@@ -1041,27 +1041,29 @@ def test_the_coachs_memory_note_and_epoch_round_trip_through_a_checkpoint_and_an
     rv = Review(None, "", 1, ("A",), d=8)
     rv.store(1, torch.randn(40, 8), list(range(40)), [0] * 40, [[12, 0]] * 40)
     remember(rv, [5.0, 6.0])
-    rv.since, rv.note, rv.objective, rv.noted, rv.at = 40, "n", "o", 6.0, 2
+    rv.since, rv.note, rv.objective, rv.noted, rv.at, rv.notes = 40, "n", "o", 6.0, 2, [(6.0, "o")]
     torch.save(rv.state(), tmp_path / "labels.pt")
     s = torch.load(tmp_path / "labels.pt", weights_only=False)
     back, old = Review(None, "", 1, ("A",), d=8), Review(None, "", 1, ("A",), d=8)
     back.load(s)
-    old.load({k: v for k, v in s.items() if k not in ("since", "note", "objective", "noted", "at", "memo")})
-    assert (back.since, back.note, back.objective, back.noted, back.at, back.memo, back.count()) == (40, "n", "o", 6.0, 2, rv.memo, 0)
-    assert (old.since, old.note, old.objective, old.noted, old.at, old.memo, old.count()) == (0, "", "", 0.0, 0, [], 40) and all(torch.equal(old.set[k], v) for k, v in rv.set.items())
+    old.load({k: v for k, v in s.items() if k not in ("since", "note", "objective", "noted", "at", "notes")} | {"memo": [r[:5] for r in rv.memo]})
+    assert (back.since, back.note, back.objective, back.noted, back.at, back.memo, back.notes, back.count()) == (40, "n", "o", 6.0, 2, rv.memo, [(6.0, "o")], 0)
+    assert (old.since, old.note, old.objective, old.noted, old.at, old.memo, old.notes, old.count()) == (0, "", "", 0.0, 0, rv.memo, [], 40) and all(torch.equal(old.set[k], v) for k, v in rv.set.items())
 
 
 def test_the_digest_holds_the_previous_note_three_hourly_lines_of_time_to_go_and_no_place_older_than_3_hours():
     rv, t = Review(Coach(note(2)), "BRIEF", 24, ("A",), d=8), 4 * 3600.0
     remember(rv, [t - 3 * 3600 - 60], place="old place")
     for k, togo in ((2, (100, 90, 80)), (1, (60, 50, 40)), (0, (30, 20, 10))):
-        remember(rv, [t - 3600 * k - 600 - s for s in range(7)], place=f"place {k}", togo=togo)
-    rv.note, rv.objective, rv.noted = "Keep left.", "the tower", t - 7200
+        remember(rv, [t - 3600 * k - 600 - s for s in range(7)], place=f"place {k}", togo=togo, objective="the gate" if k == 2 else "the tower")
+    rv.note, rv.objective, rv.noted, rv.notes = "Keep left.", "the tower", t - 7200, [(t - 10800, "the gate"), (t - 7200, "the tower")]
     coached(rv, t, 0)
     text = rv.s2.asked[0][0]
     assert "\nYour previous coach's note, written 120 minutes ago, named the objective \"the tower\": Keep left.\n" in text and "old place" not in text and len(rv.memo) == 21
     assert "\nhours 1.0 to 2.0: median 90 s, lowest tenth 80 s, lowest 80 s\nhours 2.0 to 3.0: median 50 s, lowest tenth 40 s, lowest 40 s\nhours 3.0 to 4.0: median 20 s, lowest tenth 10 s, lowest 10 s\n" in text
     assert "(21 reviewed recordings in the last 3 hours across 24 parallel sessions of the same player)" in text and "\n- place 0: 21 frames, 20 s\n" in text
+    assert "\nThe objective each of your notes named (hours of play when it was written): 1.0 h \"the gate\"; 2.0 h \"the tower\"\n" in text
+    assert "\n- \"the gate\" from 1.8 h to 1.8 h: 90 s, 80 s, 80 s\n- \"the tower\" from 2.8 h to 3.8 h: 35 s, 10 s, 10 s\n" in text
 
 
 def test_the_advice_head_presses_a_button_advised_once_in_200_labels_in_that_view_and_nowhere_else_and_not_with_unit_weights():
