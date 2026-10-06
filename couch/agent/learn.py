@@ -53,7 +53,7 @@ def part(cuts, a, z):
 
 class Learner:
     def __init__(self, net, replay, act=None, device="cuda", B=64, burn=40, train=80, n=10, K=16, near=15, far=(50, 150), later=(10, 1200), commit=8, lr=1e-4,
-                 warm=20000, ratio=64.0, sync=10.0, seed=0, review=None, goals=False, snap=120.0, need=480, advice=1.0):
+                 warm=20000, ratio=64.0, sync=10.0, seed=0, review=None, goals=False, snap=120.0, need=480, advice=1.0, unlike=3.0):
         assert 1 <= commit <= n
         self.net, self.replay, self.act, self.dev, self.commit = net.train(), replay, act, torch.device(device), commit
         self.B, self.burn, self.train, self.n, self.K, self.near, self.far, self.later = B, burn, train, n, K, near, far, later
@@ -68,7 +68,7 @@ class Learner:
         self.lock, self.busy, self.bank, self.phi, self.stop, self.error, self.thread = threading.Lock(), threading.Lock(), None, (None, None), False, None, None
         self.updates, self.trained, self.var = 0, 0, torch.zeros(len(GAMMA), device=self.dev)
         self.sums, self.t0, self.u0 = {}, time.time(), 0
-        self.review, self.goals, self.snap, self.need, self.advice, self.health = review, goals, snap, need, advice, {}
+        self.review, self.goals, self.snap, self.need, self.advice, self.unlike, self.health = review, goals, snap, need, advice, unlike, {}
         self.told = copy.deepcopy(net.advice).requires_grad_(False).eval()
         self.told_at, self.told_labels = time.time(), review.count() if review is not None else 0
 
@@ -177,8 +177,10 @@ class Learner:
             net.sigma.copy_((self.var / (1 - 0.99 ** (self.updates + 1))).sqrt())
             adv = net.combine(A, mode)
             w = adv.exp().clamp(max=20) * keep
-        lp, ks = net.logp(lg, hd, at, pv[:tr]), keep.sum().clamp(min=1)
-        actor, ent = -(w * lp).sum() / ks, net.entropy(lg, hd).mean()
+            lost = (-two(b["r_rev"][bu + 2:bu + 2 + tr]) / net.sigma[3].clamp(min=1e-3)).clamp(0, self.unlike) * keep
+        lps, ks = net.logps(lg, hd, at, pv[:tr]), keep.sum().clamp(min=1)
+        lp = lps.sum(-1)
+        actor, ent = -(w * lp + lost * torch.log(-torch.expm1(lps)).sum(-1)).sum() / ks, net.entropy(lg, hd).mean()
         heed = self.heed(cls[bu:bu + tr], Y[:tr, B:].detach(), c[B:], pv[:tr, B:], (mode[B:] == 2).float())
         centred = lambda x: ((x - (x * keep).sum() / ks) * keep).flatten()
         wm, cos = self.world(y, pad, cls, first, b["ok"])
@@ -188,7 +190,7 @@ class Learner:
         af = advising(net.advice, *(move(v, self.dev) for v in ad)) if ad is not None else torch.zeros((), device=self.dev)
         sd = (m2 - m1 ** 2).clamp(min=0).sqrt()
         stats = {f"{k}_{s}": x[i] for k, x in (("loss", per), ("q", q), ("adv", sd)) for i, s in enumerate(("task", "goal", "explore", "prog"))}
-        stats |= {"actor": actor, "ent": ent, "wm": wm, "w_mean": w.sum() / ks, "w_max": w.max(),
+        stats |= {"actor": actor, "ent": ent, "wm": wm, "w_mean": w.sum() / ks, "w_max": w.max(), "lost": lost.sum() / ks,
                  "logp_adv": F.cosine_similarity(centred(lp.detach()), centred(adv), 0),
                  "option_rows": fit.sum() / mask.sum().clamp(min=1), "rev_share": b["r_rev"][P].abs().sum() / (b["r_rev"][P].abs().sum() + b["r_task"][P].abs().sum()).clamp(min=1e-9),
                  "advice": heed, "advice_fit": af,

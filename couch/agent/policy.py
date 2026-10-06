@@ -114,13 +114,12 @@ class Policy(nn.Module):
         qs = [(1 - floor(k)) * F.softmax(x.float(), -1) + floor(k) / k for k, x in zip(self.factors, logits.split(self.factors, -1))]
         return qs, 0.02 + 0.96 * torch.sigmoid(hold.float())
 
-    def logp(self, logits, hold, act, prev):
+    def logps(self, logits, hold, act, prev):
         qs, keep = self.dist(logits, hold)
-        out = 0.0
-        for j, q in enumerate(qs):
-            same = (act[..., j] == prev[..., j]).float()
-            out = out + torch.log(keep[..., j] * same + (1 - keep[..., j]) * q.gather(-1, act[..., j:j + 1].long()).squeeze(-1))
-        return out
+        return torch.stack([torch.log(keep[..., j] * (act[..., j] == prev[..., j]).float() + (1 - keep[..., j]) * q.gather(-1, act[..., j:j + 1].long()).squeeze(-1)) for j, q in enumerate(qs)], -1)
+
+    def logp(self, logits, hold, act, prev):
+        return self.logps(logits, hold, act, prev).sum(-1)
 
     def soft(self, out):
         p = torch.sigmoid(out[..., self.factors[0]:].float())

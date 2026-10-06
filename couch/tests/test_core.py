@@ -386,15 +386,17 @@ def blank(learner, rp):
     return b | {"cuts": []}
 
 
-def credited(spikes, at, boot=None):
+def credited(spikes, at, boot=None, lost=None):
     net, rp, learner = toy()
     star(copy.deepcopy(net), 500, 8, rp)
     b = blank(learner, rp)
     b["r_task"][at] = torch.tensor(spikes)
+    if lost is not None:
+        b["r_rev"][lost], learner.updates = -1.0, 1000
     if boot is not None:
         b["first"][boot], b["cuts"] = True, [boot]
-    x = torch.ones(learner.train, 2 * learner.B, requires_grad=True)
-    net.logp = lambda *a: x
+    x = torch.full((learner.train, 2 * learner.B), -1.0, requires_grad=True)
+    net.logps = lambda *a: x[..., None]
     loss, stats = learner.losses(b)
     loss.backward()
     return -x.grad[:, :learner.B] * x.numel(), learner, stats
@@ -412,6 +414,13 @@ def test_actor_weights_rise_with_the_advantage_and_are_capped_at_20():
     w, learner, _ = credited([-1.0] + [float(k) for k in range(14)] + [1000.0], 12)
     bu = learner.burn
     assert bool((w[12 - 2 - bu].diff() > 0).all()) and float(w[12 - 2 - bu, 0]) < 1 and float(w.max()) == 20 and float(w[12 - 2 - bu, -1]) == 20
+
+
+def test_a_tick_system_2_judged_a_loss_pushes_the_pad_two_rows_before_it_down_by_its_loss_in_sigma_units_capped_at_3_and_no_other():
+    w, learner, stats = credited([0.0] * 16, 12, lost=14)
+    t, p = 14 - 2 - learner.burn, math.exp(-1)
+    assert float(stats["lost"]) > 0 and bool((w[t] < 0).all()) and bool((w[:t] > 0).all()) and bool((w[t + 1:] > 0).all())
+    assert abs(float(w[t - 1, 0] - w[t, 0]) - 3 * p / (1 - p)) < 0.25 and torch.allclose(w[t], w[t, :1].expand_as(w[t]))
 
 
 def test_the_two_pads_the_pipeline_discards_before_a_new_game_get_no_actor_weight_and_no_say_in_sigma():
