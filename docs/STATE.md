@@ -1,4 +1,4 @@
-# State (2026-10-05 morning CDT)
+# State (2026-10-05 night CDT)
 
 Goal and rules: AGENTS.md. History by tag: `pre-replay-2026-10-03` (one network + PPO), `pre-one-2026-10-03` (chains, judges,
 programs), older `pre-coins-2026-09-29`, `pre-trim-2026-09-28`, `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`.
@@ -6,7 +6,8 @@ Branch `review` is the system described here.
 Stars taken by the general architecture so far: 0. Since run n1 (2026-10-05) the agent goes from power-on through the castle,
 the painting and the star select into Bob-omb Battlefield and to the Chain Chomp by itself, about five minutes after each
 game over, with no telemetry in the loop; before that night the count of course entries was 1. The bar (the same code takes
-all 120 stars given enough compute) is NOT met: it has not pounded the Chain Chomp's post once.
+all 120 stars given enough compute) is NOT met: in 22.5 hours it hit the post twice (about 1,100 pounds an hour landed up to
+400 units away) and never climbed above the first stretch of the mountain path.
 
 ## Owner's ruling (2026-10-04 night)
 Priors are allowed and must be used: System 2's general intelligence drives play, reliably, with its full output flowing into
@@ -20,10 +21,24 @@ Every env is reviewed in windows of at most 120 s (40-48 key frames in time orde
 4 calls in flight; a finished window waits for a free call). Per key frame System 2 returns the place, `togo` (seconds a
 competent player still needs for the next objective), a state, and the pad it would press: stick (8 directions, none, or
 unknown), tilt (full or half) and buttons.
-- Reward: Phi (MLP on the frozen CLS) is trained on within-review pair differences of togo plus a tenth of the absolute
-  error; the progress stream pays the decrease of Phi between consecutive ticks (zero across a process start and at a star
-  tick; a death costs the time it loses), from a copy of Phi refreshed every 120 s once 480 labels exist. System 2 arm:
-  stars + 0.3 novelty + progress. Stars-only arm: stars.
+- Reward (direct credit, from 2026-10-05 22:35): per key frame System 2 also returns `credit`, the seconds by which the
+  player's own actions since the previous key frame brought the objective closer (negative for ground lost, 0 when nothing
+  changed or it cannot tell). `Replay.credit` spreads credit/100 evenly over exactly the ticks of that interval in the
+  replay ring (a closer review's finer credits win over a regular review's), and that column is the progress stream's
+  reward; hot sampling draws star ticks and credited ticks in equal shares. Nothing stands between System 2's hindsight
+  judgement and the critic. Until 22:35 the reward was the decrease of Phi, an MLP on the frozen CLS trained on togo
+  differences: it carried scene-scale progress (castle -> course) and nothing at the scale of one action (the one post hit
+  System 2 saw in 22 hours was one label in 214k; on the lawn below the mountain Phi was flat, 92-99 on every frame of a
+  5-minute piece). Astra and Sol, asked independently, both put the fix here. System 2 arm: stars + 0.3 novelty +
+  progress. Stars-only arm: stars. A review built under an older coach's note pays nothing; credits already in the ring
+  stay until the ring overwrites them (34 min).
+- The coach's note (from 17:50): every stored review is remembered for 3 hours (seconds, places, togo, events, next). Once an
+  hour, or at once when the star count changes, System 2 reads a digest of its own reviews (hours played, the previous note,
+  togo per hour, the 30 most visited places, event kinds, samples) and writes a note naming the objective; it is shown at the
+  top of every later review. A switch starts a label epoch: the advice head and the closer threshold use the new epoch
+  only. In run n1 the first note (2 min after resume) switched from the Chomp's post to the summit with tactics; two hours
+  later, after one flat hour at the mountain's foot, it switched back. The coach has no sense of how long this learner
+  needs; the digest gives it no learning-side information.
 - Advice: the advised pads are a permanent label column; a head on the frozen CLS is trained on every label ever, buttons
   weighted by the square root of their inverse frequency, and on every tick the System 2 arm's half of the actor batch gets
   the cross-entropy between a frozen copy of that head and the actor's next-pad distribution (belief detached). Measured
@@ -60,19 +75,26 @@ half tilt: 1%); four hours at the Chain Chomp's post without a pound (closer rev
 expired with the replay ring and the rare ones (Z above the post: 22 labels in 13 hours) never reached the actor (the advice
 head, from 12:57).
 There is no save file before the first star, so every restart of the run puts Mario back outside the castle.
-Open at the time of writing: the ground pound of the post. System 2's plan (in its own `next` text) is the star behind the
-Chain Chomp's gate, not King Bob-omb; its togo is lowest (9-20 s) at the post and Mario is hit there again and again.
+Stopped 21:52 after 22.5 h (0 stars; `runs/n1/ck/stop7` is the checkpoint before direct credit) and resumed 22:35 with direct
+credit (`runs/n1/credit.py` measures it: credits per hour, pound landings within 100 units of the post, ticks above 1,500 in
+the course with the entry transition excluded). System 2 saw 34% of the play (5,050 reviews, 816 closer). The summit epoch
+(17.2-19.2 h) put the agent at the mountain's foot: about a minute above height 1,500 across 24 envs in 4 hours, max 1,755.
+Heights read from the traces must exclude 15 s after a level change: the course-entry camera reports 1,746.
 
 ## What still caps the code
-1. Phi and the advice see one frame (CLS) or the 80-tick belief, not the objective: with more than one star the same view
-   needs different actions. Both need the star ledger / chosen objective as input (Astra and Sol, same point).
+1. The advice head sees one frame (CLS), the critics the 80-tick belief, neither the objective: with more than one star
+   the same view needs different actions; the coach's note names the objective but nothing in the network reads it.
+   A switch of objective today restarts the advice epoch and leaves stale credits in the ring.
+1b. Credit reaches only reviewed ticks (a third of the play at 4 calls in flight) at key-frame resolution (2-3 s; 0.3 s in
+   closer reviews); the rest of the play has no progress reward. More calls in flight buy coverage at about 2% of the
+   Codex week per 465 reviews.
 2. Nothing returns practice to the frontier after a death except the 10 s horizons of the progress and novelty streams.
 3. The model-based planner (slice 2, branch `worktree-agent-a814aa418c6c102fa`, not merged) failed its model gate; in the
    follow-up M1 the residual-CLS arm passed the 90-minute checks (k=16 margin 0.0248) before M1 was stopped. A lead, not a
    result; the branch stays until the owner decides.
 4. The star sensor: without `--s2` the student reader pays directly and invents stars; it cannot read 100+; its calibration
    frames came from hand-made save files (owner's decision pending).
-5. System 2 runs on a weekly API meter (about 2% of the week per 465 reviews; n1 will use roughly 15-20%).
+5. System 2 runs on a weekly API meter (about 2% of the week per 465 reviews; n1 used 1.3 points an hour).
 6. Memory and perception: 80-tick training windows, PCA fitted once, no trainable pixel path. The advice term must not
    train the belief at weight 1: eight minutes of it took the GRU from 0 to 14% saturated units and the actor from 6% to 46%
    dormant units (run n1, 12:45; rolled back).
