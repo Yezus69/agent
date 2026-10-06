@@ -84,10 +84,19 @@ Direct credit, 2026-10-06 00:00-05:12 (stopped, `ck/stop8`): the coach, now show
 summit for five consecutive notes and named the bridge falls as the blocker. System 2's credit at the bridge is clean:
 frames with a fall -12.9 s (97% negative, 1,186 of them in 4 h), frames with a crossing +4.4 s (98% positive), other
 bridge frames +0.6. The agent still fell about 300 times an hour, flat, for 4.5 hours; heights 1,050-1,300; net credit
-per hour negative. System 2 is not the bottleneck for this skill; the learner is. Next: an offline check on the saved ring
-(train on the fixed credited data, measure whether the actor separates the fall intervals from the crossing intervals),
-before any further live mechanism. Candidates: critics train only on the 17% of rows with a held pad (`option_rows`), so
-the per-tick play never trains them; exp(advantage) weights cannot push away from a bad pad.
+per hour negative. System 2 is not the bottleneck for this skill; the learner is.
+The offline bench (`runs/n1/offline.py`: refill the saved ring once, 7 min, then any learner variant at 5.8 updates/s,
+measuring the explore actor's log-probability of the logged pad on fall / crossing / neutral ticks) found the defect in
+15 minutes per variant: the actor's regression weights exp(advantage) are never negative, so the pads that fell off the
+bridge were cloned almost as fast as the pads that crossed (-2.86 -> -1.80 vs -2.07 -> -1.17 in 1,000 updates; weight on
+fall ticks 0.44 -> 0.81 as the critic learned the fall and the advantage went to zero). Four replacements failed on the
+bench: unlikelihood on the joint pad probability is inert (p/(1-p) at p = 0.05); per-factor unlikelihood on every
+negative-advantage tick and a signed policy gradient both collapse the actor (half of all ticks carry a negative
+advantage by construction; 120x replay compounds it); regressing to the critics' softmax over 17 candidates is uniform
+(the critics cannot rank single pads at one state). The one that passes, 628c77e: the positive regression unchanged plus
+a per-factor unlikelihood push-down only on the ticks System 2 credited a loss, weighted by the loss in sigma units
+capped at 3: fall pads -2.70 -> -3.77, crossing pads -2.12 -> -1.29, entropy 1.70, no dormant or saturated units. Live
+from 07:24; `runs/n1/falls.py <minute>` counts falls, crossings, mountain events and net credit per hour.
 
 ## What still caps the code
 1. The advice head sees one frame (CLS), the critics the 80-tick belief, neither the objective: with more than one star
