@@ -184,12 +184,47 @@ grounds while the control's are not (n3's failure); at 3 hours own-command accom
   stick temperature 1.0 / 0.5 / 0.25 -> time in the course 7.8% / 33% / 37%, envs reaching Bob-omb 6 / 11 / 12 of 12,
   bridge entries 6 / 33 / 50 (crossed 2 / 5 / 12), ticks near the post 445 / 2838 / 3801. The policy's mode knows the
   way; per-tick sampling at temperature 1 threw it away, and the learner imitated that noise.
-- Run n7 (started 10:16, 240 min, all on GPU 2, `runs/n7/launch.sh`, frozen code `/home/yezus/agent-n7` at 9f6747f): n4's
-  09:02 state, the told/comply code, per-env stick temperature spread 1.0 -> 0.2 over 24 envs (`--temp 1.0,0.2`).
-  Pre-registered against n4's resume (temperature 1, same state, running until about 13:40) and n6 (told, temperature 1,
-  from 13:40): in-run time in the course and bridge entries per hour at least 3x n4's resume from the first hour; at the
-  end, a frozen test at temperature 1 shows the network itself sharpened (course share above n4_end's 7.8% on the same
-  seeds). Kill: in-run course share below n4's resume after 1 h.
+- Run n7 (per-env stick temperatures 1.0 -> 0.2, n4's 09:02 state) stopped after 32 min (10:48; network in
+  `runs/n7/policy.pt`): its first half hour had 22% of time in the course and 20 bridge entries against 10-17% and 0-4 for
+  n4's resume, as colder actors must; but the learned stick entropy fell to 1.0 (n4: 1.99) within 12 minutes while its
+  self-imitation loss fell 2.4 -> 0.5: the network takes on the actors' temperature by copying its own pads. A knob, not
+  learning; the panel below rejected temperature ladders.
+
+## First-principles panel and the credit defect (2026-10-15 late morning)
+The owner asked for first principles and for the OpenAI models in the loop. Blind round (GPT-6 Astra, GPT-6.1 Sol, an Opus
+agent; my position written first), then cross rounds on each result; answers in the session scratchpad `fp/`.
+- Shared verdict on what caps the system at any compute: the actor's targets do not select (unweighted self-imitation
+  under phrases and frame goals, advice mimicry, unlikelihood push-away: their fixed point is the current behaviour);
+  experience does not accumulate (the ring overwrites at `t % cap`, under an hour of play); Astra and Sol: System 2's credit
+  is not a potential difference (shaping must be gamma*Phi' - Phi); all three: goal selection and termination are not
+  learned from outcomes, and the PCA basis is fixed on castle patches; Opus: System 2 sees a quarter of play and the fleet
+  is held to 355 of its 8,600 env-ticks/s. Corrections to my facts: 1,100 pounds an hour was course-wide; 21% own vs 27%
+  rotated mixes different command sets (only within-env crossover measures following); told AUC 0.64 vs 0.45 is 1.7 s.e.
+- Test 1 (`runs/n8`, scratchpad `drift/arms.py`): n4's 09:02 network, learner and optimizer, n4's last 12k-tick ring,
+  1,500 updates each; current actor loss vs AWR only vs AWR with advantages shuffled across windows. Frozen from power-on,
+  temperature 1, 30 min, 24 envs thinker off and 12 on: course 5.1 / 2.8 / 2.7% off, 0 / 0 / 1.2% on, 3 of 24 envs reach
+  the course in every arm; gate (doubling vs both controls) missed.
+- The credit defect (found by Astra and Sol independently, confirmed on the real function): `credit()` gave the pad logged
+  at t the advantage from t+1 (6e84bfb, 2026-10-03, for the one-tick-late execution), but the belief at t+1 takes that pad
+  as input, so the baseline already held its effect; with an exact critic the actor's advantage was 0 for every pad (toy:
+  +0.000 for both actions, decision-aligned +/-0.495). Every run since n1 trained on cancelled credit; `obey()` too. Fixed
+  on branch `credit` (25ddd06, slice `[:tr]`, regression test). Gate 2 (same protocol, AWR only: old alignment, corrected,
+  corrected with shuffled advantages; 48 paired seeds thinker off, 12 on): reached the course 5 / 1 / 5 of 48, course
+  1.6 / 0.16 / 2.1%; corrected minus old -0.014 (95% -0.030..+0.001); failed. Power-on gates at temperature 1 measure castle
+  escape (90-100% of time on the grounds) and have little power.
+- Credit validity (scratchpad `drift/probe.py`, corrected credit, n4's ring): the std of gamma*V(next belief) over 16
+  alternative pads divided by the RMS of the decision-aligned advantage, per stream task / goal / explore / prog: 1.5 /
+  3.8 / 2.5 / 0.2%; Sol's direct check of Q(y, a) over alternatives: 1.5 / 3.0 / 2.5 / 0.14%. Even aligned, almost all of
+  each per-tick advantage is independent of the pad credited. Astra and Sol: next is a within-belief improvement operator
+  (alternatives scored by the critic, KL-constrained, MPO), gated by a critic-free measurement of how much the logged pad
+  predicts the outcome beyond the belief (validated share S, held-out envs, action-shuffled control); Opus: hindsight
+  goal-conditioned values with short subgoals. The measurement runs now (both targets, single pad and 10-pad block).
+- Lifetime experience store (branch `mem`, built by Sol, reviewed by Astra, fix round f67d815, not merged): cap becomes the
+  lifetime budget, tok/cls/h env-major on NVMe read with threaded pread (cold fetch 47 ms p50, 61 ms p95), HOST columns in
+  RAM and persisted, vocabulary persisted before ids are published, idempotent payment recovery. Its controller-latency
+  benchmark needs an idle machine.
+- The live test of the credit fix is the compliance session's (n6a fix only vs n6 fix + told, n4's 09:02 state, 4090s
+  after n4's resume ends); this session starts no live run.
 
 ## Next increments (design workflow 2026-10-15 04:00: three independent designs, adversarial synthesis; my additions)
 1. Built 2026-10-15 morning (07c47d2): an honest goal critic and a compliance reward (how it works: above). Offline
