@@ -86,6 +86,8 @@ def arguments():
     p.add_argument("--rotate", type=int, default=0, help="control: the last k envs are shown the command of the env k places before them instead of their own")
     p.add_argument("--blank", type=int, default=0, help="control: the k envs before the rotated ones are shown no command")
     p.add_argument("--hz", type=float, default=0.0, help="lock-step ticks per second at most (0: as fast as it goes); paces a run without a learner")
+    p.add_argument("--cycle", help="evaluation: '|'-separated phrases (empty = no command); env i shows phrase (i + ticks // --period) mod count, never terminated")
+    p.add_argument("--period", type=int, default=6000, help="ticks each env keeps one --cycle phrase")
     p.add_argument("--reached", type=float, default=0.02, help="a command is done when the goal critic's value of reaching it rises above minus this (0.02 = about two ticks away; the critic learns -0.01 just after arrival); the env then plays explore mode until System 2's next goal")
     p.add_argument("--dyn", type=float, default=1.0, help="weight of the world-model loss (0 skips it)")
     p.add_argument("--local", help="OpenAI-compatible chat URL of a local VLM that does the reviews instead of the hosted System 2")
@@ -142,12 +144,14 @@ if __name__ == "__main__":
             sys.exit(f"policy factors {net.factors} != adapter factors {factors}")
         novelty = replay = learner = review = words = None
         game = load("sm64")
-        if args.review:
-            from couch.agent.review import Review
-            from couch.agent.s2 import S2, Local
+        if args.review or args.cycle:
             from couch.agent.words import Words
 
             words = Words("cuda")
+        if args.review:
+            from couch.agent.review import Review
+            from couch.agent.s2 import S2, Local
+
             s2 = Local(args.local, log=str(run / "reviews.jsonl"), workers=args.flight + 2) if args.local else S2(log=str(run / "reviews.jsonl"), workers=4, timeout=300.0)
             (run / "archive").mkdir(exist_ok=True)
             review = Review(s2, game["brief"], n, args.buttons.split(","), span=args.span, shuffle=args.shuffle_review, flight=args.flight, seed=args.seed, words=words, archive=run / "archive")
@@ -181,7 +185,7 @@ if __name__ == "__main__":
         reward = Reward(n, Reader(args.reader), game["counters"], run / "ledger.json", relabel)
         fly(env, run, args.minutes, net, reward, novelty, learner, replay, review, goals=args.goals, task_envs=args.task_envs, pick=args.pick, direct=args.direct, commit=args.commit, near=args.near,
             shuffle_goals=args.shuffle_goals, min_ratio=0.0 if args.realtime else args.min_ratio, save=args.learn, seed=args.seed, film=args.film, stride=args.stride,
-            pipe=not args.no_pipe and not args.realtime, retain=args.retain, disk_min=args.disk_min, watch=watch, spent=ck["clock"]["seconds"] if resume else 0.0, labels=ck.get("labels"), words=words, rotate=args.rotate, blank=args.blank, hz=args.hz, reached=args.reached)
+            pipe=not args.no_pipe and not args.realtime, retain=args.retain, disk_min=args.disk_min, watch=watch, spent=ck["clock"]["seconds"] if resume else 0.0, labels=ck.get("labels"), words=words, rotate=args.rotate, blank=args.blank, hz=args.hz, reached=args.reached, cycle=tuple(args.cycle.split("|")) if args.cycle else (), period=args.period)
     finally:
         watch.close()
         env.close()
