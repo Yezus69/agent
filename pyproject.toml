@@ -7,10 +7,10 @@ name = "couch"
 version = "0.1.0"
 description = "Pixels-and-controller game agents: adapters, fleet, measurement harness and learners."
 readme = "docs/STATE.md"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 dependencies = [
     "numpy>=1.24",
-    "opencv-python>=4.8",
+    "opencv-python-headless>=4.8",
     "Pillow>=10",
     "PyYAML>=6,<7",
     "jsonschema>=4",
@@ -36,7 +36,7 @@ pythonpath = ["."]
 
 [tool.ruff]
 line-length = 120
-target-version = "py310"
+target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]

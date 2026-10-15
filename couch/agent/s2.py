@@ -1,7 +1,8 @@
-import glob
 import json
 import os
 import re
+import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -18,10 +19,7 @@ QUIET = "You are System 2 of a game-playing agent. Answer only with the requeste
 
 
 def binary():
-    found = glob.glob(os.path.expandvars(r"%LOCALAPPDATA%\OpenAI\Codex\bin\*\codex.exe"))
-    if not found:
-        raise FileNotFoundError("codex.exe")
-    return max(found, key=os.path.getmtime)
+    return shutil.which("codex") or str(Path.home() / ".local" / "bin" / "codex")
 
 
 def parse(text):
@@ -57,7 +55,7 @@ class S2:
                 f.unlink()
             except OSError:
                 pass
-        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1, env=env)
+        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1, env=env, start_new_session=True)
         self.n, self.calls, self.turns = 0, {}, {}
         threading.Thread(target=self.read, args=(self.p, self.calls, self.turns), daemon=True).start()
         self.rpc("initialize", {"clientInfo": {"name": "couch-s2", "version": "1"}}).result(60)
@@ -185,4 +183,9 @@ class S2:
     def close(self, final=True):
         self.closed = final
         if self.p.poll() is None:
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.p.pid)], capture_output=True)
+            os.killpg(self.p.pid, signal.SIGTERM)
+            try:
+                self.p.wait(5)
+            except subprocess.TimeoutExpired:
+                os.killpg(self.p.pid, signal.SIGKILL)
+                self.p.wait(5)

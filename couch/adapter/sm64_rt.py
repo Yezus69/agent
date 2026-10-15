@@ -16,7 +16,7 @@ EXE = STRICT_EXE
 PAD_BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
 RECORD = struct.Struct("!4sHHIQbbHQ")
 VERSION = 5
-HEADER = struct.Struct("!4sHHIIHHHH7QIIQHHfffIHHHHf")
+HEADER = struct.Struct("!4sHHIIHHHH7QIIQhhfffIhhhHf")
 META = (
     "frame_seq", "game_tick", "applied_action_seq", "capture_ns", "deadline_ns",
     "missed_actions", "missed_deadlines", "star_count", "judge_flags", "progress_count",
@@ -29,7 +29,7 @@ TELEM = np.dtype([("stars", "<u4"), ("flags", "<u4"), ("progress", "<u8"), ("lev
 class RtGame:
     def __init__(
         self, instance_dir, seed, framebuffer=(320, 240), prefix=(30, 100),
-        buttons=PAD_BUTTONS, dxgi_adapter=0, exe=EXE, start=True,
+        buttons=PAD_BUTTONS, gpu=0, exe=EXE, start=True,
     ):
         if len(prefix) != 2 or not 0 <= prefix[0] <= prefix[1]:
             raise ValueError("prefix must be a nonnegative inclusive range")
@@ -49,7 +49,7 @@ class RtGame:
         try:
             Sm64.__init__(
                 self.sim, instance_dir, seed, executable=exe, framebuffer=framebuffer,
-                exclusive=False, dxgi_adapter=dxgi_adapter,
+                exclusive=False, gpu=gpu,
             )
             rng = np.random.default_rng(seed)
             for _ in range(int(rng.integers(prefix[0], prefix[1] + 1))):
@@ -182,11 +182,11 @@ class RtGame:
 
 class RtFleet:
     def __init__(
-        self, n, run_dir, seed, tick_hz=10, framebuffer=(320, 240), adapters=(0,),
+        self, n, run_dir, seed, tick_hz=10, framebuffer=(320, 240), gpus=(0,),
         prefix=(30, 100), buttons=PAD_BUTTONS, exe=EXE,
     ):
-        if n < 1 or int(n) != n or not adapters or not 10 <= tick_hz <= 30:
-            raise ValueError("need n >= 1, adapters, 10 <= tick_hz <= 30")
+        if n < 1 or int(n) != n or not gpus or not 10 <= tick_hz <= 30:
+            raise ValueError("need n >= 1, gpus, 10 <= tick_hz <= 30")
         self.n, self.buttons = int(n), tuple(buttons)
         self.factors, self.frame_hw = [25] + [2] * len(buttons), tuple(framebuffer[::-1])
         self._masks = np.array([MASKS[BUTTONS.index(b)] for b in buttons], np.int64)
@@ -194,7 +194,7 @@ class RtFleet:
             raise ValueError("buttons must be distinct")
         self._sticks = np.array([stick_xy(i) for i in range(25)], np.int64)
         self._seed, self._hz = seed, tick_hz
-        self._framebuffer, self._adapters = framebuffer, adapters
+        self._framebuffer, self._gpus = framebuffer, gpus
         self._prefix, self._exe = prefix, exe
         Path(run_dir).mkdir(parents=True, exist_ok=True)
         self._dir = Path(run_dir)
@@ -251,7 +251,7 @@ class RtFleet:
         return RtGame(
             self._dir / f"sim{i}", (self._seed + (i << 16) + int(self._restarts[i])) & 0xFFFFFFFF,
             framebuffer=self._framebuffer, prefix=self._prefix, buttons=self.buttons,
-            dxgi_adapter=self._adapters[i % len(self._adapters)], exe=self._exe, start=start,
+            gpu=self._gpus[i % len(self._gpus)], exe=self._exe, start=start,
         )
 
     def _restart(self, i, game):

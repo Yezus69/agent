@@ -64,14 +64,14 @@ def games(monkeypatch):
     monkeypatch.setattr(
         m.subprocess,
         "Popen",
-        lambda cmd, cwd, env, stdout, stderr: games.append(FakeGame(int(env["SM64_RL_PORT"]))) or games[-1],
+        lambda cmd, cwd, env, stdout, stderr, preexec_fn: games.append(FakeGame(int(env["SM64_RL_PORT"]))) or games[-1],
     )
     return games
 
 
 @pytest.fixture
 def game(games, tmp_path):
-    proc = m.Sm64Process(tmp_path, seed=7, executable=tmp_path / "sm64.us.strict.exe", connect_timeout=5.0)
+    proc = m.Sm64Process(tmp_path, seed=7, executable=tmp_path / "sm64.us.strict", connect_timeout=5.0)
     proc.start()
     yield proc, games[0]
     proc.close()
@@ -79,7 +79,7 @@ def game(games, tmp_path):
 
 @pytest.fixture
 def adapter(games, tmp_path):
-    ad = Sm64(tmp_path, seed=7, executable=tmp_path / "sm64.us.strict.exe")
+    ad = Sm64(tmp_path, seed=7, executable=tmp_path / "sm64.us.strict")
     yield ad, games
     ad.close()
 
@@ -252,7 +252,7 @@ def test_live_smoke(tmp_path):
         acks = ad.acks()
         assert len(acks) == 30 and acks[0].release_ns == acks[0].apply_ns + 2 * 100_000_000 // 3
         assert [a.apply_ns for a in acks] == [frame_ns(i) for i in ids[:-1]]
-        assert len(ad.telem) == 24
+        assert len(ad.telem) == ad.proc.telem_bytes == 64
         print(f"boot {boot_s:.2f}s tick {ms:.2f}ms")
     finally:
         ad.close()
@@ -305,13 +305,13 @@ def lockstep(tmp_path, monkeypatch):
             self.closed = True
 
     monkeypatch.setattr(fl, "Sm64", Sim)
-    monkeypatch.setattr(fl.mp, "Process", threading.Thread)
+    monkeypatch.setattr(fl.CTX, "Process", threading.Thread)
     monkeypatch.setattr(fl.sm64_process, "artifact", lambda exe: {"telem_bytes": fl.TELEM.itemsize})
     monkeypatch.setattr(fl.sm64_process, "kill_children_with_parent", lambda: None)
     monkeypatch.setattr(fl.sm64_process, "PORTS", None)
 
     def make(shards=1, prefix=(1, 1)):
-        fleet = fl.make(2, tmp_path, 7, shards=shards, framebuffer=(6, 4), adapters=(0,), prefix=prefix)
+        fleet = fl.make(2, tmp_path, 7, shards=shards, framebuffer=(6, 4), gpus=(0,), prefix=prefix)
         fleets.append(fleet)
         return fleet
 
@@ -394,7 +394,7 @@ def test_second_fleet_reuses_directories_across_shards_and_start_factor(lockstep
 def test_fleet_start_reaches_game(games, tmp_path):
     from couch.adapter.fleet import Fleet
 
-    fleet = Fleet(1, tmp_path, 0, exe=tmp_path / "sm64.us.strict.exe")
+    fleet = Fleet(1, tmp_path, 0, exe=tmp_path / "sm64.us.strict")
     try:
         action = pad(START=2)[None]
         fleet.step(action)

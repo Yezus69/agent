@@ -49,7 +49,7 @@ def arguments():
     p.add_argument("--shards", type=int, default=4)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--buttons", default="A,B,Z,C_LEFT,C_RIGHT,C_UP,C_DOWN,START")
-    p.add_argument("--adapters", default="0")
+    p.add_argument("--gpus", default="0", help="GPUs the games render on (CUDA device indices, round-robin over envs)")
     p.add_argument("--realtime", action="store_true")
     p.add_argument("--no-pipe", action="store_true")
     p.add_argument("--policy", help="checkpoint whose network and labels to start from (a migration or an evaluation); fresh weights when absent")
@@ -86,7 +86,7 @@ def arguments():
 
 
 def make_env(args, run):
-    kw = {"buttons": tuple(args.buttons.split(",")), "adapters": tuple(int(a) for a in args.adapters.split(","))}
+    kw = {"buttons": tuple(args.buttons.split(",")), "gpus": tuple(int(a) for a in args.gpus.split(","))}
     if args.realtime:
         from couch.adapter.sm64_rt import RtFleet
 

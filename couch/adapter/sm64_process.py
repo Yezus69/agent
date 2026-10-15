@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import ctypes
+import fcntl
 import hashlib
 import json
 import os
+import signal
 import socket
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -14,10 +16,11 @@ from pathlib import Path
 import numpy as np
 
 REPO = Path(__file__).resolve().parents[2]
-STRICT_EXE = REPO / "binaries" / "v3" / ("sm64.us.strict.exe" if sys.platform.startswith("win") else "sm64.us.strict")
+STRICT_EXE = REPO / "binaries" / "sm64.us.strict"
 TELEM_BYTES = {"TELEMv1": 24, "TELEMv2": 64}
 _PORTS, _PORT_LOCK = set(), threading.Lock()
 PORTS = None
+PR_SET_PDEATHSIG = 1
 
 
 class Sm64BridgeError(RuntimeError):
@@ -54,23 +57,6 @@ class _SocketReader:
 
 
 def _lease():
-    if sys.platform.startswith("win"):
-        import ctypes
-
-        k = ctypes.WinDLL("kernel32", use_last_error=True)
-        k.CreateMutexW.argtypes = (ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p)
-        k.CreateMutexW.restype = ctypes.c_void_p
-        k.CloseHandle.argtypes = (ctypes.c_void_p,)
-        ctypes.set_last_error(0)
-        handle = k.CreateMutexW(None, False, "Local\\sm64rl-single-native-process")
-        if not handle:
-            raise Sm64BridgeError("failed to create the SM64 singleton lease")
-        if ctypes.get_last_error() == 183:
-            k.CloseHandle(handle)
-            raise Sm64BridgeError("another SM64 process is already active")
-        return lambda: k.CloseHandle(handle)
-    import fcntl
-
     fd = os.open(Path(tempfile.gettempdir()) / "sm64rl-single-native-process.lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -86,22 +72,12 @@ def _lease():
 
 
 def kill_children_with_parent():
-    if not sys.platform.startswith("win"):
-        return
-    import ctypes
-
-    k = ctypes.WinDLL("kernel32", use_last_error=True)
-    k.CreateJobObjectW.restype = k.GetCurrentProcess.restype = ctypes.c_void_p
-    k.SetInformationJobObject.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
-    k.AssignProcessToJobObject.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
-    job, info = k.CreateJobObjectW(None, None), (ctypes.c_uint32 * 36)()
-    info[4] = 0x2000
-    if not (k.SetInformationJobObject(job, 9, info, 144) and k.AssignProcessToJobObject(job, k.GetCurrentProcess())):
-        raise Sm64BridgeError(f"job object failed: {ctypes.get_last_error()}")
+    if ctypes.CDLL("libc.so.6", use_errno=True).prctl(PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0):
+        raise Sm64BridgeError(f"prctl failed: {ctypes.get_errno()}")
 
 
 def artifact(exe: Path) -> dict:
-    manifest = json.loads((exe.parent / "manifest.json").read_text(encoding="utf-8-sig"))
+    manifest = json.loads((exe.parent / "manifest.json").read_text())
     return next(a for a in manifest["artifacts"] if a["file"] == exe.name)
 
 
@@ -120,7 +96,7 @@ class Sm64Process:
         visible: bool = False,
         connect_timeout: float = 300.0,
         exclusive: bool = True,
-        dxgi_adapter: int | None = None,
+        gpu: int | None = None,
     ) -> None:
         w, h = framebuffer
         if not (64 <= w <= 640 and 48 <= h <= 360):
@@ -134,7 +110,7 @@ class Sm64Process:
         self.visible = visible
         self.connect_timeout = connect_timeout
         self.exclusive = exclusive
-        self.dxgi_adapter = dxgi_adapter
+        self.gpu = gpu
         self.proc = None
         self.sock = None
         self.telem = b""
@@ -173,11 +149,12 @@ class Sm64Process:
                 "SM64_RL_NO_AUDIO": "1",
                 "SM64_RL_WINDOW": f"{self.framebuffer[0]}x{self.framebuffer[1]}",
             }
-            if self.dxgi_adapter is not None:
-                env["SM64_DXGI_ADAPTER"] = str(self.dxgi_adapter)
+            if self.gpu is not None:
+                env["SM64_RL_GPU"] = str(self.gpu)
             self._log = open(self.instance_dir / "sm64.log", "w", encoding="utf-8")
             self.proc = subprocess.Popen(
-                [str(self.executable)], cwd=str(self.instance_dir), env=env, stdout=self._log, stderr=subprocess.STDOUT
+                [str(self.executable)], cwd=str(self.instance_dir), env=env, stdout=self._log, stderr=subprocess.STDOUT,
+                preexec_fn=kill_children_with_parent,
             )
             deadline = time.monotonic() + self.connect_timeout
             while True:

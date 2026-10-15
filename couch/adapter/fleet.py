@@ -38,10 +38,11 @@ TELEM2 = np.dtype(
 )
 TELEMS = {d.itemsize: d for d in (TELEM, TELEM2)}
 SAVE = "sm64_save_file.bin"
+CTX = mp.get_context("spawn")
 
 
 class Fleet:
-    def __init__(self, n, run_dir, seed, framebuffer=(320, 240), adapters=(None,), exe=sm64_process.STRICT_EXE, first=0):
+    def __init__(self, n, run_dir, seed, framebuffer=(320, 240), gpus=(None,), exe=sm64_process.STRICT_EXE, first=0):
         self.n = n
         self.factors = [25] + [3] * 14
         self.pool = ThreadPoolExecutor(n)
@@ -53,7 +54,7 @@ class Fleet:
                     exe,
                     framebuffer=framebuffer,
                     exclusive=False,
-                    dxgi_adapter=adapters[i % len(adapters)],
+                    gpu=gpus[i % len(gpus)],
                 ),
                 range(n),
             )
@@ -91,17 +92,17 @@ def _views(fb, tb, ab, db, n, hw):
     )
 
 
-def _work(k, lo, hi, n, run_dir, seed, framebuffer, adapters, exe, prefix, cols, factors, bufs, conn):
+def _work(k, lo, hi, n, run_dir, seed, framebuffer, gpus, exe, prefix, cols, factors, bufs, conn):
     sm64_process.kill_children_with_parent()
     sm64_process.PORTS = itertools.cycle([20000 + 1000 * k + (os.getpid() + j) % 1000 for j in range(1000)])
     frames, telem, acts, dones = _views(*bufs, n, framebuffer[::-1])
     rng, m = np.random.default_rng([seed, k]), hi - lo
-    adapters = tuple(adapters[(lo + j) % len(adapters)] for j in range(len(adapters)))
+    gpus = tuple(gpus[(lo + j) % len(gpus)] for j in range(len(gpus)))
     full = np.zeros((m, 15), np.int64)
 
     def boot(restarts):
         t0 = time.perf_counter()
-        fleet = Fleet(m, run_dir, seed + (lo << 16) + restarts, framebuffer, adapters, exe, first=lo)
+        fleet = Fleet(m, run_dir, seed + (lo << 16) + restarts, framebuffer, gpus, exe, first=lo)
         ks = rng.integers(prefix[0], prefix[1] + 1, m)
         a = np.zeros((prefix[1], m, 15), np.int64)
         a[:, :, cols] = rng.integers(0, factors, (prefix[1], m, len(factors)))
@@ -161,7 +162,7 @@ class ShardedFleet:
         seed,
         shards,
         framebuffer=(320, 240),
-        adapters=(2,),
+        gpus=(0,),
         prefix=(30, 100),
         buttons=("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START"),
         exe=sm64_process.STRICT_EXE,
@@ -180,8 +181,8 @@ class ShardedFleet:
         self.conns, self.procs = [], []
         for k, (lo, hi) in enumerate(zip(self.cuts[:-1], self.cuts[1:])):
             a, b = mp.Pipe()
-            args = (k, lo, hi, n, str(run_dir), seed, framebuffer, adapters, exe, prefix, cols, self.factors, bufs, b)
-            p = mp.Process(target=_work, args=args, daemon=True)
+            args = (k, lo, hi, n, str(run_dir), seed, framebuffer, gpus, exe, prefix, cols, self.factors, bufs, b)
+            p = CTX.Process(target=_work, args=args, daemon=True)
             p.start()
             self.conns.append(a)
             self.procs.append(p)
