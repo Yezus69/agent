@@ -1,4 +1,4 @@
-# State (2026-10-15 morning CDT, second session on the Linux workstation)
+# State (2026-10-15 07:30 CDT, second session on the Linux workstation)
 
 Goal and rules: AGENTS.md. History by tag: `pre-replay-2026-10-03` (one network + PPO), `pre-one-2026-10-03` (chains, judges,
 programs), older `pre-coins-2026-09-29`, `pre-trim-2026-09-28`, `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`.
@@ -132,7 +132,18 @@ RESULTS (frozen copies of the n4 network, same seeds within each test, from powe
   phrases were not told apart (moat time 16.0% vs 16.3%; 12.3% with no command).
 - Bridge crossover at 75 min (`runs/n2e/x4a`): crossings per bridge entry 3/9 under "cross the wooden bridge", 1/6 under
   "fall into the trench", 0/12 with none: the right order, too few entries to claim (cross vs none p about 0.06).
-PAIRED (to fill)
+- Seed-paired test at 150 min (`runs/n2e/p4`, own / none / half rotated): time moving in the course own 0.21, none 0.10;
+  own >= none on 8 of 12 seeds (5 higher, 3 both zero, 4 lower), mean +0.12: commands no longer cost navigation as in
+  goal mode (n2: lower on 9 of 12). But the post targeting is gone (time on the post top: own 0, none 8 ticks). The test
+  is dominated by whether an env escapes the castle grounds at all, which is close to a coin flip: the same seed under
+  the same condition in two processes gave 0.66 and 0.0. From-power-on tests need far more env-hours, or a skill that
+  gets out of the moat, before they can resolve effects below about 0.15.
+- In-run (`scripts/score_bob.py runs/n4 --task 2 --rotate 6`, first 2.5 h): own-command envs spent less time moving in
+  the course than rotated ones (0.13 / 0.16 / 0.09 against 0.20 / 0.25 / 0.22 per hour) and far more near the post (61
+  against 32 ticks per env in hour 0, on the top 41 against 1); no hit, no star. n4 runs to about 09:04, then
+  `runs/n4/resume.sh` resumes it for 240 minutes (stop both with `touch runs/n4/STOP`).
+Against the pre-registration: navigation kept (met, weakly); post targeting kept (failed); bridge crossover (direction
+right, too few entries); one phrase steers behaviour (castle door, p 0.015).
 
 ## Next increments (design workflow 2026-10-15 04:00: three independent designs, adversarial synthesis; my additions)
 1. An honest goal critic and a compliance reward. Today the goal critic only sees System 2's hindsight phrases, which
