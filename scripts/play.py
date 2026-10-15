@@ -145,10 +145,12 @@ if __name__ == "__main__":
             sys.exit(f"policy factors {net.factors} != adapter factors {factors}")
         novelty = replay = learner = review = words = None
         game = load("sm64")
-        if args.review or args.cycle:
+        if args.review or args.cycle or args.learn and ((run / "words.pt").exists() or (ck.get("labels") or {}).get("words", {}).get("texts")):
             from couch.agent.words import Words
 
-            words = Words("cuda")
+            words = Words("cuda", journal=run / "words.pt")
+            if ck.get("labels") is not None:
+                words.load(ck["labels"].get("words", {"texts": []}))
         if args.review:
             from couch.agent.review import Review
             from couch.agent.s2 import S2, Local

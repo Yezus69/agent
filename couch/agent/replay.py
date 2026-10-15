@@ -19,8 +19,16 @@ LIFE = ("size", "pad", "counts", "r_task", "first")
 
 
 def store(obj, path):
-    torch.save(obj, f"{path}.tmp")
+    with open(f"{path}.tmp", "wb") as fh:
+        torch.save(obj, fh)
+        fh.flush()
+        os.fsync(fh.fileno())
     os.replace(f"{path}.tmp", path)
+    fd = os.open(Path(path).parent, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def move(x, dev):
@@ -67,7 +75,11 @@ class Replay:
         self.root = Path(self.temp.name) if self.temp else Path(frames).parent
         self.root.mkdir(parents=True, exist_ok=True)
         self.n, self.cap, self.slot, self.lo, self.head = n, cap, slot, 0, 0
-        self.lock, self.pool, self.fds = threading.Lock(), ThreadPoolExecutor(16), {}
+        self.lock, self.pool, self.writer, self.fds = threading.Lock(), ThreadPoolExecutor(16), ThreadPoolExecutor(1), {}
+        self.pending, self.error = {}, None
+        journal = self.root / "payments.pt"
+        paid = torch.load(journal, weights_only=False) if journal.exists() else {}
+        self.payments, self.ledger = paid.get("payments", {}), paid.get("ledger")
         self.fields = ("tok", "cls", "pad", "counts", "first", "r_task", "r_nov", "h", "gcmd")
         self.spec = {"tok": (np.int8, (n, cap, *grid, k)), "cls": (np.float16, (n, cap, d)), "h": (np.float16, (n, cap, hid))}
         self.spec |= {f: (dt, (cap, n, *shape)) for f, dt, shape in (("pad", np.int8, (len(factors),)), ("counts", np.float16, (8,)), ("first", np.bool_, ()),
@@ -97,10 +109,9 @@ class Replay:
             if not reuse and f in ("gdid", "gcmd", "told", "stamp"):
                 x[:] = -1
             self.maps[f] = x
-            setattr(self, f, torch.from_numpy(x).transpose(0, 1) if f in ("tok", "cls", "h") else x if f in ("jpg", "stamp") else torch.from_numpy(x))
+            setattr(self, f, torch.from_numpy(x).transpose(0, 1) if f in ("tok", "cls", "h") else x if f == "jpg" else x.copy() if f == "stamp" else torch.from_numpy(x.copy()))
             if f in ("tok", "cls", "h"):
                 self.fds[f] = (os.open(path, os.O_RDONLY), x.offset)
-        self.hot = [{}, {}]
         self.hot_counts = np.zeros((2, (cap * n + 4095) // 4096), np.int64)
         self.needs_refill, self.retired = False, []
 
@@ -116,6 +127,7 @@ class Replay:
             raise ValueError("Replay encoder/PCA identity differs from net.tokens mean/proj; refusing to mix features")
 
     def close(self):
+        self.writer.shutdown()
         self.pool.shutdown()
         for fd, _ in self.fds.values():
             os.close(fd)
@@ -125,53 +137,49 @@ class Replay:
         if hasattr(self, "pool"):
             self.close()
 
-    def index(self, stream, ticks, envs):
-        t, e = np.broadcast_arrays(np.asarray(ticks), np.asarray(envs))
-        absolute, rows = (t * self.n + e).ravel(), ((t % self.cap) * self.n + e).ravel()
+    def hotrows(self, stream, block):
+        a = block * 4096
         f = (self.r_task, self.r_rev)[stream].numpy().reshape(-1)
+        rows = np.flatnonzero(f[a:a + 4096]) + a
+        t = self.stamp[rows // self.n]
+        return rows[(t >= max(self.lo, self.head - self.cap)) & (t < self.head) & (t % self.cap == rows // self.n)]
+
+    def index(self, stream, ticks, envs):
+        rows = (np.asarray(ticks) % self.cap) * self.n + np.asarray(envs)
         for block in np.unique(rows // 4096):
-            ids = rows // 4096 == block
-            old = self.hot[stream].get(block, np.empty(0, np.int64))
-            keep = old[~np.isin(old % (self.cap * self.n), rows[ids])]
-            live = (t.ravel()[ids] >= max(self.lo, self.head - self.cap)) & (t.ravel()[ids] < self.head)
-            live &= self.stamp[t.ravel()[ids] % self.cap] == t.ravel()[ids]
-            new = absolute[ids][(f[rows[ids]] != 0) & live]
-            out = np.concatenate([keep, new])
-            out = out[np.argsort(out % (self.cap * self.n))]
-            if len(out):
-                self.hot[stream][block] = out
-            else:
-                self.hot[stream].pop(block, None)
-            self.hot_counts[stream, block] = len(out)
+            self.hot_counts[stream, block] = len(self.hotrows(stream, block))
 
     def heated(self, stream, m):
-        counts = self.hot_counts[stream].cumsum(0)
-        if not counts[-1]:
-            return None
-        rank = torch.randint(int(counts[-1]), (m,)).numpy()
-        block = np.searchsorted(counts, rank, side="right")
-        got = np.empty(m, np.int64)
-        for b in np.unique(block):
-            ix = block == b
-            got[ix] = self.hot[stream][b][rank[ix] - (counts[b - 1] if b else 0)]
-        t, e = got // self.n, got % self.n
-        valid = (t >= max(self.lo, self.head - self.cap)) & (t < self.head) & (self.stamp[t % self.cap] == t)
-        valid &= (self.r_task, self.r_rev)[stream][t % self.cap, e].numpy() != 0
-        if not valid.all():
-            self.index(stream, t[~valid], e[~valid])
-            return self.heated(stream, m)
-        return torch.from_numpy(np.stack([t % self.cap, e], -1))
+        while True:
+            counts = self.hot_counts[stream].cumsum(0)
+            if not counts[-1]:
+                return None
+            rank = torch.randint(int(counts[-1]), (m,)).numpy()
+            block = np.searchsorted(counts, rank, side="right")
+            got = np.empty(m, np.int64)
+            for b in np.unique(block):
+                rows = self.hotrows(stream, b)
+                if len(rows) != self.hot_counts[stream, b]:
+                    self.hot_counts[stream, b] = len(rows)
+                    break
+                ix = block == b
+                got[ix] = rows[rank[ix] - (counts[b - 1] if b else 0)]
+            else:
+                return torch.from_numpy(np.stack([got // self.n, got % self.n], -1))
 
     def added(self):
         return self.head * self.n
 
     def add(self, tick, *values):
+        if self.error is not None:
+            raise self.error
         *values, jpgs = values
         values = dict(zip(self.fields, map(torch.as_tensor, values), strict=True))
-        on = [f for f, v in values.items() if f in HOST and v.is_cuda]
+        on = [f for f, v in values.items() if v.is_cuda]
         if on:
             got = iter(torch.cat([values[f].reshape(-1).view(torch.uint8) for f in on]).cpu().split([values[f].numel() * values[f].element_size() for f in on]))
             values |= {f: next(got).view(values[f].dtype).view(values[f].shape) for f in on}
+        features = {f: values.pop(f).to(dtype=getattr(self, f).dtype, device="cpu", copy=True) for f in ("tok", "cls", "h")}
         with self.lock:
             if self.head == self.lo:
                 self.lo = self.head = tick
@@ -180,23 +188,67 @@ class Replay:
             for f, v in values.items():
                 getattr(self, f)[tick % self.cap].copy_(v)
             self.r_rev[tick % self.cap], self.gdid[tick % self.cap], self.told[tick % self.cap] = 0, -1, -1
-            if jpgs is not None:
-                for e, b in enumerate(jpgs):
-                    if len(b) > self.slot:
-                        b = cv2.imencode(".jpg", cv2.imdecode(np.frombuffer(b, np.uint8), cv2.IMREAD_COLOR), [cv2.IMWRITE_JPEG_QUALITY, 50])[1].tobytes()
-                    self.jpg[tick % self.cap, e, :len(b)], self.size[tick % self.cap, e] = np.frombuffer(b, np.uint8), len(b)
+            self.size[tick % self.cap] = torch.tensor([len(b) for b in jpgs]) if jpgs is not None else 0
+            self.pending[tick] = features, jpgs
             self.stamp[tick % self.cap] = tick
             self.head = tick + 1
             for stream in range(2):
                 self.index(stream, tick, np.arange(self.n))
+            self.writer.submit(self.write, tick, features, jpgs)
+
+    def write(self, tick, features, jpgs):
+        try:
+            a = tick % self.cap
+            self.maps["stamp"][a] = -1
+            for f, v in features.items():
+                getattr(self, f)[a].copy_(v)
+            if jpgs is not None:
+                sizes = []
+                for e, b in enumerate(jpgs):
+                    if len(b) > self.slot:
+                        b = cv2.imencode(".jpg", cv2.imdecode(np.frombuffer(b, np.uint8), cv2.IMREAD_COLOR), [cv2.IMWRITE_JPEG_QUALITY, 50])[1].tobytes()
+                    if len(b) > self.slot:
+                        raise ValueError("Replay JPEG exceeds its slot after recompression")
+                    self.jpg[a, e, :len(b)] = np.frombuffer(b, np.uint8)
+                    sizes.append(len(b))
+                with self.lock:
+                    if self.stamp[a] == tick:
+                        self.size[a] = torch.tensor(sizes)
+            self.maps["stamp"][a] = tick
+            with self.lock:
+                self.pending.pop(tick)
+        except Exception as exc:
+            self.error = exc
+            raise
+
+    def settle(self, payments, ledger=None):
+        with self.lock:
+            out = []
+            changed = ledger is not None and list(ledger) != self.ledger
+            if ledger is not None:
+                self.ledger = list(map(float, ledger))
+            for e, t, v in payments:
+                valid = max(self.lo, self.head - self.cap) <= t < self.head and self.stamp[t % self.cap] == t
+                if valid:
+                    self.r_task[t % self.cap, e] += float(v)
+                    self.payments[t, e] = float(self.r_task[t % self.cap, e])
+                    self.index(0, t, e)
+                out.append(t if valid else -1)
+            if changed or payments:
+                self.writer.submit(self.journal)
+        return out
 
     def pay(self, e, t, v):
-        with self.lock:
-            if not max(self.lo, self.head - self.cap) <= t < self.head or self.stamp[t % self.cap] != t:
-                return -1
-            self.r_task[t % self.cap, e] += float(v)
-            self.index(0, t, e)
-        return t
+        return self.settle([(e, t, v)])[0]
+
+    def journal(self):
+        try:
+            with self.lock:
+                state = {"payments": dict(self.payments), "ledger": self.ledger}
+            store(state, self.root / "payments.pt")
+        except Exception as exc:
+            self.error = exc
+            raise
 
     def credit(self, e, ticks, vals, over=True):
         with self.lock:
@@ -232,31 +284,56 @@ class Replay:
 
     def span(self, e, a, z, step):
         with self.lock:
-            t = [x for x in range(a, z, step) if max(self.lo, self.head - self.cap) <= x < self.head and self.stamp[x % self.cap] == x]
-            cls = self.cls[torch.tensor(t, device=self.dev) % self.cap, e].cpu()
-        return t, [self.frame(x, e) for x in t], cls
+            t = np.array([x for x in range(a, z, step) if max(self.lo, self.head - self.cap) <= x < self.head and self.stamp[x % self.cap] == x], dtype=np.int64)
+        cls = self.gather("cls", t, np.full(len(t), e), 1)[0]
+        frames = [self.frame(x, e) for x in t]
+        with self.lock:
+            ok = self.stamp[t % self.cap] == t
+        return t[ok].tolist(), list(itertools.compress(frames, ok)), cls[ok]
+
+    def raw(self, t, e):
+        with self.lock:
+            pending = self.pending.get(t)
+            size = int(self.size[t % self.cap, e])
+        return pending[1][e] if pending is not None and pending[1] is not None else self.jpg[t % self.cap, e, :size].tobytes()
 
     def frame(self, t, e):
-        return cv2.imdecode(self.jpg[t % self.cap, e, :int(self.size[t % self.cap, e])], cv2.IMREAD_COLOR)[..., ::-1]
+        return cv2.imdecode(np.frombuffer(self.raw(t, e), np.uint8), cv2.IMREAD_COLOR)[..., ::-1]
 
     def life(self, e, a, z):
         with self.lock:
-            t = np.arange(max(a, self.lo, self.head - self.cap), z + 1)
+            t = np.arange(max(a, self.lo, self.head - self.cap), min(z + 1, self.head))
             cols = {f: getattr(self, f)[t % self.cap, e].numpy() for f in LIFE}
-        jpg = [self.jpg[j, e, :k].tobytes() for j, k in zip(t % self.cap, cols["size"])]
-        ok = self.stamp[t % self.cap] == t
+        jpg = [self.raw(int(x), e) for x in t]
+        with self.lock:
+            ok = self.stamp[t % self.cap] == t
+        cols["size"] = np.array(list(map(len, jpg)), np.int32)
         return {f: v[ok] for f, v in cols.items()} | {"tick": t[ok], "jpg": np.frombuffer(b"".join(itertools.compress(jpg, ok)), np.uint8)}
 
     def save(self, path, head=None):
+        self.writer.submit(self.persist, path, head).result()
+
+    def persist(self, path, head):
+        if self.error is not None:
+            raise self.error
+        before = self.stamp.copy()
+        host = {f: getattr(self, f).clone().numpy() for f in HOST}
+        after = self.stamp.copy()
+        self.journal()
+        identity = self.identity()
         with self.lock:
             if self.needs_refill:
                 raise ValueError("Replay migration requires JPEG refill before saving")
             s = {"layout": 1, "lo": self.lo, "head": self.head if head is None else head, "cap": self.cap, "n": self.n,
-                 "shape": self.shape, "files": self.directory.name, "identity": self.identity()}
+                 "shape": self.shape, "files": self.directory.name, "identity": identity}
+        self.maps["stamp"][(before != after) | (before != self.maps["stamp"])] = -1
+        self.maps["stamp"].flush()
+        for f, x in host.items():
+            self.maps[f][:] = x
         for f, x in self.maps.items():
             if f != "stamp":
                 x.flush()
-        self.stamp.flush()
+        self.maps["stamp"].flush()
         store(s, path)
         for p in self.retired:
             shutil.rmtree(p) if p.is_dir() else p.unlink(missing_ok=True)
@@ -275,27 +352,28 @@ class Replay:
             jpg = np.load(source / "jpg.npy" if source else self.root / "frames.npy", mmap_mode="r")
             if jpg.shape[1:] != (self.n, self.slot):
                 raise ValueError("Replay JPEG slots/envs do not match the source store")
+            features = {f: np.load(source / f"{f}.npy", mmap_mode="r") for f in ("tok", "cls", "h")} if source else {}
             host = {f: np.load(source / f"{f}.npy", mmap_mode="r") for f in HOST} if source else {f: v.numpy() for f, v in s.items() if f in HOST}
             for tick in range(max(self.lo, self.head - self.cap, self.head - oldcap), self.head):
                 a, b = tick % self.cap, tick % oldcap
                 self.stamp[a] = -1
                 for f, x in host.items():
                     getattr(self, f)[a].copy_(torch.as_tensor(x[b].copy()))
+                for f, x in features.items():
+                    getattr(self, f)[a].copy_(torch.from_numpy(x[:, b].copy()))
                 for e in range(self.n):
                     size = int(self.size[a, e])
                     self.jpg[a, e, :size] = jpg[b, e, :size]
-                self.stamp[a] = tick
+                self.stamp[a] = self.maps["stamp"][a] = tick
             self.lo = max(self.lo, self.head - oldcap)
-            self.needs_refill = self.head > max(self.lo, self.head - self.cap)
+            self.needs_refill = source is None and self.head > max(self.lo, self.head - self.cap)
             self.retired = [source] if source else [self.root / "frames.npy", self.root / "frames.tick.npy"]
-        self.hot, self.hot_counts = [{}, {}], np.zeros_like(self.hot_counts)
-        for stream, f in enumerate((self.r_task, self.r_rev)):
-            flat = f.numpy().reshape(-1)
-            for a in range(0, len(flat), 4096):
-                rows = np.flatnonzero(flat[a:a + 4096]) + a
-                t = self.head - 1 - (self.head - 1 - rows // self.n) % self.cap
-                ok = (t >= max(self.lo, self.head - self.cap)) & (self.stamp[t % self.cap] == t)
-                self.index(stream, t[ok], rows[ok] % self.n)
+        self.payments = {(t, e): v for (t, e), v in self.payments.items() if max(self.lo, self.head - self.cap) <= t < self.head and self.stamp[t % self.cap] == t}
+        for (t, e), v in self.payments.items():
+            self.r_task[t % self.cap, e] = v
+        for stream in range(2):
+            for block in range(self.hot_counts.shape[1]):
+                self.hot_counts[stream, block] = len(self.hotrows(stream, block))
         return self.needs_refill
 
     @torch.no_grad()
@@ -337,45 +415,54 @@ class Replay:
                 target[i, at:at + count] = np.frombuffer(data, dtype=target.dtype).reshape(count, *x.shape[2:])
                 left, at, a = left - count, at + count, 0
 
+        with self.lock:
+            pending = [(t % self.cap, values[f]) for t, (values, _) in self.pending.items()]
         list(self.pool.map(read, range(len(starts))))
+        for a, v in pending:
+            for i, (s, e) in enumerate(zip(starts, envs)):
+                at = (a - int(s)) % self.cap
+                for j in range(at, length, self.cap):
+                    out[i, j].copy_(v[int(e)])
         return out.transpose(0, 1)
 
     def sample(self, B, L, ahead, skip=0, later=(10, 1200), hot=0.25, margin=32):
-        with self.lock:
-            lo, hi, head, cap, n = max(self.lo, self.head - self.cap) + 1 + margin, self.head - L, self.head, self.cap, self.n
-            if hi < lo:
-                return None
-            s, e = torch.randint(lo, hi + 1, (B,)), torch.randint(n, (B,))
-            m = int(hot * B)
-            nz = [x for stream in range(2) if self.hot_counts[stream].any() and (x := self.heated(stream, m)) is not None] if m else []
-            if nz:
-                nz = torch.cat(nz)[torch.randperm(m * len(nz))[:m]]
-                t = head - 1 - (head - 1 - nz[:, 0]) % cap
-                a, b = torch.maximum(t - L + 1, torch.tensor(lo)), torch.minimum(t - skip - 1, torch.tensor(hi))
-                ok = a <= b
-                s[:m] = torch.where(ok, a + (torch.rand(m) * (b - a + 1).clamp(min=1)).long(), s[:m])
-                e[:m] = torch.where(ok, nz[:, 1], e[:m])
-            t = s[None] + torch.arange(L + ahead)[:, None]
-            idx = (t % cap) * n + e
-            row = lambda f, i: getattr(self, f).flatten(0, 1).index_select(0, i.flatten()).view(*i.shape, *getattr(self, f).shape[2:])
-            t0 = s + skip
-            tt = t0[:, None] + torch.arange(1, later[1] + 1)
-            stop = row("first", (tt % cap) * n + e[:, None]) | (tt >= head)
-            kmax = torch.where(stop.any(1), stop.int().argmax(1), later[1])
-            k = torch.minimum((later[0] * (later[1] / later[0]) ** torch.rand(B)).long(), kmax)
-            goal = t0 + k
-            out = {f: row(f, idx) for f in ("pad", "first")} | {f: row(f, idx[:L]) for f in ("counts", "r_task", "r_nov", "r_rev", "gdid", "gcmd", "told")}
-            out |= {"ok": t < head, "pad0": row("pad", ((s - 1) % cap) * n + e), "hind": kmax > 0}
-            watched = torch.cat([t.flatten(), s - 1, goal, tt[tt < head]]).numpy()
-            stamps = self.stamp[watched % cap].copy()
-            valid = ((watched >= head) | (stamps == watched)).all()
-        cls = self.gather("cls", s, e, L + ahead)
-        tok = self.gather("tok", s, e, L)
-        h = self.gather("h", s, e, 1)[0]
-        g = self.gather("cls", goal, e, 1)[0]
-        with self.lock:
-            valid = valid and np.array_equal(self.stamp[watched % cap], stamps)
-        if not valid:
-            return self.sample(B, L, ahead, skip, later, hot, margin)
+        while True:
+            with self.lock:
+                lo, hi, head, cap, n = max(self.lo, self.head - self.cap) + 1 + margin, self.head - L, self.head, self.cap, self.n
+                if hi < lo:
+                    return None
+                s, e = torch.randint(lo, hi + 1, (B,)), torch.randint(n, (B,))
+                m = int(hot * B)
+                nz = [x for stream in range(2) if self.hot_counts[stream].any() and (x := self.heated(stream, m)) is not None] if m else []
+                if nz:
+                    nz = torch.cat(nz)[torch.randperm(m * len(nz))[:m]]
+                    t = head - 1 - (head - 1 - nz[:, 0]) % cap
+                    a, b = torch.maximum(t - L + 1, torch.tensor(lo)), torch.minimum(t - skip - 1, torch.tensor(hi))
+                    ok = a <= b
+                    s[:m] = torch.where(ok, a + (torch.rand(m) * (b - a + 1).clamp(min=1)).long(), s[:m])
+                    e[:m] = torch.where(ok, nz[:, 1], e[:m])
+                t = s[None] + torch.arange(L + ahead)[:, None]
+                idx = (t % cap) * n + e
+                row = lambda f, i: getattr(self, f).flatten(0, 1).index_select(0, i.flatten()).view(*i.shape, *getattr(self, f).shape[2:])
+                t0 = s + skip
+                tt = t0[:, None] + torch.arange(1, later[1] + 1)
+                stop = row("first", (tt % cap) * n + e[:, None]) | (tt >= head)
+                kmax = torch.where(stop.any(1), stop.int().argmax(1), later[1])
+                k = torch.minimum((later[0] * (later[1] / later[0]) ** torch.rand(B)).long(), kmax)
+                goal = t0 + k
+                out = {f: row(f, idx) for f in ("pad", "first")} | {f: row(f, idx[:L]) for f in ("counts", "r_task", "r_nov", "r_rev", "gdid", "gcmd", "told")}
+                out |= {"ok": t < head, "pad0": row("pad", ((s - 1) % cap) * n + e), "hind": kmax > 0}
+                watched = torch.cat([t[t < head], s - 1, goal, tt[tt < head]]).numpy()
+                stamps = self.stamp[watched % cap].copy()
+                valid = (stamps == watched).all()
+            cls = self.gather("cls", s, e, L + ahead)
+            tok = self.gather("tok", s, e, L)
+            h = self.gather("h", s, e, 1)[0]
+            g = self.gather("cls", goal, e, 1)[0]
+            with self.lock:
+                valid = valid and np.array_equal(self.stamp[watched % cap], stamps)
+            if valid:
+                break
+            del cls, tok, h, g, out
         cuts = out["first"].any(-1).nonzero().flatten().tolist()
         return {f: move(v, self.to) for f, v in (out | {"cls": cls, "tok": tok, "h": h, "goal": g}).items()} | {"cuts": cuts}

@@ -116,6 +116,8 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
     flushing, pending = ThreadPoolExecutor(1), None
     if replay is not None:
         replay.tokens = net.tokens
+        if replay.ledger is not None:
+            reward.L[:] = replay.ledger
     start = np.array(start_pad(env.factors))
     pad, h = np.tile(start, (n, 1)), torch.zeros(1, n, net.cfg["hid"], device=dev)
     prev, own = torch.as_tensor(pad, device=dev), torch.zeros(n, dtype=torch.bool, device=dev)
@@ -151,13 +153,14 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
             shutil.copyfile(save, run / "ck" / f"policy_{round(seconds / 60):04d}.pt")
 
     def credit(r):
-        for e, t, p in reward.late:
-            if replay.pay(e, t, p) == -1:
+        payments = reward.late + [(int(e), tick, float(r[e])) for e in np.flatnonzero(r)]
+        paid = replay.settle(payments, reward.L)
+        reward.late = []
+        for (e, t, p), at in zip(payments, paid):
+            if at == -1:
                 log(run, {"expired_payment_env": int(e), "tick": int(t), "value": float(p)})
             elif p > 0:
                 rec.star(replay, e, t - PIECE + 1, t)
-        for e in np.flatnonzero(r > 0):
-            rec.star(replay, e, tick - PIECE + 1, tick)
 
     frames = env.step(pad).copy()
     d = env.dones()
@@ -227,7 +230,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
             if not pipe:
                 frames = env.step(pad).copy()
             if ready and replay is not None:
-                replay.add(tick, tok, cls, env.executed_actions() if hasattr(env, "executed_actions") else act, cnt, dm | fresh, r, ri, h[0], torch.where(told, shown, -1).int(), jp)
+                replay.add(tick, tok, cls, env.executed_actions() if hasattr(env, "executed_actions") else act, cnt, dm | fresh, np.zeros(n), ri, h[0], torch.where(told, shown, -1).int(), jp)
                 credit(r)
             h, prev = torch.where(lv[None, :, None], h2, h), act
             for i in np.flatnonzero(live):
@@ -280,4 +283,8 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
         flushing.shutdown()
         if pending is not None:
             pending.result()
+        if replay is not None:
+            replay.writer.submit(lambda: None).result()
+            if replay.error is not None:
+                raise replay.error
     return {"lives": lives, "ticks": tick}
