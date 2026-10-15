@@ -109,7 +109,7 @@ def log(run, row):
 
 
 def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None, review=None, goals=False, task_envs=None, pick=0, direct=0.0, commit=1, near=256, shuffle_goals=False,
-        min_ratio=0.0, save=None, seed=0, film=4, stride=1, pipe=True, retain=40, disk_min=10.0, watch=None, snap=10.0, spent=0.0, labels=None, device="cuda"):
+        min_ratio=0.0, save=None, seed=0, film=4, stride=1, pipe=True, retain=40, disk_min=10.0, watch=None, snap=10.0, spent=0.0, labels=None, words=None, rotate=0, device="cuda"):
     run, dev, n = Path(run), torch.device(device), env.n
     pipe = pipe and hasattr(env, "send")
     eyes, rec, gen, pool = Eyes(dev, env.frame_hw, batch_size=n), Recorder(run, n, film, stride, retain), torch.Generator(dev).manual_seed(seed), ThreadPoolExecutor(8)
@@ -187,9 +187,18 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
             tok = net.tokens.encode(patches) if ready else None
             g, mode = ctl(dm)
             cnt = counters(counts).to(dev)
+            if review is not None:
+                review.command[d] = -1
+            cmd = review.command if review is not None else np.full(n, -1)
+            shown = torch.as_tensor(np.where(np.arange(n) >= n - rotate, np.roll(cmd, rotate), cmd), device=dev)
+            vec = words.vectors if words is not None else ()
+            text = torch.where((shown >= 0)[:, None], vec[shown.clamp(0, len(vec) - 1)].float(), 0.0) if len(vec) else None
+            if text is not None:
+                told = (shown >= 0) & (mode == 2)
+                g, mode, text = g * ~told[:, None], torch.where(told, 1, mode), text * told[:, None]
             with lock, torch.no_grad():
                 h2 = net.step(net.tokens.decode(tok) if ready else torch.zeros(n, *net.grid, net.cfg["k"], device=dev), prev, cnt, h)
-                c = net.ctx(g, mode)
+                c = net.ctx(g, mode, text)
                 act = net.act(h2[0], c, mode, prev, gen, pick)
                 mine = net.act(h2[0], c, mode, prev, gen) if pick else act
             due = (held <= 0) | d | ~live
@@ -197,14 +206,12 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
             lv, dt = torch.as_tensor(live, device=dev), torch.as_tensor(due, device=dev)
             if pick:
                 own = torch.where(dt, torch.rand(n, device=dev, generator=gen) < direct, own)
-            if learner is not None and not pick:
-                act = torch.where(torch.rand(n, 1, device=dev, generator=gen) < 0.2, net.sample(*net.prior.expand(n, -1).split([sum(net.factors), len(net.factors)], -1), prev, gen), act)
             act = torch.where(lv[:, None], torch.where(own[:, None], mine, torch.where(dt[:, None], act, prev)), prev)
             pad = act.cpu().numpy()
             if not pipe:
                 frames = env.step(pad).copy()
             if ready and replay is not None:
-                replay.add(tick, tok, cls, env.executed_actions() if hasattr(env, "executed_actions") else act, cnt, dm | fresh, r, ri, h[0], jp)
+                replay.add(tick, tok, cls, env.executed_actions() if hasattr(env, "executed_actions") else act, cnt, dm | fresh, r, ri, h[0], shown.int(), jp)
                 credit(r)
             h, prev = torch.where(lv[None, :, None], h2, h), act
             for i in np.flatnonzero(live):

@@ -189,3 +189,47 @@ class S2:
             except subprocess.TimeoutExpired:
                 os.killpg(self.p.pid, signal.SIGKILL)
                 self.p.wait(5)
+
+
+class Local:
+    def __init__(self, url="http://127.0.0.1:8100/v1/chat/completions", model="qwen3.6-35b-a3b-fp8", log=None, workers=16, timeout=600.0, think=False, instructions=QUIET):
+        self.url, self.model, self.log, self.timeout, self.think, self.instructions = url, model, log, timeout, think, instructions
+        self.pool, self.count, self.fails, self.secs, self.weekly = ThreadPoolExecutor(workers), 0, 0, [], None
+
+    def meter(self):
+        return None
+
+    def ask(self, text, frames=(), thread=None, schema=None, effort=None, key=None, scale=2, model=None):
+        pics = [cv2.imencode(".jpg", np.ascontiguousarray((x if scale == 1 else cv2.resize(x, (x.shape[1] * scale, x.shape[0] * scale), interpolation=cv2.INTER_NEAREST))[..., ::-1]),
+                             [cv2.IMWRITE_JPEG_QUALITY, 92])[1].tobytes() for x in frames]
+        return self.pool.submit(self.call, text, pics, schema, key)
+
+    def call(self, text, pics, schema, key):
+        import base64
+        import urllib.request
+
+        t0, ans, status = time.time(), None, "error"
+        body = {"model": self.model, "max_tokens": 16384, "temperature": 0.7, "chat_template_kwargs": {"enable_thinking": self.think},
+                "messages": [{"role": "system", "content": self.instructions}, {"role": "user", "content": [{"type": "text", "text": text}] +
+                             [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(p).decode()}} for p in pics]}]}
+        if schema:
+            body["structured_outputs"] = {"json": schema, "disable_any_whitespace": True}
+        try:
+            r = json.loads(urllib.request.urlopen(urllib.request.Request(self.url, json.dumps(body).encode(), {"Content-Type": "application/json"}), timeout=self.timeout).read())
+            ans, status = parse(r["choices"][0]["message"]["content"]), r["choices"][0].get("finish_reason")
+        except Exception as e:
+            status = f"error: {type(e).__name__} {str(e)[:120]}"
+        dt = time.time() - t0
+        self.count, self.fails = self.count + 1, self.fails + (ans is None)
+        self.secs.append(dt)
+        if self.log:
+            with open(self.log, "a") as fh:
+                fh.write(json.dumps({"key": key, "secs": round(dt, 2), "status": status, "answer": ans}) + "\n")
+        return ans
+
+    def stats(self):
+        s = np.array(self.secs[-500:]) if self.secs else np.zeros(1)
+        return {"s2_calls": self.count, "s2_fails": self.fails, "s2_p50": round(float(np.median(s)), 2), "s2_p90": round(float(np.percentile(s, 90)), 2)}
+
+    def close(self, final=True):
+        self.pool.shutdown(wait=False, cancel_futures=True)

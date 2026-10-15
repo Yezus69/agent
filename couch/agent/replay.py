@@ -11,7 +11,7 @@ import torch
 import torch.nn as nn
 
 SLOT = 24576
-HOST = ("pad", "counts", "first", "r_task", "r_nov", "r_rev", "size")
+HOST = ("pad", "counts", "first", "r_task", "r_nov", "r_rev", "size", "gdid", "gcmd")
 LIFE = ("size", "pad", "counts", "r_task", "first")
 
 
@@ -63,8 +63,9 @@ class Replay:
         z = lambda dt, *s, dev="cpu": torch.zeros(cap, n, *s, dtype=dt, device=dev)
         self.tok, self.cls, self.h = z(torch.int8, *grid, k, dev=self.dev), z(torch.half, d, dev=self.dev), z(torch.half, hid, dev=self.dev)
         self.pad, self.counts, self.first, self.r_task, self.r_nov, self.r_rev, self.size = z(torch.int8, len(factors)), z(torch.half, 8), z(torch.bool), z(torch.float32), z(torch.float32), z(torch.float32), z(torch.int32)
-        self.fields = ("tok", "cls", "pad", "counts", "first", "r_task", "r_nov", "h")
-        self.bytes = sum(getattr(self, f)[0, 0].numel() * getattr(self, f).element_size() for f in self.fields + ("r_rev", "size"))
+        self.gdid, self.gcmd = z(torch.int32) - 1, z(torch.int32) - 1
+        self.fields = ("tok", "cls", "pad", "counts", "first", "r_task", "r_nov", "h", "gcmd")
+        self.bytes = sum(getattr(self, f)[0, 0].numel() * getattr(self, f).element_size() for f in self.fields + ("r_rev", "size", "gdid"))
         ring = lambda f, dt, *s: np.lib.format.open_memmap(f, "r+" if Path(f).exists() else "w+", dt, (cap, *s))
         self.jpg, self.stamp = (None, None) if frames is None else (ring(frames, np.uint8, n, slot), ring(Path(frames).with_suffix(".tick.npy"), np.int64))
         self.n, self.cap, self.slot, self.lo, self.head, self.lock = n, cap, slot, 0, 0, threading.Lock()
@@ -85,7 +86,7 @@ class Replay:
             assert tick == self.head, (tick, self.head)
             for f, v in values.items():
                 getattr(self, f)[tick % self.cap].copy_(v)
-            self.r_rev[tick % self.cap] = 0
+            self.r_rev[tick % self.cap], self.gdid[tick % self.cap] = 0, -1
             if self.jpg is not None:
                 self.stamp[tick % self.cap] = -1
                 for e, b in enumerate(jpgs):
@@ -109,6 +110,12 @@ class Replay:
                 self.r_rev[t, e] = torch.where(over | (self.r_rev[t, e] == 0), v / (b - a), self.r_rev[t, e])
                 paid += len(t)
         return paid
+
+    def segment(self, e, a, z, gid):
+        with self.lock:
+            t = torch.arange(max(a, self.lo, self.head - self.cap), min(z + 1, self.head)) % self.cap
+            self.gdid[t, e] = gid
+        return len(t)
 
     def span(self, e, a, z, step):
         with self.lock:
@@ -135,7 +142,8 @@ class Replay:
     def load(self, path):
         s = torch.load(path, weights_only=False)
         for f in HOST:
-            getattr(self, f).copy_(s[f])
+            if f in s:
+                getattr(self, f).copy_(s[f])
         t = np.arange(max(s["lo"], s["head"] - self.cap), s["head"])
         bad = t[self.stamp[t % self.cap] != t]
         self.lo, self.head = int(bad[-1]) + 1 if len(bad) else s["lo"], s["head"]
@@ -184,7 +192,7 @@ class Replay:
         stop = row("first", (tt % cap) * n + e[:, None]) | (tt >= head)
         kmax = torch.where(stop.any(1), stop.int().argmax(1), later[1])
         k = torch.minimum((later[0] * (later[1] / later[0]) ** torch.rand(B)).long(), kmax)
-        out = {f: row(f, idx) for f in ("pad", "first")} | {f: row(f, idx[:L]) for f in ("counts", "r_task", "r_nov", "r_rev")}
+        out = {f: row(f, idx) for f in ("pad", "first")} | {f: row(f, idx[:L]) for f in ("counts", "r_task", "r_nov", "r_rev", "gdid", "gcmd")}
         out |= {"ok": t < head, "pad0": row("pad", ((s - 1) % cap) * n + e), "hind": kmax > 0}
         cuts = out["first"].any(-1).nonzero().flatten().tolist()
         i, w, g = move(torch.cat([idx.flatten(), (s % cap) * n + e, ((t0 + k) % cap) * n + e]), self.dev).split([idx.numel(), B, B])

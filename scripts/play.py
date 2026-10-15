@@ -81,6 +81,12 @@ def arguments():
     p.add_argument("--review", action="store_true", help="System 2 reviews each life in windows of up to 120 s as key frames; its per-frame credit is the reward of the progress stream on exactly the reviewed ticks and its advised pads train the advice head (needs --learn)")
     p.add_argument("--shuffle-review", action="store_true", help="control: time-to-go labels and advised pads permuted together across the key frames of each review, and its credits across its intervals")
     p.add_argument("--advice", type=float, default=1.0, help="weight of the explore actor's cross-entropy to the advice head's pad on every tick (0 switches it off)")
+    p.add_argument("--imitate", type=float, default=1.0, help="weight of the actor's imitation of its own logged pads conditioned on the phrase System 2 used for what they did (0 switches it off)")
+    p.add_argument("--rotate", type=int, default=0, help="control: the last k envs are shown the command of the env k places before them instead of their own")
+    p.add_argument("--dyn", type=float, default=1.0, help="weight of the world-model loss (0 skips it)")
+    p.add_argument("--local", help="OpenAI-compatible chat URL of a local VLM that does the reviews instead of the hosted System 2")
+    p.add_argument("--flight", type=int, default=4, help="reviews in flight")
+    p.add_argument("--span", type=int, default=120, help="seconds of play per review window")
     p.add_argument("--hud-base", default="runs/k1/hud/frames_k1.npz:runs/k1/hud/labels_k1.json,runs/k1/hud/frames_flicker.npz:runs/k1/hud/labels_flicker.json")
     return p
 
@@ -132,13 +138,17 @@ if __name__ == "__main__":
         ck = torch.load(src, map_location="cpu", weights_only=False) if src else {}
         if net.factors != factors:
             sys.exit(f"policy factors {net.factors} != adapter factors {factors}")
-        novelty = replay = learner = review = None
+        novelty = replay = learner = review = words = None
         game = load("sm64")
         if args.review:
             from couch.agent.review import Review
-            from couch.agent.s2 import S2
+            from couch.agent.s2 import S2, Local
+            from couch.agent.words import Words
 
-            review = Review(S2(log=str(run / "reviews.jsonl"), workers=4, timeout=300.0), game["brief"], n, args.buttons.split(","), shuffle=args.shuffle_review, seed=args.seed)
+            words = Words("cuda")
+            s2 = Local(args.local, log=str(run / "reviews.jsonl"), workers=args.flight + 2) if args.local else S2(log=str(run / "reviews.jsonl"), workers=4, timeout=300.0)
+            (run / "archive").mkdir(exist_ok=True)
+            review = Review(s2, game["brief"], n, args.buttons.split(","), span=args.span, shuffle=args.shuffle_review, flight=args.flight, seed=args.seed, words=words, archive=run / "archive")
             if ck.get("labels") is not None:
                 review.load(ck["labels"])
         if args.learn or args.goals or args.novelty:
@@ -152,7 +162,8 @@ if __name__ == "__main__":
             replay = Replay(n, args.cap, factors, grid, net.cfg["k"], net.d, net.cfg["hid"], args.learn_device, run / "frames.npy")
             print(json.dumps({"replay_bytes_per_tick": replay.bytes, "replay_gb": round(replay.bytes * args.cap * n / 2 ** 30, 2), "frames_gb": round(replay.jpg.nbytes / 2 ** 30, 2)}), flush=True)
             learner = Learner(copy.deepcopy(net).to(args.learn_device), replay, act=net, device=args.learn_device, K=args.pick or 16, commit=args.commit, lr=args.lr, warm=args.warm,
-                              ratio=args.ratio, sync=args.sync, seed=args.seed, review=review, goals=args.goals, advice=args.advice)
+                              ratio=args.ratio, sync=args.sync, seed=args.seed, review=review, goals=args.goals, advice=args.advice, words=words, imitate=args.imitate,
+                              dyn=args.dyn)
             if resume:
                 learner.load(ck["learner"])
             if resume and (run / "replay.pt").exists():
@@ -167,7 +178,7 @@ if __name__ == "__main__":
         reward = Reward(n, Reader(args.reader), game["counters"], run / "ledger.json", relabel)
         fly(env, run, args.minutes, net, reward, novelty, learner, replay, review, goals=args.goals, task_envs=args.task_envs, pick=args.pick, direct=args.direct, commit=args.commit, near=args.near,
             shuffle_goals=args.shuffle_goals, min_ratio=0.0 if args.realtime else args.min_ratio, save=args.learn, seed=args.seed, film=args.film, stride=args.stride,
-            pipe=not args.no_pipe and not args.realtime, retain=args.retain, disk_min=args.disk_min, watch=watch, spent=ck["clock"]["seconds"] if resume else 0.0, labels=ck.get("labels"))
+            pipe=not args.no_pipe and not args.realtime, retain=args.retain, disk_min=args.disk_min, watch=watch, spent=ck["clock"]["seconds"] if resume else 0.0, labels=ck.get("labels"), words=words, rotate=args.rotate)
     finally:
         watch.close()
         env.close()

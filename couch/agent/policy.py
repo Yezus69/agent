@@ -24,11 +24,11 @@ def mlp(i, w, o):
 
 
 class Policy(nn.Module):
-    def __init__(self, factors, grid=(15, 20), d=768, k=64, ch=128, emb=512, hid=512, z=64, width=512, bins=255):
+    def __init__(self, factors, grid=(15, 20), d=768, k=64, ch=128, emb=512, hid=512, z=64, width=512, bins=255, text=256):
         super().__init__()
-        self.factors, self.grid, self.d, self.z = list(factors), tuple(grid), d, z
-        self.cfg = {"factors": self.factors, "grid": list(grid), "d": d, "k": k, "ch": ch, "emb": emb, "hid": hid, "z": z, "width": width, "bins": bins}
-        A, c = sum(factors), z + 3
+        self.factors, self.grid, self.d, self.z, self.text = list(factors), tuple(grid), d, z, text
+        self.cfg = {"factors": self.factors, "grid": list(grid), "d": d, "k": k, "ch": ch, "emb": emb, "hid": hid, "z": z, "width": width, "bins": bins, "text": text}
+        A, c = sum(factors), z + 3 + text
         self.tokens = Tokens(d, k, grid)
         self.eye = nn.Sequential(nn.Conv2d(k, ch // 2, 3, 1, 1), nn.GELU(), nn.Conv2d(ch // 2, ch, 3, 2, 1), nn.GELU(), nn.Conv2d(ch, ch, 3, 2, 1), nn.GELU(),
                                  nn.AdaptiveAvgPool2d((4, 5)), nn.Flatten(), nn.Linear(20 * ch, emb), nn.LayerNorm(emb))
@@ -73,8 +73,9 @@ class Policy(nn.Module):
     def step(self, tok, prev, counts, h=None):
         return self.features(tok[None], prev[None], counts[None], h)[1]
 
-    def ctx(self, g, mode):
-        return torch.cat([g.float(), F.one_hot(mode.long(), 3).float()], -1)
+    def ctx(self, g, mode, text=None):
+        text = g.new_zeros(*g.shape[:-1], self.text) if text is None else text
+        return torch.cat([g.float(), F.one_hot(mode.long(), 3).float(), text.float()], -1)
 
     def policy(self, h, c):
         out = self.actor(torch.cat([h, c.expand(*h.shape[:-1], -1)], -1))
@@ -149,8 +150,20 @@ class Policy(nn.Module):
     def load(cls, path, device="cpu"):
         c = torch.load(path, map_location="cpu", weights_only=False)
         net = cls(**c["cfg"])
-        net.load_state_dict(c["net"])
+        net.load_state_dict(grow(net.state_dict(), c["net"]))
         return net.to(device).eval()
+
+
+def grow(new, old):
+    out = {}
+    for k, v in old.items():
+        w = new[k]
+        if w.shape != v.shape:
+            w = torch.zeros_like(w)
+            w[tuple(slice(0, s) for s in v.shape)] = v
+            v = w
+        out[k] = v
+    return out
 
 
 def counters(values):

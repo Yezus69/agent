@@ -1,4 +1,5 @@
 import collections
+import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -20,7 +21,12 @@ BODY = ("You are reviewing a recording of one play session of this game in order
         "exactly that frame to get on with the next objective; stick is the direction to push it as the controls of the brief define it (up = forward, away from the camera; "
         "none = centred; unknown = the frame does not show which way to go) and tilt how far: full, or half for slow, precise movement; buttons the buttons to press during that "
         "second (empty when none). Then events: moments where "
-        "something was achieved or lost (frame index, what). Then next: what the player should do next from the last frame, one sentence.")
+        "something was achieved or lost (frame index, what). Then next: what the player should do next from the last frame, one sentence. Then goal: the single next step this "
+        "player should take from the last frame to get on with the objective, an imperative phrase of at most 8 words that names the place or object (for example \"cross the wooden "
+        "bridge\", \"ride the checkerboard lift up\", \"climb onto the Chain Chomp's post\", \"ground pound the post\"). Then segments: the frames split into consecutive stretches "
+        "(from and to are frame indices; the first starts at frame 1, each starts at the frame after the previous one ended, the last ends at the last frame), each with did: what "
+        "the player actually accomplished in that stretch, in the same imperative style, whether or not it helped (for example \"fall into the trench\", \"wander on the grass\", "
+        "\"cross the wooden bridge\", \"pause the game\").")
 HEAD = "COACH'S NOTE (your own, from earlier recordings of this player; follow its objective): "
 ASK = ("You are the coach of this player. Each recording you review is at most two minutes long and you never see more than one, so this digest of your own earlier reviews is your only "
        "memory. Write the coach's note that will be shown to you at the top of every future review: what the player can already do reliably, where exactly they are stuck and for how "
@@ -32,6 +38,7 @@ NOTE = {"type": "object", "properties": {"note": {"type": "string"}, "objective"
 STICKS = ["none", "up", "up-right", "right", "down-right", "down", "down-left", "left", "up-left", "unknown"]
 STATE = {"type": "string", "enum": ["ok", "danger", "dying", "stuck"]}
 EVENT = {"type": "object", "properties": {"i": {"type": "integer"}, "what": {"type": "string"}}, "required": ["i", "what"], "additionalProperties": False}
+SEGMENT = {"type": "object", "properties": {"from": {"type": "integer"}, "to": {"type": "integer"}, "did": {"type": "string"}}, "required": ["from", "to", "did"], "additionalProperties": False}
 BAND = 44
 try:
     FONT = ImageFont.truetype("arial.ttf", 30)
@@ -42,7 +49,8 @@ except OSError:
 def schema(buttons):
     frame = {"type": "object", "properties": {"i": {"type": "integer"}, "place": {"type": "string"}, "togo": {"type": "integer"}, "credit": {"type": "integer"}, "state": STATE, "stick": {"type": "string", "enum": STICKS}, "tilt": {"type": "string", "enum": ["full", "half"]},
                                               "buttons": {"type": "array", "items": {"type": "string", "enum": list(buttons)}}}, "required": ["i", "place", "togo", "credit", "state", "stick", "tilt", "buttons"], "additionalProperties": False}
-    return {"type": "object", "properties": {"frames": {"type": "array", "items": frame}, "events": {"type": "array", "items": EVENT}, "next": {"type": "string"}}, "required": ["frames", "events", "next"], "additionalProperties": False}
+    return {"type": "object", "properties": {"frames": {"type": "array", "items": frame}, "events": {"type": "array", "items": EVENT}, "next": {"type": "string"}, "goal": {"type": "string"},
+                                             "segments": {"type": "array", "items": SEGMENT}}, "required": ["frames", "events", "next", "goal", "segments"], "additionalProperties": False}
 
 
 def runs(m):
@@ -82,10 +90,11 @@ def sheets(frames, labels):
 
 
 class Review:
-    def __init__(self, s2, brief, n, buttons, span=120, d=768, shuffle=False, model="gpt-6.1-sol", effort="medium", flight=4, seed=0, ring=None, every=3600.0):
+    def __init__(self, s2, brief, n, buttons, span=120, d=768, shuffle=False, model="gpt-6.1-sol", effort="medium", flight=4, seed=0, ring=None, every=3600.0, words=None, archive=None):
         self.s2, self.brief, self.buttons, self.schema, self.span, self.shuffle, self.model, self.effort, self.flight = s2, brief, list(buttons), schema(buttons), span, shuffle, model, effort, flight
         self.rng, self.lock, self.rows, self.ready, self.pool = np.random.default_rng(seed), threading.Lock(), [[] for _ in range(n)], {}, ThreadPoolExecutor(flight)
         self.ring, self.near, self.closer, self.every, self.memo, self.coaching = ring, [], 0, every, [], False
+        self.words, self.command, self.commanded, self.archive = words, np.full(n, -1), np.full(n, -1), archive
         self.since, self.note, self.objective, self.noted, self.at, self.notes = 0, "", "", 0.0, 0, []
         self.calls = self.done = self.failed = self.skipped = self.flying = 0
         self.set = {"cls": torch.zeros(0, d, dtype=torch.half), "togo": torch.zeros(0), "stars": torch.zeros(0, dtype=torch.long), "pad": torch.zeros(0, 1 + len(buttons), dtype=torch.int8), "blocks": torch.zeros(0, 3, dtype=torch.long)}
@@ -164,11 +173,18 @@ class Review:
                 got = {f["i"]: f for f in (a or {}).get("frames", [])}
                 if ticks and set(got) >= set(range(1, len(ticks) + 1)):
                     out, f = "done", [got[j + 1] for j in range(len(ticks))]
+                    if self.archive is not None:
+                        jp = [cv2.imencode(".jpg", np.ascontiguousarray(x[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tobytes() for x in frames]
+                        np.savez(self.archive / f"{call:07d}.npz", env=env, ticks=np.array(ticks), jpg=np.frombuffer(b"".join(jp), np.uint8), off=np.cumsum([0] + [len(x) for x in jp]),
+                                 answer=np.array(json.dumps(a)), note=np.array(self.note))
                     togo, credit = [x["togo"] for x in f], [x["credit"] / 100 for x in f]
+                    ids = self.words.ids([a["goal"]] + [x["did"] for x in a["segments"]]) if self.words is not None else None
                     with self.lock:
                         self.memo.append((seconds, [x["place"] for x in f], togo, [e["what"] for e in a["events"]], a["next"], objective))
                         if self.ring is not None and epoch == self.since:
                             self.ring.credit(env, ticks, credit[:1] + self.rng.permutation(credit[1:]).tolist() if self.shuffle else credit, at is not None)
+                            if ids is not None:
+                                self.label(env, ticks, a["segments"], ids, at)
                             if at is None and len(t := self.set["togo"][max(self.since, len(self.set["togo"]) - 20000):]) and min(togo) / 100 <= float(torch.quantile(t, 0.1)):
                                 self.near = (self.near + [(env, stars[int(np.argmin(togo))], ticks[int(np.argmin(togo))])])[-8:]
                     return self.store(call, cls, togo, stars,
@@ -178,6 +194,14 @@ class Review:
                 setattr(self, out, getattr(self, out) + 1)
                 self.flying -= 1
             self.s2.meter()
+
+    def label(self, env, ticks, segments, ids, at):
+        ok = [(s["from"], s["to"], g) for s, g in zip(segments, ids[1:]) if 1 <= s["from"] <= s["to"] <= len(ticks)]
+        g = [x[2] for x in ok]
+        for (a, z, _), x in zip(ok, self.rng.permutation(g).tolist() if self.shuffle else g):
+            self.ring.segment(env, ticks[a - 1], ticks[z] - 1 if z < len(ticks) else ticks[-1] + (10 if at is None else 3) - 1, x)
+        if at is None and ticks[-1] > self.commanded[env]:
+            self.command[env], self.commanded[env] = ids[0], ticks[-1]
 
     def store(self, call, cls, togo, stars, pads, epoch=None):
         y, pads = torch.tensor(togo, dtype=torch.float32).clamp(min=0) / 100, torch.tensor(pads, dtype=torch.int8)
@@ -205,15 +229,21 @@ class Review:
 
     def stats(self):
         return {"review_calls": self.calls, "review_done": self.done, "review_failed": self.failed, "review_skipped": self.skipped, "review_flying": self.flying, "review_closer": self.closer,
-                "labels": len(self.set["togo"]), "epoch_labels": self.count(), "val_labels": self.count(True), "objective": self.objective, "s2_weekly": self.s2.weekly}
+                "labels": len(self.set["togo"]), "epoch_labels": self.count(), "val_labels": self.count(True), "objective": self.objective, "s2_weekly": self.s2.weekly,
+                "goals": len(self.words.texts) if self.words is not None else 0, "commands": int((self.command >= 0).sum())}
 
     def state(self):
-        return dict(self.set) | {"calls": self.calls, "since": self.since, "note": self.note, "objective": self.objective, "noted": self.noted, "at": self.at, "memo": self.memo, "notes": self.notes}
+        return dict(self.set) | {"calls": self.calls, "since": self.since, "note": self.note, "objective": self.objective, "noted": self.noted, "at": self.at, "memo": self.memo, "notes": self.notes,
+                              "words": self.words.state() if self.words is not None else {"texts": []}, "command": self.command.tolist()}
 
     def load(self, s):
         self.calls, self.set = int(s["calls"]), {k: s[k] for k in self.set}
         self.since, self.note, self.objective, self.noted, self.at, self.notes = s.get("since", 0), s.get("note", ""), s.get("objective", ""), s.get("noted", 0.0), s.get("at", 0), s.get("notes", [])
         self.memo = [tuple(r) + ("",) * (6 - len(r)) for r in s.get("memo", [])]
+        if self.words is not None:
+            self.words.load(s.get("words", {"texts": []}))
+        k = min(len(c := s.get("command", [])), len(self.command))
+        self.command[:k] = c[:k]
 
     def close(self):
         self.pool.shutdown(wait=False, cancel_futures=True)

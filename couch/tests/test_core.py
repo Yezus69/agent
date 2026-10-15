@@ -108,13 +108,13 @@ def filled(ticks=25, cap=10, n=2, boots=()):
     rp = Replay(n, cap, (5, 2), grid=(1, 1), k=2, d=4, hid=3)
     for t in range(ticks):
         rp.add(t, torch.zeros(n, 1, 1, 2, dtype=torch.int8), torch.full((n, 4), float(t)), torch.full((n, 2), t % 5), torch.zeros(n, 8), torch.full((n,), t in boots),
-               torch.zeros(n), torch.full((n,), float(t)), torch.zeros(n, 3), None)
+               torch.zeros(n), torch.full((n,), float(t)), torch.zeros(n, 3), torch.full((n,), -1), None)
     return rp
 
 
 def test_replay_wraps_and_windows_stay_written():
     rp = filled()
-    assert rp.bytes == 2 + 8 + 2 + 16 + 1 + 4 + 4 + 6 + 4 + 4 and rp.added() == 50
+    assert rp.bytes == 2 + 8 + 2 + 16 + 1 + 4 + 4 + 6 + 4 + 4 + 4 + 4 and rp.added() == 50
     assert sorted(rp.r_nov[:, 0].tolist()) == list(range(15, 25))
     rp.r_task[0, 1] = 2.0
     torch.manual_seed(0)
@@ -332,7 +332,7 @@ def star(net, ticks, tasks, replay=None, shuffle=False, pick=0, commit=1, edge=4
         act = torch.where(due[:, None], net.act(h2[0], net.ctx(cls[shown] * ~task[:, None], mode), mode, prev, gen, pick), prev)
         held = torch.where(due, commit, held) - 1
         if replay is not None:
-            replay.add(t, tok, cls[pos], act, torch.zeros(n, 8), boot, r, torch.zeros(n), h[0], None)
+            replay.add(t, tok, cls[pos], act, torch.zeros(n, 8), boot, r, torch.zeros(n), h[0], torch.full((n,), -1), None)
         k = act[:, 0]
         run = torch.where(k == prev[:, 0], run + 1, 1)
         h, prev, go = h2, act, run >= edge
@@ -449,7 +449,7 @@ def test_every_stream_scores_a_held_pad_by_its_c_step_return_bootstrapped_with_t
     cand = torch.tensor([[0, 0], [1, 0], [2, 0], [3, 0], [4, 0], [0, 1], [1, 1], [2, 1]])
     net.candidates = lambda lg, hd, prev, k, gen=None, fresh=False: cand[:, None, None].expand(k, *prev.shape[:-1], 2)
     goal = torch.arange(2 * B) >= B
-    learner.context = lambda b: (torch.zeros(2 * B, net.z), goal.long(), torch.zeros(L, 2 * B, dtype=torch.bool), torch.zeros(B, dtype=torch.long))
+    learner.context = lambda b: (torch.zeros(2 * B, net.z), goal.long(), torch.zeros(L, 2 * B, dtype=torch.bool), torch.zeros(B, dtype=torch.long), torch.zeros(2 * B, net.text), torch.zeros(B, dtype=torch.bool))
     q, leaf, seen = net.q, [], []
     net.q = lambda h, a, c, critics=None: q(h, a, c, critics) if critics is not None else leaf.append(torch.zeros(*a.shape[:-1], 2, 4, len(net.bins), requires_grad=True)) or leaf[0]
     monkeypatch.setattr(learn, "twohot", lambda x, bins: seen.append(x) or twohot(x, bins))
@@ -511,7 +511,7 @@ def test_the_advice_term_is_zero_before_need_labels_reaches_only_the_explore_row
     net, rp, learner = advised()
     B, L, outs = learner.B, learner.L, []
     mode = torch.cat([torch.zeros(B, dtype=torch.long), 1 + torch.arange(B) % 2])
-    learner.context = lambda b: (torch.zeros(2 * B, net.z), mode, torch.zeros(L, 2 * B, dtype=torch.bool), torch.full((B,), 2))
+    learner.context = lambda b: (torch.zeros(2 * B, net.z), mode, torch.zeros(L, 2 * B, dtype=torch.bool), torch.full((B,), 2), torch.zeros(2 * B, net.text), torch.zeros(B, dtype=torch.bool))
     b = rp.sample(B, L, learner.ahead, learner.burn, learner.later)
     assert learner.losses(b)[1]["advice"].item() == 0
 
@@ -528,7 +528,7 @@ def test_the_advice_term_is_zero_before_need_labels_reaches_only_the_explore_row
     stats = learner.losses(b)[1]
     net.zero_grad()
     stats["advice"].backward()
-    got = torch.cat([c[lg.grad.abs().sum((0, 2)) > 0, -3:].argmax(-1) for c, lg in outs if lg.grad is not None])
+    got = torch.cat([c[lg.grad.abs().sum((0, 2)) > 0, net.z:net.z + 3].argmax(-1) for c, lg in outs if lg.grad is not None])
     assert stats["advice"].item() > 0 and got.tolist() == [2] * (B // 2) and net.gru.weight_hh_l0.grad is None and net.eye[0].weight.grad is None and float(net.actor[0].weight.grad.abs().sum()) > 0
 
 
@@ -1119,7 +1119,7 @@ def test_replay_frames_and_host_columns_survive_a_restart_and_refill_rederives_t
         h, prev = h * ~first[None, :, None], torch.where(first[:, None], start, prev)
         tok = net.tokens.encode(patches)
         h2 = net.step(net.tokens.decode(tok), prev, cnt, h)
-        rp.add(t, tok, cls, act, cnt, first, torch.randn(2), torch.rand(2), h[0], jp)
+        rp.add(t, tok, cls, act, cnt, first, torch.randn(2), torch.rand(2), h[0], torch.full((2,), -1), jp)
         h, prev = h2, act
     rp.save(tmp_path / "replay.pt")
     back = make()
@@ -1138,7 +1138,7 @@ def test_a_checkpoint_older_than_the_frame_ring_moves_lo_past_the_rows_written_a
         if t == 30:
             rp.save(tmp_path / "replay.pt")
         rp.add(t, torch.zeros(2, 2, 3, 4, dtype=torch.int8), torch.zeros(2, 8), torch.zeros(2, 2), torch.zeros(2, 8), torch.full((2,), t == 0), torch.full((2,), float(t == 14)),
-               torch.full((2,), float(t)), torch.zeros(2, 16), pictures(rng))
+               torch.full((2,), float(t)), torch.zeros(2, 16), torch.full((2,), -1), pictures(rng))
     back, read = ring(tmp_path), []
     back.load(tmp_path / "replay.pt")
     back.frame = lambda t, e: read.append(t) or Replay.frame(back, t, e)
@@ -1155,7 +1155,7 @@ def test_a_star_keeps_the_ticks_up_to_it_that_the_ring_still_holds_at_full_rate_
         fake.v["lives"][:], fake.v["stars"][:] = (4 - (t >= 8), 4), (int(t >= 20), int(t >= 30))
         r, counts, died = rw(None, np.full(2, t == 0))
         jp, pad, cnt = pictures(rng), torch.randint(0, 2, (2, 2)), counters(counts)
-        rp.add(t, torch.zeros(2, 2, 3, 4, dtype=torch.int8), torch.zeros(2, 8), pad, cnt, torch.full((2,), t == 0), torch.as_tensor(r), torch.zeros(2), torch.zeros(2, 16), jp)
+        rp.add(t, torch.zeros(2, 2, 3, 4, dtype=torch.int8), torch.zeros(2, 8), pad, cnt, torch.full((2,), t == 0), torch.as_tensor(r), torch.zeros(2), torch.zeros(2, 16), torch.full((2,), -1), jp)
         kept.append((jp, pad, cnt.half()))
         for i in np.flatnonzero(r > 0):
             rec.star(rp, i, t - PIECE + 1, t)
@@ -1183,3 +1183,112 @@ def test_every_checkpoint_carries_the_review_labels_it_started_from_when_no_revi
         play.fly(env, tmp_path, 1, net, Reward(2, Fake(2), {"stars": "objective"}), tiny(2), Learner(copy.deepcopy(net), rp, **KW), rp, save=tmp_path / "policy.pt", labels=labels, device="cpu")
         labels = torch.load(tmp_path / "policy.pt", weights_only=False)["labels"]
         assert labels["calls"] == rv.calls and all(torch.equal(labels[k], v) for k, v in rv.set.items())
+
+
+class Phrases:
+    def __init__(self):
+        self.texts = []
+
+    def ids(self, texts):
+        self.texts += [t for t in dict.fromkeys(texts) if t not in self.texts]
+        return [self.texts.index(t) for t in texts]
+
+    def state(self):
+        return {"texts": list(self.texts)}
+
+    def load(self, s):
+        self.ids(s["texts"])
+
+
+class Marks(Ring):
+    def __init__(self):
+        self.got = []
+
+    def segment(self, e, a, z, gid):
+        self.got.append((e, a, z, gid))
+
+
+class Teller:
+    def __init__(self, cut=lambda m: [(1, 3), (4, m - 1), (m, m), (0, 2), (5, m + 1)]):
+        self.cut, self.asked, self.weekly = cut, [], 7
+
+    def ask(self, text, frames, **kw):
+        t = kw["key"]["ticks"]
+        self.asked.append(t)
+        f = Future()
+        f.set_result({"frames": [{"i": i + 1, "place": "lawn", "togo": 10, "credit": 0, "state": "ok", "stick": "up", "tilt": "full", "buttons": []} for i in range(len(t))], "events": [], "next": "go on",
+                      "goal": f"goal from {t[0]}", "segments": [{"from": a, "to": z, "did": f"did {a}-{z}"} for a, z in self.cut(len(t))]})
+        return f
+
+    def meter(self):
+        return self.weekly
+
+
+def rows_from(t0, k=30):
+    return [(jpeg(np.zeros((24, 32, 3), np.uint8)), x, 0, t0 + 10 * t) for t, x in enumerate(torch.randn(k, 16, generator=torch.Generator().manual_seed(t0)).half())]
+
+
+def test_the_schema_requires_a_goal_and_segments_that_tile_the_frames():
+    import jsonschema
+
+    s, frame = schema(("A", "B")), {"i": 1, "place": "lawn", "togo": 5, "credit": 0, "state": "ok", "stick": "up", "tilt": "full", "buttons": ["A"]}
+    good = {"frames": [frame], "events": [], "next": "go", "goal": "cross the wooden bridge", "segments": [{"from": 1, "to": 1, "did": "wander on the grass"}]}
+    jsonschema.validate(good, s)
+    for bad in ({k: v for k, v in good.items() if k != "goal"}, {k: v for k, v in good.items() if k != "segments"}, good | {"segments": [{"from": 1, "to": 1}]}, good | {"segments": [{"from": 1, "to": 1, "did": "x", "why": "y"}]}):
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(bad, s)
+    assert "Then goal:" in BODY and "Then segments:" in BODY and "N frames" in BODY
+
+
+def test_a_review_labels_each_valid_segments_ticks_in_the_ring_up_to_the_next_segment_and_a_closer_one_labels_its_finer_stretches_without_commanding():
+    ring, words = Marks(), Phrases()
+    rv = Review(Teller(), "", 2, ("A", "B"), d=16, ring=ring, words=words)
+    rv.review(0, 1, rows_from(0), None, 0.0)
+    t, m = rv.s2.asked[0], len(rv.s2.asked[0])
+    want = {"did 1-3": (t[0], t[3] - 1), f"did 4-{m - 1}": (t[3], t[m - 1] - 1), f"did {m}-{m}": (t[m - 1], t[m - 1] + 9)}
+    assert m > 5 and t[0] == 0 and [(e, a, z, words.texts[g]) for e, a, z, g in ring.got] == [(1, a, z, d) for d, (a, z) in want.items()]
+    assert rv.command.tolist() == [-1, words.texts.index("goal from 0")] and rv.stats()["goals"] == len(words.texts) == 6 and rv.stats()["commands"] == 1
+    ring.got = []
+    rv.review(1, 1, 0, 300, 0.0)
+    t = rv.s2.asked[1]
+    assert t == list(range(240, 360, 3)) and [(a, z) for _, a, z, _ in ring.got] == [(240, 248), (249, 356), (357, 359)]
+    assert rv.command.tolist() == [-1, words.texts.index("goal from 0")] and rv.done == 2
+
+
+def test_the_command_moves_only_to_a_review_of_later_ticks_and_survives_a_checkpoint_and_an_older_one_without_it_loads():
+    rv = Review(Teller(), "", 1, ("A", "B"), d=16, ring=Marks(), words=Phrases())
+    for t0, goal in ((300, "goal from 300"), (0, "goal from 300"), (600, "goal from 600")):
+        rv.review(0, 0, rows_from(t0), None, 0.0)
+        assert rv.words.texts[rv.command[0]] == goal
+    back = Review(Teller(), "", 1, ("A",), d=16, words=Phrases())
+    back.load(rv.state())
+    assert back.words.texts == rv.words.texts and back.command.tolist() == rv.command.tolist() and back.stats()["commands"] == 1
+    old = {k: v for k, v in rv.state().items() if k not in ("words", "command")}
+    for r in (Review(Teller(), "", 1, ("A",), d=16, words=Phrases()), Review(Teller(), "", 1, ("A",), d=16)):
+        r.load(old)
+        assert r.command.tolist() == [-1] and r.stats()["goals"] == 0
+
+
+def test_a_shuffled_review_writes_the_same_stretches_with_its_segment_ids_permuted():
+    every = lambda m: [(i, i) for i in range(1, m + 1)]
+    plain, mixed = Marks(), Marks()
+    for ring, shuffle in ((plain, False), (mixed, True)):
+        Review(Teller(every), "", 1, ("A", "B"), d=16, ring=ring, words=Phrases(), shuffle=shuffle).review(0, 0, rows_from(0), None, 0.0)
+    assert [x[:3] for x in plain.got] == [x[:3] for x in mixed.got] and sorted(x[3] for x in mixed.got) == [x[3] for x in plain.got] != [x[3] for x in mixed.got]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not __import__("os").path.isdir(__import__("os").path.expanduser("~/models/embeddinggemma-2")), reason="needs CUDA and the embedding model")
+def test_words_dedupes_canonical_phrases_grows_past_its_capacity_keeps_ids_and_reloads_them():
+    from couch.agent.words import Words
+
+    w = Words("cuda:0")
+    assert w.ids(["  Cross the   wooden bridge.", "cross the wooden bridge", "pause the game"]) == [0, 0, 1] and w.texts == ["cross the wooden bridge", "pause the game"]
+    v, view = w.vectors.float(), w.vectors
+    assert v.shape == (2, 256) and w.vectors.dtype == torch.float16 and torch.allclose(v.norm(dim=1), torch.ones(2, device=v.device), atol=1e-2)
+    i = w.ids(["walk over the wooden bridge"])[0]
+    assert i == 2 and float(w.vectors[i].float() @ v[0]) > float(w.vectors[i].float() @ v[1]) + 0.2
+    more = w.ids([f"jump onto platform {i}" for i in range(100)])
+    assert more == list(range(3, 103)) and len(w.vectors) == 103 and len(w.table) >= 103 and torch.equal(w.vectors[:2], view) and w.ids(["Pause the game."]) == [1]
+    back = Words("cuda:0")
+    back.load(w.state())
+    assert back.texts == w.texts and back.ids(["jump onto platform 7", "cross the wooden bridge"]) == [10, 0] and float((back.vectors.float() * w.vectors.float()).sum(1).min()) > 0.999
