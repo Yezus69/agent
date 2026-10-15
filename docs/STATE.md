@@ -277,7 +277,23 @@ agent; my position written first), then cross rounds on each result; answers in 
   0.10 per block above controls, a lower bound: the stick is camera-relative). Root cause in the code: in n4 and n7 the
   world model was off (`--dyn 0`) and actor, imitation and advice read a detached belief, so the eye and GRU were trained
   only by the critics' TD losses on sparse, noisy returns; nothing asks the belief to represent motion or what a pad does.
-  Design round on what must train the belief (Astra, Sol, two Opus lenses, then attack and synthesis) running.
+  Correction from the attack round: n1 trained 33.5 h with the CLS world model always on, and its final belief explains
+  0.10 of current dy, 0.17 of dy over 2 ticks and 0.21 of speed (09:02: 0.009 / 0.035 / 0.11). Runs n2-n4, launched
+  2026-10-15 night with `--dyn 0` (my choice, after the world model failed its ranking gate), drained that motion out of
+  the belief in about 7.5 h of TD alone (GRU recurrent weights at cosine 0.38 to n1's). A prediction loss on the belief
+  must never be switched off. The fixed PCA-64 basis keeps 49% of the ring's patch variance and 32-34% of the energy of
+  2-tick patch changes (a refit on this ring: 64% / 39%): horizontal motion is largely outside the input at any compute.
+- The belief objective (design: Astra, Sol, two Opus lenses blind; four attacks; synthesis; scratchpad
+  `fp/belief_spec.md`): the world-model GRU, rolled from the belief over the logged pads, predicts the change of the
+  frozen 15x20 token grid at 1, 2, 4 and 8 ticks and the recent past at -2, through a small conv decoder given the
+  current tokens; loss = squared error over the change's own energy in DINOv3's metric; the CLS targets stay (1-15 and
+  50/150 ticks); TD stays in the belief; gradients clipped per group. The inverse head that Astra and Sol both proposed
+  is dropped on measurements (the stick is inverse-predictable at R2 at most 0.013; the belief already holds the A pad at
+  84%, so it would mostly teach pad memory). Offline gate on the PRO 5000: arms current / CLS on / new / new with shuffled
+  pads, 3 seeds, 3,000 updates; held-out envs and a fresh intervention play set with randomly forced pads (the only
+  leak-free test of predicted consequences); pre-registered pass rules P1 representation (new minus CLS-on at least 0.05
+  on vy and dy over 2 ticks), P2 consequences (forced-A model share at least 0.15, shuffled at most 0.03), P3
+  preservation (critic loss within 5%, actor KL at most 2x, belief rank at least 400); odds 40% for all three.
 - Lifetime experience store (built by Sol; reviewed three times by Astra and by a three-lens workflow whose serious claims
   were reproduced on CPU; merged into review at 4b9764b): the replay keeps absolute-tick addressing with cap as the
   lifetime budget; tok/cls/h env-major on NVMe read with threaded pread (cold fetch 47 ms p50); HOST columns and stamps in
