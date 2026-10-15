@@ -158,9 +158,11 @@ right, too few entries); one phrase steers behaviour (castle door, p 0.015).
 The told increment against its exact control. n4's state at 09:02 is copied to `runs/n6` (network, learner, clock,
 novelty, the 96k ring with its 53 GB of frames, game saves, ledger); `runs/n6/launch.sh 240` resumes it with the code of
 07c47d2 and n4's arguments (seed 804; envs 0-1 stars only, 2-17 own command, 18-23 rotated). Control: n4's own resume
-from the same state with 876bf5d (`runs/n4`, playing from about 09:40 to 13:40). n6 starts when that ends (two 96k rings
-in RAM do not fit beside another run); it needs about 50 GB of RAM, cuda:0 and cuda:1, the fleet on GPU 2. Delete
-`runs/n6` if declined.
+from the same state with 876bf5d (`runs/n4`, playing from about 09:40 to 13:40). The owner approved it; `runs/n6/after.sh`
+starts it when that ends, only if cuda:0 and cuda:1 are free and 60 GB of RAM is available. It needs about 50 GB of RAM;
+acting, encoders and its 24 games on cuda:0, the learner on cuda:1. One deviation from the control: n4 rendered its games
+on the PRO 5000, which now holds the other session's run n7 (10:16-14:16), so n6 renders on a 4090 (the replay ratio is
+fixed, so only the pace differs).
 Expected: (1) in-run, System 2's told: own commands accomplished more often than in n4's last hour (21%) and more often
 than rotated commands, by the third hour; (2) frozen castle crossover (x4c protocol, `runs/n2e/cross.sh`, 12 envs, 45 min,
 same new seeds) of both networks after 2 more hours (`ck/policy_0420.pt`): the two moat phrases separate for n6 (moat time
