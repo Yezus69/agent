@@ -154,24 +154,47 @@ RESULTS (frozen copies of the n4 network, same seeds within each test, from powe
 Against the pre-registration: navigation kept (met, weakly); post targeting kept (failed); bridge crossover (direction
 right, too few entries); one phrase steers behaviour (castle door, p 0.015).
 
-## Run n6 (pre-registered 2026-10-15 morning; not launched, needs the owner's go-ahead)
-The told increment against its exact control. n4's state at 09:02 is copied to `runs/n6` (network, learner, clock,
-novelty, the 96k ring with its 53 GB of frames, game saves, ledger); `runs/n6/launch.sh 240` resumes it with the code of
-07c47d2 and n4's arguments (seed 804; envs 0-1 stars only, 2-17 own command, 18-23 rotated). Control: n4's own resume
-from the same state with 876bf5d (`runs/n4`, playing from about 09:40 to 13:40). The owner approved it; `runs/n6/after.sh`
-starts it when that ends, only if cuda:0 and cuda:1 are free and 60 GB of RAM is available. It needs about 50 GB of RAM;
-acting, encoders and its 24 games on cuda:0, the learner on cuda:1. One deviation from the control: n4 rendered its games
-on the PRO 5000, which now holds the other session's run n7 (10:16-14:16), so n6 renders on a 4090 (the replay ratio is
-fixed, so only the pace differs).
-Expected: (1) in-run, System 2's told: own commands accomplished more often than in n4's last hour (21%) and more often
-than rotated commands, by the third hour; (2) frozen castle crossover (x4c protocol, `runs/n2e/cross.sh`, 12 envs, 45 min,
-same new seeds) of both networks after 2 more hours (`ck/policy_0420.pt`): the two moat phrases separate for n6 (moat time
-under "jump into the castle moat" above "climb out of the moat onto the grass" on at least 9 of 12 envs) and not for the
-control, and n6's castle-door effect is at least the control's; (3) time moving in the course (`scripts/score_bob.py`)
-not below the control's by more than the spread between seeds.
-Kill, checked hourly: gru_saturated above 0.05, dormant_actor above 0.2, w_mean outside 0.5-5; obey_adv below -1 after
-the first hour (compliance only pushing commanded ticks down); most commanded envs more than 75% of an hour on the castle
-grounds while the control's are not (n3's failure); at 3 hours own-command accomplishment not above 21%.
+## Paired run n6a / n6b (pre-registered 2026-10-15 13:00; launched by `runs/n6e/chain.py` when n4's resume exits)
+n6 as first registered was held: `credit()` cancelled the actor's credit (below), and `obey()` uses it, so compliance was
+nearly inert. Both arms now carry the fix and differ only in whether the learner uses System 2's told judgments.
+- Code X = 9b6771b (detached worktree `/home/yezus/agent-pair`): the fix 25ddd06 plus `--hear` (0: System 2 still gets the
+  TOLD list and the ring keeps its judgments, but no told rows train the goal critic). Arm A `runs/n6a`: `--hear 0 --comply 0`.
+  Arm B `runs/n6b`: `--hear 1 --comply 1`. With `--hear 1`, told rows also move rows from the mode-2 (acting) actor terms to
+  the mode-1 actor and out of the push-down, so B differs from A in that too.
+- State: identical copies of n4's 09:02 state (`runs/n6` is the master, kept with STOP). n4's arguments, seed 804, 240
+  play-minutes each (clock 300 -> 540, about 37 min of refill first), games and acting on cuda:0, learner on cuda:1, nothing
+  on the PRO 5000 (the other session's). Two changes from n4, the same in both arms: absolute `--hud-base` and `--reader
+  runs/n6/hud/reader_006.pt` (the 09:02 reader). Run from a worktree with the default relative `--hud-base`, every HUD
+  refit thread of n4's resume and n7 died (FileNotFoundError runs/k1/hud/labels_k1.json), so both played on reader_v8.
+- Order: A from about 13:45, B after A ends (two 96k rings do not fit in RAM together), unless A was killed. Agreed with the
+  other session: it keeps the PRO 5000 and stays under about 45 GB of RAM until about 02:00.
+- Guards (`runs/n6e/watch.py`, every 30 s, touches STOP and writes KILLED): K1 traceback in stdout; K2 MemAvailable below
+  15 GB or swap above 7 GB; K3 s2_weekly 85 or more; K6 (A) heard or obey_adv nonzero; K7 gru_saturated above 0.05,
+  dormant_actor above 0.2, belief_srank below 400, w_mean outside 0.5-5 or ent below 0.4 for 10 rows. Checked by hand:
+  K5 at 15 play-minutes, adv/sigma of the explore and progress streams within about twice n4's band; B only, obey_adv below
+  -1 over an hour after the first; B's own-command accomplishment at clock 420-480 below A's same hour by more than 2
+  env-clustered standard errors; for two consecutive hours, at least 13 of 16 own envs above 75% on the castle grounds, or
+  own-env course time below 0.05, while the other arm's same hours are not.
+- Primary outcome (frozen, thinker off, telemetry): castle crossover of B's and A's final networks, 4 conditions ("climb
+  out of the moat onto the grass", "jump into the castle moat", "enter the castle through the front door", none), 2,400
+  ticks each, 12 envs per process, `--hz 20`, temperature 1, reader_006, three phrase orders in which the climb-out block
+  follows each other condition once (seeds 1301-1303), 36 envs per network, scored over the longest common length of
+  whole 9,600-tick cycles. Metric per env: moat exits per 1,000 moat ticks under "climb out" minus under none (moat = level
+  16 and y below -500; an exit stays on level 16). A rate conditioned on being in the moat, because in x4c the block after
+  one that ended in the moat had 20 points more moat time. Decision: B passes if the B - A difference over the 36 envs
+  (paired by seed and env) has a one-sided sign-flip p below 0.05 with shards as clusters, a bootstrap 90% lower bound
+  above 0, and the same sign at the clock-480 checkpoints. Null if the 90% upper bound is below the smallest detectable
+  difference, which I compute on x4c before scoring any arm. Otherwise inconclusive. One network per arm: a pass means
+  "B's network follows the climb-out phrase more than A's", not an effect size across training runs.
+- Secondary, in this order: the same rate for moat entries per 1,000 grounds ticks under "jump into the castle moat" minus
+  none; castle entries per 1,000 grounds ticks under the door phrase minus none; navigation (no command, power-on, 24 envs,
+  temperature 0.5 and 1) B not below A; thinker on (own / blank / rotated commands, 12 envs, 45 min) B's own minus rotated
+  at least A's. In-run, supporting only (B trains on this judge): System 2's accomplishment of own commands (envs 2-17) per
+  clock hour, B against A, env-clustered, by phrase class; told against telemetry for moat, castle, Bob-omb and bridge
+  phrases in both arms.
+- Expected: A shows whether the fix acts live (entropy and logp_adv move off n4's 2.0 and 0.026 within the first hour) or
+  is inert, which the per-tick probe above makes plausible; B's climb-out rate above A's. A: n4's resume (old alignment,
+  dead HUD refits, games on the PRO 5000) is a reference only.
 
 ## Exploration noise was the dominant failure (2026-10-15 morning)
 - n4's learner diffused: stick entropy 1.44 -> 1.90 in 5 h, advantage weights 1.12 on average, log-prob/advantage cosine
