@@ -83,6 +83,7 @@ def arguments():
     p.add_argument("--shuffle-review", action="store_true", help="control: time-to-go labels and advised pads permuted together across the key frames of each review, and its credits across its intervals")
     p.add_argument("--advice", type=float, default=1.0, help="weight of the explore actor's cross-entropy to the advice head's pad on every tick (0 switches it off)")
     p.add_argument("--imitate", type=float, default=1.0, help="weight of the actor's imitation of its own logged pads conditioned on the phrase System 2 used for what they did (0 switches it off)")
+    p.add_argument("--comply", type=float, default=1.0, help="weight of the goal stream's advantage, under the shown command, in the actor's advantage on explore rows whose command System 2 judged (0 switches it off)")
     p.add_argument("--rotate", type=int, default=0, help="control: the last k envs are shown the command of the env k places before them instead of their own")
     p.add_argument("--blank", type=int, default=0, help="control: the k envs before the rotated ones are shown no command")
     p.add_argument("--hz", type=float, default=0.0, help="lock-step ticks per second at most (0: as fast as it goes); paces a run without a learner")
@@ -169,7 +170,7 @@ if __name__ == "__main__":
             print(json.dumps({"replay_bytes_per_tick": replay.bytes, "replay_gb": round(replay.bytes * args.cap * n / 2 ** 30, 2), "frames_gb": round(replay.jpg.nbytes / 2 ** 30, 2)}), flush=True)
             learner = Learner(copy.deepcopy(net).to(args.learn_device), replay, act=net, device=args.learn_device, K=args.pick or 16, commit=args.commit, lr=args.lr, warm=args.warm,
                               ratio=args.ratio, sync=args.sync, seed=args.seed, review=review, goals=args.goals, advice=args.advice, words=words, imitate=args.imitate,
-                              dyn=args.dyn)
+                              dyn=args.dyn, comply=args.comply)
             if resume:
                 learner.load(ck["learner"])
             if (run / "replay.pt").exists():

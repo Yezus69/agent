@@ -11,7 +11,7 @@ import torch
 import torch.nn as nn
 
 SLOT = 24576
-HOST = ("pad", "counts", "first", "r_task", "r_nov", "r_rev", "size", "gdid", "gcmd")
+HOST = ("pad", "counts", "first", "r_task", "r_nov", "r_rev", "size", "gdid", "gcmd", "told")
 LIFE = ("size", "pad", "counts", "r_task", "first")
 
 
@@ -63,9 +63,9 @@ class Replay:
         z = lambda dt, *s, dev="cpu": torch.zeros(cap, n, *s, dtype=dt, device=dev)
         self.tok, self.cls, self.h = z(torch.int8, *grid, k, dev=self.dev), z(torch.half, d, dev=self.dev), z(torch.half, hid, dev=self.dev)
         self.pad, self.counts, self.first, self.r_task, self.r_nov, self.r_rev, self.size = z(torch.int8, len(factors)), z(torch.half, 8), z(torch.bool), z(torch.float32), z(torch.float32), z(torch.float32), z(torch.int32)
-        self.gdid, self.gcmd = z(torch.int32) - 1, z(torch.int32) - 1
+        self.gdid, self.gcmd, self.told = z(torch.int32) - 1, z(torch.int32) - 1, z(torch.int8) - 1
         self.fields = ("tok", "cls", "pad", "counts", "first", "r_task", "r_nov", "h", "gcmd")
-        self.bytes = sum(getattr(self, f)[0, 0].numel() * getattr(self, f).element_size() for f in self.fields + ("r_rev", "size", "gdid"))
+        self.bytes = sum(getattr(self, f)[0, 0].numel() * getattr(self, f).element_size() for f in self.fields + ("r_rev", "size", "gdid", "told"))
         ring = lambda f, dt, *s: np.lib.format.open_memmap(f, "r+" if Path(f).exists() else "w+", dt, (cap, *s))
         self.jpg, self.stamp = (None, None) if frames is None else (ring(frames, np.uint8, n, slot), ring(Path(frames).with_suffix(".tick.npy"), np.int64))
         self.n, self.cap, self.slot, self.lo, self.head, self.lock = n, cap, slot, 0, 0, threading.Lock()
@@ -86,7 +86,7 @@ class Replay:
             assert tick == self.head, (tick, self.head)
             for f, v in values.items():
                 getattr(self, f)[tick % self.cap].copy_(v)
-            self.r_rev[tick % self.cap], self.gdid[tick % self.cap] = 0, -1
+            self.r_rev[tick % self.cap], self.gdid[tick % self.cap], self.told[tick % self.cap] = 0, -1, -1
             if self.jpg is not None:
                 self.stamp[tick % self.cap] = -1
                 for e, b in enumerate(jpgs):
@@ -116,6 +116,22 @@ class Replay:
             t = torch.arange(max(a, self.lo, self.head - self.cap), min(z + 1, self.head)) % self.cap
             self.gdid[t, e] = gid
         return len(t)
+
+    def shown(self, e, ticks):
+        with self.lock:
+            lo = max(self.lo, self.head - self.cap)
+            return [int(self.gcmd[t % self.cap, e]) if lo <= t < self.head else -1 for t in ticks]
+
+    def judge(self, e, a, z, gid, at=None):
+        with self.lock:
+            lo = max(self.lo, self.head - self.cap)
+            t = torch.arange(max(a, lo), min(z + 1, self.head))
+            t = t[self.gcmd[t % self.cap, e] == gid]
+            before = t < at if at is not None else torch.ones(len(t), dtype=torch.bool)
+            self.told[t % self.cap, e] = torch.where(before, 0, -1).to(torch.int8)
+            if at is not None and before.any() and lo <= at < self.head:
+                self.told[at % self.cap, e] = 1
+        return int(before.sum())
 
     def span(self, e, a, z, step):
         with self.lock:
@@ -192,7 +208,7 @@ class Replay:
         stop = row("first", (tt % cap) * n + e[:, None]) | (tt >= head)
         kmax = torch.where(stop.any(1), stop.int().argmax(1), later[1])
         k = torch.minimum((later[0] * (later[1] / later[0]) ** torch.rand(B)).long(), kmax)
-        out = {f: row(f, idx) for f in ("pad", "first")} | {f: row(f, idx[:L]) for f in ("counts", "r_task", "r_nov", "r_rev", "gdid", "gcmd")}
+        out = {f: row(f, idx) for f in ("pad", "first")} | {f: row(f, idx[:L]) for f in ("counts", "r_task", "r_nov", "r_rev", "gdid", "gcmd", "told")}
         out |= {"ok": t < head, "pad0": row("pad", ((s - 1) % cap) * n + e), "hind": kmax > 0}
         cuts = out["first"].any(-1).nonzero().flatten().tolist()
         i, w, g = move(torch.cat([idx.flatten(), (s % cap) * n + e, ((t0 + k) % cap) * n + e]), self.dev).split([idx.numel(), B, B])

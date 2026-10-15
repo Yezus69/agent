@@ -26,7 +26,9 @@ BODY = ("You are reviewing a recording of one play session of this game in order
         "bridge\", \"ride the checkerboard lift up\", \"climb onto the Chain Chomp's post\", \"ground pound the post\"). Then segments: the frames split into consecutive stretches "
         "(from and to are frame indices; the first starts at frame 1, each starts at the frame after the previous one ended, the last ends at the last frame), each with did: what "
         "the player actually accomplished in that stretch, in the same imperative style, whether or not it helped (for example \"fall into the trench\", \"wander on the grass\", "
-        "\"cross the wooden bridge\", \"pause the game\").")
+        "\"cross the wooden bridge\", \"pause the game\"). Then told: one entry for each step listed under TOLD below, which the player was told to do during "
+        "the listed frames, with from and to as listed and done: the index of the first frame that shows the step accomplished, or 0 if it was not accomplished within those "
+        "frames; judge only what the frames show (an empty list when nothing is listed).")
 HEAD = "COACH'S NOTE (your own, from earlier recordings of this player; follow its objective): "
 ASK = ("You are the coach of this player. Each recording you review is at most two minutes long and you never see more than one, so this digest of your own earlier reviews is your only "
        "memory. Write the coach's note that will be shown to you at the top of every future review: what the player can already do reliably, where exactly they are stuck and for how "
@@ -38,6 +40,7 @@ NOTE = {"type": "object", "properties": {"note": {"type": "string"}, "objective"
 STICKS = ["none", "up", "up-right", "right", "down-right", "down", "down-left", "left", "up-left", "unknown"]
 STATE = {"type": "string", "enum": ["ok", "danger", "dying", "stuck"]}
 EVENT = {"type": "object", "properties": {"i": {"type": "integer"}, "what": {"type": "string"}}, "required": ["i", "what"], "additionalProperties": False}
+TOLD = {"type": "object", "properties": {"from": {"type": "integer"}, "to": {"type": "integer"}, "done": {"type": "integer"}}, "required": ["from", "to", "done"], "additionalProperties": False}
 SEGMENT = {"type": "object", "properties": {"from": {"type": "integer"}, "to": {"type": "integer"}, "did": {"type": "string"}}, "required": ["from", "to", "did"], "additionalProperties": False}
 BAND = 44
 try:
@@ -50,7 +53,8 @@ def schema(buttons):
     frame = {"type": "object", "properties": {"i": {"type": "integer"}, "place": {"type": "string"}, "togo": {"type": "integer"}, "credit": {"type": "integer"}, "state": STATE, "stick": {"type": "string", "enum": STICKS}, "tilt": {"type": "string", "enum": ["full", "half"]},
                                               "buttons": {"type": "array", "items": {"type": "string", "enum": list(buttons)}}}, "required": ["i", "place", "togo", "credit", "state", "stick", "tilt", "buttons"], "additionalProperties": False}
     return {"type": "object", "properties": {"frames": {"type": "array", "items": frame}, "events": {"type": "array", "items": EVENT}, "next": {"type": "string"}, "goal": {"type": "string"},
-                                             "segments": {"type": "array", "items": SEGMENT}}, "required": ["frames", "events", "next", "goal", "segments"], "additionalProperties": False}
+                                             "segments": {"type": "array", "items": SEGMENT}, "told": {"type": "array", "items": TOLD}},
+            "required": ["frames", "events", "next", "goal", "segments", "told"], "additionalProperties": False}
 
 
 def runs(m):
@@ -76,6 +80,21 @@ def keyed(c, lo=40, hi=48):
     return best
 
 
+def stretches(cmds):
+    out = []
+    for j, c in enumerate(cmds):
+        if out and out[-1][2] == c and out[-1][1] == j:
+            out[-1][1] = j + 1
+        elif c >= 0:
+            out.append([j + 1, j + 1, c])
+    return [(p, q, min(q + 1, len(cmds)), c) for p, q, c in out]
+
+
+def prompt(brief, note, n, told):
+    return (brief + "\n" + (HEAD + note + "\n" if note else "") + BODY.replace("N frames", f"{n} frames") + "\nTOLD:"
+            + ("".join(f'\n- frames {p}-{q}: "{t}"' for p, q, t in told) or " nothing."))
+
+
 def sheets(frames, labels):
     out = []
     for s in range(0, len(frames), 12):
@@ -96,7 +115,7 @@ class Review:
         self.ring, self.near, self.closer, self.every, self.memo, self.coaching = ring, [], 0, every, [], False
         self.words, self.command, self.commanded, self.archive = words, np.full(n, -1), np.full(n, -1), archive
         self.since, self.note, self.objective, self.noted, self.at, self.notes = 0, "", "", 0.0, 0, []
-        self.calls = self.done = self.failed = self.skipped = self.flying = 0
+        self.calls = self.done = self.failed = self.skipped = self.flying = self.judged = self.met = 0
         self.set = {"cls": torch.zeros(0, d, dtype=torch.half), "togo": torch.zeros(0), "stars": torch.zeros(0, dtype=torch.long), "pad": torch.zeros(0, 1 + len(buttons), dtype=torch.int8), "blocks": torch.zeros(0, 3, dtype=torch.long)}
 
     def offer(self, jpgs, cls, stars, tick, new, seconds):
@@ -166,7 +185,8 @@ class Review:
                 ticks, frames, cls = self.ring.span(env, at - 60, at + 60, 3)
                 stars = [rows] * len(ticks)
             pics = sheets(frames, [f"#{j + 1}  {(t - ticks[0]) // 600:02d}:{(t - ticks[0]) % 600 / 10:04.1f}" for j, t in enumerate(ticks)])
-            text = self.brief + "\n" + (HEAD + self.note + "\n" if self.note else "") + BODY.replace("N frames", f"{len(ticks)} frames")
+            told = [x for x in stretches(self.ring.shown(env, ticks)) if x[3] < len(self.words.texts)] if self.ring is not None and self.words is not None else []
+            text = prompt(self.brief, self.note, len(ticks), [(p, q, self.words.texts[c]) for p, _, q, c in told])
             epoch, objective = self.since, self.objective
             for attempt in range(2):
                 a = self.s2.ask(text, pics, schema=self.schema, effort=self.effort, model=self.model, key={"call": call, "env": env, "attempt": attempt, "ticks": ticks}, scale=1).result()
@@ -176,7 +196,7 @@ class Review:
                     if self.archive is not None:
                         jp = [cv2.imencode(".jpg", np.ascontiguousarray(x[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tobytes() for x in frames]
                         np.savez(self.archive / f"{call:07d}.npz", env=env, ticks=np.array(ticks), jpg=np.frombuffer(b"".join(jp), np.uint8), off=np.cumsum([0] + [len(x) for x in jp]),
-                                 answer=np.array(json.dumps(a)), note=np.array(self.note))
+                                 answer=np.array(json.dumps(a)), note=np.array(self.note), told=np.array(json.dumps([[p, q, self.words.texts[c]] for p, _, q, c in told])))
                     togo, credit = [x["togo"] for x in f], [x["credit"] / 100 for x in f]
                     ids = self.words.ids([a["goal"]] + [x["did"] for x in a["segments"]]) if self.words is not None else None
                     with self.lock:
@@ -185,6 +205,7 @@ class Review:
                             self.ring.credit(env, ticks, credit[:1] + self.rng.permutation(credit[1:]).tolist() if self.shuffle else credit, at is not None)
                             if ids is not None:
                                 self.label(env, ticks, a["segments"], ids, at)
+                            self.judge(env, ticks, told, a.get("told", []), at)
                             if at is None and len(t := self.set["togo"][max(self.since, len(self.set["togo"]) - 20000):]) and min(togo) / 100 <= float(torch.quantile(t, 0.1)):
                                 self.near = (self.near + [(env, stars[int(np.argmin(togo))], ticks[int(np.argmin(togo))])])[-8:]
                         if ids is not None and at is None and ticks[-1] > self.commanded[env]:
@@ -202,6 +223,19 @@ class Review:
         g = [x[2] for x in ok]
         for (a, z, _), x in zip(ok, self.rng.permutation(g).tolist() if self.shuffle else g):
             self.ring.segment(env, ticks[a - 1], ticks[z] - 1 if z < len(ticks) else ticks[-1] + (10 if at is None else 3) - 1, x)
+
+    def judge(self, env, ticks, told, said, at):
+        got = {(x["from"], x["to"]): x["done"] for x in said}
+        done = [d if (d := got.get((p, q))) is not None and (d == 0 or p <= d <= q) else None for p, _, q, _ in told]
+        if self.shuffle:
+            k, old = [j for j, d in enumerate(done) if d is not None], list(done)
+            for j, i in zip(k, self.rng.permutation(k).tolist()):
+                p, _, q, _ = told[j]
+                done[j] = old[i] if not old[i] or p <= old[i] <= q else int(self.rng.integers(p, q + 1))
+        for (p, last, _, c), d in reversed(list(zip(told, done))):
+            if d is not None:
+                self.ring.judge(env, ticks[p - 2] + 1 if p > 1 else ticks[0], ticks[last] - 1 if last < len(ticks) else ticks[-1] + (10 if at is None else 3) - 1, c, ticks[d - 1] if d else None)
+                self.judged, self.met = self.judged + 1, self.met + bool(d)
 
     def store(self, call, cls, togo, stars, pads, epoch=None):
         y, pads = torch.tensor(togo, dtype=torch.float32).clamp(min=0) / 100, torch.tensor(pads, dtype=torch.int8)
@@ -230,7 +264,8 @@ class Review:
     def stats(self):
         return {"review_calls": self.calls, "review_done": self.done, "review_failed": self.failed, "review_skipped": self.skipped, "review_flying": self.flying, "review_closer": self.closer,
                 "labels": len(self.set["togo"]), "epoch_labels": self.count(), "val_labels": self.count(True), "objective": self.objective, "s2_weekly": self.s2.weekly,
-                "goals": len(self.words.texts) if self.words is not None else 0, "commands": int((self.command >= 0).sum())}
+                "goals": len(self.words.texts) if self.words is not None else 0, "commands": int((self.command >= 0).sum()),
+                "told_ranges": self.judged, "told_done": self.met}
 
     def state(self):
         return dict(self.set) | {"calls": self.calls, "since": self.since, "note": self.note, "objective": self.objective, "noted": self.noted, "at": self.at, "memo": self.memo, "notes": self.notes,

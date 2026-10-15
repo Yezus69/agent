@@ -195,9 +195,8 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
             shown = np.where(np.arange(n) >= n - rotate, np.roll(cmd, rotate), np.where(np.arange(n) >= n - rotate - blank, -1, cmd))
             shown = torch.as_tensor(shown if fixed is None else fixed[(np.arange(n) + (tick - first) // period) % len(fixed)], device=dev)
             vec = words.vectors if words is not None else ()
-            text = torch.where((shown >= 0)[:, None], vec[shown.clamp(0, len(vec) - 1)].float(), 0.0) if len(vec) else None
+            text, told = torch.where((shown >= 0)[:, None], vec[shown.clamp(0, len(vec) - 1)].float(), 0.0) if len(vec) else None, (shown >= 0) & (mode == 2)
             if text is not None:
-                told = (shown >= 0) & (mode == 2)
                 text = text * told[:, None]
             with lock, torch.no_grad():
                 h2 = net.step(net.tokens.decode(tok) if ready else torch.zeros(n, *net.grid, net.cfg["k"], device=dev), prev, cnt, h)
@@ -218,7 +217,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
             if not pipe:
                 frames = env.step(pad).copy()
             if ready and replay is not None:
-                replay.add(tick, tok, cls, env.executed_actions() if hasattr(env, "executed_actions") else act, cnt, dm | fresh, r, ri, h[0], shown.int(), jp)
+                replay.add(tick, tok, cls, env.executed_actions() if hasattr(env, "executed_actions") else act, cnt, dm | fresh, r, ri, h[0], torch.where(told, shown, -1).int(), jp)
                 credit(r)
             h, prev = torch.where(lv[None, :, None], h2, h), act
             for i in np.flatnonzero(live):

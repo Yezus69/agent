@@ -47,13 +47,18 @@ def reach(first, ok, t, k, j=slice(None)):
     return (seg[t + k, j] == seg[t, j]) & ok[t + k, j]
 
 
+def met(told, gcmd, c):
+    j = torch.where(told == 0, torch.arange(len(told), device=told.device)[:, None], -1).cummax(0).values
+    return (told == 1) & (torch.where(j >= 0, gcmd.gather(0, j.clamp(min=0)), -1) == c)
+
+
 def part(cuts, a, z):
     return [t - a for t in cuts if a <= t < z]
 
 
 class Learner:
     def __init__(self, net, replay, act=None, device="cuda", B=64, burn=40, train=80, n=10, K=16, near=15, far=(50, 150), later=(10, 1200), commit=8, lr=1e-4,
-                 warm=20000, ratio=64.0, sync=10.0, seed=0, review=None, goals=False, snap=120.0, need=480, advice=1.0, unlike=3.0, words=None, imitate=1.0, dyn=1.0, drop=0.2):
+                 warm=20000, ratio=64.0, sync=10.0, seed=0, review=None, goals=False, snap=120.0, need=480, advice=1.0, unlike=3.0, words=None, imitate=1.0, dyn=1.0, drop=0.2, comply=1.0):
         assert 1 <= commit <= n
         self.net, self.replay, self.act, self.dev, self.commit = net.train(), replay, act, torch.device(device), commit
         self.B, self.burn, self.train, self.n, self.K, self.near, self.far, self.later = B, burn, train, n, K, near, far, later
@@ -69,7 +74,7 @@ class Learner:
         self.updates, self.trained, self.var = 0, 0, torch.zeros(len(GAMMA), device=self.dev)
         self.sums, self.t0, self.u0 = {}, time.time(), 0
         self.review, self.goals, self.snap, self.need, self.advice, self.unlike, self.health = review, goals, snap, need, advice, unlike, {}
-        self.words, self.imitate, self.dyn, self.drop, self.G = words, imitate, dyn, drop, None
+        self.words, self.imitate, self.dyn, self.drop, self.comply, self.G = words, imitate, dyn, drop, comply, None
         self.told = copy.deepcopy(net.advice).requires_grad_(False).eval()
         self.told_at, self.told_labels = time.time(), review.count() if review is not None else 0
 
@@ -87,14 +92,33 @@ class Learner:
             g = F.normalize(phi(gcls), dim=-1) * (kind < 2)[:, None]
             z = F.normalize(phi(b["cls"][:self.L].float()), dim=-1)
         arrived = (1 - (z * g).sum(-1) <= tau) & (kind < 2)
-        did = b["gdid"][self.burn]
-        said = (did >= 0) & (torch.rand(B, device=self.dev, generator=self.gen) >= self.drop)
-        gone = torch.cat([torch.zeros_like(arrived[:self.burn]), ((b["gdid"][self.burn:self.L] != did) & (b["gdid"][self.burn:self.L] >= 0)).int().cummax(0).values.bool()])
-        arrived, g = torch.where(said, gone, arrived), g * ~said[:, None]
-        mode = torch.cat([torch.zeros_like(kind), torch.where((kind < 2) | said, 1, 2)])
-        cmd = self.texts(b["gcmd"][self.burn + self.train // 2]) * (torch.rand(B, 1, device=self.dev, generator=self.gen) >= self.drop)
-        text = torch.where(said[:, None], self.texts(did), cmd * (mode[B:] == 2)[:, None])
-        return torch.cat([torch.zeros_like(g), g]), mode, torch.cat([torch.zeros_like(arrived), arrived], 1), kind, torch.cat([torch.zeros_like(text), text]), said
+        did, told, cmd = b["gdid"][self.burn], b["told"], b["gcmd"][self.burn]
+        keep = torch.rand(B, device=self.dev, generator=self.gen) >= self.drop
+        said, heard, coin = (did >= 0) & keep, (told[self.burn] == 0) & keep, torch.rand(B, device=self.dev, generator=self.gen) < 0.5
+        said, heard = said & ~(heard & coin), heard & ~(said & ~coin)
+        start = torch.zeros_like(arrived[:self.burn])
+        gone = torch.cat([start, ((b["gdid"][self.burn:self.L] != did) & (b["gdid"][self.burn:self.L] >= 0)).int().cummax(0).values.bool()])
+        hit = torch.cat([start, met(told, b["gcmd"], cmd)[self.burn:].int().cummax(0).values.bool()])
+        arrived, g = torch.where(said, gone, torch.where(heard, hit, arrived)), g * ~(said | heard)[:, None]
+        mode = torch.cat([torch.zeros_like(kind), torch.where((kind < 2) | said | heard, 1, 2)])
+        shown = self.texts(b["gcmd"][self.burn + self.train // 2]) * (torch.rand(B, 1, device=self.dev, generator=self.gen) >= self.drop)
+        text = torch.where(said[:, None], self.texts(did), torch.where(heard[:, None], self.texts(cmd), shown * (mode[B:] == 2)[:, None]))
+        return torch.cat([torch.zeros_like(g), g]), mode, torch.cat([torch.zeros_like(arrived), arrived], 1), kind, torch.cat([torch.zeros_like(text), text]), said.long() + 2 * heard.long()
+
+    def obey(self, b, Y, a, r, f, mode, text):
+        net, bu, tr, B = self.net, self.burn, self.train, self.B
+        told, gc, out = b["told"], b["gcmd"], torch.zeros(tr, 2 * B, device=self.dev)
+        c = gc[bu + tr // 2]
+        on = (told[bu:bu + tr] == 0) & (gc[bu:bu + tr] == c) & (mode[B:] == 2) & (text[B:].abs().sum(-1) > 0)
+        o = on.any(0).nonzero().flatten()
+        if not self.comply or not len(o) or float(self.var[1]) <= 0:
+            return out, on
+        j = B + o
+        ctx = net.ctx(Y.new_zeros(len(o), net.z), torch.ones(len(o), dtype=torch.long, device=self.dev), self.texts(c[o]))
+        v = net.value(net.q(Y[:, j], a[:, :, j], ctx, self.target)).amin(-2).mean(0)[..., 1]
+        A = credit(r[:, j, 1], f[:, j] | met(told, gc, c)[bu + 1:, o], v, GAMMA[1], tr)
+        out[:, j] = self.comply * A * on[:, o] / net.sigma[1].clamp(min=1e-3)
+        return out, on
 
     def texts(self, ids):
         v = self.words.vectors if self.words is not None else ()
@@ -151,7 +175,8 @@ class Learner:
         cls = b["cls"]
         with torch.no_grad():
             y2, _ = net.features(tok[bu + tr:], prev[bu + tr:], cnt[bu + tr:], h, first[bu + tr:L], part(b["cuts"], bu + tr, L))
-        g, mode, arrived, kind, text, said = self.context(b)
+        g, mode, arrived, kind, text, src = self.context(b)
+        said, heard = src == 1, src == 2
         c = net.ctx(g, mode, text)
         two = lambda x: torch.cat([x, x], 1)
         P = slice(bu + 1, L)
@@ -178,7 +203,8 @@ class Learner:
                 held &= ~live | two((pad[bu + j:bu + j + tr] == pad[bu:bu + tr]).all(-1))[..., None]
                 live &= ~stop[j:j + tr]
         mask = torch.ones(tr, 2 * B, len(GAMMA), device=self.dev)
-        mask[..., 1] = (mode == 1) & ~arrived[bu:bu + tr]
+        told, gc = b["told"][bu:bu + tr], b["gcmd"][bu:bu + tr]
+        mask[..., 1] = (mode == 1) & ~arrived[bu:bu + tr] & torch.cat([torch.ones_like(told, dtype=torch.bool), ~heard | ((told == 0) & (gc == gc[0]))], 1)
         fit = mask * held
         logits = net.q(Y[:tr], at, c)
         ce = -(twohot(G, net.bins)[..., None, :, :] * F.log_softmax(logits.float(), -1)).sum(-1).mean(-2)
@@ -191,7 +217,8 @@ class Learner:
             m1, m2 = (A * kept).sum((0, 1)) / k.clamp(min=1), (A ** 2 * kept).sum((0, 1)) / k.clamp(min=1)
             self.var = torch.where(k > 0, 0.99 * self.var + 0.01 * m2, self.var)
             net.sigma.copy_((self.var / (1 - 0.99 ** (self.updates + 1))).sqrt())
-            adv = net.combine(A, mode)
+            ob, obeyed = self.obey(b, Y, a, r, f, mode, text)
+            adv = net.combine(A, mode) + ob
             w = adv.exp().clamp(max=20) * keep * ~arrived[bu:bu + tr]
             lost = (-two(b["r_rev"][bu + 2:bu + 2 + tr]) / net.sigma[3].clamp(min=1e-3)).clamp(0, self.unlike) * keep * (mode != 1)
         lps, ks = net.logps(lg, hd, at, pv[:tr]), keep.sum().clamp(min=1)
@@ -202,7 +229,7 @@ class Learner:
         wm, cos = self.world(y, pad, cls, first, b["ok"]) if self.dyn else (torch.zeros((), device=self.dev), {})
         did = b["gdid"][bu:bu + tr]
         on = ((did >= 0) & (keep[:, :B] > 0)).float()
-        seen = ((kind == 0) & ~said) & ~arrived[bu:bu + tr, B:] & (keep[:, B:] > 0)
+        seen = ((kind == 0) & (src == 0)) & ~arrived[bu:bu + tr, B:] & (keep[:, B:] > 0)
         imit = torch.zeros((), device=self.dev)
         if self.imitate and on.any():
             cb = net.ctx(y.new_zeros(tr, B, net.z), torch.full((tr, B), 2, device=self.dev), self.texts(did))
@@ -219,6 +246,8 @@ class Learner:
                  "logp_adv": F.cosine_similarity(centred(lp.detach()), centred(adv), 0),
                  "option_rows": fit.sum() / mask.sum().clamp(min=1), "rev_share": b["r_rev"][P].abs().sum() / (b["r_rev"][P].abs().sum() + b["r_task"][P].abs().sum()).clamp(min=1e-9),
                  "advice": heed, "advice_fit": af, "imit": imit, "imit_on": on.mean(), "said": said.float().mean(), "said_done": (arrived[bu + 1:, B:].any(0) * said).sum() / said.sum().clamp(min=1),
+                 "heard": heard.float().mean(), "heard_done": (arrived[bu + 1:, B:].any(0) * heard).sum() / heard.sum().clamp(min=1), "obey": obeyed.float().mean(),
+                 "obey_adv": ob[:, B:].sum() / obeyed.sum().clamp(min=1),
                  "arrival": (arrived[bu + 1:, B:].any(0) * hind).sum() / hind.sum().clamp(min=1), "at_goal": (arrived[bu:bu + tr, B:].float().mean(0) * hind).sum() / hind.sum().clamp(min=1)} | cos
         return per.sum() + actor + self.dyn * wm + af + self.advice * heed + self.imitate * imit, stats
 

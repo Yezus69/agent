@@ -2,6 +2,7 @@ import copy
 import itertools
 import json
 import math
+import re
 import threading
 import time
 from concurrent.futures import Future
@@ -16,12 +17,12 @@ import torch.nn.functional as F
 
 from couch.adapter.base import stick_cell
 from couch.agent.hud import Relabel, decode
-from couch.agent.learn import Learner, advising, nstep, reach, twohot
+from couch.agent.learn import Learner, advising, met, nstep, reach, twohot
 from couch.agent.novelty import Novelty, jpeg
 from couch.agent.play import PIECE, Recorder
 from couch.agent.policy import COUNTERS, Policy, counters
 from couch.agent.replay import HOST, Replay, Tokens
-from couch.agent.review import ASK, BODY, HEAD, NOTE, STICKS, Review, keyed, schema
+from couch.agent.review import ASK, BODY, HEAD, NOTE, STICKS, Review, keyed, prompt, schema, stretches
 from couch.agent.reward import Reward
 
 
@@ -104,17 +105,17 @@ def test_tokens_round_trip():
     assert float(err[inside].max()) <= 2 / 127 + 1e-5 and torch.allclose(y.flatten(0, 1).std(0), torch.ones(6), atol=0.05)
 
 
-def filled(ticks=25, cap=10, n=2, boots=()):
+def filled(ticks=25, cap=10, n=2, boots=(), cmd=lambda t: -1):
     rp = Replay(n, cap, (5, 2), grid=(1, 1), k=2, d=4, hid=3)
     for t in range(ticks):
         rp.add(t, torch.zeros(n, 1, 1, 2, dtype=torch.int8), torch.full((n, 4), float(t)), torch.full((n, 2), t % 5), torch.zeros(n, 8), torch.full((n,), t in boots),
-               torch.zeros(n), torch.full((n,), float(t)), torch.zeros(n, 3), torch.full((n,), -1), None)
+               torch.zeros(n), torch.full((n,), float(t)), torch.zeros(n, 3), torch.full((n,), cmd(t)), None)
     return rp
 
 
 def test_replay_wraps_and_windows_stay_written():
     rp = filled()
-    assert rp.bytes == 2 + 8 + 2 + 16 + 1 + 4 + 4 + 6 + 4 + 4 + 4 + 4 and rp.added() == 50
+    assert rp.bytes == 2 + 8 + 2 + 16 + 1 + 4 + 4 + 6 + 4 + 4 + 4 + 4 + 1 and rp.added() == 50
     assert sorted(rp.r_nov[:, 0].tolist()) == list(range(15, 25))
     rp.r_task[0, 1] = 2.0
     torch.manual_seed(0)
@@ -831,7 +832,7 @@ def test_review_stores_time_to_go_and_advised_pads_retries_an_incomplete_answer_
     assert [sum(a[2]["key"]["env"] == e for a in judge.asked) for e in range(3)] == [1, 2, 2]
     text, frames, kw = next(a for a in judge.asked if a[2]["key"]["env"] == 0)
     keep = [keyed(walk[:, e].half().float().numpy()) for e in range(2)]
-    assert text == "BRIEF\n" + BODY.replace("Below are N frames", f"Below are {len(keep[0])} frames") and kw["schema"] == schema(("A", "B")) and (kw["model"], kw["effort"]) == ("gpt-6.1-sol", "medium")
+    assert text == "BRIEF\n" + BODY.replace("Below are N frames", f"Below are {len(keep[0])} frames") + "\nTOLD: nothing." and kw["schema"] == schema(("A", "B")) and (kw["model"], kw["effort"]) == ("gpt-6.1-sol", "medium")
     assert kw["schema"]["properties"]["frames"]["items"]["properties"]["buttons"]["items"]["enum"] == ["A", "B"] and "unknown = the frame does not show which way to go" in text
     assert len(frames) == -(-len(keep[0]) // 12) and frames[0].shape[1] == 4 * 640 and kw["key"]["ticks"] == [10 * k for k in keep[0]]
     s = rv.set
@@ -884,6 +885,12 @@ class Ring:
     def credit(self, e, ticks, vals, over=True):
         return 0
 
+    def shown(self, e, ticks):
+        return [-1] * len(ticks)
+
+    def judge(self, e, a, z, gid, at=None):
+        return 0
+
 
 def test_a_review_that_reaches_the_lowest_tenth_of_time_to_go_is_followed_by_a_closer_one_of_the_ring_around_that_frame():
     gate = threading.Event()
@@ -931,7 +938,7 @@ def test_every_stored_review_is_remembered_at_the_runs_clock_and_a_coachs_note_h
         while rv.flying:
             time.sleep(0.005)
     m = [len(a[2]["key"]["ticks"]) for a in judge.asked]
-    assert [a[0] for a in judge.asked] == ["BRIEF\n" + BODY.replace("N frames", f"{m[0]} frames"), "BRIEF\n" + HEAD + "Cross the bridge.\n" + BODY.replace("N frames", f"{m[1]} frames")]
+    assert [a[0] for a in judge.asked] == ["BRIEF\n" + BODY.replace("N frames", f"{m[0]} frames") + "\nTOLD: nothing.", "BRIEF\n" + HEAD + "Cross the bridge.\n" + BODY.replace("N frames", f"{m[1]} frames") + "\nTOLD: nothing."]
     assert rv.memo == [(1000 + t / 10, [f"place {i % 3}" for i in range(k)], [2 * i for i in range(k)], ["took a coin"], "go on", "") for t, k in zip((291, 591), m)]
 
 
@@ -1232,12 +1239,14 @@ def test_the_schema_requires_a_goal_and_segments_that_tile_the_frames():
     import jsonschema
 
     s, frame = schema(("A", "B")), {"i": 1, "place": "lawn", "togo": 5, "credit": 0, "state": "ok", "stick": "up", "tilt": "full", "buttons": ["A"]}
-    good = {"frames": [frame], "events": [], "next": "go", "goal": "cross the wooden bridge", "segments": [{"from": 1, "to": 1, "did": "wander on the grass"}]}
+    good = {"frames": [frame], "events": [], "next": "go", "goal": "cross the wooden bridge", "segments": [{"from": 1, "to": 1, "did": "wander on the grass"}], "told": [{"from": 1, "to": 1, "done": 0}]}
     jsonschema.validate(good, s)
-    for bad in ({k: v for k, v in good.items() if k != "goal"}, {k: v for k, v in good.items() if k != "segments"}, good | {"segments": [{"from": 1, "to": 1}]}, good | {"segments": [{"from": 1, "to": 1, "did": "x", "why": "y"}]}):
+    jsonschema.validate(good | {"told": []}, s)
+    for bad in ({k: v for k, v in good.items() if k != "goal"}, {k: v for k, v in good.items() if k != "segments"}, good | {"segments": [{"from": 1, "to": 1}]}, good | {"segments": [{"from": 1, "to": 1, "did": "x", "why": "y"}]},
+                {k: v for k, v in good.items() if k != "told"}, good | {"told": [{"from": 1, "to": 1}]}):
         with pytest.raises(jsonschema.ValidationError):
             jsonschema.validate(bad, s)
-    assert "Then goal:" in BODY and "Then segments:" in BODY and "N frames" in BODY
+    assert "Then goal:" in BODY and "Then segments:" in BODY and "Then told:" in BODY and "N frames" in BODY
 
 
 def test_a_review_labels_each_valid_segments_ticks_in_the_ring_up_to_the_next_segment_and_a_closer_one_labels_its_finer_stretches_without_commanding():
@@ -1292,3 +1301,141 @@ def test_words_dedupes_canonical_phrases_grows_past_its_capacity_keeps_ids_and_r
     back = Words("cuda:0")
     back.load(w.state())
     assert back.texts == w.texts and back.ids(["jump onto platform 7", "cross the wooden bridge"]) == [10, 0] and float((back.vectors.float() * w.vectors.float()).sum(1).min()) > 0.999
+
+
+def test_a_judgment_marks_the_ticks_its_command_was_shown_until_the_accomplishing_tick_marks_that_tick_only_after_them_and_resets_with_the_slot():
+    rp = filled(ticks=30, cap=40, n=1, cmd=lambda t: 7 if 5 <= t <= 14 or 18 <= t <= 21 else 9 if t >= 22 else -1)
+    assert rp.shown(0, [3, 6, 29, 30, -1]) == [-1, 7, 9, -1, -1] and bool((rp.told == -1).all())
+    assert rp.judge(0, 2, 25, 7, 20) == 12 and rp.judge(0, 22, 35, 9) == 8 and rp.judge(0, 0, 4, 7, 3) == 0 and rp.judge(0, 23, 29, 9, 23) == 0
+    want = torch.full((30,), -1, dtype=torch.int8)
+    want[5:15], want[18:20], want[20], want[22] = 0, 0, 1, 0
+    assert torch.equal(rp.told[:30, 0], want)
+    torch.manual_seed(0)
+    b = rp.sample(200, 6, 2, skip=1, later=(1, 3), hot=0.0, margin=0)
+    assert torch.equal(b["told"], want[b["r_nov"].long()])
+    for t in range(30, 46):
+        rp.add(t, *(getattr(rp, f)[0] for f in rp.fields), None)
+    assert bool((rp.told[torch.arange(30, 46) % 40] == -1).all()) and rp.told[20 % 40, 0] == 1 and rp.judge(0, 0, 7, 7) == 2
+
+
+def test_met_is_a_one_whose_last_judged_tick_carried_the_command():
+    told = torch.tensor([[-1, 0, 0, 1, -1, 0, 1, 0, 1, 1]]).T.expand(10, 3)
+    gcmd = torch.tensor([[-1, 4, 4, 5, -1, 5, -1, 4, 4, 4]], dtype=torch.int32).T.expand(10, 3)
+    got = met(told, gcmd, torch.tensor([4, 5, 6], dtype=torch.int32))
+    assert got[:, 0].tolist() == [False, False, False, True, False, False, False, False, True, True] and got[:, 1].nonzero().flatten().tolist() == [6] and not got[:, 2].any()
+
+
+def test_stretches_list_each_commanded_run_through_the_key_frame_after_it_and_the_prompt_names_them():
+    assert stretches([-1, 3, 3, -1, 3, 5, 5]) == [(2, 3, 4, 3), (5, 5, 6, 3), (6, 7, 7, 5)] and stretches([-1, -1]) == []
+    assert prompt("BRIEF", "", 7, [(2, 4, "cross the wooden bridge"), (6, 7, "ride the lift")]) == "BRIEF\n" + BODY.replace("N frames", "7 frames") + '\nTOLD:\n- frames 2-4: "cross the wooden bridge"\n- frames 6-7: "ride the lift"'
+    assert prompt("BRIEF", "note", 3, []) == "BRIEF\n" + HEAD + "note\n" + BODY.replace("N frames", "3 frames") + "\nTOLD: nothing."
+
+
+class Hearer(Teller):
+    def __init__(self, rule):
+        super().__init__(lambda m: [(1, m)])
+        self.rule, self.texts = rule, []
+
+    def ask(self, text, frames, **kw):
+        self.texts.append(text)
+        listed = [(int(a), int(b)) for a, b in re.findall(r"\n- frames (\d+)-(\d+):", text)]
+        f = Future()
+        f.set_result(super().ask(text, frames, **kw).result() | {"told": [{"from": p, "to": q, "done": d} for (p, q), d in zip(listed, self.rule(listed))] + [{"from": 99, "to": 100, "done": 99}]})
+        return f
+
+
+def heard(tmp_path=None, shuffle=False, seed=0):
+    words = Phrases()
+    words.ids(["cross the wooden bridge", "ride the lift", "pound the post"])
+    rp = filled(ticks=600, cap=1000, n=1, cmd=lambda t: -1 if t < 100 else 0 if t < 250 else 1 if t < 400 else 2)
+    rv = Review(Hearer(lambda listed: [listed[0][1], 0, listed[2][1] + 3]), "", 1, ("A", "B"), d=16, ring=rp, words=words, archive=tmp_path, shuffle=shuffle, seed=seed)
+    rv.review(0, 0, rows_from(0, 60), None, 0.0)
+    return rv, rp
+
+
+def test_a_review_lists_the_commands_shown_at_its_key_frames_and_writes_each_valid_judgment_into_the_ring_with_an_earlier_arrival_kept_over_a_later_command(tmp_path):
+    rv, rp = heard(tmp_path)
+    t, text = rv.s2.asked[0], rv.s2.texts[0]
+    cmds = [-1 if x < 100 else 0 if x < 250 else 1 if x < 400 else 2 for x in t]
+    (p0, l0, q0, _), (p1, l1, q1, _), (p2, l2, q2, _) = stretches(cmds)
+    assert text.endswith(f'\nTOLD:\n- frames {p0}-{q0}: "cross the wooden bridge"\n- frames {p1}-{q1}: "ride the lift"\n- frames {p2}-{q2}: "pound the post"') and q0 == l0 + 1 == p1
+    want = torch.full((600,), -1, dtype=torch.int8)
+    want[100:400] = 0
+    want[t[q0 - 1]] = 1
+    assert t[q0 - 1] >= 250 and torch.equal(rp.told[:600, 0], want) and (rv.stats()["told_ranges"], rv.stats()["told_done"]) == (2, 1)
+    assert json.loads(str(np.load(tmp_path / "0000000.npz")["told"])) == [[p0, q0, "cross the wooden bridge"], [p1, q1, "ride the lift"], [p2, q2, "pound the post"]]
+
+
+def test_a_shuffled_review_moves_its_judgments_between_the_listed_commands():
+    got = set()
+    for seed in range(8):
+        rv, rp = heard(shuffle=True, seed=seed)
+        ones = (rp.told[:600, 0] == 1).nonzero().flatten().tolist()
+        assert rv.stats()["told_done"] == 1 and len(ones) == 1
+        got.add(int(rp.told[399, 0]))
+    assert got == {0, -1}
+
+
+def told_batch(learner, rp, groups):
+    b = blank(learner, rp)
+    b["pad"][:] = torch.tensor([2, 0], dtype=torch.int8)
+    b["gdid"][:], b["gcmd"][:], b["told"][:] = -1, -1, -1
+    for cols, gcmd, told in groups:
+        b["gcmd"][:, cols], b["told"][:, cols] = torch.tensor(gcmd, dtype=torch.int32)[:, None], torch.tensor(told, dtype=torch.int8)[:, None]
+    return b
+
+
+def test_told_rows_train_the_goal_critic_under_the_shown_command_on_judged_ticks_until_its_arrival_failures_included():
+    net, rp, learner = toy()
+    star(copy.deepcopy(net), 500, 8, rp)
+    learner.words, learner.drop = SimpleNamespace(vectors=F.normalize(torch.randn(3, net.text), dim=-1)), 0.0
+    B, bu, tr, L = learner.B, learner.burn, learner.train, learner.L
+    one = [-1] * bu + [0] * 6 + [1] + [-1] * (L - bu - 7)
+    two = [-1] * bu + [0] * 4 + [-1] * 4 + [0] * (L - bu - 8)
+    b = told_batch(learner, rp, [(slice(0, B // 2), [2] * L, one), (slice(B // 2, B), [2] * (bu + 4) + [-1] * 4 + [2] * (L - bu - 8), two)])
+    g, mode, arrived, kind, text, src = learner.context(b)
+    assert bool((src == 2).all()) and bool((mode[B:] == 1).all()) and torch.allclose(text[B:], learner.G[2].expand(B, -1)) and not text[:B].any() and not g.any()
+    assert arrived[:, B:B + B // 2].float().mean(1).tolist() == [0.0] * (bu + 6) + [1.0] * (L - bu - 6) and not arrived[:, B + B // 2:].any()
+    q, leaf = net.q, []
+    net.q = lambda h, a, c, critics=None: q(h, a, c, critics) if critics is not None else leaf.append(torch.zeros(*a.shape[:-1], 2, 4, len(net.bins), requires_grad=True)) or leaf[0]
+    learner.context = lambda b: (g, mode, arrived, kind, text, src)
+    learner.losses(b)[0].backward()
+    fit = leaf[0].grad.abs().sum((-3, -1))[..., 1] > 0
+    assert not fit[:, :B].any() and fit[:, B:B + B // 2].float().mean(1).tolist() == [1.0] * 6 + [0.0] * (tr - 6)
+    assert fit[:, B + B // 2:].float().mean(1).tolist() == [1.0] * 4 + [0.0] * 4 + [1.0] * (tr - 8)
+
+
+def test_a_row_with_a_judged_command_and_a_hindsight_phrase_trains_one_of_them_at_even_odds():
+    net, rp, learner = toy()
+    star(copy.deepcopy(net), 500, 8, rp)
+    learner.words, learner.B = SimpleNamespace(vectors=F.normalize(torch.randn(3, net.text), dim=-1)), 400
+    b = told_batch(learner, rp, [(slice(None), [1] * learner.L, [0] * learner.L)])
+    b["gdid"][:] = 0
+    src = learner.context(b)[5]
+    said, heard_, none = float((src == 1).float().mean()), float((src == 2).float().mean()), float((src == 0).float().mean())
+    assert 0.33 < said < 0.47 and 0.33 < heard_ < 0.47 and 0.12 < none < 0.28
+
+
+def obeyed(comply, var=0.01):
+    net, rp, learner = toy()
+    star(copy.deepcopy(net), 500, 8, rp)
+    learner.words, learner.drop, learner.comply, learner.var[1] = SimpleNamespace(vectors=F.normalize(torch.randn(3, net.text), dim=-1)), 0.0, comply, var
+    B, bu, L = learner.B, learner.burn, learner.L
+    come = [-1] * (bu + 1) + [0] * 7 + [1] + [-1] * (L - bu - 9)
+    never = [-1] * (bu + 1) + [0] * (L - bu - 1)
+    b = told_batch(learner, rp, [(slice(0, 4), [1] * L, come), (slice(4, 8), [1] * L, never), (slice(8, 12), [1] * L, [-1] * L)])
+    learner.target = [lambda x: twohot(torch.tensor([0.0, -0.5, 0.0, 0.0]).expand(*x.shape[:-1], 4), net.bins).log().flatten(-2)] * 2
+    x = torch.full((learner.train, 2 * B), -1.0, requires_grad=True)
+    net.logps = lambda *a: x[..., None]
+    loss, stats = learner.losses(b)
+    loss.backward()
+    return -x.grad * x.numel(), stats, learner
+
+
+def test_compliance_adds_the_goal_streams_advantage_under_the_shown_command_on_its_judged_explore_ticks_and_nowhere_else():
+    w, stats, learner = obeyed(1.0)
+    B = learner.B
+    assert torch.allclose(w[:, :B], torch.ones(learner.train, B)) and torch.allclose(w[:, B + 8:], torch.ones(learner.train, B - 8))
+    assert torch.allclose(w[0, B:B + 8], torch.ones(8)) and bool((w[1:7, B:B + 4] > 1.3).all()) and bool((w[1:7, B + 4:B + 8] < 0.95).all())
+    assert float(w[6, B]) == pytest.approx(math.exp(0.49), rel=1e-3)
+    assert float(stats["obey"]) > 0 and torch.allclose(obeyed(0.0)[0], torch.ones_like(w)) and torch.allclose(obeyed(1.0, var=0.0)[0], torch.ones_like(w))
