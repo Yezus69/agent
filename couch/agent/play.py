@@ -109,7 +109,7 @@ def log(run, row):
 
 
 def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None, review=None, goals=False, task_envs=None, pick=0, direct=0.0, commit=1, near=256, shuffle_goals=False,
-        min_ratio=0.0, save=None, seed=0, film=4, stride=1, pipe=True, retain=40, disk_min=10.0, watch=None, snap=10.0, spent=0.0, labels=None, words=None, rotate=0, blank=0, device="cuda"):
+        min_ratio=0.0, save=None, seed=0, film=4, stride=1, pipe=True, retain=40, disk_min=10.0, watch=None, snap=10.0, spent=0.0, labels=None, words=None, rotate=0, blank=0, hz=0.0, device="cuda"):
     run, dev, n = Path(run), torch.device(device), env.n
     pipe = pipe and hasattr(env, "send")
     eyes, rec, gen, pool = Eyes(dev, env.frame_hw, batch_size=n), Recorder(run, n, film, stride, retain), torch.Generator(dev).manual_seed(seed), ThreadPoolExecutor(8)
@@ -120,6 +120,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
     lock = learner.lock if learner is not None else contextlib.nullcontext()
     lives = total = 0
     tick, hour = replay.head if replay is not None else 0, int(spent // 3600)
+    first = tick
     etick, held = np.zeros(n, int), np.zeros(n, int)
     sums = {"r_obj": 0.0, "r_int": 0.0}
     ready = bool(net.tokens.ready)
@@ -219,6 +220,8 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
             etick += live
             total += int(live.sum())
             tick += 1
+            if hz:
+                time.sleep(max(0.0, t0 + (tick - first) / hz - time.time()))
             if learner is not None:
                 if tick % 100 == 0:
                     learner.bank = (novelty.frozen, novelty.protos[:novelty.size].clone(), novelty.tau)
