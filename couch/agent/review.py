@@ -187,6 +187,8 @@ class Review:
                                 self.label(env, ticks, a["segments"], ids, at)
                             if at is None and len(t := self.set["togo"][max(self.since, len(self.set["togo"]) - 20000):]) and min(togo) / 100 <= float(torch.quantile(t, 0.1)):
                                 self.near = (self.near + [(env, stars[int(np.argmin(togo))], ticks[int(np.argmin(togo))])])[-8:]
+                        if ids is not None and at is None and ticks[-1] > self.commanded[env]:
+                            self.command[env], self.commanded[env] = ids[0], ticks[-1]
                     return self.store(call, cls, togo, stars,
                                       [[-1 if x["stick"] == "unknown" else stick_cell(x["stick"], x["tilt"] == "half")] + [int(b in x["buttons"]) for b in self.buttons] for x in f], epoch)
         finally:
@@ -200,8 +202,6 @@ class Review:
         g = [x[2] for x in ok]
         for (a, z, _), x in zip(ok, self.rng.permutation(g).tolist() if self.shuffle else g):
             self.ring.segment(env, ticks[a - 1], ticks[z] - 1 if z < len(ticks) else ticks[-1] + (10 if at is None else 3) - 1, x)
-        if at is None and ticks[-1] > self.commanded[env]:
-            self.command[env], self.commanded[env] = ids[0], ticks[-1]
 
     def store(self, call, cls, togo, stars, pads, epoch=None):
         y, pads = torch.tensor(togo, dtype=torch.float32).clamp(min=0) / 100, torch.tensor(pads, dtype=torch.int8)

@@ -109,7 +109,7 @@ def log(run, row):
 
 
 def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None, review=None, goals=False, task_envs=None, pick=0, direct=0.0, commit=1, near=256, shuffle_goals=False,
-        min_ratio=0.0, save=None, seed=0, film=4, stride=1, pipe=True, retain=40, disk_min=10.0, watch=None, snap=10.0, spent=0.0, labels=None, words=None, rotate=0, device="cuda"):
+        min_ratio=0.0, save=None, seed=0, film=4, stride=1, pipe=True, retain=40, disk_min=10.0, watch=None, snap=10.0, spent=0.0, labels=None, words=None, rotate=0, blank=0, device="cuda"):
     run, dev, n = Path(run), torch.device(device), env.n
     pipe = pipe and hasattr(env, "send")
     eyes, rec, gen, pool = Eyes(dev, env.frame_hw, batch_size=n), Recorder(run, n, film, stride, retain), torch.Generator(dev).manual_seed(seed), ThreadPoolExecutor(8)
@@ -190,7 +190,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
             if review is not None:
                 review.command[d] = -1
             cmd = review.command if review is not None else np.full(n, -1)
-            shown = torch.as_tensor(np.where(np.arange(n) >= n - rotate, np.roll(cmd, rotate), cmd), device=dev)
+            shown = torch.as_tensor(np.where(np.arange(n) >= n - rotate, np.roll(cmd, rotate), np.where(np.arange(n) >= n - rotate - blank, -1, cmd)), device=dev)
             vec = words.vectors if words is not None else ()
             text = torch.where((shown >= 0)[:, None], vec[shown.clamp(0, len(vec) - 1)].float(), 0.0) if len(vec) else None
             if text is not None:

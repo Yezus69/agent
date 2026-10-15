@@ -83,6 +83,7 @@ def arguments():
     p.add_argument("--advice", type=float, default=1.0, help="weight of the explore actor's cross-entropy to the advice head's pad on every tick (0 switches it off)")
     p.add_argument("--imitate", type=float, default=1.0, help="weight of the actor's imitation of its own logged pads conditioned on the phrase System 2 used for what they did (0 switches it off)")
     p.add_argument("--rotate", type=int, default=0, help="control: the last k envs are shown the command of the env k places before them instead of their own")
+    p.add_argument("--blank", type=int, default=0, help="control: the k envs before the rotated ones are shown no command")
     p.add_argument("--dyn", type=float, default=1.0, help="weight of the world-model loss (0 skips it)")
     p.add_argument("--local", help="OpenAI-compatible chat URL of a local VLM that does the reviews instead of the hosted System 2")
     p.add_argument("--flight", type=int, default=4, help="reviews in flight")
@@ -105,8 +106,6 @@ def make_env(args, run):
 if __name__ == "__main__":
     args = arguments().parse_args()
     args.commit = args.commit or (8 if args.goals else 1)
-    if args.review and not args.learn:
-        sys.exit("--review needs --learn")
     import copy
 
     import torch
@@ -178,7 +177,7 @@ if __name__ == "__main__":
         reward = Reward(n, Reader(args.reader), game["counters"], run / "ledger.json", relabel)
         fly(env, run, args.minutes, net, reward, novelty, learner, replay, review, goals=args.goals, task_envs=args.task_envs, pick=args.pick, direct=args.direct, commit=args.commit, near=args.near,
             shuffle_goals=args.shuffle_goals, min_ratio=0.0 if args.realtime else args.min_ratio, save=args.learn, seed=args.seed, film=args.film, stride=args.stride,
-            pipe=not args.no_pipe and not args.realtime, retain=args.retain, disk_min=args.disk_min, watch=watch, spent=ck["clock"]["seconds"] if resume else 0.0, labels=ck.get("labels"), words=words, rotate=args.rotate)
+            pipe=not args.no_pipe and not args.realtime, retain=args.retain, disk_min=args.disk_min, watch=watch, spent=ck["clock"]["seconds"] if resume else 0.0, labels=ck.get("labels"), words=words, rotate=args.rotate, blank=args.blank)
     finally:
         watch.close()
         env.close()
