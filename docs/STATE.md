@@ -171,6 +171,24 @@ Kill, checked hourly: gru_saturated above 0.05, dormant_actor above 0.2, w_mean 
 the first hour (compliance only pushing commanded ticks down); most commanded envs more than 75% of an hour on the castle
 grounds while the control's are not (n3's failure); at 3 hours own-command accomplishment not above 21%.
 
+## Exploration noise was the dominant failure (2026-10-15 morning)
+- n4's learner diffused: stick entropy 1.44 -> 1.90 in 5 h, advantage weights 1.12 on average, log-prob/advantage cosine
+  0.086 -> 0.029; bridge entries per hour 96 -> 2; moat share flat at 0.21 for 4 h. Getting out of the moat was not the
+  problem (9,000 exits an hour); falling back in was: a stick resampled every 0.1 s random-walks off any edge.
+- A clipped policy gradient (branch `ppo`, run n5, stopped) failed an offline bench on n4's own last 12k ticks with System 2
+  credits (scratchpad drift/bench.py): over 1,500 updates the regression moved fall pads -3.52 -> -3.94 and gain pads
+  -2.88 -> -1.11 with entropy 2.13 -> 1.83; the clipped update barely moved them, and with imitation raised the fall pads.
+- Frozen test of n4's final network from power-on, 12 envs per arm, same seeds, 30 min, thinker off (`runs/n2e/tmp1`):
+  stick temperature 1.0 / 0.5 / 0.25 -> time in the course 7.8% / 33% / 37%, envs reaching Bob-omb 6 / 11 / 12 of 12,
+  bridge entries 6 / 33 / 50 (crossed 2 / 5 / 12), ticks near the post 445 / 2838 / 3801. The policy's mode knows the
+  way; per-tick sampling at temperature 1 threw it away, and the learner imitated that noise.
+- Run n7 (started 10:16, 240 min, all on GPU 2, `runs/n7/launch.sh`, frozen code `/home/yezus/agent-n7` at 9f6747f): n4's
+  09:02 state, the told/comply code, per-env stick temperature spread 1.0 -> 0.2 over 24 envs (`--temp 1.0,0.2`).
+  Pre-registered against n4's resume (temperature 1, same state, running until about 13:40) and n6 (told, temperature 1,
+  from 13:40): in-run time in the course and bridge entries per hour at least 3x n4's resume from the first hour; at the
+  end, a frozen test at temperature 1 shows the network itself sharpened (course share above n4_end's 7.8% on the same
+  seeds). Kill: in-run course share below n4's resume after 1 h.
+
 ## Next increments (design workflow 2026-10-15 04:00: three independent designs, adversarial synthesis; my additions)
 1. Built 2026-10-15 morning (07c47d2): an honest goal critic and a compliance reward (how it works: above). Offline
    checks (`runs/tc`, production prompt and schema):
