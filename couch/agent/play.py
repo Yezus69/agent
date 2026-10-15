@@ -109,7 +109,7 @@ def log(run, row):
 
 
 def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None, review=None, goals=False, task_envs=None, pick=0, direct=0.0, commit=1, near=256, shuffle_goals=False,
-        min_ratio=0.0, save=None, seed=0, film=4, stride=1, pipe=True, retain=40, disk_min=10.0, watch=None, snap=10.0, spent=0.0, labels=None, words=None, rotate=0, blank=0, hz=0.0, device="cuda"):
+        min_ratio=0.0, save=None, seed=0, film=4, stride=1, pipe=True, retain=40, disk_min=10.0, watch=None, snap=10.0, spent=0.0, labels=None, words=None, rotate=0, blank=0, hz=0.0, reached=0.02, device="cuda"):
     run, dev, n = Path(run), torch.device(device), env.n
     pipe = pipe and hasattr(env, "send")
     eyes, rec, gen, pool = Eyes(dev, env.frame_hw, batch_size=n), Recorder(run, n, film, stride, retain), torch.Generator(dev).manual_seed(seed), ThreadPoolExecutor(8)
@@ -122,7 +122,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
     tick, hour = replay.head if replay is not None else 0, int(spent // 3600)
     first = tick
     etick, held = np.zeros(n, int), np.zeros(n, int)
-    sums = {"r_obj": 0.0, "r_int": 0.0}
+    sums = {"r_obj": 0.0, "r_int": 0.0, "reached": 0.0}
     ready = bool(net.tokens.ready)
     t0 = last = snapped = time.time()
 
@@ -202,6 +202,10 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
                 c = net.ctx(g, mode, text)
                 act = net.act(h2[0], c, mode, prev, gen, pick)
                 mine = net.act(h2[0], c, mode, prev, gen) if pick else act
+                if text is not None and told.any():
+                    done = told & (net.value(net.q(h2[0], act, c)).amin(-2)[:, 1] > -reached) & (torch.arange(n, device=dev) < n - rotate)
+                    review.command[done.cpu().numpy()] = -1
+                    sums["reached"] += float(done.sum())
             due = (held <= 0) | d | ~live
             held = np.where(due, commit, held) - 1
             lv, dt = torch.as_tensor(live, device=dev), torch.as_tensor(due, device=dev)

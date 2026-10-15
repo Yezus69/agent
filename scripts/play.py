@@ -86,6 +86,7 @@ def arguments():
     p.add_argument("--rotate", type=int, default=0, help="control: the last k envs are shown the command of the env k places before them instead of their own")
     p.add_argument("--blank", type=int, default=0, help="control: the k envs before the rotated ones are shown no command")
     p.add_argument("--hz", type=float, default=0.0, help="lock-step ticks per second at most (0: as fast as it goes); paces a run without a learner")
+    p.add_argument("--reached", type=float, default=0.02, help="a command is done when the goal critic's value of reaching it rises above minus this (0.02 = about two ticks away; the critic learns -0.01 just after arrival); the env then plays explore mode until System 2's next goal")
     p.add_argument("--dyn", type=float, default=1.0, help="weight of the world-model loss (0 skips it)")
     p.add_argument("--local", help="OpenAI-compatible chat URL of a local VLM that does the reviews instead of the hosted System 2")
     p.add_argument("--flight", type=int, default=4, help="reviews in flight")
@@ -167,9 +168,10 @@ if __name__ == "__main__":
                               dyn=args.dyn)
             if resume:
                 learner.load(ck["learner"])
-            if resume and (run / "replay.pt").exists():
+            if (run / "replay.pt").exists():
                 replay.load(run / "replay.pt")
                 print(json.dumps({"refill_ticks_per_s": round(replay.refill(Eyes("cuda", env.frame_hw, batch_size=n), net), 1), "head": replay.head}), flush=True)
+                learner.trained = learner.trained if resume else int(args.min_ratio * replay.added())
         relabel = None
         if args.s2:
             from couch.agent.hud import Relabel
@@ -179,7 +181,7 @@ if __name__ == "__main__":
         reward = Reward(n, Reader(args.reader), game["counters"], run / "ledger.json", relabel)
         fly(env, run, args.minutes, net, reward, novelty, learner, replay, review, goals=args.goals, task_envs=args.task_envs, pick=args.pick, direct=args.direct, commit=args.commit, near=args.near,
             shuffle_goals=args.shuffle_goals, min_ratio=0.0 if args.realtime else args.min_ratio, save=args.learn, seed=args.seed, film=args.film, stride=args.stride,
-            pipe=not args.no_pipe and not args.realtime, retain=args.retain, disk_min=args.disk_min, watch=watch, spent=ck["clock"]["seconds"] if resume else 0.0, labels=ck.get("labels"), words=words, rotate=args.rotate, blank=args.blank, hz=args.hz)
+            pipe=not args.no_pipe and not args.realtime, retain=args.retain, disk_min=args.disk_min, watch=watch, spent=ck["clock"]["seconds"] if resume else 0.0, labels=ck.get("labels"), words=words, rotate=args.rotate, blank=args.blank, hz=args.hz, reached=args.reached)
     finally:
         watch.close()
         env.close()
