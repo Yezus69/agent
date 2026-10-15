@@ -1,5 +1,10 @@
 # State (2026-10-15 10:00 CDT, second session on the Linux workstation)
 
+Branch `mem`: replay features and late labels now persist in a sparse NVMe store; `--cap` is the lifetime budget
+(default 1.5M ticks/env, about 1.5 TB for 24 envs). Matching PCA resumes skip refill; legacy/cap changes migrate once.
+Sampling uses threaded contiguous pread, indexed hot rewards and overwrite stamps; replay flush runs off the controller.
+No gameplay result from this storage change.
+
 Goal and rules: AGENTS.md. History by tag: `pre-replay-2026-10-03` (one network + PPO), `pre-one-2026-10-03` (chains, judges,
 programs), older `pre-coins-2026-09-29`, `pre-trim-2026-09-28`, `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`.
 Branch `review` is the system described here. Run n1 (33.5 h, 2026-10-04..06) is described in git history at f29390b.

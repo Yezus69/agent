@@ -24,10 +24,11 @@ args = p.parse_args()
 torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = torch.backends.cudnn.benchmark = True
 net = Policy.load(f"{args.ck}/policy.pt", "cuda")
 ck = torch.load(f"{args.ck}/policy.pt", map_location="cpu", weights_only=False)
-replay = Replay(args.envs, args.cap, net.factors, net.grid, net.cfg["k"], net.d, net.cfg["hid"], "cuda:1", f"{args.run}/frames.npy")
-replay.load(f"{args.ck}/replay.pt")
+replay = Replay(args.envs, args.cap, net.factors, net.grid, net.cfg["k"], net.d, net.cfg["hid"], frames=f"{args.run}/frames.npy", to="cuda:1", tokens=net.tokens)
+refill = replay.load(f"{args.ck}/replay.pt")
 t0 = time.time()
-print("refill ticks/s", round(replay.refill(Eyes("cuda", tuple(16 * g for g in net.grid), batch_size=args.envs), net), 1), "head", replay.head, "in", round(time.time() - t0), "s", flush=True)
+if refill:
+    print("refill ticks/s", round(replay.refill(Eyes("cuda", tuple(16 * g for g in net.grid), batch_size=args.envs), net), 1), "head", replay.head, "in", round(time.time() - t0), "s", flush=True)
 nov = Novelty(args.envs, device="cuda:1")
 nov.load(torch.load(f"{args.run}/novelty.pt", weights_only=False))
 got = []

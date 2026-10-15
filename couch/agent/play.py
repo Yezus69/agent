@@ -113,6 +113,9 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
     run, dev, n = Path(run), torch.device(device), env.n
     pipe = pipe and hasattr(env, "send")
     eyes, rec, gen, pool = Eyes(dev, env.frame_hw, batch_size=n), Recorder(run, n, film, stride, retain), torch.Generator(dev).manual_seed(seed), ThreadPoolExecutor(8)
+    flushing, pending = ThreadPoolExecutor(1), None
+    if replay is not None:
+        replay.tokens = net.tokens
     start = np.array(start_pad(env.factors))
     pad, h = np.tile(start, (n, 1)), torch.zeros(1, n, net.cfg["hid"], device=dev)
     prev, own = torch.as_tensor(pad, device=dev), torch.zeros(n, dtype=torch.bool, device=dev)
@@ -128,13 +131,16 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
     t0 = last = snapped = time.time()
 
     def keep():
-        nonlocal hour
+        nonlocal hour, pending
         reward.save()
         if novelty is not None:
             store(novelty.state(), run / "novelty.pt")
         if learner is None:
             return
-        replay.save(run / "replay.pt")
+        if pending is None or pending.done():
+            if pending is not None:
+                pending.result()
+            pending = flushing.submit(replay.save, run / "replay.pt", replay.head)
         with learner.busy:
             twin, state = copy.deepcopy(learner.net), learner.state()
         seconds = spent + time.time() - t0
@@ -145,9 +151,13 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
             shutil.copyfile(save, run / "ck" / f"policy_{round(seconds / 60):04d}.pt")
 
     def credit(r):
-        for e, t, p in [(e, replay.pay(e, t, p), p) for e, t, p in reward.late] + [(i, tick, r[i]) for i in np.flatnonzero(r > 0)]:
-            if p > 0:
+        for e, t, p in reward.late:
+            if replay.pay(e, t, p) == -1:
+                log(run, {"expired_payment_env": int(e), "tick": int(t), "value": float(p)})
+            elif p > 0:
                 rec.star(replay, e, t - PIECE + 1, t)
+        for e in np.flatnonzero(r > 0):
+            rec.star(replay, e, tick - PIECE + 1, tick)
 
     frames = env.step(pad).copy()
     d = env.dones()
@@ -264,5 +274,10 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
             rec.close(i, {"ticks": int(etick[i]), "censored": True})
         rec.saver.shutdown()
         pool.shutdown()
+        if pending is not None:
+            pending.result()
         keep()
+        flushing.shutdown()
+        if pending is not None:
+            pending.result()
     return {"lives": lives, "ticks": tick}

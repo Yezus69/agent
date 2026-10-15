@@ -66,14 +66,13 @@ def arguments():
     p.add_argument("--pick", type=int, default=0, help="sample this many pads and play the one with the best combined advantage")
     p.add_argument("--direct", type=float, default=0.5, help="share of decision blocks in which the actor plays its own sample every tick instead of one pad picked by the critics and held")
     p.add_argument("--commit", type=int, help="hold each chosen pad for this many ticks; every critic scores pads held this long, bootstrapped with the pick (default 8 with --goals, else 1)")
-    p.add_argument("--cap", type=int, default=30000, help="replay ticks per env")
+    p.add_argument("--cap", type=int, default=1500000, help="lifetime replay ticks per env (24 envs use about 1.5 TB at the default)")
     p.add_argument("--warm", type=int, default=20000, help="env-ticks in the replay before the learner starts")
     p.add_argument("--ratio", type=float, default=128.0, help="max trained ticks per collected env-tick")
     p.add_argument("--min-ratio", type=float, default=0.0, help="lock-step only: the fleet waits until the learner has trained this many ticks per collected tick")
     p.add_argument("--sync", type=float, default=10.0, help="seconds between weight copies to the acting network")
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--learn-device", default="cuda:0")
-    p.add_argument("--ring-device", help="where the replay ring lives (default the learner's device; cpu holds a longer ring in RAM)")
     p.add_argument("--film", type=int, default=4)
     p.add_argument("--stride", type=int, default=1)
     p.add_argument("--retain", type=int, default=40)
@@ -167,7 +166,7 @@ if __name__ == "__main__":
             if not args.learn:
                 novelty.next = float("inf")
         if args.learn:
-            replay = Replay(n, args.cap, factors, grid, net.cfg["k"], net.d, net.cfg["hid"], args.ring_device or args.learn_device, run / "frames.npy", to=args.learn_device)
+            replay = Replay(n, args.cap, factors, grid, net.cfg["k"], net.d, net.cfg["hid"], frames=run / "frames.npy", to=args.learn_device, tokens=net.tokens)
             print(json.dumps({"replay_bytes_per_tick": replay.bytes, "replay_gb": round(replay.bytes * args.cap * n / 2 ** 30, 2), "frames_gb": round(replay.jpg.nbytes / 2 ** 30, 2)}), flush=True)
             learner = Learner(copy.deepcopy(net).to(args.learn_device), replay, act=net, device=args.learn_device, K=args.pick or 16, commit=args.commit, lr=args.lr, warm=args.warm,
                               ratio=args.ratio, sync=args.sync, seed=args.seed, review=review, goals=args.goals, advice=args.advice, words=words, imitate=args.imitate,
@@ -175,8 +174,9 @@ if __name__ == "__main__":
             if resume:
                 learner.load(ck["learner"])
             if (run / "replay.pt").exists():
-                replay.load(run / "replay.pt")
-                print(json.dumps({"refill_ticks_per_s": round(replay.refill(Eyes("cuda", env.frame_hw, batch_size=n), net), 1), "head": replay.head}), flush=True)
+                if replay.load(run / "replay.pt"):
+                    print(json.dumps({"refill_ticks_per_s": round(replay.refill(Eyes("cuda", env.frame_hw, batch_size=n), net), 1), "head": replay.head}), flush=True)
+                    replay.save(run / "replay.pt")
                 learner.trained = learner.trained if resume else int(args.min_ratio * replay.added())
         relabel = None
         if args.s2:
