@@ -244,7 +244,18 @@ agent; my position written first), then cross rounds on each result; answers in 
   each per-tick advantage is independent of the pad credited. Astra and Sol: next is a within-belief improvement operator
   (alternatives scored by the critic, KL-constrained, MPO), gated by a critic-free measurement of how much the logged pad
   predicts the outcome beyond the belief (validated share S, held-out envs, action-shuffled control); Opus: hindsight
-  goal-conditioned values with short subgoals. The measurement runs now (both targets, single pad and 10-pad block).
+  goal-conditioned values with short subgoals.
+- Validated action information (scratchpad `s_measure/`, an Opus agent; n4's ring, frozen 09:02 network, 285k held-out
+  ticks, 4-fold env cross-fitting, stagewise predictors so fit noise cannot pass, controls: a matched past pad and a pad
+  resampled from the frozen actor, block bootstrap): the share of what the belief leaves unexplained that the logged pad
+  explains, single pad / 10-pad block: explore return 0.027 / 0.000, prog 0.000 / 0.036, goal ("said") 0.046 / 0.000,
+  none clear of its control; gates 0.25 / 0.20 / 0.38 all fail. Near-future frame change: phi embedding at t+1..t+30
+  0.004-0.04 per pad; CLS change at t+2 0.19, but 0.02 with START masked (the pause screen). A synthetic effect injected at
+  0.20 is recovered (0.227), at 0.10 only weakly (0.056); a non-causal leak floor sits at about 0.02. On this
+  temperature-1 data the agent's actions carry almost no information about any outcome its learner regresses on, at a
+  tick or over a second. Either the dithering behaviour has no control (a stick that changes on 62% of ticks) or the
+  representation does not see the agent's own motion; a diagnostic with Mario's telemetry displacement as an
+  evaluation-only target separates the two.
 - Lifetime experience store (branch `mem`, built by Sol, reviewed by Astra, fix round f67d815, not merged): cap becomes the
   lifetime budget, tok/cls/h env-major on NVMe read with threaded pread (cold fetch 47 ms p50, 61 ms p95), HOST columns in
   RAM and persisted, vocabulary persisted before ids are published, idempotent payment recovery. Its controller-latency
