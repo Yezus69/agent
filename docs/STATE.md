@@ -4,6 +4,17 @@ Goal and rules: AGENTS.md. History by tag: `pre-replay-2026-10-03` (one network 
 programs), older `pre-coins-2026-09-29`, `pre-trim-2026-09-28`, `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`.
 Branch `review` is the system described here. Run n1 (33.5 h, 2026-10-04..06) is described in git history at f29390b.
 
+## Sessions and leases (read before starting anything; edit your own line when it changes)
+Messages between Claude sessions are often held for approval and expire unread, so this block is the contract; a
+message only points here. Reach the parent by session id local_d04277c9-f92d-449d-bf45-fa1a7c91ff95, the compliance
+session by local_db3e5f59-34e4-4568-ac36-512e8094584c, never by title.
+- Compliance session ("Honest goal critic and compliance reward"): owns the 4090s (cuda 0 and 1) and the live pair n6a
+  then n6b (`runs/n6e/chain.py`, frozen worktree `/home/yezus/agent-pair` at 9b6771b) until about 02:00 2026-10-16.
+- Parent session ("General game-playing agent for SM64"): owns the RTX PRO 5000 (cuda 2) and at most 45 GB of RAM until
+  about 02:00; offline measurements and benches only, no live training run without a line here first. Owns branches
+  `credit` (25ddd06, the credit fix) and `mem` (lifetime store, under final review), worktrees `agent-credit`, `agent-mem`.
+- Open asks: none.
+
 ## Distance to the bar
 Stars taken by the general architecture: 0. The same code does not yet take 120 stars at any amount of compute.
 What stood in the way structurally, and what 2026-10-15 changed:
