@@ -92,7 +92,8 @@ class Learner:
         gone = torch.cat([torch.zeros_like(arrived[:self.burn]), ((b["gdid"][self.burn:self.L] != did) & (b["gdid"][self.burn:self.L] >= 0)).int().cummax(0).values.bool()])
         arrived, g = torch.where(said, gone, arrived), g * ~said[:, None]
         mode = torch.cat([torch.zeros_like(kind), torch.where((kind < 2) | said, 1, 2)])
-        text = self.texts(did) * said[:, None]
+        cmd = self.texts(b["gcmd"][self.burn + self.train // 2]) * (torch.rand(B, 1, device=self.dev, generator=self.gen) >= self.drop)
+        text = torch.where(said[:, None], self.texts(did), cmd * (mode[B:] == 2)[:, None])
         return torch.cat([torch.zeros_like(g), g]), mode, torch.cat([torch.zeros_like(arrived), arrived], 1), kind, torch.cat([torch.zeros_like(text), text]), said
 
     def texts(self, ids):
@@ -177,7 +178,7 @@ class Learner:
                 held &= ~live | two((pad[bu + j:bu + j + tr] == pad[bu:bu + tr]).all(-1))[..., None]
                 live &= ~stop[j:j + tr]
         mask = torch.ones(tr, 2 * B, len(GAMMA), device=self.dev)
-        mask[..., 1] = mode == 1
+        mask[..., 1] = (mode == 1) & ~arrived[bu:bu + tr]
         fit = mask * held
         logits = net.q(Y[:tr], at, c)
         ce = -(twohot(G, net.bins)[..., None, :, :] * F.log_softmax(logits.float(), -1)).sum(-1).mean(-2)
@@ -196,7 +197,7 @@ class Learner:
         lps, ks = net.logps(lg, hd, at, pv[:tr]), keep.sum().clamp(min=1)
         lp = lps.sum(-1)
         actor, ent = -(w * lp + lost * torch.log(-torch.expm1(lps)).sum(-1)).sum() / ks, net.entropy(lg, hd).mean()
-        heed = self.heed(cls[bu:bu + tr], Y[:tr, B:].detach(), c[B:], pv[:tr, B:], (mode[B:] == 2).float())
+        heed = self.heed(cls[bu:bu + tr], Y[:tr, B:].detach(), c[B:], pv[:tr, B:], ((mode[B:] == 2) & (text[B:].abs().sum(-1) == 0)).float())
         centred = lambda x: ((x - (x * keep).sum() / ks) * keep).flatten()
         wm, cos = self.world(y, pad, cls, first, b["ok"]) if self.dyn else (torch.zeros((), device=self.dev), {})
         did = b["gdid"][bu:bu + tr]
@@ -204,7 +205,7 @@ class Learner:
         seen = ((kind == 0) & ~said) & ~arrived[bu:bu + tr, B:] & (keep[:, B:] > 0)
         imit = torch.zeros((), device=self.dev)
         if self.imitate and on.any():
-            cb = net.ctx(y.new_zeros(tr, B, net.z), torch.ones(tr, B, device=self.dev), self.texts(did))
+            cb = net.ctx(y.new_zeros(tr, B, net.z), torch.full((tr, B), 2, device=self.dev), self.texts(did))
             imit = -(net.logps(*net.policy(y.detach(), cb), pad[bu:bu + tr], prev[bu:bu + tr]).sum(-1) * on).sum() / on.sum()
         if self.imitate and seen.any():
             imit = imit - (net.logps(*net.policy(y.detach(), c[B:]), pad[bu:bu + tr], prev[bu:bu + tr]).sum(-1) * seen).sum() / seen.sum()

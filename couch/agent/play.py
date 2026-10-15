@@ -198,14 +198,14 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
             text = torch.where((shown >= 0)[:, None], vec[shown.clamp(0, len(vec) - 1)].float(), 0.0) if len(vec) else None
             if text is not None:
                 told = (shown >= 0) & (mode == 2)
-                g, mode, text = g * ~told[:, None], torch.where(told, 1, mode), text * told[:, None]
+                text = text * told[:, None]
             with lock, torch.no_grad():
                 h2 = net.step(net.tokens.decode(tok) if ready else torch.zeros(n, *net.grid, net.cfg["k"], device=dev), prev, cnt, h)
                 c = net.ctx(g, mode, text)
                 act = net.act(h2[0], c, mode, prev, gen, pick)
                 mine = net.act(h2[0], c, mode, prev, gen) if pick else act
                 if text is not None and told.any() and fixed is None:
-                    done = told & (net.value(net.q(h2[0], act, c)).amin(-2)[:, 1] > -reached) & (torch.arange(n, device=dev) < n - rotate)
+                    done = told & (net.value(net.q(h2[0], act, net.ctx(g * 0, torch.ones_like(mode), text))).amin(-2)[:, 1] > -reached) & (torch.arange(n, device=dev) < n - rotate)
                     review.command[done.cpu().numpy()] = -1
                     sums["reached"] += float(done.sum())
             due = (held <= 0) | d | ~live
