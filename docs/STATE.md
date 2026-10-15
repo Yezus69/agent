@@ -1,10 +1,13 @@
 # State (2026-10-15 10:00 CDT, second session on the Linux workstation)
 
-Branch `mem`: lifetime replay features/JPEGs persist in a sparse NVMe store; `--cap` is the lifetime budget
-(default 1.5M ticks/env, about 1.5 TB for 24 envs). HOST columns and stamps live in RAM; one writer handles rows, late labels and saves.
+Branch `mem`: lifetime replay features/JPEGs persist in a reserved NVMe store; `--cap` is the lifetime budget
+(default 1.5M ticks/env, about 1.7 TB reserved for 24 envs). HOST columns and stamps live in RAM; one writer handles rows, late labels and saves.
 Sampling uses threaded pread plus staged rows, block hot counts and historical overwrite validation with iterative retries.
 Vocabulary is durable before ID publication; payment targets, ledger and head commit together after their training rows flush.
-Matching PCA resumes skip refill; cap changes copy features; only legacy stores refill. No gameplay or real-time result from this change.
+Matching PCA resumes skip refill; cap changes copy features; only legacy stores refill. Every column is reserved before play, including full JPEG slots.
+An exclusive run-directory lock protects cleanup of abandoned stores; bench closes unadopted copies. Replay meta commits every minute on the writer.
+Policy/novelty writes run in the background from snapshots; the first fitted PCA checkpoints before any replay rows publish. Resume and acting refuse unknown phrase IDs.
+Launchers choose --cap explicitly; replay HOST columns always live in RAM. No gameplay, real-time or storage-timing result from this change.
 
 Goal and rules: AGENTS.md. History by tag: `pre-replay-2026-10-03` (one network + PPO), `pre-one-2026-10-03` (chains, judges,
 programs), older `pre-coins-2026-09-29`, `pre-trim-2026-09-28`, `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`.
@@ -22,7 +25,7 @@ What stood in the way structurally, and what 2026-10-15 changed:
    its own pads conditioned on what System 2 says each stretch achieved (hindsight), and a goal critic learns the same
    relabelled goals by TD.
 3. Learned state was thrown away: System 2's labels lived 16-34 minutes in a ring on the learner's GPU, reviewed frames
-   were lost with the ring. Now: a 96,000-tick ring in RAM (about 80 minutes at 2x real time) and every reviewed key frame
+   were lost with the ring. Now: lifetime features/JPEGs on NVMe with HOST columns in RAM, and every reviewed key frame
    archived with System 2's answer (`run/archive`), the start of a dataset that can train a local thinker.
 Still capping it (each stays as written with 100x compute):
 - Perception is fixed PCA of frozen DINOv3 patches (`replay.Tokens`); no trainable pixel path.
@@ -36,7 +39,7 @@ Still capping it (each stays as written with 100x compute):
   with hand-set radius and neighbourhood (`novelty.py`, tau 0.3, 256 nearest), and phrase and frame goals sit in two
   separate input slots. Not run live yet.
 - No imagination or search: the world-model gate failed its leak-free version (below).
-- Rare successes expire with the ring (80 minutes); the star sensor is a HUD reader confirmed by System 2 and cannot read 100+.
+- Rare successes expire beyond --cap (about 28 h at 15 ticks/s with the default); the star sensor is a HUD reader confirmed by System 2 and cannot read 100+.
 
 ## Measured 2026-10-15 before the change (run n1 traces, the saved ring, play tests)
 - Post: Mario within 600 units of the Chain Chomp's post at most 0.9% of his moving time; 776 ground pounds near it in
@@ -86,7 +89,7 @@ Still capping it (each stays as written with 100x compute):
   written onto its ticks (`gdid`); the command actually shown is logged (`gcmd`, -1 for task envs); told is written into
   the ring's `told` column (0 on the ticks the command was shown before it was accomplished, 1 at the accomplishing tick);
   every reviewed key frame is archived with the answer and the told list (`run/archive`).
-- Learner (15 updates/s on a 4090, a 96k-tick ring in RAM, `--ring-device cpu`): the four critic streams as before (task,
+- Learner (measured at 15 updates/s on a 4090 with the old 96k ring; lifetime NVMe replay unmeasured): the four critic streams as before (task,
   goal, explore, prog); explore rows train with the command they were shown (20% dropped); every labelled tick trains the
   actor by imitation of its own logged pad under the phrase of what it did (explore mode, belief detached); a share of
   rows whose first tick carries a phrase or a judged command trains the goal stream (time to arrival, fit only before

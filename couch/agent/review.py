@@ -279,6 +279,8 @@ class Review:
             self.words.load(s.get("words", {"texts": []}))
         k = min(len(c := s.get("command", [])), len(self.command))
         self.command[:k] = c[:k]
+        if (gid := int(self.command.max())) >= (vocab := len(self.words.texts) if self.words is not None else 0):
+            raise ValueError(f"Checkpoint command phrase ID {gid} exceeds loaded vocabulary ({vocab} phrases); restore words.pt")
 
     def close(self):
         self.pool.shutdown(wait=False, cancel_futures=True)

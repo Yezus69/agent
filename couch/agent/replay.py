@@ -1,3 +1,4 @@
+import fcntl
 import hashlib
 import itertools
 import os
@@ -84,36 +85,49 @@ class Replay:
         self.bytes = int(sum(np.dtype(dt).itemsize * np.prod(shape[2:]) for dt, shape in self.spec.values()))
         self.spec |= {"jpg": (np.uint8, (cap, n, slot)), "stamp": (np.int64, (cap,))}
         self.shape = (n, tuple(factors), tuple(grid), k, d, hid, slot)
-        meta = self.root / "replay.pt"
-        old = torch.load(meta, map_location="cpu", weights_only=False) if meta.exists() else {}
-        journal = self.root / "payments.pt"
-        paid = old if "payments" in old else torch.load(journal, weights_only=False) if journal.exists() else {}
-        self.payments, self.ledger = paid.get("payments", {}), paid.get("ledger")
-        self.check(old)
-        source = self.root / old["files"] if "layout" in old else None
-        reuse = source is not None and old["cap"] == cap
-        allocated = sum(p.stat().st_blocks * 512 for p in source.iterdir()) if reuse else 0
-        need = int(n * cap * (self.bytes + min(slot, 14600) + 8 / n) * 1.1) - allocated
-        free = shutil.disk_usage(self.root).free
-        if need > free:
-            raise ValueError(f"Replay cap={cap}, envs={n} needs {max(need, 0) / 1e12:.3f} TB free (features + average JPEGs + 10% margin); only {free / 1e12:.3f} TB available; reduce --cap")
-        self.directory = source if reuse else Path(tempfile.mkdtemp(prefix="replay-", dir=self.root))
-        self.maps = {}
-        for f, (dt, shape) in self.spec.items():
-            path = self.directory / f"{f}.npy"
-            if reuse and not path.exists():
-                raise ValueError(f"Replay store is incomplete: {path}")
-            x = np.lib.format.open_memmap(path, "r+" if reuse else "w+", dtype=dt, shape=shape)
-            if x.shape != shape or x.dtype != np.dtype(dt):
-                raise ValueError(f"Replay column {f} has incompatible shape or dtype")
-            if not reuse and f in ("gdid", "gcmd", "told", "stamp"):
-                x[:] = -1
-            self.maps[f] = x
-            setattr(self, f, torch.from_numpy(x).transpose(0, 1) if f in ("tok", "cls", "h") else x if f == "jpg" else x.copy() if f == "stamp" else torch.from_numpy(x.copy()))
-            if f in ("tok", "cls", "h"):
-                self.fds[f] = (os.open(path, os.O_RDONLY), x.offset)
-        self.hot_counts = np.zeros((2, (cap * n + 4095) // 4096), np.int64)
-        self.needs_refill, self.retired = False, []
+        self.fds["root"] = (os.open(self.root, os.O_DIRECTORY), 0)
+        try:
+            fcntl.flock(self.fds["root"][0], fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            self.close()
+            raise ValueError(f"Replay run directory already open: {self.root}") from exc
+        try:
+            meta = self.root / "replay.pt"
+            old = torch.load(meta, map_location="cpu", weights_only=False) if meta.exists() else {}
+            self.payments, self.ledger = old.get("payments", {}), old.get("ledger")
+            self.check(old)
+            source = self.root / old["files"] if "layout" in old else None
+            for p in self.root.glob("replay-*"):
+                if p.is_dir() and p != source:
+                    shutil.rmtree(p)
+            reuse = self.adopted = source is not None and old["cap"] == cap
+            allocated = sum(p.stat().st_blocks * 512 for p in source.iterdir()) if reuse else 0
+            need = int(max(0, n * cap * (self.bytes + slot) + cap * 8 + len(self.spec) * 4096 - allocated) * 1.1)
+            free = shutil.disk_usage(self.root).free
+            if need > free:
+                raise ValueError(f"Replay cap={cap}, envs={n} needs {max(need, 0) / 1e12:.3f} TB free (features + full JPEG slots + 10% margin); only {free / 1e12:.3f} TB available; reduce --cap")
+            self.directory = source if reuse else Path(tempfile.mkdtemp(prefix="replay-", dir=self.root))
+            self.maps = {}
+            for f, (dt, shape) in self.spec.items():
+                path = self.directory / f"{f}.npy"
+                if reuse and not path.exists():
+                    raise ValueError(f"Replay store is incomplete: {path}")
+                x = np.lib.format.open_memmap(path, "r+" if reuse else "w+", dtype=dt, shape=shape)
+                if x.shape != shape or x.dtype != np.dtype(dt):
+                    raise ValueError(f"Replay column {f} has incompatible shape or dtype")
+                with open(path, "r+b") as fh:
+                    os.posix_fallocate(fh.fileno(), 0, path.stat().st_size)
+                if not reuse and f in ("gdid", "gcmd", "told", "stamp"):
+                    x[:] = -1
+                self.maps[f] = x
+                setattr(self, f, torch.from_numpy(x).transpose(0, 1) if f in ("tok", "cls", "h") else x if f == "jpg" else x.copy() if f == "stamp" else torch.from_numpy(x.copy()))
+                if f in ("tok", "cls", "h"):
+                    self.fds[f] = (os.open(path, os.O_RDONLY), x.offset)
+            self.hot_counts = np.zeros((2, (cap * n + 4095) // 4096), np.int64)
+            self.needs_refill, self.retired = False, []
+        except BaseException:
+            self.close()
+            raise
 
     def identity(self):
         if self.tokens is None or not bool(self.tokens.ready):
@@ -129,6 +143,8 @@ class Replay:
     def close(self):
         self.writer.shutdown()
         self.pool.shutdown()
+        if hasattr(self, "directory") and not self.adopted:
+            shutil.rmtree(self.directory, ignore_errors=True)
         for fd, _ in self.fds.values():
             os.close(fd)
         self.fds.clear()
@@ -142,7 +158,7 @@ class Replay:
         f = (self.r_task, self.r_rev)[stream].numpy().reshape(-1)
         rows = np.flatnonzero(f[a:a + 4096]) + a
         t = self.stamp[rows // self.n]
-        return rows[(t >= max(self.lo, self.head - self.cap)) & (t < self.head) & (t % self.cap == rows // self.n)]
+        return rows[(t >= max(self.lo, self.head - self.cap)) & (t < self.head)]
 
     def index(self, stream, ticks, envs):
         rows = (np.asarray(ticks) % self.cap) * self.n + np.asarray(envs)
@@ -323,6 +339,7 @@ class Replay:
                 raise ValueError("Replay migration requires JPEG refill before saving")
             for x in self.maps.values():
                 x.flush()
+            self.adopted = True
             store(s | {"identity": self.identity()}, path)
             for (t, e), v in s["payments"].items():
                 if self.maps["stamp"][t % self.cap] == t:
@@ -335,7 +352,7 @@ class Replay:
             self.error = exc
             raise
 
-    def load(self, path):
+    def load(self, path, vocab=None):
         s = torch.load(path, map_location="cpu", weights_only=False)
         self.check(s)
         source = self.root / s["files"] if "layout" in s else None
@@ -365,6 +382,8 @@ class Replay:
             self.lo = max(self.lo, self.head - oldcap)
             self.needs_refill = source is None and self.head > max(self.lo, self.head - self.cap)
             self.retired = [source] if source else [self.root / "frames.npy", self.root / "frames.tick.npy"]
+        if vocab is not None and (gid := max(int(self.gdid.max()), int(self.gcmd.max()))) >= vocab:
+            raise ValueError(f"Replay phrase ID {gid} exceeds loaded vocabulary ({vocab} phrases); restore words.pt")
         self.payments = {(t, e): v for (t, e), v in self.payments.items() if max(self.lo, self.head - self.cap) <= t < self.head and self.stamp[t % self.cap] == t}
         for (t, e), v in self.payments.items():
             self.r_task[t % self.cap, e] = v

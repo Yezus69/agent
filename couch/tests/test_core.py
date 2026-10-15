@@ -1,4 +1,5 @@
 import copy
+import errno
 import itertools
 import json
 import math
@@ -786,6 +787,7 @@ def test_a_claim_open_at_a_stop_is_paid_at_its_own_row_before_the_checkpoint_is_
     z = np.load(tmp_path / "stars" / "e00_000000017.npz")
     assert sorted(p.name for p in (tmp_path / "stars").iterdir()) == ["e00_000000017.npz"] and z["tick"].tolist() == list(range(18)) and z["r_task"].tolist() == [0] * 17 + [1]
 
+    rp.close()
     back = ring(tmp_path, tokens=net.tokens)
     assert not back.load(tmp_path / "replay.pt") and back.ledger == [1, 0]
     (tmp_path / "ledger.json").write_text("[0, 0]")
@@ -1141,6 +1143,7 @@ def test_replay_frames_host_columns_tokens_cls_and_beliefs_survive_a_restart_wit
         rp.add(t, tok, cls, act, cnt, first, torch.randn(2), torch.rand(2), h[0], torch.full((2,), -1), jp)
         h, prev = h2, act
     rp.save(tmp_path / "replay.pt")
+    rp.close()
     back = make()
     assert not back.load(tmp_path / "replay.pt")
     assert (back.lo, back.head) == (0, 30) and all(torch.equal(getattr(back, f), getattr(rp, f)) for f in HOST)
@@ -1158,6 +1161,7 @@ def test_a_checkpoint_older_than_the_frame_ring_moves_lo_past_the_rows_written_a
             rp.save(tmp_path / "replay.pt")
         rp.add(t, torch.zeros(2, 2, 3, 4, dtype=torch.int8), torch.zeros(2, 8), torch.zeros(2, 2), torch.zeros(2, 8), torch.full((2,), t == 0), torch.full((2,), float(t == 14)),
                torch.full((2,), float(t)), torch.zeros(2, 16), torch.full((2,), -1), pictures(rng))
+    rp.close()
     back, read = ring(tmp_path), []
     back.load(tmp_path / "replay.pt")
     back.frame = lambda t, e: read.append(t) or Replay.frame(back, t, e)
@@ -1202,6 +1206,7 @@ def test_every_checkpoint_carries_the_review_labels_it_started_from_when_no_revi
         play.fly(env, tmp_path, 1, net, Reward(2, Fake(2), {"stars": "objective"}), tiny(2), Learner(copy.deepcopy(net), rp, **KW), rp, save=tmp_path / "policy.pt", labels=labels, device="cpu")
         labels = torch.load(tmp_path / "policy.pt", weights_only=False)["labels"]
         assert labels["calls"] == rv.calls and all(torch.equal(labels[k], v) for k, v in rv.set.items())
+        rp.close()
 
 
 class Phrases:
@@ -1288,6 +1293,8 @@ def test_the_command_moves_only_to_a_review_of_later_ticks_and_survives_a_checkp
     for r in (Review(Teller(), "", 1, ("A",), d=16, words=Phrases()), Review(Teller(), "", 1, ("A",), d=16)):
         r.load(old)
         assert r.command.tolist() == [-1] and r.stats()["goals"] == 0
+        with pytest.raises(ValueError, match="command phrase ID.*vocabulary"):
+            r.load(old | {"command": [0]})
 
 
 def test_a_shuffled_review_writes_the_same_stretches_with_its_segment_ids_permuted():
@@ -1592,9 +1599,9 @@ def test_migration_relocates_retained_absolute_ticks_then_refills_once(tmp_path,
         rp.writer.submit(lambda: None).result()
         np.save(tmp_path / "frames.tick.npy", rp.stamp)
         rp.close()
-        shutil.rmtree(rp.directory)
     else:
         rp.save(tmp_path / "replay.pt")
+    rp.close()
     back = ring(tmp_path, cap=cap, tokens=net.tokens)
     assert back.load(tmp_path / "replay.pt") == legacy
     if legacy:
@@ -1622,6 +1629,7 @@ def test_migration_relocates_retained_absolute_ticks_then_refills_once(tmp_path,
             patches, cls = eyes(np.stack([frame(t, e) for e in range(2)]))
             assert torch.equal(back.tok[t % cap], net.tokens.encode(patches)) and torch.equal(back.cls[t % cap], cls)
     back.save(tmp_path / "replay.pt")
+    back.close()
     again = ring(tmp_path, cap=cap, tokens=net.tokens)
     assert not again.load(tmp_path / "replay.pt") and again.refill(lambda _: pytest.fail("refilled twice"), net) == 0
     assert all(torch.equal(getattr(again, f), getattr(back, f)) for f in (*HOST, "tok", "cls", "h"))
@@ -1630,14 +1638,15 @@ def test_migration_relocates_retained_absolute_ticks_then_refills_once(tmp_path,
     again.close()
 
 
-def test_replay_refuses_a_different_pca_and_insufficient_disk_and_features_are_sparse(tmp_path, monkeypatch):
+def test_replay_refuses_a_different_pca_and_insufficient_disk_and_reserves_every_column(tmp_path, monkeypatch):
     import couch.agent.replay as replay
 
     net = small((5, 2))
     net.tokens.fit(torch.randn(500, 8))
     rp = ring(tmp_path, cap=200, tokens=net.tokens)
-    assert (rp.directory / "tok.npy").stat().st_blocks * 512 < rp.maps["tok"].nbytes
+    assert all(p.stat().st_blocks * 512 >= p.stat().st_size for p in rp.directory.iterdir())
     rp.save(tmp_path / "replay.pt")
+    rp.close()
     net.tokens.mean.add_(1)
     with pytest.raises(ValueError, match="PCA identity differs"):
         ring(tmp_path, tokens=net.tokens)
@@ -1655,7 +1664,13 @@ def test_checkpoint_flush_runs_off_the_controller_and_final_labels_are_flushed(t
     net, rp = small((5, 2)), ring(tmp_path)
     net.tokens.fit(torch.randn(500, 8))
     entered, release, calls, threads, now = threading.Event(), threading.Event(), [], [], [0.0]
-    save, controller = rp.save, threading.get_ident()
+    save, controller, fsync, synced = rp.save, threading.get_ident(), os.fsync, []
+
+    def sync(fd):
+        synced.append(threading.get_ident())
+        fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", sync)
 
     def blocked(path, wait=True):
         if not wait:
@@ -1682,6 +1697,7 @@ def test_checkpoint_flush_runs_off_the_controller_and_final_labels_are_flushed(t
     monkeypatch.setattr(play, "time", SimpleNamespace(time=lambda: now[0], sleep=lambda _: None))
     assert play.fly(env, tmp_path, 10, net, Reward(2, Fake(2), {"stars": "objective"}), tiny(2), learner, rp, save=tmp_path / "policy.pt", snap=0, device="cpu")["ticks"] == 2
     assert len(threads) >= 2 and all(t != controller for t in threads)
+    assert synced and all(t != controller for t in synced)
     assert torch.load(tmp_path / "replay.pt", weights_only=False)["head"] == 2
     rp.close()
 
@@ -1743,11 +1759,7 @@ def interrupt_replay(path, change):
         add(t)
     rp.settle([], [0, 0])
     rp.save(path / "replay.pt")
-    if change == "legacy":
-        state = torch.load(path / "replay.pt", weights_only=False)
-        replay.store({k: v for k, v in state.items() if k not in ("payments", "ledger")}, path / "replay.pt")
-        replay.store({"payments": {(20, 0): 1.0}, "ledger": [1.0, 0.0]}, path / "payments.pt")
-    elif change == "labels":
+    if change == "labels":
         rp.credit(0, [18, 22], [0.0, -1.0])
         rp.segment(1, 15, 24, 8)
         rp.judge(1, 15, 24, 7, 23)
@@ -1764,7 +1776,7 @@ def interrupt_replay(path, change):
     rp.writer.submit(os._exit, 23).result()
 
 
-@pytest.mark.parametrize("change", ["labels", "before", "after", "drained", "legacy"])
+@pytest.mark.parametrize("change", ["labels", "before", "after", "drained"])
 def test_late_labels_and_post_checkpoint_payment_survive_process_interruptions(tmp_path, change):
     process = multiprocessing.get_context("spawn").Process(target=interrupt_replay, args=(tmp_path, change))
     process.start()
@@ -1776,8 +1788,8 @@ def test_late_labels_and_post_checkpoint_payment_survive_process_interruptions(t
     for _ in range(2):
         back = ring(tmp_path, cap=40)
         assert not back.load(tmp_path / "replay.pt")
-        paid, tick = change in ("after", "drained", "legacy"), 20 if change == "legacy" else 30
-        assert back.head == 30 + (paid and change != "legacy") and back.ledger == [int(paid), 0] and back.r_task.sum() == int(paid)
+        paid, tick = change in ("after", "drained"), 30
+        assert back.head == 30 + paid and back.ledger == [int(paid), 0] and back.r_task.sum() == int(paid)
         if change == "labels":
             assert torch.equal(back.r_rev[19:23, 0], torch.full((4,), -0.25)) and back.hot_counts.sum() == 4
             assert (back.gdid[15:25, 1] == 8).all() and (back.told[15:23, 1] == 0).all() and back.told[23, 1] == 1 and back.told[24, 1] == -1
@@ -1789,8 +1801,6 @@ def test_late_labels_and_post_checkpoint_payment_survive_process_interruptions(t
             assert back.sample(64, 8, 0, later=(1, 10), hot=1.0, margin=0)["r_task"].sum(0).eq(1).all()
         back.save(tmp_path / "replay.pt")
         back.close()
-        if change == "legacy":
-            torch.save({"payments": {(20, 0): 9.0}, "ledger": [9.0, 0.0]}, tmp_path / "payments.pt")
 
 
 def test_vocabulary_is_durable_before_ids_are_published_and_an_older_checkpoint_keeps_the_prefix(tmp_path, monkeypatch):
@@ -1877,9 +1887,152 @@ def test_a_checkpoint_cannot_pair_new_host_rows_with_old_feature_stamps(tmp_path
         patch.setattr("couch.agent.replay.store", racing)
         rp.save(tmp_path / "replay.pt")
     rp.writer.submit(lambda: None).result()
+    rp.close()
     back = ring(tmp_path)
     back.load(tmp_path / "replay.pt")
     assert (back.lo, back.head) == (15, 30)
     assert all(back.r_nov[t % 20, 0] == t and back.cls[t % 20, 0, 0] == t for t in range(15, 30))
     rp.close()
+    back.close()
+
+
+def test_failed_reservation_removes_partial_migration_and_the_source_resumes(tmp_path, monkeypatch):
+    rp = ring(tmp_path)
+    rp.save(tmp_path / "replay.pt")
+    source = rp.directory
+    rp.close()
+    allocate = os.posix_fallocate
+    def full(fd, offset, size):
+        if os.readlink(f"/proc/self/fd/{fd}").endswith("/jpg.npy"):
+            raise OSError(errno.ENOSPC, "reservation full")
+        allocate(fd, offset, size)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "posix_fallocate", full)
+        with pytest.raises(OSError, match="reservation full") as error:
+            ring(tmp_path, cap=30)
+        assert error.value.errno == errno.ENOSPC
+    assert list(tmp_path.glob("replay-*")) == [source]
+    back = ring(tmp_path)
+    assert not back.load(tmp_path / "replay.pt") and back.directory == source
+    back.close()
+
+
+def abandon_migration(path):
+    rp = ring(path, cap=30)
+    rp.load(path / "replay.pt")
+    os._exit(23)
+
+
+def test_unadopted_stores_are_removed_on_close_and_after_a_crash_with_an_active_store_protected(tmp_path):
+    rp = ring(tmp_path)
+    rp.save(tmp_path / "replay.pt")
+    source = rp.directory
+    with pytest.raises(ValueError, match="already open"):
+        ring(tmp_path, cap=30)
+    assert source.exists()
+    rp.close()
+    for _ in range(2):
+        bench = ring(tmp_path, cap=30)
+        bench.load(tmp_path / "replay.pt")
+        bench.close()
+        assert list(tmp_path.glob("replay-*")) == [source]
+    process = multiprocessing.get_context("spawn").Process(target=abandon_migration, args=(tmp_path,))
+    process.start()
+    process.join(30)
+    if process.is_alive():
+        process.kill()
+        process.join()
+    assert process.exitcode == 23 and len(list(tmp_path.glob("replay-*"))) == 2
+    back = ring(tmp_path)
+    assert list(tmp_path.glob("replay-*")) == [source] and not back.load(tmp_path / "replay.pt")
+    back.close()
+
+
+def interrupt_fly(path, fresh):
+    import couch.agent.play as play
+
+    net, now, calls = small((5, 2)), [0.0], [0]
+    net.tokens.need = 1
+    if not fresh:
+        net.tokens.fit(torch.randn(500, 8))
+        net.save(path / "policy.pt")
+    rp = ring(path, tokens=net.tokens)
+    rp.ledger = [-1.0, -1.0]
+    learner = Learner(copy.deepcopy(net), rp, **KW)
+    learner.begin = lambda: None
+    def step(pad):
+        calls[0] += 1
+        now[0] += 31
+        if calls[0] == 3:
+            rp.credit(0, [-1, 0], [0.0, 1.0])
+            rp.segment(1, 0, 0, 0)
+        if calls[0] == 5:
+            rp.writer.submit(lambda: None).result()
+            os._exit(23)
+        return np.arange(2 * 32 * 48 * 3, dtype=np.uint8).reshape(2, 32, 48, 3)
+    play.Eyes = lambda *a, **kw: eyes
+    play.time = SimpleNamespace(time=lambda: now[0], sleep=lambda _: None)
+    env = SimpleNamespace(n=2, frame_hw=(32, 48), factors=[5, 2], step=step, dones=lambda: np.ones(2, bool), live=lambda: np.ones(2, bool))
+    play.fly(env, path, 10, net, Reward(2, Fake(2), {"stars": "objective"}), tiny(2), learner, rp, save=path / "policy.pt", device="cpu")
+
+
+@pytest.mark.parametrize("fresh", [False, True])
+def test_minute_meta_keeps_rows_and_late_labels_after_a_hard_crash_before_the_first_periodic_policy_save(tmp_path, fresh):
+    process = multiprocessing.get_context("spawn").Process(target=interrupt_fly, args=(tmp_path, fresh))
+    process.start()
+    process.join(30)
+    if process.is_alive():
+        process.kill()
+        process.join()
+    assert process.exitcode == 23
+    net = Policy.load(tmp_path / "policy.pt")
+    back = ring(tmp_path, tokens=net.tokens)
+    assert not back.load(tmp_path / "replay.pt") and back.head == 3
+    assert back.r_rev[0, 0] == 1 and back.gdid[0, 1] == 0
+    if fresh:
+        assert torch.load(tmp_path / "policy.pt", weights_only=False)["clock"]["tick"] == 0
+    back.close()
+
+
+def test_resume_refuses_phrase_ids_above_the_loaded_vocabulary(tmp_path):
+    rp = ring(tmp_path)
+    rp.add(0, torch.zeros(2, 2, 3, 4, dtype=torch.int8), torch.zeros(2, 8), torch.zeros(2, 2), torch.zeros(2, 8), torch.ones(2, dtype=torch.bool),
+           torch.zeros(2), torch.zeros(2), torch.zeros(2, 16), torch.full((2,), 3), None)
+    rp.segment(0, 0, 0, 4)
+    rp.save(tmp_path / "replay.pt")
+    for vocab in (0, 4):
+        with pytest.raises(ValueError, match="phrase ID 4.*vocabulary"):
+            rp.load(tmp_path / "replay.pt", vocab=vocab)
+    assert not rp.load(tmp_path / "replay.pt", vocab=5)
+    rp.close()
+
+
+@pytest.mark.parametrize("vocab", [0, 1])
+def test_controller_refuses_unknown_commands_even_with_an_empty_vocabulary(tmp_path, monkeypatch, vocab):
+    import couch.agent.play as play
+
+    net = small((5, 2))
+    net.tokens.fit(torch.randn(500, 8))
+    review = SimpleNamespace(command=np.array([vocab, -1]), offer=lambda *a: None, close=lambda: None, state=lambda: {})
+    words = SimpleNamespace(vectors=torch.zeros(vocab, net.text))
+    env = SimpleNamespace(n=2, frame_hw=(32, 48), factors=[5, 2], step=lambda pad: np.zeros((2, 32, 48, 3), np.uint8), dones=lambda: np.zeros(2, bool), live=lambda: np.ones(2, bool))
+    monkeypatch.setattr(play, "Eyes", lambda *a, **kw: eyes)
+    with pytest.raises(ValueError, match="Command phrase ID.*vocabulary"):
+        play.fly(env, tmp_path, 1, net, Reward(2, Fake(2), {"stars": "objective"}), review=review, words=words, device="cpu")
+
+
+def test_a_published_store_survives_a_save_error_after_the_meta_replace(tmp_path, monkeypatch):
+    import couch.agent.replay as replay
+
+    rp, store = ring(tmp_path), replay.store
+    def fail(state, path):
+        store(state, path)
+        raise OSError("directory fsync failed")
+    with monkeypatch.context() as patch:
+        patch.setattr(replay, "store", fail)
+        with pytest.raises(OSError, match="directory fsync"):
+            rp.save(tmp_path / "replay.pt")
+    rp.close()
+    back = ring(tmp_path)
+    assert back.directory == rp.directory and not back.load(tmp_path / "replay.pt")
     back.close()

@@ -69,3 +69,5 @@ for unlike in (float(x) for x in args.unlike.split(",")):
             health = {k: round(float(v), 4) for k, v in learner.diagnose(learner.fetch()).items() if k in ("dormant_actor", "gru_saturated")}
             print(json.dumps({"unlike": unlike, "updates": u, "ups": round(args.every / (time.time() - t0), 2), "ent": round(float(st["ent"]), 3), "w_mean": round(float(st["w_mean"]), 3), "lost": round(float(st["lost"]), 4)} | measure(learner) | health), flush=True)
             t0 = time.time()
+
+replay.close()

@@ -66,7 +66,7 @@ def arguments():
     p.add_argument("--pick", type=int, default=0, help="sample this many pads and play the one with the best combined advantage")
     p.add_argument("--direct", type=float, default=0.5, help="share of decision blocks in which the actor plays its own sample every tick instead of one pad picked by the critics and held")
     p.add_argument("--commit", type=int, help="hold each chosen pad for this many ticks; every critic scores pads held this long, bootstrapped with the pick (default 8 with --goals, else 1)")
-    p.add_argument("--cap", type=int, default=1500000, help="lifetime replay ticks per env (24 envs use about 1.5 TB at the default)")
+    p.add_argument("--cap", type=int, default=1500000, help="lifetime replay ticks per env (24 envs reserve about 1.7 TB at the default)")
     p.add_argument("--warm", type=int, default=20000, help="env-ticks in the replay before the learner starts")
     p.add_argument("--ratio", type=float, default=128.0, help="max trained ticks per collected env-tick")
     p.add_argument("--min-ratio", type=float, default=0.0, help="lock-step only: the fleet waits until the learner has trained this many ticks per collected tick")
@@ -176,7 +176,7 @@ if __name__ == "__main__":
             if resume:
                 learner.load(ck["learner"])
             if (run / "replay.pt").exists():
-                if replay.load(run / "replay.pt"):
+                if replay.load(run / "replay.pt", vocab=len(words.texts) if words is not None else 0):
                     print(json.dumps({"refill_ticks_per_s": round(replay.refill(Eyes("cuda", env.frame_hw, batch_size=n), net), 1), "head": replay.head}), flush=True)
                     replay.save(run / "replay.pt")
                 learner.trained = learner.trained if resume else int(args.min_ratio * replay.added())
