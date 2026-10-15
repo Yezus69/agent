@@ -73,6 +73,7 @@ def arguments():
     p.add_argument("--sync", type=float, default=10.0, help="seconds between weight copies to the acting network")
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--learn-device", default="cuda:0")
+    p.add_argument("--ring-device", help="where the replay ring lives (default the learner's device; cpu holds a longer ring in RAM)")
     p.add_argument("--film", type=int, default=4)
     p.add_argument("--stride", type=int, default=1)
     p.add_argument("--retain", type=int, default=40)
@@ -158,7 +159,7 @@ if __name__ == "__main__":
             if not args.learn:
                 novelty.next = float("inf")
         if args.learn:
-            replay = Replay(n, args.cap, factors, grid, net.cfg["k"], net.d, net.cfg["hid"], args.learn_device, run / "frames.npy")
+            replay = Replay(n, args.cap, factors, grid, net.cfg["k"], net.d, net.cfg["hid"], args.ring_device or args.learn_device, run / "frames.npy", to=args.learn_device)
             print(json.dumps({"replay_bytes_per_tick": replay.bytes, "replay_gb": round(replay.bytes * args.cap * n / 2 ** 30, 2), "frames_gb": round(replay.jpg.nbytes / 2 ** 30, 2)}), flush=True)
             learner = Learner(copy.deepcopy(net).to(args.learn_device), replay, act=net, device=args.learn_device, K=args.pick or 16, commit=args.commit, lr=args.lr, warm=args.warm,
                               ratio=args.ratio, sync=args.sync, seed=args.seed, review=review, goals=args.goals, advice=args.advice, words=words, imitate=args.imitate,

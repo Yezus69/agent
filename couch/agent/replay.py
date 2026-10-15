@@ -21,7 +21,7 @@ def store(obj, path):
 
 
 def move(x, dev):
-    return x.pin_memory().to(dev, non_blocking=True) if dev.type == "cuda" else x
+    return (x if x.is_cuda else x.pin_memory()).to(dev, non_blocking=True) if dev.type == "cuda" else x.to(dev)
 
 
 class Tokens(nn.Module):
@@ -58,8 +58,8 @@ class Tokens(nn.Module):
 
 
 class Replay:
-    def __init__(self, n, cap, factors, grid=(15, 20), k=64, d=768, hid=512, device="cpu", frames=None, slot=SLOT):
-        self.dev = torch.device(device)
+    def __init__(self, n, cap, factors, grid=(15, 20), k=64, d=768, hid=512, device="cpu", frames=None, slot=SLOT, to=None):
+        self.dev, self.to = torch.device(device), torch.device(to or device)
         z = lambda dt, *s, dev="cpu": torch.zeros(cap, n, *s, dtype=dt, device=dev)
         self.tok, self.cls, self.h = z(torch.int8, *grid, k, dev=self.dev), z(torch.half, d, dev=self.dev), z(torch.half, hid, dev=self.dev)
         self.pad, self.counts, self.first, self.r_task, self.r_nov, self.r_rev, self.size = z(torch.int8, len(factors)), z(torch.half, 8), z(torch.bool), z(torch.float32), z(torch.float32), z(torch.float32), z(torch.int32)
@@ -196,5 +196,5 @@ class Replay:
         out |= {"ok": t < head, "pad0": row("pad", ((s - 1) % cap) * n + e), "hind": kmax > 0}
         cuts = out["first"].any(-1).nonzero().flatten().tolist()
         i, w, g = move(torch.cat([idx.flatten(), (s % cap) * n + e, ((t0 + k) % cap) * n + e]), self.dev).split([idx.numel(), B, B])
-        out = {f: move(v, self.dev) for f, v in out.items()} | {"cls": row("cls", i.view(idx.shape)), "tok": row("tok", i.view(idx.shape)[:L]), "h": row("h", w), "goal": row("cls", g)}
+        out = {f: move(v, self.to) for f, v in (out | {"cls": row("cls", i.view(idx.shape)), "tok": row("tok", i.view(idx.shape)[:L]), "h": row("h", w), "goal": row("cls", g)}).items()}
         return out | {"cuts": cuts}
