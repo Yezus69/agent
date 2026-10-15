@@ -201,10 +201,13 @@ class Learner:
         wm, cos = self.world(y, pad, cls, first, b["ok"]) if self.dyn else (torch.zeros((), device=self.dev), {})
         did = b["gdid"][bu:bu + tr]
         on = ((did >= 0) & (keep[:, :B] > 0)).float()
+        seen = ((kind == 0) & ~said) & ~arrived[bu:bu + tr, B:] & (keep[:, B:] > 0)
         imit = torch.zeros((), device=self.dev)
         if self.imitate and on.any():
             cb = net.ctx(y.new_zeros(tr, B, net.z), torch.ones(tr, B, device=self.dev), self.texts(did))
             imit = -(net.logps(*net.policy(y.detach(), cb), pad[bu:bu + tr], prev[bu:bu + tr]).sum(-1) * on).sum() / on.sum()
+        if self.imitate and seen.any():
+            imit = imit - (net.logps(*net.policy(y.detach(), c[B:]), pad[bu:bu + tr], prev[bu:bu + tr]).sum(-1) * seen).sum() / seen.sum()
         q = (net.value(logits.detach()).mean(-2) * mask).sum((0, 1)) / mask.sum((0, 1)).clamp(min=1)
         hind = (kind == 0).float()
         ad = self.review.pads(256) if self.review is not None else None
