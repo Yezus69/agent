@@ -267,6 +267,16 @@ agent; my position written first), then cross rounds on each result; answers in 
   tick or over a second. Either the dithering behaviour has no control (a stick that changes on 62% of ticks) or the
   representation does not see the agent's own motion; a diagnostic with Mario's telemetry displacement as an
   evaluation-only target separates the two.
+- It is both (scratchpad `s_measure/tel/`, telemetry only as an evaluation target, alignment verified: ring tick =
+  trace row, an A press makes Mario airborne at t+2 with 0.35 against 0.03). The belief explains 2-5% of Mario's world
+  displacement over 1-30 ticks (his own last two velocities: 52-71% at k = 1-5), 11-13% of his speed, 4-8% of his
+  height change: it is nearly blind to the agent's own motion. Beyond the belief, the jump button clearly controls height
+  (one pad 0.25 of dy at k = 2, a 10-pad block 0.26 at k = 5, 0.17-0.20 above leak-matched controls) while the global
+  CLS and phi embeddings register none of it; horizontal stick control at temperature 1 is weak (at most 0.09 per pad,
+  0.10 per block above controls, a lower bound: the stick is camera-relative). Root cause in the code: in n4 and n7 the
+  world model was off (`--dyn 0`) and actor, imitation and advice read a detached belief, so the eye and GRU were trained
+  only by the critics' TD losses on sparse, noisy returns; nothing asks the belief to represent motion or what a pad does.
+  Design round on what must train the belief (Astra, Sol, two Opus lenses, then attack and synthesis) running.
 - Lifetime experience store (branch `mem`, built by Sol, reviewed by Astra, fix round f67d815, not merged): cap becomes the
   lifetime budget, tok/cls/h env-major on NVMe read with threaded pread (cold fetch 47 ms p50, 61 ms p95), HOST columns in
   RAM and persisted, vocabulary persisted before ids are published, idempotent payment recovery. Its controller-latency
