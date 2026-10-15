@@ -26,7 +26,7 @@ def credit(r, stop, v, gamma, tr, lam=0.95):
     d, A = r + gamma * ~stop * v[1:] - v[:-1], [torch.zeros_like(v[0])]
     for t in reversed(range(len(d))):
         A.append(d[t] + gamma * lam * ~stop[t] * A[-1])
-    return torch.stack(A[:0:-1])[1:tr + 1]
+    return torch.stack(A[:0:-1])[:tr]
 
 
 def twohot(x, bins):

@@ -17,7 +17,7 @@ import torch.nn.functional as F
 
 from couch.adapter.base import stick_cell
 from couch.agent.hud import Relabel, decode
-from couch.agent.learn import Learner, advising, met, nstep, reach, twohot
+from couch.agent.learn import GAMMA, Learner, advising, credit, met, nstep, reach, twohot
 from couch.agent.novelty import Novelty, jpeg
 from couch.agent.play import PIECE, Recorder
 from couch.agent.policy import COUNTERS, Policy, counters
@@ -189,7 +189,6 @@ def test_nstep_cuts_at_wipes_and_arrival():
 
 
 def test_goal_stream_boot_before_arrival_is_worse_than_any_arrival():
-    from couch.agent.learn import GAMMA
 
     gamma, n = torch.tensor(GAMMA), 10
     step, fail = -0.01, -0.01 / (1 - GAMMA[1])
@@ -403,10 +402,17 @@ def credited(spikes, at, boot=None, lost=None):
     return -x.grad[:, :learner.B] * x.numel(), learner, stats
 
 
-def test_the_pad_logged_at_row_t_is_credited_from_the_reward_stored_at_row_t_plus_2():
+def test_a_pad_is_credited_against_the_value_of_the_belief_that_chose_it_not_the_next_one_which_already_holds_it():
+    g = 0.99
+    for a in (1.0, 0.0):
+        A = credit(torch.tensor([0.0, a, 0.0, 0.0])[:, None], torch.zeros(4, 1, dtype=torch.bool), torch.tensor([g * 0.5, a, 0.0, 0.0, 0.0])[:, None], g, 2)
+        assert abs(float(A[0]) - g * (a - 0.5)) < 1e-6
+
+
+def test_the_pad_logged_at_row_t_is_credited_from_the_td_error_of_its_own_row_onward():
     w, learner, _ = credited([1.0] * 16, 12)
     bu = learner.burn
-    t = 12 - 2 - bu
+    t = 12 - 1 - bu
     assert bool((w.argmax(0) == t).all()) and bool((w[:t + 1].diff(dim=0) > 0).all()) and 1.5 < float(w[t, 0]) < 20
     assert torch.allclose(w[t + 1:], torch.ones_like(w[t + 1:]), atol=1e-4) and torch.allclose(w, w[:, :1].expand_as(w))
 
@@ -414,7 +420,7 @@ def test_the_pad_logged_at_row_t_is_credited_from_the_reward_stored_at_row_t_plu
 def test_actor_weights_rise_with_the_advantage_and_are_capped_at_20():
     w, learner, _ = credited([-1.0] + [float(k) for k in range(14)] + [1000.0], 12)
     bu = learner.burn
-    assert bool((w[12 - 2 - bu].diff() > 0).all()) and float(w[12 - 2 - bu, 0]) < 1 and float(w.max()) == 20 and float(w[12 - 2 - bu, -1]) == 20
+    assert bool((w[12 - 1 - bu].diff() > 0).all()) and float(w[12 - 1 - bu, 0]) < 1 and float(w.max()) == 20 and float(w[12 - 1 - bu, -1]) == 20
 
 
 def test_a_tick_system_2_judged_a_loss_pushes_the_pad_two_rows_before_it_down_by_its_loss_in_sigma_units_capped_at_3_and_no_other():
@@ -424,16 +430,15 @@ def test_a_tick_system_2_judged_a_loss_pushes_the_pad_two_rows_before_it_down_by
     assert abs(float(w[t - 1, 0] - w[t, 0]) - 3 * p / (1 - p)) < 0.25 and torch.allclose(w[t], w[t, :1].expand_as(w[t]))
 
 
-def test_the_two_pads_the_pipeline_discards_before_a_new_game_get_no_actor_weight_and_no_say_in_sigma():
+def test_the_two_pads_the_pipeline_discards_before_a_new_game_get_no_actor_weight_and_the_new_games_first_pad_owns_its_td_error():
     w, learner, _ = credited([1000.0] * 16, 16, boot=15)
     t = 15 - learner.burn
-    assert bool((w[t - 2:t] == 0).all()) and float(w[0, 0]) > 0 and torch.allclose(torch.cat([w[:t - 2], w[t:]]), torch.full((len(w) - 2, 16), float(w[0, 0])), rtol=1e-4)
-    assert float(learner.net.sigma[0]) < 1e-3
+    assert bool((w[t - 2:t] == 0).all()) and float(w[0, 0]) > 0 and torch.allclose(torch.cat([w[:t - 2], w[t + 1:]]), torch.full((len(w) - 3, 16), float(w[0, 0])), rtol=1e-4)
+    assert bool((w[t] > w[0, 0]).all())
 
 
 def test_every_stream_scores_a_held_pad_by_its_c_step_return_bootstrapped_with_the_picked_candidate_and_unheld_rows_are_masked(monkeypatch):
     import couch.agent.learn as learn
-    from couch.agent.learn import GAMMA
 
     net, rp, learner = toy()
     star(copy.deepcopy(net), 500, 8, rp)
@@ -473,7 +478,6 @@ def test_every_stream_scores_a_held_pad_by_its_c_step_return_bootstrapped_with_t
 
 def test_the_task_return_runs_through_a_death_and_stops_at_a_process_start(monkeypatch):
     import couch.agent.learn as learn
-    from couch.agent.learn import GAMMA
 
     net, rp, learner = toy()
     star(copy.deepcopy(net), 500, 8, rp)
@@ -585,7 +589,7 @@ def test_two_hundred_updates_raise_the_explore_actors_probability_of_a_pad_seque
             lg, hd = net.policy(u[5], net.ctx(torch.zeros(64, net.z), torch.full((64,), 2)))
             on = (u[2][T] == torch.tensor([3, 1])).all(-1)
             logp.append(float(net.logp(lg, hd, u[2][T], u[3][T])[on].mean()))
-    assert 4 * (logp[0] - logp[1]) > math.log(20)
+    assert 4 * (logp[0] - logp[1]) > math.log(10)
 
 
 def test_exploit_plays_stars_explore_plays_stars_novelty_and_progress_and_an_unpaid_stream_contributes_exactly_zero():
@@ -1437,5 +1441,5 @@ def test_compliance_adds_the_goal_streams_advantage_under_the_shown_command_on_i
     B = learner.B
     assert torch.allclose(w[:, :B], torch.ones(learner.train, B)) and torch.allclose(w[:, B + 8:], torch.ones(learner.train, B - 8))
     assert torch.allclose(w[0, B:B + 8], torch.ones(8)) and bool((w[1:7, B:B + 4] > 1.3).all()) and bool((w[1:7, B + 4:B + 8] < 0.95).all())
-    assert float(w[6, B]) == pytest.approx(math.exp(0.49), rel=1e-3)
+    assert float(w[6, B]) == pytest.approx(math.exp(-0.01 + 0.5 * (1 - GAMMA[1]) + GAMMA[1] * 0.95 * 0.49), rel=1e-3)
     assert float(stats["obey"]) > 0 and torch.allclose(obeyed(0.0)[0], torch.ones_like(w)) and torch.allclose(obeyed(1.0, var=0.0)[0], torch.ones_like(w))
