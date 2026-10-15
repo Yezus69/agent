@@ -1,14 +1,5 @@
 # State (2026-10-15 10:00 CDT, second session on the Linux workstation)
 
-Branch `mem`: lifetime replay features/JPEGs persist in a reserved NVMe store; `--cap` is the lifetime budget
-(default 1.5M ticks/env, about 1.7 TB reserved for 24 envs). HOST columns and stamps live in RAM; one writer handles rows, late labels and saves.
-Sampling uses threaded pread plus staged rows, block hot counts and historical overwrite validation with iterative retries.
-Vocabulary is durable before ID publication; payment targets, ledger and head commit together after their training rows flush.
-Matching PCA resumes skip refill; cap changes copy features; only legacy stores refill. Every column is reserved before play, including full JPEG slots.
-An exclusive run-directory lock protects cleanup of abandoned stores; bench closes unadopted copies. Replay meta commits every minute on the writer.
-Policy/novelty writes run in the background from snapshots; the first fitted PCA checkpoints before any replay rows publish. Resume and acting refuse unknown phrase IDs.
-Launchers choose --cap explicitly; replay HOST columns always live in RAM. No gameplay, real-time or storage-timing result from this change.
-
 Goal and rules: AGENTS.md. History by tag: `pre-replay-2026-10-03` (one network + PPO), `pre-one-2026-10-03` (chains, judges,
 programs), older `pre-coins-2026-09-29`, `pre-trim-2026-09-28`, `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`.
 Branch `review` is the system described here. Run n1 (33.5 h, 2026-10-04..06) is described in git history at f29390b.
@@ -20,8 +11,9 @@ session by local_db3e5f59-34e4-4568-ac36-512e8094584c, never by title.
 - Compliance session ("Honest goal critic and compliance reward"): owns the 4090s (cuda 0 and 1) and the live pair n6a
   then n6b (`runs/n6e/chain.py`, frozen worktree `/home/yezus/agent-pair` at 9b6771b) until about 02:00 2026-10-16.
 - Parent session ("General game-playing agent for SM64"): owns the RTX PRO 5000 (cuda 2) and at most 45 GB of RAM until
-  about 02:00; offline measurements and benches only, no live training run without a line here first. Owns branches
-  `credit` (25ddd06, the credit fix) and `mem` (lifetime store, under final review), worktrees `agent-credit`, `agent-mem`.
+  about 02:00; offline measurements and benches only, no live training run without a line here first. Merged into
+  review 2026-10-15 afternoon: `credit` (the credit fix) and `mem` (the lifetime store); main-tree launchers must drop
+  `--ring-device` and set `--cap` to fit the free disk (each store reserves its full size at start).
 - Open asks: none.
 
 ## Distance to the bar
@@ -286,10 +278,13 @@ agent; my position written first), then cross rounds on each result; answers in 
   world model was off (`--dyn 0`) and actor, imitation and advice read a detached belief, so the eye and GRU were trained
   only by the critics' TD losses on sparse, noisy returns; nothing asks the belief to represent motion or what a pad does.
   Design round on what must train the belief (Astra, Sol, two Opus lenses, then attack and synthesis) running.
-- Lifetime experience store (branch `mem`, built by Sol, reviewed by Astra, fix round f67d815, not merged): cap becomes the
-  lifetime budget, tok/cls/h env-major on NVMe read with threaded pread (cold fetch 47 ms p50, 61 ms p95), HOST columns in
-  RAM and persisted, vocabulary persisted before ids are published, idempotent payment recovery. Its controller-latency
-  benchmark needs an idle machine.
+- Lifetime experience store (built by Sol; reviewed three times by Astra and by a three-lens workflow whose serious claims
+  were reproduced on CPU; merged into review at 4b9764b): the replay keeps absolute-tick addressing with cap as the
+  lifetime budget; tok/cls/h env-major on NVMe read with threaded pread (cold fetch 47 ms p50); HOST columns and stamps in
+  RAM, one writer for rows, late labels and saves; vocabulary durable before ids are published; payments, ledger and head
+  commit together; metadata every minute; every column reserved with posix_fallocate at start (the default cap 1.5M
+  ticks per env reserves about 1.7 TB, so launchers set --cap to the free disk); matching-PCA resumes skip refill; legacy
+  rings migrate once. 135 tests pass. Not measured: controller latency and sustained throughput on an idle machine.
 - The live test of the credit fix is the compliance session's (n6a fix only vs n6 fix + told, n4's 09:02 state, 4090s
   after n4's resume ends); this session starts no live run.
 
