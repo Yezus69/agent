@@ -124,7 +124,15 @@ Pre-registered: in a seed-paired frozen test of the 2.5-hour network, own comman
 in the course own >= none on most seeds) and keep the post targeting (time on the post top own > none); in a crossover
 test (each env cycles "cross the wooden bridge" / "fall into the trench" / none every 5 game-minutes) crossings per
 bridge entry under "cross" exceed those under "fall into the trench". Kill: neither holds.
-RESULTS: (to fill)
+RESULTS (frozen copies of the n4 network, same seeds within each test, from power-on, 45 min, 12 envs):
+- Castle crossover at 107 min (`runs/n2e/x4c`, each env cycles four conditions every 2,400 ticks): time inside the castle
+  under "enter the castle through the front door" 14.2% against 8.9-9.1% under "climb out of the moat onto the grass",
+  "jump into the castle moat" and no command; per env +5.9 points over the mean of the others, higher on 9 of 12 envs,
+  sign-flip p = 0.015 (one-sided). The first controlled evidence that a phrase steers the controller. The two moat
+  phrases were not told apart (moat time 16.0% vs 16.3%; 12.3% with no command).
+- Bridge crossover at 75 min (`runs/n2e/x4a`): crossings per bridge entry 3/9 under "cross the wooden bridge", 1/6 under
+  "fall into the trench", 0/12 with none: the right order, too few entries to claim (cross vs none p about 0.06).
+PAIRED (to fill)
 
 ## Next increments (design workflow 2026-10-15 04:00: three independent designs, adversarial synthesis; my additions)
 1. An honest goal critic and a compliance reward. Today the goal critic only sees System 2's hindsight phrases, which
