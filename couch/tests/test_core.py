@@ -1,7 +1,11 @@
 import copy
+import errno
 import itertools
 import json
 import math
+import multiprocessing
+import os
+import shutil
 import re
 import threading
 import time
@@ -21,7 +25,7 @@ from couch.agent.learn import GAMMA, Learner, advising, credit, met, nstep, reac
 from couch.agent.novelty import Novelty, jpeg
 from couch.agent.play import PIECE, Recorder
 from couch.agent.policy import COUNTERS, Policy, counters
-from couch.agent.replay import HOST, Replay, Tokens
+from couch.agent.replay import HOST, Replay, Tokens, move
 from couch.agent.review import ASK, BODY, HEAD, NOTE, STICKS, Review, keyed, prompt, schema, stretches
 from couch.agent.reward import Reward
 
@@ -117,7 +121,7 @@ def test_replay_wraps_and_windows_stay_written():
     rp = filled()
     assert rp.bytes == 2 + 8 + 2 + 16 + 1 + 4 + 4 + 6 + 4 + 4 + 4 + 4 + 1 and rp.added() == 50
     assert sorted(rp.r_nov[:, 0].tolist()) == list(range(15, 25))
-    rp.r_task[0, 1] = 2.0
+    assert rp.settle([(1, 20, 2.0)])[0] == 20
     torch.manual_seed(0)
     b = rp.sample(300, 4, 3, skip=1, later=(1, 5), hot=0.0, margin=0)
     t = b["r_nov"]
@@ -161,13 +165,13 @@ def test_credit_spreads_each_intervals_value_over_its_ticks_ignores_the_first_sk
 
 def test_hot_sampling_draws_star_ticks_and_credited_ticks_in_equal_shares():
     rp = filled()
-    rp.r_task[20 % 10, 1] = 2.0
+    assert rp.settle([(1, 20, 2.0)])[0] == 20
     rp.credit(0, [17, 18], [0.0, 0.5])
     torch.manual_seed(0)
     b = rp.sample(300, 4, 3, skip=1, later=(1, 5), hot=1.0, margin=0)
     star, rev = (b["r_task"][2:] != 0).any(0), (b["r_rev"][2:] != 0).any(0)
     assert bool((star ^ rev).all()) and 0.4 < float(star.float().mean()) < 0.6
-    rp.r_task.zero_()
+    assert rp.settle([(1, 20, -2.0)])[0] == 20
     assert bool((rp.sample(300, 4, 3, skip=1, later=(1, 5), hot=1.0, margin=0)["r_rev"][2:] != 0).any(0).all())
 
 
@@ -735,7 +739,7 @@ def test_a_sampled_label_that_differs_from_the_ledger_opens_a_claim_whose_verdic
     assert set(rl.rows) == {"live0:0", "live1:0", "live3:0"} and (rw.claims, rw.false, rw.dropped, rw.gained) == (2, 1, 0, 1)
 
 
-def test_a_confirmed_claim_pays_at_its_row_or_the_newest_row_moves_the_ledger_and_keeps_the_ticks_up_to_it(tmp_path, monkeypatch):
+def test_a_confirmed_claim_pays_at_its_row_and_an_expired_claim_only_moves_the_ledger(tmp_path, monkeypatch):
     import couch.agent.play as play
 
     net, fake, teacher, clock = small((5, 2)), Fake(2), Teacher([0, 0], [0, 0], [1, 1], [2, 2], hold=(3,)), [-1]
@@ -755,11 +759,12 @@ def test_a_confirmed_claim_pays_at_its_row_or_the_newest_row_moves_the_ledger_an
     monkeypatch.setattr(play, "Eyes", lambda *a, **kw: eyes)
     assert play.fly(env, tmp_path, 1, net, rw, replay=rp, device="cpu")["ticks"] == 47
     assert rw.L.tolist() == [1, 2] and rw.moved.tolist() == [17, 22] and set(rw.relabel.rows) == {f"live{t}:{e}" for e in (0, 1) for t in (0, 2)} | {"live7:0", "live17:0", "live12:1", "live22:1"}
-    assert sorted(p.name for p in (tmp_path / "stars").iterdir()) == ["e00_000000017.npz", "e01_000000045.npz"]
-    for e, z, t0, v in ((0, 17, 0, 1), (1, 45, 26, 2)):
-        d = np.load(tmp_path / "stars" / f"e{e:02d}_{z:09d}.npz")
-        assert d["tick"][-1] == z and t0 <= d["tick"][0] <= t0 + 1 and np.array_equal(np.diff(d["tick"]), np.ones(len(d["tick"]) - 1)) and d["r_task"].tolist() == [0] * (len(d["tick"]) - 1) + [v]
-    assert rp.r_task[:, 0].abs().sum() == 0 and rp.r_task[:, 1].nonzero().flatten().tolist() == [45 % 20] and float(rp.r_task[45 % 20, 1]) == 2
+    assert sorted(p.name for p in (tmp_path / "stars").iterdir()) == ["e00_000000017.npz"]
+    d = np.load(tmp_path / "stars" / "e00_000000017.npz")
+    assert d["tick"].tolist() == list(range(18)) and d["r_task"].tolist() == [0] * 17 + [1]
+    assert rp.r_task.abs().sum() == 0
+    assert json.loads((tmp_path / "log.jsonl").read_text().splitlines()[-1]) == {"expired_payment_env": 1, "tick": 22, "value": 2.0}
+
 
 
 def test_a_claim_open_at_a_stop_is_paid_at_its_own_row_before_the_checkpoint_is_written(tmp_path, monkeypatch):
@@ -782,9 +787,18 @@ def test_a_claim_open_at_a_stop_is_paid_at_its_own_row_before_the_checkpoint_is_
     t0 = time.time()
     assert play.fly(env, tmp_path, 1, net, rw, tiny(2), Learner(copy.deepcopy(net), rp, **KW), rp, save=tmp_path / "policy.pt", device="cpu")["ticks"] == 20 and time.time() - t0 < 30
     saved = torch.load(tmp_path / "replay.pt", weights_only=False)
-    assert json.loads((tmp_path / "ledger.json").read_text()) == [1, 0] and saved["head"] == 20 and saved["r_task"][:, 0].nonzero().flatten().tolist() == [17] and float(saved["r_task"][17, 0]) == 1
+    assert json.loads((tmp_path / "ledger.json").read_text()) == [1, 0] and saved["head"] == 20 and rp.r_task[:, 0].nonzero().flatten().tolist() == [17] and float(rp.r_task[17, 0]) == 1 and not any(f in saved for f in HOST)
     z = np.load(tmp_path / "stars" / "e00_000000017.npz")
     assert sorted(p.name for p in (tmp_path / "stars").iterdir()) == ["e00_000000017.npz"] and z["tick"].tolist() == list(range(18)) and z["r_task"].tolist() == [0] * 17 + [1]
+
+    rp.close()
+    back = ring(tmp_path, tokens=net.tokens)
+    assert not back.load(tmp_path / "replay.pt") and back.ledger == [1, 0]
+    (tmp_path / "ledger.json").write_text("[0, 0]")
+    rw2 = Reward(2, fake, {"stars": "objective"}, tmp_path / "ledger.json", sure=1)
+    play.fly(env, tmp_path, 1, net, rw2, replay=back, device="cpu")
+    assert rw2.L.tolist() == [1, 0] and back.r_task.sum() == 1
+    back.close()
 
 
 def test_key_frames_hold_40_to_48_at_least_two_seconds_apart():
@@ -1113,14 +1127,14 @@ def pictures(rng):
     return [jpeg(np.repeat(np.repeat(rng.integers(0, 255, (8, 12, 3), dtype=np.uint8), 4, 0), 4, 1)) for _ in range(2)]
 
 
-def ring(tmp_path, cap=20):
-    return Replay(2, cap, (5, 2), grid=(2, 3), k=4, d=8, hid=16, frames=tmp_path / "frames.npy", slot=3000)
+def ring(tmp_path, cap=20, tokens=None):
+    return Replay(2, cap, (5, 2), grid=(2, 3), k=4, d=8, hid=16, frames=tmp_path / "frames.npy", slot=3000, tokens=tokens)
 
 
-def test_replay_frames_and_host_columns_survive_a_restart_and_refill_rederives_tokens_cls_and_beliefs(tmp_path):
+def test_replay_frames_host_columns_tokens_cls_and_beliefs_survive_a_restart_without_refill(tmp_path):
     net = small((5, 2))
     net.tokens.fit(torch.randn(500, 8))
-    rng, make = np.random.default_rng(0), lambda: ring(tmp_path)
+    rng, make = np.random.default_rng(0), lambda: ring(tmp_path, tokens=net.tokens)
     rp, h, prev, start, seen = make(), torch.zeros(1, 2, 16), torch.tensor([[2, 0], [2, 0]]), torch.tensor([2, 0]), []
     for t in range(30):
         jp = pictures(rng)
@@ -1133,11 +1147,12 @@ def test_replay_frames_and_host_columns_survive_a_restart_and_refill_rederives_t
         rp.add(t, tok, cls, act, cnt, first, torch.randn(2), torch.rand(2), h[0], torch.full((2,), -1), jp)
         h, prev = h2, act
     rp.save(tmp_path / "replay.pt")
+    rp.close()
     back = make()
-    back.load(tmp_path / "replay.pt")
-    assert (back.lo, back.head) == (0, 30) and all(torch.equal(getattr(back, f), getattr(rp, f)) for f in HOST) and not back.tok.any()
+    assert not back.load(tmp_path / "replay.pt")
+    assert (back.lo, back.head) == (0, 30) and all(torch.equal(getattr(back, f), getattr(rp, f)) for f in HOST)
     assert all(np.array_equal(back.frame(t, e), seen[t][e]) for t in range(10, 30) for e in range(2))
-    assert back.refill(eyes, net) > 0 and torch.equal(back.tok, rp.tok) and torch.equal(back.cls, rp.cls)
+    assert back.refill(lambda _: pytest.fail("matching resume must not read JPEGs"), net) == 0 and torch.equal(back.tok, rp.tok) and torch.equal(back.cls, rp.cls)
     assert all(torch.allclose(back.h[t % 20, e].float(), rp.h[t % 20, e].float(), atol=1e-3) for e, t0 in ((0, 12), (1, 17)) for t in range(t0, 30))
 
 
@@ -1150,13 +1165,14 @@ def test_a_checkpoint_older_than_the_frame_ring_moves_lo_past_the_rows_written_a
             rp.save(tmp_path / "replay.pt")
         rp.add(t, torch.zeros(2, 2, 3, 4, dtype=torch.int8), torch.zeros(2, 8), torch.zeros(2, 2), torch.zeros(2, 8), torch.full((2,), t == 0), torch.full((2,), float(t == 14)),
                torch.full((2,), float(t)), torch.zeros(2, 16), torch.full((2,), -1), pictures(rng))
+    rp.close()
     back, read = ring(tmp_path), []
     back.load(tmp_path / "replay.pt")
     back.frame = lambda t, e: read.append(t) or Replay.frame(back, t, e)
-    assert (back.lo, back.head) == (15, 30) and back.refill(eyes, net) > 0 and sorted(set(read)) == sorted(t % 20 for t in range(15, 30))
+    assert (back.lo, back.head) == (15, 30) and back.refill(eyes, net) == 0 and read == []
     torch.manual_seed(0)
     b = back.sample(300, 4, 3, skip=1, later=(1, 5), hot=1.0, margin=0)
-    assert int(b["r_nov"].min()) == 16 and bool(b["cls"].any(-1)[b["ok"]].all()) and bool(b["goal"].any(-1).all()) and bool(b["h"].any(-1).all())
+    assert int(b["r_nov"].min()) == 16 and not b["cls"].any() and not b["goal"].any() and not b["h"].any()
 
 
 def test_a_star_keeps_the_ticks_up_to_it_that_the_ring_still_holds_at_full_rate_through_a_death(tmp_path):
@@ -1190,10 +1206,11 @@ def test_every_checkpoint_carries_the_review_labels_it_started_from_when_no_revi
     (tmp_path / "STOP").touch()
     labels = rv.state()
     for _ in range(2):
-        rp = ring(tmp_path)
+        rp = ring(tmp_path, tokens=net.tokens)
         play.fly(env, tmp_path, 1, net, Reward(2, Fake(2), {"stars": "objective"}), tiny(2), Learner(copy.deepcopy(net), rp, **KW), rp, save=tmp_path / "policy.pt", labels=labels, device="cpu")
         labels = torch.load(tmp_path / "policy.pt", weights_only=False)["labels"]
         assert labels["calls"] == rv.calls and all(torch.equal(labels[k], v) for k, v in rv.set.items())
+        rp.close()
 
 
 class Phrases:
@@ -1280,6 +1297,8 @@ def test_the_command_moves_only_to_a_review_of_later_ticks_and_survives_a_checkp
     for r in (Review(Teller(), "", 1, ("A",), d=16, words=Phrases()), Review(Teller(), "", 1, ("A",), d=16)):
         r.load(old)
         assert r.command.tolist() == [-1] and r.stats()["goals"] == 0
+        with pytest.raises(ValueError, match="command phrase ID.*vocabulary"):
+            r.load(old | {"command": [0]})
 
 
 def test_a_shuffled_review_writes_the_same_stretches_with_its_segment_ids_permuted():
@@ -1443,3 +1462,581 @@ def test_compliance_adds_the_goal_streams_advantage_under_the_shown_command_on_i
     assert torch.allclose(w[0, B:B + 8], torch.ones(8)) and bool((w[1:7, B:B + 4] > 1.3).all()) and bool((w[1:7, B + 4:B + 8] < 0.95).all())
     assert float(w[6, B]) == pytest.approx(math.exp(-0.01 + 0.5 * (1 - GAMMA[1]) + GAMMA[1] * 0.95 * 0.49), rel=1e-3)
     assert float(stats["obey"]) > 0 and torch.allclose(obeyed(0.0)[0], torch.ones_like(w)) and torch.allclose(obeyed(1.0, var=0.0)[0], torch.ones_like(w))
+
+
+def memory_sample(self, B, L, ahead, skip=0, later=(10, 1200), hot=0.25, margin=32):
+    with self.lock:
+        lo, hi, head, cap, n = max(self.lo, self.head - self.cap) + 1 + margin, self.head - L, self.head, self.cap, self.n
+        if hi < lo:
+            return None
+        s, e = torch.randint(lo, hi + 1, (B,)), torch.randint(n, (B,))
+        nz, m = [x.nonzero() for x in (self.r_task, self.r_rev) if x.any()], int(hot * B)
+        if nz and m:
+            nz = torch.cat([x[torch.randint(len(x), (m,))] for x in nz])[torch.randperm(m * len(nz))[:m]]
+            t = head - 1 - (head - 1 - nz[:, 0]) % cap
+            a, b = torch.maximum(t - L + 1, torch.tensor(lo)), torch.minimum(t - skip - 1, torch.tensor(hi))
+            ok = a <= b
+            s[:m] = torch.where(ok, a + (torch.rand(m) * (b - a + 1).clamp(min=1)).long(), s[:m])
+            e[:m] = torch.where(ok, nz[:, 1], e[:m])
+    t = s[None] + torch.arange(L + ahead)[:, None]
+    idx = (t % cap) * n + e
+    row = lambda f, i: getattr(self, f).flatten(0, 1).index_select(0, i.flatten()).view(*i.shape, *getattr(self, f).shape[2:])
+    t0 = s + skip
+    tt = t0[:, None] + torch.arange(1, later[1] + 1)
+    stop = row("first", (tt % cap) * n + e[:, None]) | (tt >= head)
+    kmax = torch.where(stop.any(1), stop.int().argmax(1), later[1])
+    k = torch.minimum((later[0] * (later[1] / later[0]) ** torch.rand(B)).long(), kmax)
+    out = {f: row(f, idx) for f in ("pad", "first")} | {f: row(f, idx[:L]) for f in ("counts", "r_task", "r_nov", "r_rev", "gdid", "gcmd", "told")}
+    out |= {"ok": t < head, "pad0": row("pad", ((s - 1) % cap) * n + e), "hind": kmax > 0}
+    cuts = out["first"].any(-1).nonzero().flatten().tolist()
+    i, w, g = move(torch.cat([idx.flatten(), (s % cap) * n + e, ((t0 + k) % cap) * n + e]), self.dev).split([idx.numel(), B, B])
+    out = {f: move(v, self.to) for f, v in (out | {"cls": row("cls", i.view(idx.shape)), "tok": row("tok", i.view(idx.shape)[:L]), "h": row("h", w), "goal": row("cls", g)}).items()}
+    return out | {"cuts": cuts}
+
+
+@pytest.mark.parametrize("cap,ticks", [(45, 36), (41, 65), (1400, 1701)])
+@pytest.mark.parametrize("hot", [0.0, 0.25, 1.0])
+def test_disk_sample_is_identical_to_the_ram_sampler_with_the_same_rng(tmp_path, cap, ticks, hot):
+    torch.manual_seed(5)
+    rp = Replay(3, cap, (5, 2), grid=(1, 2), k=2, d=4, hid=3, frames=tmp_path / "frames.npy")
+    for t in range(ticks):
+        rp.add(t, torch.randint(-127, 128, (3, 1, 2, 2), dtype=torch.int8), torch.randn(3, 4), torch.randint(0, 2, (3, 2)), torch.randn(3, 8), torch.rand(3) < 0.1,
+               torch.randn(3) * (torch.rand(3) < 0.2), torch.arange(3) + 3.0 * t, torch.randn(3, 3), torch.full((3,), 2), None)
+    for e in range(3):
+        rp.credit(e, [max(0, ticks - cap), ticks - 10, ticks - 1], [0.0, 1.0, -2.0])
+        rp.segment(e, ticks - 20, ticks - 5, 7)
+        rp.judge(e, ticks - 20, ticks - 5, 2, ticks - 7)
+    rp.writer.submit(lambda: None).result()
+    ram = SimpleNamespace(**{f: getattr(rp, f).clone().contiguous() for f in set(rp.fields) | set(HOST)},
+                          lock=threading.Lock(), lo=rp.lo, head=rp.head, cap=cap, n=3, dev=torch.device("cpu"), to=torch.device("cpu"))
+    state = torch.random.get_rng_state()
+    expected = memory_sample(ram, 64, 8, 5, skip=2, later=(1, 19), hot=hot, margin=0)
+    after = torch.random.get_rng_state()
+    torch.random.set_rng_state(state)
+    got = rp.sample(64, 8, 5, skip=2, later=(1, 19), hot=hot, margin=0)
+    assert torch.equal(torch.random.get_rng_state(), after)
+    assert got.keys() == expected.keys()
+    for f in got:
+        assert got[f] == expected[f] if f == "cuts" else torch.equal(got[f], expected[f]), f
+    assert rp.maps["tok"].shape == (3, cap, 1, 2, 2) and rp.dev.type == "cpu"
+    assert all(not np.shares_memory(getattr(rp, f).numpy(), rp.maps[f]) for f in HOST)
+    rp.close()
+
+
+def test_add_invalidates_stamps_before_columns_and_overwrite_removes_hot_ticks(tmp_path, monkeypatch):
+    rp = ring(tmp_path)
+    for t in range(20):
+        rp.add(t, torch.full((2, 2, 3, 4), t, dtype=torch.int8), torch.full((2, 8), t), torch.zeros(2, 2), torch.zeros(2, 8), torch.zeros(2, dtype=torch.bool),
+               torch.zeros(2), torch.full((2,), t), torch.zeros(2, 16), torch.full((2,), -1), None)
+    rp.settle([(0, 0, 2)])
+    rp.credit(1, [-1, 0], [0.0, 1.0])
+    assert rp.hot_counts.sum() == 2
+    copy = torch.Tensor.copy_
+    pointers = {getattr(rp, f)[0].data_ptr() for f in rp.fields if f in HOST}
+    seen = []
+
+    def checked(dst, src, *a, **kw):
+        if dst.data_ptr() in pointers:
+            seen.append(int(rp.stamp[0]))
+        return copy(dst, src, *a, **kw)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", checked)
+    rp.add(20, torch.zeros(2, 2, 3, 4, dtype=torch.int8), torch.zeros(2, 8), torch.zeros(2, 2), torch.zeros(2, 8), torch.zeros(2, dtype=torch.bool),
+           torch.zeros(2), torch.full((2,), 20), torch.zeros(2, 16), torch.full((2,), -1), None)
+    assert seen == [-1] * len(pointers) and rp.stamp[0] == 20 and rp.hot_counts.sum() == 0
+    assert rp.settle([(0, 0, 9)])[0] == -1 and rp.r_task.sum() == 0
+    rp.settle([(1, 19, 1)])
+    rp.r_task[19, 1] = 0
+    assert rp.heated(0, 4) is None and rp.hot_counts.sum() == 0
+    rp.close()
+
+
+def test_a_window_overwritten_during_pread_is_resampled(tmp_path, monkeypatch):
+    rp = Replay(1, 30, (5, 2), grid=(1, 1), k=2, d=4, hid=3, frames=tmp_path / "frames.npy")
+
+    def add(t):
+        rp.add(t, torch.full((1, 1, 1, 2), t, dtype=torch.int8), torch.full((1, 4), t), torch.zeros(1, 2), torch.zeros(1, 8), torch.zeros(1, dtype=torch.bool),
+               torch.zeros(1), torch.full((1,), t), torch.zeros(1, 3), torch.full((1,), -1), None)
+
+    for t in range(30):
+        add(t)
+    import weakref
+
+    gather, calls, buffers = rp.gather, [], []
+
+    def racing(*args):
+        out = gather(*args)
+        if len(calls) % 4 == 0:
+            assert all(ref() is None for ref in buffers)
+            buffers.append(weakref.ref(out))
+            if len(calls) < 12:
+                for t in range(rp.head, rp.head + 30):
+                    add(t)
+        calls.append(args[0])
+        return out
+
+    monkeypatch.setattr(rp, "gather", racing)
+    got = rp.sample(16, 6, 3, later=(1, 9), margin=0)
+    assert len(calls) == 16 and got["r_nov"].min() >= 91
+    assert torch.equal(got["cls"][..., 0][got["ok"]], (got["r_nov"][0] + torch.arange(9)[:, None])[got["ok"]].half())
+    rp.close()
+
+
+@pytest.mark.parametrize("legacy,cap", [(True, 11), (True, 20), (True, 27), (False, 11), (False, 27)])
+def test_migration_relocates_retained_absolute_ticks_then_refills_once(tmp_path, legacy, cap, monkeypatch):
+    net = small((5, 2))
+    net.tokens.fit(torch.randn(500, 8))
+    rp, rng = ring(tmp_path, tokens=net.tokens), np.random.default_rng(12)
+    for t in range(7, 43):
+        jp = pictures(rng)
+        rp.add(t, torch.zeros(2, 2, 3, 4, dtype=torch.int8), torch.zeros(2, 8), torch.randint(0, 2, (2, 2)), torch.randn(2, 8), torch.full((2,), t % 5 == 0),
+               torch.full((2,), float(t == 30)), torch.full((2,), t), torch.zeros(2, 16), torch.full((2,), 7), jp)
+    rp.credit(1, [25, 40], [0.0, 1.0])
+    rp.segment(0, 27, 39, 8)
+    rp.judge(1, 24, 39, 7, 36)
+    rp.writer.submit(lambda: None).result()
+    want = {f: getattr(rp, f).clone() for f in (*HOST, "tok", "cls", "h")}
+    jpg = rp.jpg.copy()
+    if legacy:
+        torch.save({f: want[f] for f in HOST} | {"lo": rp.lo, "head": rp.head}, tmp_path / "replay.pt")
+        np.save(tmp_path / "frames.npy", jpg)
+        rp.writer.submit(lambda: None).result()
+        np.save(tmp_path / "frames.tick.npy", rp.stamp)
+        rp.close()
+    else:
+        rp.save(tmp_path / "replay.pt")
+    rp.close()
+    back = ring(tmp_path, cap=cap, tokens=net.tokens)
+    assert back.load(tmp_path / "replay.pt") == legacy
+    if legacy:
+        assert not back.tok.any()
+    if legacy and cap == 11:
+        with monkeypatch.context() as patch:
+            patch.setattr(back, "frame", lambda *a: (_ for _ in ()).throw(RuntimeError("refill interrupted")))
+            with pytest.raises(RuntimeError, match="interrupted"):
+                back.refill(eyes, net)
+        back.close()
+        back = ring(tmp_path, cap=cap, tokens=net.tokens)
+        assert back.load(tmp_path / "replay.pt") and (tmp_path / "frames.npy").exists()
+    ticks = list(range(max(23, 43 - cap), 43))
+    assert max(back.lo, back.head - cap) == ticks[0]
+    for t in ticks:
+        assert back.stamp[t % cap] == t
+        assert all(torch.equal(getattr(back, f)[t % cap], x[t % 20]) for f, x in want.items() if f in HOST or not legacy)
+        assert all(np.array_equal(back.jpg[t % cap, e, :int(back.size[t % cap, e])], jpg[t % 20, e, :int(want["size"][t % 20, e])]) for e in range(2))
+    read, frame = [], back.frame
+    back.frame = lambda t, e: read.append(t) or frame(t, e)
+    assert (back.refill(eyes, net, chunk=4) > 0) == legacy
+    assert sorted(set(read)) == (sorted(t % cap for t in ticks) if legacy else [])
+    if legacy:
+        for t in ticks:
+            patches, cls = eyes(np.stack([frame(t, e) for e in range(2)]))
+            assert torch.equal(back.tok[t % cap], net.tokens.encode(patches)) and torch.equal(back.cls[t % cap], cls)
+    back.save(tmp_path / "replay.pt")
+    back.close()
+    again = ring(tmp_path, cap=cap, tokens=net.tokens)
+    assert not again.load(tmp_path / "replay.pt") and again.refill(lambda _: pytest.fail("refilled twice"), net) == 0
+    assert all(torch.equal(getattr(again, f), getattr(back, f)) for f in (*HOST, "tok", "cls", "h"))
+    rp.close()
+    back.close()
+    again.close()
+
+
+def test_replay_refuses_a_different_pca_and_insufficient_disk_and_reserves_every_column(tmp_path, monkeypatch):
+    import couch.agent.replay as replay
+
+    net = small((5, 2))
+    net.tokens.fit(torch.randn(500, 8))
+    rp = ring(tmp_path, cap=200, tokens=net.tokens)
+    assert all(p.stat().st_blocks * 512 >= p.stat().st_size for p in rp.directory.iterdir())
+    rp.save(tmp_path / "replay.pt")
+    rp.close()
+    net.tokens.mean.add_(1)
+    with pytest.raises(ValueError, match="PCA identity differs"):
+        ring(tmp_path, tokens=net.tokens)
+    with pytest.raises(ValueError, match="PCA identity differs"):
+        rp.load(tmp_path / "replay.pt")
+    monkeypatch.setattr(replay.shutil, "disk_usage", lambda _: SimpleNamespace(free=0))
+    with pytest.raises(ValueError, match="reduce --cap"):
+        ring(tmp_path / "full")
+    rp.close()
+
+
+def test_checkpoint_flush_runs_off_the_controller_and_final_labels_are_flushed(tmp_path, monkeypatch):
+    import couch.agent.play as play
+
+    net, rp = small((5, 2)), ring(tmp_path)
+    net.tokens.fit(torch.randn(500, 8))
+    entered, release, calls, threads, now = threading.Event(), threading.Event(), [], [], [0.0]
+    save, controller, fsync, synced = rp.save, threading.get_ident(), os.fsync, []
+
+    def sync(fd):
+        synced.append(threading.get_ident())
+        fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", sync)
+
+    def blocked(path, wait=True):
+        if not wait:
+            return save(path, wait=False)
+        threads.append(threading.get_ident())
+        entered.set()
+        assert release.wait(3)
+        save(path)
+
+    def step(pad):
+        calls.append(pad)
+        now[0] += 61
+        if len(calls) == 3:
+            assert entered.wait(3)
+            release.set()
+            (tmp_path / "STOP").touch()
+        return np.zeros((2, 32, 48, 3), np.uint8)
+
+    learner = SimpleNamespace(net=copy.deepcopy(net), lock=threading.Lock(), busy=threading.Lock(), state=lambda: {}, begin=lambda: None, close=lambda: None,
+                              behind=lambda _: False, stats=lambda: {})
+    env = SimpleNamespace(n=2, frame_hw=(32, 48), factors=[5, 2], step=step, dones=lambda: np.ones(2, bool), live=lambda: np.ones(2, bool))
+    monkeypatch.setattr(rp, "save", blocked)
+    monkeypatch.setattr(play, "Eyes", lambda *a, **kw: eyes)
+    monkeypatch.setattr(play, "time", SimpleNamespace(time=lambda: now[0], sleep=lambda _: None))
+    assert play.fly(env, tmp_path, 10, net, Reward(2, Fake(2), {"stars": "objective"}), tiny(2), learner, rp, save=tmp_path / "policy.pt", snap=0, device="cpu")["ticks"] == 2
+    assert len(threads) >= 2 and all(t != controller for t in threads)
+    assert synced and all(t != controller for t in synced)
+    assert torch.load(tmp_path / "replay.pt", weights_only=False)["head"] == 2
+    rp.close()
+
+
+
+def test_appends_do_not_retry_masked_future_rows(tmp_path, monkeypatch):
+    rp = ring(tmp_path, cap=40)
+    def add(t):
+        rp.add(t, torch.full((2, 2, 3, 4), t, dtype=torch.int8), torch.full((2, 8), t), torch.zeros(2, 2), torch.zeros(2, 8), torch.zeros(2, dtype=torch.bool),
+               torch.zeros(2), torch.full((2,), t), torch.zeros(2, 16), torch.full((2,), -1), None)
+    for t in range(30):
+        add(t)
+    gather, calls = rp.gather, []
+    def racing(*args):
+        out = gather(*args)
+        if not calls:
+            add(30)
+        calls.append(args[0])
+        return out
+    monkeypatch.setattr(rp, "gather", racing)
+    got = rp.sample(64, 8, 20, later=(1, 10), margin=0)
+    assert len(calls) == 4 and (~got["ok"]).any()
+    rp.close()
+
+
+def test_staged_features_and_jpegs_are_readable_while_the_writer_is_blocked(tmp_path, monkeypatch):
+    rp = ring(tmp_path, cap=40)
+    entered, release, write = threading.Event(), threading.Event(), rp.write
+    def blocked(*args):
+        entered.set()
+        assert release.wait(5)
+        write(*args)
+    monkeypatch.setattr(rp, "write", blocked)
+    jpgs = pictures(np.random.default_rng(2))
+    try:
+        for t in range(30):
+            rp.add(t, torch.full((2, 2, 3, 4), t, dtype=torch.int8), torch.full((2, 8), t), torch.zeros(2, 2), torch.zeros(2, 8), torch.zeros(2, dtype=torch.bool),
+                   torch.zeros(2), torch.full((2,), t), torch.zeros(2, 16), torch.full((2,), -1), jpgs)
+        assert entered.wait(3) and len(rp.pending) == 30
+        got = rp.sample(16, 8, 0, later=(1, 10), margin=0)
+        assert torch.equal(got["tok"][..., 0, 0, 0].float(), got["r_nov"])
+        assert torch.equal(got["cls"][..., 0].float(), got["r_nov"])
+        assert np.array_equal(rp.frame(29, 0), decode(jpgs[0]))
+        ticks, frames, cls = rp.span(0, 10, 20, 2)
+        assert ticks == [10, 12, 14, 16, 18] and cls[:, 0].tolist() == ticks and len(frames) == 5
+    finally:
+        release.set()
+        rp.close()
+
+
+def interrupt_replay(path, change):
+    import couch.agent.replay as replay
+
+    rp, jpgs = ring(path, cap=40), pictures(np.random.default_rng(2))
+    def add(t):
+        rp.add(t, torch.full((2, 2, 3, 4), t, dtype=torch.int8), torch.full((2, 8), t), torch.full((2, 2), t % 2), torch.full((2, 8), t / 32), torch.full((2,), t == 0),
+               torch.zeros(2), torch.full((2,), t), torch.full((2, 16), t), torch.full((2,), 7), jpgs)
+    for t in range(30):
+        add(t)
+    rp.settle([], [0, 0])
+    rp.save(path / "replay.pt")
+    if change == "labels":
+        rp.credit(0, [18, 22], [0.0, -1.0])
+        rp.segment(1, 15, 24, 8)
+        rp.judge(1, 15, 24, 7, 23)
+    else:
+        add(30)
+        saved = replay.store
+        def stop(state, target):
+            if change == "after":
+                saved(state, target)
+            os._exit(23)
+        if change != "drained":
+            replay.store = stop
+        rp.settle([(0, 30, 1)], [1, 0])
+    rp.writer.submit(os._exit, 23).result()
+
+
+@pytest.mark.parametrize("change", ["labels", "before", "after", "drained"])
+def test_late_labels_and_post_checkpoint_payment_survive_process_interruptions(tmp_path, change):
+    process = multiprocessing.get_context("spawn").Process(target=interrupt_replay, args=(tmp_path, change))
+    process.start()
+    process.join(30)
+    if process.is_alive():
+        process.kill()
+        process.join()
+    assert process.exitcode == 23
+    for _ in range(2):
+        back = ring(tmp_path, cap=40)
+        assert not back.load(tmp_path / "replay.pt")
+        paid, tick = change in ("after", "drained"), 30
+        assert back.head == 30 + paid and back.ledger == [int(paid), 0] and back.r_task.sum() == int(paid)
+        if change == "labels":
+            assert torch.equal(back.r_rev[19:23, 0], torch.full((4,), -0.25)) and back.hot_counts.sum() == 4
+            assert (back.gdid[15:25, 1] == 8).all() and (back.told[15:23, 1] == 0).all() and back.told[23, 1] == 1 and back.told[24, 1] == -1
+        if paid:
+            assert back.r_task[tick, 0] == 1 and back.hot_counts.sum() == 1 and back.stamp[tick] == tick
+            assert (back.tok[tick] == tick).all() and (back.cls[tick] == tick).all() and (back.h[tick] == tick).all() and (back.counts[tick] == tick / 32).all()
+            assert np.array_equal(back.frame(tick, 0), decode(pictures(np.random.default_rng(2))[0]))
+            torch.manual_seed(0)
+            assert back.sample(64, 8, 0, later=(1, 10), hot=1.0, margin=0)["r_task"].sum(0).eq(1).all()
+        back.save(tmp_path / "replay.pt")
+        back.close()
+
+
+def test_vocabulary_is_durable_before_ids_are_published_and_an_older_checkpoint_keeps_the_prefix(tmp_path, monkeypatch):
+    from couch.agent.words import Words
+    import couch.agent.words as words
+
+    model = SimpleNamespace()
+    model.to, model.eval = lambda _: model, lambda: model
+    monkeypatch.setattr(words.AutoTokenizer, "from_pretrained", lambda _: None)
+    monkeypatch.setattr(words.AutoModel, "from_pretrained", lambda *a, **kw: SimpleNamespace(language_model=model))
+    monkeypatch.setattr(Words, "embed", lambda self, texts: torch.ones(len(texts), self.dim))
+    journal = tmp_path / "words.pt"
+    w = Words("cpu", dim=4, journal=journal)
+    assert w.ids(["cross the bridge"]) == [0]
+    old, save = w.state(), words.store
+    def checked(state, path):
+        assert w.texts == ["cross the bridge"] and "reach the platform" not in w.index
+        save(state, path)
+    with monkeypatch.context() as patch:
+        patch.setattr(words, "store", checked)
+        assert w.ids(["reach the platform"]) == [1]
+    back = Words("cpu", dim=4, journal=journal)
+    back.load(old)
+    assert back.texts == ["cross the bridge", "reach the platform"] and back.ids(["reach the platform"]) == [1]
+    with pytest.raises(ValueError, match="phrase IDs"):
+        back.load({"texts": ["different meaning"]})
+    with monkeypatch.context() as patch:
+        patch.setattr(words, "store", lambda *a: (_ for _ in ()).throw(OSError("interrupted vocabulary")))
+        with pytest.raises(OSError, match="interrupted"):
+            back.ids(["new phrase"])
+    assert len(back.texts) == 2 and "new phrase" not in back.index
+    back.ids([f"phrase {i}" for i in range(300)])
+    def interrupted(self, texts):
+        if texts[0] == "phrase 254":
+            raise OSError("interrupted restore")
+        return torch.ones(len(texts), self.dim)
+    monkeypatch.setattr(Words, "embed", interrupted)
+    with pytest.raises(OSError, match="restore"):
+        Words("cpu", dim=4, journal=journal)
+    assert len(torch.load(journal, weights_only=False)["texts"]) == 302
+
+
+def test_a_cold_feature_read_does_not_hold_the_controller_lock(tmp_path, monkeypatch):
+    rp = filled(ticks=30, cap=40)
+    entered, release, pread, errors = threading.Event(), threading.Event(), os.pread, []
+    def blocked(*args):
+        entered.set()
+        assert release.wait(5)
+        return pread(*args)
+    def sample():
+        try:
+            rp.sample(16, 8, 2, later=(1, 10), margin=0)
+        except Exception as exc:
+            errors.append(exc)
+    monkeypatch.setattr("couch.agent.replay.os.pread", blocked)
+    worker = threading.Thread(target=sample)
+    worker.start()
+    try:
+        assert entered.wait(3)
+        rp.add(30, torch.zeros(2, 1, 1, 2, dtype=torch.int8), torch.zeros(2, 4), torch.zeros(2, 2), torch.zeros(2, 8), torch.zeros(2, dtype=torch.bool),
+               torch.zeros(2), torch.zeros(2), torch.zeros(2, 3), torch.full((2,), -1), None)
+        assert rp.head == 31
+    finally:
+        release.set()
+        worker.join(5)
+        rp.close()
+    assert not worker.is_alive() and not errors
+
+
+def test_a_checkpoint_cannot_pair_new_host_rows_with_old_feature_stamps(tmp_path, monkeypatch):
+    rp = ring(tmp_path)
+    def add(t):
+        rp.add(t, torch.full((2, 2, 3, 4), t, dtype=torch.int8), torch.full((2, 8), t), torch.zeros(2, 2), torch.zeros(2, 8), torch.zeros(2, dtype=torch.bool),
+               torch.zeros(2), torch.full((2,), t), torch.zeros(2, 16), torch.full((2,), -1), None)
+    for t in range(30):
+        add(t)
+    from couch.agent.replay import store as save
+    def racing(state, path):
+        for t in range(30, 35):
+            add(t)
+        assert rp.maps["stamp"][10] == 10 and rp.maps["r_nov"][10, 0] == rp.cls[10, 0, 0] == 10
+        save(state, path)
+    with monkeypatch.context() as patch:
+        patch.setattr("couch.agent.replay.store", racing)
+        rp.save(tmp_path / "replay.pt")
+    rp.writer.submit(lambda: None).result()
+    rp.close()
+    back = ring(tmp_path)
+    back.load(tmp_path / "replay.pt")
+    assert (back.lo, back.head) == (15, 30)
+    assert all(back.r_nov[t % 20, 0] == t and back.cls[t % 20, 0, 0] == t for t in range(15, 30))
+    rp.close()
+    back.close()
+
+
+def test_failed_reservation_removes_partial_migration_and_the_source_resumes(tmp_path, monkeypatch):
+    rp = ring(tmp_path)
+    rp.save(tmp_path / "replay.pt")
+    source = rp.directory
+    rp.close()
+    allocate = os.posix_fallocate
+    def full(fd, offset, size):
+        if os.readlink(f"/proc/self/fd/{fd}").endswith("/jpg.npy"):
+            raise OSError(errno.ENOSPC, "reservation full")
+        allocate(fd, offset, size)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "posix_fallocate", full)
+        with pytest.raises(OSError, match="reservation full") as error:
+            ring(tmp_path, cap=30)
+        assert error.value.errno == errno.ENOSPC
+    assert list(tmp_path.glob("replay-*")) == [source]
+    back = ring(tmp_path)
+    assert not back.load(tmp_path / "replay.pt") and back.directory == source
+    back.close()
+
+
+def abandon_migration(path):
+    rp = ring(path, cap=30)
+    rp.load(path / "replay.pt")
+    os._exit(23)
+
+
+def test_unadopted_stores_are_removed_on_close_and_after_a_crash_with_an_active_store_protected(tmp_path):
+    rp = ring(tmp_path)
+    rp.save(tmp_path / "replay.pt")
+    source = rp.directory
+    with pytest.raises(ValueError, match="already open"):
+        ring(tmp_path, cap=30)
+    assert source.exists()
+    rp.close()
+    for _ in range(2):
+        bench = ring(tmp_path, cap=30)
+        bench.load(tmp_path / "replay.pt")
+        bench.close()
+        assert list(tmp_path.glob("replay-*")) == [source]
+    process = multiprocessing.get_context("spawn").Process(target=abandon_migration, args=(tmp_path,))
+    process.start()
+    process.join(30)
+    if process.is_alive():
+        process.kill()
+        process.join()
+    assert process.exitcode == 23 and len(list(tmp_path.glob("replay-*"))) == 2
+    back = ring(tmp_path)
+    assert list(tmp_path.glob("replay-*")) == [source] and not back.load(tmp_path / "replay.pt")
+    back.close()
+
+
+def interrupt_fly(path, fresh):
+    import couch.agent.play as play
+
+    net, now, calls = small((5, 2)), [0.0], [0]
+    net.tokens.need = 1
+    if not fresh:
+        net.tokens.fit(torch.randn(500, 8))
+        net.save(path / "policy.pt")
+    rp = ring(path, tokens=net.tokens)
+    rp.ledger = [-1.0, -1.0]
+    learner = Learner(copy.deepcopy(net), rp, **KW)
+    learner.begin = lambda: None
+    def step(pad):
+        calls[0] += 1
+        now[0] += 31
+        if calls[0] == 3:
+            rp.credit(0, [-1, 0], [0.0, 1.0])
+            rp.segment(1, 0, 0, 0)
+        if calls[0] == 5:
+            rp.writer.submit(lambda: None).result()
+            os._exit(23)
+        return np.arange(2 * 32 * 48 * 3, dtype=np.uint8).reshape(2, 32, 48, 3)
+    play.Eyes = lambda *a, **kw: eyes
+    play.time = SimpleNamespace(time=lambda: now[0], sleep=lambda _: None)
+    env = SimpleNamespace(n=2, frame_hw=(32, 48), factors=[5, 2], step=step, dones=lambda: np.ones(2, bool), live=lambda: np.ones(2, bool))
+    play.fly(env, path, 10, net, Reward(2, Fake(2), {"stars": "objective"}), tiny(2), learner, rp, save=path / "policy.pt", device="cpu")
+
+
+@pytest.mark.parametrize("fresh", [False, True])
+def test_minute_meta_keeps_rows_and_late_labels_after_a_hard_crash_before_the_first_periodic_policy_save(tmp_path, fresh):
+    process = multiprocessing.get_context("spawn").Process(target=interrupt_fly, args=(tmp_path, fresh))
+    process.start()
+    process.join(30)
+    if process.is_alive():
+        process.kill()
+        process.join()
+    assert process.exitcode == 23
+    net = Policy.load(tmp_path / "policy.pt")
+    back = ring(tmp_path, tokens=net.tokens)
+    assert not back.load(tmp_path / "replay.pt") and back.head == 3
+    assert back.r_rev[0, 0] == 1 and back.gdid[0, 1] == 0
+    if fresh:
+        assert torch.load(tmp_path / "policy.pt", weights_only=False)["clock"]["tick"] == 0
+    back.close()
+
+
+def test_resume_refuses_phrase_ids_above_the_loaded_vocabulary(tmp_path):
+    rp = ring(tmp_path)
+    rp.add(0, torch.zeros(2, 2, 3, 4, dtype=torch.int8), torch.zeros(2, 8), torch.zeros(2, 2), torch.zeros(2, 8), torch.ones(2, dtype=torch.bool),
+           torch.zeros(2), torch.zeros(2), torch.zeros(2, 16), torch.full((2,), 3), None)
+    rp.segment(0, 0, 0, 4)
+    rp.save(tmp_path / "replay.pt")
+    for vocab in (0, 4):
+        with pytest.raises(ValueError, match="phrase ID 4.*vocabulary"):
+            rp.load(tmp_path / "replay.pt", vocab=vocab)
+    assert not rp.load(tmp_path / "replay.pt", vocab=5)
+    rp.close()
+
+
+@pytest.mark.parametrize("vocab", [0, 1])
+def test_controller_refuses_unknown_commands_even_with_an_empty_vocabulary(tmp_path, monkeypatch, vocab):
+    import couch.agent.play as play
+
+    net = small((5, 2))
+    net.tokens.fit(torch.randn(500, 8))
+    review = SimpleNamespace(command=np.array([vocab, -1]), offer=lambda *a: None, close=lambda: None, state=lambda: {})
+    words = SimpleNamespace(vectors=torch.zeros(vocab, net.text))
+    env = SimpleNamespace(n=2, frame_hw=(32, 48), factors=[5, 2], step=lambda pad: np.zeros((2, 32, 48, 3), np.uint8), dones=lambda: np.zeros(2, bool), live=lambda: np.ones(2, bool))
+    monkeypatch.setattr(play, "Eyes", lambda *a, **kw: eyes)
+    with pytest.raises(ValueError, match="Command phrase ID.*vocabulary"):
+        play.fly(env, tmp_path, 1, net, Reward(2, Fake(2), {"stars": "objective"}), review=review, words=words, device="cpu")
+
+
+def test_a_published_store_survives_a_save_error_after_the_meta_replace(tmp_path, monkeypatch):
+    import couch.agent.replay as replay
+
+    rp, store = ring(tmp_path), replay.store
+    def fail(state, path):
+        store(state, path)
+        raise OSError("directory fsync failed")
+    with monkeypatch.context() as patch:
+        patch.setattr(replay, "store", fail)
+        with pytest.raises(OSError, match="directory fsync"):
+            rp.save(tmp_path / "replay.pt")
+    rp.close()
+    back = ring(tmp_path)
+    assert back.directory == rp.directory and not back.load(tmp_path / "replay.pt")
+    back.close()

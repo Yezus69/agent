@@ -113,6 +113,11 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
     run, dev, n = Path(run), torch.device(device), env.n
     pipe = pipe and hasattr(env, "send")
     eyes, rec, gen, pool = Eyes(dev, env.frame_hw, batch_size=n), Recorder(run, n, film, stride, retain), torch.Generator(dev).manual_seed(seed), ThreadPoolExecutor(8)
+    flushing, pending = ThreadPoolExecutor(1), None
+    if replay is not None:
+        replay.tokens = net.tokens
+        if replay.ledger is not None:
+            reward.L[:] = replay.ledger
     start = np.array(start_pad(env.factors))
     pad, h = np.tile(start, (n, 1)), torch.zeros(1, n, net.cfg["hid"], device=dev)
     prev, own = torch.as_tensor(pad, device=dev), torch.zeros(n, dtype=torch.bool, device=dev)
@@ -127,26 +132,45 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
     ready = bool(net.tokens.ready)
     t0 = last = snapped = time.time()
 
-    def keep():
-        nonlocal hour
+    def keep(wait=False):
+        nonlocal hour, pending
+        if pending is not None:
+            if not wait and not pending.done():
+                return
+            pending.result()
         reward.save()
-        if novelty is not None:
-            store(novelty.state(), run / "novelty.pt")
-        if learner is None:
-            return
-        replay.save(run / "replay.pt")
-        with learner.busy:
-            twin, state = copy.deepcopy(learner.net), learner.state()
+        nv = copy.deepcopy(novelty.state()) if novelty is not None else None
+        if learner is not None:
+            with learner.busy:
+                twin, state = copy.deepcopy(learner.net), learner.state()
         seconds = spent + time.time() - t0
-        twin.save(save, labels=review.state() if review is not None else labels, learner=state, clock={"tick": tick, "seconds": seconds})
-        if seconds // 3600 > hour:
-            hour = int(seconds // 3600)
-            (run / "ck").mkdir(exist_ok=True)
-            shutil.copyfile(save, run / "ck" / f"policy_{round(seconds / 60):04d}.pt")
+        saved_labels = copy.deepcopy(review.state() if review is not None else labels)
+        clock = {"tick": tick, "seconds": seconds}
+        hourly = seconds // 3600 > hour
+        hour = int(seconds // 3600)
+
+        def persist():
+            if nv is not None:
+                store(nv, run / "novelty.pt")
+            if learner is not None:
+                twin.save(save, labels=saved_labels, learner=state, clock=clock)
+                if hourly:
+                    (run / "ck").mkdir(exist_ok=True)
+                    shutil.copyfile(save, run / "ck" / f"policy_{round(seconds / 60):04d}.pt")
+                replay.save(run / "replay.pt")
+
+        pending = flushing.submit(persist)
+        if wait:
+            pending.result()
 
     def credit(r):
-        for e, t, p in [(e, replay.pay(e, t, p), p) for e, t, p in reward.late] + [(i, tick, r[i]) for i in np.flatnonzero(r > 0)]:
-            if p > 0:
+        payments = reward.late + [(int(e), tick, float(r[e])) for e in np.flatnonzero(r)]
+        paid = replay.settle(payments, reward.L)
+        reward.late = []
+        for (e, t, p), at in zip(payments, paid):
+            if at == -1:
+                log(run, {"expired_payment_env": int(e), "tick": int(t), "value": float(p)})
+            elif p > 0:
                 rec.star(replay, e, t - PIECE + 1, t)
 
     frames = env.step(pad).copy()
@@ -158,6 +182,8 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
         learner.begin()
     try:
         while time.time() - t0 < minutes * 60 and not (run / "STOP").exists():
+            if pending is not None and pending.done():
+                pending.result()
             if not pipe:
                 d = env.dones()
             live, enc, tel = env.live(), pool.map(jpeg, frames), env.telem() if watch else None
@@ -186,6 +212,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
                 ready, h = True, h * 0
                 if learner is not None:
                     learner.net.tokens.load_state_dict(net.tokens.state_dict())
+                    keep(wait=True)
             tok = net.tokens.encode(patches) if ready else None
             g, mode = ctl(dm)
             cnt = counters(counts).to(dev)
@@ -195,7 +222,9 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
             shown = np.where(np.arange(n) >= n - rotate, np.roll(cmd, rotate), np.where(np.arange(n) >= n - rotate - blank, -1, cmd))
             shown = torch.as_tensor(shown if fixed is None else fixed[(np.arange(n) + (tick - first) // period) % len(fixed)], device=dev)
             vec = words.vectors if words is not None else ()
-            text, told = torch.where((shown >= 0)[:, None], vec[shown.clamp(0, len(vec) - 1)].float(), 0.0) if len(vec) else None, (shown >= 0) & (mode == 2)
+            if (shown >= len(vec)).any():
+                raise ValueError(f"Command phrase ID {int(shown.max())} exceeds loaded vocabulary ({len(vec)} phrases); restore words.pt")
+            text, told = torch.where((shown >= 0)[:, None], vec[shown.clamp_min(0)].float(), 0.0) if len(vec) else None, (shown >= 0) & (mode == 2)
             if text is not None:
                 text = text * told[:, None]
             with lock, torch.no_grad():
@@ -217,7 +246,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
             if not pipe:
                 frames = env.step(pad).copy()
             if ready and replay is not None:
-                replay.add(tick, tok, cls, env.executed_actions() if hasattr(env, "executed_actions") else act, cnt, dm | fresh, r, ri, h[0], torch.where(told, shown, -1).int(), jp)
+                replay.add(tick, tok, cls, env.executed_actions() if hasattr(env, "executed_actions") else act, cnt, dm | fresh, np.zeros(n), ri, h[0], torch.where(told, shown, -1).int(), jp)
                 credit(r)
             h, prev = torch.where(lv[None, :, None], h2, h), act
             for i in np.flatnonzero(live):
@@ -238,6 +267,8 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
                 last = time.time()
                 free = shutil.disk_usage(run).free / 2 ** 30
                 rec.off = free < disk_min
+                if ready and replay is not None:
+                    replay.save(run / "replay.pt", wait=False)
                 row = {"minutes": round((spent + last - t0) / 60, 1), "tick": tick, "lives": lives, "total": total, "tps": round(total / (last - t0), 1), "disk_free_gb": round(free, 1)}
                 row |= {k: round(float(v), 3) for k, v in sums.items()} | reward.stats() | ctl.stats() | (learner.stats() if learner is not None else {})
                 row |= {"cells": novelty.size, "merged": novelty.merged, "phi_loss": novelty.loss} if novelty is not None else {}
@@ -264,5 +295,14 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
             rec.close(i, {"ticks": int(etick[i]), "censored": True})
         rec.saver.shutdown()
         pool.shutdown()
+        if pending is not None:
+            pending.result()
         keep()
+        flushing.shutdown()
+        if pending is not None:
+            pending.result()
+        if replay is not None:
+            replay.writer.submit(lambda: None).result()
+            if replay.error is not None:
+                raise replay.error
     return {"lives": lives, "ticks": tick}

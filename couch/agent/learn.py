@@ -126,7 +126,7 @@ class Learner:
             return torch.zeros(*ids.shape, self.net.text, device=self.dev)
         if self.G is None or len(self.G) != len(v):
             self.G = v.to(self.dev, torch.float32)
-        return torch.where((ids >= 0)[..., None], self.G[ids.long().clamp(0, len(self.G) - 1)], 0.0)
+        return torch.where((ids >= 0)[..., None], self.G[ids.long().clamp_min(0)], 0.0)
 
     def fetch(self):
         return self.replay.sample(self.B, self.L, self.ahead, self.burn, self.later)
