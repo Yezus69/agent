@@ -1,4 +1,4 @@
-# State (2026-10-06 14:00 CDT, handoff to the new computer)
+# State (2026-10-14 night CDT, first session on the Linux workstation)
 
 Goal and rules: AGENTS.md. History by tag: `pre-replay-2026-10-03` (one network + PPO), `pre-one-2026-10-03` (chains, judges,
 programs), older `pre-coins-2026-09-29`, `pre-trim-2026-09-28`, `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`.
@@ -8,6 +8,25 @@ the painting and the star select into Bob-omb Battlefield and to the Chain Chomp
 game over, with no telemetry in the loop; before that night the count of course entries was 1. The bar (the same code takes
 all 120 stars given enough compute) is NOT met: in 22.5 hours it hit the post twice (about 1,100 pounds an hour landed up to
 400 units away) and never climbed above the first stretch of the mountain path.
+
+## Linux workstation (2026-10-14 night): everything runs here; nothing has trained here yet
+The Windows PC is retired. Branch `review` and the fork `extern/sm64-port` (local commits only, branch
+`codex/dxgi-render-device`) run on the workstation: two RTX 4090 at CUDA 0 and 1, one RTX PRO 5000 72 GB at CUDA 2, no
+display, Python `~/venvs/gpu` (3.12, torch 2.14 cu130), Codex CLI 0.162.1 at `~/.local/bin/codex`.
+- Game: `scripts/build_sm64.sh` builds `binaries/sm64.us.strict` + `manifest.json` (TELEMv2, real-time protocol v5, as
+  the Windows v3 build). The Direct3D pixel capture is replaced by a headless EGL/OpenGL backend (`src/pc/gfx/gfx_egl.c`:
+  EGL device platform, surfaceless context, framebuffer object, glReadPixels); no SDL, no X; the four build-time patches
+  are committed in the fork. `--gpus` are the CUDA indices the games render on, as the process sees them
+  (`CUDA_VISIBLE_DEVICES` applies), round-robin over envs; the fleet can sit on the PRO 5000 while the 4090s learn.
+- Measured: a game boots in 0.4-0.6 s and runs a 3-frame tick in 0.35 ms; 24 lock-step envs in 8 shards on one GPU step
+  in 2.8 ms (8,600 env-steps/s; until the bridge set TCP_NODELAY, Nagle plus Linux's 40 ms delayed ACK on loopback
+  made it 42 ms); real-time fleet, 2 envs at 10 Hz: latency 0.6 ms p50, no dropped frames, no missed deadlines; a
+  SIGKILL of the parent leaves no game process (PR_SET_PDEATHSIG in place of the Windows job object); 87 CPU tests and
+  the live smoke pass; DINOv3 eyes 15 ms per 24 frames on a 4090 and on the PRO 5000; `runs/n1/policy.pt` (1.34 M
+  ticks, 33.5 h) and `runs/k1/hud/reader_v8.pt` load; System 2 answers a text and an image call in 2 s each.
+- `runs/n1/launch.sh <minutes>` is rewritten for this box (`--gpus 2 --learn-device cuda:1`, acting network on cuda:0).
+- Not done: no learner step has run on this machine; `scripts/bench.py` on the carried ring (device hard-coded
+  `cuda:1`) stays the first thing before any learner change, then the run.
 
 ## Handoff (2026-10-06 14:00): everything stopped; the owner moves to a new Linux box
 Where it stands: 33.5 hours of run n1 over 2026-10-05/06, 0 stars. Navigation from power-on to the Chain Chomp is learned.
@@ -24,7 +43,7 @@ costs only the ~5 minutes back to the Chomp), `runs/k1/hud/reader_v8.pt` (the HU
 `runs/n1/{credit,falls,climb,pounds,look}.py` (eval traces + reviews.jsonl), `runs/n1/launch.sh` (the exact flags),
 the migrations `migrate4.py` (Phi -> credit column) and `migrate5.py` (coach notes). The bench is in the tree:
 `scripts/bench.py --run runs/n1 --ck runs/n1/ck/stop8 --unlike 0,3`.
-The fleet is Windows-only today (`binaries/v3`, MSYS2 make, see its manifest); on Linux the game must be built first.
+The game builds and runs on Linux now (section above).
 Next session, in order: (1) run `scripts/bench.py` on the saved ring before any learner change; (2) the coach's
 three-hour alternation (give it the learning-side trend, or let the objective set the label epoch only, not the
 credits); (3) the objective as an input to the advice head and the critics (cap 1 below); (4) coverage: System 2 sees a
