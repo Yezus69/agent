@@ -86,6 +86,7 @@ def arguments():
     p.add_argument("--comply", type=float, default=1.0, help="weight of the goal stream's advantage, under the shown command, in the actor's advantage on explore rows whose command System 2 judged (0 switches it off)")
     p.add_argument("--rotate", type=int, default=0, help="control: the last k envs are shown the command of the env k places before them instead of their own")
     p.add_argument("--blank", type=int, default=0, help="control: the k envs before the rotated ones are shown no command")
+    p.add_argument("--temp", default="1", help="temperature of the acting network's stick distribution: one value, or 'hi,lo' for a geometric spread over the envs (some explore, some play near their mode; the learner's network is untouched)")
     p.add_argument("--hz", type=float, default=0.0, help="lock-step ticks per second at most (0: as fast as it goes); paces a run without a learner")
     p.add_argument("--cycle", help="evaluation: '|'-separated phrases (empty = no command); env i shows phrase (i + ticks // --period) mod count, never terminated")
     p.add_argument("--period", type=int, default=6000, help="ticks each env keeps one --cycle phrase")
@@ -184,6 +185,8 @@ if __name__ == "__main__":
 
             relabel = Relabel(S2(log=str(run / "s2.jsonl"), timeout=120.0), game["hud_prompt"], [x.split(":") for x in args.hud_base.split(",")], run / "hud")
         reward = Reward(n, Reader(args.reader), game["counters"], run / "ledger.json", relabel)
+        hi, lo = (float(v) for v in (args.temp.split(",") * 2)[:2])
+        net.temp = (hi * (lo / hi) ** (torch.arange(n) / max(n - 1, 1)))[:, None].cuda()
         fly(env, run, args.minutes, net, reward, novelty, learner, replay, review, goals=args.goals, task_envs=args.task_envs, pick=args.pick, direct=args.direct, commit=args.commit, near=args.near,
             shuffle_goals=args.shuffle_goals, min_ratio=0.0 if args.realtime else args.min_ratio, save=args.learn, seed=args.seed, film=args.film, stride=args.stride,
             pipe=not args.no_pipe and not args.realtime, retain=args.retain, disk_min=args.disk_min, watch=watch, spent=ck["clock"]["seconds"] if resume else 0.0, labels=ck.get("labels"), words=words, rotate=args.rotate, blank=args.blank, hz=args.hz, reached=args.reached, cycle=tuple(args.cycle.split("|")) if args.cycle else (), period=args.period)

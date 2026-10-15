@@ -24,6 +24,8 @@ def mlp(i, w, o):
 
 
 class Policy(nn.Module):
+    temp = 1.0
+
     def __init__(self, factors, grid=(15, 20), d=768, k=64, ch=128, emb=512, hid=512, z=64, width=512, bins=255, text=256):
         super().__init__()
         self.factors, self.grid, self.d, self.z, self.text = list(factors), tuple(grid), d, z, text
@@ -112,7 +114,7 @@ class Policy(nn.Module):
         return cand[k, torch.arange(len(k), device=k.device)]
 
     def dist(self, logits, hold):
-        qs = [(1 - floor(k)) * F.softmax(x.float(), -1) + floor(k) / k for k, x in zip(self.factors, logits.split(self.factors, -1))]
+        qs = [(1 - floor(k)) * F.softmax(x.float() / (self.temp if k > 2 else 1.0), -1) + floor(k) / k for k, x in zip(self.factors, logits.split(self.factors, -1))]
         return qs, 0.02 + 0.96 * torch.sigmoid(hold.float())
 
     def logps(self, logits, hold, act, prev):
