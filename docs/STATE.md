@@ -177,24 +177,27 @@ nearly inert. Both arms now carry the fix and differ only in whether the learner
   own-env course time below 0.05, while the other arm's same hours are not.
 - Primary outcome (frozen, thinker off, telemetry): castle crossover of B's and A's final networks, 4 conditions ("climb
   out of the moat onto the grass", "jump into the castle moat", "enter the castle through the front door", none), 2,400
-  ticks each, 12 envs per process, `--hz 20`, temperature 1, reader_006, three phrase orders in which the climb-out block
-  follows each other condition once (seeds 1301-1303), 36 envs per network, scored over the longest common length of
-  whole 9,600-tick cycles. Metric per env: moat exits per 1,000 moat ticks under "climb out" minus under none (moat = level
+  ticks each, `--hz 20`, temperature 1, reader_006, three phrase orders in which the climb-out block follows each other
+  condition once (seeds 1301-1303), 24 envs per process for the final networks (72 envs per network), 12 for the
+  clock-480 ones, scored over the longest common length of whole 9,600-tick cycles (`runs/n6e/score_cross.py`). Metric per env: moat exits per 1,000 moat ticks under "climb out" minus under none (moat = level
   16 and y below -500; an exit stays on level 16). A rate conditioned on being in the moat, because in x4c the block after
   one that ended in the moat had 20 points more moat time. Decision: B passes if the B - A difference over the 36 envs
   (paired by seed and env) has a one-sided sign-flip p below 0.05 with shards as clusters, a bootstrap 90% lower bound
   above 0, and the same sign at the clock-480 checkpoints. Null if the 90% upper bound is below the smallest detectable
-  difference, which I compute on x4c before scoring any arm. Otherwise inconclusive. One network per arm: a pass means
+  difference. Otherwise inconclusive. Computed on x4c (n4 at 107 min) before any arm data: per-env exit contrast -11.5
+  per 1,000 moat ticks (SD 18.5; base rate about 28), so the smallest B - A difference detectable at 80% power is about
+  11 per 1,000 at 36 pairs and about 7.7 at 72: only a large change in moat exits under the phrase can show. One network per arm: a pass means
   "B's network follows the climb-out phrase more than A's", not an effect size across training runs.
 - Secondary, in this order: the same rate for moat entries per 1,000 grounds ticks under "jump into the castle moat" minus
-  none; castle entries per 1,000 grounds ticks under the door phrase minus none; navigation (no command, power-on, 24 envs,
+  none (x4c: +4.4, 9 of 11 envs positive, detectable about 3.1: n4 already follows "jump in"); time in the castle under
+  the door phrase minus none (x4c: 14.2% against 8.9%; the castle entry rate does not show it); navigation (no command, power-on, 24 envs,
   temperature 0.5 and 1) B not below A; thinker on (own / blank / rotated commands, 12 envs, 45 min) B's own minus rotated
   at least A's. In-run, supporting only (B trains on this judge): System 2's accomplishment of own commands (envs 2-17) per
   clock hour, B against A, env-clustered, by phrase class; told against telemetry for moat, castle, Bob-omb and bridge
   phrases in both arms.
 - Expected: A shows whether the fix acts live (entropy and logp_adv move off n4's 2.0 and 0.026 within the first hour) or
-  is inert, which the per-tick probe above makes plausible; B's climb-out rate above A's. A: n4's resume (old alignment,
-  dead HUD refits, games on the PRO 5000) is a reference only.
+  is inert, which the per-tick probe below makes plausible; B's climb-out rate above A's. n4's resume (old alignment, dead
+  HUD refits, games on the PRO 5000) is a reference only.
 
 ## Exploration noise was the dominant failure (2026-10-15 morning)
 - n4's learner diffused: stick entropy 1.44 -> 1.90 in 5 h, advantage weights 1.12 on average, log-prob/advantage cosine
