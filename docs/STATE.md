@@ -1,4 +1,4 @@
-# State (2026-10-15 07:30 CDT, second session on the Linux workstation)
+# State (2026-10-15 10:00 CDT, second session on the Linux workstation)
 
 Goal and rules: AGENTS.md. History by tag: `pre-replay-2026-10-03` (one network + PPO), `pre-one-2026-10-03` (chains, judges,
 programs), older `pre-coins-2026-09-29`, `pre-trim-2026-09-28`, `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`.
@@ -21,9 +21,9 @@ What stood in the way structurally, and what 2026-10-15 changed:
 Still capping it (each stays as written with 100x compute):
 - Perception is fixed PCA of frozen DINOv3 patches (`replay.Tokens`); no trainable pixel path.
 - Memory: 8 s training windows (`learn.py`, burn 40 + train 80 + n 10 ticks); the goal input carries the objective instead.
-- The goal critic that ends a command learns only from System 2's hindsight phrases, which were achieved by construction:
-  it never sees a commanded step fail, and nothing rewards the controller for doing what it was told (next increment 1).
-  Commands come 40-60 s after their 60 s window.
+- Commands are judged only where System 2 reviews (about a quarter of play), 40-60 s after their 60 s window; the
+  hindsight-only critic of n4 ended about one command in twenty (10-21 terminations an hour for 22 commanded envs against
+  about 260 new commands); the told rows and the compliance reward (2026-10-15 morning) have not run live yet.
 - System 2 is hosted and metered (gpt-6.1-sol, 8 calls in flight, a quarter of the play reviewed). Open local VLMs measured
   unfit as reviewers (below). The archive is the path to distilling it locally.
 - Thinker off: frame goals now train by the same hindsight imitation (`--goals`), but goals are picked among novelty cells
@@ -71,17 +71,24 @@ Still capping it (each stays as written with 100x compute):
 - Acting: per-tick samples from the actor (`--pick 0 --commit 1`) in explore mode; an env with a command gets the
   command's embedding as an extra input; the command is dropped when the goal critic values it as reached (above -0.02,
   about two ticks away), and the env plays without one until System 2's next goal; `--task-envs` play stars only.
-- System 2 reviews 60 s windows (40-48 key frames, contact sheets, gpt-6.1-sol medium, about 40 s a call, 8 in flight)
+- System 2 reviews 60 s windows (22-30 key frames at `--span 60`, contact sheets, gpt-6.1-sol medium, about 40 s a call, 8 in flight)
   and returns per frame place, togo, credit, state, advised pad, then events, next, goal (the next step, at most 8 words),
-  and segments (what the player did in each stretch). credit is the progress stream's reward on exactly the reviewed
-  ticks; advised pads train the advice head (command-blind, used only on rows without a command); goal becomes the env's
-  command; each segment's phrase id is written onto its ticks (`gdid`); the command shown is logged (`gcmd`); every
-  reviewed key frame is archived with the answer (`run/archive`).
+  and segments (what the player did in each stretch), and told: for each command shown during the window (read from
+  `gcmd` at the key frames, listed as frame stretches through the key frame after them) the first frame that shows it
+  accomplished, or 0. credit is the progress stream's reward on exactly the reviewed ticks; advised pads train the advice
+  head (command-blind, used only on rows without a command); goal becomes the env's command; each segment's phrase id is
+  written onto its ticks (`gdid`); the command actually shown is logged (`gcmd`, -1 for task envs); told is written into
+  the ring's `told` column (0 on the ticks the command was shown before it was accomplished, 1 at the accomplishing tick);
+  every reviewed key frame is archived with the answer and the told list (`run/archive`).
 - Learner (15 updates/s on a 4090, a 96k-tick ring in RAM, `--ring-device cpu`): the four critic streams as before (task,
   goal, explore, prog); explore rows train with the command they were shown (20% dropped); every labelled tick trains the
   actor by imitation of its own logged pad under the phrase of what it did (explore mode, belief detached); a share of
-  rows whose first tick carries a phrase trains the goal stream on that phrase (time to where the next labelled stretch
-  begins, fit only before arrival), which is what ends commands; the push-down on judged losses stays off goal rows.
+  rows whose first tick carries a phrase or a judged command trains the goal stream (time to arrival, fit only before
+  it): on a phrase until the next labelled stretch begins, on a judged command (half of the rows that have both) until
+  its accomplishing tick, fit only on its judged ticks, so failed commands train it too; that critic ends commands.
+  Compliance: on explore rows whose shown command is judged, the goal stream's advantage under that command (stopped at
+  the accomplishing tick) is added to the actor's advantage (`--comply`, weight 1). The push-down on judged losses stays
+  off goal rows.
 - Evaluation tools: `--review` without `--learn` (frozen, System 2 still commands), `--rotate`/`--blank` arms, `--cycle`
   crossover, `--hz` pacing; `runs/n2e/paired.sh` + `paired.py` (same seeds, own / none / rotated), `runs/n2e/cross.sh` +
   `crossed.py`, `scripts/score_bob.py` per arm and hour, `runs/n2/{look,labels,probe}.py`.
@@ -140,22 +147,48 @@ RESULTS (frozen copies of the n4 network, same seeds within each test, from powe
   gets out of the moat, before they can resolve effects below about 0.15.
 - In-run (`scripts/score_bob.py runs/n4 --task 2 --rotate 6`, first 2.5 h): own-command envs spent less time moving in
   the course than rotated ones (0.13 / 0.16 / 0.09 against 0.20 / 0.25 / 0.22 per hour) and far more near the post (61
-  against 32 ticks per env in hour 0, on the top 41 against 1); no hit, no star. n4 runs to about 09:04, then
-  `runs/n4/resume.sh` resumes it for 240 minutes (stop both with `touch runs/n4/STOP`).
+  against 32 ticks per env in hour 0, on the top 41 against 1); no hit, no star. Its envs stopped going to the bridge:
+  bridge entries 107 / 34 / 15 / 3 and crossings 23 / 3 / 0 / 0 in hours 0-3 (all arms); the last 96k ticks of its ring
+  hold no crossing. The first 300 minutes ended 09:02 and `runs/n4/resume.sh` resumed it for 240 minutes with the code
+  of 876bf5d (stop with `touch runs/n4/STOP`).
 Against the pre-registration: navigation kept (met, weakly); post targeting kept (failed); bridge crossover (direction
 right, too few entries); one phrase steers behaviour (castle door, p 0.015).
 
+## Run n6 (pre-registered 2026-10-15 morning; not launched, needs the owner's go-ahead)
+The told increment against its exact control. n4's state at 09:02 is copied to `runs/n6` (network, learner, clock,
+novelty, the 96k ring with its 53 GB of frames, game saves, ledger); `runs/n6/launch.sh 240` resumes it with the code of
+07c47d2 and n4's arguments (seed 804; envs 0-1 stars only, 2-17 own command, 18-23 rotated). Control: n4's own resume
+from the same state with 876bf5d (`runs/n4`, playing from about 09:40 to 13:40). n6 starts when that ends (two 96k rings
+in RAM do not fit beside another run); it needs about 50 GB of RAM, cuda:0 and cuda:1, the fleet on GPU 2. Delete
+`runs/n6` if declined.
+Expected: (1) in-run, System 2's told: own commands accomplished more often than in n4's last hour (21%) and more often
+than rotated commands, by the third hour; (2) frozen castle crossover (x4c protocol, `runs/n2e/cross.sh`, 12 envs, 45 min,
+same new seeds) of both networks after 2 more hours (`ck/policy_0420.pt`): the two moat phrases separate for n6 (moat time
+under "jump into the castle moat" above "climb out of the moat onto the grass" on at least 9 of 12 envs) and not for the
+control, and n6's castle-door effect is at least the control's; (3) time moving in the course (`scripts/score_bob.py`)
+not below the control's by more than the spread between seeds.
+Kill, checked hourly: gru_saturated above 0.05, dormant_actor above 0.2, w_mean outside 0.5-5; obey_adv below -1 after
+the first hour (compliance only pushing commanded ticks down); most commanded envs more than 75% of an hour on the castle
+grounds while the control's are not (n3's failure); at 3 hours own-command accomplishment not above 21%.
+
 ## Next increments (design workflow 2026-10-15 04:00: three independent designs, adversarial synthesis; my additions)
-1. An honest goal critic and a compliance reward. Today the goal critic only sees System 2's hindsight phrases, which
-   were achieved by construction, so it never learns that a commanded step can fail, and nothing rewards the controller
-   for doing what it was told. The review lists the commands that were shown in its frames (from the ring's `gcmd`) and
-   returns, per command, the frame where it was accomplished or 0 (`told`); a ring column marks judged / accomplished
-   ticks; "told" rows train the goal critic under the shown command with failures included, and the goal stream joins
-   the actor's advantage on commanded rows. Test: told against telemetry for bridge commands; AUC of the goal value on
-   held-out outcomes against another env's command at the same belief. First offline check (`runs/n4/told.py`, n4's
-   archive + the commands its ring logged): Sol judged 14 shown "cross the bridge" commands, agreeing with telemetry on 13
-   (one false "done"); none of those windows held a real crossing, so recall is untested. Half of the "bridge" commands
-   meant the castle's moat bridge, not Bob-omb's: phrases need the scene to disambiguate.
+1. Built 2026-10-15 morning (07c47d2): an honest goal critic and a compliance reward (how it works: above). Offline
+   checks (`runs/tc`, production prompt and schema):
+   - told against telemetry, Bob-omb bridge commands ("cross ... bridge", Mario in the course): 61 judged ranges from
+     n2's and n4's frames (21 with the commands actually shown, all failures; 40 with "cross the wooden bridge" put on
+     the stretch where something happened at the bridge: 13 real crossings and 27 falls). 13 true done, 48 true not
+     done, 0 errors; 28 ranges where Mario got onto the bridge and fell, none called done; the accomplishing frame was the
+     first key frame after the crossing on all 13. Listing commands barely leaks into segments (2 of 30 fall windows got
+     a "cross the wooden bridge" stretch). Looked at: crossing and fall sheets match telemetry.
+   - n4's last 40,000 ticks (09:02 ring, 259 windows judged): its own commands were accomplished 21% of the time
+     (47/220), commands rotated from another env 27% (18/67). The commonest: "reach the checkerboard lift's stone pad"
+     0/32, "surface in the castle moat" 25/31.
+   - Goal value at the first judged tick of each held-out command (envs 3, 7, 11, 15, 19, 23; their told and segment
+     labels withheld; 65 ranges, 20 accomplished), area under the curve for accomplished vs failed: n4's critic 0.42
+     with the shown command (0.36 with another env's command at the same belief); after 6,000 offline updates on the
+     same ring with told rows 0.64 (0.53); with hindsight phrases only 0.37 (0.34); with the told outcomes shuffled
+     across ranges 0.45 (0.55). Standard error about 0.08. On the training envs told rows fit to 0.86.
+     During that training the compliance advantage averaged -0.44 sigma on judged explore ticks (most commands fail).
 2. Does a phrase steer the controller? The crossover test (`runs/n2e/cross.sh`): each env cycles "cross the wooden
    bridge" / "fall into the trench" / none; crossings per bridge entry under each, 12 envs, frozen, new seeds.
 3. System 1 commands itself: a proposer head tied to the phrase table (new phrases add no parameters), trained on
@@ -182,4 +215,6 @@ local thinker distilled from the review archive.
 ## Kept data (runs/ is gitignored)
 runs/k1/hud (reader_v8.pt and calibration sets); runs/k1/first_course; runs/n1 (policy.pt, novelty.pt, replay.pt and the
 34-minute frame ring, reviews.jsonl, eval traces, sims); runs/n2, n3, n4 (the night's runs, archives of reviewed frames);
-runs/n2e (frozen tests and their scripts).
+runs/n2e (frozen tests and their scripts);
+runs/tc (the told checks: scripts, Sol's answers, n4's 09:02 ring columns and its last 40,000 ticks of frames, 24 GB); runs/n6
+(n4's 09:02 state for the planned run, 55 GB).
