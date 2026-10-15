@@ -133,7 +133,10 @@ RESULTS: (to fill)
    returns, per command, the frame where it was accomplished or 0 (`told`); a ring column marks judged / accomplished
    ticks; "told" rows train the goal critic under the shown command with failures included, and the goal stream joins
    the actor's advantage on commanded rows. Test: told against telemetry for bridge commands; AUC of the goal value on
-   held-out outcomes against another env's command at the same belief.
+   held-out outcomes against another env's command at the same belief. First offline check (`runs/n4/told.py`, n4's
+   archive + the commands its ring logged): Sol judged 14 shown "cross the bridge" commands, agreeing with telemetry on 13
+   (one false "done"); none of those windows held a real crossing, so recall is untested. Half of the "bridge" commands
+   meant the castle's moat bridge, not Bob-omb's: phrases need the scene to disambiguate.
 2. Does a phrase steer the controller? The crossover test (`runs/n2e/cross.sh`): each env cycles "cross the wooden
    bridge" / "fall into the trench" / none; crossings per bridge entry under each, 12 envs, frozen, new seeds.
 3. System 1 commands itself: a proposer head tied to the phrase table (new phrases add no parameters), trained on
