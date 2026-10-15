@@ -149,7 +149,7 @@ if __name__ == "__main__":
             from couch.agent.words import Words
 
             words = Words("cuda", journal=run / "words.pt")
-            if ck.get("labels") is not None:
+            if ck.get("labels") is not None and not args.review:
                 words.load(ck["labels"].get("words", {"texts": []}))
         if args.review:
             from couch.agent.review import Review

@@ -77,9 +77,6 @@ class Replay:
         self.n, self.cap, self.slot, self.lo, self.head = n, cap, slot, 0, 0
         self.lock, self.pool, self.writer, self.fds = threading.Lock(), ThreadPoolExecutor(16), ThreadPoolExecutor(1), {}
         self.pending, self.error = {}, None
-        journal = self.root / "payments.pt"
-        paid = torch.load(journal, weights_only=False) if journal.exists() else {}
-        self.payments, self.ledger = paid.get("payments", {}), paid.get("ledger")
         self.fields = ("tok", "cls", "pad", "counts", "first", "r_task", "r_nov", "h", "gcmd")
         self.spec = {"tok": (np.int8, (n, cap, *grid, k)), "cls": (np.float16, (n, cap, d)), "h": (np.float16, (n, cap, hid))}
         self.spec |= {f: (dt, (cap, n, *shape)) for f, dt, shape in (("pad", np.int8, (len(factors),)), ("counts", np.float16, (8,)), ("first", np.bool_, ()),
@@ -89,6 +86,9 @@ class Replay:
         self.shape = (n, tuple(factors), tuple(grid), k, d, hid, slot)
         meta = self.root / "replay.pt"
         old = torch.load(meta, map_location="cpu", weights_only=False) if meta.exists() else {}
+        journal = self.root / "payments.pt"
+        paid = old if "payments" in old else torch.load(journal, weights_only=False) if journal.exists() else {}
+        self.payments, self.ledger = paid.get("payments", {}), paid.get("ledger")
         self.check(old)
         source = self.root / old["files"] if "layout" in old else None
         reuse = source is not None and old["cap"] == cap
@@ -194,14 +194,18 @@ class Replay:
             self.head = tick + 1
             for stream in range(2):
                 self.index(stream, tick, np.arange(self.n))
-            self.writer.submit(self.write, tick, features, jpgs)
+            self.writer.submit(self.write, tick, features | {f: getattr(self, f)[tick % self.cap].clone() for f in HOST}, jpgs)
 
-    def write(self, tick, features, jpgs):
+    def write(self, tick, features, jpgs=None, e=None):
         try:
             a = tick % self.cap
+            if e is not None:
+                for f, v in features.items():
+                    self.maps[f][a.numpy(), e] = v.numpy()
+                return
             self.maps["stamp"][a] = -1
             for f, v in features.items():
-                getattr(self, f)[a].copy_(v)
+                self.maps[f][a if f in HOST else (slice(None), a)] = v.numpy()
             if jpgs is not None:
                 sizes = []
                 for e, b in enumerate(jpgs):
@@ -211,6 +215,7 @@ class Replay:
                         raise ValueError("Replay JPEG exceeds its slot after recompression")
                     self.jpg[a, e, :len(b)] = np.frombuffer(b, np.uint8)
                     sizes.append(len(b))
+                self.maps["size"][a] = sizes
                 with self.lock:
                     if self.stamp[a] == tick:
                         self.size[a] = torch.tensor(sizes)
@@ -234,21 +239,9 @@ class Replay:
                     self.payments[t, e] = float(self.r_task[t % self.cap, e])
                     self.index(0, t, e)
                 out.append(t if valid else -1)
-            if changed or payments:
-                self.writer.submit(self.journal)
+        if changed or payments:
+            self.save(self.root / "replay.pt", wait=False)
         return out
-
-    def pay(self, e, t, v):
-        return self.settle([(e, t, v)])[0]
-
-    def journal(self):
-        try:
-            with self.lock:
-                state = {"payments": dict(self.payments), "ledger": self.ledger}
-            store(state, self.root / "payments.pt")
-        except Exception as exc:
-            self.error = exc
-            raise
 
     def credit(self, e, ticks, vals, over=True):
         with self.lock:
@@ -256,6 +249,7 @@ class Replay:
             for a, b, v in zip(ticks, ticks[1:], vals[1:]):
                 t = torch.arange(max(a + 1, lo), min(b + 1, self.head)) % self.cap
                 self.r_rev[t, e] = torch.where(over | (self.r_rev[t, e] == 0), v / (b - a), self.r_rev[t, e])
+                self.writer.submit(self.write, t, {"r_rev": self.r_rev[t, e]}, e=e)
                 self.index(1, torch.arange(max(a + 1, lo), min(b + 1, self.head)).numpy(), e)
                 paid += len(t)
         return paid
@@ -264,6 +258,7 @@ class Replay:
         with self.lock:
             t = torch.arange(max(a, self.lo, self.head - self.cap), min(z + 1, self.head)) % self.cap
             self.gdid[t, e] = gid
+            self.writer.submit(self.write, t, {"gdid": self.gdid[t, e]}, e=e)
         return len(t)
 
     def shown(self, e, ticks):
@@ -280,6 +275,8 @@ class Replay:
             self.told[t % self.cap, e] = torch.where(before, 0, -1).to(torch.int8)
             if at is not None and before.any() and lo <= at < self.head:
                 self.told[at % self.cap, e] = 1
+                t = torch.cat([t, torch.tensor([at])])
+            self.writer.submit(self.write, t, {"told": self.told[t % self.cap, e]}, e=e)
         return int(before.sum())
 
     def span(self, e, a, z, step):
@@ -310,34 +307,33 @@ class Replay:
         cols["size"] = np.array(list(map(len, jpg)), np.int32)
         return {f: v[ok] for f, v in cols.items()} | {"tick": t[ok], "jpg": np.frombuffer(b"".join(itertools.compress(jpg, ok)), np.uint8)}
 
-    def save(self, path, head=None):
-        self.writer.submit(self.persist, path, head).result()
-
-    def persist(self, path, head):
-        if self.error is not None:
-            raise self.error
-        before = self.stamp.copy()
-        host = {f: getattr(self, f).clone().numpy() for f in HOST}
-        after = self.stamp.copy()
-        self.journal()
-        identity = self.identity()
+    def save(self, path, wait=True):
         with self.lock:
+            s = {"layout": 1, "lo": self.lo, "head": self.head, "cap": self.cap, "n": self.n,
+                 "shape": self.shape, "files": self.directory.name, "payments": dict(self.payments), "ledger": self.ledger}
+            future = self.writer.submit(self.persist, path, s)
+        if wait:
+            future.result()
+
+    def persist(self, path, s):
+        try:
+            if self.error is not None:
+                raise self.error
             if self.needs_refill:
                 raise ValueError("Replay migration requires JPEG refill before saving")
-            s = {"layout": 1, "lo": self.lo, "head": self.head if head is None else head, "cap": self.cap, "n": self.n,
-                 "shape": self.shape, "files": self.directory.name, "identity": identity}
-        self.maps["stamp"][(before != after) | (before != self.maps["stamp"])] = -1
-        self.maps["stamp"].flush()
-        for f, x in host.items():
-            self.maps[f][:] = x
-        for f, x in self.maps.items():
-            if f != "stamp":
+            for x in self.maps.values():
                 x.flush()
-        self.maps["stamp"].flush()
-        store(s, path)
-        for p in self.retired:
-            shutil.rmtree(p) if p.is_dir() else p.unlink(missing_ok=True)
-        self.retired.clear()
+            store(s | {"identity": self.identity()}, path)
+            for (t, e), v in s["payments"].items():
+                if self.maps["stamp"][t % self.cap] == t:
+                    self.maps["r_task"][t % self.cap, e] = v
+            self.maps["r_task"].flush()
+            for p in self.retired:
+                shutil.rmtree(p) if p.is_dir() else p.unlink(missing_ok=True)
+            self.retired.clear()
+        except Exception as exc:
+            self.error = exc
+            raise
 
     def load(self, path):
         s = torch.load(path, map_location="cpu", weights_only=False)
@@ -359,6 +355,7 @@ class Replay:
                 self.stamp[a] = -1
                 for f, x in host.items():
                     getattr(self, f)[a].copy_(torch.as_tensor(x[b].copy()))
+                    self.maps[f][a] = x[b]
                 for f, x in features.items():
                     getattr(self, f)[a].copy_(torch.from_numpy(x[:, b].copy()))
                 for e in range(self.n):

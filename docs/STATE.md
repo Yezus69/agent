@@ -1,9 +1,9 @@
 # State (2026-10-15 10:00 CDT, second session on the Linux workstation)
 
 Branch `mem`: lifetime replay features/JPEGs persist in a sparse NVMe store; `--cap` is the lifetime budget
-(default 1.5M ticks/env, about 1.5 TB for 24 envs). HOST columns and stamps live in RAM; one writer handles appends/save.
+(default 1.5M ticks/env, about 1.5 TB for 24 envs). HOST columns and stamps live in RAM; one writer handles rows, late labels and saves.
 Sampling uses threaded pread plus staged rows, block hot counts and historical overwrite validation with iterative retries.
-Vocabulary is durable before ID publication; absolute payment targets and the ledger recover together, including stop-time claims.
+Vocabulary is durable before ID publication; payment targets, ledger and head commit together after their training rows flush.
 Matching PCA resumes skip refill; cap changes copy features; only legacy stores refill. No gameplay or real-time result from this change.
 
 Goal and rules: AGENTS.md. History by tag: `pre-replay-2026-10-03` (one network + PPO), `pre-one-2026-10-03` (chains, judges,

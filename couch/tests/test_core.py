@@ -2,6 +2,7 @@ import copy
 import itertools
 import json
 import math
+import multiprocessing
 import os
 import shutil
 import re
@@ -119,7 +120,7 @@ def test_replay_wraps_and_windows_stay_written():
     rp = filled()
     assert rp.bytes == 2 + 8 + 2 + 16 + 1 + 4 + 4 + 6 + 4 + 4 + 4 + 4 + 1 and rp.added() == 50
     assert sorted(rp.r_nov[:, 0].tolist()) == list(range(15, 25))
-    assert rp.pay(1, 20, 2.0) == 20
+    assert rp.settle([(1, 20, 2.0)])[0] == 20
     torch.manual_seed(0)
     b = rp.sample(300, 4, 3, skip=1, later=(1, 5), hot=0.0, margin=0)
     t = b["r_nov"]
@@ -163,13 +164,13 @@ def test_credit_spreads_each_intervals_value_over_its_ticks_ignores_the_first_sk
 
 def test_hot_sampling_draws_star_ticks_and_credited_ticks_in_equal_shares():
     rp = filled()
-    assert rp.pay(1, 20, 2.0) == 20
+    assert rp.settle([(1, 20, 2.0)])[0] == 20
     rp.credit(0, [17, 18], [0.0, 0.5])
     torch.manual_seed(0)
     b = rp.sample(300, 4, 3, skip=1, later=(1, 5), hot=1.0, margin=0)
     star, rev = (b["r_task"][2:] != 0).any(0), (b["r_rev"][2:] != 0).any(0)
     assert bool((star ^ rev).all()) and 0.4 < float(star.float().mean()) < 0.6
-    assert rp.pay(1, 20, -2.0) == 20
+    assert rp.settle([(1, 20, -2.0)])[0] == 20
     assert bool((rp.sample(300, 4, 3, skip=1, later=(1, 5), hot=1.0, margin=0)["r_rev"][2:] != 0).any(0).all())
 
 
@@ -1511,37 +1512,12 @@ def test_disk_sample_is_identical_to_the_ram_sampler_with_the_same_rng(tmp_path,
     rp.close()
 
 
-def test_late_labels_live_on_disk_survive_resume_and_stay_hot(tmp_path):
-    rp = ring(tmp_path, cap=40)
-    for t in range(30):
-        rp.add(t, torch.full((2, 2, 3, 4), t, dtype=torch.int8), torch.full((2, 8), t), torch.full((2, 2), t % 2), torch.zeros(2, 8), torch.full((2,), t == 0),
-               torch.zeros(2), torch.full((2,), t), torch.full((2, 16), t), torch.full((2,), 7), None)
-    assert rp.pay(1, 20, 2) == 20
-    rp.credit(0, [18, 22], [0.0, -1.0])
-    rp.segment(1, 15, 24, 8)
-    rp.judge(1, 15, 24, 7, 23)
-    rng = torch.random.get_rng_state()
-    want = rp.sample(64, 8, 5, later=(1, 10), margin=0)
-    rp.save(tmp_path / "replay.pt")
-    assert (tmp_path / "replay.pt").stat().st_size < 4096
-    assert np.load(rp.directory / "r_task.npy", mmap_mode="r")[20, 1] == 2
-    back = ring(tmp_path, cap=40)
-    assert not back.load(tmp_path / "replay.pt")
-    torch.random.set_rng_state(rng)
-    got = back.sample(64, 8, 5, later=(1, 10), margin=0)
-    assert all(got[f] == want[f] if f == "cuts" else torch.equal(got[f], want[f]) for f in got)
-    assert back.gdid[20, 1] == 8 and back.told[23, 1] == 1 and back.hot_counts.sum() == 5
-    assert back.credit(0, [18, 22], [0.0, 0.0]) == 4 and back.pay(1, 20, -2) == 20 and back.hot_counts.sum() == 0
-    rp.close()
-    back.close()
-
-
 def test_add_invalidates_stamps_before_columns_and_overwrite_removes_hot_ticks(tmp_path, monkeypatch):
     rp = ring(tmp_path)
     for t in range(20):
         rp.add(t, torch.full((2, 2, 3, 4), t, dtype=torch.int8), torch.full((2, 8), t), torch.zeros(2, 2), torch.zeros(2, 8), torch.zeros(2, dtype=torch.bool),
                torch.zeros(2), torch.full((2,), t), torch.zeros(2, 16), torch.full((2,), -1), None)
-    rp.pay(0, 0, 2)
+    rp.settle([(0, 0, 2)])
     rp.credit(1, [-1, 0], [0.0, 1.0])
     assert rp.hot_counts.sum() == 2
     copy = torch.Tensor.copy_
@@ -1557,8 +1533,8 @@ def test_add_invalidates_stamps_before_columns_and_overwrite_removes_hot_ticks(t
     rp.add(20, torch.zeros(2, 2, 3, 4, dtype=torch.int8), torch.zeros(2, 8), torch.zeros(2, 2), torch.zeros(2, 8), torch.zeros(2, dtype=torch.bool),
            torch.zeros(2), torch.full((2,), 20), torch.zeros(2, 16), torch.full((2,), -1), None)
     assert seen == [-1] * len(pointers) and rp.stamp[0] == 20 and rp.hot_counts.sum() == 0
-    assert rp.pay(0, 0, 9) == -1 and rp.r_task.sum() == 0
-    rp.pay(1, 19, 1)
+    assert rp.settle([(0, 0, 9)])[0] == -1 and rp.r_task.sum() == 0
+    rp.settle([(1, 19, 1)])
     rp.r_task[19, 1] = 0
     assert rp.heated(0, 4) is None and rp.hot_counts.sum() == 0
     rp.close()
@@ -1681,11 +1657,13 @@ def test_checkpoint_flush_runs_off_the_controller_and_final_labels_are_flushed(t
     entered, release, calls, threads, now = threading.Event(), threading.Event(), [], [], [0.0]
     save, controller = rp.save, threading.get_ident()
 
-    def blocked(path, head=None):
+    def blocked(path, wait=True):
+        if not wait:
+            return save(path, wait=False)
         threads.append(threading.get_ident())
         entered.set()
         assert release.wait(3)
-        save(path, head)
+        save(path)
 
     def step(pad):
         calls.append(pad)
@@ -1754,35 +1732,65 @@ def test_staged_features_and_jpegs_are_readable_while_the_writer_is_blocked(tmp_
         rp.close()
 
 
-@pytest.mark.parametrize("checkpoint", [False, True])
-def test_payment_journal_recovers_absolute_rewards_and_ledger_without_double_payment(tmp_path, checkpoint, monkeypatch):
-    rp = ring(tmp_path, cap=40)
+def interrupt_replay(path, change):
+    import couch.agent.replay as replay
+
+    rp, jpgs = ring(path, cap=40), pictures(np.random.default_rng(2))
+    def add(t):
+        rp.add(t, torch.full((2, 2, 3, 4), t, dtype=torch.int8), torch.full((2, 8), t), torch.full((2, 2), t % 2), torch.full((2, 8), t / 32), torch.full((2,), t == 0),
+               torch.zeros(2), torch.full((2,), t), torch.full((2, 16), t), torch.full((2,), 7), jpgs)
     for t in range(30):
-        rp.add(t, torch.zeros(2, 2, 3, 4, dtype=torch.int8), torch.zeros(2, 8), torch.zeros(2, 2), torch.zeros(2, 8), torch.zeros(2, dtype=torch.bool),
-               torch.zeros(2), torch.zeros(2), torch.zeros(2, 16), torch.full((2,), -1), None)
+        add(t)
     rp.settle([], [0, 0])
-    rp.save(tmp_path / "replay.pt")
-    assert rp.settle([(0, 20, 1), (1, -1, 2)], [1, 2]) == [20, -1]
-    rp.writer.submit(lambda: None).result()
-    if checkpoint:
-        from couch.agent.replay import store as save
-        def crash(obj, path):
-            if path.name == "replay.pt":
-                raise RuntimeError("checkpoint interrupted")
-            save(obj, path)
-        with monkeypatch.context() as patch:
-            patch.setattr("couch.agent.replay.store", crash)
-            with pytest.raises(RuntimeError, match="interrupted"):
-                rp.save(tmp_path / "replay.pt")
-    rp.close()
+    rp.save(path / "replay.pt")
+    if change == "legacy":
+        state = torch.load(path / "replay.pt", weights_only=False)
+        replay.store({k: v for k, v in state.items() if k not in ("payments", "ledger")}, path / "replay.pt")
+        replay.store({"payments": {(20, 0): 1.0}, "ledger": [1.0, 0.0]}, path / "payments.pt")
+    elif change == "labels":
+        rp.credit(0, [18, 22], [0.0, -1.0])
+        rp.segment(1, 15, 24, 8)
+        rp.judge(1, 15, 24, 7, 23)
+    else:
+        add(30)
+        saved = replay.store
+        def stop(state, target):
+            if change == "after":
+                saved(state, target)
+            os._exit(23)
+        if change != "drained":
+            replay.store = stop
+        rp.settle([(0, 30, 1)], [1, 0])
+    rp.writer.submit(os._exit, 23).result()
+
+
+@pytest.mark.parametrize("change", ["labels", "before", "after", "drained", "legacy"])
+def test_late_labels_and_post_checkpoint_payment_survive_process_interruptions(tmp_path, change):
+    process = multiprocessing.get_context("spawn").Process(target=interrupt_replay, args=(tmp_path, change))
+    process.start()
+    process.join(30)
+    if process.is_alive():
+        process.kill()
+        process.join()
+    assert process.exitcode == 23
     for _ in range(2):
         back = ring(tmp_path, cap=40)
-        back.load(tmp_path / "replay.pt")
-        assert back.ledger == [1, 2] and back.r_task.sum() == 1 and back.r_task[20, 0] == 1
-        assert back.settle([], [1, 2]) == []
+        assert not back.load(tmp_path / "replay.pt")
+        paid, tick = change in ("after", "drained", "legacy"), 20 if change == "legacy" else 30
+        assert back.head == 30 + (paid and change != "legacy") and back.ledger == [int(paid), 0] and back.r_task.sum() == int(paid)
+        if change == "labels":
+            assert torch.equal(back.r_rev[19:23, 0], torch.full((4,), -0.25)) and back.hot_counts.sum() == 4
+            assert (back.gdid[15:25, 1] == 8).all() and (back.told[15:23, 1] == 0).all() and back.told[23, 1] == 1 and back.told[24, 1] == -1
+        if paid:
+            assert back.r_task[tick, 0] == 1 and back.hot_counts.sum() == 1 and back.stamp[tick] == tick
+            assert (back.tok[tick] == tick).all() and (back.cls[tick] == tick).all() and (back.h[tick] == tick).all() and (back.counts[tick] == tick / 32).all()
+            assert np.array_equal(back.frame(tick, 0), decode(pictures(np.random.default_rng(2))[0]))
+            torch.manual_seed(0)
+            assert back.sample(64, 8, 0, later=(1, 10), hot=1.0, margin=0)["r_task"].sum(0).eq(1).all()
         back.save(tmp_path / "replay.pt")
         back.close()
-
+        if change == "legacy":
+            torch.save({"payments": {(20, 0): 9.0}, "ledger": [9.0, 0.0]}, tmp_path / "payments.pt")
 
 
 def test_vocabulary_is_durable_before_ids_are_published_and_an_older_checkpoint_keeps_the_prefix(tmp_path, monkeypatch):
@@ -1859,28 +1867,19 @@ def test_a_checkpoint_cannot_pair_new_host_rows_with_old_feature_stamps(tmp_path
                torch.zeros(2), torch.full((2,), t), torch.zeros(2, 16), torch.full((2,), -1), None)
     for t in range(30):
         add(t)
-    rp.save(tmp_path / "replay.pt")
-    clone, seen = torch.Tensor.clone, []
     from couch.agent.replay import store as save
-    def checked(state, path):
-        if path.name == "replay.pt":
-            assert (np.load(rp.directory / "stamp.npy")[10:15] == -1).all()
+    def racing(state, path):
+        for t in range(30, 35):
+            add(t)
+        assert rp.maps["stamp"][10] == 10 and rp.maps["r_nov"][10, 0] == rp.cls[10, 0, 0] == 10
         save(state, path)
-    def racing(x, *a, **kw):
-        out = clone(x, *a, **kw)
-        if x is rp.r_task and not seen:
-            seen.append(True)
-            for t in range(30, 35):
-                add(t)
-        return out
     with monkeypatch.context() as patch:
-        patch.setattr(torch.Tensor, "clone", racing)
-        patch.setattr("couch.agent.replay.store", checked)
-        rp.save(tmp_path / "replay.pt", head=30)
+        patch.setattr("couch.agent.replay.store", racing)
+        rp.save(tmp_path / "replay.pt")
     rp.writer.submit(lambda: None).result()
     back = ring(tmp_path)
     back.load(tmp_path / "replay.pt")
-    assert back.lo == 15
+    assert (back.lo, back.head) == (15, 30)
     assert all(back.r_nov[t % 20, 0] == t and back.cls[t % 20, 0, 0] == t for t in range(15, 30))
     rp.close()
     back.close()

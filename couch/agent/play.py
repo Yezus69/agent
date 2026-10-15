@@ -142,7 +142,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
         if pending is None or pending.done():
             if pending is not None:
                 pending.result()
-            pending = flushing.submit(replay.save, run / "replay.pt", replay.head)
+            pending = flushing.submit(replay.save, run / "replay.pt")
         with learner.busy:
             twin, state = copy.deepcopy(learner.net), learner.state()
         seconds = spent + time.time() - t0
