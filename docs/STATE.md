@@ -1,172 +1,163 @@
-# State (2026-10-14 night CDT, first session on the Linux workstation)
+# State (2026-10-15 morning CDT, second session on the Linux workstation)
 
 Goal and rules: AGENTS.md. History by tag: `pre-replay-2026-10-03` (one network + PPO), `pre-one-2026-10-03` (chains, judges,
 programs), older `pre-coins-2026-09-29`, `pre-trim-2026-09-28`, `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`.
-Branch `review` is the system described here.
-Stars taken by the general architecture so far: 0. Since run n1 (2026-10-05) the agent goes from power-on through the castle,
-the painting and the star select into Bob-omb Battlefield and to the Chain Chomp by itself, about five minutes after each
-game over, with no telemetry in the loop; before that night the count of course entries was 1. The bar (the same code takes
-all 120 stars given enough compute) is NOT met: in 22.5 hours it hit the post twice (about 1,100 pounds an hour landed up to
-400 units away) and never climbed above the first stretch of the mountain path.
+Branch `review` is the system described here. Run n1 (33.5 h, 2026-10-04..06) is described in git history at f29390b.
 
-## Linux workstation (2026-10-14 night): everything runs here; nothing has trained here yet
-The Windows PC is retired. Branch `review` and the fork `extern/sm64-port` (local commits only, branch
-`codex/dxgi-render-device`) run on the workstation: two RTX 4090 at CUDA 0 and 1, one RTX PRO 5000 72 GB at CUDA 2, no
-display, Python `~/venvs/gpu` (3.12, torch 2.14 cu130), Codex CLI 0.162.1 at `~/.local/bin/codex`.
-- Game: `scripts/build_sm64.sh` builds `binaries/sm64.us.strict` + `manifest.json` (TELEMv2, real-time protocol v5, as
-  the Windows v3 build). The Direct3D pixel capture is replaced by a headless EGL/OpenGL backend (`src/pc/gfx/gfx_egl.c`:
-  EGL device platform, surfaceless context, framebuffer object, glReadPixels); no SDL, no X; the four build-time patches
-  are committed in the fork. `--gpus` are the CUDA indices the games render on, as the process sees them
-  (`CUDA_VISIBLE_DEVICES` applies), round-robin over envs; the fleet can sit on the PRO 5000 while the 4090s learn.
-- Measured: a game boots in 0.4-0.6 s and runs a 3-frame tick in 0.35 ms; 24 lock-step envs in 8 shards on one GPU step
-  in 2.8 ms (8,600 env-steps/s; until the bridge set TCP_NODELAY, Nagle plus Linux's 40 ms delayed ACK on loopback
-  made it 42 ms); real-time fleet, 2 envs at 10 Hz: latency 0.6 ms p50, no dropped frames, no missed deadlines; a
-  SIGKILL of the parent leaves no game process (PR_SET_PDEATHSIG in place of the Windows job object); 87 CPU tests and
-  the live smoke pass; DINOv3 eyes 15 ms per 24 frames on a 4090 and on the PRO 5000; `runs/n1/policy.pt` (1.34 M
-  ticks, 33.5 h) and `runs/k1/hud/reader_v8.pt` load; System 2 answers a text and an image call in 2 s each.
-- `runs/n1/launch.sh <minutes>` is rewritten for this box (`--gpus 2 --learn-device cuda:1`, acting network on cuda:0).
-- Not done: no learner step has run on this machine; `scripts/bench.py` on the carried ring (device hard-coded
-  `cuda:1`) stays the first thing before any learner change, then the run.
+## Distance to the bar
+Stars taken by the general architecture: 0. The same code does not yet take 120 stars at any amount of compute.
+What stood in the way structurally, and what 2026-10-15 changed:
+1. The controller had no input saying what it was doing: one policy for every objective, overwritten at every coach switch.
+   Now: a goal input (System 2's phrase as an EmbeddingGemma 2 text embedding) on actor and critics.
+2. Its improvement operator cloned its own noise. Measured on n1: the logged stick changes every tick (median run 1 tick,
+   most used cell 8% of ticks); bridge crossings per entry rose to 0.27-0.34 in the first 6 h, then stayed flat or fell
+   for 27 h (0.09-0.25 at the end, 870-1,120 falls an hour); critic picks held 8 ticks never leave the castle grounds in a
+   30-minute play test (0% of ticks in the course) while the actor's own samples reach it (35%). Now: the actor imitates
+   its own pads conditioned on what System 2 says each stretch achieved (hindsight), and a goal critic learns the same
+   relabelled goals by TD.
+3. Learned state was thrown away: System 2's labels lived 16-34 minutes in a ring on the learner's GPU, reviewed frames
+   were lost with the ring. Now: a 96,000-tick ring in RAM (about 80 minutes at 2x real time) and every reviewed key frame
+   archived with System 2's answer (`run/archive`), the start of a dataset that can train a local thinker.
+Still capping it (each stays as written with 100x compute):
+- Perception is fixed PCA of frozen DINOv3 patches (`replay.Tokens`); no trainable pixel path.
+- Memory: 8 s training windows (`learn.py`, burn 40 + train 80 + n 10 ticks); the goal input carries the objective instead.
+- The goal critic that ends a command learns only from System 2's hindsight phrases, which were achieved by construction:
+  it never sees a commanded step fail, and nothing rewards the controller for doing what it was told (next increment 1).
+  Commands come 40-60 s after their 60 s window.
+- System 2 is hosted and metered (gpt-6.1-sol, 8 calls in flight, a quarter of the play reviewed). Open local VLMs measured
+  unfit as reviewers (below). The archive is the path to distilling it locally.
+- Thinker off: frame goals now train by the same hindsight imitation (`--goals`), but goals are picked among novelty cells
+  with hand-set radius and neighbourhood (`novelty.py`, tau 0.3, 256 nearest), and phrase and frame goals sit in two
+  separate input slots. Not run live yet.
+- No imagination or search: the world-model gate failed its leak-free version (below).
+- Rare successes expire with the ring (80 minutes); the star sensor is a HUD reader confirmed by System 2 and cannot read 100+.
 
-## Handoff (2026-10-06 14:00): everything stopped; the owner moves to a new Linux box
-Where it stands: 33.5 hours of run n1 over 2026-10-05/06, 0 stars. Navigation from power-on to the Chain Chomp is learned.
-No action-scale skill is learned yet (the bridge crossing, the climb, the post pound). The last change, the actor's
-push-down on judged losses (628c77e, live 07:24-13:51), halved falls per review in four hours and made System 2's net
-credit per hour positive for the first time (+359, +75, +532 in its last three hours), without a crossing-rate rise, a
-climb or a pound by the stop. The coach alternates between the two objectives about every three hours.
-What to carry to the new machine (`runs/` is untracked): `runs/n1/policy.pt` (network + learner state + 358k labels +
-the coach's memory, 13:51), `runs/n1/novelty.pt`, `runs/n1/replay.pt` with `runs/n1/frames.npy` (the 34-minute ring,
-14 GB; without it the resume refills nothing and starts a fresh ring), `runs/n1/reviews.jsonl` (every System 2 answer),
-`runs/n1/ledger.json`, `runs/n1/sims` (the 24 game saves; no save file exists before the first star, so a fresh start
-costs only the ~5 minutes back to the Chomp), `runs/k1/hud/reader_v8.pt` (the HUD reader), and `runs/n1/ck/stop7`
-(before direct credit) and `stop8` (before the actor push-down) as rollback points. Evaluation scripts worth keeping:
-`runs/n1/{credit,falls,climb,pounds,look}.py` (eval traces + reviews.jsonl), `runs/n1/launch.sh` (the exact flags),
-the migrations `migrate4.py` (Phi -> credit column) and `migrate5.py` (coach notes). The bench is in the tree:
-`scripts/bench.py --run runs/n1 --ck runs/n1/ck/stop8 --unlike 0,3`.
-The game builds and runs on Linux now (section above).
-Next session, in order: (1) run `scripts/bench.py` on the saved ring before any learner change; (2) the coach's
-three-hour alternation (give it the learning-side trend, or let the objective set the label epoch only, not the
-credits); (3) the objective as an input to the advice head and the critics (cap 1 below); (4) coverage: System 2 sees a
-third of the play at 4 calls in flight (1.5 Codex points an hour; the week's meter stood at 60% at the stop).
+## Measured 2026-10-15 before the change (run n1 traces, the saved ring, play tests)
+- Post: Mario within 600 units of the Chain Chomp's post at most 0.9% of his moving time; 776 ground pounds near it in
+  33 h, median landing 387 units from the axis, no closer than where he stands; 26 visits on the post top, 2 hits, both
+  incidental; System 2 never credited a hit (key frames 2.5 s apart; it called one a red coin). The pound is a habit, not
+  aimed: the failure is targeting and motivation, not sequencing. (STATE's earlier "1,100 pounds an hour up to 400 units
+  away" counted pounds anywhere in the course.)
+- Bridge geometry for evaluation: x -921..768, z 5376..5888, rising y 256 -> 768; 74% of falls off the south edge, 81% walk-offs.
+- The castle grounds are where a from-power-on agent loses its time. n1 in its last training hours: 7.6% of ticks on the
+  grounds, 1.2% in the moat (its envs rarely went back to the castle); the same network frozen from power-on (12 envs,
+  30 min): 73% on the grounds, 11% in the moat, 17.6% moving in the course, 0.20 crossings per bridge entry (91 entries).
+  Getting out of the moat (swim to a low bank, jump out) is itself unlearned; every from-power-on test is dominated by it.
+- Control modes of the n1 network, 30 min from power-on, 6 envs each (`scratchpad` only): own per-tick samples 35% of ticks
+  in the course and 0.27 crossings per bridge entry (110 entries); critic picks, greedy argmax and the advice head's argmax
+  never reach the course (the last two never press A: button probabilities stay below 0.5).
+- Learner on a 4090: 8.7 updates/s fp32, 11 bf16; 27% of an update scored 16 candidates for the picks, 26% trained a world
+  model nothing read, 28% the eye + GRU unroll. Skipping the first two: 17 updates/s.
+- EmbeddingGemma 2 on own frames: text encoder 11-13 ms per batch; image side no better than DINOv3 CLS on place retrieval,
+  fall/crossing probes or few-shot judges, 4x slower (70 soft tokens: 115 ms per 24 frames), alignment with text only at
+  scene scale (8-10x chance on place retrieval, 4-5x within one area; zero-shot "failure vs success" at chance).
+- Local System 2 on the RTX PRO 5000 (30 stored reviews against Sol's answers, shuffled controls): Qwen3.6-35B-A3B FP8
+  without thinking: time-to-go ordering rho 0.01, stick exact 17% (shuffled 11%), loss frames wrong sign 72%; with thinking
+  rho 0.42 but 197 s a review, 133 reviews/h; Gemma 4 26B-A4B no better. Not a reviewer. vLLM 0.31 in `~/venvs/vllm` runs
+  only with VLLM_USE_DEEP_GEMM=0 VLLM_USE_FLASHINFER_SAMPLER=0.
+- World-model gate (offline on n1's ring, envs 18-23 held out, shuffled-action twins for every model): the gate as
+  written (rank the logged pad sequence first among shuffled / other-env / constant) passes for every model, but it leaks:
+  pads resampled every tick from the frame partly read out the future. Clean tests (the first decision only, or the
+  actor's own alternative pad at the same belief) show a small causal effect: one decision ranked right 60-69% (controls
+  49-51%); at the bridge one tick moves the predicted fall the right way 61-65%. Open-loop 30-tick fidelity 0.62 centered
+  cosine (copy-last 0.34), of which 0.17 comes from the pads. Not enough to trust imagined practice. What would: flagged
+  random interventions in about 10% of decision blocks, CLS + pooled tokens kept for all play (about 5 KB per env-tick),
+  targets that resolve Mario against an edge (real future frames separate falls at 0.99, predictions at 0.81-0.84).
+- Astra and Sol (blind, then attacking the spec): both put the core in a goal-conditioned agent trained by hindsight with
+  imagination-based actor improvement admitted only after a world-model gate; both insisted the relabelled goals train a
+  TD goal critic, not imitation alone; both gave about 30-35% to a crossing gain within four hours.
 
-## Owner's ruling (2026-10-04 night)
-Priors are allowed and must be used: System 2's general intelligence drives play, reliably, with its full output flowing into
-weights; pixels in, controls out; no telemetry, savestates or demonstrations. This overrides the earlier "System 2 gives
-proposals, never reward". The day before this ruling the reward that drove play was deleted, a planner was built whose model
-failed its gate, and nothing trained; do not repeat that: a playing agent measured on castle / course / star exists at every
-step, and the signal that drives play is never removed before its replacement plays better.
+## How the system works now (branch `review`)
+- Acting: per-tick samples from the actor (`--pick 0 --commit 1`) in explore mode; an env with a command gets the
+  command's embedding as an extra input; the command is dropped when the goal critic values it as reached (above -0.02,
+  about two ticks away), and the env plays without one until System 2's next goal; `--task-envs` play stars only.
+- System 2 reviews 60 s windows (40-48 key frames, contact sheets, gpt-6.1-sol medium, about 40 s a call, 8 in flight)
+  and returns per frame place, togo, credit, state, advised pad, then events, next, goal (the next step, at most 8 words),
+  and segments (what the player did in each stretch). credit is the progress stream's reward on exactly the reviewed
+  ticks; advised pads train the advice head (command-blind, used only on rows without a command); goal becomes the env's
+  command; each segment's phrase id is written onto its ticks (`gdid`); the command shown is logged (`gcmd`); every
+  reviewed key frame is archived with the answer (`run/archive`).
+- Learner (15 updates/s on a 4090, a 96k-tick ring in RAM, `--ring-device cpu`): the four critic streams as before (task,
+  goal, explore, prog); explore rows train with the command they were shown (20% dropped); every labelled tick trains the
+  actor by imitation of its own logged pad under the phrase of what it did (explore mode, belief detached); a share of
+  rows whose first tick carries a phrase trains the goal stream on that phrase (time to where the next labelled stretch
+  begins, fit only before arrival), which is what ends commands; the push-down on judged losses stays off goal rows.
+- Evaluation tools: `--review` without `--learn` (frozen, System 2 still commands), `--rotate`/`--blank` arms, `--cycle`
+  crossover, `--hz` pacing; `runs/n2e/paired.sh` + `paired.py` (same seeds, own / none / rotated), `runs/n2e/cross.sh` +
+  `crossed.py`, `scripts/score_bob.py` per arm and hour, `runs/n2/{look,labels,probe}.py`.
+- The coach's hourly note sets the objective that System 2's goals and credits serve.
 
-## How System 2 is used now (branch `review`, 76 CPU tests)
-Every env is reviewed in windows of at most 120 s (40-48 key frames in time order, gpt-6.1-sol medium, about 65 s a call,
-4 calls in flight; a finished window waits for a free call). Per key frame System 2 returns the place, `togo` (seconds a
-competent player still needs for the next objective), a state, and the pad it would press: stick (8 directions, none, or
-unknown), tilt (full or half) and buttons.
-- Reward (direct credit, from 2026-10-05 22:35): per key frame System 2 also returns `credit`, the seconds by which the
-  player's own actions since the previous key frame brought the objective closer (negative for ground lost, 0 when nothing
-  changed or it cannot tell). `Replay.credit` spreads credit/100 evenly over exactly the ticks of that interval in the
-  replay ring (a closer review's finer credits win over a regular review's), and that column is the progress stream's
-  reward; hot sampling draws star ticks and credited ticks in equal shares. Nothing stands between System 2's hindsight
-  judgement and the critic. Until 22:35 the reward was the decrease of Phi, an MLP on the frozen CLS trained on togo
-  differences: it carried scene-scale progress (castle -> course) and nothing at the scale of one action (the one post hit
-  System 2 saw in 22 hours was one label in 214k; on the lawn below the mountain Phi was flat, 92-99 on every frame of a
-  5-minute piece). Astra and Sol, asked independently, both put the fix here. System 2 arm: stars + 0.3 novelty +
-  progress. Stars-only arm: stars. A review built under an older coach's note pays nothing; credits already in the ring
-  stay until the ring overwrites them (34 min).
-- The coach's note (from 17:50; its own note history in the digest from 2026-10-06 01:00): every stored review is remembered for 3 hours (seconds, places, togo, events, next). Once an
-  hour, or at once when the star count changes, System 2 reads a digest of its own reviews (hours played, the previous note,
-  togo per hour, the 30 most visited places, event kinds, samples) and writes a note naming the objective; it is shown at the
-  top of every later review. A switch starts a label epoch: the advice head and the closer threshold use the new epoch
-  only. In run n1 the first note (2 min after resume) switched from the Chomp's post to the summit with tactics; two hours
-  later, after one flat hour at the mountain's foot, it switched back. The coach has no sense of how long this learner
-  needs; the digest gives it no learning-side information.
-- Advice: the advised pads are a permanent label column; a head on the frozen CLS is trained on every label ever, buttons
-  weighted by the square root of their inverse frequency, and on every tick the System 2 arm's half of the actor batch gets
-  the cross-entropy between a frozen copy of that head and the actor's next-pad distribution (belief detached). Measured
-  offline on held-out reviews: stick exact 62%, within 45 degrees 81% (System 2 against itself 75% / 92%), START 0.99
-  against 0.0006, Z 0.23 against 0.004 (plain weights: Z never predicted). Before 2026-10-05 13:00 the pads lived in the
-  34-minute replay ring: 4,324 labels in it, none with Z, out of 99,000 produced.
-- Acting: decision blocks of 8 ticks; in half of them one pad picked by the critics among 16 is held, in the other half the
-  actor plays a fresh sample of its own every tick (`--direct`).
-- Closer reviews: when a review's lowest togo is in the lowest tenth of the last 20,000 labels, System 2 also gets the 12 s
-  of the replay ring around that frame at 0.3 s spacing (up to half of the free calls).
-- A life boundary is a process start only (the HUD reader's lives count flickers inside the course).
-Measured on stored own play before building (probes with contact sheets):
-- The 0-100 progress used until 2026-10-04 is not comparable between reviews (painting room 3-7 in one review, 27-35 in
-  others). Seconds-to-go has the right order inside every review and the same differences between reviews, with a free
-  offset per review of about 20 s.
-- The advised pad is right wherever it can be checked by eye: pause menu -> START, text box -> A, look-around view -> A,
-  under water -> stick back + A, door in view -> toward it, airborne beside the post -> Z. Two independent calls on the same
-  frames agree on the stick exactly in ~75% and within 45 degrees in ~92%.
-Reviews of the code: Astra four times (build: two stop/resume defects fixed; night changes: the lock-step one-tick pad delay
-named, known, left; closer reviews: ship); Astra and Sol attacked the design before the build (advice on the key frame's
-tick only, `unknown`, direct decisions: all taken).
+## Run n2 (2026-10-15 01:37-03:05, stopped; `runs/n2`)
+From n1's network with an empty ring, 24 envs (0-1 stars only, 2-17 own command, 18-23 rotated), 2x real time.
+- The controller learned to read the goal: the KL between its action distributions under "cross the wooden bridge" and
+  "ride the checkerboard lift up" on identical beliefs grew 0.013 -> 0.041 in 30 minutes (n1: exactly 0).
+- Same-seed frozen test of the 1-hour network against n1 (12 envs, 30 min, from power-on): time moving in the course
+  with its own command 26%, no command 20%, rotated command 6%, n1 18%; paired by seed the differences (+0.07, -0.01,
+  -0.04) are within the spread between seeds (0 to 0.5). No forgetting; no proven command effect yet.
+- Looking at the play found a command left in force after it was done: one env looped four minutes in the castle moat
+  under "swim to the moat's sandy shore" (fixed: learned termination). Bridge numbers in its first hour were too few to
+  judge (real arm 8 crossings of 53 entries, rotated 4 of 17).
+- System 2's segments name real crossings correctly when they cover them, but the stretch containing a fall is called
+  "approach the wooden bridge": fall pads are imitated under approach phrases.
+- Belief drift: in one hour the GRU's belief on identical inputs moved to cosine 0.12 of n1's; offline, every learner
+  setting tried (n1's own included) drifts to 0.86-0.92 within 1,000 updates on a fixed ring with a fresh optimizer.
+  Drift alone did not cost navigation in the frozen test.
+- Seed-paired frozen test of the final n2 network (1.5 h of training; 12 envs per arm, 45 min from power-on, same seeds;
+  `runs/n2e/p2`, `runs/n2e/paired.py`): Mario stood on the Chain Chomp's post top 96 ticks under his own commands, 0
+  without commands and 3 under rotated commands on the same seeds (envs 6-11: own 18, rotated 3); ground pounds within 300
+  units of the post 14 against 6; no hit. Moat time equal across arms (13-15%). But time moving in the course fell from
+  37% to 26% (lower on 9 of 12 seeds) and time in the castle and grounds rose from 63% to 74%: goal mode replaced the
+  navigation n1 had learned from credit and advice with imitation of a few hours of System 2's segments. Crossings per
+  bridge entry 0.21 (own) vs 0.24 (none), few entries.
 
-## Run n1 (started 2026-10-04 23:43; `runs/n1/launch.sh`, `report.py`, `look.py`; stop with `touch runs/n1/STOP`)
-24 lock-step envs from the 2026-10-03 network (critic heads and Phi new, old progress labels dropped), `--pick 16 --commit 8
---direct 0.5 --review --s2`; 16 envs on the System 2 arm and 8 on stars only until 02:50, then 22 and 2.
-From the evaluation traces (never used in training), time moving inside the course, System 2 arm: hour 1 0.4%, hour 2 50%,
-hour 3 65%, hours 7-10 62-69%; stars-only arm 0% for six hours (then it follows by imitating the shared replay); the six
-envs switched to the System 2 arm at 02:50 went from 0% to 57% within an hour. Baseline, same network without System 2
-(g0): 0.25% in the course. Course entries per hour 136-169. Real deaths about 45 an hour.
-What the run showed and what was changed for it, in order: all envs end a window on the same tick (windows queue); Phi put
-the course above the painting room (weak absolute anchor); 958 false deaths an hour cut the windows to seconds (boundary =
-process start); after a game over the file-select cursor overshot for minutes, 27% of the frames (per-tick own blocks and
-half tilt: 1%); four hours at the Chain Chomp's post without a pound (closer reviews, from 09:32); the advised pads
-expired with the replay ring and the rare ones (Z above the post: 22 labels in 13 hours) never reached the actor (the advice
-head, from 12:57).
-There is no save file before the first star, so every restart of the run puts Mario back outside the castle.
-Stopped 21:52 after 22.5 h (0 stars; `runs/n1/ck/stop7` is the checkpoint before direct credit) and resumed 22:35 with direct
-credit (`runs/n1/credit.py` measures it: credits per hour, pound landings within 100 units of the post, ticks above 1,500 in
-the course with the entry transition excluded). System 2 saw 34% of the play (5,050 reviews, 816 closer). The summit epoch
-(17.2-19.2 h) put the agent at the mountain's foot: about a minute above height 1,500 across 24 envs in 4 hours, max 1,755.
-Heights read from the traces must exclude 15 s after a level change: the course-entry camera reports 1,746.
-Direct credit, 2026-10-06 00:00-05:12 (stopped, `ck/stop8`): the coach, now shown its own note history (ca502a8), kept the
-summit for five consecutive notes and named the bridge falls as the blocker. System 2's credit at the bridge is clean:
-frames with a fall -12.9 s (97% negative, 1,186 of them in 4 h), frames with a crossing +4.4 s (98% positive), other
-bridge frames +0.6. The agent still fell about 300 times an hour, flat, for 4.5 hours; heights 1,050-1,300; net credit
-per hour negative. System 2 is not the bottleneck for this skill; the learner is.
-The offline bench (`runs/n1/offline.py`: refill the saved ring once, 7 min, then any learner variant at 5.8 updates/s,
-measuring the explore actor's log-probability of the logged pad on fall / crossing / neutral ticks) found the defect in
-15 minutes per variant: the actor's regression weights exp(advantage) are never negative, so the pads that fell off the
-bridge were cloned almost as fast as the pads that crossed (-2.86 -> -1.80 vs -2.07 -> -1.17 in 1,000 updates; weight on
-fall ticks 0.44 -> 0.81 as the critic learned the fall and the advantage went to zero). Four replacements failed on the
-bench: unlikelihood on the joint pad probability is inert (p/(1-p) at p = 0.05); per-factor unlikelihood on every
-negative-advantage tick and a signed policy gradient both collapse the actor (half of all ticks carry a negative
-advantage by construction; 120x replay compounds it); regressing to the critics' softmax over 17 candidates is uniform
-(the critics cannot rank single pads at one state). The one that passes, 628c77e: the positive regression unchanged plus
-a per-factor unlikelihood push-down only on the ticks System 2 credited a loss, weighted by the loss in sigma units
-capped at 3: fall pads -2.70 -> -3.77, crossing pads -2.12 -> -1.29, entropy 1.70, no dormant or saturated units. Live
-from 07:24; `runs/n1/falls.py <minute>` counts falls, crossings, mountain events and net credit per hour.
+## Run n3 (2026-10-15 03:06-04:00, stopped; `runs/n3`)
+n2 plus learned termination, started from n1's ring re-laid into the 96k ring. In its first 42 minutes 21 of 24 envs spent
+77-100% of their time on the castle grounds (commanded envs looping in the moat: swim out, jump back in, pause); time
+moving in the course 6%. With n2's paired test this made the design flaw plain; stopped.
 
-## What still caps the code
-1. The advice head sees one frame (CLS), the critics the 80-tick belief, neither the objective: with more than one star
-   the same view needs different actions; the coach's note names the objective but nothing in the network reads it.
-   A switch of objective today restarts the advice epoch and leaves stale credits in the ring.
-1b. Credit reaches only reviewed ticks (a third of the play at 4 calls in flight) at key-frame resolution (2-3 s; 0.3 s in
-   closer reviews); the rest of the play has no progress reward. More calls in flight buy coverage at about 2% of the
-   Codex week per 465 reviews.
-2. Nothing returns practice to the frontier after a death except the 10 s horizons of the progress and novelty streams.
-3. The model-based planner (slice 2, branch `worktree-agent-a814aa418c6c102fa`, not merged) failed its model gate; in the
-   follow-up M1 the residual-CLS arm passed the 90-minute checks (k=16 margin 0.0248) before M1 was stopped. A lead, not a
-   result; the branch stays until the owner decides.
-4. The star sensor: without `--s2` the student reader pays directly and invents stars; it cannot read 100+; its calibration
-   frames came from hand-made save files (owner's decision pending).
-5. System 2 runs on a weekly API meter (about 2% of the week per 465 reviews; n1 used 1.3 points an hour).
-6. Memory and perception: 80-tick training windows, PCA fitted once, no trainable pixel path. The advice term must not
-   train the belief at weight 1: eight minutes of it took the GRU from 0 to 14% saturated units and the actor from 6% to 46%
-   dormant units (run n1, 12:45; rolled back).
-7. Nothing stops the agent from erasing its own save in the file menu; the signed ledger would charge it.
+## Run n4 (started 2026-10-15 04:02, 300 min; `runs/n4/launch.sh`)
+A command is an extra input to explore mode: commanded envs keep the behaviour trained by stars, novelty, System 2's
+credit and the advice head, and the phrase steers it; explore rows train with the command they were shown; hindsight
+imitation runs in explore mode under the phrase of what was done; the hindsight goal critic (fit only before arrival)
+serves termination. Empty ring, learner warm-up 100k env-ticks.
+Pre-registered: in a seed-paired frozen test of the 2.5-hour network, own commands do not cost navigation (time moving
+in the course own >= none on most seeds) and keep the post targeting (time on the post top own > none); in a crossover
+test (each env cycles "cross the wooden bridge" / "fall into the trench" / none every 5 game-minutes) crossings per
+bridge entry under "cross" exceed those under "fall into the trench". Kill: neither holds.
+RESULTS: (to fill)
+
+## Next increments (design workflow 2026-10-15 04:00: three independent designs, adversarial synthesis; my additions)
+1. An honest goal critic and a compliance reward. Today the goal critic only sees System 2's hindsight phrases, which
+   were achieved by construction, so it never learns that a commanded step can fail, and nothing rewards the controller
+   for doing what it was told. The review lists the commands that were shown in its frames (from the ring's `gcmd`) and
+   returns, per command, the frame where it was accomplished or 0 (`told`); a ring column marks judged / accomplished
+   ticks; "told" rows train the goal critic under the shown command with failures included, and the goal stream joins
+   the actor's advantage on commanded rows. Test: told against telemetry for bridge commands; AUC of the goal value on
+   held-out outcomes against another env's command at the same belief.
+2. Does a phrase steer the controller? The crossover test (`runs/n2e/cross.sh`): each env cycles "cross the wooden
+   bridge" / "fall into the trench" / none; crossings per bridge entry under each, 12 envs, frozen, new seeds.
+3. System 1 commands itself: a proposer head tied to the phrase table (new phrases add no parameters), trained on
+   System 2's goals and on the commands that the told judgments say succeeded; System 2 becomes a labeller with a fixed
+   budget, commands are fresh at 10 Hz, and the thinker-off path gets goals. Only after 2 passes.
+Then: a permanent memory of judged successes (rare skills expire with the ring today), one goal space for phrases and
+remembered frames, flagged random interventions so a world model can learn action effects (the gate's leak), and a
+local thinker distilled from the review archive.
 
 ## Kept facts (numbers in git history)
 - Slice 1 (accumulation): one permanent save per env, no wipes or timed relaunch, full stop/resume with durable frames,
   star-only signed ledger with teacher-confirmed claims; verified live.
-- x3 real v2 (2026-10-03): System 2's reward alone entered the castle before a death in 263 of 1,401 episodes against 5 of
-  1,164 with shuffled labels. AWR alone (x3 v1) had no effect on play; held-pad critics + pick did.
-- At 10 Hz a per-tick Q cannot rank single pads; multi-tick sequences can. Adam follows a 1e-3 systematic score error to
-  collapse; the +-20 critic support decodes with noise 0.1-0.5 (now +-9: 1.6e-4).
+- n1 (2026-10-04..06, 33.5 h): reached Bob-omb Battlefield by itself during training, but frozen from power-on it spends 73%
+  of its time on the castle grounds (above); 0 stars.
+  System 2's bridge credits are clean (falls -12.9 s, 97% negative; crossings +4.4 s, 98% positive); the learner, not
+  System 2, failed the bridge.
+- At 10 Hz a per-tick Q cannot rank single pads; multi-tick sequences can. Advantage-weighted regression cannot push a
+  pad down; per-factor unlikelihood on every negative tick or a signed policy gradient collapses the actor at 120x replay.
+- The advice term must not train the belief at weight 1 (n1: GRU 0 -> 14% saturated, actor 6 -> 46% dormant in 8 min).
+- `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` makes the learner thread's first conv fail with cuDNN "FIND was unable
+  to find an engine" on this box; do not set it.
 - Theses: Dohare ch. 7 (plasticity loss under default Adam); Vasan (a sparse goal needs ~10 hits per 20K steps).
 
 ## Kept data (runs/ is gitignored)
-runs/k1/hud (reader_v8.pt and calibration sets); runs/k1/first_course (the first course entry: frames and trace);
-runs/x3/real (yesterday's network, old labels, reviews.jsonl); runs/g0 (episodes and traces of the baseline; ring deleted);
-runs/look (contact sheets); runs/n1 (the live run, about 14 GB of frames).
+runs/k1/hud (reader_v8.pt and calibration sets); runs/k1/first_course; runs/n1 (policy.pt, novelty.pt, replay.pt and the
+34-minute frame ring, reviews.jsonl, eval traces, sims); runs/n2, n3, n4 (the night's runs, archives of reviewed frames);
+runs/n2e (frozen tests and their scripts).
