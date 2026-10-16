@@ -308,7 +308,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
     return {"lives": lives, "ticks": tick}
 
 
-def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=False, device="cuda"):
+def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, device="cuda"):
     from couch.agent.motor import Asks, Chunks, Planner, Press
     run, dev, n = Path(run), torch.device(device), env.n
     run.mkdir(parents=True, exist_ok=True)

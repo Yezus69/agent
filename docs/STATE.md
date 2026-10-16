@@ -29,7 +29,8 @@ Then work the open problems below in order; each has a gate.
   boot: keep everything that matters under `runs/`. Long runs must save partial results as they go.
 
 ## Distance to the bar
-Stars by the general architecture: 0. Route tests from power-on with System 2 pointing (6 envs, 15 min, lock-step
+Stars by the general architecture: 0. Best route so far: `dv4` below (frozen: 2/6 envs into Bob-omb Battlefield, one
+to Chain Chomp's post in 15 min). Earlier route tests from power-on with System 2 pointing (6 envs, 15 min, lock-step
 paced at 10 Hz, telemetry only scoring): in-tree `drive` with online learning on (not frozen) reached the castle
 interior in 4/6 envs in both `dv1` and `dv2` and Bob-omb Battlefield in 0/6 and 1/6 (dv2 env 0 jumped into the
 painting at 14.8 min); entries were not held: 7 of the 8 env-runs that entered walked back out, most within seconds,
@@ -40,8 +41,12 @@ edges. Those drive runs had bugs found afterwards (pad timing one tick off from 
 a frame 6-8 s newer than the one it saw, the press field overwriting the stick); all are fixed (commit 22f12b6). The frozen rerun with the fixes (`dv3`, same seed) is
 worse in a revealing way: 2/6 castle, 0/6 course, and 359 of 392 usable System 2 answers were dropped because the area
 it pointed at had left the view during its 6-8 s latency (the waiting env plays random chunks that swing the camera),
-so the planner ran on only 10% of env-ticks. The stale-pixel bug had hidden this. `dv4` tests holding the neutral pad
-while an answer is pending (`--still 1`). What stops a star: swimming, the castle layout, holding the target, and nothing yet for
+so the planner ran on only 10% of env-ticks. The stale-pixel bug had hidden this. Holding the neutral pad while an
+answer is pending (`--still 1`, now the default) fixes it: `dv4` (frozen, same seed, telemetry-free controller, System 2
+pointing, lock-step at 10 Hz) reached Bob-omb Battlefield in 2/6 envs, the Bob-omb room in 1 more, the castle in 1
+more; one env entered the course at 7.5 min, stayed, crossed the bridge, worked through the checkered-lift pit and
+ended beside Chain Chomp with System 2 targeting its post; 139 answers kept, 189 dropped, 64 targets reached (46%),
+System 2 placed Mario in the moat in 31% of answers. One seed: replicate before building on it. What stops a star: swimming, the castle layout, holding the target, and nothing yet for
 precise relations (land on the post, pound it). Learning from practice is not shown. Everything was measured on
 SM64; ViZDoom is wired up but the controller has not run there.
 
