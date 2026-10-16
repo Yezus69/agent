@@ -153,3 +153,18 @@ def test_the_pointer_does_not_ask_again_in_the_call_that_answered():
     p.offer([j])
     out = p(151, np.array([True]))
     assert out[0] is not None and s2.calls == 1
+
+
+class FixedHead:
+    def point(self, tok):
+        k = torch.tensor([5, 302])[: len(tok)]
+        return k, torch.tensor([[88.0, 24.0], [0.0, 0.0]])[: len(tok)]
+
+
+def test_the_proposer_points_at_once_and_turns_edges_into_edge_answers():
+    from couch.agent.motor import Proposer
+    p = Proposer(FixedHead(), 2)
+    p.tok3 = torch.zeros(2, 3, 15, 20, 64, dtype=torch.int8)
+    out = p(0, np.array([True, True]))
+    assert out[0] == ("goal", 88.0, 24.0, "walk", -1) and out[1] == ("edge", "top")
+    assert p(1, np.array([True, True])) == [None, None]

@@ -241,6 +241,63 @@ class Asks:
         return q
 
 
+class Head(nn.Module):
+    def __init__(self, frames=3, k=64, w=96, drop=0.2):
+        super().__init__()
+        self.frames, self.drop = frames, nn.Dropout(drop)
+        self.inp = nn.Conv2d(frames * k + 2, w, 1)
+        self.body = nn.Sequential(Res(w, 1), Res(w, 2), Res(w, 4), Res(w, 1))
+        self.out = nn.Conv2d(w, 3, 1)
+        self.edge = nn.Sequential(nn.Linear(2 * w, w), nn.GELU(), nn.Linear(w, 4))
+        self.register_buffer("pos", torch.stack(torch.meshgrid(torch.linspace(-1, 1, 15), torch.linspace(-1, 1, 20), indexing="ij"))[None])
+
+    def forward(self, tok):
+        x = decode(tok[:, -self.frames:]).permute(0, 1, 4, 2, 3).flatten(1, 2)
+        h = self.body(self.inp(torch.cat([self.drop(x), self.pos.expand(len(x), -1, -1, -1)], 1)))
+        o = self.out(h)
+        a = o[:, 0].flatten(1).softmax(1)
+        return torch.cat([o[:, 0].flatten(1), self.edge(torch.cat([h.mean((2, 3)), (h.flatten(2) * a[:, None]).sum(2)], 1))], 1), torch.sigmoid(o[:, 1:3])
+
+    @torch.no_grad()
+    def point(self, tok):
+        logits, off = self(tok)
+        p = logits.softmax(1)
+        on = p[:, :300].sum(1) >= p[:, 300:].sum(1)
+        logits = logits.clone()
+        logits[on, 300:], logits[~on, :300] = -1e9, -1e9
+        k = logits.argmax(1)
+        c, b = k.clamp(max=299), torch.arange(len(k), device=k.device)
+        i, j = c // 20, c % 20
+        return k, torch.stack([(j + off[b, 0, i, j]) * CELL, (i + off[b, 1, i, j]) * CELL], 1)
+
+
+class Proposer:
+    instant, edges = True, ("left", "right", "top", "bottom")
+
+    def __init__(self, head, n, every=120, gap=30):
+        self.head, self.n, self.every, self.gap = head, n, every, gap
+        self.asked, self.fut, self.tok3, self.answers = np.full(n, -10 ** 9), [None] * n, None, []
+
+    def offer(self, jpgs):
+        pass
+
+    def drop(self, i):
+        self.asked[i] = -10 ** 9
+
+    def __call__(self, t, idle, free=None):
+        out = [None] * self.n
+        due = [i for i in range(self.n) if (free is None or free[i]) and (t - self.asked[i] >= self.every or (idle[i] and t - self.asked[i] >= self.gap))]
+        if self.tok3 is None or not due:
+            return out
+        k, xy = self.head.point(self.tok3[due])
+        for j, i in enumerate(due):
+            self.asked[i] = t
+            kk = int(k[j])
+            out[i] = ("edge", self.edges[kk - 300]) if kk >= 300 else ("goal", float(xy[j, 0]), float(xy[j, 1]), "walk", -1)
+            self.answers.append({"env": i, "t": int(t), "k": kk})
+        return out
+
+
 class Labels:
     def __init__(self, n, factors, dev, ring=3000, k=H):
         self.n, self.R, self.K, self.dev = n, ring, k, dev

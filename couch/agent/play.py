@@ -318,9 +318,9 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
     start = np.array(start_pad(env.factors))
     pads, hist = np.tile(start, (n, 1)), np.tile(start, (2, n, 1))
     tok3 = foot3 = None
-    goal, has, close, left, turn, edge = torch.zeros(n, 2, device=dev), np.zeros(n, bool), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), [""] * n
-    g = int(round(env.factors[0] ** 0.5))
-    toward = {"left": (-1, 0), "right": (1, 0), "top": (0, 1), "bottom": (0, -1)}
+    goal, has, close, left = torch.zeros(n, 2, device=dev), np.zeros(n, bool), np.zeros(n, int), np.zeros(n, int)
+    H, W = env.frame_hw
+    rim = {"left": (0.0, H / 2), "right": (W - 1.0, H / 2), "top": (W / 2, 0.0), "bottom": (W / 2, H - 1.0)}
     stats = {"arrived": 0, "goals": 0, "dropped": 0, "plans": 0}
     frames = env.step(pads).copy()
     d = env.dones()
@@ -334,7 +334,6 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
             jp = list(pool.map(jpeg, frames))
             patches, _ = eyes(frames)
             has &= ~d
-            turn[d] = 0
             press.reset(d)
             asks.void(d)
             for i in np.flatnonzero(d):
@@ -356,25 +355,30 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                 asks.update(moved[:, 1:], vis[:, 1:])
             if pointer is not None:
                 pointer.offer(jp)
-                for i, a in enumerate(pointer(tick, ~has & (turn <= 0), turn <= 0)):
+                pointer.tok3 = tok3
+                for i, a in enumerate(pointer(tick, ~has)):
                     if a is None:
                         continue
                     if a[0] == "edge":
-                        has[i], turn[i], edge[i] = False, 15, a[1]
+                        x, y = rim[a[1]]
+                        goal[i] = torch.tensor([x, y], device=dev)
+                        has[i], close[i], left[i] = True, 0, 15
+                        press.set(i, -1)
+                        plan.best[i] = None
                         continue
-                    q = asks.map(i, a[1], a[2])
+                    q = torch.tensor([a[1], a[2]], device=dev) if getattr(pointer, "instant", False) else asks.map(i, a[1], a[2])
                     if q is None:
                         stats["dropped"] += 1
                         continue
                     goal[i] = q
-                    has[i], close[i], left[i], turn[i] = True, 0, 300, 0
+                    has[i], close[i], left[i] = True, 0, 300
                     press.set(i, a[4])
                     plan.best[i] = None
                     stats["goals"] += 1
                 for i in np.flatnonzero(pointer.asked == tick):
                     asks.seed(i)
                 if still:
-                    wait = ~has & (turn <= 0) & np.array([f is not None for f in pointer.fut])
+                    wait = ~has & np.array([f is not None for f in pointer.fut])
                     new[wait] = start
             if tok3 is not None:
                 gap = (goal - foot3[:, -1, :2]).norm(dim=-1).cpu().numpy()
@@ -384,11 +388,6 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                 done = has & ((close >= 3) | (left <= 0))
                 stats["arrived"] += int((close >= 3).sum())
                 has &= ~done
-                for i in np.flatnonzero(turn > 0):
-                    dx, dy = toward.get(edge[i], (0, 1))
-                    new[i] = start
-                    new[i, 0] = (g // 2 + dy * (g // 2)) * g + g // 2 + dx * (g // 2)
-                turn -= turn > 0
                 idx = list(np.flatnonzero(has))
                 if idx:
                     lock = learner.lock if learner is not None else contextlib.nullcontext()
@@ -422,7 +421,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                             state = {k: v.detach().cpu() for k, v in dyn.state_dict().items()}
                         torch.save({"dyn": state, "steps": learner.steps}, Path(save).with_suffix(".tmp"))
                         os.replace(Path(save).with_suffix(".tmp"), save)
-                if pointer is not None:
+                if pointer is not None and hasattr(pointer, "s2"):
                     row |= pointer.s2.stats()
                 log(run, row)
             frames = env.recv().copy()

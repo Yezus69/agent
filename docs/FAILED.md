@@ -334,6 +334,10 @@ estimates from commit and note dates. Telemetry was used only to score unless an
   of 258-534 units (screen space conflates depth and height, 09-28).
 - **The death-respawn route** (10-03, 10-04) — bench h3's castle "rise" (Phi 0.26 -> 1.11) was drowning and walking in:
   only 3.8% entered before a death; all door approaches in e1/x1/x2 followed a death. Score door-before-death.
+- **The death-respawn route, again** (10-16 route tests) — drowning in the moat respawns Mario at the castle door, so
+  "reached the castle" mostly measured door -> lobby navigation after a natural reset: in the thinker-off test 29/30
+  envs reached the castle but only 7/30 before any death; System 2 pointing (dv1/dv2) 8/12 but 1/12 before a death.
+  Route scorers now record the best stage before the first death (`scripts/drive.py`, telemetry health, scoring only).
 - **A hidden base navigator** (10-02 c6/c7, 5 h + eval) — the 120-star run reached the course 0/210: earlier "28/44" and
   "43/47" course evals were the frozen r5a base's work (best_1546 alone 0/48, with base 16/27); the first diagnosis
   (C_UP) was wrong. Check frozen, thinker off, that the start policy reaches the first scene before any long run.
