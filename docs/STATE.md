@@ -47,7 +47,8 @@ pointing, lock-step at 10 Hz) reached Bob-omb Battlefield in 2/6 envs, the Bob-o
 more; one env entered the course at 7.5 min, stayed, crossed the bridge, worked through the checkered-lift pit and
 ended beside Chain Chomp with System 2 targeting its post; 139 answers kept, 189 dropped, 64 targets reached (46%),
 System 2 placed Mario in the moat in 31% of answers. One seed: replicate before building on it. What stops a star: swimming, the castle layout, holding the target, and nothing yet for
-precise relations (land on the post, pound it). Learning from practice is not shown. Everything was measured on
+precise relations (land on the post, pound it). Learning from practice: about +8 points at reaching raised ledges in two runs (difficulty-adjusted CIs above 0; arms
+fixed per env). Everything was measured on
 SM64; ViZDoom is wired up but the controller has not run there.
 
 ## The architecture in the tree
@@ -101,7 +102,10 @@ SM64; ViZDoom is wired up but the controller has not run there.
   per-env difference +8.1 points [-0.7, +17.3]; difficulty-adjusted (height x distance cells) +8.0 [+2.1, +13.9]; online
   stays flat (57/52/56/50% by quarter) while frozen falls (adjusted 0/-6/-6/-10), which fits adapting to new places
   or a place confound (arms are fixed per env). The first replicate was cut by the outage at 28% (pooled online 59% vs
-  frozen 56%, per-env 53.7% vs 56.0%) and its files were overwritten by the rerun now in `runs/motor/l2`.
+  frozen 56%, per-env 53.7% vs 56.0%; files overwritten). The full replicate `l2` (seed 6901): online 53.1% vs frozen
+  46.7% vs servo 23.8% (per-env means); raw +6.4 points [-0.4, +14.2], difficulty-adjusted +8.0 [+1.5, +15.1]; by
+  quarter online 56/48/50/58% vs frozen 50/52/44/44%. Two runs agree on about +8 points with the adjusted CI above 0;
+  the arms were still fixed per env, so a place effect is not fully excluded.
 - Moat escape (`water/p1`, `water/escape.py`, 30 envs, seed 9201, frozen, 60 s): oracle-geometry planner (true goal
   offset from telemetry every tick, telemetry-trained model) 75% (33/44, only 5 envs); telemetry-free planner with
   water labels 55%, its shuffled-target twin 56%, blind twin 50%, old pixel planner 48%, random chunks 48%. An earlier
