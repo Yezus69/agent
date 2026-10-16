@@ -1,123 +1,154 @@
-# State (2026-10-16 12:30 CDT)
+# State (2026-10-16 13:05 CDT)
 
 Goal and rules: AGENTS.md. Failed ideas with numbers, cost and why: `docs/FAILED.md` (read before proposing anything).
 Everything before 2026-10-16 (runs n1-n8, M1, M2, the pair n6a/n6b, the credit defect, gates, panels) is in git history
 at 6aec23b; older history by tag (`pre-replay-2026-10-03`, `pre-one-2026-10-03`, `pre-trim-2026-09-28`, ...).
+This file was fact-checked against the run files by an adversarial review on 2026-10-16 (51 agents); every number
+below is traceable to a file under `runs/motor`.
 
 ## Start here (next session)
-The project changed direction on 2026-10-16. The model-free one-network learner (belief GRU, TD critics, hindsight
-actor; `policy.py`, `learn.py`, `novelty.py`, `play.fly`, `scripts/play.py`) is now the legacy baseline: in 8-33 h runs
-its per-tick credit carried 0-5% action information and it never took a star. The new controller learns what the pad
-does from minutes of deliberate experiments and plans with that model toward targets System 2 points at; it is in the
-tree (`couch/agent/motor.py`, `play.drive`, `review.Pointer`, `scripts/drive.py`) and telemetry-free. Run it with
-`~/venvs/gpu/bin/python scripts/drive.py --run runs/<name> --envs 6 --minutes 15 --hz 10 --point 1 --learn 1`.
-Three jobs were started at 12:40 (see Sessions and leases); otherwise do the open problems below in order; each has a gate.
+The model-free one-network learner (`policy.py`, `learn.py`, `novelty.py`, `play.fly`, `scripts/play.py`) is the legacy
+baseline: in 8-33 h runs its per-tick credit carried 0-5% action information and it never took a star. The new
+controller learns what the pad does from minutes of deliberate experiments and plans with that model toward targets
+System 2 points at. It is in the tree: `couch/agent/motor.py`, `play.drive`, `review.Pointer`, `scripts/drive.py`
+(SM64 only for now). Run: `~/venvs/gpu/bin/python scripts/drive.py --run runs/<new name> --envs 6 --minutes 15 --hz 10
+--point 1 --learn 0` (lock-step fleet paced at 10 Hz; not the real-time fleet). Always use a new run name and seed.
+Then work the open problems below in order; each has a gate.
 
 ## Sessions and leases (the contract between sessions; address sessions by local_ id)
-- Parent ("General game-playing agent for SM64", local_d04277c9-f92d-449d-bf45-fa1a7c91ff95), from 12:40 2026-10-16
-  for about 3 h: 4090 #0 swimming (agent, `runs/motor/swim/REPORT.md`), 4090 #1 System 2 pointing distilled into a
-  head (agent, `runs/motor/propose/REPORT.md`), PRO 5000 the ledge replicate (`runs/motor/l2`, partial results in
-  `attempts_partial.json`). If this session is gone, read those files; the GPUs are free once their processes exit.
+- Parent ("General game-playing agent for SM64", local_d04277c9-f92d-449d-bf45-fa1a7c91ff95), 12:23-15:30 CDT
+  2026-10-16: PRO 5000 runs `runs/motor/l2` (ledge rerun, PID in `l2.pid`, `timeout 5400`, ends by about 13:55) and
+  `runs/motor/dv3` (frozen route test with the fixed drive, PID in `dv3.pid`, ends by about 13:30); 4090 #0 the swimming
+  agent (from 12:27, step scripts and `runs/motor/swim/REPORT.md`); 4090 #1 the System 2 distillation agent (from
+  12:26, `runs/motor/propose/REPORT.md`). Liveness: `ps -p $(cat <pidfile>)`, `nvidia-smi`; the agents' step PIDs are
+  short-lived, so read their REPORT.md. After 15:30 the GPUs are free.
 - Compliance session (local_db3e5f59-34e4-4568-ac36-512e8094584c): `runs/n6`, `n6a`, `n6b`, `n6e`, `n7`, `tc` and
   worktrees `agent-pair`, `agent-n4`, `agent-n7` are its own; nothing here depends on them.
-- The 10 GbE controller crashed twice on 2026-10-16 (07:37 firmware reset; around 11:20 a hang that needed a power
-  cycle); `sudo modprobe -r bnxt_en && sudo modprobe bnxt_en` restores the link if the box still responds. Long runs
-  must save partial results as they go (one finished run was lost to an end-of-run crash and one to the outage).
+- The 10 GbE controller crashed twice on 2026-10-16 (07:37 firmware reset; about 11:20 a hang that needed a power
+  cycle); `sudo modprobe -r bnxt_en && sudo modprobe bnxt_en` restores the link if the box responds. `/tmp` is wiped at
+  boot: keep everything that matters under `runs/`. Long runs must save partial results as they go.
 
 ## Distance to the bar
-Stars by the general architecture: 0. What the new controller can do, frozen, from power-on, telemetry-free, with System
-2 pointing in real time: enter the castle in 4 of 6 envs and Bob-omb Battlefield in 1 of 6 within 15 min (twice, in
-separate runs), jumping into the painting. What stops it: the moat (no swimming control; a third of System 2's answers
-say "in the moat"), System 2's wrong castle layout (it sent Mario up the stairs), and nothing yet for precise relations
-(land on the post, pound it). Learning from practice is suggestive, not shown. Everything was measured on SM64; a
-second game (ViZDoom deathmatch) is wired up but the controller has not run there.
+Stars by the general architecture: 0. Route tests from power-on with System 2 pointing (6 envs, 15 min, lock-step
+paced at 10 Hz, telemetry only scoring): in-tree `drive` with online learning on (not frozen) reached the castle
+interior in 4/6 envs in both `dv1` and `dv2` and Bob-omb Battlefield in 0/6 and 1/6 (dv2 env 0 jumped into the
+painting at 14.8 min); entries were not held: 7 of the 8 env-runs that entered walked back out, most within seconds,
+and all of dv1 and 5/6 of dv2 ended outside. The earlier lab script `rt3` (3 planner + 3 servo envs) reached the
+castle and the course in 1 of 3 planner envs. System 2 placed Mario in the moat in 30% (rt3), 51% (dv1) and 64% (dv2)
+of its answers; only 9-13% of its on-screen targets were reached in dv1/dv2, and 42-56% of its answers were off-screen
+edges. Those drive runs had bugs found afterwards (pad timing one tick off from training, System 2's pixels applied to
+a frame 6-8 s newer than the one it saw, the press field overwriting the stick); all are fixed (commit 22f12b6) and
+`dv3` re-measures frozen. What stops a star: swimming, the castle layout, holding the target, and nothing yet for
+precise relations (land on the post, pound it). Learning from practice is not shown. Everything was measured on
+SM64; ViZDoom is wired up but the controller has not run there.
 
 ## The architecture in the tree
 - Experiments (`motor.Chunks`): coherent random pad chunks (a stick cell held 2-25 ticks, log-uniform; buttons off /
-  held / tapped), also the planner's candidate distribution.
-- Perception heads on the DINOv3 PCA-64 tokens of the last 3 frames, trained only from pretrained teachers and System 2
-  on own frames, never telemetry: `motor.Foot` (the controlled character's foot point / point below it, from 1,320
-  System 2 labels), `motor.Flow` (where each cell's content moves next tick, from CoTracker3 tracks), `motor.Dyn`
-  (where the foot point will be in the current frame's pixels after each of the next 20 pads; labels = the surface
-  point under the future foot tracked back into frame t).
-- Planner (`motor.Planner`): 256 chunk sequences, rolled through `Dyn`, cost min over k of |pred_k - goal| + 3 px * k,
-  warm start, replan every tick; one pad per tick at 10 Hz.
-- Targets (`review.Pointer`): System 2 (gpt-6.1-sol) gets 4 frames over 15 s, the brief and the objective, its own
-  earlier answers this session, and returns one pixel (or an off-screen edge), reach, and an optional button to press
-  there; asked every 12 s or when the controller judges arrival (foot within 12 px for 3 ticks). The goal pixel is
-  carried by `Flow` between answers.
-- Online learning (`motor.Labels`, `motor.Learner`): hindsight labels from flow-carried grids, trained continually.
-- Adapters: SM64 (`couch/adapter/fleet.py`, real-time `sm64_rt.py`) and ViZDoom (`couch/adapter/doom.py`, `cig.wad`
-  map02 vs 15 bots, frags; same pad layout; `couch/adapter.make(game, ...)`); briefs in `couch/configs/`.
-- Heads are loaded from `runs/motor/labels/{foot,flow,dyn2}` (gitignored), the token PCA from `runs/n5/start.pt`.
+  held / tapped), also the planner's candidate distribution. While an env holds no target `drive` plays these chunks
+  (the first ~15 s, System 2's 6-8 s latency, after arrivals, timeouts and deaths); in dv1/dv2 the planner set 54-56% of
+  env-ticks, edge turns at most 6-8%, chunks at least 37-38%.
+- Heads on the DINOv3 PCA-64 tokens of the last 3 frames, trained from pretrained teachers and System 2 on own frames,
+  never telemetry: `motor.Foot` (foot point or the point below it; coarse token stage + a fine crop stage on the frame,
+  which `drive` uses since 22f12b6; the lab harnesses used the coarse stage only), `motor.Flow` (each cell's motion to
+  the next frame, from CoTracker3 tracks), `motor.Dyn` (the foot point in the current frame's pixels after each of the
+  next 20 pads; label = the surface point under the future foot tracked back into frame t).
+- Planner (`motor.Planner`): 256 chunk sequences rolled through `Dyn`, cost min over k of |pred_k - goal| + 3 px * k
+  (hand-set), warm start, replanned every tick; one pad per tick.
+- Targets (`review.Pointer`): System 2 (gpt-6.1-sol) gets 4 frames over 15 s, the brief, the objective and its own
+  earlier answers this session; returns one pixel (or an off-screen edge), reach, and optionally one button. `drive`
+  carries the answer from the frame System 2 saw to now with `Flow` (`motor.Asks`) and drops it if that area left the
+  view; asks again every 12 s or on the agent's own arrival judgement (foot within 12 px on ground for 3 ticks). The
+  button press (`motor.Press`: held 3 ticks within 40 px) is a provisional hand-set trigger, not a skill: it cannot
+  express a ground pound (A, then Z in the air) and has not run in closed loop.
+- Online learning (`motor.Labels`, `motor.Learner`): hindsight labels from flow-carried grids, masked across episode
+  resets and lost visibility; the learned `Dyn` is saved to `<run>/dyn.pt` each minute and resumed (`--resume`).
+- Adapters: SM64 (`couch/adapter/fleet.py`; real-time `sm64_rt.py` unchecked with `drive`) and ViZDoom
+  (`couch/adapter/doom.py`, cig.wad map02 vs 15 bots, frags; same pad layout; `couch/adapter.make(game, ...)`).
+- `drive` and every lab harness still depend on legacy modules (`replay.Tokens` holds the token PCA inside a Policy
+  checkpoint, `play.py` imports `policy.start_pad`, `novelty.jpeg`, `replay.store`; the harnesses run inside `play.fly`
+  with a replaced `act`). Move those first before deleting the legacy learner.
 
-## Measured 2026-10-16 (telemetry for scoring only; lab scripts in `runs/motor`)
-- Controls from experiments (`b1`: 24 envs x 18,000 ticks from power-on, 6.5 wall-min; 53% underwater, 31% ground):
-  with telemetry displacement as a perfect teacher (`f1.py`), at stick changes on ground at 1 s the error is 58% below
-  the action-blind and pad-shuffled twins (direction 92% vs 70%); on dithered own-policy data pads lower it only 4%.
-  Underwater nothing predicts 1 s displacement (R2 0.07 even from true state).
-- Learning speed: from tokens the controls need about an env-hour of experiments; from a compact perceived state
-  (flow head's camera and local motion + foot point and velocity, `perc.py`) direction is 74% vs 60% blind after 2
-  env-minutes; Mario's true state gives 82% vs 65% at 2 env-minutes. Human speed needs the compact self-state.
-- Telemetry-free stack: foot head median 3.3 px ground / 2.1 px air (1 ms for 24 envs); flow head 1.06 px per tick,
-  carried pixel drift 3.4 / 5.5 / 9.8 px at 0.5 / 1 / 2 s; pixel dynamics at 1 s on ground 34-41% below both twins
-  (88% of the telemetry-trained model). Closed-loop reach, frozen, new seeds, 30 envs (`reach4.py`): 300-1,500 units
-  in 15 s planner 76%, pixel servo 88%, action-blind 19%, shuffled target 23%, oracle geometry 100%; 800-3,000 units
-  in 30 s planner 77%, servo 65%, blind 8%, shuffled 13%, oracle 94%.
-- Routes with System 2 pointing (real time, 6 envs, 15 min, from power-on): telemetry-free planner `rt3` 1/6 reached
-  Bob-omb Battlefield; in-tree `dv1` 4/6 castle, 0/6 course; `dv2` (Pointer remembers its answers) 4/6 castle, 1/6
-  course (jumped into the painting at the last minute). Films: `runs/motor/{rt3,dv1,dv2}/episodes`.
-- Practice: ledge targets (raised ground Mario stood on, 20 s; `ledge.py`, telemetry-free, online labels): learning
-  online 54.1% vs frozen 45.5% vs servo 24% (`l1`; by quarter 57/53/56/50 vs 58/44/43/36; over envs +8.1 points,
-  95% CI [-0.7, +17.3]); the replicate `l2` was cut by the outage after 28% of the session: 59% vs 56%. Not shown.
-  Moat escape: the planner with the telemetry-trained model escapes in 12.6 s median (random chunks 75 s, a servo
-  never); a hand-set stall rule hurt.
+## Measured 2026-10-16 (lab scripts in `runs/motor`; telemetry scores every result and, in `reach4.py`, `ledge.py`
+## and `water/escape.py`, also chooses the targets and gives their first pixel by projection)
+- Controls from experiments (`b1`: 24 envs x 18,000 ticks from power-on, 6.5 wall-min; 53% underwater, 31% ground),
+  telemetry displacement as a perfect teacher (`f1.py`), stick changes on ground at 1 s, held-out envs: direction
+  within 90 degrees 92% vs 70% for the blind twin (within 45 degrees 79% vs 43%), error 58% below both twins; on
+  dithered own-policy data the pads lower the error only 4%. Underwater the pads add almost nothing at 1 s.
+- Learning speed (not directly comparable rows): tokens as input need about an env-hour of experiments (2 env-min:
+  nothing); a compact perceived state (`perc.py`: flow's camera and local motion + the foot point and its velocity,
+  scored against tracker labels, 539 test rows) reaches direction 74% vs 60% blind (within 90 degrees; within 45:
+  51% vs 39%) after 2 env-minutes; Mario's true state (telemetry-scored) 82% vs 65% at 2 env-min.
+- Heads: foot head median 3.3 px ground / 2.1 px air with the fine stage, 3.7 / 3.7 px tokens only, about 23 px
+  underwater; flow head 1.06 px per tick; offline carried-pixel drift on static points 3.4 / 5.4 / 9.8 px at 0.5 / 1 /
+  2 s, but in closed loop the carried goal was 20 px (15 s attempts) to 38 px (30 s) median from the true projection,
+  p90 130-158 px. Pixel dynamics at 1 s on ground, scored against telemetry: 29% below both twins on all ground rows
+  (34-41% against its own tracker labels); a telemetry-labelled model gets 44%. Underwater it is worse than its blind
+  twin (61 vs 38 px) and worse than predicting no motion (16 px); it had ~600 underwater training rows.
+- Closed-loop reach (`reach4.py`, frozen, new seeds, 30 envs, castle grounds; targets = places Mario stood, picked and
+  projected by telemetry, then carried by Flow): 300-1,500 units in 15 s planner 76%, pixel servo 88%, action-blind 19%,
+  shuffled target 23%, oracle geometry 100%; 800-3,000 units in 30 s planner 77%, servo 65%, blind 8%, shuffled 13%,
+  oracle 94%.
+- Practice (`ledge.py`; targets = raised ground Mario stood on, 150-1,000 units away, over 100 units up, picked and
+  scored by telemetry; arms assigned by env index): `l1` online learning 54.1% vs frozen 45.5% vs servo 24%; raw
+  per-env difference +8.1 points [-0.7, +17.3]; difficulty-adjusted (height x distance cells) +8.0 [+2.1, +13.9]; online
+  stays flat (57/52/56/50% by quarter) while frozen falls (adjusted 0/-6/-6/-10), which fits adapting to new places
+  or a place confound (arms are fixed per env). The first replicate was cut by the outage at 28% (pooled online 59% vs
+  frozen 56%, per-env 53.7% vs 56.0%) and its files were overwritten by the rerun now in `runs/motor/l2`.
+- Moat escape (`water/p1`, `water/escape.py`, 30 envs, seed 9201, frozen, 60 s): oracle-geometry planner (true goal
+  offset from telemetry every tick, telemetry-trained model) 75% (33/44, only 5 envs); telemetry-free planner with
+  water labels 55%, its shuffled-target twin 56%, blind twin 50%, old pixel planner 48%, random chunks 48%. An earlier
+  run (pr1, deleted) gave a 12.6 s median under different conditions; not comparable.
 - System 2 pointing (`runs/motor/point`): one pixel per frame correct 61%, plausible 15%, wrong 24%; with 15 s of
-  history most failures are fixed; layout errors remain; p50 latency 6-8 s.
-- Failed today (details in FAILED.md): SLAM / EmbeddingGemma 2 / live tracking as perception; per-event contingency
-  for "me"; recurrent target estimator; pixel-only carry re-estimated each tick; the stall rule; the learned
-  time-to-arrival cost (82-85% vs 89-93% for distance); water dynamics from transported labels (55% vs blind 50%).
+  history most failures fixed; layout errors remain; p50 latency 6-8 s. Self labels on 320 frames: 3 px median.
+- Failed today (FAILED.md): SLAM / EmbeddingGemma 2 / live tracking as perception; per-event contingency for "me";
+  recurrent target estimator; pixel-only carry re-estimated each tick; the stall rule; the learned time-to-arrival
+  cost; water dynamics from transported labels.
 
 ## Open problems, in order (each with its gate)
-1. Swimming. "Me" underwater works (`runs/motor/water/me_head.pt`, body centre, 2 px); the dynamics there does not.
-   Try labels from bank/wall tracks only (never water texture) or a latent dynamics; gate: telemetry-free moat escape
-   within 60 s at least 75% (the telemetry-labelled planner's rate) vs blind twin and random chunks.
-2. Hazard-aware value. A time-to-arrival cost on pixel pairs learned nothing beyond distance. Next: a value on the
-   dynamics model's latent, trained by goal-conditioned TD on the planner's attempts (data: `runs/motor/value/c2`,
-   4,237 attempts), with hazard-rich attempts (routes along the moat); gate: fewer moat entries on the route and at
-   least the distance cost's reach rate.
-3. Practice. Rerun the ledge replicate to the end with partial saves; gate: online beats frozen with an env-level CI
-   above 0 in two runs. Then the post (land on it, pound it: `Pointer`'s press field) as the practised skill.
-4. System 2's layout errors. Its memory of its own answers is in; next, distil its pointing into a head trained on
-   the answers (`runs/motor/{dv1,dv2,rt3}` hold ~1,600 answers with films) so the thinker-off agent navigates, and a
-   place memory of traversals. Gate: thinker-off route progress above random targets.
-5. Second game. Run the same controller on ViZDoom (`runs/motor/d1`: 24 envs x 18,000 ticks of experiments, own PCA in
-   `d1/start.pt`); what breaks is listed below. Gate: controls learned in first person from the same code (the twins
-   test), then aiming at System 2's targets.
-6. Search distilled into an actor (proposals for long precise sequences, reflexes); relations beyond "foot on pixel".
-7. Delete the legacy learner once `drive` beats it frozen on the route (n1's network, frozen from power-on, spent
-   17.6% of its moving time in the course: that is the bar to beat).
+1. Swimming. Steps: wire the underwater "me" head (`runs/motor/water/me_head.pt`, `water/me.py`: body centre when
+   swimming, 2 px) into `motor.Foot`/`drive` and count arrival when swimming too; water dynamics labels from static
+   bank/wall anchors only (selector without telemetry, e.g. epipolar consistency + forward-backward error; the swimming
+   agent's `runs/motor/swim/` has this in progress) or goal-relative labels; then the gate, through `drive` itself, not
+   only the lab harness: moat escape within 60 s at least 75% and above the shuffled-target twin, the blind twin and
+   random chunks with an env-level bootstrap CI above 0, at least 10 envs and 50 entries per arm, new seed.
+2. Hazard-aware value. A time-to-arrival cost on pixel pairs learned nothing beyond distance (FAILED). Next: a value on
+   `Dyn`'s latent, trained by goal-conditioned TD on the planner's attempts (`runs/motor/value/c2`, 4,237 attempts) with
+   hazard-rich attempts (routes along the moat); gate: fewer moat entries on the route at no loss of reach.
+3. Practice. Fix the design first: draw the arm per attempt within each env (not per env), log the scene, train on all
+   envs' labels, score with the difficulty-adjusted per-env bootstrap. Gate: online beats frozen with the CI above 0 in
+   two new runs with new seeds and new run names. Then precise relations (land on, pound): buttons chosen by the planner
+   against a learned outcome head, not the press trigger.
+4. System 2's layout errors and thinker-off navigation: distil its pointing into a head trained on its answers
+   (`runs/motor/{dv1,dv2,rt3}`, about 1,600 answers with films; agent in `runs/motor/propose/`), plus a place memory of
+   traversals. Gate: thinker-off route progress above random targets.
+5. Second game. `scripts/drive.py` is SM64-only (fleet, brief, buttons, tokens, heads, objective and the Route scorer
+   are hard-coded): add `--game`, per-game tokens/heads (`runs/motor/d1/start.pt` is Doom's PCA) and a Doom scorer.
+   First person breaks: a visible foot point (me = camera; mask weapon sprite and status bar), a following camera,
+   "foot on pixel" arrival (aiming needs "target in the centre column"), 15 s of history for pointing (targets leave a
+   90-degree view in ~4 ticks of turning), coin/star counters and the SM64 HUD reader, chunk mix (Z switches weapons,
+   C_UP/C_DOWN random-walk the pitch). Gate: controls learned in first person by the twins test, then aiming.
+6. Search distilled into an actor (proposals for long precise sequences, reflexes).
+7. Delete the legacy learner once `drive` beats it frozen on the route (n1's network frozen from power-on spent 17.6%
+   of its moving time in the course) and once the legacy imports above are moved.
 
-What the SM64-shaped code assumes that first person breaks (ViZDoom adapter's audit): a visible foot point (in first
-person "me" is the camera; the weapon sprite and status bar need masking), a following camera (all background motion
-is one's own; a full turn moves the view ~87 px per tick), arrival as "foot on pixel" (aiming needs "target in the
-centre column"), 15 s of history for pointing (targets leave a 90-degree view in ~4 ticks of turning), counters and
-reward keyed to coins/stars, the SM64 HUD reader, chunk mix (Z switches weapons, C_UP/C_DOWN random-walk the pitch).
-
-## Data and heads (runs/ is gitignored)
-- `runs/motor/b1`, `b2` (SM64 experiments, 24 x 18,000 ticks each; b1 has teacher labels), `d1` (Doom experiments).
-- `runs/motor/labels/`: `track/` (CoTracker3 labels of b1, 15,712 clips), `me/` (System 2 self labels), `foot/`,
-  `flow/`, `dyn2/` (heads and their training scripts), `perc.npy` (compact state features).
-- `runs/motor/value/c2` (4,237 planner attempts with tokens, pads, foot, goals), `water/` (underwater "me" head and
-  System 2 water labels), `point/` (pointing test), `curve/` (learning-speed sweeps), route and reach runs.
-- Lab scripts (not in the tree): `babble.py` (experiment collection), `f1.py`, `o0.py`, `reach.py`, `reach4.py`,
-  `ledge.py`, `perc.py`, `dbabble.py` (Doom collection).
-- `runs/k1/hud` (SM64 HUD reader), `runs/n5/start.pt` (SM64 token PCA), `runs/m1`, `m2`, `n1`-`n4`: final policies,
-  System 2 archives and logs of the legacy learner.
+## Data, heads and scripts (runs/ is gitignored)
+- `runs/motor/b1`, `b2` (SM64 experiments, 24 x 18,000 ticks; b1 has tracker labels), `d1` (Doom experiments + PCA).
+- `runs/motor/labels/`: `track/` (CoTracker3 labels of b1, 15,712 clips, `manifest.json`), `me/` (System 2 self
+  labels), `foot/`, `flow/`, `dyn2/` (heads + training scripts `train.py`, `flow_train.py`, `f2.py`), `perc.npy`.
+- `runs/motor/water/`: `me_head.pt`, `me.py`, `me.npy` (b1 outputs), `mew.jsonl`, `calls.jsonl` (System 2 water
+  labels), `escape.py` (moat-escape harness; arms r2plan, f2plan, babble, f1plan, r2blind, r2shuf), `entries.json`,
+  `p1/` (the baseline above). `runs/motor/value/c2` (planner attempts), `point/`, `curve/`, `check/timing.py` (pad
+  timing check), route runs `rt3`, `dv1`, `dv2`, `dv3` (films in `episodes/`, answers, route.json).
+- Lab scripts: `babble.py`, `dbabble.py` (collection), `common.py`, `frames.py`, `f1.py`, `o0.py`, `reach.py`,
+  `reach4.py`, `ledge.py`, `perc.py`; they import the lab copies `labels/{flow,dyn2,foot}/*.py`, not `motor.py`.
+- CoTracker3's code lived in the wiped `/tmp`: to make new tracks, clone facebookresearch/co-tracker under `runs/` or
+  `extern/`, install it into `~/venvs/gpu`, record the commit and the checkpoint used.
+- `runs/k1/hud` (SM64 HUD reader), `runs/n5/start.pt` (SM64 token PCA), `runs/m1`, `m2`, `n1`-`n4` (legacy final
+  policies, System 2 archives, logs).
 
 ## Kept facts
 - `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` breaks cuDNN on this box; do not set it.
-- A pad first affects the frame two ticks later (pipelined fleet): pad[t] moves frame t+2.
+- A pad first moves the frame two ticks later in both `fly` and `drive` (checked live: `runs/motor/check/timing.py`).
 - Background learner threads must start after the encoder's CUDA graph is captured (about tick 50).
 - Never `pgrep -f` in a waiter whose own command line contains the pattern; wait on PIDs or files.
 - `test_close_sends_quit_and_releases` (SM64 adapter) is flaky, about 1 run in 6.

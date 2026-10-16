@@ -52,7 +52,7 @@ estimates from commit and note dates. Telemetry was used only to score unless an
 - **DINOv3 token matching to carry a goal pixel** (09-27) — 20/42/57 px at 0.5 s / mid / arrival, no better than not
   tracking (DIS flow 3.6/10/19 px). **Pixel-only carry by token matching + offset re-estimated every tick** (10-16): reach
   300-1,500 units in 15 s planner 48%, servo 67%, oracle geometry 99.8%, shuffled 19%, random 20%; planner 18% at
-  1,000-1,500. Perceiving and carrying the target is the bottleneck. Revisit: fused odometry + re-acquisition (running).
+  1,000-1,500. Perceiving and carrying the target is the bottleneck. Fused odometry + re-acquisition was started but never reported; the flow-head carry superseded it (STATE: planner 76%, servo 88% at 300-1,500 units; carry drift is the remaining loss).
 - **Recurrent target estimator trained end to end** (10-16, hours) — 8,000 steps, 137 units error at the first step.
   Failed; the per-tick heads (pixel-to-offset R2 0.94, odometry) carry the signal, the recurrence did not learn.
 - **EmbeddingGemma 2 image side, as perception** (10-15..16, half a day) — place retrieval, fall/crossing probes and
@@ -281,22 +281,26 @@ estimates from commit and note dates. Telemetry was used only to score unless an
   10% in 3 s -> 3 s of random chunks" fired about 4 times per moat escape and broke good plans: median escape 18.0 s vs
   12.6 s for the same planner without it (random chunks alone 75 s; a servo never escaped). A hand-set heuristic; do not
   revisit as a rule. Online fine-tuning of the controls model on the attempts showed no gain in 30 min (17.4 s), and the
-  frozen planner's own speed-up over the session (17.7 -> 10.5 s) came from where attempts started, not from learning.
+  frozen planner's own speed-up over the session (17.7 -> 10.5 s) came from where attempts started, not from learning. (pr1's data and `practice.py` were deleted; its medians are not
+  reproducible and not on the `water/p1` metric; "a servo never escaped" is from pr1 only.)
 - **First System 2-driven route from power-on** (10-16, 6 envs real time) — Mario falls into the moat on the way to the
-  door; the planner has no notion of hazards. Open: terminal value with time cost (Next 3 in STATE).
+  door; the planner has no notion of hazards. Open: a hazard-aware value (open problem 2 in STATE); the time-to-arrival cost was tried and failed (entry below).
 
-- **Learned time-to-arrival value as the planner's cost** (10-16, one agent about 2 h, 4 closed-loop runs) — T(frame,
+- **Learned time-to-arrival value as the planner's cost** (10-16, one agent about 2 h, 3 closed-loop runs with results; a fourth stalled, the online variant left no summary) — T(frame,
   from-pixel, to-pixel) as censored quantiles, trained on 4,237 of the planner's own attempts (agent-judged arrival)
   plus hindsight pairs: closed loop 82-85% of targets vs 89-93% for the hand-set 3 px/tick distance cost, more moat
   entries (0.06-0.09 vs 0.01-0.06 per attempt); shuffled-goal T 59%, oracle 99%. T ranked water start points as
-  slower within a frame 74% of the time, distance alone 76%: it learned nothing beyond distance. Why (likely): the
+  slower within a frame 65-71% of the time, distance alone 76-80%, and a shuffled-goal T 73%: it learned nothing
+  beyond distance. Why (likely): the
   attempts rarely met real hazards, and censored time from a noisy arrival judge (precision 0.4-0.6 at 150 units)
   is a weak target. Revisit with hazard-rich attempt data and a value on the dynamics latent, not on pixel pairs.
   Data kept: `runs/motor/value/c2` (the attempts).
 - **Water dynamics from transported labels** (10-16, one agent about 1.5 h) — the "me" point works underwater (System 2
   body boxes, head median 2 px vs 40 px for the foot head), but transporting it with flow or tracks over moving water
-  gives labels worse than no motion (12 px vs 2.6 px at 2 ticks); moat escape within 60 s: new planner 55%, its
-  action-blind twin 50%, old planner 48%, random chunks 48%, telemetry-labelled planner 75%. Revisit with labels from
+  gives labels worse than no motion (12 px vs 2.6 px at 2 ticks); moat escape within 60 s (one seed, 44-53
+  entries per arm, s.e. about 7 points): new planner 55%, its shuffled-target twin 56%, its action-blind twin 50%, old
+  planner 48%, random chunks 48%: the model adds nothing; the oracle-geometry planner (true goal offset from telemetry
+  every tick) 75%. Revisit with labels from
   bank/wall tracks only or a latent dynamics model; the head is kept in `runs/motor/water/me_head.pt`.
 
 ## Infrastructure (each cost hours)
