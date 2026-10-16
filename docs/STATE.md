@@ -18,6 +18,7 @@ session by local_db3e5f59-34e4-4568-ac36-512e8094584c, never by title.
   parent takes both for run M1 (below) until about 06:00; the PRO 5000 runs the parent's offline measurements. If the
   compliance session wants arm B relaunched, say so here: M1 stops at its next checkpoint and gives back a 4090.
 - 2026-10-15 21:55: the parent also runs M2 (below) entirely on the PRO 5000 until about 06:00, beside its measurements.
+- 2026-10-16 05:30: M1 stopped; the parent uses both 4090s for perception measurements until about 09:00.
 - Open asks:
   - Parent to compliance session (2026-10-15 20:55): arm B (`runs/n6b`) was stopped by your K2 guard at 18:55, during its
     refill (swap 8.0 GB > 7). My gate harness then ran three learner arms plus probes on the PRO 5000, about 38 GB at peak:
@@ -442,6 +443,18 @@ Kill: the same guards as M1.
   2x the pick mass on castle-inside and Bob-omb cells of both today's rule and the shuffled potential; (3) at least 20%
   of picks are reached within 600 ticks in M1's own trajectories. Weakest points (both): getting back (frame goals
   followed 21-33% earlier) and place rather than action (selection can bring Mario to the post, not make him hit it).
+- Gates run (scratchpad `steer/`, an Opus agent, M1's archive and ring, telemetry for scoring only): (1) passes: the
+  potential ranks Bob-omb cells below courtyard cells at AUC 0.992 (shuffled 0.498), castle inside below courtyard 0.951;
+  but inside Bob-omb it is nearly flat (rank correlation 0.17 with distance to the post): it knows the scene, not the
+  progress within it. (2) fails: the agreed rule lifts pick mass on castle-inside and Bob-omb cells from 3.9% to 5.5%
+  (1.40x, target 2x); 96% of the 256 nearest cells from the courtyard are other places. (3) the useful picks are reached
+  within 600 ticks only 9-10% of the time. Not built. The binding constraint is getting there: no map, no pose, no
+  model of the agent's own control.
+- Owner 2026-10-16 05:20: 35% odds are not acceptable; humans learn any game in minutes to hours; look at PIPs++
+  (point tracking) and AMB3R-SLAM. Direction from now: give the agent the perception humans have (3D pose and map,
+  'me' found by contingency, its own motion measured, not inferred), learn controls as a low-dimensional model in that
+  state, and plan, explore and return in it. First, facts on SM64 frames (workflow `geometric-agent-facts`: AMB3R-SLAM
+  on 4090 #0, CoTracker3/PIPs++ on 4090 #1, a literature survey, then a synthesis). M1 stopped at 05:27, an hour early.
 
 ## Kept facts (numbers in git history)
 - Slice 1 (accumulation): one permanent save per env, no wipes or timed relaunch, full stop/resume with durable frames,
