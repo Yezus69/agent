@@ -5,8 +5,9 @@ Goal and rules: AGENTS.md. History by tag: `pre-replay-2026-10-03`, `pre-one-202
 (runs n1-n8, M1, M2, the pair n6a/n6b, the credit defect, the gates and panels) is in git history at 6aec23b.
 
 ## Sessions and leases (the contract between sessions; messages only point here; address sessions by local_ id)
-- Parent ("General game-playing agent for SM64", local_d04277c9-f92d-449d-bf45-fa1a7c91ff95): holds all three GPUs for
-  the new controller until about 13:00 2026-10-16. Ask here for one.
+- Parent ("General game-playing agent for SM64", local_d04277c9-f92d-449d-bf45-fa1a7c91ff95): holds all three GPUs until
+  about 15:00 2026-10-16 (4090 #0 time-to-arrival value, 4090 #1 swimming + route tests, PRO 5000 ledge replicate,
+  System 2 distillation, ViZDoom experiments). Its worktree `/home/yezus/agent-doom` (branch `doom`). Ask here.
 - Compliance session (local_db3e5f59-34e4-4568-ac36-512e8094584c): its runs `runs/n6`, `n6a`, `n6b`, `n6e`, `n7`, `tc`
   and worktrees `agent-pair`, `agent-n4`, `agent-n7` are its own; nothing of the parent's depends on them.
 - 2026-10-16 07:37-07:51 the 10 GbE controller crashed (firmware reset); `sudo modprobe -r bnxt_en && sudo modprobe
