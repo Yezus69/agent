@@ -285,6 +285,20 @@ estimates from commit and note dates. Telemetry was used only to score unless an
 - **First System 2-driven route from power-on** (10-16, 6 envs real time) — Mario falls into the moat on the way to the
   door; the planner has no notion of hazards. Open: terminal value with time cost (Next 3 in STATE).
 
+- **Learned time-to-arrival value as the planner's cost** (10-16, one agent about 2 h, 4 closed-loop runs) — T(frame,
+  from-pixel, to-pixel) as censored quantiles, trained on 4,237 of the planner's own attempts (agent-judged arrival)
+  plus hindsight pairs: closed loop 82-85% of targets vs 89-93% for the hand-set 3 px/tick distance cost, more moat
+  entries (0.06-0.09 vs 0.01-0.06 per attempt); shuffled-goal T 59%, oracle 99%. T ranked water start points as
+  slower within a frame 74% of the time, distance alone 76%: it learned nothing beyond distance. Why (likely): the
+  attempts rarely met real hazards, and censored time from a noisy arrival judge (precision 0.4-0.6 at 150 units)
+  is a weak target. Revisit with hazard-rich attempt data and a value on the dynamics latent, not on pixel pairs.
+  Data kept: `runs/motor/value/c2` (the attempts).
+- **Water dynamics from transported labels** (10-16, one agent about 1.5 h) — the "me" point works underwater (System 2
+  body boxes, head median 2 px vs 40 px for the foot head), but transporting it with flow or tracks over moving water
+  gives labels worse than no motion (12 px vs 2.6 px at 2 ticks); moat escape within 60 s: new planner 55%, its
+  action-blind twin 50%, old planner 48%, random chunks 48%, telemetry-labelled planner 75%. Revisit with labels from
+  bank/wall tracks only or a latent dynamics model; the head is kept in `runs/motor/water/me_head.pt`.
+
 ## Infrastructure (each cost hours)
 - Fleets returned one shared frame buffer: `s.motion` was 0 in every run before 09-21. `fleet.py` reassigned the shard's
   `wipe` (saves deleted or kept unasked, 10-04). The save was deleted at every reset until 09-28 and again 10-03..04.
