@@ -29,8 +29,13 @@ Then work the open problems below in order; each has a gate.
   boot: keep everything that matters under `runs/`. Long runs must save partial results as they go.
 
 ## Distance to the bar
-Stars by the general architecture: 0. Best route so far: `dv4` below (frozen: 2/6 envs into Bob-omb Battlefield, one
-to Chain Chomp's post in 15 min). Earlier route tests from power-on with System 2 pointing (6 envs, 15 min, lock-step
+Stars by the general architecture: 0. Death-free scoring (added after `dv4`) shows that every route run gets past the
+castle door only after drowning in the moat respawns Mario there: in `dv5` (System 2 pointing, frozen, seed 11) 5/6
+envs progressed (1 into Bob-omb Battlefield, 3 to the Bob-omb door area, 1 castle) and 0/6 before a death; in `dv6`
+(thinker off: the distilled head points, frozen) 1 course, 1 Bob-omb room, 2 castle, and 0/6 past the grounds before
+a death (all 6 died). So the door -> lobby -> painting -> course leg works (with System 2 or thinker off); the spawn ->
+castle door leg (along and across the moat) does not. `dv4`'s 2/6 course entries predate death scoring and are probably
+the same. Earlier route tests from power-on with System 2 pointing (6 envs, 15 min, lock-step
 paced at 10 Hz, telemetry only scoring): in-tree `drive` with online learning on (not frozen) reached the castle
 interior in 4/6 envs in both `dv1` and `dv2` and Bob-omb Battlefield in 0/6 and 1/6 (dv2 env 0 jumped into the
 painting at 14.8 min); entries were not held: 7 of the 8 env-runs that entered walked back out, most within seconds,
@@ -130,9 +135,12 @@ SM64; ViZDoom is wired up but the controller has not run there.
    envs' labels, score with the difficulty-adjusted per-env bootstrap. Gate: online beats frozen with the CI above 0 in
    two new runs with new seeds and new run names. Then precise relations (land on, pound): buttons chosen by the planner
    against a learned outcome head, not the press trigger.
-4. System 2's layout errors and thinker-off navigation: distil its pointing into a head trained on its answers
-   (`runs/motor/{dv1,dv2,rt3}`, about 1,600 answers with films; agent in `runs/motor/propose/`), plus a place memory of
-   traversals. Gate: thinker-off route progress above random targets.
+4. Thinker-off navigation: done for this route. `motor.Head` (`runs/motor/propose/head_final.pt`, trained on 1,674 System
+   2 answers; agreement with System 2 0.51, System 2 with itself 0.90) points with no latency; thinker off, frozen, 30
+   envs in 4 runs: castle 29/30 vs random targets 11/30, Bob-omb 15/30 vs 0/30, before any death 7/30 vs 0/30
+   (`runs/motor/propose/REPORT.md`). With System 2's latency the same head falls to 2/6: speed, not better judgement. It
+   copies System 2's layout errors (the basement key door, a courtyard trap) and has no memory; next: a place memory of
+   traversals and training the head on its own outcomes.
 5. Second game. `scripts/drive.py` is SM64-only (fleet, brief, buttons, tokens, heads, objective and the Route scorer
    are hard-coded): add `--game`, per-game tokens/heads (`runs/motor/d1/start.pt` is Doom's PCA) and a Doom scorer.
    First person breaks: a visible foot point (me = camera; mask weapon sprite and status bar), a following camera,
