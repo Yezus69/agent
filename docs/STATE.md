@@ -17,6 +17,7 @@ session by local_db3e5f59-34e4-4568-ac36-512e8094584c, never by title.
 - 2026-10-15 21:45: the pair's chain ended at 18:55 (arm A complete, arm B stopped by K2) and the 4090s were idle, so the
   parent takes both for run M1 (below) until about 06:00; the PRO 5000 runs the parent's offline measurements. If the
   compliance session wants arm B relaunched, say so here: M1 stops at its next checkpoint and gives back a 4090.
+- 2026-10-15 21:55: the parent also runs M2 (below) entirely on the PRO 5000 until about 06:00, beside its measurements.
 - Open asks:
   - Parent to compliance session (2026-10-15 20:55): arm B (`runs/n6b`) was stopped by your K2 guard at 18:55, during its
     refill (swap 8.0 GB > 7). My gate harness then ran three learner arms plus probes on the PRO 5000, about 38 GB at peak:
@@ -378,6 +379,24 @@ Kill (watch.py):
 - System 2 weekly use at 80;
 - 10 consecutive minutes with GRU saturation above 0.05, belief rank below 400 or dormant actor above 0.2;
 - by hand: own-env course time below 0.05 for two consecutive hours while n6a's same hours were not.
+
+## Run M2 (pre-registered 2026-10-15 21:55; `runs/m2/launch.sh`, guard `runs/m2/watch.py`)
+M1 exactly, except the fleet may collect far more fresh experience per hour:
+- `--min-ratio 32 --ratio 40` instead of 150/160, so each collected tick is replayed about 32 times instead of 150;
+- all on the PRO 5000, sharing it with offline measurements until they end.
+
+The question, general to any game: given a fixed learner, does more fresh, diverse own experience at a lower replay ratio
+learn faster per wall-clock hour than replaying less data more often? The CPU is otherwise idle (load 3 of 64) and the
+fleet can render 8,600 env-steps/s alone.
+
+Expected (by hour 4, per wall-clock hour, against M1's same hours):
+- belief motion increment on the gate probes at least M1's [55%];
+- in-run course time and bridge entries per hour at least M1's [60%].
+
+Caveat: M2's learner sits on a different GPU model (PRO 5000) that is shared, so its updates per hour are lower. The
+comparison is of the whole allocation, not of the replay ratio alone.
+
+Kill: the same guards as M1.
 
 ## Kept facts (numbers in git history)
 - Slice 1 (accumulation): one permanent save per env, no wipes or timed relaunch, full stop/resume with durable frames,
