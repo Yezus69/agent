@@ -403,6 +403,24 @@ comparison is of the whole allocation, not of the replay ratio alone.
 
 Kill: the same guards as M1.
 
+## Overnight 2026-10-15/16
+- Perception (scratchpad `inpath/`, measure-audit-fix workflow, CNN probes on 3 frames, held-out envs): horizontal
+  speed over 2 ticks R2 0.306 from the fixed tokens, 0.309 from DINOv3's full 768-d patches, 0.203 from raw pixels on
+  n4's ring (0.522 / 0.537 / 0.428 on the intervention set); vertical velocity 0.65 from the tokens. The input carries
+  the motion; the belief extracts about 0.1 of it. No trainable input path is needed now: the gap is in what trains the
+  belief.
+- M1 (8 h): moat share fell from about 20% (every earlier run) to 3%; by hour 3 it spends 45% of its time in the castle
+  courtyard (level 26), 23% inside the castle and 2-9% in Bob-omb Battlefield; no star. It learned to leave the moat and
+  navigate the castle, and novelty took it to a new dead end: nothing steers exploration toward the objective.
+- M2 is compromised: the perception workflow held 51 GB of the PRO 5000 from about 23:15 to 05:00, so M2 learned at
+  about 1 update/s for most of the night. Its comparison with M1 is not valid for those hours.
+- System 2's seconds-to-go labels (534,838 in M1's checkpoint, 179,161 under the current objective) were unused since
+  2026-10-05. An MLP on the frame's CLS alone predicts togo on later, held-out reviews with R2 0.70 (Spearman 0.71;
+  within single review windows median Spearman 0.45; scratchpad `phi/fit.py`). Today's prog reward (per-window credit)
+  has R2 about 0 from the belief and 0.000 validated action share. Next build (spec scratchpad `fp/phi_spec.md`, Sol
+  building on branch `phi`, Astra attacking): a learned potential on System 2's labels paid as gamma*P(next) - P(now) on
+  every tick, the potential-based form Astra and Sol asked for on 2026-10-04.
+
 ## Kept facts (numbers in git history)
 - Slice 1 (accumulation): one permanent save per env, no wipes or timed relaunch, full stop/resume with durable frames,
   star-only signed ledger with teacher-confirmed claims; verified live.
