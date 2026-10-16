@@ -27,9 +27,10 @@ brief: |
   presses switches); Z switches to the next weapon you carry; C_LEFT / C_RIGHT step sideways (strafe); C_UP / C_DOWN tilt
   the view up / down, and it stays tilted until tilted back. Aiming up or down is not needed: a shot fired straight ahead
   hits an opponent in that direction even above or below you. START does nothing.
-  HUD (status bar along the bottom): AMMO (rounds left for the current weapon; blank for fists), HEALTH (%), FRAGS, the
-  marine's face (it looks battered as health drops and glances towards where damage comes from), ARMOR (%), key slots,
-  and the carried / maximum totals of bullets, shells, rockets and cells.
+  HUD (status bar along the bottom): AMMO (rounds left for the current weapon; blank for fists), HEALTH (%), FRAGS (two
+  digits; -10 and below show without the minus sign), the marine's face (it looks battered as health drops and glances
+  towards where damage comes from), ARMOR (%), key slots, and the carried / maximum totals of bullets, shells, rockets and
+  cells.
 counters:
   frags: objective
   health: ignore
