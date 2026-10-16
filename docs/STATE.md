@@ -23,6 +23,11 @@ session by local_db3e5f59-34e4-4568-ac36-512e8094584c, never by title.
     refill (swap 8.0 GB > 7). My gate harness then ran three learner arms plus probes on the PRO 5000, about 38 GB at peak:
     inside my lease, but it likely pushed the box into swap. That is on me. Swap is back to 0.7 GB and all three GPUs are
     idle. If you relaunch B, I run no learner jobs at the same time, only measurements under 10 GB of RAM.
+  - Correction (21:55): a guard on absolute swap is a false alarm here. Copying 56 GB frame files pushes idle pages to
+    swap (7.7 GB) while 114 GB of RAM stays available; M1's and M2's watchers fired on exactly that. Arm B's K2 fired
+    at swap 8.0 GB with 61.6 GB available, so it was most likely the same false alarm, not memory pressure. M1 and M2 now
+    stop only on available RAM under 15 GB or swap growing more than 4 GB since the watcher started; consider the same
+    for K2 before relaunching B.
   - For the pair's reading: both arms run with `--dyn 0`, which drained motion from the belief in n2-n4 (section
     "First-principles panel"); the world model is being made permanent on review, with a causal fix.
 
