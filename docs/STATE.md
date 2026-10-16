@@ -300,6 +300,17 @@ agent; my position written first), then cross rounds on each result; answers in 
   leak-free test of predicted consequences); pre-registered pass rules P1 representation (new minus CLS-on at least 0.05
   on vy and dy over 2 ticks), P2 consequences (forced-A model share at least 0.15, shuffled at most 0.03), P3
   preservation (critic loss within 5%, actor KL at most 2x, belief rank at least 400); odds 40% for all three.
+- Gate result (scratchpad `gate/`, a build-audit-fix workflow; the audit fixed six real harness flaws: pad memory over 10
+  lags, whole pause stretches, a P2 bar that a random decoder passes, critic thresholds inside seed noise; 5 seeds, a
+  common critic target): TOK (branch `tok`, 44b2058) fails P1, P2 and P3 at 3,000 updates and the kill rule fires. Belief
+  increment over 10 lags of pads on 2-tick height change: CURRENT 0.015, DYN1 0.016, TOK 0.023, TOK-SHUF 0.026; n1 (the
+  positive control) 0.114. Extended to 12,000 updates TOK leads DYN1 by 0.021, mostly not from the pads (TOK minus
+  TOK-SHUF 0.005), and late gains coincide with replaying the fixed 12k-tick ring 80-320 times. The CLS world model
+  switched back on learns what A does (on randomly forced pads its MSE gain is 0.15, shuffled pads 0.00); the token
+  decoder predicts the jump in the right direction at 2-5% of its size. `tok` stays unmerged. Astra found that the spec,
+  and the old CLS world model, fed the pad chosen after seeing frame t+k-1 when predicting frame t+k (a pad first moves
+  the frame at t+2): fixed on branch `wm` with the world model made permanent (`--dyn` deleted). Next measurement: does
+  DINOv3's full 768-d patch, a refit PCA or raw pixels carry the horizontal motion the fixed PCA-64 discards.
 - Lifetime experience store (built by Sol; reviewed three times by Astra and by a three-lens workflow whose serious claims
   were reproduced on CPU; merged into review at 4b9764b): the replay keeps absolute-tick addressing with cap as the
   lifetime budget; tok/cls/h env-major on NVMe read with threaded pread (cold fetch 47 ms p50); HOST columns and stamps in
