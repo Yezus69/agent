@@ -178,7 +178,7 @@ if __name__ == "__main__":
                 if replay.load(run / "replay.pt", vocab=len(words.texts) if words is not None else 0):
                     print(json.dumps({"refill_ticks_per_s": round(replay.refill(Eyes("cuda", env.frame_hw, batch_size=n), net), 1), "head": replay.head}), flush=True)
                     replay.save(run / "replay.pt")
-                learner.trained = learner.trained if resume else int(args.min_ratio * replay.added())
+                learner.trained = min(learner.trained, int(args.min_ratio * replay.added())) if resume else int(args.min_ratio * replay.added())
         relabel = None
         if args.s2:
             from couch.agent.hud import Relabel
