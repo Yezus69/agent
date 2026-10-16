@@ -1,7 +1,7 @@
 # State (2026-10-16 08:40 CDT)
 
 Goal and rules: AGENTS.md. History by tag: `pre-replay-2026-10-03`, `pre-one-2026-10-03`, `pre-coins-2026-09-29`,
-`pre-trim-2026-09-28`, `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`. Everything before this rewrite
+`pre-trim-2026-09-28`, `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`. `docs/FAILED.md` lists every idea that failed (numbers, cost, why). Everything before this rewrite
 (runs n1-n8, M1, M2, the pair n6a/n6b, the credit defect, the gates and panels) is in git history at 6aec23b.
 
 ## Sessions and leases (the contract between sessions; messages only point here; address sessions by local_ id)

@@ -1,0 +1,351 @@
+# Failed ideas (2026-07 to 2026-10-16)
+
+Every idea this project tried that did not work: what was tried, the measured result, the time it cost, why it failed,
+and what would have to change to revisit it. Read before proposing an idea; add an entry when a verdict lands; keep each
+entry to 2-4 lines. Numbers come from memory notes, git history (tags `pre-*`, `couch-final`, commit 6aec23b) and
+docs/STATE.md; they hold for the setup named. BIASED = later found biased by a harness bug: re-measure before building on
+it. "Rejected by rule" = not disproven, only against an owner rule in AGENTS.md (the rule is named). Times are wall-clock
+estimates from commit and note dates. Telemetry was used only to score unless an entry says otherwise.
+
+## Whole architectures (retired)
+- **RSSM "mind"** (July-Aug, weeks) — RSSM world model, imagination actor-critic, replay, self-imitation, place memory,
+  novelty, savestate curricula. 5.23M decisions, 211k learner steps, 55k archive nodes: 0 stars, best sealed student 1/16
+  second-scene entries (later 0/16). Why: credit across minute-long chains; novelty easier than progress (door
+  oscillation, moat, water); the intelligence lived in the human debugging loop. Do not revisit.
+- **AUTODIDACT v3** (Aug, about 3 weeks) — an autonomous research loop with ledgers, crypto reward capabilities, audits;
+  694 tests. One 5 h run: 684k observations at 38/s, 93 gradient updates, random entropy; 9 soaks died on ledger/lock
+  bugs; 350 ms p99. Why: 32k lines of orchestration + 37k of tests around 10k of learning. Do not revisit.
+- **v4 coach + PPO bodies on savestate ladders** (09-01..05, 4 days) — Gemma coach defines skills (telemetry goal cell,
+  telemetry reward, reverse-curriculum savestates, one PPO body per skill): castle 12/16 after 65 min, King grabbed in
+  babble, 0 stars. Rejected by rule: telemetry and savestates are not on a TV + controller (design constraints).
+- **v5 atlas: view graph, hindsight legs, route memory, dead reckoning** (09-05..06, 2 days) — legs arrived 2.4-11.5%,
+  63-89% of time in the moat (babble 57%), reversed hops inverted steering, heading head learned momentum; deleted in
+  76f34b9. Why: navigation before control; views alias places. Revisit only after control and representation work.
+- **v6/v7 Gemma teacher + fast body** (09-06..08, 3 days) — re-measured 09-18/19: castle 0/5 in 12,952 decisions, 62-82%
+  motionless, 3/5 runs end in the moat ("castle in 30-60 s" did not reproduce); painting room: teacher boxed the painting
+  17 times, walk trigger never fired. Why: a 2 s VLM cannot do motor control. Do not revisit.
+- **COUCH** (frozen Gemma teacher + RSSM student, 32k lines; 09-12..19, about 7 days, 38 live runs) — 0 course entries,
+  no gain attributable to weights. 7 paid completions (1 real); VERIFY reward stamped on injected-neutral waits (rho
+  0.0005-0.006); motor BC on all 14 factors drove P(A) to 0.0067; IDM held-out 8.7% vs 96.8% train; 59% neutral ticks.
+  Why: every progress signal came from one frozen VLM with systematic errors (HUD camera icon boxed as enemy 11-13/17-19).
+- **Fusion S1/S2 skill loop** (Qwen 27B writes targets, skills, programs; Motor + critic; 09-20..22, 3 days) — frozen
+  pilots: learned 0/8 castle vs initial 3/8 (thinker off); objective repair 1/8, 0/8, 0/8 shuffled. S2-written utilities
+  held full forward 93-100%; critic Q/0.02 turned noise into 5-logit biases (A suppressed, moat heading). Why: no outcome
+  signal reached pad choice without S2 (17 reviewed attempts in 65k rows). Do not revisit.
+- **Condition-chain loop** (S2 writes per-star visible-condition chains, Judge heads, staged audited reward, PPO + SIL;
+  09-29..10-01, about 26 h of runs E1-E37 + 10 h P2/P3) — Mario at the post nearly every life, on top in half; real
+  pounds ON the post ~1 per 50-90 course episodes, 12 releases, 0 stars; most time went to closing leaks PPO farmed within
+  ~30 min. Why: precise interaction needs many attempts with accurate feedback; slow noisy verification + on-policy PPO
+  cannot supply them. Also rejected by rule (10-03): per-star text read at run time is a route in another form.
+- **One-network model-free learner on `review`** (belief GRU over DINOv3 tokens, TD critics, hindsight actor, S2
+  reviews; 10-03..10-16, runs x1-x3, n1-n8, M1, M2, about 75 h of runs) — learned to leave the moat and wander; 0 stars;
+  per-tick credit carried 0-5% action information; the belief explained 2-5% of Mario's own motion. Replaced 10-16 by
+  controls learned from experiments + planning. Details in the entries below.
+
+## Perception
+- **Avatar ("me") from motion statistics** (pre-09) — refuted: HUD icons and near ground also follow the stick.
+  **Per-event contingency** (10-16): the most pad-explained CoTracker3 track is Mario 18% of events vs 18% with shuffled
+  pads (Lakitu follows Mario; the pad shows as camera motion); pooled over ~400 blocks it finds him. Use System 2 boxes
+  (foot point median 3 px) instead. Revisit only pooled and offline.
+- **Screen-space speed as a water sensor; homography-carried goals across camera cuts** (pre-09) — corr 0.37 with true
+  speed; goals lost at cuts. Refuted.
+- **DINOv3 token matching to carry a goal pixel** (09-27) — 20/42/57 px at 0.5 s / mid / arrival, no better than not
+  tracking (DIS flow 3.6/10/19 px). **Pixel-only carry by token matching + offset re-estimated every tick** (10-16): reach
+  300-1,500 units in 15 s planner 48%, servo 67%, oracle geometry 99.8%, shuffled 19%, random 20%; planner 18% at
+  1,000-1,500. Perceiving and carrying the target is the bottleneck. Revisit: fused odometry + re-acquisition (running).
+- **Recurrent target estimator trained end to end** (10-16, hours) — 8,000 steps, 137 units error at the first step.
+  Failed; the per-tick heads (pixel-to-offset R2 0.94, odometry) carry the signal, the recurrence did not learn.
+- **EmbeddingGemma 2 image side, as perception** (10-15..16, half a day) — place retrieval, fall/crossing probes and
+  few-shot judges no better than DINOv3 CLS, 4x slower (115 ms / 24 frames); text alignment only at scene scale; zero-shot
+  success vs failure at chance; horizontal speed R2 -0.015/-0.025 (tokens 0.31), 7x slower. Kept only as text encoder.
+- **AMB3R-SLAM at run time or as teacher** (10-16, about 2 h on a 4090) — camera ATE on 60 s windows 29-870 units (~200
+  typical; shift control 500-2,600), 2,890 drift over 300 s, 5-8 frames/s, fails underwater (56-62% of early play), scale
+  varies 7x across levels. Rejected; revisit only for a game without water and with a fixed scale.
+- **CoTracker3 / PIPs++ live** (10-16) — 530-680 ms per tick for 24 envs at 10 Hz. Kept only as an offline motion teacher
+  (3-frame tracks: horizontal speed R2 0.50, camera yaw change 0.70).
+- **World-model targets that do not resolve Mario** (CLS / phi embeddings; 10-15, gate about 6 h) — the jump clearly
+  controls height (0.25 of dy beyond the belief) but the global CLS and phi embeddings register none of it; real future
+  frames separate falls at 0.99, CLS predictions at 0.81-0.84. Token-grid decoder TOK (branch `tok`) failed P1-P3:
+  increment 0.023 vs pad-shuffled 0.026 (n1 0.114). Revisit: targets on Mario's motion and foot point (current design).
+- **Blaming the fixed PCA-64 tokens for motion blindness** (10-15/16 night) — refuted: 2-tick horizontal speed R2 0.306
+  from tokens, 0.309 from full 768-d patches, 0.203 from raw pixels; vertical 0.65. The input carries motion; the gap was
+  what trained the belief. No trainable input path needed yet.
+- **Hand-located HUD reader (boxes, thresholds, glyph tables)** (09-27) — rejected by rule (owner: the VLM reads whole
+  frames; a hand box is per-game code). Distilled readers: DINO-token head memorised scene (99.6% train / 86.5% held);
+  the star reader read 0 on every count above 0; calibrated (reader_v8) it invented stars and cannot read 100+ (10-04).
+- **Controls model underwater** (10-16) — 1 s displacement unpredictable underwater (R2 0.07 even from true state), while
+  ground error is 58% below both twins. Open: the moat holds 53% of experiment ticks; needs a longer horizon or state.
+
+## Exploration and reward
+- **Appearance novelty: RND, DINO view clusters, frame CLS cells, patch SimHash** (Aug mind; 09-19 R2; 09-22; 10-03) —
+  RND on SM64: camera sink (C_UP held 54%), castle 0/1,776; without camera buttons 0/1,008, local acrobatics; view
+  clusters paid turning (climb exposure 6.5 -> 0.96 s/course-min); CLS cells passed offline, farmed live in 11 min (C_UP
+  99%, 2,700 cells/min); SimHash: the grounds fill the code space. Why: the agent moves the camera; views are not places.
+- **Temporal-distance novelty as the drive** (10-03 e1, 3 h x 4 arms; M1 10-15/16, 8 h) — unfarmable, 1.8x coverage, but
+  e1 swam the moat 60-67%, castle REAL 1 vs SHUF 2 in hour 3, course 0; M1 left the moat (3%) and novelty parked it in the
+  courtyard (45% of time). Why: myopic; nothing points it at the objective. Revisit only under goal-directed travel.
+- **Local frontier (novelty or Luna picking nearby cells), frontier v0/v2** (09-29, hours) — v0 explored no more than
+  habits; local frontier kept Mario at spawn; v2 2.3x new places on one seed, none on the other, far arrivals 4-7%, never
+  above y 2,140. Goal-directed errands explored 2.5x more than any frontier rule.
+- **Failure and death penalties** (09-21, 09-27, 09-29) — -0.5 for the moat: loitering valued above the bridge,
+  reach_castle 16.5% -> 2%; -20 per death with nothing positive near the Chomp: PPO learned to avoid the Chomp; death 10
+  (S2's weight): stood in a corner 45 min, 0 coins in 224k ticks. Rule: failure pays 0 like a timeout; death ends credit.
+- **Rewards that pay the death warp** (critic v2 09-22, 10-03) — drowning respawns Mario at the castle door: critic v2's
+  scene-progress reward drowned on purpose in 11/64 frozen episodes; Director/Clerk event credit (x1, x2) paid drowning
+  (every door approach followed a death; S2 arm 1.39 vs 0.83 deaths per episode). Death must forfeit in every head.
+- **One-time and saturating approach bonuses** (09-21, 09-26, 09-30) — "target came into view" bonus taught camera
+  spinning (C 1% -> 8-13%); Chomp potential saturated at lunge range (0 pounds by the post); a saturating telescoping
+  approach potential made Mario stand idle beside the post; a first-approach ratchet left ~10 ticks near it per life.
+- **Rewards from a learned reader or verifier without guards** (09-27, 09-29, 09-30) — PPO farmed reader flicker (197
+  coin increments in a visit that never passed 6); star flicker paid +50 repeatedly; Luna confirmed "post sinks" on the
+  pit elevator pole and PPO learned ~35 pit pounds per life. Rule: monotone, bounded per visit, two independent evidences.
+- **Per-life pay-back shaping; discounted gamma*Phi'-Phi with per-episode banks** (10-01, 25 min each) — per-life: 5-8x
+  less time near the post (death aversion); the discounted bank drains (gamma-1)*Phi per tick unseen by the value: KL
+  0.35-0.55 in 25 min.
+- **Global exploration floor on every button; button entropy bonus** (09-21, 09-29, 10-01) — floor 0.02 (a random press
+  about every second): plateau 0-2/16, 2-5x less near-post time (0.002 is harmless; a floor gated near the objective
+  worked); an entropy bonus on button factors raises press rates by itself. Stick only.
+- **Plain progress difference on a long discount** (10-04 bench h2, 50 min) — telescopes to "where I end minus where I
+  am": task Q drifted to -0.10, plateau at Phi 0.62. Climb dense progress on a short discount (0.99) or by search.
+- **Plain-difference reward from System 2's progress score** (10-04 x3 v2, 110 min + 97 min control) — worked for the
+  door: castle before any death 263/1,401 episodes vs 5/1,164 shuffled; but the reviewer's score was 99% of all reward
+  and not objective-preserving (Astra and Sol objected, overridden for a faster gain): judged a ceiling (owner 10-04,
+  Bitter Lesson). The owner ruled S2's reward back in that night; n1's Phi then hit the scene-scale limit (below).
+- **Potential shaping to steer exploration** (10-16, analysis + code check) — with the potential alone in a stream
+  Q = V = -P for every policy, so the advantage is zero (checked with the production credit()); it only speeds learning
+  through critic error. Branch `phi` not merged; its potential network kept. Do not revisit as a steering signal.
+- **Potential-ranked frame goals** (10-16 05:15-05:28, offline gates) — gate 1 passed (Bob-omb vs courtyard AUC 0.992,
+  but rank corr 0.17 within Bob-omb: scene, not progress); gate 2 failed (pick mass 3.9% -> 5.5%, 1.40x vs 2x; 96% of the
+  256 nearest cells are other places); gate 3 failed (useful picks reached within 600 ticks 9-10%). Not built. Why:
+  getting there was the constraint (no map, pose or control model). Revisit after controls and place memory exist.
+- **Coins first (HUD counters as reward, S2 sets the weights)** (09-27 eve, 09-29 eve; about 6 h of runs) — REAL2 0.5-1.0
+  pickups per course-minute, max 6, stands at the pit with coins in view; REAL5 0.24/min; the flicker farm and corner
+  hiding above. Why: PPO on sparse counters has no success generator; coins are in view in ~3% of frames.
+- **Telemetry diagnostic reward to a sphere on the ramp** (09-25, about 1 h) — PPO learned exactly the checker: 41/43
+  hits at one spot, the sphere's nearest reachable point on a wall, Chomp field never reached; castle forgotten (course
+  56 -> 42). Lesson: RL learns the checker literally. Telemetry rewards are not allowed in results anyway.
+- **Own-senses height reward on a self-built map** (09-25/26, 2 x 60 min + overnight rounds) — height read on 43% of
+  course frames, Spearman 0.26 with truth; no climb gain (median visit peak about +100). Map too small and noisy.
+
+## Credit and learners
+- **PPO on the one network** (09-25..10-03: copied from 870k recorded frames, course 57/64) — PPO climbs exactly what is
+  paid and nothing more: telemetry ramp 0/55 -> 41/43 at one wall spot; VLM-probe Quest rounds 1-4 plateau 7/69 -> 46/54
+  but 0 pounds by the post; coins 0.24/course-min; e1 swam the moat. It forgot the castle chain under every new reward
+  (course 56 -> 42) and used each tick once. Replaced by the replay learner (10-03).
+- **Per-tick Q ranking of single pads at 10 Hz** (10-03 bench h1, 96 min) — actor target Spearman 0.02-0.04 with realised
+  progress; candidate Q spread 0.0004 vs 30-tick progress spread 0.028; plateau far from the door. Fix that worked:
+  held-pad critics + pick 16 held 8 ticks (h5, learned in 10-20 min). One tick of one pad moves the return too little.
+- **The credit defect** (6e84bfb, 10-03 -> 25ddd06, 10-15; every run x3-n7, about 55 h) — `credit()` returned
+  `torch.stack(A[:0:-1])[1:tr + 1]`: the pad logged at t got the advantage from t+1, whose belief already holds that pad,
+  so with an exact critic the advantage was 0 for every pad (toy +0.000 vs +/-0.495 aligned); `obey()` too. Fixed to
+  `[:tr]` with a regression test. Its power-on gate failed (old / fixed / shuffled reached the course 5 / 1 / 5 of 48).
+- **Even aligned, per-tick credit on dithered play** (10-15, offline) — std of gamma*V over 16 alternative pads / RMS
+  advantage 1.5 / 3.8 / 2.5 / 0.2% per stream; validated action share 0.000-0.046 per pad or 10-pad block, all gates
+  failed (synthetic 0.20 effect recovered at 0.227). The logged pad carried almost no information about any return.
+- **Dithering exploration noise (per-tick samples at temperature 1)** (10-04..10-15) — n1's stick changed every tick
+  (median run 1, top cell 8%); n4 frozen at T 1.0 / 0.5 / 0.25: course 7.8 / 33 / 37%, Bob-omb 6 / 11 / 12 of 12; AWR
+  imitated its own noise (entropy 1.44 -> 1.90, bridge entries per hour 96 -> 2). Temperature ladders (n7, 32 min) are a
+  knob: the network copied the actors' temperature (entropy 1.0 in 12 min). Replaced by coherent random chunks (10-16).
+- **Advantage-weighted regression and its fixes on own pads** (10-04..06, n1 33.5 h + offline bench) — exp(A) cloned
+  pads that fell as fast as pads that crossed; joint unlikelihood inert; per-factor unlikelihood and signed policy
+  gradient collapsed (half of ticks negative, 120x replay); candidate softmax uniform. Push-down on judged losses passed
+  the bench, halved falls per review in 4 h, but no crossing-rate rise, no climb, no pound.
+- **Clipped PPO (branch `ppo`, run n5)** (10-15, hours) — offline bench on n4's last 12k ticks: AWR moved fall pads
+  -3.52 -> -3.94 and gain pads -2.88 -> -1.11; the clipped update barely moved them, with imitation it raised fall pads.
+- **Acting by critic picks, greedy argmax or advice argmax** (10-15, 30 min x 6 envs each) — never left the castle
+  grounds (0% course) while the actor's own samples reached 35%; argmax heads never press A (probabilities < 0.5).
+- **Advice loss into the belief** (10-05, 8 min) — GRU 0 -> 14% saturated units, actor 6 -> 46% dormant. Keep detached.
+- **`--dyn 0` (world model off)** (10-15 n2-n4, about 7.5 h) — TD alone drained the motion n1's world model had put into
+  the belief (2-tick dy 0.17 -> 0.035; GRU weights at cosine 0.38 to n1's). Rule: never switch off a prediction loss on
+  the belief; `--dyn` deleted (cc52455). M1 (8 h) did not win it back: increment +0.01 vs pre-registered +0.05.
+- **Non-selective actor targets** (unweighted self-imitation under phrases and frame goals, advice mimicry, push-away;
+  10-15 panel) — fixed point is the current behaviour; n8 (1,500 updates each) current / AWR only / AWR with shuffled
+  advantages: course 5.1 / 2.8 / 2.7%, gate missed. Power-on gates at temperature 1 measure castle escape and have
+  little power.
+- **Shared-trunk head spread as uncertainty** (09-28) — spread median 0.0004 (0.0002 on mashed pads), corr with the mean
+  0.7-0.9, pairwise logit corr 0.985: not epistemic. Any exploration signal must pass an OOD spread test first.
+- **Backprop through a learned consequence model** (09-28) — an exploit within 300 steps (stick back + A, B mashed, Z
+  ramping, never steering, scored p 0.5). Search over real own chunks is safe by construction.
+- **Imagination to create the first rare event; Dreamer-first** (09-28, 10-03) — a model fit on 98.5% flat landings
+  imagines raised goals at p 0.005 (real 2.5%); Dreamer dropped from the 10-03 design (its proponents < 50%, 0.3-1
+  updates/s here). Only real attempts create a first success. Revisit when the model passes a leak-free causal gate.
+- **Success-gated planning; removing the veto alone** (09-28 E2, about 2 h) — 0 raised-top landings in 185 System 2
+  goals; the no-veto path (~230 acts per round) also 0. Funnel ~0.035 attempts per env-minute: approach is the wall.
+  BIASED: the act gate on predicted success closed E2 by construction (M predicts ~0 for unseen events).
+- **More rounds of own flat practice** (09-28/29, 4 rounds) — reach-skill curve flat (10.7/16.3/11.3/12.6/11.1%), a4 vs
+  s0 CI [-0.07, +0.02]; 11x data did not lower held cost (37.0 vs 32.6 px); flat practice eroded the raised rank 0.79 ->
+  0.756. Practice that adds no new contexts adds nothing.
+- **Goal-conditioned PPO on self-set drills** (09-27/28 D1/D1b/D1c, R1; hours) — goal input ignored (stick toward goal
+  ~25%, chance); the first success rule paid jumps in place; R1 1 hit in ~1,580 goals (shaping cancelled the time cost).
+- **Hindsight goal imitation (GCSL) from undirected play** (09-05 v5, 09-24, 09-27 H1, 09-29 Guide) — H1 on 383k
+  landings: goal worth 0.064 nats, stick toward goal 44.4% vs 43.6% decoy ("repeat the previous action"); GCSL round 1
+  on own play 58.9% vs 59.4%; AWR guide ignores the goal. Imitation inherits the data's habits (momentum, wall pushing).
+  Revisit only on directed or experiment data.
+- **Goals as a separate mode; hindsight-only goal critic** (10-15 n2 1.5 h, n3 1 h, n4 9 h) — goal mode replaced n1's
+  navigation (course 37% -> 26%, lower on 9/12 seeds); n3 looped in the moat (6% course); n4's critic ended ~1 command in
+  20, own commands accomplished 21% vs rotated 27%, post targeting lost, bridge entries 107/34/15/3 per hour. Partial
+  win: the castle-door phrase steered (14.2% vs 8.9% castle time, p 0.015).
+- **Distillation anchored only inside goal windows** (09-28 D2/D3) — D2 forgot the castle (course 1/24), D3 13/24 vs
+  23/24; anchoring the parent everywhere (D4) kept 23/24. **Imitating every positive advantage** (09-21): 73-95% of ticks
+  carried positive weight = rectified noise.
+- **Slice-1 learner under pure arms; slice-2 latent planner** (10-04) — held-pad pick + AWR + sigma collapsed to one pad
+  per env within minutes; slice 2's model failed its pre-registered G-MODEL gate, never merged.
+
+## System 2 and VLMs
+- **Progress from stills or short clips** (09-19 R3a/b, 09-22, 09-28, 10-03) — 27B route stage Spearman -0.54, pairwise
+  -0.35 (order consistency 0.61); clip "higher or lower" balanced accuracy 0.45; per-frame name-then-rank 0.55; Luna
+  height pairwise 64%; Luna single frame -0.11. Whole episodes in time order work (Sol 0.67, AUC 0.84; shuffled order
+  -0.01). Never build progress on stills (and see the thin-probe trap).
+- **S2 as a dense judge of clip pairs** (10-03, 260 pairs) — Luna coarse 48%, 68% false preferences on no-difference
+  pairs, order consistency 54%; Sol right 35/36 when it commits but abstains on 38-81%. It recognises clear outcomes only.
+- **S2 as navigator or global direction** (09-23, 09-24, 09-27, 10-16) — 27B: a screen-centre pointer beats it (100% vs
+  85%); Luna 39% within 45 deg vs straight-ahead 46%, shuffled 32% (memory strip 42.5%); 10-16 pointing 61% correct, 24%
+  wrong, layout errors (which door leads where) remain with history. Routes and layout must live in own place memory.
+- **S2 as game-knowledge source at small size** (09-25, 10-03) — Gemma 4 26B invented Bob-omb stars ("Snowman's Land");
+  Luna's ladder had factual errors (Astra's did not); Luna called real castle arrival "basement" 41% and 8-15% of
+  grounds frames "in the course".
+- **S2 pointing at small targets, unverified** (09-27/28 E4) — Luna named the pit elevator pole as the Chomp post; correct
+  near-post points arrived 12 s late and were dropped; 15.7% true over 7,654 asks. A second whole-frame look raised
+  precision 0.39 -> 0.92. "Landed on top" from before/after pairs: precision 0.86, recall 0.20. BIASED: synchronous
+  client/flow carry dropped System 2 goals in these runs.
+- **Director/Clerk event harness with promise labels (`coach.py`)** (10-03, x1 55 min + x2 120 min) — no course entry;
+  castle episodes 10/48 vs 6/57 (n.s.); paid drowning (above); Director rewording loop; promise never reached new cells.
+  Rejected by rule (owner 10-03): knowledge in trained weights, nothing S2 wrote read at run time. Deleted 10-04.
+- **Timed S2 revisions of chains or objective** (09-30, 10-01, 10-05) — every 45-min chain revision added a new failure
+  (gate false positive, grassy-patch object, coin-counter step) and pounds fell; the coach's note switched Chomp -> summit
+  -> Chomp -> summit in 7 h (2 h cannot judge a switch). Keep revisions off unless measured.
+- **A weaker S2 editing a working mind, unguarded** (09-21, 6 h) — the 27B quarantined reach_castle after 35 min,
+  rewrote the program 40 times, 364 point calls: 21 entries, then 0 in ~1,300 episodes. Always a guard and rollback.
+- **Local VLMs as System 2 reviewers** (09-22 Gemma 4 31B + Qwen 27B; 10-15 Qwen3.6-35B-A3B FP8, Gemma 4 26B-A4B) —
+  09-22: both failed fixed cases (visible entry called failure, submerged swimming called dry land); 10-15: togo rho 0.01
+  without thinking, stick exact 17% vs 11% shuffled, loss frames wrong sign 72%; thinking rho 0.42 at 197 s/review.
+  Revisit: distil a local thinker from the review archive (`run/archive`).
+- **Phi on S2's time-to-go as the dense reward (n1)** (10-04..05, about 22 h) — carried scene-scale progress only (the one
+  post hit = 1 label of 214k; flat 92-99 on the lawn); differences-only left scene levels free (course above the painting
+  room). **Direct per-tick S2 credit** (10-05/06, 5 h): credits clean (falls -12.9 s 97% negative, crossings +4.4 s 98%
+  positive) yet ~300 falls/h flat for 4.5 h. The learner, not S2, failed (credit defect above).
+- **Told judgments + compliance reward** (10-15) — told matched telemetry on 61/61 bridge ranges, but held-out goal AUC
+  0.64 vs 0.45 shuffled is 1.7 s.e.; compliance advantage -0.44 sigma (most commands fail) and was nearly inert under the
+  credit defect; pair n6a/n6b inconclusive (arm B stopped by a swap guard that most likely fired falsely).
+- **JEV / Clef decision models as S1 or verifier; ARC-AGI-3 harnesses** (10-01, 16-agent assessment) — JEV decides over
+  RAM state with harness options; a 27B decision ~0.2-0.35 s on a 4090 vs 240 decisions/s needed; no learning from own
+  play; adds nothing as verifier. Harness gains need turn-based games that wait. Do not re-propose.
+- **NitroGen prior** (09-19, about 1 day) — zero-shot castle 0/25; same displacement when fed a frozen spawn frame
+  (run-forward bias, not steering); as exploration prefix castle entries 0.38%, flat; prior-free rollouts do not travel.
+- **Language-to-control from 27B frames (R5) and noun pursuit (R6/R7)** (09-19..20) — bearing "ahead" on 92% of frames,
+  MI 0.027 bits; sighted student memorised (held NLL 4.08 -> 13.6); R6 practice round 0/64 entries. R6/R7 (55% castle,
+  23-29/96 Bob-omb) dropped for 1 Hz and stage latches; rebuilding it rejected by rule (owner 10-03: no old mechanisms).
+- **VLM direct motor control** (v3-v7 menu pilots, seed players) — wrong timescale (2-5 s). Do not revisit.
+
+## Memory, maps and return
+- **Return by replaying own route actions; teach-and-repeat** (09-05, 09-23, 09-24, about 2 days) — tracks 10-30 s then
+  lost, reach 12-25% vs base ~10%; teach-and-repeat 33% vs 30% control, servo 27% vs 22% n.s., spawn routes 21% vs 27%.
+  Why: localization ~750 units at best (Mario ~450 from the nearest keyframe). Also rejected by rule (09-18: no action
+  tapes; online games have none). Any return idea must first beat 750-unit localization offline.
+- **Graphs of views; learned reachability graphs** (09-05, 09-22, 09-24) — reachability aliases places (51% of top
+  shortcut pairs > 1,000 units apart); graph shortest paths unwalkable. Revisit only with traversal-measured edges.
+- **Monocular VO, MASt3R relocalization, maps from pixels** (09-24/25, about 1.5 days) — VO translation dead on grass;
+  MASt3R distance useless for keys (930 vs 755); sparse GA 390 / 536 units; incremental SfM 105 cross-episode (5.6%
+  confidently wrong on brown walls); mapper out of sample 155 median, 36% > 300. Even with ORACLE poses the explorer never
+  approached the summit (returns above y 2,000: 1/19): motor skill was the limit. Owner: SLAM is not the core.
+- **kNN episodic control / GRU depth critic** (09-23, 2.5 h loop) — one-shot gain (0.30 vs 0.12) but GRU real = shuffled
+  (0.29 vs 0.26); loop learned the castle (course 48 -> 63/64) but the course frontier stayed flat. Rejected offline:
+  trajectory context in the key, longer horizons, Go-Explore without S2's noun prior (+672 King distance), S2 choosing
+  branches, per-scene temperature.
+- **Learned quasimetric return (QRL/IQE, world.py)** (09-29, about 1 day) — return 42.0 / 37.8% vs habit 16-19% vs
+  shuffled 10-12%, but far arrivals 4-7%, 36-tick chained lookahead worse (28%), a round of own practice no gain;
+  dropped in the 10-03 rebuild. Partial, not enough for practice supply at the frontier.
+- **Experience in a ring; success memory** (10-01, 10-04..15) — advised pads lived 34 min (4% of labels kept, no Z);
+  rare successes expired; fixed by the lifetime store (10-15). Permanent tiered success memory A/B (10-01, 3 h): 3 vs 6
+  pounds on the post, killed; thinker-off evals 0 pounds in all arms.
+
+## Skills and goals
+- **Hand-written Chain Chomp post skill** (09-26..27, about 30 h) — Luna-labelled spot detectors + ground-plane servo +
+  leap-and-pound macro on the frozen r5a policy: first star; real-time v5 33/288 vs 0/96 shuffled (all RT evals 73/768 vs
+  0/288). Rejected by rule (owner 09-27/28): a recipe that memorises one star; no hand-written skills or routes, even as
+  scaffolding. Its parts (verification, real-time fleet) stayed.
+- **Fixed menu of pad programs for the planner** (09-27/28: 51 walk/jump/pound programs, 806 in search) — MPC1 reached
+  screen goals 26.8% vs 8.1%, but no pound landed on the post in ~100 attempts. Rejected by rule as a hand-made motor
+  vocabulary; replaced by coherent random chunks (10-16).
+- **S2 plan executed by a servo + verb trigger** (09-27, about 2 h) — 6 of 7 verbs went to false detections; 0/13 landings
+  confirmed; 16 of 21 pounds landed > 300 units away. The executor cannot aim; S2 tuning thresholds from outcome tables
+  is the recipe again. Do not run executor arms.
+- **Learned steering heads vs a direction servo** (09-24, 10-16) — nav motor heads 48-50% of 1-s motion within 45 deg,
+  learned stick-table servo 58-60%, random 34-37%; image goals only +5-7 points; 10-16 pixel-only planner 48% vs servo
+  67% on the same estimate. A servo wins until the target estimate is right.
+- **Frame goals from hindsight (G-GOAL)** (10-03, twice) — frozen arrival 0.404 vs 0.372 shuffled, then 0.360 vs 0.221
+  (1.63x < 2x). Goals stayed off; same wall as three earlier attempts while the toy passed.
+- **Commitment and look-around for the climb** (09-24, 09-28) — distant point held 15-25 s + A hops: no height gain; the
+  summit is in frame in 15 of 1,938 course frames; Bob-omb clamps C-left/right rotation to ~60 deg. Open, not disproven.
+- **Stall rule: random chunks when progress stops** (10-16, practice run pr1, 30 envs x 30 game-min) — "progress under
+  10% in 3 s -> 3 s of random chunks" fired about 4 times per moat escape and broke good plans: median escape 18.0 s vs
+  12.6 s for the same planner without it (random chunks alone 75 s; a servo never escaped). A hand-set heuristic; do not
+  revisit as a rule. Online fine-tuning of the controls model on the attempts showed no gain in 30 min (17.4 s), and the
+  frozen planner's own speed-up over the session (17.7 -> 10.5 s) came from where attempts started, not from learning.
+- **First System 2-driven route from power-on** (10-16, 6 envs real time) — Mario falls into the moat on the way to the
+  door; the planner has no notion of hazards. Open: terminal value with time cost (Next 3 in STATE).
+
+## Infrastructure (each cost hours)
+- Fleets returned one shared frame buffer: `s.motion` was 0 in every run before 09-21. `fleet.py` reassigned the shard's
+  `wipe` (saves deleted or kept unasked, 10-04). The save was deleted at every reset until 09-28 and again 10-03..04.
+- Disk: a crash emptied docs/STATE.md and it was committed empty (09-26); label stores of full DINO patches (0.92 MB per
+  sample, ~22 GB/h); Codex logs_2.sqlite 58 GB (10-01; S2 uses CODEX_SQLITE_HOME); frame rings ~14 GB per run.
+- Memory: numpy views kept whole chunks (45-69 GB, 09-30); a 714k-anchor set must stay on CPU; two 96k rings do not fit.
+- Learner throughput: 110-131 ticks/s learning vs 350-480 frozen (OMP spin-wait, ring lock, 10-03); 27% of each update
+  scored unused picks and 26% trained an unread world model (10-15); host syncs bound slice 1 (10-04).
+- Linux: Nagle + 40 ms delayed ACK on the loopback socket made a step 42 ms (TCP_NODELAY fixed 10x);
+  `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` breaks the first conv; extraction beside play killed a GPU.
+- Runs: background shells die at 2 h (launch detached); the Monitor tool never delivered events (use until-loops); a
+  relative `--hud-base` in a worktree killed every HUD refit thread of n4's resume and n7; n4's auto-resume would have
+  loaded half-edited code from the main tree; arms crashed when 18,000-tick rollovers coincided; heredocs mangle code.
+- System 2 plumbing: a synchronous S2 thread stalled the play loop 60 s (09-28); Coach payload 889 KB, 6 of 65 calls died
+  (10-01); all envs closing review windows on one tick dropped 20 of 24 (10-04); HUD lives flicker counted 958 deaths an
+  hour vs 47 real, cutting every review window (10-05); an uncapped verify stage grew a workflow to 122 agents (09-01).
+
+## Evaluation traps (false positives and false negatives)
+- **Leaky world-model gate** (10-15) — "rank the logged pad sequence first among shuffled / other-env / constant" passed
+  for every model: pads resampled each tick from the frame read out the future. Clean tests (first decision only, or the
+  actor's alternative at the same belief) gave 60-69% vs 49-51%. Only randomly forced pads test consequences.
+- **The pad acts one tick late** — a pad first moves frame t+2: the CLS world model and its spec fed the pad chosen after
+  seeing t+k-1 (fixed on `wm`); the shift added for it in 6e84bfb created the credit defect. Verify alignment on a toy.
+- **Thin System 2 probes give false negatives** (10-03) — one frame or six 1 fps frames at low effort said "S2 has no
+  progress signal"; whole episodes in order gave Sol 0.67. Test the richest affordable context first; scope the claim.
+- **Telemetry-labelled heads and telemetry-projected targets measure a ceiling** (09-25, 10-16) — oracle geometry reaches
+  103/103 and pixel-only 48%; a telemetry reward is learned literally (the wall spot); targets chosen by projection must
+  be checked on contact sheets. The screen-space "raised hit" was fiction: 0 of 8 hits were raised landings, 4 were falls
+  of 258-534 units (screen space conflates depth and height, 09-28).
+- **The death-respawn route** (10-03, 10-04) — bench h3's castle "rise" (Phi 0.26 -> 1.11) was drowning and walking in:
+  only 3.8% entered before a death; all door approaches in e1/x1/x2 followed a death. Score door-before-death.
+- **A hidden base navigator** (10-02 c6/c7, 5 h + eval) — the 120-star run reached the course 0/210: earlier "28/44" and
+  "43/47" course evals were the frozen r5a base's work (best_1546 alone 0/48, with base 16/27); the first diagnosis
+  (C_UP) was wrong. Check frozen, thinker off, that the start policy reaches the first scene before any long run.
+- **Baselines from other seeds or pace; power-on coin flips** (10-15) — an "n1 baseline" at 35% course (other seeds)
+  vs 17.6% on the same seeds made n2 look forgetful; the same seed under the same condition gave 0.66 and 0.0. Compare
+  frozen on the same seeds and pace, 12+ envs per arm; power-on tests at temperature 1 resolve only effects above ~0.15.
+- **Fit-to-fit variance** (09-29) — three fits of one recipe: 16.3 / 11.8 / 16.1%, half-widths ~7 points; differences
+  under ~10 points are noise. 24-episode star batches ranged 0-7 stars (09-27).
+- **Offline gates on non-adversarial data; bars inside the null** (09-28, 10-03) — CLS novelty passed offline on frames
+  from a policy that had not yet exploited it, then was farmed live; E1-3's literal control (shuffled <= 0.60) was
+  unattainable (shuffled 0.614, fair nulls 0.52-0.63); gates must be attainable by the teacher (planner itself 46%).
+- **Misattribution** (09-28) — E4 was blamed on S1; it was S2 (pole called the post, late points dropped). BIASED dev runs
+  dev2-dev5, b3-b7: Sight's rest gate was never reset per episode (Sight numbers are lower bounds).
+- **Controls that are not controls** (09-22, 09-29) — a shuffled-reward PPO arm degenerated (0 course, moat drowning):
+  use the frozen parent or labels shuffled with the real beta; a shuffled critic must reuse the real refit's beta and
+  keep text labels real, or it erases the inherited skill and proves nothing.
+- **Audits that overturned earlier numbers** (09-22, 09-23, 09-29) — S1 decided at 1 Hz while STATE said 10 Hz; critic TD
+  was off by one action; an "L0 vs L1" comparison was A/A; 25% of course visits began mid-course (latch drops, false HUD
+  deaths); world.py's compare had arm-dependent goal distance and censored windows. Review a harness before a claim.
+- **Absolute-swap guards** (10-15) — copying 56 GB frame files pushed idle pages to swap (7.7 GB) with 114 GB available;
+  M1's and M2's watchers and most likely arm B's K2 fired falsely. Guard on available RAM < 15 GB or swap growth.
+- **`pgrep -f` waiters match themselves** (10-14, 10-15) — a waiter's own command line contains the run dir; use PIDs or
+  `pgrep -x sm64.us.strict`. **`--task-envs` defaulted to envs // 4** (10-03 h1): 18 of 24 envs explored. Read args.json.
+- **Compromised comparisons** (10-15/16) — M2 (replay ratio 32 vs M1's 150) learned at ~1 update/s for most of the night
+  because a perception workflow held 51 GB of its GPU; its comparison is void. No timing or A/B beside a live job.
+- **Counting mistakes** — "course entries: 0" told without reading traces (one env had entered Bob-omb, 10-04); heights
+  within ~15 s of a level change are the entry camera (y 1,746, 10-05); `review_skipped` counts windows, coverage was 34%;
+  "1,100 pounds/h near the post" was course-wide (776 near it in 33 h); 21% own vs 27% rotated mixed command sets; coin
+  rates inflated by flicker-short visits (09-29); trace index off by one in each run's first episode (09-26).
+- **Edge thresholds and metrics that lie** — a trigger threshold on the edge of true scores (door 0.57-0.68 vs 0.60)
+  silently broke validation (09-21); an exploration bonus identically zero on 100% of transitions while the number moved
+  as predicted (08-21); a 3x-fast film made running read as flying (08-18); green suites, nonzero gradients, low losses
+  and passing offline AUCs beside 0 online successes (09-28: 15% of commits touched the learner). Look at the play.
