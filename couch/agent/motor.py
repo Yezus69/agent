@@ -160,28 +160,51 @@ def tokmap(tok3):
     return decode(tok3).permute(0, 1, 4, 2, 3).flatten(1, 2)
 
 
+def match(tok_s, tok_g, foot_g):
+    a, b = F.normalize(decode(tok_s).flatten(1, 2), dim=-1), F.normalize(decode(tok_g).flatten(1, 2), dim=-1)
+    sim = a @ b.transpose(1, 2)
+    u, v = ((foot_g[:, 0] - 8) / CELL).round().long().clamp(0, 19), ((foot_g[:, 1] - 8) / CELL).round().long().clamp(0, 14)
+    yy, xx = torch.meshgrid(torch.arange(15, device=sim.device), torch.arange(20, device=sim.device), indexing="ij")
+    near = (((yy.flatten()[None] - v[:, None]).abs() <= 1) & ((xx.flatten()[None] - u[:, None]).abs() <= 1)).float()
+    place = (sim + (near[:, None] - 1) * 4).amax(-1)
+    return torch.stack([sim.amax(-1), place, (place * 8).softmax(-1) * 30], 1).view(-1, 3, 15, 20) * (foot_g[:, 2] > 0.5).float()[:, None, None, None]
+
+
 class Dyn(nn.Module):
     def __init__(self, factors, k=64, w=256, drop=0.5, tdrop=0.2, bins=BINS):
         super().__init__()
         self.factors, A = list(factors), sum(factors)
         self.drop, self.tdrop = nn.Dropout(drop), nn.Dropout2d(tdrop)
-        self.enc = nn.Sequential(nn.Conv2d(3 * k + 3, 128, 3, padding=1), nn.GELU(), nn.Conv2d(128, 128, 3, 2, 1), nn.GELU(), nn.Conv2d(128, 128, 3, 2, 1), nn.GELU(), nn.Flatten(), nn.Linear(128 * 4 * 5, 512), nn.GELU())
+        self.enc = nn.Sequential(nn.Conv2d(3 * k + 6, 128, 3, padding=1), nn.GELU(), nn.Conv2d(128, 128, 3, 2, 1), nn.GELU(), nn.Conv2d(128, 128, 3, 2, 1), nn.GELU(), nn.Flatten(), nn.Linear(128 * 4 * 5, 512), nn.GELU())
         self.prev, self.h0 = nn.Linear(2 * A + 15, 128), nn.Linear(640, w)
         self.gru, self.out = nn.GRU(A, w, batch_first=True), nn.Linear(w, 3)
         self.register_buffer("bins", torch.log(torch.tensor(bins, dtype=torch.float32)))
         self.psi = nn.Sequential(nn.Conv2d(3 * k + 3, 128, 3, padding=1), nn.GELU(), nn.Conv2d(128, 128, 3, 2, 1), nn.GELU(), nn.Conv2d(128, 128, 3, 2, 1), nn.GELU(), nn.Flatten(), nn.Linear(128 * 4 * 5, 512), nn.GELU(), nn.Linear(512, w))
         self.far = nn.Sequential(nn.Linear(3 * w, 512), nn.GELU(), nn.Linear(512, 512), nn.GELU(), nn.Linear(512, len(bins) + 1))
+        self.lift = nn.Sequential(nn.Conv2d(3 * k + 8, 96, 1), Res(96, 1), Res(96, 2), Res(96, 4), Res(96, 1), nn.Conv2d(96, 3, 1))
+        self.register_buffer("pos", torch.stack(torch.meshgrid(torch.linspace(-1, 1, 15), torch.linspace(-1, 1, 20), indexing="ij"))[None])
 
-    def init(self, tok3, prev, foot3):
+    def init(self, tok3, prev, foot3, tokg=None, footg=None):
         f = torch.stack([foot3[..., 0] / 160 - 1, foot3[..., 1] / 120 - 1, foot3[..., 2], foot3[..., 3], foot3[..., 4]], -1).flatten(1)
-        x = torch.cat([self.tdrop(tokmap(tok3)), heat(foot3)], 1)
+        m = match(tok3[:, -1], tokg, footg) if tokg is not None else torch.zeros(len(tok3), 3, 15, 20, device=tok3.device)
+        x = torch.cat([self.tdrop(tokmap(tok3)), heat(foot3), m], 1)
         return torch.tanh(self.h0(self.drop(torch.cat([self.enc(x), F.gelu(self.prev(torch.cat([prev, f], -1)))], -1))))
 
     def goal(self, tok3, foot3):
         return self.psi(torch.cat([self.tdrop(tokmap(tok3)), heat(foot3)], 1))
 
-    def forward(self, tok3, prev, foot3, fut):
-        h0 = self.init(tok3, prev, foot3)
+    def where(self, tok3, foot3, tokg, footg):
+        x = torch.cat([self.tdrop(tokmap(tok3)), heat(foot3), match(tok3[:, -1], tokg, footg), self.pos.expand(len(tok3), -1, -1, -1)], 1)
+        o = self.lift(x)
+        return o[:, 0].flatten(1), torch.sigmoid(o[:, 1:3])
+
+    @torch.no_grad()
+    def pixel(self, tok3, foot3, tokg, footg):
+        logits, off = self.where(tok3, foot3, tokg, footg)
+        return point(logits.view(-1, 15, 20), off, CELL)
+
+    def forward(self, tok3, prev, foot3, fut, tokg=None, footg=None):
+        h0 = self.init(tok3, prev, foot3, tokg, footg)
         h = self.gru(fut, h0[None])[0]
         return self.out(h), torch.cat([h0[:, None], h], 1)
 
@@ -193,10 +216,10 @@ class Dyn(nn.Module):
         return torch.exp((p[..., :-1] * self.bins).sum(-1) / p[..., :-1].sum(-1).clamp_min(1e-6)), p[..., -1]
 
     @torch.no_grad()
-    def rollout(self, tok3, prev, foot3, futs, psi=None):
+    def rollout(self, tok3, prev, foot3, futs, psi=None, tokg=None, footg=None):
         B, S, T = futs.shape[:3]
         p = torch.cat([onehot(prev[:, 0], self.factors), onehot(prev[:, 1], self.factors)], -1)
-        h0 = self.init(tok3, p, foot3)[:, None].expand(-1, S, -1).reshape(B * S, -1)
+        h0 = self.init(tok3, p, foot3, tokg, footg)[:, None].expand(-1, S, -1).reshape(B * S, -1)
         h = self.gru(onehot(futs, self.factors).flatten(0, 1), h0[None].contiguous())[0]
         pix = foot3[:, -1, None, None, :2] + self.out(h).view(B, S, T, 3)[..., :2]
         if psi is None:
@@ -211,7 +234,7 @@ class Planner:
     def __init__(self, n, chunks, samples=256, cost=3.0, ks=(4, 9, 19)):
         self.chunks, self.samples, self.cost, self.ks, self.best = chunks, samples, cost, ks, [None] * n
 
-    def __call__(self, dyn, idx, tok3, prev, foot3, goals, psi=None, frame=None):
+    def __call__(self, dyn, idx, tok3, prev, foot3, goals, psi=None, frame=None, tokg=None, footg=None):
         seq = np.stack([self.chunks.seq(self.samples) for _ in idx])
         for j, i in enumerate(idx):
             if self.best[i] is not None:
@@ -222,13 +245,54 @@ class Planner:
             pred = dyn.rollout(tok3, prev, foot3, futs)
             d = ((pred[:, :, ks] - goals[:, None, None]).norm(dim=-1) + self.cost * (ks + 1).float()).min(-1).values
         else:
-            pred, far = dyn.rollout(tok3, prev, foot3, futs, psi)
+            pred, far = dyn.rollout(tok3, prev, foot3, futs, psi, tokg, footg)
             d = ((pred[:, :, ks] - goals[:, None, None]).norm(dim=-1) + self.cost * (ks + 1).float()).min(-1).values
             d = torch.where(torch.as_tensor(frame, device=d.device)[:, None], far, d)
         b = d.argmin(-1).cpu().numpy()
         for j, i in enumerate(idx):
             self.best[i] = seq[j, b[j]]
         return seq[np.arange(len(idx)), b, 0]
+
+
+class Ring:
+    def __init__(self, n, dev, every=10, size=60):
+        self.n, self.every, self.size = n, every, size
+        self.tok = torch.zeros(n, size, 15, 20, 64, dtype=torch.int8, device=dev)
+        self.foot = torch.zeros(n, size, 5, device=dev)
+        self.len, self.head = np.zeros(n, int), np.zeros(n, int)
+
+    def void(self, d):
+        self.len[d], self.head[d] = 0, 0
+
+    def step(self, t, tok, foot):
+        if t % self.every:
+            return
+        self.tok[:, self.head[0]], self.foot[:, self.head[0]] = tok, foot
+        self.head, self.len = (self.head + 1) % self.size, np.minimum(self.len + 1, self.size)
+
+    def frames(self, i):
+        m = self.len[i]
+        return self.tok[i, :m], self.foot[i, :m]
+
+
+@torch.no_grad()
+def subgoal(dyn, tok3, foot3, prev, ring, i, gtok, gfoot, near=40):
+    mt, mf = ring.frames(i)
+    m = len(mt)
+    pz = torch.cat([onehot(prev[:, 0], dyn.factors), onehot(prev[:, 1], dyn.factors)], -1)
+    tg, fg = torch.cat([mt, gtok[None]]), torch.cat([mf, gfoot[None]])
+    a, _ = dyn.ticks(dyn.reach(dyn.init(tok3.expand(m + 1, -1, -1, -1, -1), pz.expand(m + 1, -1), foot3.expand(m + 1, -1, -1), tg, fg), dyn.goal(tg[:, None].expand(-1, 3, -1, -1, -1), fg[:, None].expand(-1, 3, -1))))
+    if m == 0 or a[-1] <= near:
+        return gtok, gfoot
+    neutral = torch.zeros(m, 2 * sum(dyn.factors), device=tok3.device)
+    neutral[:, dyn.factors[0] // 2] = neutral[:, sum(dyn.factors) + dyn.factors[0] // 2] = 1
+    b, _ = dyn.ticks(dyn.reach(dyn.init(mt[:, None].expand(-1, 3, -1, -1, -1), neutral, mf[:, None].expand(-1, 3, -1), gtok[None].expand(m, -1, -1, -1), gfoot[None].expand(m, -1)), dyn.goal(gtok[None, None].expand(m, 3, -1, -1, -1), gfoot[None, None].expand(m, 3, -1))))
+    cost = torch.where(a[:m] <= near, a[:m] + b, torch.full_like(b, float("inf")))
+    if not torch.isfinite(cost).any():
+        j = int(a[:m].argmin())
+    else:
+        j = int(cost.argmin())
+    return mt[j], mf[j]
 
 
 class Press:
@@ -423,6 +487,20 @@ class Learner(threading.Thread):
 
 
 
+def soft(px):
+    g = torch.stack(torch.meshgrid(torch.arange(15, device=px.device), torch.arange(20, device=px.device), indexing="ij"), -1).float()
+    d2 = (g[None, ..., 1] - ((px[:, 0] - 8) / CELL)[:, None, None]) ** 2 + (g[None, ..., 0] - ((px[:, 1] - 8) / CELL)[:, None, None]) ** 2
+    h = torch.exp(-d2 / 2).flatten(1)
+    return h / h.sum(1, keepdim=True)
+
+
+def aim_loss(logits, off, px):
+    nll = -(soft(px) * logits.log_softmax(-1)).sum(-1)
+    c = ((px[:, 1] - 8) / CELL).round().long().clamp(0, 14) * 20 + ((px[:, 0] - 8) / CELL).round().long().clamp(0, 19)
+    frac = torch.stack([(px[:, 0] - 8) / CELL - (c % 20), (px[:, 1] - 8) / CELL - (c // 20)], 1) + 0.5
+    return nll + (off.flatten(2)[torch.arange(len(px), device=px.device), :, c] - frac).abs().sum(1)
+
+
 def twohot(k, bins):
     x = torch.log(k.float().clamp_min(1.0))
     i = torch.bucketize(x, bins).clamp(1, len(bins) - 1)
@@ -533,15 +611,24 @@ class Study(threading.Thread):
             pad = torch.from_numpy(np.stack([self.store.view("pad")[t - 2 + j, e] for j in range(H + 2)], 1).astype(np.int64)).to(self.dev)
             y = torch.from_numpy(np.asarray(self.store.view("y")[t, e]).astype(np.float32)).to(self.dev)
             prev = torch.cat([onehot(pad[:, 0], self.live.factors), onehot(pad[:, 1], self.live.factors)], -1)
-            o, hs = self.live(xs, prev, fs, onehot(pad[:, 2:], self.live.factors))
+            o, hs = self.live(xs, prev, fs, onehot(pad[:, 2:], self.live.factors), xg[:, -1], fg[:, -1])
             m = torch.isfinite(y[..., 0]) & (fs[:, -1, 2] > 0.5)[:, None]
             lp = (F.smooth_l1_loss(o[:, list(Store.SLOTS), :2] / self.scale[None, :, None], torch.nan_to_num(y) / self.scale[None, :, None], reduction="none").sum(-1) * m).sum() / m.sum().clamp_min(1)
             kk = torch.as_tensor(k, device=self.dev).float()
             lab = torch.where(torch.isfinite(kk)[:, None], (kk[:, None] - torch.arange(H + 1, device=self.dev)[None]).clamp_min(1), kk[:, None].expand(-1, H + 1))
             psi = self.live.goal(xg, fg)
             ld = -(twohot(lab.flatten(), self.live.bins).view(len(t), H + 1, -1) * self.live.reach(hs, psi[:, None].expand(-1, H + 1, -1)).log_softmax(-1)).sum(-1).mean()
+            sl = torch.randint(0, len(Store.SLOTS), (len(t),), device=self.dev)
+            tn = t + np.array(Store.SLOTS)[sl.cpu().numpy()] + 1
+            xn, fn = self.rows3(tn, e)
+            pxl = fs[:, -1, :2] + y[torch.arange(len(t), device=self.dev), sl]
+            okl = torch.isfinite(pxl).all(1) & (pxl[:, 0] >= 0) & (pxl[:, 0] < 320) & (pxl[:, 1] >= 0) & (pxl[:, 1] < 240) & (fs[:, -1, 2] > 0.5) & (fn[:, -1, 2] > 0.5)
+            ll = torch.zeros((), device=self.dev)
+            if okl.any():
+                logits, off = self.live.where(xs[okl], fs[okl], xn[okl, -1], fn[okl, -1])
+                ll = aim_loss(logits, off, pxl[okl]).mean()
             self.opt.zero_grad()
-            (lp + ld).backward()
+            (lp + ld + ll).backward()
             torch.nn.utils.clip_grad_norm_(self.live.parameters(), 1.0)
             self.opt.step()
             self.steps += 1

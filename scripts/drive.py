@@ -66,6 +66,7 @@ def main():
     from couch.adapter.fleet import make
     from couch.agent.hud import Reader
     from couch.agent.motor import Dyn, Flow, Foot, Head, Labels, Learner, Proposer, Store, Study
+    from couch.agent.policy import grow
     from couch.agent.play import drive
     from couch.agent.replay import Tokens
     from couch.agent.review import Pointer
@@ -87,7 +88,7 @@ def main():
         foot.load_state_dict(torch.load(f"{a.heads}/foot/foot_head.pt", map_location=dev))
         flow.load_state_dict(torch.load(f"{a.heads}/flow/flow_head.pt", map_location=dev))
         sd = torch.load(a.dyn, map_location=dev)
-        dyn.load_state_dict(sd.get("dyn", sd), strict=False)
+        dyn.load_state_dict(grow(dyn.state_dict(), sd.get("dyn", sd)), strict=False)
         if a.resume and (run / "dyn.pt").exists():
             dyn.load_state_dict(torch.load(run / "dyn.pt", map_location=dev)["dyn"])
         pointer = None

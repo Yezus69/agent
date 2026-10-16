@@ -189,13 +189,24 @@ def test_dyn_scores_candidate_chunks_by_predicted_time_to_a_frame_goal():
     psi = d.goal(tok3, foot3)
     assert psi.shape == (2, 256)
     futs = torch.as_tensor(Chunks(2, FACT, 0).seq(8))[None].repeat(2, 1, 1, 1)
-    pix, cost = d.rollout(tok3, prev, foot3, futs, psi)
+    pix, cost = d.rollout(tok3, prev, foot3, futs, psi, tok3[:, -1], foot3[:, -1])
     assert pix.shape == (2, 8, 20, 2) and cost.shape == (2, 8) and (cost > 0).all()
-    t, never = d.ticks(d.reach(d.init(tok3, torch.zeros(2, 82), foot3), psi))
+    t, never = d.ticks(d.reach(d.init(tok3, torch.zeros(2, 82), foot3, tok3[:, -1], foot3[:, -1]), psi))
     assert t.shape == (2,) and (t > 0).all() and (never >= 0).all() and (never <= 1).all()
     p = Planner(2, Chunks(2, FACT, 1), samples=16)
-    pads = p(d, [0, 1], tok3, prev, foot3, torch.zeros(2, 2), psi, np.array([True, False]))
+    pads = p(d, [0, 1], tok3, prev, foot3, torch.zeros(2, 2), psi, np.array([True, False]), tok3[:, -1], foot3[:, -1])
     assert pads.shape == (2, 9)
+
+
+def test_match_marks_where_the_goal_frame_content_sits_on_the_current_screen():
+    from couch.agent.motor import match
+    g = torch.randint(-20, 20, (1, 15, 20, 64), dtype=torch.int8)
+    s = torch.roll(g, shifts=(0, 4), dims=(1, 2))
+    foot_g = torch.tensor([[8.0 + 16 * 10, 8.0 + 16 * 7, 1.0, 1.0, 0.0]])
+    m = match(s, g, foot_g)
+    assert m.shape == (1, 3, 15, 20)
+    k = int(m[0, 1].flatten().argmax())
+    assert abs(k // 20 - 7) <= 1 and abs(k % 20 - 14) <= 1
 
 
 def test_store_writes_finished_rows_with_their_own_counters_and_reopens(tmp_path):
@@ -243,3 +254,23 @@ def test_study_pairs_never_straddle_a_death_or_an_episode_start(tmp_path):
     s.stop = True
     s.join(10)
     assert s.steps >= 1
+
+
+def test_subgoal_returns_the_goal_itself_when_near_and_a_ring_frame_otherwise():
+    from couch.agent.motor import Dyn, Ring, subgoal
+    d = Dyn(FACT).eval()
+    ring = Ring(1, torch.device("cpu"), every=1, size=8)
+    for t in range(5):
+        ring.step(t, torch.full((1, 15, 20, 64), t, dtype=torch.int8), torch.tensor([[100.0 + t, 100.0, 1, 1, 0]]))
+    tok3 = torch.zeros(1, 3, 15, 20, 64, dtype=torch.int8)
+    foot3 = torch.tensor([[160.0, 200.0, 1, 1, 0]]).repeat(1, 3, 1)
+    prev = torch.zeros(1, 2, 9, dtype=torch.long)
+    prev[..., 0] = 12
+    g = torch.full((15, 20, 64), 9, dtype=torch.int8)
+    mt, mf = subgoal(d, tok3, foot3, prev, ring, 0, g, torch.tensor([50.0, 60.0, 1, 1, 0]), near=1e9)
+    assert mt.shape == (15, 20, 64) and mf.shape == (5,) and torch.equal(mt, g)
+    mt, mf = subgoal(d, tok3, foot3, prev, ring, 0, g, torch.tensor([50.0, 60.0, 1, 1, 0]), near=-1.0)
+    assert mt.shape == (15, 20, 64) and int(mt[0, 0, 0]) in range(5)
+    ring.void(np.array([True]))
+    mt, _ = subgoal(d, tok3, foot3, prev, ring, 0, g, torch.tensor([50.0, 60.0, 1, 1, 0]), near=-1.0)
+    assert torch.equal(mt, g)

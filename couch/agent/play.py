@@ -309,7 +309,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
 
 
 def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, store=None, reader=None, study=None, device="cuda"):
-    from couch.agent.motor import Asks, Chunks, Planner, Press, onehot
+    from couch.agent.motor import Asks, Chunks, Planner, Press, Ring, onehot, subgoal
     run, dev, n = Path(run), torch.device(device), env.n
     run.mkdir(parents=True, exist_ok=True)
     eyes, rec, pool = Eyes(dev, env.frame_hw, batch_size=n), Recorder(run, n, film, 1, 8), ThreadPoolExecutor(8)
@@ -319,7 +319,8 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
     pads, hist = np.tile(start, (n, 1)), np.tile(start, (2, n, 1))
     tok3 = foot3 = None
     goal, has, close, left = torch.zeros(n, 2, device=dev), np.zeros(n, bool), np.zeros(n, int), np.zeros(n, int)
-    psi, frame = torch.zeros(n, dyn.h0.out_features, device=dev), np.zeros(n, bool)
+    psi, frame, lift, ring = torch.zeros(n, dyn.h0.out_features, device=dev), np.zeros(n, bool), np.zeros(n, bool), Ring(n, dev)
+    gtok, gfoot = torch.zeros(n, 15, 20, 64, dtype=torch.int8, device=dev), torch.zeros(n, 5, device=dev)
     H, W = env.frame_hw
     rim = {"left": (0.0, H / 2), "right": (W - 1.0, H / 2), "top": (W / 2, 0.0), "bottom": (W / 2, H - 1.0)}
     stats = {"arrived": 0, "goals": 0, "dropped": 0, "plans": 0}
@@ -337,6 +338,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
             has &= ~d
             press.reset(d)
             asks.void(d)
+            ring.void(d)
             for i in np.flatnonzero(d):
                 plan.best[i] = None
                 if pointer is not None:
@@ -368,8 +370,10 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         plan.best[i] = None
                         continue
                     if a[0] == "frame":
-                        psi[i] = a[1]
-                        has[i], frame[i], close[i], left[i] = True, True, 0, a[2]
+                        gtok[i], gfoot[i] = a[1][-1], a[2][-1]
+                        with torch.no_grad():
+                            psi[i] = dyn.goal(a[1][None], a[2][None])[0]
+                        has[i], frame[i], lift[i], close[i], left[i] = True, True, len(a) > 4 and a[4] == "lift", 0, a[3]
                         press.set(i, -1)
                         plan.best[i] = None
                         stats["goals"] += 1
@@ -397,7 +401,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                 if len(fi):
                     with lock, torch.no_grad():
                         p2 = torch.cat([onehot(prev[fi, 0], dyn.factors), onehot(prev[fi, 1], dyn.factors)], -1)
-                        t, never = dyn.ticks(dyn.reach(dyn.init(tok3[fi], p2, foot3[fi]), psi[fi]))
+                        t, never = dyn.ticks(dyn.reach(dyn.init(tok3[fi], p2, foot3[fi], gtok[fi], gfoot[fi]), psi[fi]))
                     near[fi] = ((t < 10) & (never < 0.5)).cpu().numpy()
                 close = np.where(near, close + 1, 0)
                 left -= has
@@ -405,10 +409,18 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                 stats["arrived"] += int((close >= 3).sum())
                 has &= ~done
                 frame &= has
+                lift &= has
+                ring.step(tick, tok3[:, -1], foot3[:, -1])
+                for i in np.flatnonzero(lift):
+                    if tick % 10 == 0 or left[i] == 599:
+                        with lock, torch.no_grad():
+                            mt, mf = subgoal(dyn, tok3[i:i + 1], foot3[i:i + 1], prev[i:i + 1], ring, i, gtok[i], gfoot[i])
+                            goal[i] = dyn.pixel(tok3[i:i + 1], foot3[i:i + 1], mt[None], mf[None])[0]
                 idx = list(np.flatnonzero(has))
                 if idx:
                     with lock, torch.no_grad():
-                        new[idx] = plan(dyn, idx, tok3[idx], prev[idx], foot3[idx], goal[idx], psi[idx] if frame[idx].any() else None, frame[idx])
+                        fr = frame[idx] & ~lift[idx]
+                        new[idx] = plan(dyn, idx, tok3[idx], prev[idx], foot3[idx], goal[idx], psi[idx] if fr.any() else None, fr, gtok[idx], gfoot[idx])
                     stats["plans"] += len(idx)
                 press(new, has, gap)
                 if labels is not None:
