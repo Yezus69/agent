@@ -285,3 +285,49 @@ class Review:
     def close(self):
         self.pool.shutdown(wait=False, cancel_futures=True)
         self.s2.close()
+
+
+POINT = ("You are shown 4 frames of the game in time order: 15 s ago, 10 s ago, 5 s ago and NOW (the last image); each is the screen upscaled 2x. Use the earlier frames "
+         "to work out where the player is and where they came from. Mark ONE point on the LAST image: the place the character the player controls should go next on the way "
+         "to the current objective (in first person the character is the camera). A controller will steer there and ask you again in 10-30 seconds, so mark the next useful "
+         "place on the way (a door, a path, a bridge, a slope, an object, an opponent), not the final goal if it is out of sight or out of reach. Give the point in pixels of "
+         "the ORIGINAL frame (half of the position in the image you see): origin top left, x to the right, y down. If the next place is not on screen, give a point on the "
+         "screen edge in its direction and set reach to offscreen. Answer JSON: where (where the player is now, a few words), target (a short phrase naming the place), "
+         "x, y, reach (walk: walk or run there; jump: needs a jump; offscreen: not visible), edge (the screen edge toward it if offscreen, else none).")
+POINTED = {"type": "object", "properties": {"where": {"type": "string"}, "target": {"type": "string"}, "x": {"type": "integer"}, "y": {"type": "integer"},
+                                            "reach": {"type": "string", "enum": ["walk", "jump", "offscreen"]}, "edge": {"type": "string", "enum": ["none", "left", "right", "top", "bottom"]}},
+           "required": ["where", "target", "x", "y", "reach", "edge"], "additionalProperties": False}
+
+
+class Pointer:
+    def __init__(self, s2, brief, objective, n, hw=(240, 320), every=120, gap=30, effort="medium"):
+        self.s2, self.text, self.n, self.hw, self.every, self.gap, self.effort = s2, f"{brief}\nCURRENT OBJECTIVE: {objective}\n\n{POINT}", n, hw, every, gap, effort
+        self.ring, self.fut, self.asked, self.answers = [collections.deque(maxlen=151) for _ in range(n)], [None] * n, np.full(n, -10 ** 9), []
+
+    def offer(self, jpgs):
+        for i, j in enumerate(jpgs):
+            self.ring[i].append(j)
+
+    def ask(self, i, t):
+        r = self.ring[i]
+        if len(r) < 151 or self.fut[i] is not None:
+            return
+        frames = [cv2.imdecode(np.frombuffer(r[j], np.uint8), cv2.IMREAD_COLOR)[..., ::-1] for j in (0, 50, 100, 150)]
+        self.fut[i], self.asked[i] = (t, self.s2.ask(self.text, frames, schema=POINTED, effort=self.effort, key=f"point:{i}:{t}", scale=2)), t
+
+    def __call__(self, t, idle):
+        out = [None] * self.n
+        for i in range(self.n):
+            if self.fut[i] is not None and self.fut[i][1].done():
+                t0, f = self.fut[i]
+                self.fut[i] = None
+                try:
+                    a = f.result()
+                except Exception:
+                    a = None
+                self.answers.append({"env": i, "asked": int(t0), "t": int(t), "answer": a})
+                if a and isinstance(a.get("x"), int) and isinstance(a.get("y"), int):
+                    out[i] = ("edge", a.get("edge", "top")) if a.get("reach") == "offscreen" else ("goal", min(self.hw[1] - 1, max(0, a["x"])), min(self.hw[0] - 1, max(0, a["y"])), a.get("reach"))
+            if t - self.asked[i] >= self.every or (idle[i] and t - self.asked[i] >= self.gap):
+                self.ask(i, t)
+        return out

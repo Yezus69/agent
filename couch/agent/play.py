@@ -306,3 +306,100 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
             if replay.error is not None:
                 raise replay.error
     return {"lives": lives, "ticks": tick}
+
+
+def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, device="cuda"):
+    from couch.agent.motor import Chunks, Planner
+    run, dev, n = Path(run), torch.device(device), env.n
+    run.mkdir(parents=True, exist_ok=True)
+    eyes, rec, pool = Eyes(dev, env.frame_hw, batch_size=n), Recorder(run, n, film, 1, 8), ThreadPoolExecutor(8)
+    chunks = Chunks(n, env.factors, seed)
+    plan = Planner(n, chunks, samples)
+    start = np.array(start_pad(env.factors))
+    pads, hist = np.tile(start, (n, 1)), np.tile(start, (2, n, 1))
+    tok3 = foot3 = None
+    goal, has, close, left, turn, edge = torch.zeros(n, 2, device=dev), np.zeros(n, bool), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), [""] * n
+    g = int(round(env.factors[0] ** 0.5))
+    toward = {"left": (-1, 0), "right": (1, 0), "top": (0, 1), "bottom": (0, -1)}
+    stats = {"arrived": 0, "goals": 0, "plans": 0}
+    frames = env.step(pads).copy()
+    tick, t0, last = 0, time.time(), time.time()
+    try:
+        while time.time() - t0 < minutes * 60 and not (run / "STOP").exists():
+            d = env.dones()
+            jp = list(pool.map(jpeg, frames))
+            patches, _ = eyes(frames)
+            if not bool(tokens.ready):
+                tokens.offer(patches)
+            if bool(tokens.ready):
+                tok = tokens.encode(patches)
+                tok3 = tok[:, None].repeat(1, 3, 1, 1, 1) if tok3 is None else torch.cat([tok3[:, 1:], tok[:, None]], 1)
+                dm = torch.as_tensor(d, device=dev)
+                tok3 = torch.where(dm[:, None, None, None, None], tok[:, None], tok3)
+                f = foot(tok3)
+                foot3 = f[:, None].repeat(1, 3, 1) if foot3 is None else torch.where(dm[:, None, None], f[:, None], torch.cat([foot3[:, 1:], f[:, None]], 1))
+                prev = torch.as_tensor(hist.transpose(1, 0, 2), device=dev)
+                goal = flow.carry(goal[:, None], tok3[:, 1], tok3[:, 2], prev)[0][:, 0]
+            pads = chunks.step()
+            has &= ~d
+            if pointer is not None:
+                pointer.offer(jp)
+                for i, a in enumerate(pointer(tick, ~has & (turn <= 0))):
+                    if a is None:
+                        continue
+                    if a[0] == "edge":
+                        has[i], turn[i], edge[i] = False, 15, a[1]
+                    else:
+                        goal[i] = torch.tensor([float(a[1]), float(a[2])], device=dev)
+                        has[i], close[i], left[i], turn[i] = True, 0, 300, 0
+                        stats["goals"] += 1
+            if tok3 is not None:
+                gap = (goal - foot3[:, -1, :2]).norm(dim=-1).cpu().numpy()
+                ground = (foot3[:, -1, 3] > 0.5).cpu().numpy()
+                close = np.where(has & (gap < 12) & ground, close + 1, 0)
+                left -= has
+                done = has & ((close >= 3) | (left <= 0))
+                stats["arrived"] += int((close >= 3).sum())
+                has &= ~done
+                for i in np.flatnonzero(turn > 0):
+                    dx, dy = toward.get(edge[i], (0, 1))
+                    pads[i] = start
+                    pads[i, 0] = (g // 2 + dy * (g // 2)) * g + g // 2 + dx * (g // 2)
+                turn -= turn > 0
+                idx = list(np.flatnonzero(has))
+                if idx:
+                    lock = learner.lock if learner is not None else contextlib.nullcontext()
+                    with lock, torch.no_grad():
+                        pads[idx] = plan(dyn, idx, tok3[idx], prev[idx], foot3[idx], goal[idx])
+                    stats["plans"] += len(idx)
+                if labels is not None:
+                    labels.step(flow, tok3, prev, f, torch.as_tensor(pads, device=dev))
+                    if learner is not None and not learner.is_alive() and labels.t > 50:
+                        learner.start()
+            if watch is not None:
+                watch(env.telem(), d, has, goal, foot3)
+            frames = env.step(pads).copy()
+            for i in range(n):
+                rec.add(i, tick, "", pads[i], jp[i])
+            for i in np.flatnonzero(d):
+                rec.close(i, {"ticks": int(tick)})
+            hist = np.stack([hist[1], pads])
+            tick += 1
+            if hz:
+                time.sleep(max(0.0, t0 + tick / hz - time.time()))
+            if time.time() - last >= 60:
+                last = time.time()
+                row = {"minutes": round((last - t0) / 60, 1), "tick": tick, "tps": round(tick * n / (last - t0), 1)} | stats
+                if learner is not None:
+                    row |= {"learner_steps": learner.steps, "learner_loss": round(learner.loss, 4)}
+                if pointer is not None:
+                    row |= pointer.s2.stats()
+                log(run, row)
+    finally:
+        if learner is not None:
+            learner.stop = True
+        for i in range(n):
+            rec.close(i, {"ticks": int(tick), "censored": True})
+        rec.saver.shutdown()
+        pool.shutdown()
+    return {"ticks": tick} | stats
