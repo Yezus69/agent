@@ -303,6 +303,16 @@ estimates from commit and note dates. Telemetry was used only to score unless an
   every tick) 75%. Revisit with labels from
   bank/wall tracks only or a latent dynamics model; the head is kept in `runs/motor/water/me_head.pt`.
 
+- **Static-point transport of the swimming "me"** (10-16, swim agent) — bank/wall tracks only (even telemetry-verified
+  static points near "me"): 11.8 px at 2 ticks vs 2.75 px for no motion, the same as with water points. Cause:
+  parallax; a floating Mario has no static point at his depth. Replaced by goal-relative labels (static goal point
+  tracked into frame t+k minus "me" at t+k): water 1 s error 20.6 px vs blind twin 28.2 (`runs/motor/swim/r3*`).
+- **Carrying a goal pixel while Mario swims** (10-16) — flow head 23 / 52 px at 1 / 2 s, flow retrained on static-only
+  labels 24 / 54, ring median 21 / 52, NCC template 31 / 62, DIS 34 / 54, RANSAC homography 27 / 57, dead reckoning
+  with the dynamics model 38 / 62, fixed offset from "me" 33 / 58; dry goals only: flow 15 / 48. None works; refreshing
+  the goal (System 2 every 6 s) is what helped.
+- **Support-aware arrival cost + re-ask on arrival** (10-16, moat escape) — 64.9% vs 65.2% without; the dynamics model
+  ranks exits from swimming barely better than its blind twin (AUC 0.78 vs 0.77 at 1 s).
 ## Infrastructure (each cost hours)
 - Fleets returned one shared frame buffer: `s.motion` was 0 in every run before 09-21. `fleet.py` reassigned the shard's
   `wipe` (saves deleted or kept unasked, 10-04). The save was deleted at every reset until 09-28 and again 10-03..04.
@@ -338,6 +348,10 @@ estimates from commit and note dates. Telemetry was used only to score unless an
   "reached the castle" mostly measured door -> lobby navigation after a natural reset: in the thinker-off test 29/30
   envs reached the castle but only 7/30 before any death; System 2 pointing (dv1/dv2) 8/12 but 1/12 before a death.
   Route scorers now record the best stage before the first death (`scripts/drive.py`, telemetry health, scoring only).
+- **Moat-escape harness goals under the water surface** (10-16) — `water/escape.py`'s goal ("the ground point Mario
+  last stood on") lies under the surface in about 90% of entries, so no image tracker can carry it; and its driver
+  zeroed all buttons, leaving 12 of 32 envs in Lakitu's dialog for a whole run. Single 40-env runs of the same arm swing
+  57-76%: pool seeds and bootstrap over envs before believing a gate.
 - **A hidden base navigator** (10-02 c6/c7, 5 h + eval) — the 120-star run reached the course 0/210: earlier "28/44" and
   "43/47" course evals were the frozen r5a base's work (best_1546 alone 0/48, with base 16/27); the first diagnosis
   (C_UP) was wrong. Check frozen, thinker off, that the start policy reaches the first scene before any long run.
