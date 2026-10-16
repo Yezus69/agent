@@ -414,6 +414,11 @@ Kill: the same guards as M1.
   navigate the castle, and novelty took it to a new dead end: nothing steers exploration toward the objective.
 - M2 is compromised: the perception workflow held 51 GB of the PRO 5000 from about 23:15 to 05:00, so M2 learned at
   about 1 update/s for most of the night. Its comparison with M1 is not valid for those hours.
+- M1's belief (gate probes, ring envs 16-23, belief alone; start = n6a's end): 2-tick height change 0.015 -> 0.017 /
+  0.026 / 0.024 at 1 / 3 / 6 h (n1: 0.168); speed 0.056 -> 0.10 within the first hour, then flat (n1: 0.126). Over 10
+  lags of pads the increment rose by about 0.01: pre-registered expectation 1 (at least 0.05 by hour 4) fails. The world
+  model's own prediction of a forced A press rose steadily (MSE gain 0.24 -> 0.17 / 0.24 / 0.31 / 0.32; n1 0.34): it
+  learns action consequences, but little reaches the belief that actor and critics read within 6 h (n1 took 33 h).
 - System 2's seconds-to-go labels (534,838 in M1's checkpoint, 179,161 under the current objective) were unused since
   2026-10-05. An MLP on the frame's CLS alone predicts togo on later, held-out reviews with R2 0.70 (Spearman 0.71;
   within single review windows median Spearman 0.45; scratchpad `phi/fit.py`). Today's prog reward (per-window credit)
