@@ -30,7 +30,7 @@ def run(g, p, k):
 def test_pad_mapping():
     assert action(pad()) == [0, 0, 0, 0, 0, 0, 0]
     assert action(pad(STICK["forward"]))[:3] == [MOVE[2], 0, 0] and action(pad(STICK["back"]))[0] == -MOVE[2]
-    assert action(pad(STICK["half_forward"]))[0] == MOVE[1] == MOVE[2] / 2
+    assert action(pad(STICK["half_forward"]))[0] == MOVE[1] == MOVE[2] / 2 and math.isclose(TURN[1], TURN[2] / 4, rel_tol=1e-3)
     assert action(pad(STICK["right"]))[:2] == [0, TURN[2]] and action(pad(STICK["half_left"]))[:2] == [0, -TURN[1]]
     fr = action(pad(STICK["forward_right"]))
     assert math.isclose(fr[0], MOVE[2] / 2 ** 0.5) and math.isclose(fr[1], TURN[2] / 2 ** 0.5)

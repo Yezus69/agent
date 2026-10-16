@@ -23,7 +23,7 @@ brief: |
   second later you reappear at a spawn point inside a green teleport flash, with fists, a pistol and 100 health; your frags
   are kept. Messages at the top left also announce every kill ("X was killed by Y's shotgun"); you are called AI.
   CONTROLS: stick up / down moves forward / back, stick left / right turns left / right; the stick halfway walks and turns
-  slowly, all the way runs and turns fast. A fires the current weapon (hold it for continuous fire); B uses (opens doors,
+  slowly (about 6 degrees per tenth of a second, for aiming), all the way runs and turns fast (about 25 degrees per tenth). A fires the current weapon (hold it for continuous fire); B uses (opens doors,
   presses switches); Z switches to the next weapon you carry; C_LEFT / C_RIGHT step sideways (strafe); C_UP / C_DOWN tilt
   the view up / down, and it stays tilted until tilted back. Aiming up or down is not needed: a shot fired straight ahead
   hits an opponent in that direction even above or below you. START does nothing.
