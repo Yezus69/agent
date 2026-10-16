@@ -456,6 +456,25 @@ Kill: the same guards as M1.
   state, and plan, explore and return in it. First, facts on SM64 frames (workflow `geometric-agent-facts`: AMB3R-SLAM
   on 4090 #0, CoTracker3/PIPs++ on 4090 #1, a literature survey, then a synthesis). M1 stopped at 05:27, an hour early.
 
+## The architecture for human-speed learning (2026-10-16 05:40; Astra and Sol blind, my position written first, all agree)
+1. Perception keeps what moves: tracked entities and camera motion (CoTracker3 / PIPs++ as teachers, distilled into a
+   causal per-frame frontend), "me" found by randomized action contingency (in first person the camera), local geometry
+   (Depth Anything 3 / VGGT / AMB3R-SLAM, chosen by measurement), plus a residual learned latent for menus and hidden state.
+2. Controls identified by experiments: short, temporally coherent random pad sequences chosen before their outcome; a small
+   probabilistic dynamics ensemble learns their visible consequences at several horizons, with the bridge's delay explicit.
+3. Search distilled into the actor: sampling over coherent action sequences with the model and a learned terminal value,
+   execute the first pad, replan every tick; the actor learns the searched decisions (reflexes for repeated situations).
+4. An episodic graph of places with edges learned from actual traversals (arrival probability, duration, failure);
+   return = graph search plus feedback control, never an action tape.
+5. Knowledge as testable targets: System 2 proposes entities and relations ("land on that post"); grounding and
+   achievement are learned from tracked outcomes; goal choice credited over whole attempts; practice goes to the
+   uncertain skill that blocks progress. Stars stay the objective.
+First-day gates (pre-registered by both): controls in 20 minutes (at least 80% correct direction on held-out experiments,
+at least 20% lower consequence error than action-blind and action-shuffled twins, closed-loop approach-and-stop); within
+1-2 h reach Bob-omb Battlefield from power-on and deliberately land on the Chain Chomp post in at least half of 12 frozen
+new-seed trials, at least 25 points over M1, the untrained controller and the shuffled twin. Their odds: 70-75% controls,
+40% the day-one gate, 15% a star that day. Waiting on the SLAM and tracking measurements to choose the frontend.
+
 ## Kept facts (numbers in git history)
 - Slice 1 (accumulation): one permanent save per env, no wipes or timed relaunch, full stop/resume with durable frames,
   star-only signed ledger with teacher-confirmed claims; verified live.
