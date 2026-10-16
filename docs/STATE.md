@@ -11,10 +11,13 @@ its per-tick credit carried 0-5% action information and it never took a star. Th
 does from minutes of deliberate experiments and plans with that model toward targets System 2 points at; it is in the
 tree (`couch/agent/motor.py`, `play.drive`, `review.Pointer`, `scripts/drive.py`) and telemetry-free. Run it with
 `~/venvs/gpu/bin/python scripts/drive.py --run runs/<name> --envs 6 --minutes 15 --hz 10 --point 1 --learn 1`.
-Nothing is running; all three GPUs are free. Do the open problems below in order; each has a gate.
+Three jobs were started at 12:40 (see Sessions and leases); otherwise do the open problems below in order; each has a gate.
 
 ## Sessions and leases (the contract between sessions; address sessions by local_ id)
-- Parent ("General game-playing agent for SM64", local_d04277c9-f92d-449d-bf45-fa1a7c91ff95): no lease; nothing running.
+- Parent ("General game-playing agent for SM64", local_d04277c9-f92d-449d-bf45-fa1a7c91ff95), from 12:40 2026-10-16
+  for about 3 h: 4090 #0 swimming (agent, `runs/motor/swim/REPORT.md`), 4090 #1 System 2 pointing distilled into a
+  head (agent, `runs/motor/propose/REPORT.md`), PRO 5000 the ledge replicate (`runs/motor/l2`, partial results in
+  `attempts_partial.json`). If this session is gone, read those files; the GPUs are free once their processes exit.
 - Compliance session (local_db3e5f59-34e4-4568-ac36-512e8094584c): `runs/n6`, `n6a`, `n6b`, `n6e`, `n7`, `tc` and
   worktrees `agent-pair`, `agent-n4`, `agent-n7` are its own; nothing here depends on them.
 - The 10 GbE controller crashed twice on 2026-10-16 (07:37 firmware reset; around 11:20 a hang that needed a power
