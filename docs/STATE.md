@@ -18,8 +18,8 @@ Then work the open problems below in order; each has a gate.
 ## Sessions and leases (the contract between sessions; address sessions by local_ id)
 - Parent ("General game-playing agent for SM64", local_d04277c9-f92d-449d-bf45-fa1a7c91ff95), 12:23-15:30 CDT
   2026-10-16: all jobs finished by 15:25; nothing is running and all GPUs are free.
-- Compliance session (local_db3e5f59-34e4-4568-ac36-512e8094584c): its runs `runs/n6`, `n6a`, `n6b`, `n6e`, `n7`, `tc`
-  (legacy learner) remain; its worktrees were removed 2026-10-16 (commits kept on branches `pair` and `review`).
+- Compliance session (local_db3e5f59-34e4-4568-ac36-512e8094584c): finished; its runs (`n6*`, `n7`, `tc`, 211 GB) and
+  worktrees were deleted 2026-10-16 at the owner's request (commits kept on branches `pair` and `review`).
 - The 10 GbE controller crashed twice on 2026-10-16 (07:37 firmware reset; about 11:20 a hang that needed a power
   cycle); `sudo modprobe -r bnxt_en && sudo modprobe bnxt_en` restores the link if the box responds. `/tmp` is wiped at
   boot: keep everything that matters under `runs/`. Long runs must save partial results as they go.
