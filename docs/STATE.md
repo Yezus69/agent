@@ -64,6 +64,15 @@ Stars stay the only objective. Telemetry is scoring only.
 - Practice (`practice.py`, moat escapes, 30 envs x 30 game-min): the planner with the experiment-trained model escapes
   in 12.6 s median (random chunks 75 s, a servo never); a hand-set stall rule hurt (18 s); online fine-tuning showed
   no gain in 30 min. Ledge practice with online telemetry-free labels (`ledge.py`) running.
+- Learning speed of the controls (ground, stick changes, 1 s): tokens as input need about an env-hour of chunks
+  (2 env-min: nothing; 60: direction 85% vs blind 67%); a compact state learns in minutes: Mario's true state 82% vs
+  65% at 2 env-min, perceived compact state (flow head's camera and local motion + foot head's point and velocity,
+  `perc.py`) 74% vs 60% at 2 env-min, 83% at 360. Human speed needs the compact perceived self-state; tokens add
+  detail with data.
+- First course entry by the new architecture (`route2.py`, real time from power-on, telemetry-free controller,
+  System 2 pointing every 12 s): 1 of 6 envs reached Bob-omb Battlefield in 15 min; the other 5 were lost to the moat
+  (the stack is blind underwater: no foot labels there). Being fixed (`water/`) with the time-to-arrival value
+  (`value/`).
 - System 2 pointing (`point/`): one pixel per frame correct 61%, plausible 15%, wrong 24%; with 15 s of history most
   failures fixed; layout errors (which door leads where) remain; p50 6-8 s. Self boxes on 320 own frames: foot point
   median 3 px on ground, 96-99% within one token cell, including the point below Mario in the air; useless underwater.
