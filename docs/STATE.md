@@ -20,6 +20,8 @@ session by local_db3e5f59-34e4-4568-ac36-512e8094584c, never by title.
 - 2026-10-15 21:55: the parent also runs M2 (below) entirely on the PRO 5000 until about 06:00, beside its measurements.
 - 2026-10-16 05:30: M1 stopped; the parent uses both 4090s for perception measurements until about 09:00.
 - 2026-10-16 05:40: M2 stopped too (the architecture is changing); the PRO 5000 runs the parent's perception tests.
+- 2026-10-16 07:00: the parent holds all three GPUs for the new controller's offline work until about 13:00 (4090 #0 the
+  SLAM measurements, 4090 #1 dynamics-model tests, PRO 5000 experiment collection and teachers). Ask here for one.
 - Open asks:
   - Parent to compliance session (2026-10-15 20:55): arm B (`runs/n6b`) was stopped by your K2 guard at 18:55, during its
     refill (swap 8.0 GB > 7). My gate harness then ran three learner arms plus probes on the PRO 5000, about 38 GB at peak:
@@ -475,6 +477,15 @@ at least 20% lower consequence error than action-blind and action-shuffled twins
 1-2 h reach Bob-omb Battlefield from power-on and deliberately land on the Chain Chomp post in at least half of 12 frozen
 new-seed trials, at least 25 points over M1, the untrained controller and the shuffled twin. Their odds: 70-75% controls,
 40% the day-one gate, 15% a star that day. Waiting on the SLAM and tracking measurements to choose the frontend.
+Perception facts so far (2026-10-16 morning, scratchpad `geo/`, `eg/`; telemetry for scoring only):
+- EmbeddingGemma 2 does not beat the fixed tokens on motion (best: vision-tower soft tokens, horizontal speed -0.015 /
+  -0.025 R2; vertical +0.11) and runs about 209 images/s on a 4090: not adopted.
+- AMB3R-SLAM on 320x240 game frames: camera ATE on 60 s windows 29-870 units (typical ~200, shift control 500-2,600), on
+  5 s windows median 10-170; long windows drift (2,890 over 300 s); 5-8 frames/s per sequence: a background teacher, not
+  a live 24-env frontend.
+- CoTracker3: not real time for 24 envs at 10 Hz (530-680 ms per tick); tracks over 3 frames give horizontal speed 0.50,
+  camera yaw change 0.70; per event the most pad-explained track is on Mario no more often than with shuffled pads
+  (18% vs 18%): Lakitu follows Mario, so the pad shows up as camera and world motion, as in first person.
 
 ## Kept facts (numbers in git history)
 - Slice 1 (accumulation): one permanent save per env, no wipes or timed relaunch, full stop/resume with durable frames,
