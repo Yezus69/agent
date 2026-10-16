@@ -53,6 +53,17 @@ Stars stay the only objective. Telemetry is scoring only.
   every tick), 300-1,500 units in 15 s: planner 48%, servo on the same estimate 67%, oracle 99.8%, shuffled 19%,
   random 20%; worse with distance (planner 18% at 1,000-1,500). Perceiving and carrying the target is the bottleneck.
   A recurrent target estimator trained end to end (8,000 steps) failed (137 units error at the first step).
+- Telemetry-free stack (no telemetry in any label or input; all from tracker labels and System 2 self boxes):
+  foot head (`labels/foot`, 1,320 System 2 labels): median 3.3 px ground, 2.1 px air, 1 ms for 24 envs; flow head
+  (`labels/flow`, CoTracker3 labels): 1.06 px per tick, a carried pixel drifts 3.4 / 5.5 / 9.8 px at 0.5 / 1 / 2 s;
+  pixel dynamics (`labels/dyn2/f2`: the surface point under the foot k ticks later, tracked back into frame t):
+  ground 1 s error 34-41% below both twins, 88% of the telemetry-trained model. Closed loop, frozen, new seeds
+  (`reach4.py`): 300-1,500 units in 15 s planner 76%, pixel servo 88%, action-blind 19%, shuffled target 23%, oracle
+  100%; 800-3,000 units in 30 s planner 77%, servo 65%, blind 8%, shuffled 13%, oracle 94%. Carry drift (median
+  20-38 px) is the remaining loss.
+- Practice (`practice.py`, moat escapes, 30 envs x 30 game-min): the planner with the experiment-trained model escapes
+  in 12.6 s median (random chunks 75 s, a servo never); a hand-set stall rule hurt (18 s); online fine-tuning showed
+  no gain in 30 min. Ledge practice with online telemetry-free labels (`ledge.py`) running.
 - System 2 pointing (`point/`): one pixel per frame correct 61%, plausible 15%, wrong 24%; with 15 s of history most
   failures fixed; layout errors (which door leads where) remain; p50 6-8 s. Self boxes on 320 own frames: foot point
   median 3 px on ground, 96-99% within one token cell, including the point below Mario in the air; useless underwater.
