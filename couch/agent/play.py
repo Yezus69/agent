@@ -308,52 +308,71 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
     return {"lives": lives, "ticks": tick}
 
 
-def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, device="cuda"):
-    from couch.agent.motor import Chunks, Planner
+def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, device="cuda"):
+    from couch.agent.motor import Asks, Chunks, Planner, Press
     run, dev, n = Path(run), torch.device(device), env.n
     run.mkdir(parents=True, exist_ok=True)
     eyes, rec, pool = Eyes(dev, env.frame_hw, batch_size=n), Recorder(run, n, film, 1, 8), ThreadPoolExecutor(8)
-    chunks = Chunks(n, env.factors, seed)
+    chunks, press, asks = Chunks(n, env.factors, seed), Press(n), Asks(n, dev, env.frame_hw)
     plan = Planner(n, chunks, samples)
     start = np.array(start_pad(env.factors))
     pads, hist = np.tile(start, (n, 1)), np.tile(start, (2, n, 1))
     tok3 = foot3 = None
     goal, has, close, left, turn, edge = torch.zeros(n, 2, device=dev), np.zeros(n, bool), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), [""] * n
-    press, pressing = np.full(n, -1), np.zeros(n, int)
     g = int(round(env.factors[0] ** 0.5))
     toward = {"left": (-1, 0), "right": (1, 0), "top": (0, 1), "bottom": (0, -1)}
-    stats = {"arrived": 0, "goals": 0, "plans": 0}
+    stats = {"arrived": 0, "goals": 0, "dropped": 0, "plans": 0}
     frames = env.step(pads).copy()
-    tick, t0, last = 0, time.time(), time.time()
+    d = env.dones()
+    tick, t0, last, started = 0, time.time(), time.time(), False
     try:
         while time.time() - t0 < minutes * 60 and not (run / "STOP").exists():
-            d = env.dones()
+            tel = env.telem() if watch is not None else None
+            pads[d] = start
+            hist[1] = pads
+            env.send(pads)
             jp = list(pool.map(jpeg, frames))
             patches, _ = eyes(frames)
+            has &= ~d
+            turn[d] = 0
+            press.reset(d)
+            asks.void(d)
+            for i in np.flatnonzero(d):
+                plan.best[i] = None
+                if pointer is not None:
+                    pointer.drop(i)
+            new = chunks.step().copy()
             if not bool(tokens.ready):
                 tokens.offer(patches)
             if bool(tokens.ready):
                 tok = tokens.encode(patches)
-                tok3 = tok[:, None].repeat(1, 3, 1, 1, 1) if tok3 is None else torch.cat([tok3[:, 1:], tok[:, None]], 1)
                 dm = torch.as_tensor(d, device=dev)
-                tok3 = torch.where(dm[:, None, None, None, None], tok[:, None], tok3)
-                f = foot(tok3)
+                tok3 = tok[:, None].repeat(1, 3, 1, 1, 1) if tok3 is None else torch.where(dm[:, None, None, None, None], tok[:, None], torch.cat([tok3[:, 1:], tok[:, None]], 1))
+                f = foot(tok3, torch.from_numpy(frames).to(dev))
                 foot3 = f[:, None].repeat(1, 3, 1) if foot3 is None else torch.where(dm[:, None, None], f[:, None], torch.cat([foot3[:, 1:], f[:, None]], 1))
                 prev = torch.as_tensor(hist.transpose(1, 0, 2), device=dev)
-                goal = flow.carry(goal[:, None], tok3[:, 1], tok3[:, 2], prev)[0][:, 0]
-            pads = chunks.step()
-            has &= ~d
+                moved, vis = flow.carry(torch.cat([goal[:, None], asks.pts], 1), tok3[:, 1], tok3[:, 2], prev)
+                goal = moved[:, 0]
+                asks.update(moved[:, 1:], vis[:, 1:])
             if pointer is not None:
                 pointer.offer(jp)
-                for i, a in enumerate(pointer(tick, ~has & (turn <= 0))):
+                for i, a in enumerate(pointer(tick, ~has & (turn <= 0), turn <= 0)):
                     if a is None:
                         continue
                     if a[0] == "edge":
                         has[i], turn[i], edge[i] = False, 15, a[1]
-                    else:
-                        goal[i] = torch.tensor([float(a[1]), float(a[2])], device=dev)
-                        has[i], close[i], left[i], turn[i], press[i] = True, 0, 300, 0, a[4]
-                        stats["goals"] += 1
+                        continue
+                    q = asks.map(i, a[1], a[2])
+                    if q is None:
+                        stats["dropped"] += 1
+                        continue
+                    goal[i] = q
+                    has[i], close[i], left[i], turn[i] = True, 0, 300, 0
+                    press.set(i, a[4])
+                    plan.best[i] = None
+                    stats["goals"] += 1
+                for i in np.flatnonzero(pointer.asked == tick):
+                    asks.seed(i)
             if tok3 is not None:
                 gap = (goal - foot3[:, -1, :2]).norm(dim=-1).cpu().numpy()
                 ground = (foot3[:, -1, 3] > 0.5).cpu().numpy()
@@ -364,33 +383,29 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                 has &= ~done
                 for i in np.flatnonzero(turn > 0):
                     dx, dy = toward.get(edge[i], (0, 1))
-                    pads[i] = start
-                    pads[i, 0] = (g // 2 + dy * (g // 2)) * g + g // 2 + dx * (g // 2)
+                    new[i] = start
+                    new[i, 0] = (g // 2 + dy * (g // 2)) * g + g // 2 + dx * (g // 2)
                 turn -= turn > 0
                 idx = list(np.flatnonzero(has))
                 if idx:
                     lock = learner.lock if learner is not None else contextlib.nullcontext()
                     with lock, torch.no_grad():
-                        pads[idx] = plan(dyn, idx, tok3[idx], prev[idx], foot3[idx], goal[idx])
+                        new[idx] = plan(dyn, idx, tok3[idx], prev[idx], foot3[idx], goal[idx])
                     stats["plans"] += len(idx)
-                near = has & (gap < 40) & (press >= 0) & (pressing == 0)
-                pressing[near] = 4
-                for i in np.flatnonzero(pressing > 0):
-                    pads[i, 1 + press[i]] = int(pressing[i] > 1)
-                press[near] = -1
-                pressing -= pressing > 0
+                press(new, has, gap)
                 if labels is not None:
-                    labels.step(flow, tok3, prev, f, torch.as_tensor(pads, device=dev))
-                    if learner is not None and not learner.is_alive() and labels.t > 50:
+                    labels.step(flow, tok3, prev, f, torch.as_tensor(new, device=dev), torch.as_tensor(d, device=dev))
+                    if learner is not None and not started and labels.t > 50:
                         learner.start()
+                        started = True
             if watch is not None:
-                watch(env.telem(), d, has, goal, foot3)
-            frames = env.step(pads).copy()
-            for i in range(n):
-                rec.add(i, tick, "", pads[i], jp[i])
+                watch(tel, d, has, goal, foot3)
             for i in np.flatnonzero(d):
                 rec.close(i, {"ticks": int(tick)})
-            hist = np.stack([hist[1], pads])
+            for i in range(n):
+                rec.add(i, tick, "", new[i], jp[i])
+            hist = np.stack([hist[1], new])
+            pads = new
             tick += 1
             if hz:
                 time.sleep(max(0.0, t0 + tick / hz - time.time()))
@@ -399,9 +414,16 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                 row = {"minutes": round((last - t0) / 60, 1), "tick": tick, "tps": round(tick * n / (last - t0), 1)} | stats
                 if learner is not None:
                     row |= {"learner_steps": learner.steps, "learner_loss": round(learner.loss, 4)}
+                    if save is not None:
+                        with learner.lock:
+                            state = {k: v.detach().cpu() for k, v in dyn.state_dict().items()}
+                        torch.save({"dyn": state, "steps": learner.steps}, Path(save).with_suffix(".tmp"))
+                        os.replace(Path(save).with_suffix(".tmp"), save)
                 if pointer is not None:
                     row |= pointer.s2.stats()
                 log(run, row)
+            frames = env.recv().copy()
+            d = env.dones()
     finally:
         if learner is not None:
             learner.stop = True

@@ -329,7 +329,11 @@ class Pointer:
                 f"- {round((t - u) / self.hz)} s ago: at {w}; sent to {g} ({r})" for u, w, g, r in self.memory[i])
         self.fut[i], self.asked[i] = (t, self.s2.ask(text, frames, schema=self.schema, effort=self.effort, key=f"point:{i}:{t}", scale=2)), t
 
-    def __call__(self, t, idle):
+    def drop(self, i):
+        self.fut[i] = None
+        self.ring[i].clear()
+
+    def __call__(self, t, idle, free=None):
         out = [None] * self.n
         for i in range(self.n):
             if self.fut[i] is not None and self.fut[i][1].done():
@@ -339,11 +343,12 @@ class Pointer:
                     a = f.result()
                 except Exception:
                     a = None
+                a = a if isinstance(a, dict) else None
                 self.answers.append({"env": i, "asked": int(t0), "t": int(t), "answer": a})
                 if a:
                     self.memory[i].append((t0, a.get("where", ""), a.get("target", ""), a.get("reach", "") + ("" if a.get("press", "none") == "none" else f", press {a.get('press')}")))
                 if a and isinstance(a.get("x"), int) and isinstance(a.get("y"), int):
                     out[i] = ("edge", a.get("edge", "top")) if a.get("reach") == "offscreen" else ("goal", min(self.hw[1] - 1, max(0, a["x"])), min(self.hw[0] - 1, max(0, a["y"])), a.get("reach"), self.buttons.index(a["press"]) if a.get("press") in self.buttons else -1)
-            if t - self.asked[i] >= self.every or (idle[i] and t - self.asked[i] >= self.gap):
+            if out[i] is None and (free is None or free[i]) and (t - self.asked[i] >= self.every or (idle[i] and t - self.asked[i] >= self.gap)):
                 self.ask(i, t)
         return out

@@ -194,6 +194,53 @@ class Planner:
         return seq[np.arange(len(idx)), b, 0]
 
 
+class Press:
+    def __init__(self, n):
+        self.want, self.left, self.btn = np.full(n, -1), np.zeros(n, int), np.zeros(n, int)
+
+    def set(self, i, b):
+        self.want[i], self.left[i] = b, 0
+
+    def reset(self, d):
+        self.want[d], self.left[d] = -1, 0
+
+    def __call__(self, pads, has, gap, radius=40):
+        go = has & (gap < radius) & (self.want >= 0) & (self.left == 0)
+        self.btn[go], self.left[go], self.want[go] = self.want[go], 4, -1
+        for i in np.flatnonzero(self.left > 0):
+            pads[i, 1 + self.btn[i]] = int(self.left[i] > 1)
+        self.left -= self.left > 0
+        return pads
+
+
+class Asks:
+    def __init__(self, n, dev, hw=(240, 320)):
+        self.grid, self.hw = GRID.to(dev), hw
+        self.pts, self.vis, self.live = self.grid[None].repeat(n, 1, 1), torch.ones(n, 300, device=dev), np.zeros(n, bool)
+
+    def seed(self, i):
+        self.pts[i], self.vis[i], self.live[i] = self.grid, 1.0, True
+
+    def void(self, d):
+        self.live[d] = False
+
+    def update(self, pts, vis):
+        self.pts, self.vis = pts, torch.minimum(self.vis, vis)
+
+    def map(self, i, x, y, radius=24.0):
+        if not self.live[i]:
+            return None
+        p = torch.tensor([float(x), float(y)], device=self.grid.device)
+        d = (self.grid - p).norm(dim=-1)
+        w = ((d < radius) & (self.vis[i] > 0.5)).float() / (d + 4)
+        if (w > 0).sum() < 2:
+            return None
+        q = p + (w[:, None] * (self.pts[i] - self.grid)).sum(0) / w.sum()
+        if not (0 <= q[0] < self.hw[1] and 0 <= q[1] < self.hw[0]):
+            return None
+        return q
+
+
 class Labels:
     def __init__(self, n, factors, dev, ring=3000, k=H):
         self.n, self.R, self.K, self.dev = n, ring, k, dev
@@ -201,35 +248,41 @@ class Labels:
         self.pad = torch.zeros(ring, n, len(factors), dtype=torch.long, device=dev)
         self.foot = torch.zeros(ring, n, 5, device=dev)
         self.y = torch.full((ring, n, k, 2), float("nan"), device=dev)
+        self.done = torch.zeros(ring, n, dtype=torch.bool, device=dev)
         self.live, self.traj = torch.zeros(k, n, 300, 2, device=dev), torch.zeros(k, k + 1, n, 300, 2, device=dev)
+        self.vis = torch.ones(k, k + 1, n, 300, device=dev)
         self.grid, self.t, self.launch = GRID.to(dev), 0, [-1] * k
 
-    def step(self, flow, tok3, prev, foot, pads):
+    def step(self, flow, tok3, prev, foot, pads, done=None):
         t, s, n, K = self.t, self.t % self.R, self.n, self.K
         self.tok[:, s], self.foot[s], self.pad[s] = tok3[:, 2], foot, pads
+        self.done[s] = False if done is None else done
         if t > 0:
-            moved, _ = flow.carry(self.live.permute(1, 0, 2, 3).reshape(n, K * 300, 2), tok3[:, 1], tok3[:, 2], prev)
+            moved, vis = flow.carry(self.live.permute(1, 0, 2, 3).reshape(n, K * 300, 2), tok3[:, 1], tok3[:, 2], prev)
             self.live = moved.view(n, K, 300, 2).permute(1, 0, 2, 3).contiguous()
+            vis = vis.view(n, K, 300).permute(1, 0, 2)
             for j in range(K):
-                if self.launch[j] >= 0 and 1 <= t - self.launch[j] <= K:
-                    self.traj[j, t - self.launch[j]] = self.live[j]
+                a = t - self.launch[j]
+                if self.launch[j] >= 0 and 1 <= a <= K:
+                    self.traj[j, a], self.vis[j, a] = self.live[j], torch.minimum(self.vis[j, a - 1], vis[j])
         slot = t % K
         if self.launch[slot] >= 0 and t - self.launch[slot] == K:
             self.finish(self.launch[slot], slot)
         g = self.grid[None].expand(n, -1, -1)
-        self.live[slot], self.traj[slot, 0], self.launch[slot] = g, g, t
+        self.live[slot], self.traj[slot, 0], self.vis[slot, 0], self.launch[slot] = g, g, 1.0, t
         self.t += 1
 
     def finish(self, s0, slot):
         f0, g = self.foot[s0 % self.R], self.grid[None]
         box = ((g[..., 0] - f0[:, None, 0]).abs() < 28) & (g[..., 1] > f0[:, None, 1] - 60) & (g[..., 1] < f0[:, None, 1] + 6)
+        cross = torch.stack([self.done[(s0 + j) % self.R] for j in range(1, self.K + 1)], 1).cummax(1).values
         for k in range(1, self.K + 1):
             fk, pk = self.foot[(s0 + k) % self.R], self.traj[slot, k]
             d = (pk - fk[:, None, :2]).norm(dim=-1)
-            cand = (d < 32) & (pk[..., 1] >= fk[:, None, 1] - 8) & ~box
+            cand = (d < 32) & (pk[..., 1] >= fk[:, None, 1] - 8) & ~box & (self.vis[slot, k] > 0.5)
             w = cand / (d + 4)
             est = fk[:, :2] + (w[..., None] * (g - pk)).sum(1) / w.sum(1, keepdim=True).clamp_min(1e-9) - f0[:, :2]
-            ok = (cand.sum(1) >= 2) & (fk[:, 2] >= 0.5) & (f0[:, 2] >= 0.5) & (fk[:, 3] >= 0.5)
+            ok = (cand.sum(1) >= 2) & (fk[:, 2] >= 0.5) & (f0[:, 2] >= 0.5) & (fk[:, 3] >= 0.5) & ~cross[:, k - 1]
             self.y[s0 % self.R, :, k - 1] = torch.where(ok[:, None], est, torch.full_like(est, float("nan")))
 
 
@@ -252,7 +305,7 @@ class Learner(threading.Thread):
             e = torch.as_tensor(self.envs, device=dev)[torch.randint(0, len(self.envs), (self.batch,), device=dev)]
             y = L.y[t % R, e]
             m = torch.isfinite(y[..., 0])
-            keep = m.any(1)
+            keep = m.any(1) & ~L.done[(t - 1) % R, e] & ~L.done[t % R, e]
             t, e, y, m = t[keep], e[keep], y[keep], m[keep]
             if len(t) < 16:
                 time.sleep(0.02)

@@ -31,10 +31,12 @@ class Route:
         self.best = np.maximum(self.best, s)
         if self.t % 50 == 0:
             self.trace.append(s.tolist())
+            self.save()
         self.t += 1
 
     def save(self):
-        json.dump({"best": self.best.tolist(), "trace": self.trace}, open(self.run / "route.json", "w"))
+        json.dump({"tick": self.t, "best": self.best.tolist(), "trace": self.trace}, open(self.run / "route.tmp", "w"))
+        os.replace(self.run / "route.tmp", self.run / "route.json")
 
 
 def main():
@@ -49,6 +51,7 @@ def main():
     ap.add_argument("--point", type=int, default=1)
     ap.add_argument("--objective", default="Behind Chain Chomp's Gate: in Bob-omb Battlefield, ground-pound Chain Chomp's post three times to open the gate and get the star.")
     ap.add_argument("--learn", type=int, default=0)
+    ap.add_argument("--resume", type=int, default=1, help="load the online-learned dynamics from <run>/dyn.pt if present")
     ap.add_argument("--film", type=int, default=6)
     a = ap.parse_args()
     from couch.adapter.fleet import make
@@ -66,7 +69,7 @@ def main():
     cfg = load("sm64")
     buttons = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
     env = make(a.envs, run / "sims", a.seed, shards=min(8, a.envs), buttons=buttons, gpus=(0,))
-    s2 = None
+    s2 = route = None
     try:
         tokens = Tokens().to(dev)
         tokens.load_state_dict({k[7:]: v for k, v in torch.load(a.tokens, map_location="cpu", weights_only=False)["net"].items() if k.startswith("tokens.")})
@@ -74,6 +77,8 @@ def main():
         foot.load_state_dict(torch.load(f"{a.heads}/foot/foot_head.pt", map_location=dev))
         flow.load_state_dict(torch.load(f"{a.heads}/flow/flow_head.pt", map_location=dev))
         dyn.load_state_dict(torch.load(f"{a.heads}/dyn2/f2_full.pt", map_location=dev))
+        if a.resume and (run / "dyn.pt").exists():
+            dyn.load_state_dict(torch.load(run / "dyn.pt", map_location=dev)["dyn"])
         pointer = None
         if a.point:
             s2 = S2(model="gpt-6.1-sol", effort="medium", workers=8, timeout=120.0, log=str(run / "s2_raw.jsonl"))
@@ -83,13 +88,14 @@ def main():
             labels = Labels(a.envs, env.factors, dev)
             learner = Learner(dyn, labels, range(a.envs))
         route = Route(run, a.envs)
-        out = drive(env, run, a.minutes, tokens, foot, flow, dyn, pointer, labels, learner, seed=a.seed, film=a.film, hz=a.hz, watch=route)
-        route.save()
+        out = drive(env, run, a.minutes, tokens, foot, flow, dyn, pointer, labels, learner, seed=a.seed, film=a.film, hz=a.hz, watch=route, save=run / "dyn.pt" if a.learn else None)
         if pointer is not None:
             json.dump(pointer.answers, open(run / "answers.json", "w"))
         json.dump(out | {"best_stage": route.best.tolist()}, open(run / "meta.json", "w"), indent=1)
         print(json.dumps(out | {"best_stage": route.best.tolist()}), flush=True)
     finally:
+        if route is not None:
+            route.save()
         env.close()
         if s2 is not None:
             s2.close()

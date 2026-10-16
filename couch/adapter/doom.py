@@ -100,6 +100,9 @@ def _views(fb, tb, ab, db, n):
     return np.frombuffer(fb, np.uint8).reshape(n, 240, 320, 3), np.frombuffer(tb, TELEM), np.frombuffer(ab, np.int32).reshape(n, -1), np.frombuffer(db, np.bool_)
 
 
+FAILS = (vzd.ViZDoomUnexpectedExitException, vzd.ViZDoomIsNotRunningException, vzd.ViZDoomErrorException, vzd.SharedMemoryException, vzd.MessageQueueException)
+
+
 def _work(lo, hi, n, run_dir, seed, cfg, buttons, bufs, conn):
     kill_children_with_parent(signal.SIGTERM)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
@@ -112,11 +115,24 @@ def _work(lo, hi, n, run_dir, seed, cfg, buttons, bufs, conn):
             frames[i], telem[i] = g.frame(), g.row()
         first = True
         conn.send(time.perf_counter() - t0)
+        restarts = 0
         while conn.recv() is not None:
             now = time.perf_counter()
-            for i, g in zip(range(lo, hi), games):
-                dones[i] = g.step(acts[i]) or first
-                frames[i], telem[i] = g.frame(), g.row()
+            for j, i in enumerate(range(lo, hi)):
+                try:
+                    dones[i] = games[j].step(acts[i]) or first
+                    frames[i], telem[i] = games[j].frame(), games[j].row()
+                except FAILS as error:
+                    print(f"doom game {i} failed ({error!r}); restarting in place", flush=True)
+                    old = games[j]
+                    try:
+                        old.close()
+                    except Exception:
+                        pass
+                    restarts += 1
+                    games[j] = Doom(seed + (i << 16) + restarts, cfg, buttons, Path(run_dir) / f"sim{i}" / "_vizdoom.ini")
+                    games[j].match, games[j].life = old.match + 1, old.life + 1
+                    frames[i], telem[i], dones[i] = games[j].frame(), games[j].row(), True
             first = False
             conn.send(time.perf_counter() - now)
     finally:
