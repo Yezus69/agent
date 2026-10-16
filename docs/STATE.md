@@ -426,6 +426,23 @@ Kill: the same guards as M1.
   building on branch `phi`, Astra attacking): a learned potential on System 2's labels paid as gamma*P(next) - P(now) on
   every tick, the potential-based form Astra and Sol asked for on 2026-10-04.
 
+## Steering exploration toward the objective (design 2026-10-16 05:15; Astra and an Opus agent blind, both (a))
+- Potential shaping cannot steer: with the potential alone in a stream, Q = V = -P for every policy, so the advantage is
+  zero (Astra, checked with the production credit()). It only speeds learning through critic error. The prog-stream
+  shaping on branch `phi` will not be merged; its potential network (trained on System 2's togo labels) is kept.
+- Chosen: the potential only ranks remembered novelty cells when choosing frame goals. Pick weight (1+count)^-1/2 *
+  (1+fails)^-1/2 * Phi((p_now - p_cell) / (sqrt(2) sigma)), sigma = the potential's held-out error. Every pick and its
+  outcome (togo drop, arrival, stars) is logged, so a selector learned from outcomes and anchored to task return can
+  replace the formula (Astra: credit the choice over the whole attempt, never per pad). No reward changes. Control:
+  half the goal envs use the potential shuffled across cells.
+- Facts from the code (Opus): `pick` is a local count frontier with no objective term; frame goals end by proximity or
+  a 600-tick timeout; the learner's kind-1 goals are uniform over cells, not the picks; M1 ran without `--goals`.
+- Offline gates before any build (scratchpad `steer/`): (1) the potential ranks Bob-omb cells closer than courtyard
+  cells, AUC at least 0.8, shuffled about 0.5; (2) from M1's courtyard ticks, the potential-weighted rule puts at least
+  2x the pick mass on castle-inside and Bob-omb cells of both today's rule and the shuffled potential; (3) at least 20%
+  of picks are reached within 600 ticks in M1's own trajectories. Weakest points (both): getting back (frame goals
+  followed 21-33% earlier) and place rather than action (selection can bring Mario to the post, not make him hit it).
+
 ## Kept facts (numbers in git history)
 - Slice 1 (accumulation): one permanent save per env, no wipes or timed relaunch, full stop/resume with durable frames,
   star-only signed ledger with teacher-confirmed claims; verified live.
