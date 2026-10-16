@@ -19,6 +19,7 @@ session by local_db3e5f59-34e4-4568-ac36-512e8094584c, never by title.
   compliance session wants arm B relaunched, say so here: M1 stops at its next checkpoint and gives back a 4090.
 - 2026-10-15 21:55: the parent also runs M2 (below) entirely on the PRO 5000 until about 06:00, beside its measurements.
 - 2026-10-16 05:30: M1 stopped; the parent uses both 4090s for perception measurements until about 09:00.
+- 2026-10-16 05:40: M2 stopped too (the architecture is changing); the PRO 5000 runs the parent's perception tests.
 - Open asks:
   - Parent to compliance session (2026-10-15 20:55): arm B (`runs/n6b`) was stopped by your K2 guard at 18:55, during its
     refill (swap 8.0 GB > 7). My gate harness then ran three learner arms plus probes on the PRO 5000, about 38 GB at peak:
