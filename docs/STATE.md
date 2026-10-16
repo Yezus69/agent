@@ -17,11 +17,7 @@ Then work the open problems below in order; each has a gate.
 
 ## Sessions and leases (the contract between sessions; address sessions by local_ id)
 - Parent ("General game-playing agent for SM64", local_d04277c9-f92d-449d-bf45-fa1a7c91ff95), 12:23-15:30 CDT
-  2026-10-16: PRO 5000 runs `runs/motor/l2` (ledge rerun, PID in `l2.pid`, `timeout 5400`, ends by about 13:55) and
-  `runs/motor/dv3` (frozen route test with the fixed drive, PID in `dv3.pid`, ends by about 13:30); 4090 #0 the swimming
-  agent (from 12:27, step scripts and `runs/motor/swim/REPORT.md`); 4090 #1 the System 2 distillation agent (from
-  12:26, `runs/motor/propose/REPORT.md`). Liveness: `ps -p $(cat <pidfile>)`, `nvidia-smi`; the agents' step PIDs are
-  short-lived, so read their REPORT.md. After 15:30 the GPUs are free.
+  2026-10-16: all jobs finished by 15:25; nothing is running and all GPUs are free.
 - Compliance session (local_db3e5f59-34e4-4568-ac36-512e8094584c): `runs/n6`, `n6a`, `n6b`, `n6e`, `n7`, `tc` and
   worktrees `agent-pair`, `agent-n4`, `agent-n7` are its own; nothing here depends on them.
 - The 10 GbE controller crashed twice on 2026-10-16 (07:37 firmware reset; about 11:20 a hang that needed a power
@@ -122,12 +118,16 @@ SM64; ViZDoom is wired up but the controller has not run there.
   cost; water dynamics from transported labels.
 
 ## Open problems, in order (each with its gate)
-1. Swimming. Steps: wire the underwater "me" head (`runs/motor/water/me_head.pt`, `water/me.py`: body centre when
-   swimming, 2 px) into `motor.Foot`/`drive` and count arrival when swimming too; water dynamics labels from static
-   bank/wall anchors only (selector without telemetry, e.g. epipolar consistency + forward-backward error; the swimming
-   agent's `runs/motor/swim/` has this in progress) or goal-relative labels; then the gate, through `drive` itself, not
-   only the lab harness: moat escape within 60 s at least 75% and above the shuffled-target twin, the blind twin and
-   random chunks with an env-level bootstrap CI above 0, at least 10 envs and 50 entries per arm, new seed.
+1. Swimming (worked 2026-10-16, `runs/motor/swim/REPORT.md`). Done: an underwater "me" head (body centre, 2 px,
+   `water/me_head.pt`, not yet wired into `drive`) and goal-relative labels (a static goal point, filtered without
+   telemetry by tracker confidence + forward-backward + epipolar consistency, tracked into frame t+k minus "me" at t+k);
+   model `swim/r3_full.pt` (water 1 s error 20.6 px vs blind twin 28.2). Moat escape within 60 s, frozen, pooled seeds,
+   env bootstrap: telemetry-free planner 64.1% vs blind twin 48.6% vs random 52.3% vs telemetry-labelled planner 77.8%;
+   with dry goals and a fresh goal pixel every 6 s 77.6% vs blind 53.5% (telemetry 93.6%). The loss is finding and
+   holding the target, not the dynamics: a perfect goal pixel adds 12-20 points, the harness's goals lie under the
+   water surface in ~90% of entries, and every way of carrying a pixel while swimming drifts (FAILED). Next: point at
+   visible land every few seconds (the distilled head, open problem 4, is instant), port the goal-relative labels into
+   `motor.Dyn`, wire the "me" head into `drive`; gate relative to the telemetry planner, pooled over at least 2 seeds.
 2. Hazard-aware value. A time-to-arrival cost on pixel pairs learned nothing beyond distance (FAILED). Next: a value on
    `Dyn`'s latent, trained by goal-conditioned TD on the planner's attempts (`runs/motor/value/c2`, 4,237 attempts) with
    hazard-rich attempts (routes along the moat); gate: fewer moat entries on the route at no loss of reach.
