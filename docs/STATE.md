@@ -486,6 +486,31 @@ Perception facts so far (2026-10-16 morning, scratchpad `geo/`, `eg/`; telemetry
 - CoTracker3: not real time for 24 envs at 10 Hz (530-680 ms per tick); tracks over 3 frames give horizontal speed 0.50,
   camera yaw change 0.70; per event the most pad-explained track is on Mario no more often than with shuffled pads
   (18% vs 18%): Lakitu follows Mario, so the pad shows up as camera and world motion, as in first person.
+- System 2 pointing (gpt-6.1-sol, one pixel per frame, 80 answers on route frames, scratchpad `point/`): 61% correct, 15%
+  plausible, 24% wrong; 5-8 px on a visible door or painting; wrong mostly when no landmark is in view (and the same wrong
+  answer twice). With 15 s of history (3 earlier frames) the failed frames go from 1/12/19 to 16/9/6 correct/plausible/
+  wrong; layout mistakes (which door leads where) remain: those need the agent's own place memory. p50 latency 6-8 s.
+- Synthesis (workflow `geometric-agent-facts`): no SLAM teacher (fails underwater, where the agent spends 56-62% of
+  ticks; scale varies 7x across levels); CoTracker3 offline as the motion teacher; System 2 boxes the controlled
+  character; goals are relations to tracked entities; the decisive day-one test is closed-loop reach from frozen weights.
+
+## Controls from 20 minutes of experiments (2026-10-16 morning, scratchpad `motor/`)
+- Experiment data `motor/b1`: 24 envs x 18,000 ticks from power-on of pure coherent random chunks (`babble.py`: a stick
+  cell held 2-25 ticks, log-uniform; buttons off / held / tapped), 6.5 wall-minutes. 53% of ticks underwater (the moat),
+  31% on ground, 8% in the air; Mario walks into the castle 6% of the time.
+- Dynamics (`f1.py`: 3 token grids + 2 issued pads + the next 20 pads -> Mario's and the camera's displacement in the
+  camera frame at 2/5/10/20 ticks; telemetry displacement as a perfect-teacher label for now). Trained on the first
+  12,000 ticks of 18 envs, tested on 6 held-out envs at stick changes. On ground at 1 s: error 58% below both the
+  action-blind and the pad-shuffled twin (0.39 vs 0.92 / 0.91), direction right 92% (within 45 degrees 79% vs 43%),
+  R2 0.63 vs -0.12. In the air 34% below. Underwater nothing predicts 1 s displacement (R2 0.07 even from true state).
+  The same model fed Mario's true state instead of tokens is only slightly better on ground (0.32): perception of state
+  is not what limits learning the controls; on dithered own-policy data (night intervention set) pads lowered the
+  error by 4% only, so experiments, not ticks, are what teach the controls.
+- Closed loop with the target's offset from telemetry (an oracle-perception diagnostic, not a result): a random-shooting
+  planner over 256 chunk sequences with this model reaches targets 300-1,500 units away 103/103 (median 1.1 s), the
+  same planner with the action-blind model 1/15, shuffled targets 6/17, random chunks 3/15; a direction servo 109/110.
+  On open ground steering is easy once the target's geometry is known; the open problems are perceiving that geometry
+  from pixels (the pixel-to-offset head, being trained by hindsight) and precision (jumps, landing on the post).
 
 ## Kept facts (numbers in git history)
 - Slice 1 (accumulation): one permanent save per env, no wipes or timed relaunch, full stop/resume with durable frames,
