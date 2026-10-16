@@ -37,8 +37,11 @@ and all of dv1 and 5/6 of dv2 ended outside. The earlier lab script `rt3` (3 pla
 castle and the course in 1 of 3 planner envs. System 2 placed Mario in the moat in 30% (rt3), 51% (dv1) and 64% (dv2)
 of its answers; only 9-13% of its on-screen targets were reached in dv1/dv2, and 42-56% of its answers were off-screen
 edges. Those drive runs had bugs found afterwards (pad timing one tick off from training, System 2's pixels applied to
-a frame 6-8 s newer than the one it saw, the press field overwriting the stick); all are fixed (commit 22f12b6) and
-`dv3` re-measures frozen. What stops a star: swimming, the castle layout, holding the target, and nothing yet for
+a frame 6-8 s newer than the one it saw, the press field overwriting the stick); all are fixed (commit 22f12b6). The frozen rerun with the fixes (`dv3`, same seed) is
+worse in a revealing way: 2/6 castle, 0/6 course, and 359 of 392 usable System 2 answers were dropped because the area
+it pointed at had left the view during its 6-8 s latency (the waiting env plays random chunks that swing the camera),
+so the planner ran on only 10% of env-ticks. The stale-pixel bug had hidden this. `dv4` tests holding the neutral pad
+while an answer is pending (`--still 1`). What stops a star: swimming, the castle layout, holding the target, and nothing yet for
 precise relations (land on the post, pound it). Learning from practice is not shown. Everything was measured on
 SM64; ViZDoom is wired up but the controller has not run there.
 

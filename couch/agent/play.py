@@ -308,7 +308,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
     return {"lives": lives, "ticks": tick}
 
 
-def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, device="cuda"):
+def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=False, device="cuda"):
     from couch.agent.motor import Asks, Chunks, Planner, Press
     run, dev, n = Path(run), torch.device(device), env.n
     run.mkdir(parents=True, exist_ok=True)
@@ -373,6 +373,9 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     stats["goals"] += 1
                 for i in np.flatnonzero(pointer.asked == tick):
                     asks.seed(i)
+                if still:
+                    wait = ~has & (turn <= 0) & np.array([f is not None for f in pointer.fut])
+                    new[wait] = start
             if tok3 is not None:
                 gap = (goal - foot3[:, -1, :2]).norm(dim=-1).cpu().numpy()
                 ground = (foot3[:, -1, 3] > 0.5).cpu().numpy()

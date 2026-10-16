@@ -51,6 +51,7 @@ def main():
     ap.add_argument("--point", type=int, default=1)
     ap.add_argument("--objective", default="Behind Chain Chomp's Gate: in Bob-omb Battlefield, ground-pound Chain Chomp's post three times to open the gate and get the star.")
     ap.add_argument("--learn", type=int, default=0)
+    ap.add_argument("--still", type=int, default=0, help="hold the neutral pad while a System 2 answer is pending and no goal is held")
     ap.add_argument("--resume", type=int, default=1, help="load the online-learned dynamics from <run>/dyn.pt if present")
     ap.add_argument("--film", type=int, default=6)
     a = ap.parse_args()
@@ -88,7 +89,7 @@ def main():
             labels = Labels(a.envs, env.factors, dev)
             learner = Learner(dyn, labels, range(a.envs))
         route = Route(run, a.envs)
-        out = drive(env, run, a.minutes, tokens, foot, flow, dyn, pointer, labels, learner, seed=a.seed, film=a.film, hz=a.hz, watch=route, save=run / "dyn.pt" if a.learn else None)
+        out = drive(env, run, a.minutes, tokens, foot, flow, dyn, pointer, labels, learner, seed=a.seed, film=a.film, hz=a.hz, watch=route, save=run / "dyn.pt" if a.learn else None, still=bool(a.still))
         if pointer is not None:
             json.dump(pointer.answers, open(run / "answers.json", "w"))
         json.dump(out | {"best_stage": route.best.tolist()}, open(run / "meta.json", "w"), indent=1)
