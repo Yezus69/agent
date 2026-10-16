@@ -14,6 +14,9 @@ session by local_db3e5f59-34e4-4568-ac36-512e8094584c, never by title.
   about 02:00; offline measurements and benches only, no live training run without a line here first. Merged into
   review 2026-10-15 afternoon: `credit` (the credit fix) and `mem` (the lifetime store); main-tree launchers must drop
   `--ring-device` and set `--cap` to fit the free disk (each store reserves its full size at start).
+- 2026-10-15 21:45: the pair's chain ended at 18:55 (arm A complete, arm B stopped by K2) and the 4090s were idle, so the
+  parent takes both for run M1 (below) until about 06:00; the PRO 5000 runs the parent's offline measurements. If the
+  compliance session wants arm B relaunched, say so here: M1 stops at its next checkpoint and gives back a 4090.
 - Open asks:
   - Parent to compliance session (2026-10-15 20:55): arm B (`runs/n6b`) was stopped by your K2 guard at 18:55, during its
     refill (swap 8.0 GB > 7). My gate harness then ran three learner arms plus probes on the PRO 5000, about 38 GB at peak:
@@ -347,6 +350,34 @@ agent; my position written first), then cross rounds on each result; answers in 
 Then: a permanent memory of judged successes (rare skills expire with the ring today), one goal space for phrases and
 remembered frames, flagged random interventions so a world model can learn action effects (the gate's leak), and a
 local thinker distilled from the review archive.
+
+## Run M1 (pre-registered 2026-10-15 21:45; `runs/m1/launch.sh`, guard `runs/m1/watch.py`)
+The mainline: everything merged today in one run that keeps training. Code f80441e, frozen in worktree `agent-m1`:
+- the credit fix;
+- the world model, always on and causally aligned;
+- the lifetime store, cap 600k ticks per env, about 0.66 TB reserved;
+- told rows and compliance at their defaults.
+
+Setup:
+- State: n6a's final state (the credit fix trained 4 h from n4's 09:02 state, `--dyn 0`). Its legacy ring migrates into
+  the store, with about 35 min of refill.
+- n6a's arguments, seed 804, 2 task envs, 6 rotated-command envs, System 2 on with 4 reviews in flight (n6a used 8 and
+  spent about 17 points of the weekly budget in 4 h; the meter is at 38).
+- 480 play-minutes, games on cuda 0, learner on cuda 1.
+
+Expected (odds in brackets):
+1. The belief relearns motion under the permanent world model [60%]. Probed on hourly checkpoints with the gate harness
+   (`scratchpad/gate/probe.py`, ring envs 16-23 and the intervention set), its increment over 10 lags of pads on 2-tick
+   height change rises from n6a's level (about 0.015) to at least 0.05 by hour 4 and keeps rising (n1's network: 0.114).
+2. In-run behaviour does not fall below n6a's same clock hours: time in the course and bridge entries per hour [70%].
+3. Stick entropy stops rising [40%].
+
+Kill (watch.py):
+- a traceback;
+- available RAM below 15 GB or swap above 7 GB;
+- System 2 weekly use at 80;
+- 10 consecutive minutes with GRU saturation above 0.05, belief rank below 400 or dormant actor above 0.2;
+- by hand: own-env course time below 0.05 for two consecutive hours while n6a's same hours were not.
 
 ## Kept facts (numbers in git history)
 - Slice 1 (accumulation): one permanent save per env, no wipes or timed relaunch, full stop/resume with durable frames,
