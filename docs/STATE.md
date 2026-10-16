@@ -172,3 +172,7 @@ SM64; ViZDoom is wired up but the controller has not run there.
 - Background learner threads must start after the encoder's CUDA graph is captured (about tick 50).
 - Never `pgrep -f` in a waiter whose own command line contains the pattern; wait on PIDs or files.
 - `test_close_sends_quit_and_releases` (SM64 adapter) is flaky, about 1 run in 6.
+- Disk: the legacy lifetime store (`replay.Replay`) preallocates its whole `--cap` at launch (about 46 KB per env-tick:
+  a fixed 24.6 KB JPEG slot for JPEGs that average 12.9 KB, 19.2 KB of tokens, 2.5 KB of vectors); M1 and M2 reserved
+  623 GB each, and arms that copied whole stores added 211 GB. Before reusing it in the new controller: grow files as
+  data arrives, store JPEGs at their real size, share one store across arms, and purge after each verdict.
