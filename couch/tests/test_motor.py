@@ -168,3 +168,78 @@ def test_the_proposer_points_at_once_and_turns_edges_into_edge_answers():
     out = p(0, np.array([True, True]))
     assert out[0] == ("goal", 88.0, 24.0, "walk", -1) and out[1] == ("edge", "top")
     assert p(1, np.array([True, True])) == [None, None]
+
+
+def test_twohot_targets_interpolate_in_log_time_and_cap_at_never():
+    from couch.agent.motor import BINS, Dyn, twohot
+    d = Dyn(FACT)
+    t = twohot(torch.tensor([15.0, 2560.0, 5000.0, float("inf")]), d.bins)
+    assert torch.allclose(t.sum(1), torch.ones(4))
+    assert abs(float(t[0, 0]) - 0.415) < 0.01 and abs(float(t[0, 1]) - 0.585) < 0.01
+    assert float(t[1, len(BINS) - 1]) == 1.0 and float(t[2, -1]) == 1.0 and float(t[3, -1]) == 1.0
+
+
+def test_dyn_scores_candidate_chunks_by_predicted_time_to_a_frame_goal():
+    from couch.agent.motor import Chunks, Dyn, Planner
+    d = Dyn(FACT).eval()
+    tok3 = torch.zeros(2, 3, 15, 20, 64, dtype=torch.int8)
+    foot3 = torch.tensor([[160.0, 200.0, 1, 1, 0]]).repeat(2, 3, 1)
+    prev = torch.zeros(2, 2, 9, dtype=torch.long)
+    prev[..., 0] = 12
+    psi = d.goal(tok3, foot3)
+    assert psi.shape == (2, 256)
+    futs = torch.as_tensor(Chunks(2, FACT, 0).seq(8))[None].repeat(2, 1, 1, 1)
+    pix, cost = d.rollout(tok3, prev, foot3, futs, psi)
+    assert pix.shape == (2, 8, 20, 2) and cost.shape == (2, 8) and (cost > 0).all()
+    t, never = d.ticks(d.reach(d.init(tok3, torch.zeros(2, 82), foot3), psi))
+    assert t.shape == (2,) and (t > 0).all() and (never >= 0).all() and (never <= 1).all()
+    p = Planner(2, Chunks(2, FACT, 1), samples=16)
+    pads = p(d, [0, 1], tok3, prev, foot3, torch.zeros(2, 2), psi, np.array([True, False]))
+    assert pads.shape == (2, 9)
+
+
+def test_store_writes_finished_rows_with_their_own_counters_and_reopens(tmp_path):
+    from couch.agent.motor import Labels, Store
+    n, dev = 2, torch.device("cpu")
+    L = Labels(n, FACT, dev, ring=64, k=20)
+    flow = Shift(torch.tensor([-2.0, 0.0]))
+    tok3 = torch.zeros(n, 3, 15, 20, 64, dtype=torch.int8)
+    st = Store(tmp_path / "store", n, FACT, stride=2)
+    for t in range(60):
+        L.step(flow, tok3, None, torch.tensor([[160.0, 180.0, 1, 1, 0]]).repeat(n, 1), torch.full((n, 9), t, dtype=torch.long), torch.tensor([t == 0, False]))
+        st.step(L, count=np.full((n, 4), t), tick=t)
+    assert st.rows == 20 and st.view("tok").shape == (20, n, 15, 20, 64)
+    assert st.view("tick")[:3, 0].tolist() == [0, 2, 4] and st.view("count")[:3, 0, 0].tolist() == [0, 2, 4] and st.view("pad")[:3, 0, 0].tolist() == [0, 2, 4]
+    assert st.view("flag")[0].tolist() == [1, 0] and st.view("flag")[1:].sum() == 0
+    y = st.view("y")[2, 0].astype(np.float32)
+    assert np.allclose(y[:, 0], [10, 20, 30, 40]) and np.allclose(y[:, 1], 0)
+    st.close()
+    again = Store(tmp_path / "store", n, FACT, stride=2)
+    assert again.rows == 20
+    again.close()
+
+
+def test_study_pairs_never_straddle_a_death_or_an_episode_start(tmp_path):
+    from couch.agent.motor import Dyn, Labels, Store, Study
+    n, dev = 2, torch.device("cpu")
+    L = Labels(n, FACT, dev, ring=512, k=20)
+    flow = Shift(torch.tensor([-2.0, 0.0]))
+    st = Store(tmp_path / "store", n, FACT)
+    for t in range(400):
+        tok3 = torch.zeros(n, 3, 15, 20, 64, dtype=torch.int8)
+        L.step(flow, tok3, None, torch.tensor([[160.0, 180.0, 1, 1, 0]]).repeat(n, 1), torch.zeros(n, 9, dtype=torch.long), torch.tensor([t == 0 or t == 300, t == 0]))
+        st.step(L, count=np.array([[0, 0, 4 if t < 200 else 3, 8]] * n), tick=t)
+    s = Study(Dyn(FACT), st, "cpu", batch=64, kmax=300, deaths=True)
+    s.refresh()
+    assert s.rows == 380 and s.ep[-1].tolist() == [2, 1] and s.dead[-1].tolist() == [1, 1]
+    t, e, tg, k = s.sample(4000)
+    fin = np.isfinite(k)
+    assert len(t) > 100 and (tg[fin] - t[fin] == k[fin]).all()
+    assert (~fin == ((t < 202) & (tg >= 202))).all()
+    assert not ((e == 0) & (t < 300) & (tg >= 300)).any()
+    s.start()
+    import time
+    time.sleep(6)
+    s.stop = True
+    s.join(10)
+    assert s.steps >= 1

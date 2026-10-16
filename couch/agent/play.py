@@ -308,8 +308,8 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
     return {"lives": lives, "ticks": tick}
 
 
-def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, device="cuda"):
-    from couch.agent.motor import Asks, Chunks, Planner, Press
+def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, store=None, reader=None, study=None, device="cuda"):
+    from couch.agent.motor import Asks, Chunks, Planner, Press, onehot
     run, dev, n = Path(run), torch.device(device), env.n
     run.mkdir(parents=True, exist_ok=True)
     eyes, rec, pool = Eyes(dev, env.frame_hw, batch_size=n), Recorder(run, n, film, 1, 8), ThreadPoolExecutor(8)
@@ -319,6 +319,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
     pads, hist = np.tile(start, (n, 1)), np.tile(start, (2, n, 1))
     tok3 = foot3 = None
     goal, has, close, left = torch.zeros(n, 2, device=dev), np.zeros(n, bool), np.zeros(n, int), np.zeros(n, int)
+    psi, frame = torch.zeros(n, dyn.h0.out_features, device=dev), np.zeros(n, bool)
     H, W = env.frame_hw
     rim = {"left": (0.0, H / 2), "right": (W - 1.0, H / 2), "top": (W / 2, 0.0), "bottom": (W / 2, H - 1.0)}
     stats = {"arrived": 0, "goals": 0, "dropped": 0, "plans": 0}
@@ -355,23 +356,30 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                 asks.update(moved[:, 1:], vis[:, 1:])
             if pointer is not None:
                 pointer.offer(jp)
-                pointer.tok3 = tok3
+                pointer.tok3, pointer.foot3 = tok3, foot3
                 for i, a in enumerate(pointer(tick, ~has)):
                     if a is None:
                         continue
                     if a[0] == "edge":
                         x, y = rim[a[1]]
                         goal[i] = torch.tensor([x, y], device=dev)
-                        has[i], close[i], left[i] = True, 0, 15
+                        has[i], frame[i], close[i], left[i] = True, False, 0, 15
                         press.set(i, -1)
                         plan.best[i] = None
+                        continue
+                    if a[0] == "frame":
+                        psi[i] = a[1]
+                        has[i], frame[i], close[i], left[i] = True, True, 0, a[2]
+                        press.set(i, -1)
+                        plan.best[i] = None
+                        stats["goals"] += 1
                         continue
                     q = torch.tensor([a[1], a[2]], device=dev) if getattr(pointer, "instant", False) else asks.map(i, a[1], a[2])
                     if q is None:
                         stats["dropped"] += 1
                         continue
                     goal[i] = q
-                    has[i], close[i], left[i] = True, 0, 300
+                    has[i], frame[i], close[i], left[i] = True, False, 0, 300
                     press.set(i, a[4])
                     plan.best[i] = None
                     stats["goals"] += 1
@@ -381,24 +389,40 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     wait = ~has & np.array([f is not None for f in pointer.fut])
                     new[wait] = start
             if tok3 is not None:
+                lock = learner.lock if learner is not None else study.lock if study is not None else contextlib.nullcontext()
                 gap = (goal - foot3[:, -1, :2]).norm(dim=-1).cpu().numpy()
                 ground = (foot3[:, -1, 3] > 0.5).cpu().numpy()
-                close = np.where(has & (gap < 12) & ground, close + 1, 0)
+                near = has & (gap < 12) & ground
+                fi = np.flatnonzero(has & frame)
+                if len(fi):
+                    with lock, torch.no_grad():
+                        p2 = torch.cat([onehot(prev[fi, 0], dyn.factors), onehot(prev[fi, 1], dyn.factors)], -1)
+                        t, never = dyn.ticks(dyn.reach(dyn.init(tok3[fi], p2, foot3[fi]), psi[fi]))
+                    near[fi] = ((t < 10) & (never < 0.5)).cpu().numpy()
+                close = np.where(near, close + 1, 0)
                 left -= has
                 done = has & ((close >= 3) | (left <= 0))
                 stats["arrived"] += int((close >= 3).sum())
                 has &= ~done
+                frame &= has
                 idx = list(np.flatnonzero(has))
                 if idx:
-                    lock = learner.lock if learner is not None else contextlib.nullcontext()
                     with lock, torch.no_grad():
-                        new[idx] = plan(dyn, idx, tok3[idx], prev[idx], foot3[idx], goal[idx])
+                        new[idx] = plan(dyn, idx, tok3[idx], prev[idx], foot3[idx], goal[idx], psi[idx] if frame[idx].any() else None, frame[idx])
                     stats["plans"] += len(idx)
                 press(new, has, gap)
                 if labels is not None:
                     labels.step(flow, tok3, prev, f, torch.as_tensor(new, device=dev), torch.as_tensor(d, device=dev))
-                    if learner is not None and not started and labels.t > 50:
-                        learner.start()
+                    if store is not None:
+                        count = None
+                        if reader is not None:
+                            r = reader(frames)
+                            count = np.where(r["black"][:, None], -1, np.stack([r["coins"], r["stars"], r["lives"], r["health"]], 1))
+                        store.step(labels, count, tick)
+                    if not started and labels.t > 50:
+                        for th in (learner, study):
+                            if th is not None:
+                                th.start()
                         started = True
             if watch is not None:
                 watch(tel, d, has, goal, foot3)
@@ -421,14 +445,25 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                             state = {k: v.detach().cpu() for k, v in dyn.state_dict().items()}
                         torch.save({"dyn": state, "steps": learner.steps}, Path(save).with_suffix(".tmp"))
                         os.replace(Path(save).with_suffix(".tmp"), save)
+                if study is not None:
+                    row |= {"study_steps": study.steps, "study_rows": study.rows, "study_pix": round(study.loss[0], 4), "study_reach": round(study.loss[1], 4)}
+                    with study.lock:
+                        state = {k: v.detach().cpu() for k, v in dyn.state_dict().items()}
+                    torch.save({"dyn": state, "steps": study.steps}, run / "dyn.tmp")
+                    os.replace(run / "dyn.tmp", run / "dyn.pt")
+                if store is not None:
+                    row["store_rows"] = store.rows
                 if pointer is not None and hasattr(pointer, "s2"):
                     row |= pointer.s2.stats()
                 log(run, row)
             frames = env.recv().copy()
             d = env.dones()
     finally:
-        if learner is not None:
-            learner.stop = True
+        for th in (learner, study):
+            if th is not None:
+                th.stop = True
+        if store is not None:
+            store.close()
         for i in range(n):
             rec.close(i, {"ticks": int(tick), "censored": True})
         rec.saver.shutdown()

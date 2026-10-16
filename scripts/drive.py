@@ -57,9 +57,15 @@ def main():
     ap.add_argument("--still", type=int, default=1, help="hold the neutral pad while a System 2 answer is pending and no goal is held")
     ap.add_argument("--resume", type=int, default=1, help="load the online-learned dynamics from <run>/dyn.pt if present")
     ap.add_argument("--film", type=int, default=6)
+    ap.add_argument("--store", type=int, default=1, help="record every tick (tokens, foot, pads, counters, waypoint labels) into <run>/store")
+    ap.add_argument("--study", type=int, default=0, help="train the controls model (pixel dynamics + time-to-goal) from the whole store while playing; replaces --learn")
+    ap.add_argument("--study-dev", default="cuda:1")
+    ap.add_argument("--dyn", default=f"{HEADS}/dyn2/f2_full.pt", help="initial controls model (a dyn.pt from a run, or the offline head)")
+    ap.add_argument("--reader", default="/home/yezus/agent/runs/k1/hud/reader_v8.pt")
     a = ap.parse_args()
     from couch.adapter.fleet import make
-    from couch.agent.motor import Dyn, Flow, Foot, Head, Labels, Learner, Proposer
+    from couch.agent.hud import Reader
+    from couch.agent.motor import Dyn, Flow, Foot, Head, Labels, Learner, Proposer, Store, Study
     from couch.agent.play import drive
     from couch.agent.replay import Tokens
     from couch.agent.review import Pointer
@@ -80,7 +86,8 @@ def main():
         foot, flow, dyn = Foot().to(dev).eval(), Flow(env.factors).to(dev).eval(), Dyn(env.factors).to(dev).eval()
         foot.load_state_dict(torch.load(f"{a.heads}/foot/foot_head.pt", map_location=dev))
         flow.load_state_dict(torch.load(f"{a.heads}/flow/flow_head.pt", map_location=dev))
-        dyn.load_state_dict(torch.load(f"{a.heads}/dyn2/f2_full.pt", map_location=dev))
+        sd = torch.load(a.dyn, map_location=dev)
+        dyn.load_state_dict(sd.get("dyn", sd), strict=False)
         if a.resume and (run / "dyn.pt").exists():
             dyn.load_state_dict(torch.load(run / "dyn.pt", map_location=dev)["dyn"])
         pointer = None
@@ -92,12 +99,18 @@ def main():
         elif a.point:
             s2 = S2(model="gpt-6.1-sol", effort="medium", workers=8, timeout=120.0, log=str(run / "s2_raw.jsonl"))
             pointer = Pointer(s2, cfg["brief"].strip(), a.objective, a.envs, buttons[:-1], env.frame_hw)
-        labels = learner = None
-        if a.learn:
+        labels = learner = store = study = reader = None
+        if a.learn or a.store or a.study:
             labels = Labels(a.envs, env.factors, dev)
+        if a.learn and not a.study:
             learner = Learner(dyn, labels, range(a.envs))
+        if a.store or a.study:
+            store, reader = Store(run / "store", a.envs, env.factors), Reader(a.reader, dev)
+        if a.study:
+            study = Study(dyn, store, a.study_dev)
         route = Route(run, a.envs)
-        out = drive(env, run, a.minutes, tokens, foot, flow, dyn, pointer, labels, learner, seed=a.seed, film=a.film, hz=a.hz, watch=route, save=run / "dyn.pt" if a.learn else None, still=bool(a.still))
+        out = drive(env, run, a.minutes, tokens, foot, flow, dyn, pointer, labels, learner, seed=a.seed, film=a.film, hz=a.hz, watch=route, save=run / "dyn.pt" if a.learn and not a.study else None, still=bool(a.still),
+                    store=store, reader=reader, study=study)
         if pointer is not None:
             json.dump(pointer.answers, open(run / "answers.json", "w"), default=str)
         res = out | {"best_stage": route.best.tolist(), "before_death": route.clean.tolist(), "died": route.died.tolist()}

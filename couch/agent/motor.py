@@ -1,7 +1,9 @@
+import collections
 import copy
 import math
 import threading
 import time
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -9,6 +11,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 H, CELL, CROP, PAD = 20, 16, 64, 40
+BINS = (10, 20, 40, 80, 160, 320, 640, 1280, 2560)
 YY, XX = torch.meshgrid(torch.arange(15), torch.arange(20), indexing="ij")
 GRID = torch.stack([XX.flatten() * CELL + 8, YY.flatten() * CELL + 8], -1).float()
 
@@ -147,48 +150,82 @@ class Flow(nn.Module):
         return px + s[..., :2], torch.sigmoid(s[..., 3])
 
 
+def heat(foot3):
+    g = torch.stack(torch.meshgrid(torch.arange(15, device=foot3.device), torch.arange(20, device=foot3.device), indexing="ij"), -1).float()
+    u, v = (foot3[..., 0] - 8) / 16, (foot3[..., 1] - 8) / 16
+    return torch.exp(-((g[None, None, ..., 1] - u[..., None, None]) ** 2 + (g[None, None, ..., 0] - v[..., None, None]) ** 2) / 0.98) * foot3[..., 2, None, None]
+
+
+def tokmap(tok3):
+    return decode(tok3).permute(0, 1, 4, 2, 3).flatten(1, 2)
+
+
 class Dyn(nn.Module):
-    def __init__(self, factors, k=64, w=256, drop=0.5, tdrop=0.2):
+    def __init__(self, factors, k=64, w=256, drop=0.5, tdrop=0.2, bins=BINS):
         super().__init__()
         self.factors, A = list(factors), sum(factors)
         self.drop, self.tdrop = nn.Dropout(drop), nn.Dropout2d(tdrop)
         self.enc = nn.Sequential(nn.Conv2d(3 * k + 3, 128, 3, padding=1), nn.GELU(), nn.Conv2d(128, 128, 3, 2, 1), nn.GELU(), nn.Conv2d(128, 128, 3, 2, 1), nn.GELU(), nn.Flatten(), nn.Linear(128 * 4 * 5, 512), nn.GELU())
         self.prev, self.h0 = nn.Linear(2 * A + 15, 128), nn.Linear(640, w)
         self.gru, self.out = nn.GRU(A, w, batch_first=True), nn.Linear(w, 3)
+        self.register_buffer("bins", torch.log(torch.tensor(bins, dtype=torch.float32)))
+        self.psi = nn.Sequential(nn.Conv2d(3 * k + 3, 128, 3, padding=1), nn.GELU(), nn.Conv2d(128, 128, 3, 2, 1), nn.GELU(), nn.Conv2d(128, 128, 3, 2, 1), nn.GELU(), nn.Flatten(), nn.Linear(128 * 4 * 5, 512), nn.GELU(), nn.Linear(512, w))
+        self.far = nn.Sequential(nn.Linear(3 * w, 512), nn.GELU(), nn.Linear(512, 512), nn.GELU(), nn.Linear(512, len(bins) + 1))
 
     def init(self, tok3, prev, foot3):
-        g = torch.stack(torch.meshgrid(torch.arange(15, device=foot3.device), torch.arange(20, device=foot3.device), indexing="ij"), -1).float()
-        u, v = (foot3[..., 0] - 8) / 16, (foot3[..., 1] - 8) / 16
-        heat = torch.exp(-((g[None, None, ..., 1] - u[..., None, None]) ** 2 + (g[None, None, ..., 0] - v[..., None, None]) ** 2) / 0.98) * foot3[..., 2, None, None]
         f = torch.stack([foot3[..., 0] / 160 - 1, foot3[..., 1] / 120 - 1, foot3[..., 2], foot3[..., 3], foot3[..., 4]], -1).flatten(1)
-        x = torch.cat([self.tdrop(decode(tok3).permute(0, 1, 4, 2, 3).flatten(1, 2)), heat], 1)
+        x = torch.cat([self.tdrop(tokmap(tok3)), heat(foot3)], 1)
         return torch.tanh(self.h0(self.drop(torch.cat([self.enc(x), F.gelu(self.prev(torch.cat([prev, f], -1)))], -1))))
 
+    def goal(self, tok3, foot3):
+        return self.psi(torch.cat([self.tdrop(tokmap(tok3)), heat(foot3)], 1))
+
     def forward(self, tok3, prev, foot3, fut):
-        return self.out(self.gru(fut, self.init(tok3, prev, foot3)[None])[0])
+        h0 = self.init(tok3, prev, foot3)
+        h = self.gru(fut, h0[None])[0]
+        return self.out(h), torch.cat([h0[:, None], h], 1)
+
+    def reach(self, h, psi):
+        return self.far(torch.cat([h, psi, h * psi], -1))
+
+    def ticks(self, logits):
+        p = logits.softmax(-1)
+        return torch.exp((p[..., :-1] * self.bins).sum(-1) / p[..., :-1].sum(-1).clamp_min(1e-6)), p[..., -1]
 
     @torch.no_grad()
-    def rollout(self, tok3, prev, foot3, futs):
-        B, S = futs.shape[:2]
+    def rollout(self, tok3, prev, foot3, futs, psi=None):
+        B, S, T = futs.shape[:3]
         p = torch.cat([onehot(prev[:, 0], self.factors), onehot(prev[:, 1], self.factors)], -1)
-        h = self.init(tok3, p, foot3)[:, None].expand(-1, S, -1).reshape(B * S, -1)
-        o = self.out(self.gru(onehot(futs, self.factors).flatten(0, 1), h[None].contiguous())[0]).view(B, S, futs.shape[2], 3)
-        return foot3[:, -1, None, None, :2] + o[..., :2]
+        h0 = self.init(tok3, p, foot3)[:, None].expand(-1, S, -1).reshape(B * S, -1)
+        h = self.gru(onehot(futs, self.factors).flatten(0, 1), h0[None].contiguous())[0]
+        pix = foot3[:, -1, None, None, :2] + self.out(h).view(B, S, T, 3)[..., :2]
+        if psi is None:
+            return pix
+        hs = torch.cat([h0[:, None], h], 1).view(B, S, T + 1, -1)
+        t, never = self.ticks(self.reach(hs, psi[:, None, None].expand(-1, S, T + 1, -1)))
+        far = torch.exp(self.bins[-1]) * 2
+        return pix, (torch.arange(T + 1, device=t.device).float() + (1 - never) * t + never * far).min(-1).values
 
 
 class Planner:
     def __init__(self, n, chunks, samples=256, cost=3.0, ks=(4, 9, 19)):
         self.chunks, self.samples, self.cost, self.ks, self.best = chunks, samples, cost, ks, [None] * n
 
-    def __call__(self, dyn, idx, tok3, prev, foot3, goals):
+    def __call__(self, dyn, idx, tok3, prev, foot3, goals, psi=None, frame=None):
         seq = np.stack([self.chunks.seq(self.samples) for _ in idx])
         for j, i in enumerate(idx):
             if self.best[i] is not None:
                 seq[j, -1] = np.concatenate([self.best[i][1:], self.best[i][-1:]], 0)
-        pred = dyn.rollout(tok3, prev, foot3, torch.as_tensor(seq, device=goals.device))
+        futs = torch.as_tensor(seq, device=goals.device)
         ks = torch.tensor(self.ks, device=goals.device)
-        d = (pred[:, :, ks] - goals[:, None, None]).norm(dim=-1) + self.cost * (ks + 1).float()
-        b = d.min(-1).values.argmin(-1).cpu().numpy()
+        if psi is None:
+            pred = dyn.rollout(tok3, prev, foot3, futs)
+            d = ((pred[:, :, ks] - goals[:, None, None]).norm(dim=-1) + self.cost * (ks + 1).float()).min(-1).values
+        else:
+            pred, far = dyn.rollout(tok3, prev, foot3, futs, psi)
+            d = ((pred[:, :, ks] - goals[:, None, None]).norm(dim=-1) + self.cost * (ks + 1).float()).min(-1).values
+            d = torch.where(torch.as_tensor(frame, device=d.device)[:, None], far, d)
+        b = d.argmin(-1).cpu().numpy()
         for j, i in enumerate(idx):
             self.best[i] = seq[j, b[j]]
         return seq[np.arange(len(idx)), b, 0]
@@ -372,7 +409,7 @@ class Learner(threading.Thread):
             f3 = torch.stack([L.foot[r(t - 2), e], L.foot[r(t - 1), e], L.foot[r(t), e]], 1)
             prev = torch.cat([onehot(L.pad[r(t - 2), e], self.dyn.factors), onehot(L.pad[r(t - 1), e], self.dyn.factors)], -1)
             fut = onehot(L.pad[r(t[:, None] + torch.arange(H, device=dev)[None]), e[:, None].expand(-1, H)], self.dyn.factors)
-            o = self.live(x, prev, f3, fut)
+            o, _ = self.live(x, prev, f3, fut)
             l = F.smooth_l1_loss(o[..., :2] / self.scale[None, :, None], torch.nan_to_num(y) / self.scale[None, :, None], reduction="none").sum(-1)
             loss = (l * m).sum() / m.sum()
             self.opt.zero_grad()
@@ -383,3 +420,133 @@ class Learner(threading.Thread):
             if self.steps % self.sync == 0:
                 with self.lock:
                     self.dyn.load_state_dict(self.live.state_dict())
+
+
+
+def twohot(k, bins):
+    x = torch.log(k.float().clamp_min(1.0))
+    i = torch.bucketize(x, bins).clamp(1, len(bins) - 1)
+    w = ((x - bins[i - 1]) / (bins[i] - bins[i - 1])).clamp(0, 1)
+    t = torch.zeros(len(k), len(bins) + 1, device=k.device)
+    t.scatter_(1, (i - 1)[:, None], (1 - w)[:, None])
+    t.scatter_add_(1, i[:, None], w[:, None])
+    never = ~torch.isfinite(k) | (k > bins.exp()[-1])
+    return torch.where(never[:, None], F.one_hot(torch.full_like(i, len(bins)), len(bins) + 1).float(), t)
+
+
+class Store:
+    SLOTS = (4, 9, 14, 19)
+
+    def __init__(self, root, n, factors, stride=1):
+        self.root, self.n, self.stride, self.K = Path(root), n, stride, H
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.cols = {"tok": (np.int8, (15, 20, 64)), "foot": (np.float16, (5,)), "pad": (np.int8, (len(factors),)), "y": (np.float16, (len(self.SLOTS), 2)), "flag": (np.uint8, ()), "count": (np.int16, (4,)), "tick": (np.int64, ())}
+        self.fh = {c: open(self.root / f"{c}.bin", "ab") for c in self.cols}
+        self.rows, self.counts = (self.root / "flag.bin").stat().st_size // n, collections.deque(maxlen=H + 1)
+
+    def add(self, **cols):
+        for c, (dt, shape) in self.cols.items():
+            x = np.ascontiguousarray(np.asarray(cols[c]).astype(dt).reshape(self.n, *shape))
+            self.fh[c].write(x.tobytes())
+        for f in self.fh.values():
+            f.flush()
+        self.rows += 1
+
+    def step(self, labels, count=None, tick=0):
+        self.counts.append(np.full((self.n, 4), -1) if count is None else np.asarray(count))
+        t0 = labels.t - 1 - self.K
+        if t0 < 0 or t0 % self.stride:
+            return
+        s = t0 % labels.R
+        y = labels.y[s][:, list(self.SLOTS)].cpu().numpy()
+        self.add(tok=labels.tok[:, s].cpu().numpy(), foot=labels.foot[s].cpu().numpy(), pad=labels.pad[s].cpu().numpy(), y=np.nan_to_num(y, nan=np.inf),
+                 flag=labels.done[s].cpu().numpy().astype(np.uint8), count=self.counts[0], tick=np.full(self.n, tick - self.K))
+
+    def view(self, c):
+        dt, shape = self.cols[c]
+        rows = (self.root / f"{c}.bin").stat().st_size // (self.n * np.dtype(dt).itemsize * int(np.prod(shape)))
+        return np.memmap(self.root / f"{c}.bin", dt, "r", shape=(rows, self.n, *shape)) if rows else np.zeros((0, self.n, *shape), dt)
+
+    def close(self):
+        for f in self.fh.values():
+            f.close()
+
+
+class Study(threading.Thread):
+    def __init__(self, dyn, store, dev, lr=1e-4, batch=256, sync=100, kmax=2560, deaths=False):
+        super().__init__(daemon=True)
+        self.dyn, self.store, self.dev, self.kmax, self.deaths = dyn, store, torch.device(dev), kmax, deaths
+        self.live = copy.deepcopy(dyn).to(self.dev).train()
+        self.opt = torch.optim.AdamW(self.live.parameters(), lr, weight_decay=0.05)
+        self.lock, self.stop, self.batch, self.sync, self.steps, self.loss = threading.Lock(), False, batch, sync, 0, (0.0, 0.0)
+        self.rows, self.ep, self.lives, self.dead = 0, np.zeros((0, store.n), np.int32), np.full((0, store.n), -1, np.int16), np.zeros((0, store.n), np.int32)
+        self.scale = torch.linspace(8, 60, H, device=self.dev)[list(Store.SLOTS)]
+        self.rng = np.random.default_rng(0)
+
+    def refresh(self):
+        flag, count = self.store.view("flag"), self.store.view("count")
+        R, n = min(flag.shape[0], count.shape[0]), self.store.n
+        if R <= self.rows:
+            return
+        f, c = np.asarray(flag[self.rows:R]), np.asarray(count[self.rows:R])
+        ep = np.cumsum(f, 0).astype(np.int32) + (self.ep[-1] if len(self.ep) else 0)
+        prev2 = np.concatenate([self.lives[-2:] if len(self.lives) >= 2 else np.full((2, n), -1, np.int16), c[:, :, 2]], 0)
+        agree = (prev2[2:] == prev2[1:-1]) & (prev2[2:] == prev2[:-2]) & (prev2[2:] >= 0)
+        lives = np.where(agree, prev2[2:], -1).astype(np.int16)
+        last = self.lives[-1].copy() if len(self.lives) else np.full(n, -1, np.int16)
+        dead, filled = np.zeros_like(ep), np.zeros_like(lives)
+        for t in range(len(lives)):
+            cur = np.where(lives[t] >= 0, lives[t], last)
+            dead[t] = (cur == last - 1) & (last >= 0) & ~f[t].astype(bool)
+            last, filled[t] = cur, cur
+        dead = np.cumsum(dead, 0) + (self.dead[-1] if len(self.dead) else 0)
+        self.ep, self.lives, self.dead, self.rows = np.concatenate([self.ep, ep]), np.concatenate([self.lives, filled]), np.concatenate([self.dead, dead]), R
+
+    def sample(self, B):
+        R, n = self.rows, self.store.n
+        t = self.rng.integers(2, R - H - 1, B)
+        e = self.rng.integers(0, n, B)
+        k = np.exp(self.rng.uniform(0, np.log(self.kmax), B)).round().astype(np.int64)
+        tg = np.minimum(t + k, R - 1)
+        ok = (self.ep[t - 2, e] == self.ep[t, e]) & (self.ep[t + H, e] == self.ep[t, e]) & (self.ep[tg, e] == self.ep[t, e]) & (tg == t + k)
+        death = (self.dead[tg, e] != self.dead[t, e]) & self.deaths
+        return t[ok], e[ok], tg[ok], np.where(death, np.inf, k.astype(np.float64))[ok]
+
+    def rows3(self, t, e):
+        tok, foot = self.store.view("tok"), self.store.view("foot")
+        x = torch.from_numpy(np.stack([tok[t - 2, e], tok[t - 1, e], tok[t, e]], 1)).to(self.dev, non_blocking=True)
+        f = torch.from_numpy(np.stack([foot[t - 2, e], foot[t - 1, e], foot[t, e]], 1).astype(np.float32)).to(self.dev, non_blocking=True)
+        return x, torch.nan_to_num(f)
+
+    def run(self):
+        while not self.stop:
+            self.refresh()
+            if self.rows < 200:
+                time.sleep(0.5)
+                continue
+            t, e, tg, k = self.sample(self.batch)
+            if len(t) < 32:
+                time.sleep(0.05)
+                continue
+            xs, fs = self.rows3(t, e)
+            xg, fg = self.rows3(tg, e)
+            pad = torch.from_numpy(np.stack([self.store.view("pad")[t - 2 + j, e] for j in range(H + 2)], 1).astype(np.int64)).to(self.dev)
+            y = torch.from_numpy(np.asarray(self.store.view("y")[t, e]).astype(np.float32)).to(self.dev)
+            prev = torch.cat([onehot(pad[:, 0], self.live.factors), onehot(pad[:, 1], self.live.factors)], -1)
+            o, hs = self.live(xs, prev, fs, onehot(pad[:, 2:], self.live.factors))
+            m = torch.isfinite(y[..., 0]) & (fs[:, -1, 2] > 0.5)[:, None]
+            lp = (F.smooth_l1_loss(o[:, list(Store.SLOTS), :2] / self.scale[None, :, None], torch.nan_to_num(y) / self.scale[None, :, None], reduction="none").sum(-1) * m).sum() / m.sum().clamp_min(1)
+            kk = torch.as_tensor(k, device=self.dev).float()
+            lab = torch.where(torch.isfinite(kk)[:, None], (kk[:, None] - torch.arange(H + 1, device=self.dev)[None]).clamp_min(1), kk[:, None].expand(-1, H + 1))
+            psi = self.live.goal(xg, fg)
+            ld = -(twohot(lab.flatten(), self.live.bins).view(len(t), H + 1, -1) * self.live.reach(hs, psi[:, None].expand(-1, H + 1, -1)).log_softmax(-1)).sum(-1).mean()
+            self.opt.zero_grad()
+            (lp + ld).backward()
+            torch.nn.utils.clip_grad_norm_(self.live.parameters(), 1.0)
+            self.opt.step()
+            self.steps += 1
+            self.loss = (0.99 * self.loss[0] + 0.01 * float(lp.detach()), 0.99 * self.loss[1] + 0.01 * float(ld.detach()))
+            if self.steps % self.sync == 0:
+                state = {k: v.detach().to(self.dyn.bins.device) for k, v in self.live.state_dict().items()}
+                with self.lock:
+                    self.dyn.load_state_dict(state)

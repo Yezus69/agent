@@ -313,6 +313,18 @@ estimates from commit and note dates. Telemetry was used only to score unless an
   the goal (System 2 every 6 s) is what helped.
 - **Support-aware arrival cost + re-ask on arrival** (10-16, moat escape) — 64.9% vs 65.2% without; the dynamics model
   ranks exits from swimming barely better than its blind twin (AUC 0.78 vs 0.77 at 1 s).
+- **TV-only death detection from the HUD reader** (10-16 evening, 1 h) — the k1 lives reader with a 3-tick agreement fires 1,013
+  times on b1 against 71 telemetry deaths (precision 6%, recall 59%); a 30-tick agreement gives 85 detections, 38 right, 38 of 71
+  found (b2: 72, 37, 37/79); black frames mark 7 of 432k frames; DINO-token discontinuities follow 7 of 71 deaths; the reader's
+  health never reads low before a death (0-2 detections). So no two-evidence rule exists tonight, and death-straddling pairs cannot
+  be severed in the time-to-goal labels (`motor.Study(deaths=False)`). Revisit: retrain the lives digit on System 2 labels of own
+  frames (the owner's whole-frame rule), or classify respawn cuts with System 2 offline; score against telemetry only.
+- **Hindsight waypoint head `way` on random experiments** (10-16 evening, `runs/motor/worth/g1*`) — heatmap of the foot 1.5 s
+  ahead conditioned on the frame 2-60 s later by an additive bias: on held-out b1 envs the goal added 0.04 nats at k 2-5 s and 0.00
+  beyond, while the training loss fell (memorising frames); the median 1.5 s label is 55 px so the head barely beat uniform over
+  cells (NLL 5.4 vs 5.7). Random walks carry no goal information at 1.5 s and the bias is GCSL's weak form (0.064 nats). Replaced
+  by the time-to-goal head on `Dyn`'s pad-conditioned latent (`Dyn.reach`), which the planner can consume. The same run's
+  tokens-only temporal distance reached Spearman 0.75 with elapsed time and same-place AUC 0.90 on held-out envs (`g1_b1.json`).
 ## Infrastructure (each cost hours)
 - Fleets returned one shared frame buffer: `s.motion` was 0 in every run before 09-21. `fleet.py` reassigned the shard's
   `wipe` (saves deleted or kept unasked, 10-04). The save was deleted at every reset until 09-28 and again 10-03..04.
