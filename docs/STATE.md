@@ -63,7 +63,10 @@ Stars stay the only objective. Telemetry is scoring only.
   20-38 px) is the remaining loss.
 - Practice (`practice.py`, moat escapes, 30 envs x 30 game-min): the planner with the experiment-trained model escapes
   in 12.6 s median (random chunks 75 s, a servo never); a hand-set stall rule hurt (18 s); online fine-tuning showed
-  no gain in 30 min. Ledge practice with online telemetry-free labels (`ledge.py`) running.
+  no gain in 30 min. Ledge practice (`ledge.py`, telemetry-free, targets on raised ground Mario stood on, 20 s, 30 envs x
+  30 game-min): planner learning online from its own attempts (flow-carried hindsight labels) 54.1% vs frozen 45.5%
+  vs servo 24%; by quarter online 57/53/56/50% vs frozen 58/44/43/36%; ledges 250-500 up 30% vs 19%; over envs +8.1
+  points, 95% CI [-0.7, +17.3]: suggestive, replicate (`l2`) running.
 - Learning speed of the controls (ground, stick changes, 1 s): tokens as input need about an env-hour of chunks
   (2 env-min: nothing; 60: direction 85% vs blind 67%); a compact state learns in minutes: Mario's true state 82% vs
   65% at 2 env-min, perceived compact state (flow head's camera and local motion + foot head's point and velocity,
