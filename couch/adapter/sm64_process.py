@@ -71,8 +71,8 @@ def _lease():
     return release
 
 
-def kill_children_with_parent():
-    if ctypes.CDLL("libc.so.6", use_errno=True).prctl(PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0):
+def kill_children_with_parent(sig=signal.SIGKILL):
+    if ctypes.CDLL("libc.so.6", use_errno=True).prctl(PR_SET_PDEATHSIG, int(sig), 0, 0, 0):
         raise Sm64BridgeError(f"prctl failed: {ctypes.get_errno()}")
 
 
