@@ -64,7 +64,8 @@ def main():
     run.mkdir(parents=True, exist_ok=True)
     (run / "STOP").unlink(missing_ok=True)
     cfg = load("sm64")
-    env = make(a.envs, run / "sims", a.seed, shards=min(8, a.envs), buttons=("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START"), gpus=(0,))
+    buttons = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
+    env = make(a.envs, run / "sims", a.seed, shards=min(8, a.envs), buttons=buttons, gpus=(0,))
     s2 = None
     try:
         tokens = Tokens().to(dev)
@@ -76,7 +77,7 @@ def main():
         pointer = None
         if a.point:
             s2 = S2(model="gpt-6.1-sol", effort="medium", workers=8, timeout=120.0, log=str(run / "s2_raw.jsonl"))
-            pointer = Pointer(s2, cfg["brief"].strip(), a.objective, a.envs, env.frame_hw)
+            pointer = Pointer(s2, cfg["brief"].strip(), a.objective, a.envs, buttons[:-1], env.frame_hw)
         labels = learner = None
         if a.learn:
             labels = Labels(a.envs, env.factors, dev)

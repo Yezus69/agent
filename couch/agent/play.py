@@ -319,6 +319,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
     pads, hist = np.tile(start, (n, 1)), np.tile(start, (2, n, 1))
     tok3 = foot3 = None
     goal, has, close, left, turn, edge = torch.zeros(n, 2, device=dev), np.zeros(n, bool), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), [""] * n
+    press, pressing = np.full(n, -1), np.zeros(n, int)
     g = int(round(env.factors[0] ** 0.5))
     toward = {"left": (-1, 0), "right": (1, 0), "top": (0, 1), "bottom": (0, -1)}
     stats = {"arrived": 0, "goals": 0, "plans": 0}
@@ -351,7 +352,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         has[i], turn[i], edge[i] = False, 15, a[1]
                     else:
                         goal[i] = torch.tensor([float(a[1]), float(a[2])], device=dev)
-                        has[i], close[i], left[i], turn[i] = True, 0, 300, 0
+                        has[i], close[i], left[i], turn[i], press[i] = True, 0, 300, 0, a[4]
                         stats["goals"] += 1
             if tok3 is not None:
                 gap = (goal - foot3[:, -1, :2]).norm(dim=-1).cpu().numpy()
@@ -372,6 +373,12 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     with lock, torch.no_grad():
                         pads[idx] = plan(dyn, idx, tok3[idx], prev[idx], foot3[idx], goal[idx])
                     stats["plans"] += len(idx)
+                near = has & (gap < 40) & (press >= 0) & (pressing == 0)
+                pressing[near] = 4
+                for i in np.flatnonzero(pressing > 0):
+                    pads[i, 1 + press[i]] = int(pressing[i] > 1)
+                press[near] = -1
+                pressing -= pressing > 0
                 if labels is not None:
                     labels.step(flow, tok3, prev, f, torch.as_tensor(pads, device=dev))
                     if learner is not None and not learner.is_alive() and labels.t > 50:
