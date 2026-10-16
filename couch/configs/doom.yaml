@@ -1,0 +1,45 @@
+adapter:
+  module: couch.adapter.doom
+  framebuffer: [320, 240]
+  native_fps: 35
+  realtime: false
+  wad: cig.wad
+  map: map02
+  skill: 3
+  bots: 15
+  minutes: 10
+  args: -host 1 -deathmatch +sv_forcerespawn 1 +sv_respawnprotect 1 +sv_spawnfarthest 1 +viz_respawn_delay 1 +name AI +colorset 0
+avatar: you, a marine seen in first person; only your own weapon and hand show, at the bottom centre above the status bar
+brief: |
+  GAME: Doom (the Doom II engine, Freedoom graphics), a first-person shooter. Mode: free-for-all deathmatch on one map
+  against 15 computer-controlled players (bots) who run around, pick up weapons and shoot at everyone, you included.
+  OBJECTIVE: score frags. Every other player you kill is +1 frag; killing yourself (your own rocket blast, an exploding
+  barrel) is -1. The FRAGS number on the status bar counts them. A match lasts 10 minutes; then a new match starts with
+  every frag count at 0.
+  STRUCTURE (from the game's manual): everyone starts with fists and a pistol (50 bullets). Weapons (on this map: double-barreled
+  shotgun, chaingun, rocket launcher, plasma rifle, BFG 9000), ammunition, health (stimpacks, medikits) and armor lie on the
+  floor; walking over an item picks it up (the screen flashes gold and a message at the top left names it). Being hit
+  flashes the screen red and lowers health; at 0 health you die: the screen turns red and shows the scoreboard, and about a
+  second later you reappear at a spawn point inside a green teleport flash, with fists, a pistol and 100 health; your frags
+  are kept. Messages at the top left also announce every kill ("X was killed by Y's shotgun"); you are called AI.
+  CONTROLS: stick up / down moves forward / back, stick left / right turns left / right; the stick halfway walks and turns
+  slowly (about 6 degrees per tenth of a second, for aiming), all the way runs and turns fast (about 25 degrees per tenth). A fires the current weapon (hold it for continuous fire); B uses (opens doors,
+  presses switches); Z switches to the next weapon you carry; C_LEFT / C_RIGHT step sideways (strafe); C_UP / C_DOWN tilt
+  the view up / down, and it stays tilted until tilted back. Aiming up or down is not needed: a shot fired straight ahead
+  hits an opponent in that direction even above or below you. START does nothing.
+  HUD (status bar along the bottom): AMMO (rounds left for the current weapon; blank for fists), HEALTH (%), FRAGS (two
+  digits; -10 and below show without the minus sign), the marine's face (it looks battered as health drops and glances
+  towards where damage comes from), ARMOR (%), key slots, and the carried / maximum totals of bullets, shells, rockets and
+  cells.
+counters:
+  frags: objective
+  health: ignore
+  armor: ignore
+  ammo: ignore
+hud_prompt: >-
+  The image shows {n} numbered frames of Doom (first-person shooter, Freedoom graphics, deathmatch), each upscaled 2x, the number
+  written above each frame. For EVERY frame read the status bar along the bottom: AMMO (rounds of the current weapon, blank for
+  fists), HEALTH (%), FRAGS, ARMOR (%). Answer with JSON only: a list of {n} objects with keys frame (1-{n}), black (bool: the
+  frame is black or a fade with no game view), dead (bool: the screen is red and shows the scoreboard), frags (int or null),
+  health (int or null), armor (int or null), ammo (int or null), hud (list of the status bar fields actually readable, among
+  "ammo", "health", "frags", "armor"). Read the digits exactly as displayed; never guess a number you cannot read.

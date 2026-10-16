@@ -44,6 +44,7 @@ class Milestones:
 def arguments():
     p = argparse.ArgumentParser()
     p.add_argument("--run", required=True)
+    p.add_argument("--game", default="sm64", help="adapter and brief by name (couch/adapter GAMES, couch/configs/<game>.yaml)")
     p.add_argument("--minutes", type=float, default=0.0)
     p.add_argument("--envs", type=int, default=12)
     p.add_argument("--shards", type=int, default=4)
@@ -103,9 +104,9 @@ def make_env(args, run):
         from couch.adapter.sm64_rt import RtFleet
 
         return RtFleet(args.envs, run / "sims", args.seed, **kw)
-    from couch.adapter.fleet import make
+    from couch.adapter import make
 
-    return make(args.envs, run / "sims", args.seed, shards=args.shards, **kw)
+    return make(args.game, args.envs, run / "sims", args.seed, shards=args.shards, **kw)
 
 
 if __name__ == "__main__":
@@ -143,7 +144,7 @@ if __name__ == "__main__":
         if net.factors != factors:
             sys.exit(f"policy factors {net.factors} != adapter factors {factors}")
         novelty = replay = learner = review = words = None
-        game = load("sm64")
+        game = load(args.game)
         if args.review or args.cycle or args.learn and ((run / "words.pt").exists() or (ck.get("labels") or {}).get("words", {}).get("texts")):
             from couch.agent.words import Words
 
