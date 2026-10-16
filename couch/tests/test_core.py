@@ -2040,3 +2040,18 @@ def test_a_published_store_survives_a_save_error_after_the_meta_replace(tmp_path
     back = ring(tmp_path)
     assert back.directory == rp.directory and not back.load(tmp_path / "replay.pt")
     back.close()
+
+
+def test_the_world_model_predicts_frame_t_plus_k_only_from_pads_that_can_reach_it():
+    net, rp, learner = toy()
+    star(copy.deepcopy(net), 500, 8, rp)
+    b = blank(learner, rp)
+    with torch.no_grad():
+        y = learner.unroll(b)[5]
+        pad = b["pad"].long()
+        near = learner.near
+        torch.manual_seed(1)
+        a = learner.world(y, pad, b["cls"], b["first"], b["ok"])[1]
+        torch.manual_seed(1)
+        c = learner.world(y, torch.randint_like(pad, 2), b["cls"], b["first"], b["ok"])[1]
+    assert float(a["cos_1"]) == float(c["cos_1"]) and float(a[f"cos_{near}"]) != float(c[f"cos_{near}"])

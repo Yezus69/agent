@@ -90,7 +90,6 @@ def arguments():
     p.add_argument("--cycle", help="evaluation: '|'-separated phrases (empty = no command); env i shows phrase (i + ticks // --period) mod count, never terminated")
     p.add_argument("--period", type=int, default=6000, help="ticks each env keeps one --cycle phrase")
     p.add_argument("--reached", type=float, default=0.02, help="a command is done when the goal critic's value of reaching it rises above minus this (0.02 = about two ticks away; the critic learns -0.01 just after arrival); the env then plays explore mode until System 2's next goal")
-    p.add_argument("--dyn", type=float, default=1.0, help="weight of the world-model loss (0 skips it)")
     p.add_argument("--local", help="OpenAI-compatible chat URL of a local VLM that does the reviews instead of the hosted System 2")
     p.add_argument("--flight", type=int, default=4, help="reviews in flight")
     p.add_argument("--span", type=int, default=120, help="seconds of play per review window")
@@ -172,7 +171,7 @@ if __name__ == "__main__":
             print(json.dumps({"replay_bytes_per_tick": replay.bytes, "replay_gb": round(replay.bytes * args.cap * n / 2 ** 30, 2), "frames_gb": round(replay.jpg.nbytes / 2 ** 30, 2)}), flush=True)
             learner = Learner(copy.deepcopy(net).to(args.learn_device), replay, act=net, device=args.learn_device, K=args.pick or 16, commit=args.commit, lr=args.lr, warm=args.warm,
                               ratio=args.ratio, sync=args.sync, seed=args.seed, review=review, goals=args.goals, advice=args.advice, words=words, imitate=args.imitate,
-                              dyn=args.dyn, comply=args.comply)
+                              comply=args.comply)
             if resume:
                 learner.load(ck["learner"])
             if (run / "replay.pt").exists():

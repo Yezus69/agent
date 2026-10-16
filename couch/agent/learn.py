@@ -58,7 +58,7 @@ def part(cuts, a, z):
 
 class Learner:
     def __init__(self, net, replay, act=None, device="cuda", B=64, burn=40, train=80, n=10, K=16, near=15, far=(50, 150), later=(10, 1200), commit=8, lr=1e-4,
-                 warm=20000, ratio=64.0, sync=10.0, seed=0, review=None, goals=False, snap=120.0, need=480, advice=1.0, unlike=3.0, words=None, imitate=1.0, dyn=1.0, drop=0.2, comply=1.0):
+                 warm=20000, ratio=64.0, sync=10.0, seed=0, review=None, goals=False, snap=120.0, need=480, advice=1.0, unlike=3.0, words=None, imitate=1.0, drop=0.2, comply=1.0):
         assert 1 <= commit <= n
         self.net, self.replay, self.act, self.dev, self.commit = net.train(), replay, act, torch.device(device), commit
         self.B, self.burn, self.train, self.n, self.K, self.near, self.far, self.later = B, burn, train, n, K, near, far, later
@@ -74,7 +74,7 @@ class Learner:
         self.updates, self.trained, self.var = 0, 0, torch.zeros(len(GAMMA), device=self.dev)
         self.sums, self.t0, self.u0 = {}, time.time(), 0
         self.review, self.goals, self.snap, self.need, self.advice, self.unlike, self.health = review, goals, snap, need, advice, unlike, {}
-        self.words, self.imitate, self.dyn, self.drop, self.comply, self.G = words, imitate, dyn, drop, comply, None
+        self.words, self.imitate, self.drop, self.comply, self.G = words, imitate, drop, comply, None
         self.told = copy.deepcopy(net.advice).requires_grad_(False).eval()
         self.told_at, self.told_labels = time.time(), review.count() if review is not None else 0
 
@@ -226,7 +226,7 @@ class Learner:
         actor, ent = -(w * lp + lost * torch.log(-torch.expm1(lps)).sum(-1)).sum() / ks, net.entropy(lg, hd).mean()
         heed = self.heed(cls[bu:bu + tr], Y[:tr, B:].detach(), c[B:], pv[:tr, B:], ((mode[B:] == 2) & (text[B:].abs().sum(-1) == 0)).float())
         centred = lambda x: ((x - (x * keep).sum() / ks) * keep).flatten()
-        wm, cos = self.world(y, pad, cls, first, b["ok"]) if self.dyn else (torch.zeros((), device=self.dev), {})
+        wm, cos = self.world(y, pad, cls, first, b["ok"])
         did = b["gdid"][bu:bu + tr]
         on = ((did >= 0) & (keep[:, :B] > 0)).float()
         seen = ((kind == 0) & (src == 0)) & ~arrived[bu:bu + tr, B:] & (keep[:, B:] > 0)
@@ -249,19 +249,21 @@ class Learner:
                  "heard": heard.float().mean(), "heard_done": (arrived[bu + 1:, B:].any(0) * heard).sum() / heard.sum().clamp(min=1), "obey": obeyed.float().mean(),
                  "obey_adv": ob[:, B:].sum() / obeyed.sum().clamp(min=1),
                  "arrival": (arrived[bu + 1:, B:].any(0) * hind).sum() / hind.sum().clamp(min=1), "at_goal": (arrived[bu:bu + tr, B:].float().mean(0) * hind).sum() / hind.sum().clamp(min=1)} | cos
-        return per.sum() + actor + self.dyn * wm + af + self.advice * heed + self.imitate * imit, stats
+        return per.sum() + actor + wm + af + self.advice * heed + self.imitate * imit, stats
 
     def world(self, y, pad, cls, first, ok):
         net, bu, tr, B = self.net, self.burn, self.train, self.B
         t = torch.arange(bu, bu + tr, device=self.dev)
-        x = torch.stack([pad[t + k] for k in range(self.near)])
+        x = torch.stack([pad[t + k] for k in range(self.near - 1)])
         out, _ = net.wm(F.gelu(net.wm_in(net.onehot(x.flatten(1, 2)))), y.reshape(1, tr * B, -1))
+        out = torch.cat([y.reshape(1, tr * B, -1), out])
         hit = torch.stack([reach(first, ok, t, k) for k in range(1, self.near + 1)])
         cs = F.cosine_similarity(net.wm_out(out).view(self.near, tr, B, -1), torch.stack([cls[t + k] for k in range(1, self.near + 1)]).float(), dim=-1)
         loss = ((1 - cs) * hit).sum() / hit.sum().clamp(min=1)
         i, j = torch.randint(tr, (16,), device=self.dev, generator=self.gen), torch.randint(B, (16,), device=self.dev, generator=self.gen)
-        u = bu + i + torch.arange(max(self.far), device=self.dev)[:, None]
+        u = bu + i + torch.arange(max(self.far) - 1, device=self.dev)[:, None]
         out, _ = net.wm(F.gelu(net.wm_in(net.onehot(pad[u, j]))), y[i, j][None])
+        out = torch.cat([y[i, j][None], out])
         cos = {f"cos_{k}": (cs[k - 1] * hit[k - 1]).sum() / hit[k - 1].sum().clamp(min=1) for k in (1, self.near)}
         for k in self.far:
             m = reach(first, ok, bu + i, k, j)
