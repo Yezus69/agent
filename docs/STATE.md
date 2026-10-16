@@ -83,15 +83,19 @@ Stars stay the only objective. Telemetry is scoring only.
   castle door; the planner has no notion of hazards yet.
 
 ## Next (each with its gate)
-1. Fused target carry (odometry prediction + offset re-estimate when the pixel is re-acquired): beat the servo and
-   reach 70% at 300-1,500 units pixel-only. Running.
-2. Teacher labels instead of telemetry for every head: CoTracker3 tracks + System 2 foot points give the hindsight
-   targets and the motion labels; gate: within 80% of the telemetry-trained heads in closed loop.
-3. Hazard and time: a terminal value (time to arrival, learned by hindsight on real transitions) so the planner avoids
-   the moat because it costs time; gate: moat entries per route attempt halved.
-4. Code into the tree: `couch/agent/motor.py` (chunks, dynamics, heads, plan) and the experiment mode in `play.py`;
-   delete what it replaces.
-5. Route to Bob-omb Battlefield and the post with System 2 targets; 12 frozen new-seed trials.
+In the tree since 2026-10-16: `couch/agent/motor.py` (chunks, foot head, flow carry, pixel dynamics, planner, online
+hindsight labels and learner), `play.drive`, `review.Pointer` (System 2 points a pixel every 12 s from 15 s of frames,
+remembers its own earlier answers), `scripts/drive.py`; heads load from `runs/motor/labels/`.
+1. Hazards and long horizons: a learned time-to-arrival value T(frame, from-pixel, to-pixel) in the planner's cost
+   (agent `value/`); gate: beats the 3 px/tick cost in closed loop and halves moat entries.
+2. Swimming: "me" = body centre underwater, water dynamics labels (agent `water/`); gate: telemetry-free moat escape
+   at least as fast as the telemetry-labelled planner (12.6 s).
+3. Practice: replicate the ledge result (`l2`); then the practice loop with the value learning online.
+4. Second game: ViZDoom adapter on branch `doom` (agent), experiments `d1`; gate: controls learned in first person
+   from the same code, then reach and aim at System 2's targets.
+5. Search distilled into an actor (proposals for long precise sequences, reflexes at 10 Hz); relations beyond
+   "foot on pixel" (landed on, pounded, hit, avoided) for the post and for opponents.
+6. Delete the old model-free learner (`policy.py`, `learn.py`, `novelty.py`, `fly`) once `drive` beats it frozen.
 
 ## Kept facts
 - `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` breaks the learner's first conv on this box (cuDNN); do not set it.
