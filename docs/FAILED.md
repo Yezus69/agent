@@ -325,6 +325,26 @@ estimates from commit and note dates. Telemetry was used only to score unless an
   cells (NLL 5.4 vs 5.7). Random walks carry no goal information at 1.5 s and the bias is GCSL's weak form (0.064 nats). Replaced
   by the time-to-goal head on `Dyn`'s pad-conditioned latent (`Dyn.reach`), which the planner can consume. The same run's
   tokens-only temporal distance reached Spearman 0.75 with elapsed time and same-place AUC 0.90 on held-out envs (`g1_b1.json`).
+- **Time-to-goal on the controls model's latent as the planner's cost** (10-16 evening, panel's design, `runs/motor/worth/reach*`,
+  about 3 h) — `Dyn.reach(h_j, psi_g)` trained by hindsight (label k-j along the logged pads) on b1+b2+dv: it learns scene-level
+  time (held-out Spearman with elapsed ticks 0.65-0.79 vs token cosine 0.4, label-permuted twin 0.0) but as a cost over 256
+  candidate 2 s chunks it is directionless: Spearman with the pixel cost toward an in-view goal 0.00-0.04 at every horizon,
+  logged chunk in the lowest-cost quartile 36-40% (chance 25%) on random play and 52-58% vs 44-51% for a wrong goal on directed
+  play; goal matching on the current screen (fit C) did not change this; closed loop (g2_a1, 167 attempts before a harness
+  crash) reach 12/36 vs permuted twin 13/34 vs random pixels 6/36. Why: single-trajectory hindsight shows one pad sequence per
+  (state, goal), so the head learns "one tick per pad" and never a counterfactual; ranking chunks needs bootstrapping across
+  trajectories (TD), a predicted future state scored by a state value, or a geometric target. Kept as a metric over the
+  agent's own frames (subgoal choice) and as the arrival judge; revisit as a planner cost only with TD or state prediction.
+- **Return to a remembered frame through a learned "where is it on my screen" head and a time-metric subgoal** (10-16 evening,
+  `runs/motor/worth/g2_l1`, 24 envs x 30 min, 1,042 attempts, arms per attempt within env) — Lift (`Dyn.where`: a remembered
+  goal's place on the current screen, trained on flow-carried foot labels for goals <= 2 s; offline 15-23 px on directed play
+  vs 57-63 px for a wrong goal) fed the pixel planner toward a subgoal picked from the last minute's own frames by the
+  time-to-goal metric: arrivals within 300 units in 60 s at 800-3,000 units: 22% vs wrong own goal 22%, random pixels 27%,
+  time-cost planner 27%, oracle pixel 60%; all CIs through 0. Why (measured by `g2_probe`, 2,320 probes): the metric's
+  subgoal is a median 444 units away (quartiles 113-1,168) and between Mario and the goal only 61% of the time; on it Lift
+  is 50 px off (p75 93) against 15-23 px inside its 2 s label range. Both links fail: no within-scene resolution in the
+  metric, Lift used beyond its labels. Every earlier return primitive sat at 30-42% in view, 4-7% far. Revisit with Lift
+  labels beyond 2 s and an oracle-subgoal arm; a return gate needs the oracle's 60% as ceiling and random's 27% as floor.
 ## Infrastructure (each cost hours)
 - Fleets returned one shared frame buffer: `s.motion` was 0 in every run before 09-21. `fleet.py` reassigned the shard's
   `wipe` (saves deleted or kept unasked, 10-04). The save was deleted at every reset until 09-28 and again 10-03..04.

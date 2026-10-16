@@ -73,13 +73,29 @@ random A-then-Z on the post.
   old at 800-3,000 units, arms drawn per attempt within each env, arrival < 300 units within 60 s): crashed at tick 6,121
   on a harness bug (fixed) after 167 attempts: reach 12/36 (33%), permuted twin 13/34 (38%), random pixels 6/36 (17%),
   wrong own goal 7/26 (27%), oracle pixel 20/35 (57%). The time-cost planner equals its label-permuted twin: the goal
-  is not used, as the diagnostic predicted. A second run with the Lift path is `g2_l1` (below).
+  is not used, as the diagnostic predicted.
+- G2 run 2 (`g2_l1`: 24 envs, 30 wall-clock min, seed 7002, frozen fit L = fit A's recipe + goal matching + Lift, 1,042
+  attempts, arms per attempt within env): Lift path (subgoal by the time metric over the last minute's frames, Lift pixel,
+  pixel planner) 48/217 = 22%; time-cost planner 59/219 = 27%; wrong own goal through the Lift path 38/169 = 22%; random
+  pixels 58/217 = 27%; oracle pixel of the goal 132/220 = 60%. Every learned arm is at the level of random pixels and of
+  the wrong-goal control (env-bootstrap CIs all through 0: lift-wrongown [-0.11, +0.10], lift-random [-0.11, +0.02]).
+  FAILED. The oracle arm shows the planner executes when told where to go; the learned "where" does not survive closed
+  loop at 800-3,000 units. Offline, Lift is right for goals up to 2 s away (15-23 px on directed play vs 57-63 px wrong
+  goal); which link of the chain fails in closed loop is measured in `g2_probe/probe.jsonl` (subgoal distance to now and
+  to the goal, Lift error against the telemetry projection of the chosen subgoal).
 - TV-only death detection (needed for blocker 3): the k1 HUD reader's lives digit gives precision 6% at a 3-tick
   agreement and about 50% at 30 ticks (recall about 50%); black frames mark 7 of 432k frames; token discontinuities
   follow 7 of 71 deaths; health reads never drop before a death. No usable death signal tonight (FAILED).
 - Codex weekly budget read 63-66% all day; the route runs' 500 calls each did not move it visibly.
 
 ## Open problems, in order (each with its gate)
+0. The probe (`g2_probe`, 12 envs, 2,320 probes on lift attempts) names both links: the time metric's subgoal is a ring
+   frame a median 444 units from Mario (quartiles 113-1,168) and lies between him and the goal only 61% of the time (chance
+   50%); on the chosen frame, Lift's pixel is 50 px off (p75 93) against its 15-23 px in-range error, close to "stay". So the
+   metric has no resolution inside one scene and Lift is used beyond its 2 s label range. Fix in this order: give Lift
+   labels beyond 2 s (chain the carried labels through intermediate frames, or train Lift on the pixel planner's own
+   arrivals: when it reached a pixel, the frame it arrived at is a Lift label for every earlier frame of the approach),
+   then test the chain with the oracle subgoal (telemetry picks the ring frame) to isolate the metric.
 1. Direction at the 2 s scale. The planner needs a cost that ranks 2 s chunks toward a goal seconds to minutes away.
    Gate (diag.py): Spearman of the learned cost with the pixel cost toward an in-view goal > 0.3 over 256 chunks, and
    the logged chunk in the top quartile > 55% on directed play with a wrong-goal control near 25%. Candidates in order:
