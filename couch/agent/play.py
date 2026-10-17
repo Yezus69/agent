@@ -323,10 +323,11 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
     gtok, gfoot = torch.zeros(n, 15, 20, 64, dtype=torch.int8, device=dev), torch.zeros(n, 5, device=dev)
     H, W = env.frame_hw
     rim = {"left": (0.0, H / 2), "right": (W - 1.0, H / 2), "top": (W / 2, 0.0), "bottom": (W / 2, H - 1.0)}
-    stats = {"arrived": 0, "goals": 0, "dropped": 0, "offscreen": 0, "plans": 0, "programs": 0}
+    stats = {"arrived": 0, "goals": 0, "dropped": 0, "offscreen": 0, "cuts": 0, "plans": 0, "programs": 0}
     calm, edge, wasprog, offside = np.zeros(n, int), np.full(n, -1), np.zeros(n, bool), np.zeros(n, bool)
     names, allow = list(getattr(env, "buttons", ())), np.ones((n, len(env.factors) - 1), bool)
     gap, fhist, held = np.zeros(n), torch.zeros(n, 10, 2, device=dev), [None] * n
+    freet, cutat, cuts = np.zeros(n, int), np.full(n, -1), np.zeros(n, bool)
     sides = ("left", "right", "top", "bottom")
     live = pointer is not None and not getattr(pointer, "instant", False)
     report = pointer.report if hasattr(pointer, "report") else (lambda i, what: None)
@@ -364,12 +365,20 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                 still_cam = ((moved[:, 1:] - asks.pts).norm(dim=-1).mean(1) < 1.0).cpu().numpy()
                 calm = np.where(still_cam, calm + 1, 0)
                 asks.update(moved[:, 1:], vis[:, 1:])
+                cuts = (1 - torch.nn.functional.cosine_similarity(tok3[:, 1].float().flatten(1), tok3[:, 2].float().flatten(1), dim=1) > 0.35).cpu().numpy() & ~d
+                cutat[cuts] = tick
+                for i in np.flatnonzero(cuts & has & (edge < 0)):
+                    report(i, "the camera cut to a new view, so the target was dropped; decide again from the new frames")
+                    has[i], frame[i], lift[i] = False, False, False
+                    prog.arm(i, None)
+                    stats["cuts"] += 1
             if pointer is not None:
                 pointer.offer(jp)
                 pointer.tok3, pointer.foot3 = tok3, foot3
                 free = ~has & ~prog.active()
+                freet = np.where(free, freet + 1, 0)
                 lat = int(getattr(pointer, "lat", 60))
-                ready = (free & (calm >= 5)) | (has & (left <= lat)) | (prog.elapsed() >= np.maximum(30, prog.total() - lat)) if live else free
+                ready = (free & ((calm >= 5) | (freet >= 20))) | (has & (left <= lat)) | (prog.elapsed() >= np.maximum(30, prog.total() - lat)) if live else free
                 landing = np.array([f is not None and f[2].done() for f in getattr(pointer, "fut", [None] * n)])
                 for i in np.flatnonzero(has & landing & (edge < 0)):
                     report(i, f"still {int(gap[i])} px from the previous target when this instruction arrived")
@@ -381,6 +390,10 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         held[i], outs[i] = outs[i], None
                 for i, a in enumerate(outs):
                     if a is None:
+                        continue
+                    if live and cutat[i] > pointer.asked[i]:
+                        report(i, "the camera cut to a new view after the frames you saw, so that instruction was dropped; decide again")
+                        stats["cuts"] += 1
                         continue
                     prog.arm(i, None)
                     edge[i], offside[i] = -1, False
