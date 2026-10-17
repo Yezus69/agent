@@ -132,7 +132,13 @@ A consequence or value head trained on the agent's own LOGGED play learns what t
 action would have done: support/dry, harm map, timing, TD safety value and time-to-goal all scored well on held-out AUC and
 all failed to rank candidate chunks (logged chunk in the riskiest quartile 26-33% vs bar 40%; firing-moment twin equal).
 Before any learned cost enters the planner, collect within-state action variation (forced chunks `--eps`, firing delays
-`--jitter`, logged in experiments.jsonl) and gate the head on held-out FORCED rows only.
+`--jitter`, logged in experiments.jsonl) and gate the head on held-out FORCED rows only. Amendment (runs/hands/cf2): Dyn's
+P(dry) trained by Study on play rich in the outcome (m6/m7, 35% water) DOES rank the planner's own top-quartile candidates
+for water entry on forced rows (the entering chunk in the wettest quartile 51-70%, avoiding it would cut entries to
+0.40-0.66x); forced rows as extra training bought nothing (they are what made it measurable). Water exit (TD and Monte-Carlo
+values on forced rows, residual AUC 0.54-0.59) and a categorical landing head (-0.04 nats) failed. My first reading of that
+gate (0.988 vs 0.918) leaked post-outcome pads and the afloat mask into the "executed chunk". Thinker-off experiment
+fleets (x2) lose bodies to Lakitu's opening dialog (no A on land): let experiments vary buttons at a known rate.
 
 ## Credit and learners
 - **PPO on the one network** (09-25..10-03: copied from 870k recorded frames, course 57/64) — PPO climbs exactly what is

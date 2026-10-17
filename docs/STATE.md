@@ -44,9 +44,8 @@ runs/hands/; FAILED.md has every verdict and, new, "The rule these entries teach
   value, jump timing, and earlier time-to-goal: heads trained on logged play know the scene, not the choice.
   BUILT for the fix: forced experiments (`--eps`, x5 in dangerous scenes) and random firing delays (`--jitter`), logged in
   <run>/experiments.jsonl; runs/hands/cf/train.py trains and gates on held-out FORCED rows (within-state test: executed
-  chunk vs the state's mean over 64 random chunks). First reading (x2, thinker off, 1,131 dry-start forced rows, ~10 water
-  entries): executed 0.988 vs state mean 0.918, i.e. the chunk carries entry information; exits from water are at chance
-  (2 s is too short).
+  chunk vs the state's mean over 64 random chunks). Verdict (runs/hands/cf2): water ENTRY is ranked by the live Study
+  Dyn's P(dry) on forced rows (see FAILED's amendment; my first reading leaked); exits and landings are not.
 - Runs: m1-m4 collapsed on the concurrency limit; m5 43% water; q1 Qwen as player 0/8 (FAILED); m6 (lanes, afloat): 7/12 in
   the course in 70 min, one body in the Chomp area, 49 hits per course-hour, water 35%, 0 pounds; m7 (+hysteresis, sense,
   experiments) from 15:47 for 4 h: read runs/hands/m7 and its score (tools/score.py) first; x2 thinker-off experiment fleet.
