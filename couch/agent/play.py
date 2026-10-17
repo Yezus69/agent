@@ -308,7 +308,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
     return {"lives": lives, "ticks": tick}
 
 
-def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, store=None, reader=None, study=None, ground=None, dodge=False, avoid=False, support=0.0, afloat=(), eps=0.0, jitter=0, harm=None, device="cuda"):
+def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, store=None, reader=None, study=None, ground=None, dodge=False, avoid=False, support=0.0, afloat=(), eps=0.0, jitter=0, harm=None, sense=None, device="cuda"):
     from couch.agent.motor import Asks, Chunks, Planner, Program, Ring, onehot, subgoal
     run, dev, n = Path(run), torch.device(device), env.n
     run.mkdir(parents=True, exist_ok=True)
@@ -568,6 +568,15 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                             gk.seed(i)
                             ground.ask(i, tick, frames[i], intent[i] if want[i] else None)
                 ring.step(tick, tok3[:, -1], foot3[:, -1])
+                bodyeps = None
+                if sense is not None:
+                    hit = sense.step(torch.from_numpy(frames).to(dev), tok3, foot3, torch.as_tensor(d, device=dev)).cpu().numpy()
+                    with open(run / "sense.bin", "ab") as fh:
+                        fh.write(np.stack([(sense.p * 255).byte().cpu().numpy(), (sense.risk[:, 2] * 255).clamp(0, 255).byte().cpu().numpy()], 1).tobytes())
+                    for i in np.flatnonzero(hit):
+                        report(i, "Mario was hurt (the power meter dropped)")
+                    stats["hurt"] = sense.hits
+                    bodyeps = np.where((sense.risk[:, 2] > 0.1).cpu().numpy(), min(0.5, 5 * eps), eps)
                 for i in np.flatnonzero(lift):
                     if tick % 10 == 0 or left[i] == 599:
                         with lock, torch.no_grad():
@@ -600,7 +609,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     with lock, torch.no_grad():
                         fr = frame[idx] & ~lift[idx]
                         new[idx] = plan(dyn, idx, tok3[idx], prev[idx], foot3[idx], aim[idx], psi[idx] if fr.any() else None, fr, gtok[idx], gfoot[idx], np.where(hold[idx, None], False, use[idx]),
-                                        haz=(haz[idx], keep[idx]) if keep is not None else None, hold=hold[idx], risk=risk)
+                                        haz=(haz[idx], keep[idx]) if keep is not None else None, hold=hold[idx], risk=risk, eps=bodyeps[idx] if bodyeps is not None else None)
                     stats["plans"] += len(idx)
                 if pointer is not None and live:
                     new[idle & ~hold] = start

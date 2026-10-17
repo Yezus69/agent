@@ -259,7 +259,7 @@ class Planner:
         self.chunks, self.samples, self.cost, self.ks, self.stops, self.best, self.support = chunks, samples, cost, ks, stops, [None] * n, support
         self.eps, self.commit, self.left, self.rng, self.forced = eps, commit, np.zeros(n, int), np.random.default_rng(seed + 29), []
 
-    def __call__(self, dyn, idx, tok3, prev, foot3, goals, psi=None, frame=None, tokg=None, footg=None, allow=None, haz=None, hold=None, risk=None):
+    def __call__(self, dyn, idx, tok3, prev, foot3, goals, psi=None, frame=None, tokg=None, footg=None, allow=None, haz=None, hold=None, risk=None, eps=None):
         dev = goals.device
         futs = self.chunks.gseq(len(idx), self.samples, dev)
         for j, i in enumerate(idx):
@@ -289,11 +289,12 @@ class Planner:
         if risk is not None:
             d = d + self.risky(pred, *risk)
         b = d.argmin(-1)
-        if self.eps:
+        eps = np.full(len(idx), self.eps) if eps is None else np.asarray(eps)
+        if eps.any():
             top = d.argsort(-1)[:, :max(1, self.samples // 4)]
             pick = top[torch.arange(len(idx), device=dev), torch.randint(0, top.shape[1], (len(idx),), device=dev)]
             for j, i in enumerate(idx):
-                if self.left[i] <= 0 and self.rng.random() < self.eps / self.commit:
+                if self.left[i] <= 0 and self.rng.random() < eps[j] / self.commit:
                     self.left[i] = self.commit
                     self.forced.append((int(i), int((d[j] < d[j, pick[j]]).sum())))
             on = torch.as_tensor(self.left[idx] > 0, device=dev)

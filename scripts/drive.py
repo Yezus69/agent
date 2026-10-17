@@ -82,6 +82,9 @@ def main():
     ap.add_argument("--afloat", default="", help="comma-separated buttons the planner may also press when the foot head says the body is neither standing nor airborne (in water)")
     ap.add_argument("--eps", type=float, default=0.0, help="share of planner ticks that execute a random top-quartile candidate for 10 ticks (logged experiments that let consequences be learned)")
     ap.add_argument("--jitter", type=int, default=0, help="a single button program waits a random 0..jitter ticks before it fires (logged experiments for timing)")
+    ap.add_argument("--sense", type=int, default=1, help="System 1's damage sense: a whole-frame hit detector and a scene danger estimate (both distilled from VLM labels of own frames); logs <run>/sense.bin, tells the thinker when its body is hurt, raises --eps in dangerous scenes")
+    ap.add_argument("--hurt-head", default="/home/yezus/agent/runs/hands/harm_map/student.pt")
+    ap.add_argument("--danger-head", default="/home/yezus/agent/runs/hands/harm_map/harm_const.pt")
     ap.add_argument("--support", type=float, default=0.0, help="planner cost (px) for a chunk the controls model predicts ends without footing (water, a fall); 0 = off")
     ap.add_argument("--notebook", default="", help="continue from this notebook directory (default <run>/notebook)")
     ap.add_argument("--reflect", type=float, default=600.0, help="seconds between notebook rewrites")
@@ -161,9 +164,13 @@ def main():
         if a.study:
             study = Study(dyn, store, a.study_dev)
         ground = Grounder(Local(model=a.ground_model, log=str(run / "ground_raw.jsonl"), workers=2 * a.envs + 2, timeout=10.0, temperature=0.0, max_tokens=300, instructions="Answer only with the requested JSON."), a.envs, env.frame_hw) if a.ground and a.point else None
+        sense = None
+        if a.sense:
+            from couch.agent.sense import load as load_sense
+            sense = load_sense(a.hurt_head, a.danger_head, a.envs, dev)
         route = Route(run, a.envs)
         out = drive(env, run, a.minutes, tokens, foot, flow, dyn, pointer, labels, learner, seed=a.seed, film=a.film, hz=a.hz, watch=route, save=run / "dyn.pt" if a.learn and not a.study else None, still=bool(a.still),
-                    store=store, reader=reader, study=study, ground=ground, dodge=bool(a.dodge), avoid=bool(a.avoid), samples=a.samples, support=a.support, afloat=tuple(b for b in a.afloat.split(",") if b), eps=a.eps, jitter=a.jitter)
+                    store=store, reader=reader, study=study, ground=ground, dodge=bool(a.dodge), avoid=bool(a.avoid), samples=a.samples, support=a.support, afloat=tuple(b for b in a.afloat.split(",") if b), eps=a.eps, jitter=a.jitter, sense=sense)
         if pointer is not None:
             json.dump(pointer.answers, open(run / "answers.json", "w"), default=str)
         res = out | {"best_stage": route.best.tolist(), "before_death": route.clean.tolist(), "died": route.died.tolist(), "stars": route.stars.tolist(), "star_events": route.events}

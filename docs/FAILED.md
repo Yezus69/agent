@@ -379,6 +379,15 @@ estimates from commit and note dates. Telemetry was used only to score unless an
   thinker on, ~3 px/tick); "not standing" also taxes every jump. Kept: the channel, retrained on dry = P(stand)+P(air)
   (AUC 0.874 vs 0.837); revisit only priced in ticks and with forced chunks. What worked: `--afloat A,B,Z` (water 50% -> 6%,
   castle 4/8 -> 8/8, thinker off).
+- **Hindsight harm map M_k(cell) from the executed trajectory** (10-17, `runs/hands/harm_map`, couch16 <-> couch17) — hits
+  from a whole-frame student distilled from local-Qwen labels of own frames (vs diag telemetry: precision 0.83, recall 0.73,
+  1-tick lag; shuffled twin at chance; ~20 hits per body-hour in the couch stores); scene-level 'hit within 0.5-2 s' held-out
+  AUC 0.91-0.94 (shift twin 0.49). But the per-cell map adds nothing over a tokens-only scalar (AUC 0.00-0.02 below), the
+  executed pre-hit chunk is in the riskiest quartile 30% (bar 40%), risk sits on the threat in 3/12 sheets; with the
+  post-hit foot as the cell it learns 'away from Mario = hit' (knockback leak, the timid failure). Why: one executed
+  motion per state, no counterfactual (the Dyn.reach lesson). Kept: student.pt, harm_const.pt (scene risk), the price
+  table (38 ticks per hit at full health ... 252 at red). Revisit with action variation at risky states (forced chunks
+  when the scene risk is high), trained on those rows.
 - **Timing a jump with today's Dyn** (10-17, `runs/hands/timing`, offline gate on ~1,400 labelled lift jumps) — Dyn's
   predicted landing swings with the lift's 34-tick cycle (it sees the platform) but a start state half a cycle off predicts
   the landing as well (error ratio true/shifted 0.92-0.98, gate needed <= 0.70; at still starts the error is flat across
