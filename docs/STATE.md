@@ -103,7 +103,11 @@ started at 01:21 and couch15 was stopped (at matched minutes xhigh equalled high
 at twice the latency); couch13 (Luna high; 2 bodies in the course, 7 deaths at 80 min) keeps running beside it. Read
 `couch16` and `couch17` first: `route.json`. At 01:52 couch16 had 8 of 8 bodies in the course by minute 30 (couch4: 7
 of 8 at 41) at p50 7.7 s with 1 failed call in 1,208, so couch13 (Luna; 4 of 8 in the course after 114 min) was stopped
-and a second Sol fleet `couch17` (couch5's notebook lineage) started at 01:55.
+and a second Sol fleet `couch17` (couch5's notebook lineage) started at 01:55. At 02:45 both fleets were healthy (p50
+7.5 s, 36 calls/min each, no throttle at 16 Sol bodies), all 16 bodies spent 60-90% of their time inside Bob-omb
+Battlefield, and the films showed them working the lower level (the trench lifts, the cannon area, the pale slope at the
+mountain base, the barred gate) and dying of attrition to bob-ombs and the Chomp before finding the trail up; the
+notebook lists the dead ends it confirmed. No loop defect visible; nothing changed.
 (telemetry stars and death-free stage, scoring only), `s2_raw.jsonl`, the notebook and the films before believing
 anything; `runs/motor/worth/watch.py <run>` is the health report the overnight watcher session (Sonnet) logs to
 `<run>/WATCH.md` every 20 min, with alerts in `<run>/ALERT.md`. The earlier plan below
