@@ -107,7 +107,10 @@ and a second Sol fleet `couch17` (couch5's notebook lineage) started at 01:55. A
 7.5 s, 36 calls/min each, no throttle at 16 Sol bodies), all 16 bodies spent 60-90% of their time inside Bob-omb
 Battlefield, and the films showed them working the lower level (the trench lifts, the cannon area, the pale slope at the
 mountain base, the barred gate) and dying of attrition to bob-ombs and the Chomp before finding the trail up; the
-notebook lists the dead ends it confirmed. No loop defect visible; nothing changed.
+notebook lists the dead ends it confirmed. No loop defect visible; nothing changed. At 03:40 (couch16 141 min, couch17
+107 min) the same: no star, no body at the Chomp area in the last hour, the rotating lift in 120 of couch16's last 200
+answers; the notebooks now carry the pink Bob-omb's own hint (cross the bridge, go left up the path past the cannon and
+the Chomp) as the plan and a FAILED list of the lower level's dead ends; Codex weekly 16%.
 (telemetry stars and death-free stage, scoring only), `s2_raw.jsonl`, the notebook and the films before believing
 anything; `runs/motor/worth/watch.py <run>` is the health report the overnight watcher session (Sonnet) logs to
 `<run>/WATCH.md` every 20 min, with alerts in `<run>/ALERT.md`. The earlier plan below
