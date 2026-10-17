@@ -308,13 +308,13 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
     return {"lives": lives, "ticks": tick}
 
 
-def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, store=None, reader=None, study=None, ground=None, dodge=False, avoid=False, support=0.0, afloat=(), device="cuda"):
+def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, store=None, reader=None, study=None, ground=None, dodge=False, avoid=False, support=0.0, afloat=(), eps=0.0, jitter=0, harm=None, device="cuda"):
     from couch.agent.motor import Asks, Chunks, Planner, Program, Ring, onehot, subgoal
     run, dev, n = Path(run), torch.device(device), env.n
     run.mkdir(parents=True, exist_ok=True)
     eyes, rec, pool = Eyes(dev, env.frame_hw, batch_size=n), Recorder(run, n, film, 1, 40), ThreadPoolExecutor(8)
-    chunks, prog, asks, gk = Chunks(n, env.factors, seed), Program(n), Asks(n, dev, env.frame_hw), Asks(n, dev, env.frame_hw)
-    plan = Planner(n, chunks, samples, support=support)
+    chunks, prog, asks, gk = Chunks(n, env.factors, seed), Program(n, jitter=jitter, neutral=env.factors[0] // 2, seed=seed), Asks(n, dev, env.frame_hw), Asks(n, dev, env.frame_hw)
+    plan = Planner(n, chunks, samples, support=support, eps=eps, seed=seed)
     start = np.array(start_pad(env.factors))
     pads, hist = np.tile(start, (n, 1)), np.tile(start, (2, n, 1))
     tok3 = foot3 = None
@@ -326,6 +326,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
     stats = {"arrived": 0, "goals": 0, "dropped": 0, "offscreen": 0, "cuts": 0, "plans": 0, "programs": 0, "found": 0, "reached": 0, "holds": 0, "hazards": 0}
     intent, follow, haz, hlive, hage = [None] * n, np.zeros(n, bool), torch.zeros(n, 8, 2, device=dev), torch.zeros(n, 8, device=dev), np.zeros(n, int)
     qpt, queue, iage = torch.zeros(n, 2, device=dev), [[] for _ in range(n)], np.zeros(n, int)
+    arm, armrng = np.ones(n, int), np.random.default_rng(seed + 41)
     calm, edge, wasprog, offside = np.zeros(n, int), np.full(n, -1), np.zeros(n, bool), np.zeros(n, bool)
     names, allow = list(getattr(env, "buttons", ())), np.ones((n, len(env.factors) - 1), bool)
     gap, fhist, held, heldat = np.zeros(n), torch.zeros(n, 10, 2, device=dev), [None] * n, np.zeros(n, int)
@@ -427,6 +428,10 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         continue
                     prog.arm(i, None)
                     edge[i], offside[i], follow[i] = -1, False, False
+                    if harm is not None:
+                        arm[i] = armrng.choice(3, p=harm.arms)
+                        with open(run / "arms.jsonl", "a") as fh:
+                            fh.write(json.dumps({"env": int(i), "tick": tick, "arm": int(arm[i])}) + "\n")
                     queue[i] = [x for x in (a[-1] if a[0] in ("goal", "edge", "program") and len(a) in (3, 4, 7) and isinstance(a[-1], list) else []) if isinstance(x, str) and x]
                     intent[i], iage[i] = (queue[i][0] if queue[i] else None), 0
                     if a[0] == "program":
@@ -585,16 +590,32 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         if b in names:
                             use[wet, names.index(b)] = True
                     stats["afloat"] = stats.get("afloat", 0) + int(wet[idx].sum())
+                    risk = None
+                    if harm is not None:
+                        with torch.no_grad():
+                            mp = harm.maps(tok3, foot3)
+                        src = np.where(arm == 2, (np.arange(n) + 1) % n, np.arange(n))
+                        w = torch.as_tensor(np.where(arm == 0, 0.0, harm.weight), dtype=torch.float32, device=dev)
+                        risk = (mp[src][idx], harm.ks, w[idx])
                     with lock, torch.no_grad():
                         fr = frame[idx] & ~lift[idx]
                         new[idx] = plan(dyn, idx, tok3[idx], prev[idx], foot3[idx], aim[idx], psi[idx] if fr.any() else None, fr, gtok[idx], gfoot[idx], np.where(hold[idx, None], False, use[idx]),
-                                        haz=(haz[idx], keep[idx]) if keep is not None else None, hold=hold[idx])
+                                        haz=(haz[idx], keep[idx]) if keep is not None else None, hold=hold[idx], risk=risk)
                     stats["plans"] += len(idx)
                 if pointer is not None and live:
                     new[idle & ~hold] = start
                 elif pointer is not None and still:
                     new[~has & ~prog.active() & np.array([f is not None for f in pointer.fut])] = start
                 prog(new)
+                if plan.forced or prog.delays:
+                    with open(run / "experiments.jsonl", "a") as fh:
+                        for i, r in plan.forced:
+                            fh.write(json.dumps({"kind": "forced", "env": i, "tick": tick, "rank": r}) + "\n")
+                        for i, dl in prog.delays:
+                            fh.write(json.dumps({"kind": "delay", "env": int(i), "tick": tick, "delay": dl}) + "\n")
+                    stats["forced"] = stats.get("forced", 0) + len(plan.forced)
+                    stats["delayed"] = stats.get("delayed", 0) + len(prog.delays)
+                    plan.forced, prog.delays = [], []
                 for i in np.flatnonzero(wasprog & ~prog.active()):
                     report(i, "program finished")
                 wasprog &= prog.active()

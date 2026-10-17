@@ -255,10 +255,11 @@ class Dyn(nn.Module):
 
 
 class Planner:
-    def __init__(self, n, chunks, samples=256, cost=3.0, ks=(4, 9, 19), stops=(0, 2, 4, 7, 10, 14), support=0.0):
+    def __init__(self, n, chunks, samples=256, cost=3.0, ks=(4, 9, 19), stops=(0, 2, 4, 7, 10, 14), support=0.0, eps=0.0, commit=10, seed=0):
         self.chunks, self.samples, self.cost, self.ks, self.stops, self.best, self.support = chunks, samples, cost, ks, stops, [None] * n, support
+        self.eps, self.commit, self.left, self.rng, self.forced = eps, commit, np.zeros(n, int), np.random.default_rng(seed + 29), []
 
-    def __call__(self, dyn, idx, tok3, prev, foot3, goals, psi=None, frame=None, tokg=None, footg=None, allow=None, haz=None, hold=None):
+    def __call__(self, dyn, idx, tok3, prev, foot3, goals, psi=None, frame=None, tokg=None, footg=None, allow=None, haz=None, hold=None, risk=None):
         dev = goals.device
         futs = self.chunks.gseq(len(idx), self.samples, dev)
         for j, i in enumerate(idx):
@@ -285,11 +286,34 @@ class Planner:
             d = d + self.danger(pred, *haz)
         if sup is not None:
             d = d + self.support * (1 - sup[:, :, -5:].mean(-1))
+        if risk is not None:
+            d = d + self.risky(pred, *risk)
         b = d.argmin(-1)
+        if self.eps:
+            top = d.argsort(-1)[:, :max(1, self.samples // 4)]
+            pick = top[torch.arange(len(idx), device=dev), torch.randint(0, top.shape[1], (len(idx),), device=dev)]
+            for j, i in enumerate(idx):
+                if self.left[i] <= 0 and self.rng.random() < self.eps / self.commit:
+                    self.left[i] = self.commit
+                    self.forced.append((int(i), int((d[j] < d[j, pick[j]]).sum())))
+            on = torch.as_tensor(self.left[idx] > 0, device=dev)
+            fresh = on & torch.as_tensor(self.left[idx] == self.commit, device=dev)
+            b = torch.where(fresh, pick, torch.where(on, torch.full_like(b, self.samples - 1), b))
+            self.left[idx] -= self.left[idx] > 0
         best = futs[torch.arange(len(idx), device=dev), b]
         for j, i in enumerate(idx):
             self.best[i] = best[j]
         return best[:, 0].cpu().numpy()
+
+    @staticmethod
+    def risky(pred, maps, ks, weight):
+        B, S = pred.shape[:2]
+        out = torch.zeros(B, S, device=pred.device)
+        for j, k in enumerate(ks):
+            q = pred[:, :, min(k, pred.shape[2]) - 1]
+            g = torch.stack([(q[..., 0] - 8) / 152 - 1, (q[..., 1] - 8) / 112 - 1], -1)[:, :, None]
+            out = out + F.grid_sample(maps[:, j:j + 1], g, align_corners=True, padding_mode="border")[:, 0, :, 0]
+        return weight[:, None] * out
 
     @staticmethod
     def danger(pred, pts, live, weight=120.0, sigma=14.0):
@@ -339,10 +363,17 @@ def subgoal(dyn, tok3, foot3, prev, ring, i, gtok, gfoot, near=40):
 
 
 class Program:
-    def __init__(self, n, cap=300):
+    def __init__(self, n, cap=300, jitter=0, neutral=12, seed=0):
         self.queue, self.then, self.pos, self.loop, self.ran, self.cap = [None] * n, [None] * n, np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), cap
+        self.jitter, self.neutral, self.rng, self.delays = jitter, neutral, np.random.default_rng(seed + 17), []
 
     def set(self, i, pads, cycles=1):
+        if self.jitter and len(pads) and int(cycles) <= 1 and pads[:, 1:].any():
+            d = int(self.rng.integers(0, self.jitter + 1))
+            wait = np.zeros((d, pads.shape[1]), pads.dtype)
+            wait[:, 0] = self.neutral
+            pads = np.concatenate([wait, pads], 0)
+            self.delays.append((i, d))
         self.queue[i], self.pos[i], self.loop[i], self.ran[i] = (pads if len(pads) else None), 0, max(1, int(cycles)) if len(pads) else 0, 0
 
     def clear(self, i):
