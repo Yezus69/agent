@@ -79,7 +79,15 @@ the in-flight turns compounded (couch6 p50 7 -> 14 s, p90 14 -> 56 s, failures +
 first minute). Fixed at 23:05 (b5fca6d): no client-side abandon; play calls carry a 60 s timeout that interrupts the
 server turn; a timed-out body is re-asked at once with no backoff, no tier demotion and no restart streak; pools back to
 envs+1. Both fleets restarted at 23:06 as `couch8` (couch6's notebook and `dyn.pt`, effort medium) and `couch9` (couch1's
-notebook, couch7's `dyn.pt`, effort low). Read `couch8` and `couch9` first: `route.json`
+notebook, couch7's `dyn.pt`, effort low). Those two ran at p50 30-50 s per call from their first minute: a probe with the
+fleets stopped showed gpt-6.1-sol on this account answering 4 concurrent trivial calls in 2.3 s but 8 concurrent in 40 s
+with 2 of 8 answered (6 of 8 at effort medium), while gpt-6-luna answered 8 concurrent in 1.8 s at either effort; earlier
+in the evening Sol had taken 18 concurrent at 7 s, so the Sol lane changed after the reset credit. Switched at 23:28
+(8585eca): Luna plays, Sol rewrites the notebook at reflections (`--model`, `--reflector`); the cut detector now needs
+one big token change followed by a stable view (the two real arena cuts in the diagnostic films measure 0.46 and 0.49,
+camera swings give runs of 0.37-0.45, and the one-tick rule had fired 41 times in 16 min on couch8). Fleets `couch10`
+(couch5's notebook lineage, couch8's `dyn.pt`) and `couch11` (couch1's notebook lineage, couch9's `dyn.pt`), 8 bodies
+each, p50 5.4 s per call with 4 frames. Read `couch10` and `couch11` first: `route.json`
 (telemetry stars and death-free stage, scoring only), `s2_raw.jsonl`, the notebook and the films before believing
 anything; `runs/motor/worth/watch.py <run>` is the health report the overnight watcher session (Sonnet) logs to
 `<run>/WATCH.md` every 20 min, with alerts in `<run>/ALERT.md`. The earlier plan below
