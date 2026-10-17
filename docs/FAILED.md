@@ -353,6 +353,13 @@ estimates from commit and note dates. Telemetry was used only to score unless an
   is 50 px off (p75 93) against 15-23 px inside its 2 s label range. Both links fail: no within-scene resolution in the
   metric, Lift used beyond its labels. Every earlier return primitive sat at 30-42% in view, 4-7% far. Revisit with Lift
   labels beyond 2 s and an oracle-subgoal arm; a return gate needs the oracle's 60% as ceiling and random's 27% as floor.
+- **gpt-6-luna as the couch player** (10-17 00:00-01:50, fleets couch10/11/13/15, about 5 h of body-time at efforts medium,
+  high and xhigh) — answers in 5-8 s and parse, but no sense of place: 0 of 8 (medium, 62 min) and 1 of 8 (high, 32 min)
+  bodies in the course against Sol's 5 of 8 at minute 14; bodies on the castle lawn called "Battlefield field"; xhigh equal
+  to high at twice the latency. Same verdict as 09-24/10-16 for pointing. Use Luna only as the budget fallback.
+- **Abandon a pending thinker call after 30 s and re-ask** (10-17 22:06-23:05, couch6-9) — the old turn kept running on the
+  server, in-flight turns compounded (p90 14 -> 56 s, failures +8/min) and Sol then failed at any concurrency for 2.5 h
+  (a throttle, most likely). Replaced by a 60 s per-call timeout that sends turn/interrupt; never re-ask a running call.
 ## Infrastructure (each cost hours)
 - Fleets returned one shared frame buffer: `s.motion` was 0 in every run before 09-21. `fleet.py` reassigned the shard's
   `wipe` (saves deleted or kept unasked, 10-04). The save was deleted at every reset until 09-28 and again 10-03..04.

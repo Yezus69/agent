@@ -5,6 +5,49 @@ Everything before 2026-10-16 (runs n1-n8, M1, M2, the credit defect, gates, pane
 afternoon's state (route runs dv1-dv6, swimming, practice, the distilled head) at ce82d6e. Older history by tag.
 
 ## Start here (next session)
+MORNING 2026-10-17 (the night of 10-16/17, owner away 21:20-05:20 with full authorization, goal "multiple stars, no
+cheating"): ZERO stars. The record of the night is the paragraphs below; the verdict in one place:
+- What ran: the couch player (System 2 plays, its own notebook, controller as hands) in fleets couch4..couch17; the last
+  two, `couch16` (249 min) and `couch17` (214 min), 8 gpt-6.1-sol bodies each, 16,433 thinker calls at p50 8 s, Codex
+  weekly 27% after one reset credit. Every one of the 16 bodies entered Bob-omb Battlefield by minute 30-34 and spent
+  70-93% of its time inside; every body died at least once (bob-ombs, the Chain Chomp, boulders at the trench exits,
+  falls) and re-entered on its own through the castle, the painting room, the star-select screen and the dialogs; two
+  bodies reached the Chain Chomp area; none reached the mountain trail, the summit or the King. The thinker's answers
+  were about the rotating lift in the trench 4,271 times of 16,433 (it never boarded it reliably), the bridge, the
+  trench, the cannon clearing and the pale slope; "summit" 173 times, "king" 253 times (plans, not sightings).
+- What the agent does now that it did not at 21:00: reaches the course with 8 of 8 bodies in 30 min (3 of 8 at 86 min
+  in couch1), comes back from a death by itself, writes a correct map of the castle grounds, the lobby, the painting
+  room and the lower battlefield in its notebook (891 and 853 words, 405 and 466 notes), carries the game's own hint
+  (the pink Bob-omb: cross the bridge, go left up the path) as its plan, uses then-programs on arrival and cycles for
+  strokes, reaches 88% of the targets it sets.
+- Fixed tonight (this session, commits 215343f, 019ef60, 501af15, b5fca6d, 8585eca; sessions 6cb645e, ab05a3d/eff08b7,
+  dce7e47): program asks timed into the program, stale targets dropped or edge-walked, the thinker's `use` list masks
+  the planner's buttons, no random pad at the tick a walk ends, braking planner, arrival when blocked or afloat,
+  painting-entry programs honoured, integer `cycles`, outcome reports accumulate, hung calls re-asked, no crash at the
+  ladder's end, camera cuts (token change then a stable view) drop targets and stale answers, grabbing with B and
+  dialog A named to the thinker, never idle beside an enemy, 60 s per-call timeout with turn/interrupt, `--model` /
+  `--reflector` / `--effort`; the end-game diagnostic harness (WARP/SETPOS diag binary, `runs/motor/worth/diag`).
+- Detours that cost the night: the client-side "abandon after 30 s" spiral (22:06-23:05) and the Sol throttle that
+  followed it (23:00-01:18, Sol unusable at any concurrency); Luna as the player (no sense of place: 0-1 of 8 bodies in
+  the course in an hour); local VLMs failed the player gate. About 2.5 h of the 8 ran without a working Sol fleet.
+- What blocks the first star, as the films show it: (1) precise platforming is open-loop: boarding the rotating lift
+  takes a timed jump the thinker can only attempt blind with 8 s between looks, so bodies spent hours at it; (2) the
+  hands avoid nothing, so bob-ombs, the Chomp and boulders wear a body down to a death every 20-30 min and the climb
+  restarts from the painting; (3) the thinker finds the trail only by mapping dead ends at 8 s per decision, and 4 h was
+  not enough for the lower level; (4) the summit fight (grab from behind with B, three throws) was never reached, and
+  the diagnostic showed the loop losing bodies off the arena rim before the fixes.
+- Distance to the bar: unchanged in kind. The thinker-as-player loop works as an agent (it maps, plans, re-enters,
+  learns the controls) but it is bounded by its decision latency and by hands that have no learned value: nothing in
+  the loop gets a timed jump or a hazard right by itself, and no number tonight rose with compute except the map.
+- Next: (a) closed-loop precise maneuvers: an ask the tick a body arrives next to the thing (no calm wait), programs
+  that stop on a visible outcome, and practice of a maneuver the thinker names (board the lift) with the controller's
+  own attempts scored by the thinker; (b) a hazard value from the store's deaths (278k rows of course play with
+  telemetry deaths for scoring only) so the planner's chunks avoid bob-ombs, the Chomp and rims; (c) the notebook as a
+  map: kept frames tied to places and the plan's next waypoint chosen among them; (d) keep Sol at 8-9 concurrent per
+  fleet and never re-ask a call that is still running server-side.
+Data: `runs/motor/worth/couch16` (41 GB) and `couch17` (35 GB) stores and films, their notebooks, `diag/` (sheets,
+telemetry), earlier couch* runs (couch4, couch6-15: purge after reading); night1's 61 GB store is still there.
+
 Owner's decision 2026-10-16 evening (AGENTS.md): the agent learns a new game like a person on a couch; System 2 is the
 PLAYER and may keep its own written memory; priors are wanted. Built and launched the same night: the couch player
 (`couch/agent/player.py`: `Player`, `Notebook`, prompts `PLAY` / `REFLECT`, the JSON schema; `motor.Program` runs button
