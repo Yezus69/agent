@@ -5,29 +5,37 @@ Everything before 2026-10-16 (runs n1-n8, M1, M2, the credit defect, gates, pane
 afternoon's state (route runs dv1-dv6, swimming, practice, the distilled head) at ce82d6e. Older history by tag.
 
 ## Start here (next session)
-AFTERNOON 2026-10-17 (session "hands and latency"; evidence in runs/hands/understand/*.md, designs and verdicts in
-runs/hands/{design.md, sup_ab*, timing, harm_map, worth}; FAILED.md has every verdict):
-- Diagnosis of the night: bodies stood still on 72% of ticks, 65% of body-time waiting for the thinker (waits p50 9.4 s);
-  14/18 deaths came standing but that is the base rate (a moving body is hit 2.7x as often per tick); the lift took 26% of
-  body-time and was a dead end; the thinker never aimed at the cheapest star ('pound' once in 16,437 answers).
-- Built (commits e010a5a, ed8b28d): Sol FAST (effort low, short baseInstructions, compact schema: 8.4 -> ~5.5 s); a local
-  grounder (Qwen3.6 on the PRO 5000; local VLMs point well in RELATIVE 0-1000 coordinates, the 10-16 verdict was a misread)
-  that re-finds the thinker's intents on fresh frames ~1 Hz and walks the body through a queue of up to 3 intents per
-  answer (wait share 65% -> 4-30%); OBJECTIVES + per-body assignment at reflections (the thinker then assigns bodies to
-  'Free Chain Chomp's star' by itself); per-model thinker lanes with in-flight caps and a circuit breaker (the account
-  answers only ~5-7 concurrent turns PER MODEL; gpt-6.1-sol, gpt-6-astra and gpt-6-sol have separate lanes; bursts of
-  10-16 hung every call for ~30 min); then-programs with cycles, 16 steps / 100 ticks; GPU chunk sampling (1024 candidates).
-- System 1 (the owner's direction at 14:00: 'the VLM will never run in real time; improve the system that runs while it
-  thinks'): the hands can now leave water by themselves (planner may press A/B/Z while afloat: thinker off water 50% -> 6%,
-  castle 4/8 -> 8/8); Dyn's channel 2 learns P(dry) from the foot head (AUC 0.874 vs 0.837 shuffled pads) but as a cost at
-  a hand-set weight it did nothing (FAILED); a screen-only damage detector distilled from Qwen labels of own frames
-  (precision 0.83-0.88, recall 0.73 vs telemetry); Dyn cannot time a jump yet (it sees the lift's cycle but not the firing
-  moment's effect; FAILED) -> forced experiments in the planner (--eps) and random firing delays (--jitter) now log
-  within-state variation for learning consequences. In progress: a learned harm map M_k(cell) priced in ticks (plumbing
-  in Planner.risky / drive harm=, per-intent arms real/off/shuffled), a TD safety value S over landing cells.
-- Runs: m1-m4 collapsed on the thinker's concurrency limit; m5 (new loop, buttons masked) 43% water; q1 Qwen as player
-  0/8 course (FAILED); m6 (12 bodies, Sol + Astra lanes, afloat buttons) from 14:36, read runs/hands/m6 first.
-- Tools: runs/hands/tools/{score.py (telemetry scoring), sheet.py (contact sheets), ab.py, probe_sol.py}.
+AFTERNOON 2026-10-17 (session "hands and latency"; evidence runs/hands/understand/*.md; designs, A/Bs and verdicts under
+runs/hands/; FAILED.md has every verdict and, new, "The rule these entries teach"). Read this, then FAILED.md's rule.
+- The night's diagnosis: bodies stood still 72% of ticks (65% waiting for the thinker); deaths standing = base rate; the
+  lift took 26% of body-time; the thinker never aimed at the cheapest star.
+- Thinker side, built and working (commits e010a5a..17c8fb6): Sol FAST (effort low, short baseInstructions, compact schema;
+  ~5.5 s); a local grounder (Qwen3.6 on the PRO 5000; local VLMs point in RELATIVE 0-1000 coordinates) that re-finds the
+  thinker's intents on fresh frames ~1 Hz and walks a queue of up to 3 intents per answer (wait share 65% -> 17-20%);
+  OBJECTIVES + per-body assignment at reflections (the thinker now sends bodies to the Chain Chomp star by itself); thinker
+  lanes (`--lanes gpt-6.1-sol,gpt-6-astra`, `--inflight 4` per lane: the account answers only ~5-7 concurrent turns PER
+  MODEL; bursts above that hang every call for ~30 min); hits reported to the thinker.
+- System 1 (the owner's direction at 14:00: the VLM will never be real time; improve the system that acts while it thinks):
+  WORKED: the planner may press A/B/Z while afloat (`--afloat A,B,Z`; thinker off water 50% -> 6%, castle 4/8 -> 8/8);
+  planner hysteresis (`--keep 8`; the hands had dithered 11-15 stick changes per 3 s since at least 10-16, blending plans;
+  now 5, arrivals equal, water/deaths lower n.s.); GPU chunk sampling; a damage sense (`couch/agent/sense.py`: whole-frame
+  hit detector distilled from Qwen labels of own frames, precision 0.83 / recall 0.73 vs telemetry; scene danger AUC 0.91).
+  FAILED (all for one reason, see FAILED's rule): support/dry cost (hand-set and priced), hindsight harm map, TD safety
+  value, jump timing, and earlier time-to-goal: heads trained on logged play know the scene, not the choice.
+  BUILT for the fix: forced experiments (`--eps`, x5 in dangerous scenes) and random firing delays (`--jitter`), logged in
+  <run>/experiments.jsonl; runs/hands/cf/train.py trains and gates on held-out FORCED rows (within-state test: executed
+  chunk vs the state's mean over 64 random chunks). First reading (x2, thinker off, 1,131 dry-start forced rows, ~10 water
+  entries): executed 0.988 vs state mean 0.918, i.e. the chunk carries entry information; exits from water are at chance
+  (2 s is too short).
+- Runs: m1-m4 collapsed on the concurrency limit; m5 43% water; q1 Qwen as player 0/8 (FAILED); m6 (lanes, afloat): 7/12 in
+  the course in 70 min, one body in the Chomp area, 49 hits per course-hour, water 35%, 0 pounds; m7 (+hysteresis, sense,
+  experiments) from 15:47 for 4 h: read runs/hands/m7 and its score (tools/score.py) first; x2 thinker-off experiment fleet.
+- Next, in order: (1) more forced data, then train the dry channel and a categorical landing head on forced rows and A/B
+  them thinker-off and thinker-on (gate: within-state gap on held-out forced rows); (2) a horizon beyond 2 s for water exits
+  and edge falls (K=40 labels, or a value trained by TD on forced rows only); (3) the 10 Hz aim head (runs/hands/aim, distilled
+  from the grounder's logged answers) once it passes its gate, so the VLM leaves the inner loop; (4) the castle moat and
+  the BoB trench are where bodies lose most time; the Chomp stake has not been reached alive yet.
+- Tools: runs/hands/tools/{score.py, sheet.py, ab.py, keep.py, probe_sol.py}; runs/hands/cf/train.py.
 
 MORNING 2026-10-17 (the night of 10-16/17, owner away 21:20-05:20 with full authorization, goal "multiple stars, no
 cheating"): ZERO stars. The record of the night is the paragraphs below; the verdict in one place:
