@@ -170,21 +170,31 @@ GROUND = ("The player controls Mario in this 3D game and wants this next: \"{int
           "is already there. visible is false when the place is not on the image, and side then says where it is. hazards: every enemy or hazard on the image "
           "that could hurt Mario. All points relative to the image in 0-1000.")
 HAZARDS = "The player controls Mario in this 3D game. hazards: every enemy or hazard on this image that could hurt Mario, points relative to the image in 0-1000."
+STEP = ("The player controls Mario in this 3D game and is heading for: \"{intent}\". point_2d is a spot on solid walkable ground about two seconds of "
+        "running ahead of Mario, clearly away from his feet, in the direction that makes progress toward that place (if it is off screen, toward the edge "
+        "it lies beyond): not into water, not off an edge, not into an enemy. jump is true when Mario must jump now (onto a ledge or a platform, over a gap, "
+        "an obstacle or an enemy). done is true only when Mario is already standing at that place. visible says whether the place itself is on the image. "
+        "Points relative to the image in 0-1000.")
 PT = {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}
+STEPS = {"type": "object", "properties": {"visible": {"type": "boolean"}, "side": {"type": "string", "enum": ["none", "left", "right", "ahead", "behind"]}, "done": {"type": "boolean"},
+                                         "jump": {"type": "boolean"}, "point_2d": PT}, "required": ["visible", "side", "done", "jump", "point_2d"], "additionalProperties": False}
 SEEN = {"type": "object", "properties": {"hazards": {"type": "array", "items": PT, "maxItems": 8}}, "required": ["hazards"], "additionalProperties": False}
 FIND = {"type": "object", "properties": {"visible": {"type": "boolean"}, "side": {"type": "string", "enum": ["none", "left", "right", "ahead", "behind"]}, "done": {"type": "boolean"},
                                          "point_2d": PT, "hazards": SEEN["properties"]["hazards"]}, "required": ["visible", "side", "done", "point_2d", "hazards"], "additionalProperties": False}
 
 
 class Grounder:
-    def __init__(self, local, n, hw=(240, 320), overlay=0.3):
-        self.local, self.n, self.hw, self.overlay = local, n, hw, overlay
+    def __init__(self, local, n, hw=(240, 320), overlay=0.3, fast=False):
+        self.local, self.n, self.hw, self.overlay, self.fast = local, n, hw, overlay, fast
         self.fut, self.asked = [None] * n, np.full(n, -10 ** 9)
         self.cells, self.looks, self.calls, self.lost = np.zeros(300), 0, 0, 0
 
     def ask(self, i, t, frame, intent=None):
-        text = GROUND.format(intent=intent) if intent else HAZARDS
-        self.fut[i], self.asked[i] = (t, intent, self.local.ask(text, [frame], schema=FIND if intent else SEEN, key=json.dumps({"env": i, "t": int(t), "intent": intent}), scale=2)), t
+        if self.fast:
+            text, schema, scale = STEP.format(intent=intent), STEPS, 1
+        else:
+            text, schema, scale = (GROUND.format(intent=intent), FIND, 2) if intent else (HAZARDS, SEEN, 2)
+        self.fut[i], self.asked[i] = (t, intent, self.local.ask(text, [frame], schema=schema, key=json.dumps({"env": i, "t": int(t), "intent": intent, "fast": self.fast}), scale=scale)), t
         self.calls += 1
 
     def px(self, p):
@@ -210,7 +220,7 @@ class Grounder:
         keep = [p for p, c in zip(pts, cell) if self.looks < 40 or self.cells[c] / self.looks < self.overlay]
         out = {"t": f[0], "intent": f[1], "hazards": keep}
         if f[1] and isinstance(a.get("point_2d"), list) and len(a["point_2d"]) == 2:
-            out |= {"visible": bool(a.get("visible")), "side": a.get("side", "none"), "done": bool(a.get("done")), "target": self.px(a["point_2d"])}
+            out |= {"visible": bool(a.get("visible")), "side": a.get("side", "none"), "done": bool(a.get("done")), "jump": bool(a.get("jump")), "target": self.px(a["point_2d"])}
         return out
 
     def stats(self):

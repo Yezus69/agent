@@ -308,7 +308,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
     return {"lives": lives, "ticks": tick}
 
 
-def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, store=None, reader=None, study=None, ground=None, dodge=False, avoid=False, support=0.0, afloat=(), eps=0.0, jitter=0, harm=None, sense=None, keep=0.0, device="cuda"):
+def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, store=None, reader=None, study=None, ground=None, dodge=False, avoid=False, support=0.0, afloat=(), eps=0.0, jitter=0, harm=None, sense=None, keep=0.0, fast=0, device="cuda"):
     from couch.agent.motor import Asks, Chunks, Planner, Program, Ring, onehot, subgoal
     run, dev, n = Path(run), torch.device(device), env.n
     run.mkdir(parents=True, exist_ok=True)
@@ -326,7 +326,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
     stats = {"arrived": 0, "goals": 0, "dropped": 0, "offscreen": 0, "cuts": 0, "plans": 0, "programs": 0, "found": 0, "reached": 0, "holds": 0, "hazards": 0}
     intent, follow, haz, hlive, hage = [None] * n, np.zeros(n, bool), torch.zeros(n, 8, 2, device=dev), torch.zeros(n, 8, device=dev), np.zeros(n, int)
     qpt, queue, iage = torch.zeros(n, 2, device=dev), [[] for _ in range(n)], np.zeros(n, int)
-    arm, armrng = np.ones(n, int), np.random.default_rng(seed + 41)
+    arm, armrng, hopto = np.ones(n, int), np.random.default_rng(seed + 41), np.zeros(n, int)
     calm, edge, wasprog, offside = np.zeros(n, int), np.full(n, -1), np.zeros(n, bool), np.zeros(n, bool)
     names, allow = list(getattr(env, "buttons", ())), np.ones((n, len(env.factors) - 1), bool)
     gap, fhist, held, heldat = np.zeros(n), torch.zeros(n, 10, 2, device=dev), [None] * n, np.zeros(n, int)
@@ -530,10 +530,10 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         intent[i], iage[i] = (queue[i][0] if queue[i] else None), 0
                         if follow[i]:
                             has[i], follow[i] = False, False
-                    want = np.array([x is not None for x in intent]) & ~prog.active() & (~has | follow)
+                    want = np.array([x is not None for x in intent]) & ~prog.active() & ((~has | follow) if not fast else (edge < 0) | follow)
                     for i in range(n):
                         a = ground.take(i)
-                        if a is None or cutat[i] >= a["t"]:
+                        if a is None or cutat[i] >= a["t"] or (fast and tick - a["t"] > 15):
                             continue
                         pts = [q for q in (gk.map(i, x, y, 16.0) for x, y in a["hazards"]) if q is not None][:8]
                         hlive[i] = 0
@@ -548,23 +548,30 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                             queue[i] = queue[i][1:]
                             intent[i], follow[i], has[i], iage[i] = (queue[i][0] if queue[i] else None), False, False, 0
                             stats["reached"] += 1
-                        elif a["visible"]:
+                        elif a["visible"] or fast:
                             q = gk.map(i, *a["target"])
-                            if q is not None and has[i] and edge[i] < 0:
+                            if fast and q is not None and has[i] and float((q - foot3[i, -1, :2]).norm()) < 15:
+                                q, stats["onfeet"] = None, stats.get("onfeet", 0) + 1
+                            if fast and a.get("jump") and q is not None:
+                                hopto[i] = tick + 10
+                                stats["hops"] = stats.get("hops", 0) + 1
+                            if q is not None and has[i] and edge[i] < 0 and not fast:
                                 f0 = foot3[i, -1, :2]
                                 u, v = q - f0, goal[i] - f0
                                 if (q - goal[i]).norm() > 40 and float((u * v).sum() / (u.norm() * v.norm()).clamp_min(1e-6)) < 0.5:
                                     q, stats["vetoed"] = None, stats.get("vetoed", 0) + 1
                             if q is not None:
-                                goal[i], has[i], follow[i], close[i], left[i], edge[i], frame[i], lift[i] = q, True, True, 0, 100, -1, False, False
+                                goal[i], has[i], follow[i], close[i], left[i], edge[i], frame[i], lift[i] = q, True, True, 0, 30 if fast else 100, -1, False, False
                                 stats["found"] += 1
                         elif a["side"] in ("left", "right", "ahead", "behind"):
                             edge[i] = sides.index({"ahead": "top", "behind": "bottom"}.get(a["side"], a["side"]))
                             goal[i] = torch.tensor(rim[sides[edge[i]]], device=dev)
-                            has[i], follow[i], close[i], left[i], frame[i], lift[i] = True, True, 0, 30, False, False
-                    want = np.array([x is not None for x in intent]) & ~prog.active() & (~has | follow)
+                            has[i], follow[i], close[i], left[i], frame[i], lift[i] = True, True, 0, 10 if fast else 30, False, False
+                    want = np.array([x is not None for x in intent]) & ~prog.active() & ((~has | follow) if not fast else (edge < 0) | follow)
                     for i in range(n):
-                        if ground.fut[i] is None and ((tick % 10 == i % 10 and tick - ground.asked[i] >= 10) or (want[i] and not has[i] and tick - ground.asked[i] >= 3)):
+                        if fast and not want[i]:
+                            continue
+                        if ground.fut[i] is None and ((fast and tick - ground.asked[i] >= fast) or (not fast and tick % 10 == i % 10 and tick - ground.asked[i] >= 10) or (want[i] and not has[i] and tick - ground.asked[i] >= 3)):
                             gk.seed(i)
                             ground.ask(i, tick, frames[i], intent[i] if want[i] else None)
                 ring.step(tick, tok3[:, -1], foot3[:, -1])
@@ -598,6 +605,8 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     for b in afloat:
                         if b in names:
                             use[wet, names.index(b)] = True
+                    if fast and "A" in names:
+                        use[hopto > tick, names.index("A")] = True
                     stats["afloat"] = stats.get("afloat", 0) + int(wet[idx].sum())
                     risk = None
                     if harm is not None:
