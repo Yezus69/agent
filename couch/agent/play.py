@@ -327,7 +327,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
     calm, edge, wasprog, offside = np.zeros(n, int), np.full(n, -1), np.zeros(n, bool), np.zeros(n, bool)
     names, allow = list(getattr(env, "buttons", ())), np.ones((n, len(env.factors) - 1), bool)
     gap, fhist, held = np.zeros(n), torch.zeros(n, 10, 2, device=dev), [None] * n
-    freet, cutat, cuts = np.zeros(n, int), np.full(n, -1), np.zeros(n, bool)
+    freet, cutat, cuts, lastjump = np.zeros(n, int), np.full(n, -1), np.zeros(n, bool), np.zeros(n)
     sides = ("left", "right", "top", "bottom")
     live = pointer is not None and not getattr(pointer, "instant", False)
     report = pointer.report if hasattr(pointer, "report") else (lambda i, what: None)
@@ -365,7 +365,8 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                 still_cam = ((moved[:, 1:] - asks.pts).norm(dim=-1).mean(1) < 1.0).cpu().numpy()
                 calm = np.where(still_cam, calm + 1, 0)
                 asks.update(moved[:, 1:], vis[:, 1:])
-                cuts = (1 - torch.nn.functional.cosine_similarity(tok3[:, 1].float().flatten(1), tok3[:, 2].float().flatten(1), dim=1) > 0.35).cpu().numpy() & ~d
+                jump = (1 - torch.nn.functional.cosine_similarity(tok3[:, 1].float().flatten(1), tok3[:, 2].float().flatten(1), dim=1)).cpu().numpy()
+                cuts, lastjump = (lastjump > 0.35) & (jump < 0.15) & ~d, jump
                 cutat[cuts] = tick
                 for i in np.flatnonzero(cuts & has & (edge < 0)):
                     report(i, "the camera cut to a new view, so the target was dropped; decide again from the new frames")

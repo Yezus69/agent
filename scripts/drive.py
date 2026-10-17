@@ -61,7 +61,9 @@ def main():
     ap.add_argument("--effort", default="medium", help="the thinker's reasoning effort per play answer")
     ap.add_argument("--notebook", default="", help="continue from this notebook directory (default <run>/notebook)")
     ap.add_argument("--reflect", type=float, default=600.0, help="seconds between notebook rewrites")
-    ap.add_argument("--weekly", type=int, default=95, help="gpt-6.1-sol plays until the Codex weekly budget reaches this percent, then gpt-6-luna until 99, then the reflex pointer")
+    ap.add_argument("--weekly", type=int, default=95, help="the first model plays until the Codex weekly budget reaches this percent, then the second until 99, then the reflex pointer")
+    ap.add_argument("--model", default="gpt-6.1-sol", help="the Codex model that plays (gpt-6.1-sol or gpt-6-luna); the other is the fallback")
+    ap.add_argument("--reflector", default="gpt-6.1-sol", help="the Codex model that rewrites the notebook at reflections")
     ap.add_argument("--learn", type=int, default=0)
     ap.add_argument("--head", default="/home/yezus/agent/runs/motor/propose/head_final.pt", help="the distilled pointer: the reflex fallback under System 2 (--point 1), the only pointer with --point 0")
     ap.add_argument("--still", type=int, default=1, help="hold the neutral pad while a System 2 answer is pending and no goal is held")
@@ -111,13 +113,14 @@ def main():
             if a.thinker == "local":
                 s2, models = Local(model=a.local_model, log=str(run / "s2_raw.jsonl"), workers=min(12, a.envs + 1), timeout=120.0, think=False), ((a.local_model, 100),)
             else:
-                s2, models = S2(model="gpt-6.1-sol", effort=a.effort, workers=min(12, a.envs + 1), timeout=120.0, log=str(run / "s2_raw.jsonl"), max_weekly=99), (("gpt-6.1-sol", a.weekly), ("gpt-6-luna", 99))
+                other = "gpt-6-luna" if a.model == "gpt-6.1-sol" else "gpt-6.1-sol"
+                s2, models = S2(model=a.model, effort=a.effort, workers=min(12, a.envs + 1), timeout=120.0, log=str(run / "s2_raw.jsonl"), max_weekly=99), ((a.model, a.weekly), (other, 99))
             reflex = None
             if a.head:
                 reflex = Head().to(dev).eval()
                 sd = torch.load(a.head, map_location=dev)
                 reflex.load_state_dict(sd.get("state", sd))
-            pointer = Player(s2, cfg["brief"].strip(), a.envs, buttons, env.factors, Notebook(a.notebook or run / "notebook"), env.frame_hw, effort=a.effort, reflect=a.reflect, hz=a.hz or 10.0, head=reflex, models=models)
+            pointer = Player(s2, cfg["brief"].strip(), a.envs, buttons, env.factors, Notebook(a.notebook or run / "notebook"), env.frame_hw, effort=a.effort, reflect=a.reflect, hz=a.hz or 10.0, head=reflex, models=models, reflector=(a.reflector, 99))
         labels = learner = store = study = reader = None
         if a.learn or a.store or a.study:
             labels = Labels(a.envs, env.factors, dev)

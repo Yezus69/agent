@@ -155,10 +155,10 @@ class Notebook:
 class Player:
     instant = False
 
-    def __init__(self, s2, brief, n, buttons, factors, notebook, hw=(240, 320), every=200, gap=10, effort="medium", reflect=600.0, hz=10.0, log=None, head=None, models=(("gpt-6.1-sol", 95), ("gpt-6-luna", 99))):
+    def __init__(self, s2, brief, n, buttons, factors, notebook, hw=(240, 320), every=200, gap=10, effort="medium", reflect=600.0, hz=10.0, log=None, head=None, models=(("gpt-6.1-sol", 95), ("gpt-6-luna", 99)), reflector=None):
         self.s2, self.brief, self.n, self.buttons, self.factors, self.book, self.hw = s2, brief, n, list(buttons), list(factors), notebook, hw
         self.every, self.gap, self.effort, self.reflect_every, self.hz, self.log, self.head = every, gap, effort, reflect, hz, log, head
-        self.models, self.tier, self.streak = list(models), 0, 0
+        self.models, self.tier, self.streak, self.reflector = list(models), 0, 0, reflector
         self.schema = schema(self.buttons)
         self.ring = [collections.deque(maxlen=151) for _ in range(n)]
         self.fut, self.asked, self.answers = [None] * n, np.full(n, -10 ** 9), []
@@ -315,7 +315,7 @@ class Player:
         recent = "".join(f"- body {i}: {a}; expected: {e}; controller: {o or 'running'}\n" for i in range(self.n) for _, _, a, e, o in list(self.last[i])[-2:])
         text = (f"{self.brief}\n\nCURRENT NOTEBOOK:\n{self.book.text or '(empty)'}\n\nNEW NOTES SINCE THE LAST REWRITE:\n{notes}\nRECENT DECISIONS AND OUTCOMES:\n{recent or '- none\n'}\n"
                 + (f"KEPT FRAMES: {len(rows)} on the sheet, numbered.\n\n" if rows else "KEPT FRAMES: none.\n\n") + REFLECT)
-        model, cap = self.models[min(self.tier, len(self.models) - 1)]
+        model, cap = self.reflector or self.models[min(self.tier, len(self.models) - 1)]
         self.reflecting = (self.s2.ask(text, [sheet] if sheet is not None else [], schema=REFLECTED, effort="high", key=f"reflect:{self.reflections}:{model}", scale=1, model=model, cap=cap), rows, len(fresh))
 
     def stats(self):
