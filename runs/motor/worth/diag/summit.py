@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -23,7 +24,7 @@ WORTH = AGENT / "runs/motor/worth"
 NEUTRAL = np.array([12] + [0] * 14)
 FORWARD = np.array([22] + [0] * 14)
 TAP_A = np.array([12, 1] + [0] * 13)
-STARTS = {"summit": (2370.0, 4120.0, -3007.0), "entry": None}
+STARTS = {"summit": (2370.0, 4120.0, -3007.0), "plateau": (3800.0, 4400.0, -5000.0), "entry": None}
 FAILS = (OSError, EOFError, Sm64BridgeError)
 
 
@@ -81,6 +82,7 @@ class DiagFleet:
                 self.pads(i, TAP_A, 1)
                 t = self.pads(i, NEUTRAL, 10)
             row["dialog_presses"] = k
+            self.pads(i, NEUTRAL, 3)
             sim.get_frame()
             r = sim.proc.command("SETPOS %.1f %.1f %.1f" % self.start)
             t = self.pads(i, NEUTRAL, 20)
@@ -198,6 +200,7 @@ def main():
         shutil.copytree(a.source, book)
     shutil.copytree(book, run / "notebook_before", dirs_exist_ok=True)
     shutil.copy(a.dyn, run / "dyn_start.pt")
+    (run / "revision.txt").write_text(subprocess.run(["git", "-C", str(AGENT), "log", "-1", "--format=%H %ci"], capture_output=True, text=True).stdout + subprocess.run(["git", "-C", str(AGENT), "status", "--short", "couch", "scripts"], capture_output=True, text=True).stdout)
     cfg = load("sm64")
     buttons = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
     env = DiagFleet(a.envs, run / "sims", a.seed, buttons, STARTS[a.start])

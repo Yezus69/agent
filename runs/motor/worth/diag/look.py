@@ -12,7 +12,11 @@ ACT = {0x0C400201: "idle", 0x04000440: "walk", 0x0100088C: "freefall", 0x0C40020
        0x00001302: "star_dance_exit", 0x00001307: "star_dance_no_exit", 0x00001904: "fall_after_star", 0x00001303: "star_dance_water",
        0x00021311: "standing_death", 0x00021316: "death_on_back", 0x00021315: "death_on_stomach", 0x00001928: "death_exit", 0x0000192A: "falling_death_exit",
        0x00001926: "exit_airborne", 0x00001327: "exit_land_save_dialog", 0x00001924: "spawn_spin_air", 0x00001325: "spawn_spin_land",
-       0x20001305: "reading_auto_dialog", 0x00001306: "waiting_for_dialog", 0x30001303: "reading_npc_dialog", 0x00001320: "disappeared", 0x00001308: "star_grab_cutscene"}
+       0x20001305: "reading_auto_dialog", 0x00001306: "waiting_for_dialog", 0x30001303: "reading_npc_dialog", 0x00001320: "disappeared", 0x00001308: "star_grab_cutscene",
+       0x00000443: "turning", 0x00000444: "turn_done", 0x0C00023D: "brake_stop", 0x03000880: "jump", 0x03000881: "double_jump", 0x01000882: "triple_jump", 0x01000883: "backflip",
+       0x01000887: "side_flip", 0x03000889: "long_jump", 0x0188088A: "dive", 0x00840452: "dive_slide", 0x00020462: "kb_back", 0x0C008220: "crouch", 0x0C008221: "start_crouch",
+       0x0C008222: "stop_crouch", 0x00000446: "hold_walk", 0x00000442: "run_stop?", 0x0000054C: "butt_slide_air?", 0x00020339: "squished?", 0x0C400205: "panting", 0x04000440: "walk",
+       0x0C400202: "start_sleep", 0x0C000203: "sleep", 0x00000386: "unknown_386", 0x0C000232: "freefall_land_stop", 0x04000471: "jump_land", 0x0400044A: "slide_kick_slide?", 0x00000445: "sidestep_l"}
 STAR_DANCE = {0x00001302, 0x00001307, 0x00001904, 0x00001303, 0x00001926, 0x00001327}
 DEATH = {0x00021311, 0x00021316, 0x00021315, 0x00001928, 0x0000192A, 0x0000192C, 0x00020467, 0x00021313, 0x00001929}
 HOLD = {0x08000208, 0x00000447, 0x80000589, 0x00000383}
