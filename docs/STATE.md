@@ -73,7 +73,13 @@ throwing with B and pressing A at a dialog among then-programs and says never to
 on a ledge or in water. The Codex weekly meter was reset from 85% to 0% at 22:58 with one of the three credits (two
 left). couch4 (100 min, 8 of 8 bodies in the course at some point, 8 deaths, 0 stars) was stopped at 23:01 and restarted
 as `couch7` on that code with the thinker at effort "low" (latency test against couch6 at "medium"; same notebook
-couch1/notebook, couch4's `dyn.pt`). Read `couch6` and `couch7` first: `route.json`
+couch1/notebook, couch4's `dyn.pt`). That restart exposed an incident of my own making: the review's "abandon a pending
+call after 30 s and re-ask" (019ef60) re-asked while the old turn kept running on the server, and with pools of 2*envs+1
+the in-flight turns compounded (couch6 p50 7 -> 14 s, p90 14 -> 56 s, failures +8 per min; couch7 the same from its
+first minute). Fixed at 23:05 (b5fca6d): no client-side abandon; play calls carry a 60 s timeout that interrupts the
+server turn; a timed-out body is re-asked at once with no backoff, no tier demotion and no restart streak; pools back to
+envs+1. Both fleets restarted at 23:06 as `couch8` (couch6's notebook and `dyn.pt`, effort medium) and `couch9` (couch1's
+notebook, couch7's `dyn.pt`, effort low). Read `couch8` and `couch9` first: `route.json`
 (telemetry stars and death-free stage, scoring only), `s2_raw.jsonl`, the notebook and the films before believing
 anything; `runs/motor/worth/watch.py <run>` is the health report the overnight watcher session (Sonnet) logs to
 `<run>/WATCH.md` every 20 min, with alerts in `<run>/ALERT.md`. The earlier plan below
