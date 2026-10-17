@@ -569,11 +569,14 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                                 dx, dy = float(q[0] - f0[0]), float(q[1] - f0[1])
                                 g, r = int(round(np.sqrt(env.factors[0]))), max(abs(dx), abs(dy), 1e-6)
                                 cell = (g // 2 + int(round(-dy / r * (g // 2)))) * g + (g // 2 + int(round(dx / r * (g // 2))))
-                                hop = np.zeros((10, len(env.factors)), np.int64)
-                                hop[:, 0], hop[:6, 1 + names.index("A")] = cell, 1
+                                hold, double = int(armrng.integers(3, 11)), bool(armrng.random() < 0.3)
+                                hop = np.zeros((hold + 4 + (hold + 4 if double else 0), len(env.factors)), np.int64)
+                                hop[:, 0], hop[:hold, 1 + names.index("A")] = cell, 1
+                                if double:
+                                    hop[hold + 4:2 * hold + 4, 1 + names.index("A")] = 1
                                 prog.set(i, hop)
                                 has[i], follow[i] = False, False
-                                mids[i] = ("hop", intent[i], prog.lastdelay[i])
+                                mids[i] = ("hop", intent[i], prog.lastdelay[i], hold, double)
                                 stats["hops"] = stats.get("hops", 0) + 1
                                 continue
                             if q is not None and has[i] and edge[i] < 0 and not fast:
@@ -658,12 +661,12 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     plan.forced, prog.delays = [], []
                 for i in np.flatnonzero(wasprog & ~prog.active()):
                     report(i, "program finished")
-                    src, phrase, dl = mids.pop(i, ("program", intent[i], prog.lastdelay[i]))
+                    src, phrase, dl, *extra = mids.pop(i, ("program", intent[i], prog.lastdelay[i]))
                     if ground is not None and phrase and dl >= 0:
                         mid = f"{i}:{tick}"
                         pending += [(tick + 20, i, mid, phrase, 2), (tick + 100, i, mid, phrase, 10)]
                         with open(run / "experiments.jsonl", "a") as fh:
-                            fh.write(json.dumps({"kind": "maneuver", "env": int(i), "tick": tick, "source": src, "intent": phrase, "delay": int(dl)}) + "\n")
+                            fh.write(json.dumps({"kind": "maneuver", "env": int(i), "tick": tick, "source": src, "intent": phrase, "delay": int(dl)} | ({"hold": extra[0], "double": extra[1]} if extra else {})) + "\n")
                 if ground is not None:
                     for c in [c for c in pending if c[0] <= tick]:
                         ground.check(c[2], c[4], frames[c[1]], c[3])

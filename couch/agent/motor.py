@@ -285,7 +285,8 @@ class Planner:
         if haz is not None:
             d = d + self.danger(pred, *haz)
         if sup is not None:
-            d = d + self.support * (1 - sup[:, :, -5:].mean(-1))
+            dry = (foot3[:, -1, 3] + foot3[:, -1, 4] > 0.5).float()[:, None]
+            d = d + self.support * dry * (1 - sup[:, :, -5:].mean(-1))
         if risk is not None:
             d = d + self.risky(pred, *risk)
         if self.keep:
