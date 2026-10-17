@@ -6,6 +6,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import torch
 from PIL import Image, ImageDraw, ImageFont
 
 from couch.adapter.base import stick_cell
@@ -147,16 +148,18 @@ class Notebook:
 class Player:
     instant = False
 
-    def __init__(self, s2, brief, n, buttons, factors, notebook, hw=(240, 320), every=200, gap=10, effort="medium", reflect=600.0, hz=10.0, log=None):
+    def __init__(self, s2, brief, n, buttons, factors, notebook, hw=(240, 320), every=200, gap=10, effort="medium", reflect=600.0, hz=10.0, log=None, head=None, models=(("gpt-6.1-sol", 95), ("gpt-6-luna", 99))):
         self.s2, self.brief, self.n, self.buttons, self.factors, self.book, self.hw = s2, brief, n, list(buttons), list(factors), notebook, hw
-        self.every, self.gap, self.effort, self.reflect_every, self.hz, self.log = every, gap, effort, reflect, hz, log
+        self.every, self.gap, self.effort, self.reflect_every, self.hz, self.log, self.head = every, gap, effort, reflect, hz, log, head
+        self.models, self.tier, self.streak = list(models), 0, 0
         self.schema = schema(self.buttons)
         self.ring = [collections.deque(maxlen=151) for _ in range(n)]
         self.fut, self.asked, self.answers = [None] * n, np.full(n, -10 ** 9), []
         self.last = [collections.deque(maxlen=3) for _ in range(n)]
-        self.outcome = [""] * n
+        self.outcome, self.tok3 = [""] * n, None
         self.reflecting, self.reflected, self.reflections, self.t0 = None, time.time(), 0, time.time()
-        self.calls = self.failed = 0
+        self.calls = self.failed = self.reflex = 0
+        self.hasked, self.since, self.metered = np.full(n, -10 ** 9), np.full(n, -1), time.time()
 
     def offer(self, jpgs):
         for i, j in enumerate(jpgs):
@@ -184,8 +187,10 @@ class Player:
             return
         if self.last[i]:
             self.last[i][-1][4] = self.outcome[i]
+        self.since[i] = -1
         frames = [cv2.imdecode(np.frombuffer(r[j], np.uint8), cv2.IMREAD_COLOR)[..., ::-1] for j in (0, 50, 100, 150)]
-        self.fut[i], self.asked[i] = (t, frames[-1], self.s2.ask(self.text(i, t), frames, schema=self.schema, effort=self.effort, key=f"play:{i}:{t}", scale=2)), t
+        model, cap = self.models[self.tier]
+        self.fut[i], self.asked[i] = (t, frames[-1], self.s2.ask(self.text(i, t), frames, schema=self.schema, effort=self.effort, key=f"play:{i}:{t}:{model}", scale=2, model=model, cap=cap)), t
         self.calls += 1
 
     def describe(self, a):
@@ -215,14 +220,35 @@ class Player:
                 except (KeyError, TypeError, ValueError, AttributeError, IndexError):
                     out[i], a = None, None
                 self.failed += a is None
-                self.answers.append({"env": i, "asked": int(t0), "t": int(t), "answer": a})
+                self.streak = self.streak + 1 if a is None else 0
+                self.answers.append({"env": i, "asked": int(t0), "t": int(t), "answer": a, "model": self.models[self.tier][0]})
                 if a is None:
                     self.asked[i] = t + 300 - self.every
+                    if self.streak >= 3 and self.tier + 1 < len(self.models):
+                        self.tier, self.streak = self.tier + 1, 0
                     continue
-            if out[i] is None and self.fut[i] is None and (free is None or free[i]) and (t - self.asked[i] >= self.every or (idle[i] and t - self.asked[i] >= self.gap)):
+            if time.time() - self.metered > 600:
+                self.metered = time.time()
+                self.s2.meter()
+                self.tier = next((k for k, (_, cap) in enumerate(self.models) if (self.s2.weekly or 0) < cap), len(self.models))
+            capped = self.tier >= len(self.models) or (self.s2.weekly or 0) >= self.models[self.tier][1]
+            blocked = capped or self.asked[i] > t
+            if out[i] is None and self.fut[i] is None and not blocked and (free is None or free[i]) and (t - self.asked[i] >= self.every or (idle[i] and t - self.asked[i] >= self.gap)):
                 self.ask(i, t)
+            elif out[i] is None and blocked and self.head is not None and self.tok3 is not None and (t - self.hasked[i] >= 120 or (idle[i] and t - self.hasked[i] >= 30)):
+                out[i] = self.point(i, t)
         self.reflect()
         return out
+
+    def point(self, i, t):
+        if self.since[i] < 0:
+            self.since[i] = t
+        self.outcome[i] = f"System 2 was unavailable; the body followed its reflex pointer for {round((t - self.since[i]) / self.hz)} s"
+        self.hasked[i], self.reflex = t, self.reflex + 1
+        with torch.no_grad():
+            k, xy = self.head.point(self.tok3[i:i + 1])
+        kk = int(k[0])
+        return ("edge", ("left", "right", "top", "bottom")[kk - 300]) if kk >= 300 else ("goal", float(xy[0, 0]), float(xy[0, 1]), "walk", None, True)
 
     def decide(self, i, t0, t, frame, a):
         if not isinstance(a, dict) or not isinstance(a.get("action"), dict):
@@ -265,7 +291,8 @@ class Player:
         recent = "".join(f"- body {i}: {a}; expected: {e}; controller: {o or 'running'}\n" for i in range(self.n) for _, _, a, e, o in list(self.last[i])[-2:])
         text = (f"{self.brief}\n\nCURRENT NOTEBOOK:\n{self.book.text or '(empty)'}\n\nNEW NOTES SINCE THE LAST REWRITE:\n{notes}\nRECENT DECISIONS AND OUTCOMES:\n{recent or '- none\n'}\n"
                 + (f"KEPT FRAMES: {len(rows)} on the sheet, numbered.\n\n" if rows else "KEPT FRAMES: none.\n\n") + REFLECT)
-        self.reflecting = (self.s2.ask(text, [sheet] if sheet is not None else [], schema=REFLECTED, effort="high", key=f"reflect:{self.reflections}", scale=1), rows, len(fresh))
+        model, cap = self.models[min(self.tier, len(self.models) - 1)]
+        self.reflecting = (self.s2.ask(text, [sheet] if sheet is not None else [], schema=REFLECTED, effort="high", key=f"reflect:{self.reflections}:{model}", scale=1, model=model, cap=cap), rows, len(fresh))
 
     def stats(self):
-        return {"play_calls": self.calls, "play_failed": self.failed, "notes": len(self.book.recent()), "places": len(self.book.places), "reflections": self.reflections} | self.s2.stats()
+        return {"play_calls": self.calls, "play_failed": self.failed, "reflex": self.reflex, "tier": self.models[self.tier][0] if self.tier < len(self.models) else "reflex", "notes": len(self.book.recent()), "places": len(self.book.places), "reflections": self.reflections} | self.s2.stats()

@@ -13,7 +13,9 @@ gpt-6.1-sol (Codex) watches 4 frames per body (15, 10, 5, 0 s ago), says what ha
 decides a pixel target with an optional button program on arrival, an immediate program (up to 8 steps of stick, tilt,
 buttons, ticks), or an off-screen edge; writes a note when it learns something durable and may keep the frame; every 10
 min a reflect call rewrites the shared notebook (MAP, CONTROLS, OBJECTIVE AND PLAN, WORKED, FAILED, OPEN QUESTIONS) and
-prunes kept frames. The notebook persists under `<run>/notebook` and continues across runs with `--notebook`; the
+prunes kept frames. Model ladder: gpt-6.1-sol until the Codex weekly budget reaches `--weekly` (95%), then gpt-6-luna
+until 99%, then the distilled reflex pointer (`motor.Head`, instant, no budget), per body also after three failed
+answers; the thinker is told when a body ran on the reflex. The notebook persists under `<run>/notebook` and continues across runs with `--notebook`; the
 controller's skill persists in `dyn.pt` and the store. Smoke (2 envs, 6 min): 37 calls, 0 failed, p50 6.8 s; first
 note at 2.5 min ("the sandy clearing connects to the castle's front lawn by following its wall to the right", frame
 kept) and a first notebook. A 52-agent adversarial review of the loop found 40 defects before launch; the crash and
@@ -23,6 +25,11 @@ walks, then-programs at a near timeout, controller outcomes reported back to the
 kept frames that survive reflections). The overnight run is `runs/motor/worth/couch1` (8 envs, real time 10 Hz, from
 19:25 CDT 2026-10-16 for 9 h; `runs/motor/worth/couch.sh`; Codex budget cap 95%, read 66-67% at launch). Read its
 notebook (`couch1/notebook/notebook.md`, `notes.jsonl`, `places/`), `route.json` (telemetry stars and
+death-free stage, scoring only), `s2_raw.jsonl` and the films before believing anything. couch1 at 86 min (owner's
+check): 0 stars, 3 of 8 bodies in Bob-omb Battlefield climbing toward the summit star the thinker chose, 5 on the
+grounds mostly swimming the moat; 66 notes, 8 reflections; budget 67 -> 72% in 81 min; 434 of 935 targets placed on
+stale frames. Stopped cleanly at 20:51 CDT and restarted as `couch2` with the same notebook and couch1's `dyn.pt`
+(160k Study steps) plus the model ladder, unattended until about 06:00 CDT 2026-10-17. Read `couch2` first (
 death-free stage, scoring only), `s2_raw.jsonl` and the films before believing anything. The earlier plan below
 (time-to-goal as planner cost) failed its gate the same evening and stays as the record.
 

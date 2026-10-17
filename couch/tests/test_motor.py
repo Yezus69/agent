@@ -148,7 +148,10 @@ def test_online_labels_never_straddle_an_episode_reset():
 
 class Instant:
     def __init__(self):
-        self.calls = 0
+        self.calls, self.weekly, self.max_weekly = 0, 10, 99
+
+    def meter(self):
+        return self.weekly
 
     def ask(self, text, frames, **k):
         from concurrent.futures import Future
@@ -297,3 +300,23 @@ def test_subgoal_returns_the_goal_itself_when_near_and_a_ring_frame_otherwise():
     ring.void(np.array([True]))
     mt, _ = subgoal(d, tok3, foot3, prev, ring, 0, g, torch.tensor([50.0, 60.0, 1, 1, 0]), near=-1.0)
     assert torch.equal(mt, g)
+
+
+def test_the_player_falls_back_to_its_reflex_pointer_while_system_2_is_capped(tmp_path):
+    import cv2
+    from couch.agent.player import Notebook, Player
+    s2 = Instant()
+    s2.weekly = 99
+    p = Player(s2, "BRIEF", 1, ["A"], FACT, Notebook(tmp_path / "nb"), head=FixedHead())
+    p.tok3 = torch.zeros(1, 3, 15, 20, 64, dtype=torch.int8)
+    j = cv2.imencode(".jpg", np.zeros((240, 320, 3), np.uint8))[1].tobytes()
+    outs = []
+    for t in range(200):
+        p.offer([j])
+        outs.append(p(t, np.array([True]))[0])
+    assert s2.calls == 0 and p.reflex >= 2 and outs[0] == ("goal", 88.0, 24.0, "walk", None, True)
+    assert "reflex" in p.outcome[0]
+    s2.weekly = 50
+    p.offer([j])
+    p(200, np.array([True]))
+    assert s2.calls == 1

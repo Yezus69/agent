@@ -128,17 +128,17 @@ class S2:
         cv2.imwrite(str(p), np.ascontiguousarray(f[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 92])
         return p
 
-    def ask(self, text, frames=(), thread=None, schema=None, effort=None, key=None, scale=2, model=None):
+    def ask(self, text, frames=(), thread=None, schema=None, effort=None, key=None, scale=2, model=None, cap=None):
         paths = [self.image(x, scale) if isinstance(x, np.ndarray) else Path(x) for x in frames]
-        return self.pool.submit(self.call, text, paths, thread, schema, effort, key, model)
+        return self.pool.submit(self.call, text, paths, thread, schema, effort, key, model, cap)
 
-    def call(self, text, paths, thread, schema, effort, key, model=None):
+    def call(self, text, paths, thread, schema, effort, key, model=None, cap=None):
         t0, tid, ans, status = time.time(), None, None, "error"
         try:
             if self.count and self.count % 100 == 0:
                 self.meter()
-            if (self.weekly or 0) >= self.max_weekly:
-                raise RuntimeError(f"codex weekly {self.weekly}% >= {self.max_weekly}%")
+            if (self.weekly or 0) >= (self.max_weekly if cap is None else cap):
+                raise RuntimeError(f"codex weekly {self.weekly}% >= {self.max_weekly if cap is None else cap}%")
             tid = thread or self.thread(model=model)
             f = Future()
             self.turns[tid] = (f, [])

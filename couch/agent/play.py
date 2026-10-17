@@ -391,7 +391,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         plan.best[i] = None
                         stats["goals"] += 1
                         continue
-                    q = torch.tensor([a[1], a[2]], device=dev) if getattr(pointer, "instant", False) else asks.map(i, a[1], a[2])
+                    q = torch.tensor([a[1], a[2]], device=dev) if getattr(pointer, "instant", False) or (len(a) > 5 and a[5]) else asks.map(i, a[1], a[2])
                     if q is None and live:
                         q = torch.tensor([float(a[1]), float(a[2])], device=dev)
                         stats["stale"] += 1

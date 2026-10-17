@@ -58,9 +58,9 @@ def main():
     ap.add_argument("--point", type=int, default=1, help="System 2 (gpt-6.1-sol) plays: watches, decides targets and button programs, keeps its own notebook")
     ap.add_argument("--notebook", default="", help="continue from this notebook directory (default <run>/notebook)")
     ap.add_argument("--reflect", type=float, default=600.0, help="seconds between notebook rewrites")
-    ap.add_argument("--weekly", type=int, default=95, help="stop asking System 2 when the Codex weekly budget reaches this percent")
+    ap.add_argument("--weekly", type=int, default=95, help="gpt-6.1-sol plays until the Codex weekly budget reaches this percent, then gpt-6-luna until 99, then the reflex pointer")
     ap.add_argument("--learn", type=int, default=0)
-    ap.add_argument("--head", default="", help="thinker off: point with this distilled head instead of System 2")
+    ap.add_argument("--head", default="/home/yezus/agent/runs/motor/propose/head_final.pt", help="the distilled pointer: the reflex fallback under System 2 (--point 1), the only pointer with --point 0")
     ap.add_argument("--still", type=int, default=1, help="hold the neutral pad while a System 2 answer is pending and no goal is held")
     ap.add_argument("--resume", type=int, default=1, help="load the online-learned dynamics from <run>/dyn.pt if present")
     ap.add_argument("--film", type=int, default=6)
@@ -99,14 +99,19 @@ def main():
         if a.resume and (run / "dyn.pt").exists():
             dyn.load_state_dict(torch.load(run / "dyn.pt", map_location=dev)["dyn"])
         pointer = None
-        if a.head:
+        if a.head and not a.point:
             head = Head().to(dev).eval()
             sd = torch.load(a.head, map_location=dev)
             head.load_state_dict(sd.get("state", sd))
             pointer = Proposer(head, a.envs)
         elif a.point:
-            s2 = S2(model="gpt-6.1-sol", effort="medium", workers=min(12, a.envs + 1), timeout=120.0, log=str(run / "s2_raw.jsonl"), max_weekly=a.weekly)
-            pointer = Player(s2, cfg["brief"].strip(), a.envs, buttons, env.factors, Notebook(a.notebook or run / "notebook"), env.frame_hw, reflect=a.reflect, hz=a.hz or 10.0)
+            s2 = S2(model="gpt-6.1-sol", effort="medium", workers=min(12, a.envs + 1), timeout=120.0, log=str(run / "s2_raw.jsonl"), max_weekly=99)
+            reflex = None
+            if a.head:
+                reflex = Head().to(dev).eval()
+                sd = torch.load(a.head, map_location=dev)
+                reflex.load_state_dict(sd.get("state", sd))
+            pointer = Player(s2, cfg["brief"].strip(), a.envs, buttons, env.factors, Notebook(a.notebook or run / "notebook"), env.frame_hw, reflect=a.reflect, hz=a.hz or 10.0, head=reflex, models=(("gpt-6.1-sol", a.weekly), ("gpt-6-luna", 99)))
         labels = learner = store = study = reader = None
         if a.learn or a.store or a.study:
             labels = Labels(a.envs, env.factors, dev)
