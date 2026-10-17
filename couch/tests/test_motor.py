@@ -340,3 +340,25 @@ def test_the_player_falls_back_to_its_reflex_pointer_while_system_2_is_capped(tm
     p.offer([j])
     p(200, np.array([True]))
     assert s2.calls == 1
+
+
+def test_the_local_thinker_takes_the_players_keywords_and_bounds_every_array(tmp_path):
+    from couch.agent.player import REFLECTED, schema
+    import json
+    from couch.agent.s2 import Local, bound
+
+    def arrays(s):
+        if isinstance(s, dict):
+            return ([s] if s.get("type") == "array" else []) + sum((arrays(v) for v in s.values()), [])
+        return sum((arrays(x) for x in s), []) if isinstance(s, list) else []
+    for s in (schema(["A", "B"]), REFLECTED):
+        assert arrays(s) and all("maxItems" not in a for a in arrays(s))
+        assert all(a["maxItems"] == 16 for a in arrays(bound(s)))
+    s2 = Local(url="http://127.0.0.1:9/v1/chat/completions", log=str(tmp_path / "raw.jsonl"), workers=1, timeout=2.0)
+    assert s2.meter() is None and s2.weekly is None
+    f = s2.ask("hi", [np.zeros((240, 320, 3), np.uint8)], schema=schema(["A"]), effort="medium", key="play:0:0:m", scale=2, model="m", cap=100)
+    assert f.result() is None and s2.count == 1 and s2.fails == 1 and len(s2.secs) == 1
+    row = json.loads((tmp_path / "raw.jsonl").read_text())
+    assert row["key"] == "play:0:0:m" and row["answer"] is None and row["status"].startswith("error")
+    assert s2.stats()["s2_calls"] == 1
+    s2.close()

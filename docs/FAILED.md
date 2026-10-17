@@ -220,6 +220,14 @@ estimates from commit and note dates. Telemetry was used only to score unless an
   09-22: both failed fixed cases (visible entry called failure, submerged swimming called dry land); 10-15: togo rho 0.01
   without thinking, stick exact 17% vs 11% shuffled, loss frames wrong sign 72%; thinking rho 0.42 at 197 s/review.
   Revisit: distil a local thinker from the review archive (`run/archive`).
+  10-16 as the couch PLAYER (vLLM 0.31 on the PRO 5000, `s2.Local`, `scripts/drive.py --thinker local`, 2-env 6 min smoke
+  `local_smoke`): Qwen parses 93/93 at p50 1.5 s, but its pixel targets are not grounded in the image: it answers in a
+  640x480 frame of reference whatever it is shown (43% of go targets below the frame, clamped to the bottom edge), a
+  reinforced instruction collapses them to the screen centre, and asked for Mario's feet it answers y 600-720 on a
+  480-high image; with thinking it points right in 2 of 3 answered frames at 9-18 s per one-image call with 3 of 6
+  running to the token limit. It also writes a 'durable' note on 45% of answers (Sol 2%) and calls a Bob-omb a boulder
+  or a Chain Chomp. Gemma 4 26B-A4B: feet y 638-748, 7 of 12 player answers hit the token limit, p50 48 s. Both bodies
+  stayed on the same beach for 6 min. Not a player either; the code stays (`Local` bounds arrays, `--thinker local`).
 - **Phi on S2's time-to-go as the dense reward (n1)** (10-04..05, about 22 h) — carried scene-scale progress only (the one
   post hit = 1 label of 214k; flat 92-99 on the lawn); differences-only left scene levels free (course above the painting
   room). **Direct per-tick S2 credit** (10-05/06, 5 h): credits clean (falls -12.9 s 97% negative, crossings +4.4 s 98%

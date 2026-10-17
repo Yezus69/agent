@@ -193,29 +193,38 @@ class S2:
                 self.p.wait(5)
 
 
+def bound(schema, items=16):
+    if isinstance(schema, dict):
+        out = {k: bound(v, items) for k, v in schema.items()}
+        if out.get("type") == "array":
+            out.setdefault("maxItems", items)
+        return out
+    return [bound(x, items) for x in schema] if isinstance(schema, list) else schema
+
+
 class Local:
-    def __init__(self, url="http://127.0.0.1:8100/v1/chat/completions", model="qwen3.6-35b-a3b-fp8", log=None, workers=16, timeout=600.0, think=False, instructions=QUIET):
-        self.url, self.model, self.log, self.timeout, self.think, self.instructions = url, model, log, timeout, think, instructions
+    def __init__(self, url="http://127.0.0.1:8100/v1/chat/completions", model="qwen3.6-35b-a3b-fp8", log=None, workers=16, timeout=600.0, think=False, instructions=QUIET, max_tokens=3000):
+        self.url, self.model, self.log, self.timeout, self.think, self.instructions, self.max_tokens = url, model, log, timeout, think, instructions, max_tokens
         self.pool, self.count, self.fails, self.secs, self.weekly = ThreadPoolExecutor(workers), 0, 0, [], None
 
     def meter(self):
         return None
 
-    def ask(self, text, frames=(), thread=None, schema=None, effort=None, key=None, scale=2, model=None):
+    def ask(self, text, frames=(), thread=None, schema=None, effort=None, key=None, scale=2, model=None, cap=None):
         pics = [cv2.imencode(".jpg", np.ascontiguousarray((x if scale == 1 else cv2.resize(x, (x.shape[1] * scale, x.shape[0] * scale), interpolation=cv2.INTER_NEAREST))[..., ::-1]),
-                             [cv2.IMWRITE_JPEG_QUALITY, 92])[1].tobytes() for x in frames]
-        return self.pool.submit(self.call, text, pics, schema, key)
+                             [cv2.IMWRITE_JPEG_QUALITY, 92])[1].tobytes() if isinstance(x, np.ndarray) else Path(x).read_bytes() for x in frames]
+        return self.pool.submit(self.call, text, pics, schema, key, model)
 
-    def call(self, text, pics, schema, key):
+    def call(self, text, pics, schema, key, model=None):
         import base64
         import urllib.request
 
         t0, ans, status = time.time(), None, "error"
-        body = {"model": self.model, "max_tokens": 16384, "temperature": 0.7, "chat_template_kwargs": {"enable_thinking": self.think},
+        body = {"model": model or self.model, "max_tokens": 16384 if self.think else self.max_tokens, "temperature": 0.7, "top_p": 0.8, "top_k": 20, "chat_template_kwargs": {"enable_thinking": self.think},
                 "messages": [{"role": "system", "content": self.instructions}, {"role": "user", "content": [{"type": "text", "text": text}] +
                              [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(p).decode()}} for p in pics]}]}
         if schema:
-            body["structured_outputs"] = {"json": schema, "disable_any_whitespace": True}
+            body["structured_outputs"] = {"json": bound(schema), "disable_any_whitespace": True}
         try:
             r = json.loads(urllib.request.urlopen(urllib.request.Request(self.url, json.dumps(body).encode(), {"Content-Type": "application/json"}), timeout=self.timeout).read())
             ans, status = parse(r["choices"][0]["message"]["content"]), r["choices"][0].get("finish_reason")
