@@ -90,12 +90,16 @@ def test_program_runs_pads_verbatim_then_frees_the_env_and_arms_on_arrival():
     assert p.active().tolist() == [False, True]
     p.reset(np.array([False, True]))
     assert not p.active().any()
-    p.set(0, seq, True)
+    p.set(0, seq, 3)
+    assert p.total()[0] == 6
     outs = [p(np.zeros((2, 9), np.int64))[0].copy() for _ in range(5)]
     assert outs[2].tolist() == seq[0].tolist() and outs[3].tolist() == seq[1].tolist() and p.active()[0] and p.elapsed()[0] == 5
+    p(np.zeros((2, 9), np.int64))
+    assert not p.active()[0]
+    p.set(0, seq, 3)
     p.clear(0)
     assert not p.active()[0] and p.elapsed()[0] == 0
-    p.set(0, seq, True)
+    p.set(0, seq, 1000)
     for _ in range(p.cap + 1):
         p(np.zeros((2, 9), np.int64))
     assert not p.active()[0]
@@ -196,9 +200,11 @@ def test_the_player_does_not_ask_again_in_the_call_that_answered_and_writes_its_
     assert out[0] is not None and out[0][0] == "goal" and out[0][1:3] == (10, 20) and out[0][3] == ["A"] and out[0][4].shape == (3, 9) and s2.calls == 1
     assert len(p.book.recent()) == 1 and len(p.book.places) == 1 and "slope" in p.text(0, 160)
     p.report(0, "arrived at the target")
-    out = p.decide(0, 160, 170, None, {"saw": "", "where": "bank", "action": {"kind": "program", "repeat": True, "program": [{"stick": "up", "tilt": "full", "buttons": [], "ticks": 5}]}, "expect": "", "note": ""})
-    assert out[0] == "program" and out[1].shape == (5, 9) and out[2] is True
-    assert p.last[0][0][4] == "arrived at the target" and "repeating" in p.last[0][1][2]
+    out = p.decide(0, 160, 170, None, {"saw": "", "where": "bank", "action": {"kind": "program", "cycles": 3, "program": [{"stick": "up", "tilt": "full", "buttons": ["A"], "ticks": 5}]}, "expect": "", "note": ""})
+    assert out[0] == "program" and out[1].shape == (6, 9) and out[2] == 3 and out[1][-1].tolist() == [22, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert p.last[0][0][4] == "arrived at the target" and "x3" in p.last[0][1][2]
+    out = p.decide(0, 170, 180, None, {"saw": "", "where": "door", "action": {"kind": "go", "x": 5, "y": 6, "then": [], "program": [{"stick": "up", "tilt": "full", "buttons": ["A"], "ticks": 4}]}, "expect": "", "note": ""})
+    assert out[0] == "goal" and out[4].shape == (4, 9) and "then" in p.last[0][2][2]
 
 
 class FixedHead:

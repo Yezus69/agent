@@ -17,24 +17,25 @@ PLAY = ("You are playing this game yourself, for the first time, the way a perso
         "bodies play the same game in parallel from the same power-on; they all share the NOTEBOOK below, which is your own memory of this game, "
         "written by you from your own play. Use everything you already know about games like this. You are shown 4 frames of THIS body in time order: "
         "15 s ago, 10 s ago, 5 s ago and NOW (the last image), each the screen upscaled 2x. Under LAST DECISIONS are your recent instructions to this "
-        "body, what you expected, and what the controller reports happened to each. Your answer reaches the body about 7 s after the NOW frame; while it "
+        "body, what you expected, and what the controller reports happened to each. Your answer reaches the body about {lat} s after the NOW frame; while it "
         "waits with nothing to do it stands still (in water it drifts and loses air). First say what you see now and "
         "what actually happened since your last decision (did it work?). Then give the next action for this body. kind go: a point on the LAST image "
         "(pixels of the ORIGINAL frame = half the position in the image you see; origin top left, x right, y down) where the body's feet should stand; "
         "the controller walks in a straight line to it and avoids nothing (water, drops, enemies), so choose the next point on a clear ground path toward "
         "the objective, 2-10 s of walking away, not the far landmark; use: the buttons the controller may press on the way (for example A to hop over "
-        "a low obstacle or a gap), normally none; add then: a program to run when it arrives (a jump, a dive, a pound, a punch, "
-        "entering a door or a painting). kind program: run the program now from this frame (precise moves, swimming strokes, a camera turn); it runs "
-        "once, or with repeat true it cycles until your next answer lands (at most 30 s), which keeps the body swimming or walking while you think. kind edge: "
+        "a low obstacle or a gap), normally none; then: a program to run when it arrives or when it stops moving near the point (a jump, a dive, a pound, "
+        "a punch, entering a door or a painting). kind program: run the program now from this frame (precise moves, swimming strokes, a camera turn); "
+        "cycles: how many times in a row to run it (1 = once; up to 8, at most 30 s in all), for strokes or a long walk. kind edge: "
         "the place to go is off screen in that direction; the body walks that way for up to 10 s. A program is up to 8 steps, each a stick direction "
         "as the controls of the brief define it (up = forward, away from the camera), a tilt (full or half), the buttons held during the step, and a "
-        "duration in ticks of 0.1 s (total at most 50). Buttons listed in a step are held down for the whole step and the game counts that as ONE "
+        "duration in ticks of 0.1 s (total at most 50 per cycle). Buttons listed in a step are held down for the whole step and the game counts that as ONE "
         "press; the same button in consecutive steps stays held; to press again put a step without it in between (ticks 1); a camera turn is one short "
-        "press (ticks 1-2) per notch; a jump is A held 3-8 ticks, a higher jump longer. The controller asks you again as soon as a go instruction arrives "
-        "or a few seconds before its 20 s run out, and 3 s into a program, so you see the program's first effect in the frames; a program that runs "
-        "once then leaves the body idle until your answer lands, so end it in a safe place and use repeat in water. If the view changed so much while "
-        "you were deciding that your point cannot be found, the controller drops it and tells you; if the point has moved off screen the body walks "
-        "toward that edge for 10 s. Then expect: what the screen should show if the action works, so you can check it next time. note: write a sentence ONLY when you learned something durable about this game worth keeping in the NOTEBOOK (where a place leads, what a "
+        "press (ticks 1-2) per notch; a jump is A held 3-8 ticks, a higher jump longer. When you are asked again: for a go, as soon as the body arrives "
+        "or stops near the point, or {lat} s before its 20 s run out; for a program, 3 s into it (or {lat} s before its end when it lasts longer than "
+        "3 s plus {lat} s), so you see its first effect and your next answer lands about as it ends; a program shorter than 3 s ends first and the body "
+        "then waits about {lat} s for your answer, so give short precise moves as the then of a go, or add cycles, and end every program in a safe "
+        "place. If the view changed so much while you were deciding that your point cannot be found, the controller drops it and tells you; if the "
+        "point has moved off screen the body walks toward that edge for 10 s. Then expect: what the screen should show if the action works, so you can check it next time. note: write a sentence ONLY when you learned something durable about this game worth keeping in the NOTEBOOK (where a place leads, what a "
         "button or combination does, a hazard, a trick that worked, what the objective needs), else an empty string. keep_frame: true when the NOW frame "
         "shows a place or thing worth remembering with the note. Prefer trying things over waiting; a body that is stuck or looping should try something "
         "it has not tried. Answer JSON only.")
@@ -44,8 +45,8 @@ REFLECT = ("Rewrite your NOTEBOOK for this game. Below are the current NOTEBOOK,
            "without the sheet, so never refer to frame numbers or to a particular body, and do not repeat the game brief. Sections, in this order: MAP "
            "(places and what connects to what, as you found them); CONTROLS (what buttons and combinations do in this game, as you found them); OBJECTIVE "
            "AND PLAN (what you believe the game wants next, the next concrete goal and the steps you intend); WORKED (approaches that worked); FAILED (each "
-           "approach that did not work, with its cause, so it is not repeated); OPEN QUESTIONS (what to try next to learn). At most 450 words, plain "
-           "sentences. Also give keep: the numbers of the kept frames still worth keeping (at most 16). Answer JSON only.")
+           "approach that did not work, with its cause, so it is not repeated); OPEN QUESTIONS (what to try next to learn). At most 900 words, plain "
+           "sentences; the notebook may grow as more of the game is seen, and CONTROLS keeps only what the brief does not say. Also give keep: the numbers of the kept frames still worth keeping (at most 16). Answer JSON only.")
 TILTS = ("full", "half")
 try:
     FONT = ImageFont.truetype("arial.ttf", 22)
@@ -57,8 +58,8 @@ def schema(buttons):
     step = {"type": "object", "properties": {"stick": {"type": "string", "enum": list(STICKS)}, "tilt": {"type": "string", "enum": list(TILTS)}, "buttons": {"type": "array", "items": {"type": "string", "enum": list(buttons)}}, "ticks": {"type": "integer"}},
             "required": ["stick", "tilt", "buttons", "ticks"], "additionalProperties": False}
     action = {"type": "object", "properties": {"kind": {"type": "string", "enum": ["go", "program", "edge"]}, "x": {"type": "integer"}, "y": {"type": "integer"}, "use": {"type": "array", "items": {"type": "string", "enum": list(buttons)}},
-                                               "edge": {"type": "string", "enum": ["none", "left", "right", "top", "bottom"]}, "then": {"type": "array", "items": step}, "program": {"type": "array", "items": step}, "repeat": {"type": "boolean"}},
-              "required": ["kind", "x", "y", "use", "edge", "then", "program", "repeat"], "additionalProperties": False}
+                                               "edge": {"type": "string", "enum": ["none", "left", "right", "top", "bottom"]}, "then": {"type": "array", "items": step}, "program": {"type": "array", "items": step}, "cycles": {"type": "integer"}},
+              "required": ["kind", "x", "y", "use", "edge", "then", "program", "cycles"], "additionalProperties": False}
     return {"type": "object", "properties": {"saw": {"type": "string"}, "where": {"type": "string"}, "action": action, "expect": {"type": "string"}, "note": {"type": "string"}, "keep_frame": {"type": "boolean"}},
             "required": ["saw", "where", "action", "expect", "note", "keep_frame"], "additionalProperties": False}
 
@@ -176,26 +177,32 @@ class Player:
         self.outcome[i] = ""
 
     def report(self, i, what):
-        self.outcome[i] = what
+        self.outcome[i] = f"{self.outcome[i]}; {what}" if self.outcome[i] and what not in self.outcome[i] else what
+
+    def settled(self, i, t):
+        out = self.outcome[i]
+        if self.since[i] >= 0:
+            out = (out + "; " if out else "") + f"System 2 was unavailable and the body followed its reflex pointer for {round((t - self.since[i]) / self.hz)} s"
+        return out
 
     def text(self, i, t):
         head = f"{self.brief}\n\nNOTEBOOK (your own, shared by all your bodies):\n{self.book.text or '(empty: you have just started this game)'}\n\n"
         fresh = self.book.recent()[-15:]
         notes = "RECENT NOTES from your bodies, not yet merged into the notebook (oldest first):\n" + ("".join(f"- body {r['env']}, {round((t - r['t']) / self.hz)} s ago: {r['note']}\n" for r in fresh) or "- none yet\n") + "\n"
         last = "LAST DECISIONS for this body (oldest first):\n" + ("".join(f"- {round((t - u) / self.hz)} s ago, at {w}: {a}; expected: {e}; controller: {o or 'running'}\n" for u, w, a, e, o in self.last[i]) or "- none yet\n")
-        return head + notes + last + f"\nYou are body {i} of {self.n}. Game time for this body: {round(t / self.hz)} s since power-on.\n\n" + PLAY
+        return head + notes + last + f"\nYou are body {i} of {self.n}. Game time for this body: {round(t / self.hz)} s since power-on.\n\n" + PLAY.format(lat=max(1, round(self.lat / self.hz)))
 
     def ask(self, i, t):
         r = self.ring[i]
-        if len(r) < 151 or self.fut[i] is not None:
+        if not len(r) or self.fut[i] is not None:
             return
         if self.last[i]:
-            self.last[i][-1][4] = self.outcome[i]
+            self.last[i][-1][4] = self.settled(i, t)
         self.since[i] = -1
         secs = getattr(self.s2, "secs", None)
         if secs:
             self.lat = int(np.clip(np.median(secs[-50:]) * self.hz, 30, 150))
-        frames = [cv2.imdecode(np.frombuffer(r[j], np.uint8), cv2.IMREAD_COLOR)[..., ::-1] for j in (0, 50, 100, 150)]
+        frames = [cv2.imdecode(np.frombuffer(r[max(0, len(r) - 1 - j)], np.uint8), cv2.IMREAD_COLOR)[..., ::-1] for j in (150, 100, 50, 0)]
         model, cap = self.models[self.tier]
         self.fut[i], self.asked[i] = (t, frames[-1], self.s2.ask(self.text(i, t), frames, schema=self.schema, effort=self.effort, key=f"play:{i}:{t}:{model}", scale=2, model=model, cap=cap)), t
         self.calls += 1
@@ -203,9 +210,9 @@ class Player:
     def describe(self, a):
         act = a["action"]
         if act["kind"] == "go":
-            return f"go to ({act['x']}, {act['y']})" + (f" using {'+'.join(act['use'])}" if act.get("use") else "") + (f" then {self.steps(act['then'])}" if act.get("then") else "")
+            return f"go to ({act['x']}, {act['y']})" + (f" using {'+'.join(act['use'])}" if act.get("use") else "") + (f" then {self.steps(act.get('then') or act.get('program') or [])}" if act.get("then") or act.get("program") else "")
         if act["kind"] == "program":
-            return f"program {self.steps(act['program'])}" + (" repeating" if act.get("repeat") else "")
+            return f"program {self.steps(act['program'])}" + (f" x{act['cycles']}" if (act.get("cycles") or 1) > 1 else "")
         return f"go off screen to the {act['edge']}"
 
     def steps(self, steps):
@@ -215,6 +222,10 @@ class Player:
         out = [None] * self.n
         for i in range(self.n):
             f = self.fut[i]
+            if f is not None and not f[2].done() and t - self.asked[i] > max(300, 4 * self.lat):
+                self.fut[i], self.failed = None, self.failed + 1
+                self.report(i, "your previous answer did not arrive in time")
+                f = None
             if f is not None and f[2].done():
                 t0, frame, fut = f
                 self.fut[i] = None
@@ -228,7 +239,7 @@ class Player:
                     out[i], a = None, None
                 self.failed += a is None
                 self.streak = self.streak + 1 if a is None else 0
-                self.answers.append({"env": i, "asked": int(t0), "t": int(t), "answer": a, "model": self.models[self.tier][0]})
+                self.answers.append({"env": i, "asked": int(t0), "t": int(t), "answer": a, "model": self.models[self.tier][0] if self.tier < len(self.models) else "reflex"})
                 if a is None:
                     self.asked[i] = t + 300 - self.every
                     if self.streak >= 3 and self.tier + 1 < len(self.models):
@@ -250,7 +261,6 @@ class Player:
     def point(self, i, t):
         if self.since[i] < 0:
             self.since[i] = t
-        self.outcome[i] = f"System 2 was unavailable; the body followed its reflex pointer for {round((t - self.since[i]) / self.hz)} s"
         self.hasked[i], self.reflex = t, self.reflex + 1
         with torch.no_grad():
             k, xy = self.head.point(self.tok3[i:i + 1])
@@ -262,17 +272,20 @@ class Player:
             raise ValueError("no action")
         act = a["action"]
         text = self.describe(a)
-        then = program(act.get("then") or [], self.buttons, self.factors)
+        then = program(act.get("then") or (act.get("program") if act["kind"] == "go" else None) or [], self.buttons, self.factors)
         if act["kind"] == "program":
-            out = ("program", program(act.get("program") or [], self.buttons, self.factors), bool(act.get("repeat")))
+            pads, cycles = program(act.get("program") or [], self.buttons, self.factors), min(8, max(1, int(act.get("cycles") or 1)))
+            if cycles > 1 and len(pads) and (pads[0, 1:] & pads[-1, 1:]).any():
+                pads = np.concatenate([pads, np.array([[pads[-1, 0]] + [0] * (len(self.factors) - 1)], np.int64)], 0)
+            out = ("program", pads, cycles)
         elif act["kind"] == "edge":
             out = ("edge", act["edge"] if act["edge"] in ("left", "right", "top", "bottom") else "top")
         else:
             out = ("goal", min(self.hw[1] - 1, max(0, int(act["x"]))), min(self.hw[0] - 1, max(0, int(act["y"]))), [b for b in (act.get("use") or []) if b in self.buttons], then)
         if self.last[i] and not self.last[i][-1][4]:
-            self.last[i][-1][4] = self.outcome[i]
+            self.last[i][-1][4] = self.settled(i, t)
         self.last[i].append([t0, str(a.get("where", "")), text, str(a.get("expect", "")), ""])
-        self.outcome[i] = ""
+        self.outcome[i], self.since[i] = "", -1
         if a.get("note"):
             self.book.note(i, t0, str(a["note"]), frame if a.get("keep_frame") else None)
         return out
@@ -287,7 +300,7 @@ class Player:
                 a = fut.result()
             except Exception:
                 a = None
-            if isinstance(a, dict) and isinstance(a.get("notebook"), str) and a["notebook"].strip() and len(a["notebook"].split()) <= 700:
+            if isinstance(a, dict) and isinstance(a.get("notebook"), str) and a["notebook"].strip() and len(a["notebook"].split()) <= 1400:
                 self.book.rewrite(a["notebook"], [k for k in (a.get("keep") or []) if isinstance(k, int)], rows, seen)
                 self.reflections += 1
             return

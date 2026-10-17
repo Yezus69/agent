@@ -232,24 +232,26 @@ class Dyn(nn.Module):
 
 
 class Planner:
-    def __init__(self, n, chunks, samples=256, cost=3.0, ks=(4, 9, 19)):
-        self.chunks, self.samples, self.cost, self.ks, self.best = chunks, samples, cost, ks, [None] * n
+    def __init__(self, n, chunks, samples=256, cost=3.0, ks=(4, 9, 19), stops=(0, 2, 4, 7, 10, 14)):
+        self.chunks, self.samples, self.cost, self.ks, self.stops, self.best = chunks, samples, cost, ks, stops, [None] * n
 
     def __call__(self, dyn, idx, tok3, prev, foot3, goals, psi=None, frame=None, tokg=None, footg=None, allow=None):
         seq = np.stack([self.chunks.seq(self.samples) for _ in idx])
         for j, i in enumerate(idx):
             if self.best[i] is not None:
                 seq[j, -1] = np.concatenate([self.best[i][1:], self.best[i][-1:]], 0)
+        for m, k in enumerate(self.stops):
+            seq[:, m, k:, 0], seq[:, m, k:, 1:] = self.chunks.factors[0] // 2, 0
         if allow is not None:
             seq[..., 1:] *= np.asarray(allow, seq.dtype)[:, None, None, :]
         futs = torch.as_tensor(seq, device=goals.device)
         ks = torch.tensor(self.ks, device=goals.device)
         if psi is None:
             pred = dyn.rollout(tok3, prev, foot3, futs)
-            d = ((pred[:, :, ks] - goals[:, None, None]).norm(dim=-1) + self.cost * (ks + 1).float()).min(-1).values
+            d = ((pred[:, :, ks] - goals[:, None, None]).norm(dim=-1) + self.cost * (ks + 1).float()).min(-1).values + (pred[:, :, -1] - goals[:, None]).norm(dim=-1)
         else:
             pred, far = dyn.rollout(tok3, prev, foot3, futs, psi, tokg, footg)
-            d = ((pred[:, :, ks] - goals[:, None, None]).norm(dim=-1) + self.cost * (ks + 1).float()).min(-1).values
+            d = ((pred[:, :, ks] - goals[:, None, None]).norm(dim=-1) + self.cost * (ks + 1).float()).min(-1).values + (pred[:, :, -1] - goals[:, None]).norm(dim=-1)
             d = torch.where(torch.as_tensor(frame, device=d.device)[:, None], far, d)
         b = d.argmin(-1).cpu().numpy()
         for j, i in enumerate(idx):
@@ -300,13 +302,13 @@ def subgoal(dyn, tok3, foot3, prev, ring, i, gtok, gfoot, near=40):
 
 class Program:
     def __init__(self, n, cap=300):
-        self.queue, self.then, self.pos, self.loop, self.ran, self.cap = [None] * n, [None] * n, np.zeros(n, int), np.zeros(n, bool), np.zeros(n, int), cap
+        self.queue, self.then, self.pos, self.loop, self.ran, self.cap = [None] * n, [None] * n, np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), cap
 
-    def set(self, i, pads, repeat=False):
-        self.queue[i], self.pos[i], self.loop[i], self.ran[i] = (pads if len(pads) else None), 0, bool(repeat) and len(pads) > 0, 0
+    def set(self, i, pads, cycles=1):
+        self.queue[i], self.pos[i], self.loop[i], self.ran[i] = (pads if len(pads) else None), 0, max(1, int(cycles)) if len(pads) else 0, 0
 
     def clear(self, i):
-        self.queue[i], self.then[i], self.loop[i] = None, None, False
+        self.queue[i], self.then[i], self.loop[i] = None, None, 0
 
     def arm(self, i, pads):
         self.then[i] = pads if pads is not None and len(pads) else None
@@ -330,16 +332,19 @@ class Program:
     def elapsed(self):
         return np.where(self.active(), self.ran, 0)
 
+    def total(self):
+        return np.array([min(self.cap, len(q) * self.loop[i]) if q is not None else 0 for i, q in enumerate(self.queue)])
+
     def __call__(self, pads):
         for i in np.flatnonzero(self.active()):
             pads[i] = self.queue[i][self.pos[i]]
             self.pos[i] += 1
             self.ran[i] += 1
             if self.pos[i] >= len(self.queue[i]):
-                if self.loop[i] and self.ran[i] < self.cap:
+                if self.ran[i] < min(self.cap, len(self.queue[i]) * self.loop[i]):
                     self.pos[i] = 0
                 else:
-                    self.queue[i], self.loop[i] = None, False
+                    self.queue[i], self.loop[i] = None, 0
         return pads
 
 
@@ -549,8 +554,14 @@ class Store:
         if (self.root / "meta.json").exists() and json.load(open(self.root / "meta.json")) != meta:
             raise ValueError(f"store {self.root} was written with a different layout: {json.load(open(self.root / 'meta.json'))}")
         json.dump(meta, open(self.root / "meta.json", "w"))
+        size = {c: n * np.dtype(dt).itemsize * int(np.prod(shape)) for c, (dt, shape) in self.cols.items()}
+        have = {c: (self.root / f"{c}.bin").stat().st_size // size[c] if (self.root / f"{c}.bin").exists() else 0 for c in self.cols}
+        self.rows, self.counts = min(have.values()), collections.deque(maxlen=H + 1)
+        for c in self.cols:
+            if have[c] > self.rows:
+                with open(self.root / f"{c}.bin", "r+b") as fh:
+                    fh.truncate(self.rows * size[c])
         self.fh = {c: open(self.root / f"{c}.bin", "ab") for c in self.cols}
-        self.rows, self.counts = (self.root / "flag.bin").stat().st_size // n, collections.deque(maxlen=H + 1)
 
     def add(self, **cols):
         for c, (dt, shape) in self.cols.items():

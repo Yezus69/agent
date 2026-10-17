@@ -326,6 +326,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
     stats = {"arrived": 0, "goals": 0, "dropped": 0, "offscreen": 0, "plans": 0, "programs": 0}
     calm, edge, wasprog, offside = np.zeros(n, int), np.full(n, -1), np.zeros(n, bool), np.zeros(n, bool)
     names, allow = list(getattr(env, "buttons", ())), np.ones((n, len(env.factors) - 1), bool)
+    gap, fhist, held = np.zeros(n), torch.zeros(n, 10, 2, device=dev), [None] * n
     sides = ("left", "right", "top", "bottom")
     live = pointer is not None and not getattr(pointer, "instant", False)
     report = pointer.report if hasattr(pointer, "report") else (lambda i, what: None)
@@ -345,7 +346,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
             asks.void(d)
             ring.void(d)
             for i in np.flatnonzero(d):
-                plan.best[i] = None
+                plan.best[i], held[i] = None, None
                 if pointer is not None:
                     pointer.drop(i)
             new = chunks.step().copy()
@@ -368,8 +369,17 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                 pointer.tok3, pointer.foot3 = tok3, foot3
                 free = ~has & ~prog.active()
                 lat = int(getattr(pointer, "lat", 60))
-                ready = (free & (calm >= 5)) | (has & (left <= lat)) | (prog.elapsed() >= 30) if live else free
-                for i, a in enumerate(pointer(tick, ready)):
+                ready = (free & (calm >= 5)) | (has & (left <= lat)) | (prog.elapsed() >= np.maximum(30, prog.total() - lat)) if live else free
+                landing = np.array([f is not None and f[2].done() for f in getattr(pointer, "fut", [None] * n)])
+                for i in np.flatnonzero(has & landing & (edge < 0)):
+                    report(i, f"still {int(gap[i])} px from the previous target when this instruction arrived")
+                outs = pointer(tick, ready)
+                for i in range(n):
+                    if outs[i] is None and held[i] is not None and not prog.active()[i]:
+                        outs[i], held[i] = held[i], None
+                    elif outs[i] is not None and outs[i][0] != "program" and prog.active()[i] and prog.loop[i] <= 1 and prog.ran[i] < tick - pointer.asked[i]:
+                        held[i], outs[i] = outs[i], None
+                for i, a in enumerate(outs):
                     if a is None:
                         continue
                     prog.arm(i, None)
@@ -400,9 +410,10 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         stats["goals"] += 1
                         continue
                     q = torch.tensor([a[1], a[2]], device=dev) if getattr(pointer, "instant", False) or (len(a) > 5 and a[5]) else asks.map(i, a[1], a[2])
+                    lost = " (its then-program was not run)" if isinstance(a[4], np.ndarray) and len(a[4]) else ""
                     if q is None:
                         stats["dropped"] += 1
-                        report(i, "the view changed while you were deciding, so that target was lost; decide again from the new frames")
+                        report(i, "the view changed while you were deciding, so that target was lost; decide again from the new frames" + lost)
                         continue
                     if not (0 <= q[0] < W and 0 <= q[1] < H):
                         dx, dy = float(q[0]) / W - 0.5, float(q[1]) / H - 0.5
@@ -411,6 +422,8 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         has[i], frame[i], close[i], left[i], edge[i], offside[i] = True, False, 0, 100 if live else 15, sides.index(side), True
                         plan.best[i] = None
                         stats["offscreen"] += 1
+                        if lost:
+                            report(i, "the point had moved off screen" + lost)
                         continue
                     goal[i] = q
                     has[i], frame[i], close[i], left[i] = True, False, 0, 200
@@ -419,16 +432,13 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     stats["goals"] += 1
                 for i in np.flatnonzero(pointer.asked == tick):
                     asks.seed(i)
-                if live:
-                    new[~has & ~prog.active()] = start
-                elif still:
-                    wait = ~has & ~prog.active() & np.array([f is not None for f in pointer.fut])
-                    new[wait] = start
             if tok3 is not None:
                 lock = learner.lock if learner is not None else study.lock if study is not None else contextlib.nullcontext()
-                gap = (goal - foot3[:, -1, :2]).norm(dim=-1).cpu().numpy()
-                ground = (foot3[:, -1, 3] > 0.5).cpu().numpy()
-                near = has & (gap < 12) & ground
+                fhist = torch.cat([fhist[:, 1:], foot3[:, -1, None, :2]], 1)
+                moved = (fhist[:, -1] - fhist[:, 0]).norm(dim=-1).cpu().numpy()
+                last_gap, gap = gap, (goal - foot3[:, -1, :2]).norm(dim=-1).cpu().numpy()
+                airborne = (foot3[:, -1, 4] > 0.5).cpu().numpy()
+                near = has & (((gap < 12) & ~airborne & (np.abs(gap - last_gap) < 4)) | ((gap < 40) & (moved < 3) & (left <= 180)))
                 fi = np.flatnonzero(has & frame)
                 if len(fi):
                     with lock, torch.no_grad():
@@ -446,7 +456,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     if edge[i] >= 0:
                         report(i, "the target had moved off screen, so the body walked toward that edge for 10 s" if offside[i] else "walked toward that edge for 10 s")
                     elif close[i] >= 3:
-                        report(i, "arrived at the target" + (" and ran the then-program" if prog.then[i] is not None else ""))
+                        report(i, ("arrived at the target" if gap[i] < 12 else f"stopped {int(gap[i])} px from the target after {(200 - left[i]) // 10} s, not moving") + (" and ran the then-program" if prog.then[i] is not None else ""))
                     elif fire[i]:
                         report(i, f"stopped {int(gap[i])} px from the target after 20 s" + (" and ran the then-program" if prog.then[i] is not None else ""))
                     else:
@@ -469,6 +479,10 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         fr = frame[idx] & ~lift[idx]
                         new[idx] = plan(dyn, idx, tok3[idx], prev[idx], foot3[idx], goal[idx], psi[idx] if fr.any() else None, fr, gtok[idx], gfoot[idx], allow[idx])
                     stats["plans"] += len(idx)
+                if pointer is not None and live:
+                    new[~has & ~prog.active()] = start
+                elif pointer is not None and still:
+                    new[~has & ~prog.active() & np.array([f is not None for f in pointer.fut])] = start
                 prog(new)
                 for i in np.flatnonzero(wasprog & ~prog.active()):
                     report(i, "program finished")
