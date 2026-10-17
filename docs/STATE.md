@@ -5,6 +5,26 @@ Everything before 2026-10-16 (runs n1-n8, M1, M2, the credit defect, gates, pane
 afternoon's state (route runs dv1-dv6, swimming, practice, the distilled head) at ce82d6e. Older history by tag.
 
 ## Start here (next session)
+EVENING 2026-10-17 (after the owner's question "why can't it just play?"): the answer was that nothing turned outcomes into
+better decisions and the 10 Hz hands could not see the screen; understanding ran at 0.1 Hz. The FAST STEP LOOP (commit
+7f1d578, `--fast 2`) puts the local VLM's eyes into the fast loop: Qwen3.6 on the PRO 5000 answers each body's next step as
+soon as its previous answer lands (~0.5 s at 12 bodies, ~1.3-2.4 decisions/s per body): a point on safe ground ~2 s ahead
+toward the thinker's intent, a jump flag and done; the planner executes at 10 Hz between. f1 vs m7 at 55 game-min (same
+everything else): 11/12 vs 5/12 bodies in Bob-omb Battlefield (8 by 12.5 min), 365 vs 171 course body-min, water 5.8% vs 35%,
+Chain Chomp zone 158 vs 4 ticks; hits and deaths per course-hour equal; no climb (max y ~1,500). Body 10 reached the stake
+and was bitten off it into the trench (runs/hands/f1/sheet_b10_stake.jpg). PASS (3 of 4 pre-registered criteria).
+- RL: a step-level RL design (Q over step cells, teacher-anchored) was reviewed by three critics and DROPPED before any code
+  (runs/hands/rl_design.md): a step lives ~5 ticks so it does not own its outcome, perturbations sit inside the VLM's own
+  jitter, forced-row gates for landing and water exit already failed, hits are scene-determined at matched danger, labels
+  are weak, harm-only objectives turn timid. RL goes where the decision sets the outcome: a MANEUVER BANDIT (randomized,
+  logged firing delay of jumps/hops/pounds; success = the grounder sees Mario at the intended place at +2 s and +10 s;
+  learn P(success | state, delay) on those rows only). Data collection is in the tree (commit 6949e48).
+- Thinker memory: an attempt ledger (tries / reached / gave up / replaced / hurt per intent) shown at every decision and
+  reflection (f1 sent 184 lift intents in the course while its notebook said the lift loops back to the trench).
+- Students: a 10 Hz aim head distilled from the 1 Hz grounder reaches 23 px of it at 50k labels (improving ~3 px per
+  doubling; shuffled phrase 2.5x worse); a step student on the fast loop's answers is being trained (runs/hands/student).
+- Running: f2 (f1 + ledger + maneuver experiments) from 18:08 for 150 min; read runs/hands/f2 first.
+
 AFTERNOON 2026-10-17 (session "hands and latency"; evidence runs/hands/understand/*.md; designs, A/Bs and verdicts under
 runs/hands/; FAILED.md has every verdict and, new, "The rule these entries teach"). Read this, then FAILED.md's rule.
 - The night's diagnosis: bodies stood still 72% of ticks (65% waiting for the thinker); deaths standing = base rate; the
