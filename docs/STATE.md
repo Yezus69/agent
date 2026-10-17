@@ -87,7 +87,13 @@ in the evening Sol had taken 18 concurrent at 7 s, so the Sol lane changed after
 one big token change followed by a stable view (the two real arena cuts in the diagnostic films measure 0.46 and 0.49,
 camera swings give runs of 0.37-0.45, and the one-tick rule had fired 41 times in 16 min on couch8). Fleets `couch10`
 (couch5's notebook lineage, couch8's `dyn.pt`) and `couch11` (couch1's notebook lineage, couch9's `dyn.pt`), 8 bodies
-each, p50 5.4 s per call with 4 frames. Read `couch10` and `couch11` first: `route.json`
+each, p50 5.4 s per call with 4 frames. At minute 17 Luna had 0 of 8 (couch10) and 1 of 8 (couch11) bodies in the course
+against Sol's 5 of 8 at minute 14 (couch4); the films show Luna's bodies wandering the lawn without heading for the
+castle (FAILED.md's "Luna no global direction", again). A 3-body Sol fleet (`couch12`, 23:48) timed out at 60 s on 17
+of its first 30 calls, so Sol is unusable on this account tonight at any concurrency. couch11 and couch12 were stopped;
+`couch13` (8 bodies, Luna at effort high, a snapshot of couch1's notebook) runs beside couch10 (Luna medium) as the
+effort A/B; Sol is re-probed at every check and gets a fleet back the moment 4 concurrent calls answer in under 10 s.
+Read `couch10` and `couch13` first: `route.json`
 (telemetry stars and death-free stage, scoring only), `s2_raw.jsonl`, the notebook and the films before believing
 anything; `runs/motor/worth/watch.py <run>` is the health report the overnight watcher session (Sonnet) logs to
 `<run>/WATCH.md` every 20 min, with alerts in `<run>/ALERT.md`. The earlier plan below
