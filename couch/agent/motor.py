@@ -36,7 +36,7 @@ class Chunks:
         self.press, self.outer, self.lo, self.hi = np.array(press[:nb] + (0.0,) * max(0, nb - len(press))), outer, lo, hi
         g = int(round(math.sqrt(factors[0])))
         self.ring = [c for c in range(factors[0]) if max(abs(c % g - g // 2), abs(c // g - g // 2)) == g // 2]
-        self.cur, self.pos = self.seq(n, 400), 0
+        self.cur, self.pos, self.gen = self.seq(n, 400), 0, {}
 
     def seq(self, k, h=H):
         r, S = self.rng, max(2, h // self.lo + 1)
@@ -55,6 +55,26 @@ class Chunks:
         ix = seg[..., None].repeat(nb, -1)
         g = lambda a: np.take_along_axis(a, ix, 1)
         out[..., 1:] = g(on) & (g(held) | ((t >= g(at)) & (t < g(at) + g(width))))
+        return out
+
+    def gseq(self, b, k, dev, h=H):
+        S, nb, g = max(2, h // self.lo + 1), len(self.factors) - 1, self.gen.get(dev)
+        if g is None:
+            g = self.gen[dev] = torch.Generator(dev).manual_seed(int(self.rng.integers(2 ** 31)))
+        u = lambda *s: torch.rand(*s, generator=g, device=dev)
+        d = torch.exp(math.log(self.lo) + u(b, k, S) * math.log(self.hi / self.lo)).round().long()
+        end = d.cumsum(-1)
+        seg = (torch.arange(h, device=dev)[:, None] >= end[..., None, :]).sum(-1).clamp(max=S - 1)
+        start = end - d
+        ring = torch.as_tensor(self.ring, device=dev)
+        cell = torch.where(u(b, k, S) < self.outer, ring[(u(b, k, S) * len(ring)).long().clamp(max=len(ring) - 1)], (u(b, k, S) * self.factors[0]).long().clamp(max=self.factors[0] - 1))
+        out = torch.zeros(b, k, h, len(self.factors), dtype=torch.long, device=dev)
+        out[..., 0] = cell.gather(-1, seg)
+        on = u(b, k, S, nb) < torch.as_tensor(self.press, dtype=torch.float32, device=dev)
+        held, at, width = u(b, k, S, nb) < 0.3, (u(b, k, S, nb) * d[..., None]).long(), 1 + (u(b, k, S, nb) * 3).long().clamp(max=2)
+        ix = seg[..., None].expand(-1, -1, -1, nb)
+        t = (torch.arange(h, device=dev) - start.gather(-1, seg))[..., None]
+        out[..., 1:] = (on.gather(2, ix) & (held.gather(2, ix) | ((t >= at.gather(2, ix)) & (t < at.gather(2, ix) + width.gather(2, ix))))).long()
         return out
 
     def step(self):
@@ -235,28 +255,38 @@ class Planner:
     def __init__(self, n, chunks, samples=256, cost=3.0, ks=(4, 9, 19), stops=(0, 2, 4, 7, 10, 14)):
         self.chunks, self.samples, self.cost, self.ks, self.stops, self.best = chunks, samples, cost, ks, stops, [None] * n
 
-    def __call__(self, dyn, idx, tok3, prev, foot3, goals, psi=None, frame=None, tokg=None, footg=None, allow=None):
-        seq = np.stack([self.chunks.seq(self.samples) for _ in idx])
+    def __call__(self, dyn, idx, tok3, prev, foot3, goals, psi=None, frame=None, tokg=None, footg=None, allow=None, haz=None, hold=None):
+        dev = goals.device
+        futs = self.chunks.gseq(len(idx), self.samples, dev)
         for j, i in enumerate(idx):
             if self.best[i] is not None:
-                seq[j, -1] = np.concatenate([self.best[i][1:], self.best[i][-1:]], 0)
+                futs[j, -1] = torch.cat([self.best[i][1:], self.best[i][-1:]], 0)
         for m, k in enumerate(self.stops):
-            seq[:, m, k:, 0], seq[:, m, k:, 1:] = self.chunks.factors[0] // 2, 0
+            futs[:, m, k:, 0], futs[:, m, k:, 1:] = self.chunks.factors[0] // 2, 0
         if allow is not None:
-            seq[..., 1:] *= np.asarray(allow, seq.dtype)[:, None, None, :]
-        futs = torch.as_tensor(seq, device=goals.device)
-        ks = torch.tensor(self.ks, device=goals.device)
+            futs[..., 1:] *= torch.as_tensor(np.asarray(allow), dtype=futs.dtype, device=dev)[:, None, None, :]
+        ks = torch.tensor(self.ks, device=dev)
         if psi is None:
             pred = dyn.rollout(tok3, prev, foot3, futs)
-            d = ((pred[:, :, ks] - goals[:, None, None]).norm(dim=-1) + self.cost * (ks + 1).float()).min(-1).values + (pred[:, :, -1] - goals[:, None]).norm(dim=-1)
         else:
             pred, far = dyn.rollout(tok3, prev, foot3, futs, psi, tokg, footg)
-            d = ((pred[:, :, ks] - goals[:, None, None]).norm(dim=-1) + self.cost * (ks + 1).float()).min(-1).values + (pred[:, :, -1] - goals[:, None]).norm(dim=-1)
-            d = torch.where(torch.as_tensor(frame, device=d.device)[:, None], far, d)
-        b = d.argmin(-1).cpu().numpy()
+        d = ((pred[:, :, ks] - goals[:, None, None]).norm(dim=-1) + self.cost * (ks + 1).float()).min(-1).values + (pred[:, :, -1] - goals[:, None]).norm(dim=-1)
+        if hold is not None:
+            d = torch.where(torch.as_tensor(hold, device=dev)[:, None], (pred - goals[:, None, None]).norm(dim=-1).mean(-1), d)
+        if psi is not None:
+            d = torch.where(torch.as_tensor(frame, device=dev)[:, None], far, d)
+        if haz is not None:
+            d = d + self.danger(pred, *haz)
+        b = d.argmin(-1)
+        best = futs[torch.arange(len(idx), device=dev), b]
         for j, i in enumerate(idx):
-            self.best[i] = seq[j, b[j]]
-        return seq[np.arange(len(idx)), b, 0]
+            self.best[i] = best[j]
+        return best[:, 0].cpu().numpy()
+
+    @staticmethod
+    def danger(pred, pts, live, weight=120.0, sigma=14.0):
+        near = torch.exp(-((pred[:, :, :, None] - pts[:, None, None]) ** 2).sum(-1) / (2 * sigma ** 2)) * live[:, None, None]
+        return weight * near.mean(2).sum(-1)
 
 
 class Ring:

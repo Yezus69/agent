@@ -17,38 +17,46 @@ PLAY = ("You are playing this game yourself, for the first time, the way a perso
         "bodies play the same game in parallel from the same power-on; they all share the NOTEBOOK below, which is your own memory of this game, "
         "written by you from your own play. Use everything you already know about games like this. You are shown 4 frames of THIS body in time order: "
         "15 s ago, 10 s ago, 5 s ago and NOW (the last image), each the screen upscaled 2x. Under LAST DECISIONS are your recent instructions to this "
-        "body, what you expected, and what the controller reports happened to each. Your answer reaches the body about {lat} s after the NOW frame; while it "
-        "waits with nothing to do it stands still (in water it drifts and loses air), so a body beside an enemy, on a narrow ledge or in water must never "
-        "be left waiting: give it a then-program that acts or moves it to safety, or a program with cycles. First say what you see now and "
-        "what actually happened since your last decision (did it work?). Then give the next action for this body. kind go: a point on the LAST image "
-        "(pixels of the ORIGINAL frame = half the position in the image you see; origin top left, x right, y down) where the body's feet should stand; "
-        "the controller walks in a straight line to it and avoids nothing (water, drops, enemies), so choose the next point on a clear ground path toward "
-        "the objective, 2-10 s of walking away, not the far landmark; use: the buttons the controller may press on the way (for example A to hop over "
-        "a low obstacle or a gap), normally none; then: a program to run when it arrives or when it stops moving near the point (a jump, a dive, a ground "
-        "pound, a punch, grabbing and throwing something with B, pressing A at a sign or a dialog, entering a door or a painting). kind program: run the program now from this frame (precise moves, swimming strokes, a camera turn); "
-        "cycles: how many times in a row to run it (1 = once; up to 8, at most 30 s in all), for strokes or a long walk. kind edge: "
-        "the place to go is off screen in that direction; the body walks that way for up to 10 s. A program is up to 8 steps, each a stick direction "
-        "as the controls of the brief define it (up = forward, away from the camera), a tilt (full or half), the buttons held during the step, and a "
-        "duration in ticks of 0.1 s (total at most 50 per cycle). Buttons listed in a step are held down for the whole step and the game counts that as ONE "
-        "press; the same button in consecutive steps stays held; to press again put a step without it in between (ticks 1); a camera turn is one short "
-        "press (ticks 1-2) per notch; a jump is A held 3-8 ticks, a higher jump longer. When you are asked again: for a go, as soon as the body arrives "
-        "or stops near the point, or {lat} s before its 20 s run out; for a program, 3 s into it (or {lat} s before its end when it lasts longer than "
-        "3 s plus {lat} s), so you see its first effect and your next answer lands about as it ends; a program shorter than 3 s ends first and the body "
-        "then waits about {lat} s for your answer, so give short precise moves as the then of a go, or add cycles, and end every program in a safe "
-        "place. If the view changed so much while you were deciding that your point cannot be found, the controller drops it and tells you; if the "
-        "point has moved off screen the body walks toward that edge for 10 s; if the camera cuts to a new view (a new area, an arena, a screen), "
-        "the controller drops the current instruction and any answer decided on the old view and asks you again. Then expect: what the screen should show if the action works, so you can check it next time. note: write a sentence ONLY when you learned something durable about this game worth keeping in the NOTEBOOK (where a place leads, what a "
-        "button or combination does, a hazard, a trick that worked, what the objective needs), else an empty string. keep_frame: true when the NOW frame "
-        "shows a place or thing worth remembering with the note. Prefer trying things over waiting; a body that is stuck or looping should try something "
-        "it has not tried. Answer JSON only.")
+        "body, what you expected, and what the controller reports happened to each. Your answer reaches the body about {lat} s after the NOW frame. Your "
+        "hands are fast: while you think, the controller keeps walking the body toward your intents, finding them again on every new frame; {hands} "
+        "and with nothing left to do it stands still, so never leave a body waiting where it can be hurt without intents or a program. worked: whether your "
+        "last instruction to this body did what you expected (yes, no, partly, unclear), judged from the frames and the controller's report. Then give "
+        "the next action for this body. kind go: a point on the LAST image ({coords}) where the body's feet should stand next; the controller walks toward it ({steer}), so choose the next "
+        "point on a clear ground path toward the objective, 2-10 s of walking away; use: the buttons the "
+        "controller may press on the way (for example A to hop over a low obstacle or a gap), normally none; then: a program to run when it arrives "
+        "or when it stops moving near the point (a jump, a dive, a ground pound, a punch, grabbing and throwing something with B, pressing A at a sign "
+        "or a dialog, entering a door or a painting). intents: up to 3 places or things, in order, the body should head for after the point, each "
+        "a few words naming it as it looks on the screen (for example 'the near end of the wooden bridge', 'the far end of the bridge', 'the grassy "
+        "path left of the fenced field'); after the point (and its then-program) the controller finds each one on fresh frames and walks there "
+        "(up to 25 s each), and asks you again when the body heads for the last one, so give 2-3 when the way ahead is clear and the body keeps "
+        "playing while you think; an empty list means stop at the point. kind program: run the program now from this frame (precise moves, swimming strokes, a camera "
+        "turn), then head for the intents; cycles: how many times in a row to run a program or a then-program (1 = once; up to 8, at most 30 s in "
+        "all), for strokes, a long walk or repeated tries such as several ground pounds. kind edge: the place to go is off screen in that direction; the body walks that way for up to 10 s, then heads for the intents. A "
+        "program is up to 16 steps, each a stick direction as the controls of the brief define it (up = forward, away from the camera), a tilt (full or "
+        "half), the buttons held during the step, and a duration in ticks of 0.1 s (total at most 100 per cycle). Buttons listed in a step are held "
+        "down for the whole step and the game counts that as ONE press; the same button in consecutive steps stays held; to press again put a step "
+        "without it in between (ticks 1); a camera turn is one short press (ticks 1-2) per notch; a jump is A held 3-8 ticks, a higher jump longer. "
+        "When you are asked again: for a go, about {lat} s before the body is expected to reach the point, so your answer lands as it arrives (decide "
+        "what comes after the point and the intents if they will be done by then); for a program that presses buttons, once it has ended and the body "
+        "has settled, so you can see what it did; for a stick-only or repeated program, about {lat} s before its end; end every program in a safe place. If the view changed so much while you were deciding that your point cannot "
+        "be found, the controller looks for the first intent on the new frame instead and tells you; if the camera cuts to a new view (a new area, an arena, "
+        "a screen), the controller drops the current instruction and any answer decided on the old view and asks you again. expect: what the screen "
+        "should show if the action works, so you can check it next time. note: write a sentence ONLY when you learned something durable about this "
+        "game worth keeping in the NOTEBOOK (where a place leads, what a button or combination does, a hazard, a trick that worked, what the objective "
+        "needs), else an empty string. keep_frame: true when the NOW frame shows a place or thing worth remembering with the note. Prefer trying "
+        "things over waiting; a body that is stuck or looping should try something it has not tried. Answer JSON only.")
 REFLECT = ("Rewrite your NOTEBOOK for this game. Below are the current NOTEBOOK, the notes your bodies wrote since the last rewrite (oldest first, with the "
            "body and the game time), your bodies' most recent decisions with their outcomes, and a sheet of the frames you chose to keep, numbered, with "
            "their notes. Keep what is true and useful for playing better; drop what is stale or wrong; merge duplicates. Every body reads the notebook "
            "without the sheet, so never refer to frame numbers or to a particular body, and do not repeat the game brief. Sections, in this order: MAP "
-           "(places and what connects to what, as you found them); CONTROLS (what buttons and combinations do in this game, as you found them); OBJECTIVE "
-           "AND PLAN (what you believe the game wants next, the next concrete goal and the steps you intend); WORKED (approaches that worked); FAILED (each "
-           "approach that did not work, with its cause, so it is not repeated); OPEN QUESTIONS (what to try next to learn). At most 900 words, plain "
-           "sentences; the notebook may grow as more of the game is seen, and CONTROLS keeps only what the brief does not say. Also give keep: the numbers of the kept frames still worth keeping (at most 16). Answer JSON only.")
+           "(places and what connects to what, as you found them); CONTROLS (what buttons and combinations do in this game, as you found them); OBJECTIVES "
+           "(every objective you know of or suspect in the places your bodies can reach, from your own knowledge of games like this and from what you "
+           "saw: for each, what it needs, how far your bodies got with it, and the next concrete step; the cheapest objectives first); WORKED (approaches "
+           "that worked); FAILED (each approach that did not work, with its cause, so it is not repeated); OPEN QUESTIONS (what to try next to learn). At "
+           "most 900 words, plain sentences; the notebook may grow as more of the game is seen, and CONTROLS keeps only what the brief does not say. Also "
+           "give keep: the numbers of the kept frames still worth keeping (at most 16); and assign: for each body in order (body 0 first, {n} in all) the "
+           "objective it pursues until the next rewrite, a short phrase from OBJECTIVES. Spread the bodies over the most promising objectives so that "
+           "several are tried at once, and move bodies off an objective that made no progress. Answer JSON only.")
 TILTS = ("full", "half")
 try:
     FONT = ImageFont.truetype("arial.ttf", 22)
@@ -62,16 +70,17 @@ def schema(buttons):
     action = {"type": "object", "properties": {"kind": {"type": "string", "enum": ["go", "program", "edge"]}, "x": {"type": "integer"}, "y": {"type": "integer"}, "use": {"type": "array", "items": {"type": "string", "enum": list(buttons)}},
                                                "edge": {"type": "string", "enum": ["none", "left", "right", "top", "bottom"]}, "then": {"type": "array", "items": step}, "program": {"type": "array", "items": step}, "cycles": {"type": "integer"}},
               "required": ["kind", "x", "y", "use", "edge", "then", "program", "cycles"], "additionalProperties": False}
-    return {"type": "object", "properties": {"saw": {"type": "string"}, "where": {"type": "string"}, "action": action, "expect": {"type": "string"}, "note": {"type": "string"}, "keep_frame": {"type": "boolean"}},
-            "required": ["saw", "where", "action", "expect", "note", "keep_frame"], "additionalProperties": False}
+    return {"type": "object", "properties": {"worked": {"type": "string", "enum": ["yes", "no", "partly", "unclear"]}, "where": {"type": "string"}, "action": action, "intents": {"type": "array", "items": {"type": "string"}, "maxItems": 3}, "expect": {"type": "string"},
+                                            "note": {"type": "string"}, "keep_frame": {"type": "boolean"}}, "required": ["worked", "where", "action", "intents", "expect", "note", "keep_frame"], "additionalProperties": False}
 
 
-REFLECTED = {"type": "object", "properties": {"notebook": {"type": "string"}, "keep": {"type": "array", "items": {"type": "integer"}}}, "required": ["notebook", "keep"], "additionalProperties": False}
+REFLECTED = {"type": "object", "properties": {"notebook": {"type": "string"}, "keep": {"type": "array", "items": {"type": "integer"}}, "assign": {"type": "array", "items": {"type": "string"}}},
+             "required": ["notebook", "keep", "assign"], "additionalProperties": False}
 
 
-def program(steps, buttons, factors, limit=50):
+def program(steps, buttons, factors, limit=100):
     out, total = [], 0
-    for s in steps[:8]:
+    for s in steps[:16]:
         n = max(1, min(int(s.get("ticks", 1)), limit - total))
         if total >= limit:
             break
@@ -96,6 +105,7 @@ class Notebook:
         done = int((self.root / "reflected").read_text()) if (self.root / "reflected").exists() else 0
         self.fresh = [json.loads(l) for l in open(self.root / "notes.jsonl")][done:] if (self.root / "notes.jsonl").exists() else []
         self.written = done + len(self.fresh)
+        self.assign = json.loads((self.root / "assign.json").read_text()) if (self.root / "assign.json").exists() else []
 
     def note(self, env, t, text, frame=None):
         with self.lock:
@@ -129,8 +139,11 @@ class Notebook:
             ImageDraw.Draw(im).text((x + 4, y + 2), f"#{j + 1} {r['note'][:26]}", fill=(0, 0, 0), font=FONT)
         return np.asarray(im), rows
 
-    def rewrite(self, text, keep, rows, seen):
+    def rewrite(self, text, keep, rows, seen, assign=()):
         with self.lock:
+            if assign:
+                self.assign = list(assign)
+                (self.root / "assign.json").write_text(json.dumps(self.assign))
             kept = {rows[k - 1]["frame"] for k in keep if 1 <= k <= len(rows)}
             shown = {r["frame"] for r in rows}
             for r in self.places:
@@ -152,16 +165,68 @@ class Notebook:
             return list(self.fresh)
 
 
+GROUND = ("The player controls Mario in this 3D game and wants this next: \"{intent}\". On this image, point_2d is where Mario's feet should stand next to get "
+          "there: a spot on clear walkable ground toward it, about 2-5 s of walking from Mario, or the place itself when it is that close. done is true when Mario "
+          "is already there. visible is false when the place is not on the image, and side then says where it is. hazards: every enemy or hazard on the image "
+          "that could hurt Mario. All points relative to the image in 0-1000.")
+HAZARDS = "The player controls Mario in this 3D game. hazards: every enemy or hazard on this image that could hurt Mario, points relative to the image in 0-1000."
+PT = {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}
+SEEN = {"type": "object", "properties": {"hazards": {"type": "array", "items": PT, "maxItems": 8}}, "required": ["hazards"], "additionalProperties": False}
+FIND = {"type": "object", "properties": {"visible": {"type": "boolean"}, "side": {"type": "string", "enum": ["none", "left", "right", "ahead", "behind"]}, "done": {"type": "boolean"},
+                                         "point_2d": PT, "hazards": SEEN["properties"]["hazards"]}, "required": ["visible", "side", "done", "point_2d", "hazards"], "additionalProperties": False}
+
+
+class Grounder:
+    def __init__(self, local, n, hw=(240, 320), overlay=0.3):
+        self.local, self.n, self.hw, self.overlay = local, n, hw, overlay
+        self.fut, self.asked = [None] * n, np.full(n, -10 ** 9)
+        self.cells, self.looks, self.calls, self.lost = np.zeros(300), 0, 0, 0
+
+    def ask(self, i, t, frame, intent=None):
+        text = GROUND.format(intent=intent) if intent else HAZARDS
+        self.fut[i], self.asked[i] = (t, intent, self.local.ask(text, [frame], schema=FIND if intent else SEEN, key=f"ground:{i}:{t}", scale=2)), t
+        self.calls += 1
+
+    def px(self, p):
+        return min(self.hw[1] - 1.0, max(0.0, p[0] * self.hw[1] / 1000)), min(self.hw[0] - 1.0, max(0.0, p[1] * self.hw[0] / 1000))
+
+    def take(self, i):
+        f = self.fut[i]
+        if f is None or not f[2].done():
+            return None
+        self.fut[i] = None
+        try:
+            a = f[2].result()
+        except Exception:
+            a = None
+        if not isinstance(a, dict):
+            self.lost += 1
+            return None
+        pts = [self.px(p) for p in a.get("hazards") or [] if isinstance(p, list) and len(p) == 2]
+        cell = [int(y // 16) * 20 + int(x // 16) for x, y in pts]
+        self.looks += 1
+        for c in set(cell):
+            self.cells[c] += 1
+        keep = [p for p, c in zip(pts, cell) if self.looks < 40 or self.cells[c] / self.looks < self.overlay]
+        out = {"t": f[0], "intent": f[1], "hazards": keep}
+        if f[1] and isinstance(a.get("point_2d"), list) and len(a["point_2d"]) == 2:
+            out |= {"visible": bool(a.get("visible")), "side": a.get("side", "none"), "done": bool(a.get("done")), "target": self.px(a["point_2d"])}
+        return out
+
+    def stats(self):
+        return {"ground_calls": self.calls, "ground_lost": self.lost} | {"ground_" + k[3:]: v for k, v in self.local.stats().items() if k in ("s2_p50", "s2_p90")}
+
+
 class Player:
     instant = False
 
-    def __init__(self, s2, brief, n, buttons, factors, notebook, hw=(240, 320), every=200, gap=10, effort="medium", reflect=600.0, hz=10.0, log=None, head=None, models=(("gpt-6.1-sol", 95), ("gpt-6-luna", 99)), reflector=None):
+    def __init__(self, s2, brief, n, buttons, factors, notebook, hw=(240, 320), every=200, gap=10, effort="medium", reflect=600.0, hz=10.0, log=None, head=None, models=(("gpt-6.1-sol", 95), ("gpt-6-luna", 99)), reflector=None, avoid=False, rel=False, writer=None):
         self.s2, self.brief, self.n, self.buttons, self.factors, self.book, self.hw = s2, brief, n, list(buttons), list(factors), notebook, hw
         self.every, self.gap, self.effort, self.reflect_every, self.hz, self.log, self.head = every, gap, effort, reflect, hz, log, head
-        self.models, self.tier, self.streak, self.reflector = list(models), 0, 0, reflector
+        self.models, self.tier, self.streak, self.reflector, self.avoid, self.rel, self.writer = list(models), 0, 0, reflector, avoid, rel, writer
         self.schema = schema(self.buttons)
         self.ring = [collections.deque(maxlen=151) for _ in range(n)]
-        self.fut, self.asked, self.answers = [None] * n, np.full(n, -10 ** 9), []
+        self.fut, self.asked, self.answers, self.void = [None] * n, np.full(n, -10 ** 9), [], np.zeros(n, bool)
         self.last = [collections.deque(maxlen=3) for _ in range(n)]
         self.outcome, self.tok3 = [""] * n, None
         self.reflecting, self.reflected, self.reflections, self.t0 = None, time.time(), 0, time.time()
@@ -173,7 +238,7 @@ class Player:
             self.ring[i].append(j)
 
     def drop(self, i):
-        self.fut[i] = None
+        self.void[i] = self.fut[i] is not None
         self.ring[i].clear()
         self.last[i].clear()
         self.outcome[i] = ""
@@ -192,7 +257,11 @@ class Player:
         fresh = self.book.recent()[-15:]
         notes = "RECENT NOTES from your bodies, not yet merged into the notebook (oldest first):\n" + ("".join(f"- body {r['env']}, {round((t - r['t']) / self.hz)} s ago: {r['note']}\n" for r in fresh) or "- none yet\n") + "\n"
         last = "LAST DECISIONS for this body (oldest first):\n" + ("".join(f"- {round((t - u) / self.hz)} s ago, at {w}: {a}; expected: {e}; controller: {o or 'running'}\n" for u, w, a, e, o in self.last[i]) or "- none yet\n")
-        return head + notes + last + f"\nYou are body {i} of {self.n}. Game time for this body: {round(t / self.hz)} s since power-on.\n\n" + PLAY.format(lat=max(1, round(self.lat / self.hz)))
+        goal = self.book.assign[i] if i < len(self.book.assign) and self.book.assign[i] else "none assigned yet: follow the notebook's OBJECTIVES"
+        hands = ("it also steps away from enemies and hazards it sees, but not from drops or water," if self.avoid else "it does not avoid enemies, hazards, drops or water,")
+        return (head + notes + last + f"\nYou are body {i} of {self.n}. Game time for this body: {round(t / self.hz)} s since power-on. OBJECTIVE FOR THIS BODY (from your last notebook rewrite): {goal}\n\n"
+                + PLAY.format(lat=max(1, round(self.lat / self.hz)), hands=hands, steer="steering around enemies but not drops or water" if self.avoid else "it avoids nothing",
+                              coords="x and y relative to the image in 0-1000, 0 0 at the top left and 1000 1000 at the bottom right" if self.rel else "pixels of the ORIGINAL frame = half the position in the image you see; origin top left, x right, y down"))
 
     def ask(self, i, t):
         r = self.ring[i]
@@ -210,12 +279,12 @@ class Player:
         self.calls += 1
 
     def describe(self, a):
-        act = a["action"]
+        act, toward = a["action"], (", toward " + ", then ".join(f"'{x}'" for x in a["intents"][:3])) if isinstance(a.get("intents"), list) and a["intents"] else ""
         if act["kind"] == "go":
-            return f"go to ({act['x']}, {act['y']})" + (f" using {'+'.join(act['use'])}" if act.get("use") else "") + (f" then {self.steps(act.get('then') or act.get('program') or [])}" if act.get("then") or act.get("program") else "")
+            return f"go to ({act['x']}, {act['y']})" + (f" using {'+'.join(act['use'])}" if act.get("use") else "") + (f" then {self.steps(act.get('then') or act.get('program') or [])}" if act.get("then") or act.get("program") else "") + toward
         if act["kind"] == "program":
-            return f"program {self.steps(act['program'])}" + (f" x{act['cycles']}" if (act.get("cycles") or 1) > 1 else "")
-        return f"go off screen to the {act['edge']}"
+            return f"program {self.steps(act['program'])}" + (f" x{act['cycles']}" if (act.get("cycles") or 1) > 1 else "") + toward
+        return f"go off screen to the {act['edge']}" + toward
 
     def steps(self, steps):
         return "; ".join(f"{s['stick']}{'/half' if s['tilt'] == 'half' else ''}{'+' + '+'.join(s['buttons']) if s['buttons'] else ''} x{s['ticks']}" for s in steps[:8])
@@ -224,7 +293,9 @@ class Player:
         out = [None] * self.n
         for i in range(self.n):
             f = self.fut[i]
-            if f is not None and f[2].done():
+            if f is not None and f[2].done() and self.void[i]:
+                self.fut[i], self.void[i] = None, False
+            elif f is not None and f[2].done():
                 t0, frame, fut = f
                 self.fut[i] = None
                 try:
@@ -252,7 +323,7 @@ class Player:
                 self.s2.meter()
                 self.tier = next((k for k, (_, cap) in enumerate(self.models) if (self.s2.weekly or 0) < cap), len(self.models))
             capped = self.tier >= len(self.models) or (self.s2.weekly or 0) >= self.models[self.tier][1]
-            blocked = capped or self.asked[i] > t
+            blocked = capped or self.asked[i] > t or getattr(self.s2, "cooling", lambda: False)() or t < 15 * i
             if out[i] is None and self.fut[i] is None and not blocked and (free is None or free[i]) and (t - self.asked[i] >= self.every or (idle[i] and t - self.asked[i] >= self.gap)):
                 self.ask(i, t)
             elif out[i] is None and blocked and self.head is not None and self.tok3 is not None and (t - self.hasked[i] >= 120 or (idle[i] and t - self.hasked[i] >= 30)):
@@ -274,16 +345,22 @@ class Player:
             raise ValueError("no action")
         act = a["action"]
         text = self.describe(a)
+        intent = [str(x).strip()[:120] for x in (a.get("intents") or [])[:3] if str(x).strip()] if isinstance(a.get("intents"), list) else []
         then = program(act.get("then") or (act.get("program") if act["kind"] == "go" else None) or [], self.buttons, self.factors)
+        reps = min(8, max(1, int(act.get("cycles") or 1)))
+        if act["kind"] == "go" and reps > 1 and len(then):
+            gap = np.array([[then[-1, 0]] + [0] * (len(self.factors) - 1)], np.int64)
+            then = np.concatenate([np.concatenate([then, gap], 0)] * reps, 0)[:300]
         if act["kind"] == "program":
             pads, cycles = program(act.get("program") or [], self.buttons, self.factors), min(8, max(1, int(act.get("cycles") or 1)))
             if cycles > 1 and len(pads) and (pads[0, 1:] & pads[-1, 1:]).any():
                 pads = np.concatenate([pads, np.array([[pads[-1, 0]] + [0] * (len(self.factors) - 1)], np.int64)], 0)
-            out = ("program", pads, cycles)
+            out = ("program", pads, cycles, intent)
         elif act["kind"] == "edge":
-            out = ("edge", act["edge"] if act["edge"] in ("left", "right", "top", "bottom") else "top")
+            out = ("edge", act["edge"] if act["edge"] in ("left", "right", "top", "bottom") else "top", intent)
         else:
-            out = ("goal", min(self.hw[1] - 1, max(0, int(act["x"]))), min(self.hw[0] - 1, max(0, int(act["y"]))), [b for b in (act.get("use") or []) if b in self.buttons], then)
+            x, y = (act["x"] * self.hw[1] / 1000, act["y"] * self.hw[0] / 1000) if self.rel else (act["x"], act["y"])
+            out = ("goal", min(self.hw[1] - 1, max(0, int(x))), min(self.hw[0] - 1, max(0, int(y))), [b for b in (act.get("use") or []) if b in self.buttons], then, False, intent)
         if self.last[i] and not self.last[i][-1][4]:
             self.last[i][-1][4] = self.settled(i, t)
         self.last[i].append([t0, str(a.get("where", "")), text, str(a.get("expect", "")), ""])
@@ -303,20 +380,21 @@ class Player:
             except Exception:
                 a = None
             if isinstance(a, dict) and isinstance(a.get("notebook"), str) and a["notebook"].strip() and len(a["notebook"].split()) <= 1400:
-                self.book.rewrite(a["notebook"], [k for k in (a.get("keep") or []) if isinstance(k, int)], rows, seen)
+                self.book.rewrite(a["notebook"], [k for k in (a.get("keep") or []) if isinstance(k, int)], rows, seen, [str(x)[:160] for x in (a.get("assign") or [])][:self.n])
                 self.reflections += 1
             return
         fresh = self.book.recent()
-        if not fresh or (time.time() - self.reflected < self.reflect_every and len(fresh) < 60):
+        first = not self.book.assign and time.time() - self.t0 > 60
+        if not first and (not fresh or (time.time() - self.reflected < self.reflect_every and len(fresh) < 60)):
             return
         self.reflected = time.time()
         sheet, rows = self.book.sheet()
         notes = "".join(f"- body {r['env']}, {round(r['t'] / self.hz)} s: {r['note']}\n" for r in fresh[-80:])
-        recent = "".join(f"- body {i}: {a}; expected: {e}; controller: {o or 'running'}\n" for i in range(self.n) for _, _, a, e, o in list(self.last[i])[-2:])
+        recent = "".join(f"- body {i}, at {w}: {a}; expected: {e}; controller: {o or 'running'}\n" for i in range(self.n) for _, w, a, e, o in list(self.last[i])[-2:])
         text = (f"{self.brief}\n\nCURRENT NOTEBOOK:\n{self.book.text or '(empty)'}\n\nNEW NOTES SINCE THE LAST REWRITE:\n{notes}\nRECENT DECISIONS AND OUTCOMES:\n{recent or '- none\n'}\n"
-                + (f"KEPT FRAMES: {len(rows)} on the sheet, numbered.\n\n" if rows else "KEPT FRAMES: none.\n\n") + REFLECT)
+                + (f"KEPT FRAMES: {len(rows)} on the sheet, numbered.\n\n" if rows else "KEPT FRAMES: none.\n\n") + REFLECT.replace("{n}", str(self.n)))
         model, cap = self.reflector or self.models[min(self.tier, len(self.models) - 1)]
-        self.reflecting = (self.s2.ask(text, [sheet] if sheet is not None else [], schema=REFLECTED, effort="high", key=f"reflect:{self.reflections}:{model}", scale=1, model=model, cap=cap), rows, len(fresh))
+        self.reflecting = ((self.writer or self.s2).ask(text, [sheet] if sheet is not None else [], schema=REFLECTED, effort="high", key=f"reflect:{self.reflections}:{model}", scale=1, model=model, cap=cap), rows, len(fresh))
 
     def stats(self):
         return {"play_calls": self.calls, "play_failed": self.failed, "reflex": self.reflex, "lat": self.lat, "tier": self.models[self.tier][0] if self.tier < len(self.models) else "reflex", "notes": len(self.book.recent()), "places": len(self.book.places), "reflections": self.reflections} | self.s2.stats()

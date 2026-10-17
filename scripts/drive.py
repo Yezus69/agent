@@ -12,12 +12,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("KMP_BLOCKTIME", "0")
 HEADS = "/home/yezus/agent/runs/motor/labels"
+BASE = "You are the player of a video game. Read the user's message and the images, then answer only with the requested JSON. Never run commands, never read or write files."
 
 
 class Route:
     def __init__(self, run, n):
         self.run, self.best, self.clean, self.died, self.trace, self.t = Path(run), np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool), [], 0
-        self.stars, self.events = np.zeros(n, int), []
+        self.stars, self.events, self.rows = np.zeros(n, int), [], []
+        (self.run / "telem").mkdir(parents=True, exist_ok=True)
 
     def stage(self, tel, i):
         lv, x, z = int(tel["level"][i]), float(tel["x"][i]), float(tel["z"][i])
@@ -36,10 +38,20 @@ class Route:
         self.stars = np.maximum(self.stars, st)
         self.best = np.maximum(self.best, s)
         self.clean = np.where(self.died, self.clean, np.maximum(self.clean, s))
+        self.k0 = self.t if not self.rows else self.k0
+        self.rows.append((tel["level"].astype(np.int16), np.stack([tel["x"], tel["y"], tel["z"]], 1).astype(np.float32), tel["health"].astype(np.int16), tel["action"].astype(np.uint32), st.astype(np.int16), np.array(has, bool),
+                          tel["cam"].astype(np.float32), tel["focus"].astype(np.float32), goal.detach().cpu().numpy().astype(np.float32)))
+        if len(self.rows) >= 3000:
+            self.flush()
         if self.t % 50 == 0:
             self.trace.append(s.tolist())
             self.save()
         self.t += 1
+
+    def flush(self):
+        if self.rows:
+            np.savez(self.run / "telem" / f"t{self.k0:08d}.npz", **{c: np.stack([r[j] for r in self.rows]) for j, c in enumerate(("level", "pos", "health", "action", "stars", "has", "cam", "focus", "goal"))})
+            self.rows = []
 
     def save(self):
         json.dump({"tick": self.t, "best": self.best.tolist(), "before_death": self.clean.tolist(), "died": self.died.tolist(), "stars": self.stars.tolist(), "star_events": self.events, "trace": self.trace}, open(self.run / "route.tmp", "w"))
@@ -58,7 +70,14 @@ def main():
     ap.add_argument("--point", type=int, default=1, help="System 2 (gpt-6.1-sol) plays: watches, decides targets and button programs, keeps its own notebook")
     ap.add_argument("--thinker", default="codex", choices=("codex", "local"), help="codex: gpt-6.1-sol / gpt-6-luna through the Codex app-server; local: the vLLM server on port 8100, no budget")
     ap.add_argument("--local-model", default="qwen3.6-35b-a3b-fp8", help="the served model name of the local thinker")
-    ap.add_argument("--effort", default="medium", help="the thinker's reasoning effort per play answer")
+    ap.add_argument("--effort", default="low", help="the thinker's reasoning effort per play answer")
+    ap.add_argument("--tier", default="", help="Codex serviceTier for play calls ('priority' answers faster at a higher usage rate)")
+    ap.add_argument("--ground", type=int, default=1, help="the local grounder (vLLM on port 8100) re-finds the thinker's intent on fresh frames and points hazards about once a second per body")
+    ap.add_argument("--ground-model", default="qwen3.6-35b-a3b-fp8")
+    ap.add_argument("--avoid", type=int, default=0, help="the planner's cost counts the grounder's hazard points (a hand-set scaffold, off by default)")
+    ap.add_argument("--dodge", type=int, default=0, help="with --avoid, an idle body with a hazard point near it plans to stay safe instead of standing still")
+    ap.add_argument("--samples", type=int, default=1024, help="candidate chunks per planning step")
+    ap.add_argument("--inflight", type=int, default=8, help="at most this many thinker turns in flight on the account at once")
     ap.add_argument("--notebook", default="", help="continue from this notebook directory (default <run>/notebook)")
     ap.add_argument("--reflect", type=float, default=600.0, help="seconds between notebook rewrites")
     ap.add_argument("--weekly", type=int, default=95, help="the first model plays until the Codex weekly budget reaches this percent, then the second until 99, then the reflex pointer")
@@ -80,7 +99,7 @@ def main():
     from couch.agent.motor import Dyn, Flow, Foot, Head, Labels, Learner, Proposer, Store, Study
     from couch.agent.policy import grow
     from couch.agent.play import drive
-    from couch.agent.player import Notebook, Player
+    from couch.agent.player import Grounder, Notebook, Player
     from couch.agent.replay import Tokens
     from couch.agent.s2 import S2, Local
     from couch.configs import load
@@ -92,7 +111,7 @@ def main():
     cfg = load("sm64")
     buttons = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
     env = make(a.envs, run / "sims", a.seed, shards=min(8, a.envs), buttons=buttons, gpus=(0,))
-    s2 = route = None
+    s2 = route = ground = writer = None
     try:
         tokens = Tokens().to(dev)
         tokens.load_state_dict({k[7:]: v for k, v in torch.load(a.tokens, map_location="cpu", weights_only=False)["net"].items() if k.startswith("tokens.")})
@@ -111,16 +130,19 @@ def main():
             pointer = Proposer(head, a.envs)
         elif a.point:
             if a.thinker == "local":
-                s2, models = Local(model=a.local_model, log=str(run / "s2_raw.jsonl"), workers=min(12, a.envs + 1), timeout=120.0, think=False), ((a.local_model, 100),)
+                s2, models = Local(model=a.local_model, log=str(run / "s2_raw.jsonl"), workers=a.envs + 2, timeout=60.0, think=False, temperature=0.5), ((a.local_model, 100),)
+                writer = S2(model=a.reflector, effort="medium", workers=2, timeout=300.0, log=str(run / "s2_reflect.jsonl"), max_weekly=99, base=BASE, limit=1) if a.reflector.startswith("gpt") else None
             else:
                 other = "gpt-6-luna" if a.model == "gpt-6.1-sol" else "gpt-6.1-sol"
-                s2, models = S2(model=a.model, effort=a.effort, workers=min(12, a.envs + 1), timeout=120.0, log=str(run / "s2_raw.jsonl"), max_weekly=99), ((a.model, a.weekly), (other, 99))
+                s2, models = S2(model=a.model, effort=a.effort, workers=a.envs + 2, timeout=120.0, log=str(run / "s2_raw.jsonl"), max_weekly=99, base=BASE, tier=a.tier or None, limit=a.inflight), ((a.model, a.weekly), (other, 99))
             reflex = None
+            writer = writer if a.thinker == "local" else None
             if a.head:
                 reflex = Head().to(dev).eval()
                 sd = torch.load(a.head, map_location=dev)
                 reflex.load_state_dict(sd.get("state", sd))
-            pointer = Player(s2, cfg["brief"].strip(), a.envs, buttons, env.factors, Notebook(a.notebook or run / "notebook"), env.frame_hw, effort=a.effort, reflect=a.reflect, hz=a.hz or 10.0, head=reflex, models=models, reflector=(a.reflector, 99))
+            pointer = Player(s2, cfg["brief"].strip(), a.envs, buttons, env.factors, Notebook(a.notebook or run / "notebook"), env.frame_hw, effort=a.effort, reflect=a.reflect, hz=a.hz or 10.0, head=reflex, models=models, reflector=(a.reflector, 99) if writer is not None or a.thinker != "local" else None,
+                             rel=a.thinker == "local", writer=writer)
         labels = learner = store = study = reader = None
         if a.learn or a.store or a.study:
             labels = Labels(a.envs, env.factors, dev)
@@ -130,9 +152,10 @@ def main():
             store, reader = Store(run / "store", a.envs, env.factors), Reader(a.reader, dev)
         if a.study:
             study = Study(dyn, store, a.study_dev)
+        ground = Grounder(Local(model=a.ground_model, log=str(run / "ground_raw.jsonl"), workers=2 * a.envs + 2, timeout=10.0, temperature=0.0, max_tokens=300, instructions="Answer only with the requested JSON."), a.envs, env.frame_hw) if a.ground and a.point else None
         route = Route(run, a.envs)
         out = drive(env, run, a.minutes, tokens, foot, flow, dyn, pointer, labels, learner, seed=a.seed, film=a.film, hz=a.hz, watch=route, save=run / "dyn.pt" if a.learn and not a.study else None, still=bool(a.still),
-                    store=store, reader=reader, study=study)
+                    store=store, reader=reader, study=study, ground=ground, dodge=bool(a.dodge), avoid=bool(a.avoid), samples=a.samples)
         if pointer is not None:
             json.dump(pointer.answers, open(run / "answers.json", "w"), default=str)
         res = out | {"best_stage": route.best.tolist(), "before_death": route.clean.tolist(), "died": route.died.tolist(), "stars": route.stars.tolist(), "star_events": route.events}
@@ -140,10 +163,15 @@ def main():
         print(json.dumps(res), flush=True)
     finally:
         if route is not None:
+            route.flush()
             route.save()
         env.close()
         if s2 is not None:
             s2.close()
+        if ground is not None:
+            ground.local.close()
+        if writer is not None:
+            writer.close()
 
 
 if __name__ == "__main__":

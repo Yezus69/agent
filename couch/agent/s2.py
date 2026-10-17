@@ -36,8 +36,9 @@ def parse(text):
 
 
 class S2:
-    def __init__(self, model="gpt-6-luna", effort="low", log=None, max_weekly=90, instructions=QUIET, workers=12, timeout=40.0):
-        self.model, self.effort, self.log, self.max_weekly, self.instructions, self.timeout = model, effort, log, max_weekly, instructions, timeout
+    def __init__(self, model="gpt-6-luna", effort="low", log=None, max_weekly=90, instructions=QUIET, workers=12, timeout=40.0, base=None, tier=None, limit=0, cool=120.0):
+        self.model, self.effort, self.log, self.max_weekly, self.instructions, self.timeout, self.base, self.tier = model, effort, log, max_weekly, instructions, timeout, base, tier
+        self.sem, self.cool, self.until, self.recent = threading.Semaphore(limit) if limit else None, cool, 0.0, []
         self.lock, self.boot, self.closed = threading.Lock(), threading.Lock(), False
         self.dir = Path(tempfile.mkdtemp(prefix="s2_"))
         self.count, self.fails, self.streak, self.restarts, self.secs, self.weekly = 0, 0, 0, 0, [], None
@@ -119,7 +120,9 @@ class S2:
         return self.weekly
 
     def thread(self, instructions=None, model=None):
-        r = self.rpc("thread/start", {"model": model or self.model, "ephemeral": True, "approvalPolicy": "never", "sandbox": "read-only", "cwd": str(self.dir), "developerInstructions": instructions or self.instructions}).result(20)
+        p = {"model": model or self.model, "ephemeral": True, "approvalPolicy": "never", "sandbox": "read-only", "cwd": str(self.dir), "developerInstructions": instructions or self.instructions}
+        p |= ({"baseInstructions": self.base} if self.base else {}) | ({"serviceTier": self.tier} if self.tier else {})
+        r = self.rpc("thread/start", p).result(20)
         return r["result"]["thread"]["id"]
 
     def image(self, frame, scale=2):
@@ -132,8 +135,13 @@ class S2:
         paths = [self.image(x, scale) if isinstance(x, np.ndarray) else Path(x) for x in frames]
         return self.pool.submit(self.call, text, paths, thread, schema, effort, key, model, cap, timeout)
 
+    def cooling(self):
+        return time.time() < self.until
+
     def call(self, text, paths, thread, schema, effort, key, model=None, cap=None, timeout=None):
         t0, tid, turn, ans, status = time.time(), None, None, None, "error"
+        if self.sem is not None:
+            self.sem.acquire()
         try:
             if self.count and self.count % 100 == 0:
                 self.meter()
@@ -142,7 +150,7 @@ class S2:
             tid = thread or self.thread(model=model)
             f = Future()
             self.turns[tid] = (f, [])
-            params = {"threadId": tid, "input": [{"type": "text", "text": text, "text_elements": []}] + [{"type": "localImage", "path": str(p.resolve())} for p in paths], "effort": effort or self.effort}
+            params = {"threadId": tid, "input": [{"type": "text", "text": text, "text_elements": []}] + [{"type": "localImage", "path": str(p.resolve())} for p in paths], "effort": effort or self.effort} | ({"serviceTier": self.tier} if self.tier else {})
             if schema:
                 params["outputSchema"] = schema
             r = self.rpc("turn/start", params).result(20)
@@ -154,6 +162,8 @@ class S2:
         except Exception as e:
             status = f"error: {type(e).__name__} {str(e)[:120]}"
         finally:
+            if self.sem is not None:
+                self.sem.release()
             for p in paths:
                 if p.parent == self.dir:
                     p.unlink(missing_ok=True)
@@ -173,6 +183,9 @@ class S2:
         self.count += 1
         self.fails += ans is None
         self.streak = 0 if status == "completed" else self.streak + ("TimeoutError" not in status)
+        self.recent = (self.recent + ["TimeoutError" in status])[-8:]
+        if sum(self.recent) >= 4:
+            self.until, self.recent = time.time() + self.cool, []
         self.secs.append(dt)
         if self.log:
             with open(self.log, "a") as fh:
@@ -209,8 +222,8 @@ def bound(schema, items=16):
 
 
 class Local:
-    def __init__(self, url="http://127.0.0.1:8100/v1/chat/completions", model="qwen3.6-35b-a3b-fp8", log=None, workers=16, timeout=600.0, think=False, instructions=QUIET, max_tokens=3000):
-        self.url, self.model, self.log, self.timeout, self.think, self.instructions, self.max_tokens = url, model, log, timeout, think, instructions, max_tokens
+    def __init__(self, url="http://127.0.0.1:8100/v1/chat/completions", model="qwen3.6-35b-a3b-fp8", log=None, workers=16, timeout=600.0, think=False, instructions=QUIET, max_tokens=3000, temperature=0.7):
+        self.url, self.model, self.log, self.timeout, self.think, self.instructions, self.max_tokens, self.temperature = url, model, log, timeout, think, instructions, max_tokens, temperature
         self.pool, self.count, self.fails, self.secs, self.weekly = ThreadPoolExecutor(workers), 0, 0, [], None
 
     def meter(self):
@@ -226,7 +239,7 @@ class Local:
         import urllib.request
 
         t0, ans, status = time.time(), None, "error"
-        body = {"model": model or self.model, "max_tokens": 16384 if self.think else self.max_tokens, "temperature": 0.7, "top_p": 0.8, "top_k": 20, "chat_template_kwargs": {"enable_thinking": self.think},
+        body = {"model": model or self.model, "max_tokens": 16384 if self.think else self.max_tokens, "temperature": self.temperature, "top_p": 0.8, "top_k": 20, "chat_template_kwargs": {"enable_thinking": self.think},
                 "messages": [{"role": "system", "content": self.instructions}, {"role": "user", "content": [{"type": "text", "text": text}] +
                              [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(p).decode()}} for p in pics]}]}
         if schema:
