@@ -42,7 +42,24 @@ side; a target whose points were lost is dropped and reported so the thinker dec
 names the buttons the hands may use on the way to a point (`use`, normally none), so the planner's candidate chunks carry
 no random camera, punch or pound presses during a walk (couch2 films: C_LEFT/C_RIGHT on 4% of ticks, B and Z on 3%, the
 thinker's `reach` had been ignored). The owner left at 21:20 CDT for 8 h with full authorization and one goal: stars
-without cheating. Read `couch4` first: `route.json`
+without cheating. Those fixes changed the game: at minute 41 couch4 had 7 of 8 bodies inside Bob-omb Battlefield (one at
+the Chain Chomp), against 3 of 8 after 86 min in couch1. A second Sol fleet `couch5` (own notebook copy, seed 6105) ran
+from 21:32; the Codex weekly budget (78% at 22:00) is covered by the account's three free full-reset credits
+(`account/rateLimitResetCredit/consume`), to be consumed when it passes 90%. A 42-agent adversarial review of the loop
+(six lenses, every finding refuted or confirmed by a second agent) confirmed 23 defects; the ones that matter for stars
+were fixed at 22:00 (commit 019ef60): the tick a walk ends sent one random full-tilt chunk pad (33% with a button) at the
+chosen spot; the planner never braked (candidates 89% full tilt, cost only at ticks 5/10/20), so momentum carried Mario
+past bank-side targets; arrival needed the foot head's "standing" class within 12 px, so a body blocked by an object or
+afloat never arrived and its then-program waited for the 20 s timeout; a go whose arrival program was written in
+`program` instead of `then` lost it silently (19 of 321 couch4 gos, the painting and door entries among them); a hung
+thinker call parked a body for the 120 s timeout plus a 100-tick backoff; the budget ladder past its last model raised
+an IndexError that would have killed the run; outcome reports overwrote each other; the notebook was capped at 450 words;
+every restart idled each body 15 s for a full frame ring. couch5 was restarted on that code as `couch6` at 22:06 (same
+notebook and checkpoint; couch4 kept running unchanged as the control). A local-VLM thinker (Qwen3.6-35B-A3B-FP8 and
+Gemma-4-26B on the PRO 5000 through vLLM) failed the player gate (FAILED.md); the effort knob (`scripts/drive.py
+--effort`) exists but is untested. An end-game diagnostic (`runs/motor/worth/diag/summit.py`: bodies warped into the
+course by the bridge's WARP command, a throwaway notebook copy, never merged) measures the summit fight and the after-star
+flow; its findings go into the loop, never into the agent's notebook. Read `couch4` and `couch6` first: `route.json`
 (telemetry stars and death-free stage, scoring only), `s2_raw.jsonl`, the notebook and the films before believing
 anything; `runs/motor/worth/watch.py <run>` is the health report the overnight watcher session (Sonnet) logs to
 `<run>/WATCH.md` every 20 min, with alerts in `<run>/ALERT.md`. The earlier plan below
