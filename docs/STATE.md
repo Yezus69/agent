@@ -93,7 +93,10 @@ castle (FAILED.md's "Luna no global direction", again). A 3-body Sol fleet (`cou
 of its first 30 calls, so Sol is unusable on this account tonight at any concurrency. couch11 and couch12 were stopped;
 `couch13` (8 bodies, Luna at effort high, a snapshot of couch1's notebook) runs beside couch10 (Luna medium) as the
 effort A/B; Sol is re-probed at every check and gets a fleet back the moment 4 concurrent calls answer in under 10 s.
-Read `couch10` and `couch13` first: `route.json`
+At 00:30 Sol still answered none of 4 concurrent trivial calls; couch10 (Luna medium, 62 min) never entered the course
+(4 bodies reached the castle, 4 deaths) and Luna called bodies on the castle lawn "Battlefield field"; couch13 (Luna
+high, 32 min) had 1 body in Bob-omb Battlefield and 1 in the painting room. couch10 was restarted as `couch15` at effort
+xhigh (its notebook lineage couch5/notebook) beside couch13 at high. Read `couch13` and `couch15` first: `route.json`
 (telemetry stars and death-free stage, scoring only), `s2_raw.jsonl`, the notebook and the films before believing
 anything; `runs/motor/worth/watch.py <run>` is the health report the overnight watcher session (Sonnet) logs to
 `<run>/WATCH.md` every 20 min, with alerts in `<run>/ALERT.md`. The earlier plan below
