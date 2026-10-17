@@ -29,8 +29,23 @@ death-free stage, scoring only), `s2_raw.jsonl` and the films before believing a
 check): 0 stars, 3 of 8 bodies in Bob-omb Battlefield climbing toward the summit star the thinker chose, 5 on the
 grounds mostly swimming the moat; 66 notes, 8 reflections; budget 67 -> 72% in 81 min; 434 of 935 targets placed on
 stale frames. Stopped cleanly at 20:51 CDT and restarted as `couch2` with the same notebook and couch1's `dyn.pt`
-(160k Study steps) plus the model ladder, unattended until about 06:00 CDT 2026-10-17. Read `couch2` first (
-death-free stage, scoring only), `s2_raw.jsonl` and the films before believing anything. The earlier plan below
+(160k Study steps) plus the model ladder. couch2's first 23 min (contact sheets of bodies 1 and 7, `s2_raw.jsonl`) showed
+two interface defects: the next program was asked for 1-2 ticks after a program started, so every program decision was
+made on frames from before the previous program had any effect and bodies idled 3-5 s in the water between programs; and
+86 of 216 go targets were placed from stale frames and the fallback walked Mario to the raw pixel in a changed view,
+straight into the moat (7 of 8 bodies in the moat at minute 15; body 1 climbed out six times in 15 min and walked back in).
+Fixed 21:15 CDT (`couch3`) and 21:25 CDT (`couch4`; same notebook, `dyn.pt` carried forward from couch2's 45.6k Study
+steps, until about 06:25 CDT 2026-10-17): a program may `repeat` (cycle until the next answer lands, at most 30 s); the
+thinker is asked 3 s into any program and `lat` ticks (its measured median latency) before a go instruction ends; a go or
+edge answer clears a running program; a target whose carried point left the screen becomes a 10 s edge walk toward that
+side; a target whose points were lost is dropped and reported so the thinker decides again from fresh frames; the thinker
+names the buttons the hands may use on the way to a point (`use`, normally none), so the planner's candidate chunks carry
+no random camera, punch or pound presses during a walk (couch2 films: C_LEFT/C_RIGHT on 4% of ticks, B and Z on 3%, the
+thinker's `reach` had been ignored). The owner left at 21:20 CDT for 8 h with full authorization and one goal: stars
+without cheating. Read `couch4` first: `route.json`
+(telemetry stars and death-free stage, scoring only), `s2_raw.jsonl`, the notebook and the films before believing
+anything; `runs/motor/worth/watch.py <run>` is the health report the overnight watcher session (Sonnet) logs to
+`<run>/WATCH.md` every 20 min, with alerts in `<run>/ALERT.md`. The earlier plan below
 (time-to-goal as planner cost) failed its gate the same evening and stays as the record.
 
 The owner's verdict tonight: the tree as of ce82d6e cannot take 120 stars at any compute. A panel (three blind designs,

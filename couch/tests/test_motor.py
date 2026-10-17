@@ -36,6 +36,10 @@ def test_the_planner_pushes_the_stick_toward_the_goal():
     pads = p(Linear(), [0, 1], None, None, foot3, goals)
     assert pads[0, 0] % 5 - 2 > 0
     assert pads[1, 0] // 5 - 2 > 0
+    allow = np.zeros((2, 8), bool)
+    allow[1, 0] = True
+    pads = np.stack([p(Linear(), [0, 1], None, None, foot3, goals, allow=allow) for _ in range(20)])
+    assert pads[:, 0, 1:].sum() == 0 and pads[:, 1, 2:].sum() == 0 and pads[:, 1, 1].sum() > 0
 
 
 class Shift:
@@ -86,6 +90,15 @@ def test_program_runs_pads_verbatim_then_frees_the_env_and_arms_on_arrival():
     assert p.active().tolist() == [False, True]
     p.reset(np.array([False, True]))
     assert not p.active().any()
+    p.set(0, seq, True)
+    outs = [p(np.zeros((2, 9), np.int64))[0].copy() for _ in range(5)]
+    assert outs[2].tolist() == seq[0].tolist() and outs[3].tolist() == seq[1].tolist() and p.active()[0] and p.elapsed()[0] == 5
+    p.clear(0)
+    assert not p.active()[0] and p.elapsed()[0] == 0
+    p.set(0, seq, True)
+    for _ in range(p.cap + 1):
+        p(np.zeros((2, 9), np.int64))
+    assert not p.active()[0]
 
 
 def test_player_programs_map_names_to_pads_and_cap_their_length():
@@ -124,6 +137,9 @@ def test_answers_are_carried_from_the_asked_frame_to_now_and_dropped_when_gone()
     q = a.map(0, 150, 100)
     assert torch.allclose(q, torch.tensor([160.0, 96.0]))
     assert a.map(1, 150, 100) is None
+    a.update(a.pts + torch.tensor([300.0, 0.0]), torch.ones(2, 300))
+    q = a.map(0, 150, 100)
+    assert q is not None and float(q[0]) > 320
     a.void(np.array([True, False]))
     assert a.map(0, 150, 100) is None
     a.seed(1)
@@ -157,7 +173,7 @@ class Instant:
         from concurrent.futures import Future
         self.calls += 1
         f = Future()
-        f.set_result({"saw": "grass", "where": "here", "action": {"kind": "go", "x": 10, "y": 20, "reach": "walk", "edge": "none", "then": [{"stick": "none", "tilt": "full", "buttons": ["A"], "ticks": 3}], "program": []},
+        f.set_result({"saw": "grass", "where": "here", "action": {"kind": "go", "x": 10, "y": 20, "use": ["A", "Z"], "edge": "none", "then": [{"stick": "none", "tilt": "full", "buttons": ["A"], "ticks": 3}], "program": []},
                       "expect": "closer", "note": "the castle is up the slope", "keep_frame": True})
         return f
 
@@ -177,8 +193,12 @@ def test_the_player_does_not_ask_again_in_the_call_that_answered_and_writes_its_
     assert s2.calls == 1 and out[0] is None
     p.offer([j])
     out = p(151, np.array([True]))
-    assert out[0] is not None and out[0][0] == "goal" and out[0][1:4] == (10, 20, "walk") and out[0][4].shape == (3, 9) and s2.calls == 1
+    assert out[0] is not None and out[0][0] == "goal" and out[0][1:3] == (10, 20) and out[0][3] == ["A"] and out[0][4].shape == (3, 9) and s2.calls == 1
     assert len(p.book.recent()) == 1 and len(p.book.places) == 1 and "slope" in p.text(0, 160)
+    p.report(0, "arrived at the target")
+    out = p.decide(0, 160, 170, None, {"saw": "", "where": "bank", "action": {"kind": "program", "repeat": True, "program": [{"stick": "up", "tilt": "full", "buttons": [], "ticks": 5}]}, "expect": "", "note": ""})
+    assert out[0] == "program" and out[1].shape == (5, 9) and out[2] is True
+    assert p.last[0][0][4] == "arrived at the target" and "repeating" in p.last[0][1][2]
 
 
 class FixedHead:

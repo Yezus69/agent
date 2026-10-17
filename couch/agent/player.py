@@ -18,19 +18,23 @@ PLAY = ("You are playing this game yourself, for the first time, the way a perso
         "written by you from your own play. Use everything you already know about games like this. You are shown 4 frames of THIS body in time order: "
         "15 s ago, 10 s ago, 5 s ago and NOW (the last image), each the screen upscaled 2x. Under LAST DECISIONS are your recent instructions to this "
         "body, what you expected, and what the controller reports happened to each. Your answer reaches the body about 7 s after the NOW frame; while it "
-        "waits with nothing to do it stands still (in water it drifts and loses air), so end programs in a safe place. First say what you see now and "
+        "waits with nothing to do it stands still (in water it drifts and loses air). First say what you see now and "
         "what actually happened since your last decision (did it work?). Then give the next action for this body. kind go: a point on the LAST image "
         "(pixels of the ORIGINAL frame = half the position in the image you see; origin top left, x right, y down) where the body's feet should stand; "
         "the controller walks in a straight line to it and avoids nothing (water, drops, enemies), so choose the next point on a clear ground path toward "
-        "the objective, 2-10 s of walking away, not the far landmark; add then: a program to run when it arrives (a jump, a dive, a pound, a punch, "
-        "entering a door or a painting). kind program: run the program now from this frame (precise moves, swimming strokes, a camera turn). kind edge: "
+        "the objective, 2-10 s of walking away, not the far landmark; use: the buttons the controller may press on the way (for example A to hop over "
+        "a low obstacle or a gap), normally none; add then: a program to run when it arrives (a jump, a dive, a pound, a punch, "
+        "entering a door or a painting). kind program: run the program now from this frame (precise moves, swimming strokes, a camera turn); it runs "
+        "once, or with repeat true it cycles until your next answer lands (at most 30 s), which keeps the body swimming or walking while you think. kind edge: "
         "the place to go is off screen in that direction; the body walks that way for up to 10 s. A program is up to 8 steps, each a stick direction "
         "as the controls of the brief define it (up = forward, away from the camera), a tilt (full or half), the buttons held during the step, and a "
         "duration in ticks of 0.1 s (total at most 50). Buttons listed in a step are held down for the whole step and the game counts that as ONE "
         "press; the same button in consecutive steps stays held; to press again put a step without it in between (ticks 1); a camera turn is one short "
-        "press (ticks 1-2) per notch; a jump is A held 3-8 ticks, a higher jump longer. A go instruction runs for up to 20 s and then the controller asks "
-        "you again, sooner when it arrives or a program ends. Then expect: what the screen should show if the action works, so you can check it next "
-        "time. note: write a sentence ONLY when you learned something durable about this game worth keeping in the NOTEBOOK (where a place leads, what a "
+        "press (ticks 1-2) per notch; a jump is A held 3-8 ticks, a higher jump longer. The controller asks you again as soon as a go instruction arrives "
+        "or a few seconds before its 20 s run out, and 3 s into a program, so you see the program's first effect in the frames; a program that runs "
+        "once then leaves the body idle until your answer lands, so end it in a safe place and use repeat in water. If the view changed so much while "
+        "you were deciding that your point cannot be found, the controller drops it and tells you; if the point has moved off screen the body walks "
+        "toward that edge for 10 s. Then expect: what the screen should show if the action works, so you can check it next time. note: write a sentence ONLY when you learned something durable about this game worth keeping in the NOTEBOOK (where a place leads, what a "
         "button or combination does, a hazard, a trick that worked, what the objective needs), else an empty string. keep_frame: true when the NOW frame "
         "shows a place or thing worth remembering with the note. Prefer trying things over waiting; a body that is stuck or looping should try something "
         "it has not tried. Answer JSON only.")
@@ -52,9 +56,9 @@ except OSError:
 def schema(buttons):
     step = {"type": "object", "properties": {"stick": {"type": "string", "enum": list(STICKS)}, "tilt": {"type": "string", "enum": list(TILTS)}, "buttons": {"type": "array", "items": {"type": "string", "enum": list(buttons)}}, "ticks": {"type": "integer"}},
             "required": ["stick", "tilt", "buttons", "ticks"], "additionalProperties": False}
-    action = {"type": "object", "properties": {"kind": {"type": "string", "enum": ["go", "program", "edge"]}, "x": {"type": "integer"}, "y": {"type": "integer"}, "reach": {"type": "string", "enum": ["walk", "jump"]},
-                                               "edge": {"type": "string", "enum": ["none", "left", "right", "top", "bottom"]}, "then": {"type": "array", "items": step}, "program": {"type": "array", "items": step}},
-              "required": ["kind", "x", "y", "reach", "edge", "then", "program"], "additionalProperties": False}
+    action = {"type": "object", "properties": {"kind": {"type": "string", "enum": ["go", "program", "edge"]}, "x": {"type": "integer"}, "y": {"type": "integer"}, "use": {"type": "array", "items": {"type": "string", "enum": list(buttons)}},
+                                               "edge": {"type": "string", "enum": ["none", "left", "right", "top", "bottom"]}, "then": {"type": "array", "items": step}, "program": {"type": "array", "items": step}, "repeat": {"type": "boolean"}},
+              "required": ["kind", "x", "y", "use", "edge", "then", "program", "repeat"], "additionalProperties": False}
     return {"type": "object", "properties": {"saw": {"type": "string"}, "where": {"type": "string"}, "action": action, "expect": {"type": "string"}, "note": {"type": "string"}, "keep_frame": {"type": "boolean"}},
             "required": ["saw", "where", "action", "expect", "note", "keep_frame"], "additionalProperties": False}
 
@@ -159,7 +163,7 @@ class Player:
         self.outcome, self.tok3 = [""] * n, None
         self.reflecting, self.reflected, self.reflections, self.t0 = None, time.time(), 0, time.time()
         self.calls = self.failed = self.reflex = 0
-        self.hasked, self.since, self.metered = np.full(n, -10 ** 9), np.full(n, -1), time.time()
+        self.hasked, self.since, self.metered, self.lat = np.full(n, -10 ** 9), np.full(n, -1), time.time(), 70
 
     def offer(self, jpgs):
         for i, j in enumerate(jpgs):
@@ -188,6 +192,9 @@ class Player:
         if self.last[i]:
             self.last[i][-1][4] = self.outcome[i]
         self.since[i] = -1
+        secs = getattr(self.s2, "secs", None)
+        if secs:
+            self.lat = int(np.clip(np.median(secs[-50:]) * self.hz, 30, 150))
         frames = [cv2.imdecode(np.frombuffer(r[j], np.uint8), cv2.IMREAD_COLOR)[..., ::-1] for j in (0, 50, 100, 150)]
         model, cap = self.models[self.tier]
         self.fut[i], self.asked[i] = (t, frames[-1], self.s2.ask(self.text(i, t), frames, schema=self.schema, effort=self.effort, key=f"play:{i}:{t}:{model}", scale=2, model=model, cap=cap)), t
@@ -196,9 +203,9 @@ class Player:
     def describe(self, a):
         act = a["action"]
         if act["kind"] == "go":
-            return f"go to ({act['x']}, {act['y']}) {act['reach']}" + (f" then {self.steps(act['then'])}" if act["then"] else "")
+            return f"go to ({act['x']}, {act['y']})" + (f" using {'+'.join(act['use'])}" if act.get("use") else "") + (f" then {self.steps(act['then'])}" if act.get("then") else "")
         if act["kind"] == "program":
-            return f"program {self.steps(act['program'])}"
+            return f"program {self.steps(act['program'])}" + (" repeating" if act.get("repeat") else "")
         return f"go off screen to the {act['edge']}"
 
     def steps(self, steps):
@@ -257,11 +264,13 @@ class Player:
         text = self.describe(a)
         then = program(act.get("then") or [], self.buttons, self.factors)
         if act["kind"] == "program":
-            out = ("program", program(act.get("program") or [], self.buttons, self.factors))
+            out = ("program", program(act.get("program") or [], self.buttons, self.factors), bool(act.get("repeat")))
         elif act["kind"] == "edge":
             out = ("edge", act["edge"] if act["edge"] in ("left", "right", "top", "bottom") else "top")
         else:
-            out = ("goal", min(self.hw[1] - 1, max(0, int(act["x"]))), min(self.hw[0] - 1, max(0, int(act["y"]))), str(act.get("reach", "walk")), then)
+            out = ("goal", min(self.hw[1] - 1, max(0, int(act["x"]))), min(self.hw[0] - 1, max(0, int(act["y"]))), [b for b in (act.get("use") or []) if b in self.buttons], then)
+        if self.last[i] and not self.last[i][-1][4]:
+            self.last[i][-1][4] = self.outcome[i]
         self.last[i].append([t0, str(a.get("where", "")), text, str(a.get("expect", "")), ""])
         self.outcome[i] = ""
         if a.get("note"):
@@ -295,4 +304,4 @@ class Player:
         self.reflecting = (self.s2.ask(text, [sheet] if sheet is not None else [], schema=REFLECTED, effort="high", key=f"reflect:{self.reflections}:{model}", scale=1, model=model, cap=cap), rows, len(fresh))
 
     def stats(self):
-        return {"play_calls": self.calls, "play_failed": self.failed, "reflex": self.reflex, "tier": self.models[self.tier][0] if self.tier < len(self.models) else "reflex", "notes": len(self.book.recent()), "places": len(self.book.places), "reflections": self.reflections} | self.s2.stats()
+        return {"play_calls": self.calls, "play_failed": self.failed, "reflex": self.reflex, "lat": self.lat, "tier": self.models[self.tier][0] if self.tier < len(self.models) else "reflex", "notes": len(self.book.recent()), "places": len(self.book.places), "reflections": self.reflections} | self.s2.stats()

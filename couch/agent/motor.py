@@ -235,11 +235,13 @@ class Planner:
     def __init__(self, n, chunks, samples=256, cost=3.0, ks=(4, 9, 19)):
         self.chunks, self.samples, self.cost, self.ks, self.best = chunks, samples, cost, ks, [None] * n
 
-    def __call__(self, dyn, idx, tok3, prev, foot3, goals, psi=None, frame=None, tokg=None, footg=None):
+    def __call__(self, dyn, idx, tok3, prev, foot3, goals, psi=None, frame=None, tokg=None, footg=None, allow=None):
         seq = np.stack([self.chunks.seq(self.samples) for _ in idx])
         for j, i in enumerate(idx):
             if self.best[i] is not None:
                 seq[j, -1] = np.concatenate([self.best[i][1:], self.best[i][-1:]], 0)
+        if allow is not None:
+            seq[..., 1:] *= np.asarray(allow, seq.dtype)[:, None, None, :]
         futs = torch.as_tensor(seq, device=goals.device)
         ks = torch.tensor(self.ks, device=goals.device)
         if psi is None:
@@ -297,11 +299,14 @@ def subgoal(dyn, tok3, foot3, prev, ring, i, gtok, gfoot, near=40):
 
 
 class Program:
-    def __init__(self, n):
-        self.queue, self.then, self.pos = [None] * n, [None] * n, np.zeros(n, int)
+    def __init__(self, n, cap=300):
+        self.queue, self.then, self.pos, self.loop, self.ran, self.cap = [None] * n, [None] * n, np.zeros(n, int), np.zeros(n, bool), np.zeros(n, int), cap
 
-    def set(self, i, pads):
-        self.queue[i], self.pos[i] = (pads if len(pads) else None), 0
+    def set(self, i, pads, repeat=False):
+        self.queue[i], self.pos[i], self.loop[i], self.ran[i] = (pads if len(pads) else None), 0, bool(repeat) and len(pads) > 0, 0
+
+    def clear(self, i):
+        self.queue[i], self.then[i], self.loop[i] = None, None, False
 
     def arm(self, i, pads):
         self.then[i] = pads if pads is not None and len(pads) else None
@@ -314,7 +319,7 @@ class Program:
 
     def reset(self, d):
         for i in np.flatnonzero(d):
-            self.queue[i], self.then[i] = None, None
+            self.clear(i)
 
     def active(self):
         return np.array([q is not None for q in self.queue])
@@ -322,12 +327,19 @@ class Program:
     def remaining(self):
         return np.array([len(q) - self.pos[i] if q is not None else 0 for i, q in enumerate(self.queue)])
 
+    def elapsed(self):
+        return np.where(self.active(), self.ran, 0)
+
     def __call__(self, pads):
         for i in np.flatnonzero(self.active()):
             pads[i] = self.queue[i][self.pos[i]]
             self.pos[i] += 1
+            self.ran[i] += 1
             if self.pos[i] >= len(self.queue[i]):
-                self.queue[i] = None
+                if self.loop[i] and self.ran[i] < self.cap:
+                    self.pos[i] = 0
+                else:
+                    self.queue[i], self.loop[i] = None, False
         return pads
 
 
@@ -353,10 +365,7 @@ class Asks:
         w = ((d < radius) & (self.vis[i] > 0.5)).float() / (d + 4)
         if (w > 0).sum() < 2:
             return None
-        q = p + (w[:, None] * (self.pts[i] - self.grid)).sum(0) / w.sum()
-        if not (0 <= q[0] < self.hw[1] and 0 <= q[1] < self.hw[0]):
-            return None
-        return q
+        return p + (w[:, None] * (self.pts[i] - self.grid)).sum(0) / w.sum()
 
 
 class Head(nn.Module):
