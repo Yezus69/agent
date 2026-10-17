@@ -239,6 +239,12 @@ class Sm64Process:
         self.send_act_frame(stick_x, stick_y, buttons, repeat)
         return self.recv_frame()
 
+    def command(self, line: str) -> dict:
+        if self.sock is None or self._pending:
+            raise Sm64BridgeError("command needs a connected, idle bridge")
+        self.sock.sendall(f"{line}\n".encode("ascii"))
+        return self._read_json()
+
     def _read_exact(self, size: int) -> bytes:
         chunks, remaining = [], size
         while remaining:
