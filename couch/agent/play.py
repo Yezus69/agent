@@ -327,6 +327,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
     intent, follow, haz, hlive, hage = [None] * n, np.zeros(n, bool), torch.zeros(n, 8, 2, device=dev), torch.zeros(n, 8, device=dev), np.zeros(n, int)
     qpt, queue, iage = torch.zeros(n, 2, device=dev), [[] for _ in range(n)], np.zeros(n, int)
     arm, armrng, hopto = np.ones(n, int), np.random.default_rng(seed + 41), np.zeros(n, int)
+    pending, mids = [], {}
     calm, edge, wasprog, offside = np.zeros(n, int), np.full(n, -1), np.zeros(n, bool), np.zeros(n, bool)
     names, allow = list(getattr(env, "buttons", ())), np.ones((n, len(env.factors) - 1), bool)
     gap, fhist, held, heldat = np.zeros(n), torch.zeros(n, 10, 2, device=dev), [None] * n, np.zeros(n, int)
@@ -334,6 +335,8 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
     sides = ("left", "right", "top", "bottom")
     live = pointer is not None and not getattr(pointer, "instant", False)
     report = pointer.report if hasattr(pointer, "report") else (lambda i, what: None)
+    attempt = pointer.attempt if hasattr(pointer, "attempt") else (lambda phrase, kind, secs=0.0: None)
+    same = pointer.same if hasattr(pointer, "same") else (lambda a, b: a == b)
     frames = env.step(pads).copy()
     d = env.dones()
     tick, t0, last, started = 0, time.time(), time.time(), False
@@ -432,8 +435,13 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         arm[i] = armrng.choice(3, p=harm.arms)
                         with open(run / "arms.jsonl", "a") as fh:
                             fh.write(json.dumps({"env": int(i), "tick": tick, "arm": int(arm[i])}) + "\n")
+                    old = intent[i]
                     queue[i] = [x for x in (a[-1] if a[0] in ("goal", "edge", "program") and len(a) in (3, 4, 7) and isinstance(a[-1], list) else []) if isinstance(x, str) and x]
-                    intent[i], iage[i] = (queue[i][0] if queue[i] else None), 0
+                    intent[i] = queue[i][0] if queue[i] else None
+                    if not same(old, intent[i]):
+                        attempt(old, "replaced")
+                        attempt(intent[i], "tries")
+                        iage[i] = 0
                     if a[0] == "program":
                         prog.set(i, a[1], len(a) > 2 and a[2])
                         has[i], frame[i], lift[i], wasprog[i] = False, False, False, True
@@ -526,8 +534,10 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     iage += np.array([x is not None for x in intent]) & ~prog.active()
                     for i in np.flatnonzero(iage > 250):
                         report(i, f"gave up on '{intent[i]}' after 25 s")
+                        attempt(intent[i], "gave_up")
                         queue[i] = queue[i][1:]
                         intent[i], iage[i] = (queue[i][0] if queue[i] else None), 0
+                        attempt(intent[i], "tries")
                         if follow[i]:
                             has[i], follow[i] = False, False
                     want = np.array([x is not None for x in intent]) & ~prog.active() & ((~has | follow) if not fast else (edge < 0) | follow)
@@ -544,17 +554,28 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                             continue
                         if a["done"]:
                             report(i, f"the body reached '{intent[i]}'" + (" and ran the then-program" if prog.then[i] is not None else ""))
+                            attempt(intent[i], "reached", iage[i] / 10)
                             prog.arrived([i])
                             queue[i] = queue[i][1:]
                             intent[i], follow[i], has[i], iage[i] = (queue[i][0] if queue[i] else None), False, False, 0
+                            attempt(intent[i], "tries")
                             stats["reached"] += 1
                         elif a["visible"] or fast:
                             q = gk.map(i, *a["target"])
                             if fast and q is not None and has[i] and float((q - foot3[i, -1, :2]).norm()) < 15:
                                 q, stats["onfeet"] = None, stats.get("onfeet", 0) + 1
                             if fast and a.get("jump") and q is not None:
-                                hopto[i] = tick + 10
+                                f0 = foot3[i, -1, :2]
+                                dx, dy = float(q[0] - f0[0]), float(q[1] - f0[1])
+                                g, r = int(round(np.sqrt(env.factors[0]))), max(abs(dx), abs(dy), 1e-6)
+                                cell = (g // 2 + int(round(-dy / r * (g // 2)))) * g + (g // 2 + int(round(dx / r * (g // 2))))
+                                hop = np.zeros((10, len(env.factors)), np.int64)
+                                hop[:, 0], hop[:6, 1 + names.index("A")] = cell, 1
+                                prog.set(i, hop)
+                                has[i], follow[i] = False, False
+                                mids[i] = ("hop", intent[i], prog.lastdelay[i])
                                 stats["hops"] = stats.get("hops", 0) + 1
+                                continue
                             if q is not None and has[i] and edge[i] < 0 and not fast:
                                 f0 = foot3[i, -1, :2]
                                 u, v = q - f0, goal[i] - f0
@@ -582,6 +603,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         fh.write(np.stack([(sense.p * 255).byte().cpu().numpy(), (sense.risk[:, 2] * 255).clamp(0, 255).byte().cpu().numpy()], 1).tobytes())
                     for i in np.flatnonzero(hit):
                         report(i, "Mario was hurt (the power meter dropped)")
+                        attempt(intent[i], "hurt")
                     stats["hurt"] = sense.hits
                     bodyeps = np.where((sense.risk[:, 2] > 0.1).cpu().numpy(), min(0.5, 5 * eps), eps)
                 for i in np.flatnonzero(lift):
@@ -636,6 +658,21 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     plan.forced, prog.delays = [], []
                 for i in np.flatnonzero(wasprog & ~prog.active()):
                     report(i, "program finished")
+                    src, phrase, dl = mids.pop(i, ("program", intent[i], prog.lastdelay[i]))
+                    if ground is not None and phrase and dl >= 0:
+                        mid = f"{i}:{tick}"
+                        pending += [(tick + 20, i, mid, phrase, 2), (tick + 100, i, mid, phrase, 10)]
+                        with open(run / "experiments.jsonl", "a") as fh:
+                            fh.write(json.dumps({"kind": "maneuver", "env": int(i), "tick": tick, "source": src, "intent": phrase, "delay": int(dl)}) + "\n")
+                if ground is not None:
+                    for c in [c for c in pending if c[0] <= tick]:
+                        ground.check(c[2], c[4], frames[c[1]], c[3])
+                    pending = [c for c in pending if c[0] > tick]
+                    vs = ground.verdicts()
+                    if vs:
+                        with open(run / "experiments.jsonl", "a") as fh:
+                            for mid, stage, yes in vs:
+                                fh.write(json.dumps({"kind": "check", "mid": mid, "stage": stage, "yes": yes}) + "\n")
                 wasprog &= prog.active()
                 if labels is not None:
                     labels.step(flow, tok3, prev, f, torch.as_tensor(new, device=dev), torch.as_tensor(d, device=dev))

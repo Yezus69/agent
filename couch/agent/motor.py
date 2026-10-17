@@ -369,7 +369,7 @@ def subgoal(dyn, tok3, foot3, prev, ring, i, gtok, gfoot, near=40):
 class Program:
     def __init__(self, n, cap=300, jitter=0, neutral=12, seed=0):
         self.queue, self.then, self.pos, self.loop, self.ran, self.cap = [None] * n, [None] * n, np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), cap
-        self.jitter, self.neutral, self.rng, self.delays = jitter, neutral, np.random.default_rng(seed + 17), []
+        self.jitter, self.neutral, self.rng, self.delays, self.lastdelay = jitter, neutral, np.random.default_rng(seed + 17), [], np.full(n, -1)
 
     def set(self, i, pads, cycles=1):
         if self.jitter and len(pads) and int(cycles) <= 1 and pads[:, 1:].any():
@@ -378,6 +378,9 @@ class Program:
             wait[:, 0] = self.neutral
             pads = np.concatenate([wait, pads], 0)
             self.delays.append((i, d))
+            self.lastdelay[i] = d
+        elif len(pads):
+            self.lastdelay[i] = -1
         self.queue[i], self.pos[i], self.loop[i], self.ran[i] = (pads if len(pads) else None), 0, max(1, int(cycles)) if len(pads) else 0, 0
 
     def clear(self, i):

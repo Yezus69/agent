@@ -44,7 +44,8 @@ PLAY = ("You are playing this game yourself, for the first time, the way a perso
         "should show if the action works, so you can check it next time. note: write a sentence ONLY when you learned something durable about this "
         "game worth keeping in the NOTEBOOK (where a place leads, what a button or combination does, a hazard, a trick that worked, what the objective "
         "needs), else an empty string. keep_frame: true when the NOW frame shows a place or thing worth remembering with the note. Prefer trying "
-        "things over waiting; a body that is stuck or looping should try something it has not tried. Answer JSON only.")
+        "things over waiting; a body that is stuck or looping should try something it has not tried; YOUR ATTEMPTS shows how often your bodies tried each "
+        "intent and how it went: do not keep sending bodies at what keeps failing, try another way. Answer JSON only.")
 REFLECT = ("Rewrite your NOTEBOOK for this game. Below are the current NOTEBOOK, the notes your bodies wrote since the last rewrite (oldest first, with the "
            "body and the game time), your bodies' most recent decisions with their outcomes, and a sheet of the frames you chose to keep, numbered, with "
            "their notes. Keep what is true and useful for playing better; drop what is stale or wrong; merge duplicates. Every body reads the notebook "
@@ -93,6 +94,51 @@ def program(steps, buttons, factors, limit=100):
     return np.array(out, np.int64).reshape(-1, len(factors))
 
 
+STOP = {"the", "a", "an", "of", "to", "on", "in", "at", "and", "toward", "towards", "with", "near", "beside", "from", "into", "onto", "its", "by", "for", "then", "that", "this", "is", "it"}
+
+
+class Ledger:
+    def __init__(self, path):
+        self.path, self.rows, self.dirty = Path(path), json.loads(Path(path).read_text()) if Path(path).exists() else [], 0
+
+    @staticmethod
+    def words(phrase):
+        return {w for w in "".join(c if c.isalnum() else " " for c in phrase.lower()).split() if w not in STOP and len(w) > 2}
+
+    def find(self, phrase):
+        w = self.words(phrase)
+        best, score = None, 0.6
+        for r in self.rows:
+            k = set(r["words"])
+            j = len(w & k) / max(1, len(w | k))
+            if j >= score:
+                best, score = r, j
+        if best is None:
+            best = {"phrase": phrase, "words": sorted(w), "tries": 0, "reached": 0, "gave_up": 0, "replaced": 0, "hurt": 0, "secs": 0.0}
+            self.rows.append(best)
+        return best
+
+    def event(self, phrase, kind, secs=0.0):
+        if not phrase:
+            return
+        r = self.find(phrase)
+        r[kind] = r.get(kind, 0) + 1
+        if kind == "reached":
+            r["secs"] += secs
+        self.dirty += 1
+        if self.dirty >= 50:
+            self.save()
+
+    def save(self):
+        self.dirty = 0
+        self.path.write_text(json.dumps(self.rows))
+
+    def text(self, k=14):
+        rows = sorted(self.rows, key=lambda r: -r["tries"])[:k]
+        return "".join(f"- '{r['phrase']}': tried {r['tries']}, reached {r['reached']}" + (f" (mean {r['secs'] / r['reached']:.0f} s)" if r["reached"] else "")
+                       + f", gave up {r['gave_up']}, replaced before reaching {r['replaced']}, hurt on the way {r['hurt']}\n" for r in rows if r["tries"])
+
+
 class Notebook:
     def __init__(self, root, limit=12):
         self.root, self.limit = Path(root), limit
@@ -106,6 +152,7 @@ class Notebook:
         self.fresh = [json.loads(l) for l in open(self.root / "notes.jsonl")][done:] if (self.root / "notes.jsonl").exists() else []
         self.written = done + len(self.fresh)
         self.assign = json.loads((self.root / "assign.json").read_text()) if (self.root / "assign.json").exists() else []
+        self.ledger = Ledger(self.root / "ledger.json")
 
     def note(self, env, t, text, frame=None):
         with self.lock:
@@ -176,6 +223,9 @@ STEP = ("The player controls Mario in this 3D game and is heading for: \"{intent
         "an obstacle or an enemy). done is true only when Mario is already standing at that place. visible says whether the place itself is on the image. "
         "Points relative to the image in 0-1000.")
 PT = {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}
+CHECK = ("The player controls Mario in this 3D game and was trying to get to: \"{intent}\". Is Mario at that place now (standing on it, or right at it)? "
+         "Answer yes only when you can see it.")
+CHECKS = {"type": "object", "properties": {"yes": {"type": "boolean"}}, "required": ["yes"], "additionalProperties": False}
 STEPS = {"type": "object", "properties": {"visible": {"type": "boolean"}, "side": {"type": "string", "enum": ["none", "left", "right", "ahead", "behind"]}, "done": {"type": "boolean"},
                                          "jump": {"type": "boolean"}, "point_2d": PT}, "required": ["visible", "side", "done", "jump", "point_2d"], "additionalProperties": False}
 SEEN = {"type": "object", "properties": {"hazards": {"type": "array", "items": PT, "maxItems": 8}}, "required": ["hazards"], "additionalProperties": False}
@@ -188,6 +238,21 @@ class Grounder:
         self.local, self.n, self.hw, self.overlay, self.fast = local, n, hw, overlay, fast
         self.fut, self.asked = [None] * n, np.full(n, -10 ** 9)
         self.cells, self.looks, self.calls, self.lost = np.zeros(300), 0, 0, 0
+        self.checks = []
+
+    def check(self, mid, stage, frame, intent):
+        self.checks.append((mid, stage, self.local.ask(CHECK.format(intent=intent), [frame], schema=CHECKS, key=json.dumps({"check": mid, "stage": stage}), scale=1)))
+
+    def verdicts(self):
+        done, self.checks = [c for c in self.checks if c[2].done()], [c for c in self.checks if not c[2].done()]
+        out = []
+        for mid, stage, f in done:
+            try:
+                a = f.result()
+            except Exception:
+                a = None
+            out.append((mid, stage, bool(a.get("yes")) if isinstance(a, dict) else None))
+        return out
 
     def ask(self, i, t, frame, intent=None):
         if self.fast:
@@ -253,6 +318,15 @@ class Player:
         self.last[i].clear()
         self.outcome[i] = ""
 
+    def attempt(self, phrase, kind, secs=0.0):
+        self.book.ledger.event(phrase, kind, secs)
+
+    def same(self, a, b):
+        if not a or not b:
+            return False
+        x, y = Ledger.words(a), Ledger.words(b)
+        return len(x & y) / max(1, len(x | y)) >= 0.6
+
     def report(self, i, what):
         self.outcome[i] = f"{self.outcome[i]}; {what}" if self.outcome[i] and what not in self.outcome[i] else what
 
@@ -266,6 +340,8 @@ class Player:
         head = f"{self.brief}\n\nNOTEBOOK (your own, shared by all your bodies):\n{self.book.text or '(empty: you have just started this game)'}\n\n"
         fresh = self.book.recent()[-15:]
         notes = "RECENT NOTES from your bodies, not yet merged into the notebook (oldest first):\n" + ("".join(f"- body {r['env']}, {round((t - r['t']) / self.hz)} s ago: {r['note']}\n" for r in fresh) or "- none yet\n") + "\n"
+        tried = self.book.ledger.text()
+        notes += ("YOUR ATTEMPTS SO FAR (all bodies, this game; intents your bodies headed for and how it went):\n" + tried + "\n") if tried else ""
         last = "LAST DECISIONS for this body (oldest first):\n" + ("".join(f"- {round((t - u) / self.hz)} s ago, at {w}: {a}; expected: {e}; controller: {o or 'running'}\n" for u, w, a, e, o in self.last[i]) or "- none yet\n")
         goal = self.book.assign[i] if i < len(self.book.assign) and self.book.assign[i] else "none assigned yet: follow the notebook's OBJECTIVES"
         hands = ("it also steps away from enemies and hazards it sees, but not from drops or water," if self.avoid else "it does not avoid enemies, hazards, drops or water,")
@@ -403,7 +479,10 @@ class Player:
         sheet, rows = self.book.sheet()
         notes = "".join(f"- body {r['env']}, {round(r['t'] / self.hz)} s: {r['note']}\n" for r in fresh[-80:])
         recent = "".join(f"- body {i}, at {w}: {a}; expected: {e}; controller: {o or 'running'}\n" for i in range(self.n) for _, w, a, e, o in list(self.last[i])[-2:])
+        self.book.ledger.save()
+        tried = self.book.ledger.text(30)
         text = (f"{self.brief}\n\nCURRENT NOTEBOOK:\n{self.book.text or '(empty)'}\n\nNEW NOTES SINCE THE LAST REWRITE:\n{notes}\nRECENT DECISIONS AND OUTCOMES:\n{recent or '- none\n'}\n"
+                + (f"YOUR ATTEMPTS SO FAR (all bodies; tries and outcomes of each intent; let FAILED, WORKED and the assignments follow them):\n{tried}\n" if tried else "")
                 + (f"KEPT FRAMES: {len(rows)} on the sheet, numbered.\n\n" if rows else "KEPT FRAMES: none.\n\n") + REFLECT.replace("{n}", str(self.n)))
         model, cap = self.reflector or self.models[min(self.tier, len(self.models) - 1)]
         self.reflecting = ((self.writer or self.s2).ask(text, [sheet] if sheet is not None else [], schema=REFLECTED, effort="high", key=f"reflect:{self.reflections}:{model}", scale=1, model=model, cap=cap), rows, len(fresh))
