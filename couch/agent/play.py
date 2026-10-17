@@ -308,13 +308,13 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
     return {"lives": lives, "ticks": tick}
 
 
-def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, store=None, reader=None, study=None, ground=None, dodge=False, avoid=False, device="cuda"):
+def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, store=None, reader=None, study=None, ground=None, dodge=False, avoid=False, support=0.0, afloat=(), device="cuda"):
     from couch.agent.motor import Asks, Chunks, Planner, Program, Ring, onehot, subgoal
     run, dev, n = Path(run), torch.device(device), env.n
     run.mkdir(parents=True, exist_ok=True)
     eyes, rec, pool = Eyes(dev, env.frame_hw, batch_size=n), Recorder(run, n, film, 1, 40), ThreadPoolExecutor(8)
     chunks, prog, asks, gk = Chunks(n, env.factors, seed), Program(n), Asks(n, dev, env.frame_hw), Asks(n, dev, env.frame_hw)
-    plan = Planner(n, chunks, samples)
+    plan = Planner(n, chunks, samples, support=support)
     start = np.array(start_pad(env.factors))
     pads, hist = np.tile(start, (n, 1)), np.tile(start, (2, n, 1))
     tok3 = foot3 = None
@@ -579,9 +579,15 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     hm = torch.as_tensor(hold, device=dev)[:, None]
                     aim = torch.where(hm, foot3[:, -1, :2], goal)
                     keep = hlive * (((haz - aim[:, None]).norm(dim=-1) > 40) | hm) if ground is not None and avoid else None
+                    wet = ((foot3[:, -1, 3] < 0.3) & (foot3[:, -1, 4] < 0.3)).cpu().numpy()
+                    use = allow.copy()
+                    for b in afloat:
+                        if b in names:
+                            use[wet, names.index(b)] = True
+                    stats["afloat"] = stats.get("afloat", 0) + int(wet[idx].sum())
                     with lock, torch.no_grad():
                         fr = frame[idx] & ~lift[idx]
-                        new[idx] = plan(dyn, idx, tok3[idx], prev[idx], foot3[idx], aim[idx], psi[idx] if fr.any() else None, fr, gtok[idx], gfoot[idx], np.where(hold[idx, None], False, allow[idx]),
+                        new[idx] = plan(dyn, idx, tok3[idx], prev[idx], foot3[idx], aim[idx], psi[idx] if fr.any() else None, fr, gtok[idx], gfoot[idx], np.where(hold[idx, None], False, use[idx]),
                                         haz=(haz[idx], keep[idx]) if keep is not None else None, hold=hold[idx])
                     stats["plans"] += len(idx)
                 if pointer is not None and live:
@@ -629,7 +635,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         torch.save({"dyn": state, "steps": learner.steps}, Path(save).with_suffix(".tmp"))
                         os.replace(Path(save).with_suffix(".tmp"), save)
                 if study is not None:
-                    row |= {"study_steps": study.steps, "study_rows": study.rows, "study_pix": round(study.loss[0], 4), "study_reach": round(study.loss[1], 4)}
+                    row |= {"study_steps": study.steps, "study_rows": study.rows, "study_pix": round(study.loss[0], 4), "study_reach": round(study.loss[1], 4), "study_support": round(study.loss[2], 4)}
                     with study.lock:
                         state = {k: v.detach().cpu() for k, v in dyn.state_dict().items()}
                     torch.save({"dyn": state, "steps": study.steps}, run / "dyn.tmp")

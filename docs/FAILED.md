@@ -216,7 +216,8 @@ estimates from commit and note dates. Telemetry was used only to score unless an
   -> Chomp -> summit in 7 h (2 h cannot judge a switch). Keep revisions off unless measured.
 - **A weaker S2 editing a working mind, unguarded** (09-21, 6 h) — the 27B quarantined reach_castle after 35 min,
   rewrote the program 40 times, 364 point calls: 21 entries, then 0 in ~1,300 episodes. Always a guard and rollback.
-- **Local VLMs as System 2 reviewers** (09-22 Gemma 4 31B + Qwen 27B; 10-15 Qwen3.6-35B-A3B FP8, Gemma 4 26B-A4B) —
+- **Local VLMs as System 2 reviewers** (09-22 Gemma 4 31B + Qwen 27B; 10-15 Qwen3.6-35B-A3B FP8, Gemma 4 26B-A4B; the 10-16
+  pointing verdict below is BIASED: coordinates were read as pixels, see 10-17) —
   09-22: both failed fixed cases (visible entry called failure, submerged swimming called dry land); 10-15: togo rho 0.01
   without thinking, stick exact 17% vs 11% shuffled, loss frames wrong sign 72%; thinking rho 0.42 at 197 s/review.
   Revisit: distil a local thinker from the review archive (`run/archive`).
@@ -353,6 +354,38 @@ estimates from commit and note dates. Telemetry was used only to score unless an
   is 50 px off (p75 93) against 15-23 px inside its 2 s label range. Both links fail: no within-scene resolution in the
   metric, Lift used beyond its labels. Every earlier return primitive sat at 30-42% in view, 4-7% far. Revisit with Lift
   labels beyond 2 s and an oracle-subgoal arm; a return gate needs the oracle's 60% as ceiling and random's 27% as floor.
+- **Local VLMs "not grounded" (10-16) was a coordinate misread** (10-17, `runs/hands/understand/vlm.md`) — BIASED entry above:
+  Qwen3.6 and Gemma 4 answer points in RELATIVE 0-1000 coordinates whatever the prompt says (Gemma arrays [y, x]); read that
+  way Mario's feet are 4.9 px median (Qwen, bare prompt, 2x) and 2.5-3.2 px (Gemma), 34/38 named objects right, 20/24 enemies
+  marked, 0.26-0.5 s per call at 16 concurrent. Kept as the grounder. As the PLAYER with the fix (q1, 8 bodies, 20 min,
+  4 frames + the full PLAY prompt, Sol writing the notebook): 0/8 bodies in Bob-omb Battlefield (3 reached the painting room;
+  Sol 8/8 by minute 30-34), go points at screen-centre round numbers (500, 500), notes on 19% of answers. Not a player.
+- **Bursts of concurrent Sol turns** (10-17 12:45-13:20, m1-m4) — 16 bodies asking at once at launch (plus a 17-call
+  labelling burst) made every call hang about 60 s within 2-3 minutes; probes then showed the account answering at most 7
+  (later 5) concurrent gpt-6.1-sol turns on either tier (`serviceTier: priority` does not raise it); runs capped at 10, 6 and 4
+  in flight still collapsed for about 30 min after the burst. Fix in the tree: a semaphore on turns in flight
+  (`--inflight`, 3 for 8 bodies), staggered first asks, a circuit breaker, and fewer, longer-horizon thinker decisions (a
+  queue of intents executed by the grounder).
+- **"Deaths come while the body stands waiting"** (10-17, play.md) — 14 of 18 viewed deaths happened on a neutral pad, but
+  that is the base rate (73% of ticks neutral; P >= 14/18 = 0.42); in the diag telemetry a moving body is hit about 2.7x as
+  often per tick as a standing one (pad neutral on 54% of the 1.5 s before a hit vs 76% overall). Never-idle buys progress
+  per hour, not fewer hits per hour: score hits and deaths per unit of progress. BIASED (pre-fix diag runs summit1 before
+  019ef60, entry1/fight1 before 501af15): s1's "median 32 px from the pointed pixel" and harm's 97-hit diag set.
+- **A learned support cost at a hand-set weight** (10-17, `runs/hands/sup_ab*`, thinker off, 8 bodies x 20 min per arm) —
+  Dyn's channel 2 trained by Study on the foot head's P(stand) k ticks ahead (held-out AUC 0.888 vs 0.784 with shuffled
+  pads), planner cost 40 x (1 - P(stand) over the chunk's last 5 ticks): water share 96% vs 50% without (8/8 vs 6/8 bodies
+  entered the moat and none left in either arm); with A/B/Z allowed while afloat 9% vs 6%. Why: the cause was the button
+  mask (a body in water could never press A), and 40 px is ~10x below the measured price of a water entry (mean 134 ticks
+  thinker on, ~3 px/tick); "not standing" also taxes every jump. Kept: the channel, retrained on dry = P(stand)+P(air)
+  (AUC 0.874 vs 0.837); revisit only priced in ticks and with forced chunks. What worked: `--afloat A,B,Z` (water 50% -> 6%,
+  castle 4/8 -> 8/8, thinker off).
+- **Timing a jump with today's Dyn** (10-17, `runs/hands/timing`, offline gate on ~1,400 labelled lift jumps) — Dyn's
+  predicted landing swings with the lift's 34-tick cycle (it sees the platform) but a start state half a cycle off predicts
+  the landing as well (error ratio true/shifted 0.92-0.98, gate needed <= 0.70; at still starts the error is flat across
+  firing delays 0-34; vs the thinker's boarded/missed verdicts AUC 0.52-0.57). Why: labels only when standing (lift jumps
+  50-61% labelled, mid-air never), the 20-tick horizon ends before a boarding shows, one averaged prediction for a two-way
+  outcome, no within-state variation of the firing tick. Do not build 'wait w then fire' on it; first: random firing delays
+  as experiments, labels to k = 40, a categorical landing head, then re-run `timing/still.py`.
 - **gpt-6-luna as the couch player** (10-17 00:00-01:50, fleets couch10/11/13/15, about 5 h of body-time at efforts medium,
   high and xhigh) — answers in 5-8 s and parse, but no sense of place: 0 of 8 (medium, 62 min) and 1 of 8 (high, 32 min)
   bodies in the course against Sol's 5 of 8 at minute 14; bodies on the castle lawn called "Battlefield field"; xhigh equal

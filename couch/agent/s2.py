@@ -38,7 +38,7 @@ def parse(text):
 class S2:
     def __init__(self, model="gpt-6-luna", effort="low", log=None, max_weekly=90, instructions=QUIET, workers=12, timeout=40.0, base=None, tier=None, limit=0, cool=120.0):
         self.model, self.effort, self.log, self.max_weekly, self.instructions, self.timeout, self.base, self.tier = model, effort, log, max_weekly, instructions, timeout, base, tier
-        self.sem, self.cool, self.until, self.recent = threading.Semaphore(limit) if limit else None, cool, 0.0, []
+        self.limit, self.sems, self.cool, self.until, self.recent = limit, {}, cool, {}, {}
         self.lock, self.boot, self.closed = threading.Lock(), threading.Lock(), False
         self.dir = Path(tempfile.mkdtemp(prefix="s2_"))
         self.count, self.fails, self.streak, self.restarts, self.secs, self.weekly = 0, 0, 0, 0, [], None
@@ -135,13 +135,14 @@ class S2:
         paths = [self.image(x, scale) if isinstance(x, np.ndarray) else Path(x) for x in frames]
         return self.pool.submit(self.call, text, paths, thread, schema, effort, key, model, cap, timeout)
 
-    def cooling(self):
-        return time.time() < self.until
+    def cooling(self, model=None):
+        return time.time() < self.until.get(model or self.model, 0.0)
 
     def call(self, text, paths, thread, schema, effort, key, model=None, cap=None, timeout=None):
-        t0, tid, turn, ans, status = time.time(), None, None, None, "error"
-        if self.sem is not None:
-            self.sem.acquire()
+        t0, tid, turn, ans, status, lane = time.time(), None, None, None, "error", model or self.model
+        sem = self.sems.setdefault(lane, threading.Semaphore(self.limit)) if self.limit else None
+        if sem is not None:
+            sem.acquire()
         try:
             if self.count and self.count % 100 == 0:
                 self.meter()
@@ -162,8 +163,8 @@ class S2:
         except Exception as e:
             status = f"error: {type(e).__name__} {str(e)[:120]}"
         finally:
-            if self.sem is not None:
-                self.sem.release()
+            if sem is not None:
+                sem.release()
             for p in paths:
                 if p.parent == self.dir:
                     p.unlink(missing_ok=True)
@@ -183,9 +184,9 @@ class S2:
         self.count += 1
         self.fails += ans is None
         self.streak = 0 if status == "completed" else self.streak + ("TimeoutError" not in status)
-        self.recent = (self.recent + ["TimeoutError" in status])[-8:]
-        if sum(self.recent) >= 4:
-            self.until, self.recent = time.time() + self.cool, []
+        self.recent[lane] = (self.recent.get(lane, []) + ["TimeoutError" in status])[-8:]
+        if sum(self.recent[lane]) >= 4:
+            self.until[lane], self.recent[lane] = time.time() + self.cool, []
         self.secs.append(dt)
         if self.log:
             with open(self.log, "a") as fh:

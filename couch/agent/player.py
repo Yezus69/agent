@@ -184,7 +184,7 @@ class Grounder:
 
     def ask(self, i, t, frame, intent=None):
         text = GROUND.format(intent=intent) if intent else HAZARDS
-        self.fut[i], self.asked[i] = (t, intent, self.local.ask(text, [frame], schema=FIND if intent else SEEN, key=f"ground:{i}:{t}", scale=2)), t
+        self.fut[i], self.asked[i] = (t, intent, self.local.ask(text, [frame], schema=FIND if intent else SEEN, key=json.dumps({"env": i, "t": int(t), "intent": intent}), scale=2)), t
         self.calls += 1
 
     def px(self, p):
@@ -220,10 +220,10 @@ class Grounder:
 class Player:
     instant = False
 
-    def __init__(self, s2, brief, n, buttons, factors, notebook, hw=(240, 320), every=200, gap=10, effort="medium", reflect=600.0, hz=10.0, log=None, head=None, models=(("gpt-6.1-sol", 95), ("gpt-6-luna", 99)), reflector=None, avoid=False, rel=False, writer=None):
+    def __init__(self, s2, brief, n, buttons, factors, notebook, hw=(240, 320), every=200, gap=10, effort="medium", reflect=600.0, hz=10.0, log=None, head=None, models=(("gpt-6.1-sol", 95), ("gpt-6-luna", 99)), reflector=None, avoid=False, rel=False, writer=None, lanes=()):
         self.s2, self.brief, self.n, self.buttons, self.factors, self.book, self.hw = s2, brief, n, list(buttons), list(factors), notebook, hw
         self.every, self.gap, self.effort, self.reflect_every, self.hz, self.log, self.head = every, gap, effort, reflect, hz, log, head
-        self.models, self.tier, self.streak, self.reflector, self.avoid, self.rel, self.writer = list(models), 0, 0, reflector, avoid, rel, writer
+        self.models, self.tier, self.streak, self.reflector, self.avoid, self.rel, self.writer, self.lanes = list(models), 0, 0, reflector, avoid, rel, writer, list(lanes)
         self.schema = schema(self.buttons)
         self.ring = [collections.deque(maxlen=151) for _ in range(n)]
         self.fut, self.asked, self.answers, self.void = [None] * n, np.full(n, -10 ** 9), [], np.zeros(n, bool)
@@ -275,6 +275,7 @@ class Player:
             self.lat = int(np.clip(np.median(secs[-50:]) * self.hz, 30, 150))
         frames = [cv2.imdecode(np.frombuffer(r[max(0, len(r) - 1 - j)], np.uint8), cv2.IMREAD_COLOR)[..., ::-1] for j in (150, 100, 50, 0)]
         model, cap = self.models[self.tier]
+        model = self.lanes[i % len(self.lanes)] if self.lanes and self.tier == 0 else model
         self.fut[i], self.asked[i] = (t, frames[-1], self.s2.ask(self.text(i, t), frames, schema=self.schema, effort=self.effort, key=f"play:{i}:{t}:{model}", scale=2, model=model, cap=cap, timeout=self.wait)), t
         self.calls += 1
 
@@ -309,7 +310,7 @@ class Player:
                 late = a is None and t - t0 >= self.wait * self.hz
                 self.failed += a is None
                 self.streak = self.streak + 1 if a is None and not late else 0
-                self.answers.append({"env": i, "asked": int(t0), "t": int(t), "answer": a, "model": self.models[self.tier][0] if self.tier < len(self.models) else "reflex"})
+                self.answers.append({"env": i, "asked": int(t0), "t": int(t), "answer": a, "model": (self.lanes[i % len(self.lanes)] if self.lanes and self.tier == 0 else self.models[self.tier][0]) if self.tier < len(self.models) else "reflex"})
                 if late:
                     self.report(i, "your previous answer did not arrive in time")
                     self.asked[i] = t - self.every
@@ -323,7 +324,8 @@ class Player:
                 self.s2.meter()
                 self.tier = next((k for k, (_, cap) in enumerate(self.models) if (self.s2.weekly or 0) < cap), len(self.models))
             capped = self.tier >= len(self.models) or (self.s2.weekly or 0) >= self.models[self.tier][1]
-            blocked = capped or self.asked[i] > t or getattr(self.s2, "cooling", lambda: False)() or t < 15 * i
+            lane = self.lanes[i % len(self.lanes)] if self.lanes and self.tier == 0 else (self.models[self.tier][0] if self.tier < len(self.models) else None)
+            blocked = capped or self.asked[i] > t or getattr(self.s2, "cooling", lambda m=None: False)(lane) or t < 15 * i
             if out[i] is None and self.fut[i] is None and not blocked and (free is None or free[i]) and (t - self.asked[i] >= self.every or (idle[i] and t - self.asked[i] >= self.gap)):
                 self.ask(i, t)
             elif out[i] is None and blocked and self.head is not None and self.tok3 is not None and (t - self.hasked[i] >= 120 or (idle[i] and t - self.hasked[i] >= 30)):

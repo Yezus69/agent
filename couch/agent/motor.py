@@ -237,12 +237,15 @@ class Dyn(nn.Module):
         return torch.exp((p[..., :-1] * self.bins).sum(-1) / p[..., :-1].sum(-1).clamp_min(1e-6)), p[..., -1]
 
     @torch.no_grad()
-    def rollout(self, tok3, prev, foot3, futs, psi=None, tokg=None, footg=None):
+    def rollout(self, tok3, prev, foot3, futs, psi=None, tokg=None, footg=None, support=False):
         B, S, T = futs.shape[:3]
         p = torch.cat([onehot(prev[:, 0], self.factors), onehot(prev[:, 1], self.factors)], -1)
         h0 = self.init(tok3, p, foot3, tokg, footg)[:, None].expand(-1, S, -1).reshape(B * S, -1)
         h = self.gru(onehot(futs, self.factors).flatten(0, 1), h0[None].contiguous())[0]
-        pix = foot3[:, -1, None, None, :2] + self.out(h).view(B, S, T, 3)[..., :2]
+        o = self.out(h).view(B, S, T, 3)
+        pix = foot3[:, -1, None, None, :2] + o[..., :2]
+        if support:
+            return pix, torch.sigmoid(o[..., 2])
         if psi is None:
             return pix
         hs = torch.cat([h0[:, None], h], 1).view(B, S, T + 1, -1)
@@ -252,8 +255,8 @@ class Dyn(nn.Module):
 
 
 class Planner:
-    def __init__(self, n, chunks, samples=256, cost=3.0, ks=(4, 9, 19), stops=(0, 2, 4, 7, 10, 14)):
-        self.chunks, self.samples, self.cost, self.ks, self.stops, self.best = chunks, samples, cost, ks, stops, [None] * n
+    def __init__(self, n, chunks, samples=256, cost=3.0, ks=(4, 9, 19), stops=(0, 2, 4, 7, 10, 14), support=0.0):
+        self.chunks, self.samples, self.cost, self.ks, self.stops, self.best, self.support = chunks, samples, cost, ks, stops, [None] * n, support
 
     def __call__(self, dyn, idx, tok3, prev, foot3, goals, psi=None, frame=None, tokg=None, footg=None, allow=None, haz=None, hold=None):
         dev = goals.device
@@ -266,7 +269,10 @@ class Planner:
         if allow is not None:
             futs[..., 1:] *= torch.as_tensor(np.asarray(allow), dtype=futs.dtype, device=dev)[:, None, None, :]
         ks = torch.tensor(self.ks, device=dev)
-        if psi is None:
+        sup = None
+        if psi is None and self.support:
+            pred, sup = dyn.rollout(tok3, prev, foot3, futs, support=True)
+        elif psi is None:
             pred = dyn.rollout(tok3, prev, foot3, futs)
         else:
             pred, far = dyn.rollout(tok3, prev, foot3, futs, psi, tokg, footg)
@@ -277,6 +283,8 @@ class Planner:
             d = torch.where(torch.as_tensor(frame, device=dev)[:, None], far, d)
         if haz is not None:
             d = d + self.danger(pred, *haz)
+        if sup is not None:
+            d = d + self.support * (1 - sup[:, :, -5:].mean(-1))
         b = d.argmin(-1)
         best = futs[torch.arange(len(idx), device=dev), b]
         for j, i in enumerate(idx):
@@ -627,7 +635,7 @@ class Study(threading.Thread):
         self.dyn, self.store, self.dev, self.kmax, self.deaths = dyn, store, torch.device(dev), kmax, deaths
         self.live = copy.deepcopy(dyn).to(self.dev).train()
         self.opt = torch.optim.AdamW(self.live.parameters(), lr, weight_decay=0.05)
-        self.lock, self.stop, self.batch, self.sync, self.steps, self.loss = threading.Lock(), False, batch, sync, 0, (0.0, 0.0)
+        self.lock, self.stop, self.batch, self.sync, self.steps, self.loss = threading.Lock(), False, batch, sync, 0, (0.0, 0.0, 0.0)
         self.rows, self.ep, self.lives, self.dead = 0, np.zeros((0, store.n), np.int32), np.full((0, store.n), -1, np.int16), np.zeros((0, store.n), np.int32)
         self.scale = torch.linspace(8, 60, H, device=self.dev)[list(Store.SLOTS)]
         self.rng = np.random.default_rng(0)
@@ -685,6 +693,9 @@ class Study(threading.Thread):
             o, hs = self.live(xs, prev, fs, onehot(pad[:, 2:], self.live.factors), xg[:, -1], fg[:, -1])
             m = torch.isfinite(y[..., 0]) & (fs[:, -1, 2] > 0.5)[:, None]
             lp = (F.smooth_l1_loss(o[:, list(Store.SLOTS), :2] / self.scale[None, :, None], torch.nan_to_num(y) / self.scale[None, :, None], reduction="none").sum(-1) * m).sum() / m.sum().clamp_min(1)
+            fu = torch.from_numpy(np.stack([self.store.view("foot")[t + 1 + j, e] for j in range(H)], 1).astype(np.float32)).to(self.dev)
+            ms = torch.isfinite(fu[..., 3]) & (fu[..., 2] > 0.5) & (fs[:, -1, 2] > 0.5)[:, None]
+            lsup = (F.binary_cross_entropy_with_logits(o[..., 2], torch.nan_to_num(fu[..., 3] + fu[..., 4]).clamp(0, 1), reduction="none") * ms).sum() / ms.sum().clamp_min(1)
             kk = torch.as_tensor(k, device=self.dev).float()
             lab = torch.where(torch.isfinite(kk)[:, None], (kk[:, None] - torch.arange(H + 1, device=self.dev)[None]).clamp_min(1), kk[:, None].expand(-1, H + 1))
             psi = self.live.goal(xg, fg)
@@ -699,11 +710,11 @@ class Study(threading.Thread):
                 logits, off = self.live.where(xs[okl], fs[okl], xn[okl, -1], fn[okl, -1])
                 ll = aim_loss(logits, off, pxl[okl]).mean()
             self.opt.zero_grad()
-            (lp + ld + ll).backward()
+            (lp + ld + ll + lsup).backward()
             torch.nn.utils.clip_grad_norm_(self.live.parameters(), 1.0)
             self.opt.step()
             self.steps += 1
-            self.loss = (0.99 * self.loss[0] + 0.01 * float(lp.detach()), 0.99 * self.loss[1] + 0.01 * float(ld.detach()))
+            self.loss = (0.99 * self.loss[0] + 0.01 * float(lp.detach()), 0.99 * self.loss[1] + 0.01 * float(ld.detach()), 0.99 * self.loss[2] + 0.01 * float(lsup.detach()))
             if self.steps % self.sync == 0:
                 state = {k: v.detach().to(self.dyn.bins.device) for k, v in self.live.state_dict().items()}
                 with self.lock:

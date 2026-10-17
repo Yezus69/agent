@@ -77,7 +77,10 @@ def main():
     ap.add_argument("--avoid", type=int, default=0, help="the planner's cost counts the grounder's hazard points (a hand-set scaffold, off by default)")
     ap.add_argument("--dodge", type=int, default=0, help="with --avoid, an idle body with a hazard point near it plans to stay safe instead of standing still")
     ap.add_argument("--samples", type=int, default=1024, help="candidate chunks per planning step")
-    ap.add_argument("--inflight", type=int, default=8, help="at most this many thinker turns in flight on the account at once")
+    ap.add_argument("--inflight", type=int, default=4, help="at most this many thinker turns in flight per model lane")
+    ap.add_argument("--lanes", default="", help="comma-separated Codex models that play, body i on lane i mod len (each model has its own concurrency limit); empty = --model")
+    ap.add_argument("--afloat", default="", help="comma-separated buttons the planner may also press when the foot head says the body is neither standing nor airborne (in water)")
+    ap.add_argument("--support", type=float, default=0.0, help="planner cost (px) for a chunk the controls model predicts ends without footing (water, a fall); 0 = off")
     ap.add_argument("--notebook", default="", help="continue from this notebook directory (default <run>/notebook)")
     ap.add_argument("--reflect", type=float, default=600.0, help="seconds between notebook rewrites")
     ap.add_argument("--weekly", type=int, default=95, help="the first model plays until the Codex weekly budget reaches this percent, then the second until 99, then the reflex pointer")
@@ -91,6 +94,8 @@ def main():
     ap.add_argument("--store", type=int, default=1, help="record every tick (tokens, foot, pads, counters, waypoint labels) into <run>/store")
     ap.add_argument("--study", type=int, default=0, help="train the controls model (pixel dynamics + time-to-goal) from the whole store while playing; replaces --learn")
     ap.add_argument("--study-dev", default="cuda:1")
+    ap.add_argument("--device", default="cuda:0", help="the hands' device (encoder, heads, planner)")
+    ap.add_argument("--gpus", default="0", help="CUDA indices the fleet renders on, round-robin over envs")
     ap.add_argument("--dyn", default=f"{HEADS}/dyn2/f2_full.pt", help="initial controls model (a dyn.pt from a run, or the offline head)")
     ap.add_argument("--reader", default="/home/yezus/agent/runs/k1/hud/reader_v8.pt")
     a = ap.parse_args()
@@ -104,13 +109,14 @@ def main():
     from couch.agent.s2 import S2, Local
     from couch.configs import load
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
-    dev = torch.device("cuda")
+    dev = torch.device(a.device)
+    torch.cuda.set_device(dev)
     run = Path(a.run)
     run.mkdir(parents=True, exist_ok=True)
     (run / "STOP").unlink(missing_ok=True)
     cfg = load("sm64")
     buttons = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
-    env = make(a.envs, run / "sims", a.seed, shards=min(8, a.envs), buttons=buttons, gpus=(0,))
+    env = make(a.envs, run / "sims", a.seed, shards=min(8, a.envs), buttons=buttons, gpus=tuple(int(g) for g in a.gpus.split(",")))
     s2 = route = ground = writer = None
     try:
         tokens = Tokens().to(dev)
@@ -142,7 +148,7 @@ def main():
                 sd = torch.load(a.head, map_location=dev)
                 reflex.load_state_dict(sd.get("state", sd))
             pointer = Player(s2, cfg["brief"].strip(), a.envs, buttons, env.factors, Notebook(a.notebook or run / "notebook"), env.frame_hw, effort=a.effort, reflect=a.reflect, hz=a.hz or 10.0, head=reflex, models=models, reflector=(a.reflector, 99) if writer is not None or a.thinker != "local" else None,
-                             rel=a.thinker == "local", writer=writer)
+                             rel=a.thinker == "local", writer=writer, lanes=[m for m in a.lanes.split(",") if m] if a.thinker != "local" else ())
         labels = learner = store = study = reader = None
         if a.learn or a.store or a.study:
             labels = Labels(a.envs, env.factors, dev)
@@ -155,7 +161,7 @@ def main():
         ground = Grounder(Local(model=a.ground_model, log=str(run / "ground_raw.jsonl"), workers=2 * a.envs + 2, timeout=10.0, temperature=0.0, max_tokens=300, instructions="Answer only with the requested JSON."), a.envs, env.frame_hw) if a.ground and a.point else None
         route = Route(run, a.envs)
         out = drive(env, run, a.minutes, tokens, foot, flow, dyn, pointer, labels, learner, seed=a.seed, film=a.film, hz=a.hz, watch=route, save=run / "dyn.pt" if a.learn and not a.study else None, still=bool(a.still),
-                    store=store, reader=reader, study=study, ground=ground, dodge=bool(a.dodge), avoid=bool(a.avoid), samples=a.samples)
+                    store=store, reader=reader, study=study, ground=ground, dodge=bool(a.dodge), avoid=bool(a.avoid), samples=a.samples, support=a.support, afloat=tuple(b for b in a.afloat.split(",") if b))
         if pointer is not None:
             json.dump(pointer.answers, open(run / "answers.json", "w"), default=str)
         res = out | {"best_stage": route.best.tolist(), "before_death": route.clean.tolist(), "died": route.died.tolist(), "stars": route.stars.tolist(), "star_events": route.events}
