@@ -166,7 +166,7 @@ class Player:
         self.outcome, self.tok3 = [""] * n, None
         self.reflecting, self.reflected, self.reflections, self.t0 = None, time.time(), 0, time.time()
         self.calls = self.failed = self.reflex = 0
-        self.hasked, self.since, self.metered, self.lat = np.full(n, -10 ** 9), np.full(n, -1), time.time(), 70
+        self.hasked, self.since, self.metered, self.lat, self.wait = np.full(n, -10 ** 9), np.full(n, -1), time.time(), 70, 60.0
 
     def offer(self, jpgs):
         for i, j in enumerate(jpgs):
@@ -206,7 +206,7 @@ class Player:
             self.lat = int(np.clip(np.median(secs[-50:]) * self.hz, 30, 150))
         frames = [cv2.imdecode(np.frombuffer(r[max(0, len(r) - 1 - j)], np.uint8), cv2.IMREAD_COLOR)[..., ::-1] for j in (150, 100, 50, 0)]
         model, cap = self.models[self.tier]
-        self.fut[i], self.asked[i] = (t, frames[-1], self.s2.ask(self.text(i, t), frames, schema=self.schema, effort=self.effort, key=f"play:{i}:{t}:{model}", scale=2, model=model, cap=cap)), t
+        self.fut[i], self.asked[i] = (t, frames[-1], self.s2.ask(self.text(i, t), frames, schema=self.schema, effort=self.effort, key=f"play:{i}:{t}:{model}", scale=2, model=model, cap=cap, timeout=self.wait)), t
         self.calls += 1
 
     def describe(self, a):
@@ -224,10 +224,6 @@ class Player:
         out = [None] * self.n
         for i in range(self.n):
             f = self.fut[i]
-            if f is not None and not f[2].done() and t - self.asked[i] > max(300, 4 * self.lat):
-                self.fut[i], self.failed = None, self.failed + 1
-                self.report(i, "your previous answer did not arrive in time")
-                f = None
             if f is not None and f[2].done():
                 t0, frame, fut = f
                 self.fut[i] = None
@@ -239,10 +235,14 @@ class Player:
                     out[i] = self.decide(i, t0, t, frame, a)
                 except (KeyError, TypeError, ValueError, AttributeError, IndexError):
                     out[i], a = None, None
+                late = a is None and t - t0 >= self.wait * self.hz
                 self.failed += a is None
-                self.streak = self.streak + 1 if a is None else 0
+                self.streak = self.streak + 1 if a is None and not late else 0
                 self.answers.append({"env": i, "asked": int(t0), "t": int(t), "answer": a, "model": self.models[self.tier][0] if self.tier < len(self.models) else "reflex"})
-                if a is None:
+                if late:
+                    self.report(i, "your previous answer did not arrive in time")
+                    self.asked[i] = t - self.every
+                elif a is None:
                     self.asked[i] = t + 300 - self.every
                     if self.streak >= 3 and self.tier + 1 < len(self.models):
                         self.tier, self.streak = self.tier + 1, 0

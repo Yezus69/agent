@@ -109,9 +109,9 @@ def main():
             pointer = Proposer(head, a.envs)
         elif a.point:
             if a.thinker == "local":
-                s2, models = Local(model=a.local_model, log=str(run / "s2_raw.jsonl"), workers=2 * a.envs + 1, timeout=120.0, think=False), ((a.local_model, 100),)
+                s2, models = Local(model=a.local_model, log=str(run / "s2_raw.jsonl"), workers=min(12, a.envs + 1), timeout=120.0, think=False), ((a.local_model, 100),)
             else:
-                s2, models = S2(model="gpt-6.1-sol", effort=a.effort, workers=2 * a.envs + 1, timeout=120.0, log=str(run / "s2_raw.jsonl"), max_weekly=99), (("gpt-6.1-sol", a.weekly), ("gpt-6-luna", 99))
+                s2, models = S2(model="gpt-6.1-sol", effort=a.effort, workers=min(12, a.envs + 1), timeout=120.0, log=str(run / "s2_raw.jsonl"), max_weekly=99), (("gpt-6.1-sol", a.weekly), ("gpt-6-luna", 99))
             reflex = None
             if a.head:
                 reflex = Head().to(dev).eval()

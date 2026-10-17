@@ -128,11 +128,11 @@ class S2:
         cv2.imwrite(str(p), np.ascontiguousarray(f[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 92])
         return p
 
-    def ask(self, text, frames=(), thread=None, schema=None, effort=None, key=None, scale=2, model=None, cap=None):
+    def ask(self, text, frames=(), thread=None, schema=None, effort=None, key=None, scale=2, model=None, cap=None, timeout=None):
         paths = [self.image(x, scale) if isinstance(x, np.ndarray) else Path(x) for x in frames]
-        return self.pool.submit(self.call, text, paths, thread, schema, effort, key, model, cap)
+        return self.pool.submit(self.call, text, paths, thread, schema, effort, key, model, cap, timeout)
 
-    def call(self, text, paths, thread, schema, effort, key, model=None, cap=None):
+    def call(self, text, paths, thread, schema, effort, key, model=None, cap=None, timeout=None):
         t0, tid, turn, ans, status = time.time(), None, None, None, "error"
         try:
             if self.count and self.count % 100 == 0:
@@ -149,7 +149,7 @@ class S2:
             if "error" in r:
                 raise RuntimeError(str(r["error"])[:200])
             turn = ((r.get("result") or {}).get("turn") or {}).get("id")
-            raw = f.result(self.timeout)
+            raw = f.result(timeout or self.timeout)
             ans, status = parse(raw), "completed"
         except Exception as e:
             status = f"error: {type(e).__name__} {str(e)[:120]}"
@@ -172,7 +172,7 @@ class S2:
         dt = time.time() - t0
         self.count += 1
         self.fails += ans is None
-        self.streak = 0 if status == "completed" else self.streak + 1
+        self.streak = 0 if status == "completed" else self.streak + ("TimeoutError" not in status)
         self.secs.append(dt)
         if self.log:
             with open(self.log, "a") as fh:
@@ -216,7 +216,7 @@ class Local:
     def meter(self):
         return None
 
-    def ask(self, text, frames=(), thread=None, schema=None, effort=None, key=None, scale=2, model=None, cap=None):
+    def ask(self, text, frames=(), thread=None, schema=None, effort=None, key=None, scale=2, model=None, cap=None, timeout=None):
         pics = [cv2.imencode(".jpg", np.ascontiguousarray((x if scale == 1 else cv2.resize(x, (x.shape[1] * scale, x.shape[0] * scale), interpolation=cv2.INTER_NEAREST))[..., ::-1]),
                              [cv2.IMWRITE_JPEG_QUALITY, 92])[1].tobytes() if isinstance(x, np.ndarray) else Path(x).read_bytes() for x in frames]
         return self.pool.submit(self.call, text, pics, schema, key, model)
