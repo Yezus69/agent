@@ -59,7 +59,21 @@ notebook and checkpoint; couch4 kept running unchanged as the control). A local-
 Gemma-4-26B on the PRO 5000 through vLLM) failed the player gate (FAILED.md); the effort knob (`scripts/drive.py
 --effort`) exists but is untested. An end-game diagnostic (`runs/motor/worth/diag/summit.py`: bodies warped into the
 course by the bridge's WARP command, a throwaway notebook copy, never merged) measures the summit fight and the after-star
-flow; its findings go into the loop, never into the agent's notebook. Read `couch4` and `couch6` first: `route.json`
+flow; its findings go into the loop, never into the agent's notebook. Its three runs (summit path, course entrance,
+plateau beside the King; 4 bodies x 15-20 min each; `runs/motor/worth/diag/*/summary.json`, sheets, films) gave 0 stars,
+0 grabs: on entering the arena the camera cuts (yaw jumps 120-150 degrees in a tick) while the carried target keeps its
+screen position, so every body walked to what was now the rim and fell; a body idles 8 s per decision, and the King
+grabbed one after 4.5 s idle beside him; the thinker read the King's own dialog ("pick him up from behind and throw him")
+but never pressed B (2 of 212 answers mention grabbing; the prompt's then-examples never named it); after a death nobody
+climbed back within 17 min (the field's bob-ombs and boulders kill bodies that stand waiting). Fixed 22:58 (commit
+501af15): camera cuts are detected in the agent's own tokens (per-tick cosine change of the PCA tokens > 0.35, about 2
+per body-hour on couch4's store) and drop the held target and any answer decided on the old view, with a report and a
+fresh ask; a free body is asked after at most 2 s even if the camera has not settled; the prompt names grabbing and
+throwing with B and pressing A at a dialog among then-programs and says never to leave a body waiting beside an enemy,
+on a ledge or in water. The Codex weekly meter was reset from 85% to 0% at 22:58 with one of the three credits (two
+left). couch4 (100 min, 8 of 8 bodies in the course at some point, 8 deaths, 0 stars) was stopped at 23:01 and restarted
+as `couch7` on that code with the thinker at effort "low" (latency test against couch6 at "medium"; same notebook
+couch1/notebook, couch4's `dyn.pt`). Read `couch6` and `couch7` first: `route.json`
 (telemetry stars and death-free stage, scoring only), `s2_raw.jsonl`, the notebook and the films before believing
 anything; `runs/motor/worth/watch.py <run>` is the health report the overnight watcher session (Sonnet) logs to
 `<run>/WATCH.md` every 20 min, with alerts in `<run>/ALERT.md`. The earlier plan below
