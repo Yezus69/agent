@@ -96,7 +96,12 @@ effort A/B; Sol is re-probed at every check and gets a fleet back the moment 4 c
 At 00:30 Sol still answered none of 4 concurrent trivial calls; couch10 (Luna medium, 62 min) never entered the course
 (4 bodies reached the castle, 4 deaths) and Luna called bodies on the castle lawn "Battlefield field"; couch13 (Luna
 high, 32 min) had 1 body in Bob-omb Battlefield and 1 in the painting room. couch10 was restarted as `couch15` at effort
-xhigh (its notebook lineage couch5/notebook) beside couch13 at high. Read `couch13` and `couch15` first: `route.json`
+xhigh (its notebook lineage couch5/notebook) beside couch13 at high. At 01:18 Sol answered 4 and then 8 concurrent
+trivial calls in 2.5 s (recovered after about 2.5 h; the collapse looks like an account-level throttle that followed the
+22:06-23:00 burst of abandoned turns); `couch16` (8 Sol bodies, fresh snapshot of couch1's notebook, couch13's `dyn.pt`)
+started at 01:21 and couch15 was stopped (at matched minutes xhigh equalled high: 1 body in the course, 2 at the castle,
+at twice the latency); couch13 (Luna high; 2 bodies in the course, 7 deaths at 80 min) keeps running beside it. Read
+`couch16` and `couch13` first: `route.json`
 (telemetry stars and death-free stage, scoring only), `s2_raw.jsonl`, the notebook and the films before believing
 anything; `runs/motor/worth/watch.py <run>` is the health report the overnight watcher session (Sonnet) logs to
 `<run>/WATCH.md` every 20 min, with alerts in `<run>/ALERT.md`. The earlier plan below
