@@ -127,6 +127,13 @@ estimates from commit and note dates. Telemetry was used only to score unless an
 - **Own-senses height reward on a self-built map** (09-25/26, 2 x 60 min + overnight rounds) — height read on 43% of
   course frames, Spearman 0.26 with truth; no climb gain (median visit peak about +100). Map too small and noisy.
 
+## The rule these entries teach (10-17)
+A consequence or value head trained on the agent's own LOGGED play learns what the scene predicts, not what a different
+action would have done: support/dry, harm map, timing, TD safety value and time-to-goal all scored well on held-out AUC and
+all failed to rank candidate chunks (logged chunk in the riskiest quartile 26-33% vs bar 40%; firing-moment twin equal).
+Before any learned cost enters the planner, collect within-state action variation (forced chunks `--eps`, firing delays
+`--jitter`, logged in experiments.jsonl) and gate the head on held-out FORCED rows only.
+
 ## Credit and learners
 - **PPO on the one network** (09-25..10-03: copied from 870k recorded frames, course 57/64) — PPO climbs exactly what is
   paid and nothing more: telemetry ramp 0/55 -> 41/43 at one wall spot; VLM-probe Quest rounds 1-4 plateau 7/69 -> 46/54
@@ -388,6 +395,12 @@ estimates from commit and note dates. Telemetry was used only to score unless an
   motion per state, no counterfactual (the Dyn.reach lesson). Kept: student.pt, harm_const.pt (scene risk), the price
   table (38 ticks per hit at full health ... 252 at red). Revisit with action variation at risky states (forced chunks
   when the scene risk is high), trained on those rows.
+- **A TD safety value S on the token map, in-sample** (10-17, `runs/hands/worth`, couch16 <-> couch17, 4 members on disjoint
+  bodies) — predicts a hit or death 2-15 s ahead (AUC 0.76-0.81 vs the harm map's 0.72; shift twin 0.48-0.51) but the gain is
+  state-level (its frame mean equals the cell reading); executed pre-hit chunk in its riskiest quartile 26-33% (bar 40%); it
+  prefers standing still (all-neutral chunk in the safest quartile 36-46%), learned because moving bodies were hit more;
+  risk on the untrained top of the map. Fifth consequence/value head of the day that knows the scene, not the choice.
+  Kept as a state-level danger signal (a trigger), never a per-chunk cost.
 - **Timing a jump with today's Dyn** (10-17, `runs/hands/timing`, offline gate on ~1,400 labelled lift jumps) — Dyn's
   predicted landing swings with the lift's 34-tick cycle (it sees the platform) but a start state half a cycle off predicts
   the landing as well (error ratio true/shifted 0.92-0.98, gate needed <= 0.70; at still starts the error is flat across
