@@ -5,6 +5,27 @@ Everything before 2026-10-16 (runs n1-n8, M1, M2, the credit defect, gates, pane
 afternoon's state (route runs dv1-dv6, swimming, practice, the distilled head) at ce82d6e. Older history by tag.
 
 ## Start here (next session)
+Owner's decision 2026-10-16 evening (AGENTS.md): the agent learns a new game like a person on a couch; System 2 is the
+PLAYER and may keep its own written memory; priors are wanted. Built and launched the same night: the couch player
+(`couch/agent/player.py`: `Player`, `Notebook`, prompts `PLAY` / `REFLECT`, the JSON schema; `motor.Program` runs button
+programs; `play.drive` takes "go (then program)", "program" and "edge" answers; `scripts/drive.py --point 1 --notebook`).
+gpt-6.1-sol (Codex) watches 4 frames per body (15, 10, 5, 0 s ago), says what happened against its last expectation,
+decides a pixel target with an optional button program on arrival, an immediate program (up to 8 steps of stick, tilt,
+buttons, ticks), or an off-screen edge; writes a note when it learns something durable and may keep the frame; every 10
+min a reflect call rewrites the shared notebook (MAP, CONTROLS, OBJECTIVE AND PLAN, WORKED, FAILED, OPEN QUESTIONS) and
+prunes kept frames. The notebook persists under `<run>/notebook` and continues across runs with `--notebook`; the
+controller's skill persists in `dyn.pt` and the store. Smoke (2 envs, 6 min): 37 calls, 0 failed, p50 6.8 s; first
+note at 2.5 min ("the sandy clearing connects to the castle's front lawn by following its wall to the right", frame
+kept) and a first notebook. A 52-agent adversarial review of the loop found 40 defects before launch; the crash and
+logic ones were fixed (robust answer handling, targets no longer dropped while the thinker thinks, START reachable so a
+game over does not strand a body, asks timed to land as an instruction ends and only when the camera is calm, 10 s edge
+walks, then-programs at a near timeout, controller outcomes reported back to the thinker, film pieces every 15 min,
+kept frames that survive reflections). The overnight run is `runs/motor/worth/couch1` (8 envs, real time 10 Hz, from
+19:25 CDT 2026-10-16 for 9 h; `runs/motor/worth/couch.sh`; Codex budget cap 95%, read 66-67% at launch). Read its
+notebook (`couch1/notebook/notebook.md`, `notes.jsonl`, `places/`), `route.json` (telemetry stars and
+death-free stage, scoring only), `s2_raw.jsonl` and the films before believing anything. The earlier plan below
+(time-to-goal as planner cost) failed its gate the same evening and stays as the record.
+
 The owner's verdict tonight: the tree as of ce82d6e cannot take 120 stars at any compute. A panel (three blind designs,
 four adversarial reviews, a synthesis, and gpt-6.1-sol through Codex; files in the session scratchpad `panel/`) agreed on
 the blockers (next section) and on ONE object to build: a goal-conditioned time-to-goal on the controls model's own
@@ -114,6 +135,8 @@ random A-then-Z on the post.
 6. Earlier open problems (swimming target perception, practice design, courtyard and key-door traps) stand as at ce82d6e.
 
 ## Data, heads and scripts (runs/ is gitignored)
+- `runs/motor/worth/night1/store` (54 GB, 24 envs x 2.25 h of head-driven play at 10 Hz, `motor.Store` layout) and `night1/dyn.pt`:
+  the accumulation run stopped at 19:25 for the couch run; use for offline fits, then purge.
 - `runs/motor/worth/`: `b1_y.npy`, `b2_y.npy`, `b2_foot.npy`, `dv{1-6}_tok.npy` + `_meta.npz` (foot, pad, first, y),
   `*_hud.npz` (reader outputs), `*_disc.npy`, fits `reachA.pt` / `reachB.pt` (100k steps) / `reachC.pt` (goal matching)
   / `reachShuf.pt` (permuted labels) with `.json` gate histories, `g1_b1.*` (tokens-only Worth), `g2_*` runs (films,

@@ -17,6 +17,7 @@ HEADS = "/home/yezus/agent/runs/motor/labels"
 class Route:
     def __init__(self, run, n):
         self.run, self.best, self.clean, self.died, self.trace, self.t = Path(run), np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool), [], 0
+        self.stars, self.events = np.zeros(n, int), []
 
     def stage(self, tel, i):
         lv, x, z = int(tel["level"][i]), float(tel["x"][i]), float(tel["z"][i])
@@ -29,6 +30,10 @@ class Route:
     def __call__(self, tel, d, has, goal, foot3):
         s = np.array([self.stage(tel, i) for i in range(len(self.best))])
         self.died |= tel["health"] < 0x100
+        st = tel["stars"].astype(int)
+        for i in np.flatnonzero(st > self.stars):
+            self.events.append({"env": int(i), "tick": int(self.t), "stars": int(st[i])})
+        self.stars = np.maximum(self.stars, st)
         self.best = np.maximum(self.best, s)
         self.clean = np.where(self.died, self.clean, np.maximum(self.clean, s))
         if self.t % 50 == 0:
@@ -37,7 +42,7 @@ class Route:
         self.t += 1
 
     def save(self):
-        json.dump({"tick": self.t, "best": self.best.tolist(), "before_death": self.clean.tolist(), "died": self.died.tolist(), "trace": self.trace}, open(self.run / "route.tmp", "w"))
+        json.dump({"tick": self.t, "best": self.best.tolist(), "before_death": self.clean.tolist(), "died": self.died.tolist(), "stars": self.stars.tolist(), "star_events": self.events, "trace": self.trace}, open(self.run / "route.tmp", "w"))
         os.replace(self.run / "route.tmp", self.run / "route.json")
 
 
@@ -50,8 +55,10 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--tokens", default="/home/yezus/agent/runs/n5/start.pt")
     ap.add_argument("--heads", default=HEADS)
-    ap.add_argument("--point", type=int, default=1)
-    ap.add_argument("--objective", default="Behind Chain Chomp's Gate: in Bob-omb Battlefield, ground-pound Chain Chomp's post three times to open the gate and get the star.")
+    ap.add_argument("--point", type=int, default=1, help="System 2 (gpt-6.1-sol) plays: watches, decides targets and button programs, keeps its own notebook")
+    ap.add_argument("--notebook", default="", help="continue from this notebook directory (default <run>/notebook)")
+    ap.add_argument("--reflect", type=float, default=600.0, help="seconds between notebook rewrites")
+    ap.add_argument("--weekly", type=int, default=95, help="stop asking System 2 when the Codex weekly budget reaches this percent")
     ap.add_argument("--learn", type=int, default=0)
     ap.add_argument("--head", default="", help="thinker off: point with this distilled head instead of System 2")
     ap.add_argument("--still", type=int, default=1, help="hold the neutral pad while a System 2 answer is pending and no goal is held")
@@ -68,8 +75,8 @@ def main():
     from couch.agent.motor import Dyn, Flow, Foot, Head, Labels, Learner, Proposer, Store, Study
     from couch.agent.policy import grow
     from couch.agent.play import drive
+    from couch.agent.player import Notebook, Player
     from couch.agent.replay import Tokens
-    from couch.agent.review import Pointer
     from couch.agent.s2 import S2
     from couch.configs import load
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
@@ -98,8 +105,8 @@ def main():
             head.load_state_dict(sd.get("state", sd))
             pointer = Proposer(head, a.envs)
         elif a.point:
-            s2 = S2(model="gpt-6.1-sol", effort="medium", workers=8, timeout=120.0, log=str(run / "s2_raw.jsonl"))
-            pointer = Pointer(s2, cfg["brief"].strip(), a.objective, a.envs, buttons[:-1], env.frame_hw)
+            s2 = S2(model="gpt-6.1-sol", effort="medium", workers=min(12, a.envs + 1), timeout=120.0, log=str(run / "s2_raw.jsonl"), max_weekly=a.weekly)
+            pointer = Player(s2, cfg["brief"].strip(), a.envs, buttons, env.factors, Notebook(a.notebook or run / "notebook"), env.frame_hw, reflect=a.reflect, hz=a.hz or 10.0)
         labels = learner = store = study = reader = None
         if a.learn or a.store or a.study:
             labels = Labels(a.envs, env.factors, dev)
@@ -114,7 +121,7 @@ def main():
                     store=store, reader=reader, study=study)
         if pointer is not None:
             json.dump(pointer.answers, open(run / "answers.json", "w"), default=str)
-        res = out | {"best_stage": route.best.tolist(), "before_death": route.clean.tolist(), "died": route.died.tolist()}
+        res = out | {"best_stage": route.best.tolist(), "before_death": route.clean.tolist(), "died": route.died.tolist(), "stars": route.stars.tolist(), "star_events": route.events}
         json.dump(res, open(run / "meta.json", "w"), indent=1)
         print(json.dumps(res), flush=True)
     finally:

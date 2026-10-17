@@ -69,33 +69,51 @@ def test_onehot_matches_the_factor_layout():
     assert o.shape == (1, 41) and o[0, 24] == 1 and o[0, 26] == 1 and o[0, 40] == 1
 
 
-def test_press_holds_the_named_button_three_ticks_and_never_touches_the_stick():
-    from couch.agent.motor import Press
-    p = Press(2)
-    p.set(0, 0)
-    p.set(1, 2)
-    has, out = np.array([True, True]), []
-    for t in range(5):
+def test_program_runs_pads_verbatim_then_frees_the_env_and_arms_on_arrival():
+    from couch.agent.motor import Program
+    p = Program(2)
+    seq = np.array([[22, 1, 0, 0, 0, 0, 0, 0, 0], [22, 0, 0, 1, 0, 0, 0, 0, 0]])
+    p.set(0, seq)
+    p.arm(1, seq[:1])
+    assert p.active().tolist() == [True, False]
+    out = []
+    for _ in range(3):
         pads = np.zeros((2, 9), np.int64)
-        pads[:, 0] = 22
-        gap = np.array([30.0, 100.0])
-        out.append(p(pads, has, gap).copy())
-    a = np.stack(out)
-    assert (a[..., 0] == 22).all()
-    assert a[:4, 0, 1].tolist() == [1, 1, 1, 0] and a[:, 0, 2:].sum() == 0
-    assert a[:, 1, 1:].sum() == 0
+        out.append(p(pads).copy())
+    assert out[0][0].tolist() == seq[0].tolist() and out[1][0].tolist() == seq[1].tolist() and out[2][0].sum() == 0
+    assert not p.active().any()
+    p.arrived([1])
+    assert p.active().tolist() == [False, True]
+    p.reset(np.array([False, True]))
+    assert not p.active().any()
 
 
-def test_a_new_goal_mid_press_waits_for_its_own_target():
-    from couch.agent.motor import Press
-    p = Press(1)
-    p.set(0, 0)
-    pads = np.zeros((1, 9), np.int64)
-    p(pads, np.array([True]), np.array([10.0]))
-    p.set(0, 2)
-    pads = np.zeros((1, 9), np.int64)
-    p(pads, np.array([True]), np.array([100.0]))
-    assert pads[0, 3] == 0
+def test_player_programs_map_names_to_pads_and_cap_their_length():
+    from couch.agent.player import program
+    buttons = ["A", "B", "Z"]
+    pads = program([{"stick": "up", "tilt": "full", "buttons": ["A"], "ticks": 2}, {"stick": "none", "tilt": "full", "buttons": ["Z"], "ticks": 100}], buttons, FACT)
+    assert pads.shape == (50, 9) and pads[0].tolist() == [22, 1, 0, 0, 0, 0, 0, 0, 0] and pads[2].tolist() == [12, 0, 0, 1, 0, 0, 0, 0, 0]
+    assert program([], buttons, FACT).shape == (0, 9)
+
+
+def test_notebook_keeps_notes_and_places_and_rewrites(tmp_path):
+    from couch.agent.player import Notebook
+    nb = Notebook(tmp_path / "nb")
+    nb.note(0, 100, "the castle door is up the slope", np.zeros((240, 320, 3), np.uint8))
+    nb.note(1, 150, "water drains health")
+    assert len(nb.recent()) == 2 and len(nb.places) == 1 and (tmp_path / "nb" / "places" / "00001.jpg").exists()
+    sheet, rows = nb.sheet()
+    assert sheet is not None and len(rows) == 1
+    nb.note(1, 160, "written while the rewrite was in flight")
+    nb.rewrite("MAP: a castle.", [1], rows, 2)
+    assert nb.text == "MAP: a castle." and len(nb.places) == 1 and nb.places[0]["kept"] and [r["note"] for r in nb.recent()] == ["written while the rewrite was in flight"]
+    nb.note(0, 200, "a second place", np.zeros((240, 320, 3), np.uint8))
+    assert nb.places[-1]["frame"] == "places/00002.jpg"
+    sheet, rows = nb.sheet()
+    nb.rewrite("MAP: a castle and a tree.", [], rows, len(nb.recent()))
+    assert nb.places == [] and not (tmp_path / "nb" / "places" / "00002.jpg").exists() and nb.recent() == []
+    again = Notebook(tmp_path / "nb")
+    assert again.text == "MAP: a castle and a tree." and again.n == 0 and again.recent() == []
 
 
 def test_answers_are_carried_from_the_asked_frame_to_now_and_dropped_when_gone():
@@ -136,15 +154,19 @@ class Instant:
         from concurrent.futures import Future
         self.calls += 1
         f = Future()
-        f.set_result({"where": "here", "target": "there", "x": 10, "y": 20, "reach": "walk", "edge": "none", "press": "none"})
+        f.set_result({"saw": "grass", "where": "here", "action": {"kind": "go", "x": 10, "y": 20, "reach": "walk", "edge": "none", "then": [{"stick": "none", "tilt": "full", "buttons": ["A"], "ticks": 3}], "program": []},
+                      "expect": "closer", "note": "the castle is up the slope", "keep_frame": True})
         return f
 
+    def stats(self):
+        return {}
 
-def test_the_pointer_does_not_ask_again_in_the_call_that_answered():
+
+def test_the_player_does_not_ask_again_in_the_call_that_answered_and_writes_its_note(tmp_path):
     import cv2
-    from couch.agent.review import Pointer
+    from couch.agent.player import Notebook, Player
     s2 = Instant()
-    p = Pointer(s2, "BRIEF", "OBJ", 1, ["A"])
+    p = Player(s2, "BRIEF", 1, ["A", "B"], FACT, Notebook(tmp_path / "nb"))
     j = cv2.imencode(".jpg", np.zeros((240, 320, 3), np.uint8))[1].tobytes()
     for t in range(151):
         p.offer([j])
@@ -152,7 +174,8 @@ def test_the_pointer_does_not_ask_again_in_the_call_that_answered():
     assert s2.calls == 1 and out[0] is None
     p.offer([j])
     out = p(151, np.array([True]))
-    assert out[0] is not None and s2.calls == 1
+    assert out[0] is not None and out[0][0] == "goal" and out[0][1:4] == (10, 20, "walk") and out[0][4].shape == (3, 9) and s2.calls == 1
+    assert len(p.book.recent()) == 1 and len(p.book.places) == 1 and "slope" in p.text(0, 160)
 
 
 class FixedHead:

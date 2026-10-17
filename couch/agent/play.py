@@ -309,11 +309,11 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
 
 
 def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, store=None, reader=None, study=None, device="cuda"):
-    from couch.agent.motor import Asks, Chunks, Planner, Press, Ring, onehot, subgoal
+    from couch.agent.motor import Asks, Chunks, Planner, Program, Ring, onehot, subgoal
     run, dev, n = Path(run), torch.device(device), env.n
     run.mkdir(parents=True, exist_ok=True)
-    eyes, rec, pool = Eyes(dev, env.frame_hw, batch_size=n), Recorder(run, n, film, 1, 8), ThreadPoolExecutor(8)
-    chunks, press, asks = Chunks(n, env.factors, seed), Press(n), Asks(n, dev, env.frame_hw)
+    eyes, rec, pool = Eyes(dev, env.frame_hw, batch_size=n), Recorder(run, n, film, 1, 40), ThreadPoolExecutor(8)
+    chunks, prog, asks = Chunks(n, env.factors, seed), Program(n), Asks(n, dev, env.frame_hw)
     plan = Planner(n, chunks, samples)
     start = np.array(start_pad(env.factors))
     pads, hist = np.tile(start, (n, 1)), np.tile(start, (2, n, 1))
@@ -323,7 +323,11 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
     gtok, gfoot = torch.zeros(n, 15, 20, 64, dtype=torch.int8, device=dev), torch.zeros(n, 5, device=dev)
     H, W = env.frame_hw
     rim = {"left": (0.0, H / 2), "right": (W - 1.0, H / 2), "top": (W / 2, 0.0), "bottom": (W / 2, H - 1.0)}
-    stats = {"arrived": 0, "goals": 0, "dropped": 0, "plans": 0}
+    stats = {"arrived": 0, "goals": 0, "dropped": 0, "stale": 0, "plans": 0, "programs": 0}
+    calm, edge, wasprog = np.zeros(n, int), np.full(n, -1), np.zeros(n, bool)
+    sides = ("left", "right", "top", "bottom")
+    live = pointer is not None and not getattr(pointer, "instant", False)
+    report = pointer.report if hasattr(pointer, "report") else (lambda i, what: None)
     frames = env.step(pads).copy()
     d = env.dones()
     tick, t0, last, started = 0, time.time(), time.time(), False
@@ -336,7 +340,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
             jp = list(pool.map(jpeg, frames))
             patches, _ = eyes(frames)
             has &= ~d
-            press.reset(d)
+            prog.reset(d)
             asks.void(d)
             ring.void(d)
             for i in np.flatnonzero(d):
@@ -355,18 +359,28 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                 prev = torch.as_tensor(hist.transpose(1, 0, 2), device=dev)
                 moved, vis = flow.carry(torch.cat([goal[:, None], asks.pts], 1), tok3[:, 1], tok3[:, 2], prev)
                 goal = moved[:, 0]
+                still_cam = ((moved[:, 1:] - asks.pts).norm(dim=-1).mean(1) < 1.0).cpu().numpy()
+                calm = np.where(still_cam, calm + 1, 0)
                 asks.update(moved[:, 1:], vis[:, 1:])
             if pointer is not None:
                 pointer.offer(jp)
                 pointer.tok3, pointer.foot3 = tok3, foot3
-                for i, a in enumerate(pointer(tick, ~has)):
+                free = ~has & ~prog.active()
+                ready = (free & (calm >= 5)) | (has & (left <= 60)) | (prog.remaining() > 0) & (prog.remaining() <= 60) if live else free
+                for i, a in enumerate(pointer(tick, ready)):
                     if a is None:
+                        continue
+                    prog.arm(i, None)
+                    edge[i] = -1
+                    if a[0] == "program":
+                        prog.set(i, a[1])
+                        has[i], frame[i], lift[i], wasprog[i] = False, False, False, True
+                        stats["programs"] += 1
                         continue
                     if a[0] == "edge":
                         x, y = rim[a[1]]
                         goal[i] = torch.tensor([x, y], device=dev)
-                        has[i], frame[i], close[i], left[i] = True, False, 0, 15
-                        press.set(i, -1)
+                        has[i], frame[i], close[i], left[i], edge[i] = True, False, 0, 100 if live else 15, sides.index(a[1])
                         plan.best[i] = None
                         continue
                     if a[0] == "frame":
@@ -374,23 +388,28 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         with torch.no_grad():
                             psi[i] = dyn.goal(a[1][None], a[2][None])[0]
                         has[i], frame[i], lift[i], close[i], left[i] = True, True, len(a) > 4 and a[4] == "lift", 0, a[3]
-                        press.set(i, -1)
                         plan.best[i] = None
                         stats["goals"] += 1
                         continue
                     q = torch.tensor([a[1], a[2]], device=dev) if getattr(pointer, "instant", False) else asks.map(i, a[1], a[2])
+                    if q is None and live:
+                        q = torch.tensor([float(a[1]), float(a[2])], device=dev)
+                        stats["stale"] += 1
+                        report(i, "the target was carried from a stale frame")
                     if q is None:
                         stats["dropped"] += 1
                         continue
                     goal[i] = q
-                    has[i], frame[i], close[i], left[i] = True, False, 0, 300
-                    press.set(i, a[4])
+                    has[i], frame[i], close[i], left[i] = True, False, 0, 200
+                    prog.arm(i, a[4] if isinstance(a[4], np.ndarray) and len(a[4]) else None)
                     plan.best[i] = None
                     stats["goals"] += 1
                 for i in np.flatnonzero(pointer.asked == tick):
                     asks.seed(i)
-                if still:
-                    wait = ~has & np.array([f is not None for f in pointer.fut])
+                if live:
+                    new[~has & ~prog.active()] = start
+                elif still:
+                    wait = ~has & ~prog.active() & np.array([f is not None for f in pointer.fut])
                     new[wait] = start
             if tok3 is not None:
                 lock = learner.lock if learner is not None else study.lock if study is not None else contextlib.nullcontext()
@@ -403,11 +422,26 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         p2 = torch.cat([onehot(prev[fi, 0], dyn.factors), onehot(prev[fi, 1], dyn.factors)], -1)
                         t, never = dyn.ticks(dyn.reach(dyn.init(tok3[fi], p2, foot3[fi], gtok[fi], gfoot[fi]), psi[fi]))
                     near[fi] = ((t < 10) & (never < 0.5)).cpu().numpy()
+                for i in np.flatnonzero(has & (edge >= 0)):
+                    goal[i] = torch.tensor(rim[sides[edge[i]]], device=dev)
                 close = np.where(near, close + 1, 0)
                 left -= has
                 done = has & ((close >= 3) | (left <= 0))
                 stats["arrived"] += int((close >= 3).sum())
+                fire = has & ((close >= 3) | ((left <= 0) & (gap < 40) & (edge < 0)))
+                for i in np.flatnonzero(done):
+                    if edge[i] >= 0:
+                        report(i, "walked toward that edge for 10 s")
+                    elif close[i] >= 3:
+                        report(i, "arrived at the target" + (" and ran the then-program" if prog.then[i] is not None else ""))
+                    elif fire[i]:
+                        report(i, f"stopped {int(gap[i])} px from the target after 20 s" + (" and ran the then-program" if prog.then[i] is not None else ""))
+                    else:
+                        report(i, f"gave up after 20 s, {int(gap[i])} px from the target")
+                prog.arrived(np.flatnonzero(fire))
+                wasprog |= prog.active()
                 has &= ~done
+                edge[~has] = -1
                 frame &= has
                 lift &= has
                 ring.step(tick, tok3[:, -1], foot3[:, -1])
@@ -422,7 +456,10 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         fr = frame[idx] & ~lift[idx]
                         new[idx] = plan(dyn, idx, tok3[idx], prev[idx], foot3[idx], goal[idx], psi[idx] if fr.any() else None, fr, gtok[idx], gfoot[idx])
                     stats["plans"] += len(idx)
-                press(new, has, gap)
+                prog(new)
+                for i in np.flatnonzero(wasprog & ~prog.active()):
+                    report(i, "program finished")
+                wasprog &= prog.active()
                 if labels is not None:
                     labels.step(flow, tok3, prev, f, torch.as_tensor(new, device=dev), torch.as_tensor(d, device=dev))
                     if store is not None:
@@ -438,8 +475,8 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         started = True
             if watch is not None:
                 watch(tel, d, has, goal, foot3)
-            for i in np.flatnonzero(d):
-                rec.close(i, {"ticks": int(tick)})
+            for i in np.flatnonzero(d | ((tick % PIECE == 0) & (tick > 0))):
+                rec.close(i, {"ticks": int(tick), "piece": True})
             for i in range(n):
                 rec.add(i, tick, "", new[i], jp[i])
             hist = np.stack([hist[1], new])
@@ -465,7 +502,9 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     os.replace(run / "dyn.tmp", run / "dyn.pt")
                 if store is not None:
                     row["store_rows"] = store.rows
-                if pointer is not None and hasattr(pointer, "s2"):
+                if pointer is not None and hasattr(pointer, "stats"):
+                    row |= pointer.stats()
+                elif pointer is not None and hasattr(pointer, "s2"):
                     row |= pointer.s2.stats()
                 log(run, row)
             frames = env.recv().copy()

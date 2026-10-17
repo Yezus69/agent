@@ -135,7 +135,9 @@ class S2:
     def call(self, text, paths, thread, schema, effort, key, model=None):
         t0, tid, ans, status = time.time(), None, None, "error"
         try:
-            if self.count and self.count % 500 == 0 and (self.meter() or 0) >= self.max_weekly:
+            if self.count and self.count % 100 == 0:
+                self.meter()
+            if (self.weekly or 0) >= self.max_weekly:
                 raise RuntimeError(f"codex weekly {self.weekly}% >= {self.max_weekly}%")
             tid = thread or self.thread(model=model)
             f = Future()

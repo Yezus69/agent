@@ -15,7 +15,8 @@ brief: |
   all health returns Mario to the castle.
   CONTROLS: stick moves Mario relative to the camera. A jumps (and advances text and confirms menus); B punches, grabs and
   throws; Z crouches (Z in the air = ground pound). C_LEFT / C_RIGHT rotate the camera, C_UP enters a look-around view
-  (A resumes play), C_DOWN pulls the camera back.
+  (A resumes play), C_DOWN pulls the camera back. START pauses and resumes; on the title screen and the file select,
+  START (or A) starts the game.
   HUD: top left, Mario's head and the lives count; top middle, a coin count (only inside a course); top right, the star
   count. A round POWER meter (health, eight slices) appears at the top centre when Mario is hurt or under water.
 counters:

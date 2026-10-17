@@ -1,0 +1,271 @@
+import collections
+import json
+import threading
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+from couch.adapter.base import stick_cell
+
+STICKS = ("none", "up", "up-right", "right", "down-right", "down", "down-left", "left", "up-left")
+PLAY = ("You are playing this game yourself, for the first time, the way a person does on a couch: you hold the controller, you watch the screen, "
+        "you remember what you saw and what happened when you tried things, you work out what the game wants and you go and do it. Several of your "
+        "bodies play the same game in parallel from the same power-on; they all share the NOTEBOOK below, which is your own memory of this game, "
+        "written by you from your own play. Use everything you already know about games like this. You are shown 4 frames of THIS body in time order: "
+        "15 s ago, 10 s ago, 5 s ago and NOW (the last image), each the screen upscaled 2x. Under LAST DECISIONS are your recent instructions to this "
+        "body, what you expected, and what the controller reports happened to each. Your answer reaches the body about 7 s after the NOW frame; while it "
+        "waits with nothing to do it stands still (in water it drifts and loses air), so end programs in a safe place. First say what you see now and "
+        "what actually happened since your last decision (did it work?). Then give the next action for this body. kind go: a point on the LAST image "
+        "(pixels of the ORIGINAL frame = half the position in the image you see; origin top left, x right, y down) where the body's feet should stand; "
+        "the controller walks in a straight line to it and avoids nothing (water, drops, enemies), so choose the next point on a clear ground path toward "
+        "the objective, 2-10 s of walking away, not the far landmark; add then: a program to run when it arrives (a jump, a dive, a pound, a punch, "
+        "entering a door or a painting). kind program: run the program now from this frame (precise moves, swimming strokes, a camera turn). kind edge: "
+        "the place to go is off screen in that direction; the body walks that way for up to 10 s. A program is up to 8 steps, each a stick direction "
+        "as the controls of the brief define it (up = forward, away from the camera), a tilt (full or half), the buttons held during the step, and a "
+        "duration in ticks of 0.1 s (total at most 50). Buttons listed in a step are held down for the whole step and the game counts that as ONE "
+        "press; the same button in consecutive steps stays held; to press again put a step without it in between (ticks 1); a camera turn is one short "
+        "press (ticks 1-2) per notch; a jump is A held 3-8 ticks, a higher jump longer. A go instruction runs for up to 20 s and then the controller asks "
+        "you again, sooner when it arrives or a program ends. Then expect: what the screen should show if the action works, so you can check it next "
+        "time. note: write a sentence ONLY when you learned something durable about this game worth keeping in the NOTEBOOK (where a place leads, what a "
+        "button or combination does, a hazard, a trick that worked, what the objective needs), else an empty string. keep_frame: true when the NOW frame "
+        "shows a place or thing worth remembering with the note. Prefer trying things over waiting; a body that is stuck or looping should try something "
+        "it has not tried. Answer JSON only.")
+REFLECT = ("Rewrite your NOTEBOOK for this game. Below are the current NOTEBOOK, the notes your bodies wrote since the last rewrite (oldest first, with the "
+           "body and the game time), your bodies' most recent decisions with their outcomes, and a sheet of the frames you chose to keep, numbered, with "
+           "their notes. Keep what is true and useful for playing better; drop what is stale or wrong; merge duplicates. Every body reads the notebook "
+           "without the sheet, so never refer to frame numbers or to a particular body, and do not repeat the game brief. Sections, in this order: MAP "
+           "(places and what connects to what, as you found them); CONTROLS (what buttons and combinations do in this game, as you found them); OBJECTIVE "
+           "AND PLAN (what you believe the game wants next, the next concrete goal and the steps you intend); WORKED (approaches that worked); FAILED (each "
+           "approach that did not work, with its cause, so it is not repeated); OPEN QUESTIONS (what to try next to learn). At most 450 words, plain "
+           "sentences. Also give keep: the numbers of the kept frames still worth keeping (at most 16). Answer JSON only.")
+TILTS = ("full", "half")
+try:
+    FONT = ImageFont.truetype("arial.ttf", 22)
+except OSError:
+    FONT = ImageFont.load_default(22)
+
+
+def schema(buttons):
+    step = {"type": "object", "properties": {"stick": {"type": "string", "enum": list(STICKS)}, "tilt": {"type": "string", "enum": list(TILTS)}, "buttons": {"type": "array", "items": {"type": "string", "enum": list(buttons)}}, "ticks": {"type": "integer"}},
+            "required": ["stick", "tilt", "buttons", "ticks"], "additionalProperties": False}
+    action = {"type": "object", "properties": {"kind": {"type": "string", "enum": ["go", "program", "edge"]}, "x": {"type": "integer"}, "y": {"type": "integer"}, "reach": {"type": "string", "enum": ["walk", "jump"]},
+                                               "edge": {"type": "string", "enum": ["none", "left", "right", "top", "bottom"]}, "then": {"type": "array", "items": step}, "program": {"type": "array", "items": step}},
+              "required": ["kind", "x", "y", "reach", "edge", "then", "program"], "additionalProperties": False}
+    return {"type": "object", "properties": {"saw": {"type": "string"}, "where": {"type": "string"}, "action": action, "expect": {"type": "string"}, "note": {"type": "string"}, "keep_frame": {"type": "boolean"}},
+            "required": ["saw", "where", "action", "expect", "note", "keep_frame"], "additionalProperties": False}
+
+
+REFLECTED = {"type": "object", "properties": {"notebook": {"type": "string"}, "keep": {"type": "array", "items": {"type": "integer"}}}, "required": ["notebook", "keep"], "additionalProperties": False}
+
+
+def program(steps, buttons, factors, limit=50):
+    out, total = [], 0
+    for s in steps[:8]:
+        n = max(1, min(int(s.get("ticks", 1)), limit - total))
+        if total >= limit:
+            break
+        pad = [stick_cell(s.get("stick", "none"), s.get("tilt") == "half") if s.get("stick", "none") != "none" else factors[0] // 2] + [0] * (len(factors) - 1)
+        for b in s.get("buttons", []):
+            if b in buttons:
+                pad[1 + buttons.index(b)] = 1
+        out += [pad] * n
+        total += n
+    return np.array(out, np.int64).reshape(-1, len(factors))
+
+
+class Notebook:
+    def __init__(self, root, limit=12):
+        self.root, self.limit = Path(root), limit
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / "places").mkdir(exist_ok=True)
+        self.lock = threading.Lock()
+        self.text = (self.root / "notebook.md").read_text() if (self.root / "notebook.md").exists() else ""
+        self.places = [json.loads(l) for l in open(self.root / "places.jsonl")] if (self.root / "places.jsonl").exists() else []
+        self.n = max([int(Path(r["frame"]).stem) for r in self.places] + [int(f.stem) for f in (self.root / "places").glob("*.jpg")], default=0)
+        done = int((self.root / "reflected").read_text()) if (self.root / "reflected").exists() else 0
+        self.fresh = [json.loads(l) for l in open(self.root / "notes.jsonl")][done:] if (self.root / "notes.jsonl").exists() else []
+        self.written = done + len(self.fresh)
+
+    def note(self, env, t, text, frame=None):
+        with self.lock:
+            row = {"env": int(env), "t": int(t), "note": text}
+            if frame is not None:
+                self.n += 1
+                row["frame"] = f"places/{self.n:05d}.jpg"
+                cv2.imwrite(str(self.root / row["frame"]), np.ascontiguousarray(frame[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 90])
+                self.places.append(row)
+                with open(self.root / "places.jsonl", "a") as fh:
+                    fh.write(json.dumps(row) + "\n")
+            self.fresh.append(row)
+            self.written += 1
+            with open(self.root / "notes.jsonl", "a") as fh:
+                fh.write(json.dumps(row) + "\n")
+
+    def sheet(self):
+        with self.lock:
+            kept = [r for r in self.places if r.get("kept")]
+            new = [r for r in self.places if not r.get("kept")]
+            rows = (kept[-self.limit:] + new)[-2 * self.limit:]
+        if not rows:
+            return None, []
+        im = Image.new("RGB", (4 * 320, (len(rows) + 3) // 4 * (240 + 30)), (255, 255, 255))
+        for j, r in enumerate(rows):
+            x, y = (j % 4) * 320, (j // 4) * 270
+            try:
+                im.paste(Image.open(self.root / r["frame"]).resize((320, 240)), (x, y + 30))
+            except OSError:
+                continue
+            ImageDraw.Draw(im).text((x + 4, y + 2), f"#{j + 1} {r['note'][:26]}", fill=(0, 0, 0), font=FONT)
+        return np.asarray(im), rows
+
+    def rewrite(self, text, keep, rows, seen):
+        with self.lock:
+            kept = {rows[k - 1]["frame"] for k in keep if 1 <= k <= len(rows)}
+            shown = {r["frame"] for r in rows}
+            for r in self.places:
+                if r["frame"] in kept:
+                    r["kept"] = True
+            for r in self.places:
+                if r["frame"] in shown and r["frame"] not in kept:
+                    (self.root / r["frame"]).unlink(missing_ok=True)
+            self.places = [r for r in self.places if r["frame"] not in shown or r["frame"] in kept]
+            self.text, self.fresh = text, self.fresh[seen:]
+            (self.root / "notebook.md").write_text(text)
+            (self.root / "reflected").write_text(str(self.written - len(self.fresh)))
+            with open(self.root / "places.jsonl", "w") as fh:
+                for r in self.places:
+                    fh.write(json.dumps(r) + "\n")
+
+    def recent(self):
+        with self.lock:
+            return list(self.fresh)
+
+
+class Player:
+    instant = False
+
+    def __init__(self, s2, brief, n, buttons, factors, notebook, hw=(240, 320), every=200, gap=10, effort="medium", reflect=600.0, hz=10.0, log=None):
+        self.s2, self.brief, self.n, self.buttons, self.factors, self.book, self.hw = s2, brief, n, list(buttons), list(factors), notebook, hw
+        self.every, self.gap, self.effort, self.reflect_every, self.hz, self.log = every, gap, effort, reflect, hz, log
+        self.schema = schema(self.buttons)
+        self.ring = [collections.deque(maxlen=151) for _ in range(n)]
+        self.fut, self.asked, self.answers = [None] * n, np.full(n, -10 ** 9), []
+        self.last = [collections.deque(maxlen=3) for _ in range(n)]
+        self.outcome = [""] * n
+        self.reflecting, self.reflected, self.reflections, self.t0 = None, time.time(), 0, time.time()
+        self.calls = self.failed = 0
+
+    def offer(self, jpgs):
+        for i, j in enumerate(jpgs):
+            self.ring[i].append(j)
+
+    def drop(self, i):
+        self.fut[i] = None
+        self.ring[i].clear()
+        self.last[i].clear()
+        self.outcome[i] = ""
+
+    def report(self, i, what):
+        self.outcome[i] = what
+
+    def text(self, i, t):
+        head = f"{self.brief}\n\nNOTEBOOK (your own, shared by all your bodies):\n{self.book.text or '(empty: you have just started this game)'}\n\n"
+        fresh = self.book.recent()[-15:]
+        notes = "RECENT NOTES from your bodies, not yet merged into the notebook (oldest first):\n" + ("".join(f"- body {r['env']}, {round((t - r['t']) / self.hz)} s ago: {r['note']}\n" for r in fresh) or "- none yet\n") + "\n"
+        last = "LAST DECISIONS for this body (oldest first):\n" + ("".join(f"- {round((t - u) / self.hz)} s ago, at {w}: {a}; expected: {e}; controller: {o or 'running'}\n" for u, w, a, e, o in self.last[i]) or "- none yet\n")
+        return head + notes + last + f"\nYou are body {i} of {self.n}. Game time for this body: {round(t / self.hz)} s since power-on.\n\n" + PLAY
+
+    def ask(self, i, t):
+        r = self.ring[i]
+        if len(r) < 151 or self.fut[i] is not None:
+            return
+        if self.last[i]:
+            self.last[i][-1][4] = self.outcome[i]
+        frames = [cv2.imdecode(np.frombuffer(r[j], np.uint8), cv2.IMREAD_COLOR)[..., ::-1] for j in (0, 50, 100, 150)]
+        self.fut[i], self.asked[i] = (t, frames[-1], self.s2.ask(self.text(i, t), frames, schema=self.schema, effort=self.effort, key=f"play:{i}:{t}", scale=2)), t
+        self.calls += 1
+
+    def describe(self, a):
+        act = a["action"]
+        if act["kind"] == "go":
+            return f"go to ({act['x']}, {act['y']}) {act['reach']}" + (f" then {self.steps(act['then'])}" if act["then"] else "")
+        if act["kind"] == "program":
+            return f"program {self.steps(act['program'])}"
+        return f"go off screen to the {act['edge']}"
+
+    def steps(self, steps):
+        return "; ".join(f"{s['stick']}{'/half' if s['tilt'] == 'half' else ''}{'+' + '+'.join(s['buttons']) if s['buttons'] else ''} x{s['ticks']}" for s in steps[:8])
+
+    def __call__(self, t, idle, free=None):
+        out = [None] * self.n
+        for i in range(self.n):
+            f = self.fut[i]
+            if f is not None and f[2].done():
+                t0, frame, fut = f
+                self.fut[i] = None
+                try:
+                    a = fut.result()
+                except Exception:
+                    a = None
+                try:
+                    out[i] = self.decide(i, t0, t, frame, a)
+                except (KeyError, TypeError, ValueError, AttributeError, IndexError):
+                    out[i], a = None, None
+                self.failed += a is None
+                self.answers.append({"env": i, "asked": int(t0), "t": int(t), "answer": a})
+                if a is None:
+                    self.asked[i] = t + 300 - self.every
+                    continue
+            if out[i] is None and self.fut[i] is None and (free is None or free[i]) and (t - self.asked[i] >= self.every or (idle[i] and t - self.asked[i] >= self.gap)):
+                self.ask(i, t)
+        self.reflect()
+        return out
+
+    def decide(self, i, t0, t, frame, a):
+        if not isinstance(a, dict) or not isinstance(a.get("action"), dict):
+            raise ValueError("no action")
+        act = a["action"]
+        text = self.describe(a)
+        then = program(act.get("then") or [], self.buttons, self.factors)
+        if act["kind"] == "program":
+            out = ("program", program(act.get("program") or [], self.buttons, self.factors))
+        elif act["kind"] == "edge":
+            out = ("edge", act["edge"] if act["edge"] in ("left", "right", "top", "bottom") else "top")
+        else:
+            out = ("goal", min(self.hw[1] - 1, max(0, int(act["x"]))), min(self.hw[0] - 1, max(0, int(act["y"]))), str(act.get("reach", "walk")), then)
+        self.last[i].append([t0, str(a.get("where", "")), text, str(a.get("expect", "")), ""])
+        self.outcome[i] = ""
+        if a.get("note"):
+            self.book.note(i, t0, str(a["note"]), frame if a.get("keep_frame") else None)
+        return out
+
+    def reflect(self):
+        if self.reflecting is not None:
+            if not self.reflecting[0].done():
+                return
+            fut, rows, seen = self.reflecting
+            self.reflecting = None
+            try:
+                a = fut.result()
+            except Exception:
+                a = None
+            if isinstance(a, dict) and isinstance(a.get("notebook"), str) and a["notebook"].strip() and len(a["notebook"].split()) <= 700:
+                self.book.rewrite(a["notebook"], [k for k in (a.get("keep") or []) if isinstance(k, int)], rows, seen)
+                self.reflections += 1
+            return
+        fresh = self.book.recent()
+        if not fresh or (time.time() - self.reflected < self.reflect_every and len(fresh) < 60):
+            return
+        self.reflected = time.time()
+        sheet, rows = self.book.sheet()
+        notes = "".join(f"- body {r['env']}, {round(r['t'] / self.hz)} s: {r['note']}\n" for r in fresh[-80:])
+        recent = "".join(f"- body {i}: {a}; expected: {e}; controller: {o or 'running'}\n" for i in range(self.n) for _, _, a, e, o in list(self.last[i])[-2:])
+        text = (f"{self.brief}\n\nCURRENT NOTEBOOK:\n{self.book.text or '(empty)'}\n\nNEW NOTES SINCE THE LAST REWRITE:\n{notes}\nRECENT DECISIONS AND OUTCOMES:\n{recent or '- none\n'}\n"
+                + (f"KEPT FRAMES: {len(rows)} on the sheet, numbered.\n\n" if rows else "KEPT FRAMES: none.\n\n") + REFLECT)
+        self.reflecting = (self.s2.ask(text, [sheet] if sheet is not None else [], schema=REFLECTED, effort="high", key=f"reflect:{self.reflections}", scale=1), rows, len(fresh))
+
+    def stats(self):
+        return {"play_calls": self.calls, "play_failed": self.failed, "notes": len(self.book.recent()), "places": len(self.book.places), "reflections": self.reflections} | self.s2.stats()

@@ -1,5 +1,6 @@
 import collections
 import copy
+import json
 import math
 import threading
 import time
@@ -295,22 +296,38 @@ def subgoal(dyn, tok3, foot3, prev, ring, i, gtok, gfoot, near=40):
     return mt[j], mf[j]
 
 
-class Press:
+class Program:
     def __init__(self, n):
-        self.want, self.left, self.btn = np.full(n, -1), np.zeros(n, int), np.zeros(n, int)
+        self.queue, self.then, self.pos = [None] * n, [None] * n, np.zeros(n, int)
 
-    def set(self, i, b):
-        self.want[i], self.left[i] = b, 0
+    def set(self, i, pads):
+        self.queue[i], self.pos[i] = (pads if len(pads) else None), 0
+
+    def arm(self, i, pads):
+        self.then[i] = pads if pads is not None and len(pads) else None
+
+    def arrived(self, idx):
+        for i in idx:
+            if self.then[i] is not None:
+                self.set(i, self.then[i])
+                self.then[i] = None
 
     def reset(self, d):
-        self.want[d], self.left[d] = -1, 0
+        for i in np.flatnonzero(d):
+            self.queue[i], self.then[i] = None, None
 
-    def __call__(self, pads, has, gap, radius=40):
-        go = has & (gap < radius) & (self.want >= 0) & (self.left == 0)
-        self.btn[go], self.left[go], self.want[go] = self.want[go], 4, -1
-        for i in np.flatnonzero(self.left > 0):
-            pads[i, 1 + self.btn[i]] = int(self.left[i] > 1)
-        self.left -= self.left > 0
+    def active(self):
+        return np.array([q is not None for q in self.queue])
+
+    def remaining(self):
+        return np.array([len(q) - self.pos[i] if q is not None else 0 for i, q in enumerate(self.queue)])
+
+    def __call__(self, pads):
+        for i in np.flatnonzero(self.active()):
+            pads[i] = self.queue[i][self.pos[i]]
+            self.pos[i] += 1
+            if self.pos[i] >= len(self.queue[i]):
+                self.queue[i] = None
         return pads
 
 
@@ -519,6 +536,10 @@ class Store:
         self.root, self.n, self.stride, self.K = Path(root), n, stride, H
         self.root.mkdir(parents=True, exist_ok=True)
         self.cols = {"tok": (np.int8, (15, 20, 64)), "foot": (np.float16, (5,)), "pad": (np.int8, (len(factors),)), "y": (np.float16, (len(self.SLOTS), 2)), "flag": (np.uint8, ()), "count": (np.int16, (4,)), "tick": (np.int64, ())}
+        meta = {"n": n, "factors": list(factors), "stride": stride}
+        if (self.root / "meta.json").exists() and json.load(open(self.root / "meta.json")) != meta:
+            raise ValueError(f"store {self.root} was written with a different layout: {json.load(open(self.root / 'meta.json'))}")
+        json.dump(meta, open(self.root / "meta.json", "w"))
         self.fh = {c: open(self.root / f"{c}.bin", "ab") for c in self.cols}
         self.rows, self.counts = (self.root / "flag.bin").stat().st_size // n, collections.deque(maxlen=H + 1)
 

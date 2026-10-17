@@ -23,7 +23,7 @@ BODY = ("You are reviewing a recording of one play session of this game in order
         "second (empty when none). Then events: moments where "
         "something was achieved or lost (frame index, what). Then next: what the player should do next from the last frame, one sentence. Then goal: the single next step this "
         "player should take from the last frame to get on with the objective, an imperative phrase of at most 8 words that names the place or object (for example \"cross the wooden "
-        "bridge\", \"ride the checkerboard lift up\", \"climb onto the Chain Chomp's post\", \"ground pound the post\"). Then segments: the frames split into consecutive stretches "
+        "bridge\", \"ride the lift up\", \"climb onto the ledge\", \"open the door\"). Then segments: the frames split into consecutive stretches "
         "(from and to are frame indices; the first starts at frame 1, each starts at the frame after the previous one ended, the last ends at the last frame), each with did: what "
         "the player actually accomplished in that stretch, in the same imperative style, whether or not it helped (for example \"fall into the trench\", \"wander on the grass\", "
         "\"cross the wooden bridge\", \"pause the game\"). Then told: one entry for each step listed under TOLD below, which the player was told to do during "
@@ -47,13 +47,6 @@ try:
     FONT = ImageFont.truetype("arial.ttf", 30)
 except OSError:
     FONT = ImageFont.load_default(30)
-
-
-def pointed(buttons):
-    p = json.loads(json.dumps(POINTED))
-    p["properties"]["press"] = {"type": "string", "enum": ["none", *buttons]}
-    p["required"].append("press")
-    return p
 
 
 def schema(buttons):
@@ -292,63 +285,3 @@ class Review:
     def close(self):
         self.pool.shutdown(wait=False, cancel_futures=True)
         self.s2.close()
-
-
-POINT = ("You are shown 4 frames of the game in time order: 15 s ago, 10 s ago, 5 s ago and NOW (the last image); each is the screen upscaled 2x. Use the earlier frames "
-         "to work out where the player is and where they came from. Mark ONE point on the LAST image: the place the character the player controls should go next on the way "
-         "to the current objective (in first person the character is the camera). A controller will steer there and ask you again in 10-30 seconds, so mark the next useful "
-         "place on the way (a door, a path, a bridge, a slope, an object, an opponent), not the final goal if it is out of sight or out of reach. Give the point in pixels of "
-         "the ORIGINAL frame (half of the position in the image you see): origin top left, x to the right, y down. If the next place is not on screen, give a point on the "
-         "screen edge in its direction and set reach to offscreen. Answer JSON: where (where the player is now, a few words), target (a short phrase naming the place), "
-         "x, y, reach (walk: walk or run there; jump: needs a jump; offscreen: not visible), edge (the screen edge toward it if offscreen, else none), "
-         "press (one controller button the controller should press when it gets there, as the brief's controls name them, for example to jump in, attack or act on the "
-         "target; none when it only needs to get there).")
-POINTED = {"type": "object", "properties": {"where": {"type": "string"}, "target": {"type": "string"}, "x": {"type": "integer"}, "y": {"type": "integer"},
-                                            "reach": {"type": "string", "enum": ["walk", "jump", "offscreen"]}, "edge": {"type": "string", "enum": ["none", "left", "right", "top", "bottom"]}},
-           "required": ["where", "target", "x", "y", "reach", "edge"], "additionalProperties": False}
-
-
-class Pointer:
-    def __init__(self, s2, brief, objective, n, buttons, hw=(240, 320), every=120, gap=30, effort="medium", memory=8, hz=10.0):
-        self.s2, self.text, self.n, self.hw, self.every, self.gap, self.effort, self.hz = s2, f"{brief}\nCURRENT OBJECTIVE: {objective}\n\n{POINT}", n, hw, every, gap, effort, hz
-        self.ring, self.fut, self.asked, self.answers = [collections.deque(maxlen=151) for _ in range(n)], [None] * n, np.full(n, -10 ** 9), []
-        self.memory, self.schema, self.buttons = [collections.deque(maxlen=memory) for _ in range(n)], pointed(buttons), list(buttons)
-
-    def offer(self, jpgs):
-        for i, j in enumerate(jpgs):
-            self.ring[i].append(j)
-
-    def ask(self, i, t):
-        r = self.ring[i]
-        if len(r) < 151 or self.fut[i] is not None:
-            return
-        frames = [cv2.imdecode(np.frombuffer(r[j], np.uint8), cv2.IMREAD_COLOR)[..., ::-1] for j in (0, 50, 100, 150)]
-        text = self.text
-        if self.memory[i]:
-            text += "\n\nYOUR EARLIER ANSWERS IN THIS SESSION, oldest first (where the player was when you answered, and what you sent them to). Use them: if a place you sent them to did not lead on, try something else.\n" + "\n".join(
-                f"- {round((t - u) / self.hz)} s ago: at {w}; sent to {g} ({r})" for u, w, g, r in self.memory[i])
-        self.fut[i], self.asked[i] = (t, self.s2.ask(text, frames, schema=self.schema, effort=self.effort, key=f"point:{i}:{t}", scale=2)), t
-
-    def drop(self, i):
-        self.fut[i] = None
-        self.ring[i].clear()
-
-    def __call__(self, t, idle, free=None):
-        out = [None] * self.n
-        for i in range(self.n):
-            if self.fut[i] is not None and self.fut[i][1].done():
-                t0, f = self.fut[i]
-                self.fut[i] = None
-                try:
-                    a = f.result()
-                except Exception:
-                    a = None
-                a = a if isinstance(a, dict) else None
-                self.answers.append({"env": i, "asked": int(t0), "t": int(t), "answer": a})
-                if a:
-                    self.memory[i].append((t0, a.get("where", ""), a.get("target", ""), a.get("reach", "") + ("" if a.get("press", "none") == "none" else f", press {a.get('press')}")))
-                if a and isinstance(a.get("x"), int) and isinstance(a.get("y"), int):
-                    out[i] = ("edge", a.get("edge", "top")) if a.get("reach") == "offscreen" else ("goal", min(self.hw[1] - 1, max(0, a["x"])), min(self.hw[0] - 1, max(0, a["y"])), a.get("reach"), self.buttons.index(a["press"]) if a.get("press") in self.buttons else -1)
-            if out[i] is None and (free is None or free[i]) and (t - self.asked[i] >= self.every or (idle[i] and t - self.asked[i] >= self.gap)):
-                self.ask(i, t)
-        return out
