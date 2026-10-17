@@ -255,8 +255,8 @@ class Dyn(nn.Module):
 
 
 class Planner:
-    def __init__(self, n, chunks, samples=256, cost=3.0, ks=(4, 9, 19), stops=(0, 2, 4, 7, 10, 14), support=0.0, eps=0.0, commit=10, seed=0):
-        self.chunks, self.samples, self.cost, self.ks, self.stops, self.best, self.support = chunks, samples, cost, ks, stops, [None] * n, support
+    def __init__(self, n, chunks, samples=256, cost=3.0, ks=(4, 9, 19), stops=(0, 2, 4, 7, 10, 14), support=0.0, eps=0.0, commit=10, seed=0, keep=0.0):
+        self.chunks, self.samples, self.cost, self.ks, self.stops, self.best, self.support, self.keep = chunks, samples, cost, ks, stops, [None] * n, support, keep
         self.eps, self.commit, self.left, self.rng, self.forced = eps, commit, np.zeros(n, int), np.random.default_rng(seed + 29), []
 
     def __call__(self, dyn, idx, tok3, prev, foot3, goals, psi=None, frame=None, tokg=None, footg=None, allow=None, haz=None, hold=None, risk=None, eps=None):
@@ -288,6 +288,9 @@ class Planner:
             d = d + self.support * (1 - sup[:, :, -5:].mean(-1))
         if risk is not None:
             d = d + self.risky(pred, *risk)
+        if self.keep:
+            warm = torch.as_tensor([self.best[i] is not None for i in idx], device=dev)
+            d[:, -1] = torch.where(warm, d[:, -1] - self.keep, d[:, -1])
         b = d.argmin(-1)
         eps = np.full(len(idx), self.eps) if eps is None else np.asarray(eps)
         if eps.any():
