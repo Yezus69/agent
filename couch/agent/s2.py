@@ -133,7 +133,7 @@ class S2:
         return self.pool.submit(self.call, text, paths, thread, schema, effort, key, model, cap)
 
     def call(self, text, paths, thread, schema, effort, key, model=None, cap=None):
-        t0, tid, ans, status = time.time(), None, None, "error"
+        t0, tid, turn, ans, status = time.time(), None, None, None, "error"
         try:
             if self.count and self.count % 100 == 0:
                 self.meter()
@@ -148,6 +148,7 @@ class S2:
             r = self.rpc("turn/start", params).result(20)
             if "error" in r:
                 raise RuntimeError(str(r["error"])[:200])
+            turn = ((r.get("result") or {}).get("turn") or {}).get("id")
             raw = f.result(self.timeout)
             ans, status = parse(raw), "completed"
         except Exception as e:
@@ -158,6 +159,11 @@ class S2:
                     p.unlink(missing_ok=True)
             if tid is not None:
                 self.turns.pop(tid, None)
+                if turn is not None and status != "completed":
+                    try:
+                        self.rpc("turn/interrupt", {"threadId": tid, "turnId": turn})
+                    except Exception:
+                        pass
                 if not thread:
                     try:
                         self.rpc("thread/unsubscribe", {"threadId": tid})

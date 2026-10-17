@@ -191,20 +191,24 @@ def test_the_player_does_not_ask_again_in_the_call_that_answered_and_writes_its_
     s2 = Instant()
     p = Player(s2, "BRIEF", 1, ["A", "B"], FACT, Notebook(tmp_path / "nb"))
     j = cv2.imencode(".jpg", np.zeros((240, 320, 3), np.uint8))[1].tobytes()
-    for t in range(151):
-        p.offer([j])
-        out = p(t, np.array([True]))
+    p.offer([j])
+    out = p(0, np.array([True]))
     assert s2.calls == 1 and out[0] is None
     p.offer([j])
-    out = p(151, np.array([True]))
+    out = p(1, np.array([True]))
     assert out[0] is not None and out[0][0] == "goal" and out[0][1:3] == (10, 20) and out[0][3] == ["A"] and out[0][4].shape == (3, 9) and s2.calls == 1
     assert len(p.book.recent()) == 1 and len(p.book.places) == 1 and "slope" in p.text(0, 160)
+    for t in range(2, 12):
+        p.offer([j])
+        p(t, np.array([True]))
+    assert s2.calls == 2
     p.report(0, "arrived at the target")
+    p.report(0, "program finished")
     out = p.decide(0, 160, 170, None, {"saw": "", "where": "bank", "action": {"kind": "program", "cycles": 3, "program": [{"stick": "up", "tilt": "full", "buttons": ["A"], "ticks": 5}]}, "expect": "", "note": ""})
     assert out[0] == "program" and out[1].shape == (6, 9) and out[2] == 3 and out[1][-1].tolist() == [22, 0, 0, 0, 0, 0, 0, 0, 0]
-    assert p.last[0][0][4] == "arrived at the target" and "x3" in p.last[0][1][2]
+    assert p.last[0][-2][4] == "arrived at the target; program finished" and "x3" in p.last[0][-1][2]
     out = p.decide(0, 170, 180, None, {"saw": "", "where": "door", "action": {"kind": "go", "x": 5, "y": 6, "then": [], "program": [{"stick": "up", "tilt": "full", "buttons": ["A"], "ticks": 4}]}, "expect": "", "note": ""})
-    assert out[0] == "goal" and out[4].shape == (4, 9) and "then" in p.last[0][2][2]
+    assert out[0] == "goal" and out[4].shape == (4, 9) and "then" in p.last[0][-1][2]
 
 
 class FixedHead:
@@ -341,7 +345,7 @@ def test_the_player_falls_back_to_its_reflex_pointer_while_system_2_is_capped(tm
         p.offer([j])
         outs.append(p(t, np.array([True]))[0])
     assert s2.calls == 0 and p.reflex >= 2 and outs[0] == ("goal", 88.0, 24.0, "walk", None, True)
-    assert "reflex" in p.outcome[0]
+    assert "reflex" in p.settled(0, 199)
     s2.weekly = 50
     p.offer([j])
     p(200, np.array([True]))

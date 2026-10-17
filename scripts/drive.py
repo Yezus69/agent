@@ -58,6 +58,7 @@ def main():
     ap.add_argument("--point", type=int, default=1, help="System 2 (gpt-6.1-sol) plays: watches, decides targets and button programs, keeps its own notebook")
     ap.add_argument("--thinker", default="codex", choices=("codex", "local"), help="codex: gpt-6.1-sol / gpt-6-luna through the Codex app-server; local: the vLLM server on port 8100, no budget")
     ap.add_argument("--local-model", default="qwen3.6-35b-a3b-fp8", help="the served model name of the local thinker")
+    ap.add_argument("--effort", default="medium", help="the thinker's reasoning effort per play answer")
     ap.add_argument("--notebook", default="", help="continue from this notebook directory (default <run>/notebook)")
     ap.add_argument("--reflect", type=float, default=600.0, help="seconds between notebook rewrites")
     ap.add_argument("--weekly", type=int, default=95, help="gpt-6.1-sol plays until the Codex weekly budget reaches this percent, then gpt-6-luna until 99, then the reflex pointer")
@@ -108,15 +109,15 @@ def main():
             pointer = Proposer(head, a.envs)
         elif a.point:
             if a.thinker == "local":
-                s2, models = Local(model=a.local_model, log=str(run / "s2_raw.jsonl"), workers=min(12, a.envs + 1), timeout=120.0, think=False), ((a.local_model, 100),)
+                s2, models = Local(model=a.local_model, log=str(run / "s2_raw.jsonl"), workers=2 * a.envs + 1, timeout=120.0, think=False), ((a.local_model, 100),)
             else:
-                s2, models = S2(model="gpt-6.1-sol", effort="medium", workers=min(12, a.envs + 1), timeout=120.0, log=str(run / "s2_raw.jsonl"), max_weekly=99), (("gpt-6.1-sol", a.weekly), ("gpt-6-luna", 99))
+                s2, models = S2(model="gpt-6.1-sol", effort=a.effort, workers=2 * a.envs + 1, timeout=120.0, log=str(run / "s2_raw.jsonl"), max_weekly=99), (("gpt-6.1-sol", a.weekly), ("gpt-6-luna", 99))
             reflex = None
             if a.head:
                 reflex = Head().to(dev).eval()
                 sd = torch.load(a.head, map_location=dev)
                 reflex.load_state_dict(sd.get("state", sd))
-            pointer = Player(s2, cfg["brief"].strip(), a.envs, buttons, env.factors, Notebook(a.notebook or run / "notebook"), env.frame_hw, reflect=a.reflect, hz=a.hz or 10.0, head=reflex, models=models)
+            pointer = Player(s2, cfg["brief"].strip(), a.envs, buttons, env.factors, Notebook(a.notebook or run / "notebook"), env.frame_hw, effort=a.effort, reflect=a.reflect, hz=a.hz or 10.0, head=reflex, models=models)
         labels = learner = store = study = reader = None
         if a.learn or a.store or a.study:
             labels = Labels(a.envs, env.factors, dev)
