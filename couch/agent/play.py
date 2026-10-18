@@ -11,6 +11,7 @@ import numpy as np
 import torch
 
 from couch.agent.novelty import jpeg
+from couch.agent.player import words
 from couch.agent.policy import counters, start_pad
 from couch.agent.replay import store
 from couch.perception.encoder import Eyes
@@ -308,7 +309,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
     return {"lives": lives, "ticks": tick}
 
 
-def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, store=None, reader=None, study=None, ground=None, dodge=False, avoid=False, support=0.0, afloat=(), eps=0.0, jitter=0, harm=None, sense=None, keep=0.0, fast=0, student=None, starm=None, bandit=None, device="cuda"):
+def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, store=None, reader=None, study=None, ground=None, dodge=False, avoid=False, support=0.0, afloat=(), eps=0.0, jitter=0, harm=None, sense=None, keep=0.0, fast=0, student=None, starm=None, bandit=None, options=None, device="cuda"):
     from couch.agent.motor import Asks, Chunks, Planner, Program, Ring, onehot, subgoal
     run, dev, n = Path(run), torch.device(device), env.n
     run.mkdir(parents=True, exist_ok=True)
@@ -328,6 +329,35 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
     qpt, queue, iage = torch.zeros(n, 2, device=dev), [[] for _ in range(n)], np.zeros(n, int)
     arm, armrng, hopto = np.ones(n, int), np.random.default_rng(seed + 41), np.zeros(n, int)
     pending, mids, vec, arms_of, seen = [], {}, {}, {}, {}
+    MODES = ("ready", "uniform", "current")
+    omode, oat, oarm, oready, omove, ointent, owait = np.full(n, -1), np.full(n, -1), np.zeros(n, int), np.zeros(n, bool), [None] * n, [None] * n, []
+
+    def olog(i, stage, **kw):
+        with open(run / "experiments.jsonl", "a") as fh:
+            fh.write(json.dumps({"kind": "option", "stage": stage, "env": int(i), "tick": tick, "mode": MODES[omode[i]], "armed": int(oarm[i]), "intent": ointent[i]} | kw) + "\n")
+
+    def oclose(i, stage, **kw):
+        olog(i, stage, wait=int(tick - oarm[i]), **kw)
+        omode[i], oat[i], oready[i] = -1, -1, False
+
+    def option(i):
+        if options is None or prog.then[i] is None or not prog.then[i][:, 1:].any():
+            return
+        ex = pointer.last[i][-1][3] if getattr(pointer, "last", None) and pointer.last[i] else ""
+        omode[i], oarm[i], oready[i], ointent[i] = int(armrng.choice(3, p=options)), tick, False, intent[i]
+        omove[i] = f"{ex} (pressing {words(prog.then[i], names)})" if ex else words(prog.then[i], names)
+        oat[i] = tick + (int(armrng.choice(owait)) if len(owait) >= 20 else int(armrng.integers(0, 81))) if omode[i] == 1 else -1
+        olog(i, "armed", at=int(oat[i]), move=omove[i], p=[float(x) for x in options])
+
+    def launch(idx, by):
+        idx = list(idx)
+        hit = [i for i in idx if omode[i] >= 0 and prog.then[i] is not None]
+        prog.arrived(idx)
+        for i in hit:
+            if by == "ready":
+                owait.append(int(tick - oarm[i]))
+            mids[i] = ("option:" + MODES[omode[i]], ointent[i], max(0, int(prog.lastdelay[i])))
+            oclose(i, "fired", by=by, delay=int(prog.lastdelay[i]))
     calm, edge, wasprog, offside = np.zeros(n, int), np.full(n, -1), np.zeros(n, bool), np.zeros(n, bool)
     names, allow = list(getattr(env, "buttons", ())), np.ones((n, len(env.factors) - 1), bool)
     gap, fhist, held, heldat = np.zeros(n), torch.zeros(n, 10, 2, device=dev), [None] * n, np.zeros(n, int)
@@ -430,6 +460,8 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         stats["cuts"] += 1
                         continue
                     prog.arm(i, None)
+                    if omode[i] >= 0:
+                        oclose(i, "replaced")
                     edge[i], offside[i], follow[i] = -1, False, False
                     if harm is not None:
                         arm[i] = armrng.choice(3, p=harm.arms)
@@ -475,6 +507,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         has[i] = False
                         if intent[i] and isinstance(a[4], np.ndarray) and len(a[4]):
                             prog.arm(i, a[4])
+                            option(i)
                             lost = " (its then-program runs when the body reaches the intent)"
                         report(i, "the view changed while you were deciding, so that point was lost" + (f"; the controller looks for '{intent[i]}' on the new frame" if intent[i] else "; decide again from the new frames") + lost)
                         continue
@@ -491,6 +524,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     goal[i] = q
                     has[i], frame[i], close[i], left[i] = True, False, 0, 200
                     prog.arm(i, a[4] if isinstance(a[4], np.ndarray) and len(a[4]) else None)
+                    option(i)
                     plan.best[i] = None
                     stats["goals"] += 1
                 for i in np.flatnonzero(pointer.asked == tick):
@@ -524,7 +558,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         report(i, f"stopped {int(gap[i])} px from the target after 20 s" + (" and ran the then-program" if prog.then[i] is not None else ""))
                     else:
                         report(i, f"gave up after 20 s, {int(gap[i])} px from the target")
-                prog.arrived(np.flatnonzero(fire))
+                launch(np.flatnonzero(fire), "arrival")
                 wasprog |= prog.active()
                 has &= ~done
                 edge[~has], offside[~has] = -1, False
@@ -552,10 +586,14 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                             stats["hazards"] += len(pts)
                         if "target" not in a or a["intent"] is None or a["intent"] != intent[i] or not want[i]:
                             continue
+                        if omode[i] >= 0 and not oready[i] and a.get("ready") and a["t"] >= oarm[i]:
+                            oready[i] = True
+                            oat[i] = tick if omode[i] == 0 else oat[i]
+                            olog(i, "ready", seen=int(a["t"]))
                         if a["done"]:
                             report(i, f"the body reached '{intent[i]}'" + (" and ran the then-program" if prog.then[i] is not None else ""))
                             attempt(intent[i], "reached", iage[i] / 10)
-                            prog.arrived([i])
+                            launch([i], "done")
                             queue[i] = queue[i][1:]
                             intent[i], follow[i], has[i], iage[i] = (queue[i][0] if queue[i] else None), False, False, 0
                             attempt(intent[i], "tries")
@@ -601,7 +639,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                             continue
                         if ground.fut[i] is None and ((fast and tick - ground.asked[i] >= fast) or (not fast and tick % 10 == i % 10 and tick - ground.asked[i] >= 10) or (want[i] and not has[i] and tick - ground.asked[i] >= 3)):
                             gk.seed(i)
-                            ground.ask(i, tick, frames[i], intent[i] if want[i] else None)
+                            ground.ask(i, tick, frames[i], intent[i] if want[i] else None, omove[i] if want[i] and omode[i] >= 0 and prog.then[i] is not None else None)
                 ring.step(tick, tok3[:, -1], foot3[:, -1])
                 if sense is not None:
                     hit = sense.step(torch.from_numpy(frames).to(dev), tok3, foot3, torch.as_tensor(d, device=dev)).cpu().numpy()
@@ -617,11 +655,11 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                             mt, mf = subgoal(dyn, tok3[i:i + 1], foot3[i:i + 1], prev[i:i + 1], ring, i, gtok[i], gfoot[i])
                             goal[i] = dyn.pixel(tok3[i:i + 1], foot3[i:i + 1], mt[None], mf[None])[0]
                 if student is not None and fast:
-                    net, words = student
+                    net, enc = student
                     si = [i for i in range(n) if starm[i] and intent[i] and has[i] and follow[i] and edge[i] < 0 and not prog.active()[i]]
                     if si:
                         for ph in {intent[i] for i in si} - set(vec):
-                            vec[ph] = words.embed([ph])[0].float()
+                            vec[ph] = enc.embed([ph])[0].float()
                         from couch.agent.student import step as sstep
                         xy, pj, pd, conf = sstep(net, tok3[si], foot3[si], torch.stack([vec[intent[i]] for i in si]).to(dev))
                         far = (xy - foot3[si, -1, :2]).norm(dim=-1) >= 15
@@ -664,6 +702,21 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     new[idle & ~hold] = start
                 elif pointer is not None and still:
                     new[~has & ~prog.active() & np.array([f is not None for f in pointer.fut])] = start
+                if options is not None:
+                    for i in np.flatnonzero((omode >= 0) & (omode < 2) & (oat >= 0) & (oat <= tick)):
+                        if prog.active()[i]:
+                            oat[i] = -1 if omode[i] == 0 else oat[i]
+                            oready[i] = False if omode[i] == 0 else oready[i]
+                            continue
+                        if prog.then[i] is None:
+                            continue
+                        report(i, "the controller judged the body in position for your then-program and ran it" if omode[i] == 0 else
+                               f"the controller ran your then-program {(tick - oarm[i]) / 10:.1f} s after your answer at a random moment (a timing test), not because the body was in position")
+                        launch([i], MODES[omode[i]])
+                        has[i], follow[i] = False, False
+                    for i in np.flatnonzero((omode >= 0) & np.array([t is None for t in prog.then])):
+                        oclose(i, "expired", why="death" if d[i] else "cleared")
+                    stats["options"] = int((omode >= 0).sum())
                 prog(new)
                 if plan.forced or prog.delays:
                     with open(run / "experiments.jsonl", "a") as fh:

@@ -94,6 +94,18 @@ def program(steps, buttons, factors, limit=100):
     return np.array(out, np.int64).reshape(-1, len(factors))
 
 
+def words(pads, buttons):
+    names = {stick_cell(s, h): "stick " + s.replace("up", "forward").replace("down", "back") + (" half" if h else "") for s in STICKS[1:] for h in (False, True)}
+    out = []
+    for p in pads:
+        w = " + ".join([names.get(int(p[0]), "")] * (int(p[0]) in names) + [b for b, v in zip(buttons, p[1:]) if v]) or "nothing"
+        if out and out[-1][0] == w:
+            out[-1][1] += 1
+        else:
+            out.append([w, 1])
+    return ", then ".join(f"{w} for {k / 10:.1f} s" for w, k in out[:6]) + (", ..." if len(out) > 6 else "")
+
+
 STOP = {"the", "a", "an", "of", "to", "on", "in", "at", "and", "toward", "towards", "with", "near", "beside", "from", "into", "onto", "its", "by", "for", "then", "that", "this", "is", "it"}
 
 
@@ -222,12 +234,15 @@ STEP = ("The player controls Mario in this 3D game and is heading for: \"{intent
         "it lies beyond): not into water, not off an edge, not into an enemy. jump is true when Mario must jump now (onto a ledge or a platform, over a gap, "
         "an obstacle or an enemy). done is true only when Mario is already standing at that place. visible says whether the place itself is on the image. "
         "Points relative to the image in 0-1000.")
+READY = (" Next the player will do this: {move}. ready is true only when, on this image, Mario is already at the spot where that must begin (right at, "
+         "in front of, beside or under the thing it acts on); false while he is still on the way or that spot is not on the image.")
 PT = {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}
 CHECK = ("The player controls Mario in this 3D game and was trying to get to: \"{intent}\". Is Mario at that place now (standing on it, or right at it)? "
          "Answer yes only when you can see it.")
 CHECKS = {"type": "object", "properties": {"yes": {"type": "boolean"}}, "required": ["yes"], "additionalProperties": False}
 STEPS = {"type": "object", "properties": {"visible": {"type": "boolean"}, "side": {"type": "string", "enum": ["none", "left", "right", "ahead", "behind"]}, "done": {"type": "boolean"},
                                          "jump": {"type": "boolean"}, "point_2d": PT}, "required": ["visible", "side", "done", "jump", "point_2d"], "additionalProperties": False}
+STEPSR = {**STEPS, "properties": {**STEPS["properties"], "ready": {"type": "boolean"}}, "required": STEPS["required"] + ["ready"]}
 SEEN = {"type": "object", "properties": {"hazards": {"type": "array", "items": PT, "maxItems": 8}}, "required": ["hazards"], "additionalProperties": False}
 FIND = {"type": "object", "properties": {"visible": {"type": "boolean"}, "side": {"type": "string", "enum": ["none", "left", "right", "ahead", "behind"]}, "done": {"type": "boolean"},
                                          "point_2d": PT, "hazards": SEEN["properties"]["hazards"]}, "required": ["visible", "side", "done", "point_2d", "hazards"], "additionalProperties": False}
@@ -254,12 +269,12 @@ class Grounder:
             out.append((mid, stage, bool(a.get("yes")) if isinstance(a, dict) else None))
         return out
 
-    def ask(self, i, t, frame, intent=None):
+    def ask(self, i, t, frame, intent=None, move=None):
         if self.fast:
-            text, schema, scale = STEP.format(intent=intent), STEPS, 1
+            text, schema, scale = (STEP.format(intent=intent) + READY.format(move=move), STEPSR, 1) if move else (STEP.format(intent=intent), STEPS, 1)
         else:
             text, schema, scale = (GROUND.format(intent=intent), FIND, 2) if intent else (HAZARDS, SEEN, 2)
-        self.fut[i], self.asked[i] = (t, intent, self.local.ask(text, [frame], schema=schema, key=json.dumps({"env": i, "t": int(t), "intent": intent, "fast": self.fast}), scale=scale)), t
+        self.fut[i], self.asked[i] = (t, intent, self.local.ask(text, [frame], schema=schema, key=json.dumps({"env": i, "t": int(t), "intent": intent, "fast": self.fast} | ({"move": move} if move else {})), scale=scale)), t
         self.calls += 1
 
     def px(self, p):
@@ -285,7 +300,7 @@ class Grounder:
         keep = [p for p, c in zip(pts, cell) if self.looks < 40 or self.cells[c] / self.looks < self.overlay]
         out = {"t": f[0], "intent": f[1], "hazards": keep}
         if f[1] and isinstance(a.get("point_2d"), list) and len(a["point_2d"]) == 2:
-            out |= {"visible": bool(a.get("visible")), "side": a.get("side", "none"), "done": bool(a.get("done")), "jump": bool(a.get("jump")), "target": self.px(a["point_2d"])}
+            out |= {"visible": bool(a.get("visible")), "side": a.get("side", "none"), "done": bool(a.get("done")), "jump": bool(a.get("jump")), "ready": bool(a.get("ready")), "target": self.px(a["point_2d"])}
         return out
 
     def stats(self):
@@ -345,6 +360,8 @@ class Player:
         last = "LAST DECISIONS for this body (oldest first):\n" + ("".join(f"- {round((t - u) / self.hz)} s ago, at {w}: {a}; expected: {e}; controller: {o or 'running'}\n" for u, w, a, e, o in self.last[i]) or "- none yet\n")
         goal = self.book.assign[i] if i < len(self.book.assign) and self.book.assign[i] else "none assigned yet: follow the notebook's OBJECTIVES"
         hands = ("it also steps away from enemies and hazards it sees, but not from drops or water," if self.avoid else "it does not avoid enemies, hazards, drops or water,")
+        if getattr(self, "options", False):
+            hands += " it starts a go's then-program when it sees on a fresh frame that the body is where that program must begin (judged from your expect), on the way to the first intent or on arrival, so say in expect where it must start,"
         return (head + notes + last + f"\nYou are body {i} of {self.n}. Game time for this body: {round(t / self.hz)} s since power-on. OBJECTIVE FOR THIS BODY (from your last notebook rewrite): {goal}\n\n"
                 + PLAY.format(lat=max(1, round(self.lat / self.hz)), hands=hands, steer="steering around enemies but not drops or water" if self.avoid else "it avoids nothing",
                               coords="x and y relative to the image in 0-1000, 0 0 at the top left and 1000 1000 at the bottom right" if self.rel else "pixels of the ORIGINAL frame = half the position in the image you see; origin top left, x right, y down"))
