@@ -308,7 +308,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
     return {"lives": lives, "ticks": tick}
 
 
-def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, store=None, reader=None, study=None, ground=None, dodge=False, avoid=False, support=0.0, afloat=(), eps=0.0, jitter=0, harm=None, sense=None, keep=0.0, fast=0, device="cuda"):
+def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, store=None, reader=None, study=None, ground=None, dodge=False, avoid=False, support=0.0, afloat=(), eps=0.0, jitter=0, harm=None, sense=None, keep=0.0, fast=0, student=None, starm=None, device="cuda"):
     from couch.agent.motor import Asks, Chunks, Planner, Program, Ring, onehot, subgoal
     run, dev, n = Path(run), torch.device(device), env.n
     run.mkdir(parents=True, exist_ok=True)
@@ -327,7 +327,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
     intent, follow, haz, hlive, hage = [None] * n, np.zeros(n, bool), torch.zeros(n, 8, 2, device=dev), torch.zeros(n, 8, device=dev), np.zeros(n, int)
     qpt, queue, iage = torch.zeros(n, 2, device=dev), [[] for _ in range(n)], np.zeros(n, int)
     arm, armrng, hopto = np.ones(n, int), np.random.default_rng(seed + 41), np.zeros(n, int)
-    pending, mids = [], {}
+    pending, mids, vec = [], {}, {}
     calm, edge, wasprog, offside = np.zeros(n, int), np.full(n, -1), np.zeros(n, bool), np.zeros(n, bool)
     names, allow = list(getattr(env, "buttons", ())), np.ones((n, len(env.factors) - 1), bool)
     gap, fhist, held, heldat = np.zeros(n), torch.zeros(n, 10, 2, device=dev), [None] * n, np.zeros(n, int)
@@ -614,6 +614,19 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         with lock, torch.no_grad():
                             mt, mf = subgoal(dyn, tok3[i:i + 1], foot3[i:i + 1], prev[i:i + 1], ring, i, gtok[i], gfoot[i])
                             goal[i] = dyn.pixel(tok3[i:i + 1], foot3[i:i + 1], mt[None], mf[None])[0]
+                if student is not None and fast:
+                    net, words = student
+                    si = [i for i in range(n) if starm[i] and intent[i] and has[i] and follow[i] and edge[i] < 0 and not prog.active()[i]]
+                    if si:
+                        for ph in {intent[i] for i in si} - set(vec):
+                            vec[ph] = words.embed([ph])[0].float()
+                        from couch.agent.student import step as sstep
+                        xy, pj, pd, conf = sstep(net, tok3[si], foot3[si], torch.stack([vec[intent[i]] for i in si]).to(dev))
+                        far = (xy - foot3[si, -1, :2]).norm(dim=-1) >= 15
+                        for j, i in enumerate(si):
+                            if conf[j] >= 0.3 and far[j]:
+                                goal[i] = xy[j]
+                                stats["student"] = stats.get("student", 0) + 1
                 idle = ~has & ~prog.active()
                 hold = np.zeros(n, bool)
                 if dodge and avoid and ground is not None:

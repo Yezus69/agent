@@ -86,6 +86,8 @@ def main():
     ap.add_argument("--hurt-head", default="/home/yezus/agent/runs/hands/harm_map/student.pt")
     ap.add_argument("--danger-head", default="/home/yezus/agent/runs/hands/harm_map/harm_const.pt")
     ap.add_argument("--fast", type=int, default=0, help="the grounder becomes a step tactician: every N ticks per body it points where the feet should be in ~1 s toward the thinker's intent (safe ground, jump flag, done) and the planner follows; 0 = the 1 Hz intent grounder")
+    ap.add_argument("--student", default="", help="a step student (couch/agent/student.py weights) re-points the fast loop's step every tick between the VLM's answers")
+    ap.add_argument("--student-arm", default="0,3", help="bodies i with i %% 4 in this set use the student (the others are the VLM-only control)")
     ap.add_argument("--keep", type=float, default=0.0, help="hysteresis (px): the planner keeps its current plan unless another candidate is better by this much")
     ap.add_argument("--support", type=float, default=0.0, help="planner cost (px) for a chunk the controls model predicts ends without footing (water, a fall); 0 = off")
     ap.add_argument("--notebook", default="", help="continue from this notebook directory (default <run>/notebook)")
@@ -166,13 +168,19 @@ def main():
         if a.study:
             study = Study(dyn, store, a.study_dev)
         ground = Grounder(Local(model=a.ground_model, log=str(run / "ground_raw.jsonl"), workers=2 * a.envs + 2, timeout=3.0 if a.fast else 10.0, temperature=0.0, max_tokens=80 if a.fast else 300, instructions="Answer only with the requested JSON."), a.envs, env.frame_hw, fast=bool(a.fast)) if a.ground and a.point else None
+        student, starm = None, None
+        if a.student:
+            from couch.agent.student import load as load_student
+            from couch.agent.words import Words
+            student = (load_student(a.student, dev), Words(str(dev)))
+            starm = np.array([i % 4 in {int(x) for x in a.student_arm.split(",")} for i in range(a.envs)])
         sense = None
         if a.sense:
             from couch.agent.sense import load as load_sense
             sense = load_sense(a.hurt_head, a.danger_head, a.envs, dev)
         route = Route(run, a.envs)
         out = drive(env, run, a.minutes, tokens, foot, flow, dyn, pointer, labels, learner, seed=a.seed, film=a.film, hz=a.hz, watch=route, save=run / "dyn.pt" if a.learn and not a.study else None, still=bool(a.still),
-                    store=store, reader=reader, study=study, ground=ground, dodge=bool(a.dodge), avoid=bool(a.avoid), samples=a.samples, support=a.support, afloat=tuple(b for b in a.afloat.split(",") if b), eps=a.eps, jitter=a.jitter, sense=sense, keep=a.keep, fast=a.fast)
+                    store=store, reader=reader, study=study, ground=ground, dodge=bool(a.dodge), avoid=bool(a.avoid), samples=a.samples, support=a.support, afloat=tuple(b for b in a.afloat.split(",") if b), eps=a.eps, jitter=a.jitter, sense=sense, keep=a.keep, fast=a.fast, student=student, starm=starm)
         if pointer is not None:
             json.dump(pointer.answers, open(run / "answers.json", "w"), default=str)
         res = out | {"best_stage": route.best.tolist(), "before_death": route.clean.tolist(), "died": route.died.tolist(), "stars": route.stars.tolist(), "star_events": route.events}
