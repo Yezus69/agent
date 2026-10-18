@@ -2,6 +2,7 @@ import argparse
 import json
 import math
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -20,6 +21,12 @@ class Route:
         self.run, self.best, self.clean, self.died, self.trace, self.t = Path(run), np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool), [], 0
         self.stars, self.events, self.rows = np.zeros(n, int), [], []
         (self.run / "telem").mkdir(parents=True, exist_ok=True)
+        if (self.run / "route.json").exists():
+            state = json.loads((self.run / "route.json").read_text())
+            if len(state["best"]) != n:
+                raise ValueError("route resume body count changed")
+            self.t, self.trace, self.events = state["tick"], state["trace"], state["star_events"]
+            self.best, self.clean, self.died, self.stars = (np.asarray(state[k]) for k in ("best", "before_death", "died", "stars"))
 
     def stage(self, tel, i):
         lv, x, z = int(tel["level"][i]), float(tel["x"][i]), float(tel["z"][i])
@@ -109,7 +116,13 @@ def main():
     ap.add_argument("--gpus", default="0", help="CUDA indices the fleet renders on, round-robin over envs")
     ap.add_argument("--dyn", default=f"{HEADS}/dyn2/f2_full.pt", help="initial controls model (a dyn.pt from a run, or the offline head)")
     ap.add_argument("--reader", default="/home/yezus/agent/runs/k1/hud/reader_v8.pt")
+    ap.add_argument("--outcome", default="", help="outcome selector experiment JSON (paired training or frozen L/P/F0)")
     a = ap.parse_args()
+    outcome_config = json.loads(Path(a.outcome).read_text()) if a.outcome else None
+    if outcome_config is not None and (a.learn or a.study or a.eps or not a.store):
+        raise ValueError("outcome comparison freezes Dyn, owns exploration and requires --store 1")
+    if outcome_config is not None and not a.rt:
+        raise ValueError("outcome experiment requires --rt 1")
     from couch.adapter.fleet import make
     from couch.adapter.sm64_rt import RtFleet
     from couch.agent.hud import Reader
@@ -130,7 +143,7 @@ def main():
     buttons = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
     gpus = tuple(int(g) for g in a.gpus.split(","))
     env = RtFleet(a.envs, run / "sims", a.seed, tick_hz=a.hz, buttons=buttons, gpus=gpus) if a.rt else make(a.envs, run / "sims", a.seed, shards=min(8, a.envs), buttons=buttons, gpus=gpus)
-    s2 = route = ground = writer = None
+    s2 = route = ground = writer = outcome = None
     try:
         tokens = Tokens().to(dev)
         tokens.load_state_dict({k[7:]: v for k, v in torch.load(a.tokens, map_location="cpu", weights_only=False)["net"].items() if k.startswith("tokens.")})
@@ -160,7 +173,22 @@ def main():
                 reflex = Head().to(dev).eval()
                 sd = torch.load(a.head, map_location=dev)
                 reflex.load_state_dict(sd.get("state", sd))
-            pointer = Player(s2, cfg["brief"].strip(), a.envs, buttons, env.factors, Notebook(a.notebook or run / "notebook"), env.frame_hw, effort=a.effort, reflect=a.reflect, hz=a.hz or 10.0, head=reflex, models=models, reflector=(a.reflector, 99) if writer is not None or a.thinker != "local" else None,
+            notebook = Notebook(a.notebook or run / "notebook") if outcome_config is None else None
+            if outcome_config is not None:
+                books = {}
+                for arm in dict.fromkeys(outcome_config["arms"]):
+                    path = run / "notebook" / arm
+                    if not path.exists():
+                        if a.notebook:
+                            shutil.copytree(a.notebook, path)
+                        else:
+                            path.mkdir(parents=True)
+                    books[arm] = Notebook(path)
+                notebook = [books[arm] for arm in outcome_config["arms"]]
+                if a.thinker == "codex":
+                    cap = min(a.weekly, 44)
+                    s2.max_weekly, models = cap, ((a.model, cap),)
+            pointer = Player(s2, cfg["brief"].strip(), a.envs, buttons, env.factors, notebook, env.frame_hw, effort=a.effort, reflect=a.reflect, hz=a.hz or 10.0, head=reflex, models=models, reflector=(a.reflector, min(a.weekly, 44) if outcome_config is not None else 99) if writer is not None or a.thinker != "local" else None,
                              rel=a.thinker == "local", writer=writer, lanes=[m for m in a.lanes.split(",") if m] if a.thinker != "local" else ())
         labels = learner = store = study = reader = None
         if a.learn or a.store or a.study:
@@ -187,11 +215,15 @@ def main():
         if a.sense:
             from couch.agent.sense import load as load_sense
             sense = load_sense(a.hurt_head, a.danger_head, a.envs, dev)
+        if outcome_config is not None:
+            from couch.agent.outcome import Outcome
+            outcome = Outcome(run, env.factors, a.envs, dev, a.seed, outcome_config)
         route = Route(run, a.envs)
         out = drive(env, run, a.minutes, tokens, foot, flow, dyn, pointer, labels, learner, seed=a.seed, film=a.film, hz=0.0 if a.rt else a.hz, watch=route, save=run / "dyn.pt" if a.learn and not a.study else None, still=bool(a.still),
-                    store=store, reader=reader, study=study, ground=ground, dodge=bool(a.dodge), avoid=bool(a.avoid), samples=a.samples, support=a.support, afloat=tuple(b for b in a.afloat.split(",") if b), eps=a.eps, jitter=a.jitter, sense=sense, keep=a.keep, fast=a.fast, student=student, starm=starm, options=opts)
+                    store=store, reader=reader, study=study, ground=ground, dodge=bool(a.dodge), avoid=bool(a.avoid), samples=a.samples, support=a.support, afloat=tuple(b for b in a.afloat.split(",") if b), eps=a.eps, jitter=a.jitter, sense=sense, keep=a.keep, fast=a.fast, student=student, starm=starm, options=opts, device=a.device, outcome=outcome)
         if pointer is not None:
-            json.dump(pointer.answers, open(run / "answers.json", "w"), default=str)
+            earlier = json.loads((run / "answers.json").read_text()) if (run / "answers.json").exists() else []
+            json.dump(earlier + pointer.answers, open(run / "answers.json", "w"), default=str)
         res = out | ({"deadline": env.deadline_stats()} if a.rt else {}) | {"best_stage": route.best.tolist(), "before_death": route.clean.tolist(), "died": route.died.tolist(), "stars": route.stars.tolist(), "star_events": route.events}
         json.dump(res, open(run / "meta.json", "w"), indent=1)
         print(json.dumps(res), flush=True)

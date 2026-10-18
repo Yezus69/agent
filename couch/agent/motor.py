@@ -258,6 +258,7 @@ class Planner:
     def __init__(self, n, chunks, samples=256, cost=3.0, ks=(4, 9, 19), stops=(0, 2, 4, 7, 10, 14), support=0.0, eps=0.0, commit=10, seed=0, keep=0.0):
         self.chunks, self.samples, self.cost, self.ks, self.stops, self.best, self.support, self.keep = chunks, samples, cost, ks, stops, [None] * n, support, keep
         self.eps, self.commit, self.left, self.rng, self.forced = eps, commit, np.zeros(n, int), np.random.default_rng(seed + 29), []
+        self.outcome = None
 
     def __call__(self, dyn, idx, tok3, prev, foot3, goals, psi=None, frame=None, tokg=None, footg=None, allow=None, haz=None, hold=None, risk=None, eps=None):
         dev = goals.device
@@ -293,6 +294,8 @@ class Planner:
             warm = torch.as_tensor([self.best[i] is not None for i in idx], device=dev)
             d[:, -1] = torch.where(warm, d[:, -1] - self.keep, d[:, -1])
         b = d.argmin(-1)
+        if self.outcome is not None:
+            b = self.outcome.choose(idx, futs, d, pred, sup if sup is not None else torch.ones_like(pred[..., 0]), foot3[:, -1], goals)
         eps = np.full(len(idx), self.eps) if eps is None else np.asarray(eps)
         if eps.any():
             top = d.argsort(-1)[:, :max(1, self.samples // 4)]

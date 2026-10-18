@@ -312,6 +312,8 @@ class Player:
 
     def __init__(self, s2, brief, n, buttons, factors, notebook, hw=(240, 320), every=200, gap=10, effort="medium", reflect=600.0, hz=10.0, log=None, head=None, models=(("gpt-6.1-sol", 95), ("gpt-6-luna", 99)), reflector=None, avoid=False, rel=False, writer=None, lanes=()):
         self.s2, self.brief, self.n, self.buttons, self.factors, self.book, self.hw = s2, brief, n, list(buttons), list(factors), notebook, hw
+        self.books = notebook if isinstance(notebook, list) else [notebook] * n
+        self.book = self.books[0]
         self.every, self.gap, self.effort, self.reflect_every, self.hz, self.log, self.head = every, gap, effort, reflect, hz, log, head
         self.models, self.tier, self.streak, self.reflector, self.avoid, self.rel, self.writer, self.lanes = list(models), 0, 0, reflector, avoid, rel, writer, list(lanes)
         self.schema = schema(self.buttons)
@@ -319,7 +321,7 @@ class Player:
         self.fut, self.asked, self.answers, self.void = [None] * n, np.full(n, -10 ** 9), [], np.zeros(n, bool)
         self.last = [collections.deque(maxlen=3) for _ in range(n)]
         self.outcome, self.tok3 = [""] * n, None
-        self.reflecting, self.reflected, self.reflections, self.t0 = None, time.time(), 0, time.time()
+        self.reflecting, self.reflected, self.reflections, self.t0 = None, {}, 0, time.time()
         self.calls = self.failed = self.reflex = 0
         self.hasked, self.since, self.metered, self.lat, self.wait = np.full(n, -10 ** 9), np.full(n, -1), time.time(), 70, 60.0
 
@@ -333,8 +335,8 @@ class Player:
         self.last[i].clear()
         self.outcome[i] = ""
 
-    def attempt(self, phrase, kind, secs=0.0):
-        self.book.ledger.event(phrase, kind, secs)
+    def attempt(self, phrase, kind, secs=0.0, env=0):
+        self.books[env].ledger.event(phrase, kind, secs)
 
     def same(self, a, b):
         if not a or not b:
@@ -352,13 +354,14 @@ class Player:
         return out
 
     def text(self, i, t):
-        head = f"{self.brief}\n\nNOTEBOOK (your own, shared by all your bodies):\n{self.book.text or '(empty: you have just started this game)'}\n\n"
-        fresh = self.book.recent()[-15:]
+        book = self.books[i]
+        head = f"{self.brief}\n\nNOTEBOOK (your own, shared by all your bodies):\n{book.text or '(empty: you have just started this game)'}\n\n"
+        fresh = book.recent()[-15:]
         notes = "RECENT NOTES from your bodies, not yet merged into the notebook (oldest first):\n" + ("".join(f"- body {r['env']}, {round((t - r['t']) / self.hz)} s ago: {r['note']}\n" for r in fresh) or "- none yet\n") + "\n"
-        tried = self.book.ledger.text()
+        tried = book.ledger.text()
         notes += ("YOUR ATTEMPTS SO FAR (all bodies, this game; intents your bodies headed for and how it went):\n" + tried + "\n") if tried else ""
         last = "LAST DECISIONS for this body (oldest first):\n" + ("".join(f"- {round((t - u) / self.hz)} s ago, at {w}: {a}; expected: {e}; controller: {o or 'running'}\n" for u, w, a, e, o in self.last[i]) or "- none yet\n")
-        goal = self.book.assign[i] if i < len(self.book.assign) and self.book.assign[i] else "none assigned yet: follow the notebook's OBJECTIVES"
+        goal = book.assign[i] if i < len(book.assign) and book.assign[i] else "none assigned yet: follow the notebook's OBJECTIVES"
         hands = ("it also steps away from enemies and hazards it sees, but not from drops or water," if self.avoid else "it does not avoid enemies, hazards, drops or water,")
         if getattr(self, "options", False):
             hands += " it starts a go's then-program when it sees on a fresh frame that the body is where that program must begin (judged from your expect), on the way to the first intent or on arrival, so say in expect where it must start,"
@@ -472,38 +475,41 @@ class Player:
         self.last[i].append([t0, str(a.get("where", "")), text, str(a.get("expect", "")), ""])
         self.outcome[i], self.since[i] = "", -1
         if a.get("note"):
-            self.book.note(i, t0, str(a["note"]), frame if a.get("keep_frame") else None)
+            self.books[i].note(i, t0, str(a["note"]), frame if a.get("keep_frame") else None)
         return out
 
     def reflect(self):
         if self.reflecting is not None:
             if not self.reflecting[0].done():
                 return
-            fut, rows, seen = self.reflecting
+            fut, rows, seen, book = self.reflecting
             self.reflecting = None
             try:
                 a = fut.result()
             except Exception:
                 a = None
             if isinstance(a, dict) and isinstance(a.get("notebook"), str) and a["notebook"].strip() and len(a["notebook"].split()) <= 1400:
-                self.book.rewrite(a["notebook"], [k for k in (a.get("keep") or []) if isinstance(k, int)], rows, seen, [str(x)[:160] for x in (a.get("assign") or [])][:self.n])
+                book.rewrite(a["notebook"], [k for k in (a.get("keep") or []) if isinstance(k, int)], rows, seen, [str(x)[:160] for x in (a.get("assign") or [])][:self.n])
                 self.reflections += 1
             return
-        fresh = self.book.recent()
-        first = not self.book.assign and time.time() - self.t0 > 60
-        if not first and (not fresh or (time.time() - self.reflected < self.reflect_every and len(fresh) < 60)):
+        books = list(dict.fromkeys(self.books))
+        ready = [b for b in books if (not b.assign and time.time() - self.t0 > 60) or (b.recent() and (time.time() - self.reflected.get(b, self.t0) >= self.reflect_every or len(b.recent()) >= 60))]
+        if not ready:
             return
-        self.reflected = time.time()
-        sheet, rows = self.book.sheet()
+        book = min(ready, key=lambda b: self.reflected.get(b, 0))
+        self.reflected[book] = time.time()
+        fresh = book.recent()
+        sheet, rows = book.sheet()
         notes = "".join(f"- body {r['env']}, {round(r['t'] / self.hz)} s: {r['note']}\n" for r in fresh[-80:])
-        recent = "".join(f"- body {i}, at {w}: {a}; expected: {e}; controller: {o or 'running'}\n" for i in range(self.n) for _, w, a, e, o in list(self.last[i])[-2:])
-        self.book.ledger.save()
-        tried = self.book.ledger.text(30)
-        text = (f"{self.brief}\n\nCURRENT NOTEBOOK:\n{self.book.text or '(empty)'}\n\nNEW NOTES SINCE THE LAST REWRITE:\n{notes}\nRECENT DECISIONS AND OUTCOMES:\n{recent or '- none\n'}\n"
+        recent = "".join(f"- body {i}, at {w}: {a}; expected: {e}; controller: {o or 'running'}\n" for i in range(self.n) if self.books[i] is book for _, w, a, e, o in list(self.last[i])[-2:])
+        book.ledger.save()
+        tried = book.ledger.text(30)
+        text = (f"{self.brief}\n\nCURRENT NOTEBOOK:\n{book.text or '(empty)'}\n\nNEW NOTES SINCE THE LAST REWRITE:\n{notes}\nRECENT DECISIONS AND OUTCOMES:\n{recent or '- none\n'}\n"
                 + (f"YOUR ATTEMPTS SO FAR (all bodies; tries and outcomes of each intent; let FAILED, WORKED and the assignments follow them):\n{tried}\n" if tried else "")
                 + (f"KEPT FRAMES: {len(rows)} on the sheet, numbered.\n\n" if rows else "KEPT FRAMES: none.\n\n") + REFLECT.replace("{n}", str(self.n)))
         model, cap = self.reflector or self.models[min(self.tier, len(self.models) - 1)]
-        self.reflecting = ((self.writer or self.s2).ask(text, [sheet] if sheet is not None else [], schema=REFLECTED, effort="high", key=f"reflect:{self.reflections}:{model}", scale=1, model=model, cap=cap), rows, len(fresh))
+        self.reflecting = ((self.writer or self.s2).ask(text, [sheet] if sheet is not None else [], schema=REFLECTED, effort="high", key=f"reflect:{self.reflections}:{model}", scale=1, model=model, cap=cap), rows, len(fresh), book)
 
     def stats(self):
-        return {"play_calls": self.calls, "play_failed": self.failed, "reflex": self.reflex, "lat": self.lat, "tier": self.models[self.tier][0] if self.tier < len(self.models) else "reflex", "notes": len(self.book.recent()), "places": len(self.book.places), "reflections": self.reflections} | self.s2.stats()
+        books = list(dict.fromkeys(self.books))
+        return {"play_calls": self.calls, "play_failed": self.failed, "reflex": self.reflex, "lat": self.lat, "tier": self.models[self.tier][0] if self.tier < len(self.models) else "reflex", "notes": sum(len(b.recent()) for b in books), "places": sum(len(b.places) for b in books), "reflections": self.reflections} | self.s2.stats()

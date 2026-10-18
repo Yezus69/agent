@@ -309,13 +309,16 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
     return {"lives": lives, "ticks": tick}
 
 
-def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, store=None, reader=None, study=None, ground=None, dodge=False, avoid=False, support=0.0, afloat=(), eps=0.0, jitter=0, harm=None, sense=None, keep=0.0, fast=0, student=None, starm=None, options=None, device="cuda"):
+def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, store=None, reader=None, study=None, ground=None, dodge=False, avoid=False, support=0.0, afloat=(), eps=0.0, jitter=0, harm=None, sense=None, keep=0.0, fast=0, student=None, starm=None, options=None, device="cuda", outcome=None):
     from couch.agent.motor import Asks, Chunks, Planner, Program, Ring, onehot, subgoal
     run, dev, n = Path(run), torch.device(device), env.n
     run.mkdir(parents=True, exist_ok=True)
     eyes, rec, pool = Eyes(dev, env.frame_hw, batch_size=n), Recorder(run, n, film, 1, 40), ThreadPoolExecutor(8)
     chunks, prog, asks, gk = Chunks(n, env.factors, seed), Program(n, jitter=jitter, neutral=env.factors[0] // 2, seed=seed), Asks(n, dev, env.frame_hw), Asks(n, dev, env.frame_hw)
     plan = Planner(n, chunks, samples, support=support, eps=eps, seed=seed, keep=keep)
+    if outcome is not None:
+        outcome.bind(plan, dyn)
+        outcome.start()
     start = np.array(start_pad(env.factors))
     pads, hist = np.tile(start, (n, 1)), np.tile(start, (2, n, 1))
     tok3 = foot3 = None
@@ -365,17 +368,22 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
     sides = ("left", "right", "top", "bottom")
     live = pointer is not None and not getattr(pointer, "instant", False)
     report = pointer.report if hasattr(pointer, "report") else (lambda i, what: None)
-    attempt = pointer.attempt if hasattr(pointer, "attempt") else (lambda phrase, kind, secs=0.0: None)
+    attempt = (lambda i, phrase, kind, secs=0.0: pointer.attempt(phrase, kind, secs, env=i)) if hasattr(pointer, "attempt") else (lambda i, phrase, kind, secs=0.0: None)
     same = pointer.same if hasattr(pointer, "same") else (lambda a, b: a == b)
     frames = env.step(pads).copy()
     d = env.dones()
-    tick, t0, last, started = 0, time.time(), time.time(), False
+    tick, t0, last, started = outcome.tick + 1 if outcome is not None else 0, time.time(), time.time(), False
+    first_tick = tick
     try:
         while time.time() - t0 < minutes * 60 and not (run / "STOP").exists():
             tel = env.telem() if watch is not None else None
             pads[d] = start
             hist[1] = pads
             env.send(pads)
+            if outcome is not None:
+                outcome.submitted(pads, env.late_actions() if hasattr(env, "late_actions") else np.zeros(n, bool), env.submitted_sequences() if hasattr(env, "submitted_sequences") else None)
+                if hasattr(env, "executed_actions"):
+                    hist[1] = env.executed_actions()
             jp = list(pool.map(jpeg, frames))
             patches, _ = eyes(frames)
             has &= ~d
@@ -470,9 +478,11 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     old = intent[i]
                     queue[i] = [x for x in (a[-1] if a[0] in ("goal", "edge", "program") and len(a) in (3, 4, 7) and isinstance(a[-1], list) else []) if isinstance(x, str) and x]
                     intent[i] = queue[i][0] if queue[i] else None
+                    if outcome is not None and old != intent[i]:
+                        outcome.boundary(i, tick, "replaced")
                     if not same(old, intent[i]):
-                        attempt(old, "replaced")
-                        attempt(intent[i], "tries")
+                        attempt(i, old, "replaced")
+                        attempt(i, intent[i], "tries")
                         iage[i] = 0
                     if a[0] == "program":
                         prog.set(i, a[1], len(a) > 2 and a[2])
@@ -567,11 +577,13 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                 if ground is not None:
                     iage += np.array([x is not None for x in intent]) & ~prog.active()
                     for i in np.flatnonzero(iage > 250):
+                        if outcome is not None:
+                            outcome.boundary(i, tick, "timeout")
                         report(i, f"gave up on '{intent[i]}' after 25 s")
-                        attempt(intent[i], "gave_up")
+                        attempt(i, intent[i], "gave_up")
                         queue[i] = queue[i][1:]
                         intent[i], iage[i] = (queue[i][0] if queue[i] else None), 0
-                        attempt(intent[i], "tries")
+                        attempt(i, intent[i], "tries")
                         if follow[i]:
                             has[i], follow[i] = False, False
                     want = np.array([x is not None for x in intent]) & ~prog.active() & ((~has | follow) if not fast else (edge < 0) | follow)
@@ -591,12 +603,14 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                             oat[i] = tick if omode[i] == 0 else oat[i]
                             olog(i, "ready", seen=int(a["t"]))
                         if a["done"]:
+                            if outcome is not None:
+                                outcome.boundary(i, tick, "reached")
                             report(i, f"the body reached '{intent[i]}'" + (" and ran the then-program" if prog.then[i] is not None else ""))
-                            attempt(intent[i], "reached", iage[i] / 10)
+                            attempt(i, intent[i], "reached", iage[i] / 10)
                             launch([i], "done")
                             queue[i] = queue[i][1:]
                             intent[i], follow[i], has[i], iage[i] = (queue[i][0] if queue[i] else None), False, False, 0
-                            attempt(intent[i], "tries")
+                            attempt(i, intent[i], "tries")
                             stats["reached"] += 1
                         elif a["visible"] or fast:
                             q = gk.map(i, *a["target"])
@@ -643,7 +657,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         fh.write(np.stack([(sense.p * 255).byte().cpu().numpy(), (sense.risk[:, 2] * 255).clamp(0, 255).byte().cpu().numpy()], 1).tobytes())
                     for i in np.flatnonzero(hit):
                         report(i, "Mario was hurt (the power meter dropped)")
-                        attempt(intent[i], "hurt")
+                        attempt(i, intent[i], "hurt")
                     stats["hurt"] = sense.hits
                 for i in np.flatnonzero(lift):
                     if tick % 10 == 0 or left[i] == 599:
@@ -663,6 +677,10 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                             if conf[j] >= 0.3 and far[j]:
                                 goal[i] = xy[j]
                                 stats["student"] = stats.get("student", 0) + 1
+                if outcome is not None:
+                    ex = [pointer.last[i][-1][3] if getattr(pointer, "last", None) and pointer.last[i] else "" for i in range(n)]
+                    with torch.no_grad():
+                        outcome.observe(tick, jp, intent, ex, d, cuts, tok3, prev, foot3, env.frame_times_ns() if hasattr(env, "frame_times_ns") else None)
                 idle = ~has & ~prog.active()
                 hold = np.zeros(n, bool)
                 if dodge and avoid and ground is not None:
@@ -713,7 +731,10 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     for i in np.flatnonzero((omode >= 0) & np.array([t is None for t in prog.then])):
                         oclose(i, "expired", why="death" if d[i] else "cleared")
                     stats["options"] = int((omode >= 0).sum())
+                owned = (has | hold) & ~prog.active()
                 prog(new)
+                if outcome is not None:
+                    outcome.commit(new, owned)
                 if plan.forced or prog.delays:
                     with open(run / "experiments.jsonl", "a") as fh:
                         for i, r in plan.forced:
@@ -769,7 +790,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                 time.sleep(max(0.0, slack))
             if time.time() - last >= 60:
                 last = time.time()
-                row = {"minutes": round((last - t0) / 60, 1), "tick": tick, "tps": round(tick * n / (last - t0), 1)} | stats
+                row = {"minutes": round((last - t0) / 60, 1), "tick": tick, "start_tick": first_tick, "tps": round((tick - first_tick) * n / (last - t0), 1)} | stats
                 if learner is not None:
                     row |= {"learner_steps": learner.steps, "learner_loss": round(learner.loss, 4)}
                     if save is not None:
@@ -785,6 +806,9 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     os.replace(run / "dyn.tmp", run / "dyn.pt")
                 if store is not None:
                     row["store_rows"] = store.rows
+                if outcome is not None:
+                    row |= outcome.stats()
+                    outcome.save()
                 if hasattr(env, "deadline_stats"):
                     row |= env.deadline_stats()
                 if pointer is not None and hasattr(pointer, "stats"):
@@ -795,6 +819,8 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     row |= pointer.s2.stats()
                 log(run, row)
             frames = env.recv().copy()
+            if outcome is not None and hasattr(env, "submitted_sequences"):
+                outcome.confirm(env.stats()["applied_action_seq"], env.executed_actions())
             d = env.dones()
     finally:
         for th in (learner, study):
@@ -806,4 +832,6 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
             rec.close(i, {"ticks": int(tick), "censored": True})
         rec.saver.shutdown()
         pool.shutdown()
-    return {"ticks": tick} | stats
+        if outcome is not None:
+            outcome.close()
+    return {"ticks": tick, "start_tick": first_tick} | stats

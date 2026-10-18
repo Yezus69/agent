@@ -352,6 +352,9 @@ class RtFleet:
     def executed_actions(self):
         return self._executed.copy()
 
+    def submitted_sequences(self):
+        return np.array([game._seq if game is not None else -1 for game in self.sims], np.int64)
+
     def frame_times_ns(self):
         return np.array([m["capture_ns"] for m in self._meta], np.int64)
 
