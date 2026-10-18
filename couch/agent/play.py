@@ -785,6 +785,8 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     os.replace(run / "dyn.tmp", run / "dyn.pt")
                 if store is not None:
                     row["store_rows"] = store.rows
+                if hasattr(env, "deadline_stats"):
+                    row |= env.deadline_stats()
                 if pointer is not None and hasattr(pointer, "stats"):
                     row |= pointer.stats()
                 if ground is not None:

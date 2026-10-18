@@ -340,6 +340,12 @@ class RtFleet:
         self._deadline = None
         return self.frames
 
+    def send(self, actions):
+        self.submit(actions)
+
+    def recv(self):
+        return self.step(None)
+
     def latency_ms(self):
         return self._latency.copy()
 

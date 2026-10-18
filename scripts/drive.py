@@ -40,7 +40,7 @@ class Route:
         self.clean = np.where(self.died, self.clean, np.maximum(self.clean, s))
         self.k0 = self.t if not self.rows else self.k0
         self.rows.append((tel["level"].astype(np.int16), np.stack([tel["x"], tel["y"], tel["z"]], 1).astype(np.float32), tel["health"].astype(np.int16), tel["action"].astype(np.uint32), st.astype(np.int16), np.array(has, bool),
-                          tel["cam"].astype(np.float32), tel["focus"].astype(np.float32), goal.detach().cpu().numpy().astype(np.float32)))
+                          *((tel["cam"].astype(np.float32), tel["focus"].astype(np.float32)) if "cam" in tel.dtype.names else (np.zeros((len(st), 3), np.float32),) * 2), goal.detach().cpu().numpy().astype(np.float32)))
         if len(self.rows) >= 3000:
             self.flush()
         if self.t % 50 == 0:
@@ -64,6 +64,7 @@ def main():
     ap.add_argument("--envs", type=int, default=6)
     ap.add_argument("--minutes", type=float, default=15.0)
     ap.add_argument("--hz", type=float, default=10.0)
+    ap.add_argument("--rt", type=int, default=0, help="play on the real-time fleet (the game never waits; a late pad holds the previous one) instead of the paced lock-step fleet")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--tokens", default="/home/yezus/agent/runs/n5/start.pt")
     ap.add_argument("--heads", default=HEADS)
@@ -110,6 +111,7 @@ def main():
     ap.add_argument("--reader", default="/home/yezus/agent/runs/k1/hud/reader_v8.pt")
     a = ap.parse_args()
     from couch.adapter.fleet import make
+    from couch.adapter.sm64_rt import RtFleet
     from couch.agent.hud import Reader
     from couch.agent.motor import Dyn, Flow, Foot, Head, Labels, Learner, Proposer, Store, Study
     from couch.agent.policy import grow
@@ -126,7 +128,8 @@ def main():
     (run / "STOP").unlink(missing_ok=True)
     cfg = load("sm64")
     buttons = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
-    env = make(a.envs, run / "sims", a.seed, shards=min(8, a.envs), buttons=buttons, gpus=tuple(int(g) for g in a.gpus.split(",")))
+    gpus = tuple(int(g) for g in a.gpus.split(","))
+    env = RtFleet(a.envs, run / "sims", a.seed, tick_hz=a.hz, buttons=buttons, gpus=gpus) if a.rt else make(a.envs, run / "sims", a.seed, shards=min(8, a.envs), buttons=buttons, gpus=gpus)
     s2 = route = ground = writer = None
     try:
         tokens = Tokens().to(dev)
@@ -185,11 +188,11 @@ def main():
             from couch.agent.sense import load as load_sense
             sense = load_sense(a.hurt_head, a.danger_head, a.envs, dev)
         route = Route(run, a.envs)
-        out = drive(env, run, a.minutes, tokens, foot, flow, dyn, pointer, labels, learner, seed=a.seed, film=a.film, hz=a.hz, watch=route, save=run / "dyn.pt" if a.learn and not a.study else None, still=bool(a.still),
+        out = drive(env, run, a.minutes, tokens, foot, flow, dyn, pointer, labels, learner, seed=a.seed, film=a.film, hz=0.0 if a.rt else a.hz, watch=route, save=run / "dyn.pt" if a.learn and not a.study else None, still=bool(a.still),
                     store=store, reader=reader, study=study, ground=ground, dodge=bool(a.dodge), avoid=bool(a.avoid), samples=a.samples, support=a.support, afloat=tuple(b for b in a.afloat.split(",") if b), eps=a.eps, jitter=a.jitter, sense=sense, keep=a.keep, fast=a.fast, student=student, starm=starm, options=opts)
         if pointer is not None:
             json.dump(pointer.answers, open(run / "answers.json", "w"), default=str)
-        res = out | {"best_stage": route.best.tolist(), "before_death": route.clean.tolist(), "died": route.died.tolist(), "stars": route.stars.tolist(), "star_events": route.events}
+        res = out | ({"deadline": env.deadline_stats()} if a.rt else {}) | {"best_stage": route.best.tolist(), "before_death": route.clean.tolist(), "died": route.died.tolist(), "stars": route.stars.tolist(), "star_events": route.events}
         json.dump(res, open(run / "meta.json", "w"), indent=1)
         print(json.dumps(res), flush=True)
     finally:
