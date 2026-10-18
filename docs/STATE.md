@@ -5,6 +5,22 @@ Everything before 2026-10-16 (runs n1-n8, M1, M2, the credit defect, gates, pane
 afternoon's state (route runs dv1-dv6, swimming, practice, the distilled head) at ce82d6e. Older history by tag.
 
 ## Start here (next session)
+2026-10-18 (owner: "95% of a $200 Codex plan and NO star: we are hyper-optimizing scaffolding, the agent is not learning;
+RL is the missing ingredient, not off-the-shelf; work as ONE research team with Fable 5.1 and GPT-6 Astra"). A research
+team (3 Fable 5.1 + 2 GPT-6 Astra via `codex exec`, Opus coordinating) was formed; everything is under runs/rl/ (untracked):
+BRIEF.md (mission, rules, facts), memos/ (round 1 study, round 2 working session: 13 memos), LOG.md, design/DESIGN.md (the
+joint design of record: decision record D1-D10), design/INTERFACES.md (+ INTERFACE_CHANGES.md), build/<component>/ (built,
+independently verified and fixed: policy = belief/proposal/selector/V on Dyn with exact selection likelihoods and the
+attempt-level learner; harness = TaskFleet/ledger/store columns/transition detector; verifier = temporal evidence +
+admission; eval_contract = real-time driver/validator; eval_score = curves/sheets/funnel/constants ledger). Key measured
+facts: the local Qwen cannot verify outcomes (course entry 84.8%, plank 49.3%, rim 90.3% precision); Luna can (98.2% /
+75.0% / 100% on the same sealed sets, 507 calls); the live screen-side transition detector caught 57/57 fades, 9/9 course
+entries; groups are optional (a state critic removes 12.7-18% of outcome variance, natural groups 0-5.7%); thinker off, the
+agent has ~0 supply past course entry, so the first curve is family A (re-enter the course) on the lock-step fleet.
+DeepSeek-V4.1's lesson adopted: standard algorithms, the verifiable task pipeline is the product. The team used ~2% of a
+Codex week. Next gates: E1 integration smoke -> G0 (thinker-off supply + natural-rate admission audit of family A) -> R1
+(first controlled learning curve) or R1' (teacher-in-the-loop RL with Luna/Qwen candidates, evaluated thinker off).
+
 NIGHT 2026-10-17 (20:30): ZERO stars. Where bodies stop, measured (runs/hands/understand2/*, five analysts + a critic who
 re-ran every claim; telemetry for scoring only): the gate to every Bob-omb Battlefield star is the wooden plank bridge.
 f3: 87 bridge attempts, 15 crossed, 49 fell off the side; f4: 17 crossed, 34 fell. Of ~76 real plank falls in f1+f3, our
