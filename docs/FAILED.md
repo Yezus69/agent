@@ -204,6 +204,20 @@ fleets (x2) lose bodies to Lakitu's opening dialog (no A on land): let experimen
 - **Slice-1 learner under pure arms; slice-2 latent planner** (10-04) — held-pad pick + AWR + sigma collapsed to one pad
   per env within minutes; slice 2's model failed its pre-registered G-MODEL gate, never merged.
 
+- **Thinker-off outcome RL on course re-entry (R1, 10-18 morning, runs/rl/exp/r1, ~4 GPU-h + a night of team design)** —
+  the VLM was taken out of the loop for a clean evaluation, so the only stage with supply was re-entering the course from the
+  painting room, which the prior already did 83-95%; 0/144 body-cycles reached the castle door alive, 0 bridge crossings.
+  No evidence either way; the learner also had five defects found after the run (runs/rl/design/R1_DIAGNOSIS.md). Rule:
+  train where the agent fails AND sometimes succeeds, with the thinker and grounder in.
+- **VLM + RL pilot: outcome-trained selector over the hands' chunks (r1, 10-18 16:48-17:49, runs/vrl/exp/r1, 12 bodies,
+  6 L / 6 P, Sol/Astra thinker, Luna v2 clip judge, ~12% of a Codex week)** — 2,550 thinker-intent attempts, 82 paired
+  updates per arm; the selector never left its prior (native chunk 0.901 in every region, KL(final || behaviour) 0.0002,
+  value BCE at chance), L and P identical in play. Causes: the native planner re-plans every ~2 ticks and the 95/5 continue
+  prior mirrors it, so one attempt's return was spread over ~50 two-tick segments (the per-tick regime above); ~40% of
+  intents are vague ("open grass beyond X") and were judged achieved by walking about half the time (live precision 0.86 on
+  concrete intents, ~0.55 overall); L saw ~2 min of plank in the hour. Frozen test stopped at 13 min (nothing to test).
+  Revisit with 1 s credit windows, a neutral continue decision, concrete-destination intents, and hours of course exposure.
+
 ## System 2 and VLMs
 - **Progress from stills or short clips** (09-19 R3a/b, 09-22, 09-28, 10-03) — 27B route stage Spearman -0.54, pairwise
   -0.35 (order consistency 0.61); clip "higher or lower" balanced accuracy 0.45; per-frame name-then-rank 0.55; Luna

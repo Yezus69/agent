@@ -5,6 +5,20 @@ Everything before 2026-10-16 (runs n1-n8, M1, M2, the credit defect, gates, pane
 afternoon's state (route runs dv1-dv6, swimming, practice, the distilled head) at ce82d6e. Older history by tag.
 
 ## Start here (next session)
+AFTERNOON 2026-10-18 (owner: "RL with what we already had like VLM could work"; "rely on Astra, and Fable if needed"; work as
+one team). VLM + RL team under runs/vrl/ (BRIEF.md, LOG.md = the team's running record, memos/, design/DESIGN.md + RUN2.md):
+GPT-6 Astra leads research and builds, Fable 5.1 owns evidence/verification/evaluation, Opus operates. Measured: Luna as the
+PLAYING thinker fails supply even with the grounder (v0: 4/12 bodies in the course in 60 min, 0.6 bridge attempts per
+body-hour vs f5's 7.4; it walks back out of the lobby), at ~0.1 pp of the weekly window per body-hour; Sol+Astra lanes cost
+~0.9-1.2 pp per body-hour. Luna as the JUDGE works with the v2 prompt (13 ordered frames incl. a before frame -3 s, explicit
+already_true / vague fields, "entering counts"): blind audit 43/45 achieved correct, live 0.86 on concrete intents, but
+vague intents ("open grass beyond X", ~40% of live intents) get paid by walking. `drive.py --rt 1` plays on the real-time
+fleet (0.46% late decisions with the full agent). `--outcome` (couch/agent/outcome.py, commit 86bedcb) trains a selector
+over the hands' candidate chunks from verified thinker intents with exact propensities and an L/P placebo in one fleet.
+First pilot r1 (60 min): a null, see FAILED (credit spread over 2-tick segments; vague-intent rewards; 2 min of plank).
+Next: run 2 per runs/vrl/design/RUN2.md (Astra): 1 s credit windows, neutral continue decision, concrete-destination
+intents, longer course exposure; needs the owner's budget decision (meter 21% at 18:00, resets 2026-10-25).
+
 2026-10-18 (owner: "95% of a $200 Codex plan and NO star: we are hyper-optimizing scaffolding, the agent is not learning;
 RL is the missing ingredient, not off-the-shelf; work as ONE research team with Fable 5.1 and GPT-6 Astra"). A research
 team (3 Fable 5.1 + 2 GPT-6 Astra via `codex exec`, Opus coordinating) was formed; everything is under runs/rl/ (untracked):
