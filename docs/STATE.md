@@ -5,6 +5,25 @@ Everything before 2026-10-16 (runs n1-n8, M1, M2, the credit defect, gates, pane
 afternoon's state (route runs dv1-dv6, swimming, practice, the distilled head) at ce82d6e. Older history by tag.
 
 ## Start here (next session)
+NIGHT 2026-10-17 (20:30): ZERO stars. Where bodies stop, measured (runs/hands/understand2/*, five analysts + a critic who
+re-ran every claim; telemetry for scoring only): the gate to every Bob-omb Battlefield star is the wooden plank bridge.
+f3: 87 bridge attempts, 15 crossed, 49 fell off the side; f4: 17 crossed, 34 fell. Of ~76 real plank falls in f1+f3, our
+own forced experiment chunks caused 19 (a forced chunk triples the 1 s walk-off hazard: f1 0.36 vs 0.13, f3 0.35 vs 0.20,
+f4 0.41 vs 0.14, holds with the danger flag off), Goomba knockback 15, off-plank steps 17, thinker-allowed jumps 9. Of 53
+bridge-top visits 47-49 end back on the low field; fence jumps cross 25/35 when Mario already moves toward the fence vs
+3/28 away. The ditch lift: 133 top rides, 35 get-offs (51% from the east edge vs 13% elsewhere; often no goal in the 0.6 s
+at the top). The Chomp post: 6 bodies ever within 300 units, one 1-tick stand on top (f3 b11), 0 ground pounds within
+1,321 units in any run. Two wiring defects, fixed in 07a534b: a go answer's 1-tick "then" replaced the thinker's A-then-Z
+program (f3 b11 on the stake top), and Z exists on dry ground only inside thinker programs (the then-program on arrival is
+now the pound's channel). Results tonight: the 10 Hz step student made no difference in play (f4 within-run A/B at 60
+game-min: falls 162 vs 164 per course-hour, CI [-26, 23]); a ledge-fall sense from P(stand) failed its forced-row gate on the
+plank (FAILED; the foot head's airborne class is right 45% of the time); hops fired at once fail (randomized delay: 2-3% vs
+10-17% after 10-15 ticks in f3 AND f4; they leave at running speed, 25% while airborne) -> the maneuver bandit
+(`--bandit`, Thompson over hop delay / hold / run-up, lifetime counts runs/hands/bandit/life.json seeded from f3).
+Running: f5 from 20:27 for 150 min (runs/hands/f5/PREREG.md): f4's dyn and notebook, eps 0.03 without the danger boost,
+the bandit, the then/program fix, student off. Next: the plank (a consequence model that predicts walk-offs from forced
+rows did not pass; Goombas on the plank), the lift dismount, a learned arrival signal so the fast loop retires targets.
+
 EVENING 2026-10-17 (after the owner's question "why can't it just play?"): the answer was that nothing turned outcomes into
 better decisions and the 10 Hz hands could not see the screen; understanding ran at 0.1 Hz. The FAST STEP LOOP (commit
 7f1d578, `--fast 2`) puts the local VLM's eyes into the fast loop: Qwen3.6 on the PRO 5000 answers each body's next step as

@@ -384,6 +384,12 @@ fleets (x2) lose bodies to Lakitu's opening dialog (no A on land): let experimen
   often per tick as a standing one (pad neutral on 54% of the 1.5 s before a hit vs 76% overall). Never-idle buys progress
   per hour, not fewer hits per hour: score hits and deaths per unit of progress. BIASED (pre-fix diag runs summit1 before
   019ef60, entry1/fight1 before 501af15): s1's "median 32 px from the pointed pixel" and harm's 97-hit diag set.
+- **A 10 Hz step student in the fast loop** (10-17 night, `runs/hands/student`, f4 within-run A/B, 6 vs 6 bodies, 60
+  game-min) — a FiLM net distilled from 80k of the local VLM's step answers (22 px from them, the VLM's own noise 17-19 px;
+  jump AUC 0.96) re-pointed the step every tick and overrode 84% of held steps: falls 162 vs 164 per course-hour (CI
+  [-26, 23]), hits 50 vs 60 n.s., upper-field ticks equal at 50 min (permutation p 0.998; the 30-min gap was one body
+  split, reproduced by the same split in f1). Its steps were steadier (median 3.2 vs 7.2 px per tick) and changed nothing:
+  the falls are not step jitter. Kept off; revisit only when the VLM leaves the loop.
 - **A ledge-fall sense from P(stand) on fall-rich play** (10-17 night, `runs/hands/fall/`, offline forced-row gate, 99
   telemetry falls from standing-start forced chunks in f1/f3/m7/x2, 38 bodies) — Dyn's channel 2 relabelled stand-only and
   fine-tuned 5 min on f1+f3 (bodies fall off the wooden bridge in 56% of f3's crossings): gap 0.020 [0.007, 0.044] vs the
