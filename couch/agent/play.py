@@ -309,7 +309,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
     return {"lives": lives, "ticks": tick}
 
 
-def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, store=None, reader=None, study=None, ground=None, dodge=False, avoid=False, support=0.0, afloat=(), eps=0.0, jitter=0, harm=None, sense=None, keep=0.0, fast=0, student=None, starm=None, bandit=None, options=None, device="cuda"):
+def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, store=None, reader=None, study=None, ground=None, dodge=False, avoid=False, support=0.0, afloat=(), eps=0.0, jitter=0, harm=None, sense=None, keep=0.0, fast=0, student=None, starm=None, options=None, device="cuda"):
     from couch.agent.motor import Asks, Chunks, Planner, Program, Ring, onehot, subgoal
     run, dev, n = Path(run), torch.device(device), env.n
     run.mkdir(parents=True, exist_ok=True)
@@ -328,7 +328,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
     intent, follow, haz, hlive, hage = [None] * n, np.zeros(n, bool), torch.zeros(n, 8, 2, device=dev), torch.zeros(n, 8, device=dev), np.zeros(n, int)
     qpt, queue, iage = torch.zeros(n, 2, device=dev), [[] for _ in range(n)], np.zeros(n, int)
     arm, armrng, hopto = np.ones(n, int), np.random.default_rng(seed + 41), np.zeros(n, int)
-    pending, mids, vec, arms_of, seen = [], {}, {}, {}, {}
+    pending, mids, vec = [], {}, {}
     MODES = ("ready", "uniform", "current")
     omode, oat, oarm, oready, omove, ointent, owait = np.full(n, -1), np.full(n, -1), np.zeros(n, int), np.zeros(n, bool), [None] * n, [None] * n, []
 
@@ -608,17 +608,13 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                                 g, r = int(round(np.sqrt(env.factors[0]))), max(abs(dx), abs(dy), 1e-6)
                                 cell = (g // 2 + int(round(-dy / r * (g // 2)))) * g + (g // 2 + int(round(dx / r * (g // 2))))
                                 hold, double = int(armrng.integers(3, 11)), bool(armrng.random() < 0.1)
-                                barm = None
-                                if bandit is not None:
-                                    (da, dr), (ha, hr), (ra, rr) = bandit.pick("hop_delay"), bandit.pick("hop_hold"), bandit.pick("hop_runup")
-                                    hold, barm = bandit.arms["hop_hold"][ha], (da, ha, ra, dr or hr or rr)
                                 hop = np.zeros((hold + 4 + (hold + 4 if double else 0), len(env.factors)), np.int64)
                                 hop[:, 0], hop[:hold, 1 + names.index("A")] = cell, 1
                                 if double:
                                     hop[hold + 4:2 * hold + 4, 1 + names.index("A")] = 1
-                                prog.set(i, hop, delay=bandit.arms["hop_delay"][barm[0]] if barm else None, lead=cell if barm and bandit.arms["hop_runup"][barm[2]] else None)
+                                prog.set(i, hop)
                                 has[i], follow[i] = False, False
-                                mids[i] = ("hop", intent[i], prog.lastdelay[i], hold, double, barm)
+                                mids[i] = ("hop", intent[i], prog.lastdelay[i], hold, double)
                                 stats["hops"] = stats.get("hops", 0) + 1
                                 continue
                             if q is not None and has[i] and edge[i] < 0 and not fast:
@@ -732,8 +728,6 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     src, phrase, dl, *extra = mids.pop(i, ("program", intent[i], prog.lastdelay[i]))
                     if ground is not None and phrase and dl >= 0:
                         mid = f"{i}:{tick}"
-                        if bandit is not None and src == "hop" and len(extra) > 2 and extra[2]:
-                            arms_of[mid] = extra[2]
                         pending += [(tick + 20, i, mid, phrase, 2), (tick + 100, i, mid, phrase, 10)]
                         with open(run / "experiments.jsonl", "a") as fh:
                             fh.write(json.dumps({"kind": "maneuver", "env": int(i), "tick": tick, "source": src, "intent": phrase, "delay": int(dl)} | ({"hold": extra[0], "double": extra[1]} if extra else {})) + "\n")
@@ -745,16 +739,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     if vs:
                         with open(run / "experiments.jsonl", "a") as fh:
                             for mid, stage, yes in vs:
-                                fh.write(json.dumps({"kind": "check", "mid": mid, "stage": stage, "yes": yes} | ({"arm": list(arms_of[mid])} if mid in arms_of else {})) + "\n")
-                                if bandit is not None and mid in arms_of:
-                                    seen.setdefault(mid, []).append(yes)
-                                    if len(seen[mid]) == 2:
-                                        (da, ha, ra, _), v = arms_of.pop(mid), seen.pop(mid)
-                                        if None not in v:
-                                            bandit.update("hop_delay", da, all(v))
-                                            bandit.update("hop_hold", ha, all(v))
-                                            bandit.update("hop_runup", ra, all(v))
-                                            stats["bandit_updates"] = stats.get("bandit_updates", 0) + 1
+                                fh.write(json.dumps({"kind": "check", "mid": mid, "stage": stage, "yes": yes}) + "\n")
                 wasprog &= prog.active()
                 if labels is not None:
                     labels.step(flow, tok3, prev, f, torch.as_tensor(new, device=dev), torch.as_tensor(d, device=dev))

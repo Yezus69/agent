@@ -384,6 +384,13 @@ fleets (x2) lose bodies to Lakitu's opening dialog (no A on land): let experimen
   often per tick as a standing one (pad neutral on 54% of the 1.5 s before a hit vs 76% overall). Never-idle buys progress
   per hour, not fewer hits per hour: score hits and deaths per unit of progress. BIASED (pre-fix diag runs summit1 before
   019ef60, entry1/fight1 before 501af15): s1's "median 32 px from the pointed pixel" and harm's 97-hit diag set.
+- **A context-free Thompson bandit over hop timing** (10-17 night, f5, 150 min, `--bandit`, seeded with f3's randomized
+  hops) — arms: firing delay 0-15 ticks, A hold 3-9, run-up (stop or run toward the step); success = the grounder sees
+  Mario at the intended place at +2 s and +10 s. Thompson picks 10.6% (379 hops) vs its own uniform picks 10.7% (355); f3/f4
+  random delays 9.9% / 6.4%. The randomized delay effect is real (hops fired at once 2-3% vs 10-17% after 10-15 ticks, f3
+  and f4: they leave at running speed, 25% while airborne) but one table for all situations cannot use it: water hops,
+  lift dismounts and fence jumps want different timing. Removed from the tree; the counts are in runs/hands/bandit/.
+  Timing must be learned conditioned on the state (a head on Dyn's latent, trained on randomized rows only).
 - **A 10 Hz step student in the fast loop** (10-17 night, `runs/hands/student`, f4 within-run A/B, 6 vs 6 bodies, 60
   game-min) — a FiLM net distilled from 80k of the local VLM's step answers (22 px from them, the VLM's own noise 17-19 px;
   jump AUC 0.96) re-pointed the step every tick and overrode 84% of held steps: falls 162 vs 164 per course-hour (CI

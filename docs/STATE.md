@@ -20,9 +20,23 @@ game-min: falls 162 vs 164 per course-hour, CI [-26, 23]); a ledge-fall sense fr
 plank (FAILED; the foot head's airborne class is right 45% of the time); hops fired at once fail (randomized delay: 2-3% vs
 10-17% after 10-15 ticks in f3 AND f4; they leave at running speed, 25% while airborne) -> the maneuver bandit
 (`--bandit`, Thompson over hop delay / hold / run-up, lifetime counts runs/hands/bandit/life.json seeded from f3).
-Running: f5 from 20:27 for 150 min (runs/hands/f5/PREREG.md): f4's dyn and notebook, eps 0.03 without the danger boost,
-the bandit, the then/program fix, student off. Next: the plank (a consequence model that predicts walk-offs from forced
-rows did not pass; Goombas on the plank), the lift dismount, a learned arrival signal so the fast loop retires targets.
+f5 (20:27-22:57, runs/hands/f5/PREREG.md + amendment): eps 0.03 without the danger boost -> bridge crossings 47% of
+attempts (103 vs 116 falls; f4 33%, f3 17%), every body crossed; castle entry slow (10 thinker failures in the first 5 min,
+bodies in the course at 4-74 min) so Chomp-zone time stayed low (384 ticks); 0 pounds, 0 stars, 56 deaths. The bandit gave
+nothing (FAILED) and was removed. A design panel (runs/hands/panel/panel.json: model-based descent forecast, maneuvers as
+options, fast perception) and its judge found the real blocker for the post: in fast mode a go's then-program fired only on
+the grounder's done (0 of 191 post intents in f5), because the grounder's step replaces the go point. Fixed by ARMED
+OPTIONS (commit 7c36335, `--options 0.5,0.25,0.25`): ready (the step prompt also asks whether Mario is at the spot where
+the thinker's expected move begins) / uniform (random tick, yoked) / current, all logged; reviewed by three critics and
+run end to end on CPU. Of 21 Chomp-zone arrivals 18 came up the lift, 3 over the bridge.
+STOPPED at 23:00 on budget: the Codex weekly window is at 95% (resets 2026-10-24 15:40; the account has paid credits).
+12-body fleets burn ~10% of the weekly window per hour. Ready to run when the owner decides:
+1. p1, the post diagnostic (diagnostic only: diag binary, 12 bodies placed 300-500 units from the stake, options on, 45
+   game-min): `~/venvs/gpu/bin/python runs/hands/options/post_diag.py` (pre-registered in runs/hands/options/PREREG_p1.md;
+   dry-tested on CPU with runs/hands/options/dry_post.py). ~8% of a weekly window.
+2. If it passes: f6, natural play = f5's command + `--options 0.8,0.2,0` (kill at 40 min as f5).
+Also open: grounder prompts say "Mario" (the brief's avatar field is unused: needed for other games); lift dismount
+position; Goombas on the plank; a timing head conditioned on state.
 
 EVENING 2026-10-17 (after the owner's question "why can't it just play?"): the answer was that nothing turned outcomes into
 better decisions and the 10 Hz hands could not see the screen; understanding ran at 0.1 Hz. The FAST STEP LOOP (commit
