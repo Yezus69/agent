@@ -384,6 +384,13 @@ fleets (x2) lose bodies to Lakitu's opening dialog (no A on land): let experimen
   often per tick as a standing one (pad neutral on 54% of the 1.5 s before a hit vs 76% overall). Never-idle buys progress
   per hour, not fewer hits per hour: score hits and deaths per unit of progress. BIASED (pre-fix diag runs summit1 before
   019ef60, entry1/fight1 before 501af15): s1's "median 32 px from the pointed pixel" and harm's 97-hit diag set.
+- **A ledge-fall sense from P(stand) on fall-rich play** (10-17 night, `runs/hands/fall/`, offline forced-row gate, 99
+  telemetry falls from standing-start forced chunks in f1/f3/m7/x2, 38 bodies) — Dyn's channel 2 relabelled stand-only and
+  fine-tuned 5 min on f1+f3 (bodies fall off the wooden bridge in 56% of f3's crossings): gap 0.020 [0.007, 0.044] vs the
+  0.03 bar; on the plank itself no better than the current dry channel (residual 0.648 vs 0.662). A self-sensed fall label
+  is not available: when the foot head says p_air > 0.5, Mario is airborne only 45% of the time (precision 1-6% vs
+  telemetry falls). Side result, not pre-registered: stand-only ranks WATER ENTRIES far better (riskiest quartile 68% vs
+  47%, residual 0.81 vs 0.65; model runs/hands/fall/dyn_stand.pt) and needs its own A/B.
 - **A learned support cost at a hand-set weight** (10-17, `runs/hands/sup_ab*`, thinker off, 8 bodies x 20 min per arm) —
   Dyn's channel 2 trained by Study on the foot head's P(stand) k ticks ahead (held-out AUC 0.888 vs 0.784 with shuffled
   pads), planner cost 40 x (1 - P(stand) over the chunk's last 5 ticks): water share 96% vs 50% without (8/8 vs 6/8 bodies
