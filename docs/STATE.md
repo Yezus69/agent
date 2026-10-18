@@ -20,6 +20,16 @@ agent has ~0 supply past course entry, so the first curve is family A (re-enter 
 DeepSeek-V4.1's lesson adopted: standard algorithms, the verifiable task pipeline is the product. The team used ~2% of a
 Codex week. Next gates: E1 integration smoke -> G0 (thinker-off supply + natural-rate admission audit of family A) -> R1
 (first controlled learning curve) or R1' (teacher-in-the-loop RL with Luna/Qwen candidates, evaluated thinker off).
+Morning 2026-10-18 results: E1 integration passed (exact selection likelihoods, 0 set mismatches, bit-exact resume, real-time
+2-body validation). G0 (runs/rl/exp/g0, thinker off, frozen prior + pointer head + search): 35 course entries = 1.51/body-hour vs 0
+for both controls (old thinker-off 0.03); only 6/16 are first entries from a new game (3 bodies in 2-3 min), the rest painting-room
+re-entries after deaths (RESULT.md). G0b (48 bodies, new seed): 169 entries, 32/48 bodies. Family A's two-evidence verifier (live
+fade detector kind + Luna six-image verdict) ADMITTED on the pooled natural-rate audit: 204/204 precision (lower 0.979), recall
+0.877, 0 false positives, 38 bodies, 986 sheets reviewed blind (record pooled-7827c2f2feb7b5d6ec10a179). Luna alone would have paid
+7 act-select->course-start fades; the detector kind stopped them. R1 (runs/rl/exp/r1, PREREG.md) started 09:11: the first run in
+the project where verified outcomes train the policy (L, 24 envs) against a placebo lineage (P, 24 envs, outcomes permuted), 30-min
+cycles to 1,000 resolved course attempts or 4 GPU-hours (operator.sh), then frozen-checkpoint cells on the real-time adapter
+(C0/250/500/1000 x L/P/F, thinker off). Codex use so far today ~3% of a week.
 
 NIGHT 2026-10-17 (20:30): ZERO stars. Where bodies stop, measured (runs/hands/understand2/*, five analysts + a critic who
 re-ran every claim; telemetry for scoring only): the gate to every Bob-omb Battlefield star is the wooden plank bridge.
