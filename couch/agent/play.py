@@ -572,13 +572,13 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                                 hold, double = int(armrng.integers(3, 11)), bool(armrng.random() < 0.1)
                                 barm = None
                                 if bandit is not None:
-                                    (da, dr), (ha, hr) = bandit.pick("hop_delay"), bandit.pick("hop_hold")
-                                    hold, barm = bandit.arms["hop_hold"][ha], (da, ha, dr or hr)
+                                    (da, dr), (ha, hr), (ra, rr) = bandit.pick("hop_delay"), bandit.pick("hop_hold"), bandit.pick("hop_runup")
+                                    hold, barm = bandit.arms["hop_hold"][ha], (da, ha, ra, dr or hr or rr)
                                 hop = np.zeros((hold + 4 + (hold + 4 if double else 0), len(env.factors)), np.int64)
                                 hop[:, 0], hop[:hold, 1 + names.index("A")] = cell, 1
                                 if double:
                                     hop[hold + 4:2 * hold + 4, 1 + names.index("A")] = 1
-                                prog.set(i, hop, delay=bandit.arms["hop_delay"][barm[0]] if barm else None)
+                                prog.set(i, hop, delay=bandit.arms["hop_delay"][barm[0]] if barm else None, lead=cell if barm and bandit.arms["hop_runup"][barm[2]] else None)
                                 has[i], follow[i] = False, False
                                 mids[i] = ("hop", intent[i], prog.lastdelay[i], hold, double, barm)
                                 stats["hops"] = stats.get("hops", 0) + 1
@@ -603,7 +603,6 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                             gk.seed(i)
                             ground.ask(i, tick, frames[i], intent[i] if want[i] else None)
                 ring.step(tick, tok3[:, -1], foot3[:, -1])
-                bodyeps = None
                 if sense is not None:
                     hit = sense.step(torch.from_numpy(frames).to(dev), tok3, foot3, torch.as_tensor(d, device=dev)).cpu().numpy()
                     with open(run / "sense.bin", "ab") as fh:
@@ -612,7 +611,6 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         report(i, "Mario was hurt (the power meter dropped)")
                         attempt(intent[i], "hurt")
                     stats["hurt"] = sense.hits
-                    bodyeps = np.where((sense.risk[:, 2] > 0.1).cpu().numpy(), min(0.5, 5 * eps), eps)
                 for i in np.flatnonzero(lift):
                     if tick % 10 == 0 or left[i] == 599:
                         with lock, torch.no_grad():
@@ -660,7 +658,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     with lock, torch.no_grad():
                         fr = frame[idx] & ~lift[idx]
                         new[idx] = plan(dyn, idx, tok3[idx], prev[idx], foot3[idx], aim[idx], psi[idx] if fr.any() else None, fr, gtok[idx], gfoot[idx], np.where(hold[idx, None], False, use[idx]),
-                                        haz=(haz[idx], keep[idx]) if keep is not None else None, hold=hold[idx], risk=risk, eps=bodyeps[idx] if bodyeps is not None else None)
+                                        haz=(haz[idx], keep[idx]) if keep is not None else None, hold=hold[idx], risk=risk)
                     stats["plans"] += len(idx)
                 if pointer is not None and live:
                     new[idle & ~hold] = start
@@ -698,10 +696,11 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                                 if bandit is not None and mid in arms_of:
                                     seen.setdefault(mid, []).append(yes)
                                     if len(seen[mid]) == 2:
-                                        (da, ha, _), v = arms_of.pop(mid), seen.pop(mid)
+                                        (da, ha, ra, _), v = arms_of.pop(mid), seen.pop(mid)
                                         if None not in v:
                                             bandit.update("hop_delay", da, all(v))
                                             bandit.update("hop_hold", ha, all(v))
+                                            bandit.update("hop_runup", ra, all(v))
                                             stats["bandit_updates"] = stats.get("bandit_updates", 0) + 1
                 wasprog &= prog.active()
                 if labels is not None:

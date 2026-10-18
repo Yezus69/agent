@@ -173,7 +173,7 @@ def main():
         bandit = None
         if a.bandit:
             from couch.agent.motor import Bandit
-            bandit = Bandit(a.bandit, {"hop_delay": [0, 3, 6, 9, 12, 15], "hop_hold": [3, 5, 7, 9]}, seed=a.seed)
+            bandit = Bandit(a.bandit, {"hop_delay": [0, 3, 6, 9, 12, 15], "hop_hold": [3, 5, 7, 9], "hop_runup": [0, 1]}, seed=a.seed)
         if a.student:
             from couch.agent.student import load as load_student
             from couch.agent.words import Words

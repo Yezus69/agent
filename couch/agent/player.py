@@ -434,7 +434,8 @@ class Player:
         act = a["action"]
         text = self.describe(a)
         intent = [str(x).strip()[:120] for x in (a.get("intents") or [])[:3] if str(x).strip()] if isinstance(a.get("intents"), list) else []
-        then = program(act.get("then") or (act.get("program") if act["kind"] == "go" else None) or [], self.buttons, self.factors)
+        cands = [program(x, self.buttons, self.factors) for x in (act.get("then"), act.get("program") if act["kind"] == "go" else None) if x]
+        then = next((c for c in cands if len(c) and c[:, 1:].any()), cands[0] if cands else program([], self.buttons, self.factors))
         reps = min(8, max(1, int(act.get("cycles") or 1)))
         if act["kind"] == "go" and reps > 1 and len(then):
             gap = np.array([[then[-1, 0]] + [0] * (len(self.factors) - 1)], np.int64)

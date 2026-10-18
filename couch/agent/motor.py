@@ -390,11 +390,11 @@ class Program:
         self.queue, self.then, self.pos, self.loop, self.ran, self.cap = [None] * n, [None] * n, np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), cap
         self.jitter, self.neutral, self.rng, self.delays, self.lastdelay = jitter, neutral, np.random.default_rng(seed + 17), [], np.full(n, -1)
 
-    def set(self, i, pads, cycles=1, delay=None):
+    def set(self, i, pads, cycles=1, delay=None, lead=None):
         if (self.jitter or delay is not None) and len(pads) and int(cycles) <= 1 and pads[:, 1:].any():
             d = int(self.rng.integers(0, self.jitter + 1)) if delay is None else int(delay)
             wait = np.zeros((d, pads.shape[1]), pads.dtype)
-            wait[:, 0] = self.neutral
+            wait[:, 0] = self.neutral if lead is None else lead
             pads = np.concatenate([wait, pads], 0)
             self.delays.append((i, d))
             self.lastdelay[i] = d
