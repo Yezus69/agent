@@ -367,14 +367,32 @@ def subgoal(dyn, tok3, foot3, prev, ring, i, gtok, gfoot, near=40):
     return mt[j], mf[j]
 
 
+class Bandit:
+    def __init__(self, path, arms, seed=0, explore=0.2):
+        self.path, self.arms, self.rng, self.explore = Path(path), arms, np.random.default_rng(seed + 53), explore
+        self.n = json.loads(self.path.read_text()) if self.path.exists() else {}
+
+    def pick(self, key):
+        if self.rng.random() < self.explore:
+            return int(self.rng.integers(len(self.arms[key]))), True
+        s = self.n.get(key, {})
+        draw = [self.rng.beta(1 + s.get(str(a), [0, 0])[0], 1 + s.get(str(a), [0, 0])[1]) for a in range(len(self.arms[key]))]
+        return int(np.argmax(draw)), False
+
+    def update(self, key, arm, ok):
+        c = self.n.setdefault(key, {}).setdefault(str(arm), [0, 0])
+        c[0 if ok else 1] += 1
+        self.path.write_text(json.dumps(self.n))
+
+
 class Program:
     def __init__(self, n, cap=300, jitter=0, neutral=12, seed=0):
         self.queue, self.then, self.pos, self.loop, self.ran, self.cap = [None] * n, [None] * n, np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), cap
         self.jitter, self.neutral, self.rng, self.delays, self.lastdelay = jitter, neutral, np.random.default_rng(seed + 17), [], np.full(n, -1)
 
-    def set(self, i, pads, cycles=1):
-        if self.jitter and len(pads) and int(cycles) <= 1 and pads[:, 1:].any():
-            d = int(self.rng.integers(0, self.jitter + 1))
+    def set(self, i, pads, cycles=1, delay=None):
+        if (self.jitter or delay is not None) and len(pads) and int(cycles) <= 1 and pads[:, 1:].any():
+            d = int(self.rng.integers(0, self.jitter + 1)) if delay is None else int(delay)
             wait = np.zeros((d, pads.shape[1]), pads.dtype)
             wait[:, 0] = self.neutral
             pads = np.concatenate([wait, pads], 0)
