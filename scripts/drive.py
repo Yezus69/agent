@@ -77,6 +77,8 @@ def main():
     ap.add_argument("--heads", default=HEADS)
     ap.add_argument("--point", type=int, default=1, help="System 2 (gpt-6.1-sol) plays: watches, decides targets and button programs, keeps its own notebook")
     ap.add_argument("--thinker", default="codex", choices=("codex", "local"), help="codex: gpt-6.1-sol / gpt-6-luna through the Codex app-server; local: the vLLM server on port 8100, no budget")
+    ap.add_argument("--local-url", default="http://127.0.0.1:8100/v1/chat/completions")
+    ap.add_argument("--concrete", type=int, default=0)
     ap.add_argument("--local-model", default="qwen3.6-35b-a3b-fp8", help="the served model name of the local thinker")
     ap.add_argument("--effort", default="low", help="the thinker's reasoning effort per play answer")
     ap.add_argument("--tier", default="", help="Codex serviceTier for play calls ('priority' answers faster at a higher usage rate)")
@@ -162,8 +164,8 @@ def main():
             pointer = Proposer(head, a.envs)
         elif a.point:
             if a.thinker == "local":
-                s2, models = Local(model=a.local_model, log=str(run / "s2_raw.jsonl"), workers=a.envs + 2, timeout=60.0, think=False, temperature=0.5), ((a.local_model, 100),)
-                writer = S2(model=a.reflector, effort="medium", workers=2, timeout=300.0, log=str(run / "s2_reflect.jsonl"), max_weekly=99, base=BASE, limit=1) if a.reflector.startswith("gpt") else None
+                s2, models = Local(url=a.local_url, model=a.local_model, log=str(run / "s2_raw.jsonl"), workers=a.envs + 2, timeout=60.0, think=False, temperature=0.5), ((a.local_model, 100),)
+                writer = S2(model=a.reflector, effort="medium", workers=2, timeout=300.0, log=str(run / "s2_reflect.jsonl"), max_weekly=99, base=BASE, limit=1) if a.reflector.startswith("gpt") else Local(model=a.reflector, workers=2, timeout=300.0, log=str(run / "s2_reflect.jsonl"), think=False, temperature=0.5)
             else:
                 other = "gpt-6-luna" if a.model == "gpt-6.1-sol" else "gpt-6.1-sol"
                 s2, models = S2(model=a.model, effort=a.effort, workers=a.envs + 2, timeout=120.0, log=str(run / "s2_raw.jsonl"), max_weekly=99, base=BASE, tier=a.tier or None, limit=a.inflight), ((a.model, a.weekly), (other, 99))
@@ -191,7 +193,7 @@ def main():
                     s2.max_weekly, models = cap, ((a.model, cap),)
             pointer = Player(s2, cfg["brief"].strip(), a.envs, buttons, env.factors, notebook, env.frame_hw, effort=a.effort, reflect=a.reflect, hz=a.hz or 10.0, head=reflex, models=models, reflector=(a.reflector, min(a.weekly, outcome_config.get("weekly_cap", 44)) if outcome_config is not None else 99) if writer is not None or a.thinker != "local" else None,
                              rel=a.thinker == "local", writer=writer, lanes=[m for m in a.lanes.split(",") if m] if a.thinker != "local" else ())
-            pointer.concrete_intents = outcome_config is not None
+            pointer.concrete_intents = bool(a.concrete) or outcome_config is not None
         labels = learner = store = study = reader = None
         if a.learn or a.store or a.study:
             labels = Labels(a.envs, env.factors, dev)

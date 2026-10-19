@@ -385,7 +385,11 @@ class Player:
         frames = [cv2.imdecode(np.frombuffer(r[max(0, len(r) - 1 - j)], np.uint8), cv2.IMREAD_COLOR)[..., ::-1] for j in (150, 100, 50, 0)]
         model, cap = self.models[self.tier]
         model = self.lanes[i % len(self.lanes)] if self.lanes and self.tier == 0 else model
-        self.fut[i], self.asked[i] = (t, frames[-1], self.s2.ask(self.text(i, t), frames, schema=self.schema, effort=self.effort, key=f"play:{i}:{t}:{model}", scale=2, model=model, cap=cap, timeout=self.wait)), t
+        text, key = self.text(i, t), f"play:{i}:{t}:{model}"
+        if getattr(self.s2, "log", None):
+            with open(Path(self.s2.log).with_name("prompts.jsonl"), "a") as fh:
+                fh.write(json.dumps({"key": key, "text": text}) + "\n")
+        self.fut[i], self.asked[i] = (t, frames[-1], self.s2.ask(text, frames, schema=self.schema, effort=self.effort, key=key, scale=2, model=model, cap=cap, timeout=self.wait)), t
         self.calls += 1
 
     def describe(self, a):
