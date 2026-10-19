@@ -22,9 +22,15 @@ beside" positives unsettleable). Run 2 (1 s credit windows, neutral continue, wi
 preregistered flat-policy kill (L moved as little as P). R4 (runs/vrl/design/R4.md, Astra): exact off-policy evaluation on
 4,173 judged attempts says re-weighting the hands' pick/keep choices changes verified success by +-1-2 points, inside
 noise, except a slight gain from trusting the native planner more; option firing time, maneuver delay and the thinker's
-repeats carry no signal either (Fable, LOG 21:15); continued Study training on r1+run2 made held-out forced-row
-prediction worse (no randomized rows in those runs). Exposure to the hard spots is tiny (run2: 42 s of plank across the
-fleet). Meter 32% at 21:15 (cap set for the team 44). No paid run is proposed until a target with measured signal exists.
+repeats carry no signal either (Fable, LOG 21:15). Exposure to the hard spots is tiny (run2: 42 s of plank across the
+fleet). 10-19 morning (owner: "RL need dense learning signal", "NO CHEATING" = never place Mario anywhere), offline only:
+the dense signal that exists is the next visual consequence of a controller prefix (36,000 transitions/body-hour):
+Study replay with randomized rows vs a permuted-action control adds +0.07 nats of within-state motion information on a
+held-out run (F0 already ~1 nat; Fable 08:00), a 1 s visual-successor critic +0.29 nats (Astra R5); the earlier "Study
+got worse" probe used mismatched targets (retracted). No signal at the hazards: Study's support label counts a fall into a
+dry trench as dry, randomized hazard prefixes are ~5-15 per body-hour, and 15 s imagination is no better than an
+action-blind model. runs/vrl/design/R5.md: the missing ingredient is consequence data at the hard spots, gathered in
+natural play (no restores); 200 randomized hazard prefixes would take 13-37 body-hours at today's exposure. Meter 32%.
 
 2026-10-18 (owner: "95% of a $200 Codex plan and NO star: we are hyper-optimizing scaffolding, the agent is not learning;
 RL is the missing ingredient, not off-the-shelf; work as ONE research team with Fable 5.1 and GPT-6 Astra"). A research
