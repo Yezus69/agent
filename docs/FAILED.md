@@ -225,8 +225,9 @@ fleets (x2) lose bodies to Lakitu's opening dialog (no A on land): let experimen
   of ~12 windows mattered. Next: measure offline, on the ~3,700 judged attempts with exact propensities, whether any
   re-weighting of the logged choices changes success beyond a shuffled-return placebo before paying for more play.
 - **Cheap thinkers as the player (10-18 v0 Luna, 10-19 q2 local Qwen3.6, both with the grounder, the agent's own notebook
-  and the concrete-destination prompt)** — Luna 4/12 bodies in the course in 60 min, 0.6 bridge attempts per body-hour;
-  Qwen 1/8 in 30 min, 0 bridge attempts; Sol/Astra 6-8/8 in 11-26 min, 3.5-7.4 per body-hour. Both walk into the castle
+  and the pre-cd5aa99 prompt variant, as f5)** — Luna 4/12 bodies in the course in 60 min, 0.6 bridge attempts per
+  body-hour; Qwen 1/8 in 30 min, 0 bridge attempts; Sol/Astra with the same variant (f5) 9/12 by 34 min, 7.4 per body-hour
+  (with the concrete-destination prompt: 6-8/8 in 11-26 min). Both walk into the castle
   vestibule and back out. Experience at the hard spots therefore costs ~1 pp of a Codex week per body-hour.
 - **Offline hazard-choice test (R7, 10-19)** — 226 randomized narrow-surface prefixes from f1-f5 labelled by the admitted
   union-adverse judge: a dense visual-consequence model predicts adverse outcomes slightly better than its ancestor and a
