@@ -43,6 +43,14 @@ estimates from commit and note dates. Telemetry was used only to score unless an
   controls learned from experiments + planning. Details in the entries below.
 
 ## Perception
+- **Screen game-feedback detectors on today's play (W2, 10-19, runs/vrl/exp/events, held-out v0 / run2_audit3 / f5 and
+  r1 bodies 10-11, telemetry scores only)** — the HUD reader reader_v8 (VLM labels, 10-04) makes health changes at 14x the
+  true rate (precision 0.03-0.08); deaths 0.00-0.09; false star rises 5-18/body-hour; the HUD layout is unchanged since
+  then (same 320x240), so not renderer drift. Foot-head water entry and 0.8 s airborne falls fail (precision 0.03-0.09,
+  except where the moat dominates). The damage sense passes only inside a course (0.63-0.95 / 0.74-0.83; it fires on the
+  moat). Only 3 black ticks = level change passes (0.98-1.00). Free local Qwen3.6-35B on whole frames: health 12/68
+  exact (counts no slices), reads the lives digit as coins where no coin counter is shown; area (course vs grounds)
+  precision 0.62 (gate 0.95). Do not reuse reader_v8 or local Qwen as a feedback reader.
 - **Avatar ("me") from motion statistics** (pre-09) — refuted: HUD icons and near ground also follow the stick.
   **Per-event contingency** (10-16): the most pad-explained CoTracker3 track is Mario 18% of events vs 18% with shuffled
   pads (Lakitu follows Mario; the pad shows as camera motion); pooled over ~400 blocks it finds him. Use System 2 boxes
@@ -234,6 +242,13 @@ fleets (x2) lose bodies to Lakitu's opening dialog (no A on land): let experimen
   permuted-action control (+0.01-0.05 nats), but rejecting its riskiest candidates changes the adverse rate by 0.3-2.4
   points with intervals across zero; sparse labels trained through the dynamics memorized. Old logs lack full candidate
   pools, so exact off-policy value is unidentified.
+- **A local thinker distilled from the paid thinker (R8/R9, 10-19)** — Qwen3.6-35B-A3B + rank-16 attention LoRA on 2,048
+  own Sol/Astra calls (256 updates/arm, PRO 5000, ~2.5 h, zero Codex). Offline it learned context beyond a permuted-answer
+  placebo (kind macro-F1 0.60 vs 0.36, intent F1 0.48 vs 0.29), but the 30-min supply gate failed: 3/8 bodies in the
+  course, 10% course time, 1.25 bridge attempts/body-hour (bar 6/8, 35%, 2; base Qwen 2/8, 7.8%, 0; Sol 6-8/8). Films: the
+  same program sent ~50 times against a wall for 4.5 min, imitation without recovery. DAgger (R10) was cancelled by the
+  owner before any call: correcting a teacher's student in every new state scales token cost with play and cannot beat a
+  teacher that cannot play hard real-time games.
 
 ## System 2 and VLMs
 - **Progress from stills or short clips** (09-19 R3a/b, 09-22, 09-28, 10-03) — 27B route stage Spearman -0.54, pairwise

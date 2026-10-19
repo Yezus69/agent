@@ -5,6 +5,20 @@ Everything before 2026-10-16 (runs n1-n8, M1, M2, the credit defect, gates, pane
 afternoon's state (route runs dv1-dv6, swimming, practice, the distilled head) at ce82d6e. Older history by tag.
 
 ## Start here (next session)
+EVENING 2026-10-19 (owner: "Use the same world-model learner design, but test it directly on SM64"; the paid-thinker
+distillation and DAgger line is closed, see FAILED). runs/vrl/design/R11.md, build11/, exp/world11/ (Astra): an
+action-conditioned latent world model (causal attention 256x4, 15 s context, open-loop 150-tick rollout at 10 Hz, fixed
+own-screen features: pre-f1 Dyn encoder 512 + 5x5 DINOv3 + foot5), trained on f1-f4 bodies 0-9 (33 body-hours) for
+4,000 updates (273 s, learned state kept: attention4k/step004000.pt), frozen, then scored once on the sealed run f5.
+Real future pads beat permuted pads at 2/5/15 s: whole-screen MSE -1.9/-2.2/-2.0%, foot -12/-15/-18%, level-change/black
+log-loss -6 to -18%, all body intervals above zero; action-blind control similar. But most of it comes from later pads
+chosen after seeing later screens: swapping a randomized 1 s onset prefix costs only 1.4/0.3/0.1% (screen), 7.8/0.4/0.1%
+(foot). Verdict: prediction learning exists, the W1 gate (2% at 2 s, randomized-prefix effect at every horizon, admitted
+events) is NOT passed; W2 (rewards) and W3 (practice in imagination) stay closed. Screen feedback (W2, Fable): only
+level change is reliable; HUD health/death/coins, falls, water fail, free Qwen cannot read the HUD (FAILED, Perception).
+Next (R12, Astra): action-grounded dynamics (more randomized pad segments, real time works in any game) and reliable
+game-feedback targets. Zero paid tokens; a one-time per-game labelling spend goes to the owner first.
+
 AFTERNOON 2026-10-18 (owner: "RL with what we already had like VLM could work"; "rely on Astra, and Fable if needed"; work as
 one team). VLM + RL team under runs/vrl/ (BRIEF.md, LOG.md = the team's running record, memos/, design/DESIGN.md + RUN2.md):
 GPT-6 Astra leads research and builds, Fable 5.1 owns evidence/verification/evaluation, Opus operates. Measured: Luna as the
