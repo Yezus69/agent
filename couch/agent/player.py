@@ -363,6 +363,9 @@ class Player:
         last = "LAST DECISIONS for this body (oldest first):\n" + ("".join(f"- {round((t - u) / self.hz)} s ago, at {w}: {a}; expected: {e}; controller: {o or 'running'}\n" for u, w, a, e, o in self.last[i]) or "- none yet\n")
         goal = book.assign[i] if i < len(book.assign) and book.assign[i] else "none assigned yet: follow the notebook's OBJECTIVES"
         hands = ("it also steps away from enemies and hazards it sees, but not from drops or water," if self.avoid else "it does not avoid enemies, hazards, drops or water,")
+        if getattr(self, "concrete_intents", False):
+            hands += " each intent must name one visually distinguishable destination AND the observable relation that completes it, such as feet on top of a platform, through a doorway into the next room, or at the foot of a staircase; do not give only an object's name; avoid direction-only instructions or unbounded terrain such as open grass, continuing left, or a path away from something; use a program when there is no distinguishable destination,"
+            notes += "Your hands now learn from verified outcomes of your own attempts. Use your own attempt history to practise unresolved obstacles that block the game's objective, then move on when they work; assign that practice yourself at notebook reflections.\n"
         if getattr(self, "options", False):
             hands += " it starts a go's then-program when it sees on a fresh frame that the body is where that program must begin (judged from your expect), on the way to the first intent or on arrival, so say in expect where it must start,"
         return (head + notes + last + f"\nYou are body {i} of {self.n}. Game time for this body: {round(t / self.hz)} s since power-on. OBJECTIVE FOR THIS BODY (from your last notebook rewrite): {goal}\n\n"
@@ -507,6 +510,8 @@ class Player:
         text = (f"{self.brief}\n\nCURRENT NOTEBOOK:\n{book.text or '(empty)'}\n\nNEW NOTES SINCE THE LAST REWRITE:\n{notes}\nRECENT DECISIONS AND OUTCOMES:\n{recent or '- none\n'}\n"
                 + (f"YOUR ATTEMPTS SO FAR (all bodies; tries and outcomes of each intent; let FAILED, WORKED and the assignments follow them):\n{tried}\n" if tried else "")
                 + (f"KEPT FRAMES: {len(rows)} on the sheet, numbered.\n\n" if rows else "KEPT FRAMES: none.\n\n") + REFLECT.replace("{n}", str(self.n)))
+        if getattr(self, "concrete_intents", False):
+            text += "\nYour hands learn from verified outcomes of your own attempts. Assign practice on unresolved obstacles from your own play that block the game's objective; repeat informative attempts and move on when they work. You choose what to practise from the evidence above."
         model, cap = self.reflector or self.models[min(self.tier, len(self.models) - 1)]
         self.reflecting = ((self.writer or self.s2).ask(text, [sheet] if sheet is not None else [], schema=REFLECTED, effort="high", key=f"reflect:{self.reflections}:{model}", scale=1, model=model, cap=cap), rows, len(fresh), book)
 

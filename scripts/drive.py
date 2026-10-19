@@ -176,20 +176,22 @@ def main():
             notebook = Notebook(a.notebook or run / "notebook") if outcome_config is None else None
             if outcome_config is not None:
                 books = {}
-                for arm in dict.fromkeys(outcome_config["arms"]):
-                    path = run / "notebook" / arm
+                keys = [f"{arm}/{i}" if outcome_config["mode"] == "frozen" else arm for i, arm in enumerate(outcome_config["arms"])]
+                for key in dict.fromkeys(keys):
+                    path = run / "notebook" / key
                     if not path.exists():
                         if a.notebook:
                             shutil.copytree(a.notebook, path)
                         else:
                             path.mkdir(parents=True)
-                    books[arm] = Notebook(path)
-                notebook = [books[arm] for arm in outcome_config["arms"]]
+                    books[key] = Notebook(path)
+                notebook = [books[key] for key in keys]
                 if a.thinker == "codex":
-                    cap = min(a.weekly, 44)
+                    cap = min(a.weekly, outcome_config.get("weekly_cap", 44))
                     s2.max_weekly, models = cap, ((a.model, cap),)
-            pointer = Player(s2, cfg["brief"].strip(), a.envs, buttons, env.factors, notebook, env.frame_hw, effort=a.effort, reflect=a.reflect, hz=a.hz or 10.0, head=reflex, models=models, reflector=(a.reflector, min(a.weekly, 44) if outcome_config is not None else 99) if writer is not None or a.thinker != "local" else None,
+            pointer = Player(s2, cfg["brief"].strip(), a.envs, buttons, env.factors, notebook, env.frame_hw, effort=a.effort, reflect=a.reflect, hz=a.hz or 10.0, head=reflex, models=models, reflector=(a.reflector, min(a.weekly, outcome_config.get("weekly_cap", 44)) if outcome_config is not None else 99) if writer is not None or a.thinker != "local" else None,
                              rel=a.thinker == "local", writer=writer, lanes=[m for m in a.lanes.split(",") if m] if a.thinker != "local" else ())
+            pointer.concrete_intents = outcome_config is not None
         labels = learner = store = study = reader = None
         if a.learn or a.store or a.study:
             labels = Labels(a.envs, env.factors, dev)

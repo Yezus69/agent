@@ -41,6 +41,20 @@ def summaries(pix, sup, foot):
                       torch.stack([sup.mean(-1), sup.min(-1).values, sup[..., -5:].mean(-1)], -1)], -1)
 
 
+class Value(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("centre", torch.zeros(901))
+        self.register_buffer("scale", torch.ones(901))
+        self.register_buffer("rate", torch.tensor(.5))
+        self.linear = nn.Linear(901, 1)
+        nn.init.zeros_(self.linear.weight)
+        nn.init.zeros_(self.linear.bias)
+
+    def forward(self, x):
+        return self.linear((x - self.centre) / self.scale)[..., 0]
+
+
 class Selector(nn.Module):
     def __init__(self, factors):
         super().__init__()
@@ -51,9 +65,11 @@ class Selector(nn.Module):
         self.roll = nn.Linear(9, 32)
         self.pick = nn.Sequential(nn.Linear(256 + 128 + 4 + 64 + 32, 256), nn.GELU(), nn.Linear(256, 1))
         self.keep = copy.deepcopy(self.pick)
-        self.v = nn.Sequential(nn.Linear(384, 128), nn.GELU(), nn.Linear(128, 1))
+        self.keep_context = nn.Linear(2, 1, bias=False)
+        nn.init.zeros_(self.keep_context.weight)
+        self.v = Value()
         self.predict = nn.Linear(256 + sum(factors), 640)
-        for m in (self.pick[-1], self.keep[-1], self.v[-1]):
+        for m in (self.pick[-1], self.keep[-1]):
             nn.init.zeros_(m.weight)
             nn.init.zeros_(m.bias)
 
@@ -73,11 +89,12 @@ class Selector(nn.Module):
         if event["kind"] == "pick":
             base = torch.as_tensor(event["base"], device=dev)
             return (base + self.pick(z)[:, 0]).double().log_softmax(-1)
-        logit = (self.keep(z)[0, 0] + float(event["base"])).double()
+        context = torch.as_tensor(event.get("keep_context", [0, 0]), dtype=torch.float32, device=dev)
+        logit = (self.keep(z)[0, 0] + self.keep_context(context)[0] + float(event["base"])).double()
         return torch.stack([F.logsigmoid(-logit), F.logsigmoid(logit)])
 
-    def value(self, h, text):
-        return self.v(torch.cat([h.detach(), self.text(text).detach()], -1))[..., 0]
+    def value(self, x):
+        return self.v(x.detach())
 
 
 def sequence(net, data, dev):
@@ -91,10 +108,31 @@ def sequence(net, data, dev):
 
 
 def credit_events(data):
-    for seg in data["segments"]:
-        ev = [e for e in seg["events"] if e["tick"] <= data.get("credit_end", math.inf)]
-        if seg["valid"] and ev and all(e["applied"] for e in ev):
-            yield ev
+    ticks = collections.defaultdict(list)
+    cuts = set()
+    for s in data["segments"]:
+        if s["events"] and s.get("why", "running") not in ("preempt", "running"):
+            cuts.add(s["events"][-1]["tick"] + 1)
+        for e in s["events"]:
+            if (e.get("applied_frame_tick") if e.get("applied_frame_tick") is not None else e["tick"]) <= data.get("credit_end", math.inf):
+                ticks[e["tick"]].append(e)
+    window, last = [], None
+    for tick, events in sorted(ticks.items()):
+        owned = all(e["applied"] for e in events) and any(e.get("pad") is not None for e in events)
+        if window and (not owned or tick in cuts or tick != last + 1 or tick - window[0]["tick"] >= 10):
+            yield window
+            window = []
+        if owned:
+            window.extend(sorted(events, key=lambda e: e["kind"] == "pick"))
+            last = tick
+    if window:
+        yield window
+
+
+def value_inputs(data):
+    ats = [ev[0]["at"] for ev in credit_events(data)]
+    elapsed = np.array([(at - data["start_at"]) / 10 for at in ats], np.float32)
+    return np.concatenate([data["x"][ats, :640], data["text"][ats], data["goal"][ats], elapsed[:, None]], -1).astype(np.float32)
 
 
 def attempt_logps(net, data, dev):
@@ -113,7 +151,7 @@ def attempt_logps(net, data, dev):
         logs.append(torch.stack(a).sum())
         old.append(sum(b))
         kl.append(torch.stack(ks).sum())
-    v = net.value(belief[data["start_at"]], text[data["start_at"]])
+    v = net.value(torch.as_tensor(value_inputs(data), device=dev))
     following = torch.as_tensor(data["x"][1:], dtype=torch.float32, device=dev)
     pred = F.smooth_l1_loss(net.predict(torch.cat([hs[:-1], following[:, 640:640 + sum(net.factors)]], -1)), following[:, :640]) if len(hs) > 1 else hs.sum() * 0
     return logs, old, kl, v, pred
@@ -123,61 +161,115 @@ class Paired:
     def __init__(self, nets, dev, seed=0):
         self.dev = torch.device(dev)
         self.nets = {k: copy.deepcopy(v).to(self.dev).train() for k, v in nets.items()}
-        self.opt = {k: torch.optim.Adam(v.parameters(), lr=1e-3) for k, v in self.nets.items()}
+        self.opt = {k: torch.optim.Adam([p for n, p in v.named_parameters() if not n.startswith("v.")], lr=1e-3) for k, v in self.nets.items()}
+        self.vopt = {k: torch.optim.Adam(v.v.parameters(), lr=3e-3) for k, v in self.nets.items()}
+        self.replay = {k: collections.deque(maxlen=32768) for k in self.nets}
+        self.value_seen = set()
         self.rng = np.random.default_rng(seed)
         self.updates = 0
         self.actor_updates = 0
+        self.value_updates = 0
         self.last = {}
+
+    def prepare(self, batches):
+        for arm, batch in batches.items():
+            for d in batch:
+                x = value_inputs(d)
+                with torch.no_grad():
+                    d["baseline"] = self.nets[arm].value(torch.as_tensor(x, device=self.dev)).sigmoid().cpu().numpy()
+                d["constant_baseline"] = float(self.nets[arm].v.rate)
+                d["prepared_at"] = self.updates
+                key = arm, d["attempt_id"]
+                if key not in self.value_seen:
+                    self.value_seen.add(key)
+                    self.replay[arm].extend((r.copy(), float(d["reward"])) for r in x)
 
     def loss(self, arm, batch, shift_override=None, allow_actor=True):
         net = self.nets[arm]
         rows = [attempt_logps(net, d, self.dev) for d in batch]
         reward = torch.tensor([d["reward"] for d in batch], device=self.dev)
-        vs = torch.stack([r[3] for r in rows])
-        adv = reward - vs.detach().sigmoid()
         mixed = bool(reward.min() != reward.max())
-        adv = adv - adv.mean() if mixed and allow_actor else torch.zeros_like(adv)
-        adv = adv / adv.square().mean().sqrt().clamp_min(.1)
-        truth_adv = adv.clone()
         shift = 0
+        actor_reward = reward
         if arm == "P" and mixed and allow_actor:
-            if shift_override is None:
-                shifts = self.rng.permutation(np.arange(1, len(batch)))
-                shift = next(k for k in shifts.tolist() if bool(((torch.roll(adv, k) > 0) != (adv > 0)).any()))
-            else:
-                shift = int(shift_override)
-            adv = torch.roll(adv, shift)
-        pol, ks, pred, movement, segments = [], [], [], [], 0
+            shift = int(self.rng.integers(1, len(batch))) if shift_override is None else int(shift_override)
+            actor_reward = torch.roll(reward, shift)
+        adv = [actor_reward[i] - torch.as_tensor(d["baseline"], device=self.dev) for i, d in enumerate(batch)]
+        centre = torch.stack([a.mean() for a in adv]).mean()
+        scale = torch.stack([(a - centre).square().mean() for a in adv]).mean().sqrt().clamp_min(.1)
+        adv = [(a - centre) / scale if mixed and allow_actor else torch.zeros_like(a) for a in adv]
+        pol, ks, pred, movement = [], [], [], []
         for i, (logs, old, kl, v, pr) in enumerate(rows):
-            if logs:
-                lp = torch.stack(logs)
-                mu = torch.tensor(old, dtype=lp.dtype, device=self.dev)
-                ratio = (lp - mu).clamp(-20, 20).exp()
-                pol.append(-torch.minimum(ratio * adv[i], ratio.clamp(.8, 1.2) * adv[i]).mean())
-                ks.append(torch.stack(kl).mean())
-                movement.append((lp.detach() - mu).abs().mean())
-                segments += len(logs)
+            lp = torch.stack(logs)
+            mu = torch.tensor(old, dtype=lp.dtype, device=self.dev)
+            ratio = (lp - mu).clamp(-20, 20).exp()
+            pol.append(-torch.minimum(ratio * adv[i], ratio.clamp(.8, 1.2) * adv[i]).mean())
+            ks.append(torch.stack(kl).sum() / sum(len(ev) for ev in credit_events(batch[i])))
+            movement.append((lp.detach() - mu).abs().mean())
             pred.append(pr)
-        zero = vs.sum() * 0
-        actor = torch.stack(pol).mean() if pol else zero
-        kl = torch.stack(ks).mean() if ks else zero
+        zero = rows[0][3].sum() * 0
+        actor, kl = torch.stack(pol).mean(), torch.stack(ks).mean()
         if not mixed or not allow_actor:
             actor, kl = zero, zero
         prediction = torch.stack(pred).mean()
-        value = F.binary_cross_entropy_with_logits(vs, reward)
-        loss = actor + .01 * kl + .5 * value + .1 * prediction
-        stats = {"attempts": len(batch), "segments": segments, "segments_per_attempt": segments / len(batch), "actor": float(actor.detach()), "value": float(value.detach()),
-                 "prediction": float(prediction.detach()), "kl": float(kl.detach()), "adv_mean": float(adv.mean()), "adv_min": float(adv.min()), "adv_max": float(adv.max()),
-                 "mixed": mixed, "actor_enabled": bool(mixed and allow_actor), "shuffle_shift": shift, "shuffle_sign_changed": float(((adv > 0) != (truth_adv > 0)).float().mean()),
-                 "logp_change_before": float(torch.stack(movement).mean()) if movement else 0.0}
+        values = torch.cat([torch.as_tensor(d["baseline"], device=self.dev) for d in batch])
+        targets = torch.cat([torch.full_like(a, reward[i]) for i, a in enumerate(adv)])
+        value = F.binary_cross_entropy(values.clamp(1e-6, 1 - 1e-6), targets)
+        constant = torch.cat([torch.full_like(a, d["constant_baseline"]) for a, d in zip(adv, batch)])
+        constant_loss = F.binary_cross_entropy(constant.clamp(1e-6, 1 - 1e-6), targets)
+        loss = actor + .01 * kl + .1 * prediction
+        evs = [ev for d in batch for ev in credit_events(d)]
+        lengths = [len({e["tick"] for e in ev}) for ev in evs]
+        factors = [len(ev) for ev in evs]
+        actual = [s for d in batch for s in d["segments"] if any(e["applied"] and e.get("pad") is not None for e in s["events"])]
+        av = torch.cat(adv)
+        keeps = [e for ev in evs for e in ev if e["kind"] == "continue"]
+        picks = [e for ev in evs for e in ev if e["kind"] == "pick"]
+        stops = [e for e in keeps if not e["chosen"]]
+        stats = {"attempts": len(batch), "windows": len(evs), "windows_per_attempt": len(evs) / len(batch),
+                 "mean_window_ticks": float(np.mean(lengths)), "mean_window_factors": float(np.mean(factors)),
+                 "segments": len(actual), "segments_per_attempt": len(actual) / len(batch),
+                 "mean_applied_segment_ticks": float(np.mean([sum(e["applied"] and e.get("pad") is not None for e in s["events"]) for s in actual])),
+                 "actor": float(actor.detach()), "value": float(value), "prediction": float(prediction.detach()), "kl": float(kl.detach()),
+                 "constant_value": float(constant_loss), "value_prequential": all(d["prepared_at"] == self.updates for d in batch),
+                 "adv_mean": float(torch.stack([a.mean() for a in adv]).mean()), "adv_min": float(av.min()), "adv_max": float(av.max()),
+                 "mixed": mixed, "actor_enabled": bool(mixed and allow_actor), "shuffle_shift": shift,
+                 "shuffle_return_changed": float((actor_reward != reward).float().mean()),
+                 "continue_events": len(keeps), "mean_behavior_keep_probability": float(np.mean([np.exp(e["log_all"][1]) for e in keeps])) if keeps else 0.,
+                 "mean_behavior_native_pick_probability": float(np.mean([np.exp(e["log_all"][0]) for e in picks])) if picks else 0.,
+                 "stops_agree_native_share": float(np.mean([not e.get("native_keep", e["base"] > 0) for e in stops])) if stops else 0.,
+                 "logp_change_before": float(torch.stack(movement).mean())}
         stats["attempt_ids"] = [d["attempt_id"] for d in batch]
         stats["credit_from"] = [batch[(i - shift) % len(batch)]["attempt_id"] for i in range(len(batch))]
-        stats["advantages"] = adv.detach().cpu().tolist()
-        lengths = [sum(e.get("pad") is not None for e in ev) for d in batch for ev in credit_events(d)]
-        stats["mean_applied_segment_ticks"] = float(np.mean(lengths)) if lengths else 0.0
+        stats["actor_returns"] = actor_reward.cpu().tolist()
+        stats["truthful_returns"] = reward.cpu().tolist()
+        stats["advantages"] = [a.detach().cpu().tolist() for a in adv]
         return loss, stats
 
+    def fit_value(self):
+        stats = {}
+        for arm in ("L", "P"):
+            model = self.nets[arm].v
+            replay = list(self.replay[arm])
+            model.rate.fill_(sum(y for x, y in replay) / len(replay))
+            losses = []
+            for _ in range(4):
+                ids = self.rng.integers(len(replay), size=256)
+                x = torch.as_tensor(np.stack([replay[i][0] for i in ids]), device=self.dev)
+                y = torch.tensor([replay[i][1] for i in ids], device=self.dev)
+                self.vopt[arm].zero_grad(set_to_none=True)
+                loss = F.binary_cross_entropy_with_logits(model(x), y)
+                (loss + .3 * model.linear.weight.square().sum()).backward()
+                nn.utils.clip_grad_norm_(model.parameters(), 10, error_if_nonfinite=True)
+                self.vopt[arm].step()
+                losses.append(float(loss.detach()))
+            stats[arm] = {"value_replay_bce": float(np.mean(losses)), "value_replay_windows": len(replay)}
+        self.value_updates += 4
+        return stats
+
     def step(self, batches):
+        if any("baseline" not in d for b in batches.values() for d in b):
+            self.prepare(batches)
         before = {}
         allow_actor = all(len({d["reward"] for d in b}) > 1 for b in batches.values())
         for arm in ("L", "P"):
@@ -186,7 +278,7 @@ class Paired:
             if not torch.isfinite(loss):
                 raise RuntimeError("nonfinite paired loss")
             loss.backward()
-            norm = nn.utils.clip_grad_norm_(self.nets[arm].parameters(), 10, error_if_nonfinite=True)
+            norm = nn.utils.clip_grad_norm_([p for n, p in self.nets[arm].named_parameters() if not n.startswith("v.")], 10, error_if_nonfinite=True)
             before[arm]["grad_norm"] = float(norm)
         for arm in ("L", "P"):
             self.opt[arm].step()
@@ -200,30 +292,38 @@ class Paired:
             before[arm]["kl_after"] = after["kl"]
             before[arm]["updates"] = self.updates
             before[arm]["actor_updates"] = self.actor_updates
+        value = self.fit_value()
+        for arm in ("L", "P"):
+            before[arm].update(value[arm], value_updates=self.value_updates)
         self.last = before
         return before
 
     def state(self):
         return {"nets": {k: {n: t.detach().cpu().clone() for n, t in v.state_dict().items()} for k, v in self.nets.items()},
-                "opt": {k: v.state_dict() for k, v in self.opt.items()}, "rng": copy.deepcopy(self.rng.bit_generator.state), "updates": self.updates, "actor_updates": self.actor_updates, "last": self.last}
+                "opt": {k: v.state_dict() for k, v in self.opt.items()}, "vopt": {k: v.state_dict() for k, v in self.vopt.items()},
+                "replay": self.replay, "value_seen": self.value_seen, "value_updates": self.value_updates,
+                "rng": copy.deepcopy(self.rng.bit_generator.state), "updates": self.updates, "actor_updates": self.actor_updates, "last": self.last}
 
     def load(self, state):
         for k in self.nets:
             self.nets[k].load_state_dict(state["nets"][k])
             self.opt[k].load_state_dict(state["opt"][k])
+            self.vopt[k].load_state_dict(state["vopt"][k])
+        for key in ("replay", "value_seen", "value_updates"):
+            setattr(self, key, state[key])
         self.rng.bit_generator.state = state["rng"]
         self.updates, self.last = state["updates"], state["last"]
         self.actor_updates = state["actor_updates"]
 
 
 class Worker(threading.Thread):
-    def __init__(self, root, nets, dev, seed, train=True):
+    def __init__(self, root, nets, dev, seed, train=True, verifier_version=None):
         super().__init__(daemon=True)
         self.root, self.train = Path(root), train
         self.learner = Paired(nets, dev, seed)
         self.lock = threading.RLock()
         self.offset, self.seen = 0, set()
-        self.verifier_version = None
+        self.verifier_version = verifier_version
         self.waiting, self.batches = [], {"L": [], "P": []}
         self.texts, self.requested, self.words = {}, set(), None
         self.publication, self.stop, self.error = None, False, None
@@ -260,6 +360,8 @@ class Worker(threading.Thread):
                 left.append(v)
                 continue
             d = torch.load(p, map_location="cpu", weights_only=False)
+            if d.get("format") != 3 or any((e["kind"] == "continue" and (float(e["base"]) != 0 or "keep_context" not in e)) or (e["applied"] and not isinstance(e.get("applied_frame_tick"), int)) for s in d["segments"] for e in s["events"]):
+                raise ValueError("actor replay requires run-2 payloads with neutral continuation")
             if d["arm"] not in self.batches or not d["segments"]:
                 continue
             if min((e["version"] for s in d["segments"] for e in s["events"]), default=-1) < self.learner.actor_updates - 16:
@@ -317,6 +419,8 @@ class Worker(threading.Thread):
                 "texts": self.texts, "requested": self.requested, "publication": self.publication}
 
     def load(self, state):
+        if self.verifier_version is not None and state["verifier_version"] is not None and self.verifier_version != state["verifier_version"]:
+            raise ValueError("resume verifier_version differs from the frozen profile")
         self.learner.load(state["learner"])
         for k in ("offset", "seen", "waiting", "batches", "texts", "requested", "publication", "verifier_version"):
             setattr(self, k, state[k])
@@ -335,13 +439,15 @@ class Outcome:
         if len(self.arms) != n or set(self.arms) - {"L", "P", "F0"}:
             raise ValueError("one L/P/F0 arm per body is required")
         self.train = config["mode"] == "train"
+        if self.train and (not isinstance(config.get("verifier_version"), str) or not config["verifier_version"]):
+            raise ValueError("training requires the exact frozen verifier_version in its profile")
         if self.train and (self.arms.count("L") != self.arms.count("P") or "F0" in self.arms):
             raise ValueError("paired training needs equal L/P bodies")
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(seed)
             base = Selector(factors)
         self.nets = {k: copy.deepcopy(base).to(self.dev).eval() for k in ("L", "P")}
-        self.worker = Worker(self.root, self.nets, config["learner_device"], seed + 71, self.train)
+        self.worker = Worker(self.root, self.nets, config["learner_device"], seed + 71, self.train, config.get("verifier_version"))
         self.version, self.next_id, self.tick = 0, 0, -1
         self.hidden = torch.zeros(1, n, 256, device=self.dev)
         self.history = [collections.deque(maxlen=150) for _ in range(n)]
@@ -362,8 +468,6 @@ class Outcome:
         if load is not None and not Path(load).exists():
             raise FileNotFoundError(load)
         if load is not None:
-            if self.train and Path(load) != own:
-                raise ValueError("training resumes its own checkpoint; external loads are frozen evaluations")
             self.load(torch.load(load, map_location="cpu", weights_only=False), Path(load) != own)
         archived = [int(p.stem) for p in (self.root / "data").glob("*.pt")]
         self.next_id = max(self.next_id, max(archived, default=-1) + 1)
@@ -416,7 +520,7 @@ class Outcome:
             self.current[i] = None
         if intent is not None:
             context = list(self.history[i])
-            self.current[i] = {"attempt_id": self.next_id, "env": i, "arm": self.arms[i], "intent": intent, "expect": expect,
+            self.current[i] = {"format": 3, "attempt_id": self.next_id, "env": i, "arm": self.arms[i], "intent": intent, "expect": expect,
                                "start": tick, "end": tick, "why": "running", "segments": [], "observations": context,
                                "start_at": len(context), "frames": [], "before_frame": self.frame_history[i][0] if self.frame_history[i] else None,
                                "h0": context[0]["before"] if context else self.hidden[0, i].cpu().numpy().copy()}
@@ -432,7 +536,6 @@ class Outcome:
         x = torch.cat([features(self.plan.dyn, tok, prev, foot), onehot(prev[:, -1], self.factors), torch.as_tensor(dt, device=self.dev)[:, None]], -1)
         x = x.half().float()
         for i, intent in enumerate(intents):
-            intent = intent if intent is not None or self.train else ""
             if reset[i]:
                 self.boundary(i, tick, "reset")
                 self.history[i].clear()
@@ -481,9 +584,10 @@ class Outcome:
             events = []
             preempted = False
             if self.active[i] is not None and self.plan.best[i] is not None:
-                p0 = .95 if native == carry else .05
+                age = (self.tick - self.active[i]["events"][0]["tick"]) / 10
+                margin = float((cost[j, carry] - cost[j, :-1].min()).clamp(-1000, 1000)) / 100
                 e = {"kind": "continue", "at": at, "tick": self.tick, "chunks": futs[j, -1:].cpu().numpy().astype(np.int8),
-                     "summary": summary[-1:].cpu().numpy(), "base": math.log(p0 / (1 - p0)), "version": self.version, "applied": False}
+                     "summary": summary[-1:].cpu().numpy(), "base": 0., "keep_context": [margin, age], "native_keep": native == carry, "version": self.version, "applied": False}
                 lp = net.distribution(h, t, g, e).cpu().numpy()
                 prob = np.exp(lp)
                 prob /= prob.sum()
@@ -554,6 +658,7 @@ class Outcome:
             elif sequences is None:
                 for e in p["events"]:
                     e["applied"] = True
+                    e["applied_frame_tick"] = self.tick + 1
                 self.last_stats["applied_ticks"] += 1
             else:
                 self.inflight[i].append((int(sequences[i]), p))
@@ -570,11 +675,12 @@ class Outcome:
                 ok = bool(seq == sequences[i] and np.array_equal(p["pad"], pads[i]))
                 for e in p["events"]:
                     e["applied"] = ok
+                    e["applied_frame_tick"] = self.tick + 1 if ok else None
                 if not ok:
                     p["segment"]["valid"] = False
                     self.end_segment(i, "unobserved_application")
                 self.last_stats["applied_ticks" if ok else "rejected_ticks"] += 1
-                append(self.root / "applied.jsonl", {"env": i, "decision_tick": p["tick"], "sequence": seq, "observed_sequence": int(sequences[i]), "applied": ok})
+                append(self.root / "applied.jsonl", {"env": i, "decision_tick": p["tick"], "observed_frame_tick": self.tick + 1, "sequence": seq, "observed_sequence": int(sequences[i]), "applied": ok})
             self.inflight[i] = left
 
     def flush(self, tick, force=False):
@@ -597,6 +703,8 @@ class Outcome:
             jpg = [f[2] for f in selected]
             clip = self.root / "clips" / f"{a['attempt_id']:09d}.npz"
             data = a | {"x": np.stack([o["x"] for o in obs]), "belief": np.stack([o["belief"] for o in obs]), "text": np.stack([o["text"] for o in obs]), "goal": np.stack([o["goal"] for o in obs])}
+            data["windows"] = [{"start": ev[0]["tick"], "end": ev[-1]["tick"], "log_mu": sum(e["logp"] for e in ev),
+                                "factors": [(e["tick"], e["kind"]) for e in ev], "applied_ticks": len({e["tick"] for e in ev})} for ev in credit_events(data)]
             for s in data["segments"]:
                 s["log_mu"] = sum(e["logp"] for e in s["events"])
                 s["applied_ticks"] = sum(e["applied"] and e.get("pad") is not None for e in s["events"])
@@ -621,16 +729,27 @@ class Outcome:
             c = self.plan.chunks
             sampler = {"best": self.plan.best, "rng": c.rng.bit_generator.state, "cur": c.cur, "pos": c.pos, "gen": {str(k): v.get_state() for k, v in c.gen.items()}}
         with self.worker.lock:
-            return {"actors": {k: {n: t.detach().cpu().clone() for n, t in net.state_dict().items()} for k, net in self.nets.items()}, "worker": self.worker.state(),
+            return {"format": 3, "mode": self.config["mode"], "actors": {k: {n: t.detach().cpu().clone() for n, t in net.state_dict().items()} for k, net in self.nets.items()}, "worker": self.worker.state(),
                     "hidden": self.hidden.cpu().clone(), "rng": [r.bit_generator.state for r in self.rng], "last_capture": self.last_capture, "version": self.version, "next_id": self.next_id, "tick": self.tick,
                     "history": self.history, "frame_history": self.frame_history, "current": self.current, "active": self.active, "closed": self.closed, "proposed": self.proposed, "dispatch": self.dispatch, "inflight": self.inflight,
                     "stats": self.last_stats, "sampler": sampler, "arms": self.arms}
 
     def load(self, state, transfer=False):
+        if state.get("format") != 3:
+            raise ValueError("run-1 state needs the explicit build3/migrate.py migration")
+        if (not transfer and state.get("mode", self.config["mode"]) != self.config["mode"]) or (transfer and self.train and state.get("mode") == "frozen"):
+            raise ValueError("a frozen audit/evaluation checkpoint cannot become a training checkpoint")
         for k in self.nets:
             self.nets[k].load_state_dict(state["actors"][k])
         self.version = state["version"]
         if transfer:
+            self.worker.texts = copy.deepcopy(state["worker"]["texts"])
+            if self.train:
+                contract = state["worker"].get("verifier_version")
+                if contract is not None and contract != self.worker.verifier_version:
+                    raise ValueError("a changed reward contract requires an explicit migration")
+                self.worker.learner.load(state["worker"]["learner"])
+                self.next_id = state.get("next_id", max((k[1] for k in self.worker.learner.value_seen), default=-1) + 1)
             return
         if self.arms != state["arms"]:
             raise ValueError("resume arm assignment changed")
