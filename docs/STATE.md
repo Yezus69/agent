@@ -16,8 +16,15 @@ vague intents ("open grass beyond X", ~40% of live intents) get paid by walking.
 fleet (0.46% late decisions with the full agent). `--outcome` (couch/agent/outcome.py, commit 86bedcb) trains a selector
 over the hands' candidate chunks from verified thinker intents with exact propensities and an L/P placebo in one fleet.
 First pilot r1 (60 min): a null, see FAILED (credit spread over 2-tick segments; vague-intent rewards; 2 min of plank).
-Next: run 2 per runs/vrl/design/RUN2.md (Astra): 1 s credit windows, neutral continue decision, concrete-destination
-intents, longer course exposure; needs the owner's budget decision (meter 21% at 18:00, resets 2026-10-25).
+EVENING: the thinker now names concrete destinations and is told to practise what keeps failing (commit cd5aa99); judge
+v3.2 admitted on two held-out audits (settled precision 75/77, failure accuracy 371/377, 87 positives; 10 "at the foot /
+beside" positives unsettleable). Run 2 (1 s credit windows, neutral continue, window critic) stopped at 20 updates on its
+preregistered flat-policy kill (L moved as little as P). R4 (runs/vrl/design/R4.md, Astra): exact off-policy evaluation on
+4,173 judged attempts says re-weighting the hands' pick/keep choices changes verified success by +-1-2 points, inside
+noise, except a slight gain from trusting the native planner more; option firing time, maneuver delay and the thinker's
+repeats carry no signal either (Fable, LOG 21:15); continued Study training on r1+run2 made held-out forced-row
+prediction worse (no randomized rows in those runs). Exposure to the hard spots is tiny (run2: 42 s of plank across the
+fleet). Meter 32% at 21:15 (cap set for the team 44). No paid run is proposed until a target with measured signal exists.
 
 2026-10-18 (owner: "95% of a $200 Codex plan and NO star: we are hyper-optimizing scaffolding, the agent is not learning;
 RL is the missing ingredient, not off-the-shelf; work as ONE research team with Fable 5.1 and GPT-6 Astra"). A research
