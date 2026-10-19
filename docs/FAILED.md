@@ -149,6 +149,10 @@ gate (0.988 vs 0.918) leaked post-outcome pads and the afloat mask into the "exe
 fleets (x2) lose bodies to Lakitu's opening dialog (no A on land): let experiments vary buttons at a known rate.
 
 ## Credit and learners
+- **W1 imagination-readiness gate** (10-19, ~10 GPU-min training, zero paid calls) — direct15s world-model training learns:
+  f5 visual MSE improves1.86/2.21/1.97% vs action-shuffle at2/5/15s, body95%>0; black/scene NLL also improves. Full gate fails:
+  spatial transfer to the free student regresses, first-prefix15s evidence is small/ambiguous, health/coin/death/fall/water readers unadmitted.
+  Keep the4k state (`runs/vrl/design/R11.md`); improve action-grounded transfer and feedback before reward/actor optimization.
 - **PPO on the one network** (09-25..10-03: copied from 870k recorded frames, course 57/64) — PPO climbs exactly what is
   paid and nothing more: telemetry ramp 0/55 -> 41/43 at one wall spot; VLM-probe Quest rounds 1-4 plateau 7/69 -> 46/54
   but 0 pounds by the post; coins 0.24/course-min; e1 swam the moat. It forgot the castle chain under every new reward

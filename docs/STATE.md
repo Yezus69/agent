@@ -10,7 +10,7 @@ distillation and DAgger line is closed, see FAILED). runs/vrl/design/R11.md, bui
 action-conditioned latent world model (causal attention 256x4, 15 s context, open-loop 150-tick rollout at 10 Hz, fixed
 own-screen features: pre-f1 Dyn encoder 512 + 5x5 DINOv3 + foot5), trained on f1-f4 bodies 0-9 (33 body-hours) for
 4,000 updates (273 s, learned state kept: attention4k/step004000.pt), frozen, then scored once on the sealed run f5.
-Real future pads beat permuted pads at 2/5/15 s: whole-screen MSE -1.9/-2.2/-2.0%, foot -12/-15/-18%, level-change/black
+Real future pads beat permuted pads at 2/5/15 s: visual512 MSE -1.9/-2.2/-2.0%, foot -12/-15/-18%, level-change/black
 log-loss -6 to -18%, all body intervals above zero; action-blind control similar. But most of it comes from later pads
 chosen after seeing later screens: swapping a randomized 1 s onset prefix costs only 1.4/0.3/0.1% (screen), 7.8/0.4/0.1%
 (foot). Verdict: prediction learning exists, the W1 gate (2% at 2 s, randomized-prefix effect at every horizon, admitted
