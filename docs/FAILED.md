@@ -217,6 +217,13 @@ fleets (x2) lose bodies to Lakitu's opening dialog (no A on land): let experimen
   intents are vague ("open grass beyond X") and were judged achieved by walking about half the time (live precision 0.86 on
   concrete intents, ~0.55 overall); L saw ~2 min of plank in the hour. Frozen test stopped at 13 min (nothing to test).
   Revisit with 1 s credit windows, a neutral continue decision, concrete-destination intents, and hours of course exposure.
+- **VLM + RL run 2: the same selector with 1 s credit windows, a neutral continue decision, a window critic and the admitted
+  v3.2 judge (10-18 20:20-20:50, runs/vrl/exp/run2, 8 bodies 4 L / 4 P, ~3% of a week + ~6% of audits)** — mechanics right
+  (9-tick windows, 12 per attempt, late 0.44%, judge settled precision 0.97 held-out) but the policy barely moved: at 20 new
+  paired updates L's mean keep change 0.030 and pick TV 0.004 vs P 0.038 / 0.001; stopped on the preregistered flat-policy
+  kill. Updates come ~1 per minute per arm (16 verified ~10 s attempts each); attempt-level success says little about which
+  of ~12 windows mattered. Next: measure offline, on the ~3,700 judged attempts with exact propensities, whether any
+  re-weighting of the logged choices changes success beyond a shuffled-return placebo before paying for more play.
 
 ## System 2 and VLMs
 - **Progress from stills or short clips** (09-19 R3a/b, 09-22, 09-28, 10-03) — 27B route stage Spearman -0.54, pairwise
