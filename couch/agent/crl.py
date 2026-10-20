@@ -13,7 +13,7 @@ import torch.nn.functional as F
 
 from couch.agent.motor import H, Dyn, Store, decode, onehot, twohot
 
-KS, TOK, LAG = (4, 9, 19), 15 * 20 * 64, H
+KS, TOK, LAG, RISE = (4, 9, 19), 15 * 20 * 64, H, 25
 SCALE = torch.linspace(8, 60, H)[list(Store.SLOTS)]
 SKIP = ("scratch", "build", "fixture", "probe", "smoke", "cells")
 
@@ -109,7 +109,7 @@ class CRL(nn.Module):
         return m.to(dev)
 
 
-def losses(m, bt):
+def losses(m, bt, diag=None):
     tok, foot, pad, flag, pos = bt["tok"], bt["foot"], bt["pad"], bt["flag"], bt["pos"]
     W, A = pos.shape
     P = tok.shape[1] - 2 - H
@@ -133,7 +133,10 @@ def losses(m, bt):
     sc = SCALE.to(tok.device)
     my = torch.isfinite(y[..., 0]) & (vis0 & lab)[:, None]
     l = {}
-    l["foot"] = (F.smooth_l1_loss(o[:, list(Store.SLOTS), :2] / sc[None, :, None], torch.nan_to_num(y) / sc[None, :, None], reduction="none").sum(-1) * my).sum() / my.sum().clamp_min(1)
+    lf = F.smooth_l1_loss(o[:, list(Store.SLOTS), :2] / sc[None, :, None], torch.nan_to_num(y) / sc[None, :, None], reduction="none").sum(-1) * my
+    l["foot"] = lf.sum() / my.sum().clamp_min(1)
+    if diag is not None:
+        diag["foot"], diag["n"] = lf.detach().sum(1), my.sum(1)
     ms = torch.isfinite(fu[..., 3]) & (fu[..., 2] > 0.5) & (vis0 & lab)[:, None]
     fu = torch.nan_to_num(fu)
     l["sup"] = (F.binary_cross_entropy_with_logits(o[..., 2], (fu[..., 3] + fu[..., 4]).clamp(0, 1), reduction="none") * ms).sum() / ms.sum().clamp_min(1)
@@ -234,17 +237,24 @@ class Source:
         ev["hit"] = np.nonzero(self.hit[:, tb])
         f = self.foot[:, tb].astype(np.float32)
         ev["rise"] = np.nonzero(np.r_[np.zeros((1, len(tb)), bool), (f[:-1, :, 3] > 0.5) & (f[1:, :, 4] > 0.5)])
-        fr, fb = self.forced
+        fr, fb, fx = self.forced
         keep = np.isin(fb, tb)
         ev["forced"] = (fr[keep], np.searchsorted(tb, fb[keep]))
+        ev["xp"] = (fr[keep & fx], np.searchsorted(tb, fb[keep & fx]))
+        up = np.zeros((R, len(tb)), bool)
+        if self.labels and R > H:
+            dy = np.asarray(self.y[:R][:, tb], np.float32)[..., 1]
+            c = np.r_[np.zeros((1, len(tb)), np.int64), np.cumsum(A, 0)]
+            up[:R - H] = (np.isfinite(dy) & (dy <= -RISE)).any(-1)[:R - H] & (f[:R - H, :, 2] > 0.5) & (c[H:R] - c[:R - H] > 0)
+        ev["raised"] = np.nonzero(up)
         self.ev = {k: (r, tb[c]) for k, (r, c) in ev.items()}
         self.key = {k: np.sort(b.astype(np.int64) * (R + 1) + r) for k, (r, b) in self.ev.items()}
 
     def experiments(self):
         p = self.run / "experiments.jsonl"
-        rows, envs = [], []
+        rows, envs, xp = [], [], []
         if not p.exists() or not len(self.starts):
-            return np.zeros(0, np.int64), np.zeros(0, np.int64)
+            return np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros(0, bool)
         i, prev = 0, -1
         for line in open(p):
             try:
@@ -252,7 +262,7 @@ class Source:
             except ValueError:
                 continue
             t = j.get("tick")
-            if not isinstance(t, int):
+            if j.get("kind") not in ("forced", "xp") or not isinstance(t, int):
                 continue
             if t < prev:
                 i += 1
@@ -261,10 +271,11 @@ class Source:
             prev = t
             if i >= len(self.starts):
                 break
-            if j.get("kind") in ("forced", "xp") and 0 <= t - self.tick0[i] < self.lens[i]:
+            if 0 <= t - self.tick0[i] < self.lens[i]:
                 rows.append(self.starts[i] + t - self.tick0[i])
                 envs.append(j["env"])
-        return np.array(rows, np.int64), np.array(envs, np.int64)
+                xp.append(j["kind"] == "xp")
+        return np.array(rows, np.int64), np.array(envs, np.int64), np.array(xp, bool)
 
     def frames(self, b, r0, L, out):
         for k in range(L):
@@ -273,8 +284,8 @@ class Source:
 
 
 class Windows:
-    MIX = {"uniform": 0.4, "forced": 0.2, "held": 0.2, "hit": 0.1, "rise": 0.1}
-    OFF = {"forced": (0, 0), "held": (0, 4), "hit": (1, 20), "rise": (1, 20)}
+    MIX = {"uniform": 0.2, "raised": 0.2, "xp": 0.2, "forced": 0.1, "held": 0.1, "hit": 0.1, "rise": 0.1}
+    OFF = {"raised": (0, 0), "xp": (0, 0), "forced": (0, 0), "held": (0, 4), "hit": (1, 20), "rise": (1, 20)}
 
     def __init__(self, roots, ctx=150, warm=50, anchors=8, horizon=100, kmax=2560, seed=0, threads=16, hold=6):
         self.src = [Source(r, hold) for r in roots]
@@ -311,7 +322,7 @@ class Windows:
             if c == "uniform":
                 b, w0 = int(rng.choice(s.bodies)), int(rng.integers(2, s.R - self.L + 3))
                 if self.valid(s, b, w0):
-                    return si, s, b, w0, np.sort(rng.integers(self.warm, self.ctx, self.A))
+                    return si, s, b, w0, np.sort(rng.integers(self.warm, self.ctx, self.A)), np.zeros(self.A, np.int64)
                 continue
             r, bb = s.ev[c]
             k = rng.integers(len(r))
@@ -327,18 +338,22 @@ class Windows:
             cand = np.unique(cand[(cand >= self.warm) & (cand < self.ctx) & (cand != t - w0)])
             got = np.r_[t - w0, rng.permutation(cand)[:self.A - 1]]
             pos = np.r_[got, rng.integers(self.warm, self.ctx, self.A - len(got))]
-            return si, s, b, w0, np.sort(pos)
+            cat = np.r_[np.full(len(got), list(self.MIX).index(c)), np.zeros(self.A - len(got), np.int64)]
+            o = np.argsort(pos, kind="stable")
+            return si, s, b, w0, pos[o], cat[o]
         raise RuntimeError("no valid window")
 
     def one(self, seed):
         rng = np.random.default_rng(seed)
-        si, s, b, w0, pos = self.draw(rng)
+        si, s, b, w0, pos, cat = self.draw(rng)
         L, r0 = self.L, w0 - 2
         tok = s.frames(b, r0, L, np.empty((L, 15, 20, 64), np.int8))
         sl = slice(r0, r0 + L)
         tau = w0 + pos
         y = np.asarray(s.y[tau, b], np.float32) if s.labels else np.full((self.A, 4, 2), np.inf, np.float32)
         y[~np.isfinite(y)] = np.nan
+        ab = (s.pad[tau[:, None] + np.arange(H), b][..., [1 + k for k in s.held]] > 0).any((-1, -2))
+        raised = (y[..., 1] <= -RISE).any(-1) & (np.nan_to_num(s.foot[tau, b, 2].astype(np.float32)) > 0.5) & ab
         out, outm = np.zeros((self.A, 2), np.float32), np.zeros((self.A, 2), np.float32)
         gk = np.full(self.A, np.nan, np.float32)
         tokg, footg = np.zeros((self.A, 3, 15, 20, 64), np.int8), np.zeros((self.A, 3, 5), np.float32)
@@ -356,7 +371,7 @@ class Windows:
                     s.frames(b, tg - 2, 3, tokg[a])
                     footg[a] = np.nan_to_num(s.foot[tg - 2:tg + 1, b].astype(np.float32))
         return {"tok": tok, "foot": s.foot[sl, b].astype(np.float32), "pad": s.pad[sl, b].astype(np.int64), "flag": s.flag[sl, b].astype(np.int64), "hit": s.hit[sl, b].astype(np.int64),
-                "pos": pos.astype(np.int64), "y": y, "out": out, "outm": outm, "gk": gk, "tokg": tokg, "footg": footg,
+                "pos": pos.astype(np.int64), "cat": cat, "raised": raised, "y": y, "out": out, "outm": outm, "gk": gk, "tokg": tokg, "footg": footg,
                 "labels": np.array(s.labels), "sense": np.array(s.sense, np.float32), "src": np.array(si), "body": np.array(b), "w0": np.array(w0)}
 
     def batch(self, W):
@@ -369,10 +384,13 @@ class Windows:
         q = queue.Queue(depth)
 
         def fill():
+            if dev is not None:
+                torch.cuda.set_device(dev)
             while True:
                 bt = self.batch(W)
-                q.put({k: v.pin_memory() if torch.cuda.is_available() else v for k, v in bt.items()})
+                q.put({k: v.pin_memory() if dev is not None else v for k, v in bt.items()})
 
+        dev = torch.cuda.current_device() if torch.cuda.is_available() else None
         for _ in range(workers):
             threading.Thread(target=fill, daemon=True).start()
         return q
