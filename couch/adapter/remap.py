@@ -21,6 +21,10 @@ def apply(pads, maps, abz=(1, 2, 3)):
     return out
 
 
+def chosen(phys, maps, abz=(1, 2, 3)):
+    return apply(phys, INV[np.asarray(maps)], abz)
+
+
 def read(run):
     return np.fromfile(Path(run) / "maps.bin", ROW)
 

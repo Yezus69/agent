@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import numpy as np
 import torch
 
+from couch.adapter.remap import TRAIN, apply, chosen
 from couch.agent.crl import CRL, HELD, Source, stores
 from couch.agent.motor import H, Store
 from couch.agent.scorer import FORCED, ROW, XP
@@ -18,7 +19,7 @@ from couch.agent.scorer import FORCED, ROW, XP
 BANDS = ((0, 3), (3, 10), (10, 20), (20, 40), (40, 80))
 BASE, LATE = (0, 3), (20, 40)
 SL = list(Store.SLOTS)
-ARMS = ("belief", "twin", "shuffled")
+ARMS = ("belief", "twin", "shuffled", "swapped")
 SPLITS = ("all", "xp")
 GROUPS = {"held": ("held",), "ref": ("ref",), "all": ("held", "ref", "train")}
 OUT = Path("/home/yezus/agent/runs/s3/remap/adapt")
@@ -83,10 +84,11 @@ def prepare(srcs, groups=GROUPS["all"], after=None, seed=0):
     gr, ln = np.array([g[5] for g in pool]), np.array([g[4] for g in pool])
     near = np.array([[srcs[g[0]].map[g[2] + d, g[1]] for d in (-2, -1, 0)] for g in pool]).reshape(-1, 3)
     take = [i for i, g in enumerate(pool) if g[5] in groups and (after is None or g[6] >= after)]
+    swap = lambda g: int(np.random.default_rng([seed, srcs[g[0]].sid, g[1], g[2]]).choice([k for k in (HELD if g[3] in HELD else TRAIN) if k != g[3]]))
     pick = [rng.choice(c) if len(c := np.flatnonzero((gr == pool[i][5]) & (key != key[i]) & (ln >= pool[i][4]) & (near != pool[i][3]).all(1))) else -1 for i in take]
     info = {"stores": {str(s.root): {"rows": s.R, "mapped": s.map is not None, "plan": s.fl is not None} for s in srcs}, "groups": list(groups), "after": after,
             "onsets": {g: sum(pool[i][5] == g for i in take) for g in groups}, "no_donor": {g: sum(bool(p < 0) and pool[i][5] == g for i, p in zip(take, pick)) for g in groups}}
-    return [pool[i] for i, p in zip(take, pick) if p >= 0], [pool[p][:3] for p in pick if p >= 0], info
+    return [(*pool[i], swap(pool[i])) for i, p in zip(take, pick) if p >= 0], [pool[p][:3] for p in pick if p >= 0], info
 
 
 def window(s, b, o, L):
@@ -96,20 +98,25 @@ def window(s, b, o, L):
     return s.frames(b, o - 2, L, np.empty((L, 15, 20, 64), np.int8)), s.foot[r, b].astype(np.float32), s.pad[r, b].astype(np.int64), s.flag[r, b].astype(np.int64), y
 
 
+def swapped(s, b, o, L, m2):
+    c, mp = s.pad[o - 2:o - 2 + L, b].astype(np.int64), s.map[o - 2:o - 2 + L, b]
+    return np.where((mp >= 0)[:, None], chosen(apply(c, np.maximum(mp, 0)), np.full(L, m2)), c)
+
+
 def history(net, tok, foot, pad, flag):
     e, bel = net.context(tok, foot, pad, flag)
     return e, torch.cat([torch.zeros_like(bel[:, :1]), bel[:, :-1]], 1) if net.belief else None
 
 
 @torch.no_grad()
-def arms(m, tw, tok, foot, pad, flag, donor, P):
+def arms(m, tw, tok, foot, pad, flag, donor, swap, P):
     x = [v[:, :P + 2] for v in (tok, foot, pad, flag)]
     e, b = history(m, *x)
-    _, bs = history(m, x[0], x[1], donor[:, :P + 2], x[3])
+    alt = lambda d: m.start(e, history(m, x[0], x[1], d[:, :P + 2], x[3])[1])
     et, bt = history(tw, *x)
     fut = pad.unfold(1, H, 1)[:, 2:P + 2].transpose(-1, -2)
     out = {}
-    for arm, net, s0 in (("belief", m, m.start(e, b)), ("shuffled", m, m.start(e, bs)), ("twin", tw, tw.start(et, bt))):
+    for arm, net, s0 in (("belief", m, m.start(e, b)), ("shuffled", m, alt(donor)), ("swapped", m, alt(swap)), ("twin", tw, tw.start(et, bt))):
         h = net.roll(s0.flatten(0, 1), fut.flatten(0, 1)).view(*fut.shape[:3], -1)
         out[arm] = (net.dyn.out(h).float(), net.ev(h)[..., :3].float())
     return out
@@ -132,14 +139,15 @@ def score(o, ev, y, foot, pad, q):
 
 
 def evaluate(m, tw, srcs, segs, donors, dev, batch=8):
-    Z = np.zeros((len(segs), len(SPLITS), len(BANDS), 8))
+    Z = np.zeros((len(segs), len(SPLITS), len(BANDS), 2 * len(ARMS) + 2))
     for L in sorted({g[4] for g in segs}):
         idx, P = [j for j, g in enumerate(segs) if g[4] == L], L - H - 2
         for i in range(0, len(idx), batch):
             part = idx[i:i + batch]
             tok, foot, pad, flag, y = (torch.from_numpy(np.stack(v)) for v in zip(*[window(srcs[segs[j][0]], *segs[j][1:3], L) for j in part]))
             donor = torch.from_numpy(np.stack([srcs[donors[j][0]].pad[donors[j][2] - 2:donors[j][2] - 2 + L, donors[j][1]].astype(np.int64) for j in part]))
-            out = arms(m, tw, *(v.to(dev) for v in (tok, foot, pad, flag, donor)), P)
+            swap = torch.from_numpy(np.stack([swapped(srcs[segs[j][0]], *segs[j][1:3], L, segs[j][7]) for j in part]))
+            out = arms(m, tw, *(v.to(dev) for v in (tok, foot, pad, flag, donor, swap)), P)
             q = torch.tensor([[left(srcs[segs[j][0]].fl, srcs[segs[j][0]].xs, segs[j][2] + t, segs[j][1]) for t in range(P)] for j in part])
             sc = {a: score(*(v.cpu() for v in out[a]), y, foot, pad, q) for a in ARMS}
             X = torch.stack([sc[a][..., 0] for a in ARMS] + [sc["belief"][..., 1]] + [sc[a][..., 2] for a in ARMS] + [sc["belief"][..., 3]], -1)
@@ -161,8 +169,8 @@ def draws(keys, B, rng, two):
 
 
 def means(W, Z):
-    out = []
-    for a, n in ((slice(0, 3), 3), (slice(4, 7), 7)):
+    A, out = len(ARMS), []
+    for a, n in ((slice(0, A), A), (slice(A + 1, 2 * A + 1), 2 * A + 1)):
         has = Z[..., n] > 0
         x = np.where(has[..., None], Z[..., a] / np.maximum(Z[..., n], 1)[..., None], 0)
         with np.errstate(invalid="ignore", divide="ignore"):
@@ -172,7 +180,7 @@ def means(W, Z):
 
 def contrasts(E):
     with np.errstate(invalid="ignore", divide="ignore"):
-        return {(c, kind): v for i, c in ((1, "twin"), (2, "shuffled")) for kind, v in (("rel", 1 - E[..., 0] / E[..., i]), ("diff", E[..., i] - E[..., 0]))}
+        return {(c, kind): v for i, c in enumerate(ARMS[1:], 1) for kind, v in (("rel", 1 - E[..., 0] / E[..., i]), ("diff", E[..., i] - E[..., 0]))}
 
 
 def ci(v):
@@ -180,7 +188,7 @@ def ci(v):
 
 
 def report(Z, segs, B=10000, seed=0):
-    rng, out = np.random.default_rng(seed), {}
+    rng, out, A = np.random.default_rng(seed), {}, len(ARMS)
     gr, body = np.array([g[5] for g in segs]), np.array([g[0] * 10000 + g[1] for g in segs])
     j0, j1 = BANDS.index(BASE), BANDS.index(LATE)
     for g in [g for g in GROUPS["all"] if (gr == g).any()]:
@@ -193,8 +201,8 @@ def report(Z, segs, B=10000, seed=0):
             bs = {k: [contrasts(E) for E in means(W, Zg)] for k, W in Ws.items()}
             curve = []
             for j, band in enumerate(BANDS):
-                has = Zg[:, j, 3] > 0
-                c = {"band": list(band), "onsets": int(has.sum()), "bodies": len(np.unique(body[sel][has])), "slots": int(Zg[:, j, 3].sum()), "nll_slots": int(Zg[:, j, 7].sum()),
+                has = Zg[:, j, A] > 0
+                c = {"band": list(band), "onsets": int(has.sum()), "bodies": len(np.unique(body[sel][has])), "slots": int(Zg[:, j, A].sum()), "nll_slots": int(Zg[:, j, 2 * A + 1].sum()),
                      "err": {a: round(float(pt[0][j, i]), 3) for i, a in enumerate(ARMS)}, "nll": {a: round(float(pt[1][j, i]), 4) for i, a in enumerate(ARMS)}}
                 for q, qi in (("err", 0), ("nll", 1)):
                     c[q + "_vs"] = {f"{arm}_{kind}": {"est": round(float(est[qi][arm, kind][0, j]), 4), **{f"ci_{k}": ci(v[qi][arm, kind][:, j]) for k, v in bs.items()}} for arm, kind in est[qi]}
@@ -219,14 +227,14 @@ def matched(twin, paths):
 def table(name, rep):
     lines = []
     for k, r in rep.items():
-        lines.append(f"{name} {k}: band onsets bodies slots | err belief twin shuffled | g_twin [body CI] | g_shuf [body CI]")
+        lines.append(f"{name} {k}: band onsets bodies slots | err belief twin shuffled swapped | g_twin [body CI] | g_shuf [body CI] | g_swap [body CI]")
         for c in r["curve"]:
             v = c["err_vs"]
-            lines.append(f"  [{c['band'][0]:2d},{c['band'][1]:2d}) {c['onsets']:4d} {c['bodies']:2d} {c['slots']:6d} | {c['err']['belief']:6.2f} {c['err']['twin']:6.2f} {c['err']['shuffled']:6.2f}"
-                         f" | {v['twin_rel']['est']:+.3f} {v['twin_rel']['ci_body']} | {v['shuffled_rel']['est']:+.3f} {v['shuffled_rel']['ci_body']}")
+            lines.append(f"  [{c['band'][0]:2d},{c['band'][1]:2d}) {c['onsets']:4d} {c['bodies']:2d} {c['slots']:6d} | {c['err']['belief']:6.2f} {c['err']['twin']:6.2f} {c['err']['shuffled']:6.2f} {c['err']['swapped']:6.2f}"
+                         f" | {v['twin_rel']['est']:+.3f} {v['twin_rel']['ci_body']} | {v['shuffled_rel']['est']:+.3f} {v['shuffled_rel']['ci_body']} | {v['swapped_rel']['est']:+.3f} {v['swapped_rel']['ci_body']}")
         ch = r["change"]
         lines.append(f"  change {ch['late']} - {ch['base']}: d_twin {ch['twin_diff']['est']:+.3f} px {ch['twin_diff']['ci_body']} g_twin {ch['twin_rel']['est']:+.4f} {ch['twin_rel']['ci_body']}"
-                     f" | d_shuf {ch['shuffled_diff']['est']:+.3f} px {ch['shuffled_diff']['ci_body']}")
+                     f" | d_shuf {ch['shuffled_diff']['est']:+.3f} px {ch['shuffled_diff']['ci_body']} | d_swap {ch['swapped_diff']['est']:+.3f} px {ch['swapped_diff']['ci_body']} g_swap {ch['swapped_rel']['est']:+.4f} {ch['swapped_rel']['ci_body']}")
     return "\n".join(lines)
 
 

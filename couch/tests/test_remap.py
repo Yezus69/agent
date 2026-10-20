@@ -34,6 +34,19 @@ def test_identity_and_inverse():
     assert remap.apply(a, [2])[0, 2] == 1 and remap.apply(a, [2])[0, 1] == 0 and remap.apply(a, [1])[0, 1] == 1
 
 
+def test_chosen_reexpresses_physical_pads_under_every_other_map():
+    rng = np.random.default_rng(2)
+    m, m2 = np.repeat(np.arange(48), 48 * 3), np.tile(np.arange(48), 48 * 3)
+    for abz in ((1, 2, 3), (2, 5, 7)):
+        p = rng.integers(-9, 9, (len(m), 9))
+        p[:, 0] = rng.integers(0, 25, len(m))
+        p[:, list(abz)] = rng.integers(0, 2, (len(m), 3))
+        phys = remap.apply(p, m, abz)
+        c = remap.chosen(phys, m2, abz)
+        assert (remap.apply(c, m2, abz) == phys).all()
+        assert (c[m == m2] == p[m == m2]).all() and (c != p).any(1)[m != m2].mean() > 0.5
+
+
 def test_schedule_on_fake_fleet(tmp_path):
     n, every, t0, T = 6, 7, 5, 200
     fleet = object.__new__(ShardedFleet)
