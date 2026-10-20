@@ -73,7 +73,7 @@ class ChainPointer:
         return getattr(p, k)
 
     def __setattr__(self, k, v):
-        if k in ("options", "concrete_intents") and self.__dict__.get("player") is not None:
+        if k in ("options", "concrete_intents", "trigger") and self.__dict__.get("player") is not None:
             setattr(self.player, k, v)
         object.__setattr__(self, k, v)
 
