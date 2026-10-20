@@ -4,7 +4,7 @@ import numpy as np
 import torch
 
 from couch.agent.motor import H, Chunks, Planner
-from couch.agent.scorer import ROW, XP, Scorer, checksum, family
+from couch.agent.scorer import COMMIT, ROW, XP, Scorer, checksum, family
 
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
 FACTORS = [25] + [2] * len(BUTTONS)
@@ -34,7 +34,7 @@ def tick(sc, plan, t, idx, foot, goals, allow, n, pads=None, cut=None):
     new[idx] = out
     if pads is not None:
         new = pads(new)
-    sc.step(t, None, None, foot, new, np.zeros(n, bool), np.zeros(n, bool) if cut is None else cut)
+    sc.step(t, torch.zeros(n, 3, 15, 20, 64, dtype=torch.int8), torch.zeros(n, 2, len(FACTORS), dtype=torch.long), foot, new, np.zeros(n, bool), np.zeros(n, bool) if cut is None else cut)
     return new
 
 
@@ -141,4 +141,93 @@ def test_override_interrupts_experiment(tmp_path):
         return p
     for t in range(12):
         tick(sc, plan, t, [0], foot, goals, allow, n, pads=neutral if t == 11 else None)
-    assert sc.stats["xp"] == 1 and sc.stats["xp_cut"] == 1 and sc.xpl[0] == 0
+    assert sc.stats["xp"] == 1 and sc.stats["xp_cut"] == 1 and sc.rk[0] == 0
+
+
+class Lift(torch.nn.Module):
+    hb, belief = 4, True
+
+    def __init__(self):
+        super().__init__()
+        self.seen, self.dyn = [], torch.nn.Module()
+        self.dyn.out = lambda h: torch.stack([torch.zeros_like(h[..., 0]), -30 * h[..., 0], torch.zeros_like(h[..., 0])], -1)
+
+    def embed(self, tok3, prev, foot3):
+        return torch.zeros(len(tok3), 8)
+
+    def track(self, e, pad, b=None):
+        self.seen.append(e.shape[1])
+        return torch.zeros(*e.shape[:2], 4)
+
+    def start(self, e, b):
+        return e
+
+    def roll(self, s0, fut):
+        return torch.cat([fut[..., 1:2].float().cumsum(1), torch.zeros(*fut.shape[:2], 7)], -1)
+
+    def ev(self, h):
+        return torch.tensor([9.0, 0, 0, -9, -9]).expand(*h.shape[:-1], 5)
+
+
+def test_crl_arms_commit_and_shuffle_buttons(tmp_path):
+    n = 2
+    sc = Scorer(n, FACTORS, BUTTONS, ("A", "B", "Z"), tmp_path, seed=3, xp=0.0, arms=("K", "S"), model=Lift(), ctx=5)
+    plan = Planner(n, Chunks(n, FACTORS, 3), 64)
+    plan.score = sc
+    assert json.load(open(tmp_path / "crl_arms.json"))["envs"] == {"K": [0], "S": [1]}
+    foot, goals = body(n, [160.0, 30.0])
+    allow = np.ones((n, len(BUTTONS)), bool)
+    for t in range(40):
+        tick(sc, plan, t, [0, 1], foot, goals, allow, n)
+    assert sc.model.seen[-1] == 5 and sc.stats["crl_plans"] == 80 and sc.stats["commit"] > 0
+    k = np.fromfile(tmp_path / "plan.bin", ROW).reshape(-1, n)[:, 0]
+    on = (k["flag"] & COMMIT) > 0
+    t = int(np.flatnonzero((k["i"] >= 6) & (k["i"] < 54))[0])
+    assert on[t + 1] and (k["i"][on] == 63).all() and on.sum() == sc.stats["commit_ticks"] - ((np.fromfile(tmp_path / "plan.bin", ROW).reshape(-1, n)[:, 1]["flag"] & COMMIT) > 0).sum()
+    futs = sc.draw(plan.chunks, 7, [0, 1], torch.zeros(2, dtype=torch.long), 64, 6, "cpu")
+    tok, prev = torch.zeros(2, 3, 15, 20, 64, dtype=torch.int8), torch.zeros(2, 2, len(FACTORS), dtype=torch.long)
+    d = sc.crl([0, 1], tok, prev, foot, futs, torch.zeros(2, 64), goals)
+    sh = futs.clone()
+    sh[1, :, :, 1:] = futs[1, sc.perm[1]][..., 1:]
+    sc.arm = ["K", "K"]
+    assert torch.allclose(d, sc.crl([0, 1], tok, prev, foot, sh, torch.zeros(2, 64), goals))
+    assert not torch.allclose(d[1], sc.crl([0, 1], tok, prev, foot, futs, torch.zeros(2, 64), goals)[1])
+
+
+def test_crl_scorer_equals_dyn_while_mix_is_zero(tmp_path):
+    from couch.agent.crl import CRL
+    torch.manual_seed(0)
+    m, n = CRL(FACTORS).eval(), 3
+    sc = Scorer(n, FACTORS, BUTTONS, ("A", "B", "Z"), tmp_path, seed=5, xp=0.3, arms=("K", "S", "C"), model=m, ctx=8)
+    plan = Planner(n, Chunks(n, FACTORS, 5), 64)
+    plan.score = sc
+    foot, goals = body(n, [160.0, 60.0])
+    tok = torch.randint(-60, 60, (n, 3, 15, 20, 64), dtype=torch.int8)
+    prev = torch.zeros(n, 2, len(FACTORS), dtype=torch.long)
+    for t in range(12):
+        out = plan(m.dyn, [0, 1, 2], tok, prev, foot, goals, allow=np.ones((n, len(BUTTONS)), bool))
+        new = np.tile(np.array([12] + [0] * len(BUTTONS)), (n, 1))
+        new[:] = out
+        sc.step(t, tok, prev, foot, new, np.zeros(n, bool), np.zeros(n, bool))
+    assert sc.len == 8 and sc.stats["crl_plans"] == 24
+    futs = sc.draw(plan.chunks, 99, [0], torch.zeros(1, dtype=torch.long), 64, 6, "cpu")
+    pix, stand = sc.predict(tok[:1], prev[:1], foot[:1], futs, sc.belief([0], "cpu"))
+    with torch.no_grad():
+        ref = m.dyn.rollout(tok[:1], prev[:1], foot[:1], futs)
+    assert torch.allclose(pix, ref, atol=1e-4) and ((stand >= 0) & (stand <= 1)).all()
+
+
+def test_structured_rows_keep_buttons_for_crl_arms_only(tmp_path):
+    n = 2
+    sc = Scorer(n, FACTORS, BUTTONS, ("A", "B", "Z"), tmp_path, seed=4, xp=0.0, arms=("K", "C"), model=Lift(), tick=50)
+    plan = Planner(n, Chunks(n, FACTORS, 4), 64)
+    plan.score = sc
+    foot, goals = body(n, [160.0, 30.0])
+    allow = np.zeros((n, len(BUTTONS)), bool)
+    sent = [tick(sc, plan, 50 + t, [0, 1], foot, goals, allow, n) for t in range(6)]
+    assert (sc.futs[0, 6:54, :, 1:4].sum((-1, -2)) > 0).all() and sc.futs[1, :, :, 1:].sum() == 0
+    assert sum(s[0, 1:].sum() for s in sent) > 0 and sum(s[1, 1:].sum() for s in sent) == 0
+    rows = np.fromfile(tmp_path / "plan.bin", ROW).reshape(-1, n)
+    for t in range(6):
+        for i in (0, 1):
+            assert int(checksum(sc.regen(plan.chunks, rows[t, i], i, 64, plan.stops, "cpu"))[0]) == int(rows[t, i]["sum"])
