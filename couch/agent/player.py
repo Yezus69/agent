@@ -79,16 +79,15 @@ REFLECTED = {"type": "object", "properties": {"notebook": {"type": "string"}, "k
              "required": ["notebook", "keep", "assign"], "additionalProperties": False}
 STANDING = (" Also give standing: the decisive moves of the objectives as standing programs (at most 8), each with place: where the body must be "
             "when the move starts, a few words naming it as it looks on the screen, written exactly as your bodies will name it in their intents; "
-            "program: the move, in the same step format as a program in play; cycles: how many times in a row (1-8); expect: what the screen "
+            "start: where the body stands when the move begins, on top of that thing or at or in front of it; program: the move, in the same step format as a program in play; cycles: how many times in a row (1-8); expect: what the screen "
             "shows when it worked. The controller arms a standing program whenever a body's intents name its place, holds the body still once it "
-            "stands there, and fires the program itself at a moment its own timing test chooses: a program that starts with a jump or a pound "
-            "with the stick released fires only when the body stands ON TOP of the thing it acts on, any other when the body is right at it or "
-            "in front of it. Keep the ones still needed, change the ones that failed (their verified counts are in YOUR ATTEMPTS), drop the rest.")
+            "stands where its start says, and fires the program itself at a moment its own timing test chooses. Keep the ones still needed, change the ones that failed (their verified counts are in YOUR ATTEMPTS), drop the rest.")
 
 
 def reflected(buttons):
     step = schema(buttons)["properties"]["action"]["properties"]["program"]
-    item = {"type": "object", "properties": {"place": {"type": "string"}, "program": step, "cycles": {"type": "integer"}, "expect": {"type": "string"}}, "required": ["place", "program", "cycles", "expect"], "additionalProperties": False}
+    item = {"type": "object", "properties": {"place": {"type": "string"}, "start": {"type": "string", "enum": ["on top of it", "at or in front of it"]}, "program": step, "cycles": {"type": "integer"}, "expect": {"type": "string"}},
+            "required": ["place", "start", "program", "cycles", "expect"], "additionalProperties": False}
     return {**REFLECTED, "properties": {**REFLECTED["properties"], "standing": {"type": "array", "items": item}}, "required": REFLECTED["required"] + ["standing"]}
 
 
@@ -377,7 +376,7 @@ class Player:
                 p, k = looped(s.get("program"), self.buttons, self.factors, s.get("cycles"))
                 if len(p) and p[:, 1:].any():
                     place = str(s["place"]).strip()[:120]
-                    rows.append((place, place, p, k, str(s.get("expect", ""))))
+                    rows.append((place, place, p, k, str(s.get("expect", "")), {"on top of it": True, "at or in front of it": False}.get(s.get("start"))))
             c = self.parsed[id(book)] = (book.standing, rows)
         return c[1]
 
@@ -414,10 +413,10 @@ class Player:
         if self.trigger:
             hands += (" it keeps your STANDING PROGRAMS and a go's then-program armed: whenever a body's intents name a standing program's place (a then-program: "
                       "the go's first intent), it holds the body still once it stands there and fires the program itself at a moment its own timing test chooses "
-                      "(a program that starts with a jump or a pound with the stick released only when the body stands ON TOP of the thing it acts on, any other "
-                      "right at or in front of it), then tells you whether the result was verified; so name a standing program's place in the intents exactly as it is written,")
+                      "(a standing program from where its start says; a then-program that starts with a jump or a pound with the stick released only when the body "
+                      "stands ON TOP of the thing it acts on, any other right at or in front of it), then tells you whether the result was verified; so name a standing program's place in the intents exactly as it is written,")
             notes += "STANDING PROGRAMS (yours, from your notebook rewrites; armed whenever a body's intents name the place):\n" + ("".join(
-                f"- '{s['place']}': {self.steps(s.get('program') or [])}" + (f" x{s['cycles']}" if (s.get("cycles") or 1) > 1 else "") + f"; expect: {s.get('expect', '')}\n"
+                f"- '{s['place']}'" + (f" (from {s['start']})" if s.get("start") else "") + f": {self.steps(s.get('program') or [])}" + (f" x{s['cycles']}" if (s.get("cycles") or 1) > 1 else "") + f"; expect: {s.get('expect', '')}\n"
                 for s in book.standing or [] if isinstance(s, dict) and s.get("place")) or "- none yet (you write them at your next notebook rewrite)\n") + "\n"
         return (head + notes + last + f"\nYou are body {i} of {self.n}. Game time for this body: {round(t / self.hz)} s since power-on. OBJECTIVE FOR THIS BODY (from your last notebook rewrite): {goal}\n\n"
                 + PLAY.format(lat=max(1, round(self.lat / self.hz)), hands=hands, steer="steering around enemies but not drops or water" if self.avoid else "it avoids nothing",
@@ -569,7 +568,7 @@ class Player:
             text += "\nYour hands learn from verified outcomes of your own attempts. Assign practice on unresolved obstacles from your own play that block the game's objective; repeat informative attempts and move on when they work. You choose what to practise from the evidence above."
         if self.trigger:
             text = text.replace(" Answer JSON only.", STANDING + " Answer JSON only.") + "\nCURRENT STANDING PROGRAMS:\n" + ("".join(
-                f"- place '{s['place']}': {self.steps(s.get('program') or [])} x{s.get('cycles') or 1}; expect: {s.get('expect', '')}\n" for s in book.standing or [] if isinstance(s, dict) and s.get("place")) or "- none yet\n")
+                f"- place '{s['place']}'" + (f", start {s['start']}" if s.get("start") else "") + f": {self.steps(s.get('program') or [])} x{s.get('cycles') or 1}; expect: {s.get('expect', '')}\n" for s in book.standing or [] if isinstance(s, dict) and s.get("place")) or "- none yet\n")
         model, cap = self.reflector or self.models[min(self.tier, len(self.models) - 1)]
         self.reflecting = ((self.writer or self.s2).ask(text, [sheet] if sheet is not None else [], schema=reflected(self.buttons) if self.trigger else REFLECTED, effort="high", key=f"reflect:{self.reflections}:{model}", scale=1, model=model, cap=cap), rows, len(fresh), book)
 

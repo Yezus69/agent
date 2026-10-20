@@ -380,7 +380,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
         from couch.agent.trigger import features
         stats |= {"armed": 0, "fired": 0}
     if verifier is not None:
-        stats |= {"claims": 0, "verified": 0, "stars": 0}
+        stats |= {"claims": 0, "verified": 0, "verified_stars": 0}
     if ask_floor:
         stats["floored"] = 0
 
@@ -392,8 +392,8 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
         hit = np.flatnonzero(p[:, abz].any(1)) if abz and p is not None and len(p) else []
         return len(hit) > 0 and bool((p[:hit[0] + 1, 0] == start[0]).all())
 
-    def tarm(i, key, place, p, cycles, expect, src):
-        tk[i], tlive[i], tarmt[i], tpend[i] = (key, place, p, cycles, expect, src, words(p, names), vertical(p)), True, tick, None
+    def tarm(i, key, place, p, cycles, expect, src, on=None):
+        tk[i], tlive[i], tarmt[i], tpend[i] = (key, place, p, cycles, expect, src, words(p, names), vertical(p) if on is None else on), True, tick, None
         trigger.arm(i, tick, key, p, tk[i][6], expect)
         stats["armed"] += 1
         tlog("armed", i, key=key, place=place, src=src, move=tk[i][6], vertical=tk[i][7], cycles=int(cycles))
@@ -426,7 +426,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
     def standing(i):
         w = pointer.waypoint(i) if hasattr(pointer, "waypoint") else None
         p = w.get("pads") if w else None
-        own = [(w["id"], w["phrase"], p, 1, w.get("expect", ""))] if p is not None and len(p) and p[:, 1:].any() else []
+        own = [(w["id"], w["phrase"], p, 1, w.get("expect", ""), None)] if p is not None and len(p) and p[:, 1:].any() else []
         return own + (pointer.standing(i) if hasattr(pointer, "standing") else [])
 
     def claim(i, t, kind, place, expect, fid, *rest):
@@ -794,7 +794,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                             if tk[i] is not None and tk[i][0] == key and tpend[i] == "wait":
                                 tpend[i] = "done" if yes else "again"
                         elif kind == "star":
-                            stats["stars"] += int(yes)
+                            stats["verified_stars"] += int(yes)
                             report(i,"the screen faded while this body was in a course; the verifier judged " + (f"that a star was collected: {info}" if yes else f"that no star was collected ({verdict}): {info}"))
                         if practice is not None and hasattr(pointer, "waypoint") and (yes or kind == "star"):
                             practice.segment(i, tick, "end", float(yes))
@@ -815,10 +815,10 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                             continue
                         best = next((s for x in cand for s in st if same(s[1], x)), None)
                         if best is not None:
-                            tarm(i, *best, "standing")
+                            tarm(i, *best[:5], "standing", best[5])
                     pa = prog.active()
                     for i in np.flatnonzero(~pa & np.array([p == "again" for p in tpend])):
-                        tarm(i, *tk[i][:6])
+                        tarm(i, *tk[i][:6], tk[i][7])
                     tm = np.array([bool(tlive[i]) and tmatch(i) for i in range(n)])
                     inpos = tm & np.array([trdi[i] is not None and trdi[i] == intent[i] and tick - trd[i] <= 30 for i in range(n)])
                     tdist = (tpt - foot3[:, -1, :2]).norm(dim=-1).cpu().numpy()

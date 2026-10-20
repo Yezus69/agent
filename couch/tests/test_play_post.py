@@ -145,7 +145,7 @@ class Trig:
 
     def arm(self, i, tick, key, pads, text, expect):
         self.arms.append((i, tick, key))
-        self.on[i] = pads
+        self.on[i], self.age[i] = pads, 0
 
     def disarm(self, i, why):
         self.disarms.append((i, why))
@@ -239,7 +239,7 @@ def ready_at(t):
 
 def test_a_standing_program_is_armed_from_the_queue_held_across_answers_and_fired_only_in_its_window(monkeypatch, tmp_path):
     calls = setup(monkeypatch, tmp_path)
-    th, trig, ver = Thinker(2, pound_script(), [("the post top", "the post top", POUND, 1, "the post sinks")]), Trig(2), Ver()
+    th, trig, ver = Thinker(2, pound_script(), [("the post top", "the post top", POUND, 1, "the post sinks", None)]), Trig(2), Ver()
     env, out = run(tmp_path, th, Ground(2, ready_at(40)), trig, ver)
     assert trig.arms == [(0, 3, "the post top")] and trig.disarms == []
     opened = [t for t, w in trig.windows if w[0]]
@@ -263,7 +263,7 @@ def test_a_standing_program_is_armed_from_the_queue_held_across_answers_and_fire
 def test_the_grounder_is_asked_the_on_top_question_for_a_vertical_program(monkeypatch, tmp_path):
     setup(monkeypatch, tmp_path)
     g = Ground(2, ready_at(40))
-    th = Thinker(2, pound_script(), [("the post top", "the post top", POUND, 1, "the post sinks")])
+    th = Thinker(2, pound_script(), [("the post top", "the post top", POUND, 1, "the post sinks", None)])
     run(tmp_path, th, g, Trig(2), Ver(), stop=60)
     armed = [(m, on) for t, i, intent, m, on in g.asks if i == 0 and intent == "the post top" and m]
     assert armed and all(on for _, on in armed) and "pressing A" in armed[0][0]
@@ -272,7 +272,7 @@ def test_the_grounder_is_asked_the_on_top_question_for_a_vertical_program(monkey
 
 def test_an_unverified_firing_is_armed_again_after_its_program(monkeypatch, tmp_path):
     setup(monkeypatch, tmp_path)
-    th, trig, ver = Thinker(2, pound_script(), [("the post top", "the post top", POUND, 1, "the post sinks")]), Trig(2), Ver("failed")
+    th, trig, ver = Thinker(2, pound_script(), [("the post top", "the post top", POUND, 1, "the post sinks", None)]), Trig(2), Ver("failed")
     run(tmp_path, th, Ground(2, ready_at(40)), trig, ver, stop=60)
     assert [a[2] for a in trig.arms] == ["the post top", "the post top"] and 50 <= trig.arms[1][1] <= 52
     assert trig.outcomes == [("f44_0", False, "luna")] and (0, "the post top", "not_verified") in th.attempts
@@ -282,7 +282,7 @@ def test_an_unverified_firing_is_armed_again_after_its_program(monkeypatch, tmp_
 def test_a_directional_program_fires_near_the_point_without_the_grounder_and_holds_on_arrival(monkeypatch, tmp_path):
     setup(monkeypatch, tmp_path)
     script = {0: [(0, "ask")], 3: [(0, go(166, ["the gate"]))]}
-    th, trig = Thinker(2, script, [("the gate", "the gate", DIVE, 1, "Mario dives through")]), Trig(2, after=6)
+    th, trig = Thinker(2, script, [("the gate", "the gate", DIVE, 1, "Mario dives through", None)]), Trig(2, after=6)
     env, out = run(tmp_path, th, Ground(2, {}), trig, None, stop=30)
     assert trig.fired[:2] == [(9, 0), (20, 0)]
     assert all(env.sent[t][0].tolist() == [12] + [0] * 8 for t in range(5, 11))
@@ -301,7 +301,7 @@ def test_a_then_program_is_armed_for_its_first_intent_and_dropped_when_the_think
 def test_a_fade_disarms_and_a_fade_in_a_course_claims_a_star(monkeypatch, tmp_path):
     setup(monkeypatch, tmp_path)
     script = {0: [(0, "ask")], 3: [(0, go(190, ["the open grass", "the post top"]))]}
-    th, trig, ver = Course(2, script, [("the post top", "the post top", POUND, 1, "the post sinks")]), Trig(2), Ver()
+    th, trig, ver = Course(2, script, [("the post top", "the post top", POUND, 1, "the post sinks", None)]), Trig(2), Ver()
     run(tmp_path, th, Ground(2, {}), trig, ver, stop=70, dark=((10, 18), (40, 48)))
     assert trig.disarms == [(0, "fade")]
     stars = [c for c in ver.claims if c[3] == "star"]
@@ -337,7 +337,8 @@ def test_the_notebook_keeps_standing_programs_and_the_player_parses_and_shows_th
     nb = Notebook(tmp_path / "nb")
     assert nb.standing is None
     nb.rewrite("MAP", [], [], 0, standing=[{"place": "the post top", "program": [{"stick": "none", "tilt": "full", "buttons": ["A"], "ticks": 3}, {"stick": "none", "tilt": "full", "buttons": ["Z"], "ticks": 3}], "cycles": 3, "expect": "the post sinks"},
-                                           {"place": "a walk", "program": [{"stick": "up", "tilt": "full", "buttons": [], "ticks": 9}], "cycles": 1, "expect": ""}])
+                                           {"place": "a walk", "program": [{"stick": "up", "tilt": "full", "buttons": [], "ticks": 9}], "cycles": 1, "expect": ""},
+                                           {"place": "the small box", "start": "at or in front of it", "program": [{"stick": "none", "tilt": "full", "buttons": ["B"], "ticks": 1}], "cycles": 1, "expect": "it breaks"}])
     again = Notebook(tmp_path / "nb")
     assert again.standing[0]["place"] == "the post top"
 
@@ -348,11 +349,23 @@ def test_the_notebook_keeps_standing_programs_and_the_player_parses_and_shows_th
             return {}
     p = Player(S2(), "BRIEF", 1, BUTTONS, FACT, again)
     st = p.standing(0)
-    assert len(st) == 1 and st[0][:2] == ("the post top", "the post top") and st[0][3] == 3 and st[0][2].shape == (6, 9)
+    assert len(st) == 2 and st[0][:2] == ("the post top", "the post top") and st[0][3] == 3 and st[0][2].shape == (6, 9) and st[0][5] is None and st[1][5] is False
     assert p.standing(0) is st
     assert "STANDING PROGRAMS" not in p.text(0, 100)
     p.trigger = True
-    assert "'the post top': none+A x3; none+Z x3 x3; expect: the post sinks" in p.text(0, 100)
+    text = p.text(0, 100)
+    assert "'the post top': none+A x3; none+Z x3 x3; expect: the post sinks" in text and "'the small box' (from at or in front of it): none+B x1; expect: it breaks" in text
+
+
+def test_the_thinkers_declared_start_overrides_the_button_rule(monkeypatch, tmp_path):
+    setup(monkeypatch, tmp_path)
+    punch = program([{"stick": "none", "tilt": "full", "buttons": ["B"], "ticks": 1}], BUTTONS, FACT)
+    script = {0: [(0, "ask")], 3: [(0, go(170, ["the small box"]))]}
+    for on, fired in ((None, []), (False, [(9, 0)])):
+        g, trig = Ground(2, {}), Trig(2, after=6)
+        run(tmp_path / str(on), Thinker(2, dict(script), [("the small box", "the small box", punch, 1, "it breaks", on)]), g, trig, None, stop=14)
+        assert trig.fired == fired
+        assert {a[4] for a in g.asks if a[3]} == {on is None}
 
 
 def test_the_reflection_asks_for_standing_programs_and_stores_them(tmp_path):
