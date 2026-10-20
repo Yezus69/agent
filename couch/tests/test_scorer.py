@@ -209,7 +209,7 @@ def test_crl_scorer_equals_dyn_while_mix_is_zero(tmp_path):
         new = np.tile(np.array([12] + [0] * len(BUTTONS)), (n, 1))
         new[:] = out
         sc.step(t, tok, prev, foot, new, np.zeros(n, bool), np.zeros(n, bool))
-    assert sc.len == 8 and sc.stats["crl_plans"] == 24
+    assert sc.live.len == 8 and sc.xb is sc.live and sc.stats["crl_plans"] == 24
     futs = sc.draw(plan.chunks, 99, [0], torch.zeros(1, dtype=torch.long), 64, 6, "cpu")
     pix, stand = sc.predict(tok[:1], prev[:1], foot[:1], futs, sc.belief([0], "cpu"))
     with torch.no_grad():
@@ -299,17 +299,50 @@ def test_active_arm_falls_back_to_uniform_without_spread(tmp_path, monkeypatch):
 
 
 def test_reload_swaps_model_on_new_checkpoint(tmp_path, monkeypatch):
+    import os
+    import time
     import couch.agent.crl as crlmod
-    from couch.agent.scorer import Scorer
     calls = []
     monkeypatch.setattr(crlmod.CRL, "load", staticmethod(lambda path, dev: calls.append(path) or "new"))
     ck = tmp_path / "live.pt"
     ck.write_bytes(b"a")
-    s = Scorer(2, [25] + [2] * 8, ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START"), ["A", "B", "Z"], tmp_path, model="old")
-    s.path = ck
+    s = Scorer(2, FACTORS, BUTTONS, ("A", "B", "Z"), tmp_path, model="old", path=ck)
     s.reload("cpu")
-    assert s.model == "old" and not calls
-    import os, time
+    assert s.model == "old" and not calls and s.xb is s.live
     os.utime(ck, (time.time() + 5, time.time() + 5))
     s.reload("cpu")
-    assert s.model == "new" and s.E is None and s.stats["reloads"] == 1 and calls == [ck]
+    assert s.model == "new" and s.live.E is None and s.stats["reloads"] == 1 and calls == [ck]
+
+
+def test_lineage_model_scores_experiments_with_its_own_ring(tmp_path, monkeypatch):
+    import os
+    import time
+    import couch.agent.crl as crlmod
+    monkeypatch.setattr(crlmod, "spread", lambda out: out["ens"], raising=False)
+    live, ck, xp = Lift(), tmp_path / "live.pt", tmp_path / "xpA.pt"
+    ck.write_bytes(b"a")
+    n = 2
+    sc = Scorer(n, FACTORS, BUTTONS, ("A", "B", "Z"), tmp_path, seed=8, xp=1.0, arms=("C",), model=live, path=ck, xpath=xp)
+    assert sc.xb is not sc.live and sc.xb.model is None
+    plan = Planner(n, Chunks(n, FACTORS, 8), 64)
+    plan.score = sc
+    foot, goals = body(n, [160.0, 80.0])
+    for t in range(15):
+        tick(sc, plan, t, [0, 1], foot, goals, np.zeros((n, len(BUTTONS)), bool), n)
+    xs = [json.loads(l) for l in open(tmp_path / "experiments.jsonl")]
+    assert [x["fallback"] for x in xs if x["env"] == 0] == [True] and sc.live.len == 15 and sc.xb.len == 0
+    lineage = Ens()
+    monkeypatch.setattr(crlmod.CRL, "load", staticmethod(lambda path, dev: lineage if path == xp else None))
+    xp.write_bytes(b"b")
+    os.utime(xp, (time.time() + 5, time.time() + 5))
+    sc.lastxp[:] = -10 ** 9
+    for t in range(15, 30):
+        tick(sc, plan, t, [0, 1], foot, goals, np.zeros((n, len(BUTTONS)), bool), n)
+    sc.reload("cpu")
+    assert sc.xb.model is lineage and sc.model is live and sc.xb.E is None and sc.stats["reloads"] == 1
+    sc.lastxp[:] = -10 ** 9
+    for t in range(30, 70):
+        tick(sc, plan, t, [0, 1], foot, goals, np.zeros((n, len(BUTTONS)), bool), n)
+    xs = [json.loads(l) for l in open(tmp_path / "experiments.jsonl")]
+    a = [x for x in xs if x.get("env") == 0 and x["tick"] >= 30]
+    assert a and not a[0]["fallback"] and a[0]["q"] <= 0.5 and sc.xb.len == 40 and sc.live.len == 70 and lineage.seen

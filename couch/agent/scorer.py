@@ -28,14 +28,56 @@ def temper(s, cap=0.5):
     return hi, p(hi)
 
 
+def stamp(path):
+    return Path(path).stat().st_mtime if path and Path(path).exists() else None
+
+
+class Belief:
+    def __init__(self, model, path, ctx):
+        self.model, self.path, self.ctx, self.mtime = model, path, ctx, stamp(path)
+        self.E, self.P, self.len, self.head = None, None, 0, 0
+
+    def push(self, tok3, prev, foot3, pads):
+        if self.model is None:
+            return
+        with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=tok3.is_cuda):
+            e = self.model.embed(tok3, prev, foot3).float()
+        if self.E is None:
+            self.E, self.P = torch.zeros(len(e), self.ctx, e.shape[-1], device=e.device), torch.zeros(len(e), self.ctx, np.asarray(pads).shape[-1], dtype=torch.long, device=e.device)
+        self.E[:, self.head], self.P[:, self.head] = e, torch.as_tensor(pads, device=e.device)
+        self.head, self.len = (self.head + 1) % self.ctx, min(self.len + 1, self.ctx)
+
+    def state(self, rows, dev):
+        if self.E is None or not self.len:
+            return torch.zeros(len(rows), self.model.hb, device=dev)
+        order = (self.head - self.len + torch.arange(self.len, device=dev)) % self.ctx
+        r = torch.as_tensor(np.asarray(rows), device=dev)
+        with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=self.E.is_cuda):
+            return self.model.track(self.E[r][:, order], self.P[r][:, order])[:, -1].float()
+
+    def reload(self, dev):
+        mt = stamp(self.path)
+        if mt is None or mt == self.mtime:
+            return False
+        from couch.agent.crl import CRL
+        try:
+            m = CRL.load(self.path, dev)
+        except (OSError, RuntimeError, EOFError, KeyError):
+            return False
+        self.model, self.mtime, self.E, self.len, self.head = m, mt, None, 0, 0
+        return True
+
+
 def checksum(futs):
     w = (torch.arange(futs[0, :-1].numel(), device=futs.device) * 2654435761) % 2 ** 31
     return (futs[:, :-1].flatten(1) * w).sum(1) % 2 ** 31
 
 
 class Scorer:
-    def __init__(self, n, factors, buttons, act, run, seed=0, xp=0.3, arms=("C",), model=None, tick=0, structured=48, ctx=150):
-        self.n, self.factors, self.xp, self.model, self.tick, self.m, self.run, self.ctx = n, list(factors), xp, model, tick, structured, Path(run), ctx
+    def __init__(self, n, factors, buttons, act, run, seed=0, xp=0.3, arms=("C",), model=None, tick=0, structured=48, ctx=150, path=None, xmodel=None, xpath=None):
+        self.n, self.factors, self.xp, self.tick, self.m, self.run = n, list(factors), xp, tick, structured, Path(run)
+        self.live = Belief(model, path, ctx)
+        self.xb = self.live if xpath is None or xpath == path else Belief(xmodel, xpath, ctx)
         self.arm = [arms[i % len(arms)] for i in range(n)]
         if model is not None:
             json.dump({"arms": list(arms), "envs": {a: [i for i in range(n) if self.arm[i] == a] for a in arms}}, open(self.run / "crl_arms.json", "w"))
@@ -51,7 +93,7 @@ class Scorer:
         self.cell, self.allow, self.goal, self.sum = np.zeros(n, np.uint8), np.zeros(n, np.uint8), np.zeros((n, 2), np.float32), np.zeros(n, np.int64)
         self.gh, self.hn, self.seen, self.lastg, self.lastxp = np.zeros((n, 11)), np.zeros(n, int), np.full(n, -10 ** 9), np.zeros((n, 2), np.float32), np.full(n, -10 ** 9)
         self.rc, self.rl, self.rp, self.rk, self.ra = [None] * n, np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool)
-        self.E, self.P, self.len, self.head, self.perm, self.futs, self.raw, self.mem = None, None, 0, 0, None, None, None, None
+        self.perm, self.futs, self.raw, self.mem = None, None, None, None
         self.stats = {"xp_asks": 0, "xp": 0, "xp_ticks": 0, "xp_full": 0, "xp_cut": 0, "xp_active": 0, "xp_fallback": 0} | ({"crl_plans": 0, "commit": 0, "commit_ticks": 0, "commit_full": 0, "commit_cut": 0, "reloads": 0} if model is not None else {})
 
     def chunk(self, m, k):
@@ -110,13 +152,12 @@ class Scorer:
             o, ev = m.dyn.out(h).float().view(B, S, T, 3), m.ev(h).float().view(B, S, T, 5)
         return foot3[:, -1, None, None, :2] + o[..., :2], ev[..., :3].softmax(-1)[..., 0]
 
+    @property
+    def model(self):
+        return self.live.model
+
     def belief(self, rows, dev):
-        if self.E is None or not self.len:
-            return torch.zeros(len(rows), self.model.hb, device=dev)
-        order = (self.head - self.len + torch.arange(self.len, device=dev)) % self.ctx
-        r = torch.as_tensor(np.asarray(rows), device=dev)
-        with torch.autocast("cuda", torch.bfloat16, enabled=self.E.is_cuda):
-            return self.model.track(self.E[r][:, order], self.P[r][:, order])[:, -1].float()
+        return self.live.state(rows, dev)
 
     def crl(self, idx, tok3, prev, foot3, futs, d, goals):
         J = [j for j, i in enumerate(idx) if self.arm[i] in ("K", "S")]
@@ -185,10 +226,10 @@ class Scorer:
 
     def active(self, i, tok3, prev, foot3, cand, goal):
         from couch.agent import crl
-        if self.model is None or not hasattr(crl, "spread"):
+        if self.xb.model is None or not hasattr(crl, "spread"):
             return None, {}
         with torch.no_grad():
-            out = self.model.predict(tok3, prev, foot3, cand[None], self.belief([i], cand.device))
+            out = self.xb.model.predict(tok3, prev, foot3, cand[None], self.xb.state([i], cand.device))
             try:
                 s = crl.spread(out)
             except (KeyError, AttributeError):
@@ -230,19 +271,13 @@ class Scorer:
             fh.write(json.dumps(row) + "\n")
 
     def reload(self, dev):
-        path = getattr(self, "path", None)
-        if path is None or not Path(path).exists() or Path(path).stat().st_mtime == getattr(self, "mtime", None):
-            return
-        from couch.agent.crl import CRL
-        self.mtime = Path(path).stat().st_mtime
-        if getattr(self, "loaded", False):
-            self.model, self.E, self.len, self.head = CRL.load(path, dev), None, 0, 0
-            self.stats["reloads"] += 1
-            self.log({"kind": "reload", "tick": int(self.tick), "mtime": self.mtime})
-        self.loaded = True
+        for name, b in (("live", self.live), ("xp", self.xb)) if self.xb is not self.live else (("live", self.live),):
+            if b.reload(dev):
+                self.stats["reloads"] = self.stats.get("reloads", 0) + 1
+                self.log({"kind": "reload", "model": name, "path": str(b.path), "tick": int(self.tick), "mtime": b.mtime})
 
     def step(self, tick, tok3, prev, foot3, pads, done, cut):
-        if self.model is not None and tick % 600 == 0:
+        if tick % 600 == 0:
             self.reload(tok3.device)
         rows = np.zeros(self.n, ROW)
         rows["tick"], rows["i"] = tick, np.where(self.planned, self.pick, -1)
@@ -259,13 +294,9 @@ class Scorer:
                 self.stats[name + ("_full" if self.rp[i] >= self.rl[i] else "_cut")] += 1
                 self.rc[i], self.rk[i] = None, 0
         rows["flag"] = flag
-        if self.model is not None:
-            with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=tok3.is_cuda):
-                e = self.model.embed(tok3, prev, foot3).float()
-            if self.E is None:
-                self.E, self.P = torch.zeros(self.n, self.ctx, e.shape[-1], device=e.device), torch.zeros(self.n, self.ctx, len(self.factors), dtype=torch.long, device=e.device)
-            self.E[:, self.head], self.P[:, self.head] = e, torch.as_tensor(pads, device=e.device)
-            self.head, self.len = (self.head + 1) % self.ctx, min(self.len + 1, self.ctx)
+        self.live.push(tok3, prev, foot3, pads)
+        if self.xb is not self.live:
+            self.xb.push(tok3, prev, foot3, pads)
         with open(self.run / "plan.bin", "ab") as fh:
             fh.write(rows.tobytes())
         self.hn[np.asarray(done, bool)] = 0
