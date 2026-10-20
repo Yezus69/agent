@@ -919,7 +919,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                 owned = (has | hold) & ~prog.active()
                 prog(new)
                 if crl is not None:
-                    stats |= crl.step(tick, tok3, prev, foot3, new, d, cuts | (dark > 0))
+                    stats |= crl.step(tick, tok3, prev, foot3, new, d, cuts | (dark > 0), [pointer.waypoint(i) for i in range(n)] if hasattr(pointer, "waypoint") else None)
                 if outcome is not None:
                     outcome.commit(new, owned)
                 if plan.forced or prog.delays:

@@ -4,7 +4,7 @@ import numpy as np
 import torch
 
 from couch.agent.motor import H, Chunks, Planner
-from couch.agent.scorer import ACTIVE, COMMIT, CONTROL, ROW, XP, Scorer, checksum, family, temper
+from couch.agent.scorer import ACTIVE, COMMIT, CONTROL, PV, ROW, XP, Scorer, checksum, family, temper
 
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
 FACTORS = [25] + [2] * len(BUTTONS)
@@ -28,13 +28,13 @@ def body(n, goal):
     return foot, torch.tensor(goal, dtype=torch.float32).expand(n, 2).clone()
 
 
-def tick(sc, plan, t, idx, foot, goals, allow, n, pads=None, cut=None):
+def tick(sc, plan, t, idx, foot, goals, allow, n, pads=None, cut=None, wps=None):
     out = plan(Still(), idx, torch.zeros(len(idx), 3, 15, 20, 64, dtype=torch.int8), torch.zeros(len(idx), 2, len(FACTORS), dtype=torch.long), foot[idx], goals[idx], allow=allow)
     new = np.tile(np.array([12] + [0] * len(BUTTONS)), (n, 1))
     new[idx] = out
     if pads is not None:
         new = pads(new)
-    sc.step(t, torch.zeros(n, 3, 15, 20, 64, dtype=torch.int8), torch.zeros(n, 2, len(FACTORS), dtype=torch.long), foot, new, np.zeros(n, bool), np.zeros(n, bool) if cut is None else cut)
+    sc.step(t, torch.zeros(n, 3, 15, 20, 64, dtype=torch.int8), torch.zeros(n, 2, len(FACTORS), dtype=torch.long), foot, new, np.zeros(n, bool), np.zeros(n, bool) if cut is None else cut, wps)
     return new
 
 
@@ -374,3 +374,76 @@ def test_paired_control_strips_only_the_buttons_in_both_arms(tmp_path, monkeypat
         assert np.array_equal(got[:, 1:], np.zeros_like(raw[:, 1:]) if x["control"] else raw[:, 1:])
         f = rows["flag"][t:t + L, i]
         assert ((f & CONTROL) > 0).all() == x["control"] and ((f & ACTIVE) > 0).all() == (x["xarm"] == "A") and ((f & XP) > 0).all()
+
+
+class Value(Lift):
+    def __init__(self, goals=True, head=True):
+        super().__init__()
+        self.goals = {"ramp_foot": [1.0] * 256, "bridge_deck": [-1.0] * 256} if goals else None
+        self.head, self.w = head, torch.randn(H, generator=torch.Generator().manual_seed(0))
+
+    def predict(self, tok3, prev, foot3, futs, b=None, goal=None):
+        B, S, T = futs.shape[:3]
+        x = (futs[..., 0].float() * self.w).sum(-1) / 50 + futs[..., 1:4].float().sum((-1, -2)) / 3
+        out = {"hit": torch.zeros(B, S, T), "fade": torch.zeros(B, S, T)}
+        if self.head and goal is not None:
+            out["pv"] = torch.sigmoid(x * goal[:, :1])
+            out["hit"] = (x == x.max(-1, keepdim=True).values).float()[..., None].expand(-1, -1, T).clone()
+        return out
+
+
+class Old(Value):
+    def predict(self, tok3, prev, foot3, futs, b=None):
+        return Value.predict(self, tok3, prev, foot3, futs, b)
+
+
+def test_value_arm_picks_the_best_safe_candidate_and_commits(tmp_path):
+    n, m = 2, Value()
+    sc = Scorer(n, FACTORS, BUTTONS, ("A", "B", "Z"), tmp_path, seed=6, xp=1.0, arms=("P", "C"), model=m, ctx=5)
+    plan = Planner(n, Chunks(n, FACTORS, 6), 64)
+    plan.score = sc
+    assert json.load(open(tmp_path / "crl_arms.json"))["envs"] == {"P": [0], "C": [1]}
+    foot, goals = body(n, [160.0, 80.0])
+    allow, wps = np.zeros((n, len(BUTTONS)), bool), [{"id": "ramp_foot", "pads": None}] * n
+    sent = []
+    for t in range(80):
+        sent.append(tick(sc, plan, t, [0, 1], foot, goals, allow, n, wps=wps))
+        if t == 1:
+            f = sc.futs[0].clone()
+            out = m.predict(None, None, foot[:1], f[None], goal=torch.ones(1, 256))
+            pv, s = out["pv"][0], out["pv"][0] - 0.5 * (out["hit"][0].amax(-1) + out["fade"][0].amax(-1))
+            assert sc.pick[0] == int(s.argmax()) != int(pv.argmax()) and np.array_equal(sent[1][0], f[sc.pick[0], 0].numpy())
+            assert (f[6:54, :, 1:4].sum((-1, -2)) > 0).all() and sc.futs[1, :, :, 1:].sum() == 0
+    assert sc.stats["pv_fallback"] == 1 and sc.stats["pv_plans"] == 79 and sc.stats["commit"] > 0 and sc.stats["crl_plans"] == 0
+    rows = np.fromfile(tmp_path / "plan.bin", ROW).reshape(-1, n)
+    assert ((rows["flag"][:, 0] & PV) > 0).tolist() == [False] + [True] * 79 and not (rows["flag"][:, 1] & (PV | COMMIT)).any() and (rows["flag"][:, 0] & COMMIT).any()
+    for t in range(80):
+        for i in (0, 1):
+            assert int(checksum(sc.regen(plan.chunks, rows[t, i], i, 64, plan.stops, "cpu"))[0]) == int(rows[t, i]["sum"])
+    xs = [json.loads(l) for l in open(tmp_path / "experiments.jsonl")]
+    assert xs[0] == {"kind": "pv_head", "ok": True, "goals": ["bridge_deck", "ramp_foot"], "tick": 0}
+    x = [x for x in xs if x["kind"] == "xp" and x["env"] == 0][0]
+    assert ((rows["flag"][x["tick"]:x["tick"] + x["len"], 0] & XP) > 0).all() and any(y["kind"] == "xp" and y["env"] == 1 for y in xs)
+    log = [json.loads(l) for l in open(tmp_path / "pv.jsonl")]
+    assert log and {r["env"] for r in log} == {0} and {r["wp"] for r in log} == {"ramp_foot"} and (np.diff([r["tick"] for r in log]) >= 10).all()
+    assert all(r["score"] == r["smax"] and r["med"] <= r["max"] and r["pv"] <= r["max"] for r in log)
+
+
+def test_value_arm_is_the_dyn_arm_without_goals_head_or_free_waypoint(tmp_path):
+    n = 2
+    foot, goals = body(n, [160.0, 80.0])
+    allow = np.zeros((n, len(BUTTONS)), bool)
+    for name, make, wp in (("nogoals", lambda: Value(goals=False), None), ("nohead", lambda: Value(head=False), None), ("old", Old, None), ("program", Value, np.ones((5, len(FACTORS)), np.int64))):
+        runs = {}
+        for arms in (("P", "C"), ("C", "C")):
+            d = tmp_path / name / "".join(arms)
+            d.mkdir(parents=True)
+            sc = Scorer(n, FACTORS, BUTTONS, ("A", "B", "Z"), d, seed=6, xp=1.0, arms=arms, model=make(), ctx=5)
+            plan = Planner(n, Chunks(n, FACTORS, 6), 64)
+            plan.score = sc
+            runs[arms] = sc, [tick(sc, plan, t, [0, 1], foot, goals, allow, n, wps=[{"id": "ramp_foot", "pads": wp}] * n) for t in range(40)], (d / "plan.bin").read_bytes()
+        (p, sp, bp), (_, sc_, bc) = runs[("P", "C")], runs[("C", "C")]
+        assert np.array_equal(np.stack(sp), np.stack(sc_)) and bp == bc, name
+        assert p.stats["pv_fallback"] == 40 and p.stats["pv_plans"] == 0 and not (tmp_path / name / "PC" / "pv.jsonl").exists()
+        head = [json.loads(l) for l in open(tmp_path / name / "PC" / "experiments.jsonl")][0]
+        assert head["kind"] == "pv_head" and head["ok"] == (name == "program")

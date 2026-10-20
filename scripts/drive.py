@@ -133,8 +133,8 @@ def main():
     ap.add_argument("--practice", type=int, default=0, help="the chain's step student learns from the verifier's judgment of each course life (one Luna call per life: which chain phrases were reached, and when): GRPO over waypoint segments, bodies alternate arm L (real advantages) and P (yoked placebo); needs --chain-mode student and --verify 1")
     ap.add_argument("--practice-dev", default="cuda:1", help="the practice learner's device (the acting copy is on --device)")
     ap.add_argument("--ask-floor", type=float, default=0.0, help="no new thinker ask within this many seconds of the last unless the body's queue is empty or an event happened (fade, hit, camera cut, verdict); 0 = off")
-    ap.add_argument("--crl", default="", help="a CRL checkpoint (couch/agent/crl.py) that scores the planner's candidates on the bodies of arms K and S")
-    ap.add_argument("--crl-arms", default="K,S,C", help="arms by body index modulo their count: K (CRL), S (CRL with each candidate's buttons from another candidate), C (the Dyn planner)")
+    ap.add_argument("--crl", default="", help="a CRL checkpoint (couch/agent/crl.py) that scores the planner's candidates on the bodies of arms K, S and P")
+    ap.add_argument("--crl-arms", default="K,S,C", help="arms by body index modulo their count: K (CRL), S (CRL with each candidate's buttons from another candidate), C (the Dyn planner), P (on a chain waypoint without a program: the candidate with the highest predicted value of reaching that waypoint minus half its predicted hit and fade risk, committed like K; needs a --crl checkpoint with goals and a pv head, otherwise C; pv.jsonl)")
     ap.add_argument("--xp-model", default="", help="the CRL checkpoint whose ensemble spread chooses the experiments of arm A (default: the --crl model); hot-reloaded when the file changes, with its own belief ring")
     ap.add_argument("--xp", type=float, default=0.0, help="probability that a standing body blocked 15-80 px from its target runs one structured button-timing chunk (logged in experiments.jsonl and plan.bin); with --crl or --xp > 0 every pool holds 48 structured candidates and is logged per tick in <run>/plan.bin")
     ap.add_argument("--remap", type=float, default=0.0, help="controller remapping (lock-step fleet): each body plays under one of 48 mappings (8 stick-grid symmetries x 6 A/B/Z permutations) and draws a new one every this many seconds of game time; the agent chooses, logs and learns its own pads, the game receives the remapped pad; changes in <run>/maps.bin; 0 = off")
@@ -142,6 +142,8 @@ def main():
     a = ap.parse_args()
     if a.remap and a.rt:
         raise ValueError("--remap needs the lock-step fleet")
+    if not set(a.crl_arms.split(",")) <= {"K", "S", "C", "P"}:
+        raise ValueError("--crl-arms takes K, S, C and P")
     outcome_config = json.loads(Path(a.outcome).read_text()) if a.outcome else None
     if outcome_config is not None and (a.learn or a.study or a.eps or not a.store):
         raise ValueError("outcome comparison freezes Dyn, owns exploration and requires --store 1")
