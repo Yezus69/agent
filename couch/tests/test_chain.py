@@ -1,0 +1,298 @@
+import collections
+import json
+import shutil
+
+import cv2
+import numpy as np
+import pytest
+import torch
+import torch.nn as nn
+
+from couch.agent.chain import CHAIN, PLAYER, PROPOSER, ChainPointer
+
+BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
+FACTORS = [25] + [2] * len(BUTTONS)
+STEP = [{"stick": "none", "tilt": "full", "buttons": ["Z"], "ticks": 2}, {"stick": "none", "tilt": "full", "buttons": [], "ticks": 3}]
+
+
+def chain(tmp, timeout=60.0, program0=True):
+    wps = [{"id": "w0", "phrase": "the near end of the wooden bridge", "variants": ["the first planks of the bridge", "the bridge deck"], "expect": "on the bridge", "program": STEP if program0 else None, "cycles": 2, "timeout_s": timeout},
+           {"id": "w1", "phrase": "the far end of the bridge", "variants": ["the landing beyond the bridge"], "expect": "across", "program": None, "cycles": 1, "timeout_s": timeout},
+           {"id": "w2", "phrase": "the top of the anchor post", "variants": [], "expect": "post sinks", "program": STEP, "cycles": 3, "timeout_s": timeout}]
+    p = tmp / "chain.json"
+    p.write_text(json.dumps({"objective": "test star", "waypoints": wps, "written": "now", "source": "thinker"}))
+    return p
+
+
+JPG = {v: cv2.imencode(".jpg", np.full((240, 320, 3), v, np.uint8))[1].tobytes() for v in (0, 120, 246, 255)}
+G = torch.Generator().manual_seed(0)
+VIEW = {k: torch.randint(-127, 128, (15, 20, 64), generator=G, dtype=torch.int8) for k in ("menu", "spawn", "lobby")}
+
+
+def entry(lead=12):
+    return [("walk", 120)] * lead + [("white", 255)] * 6 + [("menu", 246)] * 20 + [("white", 255)] * 6 + [("spawn", 120)] * 40
+
+
+def death():
+    return [("black", 0)] * 6 + [("walk", 120)] * 40
+
+
+class Sim:
+    def __init__(self, n):
+        self.n, self.script, self.tok3 = n, [[] for _ in range(n)], None
+        self.foot3 = torch.zeros(n, 3, 5)
+        self.foot3[..., 0], self.foot3[..., 1], self.foot3[..., 3] = 160.0, 200.0, 1.0
+
+    def push(self, i, rows):
+        self.script[i] += rows
+
+    def frame(self):
+        jp, tok = [], []
+        for i in range(self.n):
+            kind, lum = self.script[i].pop(0) if self.script[i] else ("walk", 120)
+            jp.append(JPG[lum])
+            tok.append(VIEW[kind] if kind in VIEW else torch.full((15, 20, 64), 0, dtype=torch.int8) if kind in ("white", "black") else torch.randint(-127, 128, (15, 20, 64), generator=G, dtype=torch.int8))
+        tok = torch.stack(tok)
+        self.tok3 = tok[:, None].repeat(1, 3, 1, 1, 1) if self.tok3 is None else torch.cat([self.tok3[:, 1:], tok[:, None]], 1)
+        return jp
+
+
+class FakeProposer:
+    def __init__(self, n):
+        self.n, self.answers, self.calls, self.drops, self.tok3 = n, [], [], [], None
+
+    def drop(self, i):
+        self.drops.append(i)
+
+    def __call__(self, t, idle, free=None):
+        self.calls.append(np.flatnonzero(free).tolist())
+        return [("goal", 10.0, 20.0, "walk", -1) if free[i] else None for i in range(self.n)]
+
+
+class FakeNet(nn.Module):
+    def __init__(self, cell=5 * 20 + 3, done=-10.0, jump=-10.0):
+        super().__init__()
+        self.cell, self.done, self.jump = cell, done, jump
+
+    def forward(self, tok3, foot3, e):
+        b = len(tok3)
+        c = torch.full((b, 300), -20.0)
+        c[:, self.cell] = 20.0
+        return c, torch.full((b,), self.done), torch.full((b,), self.jump), torch.zeros(b), torch.zeros(b, 5)
+
+
+class FakeWords:
+    def embed(self, texts):
+        return torch.zeros(len(texts), 256)
+
+
+class FakePlayer:
+    def __init__(self, n):
+        self.n, self.fut, self.asked, self.lat, self.answers = n, [None] * n, np.full(n, -10 ** 9), 70, []
+        self.last = [collections.deque(maxlen=3) for _ in range(n)]
+        self.drops, self.free, self.events, self.reports, self.tok3, self.foot3 = [], [], [], [], None, None
+
+    def offer(self, jpgs):
+        pass
+
+    def drop(self, i):
+        self.drops.append(i)
+
+    def report(self, i, what):
+        self.reports.append((i, what))
+
+    def attempt(self, phrase, kind, secs=0.0, env=0):
+        self.events.append((env, phrase, kind))
+
+    def stats(self):
+        return {"play_calls": 0}
+
+    def __call__(self, t, idle, free=None):
+        self.free.append(np.flatnonzero(free).tolist())
+        return [("goal", 1, 2, [], None, False, ["thinker intent"]) if free[i] and t % 7 == 0 else None for i in range(self.n)]
+
+
+def make(tmp, n=2, mode="qwen", net=None, player=None, **kw):
+    return ChainPointer(chain(tmp, **kw), n, FakeProposer(n), (240, 320), words=FakeWords(), seed=3, log=tmp, mode=mode, student=net, player=player, buttons=BUTTONS, factors=FACTORS)
+
+
+def tick(ptr, sim, t):
+    ptr.offer(sim.frame())
+    ptr.tok3, ptr.foot3 = sim.tok3, sim.foot3
+    return ptr(t, np.ones(sim.n, bool))
+
+
+def run(ptr, sim, t0, t1, hook=None):
+    outs = []
+    for t in range(t0, t1):
+        out = tick(ptr, sim, t)
+        outs.append(out)
+        if hook is not None:
+            hook(t, out)
+    return outs
+
+
+def log(tmp):
+    return [json.loads(l) for l in open(tmp / "chain.jsonl")]
+
+
+def test_castle_to_course_and_reset(tmp_path):
+    ptr, sim = make(tmp_path), Sim(2)
+    sim.push(0, entry())
+    sim.push(1, entry(30))
+    outs = run(ptr, sim, 0, 140)
+    assert ptr.inside.tolist() == [True, True] and ptr.k.tolist() == [0, 0]
+    assert len(ptr.refs) == 1 and (tmp_path / "spawn.npz").exists()
+    assert all(c == [0, 1] for c in ptr.proposer.calls[:10])
+    assert outs[-1][0] is None or outs[-1][0][0] in ("goal", "program")
+    ptr.attempt(ptr.waypoint(0)["phrase"], "reached", 2.0, env=0)
+    assert ptr.k[0] == 1
+    sim.push(0, death())
+    run(ptr, sim, 140, 190)
+    assert not ptr.inside[0] and ptr.k[0] == -1 and ptr.owner[0] == PROPOSER and ptr.inside[1]
+    sim.push(0, entry())
+    run(ptr, sim, 190, 280)
+    rows = log(tmp_path)
+    enters = [r for r in rows if r["kind"] == "enter" and r["env"] == 0]
+    assert len(enters) == 2 and enters[1]["cos"] >= 0.99
+    assert ptr.inside[0] and ptr.k[0] == 0 and ptr.owner[0] == CHAIN
+    assert [r["why"] for r in rows if r["kind"] == "leave"] == ["fade"]
+    ptr.drop(1)
+    assert not ptr.inside[1] and 1 in ptr.proposer.drops
+
+
+def test_qwen_emits_queue_and_advances_on_reached(tmp_path):
+    ptr, sim = make(tmp_path, n=1), Sim(1)
+    sim.push(0, entry())
+    sent = []
+    run(ptr, sim, 0, 120, lambda t, out: sent.append(out[0]) if out[0] is not None and out[0][5:6] == ("lost",) else None)
+    a = sent[0]
+    assert a[0] == "goal" and a[5] == "lost" and a[6][0] in ptr.wps[0]["arms"] and a[6][1:] == ["the far end of the bridge", "the top of the anchor post"]
+    assert isinstance(a[4], np.ndarray) and len(a[4]) == 2 * 6
+    ptr.attempt(a[6][0], "tries", env=0)
+    out = tick(ptr, sim, 120)
+    assert out[0] is None or out[0][0] == "program"
+    ptr.attempt(a[6][0], "reached", 4.0, env=0)
+    assert ptr.k[0] == 1
+    out = tick(ptr, sim, 121)
+    assert out[0][5] == "lost" and out[0][6][0] in ptr.wps[1]["arms"] and out[0][4] is None
+    ptr.attempt("the top of the anchor post", "reached", 4.0, env=0)
+    assert ptr.k[0] == 3 and ptr.waypoint(0) is None
+    kinds = [r["kind"] for r in log(tmp_path)]
+    assert kinds.count("advance") == 3 and kinds.count("claim") == 2
+
+
+def test_student_goals_hop_and_done(tmp_path):
+    ptr, sim = make(tmp_path, n=1, mode="student", net=FakeNet()), Sim(1)
+    sim.push(0, entry())
+    outs = run(ptr, sim, 0, 140)
+    goals = [o[0] for o in outs if o[0] is not None and len(o[0]) == 7 and o[0][5] is True]
+    assert goals and goals[-1][1:3] == (3 * 16 + 8.0, 5 * 16 + 8.0) and goals[-1][6] == [ptr.wps[0]["arms"][ptr.v[0]]]
+    ptr.net.jump = 10.0
+    outs = run(ptr, sim, 140, 150)
+    hop = [o[0] for o in outs if o[0] is not None and o[0][0] == "program"][0]
+    assert hop[1][:, 1].any() and ptr.counts["hops"] == 1
+    ptr.net.jump, ptr.net.done = -10.0, 10.0
+    outs = run(ptr, sim, 150, 200)
+    prog = [o[0] for o in outs if o[0] is not None and o[0][0] == "program" and len(o[0][1]) == 12]
+    assert ptr.k[0] >= 1 and prog and prog[0][3][0] in ptr.wps[1]["arms"]
+    claims = [r for r in log(tmp_path) if r["kind"] == "claim"]
+    assert claims[0]["source"] == "student" and claims[0]["wp"] == "w0"
+
+
+def test_timeout_does_not_advance(tmp_path):
+    ptr, sim = make(tmp_path, n=1, timeout=3.0), Sim(1)
+    sim.push(0, entry())
+    sent = []
+    run(ptr, sim, 0, 200, lambda t, out: sent.append(t) if out[0] is not None and out[0][5:6] == ("lost",) else None)
+    rows = log(tmp_path)
+    assert ptr.k[0] == 0 and not [r for r in rows if r["kind"] == "advance"]
+    outs = [r for r in rows if r["kind"] == "timeout"]
+    assert len(outs) >= 2 and len(sent) >= len(outs)
+    arm = json.loads((tmp_path / "chain_arms.json").read_text())["w0"] if (tmp_path / "chain_arms.json").exists() else ptr.arms["w0"]
+    ptr.save()
+    assert sum(ptr.arms["w0"]["b"]) - 3 >= len(outs)
+    assert ptr.ledger.find(ptr.wps[0]["arms"][0])["tries"] >= 0 and any(r.get("chain_timeout") for r in ptr.ledger.rows)
+    assert arm["arms"] == ptr.wps[0]["arms"]
+
+
+def test_propensities_sum_to_one(tmp_path):
+    ptr = make(tmp_path, n=4)
+    ptr.inside[:] = True
+    ptr.arms["w0"] = {"arms": ptr.wps[0]["arms"], "a": [5.0, 1.0, 2.0], "b": [1.0, 4.0, 2.0]}
+    for i in range(4):
+        for _ in range(5):
+            ptr.reset(i, "test")
+    draws = [r for r in log(tmp_path) if r["kind"] == "draw"]
+    assert len(draws) == 20
+    for r in draws:
+        assert abs(sum(r["p"]) - 1.0) < 1e-9 and r["p"][r["variant"]] > 0
+    assert np.mean([r["variant"] == 0 for r in draws]) > 0.5
+
+
+def test_deterministic_resume(tmp_path):
+    a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+    a_dir.mkdir()
+    ptr, sim = make(a_dir, n=2, mode="student", net=FakeNet(jump=10.0)), Sim(2)
+    sim.push(0, entry())
+    sim.push(1, entry(20))
+    run(ptr, sim, 0, 150)
+    ptr.save()
+    shutil.copytree(a_dir, b_dir)
+    twin = make(b_dir, n=2, mode="student", net=FakeNet(jump=10.0))
+    assert json.dumps(twin.state()) == json.dumps(ptr.state()) and twin.arms == ptr.arms and len(twin.refs) == len(ptr.refs)
+    twin.decided, twin.busy, twin.owner, twin.still, twin.sent = ptr.decided.copy(), ptr.busy.copy(), ptr.owner.copy(), ptr.still.copy(), list(ptr.sent)
+    g = G.get_state()
+    x = run(ptr, sim, 150, 200)
+    G.set_state(g)
+    sim2 = Sim(2)
+    sim2.tok3, sim2.script = sim.tok3, [[] for _ in range(2)]
+    y = []
+    for t in range(150, 200):
+        y.append(tick(twin, sim2, t))
+    flat = lambda outs: [None if o is None else (o[0], np.asarray(o[1]).tolist()) for out in outs for o in out]
+    assert flat(x) == flat(y)
+    tail = lambda d: [l for l in open(d / "chain.jsonl")][-5:]
+    assert tail(a_dir) == tail(b_dir)
+
+
+def test_thinker_mux_cap_and_forwarding(tmp_path):
+    player = FakePlayer(3)
+    ptr, sim = make(tmp_path, n=3, mode="thinker", player=player, net=FakeNet()), Sim(3)
+    assert ptr.instant is False and ptr.fut is player.fut and ptr.lat == 70 and ptr.last is player.last
+    ptr.options = True
+    assert player.options is True
+    ptr.cap(1)
+    sim.push(2, entry())
+    run(ptr, sim, 0, 60)
+    assert player.free[0] == [0] and ptr.proposer.calls[0] == [1, 2]
+    run(ptr, sim, 60, 120)
+    assert ptr.inside[2] and ptr.owner.tolist() == [PROPOSER, PROPOSER, PLAYER] and player.free[-1] == [2]
+    assert 0 in player.drops and player.asked[2] == -10 ** 9
+    outs = run(ptr, sim, 120, 130)
+    for out in outs:
+        for i in (0, 1):
+            assert out[i] is None or out[i][0] == "program" or (out[i][0] == "goal" and out[i][5] is True)
+    ptr.attempt("the far end of the bridge", "reached", 3.0, env=2)
+    assert ptr.k[2] == 2 and player.events[-1] == (2, "the far end of the bridge", "reached")
+    sim.push(2, death())
+    run(ptr, sim, 130, 180)
+    assert ptr.owner.tolist() == [PLAYER, PROPOSER, PROPOSER] and ptr.entered.tolist() == [False, False, True] and 2 in player.drops
+    switches = [r for r in log(tmp_path) if r["kind"] == "switch"]
+    assert switches and all(r["frm"] != r["to"] for r in switches)
+    assert "play_calls" in ptr.stats() and ptr.stats()["chain_owner"] == [1, 2, 0]
+    ptr.cap(0)
+    run(ptr, sim, 180, 182)
+    assert ptr.owner.tolist() == [PLAYER, PLAYER, PROPOSER]
+
+
+def test_release_on_still_view(tmp_path):
+    ptr, sim = make(tmp_path, n=1, mode="student", net=FakeNet()), Sim(1)
+    sim.push(0, entry() + [("spawn", 120)] * 60)
+    outs = run(ptr, sim, 0, 200)
+    rel = [o[0] for o in outs if o[0] is not None and o[0][0] == "program" and 20 <= len(o[0][1]) <= 40]
+    assert ptr.counts["release"] >= 1 and rel
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-q"])

@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("KMP_BLOCKTIME", "0")
 HEADS = "/home/yezus/agent/runs/motor/labels"
+STUDENT = "/home/yezus/agent/runs/hands/student/student.pt"
 BASE = "You are the player of a video game. Read the user's message and the images, then answer only with the requested JSON. Never run commands, never read or write files."
 
 
@@ -119,6 +120,9 @@ def main():
     ap.add_argument("--dyn", default=f"{HEADS}/dyn2/f2_full.pt", help="initial controls model (a dyn.pt from a run, or the offline head)")
     ap.add_argument("--reader", default="/home/yezus/agent/runs/k1/hud/reader_v8.pt")
     ap.add_argument("--outcome", default="", help="outcome selector experiment JSON (paired training or frozen L/P/F0)")
+    ap.add_argument("--chain", default="", help="a chain.json the thinker wrote (ordered waypoints of an objective from the course start); bodies follow it in the course, the pointer head drives castle legs")
+    ap.add_argument("--chain-mode", default="student", choices=("student", "qwen", "thinker"), help="student: the 10 Hz step student points the chain phrase; qwen: the grounder's fast loop (--fast) walks the chain phrases; thinker: the Player plays in the course and before the first entry, the pointer head drives later castle legs")
+    ap.add_argument("--chain-cap", type=int, default=0, help="thinker mode: at most this many bodies with the Player at once, deepest chain progress first (0 = no cap)")
     a = ap.parse_args()
     outcome_config = json.loads(Path(a.outcome).read_text()) if a.outcome else None
     if outcome_config is not None and (a.learn or a.study or a.eps or not a.store):
@@ -203,13 +207,29 @@ def main():
             store, reader = Store(run / "store", a.envs, env.factors), Reader(a.reader, dev)
         if a.study:
             study = Study(dyn, store, a.study_dev)
-        ground = Grounder(Local(model=a.ground_model, log=str(run / "ground_raw.jsonl"), workers=2 * a.envs + 2, timeout=3.0 if a.fast else 10.0, temperature=0.0, max_tokens=80 if a.fast else 300, instructions="Answer only with the requested JSON."), a.envs, env.frame_hw, fast=bool(a.fast)) if a.ground and a.point else None
+        ground = Grounder(Local(model=a.ground_model, log=str(run / "ground_raw.jsonl"), workers=2 * a.envs + 2, timeout=3.0 if a.fast else 10.0, temperature=0.0, max_tokens=80 if a.fast else 300, instructions="Answer only with the requested JSON."), a.envs, env.frame_hw, fast=bool(a.fast)) if a.ground and (a.point or (a.chain and a.chain_mode == "qwen")) else None
         student, starm = None, None
         opts = np.array([float(x) for x in a.options.split(",")]) if a.options else None
         assert opts is None or (len(opts) == 3 and a.fast and a.ground), "--options needs three probabilities, --fast and the grounder"
         opts = opts / opts.sum() if opts is not None else None
         if opts is not None:
             pointer.options = True
+        if a.chain or a.chain_mode == "thinker":
+            from couch.agent.chain import ChainPointer
+            assert a.chain_mode != "thinker" or a.point, "--chain-mode thinker needs --point 1"
+            pro = pointer if isinstance(pointer, Proposer) else None
+            if pro is None:
+                head = Head().to(dev).eval()
+                sd = torch.load(a.head, map_location=dev)
+                head.load_state_dict(sd.get("state", sd))
+                pro = Proposer(head, a.envs)
+            net = words = None
+            if a.chain and a.chain_mode != "qwen":
+                from couch.agent.student import load as load_student
+                from couch.agent.words import Words
+                net, words = load_student(a.student or STUDENT, dev), Words(str(dev))
+            pointer = ChainPointer(a.chain or None, a.envs, pro, env.frame_hw, words=words, seed=a.seed, log=run, mode=a.chain_mode, student=net, player=pointer if a.chain_mode == "thinker" else None, buttons=buttons, factors=env.factors)
+            pointer.cap(a.chain_cap)
         if a.student:
             from couch.agent.student import load as load_student
             from couch.agent.words import Words

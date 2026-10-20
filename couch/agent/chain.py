@@ -1,0 +1,412 @@
+import collections
+import json
+import os
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import cv2
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from couch.agent.motor import Chunks
+from couch.agent.player import Ledger, program
+
+FLOOR, CEIL, RUN, RUN_WHITE, SETTLE, WINDOW = 24.0, 250.0, 5, 4, 5, 30
+SPAWN, MENU, SCENE, STEADY, CALM, STILL, HOLD = 0.99, 0.95, 0.9, 0.995, 0.95, 0.97, 30
+PLAYER, PROPOSER, CHAIN = 0, 1, 2
+
+
+def load(path, buttons, factors):
+    c = json.loads(Path(path).read_text())
+    out = []
+    for w in c["waypoints"]:
+        pads, reps = program(w.get("program") or [], list(buttons), list(factors)), min(8, max(1, int(w.get("cycles") or 1)))
+        if reps > 1 and len(pads):
+            gap = np.array([[pads[-1, 0]] + [0] * (len(factors) - 1)], np.int64)
+            pads = np.concatenate([np.concatenate([pads, gap], 0)] * reps, 0)[:300]
+        arms = list(dict.fromkeys([w["phrase"]] + [v for v in w.get("variants") or [] if v]))[:4]
+        out.append({"id": str(w["id"]), "arms": arms, "expect": w.get("expect", ""), "pads": pads if len(pads) else None, "cycles": reps, "timeout": int(10 * float(w.get("timeout_s") or 45))})
+    return c.get("objective", ""), out
+
+
+def cosine(a, b):
+    return F.normalize(a.float().flatten(1), dim=1) @ F.normalize(b.float().flatten(1), dim=1).T
+
+
+def luma(j):
+    return float(cv2.imdecode(np.frombuffer(j, np.uint8), cv2.IMREAD_REDUCED_GRAYSCALE_8).mean())
+
+
+class ChainPointer:
+    def __init__(self, chain_path, n, proposer, hw, words=None, spawn_ref=None, seed=0, log=None, arms=None, mode="student", student=None, player=None, buttons=(), factors=()):
+        self.n, self.proposer, self.hw, self.words, self.mode, self.net, self.player = n, proposer, hw, words, mode, student, player
+        self.names, self.factors, self.seed, self.policy = list(buttons), list(factors), seed, None
+        self.instant = player is None
+        self.run = Path(log) if log is not None else None
+        self.objective, self.wps = load(chain_path, buttons, factors) if chain_path else ("", [])
+        self.armfile = Path(arms) if arms is not None else self.run / "chain_arms.json" if self.run is not None else None
+        self.reffile = Path(spawn_ref) if spawn_ref is not None else self.run / "spawn.npz" if self.run is not None else None
+        if player is None:
+            self.fut, self.asked, self.lat = [None] * n, np.full(n, -10 ** 9), 60
+            self.last = [collections.deque(maxlen=3) for _ in range(n)]
+            self.ledger = Ledger(self.run / "ledger.json") if self.run is not None else None
+        self.tok3 = self.foot3 = None
+        self.emits, self.vec, self.limit, self.pool = [], {}, n, ThreadPoolExecutor(8)
+        self.k, self.v, self.start, self.inside, self.entered = np.full(n, -1), np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool), np.zeros(n, bool)
+        self.streak, self.busy, self.decided, self.sent, self.trying = np.zeros(n, int), np.zeros(n, int), np.full(n, -10 ** 9), [None] * n, [None] * n
+        self.owner = np.full(n, PLAYER if player is not None else PROPOSER)
+        self.lum, self.dark, self.white, self.settle, self.win = np.full(n, 128.0), np.zeros(n, int), np.zeros(n, bool), np.zeros(n, int), np.zeros(n, int)
+        self.pre, self.cand, self.post, self.at, self.still = [None] * n, [None] * n, [None] * n, np.full(n, -10 ** 9), np.zeros(n, int)
+        self.calm, self.calmed, self.anchor, self.fstill = np.zeros(n, bool), np.zeros(n, bool), np.zeros((n, 2)), np.zeros(n, int)
+        self.refs, self.cands = [], []
+        self.rng, self.chunks = np.random.default_rng(seed), Chunks(1, factors or [25], seed + 7)
+        self.draws, self.tick, self.dirty = 0, 0, False
+        self.arms = {}
+        self.counts = collections.Counter()
+        self.restore()
+
+    def __getattr__(self, k):
+        p = self.__dict__.get("player")
+        if p is None or k.startswith("__"):
+            raise AttributeError(k)
+        return getattr(p, k)
+
+    def __setattr__(self, k, v):
+        if k in ("options", "concrete_intents") and self.__dict__.get("player") is not None:
+            setattr(self.player, k, v)
+        object.__setattr__(self, k, v)
+
+    @property
+    def answers(self):
+        return (self.player.answers if self.player is not None else []) + self.proposer.answers + self.emits
+
+    def cap(self, k):
+        self.limit = self.n if not k else int(k)
+
+    def offer(self, jpgs):
+        self.lum = np.array(list(self.pool.map(luma, jpgs)))
+        if self.player is not None:
+            self.player.offer(jpgs)
+
+    def drop(self, i):
+        if self.inside[i]:
+            self.leave(i, "reset")
+        self.dark[i], self.settle[i], self.win[i], self.white[i], self.at[i], self.still[i], self.calm[i] = 0, 0, 0, False, -10 ** 9, 0, False
+        self.pre[i] = self.cand[i] = self.post[i] = None
+        self.proposer.drop(i)
+        if self.player is not None:
+            self.player.drop(i)
+
+    def report(self, i, what):
+        if self.player is not None:
+            self.player.report(i, what)
+
+    def same(self, a, b):
+        if not a or not b:
+            return False
+        x, y = Ledger.words(a), Ledger.words(b)
+        return len(x & y) / max(1, len(x | y)) >= 0.6
+
+    def attempt(self, phrase, kind, secs=0.0, env=0):
+        if self.player is not None:
+            self.player.attempt(phrase, kind, secs, env)
+        elif self.ledger is not None:
+            self.ledger.event(phrase, kind, secs)
+        if kind == "tries":
+            self.trying[env] = phrase
+        if kind == "reached" and self.inside[env] and 0 <= self.k[env] < len(self.wps):
+            j = next((j for j in range(self.k[env], len(self.wps)) if any(self.same(phrase, p) for p in self.wps[j]["arms"])), None)
+            if j is not None:
+                self.note("claim", env, source="grounder" if self.owner[env] == CHAIN else "player", wp=self.wps[j]["id"], phrase=phrase)
+                while self.k[env] <= j:
+                    self.advance(env, "reached")
+
+    def waypoint(self, i):
+        if not self.inside[i] or not 0 <= self.k[i] < len(self.wps):
+            return None
+        w = self.wps[self.k[i]]
+        return {"id": w["id"], "k": int(self.k[i]), "phrase": w["arms"][self.v[i]], "pads": w["pads"], "cycles": w["cycles"], "expect": w["expect"]}
+
+    def in_course(self, i):
+        return bool(self.inside[i])
+
+    def spawn_view(self, tok):
+        if not self.refs:
+            return 0.0
+        return float(cosine(torch.as_tensor(tok)[None], torch.stack(self.refs).to(torch.as_tensor(tok).device)).max())
+
+    def note(self, kind, i, **kw):
+        self.counts[kind] += 1
+        if self.run is not None:
+            with open(self.run / "chain.jsonl", "a") as fh:
+                fh.write(json.dumps({"kind": kind, "tick": int(self.tick), "env": int(i)} | kw) + "\n")
+
+    def arm(self, wid):
+        w = next(w for w in self.wps if w["id"] == wid)
+        return self.arms.setdefault(wid, {"arms": list(w["arms"]), "a": [1.0] * len(w["arms"]), "b": [1.0] * len(w["arms"])})
+
+    def draw(self, i):
+        if not 0 <= self.k[i] < len(self.wps):
+            return
+        wid = self.wps[self.k[i]]["id"]
+        a = self.arm(wid)
+        s = np.random.default_rng((self.seed, self.draws)).beta(a["a"], a["b"], (4096, len(a["a"])))
+        p = np.bincount(s.argmax(1), minlength=len(a["a"])) / len(s)
+        self.v[i], self.draws = int(self.rng.choice(len(p), p=p)), self.draws + 1
+        self.note("draw", i, wp=wid, variant=int(self.v[i]), p=[float(x) for x in p])
+
+    def score(self, i, ok):
+        if 0 <= self.k[i] < len(self.wps):
+            a = self.arm(self.wps[self.k[i]]["id"])
+            a["a" if ok else "b"][self.v[i]] += 1.0
+            self.dirty = True
+
+    def reset(self, i, why):
+        self.k[i], self.start[i], self.streak[i], self.sent[i] = 0, self.tick, 0, None
+        self.draw(i)
+        self.note("reset", i, why=why)
+        self.dirty = True
+
+    def advance(self, i, why):
+        w = self.waypoint(i)
+        if w is None:
+            return
+        self.score(i, True)
+        secs = (self.tick - self.start[i]) / 10
+        if self.player is None and self.ledger is not None:
+            self.ledger.event(w["phrase"], "chain_reached", secs)
+        self.k[i], self.start[i], self.streak[i], self.sent[i] = self.k[i] + 1, self.tick, 0, None
+        self.note("advance", i, why=why, wp=w["id"], variant=int(self.v[i]), secs=secs, depth=int(self.k[i]))
+        self.draw(i)
+        self.dirty = True
+
+    def enter(self, i, c):
+        self.inside[i], self.entered[i] = True, True
+        self.note("enter", i, cos=round(c, 5))
+        self.reset(i, "entry")
+
+    def leave(self, i, why):
+        self.score(i, False)
+        self.inside[i], self.k[i] = False, -1
+        self.note("leave", i, why=why)
+        self.dirty = True
+
+    def detect(self):
+        tok = self.tok3[:, -1]
+        steady = torch.nn.functional.cosine_similarity(tok.float().flatten(1), self.tok3[:, -2].float().flatten(1), dim=1).cpu().numpy()
+        self.still = np.where(steady >= STILL, self.still + 1, 0)
+        if self.foot3 is not None:
+            f = self.foot3[:, -1, :2].float().cpu().numpy()
+            moved = np.abs(f - self.anchor).max(1) >= 6
+            self.anchor[moved], self.fstill = f[moved], np.where(moved, 0, self.fstill + 1)
+        refs = torch.stack(self.refs).to(tok.device) if self.refs else None
+        for i in range(self.n):
+            l = self.lum[i]
+            if l < FLOOR or l > CEIL:
+                if self.dark[i] == 0:
+                    if self.win[i]:
+                        self.event(i, self.tok3[i, -2].clone() if self.cand[i] is None else self.cand[i])
+                    self.pre[i], self.white[i], self.calmed[i] = self.tok3[i, 0].clone(), False, self.calm[i]
+                self.dark[i] += 1
+                self.white[i] |= l > CEIL
+                self.win[i] = self.settle[i] = 0
+                continue
+            if self.dark[i]:
+                if self.dark[i] >= (RUN_WHITE if self.white[i] else RUN):
+                    self.settle[i], self.win[i], self.cand[i] = SETTLE, WINDOW, None
+                self.dark[i] = 0
+                continue
+            if self.settle[i]:
+                self.settle[i] -= 1
+                self.calm[i] = self.settle[i] == 0
+                continue
+            self.calm[i] &= steady[i] >= CALM
+            if not self.win[i]:
+                continue
+            self.win[i] -= 1
+            if self.cand[i] is None and steady[i] >= STEADY:
+                self.cand[i] = tok[i].clone()
+            c = float(cosine(tok[i:i + 1], refs).max()) if refs is not None else 0.0
+            if c >= SPAWN:
+                self.win[i] = 0
+                self.post[i], self.at[i] = tok[i].clone(), self.tick
+                self.enter(i, c)
+            elif not self.win[i]:
+                self.event(i, tok[i].clone() if self.cand[i] is None else self.cand[i])
+
+    def event(self, i, post):
+        moved = float(cosine(self.pre[i][None], post[None])) < SCENE
+        menu = self.calmed[i] and self.post[i] is not None and self.tick - self.at[i] <= 600 and float(cosine(self.pre[i][None], self.post[i][None])) >= MENU
+        self.post[i], self.at[i] = post, self.tick
+        if menu and moved:
+            self.spawned(post)
+            self.enter(i, 0.0)
+        elif moved and self.inside[i]:
+            self.leave(i, "fade")
+
+    def spawned(self, tok):
+        for c in self.cands:
+            if float(cosine(c[0][None], tok[None])) >= SPAWN:
+                c[1] += 1
+                if c[1] == 2:
+                    self.refs.append(c[0].cpu())
+                    self.note("spawn_ref", -1, refs=len(self.refs))
+                    self.save_refs()
+                return
+        self.cands.append([tok, 1])
+
+    def mux(self):
+        if self.player is None:
+            new = np.where(self.inside & (len(self.wps) > 0), CHAIN, PROPOSER)
+        else:
+            want = [i for i in range(self.n) if not self.entered[i] or self.inside[i]]
+            gets = set(sorted(want, key=lambda i: (not self.inside[i], -int(self.k[i]), self.owner[i] != PLAYER, i))[:self.limit])
+            spare = CHAIN if self.net is not None and self.wps else PROPOSER
+            new = np.array([PLAYER if i in gets else spare if self.inside[i] else PROPOSER for i in range(self.n)])
+        for i in np.flatnonzero(new != self.owner):
+            if self.owner[i] == PLAYER:
+                self.player.drop(i)
+            if new[i] == PLAYER:
+                self.player.asked[i] = -10 ** 9
+            if new[i] == PROPOSER:
+                self.proposer.drop(i)
+            self.sent[i], self.busy[i] = None, 0
+            if self.player is not None:
+                self.note("switch", i, frm=int(self.owner[i]), to=int(new[i]))
+        self.owner = new
+
+    def queue(self, i):
+        if self.owner[i] != CHAIN or not 0 <= self.k[i] < len(self.wps):
+            return []
+        return [self.wps[self.k[i]]["arms"][self.v[i]]] + [w["arms"][0] for w in self.wps[self.k[i] + 1:self.k[i] + 3]]
+
+    def hop(self, i, q):
+        f0 = self.foot3[i, -1, :2]
+        dx, dy = float(q[0] - f0[0]), float(q[1] - f0[1])
+        g, r = int(round(np.sqrt(self.factors[0]))), max(abs(dx), abs(dy), 1e-6)
+        cell = (g // 2 + int(round(-dy / r * (g // 2)))) * g + (g // 2 + int(round(dx / r * (g // 2))))
+        hold, double = int(self.rng.integers(3, 11)), bool(self.rng.random() < 0.1)
+        pads = np.zeros((hold + 4 + (hold + 4 if double else 0), len(self.factors)), np.int64)
+        pads[:, 0], pads[:hold, 1 + self.names.index("A")] = cell, 1
+        if double:
+            pads[hold + 4:2 * hold + 4, 1 + self.names.index("A")] = 1
+        return pads
+
+    def program(self, out, i, pads, kind):
+        out[i] = ("program", pads, 1, self.queue(i))
+        self.busy[i], self.asked[i] = self.tick + len(pads) + 2, self.tick
+        self.counts[kind] += 1
+
+    def __call__(self, tick, ready):
+        self.tick, out = tick, [None] * self.n
+        if self.tok3 is not None:
+            self.detect()
+        self.mux()
+        if self.player is not None:
+            self.player.tok3, self.player.foot3 = self.tok3, self.foot3
+            got = self.player(tick, ready, self.owner == PLAYER)
+            for i in np.flatnonzero(self.owner == PLAYER):
+                out[i] = got[i]
+        free = (self.owner == PROPOSER) & (self.busy <= tick)
+        if free.any() and self.tok3 is not None:
+            self.proposer.tok3 = self.tok3
+            got = self.proposer(tick, ready, free)
+            for i in np.flatnonzero(free):
+                a = got[i]
+                if a is not None:
+                    out[i], self.asked[i] = a if self.instant or a[0] != "goal" else ("goal", a[1], a[2], "walk", None, True), tick
+        for i in np.flatnonzero(((self.still >= HOLD) | ((self.fstill >= HOLD) & (self.owner == PROPOSER))) & (self.owner != PLAYER) & (self.busy <= tick)):
+            self.program(out, i, self.chunks.seq(1, int(self.rng.integers(20, 41)))[0], "release")
+            self.still[i] = self.fstill[i] = 0
+        mine = [i for i in np.flatnonzero((self.owner == CHAIN) & (self.busy <= tick)) if 0 <= self.k[i] < len(self.wps)]
+        for i in mine:
+            if tick - self.start[i] > self.wps[self.k[i]]["timeout"]:
+                self.score(i, False)
+                self.attempt(self.wps[self.k[i]]["arms"][self.v[i]], "chain_timeout", env=i)
+                self.note("timeout", i, wp=self.wps[self.k[i]]["id"], variant=int(self.v[i]))
+                self.start[i], self.sent[i], self.streak[i] = tick, None, 0
+                self.draw(i)
+        if self.mode == "qwen":
+            for i in mine:
+                ph = self.wps[self.k[i]]["arms"][self.v[i]]
+                if self.sent[i] != (self.k[i], self.v[i]) or not self.same(self.trying[i], ph):
+                    out[i], self.sent[i], self.asked[i] = ("goal", 0, 0, [], self.wps[self.k[i]]["pads"], "lost", self.queue(i)), (self.k[i], self.v[i]), tick
+                    self.emits.append({"env": int(i), "t": int(tick), "wp": self.wps[self.k[i]]["id"], "phrase": ph})
+                    self.counts["sent"] += 1
+        elif self.net is not None and self.tok3 is not None:
+            self.student(out, [i for i in mine if tick - self.decided[i] >= 5])
+        if self.dirty and tick % 50 == 0:
+            self.save()
+        return out
+
+    def student(self, out, due):
+        if not due:
+            return
+        from couch.agent.student import step
+        phrases = [self.wps[self.k[i]]["arms"][self.v[i]] for i in due]
+        for ph in set(phrases) - set(self.vec):
+            self.vec[ph] = self.words.embed([ph])[0].float()
+        dev = self.tok3.device
+        xy, pj, pd, conf = step(self.net, self.tok3[due], self.foot3[due], torch.stack([self.vec[p] for p in phrases]).to(dev))
+        if self.policy is not None:
+            xy, self.logp, self.extra = self.policy.act(due, self.tok3[due], self.foot3[due], phrases)
+        H, W = self.hw
+        far = ((xy - self.foot3[due, -1, :2]).norm(dim=-1) >= 15).cpu().numpy()
+        xy, pj, pd, conf = xy.cpu().numpy(), pj.cpu().numpy(), pd.cpu().numpy(), conf.cpu().numpy()
+        for j, i in enumerate(due):
+            self.decided[i] = self.tick
+            self.streak[i] = self.streak[i] + 1 if pd[j] > 0.5 else 0
+            if self.streak[i] >= 3:
+                pads = self.wps[self.k[i]]["pads"]
+                self.note("claim", i, source="student", wp=self.wps[self.k[i]]["id"], phrase=phrases[j], done=round(float(pd[j]), 3))
+                self.advance(i, "done")
+                if pads is not None:
+                    self.program(out, i, pads, "standing")
+                continue
+            x, y = min(W - 1.0, max(0.0, float(xy[j, 0]))), min(H - 1.0, max(0.0, float(xy[j, 1])))
+            if pj[j] > 0.5 and far[j]:
+                self.program(out, i, self.hop(i, (x, y)), "hops")
+            elif conf[j] >= 0.3 and far[j]:
+                out[i], self.asked[i] = ("goal", x, y, [], None, True, [phrases[j]]), self.tick
+                self.counts["goals"] += 1
+
+    def stats(self):
+        row = {"chain_" + k: int(v) for k, v in self.counts.items()} | {"chain_in": int(self.inside.sum()), "chain_depth": int(self.k.max()), "chain_refs": len(self.refs),
+                                                                         "chain_owner": [int((self.owner == o).sum()) for o in (PLAYER, PROPOSER, CHAIN)]}
+        return (self.player.stats() if self.player is not None else {}) | row
+
+    def state(self):
+        return {"k": self.k.tolist(), "v": self.v.tolist(), "start": self.start.tolist(), "inside": self.inside.tolist(), "entered": self.entered.tolist(), "draws": self.draws, "tick": self.tick,
+                "rng": self.rng.bit_generator.state, "chunks": self.chunks.rng.bit_generator.state, "counts": dict(self.counts)}
+
+    def save(self):
+        self.dirty = False
+        if self.run is None:
+            return
+        for path, obj in ((self.run / "chain_state.json", self.state()), (self.armfile, self.arms)):
+            with open(path.with_suffix(".tmp"), "w") as fh:
+                json.dump(obj, fh)
+            os.replace(path.with_suffix(".tmp"), path)
+        if self.player is None and self.ledger is not None:
+            self.ledger.save()
+
+    def save_refs(self):
+        if self.reffile is not None:
+            np.savez(self.reffile.with_suffix(".tmp.npz"), refs=torch.stack(self.refs).cpu().numpy())
+            os.replace(self.reffile.with_suffix(".tmp.npz"), self.reffile)
+
+    def restore(self):
+        if self.armfile is not None and self.armfile.exists():
+            self.arms = json.loads(self.armfile.read_text())
+        if self.reffile is not None and self.reffile.exists():
+            self.refs = [torch.as_tensor(r) for r in np.load(self.reffile)["refs"]]
+        path = self.run / "chain_state.json" if self.run is not None else None
+        if path is None or not path.exists():
+            return
+        s = json.loads(path.read_text())
+        if len(s["k"]) != self.n:
+            raise ValueError("chain resume body count changed")
+        self.k, self.v, self.start, self.inside, self.entered = (np.array(s[x]) for x in ("k", "v", "start", "inside", "entered"))
+        self.draws, self.tick, self.counts = s["draws"], s["tick"], collections.Counter(s["counts"])
+        self.rng.bit_generator.state, self.chunks.rng.bit_generator.state = s["rng"], s["chunks"]
