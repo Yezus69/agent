@@ -252,7 +252,7 @@ class Source:
             except ValueError:
                 continue
             t = j.get("tick")
-            if not isinstance(t, int):
+            if j.get("kind") not in ("forced", "xp") or not isinstance(t, int):
                 continue
             if t < prev:
                 i += 1
@@ -261,7 +261,7 @@ class Source:
             prev = t
             if i >= len(self.starts):
                 break
-            if j.get("kind") in ("forced", "xp") and 0 <= t - self.tick0[i] < self.lens[i]:
+            if 0 <= t - self.tick0[i] < self.lens[i]:
                 rows.append(self.starts[i] + t - self.tick0[i])
                 envs.append(j["env"])
         return np.array(rows, np.int64), np.array(envs, np.int64)

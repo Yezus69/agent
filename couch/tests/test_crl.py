@@ -9,19 +9,20 @@ from couch.agent.motor import Store
 FACT = [25] + [2] * 8
 
 
-def fake(root, lens=(70, 90), n=6, seed=0):
+def fake(root, lens=(70, 90), n=6, seed=0, t0s=(0, 0)):
     rng = np.random.default_rng(seed)
     st = Store(root / "store", n, FACT)
     sense, xp = [], []
     for li, R in enumerate(lens):
-        for t in range(R):
+        for t in range(t0s[li], t0s[li] + R):
             pad = np.stack([rng.integers(0, 25, n)] + [rng.random(n) < 0.3 for _ in range(8)], 1)
             foot = np.concatenate([rng.uniform(0, 300, (n, 2)), rng.random((n, 3))], 1)
             st.add(tok=rng.integers(-60, 60, (n, 15, 20, 64)), foot=foot, pad=pad, y=rng.normal(0, 9, (n, 4, 2)), flag=rng.random(n) < 0.02, count=np.zeros((n, 4)), tick=np.full(n, t))
         s = np.zeros((R + 20, n, 2), np.uint8)
         s[(np.arange(R + 20) % 37) == 5 + li, :, 0] = 255
         sense.append(s)
-        xp += [{"kind": "forced", "env": 1, "tick": 3}, {"kind": "check", "mid": "1:2"}, {"kind": "forced", "env": 5, "tick": 10}, {"kind": "forced", "env": 2, "tick": 40}] if li == 0 else [{"kind": "forced", "env": 3, "tick": 2}, {"kind": "maneuver", "env": 0, "tick": 5}, {"kind": "forced", "env": 4, "tick": 7}]
+        o = t0s[li]
+        xp += [{"kind": "forced", "env": 1, "tick": 3}, {"kind": "check", "mid": "1:2"}, {"kind": "armed", "env": 0, "tick": 4615}, {"kind": "forced", "env": 5, "tick": 10}, {"kind": "xp", "env": 2, "tick": 40}] if li == 0 else [{"kind": "forced", "env": 3, "tick": o + 2}, {"kind": "maneuver", "env": 0, "tick": o + 5}, {"kind": "forced", "env": 4, "tick": o + 7}]
     st.close()
     np.concatenate(sense).tofile(root / "sense.bin")
     with open(root / "experiments.jsonl", "w") as fh:
@@ -40,6 +41,12 @@ def test_launch_segments_align_sense_and_experiments(tmp_path):
     r, b = s.ev["forced"]
     assert 5 not in set(b.tolist()) and set(zip(r.tolist(), b.tolist())) == {(3, 1), (40, 2), (72, 3), (77, 4)}
     assert s.seg[69, 0] != s.seg[70, 0]
+
+
+def test_a_resumed_launch_that_continues_the_tick_is_its_own_segment(tmp_path):
+    s = Source(fake(tmp_path, lens=(70, 90, 60), t0s=(0, 0, 400)))
+    assert list(s.starts) == [0, 70, 160] and s.sense and s.extra == 0
+    assert list(zip(*s.forced)) == [(3, 1), (10, 5), (40, 2), (72, 3), (77, 4), (162, 3), (167, 4)]
 
 
 def test_held_out_bodies_are_never_sampled_and_windows_stay_in_one_launch(tmp_path):
