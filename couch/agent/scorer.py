@@ -38,7 +38,7 @@ class Scorer:
         self.gh, self.hn, self.seen, self.lastg, self.lastxp = np.zeros((n, 11)), np.zeros(n, int), np.full(n, -10 ** 9), np.zeros((n, 2), np.float32), np.full(n, -10 ** 9)
         self.rc, self.rl, self.rp, self.rk = [None] * n, np.zeros(n, int), np.zeros(n, int), np.zeros(n, int)
         self.E, self.P, self.len, self.head, self.perm, self.futs, self.raw = None, None, 0, 0, None, None, None
-        self.stats = {"xp_asks": 0, "xp": 0, "xp_ticks": 0, "xp_full": 0, "xp_cut": 0} | ({"crl_plans": 0, "commit": 0, "commit_ticks": 0, "commit_full": 0, "commit_cut": 0} if model is not None else {})
+        self.stats = {"xp_asks": 0, "xp": 0, "xp_ticks": 0, "xp_full": 0, "xp_cut": 0} | ({"crl_plans": 0, "commit": 0, "commit_ticks": 0, "commit_full": 0, "commit_cut": 0, "reloads": 0} if model is not None else {})
 
     def chunk(self, m, k):
         dev = m.device
@@ -184,7 +184,21 @@ class Scorer:
         with open(self.run / "experiments.jsonl", "a") as fh:
             fh.write(json.dumps(row) + "\n")
 
+    def reload(self, dev):
+        path = getattr(self, "path", None)
+        if path is None or not Path(path).exists() or Path(path).stat().st_mtime == getattr(self, "mtime", None):
+            return
+        from couch.agent.crl import CRL
+        self.mtime = Path(path).stat().st_mtime
+        if getattr(self, "loaded", False):
+            self.model, self.E, self.len, self.head = CRL.load(path, dev), None, 0, 0
+            self.stats["reloads"] += 1
+            self.log({"kind": "reload", "tick": int(self.tick), "mtime": self.mtime})
+        self.loaded = True
+
     def step(self, tick, tok3, prev, foot3, pads, done, cut):
+        if self.model is not None and tick % 600 == 0:
+            self.reload(tok3.device)
         rows = np.zeros(self.n, ROW)
         rows["tick"], rows["i"] = tick, np.where(self.planned, self.pick, -1)
         rows["allow"], rows["cell"], rows["gx"], rows["gy"], rows["sum"] = np.where(self.planned, self.allow, 0), np.where(self.planned, self.cell, 0), self.goal[:, 0], self.goal[:, 1], np.where(self.planned, self.sum, 0)

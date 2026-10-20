@@ -231,3 +231,20 @@ def test_structured_rows_keep_buttons_for_crl_arms_only(tmp_path):
     for t in range(6):
         for i in (0, 1):
             assert int(checksum(sc.regen(plan.chunks, rows[t, i], i, 64, plan.stops, "cpu"))[0]) == int(rows[t, i]["sum"])
+
+
+def test_reload_swaps_model_on_new_checkpoint(tmp_path, monkeypatch):
+    import couch.agent.crl as crlmod
+    from couch.agent.scorer import Scorer
+    calls = []
+    monkeypatch.setattr(crlmod.CRL, "load", staticmethod(lambda path, dev: calls.append(path) or "new"))
+    ck = tmp_path / "live.pt"
+    ck.write_bytes(b"a")
+    s = Scorer(2, [25] + [2] * 8, ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START"), ["A", "B", "Z"], tmp_path, model="old")
+    s.path = ck
+    s.reload("cpu")
+    assert s.model == "old" and not calls
+    import os, time
+    os.utime(ck, (time.time() + 5, time.time() + 5))
+    s.reload("cpu")
+    assert s.model == "new" and s.E is None and s.stats["reloads"] == 1 and calls == [ck]
