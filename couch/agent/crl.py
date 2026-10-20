@@ -3,6 +3,7 @@ import math
 import os
 import queue
 import threading
+import zipfile
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -19,6 +20,8 @@ SCALE = torch.linspace(8, 60, H)[list(Store.SLOTS)]
 SKIP = ("scratch", "build", "fixture", "probe", "smoke", "cells")
 HELD = (7, 13, 19, 26, 31, 38, 42, 47)
 MAPROW = np.dtype([("tick", "<i4"), ("body", "<i2"), ("map", "<i2")])
+GAMMA, PLACES = 0.995, 6
+CHAIN = "/home/yezus/agent/runs/s3/chain/chain.json"
 
 
 def pool(tok):
@@ -92,6 +95,7 @@ class CRL(nn.Module):
             nn.init.zeros_(self.mix.bias)
         self.ev, self.lat = nn.Linear(w, 5), mlp(w, 512, 768)
         self.q, self.v, self.ens = mlp(w + hb, 256, 2), mlp(hb, 256, 2), Ens(self.A, w)
+        self.pv = mlp(w + 256, 256, 1)
         self.register_buffer("mu", torch.zeros(len(KS), 768))
         self.register_buffer("sd", torch.ones(len(KS), 768))
         self.register_buffer("start_pad", torch.tensor([factors[0] // 2] + [0] * (len(factors) - 1)))
@@ -109,6 +113,9 @@ class CRL(nn.Module):
 
     def roll(self, s0, fut):
         return self.dyn.gru(onehot(fut, self.factors).to(s0.dtype), s0[None].contiguous())[0]
+
+    def value(self, s, g, head=None):
+        return (self.pv if head is None else head)(torch.cat([s, g.to(s.dtype)], -1))[..., 0]
 
     def heads(self, h, b):
         return self.dyn.out(h), self.ev(h), self.lat(h[:, list(KS)]), self.q(torch.cat([h[:, -1], b], -1)), self.v(b)
@@ -128,7 +135,7 @@ class CRL(nn.Module):
         return e, self.track(e, take(pad, p + 2).long())
 
     @torch.no_grad()
-    def predict(self, tok3, prev, foot3, futs, b=None):
+    def predict(self, tok3, prev, foot3, futs, b=None, goal=None):
         B, S, T = futs.shape[:3]
         e = self.embed(tok3, prev, foot3)
         b = torch.zeros(B, self.hb, device=e.device) if b is None else b
@@ -138,6 +145,8 @@ class CRL(nn.Module):
         o, ev = o.view(B, S, T, 3), ev.view(B, S, T, 5)
         out = {"pix": foot3[:, -1, None, None, :2] + o[..., :2], "sup": torch.sigmoid(o[..., 2]), "saw": ev[..., :3].softmax(-1), "fade": torch.sigmoid(ev[..., 3]),
                "hit": torch.sigmoid(ev[..., 4]), "lat": lat.view(B, S, len(KS), -1), "q": torch.sigmoid(q).view(B, S, 2), "v": torch.sigmoid(v), "e": e}
+        if goal is not None:
+            out["pv"] = torch.sigmoid(self.value(h[:, -1], goal[:, None].expand(-1, S, -1).reshape(B * S, -1))).view(B, S)
         return out
 
     def save(self, path, **extra):
@@ -154,7 +163,7 @@ class CRL(nn.Module):
         if not ens and not all(k in sd for k in own if k.startswith("ens.")):
             m.ens, sd = None, {k: v for k, v in sd.items() if not k.startswith("ens.")}
         miss = m.load_state_dict(sd, strict=False).missing_keys
-        if any(not k.startswith("ens.") for k in miss):
+        if any(not k.startswith(("ens.", "pv.")) for k in miss):
             raise KeyError(f"{path} lacks {miss}")
         return m.eval()
 
@@ -166,12 +175,13 @@ class CRL(nn.Module):
         return m.to(dev)
 
 
-def losses(m, bt, diag=None):
+def losses(m, bt, diag=None, pvt=None):
     tok, foot, pad, flag, pos = bt["tok"], bt["foot"], bt["pad"], bt["flag"], bt["pos"]
     W, A = pos.shape
-    P = tok.shape[1] - 2 - H
+    P, pv = tok.shape[1] - 2 - H, "pk" in bt
     if m.belief:
-        e, b = m.context(tok[:, :P + 2], foot[:, :P + 2], pad[:, :P + 2], flag[:, :P + 2])
+        k = P + 2 + H * pv
+        e, b = m.context(tok[:, :k], foot[:, :k], pad[:, :k], flag[:, :k])
         ea, ba = take(e, pos), take(b, pos - 1)
     else:
         ea, _ = m.context(tok, foot, pad, flag, pos)
@@ -232,7 +242,22 @@ def losses(m, bt, diag=None):
         psi = m.dyn.goal(xg, fg)
         r = m.dyn.reach(hsg, psi[:, None].expand(-1, H + 1, -1)).float()
         l["reach"] = -(twohot(tgt.flatten(), m.dyn.bins).view(len(kk), H + 1, -1) * r.log_softmax(-1)).sum(-1).mean()
+    if pv:
+        g, pk = bt["g"].flatten(0, 1), bt["pk"].flatten(0, 1)
+        with torch.no_grad():
+            eh, bh = (take(e, pos + H).flatten(0, 1), take(b, pos + H - 1).flatten(0, 1)) if m.belief else (m.context(tok, foot, pad, flag, pos + H)[0].flatten(0, 1), ba)
+            y = torch.where(pk == 2, torch.sigmoid(m.value(m.start(eh, bh), g, pvt).float()) * GAMMA ** H, bt["py"].flatten(0, 1).float())
+        mk = (pk > 0).float()
+        bce = lambda s: (F.binary_cross_entropy_with_logits(m.value(s, g).float(), y, reduction="none") * mk).sum() / mk.sum().clamp_min(1)
+        l["pv"], l["pv0"] = bce(h[:, -1]), bce(s0)
     return l
+
+
+def goals(chain=CHAIN, dev="cpu"):
+    from couch.agent.words import Words
+    wp = json.load(open(chain))["waypoints"]
+    v = Words(device=dev).embed([x["phrase"] for x in wp]).cpu()
+    return {x["id"]: v[i].tolist() for i, x in enumerate(wp)}
 
 
 def stores(root="/home/yezus/agent/runs", factors=(25,) + (2,) * 8):
@@ -247,8 +272,9 @@ def stores(root="/home/yezus/agent/runs", factors=(25,) + (2,) * 8):
 
 
 class Source:
-    def __init__(self, root, hold=6, held=(0,), arm=None):
+    def __init__(self, root, hold=6, held=(0,), arm=None, place=None):
         self.root, self.run, self.arm = Path(root), Path(root).parent, arm
+        self.lp = Path(place) / f"{self.run.name}.npz" if place is not None else None
         self.sid = zlib.crc32(str(self.root).encode())
         meta = json.load(open(self.root / "meta.json"))
         self.n, self.factors, self.labels, self.held = meta["n"], meta["factors"], meta.get("layout", 1) == 1, held
@@ -263,6 +289,52 @@ class Source:
 
     def size(self):
         return os.path.getsize(self.root / "tok.bin")
+
+    def stamp(self):
+        return os.stat(self.lp).st_mtime_ns if self.lp is not None and self.lp.exists() else None
+
+    def places(self, tick):
+        self.lab, self.lstamp = np.full((self.R, self.n), -1, np.int8), self.stamp()
+        if self.lstamp is not None and self.R:
+            try:
+                with np.load(self.lp) as z:
+                    lt, lb, lv = z["tick"].astype(np.int64), z["body"].astype(np.int64), z["place2" if "place2" in z.files else "place"].astype(np.int64)
+                    r = z["srow"].astype(np.int64) if "srow" in z.files else None
+            except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):
+                lt = lb = lv = r = np.zeros(0, np.int64)
+            if r is None:
+                u, first, cnt = np.unique(tick, return_index=True, return_counts=True)
+                i = np.clip(np.searchsorted(u, lt), 0, len(u) - 1)
+                r = np.where((u[i] == lt) & (cnt[i] == 1), first[i], -1)
+            ok = (r >= 0) & (r < self.R) & (lb >= 0) & (lb < self.n) & (lv >= 0) & (lv <= PLACES)
+            ok &= tick[np.clip(r, 0, self.R - 1)] == lt
+            self.lab[r[ok], lb[ok]] = lv[ok]
+        self.lrow = [np.flatnonzero(self.lab[:, b] >= 0) for b in range(self.n)]
+        self.lval = [self.lab[r, b].astype(np.int64) for b, r in enumerate(self.lrow)]
+        self.lnext = []
+        for v in self.lval:
+            N, k = len(v), np.arange(1, PLACES + 1)[:, None]
+            nx = np.minimum.accumulate(np.where(v[None] == k, np.arange(N)[None], N)[:, ::-1], 1)[:, ::-1]
+            nx = np.c_[nx[:, 1:], np.full((PLACES, 1), N)]
+            self.lnext.append(np.where(v[None] == k, N, nx).min(0) if N else np.zeros(0, np.int64))
+
+    def target(self, t, b, g):
+        sl = slice(t + 1, t + H + 1)
+        lab = self.lab[sl, b]
+        if t + H >= self.R or not (lab >= 0).any():
+            return 0, 0.0
+        ka, stop = np.flatnonzero(lab == g), np.flatnonzero(self.flag[sl, b].astype(bool) | (self.seg[sl, b] != self.seg[t, b]))
+        if len(ka) and (not len(stop) or ka[0] < stop[0]):
+            return 1, 1.0
+        return (1, 0.0) if len(stop) else (2, 0.0)
+
+    def hindsight(self, t, b):
+        r, v, nx = self.lrow[b], self.lval[b], self.lnext[b]
+        i = int(np.searchsorted(r, t, "right")) - 1
+        j = nx[i] if i >= 0 else (np.flatnonzero(v >= 1)[:1].tolist() or [len(v)])[0]
+        if j >= len(v) or self.seg[r[j], b] != self.seg[t, b] or self.flag[t + 1:r[j] + 1, b].any():
+            return None
+        return int(v[j])
 
     def index(self):
         cols = {"tok": (np.int8, (15, 20, 64)), "foot": (np.float16, (5,)), "pad": (np.int8, (len(self.factors),)), "flag": (np.uint8, ()), "tick": (np.int64, ()), "y": (np.float16, (4, 2))}
@@ -298,6 +370,7 @@ class Source:
                 edge[self.starts] = False
                 self.hit, self.sense = edge.astype(np.uint8), True
         self.forced = self.experiments()
+        self.places(tick)
         tb = self.bodies
         ev = {}
         A = self.pad[:, tb][..., [1 + k for k in self.held]] > 0
@@ -305,6 +378,7 @@ class Source:
         run = A & ~np.r_[np.zeros((1, len(tb)), bool), A[:-1]] & np.r_[A[1:], np.zeros((1, len(tb)), bool)]
         ev["held"] = np.nonzero(run)
         ev["hit"] = np.nonzero(self.hit[:, tb])
+        ev["place"] = np.nonzero(self.lab[:, tb] >= 0)
         f = self.foot[:, tb].astype(np.float32)
         ev["rise"] = np.nonzero(np.r_[np.zeros((1, len(tb)), bool), (f[:-1, :, 3] > 0.5) & (f[1:, :, 4] > 0.5)])
         fr, fb, fx = self.forced
@@ -395,10 +469,12 @@ class Source:
 
 class Windows:
     MIX = {"uniform": 0.2, "raised": 0.2, "xp": 0.2, "forced": 0.1, "held": 0.1, "hit": 0.1, "rise": 0.1}
-    OFF = {"raised": (0, 0), "xp": (0, 0), "forced": (0, 0), "held": (0, 4), "hit": (1, 20), "rise": (1, 20)}
+    OFF = {"raised": (0, 0), "xp": (0, 0), "forced": (0, 0), "held": (0, 4), "hit": (1, 20), "rise": (1, 20), "place": (0, 0)}
 
-    def __init__(self, roots, ctx=150, warm=50, anchors=8, horizon=100, kmax=2560, seed=0, threads=16, hold=6, arm=None, remap=0.5, rwarm=5):
-        self.src, self.arm, self.remap, self.rwarm = [Source(r, hold, arm=arm) for r in roots], arm, remap, rwarm
+    def __init__(self, roots, ctx=150, warm=50, anchors=8, horizon=100, kmax=2560, seed=0, threads=16, hold=6, arm=None, remap=0.5, rwarm=5, place=None, goals=None):
+        self.src, self.arm, self.remap, self.rwarm = [Source(r, hold, arm=arm, place=place) for r in roots], arm, remap, rwarm
+        self.place, self.goals = place, None if goals is None else np.asarray(goals, np.float32)
+        self.MIX = dict(Windows.MIX, place=1.25) if place is not None else Windows.MIX
         self.ctx, self.warm, self.A, self.horizon, self.kmax, self.hold = ctx, warm, anchors, horizon, kmax, hold
         self.L = ctx + 2 + H
         self.rng, self.lock = np.random.default_rng(seed), threading.Lock()
@@ -413,9 +489,9 @@ class Windows:
                 self.w[c, d] = w / w.sum() if w.sum() else None
 
     def refresh(self):
-        grown = [i for i, s in enumerate(self.src) if s.size() != s.bytes]
+        grown = [i for i, s in enumerate(self.src) if s.size() != s.bytes or s.stamp() != s.lstamp]
         for i in grown:
-            self.src[i] = Source(self.src[i].root, self.hold, arm=self.arm)
+            self.src[i] = Source(self.src[i].root, self.hold, arm=self.arm, place=self.place)
         if grown:
             self.weigh()
         return {str(self.src[i].root): self.src[i].R for i in grown}
@@ -484,7 +560,15 @@ class Windows:
                     gk[a] = tg - t
                     s.frames(b, tg - 2, 3, tokg[a])
                     footg[a] = np.nan_to_num(s.foot[tg - 2:tg + 1, b].astype(np.float32))
-        return {"tok": tok, "foot": s.foot[sl, b].astype(np.float32), "pad": s.pad[sl, b].astype(np.int64), "flag": s.flag[sl, b].astype(np.int64), "hit": s.hit[sl, b].astype(np.int64),
+        pv = {}
+        if self.place is not None:
+            pg, pk, py = np.zeros(self.A, np.int64), np.zeros(self.A, np.int64), np.zeros(self.A, np.float32)
+            for a, t in enumerate(tau):
+                g = s.hindsight(t, b) if rng.random() < 0.5 else None
+                pg[a] = int(rng.integers(1, PLACES + 1)) if g is None else g
+                pk[a], py[a] = s.target(t, b, pg[a])
+            pv = {"g": self.goals[pg - 1], "pk": pk, "py": py}
+        return pv | {"tok": tok, "foot": s.foot[sl, b].astype(np.float32), "pad": s.pad[sl, b].astype(np.int64), "flag": s.flag[sl, b].astype(np.int64), "hit": s.hit[sl, b].astype(np.int64),
                 "pos": pos.astype(np.int64), "cat": cat, "raised": raised, "boot": boot(s.sid, b, tau), "y": y, "out": out, "outm": outm, "gk": gk, "tokg": tokg, "footg": footg,
                 "labels": np.array(s.labels), "sense": np.array(s.sense, np.float32), "src": np.array(si), "body": np.array(b), "w0": np.array(w0), "mapped": np.array(s.mapped(w0 - 2, b))}
 

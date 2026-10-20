@@ -148,3 +148,157 @@ def test_losses_are_finite_and_layout_without_labels_masks_foot(tmp_path):
     assert float(l["foot"]) == 0 and float(l["sup"]) == 0 and float(l["reach"]) == 0 and float(l["ens"]) == 0
     m0 = CRL(FACT, belief=False).train()
     assert all(torch.isfinite(v) for v in losses(m0, bt).values())
+
+
+def toy(root, R=120, n=6):
+    rng = np.random.default_rng(4)
+    st = Store(root / "store", n, FACT)
+    for t in range(R):
+        pad = np.stack([rng.integers(0, 25, n)] + [rng.random(n) < 0.3 for _ in range(8)], 1)
+        foot = np.concatenate([rng.uniform(0, 300, (n, 2)), rng.random((n, 3))], 1)
+        st.add(tok=rng.integers(-60, 60, (n, 15, 20, 64)), foot=foot, pad=pad, y=rng.normal(0, 9, (n, 4, 2)), flag=(np.arange(n) == 0) & (t == 50), count=np.zeros((n, 4)), tick=np.full(n, 1000 + t))
+    st.close()
+    rows = np.arange(0, R, 10)
+    p0 = np.where(rows < 40, 1, np.where(rows < 60, 0, 2))
+    p1 = np.where(rows < 70, 0, 3)
+    p5 = np.where(rows < 30, 4, 5)
+    tick, body, place = 1000 + np.r_[rows, rows, rows, [5000]], np.r_[[0] * len(rows), [1] * len(rows), [5] * len(rows), [3]], np.r_[p0, p1, p5, [1]]
+    (root / "place").mkdir()
+    np.savez(root / "place" / f"{root.name}.npz", tick=tick, body=body.astype(np.int16), place=np.zeros_like(place).astype(np.int8), place2=place.astype(np.int8))
+    return root / "store", root / "place"
+
+
+def test_place_labels_map_ticks_to_rows_and_give_the_td_target(tmp_path):
+    st, pl = toy(tmp_path)
+    s = Source(st, place=pl)
+    assert s.lab[0, 0] == 1 and s.lab[60, 0] == 2 and s.lab[70, 1] == 3 and s.lab[5, 0] == -1 and (s.lab[:, 2] == -1).all() and int((s.lab >= 0).sum()) == 36
+    assert s.target(45, 0, 2) == (1, 0.0) and s.target(55, 0, 2) == (1, 1.0) and s.target(55, 1, 3) == (1, 1.0)
+    assert s.target(40, 1, 3) == (2, 0.0) and s.target(40, 2, 1) == (0, 0.0) and s.target(110, 1, 3) == (0, 0.0) and s.target(25, 0, 1) == (1, 1.0)
+    assert s.hindsight(5, 1) == 3 and s.hindsight(5, 0) is None and s.hindsight(55, 0) == 2 and s.hindsight(75, 1) is None and s.hindsight(5, 2) is None
+    r, b = s.ev["place"]
+    assert set(b.tolist()) == {0, 1} and (s.lab[r, b] >= 0).all()
+    assert (Source(st).lab == -1).all() and "place" in Source(st).ev
+    z = dict(np.load(pl / f"{tmp_path.name}.npz"))
+    sr = z["tick"] - 1000
+    sr[[0, 1, 2]] = [-1, 37, 20]
+    np.savez(pl / f"{tmp_path.name}.npz", **(z | {"tick": np.r_[z["tick"][:2], 1020, z["tick"][3:]], "srow": sr}))
+    s2 = Source(st, place=pl)
+    assert s2.lab[0, 0] == -1 and s2.lab[10, 0] == -1 and s2.lab[37, 0] == -1 and s2.lab[20, 0] == 1 and int((s2.lab >= 0).sum()) == 34
+
+
+def test_progress_value_head_predict_and_old_checkpoints(tmp_path):
+    torch.manual_seed(2)
+    m = CRL(FACT).eval()
+    B, S = 3, 5
+    tok3, prev, foot3 = torch.randint(-50, 50, (B, 3, 15, 20, 64), dtype=torch.int8), torch.zeros(B, 2, 9, dtype=torch.long), torch.rand(B, 3, 5) * 100
+    futs = torch.randint(0, 2, (B, S, 20, 9))
+    g = torch.nn.functional.normalize(torch.randn(B, 256), dim=-1)
+    out = m.predict(tok3, prev, foot3, futs, goal=g)
+    assert out["pv"].shape == (B, S) and ((out["pv"] > 0) & (out["pv"] < 1)).all() and "pv" not in m.predict(tok3, prev, foot3, futs)
+    with torch.no_grad():
+        e = m.embed(tok3, prev, foot3)
+        s0 = m.start(e, torch.zeros(B, m.hb))
+        h = m.roll(s0[:, None].expand(-1, S, -1).reshape(B * S, -1), futs.flatten(0, 1))
+        want = torch.sigmoid(m.value(h[:, -1], g[:, None].expand(-1, S, -1).reshape(B * S, -1))).view(B, S)
+    assert torch.allclose(out["pv"], want, atol=1e-6) and m.value(s0, g).shape == (B,)
+    sd = {k: v for k, v in m.state_dict().items() if not k.startswith("pv.")}
+    torch.save({"crl": sd, "factors": FACT, "belief": True}, tmp_path / "old.pt")
+    old = CRL.load(tmp_path / "old.pt")
+    assert torch.equal(old.predict(tok3, prev, foot3, futs)["pix"], out["pix"]) and old.predict(tok3, prev, foot3, futs, goal=g)["pv"].shape == (B, S)
+    torch.save({"crl": {k: v for k, v in sd.items() if not k.startswith("q.")}, "factors": FACT, "belief": True}, tmp_path / "bad.pt")
+    try:
+        CRL.load(tmp_path / "bad.pt")
+        assert False
+    except KeyError:
+        pass
+    m.save(tmp_path / "new.pt", goals={"a": [0.0] * 256})
+    assert torch.equal(CRL.load(tmp_path / "new.pt").pv[0].weight, m.pv[0].weight)
+
+
+class Rec(torch.nn.Module):
+    def forward(self, x):
+        self.x = x
+        return torch.full((len(x), 1), 0.7)
+
+
+def test_td_target_bootstraps_from_the_context_state_after_the_chunk(tmp_path):
+    st, pl = toy(tmp_path)
+    goals = np.eye(6, 256, dtype=np.float32)
+    w = Windows([st], ctx=12, warm=4, anchors=4, seed=5, threads=2, place=pl, goals=goals)
+    assert w.MIX["place"] == 1.25 and "place" not in Windows.MIX
+    for _ in range(50):
+        bt = w.batch(4)
+        if (bt["pk"] == 2).any() and (bt["pk"] == 1).any():
+            break
+    assert bt["g"].shape == (4, 4, 256) and set(bt["g"].argmax(-1).flatten().tolist()) <= set(range(6))
+    torch.manual_seed(3)
+    m = CRL(FACT).eval()
+    with torch.no_grad():
+        m.pv[2].weight.zero_()
+        m.pv[2].bias.fill_(-0.4)
+    rec = Rec()
+    with torch.no_grad():
+        l = losses(m, bt, pvt=rec)
+        tok, foot, pad, flag, pos = bt["tok"], bt["foot"], bt["pad"], bt["flag"], bt["pos"]
+        e, b = m.context(tok, foot, pad, flag)
+        sh = m.start(take(e, pos + 20).flatten(0, 1), take(b, pos + 19).flatten(0, 1))
+    assert torch.allclose(rec.x[:, :256], sh, atol=1e-5) and torch.equal(rec.x[:, 256:], bt["g"].flatten(0, 1))
+    pk, py = bt["pk"].flatten(), bt["py"].flatten()
+    y = torch.where(pk == 2, torch.sigmoid(torch.tensor(0.7)) * 0.995 ** 20, py)
+    want = (torch.nn.functional.binary_cross_entropy_with_logits(torch.full_like(y, -0.4), y, reduction="none") * (pk > 0)).sum() / (pk > 0).sum()
+    assert torch.allclose(l["pv"], want, atol=1e-5) and torch.allclose(l["pv0"], want, atol=1e-5)
+    m = CRL(FACT).train()
+    l = losses(m, bt)
+    assert all(torch.isfinite(v) for v in l.values()) and float(l["pv"]) > 0
+    g = torch.autograd.grad(l["pv"], [p for k, p in m.named_parameters() if k.startswith(("pv.", "dyn.gru."))])
+    assert all(torch.isfinite(x).all() and x.abs().sum() > 0 for x in g)
+    assert "pk" not in Windows([st], ctx=12, warm=4, anchors=4, seed=5, threads=2).batch(2)
+    m0 = CRL(FACT, belief=False).train()
+    assert all(torch.isfinite(v) for v in losses(m0, bt).values())
+
+
+def test_trainer_with_progress_saves_goals_and_target(tmp_path, monkeypatch):
+    import importlib.util
+    from pathlib import Path
+    from couch.agent.motor import Dyn
+    spec = importlib.util.spec_from_file_location("crl_train", Path(__file__).resolve().parents[2] / "scripts/crl_train.py")
+    tr = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tr)
+    st, pl = toy(tmp_path / "x9", R=400)
+    monkeypatch.setattr(tr, "stores", lambda: [st])
+    monkeypatch.setattr(tr, "goals", lambda chain, dev: {f"w{i}": np.eye(7, 256)[i].tolist() for i in range(7)})
+    torch.save({"dyn": Dyn(FACT).state_dict()}, tmp_path / "dyn.pt")
+    old = CRL(FACT)
+    torch.save({"crl": {k: v for k, v in old.state_dict().items() if not k.startswith("pv.")}, "factors": FACT, "belief": True, "step": 0}, tmp_path / "init.pt")
+    monkeypatch.setattr("sys.argv", ["crl_train", "--out", str(tmp_path / "out"), "--dev", "cpu", "--dyn", str(tmp_path / "dyn.pt"), "--init", str(tmp_path / "init.pt"), "--minutes", "0.05", "--windows", "2", "--name", "P", "--progress", str(pl)])
+    tr.main()
+    log = [json.loads(x) for x in open(tmp_path / "out/crl_P_train.jsonl")]
+    assert log[0]["progress"] == str(pl) and log[0]["stores"][str(st)]["places"] == 120 and log[-1]["event"] == "end" and log[-1]["step"] > 0
+    ck = torch.load(tmp_path / "out/crl_P.pt", weights_only=False)
+    assert list(ck["goals"]) == [f"w{i}" for i in range(7)] and set(ck["pvt"]) == {"0.weight", "0.bias", "2.weight", "2.bias"}
+    m = CRL.load(tmp_path / "out/crl_P.pt")
+    assert not torch.equal(ck["pvt"]["2.weight"], m.pv[2].weight)
+
+
+def test_pv_gate_realised_values_and_end_to_end(tmp_path, monkeypatch, capsys):
+    import importlib.util
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location("crl_pv_gate", Path(__file__).resolve().parents[2] / "scripts/crl_pv_gate.py")
+    gt = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gt)
+    st, pl = toy(tmp_path / "x9", R=400)
+    with open(tmp_path / "x9/experiments.jsonl", "w") as fh:
+        fh.writelines(json.dumps({"kind": "forced", "env": 5, "tick": 1000 + r}) + "\n" for r in (160, 175, 200, 260, 300))
+    s = Source(st, place=pl)
+    tau, kn = gt.realised(s, 0, [5])
+    assert tau[0, 0] == 5 and np.isinf(tau[0, 1:]).all() and np.isinf(kn[0, 1:]).all()
+    tau, kn = gt.realised(s, 1, [5, 395])
+    assert tau[0, 2] == 65 and kn[0, 2] == 65 and np.isinf(tau[0, [0, 1, 3, 4, 5]]).all() and kn[0, 0] == 385 and kn[1, 0] == 0
+    assert gt.current(s, 5, np.array([25, 35, 399])).tolist() == [4, 5, 5]
+    assert abs(gt.spearman(np.array([1, 2, 3, 4.0]), np.array([2, 4, 6, 9.0])) - 1) < 1e-9
+    CRL(FACT).save(tmp_path / "m.pt", step=7, goals={f"w{i}": np.eye(7, 256)[i].tolist() for i in range(7)})
+    monkeypatch.setattr("sys.argv", ["crl_pv_gate", "--ckpt", str(tmp_path / "m.pt"), "--root", str(tmp_path), "--place", str(pl), "--device", "cpu", "--out", str(tmp_path / "g.json")])
+    gt.main()
+    r = json.load(open(tmp_path / "g.json"))
+    assert r["step"] == 7 and r["runs"]["x9"]["held_bodies"] == [5] and r["runs"]["x9"]["b_anchors"] == 5 and r["a"]["anchors"] == r["runs"]["x9"]["a_anchors"] > 0
+    assert r["b"]["anchors"] == 5 and r["a"]["pairs"] > 0
