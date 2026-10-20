@@ -139,6 +139,8 @@ def main():
     ap.add_argument("--xp", type=float, default=0.0, help="probability that a standing body blocked 15-80 px from its target runs one structured button-timing chunk (logged in experiments.jsonl and plan.bin); with --crl or --xp > 0 every pool holds 48 structured candidates and is logged per tick in <run>/plan.bin")
     ap.add_argument("--remap", type=float, default=0.0, help="controller remapping (lock-step fleet): each body plays under one of 48 mappings (8 stick-grid symmetries x 6 A/B/Z permutations) and draws a new one every this many seconds of game time; the agent chooses, logs and learns its own pads, the game receives the remapped pad; changes in <run>/maps.bin; 0 = off")
     ap.add_argument("--remap-held", default="", help="comma-separated bodies that draw only from the 8 held-out mappings (all other bodies never use them)")
+    ap.add_argument("--timings", default="", help="comma-separated own chain.jsonl files that seed the chain's measured timings (re-entry, entry to each waypoint, time at each waypoint) when the run has none yet")
+    ap.add_argument("--arm-restart", default="none", help="bodies (all|none|even|odd|b,b,..) that end a life unlikely to progress by the chain's restart program (stopping over own timings)")
     a = ap.parse_args()
     if a.remap and a.rt:
         raise ValueError("--remap needs the lock-step fleet")
@@ -154,7 +156,7 @@ def main():
     from couch.agent.hud import Reader
     from couch.agent.motor import Dyn, Flow, Foot, Head, Labels, Learner, Proposer, Store, Study
     from couch.agent.policy import grow
-    from couch.agent.play import drive
+    from couch.agent.play import bodies, drive
     from couch.agent.player import Grounder, Notebook, Player
     from couch.agent.replay import Tokens
     from couch.agent.s2 import S2, Local
@@ -165,6 +167,7 @@ def main():
     run = Path(a.run)
     run.mkdir(parents=True, exist_ok=True)
     (run / "STOP").unlink(missing_ok=True)
+    json.dump({k[4:]: np.flatnonzero(bodies(v, a.envs)).tolist() for k, v in vars(a).items() if k.startswith("arm_")}, open(run / "s4_arms.json", "w"))
     cfg = load("sm64")
     buttons = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
     gpus = tuple(int(g) for g in a.gpus.split(","))
@@ -251,6 +254,8 @@ def main():
                 net, words = load_student(a.student or STUDENT, dev), Words(str(dev))
             pointer = ChainPointer(a.chain or None, a.envs, pro, env.frame_hw, words=words, seed=a.seed, log=run, mode=a.chain_mode, student=net, player=pointer if a.chain_mode == "thinker" else None, buttons=buttons, factors=env.factors)
             pointer.cap(a.chain_cap)
+            pointer.exits = bodies(a.arm_restart, a.envs)
+            pointer.prime([x for x in a.timings.split(",") if x])
             if a.arrive:
                 pointer.arrive = Grounder(Local(model=a.ground_model, log=str(run / "arrive_raw.jsonl"), workers=16, timeout=10.0, temperature=0.0, max_tokens=40, instructions="Answer only with the requested JSON."), a.envs, env.frame_hw)
         if a.student:

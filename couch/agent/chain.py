@@ -27,7 +27,63 @@ def load(path, buttons, factors):
             pads = np.concatenate([np.concatenate([pads, gap], 0)] * reps, 0)[:300]
         arms = list(dict.fromkeys([w["phrase"]] + [v for v in w.get("variants") or [] if v]))[:4]
         out.append({"id": str(w["id"]), "arms": arms, "expect": w.get("expect", ""), "pads": pads if len(pads) else None, "cycles": reps, "timeout": int(10 * min(60.0, max(20.0, float(w.get("timeout_s") or 45))))})
-    return c.get("objective", ""), out
+    pads = program(c.get("restart") or [], list(buttons), list(factors))
+    return c.get("objective", ""), out, pads if len(pads) else None
+
+
+def curve(done, cut):
+    t, d = np.r_[done, cut].astype(float), np.r_[np.ones(len(done), bool), np.zeros(len(cut), bool)]
+    u, dj = np.unique(t[d], return_counts=True)
+    return u, np.cumprod(1 - dj / (t[None, :] >= u[:, None]).sum(1)), float(t.max()) if len(t) else 0.0
+
+
+def remaining(u, s, tmax, a):
+    if not len(u) or u[-1] <= a:
+        return np.inf
+    j = int(np.searchsorted(u, a, "right"))
+    sa = s[j - 1] if j else 1.0
+    if sa <= 0:
+        return np.inf
+    return float((np.r_[sa, s[j:]] * np.diff(np.r_[a, u[j:], tmax])).sum() / sa)
+
+
+def clock(r, c, T):
+    k, t = r["kind"], int(r["tick"])
+    if k == "enter":
+        if c.get("left") is not None:
+            T["back"].append(t - c["left"])
+        if c.get("inside") and c.get("wp") is not None:
+            T["cut"].setdefault(c["wp"], []).append(t - c["since"])
+        c.update(inside=True, born=t, since=t, wp=None, left=None)
+    elif not c.get("inside"):
+        return
+    elif k == "draw" and r["wp"] != c["wp"]:
+        c["wp"] = r["wp"]
+        T["reach"].setdefault(r["wp"], []).append(t - c["born"])
+    elif k in ("advance", "timeout_advance"):
+        T["done" if k == "advance" else "cut"].setdefault(r["wp"], []).append(t - c["since"])
+        c.update(since=t, wp=None)
+    elif k == "leave":
+        if c["wp"] is not None:
+            T["cut"].setdefault(c["wp"], []).append(t - c["since"])
+        c.update(inside=False, left=t, wp=None)
+
+
+def timings(paths):
+    T = {"back": [], "reach": {}, "done": {}, "cut": {}}
+    for path in paths:
+        cs, last = collections.defaultdict(dict), None
+        for line in open(path):
+            r = json.loads(line)
+            if last is not None and r["tick"] < last:
+                cs = collections.defaultdict(dict)
+            last = r["tick"]
+            if r.get("env", -1) >= 0:
+                clock(r, cs[r["env"]], T)
+        for c in cs.values():
+            if c.get("inside") and c.get("wp") is not None:
+                T["cut"].setdefault(c["wp"], []).append(last - c["since"])
+    return T
 
 
 def reached(info, phrases, ph, t0, t1):
@@ -79,7 +135,7 @@ class ChainPointer:
         self.seg, self.life, self.born, self.lives, self.psaved = [None] * n, [[] for _ in range(n)], np.zeros(n, int), {}, 0
         self.instant = player is None
         self.run = Path(log) if log is not None else None
-        self.objective, self.wps = load(chain_path, buttons, factors) if chain_path else ("", [])
+        self.objective, self.wps, self.exit_pads = load(chain_path, buttons, factors) if chain_path else ("", [], None)
         self.path, self.mtime = (Path(chain_path), os.stat(chain_path).st_mtime_ns) if chain_path else (None, None)
         self.armfile = Path(arms) if arms is not None else self.run / "chain_arms.json" if self.run is not None else None
         self.reffile = Path(spawn_ref) if spawn_ref is not None else self.run / "spawn.npz" if self.run is not None else None
@@ -102,6 +158,8 @@ class ChainPointer:
         self.draws, self.tick, self.dirty = 0, 0, False
         self.arms = {}
         self.counts = collections.Counter()
+        self.exiting, self.tries, self.hold, self.exits = np.full(n, -10 ** 9), np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool)
+        self.times, self.clk, self.curves, self.timed = {"back": [], "reach": {}, "done": {}, "cut": {}}, [{} for _ in range(n)], {}, False
         self.restore()
 
     def __getattr__(self, k):
@@ -164,7 +222,59 @@ class ChainPointer:
         if not self.inside[i] or not 0 <= self.k[i] < len(self.wps):
             return None
         w = self.wps[self.k[i]]
-        return {"id": w["id"], "k": int(self.k[i]), "phrase": w["arms"][self.v[i]], "pads": w["pads"], "cycles": w["cycles"], "expect": w["expect"]}
+        R = self.ret(w["id"])
+        return {"id": w["id"], "k": int(self.k[i]), "phrase": w["arms"][self.v[i]], "pads": w["pads"], "cycles": w["cycles"], "expect": w["expect"], "ret": None if R is None else R / 10}
+
+    def prime(self, paths):
+        if not self.timed and paths:
+            self.times, self.timed = timings(paths), True
+            self.note("timings", -1, files=list(map(str, paths)), back=len(self.times["back"]), reach={k: len(v) for k, v in self.times["reach"].items()}, done={k: len(v) for k, v in self.times["done"].items()}, cut={k: len(v) for k, v in self.times["cut"].items()})
+
+    def ret(self, wid):
+        back, reach = self.times["back"], self.times["reach"].get(wid, [])
+        return float(np.median(back) + np.median(reach)) if len(back) >= 5 and len(reach) >= 5 else None
+
+    def age(self, i):
+        return self.tick - self.clk[i]["since"] if self.clk[i].get("inside") else None
+
+    def expect(self, wid, a):
+        done, cut = self.times["done"].get(wid, []), self.times["cut"].get(wid, [])
+        if self.curves.get(wid, (None,))[0] != (len(done), len(cut)):
+            self.curves[wid] = ((len(done), len(cut)), curve(done, cut))
+        return remaining(*self.curves[wid][1], a)
+
+    def stale(self, i):
+        if not (self.exits[i] and self.inside[i] and self.owner[i] == CHAIN and self.busy[i] <= self.tick and i not in self.confirm and self.tries[i] == 0 and self.tick >= self.hold[i] and 0 <= self.k[i] < len(self.wps)):
+            return None
+        wid, a = self.wps[self.k[i]]["id"], self.age(i)
+        R = self.ret(wid)
+        if R is None or a is None or a < R:
+            return None
+        M = self.expect(wid, a)
+        return (wid, a, R, M) if M > R else None
+
+    def restart(self, out):
+        if self.exit_pads is None:
+            if self.exits.any() and not self.counts["restart_inert"]:
+                self.note("restart_inert", -1)
+            return
+        for i in np.flatnonzero(self.exits & self.inside & (self.tries > 0) & (self.tick - self.exiting > 150) & (self.busy <= self.tick)):
+            foot = [round(float(x), 2) for x in self.foot3[i, -1]] if self.foot3 is not None else None
+            if self.tries[i] > 3:
+                self.note("restart_failed", i, foot=foot)
+                self.note("holdoff", i, until=int(self.tick + 600))
+                self.tries[i], self.hold[i] = 0, self.tick + 600
+                continue
+            self.note("retry", i, n=int(self.tries[i]), foot=foot)
+            self.program(out, i, self.exit_pads, "exits")
+            self.exiting[i], self.tries[i] = self.tick, self.tries[i] + 1
+        for i in range(self.n):
+            got = self.stale(i)
+            if got is not None:
+                wid, a, R, M = got
+                self.note("restart", i, wp=wid, age=int(a), R=round(R, 1), M=None if M == np.inf else round(M, 1))
+                self.program(out, i, self.exit_pads, "exits")
+                self.exiting[i], self.tries[i] = self.tick, 1
 
     def in_course(self, i):
         return bool(self.inside[i])
@@ -179,6 +289,8 @@ class ChainPointer:
         if self.run is not None:
             with open(self.run / "chain.jsonl", "a") as fh:
                 fh.write(json.dumps({"kind": kind, "tick": int(self.tick), "env": int(i)} | kw) + "\n")
+        if 0 <= i < self.n:
+            clock({"kind": kind, "tick": self.tick} | kw, self.clk[i], self.times)
 
     def arm(self, wid):
         w = next(w for w in self.wps if w["id"] == wid)
@@ -238,7 +350,7 @@ class ChainPointer:
         self.score(i, False)
         self.end(i)
         self.judge(i, why == "fade")
-        self.inside[i], self.k[i] = False, -1
+        self.inside[i], self.k[i], self.tries[i] = False, -1, 0
         self.note("leave", i, why=why)
         self.dirty = True
 
@@ -248,7 +360,7 @@ class ChainPointer:
             if m == self.mtime:
                 return
             self.mtime = m
-            objective, wps = load(self.path, self.names, self.factors)
+            objective, wps, pads = load(self.path, self.names, self.factors)
         except (OSError, ValueError, KeyError, TypeError) as e:
             self.note("reload_failed", -1, error=str(e)[:200])
             return
@@ -258,7 +370,7 @@ class ChainPointer:
             if a is not None and a["arms"] != w["arms"]:
                 had = {p: (x, y) for p, x, y in zip(a["arms"], a["a"], a["b"])}
                 self.arms[w["id"]] = {"arms": list(w["arms"]), "a": [had.get(p, (1.0, 1.0))[0] for p in w["arms"]], "b": [had.get(p, (1.0, 1.0))[1] for p in w["arms"]]}
-        self.objective, self.wps = objective, wps
+        self.objective, self.wps, self.exit_pads = objective, wps, pads
         for i in np.flatnonzero(self.inside & (self.k >= 0)):
             wid, ph = (old[self.k[i]]["id"], old[self.k[i]]["arms"][self.v[i]]) if self.k[i] < len(old) else (None, None)
             k = ids.index(wid) if wid in ids else len(wps) if wid is None else min(int(self.k[i]), max(0, len(wps) - 1))
@@ -372,7 +484,7 @@ class ChainPointer:
             self.spawned(post)
             self.enter(i, 0.0)
         elif moved and self.inside[i]:
-            self.leave(i, "fade")
+            self.leave(i, "exit" if self.tick - self.exiting[i] <= 150 else "fade")
 
     def spawned(self, tok):
         for c in self.cands:
@@ -462,6 +574,8 @@ class ChainPointer:
                 self.reach[i].clear()
                 self.draw(i)
                 self.begin(i)
+        self.restart(out)
+        mine = [i for i in mine if self.busy[i] <= tick]
         self.arrived()
         if self.mode == "qwen":
             for i in mine:
@@ -561,7 +675,8 @@ class ChainPointer:
 
     def state(self):
         return {"k": self.k.tolist(), "v": self.v.tolist(), "start": self.start.tolist(), "inside": self.inside.tolist(), "entered": self.entered.tolist(), "draws": self.draws, "tick": self.tick,
-                "rng": self.rng.bit_generator.state, "chunks": self.chunks.rng.bit_generator.state, "counts": dict(self.counts)}
+                "rng": self.rng.bit_generator.state, "chunks": self.chunks.rng.bit_generator.state, "counts": dict(self.counts),
+                "times": self.times, "clk": self.clk, "exiting": self.exiting.tolist(), "tries": self.tries.tolist(), "hold": self.hold.tolist()}
 
     def save(self):
         self.dirty = False
@@ -593,3 +708,6 @@ class ChainPointer:
         self.k, self.v, self.start, self.inside, self.entered = (np.array(s[x]) for x in ("k", "v", "start", "inside", "entered"))
         self.draws, self.tick, self.counts = s["draws"], s["tick"], collections.Counter(s["counts"])
         self.rng.bit_generator.state, self.chunks.rng.bit_generator.state = s["rng"], s["chunks"]
+        if "times" in s:
+            self.times, self.clk, self.timed = s["times"], s["clk"], True
+            self.exiting, self.tries, self.hold = (np.array(s[x]) for x in ("exiting", "tries", "hold"))
