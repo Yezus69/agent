@@ -310,7 +310,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
 
 
 def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, store=None, reader=None, study=None, ground=None, dodge=False, avoid=False, support=0.0, afloat=(), eps=0.0, jitter=0, harm=None, sense=None, keep=0.0, fast=0, student=None, starm=None, options=None, device="cuda", outcome=None,
-          trigger=None, verifier=None, ask_floor=0.0, checker=None):
+          trigger=None, verifier=None, ask_floor=0.0, checker=None, tick0=0):
     from couch.agent.motor import Asks, Chunks, Planner, Program, Ring, onehot, subgoal
     run, dev, n = Path(run), torch.device(device), env.n
     run.mkdir(parents=True, exist_ok=True)
@@ -437,7 +437,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
         tlog("claim", i, cid=str(cid), claim=kind, place=place, expect=expect)
     frames = env.step(pads).copy()
     d = env.dones()
-    tick, t0, last, started = outcome.tick + 1 if outcome is not None else 0, time.time(), time.time(), False
+    tick, t0, last, started = outcome.tick + 1 if outcome is not None else tick0, time.time(), time.time(), False
     first_tick = tick
     try:
         while time.time() - t0 < minutes * 60 and not (run / "STOP").exists():

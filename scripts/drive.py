@@ -276,7 +276,7 @@ def main():
         route = Route(run, a.envs)
         out = drive(env, run, a.minutes, tokens, foot, flow, dyn, pointer, labels, learner, seed=a.seed, film=a.film, hz=0.0 if a.rt else a.hz, watch=route, save=run / "dyn.pt" if a.learn and not a.study else None, still=bool(a.still),
                     store=store, reader=reader, study=study, ground=ground, dodge=bool(a.dodge), avoid=bool(a.avoid), samples=a.samples, support=a.support, afloat=tuple(b for b in a.afloat.split(",") if b), eps=a.eps, jitter=a.jitter, sense=sense, keep=a.keep, fast=a.fast, student=student, starm=starm, options=opts, device=a.device, outcome=outcome,
-                    trigger=trigger, verifier=verifier, ask_floor=a.ask_floor, checker=checker)
+                    trigger=trigger, verifier=verifier, ask_floor=a.ask_floor, checker=checker, tick0=route.t)
         if pointer is not None:
             earlier = json.loads((run / "answers.json").read_text()) if (run / "answers.json").exists() else []
             json.dump(earlier + pointer.answers, open(run / "answers.json", "w"), default=str)
