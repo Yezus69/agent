@@ -1,3 +1,4 @@
+import inspect
 import json
 import math
 from pathlib import Path
@@ -8,7 +9,7 @@ import torch
 from couch.agent.motor import H
 
 ROW = np.dtype([("tick", "<i4"), ("i", "<i2"), ("flag", "u1"), ("allow", "u1"), ("cell", "u1"), ("gx", "<f2"), ("gy", "<f2"), ("sum", "<i8")])
-FORCED, XP, COMMIT, ACTIVE, CONTROL = 1, 2, 4, 8, 16
+FORCED, XP, COMMIT, ACTIVE, CONTROL, PV = 1, 2, 4, 8, 16, 32
 
 
 def family(nact):
@@ -32,10 +33,21 @@ def stamp(path):
     return Path(path).stat().st_mtime if path and Path(path).exists() else None
 
 
+def vectors(model, path):
+    g = getattr(model, "goals", None)
+    if model is not None and g is None and path and Path(path).exists():
+        try:
+            g = torch.load(path, map_location="cpu", mmap=True).get("goals")
+        except (OSError, RuntimeError, EOFError):
+            g = None
+    return {k: torch.as_tensor(v, dtype=torch.float32) for k, v in (g or {}).items()}
+
+
 class Belief:
     def __init__(self, model, path, ctx):
         self.model, self.path, self.ctx, self.mtime = model, path, ctx, stamp(path)
         self.E, self.P, self.len, self.head = None, None, 0, 0
+        self.goals, self.pv = vectors(model, path), None
 
     def push(self, tok3, prev, foot3, pads):
         if self.model is None:
@@ -65,6 +77,7 @@ class Belief:
         except (OSError, RuntimeError, EOFError, KeyError):
             return False
         self.model, self.mtime, self.E, self.len, self.head = m, mt, None, 0, 0
+        self.goals, self.pv = vectors(m, self.path), None
         return True
 
 
@@ -94,7 +107,9 @@ class Scorer:
         self.gh, self.hn, self.seen, self.lastg, self.lastxp = np.zeros((n, 11)), np.zeros(n, int), np.full(n, -10 ** 9), np.zeros((n, 2), np.float32), np.full(n, -10 ** 9)
         self.rc, self.rl, self.rp, self.rk, self.ra = [None] * n, np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int)
         self.perm, self.futs, self.raw, self.mem = None, None, None, None
+        self.wp, self.pvon, self.pvt, self.lastpv = [None] * n, np.zeros(n, bool), None, np.full(n, -10 ** 9)
         self.stats = {"xp_asks": 0, "xp": 0, "xp_ticks": 0, "xp_full": 0, "xp_cut": 0, "xp_active": 0, "xp_fallback": 0, "xp_control": 0} | ({"crl_plans": 0, "commit": 0, "commit_ticks": 0, "commit_full": 0, "commit_cut": 0, "reloads": 0} if model is not None else {})
+        self.stats |= {"pv_plans": 0, "pv_fallback": 0} if "P" in arms else {}
 
     def chunk(self, m, k):
         dev = m.device
@@ -135,7 +150,7 @@ class Scorer:
         for m, s in enumerate(stops):
             futs[:, m, s:, 0], futs[:, m, s:, 1:] = self.factors[0] // 2, 0
         futs[..., 1:] *= torch.as_tensor(np.unpackbits(np.array([row["allow"]], np.uint8), bitorder="little")[:len(self.factors) - 1], dtype=futs.dtype, device=dev)
-        if self.arm[i] in ("K", "S"):
+        if self.arm[i] in ("K", "S") or row["flag"] & PV:
             futs[:, len(stops):len(stops) + self.m] = self.raw
         return futs
 
@@ -183,14 +198,43 @@ class Scorer:
         self.stats["crl_plans"] += len(J)
         return d
 
+    def eligible(self, idx, tok3, prev, foot3, futs):
+        J = [j for j, i in enumerate(idx) if self.arm[i] == "P"]
+        if not J:
+            return []
+        m, gv = self.model, self.live.goals
+        if m is not None and self.live.pv is None:
+            j, g = J[0], next(iter(gv.values()), None)
+            self.live.pv = g is not None and "goal" in inspect.signature(m.predict).parameters and "pv" in m.predict(tok3[j:j + 1], prev[j:j + 1], foot3[j:j + 1], futs[j:j + 1, :1], self.belief([idx[j]], futs.device), goal=g[None].to(futs.device))
+            self.log({"kind": "pv_head", "ok": bool(self.live.pv), "goals": sorted(gv), "tick": int(self.tick)})
+        ok = [j for j in J if m is not None and self.live.pv and self.wp[idx[j]] in gv]
+        self.stats["pv_fallback"] += len(J) - len(ok)
+        self.pvon[[idx[j] for j in ok]] = True
+        return ok
+
+    def value(self, idx, tok3, prev, foot3, futs, d, J):
+        if not J:
+            return d
+        dev, ids = d.device, [idx[j] for j in J]
+        jt, g = torch.as_tensor(J, device=dev), torch.stack([self.live.goals[self.wp[i]] for i in ids]).to(dev)
+        with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=futs.is_cuda):
+            out = self.model.predict(tok3[jt], prev[jt], foot3[jt], futs[jt], self.belief(ids, dev), goal=g)
+        pv = out["pv"].float()
+        s = pv - 0.5 * (out["hit"].float().amax(-1) + out["fade"].float().amax(-1))
+        d[jt] = -s
+        self.pvt = (ids, pv, s)
+        self.stats["pv_plans"] += len(J)
+        return d
+
     def cost(self, idx, tok3, prev, foot3, futs, d, goals):
-        a, own = len(self.plan.stops), [j for j, i in enumerate(idx) if self.arm[i] in ("K", "S")]
+        P = self.eligible(idx, tok3, prev, foot3, futs)
+        a, own = len(self.plan.stops), [j for j, i in enumerate(idx) if self.arm[i] in ("K", "S") or self.pvon[i]]
         if own:
             jt = torch.as_tensor(own, device=d.device)
             futs[jt, a:a + self.m] = self.raw[jt]
         self.sum[idx], self.futs = checksum(futs).cpu().numpy(), futs
         if self.model is not None:
-            d = self.crl(idx, tok3, prev, foot3, futs, d, goals)
+            d = self.value(idx, tok3, prev, foot3, futs, self.crl(idx, tok3, prev, foot3, futs, d, goals), P)
         x = torch.cat([(goals - foot3[:, -1, :2]).norm(dim=-1, keepdim=True), ((foot3[:, -1, 2] > 0.5) & (foot3[:, -1, 3] > 0.5)).float()[:, None], goals], 1).cpu().numpy()
         for j, i in enumerate(idx):
             gap = x[j, 0]
@@ -255,8 +299,9 @@ class Scorer:
         for i, _ in plan.forced:
             self.eleft[i] = plan.commit
         self.pick[idx] = b.cpu().numpy()
+        self.note()
         a = len(plan.stops)
-        st = [j for j, i in enumerate(idx) if self.arm[i] in ("K", "S") and a <= self.pick[i] < a + self.m and not self.rk[i]]
+        st = [j for j, i in enumerate(idx) if (self.arm[i] in ("K", "S") or self.pvon[i]) and a <= self.pick[i] < a + self.m and not self.rk[i]]
         if st:
             jt = torch.as_tensor(st, device=b.device)
             c = self.futs[jt, b[jt]]
@@ -270,6 +315,19 @@ class Scorer:
         self.forced[idx] = on
         self.eleft[idx] -= on
 
+    def note(self):
+        if self.pvt is None:
+            return
+        (ids, pv, s), self.pvt = self.pvt, None
+        r = [k for k, i in enumerate(ids) if self.tick - self.lastpv[i] >= 10 and not self.rk[i]]
+        if not r:
+            return
+        with open(self.run / "pv.jsonl", "a") as fh:
+            for k, p, q in zip(r, pv[r].cpu().numpy(), s[r].cpu().numpy()):
+                i = ids[k]
+                c, self.lastpv[i] = int(self.pick[i]), self.tick
+                fh.write(json.dumps({"tick": int(self.tick), "env": int(i), "wp": self.wp[i], "row": c, "pv": float(p[c]), "max": float(p.max()), "med": float(np.median(p)), "score": float(q[c]), "smax": float(q.max())}) + "\n")
+
     def log(self, row):
         with open(self.run / "experiments.jsonl", "a") as fh:
             fh.write(json.dumps(row) + "\n")
@@ -280,13 +338,13 @@ class Scorer:
                 self.stats["reloads"] = self.stats.get("reloads", 0) + 1
                 self.log({"kind": "reload", "model": name, "path": str(b.path), "tick": int(self.tick), "mtime": b.mtime})
 
-    def step(self, tick, tok3, prev, foot3, pads, done, cut):
+    def step(self, tick, tok3, prev, foot3, pads, done, cut, wps=None):
         if tick % 600 == 0:
             self.reload(tok3.device)
         rows = np.zeros(self.n, ROW)
         rows["tick"], rows["i"] = tick, np.where(self.planned, self.pick, -1)
         rows["allow"], rows["cell"], rows["gx"], rows["gy"], rows["sum"] = np.where(self.planned, self.allow, 0), np.where(self.planned, self.cell, 0), self.goal[:, 0], self.goal[:, 1], np.where(self.planned, self.sum, 0)
-        flag = np.where(self.forced & self.planned, FORCED, 0)
+        flag = np.where(self.forced & self.planned, FORCED, 0) | np.where(self.pvon & self.planned, PV, 0)
         for i in np.flatnonzero(self.rk):
             k, name = self.rk[i], "xp" if self.rk[i] == XP else "commit"
             ok = self.planned[i] and (pads[i] == self.rc[i][self.rp[i]].cpu().numpy()).all()
@@ -304,6 +362,8 @@ class Scorer:
         with open(self.run / "plan.bin", "ab") as fh:
             fh.write(rows.tobytes())
         self.hn[np.asarray(done, bool)] = 0
-        self.planned[:], self.forced[:], self.goal[:] = False, False, 0
+        if wps is not None:
+            self.wp = [w["id"] if w is not None and w.get("pads") is None else None for w in wps]
+        self.planned[:], self.forced[:], self.goal[:], self.pvon[:] = False, False, 0, False
         self.tick = tick + 1
         return self.stats
