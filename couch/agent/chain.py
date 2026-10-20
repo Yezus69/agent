@@ -77,6 +77,7 @@ class ChainPointer:
         self.instant = player is None
         self.run = Path(log) if log is not None else None
         self.objective, self.wps = load(chain_path, buttons, factors) if chain_path else ("", [])
+        self.path, self.mtime = (Path(chain_path), os.stat(chain_path).st_mtime_ns) if chain_path else (None, None)
         self.armfile = Path(arms) if arms is not None else self.run / "chain_arms.json" if self.run is not None else None
         self.reffile = Path(spawn_ref) if spawn_ref is not None else self.run / "spawn.npz" if self.run is not None else None
         if player is None:
@@ -237,6 +238,41 @@ class ChainPointer:
         self.note("leave", i, why=why)
         self.dirty = True
 
+    def reload(self):
+        try:
+            m = os.stat(self.path).st_mtime_ns
+            if m == self.mtime:
+                return
+            self.mtime = m
+            objective, wps = load(self.path, self.names, self.factors)
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            self.note("reload_failed", -1, error=str(e)[:200])
+            return
+        old, ids = self.wps, [w["id"] for w in wps]
+        for w in wps:
+            a = self.arms.get(w["id"])
+            if a is not None and a["arms"] != w["arms"]:
+                had = {p: (x, y) for p, x, y in zip(a["arms"], a["a"], a["b"])}
+                self.arms[w["id"]] = {"arms": list(w["arms"]), "a": [had.get(p, (1.0, 1.0))[0] for p in w["arms"]], "b": [had.get(p, (1.0, 1.0))[1] for p in w["arms"]]}
+        self.objective, self.wps = objective, wps
+        for i in np.flatnonzero(self.inside & (self.k >= 0)):
+            wid, ph = (old[self.k[i]]["id"], old[self.k[i]]["arms"][self.v[i]]) if self.k[i] < len(old) else (None, None)
+            k = ids.index(wid) if wid in ids else len(wps) if wid is None else min(int(self.k[i]), max(0, len(wps) - 1))
+            if self.seg[i] is not None:
+                self.policy.close(self.seg[i]["sid"], None, self.tick)
+                self.seg[i] = None
+                self.counts["reload_void"] += 1
+            self.k[i], self.sent[i] = k, None
+            self.reach[i].clear()
+            if wid in ids and ph in wps[k]["arms"]:
+                self.v[i] = wps[k]["arms"].index(ph)
+            else:
+                self.start[i] = self.tick
+                self.draw(i)
+            self.begin(i)
+        self.note("reload", -1, objective=objective, ids=ids, old=[w["id"] for w in old])
+        self.dirty = True
+
     def begin(self, i):
         if self.policy is None or not self.inside[i] or not 0 <= self.k[i] < len(self.wps):
             return
@@ -389,6 +425,8 @@ class ChainPointer:
 
     def __call__(self, tick, ready):
         self.tick, out = tick, [None] * self.n
+        if self.path is not None and tick % 600 == 0:
+            self.reload()
         if self.tok3 is not None:
             self.detect()
         self.mux()
