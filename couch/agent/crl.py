@@ -3,6 +3,7 @@ import math
 import os
 import queue
 import threading
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -13,7 +14,7 @@ import torch.nn.functional as F
 
 from couch.agent.motor import H, Dyn, Store, decode, onehot, twohot
 
-KS, TOK, LAG, RISE = (4, 9, 19), 15 * 20 * 64, H, 25
+KS, EK, TOK, LAG, RISE = (4, 9, 19), (9, 19), 15 * 20 * 64, H, 25
 SCALE = torch.linspace(8, 60, H)[list(Store.SLOTS)]
 SKIP = ("scratch", "build", "fixture", "probe", "smoke", "cells")
 
@@ -31,6 +32,36 @@ def mlp(i, w, o):
     return nn.Sequential(nn.Linear(i, w), nn.GELU(), nn.Linear(w, o))
 
 
+class Ens(nn.Module):
+    def __init__(self, w=256, hid=128, m=4):
+        super().__init__()
+        self.w1, self.b1 = nn.Parameter(torch.empty(m, w, hid)), nn.Parameter(torch.empty(m, hid))
+        self.w2, self.b2 = nn.Parameter(torch.empty(m, hid, 2)), nn.Parameter(torch.empty(m, 2))
+        for p, fan in ((self.w1, w), (self.b1, w), (self.w2, hid), (self.b2, hid)):
+            nn.init.uniform_(p, -fan ** -0.5, fan ** -0.5)
+
+    def forward(self, x):
+        s = (len(self.b1),) + (1,) * (x.dim() - 1)
+        h = F.gelu(torch.einsum("...w,mwh->m...h", x, self.w1.to(x.dtype)) + self.b1.view(*s, -1).to(x.dtype))
+        return torch.einsum("m...h,mho->m...o", h, self.w2.to(x.dtype)) + self.b2.view(*s, -1).to(x.dtype)
+
+
+def spread(out):
+    if "ens" not in out:
+        return None
+    e = out["ens"].float()
+    M = e.shape[2]
+    return (e[:, :, :, None] - e[:, :, None]).norm(dim=-1).sum((2, 3)).mean(-1) / (M * (M - 1))
+
+
+def boot(sid, b, rows, m=4, block=100):
+    x = (np.uint64(sid) * np.uint64(0x9E3779B97F4A7C15) + np.uint64(b) * np.uint64(0xBF58476D1CE4E5B9)) + (np.asarray(rows) // block).astype(np.uint64)[:, None] * np.uint64(0x94D049BB133111EB) + np.arange(1, m + 1, dtype=np.uint64) * np.uint64(0xD6E8FEB86659FD93)
+    x ^= x >> np.uint64(31)
+    x *= np.uint64(0x9E3779B97F4A7C15)
+    x ^= x >> np.uint64(29)
+    return ((x >> np.uint64(40)) & np.uint64(1)).astype(np.float32)
+
+
 class CRL(nn.Module):
     def __init__(self, factors, belief=True, w=256, hb=512):
         super().__init__()
@@ -41,7 +72,7 @@ class CRL(nn.Module):
             nn.init.zeros_(self.mix.weight)
             nn.init.zeros_(self.mix.bias)
         self.ev, self.lat = nn.Linear(w, 5), mlp(w, 512, 768)
-        self.q, self.v = mlp(w + hb, 256, 2), mlp(hb, 256, 2)
+        self.q, self.v, self.ens = mlp(w + hb, 256, 2), mlp(hb, 256, 2), Ens(w)
         self.register_buffer("mu", torch.zeros(len(KS), 768))
         self.register_buffer("sd", torch.ones(len(KS), 768))
         self.register_buffer("start_pad", torch.tensor([factors[0] // 2] + [0] * (len(factors) - 1)))
@@ -86,8 +117,11 @@ class CRL(nn.Module):
         h = self.roll(s0, futs.flatten(0, 1))
         o, ev, lat, q, v = self.heads(h, b[:, None].expand(-1, S, -1).reshape(B * S, -1))
         o, ev = o.view(B, S, T, 3), ev.view(B, S, T, 5)
-        return {"pix": foot3[:, -1, None, None, :2] + o[..., :2], "sup": torch.sigmoid(o[..., 2]), "saw": ev[..., :3].softmax(-1), "fade": torch.sigmoid(ev[..., 3]),
-                "hit": torch.sigmoid(ev[..., 4]), "lat": lat.view(B, S, len(KS), -1), "q": torch.sigmoid(q).view(B, S, 2), "v": torch.sigmoid(v), "e": e}
+        out = {"pix": foot3[:, -1, None, None, :2] + o[..., :2], "sup": torch.sigmoid(o[..., 2]), "saw": ev[..., :3].softmax(-1), "fade": torch.sigmoid(ev[..., 3]),
+               "hit": torch.sigmoid(ev[..., 4]), "lat": lat.view(B, S, len(KS), -1), "q": torch.sigmoid(q).view(B, S, 2), "v": torch.sigmoid(v), "e": e}
+        if self.ens is not None:
+            out["ens"] = foot3[:, -1, None, None, None, :2] + self.ens(h[:, list(EK)]).view(-1, B, S, len(EK), 2).permute(1, 2, 0, 3, 4)
+        return out
 
     def save(self, path, **extra):
         tmp = Path(path).with_suffix(".tmp")
@@ -95,10 +129,14 @@ class CRL(nn.Module):
         os.replace(tmp, path)
 
     @classmethod
-    def load(cls, path, dev="cpu"):
+    def load(cls, path, dev="cpu", ens=False):
         s = torch.load(path, map_location=dev)
         m = cls(s["factors"], s["belief"]).to(dev)
-        m.load_state_dict(s["crl"])
+        if not ens and not any(k.startswith("ens.") for k in s["crl"]):
+            m.ens = None
+        miss = m.load_state_dict(s["crl"], strict=False).missing_keys
+        if any(not k.startswith("ens.") for k in miss):
+            raise KeyError(f"{path} lacks {miss}")
         return m.eval()
 
     @classmethod
@@ -137,6 +175,11 @@ def losses(m, bt, diag=None):
     l["foot"] = lf.sum() / my.sum().clamp_min(1)
     if diag is not None:
         diag["foot"], diag["n"] = lf.detach().sum(1), my.sum(1)
+    if m.ens is not None:
+        ye = m.ens(h[:, list(Store.SLOTS)].detach()).float()
+        bm = bt["boot"].flatten(0, 1).T[:, :, None] * my[None]
+        le = F.smooth_l1_loss(ye / sc[:, None], torch.nan_to_num(y)[None] / sc[:, None], reduction="none").sum(-1)
+        l["ens"] = (le * bm).sum() / bm.sum().clamp_min(1)
     ms = torch.isfinite(fu[..., 3]) & (fu[..., 2] > 0.5) & (vis0 & lab)[:, None]
     fu = torch.nan_to_num(fu)
     l["sup"] = (F.binary_cross_entropy_with_logits(o[..., 2], (fu[..., 3] + fu[..., 4]).clamp(0, 1), reduction="none") * ms).sum() / ms.sum().clamp_min(1)
@@ -184,8 +227,9 @@ def stores(root="/home/yezus/agent/runs", factors=(25,) + (2,) * 8):
 
 
 class Source:
-    def __init__(self, root, hold=6, held=(0,)):
-        self.root, self.run = Path(root), Path(root).parent
+    def __init__(self, root, hold=6, held=(0,), arm=None):
+        self.root, self.run, self.arm = Path(root), Path(root).parent, arm
+        self.sid = zlib.crc32(str(self.root).encode())
         meta = json.load(open(self.root / "meta.json"))
         self.n, self.factors, self.labels, self.held = meta["n"], meta["factors"], meta.get("layout", 1) == 1, held
         self.bodies = np.array([b for b in range(self.n) if b % hold != hold - 1])
@@ -240,6 +284,9 @@ class Source:
         fr, fb, fx = self.forced
         keep = np.isin(fb, tb)
         ev["forced"] = (fr[keep], np.searchsorted(tb, fb[keep]))
+        if self.arm is not None:
+            p = self.run / "xp_arms.json"
+            fx = fx & np.isin(fb, json.load(open(p)).get(self.arm, []) if p.exists() else [])
         ev["xp"] = (fr[keep & fx], np.searchsorted(tb, fb[keep & fx]))
         up = np.zeros((R, len(tb)), bool)
         if self.labels and R > H:
@@ -287,8 +334,8 @@ class Windows:
     MIX = {"uniform": 0.2, "raised": 0.2, "xp": 0.2, "forced": 0.1, "held": 0.1, "hit": 0.1, "rise": 0.1}
     OFF = {"raised": (0, 0), "xp": (0, 0), "forced": (0, 0), "held": (0, 4), "hit": (1, 20), "rise": (1, 20)}
 
-    def __init__(self, roots, ctx=150, warm=50, anchors=8, horizon=100, kmax=2560, seed=0, threads=16, hold=6):
-        self.src = [Source(r, hold) for r in roots]
+    def __init__(self, roots, ctx=150, warm=50, anchors=8, horizon=100, kmax=2560, seed=0, threads=16, hold=6, arm=None):
+        self.src, self.arm = [Source(r, hold, arm=arm) for r in roots], arm
         self.ctx, self.warm, self.A, self.horizon, self.kmax, self.hold = ctx, warm, anchors, horizon, kmax, hold
         self.L = ctx + 2 + H
         self.rng, self.lock = np.random.default_rng(seed), threading.Lock()
@@ -304,7 +351,7 @@ class Windows:
     def refresh(self):
         grown = [i for i, s in enumerate(self.src) if s.size() != s.bytes]
         for i in grown:
-            self.src[i] = Source(self.src[i].root, self.hold)
+            self.src[i] = Source(self.src[i].root, self.hold, arm=self.arm)
         if grown:
             self.weigh()
         return {str(self.src[i].root): self.src[i].R for i in grown}
@@ -371,7 +418,7 @@ class Windows:
                     s.frames(b, tg - 2, 3, tokg[a])
                     footg[a] = np.nan_to_num(s.foot[tg - 2:tg + 1, b].astype(np.float32))
         return {"tok": tok, "foot": s.foot[sl, b].astype(np.float32), "pad": s.pad[sl, b].astype(np.int64), "flag": s.flag[sl, b].astype(np.int64), "hit": s.hit[sl, b].astype(np.int64),
-                "pos": pos.astype(np.int64), "cat": cat, "raised": raised, "y": y, "out": out, "outm": outm, "gk": gk, "tokg": tokg, "footg": footg,
+                "pos": pos.astype(np.int64), "cat": cat, "raised": raised, "boot": boot(s.sid, b, tau), "y": y, "out": out, "outm": outm, "gk": gk, "tokg": tokg, "footg": footg,
                 "labels": np.array(s.labels), "sense": np.array(s.sense, np.float32), "src": np.array(si), "body": np.array(b), "w0": np.array(w0)}
 
     def batch(self, W):

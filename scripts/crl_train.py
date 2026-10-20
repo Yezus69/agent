@@ -10,7 +10,7 @@ import torch
 
 from couch.agent.crl import CRL, Windows, device, losses, stats, stores
 
-WEIGHT = {"foot": 1.0, "sup": 1.0, "saw": 0.5, "fade": 1.0, "hit": 0.5, "lat": 0.25, "q": 0.5, "v": 0.5, "reach": 0.5}
+WEIGHT = {"foot": 1.0, "sup": 1.0, "saw": 0.5, "fade": 1.0, "hit": 0.5, "lat": 0.25, "q": 0.5, "v": 0.5, "reach": 0.5, "ens": 1.0}
 
 
 def main():
@@ -24,19 +24,27 @@ def main():
     ap.add_argument("--save", type=float, default=15, help="minutes between checkpoints")
     ap.add_argument("--reindex", type=float, default=10, help="minutes between re-indexing grown stores")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--init", default=None, help="start a new lineage from these weights (fresh optimizer); a lineage's own checkpoint wins when it exists")
+    ap.add_argument("--xp-arm", default=None, help="the xp stratum keeps only xp rows of bodies in this arm of <run>/xp_arms.json")
+    ap.add_argument("--name", default="", help="lineage name: checkpoints and logs are crl_<name>*")
     a = ap.parse_args()
-    out, name, dev = Path(a.out), "t0" if a.twin else "crl", torch.device(a.dev)
+    out, name, dev = Path(a.out), ("t0" if a.twin else "crl") + (f"_{a.name}" if a.name else ""), torch.device(a.dev)
     out.mkdir(parents=True, exist_ok=True)
     if dev.type == "cuda":
         torch.cuda.set_device(dev)
-    win = Windows(stores(), seed=a.seed + 7 * a.twin)
+    win = Windows(stores(), seed=a.seed + 7 * a.twin, arm=a.xp_arm)
     factors, ck = win.src[0].factors, out / f"{name}.pt"
     m = CRL.warm(a.dyn, factors, belief=not a.twin)
     step, state = 0, None
-    if ck.exists():
-        state = torch.load(ck, map_location="cpu")
-        m.load_state_dict(state["crl"])
+    src = ck if ck.exists() else Path(a.init) if a.init else None
+    if src is not None:
+        state = torch.load(src, map_location="cpu")
+        miss = m.load_state_dict(state["crl"], strict=False).missing_keys
+        if any(not k.startswith("ens.") for k in miss):
+            raise KeyError(f"{src} lacks {miss}")
         step = state["step"]
+        if src != ck or miss:
+            state.pop("opt", None)
     else:
         m.mu, m.sd = stats(win)
     m.to(dev).train()
@@ -47,7 +55,7 @@ def main():
         opt.load_state_dict(state["opt"])
     log = open(out / f"{name}_train.jsonl", "a")
     w = lambda **r: (log.write(json.dumps(r) + "\n"), log.flush())
-    w(event="start", time=time.time(), step=step, twin=a.twin, dev=a.dev, params=sum(p.numel() for p in m.parameters()),
+    w(event="start", time=time.time(), step=step, twin=a.twin, dev=a.dev, init=str(src), xp_arm=a.xp_arm, params=sum(p.numel() for p in m.parameters()),
       stores={str(s.root): {"rows": s.R, "n": s.n, "train_bodies": len(s.bodies), "sense": s.sense, "labels": s.labels, "events": {k: int(len(v[0])) for k, v in s.ev.items()}} for s in win.src})
     q = win.stream(a.windows)
     t0 = last = saved = indexed = time.time()
