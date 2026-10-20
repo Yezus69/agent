@@ -151,6 +151,8 @@ def main():
     ap.add_argument("--brake", type=float, default=0.0, help="a body within this many px of a waypoint that has a program plans the hold objective toward it (stop there, buttons zeroed) instead of running past; 0 = off")
     ap.add_argument("--arm-brake", default="all", help="bodies that brake: all, none, even, odd or a comma list")
     ap.add_argument("--gap", type=int, default=0, help="a chain waypoint's program with two or more button runs waits a random 0..gap neutral ticks after its first run, one draw per firing shared by every cycle (logged as delay what=gap)")
+    ap.add_argument("--timings", default="", help="comma-separated own chain.jsonl files that seed the chain's measured timings (re-entry, entry to each waypoint, time at each waypoint) when the run has none yet")
+    ap.add_argument("--arm-restart", default="none", help="bodies (all|none|even|odd|b,b,..) that end a life unlikely to progress by the chain's restart program (stopping over own timings)")
     a = ap.parse_args()
     if a.remap and a.rt:
         raise ValueError("--remap needs the lock-step fleet")
@@ -266,6 +268,8 @@ def main():
                 net, words = load_student(a.student or STUDENT, dev), Words(str(dev))
             pointer = ChainPointer(a.chain or None, a.envs, pro, env.frame_hw, words=words, seed=a.seed, log=run, mode=a.chain_mode, student=net, player=pointer if a.chain_mode == "thinker" else None, buttons=buttons, factors=env.factors)
             pointer.cap(a.chain_cap)
+            pointer.exits = bodies(a.arm_restart, a.envs)
+            pointer.prime([x for x in a.timings.split(",") if x])
             if a.arrive:
                 pointer.arrive = Grounder(Local(model=a.ground_model, log=str(run / "arrive_raw.jsonl"), workers=16, timeout=10.0, temperature=0.0, max_tokens=40, instructions="Answer only with the requested JSON."), a.envs, env.frame_hw)
         if a.student:

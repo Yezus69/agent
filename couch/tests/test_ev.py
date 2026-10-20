@@ -87,6 +87,8 @@ def test_fade_near_own_exit_is_exit_otherwise_death():
     assert rows == [(0, "exit", EXIT | FADE, 1000, 0), (1, "death", DEATH | FADE, 1000, 10), (2, "entry", ENTRY, 1000, 0)] and p.ended == []
     p.exiting[0], p.ended = 849, [(0, "fade", 1000)]
     assert outcomes(p, 1000)[0][1:4] == ("death", DEATH | FADE, 1000) and outcomes(p, 1000) == []
+    p.ended = [(1, "exit", 1000)]
+    assert outcomes(p, 1000) == [(1, "exit", EXIT | FADE, 1000, 0)]
 
 
 def test_a_sense_lag_mismatch_is_skipped_and_logged(tmp_path, capsys):

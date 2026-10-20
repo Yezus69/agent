@@ -336,7 +336,7 @@ def outcomes(pointer, tick):
     for env, why, t in getattr(pointer, "ended", ()):
         if why == "enter":
             rows.append((int(env), "entry", ENTRY, tick, 0))
-        elif why == "fade" and t - pointer.exiting[env] <= 150:
+        elif why == "exit" or (why == "fade" and t - pointer.exiting[env] <= 150):
             rows.append((int(env), "exit", EXIT | FADE, tick, 0))
         elif why == "fade":
             rows.append((int(env), "death", DEATH | FADE, tick, int(min(H, tick - pointer.faded[env]))))

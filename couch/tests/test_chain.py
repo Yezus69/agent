@@ -9,19 +9,19 @@ import pytest
 import torch
 import torch.nn as nn
 
-from couch.agent.chain import CHAIN, PLAYER, PROPOSER, ChainPointer
+from couch.agent.chain import CHAIN, PLAYER, PROPOSER, ChainPointer, curve, remaining, timings
 
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
 FACTORS = [25] + [2] * len(BUTTONS)
 STEP = [{"stick": "none", "tilt": "full", "buttons": ["Z"], "ticks": 2}, {"stick": "none", "tilt": "full", "buttons": [], "ticks": 3}]
 
 
-def chain(tmp, timeout=60.0, program0=True):
+def chain(tmp, timeout=60.0, program0=True, restart=None):
     wps = [{"id": "w0", "phrase": "the near end of the wooden bridge", "variants": ["the first planks of the bridge", "the bridge deck"], "expect": "on the bridge", "program": STEP if program0 else None, "cycles": 2, "timeout_s": timeout},
            {"id": "w1", "phrase": "the far end of the bridge", "variants": ["the landing beyond the bridge"], "expect": "across", "program": None, "cycles": 1, "timeout_s": timeout},
            {"id": "w2", "phrase": "the top of the anchor post", "variants": [], "expect": "post sinks", "program": STEP, "cycles": 3, "timeout_s": timeout}]
     p = tmp / "chain.json"
-    p.write_text(json.dumps({"objective": "test star", "waypoints": wps, "written": "now", "source": "thinker"}))
+    p.write_text(json.dumps({"objective": "test star", "waypoints": wps, "written": "now", "source": "thinker"} | ({"restart": restart} if restart else {})))
     return p
 
 
@@ -362,3 +362,143 @@ def test_hot_reload_keeps_positions_and_arm_stats(tmp_path):
     os.utime(tmp_path / "chain.json", ns=(ptr.mtime + 10 ** 9, ptr.mtime + 10 ** 9))
     run(ptr, sim, 1201, 1801)
     assert [w["id"] for w in ptr.wps] == ["w1", "w3", "w2"] and [r["kind"] for r in log(tmp_path)].count("reload_failed") == 1
+
+
+EXIT = [{"buttons": ["START"], "ticks": 1}, {"ticks": 3}, {"stick": "down", "ticks": 1}, {"ticks": 2}, {"buttons": ["A"], "ticks": 1}]
+
+
+def inside(tmp, back=100):
+    ptr, sim = make(tmp, n=1, restart=EXIT), Sim(1)
+    sim.push(0, entry())
+    run(ptr, sim, 0, 140)
+    assert ptr.inside[0] and ptr.k[0] == 0 and ptr.exit_pads is not None and len(ptr.exit_pads) == 8
+    ptr.exits[:] = True
+    ptr.times = {"back": [back] * 5, "reach": {"w0": [0] * 5}, "done": {}, "cut": {}}
+    return ptr, sim
+
+
+def restarts(outs, ptr):
+    return [t for t, out in outs if out[0] is not None and out[0][0] == "program" and np.array_equal(out[0][1], ptr.exit_pads)]
+
+
+def stamp(ptr, sim, t0, t1):
+    return [(t, tick(ptr, sim, t)) for t in range(t0, t1)]
+
+
+def test_km_with_censoring():
+    u, s, tmax = curve([2, 4], [3, 5])
+    assert u.tolist() == [2, 4] and np.allclose(s, [0.75, 0.375]) and tmax == 5
+    assert remaining(u, s, tmax, 0) == pytest.approx(3.875) and remaining(u, s, tmax, 3) == pytest.approx(1.5)
+    assert remaining(u, s, tmax, 4) == np.inf and remaining(*curve([], [3, 9]), 1) == np.inf
+    assert remaining(*curve([5, 5], []), 2) == pytest.approx(3.0)
+
+
+def test_ret_none_until_samples(tmp_path):
+    ptr, sim = make(tmp_path, n=1, restart=EXIT), Sim(1)
+    sim.push(0, entry())
+    run(ptr, sim, 0, 140)
+    assert ptr.waypoint(0)["ret"] is None and ptr.ret("w0") is None
+    ptr.times["back"] = [100, 120, 80, 90, 110]
+    assert ptr.ret("w0") is None
+    ptr.times["reach"]["w0"] = [0, 0, 0, 0, 0]
+    assert ptr.waypoint(0)["ret"] == 10.0 and ptr.ret("w1") is None
+
+
+def test_stale_only_when_age_past_return_and_arrival_not_near(tmp_path):
+    ptr, sim = inside(tmp_path, back=200)
+    born = ptr.clk[0]["since"]
+    ptr.times["done"]["w0"] = [210] * 5
+    outs = stamp(ptr, sim, 140, born + 205)
+    assert ptr.age(0) >= 200 and not restarts(outs, ptr) and ptr.expect("w0", ptr.age(0)) < 200
+    outs = stamp(ptr, sim, born + 205, born + 230)
+    got = restarts(outs, ptr)
+    assert got and got[0] >= born + 210
+    row = [r for r in log(tmp_path) if r["kind"] == "restart"][0]
+    assert row["wp"] == "w0" and row["age"] >= 210 and row["R"] == 200.0 and row["M"] is None
+
+
+def test_age_survives_timeout_redraw(tmp_path):
+    ptr, sim = make(tmp_path, n=1, timeout=3.0), Sim(1)
+    sim.push(0, entry())
+    run(ptr, sim, 0, 700)
+    rows = log(tmp_path)
+    enter = [r["tick"] for r in rows if r["kind"] == "enter"][0]
+    assert sum(r["kind"] == "timeout" for r in rows) >= 2 and ptr.k[0] == 0 and ptr.start[0] > enter
+    assert ptr.age(0) == 699 - enter
+
+
+def test_never_during_program_or_confirm_and_program_once(tmp_path):
+    ptr, sim = inside(tmp_path, back=10)
+    ptr.busy[0] = 10 ** 6
+    assert not restarts(stamp(ptr, sim, 140, 150), ptr)
+    ptr.busy[0], ptr.confirm[0] = 0, (0, 10 ** 6)
+    assert not restarts(stamp(ptr, sim, 150, 160), ptr)
+    ptr.exits[0] = False
+    del ptr.confirm[0]
+    assert not restarts(stamp(ptr, sim, 160, 170), ptr)
+    ptr.exits[0] = True
+    got = restarts(stamp(ptr, sim, 170, 300), ptr)
+    assert got == [170] and ptr.exiting[0] == 170 and ptr.tries[0] == 1 and ptr.counts["restart"] == 1
+
+
+def test_own_fade_is_exit_and_reentry_is_timed(tmp_path):
+    ptr, sim = inside(tmp_path)
+    t0 = ptr.clk[0]["since"] + 100
+    stamp(ptr, sim, 140, t0 + 1)
+    assert ptr.exiting[0] == t0
+    sim.push(0, death())
+    run(ptr, sim, t0 + 1, t0 + 60)
+    rows = log(tmp_path)
+    assert [r["why"] for r in rows if r["kind"] == "leave"] == ["exit"] and not ptr.inside[0] and ptr.tries[0] == 0
+    assert ptr.times["cut"]["w0"] == [[r["tick"] for r in rows if r["kind"] == "leave"][0] - ptr.clk[0]["born"]]
+    left = [r["tick"] for r in rows if r["kind"] == "leave"][0]
+    sim.push(0, entry())
+    run(ptr, sim, t0 + 60, t0 + 200)
+    enter = [r["tick"] for r in log(tmp_path) if r["kind"] == "enter"][-1]
+    assert ptr.inside[0] and ptr.times["back"] == [100] * 5 + [enter - left]
+    ptr.exits[0] = False
+    sim.push(0, death())
+    run(ptr, sim, t0 + 200, t0 + 260)
+    assert [r["why"] for r in log(tmp_path) if r["kind"] == "leave"] == ["exit", "fade"]
+
+
+def test_retries_then_failed_and_holdoff(tmp_path):
+    ptr, sim = inside(tmp_path)
+    t0 = ptr.clk[0]["since"] + 100
+    got = restarts(stamp(ptr, sim, 140, t0 + 1300), ptr)
+    rows = log(tmp_path)
+    kinds = [r["kind"] for r in rows]
+    assert got[:4] == [t0, t0 + 151, t0 + 302, t0 + 453] and kinds.count("retry") == 3 and kinds.count("restart_failed") == 1
+    hold = [r for r in rows if r["kind"] == "holdoff"][0]
+    assert hold["until"] == t0 + 604 + 600 and got[4] == t0 + 1204 and [r["n"] for r in rows if r["kind"] == "retry"][:3] == [1, 2, 3]
+    assert len([r for r in rows if r["kind"] == "retry"][0]["foot"]) == 5 and ptr.inside[0]
+
+
+def test_inert_without_restart_program(tmp_path):
+    ptr, sim = make(tmp_path, n=1), Sim(1)
+    sim.push(0, entry())
+    ptr.exits[:] = True
+    ptr.times = {"back": [1] * 5, "reach": {"w0": [0] * 5}, "done": {}, "cut": {}}
+    run(ptr, sim, 0, 300)
+    assert [r["kind"] for r in log(tmp_path)].count("restart_inert") == 1 and ptr.counts["restart"] == 0
+
+
+def test_timings_parse_and_resume(tmp_path):
+    rows = [("enter", 100, 0, {}), ("draw", 100, 0, {"wp": "a"}), ("enter", 120, 1, {}), ("draw", 120, 1, {"wp": "a"}), ("timeout", 400, 0, {"wp": "a"}), ("draw", 400, 0, {"wp": "a"}),
+            ("advance", 450, 0, {"wp": "a"}), ("draw", 450, 0, {"wp": "b"}), ("leave", 500, 0, {"why": "fade"}), ("timeout_advance", 700, 1, {"wp": "a"}), ("draw", 700, 1, {"wp": "b"}),
+            ("enter", 900, 0, {}), ("draw", 900, 0, {"wp": "a"}), ("spawn_ref", 950, -1, {}), ("enter", 50, 0, {}), ("draw", 50, 0, {"wp": "a"}), ("advance", 80, 0, {"wp": "a"}), ("draw", 80, 0, {"wp": "b"}), ("arrived", 95, 0, {"wp": "b"})]
+    f = tmp_path / "old.jsonl"
+    f.write_text("".join(json.dumps({"kind": k, "tick": t, "env": e} | kw) + "\n" for k, t, e, kw in rows))
+    T = timings([f])
+    assert T["back"] == [400] and T["reach"] == {"a": [0, 0, 0, 0], "b": [350, 580, 30]}
+    assert T["done"] == {"a": [350, 30]} and T["cut"] == {"b": [50, 15], "a": [580]}
+    T2 = timings([f, f])
+    assert T2["back"] == [400, 400] and len(T2["reach"]["a"]) == 8
+    (tmp_path / "run").mkdir()
+    ptr = make(tmp_path / "run", n=1, restart=EXIT)
+    ptr.prime([f])
+    assert ptr.times == T and ptr.timed
+    ptr.save()
+    twin = make(tmp_path / "run", n=1, restart=EXIT)
+    twin.prime([f, f])
+    assert twin.times == T and json.dumps(twin.state()) == json.dumps(ptr.state())
