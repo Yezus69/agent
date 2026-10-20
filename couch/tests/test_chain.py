@@ -2,6 +2,8 @@ import collections
 import json
 import os
 import shutil
+import sys
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -71,15 +73,15 @@ class FakeProposer:
 
 
 class FakeNet(nn.Module):
-    def __init__(self, cell=5 * 20 + 3, done=-10.0, jump=-10.0):
+    def __init__(self, cell=5 * 20 + 3, done=-10.0, jump=-10.0, vis=0.0):
         super().__init__()
-        self.cell, self.done, self.jump = cell, done, jump
+        self.cell, self.done, self.jump, self.vis = cell, done, jump, vis
 
     def forward(self, tok3, foot3, e):
         b = len(tok3)
         c = torch.full((b, 300), -20.0)
         c[:, self.cell] = 20.0
-        return c, torch.full((b,), self.done), torch.full((b,), self.jump), torch.zeros(b), torch.zeros(b, 5)
+        return c, torch.full((b,), self.done), torch.full((b,), self.jump), torch.full((b,), self.vis), torch.zeros(b, 5)
 
 
 class FakeWords:
@@ -362,3 +364,47 @@ def test_hot_reload_keeps_positions_and_arm_stats(tmp_path):
     os.utime(tmp_path / "chain.json", ns=(ptr.mtime + 10 ** 9, ptr.mtime + 10 ** 9))
     run(ptr, sim, 1201, 1801)
     assert [w["id"] for w in ptr.wps] == ["w1", "w3", "w2"] and [r["kind"] for r in log(tmp_path)].count("reload_failed") == 1
+
+
+def test_hybrid_lost_spell_then_found(tmp_path):
+    ptr, sim = make(tmp_path, n=1, mode="hybrid", net=FakeNet(vis=-5.0)), Sim(1)
+    sim.push(0, entry())
+    outs = run(ptr, sim, 0, 140)
+    lost = [o[0] for o in outs if o[0] is not None and o[0][0] == "goal" and o[0][5:6] == ("lost",)]
+    assert len(lost) == 1 and lost[0][1:3] == (0, 0) and lost[0][6][0] in ptr.wps[0]["arms"]
+    assert not [o[0] for o in outs if o[0] is not None and o[0][5:6] == (True,)] and ptr.counts["hops"] == 0
+    assert ptr.counts["lost"] == 1 and ptr.grounding().tolist() == [True]
+    ptr.attempt(lost[0][6][0], "reached", 3.0, env=0)
+    outs = run(ptr, sim, 140, 160)
+    again = [o[0] for o in outs if o[0] is not None and o[0][5:6] == ("lost",)]
+    assert ptr.k[0] == 1 and len(again) == 1 and again[0][6][0] in ptr.wps[1]["arms"] and ptr.counts["lost"] == 2
+    ptr.net.vis = 5.0
+    outs = run(ptr, sim, 160, 200)
+    goals = [o[0] for o in outs if o[0] is not None and o[0][0] == "goal" and o[0][5:6] == (True,)]
+    assert goals and ptr.counts["found"] == 1 and ptr.grounding().tolist() == [False]
+    assert all((g[1] - 160.0) ** 2 + (g[2] - 200.0) ** 2 >= 15 ** 2 for g in goals)
+    (tmp_path / "q").mkdir()
+    assert make(tmp_path / "q", n=1, mode="student", net=FakeNet()).grounding() is None
+
+
+def test_hybrid_builds_a_grounder():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("drive", Path(__file__).resolve().parents[2] / "scripts" / "drive.py")
+    drive = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(drive)
+    ns = lambda mode, ground=1: type("A", (), {"ground": ground, "point": 0, "chain": "c.json", "chain_mode": mode})
+    assert drive.grounded(ns("hybrid")) and drive.grounded(ns("qwen")) and not drive.grounded(ns("student")) and not drive.grounded(ns("hybrid", ground=0))
+
+
+def test_route_keeps_old_ids_and_ids_are_unique():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+    from route import validate
+    old = {"objective": "o", "waypoints": [{"id": "a", "phrase": "x", "program": None}, {"id": "b", "phrase": "y", "program": STEP}]}
+    good = {"objective": "o", "restart": STEP, "waypoints": [{"id": "a", "phrase": "x", "program": None}, {"id": "c", "phrase": "z", "program": None}, {"id": "b", "phrase": "y", "program": STEP}]}
+    validate(old, good, ("a", "b"))
+    for bad in ({**good, "waypoints": good["waypoints"][:2]}, {**good, "waypoints": good["waypoints"] + [good["waypoints"][1]]}, {k: v for k, v in good.items() if k != "restart"}):
+        with pytest.raises(ValueError):
+            validate(old, bad, ("a", "b"))
+    for path in (Path("/home/yezus/agent/runs/s4/chain.json"),):
+        if path.exists():
+            validate(json.loads(Path("/home/yezus/agent/runs/s3/chain/chain.json").read_text()), json.loads(path.read_text()))

@@ -70,7 +70,7 @@ def readout(cell, k=5):
 def step(net, tok3, foot3, e):
     cell, done, jump, vis, side = net(tok3, foot3, e)
     xy, conf = readout(cell)
-    return xy, torch.sigmoid(jump), torch.sigmoid(done), conf
+    return xy, torch.sigmoid(jump), torch.sigmoid(done), conf, torch.sigmoid(vis), side.argmax(1)
 
 
 def load(path=Path(__file__).parent / "student.pt", device="cpu"):

@@ -92,6 +92,7 @@ class ChainPointer:
         self.emits, self.vec, self.limit, self.pool = [], {}, n, ThreadPoolExecutor(8)
         self.k, self.v, self.start, self.inside, self.entered = np.full(n, -1), np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool), np.zeros(n, bool)
         self.reach, self.busy, self.decided, self.sent, self.trying = [collections.deque(maxlen=3) for _ in range(n)], np.zeros(n, int), np.full(n, -10 ** 9), [None] * n, [None] * n
+        self.lost = [None] * n
         self.owner = np.full(n, PLAYER if player is not None else PROPOSER)
         self.lum, self.dark, self.white, self.settle, self.win = np.full(n, 128.0), np.zeros(n, int), np.zeros(n, bool), np.zeros(n, int), np.zeros(n, int)
         self.pre, self.cand, self.post, self.at, self.still = [None] * n, [None] * n, [None] * n, np.full(n, -10 ** 9), np.zeros(n, int)
@@ -516,9 +517,9 @@ class ChainPointer:
             self.vec[ph] = self.words.embed([ph])[0].float()
         dev = self.tok3.device
         sel = [i for i, ts in zip(due, texts) for _ in ts]
-        xy, pj, pd, conf = step(self.net, self.tok3[sel], self.foot3[sel], torch.stack([self.vec[t] for t in flat]).to(dev))
+        xy, pj, pd, conf, vis, _ = step(self.net, self.tok3[sel], self.foot3[sel], torch.stack([self.vec[t] for t in flat]).to(dev))
         first = np.cumsum([0] + [len(ts) for ts in texts])[:-1]
-        xy, pj, conf = xy[first], pj[first], conf[first]
+        xy, pj, conf, vis = xy[first], pj[first], conf[first], vis[first].cpu().numpy()
         pd = pd.cpu().numpy()
         go = []
         for j, i in enumerate(due):
@@ -533,8 +534,15 @@ class ChainPointer:
                     self.advance(i, "done", s == 0)
                 if pads is not None:
                     self.program(out, i, pads, "standing")
-            else:
+            elif self.mode != "hybrid" or vis[j] >= 0.5:
+                if self.lost[i] is not None:
+                    self.lost[i] = None
+                    self.counts["found"] += 1
                 go.append(j)
+            elif self.lost[i] != (self.k[i], self.v[i], self.start[i]):
+                self.lost[i] = (self.k[i], self.v[i], self.start[i])
+                out[i], self.asked[i] = ("goal", 0, 0, [], self.wps[self.k[i]]["pads"], "lost", self.queue(i)), self.tick
+                self.counts["lost"] += 1
         if not go:
             return
         idx = [due[j] for j in go]
@@ -553,6 +561,9 @@ class ChainPointer:
             elif conf[q] >= 0.3 and far[q]:
                 out[i], self.asked[i] = ("goal", x, y, [], None, True, [texts[j][0]]), self.tick
                 self.counts["goals"] += 1
+
+    def grounding(self):
+        return np.array([x is not None for x in self.lost]) & self.inside & (self.owner == CHAIN) if self.mode == "hybrid" else None
 
     def stats(self):
         row = {"chain_" + k: int(v) for k, v in self.counts.items()} | (practice(self.policy.stats(), len(self.lives)) if self.policy is not None else {}) | {"chain_in": int(self.inside.sum()), "chain_depth": int(self.k.max()), "chain_refs": len(self.refs),
