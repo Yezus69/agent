@@ -3,8 +3,8 @@ import json
 import numpy as np
 import torch
 
-from couch.agent.crl import CRL, Source, Windows, boot, losses, spread, take
-from couch.agent.motor import Store
+from couch.agent.crl import CRL, Source, Windows, boot, losses, spread, spread_rows, take
+from couch.agent.motor import Store, onehot
 
 FACT = [25] + [2] * 8
 
@@ -101,16 +101,27 @@ def test_ensemble_spread_api_bootstrap_and_old_checkpoints(tmp_path):
     B, S = 3, 5
     tok3, prev, foot3 = torch.randint(-50, 50, (B, 3, 15, 20, 64), dtype=torch.int8), torch.zeros(B, 2, 9, dtype=torch.long), torch.rand(B, 3, 5) * 100
     futs = torch.randint(0, 2, (B, S, 20, 9))
-    out = m.predict(tok3, prev, foot3, futs)
-    assert out["ens"].shape == (B, S, 4, 2, 2) and spread(out).shape == (B, S) and (spread(out) > 0).all()
-    e = out["ens"][0, 0]
-    want = torch.stack([(e[i] - e[j]).norm(dim=-1) for i in range(4) for j in range(4) if i != j]).mean()
-    assert torch.allclose(spread(out)[0, 0], want, atol=1e-4)
+    sp = spread_rows(m, tok3, prev, foot3, futs)
+    assert sp.shape == (B, S) and (sp > 0).all()
+    e = torch.rand(2, 3, 4, 2, 2)
+    want = torch.stack([(e[0, 0, i] - e[0, 0, j]).norm(dim=-1) for i in range(4) for j in range(4) if i != j]).mean()
+    assert torch.allclose(spread({"ens": e})[0, 0], want, atol=1e-5)
+    E, s0, f = m.ens, torch.randn(S, 256), onehot(futs[0], FACT)
+    w = E.gru.weight_hh_l0
+    g = torch.autograd.grad(E(s0, f, (19,)).sum(), w)[0]
+    assert (g[E.blk == 0] == 0).all() and (w.detach()[E.blk == 0] == 0).all() and (w.detach()[E.blk == 1] != 0).all()
+    y = E(s0, f, (9, 19))
+    with torch.no_grad():
+        E.gru.weight_hh_l0[:128] += 1.0
+        E.h0.weight[:128] += 1.0
+    y2 = E(s0, f, (9, 19))
+    assert not torch.allclose(y[0], y2[0]) and torch.equal(y[1:], y2[1:])
+    pix = m.predict(tok3, prev, foot3, futs)["pix"]
     sd = {k: v for k, v in m.state_dict().items() if not k.startswith("ens.")}
-    torch.save({"crl": sd, "factors": FACT, "belief": True}, tmp_path / "old.pt")
+    torch.save({"crl": sd | {"ens.w1": torch.zeros(4, 256, 128)}, "factors": FACT, "belief": True}, tmp_path / "old.pt")
     old = CRL.load(tmp_path / "old.pt")
-    assert old.ens is None and spread(old.predict(tok3, prev, foot3, futs)) is None
-    assert torch.equal(old.predict(tok3, prev, foot3, futs)["pix"], out["pix"])
+    assert old.ens is None and spread_rows(old, tok3, prev, foot3, futs) is None
+    assert torch.equal(old.predict(tok3, prev, foot3, futs)["pix"], pix)
     m.save(tmp_path / "new.pt")
     assert CRL.load(tmp_path / "new.pt").ens is not None
     a, b = boot(7, 3, np.arange(1000)), boot(7, 3, np.arange(1000))

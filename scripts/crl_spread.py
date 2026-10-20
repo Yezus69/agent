@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from crl_gate import CRLM, LAND, OUT, RUNS, Run, chunks, fetch, held, landings
 from couch.agent.crl import EK, spread
-from couch.agent.motor import Store
+from couch.agent.motor import Store, onehot
 from couch.agent.trigger import auc
 
 
@@ -22,9 +22,9 @@ def rows_spread(m, run, rows, B=16):
         b, t = [x["b"] for x in r], [x["t"] for x in r]
         tok, foot, pad, flag = (x.to(m.dev) for x in fetch(run, b, t, m.C))
         s0, bel = m.state(tok, foot, pad, flag)
-        h = m.net.roll(s0, chunks(run, b, t).to(m.dev))
-        f0 = foot[:, -1, :2]
-        sp.append(spread({"ens": (f0[None, :, None] + m.net.ens(h[:, list(EK)])).permute(1, 0, 2, 3)[:, None]})[:, 0].cpu())
+        fut = chunks(run, b, t).to(m.dev)
+        h = m.net.roll(s0, fut)
+        sp.append(spread({"ens": m.net.ens(s0, onehot(fut, m.net.factors), EK).permute(1, 0, 2, 3)[:, None]})[:, 0].cpu())
         o = m.net.dyn.out(h)[..., :2]
         k = torch.tensor([Store.SLOTS[x["sl"]] for x in r], device=m.dev)
         y = torch.from_numpy(np.stack([x["y"] for x in r])).to(m.dev)
