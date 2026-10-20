@@ -26,7 +26,7 @@ def load(path, buttons, factors):
             gap = np.array([[pads[-1, 0]] + [0] * (len(factors) - 1)], np.int64)
             pads = np.concatenate([np.concatenate([pads, gap], 0)] * reps, 0)[:300]
         arms = list(dict.fromkeys([w["phrase"]] + [v for v in w.get("variants") or [] if v]))[:4]
-        out.append({"id": str(w["id"]), "arms": arms, "expect": w.get("expect", ""), "pads": pads if len(pads) else None, "cycles": reps, "timeout": int(10 * float(w.get("timeout_s") or 45))})
+        out.append({"id": str(w["id"]), "arms": arms, "expect": w.get("expect", ""), "pads": pads if len(pads) else None, "cycles": reps, "timeout": int(10 * min(60.0, max(20.0, float(w.get("timeout_s") or 45))))})
     return c.get("objective", ""), out
 
 
@@ -328,8 +328,9 @@ class ChainPointer:
             if tick - self.start[i] > self.wps[self.k[i]]["timeout"]:
                 self.score(i, False)
                 self.attempt(self.wps[self.k[i]]["arms"][self.v[i]], "chain_timeout", env=i)
-                self.note("timeout", i, wp=self.wps[self.k[i]]["id"], variant=int(self.v[i]))
-                self.start[i], self.sent[i] = tick, None
+                last = self.k[i] == len(self.wps) - 1
+                self.note("timeout" if last else "timeout_advance", i, wp=self.wps[self.k[i]]["id"], variant=int(self.v[i]), depth=int(self.k[i]) + (not last))
+                self.k[i], self.start[i], self.sent[i] = self.k[i] + (not last), tick, None
                 self.reach[i].clear()
                 self.draw(i)
         if self.mode == "qwen":
