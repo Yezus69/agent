@@ -40,6 +40,16 @@ def reached(info, phrases, ph, t0, t1):
     return None if ft is None or int(ft) < 0 else float(t0 <= int(ft) <= t1)
 
 
+def moments(t0, t1, switches, k=16, near=20):
+    want = [t0, t1] + switches + [t + d for t in switches for d in (-near, near)] + [int(round(t)) for t in np.linspace(t0, t1, k)]
+    out = []
+    for t in want:
+        t = min(max(int(t), t0), t1)
+        if t not in out:
+            out.append(t)
+    return sorted(out[:k])
+
+
 def practice(st, waiting):
     row = {"practice_rounds": st["rounds"], "practice_waiting": waiting, "practice_alarms": st["alarms"]}
     for a in ("L", "P"):
@@ -242,7 +252,7 @@ class ChainPointer:
             return
         if ask and hasattr(self.verifier, "life"):
             phrases = list(dict.fromkeys(s["phrase"] for s in segs))
-            ticks = sorted({int(round(t)) for t in np.linspace(self.born[i], self.tick, 16)})
+            ticks = moments(int(self.born[i]), int(self.tick), [s["t1"] for s, q in zip(segs, segs[1:]) if s["wp"] != q["wp"]])
             cid = self.verifier.life(i, ticks, phrases)
             self.lives[cid] = (phrases, segs)
             self.note("life", i, cid=str(cid), born=int(self.born[i]), segs=[[s["wp"], s["t0"], s["t1"]] for s in segs])

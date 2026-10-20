@@ -127,6 +127,7 @@ def main():
     ap.add_argument("--hazard", type=float, default=1 / 15, help="the trigger's firing probability per tick inside a window while its learned head is not trusted")
     ap.add_argument("--verify", type=int, default=0, help="Luna judges claims: every firing, and every fade while a body was in a course (a star or a death)")
     ap.add_argument("--verify-cap", type=int, default=300, help="at most this many Luna verdicts per hour")
+    ap.add_argument("--life-cap", type=int, default=200, help="at most this many Luna life verdicts per hour (separate from --verify-cap)")
     ap.add_argument("--practice", type=int, default=0, help="the chain's step student learns from the verifier's judgment of each course life (one Luna call per life: which chain phrases were reached, and when): GRPO over waypoint segments, bodies alternate arm L (real advantages) and P (yoked placebo); needs --chain-mode student and --verify 1")
     ap.add_argument("--practice-dev", default="cuda:1", help="the practice learner's device (the acting copy is on --device)")
     ap.add_argument("--ask-floor", type=float, default=0.0, help="no new thinker ask within this many seconds of the last unless the body's queue is empty or an event happened (fade, hit, camera cut, verdict); 0 = off")
@@ -257,7 +258,7 @@ def main():
             pointer.trigger = True
         if a.verify:
             from couch.agent.verify import Verifier
-            verifier = Verifier(run, a.envs, cap_per_hour=a.verify_cap)
+            verifier = Verifier(run, a.envs, cap_per_hour=a.verify_cap, life_cap=a.life_cap)
         if a.practice:
             assert a.chain and a.chain_mode == "student" and verifier is not None, "--practice needs --chain, --chain-mode student and --verify 1"
             from couch.agent.practice import Practice
