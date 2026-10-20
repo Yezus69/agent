@@ -39,7 +39,8 @@ def main():
     src = ck if ck.exists() else Path(a.init) if a.init else None
     if src is not None:
         state = torch.load(src, map_location="cpu")
-        miss = m.load_state_dict(state["crl"], strict=False).missing_keys
+        own = m.state_dict()
+        miss = m.load_state_dict({k: v for k, v in state["crl"].items() if not k.startswith("ens.") or (k in own and own[k].shape == v.shape)}, strict=False).missing_keys
         if any(not k.startswith("ens.") for k in miss):
             raise KeyError(f"{src} lacks {miss}")
         step = state["step"]

@@ -33,17 +33,22 @@ def mlp(i, w, o):
 
 
 class Ens(nn.Module):
-    def __init__(self, w=256, hid=128, m=4):
+    def __init__(self, A, w=256, hid=128, m=4):
         super().__init__()
-        self.w1, self.b1 = nn.Parameter(torch.empty(m, w, hid)), nn.Parameter(torch.empty(m, hid))
+        self.m, self.hid = m, hid
+        self.h0, self.gru = nn.Linear(w, m * hid), nn.GRU(A, m * hid, batch_first=True)
         self.w2, self.b2 = nn.Parameter(torch.empty(m, hid, 2)), nn.Parameter(torch.empty(m, 2))
-        for p, fan in ((self.w1, w), (self.b1, w), (self.w2, hid), (self.b2, hid)):
-            nn.init.uniform_(p, -fan ** -0.5, fan ** -0.5)
+        self.register_buffer("blk", torch.block_diag(*[torch.ones(hid, hid)] * m).repeat(3, 1))
+        with torch.no_grad():
+            for p in (*self.gru.parameters(), self.w2, self.b2):
+                nn.init.uniform_(p, -hid ** -0.5, hid ** -0.5)
+            self.gru.weight_hh_l0.mul_(self.blk)
+        self.gru.weight_hh_l0.register_hook(lambda g: g * self.blk)
 
-    def forward(self, x):
-        s = (len(self.b1),) + (1,) * (x.dim() - 1)
-        h = F.gelu(torch.einsum("...w,mwh->m...h", x, self.w1.to(x.dtype)) + self.b1.view(*s, -1).to(x.dtype))
-        return torch.einsum("m...h,mho->m...o", h, self.w2.to(x.dtype)) + self.b2.view(*s, -1).to(x.dtype)
+    def forward(self, s0, fut, ks):
+        h = self.gru(fut[:, :max(ks) + 1], torch.tanh(self.h0(s0))[None].contiguous())[0][:, list(ks)]
+        h = h.reshape(*h.shape[:2], self.m, self.hid)
+        return torch.einsum("nkmh,mho->mnko", h, self.w2.to(h.dtype)) + self.b2[:, None, None].to(h.dtype)
 
 
 def spread(out):
@@ -52,6 +57,18 @@ def spread(out):
     e = out["ens"].float()
     M = e.shape[2]
     return (e[:, :, :, None] - e[:, :, None]).norm(dim=-1).sum((2, 3)).mean(-1) / (M * (M - 1))
+
+
+@torch.no_grad()
+def spread_rows(m, tok3, prev, foot3, futs, b=None):
+    if m.ens is None:
+        return None
+    B, S = futs.shape[:2]
+    e = m.embed(tok3, prev, foot3)
+    b = torch.zeros(B, m.hb, device=e.device, dtype=e.dtype) if b is None else b.to(e.dtype)
+    s0 = m.start(e, b)[:, None].expand(-1, S, -1).reshape(B * S, -1)
+    y = m.ens(s0, onehot(futs.flatten(0, 1), m.factors).to(s0.dtype), EK)
+    return spread({"ens": foot3[:, -1, None, None, None, :2] + y.view(-1, B, S, len(EK), 2).permute(1, 2, 0, 3, 4)})
 
 
 def boot(sid, b, rows, m=4, block=100):
@@ -72,7 +89,7 @@ class CRL(nn.Module):
             nn.init.zeros_(self.mix.weight)
             nn.init.zeros_(self.mix.bias)
         self.ev, self.lat = nn.Linear(w, 5), mlp(w, 512, 768)
-        self.q, self.v, self.ens = mlp(w + hb, 256, 2), mlp(hb, 256, 2), Ens(w)
+        self.q, self.v, self.ens = mlp(w + hb, 256, 2), mlp(hb, 256, 2), Ens(self.A, w)
         self.register_buffer("mu", torch.zeros(len(KS), 768))
         self.register_buffer("sd", torch.ones(len(KS), 768))
         self.register_buffer("start_pad", torch.tensor([factors[0] // 2] + [0] * (len(factors) - 1)))
@@ -119,8 +136,6 @@ class CRL(nn.Module):
         o, ev = o.view(B, S, T, 3), ev.view(B, S, T, 5)
         out = {"pix": foot3[:, -1, None, None, :2] + o[..., :2], "sup": torch.sigmoid(o[..., 2]), "saw": ev[..., :3].softmax(-1), "fade": torch.sigmoid(ev[..., 3]),
                "hit": torch.sigmoid(ev[..., 4]), "lat": lat.view(B, S, len(KS), -1), "q": torch.sigmoid(q).view(B, S, 2), "v": torch.sigmoid(v), "e": e}
-        if self.ens is not None:
-            out["ens"] = foot3[:, -1, None, None, None, :2] + self.ens(h[:, list(EK)]).view(-1, B, S, len(EK), 2).permute(1, 2, 0, 3, 4)
         return out
 
     def save(self, path, **extra):
@@ -132,9 +147,11 @@ class CRL(nn.Module):
     def load(cls, path, dev="cpu", ens=False):
         s = torch.load(path, map_location=dev)
         m = cls(s["factors"], s["belief"]).to(dev)
-        if not ens and not any(k.startswith("ens.") for k in s["crl"]):
-            m.ens = None
-        miss = m.load_state_dict(s["crl"], strict=False).missing_keys
+        own = m.state_dict()
+        sd = {k: v for k, v in s["crl"].items() if not k.startswith("ens.") or (k in own and own[k].shape == v.shape)}
+        if not ens and not all(k in sd for k in own if k.startswith("ens.")):
+            m.ens, sd = None, {k: v for k, v in sd.items() if not k.startswith("ens.")}
+        miss = m.load_state_dict(sd, strict=False).missing_keys
         if any(not k.startswith("ens.") for k in miss):
             raise KeyError(f"{path} lacks {miss}")
         return m.eval()
@@ -161,7 +178,8 @@ def losses(m, bt, diag=None):
     j = (pos[..., None] + 2 + torch.arange(H + 1, device=tok.device)).flatten(0, 1)
     wi = torch.arange(W, device=tok.device).repeat_interleave(A)[:, None]
     fut = pad[wi, j[:, :H]].long()
-    h = m.roll(m.start(ea, ba), fut)
+    s0 = m.start(ea, ba)
+    h = m.roll(s0, fut)
     o, ev, lat, q, v = m.heads(h, ba)
     o, ev, lat, q, v = o.float(), ev.float(), lat.float(), q.float(), v.float()
     lab = bt["labels"].repeat_interleave(A)
@@ -176,7 +194,7 @@ def losses(m, bt, diag=None):
     if diag is not None:
         diag["foot"], diag["n"] = lf.detach().sum(1), my.sum(1)
     if m.ens is not None:
-        ye = m.ens(h[:, list(Store.SLOTS)].detach()).float()
+        ye = m.ens(s0.detach(), onehot(fut, m.factors).to(s0.dtype), Store.SLOTS).float()
         bm = bt["boot"].flatten(0, 1).T[:, :, None] * my[None]
         le = F.smooth_l1_loss(ye / sc[:, None], torch.nan_to_num(y)[None] / sc[:, None], reduction="none").sum(-1)
         l["ens"] = (le * bm).sum() / bm.sum().clamp_min(1)
