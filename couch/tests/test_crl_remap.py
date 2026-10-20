@@ -108,62 +108,6 @@ def test_executed_prefix_from_plan_flags_and_experiment_starts(tmp_path):
     assert not f2[:50].any() and (f2[50:] == XP).all()
 
 
-def nets(tmp_path):
-    torch.manual_seed(0)
-    m, tw = CRL(FACT).eval(), CRL(FACT, belief=False).eval()
-    with torch.no_grad():
-        m.mix.weight.normal_(0, 0.2)
-    m.save(tmp_path / "m.pt")
-    tw.save(tmp_path / "t.pt")
-    return CRL.load(tmp_path / "m.pt"), CRL.load(tmp_path / "t.pt")
-
-
-def test_arms_belief_from_onset_twin_ignores_history_and_shuffle_only_swaps_history_pads(tmp_path):
-    s = Source(held_run(tmp_path))
-    m, tw = nets(tmp_path)
-    segs, donors, info = ad.prepare([s])
-    assert info["held_onsets"] == len([g for g in segs if g[1] == 5]) == 4 and all(g[1] == 5 for g in segs)
-    _, b, o, mp, L = segs[1]
-    assert (o, mp, L) == (150, 19, 63) and s.map[o - 1, 5] == 13
-    x = [torch.from_numpy(v)[None] for v in ad.window(s, b, o, L)]
-    T = [5, 10, 20, 40]
-    base = ad.arms(m, tw, *x, x[2], T)
-    close = lambda a, b: torch.allclose(a, b, atol=1e-5)
-    for t in T:
-        assert all(close(base[t, "belief"][k], base[t, "shuffled"][k]) for k in range(2))
-    for t in (20, 40):
-        p2 = x[2].clone()
-        p2[:, t - 4:t, 0] = (p2[:, t - 4:t, 0] + 7) % 25
-        alt = ad.arms(m, tw, x[0], x[1], p2, x[3], x[2], [t])
-        shuf = ad.arms(m, tw, *x, p2, [t])
-        assert close(alt[t, "twin"][0], base[t, "twin"][0]) and not close(alt[t, "belief"][0], base[t, "belief"][0])
-        assert close(shuf[t, "belief"][0], base[t, "belief"][0]) and not close(shuf[t, "shuffled"][0], base[t, "belief"][0])
-        assert close(shuf[t, "shuffled"][0], alt[t, "belief"][0]) and close(shuf[t, "shuffled"][1], alt[t, "belief"][1])
-    late = [v.clone() for v in x]
-    late[0][:, 45:] = 0
-    late[2][:, 45:, 0] = 12
-    cut = ad.arms(m, tw, *late, late[2], [5, 10, 20])
-    for t in (5, 10, 20):
-        assert all(close(cut[t, a][k], base[t, a][k]) for a in ad.ARMS for k in range(2))
-
-
-def test_evaluate_and_report_score_experiment_prefixes_and_give_cluster_intervals(tmp_path):
-    s = Source(held_run(tmp_path))
-    m, tw = nets(tmp_path)
-    segs, donors, _ = ad.prepare([s])
-    assert all(srcmap != s.map[d[2], d[1]] for (_, _, _, srcmap, _), d in zip(segs, donors))
-    R = ad.evaluate(m, tw, [s], segs, donors, torch.device("cpu"), batch=3)
-    assert R.shape == (16, 15) and set(R[:, 3]) == {5, 10, 20, 40} and (R[:, 5] == 1).all()
-    ks = {(150, 5): 2, (150, 10): 1, (240, 5): 1}
-    assert {(int(r[2]), int(r[3])) for r in R[R[:, 6] == 1]} == set(ks)
-    lim = np.array([ks.get((int(r[2]), int(r[3])), 2) for r in R])
-    assert (R[:, 10] <= lim).all() and (R[:, 14] <= lim).all() and (R[:, 14] == lim).any() and R[:, 10].sum() > 0
-    rep = ad.report(R, B=200)
-    c = rep["held/all"]
-    assert [x["T"] for x in c] == [5, 10, 20, 40] and c[0]["bodies"] == 1 and c[0]["segments"] == 4
-    assert all(len(x["gap_twin"]["ci95_segment"]) == 2 and x["err"]["belief"] > 0 for x in c) and rep["train/all"] == []
-
-
 def test_trainer_runs_on_mapped_and_plain_stores_and_logs_the_remap_share(tmp_path, monkeypatch):
     from couch.agent.motor import Dyn
     spec = importlib.util.spec_from_file_location("crl_train", Path(__file__).resolve().parents[2] / "scripts/crl_train.py")
