@@ -155,6 +155,8 @@ def _work(k, lo, hi, n, run_dir, seed, framebuffer, gpus, exe, prefix, cols, fac
 
 
 class ShardedFleet:
+    remap = None
+
     def __init__(
         self,
         n,
@@ -197,7 +199,7 @@ class ShardedFleet:
         return out
 
     def send(self, actions):
-        self._acts[:] = actions
+        self._acts[:] = actions if self.remap is None else self.remap(actions)
         for c in self.conns:
             c.send(-1)
 

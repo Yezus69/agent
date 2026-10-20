@@ -20,7 +20,7 @@ BASE = "You are the player of a video game. Read the user's message and the imag
 class Route:
     def __init__(self, run, n):
         self.run, self.best, self.clean, self.died, self.trace, self.t = Path(run), np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool), [], 0
-        self.stars, self.events, self.rows = np.zeros(n, int), [], []
+        self.stars, self.events, self.rows, self.remap = np.zeros(n, int), [], [], None
         (self.run / "telem").mkdir(parents=True, exist_ok=True)
         if (self.run / "route.json").exists():
             state = json.loads((self.run / "route.json").read_text())
@@ -62,7 +62,7 @@ class Route:
             self.rows = []
 
     def save(self):
-        json.dump({"tick": self.t, "best": self.best.tolist(), "before_death": self.clean.tolist(), "died": self.died.tolist(), "stars": self.stars.tolist(), "star_events": self.events, "trace": self.trace}, open(self.run / "route.tmp", "w"))
+        json.dump({"tick": self.t, "best": self.best.tolist(), "before_death": self.clean.tolist(), "died": self.died.tolist(), "stars": self.stars.tolist(), "star_events": self.events, "trace": self.trace} | ({"map": self.remap.maps.tolist()} if self.remap is not None else {}), open(self.run / "route.tmp", "w"))
         os.replace(self.run / "route.tmp", self.run / "route.json")
 
 
@@ -136,7 +136,11 @@ def main():
     ap.add_argument("--crl-arms", default="K,S,C", help="arms by body index modulo their count: K (CRL), S (CRL with each candidate's buttons from another candidate), C (the Dyn planner)")
     ap.add_argument("--xp-model", default="", help="the CRL checkpoint whose ensemble spread chooses the experiments of arm A (default: the --crl model); hot-reloaded when the file changes, with its own belief ring")
     ap.add_argument("--xp", type=float, default=0.0, help="probability that a standing body blocked 15-80 px from its target runs one structured button-timing chunk (logged in experiments.jsonl and plan.bin); with --crl or --xp > 0 every pool holds 48 structured candidates and is logged per tick in <run>/plan.bin")
+    ap.add_argument("--remap", type=float, default=0.0, help="controller remapping (lock-step fleet): each body plays under one of 48 mappings (8 stick-grid symmetries x 6 A/B/Z permutations) and draws a new one every this many seconds of game time; the agent chooses, logs and learns its own pads, the game receives the remapped pad; changes in <run>/maps.bin; 0 = off")
+    ap.add_argument("--remap-held", default="", help="comma-separated bodies that draw only from the 8 held-out mappings (all other bodies never use them)")
     a = ap.parse_args()
+    if a.remap and a.rt:
+        raise ValueError("--remap needs the lock-step fleet")
     outcome_config = json.loads(Path(a.outcome).read_text()) if a.outcome else None
     if outcome_config is not None and (a.learn or a.study or a.eps or not a.store):
         raise ValueError("outcome comparison freezes Dyn, owns exploration and requires --store 1")
@@ -278,6 +282,9 @@ def main():
             verifier.results = lambda: pointer.verdicts(raw())
             practice.start()
         route = Route(run, a.envs)
+        if a.remap:
+            from couch.adapter.remap import Schedule
+            env.remap = route.remap = Schedule(a.envs, round(a.remap * 10), {int(x) for x in a.remap_held.split(",") if x}, run, a.seed, route.t - 2, tuple(1 + buttons.index(b) for b in ("A", "B", "Z")))
         crl = None
         if a.crl or a.xp:
             from couch.agent.scorer import Scorer
@@ -291,7 +298,7 @@ def main():
         if pointer is not None:
             earlier = json.loads((run / "answers.json").read_text()) if (run / "answers.json").exists() else []
             json.dump(earlier + pointer.answers, open(run / "answers.json", "w"), default=str)
-        res = out | ({"deadline": env.deadline_stats()} if a.rt else {}) | {"best_stage": route.best.tolist(), "before_death": route.clean.tolist(), "died": route.died.tolist(), "stars": route.stars.tolist(), "star_events": route.events}
+        res = out | ({"deadline": env.deadline_stats()} if a.rt else {}) | {"best_stage": route.best.tolist(), "before_death": route.clean.tolist(), "died": route.died.tolist(), "stars": route.stars.tolist(), "star_events": route.events} | ({"map": route.remap.maps.tolist(), "map_changes": route.remap.changes} if route.remap is not None else {})
         json.dump(res, open(run / "meta.json", "w"), indent=1)
         print(json.dumps(res), flush=True)
     finally:
