@@ -1,0 +1,199 @@
+import collections
+import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from couch.agent.s2 import S2
+
+KINDS = ("arrival", "program", "pound", "star")
+
+PROMPT32 = ("You are verifying the outcome of one attempted task in a video game using only the supplied images, which are ordered in time. "
+            "Image 1 is a BEFORE view taken shortly before the attempt started; image 2 is the REFERENCE at the start of the attempt; the rest are observations during and just after it. "
+            "Step 1, the destination test, which is about the WORDS of the task only, not about what these images happen to show. The task is checkable if it names ONE destination a player could recognise on sight and tell apart from its surroundings: a specific object or structure, or a specific part of one (a door, a painting, a sign, a tree, a post, a box, a coin, a platform, a staircase, a bridge, a ramp, the near or far end or the top of a named bridge or ramp, the landing at the top of a named lift or elevator, a doorway, a marked spot), and the place to stand is ON or AT that thing itself. "
+            "The task is NOT checkable, and you must set concrete to false and return unresolved, when the place to stand is generic terrain (sand, grass, dirt, a path, a bend, a fork, a shore, a bank, a slope, an open area, a floor) even if the phrase mentions a landmark only to locate it ('the sandy bend around the castle wall', 'the sandy fork with the wall behind it', 'the path beside the fence', 'grass below the tree', 'the shore left of the slab', 'open grass beyond X', 'away from Y', 'to the left along the bank'): if the destination would still be satisfied by standing on the same kind of ground a few steps away, it is not checkable. If in doubt, it is not checkable. "
+            "Step 2, only for a checkable task. First the already-true check: look at the BEFORE and REFERENCE images for the named place itself; if the character is already on it, at it, or inside it (for example already inside the room or area the task says to enter), set already_true to true and return unresolved, unless the character clearly leaves it and comes back later. "
+            "Then completion: the character's body actually arrived at the destination AFTER the reference image, standing on or right at it. If the destination is to be entered or passed through (a painting, a door, a doorway, a pipe, a portal), completion requires an ACTUAL SCENE CHANGE in a later image: a new area, a course title or selection screen, or a fade to black right after reaching it; jumping at it, touching it, opening it, or standing in front of it with the same scene afterwards is failure, not completion. Heading toward the destination, seeing it, or being near it is not arrival. "
+            "If the task is checkable but the named destination never appears in the images, that means the character did not get there: return failure (not unresolved), unless the images are too few or too dark to tell. "
+            "Distinguish the body being supported on a surface from jumping past it, hanging below it, standing underneath it, or standing on another nearby surface that looks similar (a moving platform is not a bridge; a lower platform is not an upper landing); if the frames do not let you tell the named destination apart from a look-alike, return unresolved. "
+            "Do not infer completion from the camera moving or from an animation alone. A later fall or death does not erase an earlier completion, but a completion that appears only after a death, respawn, or reset does not count (continuity reset). "
+            "First describe each image briefly in order in observations. Then give the destination you identified from the task text (or 'none'), then decide. Return failure when the task is checkable and the interval clearly does not complete it; return unresolved when the task is not checkable, already true, or when occlusion, missing intermediate evidence, an ambiguous surface, or a continuity break prevents a reliable decision. "
+            "event_interval brackets the last not-yet-completed image and the first clearly completed image (1-based image numbers), [0,0] if no success. evidence_frames are actual image numbers. Return only the requested JSON.")
+
+LOWER = ("This task also asks for the named object to be pounded or pressed down. Besides the verdict, answer lowered about the named object itself: compare its height, and how much of it sticks out of the ground, against fixed surroundings (the ground around it, walls, fences, the horizon) in the reference image and in the later images. "
+         "lowered is yes only if the object itself visibly sank, was pushed deeper into the ground or got shorter after the reference image; no if it keeps the same height in the later images where it is clearly visible; unclear if it is out of view, occluded, too small to judge, or a camera change prevents the comparison. The camera or the character moving is not the object moving.")
+
+STAR = ("You are verifying one claimed collection of a goal item in a video game using only the supplied images, which are ordered in time. "
+        "Image 1 is a BEFORE view taken shortly before the claimed moment; image 2 is the REFERENCE; the rest are observations that run through a fade to black or a scene change and just after it. "
+        "The words of the claim name the item (for example a star, a key, a trophy, a jewel); judge that item only. "
+        "Collection needs the game's own visible response in these images: the character touches or grabs the item and the game then celebrates it (a victory pose or dance, the item held up, a banner or message saying the item was obtained), or an on-screen counter of that item shows a higher number afterwards than before. "
+        "The item being visible, the character being near it, under it or jumping at it, or the item appearing or moving is not collection. "
+        "Separately check for a death before the fade or scene change: the character losing its last health, falling into a pit, the void or deep water, being crushed or burned, a death or lost-life animation, a game-over or lives screen, or a lives counter that drops. If any of these comes before the fade or scene change, set died to yes: a fade after a death is a respawn, never a reward, even if the item was visible. "
+        "collected is yes only with that direct evidence, no when the images clearly show the item was not obtained (it is still in place, or nothing was celebrated before the fade), unclear when occlusion, darkness or missing frames prevent a decision; died is yes, no or unclear in the same way. counter gives the item counter values you can read before and after, or 'none'. "
+        "Do not infer collection from the camera moving, from a fade alone, or from a scene change alone: many games fade on death, on entering a door, or on leaving an area. A collection that appears only after a death, respawn, or reset does not count (continuity reset). "
+        "First describe each image briefly in order in observations. Then decide: verdict success only if collected is yes and died is no; failure if collected is no or died is yes; unresolved otherwise. evidence_frames are actual image numbers. Return only the requested JSON.")
+
+ENUM = {"type": "string", "enum": ["yes", "no", "unclear"]}
+
+
+def schema(n, kind):
+    obs = {"type": "array", "items": {"type": "string"}, "minItems": n, "maxItems": n}
+    tail = {"evidence_frames": {"type": "array", "items": {"type": "integer"}, "minItems": 0, "maxItems": 5}, "continuity": {"type": "string", "enum": ["continuous", "task_transition", "reset", "uncertain"]}}
+    tail |= {"lowered": ENUM} if kind == "pound" else {}
+    tail |= {"verdict": {"type": "string", "enum": ["success", "failure", "unresolved"]}, "reason": {"type": "string"}}
+    if kind == "star":
+        p = {"observations": obs, "item": {"type": "string"}, "collected": ENUM, "died": ENUM, "counter": {"type": "string"}} | tail
+    else:
+        p = {"observations": obs, "destination": {"type": "string"}, "concrete": {"type": "boolean"}, "already_true": {"type": "boolean"}, "event_interval": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}} | tail
+    return {"type": "object", "properties": p, "required": list(p), "additionalProperties": False}
+
+
+def text(kind, intent, expect, secs, at=0.0):
+    ex = f" The player's own stated expectation for this attempt was: \"{expect}\"." if expect else ""
+    times = f"Times in seconds relative to the reference: {[round(s, 1) for s in secs]}."
+    if kind == "star":
+        head = f"Claim: the player collected this: \"{intent}\".{ex} There are {len(secs)} images. Image 1 is BEFORE, image 2 is the REFERENCE. The fade or scene change was detected near time {at:.1f} s. {times}"
+    else:
+        head = f"Task: get to or do this: \"{intent}\".{ex} There are {len(secs)} images. Image 1 is BEFORE, image 2 is the REFERENCE (start). {times}" + (" " + LOWER if kind == "pound" else "")
+    return head + "\n" + "\n".join(f"Image {i + 1}, time {s:.1f} s:" for i, s in enumerate(secs))
+
+
+def verdict3(ans, ticks):
+    if not isinstance(ans, dict):
+        return "abstain", {"evidence": "no answer", "interval": None, "continuity": None}
+    out = {"success": "achieved", "failure": "failed"}.get(ans.get("verdict"), "abstain")
+    if not ans.get("concrete") or ans.get("already_true") or (out == "achieved" and ans.get("continuity") == "reset"):
+        out = "abstain"
+    iv = [ticks[int(i) - 1] if 1 <= int(i) <= len(ticks) else None for i in ans.get("event_interval") or [0, 0]]
+    return out, {"evidence": f"[{ans.get('destination', '')}] " + (ans.get("reason") or "") + " | frames " + ",".join(str(i) for i in ans.get("evidence_frames", [])), "interval": iv,
+                 "continuity": ans.get("continuity"), "already_true": bool(ans.get("already_true")), "concrete": bool(ans.get("concrete")), "raw": ans.get("verdict")}
+
+
+def decide(kind, ans, ticks, fade=None):
+    if kind != "star":
+        out, info = verdict3(ans, ticks)
+        if kind == "pound":
+            low = ans.get("lowered") if isinstance(ans, dict) else None
+            out = "abstain" if info["continuity"] == "reset" else {"yes": "achieved", "no": "failed"}.get(low, "abstain")
+            info |= {"lowered": low, "arrival": info.get("raw")}
+        return out, info
+    if not isinstance(ans, dict):
+        return "abstain", {"evidence": "no answer", "fade": fade}
+    got, died, v = ans.get("collected"), ans.get("died"), ans.get("verdict")
+    out = "failed" if died == "yes" or got == "no" or v == "failure" else "achieved" if v == "success" and got == "yes" and died == "no" and fade and ans.get("continuity") != "reset" else "abstain"
+    return out, {"evidence": f"[{ans.get('item', '')}] counter {ans.get('counter', '')}; " + (ans.get("reason") or ""), "collected": got, "died": died, "fade": fade, "continuity": ans.get("continuity"), "raw": v}
+
+
+def dark(jpg):
+    im = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_REDUCED_GRAYSCALE_4)
+    return im is not None and float(im.mean()) < 12
+
+
+def sheet(ims, secs, head, path, cols=5):
+    h, w = ims[0].shape[:2]
+    out = np.zeros((-(-len(ims) // cols) * h + 24, cols * w, 3), np.uint8)
+    for k, (im, s) in enumerate(zip(ims, secs)):
+        y, x = 24 + k // cols * h, k % cols * w
+        out[y:y + h, x:x + w] = cv2.resize(im, (w, h)) if im.shape[:2] != (h, w) else im
+        cv2.putText(out, f"{k + 1} {s:+.1f}s", (x + 4, y + 16), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 1, cv2.LINE_AA)
+    cv2.putText(out, head[:220], (4, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
+    cv2.imwrite(str(path), np.ascontiguousarray(out[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 80])
+
+
+class Verifier:
+    def __init__(self, run, n, cap_per_hour=300, model="gpt-6-luna", before=30, after=30, frames=13, client=None):
+        self.run, self.n, self.cap, self.before, self.after, self.frames = Path(run), n, cap_per_hour, before, after, frames
+        (self.run / "claims").mkdir(parents=True, exist_ok=True)
+        make = client or (lambda ins: S2(model=model, effort="low", instructions=ins, workers=6, limit=4, timeout=120.0, log=str(self.run / "verify_s2.jsonl")))
+        self.clients = {"judge": make(PROMPT32), "star": make(STAR)}
+        self.meter0 = self.clients["judge"].weekly
+        self.ring = [collections.deque(maxlen=3 * before + 2 * after + 30) for _ in range(n)]
+        self.due, self.out, self.stamps, self.counts = [], [], collections.deque(), collections.Counter()
+        self.pool, self.lock, self.cid = ThreadPoolExecutor(4), threading.Lock(), 0
+        self.log = open(self.run / "verify.jsonl", "a")
+
+    def feed(self, tick, jpgs):
+        for i, j in enumerate(jpgs):
+            if j is not None:
+                self.ring[i].append((tick, j))
+        left = []
+        for c in self.due:
+            if tick < c["end"]:
+                left.append(c)
+            else:
+                self.start(c)
+        self.due = left
+
+    def claim(self, i, tick, kind, intent, expect, fid=None):
+        if kind not in KINDS:
+            raise ValueError(kind)
+        self.cid += 1
+        b, r, e = (tick - 3 * self.before, tick - 2 * self.before, tick + 2 * self.after) if kind == "star" else (tick - self.before, tick, tick + self.after)
+        self.due.append({"cid": self.cid, "env": int(i), "tick": int(tick), "kind": kind, "intent": intent, "expect": expect or "", "fid": None if fid is None else int(fid), "before": int(b), "ref": int(r), "end": int(e)})
+        return self.cid
+
+    def start(self, c):
+        ring = list(self.ring[c["env"]])
+        pick = [min(ring, key=lambda r: abs(r[0] - w)) for w in [c["before"]] + list(np.linspace(c["ref"], c["end"], self.frames - 1))] if ring else []
+        now = time.time()
+        while self.stamps and self.stamps[0] < now - 3600:
+            self.stamps.popleft()
+        if not pick or pick[0][0] >= c["ref"]:
+            return self.finish(c, "abstain", {"evidence": "no before frame"})
+        if c["kind"] == "pound" and c["fid"] is None:
+            return self.finish(c, "abstain", {"evidence": "no firing inside a window"})
+        with self.lock:
+            self.counts["capped" if len(self.stamps) >= self.cap else "calls"] += 1
+        if len(self.stamps) >= self.cap:
+            return self.finish(c, "abstain", {"evidence": "hourly cap"})
+        self.stamps.append(now)
+        self.pool.submit(self.judge, c, pick, [j for t, j in ring if c["ref"] <= t <= c["end"]] if c["kind"] == "star" else [])
+
+    def judge(self, c, pick, span):
+        try:
+            ticks, secs = [t for t, _ in pick], [(t - c["ref"]) / 10 for t, _ in pick]
+            ims, t0 = [cv2.imdecode(np.frombuffer(j, np.uint8), cv2.IMREAD_COLOR)[..., ::-1].copy() for _, j in pick], time.time()
+            try:
+                ans = self.clients["star" if c["kind"] == "star" else "judge"].ask(text(c["kind"], c["intent"], c["expect"], secs, (c["tick"] - c["ref"]) / 10), ims, schema=schema(len(ims), c["kind"]),
+                                                                                   effort="low", key=f"verify:{c['cid']}", scale=2, timeout=120).result(130)
+            except Exception as e:
+                ans = {"error": f"{type(e).__name__} {str(e)[:120]}"}
+            out, info = decide(c["kind"], ans, ticks, any(dark(j) for j in span) if c["kind"] == "star" else None)
+            path = self.run / "claims" / f"{c['cid']:06d}.jpg"
+            sheet(ims, secs, f"{c['cid']} b{c['env']} t{c['tick']} {c['kind']} {out}: {c['intent']}", path)
+            self.finish(c, out, info | {"secs": round(time.time() - t0, 2), "sheet": str(path)}, ans, ticks, secs)
+        except Exception as e:
+            self.finish(c, "abstain", {"evidence": f"error {type(e).__name__} {str(e)[:120]}"})
+
+    def finish(self, c, out, info, ans=None, ticks=None, secs=None):
+        info = {"tick": c["tick"], "intent": c["intent"], "expect": c["expect"], "fid": c["fid"]} | info
+        row = c | {"verdict": out, "info": info, "answer": ans, "ticks": ticks, "times": secs, "meter": self.clients["judge"].weekly, "time": round(time.time(), 2)}
+        with self.lock:
+            self.log.write(json.dumps(row) + "\n")
+            self.log.flush()
+            self.out.append((c["cid"], c["env"], c["kind"], out, info))
+            self.counts[out] += 1
+
+    def results(self):
+        with self.lock:
+            out, self.out = self.out, []
+        return out
+
+    def cost(self, refresh=False):
+        c = self.clients["judge"]
+        if refresh:
+            c.meter()
+        with self.lock:
+            k = dict(self.counts)
+        return {"calls": k.get("calls", 0), "capped": k.get("capped", 0), "achieved": k.get("achieved", 0), "failed": k.get("failed", 0), "abstain": k.get("abstain", 0), "waiting": len(self.due),
+                "last_hour": len(self.stamps), "meter0": self.meter0, "meter": c.weekly, "used": None if c.weekly is None or self.meter0 is None else c.weekly - self.meter0}
+
+    def close(self):
+        self.pool.shutdown(wait=True)
+        for c in self.clients.values():
+            c.close()
+        self.log.close()
