@@ -65,7 +65,8 @@ def main():
     rep = {"ckpt": a.ckpt, "n_raised": int(y.sum()), "n_flat": int((~y).sum()),
            "spread_px": {"raised_med": round(float(np.median(s[y])), 2), "flat_med": round(float(np.median(s[~y])), 2)}, "spread_raised_over_flat": ratio(s[y], s[~y]),
            "spread_auc_raised_vs_flat": round(auc(s, y), 3), "err_px": {"raised_med": round(float(np.median(e[y])), 2), "flat_med": round(float(np.median(e[~y])), 2)},
-           "err_raised_over_flat": ratio(e[y], e[~y]), "spearman_spread_err": {"raised": round(sp(s[y], e[y]), 3), "flat": round(sp(s[~y], e[~y]), 3)}}
+           "err_raised_over_flat": ratio(e[y], e[~y]), "spearman_spread_err": {"all": round(sp(s, e), 3), "raised": round(sp(s[y], e[y]), 3), "flat": round(sp(s[~y], e[~y]), 3)}}
+    rep["pass"] = bool(rep["spread_raised_over_flat"]["ratio"] > 1.3 and rep["spread_raised_over_flat"]["ci90"][0] > 1 and rep["spearman_spread_err"]["all"] > 0.2)
     print(json.dumps(rep), flush=True)
     OUT.mkdir(parents=True, exist_ok=True)
     json.dump(rep, open(OUT / f"spread_{Path(a.ckpt).stem}.json", "w"), indent=1)
