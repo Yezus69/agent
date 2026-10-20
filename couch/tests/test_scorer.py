@@ -296,3 +296,20 @@ def test_active_arm_falls_back_to_uniform_without_spread(tmp_path, monkeypatch):
     (tmp_path / "old").mkdir()
     sc, _, _, _, xs = blocked(tmp_path / "old", monkeypatch, old)
     assert [x for x in xs if x["env"] == 0][0]["fallback"] and sc.stats["xp_fallback"] == 1
+
+
+def test_reload_swaps_model_on_new_checkpoint(tmp_path, monkeypatch):
+    import couch.agent.crl as crlmod
+    from couch.agent.scorer import Scorer
+    calls = []
+    monkeypatch.setattr(crlmod.CRL, "load", staticmethod(lambda path, dev: calls.append(path) or "new"))
+    ck = tmp_path / "live.pt"
+    ck.write_bytes(b"a")
+    s = Scorer(2, [25] + [2] * 8, ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START"), ["A", "B", "Z"], tmp_path, model="old")
+    s.path = ck
+    s.reload("cpu")
+    assert s.model == "old" and not calls
+    import os, time
+    os.utime(ck, (time.time() + 5, time.time() + 5))
+    s.reload("cpu")
+    assert s.model == "new" and s.E is None and s.stats["reloads"] == 1 and calls == [ck]

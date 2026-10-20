@@ -27,6 +27,8 @@ def main():
     a = ap.parse_args()
     out, name, dev = Path(a.out), "t0" if a.twin else "crl", torch.device(a.dev)
     out.mkdir(parents=True, exist_ok=True)
+    if dev.type == "cuda":
+        torch.cuda.set_device(dev)
     win = Windows(stores(), seed=a.seed + 7 * a.twin)
     factors, ck = win.src[0].factors, out / f"{name}.pt"
     m = CRL.warm(a.dyn, factors, belief=not a.twin)
@@ -46,16 +48,23 @@ def main():
     log = open(out / f"{name}_train.jsonl", "a")
     w = lambda **r: (log.write(json.dumps(r) + "\n"), log.flush())
     w(event="start", time=time.time(), step=step, twin=a.twin, dev=a.dev, params=sum(p.numel() for p in m.parameters()),
-      stores={str(s.root): {"rows": s.R, "n": s.n, "train_bodies": len(s.bodies), "sense": s.sense, "labels": s.labels, "forced": int(len(s.ev["forced"][0]))} for s in win.src})
+      stores={str(s.root): {"rows": s.R, "n": s.n, "train_bodies": len(s.bodies), "sense": s.sense, "labels": s.labels, "events": {k: int(len(v[0])) for k, v in s.ev.items()}} for s in win.src})
     q = win.stream(a.windows)
     t0 = last = saved = indexed = time.time()
     ema, wait, n0 = {}, 0.0, step
+    names = list(Windows.MIX) + ["raised_own_sense", "not_raised"]
+    fs, fn = torch.zeros(len(names), device=dev), torch.zeros(len(names), device=dev)
     while time.time() - t0 < a.minutes * 60:
         tw = time.time()
         bt = device(q.get(), dev)
         wait += time.time() - tw
+        diag = {}
         with torch.autocast(dev.type, dtype=torch.bfloat16):
-            l = losses(m, bt)
+            l = losses(m, bt, diag)
+        g = torch.stack([bt["cat"].flatten(), len(Windows.MIX) + 1 - bt["raised"].flatten().long()])
+        for gi in g:
+            fs.index_add_(0, gi, diag["foot"].float())
+            fn.index_add_(0, gi, diag["n"].float())
         loss = sum(WEIGHT[k] * v for k, v in l.items())
         opt.zero_grad(set_to_none=True)
         loss.backward()
@@ -69,6 +78,11 @@ def main():
             w(event="step", step=step, time=now, sps=round((step - n0) / (now - last), 2), wait=round(wait / (now - last), 3), grad=round(float(gn), 3),
               mem=round(torch.cuda.max_memory_allocated(dev) / 2 ** 30, 2) if dev.type == "cuda" else 0, **{k: round(v, 5) for k, v in ema.items()})
             last, n0, wait = now, step, 0.0
+        if step % 1000 == 0:
+            s, c = fs.tolist(), fn.tolist()
+            w(event="strata", step=step, time=now, foot={k: round(s[i] / c[i], 5) if c[i] else None for i, k in enumerate(names)}, labelled_slots={k: int(c[i]) for i, k in enumerate(names)})
+            fs.zero_()
+            fn.zero_()
         if now - indexed >= a.reindex * 60:
             indexed = now
             w(event="reindex", step=step, time=now, grown=win.refresh())
