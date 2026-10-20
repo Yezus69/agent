@@ -35,3 +35,11 @@ hud_prompt: >-
   (int or null), lives (int or null), health (int 0-8 slices left in the POWER meter when it is shown; 8 when Mario is in play and
   it is not shown; null otherwise), hud (list of the HUD elements actually visible in the frame, among "lives", "coins", "stars",
   "power"). Read the digits exactly as displayed; never guess a number you cannot read.
+band_prompt: >-
+  This is one frame of Super Mario 64, upscaled 3x. Look at the whole screen. The POWER meter is Mario's health gauge: a round
+  pie of 8 wedges in a gold rim with the rainbow word POWER, near the top centre (lower on screen just after he is hurt). It is
+  hidden at full health, shown when Mario is hurt, and always shown while he swims, even when full. The colour of its filled
+  wedges tells the health: blue = 7 or 8 wedges, green = 5 or 6, yellow = 3 or 4, red = 1 or 2; a dark pie with no coloured
+  wedge is empty (0). Is the meter visible; if so, what colour are its filled wedges ("empty" for a dark pie with none), and are
+  all 8 wedges filled with no dark wedge? Separately: is Mario in water right now (swimming, wading, splashing into it, or under
+  water)? Answer as JSON.
