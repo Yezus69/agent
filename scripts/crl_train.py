@@ -1,0 +1,86 @@
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import torch
+
+from couch.agent.crl import CRL, Windows, device, losses, stats, stores
+
+WEIGHT = {"foot": 1.0, "sup": 1.0, "saw": 0.5, "fade": 1.0, "hit": 0.5, "lat": 0.25, "q": 0.5, "v": 0.5, "reach": 0.5}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", default="/home/yezus/agent/runs/s3/crl")
+    ap.add_argument("--twin", type=int, default=0, help="T0: the same model with the belief off (s0 = e_t)")
+    ap.add_argument("--dev", default="cuda:1")
+    ap.add_argument("--dyn", default="/home/yezus/agent/runs/s3/crl/dyn0.pt")
+    ap.add_argument("--minutes", type=float, default=100, help="training wall time of this process")
+    ap.add_argument("--windows", type=int, default=16)
+    ap.add_argument("--save", type=float, default=15, help="minutes between checkpoints")
+    ap.add_argument("--reindex", type=float, default=10, help="minutes between re-indexing grown stores")
+    ap.add_argument("--seed", type=int, default=0)
+    a = ap.parse_args()
+    out, name, dev = Path(a.out), "t0" if a.twin else "crl", torch.device(a.dev)
+    out.mkdir(parents=True, exist_ok=True)
+    win = Windows(stores(), seed=a.seed + 7 * a.twin)
+    factors, ck = win.src[0].factors, out / f"{name}.pt"
+    m = CRL.warm(a.dyn, factors, belief=not a.twin)
+    step, state = 0, None
+    if ck.exists():
+        state = torch.load(ck, map_location="cpu")
+        m.load_state_dict(state["crl"])
+        step = state["step"]
+    else:
+        m.mu, m.sd = stats(win)
+    m.to(dev).train()
+    warm = [p for k, p in m.named_parameters() if k.startswith("dyn.")]
+    new = [p for k, p in m.named_parameters() if not k.startswith("dyn.")]
+    opt = torch.optim.AdamW([{"params": warm, "lr": 1e-4}, {"params": new, "lr": 3e-4}], weight_decay=0.05)
+    if state is not None and "opt" in state:
+        opt.load_state_dict(state["opt"])
+    log = open(out / f"{name}_train.jsonl", "a")
+    w = lambda **r: (log.write(json.dumps(r) + "\n"), log.flush())
+    w(event="start", time=time.time(), step=step, twin=a.twin, dev=a.dev, params=sum(p.numel() for p in m.parameters()),
+      stores={str(s.root): {"rows": s.R, "n": s.n, "train_bodies": len(s.bodies), "sense": s.sense, "labels": s.labels, "forced": int(len(s.ev["forced"][0]))} for s in win.src})
+    q = win.stream(a.windows)
+    t0 = last = saved = indexed = time.time()
+    ema, wait, n0 = {}, 0.0, step
+    while time.time() - t0 < a.minutes * 60:
+        tw = time.time()
+        bt = device(q.get(), dev)
+        wait += time.time() - tw
+        with torch.autocast(dev.type, dtype=torch.bfloat16):
+            l = losses(m, bt)
+        loss = sum(WEIGHT[k] * v for k, v in l.items())
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        gn = torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0)
+        opt.step()
+        step += 1
+        for k, v in l.items():
+            ema[k] = 0.98 * ema.get(k, float(v)) + 0.02 * float(v)
+        now = time.time()
+        if step % 100 == 0:
+            w(event="step", step=step, time=now, sps=round((step - n0) / (now - last), 2), wait=round(wait / (now - last), 3), grad=round(float(gn), 3),
+              mem=round(torch.cuda.max_memory_allocated(dev) / 2 ** 30, 2) if dev.type == "cuda" else 0, **{k: round(v, 5) for k, v in ema.items()})
+            last, n0, wait = now, step, 0.0
+        if now - indexed >= a.reindex * 60:
+            indexed = now
+            w(event="reindex", step=step, time=now, grown=win.refresh())
+        if now - saved >= a.save * 60:
+            saved = now
+            m.save(ck, opt=opt.state_dict(), step=step)
+            m.save(out / f"{name}_s{step}.pt", step=step)
+            w(event="save", step=step, time=now, path=str(out / f"{name}_s{step}.pt"))
+    m.save(ck, opt=opt.state_dict(), step=step)
+    m.save(out / f"{name}_s{step}.pt", step=step)
+    w(event="end", step=step, time=time.time())
+
+
+if __name__ == "__main__":
+    main()

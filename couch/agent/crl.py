@@ -1,0 +1,399 @@
+import json
+import math
+import os
+import queue
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from couch.agent.motor import H, Dyn, Store, decode, onehot, twohot
+
+KS, TOK, LAG = (4, 9, 19), 15 * 20 * 64, H
+SCALE = torch.linspace(8, 60, H)[list(Store.SLOTS)]
+SKIP = ("scratch", "build", "fixture", "probe", "smoke", "cells")
+
+
+def pool(tok):
+    x = decode(tok).reshape(-1, 15, 20, 64).permute(0, 3, 1, 2)
+    return F.avg_pool2d(x, 5).permute(0, 2, 3, 1).reshape(*tok.shape[:-3], 768)
+
+
+def take(x, i):
+    return x[torch.arange(x.shape[0], device=x.device).view(-1, *([1] * (i.dim() - 1))), i]
+
+
+def mlp(i, w, o):
+    return nn.Sequential(nn.Linear(i, w), nn.GELU(), nn.Linear(w, o))
+
+
+class CRL(nn.Module):
+    def __init__(self, factors, belief=True, w=256, hb=512):
+        super().__init__()
+        self.factors, self.A, self.hb, self.belief = list(factors), sum(factors), hb, belief
+        self.dyn = Dyn(factors, w=w)
+        if belief:
+            self.bel, self.mix = nn.GRU(w + self.A, hb, batch_first=True), nn.Linear(hb, w)
+            nn.init.zeros_(self.mix.weight)
+            nn.init.zeros_(self.mix.bias)
+        self.ev, self.lat = nn.Linear(w, 5), mlp(w, 512, 768)
+        self.q, self.v = mlp(w + hb, 256, 2), mlp(hb, 256, 2)
+        self.register_buffer("mu", torch.zeros(len(KS), 768))
+        self.register_buffer("sd", torch.ones(len(KS), 768))
+        self.register_buffer("start_pad", torch.tensor([factors[0] // 2] + [0] * (len(factors) - 1)))
+
+    def embed(self, tok3, prev, foot3):
+        return self.dyn.init(tok3, torch.cat([onehot(prev[:, 0], self.factors), onehot(prev[:, 1], self.factors)], -1), foot3)
+
+    def track(self, e, pad, b=None):
+        if not self.belief:
+            return torch.zeros(*e.shape[:2], self.hb, device=e.device, dtype=e.dtype)
+        return self.bel(torch.cat([e, onehot(pad, self.factors).to(e.dtype)], -1), None if b is None else b[None].contiguous())[0]
+
+    def start(self, e, b):
+        return e + self.mix(b) if self.belief else e
+
+    def roll(self, s0, fut):
+        return self.dyn.gru(onehot(fut, self.factors).to(s0.dtype), s0[None].contiguous())[0]
+
+    def heads(self, h, b):
+        return self.dyn.out(h), self.ev(h), self.lat(h[:, list(KS)]), self.q(torch.cat([h[:, -1], b], -1)), self.v(b)
+
+    def inputs(self, tok, foot, pad, flag, p):
+        f1, f2 = take(flag, p + 1).bool(), take(flag, p + 2).bool()
+        ix = torch.stack([torch.where(f2, p + 2, torch.where(f1, p + 1, p)), torch.where(f2, p + 2, p + 1), p + 2], -1)
+        sp = self.start_pad.expand(*p.shape, -1)
+        prev = torch.stack([torch.where(f1[..., None], sp, take(pad, p)), torch.where(f2[..., None], sp, take(pad, p + 1))], -2)
+        return take(tok, ix), take(torch.nan_to_num(foot), ix), prev
+
+    def context(self, tok, foot, pad, flag, p=None):
+        W, P = tok.shape[0], tok.shape[1] - 2
+        p = torch.arange(P, device=tok.device)[None].expand(W, -1) if p is None else p
+        tok3, foot3, prev = self.inputs(tok, foot, pad, flag, p)
+        e = self.embed(tok3.flatten(0, 1), prev.flatten(0, 1).long(), foot3.flatten(0, 1)).view(*p.shape, -1)
+        return e, self.track(e, take(pad, p + 2).long())
+
+    @torch.no_grad()
+    def predict(self, tok3, prev, foot3, futs, b=None):
+        B, S, T = futs.shape[:3]
+        e = self.embed(tok3, prev, foot3)
+        b = torch.zeros(B, self.hb, device=e.device) if b is None else b
+        s0 = self.start(e, b)[:, None].expand(-1, S, -1).reshape(B * S, -1)
+        h = self.roll(s0, futs.flatten(0, 1))
+        o, ev, lat, q, v = self.heads(h, b[:, None].expand(-1, S, -1).reshape(B * S, -1))
+        o, ev = o.view(B, S, T, 3), ev.view(B, S, T, 5)
+        return {"pix": foot3[:, -1, None, None, :2] + o[..., :2], "sup": torch.sigmoid(o[..., 2]), "saw": ev[..., :3].softmax(-1), "fade": torch.sigmoid(ev[..., 3]),
+                "hit": torch.sigmoid(ev[..., 4]), "lat": lat.view(B, S, len(KS), -1), "q": torch.sigmoid(q).view(B, S, 2), "v": torch.sigmoid(v), "e": e}
+
+    def save(self, path, **extra):
+        tmp = Path(path).with_suffix(".tmp")
+        torch.save({"crl": self.state_dict(), "factors": self.factors, "belief": self.belief} | extra, tmp)
+        os.replace(tmp, path)
+
+    @classmethod
+    def load(cls, path, dev="cpu"):
+        s = torch.load(path, map_location=dev)
+        m = cls(s["factors"], s["belief"]).to(dev)
+        m.load_state_dict(s["crl"])
+        return m.eval()
+
+    @classmethod
+    def warm(cls, dyn_path, factors, belief=True, dev="cpu"):
+        m = cls(factors, belief)
+        s = torch.load(dyn_path, map_location="cpu")
+        m.dyn.load_state_dict(s.get("dyn", s))
+        return m.to(dev)
+
+
+def losses(m, bt):
+    tok, foot, pad, flag, pos = bt["tok"], bt["foot"], bt["pad"], bt["flag"], bt["pos"]
+    W, A = pos.shape
+    P = tok.shape[1] - 2 - H
+    if m.belief:
+        e, b = m.context(tok[:, :P + 2], foot[:, :P + 2], pad[:, :P + 2], flag[:, :P + 2])
+        ea, ba = take(e, pos), take(b, pos - 1)
+    else:
+        ea, _ = m.context(tok, foot, pad, flag, pos)
+        ba = torch.zeros(W, A, m.hb, device=tok.device, dtype=ea.dtype)
+    ea, ba = ea.flatten(0, 1), ba.flatten(0, 1)
+    j = (pos[..., None] + 2 + torch.arange(H + 1, device=tok.device)).flatten(0, 1)
+    wi = torch.arange(W, device=tok.device).repeat_interleave(A)[:, None]
+    fut = pad[wi, j[:, :H]].long()
+    h = m.roll(m.start(ea, ba), fut)
+    o, ev, lat, q, v = m.heads(h, ba)
+    o, ev, lat, q, v = o.float(), ev.float(), lat.float(), q.float(), v.float()
+    lab = bt["labels"].repeat_interleave(A)
+    f0, fu = foot[wi[:, 0], j[:, 0]], foot[wi, j[:, 1:]]
+    vis0 = f0[:, 2] > 0.5
+    y = bt["y"].flatten(0, 1)
+    sc = SCALE.to(tok.device)
+    my = torch.isfinite(y[..., 0]) & (vis0 & lab)[:, None]
+    l = {}
+    l["foot"] = (F.smooth_l1_loss(o[:, list(Store.SLOTS), :2] / sc[None, :, None], torch.nan_to_num(y) / sc[None, :, None], reduction="none").sum(-1) * my).sum() / my.sum().clamp_min(1)
+    ms = torch.isfinite(fu[..., 3]) & (fu[..., 2] > 0.5) & (vis0 & lab)[:, None]
+    fu = torch.nan_to_num(fu)
+    l["sup"] = (F.binary_cross_entropy_with_logits(o[..., 2], (fu[..., 3] + fu[..., 4]).clamp(0, 1), reduction="none") * ms).sum() / ms.sum().clamp_min(1)
+    t3 = torch.stack([fu[..., 3], fu[..., 4], (1 - fu[..., 3] - fu[..., 4]).clamp_min(0)], -1).clamp_min(0)
+    t3 = t3 / t3.sum(-1, keepdim=True).clamp_min(1e-6)
+    l["saw"] = (-(t3 * ev[..., :3].log_softmax(-1)).sum(-1) * ms).sum() / ms.sum().clamp_min(1)
+    fade = flag[wi, j[:, 1:]].float().cummax(1).values
+    l["fade"] = F.binary_cross_entropy_with_logits(ev[..., 3], fade)
+    hs = bt["sense"].repeat_interleave(A)
+    hit = bt["hit"][wi, j[:, 1:]].float().cummax(1).values
+    l["hit"] = (F.binary_cross_entropy_with_logits(ev[..., 4], hit, reduction="none") * hs[:, None]).sum() / (hs.sum() * H).clamp_min(1)
+    cur = pool(tok[wi[:, 0], j[:, 0]])
+    nxt = pool(tok[wi.expand(-1, len(KS)), j[:, [k + 1 for k in KS]]])
+    z = (nxt - cur[:, None] - m.mu) / m.sd
+    l["lat"] = F.mse_loss(lat, z)
+    out, om = bt["out"].flatten(0, 1), bt["outm"].flatten(0, 1)
+    l["q"] = (F.binary_cross_entropy_with_logits(q, out, reduction="none") * om).sum() / om.sum().clamp_min(1)
+    l["v"] = (F.binary_cross_entropy_with_logits(v, out, reduction="none") * om).sum() / om.sum().clamp_min(1)
+    gk = bt["gk"].flatten(0, 1)
+    ok = torch.isfinite(gk) & lab
+    l["reach"] = torch.zeros((), device=tok.device)
+    if ok.any():
+        tok3, foot3, prev = m.inputs(tok, foot, pad, flag, pos)
+        tok3, foot3, prev = tok3.flatten(0, 1)[ok], foot3.flatten(0, 1)[ok], prev.flatten(0, 1)[ok].long()
+        xg, fg = bt["tokg"].flatten(0, 1)[ok], bt["footg"].flatten(0, 1)[ok]
+        p2 = torch.cat([onehot(prev[:, 0], m.factors), onehot(prev[:, 1], m.factors)], -1)
+        _, hsg = m.dyn(tok3, p2, foot3, onehot(fut[ok], m.factors), xg[:, -1], fg[:, -1])
+        kk = gk[ok]
+        tgt = (kk[:, None] - torch.arange(H + 1, device=tok.device)[None]).clamp_min(1)
+        psi = m.dyn.goal(xg, fg)
+        r = m.dyn.reach(hsg, psi[:, None].expand(-1, H + 1, -1)).float()
+        l["reach"] = -(twohot(tgt.flatten(), m.dyn.bins).view(len(kk), H + 1, -1) * r.log_softmax(-1)).sum(-1).mean()
+    return l
+
+
+def stores(root="/home/yezus/agent/runs", factors=(25,) + (2,) * 8):
+    out = []
+    for p in sorted(Path(root).rglob("store/meta.json")):
+        if any(s in part for part in p.relative_to(root).parts for s in SKIP):
+            continue
+        m = json.load(open(p))
+        if m["factors"] == list(factors) and m.get("stride", 1) == 1 and (p.parent / "tok.bin").exists():
+            out.append(p.parent)
+    return out
+
+
+class Source:
+    def __init__(self, root, hold=6, held=(0,)):
+        self.root, self.run = Path(root), Path(root).parent
+        meta = json.load(open(self.root / "meta.json"))
+        self.n, self.factors, self.labels, self.held = meta["n"], meta["factors"], meta.get("layout", 1) == 1, held
+        self.bodies = np.array([b for b in range(self.n) if b % hold != hold - 1])
+        self.fd = os.open(self.root / "tok.bin", os.O_RDONLY)
+        self.index()
+
+    def view(self, c, dt, shape=()):
+        p = self.root / f"{c}.bin"
+        per = self.n * np.dtype(dt).itemsize * int(np.prod(shape))
+        return np.memmap(p, dt, "r", shape=(os.path.getsize(p) // per, self.n, *shape))
+
+    def size(self):
+        return os.path.getsize(self.root / "tok.bin")
+
+    def index(self):
+        cols = {"tok": (np.int8, (15, 20, 64)), "foot": (np.float16, (5,)), "pad": (np.int8, (len(self.factors),)), "flag": (np.uint8, ()), "tick": (np.int64, ()), "y": (np.float16, (4, 2))}
+        self.bytes = self.size()
+        v = {c: self.view(c, *s) for c, s in cols.items()}
+        R = self.R = min(len(x) for x in v.values())
+        self.y, tick = v["y"], np.asarray(v["tick"][:R, 0])
+        brk = np.r_[False, np.diff(tick) != 1]
+        cut = np.broadcast_to(brk[:, None], (R, self.n))
+        if (self.root / "continuity_id.bin").exists():
+            c = np.asarray(self.view("continuity_id", np.int64)[:R])
+            cut = cut | np.r_[np.zeros((1, self.n), bool), np.diff(c, axis=0) != 0]
+        self.seg = np.cumsum(cut, 0, dtype=np.int32)
+        self.flag, self.pad, self.foot = np.asarray(v["flag"][:R]), np.asarray(v["pad"][:R]), np.asarray(v["foot"][:R])
+        self.starts = np.r_[0, np.flatnonzero(brk)] if R else np.zeros(0, int)
+        self.lens, self.tick0 = np.diff(np.r_[self.starts, R]), tick[self.starts] if R else np.zeros(0, int)
+        self.hit, self.sense = np.zeros((R, self.n), np.uint8), False
+        sp = self.run / "sense.bin"
+        if sp.exists() and R:
+            raw = np.fromfile(sp, np.uint8)
+            raw = raw[:len(raw) // (2 * self.n) * 2 * self.n].reshape(-1, self.n, 2)[..., 0]
+            self.extra = len(raw) - (R + LAG * len(self.starts))
+            if 0 <= self.extra <= 2 * LAG:
+                srow = np.arange(R) + np.repeat(LAG * np.arange(len(self.starts)), self.lens)
+                on = raw[srow] >= 128
+                edge = on & ~(raw[np.maximum(srow - 1, 0)] >= 128)
+                edge[self.starts] = False
+                self.hit, self.sense = edge.astype(np.uint8), True
+        self.forced = self.experiments()
+        tb = self.bodies
+        ev = {}
+        A = self.pad[:, tb][..., [1 + k for k in self.held]] > 0
+        A = A.any(-1)
+        run = A & ~np.r_[np.zeros((1, len(tb)), bool), A[:-1]] & np.r_[A[1:], np.zeros((1, len(tb)), bool)]
+        ev["held"] = np.nonzero(run)
+        ev["hit"] = np.nonzero(self.hit[:, tb])
+        f = self.foot[:, tb].astype(np.float32)
+        ev["rise"] = np.nonzero(np.r_[np.zeros((1, len(tb)), bool), (f[:-1, :, 3] > 0.5) & (f[1:, :, 4] > 0.5)])
+        fr, fb = self.forced
+        keep = np.isin(fb, tb)
+        ev["forced"] = (fr[keep], np.searchsorted(tb, fb[keep]))
+        self.ev = {k: (r, tb[c]) for k, (r, c) in ev.items()}
+        self.key = {k: np.sort(b.astype(np.int64) * (R + 1) + r) for k, (r, b) in self.ev.items()}
+
+    def experiments(self):
+        p = self.run / "experiments.jsonl"
+        rows, envs = [], []
+        if not p.exists() or not len(self.starts):
+            return np.zeros(0, np.int64), np.zeros(0, np.int64)
+        i, prev = 0, -1
+        for line in open(p):
+            try:
+                j = json.loads(line)
+            except ValueError:
+                continue
+            t = j.get("tick")
+            if not isinstance(t, int):
+                continue
+            if t < prev:
+                i += 1
+            while i + 1 < len(self.starts) and self.tick0[i + 1] > self.tick0[i] and t >= self.tick0[i + 1]:
+                i += 1
+            prev = t
+            if i >= len(self.starts):
+                break
+            if j.get("kind") in ("forced", "xp") and 0 <= t - self.tick0[i] < self.lens[i]:
+                rows.append(self.starts[i] + t - self.tick0[i])
+                envs.append(j["env"])
+        return np.array(rows, np.int64), np.array(envs, np.int64)
+
+    def frames(self, b, r0, L, out):
+        for k in range(L):
+            os.preadv(self.fd, [out[k]], ((r0 + k) * self.n + b) * TOK)
+        return out
+
+
+class Windows:
+    MIX = {"uniform": 0.4, "forced": 0.2, "held": 0.2, "hit": 0.1, "rise": 0.1}
+    OFF = {"forced": (0, 0), "held": (0, 4), "hit": (1, 20), "rise": (1, 20)}
+
+    def __init__(self, roots, ctx=150, warm=50, anchors=8, horizon=100, kmax=2560, seed=0, threads=16, hold=6):
+        self.src = [Source(r, hold) for r in roots]
+        self.ctx, self.warm, self.A, self.horizon, self.kmax, self.hold = ctx, warm, anchors, horizon, kmax, hold
+        self.L = ctx + 2 + H
+        self.rng, self.lock = np.random.default_rng(seed), threading.Lock()
+        self.pool = ThreadPoolExecutor(threads)
+        self.weigh()
+
+    def weigh(self):
+        self.w = {}
+        for c in self.MIX:
+            w = np.array([math.sqrt(s.R * len(s.bodies)) if s.R > self.L + 2 and (c == "uniform" or len(s.ev[c][0])) else 0.0 for s in self.src])
+            self.w[c] = w / w.sum() if w.sum() else None
+
+    def refresh(self):
+        grown = [i for i, s in enumerate(self.src) if s.size() != s.bytes]
+        for i in grown:
+            self.src[i] = Source(self.src[i].root, self.hold)
+        if grown:
+            self.weigh()
+        return {str(self.src[i].root): self.src[i].R for i in grown}
+
+    def valid(self, s, b, w0):
+        return w0 >= 2 and w0 - 2 + self.L <= s.R and s.seg[w0 - 2, b] == s.seg[w0 - 3 + self.L, b]
+
+    def draw(self, rng):
+        cats = [c for c in self.MIX if self.w[c] is not None]
+        p = np.array([self.MIX[c] for c in cats])
+        for _ in range(100):
+            c = cats[rng.choice(len(cats), p=p / p.sum())]
+            si = int(rng.choice(len(self.src), p=self.w[c]))
+            s = self.src[si]
+            if c == "uniform":
+                b, w0 = int(rng.choice(s.bodies)), int(rng.integers(2, s.R - self.L + 3))
+                if self.valid(s, b, w0):
+                    return si, s, b, w0, np.sort(rng.integers(self.warm, self.ctx, self.A))
+                continue
+            r, bb = s.ev[c]
+            k = rng.integers(len(r))
+            lo, hi = self.OFF[c]
+            b, t = int(bb[k]), int(r[k]) - int(rng.integers(lo, hi + 1))
+            w0 = t - int(rng.integers(self.warm, self.ctx))
+            if not self.valid(s, b, w0):
+                continue
+            key = s.key[c]
+            base = b * (s.R + 1)
+            i0, i1 = np.searchsorted(key, [base + w0 + self.warm + lo, base + w0 + self.ctx + hi])
+            cand = (key[i0:i1] - base - w0 - rng.integers(lo, hi + 1, i1 - i0)).astype(np.int64)
+            cand = np.unique(cand[(cand >= self.warm) & (cand < self.ctx) & (cand != t - w0)])
+            got = np.r_[t - w0, rng.permutation(cand)[:self.A - 1]]
+            pos = np.r_[got, rng.integers(self.warm, self.ctx, self.A - len(got))]
+            return si, s, b, w0, np.sort(pos)
+        raise RuntimeError("no valid window")
+
+    def one(self, seed):
+        rng = np.random.default_rng(seed)
+        si, s, b, w0, pos = self.draw(rng)
+        L, r0 = self.L, w0 - 2
+        tok = s.frames(b, r0, L, np.empty((L, 15, 20, 64), np.int8))
+        sl = slice(r0, r0 + L)
+        tau = w0 + pos
+        y = np.asarray(s.y[tau, b], np.float32) if s.labels else np.full((self.A, 4, 2), np.inf, np.float32)
+        y[~np.isfinite(y)] = np.nan
+        out, outm = np.zeros((self.A, 2), np.float32), np.zeros((self.A, 2), np.float32)
+        gk = np.full(self.A, np.nan, np.float32)
+        tokg, footg = np.zeros((self.A, 3, 15, 20, 64), np.int8), np.zeros((self.A, 3, 5), np.float32)
+        for a, t in enumerate(tau):
+            e = min(t + self.horizon + 1, s.R)
+            same = s.seg[t + 1:e, b] == s.seg[t, b]
+            ok = e == t + self.horizon + 1 and same.all()
+            fd, hd = bool((s.flag[t + 1:e, b] * same).any()), bool((s.hit[t + 1:e, b] * same).any())
+            out[a] = fd, hd
+            outm[a] = fd or ok, (hd or ok) and s.sense
+            if s.labels:
+                tg = t + int(round(math.exp(rng.uniform(0, math.log(self.kmax)))))
+                if tg < s.R and s.seg[tg, b] == s.seg[t, b] and not s.flag[t + 1:tg + 1, b].any():
+                    gk[a] = tg - t
+                    s.frames(b, tg - 2, 3, tokg[a])
+                    footg[a] = np.nan_to_num(s.foot[tg - 2:tg + 1, b].astype(np.float32))
+        return {"tok": tok, "foot": s.foot[sl, b].astype(np.float32), "pad": s.pad[sl, b].astype(np.int64), "flag": s.flag[sl, b].astype(np.int64), "hit": s.hit[sl, b].astype(np.int64),
+                "pos": pos.astype(np.int64), "y": y, "out": out, "outm": outm, "gk": gk, "tokg": tokg, "footg": footg,
+                "labels": np.array(s.labels), "sense": np.array(s.sense, np.float32), "src": np.array(si), "body": np.array(b), "w0": np.array(w0)}
+
+    def batch(self, W):
+        with self.lock:
+            seeds = self.rng.integers(2 ** 63, size=W)
+        rows = list(self.pool.map(self.one, seeds))
+        return {k: torch.from_numpy(np.stack([r[k] for r in rows])) for k in rows[0]}
+
+    def stream(self, W, depth=4, workers=2):
+        q = queue.Queue(depth)
+
+        def fill():
+            while True:
+                bt = self.batch(W)
+                q.put({k: v.pin_memory() if torch.cuda.is_available() else v for k, v in bt.items()})
+
+        for _ in range(workers):
+            threading.Thread(target=fill, daemon=True).start()
+        return q
+
+
+def device(bt, dev):
+    return {k: v.to(dev, non_blocking=True) for k, v in bt.items()}
+
+
+def stats(win, n=4096, seed=1):
+    rng = np.random.default_rng(seed)
+    d = [[] for _ in KS]
+    for _ in range(n // 64):
+        for _ in range(64):
+            s = win.src[rng.choice(len(win.src), p=win.w["uniform"])]
+            b, t = int(rng.choice(s.bodies)), int(rng.integers(0, s.R - H - 2))
+            if s.seg[t, b] != s.seg[t + H + 1, b]:
+                continue
+            f = s.frames(b, t, H + 2, np.empty((H + 2, 15, 20, 64), np.int8))
+            p = pool(torch.from_numpy(f))
+            for i, k in enumerate(KS):
+                d[i].append(p[k + 1] - p[0])
+    d = torch.stack([torch.stack(x) for x in d])
+    return d.mean(1), d.std(1).clamp_min(1e-3)
