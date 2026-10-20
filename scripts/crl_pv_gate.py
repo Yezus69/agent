@@ -13,6 +13,7 @@ from couch.agent.trigger import auc
 
 S3 = Path("/home/yezus/agent/runs/s3")
 C, GAP, FAR, SOON, BLOCK = 150, 30, 600, 50, 3000
+GROUPS = {"all": np.ones(PLACES, bool), "bridge_deck": np.arange(PLACES) == 0, "others": np.arange(PLACES) > 0}
 
 
 def held(b):
@@ -44,7 +45,7 @@ def realised(s, b, t):
     end = r[np.r_[np.flatnonzero(np.diff(blk)), N - 1]][blk]
     ok = (r[k] > t) & (r[k] - t <= GAP)
     ce = np.where(ok, end[k], t)
-    st = np.flatnonzero(s.flag[:, b].astype(bool) | np.r_[False, np.diff(s.seg[:, b]) != 0])
+    st = np.flatnonzero(s.stop[:, b] | np.r_[False, np.diff(s.seg[:, b]) != 0])
     ns = np.r_[st, np.iinfo(np.int64).max][np.searchsorted(st, t, "right")]
     for g in range(1, PLACES + 1):
         rg = r[v == g]
@@ -149,6 +150,7 @@ def main():
             for b in hb:
                 ta = s.lrow[b][fits(s, b, s.lrow[b])]
                 tb = np.unique(fr[(fb == b) & fits(s, b, fr, H)])
+                tb = tb[s.inside[tb, b]]
                 tau, kn = realised(s, b, tb)
                 tb = tb[(kn > 0).any(1) | np.isfinite(tau).any(1)]
                 if not len(ta) and not len(tb):
@@ -172,22 +174,25 @@ def main():
             k = rng.integers(1, PLACES, len(pv))
             sh = pv[np.arange(len(pv))[:, None], (np.arange(PLACES)[None] + k[:, None]) % PLACES]
             val = np.where(np.isfinite(tau), GAMMA ** np.where(np.isfinite(tau), tau, 0), 0.0)
-            ok = np.isfinite(tau) | (kn >= FAR)
-            away = ok & (cur[:, None] != np.arange(1, PLACES + 1)[None])
             near = np.isfinite(tau) & (tau <= 300)
-            ok30 = near | (kn >= 300)
 
             def sp(score, mask):
                 return lambda p: spearman(score[p][mask[p]], val[p][mask[p]])
 
-            res["a"] = {"pairs": int(ok.sum()), "anchors": int(len(pv)), "arrived": int(np.isfinite(tau)[ok].sum()), "arrived_by_goal": np.isfinite(tau).sum(0).tolist(),
+            def fa(cm):
+                ok = (np.isfinite(tau) | (kn >= FAR)) & cm[None]
+                away = ok & (cur[:, None] != np.arange(1, PLACES + 1)[None])
+                ok30 = (near | (kn >= 300)) & cm[None]
+                return {"pairs": int(ok.sum()), "anchors": int(len(pv)), "arrived": int(np.isfinite(tau)[ok].sum()), "arrived_by_goal": np.isfinite(tau).sum(0).tolist(),
                         "spearman": r4(spearman(pv[ok], val[ok])), "spearman_shuffled": r4(spearman(sh[ok], val[ok])),
                         "spearman_ci90": boot(unit, sp(pv, ok)), "spearman_shuffled_ci90": boot(unit, sp(sh, ok)), "gap_ci90": boot(unit, lambda p: sp(pv, ok)(p) - sp(sh, ok)(p)),
                         "spearman_ci90_blocks": boot(blk, sp(pv, ok)), "spearman_shuffled_ci90_blocks": boot(blk, sp(sh, ok)), "gap_ci90_blocks": boot(blk, lambda p: sp(pv, ok)(p) - sp(sh, ok)(p)),
                         "spearman_away": r4(spearman(pv[away], val[away])), "spearman_away_shuffled": r4(spearman(sh[away], val[away])),
                         "auc_arrive30s": r4(auc(pv[ok30], near[ok30])), "auc_arrive30s_shuffled": r4(auc(sh[ok30], near[ok30])),
                         "per_goal_spearman": [r4(spearman(pv[:, g][ok[:, g]], val[:, g][ok[:, g]])) for g in range(PLACES)],
-                        "mean_pv": r4(pv.mean()), "mean_val": r4(val[ok].mean()), "units": int(len(np.unique(unit))), "blocks": int(len(np.unique(blk)))}
+                        "mean_pv": r4(pv[ok].mean()), "mean_val": r4(val[ok].mean()), "units": int(len(np.unique(unit))), "blocks": int(len(np.unique(blk)))}
+
+            res["a"] = {k: fa(cm) for k, cm in GROUPS.items()}
         if Bc:
             perm = rng.permutation(sum(len(x["ch"]) for x in Bc))
             chs = torch.cat([x["ch"] for x in Bc])
@@ -207,16 +212,20 @@ def main():
             unit = np.concatenate([np.full(len(x["ch"]), x["unit"]) for x in Bc])
             blk = unit * 100000 + np.concatenate([x["t"] for x in Bc]) // BLOCK
             lab = np.isfinite(tau) & (tau <= SOON)
-            ok = lab | (kn >= SOON)
-            away = ok & (cur[:, None] != np.arange(1, PLACES + 1)[None])
             A_ = lambda sc, mk: (lambda p: auc(sc[p][mk[p]], lab[p][mk[p]]))
-            res["b"] = {"anchors": int(len(pe)), "pairs": int(ok.sum()), "arrive5s": int(lab[ok].sum()), "arrive5s_away": int(lab[away].sum()),
+
+            def fb(cm):
+                ok = (lab | (kn >= SOON)) & cm[None]
+                away = ok & (cur[:, None] != np.arange(1, PLACES + 1)[None])
+                return {"anchors": int(len(pe)), "pairs": int(ok.sum()), "arrive5s": int(lab[ok].sum()), "arrive5s_away": int(lab[away].sum()),
                         "auc_exec": r4(auc(pe[ok], lab[ok])), "auc_other": r4(auc(po[ok], lab[ok])), "auc_state": r4(auc(ps[ok], lab[ok])),
                         "delta_ci90": boot(unit, lambda p: A_(pe, ok)(p) - A_(po, ok)(p)), "delta_ci90_blocks": boot(blk, lambda p: A_(pe, ok)(p) - A_(po, ok)(p)),
                         "auc_exec_away": r4(auc(pe[away], lab[away])), "auc_other_away": r4(auc(po[away], lab[away])), "auc_state_away": r4(auc(ps[away], lab[away])),
                         "delta_away_ci90": boot(unit, lambda p: A_(pe, away)(p) - A_(po, away)(p)), "delta_away_ci90_blocks": boot(blk, lambda p: A_(pe, away)(p) - A_(po, away)(p)),
                         "exec_gt_other_on_arrivals": r4((pe[lab & ok] > po[lab & ok]).mean()) if (lab & ok).any() else None,
                         "units": int(len(np.unique(unit))), "blocks": int(len(np.unique(blk)))}
+
+            res["b"] = {k: fb(cm) for k, cm in GROUPS.items()}
     print(json.dumps(res))
     if a.out:
         json.dump(res, open(a.out, "w"), indent=1)

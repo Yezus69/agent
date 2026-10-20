@@ -95,7 +95,8 @@ class CRL(nn.Module):
             nn.init.zeros_(self.mix.bias)
         self.ev, self.lat = nn.Linear(w, 5), mlp(w, 512, 768)
         self.q, self.v, self.ens = mlp(w + hb, 256, 2), mlp(hb, 256, 2), Ens(self.A, w)
-        self.pv = mlp(w + 256, 256, 1)
+        with torch.random.fork_rng(devices=[]):
+            self.pv = mlp(w + 256, 256, 1)
         self.register_buffer("mu", torch.zeros(len(KS), 768))
         self.register_buffer("sd", torch.ones(len(KS), 768))
         self.register_buffer("start_pad", torch.tensor([factors[0] // 2] + [0] * (len(factors) - 1)))
@@ -293,12 +294,47 @@ class Source:
     def stamp(self):
         return os.stat(self.lp).st_mtime_ns if self.lp is not None and self.lp.exists() else None
 
+    def course(self, tick):
+        p, inside = self.run / "chain.jsonl", np.ones((self.R, self.n), bool)
+        if not p.exists() or not self.R:
+            return inside
+        ev = []
+        for line in open(p):
+            try:
+                j = json.loads(line)
+            except ValueError:
+                continue
+            if j.get("kind") in ("enter", "leave") and isinstance(j.get("tick"), int) and isinstance(j.get("env"), int) and 0 <= j["env"] < self.n:
+                ev.append((j["tick"], j["env"], j["kind"] == "enter"))
+        inside[:] = False
+        ev = np.array(ev, np.int64).reshape(-1, 3)
+        g, ck = np.r_[0, np.cumsum(np.diff(ev[:, 0]) < -100)], np.r_[0, np.cumsum(np.diff(tick) < 0)]
+        for e in range(int(g[-1]) + 1 if len(ev) else 0):
+            c = e - int(g[-1]) + int(ck[-1])
+            if c < 0:
+                continue
+            rows = np.flatnonzero(ck == c)
+            lo, hi = int(rows[0]), int(rows[-1]) + 1
+            for env in np.unique(ev[g == e, 1]):
+                start = None
+                for t, _, enter in ev[(g == e) & (ev[:, 1] == env)]:
+                    r = lo + int(np.searchsorted(tick[lo:hi], t))
+                    if enter and start is None:
+                        start = r
+                    elif not enter and start is not None:
+                        inside[start:r, env], start = True, None
+                if start is not None:
+                    inside[start:hi, env] = True
+        return inside
+
     def places(self, tick):
         self.lab, self.lstamp = np.full((self.R, self.n), -1, np.int8), self.stamp()
+        self.inside = self.course(tick)
+        self.stop = self.flag.astype(bool) | ~self.inside
         if self.lstamp is not None and self.R:
             try:
                 with np.load(self.lp) as z:
-                    lt, lb, lv = z["tick"].astype(np.int64), z["body"].astype(np.int64), z["place2" if "place2" in z.files else "place"].astype(np.int64)
+                    lt, lb, lv = z["tick"].astype(np.int64), z["body"].astype(np.int64), z[next(k for k in ("place3", "place2", "place") if k in z.files)].astype(np.int64)
                     r = z["srow"].astype(np.int64) if "srow" in z.files else None
             except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):
                 lt = lb = lv = r = np.zeros(0, np.int64)
@@ -309,6 +345,7 @@ class Source:
             ok = (r >= 0) & (r < self.R) & (lb >= 0) & (lb < self.n) & (lv >= 0) & (lv <= PLACES)
             ok &= tick[np.clip(r, 0, self.R - 1)] == lt
             self.lab[r[ok], lb[ok]] = lv[ok]
+            self.lab[~self.inside] = -1
         self.lrow = [np.flatnonzero(self.lab[:, b] >= 0) for b in range(self.n)]
         self.lval = [self.lab[r, b].astype(np.int64) for b, r in enumerate(self.lrow)]
         self.lnext = []
@@ -321,9 +358,9 @@ class Source:
     def target(self, t, b, g):
         sl = slice(t + 1, t + H + 1)
         lab = self.lab[sl, b]
-        if t + H >= self.R or not (lab >= 0).any():
+        if t + H >= self.R or not self.inside[t, b] or not (lab >= 0).any():
             return 0, 0.0
-        ka, stop = np.flatnonzero(lab == g), np.flatnonzero(self.flag[sl, b].astype(bool) | (self.seg[sl, b] != self.seg[t, b]))
+        ka, stop = np.flatnonzero(lab == g), np.flatnonzero(self.stop[sl, b] | (self.seg[sl, b] != self.seg[t, b]))
         if len(ka) and (not len(stop) or ka[0] < stop[0]):
             return 1, 1.0
         return (1, 0.0) if len(stop) else (2, 0.0)
@@ -332,7 +369,7 @@ class Source:
         r, v, nx = self.lrow[b], self.lval[b], self.lnext[b]
         i = int(np.searchsorted(r, t, "right")) - 1
         j = nx[i] if i >= 0 else (np.flatnonzero(v >= 1)[:1].tolist() or [len(v)])[0]
-        if j >= len(v) or self.seg[r[j], b] != self.seg[t, b] or self.flag[t + 1:r[j] + 1, b].any():
+        if j >= len(v) or self.seg[r[j], b] != self.seg[t, b] or self.stop[t + 1:r[j] + 1, b].any():
             return None
         return int(v[j])
 

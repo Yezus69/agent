@@ -184,6 +184,15 @@ def test_place_labels_map_ticks_to_rows_and_give_the_td_target(tmp_path):
     np.savez(pl / f"{tmp_path.name}.npz", **(z | {"tick": np.r_[z["tick"][:2], 1020, z["tick"][3:]], "srow": sr}))
     s2 = Source(st, place=pl)
     assert s2.lab[0, 0] == -1 and s2.lab[10, 0] == -1 and s2.lab[37, 0] == -1 and s2.lab[20, 0] == 1 and int((s2.lab >= 0).sum()) == 34
+    ev = [("enter", 1, 0), ("leave", 1, 2000), ("enter", 0, 1003), ("enter", 1, 1015), ("enter", 5, 1000), ("leave", 1, 1065), ("enter", 1, 1090), ("leave", 0, 1300)]
+    with open(tmp_path / "chain.jsonl", "w") as fh:
+        fh.writelines(json.dumps({"kind": k, "env": e, "tick": t}) + "\n" for k, e, t in ev)
+    np.savez(pl / f"{tmp_path.name}.npz", **(z | {"place3": z["place2"]}))
+    s3 = Source(st, place=pl)
+    assert not s3.inside[:3, 0].any() and s3.inside[3:, 0].all() and s3.inside[:, 5].all() and not s3.inside[:, 2].any()
+    assert not s3.inside[:15, 1].any() and s3.inside[15:65, 1].all() and not s3.inside[65:90, 1].any() and s3.inside[90:, 1].all()
+    assert s3.lab[0, 0] == -1 and s3.lab[10, 0] == 1 and s3.lab[60, 1] == 0 and s3.lab[70, 1] == -1 and s3.lab[80, 1] == -1 and s3.lab[90, 1] == 3
+    assert s3.target(50, 1, 3) == (1, 0.0) and s3.target(85, 1, 3) == (0, 0.0) and s3.target(90, 1, 3) == (1, 1.0) and s3.hindsight(20, 1) is None and s3.hindsight(5, 0) == 1
 
 
 def test_progress_value_head_predict_and_old_checkpoints(tmp_path):
@@ -300,5 +309,5 @@ def test_pv_gate_realised_values_and_end_to_end(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr("sys.argv", ["crl_pv_gate", "--ckpt", str(tmp_path / "m.pt"), "--root", str(tmp_path), "--place", str(pl), "--device", "cpu", "--out", str(tmp_path / "g.json")])
     gt.main()
     r = json.load(open(tmp_path / "g.json"))
-    assert r["step"] == 7 and r["runs"]["x9"]["held_bodies"] == [5] and r["runs"]["x9"]["b_anchors"] == 5 and r["a"]["anchors"] == r["runs"]["x9"]["a_anchors"] > 0
-    assert r["b"]["anchors"] == 5 and r["a"]["pairs"] > 0
+    assert r["step"] == 7 and r["runs"]["x9"]["held_bodies"] == [5] and r["runs"]["x9"]["b_anchors"] == 5 and r["a"]["all"]["anchors"] == r["runs"]["x9"]["a_anchors"] > 0
+    assert r["b"]["all"]["anchors"] == 5 and r["a"]["all"]["pairs"] > 0 and set(r["a"]) == set(r["b"]) == {"all", "bridge_deck", "others"}
