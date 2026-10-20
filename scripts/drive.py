@@ -66,7 +66,7 @@ class Route:
         os.replace(self.run / "route.tmp", self.run / "route.json")
 
 
-def arms(a, run):
+def s4_arms(a, run):
     from couch.agent.play import bodies
     out = {k[4:]: np.flatnonzero(bodies(v, a.envs)).tolist() for k, v in sorted(vars(a).items()) if k.startswith("arm_")}
     json.dump(out, open(Path(run) / "s4_arms.json", "w"))
@@ -172,7 +172,7 @@ def main():
     run = Path(a.run)
     run.mkdir(parents=True, exist_ok=True)
     (run / "STOP").unlink(missing_ok=True)
-    arms(a, run)
+    s4_arms(a, run)
     cfg = load("sm64")
     buttons = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
     gpus = tuple(int(g) for g in a.gpus.split(","))

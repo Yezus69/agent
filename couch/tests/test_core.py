@@ -2079,7 +2079,7 @@ def test_bodies_specs():
 
 def test_drive_writes_s4_arms(tmp_path):
     drive = _script("drive")
-    out = drive.arms(SimpleNamespace(envs=4, arm_restart="even", arm_brake="1,3", crl_arms="K,C", seed=0), tmp_path)
+    out = drive.s4_arms(SimpleNamespace(envs=4, arm_restart="even", arm_brake="1,3", crl_arms="K,C", seed=0), tmp_path)
     assert out == {"brake": [1, 3], "restart": [0, 2]}
     assert json.load(open(tmp_path / "s4_arms.json")) == out
 
