@@ -12,7 +12,7 @@ import torch
 
 from couch.agent.crl import CHAIN, CRL, PLACES, Windows, device, goals, losses, stats, stores
 
-WEIGHT = {"foot": 1.0, "sup": 1.0, "saw": 0.5, "fade": 1.0, "hit": 0.5, "lat": 0.25, "q": 0.5, "v": 0.5, "reach": 0.5, "ens": 1.0, "pv": 1.0, "pv0": 1.0}
+WEIGHT = {"foot": 1.0, "sup": 1.0, "saw": 0.5, "fade": 1.0, "hit": 0.5, "lat": 0.25, "q": 0.5, "v": 0.5, "reach": 0.5, "ens": 1.0, "pv": 1.0, "pv0": 1.0, "u": 1.0, "u0": 1.0}
 
 
 def main():
@@ -32,6 +32,8 @@ def main():
     ap.add_argument("--remap-weight", type=float, default=0.5, help="share of windows drawn from remapped controller segments (<run>/maps.bin, map > 0); held-out maps are never drawn")
     ap.add_argument("--progress", default=None, help="dir of <run>.npz place labels (tick, body, place, place2): trains the progress value pv by TD toward the chain's waypoints")
     ap.add_argument("--chain", default=CHAIN, help="waypoint phrases embedded once as the goals of pv (kept in the checkpoint after that)")
+    ap.add_argument("--shuffle-outcomes", type=int, default=0, help="1: lineage Fs, every store's outcome bits (hit, death, exit) are rolled per body by a seeded offset in [R/3, 2R/3]; same windows, same compute")
+    ap.add_argument("--reinit", default="", help="comma list of heads re-initialised after loading: fade (ev row 3), u")
     a = ap.parse_args()
     out, name, dev = Path(a.out), ("t0" if a.twin else "crl") + (f"_{a.name}" if a.name else ""), torch.device(a.dev)
     out.mkdir(parents=True, exist_ok=True)
@@ -45,24 +47,44 @@ def main():
         G = goals(a.chain, a.dev)
         torch.cuda.empty_cache() if dev.type == "cuda" else None
     keep = {} if G is None else {"goals": G}
-    win = Windows(stores(), seed=a.seed + 7 * a.twin, arm=a.xp_arm, remap=a.remap_weight, place=a.progress, goals=None if G is None else list(G.values())[:PLACES])
+    gv = None
+    if G is not None and a.progress:
+        ids = [x["id"] for x in json.load(open(a.chain))["waypoints"]]
+        assert set(ids) <= set(G), f"goals lack {set(ids) - set(G)}"
+        gv = [G[k] for k in ids][:PLACES]
+    win = Windows(stores(), seed=a.seed + 7 * a.twin, arm=a.xp_arm, remap=a.remap_weight, place=a.progress, goals=gv, shuffle=a.seed + 1 if a.shuffle_outcomes else None)
     factors = win.src[0].factors
     m = CRL.warm(a.dyn, factors, belief=not a.twin)
     step = 0
     if state is not None:
         own = m.state_dict()
         miss = m.load_state_dict({k: v for k, v in state["crl"].items() if not k.startswith("ens.") or (k in own and own[k].shape == v.shape)}, strict=False).missing_keys
-        if any(not k.startswith(("ens.", "pv.")) for k in miss):
+        if any(not k.startswith(("ens.", "pv.", "u.")) for k in miss):
             raise KeyError(f"{src} lacks {miss}")
         step = state["step"]
         if src != ck or miss:
             state.pop("opt", None)
     else:
         m.mu, m.sd = stats(win)
+    fresh = src != ck
+    re = set(x for x in a.reinit.split(",") if x) if fresh else set()
+    if "fade" in re:
+        with torch.no_grad():
+            ref = torch.nn.Linear(m.ev.in_features, 1)
+            m.ev.weight[3], m.ev.bias[3] = ref.weight[0], ref.bias[0]
+    if "u" in re:
+        for x in m.u:
+            if hasattr(x, "reset_parameters"):
+                x.reset_parameters()
+    pdh = lambda: (lambda n, f: (f, n, f / n if n else 0.0))(*(sum(s.dh[i] for s in win.src) for i in (0, 1)))
+    nf, nh, m.p_dh = pdh()
     m.to(dev).train()
     pvt = copy.deepcopy(m.pv).requires_grad_(False)
     if state is not None and "pvt" in state and not any(k.startswith("pv.") for k in miss):
         pvt.load_state_dict(state["pvt"])
+    ut = copy.deepcopy(m.u).requires_grad_(False)
+    if state is not None and "ut" in state and "u" not in re and not any(k.startswith("u.") for k in miss):
+        ut.load_state_dict(state["ut"])
     warm = [p for k, p in m.named_parameters() if k.startswith("dyn.")]
     new = [p for k, p in m.named_parameters() if not k.startswith("dyn.")]
     opt = torch.optim.AdamW([{"params": warm, "lr": 1e-4}, {"params": new, "lr": 3e-4}], weight_decay=0.05)
@@ -70,9 +92,12 @@ def main():
         opt.load_state_dict(state["opt"])
     log = open(out / f"{name}_train.jsonl", "a")
     w = lambda **r: (log.write(json.dumps(r) + "\n"), log.flush())
-    w(event="start", time=time.time(), step=step, twin=a.twin, dev=a.dev, init=str(src), xp_arm=a.xp_arm, remap_weight=a.remap_weight, params=sum(p.numel() for p in m.parameters()),
+    w(event="start", time=time.time(), step=step, twin=a.twin, shuffle_outcomes=a.shuffle_outcomes, reinit=sorted(re), p_dh=[nf, nh, m.p_dh], dev=a.dev, init=str(src), xp_arm=a.xp_arm, remap_weight=a.remap_weight, params=sum(p.numel() for p in m.parameters()),
       progress=a.progress, goals=list(G) if G else None,
-      stores={str(s.root): {"rows": s.R, "n": s.n, "train_bodies": len(s.bodies), "sense": s.sense, "labels": s.labels, "cells": s.cells, "events": {k: int(len(v[0])) for k, v in s.ev.items()}, "places": int((s.lab >= 0).sum())} for s in win.src})
+      stores={str(s.root): {"rows": s.R, "n": s.n, "train_bodies": len(s.bodies), "sense": s.sense, "labels": s.labels, "cells": s.cells, "events": {k: int(len(v[0])) for k, v in s.ev.items()}, "places": int((s.lab >= 0).sum()), "deaths": int(s.death.sum()), "ev": (s.root / "ev.bin").exists()} for s in win.src})
+    if fresh:
+        m.save(out / f"{name}_h0.pt", step=step, pvt=pvt.state_dict(), ut=ut.state_dict(), **keep)
+        w(event="save", step=step, time=time.time(), path=str(out / f"{name}_h0.pt"))
     q = win.stream(a.windows)
     t0 = last = saved = indexed = time.time()
     ema, wait, n0 = {}, 0.0, step
@@ -88,7 +113,7 @@ def main():
         wait += time.time() - tw
         diag = {}
         with torch.autocast(dev.type, dtype=torch.bfloat16):
-            l = losses(m, bt, diag, pvt)
+            l = losses(m, bt, diag, pvt, ut)
         g = torch.stack([bt["cat"].flatten(), len(win.MIX) + 1 - bt["raised"].flatten().long(), len(win.MIX) + 2 + bt["mapped"].long().repeat_interleave(bt["pos"].shape[1])])
         for gi in g:
             fs.index_add_(0, gi, diag["foot"].float())
@@ -98,9 +123,10 @@ def main():
         loss.backward()
         gn = torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0)
         opt.step()
-        if "pv" in l:
-            with torch.no_grad():
+        with torch.no_grad():
+            if "pv" in l:
                 torch._foreach_lerp_(list(pvt.parameters()), list(m.pv.parameters()), 0.005)
+            torch._foreach_lerp_(list(ut.parameters()), list(m.u.parameters()), 0.005)
         step += 1
         for k, v in l.items():
             ema[k] = 0.98 * ema.get(k, float(v)) + 0.02 * float(v)
@@ -118,14 +144,15 @@ def main():
             pc[:] = 0
         if now - indexed >= a.reindex * 60:
             indexed = now
-            w(event="reindex", step=step, time=now, grown=win.refresh(), cells={str(s.root): s.cells for s in win.src if s.map is not None}, places={str(s.root): int((s.lab >= 0).sum()) for s in win.src if s.lstamp is not None})
+            nf, nh, m.p_dh = pdh()
+            w(event="reindex", step=step, time=now, grown=win.refresh(stores()), skipped=win.skipped, cells={str(s.root): s.cells for s in win.src if s.map is not None}, places={str(s.root): int((s.lab >= 0).sum()) for s in win.src if s.lstamp is not None})
         if now - saved >= a.save * 60:
             saved = now
-            m.save(ck, opt=opt.state_dict(), step=step, pvt=pvt.state_dict(), **keep)
-            m.save(out / f"{name}_s{step}.pt", step=step, pvt=pvt.state_dict(), **keep)
+            m.save(ck, opt=opt.state_dict(), step=step, pvt=pvt.state_dict(), ut=ut.state_dict(), **keep)
+            m.save(out / f"{name}_s{step}.pt", step=step, pvt=pvt.state_dict(), ut=ut.state_dict(), **keep)
             w(event="save", step=step, time=now, path=str(out / f"{name}_s{step}.pt"))
-    m.save(ck, opt=opt.state_dict(), step=step, pvt=pvt.state_dict(), **keep)
-    m.save(out / f"{name}_s{step}.pt", step=step, pvt=pvt.state_dict(), **keep)
+    m.save(ck, opt=opt.state_dict(), step=step, pvt=pvt.state_dict(), ut=ut.state_dict(), **keep)
+    m.save(out / f"{name}_s{step}.pt", step=step, pvt=pvt.state_dict(), ut=ut.state_dict(), **keep)
     w(event="end", step=step, time=time.time())
 
 

@@ -447,3 +447,90 @@ def test_value_arm_is_the_dyn_arm_without_goals_head_or_free_waypoint(tmp_path):
         assert p.stats["pv_fallback"] == 40 and p.stats["pv_plans"] == 0 and not (tmp_path / name / "PC" / "pv.jsonl").exists()
         head = [json.loads(l) for l in open(tmp_path / name / "PC" / "experiments.jsonl")][0]
         assert head["kind"] == "pv_head" and head["ok"] == (name == "program")
+
+
+class Risky(Lift):
+    def __init__(self, k=1.0, p_dh=0.25):
+        super().__init__()
+        self.k, self.p_dh = k, p_dh
+
+    def predict(self, tok3, prev, foot3, futs, b=None, goal=None):
+        x = self.k * (futs[..., 0] == 12).float()
+        return {"fade": x / 4, "hit": x / 2, "u": torch.stack([x.mean(-1) / 8, x.mean(-1) / 3], -1)}
+
+
+def want(m, futs, pd, ph):
+    o = m.predict(None, None, None, futs)
+    g = 0.995 ** 20
+    return pd * (o["fade"].amax(-1) + g * o["u"][..., 0]) + ph * (o["hit"].amax(-1) + g * o["u"][..., 1])
+
+
+def test_risk_arm_is_the_dyn_arm_at_zero_price_and_adds_the_priced_risk(tmp_path):
+    n = 2
+    foot, goals = body(n, [160.0, 80.0])
+    allow = np.ones((n, len(BUTTONS)), bool)
+    runs = {}
+    for name, ret, arms in (("v0", 0.0, ("V", "C")), ("c0", 0.0, ("C", "C")), ("v1", 10.0, ("V", "C"))):
+        d = tmp_path / name
+        d.mkdir()
+        sc = Scorer(n, FACTORS, BUTTONS, ("A", "B", "Z"), d, seed=6, xp=1.0, arms=arms, model=Risky(), ctx=5, ret=ret)
+        plan = Planner(n, Chunks(n, FACTORS, 6), 64)
+        plan.score = sc
+        runs[name] = sc, np.stack([tick(sc, plan, t, [0, 1], foot, goals, allow, n) for t in range(30)]), (d / "plan.bin").read_bytes()
+    (v0, s0, b0), (_, c0, bc), (v1, s1, _) = runs["v0"], runs["c0"], runs["v1"]
+    assert np.array_equal(s0, c0) and b0 == bc and v0.stats["risk_plans"] == 0
+    assert not np.array_equal(s1[:, 0], c0[:, 0]) and np.array_equal(s1[:, 1], c0[:, 1]) and v1.stats["risk_plans"] == 30
+    price = [json.loads(l) for l in open(tmp_path / "v1/experiments.jsonl") if '"price"' in l]
+    assert len(price) == 1 and price[0]["P_d"] == 300.0 and price[0]["P_h"] == 75.0 and price[0]["ret_known"] == 0
+    futs = v1.draw(Chunks(n, FACTORS, 6), 3, [0, 1], torch.zeros(2, dtype=torch.long), 64, 6, "cpu")
+    tok, prev = torch.zeros(2, 3, 15, 20, 64, dtype=torch.int8), torch.zeros(2, 2, len(FACTORS), dtype=torch.long)
+    v1.ret = [5.0, None]
+    d = v1.risk([0, 1], tok, prev, foot, futs, torch.zeros(2, 64))
+    assert torch.allclose(d[0], want(v1.model, futs[:1], 150.0, 37.5)[0]) and (d[1] == 0).all()
+
+
+def test_control_arm_scores_with_its_own_model_ring_and_reload(tmp_path, monkeypatch):
+    import os
+    import time
+    import couch.agent.crl as crlmod
+    n, live, ctl, ck = 2, Risky(1.0, 0.25), Risky(3.0, 0.5), tmp_path / "Fs.pt"
+    ck.write_bytes(b"a")
+    try:
+        Scorer(n, FACTORS, BUTTONS, ("A", "B", "Z"), tmp_path, arms=("V", "W"), model=live)
+        assert False
+    except ValueError:
+        pass
+    sc = Scorer(n, FACTORS, BUTTONS, ("A", "B", "Z"), tmp_path, seed=6, xp=0.0, arms=("V", "W"), model=live, ctx=5, cmodel=ctl, cpath=ck, ret=2.0)
+    plan = Planner(n, Chunks(n, FACTORS, 6), 64)
+    plan.score = sc
+    foot, goals = body(n, [160.0, 80.0])
+    for t in range(6):
+        tick(sc, plan, t, [0, 1], foot, goals, np.ones((n, len(BUTTONS)), bool), n)
+    assert sc.ctl.len == 5 and sc.live.len == 5 and ctl.seen and live.seen
+    futs = sc.draw(plan.chunks, 3, [0, 1], torch.zeros(2, dtype=torch.long), 64, 6, "cpu")
+    tok, prev = torch.zeros(2, 3, 15, 20, 64, dtype=torch.int8), torch.zeros(2, 2, len(FACTORS), dtype=torch.long)
+    d = sc.risk([0, 1], tok, prev, foot, futs, torch.zeros(2, 64))
+    assert torch.allclose(d[0], want(live, futs[:1], 60.0, 15.0)[0]) and torch.allclose(d[1], want(ctl, futs[1:], 60.0, 30.0)[0])
+    new = Risky(5.0, 0.0)
+    monkeypatch.setattr(crlmod.CRL, "load", staticmethod(lambda path, dev: new))
+    os.utime(ck, (time.time() + 5, time.time() + 5))
+    sc.reload("cpu")
+    assert sc.ctl.model is new and sc.model is live and sc.stats["reloads"] == 1
+    sc.risk([0, 1], tok, prev, foot, futs, torch.zeros(2, 64))
+    price = [json.loads(l) for l in open(tmp_path / "experiments.jsonl") if '"price"' in l]
+    assert [p["model"] for p in price] == ["live", "control", "control"] and price[-1]["P_h"] == 0.0
+
+
+def test_value_arm_asserts_its_waypoints_are_goals(tmp_path):
+    n = 2
+    sc = Scorer(n, FACTORS, BUTTONS, ("A", "B", "Z"), tmp_path, seed=6, xp=0.0, arms=("P", "C"), model=Value(), ctx=5)
+    plan = Planner(n, Chunks(n, FACTORS, 6), 64)
+    plan.score = sc
+    foot, goals = body(n, [160.0, 80.0])
+    allow = np.zeros((n, len(BUTTONS)), bool)
+    tick(sc, plan, 0, [0, 1], foot, goals, allow, n, wps=[{"id": "post_center", "pads": None}] * n)
+    try:
+        tick(sc, plan, 1, [0, 1], foot, goals, allow, n, wps=[{"id": "post_center", "pads": None}] * n)
+        assert False
+    except KeyError as e:
+        assert "post_center" in str(e)

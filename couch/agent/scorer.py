@@ -10,6 +10,7 @@ from couch.agent.motor import H
 
 ROW = np.dtype([("tick", "<i4"), ("i", "<i2"), ("flag", "u1"), ("allow", "u1"), ("cell", "u1"), ("gx", "<f2"), ("gy", "<f2"), ("sum", "<i8")])
 FORCED, XP, COMMIT, ACTIVE, CONTROL, PV = 1, 2, 4, 8, 16, 32
+G20, PX = 0.995 ** 20, 30.0
 
 
 def family(nact):
@@ -87,10 +88,14 @@ def checksum(futs):
 
 
 class Scorer:
-    def __init__(self, n, factors, buttons, act, run, seed=0, xp=0.3, arms=("C",), model=None, tick=0, structured=48, ctx=150, path=None, xmodel=None, xpath=None):
+    def __init__(self, n, factors, buttons, act, run, seed=0, xp=0.3, arms=("C",), model=None, tick=0, structured=48, ctx=150, path=None, xmodel=None, xpath=None, cmodel=None, cpath=None, ret=60.0):
         self.n, self.factors, self.xp, self.tick, self.m, self.run = n, list(factors), xp, tick, structured, Path(run)
         self.live = Belief(model, path, ctx)
         self.xb = self.live if xpath is None or xpath == path else Belief(xmodel, xpath, ctx)
+        self.ctl = Belief(cmodel, cpath, ctx) if cpath else None
+        self.ret, self.dret, self.priced = [None] * n, ret, set()
+        if "W" in arms and self.ctl is None:
+            raise ValueError("arm W needs a control model")
         self.arm = [arms[i % len(arms)] for i in range(n)]
         if model is not None:
             json.dump({"arms": list(arms), "envs": {a: [i for i in range(n) if self.arm[i] == a] for a in arms}}, open(self.run / "crl_arms.json", "w"))
@@ -110,6 +115,7 @@ class Scorer:
         self.wp, self.pvon, self.pvt, self.lastpv = [None] * n, np.zeros(n, bool), None, np.full(n, -10 ** 9)
         self.stats = {"xp_asks": 0, "xp": 0, "xp_ticks": 0, "xp_full": 0, "xp_cut": 0, "xp_active": 0, "xp_fallback": 0, "xp_control": 0} | ({"crl_plans": 0, "commit": 0, "commit_ticks": 0, "commit_full": 0, "commit_cut": 0, "reloads": 0} if model is not None else {})
         self.stats |= {"pv_plans": 0, "pv_fallback": 0} if "P" in arms else {}
+        self.stats |= {"risk_plans": 0} if {"V", "W"} & set(arms) else {}
 
     def chunk(self, m, k):
         dev = m.device
@@ -207,6 +213,10 @@ class Scorer:
             j, g = J[0], next(iter(gv.values()), None)
             self.live.pv = g is not None and "goal" in inspect.signature(m.predict).parameters and "pv" in m.predict(tok3[j:j + 1], prev[j:j + 1], foot3[j:j + 1], futs[j:j + 1, :1], self.belief([idx[j]], futs.device), goal=g[None].to(futs.device))
             self.log({"kind": "pv_head", "ok": bool(self.live.pv), "goals": sorted(gv), "tick": int(self.tick)})
+        if m is not None and self.live.pv:
+            bad = {self.wp[idx[j]] for j in J} - set(gv) - {None}
+            if bad:
+                raise KeyError(f"arm P: waypoints {sorted(bad)} are not goals of {self.live.path}")
         ok = [j for j in J if m is not None and self.live.pv and self.wp[idx[j]] in gv]
         self.stats["pv_fallback"] += len(J) - len(ok)
         self.pvon[[idx[j] for j in ok]] = True
@@ -226,6 +236,34 @@ class Scorer:
         self.stats["pv_plans"] += len(J)
         return d
 
+    def prices(self, name, bel, ids):
+        known = [r for r in self.ret if r is not None]
+        dflt = float(np.median(known)) if known else self.dret
+        pd = np.array([PX * (self.ret[i] if self.ret[i] is not None else dflt) for i in ids], np.float32)
+        ph = pd * float(bel.model.p_dh or 0.0)
+        if name not in self.priced:
+            self.priced.add(name)
+            self.log({"kind": "price", "model": name, "path": str(bel.path), "tick": int(self.tick), "p_dh": bel.model.p_dh, "ret_known": len(known), "ret_default": dflt, "P_d": float(np.median(pd)), "P_h": float(np.median(ph))})
+        return pd, ph
+
+    def risk(self, idx, tok3, prev, foot3, futs, d):
+        for arm, name, bel in (("V", "live", self.live), ("W", "control", self.ctl)):
+            J = [j for j, i in enumerate(idx) if self.arm[i] == arm]
+            if not J or bel is None or bel.model is None:
+                continue
+            ids, dev = [idx[j] for j in J], d.device
+            pd, ph = self.prices(name, bel, ids)
+            if not (pd.any() or ph.any()):
+                continue
+            jt = torch.as_tensor(J, device=dev)
+            with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=futs.is_cuda):
+                out = bel.model.predict(tok3[jt], prev[jt], foot3[jt], futs[jt], bel.state(ids, dev))
+            u = out["u"].float()
+            r = torch.as_tensor(pd, device=dev)[:, None] * (out["fade"].float().amax(-1) + G20 * u[..., 0]) + torch.as_tensor(ph, device=dev)[:, None] * (out["hit"].float().amax(-1) + G20 * u[..., 1])
+            d[jt] = d[jt] + r.to(d.dtype)
+            self.stats["risk_plans"] += len(J)
+        return d
+
     def cost(self, idx, tok3, prev, foot3, futs, d, goals):
         P = self.eligible(idx, tok3, prev, foot3, futs)
         a, own = len(self.plan.stops), [j for j, i in enumerate(idx) if self.arm[i] in ("K", "S") or self.pvon[i]]
@@ -234,7 +272,7 @@ class Scorer:
             futs[jt, a:a + self.m] = self.raw[jt]
         self.sum[idx], self.futs = checksum(futs).cpu().numpy(), futs
         if self.model is not None:
-            d = self.value(idx, tok3, prev, foot3, futs, self.crl(idx, tok3, prev, foot3, futs, d, goals), P)
+            d = self.risk(idx, tok3, prev, foot3, futs, self.value(idx, tok3, prev, foot3, futs, self.crl(idx, tok3, prev, foot3, futs, d, goals), P))
         x = torch.cat([(goals - foot3[:, -1, :2]).norm(dim=-1, keepdim=True), ((foot3[:, -1, 2] > 0.5) & (foot3[:, -1, 3] > 0.5)).float()[:, None], goals], 1).cpu().numpy()
         for j, i in enumerate(idx):
             gap = x[j, 0]
@@ -333,8 +371,9 @@ class Scorer:
             fh.write(json.dumps(row) + "\n")
 
     def reload(self, dev):
-        for name, b in (("live", self.live), ("xp", self.xb)) if self.xb is not self.live else (("live", self.live),):
+        for name, b in [("live", self.live)] + [("xp", self.xb)] * (self.xb is not self.live) + [("control", self.ctl)] * (self.ctl is not None):
             if b.reload(dev):
+                self.priced.discard(name)
                 self.stats["reloads"] = self.stats.get("reloads", 0) + 1
                 self.log({"kind": "reload", "model": name, "path": str(b.path), "tick": int(self.tick), "mtime": b.mtime})
 
@@ -359,11 +398,14 @@ class Scorer:
         self.live.push(tok3, prev, foot3, pads)
         if self.xb is not self.live:
             self.xb.push(tok3, prev, foot3, pads)
+        if self.ctl is not None:
+            self.ctl.push(tok3, prev, foot3, pads)
         with open(self.run / "plan.bin", "ab") as fh:
             fh.write(rows.tobytes())
         self.hn[np.asarray(done, bool)] = 0
         if wps is not None:
             self.wp = [w["id"] if w is not None and w.get("pads") is None else None for w in wps]
+            self.ret = [w.get("ret") if w is not None else None for w in wps]
         self.planned[:], self.forced[:], self.goal[:], self.pvon[:] = False, False, 0, False
         self.tick = tick + 1
         return self.stats

@@ -285,7 +285,8 @@ def test_trainer_with_progress_saves_goals_and_target(tmp_path, monkeypatch):
     torch.save({"dyn": Dyn(FACT).state_dict()}, tmp_path / "dyn.pt")
     old = CRL(FACT)
     torch.save({"crl": {k: v for k, v in old.state_dict().items() if not k.startswith("pv.")}, "factors": FACT, "belief": True, "step": 0}, tmp_path / "init.pt")
-    monkeypatch.setattr("sys.argv", ["crl_train", "--out", str(tmp_path / "out"), "--dev", "cpu", "--dyn", str(tmp_path / "dyn.pt"), "--init", str(tmp_path / "init.pt"), "--minutes", "0.05", "--windows", "2", "--name", "P", "--progress", str(pl)])
+    monkeypatch.setattr("sys.argv", ["crl_train", "--out", str(tmp_path / "out"), "--dev", "cpu", "--dyn", str(tmp_path / "dyn.pt"), "--init", str(tmp_path / "init.pt"), "--minutes", "0.05", "--windows", "2", "--name", "P", "--progress", str(pl), "--chain", str(tmp_path / "chain.json")])
+    json.dump({"waypoints": [{"id": f"w{i}"} for i in (6, 5, 4, 3, 2, 1, 0)]}, open(tmp_path / "chain.json", "w"))
     tr.main()
     log = [json.loads(x) for x in open(tmp_path / "out/crl_P_train.jsonl")]
     assert log[0]["progress"] == str(pl) and log[0]["stores"][str(st)]["places"] == 120 and log[-1]["event"] == "end" and log[-1]["step"] > 0
@@ -293,6 +294,8 @@ def test_trainer_with_progress_saves_goals_and_target(tmp_path, monkeypatch):
     assert list(ck["goals"]) == [f"w{i}" for i in range(7)] and set(ck["pvt"]) == {"0.weight", "0.bias", "2.weight", "2.bias"}
     m = CRL.load(tmp_path / "out/crl_P.pt")
     assert not torch.equal(ck["pvt"]["2.weight"], m.pv[2].weight)
+    h0 = torch.load(tmp_path / "out/crl_P_h0.pt", weights_only=False)
+    assert h0["step"] == 0 and set(ck["ut"]) == {"0.weight", "0.bias", "2.weight", "2.bias"} and ck["p_dh"] is not None and log[0]["p_dh"][2] == ck["p_dh"]
 
 
 def test_pv_gate_realised_values_and_end_to_end(tmp_path, monkeypatch, capsys):
@@ -319,3 +322,108 @@ def test_pv_gate_realised_values_and_end_to_end(tmp_path, monkeypatch, capsys):
     r = json.load(open(tmp_path / "g.json"))
     assert r["step"] == 7 and r["runs"]["x9"]["held_bodies"] == [5] and r["runs"]["x9"]["b_anchors"] == 5 and r["a"]["all"]["anchors"] == r["runs"]["x9"]["a_anchors"] > 0
     assert r["b"]["all"]["anchors"] == 5 and r["a"]["all"]["pairs"] > 0 and set(r["a"]) == set(r["b"]) == {"all", "bridge_deck", "others"}
+
+
+def evstore(root, R=200, n=6):
+    st, _ = toy(root, R=R, n=n)
+    ev = np.zeros((R, n), np.uint8)
+    ev[50, 0] |= 1
+    ev[40, 0] |= 1
+    ev[60, 0] |= 2
+    ev[80, 1] |= 16
+    ev[90, 1] |= 1
+    ev[100, 2] |= 2
+    ev[120:140:5, 3] |= 1
+    ev[150, 3] |= 2
+    ev.tofile(st / "ev.bin")
+    return st
+
+
+def test_death_time_moves_to_the_last_hit_and_td_stops_at_death_and_exit(tmp_path):
+    from couch.agent.crl import deathtime
+    tick = np.arange(400)
+    d, h = np.zeros((400, 2), np.uint8), np.zeros((400, 2), np.uint8)
+    h[[40, 50], 0], d[60, 0], h[30, 1], d[200, 1] = 1, 1, 1, 1
+    dt = deathtime(d, h, tick)
+    assert np.flatnonzero(dt[:, 0]).tolist() == [50] and np.flatnonzero(dt[:, 1]).tolist() == [199]
+    tick[100:] += 7
+    d[:] = 0
+    d[100, 0] = 1
+    assert np.flatnonzero(deathtime(d, h, tick)[:, 0]).tolist() == [100]
+    s = Source(evstore(tmp_path))
+    assert np.flatnonzero(s.dt[:, 0]).tolist() == [50] and np.flatnonzero(s.dt[:, 2]).tolist() == [99] and np.flatnonzero(s.dt[:, 3]).tolist() == [135]
+    k, y = s.utarget(35, 0)
+    assert k.tolist() == [1, 1] and y.tolist() == [1.0, 1.0]
+    k, y = s.utarget(10, 0)
+    assert k.tolist() == [2, 2] and y.tolist() == [0.0, 0.0]
+    k, y = s.utarget(55, 0)
+    assert k.tolist() == [1, 1] and y.tolist() == [0.0, 0.0]
+    k, y = s.utarget(75, 1)
+    assert k.tolist() == [1, 1] and y.tolist() == [0.0, 0.0]
+    k, y = s.utarget(85, 1)
+    assert k.tolist() == [2, 1] and y.tolist() == [0.0, 1.0]
+    k, y = s.utarget(85, 2)
+    assert k.tolist() == [1, 1] and y.tolist() == [1.0, 0.0]
+    assert s.utarget(190, 0)[0].tolist() == [0, 0]
+    assert s.dh == (7, 6)
+    r, b = s.ev["death"]
+    assert sorted(zip(r.tolist(), b.tolist())) == [(50, 0), (99, 2), (135, 3)]
+
+
+def test_shuffle_rolls_only_the_outcomes_and_keeps_their_counts(tmp_path):
+    st = evstore(tmp_path)
+    a, s = Source(st), Source(st, shuffle=3)
+    for k in ("hit", "death", "xit", "dt"):
+        x, z = getattr(a, k), getattr(s, k)
+        assert (x.sum(0) == z.sum(0)).all()
+    assert not np.array_equal(a.hit, s.hit) and not np.array_equal(a.dt, s.dt)
+    for k in ("flag", "pad", "foot", "seg", "inside", "lab"):
+        assert np.array_equal(getattr(a, k), getattr(s, k))
+    assert np.array_equal(Source(st, shuffle=3).hit, s.hit)
+
+
+class Const(torch.nn.Module):
+    def forward(self, x):
+        self.x = x
+        return torch.full((len(x), 2), 0.7)
+
+
+def test_u_loss_bootstraps_from_the_target_after_the_chunk(tmp_path):
+    w = Windows([evstore(tmp_path)], ctx=12, warm=4, anchors=4, seed=5, threads=2)
+    for _ in range(100):
+        bt = w.batch(4)
+        if (bt["uk"] == 2).any() and (bt["uy"] == 1).any():
+            break
+    assert (bt["uy"] == 1).any() and "dt" in bt
+    torch.manual_seed(3)
+    m = CRL(FACT).eval()
+    with torch.no_grad():
+        m.u[2].weight.zero_()
+        m.u[2].bias.fill_(-0.4)
+    ut = Const()
+    with torch.no_grad():
+        l = losses(m, bt, ut=ut)
+        e, b = m.context(bt["tok"], bt["foot"], bt["pad"], bt["flag"])
+        pos = bt["pos"]
+        sh = m.start(take(e, pos + 20).flatten(0, 1), take(b, pos + 19).flatten(0, 1))
+    assert torch.allclose(ut.x[:, :256], sh, atol=1e-5)
+    uk, uy = bt["uk"].flatten(0, 1), bt["uy"].flatten(0, 1)
+    y = torch.where(uk == 2, torch.sigmoid(torch.tensor(0.7)) * 0.995 ** 20, uy)
+    want = (torch.nn.functional.binary_cross_entropy_with_logits(torch.full_like(y, -0.4), y, reduction="none") * (uk > 0)).sum() / (uk > 0).sum()
+    assert torch.allclose(l["u"], want, atol=1e-5) and torch.allclose(l["u0"], want, atol=1e-5)
+    m = CRL(FACT).train()
+    l = losses(m, bt)
+    g = torch.autograd.grad(l["u"], [p for k, p in m.named_parameters() if k.startswith("u.")])
+    assert all(torch.isfinite(x).all() and x.abs().sum() > 0 for x in g)
+    out = m.eval().predict(bt["tok"][:2, :3], torch.zeros(2, 2, 9, dtype=torch.long), bt["foot"][:2, :3], torch.zeros(2, 5, 20, 9, dtype=torch.long))
+    assert out["u"].shape == (2, 5, 2)
+
+
+def test_refresh_adds_store_roots_that_appear_after_start(tmp_path):
+    a = evstore(tmp_path / "x1")
+    w = Windows([a], ctx=12, warm=4, anchors=2, seed=1, threads=2)
+    b = evstore(tmp_path / "x2")
+    (tmp_path / "x3/store").mkdir(parents=True)
+    got = w.refresh([a, b, tmp_path / "x3/store"])
+    assert list(got) == [str(b)] and len(w.src) == 2 and str(tmp_path / "x3/store") in w.skipped
+    assert w.refresh([a, b]) == {}
