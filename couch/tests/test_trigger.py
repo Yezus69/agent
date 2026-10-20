@@ -4,7 +4,7 @@ import json
 import numpy as np
 import torch
 
-from couch.agent.trigger import Ensemble, Trigger, auc, features, stop
+from couch.agent.trigger import Ensemble, Trigger, auc, features, stop, thompson, warp
 
 PADS = np.zeros((6, 9), np.int8)
 torch.set_num_threads(8)
@@ -72,7 +72,7 @@ def test_toy_head_learns_window_age_and_distance_shuffled_does_not(tmp_path):
         fire = trig.step(tick, window, f)
         live += window.sum()
         for i, fid, pads in trig.last_fired():
-            assert pads is trig.arms[i]["pads"]
+            assert np.array_equal(pads, trig.arms[i]["pads"])
             yes = 7 <= age[i] <= 9 and d[i] < 20
             labels[fid] = yes
             trig.outcome(fid, yes, "toy")
@@ -157,3 +157,69 @@ def test_min_gap_disarm_window_age_and_resume(tmp_path):
     x = torch.randn(3, 332)
     assert torch.equal(other.head["q"](x), trig.head["q"](x)) and other.head["w"] is None and other.head["tau"] == 0.3
     assert other.rng.random() == trig.rng.random()
+
+
+def program():
+    p = np.zeros((53, 9), np.int64)
+    p[:, 0], p[8, 1], p[21, 3], p[40:43, 0] = 12, 1, 1, 7
+    return p
+
+
+def test_warp_scales_only_neutral_waits_and_keeps_one_tick():
+    p = program()
+    q = warp(p, 0.25, 12)
+    assert len(q) == 2 + 1 + 3 + 1 + 5 + 3 + 3 and np.flatnonzero(q[:, 1:].any(1)).tolist() == [2, 6] and (q[:, 0] == 7).sum() == 3
+    assert np.array_equal(warp(p, 1.0, 12), p) and len(warp(p, 1.5, 12)) == 12 + 1 + 18 + 1 + 27 + 3 + 15
+    one = np.array([[12, 1, 0], [12, 0, 0], [12, 0, 1]])
+    assert np.array_equal(warp(one, 0.25, 12), one)
+
+
+def test_thompson_matches_sampling():
+    c = np.array([[5.0, 3], [0, 9], [1, 1], [0, 0]])
+    d = np.random.default_rng(0).beta(1 + c[:, :1], 1 + c[:, 1:], (4, 200000))
+    assert np.allclose(thompson(c), np.bincount(d.argmax(0), minlength=4) / d.shape[1], atol=0.005)
+    assert np.allclose(thompson(np.zeros((4, 2))), 0.25)
+
+
+def test_toy_only_the_fastest_variant_works_posterior_concentrates_propensities_exact(tmp_path):
+    n, p = 8, program()
+    trig = Trigger(n, tmp_path, "cpu", hazard=1.0, min_gap=1, seed=2, every=10 ** 9)
+    for i in range(n):
+        trig.arm(i, 0, "post", p, "jump over the post and pound it", "the post sinks")
+    counts, logged = np.zeros((4, 2)), []
+    for t in range(40):
+        before = counts.copy()
+        trig.step(t, np.ones(n, bool), torch.zeros(n, 75))
+        rows = {o["fid"]: o for o in rows_now(tmp_path) if o.get("fid") and o["tick"] == t}
+        for i, fid, pads in trig.last_fired():
+            o = rows[fid]
+            k = trig.warps.index(o["w"])
+            assert np.array_equal(pads, warp(p, o["w"], 12)) and o["p_w"] == o["p_ws"][k]
+            if o["wmode"] == "thompson":
+                assert before.sum() >= trig.wmin and np.allclose(o["p_ws"], thompson(before))
+            else:
+                assert o["p_ws"] == [0.25] * 4
+            logged.append((t, o["wmode"], k, o["p_ws"]))
+            yes = o["w"] == 0.25
+            counts[k, 0 if yes else 1] += 1
+            trig.outcome(fid, yes, "toy")
+    assert np.array_equal(trig.beta["post"], counts)
+    assert thompson(counts)[0] > 0.99 and trig.stats()["trig_w"]["post"][0] > 0.8
+    th = [x for x in logged if x[1] == "thompson"]
+    late = [x for x in th if x[0] >= 20]
+    assert abs(len(th) / sum(x[0] > 1 for x in logged) - 0.7) < 0.1 and np.mean([x[2] == 0 for x in late]) > 0.9
+    exp, obs = np.sum([x[3] for x in th], 0), np.bincount([x[2] for x in th], minlength=4)
+    var = np.sum([np.array(x[3]) * (1 - np.array(x[3])) for x in th], 0)
+    assert (np.abs(obs - exp) <= 4 * np.sqrt(var) + 1).all()
+    trig.save()
+    st = torch.load(tmp_path / "trigger.pt", weights_only=False)
+    assert st["warps"] == [0.25, 0.5, 1.0, 1.5]
+    del st["warps"], st["beta"]
+    torch.save(st, tmp_path / "old.pt")
+    old, new = Trigger(n, tmp_path / "a", "cpu"), Trigger(n, tmp_path / "b", "cpu")
+    assert old.load(tmp_path / "old.pt") and old.beta == {} and old.fid == trig.fid
+    assert new.load(tmp_path / "trigger.pt") and np.array_equal(new.beta["post"], counts)
+
+
+def rows_now(run):
+    return [json.loads(line) for line in open(run / "trigger.jsonl")]
