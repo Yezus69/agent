@@ -123,6 +123,11 @@ def main():
     ap.add_argument("--chain", default="", help="a chain.json the thinker wrote (ordered waypoints of an objective from the course start); bodies follow it in the course, the pointer head drives castle legs")
     ap.add_argument("--chain-mode", default="student", choices=("student", "qwen", "thinker"), help="student: the 10 Hz step student points the chain phrase; qwen: the grounder's fast loop (--fast) walks the chain phrases; thinker: the Player plays in the course and before the first entry, the pointer head drives later castle legs")
     ap.add_argument("--chain-cap", type=int, default=0, help="thinker mode: at most this many bodies with the Player at once, deepest chain progress first (0 = no cap)")
+    ap.add_argument("--trigger", type=int, default=0, help="standing programs: the thinker writes them at notebook rewrites (a go's then-program counts too); a body whose intents name a program's place keeps it armed, may press A near the place, holds still once there, and the trigger fires the program inside that window")
+    ap.add_argument("--hazard", type=float, default=1 / 15, help="the trigger's firing probability per tick inside a window while its learned head is not trusted")
+    ap.add_argument("--verify", type=int, default=0, help="Luna judges claims: every firing, and every fade while a body was in a course (a star or a death)")
+    ap.add_argument("--verify-cap", type=int, default=300, help="at most this many Luna verdicts per hour")
+    ap.add_argument("--ask-floor", type=float, default=0.0, help="no new thinker ask within this many seconds of the last unless the body's queue is empty or an event happened (fade, hit, camera cut, verdict); 0 = off")
     a = ap.parse_args()
     outcome_config = json.loads(Path(a.outcome).read_text()) if a.outcome else None
     if outcome_config is not None and (a.learn or a.study or a.eps or not a.store):
@@ -149,7 +154,7 @@ def main():
     buttons = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
     gpus = tuple(int(g) for g in a.gpus.split(","))
     env = RtFleet(a.envs, run / "sims", a.seed, tick_hz=a.hz, buttons=buttons, gpus=gpus) if a.rt else make(a.envs, run / "sims", a.seed, shards=min(8, a.envs), buttons=buttons, gpus=gpus)
-    s2 = route = ground = writer = outcome = None
+    s2 = route = ground = writer = outcome = trigger = verifier = None
     try:
         tokens = Tokens().to(dev)
         tokens.load_state_dict({k[7:]: v for k, v in torch.load(a.tokens, map_location="cpu", weights_only=False)["net"].items() if k.startswith("tokens.")})
@@ -242,9 +247,19 @@ def main():
         if outcome_config is not None:
             from couch.agent.outcome import Outcome
             outcome = Outcome(run, env.factors, a.envs, dev, a.seed, outcome_config)
+        if a.trigger:
+            assert a.point and opts is None, "--trigger needs the thinker and replaces --options"
+            from couch.agent.trigger import Trigger
+            trigger = Trigger(a.envs, run, dev, hazard=a.hazard, seed=a.seed)
+            trigger.load()
+            pointer.trigger = True
+        if a.verify:
+            from couch.agent.verify import Verifier
+            verifier = Verifier(run, a.envs, cap_per_hour=a.verify_cap)
         route = Route(run, a.envs)
         out = drive(env, run, a.minutes, tokens, foot, flow, dyn, pointer, labels, learner, seed=a.seed, film=a.film, hz=0.0 if a.rt else a.hz, watch=route, save=run / "dyn.pt" if a.learn and not a.study else None, still=bool(a.still),
-                    store=store, reader=reader, study=study, ground=ground, dodge=bool(a.dodge), avoid=bool(a.avoid), samples=a.samples, support=a.support, afloat=tuple(b for b in a.afloat.split(",") if b), eps=a.eps, jitter=a.jitter, sense=sense, keep=a.keep, fast=a.fast, student=student, starm=starm, options=opts, device=a.device, outcome=outcome)
+                    store=store, reader=reader, study=study, ground=ground, dodge=bool(a.dodge), avoid=bool(a.avoid), samples=a.samples, support=a.support, afloat=tuple(b for b in a.afloat.split(",") if b), eps=a.eps, jitter=a.jitter, sense=sense, keep=a.keep, fast=a.fast, student=student, starm=starm, options=opts, device=a.device, outcome=outcome,
+                    trigger=trigger, verifier=verifier, ask_floor=a.ask_floor)
         if pointer is not None:
             earlier = json.loads((run / "answers.json").read_text()) if (run / "answers.json").exists() else []
             json.dump(earlier + pointer.answers, open(run / "answers.json", "w"), default=str)
@@ -262,6 +277,10 @@ def main():
             ground.local.close()
         if writer is not None:
             writer.close()
+        if trigger is not None:
+            trigger.close()
+        if verifier is not None:
+            verifier.close()
 
 
 if __name__ == "__main__":
