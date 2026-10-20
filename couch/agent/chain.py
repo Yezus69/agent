@@ -96,7 +96,7 @@ class ChainPointer:
         self.lum, self.dark, self.white, self.settle, self.win = np.full(n, 128.0), np.zeros(n, int), np.zeros(n, bool), np.zeros(n, int), np.zeros(n, int)
         self.pre, self.cand, self.post, self.at, self.still = [None] * n, [None] * n, [None] * n, np.full(n, -10 ** 9), np.zeros(n, int)
         self.calm, self.calmed, self.anchor, self.fstill = np.zeros(n, bool), np.zeros(n, bool), np.zeros((n, 2)), np.zeros(n, int)
-        self.ema = np.zeros(n)
+        self.ema, self.ended, self.exiting, self.faded = np.zeros(n), [], np.full(n, -10 ** 9), np.full(n, -10 ** 9)
         self.refs, self.cands = [], []
         self.rng, self.chunks = np.random.default_rng(seed), Chunks(1, factors or [25], seed + 7)
         self.draws, self.tick, self.dirty = 0, 0, False
@@ -230,6 +230,7 @@ class ChainPointer:
             self.judge(i)
         self.inside[i], self.entered[i] = True, True
         self.note("enter", i, cos=round(c, 5))
+        self.ended.append((i, "enter", self.tick))
         self.reset(i, "entry")
         self.life[i], self.born[i] = [], self.tick
         self.begin(i)
@@ -240,6 +241,7 @@ class ChainPointer:
         self.judge(i, why == "fade")
         self.inside[i], self.k[i] = False, -1
         self.note("leave", i, why=why)
+        self.ended.append((i, why, self.tick))
         self.dirty = True
 
     def reload(self):
@@ -334,6 +336,7 @@ class ChainPointer:
             l = self.lum[i]
             if l < FLOOR or l > CEIL:
                 if self.dark[i] == 0:
+                    self.faded[i] = self.tick
                     if self.win[i]:
                         self.event(i, self.tok3[i, -2].clone() if self.cand[i] is None else self.cand[i])
                     self.pre[i], self.white[i], self.calmed[i] = self.tok3[i, 0].clone(), False, self.calm[i]

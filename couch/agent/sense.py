@@ -1,8 +1,12 @@
+import json
+from pathlib import Path
+
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from couch.agent.motor import Res, heat, tokmap
+from couch.agent.motor import ARRIVE, DEATH, ENTRY, EXIT, FADE, H, HIT, WET, Res, heat, layout, tokmap
 
 
 def conv(i, o, s=1):
@@ -67,3 +71,69 @@ def load(hurt_path, danger_path, n, dev):
     h.load_state_dict(torch.load(hurt_path, map_location=dev))
     g.load_state_dict(torch.load(danger_path, map_location=dev))
     return Sense(h, g, n, dev)
+
+
+def chain_rows(path, tick, kinds=("enter", "leave")):
+    ev = []
+    if Path(path).exists():
+        for line in open(path):
+            try:
+                j = json.loads(line)
+            except ValueError:
+                continue
+            if j.get("kind") in kinds and isinstance(j.get("tick"), int) and isinstance(j.get("env"), int) and j["env"] >= 0:
+                ev.append((j["tick"], j["env"], kinds.index(j["kind"]), j.get("why")))
+    out = []
+    if not ev or not len(tick):
+        return out
+    t = np.array([e[0] for e in ev], np.int64)
+    g, ck = np.r_[0, np.cumsum(np.diff(t) < -100)], np.r_[0, np.cumsum(np.diff(tick) < 0)]
+    for k, (tt, env, kind, why) in enumerate(ev):
+        c = int(g[k]) - int(g[-1]) + int(ck[-1])
+        if c < 0:
+            continue
+        rows = np.flatnonzero(ck == c)
+        lo, hi = int(rows[0]), int(rows[-1]) + 1
+        out.append((lo + int(np.searchsorted(tick[lo:hi], tt)), env, kind, why, hi, tt))
+    return out
+
+
+def hits(p, starts, calm=15):
+    on, hit, c = p >= 128, np.zeros(p.shape, bool), np.full(p.shape[1], 99)
+    for r in range(len(p)):
+        if r in starts:
+            c[:] = 99
+        hit[r] = on[r] & (c >= calm)
+        c = np.where(hit[r], 0, c + 1)
+    return hit
+
+
+def backfill(run):
+    run = Path(run)
+    root = run / "store"
+    meta = json.load(open(root / "meta.json"))
+    n, cols = meta["n"], layout(meta["factors"])
+    tick = np.fromfile(root / "tick.bin", np.int64)
+    R = min((root / f"{c}.bin").stat().st_size // (n * np.dtype(dt).itemsize * int(np.prod(sh))) for c, (dt, sh) in cols.items() if c not in ("ev", "meter"))
+    tick = tick[:R * n].reshape(R, n)[:, 0]
+    ev, st = np.zeros((R, n), np.uint8), {"rows": int(R), "lost": 0}
+    starts = np.r_[0, np.flatnonzero(np.diff(tick) != 1) + 1] if R else np.zeros(0, int)
+    lens = np.diff(np.r_[starts, R])
+    sp = run / "sense.bin"
+    if sp.exists() and R:
+        raw = np.fromfile(sp, np.uint8)
+        raw = raw[:len(raw) // (2 * n) * 2 * n].reshape(-1, n, 2)[..., 0]
+        extra = len(raw) - (R + H * len(starts))
+        st["sense_extra"] = int(extra)
+        if 0 <= extra <= 2 * H:
+            srow = np.arange(R) + np.repeat(H * np.arange(len(starts)), lens)
+            ev |= np.where(hits(raw[srow], set(starts.tolist())), HIT, 0).astype(np.uint8)
+    for r, env, kind, why, hi, t in chain_rows(run / "chain.jsonl", tick, ("enter", "leave", "advance")):
+        bit = ENTRY if kind == 0 else (DEATH | FADE) if kind == 1 and why == "fade" else ARRIVE if kind == 2 and why == "verified" else 0
+        if env >= n:
+            continue
+        if bit and r < hi and tick[r] == t:
+            ev[r, env] |= bit
+        elif bit:
+            st["lost"] += 1
+    return ev, st

@@ -67,7 +67,7 @@ def test_held_out_bodies_are_never_sampled_and_windows_stay_in_one_launch(tmp_pa
         assert b % 6 != 5 and w.valid(s, b, w0) and (pos >= 4).all() and (pos < 12).all() and (np.diff(pos) >= 0).all()
         k = cat == list(w.MIX).index("raised")
         assert all((s.key["raised"] == b * (s.R + 1) + w0 + p).any() for p in pos[k])
-        assert s.seg[w0 - 2, b] == s.seg[w0 - 3 + w.L, b]
+        assert s.mseg[w0 - 2, b] == s.mseg[w0 - 3 + w.L, b]
     bt = w.batch(3)
     assert (bt["body"] % 6 != 5).all()
 

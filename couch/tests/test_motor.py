@@ -287,7 +287,7 @@ def test_store_writes_finished_rows_with_their_own_counters_and_reopens(tmp_path
 
 
 def test_study_pairs_never_straddle_a_death_or_an_episode_start(tmp_path):
-    from couch.agent.motor import Dyn, Labels, Store, Study
+    from couch.agent.motor import DEATH, Dyn, Labels, Store, Study
     n, dev = 2, torch.device("cpu")
     L = Labels(n, FACT, dev, ring=512, k=20)
     flow = Shift(torch.tensor([-2.0, 0.0]))
@@ -295,14 +295,18 @@ def test_study_pairs_never_straddle_a_death_or_an_episode_start(tmp_path):
     for t in range(400):
         tok3 = torch.zeros(n, 3, 15, 20, 64, dtype=torch.int8)
         L.step(flow, tok3, None, torch.tensor([[160.0, 180.0, 1, 1, 0]]).repeat(n, 1), torch.zeros(n, 9, dtype=torch.long), torch.tensor([t == 0 or t == 300, t == 0]))
-        st.step(L, count=np.array([[0, 0, 4 if t < 200 else 3, 8]] * n), tick=t)
+        if t == 200:
+            st.mark(0, 0, DEATH)
+            st.mark(1, 3, DEATH)
+        st.step(L, tick=t)
     s = Study(Dyn(FACT), st, "cpu", batch=64, kmax=300, deaths=True)
     s.refresh()
-    assert s.rows == 380 and s.ep[-1].tolist() == [2, 1] and s.dead[-1].tolist() == [1, 1]
-    t, e, tg, k = s.sample(4000)
+    assert s.rows == 380 and s.ep[-1].tolist() == [3, 2] and s.dead[-1].tolist() == [1, 1]
+    t, e, tg, k = s.sample(20000)
     fin = np.isfinite(k)
-    assert len(t) > 100 and (tg[fin] - t[fin] == k[fin]).all()
-    assert (~fin == ((t < 202) & (tg >= 202))).all()
+    dr = np.where(e == 0, 200, 197)
+    assert len(t) > 100 and (tg[fin] - t[fin] == k[fin]).all() and (~fin).sum() > 0
+    assert (~fin == ((t < dr) & (tg == dr))).all() and not ((t <= dr) & (tg > dr)).any()
     assert not ((e == 0) & (t < 300) & (tg >= 300)).any()
     s.start()
     import time
