@@ -37,24 +37,30 @@ def test_launch_segments_align_sense_and_experiments(tmp_path):
         want = (np.arange(R) % 37) == 5 + i
         want[0] = False
         assert (s.hit[a:a + R, 0].astype(bool) == want).all()
-    assert list(zip(*s.forced)) == [(3, 1), (10, 5), (40, 2), (72, 3), (77, 4)]
+    assert list(zip(*s.forced[:2])) == [(3, 1), (10, 5), (40, 2), (72, 3), (77, 4)]
     r, b = s.ev["forced"]
     assert 5 not in set(b.tolist()) and set(zip(r.tolist(), b.tolist())) == {(3, 1), (40, 2), (72, 3), (77, 4)}
+    assert list(zip(*s.ev["xp"])) == [(40, 2)]
+    r, b = s.ev["raised"]
+    y, A = np.asarray(s.y, np.float32)[r, b, :, 1], s.pad[r[:, None] + np.arange(20), b[:, None], 1] > 0
+    assert len(r) and (y <= -25).any(-1).all() and A.any(-1).all() and (b % 6 != 5).all()
     assert s.seg[69, 0] != s.seg[70, 0]
 
 
 def test_a_resumed_launch_that_continues_the_tick_is_its_own_segment(tmp_path):
     s = Source(fake(tmp_path, lens=(70, 90, 60), t0s=(0, 0, 400)))
     assert list(s.starts) == [0, 70, 160] and s.sense and s.extra == 0
-    assert list(zip(*s.forced)) == [(3, 1), (10, 5), (40, 2), (72, 3), (77, 4), (162, 3), (167, 4)]
+    assert list(zip(*s.forced[:2])) == [(3, 1), (10, 5), (40, 2), (72, 3), (77, 4), (162, 3), (167, 4)]
 
 
 def test_held_out_bodies_are_never_sampled_and_windows_stay_in_one_launch(tmp_path):
     w = Windows([fake(tmp_path)], ctx=12, warm=4, anchors=4, seed=1, threads=2)
     s = w.src[0]
     for _ in range(3000):
-        si, s, b, w0, pos = w.draw(w.rng)
-        assert b % 6 != 5 and w.valid(s, b, w0) and (pos >= 4).all() and (pos < 12).all()
+        si, s, b, w0, pos, cat = w.draw(w.rng)
+        assert b % 6 != 5 and w.valid(s, b, w0) and (pos >= 4).all() and (pos < 12).all() and (np.diff(pos) >= 0).all()
+        k = cat == list(w.MIX).index("raised")
+        assert all((s.key["raised"] == b * (s.R + 1) + w0 + p).any() for p in pos[k])
         assert s.seg[w0 - 2, b] == s.seg[w0 - 3 + w.L, b]
     bt = w.batch(3)
     assert (bt["body"] % 6 != 5).all()
