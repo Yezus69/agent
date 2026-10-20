@@ -119,6 +119,11 @@ def main():
     ap.add_argument("--dyn", default=f"{HEADS}/dyn2/f2_full.pt", help="initial controls model (a dyn.pt from a run, or the offline head)")
     ap.add_argument("--reader", default="/home/yezus/agent/runs/k1/hud/reader_v8.pt")
     ap.add_argument("--outcome", default="", help="outcome selector experiment JSON (paired training or frozen L/P/F0)")
+    ap.add_argument("--trigger", type=int, default=0, help="standing programs: the thinker writes them at notebook rewrites (a go's then-program counts too); a body whose intents name a program's place keeps it armed, may press A near the place, holds still once there, and the trigger fires the program inside that window")
+    ap.add_argument("--hazard", type=float, default=1 / 15, help="the trigger's firing probability per tick inside a window while its learned head is not trusted")
+    ap.add_argument("--verify", type=int, default=0, help="Luna judges claims: every firing, and every fade while a body was in a course (a star or a death)")
+    ap.add_argument("--verify-cap", type=int, default=300, help="at most this many Luna verdicts per hour")
+    ap.add_argument("--ask-floor", type=float, default=0.0, help="no new thinker ask within this many seconds of the last unless the body's queue is empty or an event happened (fade, hit, camera cut, verdict); 0 = off")
     a = ap.parse_args()
     outcome_config = json.loads(Path(a.outcome).read_text()) if a.outcome else None
     if outcome_config is not None and (a.learn or a.study or a.eps or not a.store):
@@ -222,9 +227,21 @@ def main():
         if outcome_config is not None:
             from couch.agent.outcome import Outcome
             outcome = Outcome(run, env.factors, a.envs, dev, a.seed, outcome_config)
+        trigger = verifier = spawn = None
+        if a.trigger:
+            assert a.point and opts is None, "--trigger needs the thinker and replaces --options"
+            from couch.agent.trigger import Trigger
+            trigger = Trigger(a.envs, run, dev, hazard=a.hazard, seed=a.seed)
+            trigger.load()
+            pointer.trigger = True
+        if a.verify:
+            from couch.agent.chain import spawn_view as spawn
+            from couch.agent.verify import Verifier
+            verifier = Verifier(run, a.envs, cap_per_hour=a.verify_cap)
         route = Route(run, a.envs)
         out = drive(env, run, a.minutes, tokens, foot, flow, dyn, pointer, labels, learner, seed=a.seed, film=a.film, hz=0.0 if a.rt else a.hz, watch=route, save=run / "dyn.pt" if a.learn and not a.study else None, still=bool(a.still),
-                    store=store, reader=reader, study=study, ground=ground, dodge=bool(a.dodge), avoid=bool(a.avoid), samples=a.samples, support=a.support, afloat=tuple(b for b in a.afloat.split(",") if b), eps=a.eps, jitter=a.jitter, sense=sense, keep=a.keep, fast=a.fast, student=student, starm=starm, options=opts, device=a.device, outcome=outcome)
+                    store=store, reader=reader, study=study, ground=ground, dodge=bool(a.dodge), avoid=bool(a.avoid), samples=a.samples, support=a.support, afloat=tuple(b for b in a.afloat.split(",") if b), eps=a.eps, jitter=a.jitter, sense=sense, keep=a.keep, fast=a.fast, student=student, starm=starm, options=opts, device=a.device, outcome=outcome,
+                    trigger=trigger, verifier=verifier, spawn=spawn, ask_floor=a.ask_floor)
         if pointer is not None:
             earlier = json.loads((run / "answers.json").read_text()) if (run / "answers.json").exists() else []
             json.dump(earlier + pointer.answers, open(run / "answers.json", "w"), default=str)
