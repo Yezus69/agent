@@ -81,7 +81,7 @@ class Scorer:
         self.arm = [arms[i % len(arms)] for i in range(n)]
         if model is not None:
             json.dump({"arms": list(arms), "envs": {a: [i for i in range(n) if self.arm[i] == a] for a in arms}}, open(self.run / "crl_arms.json", "w"))
-        self.xa = ["A" if i % 2 == 0 else "U" for i in range(n)]
+        self.xa = ["A" if i % 4 < 2 else "U" for i in range(n)]
         json.dump({a: [i for i in range(n) if self.xa[i] == a] for a in ("A", "U")}, open(self.run / "xp_arms.json", "w"))
         g = int(round(math.sqrt(factors[0])))
         ang = lambda c: math.atan2(c // g - g // 2, c % g - g // 2)

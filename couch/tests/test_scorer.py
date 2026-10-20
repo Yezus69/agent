@@ -256,20 +256,21 @@ def blocked(tmp_path, monkeypatch, spread):
         monkeypatch.delattr(crl, "spread", raising=False)
     else:
         monkeypatch.setattr(crl, "spread", spread, raising=False)
-    n = 2
+    n = 3
     sc = Scorer(n, FACTORS, BUTTONS, ("A", "B", "Z"), tmp_path, seed=8, xp=1.0, arms=("C",), model=Ens(), tick=0)
     plan = Planner(n, Chunks(n, FACTORS, 8), 64)
     plan.score = sc
     foot, goals = body(n, [160.0, 80.0])
     for t in range(25):
-        tick(sc, plan, t, [0, 1], foot, goals, np.zeros((n, len(BUTTONS)), bool), n)
+        tick(sc, plan, t, [0, 2], foot, goals, np.zeros((2, len(BUTTONS)), bool), n)
     return sc, plan, foot, goals, [json.loads(l) for l in open(tmp_path / "experiments.jsonl")]
 
 
 def test_active_arm_draws_by_spread_with_exact_propensity(tmp_path, monkeypatch):
     sc, plan, foot, goals, xs = blocked(tmp_path, monkeypatch, lambda out: out["ens"])
-    assert json.load(open(tmp_path / "xp_arms.json")) == {"A": [0], "U": [1]}
-    a, u = [x for x in xs if x["env"] == 0][0], [x for x in xs if x["env"] == 1][0]
+    assert json.load(open(tmp_path / "xp_arms.json")) == {"A": [0, 1], "U": [2]}
+    assert Scorer(8, FACTORS, BUTTONS, ("A", "B", "Z"), tmp_path, xp=0.3).xa == list("AAUUAAUU")
+    a, u = [x for x in xs if x["env"] == 0][0], [x for x in xs if x["env"] == 2][0]
     assert a["xarm"] == "A" and not a["fallback"] and u["xarm"] == "U" and u["q"] == 1 / 48
     raw = sc.draw(plan.chunks, a["tick"], [0], (sc.ring == 22).nonzero()[0], 64, 6, "cpu")[0, 6:54]
     out = Ens().predict(None, None, foot[:1], raw[None])
@@ -281,8 +282,8 @@ def test_active_arm_draws_by_spread_with_exact_propensity(tmp_path, monkeypatch)
     q = np.zeros(48)
     q[ok] = p
     assert a["q"] == q[a["row"]] > 0 and q.max() <= 0.5 + 1e-12 and a["eligible"] == len(ok) and a["tau"] == tau
-    rows = np.fromfile(tmp_path / "plan.bin", ROW).reshape(-1, 2)
-    assert ((rows["flag"][:, 0] & ACTIVE) > 0).sum() == a["len"] and not ((rows["flag"][:, 1] & ACTIVE) > 0).any()
+    rows = np.fromfile(tmp_path / "plan.bin", ROW).reshape(-1, 3)
+    assert ((rows["flag"][:, 0] & ACTIVE) > 0).sum() == a["len"] and not ((rows["flag"][:, 2] & ACTIVE) > 0).any()
     assert sc.stats["xp_active"] == 1 and sc.stats["xp_fallback"] == 0
 
 
