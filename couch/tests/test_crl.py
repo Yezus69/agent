@@ -3,7 +3,7 @@ import json
 import numpy as np
 import torch
 
-from couch.agent.crl import CRL, Source, Windows, losses, take
+from couch.agent.crl import CRL, Source, Windows, boot, losses, spread, take
 from couch.agent.motor import Store
 
 FACT = [25] + [2] * 8
@@ -95,14 +95,45 @@ def test_with_mix_at_zero_crl_equals_dyn_and_no_input_after_t(tmp_path):
         assert not torch.equal(take(e, a), take(e3, a))
 
 
+def test_ensemble_spread_api_bootstrap_and_old_checkpoints(tmp_path):
+    torch.manual_seed(1)
+    m = CRL(FACT).eval()
+    B, S = 3, 5
+    tok3, prev, foot3 = torch.randint(-50, 50, (B, 3, 15, 20, 64), dtype=torch.int8), torch.zeros(B, 2, 9, dtype=torch.long), torch.rand(B, 3, 5) * 100
+    futs = torch.randint(0, 2, (B, S, 20, 9))
+    out = m.predict(tok3, prev, foot3, futs)
+    assert out["ens"].shape == (B, S, 4, 2, 2) and spread(out).shape == (B, S) and (spread(out) > 0).all()
+    e = out["ens"][0, 0]
+    want = torch.stack([(e[i] - e[j]).norm(dim=-1) for i in range(4) for j in range(4) if i != j]).mean()
+    assert torch.allclose(spread(out)[0, 0], want, atol=1e-4)
+    sd = {k: v for k, v in m.state_dict().items() if not k.startswith("ens.")}
+    torch.save({"crl": sd, "factors": FACT, "belief": True}, tmp_path / "old.pt")
+    old = CRL.load(tmp_path / "old.pt")
+    assert old.ens is None and spread(old.predict(tok3, prev, foot3, futs)) is None
+    assert torch.equal(old.predict(tok3, prev, foot3, futs)["pix"], out["pix"])
+    m.save(tmp_path / "new.pt")
+    assert CRL.load(tmp_path / "new.pt").ens is not None
+    a, b = boot(7, 3, np.arange(1000)), boot(7, 3, np.arange(1000))
+    assert np.array_equal(a, b) and 0.4 < a.mean() < 0.6 and (a[:100] == a[0]).all() and not np.array_equal(a[:, 0], a[:, 1])
+
+
+def test_xp_arm_keeps_only_that_arms_bodies(tmp_path):
+    st = fake(tmp_path)
+    json.dump({"A": [2, 4], "U": [3]}, open(tmp_path / "xp_arms.json", "w"))
+    assert list(zip(*Source(st, arm="A").ev["xp"])) == [(40, 2)]
+    assert len(Source(st, arm="U").ev["xp"][0]) == 0 and len(Source(st).ev["xp"][0]) == 1
+
+
 def test_losses_are_finite_and_layout_without_labels_masks_foot(tmp_path):
     w = Windows([fake(tmp_path)], ctx=12, warm=4, anchors=2, seed=3, threads=2)
     bt = w.batch(2)
     m = CRL(FACT).train()
     l = losses(m, bt)
     assert all(torch.isfinite(v) for v in l.values())
+    g = torch.autograd.grad(l["ens"], [p for k, p in m.named_parameters() if not k.startswith("ens.")], allow_unused=True)
+    assert all(x is None for x in g) and float(l["ens"]) > 0
     bt["labels"][:] = False
     l = losses(m, bt)
-    assert float(l["foot"]) == 0 and float(l["sup"]) == 0 and float(l["reach"]) == 0
+    assert float(l["foot"]) == 0 and float(l["sup"]) == 0 and float(l["reach"]) == 0 and float(l["ens"]) == 0
     m0 = CRL(FACT, belief=False).train()
     assert all(torch.isfinite(v) for v in losses(m0, bt).values())
