@@ -266,3 +266,87 @@ def test_funnel_f5():
     tot = res["arms"]["all"]["total"]
     assert res["bodies"] == 12 and tot["body_h"] == 30.0
     assert tot["zone_t"] == 384 and tot["pounds"] == 0 and tot["post_t"] == 30 and tot["stars"] == 0 and tot["deaths"] == 56
+
+
+class Pro:
+    answers = []
+
+    def __init__(self, n):
+        self.n, self.tok3 = n, None
+
+    def __call__(self, tick, ready, free):
+        return [None] * self.n
+
+    def drop(self, i):
+        pass
+
+
+class Judge:
+    def __init__(self):
+        self.calls, self.out = [], []
+
+    def life(self, i, ticks, phrases):
+        self.calls.append((len(self.calls) + 1, int(i), list(ticks), list(phrases)))
+        return len(self.calls)
+
+    def results(self):
+        out, self.out = self.out, []
+        return out
+
+
+def test_chain_life_path(tmp_path):
+    from couch.agent.chain import ChainPointer
+    torch.manual_seed(0)
+    net = Student(**CFG)
+    with torch.no_grad():
+        net.edge[2].bias[:2] = -50.0
+    torch.save({"net": net.state_dict(), "cfg": CFG}, tmp_path / "student.pt")
+    wps = [{"id": f"w{k}", "phrase": ph, "variants": [], "expect": "", "program": None, "cycles": 1, "timeout_s": 60} for k, ph in enumerate(("the plank", "the lift", "the post"))]
+    (tmp_path / "chain.json").write_text(json.dumps({"objective": "star", "waypoints": wps, "written": "now", "source": "thinker"}))
+    n = 4
+    p = make(tmp_path, arms(n), mb=32, lag=2)
+    c = ChainPointer(tmp_path / "chain.json", n, Pro(n), (240, 320), words=Words(), log=tmp_path, student=p.sft, buttons=("A", "B", "Z"), factors=[25, 2, 2, 2])
+    c.policy, c.verifier = p, Judge()
+    judge, tick, rng = c.verifier, 0, np.random.default_rng(0)
+
+    def run(ticks):
+        nonlocal tick
+        for _ in range(ticks):
+            c.tok3 = torch.from_numpy(rng.integers(-30, 31, (n, 3, 15, 20, 8)).astype(np.int8))
+            c.foot3 = torch.from_numpy(rng.uniform(0, 300, (n, 3, 5)).astype(np.float32))
+            out = c(tick, np.ones(n, bool))
+            assert all(o is None or o[0] in ("goal", "program") for o in out)
+            tick += 1
+
+    for life in range(12):
+        c.tick = tick
+        for i in range(n):
+            c.enter(i, 1.0)
+        run(60)
+        c.tick = tick
+        for i in range(n):
+            c.advance(i, "test")
+        run(60)
+        c.tick = tick
+        for i in range(n):
+            c.leave(i, "fade")
+        for cid, i, ticks, phrases in judge.calls[-n:]:
+            assert phrases == ["the plank", "the lift"] and len(ticks) == 16 and ticks[0] == tick - 120 and ticks[-1] == tick
+            first = tick - 90 if (life + i) % 3 == 0 else tick - 30
+            verdict = "abstain" if life == 0 and i == 0 else "achieved"
+            judge.out.append((cid, i, "life", verdict, {"reached": [True, False], "first_tick": [first, -1], "abstain": [verdict == "abstain"] * 2}))
+        judge.out.append((999, 0, "star", "failed", {}))
+        assert c.verdicts(judge.results()) == [(999, 0, "star", "failed", {})]
+        while p.learn():
+            pass
+    rows = [json.loads(x) for x in open(tmp_path / "practice" / "segments.jsonl")]
+    assert len(rows) == 2 * n * 12 - 2 - sum(len(p.pending[a]) for a in "LP")
+    for r in rows:
+        assert r["r"] == float(r["key"] == "w0" and (r["t0"] // 120 + r["body"]) % 3 == 0)
+        assert r["live"] == r["n"] > 0 and r["t1"] - r["t0"] == 60
+    assert p.count["L"]["abandoned"] == 2 and not c.lives
+    assert p.rounds > 0 and p.updates["L"] == p.updates["P"]
+    L, P = [r for r in rows if r["arm"] == "L"], [r for r in rows if r["arm"] == "P"]
+    assert all(r["used"] == r["a"] for r in L) and any(r["a"] != 0 for r in L)
+    assert any(r["used"] != r["a"] for r in P)
+    assert c.stats()["practice_L_released"] == len(L)

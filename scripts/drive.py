@@ -127,6 +127,9 @@ def main():
     ap.add_argument("--hazard", type=float, default=1 / 15, help="the trigger's firing probability per tick inside a window while its learned head is not trusted")
     ap.add_argument("--verify", type=int, default=0, help="Luna judges claims: every firing, and every fade while a body was in a course (a star or a death)")
     ap.add_argument("--verify-cap", type=int, default=300, help="at most this many Luna verdicts per hour")
+    ap.add_argument("--life-cap", type=int, default=200, help="at most this many Luna life verdicts per hour (separate from --verify-cap)")
+    ap.add_argument("--practice", type=int, default=0, help="the chain's step student learns from the verifier's judgment of each course life (one Luna call per life: which chain phrases were reached, and when): GRPO over waypoint segments, bodies alternate arm L (real advantages) and P (yoked placebo); needs --chain-mode student and --verify 1")
+    ap.add_argument("--practice-dev", default="cuda:1", help="the practice learner's device (the acting copy is on --device)")
     ap.add_argument("--ask-floor", type=float, default=0.0, help="no new thinker ask within this many seconds of the last unless the body's queue is empty or an event happened (fade, hit, camera cut, verdict); 0 = off")
     a = ap.parse_args()
     outcome_config = json.loads(Path(a.outcome).read_text()) if a.outcome else None
@@ -154,7 +157,7 @@ def main():
     buttons = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
     gpus = tuple(int(g) for g in a.gpus.split(","))
     env = RtFleet(a.envs, run / "sims", a.seed, tick_hz=a.hz, buttons=buttons, gpus=gpus) if a.rt else make(a.envs, run / "sims", a.seed, shards=min(8, a.envs), buttons=buttons, gpus=gpus)
-    s2 = route = ground = writer = outcome = trigger = verifier = None
+    s2 = route = ground = writer = outcome = trigger = verifier = practice = None
     try:
         tokens = Tokens().to(dev)
         tokens.load_state_dict({k[7:]: v for k, v in torch.load(a.tokens, map_location="cpu", weights_only=False)["net"].items() if k.startswith("tokens.")})
@@ -255,7 +258,19 @@ def main():
             pointer.trigger = True
         if a.verify:
             from couch.agent.verify import Verifier
-            verifier = Verifier(run, a.envs, cap_per_hour=a.verify_cap)
+            verifier = Verifier(run, a.envs, cap_per_hour=a.verify_cap, life_cap=a.life_cap)
+        if a.practice:
+            assert a.chain and a.chain_mode == "student" and verifier is not None, "--practice needs --chain, --chain-mode student and --verify 1"
+            from couch.agent.practice import Practice
+            arms = ["L" if i % 2 == 0 else "P" for i in range(a.envs)]
+            json.dump({"arms": ["L", "P"], "envs": {k: [i for i in range(a.envs) if arms[i] == k] for k in ("L", "P")}}, open(run / "arms.json", "w"))
+            practice = Practice(a.student or STUDENT, pointer.words, run, a.envs, arms, a.device, a.practice_dev, seed=a.seed)
+            if practice.load():
+                for sid in list(practice.segs):
+                    practice.close(sid, None, 0)
+            pointer.policy, pointer.verifier, raw = practice, verifier, verifier.results
+            verifier.results = lambda: pointer.verdicts(raw())
+            practice.start()
         route = Route(run, a.envs)
         out = drive(env, run, a.minutes, tokens, foot, flow, dyn, pointer, labels, learner, seed=a.seed, film=a.film, hz=0.0 if a.rt else a.hz, watch=route, save=run / "dyn.pt" if a.learn and not a.study else None, still=bool(a.still),
                     store=store, reader=reader, study=study, ground=ground, dodge=bool(a.dodge), avoid=bool(a.avoid), samples=a.samples, support=a.support, afloat=tuple(b for b in a.afloat.split(",") if b), eps=a.eps, jitter=a.jitter, sense=sense, keep=a.keep, fast=a.fast, student=student, starm=starm, options=opts, device=a.device, outcome=outcome,
@@ -279,6 +294,9 @@ def main():
             writer.close()
         if trigger is not None:
             trigger.close()
+        if practice is not None:
+            practice.stop()
+            practice.save()
         if verifier is not None:
             verifier.close()
 

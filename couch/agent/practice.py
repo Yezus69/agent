@@ -92,7 +92,7 @@ class Ring:
 
 
 class Practice:
-    top, eps, clip, window, floor, kl_target, lag, block, cap, mb, steps, epochs, lr, beta0, temp = 16, 0.1, 0.2, 64, 0.1, 0.03, 32, 18000, 1 << 16, 512, 2, 2, 1e-5, 0.1, 1.0
+    top, eps, clip, window, floor, kl_target, lag, block, cap, mb, steps, epochs, lr, beta0, temp = 16, 0.1, 0.2, 64, 0.1, 0.1, 32, 18000, 1 << 16, 512, 2, 2, 1e-5, 0.1, 1.0
 
     def __init__(self, student_path, words, run, n, arms, act_dev, learn_dev, seed=0):
         self.words, self.n, self.act_dev, self.learn_dev = words, n, torch.device(act_dev), torch.device(learn_dev)
@@ -110,7 +110,7 @@ class Practice:
         self.ring = {a: Ring(self.dir / a, self.cap, shape, self.top) for a in self.arms}
         self.beta = {a: self.beta0 for a in self.arms}
         self.version, self.updates = {a: 0 for a in self.arms}, {a: 0 for a in self.arms}
-        self.open = {i: None for i in range(n)}
+        self.on, self.segs = {i: None for i in range(n)}, {}
         self.groups = {a: {} for a in self.arms}
         self.pending, self.pool, self.cur = {a: [] for a in self.arms}, {a: [] for a in self.arms}, {a: -1 for a in self.arms}
         self.phrases, self.index, self.emb = [], {}, torch.zeros(0, 256)
@@ -143,6 +143,7 @@ class Practice:
         xy, lp = np.zeros((m, 2), np.float32), np.zeros(m, np.float32)
         extra = {"cell": np.zeros(m, np.int64), "jump": np.zeros(m, bool), "done": np.zeros(m, np.float32), "conf": np.zeros(m, np.float32), "version": np.zeros(m, np.int64)}
         with self.lock:
+            self.tick = max(self.tick, int(tick))
             ph = self.embed(phrases)
             emb = self.emb[torch.as_tensor(ph)]
         for a in self.arms:
@@ -167,42 +168,42 @@ class Practice:
                 sm = cell.float().softmax(1).view(-1, 1, 15, 20)
                 conf = (F.avg_pool2d(sm, 5, 1, 2).flatten(1) * 25).gather(1, ct[:, None])[:, 0].cpu().numpy()
                 r = self.ring[a]
-                segs = [self.open[i]["id"] if self.open[i] is not None else -1 for i in idx[sel]]
+                segs = [self.on[i] if self.on[i] is not None else -1 for i in idx[sel]]
                 s = r.put(t3.cpu().numpy(), foot=f3.cpu().numpy(), ph=ph[sel], cell=c, top=top.cpu().numpy(), jump=jb, lp=l, ver=ver, seg=segs, body=idx[sel], tick=tick)
                 for k, i in enumerate(idx[sel]):
-                    if self.open[i] is not None:
-                        self.open[i]["serials"].append(int(s[k]))
+                    if self.on[i] is not None:
+                        self.segs[self.on[i]]["serials"].append(int(s[k]))
                 self.count[a]["decisions"] += len(sel)
             xy[sel] = np.stack([c % 20 * CELL + CELL / 2, c // 20 * CELL + CELL / 2], 1)
             lp[sel] = l
             extra["cell"][sel], extra["jump"][sel], extra["done"][sel], extra["conf"][sel], extra["version"][sel] = c, jb, torch.sigmoid(done.float()).cpu().numpy(), conf, ver
         return xy, lp, extra
 
-    def segment(self, i, tick, event, reward=None, key=None):
+    def open(self, i, tick, key):
         a = self.arm[i]
         if a not in self.arms:
-            return
-        if event not in ("start", "end"):
-            raise ValueError(f"segment event {event!r}")
+            return None
         with self.lock:
             self.tick = max(self.tick, int(tick))
-            if event == "start":
-                if key is None:
-                    raise ValueError("segment start needs the waypoint key")
-                if self.open[i] is not None:
-                    self.count[a]["abandoned"] += 1
-                self.open[i] = {"id": self.sid, "body": int(i), "key": str(key), "t0": int(tick), "serials": []}
-                self.sid += 1
-                return
-            s, self.open[i] = self.open[i], None
+            sid, self.sid = self.sid, self.sid + 1
+            self.segs[sid], self.on[i] = {"id": sid, "body": int(i), "key": str(key), "t0": int(tick), "serials": []}, sid
+            return sid
+
+    def close(self, sid, reward, end_tick):
+        with self.lock:
+            s = self.segs.pop(sid, None)
             if s is None:
                 return
-            if reward is None:
+            a = self.arm[s["body"]]
+            if self.on[s["body"]] == sid:
+                self.on[s["body"]] = None
+            if reward is None or not s["serials"]:
                 self.count[a]["abandoned"] += 1
                 return
+            self.tick = max(self.tick, int(end_tick))
             g = self.groups[a].setdefault(s["key"], deque(maxlen=self.window))
             g.append(float(reward))
-            s |= {"t1": int(tick), "r": float(reward), "a": float((reward - np.mean(g)) / max(np.std(g), self.floor)), "block": int(tick) // self.block}
+            s |= {"t1": int(end_tick), "r": float(reward), "a": float((reward - np.mean(g)) / max(np.std(g), self.floor)), "block": self.tick // self.block}
             if s["block"] != self.cur[a]:
                 self.flush(a)
                 self.cur[a] = s["block"]
@@ -211,6 +212,20 @@ class Practice:
             self.count[a]["ended"] += 1
             while len(self.pending[a]) > self.lag:
                 self.release(a, self.pending[a].pop(0))
+
+    def segment(self, i, tick, event, reward=None, key=None):
+        if event not in ("start", "end"):
+            raise ValueError(f"segment event {event!r}")
+        if self.arm[i] not in self.arms:
+            return
+        if event == "start":
+            if key is None:
+                raise ValueError("segment start needs the waypoint key")
+            if self.on[i] is not None:
+                self.close(self.on[i], None, tick)
+            self.open(i, tick, key)
+        elif self.on[i] is not None:
+            self.close(self.on[i], reward, tick)
 
     def draw(self, a, s):
         own = [k for k, (sid, _) in enumerate(self.pool[a]) if sid == s["id"]]
@@ -390,7 +405,7 @@ class Practice:
     def state(self):
         return {"arms": self.arm, "net": {a: self.net[a].state_dict() for a in self.arms}, "actor": {a: self.actor[a].state_dict() for a in self.arms},
                 "opt": {a: self.opt[a].state_dict() for a in self.arms}, "beta": self.beta, "version": self.version, "updates": self.updates,
-                "ring": {a: self.ring[a].state() for a in self.arms}, "open": self.open, "groups": {a: {k: list(g) for k, g in v.items()} for a, v in self.groups.items()},
+                "ring": {a: self.ring[a].state() for a in self.arms}, "on": self.on, "segs": self.segs, "groups": {a: {k: list(g) for k, g in v.items()} for a, v in self.groups.items()},
                 "pending": self.pending, "pool": self.pool, "cur": self.cur, "phrases": self.phrases, "emb": self.emb,
                 "rng": self.rng.bit_generator.state, "lrng": self.lrng.bit_generator.state, "sid": self.sid, "rounds": self.rounds, "tick": self.tick,
                 "count": self.count, "hist": list(self.hist)}
@@ -417,7 +432,7 @@ class Practice:
                 self.opt[a].load_state_dict(st["opt"][a])
                 self.count[a] = st["count"][a]
                 self.count[a]["lost_rows"] += self.ring[a].load(st["ring"][a])
-            self.beta, self.version, self.updates, self.open = st["beta"], st["version"], st["updates"], st["open"]
+            self.beta, self.version, self.updates, self.on, self.segs = st["beta"], st["version"], st["updates"], st["on"], st["segs"]
             self.groups = {a: {k: deque(g, maxlen=self.window) for k, g in v.items()} for a, v in st["groups"].items()}
             self.pending, self.pool, self.cur, self.phrases, self.emb = st["pending"], st["pool"], st["cur"], st["phrases"], st["emb"]
             self.index = {p: k for k, p in enumerate(self.phrases)}
