@@ -226,16 +226,17 @@ class Scorer:
 
     def active(self, i, tok3, prev, foot3, cand, goal):
         from couch.agent import crl
-        if self.xb.model is None or not hasattr(crl, "spread"):
+        if self.xb.model is None or not hasattr(crl, "spread_rows"):
             return None, {}
+        b = self.xb.state([i], cand.device)
         with torch.no_grad():
-            out = self.xb.model.predict(tok3, prev, foot3, cand[None], self.xb.state([i], cand.device))
             try:
-                s = crl.spread(out)
+                s = crl.spread_rows(self.xb.model, tok3, prev, foot3, cand[None], b)
             except (KeyError, AttributeError):
                 s = None
             if s is None:
                 return None, {}
+            out = self.xb.model.predict(tok3, prev, foot3, cand[None], b)
             g, ks = goal[:, None, None], torch.tensor(self.plan.ks, device=cand.device)
             stand = out["saw"][..., 0]
             dist = stand * (out["pix"] - g).norm(dim=-1) + (1 - stand) * (foot3[:, -1, None, None, :2] - g).norm(dim=-1)

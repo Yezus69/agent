@@ -253,9 +253,9 @@ class Ens(Lift):
 def blocked(tmp_path, monkeypatch, spread):
     from couch.agent import crl
     if spread is None:
-        monkeypatch.delattr(crl, "spread", raising=False)
+        monkeypatch.delattr(crl, "spread_rows", raising=False)
     else:
-        monkeypatch.setattr(crl, "spread", spread, raising=False)
+        monkeypatch.setattr(crl, "spread_rows", spread, raising=False)
     n = 3
     sc = Scorer(n, FACTORS, BUTTONS, ("A", "B", "Z"), tmp_path, seed=8, xp=1.0, arms=("C",), model=Ens(), tick=0)
     plan = Planner(n, Chunks(n, FACTORS, 8), 64)
@@ -267,7 +267,7 @@ def blocked(tmp_path, monkeypatch, spread):
 
 
 def test_active_arm_draws_by_spread_with_exact_propensity(tmp_path, monkeypatch):
-    sc, plan, foot, goals, xs = blocked(tmp_path, monkeypatch, lambda out: out["ens"])
+    sc, plan, foot, goals, xs = blocked(tmp_path, monkeypatch, lambda m, tok3, prev, foot3, futs, b: m.predict(tok3, prev, foot3, futs, b)["ens"])
     assert json.load(open(tmp_path / "xp_arms.json")) == {"A": [0, 1], "U": [2]}
     assert Scorer(8, FACTORS, BUTTONS, ("A", "B", "Z"), tmp_path, xp=0.3).xa == list("AAUUAAUU")
     a, u = [x for x in xs if x["env"] == 0][0], [x for x in xs if x["env"] == 2][0]
@@ -292,8 +292,8 @@ def test_active_arm_falls_back_to_uniform_without_spread(tmp_path, monkeypatch):
     a = [x for x in xs if x["env"] == 0][0]
     assert a["xarm"] == "A" and a["fallback"] and a["q"] == 1 / 48 and sc.stats["xp_fallback"] == 1 and sc.stats["xp_active"] == 0
 
-    def old(out):
-        raise KeyError("ens")
+    def old(m, tok3, prev, foot3, futs, b):
+        return None
     (tmp_path / "old").mkdir()
     sc, _, _, _, xs = blocked(tmp_path / "old", monkeypatch, old)
     assert [x for x in xs if x["env"] == 0][0]["fallback"] and sc.stats["xp_fallback"] == 1
@@ -319,7 +319,7 @@ def test_lineage_model_scores_experiments_with_its_own_ring(tmp_path, monkeypatc
     import os
     import time
     import couch.agent.crl as crlmod
-    monkeypatch.setattr(crlmod, "spread", lambda out: out["ens"], raising=False)
+    monkeypatch.setattr(crlmod, "spread_rows", lambda m, tok3, prev, foot3, futs, b: m.predict(tok3, prev, foot3, futs, b)["ens"], raising=False)
     live, ck, xp = Lift(), tmp_path / "live.pt", tmp_path / "xpA.pt"
     ck.write_bytes(b"a")
     n = 2
