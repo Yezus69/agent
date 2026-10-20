@@ -8,7 +8,7 @@ import torch
 from couch.agent.motor import H
 
 ROW = np.dtype([("tick", "<i4"), ("i", "<i2"), ("flag", "u1"), ("allow", "u1"), ("cell", "u1"), ("gx", "<f2"), ("gy", "<f2"), ("sum", "<i8")])
-FORCED, XP, COMMIT, ACTIVE = 1, 2, 4, 8
+FORCED, XP, COMMIT, ACTIVE, CONTROL = 1, 2, 4, 8, 16
 
 
 def family(nact):
@@ -92,9 +92,9 @@ class Scorer:
         self.planned, self.forced, self.pick, self.eleft = np.zeros(n, bool), np.zeros(n, bool), np.full(n, -1), np.zeros(n, int)
         self.cell, self.allow, self.goal, self.sum = np.zeros(n, np.uint8), np.zeros(n, np.uint8), np.zeros((n, 2), np.float32), np.zeros(n, np.int64)
         self.gh, self.hn, self.seen, self.lastg, self.lastxp = np.zeros((n, 11)), np.zeros(n, int), np.full(n, -10 ** 9), np.zeros((n, 2), np.float32), np.full(n, -10 ** 9)
-        self.rc, self.rl, self.rp, self.rk, self.ra = [None] * n, np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool)
+        self.rc, self.rl, self.rp, self.rk, self.ra = [None] * n, np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int)
         self.perm, self.futs, self.raw, self.mem = None, None, None, None
-        self.stats = {"xp_asks": 0, "xp": 0, "xp_ticks": 0, "xp_full": 0, "xp_cut": 0, "xp_active": 0, "xp_fallback": 0} | ({"crl_plans": 0, "commit": 0, "commit_ticks": 0, "commit_full": 0, "commit_cut": 0, "reloads": 0} if model is not None else {})
+        self.stats = {"xp_asks": 0, "xp": 0, "xp_ticks": 0, "xp_full": 0, "xp_cut": 0, "xp_active": 0, "xp_fallback": 0, "xp_control": 0} | ({"crl_plans": 0, "commit": 0, "commit_ticks": 0, "commit_full": 0, "commit_cut": 0, "reloads": 0} if model is not None else {})
 
     def chunk(self, m, k):
         dev = m.device
@@ -213,14 +213,17 @@ class Scorer:
                     q = np.full(self.m, 1.0 / self.m)
                     self.stats["xp_fallback"] += self.xa[i] == "A"
                 r = int(self.rng.choice(self.m, p=q))
-                c = self.raw[j, r]
-                on = c[:, 1:].any(-1).cpu().numpy()
-                L = int(np.flatnonzero(on)[-1]) + 3
-                self.rc[i], self.rl[i], self.rp[i], self.rk[i], self.ra[i] = c, L, 0, XP, bool(info)
+                c = self.raw[j, r].clone()
+                L = int(np.flatnonzero(c[:, 1:].any(-1).cpu().numpy())[-1]) + 3
+                ctl = bool(self.rng.random() < 0.5)
+                if ctl:
+                    c[:, 1:] = 0
+                self.rc[i], self.rl[i], self.rp[i], self.rk[i], self.ra[i] = c, L, 0, XP, (ACTIVE if info else 0) | (CONTROL if ctl else 0)
                 futs[j, -1], d[j, -1] = c, -float("inf")
                 self.stats["xp"] += 1
                 self.stats["xp_active"] += bool(info)
-                self.log({"kind": "xp", "env": int(i), "tick": self.tick, "family": int(self.mem[j, r]), "row": r, "p": self.xp, "q": float(q[r]), "arm": self.arm[i], "xarm": self.xa[i],
+                self.stats["xp_control"] += ctl
+                self.log({"kind": "xp", "env": int(i), "tick": self.tick, "family": int(self.mem[j, r]), "row": r, "p": self.xp, "q": float(q[r]), "control": ctl, "pc": float(q[r]) * 0.5, "arm": self.arm[i], "xarm": self.xa[i],
                           "fallback": self.xa[i] == "A" and not info, "len": L, "gap": round(float(gap), 1)} | {k: v[r] if k == "s" else v for k, v in info.items()})
         return d
 
@@ -261,7 +264,7 @@ class Scorer:
             L = torch.where(on.any(1), H + 2 - on.flip(1).float().argmax(1), 0).cpu().numpy()
             for j, l in zip(st, L):
                 if l:
-                    self.rc[idx[j]], self.rl[idx[j]], self.rp[idx[j]], self.rk[idx[j]] = c[st.index(j)], int(l), 0, COMMIT
+                    self.rc[idx[j]], self.rl[idx[j]], self.rp[idx[j]], self.rk[idx[j]], self.ra[idx[j]] = c[st.index(j)], int(l), 0, COMMIT, 0
                     self.stats["commit"] += 1
         on = self.eleft[idx] > 0
         self.forced[idx] = on
@@ -288,7 +291,7 @@ class Scorer:
             k, name = self.rk[i], "xp" if self.rk[i] == XP else "commit"
             ok = self.planned[i] and (pads[i] == self.rc[i][self.rp[i]].cpu().numpy()).all()
             if ok and (k == XP or self.rp[i]):
-                flag[i] |= k | (ACTIVE if self.ra[i] else 0)
+                flag[i] |= k | self.ra[i]
                 self.stats[name + "_ticks"] += 1
             self.rp[i] += ok
             if self.rp[i] >= self.rl[i] or not ok or done[i] or cut[i]:

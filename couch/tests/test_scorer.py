@@ -4,7 +4,7 @@ import numpy as np
 import torch
 
 from couch.agent.motor import H, Chunks, Planner
-from couch.agent.scorer import ACTIVE, COMMIT, ROW, XP, Scorer, checksum, family, temper
+from couch.agent.scorer import ACTIVE, COMMIT, CONTROL, ROW, XP, Scorer, checksum, family, temper
 
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
 FACTORS = [25] + [2] * len(BUTTONS)
@@ -106,6 +106,8 @@ def test_blocked_body_runs_one_committed_experiment(tmp_path):
     assert [x["tick"] for x in xs if x["env"] == 0] == [10, 40] and all(x["kind"] == "xp" and x["p"] == 1.0 for x in xs)
     x = xs[0]
     c, L = sc.chunk(torch.tensor([x["family"]]), (sc.ring == 22).nonzero()[0])
+    if x["control"]:
+        c[..., 1:] = 0
     got = np.stack([s[0] for s in sent[10:10 + x["len"]]])
     assert np.array_equal(got, c[0, :x["len"]].numpy())
     rows = np.fromfile(tmp_path / "plan.bin", ROW).reshape(-1, n)
@@ -271,7 +273,7 @@ def test_active_arm_draws_by_spread_with_exact_propensity(tmp_path, monkeypatch)
     assert json.load(open(tmp_path / "xp_arms.json")) == {"A": [0, 1], "U": [2]}
     assert Scorer(8, FACTORS, BUTTONS, ("A", "B", "Z"), tmp_path, xp=0.3).xa == list("AAUUAAUU")
     a, u = [x for x in xs if x["env"] == 0][0], [x for x in xs if x["env"] == 2][0]
-    assert a["xarm"] == "A" and not a["fallback"] and u["xarm"] == "U" and u["q"] == 1 / 48
+    assert a["xarm"] == "A" and not a["fallback"] and u["xarm"] == "U" and u["q"] == 1 / 48 and a["pc"] == a["q"] * 0.5 and u["pc"] == 1 / 96
     raw = sc.draw(plan.chunks, a["tick"], [0], (sc.ring == 22).nonzero()[0], 64, 6, "cpu")[0, 6:54]
     out = Ens().predict(None, None, foot[:1], raw[None])
     s, dist = out["ens"][0].numpy(), (out["pix"][0] - goals[0]).norm(dim=-1)
@@ -347,3 +349,28 @@ def test_lineage_model_scores_experiments_with_its_own_ring(tmp_path, monkeypatc
     xs = [json.loads(l) for l in open(tmp_path / "experiments.jsonl")]
     a = [x for x in xs if x.get("env") == 0 and x["tick"] >= 30]
     assert a and not a[0]["fallback"] and a[0]["q"] <= 0.5 and sc.xb.len == 40 and sc.live.len == 70 and lineage.seen
+
+
+def test_paired_control_strips_only_the_buttons_in_both_arms(tmp_path, monkeypatch):
+    from couch.agent import crl
+    monkeypatch.setattr(crl, "spread_rows", lambda m, tok3, prev, foot3, futs, b: m.predict(tok3, prev, foot3, futs, b)["ens"], raising=False)
+    n = 4
+    sc = Scorer(n, FACTORS, BUTTONS, ("A", "B", "Z"), tmp_path, seed=11, xp=1.0, arms=("C",), model=Ens())
+    plan = Planner(n, Chunks(n, FACTORS, 11), 64)
+    plan.score = sc
+    foot, goals = body(n, [160.0, 80.0])
+    sent = [tick(sc, plan, t, list(range(n)), foot, goals, np.zeros((n, len(BUTTONS)), bool), n) for t in range(600)]
+    xs = [json.loads(l) for l in open(tmp_path / "experiments.jsonl")]
+    assert sc.xa == list("AAUU") and {(x["xarm"], x["control"]) for x in xs} == {("A", True), ("A", False), ("U", True), ("U", False)}
+    assert all(x["pc"] == x["q"] * 0.5 and (x["q"] == 1 / 48) == (x["xarm"] == "U") for x in xs)
+    assert 0.3 < np.mean([x["control"] for x in xs]) < 0.7 and sc.stats["xp_control"] == sum(x["control"] for x in xs)
+    rows = np.fromfile(tmp_path / "plan.bin", ROW).reshape(-1, n)
+    k = (sc.ring == 22).nonzero()[0]
+    for x in xs:
+        t, i, L = x["tick"], x["env"], x["len"]
+        raw = sc.draw(plan.chunks, t, [i], k, 64, 6, "cpu")[0, 6 + x["row"], :L].numpy()
+        got = np.stack([s[i] for s in sent[t:t + L]])
+        assert np.array_equal(got[:, 0], raw[:, 0]) and raw[:, 1:].any()
+        assert np.array_equal(got[:, 1:], np.zeros_like(raw[:, 1:]) if x["control"] else raw[:, 1:])
+        f = rows["flag"][t:t + L, i]
+        assert ((f & CONTROL) > 0).all() == x["control"] and ((f & ACTIVE) > 0).all() == (x["xarm"] == "A") and ((f & XP) > 0).all()
