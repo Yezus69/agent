@@ -323,6 +323,8 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
         outcome.start()
     start = np.array(start_pad(env.factors))
     pads, hist = np.tile(start, (n, 1)), np.tile(start, (2, n, 1))
+    remap = getattr(env, "remap", None)
+    ahist = hist.copy()
     tok3 = foot3 = None
     goal, has, close, left = torch.zeros(n, 2, device=dev), np.zeros(n, bool), np.zeros(n, int), np.zeros(n, int)
     psi, frame, lift, ring = torch.zeros(n, dyn.h0.out_features, device=dev), np.zeros(n, bool), np.zeros(n, bool), Ring(n, dev)
@@ -446,6 +448,11 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
             pads[d] = start
             hist[1] = pads
             env.send(pads)
+            if remap is not None:
+                from couch.adapter.remap import apply as remapped
+                ahist[1] = remapped(pads, remap.maps, remap.abz)
+            else:
+                ahist[1] = pads
             if outcome is not None:
                 outcome.submitted(pads, env.late_actions() if hasattr(env, "late_actions") else np.zeros(n, bool), env.submitted_sequences() if hasattr(env, "submitted_sequences") else None)
                 if hasattr(env, "executed_actions"):
@@ -488,7 +495,8 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                 f = foot(tok3, torch.from_numpy(frames).to(dev))
                 foot3 = f[:, None].repeat(1, 3, 1) if foot3 is None else torch.where(dm[:, None, None], f[:, None], torch.cat([foot3[:, 1:], f[:, None]], 1))
                 prev = torch.as_tensor(hist.transpose(1, 0, 2), device=dev)
-                moved, vis = flow.carry(torch.cat([goal[:, None], asks.pts, gk.pts, haz, qpt[:, None]] + ([tpt[:, None]] if trigger is not None else []), 1), tok3[:, 1], tok3[:, 2], prev)
+                phys = torch.as_tensor(ahist.transpose(1, 0, 2), device=dev) if remap is not None else prev
+                moved, vis = flow.carry(torch.cat([goal[:, None], asks.pts, gk.pts, haz, qpt[:, None]] + ([tpt[:, None]] if trigger is not None else []), 1), tok3[:, 1], tok3[:, 2], phys)
                 goal, haz, qpt = moved[:, 0], moved[:, 601:609], moved[:, 609]
                 if trigger is not None:
                     tpt = moved[:, 610]
@@ -942,7 +950,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                                 fh.write(json.dumps({"kind": "check", "mid": mid, "stage": stage, "yes": yes}) + "\n")
                 wasprog &= prog.active()
                 if labels is not None:
-                    labels.step(flow, tok3, prev, f, torch.as_tensor(new, device=dev), torch.as_tensor(d, device=dev))
+                    labels.step(flow, tok3, phys, f, torch.as_tensor(new, device=dev), torch.as_tensor(d, device=dev))
                     if store is not None:
                         count = None
                         if reader is not None:
@@ -960,7 +968,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                 rec.close(i, {"ticks": int(tick), "piece": True})
             for i in range(n):
                 rec.add(i, tick, "", new[i], jp[i])
-            hist = np.stack([hist[1], new])
+            hist, ahist = np.stack([hist[1], new]), np.stack([ahist[1], new])
             pads = new
             tick += 1
             if hz:
