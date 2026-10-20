@@ -152,6 +152,14 @@ gate (0.988 vs 0.918) leaked post-outcome pads and the afloat mask into the "exe
 fleets (x2) lose bodies to Lakitu's opening dialog (no A on land): let experiments vary buttons at a known rate.
 
 ## Credit and learners
+- **The same TD progress value on Luna whole-life labels and Luna's 4-landmark route (S3 x3C/x3D, 10-20 12:00-16:00, ~1% of a
+  Codex week)** - Luna's route (bridge, fence at the bridge top, post, star) fixed the triple-named bridge: old hands on it 4.0 vs
+  4.1 verified arrivals per course-hour (no gain). Luna life labels: fence 1.00 precision (recall 0.23), bridge 0.68, post never
+  reached; ~10 calls/min account cap, so ~1% of play gets labels; ~150 arrival labels in all. Trainer hung 40 min on a hardcoded
+  place count; the held-out gate had 0 held-out arrivals. Live P vs C (0.9 h): 3.1 vs 3.3 arrivals per course-hour, course
+  time 6.5 vs 9.9 h, post ticks 12 vs 38, the pound program never fired in either arm (Mario never on top). Why: ~150
+  positives cannot teach a value which 2 s move helps; it learns where the body is. Revisit only with a progress signal on
+  every frame of every body (not a rate-capped judge) and a post skill that ever fires.
 - **TD progress value on the world model's predicted state, labels from local-Qwen place calls (S3 x3B, 10-20 09:00-11:45, ~2.5 h
   build + 0.9 h live, zero paid calls)** - pv(s, g) on CRL states and on rollout states after a candidate chunk, TD on Qwen place labels
   of the agent's own filmed frames inside its own course lives (136k calls). Labels: only the bridge deck is recognised (place3
