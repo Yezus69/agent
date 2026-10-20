@@ -58,8 +58,9 @@ def test_onsets_groups_after_and_donors_from_another_body_under_another_map(tmp_
     assert dn[2, 35] == (4, 50) and dn[1, 60] == (4, 50) and dn[3, 40] == (5, 30)
     assert all(g[7] != g[3] and g[7] in (HELD if g[3] in HELD else TRAIN) for g in segs) and [g[7] for g in ad.prepare([s])[0]] == [g[7] for g in segs]
     for g in segs:
-        c, sw, mp = s.pad[g[2] - 2:g[2] - 2 + g[4], g[1]], ad.swapped(s, *g[1:3], g[4], g[7]), s.map[g[2] - 2:g[2] - 2 + g[4], g[1]]
+        c, (sw, eq), mp = s.pad[g[2] - 2:g[2] - 2 + g[4], g[1]], ad.swapped(s, *g[1:3], g[4], g[7]), s.map[g[2] - 2:g[2] - 2 + g[4], g[1]]
         assert (mp[2:] == g[3]).all() and (apply(sw, np.full(g[4], g[7])) == apply(c, mp)).all() and (sw != c).any()
+        assert (apply(eq, mp) == apply(c, np.full(g[4], g[7]))).all()
     late, ld, li = ad.prepare([s], ad.GROUPS["held"], after=100)
     assert [g[1:3] for g in late] == [(5, 140)] and ld[0][1] == 3 and li["onsets"] == {"held": 1}
     assert [g[1] for g in ad.prepare([s], ad.GROUPS["ref"])[0]] == []
@@ -73,11 +74,11 @@ def test_arms_start_blank_at_onset_see_no_future_and_shuffle_only_the_history_pa
     tok, foot, pad, flag, y = (torch.from_numpy(v)[None] for v in ad.window(s, 5, 30, L))
     eq = lambda a, b: all(torch.equal(a[k], b[k]) for k in range(2))
     close = lambda a, b: torch.allclose(a, b, atol=1e-5)
-    same = ad.arms(m, m2, tok, foot, pad, flag, pad, pad, P)
-    assert eq(same["belief"], same["twin"]) and eq(same["belief"], same["shuffled"]) and eq(same["belief"], same["swapped"])
+    same = ad.arms(m, m2, tok, foot, pad, flag, pad, pad, pad, P)
+    assert eq(same["belief"], same["twin"]) and eq(same["belief"], same["shuffled"]) and eq(same["belief"], same["swapped"]) and eq(same["belief"], same["equiv"])
     donor = torch.from_numpy(s.pad[30:30 + L, 2].astype(np.int64))[None]
-    swap = torch.from_numpy(ad.swapped(s, 5, 30, L, 7))[None]
-    base = ad.arms(m, tw, tok, foot, pad, flag, donor, swap, P)
+    swap, fq = (torch.from_numpy(v)[None] for v in ad.swapped(s, 5, 30, L, 7))
+    base = ad.arms(m, tw, tok, foot, pad, flag, donor, swap, fq, P)
     b, sh, t, sw = base["belief"][0], base["shuffled"][0], base["twin"][0], base["swapped"][0]
     assert close(b[:, 0], sh[:, 0]) and not close(b[:, 1], sh[:, 1]) and not close(b[:, 30], sh[:, 30])
     assert close(b[:, 0], sw[:, 0]) and not close(b[:, 1], sw[:, 1]) and not close(b[:, 30], sw[:, 30])
@@ -86,15 +87,15 @@ def test_arms_start_blank_at_onset_see_no_future_and_shuffle_only_the_history_pa
     late_tok, late_pad = tok.clone(), pad.clone()
     late_tok[:, 3:] = 0
     late_pad[:, 2 + H:, 0] = (late_pad[:, 2 + H:, 0] + 7) % 25
-    cut = ad.arms(m, tw, late_tok, foot, late_pad, flag, donor, swap, P)
+    cut = ad.arms(m, tw, late_tok, foot, late_pad, flag, donor, swap, fq, P)
     assert close(cut["belief"][0][:, 0], b[:, 0]) and close(cut["twin"][0][:, 0], t[:, 0]) and not close(cut["belief"][0][:, 5], b[:, 5])
     d2 = donor.clone()
     d2[:, :2, 0] = (d2[:, :2, 0] + 5) % 25
-    first = ad.arms(m, tw, tok, foot, pad, flag, d2, swap, P)["shuffled"][0]
+    first = ad.arms(m, tw, tok, foot, pad, flag, d2, swap, fq, P)["shuffled"][0]
     assert close(first[:, 0], sh[:, 0]) and not close(first[:, 1], sh[:, 1])
     hist = pad.clone()
     hist[:, :20, 0] = (hist[:, :20, 0] + 3) % 25
-    alt = ad.arms(m, tw, tok, foot, hist, flag, donor, swap, P)
+    alt = ad.arms(m, tw, tok, foot, hist, flag, donor, swap, fq, P)
     assert close(alt["twin"][0][:, 20], t[:, 20]) and not close(alt["belief"][0][:, 20], b[:, 20])
 
 
@@ -126,17 +127,20 @@ def test_two_stage_draws_resample_bodies_then_onsets_within_body():
 def test_report_pools_per_onset_and_the_change_uses_the_same_draws():
     segs = [(0, b, 10 * b + k, 13, 102, "held", 0) for b in (5, 17) for k in range(3)]
     A = len(ad.ARMS)
-    Z = np.zeros((6, 2, len(ad.BANDS), 2 * A + 2))
+    Z = np.zeros((6, 2, len(ad.BANDS), 2 * A + 4))
     Z[:, 0, :, A] = Z[:, 0, :, 2 * A + 1] = 10
+    Z[:, 0, :, 2 * A + 2], Z[:, 0, :, 2 * A + 3] = 30, 60
     Z[:, 0, :, :A] = 50
     Z[:, 0, :, A + 1:2 * A + 1] = 20
     j0, j1 = ad.BANDS.index(ad.BASE), ad.BANDS.index(ad.LATE)
     Z[:, 0, j1, 1] = 70
-    Z[0, 0, j1, :A + 1] = 200, 400, 200, 200, 40
+    Z[0, 0, j1, :A + 1] = 200, 400, 200, 200, 200, 40
+    Z[0, 0, j1, 2 * A + 2:] = 120, 240
     rep = ad.report(Z, segs, B=300)
     c = rep["held/all"]["curve"]
     assert c[j0]["err_vs"]["twin_rel"] == {"est": 0.0, "ci_body": [0.0, 0.0], "ci_onset": [0.0, 0.0]}
-    assert c[j1]["err"] == {"belief": 5.0, "twin": 7.5, "shuffled": 5.0, "swapped": 5.0} and c[j1]["onsets"] == 6 and c[j1]["bodies"] == 2
+    assert c[j0]["R"] == {"d_eq": 3.0, "d_base": 6.0, "est": 0.5, "ci_body": [0.5, 0.5], "ci_onset": [0.5, 0.5]} and c[j1]["R"]["est"] == 0.5
+    assert c[j1]["err"] == {"belief": 5.0, "twin": 7.5, "shuffled": 5.0, "swapped": 5.0, "equiv": 5.0} and c[j1]["onsets"] == 6 and c[j1]["bodies"] == 2
     ch = rep["held/all"]["change"]
     lo, hi = ch["twin_diff"]["ci_body"]
     assert ch["twin_diff"]["est"] == 2.5 and 2.0 <= lo < 2.5 < hi <= 5.0 and ch["shuffled_diff"]["est"] == ch["swapped_diff"]["est"] == 0.0
@@ -169,7 +173,7 @@ def test_main_with_one_checkpoint_as_model_and_twin_gives_zero_gaps(tmp_path, mo
     for k, v in e["curves"].items():
         for c in v["curve"]:
             if c["onsets"]:
-                assert c["err"]["belief"] == c["err"]["twin"] and c["err_vs"]["twin_rel"]["est"] == 0 and c["err_vs"]["twin_rel"]["ci_body"] == [0.0, 0.0] and "swapped_rel" in c["err_vs"]
+                assert c["err"]["belief"] == c["err"]["twin"] and c["err_vs"]["twin_rel"]["est"] == 0 and c["err_vs"]["twin_rel"]["ci_body"] == [0.0, 0.0] and "swapped_rel" in c["err_vs"] and c["R"]["d_base"] > 0
     held = e["curves"]["held/all"]["curve"]
     assert [c["onsets"] for c in held] == [3, 3, 3, 3, 2] and held[0]["slots"] > 0
     assert [c["onsets"] for c in e["curves"]["held/xp"]["curve"]] == [0, 0, 1, 0, 0]

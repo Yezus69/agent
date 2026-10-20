@@ -19,7 +19,7 @@ from couch.agent.scorer import FORCED, ROW, XP
 BANDS = ((0, 3), (3, 10), (10, 20), (20, 40), (40, 80))
 BASE, LATE = (0, 3), (20, 40)
 SL = list(Store.SLOTS)
-ARMS = ("belief", "twin", "shuffled", "swapped")
+ARMS = ("belief", "twin", "shuffled", "swapped", "equiv")
 SPLITS = ("all", "xp")
 GROUPS = {"held": ("held",), "ref": ("ref",), "all": ("held", "ref", "train")}
 OUT = Path("/home/yezus/agent/runs/s3/remap/adapt")
@@ -100,7 +100,8 @@ def window(s, b, o, L):
 
 def swapped(s, b, o, L, m2):
     c, mp = s.pad[o - 2:o - 2 + L, b].astype(np.int64), s.map[o - 2:o - 2 + L, b]
-    return np.where((mp >= 0)[:, None], chosen(apply(c, np.maximum(mp, 0)), np.full(L, m2)), c)
+    ok, mp, k = (mp >= 0)[:, None], np.maximum(mp, 0), np.full(L, m2)
+    return np.where(ok, chosen(apply(c, mp), k), c), np.where(ok, chosen(apply(c, k), mp), c)
 
 
 def history(net, tok, foot, pad, flag):
@@ -109,20 +110,20 @@ def history(net, tok, foot, pad, flag):
 
 
 @torch.no_grad()
-def arms(m, tw, tok, foot, pad, flag, donor, swap, P):
+def arms(m, tw, tok, foot, pad, flag, donor, swap, eq, P):
     x = [v[:, :P + 2] for v in (tok, foot, pad, flag)]
     e, b = history(m, *x)
-    alt = lambda d: m.start(e, history(m, x[0], x[1], d[:, :P + 2], x[3])[1])
+    z, alt = m.start(e, b), lambda d: m.start(e, history(m, x[0], x[1], d[:, :P + 2], x[3])[1])
     et, bt = history(tw, *x)
-    fut = pad.unfold(1, H, 1)[:, 2:P + 2].transpose(-1, -2)
-    out = {}
-    for arm, net, s0 in (("belief", m, m.start(e, b)), ("shuffled", m, alt(donor)), ("swapped", m, alt(swap)), ("twin", tw, tw.start(et, bt))):
-        h = net.roll(s0.flatten(0, 1), fut.flatten(0, 1)).view(*fut.shape[:3], -1)
+    fut, out = lambda f: f.unfold(1, H, 1)[:, 2:P + 2].transpose(-1, -2), {}
+    for arm, net, s0, f in (("belief", m, z, pad), ("shuffled", m, alt(donor), pad), ("swapped", m, alt(swap), pad), ("equiv", m, z, eq), ("twin", tw, tw.start(et, bt), pad)):
+        f = fut(f)
+        h = net.roll(s0.flatten(0, 1), f.flatten(0, 1)).view(*f.shape[:3], -1)
         out[arm] = (net.dyn.out(h).float(), net.ev(h)[..., :3].float())
     return out
 
 
-def score(o, ev, y, foot, pad, q):
+def score(o, ev, y, foot, pad, q, *refs):
     P = o.shape[1]
     f0, fu, y = foot[:, 2:P + 2], foot.unfold(1, H, 1)[:, 3:P + 3].transpose(-1, -2), y[:, 2:P + 2]
     k = torch.arange(H)
@@ -135,22 +136,23 @@ def score(o, ev, y, foot, pad, q):
     fu = torch.nan_to_num(fu)
     t3 = torch.stack([fu[..., 3], fu[..., 4], (1 - fu[..., 3] - fu[..., 4]).clamp_min(0)], -1).clamp_min(0)
     nll = -(t3 / t3.sum(-1, keepdim=True).clamp_min(1e-6) * ev.log_softmax(-1)).sum(-1)
-    return torch.stack([(err * me).sum(-1), me.sum(-1), (nll * ms).sum(-1), ms.sum(-1)], -1).double()
+    return torch.stack([(err * me).sum(-1), me.sum(-1), (nll * ms).sum(-1), ms.sum(-1)] + [((o - r)[..., SL, :2].norm(dim=-1) * me).sum(-1) for r in refs], -1).double()
 
 
 def evaluate(m, tw, srcs, segs, donors, dev, batch=8):
-    Z = np.zeros((len(segs), len(SPLITS), len(BANDS), 2 * len(ARMS) + 2))
+    Z = np.zeros((len(segs), len(SPLITS), len(BANDS), 2 * len(ARMS) + 4))
     for L in sorted({g[4] for g in segs}):
         idx, P = [j for j, g in enumerate(segs) if g[4] == L], L - H - 2
         for i in range(0, len(idx), batch):
             part = idx[i:i + batch]
             tok, foot, pad, flag, y = (torch.from_numpy(np.stack(v)) for v in zip(*[window(srcs[segs[j][0]], *segs[j][1:3], L) for j in part]))
             donor = torch.from_numpy(np.stack([srcs[donors[j][0]].pad[donors[j][2] - 2:donors[j][2] - 2 + L, donors[j][1]].astype(np.int64) for j in part]))
-            swap = torch.from_numpy(np.stack([swapped(srcs[segs[j][0]], *segs[j][1:3], L, segs[j][7]) for j in part]))
-            out = arms(m, tw, *(v.to(dev) for v in (tok, foot, pad, flag, donor, swap)), P)
+            swap, eq = (torch.from_numpy(np.stack(v)) for v in zip(*[swapped(srcs[segs[j][0]], *segs[j][1:3], L, segs[j][7]) for j in part]))
+            out = arms(m, tw, *(v.to(dev) for v in (tok, foot, pad, flag, donor, swap, eq)), P)
             q = torch.tensor([[left(srcs[segs[j][0]].fl, srcs[segs[j][0]].xs, segs[j][2] + t, segs[j][1]) for t in range(P)] for j in part])
             sc = {a: score(*(v.cpu() for v in out[a]), y, foot, pad, q) for a in ARMS}
-            X = torch.stack([sc[a][..., 0] for a in ARMS] + [sc["belief"][..., 1]] + [sc[a][..., 2] for a in ARMS] + [sc["belief"][..., 3]], -1)
+            d = score(*(v.cpu() for v in out["swapped"]), y, foot, pad, q, out["equiv"][0].cpu(), out["belief"][0].cpu())
+            X = torch.stack([sc[a][..., 0] for a in ARMS] + [sc["belief"][..., 1]] + [sc[a][..., 2] for a in ARMS] + [sc["belief"][..., 3], d[..., 4], d[..., 5]], -1)
             for si, sp in enumerate((torch.ones_like(q, dtype=torch.bool), q > SL[0])):
                 for j, (lo, hi) in enumerate(BANDS):
                     Z[part, si, j] = (X * sp[..., None])[:, lo:hi].sum(1).numpy()
@@ -170,7 +172,7 @@ def draws(keys, B, rng, two):
 
 def means(W, Z):
     A, out = len(ARMS), []
-    for a, n in ((slice(0, A), A), (slice(A + 1, 2 * A + 1), 2 * A + 1)):
+    for a, n in ((slice(0, A), A), (slice(A + 1, 2 * A + 1), 2 * A + 1), (slice(2 * A + 2, 2 * A + 4), A)):
         has = Z[..., n] > 0
         x = np.where(has[..., None], Z[..., a] / np.maximum(Z[..., n], 1)[..., None], 0)
         with np.errstate(invalid="ignore", divide="ignore"):
@@ -181,6 +183,11 @@ def means(W, Z):
 def contrasts(E):
     with np.errstate(invalid="ignore", divide="ignore"):
         return {(c, kind): v for i, c in enumerate(ARMS[1:], 1) for kind, v in (("rel", 1 - E[..., 0] / E[..., i]), ("diff", E[..., i] - E[..., 0]))}
+
+
+def ratio(D):
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return D[..., 0] / D[..., 1]
 
 
 def ci(v):
@@ -197,8 +204,9 @@ def report(Z, segs, B=10000, seed=0):
         for si, sp in enumerate(SPLITS):
             Zg = Z[sel, si]
             pt = means(np.ones((1, sel.sum())), Zg)
-            est, pt = [contrasts(E) for E in pt], [E[0] for E in pt]
-            bs = {k: [contrasts(E) for E in means(W, Zg)] for k, W in Ws.items()}
+            est, pt = [contrasts(E) for E in pt[:2]], [E[0] for E in pt]
+            mw = {k: means(W, Zg) for k, W in Ws.items()}
+            bs, rb = {k: [contrasts(E) for E in v[:2]] for k, v in mw.items()}, {k: ratio(v[2]) for k, v in mw.items()}
             curve = []
             for j, band in enumerate(BANDS):
                 has = Zg[:, j, A] > 0
@@ -206,6 +214,7 @@ def report(Z, segs, B=10000, seed=0):
                      "err": {a: round(float(pt[0][j, i]), 3) for i, a in enumerate(ARMS)}, "nll": {a: round(float(pt[1][j, i]), 4) for i, a in enumerate(ARMS)}}
                 for q, qi in (("err", 0), ("nll", 1)):
                     c[q + "_vs"] = {f"{arm}_{kind}": {"est": round(float(est[qi][arm, kind][0, j]), 4), **{f"ci_{k}": ci(v[qi][arm, kind][:, j]) for k, v in bs.items()}} for arm, kind in est[qi]}
+                c["R"] = {"d_eq": round(float(pt[2][j, 0]), 3), "d_base": round(float(pt[2][j, 1]), 3), "est": round(float(ratio(pt[2])[j]), 4), **{f"ci_{k}": ci(v[:, j]) for k, v in rb.items()}}
                 curve.append(c)
             change = {f"{arm}_{kind}": {"est": round(float(est[0][arm, kind][0, j1] - est[0][arm, kind][0, j0]), 4), **{f"ci_{k}": ci(v[0][arm, kind][:, j1] - v[0][arm, kind][:, j0]) for k, v in bs.items()}}
                       for arm, kind in est[0]}
@@ -227,11 +236,12 @@ def matched(twin, paths):
 def table(name, rep):
     lines = []
     for k, r in rep.items():
-        lines.append(f"{name} {k}: band onsets bodies slots | err belief twin shuffled swapped | g_twin [body CI] | g_shuf [body CI] | g_swap [body CI]")
+        lines.append(f"{name} {k}: band onsets bodies slots | err belief twin shuffled swapped | g_twin [body CI] | g_shuf [body CI] | g_swap [body CI] | equiv R [body CI]")
         for c in r["curve"]:
             v = c["err_vs"]
             lines.append(f"  [{c['band'][0]:2d},{c['band'][1]:2d}) {c['onsets']:4d} {c['bodies']:2d} {c['slots']:6d} | {c['err']['belief']:6.2f} {c['err']['twin']:6.2f} {c['err']['shuffled']:6.2f} {c['err']['swapped']:6.2f}"
-                         f" | {v['twin_rel']['est']:+.3f} {v['twin_rel']['ci_body']} | {v['shuffled_rel']['est']:+.3f} {v['shuffled_rel']['ci_body']} | {v['swapped_rel']['est']:+.3f} {v['swapped_rel']['ci_body']}")
+                         f" | {v['twin_rel']['est']:+.3f} {v['twin_rel']['ci_body']} | {v['shuffled_rel']['est']:+.3f} {v['shuffled_rel']['ci_body']} | {v['swapped_rel']['est']:+.3f} {v['swapped_rel']['ci_body']}"
+                         f" | {c['err']['equiv']:6.2f} {c['R']['est']:.3f} {c['R']['ci_body']}")
         ch = r["change"]
         lines.append(f"  change {ch['late']} - {ch['base']}: d_twin {ch['twin_diff']['est']:+.3f} px {ch['twin_diff']['ci_body']} g_twin {ch['twin_rel']['est']:+.4f} {ch['twin_rel']['ci_body']}"
                      f" | d_shuf {ch['shuffled_diff']['est']:+.3f} px {ch['shuffled_diff']['ci_body']} | d_swap {ch['swapped_diff']['est']:+.3f} px {ch['swapped_diff']['ci_body']} g_swap {ch['swapped_rel']['est']:+.4f} {ch['swapped_rel']['ci_body']}")
