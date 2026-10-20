@@ -65,7 +65,7 @@ def test_launches_and_telemetry_alignment(run):
 
 
 def test_experiments_and_sense_rows(run):
-    assert sorted(map(tuple, run.xp.tolist())) == [(100, 1), (500, 5), (L + 50, 5), (L + 700, 2)]
+    assert sorted(map(tuple, run.xp[:, :2].tolist())) == [(100, 1), (500, 5), (L + 50, 5), (L + 700, 2)]
     assert np.argwhere(run.edge).tolist() == [[1060, 5]]
 
 
@@ -113,3 +113,14 @@ def test_crl_adapter_equals_dyn_at_warm_start(tmp_path, run):
     b, t = np.array([5, 5]), np.array([1300, 1500])
     fut = g.chunks(run, b, t)
     assert torch.allclose(g.predict(a, run, b, t, [fut])[0]["foot"], g.predict(c, run, b, t, [fut])[0]["foot"], atol=1e-4)
+
+
+def test_full_needs_every_tick_of_the_experiment_flagged():
+    from types import SimpleNamespace
+    from couch.agent.scorer import XP
+    fl = np.zeros((50, 2), np.uint8)
+    fl[10:16, 0] = XP
+    fl[10:16, 1] = XP
+    fl[13, 1] = 0
+    obj = SimpleNamespace(plan=(np.arange(100, 150), fl), tk=np.arange(100, 150))
+    assert g.Run.full(obj, np.array([10, 10, 10, 45]), np.array([0, 1, 0, 0]), np.array([6, 6, 7, 6])).tolist() == [True, False, False, False]
