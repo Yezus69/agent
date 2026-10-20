@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from couch.agent.motor import DEATH, ENTRY, EXIT, FADE, HIT, H
 from couch.agent.novelty import jpeg
 from couch.agent.player import words
 from couch.agent.policy import counters, start_pad
@@ -320,6 +321,30 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
     return {"lives": lives, "ticks": tick}
 
 
+def outcome_log(run, store, rows):
+    if not rows:
+        return
+    with open(run / "events.jsonl", "a") as fh:
+        for env, kind, bit, tick, back in rows:
+            if store is not None and hasattr(store, "mark"):
+                store.mark(env, back, bit)
+            fh.write(json.dumps({"tick": tick - back, "row_tick": tick - back, "seen": tick, "env": env, "kind": kind}) + "\n")
+
+
+def outcomes(pointer, tick):
+    rows = []
+    for env, why, t in getattr(pointer, "ended", ()):
+        if why == "enter":
+            rows.append((int(env), "entry", ENTRY, tick, 0))
+        elif why == "fade" and t - pointer.exiting[env] <= 150:
+            rows.append((int(env), "exit", EXIT | FADE, tick, 0))
+        elif why == "fade":
+            rows.append((int(env), "death", DEATH | FADE, tick, int(min(H, tick - pointer.faded[env]))))
+    if hasattr(pointer, "ended"):
+        pointer.ended.clear()
+    return rows
+
+
 def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, store=None, reader=None, study=None, ground=None, dodge=False, avoid=False, support=0.0, afloat=(), eps=0.0, jitter=0, harm=None, sense=None, keep=0.0, fast=0, student=None, starm=None, options=None, device="cuda", outcome=None,
           trigger=None, verifier=None, ask_floor=0.0, checker=None, tick0=0, crl=None):
     from couch.agent.motor import Asks, Chunks, Planner, Program, Ring, onehot, subgoal
@@ -550,6 +575,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     flo[hit] = pointer.asked[hit]
                     ready = ready & ~floor
                 outs = pointer(tick, ready)
+                outcome_log(run, store, outcomes(pointer, tick))
                 pa = prog.active()
                 walking = has & ~follow & (edge < 0) & ~frame
                 for i in range(n):
@@ -772,6 +798,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     hit = sense.step(torch.from_numpy(frames).to(dev), tok3, foot3, torch.as_tensor(d, device=dev)).cpu().numpy()
                     with open(run / "sense.bin", "ab") as fh:
                         fh.write(np.stack([(sense.p * 255).byte().cpu().numpy(), (sense.risk[:, 2] * 255).clamp(0, 255).byte().cpu().numpy()], 1).tobytes())
+                    outcome_log(run, store, [(int(i), "hit", HIT, tick, 0) for i in np.flatnonzero(hit)])
                     for i in np.flatnonzero(hit):
                         report(i, "Mario was hurt (the power meter dropped)")
                         attempt(i, intent[i], "hurt")
@@ -1003,7 +1030,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     torch.save({"dyn": state, "steps": study.steps}, run / "dyn.tmp")
                     os.replace(run / "dyn.tmp", run / "dyn.pt")
                 if store is not None:
-                    row["store_rows"] = store.rows
+                    row["store_rows"], row["ev_clamps"] = store.rows, getattr(store, "clamps", 0)
                 if outcome is not None:
                     row |= outcome.stats()
                     outcome.save()

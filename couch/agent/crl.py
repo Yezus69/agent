@@ -13,7 +13,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from couch.agent.motor import H, Dyn, Store, decode, onehot, twohot
+from couch.agent.motor import DEATH, EXIT, HIT, H, Dyn, Store, decode, onehot, twohot
 
 KS, EK, TOK, LAG, RISE = (4, 9, 19), (9, 19), 15 * 20 * 64, H, 25
 SCALE = torch.linspace(8, 60, H)[list(Store.SLOTS)]
@@ -218,7 +218,7 @@ def losses(m, bt, diag=None, pvt=None):
     t3 = torch.stack([fu[..., 3], fu[..., 4], (1 - fu[..., 3] - fu[..., 4]).clamp_min(0)], -1).clamp_min(0)
     t3 = t3 / t3.sum(-1, keepdim=True).clamp_min(1e-6)
     l["saw"] = (-(t3 * ev[..., :3].log_softmax(-1)).sum(-1) * ms).sum() / ms.sum().clamp_min(1)
-    fade = flag[wi, j[:, 1:]].float().cummax(1).values
+    fade = bt.get("term", flag)[wi, j[:, 1:]].float().cummax(1).values
     l["fade"] = F.binary_cross_entropy_with_logits(ev[..., 3], fade)
     hs = bt["sense"].repeat_interleave(A)
     hit = bt["hit"][wi, j[:, 1:]].float().cummax(1).values
@@ -331,7 +331,7 @@ class Source:
     def places(self, tick):
         self.lab, self.lstamp = np.full((self.R, self.n), -1, np.int8), self.stamp()
         self.inside = self.course(tick)
-        self.stop = self.flag.astype(bool) | ~self.inside
+        self.stop = self.term | ~self.inside
         if self.lstamp is not None and self.R:
             try:
                 with np.load(self.lp) as z:
@@ -385,19 +385,30 @@ class Source:
         if (self.root / "continuity_id.bin").exists():
             c = np.asarray(self.view("continuity_id", np.int64)[:R])
             cut = cut | np.r_[np.zeros((1, self.n), bool), np.diff(c, axis=0) != 0]
-        self.seg = self.mseg = self.cont = np.cumsum(cut, 0, dtype=np.int32)
         self.flag, self.pad, self.foot = np.asarray(v["flag"][:R]), np.asarray(v["pad"][:R]), np.asarray(v["foot"][:R])
         self.starts = np.r_[0, np.flatnonzero(brk)] if R else np.zeros(0, int)
         self.lens, self.tick0 = np.diff(np.r_[self.starts, R]), tick[self.starts] if R else np.zeros(0, int)
+        z = np.zeros((1, self.n), bool)
+        self.term, tcut, ev = self.flag.astype(bool), np.zeros((R, self.n), bool), None
+        em = json.load(open(self.root / "ev.json")) if (self.root / "ev.json").exists() else {}
+        if (self.root / "ev.bin").exists() and R:
+            e = np.asarray(self.view("ev", np.uint8)[:R])
+            ev = np.r_[e, np.zeros((R - len(e), self.n), np.uint8)]
+            self.term = ((ev & (DEATH | EXIT)) > 0) | (self.term if em.get("death") is False else False)
+            tcut = self.flag.astype(bool) | np.r_[z, self.term[:-1]]
+        self.seg = self.mseg = self.cont = np.cumsum(cut, 0, dtype=np.int32)
+        if ev is not None:
+            self.seg = np.cumsum(cut | tcut, 0, dtype=np.int32)
         self.map, self.bad = self.maps(), None
         if self.map is not None:
-            z = np.zeros((1, self.n), bool)
             self.bad = (self.map < 0) | np.isin(self.map, HELD)
             self.mseg = np.cumsum(cut | np.r_[z, self.map[1:] != self.map[:-1]], 0, dtype=np.int32)
-            self.seg = np.cumsum(cut | np.r_[z, self.bad[1:] != self.bad[:-1]], 0, dtype=np.int32)
-        self.hit, self.sense = np.zeros((R, self.n), np.uint8), False
+            self.seg = np.cumsum(cut | tcut | np.r_[z, self.bad[1:] != self.bad[:-1]], 0, dtype=np.int32)
+        self.hit, self.sense, self.why = np.zeros((R, self.n), np.uint8), False, None
         sp = self.run / "sense.bin"
-        if sp.exists() and R:
+        if ev is not None and em:
+            self.hit, self.sense = ((ev & HIT) > 0).astype(np.uint8), bool(em.get("hit"))
+        elif sp.exists() and R:
             raw = np.fromfile(sp, np.uint8)
             raw = raw[:len(raw) // (2 * self.n) * 2 * self.n].reshape(-1, self.n, 2)[..., 0]
             self.extra = len(raw) - (R + LAG * len(self.starts))
@@ -407,6 +418,9 @@ class Source:
                 edge = on & ~(raw[np.maximum(srow - 1, 0)] >= 128)
                 edge[self.starts] = False
                 self.hit, self.sense = edge.astype(np.uint8), True
+            else:
+                self.why = f"sense LAG extra={self.extra}"
+                print(f"skip {self.root}: {self.why}", flush=True)
         self.forced = self.experiments()
         self.places(tick)
         tb = self.bodies
@@ -589,7 +603,7 @@ class Windows:
             e = min(t + self.horizon + 1, s.R)
             same = s.seg[t + 1:e, b] == s.seg[t, b]
             ok = e == t + self.horizon + 1 and same.all()
-            fd, hd = bool((s.flag[t + 1:e, b] * same).any()), bool((s.hit[t + 1:e, b] * same).any())
+            fd, hd = bool((s.term[t + 1:e, b] & same).any()), bool((s.hit[t + 1:e, b] * same).any())
             out[a] = fd, hd
             outm[a] = fd or ok, (hd or ok) and s.sense
             if s.labels:
@@ -606,7 +620,7 @@ class Windows:
                 pg[a] = int(rng.integers(1, len(self.goals) + 1)) if g is None else g
                 pk[a], py[a] = s.target(t, b, pg[a])
             pv = {"g": self.goals[pg - 1], "pk": pk, "py": py}
-        return pv | {"tok": tok, "foot": s.foot[sl, b].astype(np.float32), "pad": s.pad[sl, b].astype(np.int64), "flag": s.flag[sl, b].astype(np.int64), "hit": s.hit[sl, b].astype(np.int64),
+        return pv | {"tok": tok, "foot": s.foot[sl, b].astype(np.float32), "pad": s.pad[sl, b].astype(np.int64), "flag": s.flag[sl, b].astype(np.int64), "term": s.term[sl, b].astype(np.int64), "hit": s.hit[sl, b].astype(np.int64),
                 "pos": pos.astype(np.int64), "cat": cat, "raised": raised, "boot": boot(s.sid, b, tau), "y": y, "out": out, "outm": outm, "gk": gk, "tokg": tokg, "footg": footg,
                 "labels": np.array(s.labels), "sense": np.array(s.sense, np.float32), "src": np.array(si), "body": np.array(b), "w0": np.array(w0), "mapped": np.array(s.mapped(w0 - 2, b))}
 

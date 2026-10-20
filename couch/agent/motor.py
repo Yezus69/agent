@@ -12,6 +12,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 H, CELL, CROP, PAD = 20, 16, 64, 40
+HIT, DEATH, WET, FADE, EXIT, ENTRY, ARRIVE = 1, 2, 4, 8, 16, 32, 64
 BINS = (10, 20, 40, 80, 160, 320, 640, 1280, 2560)
 YY, XX = torch.meshgrid(torch.arange(15), torch.arange(20), indexing="ij")
 GRID = torch.stack([XX.flatten() * CELL + 8, YY.flatten() * CELL + 8], -1).float()
@@ -627,20 +628,35 @@ def twohot(k, bins):
     return torch.where(never[:, None], F.one_hot(torch.full_like(i, len(bins)), len(bins) + 1).float(), t)
 
 
+def layout(factors):
+    return {"tok": (np.int8, (15, 20, 64)), "foot": (np.float16, (5,)), "pad": (np.int8, (len(factors),)), "y": (np.float16, (len(Store.SLOTS), 2)), "flag": (np.uint8, ()), "count": (np.int16, (4,)), "tick": (np.int64, ()),
+            "ev": (np.uint8, ()), "meter": (np.uint8, ())}
+
+
 class Store:
     SLOTS = (4, 9, 14, 19)
+    FILL = {"ev": 0, "meter": 255}
 
     def __init__(self, root, n, factors, stride=1):
         self.root, self.n, self.stride, self.K = Path(root), n, stride, H
         self.root.mkdir(parents=True, exist_ok=True)
-        self.cols = {"tok": (np.int8, (15, 20, 64)), "foot": (np.float16, (5,)), "pad": (np.int8, (len(factors),)), "y": (np.float16, (len(self.SLOTS), 2)), "flag": (np.uint8, ()), "count": (np.int16, (4,)), "tick": (np.int64, ())}
+        self.cols = layout(factors)
         meta = {"n": n, "factors": list(factors), "stride": stride}
         if (self.root / "meta.json").exists() and json.load(open(self.root / "meta.json")) != meta:
             raise ValueError(f"store {self.root} was written with a different layout: {json.load(open(self.root / 'meta.json'))}")
         json.dump(meta, open(self.root / "meta.json", "w"))
         size = {c: n * np.dtype(dt).itemsize * int(np.prod(shape)) for c, (dt, shape) in self.cols.items()}
         have = {c: (self.root / f"{c}.bin").stat().st_size // size[c] if (self.root / f"{c}.bin").exists() else 0 for c in self.cols}
+        base = min(v for c, v in have.items() if c not in self.FILL)
+        for c, v in self.FILL.items():
+            if have[c] < base:
+                with open(self.root / f"{c}.bin", "r+b" if (self.root / f"{c}.bin").exists() else "wb") as fh:
+                    fh.truncate(have[c] * size[c])
+                    fh.seek(0, 2)
+                    fh.write(np.full((base - have[c]) * size[c], v, np.uint8).tobytes())
+                have[c] = base
         self.rows, self.counts = min(have.values()), collections.deque(maxlen=H + 1)
+        self.evq, self.meters, self.now, self.clamps = collections.deque(maxlen=H + 1), collections.deque(maxlen=H + 1), np.zeros(n, np.uint8), 0
         for c in self.cols:
             if have[c] > self.rows:
                 with open(self.root / f"{c}.bin", "r+b") as fh:
@@ -649,21 +665,33 @@ class Store:
 
     def add(self, **cols):
         for c, (dt, shape) in self.cols.items():
-            x = np.ascontiguousarray(np.asarray(cols[c]).astype(dt).reshape(self.n, *shape))
+            x = np.ascontiguousarray(np.asarray(cols[c] if c in cols else np.full(self.n, self.FILL[c])).astype(dt).reshape(self.n, *shape))
             self.fh[c].write(x.tobytes())
         for f in self.fh.values():
             f.flush()
         self.rows += 1
 
-    def step(self, labels, count=None, tick=0):
+    def mark(self, i, back, bit):
+        b = min(max(int(back), 0), H, len(self.evq))
+        self.clamps += b != back
+        if b == 0:
+            self.now[i] |= bit
+        else:
+            self.evq[-b][i] |= bit
+
+    def step(self, labels, count=None, tick=0, ev=None, meter=None):
         self.counts.append(np.full((self.n, 4), -1) if count is None else np.asarray(count))
+        self.evq.append(self.now | (0 if ev is None else np.asarray(ev, np.uint8)))
+        self.meters.append(np.full(self.n, 255, np.uint8) if meter is None else np.asarray(meter, np.uint8))
+        self.now = np.zeros(self.n, np.uint8)
         t0 = labels.t - 1 - self.K
         if t0 < 0 or t0 % self.stride:
             return
         s = t0 % labels.R
         y = labels.y[s][:, list(self.SLOTS)].cpu().numpy()
         self.add(tok=labels.tok[:, s].cpu().numpy(), foot=labels.foot[s].cpu().numpy(), pad=labels.pad[s].cpu().numpy(), y=np.nan_to_num(y, nan=np.inf),
-                 flag=labels.done[s].cpu().numpy().astype(np.uint8), count=self.counts[0], tick=np.full(self.n, tick - self.K))
+                 flag=labels.done[s].cpu().numpy().astype(np.uint8), count=self.counts[0], tick=np.full(self.n, tick - self.K),
+                 ev=self.evq[0], meter=self.meters[0])
 
     def view(self, c):
         dt, shape = self.cols[c]
@@ -682,28 +710,20 @@ class Study(threading.Thread):
         self.live = copy.deepcopy(dyn).to(self.dev).train()
         self.opt = torch.optim.AdamW(self.live.parameters(), lr, weight_decay=0.05)
         self.lock, self.stop, self.batch, self.sync, self.steps, self.loss = threading.Lock(), False, batch, sync, 0, (0.0, 0.0, 0.0)
-        self.rows, self.ep, self.lives, self.dead = 0, np.zeros((0, store.n), np.int32), np.full((0, store.n), -1, np.int16), np.zeros((0, store.n), np.int32)
+        self.rows, self.ep, self.dead, self.cut = 0, np.zeros((0, store.n), np.int32), np.zeros((0, store.n), np.int32), np.zeros(store.n, bool)
         self.scale = torch.linspace(8, 60, H, device=self.dev)[list(Store.SLOTS)]
         self.rng = np.random.default_rng(0)
 
     def refresh(self):
-        flag, count = self.store.view("flag"), self.store.view("count")
-        R, n = min(flag.shape[0], count.shape[0]), self.store.n
+        flag, ev = self.store.view("flag"), self.store.view("ev")
+        R = min(flag.shape[0], ev.shape[0])
         if R <= self.rows:
             return
-        f, c = np.asarray(flag[self.rows:R]), np.asarray(count[self.rows:R])
-        ep = np.cumsum(f, 0).astype(np.int32) + (self.ep[-1] if len(self.ep) else 0)
-        prev2 = np.concatenate([self.lives[-2:] if len(self.lives) >= 2 else np.full((2, n), -1, np.int16), c[:, :, 2]], 0)
-        agree = (prev2[2:] == prev2[1:-1]) & (prev2[2:] == prev2[:-2]) & (prev2[2:] >= 0)
-        lives = np.where(agree, prev2[2:], -1).astype(np.int16)
-        last = self.lives[-1].copy() if len(self.lives) else np.full(n, -1, np.int16)
-        dead, filled = np.zeros_like(ep), np.zeros_like(lives)
-        for t in range(len(lives)):
-            cur = np.where(lives[t] >= 0, lives[t], last)
-            dead[t] = (cur == last - 1) & (last >= 0) & ~f[t].astype(bool)
-            last, filled[t] = cur, cur
-        dead = np.cumsum(dead, 0) + (self.dead[-1] if len(self.dead) else 0)
-        self.ep, self.lives, self.dead, self.rows = np.concatenate([self.ep, ep]), np.concatenate([self.lives, filled]), np.concatenate([self.dead, dead]), R
+        f, e = np.asarray(flag[self.rows:R]).astype(bool), np.asarray(ev[self.rows:R])
+        term = (e & (DEATH | EXIT)) > 0
+        ep = np.cumsum(f | np.concatenate([self.cut[None], term[:-1]]), 0).astype(np.int32) + (self.ep[-1] if len(self.ep) else 0)
+        dead = np.cumsum((e & DEATH) > 0, 0).astype(np.int32) + (self.dead[-1] if len(self.dead) else 0)
+        self.ep, self.dead, self.rows, self.cut = np.concatenate([self.ep, ep]), np.concatenate([self.dead, dead]), R, term[-1]
 
     def sample(self, B):
         R, n = self.rows, self.store.n
