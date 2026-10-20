@@ -310,13 +310,14 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
 
 
 def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, store=None, reader=None, study=None, ground=None, dodge=False, avoid=False, support=0.0, afloat=(), eps=0.0, jitter=0, harm=None, sense=None, keep=0.0, fast=0, student=None, starm=None, options=None, device="cuda", outcome=None,
-          trigger=None, verifier=None, ask_floor=0.0, checker=None, tick0=0):
+          trigger=None, verifier=None, ask_floor=0.0, checker=None, tick0=0, crl=None):
     from couch.agent.motor import Asks, Chunks, Planner, Program, Ring, onehot, subgoal
     run, dev, n = Path(run), torch.device(device), env.n
     run.mkdir(parents=True, exist_ok=True)
     eyes, rec, pool = Eyes(dev, env.frame_hw, batch_size=n), Recorder(run, n, film, 1, 40), ThreadPoolExecutor(8)
     chunks, prog, asks, gk = Chunks(n, env.factors, seed), Program(n, jitter=jitter, neutral=env.factors[0] // 2, seed=seed), Asks(n, dev, env.frame_hw), Asks(n, dev, env.frame_hw)
     plan = Planner(n, chunks, samples, support=support, eps=eps, seed=seed, keep=keep)
+    plan.score = crl
     if outcome is not None:
         outcome.bind(plan, dyn)
         outcome.start()
@@ -909,6 +910,8 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     stats["options"] = int((omode >= 0).sum())
                 owned = (has | hold) & ~prog.active()
                 prog(new)
+                if crl is not None:
+                    stats |= crl.step(tick, tok3, prev, foot3, new, d, cuts | (dark > 0))
                 if outcome is not None:
                     outcome.commit(new, owned)
                 if plan.forced or prog.delays:

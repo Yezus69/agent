@@ -1,0 +1,144 @@
+import json
+
+import numpy as np
+import torch
+
+from couch.agent.motor import H, Chunks, Planner
+from couch.agent.scorer import ROW, XP, Scorer, checksum, family
+
+BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
+FACTORS = [25] + [2] * len(BUTTONS)
+
+
+class Still:
+    def rollout(self, tok3, prev, foot3, futs, support=False):
+        return foot3[:, -1, None, None, :2].expand(*futs.shape[:3], 2).clone()
+
+
+def make(tmp_path, n=3, xp=1.0, samples=64, t0=0):
+    sc = Scorer(n, FACTORS, BUTTONS, ("A", "B", "Z"), tmp_path, seed=7, xp=xp, tick=t0)
+    plan = Planner(n, Chunks(n, FACTORS, 7), samples)
+    plan.score = sc
+    return sc, plan
+
+
+def body(n, goal):
+    foot = torch.zeros(n, 3, 5)
+    foot[..., 0], foot[..., 1], foot[..., 2], foot[..., 3] = 160.0, 120.0, 1.0, 1.0
+    return foot, torch.tensor(goal, dtype=torch.float32).expand(n, 2).clone()
+
+
+def tick(sc, plan, t, idx, foot, goals, allow, n, pads=None, cut=None):
+    out = plan(Still(), idx, torch.zeros(len(idx), 3, 15, 20, 64, dtype=torch.int8), torch.zeros(len(idx), 2, len(FACTORS), dtype=torch.long), foot[idx], goals[idx], allow=allow)
+    new = np.tile(np.array([12] + [0] * len(BUTTONS)), (n, 1))
+    new[idx] = out
+    if pads is not None:
+        new = pads(new)
+    sc.step(t, None, None, foot, new, np.zeros(n, bool), np.zeros(n, bool) if cut is None else cut)
+    return new
+
+
+def test_family_members_distinct_and_fit():
+    fam = family(3)
+    assert len(fam) == 504 == len({tuple(r) for r in fam})
+    sc = Scorer(1, FACTORS, BUTTONS, ("A", "B", "Z"), "/tmp", xp=0.0)
+    c, L = sc.chunk(torch.arange(504), torch.zeros(504, dtype=torch.long))
+    assert len({c[j].numpy().tobytes() for j in range(504)}) == 504
+    assert (L <= H).all() and (L >= 3).all()
+    btn = c[..., 1:4].sum(-1) > 0
+    last = H - 1 - btn.flip(1).float().argmax(1)
+    assert (L == last + 3).all()
+    assert (c[..., 4:] == 0).all()
+    b, h, s, g, o, r = fam[0]
+    assert (b, h, s, r) == (0, 1, -1, 0) and c[0, 0, 1] == 1 and c[0, 1:, 1:].sum() == 0
+
+
+def test_second_press_same_button_has_a_release():
+    fam = family(3)
+    sc = Scorer(1, FACTORS, BUTTONS, ("A", "B", "Z"), "/tmp", xp=0.0)
+    m = [j for j, r in enumerate(fam) if r[0] == 0 and r[1] == 2 and r[2] == 0 and r[3] == 0 and r[5] == 0][0]
+    c, L = sc.chunk(torch.tensor([m]), torch.zeros(1, dtype=torch.long))
+    assert c[0, :6, 1].tolist() == [1, 1, 0, 1, 1, 0] and int(L[0]) == 7
+    m = [j for j, r in enumerate(fam) if r[0] == 0 and r[1] == 1 and r[2] == 1 and r[3] == 0 and r[5] == 3][0]
+    c, _ = sc.chunk(torch.tensor([m]), torch.zeros(1, dtype=torch.long))
+    assert c[0, :5, 1].tolist() == [0, 0, 0, 1, 0] and c[0, :5, 2].tolist() == [0, 0, 0, 0, 1]
+
+
+def test_stick_points_toward_target():
+    sc = Scorer(1, FACTORS, BUTTONS, ("A", "B", "Z"), "/tmp", xp=0.0)
+    k = sc.toward(torch.tensor([[0.0, -50.0], [50.0, 0.0], [-40.0, 40.0], [0.0, 30.0]]))
+    assert sc.ring[k].tolist() == [22, 14, 0, 2]
+    assert len(sc.ring) == 16
+
+
+def test_pool_holds_structured_rows_and_regenerates(tmp_path):
+    n = 3
+    sc, plan = make(tmp_path, n, xp=0.0, t0=100)
+    foot, goals = body(n, [160.0, 60.0])
+    allow = np.zeros((2, len(BUTTONS)), bool)
+    allow[1, 0] = True
+    for t in range(5):
+        tick(sc, plan, 100 + t, [0, 2], foot, goals, allow, n)
+    rows = np.fromfile(tmp_path / "plan.bin", ROW).reshape(-1, n)
+    assert rows.shape == (5, n) and (rows["tick"][:, 0] == np.arange(100, 105)).all()
+    assert (rows["i"][:, 1] == -1).all() and (rows["i"][:, [0, 2]] >= 0).all()
+    assert (rows["cell"][:, 0] == 22).all() and (rows["allow"][:, 2] == 1).all() and (rows["allow"][:, 0] == 0).all()
+    for t in range(5):
+        for i in (0, 2):
+            f = sc.regen(plan.chunks, rows[t, i], i, plan.samples, plan.stops, "cpu")
+            assert int(checksum(f)[0]) == int(rows[t, i]["sum"])
+    a = sc.draw(plan.chunks, 103, [0, 1, 2], torch.zeros(3, dtype=torch.long), 64, 6, "cpu")
+    b = sc.draw(plan.chunks, 103, [2], torch.zeros(1, dtype=torch.long), 64, 6, "cpu")
+    assert torch.equal(a[2], b[0])
+    s = a[:, 6:54]
+    assert (s[..., 1:4].sum((-1, -2)) > 0).all() and (s[..., 0] == s[..., :1, 0]).all()
+
+
+def test_blocked_body_runs_one_committed_experiment(tmp_path):
+    n = 2
+    sc, plan = make(tmp_path, n, xp=1.0)
+    foot, goals = body(n, [160.0, 80.0])
+    allow = np.zeros((n, len(BUTTONS)), bool)
+    sent = []
+    for t in range(60):
+        sent.append(tick(sc, plan, t, [0, 1], foot, goals, allow, n))
+    xs = [json.loads(l) for l in open(tmp_path / "experiments.jsonl")]
+    assert [x["tick"] for x in xs if x["env"] == 0] == [10, 40] and all(x["kind"] == "xp" and x["p"] == 1.0 for x in xs)
+    x = xs[0]
+    c, L = sc.chunk(torch.tensor([x["family"]]), (sc.ring == 22).nonzero()[0])
+    got = np.stack([s[0] for s in sent[10:10 + x["len"]]])
+    assert np.array_equal(got, c[0, :x["len"]].numpy())
+    rows = np.fromfile(tmp_path / "plan.bin", ROW).reshape(-1, n)
+    want = np.zeros(60, bool)
+    for y in xs:
+        if y["env"] == 0:
+            want[y["tick"]:y["tick"] + y["len"]] = True
+    assert np.array_equal((rows["flag"][:, 0] & XP) > 0, want)
+    assert (rows["i"][want, 0] == plan.samples - 1).all()
+    assert sc.stats["xp"] == 4 and sc.stats["xp_full"] == 4 and sc.stats["xp_cut"] == 0
+
+
+def test_moving_or_far_body_runs_no_experiment(tmp_path):
+    n = 2
+    sc, plan = make(tmp_path, n, xp=1.0)
+    foot, goals = body(n, [160.0, 20.0])
+    allow = np.zeros((n, len(BUTTONS)), bool)
+    for t in range(40):
+        g = goals.clone()
+        g[0, 1] = 60.0 + t * 0.5
+        tick(sc, plan, t, [0, 1], foot, g, allow, n)
+    assert sc.stats["xp"] == 0 and not (tmp_path / "experiments.jsonl").exists()
+
+
+def test_override_interrupts_experiment(tmp_path):
+    n = 1
+    sc, plan = make(tmp_path, n, xp=1.0)
+    foot, goals = body(n, [160.0, 80.0])
+    allow = np.zeros((n, len(BUTTONS)), bool)
+
+    def neutral(p):
+        p[:] = [12] + [0] * len(BUTTONS)
+        return p
+    for t in range(12):
+        tick(sc, plan, t, [0], foot, goals, allow, n, pads=neutral if t == 11 else None)
+    assert sc.stats["xp"] == 1 and sc.stats["xp_cut"] == 1 and sc.xpl[0] == 0

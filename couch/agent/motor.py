@@ -258,11 +258,11 @@ class Planner:
     def __init__(self, n, chunks, samples=256, cost=3.0, ks=(4, 9, 19), stops=(0, 2, 4, 7, 10, 14), support=0.0, eps=0.0, commit=10, seed=0, keep=0.0):
         self.chunks, self.samples, self.cost, self.ks, self.stops, self.best, self.support, self.keep = chunks, samples, cost, ks, stops, [None] * n, support, keep
         self.eps, self.commit, self.left, self.rng, self.forced = eps, commit, np.zeros(n, int), np.random.default_rng(seed + 29), []
-        self.outcome = None
+        self.outcome = self.score = None
 
     def __call__(self, dyn, idx, tok3, prev, foot3, goals, psi=None, frame=None, tokg=None, footg=None, allow=None, haz=None, hold=None, risk=None, eps=None):
         dev = goals.device
-        futs = self.chunks.gseq(len(idx), self.samples, dev)
+        futs = self.chunks.gseq(len(idx), self.samples, dev) if self.score is None else self.score.pool(self, idx, foot3, goals, allow)
         for j, i in enumerate(idx):
             if self.best[i] is not None:
                 futs[j, -1] = torch.cat([self.best[i][1:], self.best[i][-1:]], 0)
@@ -293,6 +293,8 @@ class Planner:
         if self.keep:
             warm = torch.as_tensor([self.best[i] is not None for i in idx], device=dev)
             d[:, -1] = torch.where(warm, d[:, -1] - self.keep, d[:, -1])
+        if self.score is not None:
+            d = self.score.cost(idx, tok3, prev, foot3, futs, d, goals)
         b = d.argmin(-1)
         if self.outcome is not None:
             b = self.outcome.choose(idx, futs, d, pred, sup if sup is not None else torch.ones_like(pred[..., 0]), foot3[:, -1], goals)
@@ -308,6 +310,8 @@ class Planner:
             fresh = on & torch.as_tensor(self.left[idx] == self.commit, device=dev)
             b = torch.where(fresh, pick, torch.where(on, torch.full_like(b, self.samples - 1), b))
             self.left[idx] -= self.left[idx] > 0
+        if self.score is not None:
+            self.score.chose(self, idx, b)
         best = futs[torch.arange(len(idx), device=dev), b]
         for j, i in enumerate(idx):
             self.best[i] = best[j]
