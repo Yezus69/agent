@@ -5,7 +5,7 @@ from concurrent.futures import Future
 import cv2
 import numpy as np
 
-from couch.agent.verify import LOWER, PROMPT32, STAR, Verifier
+from couch.agent.verify import LIFE, LOWER, PROMPT32, STAR, Verifier
 
 
 class Fake:
@@ -46,7 +46,7 @@ def wait(v, k, timeout=5.0):
 
 def make(tmp_path, answer, **kw):
     made = []
-    v = Verifier(tmp_path, 2, client=lambda ins: made.append(Fake(ins, answer)) or made[-1], **kw)
+    v = Verifier(tmp_path, 2, client=lambda ins, k: made.append(Fake(ins, answer)) or made[-1], **kw)
     return v, {f.ins: f for f in made}
 
 
@@ -138,4 +138,52 @@ def test_hourly_cap_and_missing_before_frame_abstain_without_a_call(tmp_path):
     assert r[a][3] == "achieved" and r[b][3] == "abstain" and r[b][4]["evidence"] == "hourly cap"
     k = v.cost()
     assert k["calls"] == 1 and k["capped"] == 1 and len(c[PROMPT32].calls) == 1
+    v.close()
+
+
+def life_answer(text, schema):
+    k = schema["properties"]["phrases"]["minItems"]
+    rows = [{"destination": "bridge", "checkable": True, "reached": "yes", "first_image": 5, "evidence": "on it"},
+            {"destination": "post", "checkable": True, "reached": "no", "first_image": 0, "evidence": "never"},
+            {"destination": "grass", "checkable": False, "reached": "no", "first_image": 0, "evidence": "terrain"},
+            {"destination": "lift", "checkable": True, "reached": "yes", "first_image": 99, "evidence": "bad number"}]
+    return {"observations": ["x"] * schema["properties"]["observations"]["minItems"], "phrases": rows[:k], "reason": "r"}
+
+
+def test_life_sparse_ring_sheet_per_phrase_verdicts_and_separate_cap(tmp_path):
+    v, c = make(tmp_path, lambda t, s: life_answer(t, s) if "Route phrases" in t else arrival(t, s), life_cap=1)
+    pics = [jpg(k * 20) for k in range(10)]
+    for t in range(7000):
+        v.feed(t, [pics[t // 700], pics[t % 10]])
+    assert len(v.sparse[0]) == 600 and {b[0] - a[0] for a, b in zip(list(v.sparse[0]), list(v.sparse[0])[1:])} == {10} and v.sparse[0][-1][0] == 6990
+    ticks = list(range(1000, 6900, 200))
+    phrases = ["the near end of the wooden bridge", "the top of the post", "grass beyond the fence", "the lift top"]
+    cid = v.life(0, ticks, phrases)
+    capped = v.life(1, ticks[:4], phrases[:2])
+    claim = v.claim(1, 6990, "arrival", "the wooden bridge", "")
+    for t in range(7000, 7021):
+        v.feed(t, [pics[0], pics[0]])
+    r = {x[0]: x for x in wait(v, 3)}
+    assert r[capped][3] == "abstain" and r[capped][4]["evidence"] == "hourly life cap" and r[claim][3] == "achieved"
+    _, i, kind, out, info = r[cid]
+    want = [ticks[k] for k in np.linspace(0, len(ticks) - 1, 16).round().astype(int)]
+    assert (i, kind, out) == (0, "life", "achieved") and info["ticks"] == want
+    assert info["reached"] == [True, False, False, False] and info["abstain"] == [False, False, True, True] and info["first_tick"] == [want[4], -1, -1, -1]
+    call = c[LIFE].calls[0]
+    assert len(c[LIFE].calls) == 1 and len(call["frames"]) == 1 and call["scale"] == 1 and call["schema"]["properties"]["phrases"]["minItems"] == 4
+    assert call["text"].startswith('Route phrases, in order:\n1. "the near end of the wooden bridge"\n2. "the top of the post"') and "16 numbered frames" in call["text"]
+    assert cv2.imread(str(call["frames"][0])).shape == (4 * 240 + 24, 4 * 320, 3) and info["sheet"] == str(call["frames"][0])
+    k = v.cost()
+    assert k["life_calls"] == 1 and k["life_capped"] == 1 and k["calls"] == 1 and k["capped"] == 0
+    v.close()
+
+
+def test_life_without_frames_or_answer_abstains(tmp_path):
+    v, c = make(tmp_path, lambda t, s: None)
+    a = v.life(0, [1, 2, 3], ["the post"])
+    v.feed(0, [jpg(0), jpg(0)])
+    b = v.life(0, [0], ["the post", "the lift"])
+    r = {x[0]: x for x in wait(v, 2)}
+    assert r[a][3] == "abstain" and r[a][4]["evidence"] == "no frames or phrases"
+    assert r[b][3] == "abstain" and r[b][4]["abstain"] == [True, True] and r[b][4]["first_tick"] == [-1, -1]
     v.close()
