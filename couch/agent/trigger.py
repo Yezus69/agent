@@ -9,7 +9,7 @@ import torch.nn.functional as F
 
 from couch.agent.motor import CELL, decode
 
-TEXT, STATE, FOLDS = 256, 11, 5
+TEXT, STATE, FOLDS, WARPS = 256, 11, 5, (0.25, 0.5, 1.0, 1.5)
 
 
 def features(foot3, fhist, target, tage, tok3):
@@ -91,10 +91,30 @@ def stop(q, w, fired, nxt):
     return c
 
 
+def warp(pads, w, neutral):
+    pads = np.asarray(pads)
+    idle = ((pads[:, 0] == neutral) & ~pads[:, 1:].any(1)).astype(int) if len(pads) else np.zeros(0, int)
+    edge, n = np.flatnonzero(np.diff(np.r_[0, idle, 0])), np.ones(len(pads), int)
+    for a, b in zip(edge[::2], edge[1::2]):
+        n[a:b], n[a] = 0, max(1, int(np.floor((b - a) * w + 0.5)))
+    return np.repeat(pads, n, 0)
+
+
+def thompson(counts, grid=8192):
+    t = (np.arange(grid) + 0.5) / grid
+    a, b = 1 + counts[:, :1], 1 + counts[:, 1:]
+    lp = (a - 1) * np.log(t) + (b - 1) * np.log1p(-t)
+    pdf = np.exp(lp - lp.max(1, keepdims=True))
+    pdf /= pdf.sum(1, keepdims=True)
+    cdf = np.cumsum(pdf, 1) - pdf / 2
+    p = np.array([(pdf[k] * np.prod(np.delete(cdf, k, 0), 0)).sum() for k in range(len(counts))])
+    return p / p.sum()
+
+
 class Trigger:
-    def __init__(self, n, run, dev, hazard=1 / 15, holdout=0.3, min_gap=30, seed=0, words=None, members=5, every=50, cap=20000, sweeps=4, sample=4096):
+    def __init__(self, n, run, dev, hazard=1 / 15, holdout=0.3, min_gap=30, seed=0, words=None, members=5, every=50, cap=20000, sweeps=4, sample=4096, warps=WARPS, wmin=8, neutral=12):
         self.n, self.run, self.dev, self.hazard, self.holdout, self.min_gap, self.words, self.members, self.every = n, Path(run), dev, hazard, holdout, min_gap, words, members, every
-        self.cap, self.sweeps, self.sample = cap, sweeps, sample
+        self.cap, self.sweeps, self.sample, self.warps, self.wmin, self.neutral, self.beta = cap, sweeps, sample, tuple(warps), wmin, neutral, {}
         self.run.mkdir(parents=True, exist_ok=True)
         self.seed, self.rng = seed, np.random.default_rng(seed)
         self.arms, self.mode, self.opened, self.last, self.prev = [None] * n, [None] * n, np.full(n, -1), np.full(n, -10 ** 9), np.full(n, -1)
@@ -134,6 +154,13 @@ class Trigger:
     def last_fired(self):
         return self.fired
 
+    def variant(self, key):
+        c = self.beta.get(key, np.zeros((len(self.warps), 2)))
+        on = c.sum() >= self.wmin and self.rng.random() >= self.holdout
+        p = thompson(c) if on else np.full(len(self.warps), 1 / len(self.warps))
+        k = int(self.rng.choice(len(p), p=p))
+        return k, p, "thompson" if on else "uniform"
+
     def step(self, tick, window, feats):
         live = np.asarray(window, bool) & np.array([a is not None for a in self.arms])
         for i in np.flatnonzero(~live & (self.opened >= 0)):
@@ -171,9 +198,11 @@ class Trigger:
             if go[k]:
                 self.fid += 1
                 r["fid"] = self.fid
-                self.pending[self.fid] = (x[k], r["mode"], float(p[k]), self.version if self.admitted else -1, tick)
+                w, pw, wm = self.variant(self.arms[i]["key"])
+                r |= {"w": self.warps[w], "p_w": float(pw[w]), "p_ws": [float(v) for v in pw], "wmode": wm}
+                self.pending[self.fid] = (x[k], r["mode"], float(p[k]), self.version if self.admitted else -1, tick, self.arms[i]["key"], w)
                 self.last[i], fire[i] = tick, True
-                self.fired.append((int(i), self.fid, self.arms[i]["pads"]))
+                self.fired.append((int(i), self.fid, warp(self.arms[i]["pads"], self.warps[w], self.neutral)))
             self.write(r, k == len(idx) - 1)
         with self.lock:
             for k, i in enumerate(idx):
@@ -196,8 +225,9 @@ class Trigger:
         self.write({"outcome": fid, "yes": bool(yes), "source": source}, True)
         if got is None:
             return
-        x, mode, p, ver, _ = got
+        x, mode, p, ver, _, key, w = got
         with self.lock:
+            self.beta.setdefault(key, np.zeros((len(self.warps), 2)))[w, 0 if yes else 1] += 1
             for k, v in zip(("x", "y", "mode", "p", "fid"), (x, float(yes), mode, p, fid)):
                 self.data[k].append(v)
             if self.admitted and ver == self.version:
@@ -265,14 +295,15 @@ class Trigger:
 
     def stats(self):
         g = self.gate
-        return {"trig_fired": self.fid, "trig_labels": len(self.data["y"]), "trig_rows": len(self.rows["nxt"]), "trig_admitted": self.admitted, "trig_auc": g.get("auc"), "trig_auc_shuf": g.get("auc_shuf"), "trig_trial": list(self.trial)}
+        return {"trig_fired": self.fid, "trig_labels": len(self.data["y"]), "trig_rows": len(self.rows["nxt"]), "trig_admitted": self.admitted, "trig_auc": g.get("auc"), "trig_auc_shuf": g.get("auc_shuf"), "trig_trial": list(self.trial), "trig_w": {k: [round(float((1 + c[0]) / (2 + c.sum())), 2) for c in v] for k, v in self.beta.items()}}
 
     def save(self, path=None):
         with self.lock:
             h = self.head
             st = {"data": {k: torch.stack(v) if k == "x" and v else list(v) for k, v in self.data.items()}, "rows": {"x": torch.stack(self.rows["x"]) if self.rows["x"] else [], "fired": list(self.rows["fired"]), "nxt": list(self.rows["nxt"])}, "base": self.base,
                   "head": None if h is None else {k: None if h[k] is None else (h[k].shape(), h[k].state_dict()) for k in ("q", "w")} | {"tau": h["tau"]},
-                  "gate": self.gate, "admitted": self.admitted, "version": self.version, "trial": list(self.trial), "fid": self.fid, "trained": self.trained, "fits": self.fits, "rng": self.rng.bit_generator.state}
+                  "gate": self.gate, "admitted": self.admitted, "version": self.version, "trial": list(self.trial), "fid": self.fid, "trained": self.trained, "fits": self.fits, "rng": self.rng.bit_generator.state,
+                  "warps": list(self.warps), "beta": {k: v.tolist() for k, v in self.beta.items()}}
         p = Path(path) if path else self.run / "trigger.pt"
         torch.save(st, p.with_suffix(".tmp"))
         p.with_suffix(".tmp").replace(p)
@@ -297,6 +328,7 @@ class Trigger:
             self.head = None if st["head"] is None else {"q": net(st["head"]["q"]), "w": net(st["head"]["w"]), "tau": st["head"]["tau"]}
             self.gate, self.admitted, self.version, self.trial, self.fid, self.trained, self.fits = st["gate"], st["admitted"], st["version"], st["trial"], st["fid"], st["trained"], st["fits"]
             self.rng.bit_generator.state = st["rng"]
+            self.beta = {k: np.array(v) for k, v in st.get("beta", {}).items()} if st.get("warps", list(self.warps)) == list(self.warps) else {}
         return True
 
     def close(self):
