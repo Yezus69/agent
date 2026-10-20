@@ -203,8 +203,12 @@ def go(x, intents, then=EMPTY, use=()):
     return ("goal", x, 120, list(use), then, False, intents)
 
 
+HOLDS = []
+
+
 def setup(monkeypatch, tmp_path):
     calls = []
+    HOLDS.clear()
 
     class Spy:
         def __init__(self, n, chunks, samples=256, support=0.0, eps=0.0, seed=0, keep=0.0):
@@ -212,6 +216,7 @@ def setup(monkeypatch, tmp_path):
 
         def __call__(self, dyn, idx, tok3, prev, foot3, goals, psi=None, frame=None, tokg=None, footg=None, allow=None, haz=None, hold=None, risk=None):
             calls.append((list(idx), np.array(allow).copy()))
+            HOLDS.append((list(idx), np.array(hold).copy(), goals.clone()))
             out = np.zeros((len(idx), 9), np.int64)
             out[:, 0] = 13
             return out
@@ -223,9 +228,9 @@ def setup(monkeypatch, tmp_path):
     return calls
 
 
-def run(tmp_path, thinker, ground, trig=None, ver=None, stop=120, dark=(), ask_floor=0.0):
+def run(tmp_path, thinker, ground, trig=None, ver=None, stop=120, dark=(), ask_floor=0.0, **kw):
     env = Env(tmp_path, 2, stop, dark)
-    out = play.drive(env, tmp_path, 5, Tokens(), Foot(), Flow(), Dyn(), thinker, ground=ground, fast=2, device="cpu", film=0, trigger=trig, verifier=ver, ask_floor=ask_floor)
+    out = play.drive(env, tmp_path, 5, Tokens(), Foot(), Flow(), Dyn(), thinker, ground=ground, fast=2, device="cpu", film=0, trigger=trig, verifier=ver, ask_floor=ask_floor, **kw)
     return env, out
 
 
@@ -401,3 +406,52 @@ def test_the_reflection_asks_for_standing_programs_and_stores_them(tmp_path):
     p.reflect()
     assert nb.standing == [{"place": "the post top", "program": [{"stick": "none", "tilt": "full", "buttons": ["Z"], "ticks": 4}], "cycles": 1, "expect": "it sinks"}]
     assert (tmp_path / "nb" / "standing.json").exists()
+
+
+POST = program([{"buttons": [], "ticks": 3}, {"buttons": ["A"], "ticks": 3}, {"buttons": [], "ticks": 1}, {"buttons": ["Z"], "ticks": 3}, {"buttons": [], "ticks": 12}], BUTTONS, FACT)
+POST = np.concatenate([np.concatenate([POST, POST[-1:]], 0)] * 3, 0)
+RESTART = program([{"buttons": ["START"], "ticks": 2}, {"buttons": [], "ticks": 5}, {"buttons": ["A"], "ticks": 2}, {"buttons": [], "ticks": 3}], BUTTONS, FACT)
+
+
+class Post(Thinker):
+    wps = [{"id": "post_center", "pads": POST}, {"id": "bridge_deck", "pads": None}]
+
+    def waypoint(self, i):
+        return {"id": "post_center", "k": 2, "phrase": "the post top", "pads": POST, "cycles": 3, "expect": ""} if i == 0 else {"id": "bridge_deck", "k": 0, "phrase": "the bridge", "pads": None, "cycles": 1, "expect": ""}
+
+
+def events(path):
+    import json
+    f = path / "experiments.jsonl"
+    return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
+
+
+def test_a_body_near_a_program_waypoint_brakes_on_the_hold_objective_toward_its_goal(monkeypatch, tmp_path):
+    script = {0: [(0, "ask"), (1, "ask")], 3: [(0, go(190, ["the post top"])), (1, go(190, ["the bridge"]))]}
+    seen = []
+    for name, kw in (("plain", {}), ("off", {"brake": 0.0}), ("on", {"brake": 60.0}), ("arm", {"brake": 60.0, "brake_arm": np.array([False, True])})):
+        setup(monkeypatch, tmp_path)
+        env, out = run(tmp_path / name, Post(2, script, []), Ground(2, {}), stop=30, **kw)
+        seen.append((name, [(i, h.copy(), g.clone()) for i, h, g in HOLDS], np.array(env.sent), out, events(tmp_path / name)))
+    (_, h0, s0, _, _), (_, h1, s1, o1, e1), (_, h2, s2, o2, e2), (_, h3, s3, o3, e3) = seen
+    assert len(h0) == len(h1) and all(a[0] == b[0] and (a[1] == b[1]).all() and (a[2] == b[2]).all() for a, b in zip(h0, h1)) and (s0 == s1).all()
+    assert not any(h.any() for _, h, _ in h1) and "brakes" not in o1 and not e1
+    braked = [(idx, h, g) for idx, h, g in h2 if 0 in idx and h[idx.index(0)]]
+    assert braked and all(not h[idx.index(1)] for idx, h, _ in h2 if 1 in idx)
+    assert all(g[idx.index(0)].tolist() == [190.0, 120.0] for idx, _, g in braked)
+    assert o2["brakes"] == len(braked) and [(e["kind"], e["env"]) for e in e2] == [("brake", 0)]
+    assert not any(h.any() for _, h, _ in h3) and not e3
+
+
+def test_the_gap_applies_to_a_chain_waypoints_program_only_and_is_logged(monkeypatch, tmp_path):
+    setup(monkeypatch, tmp_path)
+    script = {0: [(0, "ask"), (1, "ask")], 3: [(0, ("program", POST, 1, [])), (1, ("program", RESTART, 1, []))]}
+    env, out = run(tmp_path, Post(2, script, []), Ground(2, {}), stop=140, pgap=12)
+    gaps = [e for e in events(tmp_path) if e.get("what") == "gap"]
+    assert len(gaps) == 1 and gaps[0]["env"] == 0 and gaps[0]["tick"] == 3 and 0 <= gaps[0]["delay"] <= 12 and out["gaps"] == 1
+    d, sent = gaps[0]["delay"], np.array(env.sent)
+    want = np.insert(POST, np.repeat([6, 29, 52], d), POST[6], 0)
+    a0 = int(np.flatnonzero(sent[:, 0, 1])[0]) - 3
+    assert (sent[a0:a0 + len(want), 0] == want).all()
+    s1 = int(np.flatnonzero(sent[:, 1, 8])[0])
+    assert (sent[s1:s1 + len(RESTART), 1] == RESTART).all()

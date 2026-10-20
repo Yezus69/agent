@@ -346,7 +346,7 @@ def outcomes(pointer, tick):
 
 
 def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, store=None, reader=None, study=None, ground=None, dodge=False, avoid=False, support=0.0, afloat=(), eps=0.0, jitter=0, harm=None, sense=None, keep=0.0, fast=0, student=None, starm=None, options=None, device="cuda", outcome=None,
-          trigger=None, verifier=None, ask_floor=0.0, checker=None, tick0=0, crl=None):
+          trigger=None, verifier=None, ask_floor=0.0, checker=None, tick0=0, crl=None, brake=0.0, brake_arm=None, pgap=0):
     from couch.agent.motor import Asks, Chunks, Planner, Program, Ring, onehot, subgoal
     run, dev, n = Path(run), torch.device(device), env.n
     run.mkdir(parents=True, exist_ok=True)
@@ -406,6 +406,10 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
     gap, fhist, held, heldat = np.zeros(n), torch.zeros(n, 10, 2, device=dev), [None] * n, np.zeros(n, int)
     freet, cutat, cuts, lastjump = np.zeros(n, int), np.full(n, -1), np.zeros(n, bool), np.zeros(n)
     sides = ("left", "right", "top", "bottom")
+    brake_arm, braked = np.ones(n, bool) if brake_arm is None else np.asarray(brake_arm, bool), np.zeros(n, bool)
+
+    def wpad(p):
+        return any(w["pads"] is not None and np.array_equal(w["pads"], p) for w in getattr(pointer, "wps", ()))
     live = pointer is not None and not getattr(pointer, "instant", False)
     report = pointer.report if hasattr(pointer, "report") else (lambda i, what: None)
     attempt = (lambda i, phrase, kind, secs=0.0: pointer.attempt(phrase, kind, secs, env=i)) if hasattr(pointer, "attempt") else (lambda i, phrase, kind, secs=0.0: None)
@@ -622,7 +626,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         if tk[i] is not None and (tpend[i] == "done" or (tk[i][5] == "then" and not (tk[i][1] and any(same(tk[i][1], x) for x in queue[i])))):
                             tdisarm(i, "answered")
                     if a[0] == "program":
-                        prog.set(i, a[1], len(a) > 2 and a[2])
+                        prog.set(i, a[1], len(a) > 2 and a[2], pgap if wpad(a[1]) else 0)
                         has[i], frame[i], lift[i], wasprog[i] = False, False, False, True
                         stats["programs"] += 1
                         continue
@@ -890,7 +894,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     trigger.step(tick, win & (inpos | ~vert), feats)
                     for i, fid, p in trigger.last_fired():
                         r = tk[i]
-                        prog.set(i, p, r[3])
+                        prog.set(i, p, r[3], pgap if r[5] == "standing" and wpad(p) else 0)
                         has[i], follow[i], wasprog[i], tlive[i], stay[i] = False, False, True, False, False
                         tpend[i], mids[i] = "wait" if verifier is not None else "again", ("trigger", r[1], -1)
                         stats["fired"] += 1
@@ -907,9 +911,17 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     hold = idle & ((((haz - foot3[:, -1, None, :2]).norm(dim=-1) < 80) & (hlive > 0)).any(1) & (foot3[:, -1, 2] > 0.5)).cpu().numpy()
                     stats["holds"] += int(hold.sum())
                     stats["follow"] = stats.get("follow", 0) + int((has & follow).sum())
+                hm = torch.as_tensor(hold, device=dev)[:, None]
+                if brake:
+                    wp = [pointer.waypoint(i) if hasattr(pointer, "waypoint") else None for i in range(n)]
+                    brk = has & ~frame & (edge < 0) & (gap < brake) & brake_arm & np.array([w is not None and w.get("pads") is not None for w in wp])
+                    for i in np.flatnonzero(brk & ~braked):
+                        tlog("brake", i)
+                    braked = brk
+                    stats["brakes"] = stats.get("brakes", 0) + int(brk.sum())
+                    hold = hold | brk
                 idx = list(np.flatnonzero((has | hold) & ~stay))
                 if idx:
-                    hm = torch.as_tensor(hold, device=dev)[:, None]
                     aim = torch.where(hm, foot3[:, -1, :2], goal)
                     keep = hlive * (((haz - aim[:, None]).norm(dim=-1) > 40) | hm) if ground is not None and avoid else None
                     wet = ((foot3[:, -1, 3] < 0.3) & (foot3[:, -1, 4] < 0.3)).cpu().numpy()
@@ -960,15 +972,18 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     stats |= crl.step(tick, tok3, prev, foot3, new, d, cuts | (dark > 0), [pointer.waypoint(i) for i in range(n)] if hasattr(pointer, "waypoint") else None)
                 if outcome is not None:
                     outcome.commit(new, owned)
-                if plan.forced or prog.delays:
+                if plan.forced or prog.delays or prog.gaps:
                     with open(run / "experiments.jsonl", "a") as fh:
                         for i, r in plan.forced:
                             fh.write(json.dumps({"kind": "forced", "env": i, "tick": tick, "rank": r}) + "\n")
                         for i, dl in prog.delays:
                             fh.write(json.dumps({"kind": "delay", "env": int(i), "tick": tick, "delay": dl}) + "\n")
+                        for i, dl in prog.gaps:
+                            fh.write(json.dumps({"kind": "delay", "what": "gap", "env": int(i), "tick": tick, "delay": dl}) + "\n")
                     stats["forced"] = stats.get("forced", 0) + len(plan.forced)
                     stats["delayed"] = stats.get("delayed", 0) + len(prog.delays)
-                    plan.forced, prog.delays = [], []
+                    stats["gaps"] = stats.get("gaps", 0) + len(prog.gaps)
+                    plan.forced, prog.delays, prog.gaps = [], [], []
                 for i in np.flatnonzero(wasprog & ~prog.active()):
                     report(i, "program finished")
                     src, phrase, dl, *extra = mids.pop(i, ("program", intent[i], prog.lastdelay[i]))

@@ -379,8 +379,21 @@ class Program:
     def __init__(self, n, cap=300, jitter=0, neutral=12, seed=0):
         self.queue, self.then, self.pos, self.loop, self.ran, self.cap = [None] * n, [None] * n, np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), cap
         self.jitter, self.neutral, self.rng, self.delays, self.lastdelay = jitter, neutral, np.random.default_rng(seed + 17), [], np.full(n, -1)
+        self.gaps, self.grng = [], np.random.default_rng(seed + 19)
 
-    def set(self, i, pads, cycles=1):
+    def set(self, i, pads, cycles=1, gap=0):
+        if gap and len(pads):
+            p = next(k for k in range(1, len(pads) + 1) if k == len(pads) or (pads[k:] == pads[:-k]).all())
+            btn = pads[:p, 1:]
+            runs = np.flatnonzero(btn.any(1) & np.r_[True, (btn[1:] != btn[:-1]).any(1)])
+            if len(runs) >= 2:
+                e = runs[0] + int(np.argmax((btn[runs[0]:] != btn[runs[0]]).any(1)))
+                d = int(self.grng.integers(0, gap + 1))
+                at = np.repeat(np.arange(e, len(pads), p), d)
+                wait = pads[at]
+                wait[:, 1:] = 0
+                pads = np.insert(pads, at, wait, 0)
+                self.gaps.append((i, d))
         if self.jitter and len(pads) and int(cycles) <= 1 and pads[:, 1:].any():
             d = int(self.rng.integers(0, self.jitter + 1))
             wait = np.zeros((d, pads.shape[1]), pads.dtype)
