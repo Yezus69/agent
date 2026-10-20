@@ -4,7 +4,7 @@ import numpy as np
 import torch
 
 from couch.agent.motor import H, Chunks, Planner
-from couch.agent.scorer import COMMIT, ROW, XP, Scorer, checksum, family
+from couch.agent.scorer import ACTIVE, COMMIT, ROW, XP, Scorer, checksum, family, temper
 
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
 FACTORS = [25] + [2] * len(BUTTONS)
@@ -231,3 +231,68 @@ def test_structured_rows_keep_buttons_for_crl_arms_only(tmp_path):
     for t in range(6):
         for i in (0, 1):
             assert int(checksum(sc.regen(plan.chunks, rows[t, i], i, 64, plan.stops, "cpu"))[0]) == int(rows[t, i]["sum"])
+
+
+def test_temper_caps_the_top_propensity():
+    rng = np.random.default_rng(0)
+    for s in [rng.normal(0, 20, 12) for _ in range(20)] + [np.zeros(12), np.r_[100.0, np.zeros(11)]]:
+        tau, p = temper(s)
+        e = np.exp((s - s.max()) / tau)
+        assert p.max() <= 0.5 + 1e-12 and abs(p.sum() - 1) < 1e-12 and np.allclose(p, e / e.sum(), rtol=0, atol=1e-15)
+        assert s.std() == 0 or p.max() > 0.49
+
+
+class Ens(Lift):
+    def predict(self, tok3, prev, foot3, futs, b=None):
+        a = futs[..., 1].float().cumsum(-1)
+        pix = foot3[:, -1, None, None, :2] + torch.stack([torch.zeros_like(a), -10 * a], -1)
+        saw = torch.tensor([1.0, 0, 0]).expand(*futs.shape[:3], 3)
+        return {"pix": pix, "saw": saw, "ens": 4.0 * futs[..., 2].float().sum(-1) + futs[..., 3].float().sum(-1) + 0.1 * futs[..., 0, 0].float()}
+
+
+def blocked(tmp_path, monkeypatch, spread):
+    from couch.agent import crl
+    if spread is None:
+        monkeypatch.delattr(crl, "spread", raising=False)
+    else:
+        monkeypatch.setattr(crl, "spread", spread, raising=False)
+    n = 2
+    sc = Scorer(n, FACTORS, BUTTONS, ("A", "B", "Z"), tmp_path, seed=8, xp=1.0, arms=("C",), model=Ens(), tick=0)
+    plan = Planner(n, Chunks(n, FACTORS, 8), 64)
+    plan.score = sc
+    foot, goals = body(n, [160.0, 80.0])
+    for t in range(25):
+        tick(sc, plan, t, [0, 1], foot, goals, np.zeros((n, len(BUTTONS)), bool), n)
+    return sc, plan, foot, goals, [json.loads(l) for l in open(tmp_path / "experiments.jsonl")]
+
+
+def test_active_arm_draws_by_spread_with_exact_propensity(tmp_path, monkeypatch):
+    sc, plan, foot, goals, xs = blocked(tmp_path, monkeypatch, lambda out: out["ens"])
+    assert json.load(open(tmp_path / "xp_arms.json")) == {"A": [0], "U": [1]}
+    a, u = [x for x in xs if x["env"] == 0][0], [x for x in xs if x["env"] == 1][0]
+    assert a["xarm"] == "A" and not a["fallback"] and u["xarm"] == "U" and u["q"] == 1 / 48
+    raw = sc.draw(plan.chunks, a["tick"], [0], (sc.ring == 22).nonzero()[0], 64, 6, "cpu")[0, 6:54]
+    out = Ens().predict(None, None, foot[:1], raw[None])
+    s, dist = out["ens"][0].numpy(), (out["pix"][0] - goals[0]).norm(dim=-1)
+    ks = torch.tensor(plan.ks)
+    cost = ((dist[:, ks] + plan.cost * (ks + 1).float()).min(-1).values + dist[:, -1]).numpy()
+    ok = np.flatnonzero(cost <= np.quantile(cost, 0.25))
+    tau, p = temper(s[ok])
+    q = np.zeros(48)
+    q[ok] = p
+    assert a["q"] == q[a["row"]] > 0 and q.max() <= 0.5 + 1e-12 and a["eligible"] == len(ok) and a["tau"] == tau
+    rows = np.fromfile(tmp_path / "plan.bin", ROW).reshape(-1, 2)
+    assert ((rows["flag"][:, 0] & ACTIVE) > 0).sum() == a["len"] and not ((rows["flag"][:, 1] & ACTIVE) > 0).any()
+    assert sc.stats["xp_active"] == 1 and sc.stats["xp_fallback"] == 0
+
+
+def test_active_arm_falls_back_to_uniform_without_spread(tmp_path, monkeypatch):
+    sc, _, _, _, xs = blocked(tmp_path, monkeypatch, None)
+    a = [x for x in xs if x["env"] == 0][0]
+    assert a["xarm"] == "A" and a["fallback"] and a["q"] == 1 / 48 and sc.stats["xp_fallback"] == 1 and sc.stats["xp_active"] == 0
+
+    def old(out):
+        raise KeyError("ens")
+    (tmp_path / "old").mkdir()
+    sc, _, _, _, xs = blocked(tmp_path / "old", monkeypatch, old)
+    assert [x for x in xs if x["env"] == 0][0]["fallback"] and sc.stats["xp_fallback"] == 1
