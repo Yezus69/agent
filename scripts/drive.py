@@ -248,7 +248,7 @@ def main():
             from couch.agent.outcome import Outcome
             outcome = Outcome(run, env.factors, a.envs, dev, a.seed, outcome_config)
         if a.trigger:
-            assert a.point and opts is None, "--trigger needs the thinker and replaces --options"
+            assert (a.point or a.chain) and opts is None, "--trigger needs the thinker or a chain and replaces --options"
             from couch.agent.trigger import Trigger
             trigger = Trigger(a.envs, run, dev, hazard=a.hazard, seed=a.seed)
             trigger.load()
