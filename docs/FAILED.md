@@ -43,6 +43,9 @@ estimates from commit and note dates. Telemetry was used only to score unless an
   controls learned from experiments + planning. Details in the entries below.
 
 ## Perception
+- **Geometric "on target" firing at a student-pointed post (S3 x1F, 10-19 21:00)** - the step student points look-alikes for
+  "the post": 30 firings in BoB 2,400-8,000 units from the stake. Fixed by a free Qwen on-top check (recall on the only
+  on-top frames f3 b11: 4/4 and 3/4, 0 false yes on 28 hanging/near/far frames).
 - **Screen game-feedback detectors on today's play (W2, 10-19, runs/vrl/exp/events, held-out v0 / run2_audit3 / f5 and
   r1 bodies 10-11, telemetry scores only)** — the HUD reader reader_v8 (VLM labels, 10-04) makes health changes at 14x the
   true rate (precision 0.03-0.08); deaths 0.00-0.09; false star rises 5-18/body-hour; the HUD layout is unchanged since
@@ -149,6 +152,21 @@ gate (0.988 vs 0.918) leaked post-outcome pads and the afloat mask into the "exe
 fleets (x2) lose bodies to Lakitu's opening dialog (no A on land): let experiments vary buttons at a known rate.
 
 ## Credit and learners
+- **Paid thinker fleet for supply at the post (S3 x1S, 10-19 evening, Sol/Astra + standing programs + 10 Hz trigger + Luna
+  verifier)** - ~7-12 pp of a Codex week per hour (10 bodies), 0 post visits in its life; stopped by the owner on cost. Token
+  cost linear in play is a dead end for general agents (Fortnite/Bloodborne); the thinker belongs at goals and reflection.
+- **GRPO on the 10 Hz step student from life-judge rewards (S3 practice.py, x1F)** - 284 yoked updates per arm, KL to SFT
+  0.0, entropy unchanged; 1 positive of 486 judged segments (423 of 424 chain advances were timeouts). No reward, no learning.
+- **Active (ensemble-disagreement) vs uniform self-experimentation (S3, 23:45-03:00)** - shared-trunk heads not epistemic
+  (spread ~2 px vs 22-36 px error; OOD ratio 1.16/0.83), independent-GRU members borderline (1.19/1.07); G-X on 2,266
+  held-out experiments: no separation; and the comparison was CONTAMINATED (only the xp stratum was arm-isolated; Astra).
+  Revisit only with fully isolated post-fork data and an uncertainty estimate that passes the OOD test.
+- **Self-experiments without controls (S3 until 01:38)** - every structured experiment pressed a button, so "same state,
+  same stick, no button" was never randomized and the button's causal effect could not be identified (A-effect flat 8-10 px
+  on held-out experiments). Fixed by paired controls (p 0.5 buttons zeroed): A kept vs zeroed -> airborne 92% vs 5%.
+- **Planning with the learned model (CRL arm K) as the route to the post (S3 x1K)** - 1.74x raised landings per course-hour
+  vs a button-shuffled twin, but from more attempts (per-jump 6.1% vs 5.4%, CI crosses 0), more deaths (1.51x C) and less
+  course time (0.72x C); 0 top ticks. Knows that jumping near a ledge helps, not which jump lands on top.
 - **W1 imagination-readiness gate** (10-19, ~10 GPU-min training, zero paid calls) — direct15s world-model training learns:
   f5 visual MSE improves1.86/2.21/1.97% vs action-shuffle at2/5/15s, body95%>0; black/scene NLL also improves. Full gate fails:
   spatial transfer to the free student regresses, first-prefix15s evidence is small/ambiguous, health/coin/death/fall/water readers unadmitted.

@@ -5,6 +5,28 @@ Everything before 2026-10-16 (runs n1-n8, M1, M2, the credit defect, gates, pane
 afternoon's state (route runs dv1-dv6, swimming, practice, the distilled head) at ce82d6e. Older history by tag.
 
 ## Start here (next session)
+MORNING 2026-10-20 (Opus-only stars session S3, 17:35-07:00; everything in runs/s3: LOG.md is the timeline, astra/review.out.md
+the independent review; owner's bar in memory feedback-the-bar-2026-10-19-night: intelligence = speed of learning, world
+model + planning, novel, general). ZERO stars. What is now true:
+- Mining (runs/s3/MINED_SYNTHESIS.md): the Chain Chomp post had never been exercised (21.7 s within 300 units in 146 body-h);
+  the free lock-step fleet with exact-reset course spawns gives ~50-76 body-h per wall-hour at zero tokens.
+- The free fleet now navigates: a thinker-written chain (runs/s3/chain/chain.json) pointed by the 10 Hz step student with
+  timeout advance (G1b: plank crossing 35% vs 2-3% for every earlier thinker-off system, the first thinker-off Chomp-zone
+  and post visits; Qwen loop 6%). Bodies reach the post area but never stand on top (0 top ticks in all S3 runs).
+- CRL (couch/agent/crl.py, scripts/crl_train.py, gates scripts/crl_gate.py): one recurrent world model (Dyn-warm action
+  rollout + belief GRU + heads + ensemble) trained on ~400 body-h of own play: action-dependent prediction established
+  (logged chunk -72% foot loss vs shuffled; pooled-token prediction +15%); held-out raised-landing error 43.8 -> 26.4 px
+  over the night; the counterfactual button effect is NOT established (model disagreement only; Astra). The belief adds
+  nothing on unmapped play (G-C3).
+- Planning with the CRL (couch/agent/scorer.py, arm K) vs the same planner with buttons shuffled across candidates (S):
+  raised landings per course-hour 1.74x [1.48, 2.07] (body bootstrap), mostly from more attempts; K FAILED its guards
+  (deaths 1.51x C, course share 0.72x C). Paired randomized experiments with no-button controls (from 01:38): A kept vs
+  zeroed -> airborne 92% vs 5%: clean causal data now exists.
+- Running at 07:00 (zero paid tokens): the controller-REMAPPING adaptation test (runs/s3/remap/PREREG.md): fleet x2M plays
+  under 48 random mappings (8 stick symmetries x 6 A/B/Z orders; 8 held out, bodies 5,17,29 only), lineages M (belief) and
+  M0 (no belief) train on it; primary: M's prediction error 2-4 s after an UNSEEN mapping's onset >= 25% below M0 and a
+  shuffled-history control (in-context speed of learning). Read scripts/crl_adapt.py output in runs/s3/remap/adapt/ first.
+
 EVENING 2026-10-19 (owner: "Use the same world-model learner design, but test it directly on SM64"; the paid-thinker
 distillation and DAgger line is closed, see FAILED). runs/vrl/design/R11.md, build11/, exp/world11/ (Astra): an
 action-conditioned latent world model (causal attention 256x4, 15 s context, open-loop 150-tick rollout at 10 Hz, fixed
