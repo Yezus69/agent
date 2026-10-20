@@ -13,12 +13,12 @@ from couch.agent.sense import Hurt
 from sense_label import OUT, R, dec, ex, fades, pieces, piece, telem
 
 GATE = {"s3/x3C": range(8), "s3/x3D": range(8), "hands/f5": (10, 11), "vrl/exp/v0": range(12)}
-BOB, HOUR = 9, 36000
+BOB, HOUR, TAG = 9, 36000, "hurt7"
 
 
 @torch.no_grad()
 def apply(net, run, b, dev, gap=8, B=256):
-    path = OUT + f"apply/{run.replace('/', '_')}_b{b}.npz"
+    path = OUT + f"apply/{TAG}_{run.replace('/', '_')}_b{b}.npz"
     if os.path.exists(path):
         return dict(np.load(path))
     ts, pr, pp, lum = [], [], [], []
@@ -35,6 +35,7 @@ def apply(net, run, b, dev, gap=8, B=256):
             lo = max(gap - k, 0)
             p[lo:] = net.drop(full[k + lo - gap:len(full) - gap], full[k + lo:])
             z = net.state(fs)
+            z = z if z.shape[1] == 8 else torch.cat([torch.full_like(z[:, :1], 9.0), torch.full((len(z), 6), -9.0, device=dev), torch.full_like(z[:, :1], -9.0)], 1)
             pr.append(torch.cat([z[:, :7].softmax(1), torch.sigmoid(z[:, 7:])], 1).cpu().numpy().astype(np.float16))
             pp.append(p.cpu().numpy().astype(np.float16))
             lum.append((ims.float() @ torch.tensor([0.299, 0.587, 0.114], device=dev)).mean((1, 2)).cpu().numpy().astype(np.float16))
@@ -81,7 +82,7 @@ def match(det, truth, lo, hi):
 
 
 def pr(tp, nd, found, ne):
-    return {"precision": round(tp / max(nd, 1), 3), "recall": round(found / max(ne, 1), 3), "detections": nd, "events": ne}
+    return {"precision": round(tp / max(nd, 1), 3), "recall": round(found / max(ne, 1), 3), "detections": int(nd), "events": int(ne)}
 
 
 def score(net, dev, wetok, shift=False):
@@ -156,8 +157,10 @@ if __name__ == "__main__":
     ap.add_argument("--device", default="cuda:0")
     a = ap.parse_args()
     sd = torch.load(a.head, map_location=a.device)
-    net = Hurt().to(a.device).eval()
+    sd.setdefault("wetok", torch.zeros(()))
+    net = Hurt(classes=sd["state.3.weight"].shape[0]).to(a.device).eval()
     net.load_state_dict(sd)
+    TAG = os.path.basename(a.head)[:-3]
     wetok = bool(net.wetok > 0)
     out = {"head": a.head, "wet_logit": wetok, "real": score(net, a.device, wetok), "shifted": score(net, a.device, wetok, shift=True)}
     tot = {}
@@ -169,6 +172,6 @@ if __name__ == "__main__":
                 v += [r["precision"] * r["detections"], r["detections"], r["recall"] * r["events"], r["events"]]
         tot[k] = pr(*np.round(v).astype(int))
     out["pooled"] = tot
-    out["pass"] = {"death": tot["death_v1"]["precision"] >= 0.9 and tot["death_v1"]["recall"] >= 0.8, "hit": tot["hit"]["precision"] >= 0.8 and tot["hit"]["recall"] >= 0.7}
-    json.dump(out, open(OUT + "gate.json", "w"), indent=1)
+    out["pass"] = {"death": bool(tot["death_v1"]["precision"] >= 0.9 and tot["death_v1"]["recall"] >= 0.8), "hit": bool(tot["hit"]["precision"] >= 0.8 and tot["hit"]["recall"] >= 0.7)}
+    json.dump(out, open(OUT + ("gate.json" if TAG == "hurt7" else f"gate_{TAG}.json"), "w"), indent=1)
     print(json.dumps({"pooled": tot, "pass": out["pass"]}), flush=True)
