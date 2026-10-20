@@ -127,6 +127,7 @@ def main():
     ap.add_argument("--hazard", type=float, default=1 / 15, help="the trigger's firing probability per tick inside a window while its learned head is not trusted")
     ap.add_argument("--verify", type=int, default=0, help="Luna judges claims: every firing, and every fade while a body was in a course (a star or a death)")
     ap.add_argument("--verify-cap", type=int, default=300, help="at most this many Luna verdicts per hour")
+    ap.add_argument("--arrive", type=int, default=0, help="chain: the local VLM checks every 3 s per body whether Mario has reached the current (or next) waypoint; the chain advances only on its yes, never on a timeout")
     ap.add_argument("--ontop-check", type=int, default=0, help="without the grounder loop: an on-top program fires only after the local VLM says, on a fresh frame, that the body stands on top of the program's place")
     ap.add_argument("--life-cap", type=int, default=200, help="at most this many Luna life verdicts per hour (separate from --verify-cap)")
     ap.add_argument("--practice", type=int, default=0, help="the chain's step student learns from the verifier's judgment of each course life (one Luna call per life: which chain phrases were reached, and when): GRPO over waypoint segments, bodies alternate arm L (real advantages) and P (yoked placebo); needs --chain-mode student and --verify 1")
@@ -248,6 +249,8 @@ def main():
                 net, words = load_student(a.student or STUDENT, dev), Words(str(dev))
             pointer = ChainPointer(a.chain or None, a.envs, pro, env.frame_hw, words=words, seed=a.seed, log=run, mode=a.chain_mode, student=net, player=pointer if a.chain_mode == "thinker" else None, buttons=buttons, factors=env.factors)
             pointer.cap(a.chain_cap)
+            if a.arrive:
+                pointer.arrive = Grounder(Local(model=a.ground_model, log=str(run / "arrive_raw.jsonl"), workers=16, timeout=10.0, temperature=0.0, max_tokens=40, instructions="Answer only with the requested JSON."), a.envs, env.frame_hw)
         if a.student:
             from couch.agent.student import load as load_student
             from couch.agent.words import Words
@@ -312,6 +315,8 @@ def main():
             ground.local.close()
         if checker is not None:
             checker.local.close()
+        if getattr(pointer, "arrive", None) is not None:
+            pointer.arrive.local.close()
         if writer is not None:
             writer.close()
         if trigger is not None:

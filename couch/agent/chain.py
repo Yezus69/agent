@@ -69,6 +69,9 @@ def luma(j):
     return float(cv2.imdecode(np.frombuffer(j, np.uint8), cv2.IMREAD_REDUCED_GRAYSCALE_8).mean())
 
 
+ARRIVE = 30
+
+
 class ChainPointer:
     def __init__(self, chain_path, n, proposer, hw, words=None, spawn_ref=None, seed=0, log=None, arms=None, mode="student", student=None, player=None, buttons=(), factors=()):
         self.n, self.proposer, self.hw, self.words, self.mode, self.net, self.player = n, proposer, hw, words, mode, student, player
@@ -84,7 +87,8 @@ class ChainPointer:
             self.fut, self.asked, self.lat = [None] * n, np.full(n, -10 ** 9), 60
             self.last = [collections.deque(maxlen=3) for _ in range(n)]
             self.ledger = Ledger(self.run / "ledger.json") if self.run is not None else None
-        self.tok3 = self.foot3 = None
+        self.tok3 = self.foot3 = self.frames = self.arrive = None
+        self.confirm = {}
         self.emits, self.vec, self.limit, self.pool = [], {}, n, ThreadPoolExecutor(8)
         self.k, self.v, self.start, self.inside, self.entered = np.full(n, -1), np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool), np.zeros(n, bool)
         self.reach, self.busy, self.decided, self.sent, self.trying = [collections.deque(maxlen=3) for _ in range(n)], np.zeros(n, int), np.full(n, -10 ** 9), [None] * n, [None] * n
@@ -451,13 +455,14 @@ class ChainPointer:
             if tick - self.start[i] > self.wps[self.k[i]]["timeout"]:
                 self.score(i, False)
                 self.attempt(self.wps[self.k[i]]["arms"][self.v[i]], "chain_timeout", env=i)
-                last = self.k[i] == len(self.wps) - 1 or self.wps[self.k[i]]["pads"] is not None
+                last = self.arrive is not None or self.k[i] == len(self.wps) - 1 or self.wps[self.k[i]]["pads"] is not None
                 self.note("timeout" if last else "timeout_advance", i, wp=self.wps[self.k[i]]["id"], variant=int(self.v[i]), depth=int(self.k[i]) + (not last))
                 self.end(i)
                 self.k[i], self.start[i], self.sent[i] = self.k[i] + (not last), tick, None
                 self.reach[i].clear()
                 self.draw(i)
                 self.begin(i)
+        self.arrived()
         if self.mode == "qwen":
             for i in mine:
                 ph = self.wps[self.k[i]]["arms"][self.v[i]]
@@ -473,6 +478,33 @@ class ChainPointer:
             self.policy.save()
             self.psaved = tick
         return out
+
+    def arrived(self):
+        if self.arrive is None or self.frames is None:
+            return
+        for mid, stage, yes in self.arrive.verdicts():
+            i, k = (int(x) for x in mid.split(":")[:2])
+            self.counts[f"arrive{stage}_" + ("yes" if yes else "no")] += 1
+            if not (yes and self.inside[i] and self.k[i] <= k < len(self.wps) and self.wps[k]["pads"] is None):
+                continue
+            if stage == 0:
+                self.confirm[i] = (k, self.tick + 10)
+            else:
+                self.note("arrived", i, wp=self.wps[k]["id"], skip=int(k - self.k[i]), secs=(self.tick - self.start[i]) / 10)
+                while self.k[i] <= k:
+                    self.advance(i, "verified", self.k[i] == k)
+        for i, (k, due) in list(self.confirm.items()):
+            if self.tick >= due:
+                del self.confirm[i]
+                if self.inside[i] and self.k[i] <= k < len(self.wps):
+                    self.arrive.check(f"{i}:{k}:{self.tick}", 1, self.frames[i], self.wps[k]["arms"][self.v[i] if k == self.k[i] else 0])
+        due = self.inside & (self.owner == CHAIN) & ((self.tick + 7 * np.arange(self.n)) % ARRIVE == 0)
+        for i in np.flatnonzero(due):
+            if i in self.confirm or not 0 <= self.k[i] < len(self.wps) or self.wps[self.k[i]]["pads"] is not None:
+                continue
+            k = int(self.k[i]) + int((self.tick // ARRIVE + i) % 2 and self.k[i] + 1 < len(self.wps) and self.wps[self.k[i] + 1]["pads"] is None)
+            self.arrive.check(f"{i}:{k}:{self.tick}", 0, self.frames[i], self.wps[k]["arms"][self.v[i] if k == self.k[i] else 0])
+            self.counts["arrive_asks"] += 1
 
     def student(self, out, due):
         if not due:

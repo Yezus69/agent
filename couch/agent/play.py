@@ -521,7 +521,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     stats["cuts"] += 1
             if pointer is not None:
                 pointer.offer(jp)
-                pointer.tok3, pointer.foot3 = tok3, foot3
+                pointer.tok3, pointer.foot3, pointer.frames = tok3, foot3, frames
                 free = ~has & ~prog.active()
                 freet = np.where(free, freet + 1, 0)
                 lat = int(getattr(pointer, "lat", 60))
