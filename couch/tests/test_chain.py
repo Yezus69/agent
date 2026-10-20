@@ -202,7 +202,7 @@ def test_student_goals_hop_and_done(tmp_path):
 
 
 def test_timeout_advances_without_credit(tmp_path):
-    ptr, sim = make(tmp_path, n=1, timeout=3.0), Sim(1)
+    ptr, sim = make(tmp_path, n=1, timeout=3.0, program0=False), Sim(1)
     assert [w["timeout"] for w in ptr.wps] == [200, 200, 200]
     sim.push(0, entry())
     sent = []
@@ -298,3 +298,13 @@ def test_release_on_still_view(tmp_path):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-q"])
+
+
+def test_program_waypoint_held_until_verified(tmp_path):
+    ptr, sim = make(tmp_path, n=1, timeout=3.0), Sim(1)
+    sim.push(0, entry())
+    run(ptr, sim, 0, 800)
+    kinds = [r["kind"] for r in log(tmp_path)]
+    assert ptr.k[0] == 0 and kinds.count("timeout_advance") == 0 and kinds.count("timeout") >= 2
+    ptr.attempt(ptr.wps[0]["arms"][0], "verified", env=0)
+    assert ptr.k[0] == 1

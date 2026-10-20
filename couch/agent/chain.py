@@ -148,7 +148,7 @@ class ChainPointer:
             self.ledger.event(phrase, kind, secs)
         if kind == "tries":
             self.trying[env] = phrase
-        if kind == "reached" and self.inside[env] and 0 <= self.k[env] < len(self.wps):
+        if kind in ("reached", "verified") and self.inside[env] and 0 <= self.k[env] < len(self.wps):
             j = next((j for j in range(self.k[env], len(self.wps)) if any(self.same(phrase, p) for p in self.wps[j]["arms"])), None)
             if j is not None:
                 self.note("claim", env, source="grounder" if self.owner[env] == CHAIN else "player", wp=self.wps[j]["id"], phrase=phrase)
@@ -413,7 +413,7 @@ class ChainPointer:
             if tick - self.start[i] > self.wps[self.k[i]]["timeout"]:
                 self.score(i, False)
                 self.attempt(self.wps[self.k[i]]["arms"][self.v[i]], "chain_timeout", env=i)
-                last = self.k[i] == len(self.wps) - 1
+                last = self.k[i] == len(self.wps) - 1 or self.wps[self.k[i]]["pads"] is not None
                 self.note("timeout" if last else "timeout_advance", i, wp=self.wps[self.k[i]]["id"], variant=int(self.v[i]), depth=int(self.k[i]) + (not last))
                 self.end(i)
                 self.k[i], self.start[i], self.sent[i] = self.k[i] + (not last), tick, None
