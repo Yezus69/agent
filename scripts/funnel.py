@@ -102,6 +102,8 @@ def arms(run, n):
 def score(run):
     run = Path(run)
     t = stages.telem(run / "telem")
+    if t is None:
+        raise FileNotFoundError(f"no telemetry in {run / 'telem'} yet")
     T, n = t["level"].shape
     row0 = int(t["row"][0])
     G = stages._geometry(t, stages.SM64)
