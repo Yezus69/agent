@@ -27,12 +27,13 @@ def main():
     ap.add_argument("--init", default=None, help="start a new lineage from these weights (fresh optimizer); a lineage's own checkpoint wins when it exists")
     ap.add_argument("--xp-arm", default=None, help="the xp stratum keeps only xp rows of bodies in this arm of <run>/xp_arms.json")
     ap.add_argument("--name", default="", help="lineage name: checkpoints and logs are crl_<name>*")
+    ap.add_argument("--remap-weight", type=float, default=0.5, help="share of windows drawn from remapped controller segments (<run>/maps.bin, map > 0); held-out maps are never drawn")
     a = ap.parse_args()
     out, name, dev = Path(a.out), ("t0" if a.twin else "crl") + (f"_{a.name}" if a.name else ""), torch.device(a.dev)
     out.mkdir(parents=True, exist_ok=True)
     if dev.type == "cuda":
         torch.cuda.set_device(dev)
-    win = Windows(stores(), seed=a.seed + 7 * a.twin, arm=a.xp_arm)
+    win = Windows(stores(), seed=a.seed + 7 * a.twin, arm=a.xp_arm, remap=a.remap_weight)
     factors, ck = win.src[0].factors, out / f"{name}.pt"
     m = CRL.warm(a.dyn, factors, belief=not a.twin)
     step, state = 0, None
@@ -56,12 +57,12 @@ def main():
         opt.load_state_dict(state["opt"])
     log = open(out / f"{name}_train.jsonl", "a")
     w = lambda **r: (log.write(json.dumps(r) + "\n"), log.flush())
-    w(event="start", time=time.time(), step=step, twin=a.twin, dev=a.dev, init=str(src), xp_arm=a.xp_arm, params=sum(p.numel() for p in m.parameters()),
-      stores={str(s.root): {"rows": s.R, "n": s.n, "train_bodies": len(s.bodies), "sense": s.sense, "labels": s.labels, "events": {k: int(len(v[0])) for k, v in s.ev.items()}} for s in win.src})
+    w(event="start", time=time.time(), step=step, twin=a.twin, dev=a.dev, init=str(src), xp_arm=a.xp_arm, remap_weight=a.remap_weight, params=sum(p.numel() for p in m.parameters()),
+      stores={str(s.root): {"rows": s.R, "n": s.n, "train_bodies": len(s.bodies), "sense": s.sense, "labels": s.labels, "cells": s.cells, "events": {k: int(len(v[0])) for k, v in s.ev.items()}} for s in win.src})
     q = win.stream(a.windows)
     t0 = last = saved = indexed = time.time()
     ema, wait, n0 = {}, 0.0, step
-    names = list(Windows.MIX) + ["raised_own_sense", "not_raised"]
+    names = list(Windows.MIX) + ["raised_own_sense", "not_raised", "identity", "remapped"]
     fs, fn = torch.zeros(len(names), device=dev), torch.zeros(len(names), device=dev)
     while time.time() - t0 < a.minutes * 60:
         tw = time.time()
@@ -70,7 +71,7 @@ def main():
         diag = {}
         with torch.autocast(dev.type, dtype=torch.bfloat16):
             l = losses(m, bt, diag)
-        g = torch.stack([bt["cat"].flatten(), len(Windows.MIX) + 1 - bt["raised"].flatten().long()])
+        g = torch.stack([bt["cat"].flatten(), len(Windows.MIX) + 1 - bt["raised"].flatten().long(), len(Windows.MIX) + 2 + bt["mapped"].long().repeat_interleave(bt["pos"].shape[1])])
         for gi in g:
             fs.index_add_(0, gi, diag["foot"].float())
             fn.index_add_(0, gi, diag["n"].float())
@@ -94,7 +95,7 @@ def main():
             fn.zero_()
         if now - indexed >= a.reindex * 60:
             indexed = now
-            w(event="reindex", step=step, time=now, grown=win.refresh())
+            w(event="reindex", step=step, time=now, grown=win.refresh(), cells={str(s.root): s.cells for s in win.src if s.map is not None})
         if now - saved >= a.save * 60:
             saved = now
             m.save(ck, opt=opt.state_dict(), step=step)
