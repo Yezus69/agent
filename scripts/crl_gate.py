@@ -1,5 +1,7 @@
 import argparse
+import glob
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -27,6 +29,8 @@ FORCED = LAND + ("hands/m7", "hands/x1", "hands/x2", "s3/x1F")
 CALIB = ("hands/f1", "hands/f3", "hands/f4")
 PROBE = {"raised_err": (41, 52), "a_effect": (7.5, 18), "flat_err": (20, 23)}
 CTX = 152
+ARM = {"A": 1, "U": 2}
+GX = ("s3/x1K", "s3/x1F")
 
 
 def held(b):
@@ -86,17 +90,32 @@ class Run:
             s = s[:len(s) // (2 * n) * 2 * n].reshape(-1, n, 2)[..., 0]
             e = np.r_[np.zeros((1, n), bool), (s[1:] >= 128) & (s[:-1] < 128)]
             self.edge = e[np.arange(R) + H * self.launch]
-        self.xp, p = np.zeros((0, 2), np.int64), d / "experiments.jsonl"
+        self.xp, p = np.zeros((0, 5), np.int64), d / "experiments.jsonl"
         if p.exists():
             ev = [json.loads(line) for line in open(p) if '"forced"' in line or '"xp"' in line]
-            ev = np.array([(e["env"], e["tick"]) for e in ev if e.get("kind") in ("forced", "xp")], np.int64).reshape(-1, 2)
+            ev = np.array([(e["env"], e["tick"], e["kind"] == "xp", e.get("len", 0), ARM.get(e.get("xarm"), 0)) for e in ev if e.get("kind") in ("forced", "xp")], np.int64).reshape(-1, 5)
             gx, gs = groups(ev[:, 1]) if len(ev) else [], [np.flatnonzero(self.clock == c) for c in range(self.clock[-1] + 1)]
             rows, k = [], min(len(gx), len(gs))
             for ix, rs in zip(gx[len(gx) - k:], gs[len(gs) - k:]):
                 j = np.clip(np.searchsorted(tk[rs], ev[ix, 1]), 0, len(rs) - 1)
                 hit = tk[rs][j] == ev[ix, 1]
-                rows.append(np.c_[rs[j[hit]], ev[ix, 0][hit]])
+                rows.append(np.c_[rs[j[hit]], ev[ix][hit][:, [0, 2, 3, 4]]])
             self.xp = np.concatenate(rows) if rows else self.xp
+        self.plan = None
+        if (d / "plan.bin").exists():
+            from couch.agent.scorer import ROW
+            pl = np.fromfile(d / "plan.bin", ROW)
+            pl = pl[:len(pl) // n * n].reshape(-1, n)
+            self.plan = (pl["tick"][:, 0].astype(np.int64), pl["flag"])
+
+    def full(self, r, b, L):
+        from couch.agent.scorer import XP
+        if self.plan is None:
+            return np.zeros(len(r), bool)
+        pt, fl = self.plan
+        i = np.clip(np.searchsorted(pt, self.tk[r]), 0, len(pt) - 1)
+        ok = (pt[i] == self.tk[r]) & (i + L <= len(pt))
+        return np.array([o and bool((fl[j:j + l, e] & XP).all()) and pt[min(j + l, len(pt)) - 1] == pt[j] + l - 1 for o, j, l, e in zip(ok, i, L, b)])
 
     def fits(self, t, C=CTX):
         return (t - C + 1 >= self.start[t]) & (t + H < self.end[t])
@@ -239,6 +258,12 @@ def c1(models, runs, rows, seed=0):
     return res, keep
 
 
+def nll(saw, fu, ms):
+    t3 = torch.stack([fu[..., 3], fu[..., 4], (1 - fu[..., 3] - fu[..., 4]).clamp_min(0)], -1).clamp_min(0)
+    lw = -(t3 / t3.sum(-1, keepdim=True).clamp_min(1e-6) * saw.log_softmax(-1)).sum(-1)
+    return (lw * ms).sum(1).numpy(), ms.sum(1).numpy()
+
+
 def scores(o, run, b, t, model):
     y = torch.from_numpy(np.asarray(run.y[t, b], np.float32))
     f0 = torch.from_numpy(np.asarray(run.foot[t, b], np.float32))
@@ -251,9 +276,7 @@ def scores(o, run, b, t, model):
     ls = F.binary_cross_entropy_with_logits(o["foot"][..., 2], (fu[..., 3] + fu[..., 4]).clamp(0, 1), reduction="none")
     out = {"foot_sum": (lf * m).sum(1).numpy(), "foot_n": m.sum(1).numpy(), "sup_sum": (ls * ms).sum(1).numpy(), "sup_n": ms.sum(1).numpy(), "moat": run.moat[t, b]}
     if "saw" in o:
-        t3 = torch.stack([fu[..., 3], fu[..., 4], (1 - fu[..., 3] - fu[..., 4]).clamp_min(0)], -1).clamp_min(0)
-        lw = -(t3 / t3.sum(-1, keepdim=True).clamp_min(1e-6) * o["saw"].log_softmax(-1)).sum(-1)
-        out |= {"saw_sum": (lw * ms).sum(1).numpy(), "saw_n": ms.sum(1).numpy()}
+        out["saw_sum"], out["saw_n"] = nll(o["saw"], fu, ms)
     if "lat" in o:
         tgt = model.lat_target(*(torch.from_numpy(np.ascontiguousarray(run.tok[t + dt, b])) for dt in (0, H))).cpu()
         out["lat19"] = ((o["lat"][:, -1] - tgt) ** 2).mean(-1).numpy()
@@ -365,6 +388,66 @@ def gv(models, runs, rows):
     return res
 
 
+def gx_rows(runs):
+    out, info = {}, {}
+    for name in GX:
+        run = runs.get(name)
+        if run is None or not len(run.xp):
+            continue
+        x = run.xp[(run.xp[:, 2] == 1) & held(run.xp[:, 1])]
+        f = run.full(x[:, 0], x[:, 1], x[:, 3])
+        x = x[f & run.fits(x[:, 0])]
+        out[name], info[name] = x, {"held_xp": int(len(f)), "full": int(f.sum()), "rows": int(len(x))}
+    return out, info
+
+
+@torch.no_grad()
+def gx(models, runs, rows):
+    acc, meta = {m: [] for m in models}, []
+    B = min(m.B for m in models.values())
+    for name, rs in rows.items():
+        run = runs[name]
+        for i in range(0, len(rs), B):
+            t, b = rs[i:i + B, 0], rs[i:i + B, 1]
+            tok, foot, pad, flag = fetch(run, b, t, max(m.C for m in models.values()))
+            f = chunks(run, b, t)
+            na = f.clone()
+            na[..., 1] = 0
+            y = torch.from_numpy(np.asarray(run.y[t, b], np.float32))
+            fin = torch.isfinite(y[..., 0])
+            fu = torch.from_numpy(np.asarray(run.foot[t[:, None] + 1 + np.arange(H), b[:, None]], np.float32))
+            ms = torch.isfinite(fu[..., 3]) & (fu[..., 2] > 0.5) & torch.from_numpy(np.asarray(run.foot[t, b, 2], np.float32) > 0.5)[:, None]
+            last = torch.where(fin, torch.arange(4), -1).max(1).values
+            dy = torch.where(last >= 0, y[torch.arange(len(t)), last.clamp_min(0), 1], torch.zeros(len(t)))
+            meta.append(np.c_[(run.act[t[:, None] + 1 + np.arange(H), b[:, None]] & 0x800).any(1) > 0, (last >= 0).numpy(), (dy <= -25).numpy() & (last >= 0).numpy(), (f[..., 1] > 0).any(1).numpy(), rs[i:i + B, 4]])
+            for m, model in models.items():
+                C = model.C
+                s = model.state(tok[:, -C:].to(model.dev), foot[:, -C:].to(model.dev), pad[:, -(C - 1):].to(model.dev), flag[:, -C:].to(model.dev))
+                o1, o0 = ({k: v.float().cpu() for k, v in model.roll(s, x.to(model.dev)).items()} for x in (f, na))
+                p1, p0 = o1["foot"][:, SL - 1, :2], o0["foot"][:, SL - 1, :2]
+                e = torch.where(fin, (p1 - torch.nan_to_num(y, posinf=0.0, neginf=0.0)).norm(dim=-1), torch.zeros(()))
+                r = np.c_[(e.sum(1) / fin.sum(1).clamp_min(1)).numpy(), (p1 - p0).norm(dim=-1).mean(1).numpy()]
+                acc[m].append(np.c_[r, np.c_[nll(o1["saw"], torch.nan_to_num(fu), ms)] if "saw" in o1 else np.full((len(t), 2), np.nan)])
+    meta = np.concatenate(meta)
+    air, lab, up, hasA, arm = (meta[:, k].astype(bool) if k < 4 else meta[:, k] for k in range(5))
+    return {m: np.concatenate(v) for m, v in acc.items()}, {"all": np.ones(len(air), bool), "air": air, "ground": ~air, "raised": up, "flat": lab & ~up, "armA": arm == 1, "armU": arm == 2}, lab, hasA
+
+
+def gx_report(r, splits, lab, hasA, ref=None, seed=0):
+    out = {}
+    for k, m in splits.items():
+        e, a = r[m & lab, 0], r[m & hasA, 1]
+        out[k] = {"rows": int(m.sum()), "err": med(e) if len(e) else None, "a_effect": med(a) if len(a) else None}
+        if np.isfinite(r[m, 2]).all() and m.any():
+            i = np.random.default_rng(seed).integers(0, m.sum(), (1000, m.sum()))
+            sm, sn = r[m, 2], r[m, 3]
+            out[k]["nll"] = {"mean": round(float(sm.sum() / max(1, sn.sum())), 4), "ci90": [round(float(v), 4) for v in np.percentile(sm[i].sum(1) / np.maximum(1, sn[i].sum(1)), [5, 95])]}
+        if ref is not None and len(e):
+            out[k]["d_err_vs_ref"] = med(r[m & lab, 0] - ref[m & lab, 0])
+            out[k]["d_aeff_vs_ref"] = med(r[m & hasA, 1] - ref[m & hasA, 1]) if len(a) else None
+    return out
+
+
 def films(root, b):
     out, last = [], None
     for f in sorted((Path(root) / "episodes").glob(f"e{b:02d}_*.npz")):
@@ -422,6 +505,29 @@ def sheet(keep, runs, base, path, count=8, seed=1):
     return str(path)
 
 
+def lineage(path):
+    m = re.match(r"crl_(?:([A-Za-z]+)_)?s(\d+)$", Path(path).stem)
+    return (m.group(1) or "main", int(m.group(2))) if m else (Path(path).stem, -1)
+
+
+def many(a, dev):
+    paths = list(dict.fromkeys(p for g_ in a.many.split(",") for p in sorted(glob.glob(g_), key=lambda q: lineage(q)[1])))
+    runs = {nm: Run(nm) for nm in GX if (RUNS / nm / "store/meta.json").exists()}
+    rows, info = gx_rows(runs)
+    print("G-X rows", info, flush=True)
+    models = {Path(q).stem: load(q, dev) for q in paths}
+    res, splits, lab, hasA = gx(models, runs, rows)
+    ref = Path(paths[0]).stem
+    curve = [{"ckpt": q, "lineage": lineage(q)[0], "step": lineage(q)[1]} | gx_report(res[Path(q).stem], splits, lab, hasA, None if Path(q).stem == ref else res[ref]) for q in paths]
+    out = Path(a.out or OUT)
+    out.mkdir(parents=True, exist_ok=True)
+    json.dump({"ref": paths[0], "rows": info, "splits": {k: int(v.sum()) for k, v in splits.items()}, "labelled": int(lab.sum()), "with_A": int(hasA.sum()), "curve": curve}, open(out / "gx_curve.json", "w"), indent=1)
+    for c in curve:
+        e, x, d = c["all"]["err"], c["all"]["a_effect"], c["all"].get("d_err_vs_ref")
+        print(f"{c['lineage']:5s} s{c['step']:<7d} rows {c['all']['rows']} err {e['med']} {e['ci90']} aeff {x['med']} {x['ci90']} raised err {c['raised']['err']['med'] if c['raised']['err'] else None} nll {c['all'].get('nll', {}).get('mean')}"
+              + (f" d_err {d['med']} {d['ci90']}" if d else ""), flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", default=str(DYN0))
@@ -431,14 +537,19 @@ def main():
     ap.add_argument("--out", default=None)
     ap.add_argument("--calib", type=int, default=0)
     ap.add_argument("--only", default="c1,c2,c3,v")
+    ap.add_argument("--many", default=None, help="comma-separated checkpoint globs: G-X only, every checkpoint on identical rows, paired against the first; writes gx_curve.json")
     a = ap.parse_args()
     torch.set_num_threads(16)
     t0, dev, only = time.time(), torch.device(a.device), set(a.only.split(","))
     if dev.type == "cuda":
         torch.cuda.set_per_process_memory_fraction(3.5 * 2 ** 30 / torch.cuda.get_device_properties(dev).total_memory, dev)
+    if a.many:
+        many(a, dev)
+        print("seconds", round(time.time() - t0, 1), flush=True)
+        return
     out = Path(a.out or OUT / Path(a.ckpt).stem)
     out.mkdir(parents=True, exist_ok=True)
-    runs = {nm: Run(nm) for nm in (CALIB if a.calib else FORCED) if (RUNS / nm / "store/meta.json").exists()}
+    runs = {nm: Run(nm) for nm in (CALIB if a.calib else FORCED + (GX if "gx" in only else ())) if (RUNS / nm / "store/meta.json").exists()}
     for nm, run in runs.items():
         print(nm, "rows", run.R, "launches", len(run.seg), "telem", [(x["telem"], x["corr"]) for x in run.align], "sense", run.edge is not None, "xp", len(run.xp), flush=True)
     models = {"model": load(a.ckpt, dev)}
@@ -461,14 +572,19 @@ def main():
             rep["G-C1"], rep["sheet"] = res, sheet(keep, runs, base, out / "landings.jpg")
             print("G-C1", json.dumps(res), flush=True)
         if "c2" in only:
-            rep["G-C2"] = c2(models, runs, forced_rows(runs), base)
+            rep["G-C2"] = c2(models, runs, forced_rows({nm: runs[nm] for nm in FORCED if nm in runs}), base)
             print("G-C2", json.dumps(rep["G-C2"]), flush=True)
         if "c3" in only:
-            rep["G-C3"] = c3(models["model"], load(a.twin, dev) if a.twin else None, runs, course_rows(runs))
+            rep["G-C3"] = c3(models["model"], load(a.twin, dev) if a.twin else None, runs, course_rows({nm: runs[nm] for nm in FORCED if nm in runs}))
             print("G-C3", json.dumps(rep["G-C3"]), flush=True)
         if "v" in only:
-            rep["G-V"] = gv(models, runs, forced_rows(runs, course=True))
+            rep["G-V"] = gv(models, runs, forced_rows({nm: runs[nm] for nm in FORCED if nm in runs}, course=True))
             print("G-V", json.dumps(rep["G-V"]), flush=True)
+        if "gx" in only:
+            rows, info = gx_rows(runs)
+            res, splits, lab, hasA = gx(models, runs, rows)
+            rep["G-X"] = {"rows": info} | {m: gx_report(res[m], splits, lab, hasA, None if m == base else res[base]) for m in models}
+            print("G-X", json.dumps(rep["G-X"]), flush=True)
         c1p, c2p = rep.get("G-C1", {}).get("model", {}).get("pass", False), rep.get("G-C2", {}).get("model", {}).get("pass", False)
         rep["ship"] = "live arms, read as button consequences" if c1p and c2p else ("live arms, read as a navigation model" if c2p else "no live arm: FAILED entry, keep the checkpoint")
         print("ship:", rep["ship"], flush=True)
