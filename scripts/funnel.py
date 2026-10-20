@@ -1,7 +1,9 @@
 import argparse
 import glob
 import json
+import shutil
 import sys
+import time
 from pathlib import Path
 
 import cv2
@@ -10,8 +12,55 @@ import numpy as np
 sys.path.insert(0, "/home/yezus/agent/runs/rl/build")
 from eval_score import stages
 
-STAKE, GP, HZ, HOUR = np.array([260.0, 1920.0]), 0x0080023C, 10, 36000
-COLS = ("body_h", "entries", "course", "plank", "cross", "upper15", "zone", "zone_t", "post", "post_t", "top_t", "pounds", "release3", "stars", "deaths")
+HZ, HOUR, TOKB = 10, 36000, 15 * 20 * 64
+STAKE, FENCE = np.array([260.0, 1920.0]), np.array([1957.0, 768.0, 4886.0])
+GP, GP_LAND = 0x008008A9, 0x0080023C
+BINS = (("gap0-3", 0, 3), ("gap4-7", 4, 7), ("gap8-12", 8, 12))
+RAW = ("ground_raw.jsonl", "arrive_raw.jsonl", "ontop_raw.jsonl")
+DEFS = {
+    "body_h": "body-hours with known telemetry (36,000 ticks = 1 h)",
+    "course": "share of known ticks in Bob-omb Battlefield (level 9)",
+    "castle": "share of known ticks outside the course (castle, grounds, menus)",
+    "entries": "telemetry course entries (start of a level-9 span)",
+    "restart": "events.jsonl kind restart (own pause-menu exit started)",
+    "retry": "events.jsonl kind retry",
+    "rfail": "events.jsonl kind restart_failed",
+    "reent_x": "median s from a course exit (telemetry, no death in the life) to the next entry",
+    "reent_d": "median s from a course death (telemetry) to the next entry",
+    "fence_own": "chain.jsonl advance of waypoint fence_at_ramp (own, grounder-verified)",
+    "fence_tel": "telemetry fence arrivals: onsets of < 500 units (3D) of (1957, 768, 4886), after >= 10 s away",
+    "first_fence": "lives with a telemetry fence arrival (the first one counts)",
+    "ff900": "of those, the body is < 900 units of the stake at y > 650 within 60 s",
+    "far_east": "share of course ticks at x >= 2500",
+    "approach": "onsets of < 900 units of the stake at y > 650 after >= 10 s outside it",
+    "zone_s": "s at < 900 units of the stake, y > 650",
+    "post_s": "s at < 300 units of the stake, y > 650",
+    "top_s": "s at < 100 units of the stake, y > 940",
+    "visits": "post visits: spans of the zone_s region merged over gaps <= 3 s",
+    "v300_s": "median s within 300 units (y > 650) per post visit",
+    "low_exit": "post visits followed by y < 300 within 10 s of their end",
+    "fire": "experiments.jsonl delay what=gap (a post-program firing), by gap bin",
+    "gp": "ACT_GROUND_POUND onsets < 150 units of the stake at y > 900, binned by the gap of the body's last firing within 15 s (none = no firing)",
+    "top_land": "ACT_GROUND_POUND_LAND onsets < 100 units of the stake at y > 940",
+    "stars": "telemetry star count increments",
+    "hit_t": "telemetry in-course hits: health wedge (hp >> 8) drops, excluding swimming ((action & 0x1C0) == 0xC0) in the prior 30 ticks and +-20 ticks of a level change",
+    "death_t": "telemetry in-course deaths: health falls below 0x100 on the same level",
+    "hit_s": "sensed hits (events.jsonl kind hit) at in-course ticks",
+    "death_s": "sensed deaths (events.jsonl kind death) at in-course ticks",
+    "per_ch": "x_ch columns are per course-hour, x_bh per body-hour",
+    "precision": "sensed death true iff a telemetry in-course health < 0x100 in the 0-15 s before it; telemetry death recalled iff a sensed death within 15 s after it; sensed hit true iff a telemetry hit (hit_t) within +-10 ticks; hits in the swim mask are dropped on both sides; last 2 h",
+}
+
+
+def jl(path):
+    out = []
+    if Path(path).exists():
+        for line in open(path):
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                pass
+    return out
 
 
 def spans(m, gap=0):
@@ -24,76 +73,231 @@ def spans(m, gap=0):
     return out
 
 
+def win(m, lo, hi):
+    c = np.vstack([np.zeros((1,) + m.shape[1:], int), np.cumsum(m, 0)])
+    i = np.arange(len(m))
+    return c[np.clip(i + hi + 1, 0, len(m))] - c[np.clip(i + lo, 0, len(m))]
+
+
+def onset(m):
+    return m & ~np.vstack([np.zeros((1,) + m.shape[1:], bool), m[:-1]])
+
+
 def arms(run, n):
-    p = Path(run) / "arms.json"
-    if not p.exists():
-        return {"all": list(range(n))}
-    return {k: [int(b) for b in v if int(b) < n] for k, v in json.load(open(p))["envs"].items()} | {"all": list(range(n))}
+    run, out = Path(run), {"all": list(range(n))}
+    if (run / "crl_arms.json").exists():
+        out |= {f"crl:{k}": [int(b) for b in v if int(b) < n] for k, v in json.load(open(run / "crl_arms.json"))["envs"].items()}
+    if (run / "s4_arms.json").exists():
+        for k, v in json.load(open(run / "s4_arms.json")).items():
+            on = sorted(int(b) for b in v if int(b) < n)
+            out |= {f"{k}:on": on, f"{k}:off": sorted(set(range(n)) - set(on))}
+    seen, keep = set(), {}
+    for k, v in out.items():
+        if v and tuple(v) not in seen:
+            seen.add(tuple(v))
+            keep[k] = v
+    return keep
 
 
 def score(run):
     run = Path(run)
     t = stages.telem(run / "telem")
+    if t is None:
+        raise FileNotFoundError(f"no telemetry in {run / 'telem'} yet")
     T, n = t["level"].shape
     row0 = int(t["row"][0])
-    se = stages.from_telem(t, HZ, source=run.name, starts=stages.new_games(run, n, T, row0))
-    lv, pos, act = t["level"], t["pos"], t["action"].astype(np.int64)
-    y, d = pos[..., 1], np.hypot(pos[..., 0] - STAKE[0], pos[..., 2] - STAKE[1])
-    bob = lv == 9
+    G = stages._geometry(t, stages.SM64)
+    lv, pos, act, hp = t["level"], t["pos"], t["action"].astype(np.int64), t["health"].astype(int)
+    x, y, z = pos[..., 0], pos[..., 1], pos[..., 2]
+    d = np.hypot(x - STAKE[0], z - STAKE[1])
+    bob, known = G["bob"], G["known"]
     up = bob & (y > 650)
-    m = {"known": lv >= 0, "bob": bob, "zone_t": up & (d < 900), "post_t": up & (d < 300), "top_t": bob & (d < 100) & (y > 940)}
-    gp = bob & (act == GP) & (d < 150) & (y > 800)
-    land = gp & ~np.vstack([np.zeros((1, n), bool), gp[:-1]])
-    ev = [{"kind": {"bridge": "plank", "entry": "entries", "death": "deaths", "star": "stars"}[e["stage"]], "body": e["body"], "t0": e["t0"], "t1": e["t1"], "crossed": e.get("kind") == "crossed"}
-          for e in se.events if e["stage"] in ("bridge", "entry", "death", "star")]
-    ev += [{"kind": "cross", "body": e["body"], "t0": e["t0"], "t1": e["t1"]} for e in ev if e["kind"] == "plank" and e["crossed"]]
+    zone = up & (d < 900)
+    m = {"known": known, "bob": bob, "out": known & ~bob, "far": bob & (x >= 2500), "zone": zone, "post": up & (d < 300), "top": bob & (d < 100) & (y > 940)}
+    died = G["died"] & bob
+    wet = win(G["wet"], -30, 0) > 0
+    z0 = np.zeros((1, n), bool)
+    cut = win(np.vstack([z0, lv[1:] != lv[:-1]]), -20, 20) > 0
+    hit = bob & ~wet & ~cut & np.vstack([z0, (hp[1:] >> 8) < (hp[:-1] >> 8)]) & np.vstack([z0, lv[1:] == lv[:-1]])
+    fence = bob & (np.linalg.norm(pos - FENCE, axis=-1) < 500)
+    E = []
+    add = lambda kind, b, k, v=1.0: E.append((kind, b, row0 + int(k), float(v)))
+    for kind, mk in (("fence_tel", onset(fence) & (win(fence, -100, -1) == 0)), ("approach", onset(zone) & (win(zone, -100, -1) == 0)), ("death_t", died), ("hit_t", hit),
+                     ("top_land", onset(bob & (act == GP_LAND) & (d < 100) & (y > 940))), ("stars", G["star"])):
+        for k, b in zip(*np.nonzero(mk)):
+            add(kind, b, k)
     for b in range(n):
-        ev += [{"kind": "upper15", "body": b, "t0": s, "t1": e} for s, e in spans(up[:, b]) if e - s + 1 >= 15 * HZ]
-        for k, name in (("zone_t", "zone"), ("post_t", "post")):
-            ev += [{"kind": name, "body": b, "t0": s, "t1": e, "ticks": int(m[k][s:e + 1, b].sum()), "closest": int(s + np.argmin(np.where(m[k][s:e + 1, b], d[s:e + 1, b], np.inf))),
-                    "min_d": float(d[s:e + 1, b][m[k][s:e + 1, b]].min())} for s, e in spans(m[k][:, b], 3 * HZ)]
-        ev += [{"kind": "pounds", "body": b, "t0": int(k), "t1": int(k)} for k in np.flatnonzero(land[:, b])]
-        for s, e in spans(bob[:, b]):
-            if land[s:e + 1, b].sum() >= 3:
-                ev.append({"kind": "release3", "body": b, "t0": s, "t1": e})
-    return t, m, ev, n, row0
+        life = spans(bob[:, b])
+        for j, (s, e) in enumerate(life):
+            add("entries", b, s)
+            f = np.flatnonzero(fence[s:e + 1, b])
+            if len(f):
+                f = s + f[0]
+                add("first_fence", b, f)
+                add("ff900", b, f, zone[f:f + 60 * HZ + 1, b].any())
+            if e < T - 1 and known[e + 1, b] and j + 1 < len(life):
+                add("reent_d" if died[s:e + 2, b].any() else "reent_x", b, e, (life[j + 1][0] - e) / HZ)
+        for s, e in spans(zone[:, b], 3 * HZ):
+            add("visits", b, s)
+            add("v300_s", b, s, m["post"][s:e + 1, b].sum() / HZ)
+            add("low_exit", b, s, (bob[e + 1:e + 1 + 10 * HZ, b] & (y[e + 1:e + 1 + 10 * HZ, b] < 300)).any())
+    return t, m, E, n, row0, {"died": died, "hit": hit, "wet": wet, "gp": onset(bob & (act == GP) & (d < 150) & (y > 900))}
 
 
-def table(m, ev, bodies, row0, hours):
-    w = int(round(hours * HOUR))
+def own(run, row0, T, n, bob, wet, E):
+    run, inc = Path(run), lambda k, b: 0 <= k - row0 < T and 0 <= b < n and bool(bob[k - row0, b])
+    fire = {}
+    for r in jl(run / "chain.jsonl"):
+        if r.get("kind") == "advance":
+            E.append((f"adv:{r.get('wp')}", int(r["env"]), int(r["tick"]), 1.0))
+            if r.get("wp") == "fence_at_ramp":
+                E.append(("fence_own", int(r["env"]), int(r["tick"]), 1.0))
+        elif r.get("kind") in ("lost", "found"):
+            E.append((r["kind"], int(r["env"]), int(r["tick"]), 1.0))
+    ev = jl(run / "events.jsonl")
+    for r in ev:
+        k, b, kind = int(r.get("tick", -1)), int(r.get("env", -1)), r.get("kind")
+        if kind in ("restart", "retry", "restart_failed", "holdoff", "exit", "entry"):
+            E.append(({"restart_failed": "rfail"}.get(kind, kind), b, k, 1.0))
+        elif kind in ("hit", "death") and inc(k, b) and not (kind == "hit" and wet[k - row0, b]):
+            E.append((kind + "_s", b, k, 1.0))
+    xp = jl(run / "experiments.jsonl")
+    for r in xp:
+        if r.get("kind") == "delay" and r.get("what") == "gap":
+            g = int(r.get("delay", r.get("d", -1)))
+            name = next((nm for nm, lo, hi in BINS if lo <= g <= hi), "gap?")
+            fire.setdefault(int(r["env"]), []).append((int(r["tick"]), name))
+            E.append((f"fire:{name}", int(r["env"]), int(r["tick"]), 1.0))
+    return ev, xp, fire
+
+
+def pounds(gp, fire, row0, E):
+    for k, b in zip(*np.nonzero(gp)):
+        k = row0 + int(k)
+        last = [nm for tk, nm in fire.get(int(b), []) if k - 15 * HZ <= tk <= k]
+        E.append((f"gp:{last[-1] if last else 'none'}", int(b), k, 1.0))
+
+
+def table(m, E, bodies, row0, w):
     T = m["known"].shape[0]
     nb = (row0 + T - 1) // w + 1
-    rows = np.zeros((nb, len(COLS)))
-    for b in bodies:
-        for k in ("known", "bob", "zone_t", "post_t", "top_t"):
-            c = np.bincount((row0 + np.flatnonzero(m[k][:, b])) // w, minlength=nb)
-            if k == "known":
-                rows[:, 0] += c / HOUR
-            elif k == "bob":
-                rows[:, 2] += c
-            else:
-                rows[:, COLS.index(k)] += c
     bs = set(bodies)
-    for e in ev:
-        if e["body"] in bs and e["kind"] in COLS:
-            rows[(row0 + e["t0"]) // w, COLS.index(e["kind"])] += 1
-    tot = rows.sum(0)
-    for r in (*rows, tot):
-        r[2] = r[2] / max(r[0] * HOUR, 1)
-    return rows, tot
+    tick = {k: sum(np.bincount((row0 + np.flatnonzero(m[k][:, b])) // w, minlength=nb) for b in bodies) for k in m}
+    cnt, val = {}, {}
+    for kind, b, k, v in E:
+        if b in bs and 0 <= k // w < nb:
+            cnt.setdefault(kind, np.zeros(nb))[k // w] += 1 if kind not in ("ff900", "low_exit") else v
+            val.setdefault(kind, [[] for _ in range(nb)])[k // w].append(v)
+    rows = []
+    for j in list(range(nb)) + [None]:
+        sl = slice(None) if j is None else slice(j, j + 1)
+        t = {k: float(np.sum(v[sl])) for k, v in tick.items()}
+        c = {k: float(np.sum(v[sl])) for k, v in cnt.items()}
+        med = lambda k: float(np.median(sum(val[k][sl], []))) if k in val and sum(val[k][sl], []) else None
+        bh, ch = t["known"] / HOUR, t["bob"] / HOUR
+        r = {"window": "total" if j is None else j, "body_h": bh, "course_h": ch, "course": t["bob"] / max(t["known"], 1), "castle": t["out"] / max(t["known"], 1),
+             "far_east": t["far"] / max(t["bob"], 1), "zone_s": t["zone"] / HZ, "post_s": t["post"] / HZ, "top_s": t["top"] / HZ, "reent_x": med("reent_x"), "reent_d": med("reent_d"),
+             "v300_s": med("v300_s"), "n_reent_x": c.get("reent_x", 0), "n_reent_d": c.get("reent_d", 0)}
+        r |= {k: v for k, v in c.items() if k not in ("reent_x", "reent_d", "v300_s")}
+        r |= {"entries_bh": c.get("entries", 0) / max(bh, 1e-9), "approach_bh": c.get("approach", 0) / max(bh, 1e-9), "ff900_share": c.get("ff900", 0) / max(c.get("first_fence", 0), 1),
+              "rfail_share": c.get("rfail", 0) / max(c.get("restart", 0), 1)}
+        r |= {f"{k}_ch": c.get(k, 0) / ch if ch > 0 else None for k in ("hit_t", "death_t", "hit_s", "death_s", "fence_own", "fence_tel", "approach")}
+        r |= {f"gp/fire:{nm}": c.get(f"gp:{nm}", 0) / c[f"fire:{nm}"] if c.get(f"fire:{nm}") else None for nm, _, _ in BINS}
+        rows.append(r)
+    return rows
 
 
-def fmt(name, rows, tot, hours):
-    head = f"{'':>9}" + "".join(f"{c:>9}" for c in COLS)
-    out = [f"arm {name}", head]
-    lab = [f"{(k * hours):>5.1f}h" for k in range(len(rows))]
-    for l, r in [*zip(lab, rows), ("total", tot)]:
-        if r[0] <= 0:
-            continue
-        out.append(f"{l:>9}" + "".join(f"{x:>9.2f}" if c in ("body_h", "course") else f"{int(round(x)):>9d}" for c, x in zip(COLS, r)))
-    out.append(f"{'':>9} crossing {tot[4] / max(tot[3], 1):.1%} of plank attempts; per body-hour: entries {tot[1] / max(tot[0], 1e-9):.2f}, upper15 {tot[5] / max(tot[0], 1e-9):.2f}, "
-               f"zone {tot[6] / max(tot[0], 1e-9):.3f}, post {tot[8] / max(tot[0], 1e-9):.3f}")
-    return "\n".join(out)
+def sensed(E, t0, died, hit, wet, row0):
+    T = died.shape[0]
+    tel = {k: [(b, k_) for kind, b, k_, _ in E if kind == k and k_ >= t0] for k in ("death_t", "hit_t", "death_s", "hit_s")}
+    near = lambda arr, b, lo, hi: bool(arr[max(lo - row0, 0):max(min(hi - row0 + 1, T), 0), b].any())
+    s_d = [near(died, b, k - 150, k) for b, k in tel["death_s"]]
+    r_d = [any(b2 == b and k <= k2 <= k + 150 for b2, k2 in tel["death_s"]) for b, k in tel["death_t"]]
+    s_h = [near(hit, b, k - 10, k + 10) for b, k in tel["hit_s"]]
+    r_h = [any(b2 == b and abs(k2 - k) <= 10 for b2, k2 in tel["hit_s"]) for b, k in tel["hit_t"]]
+    f = lambda v: (float(np.mean(v)) if v else None, len(v))
+    return {"death_precision": f(s_d), "death_recall": f(r_d), "hit_precision": f(s_h), "hit_recall": f(r_h)}
+
+
+def process(run, trainers, E, now):
+    run = Path(run)
+    logs = jl(run / "log.jsonl")
+    last = logs[-1] if logs else {}
+    n = json.load(open(run / "store" / "meta.json"))["n"] if (run / "store" / "meta.json").exists() else 0
+    size = lambda f: (run / "store" / f).stat().st_size if (run / "store" / f).exists() else None
+    age = lambda p: now - p.stat().st_mtime if p.exists() else None
+    p = {"tick": last.get("tick"), "tps": last.get("tps"), "minutes": last.get("minutes"), "log_age_s": age(run / "log.jsonl"), "stop": (run / "STOP").exists(),
+         "tok_rows": size("tok.bin") // (n * TOKB) if n and size("tok.bin") is not None else None, "ev_rows": size("ev.bin") // n if n and size("ev.bin") is not None else None,
+         "tok_age_s": age(run / "store" / "tok.bin"), "ev_age_s": age(run / "store" / "ev.bin"), "disk_free_gb": shutil.disk_usage(run).free / 2 ** 30,
+         "lost": last.get("chain_lost"), "found": last.get("chain_found"), "advances": {}}
+    for kind, b, k, v in E:
+        if kind.startswith("adv:"):
+            p["advances"][kind[4:]] = p["advances"].get(kind[4:], 0) + 1
+    p["grounder"] = {}
+    for f in RAW:
+        if (run / f).exists():
+            rows = jl(run / f)
+            p["grounder"][f] = {"calls": len(rows), "errors": sum(str(r.get("status", "")).startswith("error") for r in rows), "age_s": age(run / f)}
+    xp = jl(run / "experiments.jsonl")
+    rel = [r for r in xp if r.get("kind") == "reload"]
+    price = [r for r in xp if "price" in r or "prices" in r or r.get("kind") == "price"]
+    p["scorer"] = {"reloads": len(rel), "last_reload_tick": rel[-1].get("tick") if rel else None, "last_price": price[-1] if price else None}
+    p["trainers"] = {}
+    for f in sorted(set(g for pat in trainers for g in glob.glob(pat))):
+        rows = jl(f)
+        st = [r for r in rows if r.get("event") == "step"]
+        sv = [r for r in rows if r.get("event") == "save"]
+        t0 = next((r["time"] for r in rows if "time" in r), now)
+        p["trainers"][f] = {"step": st[-1]["step"] if st else None, "sps": st[-1].get("sps") if st else None, "saves": len(sv), "save_age_s": now - (sv[-1]["time"] if sv else t0),
+                            "ended": any(r.get("event") == "end" for r in rows)}
+    p["alive"] = p["log_age_s"] is not None and p["log_age_s"] < 180 and not p["stop"]
+    return p
+
+
+def alerts(res, p, state, now, min_tps=300):
+    out, alive = [], p["alive"]
+    if alive and p["tps"] is not None and p["tps"] < min_tps:
+        out.append((f"tps < {min_tps}", p["tps"]))
+    for c in ("tok", "ev"):
+        if alive and p[f"{c}_age_s"] is not None and p[f"{c}_age_s"] > 300:
+            out.append((f"{c} rows idle 5 min", round(p[f"{c}_age_s"])))
+    if p["ev_rows"] is not None and p["tok_rows"] is not None and abs(p["ev_rows"] - p["tok_rows"]) > 1:
+        out.append(("ev rows != tok rows", f"{p['ev_rows']} vs {p['tok_rows']}"))
+    for f, tr in p["trainers"].items():
+        if not tr["ended"] and tr["save_age_s"] > 1800:
+            out.append(("no trainer save 30 min", f"{Path(f).name} {tr['save_age_s']:.0f} s"))
+    if alive and p["trainers"] and p["tick"] and (p["minutes"] or 0) > 30:
+        lr = p["scorer"]["last_reload_tick"]
+        secs = (p["tick"] - (lr if lr is not None else 0)) / max(p["tps"] or 1, 1)
+        if secs > 1800:
+            out.append(("no scorer reload 30 min", round(secs)))
+    g = p["grounder"]
+    if alive and g and min(v["age_s"] for v in g.values()) > 300:
+        out.append(("no grounder verdict 5 min", round(min(v["age_s"] for v in g.values()))))
+    err, prev = sum(v["errors"] for v in g.values()), state.get("grounder")
+    if prev and now > prev[0]:
+        rate = (err - prev[1]) / ((now - prev[0]) / 60)
+        if rate > 1:
+            out.append(("grounder exceptions > 1/min", round(rate, 2)))
+    state["grounder"] = (now, err)
+    dp = res["sensed"]["death_precision"]
+    if dp[0] is not None and dp[1] >= 5 and dp[0] < 0.8:
+        out.append(("sensed death precision < 0.8", f"{dp[0]:.2f} n={dp[1]}"))
+    allw = res["arms"]["all"]["rows"]
+    last = [r for r in allw if r["window"] != "total"][-1]
+    if last["castle"] > 0.5:
+        out.append(("castle share > 50%", round(last["castle"], 3)))
+    re = res["recent"]
+    if re["reentry_median"] is not None and re["reentry_median"] > 120:
+        out.append(("re-entry median > 120 s", re["reentry_median"]))
+    if re["restarts"] >= 5 and re["rfail"] / re["restarts"] > 0.2:
+        out.append(("restart_failed > 20%", f"{re['rfail']}/{re['restarts']}"))
+    if p["disk_free_gb"] < 300:
+        out.append(("disk < 300 GB", round(p["disk_free_gb"])))
+    for name, v in res["recent"]["course30"].items():
+        if v == 0:
+            out.append(("arm without course time 30 min", name))
+    return out
 
 
 class Frames:
@@ -140,53 +344,117 @@ def tile(fr, t, b, row0, size, cols, n):
     return np.vstack([np.hstack(ims[r:r + cols]) for r in range(0, len(ims), cols)])
 
 
-def sheets(run, t, ev, row0):
-    out = Path(run) / "sheets"
-    out.mkdir(exist_ok=True)
-    cache, made, missing = {}, [], 0
-    for e in ev:
-        if e["kind"] not in ("post", "stars"):
+def sheets(run, out, t, E, row0):
+    made = {}
+    for kind, lo, hi in (("first_fence", -5 * HZ, 60 * HZ), ("visits", -10 * HZ, 20 * HZ)):
+        ev = [e for e in E if e[0] == kind]
+        if not ev:
             continue
-        b = e["body"]
-        fr = cache.setdefault(b, Frames(run, b))
-        c = row0 + e.get("closest", e["t0"])
-        lo, hi = (row0 + e["t0"] - 10 * HZ, row0 + e["t1"] + 10 * HZ) if e["kind"] == "post" else (c - 25 * HZ, c + 5 * HZ)
-        parts = [tile(fr.get(lo, hi, False), t, b, row0, (120, 90), 12, 24), tile(fr.get(c - 14, c + 15, True), t, b, row0, (240, 180), 6, 30)]
-        parts = [p for p in parts if p is not None]
-        if not parts:
-            missing += 1
-            continue
-        path = out / f"{'post' if e['kind'] == 'post' else 'star'}_b{b:02d}_t{row0 + e['t0']:08d}.jpg"
-        cv2.imwrite(str(path), np.vstack(parts), [cv2.IMWRITE_JPEG_QUALITY, 80])
-        e["sheet"] = str(path)
-        made.append(path)
-    return made, missing
+        _, b, k, _ = max(ev, key=lambda e: e[2])
+        fr = Frames(run, b)
+        parts = [p for p in (tile(fr.get(k + lo, k + hi, False), t, b, row0, (120, 90), 12, 48), tile(fr.get(k - 14, k + 30, True), t, b, row0, (240, 180), 6, 30)) if p is not None]
+        if parts:
+            path = Path(out) / "sheets" / f"{'fence' if kind == 'first_fence' else 'post'}_b{b:02d}_t{k:08d}.jpg"
+            path.parent.mkdir(exist_ok=True)
+            cv2.imwrite(str(path), np.vstack([np.pad(q, ((0, 0), (0, max(x.shape[1] for x in parts) - q.shape[1]), (0, 0))) for q in parts]), [cv2.IMWRITE_JPEG_QUALITY, 80])
+            made[kind] = str(path)
+        else:
+            made[kind] = f"no frames for body {b} at tick {k}"
+    return made
 
 
-def funnel(run, hours=1.0, draw=True):
-    t, m, ev, n, row0 = score(run)
-    res = {"run": str(run), "bodies": n, "ticks": int(m["known"].shape[0]), "row0": row0, "hours": hours, "arms": {}}
-    text = []
-    for name, bodies in arms(run, n).items():
-        rows, tot = table(m, ev, bodies, row0, hours)
-        res["arms"][name] = {"bodies": bodies, "total": dict(zip(COLS, tot.tolist())), "rows": [dict(zip(COLS, r.tolist())) for r in rows]}
-        text.append(fmt(name, rows, tot, hours))
+ROWS = ("body_h", "course_h", "course", "castle", "entries", "entries_bh", "restart", "retry", "rfail", "rfail_share", "reent_x", "n_reent_x", "reent_d", "n_reent_d", "fence_own", "fence_own_ch",
+        "fence_tel", "fence_tel_ch", "first_fence", "ff900", "ff900_share", "far_east", "approach", "approach_bh", "approach_ch", "zone_s", "post_s", "top_s", "visits", "v300_s", "low_exit",
+        *[f"fire:{nm}" for nm, _, _ in BINS], *[f"gp:{nm}" for nm, _, _ in BINS], "gp:none", *[f"gp/fire:{nm}" for nm, _, _ in BINS], "top_land", "stars",
+        "hit_t", "hit_t_ch", "death_t", "death_t_ch", "hit_s", "hit_s_ch", "death_s", "death_s_ch", "lost", "found")
+
+
+def fmt(name, bodies, rows, last):
+    rows = [r for r in rows if r["window"] != "total" and r["body_h"] > 0][-last:] + [rows[-1]]
+    head = f"{'':>14}" + "".join(f"{('w' + str(r['window'])) if r['window'] != 'total' else 'total':>10}" for r in rows)
+    out = [f"arm {name} (bodies {','.join(map(str, bodies))})", head]
+    for k in ROWS:
+        vals = [r.get(k, 0) for r in rows]
+        if all(v in (0, None) for v in vals) and k not in ("body_h", "course", "entries", "death_t", "hit_t"):
+            continue
+        out.append(f"{k:>14}" + "".join(f"{'-':>10}" if v is None else f"{v:>10.3f}" if isinstance(v, float) and v != int(v) else f"{int(v):>10d}" for v in vals))
+    return "\n".join(out)
+
+
+def funnel(run, out=None, hours=1 / 3, draw=True, trainers=(), last=6, state=None, min_tps=300):
+    run = Path(run)
+    out = Path(out or run)
+    out.mkdir(parents=True, exist_ok=True)
+    now, w = time.time(), int(round(hours * HOUR))
+    t, m, E, n, row0, tel = score(run)
+    T = m["known"].shape[0]
+    ev, xp, fire = own(run, row0, T, n, m["bob"], tel["wet"], E)
+    pounds(tel["gp"], fire, row0, E)
+    res = {"run": str(run), "bodies": n, "ticks": T, "row0": row0, "window_ticks": w, "definitions": DEFS, "arms": {}}
+    groups = arms(run, n)
+    for name, bodies in groups.items():
+        res["arms"][name] = {"bodies": bodies, "rows": table(m, E, bodies, row0, w)}
+    t2 = row0 + T - 2 * HOUR
+    res["sensed"] = sensed(E, t2, tel["died"], tel["hit"], tel["wet"], row0)
+    rec = [e for e in E if e[2] >= t2]
+    re = [e[3] for e in rec if e[0] in ("reent_x", "reent_d")]
+    res["recent"] = {"reentry_median": float(np.median(re)) if re else None, "restarts": sum(e[0] == "restart" for e in rec), "rfail": sum(e[0] == "rfail" for e in rec),
+                     "course30": {nm: int(m["bob"][-HOUR // 2:, bs].sum()) for nm, bs in groups.items()} if T >= HOUR // 2 else {}}
+    p = process(run, trainers, E, now)
+    res["process"] = p
     if draw:
-        made, missing = sheets(run, t, ev, row0)
-        res["sheets"], res["sheets_missing"] = [str(p) for p in made], missing
-        text.append(f"sheets: {len(made)} written to {Path(run) / 'sheets'}, {missing} events without frames")
-    text.append("release3 = a course visit with >= 3 stake pounds (a proxy: the Chomp's state is not in telemetry); zone and post are on the upper field (y > 650)")
-    res["events"] = [e for e in ev if e["kind"] in ("post", "stars", "release3", "pounds")]
-    json.dump(res, open(Path(run) / "funnel.json", "w"), indent=1, default=int)
+        res["sheets"] = sheets(run, out, t, E, row0)
+    state = {} if state is None else state
+    res["alerts"] = alerts(res, p, state, now, min_tps)
+    if res["alerts"]:
+        with open(out / "ALERTS.txt", "a") as fh:
+            for rule, v in res["alerts"]:
+                fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}\t{rule}\t{v}\n")
+    else:
+        (out / "ALERTS.txt").touch()
+    text = [f"funnel {run}  ticks {row0}..{row0 + T - 1}  bodies {n}  window {w} ticks  written {time.strftime('%H:%M:%S')}", "definitions:"]
+    text += [f"  {k}: {v}" for k, v in DEFS.items()]
+    text += [fmt(nm, a["bodies"], a["rows"], last) for nm, a in res["arms"].items()]
+    s = res["sensed"]
+    text.append("sensed vs telemetry, last 2 h (value, n): " + ", ".join(f"{k} {v[0] if v[0] is None else round(v[0], 3)} n={v[1]}" for k, v in s.items()))
+    text.append(f"process: tick {p['tick']} tps {p['tps']} tok_rows {p['tok_rows']} ev_rows {p['ev_rows']} disk_free {p['disk_free_gb']:.0f} GB alive {p['alive']}")
+    text.append(f"advances per waypoint: {p['advances']}; lost {p['lost']} found {p['found']}; grounder {p['grounder']}")
+    text.append(f"scorer: {p['scorer']}; trainers: {p['trainers']}")
+    if draw:
+        text.append(f"sheets: {res['sheets']}")
+    text.append(f"alerts: {res['alerts'] or 'none'}")
+    json.dump(res, open(out / "funnel.json", "w"), indent=1, default=lambda o: o.item() if hasattr(o, "item") else str(o))
+    (out / "funnel.txt").write_text("\n\n".join(text) + "\n")
     return res, "\n\n".join(text)
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("run")
-    ap.add_argument("--hours", type=float, default=1.0)
+    ap.add_argument("--out", default="")
+    ap.add_argument("--hours", type=float, default=1 / 3)
+    ap.add_argument("--watch", type=float, default=0, help="minutes between scoreboards; 0 = once")
+    ap.add_argument("--times", type=int, default=0, help="with --watch: stop after this many scoreboards (0 = until the run has stopped)")
+    ap.add_argument("--trainers", default="", help="comma-separated globs of crl_*_train.jsonl")
+    ap.add_argument("--last", type=int, default=6)
+    ap.add_argument("--draw", type=int, default=1)
+    ap.add_argument("--min-tps", type=float, default=300, help="alert below this fleet tps (sum over bodies)")
     a = ap.parse_args()
-    print(funnel(a.run, a.hours)[1])
+    tr, state, k = [g for g in a.trainers.split(",") if g], {}, 0
+    while True:
+        try:
+            res, text = funnel(a.run, a.out or None, a.hours, bool(a.draw), tr, a.last, state, a.min_tps)
+            print(text, flush=True)
+        except Exception as e:
+            res = None
+            print(f"{time.strftime('%H:%M:%S')} funnel failed: {type(e).__name__} {e}", flush=True)
+            with open(Path(a.out or a.run) / "ALERTS.txt", "a") as fh:
+                fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}\twatcher exception\t{type(e).__name__} {str(e)[:200]}\n")
+        k += 1
+        done = res is not None and not res["process"]["alive"] and ((Path(a.run) / "STOP").exists() or (res["process"]["log_age_s"] or 0) > max(1800, 2 * a.watch * 60))
+        if not a.watch or (a.times and k >= a.times) or done:
+            break
+        time.sleep(a.watch * 60)
 
 
 if __name__ == "__main__":

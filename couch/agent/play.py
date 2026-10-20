@@ -100,6 +100,17 @@ class Goals:
         return out
 
 
+def bodies(spec, n):
+    spec, i = str(spec).strip(), np.arange(n)
+    if spec in ("", "none", "all"):
+        return i >= 0 if spec == "all" else i < 0
+    if spec in ("even", "odd"):
+        return i % 2 == (spec == "odd")
+    m = i < 0
+    m[[int(b) for b in spec.split(",")]] = True
+    return m
+
+
 def log(run, row):
     try:
         print(json.dumps(row), flush=True)

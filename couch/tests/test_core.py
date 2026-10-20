@@ -10,6 +10,7 @@ import re
 import threading
 import time
 from concurrent.futures import Future
+from pathlib import Path
 from types import SimpleNamespace
 
 import cv2
@@ -2055,3 +2056,61 @@ def test_the_world_model_predicts_frame_t_plus_k_only_from_pads_that_can_reach_i
         torch.manual_seed(1)
         c = learner.world(y, torch.randint_like(pad, 2), b["cls"], b["first"], b["ok"])[1]
     assert float(a["cos_1"]) == float(c["cos_1"]) and float(a[f"cos_{near}"]) != float(c[f"cos_{near}"])
+
+
+def _script(name):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(f"s4_{name}", Path(__file__).resolve().parents[2] / "scripts" / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_bodies_specs():
+    from couch.agent.play import bodies
+    assert bodies("all", 4).tolist() == [True] * 4
+    assert bodies("none", 4).tolist() == [False] * 4 and bodies("", 3).tolist() == [False] * 3
+    assert bodies("even", 5).tolist() == [True, False, True, False, True]
+    assert bodies("odd", 5).tolist() == [False, True, False, True, False]
+    assert bodies("1,3", 5).tolist() == [False, True, False, True, False]
+    with pytest.raises(IndexError):
+        bodies("7", 4)
+
+
+def test_drive_writes_s4_arms(tmp_path):
+    drive = _script("drive")
+    out = drive.s4_arms(SimpleNamespace(envs=4, arm_restart="even", arm_brake="1,3", crl_arms="K,C", seed=0), tmp_path)
+    assert out == {"brake": [1, 3], "restart": [0, 2]}
+    assert json.load(open(tmp_path / "s4_arms.json")) == out
+
+
+def test_funnel_two_body_fixture(tmp_path):
+    funnel = _script("funnel")
+    T, n, IDLE, SWIM = 3000, 2, 0x0C400201, 0x300020C0
+    lv, pos = np.full((T, n), 9, np.int16), np.zeros((T, n, 3), np.float32)
+    hp, act = np.full((T, n), 0x880, np.int16), np.full((T, n), IDLE, np.uint32)
+    pos[:, 0] = (-6558, 1000, 6464)
+    pos[300:350, 0], pos[350:400, 0], pos[400:520, 0], pos[520:850, 0] = (1957, 768, 4886), (1000, 768, 3000), (310, 950, 1920), (-2000, 0, -2000)
+    lv[:100, 0], lv[850:1100, 0] = 6, 6
+    act[455:458, 0], act[458, 0] = funnel.GP, funnel.GP_LAND
+    hp[700:, 0], hp[800:, 0] = 0x780, 0x000
+    hp[1100:, 0] = 0x880
+    pos[:, 1] = (3000, 0, 0)
+    act[150:260, 1], hp[200:, 1] = SWIM, 0x780
+    (tmp_path / "telem").mkdir()
+    np.savez(tmp_path / "telem" / "t00000000.npz", level=lv, pos=pos, health=hp, action=act, stars=np.zeros((T, n), np.int16), has=np.zeros((T, n), bool),
+             cam=np.zeros((T, n, 3), np.float32), focus=np.zeros((T, n, 3), np.float32), goal=np.zeros((T, n, 2), np.float32))
+    jl = lambda f, rows: (tmp_path / f).write_text("".join(json.dumps(r) + "\n" for r in rows))
+    jl("chain.jsonl", [{"kind": "advance", "tick": 310, "env": 0, "why": "verified", "wp": "fence_at_ramp"}])
+    jl("events.jsonl", [{"kind": "death", "tick": 815, "env": 0}, {"kind": "hit", "tick": 705, "env": 0}, {"kind": "hit", "tick": 200, "env": 1}])
+    jl("experiments.jsonl", [{"kind": "delay", "what": "gap", "env": 0, "tick": 450, "delay": 5}])
+    (tmp_path / "s4_arms.json").write_text(json.dumps({"brake": [0]}))
+    res, text = funnel.funnel(tmp_path, draw=False)
+    assert set(res["arms"]) == {"all", "brake:on", "brake:off"}
+    a, b = res["arms"]["brake:on"]["rows"][-1], res["arms"]["brake:off"]["rows"][-1]
+    assert (a["death_t"], a["hit_t"], a["fence_own"], a["fence_tel"], a["first_fence"], a["ff900"], a["approach"], a["visits"], a["low_exit"]) == (1, 2, 1, 1, 1, 1, 1, 1, 1)
+    assert a["reent_d"] == 25.1 and a["gp:gap4-7"] == 1 and a["fire:gap4-7"] == 1 and a["gp/fire:gap4-7"] == 1 and a["top_land"] == 1
+    assert a["death_s"] == 1 and a["hit_s"] == 1 and a["far_east"] == 0 and a["top_s"] == 12.0
+    assert b.get("hit_t", 0) == 0 and b.get("hit_s", 0) == 0 and b["far_east"] == 1.0 and b["course"] == 1.0
+    assert res["sensed"]["death_precision"] == (1.0, 1) and res["sensed"]["hit_precision"] == (1.0, 1)
+    assert (tmp_path / "ALERTS.txt").exists() and (tmp_path / "funnel.txt").exists()
