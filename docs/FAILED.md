@@ -152,6 +152,15 @@ gate (0.988 vs 0.918) leaked post-outcome pads and the afloat mask into the "exe
 fleets (x2) lose bodies to Lakitu's opening dialog (no A on land): let experiments vary buttons at a known rate.
 
 ## Credit and learners
+- **TD progress value on the world model's predicted state, labels from local-Qwen place calls (S3 x3B, 10-20 09:00-11:45, ~2.5 h
+  build + 0.9 h live, zero paid calls)** - pv(s, g) on CRL states and on rollout states after a candidate chunk, TD on Qwen place labels
+  of the agent's own filmed frames inside its own course lives (136k calls). Labels: only the bridge deck is recognised (place3
+  precision 0.95); ramp foot 0.07, ramp top 0.19, fence 0.57, anchor 0.00 (the thinker's chain names one bridge three ways). Held-out
+  gate: arrival-in-30 s AUC 0.85 vs 0.58 goal-shuffled, but pooled Spearman 0.144 = the untrained head's 0.149, choice test on 11
+  positives. Live, arm P (plan by pv minus danger) vs arm C: verified arrivals 0.8 vs 4.1 per course-hour, post ticks 0 vs 14; P ran
+  fast circles on the low field with the bridge in view. Why: ~0.7% of anchors carry an arrival and most arrivals were wrong, so pv
+  learned the scene. Revisit only with progress labels that are right beyond the first landmark (whole-life review, not stills) and
+  a choice test with hundreds of positives before any live arm.
 - **Paid thinker fleet for supply at the post (S3 x1S, 10-19 evening, Sol/Astra + standing programs + 10 Hz trigger + Luna
   verifier)** - ~7-12 pp of a Codex week per hour (10 bodies), 0 post visits in its life; stopped by the owner on cost. Token
   cost linear in play is a dead end for general agents (Fortnite/Bloodborne); the thinker belongs at goals and reflection.
