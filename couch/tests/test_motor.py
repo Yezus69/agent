@@ -109,7 +109,7 @@ def test_player_programs_map_names_to_pads_and_cap_their_length():
     from couch.agent.player import program
     buttons = ["A", "B", "Z"]
     pads = program([{"stick": "up", "tilt": "full", "buttons": ["A"], "ticks": 2}, {"stick": "none", "tilt": "full", "buttons": ["Z"], "ticks": 100}], buttons, FACT)
-    assert pads.shape == (50, 9) and pads[0].tolist() == [22, 1, 0, 0, 0, 0, 0, 0, 0] and pads[2].tolist() == [12, 0, 0, 1, 0, 0, 0, 0, 0]
+    assert pads.shape == (100, 9) and pads[0].tolist() == [22, 1, 0, 0, 0, 0, 0, 0, 0] and pads[2].tolist() == [12, 0, 0, 1, 0, 0, 0, 0, 0]
     assert program([], buttons, FACT).shape == (0, 9)
 
 
@@ -362,8 +362,8 @@ def test_the_local_thinker_takes_the_players_keywords_and_bounds_every_array(tmp
             return ([s] if s.get("type") == "array" else []) + sum((arrays(v) for v in s.values()), [])
         return sum((arrays(x) for x in s), []) if isinstance(s, list) else []
     for s in (schema(["A", "B"]), REFLECTED):
-        assert arrays(s) and all("maxItems" not in a for a in arrays(s))
-        assert all(a["maxItems"] == 16 for a in arrays(bound(s)))
+        assert arrays(s) and all(a.get("maxItems", 16) <= 16 for a in arrays(s))
+        assert all(a["maxItems"] == a0.get("maxItems", 16) for a, a0 in zip(arrays(bound(s)), arrays(s)))
     s2 = Local(url="http://127.0.0.1:9/v1/chat/completions", log=str(tmp_path / "raw.jsonl"), workers=1, timeout=2.0)
     assert s2.meter() is None and s2.weekly is None
     f = s2.ask("hi", [np.zeros((240, 320, 3), np.uint8)], schema=schema(["A"]), effort="medium", key="play:0:0:m", scale=2, model="m", cap=100)

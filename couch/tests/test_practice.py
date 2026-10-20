@@ -263,9 +263,9 @@ def funnel():
 @pytest.mark.skipif(not (F5 / "telem").exists(), reason="no f5 run")
 def test_funnel_f5():
     res, text = funnel().funnel(F5, draw=False)
-    tot = res["arms"]["all"]["total"]
-    assert res["bodies"] == 12 and tot["body_h"] == 30.0
-    assert tot["zone_t"] == 384 and tot["pounds"] == 0 and tot["post_t"] == 30 and tot["stars"] == 0 and tot["deaths"] == 56
+    tot = res["arms"]["all"]["rows"][-1]
+    assert res["bodies"] == 12 and tot["window"] == "total" and tot["body_h"] == 30.0
+    assert tot["zone_s"] == 38.4 and tot["post_s"] == 3.0 and tot["top_s"] == 0 and tot["death_t"] == 56
 
 
 class Pro:
