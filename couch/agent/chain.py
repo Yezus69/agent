@@ -40,14 +40,16 @@ def reached(info, phrases, ph, t0, t1):
     return None if ft is None or int(ft) < 0 else float(t0 <= int(ft) <= t1)
 
 
-def moments(t0, t1, switches, k=16, near=20):
-    want = [t0, t1] + switches + [t + d for t in switches for d in (-near, near)] + [int(round(t)) for t in np.linspace(t0, t1, k)]
-    out = []
-    for t in want:
-        t = min(max(int(t), t0), t1)
-        if t not in out:
-            out.append(t)
-    return sorted(out[:k])
+def moments(t0, t1, switches, claims, k=16, near=20):
+    out = sorted({t0, t1} | {int(t) for t in switches if t0 < t < t1})
+    out = [out[j] for j in np.linspace(0, len(out) - 1, k).round().astype(int)] if len(out) > k else out
+    for t in [t + d for t in claims for d in (-near, near)]:
+        if len(out) < k and t0 < t < t1 and t not in out:
+            out = sorted(out + [t])
+    while len(out) < k and max(np.diff(out), default=0) >= 2:
+        j = int(np.argmax(np.diff(out)))
+        out.insert(j + 1, (out[j] + out[j + 1]) // 2)
+    return out
 
 
 def practice(st, waiting):
@@ -209,7 +211,7 @@ class ChainPointer:
         secs = (self.tick - self.start[i]) / 10
         if self.player is None and self.ledger is not None:
             self.ledger.event(w["phrase"], "chain_reached", secs)
-        self.end(i)
+        self.end(i, why)
         self.k[i], self.start[i], self.sent[i] = self.k[i] + 1, self.tick, None
         self.reach[i].clear()
         self.note("advance", i, why=why, wp=w["id"], variant=int(self.v[i]), secs=secs, depth=int(self.k[i]))
@@ -241,9 +243,9 @@ class ChainPointer:
         w = self.wps[self.k[i]]
         self.seg[i] = {"sid": self.policy.open(i, self.tick, w["id"]), "wp": w["id"], "phrase": w["arms"][self.v[i]], "t0": int(self.tick)}
 
-    def end(self, i):
+    def end(self, i, why=""):
         if self.seg[i] is not None:
-            self.life[i].append(self.seg[i] | {"t1": int(self.tick)})
+            self.life[i].append(self.seg[i] | {"t1": int(self.tick), "why": why})
             self.seg[i] = None
 
     def judge(self, i, ask=True):
@@ -252,7 +254,7 @@ class ChainPointer:
             return
         if ask and hasattr(self.verifier, "life"):
             phrases = list(dict.fromkeys(s["phrase"] for s in segs))
-            ticks = moments(int(self.born[i]), int(self.tick), [s["t1"] for s, q in zip(segs, segs[1:]) if s["wp"] != q["wp"]])
+            ticks = moments(int(self.born[i]), int(self.tick), [s["t1"] for s, q in zip(segs, segs[1:]) if s["wp"] != q["wp"]], [s["t1"] for s in segs if s["why"] in ("done", "reached")])
             cid = self.verifier.life(i, ticks, phrases)
             self.lives[cid] = (phrases, segs)
             self.note("life", i, cid=str(cid), born=int(self.born[i]), segs=[[s["wp"], s["t0"], s["t1"]] for s in segs])
