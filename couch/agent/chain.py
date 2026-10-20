@@ -13,7 +13,7 @@ from couch.agent.motor import Chunks
 from couch.agent.player import Ledger, program
 
 FLOOR, CEIL, RUN, RUN_WHITE, SETTLE, WINDOW = 24.0, 250.0, 5, 4, 5, 30
-SPAWN, MENU, SCENE, STEADY, CALM, STILL, HOLD = 0.99, 0.95, 0.9, 0.995, 0.95, 0.97, 30
+SPAWN, MENU, SCENE, STEADY, CALM, STILL, HOLD, PUSH = 0.99, 0.95, 0.9, 0.995, 0.95, 0.97, 30, 0.935
 PLAYER, PROPOSER, CHAIN = 0, 1, 2
 
 
@@ -26,7 +26,7 @@ def load(path, buttons, factors):
             gap = np.array([[pads[-1, 0]] + [0] * (len(factors) - 1)], np.int64)
             pads = np.concatenate([np.concatenate([pads, gap], 0)] * reps, 0)[:300]
         arms = list(dict.fromkeys([w["phrase"]] + [v for v in w.get("variants") or [] if v]))[:4]
-        out.append({"id": str(w["id"]), "arms": arms, "expect": w.get("expect", ""), "pads": pads if len(pads) else None, "cycles": reps, "timeout": int(10 * float(w.get("timeout_s") or 45))})
+        out.append({"id": str(w["id"]), "arms": arms, "expect": w.get("expect", ""), "pads": pads if len(pads) else None, "cycles": reps, "timeout": int(10 * min(60.0, max(20.0, float(w.get("timeout_s") or 45))))})
     return c.get("objective", ""), out
 
 
@@ -54,11 +54,12 @@ class ChainPointer:
         self.tok3 = self.foot3 = None
         self.emits, self.vec, self.limit, self.pool = [], {}, n, ThreadPoolExecutor(8)
         self.k, self.v, self.start, self.inside, self.entered = np.full(n, -1), np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool), np.zeros(n, bool)
-        self.streak, self.busy, self.decided, self.sent, self.trying = np.zeros(n, int), np.zeros(n, int), np.full(n, -10 ** 9), [None] * n, [None] * n
+        self.reach, self.busy, self.decided, self.sent, self.trying = [collections.deque(maxlen=3) for _ in range(n)], np.zeros(n, int), np.full(n, -10 ** 9), [None] * n, [None] * n
         self.owner = np.full(n, PLAYER if player is not None else PROPOSER)
         self.lum, self.dark, self.white, self.settle, self.win = np.full(n, 128.0), np.zeros(n, int), np.zeros(n, bool), np.zeros(n, int), np.zeros(n, int)
         self.pre, self.cand, self.post, self.at, self.still = [None] * n, [None] * n, [None] * n, np.full(n, -10 ** 9), np.zeros(n, int)
         self.calm, self.calmed, self.anchor, self.fstill = np.zeros(n, bool), np.zeros(n, bool), np.zeros((n, 2)), np.zeros(n, int)
+        self.ema = np.zeros(n)
         self.refs, self.cands = [], []
         self.rng, self.chunks = np.random.default_rng(seed), Chunks(1, factors or [25], seed + 7)
         self.draws, self.tick, self.dirty = 0, 0, False
@@ -99,7 +100,7 @@ class ChainPointer:
             self.player.drop(i)
 
     def report(self, i, what):
-        if self.player is not None:
+        if self.player is not None and self.owner[i] == PLAYER:
             self.player.report(i, what)
 
     def same(self, a, b):
@@ -120,7 +121,7 @@ class ChainPointer:
             if j is not None:
                 self.note("claim", env, source="grounder" if self.owner[env] == CHAIN else "player", wp=self.wps[j]["id"], phrase=phrase)
                 while self.k[env] <= j:
-                    self.advance(env, "reached")
+                    self.advance(env, "reached", self.k[env] == j)
 
     def waypoint(self, i):
         if not self.inside[i] or not 0 <= self.k[i] < len(self.wps):
@@ -163,20 +164,23 @@ class ChainPointer:
             self.dirty = True
 
     def reset(self, i, why):
-        self.k[i], self.start[i], self.streak[i], self.sent[i] = 0, self.tick, 0, None
+        self.k[i], self.start[i], self.sent[i] = 0, self.tick, None
+        self.reach[i].clear()
         self.draw(i)
         self.note("reset", i, why=why)
         self.dirty = True
 
-    def advance(self, i, why):
+    def advance(self, i, why, credit=True):
         w = self.waypoint(i)
         if w is None:
             return
-        self.score(i, True)
+        if credit:
+            self.score(i, True)
         secs = (self.tick - self.start[i]) / 10
         if self.player is None and self.ledger is not None:
             self.ledger.event(w["phrase"], "chain_reached", secs)
-        self.k[i], self.start[i], self.streak[i], self.sent[i] = self.k[i] + 1, self.tick, 0, None
+        self.k[i], self.start[i], self.sent[i] = self.k[i] + 1, self.tick, None
+        self.reach[i].clear()
         self.note("advance", i, why=why, wp=w["id"], variant=int(self.v[i]), secs=secs, depth=int(self.k[i]))
         self.draw(i)
         self.dirty = True
@@ -195,7 +199,7 @@ class ChainPointer:
     def detect(self):
         tok = self.tok3[:, -1]
         steady = torch.nn.functional.cosine_similarity(tok.float().flatten(1), self.tok3[:, -2].float().flatten(1), dim=1).cpu().numpy()
-        self.still = np.where(steady >= STILL, self.still + 1, 0)
+        self.still, self.ema = np.where(steady >= STILL, self.still + 1, 0), self.ema + (steady - self.ema) / HOLD
         if self.foot3 is not None:
             f = self.foot3[:, -1, :2].float().cpu().numpy()
             moved = np.abs(f - self.anchor).max(1) >= 6
@@ -316,7 +320,7 @@ class ChainPointer:
                 a = got[i]
                 if a is not None:
                     out[i], self.asked[i] = a if self.instant or a[0] != "goal" else ("goal", a[1], a[2], "walk", None, True), tick
-        for i in np.flatnonzero(((self.still >= HOLD) | ((self.fstill >= HOLD) & (self.owner == PROPOSER))) & (self.owner != PLAYER) & (self.busy <= tick)):
+        for i in np.flatnonzero(((self.still >= HOLD) | ((self.fstill >= HOLD) & (self.ema >= PUSH) & (self.owner == PROPOSER))) & (self.owner != PLAYER) & (self.busy <= tick)):
             self.program(out, i, self.chunks.seq(1, int(self.rng.integers(20, 41)))[0], "release")
             self.still[i] = self.fstill[i] = 0
         mine = [i for i in np.flatnonzero((self.owner == CHAIN) & (self.busy <= tick)) if 0 <= self.k[i] < len(self.wps)]
@@ -324,8 +328,10 @@ class ChainPointer:
             if tick - self.start[i] > self.wps[self.k[i]]["timeout"]:
                 self.score(i, False)
                 self.attempt(self.wps[self.k[i]]["arms"][self.v[i]], "chain_timeout", env=i)
-                self.note("timeout", i, wp=self.wps[self.k[i]]["id"], variant=int(self.v[i]))
-                self.start[i], self.sent[i], self.streak[i] = tick, None, 0
+                last = self.k[i] == len(self.wps) - 1
+                self.note("timeout" if last else "timeout_advance", i, wp=self.wps[self.k[i]]["id"], variant=int(self.v[i]), depth=int(self.k[i]) + (not last))
+                self.k[i], self.start[i], self.sent[i] = self.k[i] + (not last), tick, None
+                self.reach[i].clear()
                 self.draw(i)
         if self.mode == "qwen":
             for i in mine:
@@ -344,23 +350,30 @@ class ChainPointer:
         if not due:
             return
         from couch.agent.student import step
-        phrases = [self.wps[self.k[i]]["arms"][self.v[i]] for i in due]
-        for ph in set(phrases) - set(self.vec):
+        texts = [[self.wps[k]["arms"][self.v[i] if k == self.k[i] else 0] for k in range(self.k[i], min(self.k[i] + 3, len(self.wps)))] for i in due]
+        flat = [t for ts in texts for t in ts]
+        for ph in set(flat) - set(self.vec):
             self.vec[ph] = self.words.embed([ph])[0].float()
         dev = self.tok3.device
-        xy, pj, pd, conf = step(self.net, self.tok3[due], self.foot3[due], torch.stack([self.vec[p] for p in phrases]).to(dev))
+        sel = [i for i, ts in zip(due, texts) for _ in ts]
+        xy, pj, pd, conf = step(self.net, self.tok3[sel], self.foot3[sel], torch.stack([self.vec[t] for t in flat]).to(dev))
+        first = np.cumsum([0] + [len(ts) for ts in texts])[:-1]
+        xy, pj, conf = xy[first], pj[first], conf[first]
         if self.policy is not None:
-            xy, self.logp, self.extra = self.policy.act(due, self.tok3[due], self.foot3[due], phrases)
+            xy, self.logp, self.extra = self.policy.act(due, self.tok3[due], self.foot3[due], [ts[0] for ts in texts])
         H, W = self.hw
         far = ((xy - self.foot3[due, -1, :2]).norm(dim=-1) >= 15).cpu().numpy()
         xy, pj, pd, conf = xy.cpu().numpy(), pj.cpu().numpy(), pd.cpu().numpy(), conf.cpu().numpy()
         for j, i in enumerate(due):
             self.decided[i] = self.tick
-            self.streak[i] = self.streak[i] + 1 if pd[j] > 0.5 else 0
-            if self.streak[i] >= 3:
-                pads = self.wps[self.k[i]]["pads"]
-                self.note("claim", i, source="student", wp=self.wps[self.k[i]]["id"], phrase=phrases[j], done=round(float(pd[j]), 3))
-                self.advance(i, "done")
+            hit = np.flatnonzero(pd[first[j]:first[j] + len(texts[j])] > 0.5)
+            self.reach[i].append(int(hit.max()) if len(hit) else -1)
+            if len(self.reach[i]) == 3 and min(self.reach[i]) >= 0:
+                skip = min(self.reach[i])
+                pads = self.wps[self.k[i] + skip]["pads"]
+                self.note("claim", i, source="student", wp=self.wps[self.k[i] + skip]["id"], phrase=texts[j][skip], skip=skip, done=round(float(pd[first[j] + skip]), 3))
+                for s in range(skip + 1):
+                    self.advance(i, "done", s == 0)
                 if pads is not None:
                     self.program(out, i, pads, "standing")
                 continue
@@ -368,7 +381,7 @@ class ChainPointer:
             if pj[j] > 0.5 and far[j]:
                 self.program(out, i, self.hop(i, (x, y)), "hops")
             elif conf[j] >= 0.3 and far[j]:
-                out[i], self.asked[i] = ("goal", x, y, [], None, True, [phrases[j]]), self.tick
+                out[i], self.asked[i] = ("goal", x, y, [], None, True, [texts[j][0]]), self.tick
                 self.counts["goals"] += 1
 
     def stats(self):

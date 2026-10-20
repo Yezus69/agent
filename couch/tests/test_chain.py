@@ -194,26 +194,28 @@ def test_student_goals_hop_and_done(tmp_path):
     assert hop[1][:, 1].any() and ptr.counts["hops"] == 1
     ptr.net.jump, ptr.net.done = -10.0, 10.0
     outs = run(ptr, sim, 150, 200)
-    prog = [o[0] for o in outs if o[0] is not None and o[0][0] == "program" and len(o[0][1]) == 12]
-    assert ptr.k[0] >= 1 and prog and prog[0][3][0] in ptr.wps[1]["arms"]
+    prog = [o[0] for o in outs if o[0] is not None and o[0][0] == "program" and len(o[0][1]) == 18]
+    assert ptr.k[0] == 3 and prog and prog[0][3] == []
     claims = [r for r in log(tmp_path) if r["kind"] == "claim"]
-    assert claims[0]["source"] == "student" and claims[0]["wp"] == "w0"
+    assert claims[0]["source"] == "student" and claims[0]["wp"] == "w2" and claims[0]["skip"] == 2
+    assert sum(ptr.arms["w0"]["a"]) == 4.0 and sum(ptr.arms["w1"]["a"]) == 2.0
 
 
-def test_timeout_does_not_advance(tmp_path):
+def test_timeout_advances_without_credit(tmp_path):
     ptr, sim = make(tmp_path, n=1, timeout=3.0), Sim(1)
+    assert [w["timeout"] for w in ptr.wps] == [200, 200, 200]
     sim.push(0, entry())
     sent = []
-    run(ptr, sim, 0, 200, lambda t, out: sent.append(t) if out[0] is not None and out[0][5:6] == ("lost",) else None)
+    run(ptr, sim, 0, 800, lambda t, out: sent.append(out[0][6][0]) if out[0] is not None and out[0][5:6] == ("lost",) else None)
     rows = log(tmp_path)
-    assert ptr.k[0] == 0 and not [r for r in rows if r["kind"] == "advance"]
-    outs = [r for r in rows if r["kind"] == "timeout"]
-    assert len(outs) >= 2 and len(sent) >= len(outs)
-    arm = json.loads((tmp_path / "chain_arms.json").read_text())["w0"] if (tmp_path / "chain_arms.json").exists() else ptr.arms["w0"]
-    ptr.save()
-    assert sum(ptr.arms["w0"]["b"]) - 3 >= len(outs)
-    assert ptr.ledger.find(ptr.wps[0]["arms"][0])["tries"] >= 0 and any(r.get("chain_timeout") for r in ptr.ledger.rows)
-    assert arm["arms"] == ptr.wps[0]["arms"]
+    kinds = [r["kind"] for r in rows]
+    assert kinds.count("timeout_advance") == 2 and kinds.count("timeout") >= 1 and "advance" not in kinds
+    assert ptr.k[0] == 2 and sent[-1] in ptr.wps[2]["arms"]
+    assert sum(ptr.arms["w0"]["a"]) == 3.0 and sum(ptr.arms["w0"]["b"]) == 4.0 and sum(ptr.arms["w2"]["b"]) >= 2.0
+    assert any(r.get("chain_timeout") for r in ptr.ledger.rows)
+    sim.push(0, death() + entry())
+    run(ptr, sim, 800, 960)
+    assert ptr.inside[0] and ptr.k[0] == 0
 
 
 def test_propensities_sum_to_one(tmp_path):
