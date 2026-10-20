@@ -821,6 +821,8 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     inpos = tm & np.array([trdi[i] is not None and trdi[i] == intent[i] and tick - trd[i] <= 30 for i in range(n)])
                     tdist = (tpt - foot3[:, -1, :2]).norm(dim=-1).cpu().numpy()
                     near = tm & tptv & (tdist < 60)
+                    if ground is None:
+                        inpos = inpos | (near & (tdist < 15) & (foot3[:, -1, 3] > 0.5).cpu().numpy())
                     vert = np.array([tk[i] is not None and tk[i][7] for i in range(n)])
                     win = tm & ~pa & (inpos | near)
                     stay = win & (foot3[:, -1, 3] > 0.5).cpu().numpy() & (inpos | (near & (tdist < 12) & ~vert))
