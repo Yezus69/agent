@@ -548,3 +548,48 @@ def test_route_keeps_old_ids_and_ids_are_unique():
     for path in (Path("/home/yezus/agent/runs/s4/chain.json"),):
         if path.exists():
             validate(json.loads(Path("/home/yezus/agent/runs/s3/chain/chain.json").read_text()), json.loads(path.read_text()))
+
+
+class Checks:
+    def __init__(self):
+        self.asked, self.answer, self.out = [], {}, []
+
+    def check(self, mid, stage, frame, intent):
+        self.asked.append((mid, stage, intent))
+        if stage == 2:
+            self.out.append((mid, stage, self.answer.get(int(mid.split(":")[2]), False)))
+
+    def verdicts(self):
+        out, self.out = self.out, []
+        return out
+
+
+def test_near_checks_only_on_a_program_waypoint_and_expire(tmp_path):
+    for near in (0, 10):
+        (tmp_path / str(near)).mkdir()
+        ptr, sim = make(tmp_path / str(near), n=1, timeout=30.0), Sim(1)
+        ptr.arrive, ptr.near, ptr.frames = Checks(), near, [None]
+        sim.push(0, entry())
+        run(ptr, sim, 0, 120)
+        assert ptr.inside[0] and ptr.k[0] == 0
+        if not near:
+            assert not any(s == 2 for _, s, _ in ptr.arrive.asked) and not ptr.nearby().any()
+            continue
+        asks = [m for m, s, _ in ptr.arrive.asked if s == 2]
+        assert asks and all(int(m.split(":")[2]) % 10 == 0 for m in asks) and all(i == ptr.wps[0]["arms"][0] or i in ptr.wps[0]["arms"] for _, s, i in ptr.arrive.asked if s == 2)
+        assert not ptr.nearby().any()
+        ptr.arrive.answer[120] = True
+        run(ptr, sim, 120, 122)
+        assert ptr.nearby()[0]
+        run(ptr, sim, 122, 150)
+        assert ptr.nearby()[0]
+        run(ptr, sim, 150, 152)
+        assert not ptr.nearby()[0]
+        ptr.arrive.answer[160] = True
+        run(ptr, sim, 152, 162)
+        assert ptr.nearby()[0]
+        ptr.advance(0, "done")
+        assert ptr.k[0] == 1 and not ptr.nearby()[0]
+        n = len(ptr.arrive.asked)
+        run(ptr, sim, 162, 220)
+        assert not any(s == 2 for _, s, _ in ptr.arrive.asked[n:])
