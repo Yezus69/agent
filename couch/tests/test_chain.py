@@ -1,5 +1,6 @@
 import collections
 import json
+import os
 import shutil
 
 import cv2
@@ -308,3 +309,56 @@ def test_program_waypoint_held_until_verified(tmp_path):
     assert ptr.k[0] == 0 and kinds.count("timeout_advance") == 0 and kinds.count("timeout") >= 2
     ptr.attempt(ptr.wps[0]["arms"][0], "verified", env=0)
     assert ptr.k[0] == 1
+
+
+class FakePolicy:
+    def __init__(self):
+        self.opened, self.closed = [], []
+
+    def open(self, i, tick, wid):
+        self.opened.append((i, tick, wid))
+        return len(self.opened)
+
+    def close(self, sid, r, t1):
+        self.closed.append((sid, r, t1))
+
+    def save(self):
+        pass
+
+
+def test_hot_reload_keeps_positions_and_arm_stats(tmp_path):
+    ptr, sim = make(tmp_path, n=3, program0=False), Sim(3)
+    ptr.policy = FakePolicy()
+    for i in range(3):
+        sim.push(i, entry(10 + 8 * i))
+    run(ptr, sim, 0, 150)
+    assert ptr.inside.all() and ptr.k.tolist() == [0, 0, 0]
+    ptr.attempt("the far end of the bridge", "reached", 2.0, env=0)
+    ptr.attempt("the top of the anchor post", "reached", 2.0, env=2)
+    ptr.v[0] = 0
+    ptr.arms["w1"] = {"arms": ["the far end of the bridge", "the landing beyond the bridge"], "a": [5.0, 2.0], "b": [3.0, 1.0]}
+    assert ptr.k.tolist() == [2, 0, 3]
+    c = json.loads((tmp_path / "chain.json").read_text())
+    w0, w1, w2 = c["waypoints"]
+    w1 = w1 | {"variants": ["a new way to the far end"]}
+    new = {"id": "w3", "phrase": "the grassy step beside the post", "variants": [], "expect": "", "program": None, "cycles": 1, "timeout_s": 60}
+    c["waypoints"] = [w1, new, w2]
+    (tmp_path / "chain.json").write_text(json.dumps(c))
+    os.utime(tmp_path / "chain.json", ns=(ptr.mtime + 10 ** 9, ptr.mtime + 10 ** 9))
+    k0, opened = ptr.k.copy(), len(ptr.policy.opened)
+    run(ptr, sim, 150, 599)
+    assert (ptr.k == k0).all() and ptr.wps[0]["id"] == "w0"
+    run(ptr, sim, 599, 601)
+    assert [w["id"] for w in ptr.wps] == ["w1", "w3", "w2"]
+    assert ptr.k.tolist() == [2, 0, 3] and ptr.waypoint(0)["id"] == "w2" and ptr.waypoint(1)["id"] == "w1" and ptr.waypoint(2) is None
+    assert ptr.arms["w1"] == {"arms": ["the far end of the bridge", "a new way to the far end"], "a": [5.0, 1.0], "b": [3.0, 1.0]}
+    voids = [c for c in ptr.policy.closed if c[1] is None and c[2] == 600]
+    assert len(voids) == 2 and len(ptr.policy.opened) == opened + 2 and ptr.counts["reload_void"] == 2
+    rows = [r for r in log(tmp_path) if r["kind"] == "reload"]
+    assert len(rows) == 1 and rows[0]["ids"] == ["w1", "w3", "w2"] and rows[0]["old"] == ["w0", "w1", "w2"]
+    run(ptr, sim, 601, 1201)
+    assert len([r for r in log(tmp_path) if r["kind"] == "reload"]) == 1
+    (tmp_path / "chain.json").write_text("{broken")
+    os.utime(tmp_path / "chain.json", ns=(ptr.mtime + 10 ** 9, ptr.mtime + 10 ** 9))
+    run(ptr, sim, 1201, 1801)
+    assert [w["id"] for w in ptr.wps] == ["w1", "w3", "w2"] and [r["kind"] for r in log(tmp_path)].count("reload_failed") == 1
