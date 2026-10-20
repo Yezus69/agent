@@ -90,6 +90,12 @@ def test_fade_near_own_exit_is_exit_otherwise_death():
     p.ended = [(1, "exit", 1000)]
     assert outcomes(p, 1000) == [(1, "exit", EXIT | FADE, 1000, 0)]
 
+    class S:
+        def died(self, i):
+            return i == 0
+    p.exiting[:], p.exiting[2], p.ended = 1000, -10 ** 9, [(0, "exit", 1000), (1, "fade", 1000), (2, "fade", 1100)]
+    assert outcomes(p, 1100, S()) == [(0, "death", DEATH | FADE, 1100, 20), (1, "exit", EXIT | FADE, 1100, 0), (2, "fade", FADE, 1100, 0)]
+
 
 def test_a_sense_lag_mismatch_is_skipped_and_logged(tmp_path, capsys):
     from couch.agent.crl import Source

@@ -13,6 +13,7 @@ import torch
 from couch.agent.motor import DEATH, ENTRY, EXIT, FADE, HIT, H
 from couch.agent.novelty import jpeg
 from couch.agent.player import words
+from couch.agent.sense import HIT, outcome as cut
 from couch.agent.policy import counters, start_pad
 from couch.agent.replay import store
 from couch.perception.encoder import Eyes
@@ -331,15 +332,18 @@ def outcome_log(run, store, rows):
             fh.write(json.dumps({"tick": tick - back, "row_tick": tick - back, "seen": tick, "env": env, "kind": kind}) + "\n")
 
 
-def outcomes(pointer, tick):
+def outcomes(pointer, tick, sense=None):
     rows = []
     for env, why, t in getattr(pointer, "ended", ()):
         if why == "enter":
             rows.append((int(env), "entry", ENTRY, tick, 0))
-        elif why == "exit" or (why == "fade" and t - pointer.exiting[env] <= 150):
-            rows.append((int(env), "exit", EXIT | FADE, tick, 0))
-        elif why == "fade":
-            rows.append((int(env), "death", DEATH | FADE, tick, int(min(H, tick - pointer.faded[env]))))
+        elif why in ("fade", "exit"):
+            why = "exit" if why == "exit" or t - pointer.exiting[env] <= 150 else "fade"
+            bit = cut(why, None if sense is None else sense.died(env))
+            if bit & DEATH:
+                rows.append((int(env), "death", bit, tick, int(min(H, tick - pointer.faded[env]))))
+            else:
+                rows.append((int(env), "exit" if bit & EXIT else "fade", bit, tick, 0))
     if hasattr(pointer, "ended"):
         pointer.ended.clear()
     return rows
@@ -579,7 +583,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     flo[hit] = pointer.asked[hit]
                     ready = ready & ~floor
                 outs = pointer(tick, ready)
-                outcome_log(run, store, outcomes(pointer, tick))
+                outcome_log(run, store, outcomes(pointer, tick, sense))
                 pa = prog.active()
                 walking = has & ~follow & (edge < 0) & ~frame
                 for i in range(n):
@@ -800,8 +804,10 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                             gk.seed(i)
                             ground.ask(i, tick, frames[i], intent[i] if want[i] else None, *(gmove(i) if want[i] else (None, False)))
                 ring.step(tick, tok3[:, -1], foot3[:, -1])
+                sev = smeter = None
                 if sense is not None:
-                    hit = sense.step(torch.from_numpy(frames).to(dev), tok3, foot3, torch.as_tensor(d, device=dev)).cpu().numpy()
+                    sev, smeter = sense.step(torch.from_numpy(frames).to(dev), tok3, foot3, torch.as_tensor(d, device=dev))
+                    hit = (sev & HIT) > 0
                     with open(run / "sense.bin", "ab") as fh:
                         fh.write(np.stack([(sense.p * 255).byte().cpu().numpy(), (sense.risk[:, 2] * 255).clamp(0, 255).byte().cpu().numpy()], 1).tobytes())
                     outcome_log(run, store, [(int(i), "hit", HIT, tick, 0) for i in np.flatnonzero(hit)])
@@ -1011,7 +1017,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         if reader is not None:
                             r = reader(frames)
                             count = np.where(r["black"][:, None], -1, np.stack([r["coins"], r["stars"], r["lives"], r["health"]], 1))
-                        store.step(labels, count, tick)
+                        store.step(labels, count, tick, ev=sev, meter=smeter)
                     if not started and labels.t > 50:
                         for th in (learner, study):
                             if th is not None:
