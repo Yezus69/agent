@@ -85,10 +85,10 @@ class Pools:
         if i >= len(pt) or pt[i] != self.run.tk[t] or self.pl["i"][i, b] < 0:
             return None
         row = self.pl[i, b]
-        futs = self.sc.regen(self.ch, row, b, self.samples, self.stops, "cpu")
+        futs = self.sc.regen(self.ch, row, b, self.samples, self.stops, self.dev)
         if int(checksum(futs)[0]) != int(row["sum"]):
             return None
-        ex = chunks(self.run, [b], [t])[0]
+        ex = chunks(self.run, [b], [t])[0].to(futs.device)
         futs[0, -1] = ex
         cf = None
         x = self.xpinfo.get((b, int(self.run.tk[t])))
