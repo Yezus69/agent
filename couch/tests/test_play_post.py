@@ -110,6 +110,11 @@ class Thinker:
         return self.st
 
 
+class Course(Thinker):
+    def in_course(self, i):
+        return self.t > 20
+
+
 class Ground:
     def __init__(self, n, script):
         self.fut, self.asked, self.script, self.asks, self.t = [None] * n, np.full(n, -10 ** 9), script, [], -1
@@ -168,6 +173,9 @@ class Trig:
     def save(self):
         pass
 
+    def stats(self):
+        return {}
+
 
 class Ver:
     def __init__(self, verdict="achieved", delay=5):
@@ -210,14 +218,14 @@ def setup(monkeypatch, tmp_path):
     monkeypatch.setattr(motor, "Planner", Spy)
     monkeypatch.setattr(play, "Eyes", Eyes)
     mod = types.ModuleType("couch.agent.trigger")
-    mod.features = lambda dyn, tok3, prev, foot3, target: torch.zeros(len(tok3), 4)
+    mod.features = lambda foot3, fhist, target, tage, tok3: torch.zeros(len(tok3), 4)
     monkeypatch.setitem(sys.modules, "couch.agent.trigger", mod)
     return calls
 
 
-def run(tmp_path, thinker, ground, trig=None, ver=None, stop=120, dark=(), spawn=None, ask_floor=0.0):
+def run(tmp_path, thinker, ground, trig=None, ver=None, stop=120, dark=(), ask_floor=0.0):
     env = Env(tmp_path, 2, stop, dark)
-    out = play.drive(env, tmp_path, 5, Tokens(), Foot(), Flow(), Dyn(), thinker, ground=ground, fast=2, device="cpu", film=0, trigger=trig, verifier=ver, spawn=spawn, ask_floor=ask_floor)
+    out = play.drive(env, tmp_path, 5, Tokens(), Foot(), Flow(), Dyn(), thinker, ground=ground, fast=2, device="cpu", film=0, trigger=trig, verifier=ver, ask_floor=ask_floor)
     return env, out
 
 
@@ -293,12 +301,24 @@ def test_a_then_program_is_armed_for_its_first_intent_and_dropped_when_the_think
 def test_a_fade_disarms_and_a_fade_in_a_course_claims_a_star(monkeypatch, tmp_path):
     setup(monkeypatch, tmp_path)
     script = {0: [(0, "ask")], 3: [(0, go(190, ["the open grass", "the post top"]))]}
-    th, trig, ver = Thinker(2, script, [("the post top", "the post top", POUND, 1, "the post sinks")]), Trig(2), Ver()
-    run(tmp_path, th, Ground(2, {}), trig, ver, stop=70, dark=((10, 18), (40, 48)), spawn=lambda tok: 1.0)
+    th, trig, ver = Course(2, script, [("the post top", "the post top", POUND, 1, "the post sinks")]), Trig(2), Ver()
+    run(tmp_path, th, Ground(2, {}), trig, ver, stop=70, dark=((10, 18), (40, 48)))
     assert trig.disarms == [(0, "fade")]
     stars = [c for c in ver.claims if c[3] == "star"]
     assert [(c[1], c[2]) for c in stars] == [(0, 39), (1, 39)]
     assert any("a star was collected" in w for _, w in th.reports[0])
+
+
+class Chain(Thinker):
+    def waypoint(self, i):
+        return {"id": "w3", "k": 3, "phrase": "the post top", "pads": POUND, "cycles": 1, "expect": "the post sinks"} if i == 0 else None
+
+
+def test_a_chain_waypoint_program_is_armed_by_its_id(monkeypatch, tmp_path):
+    setup(monkeypatch, tmp_path)
+    th, trig = Chain(2, pound_script(), []), Trig(2)
+    run(tmp_path, th, Ground(2, ready_at(40)), trig, None, stop=50)
+    assert trig.arms[0] == (0, 3, "w3") and trig.fired == [(44, 0)]
 
 
 def test_the_ask_floor_holds_back_asks_while_the_queue_has_work(monkeypatch, tmp_path):

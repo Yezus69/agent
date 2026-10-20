@@ -150,7 +150,7 @@ def main():
     buttons = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
     gpus = tuple(int(g) for g in a.gpus.split(","))
     env = RtFleet(a.envs, run / "sims", a.seed, tick_hz=a.hz, buttons=buttons, gpus=gpus) if a.rt else make(a.envs, run / "sims", a.seed, shards=min(8, a.envs), buttons=buttons, gpus=gpus)
-    s2 = route = ground = writer = outcome = None
+    s2 = route = ground = writer = outcome = trigger = verifier = None
     try:
         tokens = Tokens().to(dev)
         tokens.load_state_dict({k[7:]: v for k, v in torch.load(a.tokens, map_location="cpu", weights_only=False)["net"].items() if k.startswith("tokens.")})
@@ -227,7 +227,6 @@ def main():
         if outcome_config is not None:
             from couch.agent.outcome import Outcome
             outcome = Outcome(run, env.factors, a.envs, dev, a.seed, outcome_config)
-        trigger = verifier = spawn = None
         if a.trigger:
             assert a.point and opts is None, "--trigger needs the thinker and replaces --options"
             from couch.agent.trigger import Trigger
@@ -235,13 +234,12 @@ def main():
             trigger.load()
             pointer.trigger = True
         if a.verify:
-            from couch.agent.chain import spawn_view as spawn
             from couch.agent.verify import Verifier
             verifier = Verifier(run, a.envs, cap_per_hour=a.verify_cap)
         route = Route(run, a.envs)
         out = drive(env, run, a.minutes, tokens, foot, flow, dyn, pointer, labels, learner, seed=a.seed, film=a.film, hz=0.0 if a.rt else a.hz, watch=route, save=run / "dyn.pt" if a.learn and not a.study else None, still=bool(a.still),
                     store=store, reader=reader, study=study, ground=ground, dodge=bool(a.dodge), avoid=bool(a.avoid), samples=a.samples, support=a.support, afloat=tuple(b for b in a.afloat.split(",") if b), eps=a.eps, jitter=a.jitter, sense=sense, keep=a.keep, fast=a.fast, student=student, starm=starm, options=opts, device=a.device, outcome=outcome,
-                    trigger=trigger, verifier=verifier, spawn=spawn, ask_floor=a.ask_floor)
+                    trigger=trigger, verifier=verifier, ask_floor=a.ask_floor)
         if pointer is not None:
             earlier = json.loads((run / "answers.json").read_text()) if (run / "answers.json").exists() else []
             json.dump(earlier + pointer.answers, open(run / "answers.json", "w"), default=str)
@@ -259,6 +257,8 @@ def main():
             ground.local.close()
         if writer is not None:
             writer.close()
+        if trigger is not None:
+            trigger.close()
 
 
 if __name__ == "__main__":
