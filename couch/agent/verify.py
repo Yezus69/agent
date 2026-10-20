@@ -37,7 +37,42 @@ STAR = ("You are verifying one claimed collection of a goal item in a video game
         "Do not infer collection from the camera moving, from a fade alone, or from a scene change alone: many games fade on death, on entering a door, or on leaving an area. A collection that appears only after a death, respawn, or reset does not count (continuity reset). "
         "First describe each image briefly in order in observations. Then decide: verdict success only if collected is yes and died is no; failure if collected is no or died is yes; unresolved otherwise. evidence_frames are actual image numbers. Return only the requested JSON.")
 
+LIFE = ("You are verifying which destinations a player's character reached during one life in a video game, using only one contact sheet of numbered frames in time order (frame 1 is the earliest; each frame's number is in its top-left corner). Judge each route phrase separately, in the order given. "
+        "Step 1, the destination test, which is about the WORDS of the phrase only, not about what the frames happen to show. A phrase is checkable if it names ONE destination a player could recognise on sight and tell apart from its surroundings: a specific object or structure, or a specific part of one (a door, a painting, a sign, a tree, a post, a box, a coin, a platform, a staircase, a bridge, a ramp, the near or far end or the top of a named bridge or ramp, the landing at the top of a named lift or elevator, a doorway, a marked spot, an item to touch), and the place to stand is ON or AT that thing itself. "
+        "It is NOT checkable, and you must set checkable to false, when the place to stand is generic terrain (sand, grass, dirt, a path, a bend, a fork, a shore, a bank, a slope, an open area, a field, a floor) even if the phrase mentions a landmark only to locate it ('grass below the tree', 'the shore left of the slab', 'open grass beyond X', 'away from Y'): if the destination would still be satisfied by standing on the same kind of ground a few steps away, it is not checkable. If in doubt, it is not checkable. "
+        "Step 2, only for a checkable phrase: reached is yes only if some frame clearly shows the character's body standing on or right at that destination, or, for something to be entered or passed through (a painting, a door, a doorway, a pipe, a portal), going into it followed by an actual scene change, or, for an item to touch, the game's visible response to collecting it. Heading toward it, seeing it, being near it, jumping past it, hanging below it, standing underneath it, or standing on another nearby surface that looks similar (a moving platform is not a bridge; a lower platform is not an upper landing) is not reaching it. "
+        "reached is no when the frames show that the character never got there, including when the destination never appears; unclear when occlusion, darkness, too few frames, or a look-alike surface prevents a reliable decision. first_image is the number of the first frame in which the character is clearly at the destination, and 0 unless reached is yes. "
+        "A later fall or death does not erase an earlier arrival. Do not infer arrival from the camera moving, from an animation alone, or from what may have happened between two frames. "
+        "First describe each frame briefly in order in observations. Then answer for every phrase in the given order. Return only the requested JSON.")
+
 ENUM = {"type": "string", "enum": ["yes", "no", "unclear"]}
+
+
+def life_schema(n, k):
+    row = {"type": "object", "properties": {"destination": {"type": "string"}, "checkable": {"type": "boolean"}, "reached": ENUM, "first_image": {"type": "integer"}, "evidence": {"type": "string"}},
+           "required": ["destination", "checkable", "reached", "first_image", "evidence"], "additionalProperties": False}
+    p = {"observations": {"type": "array", "items": {"type": "string"}, "minItems": n, "maxItems": n}, "phrases": {"type": "array", "items": row, "minItems": k, "maxItems": k}, "reason": {"type": "string"}}
+    return {"type": "object", "properties": p, "required": list(p), "additionalProperties": False}
+
+
+def life_text(phrases, secs):
+    return ("Route phrases, in order:\n" + "\n".join(f"{k + 1}. \"{p}\"" for k, p in enumerate(phrases)) +
+            f"\nThe image is one contact sheet of {len(secs)} numbered frames from one life of the character, in time order. Times in seconds from frame 1: {[round(s, 1) for s in secs]}.")
+
+
+def life_decide(ans, ticks, k):
+    rows = ans.get("phrases") if isinstance(ans, dict) else None
+    if not isinstance(rows, list) or len(rows) != k:
+        return "abstain", {"reached": [False] * k, "first_tick": [-1] * k, "abstain": [True] * k, "evidence": ["no answer"] * k}
+    reached, first, skip, ev = [], [], [], []
+    for r in rows:
+        f, said = int(r.get("first_image") or 0), r.get("reached")
+        ok = bool(r.get("checkable")) and (said == "no" or (said == "yes" and 1 <= f <= len(ticks)))
+        reached.append(ok and said == "yes")
+        first.append(ticks[f - 1] if reached[-1] else -1)
+        skip.append(not ok)
+        ev.append(f"[{r.get('destination', '')}] {said}: {r.get('evidence', '')}")
+    return ("abstain" if all(skip) else "achieved" if any(reached) else "failed"), {"reached": reached, "first_tick": first, "abstain": skip, "evidence": ev}
 
 
 def schema(n, kind):
@@ -99,27 +134,31 @@ def sheet(ims, secs, head, path, cols=5):
     for k, (im, s) in enumerate(zip(ims, secs)):
         y, x = 24 + k // cols * h, k % cols * w
         out[y:y + h, x:x + w] = cv2.resize(im, (w, h)) if im.shape[:2] != (h, w) else im
-        cv2.putText(out, f"{k + 1} {s:+.1f}s", (x + 4, y + 16), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 1, cv2.LINE_AA)
+        cv2.rectangle(out, (x, y), (x + 92, y + 26), (0, 0, 0), -1)
+        cv2.putText(out, f"{k + 1} {s:+.1f}s", (x + 3, y + 19), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2, cv2.LINE_AA)
     cv2.putText(out, head[:220], (4, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
     cv2.imwrite(str(path), np.ascontiguousarray(out[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 80])
 
 
 class Verifier:
-    def __init__(self, run, n, cap_per_hour=300, model="gpt-6-luna", before=30, after=30, frames=13, client=None):
-        self.run, self.n, self.cap, self.before, self.after, self.frames = Path(run), n, cap_per_hour, before, after, frames
+    def __init__(self, run, n, cap_per_hour=300, model="gpt-6-luna", before=30, after=30, frames=13, client=None, life_cap=200, life_flight=6):
+        self.run, self.n, self.cap, self.before, self.after, self.frames, self.life_cap = Path(run), n, cap_per_hour, before, after, frames, life_cap
         (self.run / "claims").mkdir(parents=True, exist_ok=True)
-        make = client or (lambda ins: S2(model=model, effort="low", instructions=ins, workers=6, limit=4, timeout=120.0, log=str(self.run / "verify_s2.jsonl")))
-        self.clients = {"judge": make(PROMPT32), "star": make(STAR)}
+        make = client or (lambda ins, k: S2(model=model, effort="low", instructions=ins, workers=max(6, k), limit=k, timeout=120.0, log=str(self.run / "verify_s2.jsonl")))
+        self.clients = {"judge": make(PROMPT32, 4), "star": make(STAR, 4), "life": make(LIFE, life_flight)}
         self.meter0 = self.clients["judge"].weekly
         self.ring = [collections.deque(maxlen=3 * before + 2 * after + 30) for _ in range(n)]
-        self.due, self.out, self.stamps, self.counts = [], [], collections.deque(), collections.Counter()
-        self.pool, self.lock, self.cid = ThreadPoolExecutor(4), threading.Lock(), 0
+        self.sparse = [collections.deque(maxlen=600) for _ in range(n)]
+        self.due, self.out, self.stamps, self.lives, self.counts = [], [], collections.deque(), collections.deque(), collections.Counter()
+        self.pool, self.life_pool, self.lock, self.cid = ThreadPoolExecutor(4), ThreadPoolExecutor(life_flight), threading.Lock(), 0
         self.log = open(self.run / "verify.jsonl", "a")
 
     def feed(self, tick, jpgs):
         for i, j in enumerate(jpgs):
             if j is not None:
                 self.ring[i].append((tick, j))
+                if not self.sparse[i] or tick - self.sparse[i][-1][0] >= 10:
+                    self.sparse[i].append((tick, j))
         left = []
         for c in self.due:
             if tick < c["end"]:
@@ -135,6 +174,42 @@ class Verifier:
         b, r, e = (tick - 3 * self.before, tick - 2 * self.before, tick + 2 * self.after) if kind == "star" else (tick - self.before, tick, tick + self.after)
         self.due.append({"cid": self.cid, "env": int(i), "tick": int(tick), "kind": kind, "intent": intent, "expect": expect or "", "fid": None if fid is None else int(fid), "before": int(b), "ref": int(r), "end": int(e)})
         return self.cid
+
+    def life(self, i, ticks, phrases):
+        self.cid += 1
+        ticks = [int(t) for t in ticks]
+        ticks = [ticks[k] for k in np.linspace(0, len(ticks) - 1, 16).round().astype(int)] if len(ticks) > 16 else ticks
+        c = {"cid": self.cid, "env": int(i), "tick": ticks[-1] if ticks else -1, "kind": "life", "intent": " | ".join(phrases), "expect": "", "fid": None, "phrases": list(phrases), "want": ticks}
+        have = list(self.sparse[i]) + list(self.ring[i])
+        pick = [min(have, key=lambda r: abs(r[0] - w)) for w in ticks] if have and phrases else []
+        now = time.time()
+        while self.lives and self.lives[0] < now - 3600:
+            self.lives.popleft()
+        with self.lock:
+            self.counts["life_capped" if pick and len(self.lives) >= self.life_cap else "life_calls" if pick else "life_empty"] += 1
+        if not pick:
+            self.finish(c, "abstain", {"evidence": "no frames or phrases"})
+        elif len(self.lives) >= self.life_cap:
+            self.finish(c, "abstain", {"evidence": "hourly life cap"})
+        else:
+            self.lives.append(now)
+            self.life_pool.submit(self.judge_life, c, pick)
+        return self.cid
+
+    def judge_life(self, c, pick):
+        try:
+            ticks, k = [t for t, _ in pick], len(c["phrases"])
+            secs, t0 = [(t - ticks[0]) / 10 for t in ticks], time.time()
+            path = self.run / "claims" / f"{c['cid']:06d}.jpg"
+            sheet([cv2.imdecode(np.frombuffer(j, np.uint8), cv2.IMREAD_COLOR)[..., ::-1] for _, j in pick], secs, f"life {c['cid']} b{c['env']}", path, 4)
+            try:
+                ans = self.clients["life"].ask(life_text(c["phrases"], secs), [path], schema=life_schema(len(pick), k), effort="low", key=f"life:{c['cid']}", scale=1, timeout=120).result(130)
+            except Exception as e:
+                ans = {"error": f"{type(e).__name__} {str(e)[:120]}"}
+            out, info = life_decide(ans, ticks, k)
+            self.finish(c, out, info | {"ticks": ticks, "secs": round(time.time() - t0, 2), "sheet": str(path)}, ans, ticks, secs)
+        except Exception as e:
+            self.finish(c, "abstain", {"evidence": f"error {type(e).__name__} {str(e)[:120]}"})
 
     def start(self, c):
         ring = list(self.ring[c["env"]])
@@ -190,10 +265,11 @@ class Verifier:
         with self.lock:
             k = dict(self.counts)
         return {"calls": k.get("calls", 0), "capped": k.get("capped", 0), "achieved": k.get("achieved", 0), "failed": k.get("failed", 0), "abstain": k.get("abstain", 0), "waiting": len(self.due),
-                "last_hour": len(self.stamps), "meter0": self.meter0, "meter": c.weekly, "used": None if c.weekly is None or self.meter0 is None else c.weekly - self.meter0}
+                "last_hour": len(self.stamps), "life_calls": k.get("life_calls", 0), "life_capped": k.get("life_capped", 0), "life_last_hour": len(self.lives), "meter0": self.meter0, "meter": c.weekly, "used": None if c.weekly is None or self.meter0 is None else c.weekly - self.meter0}
 
     def close(self):
         self.pool.shutdown(wait=True)
+        self.life_pool.shutdown(wait=True)
         for c in self.clients.values():
             c.close()
         self.log.close()
