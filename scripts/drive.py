@@ -17,6 +17,10 @@ STUDENT = "/home/yezus/agent/runs/hands/student/student.pt"
 BASE = "You are the player of a video game. Read the user's message and the images, then answer only with the requested JSON. Never run commands, never read or write files."
 
 
+def grounded(a):
+    return bool(a.ground and (a.point or (a.chain and a.chain_mode in ("qwen", "hybrid"))))
+
+
 class Route:
     def __init__(self, run, n):
         self.run, self.best, self.clean, self.died, self.trace, self.t = Path(run), np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool), [], 0
@@ -128,7 +132,7 @@ def main():
     ap.add_argument("--reader", default="/home/yezus/agent/runs/k1/hud/reader_v8.pt")
     ap.add_argument("--outcome", default="", help="outcome selector experiment JSON (paired training or frozen L/P/F0)")
     ap.add_argument("--chain", default="", help="a chain.json the thinker wrote (ordered waypoints of an objective from the course start); bodies follow it in the course, the pointer head drives castle legs")
-    ap.add_argument("--chain-mode", default="student", choices=("student", "qwen", "thinker"), help="student: the 10 Hz step student points the chain phrase; qwen: the grounder's fast loop (--fast) walks the chain phrases; thinker: the Player plays in the course and before the first entry, the pointer head drives later castle legs")
+    ap.add_argument("--chain-mode", default="student", choices=("student", "qwen", "hybrid", "thinker"), help="student: the 10 Hz step student points the chain phrase; qwen: the grounder's fast loop (--fast) walks the chain phrases; hybrid: the student points while its own vis >= 0.5, else the grounder is asked (one lost goal per lost spell); thinker: the Player plays in the course and before the first entry, the pointer head drives later castle legs")
     ap.add_argument("--chain-cap", type=int, default=0, help="thinker mode: at most this many bodies with the Player at once, deepest chain progress first (0 = no cap)")
     ap.add_argument("--trigger", type=int, default=0, help="standing programs: the thinker writes them at notebook rewrites (a go's then-program counts too); a body whose intents name a program's place keeps it armed, may press A near the place, holds still once there, and the trigger fires the program inside that window")
     ap.add_argument("--hazard", type=float, default=1 / 15, help="the trigger's firing probability per tick inside a window while its learned head is not trusted")
@@ -244,8 +248,8 @@ def main():
             store, reader = Store(run / "store", a.envs, env.factors), Reader(a.reader, dev)
         if a.study:
             study = Study(dyn, store, a.study_dev)
-        ground = Grounder(Local(model=a.ground_model, log=str(run / "ground_raw.jsonl"), workers=2 * a.envs + 2, timeout=3.0 if a.fast else 10.0, temperature=0.0, max_tokens=80 if a.fast else 300, instructions="Answer only with the requested JSON."), a.envs, env.frame_hw, fast=bool(a.fast)) if a.ground and (a.point or (a.chain and a.chain_mode == "qwen")) else None
-        checker = Grounder(Local(model=a.ground_model, log=str(run / "ontop_raw.jsonl"), workers=8, timeout=10.0, temperature=0.0, max_tokens=40, instructions="Answer only with the requested JSON."), a.envs, env.frame_hw) if a.ontop_check and ground is None else None
+        ground = Grounder(Local(model=a.ground_model, log=str(run / "ground_raw.jsonl"), workers=2 * a.envs + 2, timeout=3.0 if a.fast else 10.0, temperature=0.0, max_tokens=80 if a.fast else 300, instructions="Answer only with the requested JSON."), a.envs, env.frame_hw, fast=bool(a.fast)) if grounded(a) else None
+        checker = Grounder(Local(model=a.ground_model, log=str(run / "ontop_raw.jsonl"), workers=8, timeout=10.0, temperature=0.0, max_tokens=40, instructions="Answer only with the requested JSON."), a.envs, env.frame_hw) if a.ontop_check and (ground is None or a.chain_mode == "hybrid") else None
         student, starm = None, None
         opts = np.array([float(x) for x in a.options.split(",")]) if a.options else None
         assert opts is None or (len(opts) == 3 and a.fast and a.ground), "--options needs three probabilities, --fast and the grounder"

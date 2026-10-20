@@ -715,7 +715,9 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                 frame &= has
                 lift &= has
                 if ground is not None:
-                    iage += np.array([x is not None for x in intent]) & ~prog.active()
+                    only = pointer.grounding() if hasattr(pointer, "grounding") else None
+                    gate = np.ones(n, bool) if only is None else only
+                    iage += np.array([x is not None for x in intent]) & ~prog.active() & gate
                     for i in np.flatnonzero(iage > 250):
                         if outcome is not None:
                             outcome.boundary(i, tick, "timeout")
@@ -726,7 +728,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         attempt(i, intent[i], "tries")
                         if follow[i]:
                             has[i], follow[i] = False, False
-                    want = np.array([x is not None for x in intent]) & ~prog.active() & ((~has | follow) if not fast else (edge < 0) | follow)
+                    want = np.array([x is not None for x in intent]) & ~prog.active() & ((~has | follow) if not fast else (edge < 0) | follow) & gate
                     for i in range(n):
                         a = ground.take(i)
                         if a is None or cutat[i] >= a["t"] or (fast and tick - a["t"] > 15):
@@ -790,9 +792,9 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                             edge[i] = sides.index({"ahead": "top", "behind": "bottom"}.get(a["side"], a["side"]))
                             goal[i] = torch.tensor(rim[sides[edge[i]]], device=dev)
                             has[i], follow[i], close[i], left[i], frame[i], lift[i] = True, True, 0, 10 if fast else 30, False, False
-                    want = np.array([x is not None for x in intent]) & ~prog.active() & ((~has | follow) if not fast else (edge < 0) | follow)
+                    want = np.array([x is not None for x in intent]) & ~prog.active() & ((~has | follow) if not fast else (edge < 0) | follow) & gate
                     for i in range(n):
-                        if fast and not want[i]:
+                        if (fast or only is not None) and not want[i]:
                             continue
                         if ground.fut[i] is None and ((fast and tick - ground.asked[i] >= fast) or (not fast and tick % 10 == i % 10 and tick - ground.asked[i] >= 10) or (want[i] and not has[i] and tick - ground.asked[i] >= 3)):
                             gk.seed(i)
@@ -819,7 +821,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         for ph in {intent[i] for i in si} - set(vec):
                             vec[ph] = enc.embed([ph])[0].float()
                         from couch.agent.student import step as sstep
-                        xy, pj, pd, conf = sstep(net, tok3[si], foot3[si], torch.stack([vec[intent[i]] for i in si]).to(dev))
+                        xy, pj, pd, conf, _, _ = sstep(net, tok3[si], foot3[si], torch.stack([vec[intent[i]] for i in si]).to(dev))
                         far = (xy - foot3[si, -1, :2]).norm(dim=-1) >= 15
                         for j, i in enumerate(si):
                             if conf[j] >= 0.3 and far[j]:
@@ -873,7 +875,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     inpos = tm & np.array([trdi[i] is not None and trdi[i] == intent[i] and tick - trd[i] <= 30 for i in range(n)])
                     tdist = (tpt - foot3[:, -1, :2]).norm(dim=-1).cpu().numpy()
                     near = tm & tptv & (tdist < 60)
-                    if ground is None:
+                    if ground is None or checker is not None:
                         spot = near & (tdist < 15) & (foot3[:, -1, 3] > 0.5).cpu().numpy()
                         if checker is not None:
                             for mid, _, yes in checker.verdicts():
