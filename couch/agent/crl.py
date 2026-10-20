@@ -20,8 +20,9 @@ SCALE = torch.linspace(8, 60, H)[list(Store.SLOTS)]
 SKIP = ("scratch", "build", "fixture", "probe", "smoke", "cells")
 HELD = (7, 13, 19, 26, 31, 38, 42, 47)
 MAPROW = np.dtype([("tick", "<i4"), ("body", "<i2"), ("map", "<i2")])
-GAMMA, PLACES = 0.995, 6
+GAMMA = 0.995
 CHAIN = "/home/yezus/agent/runs/s3/chain/chain.json"
+PLACES = len(json.load(open(CHAIN))["waypoints"]) if os.path.exists(CHAIN) else 6
 
 
 def pool(tok):
@@ -602,7 +603,7 @@ class Windows:
             pg, pk, py = np.zeros(self.A, np.int64), np.zeros(self.A, np.int64), np.zeros(self.A, np.float32)
             for a, t in enumerate(tau):
                 g = s.hindsight(t, b) if rng.random() < 0.5 else None
-                pg[a] = int(rng.integers(1, PLACES + 1)) if g is None else g
+                pg[a] = int(rng.integers(1, len(self.goals) + 1)) if g is None else g
                 pk[a], py[a] = s.target(t, b, pg[a])
             pv = {"g": self.goals[pg - 1], "pk": pk, "py": py}
         return pv | {"tok": tok, "foot": s.foot[sl, b].astype(np.float32), "pad": s.pad[sl, b].astype(np.int64), "flag": s.flag[sl, b].astype(np.int64), "hit": s.hit[sl, b].astype(np.int64),

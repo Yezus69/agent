@@ -1,3 +1,4 @@
+import pytest
 import json
 
 import numpy as np
@@ -5,6 +6,11 @@ import torch
 
 from couch.agent.crl import CRL, Source, Windows, boot, losses, spread, spread_rows, take
 from couch.agent.motor import Store, onehot
+
+
+@pytest.fixture(autouse=True)
+def six_places(monkeypatch):
+    monkeypatch.setattr("couch.agent.crl.PLACES", 6)
 
 FACT = [25] + [2] * 8
 
@@ -295,6 +301,8 @@ def test_pv_gate_realised_values_and_end_to_end(tmp_path, monkeypatch, capsys):
     spec = importlib.util.spec_from_file_location("crl_pv_gate", Path(__file__).resolve().parents[2] / "scripts/crl_pv_gate.py")
     gt = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(gt)
+    monkeypatch.setattr(gt, "PLACES", 6)
+    monkeypatch.setattr(gt, "GROUPS", {"all": np.ones(6, bool), "bridge_deck": np.arange(6) == 0, "others": np.arange(6) > 0})
     st, pl = toy(tmp_path / "x9", R=400)
     with open(tmp_path / "x9/experiments.jsonl", "w") as fh:
         fh.writelines(json.dumps({"kind": "forced", "env": 5, "tick": 1000 + r}) + "\n" for r in (160, 175, 200, 260, 300))
