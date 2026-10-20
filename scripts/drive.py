@@ -259,6 +259,8 @@ def main():
             writer.close()
         if trigger is not None:
             trigger.close()
+        if verifier is not None:
+            verifier.close()
 
 
 if __name__ == "__main__":

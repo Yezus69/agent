@@ -429,9 +429,9 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
         own = [(w["id"], w["phrase"], p, 1, w.get("expect", ""))] if p is not None and len(p) and p[:, 1:].any() else []
         return own + (pointer.standing(i) if hasattr(pointer, "standing") else [])
 
-    def claim(i, t, kind, place, expect, *rest):
-        cid = verifier.claim(i, t, kind, place or "", expect)
-        claims[cid] = (kind, *rest)
+    def claim(i, t, kind, place, expect, fid, *rest):
+        cid = verifier.claim(i, t, kind, place or "", expect, fid=fid)
+        claims[cid] = (kind, fid, *rest)
         stats["claims"] += 1
         tlog("claim", i, cid=str(cid), claim=kind, place=place, expect=expect)
     frames = env.step(pads).copy()
@@ -785,8 +785,8 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         if c is None:
                             continue
                         _, fid, key, place, move = c
-                        info = str(info)[:200]
-                        if kind == "program":
+                        info = str(info.get("evidence", "") if isinstance(info, dict) else info)[:200]
+                        if kind in ("program", "pound"):
                             if verdict != "abstain":
                                 trigger.outcome(fid, yes, "luna")
                                 attempt(i, place, "verified" if yes else "not_verified")
@@ -839,7 +839,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         report(i, f"the controller fired your {'standing program' if r[5] == 'standing' else 'then-program'} ({r[6]}) for '{r[1] or 'the go point'}' at a moment its own timing test chose ({why}), not at your answer")
                         tlog("firing", i, fid=str(fid), key=r[0], place=r[1], src=r[5], inpos=bool(inpos[i]), dist=round(float(tdist[i]), 1) if tptv[i] else None, vertical=bool(r[7]))
                         if verifier is not None:
-                            claim(i, tick, "program", r[1], r[4], fid, r[0], r[1], r[6])
+                            claim(i, tick, "pound" if r[7] else "program", r[1], r[4], fid, r[0], r[1], r[6])
                     stats["windows"] = stats.get("windows", 0) + int(win.sum())
                     stats["stays"] = stats.get("stays", 0) + int(stay.sum())
                 idle = ~has & ~prog.active()

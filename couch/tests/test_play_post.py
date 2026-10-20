@@ -184,7 +184,7 @@ class Ver:
     def feed(self, tick, jpgs):
         self.t = tick
 
-    def claim(self, i, tick, kind, intent, expect):
+    def claim(self, i, tick, kind, intent, expect, fid=None):
         cid = len(self.claims)
         self.claims.append((cid, i, tick, kind, intent, expect))
         self.pending.append((self.t + self.delay, cid, i, kind))
@@ -252,7 +252,7 @@ def test_a_standing_program_is_armed_from_the_queue_held_across_answers_and_fire
     assert any(inside) and not all(inside)
     assert all(env.sent[t][0].tolist() == [12] + [0] * 8 for t in range(42, 46))
     assert env.sent[46][0, A] == 1 and env.sent[46][0, 0] == 12 and env.sent[41][0, 0] == 13
-    assert ver.claims[0][1:5] == (0, 44, "program", "the post top")
+    assert ver.claims[0][1:5] == (0, 44, "pound", "the post top")
     assert trig.outcomes == [("f44_0", True, "luna")]
     assert (0, "the post top", "verified") in th.attempts
     assert any("fired your standing program" in w and "timing test" in w for _, w in th.reports[0])
