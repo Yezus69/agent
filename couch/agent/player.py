@@ -266,6 +266,8 @@ PT = {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 
 CHECK = ("The player controls Mario in this 3D game and was trying to get to: \"{intent}\". Is Mario at that place now (standing on it, or right at it)? "
          "Answer yes only when you can see it.")
 CHECKS = {"type": "object", "properties": {"yes": {"type": "boolean"}}, "required": ["yes"], "additionalProperties": False}
+ONTOP = ("The player controls Mario in this 3D game. Is Mario standing ON TOP of this: \"{intent}\"? Answer yes only when his feet are on its top "
+         "surface; no when he is beside it, under it, in the air, on something else that looks similar, or it is not on the image.")
 STEPS = {"type": "object", "properties": {"visible": {"type": "boolean"}, "side": {"type": "string", "enum": ["none", "left", "right", "ahead", "behind"]}, "done": {"type": "boolean"},
                                          "jump": {"type": "boolean"}, "point_2d": PT}, "required": ["visible", "side", "done", "jump", "point_2d"], "additionalProperties": False}
 STEPSR = {**STEPS, "properties": {**STEPS["properties"], "ready": {"type": "boolean"}}, "required": STEPS["required"] + ["ready"]}
@@ -283,6 +285,9 @@ class Grounder:
 
     def check(self, mid, stage, frame, intent):
         self.checks.append((mid, stage, self.local.ask(CHECK.format(intent=intent), [frame], schema=CHECKS, key=json.dumps({"check": mid, "stage": stage}), scale=1)))
+
+    def ontop(self, mid, frame, intent):
+        self.checks.append((mid, 0, self.local.ask(ONTOP.format(intent=intent), [frame], schema=CHECKS, key=json.dumps({"ontop": mid}), scale=1)))
 
     def verdicts(self):
         done, self.checks = [c for c in self.checks if c[2].done()], [c for c in self.checks if not c[2].done()]

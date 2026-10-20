@@ -310,7 +310,7 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
 
 
 def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, store=None, reader=None, study=None, ground=None, dodge=False, avoid=False, support=0.0, afloat=(), eps=0.0, jitter=0, harm=None, sense=None, keep=0.0, fast=0, student=None, starm=None, options=None, device="cuda", outcome=None,
-          trigger=None, verifier=None, ask_floor=0.0):
+          trigger=None, verifier=None, ask_floor=0.0, checker=None):
     from couch.agent.motor import Asks, Chunks, Planner, Program, Ring, onehot, subgoal
     run, dev, n = Path(run), torch.device(device), env.n
     run.mkdir(parents=True, exist_ok=True)
@@ -373,6 +373,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
     same = pointer.same if hasattr(pointer, "same") else (lambda a, b: a == b)
     tk, tlive, tarmt, tpend, tsig, tdead = [None] * n, np.zeros(n, bool), np.full(n, -1), [None] * n, [None] * n, np.zeros(n, bool)
     tpt, tptv, trd, trdi = torch.zeros(n, 2, device=dev), np.zeros(n, bool), np.full(n, -10 ** 9), [None] * n
+    okat, chk = np.full(n, -10 ** 9), np.full(n, -10 ** 9)
     claims, dark, evt, flo, tptat = {}, np.zeros(n, int), np.full(n, -10 ** 9), np.full(n, -10 ** 9), np.zeros(n, int)
     abz = [1 + names.index(b) for b in ("A", "B", "Z") if b in names]
     watchfades = trigger is not None or verifier is not None or bool(ask_floor)
@@ -822,7 +823,18 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     tdist = (tpt - foot3[:, -1, :2]).norm(dim=-1).cpu().numpy()
                     near = tm & tptv & (tdist < 60)
                     if ground is None:
-                        inpos = inpos | (near & (tdist < 15) & (foot3[:, -1, 3] > 0.5).cpu().numpy())
+                        spot = near & (tdist < 15) & (foot3[:, -1, 3] > 0.5).cpu().numpy()
+                        if checker is not None:
+                            for mid, _, yes in checker.verdicts():
+                                b, t = (int(x) for x in mid.split(":"))
+                                okat[b] = t if yes else okat[b]
+                                stats["ontop_yes"] = stats.get("ontop_yes", 0) + int(bool(yes))
+                            for i in np.flatnonzero(spot & np.array([tk[i] is not None and tk[i][7] for i in range(n)]) & (tick - chk >= 15)):
+                                checker.ontop(f"{i}:{tick}", frames[i], tk[i][1] or intent[i] or "")
+                                chk[i] = tick
+                                stats["ontop_asks"] = stats.get("ontop_asks", 0) + 1
+                            spot = spot & ((tick - okat <= 15) | ~np.array([tk[i] is not None and tk[i][7] for i in range(n)]))
+                        inpos = inpos | spot
                     vert = np.array([tk[i] is not None and tk[i][7] for i in range(n)])
                     win = tm & ~pa & (inpos | near)
                     stay = win & (foot3[:, -1, 3] > 0.5).cpu().numpy() & (inpos | (near & (tdist < 12) & ~vert))

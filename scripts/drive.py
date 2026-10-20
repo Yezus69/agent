@@ -127,6 +127,7 @@ def main():
     ap.add_argument("--hazard", type=float, default=1 / 15, help="the trigger's firing probability per tick inside a window while its learned head is not trusted")
     ap.add_argument("--verify", type=int, default=0, help="Luna judges claims: every firing, and every fade while a body was in a course (a star or a death)")
     ap.add_argument("--verify-cap", type=int, default=300, help="at most this many Luna verdicts per hour")
+    ap.add_argument("--ontop-check", type=int, default=0, help="without the grounder loop: an on-top program fires only after the local VLM says, on a fresh frame, that the body stands on top of the program's place")
     ap.add_argument("--life-cap", type=int, default=200, help="at most this many Luna life verdicts per hour (separate from --verify-cap)")
     ap.add_argument("--practice", type=int, default=0, help="the chain's step student learns from the verifier's judgment of each course life (one Luna call per life: which chain phrases were reached, and when): GRPO over waypoint segments, bodies alternate arm L (real advantages) and P (yoked placebo); needs --chain-mode student and --verify 1")
     ap.add_argument("--practice-dev", default="cuda:1", help="the practice learner's device (the acting copy is on --device)")
@@ -157,7 +158,7 @@ def main():
     buttons = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
     gpus = tuple(int(g) for g in a.gpus.split(","))
     env = RtFleet(a.envs, run / "sims", a.seed, tick_hz=a.hz, buttons=buttons, gpus=gpus) if a.rt else make(a.envs, run / "sims", a.seed, shards=min(8, a.envs), buttons=buttons, gpus=gpus)
-    s2 = route = ground = writer = outcome = trigger = verifier = practice = None
+    s2 = route = ground = writer = outcome = trigger = verifier = practice = checker = None
     try:
         tokens = Tokens().to(dev)
         tokens.load_state_dict({k[7:]: v for k, v in torch.load(a.tokens, map_location="cpu", weights_only=False)["net"].items() if k.startswith("tokens.")})
@@ -216,6 +217,7 @@ def main():
         if a.study:
             study = Study(dyn, store, a.study_dev)
         ground = Grounder(Local(model=a.ground_model, log=str(run / "ground_raw.jsonl"), workers=2 * a.envs + 2, timeout=3.0 if a.fast else 10.0, temperature=0.0, max_tokens=80 if a.fast else 300, instructions="Answer only with the requested JSON."), a.envs, env.frame_hw, fast=bool(a.fast)) if a.ground and (a.point or (a.chain and a.chain_mode == "qwen")) else None
+        checker = Grounder(Local(model=a.ground_model, log=str(run / "ontop_raw.jsonl"), workers=8, timeout=10.0, temperature=0.0, max_tokens=40, instructions="Answer only with the requested JSON."), a.envs, env.frame_hw) if a.ontop_check and ground is None else None
         student, starm = None, None
         opts = np.array([float(x) for x in a.options.split(",")]) if a.options else None
         assert opts is None or (len(opts) == 3 and a.fast and a.ground), "--options needs three probabilities, --fast and the grounder"
@@ -274,7 +276,7 @@ def main():
         route = Route(run, a.envs)
         out = drive(env, run, a.minutes, tokens, foot, flow, dyn, pointer, labels, learner, seed=a.seed, film=a.film, hz=0.0 if a.rt else a.hz, watch=route, save=run / "dyn.pt" if a.learn and not a.study else None, still=bool(a.still),
                     store=store, reader=reader, study=study, ground=ground, dodge=bool(a.dodge), avoid=bool(a.avoid), samples=a.samples, support=a.support, afloat=tuple(b for b in a.afloat.split(",") if b), eps=a.eps, jitter=a.jitter, sense=sense, keep=a.keep, fast=a.fast, student=student, starm=starm, options=opts, device=a.device, outcome=outcome,
-                    trigger=trigger, verifier=verifier, ask_floor=a.ask_floor)
+                    trigger=trigger, verifier=verifier, ask_floor=a.ask_floor, checker=checker)
         if pointer is not None:
             earlier = json.loads((run / "answers.json").read_text()) if (run / "answers.json").exists() else []
             json.dump(earlier + pointer.answers, open(run / "answers.json", "w"), default=str)
@@ -290,6 +292,8 @@ def main():
             s2.close()
         if ground is not None:
             ground.local.close()
+        if checker is not None:
+            checker.local.close()
         if writer is not None:
             writer.close()
         if trigger is not None:
