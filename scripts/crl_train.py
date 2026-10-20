@@ -1,4 +1,5 @@
 import argparse
+import copy
 import json
 import sys
 import time
@@ -6,11 +7,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import numpy as np
 import torch
 
-from couch.agent.crl import CRL, Windows, device, losses, stats, stores
+from couch.agent.crl import CHAIN, CRL, PLACES, Windows, device, goals, losses, stats, stores
 
-WEIGHT = {"foot": 1.0, "sup": 1.0, "saw": 0.5, "fade": 1.0, "hit": 0.5, "lat": 0.25, "q": 0.5, "v": 0.5, "reach": 0.5, "ens": 1.0}
+WEIGHT = {"foot": 1.0, "sup": 1.0, "saw": 0.5, "fade": 1.0, "hit": 0.5, "lat": 0.25, "q": 0.5, "v": 0.5, "reach": 0.5, "ens": 1.0, "pv": 1.0, "pv0": 1.0}
 
 
 def main():
@@ -28,21 +30,29 @@ def main():
     ap.add_argument("--xp-arm", default=None, help="the xp stratum keeps only xp rows of bodies in this arm of <run>/xp_arms.json")
     ap.add_argument("--name", default="", help="lineage name: checkpoints and logs are crl_<name>*")
     ap.add_argument("--remap-weight", type=float, default=0.5, help="share of windows drawn from remapped controller segments (<run>/maps.bin, map > 0); held-out maps are never drawn")
+    ap.add_argument("--progress", default=None, help="dir of <run>.npz place labels (tick, body, place, place2): trains the progress value pv by TD toward the chain's waypoints")
+    ap.add_argument("--chain", default=CHAIN, help="waypoint phrases embedded once as the goals of pv (kept in the checkpoint after that)")
     a = ap.parse_args()
     out, name, dev = Path(a.out), ("t0" if a.twin else "crl") + (f"_{a.name}" if a.name else ""), torch.device(a.dev)
     out.mkdir(parents=True, exist_ok=True)
     if dev.type == "cuda":
         torch.cuda.set_device(dev)
-    win = Windows(stores(), seed=a.seed + 7 * a.twin, arm=a.xp_arm, remap=a.remap_weight)
-    factors, ck = win.src[0].factors, out / f"{name}.pt"
-    m = CRL.warm(a.dyn, factors, belief=not a.twin)
-    step, state = 0, None
+    ck = out / f"{name}.pt"
     src = ck if ck.exists() else Path(a.init) if a.init else None
-    if src is not None:
-        state = torch.load(src, map_location="cpu")
+    state = torch.load(src, map_location="cpu") if src is not None else None
+    G = state.get("goals") if state is not None else None
+    if G is None and a.progress:
+        G = goals(a.chain, a.dev)
+        torch.cuda.empty_cache() if dev.type == "cuda" else None
+    keep = {} if G is None else {"goals": G}
+    win = Windows(stores(), seed=a.seed + 7 * a.twin, arm=a.xp_arm, remap=a.remap_weight, place=a.progress, goals=None if G is None else list(G.values())[:PLACES])
+    factors = win.src[0].factors
+    m = CRL.warm(a.dyn, factors, belief=not a.twin)
+    step = 0
+    if state is not None:
         own = m.state_dict()
         miss = m.load_state_dict({k: v for k, v in state["crl"].items() if not k.startswith("ens.") or (k in own and own[k].shape == v.shape)}, strict=False).missing_keys
-        if any(not k.startswith("ens.") for k in miss):
+        if any(not k.startswith(("ens.", "pv.")) for k in miss):
             raise KeyError(f"{src} lacks {miss}")
         step = state["step"]
         if src != ck or miss:
@@ -50,6 +60,9 @@ def main():
     else:
         m.mu, m.sd = stats(win)
     m.to(dev).train()
+    pvt = copy.deepcopy(m.pv).requires_grad_(False)
+    if state is not None and "pvt" in state and not any(k.startswith("pv.") for k in miss):
+        pvt.load_state_dict(state["pvt"])
     warm = [p for k, p in m.named_parameters() if k.startswith("dyn.")]
     new = [p for k, p in m.named_parameters() if not k.startswith("dyn.")]
     opt = torch.optim.AdamW([{"params": warm, "lr": 1e-4}, {"params": new, "lr": 3e-4}], weight_decay=0.05)
@@ -58,20 +71,25 @@ def main():
     log = open(out / f"{name}_train.jsonl", "a")
     w = lambda **r: (log.write(json.dumps(r) + "\n"), log.flush())
     w(event="start", time=time.time(), step=step, twin=a.twin, dev=a.dev, init=str(src), xp_arm=a.xp_arm, remap_weight=a.remap_weight, params=sum(p.numel() for p in m.parameters()),
-      stores={str(s.root): {"rows": s.R, "n": s.n, "train_bodies": len(s.bodies), "sense": s.sense, "labels": s.labels, "cells": s.cells, "events": {k: int(len(v[0])) for k, v in s.ev.items()}} for s in win.src})
+      progress=a.progress, goals=list(G) if G else None,
+      stores={str(s.root): {"rows": s.R, "n": s.n, "train_bodies": len(s.bodies), "sense": s.sense, "labels": s.labels, "cells": s.cells, "events": {k: int(len(v[0])) for k, v in s.ev.items()}, "places": int((s.lab >= 0).sum())} for s in win.src})
     q = win.stream(a.windows)
     t0 = last = saved = indexed = time.time()
     ema, wait, n0 = {}, 0.0, step
-    names = list(Windows.MIX) + ["raised_own_sense", "not_raised", "identity", "remapped"]
+    names = list(win.MIX) + ["raised_own_sense", "not_raised", "identity", "remapped"]
     fs, fn = torch.zeros(len(names), device=dev), torch.zeros(len(names), device=dev)
+    pc = np.zeros(4, np.int64)
     while time.time() - t0 < a.minutes * 60:
         tw = time.time()
-        bt = device(q.get(), dev)
+        bt = q.get()
+        if "pk" in bt:
+            pc += np.bincount(np.where(bt["pk"].numpy() == 1, 1 + (bt["py"].numpy() < 0.5), 3 * (bt["pk"].numpy() == 2)).ravel(), minlength=4)
+        bt = device(bt, dev)
         wait += time.time() - tw
         diag = {}
         with torch.autocast(dev.type, dtype=torch.bfloat16):
-            l = losses(m, bt, diag)
-        g = torch.stack([bt["cat"].flatten(), len(Windows.MIX) + 1 - bt["raised"].flatten().long(), len(Windows.MIX) + 2 + bt["mapped"].long().repeat_interleave(bt["pos"].shape[1])])
+            l = losses(m, bt, diag, pvt)
+        g = torch.stack([bt["cat"].flatten(), len(win.MIX) + 1 - bt["raised"].flatten().long(), len(win.MIX) + 2 + bt["mapped"].long().repeat_interleave(bt["pos"].shape[1])])
         for gi in g:
             fs.index_add_(0, gi, diag["foot"].float())
             fn.index_add_(0, gi, diag["n"].float())
@@ -80,6 +98,9 @@ def main():
         loss.backward()
         gn = torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0)
         opt.step()
+        if "pv" in l:
+            with torch.no_grad():
+                torch._foreach_lerp_(list(pvt.parameters()), list(m.pv.parameters()), 0.005)
         step += 1
         for k, v in l.items():
             ema[k] = 0.98 * ema.get(k, float(v)) + 0.02 * float(v)
@@ -90,19 +111,21 @@ def main():
             last, n0, wait = now, step, 0.0
         if step % 1000 == 0:
             s, c = fs.tolist(), fn.tolist()
-            w(event="strata", step=step, time=now, foot={k: round(s[i] / c[i], 5) if c[i] else None for i, k in enumerate(names)}, labelled_slots={k: int(c[i]) for i, k in enumerate(names)})
+            w(event="strata", step=step, time=now, foot={k: round(s[i] / c[i], 5) if c[i] else None for i, k in enumerate(names)}, labelled_slots={k: int(c[i]) for i, k in enumerate(names)},
+              pv_targets=dict(zip(("none", "arrive", "stop", "boot"), pc.tolist())))
             fs.zero_()
             fn.zero_()
+            pc[:] = 0
         if now - indexed >= a.reindex * 60:
             indexed = now
-            w(event="reindex", step=step, time=now, grown=win.refresh(), cells={str(s.root): s.cells for s in win.src if s.map is not None})
+            w(event="reindex", step=step, time=now, grown=win.refresh(), cells={str(s.root): s.cells for s in win.src if s.map is not None}, places={str(s.root): int((s.lab >= 0).sum()) for s in win.src if s.lstamp is not None})
         if now - saved >= a.save * 60:
             saved = now
-            m.save(ck, opt=opt.state_dict(), step=step)
-            m.save(out / f"{name}_s{step}.pt", step=step)
+            m.save(ck, opt=opt.state_dict(), step=step, pvt=pvt.state_dict(), **keep)
+            m.save(out / f"{name}_s{step}.pt", step=step, pvt=pvt.state_dict(), **keep)
             w(event="save", step=step, time=now, path=str(out / f"{name}_s{step}.pt"))
-    m.save(ck, opt=opt.state_dict(), step=step)
-    m.save(out / f"{name}_s{step}.pt", step=step)
+    m.save(ck, opt=opt.state_dict(), step=step, pvt=pvt.state_dict(), **keep)
+    m.save(out / f"{name}_s{step}.pt", step=step, pvt=pvt.state_dict(), **keep)
     w(event="end", step=step, time=time.time())
 
 
