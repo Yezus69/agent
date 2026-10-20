@@ -372,3 +372,77 @@ def test_the_local_thinker_takes_the_players_keywords_and_bounds_every_array(tmp
     assert row["key"] == "play:0:0:m" and row["answer"] is None and row["status"].startswith("error")
     assert s2.stats()["s2_calls"] == 1
     s2.close()
+
+
+def post_program(reps=3):
+    from couch.agent.player import program
+    steps = [{"buttons": [], "ticks": 3}, {"buttons": ["A"], "ticks": 3}, {"buttons": [], "ticks": 1}, {"buttons": ["Z"], "ticks": 3}, {"buttons": [], "ticks": 12}]
+    one = program(steps, ["A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START"], FACT)
+    return np.concatenate([np.concatenate([one, one[-1:]], 0)] * reps, 0)
+
+
+def test_the_gap_lands_after_the_first_run_of_every_cycle_with_one_draw_per_firing():
+    from couch.agent.motor import Program
+    pads = post_program()
+    p, seen = Program(1, seed=3), set()
+    for _ in range(200):
+        p.set(0, pads, 1, gap=12)
+        (i, d), = p.gaps
+        p.gaps = []
+        seen.add(d)
+        q = p.queue[0]
+        assert i == 0 and len(q) == len(pads) + 3 * d
+        for c in range(3):
+            cyc = q[c * (23 + d):(c + 1) * (23 + d)]
+            assert cyc[3:6, 1].all() and not cyc[6:7 + d, 1:].any() and (cyc[6:7 + d, 0] == 12).all() and cyc[7 + d:10 + d, 3].all()
+            assert (np.delete(cyc, np.s_[6:6 + d], 0) == pads[:23]).all()
+    assert seen == set(range(13))
+
+
+def test_the_gap_splits_adjacent_runs_and_leaves_single_runs_restarts_and_gap_zero_alone():
+    from couch.agent.motor import Program
+    p = Program(1, seed=1)
+    adj = np.array([[7, 1, 0, 0, 0, 0, 0, 0, 0]] * 2 + [[9, 0, 0, 1, 0, 0, 0, 0, 0]] * 2)
+    while True:
+        p.set(0, adj, 1, gap=4)
+        d = p.gaps.pop()[1]
+        if d:
+            break
+    q = p.queue[0]
+    assert (q[2:2 + d] == [9] + [0] * 8).all() and (q[:2] == adj[:2]).all() and (q[2 + d:] == adj[2:]).all()
+    single = np.array([[12, 1, 0, 0, 0, 0, 0, 0, 0]] * 3 + [[12, 0, 0, 0, 0, 0, 0, 0, 0]] * 4)
+    for pads, k in ((single, 12), (np.concatenate([single] * 3), 12), (post_program(), 0)):
+        p.set(0, pads, 1, gap=k)
+        assert (p.queue[0] == pads).all() and p.gaps == []
+
+
+class Fixed:
+    factors = FACT
+
+    def __init__(self, futs):
+        self.futs = futs
+
+    def gseq(self, b, k, dev, h=20):
+        return self.futs[None].repeat(b, 1, 1, 1).clone()
+
+
+def test_with_hold_a_stop_row_that_reaches_the_goal_beats_a_pass_through_row():
+    futs = torch.zeros(3, 20, 9, dtype=torch.long)
+    futs[:, :, 0] = 12
+    futs[0, :, 0] = futs[1, :, 0] = 14
+    foot3 = torch.tensor([[100.0, 120.0, 1, 1, 0]]).repeat(1, 3, 1)
+    goal = torch.tensor([[130.0, 120.0]])
+    p = Planner(1, Fixed(futs), samples=3, stops=(5,))
+    p(Linear(), [0], None, None, foot3, goal, hold=np.array([True]))
+    assert (p.best[0][:5, 0] == 14).all() and (p.best[0][5:, 0] == 12).all()
+
+
+def test_an_all_false_hold_mask_plans_exactly_like_no_hold():
+    foot3 = torch.tensor([[160.0, 200.0, 1, 1, 0]]).repeat(2, 3, 1)
+    goals = torch.tensor([[260.0, 200.0], [160.0, 100.0]])
+    a = Planner(2, Chunks(2, FACT, 2), samples=256)
+    b = Planner(2, Chunks(2, FACT, 2), samples=256)
+    for _ in range(5):
+        x = a(Linear(), [0, 1], None, None, foot3, goals)
+        y = b(Linear(), [0, 1], None, None, foot3, goals, hold=np.zeros(2, bool))
+        assert (x == y).all() and all((a.best[i] == b.best[i]).all() for i in range(2))
