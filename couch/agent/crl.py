@@ -17,6 +17,8 @@ from couch.agent.motor import H, Dyn, Store, decode, onehot, twohot
 KS, EK, TOK, LAG, RISE = (4, 9, 19), (9, 19), 15 * 20 * 64, H, 25
 SCALE = torch.linspace(8, 60, H)[list(Store.SLOTS)]
 SKIP = ("scratch", "build", "fixture", "probe", "smoke", "cells")
+HELD = (7, 13, 19, 26, 31, 38, 42, 47)
+MAPROW = np.dtype([("tick", "<i4"), ("body", "<i2"), ("map", "<i2")])
 
 
 def pool(tok):
@@ -273,10 +275,16 @@ class Source:
         if (self.root / "continuity_id.bin").exists():
             c = np.asarray(self.view("continuity_id", np.int64)[:R])
             cut = cut | np.r_[np.zeros((1, self.n), bool), np.diff(c, axis=0) != 0]
-        self.seg = np.cumsum(cut, 0, dtype=np.int32)
+        self.seg = self.mseg = self.cont = np.cumsum(cut, 0, dtype=np.int32)
         self.flag, self.pad, self.foot = np.asarray(v["flag"][:R]), np.asarray(v["pad"][:R]), np.asarray(v["foot"][:R])
         self.starts = np.r_[0, np.flatnonzero(brk)] if R else np.zeros(0, int)
         self.lens, self.tick0 = np.diff(np.r_[self.starts, R]), tick[self.starts] if R else np.zeros(0, int)
+        self.map, self.bad = self.maps(), None
+        if self.map is not None:
+            z = np.zeros((1, self.n), bool)
+            self.bad = (self.map < 0) | np.isin(self.map, HELD)
+            self.mseg = np.cumsum(cut | np.r_[z, self.map[1:] != self.map[:-1]], 0, dtype=np.int32)
+            self.seg = np.cumsum(cut | np.r_[z, self.bad[1:] != self.bad[:-1]], 0, dtype=np.int32)
         self.hit, self.sense = np.zeros((R, self.n), np.uint8), False
         sp = self.run / "sense.bin"
         if sp.exists() and R:
@@ -312,8 +320,45 @@ class Source:
             c = np.r_[np.zeros((1, len(tb)), np.int64), np.cumsum(A, 0)]
             up[:R - H] = (np.isfinite(dy) & (dy <= -RISE)).any(-1)[:R - H] & (f[:R - H, :, 2] > 0.5) & (c[H:R] - c[:R - H] > 0)
         ev["raised"] = np.nonzero(up)
+        dom = np.zeros((R, len(tb)), np.int8) if self.map is None else np.where(self.bad[:, tb], -1, self.map[:, tb] > 0).astype(np.int8)
+        self.cells = [int((dom == d).sum()) for d in (0, 1)]
+        ev = {k: (r[dom[r, c] >= 0], c[dom[r, c] >= 0]) for k, (r, c) in ev.items()}
         self.ev = {k: (r, tb[c]) for k, (r, c) in ev.items()}
+        self.evi = {(k, d): np.flatnonzero(dom[r, c] == d) for k, (r, c) in ev.items() for d in (0, 1)}
         self.key = {k: np.sort(b.astype(np.int64) * (R + 1) + r) for k, (r, b) in self.ev.items()}
+
+    def maps(self):
+        p = self.run / "maps.bin"
+        if not p.exists() or not len(self.starts):
+            return None
+        raw = p.read_bytes()
+        rec = np.frombuffer(raw[:len(raw) // MAPROW.itemsize * MAPROW.itemsize], MAPROW)
+        t, b, n = rec["tick"].astype(np.int64), rec["body"], self.n
+        lo = np.array([j for j in np.flatnonzero(b == 0) if j + n <= len(rec) and (b[j:j + n] == np.arange(n)).all() and (t[j:j + n] == t[j]).all()], np.int64)
+        hi, st = np.r_[lo[1:], len(rec)].astype(np.int64), t[lo]
+        mp, ptr, last = np.full((self.R, n), -1, np.int16), 0, None
+        near = lambda L, t0: L < len(lo) and abs(st[L] - t0) <= H
+        for i, (r0, t0, k) in enumerate(zip(self.starts, self.tick0, self.lens)):
+            L = next((L for L in range(ptr, len(lo)) if near(L, t0)), None)
+            if L is None:
+                L = last if last is not None and i and t0 > self.tick0[i - 1] + self.lens[i - 1] - 1 else None
+            else:
+                while near(L + 1, t0) and not (i + 1 < len(self.starts) and near(L + 1, self.tick0[i + 1])):
+                    L += 1
+                ptr = L + 1
+            last = L
+            if L is None:
+                continue
+            r, tt = rec[lo[L]:hi[L]], t0 + np.arange(k)
+            for j in range(n):
+                x = r[r["body"] == j]
+                if len(x):
+                    q = np.searchsorted(x["tick"], tt, "right") - 1
+                    mp[r0:r0 + k, j] = np.where(q >= 0, x["map"][np.maximum(q, 0)], -1)
+        return mp
+
+    def mapped(self, r, b):
+        return self.map is not None and self.map[r, b] > 0
 
     def experiments(self):
         p = self.run / "experiments.jsonl"
@@ -352,8 +397,8 @@ class Windows:
     MIX = {"uniform": 0.2, "raised": 0.2, "xp": 0.2, "forced": 0.1, "held": 0.1, "hit": 0.1, "rise": 0.1}
     OFF = {"raised": (0, 0), "xp": (0, 0), "forced": (0, 0), "held": (0, 4), "hit": (1, 20), "rise": (1, 20)}
 
-    def __init__(self, roots, ctx=150, warm=50, anchors=8, horizon=100, kmax=2560, seed=0, threads=16, hold=6, arm=None):
-        self.src, self.arm = [Source(r, hold, arm=arm) for r in roots], arm
+    def __init__(self, roots, ctx=150, warm=50, anchors=8, horizon=100, kmax=2560, seed=0, threads=16, hold=6, arm=None, remap=0.5, rwarm=5):
+        self.src, self.arm, self.remap, self.rwarm = [Source(r, hold, arm=arm) for r in roots], arm, remap, rwarm
         self.ctx, self.warm, self.A, self.horizon, self.kmax, self.hold = ctx, warm, anchors, horizon, kmax, hold
         self.L = ctx + 2 + H
         self.rng, self.lock = np.random.default_rng(seed), threading.Lock()
@@ -363,8 +408,9 @@ class Windows:
     def weigh(self):
         self.w = {}
         for c in self.MIX:
-            w = np.array([math.sqrt(s.R * len(s.bodies)) if s.R > self.L + 2 and (c == "uniform" or len(s.ev[c][0])) else 0.0 for s in self.src])
-            self.w[c] = w / w.sum() if w.sum() else None
+            for d in (0, 1):
+                w = np.array([math.sqrt(s.cells[d]) if s.R > self.L + 2 and (c == "uniform" or len(s.evi[c, d])) else 0.0 for s in self.src])
+                self.w[c, d] = w / w.sum() if w.sum() else None
 
     def refresh(self):
         grown = [i for i, s in enumerate(self.src) if s.size() != s.bytes]
@@ -375,34 +421,37 @@ class Windows:
         return {str(self.src[i].root): self.src[i].R for i in grown}
 
     def valid(self, s, b, w0):
-        return w0 >= 2 and w0 - 2 + self.L <= s.R and s.seg[w0 - 2, b] == s.seg[w0 - 3 + self.L, b]
+        return w0 >= 2 and w0 - 2 + self.L <= s.R and s.mseg[w0 - 2, b] == s.mseg[w0 - 3 + self.L, b] and (s.bad is None or not s.bad[w0 - 2, b])
 
     def draw(self, rng):
-        cats = [c for c in self.MIX if self.w[c] is not None]
+        d = int(self.w["uniform", 1] is not None and (self.w["uniform", 0] is None or rng.random() < self.remap))
+        warm = self.rwarm if d else self.warm
+        cats = [c for c in self.MIX if self.w[c, d] is not None]
         p = np.array([self.MIX[c] for c in cats])
         for _ in range(100):
             c = cats[rng.choice(len(cats), p=p / p.sum())]
-            si = int(rng.choice(len(self.src), p=self.w[c]))
+            si = int(rng.choice(len(self.src), p=self.w[c, d]))
             s = self.src[si]
             if c == "uniform":
                 b, w0 = int(rng.choice(s.bodies)), int(rng.integers(2, s.R - self.L + 3))
-                if self.valid(s, b, w0):
-                    return si, s, b, w0, np.sort(rng.integers(self.warm, self.ctx, self.A)), np.zeros(self.A, np.int64)
+                if self.valid(s, b, w0) and s.mapped(w0 - 2, b) == d:
+                    return si, s, b, w0, np.sort(rng.integers(warm, self.ctx, self.A)), np.zeros(self.A, np.int64)
                 continue
             r, bb = s.ev[c]
-            k = rng.integers(len(r))
+            ix = s.evi[c, d]
+            k = ix[rng.integers(len(ix))]
             lo, hi = self.OFF[c]
             b, t = int(bb[k]), int(r[k]) - int(rng.integers(lo, hi + 1))
-            w0 = t - int(rng.integers(self.warm, self.ctx))
-            if not self.valid(s, b, w0):
+            w0 = t - int(rng.integers(warm, self.ctx))
+            if not self.valid(s, b, w0) or s.mapped(w0 - 2, b) != d:
                 continue
             key = s.key[c]
             base = b * (s.R + 1)
-            i0, i1 = np.searchsorted(key, [base + w0 + self.warm + lo, base + w0 + self.ctx + hi])
+            i0, i1 = np.searchsorted(key, [base + w0 + warm + lo, base + w0 + self.ctx + hi])
             cand = (key[i0:i1] - base - w0 - rng.integers(lo, hi + 1, i1 - i0)).astype(np.int64)
-            cand = np.unique(cand[(cand >= self.warm) & (cand < self.ctx) & (cand != t - w0)])
+            cand = np.unique(cand[(cand >= warm) & (cand < self.ctx) & (cand != t - w0)])
             got = np.r_[t - w0, rng.permutation(cand)[:self.A - 1]]
-            pos = np.r_[got, rng.integers(self.warm, self.ctx, self.A - len(got))]
+            pos = np.r_[got, rng.integers(warm, self.ctx, self.A - len(got))]
             cat = np.r_[np.full(len(got), list(self.MIX).index(c)), np.zeros(self.A - len(got), np.int64)]
             o = np.argsort(pos, kind="stable")
             return si, s, b, w0, pos[o], cat[o]
@@ -437,7 +486,7 @@ class Windows:
                     footg[a] = np.nan_to_num(s.foot[tg - 2:tg + 1, b].astype(np.float32))
         return {"tok": tok, "foot": s.foot[sl, b].astype(np.float32), "pad": s.pad[sl, b].astype(np.int64), "flag": s.flag[sl, b].astype(np.int64), "hit": s.hit[sl, b].astype(np.int64),
                 "pos": pos.astype(np.int64), "cat": cat, "raised": raised, "boot": boot(s.sid, b, tau), "y": y, "out": out, "outm": outm, "gk": gk, "tokg": tokg, "footg": footg,
-                "labels": np.array(s.labels), "sense": np.array(s.sense, np.float32), "src": np.array(si), "body": np.array(b), "w0": np.array(w0)}
+                "labels": np.array(s.labels), "sense": np.array(s.sense, np.float32), "src": np.array(si), "body": np.array(b), "w0": np.array(w0), "mapped": np.array(s.mapped(w0 - 2, b))}
 
     def batch(self, W):
         with self.lock:
@@ -470,9 +519,9 @@ def stats(win, n=4096, seed=1):
     d = [[] for _ in KS]
     for _ in range(n // 64):
         for _ in range(64):
-            s = win.src[rng.choice(len(win.src), p=win.w["uniform"])]
+            s = win.src[rng.choice(len(win.src), p=win.w["uniform", 0])]
             b, t = int(rng.choice(s.bodies)), int(rng.integers(0, s.R - H - 2))
-            if s.seg[t, b] != s.seg[t + H + 1, b]:
+            if s.mseg[t, b] != s.mseg[t + H + 1, b] or (s.bad is not None and s.bad[t, b]):
                 continue
             f = s.frames(b, t, H + 2, np.empty((H + 2, 15, 20, 64), np.int8))
             p = pool(torch.from_numpy(f))
