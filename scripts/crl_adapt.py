@@ -1,5 +1,7 @@
 import argparse
+import glob
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -13,9 +15,13 @@ from couch.agent.crl import CRL, HELD, Source, stores
 from couch.agent.motor import H, Store
 from couch.agent.scorer import FORCED, ROW, XP
 
-TS = (5, 10, 20, 40, 80, 150)
+BANDS = ((0, 3), (3, 10), (10, 20), (20, 40), (40, 80))
+BASE, LATE = (0, 3), (20, 40)
 SL = list(Store.SLOTS)
 ARMS = ("belief", "twin", "shuffled")
+SPLITS = ("all", "xp")
+GROUPS = {"held": ("held",), "ref": ("ref",), "all": ("held", "ref", "train")}
+OUT = Path("/home/yezus/agent/runs/s3/remap/adapt")
 
 
 def flags(s):
@@ -45,162 +51,228 @@ def left(fl, starts, t, b):
     return min(n, int(x[k] - t)) if k < len(x) else n
 
 
+def group(b, m):
+    return "held" if m in HELD else "ref" if b % 6 == 5 else "train"
+
+
 def onsets(s):
-    out = []
+    out, tick = [], np.asarray(s.view("tick", np.int64)[:s.R, 0])
     for b in range(s.n):
         m, ms, c = s.map[:, b], s.mseg[:, b], s.cont[:, b]
         ends = np.r_[np.flatnonzero(np.diff(ms) != 0) + 1, s.R]
         for o in np.flatnonzero(np.diff(m) != 0) + 1:
-            if o < 2 or m[o] < 0 or m[o - 1] < 0 or c[o - 2] != c[o] or (m[o] not in HELD and b % 6 != 5):
+            if o < 2 or m[o] < 0 or m[o - 1] < 0 or c[o - 2] != c[o]:
                 continue
-            e = ends[np.searchsorted(ends, o, "right")]
-            T = [t for t in TS if o + t + H < e]
-            if T:
-                out.append((int(b), int(o), int(m[o]), max(T) + H + 3))
+            P = min(BANDS[-1][1], int(ends[np.searchsorted(ends, o, "right")]) - o - H)
+            if P > 0:
+                out.append((int(b), int(o), int(m[o]), P + H + 2, group(b, m[o]), int(tick[o - 2])))
     return out
 
 
-def window(s, b, o, L):
-    r = slice(o - 2, o - 2 + L)
-    tok = s.frames(b, o - 2, L, np.empty((L, 15, 20, 64), np.int8))
-    return tok, s.foot[r, b].astype(np.float32), s.pad[r, b].astype(np.int64), s.flag[r, b].astype(np.int64)
-
-
-@torch.no_grad()
-def arms(m, tw, tok, foot, pad, flag, donor, T):
-    P = max(T) + 1
-    x = [v[:, :P + 2] for v in (tok, foot, pad, flag)]
-    e, bel = m.context(*x)
-    ps = pad.clone()
-    ps[:, :P + 2] = donor[:, :P + 2]
-    _, bs = m.context(x[0], x[1], ps[:, :P + 2], x[3])
-    et, _ = tw.context(*x, torch.tensor(T, device=tok.device)[None].expand(len(tok), -1))
-    out = {}
-    for i, t in enumerate(T):
-        fut = pad[:, t + 2:t + 2 + H]
-        for arm, net, s0 in (("belief", m, m.start(e[:, t], bel[:, t - 1])), ("shuffled", m, m.start(e[:, t], bs[:, t - 1])), ("twin", tw, tw.start(et[:, i], None))):
-            h = net.roll(s0, fut)
-            out[t, arm] = (net.dyn.out(h).float(), net.ev(h)[..., :3].float())
-    return out
-
-
-def score(o, ev, y, f0, fu, ks):
-    km = torch.zeros(len(ks), H, dtype=torch.bool)
-    for i, k in enumerate(ks):
-        km[i, k] = True
-    me = torch.isfinite(y[..., 0]) & (f0[:, 2] > 0.5)[:, None] & km[:, SL]
-    err = (o[:, SL, :2] - torch.nan_to_num(y, posinf=0.0, neginf=0.0)).norm(dim=-1)
-    ms = torch.isfinite(fu[..., 3]) & (fu[..., 2] > 0.5) & (f0[:, 2] > 0.5)[:, None] & km
-    fu = torch.nan_to_num(fu)
-    t3 = torch.stack([fu[..., 3], fu[..., 4], (1 - fu[..., 3] - fu[..., 4]).clamp_min(0)], -1).clamp_min(0)
-    nll = -(t3 / t3.sum(-1, keepdim=True).clamp_min(1e-6) * ev.log_softmax(-1)).sum(-1)
-    return (err * me).sum(1), me.sum(1), (nll * ms).sum(1), ms.sum(1)
-
-
-def evaluate(m, tw, srcs, segs, donors, dev, batch=8):
-    rows = []
-    for L in sorted({g[4] for g in segs}):
-        idx = [j for j, g in enumerate(segs) if g[4] == L]
-        T = [t for t in TS if t + H + 3 <= L]
-        for i in range(0, len(idx), batch):
-            part = idx[i:i + batch]
-            got = [window(srcs[segs[j][0]], *segs[j][1:3], L) for j in part]
-            tok, foot, pad, flag = (torch.from_numpy(np.stack([g[k] for g in got])).to(dev) for k in range(4))
-            donor = torch.from_numpy(np.stack([srcs[donors[j][0]].pad[donors[j][2] - 2:donors[j][2] - 2 + L, donors[j][1]].astype(np.int64) for j in part])).to(dev)
-            out = arms(m, tw, tok, foot, pad, flag, donor, T)
-            for t in T:
-                y = torch.from_numpy(np.stack([np.asarray(srcs[segs[j][0]].y[segs[j][2] + t, segs[j][1]], np.float32) for j in part]))
-                y[~torch.isfinite(y)] = float("nan")
-                f0, fu = foot[:, t + 2].cpu(), foot[:, t + 3:t + 3 + H].cpu()
-                n = [left(srcs[segs[j][0]].fl, srcs[segs[j][0]].xs, segs[j][2] + t, segs[j][1]) for j in part]
-                ks = [[k for k in SL if k < q] if q >= SL[0] + 1 else [4, 9] for q in n]
-                sc = {a: score(*(v.cpu() for v in out[t, a]), y, f0, fu, ks) for a in ARMS}
-                for r, j in enumerate(part):
-                    si, b, o, mp, _ = segs[j]
-                    rows.append([si, b, o, t, mp, mp in HELD, n[r] >= SL[0] + 1] + [float(sc[a][0][r]) for a in ARMS] + [int(sc["belief"][1][r])] + [float(sc[a][2][r]) for a in ARMS] + [int(sc["belief"][3][r])])
-    return np.array(rows, np.float64).reshape(-1, 15)
-
-
-def interval(cl, X, f, B, seed):
-    u, inv = np.unique(cl, return_inverse=True)
-    S = np.zeros((len(u), X.shape[1]))
-    np.add.at(S, inv, X)
-    v = f(np.random.default_rng(seed).multinomial(len(u), np.full(len(u), 1 / len(u)), B) @ S)
-    return [round(float(x), 4) for x in np.nanpercentile(v, [2.5, 97.5])]
-
-
-def report(R, B=2000, seed=0):
-    out = {}
-    rel = lambda a, b: lambda S: 1 - S[:, a] / np.maximum(S[:, b], 1e-9)
-    dif = lambda a, b: lambda S: (S[:, b] - S[:, a]) / np.maximum(S[:, 7], 1)
-    for name, sel in (("held", R[:, 5] == 1), ("train", R[:, 5] == 0)):
-        for split, sp in (("all", np.ones(len(R), bool)), ("xp", R[:, 6] == 1)):
-            curve = []
-            for t in TS:
-                X = R[sel & sp & (R[:, 3] == t)]
-                if not len(X) or X[:, 10].sum() == 0:
-                    continue
-                S = X[:, 7:].sum(0)
-                body, seg = X[:, 0] * 1000 + X[:, 1], X[:, 0] * 1e9 + X[:, 1] * 1e7 + X[:, 2]
-                c = {"T": t, "anchors": len(X), "labelled": int(S[3]), "nll_n": int(S[7]), "bodies": len(np.unique(body)), "segments": len(np.unique(seg)), "maps": len(np.unique(X[:, 4])),
-                     "err": {a: round(S[i] / S[3], 3) for i, a in enumerate(ARMS)}, "nll": {a: round(S[4 + i] / max(S[7], 1), 4) for i, a in enumerate(ARMS)}}
-                for key, f, est in (("gap_twin", rel(0, 1), 1 - S[0] / S[1]), ("gap_shuffled", rel(0, 2), 1 - S[0] / S[2]),
-                                    ("dnll_twin", dif(4, 5), (S[5] - S[4]) / max(S[7], 1)), ("dnll_shuffled", dif(4, 6), (S[6] - S[4]) / max(S[7], 1))):
-                    c[key] = {"est": round(float(est), 4), "ci95_body": interval(body, X[:, 7:], f, B, seed), "ci95_segment": interval(seg, X[:, 7:], f, B, seed)}
-                curve.append(c)
-            out[f"{name}/{split}"] = curve
-    return out
-
-
-def prepare(srcs, seed=0):
-    segs = []
+def prepare(srcs, groups=GROUPS["all"], after=None, seed=0):
+    pool = []
     for si, s in enumerate(srcs):
         s.fl, s.xs = flags(s), {}
         if s.map is None:
             continue
         fr, fb, _ = s.forced
         s.xs = {int(b): np.sort(fr[fb == b]) for b in np.unique(fb)}
-        segs += [(si, *g) for g in onsets(s)]
-    rng, mp, ln = np.random.default_rng(seed), np.array([g[3] for g in segs]), np.array([g[4] for g in segs])
-    pick = [rng.choice(c) if len(c := np.flatnonzero((mp != g[3]) & (ln >= g[4]))) else -1 for g in segs]
-    info = {"stores": {str(s.root): {"rows": s.R, "mapped": s.map is not None, "plan": s.fl is not None} for s in srcs}, "onsets": len(pick), "no_donor": int(sum(p < 0 for p in pick))}
-    segs, donors = [g for g, p in zip(segs, pick) if p >= 0], [segs[p][:3] for p in pick if p >= 0]
-    return segs, donors, info | {"held_onsets": int(sum(g[3] in HELD for g in segs)), "train_onsets": int(sum(g[3] not in HELD for g in segs))}
+        pool += [(si, *g) for g in onsets(s)]
+    rng = np.random.default_rng(seed)
+    key = np.array([g[0] * 10000 + g[1] for g in pool])
+    gr, ln = np.array([g[5] for g in pool]), np.array([g[4] for g in pool])
+    near = np.array([[srcs[g[0]].map[g[2] + d, g[1]] for d in (-2, -1, 0)] for g in pool]).reshape(-1, 3)
+    take = [i for i, g in enumerate(pool) if g[5] in groups and (after is None or g[6] >= after)]
+    pick = [rng.choice(c) if len(c := np.flatnonzero((gr == pool[i][5]) & (key != key[i]) & (ln >= pool[i][4]) & (near != pool[i][3]).all(1))) else -1 for i in take]
+    info = {"stores": {str(s.root): {"rows": s.R, "mapped": s.map is not None, "plan": s.fl is not None} for s in srcs}, "groups": list(groups), "after": after,
+            "onsets": {g: sum(pool[i][5] == g for i in take) for g in groups}, "no_donor": {g: sum(bool(p < 0) and pool[i][5] == g for i, p in zip(take, pick)) for g in groups}}
+    return [pool[i] for i, p in zip(take, pick) if p >= 0], [pool[p][:3] for p in pick if p >= 0], info
+
+
+def window(s, b, o, L):
+    r = slice(o - 2, o - 2 + L)
+    y = np.asarray(s.y[r, b], np.float32)
+    y[~np.isfinite(y)] = np.nan
+    return s.frames(b, o - 2, L, np.empty((L, 15, 20, 64), np.int8)), s.foot[r, b].astype(np.float32), s.pad[r, b].astype(np.int64), s.flag[r, b].astype(np.int64), y
+
+
+def history(net, tok, foot, pad, flag):
+    e, bel = net.context(tok, foot, pad, flag)
+    return e, torch.cat([torch.zeros_like(bel[:, :1]), bel[:, :-1]], 1) if net.belief else None
+
+
+@torch.no_grad()
+def arms(m, tw, tok, foot, pad, flag, donor, P):
+    x = [v[:, :P + 2] for v in (tok, foot, pad, flag)]
+    e, b = history(m, *x)
+    _, bs = history(m, x[0], x[1], donor[:, :P + 2], x[3])
+    et, bt = history(tw, *x)
+    fut = pad.unfold(1, H, 1)[:, 2:P + 2].transpose(-1, -2)
+    out = {}
+    for arm, net, s0 in (("belief", m, m.start(e, b)), ("shuffled", m, m.start(e, bs)), ("twin", tw, tw.start(et, bt))):
+        h = net.roll(s0.flatten(0, 1), fut.flatten(0, 1)).view(*fut.shape[:3], -1)
+        out[arm] = (net.dyn.out(h).float(), net.ev(h)[..., :3].float())
+    return out
+
+
+def score(o, ev, y, foot, pad, q):
+    P = o.shape[1]
+    f0, fu, y = foot[:, 2:P + 2], foot.unfold(1, H, 1)[:, 3:P + 3].transpose(-1, -2), y[:, 2:P + 2]
+    k = torch.arange(H)
+    km = torch.isin(k, torch.tensor(SL)) & ((k < q[..., None]) | (q[..., None] <= SL[0]))
+    vis = f0[..., 2] > 0.5
+    me = torch.isfinite(y[..., 0]) & vis[..., None] & km[..., SL]
+    err = (o[..., SL, :2] - torch.nan_to_num(y)).norm(dim=-1)
+    press = (pad[:, 2:].unfold(1, 10, 1)[:, :P, 1:4] > 0).flatten(-2).any(-1)
+    ms = torch.isfinite(fu[..., 3]) & (fu[..., 2] > 0.5) & vis[..., None] & km & press[..., None]
+    fu = torch.nan_to_num(fu)
+    t3 = torch.stack([fu[..., 3], fu[..., 4], (1 - fu[..., 3] - fu[..., 4]).clamp_min(0)], -1).clamp_min(0)
+    nll = -(t3 / t3.sum(-1, keepdim=True).clamp_min(1e-6) * ev.log_softmax(-1)).sum(-1)
+    return torch.stack([(err * me).sum(-1), me.sum(-1), (nll * ms).sum(-1), ms.sum(-1)], -1).double()
+
+
+def evaluate(m, tw, srcs, segs, donors, dev, batch=8):
+    Z = np.zeros((len(segs), len(SPLITS), len(BANDS), 8))
+    for L in sorted({g[4] for g in segs}):
+        idx, P = [j for j, g in enumerate(segs) if g[4] == L], L - H - 2
+        for i in range(0, len(idx), batch):
+            part = idx[i:i + batch]
+            tok, foot, pad, flag, y = (torch.from_numpy(np.stack(v)) for v in zip(*[window(srcs[segs[j][0]], *segs[j][1:3], L) for j in part]))
+            donor = torch.from_numpy(np.stack([srcs[donors[j][0]].pad[donors[j][2] - 2:donors[j][2] - 2 + L, donors[j][1]].astype(np.int64) for j in part]))
+            out = arms(m, tw, *(v.to(dev) for v in (tok, foot, pad, flag, donor)), P)
+            q = torch.tensor([[left(srcs[segs[j][0]].fl, srcs[segs[j][0]].xs, segs[j][2] + t, segs[j][1]) for t in range(P)] for j in part])
+            sc = {a: score(*(v.cpu() for v in out[a]), y, foot, pad, q) for a in ARMS}
+            X = torch.stack([sc[a][..., 0] for a in ARMS] + [sc["belief"][..., 1]] + [sc[a][..., 2] for a in ARMS] + [sc["belief"][..., 3]], -1)
+            for si, sp in enumerate((torch.ones_like(q, dtype=torch.bool), q > SL[0])):
+                for j, (lo, hi) in enumerate(BANDS):
+                    Z[part, si, j] = (X * sp[..., None])[:, lo:hi].sum(1).numpy()
+    return Z
+
+
+def draws(keys, B, rng, two):
+    u, inv = np.unique(keys, return_inverse=True)
+    if not two:
+        return rng.multinomial(len(keys), np.full(len(keys), 1 / len(keys)), B).astype(np.float64)
+    c, W = rng.multinomial(len(u), np.full(len(u), 1 / len(u)), B), np.zeros((B, len(keys)))
+    for i in range(len(u)):
+        k = np.flatnonzero(inv == i)
+        W[:, k] = rng.multinomial(c[:, i] * len(k), np.full(len(k), 1 / len(k)))
+    return W
+
+
+def means(W, Z):
+    out = []
+    for a, n in ((slice(0, 3), 3), (slice(4, 7), 7)):
+        has = Z[..., n] > 0
+        x = np.where(has[..., None], Z[..., a] / np.maximum(Z[..., n], 1)[..., None], 0)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            out.append((W @ x.reshape(len(Z), -1)).reshape(len(W), *x.shape[1:]) / (W @ has)[..., None])
+    return out
+
+
+def contrasts(E):
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return {(c, kind): v for i, c in ((1, "twin"), (2, "shuffled")) for kind, v in (("rel", 1 - E[..., 0] / E[..., i]), ("diff", E[..., i] - E[..., 0]))}
+
+
+def ci(v):
+    return [round(float(x), 4) for x in np.nanpercentile(v, [2.5, 97.5])] if np.isfinite(v).any() else None
+
+
+def report(Z, segs, B=10000, seed=0):
+    rng, out = np.random.default_rng(seed), {}
+    gr, body = np.array([g[5] for g in segs]), np.array([g[0] * 10000 + g[1] for g in segs])
+    j0, j1 = BANDS.index(BASE), BANDS.index(LATE)
+    for g in [g for g in GROUPS["all"] if (gr == g).any()]:
+        sel = gr == g
+        Ws = {"body": draws(body[sel], B, rng, True), "onset": draws(body[sel], B, rng, False)}
+        for si, sp in enumerate(SPLITS):
+            Zg = Z[sel, si]
+            pt = means(np.ones((1, sel.sum())), Zg)
+            est, pt = [contrasts(E) for E in pt], [E[0] for E in pt]
+            bs = {k: [contrasts(E) for E in means(W, Zg)] for k, W in Ws.items()}
+            curve = []
+            for j, band in enumerate(BANDS):
+                has = Zg[:, j, 3] > 0
+                c = {"band": list(band), "onsets": int(has.sum()), "bodies": len(np.unique(body[sel][has])), "slots": int(Zg[:, j, 3].sum()), "nll_slots": int(Zg[:, j, 7].sum()),
+                     "err": {a: round(float(pt[0][j, i]), 3) for i, a in enumerate(ARMS)}, "nll": {a: round(float(pt[1][j, i]), 4) for i, a in enumerate(ARMS)}}
+                for q, qi in (("err", 0), ("nll", 1)):
+                    c[q + "_vs"] = {f"{arm}_{kind}": {"est": round(float(est[qi][arm, kind][0, j]), 4), **{f"ci_{k}": ci(v[qi][arm, kind][:, j]) for k, v in bs.items()}} for arm, kind in est[qi]}
+                curve.append(c)
+            change = {f"{arm}_{kind}": {"est": round(float(est[0][arm, kind][0, j1] - est[0][arm, kind][0, j0]), 4), **{f"ci_{k}": ci(v[0][arm, kind][:, j1] - v[0][arm, kind][:, j0]) for k, v in bs.items()}}
+                      for arm, kind in est[0]}
+            out[f"{g}/{sp}"] = {"curve": curve, "change": {"late": list(LATE), "base": list(BASE)} | change}
+    return out
+
+
+def step(path):
+    m = re.search(r"_s(\d+)\.pt$", str(path))
+    return int(m[1]) if m else int(torch.load(path, map_location="cpu").get("step", -1))
+
+
+def matched(twin, paths):
+    n, got = step(twin), [(step(p), str(p)) for p in paths]
+    got = [g for g in got if g[0] <= n]
+    return max(got)[1] if got else None
+
+
+def table(name, rep):
+    lines = []
+    for k, r in rep.items():
+        lines.append(f"{name} {k}: band onsets bodies slots | err belief twin shuffled | g_twin [body CI] | g_shuf [body CI]")
+        for c in r["curve"]:
+            v = c["err_vs"]
+            lines.append(f"  [{c['band'][0]:2d},{c['band'][1]:2d}) {c['onsets']:4d} {c['bodies']:2d} {c['slots']:6d} | {c['err']['belief']:6.2f} {c['err']['twin']:6.2f} {c['err']['shuffled']:6.2f}"
+                         f" | {v['twin_rel']['est']:+.3f} {v['twin_rel']['ci_body']} | {v['shuffled_rel']['est']:+.3f} {v['shuffled_rel']['ci_body']}")
+        ch = r["change"]
+        lines.append(f"  change {ch['late']} - {ch['base']}: d_twin {ch['twin_diff']['est']:+.3f} px {ch['twin_diff']['ci_body']} g_twin {ch['twin_rel']['est']:+.4f} {ch['twin_rel']['ci_body']}"
+                     f" | d_shuf {ch['shuffled_diff']['est']:+.3f} px {ch['shuffled_diff']['ci_body']}")
+    return "\n".join(lines)
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", required=True, help="comma-separated belief checkpoints")
-    ap.add_argument("--twin", required=True, help="comma-separated no-belief twins (--twin 1 lineages), paired with --model in order; one twin pairs with every model")
+    ap.add_argument("--name", required=True, help="output: runs/s3/remap/adapt/<name>.json")
+    ap.add_argument("--model", default=None, help="comma-separated belief checkpoints")
+    ap.add_argument("--match", default=None, help="glob of belief checkpoints: each twin gets the one with the largest step <= the twin's step")
+    ap.add_argument("--twin", required=True, help="comma-separated twins, paired with --model in order; one twin pairs with every model; a twin with a belief runs with its own belief")
     ap.add_argument("--runs", default=None, help="comma-separated run dirs; default every store with a maps.bin")
+    ap.add_argument("--bodies", default="held", choices=sorted(GROUPS), help="held: bodies under held-out maps; ref: held-out bodies under training maps; all: also the training bodies")
+    ap.add_argument("--after", type=int, default=None, help="only onsets whose window starts at or after this drive tick")
     ap.add_argument("--device", default="cpu")
-    ap.add_argument("--out", default="/home/yezus/agent/runs/s3/remap/adapt.json")
+    ap.add_argument("--threads", type=int, default=16)
     ap.add_argument("--batch", type=int, default=8)
-    ap.add_argument("--boot", type=int, default=2000)
+    ap.add_argument("--boot", type=int, default=10000)
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
     t0, dev = time.time(), torch.device(a.device)
+    torch.set_num_threads(a.threads)
     roots = [Path(r) / "store" for r in a.runs.split(",")] if a.runs else [s for s in stores() if (s.parent / "maps.bin").exists()]
     srcs = [Source(r) for r in roots]
-    segs, donors, info = prepare(srcs, a.seed)
+    segs, donors, info = prepare(srcs, GROUPS[a.bodies], a.after, a.seed)
     print(json.dumps(info), flush=True)
-    models, twins = a.model.split(","), a.twin.split(",")
+    twins = a.twin.split(",")
+    if a.match:
+        models = [matched(t, glob.glob(a.match)) for t in twins]
+        if None in models:
+            raise ValueError(f"no checkpoint in {a.match} at or below the step of {twins[models.index(None)]}")
+    else:
+        models = a.model.split(",")
+        twins = twins * len(models) if len(twins) == 1 else twins
     evals = []
-    for mpath, tpath in zip(models, twins * len(models) if len(twins) == 1 else twins):
+    for mpath, tpath in zip(models, twins):
         m, tw = CRL.load(mpath, dev), CRL.load(tpath, dev)
-        if not m.belief or tw.belief:
-            raise ValueError(f"{mpath} must have a belief and {tpath} must not")
-        R = evaluate(m, tw, srcs, segs, donors, dev, a.batch)
-        rep = report(R, a.boot, a.seed)
-        evals.append({"model": mpath, "twin": tpath, "anchors": len(R), "xp_anchors": int(R[:, 6].sum()), "curves": rep})
-        for k, curve in rep.items():
-            for c in curve:
-                print(f"{Path(mpath).stem} {k:9s} T {c['T']:3d} n {c['labelled']:5d} b {c['bodies']} seg {c['segments']:4d} err bel/twin/shuf {c['err']['belief']:6.2f} {c['err']['twin']:6.2f} {c['err']['shuffled']:6.2f}"
-                      f" gap_twin {c['gap_twin']['est']:+.3f} {c['gap_twin']['ci95_body']} gap_shuf {c['gap_shuffled']['est']:+.3f} {c['gap_shuffled']['ci95_body']}"
-                      f" nll {c['nll']['belief']:.3f} {c['nll']['twin']:.3f} {c['nll']['shuffled']:.3f}", flush=True)
-    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
-    json.dump(info | {"evals": evals, "seconds": round(time.time() - t0, 1)}, open(a.out, "w"), indent=1)
-    print("wrote", a.out, "seconds", round(time.time() - t0, 1), flush=True)
+        if not m.belief:
+            raise ValueError(f"{mpath} has no belief")
+        Z = evaluate(m, tw, srcs, segs, donors, dev, a.batch)
+        rep = report(Z, segs, a.boot, a.seed)
+        ms, ts = step(mpath), step(tpath)
+        evals.append({"model": mpath, "twin": tpath, "model_step": ms, "twin_step": ts, "step_ratio": round(ms / max(ts, 1), 4), "twin_belief": tw.belief, "curves": rep})
+        print(table(Path(mpath).stem, rep), flush=True)
+    out = OUT / f"{a.name}.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    json.dump(info | {"bands": BANDS, "boot": a.boot, "evals": evals, "seconds": round(time.time() - t0, 1)}, open(out, "w"), indent=1)
+    print("wrote", out, "seconds", round(time.time() - t0, 1), flush=True)
 
 
 if __name__ == "__main__":
