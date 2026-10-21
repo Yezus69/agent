@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from crl_gate import CTX, F_, RUNS, Run, chunks, fetch, held, stages
 from couch.agent.crl import CRL, DEATH, HIT
 from couch.agent.motor import H, Chunks, Planner
-from couch.agent.scorer import ROW, Scorer, checksum
+from couch.agent.scorer import ROW, Scorer
 from couch.agent.trigger import auc
 
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
@@ -39,7 +39,8 @@ class Pools:
         r, n = self.run, self.run.n
         self.seed, self.samples = launch(d)
         arms = tuple(json.load(open(d / "crl_arms.json"))["arms"]) if (d / "crl_arms.json").exists() else ("C",)
-        self.sc = Scorer(n, F_, BUTTONS, ("A", "B", "Z"), tempfile.mkdtemp(), seed=self.seed, arms=arms)
+        prop = json.load(open(d / "prop_arms.json"))["k"] if (d / "prop_arms.json").exists() else 0
+        self.sc = Scorer(n, F_, BUTTONS, ("A", "B", "Z"), tempfile.mkdtemp(), seed=self.seed, arms=arms, prop=prop)
         self.ch, self.stops = Chunks(n, F_, self.seed), Planner(1, None).stops
         pl = np.fromfile(d / "plan.bin", ROW) if (d / "plan.bin").exists() else np.zeros(0, ROW)
         self.pl = pl[:len(pl) // n * n].reshape(-1, n)
@@ -86,7 +87,7 @@ class Pools:
             return None
         row = self.pl[i, b]
         futs = self.sc.regen(self.ch, row, b, self.samples, self.stops, self.dev)
-        if int(checksum(futs)[0]) != int(row["sum"]):
+        if int(self.sc.check(futs)[0]) != int(row["sum"]):
             return None
         ex = chunks(self.run, [b], [t])[0].to(futs.device)
         futs[0, -1] = ex
