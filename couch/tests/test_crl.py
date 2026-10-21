@@ -519,3 +519,8 @@ def test_head_gate_scores_executed_against_foreign_chunks_on_held_out_forced_row
     assert np.allclose(p["F"][:, 0], p["F"][:, 1])
     rep = vg.head_report(rec, models)
     assert rep["hit"]["n"] == len(rows) and rep["hit"]["positives"] == sum(r["y"][0] for r in rec) and 0 <= rep["hit"]["F"]["exec"] <= 1 and rep["u_dealt"]["n"] == 0
+    sg = lambda z: 1 / (1 + np.exp(-z))
+    P = lambda z, d: np.tile(np.array([sg(z + d), sg(z)])[:, None], (1, len(vg.HEADS)))
+    fake = [{"run": "x", "b": b, "y": [True] * len(vg.HEADS), "F": P(2.2, 0.1)} for b in range(6)] + [{"run": "x", "b": b, "y": [False] * len(vg.HEADS), "F": P(0.0, 0.05)} for b in range(6)]
+    r = vg.head_report(fake, {"F": None})["hz_hit2"]["F"]
+    assert r["pair"] == 0.0 and r["lpair"] == 1.0 and r["pos_up_down"] == [6, 0]

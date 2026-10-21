@@ -115,6 +115,11 @@ def risk(m, p, t, b, futs, dev):
     return (worth(out, m) * torch.as_tensor(price(m, np.ones(1, np.float32)), device=u.device)).sum(-1).cpu().numpy()
 
 
+def logit(p):
+    p = np.clip(np.asarray(p, np.float64), 1e-6, 1 - 1e-6)
+    return np.log(p) - np.log1p(-p)
+
+
 def heads(out, m):
     u, hz, w = out["u"], out["hz"], worth(out, m)
     c = (w * torch.as_tensor(price(m, np.ones(1, np.float32)), device=u.device)).sum(-1)
@@ -190,14 +195,19 @@ def head_report(rec, models, seed=0):
                 return float("nan")
             y = np.array([r["y"][h] for r in rs], float)
             p = np.array([r[k][:, h] for r in rs])
-            return auc({"exec": p[:, 0], "foreign": p[:, 1], "pair": p[:, 0] - p[:, 1]}[which], y)
+            q = logit(p) if name != "cost" else p
+            return auc({"exec": p[:, 0], "foreign": p[:, 1], "pair": p[:, 0] - p[:, 1], "lpair": q[:, 0] - q[:, 1]}[which], y)
         rs = [r for r in rec if r["y"][h] is not None]
         row = {"window": [lo, hi], "outcome": e, "n": len(rs), "positives": int(sum(r["y"][h] for r in rs)), "units": len({(r["run"], r["b"]) for r in rs})}
         for k in models:
-            row[k] = {w: round(a(k, None, w), 4) for w in ("exec", "foreign", "pair")}
+            row[k] = {w: round(a(k, None, w), 4) for w in ("exec", "foreign", "pair", "lpair")}
             row[k]["pair_ci90"] = ci(lambda us: a(k, us, "pair"), units, seed=seed) if row["positives"] >= 5 else None
+            row[k]["lpair_ci90"] = ci(lambda us: a(k, us, "lpair"), units, seed=seed) if row["positives"] >= 5 else None
+            d = np.array([(lambda v: v[0] - v[1])(logit(r[k][:, h]) if name != "cost" else r[k][:, h]) for r in rs if r["y"][h]])
+            row[k]["pos_up_down"] = [int((d > 1e-6).sum()), int((d < -1e-6).sum())]
         if "F" in models and "Fs" in models and row["positives"] >= 5:
             row["F_minus_Fs_pair_ci90"] = ci(lambda us: a("F", us, "pair") - a("Fs", us, "pair"), units, seed=seed)
+            row["F_minus_Fs_lpair_ci90"] = ci(lambda us: a("F", us, "lpair") - a("Fs", us, "lpair"), units, seed=seed)
             row["F_minus_Fs_exec_ci90"] = ci(lambda us: a("F", us, "exec") - a("Fs", us, "exec"), units, seed=seed)
         row["undecided"] = row["positives"] < 100
         out[name] = row
@@ -332,9 +342,9 @@ def main():
                "models": {k: {"events": m.events, "hzevents": m.hzevents, "p_dh": m.p_dh, "p_md": m.p_md, "t_ms": m.t_ms} for k, m in models.items()}, "heads": head_report(rec, models), "seconds": round(time.time() - t0, 1)}
         Path(a.out).parent.mkdir(parents=True, exist_ok=True)
         json.dump(rep, open(a.out, "w"), indent=1)
-        L = [f"{'head':12} {'win':>9} {'n':>6} {'pos':>5} " + " ".join(f"{k + ' exec/for/pair':>24}" for k in models) + "  F-Fs pair CI90"]
+        L = [f"{'head':12} {'win':>9} {'n':>6} {'pos':>5} " + " ".join(f"{k + ' exec/for/pair/lpair':>24}" for k in models) + "  F-Fs pair CI90  F-Fs lpair CI90  (lpair = logit(exec) - logit(foreign), scale-free; up/down = positives with exec above/below foreign)"]
         for nm, r in rep["heads"].items():
-            L.append(f"{nm:12} {str(r['window']):>9} {r['n']:6d} {r['positives']:5d} " + " ".join(f"{r[k]['exec']:7.3f}/{r[k]['foreign']:6.3f}/{r[k]['pair']:6.3f} {str(r[k]['pair_ci90']):>0}" for k in models) + f"  {r.get('F_minus_Fs_pair_ci90')}")
+            L.append(f"{nm:12} {str(r['window']):>9} {r['n']:6d} {r['positives']:5d} " + " ".join(f"{r[k]['exec']:7.3f}/{r[k]['foreign']:6.3f}/{r[k]['pair']:6.3f}/{r[k]['lpair']:6.3f} {str(r[k]['lpair_ci90']):>0} {r[k]['pos_up_down']}" for k in models) + f"  {r.get('F_minus_Fs_pair_ci90')}  {r.get('F_minus_Fs_lpair_ci90')}")
         Path(a.out).with_suffix(".txt").write_text("\n".join(L) + "\n")
         print("\n".join(L), flush=True)
         return
