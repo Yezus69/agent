@@ -11,7 +11,7 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.crl import CRL, KS, Source, stores, take
+from couch.agent.crl import CRL, KS, Source, roll, stores, take
 from couch.agent.motor import DEATH, H, Chunks, onehot
 from couch.agent import scorer as SC
 from couch.agent.scorer import G20, PX, ROW, Scorer
@@ -27,12 +27,15 @@ RUNS = Path("/home/yezus/agent/runs")
 
 
 class Mem:
-    def __init__(self, root):
+    def __init__(self, root, shuffle=None):
         self.root = Path(root)
-        self.s = s = Source(self.root)
+        self.s = s = Source(self.root, shuffle=shuffle)
         self.sid, self.n, self.R, self.size = s.sid, s.n, s.R, s.size()
         self.tick = np.asarray(s.view("tick", np.int64)[:s.R, 0]) if s.R else np.zeros(0, np.int64)
         self.dealt, self.ms = self.bits("ev", DEALT), self.bits("ms", 255)
+        if shuffle is not None:
+            rng = np.random.default_rng([shuffle, s.sid, 1])
+            self.dealt, self.ms = (roll(x, rng) for x in (self.dealt, self.ms))
         self.goal, self.has = np.zeros((s.R, s.n, 2), np.float32), np.zeros((s.R, s.n), bool)
         p = s.run / "plan.bin"
         if p.exists() and s.R:
@@ -248,17 +251,18 @@ def solve(m, mem, rows, pool, B, ret, q):
         yield rs, imagine(m, pool, (tok, foot, pad, flag, goal), ex, ret, q)
 
 
-def write(out, sols, roots, meta):
+def write(out, sols, roots, meta, name=""):
     rec = np.zeros(len(sols), IMG)
     for i, ((sid, row, body), (chunk, w)) in enumerate(sorted(sols.items())):
         rec[i] = (sid, row, body, chunk, w)
     out.mkdir(parents=True, exist_ok=True)
-    tmp = out / "imagined.bin.tmp"
+    stem = "imagined" + (f"_{name}" if name else "")
+    tmp = out / f"{stem}.bin.tmp"
     rec.tofile(tmp)
-    os.replace(tmp, out / "imagined.bin")
-    tj = out / "imagined.json.tmp"
+    os.replace(tmp, out / f"{stem}.bin")
+    tj = out / f"{stem}.json.tmp"
     json.dump(meta | {"rows": len(rec), "roots": {str(k): v for k, v in roots.items()}}, open(tj, "w"))
-    os.replace(tj, out / "imagined.json")
+    os.replace(tj, out / f"{stem}.json")
     return rec
 
 
@@ -272,7 +276,7 @@ def practice(a):
     out, rng, mems, sols, roots, mt, m = Path(a.out), np.random.default_rng(a.seed), {}, {}, {}, None, None
     pool = Pool(a.seed, dev, a.rand, a.struct, a.kids, a.rounds, a.top)
     out.mkdir(parents=True, exist_ok=True)
-    log = open(out / "imagine.jsonl", "a")
+    log = open(out / ("imagine" + (f"_{a.name}" if a.name else "") + ".jsonl"), "a")
     done = set()
     while True:
         t0 = time.time()
@@ -281,7 +285,7 @@ def practice(a):
         for r in roots_of(a.runs):
             if str(r) not in mems or os.path.getsize(Path(r) / "tok.bin") != mems[str(r)].size:
                 try:
-                    mems[str(r)] = Mem(r)
+                    mems[str(r)] = Mem(r, a.seed + 1 if a.shuffle_outcomes else None)
                 except (OSError, ValueError, KeyError) as e:
                     print(f"skip {r}: {e!r}", flush=True)
         todo = []
@@ -305,7 +309,7 @@ def practice(a):
                     else:
                         sols.pop(key, None)
                     st["improve"].append(float(d))
-        rec = write(out, sols, roots, {"crl": a.crl, "mtime": mt, "step": None, "time": time.time()})
+        rec = write(out, sols, roots, {"crl": a.crl, "mtime": mt, "time": time.time(), "shuffle_outcomes": a.shuffle_outcomes}, a.name)
         line = {"time": time.time(), "secs": round(time.time() - t0, 1), "moments": st["moments"], "agreed": st["agreed"], "share": round(st["agreed"] / max(1, st["moments"]), 4),
                 "improve_med": float(np.median(st["improve"])) if st["improve"] else None, "rows": len(rec), "stores": len(mems)}
         log.write(json.dumps(line) + "\n")
@@ -424,6 +428,8 @@ def main():
     ap.add_argument("--agree", type=float, default=0.75)
     ap.add_argument("--loop", type=float, default=0)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--name", default="", help="lineage name: writes imagined_<name>.bin beside crl_<name>.pt")
+    ap.add_argument("--shuffle-outcomes", type=int, default=0, help="1: the twin's practice, moments chosen from outcome bits rolled exactly as crl_train --shuffle-outcomes 1 --seed <seed> rolls them")
     a = ap.parse_args()
     if a.dev.startswith("cuda"):
         torch.cuda.set_device(torch.device(a.dev))

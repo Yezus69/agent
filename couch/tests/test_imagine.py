@@ -113,7 +113,7 @@ def test_mutations_stay_legal_and_differ():
 def test_practice_and_gate_end_to_end(tmp_path, monkeypatch):
     fixture(tmp_path)
     monkeypatch.setattr(im, "RUNS", tmp_path)
-    a = argparse.Namespace(crl=str(tmp_path / "crl.pt"), twin=str(tmp_path / "crl.pt"), out=str(tmp_path / "o"), dev="cpu", runs="r", cap=50, batch=8, rand=16, struct=4, kids=8, rounds=1, top=2, ret=60.0, q=0.5, agree=0.0, loop=0, seed=0)
+    a = argparse.Namespace(crl=str(tmp_path / "crl.pt"), twin=str(tmp_path / "crl.pt"), out=str(tmp_path / "o"), dev="cpu", runs="r", cap=50, batch=8, rand=16, struct=4, kids=8, rounds=1, top=2, ret=60.0, q=0.5, agree=0.0, loop=0, seed=0, name="", shuffle_outcomes=0)
     im.practice(a)
     line = json.loads(open(tmp_path / "o/imagine.jsonl").read().splitlines()[-1])
     assert line["moments"] > 0 and line["rows"] == line["agreed"] == len(im.read(tmp_path / "o/imagined.bin"))
@@ -135,3 +135,15 @@ def test_priced_outcomes_follow_the_scorer_when_value_and_horizon_heads_exist(tm
     new = [r for _, r in im.solve(m, mem, rows, pool(), 8, 60.0, 0.1)][0]
     assert im.prices(m, 2, torch.device("cpu"), 60.0).tolist() == [[1800.0, 1800.0, -1800.0, -1800.0]] * 2
     assert new["risk"].shape == old["risk"].shape and not torch.allclose(new["risk"], old["risk"])
+
+
+def test_twin_practice_picks_moments_from_rolled_outcomes_like_its_trainer(tmp_path):
+    from couch.agent.crl import Source
+    root = fixture(tmp_path) / "store"
+    real, twin = im.Mem(root), im.Mem(root, shuffle=1)
+    src = Source(root, shuffle=1)
+    assert (twin.s.hit == src.hit).all() and (twin.s.death == src.death).all() and not (twin.s.death == real.s.death).all()
+    assert twin.dealt.sum() == real.dealt.sum() and not (twin.dealt == real.dealt).all()
+    a = {tuple(x) for x in real.moments(np.random.default_rng(0))}
+    b = {tuple(x) for x in twin.moments(np.random.default_rng(0))}
+    assert a != b
