@@ -231,21 +231,21 @@ if __name__ == "__main__":
     TAG = os.path.basename(a.head)[:-3]
     wetok = bool(net.wetok > 0)
     out = {"head": a.head, "wet_logit": wetok}
-    dec = None
+    dk = None
     if a.decode == "tune":
-        dec, best, log = tune(net, a.device, wetok)
-        json.dump({"split": {k: list(v) for k, v in TRAIN.items()}, "objective": "min(P/0.8, R/0.7) of hit_event pooled over TRAIN", "best": best, "decoder": dec, "log": log}, open(OUT + "decoder_tune.json", "w"), indent=1)
+        dk, best, log = tune(net, a.device, wetok)
+        json.dump({"split": {k: list(v) for k, v in TRAIN.items()}, "objective": "min(P/0.8, R/0.7) of hit_event pooled over TRAIN", "best": best, "decoder": dk, "log": log}, open(OUT + ("decoder_tune.json" if TAG == "hurt7" else f"decoder_tune_{TAG}.json"), "w"), indent=1)
     elif a.decode == "live":
-        dec = {}
-    if dec is not None:
-        out["decoder"] = {k: v.default for k, v in inspect.signature(Hits).parameters.items() if k != "n"} | dec
-        out["train"] = score(net, a.device, wetok, dec=dec, sets=TRAIN)
+        dk = {}
+    if dk is not None:
+        out["decoder"] = {k: v.default for k, v in inspect.signature(Hits).parameters.items() if k != "n"} | dk
+        out["train"] = score(net, a.device, wetok, dec=dk, sets=TRAIN)
         out["train_pooled"] = pooled(out["train"], ("hit", "hit_event"))
-    out["real"], out["shifted"] = score(net, a.device, wetok, dec=dec), score(net, a.device, wetok, shift=True, dec=dec)
+    out["real"], out["shifted"] = score(net, a.device, wetok, dec=dk), score(net, a.device, wetok, shift=True, dec=dk)
     tot = out["pooled"] = pooled(out["real"])
     out["shifted_pooled"] = pooled(out["shifted"], ("hit", "hit_event"))
     out["first_drop_share"] = round(tot["hit_event"]["events"] / max(tot["hit"]["events"], 1), 3)
     out["pass"] = {"death": bool(tot["death_v1"]["precision"] >= 0.9 and tot["death_v1"]["recall"] >= 0.8)} | {k: bool(tot[k]["precision"] >= 0.8 and tot[k]["recall"] >= 0.7) for k in ("hit", "hit_event")}
-    name = ("gate" if TAG == "hurt7" else f"gate_{TAG}") + ("_decoded" if dec is not None else "")
+    name = ("gate" if TAG == "hurt7" else f"gate_{TAG}") + ("_decoded" if dk is not None and TAG == "hurt7" else "" if dk is not None or TAG == "hurt7" else "_rule")
     json.dump(out, open(OUT + name + ".json", "w"), indent=1)
-    print(json.dumps({"pooled": tot, "pass": out["pass"], "decoder": dec}), flush=True)
+    print(json.dumps({"pooled": tot, "pass": out["pass"], "decoder": dk}), flush=True)
