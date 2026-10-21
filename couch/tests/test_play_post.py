@@ -443,6 +443,30 @@ def test_a_body_near_a_program_waypoint_brakes_on_the_hold_objective_toward_its_
     assert not any(h.any() for _, h, _ in h3) and not e3
 
 
+class Near(Post):
+    near, yes = 10, np.array([True, True])
+
+    def nearby(self):
+        return self.yes
+
+
+def test_the_near_check_keys_the_brake_and_a_body_without_a_goal_stops_where_it_stands(monkeypatch, tmp_path):
+    script = {0: [(0, "ask"), (1, "ask")], 3: [(0, go(300, ["the post top"])), (1, go(190, ["the bridge"]))]}
+    seen = []
+    for name, yes in (("yes", [True, True]), ("no", [False, False])):
+        setup(monkeypatch, tmp_path)
+        th = Near(2, script, [])
+        th.yes = np.array(yes)
+        env, out = run(tmp_path / name, th, Ground(2, {}), stop=30, brake=60.0)
+        seen.append(([(i, h.copy(), g.clone()) for i, h, g in HOLDS], out, events(tmp_path / name)))
+    (h1, o1, e1), (h2, o2, e2) = seen
+    braked = [(idx, g[idx.index(0)].tolist()) for idx, h, g in h1 if 0 in idx and h[idx.index(0)]]
+    assert [160.0, 120.0] in [g for _, g in braked] and [300.0, 120.0] in [g for _, g in braked]
+    assert all(not h[idx.index(1)] for idx, h, _ in h1 if 1 in idx)
+    assert o1["brakes"] == len(braked) and [(e["kind"], e["env"]) for e in e1] == [("brake", 0)]
+    assert not any(h.any() for _, h, _ in h2) and "brakes" in o2 and o2["brakes"] == 0 and not e2
+
+
 def test_the_gap_applies_to_a_chain_waypoints_program_only_and_is_logged(monkeypatch, tmp_path):
     setup(monkeypatch, tmp_path)
     script = {0: [(0, "ask"), (1, "ask")], 3: [(0, ("program", POST, 1, [])), (1, ("program", RESTART, 1, []))]}

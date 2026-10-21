@@ -153,6 +153,7 @@ def main():
     ap.add_argument("--remap", type=float, default=0.0, help="controller remapping (lock-step fleet): each body plays under one of 48 mappings (8 stick-grid symmetries x 6 A/B/Z permutations) and draws a new one every this many seconds of game time; the agent chooses, logs and learns its own pads, the game receives the remapped pad; changes in <run>/maps.bin; 0 = off")
     ap.add_argument("--remap-held", default="", help="comma-separated bodies that draw only from the 8 held-out mappings (all other bodies never use them)")
     ap.add_argument("--brake", type=float, default=0.0, help="a body within this many px of a waypoint that has a program plans the hold objective toward it (stop there, buttons zeroed) instead of running past; 0 = off")
+    ap.add_argument("--brake-near", type=int, default=0, help="with --brake and --arrive: the brake keys on the local VLM saying, every this many ticks, that the body is within a few steps of its current waypoint that has a program (not on the goal pixel's distance); 0 = the pixel rule")
     ap.add_argument("--arm-brake", default="all", help="bodies that brake: all, none, even, odd or a comma list")
     ap.add_argument("--gap", type=int, default=0, help="a chain waypoint's program with two or more button runs waits a random 0..gap neutral ticks after its first run, one draw per firing shared by every cycle (logged as delay what=gap)")
     ap.add_argument("--timings", default="", help="comma-separated own chain.jsonl files that seed the chain's measured timings (re-entry, entry to each waypoint, time at each waypoint) when the run has none yet")
@@ -276,6 +277,7 @@ def main():
             pointer.prime([x for x in a.timings.split(",") if x])
             if a.arrive:
                 pointer.arrive = Grounder(Local(model=a.ground_model, log=str(run / "arrive_raw.jsonl"), workers=16, timeout=10.0, temperature=0.0, max_tokens=40, instructions="Answer only with the requested JSON."), a.envs, env.frame_hw)
+                pointer.near = a.brake_near if a.brake else 0
         if a.student:
             from couch.agent.student import load as load_student
             from couch.agent.words import Words

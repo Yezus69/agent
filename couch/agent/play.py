@@ -919,10 +919,15 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     hold = idle & ((((haz - foot3[:, -1, None, :2]).norm(dim=-1) < 80) & (hlive > 0)).any(1) & (foot3[:, -1, 2] > 0.5)).cpu().numpy()
                     stats["holds"] += int(hold.sum())
                     stats["follow"] = stats.get("follow", 0) + int((has & follow).sum())
-                hm = torch.as_tensor(hold, device=dev)[:, None]
+                hm, stop = torch.as_tensor(hold, device=dev)[:, None], hold.copy()
                 if brake:
                     wp = [pointer.waypoint(i) if hasattr(pointer, "waypoint") else None for i in range(n)]
-                    brk = has & ~frame & (edge < 0) & (gap < brake) & brake_arm & np.array([w is not None and w.get("pads") is not None for w in wp])
+                    pads = np.array([w is not None and w.get("pads") is not None for w in wp])
+                    if getattr(pointer, "near", 0):
+                        brk = pointer.nearby() & ~(has & frame) & brake_arm & pads
+                        stop |= brk & ~has
+                    else:
+                        brk = has & ~frame & (edge < 0) & (gap < brake) & brake_arm & pads
                     for i in np.flatnonzero(brk & ~braked):
                         tlog("brake", i)
                     braked = brk
@@ -930,7 +935,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     hold = hold | brk
                 idx = list(np.flatnonzero((has | hold) & ~stay))
                 if idx:
-                    aim = torch.where(hm, foot3[:, -1, :2], goal)
+                    aim = torch.where(torch.as_tensor(stop, device=dev)[:, None], foot3[:, -1, :2], goal)
                     keep = hlive * (((haz - aim[:, None]).norm(dim=-1) > 40) | hm) if ground is not None and avoid else None
                     wet = ((foot3[:, -1, 3] < 0.3) & (foot3[:, -1, 4] < 0.3)).cpu().numpy()
                     use = allow.copy()

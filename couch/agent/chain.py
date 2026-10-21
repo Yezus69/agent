@@ -126,6 +126,7 @@ def luma(j):
 
 
 ARRIVE = 30
+NEAR_HOLD = 30
 
 
 class ChainPointer:
@@ -144,7 +145,7 @@ class ChainPointer:
             self.last = [collections.deque(maxlen=3) for _ in range(n)]
             self.ledger = Ledger(self.run / "ledger.json") if self.run is not None else None
         self.tok3 = self.foot3 = self.frames = self.arrive = None
-        self.confirm = {}
+        self.confirm, self.near, self.close = {}, 0, np.full(n, -10 ** 9)
         self.emits, self.vec, self.limit, self.pool = [], {}, n, ThreadPoolExecutor(8)
         self.k, self.v, self.start, self.inside, self.entered = np.full(n, -1), np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool), np.zeros(n, bool)
         self.reach, self.busy, self.decided, self.sent, self.trying = [collections.deque(maxlen=3) for _ in range(n)], np.zeros(n, int), np.full(n, -10 ** 9), [None] * n, [None] * n
@@ -393,6 +394,7 @@ class ChainPointer:
         self.dirty = True
 
     def begin(self, i):
+        self.close[i] = -10 ** 9
         if self.policy is None or not self.inside[i] or not 0 <= self.k[i] < len(self.wps):
             return
         w = self.wps[self.k[i]]
@@ -603,6 +605,10 @@ class ChainPointer:
         for mid, stage, yes in self.arrive.verdicts():
             i, k = (int(x) for x in mid.split(":")[:2])
             self.counts[f"arrive{stage}_" + ("yes" if yes else "no")] += 1
+            if stage == 2:
+                if self.inside[i] and self.k[i] == k and yes:
+                    self.close[i] = max(self.close[i], int(mid.split(":")[2]))
+                continue
             if not (yes and self.inside[i] and self.k[i] <= k < len(self.wps) and self.wps[k]["pads"] is None):
                 continue
             if stage == 0:
@@ -623,6 +629,14 @@ class ChainPointer:
             k = int(self.k[i]) + int((self.tick // ARRIVE + i) % 2 and self.k[i] + 1 < len(self.wps) and self.wps[self.k[i] + 1]["pads"] is None)
             self.arrive.check(f"{i}:{k}:{self.tick}", 0, self.frames[i], self.wps[k]["arms"][self.v[i] if k == self.k[i] else 0])
             self.counts["arrive_asks"] += 1
+        if self.near:
+            for i in np.flatnonzero(self.inside & (self.owner == CHAIN) & ((self.tick + 7 * np.arange(self.n)) % self.near == 0)):
+                if 0 <= self.k[i] < len(self.wps) and self.wps[self.k[i]]["pads"] is not None:
+                    self.arrive.check(f"{i}:{self.k[i]}:{self.tick}", 2, self.frames[i], self.wps[self.k[i]]["arms"][self.v[i]])
+                    self.counts["near_asks"] += 1
+
+    def nearby(self):
+        return self.inside & (self.tick - self.close <= max(self.near + 5, NEAR_HOLD)) & np.array([0 <= k < len(self.wps) and self.wps[k]["pads"] is not None for k in self.k])
 
     def student(self, out, due):
         if not due:
