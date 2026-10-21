@@ -74,7 +74,7 @@ run. What is now true:
   proposals; on disk: the thinker's notebook and chain. Hand-set knobs still in the loop: NEAR hold 30 ticks, cadence 5, eps
   0.10, Luna cap 9/min, the price rule and the admission bars. Audit 20:40: no SM64 noun or coordinate in agent code outside the
   telemetry scorer.
-- MORNING EVALUATION: [MORNING EVAL: frozen h0/F_end/Fs_end/F_end_off, real-time, remap, regions -> runs/s4/eval/SUMMARY.md]
+- MORNING EVALUATION: MORNING EVAL (runs/s4/full/eval/SUMMARY.md, frozen weights, 16 bodies x 25 min from power-on each, telemetry scoring only): UNDERPOWERED at the hard spot (course-hours per eval 0.3-4.9; F_end 0.57: the harm-priced lineage stays out of the course; approaches 0 in every lineage eval except h0 0.41/ch; hits per course-hour h0 13.2, F_h2 15.4, F_end 1.8 (1 hit in 0.57 ch), Fs_end 8.9; real-time F_end 8 bodies 0.37 ch, 2.7 approaches/ch). REMAP RETAINED: F_end on held-out mappings g_twin +0.27 [0.17, 0.35], g_swap +0.38 [0.24, 0.48] (122 onsets, 3 bodies; ref bodies +0.26/+0.49): the night's training kept in-context adaptation (the P2 lineage had -0.49). Regions: too few events for a claim (F_end 1 event).
 - WHAT BLOCKS THE BAR: no positive outcome the agent senses at a rate that trains (DEALT 0; milestones through a rate-capped
   judge at ~1% of rows), so every priced value turns timid; supply at the hard spot is 0.2-0.4 approaches per course-hour; the
   heads rank chunks on death and hit but the combined cost does not beat its twin; timing (chained, precise presses) is learned
