@@ -65,7 +65,7 @@ FIELDS = ("For each waypoint: id; phrase, ONE visually distinguishable destinati
           "place; on: how the character must be at that entity, top (feet on its top), side (touching it) or near (within about its own size of it); "
           "null without an entity. entities: the things on the screen your bodies should track: the character you control (kind avatar, id 1) and each "
           "enemy, object or pickup that matters for the objective (kinds enemy, object, pickup), each with a unique integer id of 2 or more (keep the id "
-          "of every entity you keep) and a phrase of 1-4 words saying how it looks, the words an object detector understands (a color and a noun).")
+          "of every entity you keep), a phrase (its usual name) and alts, 2 plain descriptions of 1-4 words saying how it looks, the words an object detector understands (a color and a shape or noun); list things, not the ground, walls, water or sky.")
 TASK = ("REVISE THE CHAIN for the same objective from what your bodies did. Keep the id of every waypoint you keep (the bodies' learned statistics "
         "are keyed by id) and keep their order; you may remove a waypoint that does not help, but keep the last one; you may add up to 3 new "
         "waypoints anywhere, each with a new unique id, for instance an approach waypoint, or one whose phrase names the right moment as it looks on "
@@ -95,7 +95,7 @@ def shape(n):
     arm = {"type": "object", "properties": {"program": step | {"maxItems": 16}, "cycles": {"type": "integer"}}, "required": ["program", "cycles"], "additionalProperties": False}
     x = {"type": "object", "properties": {"id": {"type": "string"}, "hypothesis": {"type": "string"}, "at": {"type": "string"}, "when": {"type": "string"}, "expect": {"type": "string"}, "variants": {"type": "array", "items": arm, "minItems": 1, "maxItems": 3},
                                           "control": arm, "bit": {"type": "string", "enum": list(BITS)}, "direction": {"type": "string", "enum": ["more", "fewer"]}}, "required": list(XKEYS), "additionalProperties": False}
-    ent = {"type": "object", "properties": {"id": {"type": "integer"}, "phrase": {"type": "string"}, "kind": {"type": "string", "enum": list(KINDS)}}, "required": ["id", "phrase", "kind"], "additionalProperties": False}
+    ent = {"type": "object", "properties": {"id": {"type": "integer"}, "phrase": {"type": "string"}, "kind": {"type": "string", "enum": list(KINDS)}, "alts": {"type": "array", "items": {"type": "string"}, "maxItems": 2}}, "required": ["id", "phrase", "kind", "alts"], "additionalProperties": False}
     verdict = {"type": "object", "properties": {"id": {"type": "string"}, "keep": {"type": "boolean"}, "conclusion": {"type": "string"}}, "required": ["id", "keep", "conclusion"], "additionalProperties": False}
     return {"type": "object", "properties": {"objective": {"type": "string"}, "waypoints": {"type": "array", "items": wp, "minItems": 2, "maxItems": n + 3}, "restart": step | {"minItems": 1, "maxItems": 16},
                                              "entities": {"type": "array", "items": ent, "minItems": 1, "maxItems": 8},
@@ -128,7 +128,7 @@ def entities(ans):
         used = {x["id"] for x in out} | {1}
         new = 1 if kind == "avatar" else int(old) if isinstance(old, int) and old >= 2 and old not in used else max(used) + 1
         ids.setdefault(old, new)
-        out.append({"id": new, "phrase": ph, "kind": kind})
+        out.append({"id": new, "phrase": ph, "kind": kind} | ({"alts": alts} if (alts := [str(x).strip() for x in e.get("alts") or [] if str(x).strip()][:2]) else {}))
     wps = []
     for w in ans["waypoints"]:
         e = ids.get(w.get("entity"))
