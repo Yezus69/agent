@@ -12,6 +12,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from couch.perception.entities import REC, SLOTS, pack
+
 H, CELL, CROP, PAD, BACK = 20, 16, 64, 40, 600
 HIT, DEATH, WET, FADE, EXIT, ENTRY, ARRIVE, DEALT = 1, 2, 4, 8, 16, 32, 64, 128
 MILESTONE = 1
@@ -645,13 +647,14 @@ def twohot(k, bins):
 
 def layout(factors):
     return {"tok": (np.int8, (15, 20, 64)), "foot": (np.float16, (5,)), "pad": (np.int8, (len(factors),)), "y": (np.float16, (len(Store.SLOTS), 2)), "flag": (np.uint8, ()), "count": (np.int16, (4,)), "tick": (np.int64, ()),
-            "ev": (np.uint8, ()), "meter": (np.uint8, ()), "ms": (np.uint8, ())}
+            "ev": (np.uint8, ()), "meter": (np.uint8, ()), "ms": (np.uint8, ()), "ent": (REC, (SLOTS,))}
 
 
 class Store:
     SLOTS = (4, 9, 14, 19)
-    FILL = {"ev": 0, "meter": 255, "ms": 0}
+    FILL = {"ev": 0, "meter": 255, "ms": 0, "ent": 0}
     MARK = ("ev", "ms")
+    FILE = {"ent": "../entities.bin"}
 
     def __init__(self, root, n, factors, stride=1):
         self.root, self.n, self.stride, self.K = Path(root), n, stride, H
@@ -662,27 +665,35 @@ class Store:
             raise ValueError(f"store {self.root} was written with a different layout: {json.load(open(self.root / 'meta.json'))}")
         json.dump(meta, open(self.root / "meta.json", "w"))
         size = {c: n * np.dtype(dt).itemsize * int(np.prod(shape)) for c, (dt, shape) in self.cols.items()}
-        have = {c: (self.root / f"{c}.bin").stat().st_size // size[c] if (self.root / f"{c}.bin").exists() else 0 for c in self.cols}
+        have = {c: self.file(c).stat().st_size // size[c] if self.file(c).exists() else 0 for c in self.cols}
         base = min(v for c, v in have.items() if c not in self.FILL)
         for c, v in self.FILL.items():
             if have[c] < base:
-                with open(self.root / f"{c}.bin", "r+b" if (self.root / f"{c}.bin").exists() else "wb") as fh:
+                with open(self.file(c), "r+b" if self.file(c).exists() else "wb") as fh:
                     fh.truncate(have[c] * size[c])
                     fh.seek(0, 2)
                     fh.write(np.full((base - have[c]) * size[c], v, np.uint8).tobytes())
                 have[c] = base
         self.rows, self.counts = min(have.values()), collections.deque(maxlen=H + 1)
-        self.q, self.meters, self.now, self.clamps = {c: collections.deque(maxlen=H + 1) for c in self.MARK}, collections.deque(maxlen=H + 1), {c: np.zeros(n, np.uint8) for c in self.MARK}, 0
+        self.q, self.meters, self.ents, self.now, self.clamps = {c: collections.deque(maxlen=H + 1) for c in self.MARK}, collections.deque(maxlen=H + 1), collections.deque(maxlen=H + 1), {c: np.zeros(n, np.uint8) for c in self.MARK}, 0
         for c in self.cols:
             if have[c] > self.rows:
-                with open(self.root / f"{c}.bin", "r+b") as fh:
+                with open(self.file(c), "r+b") as fh:
                     fh.truncate(self.rows * size[c])
-        self.fh = {c: open(self.root / f"{c}.bin", "ab") for c in self.cols}
-        self.fd, self.hist = {c: os.open(self.root / f"{c}.bin", os.O_RDWR) for c in self.MARK}, collections.deque(maxlen=5 * BACK)
+        self.fh = {c: open(self.file(c), "ab") for c in self.cols}
+        self.fd, self.hist = {c: os.open(self.file(c), os.O_RDWR) for c in self.MARK}, collections.deque(maxlen=5 * BACK)
+
+    def file(self, c):
+        return self.root / self.FILE.get(c, f"{c}.bin")
 
     def add(self, **cols):
         for c, (dt, shape) in self.cols.items():
-            x = np.ascontiguousarray(np.asarray(cols[c] if c in cols else np.full(self.n, self.FILL[c])).astype(dt).reshape(self.n, *shape))
+            if c not in cols:
+                x = np.full(self.n * np.dtype(dt).itemsize * int(np.prod(shape)), self.FILL[c], np.uint8)
+            elif np.dtype(dt).names:
+                x = np.ascontiguousarray(np.asarray(cols[c], dt).reshape(self.n, *shape))
+            else:
+                x = np.ascontiguousarray(np.asarray(cols[c]).astype(dt).reshape(self.n, *shape))
             self.fh[c].write(x.tobytes())
         for f in self.fh.values():
             f.flush()
@@ -702,12 +713,13 @@ class Store:
         else:
             q[-b][i] |= bit
 
-    def step(self, labels, count=None, tick=0, ev=None, meter=None, ms=None):
+    def step(self, labels, count=None, tick=0, ev=None, meter=None, ms=None, ent=None):
         self.counts.append(np.full((self.n, 4), -1) if count is None else np.asarray(count))
         for c, x in (("ev", ev), ("ms", ms)):
             self.q[c].append(self.now[c] | (0 if x is None else np.asarray(x, np.uint8)))
             self.now[c] = np.zeros(self.n, np.uint8)
         self.meters.append(np.full(self.n, 255, np.uint8) if meter is None else np.asarray(meter, np.uint8))
+        self.ents.append(np.zeros((self.n, SLOTS), REC) if ent is None else pack(ent))
         t0 = labels.t - 1 - self.K
         if t0 < 0 or t0 % self.stride:
             if len(self.q["ev"]) > H:
@@ -717,13 +729,13 @@ class Store:
         y = labels.y[s][:, list(self.SLOTS)].cpu().numpy()
         self.add(tok=labels.tok[:, s].cpu().numpy(), foot=labels.foot[s].cpu().numpy(), pad=labels.pad[s].cpu().numpy(), y=np.nan_to_num(y, nan=np.inf),
                  flag=labels.done[s].cpu().numpy().astype(np.uint8), count=self.counts[0], tick=np.full(self.n, tick - self.K),
-                 ev=self.q["ev"][0], meter=self.meters[0], ms=self.q["ms"][0])
+                 ev=self.q["ev"][0], meter=self.meters[0], ms=self.q["ms"][0], ent=self.ents[0])
         self.hist.append(self.rows - 1)
 
     def view(self, c):
         dt, shape = self.cols[c]
-        rows = (self.root / f"{c}.bin").stat().st_size // (self.n * np.dtype(dt).itemsize * int(np.prod(shape)))
-        return np.memmap(self.root / f"{c}.bin", dt, "r", shape=(rows, self.n, *shape)) if rows else np.zeros((0, self.n, *shape), dt)
+        rows = self.file(c).stat().st_size // (self.n * np.dtype(dt).itemsize * int(np.prod(shape)))
+        return np.memmap(self.file(c), dt, "r", shape=(rows, self.n, *shape)) if rows else np.zeros((0, self.n, *shape), dt)
 
     def close(self):
         for f in self.fh.values():
