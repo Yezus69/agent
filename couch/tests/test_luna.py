@@ -154,8 +154,8 @@ def test_luna_no_blocks_and_none_falls_back_to_qwen(tmp_path):
     lu.out = [(mid, "arrive", None)]
     at(ptr, 40)
     k = int(mid.split(":")[1])
-    assert ptr.arrive.asked[-1][:2] == (f"0:{k}:40", 1) and len(lu.asked) == 2
-    ptr.arrive.out = [(f"0:{k}:40", 1, True)]
+    assert ptr.arrive.asked[-1][:2] == (f"0:{k}:40:w{k}", 1) and len(lu.asked) == 2
+    ptr.arrive.out = [(f"0:{k}:40:w{k}", 1, True)]
     at(ptr, 41)
     assert ptr.k[0] == k + 1
 
@@ -169,8 +169,8 @@ def test_luna_skip_and_none_mode_keep_qwen_second_look(tmp_path):
         at(ptr, 2)
         assert ptr.confirm[0] == (0, 12)
         at(ptr, 12)
-        assert ptr.arrive.asked[-1][:2] == ("0:0:12", 1)
-        ptr.arrive.out = [("0:0:12", 1, True)]
+        assert ptr.arrive.asked[-1][:2] == ("0:0:12:w0", 1)
+        ptr.arrive.out = [("0:0:12:w0", 1, True)]
         at(ptr, 13)
         assert ptr.k[0] == 1 and not ptr.shots
 
@@ -179,33 +179,33 @@ def test_near_hold_starts_at_once_and_luna_no_releases_and_mutes(tmp_path):
     lu = Confirm()
     ptr = setup(tmp_path, lu, program0=True, near=5)
     at(ptr, 5)
-    assert ptr.arrive.asked[-1] == ("0:0:5", 2, ptr.wps[0]["arms"][0])
-    ptr.arrive.out = [("0:0:5", 2, True)]
+    assert ptr.arrive.asked[-1] == ("0:0:5:w0", 2, ptr.wps[0]["arms"][0])
+    ptr.arrive.out = [("0:0:5:w0", 2, True)]
     at(ptr, 7)
-    assert ptr.nearby()[0] and lu.asked[-1][:2] == ("near", "0:0:5") and ptr.nq[0]
+    assert ptr.nearby()[0] and lu.asked[-1][:2] == ("near", "0:0:5:w0") and ptr.nq[0]
     at(ptr, 10)
-    ptr.arrive.out = [("0:0:10", 2, True)]
+    ptr.arrive.out = [("0:0:10:w0", 2, True)]
     at(ptr, 12)
     assert len(lu.asked) == 1 and ptr.close[0] == 10
-    lu.out = [("0:0:5", "near", False)]
+    lu.out = [("0:0:5:w0", "near", False)]
     at(ptr, 14)
     assert not ptr.nearby()[0] and ptr.mute[0] == 114 and not ptr.nq[0]
     n = len(ptr.arrive.asked)
     for t in range(15, 114):
         at(ptr, t)
     assert len(ptr.arrive.asked) == n
-    ptr.arrive.out = [("0:0:10", 2, True)]
+    ptr.arrive.out = [("0:0:10:w0", 2, True)]
     at(ptr, 114)
     assert not ptr.nearby()[0]
     at(ptr, 115)
-    ptr.arrive.out = [("0:0:115", 2, True)]
+    ptr.arrive.out = [("0:0:115:w0", 2, True)]
     at(ptr, 116)
     assert ptr.nearby()[0] and len(lu.asked) == 2
-    lu.out = [("0:0:115", "near", True)]
+    lu.out = [("0:0:115:w0", "near", True)]
     at(ptr, 117)
     assert ptr.held[0] and ptr.nearby()[0]
     at(ptr, 120)
-    ptr.arrive.out = [("0:0:120", 2, True)]
+    ptr.arrive.out = [("0:0:120:w0", 2, True)]
     at(ptr, 121)
     assert len(lu.asked) == 2 and ptr.close[0] == 120
     at(ptr, 160)
@@ -216,10 +216,10 @@ def test_near_skip_keeps_qwen_hold_without_reasking(tmp_path):
     lu = Confirm(ok=False)
     ptr = setup(tmp_path, lu, program0=True, near=5)
     at(ptr, 5)
-    ptr.arrive.out = [("0:0:5", 2, True)]
+    ptr.arrive.out = [("0:0:5:w0", 2, True)]
     at(ptr, 6)
     assert ptr.nearby()[0] and ptr.held[0] and len(lu.asked) == 1
     at(ptr, 10)
-    ptr.arrive.out = [("0:0:10", 2, True)]
+    ptr.arrive.out = [("0:0:10:w0", 2, True)]
     at(ptr, 11)
     assert len(lu.asked) == 1 and ptr.nearby()[0]

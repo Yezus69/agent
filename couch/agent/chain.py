@@ -380,9 +380,10 @@ class ChainPointer:
                 had = {p: (x, y) for p, x, y in zip(a["arms"], a["a"], a["b"])}
                 self.arms[w["id"]] = {"arms": list(w["arms"]), "a": [had.get(p, (1.0, 1.0))[0] for p in w["arms"]], "b": [had.get(p, (1.0, 1.0))[1] for p in w["arms"]]}
         self.objective, self.wps, self.exit_pads = objective, wps, pads
+        self.confirm = {i: (self.index(old[k]["id"]), due) for i, (k, due) in self.confirm.items() if k < len(old) and old[k]["id"] in ids}
         for i in np.flatnonzero(self.inside & (self.k >= 0)):
             wid, ph = (old[self.k[i]]["id"], old[self.k[i]]["arms"][self.v[i]]) if self.k[i] < len(old) else (None, None)
-            k = ids.index(wid) if wid in ids else len(wps) if wid is None else min(int(self.k[i]), max(0, len(wps) - 1))
+            k = self.index(wid) if wid in ids else len(wps) if wid is None else 1 + max([self.index(w["id"]) for w in old[:self.k[i]] if w["id"] in ids], default=-1)
             if self.seg[i] is not None:
                 self.policy.close(self.seg[i]["sid"], None, self.tick)
                 self.seg[i] = None
@@ -397,6 +398,13 @@ class ChainPointer:
             self.begin(i)
         self.note("reload", -1, objective=objective, ids=ids, old=[w["id"] for w in old])
         self.dirty = True
+
+    def index(self, wid):
+        return next((k for k, w in enumerate(self.wps) if w["id"] == wid), len(self.wps) + 1)
+
+    def where(self, mid):
+        i, _, _, wid = mid.split(":", 3)
+        return int(i), self.index(wid)
 
     def begin(self, i):
         self.close[i] = -10 ** 9
@@ -605,7 +613,7 @@ class ChainPointer:
         return out
 
     def look(self, i, k, stage):
-        mid, ph = f"{i}:{k}:{self.tick}", self.wps[k]["arms"][self.v[i] if k == self.k[i] else 0]
+        mid, ph = f"{i}:{k}:{self.tick}:{self.wps[k]['id']}", self.wps[k]["arms"][self.v[i] if k == self.k[i] else 0]
         self.arrive.check(mid, stage, self.frames[i], ph)
         if self.luna is not None and stage != 1:
             self.shots[mid] = (np.array(self.frames[i]), ph)
@@ -616,7 +624,7 @@ class ChainPointer:
         win = max(self.near + 5, NEAR_HOLD)
         self.held &= self.tick - self.close <= win
         for mid, stage, yes in self.arrive.verdicts():
-            i, k = (int(x) for x in mid.split(":")[:2])
+            i, k = self.where(mid)
             shot = self.shots.pop(mid, None)
             self.counts[f"arrive{stage}_" + ("yes" if yes else "no")] += 1
             if stage == 2:
@@ -634,7 +642,7 @@ class ChainPointer:
             else:
                 self.reached(i, k)
         for mid, kind, yes in self.luna.verdicts(("arrive", "near")) if self.luna is not None else ():
-            i, k = (int(x) for x in mid.split(":")[:2])
+            i, k = self.where(mid)
             self.counts[f"luna_{kind}_" + {True: "yes", False: "no", None: "none"}[yes]] += 1
             if kind == "near":
                 self.nq[i] = False

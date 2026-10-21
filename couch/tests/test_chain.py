@@ -536,18 +536,20 @@ def test_hybrid_builds_a_grounder():
     assert drive.grounded(ns("hybrid")) and drive.grounded(ns("qwen")) and not drive.grounded(ns("student")) and not drive.grounded(ns("hybrid", ground=0))
 
 
-def test_route_keeps_old_ids_and_ids_are_unique():
+def test_route_keeps_old_ids_in_order_and_the_last_one():
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
     from route import validate
-    old = {"objective": "o", "waypoints": [{"id": "a", "phrase": "x", "program": None}, {"id": "b", "phrase": "y", "program": STEP}]}
-    good = {"objective": "o", "restart": STEP, "waypoints": [{"id": "a", "phrase": "x", "program": None}, {"id": "c", "phrase": "z", "program": None}, {"id": "b", "phrase": "y", "program": STEP}]}
-    validate(old, good, ("a", "b"))
-    for bad in ({**good, "waypoints": good["waypoints"][:2]}, {**good, "waypoints": good["waypoints"] + [good["waypoints"][1]]}, {k: v for k, v in good.items() if k != "restart"}):
+    a, b, c, d = ({"id": i, "phrase": i, "program": STEP if i == "b" else None} for i in "abcd")
+    old = {"objective": "o", "waypoints": [a, d, b]}
+    good = {"objective": "o", "restart": STEP, "waypoints": [a, c, b]}
+    assert validate(old, good) == (["c"], ["d"])
+    for bad in ({**good, "waypoints": [a, c]}, {**good, "waypoints": [a, c, b, b]}, {k: v for k, v in good.items() if k != "restart"}, {**good, "waypoints": [b, a]},
+                {**good, "waypoints": [a, c] + [{"id": str(k), "phrase": "x", "program": None} for k in range(3)] + [b]}, {**good, "waypoints": [a, c | {"phrase": " "}, b]}):
         with pytest.raises(ValueError):
-            validate(old, bad, ("a", "b"))
-    for path in (Path("/home/yezus/agent/runs/s4/chain.json"),):
-        if path.exists():
-            validate(json.loads(Path("/home/yezus/agent/runs/s3/chain/chain.json").read_text()), json.loads(path.read_text()))
+            validate(old, bad)
+    path = Path("/home/yezus/agent/runs/s4/chain.json")
+    if path.exists():
+        validate(json.loads(Path("/home/yezus/agent/runs/s3/chain/chain.json").read_text()), json.loads(path.read_text()))
 
 
 class Checks:
@@ -593,3 +595,52 @@ def test_near_checks_only_on_a_program_waypoint_and_expire(tmp_path):
         n = len(ptr.arrive.asked)
         run(ptr, sim, 162, 220)
         assert not any(s == 2 for _, s, _ in ptr.arrive.asked[n:])
+
+
+class Arrive:
+    def __init__(self):
+        self.asked, self.out = [], []
+
+    def check(self, mid, stage, frame, intent):
+        self.asked.append((mid, stage, intent))
+
+    def verdicts(self):
+        out, self.out = self.out, []
+        return out
+
+
+def test_hot_reload_mid_waypoint_keeps_ids_clock_and_pending_checks(tmp_path):
+    ptr, sim = make(tmp_path, n=2, program0=False), Sim(2)
+    ptr.policy, ptr.arrive, ptr.frames = FakePolicy(), Arrive(), [None, None]
+    for i in range(2):
+        sim.push(i, entry(10 + 8 * i))
+    run(ptr, sim, 0, 150)
+    ptr.attempt("the near end of the wooden bridge", "reached", 2.0, env=1)
+    assert ptr.k.tolist() == [0, 1]
+    run(ptr, sim, 150, 590)
+    start0, v0 = int(ptr.start[0]), int(ptr.v[0])
+    ptr.arrive.out = [("0:0:580:w0", 0, True)]
+    c = json.loads((tmp_path / "chain.json").read_text())
+    w0, w1, w2 = c["waypoints"]
+    new = [{"id": "w4", "phrase": "the stone steps before the bridge", "variants": [], "expect": "", "program": None, "cycles": 1, "timeout_s": 60}, w0,
+           {"id": "w3", "phrase": "the post when the chomp has lunged away", "variants": [], "expect": "", "program": None, "cycles": 1, "timeout_s": 60}, w2]
+    (tmp_path / "chain.json").write_text(json.dumps(c | {"waypoints": new}))
+    os.utime(tmp_path / "chain.json", ns=(ptr.mtime + 10 ** 9, ptr.mtime + 10 ** 9))
+    run(ptr, sim, 590, 599)
+    assert ptr.confirm == {0: (0, 600)}
+    opened = len(ptr.policy.opened)
+    run(ptr, sim, 599, 601)
+    assert [w["id"] for w in ptr.wps] == ["w4", "w0", "w3", "w2"]
+    assert ptr.k.tolist() == [1, 2] and ptr.waypoint(0)["id"] == "w0" and ptr.waypoint(1)["id"] == "w3"
+    assert int(ptr.start[0]) == start0 and int(ptr.v[0]) == v0 and int(ptr.start[1]) == 600
+    assert [o[2] for o in ptr.policy.opened[opened:]] == ["w0", "w3"]
+    stage1 = [m for m, s, _ in ptr.arrive.asked if s == 1]
+    assert stage1 == ["0:1:600:w0"] and 0 not in ptr.confirm
+    ptr.arrive.out = [("0:1:585:w1", 0, True)]
+    run(ptr, sim, 601, 602)
+    assert 0 not in ptr.confirm
+    ptr.arrive.out = [(stage1[0], 1, True)]
+    run(ptr, sim, 602, 604)
+    rows = [r for r in log(tmp_path) if r["kind"] in ("arrived", "advance") and r["env"] == 0 and r["tick"] > 600]
+    assert [(r["kind"], r["wp"]) for r in rows] == [("arrived", "w0"), ("advance", "w0")] and ptr.waypoint(0)["id"] == "w3"
+    assert not [r for r in log(tmp_path) if r["kind"] == "arrived" and r["wp"] == "w1" and r["tick"] > 590] and 0 not in ptr.confirm

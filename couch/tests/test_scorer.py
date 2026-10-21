@@ -521,7 +521,7 @@ def test_control_arm_scores_with_its_own_model_ring_and_reload(tmp_path, monkeyp
     assert [p["model"] for p in price] == ["live", "control", "control"] and price[-1]["P_h"] == 0.0
 
 
-def test_value_arm_asserts_its_waypoints_are_goals(tmp_path):
+def test_value_arm_falls_back_on_a_waypoint_without_a_goal(tmp_path):
     n = 2
     sc = Scorer(n, FACTORS, BUTTONS, ("A", "B", "Z"), tmp_path, seed=6, xp=0.0, arms=("P", "C"), model=Value(), ctx=5)
     plan = Planner(n, Chunks(n, FACTORS, 6), 64)
@@ -529,8 +529,5 @@ def test_value_arm_asserts_its_waypoints_are_goals(tmp_path):
     foot, goals = body(n, [160.0, 80.0])
     allow = np.zeros((n, len(BUTTONS)), bool)
     tick(sc, plan, 0, [0, 1], foot, goals, allow, n, wps=[{"id": "post_center", "pads": None}] * n)
-    try:
-        tick(sc, plan, 1, [0, 1], foot, goals, allow, n, wps=[{"id": "post_center", "pads": None}] * n)
-        assert False
-    except KeyError as e:
-        assert "post_center" in str(e)
+    tick(sc, plan, 1, [0, 1], foot, goals, allow, n, wps=[{"id": "post_center", "pads": None}] * n)
+    assert sc.stats["pv_nogoal"] >= 1 and sc.stats["pv_fallback"] >= sc.stats["pv_nogoal"] and not sc.pvon.any()

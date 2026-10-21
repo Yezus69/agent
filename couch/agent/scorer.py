@@ -114,7 +114,7 @@ class Scorer:
         self.perm, self.futs, self.raw, self.mem = None, None, None, None
         self.wp, self.pvon, self.pvt, self.lastpv = [None] * n, np.zeros(n, bool), None, np.full(n, -10 ** 9)
         self.stats = {"xp_asks": 0, "xp": 0, "xp_ticks": 0, "xp_full": 0, "xp_cut": 0, "xp_active": 0, "xp_fallback": 0, "xp_control": 0} | ({"crl_plans": 0, "commit": 0, "commit_ticks": 0, "commit_full": 0, "commit_cut": 0, "reloads": 0} if model is not None else {})
-        self.stats |= {"pv_plans": 0, "pv_fallback": 0} if "P" in arms else {}
+        self.stats |= {"pv_plans": 0, "pv_fallback": 0, "pv_nogoal": 0} if "P" in arms else {}
         self.stats |= {"risk_plans": 0} if {"V", "W"} & set(arms) else {}
 
     def chunk(self, m, k):
@@ -213,10 +213,7 @@ class Scorer:
             j, g = J[0], next(iter(gv.values()), None)
             self.live.pv = g is not None and "goal" in inspect.signature(m.predict).parameters and "pv" in m.predict(tok3[j:j + 1], prev[j:j + 1], foot3[j:j + 1], futs[j:j + 1, :1], self.belief([idx[j]], futs.device), goal=g[None].to(futs.device))
             self.log({"kind": "pv_head", "ok": bool(self.live.pv), "goals": sorted(gv), "tick": int(self.tick)})
-        if m is not None and self.live.pv:
-            bad = {self.wp[idx[j]] for j in J} - set(gv) - {None}
-            if bad:
-                raise KeyError(f"arm P: waypoints {sorted(bad)} are not goals of {self.live.path}")
+        self.stats["pv_nogoal"] += sum(self.wp[idx[j]] not in gv and self.wp[idx[j]] is not None for j in J)
         ok = [j for j in J if m is not None and self.live.pv and self.wp[idx[j]] in gv]
         self.stats["pv_fallback"] += len(J) - len(ok)
         self.pvon[[idx[j] for j in ok]] = True
