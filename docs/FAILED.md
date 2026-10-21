@@ -177,6 +177,13 @@ gate (0.988 vs 0.918) leaked post-outcome pads and the afloat mask into the "exe
 fleets (x2) lose bodies to Lakitu's opening dialog (no A on land): let experiments vary buttons at a known rate.
 
 ## Credit and learners
+- **Per-cell opponent-motion target + timing search, tested with an arena reset (S4 lantern diagnostic, 10-21 10:30-13:30,
+  24 bodies x 120 min, same weights timing on/off, zero paid tokens; runs/s4/lantern/RESULT.md)** - exposure 57.6 placements
+  per course-hour (221x the proof run); the head locates movers in 30 min (error 1.79 -> 0.72, AUC 0.48 -> 0.78) then is
+  flat (0.70 at 60, 0.69 at 120 min); the 15 s belief carries no opponent phase (2-frame no-memory twin better, -0.009
+  [-0.011, -0.008]); hits per approach 0.525 vs 0.537 (n 480/512, p 0.93); bodies leave the zone in 5-15 s (the student
+  points at grass/fence, never the stake); 1 pound per arm, 0 stars. Why: token cells have no identity, position history or
+  velocity; a lunge is one object's trajectory. Revisit only with entity tracks in the belief (runs/s4/ENTITY.md).
 - **Value priced on harm only -> a timid agent (S4 proof run runs/s4/full/run, 10-20 23:45 - 10-21 05:30, 40 bodies, 133
   course-h, zero paid tokens in the loop except Luna confirms)** - arm V (death/hit values learned from its own senses, priced
   in its own ticks: P_d 93,807, P_h 362-2,215, dealt 0, milestone 0 until 04:10) vs its shuffled-outcome twin W, per
