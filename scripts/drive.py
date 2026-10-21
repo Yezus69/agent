@@ -127,6 +127,10 @@ def main():
     ap.add_argument("--store", type=int, default=1, help="record every tick (tokens, foot, pads, counters, waypoint labels) into <run>/store")
     ap.add_argument("--study", type=int, default=0, help="train the controls model (pixel dynamics + time-to-goal) from the whole store while playing; replaces --learn")
     ap.add_argument("--study-dev", default="cuda:1")
+    ap.add_argument("--ent", type=float, default=0.0, help="entity tracks: the open-vocabulary detector (OWLv2) asked for the chain's thinker-written \"entities\" this many times per second per body, a DINOv3 patch tracker between detections; logs <run>/entities.bin through the store (0 = off)")
+    ap.add_argument("--ent-dev", default="cuda:1", help="the entity detector's device")
+    ap.add_argument("--ent-size", type=int, default=640, help="the detector's square input side (px)")
+    ap.add_argument("--ent-thr", type=float, default=0.2, help="the detector's score to open or confirm a track")
     ap.add_argument("--device", default="cuda:0", help="the hands' device (encoder, heads, planner)")
     ap.add_argument("--gpus", default="0", help="CUDA indices the fleet renders on, round-robin over envs")
     ap.add_argument("--dyn", default=f"{HEADS}/dyn2/f2_full.pt", help="initial controls model (a dyn.pt from a run, or the offline head)")
@@ -329,6 +333,12 @@ def main():
             pointer.policy, pointer.verifier, raw = practice, verifier, verifier.results
             verifier.results = lambda: pointer.verdicts(raw())
             practice.start()
+        ents = None
+        if a.ent:
+            from couch.perception.entities import Entities, roster
+            ros = roster(a.chain) if a.chain else []
+            assert ros, "--ent needs --chain with a thinker-written \"entities\" list"
+            ents = Entities(ros, a.envs, dev, det_device=a.ent_dev, hz=a.ent, size=a.ent_size, thr=a.ent_thr)
         route = Route(run, a.envs)
         if a.remap:
             from couch.adapter.remap import Schedule
@@ -347,7 +357,7 @@ def main():
         out = drive(env, run, a.minutes, tokens, foot, flow, dyn, pointer, labels, learner, seed=a.seed, film=a.film, hz=0.0 if a.rt else a.hz, watch=route, save=run / "dyn.pt" if a.learn and not a.study else None, still=bool(a.still),
                     store=store, reader=reader, study=study, ground=ground, dodge=bool(a.dodge), avoid=bool(a.avoid), samples=a.samples, support=a.support, afloat=tuple(b for b in a.afloat.split(",") if b), eps=a.eps, jitter=a.jitter, sense=sense, keep=a.keep, fast=a.fast, student=student, starm=starm, options=opts, device=a.device, outcome=outcome,
                     trigger=trigger, verifier=verifier, ask_floor=a.ask_floor, checker=checker, tick0=route.t, crl=crl,
-                    brake=a.brake, brake_arm=bodies(a.arm_brake, a.envs), pgap=a.gap, luna=luna)
+                    brake=a.brake, brake_arm=bodies(a.arm_brake, a.envs), pgap=a.gap, luna=luna, ents=ents)
         if pointer is not None:
             earlier = json.loads((run / "answers.json").read_text()) if (run / "answers.json").exists() else []
             json.dump(earlier + pointer.answers, open(run / "answers.json", "w"), default=str)

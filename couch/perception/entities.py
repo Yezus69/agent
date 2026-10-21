@@ -29,7 +29,11 @@ def unpack(rec):
 
 def roster(chain):
     c = json.load(open(chain)) if isinstance(chain, (str, Path)) else chain
-    return [{"id": int(e["id"]), "phrase": str(e["phrase"]), "kind": e["kind"]} for e in c.get("entities", []) if e.get("kind") in KIND and 0 < int(e["id"]) < 256]
+    return [{"id": int(e["id"]), "phrase": str(e["phrase"]), "kind": e["kind"]} | ({"alts": [str(x) for x in e["alts"]]} if e.get("alts") else {}) for e in c.get("entities", []) if e.get("kind") in KIND and 0 < int(e["id"]) < 256]
+
+
+def queries(ents):
+    return [q for e in ents for q in [e["phrase"]] + e.get("alts", [])]
 
 
 def nms(b, s, iou=0.3):
@@ -70,17 +74,20 @@ class Owl:
 
 
 class Entities:
-    def __init__(self, entities, n, device, det=None, det_device=None, hz=2.5, size=640, thr=0.2, tau=0.5, lost=20, dlost=5, per=3, sync=False):
+    def __init__(self, entities, n, device, det=None, det_device=None, hz=2.5, size=640, thr=0.2, tau=0.5, lost=20, dlost=5, per=3, sync=False, scene=0.9, hudn=3):
         self.ents, self.n, self.dev = list(entities), n, torch.device(device)
         self.qid = np.array([e["id"] for e in self.ents], np.int64)
         self.qcls = np.array([KIND[e["kind"]] for e in self.ents], np.int64)
-        self.det = det if det is not None else Owl([e["phrase"] for e in self.ents], det_device or device, size)
-        self.period, self.thr, self.tau, self.lost, self.dlost, self.per, self.sync = max(1, round(10 / hz)), thr, tau, lost, dlost, per, sync
+        self.qe = np.array([j for j, e in enumerate(self.ents) for _ in [e["phrase"]] + e.get("alts", [])])
+        self.det = det if det is not None else Owl(queries(self.ents), det_device or device, size)
+        self.period, self.thr, self.tau, self.lost, self.dlost, self.per, self.sync, self.scene, self.hudn = max(1, round(10 / hz)), thr, tau, lost, dlost, per, sync, scene, hudn
         self.t, self.last, self.fut, self.pool = 0, np.full(n, -10 ** 9), None, ThreadPoolExecutor(1)
         self.id, self.cls = np.zeros((n, SLOTS), np.int64), np.zeros((n, SLOTS), np.int64)
         self.c, self.wh, self.v = np.zeros((n, SLOTS, 2), np.float32), np.zeros((n, SLOTS, 2), np.float32), np.zeros((n, SLOTS, 2), np.float32)
         self.born, self.conf, self.vis = np.zeros((n, SLOTS), np.int64), np.zeros((n, SLOTS), np.float32), np.zeros((n, SLOTS), bool)
         self.miss, self.dmiss, self.tmpl = np.zeros((n, SLOTS), np.int64), np.zeros((n, SLOTS), np.int64), None
+        self.prevd, self.plast, self.hud = [[] for _ in range(n)], [None] * n, None
+        self.pk, self.pkv = np.zeros((n, SLOTS, 2), np.float32), np.zeros((n, SLOTS), bool)
         self.stats = {"det_frames": 0, "det_batches": 0, "det_lag": 0}
 
     def clear(self, mask):
@@ -112,7 +119,8 @@ class Entities:
         meas = ((w[..., None] * self.g).sum(2) / w.sum(-1, keepdim=True).clamp_min(1e-6)).cpu().numpy()
         peak = peak.float().cpu().numpy()
         ok = on & (peak >= self.tau)
-        new = np.where(ok[..., None], 0.7 * meas + 0.3 * pred, pred)
+        new = np.where((ok & self.pkv)[..., None], self.c + meas - self.pk, pred)
+        self.pk, self.pkv = np.where(ok[..., None], meas, self.pk).astype(np.float32), ok
         self.v = np.where(ok[..., None], 0.5 * self.v + 0.5 * (new - self.c), 0.9 * self.v).astype(np.float32)
         self.c = np.where(on[..., None], new, self.c).astype(np.float32)
         self.vis, self.miss = ok, np.where(ok, 0, self.miss + on)
@@ -120,6 +128,7 @@ class Entities:
 
     def detect(self, idx, frames):
         sc, bx = self.det(frames)
+        sc = np.stack([sc[..., self.qe == j].max(-1) for j in range(len(self.ents))], -1) if len(self.qe) != len(self.ents) else sc
         out = []
         for s, b in zip(sc, bx):
             q, s = s.argmax(-1), s.max(-1)
@@ -135,9 +144,24 @@ class Entities:
     def merge(self, t0, idx, dets, pn0):
         dt = self.t - t0
         self.stats["det_lag"] = dt
+        gw = int(self.g[:, 0].max().item() // CELL + 1)
+        if self.hud is None:
+            self.hud = np.zeros((len(self.ents), len(self.g)), np.float32)
         for r, (i, ds) in enumerate(zip(idx, dets)):
             used = np.zeros(SLOTS, bool)
+            moved = self.plast[i] is not None and float((pn0[r] * self.plast[i]).sum(-1).mean()) < self.scene
+            keep = []
             for j, b, s in ds:
+                c = int(np.clip(b[1] // CELL, 0, len(self.g) // gw - 1) * gw + np.clip(b[0] // CELL, 0, gw - 1))
+                if moved and self.qcls[j] != KIND["avatar"]:
+                    same = any(jj == j and np.abs(bb - b).max() <= 2 for jj, bb, _ in self.prevd[i])
+                    self.hud[j, c] = self.hud[j, c] + 1 if same else self.hud[j, c] * 0.5
+                if self.hud[j, c] < self.hudn:
+                    keep.append((j, b, s))
+            self.prevd[i], self.plast[i] = ds, pn0[r]
+            for j, _, _ in set((j, 0, 0) for j, _, _ in ds) - set((j, 0, 0) for j, _, _ in keep):
+                self.stats[f"hud_{self.qid[j]}"] = self.stats.get(f"hud_{self.qid[j]}", 0) + 1
+            for j, b, s in keep:
                 eid, cls = self.qid[j], self.qcls[j]
                 c0 = self.c[i] - self.v[i] * dt
                 cand = np.flatnonzero((self.id[i] == eid) & ~used)
@@ -160,7 +184,7 @@ class Entities:
                     self.id[i, k], self.cls[i, k], self.born[i, k], self.v[i, k] = eid, cls, t0, 0
                     self.tmpl[i, k] = ft
                 used[k] = True
-                self.c[i, k], self.wh[i, k], self.conf[i, k], self.vis[i, k], self.miss[i, k], self.dmiss[i, k] = b[:2] + self.v[i, k] * dt, b[2:], s, True, 0, 0
+                self.c[i, k], self.wh[i, k], self.conf[i, k], self.vis[i, k], self.miss[i, k], self.dmiss[i, k], self.pkv[i, k] = b[:2] + self.v[i, k] * dt, b[2:], s, True, 0, 0, False
             self.dmiss[i] += (self.id[i] > 0) & ~used
             m = np.zeros_like(self.vis)
             m[i] = self.dmiss[i] >= self.dlost
@@ -168,9 +192,10 @@ class Entities:
 
     def step(self, frames, patches, tok=None, done=None):
         self.t += 1
-        pn = tf.normalize(patches.to(self.dev).float().flatten(1, 2), dim=-1)
+        p = patches.to(self.dev).float()
+        pn = tf.normalize(p.reshape(self.n, -1, p.shape[-1]), dim=-1)
         if self.tmpl is None:
-            self.g, self.tmpl = self.grid(patches.shape[1:3]), torch.zeros(self.n, SLOTS, pn.shape[-1], device=self.dev)
+            self.g, self.tmpl = self.grid(p.shape[1:3] if p.ndim == 4 else (np.shape(frames)[1] // CELL, np.shape(frames)[2] // CELL)), torch.zeros(self.n, SLOTS, pn.shape[-1], device=self.dev)
         if done is not None and np.any(done):
             self.clear(np.asarray(done, bool))
             self.last[np.asarray(done, bool)] = -10 ** 9

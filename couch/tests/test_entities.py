@@ -133,3 +133,26 @@ def test_async_detector_never_blocks_and_merges_late():
         time.sleep(0.01)
     e = ent.step(w.frames(), w.patches().half())
     assert (e[:, :, 0] == 7).sum() == 4 and ent.stats["det_lag"] == 1 and ent.stats["det_batches"] == 1
+
+
+def test_a_screen_fixed_detection_is_learned_as_hud_and_dropped_and_alts_take_the_max():
+    w = World(3)
+    ros = ROSTER[:2] + [{"id": 9, "phrase": "the pole", "kind": "object", "alts": ["a stick"]}]
+
+    class Det(World):
+        def __call__(self, frames):
+            sc, bx = World.__call__(w, frames)
+            sc = np.concatenate([sc, np.zeros_like(sc[..., :1])], -1)
+            sc[:, 2, 3], bx[:, 2] = 0.8, (304, 12, 16, 16)
+            return sc, bx
+    ent = Entities(ros, 3, "cpu", det=Det(3), hz=5, sync=True)
+    assert ent.qe.tolist() == [0, 1, 2, 2]
+    rng = np.random.default_rng(1)
+    seen = []
+    for t in range(40):
+        w.bg = torch.from_numpy(rng.normal(0, 1, (3, 15, 20, 64))).float()
+        w.pos[(0, 7)] = (60 + 4 * t, 100)
+        e = ent.step(w.frames(), w.patches().half())
+        seen.append(((e[:, :, 0] == 9) & (e[:, :, 10] > 0)).any(1).sum())
+    assert seen[0] == 3 and ent.stats["hud_9"] > 0 and (ent.hud[2] >= 3).sum() == 1 and (ent.hud[1] < 3).all()
+    assert not (e[:, :, 0] == 9).any() and (e[0, :, 0] == 7).any()
