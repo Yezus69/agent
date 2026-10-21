@@ -25,7 +25,7 @@ ASK = ("You are about to play a 3D video game whose objective is: \"{objective}\
        "is that thing itself (null when it is a place), and on: top, side or near (null without an entity). Answer JSON only.")
 
 
-def think(chain, out):
+def think(chain, out, frames=()):
     from couch.agent.s2 import Local
     c = json.loads(Path(chain).read_text())
     wps = "\n".join(f"- {w['id']}: {w['phrase']}" for w in c["waypoints"])
@@ -33,7 +33,8 @@ def think(chain, out):
     wp = {"type": "object", "properties": {"id": {"type": "string"}, "entity": {"type": ["integer", "null"]}, "on": {"type": ["string", "null"], "enum": ["top", "side", "near", None]}}, "required": ["id", "entity", "on"], "additionalProperties": False}
     schema = {"type": "object", "properties": {"entities": {"type": "array", "items": ent, "minItems": 1, "maxItems": 8}, "waypoints": {"type": "array", "items": wp, "maxItems": 8}}, "required": ["entities", "waypoints"], "additionalProperties": False}
     local = Local(log=str(out / "think_raw.jsonl"), workers=1, timeout=300.0, temperature=0.0, max_tokens=4000, instructions="Answer only with the requested JSON.")
-    ans = local.ask(ASK.format(objective=c["objective"], wps=wps) + " Format: " + json.dumps(schema), [], key="e3-entities").result()
+    see = f" Attached are {len(frames)} frames of your own play, frame k seen while a body headed for waypoint k." if frames else ""
+    ans = local.ask(ASK.format(objective=c["objective"], wps=wps) + see + " Format: " + json.dumps(schema), list(frames), key="e3-entities").result()
     ans = {"entities": [{"id": e.get("id"), "phrase": e.get("phrase") or e.get("description"), "kind": e.get("kind")} for e in ans["entities"]],
            "waypoints": [{"id": w.get("id") or w.get("name"), "entity": w.get("entity"), "on": w.get("on")} for w in ans["waypoints"]]}
     local.close()
@@ -166,11 +167,18 @@ def judge(a, out, dev):
     from couch.agent.player import CHECKS
     run = Path(a.judge_run)
     c = json.loads((run / "chain.json").read_text())
-    ans = json.loads(Path(a.judge_entities).read_text()) if a.judge_entities else think(run / "chain.json", out / "judge")
+    T, S, rng = telem(run), Store(run, a.judge_n), np.random.default_rng(a.seed + 9)
+    win, films, rows = windows(run, [w["id"] for w in c["waypoints"]]), {}, []
+    look = []
+    for w in c["waypoints"]:
+        ok = [(b, (t0 + t1) // 2) for b, t0, t1 in win[w["id"]] if t1 - t0 > 40 and Film(run, b).where((t0 + t1) // 2) is not None]
+        look.append(ok[int(rng.integers(len(ok)))] if ok else None)
+    have = [(k, x) for k, x in enumerate(look) if x is not None]
+    shots = extract([(str(run), b, t) for _, (b, t) in have], {(str(run), b): Film(run, b) for _, (b, t) in have})
+    ans = json.loads(Path(a.judge_entities).read_text()) if a.judge_entities else think(run / "chain.json", out / "judge", [shots[j] for j in range(len(have))] if len(have) == len(look) else ())
+    print("judge thinker", json.dumps(ans), flush=True)
     ents, wmap = {e["id"]: e for e in ans["entities"]}, {w["id"]: w for w in ans["waypoints"]}
     named = [w for w in c["waypoints"] if ents.get(wmap.get(w["id"], {}).get("entity"), {}).get("kind") not in (None, "avatar")]
-    T, S, rng = telem(run), Store(run, a.judge_n), np.random.default_rng(a.seed + 9)
-    win, films, rows = windows(run, [w["id"] for w in named]), {}, []
     for w in named:
         cand = []
         for b, t0, t1 in win[w["id"]]:
@@ -233,6 +241,33 @@ def judge(a, out, dev):
     (out / "judge_rows.json").write_text(json.dumps({"rows": rows, "entity": [None if g is None else g.tolist() for g in eg], "student": [None if g is None else np.asarray(g).tolist() for g in sg], "yes": [[list(k), v] for k, v in yes.items()]}))
 
 
+def calib(a, out):
+    import cv2
+    from couch.agent.s2 import Local
+    from couch.agent.player import CHECKS
+    run = Path(a.run)
+    rows = json.loads((out / "rows.json").read_text())["rows"]
+    rng = np.random.default_rng(a.seed + 3)
+    rows = [rows[j] for j in rng.permutation(len(rows))[:a.calib]]
+    films = {(r[0], r[1]): Film(run, r[1]) for r in rows}
+    frames = extract([r[:3] for r in rows], films)
+    phrase = json.loads((run / "chain.json").read_text())["waypoints"][0]["phrase"]
+    local = Local(log=str(out / "calib_raw.jsonl"), workers=16, timeout=120.0, temperature=0.0, max_tokens=100, instructions="Answer only with the requested JSON.")
+    futs = {}
+    for j, r in enumerate(rows):
+        mid = (np.array(r[3]) + np.array(r[4])) / 2
+        off = mid + np.array([70.0 if mid[0] < W / 2 else -70.0, 0.0])
+        for name, g in (("true", mid), ("false", off)):
+            im = cv2.resize(frames[j], (W * 2, H * 2), interpolation=cv2.INTER_NEAREST)
+            cv2.circle(im, (int(g[0] * 2), int(g[1] * 2)), 9, (255, 0, 0), 2)
+            futs[(j, name)] = local.ask(JUDGE.format(phrase=phrase, thing=a.calib_thing), [im], schema=CHECKS, key=json.dumps({"j": j, "use": name}), scale=1)
+    yes = {k: bool((f.result() or {}).get("yes")) for k, f in futs.items()}
+    local.close()
+    rep = {"n": len(rows), "thing": a.calib_thing, "yes_true": round(float(np.mean([yes[(j, "true")] for j in range(len(rows))])), 3), "yes_false": round(float(np.mean([yes[(j, "false")] for j in range(len(rows))])), 3)}
+    print("calib", json.dumps(rep), flush=True)
+    (out / "calib.json").write_text(json.dumps(rep, indent=1))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--run", default="/home/yezus/agent/runs/s4/lantern/probe")
@@ -247,9 +282,13 @@ def main():
     ap.add_argument("--judge-n", type=int, default=40)
     ap.add_argument("--judge-k", type=int, default=40)
     ap.add_argument("--judge-entities", default="")
+    ap.add_argument("--calib", type=int, default=0)
+    ap.add_argument("--calib-thing", default="wooden post")
     a = ap.parse_args()
     out, dev = Path(a.out), torch.device(a.device)
     out.mkdir(parents=True, exist_ok=True)
+    if a.calib:
+        return calib(a, out)
     if a.judge_run:
         (out / "judge").mkdir(exist_ok=True)
         return judge(a, out, dev)
