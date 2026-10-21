@@ -46,7 +46,7 @@ def predict(net, run, b, t, dev, B=8):
         e, bb = net.context(tok, foot, torch.cat([pad, pad[:, -1:]], 1), flag)
         s, bl = net.start(e[:, -1], bb[:, -2]), bb[:, -2]
         h = net.roll(s, chunks(run, b[i:i + B], t[i:i + B]).to(dev))
-        z = memory(net, tok[:, -1], tok[:, [-1 - x for x in MEM]])
+        z = memory(net, tok[:, -1], tok[:, [-1 - x for x in MEM]]) if net.memo else None
         out.append(torch.stack([torch.cat([lo[..., None], yo], -1) for lo, yo in (opp_rows(net, h, bl, tok[:, -1], tok[:, -3], torch.full((len(h),), k, device=dev), z) for k in range(len(OK)))], 1).float().cpu())
     return torch.cat(out)
 

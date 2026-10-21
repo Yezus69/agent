@@ -40,6 +40,8 @@ def main():
     ap.add_argument("--arrive-milestone", type=int, default=1, help="1: a verified chain advance (ev ARRIVE, chain.jsonl advance why=verified) is a milestone positive at its row for u and the price; Fs rolls it with the other outcomes")
     ap.add_argument("--reinit", default="", help="comma list of heads re-initialised after loading: fade (ev row 3), u, hz")
     ap.add_argument("--opp-mem", type=int, default=0, help="1: the scene head reads a per-cell memory (GRU over each cell's last 4.5 s at 0.5 s steps)")
+    ap.add_argument("--every-steps", type=int, default=0, help="also save <name>_s<step>.pt at every multiple of this step count (step-matched comparisons across lineages)")
+    ap.add_argument("--until-step", type=int, default=0, help="stop (and save) at this step")
     a = ap.parse_args()
     out, name, dev = Path(a.out), ("t0" if a.twin else "crl") + (f"_{a.name}" if a.name else ""), torch.device(a.dev)
     out.mkdir(parents=True, exist_ok=True)
@@ -128,7 +130,7 @@ def main():
     names = list(win.MIX) + ["raised_own_sense", "not_raised", "identity", "remapped"]
     fs, fn = torch.zeros(len(names), device=dev), torch.zeros(len(names), device=dev)
     pc = np.zeros(4, np.int64)
-    while time.time() - t0 < a.minutes * 60:
+    while time.time() - t0 < a.minutes * 60 and not (a.until_step and step >= a.until_step):
         tw = time.time()
         bt = q.get()
         if "pk" in bt:
@@ -170,6 +172,8 @@ def main():
             indexed = now
             nf, nh, m.p_dh = tally()
             w(event="reindex", step=step, time=now, grown=win.refresh(stores()), props=m.props, skipped=win.skipped, cells={str(s.root): s.cells for s in win.src if s.map is not None}, places={str(s.root): int((s.lab >= 0).sum()) for s in win.src if s.lstamp is not None})
+        if a.every_steps and step % a.every_steps == 0:
+            m.save(out / f"{name}_s{step}.pt", step=step, pvt=pvt.state_dict(), ut=ut.state_dict(), **keep)
         if now - saved >= a.save * 60:
             saved = now
             m.save(ck, opt=opt.state_dict(), step=step, pvt=pvt.state_dict(), ut=ut.state_dict(), **keep)
