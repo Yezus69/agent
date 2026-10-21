@@ -546,7 +546,7 @@ class Source:
         if hasms:
             x = np.asarray(self.view("ms", np.uint8)[:R])
             self.ms = ((np.r_[x, np.zeros((R - len(x), self.n), np.uint8)] & MS) > 0).astype(np.uint8)
-        self.sensed = np.array([ev is not None, self.sense, ev is not None and (em.get("dealt") is True or bool(self.dealt.any())), hasms])
+        self.sensed = np.array([ev is not None, self.sense, ev is not None and (em.get("dealt") is True or bool(self.dealt.any())), hasms and (em.get("milestone") is True or bool(self.ms.any()))])
         self.dt = deathtime(self.death, self.hit, tick)
         if self.shuffle is not None:
             rng = np.random.default_rng([self.shuffle, self.sid])
