@@ -568,13 +568,15 @@ def regions(runs, ref=None, B=2000, stores=(), trainers=(), out=None):
 
 
 PRIMARY = ("approach_ch", "hd_app", "dealt_ch")
-SPOT = ("approach_ch", "zone_ch", "spot_ch", "hd_app", "hd_ch", "dealt_ch", "ms_ch", "stars_ch", "fire_ch", "gp_app", "xpv_bit", "xpc_bit")
+SPOT = ("approach_ch", "zone_ch", "spot_ch", "hd_app", "hd_ch", "hit_ch", "death_ch", "dealt_ch", "ms_ch", "stars_ch", "fire_ch", "gp_app", "xpv_bit", "xpc_bit")
 SPOT_DEF = {
     "approach_ch": ("approach", "course", 1, "telemetry approaches (onset < 900 units of the stake at y > 650 after >= 10 s outside) per course-hour"),
     "zone_ch": ("zone", "course", 1, "s in the zone (< 900 units of the stake, y > 650) per course-hour"),
     "spot_ch": ("spot_own", "course", 1, "own: chain.jsonl arrived at the program waypoint (--spot) per course-hour"),
     "hd_app": ("hd_visit", "approach", -1, "telemetry hits + deaths from a zone visit's start to 10 s after its end, per approach"),
-    "hd_ch": ("hd", "course", -1, "telemetry in-course hits + deaths per course-hour"),
+    "hd_ch": ("hd", "course", -1, "telemetry in-course hits + deaths per course-hour (a lethal hit counts once as a hit and once as a death)"),
+    "hit_ch": ("hit", "course", -1, "telemetry in-course hits per course-hour"),
+    "death_ch": ("death", "course", -1, "telemetry in-course deaths per course-hour"),
     "dealt_ch": ("dealt_s", "course", 1, "own: sensed DEALT (events.jsonl kind dealt) at in-course ticks per course-hour"),
     "ms_ch": ("ms_s", "course", 1, "own: MILESTONE (events.jsonl kind milestone, Luna-verified) per course-hour"),
     "stars_ch": ("stars", "course", 1, "telemetry star increments per course-hour (scoring only)"),
@@ -594,11 +596,11 @@ def spot_events(run, row0, T, n, m, tel, spot):
     run, E = Path(run), []
     inb = lambda k, b: 0 <= k - row0 < T and 0 <= b < n
     add = lambda kind, b, k, v=1.0: E.append((kind, int(b), int(k), float(v)))
-    hd = tel["hit"] | tel["died"]
+    hd = tel["hit"].astype(np.int64) + tel["died"].astype(np.int64)
     for b in range(n):
         for s, e in spans(m["zone"][:, b], 3 * HZ):
             add("hd_visit", b, row0 + s, hd[s:e + 1 + 10 * HZ, b].sum())
-    for kind, mk in (("hd", hd), ("gp", tel["gp"])):
+    for kind, mk in (("hd", tel["hit"]), ("hd", tel["died"]), ("hit", tel["hit"]), ("death", tel["died"]), ("gp", tel["gp"])):
         for k, b in zip(*np.nonzero(mk)):
             add(kind, b, row0 + k)
     for r in jl(run / "events.jsonl"):
@@ -676,7 +678,7 @@ def curve(runs, pair=None, hours=1.0, B=2000, spot=None, out=None, seed=0):
               f"  course-h {a}: {R['course_h'][a]}", f"  course-h {b}: {R['course_h'][b]}", f"  partial windows (< half the fullest window's body-hours, left out of slopes): {R['partial']}"]
         for key in SPOT:
             num, den, sign, txt = SPOT_DEF[key]
-            if num not in g and num not in ("approach", "zone", "hd"):
+            if num not in g and num not in ("approach", "zone", "hd", "hit", "death"):
                 continue
             M, bs = {}, groups[a] + groups[b]
             for nm in (a, b):
@@ -737,7 +739,7 @@ def frozen(specs, twin=None, B=2000, spot=None, out=None, seed=0):
     L = [f"frozen checkpoints {', '.join(f'{k}@{v[2]}h ({v[1]} bodies, {res['course_h'][k]} course-h)' for k, v in G.items())}  spot {spot}  body bootstrap {B}, CI90, x = log(1+h)"]
     for key in SPOT:
         num, den, sign, txt = SPOT_DEF[key]
-        if not any(num in v[0] for v in G.values()) and num not in ("approach", "zone", "hd"):
+        if not any(num in v[0] for v in G.values()) and num not in ("approach", "zone", "hd", "hit", "death"):
             continue
         z = lambda g, k: g[k][0] if k in g else np.zeros(g["course"].shape[1])
         row, rep = {"sign": sign, "primary": key in PRIMARY, "points": {}}, {}

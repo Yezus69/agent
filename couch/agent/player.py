@@ -268,6 +268,17 @@ CHECK = ("The player controls Mario in this 3D game and was trying to get to: \"
 NEAR = ("The player controls Mario in this 3D game and is heading for: \"{intent}\". Is Mario close to that place now: the place itself is on the image and "
         "Mario is within a few steps of it, about two seconds of walking or less? Answer no when it is farther away, hidden, not on the image, or you are unsure.")
 CHECKS = {"type": "object", "properties": {"yes": {"type": "boolean"}}, "required": ["yes"], "additionalProperties": False}
+ARRIVE2 = ("{n} The player was trying to get the character to: \"{intent}\".{expect} Is the character at that place now, in the {last} frame? "
+           "Answer yes when it stands on it or right at it; partly when the place is on the image and the character is at its edge, a step or two from it, or on the way onto it; "
+           "no when it is farther away, not on the image, or you cannot tell.")
+EXPECT = " The player expected this: \"{expect}\"."
+ANSWER = {"type": "object", "properties": {"answer": {"type": "string", "enum": ["yes", "partly", "no"]}}, "required": ["answer"], "additionalProperties": False}
+
+
+def arrival(now, intent, expect="", before=None):
+    two = before is not None
+    text = ARRIVE2.format(n="Two frames of a video game, one second apart; the second is now." if two else "One frame of a video game.", intent=intent, expect=EXPECT.format(expect=expect) if expect else "", last="second" if two else "")
+    return ([before, now] if two else [now]), text.replace("in the  frame", "in this frame")
 WHEN = ("This is one frame of a video game. Does the frame show this right now: \"{intent}\"? Answer yes only when you can see it; no when it is not "
         "on the image or you are unsure.")
 ONTOP = ("The player controls Mario in this 3D game. Is Mario standing ON TOP of this: \"{intent}\"? Answer yes only when his feet are on its top "
