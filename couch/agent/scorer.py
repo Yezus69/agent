@@ -13,6 +13,50 @@ FORCED, XP, COMMIT, ACTIVE, CONTROL, PV, PROP, WAIT = 1, 2, 4, 8, 16, 32, 64, 12
 GAMMA, PX = 0.995, 30.0
 DELAYS = (0, 5, 10, 20, 30, 50)
 TROW = np.dtype([("tick", "<i4"), ("i", "<i2"), ("d", "u1"), ("hold", "u1"), ("gain", "<f4")])
+EK, AVATAR, ENEMY, ES, ASZ = (5, 10, 20, 30, 50), 1, 2, 6.0, (16.0, 24.0)
+
+
+def paths(m, s0, b, ent, n):
+    x, v = ent[..., 2:4].float(), ent[..., 6:8].float()
+    k = torch.tensor((0,) + EK, device=ent.device, dtype=torch.float32)
+    f = getattr(m, "ent_ahead", None)
+    kn = torch.cat([x[:, None], f(s0, b, ent).float()], 1) if f is not None else x[:, None] + k[None, :, None, None] * v[:, None]
+    t = torch.arange(1, n + 1, device=ent.device, dtype=torch.float32)
+    i = torch.searchsorted(k, t).clamp(1, len(k) - 1)
+    return kn[:, i - 1] + ((t - k[i - 1]) / (k[i] - k[i - 1]))[None, :, None, None] * (kn[:, i] - kn[:, i - 1])
+
+
+def scene(m, s0, b, ent, tgt, top, n):
+    ent, tgt = ent.float(), torch.as_tensor(tgt, device=ent.device)
+    av = (ent[..., 1] == AVATAR) & (ent[..., 10] > 0)
+    asz = torch.where(av.any(1)[:, None], (ent[..., 4:6] * av[..., None]).sum(1) / av.sum(1).clamp_min(1)[:, None], torch.tensor(ASZ, device=ent.device))
+    on = (ent[..., 0] == tgt[:, None].float()) & (tgt[:, None] > 0)
+    live = ((ent[..., 1] == ENEMY) & ~on).float() * ent[..., 9].clamp(0, 1)
+    return {"E": paths(m, s0, b, ent, n), "sz": ent[..., 4:6], "asz": asz, "live": live, "tgt": torch.where(on.any(1), on.float().argmax(1), -1), "top": torch.as_tensor(top, device=ent.device, dtype=torch.bool), "ent": ent}
+
+
+def touch(av, E, s):
+    B, x = len(av), [1] * (av.dim() - 2)
+    sz, asz, live = s["sz"].view(B, *x, -1, 2), s["asz"].view(B, *x, 1, 2), s["live"].view(B, *x, -1)
+    d = av[..., None, :] - E
+    d = torch.stack([d[..., 0], d[..., 1] - asz[..., 1] / 2], -1)
+    return (torch.sigmoid(-((d.abs() - (sz + asz) / 2).amax(-1)) / ES) * live).amax(-1)
+
+
+def aim(E, s, g):
+    B, x = len(E), [1] * (E.dim() - 3)
+    t = s["tgt"].clamp_min(0).view(B, *x, 1, 1).expand(*E.shape[:-2], 1, 2)
+    c = E.gather(-2, t)[..., 0, :]
+    c = torch.stack([c[..., 0], c[..., 1] - (s["top"].float() * s["sz"][torch.arange(B, device=E.device), s["tgt"].clamp_min(0), 1] / 2).view(B, *x)], -1)
+    return torch.where((s["tgt"] >= 0).view(B, *x, 1), c, g)
+
+
+def over(feet, air, s, E):
+    B = len(feet)
+    j, ar = s["tgt"].clamp_min(0), torch.arange(B, device=feet.device)
+    c, sz = E[ar, j], s["sz"][ar, j]
+    top = c[:, 1] - sz[:, 1] / 2
+    return (s["tgt"] >= 0) & s["top"] & (air > 0.5) & ((feet[:, 0] - c[:, 0]).abs() <= sz[:, 0] / 2) & (feet[:, 1] <= top + sz[:, 1] / 4) & (feet[:, 1] >= top - 2 * s["asz"][:, 1])
 
 
 def family(nact):
@@ -40,25 +84,30 @@ def worth(out, m):
     return torch.stack([torch.maximum(u[..., 0], fade), h, torch.maximum(u[..., 2], GAMMA ** (H + 50) * hz[..., 2]), u[..., 3]], -1)
 
 
-def delayed(m, s0, b, cand, dl, foot, goal, P, ks, cost, parts=False):
+def delayed(m, s0, b, cand, dl, foot, goal, P, ks, cost, parts=False, ent=None):
     B, N = dl.shape
     L, z = int(dl.max()), torch.zeros(B, 1, device=s0.device)
     hs, ph, pf = s0[:, None], z, z
     if L:
         hp = m.roll(s0, m.start_pad.expand(B, L, -1))
         e = torch.sigmoid(m.ev(hp).float())
-        hs, ph, pf = torch.cat([s0[:, None], hp.to(s0.dtype)], 1), torch.cat([z, e[..., 4].cummax(1).values], 1), torch.cat([z, e[..., 3].cummax(1).values], 1)
+        eh = e[..., 4] if ent is None else torch.maximum(e[..., 4], touch(foot[:, None] + m.dyn.out(hp).float()[..., :2], ent["E"][:, :L], ent))
+        hs, ph, pf = torch.cat([s0[:, None], hp.to(s0.dtype)], 1), torch.cat([z, eh.cummax(1).values], 1), torch.cat([z, e[..., 3].cummax(1).values], 1)
     st = hs.gather(1, dl[..., None].expand(-1, -1, hs.shape[-1]))
     h = m.roll(st.flatten(0, 1), cand.flatten(0, 1))
     T = h.shape[1]
     o, ev = m.dyn.out(h).float().view(B, N, T, 3), m.ev(h).float().view(B, N, T, 5)
     stand, f, g = ev[..., :3].softmax(-1)[..., 0], foot[:, None, None], goal[:, None, None]
+    c = torch.zeros_like(stand)
+    if ent is not None:
+        Et = ent["E"][torch.arange(B, device=dl.device)[:, None, None], dl[..., None] + torch.arange(T, device=dl.device)]
+        c, g = touch(f + o[..., :2], Et, ent), aim(Et, ent, g.expand(-1, N, T, -1))
     dist = stand * (f + o[..., :2] - g).norm(dim=-1) + (1 - stand) * (f - g).norm(dim=-1)
     k = torch.as_tensor(ks, device=dl.device)
     gc = (dist[..., k] + cost * (dl[..., None] + k + 1).float()).min(-1).values + dist[..., -1]
     bs = b[:, None].expand(-1, N, -1).flatten(0, 1)
     out = {"u": m.value(h[:, -1], bs).float().view(B, N, -1), "hz": m.horizon(h[:, -1], bs).float().view(B, N, -1),
-           "hit": torch.maximum(ph.gather(1, dl)[..., None], torch.sigmoid(ev[..., 4])), "fade": torch.maximum(pf.gather(1, dl)[..., None], torch.sigmoid(ev[..., 3]))}
+           "hit": torch.maximum(torch.maximum(ph.gather(1, dl)[..., None], torch.sigmoid(ev[..., 4])), c), "fade": torch.maximum(pf.gather(1, dl)[..., None], torch.sigmoid(ev[..., 3]))}
     r = torch.as_tensor(P, device=dl.device, dtype=torch.float32)[:, None] * worth(out, m)
     return torch.cat([gc[..., None], r], -1) if parts else gc + r.sum(-1)
 
@@ -140,7 +189,7 @@ def checksum(futs):
 
 
 class Scorer:
-    def __init__(self, n, factors, buttons, act, run, seed=0, xp=0.3, arms=("C",), model=None, tick=0, structured=48, ctx=150, path=None, xmodel=None, xpath=None, cmodel=None, cpath=None, ret=60.0, prop=0, phead=None, ptwin=None, timing=(), tk=16, tmargin=0.0, tterms=(0, 1, 2)):
+    def __init__(self, n, factors, buttons, act, run, seed=0, xp=0.3, arms=("C",), model=None, tick=0, structured=48, ctx=150, path=None, xmodel=None, xpath=None, cmodel=None, cpath=None, ret=60.0, prop=0, phead=None, ptwin=None, timing=(), tk=16, tmargin=0.0, tterms=(0, 1, 2), ents=False, strike=False):
         self.n, self.factors, self.xp, self.tick, self.m, self.run = n, list(factors), xp, tick, structured, Path(run)
         self.live = Belief(model, path, ctx)
         self.xb = self.live if xpath is None or xpath == path else Belief(xmodel, xpath, ctx)
@@ -173,6 +222,10 @@ class Scorer:
         self.tarms, self.tk, self.tmargin, self.tterms, self.hc, self.hd, self.tw, self.trows = set(timing), tk, tmargin, np.isin(np.arange(4), tterms).astype(np.float32), [None] * n, np.zeros(n, int), np.zeros(n, int), []
         if self.tarms:
             self.stats |= {"timing_plans": 0, "timing_holds": 0, "timing_go": 0, "timing_wait_ticks": 0, "timing_broken": 0}
+        self.ents, self.strike, self.ent, self.buttons, self.at = ents, strike, None, list(buttons), None
+        self.tgt, self.top, self.sk, self.lastsk = np.zeros(n, np.int64), np.zeros(n, bool), [None] * n, np.full(n, -10 ** 9)
+        if strike:
+            self.stats |= {"strike_checks": 0, "strikes": 0}
         self.prow = np.dtype([("tick", "<i4"), ("i", "<i2"), ("pick", "<i2"), ("chunk", "i1", (H, len(factors)))])
         if prop:
             self.stats |= {"prop_plans": 0, "prop_picks": 0}
@@ -334,6 +387,14 @@ class Scorer:
                       "ret_known": len(known), "ret_default": dflt, "P_d": float(np.median(P[:, 0])), "P_h": float(np.median(P[:, 1])), "P_dl": float(np.median(P[:, 2])), "P_m": float(np.median(P[:, 3]))})
         return P
 
+    def see(self, ent):
+        self.ent = None if ent is None else torch.as_tensor(np.asarray(ent, np.float32))
+
+    def scene(self, m, s0, b, ids, n):
+        if not self.ents or self.ent is None:
+            return None
+        return scene(m, s0, b, self.ent[ids].to(s0.device), self.tgt[ids], self.top[ids], n)
+
     def risk(self, idx, tok3, prev, foot3, futs, d):
         for arm, name, bel in (("V", "live", self.live), ("W", "control", self.ctl)):
             J = [j for j, i in enumerate(idx) if self.arm[i] == arm]
@@ -345,7 +406,11 @@ class Scorer:
                 continue
             jt = torch.as_tensor(J, device=dev)
             with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=futs.is_cuda):
-                out = bel.model.predict(tok3[jt], prev[jt], foot3[jt], futs[jt], bel.state(ids, dev))
+                b = bel.state(ids, dev)
+                out = bel.model.predict(tok3[jt], prev[jt], foot3[jt], futs[jt], b)
+                if self.ents and self.ent is not None:
+                    sc = self.scene(bel.model, bel.model.start(bel.model.embed(tok3[jt], prev[jt], foot3[jt]), b), b, ids, futs.shape[2])
+                    out["hit"] = torch.maximum(out["hit"].float(), touch(out["pix"].float(), sc["E"][:, None], sc))
             r = (torch.as_tensor(P, device=dev)[:, None] * worth({k: v.float() for k, v in out.items() if k in ("u", "hz", "hit", "fade")}, bel.model)).sum(-1)
             d[jt] = d[jt] + r.to(d.dtype)
             self.stats["risk_plans"] += len(J)
@@ -357,7 +422,7 @@ class Scorer:
         if own:
             jt = torch.as_tensor(own, device=d.device)
             futs[jt, a:a + self.m] = self.raw[jt]
-        self.sum[idx], self.futs = self.check(futs).cpu().numpy(), futs
+        self.sum[idx], self.futs, self.at = self.check(futs).cpu().numpy(), futs, (idx, tok3, prev, foot3)
         g0 = d.clone()
         if self.model is not None:
             d = self.risk(idx, tok3, prev, foot3, futs, self.value(idx, tok3, prev, foot3, futs, self.crl(idx, tok3, prev, foot3, futs, d, goals), P))
@@ -414,7 +479,7 @@ class Scorer:
             with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=futs.is_cuda):
                 b = bel.state(ids, dev)
                 s0 = m.start(m.embed(tok3[jt], prev[jt], foot3[jt]), b)
-                c = delayed(m, s0, b, cand[torch.arange(len(J), device=dev)[:, None], ci], dl, foot3[jt, -1, :2].float(), goals[jt].float(), self.prices(name, bel, ids) * self.tterms, self.plan.ks, self.plan.cost)
+                c = delayed(m, s0, b, cand[torch.arange(len(J), device=dev)[:, None], ci], dl, foot3[jt, -1, :2].float(), goals[jt].float(), self.prices(name, bel, ids) * self.tterms, self.plan.ks, self.plan.cost, ent=self.scene(m, s0, b, ids, int(dl.max()) + H))
             hm = torch.as_tensor(held, device=dev)[:, None]
             c = torch.where(hm & (dl > torch.as_tensor(self.hd[ids], device=dev)[:, None]), float("inf"), c)
             if any(held):
@@ -465,6 +530,8 @@ class Scorer:
         for i, _ in plan.forced:
             self.eleft[i] = plan.commit
         self.pick[idx] = b.cpu().numpy()
+        if self.strike:
+            self.hit(idx, b)
         S = self.futs.shape[1]
         for j, i in enumerate(idx):
             if self.pon[i] and S - 1 - self.prop <= self.pick[i] < S - 1:
@@ -485,6 +552,37 @@ class Scorer:
         self.forced[idx] = on
         self.eleft[idx] -= on
 
+    def hit(self, idx, b):
+        J = [j for j, i in enumerate(idx) if self.sk[i] is not None and self.top[i] and self.tgt[i] > 0 and self.tick - self.lastsk[i] >= 15 and not self.rk[i]]
+        if not J or self.ent is None or self.at is None or list(self.at[0]) != list(idx):
+            return
+        _, tok3, prev, foot3 = self.at
+        for name, bel in (("live", self.live), ("control", self.ctl)):
+            K = [j for j in J if (self.arm[idx[j]] == "W") == (name == "control")]
+            if not K or bel is None or bel.model is None:
+                continue
+            m, ids, dev = bel.model, [idx[j] for j in K], self.futs.device
+            jt = torch.as_tensor(K, device=dev)
+            c = self.futs[jt, b[jt]]
+            with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=c.is_cuda):
+                bb = bel.state(ids, dev)
+                s0 = m.start(m.embed(tok3[jt], prev[jt], foot3[jt]), bb)
+                h = m.roll(s0, c)
+                o, ev = m.dyn.out(h).float(), m.ev(h).float()
+                sc = scene(m, s0, bb, self.ent[ids].to(dev), self.tgt[ids], self.top[ids], 2)
+            feet, air = foot3[jt, -1, :2].float() + o[:, 1, :2], ev[:, 1, :3].softmax(-1)[:, 1]
+            ok = over(feet, air, sc, sc["E"][:, 1]).cpu().numpy()
+            self.stats["strike_checks"] += len(K)
+            for q, (j, i) in enumerate(zip(K, ids)):
+                if not ok[q]:
+                    continue
+                c = self.futs[j, b[j]]
+                c[:2, 0], c[:2, 1:] = self.factors[0] // 2, 0
+                c[:2, self.sk[i]] = 1
+                self.lastsk[i], self.rc[i], self.rl[i], self.rp[i], self.rk[i], self.ra[i] = self.tick, c.clone(), 2, 0, COMMIT, 0
+                self.stats["strikes"] += 1
+                self.log({"kind": "strike", "env": int(i), "tick": int(self.tick), "wp": self.wp[i], "entity": int(self.tgt[i]), "feet": [round(float(x), 1) for x in feet[q]], "air": round(float(air[q]), 3), "arm": self.arm[i]})
+
     def note(self):
         if self.pvt is None:
             return
@@ -497,6 +595,13 @@ class Scorer:
                 i = ids[k]
                 c, self.lastpv[i] = int(self.pick[i]), self.tick
                 fh.write(json.dumps({"tick": int(self.tick), "env": int(i), "wp": self.wp[i], "row": c, "pv": float(p[c]), "max": float(p.max()), "med": float(np.median(p)), "score": float(q[c]), "smax": float(q.max())}) + "\n")
+
+    def keys(self, w):
+        if w is None:
+            return None
+        names = w.get("strike") or next((p["buttons"] for p in reversed(w.get("program") or []) if p.get("buttons")), None)
+        cols = [1 + self.buttons.index(x) for x in names or () if x in self.buttons]
+        return cols or None
 
     def log(self, row):
         with open(self.run / "experiments.jsonl", "a") as fh:
@@ -558,6 +663,9 @@ class Scorer:
         self.hn[np.asarray(done, bool)] = 0
         if wps is not None:
             self.wp = [w["id"] if w is not None and w.get("pads") is None else None for w in wps]
+            self.tgt[:] = [int(w.get("entity") or 0) if w is not None else 0 for w in wps]
+            self.top[:] = [w is not None and w.get("on") == "top" for w in wps]
+            self.sk = [self.keys(w) for w in wps]
             self.ret = [w.get("ret") if w is not None else None for w in wps]
         self.planned[:], self.forced[:], self.goal[:], self.pvon[:], self.pon[:], self.pchunk = False, False, 0, False, False, [None] * self.n
         self.tick = tick + 1
