@@ -7,7 +7,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from couch.agent.chain import CEIL, FLOOR
-from couch.agent.motor import ARRIVE, DEATH, ENTRY, EXIT, FADE, H, HIT, WET, Res, heat, layout, tokmap
+from couch.agent.motor import ARRIVE, DEALT, DEATH, ENTRY, EXIT, FADE, H, HIT, WET, Res, Store, heat, layout, tokmap
 
 
 def conv(i, o, s=1):
@@ -52,6 +52,32 @@ class Danger(nn.Module):
         return torch.sigmoid((self.net(x) + self.bias[None, :, None, None]).mean((2, 3)))
 
 
+class Dealt(nn.Module):
+    def __init__(self, w=128, heads=4, gap=10, th=0.5):
+        super().__init__()
+        self.eye = Hurt(w, heads)
+        self.head = nn.Sequential(nn.Linear(3 * w * (heads + 1), 256), nn.GELU(), nn.Dropout(0.2), nn.Linear(256, 1))
+        self.register_buffer("gap", torch.tensor(gap))
+        self.register_buffer("th", torch.tensor(th))
+
+    def feat(self, img):
+        return self.eye.feat(img)
+
+    def logit(self, fa, fb):
+        return self.head(torch.cat([fa, fb, fb - fa], 1))[:, 0]
+
+
+class Pulse:
+    def __init__(self, n, th, k=2, refr=20):
+        self.th, self.k, self.refr, self.run, self.last = th, k, refr, np.zeros(n, int), np.full(n, 10 ** 9)
+
+    def step(self, p, ok):
+        self.run = np.where((p >= self.th) & ok, self.run + 1, 0)
+        ev = (self.run == self.k) & (self.last >= self.refr)
+        self.last = np.where(ev, 0, self.last + 1)
+        return ev
+
+
 LV = np.array([8, 7, 7, 5, 3, 1, 0])
 
 
@@ -87,8 +113,10 @@ PAIR = dict(k=1, m=0, j=1, th=0.5, refr=15, w=0, alone=True, back=0, bands=False
 
 
 class Sense:
-    def __init__(self, hurt, danger, n, dev, gap=8, back=30):
-        self.hurt, self.danger, self.gap, self.back = hurt, danger, gap, back
+    def __init__(self, hurt, danger, n, dev, gap=8, back=30, dealer=None):
+        self.hurt, self.danger, self.gap, self.back, self.dealer = hurt, danger, gap, back, dealer
+        self.dring, self.dok, self.pd, self.dealts, self.dnow = None, None, torch.zeros(n, device=dev), 0, np.zeros(n, bool)
+        self.pulse = Pulse(n, float(dealer.th)) if dealer is not None else None
         self.bands = hurt.state[-1].out_features == 8
         self.dec = Hits(n) if self.bands else Hits(n, **PAIR)
         self.ring, self.t = None, 0
@@ -121,7 +149,24 @@ class Sense:
         self.hits += int(hit.sum())
         bits = np.where(self.dec.wrun >= 3, WET, 0).astype(np.uint8) | np.where(hit, HIT, 0).astype(np.uint8)
         self.risk = self.danger(tok3, foot3)
+        if self.dealer is not None:
+            bits |= np.where(self.deal(frames, dark, d), DEALT, 0).astype(np.uint8)
         return bits, self.meter.copy()
+
+    def deal(self, frames, dark, d):
+        f, g = self.dealer.feat(frames), int(self.dealer.gap) + 1
+        ok = torch.as_tensor(~dark, device=f.device)
+        if self.dring is None:
+            self.dring, self.dok = f[None].repeat(g, 1, 1), ok[None].repeat(g, 1)
+        self.dring, self.dok = torch.cat([self.dring[1:], f[None]]), torch.cat([self.dok[1:], ok[None]])
+        self.dring[:, d], self.dok[:, d] = f[d], False
+        self.pd = torch.sigmoid(self.dealer.logit(self.dring[0], self.dring[-1]))
+        self.dnow = self.pulse.step(self.pd.float().cpu().numpy(), self.dok.all(0).cpu().numpy())
+        self.dealts += int(self.dnow.sum())
+        return self.dnow
+
+    def dealt(self, i):
+        return bool(self.dnow[i])
 
     def died(self, i):
         return bool(self.low[i]) if self.bands else None
@@ -135,13 +180,20 @@ def outcome(why, low):
     return 0
 
 
-def load(hurt_path, danger_path, n, dev):
+def load_dealt(path, dev):
+    sd = torch.load(path, map_location=dev)
+    m = Dealt(gap=int(sd["gap"]), th=float(sd["th"])).to(dev).eval()
+    m.load_state_dict(sd)
+    return m
+
+
+def load(hurt_path, danger_path, n, dev, dealt_path=""):
     sd = torch.load(hurt_path, map_location=dev)
     h, g = Hurt(classes=sd["state.3.weight"].shape[0]).to(dev).eval(), Danger().to(dev).eval()
     sd.setdefault("wetok", torch.zeros(()))
     h.load_state_dict(sd)
     g.load_state_dict(torch.load(danger_path, map_location=dev))
-    return Sense(h, g, n, dev)
+    return Sense(h, g, n, dev, dealer=load_dealt(dealt_path, dev) if dealt_path else None)
 
 
 def chain_rows(path, tick, kinds=("enter", "leave")):
@@ -185,7 +237,7 @@ def backfill(run):
     meta = json.load(open(root / "meta.json"))
     n, cols = meta["n"], layout(meta["factors"])
     tick = np.fromfile(root / "tick.bin", np.int64)
-    R = min((root / f"{c}.bin").stat().st_size // (n * np.dtype(dt).itemsize * int(np.prod(sh))) for c, (dt, sh) in cols.items() if c not in ("ev", "meter"))
+    R = min((root / f"{c}.bin").stat().st_size // (n * np.dtype(dt).itemsize * int(np.prod(sh))) for c, (dt, sh) in cols.items() if c not in Store.FILL)
     tick = tick[:R * n].reshape(R, n)[:, 0]
     ev, st = np.zeros((R, n), np.uint8), {"rows": int(R), "lost": 0}
     starts = np.r_[0, np.flatnonzero(np.diff(tick) != 1) + 1] if R else np.zeros(0, int)

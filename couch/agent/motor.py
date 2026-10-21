@@ -13,7 +13,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 H, CELL, CROP, PAD, BACK = 20, 16, 64, 40, 600
-HIT, DEATH, WET, FADE, EXIT, ENTRY, ARRIVE = 1, 2, 4, 8, 16, 32, 64
+HIT, DEATH, WET, FADE, EXIT, ENTRY, ARRIVE, DEALT = 1, 2, 4, 8, 16, 32, 64, 128
+MILESTONE = 1
 BINS = (10, 20, 40, 80, 160, 320, 640, 1280, 2560)
 YY, XX = torch.meshgrid(torch.arange(15), torch.arange(20), indexing="ij")
 GRID = torch.stack([XX.flatten() * CELL + 8, YY.flatten() * CELL + 8], -1).float()
@@ -644,12 +645,13 @@ def twohot(k, bins):
 
 def layout(factors):
     return {"tok": (np.int8, (15, 20, 64)), "foot": (np.float16, (5,)), "pad": (np.int8, (len(factors),)), "y": (np.float16, (len(Store.SLOTS), 2)), "flag": (np.uint8, ()), "count": (np.int16, (4,)), "tick": (np.int64, ()),
-            "ev": (np.uint8, ()), "meter": (np.uint8, ())}
+            "ev": (np.uint8, ()), "meter": (np.uint8, ()), "ms": (np.uint8, ())}
 
 
 class Store:
     SLOTS = (4, 9, 14, 19)
-    FILL = {"ev": 0, "meter": 255}
+    FILL = {"ev": 0, "meter": 255, "ms": 0}
+    MARK = ("ev", "ms")
 
     def __init__(self, root, n, factors, stride=1):
         self.root, self.n, self.stride, self.K = Path(root), n, stride, H
@@ -670,13 +672,13 @@ class Store:
                     fh.write(np.full((base - have[c]) * size[c], v, np.uint8).tobytes())
                 have[c] = base
         self.rows, self.counts = min(have.values()), collections.deque(maxlen=H + 1)
-        self.evq, self.meters, self.now, self.clamps = collections.deque(maxlen=H + 1), collections.deque(maxlen=H + 1), np.zeros(n, np.uint8), 0
+        self.q, self.meters, self.now, self.clamps = {c: collections.deque(maxlen=H + 1) for c in self.MARK}, collections.deque(maxlen=H + 1), {c: np.zeros(n, np.uint8) for c in self.MARK}, 0
         for c in self.cols:
             if have[c] > self.rows:
                 with open(self.root / f"{c}.bin", "r+b") as fh:
                     fh.truncate(self.rows * size[c])
         self.fh = {c: open(self.root / f"{c}.bin", "ab") for c in self.cols}
-        self.evfd, self.hist = os.open(self.root / "ev.bin", os.O_RDWR), collections.deque(maxlen=BACK)
+        self.fd, self.hist = {c: os.open(self.root / f"{c}.bin", os.O_RDWR) for c in self.MARK}, collections.deque(maxlen=5 * BACK)
 
     def add(self, **cols):
         for c, (dt, shape) in self.cols.items():
@@ -686,35 +688,36 @@ class Store:
             f.flush()
         self.rows += 1
 
-    def mark(self, i, back, bit):
-        back = max(int(back), 0)
+    def mark(self, i, back, bit, col="ev"):
+        back, q = max(int(back), 0), self.q[col]
         j = back - H - 1
-        if len(self.evq) > H and 0 <= j < len(self.hist) and self.hist[-1 - j] >= 0:
+        if len(q) > H and 0 <= j < len(self.hist) and self.hist[-1 - j] >= 0:
             off = self.hist[-1 - j] * self.n + i
-            os.pwrite(self.evfd, bytes([os.pread(self.evfd, 1, off)[0] | bit]), off)
+            os.pwrite(self.fd[col], bytes([os.pread(self.fd[col], 1, off)[0] | bit]), off)
             return
-        b = min(back, H, len(self.evq))
+        b = min(back, H, len(q))
         self.clamps += b != back
         if b == 0:
-            self.now[i] |= bit
+            self.now[col][i] |= bit
         else:
-            self.evq[-b][i] |= bit
+            q[-b][i] |= bit
 
-    def step(self, labels, count=None, tick=0, ev=None, meter=None):
+    def step(self, labels, count=None, tick=0, ev=None, meter=None, ms=None):
         self.counts.append(np.full((self.n, 4), -1) if count is None else np.asarray(count))
-        self.evq.append(self.now | (0 if ev is None else np.asarray(ev, np.uint8)))
+        for c, x in (("ev", ev), ("ms", ms)):
+            self.q[c].append(self.now[c] | (0 if x is None else np.asarray(x, np.uint8)))
+            self.now[c] = np.zeros(self.n, np.uint8)
         self.meters.append(np.full(self.n, 255, np.uint8) if meter is None else np.asarray(meter, np.uint8))
-        self.now = np.zeros(self.n, np.uint8)
         t0 = labels.t - 1 - self.K
         if t0 < 0 or t0 % self.stride:
-            if len(self.evq) > H:
+            if len(self.q["ev"]) > H:
                 self.hist.append(-1)
             return
         s = t0 % labels.R
         y = labels.y[s][:, list(self.SLOTS)].cpu().numpy()
         self.add(tok=labels.tok[:, s].cpu().numpy(), foot=labels.foot[s].cpu().numpy(), pad=labels.pad[s].cpu().numpy(), y=np.nan_to_num(y, nan=np.inf),
                  flag=labels.done[s].cpu().numpy().astype(np.uint8), count=self.counts[0], tick=np.full(self.n, tick - self.K),
-                 ev=self.evq[0], meter=self.meters[0])
+                 ev=self.q["ev"][0], meter=self.meters[0], ms=self.q["ms"][0])
         self.hist.append(self.rows - 1)
 
     def view(self, c):
@@ -725,7 +728,8 @@ class Store:
     def close(self):
         for f in self.fh.values():
             f.close()
-        os.close(self.evfd)
+        for fd in self.fd.values():
+            os.close(fd)
 
 
 class Study(threading.Thread):

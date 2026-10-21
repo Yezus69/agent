@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from couch.agent.motor import BACK, DEATH, ENTRY, EXIT, FADE, HIT
+from couch.agent.motor import BACK, DEALT, DEATH, ENTRY, EXIT, FADE, HIT, MILESTONE
 from couch.agent.novelty import jpeg
 from couch.agent.player import ONTOP, words
 from couch.agent.sense import HIT, outcome as cut
@@ -328,7 +328,7 @@ def outcome_log(run, store, rows):
     with open(run / "events.jsonl", "a") as fh:
         for env, kind, bit, tick, back in rows:
             if store is not None and hasattr(store, "mark"):
-                store.mark(env, back, bit)
+                store.mark(env, back, bit, "ms" if kind == "milestone" else "ev")
             fh.write(json.dumps({"tick": tick - back, "row_tick": tick - back, "seen": tick, "env": env, "kind": kind}) + "\n")
 
 
@@ -420,7 +420,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
     same = pointer.same if hasattr(pointer, "same") else (lambda a, b: a == b)
     tk, tlive, tarmt, tpend, tsig, tdead = [None] * n, np.zeros(n, bool), np.full(n, -1), [None] * n, [None] * n, np.zeros(n, bool)
     tpt, tptv, trd, trdi = torch.zeros(n, 2, device=dev), np.zeros(n, bool), np.full(n, -10 ** 9), [None] * n
-    okat, chk = np.full(n, -10 ** 9), np.full(n, -10 ** 9)
+    okat, chk, mtick = np.full(n, -10 ** 9), np.full(n, -10 ** 9), np.full(n, -10 ** 9)
     claims, dark, evt, flo, tptat = {}, np.zeros(n, int), np.full(n, -10 ** 9), np.full(n, -10 ** 9), np.zeros(n, int)
     abz = [1 + names.index(b) for b in ("A", "B", "Z") if b in names]
     watchfades = trigger is not None or verifier is not None or bool(ask_floor)
@@ -428,7 +428,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
         from couch.agent.trigger import features
         stats |= {"armed": 0, "fired": 0}
     if verifier is not None:
-        stats |= {"claims": 0, "verified": 0, "verified_stars": 0}
+        stats |= {"claims": 0, "verified": 0, "verified_stars": 0, "milestones": 0}
     if ask_floor:
         stats["floored"] = 0
 
@@ -810,7 +810,13 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     hit = (sev & HIT) > 0
                     with open(run / "sense.bin", "ab") as fh:
                         fh.write(np.stack([(sense.p * 255).byte().cpu().numpy(), (sense.risk[:, 2] * 255).clamp(0, 255).byte().cpu().numpy()], 1).tobytes())
-                    outcome_log(run, store, [(int(i), "hit", HIT, tick, 0) for i in np.flatnonzero(hit)])
+                    dealt = (sev & DEALT) > 0
+                    outcome_log(run, store, [(int(i), "hit", HIT, tick, 0) for i in np.flatnonzero(hit)] + [(int(i), "dealt", DEALT, tick, 0) for i in np.flatnonzero(dealt)])
+                    stats["dealt"] = sense.dealts
+                    for i in np.flatnonzero(dealt):
+                        if verifier is not None and getattr(pointer, "objective", "") and hasattr(pointer, "in_course") and pointer.in_course(i) and tick - mtick[i] >= 300:
+                            mtick[i] = tick
+                            claim(i, tick - 10, "milestone", pointer.objective, "", None, None, pointer.objective, None)
                     for i in np.flatnonzero(hit):
                         report(i, "Mario was hurt (the power meter dropped)")
                         attempt(i, intent[i], "hurt")
@@ -841,6 +847,9 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     for cid, i, kind, verdict, info in verifier.results():
                         c, yes, evt[i] = claims.pop(cid, None), verdict == "achieved", tick
                         stats["verified"] += int(yes)
+                        if yes and kind in ("star", "milestone") and isinstance(info, dict) and isinstance(info.get("tick"), int):
+                            stats["milestones"] += 1
+                            outcome_log(run, store, [(int(i), "milestone", MILESTONE, tick, max(tick - info["tick"], 0))])
                         tlog("verdict", i, cid=str(cid), claim=kind, verdict=verdict, info=str(info)[:300])
                         if c is None:
                             continue
