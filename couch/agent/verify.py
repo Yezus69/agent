@@ -140,6 +140,78 @@ def sheet(ims, secs, head, path, cols=5):
     cv2.imwrite(str(path), np.ascontiguousarray(out[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 80])
 
 
+class Bucket:
+    def __init__(self, per_min, clock=time.monotonic):
+        self.rate, self.size, self.clock = per_min / 60.0, max(1.0, per_min / 6.0), clock
+        self.level, self.t = self.size, clock()
+
+    def take(self, keep=0):
+        now = self.clock()
+        self.level, self.t = min(self.size, self.level + (now - self.t) * self.rate), now
+        if self.level < 1 + keep:
+            return False
+        self.level -= 1
+        return True
+
+
+KEEP = {"near": 2}
+LUNA_BASE = "You judge screenshots of a video game. Answer only with the requested JSON. Never run commands, never read or write files."
+
+
+class Luna:
+    def __init__(self, run, model="gpt-6-luna", cap=60, flight=6, timeout=20.0, client=None, clock=time.monotonic, every=600.0):
+        from couch.agent.player import CHECKS
+        self.run, self.timeout, self.flight, self.clock, self.every, self.schema = Path(run), timeout, flight, clock, every, CHECKS
+        self.s2 = client or S2(model=model, effort="low", instructions="Answer only with the requested JSON.", base=LUNA_BASE, workers=flight, limit=flight, timeout=timeout, max_weekly=99, log=str(self.run / "luna_s2.jsonl"))
+        self.bucket, self.pend, self.counts, self.secs, self.metered = Bucket(cap, clock), [], collections.Counter(), [], clock()
+        self.log = open(self.run / "luna.jsonl", "a")
+
+    def ask(self, kind, mid, body, tick, frame, text):
+        why = "flight" if len(self.pend) >= self.flight else "cool" if self.s2.cooling() else None if self.bucket.take(KEEP.get(kind, 0)) else "cap"
+        if why:
+            self.counts["skip"] += 1
+            with open(self.run / "events.jsonl", "a") as fh:
+                fh.write(json.dumps({"tick": int(tick), "env": int(body), "kind": "luna_skip", "check": kind, "why": why}) + "\n")
+            return False
+        self.pend.append((mid, kind, int(body), int(tick), self.clock(), self.s2.ask(text, [frame], schema=self.schema, key=f"{kind}:{mid}", timeout=self.timeout)))
+        self.counts["asks"] += 1
+        return True
+
+    def busy(self, kind, body):
+        return any(p[1] == kind and p[2] == body for p in self.pend)
+
+    def verdicts(self, kinds):
+        now, out, left = self.clock(), [], []
+        for p in self.pend:
+            mid, kind, body, tick, t0, f = p
+            if kind not in kinds or not (f.done() or now - t0 > self.timeout + 2):
+                left.append(p)
+                continue
+            try:
+                a = f.result() if f.done() else None
+            except Exception:
+                a = None
+            yes = bool(a["yes"]) if isinstance(a, dict) and "yes" in a else None
+            self.counts[{True: "yes", False: "no", None: "none"}[yes]] += 1
+            self.secs.append(now - t0)
+            self.log.write(json.dumps({"kind": kind, "mid": mid, "env": body, "tick": tick, "secs": round(now - t0, 2), "verdict": yes}) + "\n")
+            self.log.flush()
+            out.append((mid, kind, yes))
+        self.pend = left
+        return out
+
+    def stats(self):
+        if self.clock() - self.metered >= self.every:
+            self.metered = self.clock()
+            threading.Thread(target=self.s2.meter, daemon=True).start()
+        s = np.array(self.secs[-500:]) if self.secs else np.zeros(1)
+        return {f"luna_{k}": self.counts.get(k, 0) for k in ("asks", "yes", "no", "none", "skip")} | {"luna_p50": round(float(np.median(s)), 2), "luna_p90": round(float(np.percentile(s, 90)), 2), "s2_weekly": self.s2.weekly}
+
+    def close(self):
+        self.s2.close()
+        self.log.close()
+
+
 class Verifier:
     def __init__(self, run, n, cap_per_hour=300, model="gpt-6-luna", before=30, after=30, frames=13, client=None, life_cap=200, life_flight=6):
         self.run, self.n, self.cap, self.before, self.after, self.frames, self.life_cap = Path(run), n, cap_per_hour, before, after, frames, life_cap

@@ -12,7 +12,7 @@ import torch
 
 from couch.agent.motor import DEATH, ENTRY, EXIT, FADE, HIT, H
 from couch.agent.novelty import jpeg
-from couch.agent.player import words
+from couch.agent.player import ONTOP, words
 from couch.agent.sense import HIT, outcome as cut
 from couch.agent.policy import counters, start_pad
 from couch.agent.replay import store
@@ -350,7 +350,7 @@ def outcomes(pointer, tick, sense=None):
 
 
 def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, store=None, reader=None, study=None, ground=None, dodge=False, avoid=False, support=0.0, afloat=(), eps=0.0, jitter=0, harm=None, sense=None, keep=0.0, fast=0, student=None, starm=None, options=None, device="cuda", outcome=None,
-          trigger=None, verifier=None, ask_floor=0.0, checker=None, tick0=0, crl=None, brake=0.0, brake_arm=None, pgap=0):
+          trigger=None, verifier=None, ask_floor=0.0, checker=None, tick0=0, crl=None, brake=0.0, brake_arm=None, pgap=0, luna=None):
     from couch.agent.motor import Asks, Chunks, Planner, Program, Ring, onehot, subgoal
     run, dev, n = Path(run), torch.device(device), env.n
     run.mkdir(parents=True, exist_ok=True)
@@ -888,8 +888,16 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                                 b, t = (int(x) for x in mid.split(":"))
                                 okat[b] = t if yes else okat[b]
                                 stats["ontop_yes"] = stats.get("ontop_yes", 0) + int(bool(yes))
-                            for i in np.flatnonzero(spot & np.array([tk[i] is not None and tk[i][7] for i in range(n)]) & (tick - chk >= 15)):
-                                checker.ontop(f"{i}:{tick}", frames[i], tk[i][1] or intent[i] or "")
+                            for mid, _, yes in luna.verdicts(("ontop",)) if luna is not None else ():
+                                b = int(mid.split(":")[0])
+                                if yes is None and tk[b] is not None:
+                                    checker.ontop(f"{b}:{tick}", frames[b], tk[b][1] or intent[b] or "")
+                                okat[b] = tick if yes else okat[b]
+                                stats["ontop_yes"] = stats.get("ontop_yes", 0) + int(bool(yes))
+                            for i in np.flatnonzero(spot & np.array([tk[i] is not None and tk[i][7] and (luna is None or not luna.busy("ontop", i)) for i in range(n)]) & (tick - chk >= 15)):
+                                what = tk[i][1] or intent[i] or ""
+                                if luna is None or not luna.ask("ontop", f"{i}:{tick}", i, tick, frames[i], ONTOP.format(intent=what)):
+                                    checker.ontop(f"{i}:{tick}", frames[i], what)
                                 chk[i] = tick
                                 stats["ontop_asks"] = stats.get("ontop_asks", 0) + 1
                             spot = spot & ((tick - okat <= 15) | ~np.array([tk[i] is not None and tk[i][7] for i in range(n)]))
@@ -1069,6 +1077,8 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     row |= {"armed_now": int(tlive.sum())} | trigger.stats()
                 if verifier is not None:
                     row |= {"verify_" + k: v for k, v in verifier.cost().items()}
+                if luna is not None:
+                    row |= luna.stats()
                 if pointer is not None and hasattr(pointer, "stats"):
                     row |= pointer.stats()
                 if ground is not None:

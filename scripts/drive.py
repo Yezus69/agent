@@ -153,6 +153,8 @@ def main():
     ap.add_argument("--remap", type=float, default=0.0, help="controller remapping (lock-step fleet): each body plays under one of 48 mappings (8 stick-grid symmetries x 6 A/B/Z permutations) and draws a new one every this many seconds of game time; the agent chooses, logs and learns its own pads, the game receives the remapped pad; changes in <run>/maps.bin; 0 = off")
     ap.add_argument("--remap-held", default="", help="comma-separated bodies that draw only from the 8 held-out mappings (all other bodies never use them)")
     ap.add_argument("--brake", type=float, default=0.0, help="a body within this many px of a waypoint that has a program plans the hold objective toward it (stop there, buttons zeroed) instead of running past; 0 = off")
+    ap.add_argument("--luna", default="gpt-6-luna", help="the Codex model that confirms every state-changing local-VLM yes (chain arrival, NEAR brake hold) and alone judges the on-top check; none = the local VLM only")
+    ap.add_argument("--luna-cap", type=int, default=60, help="at most this many confirmation calls per minute (token bucket); an overflow is logged (events.jsonl luna_skip) and the local VLM's second look decides")
     ap.add_argument("--brake-near", type=int, default=0, help="with --brake and --arrive: the brake keys on the local VLM saying, every this many ticks, that the body is within a few steps of its current waypoint that has a program (not on the goal pixel's distance); 0 = the pixel rule")
     ap.add_argument("--arm-brake", default="all", help="bodies that brake: all, none, even, odd or a comma list")
     ap.add_argument("--gap", type=int, default=0, help="a chain waypoint's program with two or more button runs waits a random 0..gap neutral ticks after its first run, one draw per firing shared by every cycle (logged as delay what=gap)")
@@ -191,7 +193,7 @@ def main():
     buttons = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
     gpus = tuple(int(g) for g in a.gpus.split(","))
     env = RtFleet(a.envs, run / "sims", a.seed, tick_hz=a.hz, buttons=buttons, gpus=gpus) if a.rt else make(a.envs, run / "sims", a.seed, shards=min(8, a.envs), buttons=buttons, gpus=gpus)
-    s2 = route = ground = writer = outcome = trigger = verifier = practice = checker = None
+    s2 = route = ground = writer = outcome = trigger = verifier = practice = checker = luna = None
     try:
         tokens = Tokens().to(dev)
         tokens.load_state_dict({k[7:]: v for k, v in torch.load(a.tokens, map_location="cpu", weights_only=False)["net"].items() if k.startswith("tokens.")})
@@ -296,9 +298,14 @@ def main():
             trigger = Trigger(a.envs, run, dev, hazard=a.hazard, seed=a.seed)
             trigger.load()
             pointer.trigger = True
+        if a.luna != "none" and (checker is not None or getattr(pointer, "arrive", None) is not None):
+            from couch.agent.verify import Luna
+            luna = Luna(run, a.luna, a.luna_cap)
+            if getattr(pointer, "arrive", None) is not None:
+                pointer.luna = luna
         if a.verify:
             from couch.agent.verify import Verifier
-            verifier = Verifier(run, a.envs, cap_per_hour=a.verify_cap, life_cap=a.life_cap)
+            verifier = Verifier(run, a.envs, cap_per_hour=a.verify_cap, life_cap=a.life_cap, model=a.luna if a.luna != "none" else "gpt-6-luna")
         if a.practice:
             assert a.chain and a.chain_mode == "student" and verifier is not None, "--practice needs --chain, --chain-mode student and --verify 1"
             from couch.agent.practice import Practice
@@ -325,7 +332,7 @@ def main():
         out = drive(env, run, a.minutes, tokens, foot, flow, dyn, pointer, labels, learner, seed=a.seed, film=a.film, hz=0.0 if a.rt else a.hz, watch=route, save=run / "dyn.pt" if a.learn and not a.study else None, still=bool(a.still),
                     store=store, reader=reader, study=study, ground=ground, dodge=bool(a.dodge), avoid=bool(a.avoid), samples=a.samples, support=a.support, afloat=tuple(b for b in a.afloat.split(",") if b), eps=a.eps, jitter=a.jitter, sense=sense, keep=a.keep, fast=a.fast, student=student, starm=starm, options=opts, device=a.device, outcome=outcome,
                     trigger=trigger, verifier=verifier, ask_floor=a.ask_floor, checker=checker, tick0=route.t, crl=crl,
-                    brake=a.brake, brake_arm=bodies(a.arm_brake, a.envs), pgap=a.gap)
+                    brake=a.brake, brake_arm=bodies(a.arm_brake, a.envs), pgap=a.gap, luna=luna)
         if pointer is not None:
             earlier = json.loads((run / "answers.json").read_text()) if (run / "answers.json").exists() else []
             json.dump(earlier + pointer.answers, open(run / "answers.json", "w"), default=str)
@@ -354,6 +361,8 @@ def main():
             practice.save()
         if verifier is not None:
             verifier.close()
+        if luna is not None:
+            luna.close()
 
 
 if __name__ == "__main__":

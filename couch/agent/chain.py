@@ -10,7 +10,7 @@ import torch
 import torch.nn.functional as F
 
 from couch.agent.motor import Chunks
-from couch.agent.player import Ledger, program
+from couch.agent.player import CHECK, NEAR, Ledger, program
 
 FLOOR, CEIL, RUN, RUN_WHITE, SETTLE, WINDOW = 24.0, 250.0, 5, 4, 5, 30
 SPAWN, MENU, SCENE, STEADY, CALM, STILL, HOLD, PUSH = 0.99, 0.95, 0.9, 0.995, 0.95, 0.97, 30, 0.935
@@ -129,6 +129,10 @@ ARRIVE = 30
 NEAR_HOLD = 30
 
 
+def shot_text(shot, prompt):
+    return shot[0], prompt.format(intent=shot[1])
+
+
 class ChainPointer:
     def __init__(self, chain_path, n, proposer, hw, words=None, spawn_ref=None, seed=0, log=None, arms=None, mode="student", student=None, player=None, buttons=(), factors=()):
         self.n, self.proposer, self.hw, self.words, self.mode, self.net, self.player = n, proposer, hw, words, mode, student, player
@@ -146,6 +150,7 @@ class ChainPointer:
             self.ledger = Ledger(self.run / "ledger.json") if self.run is not None else None
         self.tok3 = self.foot3 = self.frames = self.arrive = None
         self.confirm, self.near, self.close = {}, 0, np.full(n, -10 ** 9)
+        self.luna, self.shots, self.held, self.nq, self.mute = None, {}, np.zeros(n, bool), np.zeros(n, bool), np.full(n, -10 ** 9)
         self.emits, self.vec, self.limit, self.pool = [], {}, n, ThreadPoolExecutor(8)
         self.k, self.v, self.start, self.inside, self.entered = np.full(n, -1), np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool), np.zeros(n, bool)
         self.reach, self.busy, self.decided, self.sent, self.trying = [collections.deque(maxlen=3) for _ in range(n)], np.zeros(n, int), np.full(n, -10 ** 9), [None] * n, [None] * n
@@ -599,41 +604,74 @@ class ChainPointer:
             self.psaved = tick
         return out
 
+    def look(self, i, k, stage):
+        mid, ph = f"{i}:{k}:{self.tick}", self.wps[k]["arms"][self.v[i] if k == self.k[i] else 0]
+        self.arrive.check(mid, stage, self.frames[i], ph)
+        if self.luna is not None and stage != 1:
+            self.shots[mid] = (np.array(self.frames[i]), ph)
+
     def arrived(self):
         if self.arrive is None or self.frames is None:
             return
+        win = max(self.near + 5, NEAR_HOLD)
+        self.held &= self.tick - self.close <= win
         for mid, stage, yes in self.arrive.verdicts():
             i, k = (int(x) for x in mid.split(":")[:2])
+            shot = self.shots.pop(mid, None)
             self.counts[f"arrive{stage}_" + ("yes" if yes else "no")] += 1
             if stage == 2:
-                if self.inside[i] and self.k[i] == k and yes:
+                if self.inside[i] and self.k[i] == k and yes and self.tick >= self.mute[i]:
+                    if self.luna is not None and not self.held[i] and not self.nq[i] and shot is not None:
+                        self.nq[i] = self.luna.ask("near", mid, i, self.tick, *shot_text(shot, NEAR))
+                        self.held[i] = not self.nq[i]
                     self.close[i] = max(self.close[i], int(mid.split(":")[2]))
                 continue
             if not (yes and self.inside[i] and self.k[i] <= k < len(self.wps) and self.wps[k]["pads"] is None):
                 continue
             if stage == 0:
-                self.confirm[i] = (k, self.tick + 10)
+                lun = self.luna is not None and shot is not None and self.luna.ask("arrive", mid, i, self.tick, *shot_text(shot, CHECK))
+                self.confirm[i] = (k, 10 ** 18 if lun else self.tick + 10)
             else:
-                self.note("arrived", i, wp=self.wps[k]["id"], skip=int(k - self.k[i]), secs=(self.tick - self.start[i]) / 10)
-                while self.k[i] <= k:
-                    self.advance(i, "verified", self.k[i] == k)
+                self.reached(i, k)
+        for mid, kind, yes in self.luna.verdicts(("arrive", "near")) if self.luna is not None else ():
+            i, k = (int(x) for x in mid.split(":")[:2])
+            self.counts[f"luna_{kind}_" + {True: "yes", False: "no", None: "none"}[yes]] += 1
+            if kind == "near":
+                self.nq[i] = False
+                if yes is False and self.k[i] == k:
+                    self.close[i], self.held[i], self.mute[i] = -10 ** 9, False, self.tick + 100
+                    self.note("near_release", i, wp=self.wps[k]["id"])
+                else:
+                    self.held[i] = self.tick - self.close[i] <= win
+                continue
+            if self.confirm.get(i) != (k, 10 ** 18):
+                continue
+            del self.confirm[i]
+            if yes is None:
+                self.confirm[i] = (k, self.tick)
+            elif yes and self.inside[i] and self.k[i] <= k < len(self.wps) and self.wps[k]["pads"] is None:
+                self.reached(i, k)
         for i, (k, due) in list(self.confirm.items()):
             if self.tick >= due:
                 del self.confirm[i]
                 if self.inside[i] and self.k[i] <= k < len(self.wps):
-                    self.arrive.check(f"{i}:{k}:{self.tick}", 1, self.frames[i], self.wps[k]["arms"][self.v[i] if k == self.k[i] else 0])
+                    self.look(i, k, 1)
         due = self.inside & (self.owner == CHAIN) & ((self.tick + 7 * np.arange(self.n)) % ARRIVE == 0)
         for i in np.flatnonzero(due):
             if i in self.confirm or not 0 <= self.k[i] < len(self.wps) or self.wps[self.k[i]]["pads"] is not None:
                 continue
-            k = int(self.k[i]) + int((self.tick // ARRIVE + i) % 2 and self.k[i] + 1 < len(self.wps) and self.wps[self.k[i] + 1]["pads"] is None)
-            self.arrive.check(f"{i}:{k}:{self.tick}", 0, self.frames[i], self.wps[k]["arms"][self.v[i] if k == self.k[i] else 0])
+            self.look(i, int(self.k[i]) + int((self.tick // ARRIVE + i) % 2 and self.k[i] + 1 < len(self.wps) and self.wps[self.k[i] + 1]["pads"] is None), 0)
             self.counts["arrive_asks"] += 1
         if self.near:
             for i in np.flatnonzero(self.inside & (self.owner == CHAIN) & ((self.tick + 7 * np.arange(self.n)) % self.near == 0)):
-                if 0 <= self.k[i] < len(self.wps) and self.wps[self.k[i]]["pads"] is not None:
-                    self.arrive.check(f"{i}:{self.k[i]}:{self.tick}", 2, self.frames[i], self.wps[self.k[i]]["arms"][self.v[i]])
+                if 0 <= self.k[i] < len(self.wps) and self.wps[self.k[i]]["pads"] is not None and self.tick >= self.mute[i]:
+                    self.look(i, int(self.k[i]), 2)
                     self.counts["near_asks"] += 1
+
+    def reached(self, i, k):
+        self.note("arrived", i, wp=self.wps[k]["id"], skip=int(k - self.k[i]), secs=(self.tick - self.start[i]) / 10)
+        while self.k[i] <= k:
+            self.advance(i, "verified", self.k[i] == k)
 
     def nearby(self):
         return self.inside & (self.tick - self.close <= max(self.near + 5, NEAR_HOLD)) & np.array([0 <= k < len(self.wps) and self.wps[k]["pads"] is not None for k in self.k])
