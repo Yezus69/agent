@@ -16,15 +16,15 @@ def _funnel():
     return mod
 
 
-def _run(tmp, n=12, W=4, w=600, same=False):
+def _run(tmp, n=12, W=4, w=600, same=False, k=None):
     T = W * w
     lv, pos = np.full((T, n), 9, np.int16), np.zeros((T, n, 3), np.float32)
     hp, act = np.full((T, n), 0x880, np.int16), np.full((T, n), 0x0C400201, np.uint32)
     pos[:] = (-6558, 1000, 6464)
     for b in range(n):
         for j in range(W):
-            k = j + 1 if b % 2 == 0 or same else 1
-            for q in range(k):
+            c = k if k is not None else j + 1 if b % 2 == 0 or same else 1
+            for q in range(c):
                 s = j * w + 20 + q * 130
                 pos[s:s + 20, b] = (310, 950, 1920)
                 if b % 2 or same:
@@ -93,3 +93,35 @@ def test_cli_curve_and_watch_once(tmp_path):
                          capture_output=True, text=True, timeout=120)
     assert out.returncode == 0, out.stderr
     assert (tmp_path / "curve.json").exists() and (tmp_path / "funnel.json").exists()
+
+
+def test_frozen_lineage_vs_twin(tmp_path):
+    f = _funnel()
+    runs = {}
+    for lab, k in (("h0", 1), ("h1", 2), ("end", 3), ("twin", 1), ("aa1", 1), ("aa2", 1)):
+        (tmp_path / lab).mkdir()
+        _run(tmp_path / lab, k=k)
+        runs[lab] = tmp_path / lab
+    res, text = f.frozen([("h0", runs["h0"], 0), ("h1", runs["h1"], 1), ("end", runs["end"], 3)], ("twin", runs["twin"], 3), B=500, spot="spot", out=str(tmp_path / "frozen.json"))
+    ap = res["metrics"]["approach_ch"]
+    assert [ap["points"][k][2] for k in ("h0", "h1", "end", "twin")] == [48, 96, 144, 48]
+    assert ap["slope"][1][0] > 0 and ap["vs_twin"]["perm_p"] < 0.01 and ap["verdict"].startswith("learning shown")
+    assert (tmp_path / "frozen.txt").exists()
+    res, _ = f.frozen([("h0", runs["h0"], 0), ("aa1", runs["aa1"], 1), ("aa2", runs["aa2"], 3)], ("twin", runs["twin"], 3), B=500, spot="spot")
+    ap = res["metrics"]["approach_ch"]
+    assert ap["slope"][0] == 0 and ap["vs_twin"]["perm_p"] > 0.5 and ap["verdict"].startswith("not shown")
+
+
+def test_summary_sections(tmp_path):
+    f = _funnel()
+    for lab, k in (("run", None), ("a", 1), ("b", 2), ("t", 1)):
+        (tmp_path / lab).mkdir()
+        w = _run(tmp_path / lab, k=k)
+    f.curve([tmp_path / "run"], hours=w / f.HOUR, B=200, spot="spot", out=str(tmp_path / "curve_run.json"))
+    f.frozen([("h0", tmp_path / "a", 0), ("F_end", tmp_path / "b", 2)], ("Fs_end", tmp_path / "t", 2), B=200, spot="spot", out=str(tmp_path / "frozen.json"))
+    py = os.environ.get("PY", "/home/yezus/venvs/gpu/bin/python")
+    out = subprocess.run([py, str(ROOT / "scripts" / "s4_summary.py"), "--dir", str(tmp_path), "--runs", "a", "--spot", str(tmp_path / "curve_run.json"), "--frozen", str(tmp_path / "frozen.json")],
+                         capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr
+    md = (tmp_path / "SUMMARY.md").read_text()
+    assert "arm V (the full agent) vs arm W" in md and "| approach_ch * |" in md and "Frozen checkpoints of the lineage" in md and "learning shown" in md

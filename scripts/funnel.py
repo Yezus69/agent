@@ -634,8 +634,8 @@ def grid(E, m, row0, T, n, w):
     return g, H
 
 
-def slope(y):
-    x = np.arange(y.shape[-1], dtype=float)
+def slope(y, x=None):
+    x = np.arange(y.shape[-1], dtype=float) if x is None else np.asarray(x, float)
     ok = np.isfinite(y)
     c = ok.sum(-1)
     xm = np.where(ok, x, 0).sum(-1) / np.maximum(c, 1)
@@ -716,9 +716,64 @@ def curve(runs, pair=None, hours=1.0, B=2000, spot=None, out=None, seed=0):
     return res, text
 
 
+def frozen(specs, twin=None, B=2000, spot=None, out=None, seed=0):
+    rng = np.random.default_rng(seed)
+    spot = spot or next((x["id"] for x in json.load(open(CHAIN))["waypoints"] if x.get("program")), None)
+    G = {}
+    for lab, run, h in list(specs) + ([twin] if twin else []):
+        t, m, E, n, row0, tel = score(run)
+        T = m["known"].shape[0]
+        E += spot_events(run, row0, T, n, m, tel, spot)
+        g, _ = grid(E, m, row0, T, n, row0 + T)
+        G[lab] = (g, n, h, str(run))
+    labs, x = [s[0] for s in specs], np.log1p([float(s[2]) for s in specs])
+    res = {"specs": [[s[0], str(s[1]), s[2]] for s in specs], "twin": None if twin is None else [twin[0], str(twin[1]), twin[2]], "x": "log(1+hours)", "boot": B, "spot": spot,
+           "definitions": {k: v[3] for k, v in SPOT_DEF.items()}, "course_h": {k: round(float(v[0]["course"].sum()), 3) for k, v in G.items()}, "metrics": {}}
+    f = lambda v: None if not np.isfinite(v) else round(float(v), 4)
+    L = [f"frozen checkpoints {', '.join(f'{k}@{v[2]}h ({v[1]} bodies, {res['course_h'][k]} course-h)' for k, v in G.items())}  spot {spot}  body bootstrap {B}, CI90, x = log(1+h)"]
+    for key in SPOT:
+        num, den, sign, txt = SPOT_DEF[key]
+        if not any(num in v[0] for v in G.values()) and num not in ("approach", "zone", "hd"):
+            continue
+        z = lambda g, k: g[k][0] if k in g else np.zeros(g["course"].shape[1])
+        row, rep = {"sign": sign, "primary": key in PRIMARY, "points": {}}, {}
+        for lab, (g, n, h, run) in G.items():
+            N, D = z(g, num), z(g, den)
+            i = rng.integers(0, n, (B, n))
+            rep[lab] = ratio(N[i].sum(1), D[i].sum(1))
+            row["points"][lab] = [f(ratio(N.sum(), D.sum())), ci(rep[lab]), round(float(N.sum()), 3), round(float(D.sum()), 3)]
+        est = np.array([row["points"][k][0] if row["points"][k][0] is not None else np.nan for k in labs])
+        row["slope"] = [f(slope(est[None], x)[0]), ci(slope(np.stack([rep[k] for k in labs], 1), x))] if len(labs) > 1 else None
+        if twin is not None:
+            a, b = labs[-1], twin[0]
+            Na, Da, Nb, Db = z(G[a][0], num), z(G[a][0], den), z(G[b][0], num), z(G[b][0], den)
+            Np, Dp, na = np.r_[Na, Nb], np.r_[Da, Db], len(Na)
+            perm = np.argsort(rng.random((B, len(Np))), 1)
+            null = ratio(Np[perm[:, :na]].sum(1), Dp[perm[:, :na]].sum(1)) - ratio(Np[perm[:, na:]].sum(1), Dp[perm[:, na:]].sum(1))
+            obs = ratio(Na.sum(), Da.sum()) - ratio(Nb.sum(), Db.sum())
+            p = None if not np.isfinite(obs) or not np.isfinite(null).any() else round(float(np.mean(np.abs(null[np.isfinite(null)]) >= abs(obs) - 1e-12)), 4)
+            row["vs_twin"] = {"pair": [a, b], "diff": f(obs), "ci90": ci(rep[a] - rep[b]), "perm_p": p}
+        al, sl, vt = 0.05 / len(PRIMARY), row["slope"], row.get("vs_twin")
+        good = lambda q: q is not None and (q[0] > 0 if sign > 0 else q[1] < 0)
+        nev = sum(row["points"][k][2] for k in row["points"])
+        row["verdict"] = ("no direction" if not sign else "secondary, no claim" if key not in PRIMARY else f"too few events ({nev:g}, need {MIN_EV})" if nev < MIN_EV
+                          else "learning shown: the frozen lineage improves with training hours and its end beats the twin" if sl and good(sl[1]) and vt and vt["perm_p"] is not None and vt["perm_p"] < al and good(vt["ci90"])
+                          else f"not shown (slope CI90 {sl and sl[1]}, end vs twin perm p {vt and vt['perm_p']}, alpha {al:.4f})")
+        res["metrics"][key] = row
+        L.append(f"{key}: {txt}  ({'higher' if sign > 0 else 'lower' if sign < 0 else 'no direction'} is better)")
+        L += [f"  {lab:>12} {'-' if v[0] is None else f'{v[0]:.3f}':>8} {str(v[1]):>22} n{v[2]:g} d{v[3]:g}" for lab, v in row["points"].items()]
+        L.append(f"  slope over log(1+h): {sl}" + ("" if vt is None else f"  {vt['pair'][0]} - {vt['pair'][1]} {vt['diff']} CI90 {vt['ci90']} perm p {vt['perm_p']}") + f": {row['verdict']}")
+    text = "\n".join(L)
+    if out:
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        json.dump(res, open(out, "w"), indent=1, default=lambda o: o.item() if hasattr(o, "item") else str(o))
+        Path(out).with_suffix(".txt").write_text(text + "\n")
+    return res, text
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("run", nargs="+")
+    ap.add_argument("run", nargs="*")
     ap.add_argument("--out", default="")
     ap.add_argument("--regions", type=int, default=0, help="1: hits+deaths per course-hour by course region, per arm (prefixed by run when several), written to --out (.json, default <first run>/regions.json)")
     ap.add_argument("--ref", default=None, help="--regions: reference group (default crl:C, else the first)")
@@ -734,11 +789,19 @@ def main():
     ap.add_argument("--curve", type=float, default=0, help="hours per window of the hard-spot learning curve per arm pair (curve.json/.txt; with --watch also every scoreboard); 0 = off")
     ap.add_argument("--pair", default="", help="--curve: the two groups compared, e.g. crl:V,crl:W (default crl:V,crl:W when present, else parity:even,parity:odd as an A/A control)")
     ap.add_argument("--spot", default="", help="--curve: the program waypoint id for own arrivals (default the first waypoint with a program in runs/s4/chain.json)")
+    ap.add_argument("--frozen", default="", help="label=run@hours,...: frozen checkpoints of one lineage in training-hour order; hard-spot metrics per run (one window) with body CI90 and the slope over log(1+h) (frozen.json)")
+    ap.add_argument("--twin", default="", help="--frozen: label=run@hours of the control twin, compared with the last --frozen run (body-label permutation p)")
     a = ap.parse_args()
     tr, state, k = [g for g in a.trainers.split(",") if g], {}, 0
     if a.regions:
         print(regions(a.run, a.ref, a.boot, [x for x in a.stores.split(",") if x], sorted(set(g for p in tr for g in glob.glob(p))), a.out or str(Path(a.run[0]) / "regions.json"))[1], flush=True)
         return
+    if a.frozen:
+        spec = lambda x: (x.split("=", 1)[0], x.split("=", 1)[1].rsplit("@", 1)[0], float(x.rsplit("@", 1)[1]))
+        print(frozen([spec(x) for x in a.frozen.split(",") if x], spec(a.twin) if a.twin else None, a.boot, a.spot or None, a.out or "frozen.json")[1], flush=True)
+        return
+    if not a.run:
+        ap.error("a run directory is required without --frozen")
     pair = tuple(a.pair.split(",")) if a.pair else None
     cpath = lambda: str(Path(a.out) if a.out.endswith(".json") else Path(a.out or a.run[0]) / "curve.json")
     if a.curve and not a.watch:
