@@ -11,13 +11,12 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.crl import CRL, KS, Source, roll, stores, take
+from couch.agent.crl import CRL, IMG, KS, Source, roll, stores, take
 from couch.agent.motor import DEATH, H, Chunks, onehot
 from couch.agent import scorer as SC
 from couch.agent.scorer import PX, ROW, Scorer
 from couch.agent.trigger import auc
 
-IMG = np.dtype([("root", "<u4"), ("row", "<i4"), ("body", "<i2"), ("chunk", "i1", (H, 9)), ("weight", "<f2")])
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
 F_ = [25] + [2] * 8
 CTX, DEALT, STOPS, BACK, HITW = 152, 128, (0, 2, 4, 7, 10, 14), 150, 30

@@ -134,11 +134,11 @@ class Scorer:
         self.stats |= {"pv_plans": 0, "pv_fallback": 0, "pv_nogoal": 0} if "P" in arms else {}
         self.stats |= {"risk_plans": 0} if {"V", "W"} & set(arms) else {}
         self.prop, self.phead, self.ptwin, self.pon, self.pchunk = prop, phead, ptwin, np.zeros(n, bool), [None] * n
-        self.parm = ["T" if ptwin is not None and i % 2 else "P" for i in range(n)]
+        self.parm = [("T" if ptwin is not None and i % 2 else "P") if phead is not None else ("W" if self.arm[i] == "W" else "V") for i in range(n)]
         self.prow = np.dtype([("tick", "<i4"), ("i", "<i2"), ("pick", "<i2"), ("chunk", "i1", (H, len(factors)))])
         if prop:
             self.stats |= {"prop_plans": 0, "prop_picks": 0}
-            json.dump({a: [i for i in range(n) if self.parm[i] == a] for a in ("P", "T")} | {"k": prop}, open(self.run / "prop_arms.json", "w"))
+            json.dump({a: [i for i in range(n) if self.parm[i] == a] for a in ("P", "T", "V", "W")} | {"k": prop}, open(self.run / "prop_arms.json", "w"))
 
     def chunk(self, m, k):
         dev = m.device
@@ -195,16 +195,17 @@ class Scorer:
 
     def propose(self, idx, tok3, prev, foot3, goals, futs):
         from couch.agent.crl import goalvec
-        m, dev, S = self.model, futs.device, futs.shape[1]
+        dev, S = futs.device, futs.shape[1]
         assert S - 1 - self.prop >= self.m + len(self.plan.stops)
-        with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=futs.is_cuda):
-            s = m.start(m.embed(tok3, prev, foot3), self.belief(idx, dev)).float()
         g = goalvec(foot3[:, -1].float(), goals.float())
-        for arm, head in (("P", self.phead), ("T", self.ptwin)):
+        for arm, head, bel in (("P", self.phead, self.live), ("T", self.ptwin, self.live), ("V", None, self.live), ("W", None, self.ctl)):
             J = [j for j, i in enumerate(idx) if self.parm[i] == arm]
+            head = head if head is not None or bel is None or bel.model is None else bel.model.prop
             if J and head is not None:
-                jt = torch.as_tensor(J, device=dev)
-                futs[jt, S - 1 - self.prop:S - 1] = head.sample(s[jt], g[jt], self.prop, self.gen[dev]).to(futs.dtype)
+                jt, m = torch.as_tensor(J, device=dev), bel.model
+                with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=futs.is_cuda):
+                    s = m.start(m.embed(tok3[jt], prev[jt], foot3[jt]), bel.state([idx[j] for j in J], dev)).float()
+                futs[jt, S - 1 - self.prop:S - 1] = head.sample(s, g[jt], self.prop, self.gen[dev]).to(futs.dtype)
                 self.pon[[idx[j] for j in J]] = True
                 self.stats["prop_plans"] += len(J)
 

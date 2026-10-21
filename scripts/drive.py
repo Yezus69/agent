@@ -149,8 +149,8 @@ def main():
     ap.add_argument("--crl-arms", default="K,S,C", help="arms by body index modulo their count: K (CRL), S (CRL with each candidate's buttons from another candidate), C (the Dyn planner), P (on a chain waypoint without a program: the candidate with the highest predicted value of reaching that waypoint minus half its predicted hit and fade risk, committed like K; needs a --crl checkpoint with goals and a pv head, otherwise C; pv.jsonl), V (C plus the priced risk of a death and a hit from the CRL u/fade/hit heads), W (V with the --crl-control model)")
     ap.add_argument("--crl-control", default="", help="arm W: a second CRL checkpoint (the shuffled-outcome twin) priced like arm V, with its own belief ring and hot reload")
     ap.add_argument("--crl-ret", type=float, default=60.0, help="arms V/W: seconds a death costs when no waypoint reports its own measured return cost ('ret') yet; the price of a death is 30 px per second of it, of a hit p_dh times that")
-    ap.add_argument("--prop", type=int, default=0, help="candidates per pool sampled from the proposal head (--prop-head) in place of the last random rows before the warm row; plan.bin flag PROP, the picked proposal goes to <run>/prop.bin; needs --crl (the frozen CRL the head was trained on)")
-    ap.add_argument("--prop-head", default="", help="a proposal head checkpoint (scripts/prop_gate.py prop_P.pt)")
+    ap.add_argument("--prop", type=int, default=0, help="candidates per pool sampled from the proposal head (--prop-head) in place of the last random rows before the warm row; plan.bin flag PROP, the picked proposal goes to <run>/prop.bin; needs --crl; without --prop-head each body samples from its own lineage's head inside the CRL (arm W bodies from --crl-control), trained by crl_train on its arm's planned rows and imagined.bin, hot-reloaded with the model")
+    ap.add_argument("--prop-head", default="", help="optional override: a frozen proposal head checkpoint (scripts/prop_gate.py prop_P.pt), bound to the frozen --crl it was trained on")
     ap.add_argument("--prop-twin", default="", help="the control twin head (prop_T.pt): odd bodies sample from it, even bodies from --prop-head (prop_arms.json)")
     ap.add_argument("--xp-model", default="", help="the CRL checkpoint whose ensemble spread chooses the experiments of arm A (default: the --crl model); hot-reloaded when the file changes, with its own belief ring")
     ap.add_argument("--xp", type=float, default=0.0, help="probability that a standing body blocked 15-80 px from its target runs one structured button-timing chunk (logged in experiments.jsonl and plan.bin); with --crl or --xp > 0 every pool holds 48 structured candidates and is logged per tick in <run>/plan.bin")
@@ -331,8 +331,8 @@ def main():
         if a.crl or a.xp:
             from couch.agent.scorer import Scorer
             from couch.agent.crl import CRL, Prop
-            if a.prop and not (a.crl and a.prop_head):
-                raise ValueError("--prop needs --crl and --prop-head")
+            if a.prop and not a.crl:
+                raise ValueError("--prop needs --crl")
             xpath = a.xp_model or a.crl or None
             crl = Scorer(a.envs, env.factors, buttons, [b for b in buttons if not b.startswith("C_") and b != "START"], run, a.seed, a.xp, tuple(a.crl_arms.split(",")) if a.crl else ("C",), CRL.load(a.crl, dev) if a.crl else None, route.t,
                          path=a.crl or None, xmodel=CRL.load(xpath, dev) if xpath and xpath != a.crl and Path(xpath).exists() else None, xpath=xpath, cmodel=CRL.load(a.crl_control, dev) if a.crl_control else None, cpath=a.crl_control or None, ret=a.crl_ret,
