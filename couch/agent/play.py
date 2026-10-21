@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from couch.agent.motor import DEATH, ENTRY, EXIT, FADE, HIT, H
+from couch.agent.motor import BACK, DEATH, ENTRY, EXIT, FADE, HIT
 from couch.agent.novelty import jpeg
 from couch.agent.player import ONTOP, words
 from couch.agent.sense import HIT, outcome as cut
@@ -341,7 +341,7 @@ def outcomes(pointer, tick, sense=None):
             why = "exit" if why == "exit" or t - pointer.exiting[env] <= 150 else "fade"
             bit = cut(why, None if sense is None else sense.died(env))
             if bit & DEATH:
-                rows.append((int(env), "death", bit, tick, int(min(H, tick - pointer.faded[env]))))
+                rows.append((int(env), "death", bit, tick, int(min(BACK, max(tick - pointer.faded[env], 0)))))
             else:
                 rows.append((int(env), "exit" if bit & EXIT else "fade", bit, tick, 0))
     if hasattr(pointer, "ended"):

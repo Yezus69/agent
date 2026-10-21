@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from couch.agent.motor import DEATH, ENTRY, EXIT, FADE, H, HIT, ARRIVE, Labels, Store
-from couch.agent.play import outcomes
+from couch.agent.play import outcome_log, outcomes
 
 FACT = [25] + [2] * 8
 
@@ -38,6 +38,64 @@ def test_back_dated_bit_lands_in_its_row_and_clamps_at_H(tmp_path):
     assert tick[np.flatnonzero(ev[:, 1] & DEATH), 1].tolist() == [53]
     assert tick[np.flatnonzero(ev[:, 0] & EXIT), 0].tolist() == [80 - H]
     assert st.clamps == 1 and int((ev > 0).sum()) == 3
+
+
+
+def test_a_bit_older_than_H_is_written_into_its_row_on_disk(tmp_path):
+    st = live(tmp_path / "store", 2, 160, [(1, 120, 45, DEATH), (0, 130, 21, HIT), (0, 140, 700, EXIT)])
+    ev, tick = st.view("ev"), st.view("tick")
+    assert tick[np.flatnonzero(ev[:, 1] & DEATH), 1].tolist() == [75]
+    assert tick[np.flatnonzero(ev[:, 0] & HIT), 0].tolist() == [109]
+    assert tick[np.flatnonzero(ev[:, 0] & EXIT), 0].tolist() == [140 - H]
+    assert st.clamps == 1 and int((ev > 0).sum()) == 3
+
+
+def test_live_death_is_dated_to_the_fade_onset_inside_the_course(tmp_path):
+    class P:
+        pass
+    n, died, onset, castle, seen = 2, 1000, 1033, 1037, 1074
+    p, run = P(), tmp_path
+    p.exiting, p.faded, p.ended = np.full(n, -10 ** 9), np.full(n, -10 ** 9), []
+    L = Labels(n, FACT, torch.device("cpu"), ring=64, k=20)
+    st = Store(run / "store", n, FACT)
+    tok3 = torch.zeros(n, 3, 15, 20, 64, dtype=torch.int8)
+    for t in range(900, 1200):
+        if t == onset:
+            p.faded[1] = t
+        if t == seen:
+            p.ended.append((1, "fade", t))
+        outcome_log(run, st, outcomes(p, t))
+        L.step(Shift(), tok3, None, torch.tensor([[160.0, 180.0, 1, 1, 0]]).repeat(n, 1), torch.zeros(n, 9, dtype=torch.long), torch.tensor([t == 900] * n))
+        st.step(L, tick=t)
+    st.close()
+    ev, tick = st.view("ev"), st.view("tick")
+    rows = [json.loads(x) for x in open(run / "events.jsonl")]
+    assert [(r["kind"], r["env"], r["tick"], r["seen"]) for r in rows] == [("death", 1, onset, seen)]
+    assert tick[np.flatnonzero(ev[:, 1] & DEATH), 1].tolist() == [onset] and died < onset < castle and seen - H > castle
+    assert st.clamps == 0 and int((ev > 0).sum()) == 1
+
+
+def test_study_sees_a_death_written_into_a_row_it_already_read(tmp_path):
+    from couch.agent.motor import Study
+    n = 2
+    L = Labels(n, FACT, torch.device("cpu"), ring=64, k=20)
+    st = Store(tmp_path / "store", n, FACT)
+    s = Study(torch.nn.Linear(1, 1), st, "cpu")
+    tok3 = torch.zeros(n, 3, 15, 20, 64, dtype=torch.int8)
+    for t in range(200):
+        if t == 120:
+            s.refresh()
+            assert s.rows == 100 and s.dead[-1].tolist() == [0, 0]
+        if t == 130:
+            st.mark(0, 45, DEATH)
+        L.step(Shift(), tok3, None, torch.tensor([[160.0, 180.0, 1, 1, 0]]).repeat(n, 1), torch.zeros(n, 9, dtype=torch.long), torch.tensor([t == 0] * n))
+        st.step(L, tick=t)
+    s.refresh()
+    st.close()
+    r = int(np.flatnonzero(st.view("ev")[:, 0] & DEATH)[0])
+    assert st.view("tick")[r, 0] == 85 and s.rows == 180 and st.clamps == 0
+    assert s.dead[r - 1].tolist() == [0, 0] and s.dead[r].tolist() == [1, 0] and s.dead[-1].tolist() == [1, 0]
+    assert s.ep[r, 0] == s.ep[r - 1, 0] and s.ep[r + 1, 0] == s.ep[r, 0] + 1 and s.ep[-1, 1] == s.ep[r, 1]
 
 
 def test_reopening_a_store_without_ev_keeps_every_row(tmp_path):
@@ -94,7 +152,7 @@ def test_fade_near_own_exit_is_exit_otherwise_death():
         def died(self, i):
             return i == 0
     p.exiting[:], p.exiting[2], p.ended = 1000, -10 ** 9, [(0, "exit", 1000), (1, "fade", 1000), (2, "fade", 1100)]
-    assert outcomes(p, 1100, S()) == [(0, "death", DEATH | FADE, 1100, 20), (1, "exit", EXIT | FADE, 1100, 0), (2, "fade", FADE, 1100, 0)]
+    assert outcomes(p, 1100, S()) == [(0, "death", DEATH | FADE, 1100, 140), (1, "exit", EXIT | FADE, 1100, 0), (2, "fade", FADE, 1100, 0)]
 
 
 def test_a_sense_lag_mismatch_is_skipped_and_logged(tmp_path, capsys):

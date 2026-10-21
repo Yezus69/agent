@@ -2,6 +2,7 @@ import collections
 import copy
 import json
 import math
+import os
 import threading
 import time
 from pathlib import Path
@@ -11,7 +12,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-H, CELL, CROP, PAD = 20, 16, 64, 40
+H, CELL, CROP, PAD, BACK = 20, 16, 64, 40, 600
 HIT, DEATH, WET, FADE, EXIT, ENTRY, ARRIVE = 1, 2, 4, 8, 16, 32, 64
 BINS = (10, 20, 40, 80, 160, 320, 640, 1280, 2560)
 YY, XX = torch.meshgrid(torch.arange(15), torch.arange(20), indexing="ij")
@@ -675,6 +676,7 @@ class Store:
                 with open(self.root / f"{c}.bin", "r+b") as fh:
                     fh.truncate(self.rows * size[c])
         self.fh = {c: open(self.root / f"{c}.bin", "ab") for c in self.cols}
+        self.evfd, self.hist = os.open(self.root / "ev.bin", os.O_RDWR), collections.deque(maxlen=BACK)
 
     def add(self, **cols):
         for c, (dt, shape) in self.cols.items():
@@ -685,7 +687,13 @@ class Store:
         self.rows += 1
 
     def mark(self, i, back, bit):
-        b = min(max(int(back), 0), H, len(self.evq))
+        back = max(int(back), 0)
+        j = back - H - 1
+        if len(self.evq) > H and 0 <= j < len(self.hist) and self.hist[-1 - j] >= 0:
+            off = self.hist[-1 - j] * self.n + i
+            os.pwrite(self.evfd, bytes([os.pread(self.evfd, 1, off)[0] | bit]), off)
+            return
+        b = min(back, H, len(self.evq))
         self.clamps += b != back
         if b == 0:
             self.now[i] |= bit
@@ -699,12 +707,15 @@ class Store:
         self.now = np.zeros(self.n, np.uint8)
         t0 = labels.t - 1 - self.K
         if t0 < 0 or t0 % self.stride:
+            if len(self.evq) > H:
+                self.hist.append(-1)
             return
         s = t0 % labels.R
         y = labels.y[s][:, list(self.SLOTS)].cpu().numpy()
         self.add(tok=labels.tok[:, s].cpu().numpy(), foot=labels.foot[s].cpu().numpy(), pad=labels.pad[s].cpu().numpy(), y=np.nan_to_num(y, nan=np.inf),
                  flag=labels.done[s].cpu().numpy().astype(np.uint8), count=self.counts[0], tick=np.full(self.n, tick - self.K),
                  ev=self.evq[0], meter=self.meters[0])
+        self.hist.append(self.rows - 1)
 
     def view(self, c):
         dt, shape = self.cols[c]
@@ -714,6 +725,7 @@ class Store:
     def close(self):
         for f in self.fh.values():
             f.close()
+        os.close(self.evfd)
 
 
 class Study(threading.Thread):
@@ -723,7 +735,7 @@ class Study(threading.Thread):
         self.live = copy.deepcopy(dyn).to(self.dev).train()
         self.opt = torch.optim.AdamW(self.live.parameters(), lr, weight_decay=0.05)
         self.lock, self.stop, self.batch, self.sync, self.steps, self.loss = threading.Lock(), False, batch, sync, 0, (0.0, 0.0, 0.0)
-        self.rows, self.ep, self.dead, self.cut = 0, np.zeros((0, store.n), np.int32), np.zeros((0, store.n), np.int32), np.zeros(store.n, bool)
+        self.rows, self.ep, self.dead = 0, np.zeros((0, store.n), np.int32), np.zeros((0, store.n), np.int32)
         self.scale = torch.linspace(8, 60, H, device=self.dev)[list(Store.SLOTS)]
         self.rng = np.random.default_rng(0)
 
@@ -732,11 +744,13 @@ class Study(threading.Thread):
         R = min(flag.shape[0], ev.shape[0])
         if R <= self.rows:
             return
-        f, e = np.asarray(flag[self.rows:R]).astype(bool), np.asarray(ev[self.rows:R])
+        s = max(self.rows - BACK, 0)
+        f, e = np.asarray(flag[s:R]).astype(bool), np.asarray(ev[max(s - 1, 0):R])
         term = (e & (DEATH | EXIT)) > 0
-        ep = np.cumsum(f | np.concatenate([self.cut[None], term[:-1]]), 0).astype(np.int32) + (self.ep[-1] if len(self.ep) else 0)
-        dead = np.cumsum((e & DEATH) > 0, 0).astype(np.int32) + (self.dead[-1] if len(self.dead) else 0)
-        self.ep, self.dead, self.rows, self.cut = np.concatenate([self.ep, ep]), np.concatenate([self.dead, dead]), R, term[-1]
+        cut = term[:-1] if s else np.concatenate([np.zeros((1, self.store.n), bool), term[:-1]])
+        ep = np.cumsum(f | cut, 0).astype(np.int32) + (self.ep[s - 1] if s else 0)
+        dead = np.cumsum((e[-len(f):] & DEATH) > 0, 0).astype(np.int32) + (self.dead[s - 1] if s else 0)
+        self.ep, self.dead, self.rows = np.concatenate([self.ep[:s], ep]), np.concatenate([self.dead[:s], dead]), R
 
     def sample(self, B):
         R, n = self.rows, self.store.n
