@@ -17,7 +17,13 @@ SPAWN, MENU, SCENE, STEADY, CALM, STILL, HOLD, PUSH = 0.99, 0.95, 0.9, 0.995, 0.
 EVERY, SEEN, OUTS, MARGIN = 10, 300, 256, 0.05
 PLAYER, PROPOSER, CHAIN = 0, 1, 2
 WHEN, FRESH, XWIN, XLAG, COOL = 20, 30, 50, 100, 160
-KINDS = ("hit", "death", "fade", "exit", "entry", "dealt", "milestone", "arrive")
+KINDS = ("hit", "death", "fade", "exit", "entry", "dealt", "milestone", "arrive", "effect")
+AFTER, FXWAIT = (10, 30), 600
+EFFECT = ("These are three frames of a video game in time order: frame 1 just before the player's character started an attempt, frame 2 one second later, "
+          "frame 3 three seconds later. The player expected this to happen: \"{expect}\". In seen, say briefly what changes from frame 1 to frames 2 and 3 "
+          "(the character, other characters or creatures, objects; not the camera). yes only if the expected thing visibly happens in frame 2 or 3; no if it "
+          "does not, or if you cannot tell.")
+EFFECTS = {"type": "object", "properties": {"seen": {"type": "string", "maxLength": 240}, "yes": {"type": "boolean"}}, "required": ["seen", "yes"], "additionalProperties": False}
 
 
 def compiled(steps, cycles, buttons, factors):
@@ -35,7 +41,7 @@ def trials(c, ids, buttons, factors):
             continue
         arms = [compiled(v.get("program"), v.get("cycles"), buttons, factors)[0] for v in x.get("variants") or []]
         if arms and all(a is not None for a in arms):
-            out.append({"id": str(x["id"]), "at": str(x["at"]), "when": str(x["when"]), "arms": arms, "control": compiled((x.get("control") or {}).get("program"), (x.get("control") or {}).get("cycles"), buttons, factors)[0]})
+            out.append({"id": str(x["id"]), "at": str(x["at"]), "when": str(x["when"]), "expect": str(x.get("expect") or x.get("hypothesis") or ""), "arms": arms, "control": compiled((x.get("control") or {}).get("program"), (x.get("control") or {}).get("cycles"), buttons, factors)[0]})
     return out
 
 
@@ -45,7 +51,7 @@ def load(path, buttons, factors):
     for w in c["waypoints"]:
         pads, reps = compiled(w.get("program"), w.get("cycles"), buttons, factors)
         arms = list(dict.fromkeys([w["phrase"]] + [v for v in w.get("variants") or [] if v]))[:4]
-        out.append({"id": str(w["id"]), "arms": arms, "expect": w.get("expect", ""), "pads": pads, "cycles": reps, "timeout": int(10 * min(60.0, max(20.0, float(w.get("timeout_s") or 45))))})
+        out.append({"id": str(w["id"]), "arms": arms, "expect": w.get("expect", ""), "milestone": bool(w.get("milestone")), "pads": pads, "cycles": reps, "timeout": int(10 * min(60.0, max(20.0, float(w.get("timeout_s") or 45))))})
     pads = program(c.get("restart") or [], list(buttons), list(factors))
     return c.get("objective", ""), out, pads if len(pads) else None, trials(c, {w["id"] for w in out}, buttons, factors)
 
@@ -174,6 +180,7 @@ class ChainPointer:
         self.k, self.v, self.start, self.inside, self.entered = np.full(n, -1), np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool), np.zeros(n, bool)
         self.reach, self.busy, self.decided, self.sent, self.trying = [collections.deque(maxlen=3) for _ in range(n)], np.zeros(n, int), np.full(n, -10 ** 9), [None] * n, [None] * n
         self.lost = [None] * n
+        self.fx, self.fxwait, self.effects = [None] * n, {}, []
         self.xask, self.xgo, self.xrun, self.xnext, self.xrng = [None] * n, [None] * n, [None] * n, np.zeros(n, int), np.random.default_rng(seed + 29)
         self.evpos = os.stat(self.run / "events.jsonl").st_size if self.run is not None and (self.run / "events.jsonl").exists() else 0
         self.owner = np.full(n, PLAYER if player is not None else PROPOSER)
@@ -219,6 +226,8 @@ class ChainPointer:
             self.leave(i, "reset")
         self.dark[i], self.settle[i], self.win[i], self.white[i], self.at[i], self.still[i], self.calm[i] = 0, 0, 0, False, -10 ** 9, 0, False
         self.pre[i] = self.cand[i] = self.post[i] = None
+        if self.fx[i] is not None:
+            self.unwait(i, self.fx[i], "drop")
         self.proposer.drop(i)
         if self.player is not None:
             self.player.drop(i)
@@ -252,7 +261,7 @@ class ChainPointer:
             return None
         w = self.wps[self.k[i]]
         R = self.ret(w["id"])
-        return {"id": w["id"], "k": int(self.k[i]), "phrase": w["arms"][self.v[i]], "pads": w["pads"], "cycles": w["cycles"], "expect": w["expect"], "ret": None if R is None else R / 10}
+        return {"id": w["id"], "k": int(self.k[i]), "phrase": w["arms"][self.v[i]], "pads": w["pads"], "cycles": w["cycles"], "expect": w["expect"], "milestone": w["milestone"], "ret": None if R is None else R / 10}
 
     def prime(self, paths):
         if not self.timed and paths:
@@ -656,6 +665,7 @@ class ChainPointer:
         elif self.net is not None and self.tok3 is not None:
             self.student(out, [i for i in mine if tick - self.decided[i] >= 5])
         self.trial(out)
+        self.effect()
         if self.dirty and tick % 50 == 0:
             self.save()
         if self.policy is not None and tick - self.psaved >= 3000:
@@ -680,6 +690,7 @@ class ChainPointer:
             self.xnext[i] = self.tick + COOL
             self.counts["trial_control" if ctl else "trial_variant"] += 1
             self.xlog(i, "experiment_fired", {k: v for k, v in self.xrun[i].items() if k != "bits"})
+            self.fired(i, x["expect"], "experiment", x["id"], w["milestone"], variant=v, control=ctl)
         if not self.xps or self.arrive is None or self.frames is None:
             return
         due = self.inside & (self.owner == CHAIN) & ((self.tick + 3 * np.arange(self.n)) % WHEN == 0) & (self.tick >= self.xnext) & (self.busy <= self.tick)
@@ -728,9 +739,59 @@ class ChainPointer:
                 except (ValueError, KeyError, TypeError):
                     continue
         for i, r in enumerate(self.xrun):
-            if r is not None and self.tick >= r["tick"] + XWIN + XLAG:
+            if r is not None and self.tick >= r["tick"] + XWIN + XLAG and not (r.get("wait") and self.tick < r["tick"] + FXWAIT):
                 self.xlog(i, "experiment", r | {"bits": {k: int(k in r["bits"]) for k in sorted(set(KINDS) | set(r["bits"]))}, "window": XWIN})
                 self.xrun[i] = None
+
+    def fired(self, i, expect, tag, ref, milestone=False, **kw):
+        if self.fx[i] is not None:
+            self.unwait(i, self.fx[i], "replaced")
+        if not expect or self.luna is None or self.frames is None or self.frames[i] is None:
+            self.counts["effect_void"] += 1
+            return False
+        self.fx[i] = {"mid": f"{i}:e:{self.tick}:{ref}", "tick": int(self.tick), "tag": tag, "ref": str(ref), "expect": str(expect), "milestone": bool(milestone), "shots": [np.array(self.frames[i])]} | kw
+        r = self.xrun[i]
+        if tag == "experiment" and r is not None and r["tick"] == self.tick:
+            r["wait"] = True
+        return True
+
+    def unwait(self, i, f, why, yes=None, seen=None):
+        if self.fx[i] is f:
+            self.fx[i] = None
+        r = self.xrun[i]
+        if r is not None and r["tick"] == f["tick"] and f["tag"] == "experiment":
+            r["wait"], r["effect"] = False, yes
+            if yes:
+                r["bits"]["effect"] = r["bits"]["dealt"] = 1
+        self.counts["effect_" + why] += 1
+        self.xlog(i, "effect", {k: v for k, v in f.items() if k != "shots"} | {"yes": yes, "why": why, "seen": seen})
+
+    def effect(self):
+        for i, f in enumerate(self.fx):
+            if f is None or self.frames is None or self.tick < f["tick"] + AFTER[len(f["shots"]) - 1]:
+                continue
+            f["shots"].append(np.array(self.frames[i]))
+            if len(f["shots"]) <= len(AFTER):
+                continue
+            self.fx[i] = None
+            if self.run is not None:
+                (self.run / "effects").mkdir(exist_ok=True)
+                np.savez_compressed(self.run / "effects" / f"{f['mid'].replace(':', '_')}.npz", frames=np.stack(f["shots"]), ticks=np.array([f["tick"]] + [f["tick"] + a for a in AFTER]))
+            if self.luna.ask("effect", f["mid"], i, self.tick, list(f["shots"]), EFFECT.format(expect=f["expect"]), schema=EFFECTS):
+                self.fxwait[f["mid"]] = f
+                self.counts["effect_asks"] += 1
+            else:
+                self.unwait(i, f, "skip")
+        for mid, kind, yes in self.luna.verdicts(("effect",)) if self.luna is not None else ():
+            f = self.fxwait.pop(mid, None)
+            if f is None:
+                continue
+            i = int(mid.split(":")[0])
+            seen = (getattr(self.luna, "answers", {}).pop(mid, None) or {}).get("seen")
+            self.unwait(i, f, "yes" if yes else "no" if yes is False else "none", yes, seen)
+            if yes:
+                back = self.tick - f["tick"]
+                self.effects += [(i, "dealt", back)] + ([(i, "milestone", back)] if f["milestone"] else [])
 
     def xlog(self, i, kind, row):
         self.counts[kind] += 1
@@ -834,12 +895,13 @@ class ChainPointer:
             self.reach[i].append(int(hit.max()) if len(hit) else -1)
             if len(self.reach[i]) == 3 and min(self.reach[i]) >= 0:
                 skip = min(self.reach[i])
-                pads = self.wps[self.k[i] + skip]["pads"]
-                self.note("claim", i, source="student", wp=self.wps[self.k[i] + skip]["id"], phrase=texts[j][skip], skip=skip, done=round(float(pd[first[j] + skip]), 3))
+                w = self.wps[self.k[i] + skip]
+                self.note("claim", i, source="student", wp=w["id"], phrase=texts[j][skip], skip=skip, done=round(float(pd[first[j] + skip]), 3))
                 for s in range(skip + 1):
                     self.advance(i, "done", s == 0)
-                if pads is not None:
-                    self.program(out, i, pads, "standing")
+                if w["pads"] is not None:
+                    self.program(out, i, w["pads"], "standing")
+                    self.fired(i, w["expect"], "program", w["id"], w["milestone"])
             elif self.mode != "hybrid" or vis[j] >= 0.5:
                 if self.lost[i] is not None:
                     self.lost[i] = None

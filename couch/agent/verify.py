@@ -173,19 +173,19 @@ class Bucket:
         return True
 
 
-KEEP = {"near": 2, "ontop": 1}
+KEEP = {"near": 2, "ontop": 1, "effect": 0}
 LUNA_BASE = "You judge screenshots of a video game. Answer only with the requested JSON. Never run commands, never read or write files."
 
 
 class Luna:
-    def __init__(self, run, model="gpt-6-luna", cap=60, flight=6, timeout=20.0, client=None, clock=time.monotonic, every=600.0, kinds=("arrive", "near", "ontop")):
+    def __init__(self, run, model="gpt-6-luna", cap=60, flight=6, timeout=20.0, client=None, clock=time.monotonic, every=600.0, kinds=("arrive", "near", "ontop", "effect")):
         from couch.agent.player import CHECKS
         self.run, self.timeout, self.flight, self.clock, self.every, self.schema, self.kinds = Path(run), timeout, flight, clock, every, CHECKS, set(kinds)
         self.s2 = client or S2(model=model, effort="low", instructions="Answer only with the requested JSON.", base=LUNA_BASE, workers=flight, limit=flight, timeout=timeout, max_weekly=99, log=str(self.run / "luna_s2.jsonl"))
-        self.bucket, self.pend, self.counts, self.secs, self.metered = Bucket(cap, clock), [], collections.Counter(), [], clock()
+        self.bucket, self.pend, self.counts, self.secs, self.metered, self.answers = Bucket(cap, clock), [], collections.Counter(), [], clock(), {}
         self.log = open(self.run / "luna.jsonl", "a")
 
-    def ask(self, kind, mid, body, tick, frame, text):
+    def ask(self, kind, mid, body, tick, frame, text, schema=None):
         if kind not in self.kinds:
             return False
         why = "flight" if len(self.pend) >= self.flight else "cool" if self.s2.cooling() else None if self.bucket.take(KEEP.get(kind, 0)) else "cap"
@@ -194,7 +194,7 @@ class Luna:
             with open(self.run / "events.jsonl", "a") as fh:
                 fh.write(json.dumps({"tick": int(tick), "env": int(body), "kind": "luna_skip", "check": kind, "why": why}) + "\n")
             return False
-        self.pend.append((mid, kind, int(body), int(tick), self.clock(), self.s2.ask(text, [frame], schema=self.schema, key=f"{kind}:{mid}", timeout=self.timeout)))
+        self.pend.append((mid, kind, int(body), int(tick), self.clock(), self.s2.ask(text, frame if isinstance(frame, list) else [frame], schema=schema or self.schema, key=f"{kind}:{mid}", timeout=self.timeout)))
         self.counts["asks"] += 1
         return True
 
@@ -213,9 +213,11 @@ class Luna:
             except Exception:
                 a = None
             yes = bool(a["yes"]) if isinstance(a, dict) and "yes" in a else None
+            if isinstance(a, dict) and len(a) > 1:
+                self.answers[mid] = a
             self.counts[{True: "yes", False: "no", None: "none"}[yes]] += 1
             self.secs.append(now - t0)
-            self.log.write(json.dumps({"kind": kind, "mid": mid, "env": body, "tick": tick, "secs": round(now - t0, 2), "verdict": yes}) + "\n")
+            self.log.write(json.dumps({"kind": kind, "mid": mid, "env": body, "tick": tick, "secs": round(now - t0, 2), "verdict": yes} | ({"answer": a} if isinstance(a, dict) and len(a) > 1 else {})) + "\n")
             self.log.flush()
             out.append((mid, kind, yes))
         self.pend = left
