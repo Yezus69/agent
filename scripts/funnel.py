@@ -14,6 +14,8 @@ from eval_score import stages
 
 HZ, HOUR, TOKB = 10, 36000, 15 * 20 * 64
 RUNS = "/home/yezus/agent/runs"
+CHAIN = "/home/yezus/agent/runs/s4/chain.json"
+MIN_EV = 20
 STAKE, FENCE = np.array([260.0, 1920.0]), np.array([1957.0, 768.0, 4886.0])
 GP, GP_LAND = 0x008008A9, 0x0080023C
 BINS = (("gap0-3", 0, 3), ("gap4-7", 4, 7), ("gap8-12", 8, 12))
@@ -564,9 +566,217 @@ def regions(runs, ref=None, B=2000, stores=(), trainers=(), out=None):
     return res, text
 
 
+PRIMARY = ("approach_ch", "hd_app", "dealt_ch")
+SPOT = ("approach_ch", "zone_ch", "spot_ch", "hd_app", "hd_ch", "dealt_ch", "ms_ch", "stars_ch", "fire_ch", "gp_app", "xpv_bit", "xpc_bit")
+SPOT_DEF = {
+    "approach_ch": ("approach", "course", 1, "telemetry approaches (onset < 900 units of the stake at y > 650 after >= 10 s outside) per course-hour"),
+    "zone_ch": ("zone", "course", 1, "s in the zone (< 900 units of the stake, y > 650) per course-hour"),
+    "spot_ch": ("spot_own", "course", 1, "own: chain.jsonl arrived at the program waypoint (--spot) per course-hour"),
+    "hd_app": ("hd_visit", "approach", -1, "telemetry hits + deaths from a zone visit's start to 10 s after its end, per approach"),
+    "hd_ch": ("hd", "course", -1, "telemetry in-course hits + deaths per course-hour"),
+    "dealt_ch": ("dealt_s", "course", 1, "own: sensed DEALT (events.jsonl kind dealt) at in-course ticks per course-hour"),
+    "ms_ch": ("ms_s", "course", 1, "own: MILESTONE (events.jsonl kind milestone, Luna-verified) per course-hour"),
+    "stars_ch": ("stars", "course", 1, "telemetry star increments per course-hour (scoring only)"),
+    "fire_ch": ("fire", "course", 0, "program firings logged in experiments.jsonl (kinds delay, firing, experiment) per course-hour; programs are bootstraps, not learned skills"),
+    "gp_app": ("gp", "approach", 1, "telemetry ground-pound onsets < 150 units of the stake at y > 900 per approach"),
+    "xpv_bit": ("xpv_bit", "xpv", 0, "thinker experiments (experiments.jsonl kind experiment): variant firings with any sensed bit within 50 ticks, per variant firing"),
+    "xpc_bit": ("xpc_bit", "xpc", 0, "the same for the experiment's control firings"),
+}
+
+
+def bits(r):
+    v = r.get("bits")
+    return any(bool(x) for x in v.values()) if isinstance(v, dict) else any(bool(x) for x in v) if isinstance(v, list) else bool(v)
+
+
+def spot_events(run, row0, T, n, m, tel, spot):
+    run, E = Path(run), []
+    inb = lambda k, b: 0 <= k - row0 < T and 0 <= b < n
+    add = lambda kind, b, k, v=1.0: E.append((kind, int(b), int(k), float(v)))
+    hd = tel["hit"] | tel["died"]
+    for b in range(n):
+        for s, e in spans(m["zone"][:, b], 3 * HZ):
+            add("hd_visit", b, row0 + s, hd[s:e + 1 + 10 * HZ, b].sum())
+    for kind, mk in (("hd", hd), ("gp", tel["gp"])):
+        for k, b in zip(*np.nonzero(mk)):
+            add(kind, b, row0 + k)
+    for r in jl(run / "events.jsonl"):
+        k, b, kind = int(r.get("row_tick", r.get("tick", -1))), int(r.get("env", -1)), r.get("kind")
+        if kind == "dealt" and inb(k, b) and m["bob"][k - row0, b]:
+            add("dealt_s", b, k)
+        elif kind == "milestone" and inb(k, b):
+            add("ms_s", b, k)
+    for r in jl(run / "chain.jsonl"):
+        if r.get("kind") == "arrived" and r.get("wp") == spot and inb(int(r["tick"]), int(r["env"])):
+            add("spot_own", r["env"], r["tick"])
+    for r in jl(run / "experiments.jsonl"):
+        kind, k, b = r.get("kind"), int(r.get("tick", -1)), int(r.get("env", -1))
+        if kind in ("delay", "firing", "experiment") and inb(k, b):
+            add("fire", b, k)
+        if kind == "experiment" and inb(k, b):
+            c = "xpc" if r.get("control") else "xpv"
+            add(c, b, k)
+            add(c + "_bit", b, k, bits(r))
+    return E
+
+
+def grid(E, m, row0, T, n, w):
+    H = (row0 + T - 1) // w + 1
+    g = {}
+    for kind, b, k, v in E:
+        if 0 <= k // w < H and 0 <= b < n:
+            g.setdefault(kind, np.zeros((H, n)))[k // w, b] += v
+    for key, mk, unit in (("course", m["bob"], HOUR), ("zone", m["zone"], HZ), ("known", m["known"], 1)):
+        k, b = np.nonzero(mk)
+        a = np.zeros((H, n))
+        np.add.at(a, ((row0 + k) // w, b), 1)
+        g[key] = a / unit
+    return g, H
+
+
+def slope(y, x=None):
+    x = np.arange(y.shape[-1], dtype=float) if x is None else np.asarray(x, float)
+    ok = np.isfinite(y)
+    c = ok.sum(-1)
+    xm = np.where(ok, x, 0).sum(-1) / np.maximum(c, 1)
+    ym = np.where(ok, y, 0).sum(-1) / np.maximum(c, 1)
+    dx = np.where(ok, x - xm[..., None], 0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        s = (dx * np.where(ok, y - ym[..., None], 0)).sum(-1) / (dx ** 2).sum(-1)
+    return np.where(c >= 2, s, np.nan)
+
+
+def ratio(N, D):
+    with np.errstate(invalid="ignore", divide="ignore"):
+        r = N / D
+    return np.where(np.isfinite(r), r, np.nan)
+
+
+def curve(runs, pair=None, hours=1.0, B=2000, spot=None, out=None, seed=0):
+    rng, w = np.random.default_rng(seed), int(round(hours * HOUR))
+    spot = spot or next((x["id"] for x in json.load(open(CHAIN))["waypoints"] if x.get("program")), None)
+    res = {"runs": [str(r) for r in runs], "window_ticks": w, "boot": B, "spot": spot, "definitions": {k: v[3] for k, v in SPOT_DEF.items()}, "runs_out": {}}
+    L = []
+    for run in runs:
+        t, m, E, n, row0, tel = score(run)
+        T = m["known"].shape[0]
+        E += spot_events(run, row0, T, n, m, tel, spot)
+        g, H = grid(E, m, row0, T, n, w)
+        groups = arms(run, n) | {"parity:even": list(range(0, n, 2)), "parity:odd": list(range(1, n, 2))}
+        a, b = tuple(pair) if pair and pair[0] in groups and pair[1] in groups else ("crl:V", "crl:W") if "crl:V" in groups and "crl:W" in groups else ("parity:even", "parity:odd")
+        z = lambda k: g.get(k, np.zeros((H, n)))
+        boot = {nm: rng.integers(0, len(groups[nm]), (B, len(groups[nm]))) for nm in (a, b)}
+        kh = z("known").sum(1)
+        full = kh >= 0.5 * kh.max()
+        perm = np.argsort(rng.random((B, len(groups[a]) + len(groups[b]))), 1)
+        R = {"pair": [a, b], "bodies": {a: groups[a], b: groups[b]}, "windows": H, "course_h": {nm: z("course")[:, groups[nm]].sum(1).round(3).tolist() for nm in (a, b)},
+             "body_h": {nm: (z("known")[:, groups[nm]].sum(1) / HOUR).round(3).tolist() for nm in (a, b)}, "partial": np.flatnonzero(~full).tolist(), "metrics": {}}
+        L += [f"curve {run}  pair {a} (n={len(groups[a])}) vs {b} (n={len(groups[b])})  windows of {w} ticks  spot {spot}  body bootstrap {B}, CI90",
+              f"  course-h {a}: {R['course_h'][a]}", f"  course-h {b}: {R['course_h'][b]}", f"  partial windows (< half the fullest window's body-hours, left out of slopes): {R['partial']}"]
+        for key in SPOT:
+            num, den, sign, txt = SPOT_DEF[key]
+            if num not in g and num not in ("approach", "zone", "hd"):
+                continue
+            M, bs = {}, groups[a] + groups[b]
+            for nm in (a, b):
+                N, D = z(num)[:, groups[nm]], z(den)[:, groups[nm]]
+                M[nm] = {"est": ratio(N.sum(1), D.sum(1)), "rep": ratio(N.T[boot[nm]].sum(1), D.T[boot[nm]].sum(1)), "n": N.sum(1), "d": D.sum(1),
+                         "all": ratio(N.sum(), D.sum()), "all_rep": ratio(N.T[boot[nm]].sum((1, 2)), D.T[boot[nm]].sum((1, 2)))}
+            Nq, Dq, na = z(num)[:, bs][:, perm], z(den)[:, bs][:, perm], len(groups[a])
+            qa, qb = ratio(Nq[..., :na].sum(-1), Dq[..., :na].sum(-1)).T, ratio(Nq[..., na:].sum(-1), Dq[..., na:].sum(-1)).T
+            null_s, null_t = slope(np.where(full, qa, np.nan)) - slope(np.where(full, qb, np.nan)), ratio(Nq[..., :na].sum((0, 2)), Dq[..., :na].sum((0, 2))) - ratio(Nq[..., na:].sum((0, 2)), Dq[..., na:].sum((0, 2)))
+            obs_s, obs_t = slope(np.where(full, M[a]["est"], np.nan)[None])[0] - slope(np.where(full, M[b]["est"], np.nan)[None])[0], M[a]["all"] - M[b]["all"]
+            pv = lambda null, obs: None if not np.isfinite(obs) or not np.isfinite(null).any() else round(float(np.mean(np.abs(null[np.isfinite(null)]) >= abs(obs) - 1e-12)), 4)
+            cut = lambda v: np.where(full, v, np.nan)
+            sa, sb = slope(cut(M[a]["rep"])), slope(cut(M[b]["rep"]))
+            f = lambda v: None if not np.isfinite(v) else round(float(v), 4)
+            nev = float(z(num)[:, bs].sum())
+            row = {"sign": sign, "events": nev, "per_window": [], "slope": {a: [f(slope(cut(M[a]["est"])[None])[0]), ci(sa)], b: [f(slope(cut(M[b]["est"])[None])[0]), ci(sb)], "diff": ci(sa - sb), "perm_p": pv(null_s, obs_s)},
+                   "total": {a: [f(M[a]["all"]), ci(M[a]["all_rep"])], b: [f(M[b]["all"]), ci(M[b]["all_rep"])], "diff": ci(M[a]["all_rep"] - M[b]["all_rep"]), "perm_p": pv(null_t, obs_t)}}
+            for j in range(H):
+                row["per_window"].append({"w": j, "diff": ci(M[a]["rep"][:, j] - M[b]["rep"][:, j])} | {nm: [f(M[nm]["est"][j]), ci(M[nm]["rep"][:, j]), round(float(M[nm]["n"][j]), 3), round(float(M[nm]["d"][j]), 3)] for nm in (a, b)})
+            sd, sp = row["slope"]["diff"], row["slope"]["perm_p"]
+            up = lambda q: q is not None and (q[0] > 0 if sign > 0 else q[1] < 0)
+            down = lambda q: q is not None and (q[1] < 0 if sign > 0 else q[0] > 0)
+            al = 0.05 / len(PRIMARY)
+            row["primary"], row["alpha"] = key in PRIMARY, al if key in PRIMARY else None
+            row["verdict"] = ("no direction" if not sign else "secondary, no claim" if key not in PRIMARY else f"too few events ({nev:g}, need {MIN_EV}) or windows" if sd is None or sp is None or nev < MIN_EV
+                              else f"{a} improves faster than {b}" if up(sd) and sp < al else f"{b} improves faster than {a}" if down(sd) and sp < al else f"slopes not separated (perm p {sp}, alpha {al:.4f})")
+            R["metrics"][key] = row
+            L.append(f"{key}: {txt}  ({'higher' if sign > 0 else 'lower' if sign < 0 else 'no direction'} is better)")
+            L.append(f"  {'w':>3} {a:>34} {b:>34} {'diff CI90':>22}")
+            c = lambda v: "-" if v[0] is None else f"{v[0]:.3f} {v[1]} n{v[2]:g}"
+            L += [f"  {r['w']:>3} {c(r[a]):>34} {c(r[b]):>34} {str(r['diff']):>22}" for r in row["per_window"]]
+            tt = row["total"]
+            L.append(f"  all windows: {a} {tt[a]}  {b} {tt[b]}  diff CI90 {tt['diff']} perm p {tt['perm_p']}")
+            L.append(f"  slope per window: {a} {row['slope'][a]}  {b} {row['slope'][b]}  diff CI90 {sd} perm p {sp}: {row['verdict']}")
+        res["runs_out"][str(run)] = R
+    text = "\n".join(L)
+    if out:
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        json.dump(res, open(out, "w"), indent=1, default=lambda o: o.item() if hasattr(o, "item") else str(o))
+        Path(out).with_suffix(".txt").write_text(text + "\n")
+    return res, text
+
+
+def frozen(specs, twin=None, B=2000, spot=None, out=None, seed=0):
+    rng = np.random.default_rng(seed)
+    spot = spot or next((x["id"] for x in json.load(open(CHAIN))["waypoints"] if x.get("program")), None)
+    G = {}
+    for lab, run, h in list(specs) + ([twin] if twin else []):
+        t, m, E, n, row0, tel = score(run)
+        T = m["known"].shape[0]
+        E += spot_events(run, row0, T, n, m, tel, spot)
+        g, _ = grid(E, m, row0, T, n, row0 + T)
+        G[lab] = (g, n, h, str(run))
+    labs, x = [s[0] for s in specs], np.log1p([float(s[2]) for s in specs])
+    res = {"specs": [[s[0], str(s[1]), s[2]] for s in specs], "twin": None if twin is None else [twin[0], str(twin[1]), twin[2]], "x": "log(1+hours)", "boot": B, "spot": spot,
+           "definitions": {k: v[3] for k, v in SPOT_DEF.items()}, "course_h": {k: round(float(v[0]["course"].sum()), 3) for k, v in G.items()}, "metrics": {}}
+    f = lambda v: None if not np.isfinite(v) else round(float(v), 4)
+    L = [f"frozen checkpoints {', '.join(f'{k}@{v[2]}h ({v[1]} bodies, {res['course_h'][k]} course-h)' for k, v in G.items())}  spot {spot}  body bootstrap {B}, CI90, x = log(1+h)"]
+    for key in SPOT:
+        num, den, sign, txt = SPOT_DEF[key]
+        if not any(num in v[0] for v in G.values()) and num not in ("approach", "zone", "hd"):
+            continue
+        z = lambda g, k: g[k][0] if k in g else np.zeros(g["course"].shape[1])
+        row, rep = {"sign": sign, "primary": key in PRIMARY, "points": {}}, {}
+        for lab, (g, n, h, run) in G.items():
+            N, D = z(g, num), z(g, den)
+            i = rng.integers(0, n, (B, n))
+            rep[lab] = ratio(N[i].sum(1), D[i].sum(1))
+            row["points"][lab] = [f(ratio(N.sum(), D.sum())), ci(rep[lab]), round(float(N.sum()), 3), round(float(D.sum()), 3)]
+        est = np.array([row["points"][k][0] if row["points"][k][0] is not None else np.nan for k in labs])
+        row["slope"] = [f(slope(est[None], x)[0]), ci(slope(np.stack([rep[k] for k in labs], 1), x))] if len(labs) > 1 else None
+        if twin is not None:
+            a, b = labs[-1], twin[0]
+            Na, Da, Nb, Db = z(G[a][0], num), z(G[a][0], den), z(G[b][0], num), z(G[b][0], den)
+            Np, Dp, na = np.r_[Na, Nb], np.r_[Da, Db], len(Na)
+            perm = np.argsort(rng.random((B, len(Np))), 1)
+            null = ratio(Np[perm[:, :na]].sum(1), Dp[perm[:, :na]].sum(1)) - ratio(Np[perm[:, na:]].sum(1), Dp[perm[:, na:]].sum(1))
+            obs = ratio(Na.sum(), Da.sum()) - ratio(Nb.sum(), Db.sum())
+            p = None if not np.isfinite(obs) or not np.isfinite(null).any() else round(float(np.mean(np.abs(null[np.isfinite(null)]) >= abs(obs) - 1e-12)), 4)
+            row["vs_twin"] = {"pair": [a, b], "diff": f(obs), "ci90": ci(rep[a] - rep[b]), "perm_p": p}
+        al, sl, vt = 0.05 / len(PRIMARY), row["slope"], row.get("vs_twin")
+        good = lambda q: q is not None and (q[0] > 0 if sign > 0 else q[1] < 0)
+        nev = sum(row["points"][k][2] for k in row["points"])
+        row["verdict"] = ("no direction" if not sign else "secondary, no claim" if key not in PRIMARY else f"too few events ({nev:g}, need {MIN_EV})" if nev < MIN_EV
+                          else "learning shown: the frozen lineage improves with training hours and its end beats the twin" if sl and good(sl[1]) and vt and vt["perm_p"] is not None and vt["perm_p"] < al and good(vt["ci90"])
+                          else f"not shown (slope CI90 {sl and sl[1]}, end vs twin perm p {vt and vt['perm_p']}, alpha {al:.4f})")
+        res["metrics"][key] = row
+        L.append(f"{key}: {txt}  ({'higher' if sign > 0 else 'lower' if sign < 0 else 'no direction'} is better)")
+        L += [f"  {lab:>12} {'-' if v[0] is None else f'{v[0]:.3f}':>8} {str(v[1]):>22} n{v[2]:g} d{v[3]:g}" for lab, v in row["points"].items()]
+        L.append(f"  slope over log(1+h): {sl}" + ("" if vt is None else f"  {vt['pair'][0]} - {vt['pair'][1]} {vt['diff']} CI90 {vt['ci90']} perm p {vt['perm_p']}") + f": {row['verdict']}")
+    text = "\n".join(L)
+    if out:
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        json.dump(res, open(out, "w"), indent=1, default=lambda o: o.item() if hasattr(o, "item") else str(o))
+        Path(out).with_suffix(".txt").write_text(text + "\n")
+    return res, text
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("run", nargs="+")
+    ap.add_argument("run", nargs="*")
     ap.add_argument("--out", default="")
     ap.add_argument("--regions", type=int, default=0, help="1: hits+deaths per course-hour by course region, per arm (prefixed by run when several), written to --out (.json, default <first run>/regions.json)")
     ap.add_argument("--ref", default=None, help="--regions: reference group (default crl:C, else the first)")
@@ -579,16 +789,34 @@ def main():
     ap.add_argument("--last", type=int, default=6)
     ap.add_argument("--draw", type=int, default=1)
     ap.add_argument("--min-tps", type=float, default=300, help="alert below this fleet tps (sum over bodies)")
+    ap.add_argument("--curve", type=float, default=0, help="hours per window of the hard-spot learning curve per arm pair (curve.json/.txt; with --watch also every scoreboard); 0 = off")
+    ap.add_argument("--pair", default="", help="--curve: the two groups compared, e.g. crl:V,crl:W (default crl:V,crl:W when present, else parity:even,parity:odd as an A/A control)")
+    ap.add_argument("--spot", default="", help="--curve: the program waypoint id for own arrivals (default the first waypoint with a program in runs/s4/chain.json)")
+    ap.add_argument("--frozen", default="", help="label=run@hours,...: frozen checkpoints of one lineage in training-hour order; hard-spot metrics per run (one window) with body CI90 and the slope over log(1+h) (frozen.json)")
+    ap.add_argument("--twin", default="", help="--frozen: label=run@hours of the control twin, compared with the last --frozen run (body-label permutation p)")
     a = ap.parse_args()
     tr, state, k = [g for g in a.trainers.split(",") if g], {}, 0
     if a.regions:
         print(regions(a.run, a.ref, a.boot, [x for x in a.stores.split(",") if x], sorted(set(g for p in tr for g in glob.glob(p))), a.out or str(Path(a.run[0]) / "regions.json"))[1], flush=True)
+        return
+    if a.frozen:
+        spec = lambda x: (x.split("=", 1)[0], x.split("=", 1)[1].rsplit("@", 1)[0], float(x.rsplit("@", 1)[1]))
+        print(frozen([spec(x) for x in a.frozen.split(",") if x], spec(a.twin) if a.twin else None, a.boot, a.spot or None, a.out or "frozen.json")[1], flush=True)
+        return
+    if not a.run:
+        ap.error("a run directory is required without --frozen")
+    pair = tuple(a.pair.split(",")) if a.pair else None
+    cpath = lambda: str(Path(a.out) if a.out.endswith(".json") else Path(a.out or a.run[0]) / "curve.json")
+    if a.curve and not a.watch:
+        print(curve(a.run, pair, a.curve, a.boot, a.spot or None, cpath())[1], flush=True)
         return
     a.run = a.run[0]
     while True:
         try:
             res, text = funnel(a.run, a.out or None, a.hours, bool(a.draw), tr, a.last, state, a.min_tps)
             print(text, flush=True)
+            if a.curve:
+                curve([a.run], pair, a.curve, a.boot, a.spot or None, str(Path(a.out or a.run) / "curve.json"))
         except Exception as e:
             res = None
             print(f"{time.strftime('%H:%M:%S')} funnel failed: {type(e).__name__} {e}", flush=True)

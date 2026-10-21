@@ -65,6 +65,39 @@ def adapt(p):
     return L
 
 
+def spot(p):
+    c = load(p)
+    L = ["## The proof run at the hard spot: arm V (the full agent) vs arm W (its shuffled-outcome twin), per window of play", ""]
+    if c is None:
+        return L + [f"missing {p}"]
+    for run, R in c["runs_out"].items():
+        a, b = R["pair"]
+        L += [f"{run}: {a} (n={len(R['bodies'][a])} bodies) vs {b} (n={len(R['bodies'][b])}), windows of {c['window_ticks']} ticks, spot {c['spot']}; CI90 by body bootstrap, p by body-label permutation; "
+              f"primaries {', '.join(k for k, v in R['metrics'].items() if v.get('primary'))} at alpha 0.05/3", "",
+              "| metric | " + " | ".join(f"w{j}" for j in range(R["windows"])) + f" | all {a} | all {b} | p | slope {a} | slope {b} | slope diff | p | verdict |", "|---|" + "---|" * (R["windows"] + 8)]
+        for k, m in R["metrics"].items():
+            cell = lambda r: "/".join("-" if r[nm][0] is None else f"{r[nm][0]:.2f}" for nm in (a, b))
+            t = m["total"]
+            L.append(f"| {k}{' *' if m.get('primary') else ''} | " + " | ".join(cell(r) for r in m["per_window"]) + f" | {t[a][0]} {t[a][1]} | {t[b][0]} {t[b][1]} | {t['perm_p']} | {m['slope'][a][0]} {m['slope'][a][1]} | "
+                     f"{m['slope'][b][0]} {m['slope'][b][1]} | {m['slope']['diff']} | {m['slope']['perm_p']} | {m['verdict']} |")
+        L += ["", f"cells are {a}/{b}; * = primary; definitions in {p}", ""]
+    return L
+
+
+def frozen_curve(p):
+    c = load(p)
+    L = ["## Frozen checkpoints of the lineage (same seeds), x = log(1+training hours), against the twin", ""]
+    if c is None:
+        return L + [f"missing {p}"]
+    labs = list(c["course_h"])
+    L += ["| metric | " + " | ".join(f"{k} ({c['course_h'][k]} ch)" for k in labs) + " | slope CI90 | end - twin CI90 | p | verdict |", "|---|" + "---|" * (len(labs) + 4)]
+    for k, m in c["metrics"].items():
+        vt = m.get("vs_twin") or {}
+        L.append(f"| {k}{' *' if m.get('primary') else ''} | " + " | ".join("-" if m["points"][x][0] is None else f"{m['points'][x][0]:.3f} {m['points'][x][1]}" for x in labs)
+                 + f" | {m['slope']} | {vt.get('diff')} {vt.get('ci90')} | {vt.get('perm_p')} | {m['verdict']} |")
+    return L + [""]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", required=True)
@@ -72,9 +105,13 @@ def main():
     ap.add_argument("--regions", default="", help="comma-separated regions json files")
     ap.add_argument("--adapt", default="")
     ap.add_argument("--curve", default="")
+    ap.add_argument("--spot", default="", help="funnel.py --curve json of the proof run")
+    ap.add_argument("--frozen", default="", help="funnel.py --frozen json of the frozen checkpoints")
     a = ap.parse_args()
     d = Path(a.dir)
     L = [f"# S4 morning evaluation ({d})", "", "Every number is from frozen weights; telemetry scores only. Controls: Fs = the equal-compute shuffled-outcome twin, h0 = the step-0 snapshot; n is given per row.", ""]
+    L += spot(a.spot) + [""] if a.spot else []
+    L += frozen_curve(a.frozen) if a.frozen else []
     L += frozen(d, a.runs.split(",")) + [""]
     L += regions([p for p in a.regions.split(",") if p])
     if a.adapt:
