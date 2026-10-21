@@ -74,7 +74,7 @@ def contact(a, feet, ground, b, on):
         d = float(np.hypot(feet[0] - aim(b, on)[0], feet[1] - aim(b, on)[1])) if feet is not None else np.inf
         return feet is not None and ground and abs(feet[0] - b[0]) <= b[2] / 2 and b[1] - b[3] / 2 <= feet[1] <= b[1] - b[3] / 2 + BAND * b[3], d
     y = feet[1] if feet is not None else a[1] + a[3] / 2
-    d = gap(a, b) + max(0.0, abs(y - b[1] - b[3] / 2) - BASE * b[3])
+    d = gap(a, b) + max(0.0, float(abs(y - b[1] - b[3] / 2) - BASE * b[3]))
     return d <= (SIDE if on == "side" else WIDE) * min(b[2], b[3]) + 2, d
 
 

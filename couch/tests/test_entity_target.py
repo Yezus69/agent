@@ -145,6 +145,7 @@ def test_contact_geometry():
     assert not contact(np.array([125.0, 128, 12, 24]), None, True, b, "side")[0]
     assert contact(np.array([125.0, 128, 12, 24]), None, True, b, "near")[0]
     assert not contact(np.array([117.0, 160, 12, 24]), None, True, b, "side")[0]
+    assert all(type(contact(np.float32([117.0, 128, 12, 24]), np.float32([117.0, 140.0]), True, b.astype(np.float32), on)[1]) is float for on in ("side", "near"))
     assert not contact(np.array([117.0, 128, 12, 24]), np.array([117.0, 175.0]), True, b, "near")[0]
     assert contact(None, np.array([100.0, 105.0]), True, b, "top")[0]
     assert not contact(None, np.array([100.0, 135.0]), True, b, "top")[0]
