@@ -14,6 +14,7 @@ from couch.agent.player import CHECK, NEAR, Ledger, program
 
 FLOOR, CEIL, RUN, RUN_WHITE, SETTLE, WINDOW = 24.0, 250.0, 5, 4, 5, 30
 SPAWN, MENU, SCENE, STEADY, CALM, STILL, HOLD, PUSH = 0.99, 0.95, 0.9, 0.995, 0.95, 0.97, 30, 0.935
+EVERY, SEEN, OUTS, MARGIN = 10, 300, 256, 0.05
 PLAYER, PROPOSER, CHAIN = 0, 1, 2
 
 
@@ -160,7 +161,8 @@ class ChainPointer:
         self.pre, self.cand, self.post, self.at, self.still = [None] * n, [None] * n, [None] * n, np.full(n, -10 ** 9), np.zeros(n, int)
         self.calm, self.calmed, self.anchor, self.fstill = np.zeros(n, bool), np.zeros(n, bool), np.zeros((n, 2)), np.zeros(n, int)
         self.ema, self.ended, self.exiting, self.faded = np.zeros(n), [], np.full(n, -10 ** 9), np.full(n, -10 ** 9)
-        self.refs, self.cands = [], []
+        self.refs, self.cands, self.outs, self.nout, self.seen = [], [], [], 0, [collections.deque(maxlen=SEEN) for _ in range(n)]
+        self.orng = np.random.default_rng(seed + 11)
         self.rng, self.chunks = np.random.default_rng(seed), Chunks(1, factors or [25], seed + 7)
         self.draws, self.tick, self.dirty = 0, 0, False
         self.arms = {}
@@ -348,18 +350,21 @@ class ChainPointer:
             self.end(i)
             self.judge(i)
         self.inside[i], self.entered[i] = True, True
+        self.seen[i].clear()
         self.note("enter", i, cos=round(c, 5))
+        self.save_refs()
         self.ended.append((i, "enter", self.tick))
         self.reset(i, "entry")
         self.life[i], self.born[i] = [], self.tick
         self.begin(i)
 
-    def leave(self, i, why):
+    def leave(self, i, why, **kw):
         self.score(i, False)
         self.end(i)
         self.judge(i, why == "fade")
         self.inside[i], self.k[i], self.tries[i] = False, -1, 0
-        self.note("leave", i, why=why)
+        self.seen[i].clear()
+        self.note("leave", i, why=why, **kw)
         self.ended.append((i, why, self.tick))
         self.dirty = True
 
@@ -475,6 +480,8 @@ class ChainPointer:
                 continue
             self.calm[i] &= steady[i] >= CALM
             if not self.win[i]:
+                if self.tick % EVERY == 0:
+                    self.view(i, tok[i])
                 continue
             self.win[i] -= 1
             if self.cand[i] is None and steady[i] >= STEADY:
@@ -495,7 +502,29 @@ class ChainPointer:
             self.spawned(post)
             self.enter(i, 0.0)
         elif moved and self.inside[i]:
-            self.leave(i, "exit" if self.tick - self.exiting[i] <= 150 else "fade")
+            if self.tick - self.exiting[i] <= 150:
+                return self.leave(i, "exit")
+            c = self.where(i, post)
+            if c is not None and c[0] > c[1] + MARGIN:
+                return self.note("leave_cancelled", i, cin=round(c[0], 4), cout=round(c[1], 4))
+            self.leave(i, "fade", **({} if c is None else {"cin": round(c[0], 4), "cout": round(c[1], 4)}))
+
+    def view(self, i, tok):
+        if self.inside[i]:
+            self.seen[i].append(tok.cpu())
+            return
+        self.nout += 1
+        j = len(self.outs) if len(self.outs) < OUTS else int(self.orng.integers(self.nout))
+        if j < len(self.outs):
+            self.outs[j] = tok.cpu()
+        elif j < OUTS:
+            self.outs.append(tok.cpu())
+
+    def where(self, i, post):
+        if not self.seen[i] or not self.outs:
+            return None
+        x = post.cpu()[None]
+        return float(cosine(x, torch.stack(list(self.seen[i]))).max()), float(cosine(x, torch.stack(self.outs)).max())
 
     def spawned(self, tok):
         for c in self.cands:
@@ -756,15 +785,19 @@ class ChainPointer:
             self.ledger.save()
 
     def save_refs(self):
-        if self.reffile is not None:
-            np.savez(self.reffile.with_suffix(".tmp.npz"), refs=torch.stack(self.refs).cpu().numpy())
+        if self.reffile is not None and (self.refs or self.outs):
+            stack = lambda x: torch.stack(x).cpu().numpy() if x else np.zeros((0, 15, 20, 64), np.int8)
+            np.savez(self.reffile.with_suffix(".tmp.npz"), refs=stack(self.refs), outs=stack(self.outs), nout=self.nout)
             os.replace(self.reffile.with_suffix(".tmp.npz"), self.reffile)
 
     def restore(self):
         if self.armfile is not None and self.armfile.exists():
             self.arms = json.loads(self.armfile.read_text())
         if self.reffile is not None and self.reffile.exists():
-            self.refs = [torch.as_tensor(r) for r in np.load(self.reffile)["refs"]]
+            z = np.load(self.reffile)
+            self.refs = [torch.as_tensor(r) for r in z["refs"]]
+            if "outs" in z:
+                self.outs, self.nout = [torch.as_tensor(r) for r in z["outs"]], int(z["nout"])
         path = self.run / "chain_state.json" if self.run is not None else None
         if path is None or not path.exists():
             return
