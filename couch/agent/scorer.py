@@ -32,7 +32,7 @@ def scene(m, s0, b, ent, tgt, top, n):
     asz = torch.where(av.any(1)[:, None], (ent[..., 4:6] * av[..., None]).sum(1) / av.sum(1).clamp_min(1)[:, None], torch.tensor(ASZ, device=ent.device))
     on = (ent[..., 0] == tgt[:, None].float()) & (tgt[:, None] > 0)
     live = ((ent[..., 1] == ENEMY) & ~on).float() * ent[..., 9].clamp(0, 1)
-    return {"E": paths(m, s0, b, ent, n), "sz": ent[..., 4:6], "asz": asz, "live": live, "tgt": torch.where(on.any(1), on.float().argmax(1), -1), "top": torch.as_tensor(top, device=ent.device, dtype=torch.bool), "ent": ent}
+    return {"E": paths(m, s0, b, ent, n), "sz": ent[..., 4:6], "asz": asz, "live": live, "tgt": torch.where(on.any(1), on.float().argmax(1), -1), "top": torch.as_tensor(top, device=ent.device, dtype=torch.bool)}
 
 
 def touch(av, E, s):
