@@ -1,6 +1,7 @@
 import argparse
 import copy
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -174,7 +175,9 @@ def main():
     m.save(ck, opt=opt.state_dict(), step=step, pvt=pvt.state_dict(), ut=ut.state_dict(), **keep)
     m.save(out / f"{name}_s{step}.pt", step=step, pvt=pvt.state_dict(), ut=ut.state_dict(), **keep)
     w(event="end", step=step, time=time.time())
+    log.close()
 
 
 if __name__ == "__main__":
     main()
+    os._exit(0)
