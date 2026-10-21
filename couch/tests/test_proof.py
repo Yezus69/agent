@@ -82,6 +82,20 @@ def test_curve_aa_control_not_separated(tmp_path):
     assert ap["slope"]["perm_p"] > 0.5 and ap["verdict"].startswith("slopes not separated") and ap["total"]["perm_p"] > 0.5
 
 
+def test_curve_counts_deaths_apart_from_hits(tmp_path):
+    f = _funnel()
+    w = _run(tmp_path, n=4, W=2, k=0)
+    z = dict(np.load(tmp_path / "telem" / "t00000000.npz"))
+    z["health"][100:, 1] = 0x080
+    z["health"][300:, 3] = 0x780
+    np.savez(tmp_path / "telem" / "t00000000.npz", **z)
+    res, _ = f.curve([tmp_path], hours=w / f.HOUR, B=200, spot="spot")
+    M = res["runs_out"][str(tmp_path)]["metrics"]
+    n = lambda k: sum(r["crl:W"][2] for r in M[k]["per_window"])
+    assert (n("hit_ch"), n("death_ch"), n("hd_ch")) == (2, 1, 3)
+    assert sum(r["crl:V"][2] for r in M["hd_ch"]["per_window"]) == 0
+
+
 def test_cli_curve_and_watch_once(tmp_path):
     w = _run(tmp_path)
     py = os.environ.get("PY", "/home/yezus/venvs/gpu/bin/python")
