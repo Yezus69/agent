@@ -250,7 +250,7 @@ def table(name, rep):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--name", required=True, help="output: runs/s3/remap/adapt/<name>.json")
+    ap.add_argument("--name", required=True, help="output: <outdir>/<name>.json")
     ap.add_argument("--model", default=None, help="comma-separated belief checkpoints")
     ap.add_argument("--match", default=None, help="glob of belief checkpoints: each twin gets the one with the largest step <= the twin's step")
     ap.add_argument("--twin", required=True, help="comma-separated twins, paired with --model in order; one twin pairs with every model; a twin with a belief runs with its own belief")
@@ -262,6 +262,7 @@ def main():
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--boot", type=int, default=10000)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--outdir", default=str(OUT))
     a = ap.parse_args()
     t0, dev = time.time(), torch.device(a.device)
     torch.set_num_threads(a.threads)
@@ -287,7 +288,7 @@ def main():
         ms, ts = step(mpath), step(tpath)
         evals.append({"model": mpath, "twin": tpath, "model_step": ms, "twin_step": ts, "step_ratio": round(ms / max(ts, 1), 4), "twin_belief": tw.belief, "curves": rep})
         print(table(Path(mpath).stem, rep), flush=True)
-    out = OUT / f"{a.name}.json"
+    out = Path(a.outdir) / f"{a.name}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     json.dump(info | {"bands": BANDS, "boot": a.boot, "evals": evals, "seconds": round(time.time() - t0, 1)}, open(out, "w"), indent=1)
     print("wrote", out, "seconds", round(time.time() - t0, 1), flush=True)

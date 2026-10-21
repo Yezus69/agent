@@ -13,6 +13,7 @@ sys.path.insert(0, "/home/yezus/agent/runs/rl/build")
 from eval_score import stages
 
 HZ, HOUR, TOKB = 10, 36000, 15 * 20 * 64
+RUNS = "/home/yezus/agent/runs"
 STAKE, FENCE = np.array([260.0, 1920.0]), np.array([1957.0, 768.0, 4886.0])
 GP, GP_LAND = 0x008008A9, 0x0080023C
 BINS = (("gap0-3", 0, 3), ("gap4-7", 4, 7), ("gap8-12", 8, 12))
@@ -428,10 +429,149 @@ def funnel(run, out=None, hours=1 / 3, draw=True, trainers=(), last=6, state=Non
     return res, "\n\n".join(text)
 
 
+REG = ("chomp", "bridge", "ditch", "far_east", "start", "low", "upper")
+REG_DEF = ("telemetry, first match wins: chomp < 900 units of the stake at y > 650; bridge x -850..750, z 5200..6100, y > 280; ditch x 900..2000, z 3500..5000, y < 300; "
+           "far_east x >= 2500; start x < -850, z > 3000; low y < 300; upper the rest")
+
+
+def region(pos, bob):
+    x, y, z = pos[..., 0], pos[..., 1], pos[..., 2]
+    d = np.hypot(x - STAKE[0], z - STAKE[1])
+    ms = ((d < 900) & (y > 650), (x > -850) & (x < 750) & (y > 280) & (z > 5200) & (z < 6100), (x > 900) & (x < 2000) & (z > 3500) & (z < 5000) & (y < 300), x >= 2500,
+          (x < -850) & (z > 3000), y < 300, np.ones(x.shape, bool))
+    r = np.full(x.shape, -1, np.int8)
+    for i in reversed(range(len(ms))):
+        r[ms[i]] = i
+    r[~bob] = -1
+    return r
+
+
+def per_body(r, masks):
+    out = np.zeros((len(masks), r.shape[1], len(REG)))
+    for j, mk in enumerate(masks):
+        k, b = np.nonzero(mk & (r >= 0))
+        np.add.at(out[j], (b, r[k, b]), 1)
+    return out
+
+
+def store_rows(names):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from crl_gate import Run, held
+    from couch.agent.crl import Source
+    out = {}
+    for nm in names:
+        r, s = Run(nm), Source(Path(RUNS) / nm / "store")
+        R = min(r.R, s.R)
+        tr = np.broadcast_to(~held(np.arange(r.n)), (R, r.n))
+        c = per_body(region(r.pos[:R], r.lv[:R] == 9), (tr, tr & (s.hit[:R] > 0), tr & (s.death[:R] > 0))).sum(1)
+        out[nm] = {"rows": int(R * r.n), "aligned_rows": int((r.trow[:R] >= 0).sum() * r.n), "course_rows": int(c[0].sum()), "hit_labels": bool(s.sense)}
+        out[nm] |= {g: {"rows": int(c[0, i]), "hit": int(c[1, i]), "death": int(c[2, i])} for i, g in enumerate(REG)}
+    return out
+
+
+def indexed(files):
+    roots = {}
+    for f in files:
+        for r in jl(f):
+            if r.get("event") == "start":
+                roots |= {k: v.get("rows") for k, v in r.get("stores", {}).items()}
+            elif r.get("event") == "reindex":
+                roots |= {k: roots.get(k) for k in [*r.get("grown", {}), *r.get("cells", {})]}
+    return roots
+
+
+def rate(ev, tk, B, rng):
+    i = rng.integers(0, len(ev), (B, len(ev)))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return ev[i].sum(1) / tk[i].sum(1) * HOUR
+
+
+def ci(v):
+    v = v[np.isfinite(v)]
+    return [round(float(q), 3) for q in np.percentile(v, [5, 95])] if len(v) else None
+
+
+def regions(runs, ref=None, B=2000, stores=(), trainers=(), out=None):
+    rng, G = np.random.default_rng(0), {}
+    for run in runs:
+        t, m, E, n, row0, tel = score(run)
+        tk, hit, died = per_body(region(t["pos"], m["bob"]), (m["bob"], tel["hit"], tel["died"]))
+        for nm, bodies in arms(run, n).items():
+            G[f"{Path(run).name}/{nm}" if len(runs) > 1 else nm] = (tk[bodies], hit[bodies] + died[bodies], hit[bodies], died[bodies])
+    ref = ref if ref in G else next((k for k in G if k.endswith("crl:C")), next(iter(G)))
+    rows = store_rows(stores)
+    tr = np.array([sum(v[g]["rows"] for v in rows.values()) for g in REG]) if rows else None
+    sparse = tr < np.median(tr) if rows else None
+    res = {"runs": [str(x) for x in runs], "regions": REG, "definition": REG_DEF, "ref": ref, "boot": B, "train_rows": rows, "indexed_roots": indexed(trainers),
+           "sparse": [REG[i] for i in np.flatnonzero(sparse)] if rows else None, "groups": {}}
+    pool = lambda a, sel: a[:, sel].sum(1, keepdims=True)
+    for nm, (tk, hd, hit, died) in G.items():
+        bs = rate(np.c_[hd, hd.sum(1)], np.c_[tk, tk.sum(1)], B, rng)
+        g = {"bodies": len(tk), "course_s": float(tk.sum() / HZ), "hits": int(hit.sum()), "deaths": int(died.sum()), "hd_ch": float(hd.sum() / max(tk.sum(), 1) * HOUR), "hd_ch_ci90": ci(bs[:, -1]), "cells": {}}
+        for i, reg in enumerate(REG):
+            c = tk[:, i].sum()
+            g["cells"][reg] = {"course_s": float(c / HZ), "bodies_in": int((tk[:, i] > 0).sum()), "hits": int(hit[:, i].sum()), "deaths": int(died[:, i].sum()),
+                               "hd_ch": float(hd[:, i].sum() / c * HOUR) if c else None, "hd_ch_ci90": ci(bs[:, i]) if c else None}
+        g["boot"] = bs
+        res["groups"][nm] = g
+    for nm, (tk, hd, hit, died) in G.items():
+        if nm == ref:
+            continue
+        g, r = res["groups"][nm], res["groups"][ref]
+        with np.errstate(invalid="ignore", divide="ignore"):
+            q = g["boot"] / r["boot"]
+        g["vs_ref"] = {reg: {"ratio": g["cells"][reg]["hd_ch"] / r["cells"][reg]["hd_ch"] if g["cells"][reg]["hd_ch"] is not None and r["cells"][reg]["hd_ch"] else None, "ci90": ci(q[:, i])}
+                       for i, reg in enumerate(REG)}
+        g["vs_ref"]["total"] = {"ratio": g["hd_ch"] / r["hd_ch"] if r["hd_ch"] else None, "ci90": ci(q[:, -1])}
+        if rows:
+            Rt, Rh = G[ref][:2]
+            for key, sel in (("sparse", sparse), ("dense", ~sparse)):
+                a, b = rate(pool(hd, sel), pool(tk, sel), B, rng)[:, 0], rate(pool(Rh, sel), pool(Rt, sel), B, rng)[:, 0]
+                pa, pb = hd[:, sel].sum() / max(tk[:, sel].sum(), 1), Rh[:, sel].sum() / max(Rt[:, sel].sum(), 1)
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    g[key] = {"regions": [REG[i] for i in np.flatnonzero(sel)], "course_s": float(tk[:, sel].sum() / HZ), "ref_course_s": float(Rt[:, sel].sum() / HZ),
+                              "events": int(hd[:, sel].sum()), "ref_events": int(Rh[:, sel].sum()), "ratio": float(pa / pb) if pb else None, "ci90": ci(a / b)}
+            s, d = g["sparse"], g["dense"]
+            held_ = s["ci90"] is not None and s["ci90"][1] < 1
+            g["statement"] = (f"{nm} vs {ref}, (hits+deaths)/course-h ratio: regions with few training rows ({','.join(s['regions'])}) {s['ratio'] and round(s['ratio'], 3)} CI90 {s['ci90']} "
+                              f"[{s['events']} vs {s['ref_events']} events, {s['course_s']:.0f} vs {s['ref_course_s']:.0f} course-s]; dense ({','.join(d['regions'])}) {d['ratio'] and round(d['ratio'], 3)} CI90 {d['ci90']} "
+                              f"[{d['events']} vs {d['ref_events']} events]: " + ("the reduction holds where training rows are few" if held_ else "no reduction shown where training rows are few"))
+    for g in res["groups"].values():
+        del g["boot"]
+    L = [f"regions {' '.join(map(str, runs))}  ref {ref}  body bootstrap {B}, CI90", f"  {REG_DEF}",
+         "  s = course-seconds in the region, n = bodies with time there, hd_ch = (telemetry hits + deaths) per course-hour there, /ref = ratio to the ref group"]
+    if rows:
+        L.append(f"{'train-body rows':>16}" + "".join(f"{g:>24}" for g in REG))
+        L += [f"{nm:>16}" + "".join(f"{v[g]['rows']:>11d} hit{v[g]['hit']:>4d} d{v[g]['death']:>3d}" for g in REG) + f"   (of {v['course_rows']} course rows, {v['rows']} rows, hit labels {v['hit_labels']})" for nm, v in rows.items()]
+        L.append(f"  sparse = training rows below the median region: {res['sparse']}")
+    if trainers:
+        known = [v for v in res["indexed_roots"].values() if v]
+        L.append(f"  trainer-indexed stores: {len(res['indexed_roots'])} roots, {sum(known)} store ticks at trainer start in {len(known)} of them")
+    for nm, g in res["groups"].items():
+        v = g.get("vs_ref", {}).get("total")
+        L.append(f"{nm}: {g['bodies']} bodies, {g['course_s']:.0f} course-s, hits {g['hits']} deaths {g['deaths']}, hd_ch {g['hd_ch']:.2f} {g['hd_ch_ci90']}" + ("" if v is None else f"  /ref {v['ratio'] and round(v['ratio'], 3)} {v['ci90']}"))
+        for reg in REG:
+            c, v = g["cells"][reg], g.get("vs_ref", {}).get(reg)
+            L.append(f"  {reg:>9} s {c['course_s']:8.0f} n {c['bodies_in']:2d} hits {c['hits']:4d} deaths {c['deaths']:3d} hd_ch " + ("     -" if c["hd_ch"] is None else f"{c['hd_ch']:6.2f} {c['hd_ch_ci90']}")
+                     + ("" if v is None else f"  /ref {'-' if v['ratio'] is None else round(v['ratio'], 3)} {v['ci90']}"))
+        if "statement" in g:
+            L.append("  " + g["statement"])
+    text = "\n".join(L)
+    if out:
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        json.dump(res, open(out, "w"), indent=1, default=lambda o: o.item() if hasattr(o, "item") else str(o))
+        Path(out).with_suffix(".txt").write_text(text + "\n")
+    return res, text
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("run")
+    ap.add_argument("run", nargs="+")
     ap.add_argument("--out", default="")
+    ap.add_argument("--regions", type=int, default=0, help="1: hits+deaths per course-hour by course region, per arm (prefixed by run when several), written to --out (.json, default <first run>/regions.json)")
+    ap.add_argument("--ref", default=None, help="--regions: reference group (default crl:C, else the first)")
+    ap.add_argument("--stores", default="", help="--regions: comma-separated store runs under runs/ for training rows per region, e.g. s4/n1,s3/x1K")
+    ap.add_argument("--boot", type=int, default=2000)
     ap.add_argument("--hours", type=float, default=1 / 3)
     ap.add_argument("--watch", type=float, default=0, help="minutes between scoreboards; 0 = once")
     ap.add_argument("--times", type=int, default=0, help="with --watch: stop after this many scoreboards (0 = until the run has stopped)")
@@ -441,6 +581,10 @@ def main():
     ap.add_argument("--min-tps", type=float, default=300, help="alert below this fleet tps (sum over bodies)")
     a = ap.parse_args()
     tr, state, k = [g for g in a.trainers.split(",") if g], {}, 0
+    if a.regions:
+        print(regions(a.run, a.ref, a.boot, [x for x in a.stores.split(",") if x], sorted(set(g for p in tr for g in glob.glob(p))), a.out or str(Path(a.run[0]) / "regions.json"))[1], flush=True)
+        return
+    a.run = a.run[0]
     while True:
         try:
             res, text = funnel(a.run, a.out or None, a.hours, bool(a.draw), tr, a.last, state, a.min_tps)

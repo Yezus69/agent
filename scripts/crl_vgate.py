@@ -184,27 +184,39 @@ def hours(path):
     return 0.0 if p == h0 or not h0.exists() else round((p.stat().st_mtime - h0.stat().st_mtime) / 3600, 3)
 
 
-def curve(paths, out, seed=0):
-    gs = [json.load(open(p)) for p in paths]
-    gs = [g for g in gs if "F" in g and "Fs" in g]
-    if len(gs) < 2:
-        json.dump({"gates": len(gs), "note": "need two checkpoints"}, open(out, "w"), indent=1)
-        return
-    x = np.log1p([g["hours"] for g in gs])
-    us = sorted(set().union(*(set(g["F"]["per_unit"]) | set(g["Fs"]["per_unit"]) for g in gs)))
+def curve(paths, out, seed=0, B=1000):
+    gs = sorted([g for g in (json.load(open(p)) | {"path": p} for p in paths) if "F" in g and "Fs" in g], key=lambda g: g["hours"])
+    us = sorted(set().union(set(), *(set(g["F"]["per_unit"]) | set(g["Fs"]["per_unit"]) for g in gs)))
     frac = lambda g, k, s: sum(g[k]["per_unit"].get(u, [0, 0])[0] for u in s) / max(1, sum(g[k]["per_unit"].get(u, [0, 0])[1] for u in s))
-    slope = lambda k, s: float(np.polyfit(x, [frac(g, k, s) for g in gs], 1)[0])
-    rng, bs = np.random.default_rng(seed), []
-    for _ in range(1000):
-        s = [us[j] for j in rng.integers(0, len(us), len(us))]
-        bs.append(slope("F", s) - slope("Fs", s))
-    pts = [{"hours": g["hours"], "F": g["F"]["i_top_quartile"], "Fs": g["Fs"]["i_top_quartile"], "F_auc": g["F"]["ii_auc"], "Fs_auc": g["Fs"]["ii_auc"], "n": g["F"]["i_positives"]} for g in gs]
-    noise = float(np.mean(np.abs(np.diff([p["F"] for p in pts])))) if len(pts) > 1 else None
-    r = {"points": pts, "slope_F": slope("F", us), "slope_Fs": slope("Fs", us), "slope_diff_ci90": [float(v) for v in np.percentile(bs, [5, 95])], "adjacent_spread_F": noise}
-    r["claim"] = bool(r["slope_diff_ci90"][0] > 0)
+    x = np.log1p([g["hours"] for g in gs])
+    fit = len(set(x)) > 1
+    slope = lambda k, s: float(np.polyfit(x, [frac(g, k, s) for g in gs], 1)[0]) if fit else float("nan")
+    rng = np.random.default_rng(seed)
+    S = [[us[j] for j in rng.integers(0, len(us), len(us))] for _ in range(B)] if us else []
+    c90 = lambda v: [round(float(q), 4) for q in np.percentile(v, [5, 95])] if len(v) and np.isfinite(v).all() else None
+    pts = []
+    for g in gs:
+        f, w = g["F"], g["Fs"]
+        bf, bw = np.array([frac(g, "F", s) for s in S]), np.array([frac(g, "Fs", s) for s in S])
+        pts.append({"gate": g["path"], "hours": g["hours"], "n": f["i_positives"], "units": g.get("units"), "F": f["i_top_quartile"], "F_ci90": c90(bf), "Fs": w["i_top_quartile"], "Fs_ci90": c90(bw),
+                    "diff": round(f["i_top_quartile"] - w["i_top_quartile"], 4), "diff_ci90": c90(bf - bw), "F_tel": f["i_tel"], "Fs_tel": w["i_tel"], "n_tel": f["i_tel_positives"],
+                    "F_auc": f["ii_auc"], "Fs_auc": w["ii_auc"], "ii_rows": f["ii_rows"], "F_iii": f["iii_neutral_safest"], "Fs_iii": w["iii_neutral_safest"], "pass": g.get("pass"), "undecided": g.get("undecided")})
+    bs = {k: np.array([slope(k, s) for s in S]) for k in ("F", "Fs")}
+    r = {"gates": len(gs), "x": "log(1+hours)", "points": pts, "slope_F": slope("F", us), "slope_F_ci90": c90(bs["F"]) if fit else None, "slope_Fs": slope("Fs", us),
+         "slope_Fs_ci90": c90(bs["Fs"]) if fit else None, "slope_diff": slope("F", us) - slope("Fs", us), "slope_diff_ci90": c90(bs["F"] - bs["Fs"]) if fit else None,
+         "adjacent_spread_F": float(np.mean(np.abs(np.diff([p["F"] for p in pts])))) if len(pts) > 1 else None}
+    r["claim"] = bool(r["slope_diff_ci90"] is not None and r["slope_diff_ci90"][0] > 0 and not pts[-1]["undecided"])
+    L = [f"curve of gate (i) over {len(gs)} checkpoints, x = log(1+h); CI90 by body bootstrap ({len(us)} units, {B} draws); (ii) and (iii) are point values",
+         f"{'hours':>6} {'n':>4} {'F (i)':>7} {'CI90':>18} {'Fs (i)':>7} {'CI90':>18} {'F-Fs':>7} {'CI90':>18} {'tel F/Fs (n)':>18} {'ii F/Fs (rows)':>20} {'iii F/Fs':>12}"]
+    for p in pts:
+        L.append(f"{p['hours']:6.2f} {p['n']:4d} {p['F']:7.3f} {str(p['F_ci90']):>18} {p['Fs']:7.3f} {str(p['Fs_ci90']):>18} {p['diff']:+7.3f} {str(p['diff_ci90']):>18} {p['F_tel']:.3f}/{p['Fs_tel']:.3f} ({p['n_tel']:3d})"
+                 f" {str(p['F_auc']):>6}/{str(p['Fs_auc']):<6}({p['ii_rows']:5d}) {str(p['F_iii']):>6}/{str(p['Fs_iii']):<6}")
+    L.append(f"slope F {r['slope_F']:.4f} {r['slope_F_ci90']}  Fs {r['slope_Fs']:.4f} {r['slope_Fs_ci90']}  F-Fs {r['slope_diff']:.4f} {r['slope_diff_ci90']}  adjacent spread F {r['adjacent_spread_F']}  claim {r['claim']}")
+    r["table"] = L
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
     json.dump(r, open(out, "w"), indent=1)
-    print(json.dumps(r), flush=True)
-
+    Path(out).with_suffix(".txt").write_text("\n".join(L) + "\n")
+    print("\n".join(L), flush=True)
 
 def main():
     ap = argparse.ArgumentParser()
