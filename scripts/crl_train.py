@@ -13,7 +13,7 @@ import torch
 
 from couch.agent.crl import CHAIN, CRL, HZ, PLACES, Windows, device, fit, goals, losses, stats, stores
 
-WEIGHT = {"foot": 1.0, "sup": 1.0, "saw": 0.5, "fade": 1.0, "hit": 0.5, "lat": 0.25, "q": 0.5, "v": 0.5, "reach": 0.5, "ens": 1.0, "pv": 1.0, "pv0": 1.0, "u": 1.0, "u0": 1.0, "hz": 1.0, "prop": 0.5}
+WEIGHT = {"foot": 1.0, "sup": 1.0, "saw": 0.5, "fade": 1.0, "hit": 0.5, "lat": 0.25, "q": 0.5, "v": 0.5, "reach": 0.5, "ens": 1.0, "pv": 1.0, "pv0": 1.0, "u": 1.0, "u0": 1.0, "hz": 1.0, "prop": 0.5, "opp": 0.25, "opp_m": 0.5}
 
 
 def main():
@@ -65,7 +65,7 @@ def main():
         own = m.state_dict()
         sd, grown = fit({k: v for k, v in state["crl"].items() if not k.startswith("ens.") or (k in own and own[k].shape == v.shape)}, own)
         miss = m.load_state_dict(sd, strict=False).missing_keys
-        if any(not k.startswith(("ens.", "pv.", "u.", "hz.", "prop.")) for k in miss):
+        if any(not k.startswith(("ens.", "pv.", "u.", "hz.", "prop.", "opp.")) for k in miss):
             raise KeyError(f"{src} lacks {miss}")
         step = state["step"]
         miss = miss + grown
