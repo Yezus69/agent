@@ -21,6 +21,8 @@ BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
 FACTORS = [25] + [2] * len(BUTTONS)
 OUT = Path("/home/yezus/agent/runs/s4")
 KEYS = ("id", "phrase", "variants", "expect", "program", "cycles", "timeout_s")
+XKEYS = ("id", "hypothesis", "at", "when", "variants", "control", "bit", "direction")
+BITS = ("hit", "death", "fade", "exit", "dealt", "milestone", "arrive")
 LOST, ROWS, COLS = 600, 6, 10
 HANDS = ("HOW YOUR BODIES USE THE CHAIN (without you): after entering the course a body heads for waypoint 1. A small pointer network, distilled from "
          "the local vision model's answers on earlier play, points on every fresh frame at the place named by the current waypoint's phrase (or one of "
@@ -30,7 +32,11 @@ HANDS = ("HOW YOUR BODIES USE THE CHAIN (without you): after entering the course
          "body there and fires the program once the vision model says Mario stands on top of the place. When a body has spent longer on a waypoint "
          "than its own measured cost of coming back to it, it may run the restart program and re-enter. A death or an exit from the course restarts "
          "the chain at waypoint 1 after the next entry. Your bodies also sense on their own when Mario is hurt (HIT) and when a life ends in a death "
-         "(DEATH); these are their own senses, not the game's memory.")
+         "(DEATH); these are their own senses, not the game's memory. EXPERIMENTS you name are run by the bodies themselves: while a body pursues the "
+         "experiment's waypoint, the local vision model checks a fresh frame every 2 s for the experiment's moment; on its yes the body runs the control "
+         "half of the time and one of the variants (chosen at random) otherwise, and records which of its own senses fired within 5 s of the start: HIT, "
+         "DEATH, FADE (the screen faded out), EXIT (left the course), DEALT (it damaged, defeated or changed something by its own action), MILESTONE (a "
+         "named goal event such as a star, confirmed by a second look) and ARRIVE (the next waypoint confirmed).")
 LOOK = ("FRAMES OF YOUR OWN BODIES (attached, two sheets, one life per row, {cols} frames per row spread evenly over the row's span, the band above each "
         "frame gives the row, the seconds since the row's start, and HIT or DEATH when the body sensed one since the previous frame; the small yellow "
         "circle is where the pointer was sending the body at that frame, no circle: it pointed nowhere).\n"
@@ -56,6 +62,16 @@ TASK = ("REVISE THE CHAIN for the same objective from what your bodies did. Keep
         "visible on the screen from where a body stands at the previous waypoint. You may rewrite any phrase, variants, expect, timeout and program, "
         "including the move at the program waypoint and the restart program. " + FIELDS + " rationale: one paragraph, what you saw in the frames "
         "and the counts, and why each change. Answer JSON only.")
+XTASK = ("EXPERIMENTS: also name up to 3 hypotheses about how to get past the place where your bodies fail, as experiments for the next hours. "
+         "Each: id (a new unique id, or the id of one you keep testing unchanged); hypothesis, one sentence; at, the id of a waypoint of your new chain, "
+         "the one the body is pursuing when the experiment may start; when, the moment to start it as it looks on one frame of the screen (a short "
+         "phrase the vision model can judge from a single frame); variants, 1-3 programs (the step format above, each with its cycles) that try the "
+         "hypothesis in different ways; control, the program it is compared against at the same moment (an empty program: the body carries on as it "
+         "would without the experiment); bit, the sensed outcome the hypothesis is about (hit, death, fade, exit, dealt, milestone, arrive); direction, "
+         "whether the variants should cause more or fewer of it than the control. verdicts: one per experiment in the OUTCOME TABLE: keep (the "
+         "variants beat the control clearly; put what it taught into the chain, for instance the waypoint's program, and say so) or drop (no effect or "
+         "worse), with a one-sentence conclusion for your notebook; to keep testing an undecided one, give it no verdict and list it again unchanged "
+         "under experiments. Do not repeat a dropped hypothesis.")
 
 
 def shape(n):
@@ -63,9 +79,69 @@ def shape(n):
     wp = {"type": "object", "properties": {"id": {"type": "string"}, "phrase": {"type": "string"}, "variants": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 3}, "expect": {"type": "string"},
                                            "program": step | {"maxItems": 16}, "cycles": {"type": "integer"}, "timeout_s": {"type": "number"}},
           "required": list(KEYS), "additionalProperties": False}
+    arm = {"type": "object", "properties": {"program": step | {"maxItems": 16}, "cycles": {"type": "integer"}}, "required": ["program", "cycles"], "additionalProperties": False}
+    x = {"type": "object", "properties": {"id": {"type": "string"}, "hypothesis": {"type": "string"}, "at": {"type": "string"}, "when": {"type": "string"}, "variants": {"type": "array", "items": arm, "minItems": 1, "maxItems": 3},
+                                          "control": arm, "bit": {"type": "string", "enum": list(BITS)}, "direction": {"type": "string", "enum": ["more", "fewer"]}}, "required": list(XKEYS), "additionalProperties": False}
+    verdict = {"type": "object", "properties": {"id": {"type": "string"}, "keep": {"type": "boolean"}, "conclusion": {"type": "string"}}, "required": ["id", "keep", "conclusion"], "additionalProperties": False}
     return {"type": "object", "properties": {"objective": {"type": "string"}, "waypoints": {"type": "array", "items": wp, "minItems": 2, "maxItems": n + 3}, "restart": step | {"minItems": 1, "maxItems": 16},
-                                             "rationale": {"type": "string"}},
-            "required": ["objective", "waypoints", "restart", "rationale"], "additionalProperties": False}
+                                             "experiments": {"type": "array", "items": x, "maxItems": 3}, "verdicts": {"type": "array", "items": verdict}, "rationale": {"type": "string"}},
+            "required": ["objective", "waypoints", "restart", "experiments", "verdicts", "rationale"], "additionalProperties": False}
+
+
+def checked(new, book, v):
+    ids, out, why = [w["id"] for w in new["waypoints"]], [], []
+    for x in new.get("experiments") or []:
+        x = {k: x.get(k) for k in XKEYS}
+        old = book.get(str(x["id"]))
+        if old is not None and (old["status"] == "dropped" or any(old.get(k) != x[k] for k in ("at", "when", "variants", "control"))):
+            x["id"] = f"{x['id']}_r{v}"
+        if x["at"] not in ids or not str(x["when"] or "").strip() or x["bit"] not in BITS or x["id"] in {y["id"] for y in out}:
+            why.append(f"{x['id']}: bad at, when, bit or id")
+        elif not x["variants"] or not all(len(program(a.get("program") or [], BUTTONS, FACTORS)) for a in x["variants"]):
+            why.append(f"{x['id']}: a variant has no program")
+        else:
+            out.append(x)
+    return out[:3], why
+
+
+def table(run, ids=None):
+    rows = [json.loads(l) for l in open(run / "experiments.jsonl")] if (run / "experiments.jsonl").exists() else []
+    by = collections.defaultdict(lambda: collections.defaultdict(list))
+    for r in rows:
+        if r.get("kind") == "experiment" and (ids is None or r["id"] in ids):
+            by[r["id"]][int(r["variant"])].append(r["bits"])
+    return {x: {v: {"n": len(b)} | {k: sum(int(y.get(k, 0)) for y in b) for k in BITS} for v, b in sorted(arms.items())} for x, arms in by.items()}
+
+
+def diff(a, c, k):
+    p, q = (a[k] + 1) / (a["n"] + 2), (c[k] + 1) / (c["n"] + 2)
+    se = np.sqrt(p * (1 - p) / (a["n"] + 2) + q * (1 - q) / (c["n"] + 2))
+    return p - q, p - q - 1.645 * se, p - q + 1.645 * se
+
+
+def outcomes(tab, book):
+    lines, name = [], lambda v: "control" if v < 0 else f"variant {v + 1}"
+    for xid, arms in tab.items():
+        x, c = book.get(xid, {}), arms.get(-1)
+        lines.append(f"- {xid} (at {x.get('at')}, when '{x.get('when')}', about {x.get('bit')}, {x.get('direction')}): " + "; ".join(f"{name(v)} n={a['n']}: " + ", ".join(f"{k} {a[k]}" for k in BITS) for v, a in arms.items()))
+        for v, a in arms.items():
+            if v >= 0 and c is not None and x.get("bit") in BITS:
+                d, lo, hi = diff(a, c, x["bit"])
+                lines.append(f"  {name(v)} minus control, share with {x['bit']} within 5 s: {d:+.2f} (90% interval {lo:+.2f} to {hi:+.2f})")
+    return "\n".join(lines) or "(no experiment has run yet)"
+
+
+def notes(book):
+    return "\n".join(f"- {k} [{h['status']}] {h.get('hypothesis')} (at {h.get('at')}, when '{h.get('when')}')" + (f": {h['conclusion']}" if h.get("conclusion") else "") for k, h in book.items()) or "(empty)"
+
+
+def remember(book, xps, verdicts, tab, v):
+    for d in verdicts or []:
+        if d["id"] in book:
+            book[d["id"]] |= {"status": "kept" if d["keep"] else "dropped", "conclusion": d["conclusion"], "table": tab.get(d["id"]), "decided": v}
+    for x in xps:
+        book[x["id"]] = book.get(x["id"], {}) | x | {"status": "testing", "since": book.get(x["id"], {}).get("since", v), "table": tab.get(x["id"])}
+    return book
 
 
 def validate(old, new):
@@ -249,26 +325,14 @@ def version(here):
     return max(have + [1]) + 1
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--reflect", required=True)
-    ap.add_argument("--since", type=int, default=0)
-    ap.add_argument("--chain", default=str(OUT / "chain.json"))
-    ap.add_argument("--model", default="gpt-6.1-sol")
-    ap.add_argument("--effort", default="medium")
-    ap.add_argument("--dry", type=int, default=0)
-    ap.add_argument("--install", type=int, default=0)
-    ap.add_argument("--cap", type=float, default=120.0)
-    a = ap.parse_args()
-    run, here = Path(a.reflect), OUT / "route"
-    here.mkdir(parents=True, exist_ok=True)
+def build(a, run, here, since):
     v = version(here)
     vdir = here / f"v{v}"
-    vdir.mkdir(exist_ok=True)
+    vdir.mkdir(parents=True, exist_ok=True)
     chain = json.loads(Path(a.chain).read_text())
     ids = [w["id"] for w in chain["waypoints"]]
     n = len(json.loads((run / "chain_state.json").read_text())["k"])
-    sp, lives, sense, end = spells(run, a.since)
+    sp, lives, sense, end = spells(run, since)
     L = lost(lives, ids)
     deep, lrows = sorted({x["depth"] for x in L}, reverse=True), []
     for j, d in enumerate(deep):
@@ -279,40 +343,99 @@ def main():
     sheets = [sheet(film, plan, lrows, sense, vdir / "sheet_lost.jpg", "L", cap), sheet(film, plan, prows, sense, vdir / "sheet_post.jpg", "P", cap, tail=True)]
     ltxt = "\n".join(f"L{j + 1}: confirmed {x['reached']} at +0 s, then did not confirm {x['next']} for {(x['t1'] - x['t0']) / 10:.0f} s ({x['timeouts']} timeouts, {x['deaths']} deaths); the life ended by {x['end']}" for j, x in enumerate(lrows))
     ptxt = "\n".join(f"P{j + 1}: {s['wp']} pursued for {(s['t1'] - s['t0']) / 10:.0f} s over {s['tries']} tries, ended by {s['end']}, deaths {s['deaths']}, on-top asks {s['asks']} (yes {s['yes']})" for j, s in enumerate(prows))
-    current = {"objective": chain["objective"], "waypoints": [{k: w.get(k) for k in KEYS} for w in chain["waypoints"]], "restart": chain.get("restart")}
-    own = (f"- window: ticks {a.since}..{end} ({(end - a.since) / 36000:.2f} h of play), {n} bodies, {len(lives)} course lives, "
+    current = {"objective": chain["objective"], "waypoints": [{k: w.get(k) for k in KEYS} for w in chain["waypoints"]], "restart": chain.get("restart"), "experiments": chain.get("experiments") or []}
+    own = (f"- window: ticks {since}..{end} ({(end - since) / 36000:.2f} h of play), {n} bodies, {len(lives)} course lives, "
            f"lives ended by: {dict(collections.Counter(l['end'] for l in lives))}\n{counts(sp, chain)}")
+    book = json.loads((here / "notebook.json").read_text()) if (here / "notebook.json").exists() else {}
+    tab = table(run, set(book))
     text = (f"{load('sm64')['brief'].strip()}\n\n{HANDS}\n\nCURRENT CHAIN (written by you earlier from your own play):\n{json.dumps(current, indent=1)}\n\n"
-            f"WHAT YOUR BODIES DID WITH IT (own counts from the run logs):\n{own}\n\n{LOOK.format(cols=COLS, lost=LOST // 10, cap=int(a.cap), lrows=ltxt, prows=ptxt)}\n\n{TASK}")
+            f"WHAT YOUR BODIES DID WITH IT (own counts from the run logs):\n{own}\n\n{LOOK.format(cols=COLS, lost=LOST // 10, cap=int(a.cap), lrows=ltxt, prows=ptxt)}\n\n"
+            f"YOUR EXPERIMENT NOTEBOOK (hypotheses you named before and your verdicts):\n{notes(book)}\n\n"
+            f"OUTCOME TABLE (your bodies' own senses at each experiment start, all play so far):\n{outcomes(tab, book)}\n\n{TASK}\n\n{XTASK}")
     (vdir / "prompt.txt").write_text(text)
-    (vdir / "rows.json").write_text(json.dumps({"run": str(run), "since": a.since, "lost": lrows, "visits": prows, "n_lost": len(L), "n_visits": len(P)}, indent=1))
-    print(json.dumps({"v": v, "prompt_chars": len(text), "lost_lives": len(L), "lost_rows": len(lrows), "visits": len(P), "visit_rows": len(prows), "sheets": [str(s) for s in sheets]}), flush=True)
-    if a.dry:
-        return
-    from couch.agent.s2 import S2
-    s2 = S2(model=a.model, effort=a.effort, workers=1, limit=1, timeout=1200.0, log=str(vdir / "s2_raw.jsonl"), max_weekly=93)
-    try:
-        before, t0 = s2.meter(), time.time()
-        ans = s2.ask(text, sheets, schema=shape(len(ids)), key=f"s4-reflect-v{v}", scale=1).result()
-        after = s2.meter()
-    finally:
-        s2.close()
-    row = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "model": a.model, "effort": a.effort, "weekly_before": before, "weekly_after": after, "secs": round(time.time() - t0, 1), "answer": ans}
-    (vdir / "answer.json").write_text(json.dumps(row, indent=1))
-    print(json.dumps({k: row[k] for k in ("weekly_before", "weekly_after", "secs")}), flush=True)
+    (vdir / "rows.json").write_text(json.dumps({"run": str(run), "since": since, "lost": lrows, "visits": prows, "n_lost": len(L), "n_visits": len(P), "table": tab}, indent=1))
+    print(json.dumps({"v": v, "prompt_chars": len(text), "lost_lives": len(L), "lost_rows": len(lrows), "visits": len(P), "visit_rows": len(prows), "experiments_run": {k: sum(a["n"] for a in t.values()) for k, t in tab.items()}, "sheets": [str(s) for s in sheets]}), flush=True)
+    return {"v": v, "vdir": vdir, "chain": chain, "text": text, "sheets": sheets, "book": book, "tab": tab, "end": end, "ids": ids}
+
+
+def apply(a, here, b, ans, meta, run, since):
+    v, chain, book = b["v"], b["chain"], b["book"]
     added, removed = validate(chain, ans)
-    new = {"objective": ans["objective"], "restart": ans["restart"], "waypoints": [w | {"program": w["program"] or None} for w in ans["waypoints"]], "written": row["time"],
-           "source": "thinker", "model": a.model, "previous": a.chain, "evidence": [str(run)], "since": a.since, "prompt": str(vdir / "prompt.txt"), "added": added, "removed": removed}
+    book = remember(book, [], ans.get("verdicts"), b["tab"], v)
+    xps, why = checked(ans, book, v)
+    new = {"objective": ans["objective"], "restart": ans["restart"], "waypoints": [w | {"program": w["program"] or None} for w in ans["waypoints"]], "experiments": xps, "experiments_rejected": why,
+           "written": meta["time"], "source": "thinker", "model": meta["model"], "previous": a.chain, "evidence": [str(run)], "since": since, "prompt": str(b["vdir"] / "prompt.txt"), "added": added, "removed": removed}
     path = here / f"chain_v{v}.json"
     path.write_text(json.dumps(new, indent=1))
     (here / f"rationale_v{v}.txt").write_text(ans["rationale"].strip() + "\n")
-    print("added", added, "removed", removed, "->", path, flush=True)
+    (here / "notebook.json").write_text(json.dumps(remember(book, xps, [], b["tab"], v), indent=1))
+    print("added", added, "removed", removed, "experiments", [x["id"] for x in xps], "rejected", why, "->", path, flush=True)
     if a.install:
         if not (here / "chain_v1.json").exists():
             shutil.copy(a.chain, here / "chain_v1.json")
         shutil.copy(path, Path(a.chain).with_suffix(".tmp"))
         os.replace(Path(a.chain).with_suffix(".tmp"), a.chain)
         print("installed", a.chain, flush=True)
+    return new
+
+
+def calls(here, hours=12.0):
+    if not (here / "meter.jsonl").exists():
+        return 0
+    return sum(time.time() - json.loads(l)["unix"] < hours * 3600 for l in open(here / "meter.jsonl"))
+
+
+def reflect(a, since):
+    run, here = Path(a.reflect), Path(a.out)
+    here.mkdir(parents=True, exist_ok=True)
+    b = build(a, run, here, since)
+    if a.dry:
+        return b["end"]
+    meta = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "unix": time.time(), "model": a.model, "effort": a.effort, "v": b["v"]}
+    if a.answer:
+        got = json.loads(Path(a.answer).read_text())
+        ans, meta["model"] = got.get("answer", got), "replay:" + a.answer
+    else:
+        if calls(here) >= a.calls:
+            print(json.dumps({"stop": "call cap", "calls": calls(here), "cap": a.calls}), flush=True)
+            return None
+        from couch.agent.s2 import S2
+        s2 = S2(model=a.model, effort=a.effort, workers=1, limit=1, timeout=1200.0, log=str(b["vdir"] / "s2_raw.jsonl"), max_weekly=93)
+        try:
+            meta["weekly_before"], t0 = s2.meter(), time.time()
+            ans = s2.ask(b["text"], b["sheets"], schema=shape(len(b["ids"])), key=f"s4-reflect-v{b['v']}-{int(t0)}", scale=1).result()
+            meta["weekly_after"], meta["secs"] = s2.meter(), round(time.time() - t0, 1)
+        finally:
+            s2.close()
+        with open(here / "meter.jsonl", "a") as fh:
+            fh.write(json.dumps(meta) + "\n")
+        print(json.dumps({k: meta[k] for k in ("weekly_before", "weekly_after", "secs")}), flush=True)
+    (b["vdir"] / "answer.json").write_text(json.dumps(meta | {"answer": ans}, indent=1))
+    apply(a, here, b, ans, meta, run, since)
+    return b["end"]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--reflect", required=True)
+    ap.add_argument("--since", type=int, default=0)
+    ap.add_argument("--chain", default=str(OUT / "chain.json"))
+    ap.add_argument("--out", default=str(OUT / "route"))
+    ap.add_argument("--model", default="gpt-6.1-sol")
+    ap.add_argument("--effort", default="medium")
+    ap.add_argument("--dry", type=int, default=0)
+    ap.add_argument("--answer", default="")
+    ap.add_argument("--install", type=int, default=0)
+    ap.add_argument("--cap", type=float, default=120.0)
+    ap.add_argument("--every", type=float, default=0.0)
+    ap.add_argument("--calls", type=int, default=10)
+    a = ap.parse_args()
+    since = a.since
+    while True:
+        since = reflect(a, since)
+        if not a.every or since is None or (Path(a.reflect) / "STOP").exists():
+            break
+        time.sleep(a.every * 60)
 
 
 if __name__ == "__main__":

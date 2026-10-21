@@ -268,6 +268,8 @@ CHECK = ("The player controls Mario in this 3D game and was trying to get to: \"
 NEAR = ("The player controls Mario in this 3D game and is heading for: \"{intent}\". Is Mario close to that place now: the place itself is on the image and "
         "Mario is within a few steps of it, about two seconds of walking or less? Answer no when it is farther away, hidden, not on the image, or you are unsure.")
 CHECKS = {"type": "object", "properties": {"yes": {"type": "boolean"}}, "required": ["yes"], "additionalProperties": False}
+WHEN = ("This is one frame of a video game. Does the frame show this right now: \"{intent}\"? Answer yes only when you can see it; no when it is not "
+        "on the image or you are unsure.")
 ONTOP = ("The player controls Mario in this 3D game. Is Mario standing ON TOP of this: \"{intent}\"? Answer yes only when his feet are on its top "
          "surface; no when he is beside it, under it, in the air, on something else that looks similar, or it is not on the image.")
 STEPS = {"type": "object", "properties": {"visible": {"type": "boolean"}, "side": {"type": "string", "enum": ["none", "left", "right", "ahead", "behind"]}, "done": {"type": "boolean"},
@@ -286,7 +288,7 @@ class Grounder:
         self.checks = []
 
     def check(self, mid, stage, frame, intent):
-        self.checks.append((mid, stage, self.local.ask((NEAR if stage == 2 else CHECK).format(intent=intent), [frame], schema=CHECKS, key=json.dumps({"check": mid, "stage": stage}), scale=1)))
+        self.checks.append((mid, stage, self.local.ask((NEAR if stage == 2 else WHEN if stage == 3 else CHECK).format(intent=intent), [frame], schema=CHECKS, key=json.dumps({"check": mid, "stage": stage}), scale=1)))
 
     def ontop(self, mid, frame, intent):
         self.checks.append((mid, 0, self.local.ask(ONTOP.format(intent=intent), [frame], schema=CHECKS, key=json.dumps({"ontop": mid}), scale=1)))
