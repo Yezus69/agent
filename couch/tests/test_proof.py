@@ -54,7 +54,7 @@ def test_curve_v_vs_w(tmp_path):
     w = _run(tmp_path)
     res, text = f.curve([tmp_path], hours=w / f.HOUR, B=500, spot="spot", out=str(tmp_path / "curve.json"))
     R = res["runs_out"][str(tmp_path)]
-    assert R["pair"] == ["crl:V", "crl:W"] and R["windows"] == 4
+    assert R["pair"] == ["crl:V", "crl:W"] and R["windows"] == 4 and R["partial"] == []
     ap = R["metrics"]["approach_ch"]
     ch = w / f.HOUR * 6
     assert [r["crl:V"][2] for r in ap["per_window"]] == [6, 12, 18, 24] and [r["crl:W"][2] for r in ap["per_window"]] == [6, 6, 6, 6]

@@ -15,7 +15,7 @@ from eval_score import stages
 HZ, HOUR, TOKB = 10, 36000, 15 * 20 * 64
 RUNS = "/home/yezus/agent/runs"
 CHAIN = "/home/yezus/agent/runs/s4/chain.json"
-MIN_EV = 10
+MIN_EV = 20
 STAKE, FENCE = np.array([260.0, 1920.0]), np.array([1957.0, 768.0, 4886.0])
 GP, GP_LAND = 0x008008A9, 0x0080023C
 BINS = (("gap0-3", 0, 3), ("gap4-7", 4, 7), ("gap8-12", 8, 12))
@@ -666,11 +666,13 @@ def curve(runs, pair=None, hours=1.0, B=2000, spot=None, out=None, seed=0):
         a, b = tuple(pair) if pair and pair[0] in groups and pair[1] in groups else ("crl:V", "crl:W") if "crl:V" in groups and "crl:W" in groups else ("parity:even", "parity:odd")
         z = lambda k: g.get(k, np.zeros((H, n)))
         boot = {nm: rng.integers(0, len(groups[nm]), (B, len(groups[nm]))) for nm in (a, b)}
+        kh = z("known").sum(1)
+        full = kh >= 0.5 * kh.max()
         perm = np.argsort(rng.random((B, len(groups[a]) + len(groups[b]))), 1)
         R = {"pair": [a, b], "bodies": {a: groups[a], b: groups[b]}, "windows": H, "course_h": {nm: z("course")[:, groups[nm]].sum(1).round(3).tolist() for nm in (a, b)},
-             "body_h": {nm: (z("known")[:, groups[nm]].sum(1) / HOUR).round(3).tolist() for nm in (a, b)}, "metrics": {}}
+             "body_h": {nm: (z("known")[:, groups[nm]].sum(1) / HOUR).round(3).tolist() for nm in (a, b)}, "partial": np.flatnonzero(~full).tolist(), "metrics": {}}
         L += [f"curve {run}  pair {a} (n={len(groups[a])}) vs {b} (n={len(groups[b])})  windows of {w} ticks  spot {spot}  body bootstrap {B}, CI90",
-              f"  course-h {a}: {R['course_h'][a]}", f"  course-h {b}: {R['course_h'][b]}"]
+              f"  course-h {a}: {R['course_h'][a]}", f"  course-h {b}: {R['course_h'][b]}", f"  partial windows (< half the fullest window's body-hours, left out of slopes): {R['partial']}"]
         for key in SPOT:
             num, den, sign, txt = SPOT_DEF[key]
             if num not in g and num not in ("approach", "zone", "hd"):
@@ -682,13 +684,14 @@ def curve(runs, pair=None, hours=1.0, B=2000, spot=None, out=None, seed=0):
                          "all": ratio(N.sum(), D.sum()), "all_rep": ratio(N.T[boot[nm]].sum((1, 2)), D.T[boot[nm]].sum((1, 2)))}
             Nq, Dq, na = z(num)[:, bs][:, perm], z(den)[:, bs][:, perm], len(groups[a])
             qa, qb = ratio(Nq[..., :na].sum(-1), Dq[..., :na].sum(-1)).T, ratio(Nq[..., na:].sum(-1), Dq[..., na:].sum(-1)).T
-            null_s, null_t = slope(qa) - slope(qb), ratio(Nq[..., :na].sum((0, 2)), Dq[..., :na].sum((0, 2))) - ratio(Nq[..., na:].sum((0, 2)), Dq[..., na:].sum((0, 2)))
-            obs_s, obs_t = slope(M[a]["est"][None])[0] - slope(M[b]["est"][None])[0], M[a]["all"] - M[b]["all"]
+            null_s, null_t = slope(np.where(full, qa, np.nan)) - slope(np.where(full, qb, np.nan)), ratio(Nq[..., :na].sum((0, 2)), Dq[..., :na].sum((0, 2))) - ratio(Nq[..., na:].sum((0, 2)), Dq[..., na:].sum((0, 2)))
+            obs_s, obs_t = slope(np.where(full, M[a]["est"], np.nan)[None])[0] - slope(np.where(full, M[b]["est"], np.nan)[None])[0], M[a]["all"] - M[b]["all"]
             pv = lambda null, obs: None if not np.isfinite(obs) or not np.isfinite(null).any() else round(float(np.mean(np.abs(null[np.isfinite(null)]) >= abs(obs) - 1e-12)), 4)
-            sa, sb = slope(M[a]["rep"]), slope(M[b]["rep"])
+            cut = lambda v: np.where(full, v, np.nan)
+            sa, sb = slope(cut(M[a]["rep"])), slope(cut(M[b]["rep"]))
             f = lambda v: None if not np.isfinite(v) else round(float(v), 4)
             nev = float(z(num)[:, bs].sum())
-            row = {"sign": sign, "events": nev, "per_window": [], "slope": {a: [f(slope(M[a]["est"][None])[0]), ci(sa)], b: [f(slope(M[b]["est"][None])[0]), ci(sb)], "diff": ci(sa - sb), "perm_p": pv(null_s, obs_s)},
+            row = {"sign": sign, "events": nev, "per_window": [], "slope": {a: [f(slope(cut(M[a]["est"])[None])[0]), ci(sa)], b: [f(slope(cut(M[b]["est"])[None])[0]), ci(sb)], "diff": ci(sa - sb), "perm_p": pv(null_s, obs_s)},
                    "total": {a: [f(M[a]["all"]), ci(M[a]["all_rep"])], b: [f(M[b]["all"]), ci(M[b]["all_rep"])], "diff": ci(M[a]["all_rep"] - M[b]["all_rep"]), "perm_p": pv(null_t, obs_t)}}
             for j in range(H):
                 row["per_window"].append({"w": j, "diff": ci(M[a]["rep"][:, j] - M[b]["rep"][:, j])} | {nm: [f(M[nm]["est"][j]), ci(M[nm]["rep"][:, j]), round(float(M[nm]["n"][j]), 3), round(float(M[nm]["d"][j]), 3)] for nm in (a, b)})
