@@ -13,8 +13,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from couch.agent.motor import DEATH, EXIT, HIT, H, Dyn, Store, decode, onehot, twohot
+from couch.agent.motor import ARRIVE, DEATH, EXIT, HIT, H, Dyn, Store, decode, onehot, twohot
 from couch.agent.scorer import FORCED, ROW, XP
+from couch.agent.sense import chain_rows
 
 KS, EK, TOK, LAG, RISE = (4, 9, 19), (9, 19), 15 * 20 * 64, H, 25
 SCALE = torch.linspace(8, 60, H)[list(Store.SLOTS)]
@@ -405,8 +406,8 @@ def stores(root="/home/yezus/agent/runs", factors=(25,) + (2,) * 8):
 
 
 class Source:
-    def __init__(self, root, hold=6, held=(0,), arm=None, place=None, shuffle=None, parms=(), imag=None):
-        self.root, self.run, self.arm, self.shuffle, self.parms = Path(root), Path(root).parent, arm, shuffle, tuple(parms)
+    def __init__(self, root, hold=6, held=(0,), arm=None, place=None, shuffle=None, parms=(), imag=None, arrive=True):
+        self.root, self.run, self.arm, self.shuffle, self.parms, self.arrive = Path(root), Path(root).parent, arm, shuffle, tuple(parms), arrive
         self.irec = np.zeros(0, IMG) if imag is None else imag
         self.lp = Path(place) / f"{self.run.name}.npz" if place is not None else None
         self.sid = zlib.crc32(str(self.root).encode())
@@ -606,7 +607,14 @@ class Source:
         if hasms:
             x = np.asarray(self.view("ms", np.uint8)[:R])
             self.ms = ((np.r_[x, np.zeros((R - len(x), self.n), np.uint8)] & MS) > 0).astype(np.uint8)
-        self.sensed = np.array([ev is not None, self.sense, ev is not None and (em.get("dealt") is True or bool(self.dealt.any())), hasms and (em.get("milestone") is True or bool(self.ms.any()))])
+        self.arr = np.zeros((R, self.n), np.uint8) if ev is None else ((ev & ARRIVE) > 0).astype(np.uint8)
+        for r, env, _, why, hi, t in chain_rows(self.run / "chain.jsonl", tick, ("advance",)):
+            if why == "verified" and env < self.n and r < hi and tick[r] == t:
+                self.arr[r, env] = 1
+        mson = hasms and (em.get("milestone") is True or bool(self.ms.any()))
+        if self.arrive:
+            self.ms, mson = self.ms | self.arr, mson or bool(self.arr.any())
+        self.sensed = np.array([ev is not None, self.sense, ev is not None and (em.get("dealt") is True or bool(self.dealt.any())), mson])
         self.dt = deathtime(self.death, self.hit, tick)
         if self.shuffle is not None:
             rng = np.random.default_rng([self.shuffle, self.sid])
@@ -757,10 +765,10 @@ class Windows:
     MIX = {"uniform": 0.2, "raised": 0.2, "xp": 0.2, "forced": 0.1, "held": 0.1, "hit": 0.1, "rise": 0.1, "death": 0.05}
     OFF = {"prop": (0, 0), "imag": (0, 0), "raised": (0, 0), "xp": (0, 0), "forced": (0, 0), "held": (0, 4), "hit": (1, 20), "rise": (1, 20), "place": (0, 0), "death": (1, 20)}
 
-    def __init__(self, roots, ctx=150, warm=50, anchors=8, horizon=100, kmax=2560, seed=0, threads=16, hold=6, arm=None, remap=0.5, rwarm=5, place=None, goals=None, shuffle=None, parms=(), imagined=None):
-        self.shuffle, self.skipped, self.parms, self.ipath = shuffle, {}, tuple(parms), Path(imagined) if imagined else None
+    def __init__(self, roots, ctx=150, warm=50, anchors=8, horizon=100, kmax=2560, seed=0, threads=16, hold=6, arm=None, remap=0.5, rwarm=5, place=None, goals=None, shuffle=None, parms=(), imagined=None, arrive=True):
+        self.shuffle, self.skipped, self.parms, self.ipath, self.arrive = shuffle, {}, tuple(parms), Path(imagined) if imagined else None, arrive
         self.irec, self.imt = self.imread()
-        self.src, self.arm, self.remap, self.rwarm = [Source(r, hold, arm=arm, place=place, shuffle=shuffle, parms=parms, imag=self.irec) for r in roots], arm, remap, rwarm
+        self.src, self.arm, self.remap, self.rwarm = [Source(r, hold, arm=arm, place=place, shuffle=shuffle, parms=parms, imag=self.irec, arrive=arrive) for r in roots], arm, remap, rwarm
         self.place, self.goals = place, None if goals is None else np.asarray(goals, np.float32)
         self.MIX = dict(Windows.MIX) | ({"place": 1.25} if place is not None else {}) | ({"prop": 0.1} if self.parms else {}) | ({"imag": 0.1} if self.ipath else {})
         self.ctx, self.warm, self.A, self.horizon, self.kmax, self.hold = ctx, warm, anchors, horizon, kmax, hold
@@ -791,13 +799,13 @@ class Windows:
                     s.imagine(self.irec)
             grown = grown or [-1]
         for i in [i for i in grown if i >= 0]:
-            self.src[i] = Source(self.src[i].root, self.hold, arm=self.arm, place=self.place, shuffle=self.shuffle, parms=self.parms, imag=self.irec)
+            self.src[i] = Source(self.src[i].root, self.hold, arm=self.arm, place=self.place, shuffle=self.shuffle, parms=self.parms, imag=self.irec, arrive=self.arrive)
         have, added = {s.root for s in self.src}, []
         for r in roots:
             if Path(r) in have or str(r) in self.skipped:
                 continue
             try:
-                self.src.append(Source(r, self.hold, arm=self.arm, place=self.place, shuffle=self.shuffle, parms=self.parms, imag=self.irec))
+                self.src.append(Source(r, self.hold, arm=self.arm, place=self.place, shuffle=self.shuffle, parms=self.parms, imag=self.irec, arrive=self.arrive))
                 added.append(len(self.src) - 1)
             except (OSError, ValueError, KeyError) as e:
                 self.skipped[str(r)] = repr(e)

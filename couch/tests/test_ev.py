@@ -185,3 +185,23 @@ def test_backfill_aligns_chain_and_sense_events_to_their_rows(tmp_path):
     got = {(int(tick[r]), int(b), int(out[r, b])) for r, b in zip(*np.nonzero(out))}
     assert got == {(30, 0, ENTRY), (60, 0, ARRIVE), (120, 0, DEATH | FADE), (195, 1, DEATH | FADE), (300, 1, ENTRY), (840, 2, ENTRY), (220 + 50, 2, HIT), (600 + 10, 0, HIT)}
     assert stats["lost"] == 1 and stats["rows"] == 750
+
+
+def test_a_verified_advance_is_a_milestone_row_that_the_twin_rolls(tmp_path):
+    from types import SimpleNamespace
+    from couch.agent.crl import Source
+    from couch.agent.scorer import price
+    root = fixture(tmp_path)
+    with open(tmp_path / "chain.jsonl", "w") as fh:
+        for t, env, why in ((200, 1, "verified"), (250, 2, "timeout"), (1100, 3, "verified")):
+            fh.write(json.dumps({"kind": "advance", "tick": t, "env": env, "why": why}) + "\n")
+    s = Source(root)
+    assert s.ms[200, 1] == 1 and s.ms[250, 2] == 0 and s.ms[400, 3] == 1 and s.ms.sum() == 2 and s.sensed[3]
+    assert s.count[3] == 2 and sorted(s.tm) == [100, 200]
+    off = Source(root, arrive=False)
+    assert off.ms.sum() == 0 and not off.sensed[3] and off.count[3] == 0
+    sh = Source(root, shuffle=1)
+    assert sh.ms.sum() == 2 and sh.sensed[3] and sh.ms[200, 1] + sh.ms[400, 3] < 2
+    m = SimpleNamespace(p_dh=0.02, p_md=0.0, t_ms=float(np.median(s.tm)), events=[1, 1, 0, s.count[3]])
+    P = price(m, np.array([300.0], np.float32))
+    assert P[0, 3] == -30.0 * 150 / 10 and P[0, 1] == np.float32(300.0 * 0.02)

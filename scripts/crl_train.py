@@ -36,6 +36,7 @@ def main():
     ap.add_argument("--shuffle-outcomes", type=int, default=0, help="1: lineage Fs, every store's outcome bits (hit, death, exit, dealt, milestone) are rolled per body by a seeded offset in [R/3, 2R/3]; same windows, same compute")
     ap.add_argument("--prop-arms", default="V", help="comma list of crl arms (<run>/crl_arms.json) whose planned rows (not FORCED/XP) train the proposal head on the executed chunk with the plan's goal; F takes V, its twin Fs takes W")
     ap.add_argument("--imagined", default="", help="scripts/imagine.py output of this lineage (imagined_<name>.bin): its agreed solutions train the proposal head at their rows, weighted by agreement; re-read when it changes")
+    ap.add_argument("--arrive-milestone", type=int, default=1, help="1: a verified chain advance (ev ARRIVE, chain.jsonl advance why=verified) is a milestone positive at its row for u and the price; Fs rolls it with the other outcomes")
     ap.add_argument("--reinit", default="", help="comma list of heads re-initialised after loading: fade (ev row 3), u, hz")
     a = ap.parse_args()
     out, name, dev = Path(a.out), ("t0" if a.twin else "crl") + (f"_{a.name}" if a.name else ""), torch.device(a.dev)
@@ -55,7 +56,7 @@ def main():
         ids = [x["id"] for x in json.load(open(a.chain))["waypoints"]]
         assert set(ids) <= set(G), f"goals lack {set(ids) - set(G)}"
         gv = [G[k] for k in ids][:PLACES]
-    win = Windows(stores(), seed=a.seed + 7 * a.twin, arm=a.xp_arm, remap=a.remap_weight, place=a.progress, goals=gv, shuffle=a.seed + 1 if a.shuffle_outcomes else None, parms=[x for x in a.prop_arms.split(",") if x], imagined=a.imagined or None)
+    win = Windows(stores(), seed=a.seed + 7 * a.twin, arm=a.xp_arm, remap=a.remap_weight, place=a.progress, goals=gv, shuffle=a.seed + 1 if a.shuffle_outcomes else None, parms=[x for x in a.prop_arms.split(",") if x], imagined=a.imagined or None, arrive=bool(a.arrive_milestone))
     factors = win.src[0].factors
     m = CRL.warm(a.dyn, factors, belief=not a.twin)
     step, grown, miss = 0, [], [k for k in m.state_dict()]
@@ -108,9 +109,9 @@ def main():
         opt.load_state_dict(state["opt"])
     log = open(out / f"{name}_train.jsonl", "a")
     w = lambda **r: (log.write(json.dumps(r) + "\n"), log.flush())
-    w(event="start", time=time.time(), step=step, twin=a.twin, shuffle_outcomes=a.shuffle_outcomes, reinit=sorted(re), p_dh=[nf, nh, m.p_dh], events=m.events, p_md=m.p_md, t_ms=m.t_ms, props=m.props, prop_arms=a.prop_arms, imagined=a.imagined, grown=grown, dev=a.dev, init=str(src), xp_arm=a.xp_arm, remap_weight=a.remap_weight, params=sum(p.numel() for p in m.parameters()),
+    w(event="start", time=time.time(), step=step, twin=a.twin, shuffle_outcomes=a.shuffle_outcomes, arrive_milestone=a.arrive_milestone, reinit=sorted(re), p_dh=[nf, nh, m.p_dh], events=m.events, p_md=m.p_md, t_ms=m.t_ms, props=m.props, prop_arms=a.prop_arms, imagined=a.imagined, grown=grown, dev=a.dev, init=str(src), xp_arm=a.xp_arm, remap_weight=a.remap_weight, params=sum(p.numel() for p in m.parameters()),
       progress=a.progress, goals=list(G) if G else None,
-      stores={str(s.root): {"rows": s.R, "n": s.n, "train_bodies": len(s.bodies), "sense": s.sense, "labels": s.labels, "cells": s.cells, "events": {k: int(len(v[0])) for k, v in s.ev.items()}, "places": int((s.lab >= 0).sum()), "deaths": int(s.death.sum()), "ev": (s.root / "ev.bin").exists(), "sensed": s.sensed.tolist(), "outcomes": s.count} for s in win.src})
+      stores={str(s.root): {"rows": s.R, "n": s.n, "train_bodies": len(s.bodies), "sense": s.sense, "labels": s.labels, "cells": s.cells, "events": {k: int(len(v[0])) for k, v in s.ev.items()}, "places": int((s.lab >= 0).sum()), "deaths": int(s.death.sum()), "ev": (s.root / "ev.bin").exists(), "sensed": s.sensed.tolist(), "outcomes": s.count, "arrive": int(s.arr[:, s.bodies].sum())} for s in win.src})
     if fresh:
         evs, hzev = m.events, m.hzevents
         new = lambda h: h in re or any(k.startswith(h + ".") and k not in grown for k in miss)
