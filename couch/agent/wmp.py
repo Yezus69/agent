@@ -176,7 +176,7 @@ def window(s, b, w0, pos):
         x = entarr(np.asarray(s.ent[w0:w0 + L, b]))
         ent[:len(x)] = x
     return {"tok": s.frames(b, w0, CTX, np.empty((CTX, 15, 20, 64), np.int8)), "pad": s.pad[w0 - 1:w0 + L, b].astype(np.int64), "foot": s.foot[sl, b].astype(np.float32), "ev": e.astype(np.float32),
-            "ent": ent, "pos": np.asarray(pos, np.int64), "y": y, "gm": gm, "qy": qy, "qm": qm, "sensed": s.sensed.astype(np.float32)}
+            "ent": ent, "pos": np.asarray(pos, np.int64), "y": y, "gm": gm, "qy": qy, "qm": qm, "sensed": s.wsens.astype(np.float32)}
 
 
 class Moments:

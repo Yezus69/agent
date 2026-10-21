@@ -94,7 +94,7 @@ def main():
     ap.add_argument("--random", type=int, default=4, help="random chunks per moment (baseline in the AWR pool and the metrics)")
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--bc", type=float, default=0.5, help="weight of the own-pad prior (hindsight goal) that keeps the actor inside the model's data")
-    ap.add_argument("--entropy", type=float, default=1e-3)
+    ap.add_argument("--entropy", type=float, default=0.02)
     ap.add_argument("--tau", type=float, default=0.5)
     ap.add_argument("--temp", type=float, default=1.0)
     ap.add_argument("--beta", type=float, default=1.0, help="pessimism: cost + beta * |ensemble disagreement|")
