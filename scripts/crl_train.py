@@ -39,6 +39,7 @@ def main():
     ap.add_argument("--ms-gate", default="", help="path of an admission file: until it exists the checkpoint carries t_ms None, so the scorer prices milestones 0 while the head keeps training")
     ap.add_argument("--arrive-milestone", type=int, default=1, help="1: a verified chain advance (ev ARRIVE, chain.jsonl advance why=verified) is a milestone positive at its row for u and the price; Fs rolls it with the other outcomes")
     ap.add_argument("--reinit", default="", help="comma list of heads re-initialised after loading: fade (ev row 3), u, hz")
+    ap.add_argument("--opp-mem", type=int, default=0, help="1: the scene head reads a per-cell memory (GRU over each cell's last 4.5 s at 0.5 s steps)")
     a = ap.parse_args()
     out, name, dev = Path(a.out), ("t0" if a.twin else "crl") + (f"_{a.name}" if a.name else ""), torch.device(a.dev)
     out.mkdir(parents=True, exist_ok=True)
@@ -59,7 +60,7 @@ def main():
         gv = [G[k] for k in ids][:PLACES]
     win = Windows(stores(), seed=a.seed + 7 * a.twin, arm=a.xp_arm, remap=a.remap_weight, place=a.progress, goals=gv, shuffle=a.seed + 1 if a.shuffle_outcomes else None, parms=[x for x in a.prop_arms.split(",") if x], imagined=a.imagined or None, arrive=bool(a.arrive_milestone))
     factors = win.src[0].factors
-    m = CRL.warm(a.dyn, factors, belief=not a.twin)
+    m = CRL.warm(a.dyn, factors, belief=not a.twin, mem=state.get("mem", a.opp_mem) if state is not None and src == ck else a.opp_mem)
     step, grown, miss = 0, [], [k for k in m.state_dict()]
     if state is not None:
         own = m.state_dict()

@@ -28,7 +28,7 @@ HIT, DEATH, EXIT, BACK, DH = 1, 2, 16, 150, 600
 DEALT, MS = 128, 1
 HZ = ((1, 20), (1, 50), (2, 50))
 OUTCOMES = ("death", "hit", "dealt", "milestone")
-OK, OTHR = (5, 10, 20, 30, 50), (8.0, 9.1, 9.4, 9.5, 9.7)
+OK, OTHR, MEM = (5, 10, 20, 30, 50), (8.0, 9.1, 9.4, 9.5, 9.7), tuple(range(45, 0, -5))
 CHAIN = "/home/yezus/agent/runs/s3/chain/chain.json"
 PLACES = len(json.load(open(CHAIN))["waypoints"]) if os.path.exists(CHAIN) else 6
 
@@ -108,27 +108,37 @@ def scene(t0, tk, f0, fk):
 
 
 class Opp(nn.Module):
-    def __init__(self, w=256, hb=512, g=128, hid=256, D=64):
+    def __init__(self, w=256, hb=512, g=128, hid=256, D=64, mem=0):
         super().__init__()
-        self.g, self.pos, self.cell = mlp(w + hb, 512, g), nn.Parameter(torch.randn(300, 32) * 0.1), mlp(2 * D + 32 + g + len(OK), hid, D + 1)
+        self.g, self.pos, self.cell = mlp(w + hb, 512, g), nn.Parameter(torch.randn(300, 32) * 0.1), mlp(2 * D + 32 + g + len(OK) + (D if mem else 0), hid, D + 1)
+        self.mem = nn.GRU(D, D, batch_first=True) if mem else None
 
-    def forward(self, h, b, cur, vel, ki):
+    def memory(self, cur, past):
+        N, T = past.shape[:2]
+        x = (past - cur[:, None]).permute(0, 2, 1, 3).reshape(N * 300, T, -1)
+        return self.mem(x)[1][0].view(N, 300, -1)
+
+    def forward(self, h, b, cur, vel, ki, z=None):
         g = self.g(torch.cat([h, b.to(h.dtype)], -1))
         N, dt = len(h), g.dtype
-        x = torch.cat([cur.to(dt), vel.to(dt), self.pos.to(dt).expand(N, -1, -1), g[:, None].expand(-1, 300, -1), F.one_hot(ki, len(OK)).to(dt)[:, None].expand(-1, 300, -1)], -1)
-        o = self.cell(x)
+        x = [cur.to(dt), vel.to(dt), self.pos.to(dt).expand(N, -1, -1), g[:, None].expand(-1, 300, -1), F.one_hot(ki, len(OK)).to(dt)[:, None].expand(-1, 300, -1)] + ([] if z is None else [z.to(dt)])
+        o = self.cell(torch.cat(x, -1))
         return o[..., 0], o[..., 1:]
 
 
-def opp_rows(m, h, b, t0, tp, ki):
+def memory(m, t0, past):
+    return m.opp.memory(decode(t0).flatten(1, 2), decode(past).flatten(2, 3)) if m.opp.mem is not None else None
+
+
+def opp_rows(m, h, b, t0, tp, ki, z=None):
     hk = h[torch.arange(len(h), device=h.device), torch.tensor([min(k, H) - 1 for k in OK], device=h.device)[ki]]
-    return m.opp(hk, b, decode(t0).flatten(1, 2), (decode(t0) - decode(tp)).flatten(1, 2), ki)
+    return m.opp(hk, b, decode(t0).flatten(1, 2), (decode(t0) - decode(tp)).flatten(1, 2), ki, z)
 
 
 class CRL(nn.Module):
-    def __init__(self, factors, belief=True, w=256, hb=512):
+    def __init__(self, factors, belief=True, w=256, hb=512, mem=0):
         super().__init__()
-        self.factors, self.A, self.hb, self.belief = list(factors), sum(factors), hb, belief
+        self.factors, self.A, self.hb, self.belief, self.memo = list(factors), sum(factors), hb, belief, mem
         self.dyn = Dyn(factors, w=w)
         if belief:
             self.bel, self.mix = nn.GRU(w + self.A, hb, batch_first=True), nn.Linear(hb, w)
@@ -145,7 +155,7 @@ class CRL(nn.Module):
         with torch.random.fork_rng(devices=[]):
             self.prop = Prop(factors, w)
         with torch.random.fork_rng(devices=[]):
-            self.opp = Opp(w, hb)
+            self.opp = Opp(w, hb, mem=mem)
         self.register_buffer("mu", torch.zeros(len(KS), 768))
         self.register_buffer("sd", torch.ones(len(KS), 768))
         self.register_buffer("start_pad", torch.tensor([factors[0] // 2] + [0] * (len(factors) - 1)))
@@ -214,13 +224,13 @@ class CRL(nn.Module):
 
     def save(self, path, **extra):
         tmp = Path(path).with_suffix(".tmp")
-        torch.save({"crl": self.state_dict(), "factors": self.factors, "belief": self.belief} | {k: getattr(self, k, None) for k in STATS} | extra, tmp)
+        torch.save({"crl": self.state_dict(), "factors": self.factors, "belief": self.belief, "mem": self.memo} | {k: getattr(self, k, None) for k in STATS} | extra, tmp)
         os.replace(tmp, path)
 
     @classmethod
     def load(cls, path, dev="cpu", ens=False):
         s = torch.load(path, map_location=dev)
-        m = cls(s["factors"], s["belief"]).to(dev)
+        m = cls(s["factors"], s["belief"], mem=s.get("mem", 0)).to(dev)
         own = m.state_dict()
         sd, grown = fit({k: v for k, v in s["crl"].items() if not k.startswith("ens.") or (k in own and own[k].shape == v.shape)}, own)
         if not ens and not all(k in sd for k in own if k.startswith("ens.")):
@@ -232,8 +242,8 @@ class CRL(nn.Module):
         return m.eval()
 
     @classmethod
-    def warm(cls, dyn_path, factors, belief=True, dev="cpu"):
-        m = cls(factors, belief)
+    def warm(cls, dyn_path, factors, belief=True, dev="cpu", mem=0):
+        m = cls(factors, belief, mem=mem)
         s = torch.load(dyn_path, map_location="cpu")
         m.dyn.load_state_dict(s.get("dyn", s))
         return m.to(dev)
@@ -411,6 +421,7 @@ def opp_loss(m, h, ba, tok, foot, flag, pos):
     L, nk = tok.shape[1], len(OK)
     j0 = (pos + 2).flatten()
     wi = torch.arange(W, device=tok.device).repeat_interleave(A)
+    za = memory(m, tok[wi, j0], tok[wi[:, None], j0[:, None] - torch.tensor(MEM, device=tok.device)]) if m.opp.mem is not None else None
     ki = torch.arange(nk, device=tok.device).repeat(len(j0))
     r, j0, wi = torch.arange(len(j0), device=tok.device).repeat_interleave(nk), j0.repeat_interleave(nk), wi.repeat_interleave(nk)
     k = torch.tensor(OK, device=tok.device)[ki]
@@ -423,7 +434,7 @@ def opp_loss(m, h, ba, tok, foot, flag, pos):
     r, j0, wi, ki, jk = r[ok], j0[ok], wi[ok], ki[ok], jk[ok]
     d, keep = scene(tok[wi, j0], tok[wi, jk], foot[wi, j0], foot[wi, jk])
     mv = (d.norm(dim=-1) > torch.tensor(OTHR, device=tok.device)[ki][:, None]) & keep
-    lo, yo = opp_rows(m, h[r], ba[r], tok[wi, j0], tok[wi, j0 - 2], ki)
+    lo, yo = opp_rows(m, h[r], ba[r], tok[wi, j0], tok[wi, j0 - 2], ki, None if za is None else za[r])
     lm = (F.binary_cross_entropy_with_logits(lo.float(), mv.float(), reduction="none") * keep).sum() / keep.sum().clamp_min(1)
     lr = (((yo.float() - d) ** 2).mean(-1) * mv).sum() / mv.sum().clamp_min(1)
     return lr, lm

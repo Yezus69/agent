@@ -45,6 +45,23 @@ def test_opponent_head_trains_through_the_belief_and_masks_resets(tmp_path):
     assert lo.shape == (2, 300) and yo.shape == (2, 300, 64)
 
 
+def test_per_cell_memory_variant_trains_and_round_trips(tmp_path):
+    rng, n, R = np.random.default_rng(1), 6, 260
+    st = Store(tmp_path / "store", n, FACTORS)
+    for t in range(R):
+        pad = np.stack([rng.integers(0, 25, n)] + [rng.random(n) < 0.3 for _ in range(8)], 1)
+        foot = np.concatenate([rng.uniform(0, 300, (n, 2)), rng.random((n, 3))], 1)
+        st.add(tok=rng.integers(-20, 20, (n, 15, 20, 64)), foot=foot, pad=pad, y=rng.normal(0, 9, (n, 4, 2)), flag=np.zeros(n, bool), count=np.zeros((n, 4)), tick=np.full(n, 1000 + t))
+    st.close()
+    bt = Windows([tmp_path / "store"], ctx=80, warm=50, anchors=4, seed=1, threads=2).batch(4)
+    m = CRL(FACTORS, mem=1).train()
+    l = losses(m, bt)
+    g = torch.autograd.grad(l["opp_m"], [m.opp.mem.weight_ih_l0, m.bel.weight_ih_l0])
+    assert all(x.abs().sum() > 0 for x in g)
+    m.save(tmp_path / "m.pt")
+    assert CRL.load(tmp_path / "m.pt").opp.mem is not None and CRL(FACTORS).opp.mem is None
+
+
 def test_old_checkpoints_load_without_the_head(tmp_path):
     m = CRL(FACTORS)
     sd = {k: v for k, v in m.state_dict().items() if not k.startswith("opp.")}
