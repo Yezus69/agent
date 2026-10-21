@@ -82,7 +82,7 @@ def view(run, out, bodies):
     ent.tofile(dst / "ent.bin")
     json.dump({"n": len(bodies), "factors": json.load(open(run / "store/meta.json"))["factors"], "stride": 1}, open(dst / "meta.json", "w"))
     json.dump({"run": str(run), "r0": r0, "bodies": bodies}, open(out / "view/source.json", "w"))
-    print("view", r0, R, {b: int((ent[:, j, :, 0] > 0).any(-1).sum()) for j, b in enumerate(bodies)})
+    print("view", r0, R, {b: int(((ent[:, j]["cls"] == 2) & (ent[:, j]["vis"] > 0)).any(-1).sum()) for j, b in enumerate(bodies)})
 
 
 def main():
@@ -94,6 +94,8 @@ def main():
     ap.add_argument("--dev", default="cuda:0")
     ap.add_argument("--thr", type=float, default=0.35)
     ap.add_argument("--view", type=int, default=0)
+    ap.add_argument("--lo", type=int, default=0)
+    ap.add_argument("--hi", type=int, default=2 ** 62)
     a = ap.parse_args()
     if a.view:
         return view(Path(a.run), Path(a.out), [int(x) for x in a.bodies.split(",")])
@@ -107,19 +109,20 @@ def main():
     proc = Owlv2Processor.from_pretrained(M)
     net = Owlv2ForObjectDetection.from_pretrained(M, torch_dtype=torch.float16).to(a.dev).eval()
     for b in [int(x) for x in a.bodies.split(",")]:
-        ft, fr = [], []
+        ft, det = [], []
         for f in sorted((run / "episodes").glob(f"e{b:02d}_*.npz")):
             z = np.load(f)
-            for k, t in enumerate(z["film_tick"]):
-                ft.append(int(t))
-                fr.append(cv2.imdecode(np.frombuffer(z["film_jpg"][z["film_off"][k]:z["film_off"][k + 1]].tobytes(), np.uint8), 1)[..., ::-1].copy())
-        ft = np.array(ft, np.int64)
+            ks = [k for k, t in enumerate(z["film_tick"]) if a.lo <= t < a.hi]
+            if not ks:
+                continue
+            ft += [int(z["film_tick"][k]) for k in ks]
+            det.append(detect(net, proc, ents, [cv2.imdecode(np.frombuffer(z["film_jpg"][z["film_off"][k]:z["film_off"][k + 1]].tobytes(), np.uint8), 1)[..., ::-1].copy() for k in ks], a.dev))
+        ft, det = np.array(ft, np.int64), np.concatenate(det)
         o = np.argsort(ft, kind="stable")
-        ft, fr = ft[o], [fr[i] for i in o]
+        ft, det = ft[o], det[o]
         rows = np.searchsorted(tick, ft)
         ok = (rows < len(tick)) & (tick[np.minimum(rows, len(tick) - 1)] == ft)
-        ft, rows, fr = ft[ok], rows[ok], [x for x, k in zip(fr, ok) if k]
-        det = detect(net, proc, ents, fr, a.dev)
+        ft, rows, det = ft[ok], rows[ok], det[ok]
         rec = track(ft, det, np.nan_to_num(foot[rows, b].astype(np.float32)), ents, a.thr)
         np.savez(out / f"b{b:02d}.npz", rows=rows, tick=ft, rec=rec, det=det.astype(np.float16))
         print(b, len(ft), {en["phrase"]: float((det[:, i, 4] >= a.thr).mean()) for i, en in enumerate(ents)}, flush=True)

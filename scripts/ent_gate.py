@@ -15,11 +15,11 @@ MID = (10, 20, 30)
 CTX = 152
 
 
-def rows(s, bodies, cls, every, cap, seed):
+def rows(s, bodies, col, cls, every, cap, seed):
     rng, out = np.random.default_rng(seed), []
     for b in bodies:
         x = entarr(np.asarray(s.ent[:s.R, b]))
-        on = ((x[..., 1] == cls) & (x[..., 10] > 0)).any(-1)
+        on = ((x[..., col] == cls) & (x[..., 10] > 0)).any(-1)
         t = np.flatnonzero(on)
         t = t[(t >= CTX) & (t + ER < s.R)]
         t = t[(s.seg[t - CTX + 1, b] == s.seg[t + ER, b])]
@@ -70,18 +70,20 @@ def main():
     ap.add_argument("--store", required=True)
     ap.add_argument("--bodies", default="1,3,5,7")
     ap.add_argument("--cls", type=int, default=2)
+    ap.add_argument("--id", type=int, default=0, help="select one entity id instead of a class")
     ap.add_argument("--every", type=int, default=3)
     ap.add_argument("--cap", type=int, default=1500)
     ap.add_argument("--out", required=True)
     ap.add_argument("--dev", default="cuda:0")
     a = ap.parse_args()
     s = Source(a.store, hold=10 ** 6)
-    bt = rows(s, [int(x) for x in a.bodies.split(",")], a.cls, a.every, a.cap, 0)
+    col, val = (0, a.id) if a.id else (1, a.cls)
+    bt = rows(s, [int(x) for x in a.bodies.split(",")], col, val, a.every, a.cap, 0)
     b, t = bt[:, 0], bt[:, 1]
     tg = [s.etarget(int(tt), int(bb)) for bb, tt in zip(b, t)]
     ey, em, ec, ecm = (np.stack([x[j] for x in tg]) for j in range(4))
     x0 = entarr(np.asarray(s.ent[t, b]))
-    slot = np.array([int(np.flatnonzero((r[:, 1] == a.cls) & (r[:, 10] > 0))[0]) for r in x0])
+    slot = np.array([int(np.flatnonzero((r[:, col] == val) & (r[:, 10] > 0))[0]) for r in x0])
     ar = np.arange(len(t))
     ey, em, ec, ecm = ey[ar, slot], em[ar, slot], ec[ar, slot], ecm[ar, slot]
     v = x0[ar, slot][:, 6:8]
@@ -111,19 +113,22 @@ def main():
     body, block = b, b * 1000 + t // 600
     res = {"models": dict(x.split("=", 1) for x in a.model), "store": a.store, "rows": int(len(t)), "bodies": sorted(set(b.tolist())), "ok": OK, "err_px": {}, "vs": {}, "contact": {}}
     for k, e in err.items():
-        res["err_px"][k] = {"1-3s": round(float(np.nanmean(np.nanmean(e[:, mid], 1))), 2)} | {f"k{K}": round(float(np.nanmean(e[:, i])), 2) for i, K in enumerate(OK)} | {"n": int(np.isfinite(e[:, mid]).all(1).sum())}
+        res["err_px"][k] = {"1-3s": round(float(np.nanmean(e[:, mid])), 2)} | {f"k{K}": round(float(np.nanmean(e[:, i])), 2) for i, K in enumerate(OK)} | {"n": int(np.isfinite(e[:, mid]).any(1).sum()), "n_k": [int(np.isfinite(e[:, i]).sum()) for i in range(len(OK))]}
     names = [x.split("=", 1)[0] for x in a.model]
     for mn in names:
         for base in [x for x in err if x != mn]:
             dd = np.nanmean(err[base][:, mid] - err[mn][:, mid], 1)
-            dd = np.where(np.isfinite(err[base][:, mid]).all(1) & np.isfinite(err[mn][:, mid]).all(1), dd, np.nan)
             res["vs"][f"{base}-{mn}"] = {"body": boot(dd, body), "block": boot(dd, block)}
+    ev = np.asarray(s.view("ev", np.uint8)[:s.R])
+    hit = np.stack([[(ev[tt + 1:tt + K + 1, bb] & 1).any() for K in OK] for bb, tt in zip(b, t)]).astype(np.float32)
     for i, K in enumerate(OK):
+        y = hit[:, i]
+        res["contact"][f"hit_k{K}"] = {"pos": int(y.sum()), "n": int(len(y))} | {k: round(float(auc(c[:, i][np.isfinite(c[:, i])], y[np.isfinite(c[:, i])])), 3) for k, c in cont.items()}
         m = ecm[:, i] > 0
         res["contact"][f"k{K}"] = {"pos": int(ec[m, i].sum()), "n": int(m.sum())} | {k: round(float(auc(c[m, i][np.isfinite(c[m, i])], ec[m, i][np.isfinite(c[m, i])])), 3) for k, c in cont.items()}
     json.dump(res, open(a.out, "w"), indent=1)
     lines = [f"rows {res['rows']} bodies {res['bodies']}"]
-    lines += [f"  err {k:16s} 1-3s {v['1-3s']:7.2f}  " + " ".join(f"k{K} {v[f'k{K}']:6.2f}" for K in OK) + f"  n {v['n']}" for k, v in res["err_px"].items()]
+    lines += [f"  err {k:16s} 1-3s {v['1-3s']:7.2f}  " + " ".join(f"k{K} {v[f'k{K}']:6.2f}" for K in OK) + f"  n {v['n']} {v['n_k']}" for k, v in res["err_px"].items()]
     lines += [f"  {k:24s} body {v['body']['mean']:+.2f} {v['body']['ci']}  block {v['block']['ci']} ({v['block']['groups']} blocks)" for k, v in res["vs"].items()]
     lines += [f"  contact {k}: " + json.dumps(v) for k, v in res["contact"].items()]
     print("\n".join(lines))
