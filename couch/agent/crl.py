@@ -23,7 +23,7 @@ SCALE = torch.linspace(8, 60, H)[list(Store.SLOTS)]
 SKIP = ("scratch", "build", "fixture", "probe", "smoke", "cells")
 HELD = (7, 13, 19, 26, 31, 38, 42, 47)
 IMG = np.dtype([("root", "<u4"), ("row", "<i4"), ("body", "<i2"), ("chunk", "i1", (H, 9)), ("weight", "<f2")])
-NE, EF, ER = 4, 16, 50
+NE, EF, ER, SEEN = 4, 16, 50, 1e4
 MAPROW = np.dtype([("tick", "<i4"), ("body", "<i2"), ("map", "<i2")])
 GAMMA = 0.995
 HIT, DEATH, EXIT, BACK, DH = 1, 2, 16, 150, 600
@@ -145,6 +145,7 @@ class Ent(nn.Module):
         self.net = mlp(w + hb + 2 * EF + len(OK), hid, 5)
         nn.init.zeros_(self.inp[-1].weight)
         nn.init.zeros_(self.inp[-1].bias)
+        self.register_buffer("seen", torch.zeros(()))
 
     def embed(self, ent):
         return self.inp(entfeat(ent)[0].flatten(-2))
@@ -273,7 +274,7 @@ class CRL(nn.Module):
         ent = ent.float()
         k = torch.tensor(OK, device=ent.device, dtype=torch.float32)
         cv = ent[:, None, :, 2:4] + k[None, :, None, None] * ent[:, None, :, 6:8]
-        if not getattr(self, "enth_ok", True):
+        if float(self.enth.seen) < SEEN:
             return cv
         o, idx, ok = ent_rows(self, self.roll(s0, self.start_pad.expand(len(s0), H, -1)), b, ent)
         at = idx[:, None, :, None].expand(-1, len(OK), -1, 2)
@@ -317,7 +318,6 @@ class CRL(nn.Module):
         if any(not k.startswith(("ens.", "pv.", "u.", "hz.", "prop.", "opp.", "enth.")) for k in miss):
             raise KeyError(f"{path} lacks {miss}")
         stamp(m, s, miss)
-        m.enth_ok = not any(k.startswith("enth.") for k in miss)
         return m.eval()
 
     @classmethod
@@ -503,6 +503,8 @@ def ent_loss(m, h, ba, e0, ey, em, ec, ecm):
     ey, em, ec, ecm = g(ey).float(), g(em).float() * ok[..., None], g(ec).float(), g(ecm).float() * ok[..., None]
     y = torch.cat([ey[..., :2] / 50, ey[..., 2:] / 8], -1)
     lr = (F.smooth_l1_loss(o[..., :4], y, reduction="none").sum(-1) * em).sum() / em.sum().clamp_min(1)
+    if m.training:
+        m.enth.seen += em.sum().detach().float()
     lc = (F.binary_cross_entropy_with_logits(o[..., 4], ec, reduction="none") * ecm).sum() / ecm.sum().clamp_min(1)
     return lr, lc
 

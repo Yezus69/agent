@@ -1101,6 +1101,8 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     row |= luna.stats()
                 if pointer is not None and hasattr(pointer, "stats"):
                     row |= pointer.stats()
+                if ents is not None:
+                    row |= {"ent_" + k: v for k, v in ents.stats.items()}
                 if ground is not None:
                     row |= ground.stats()
                 elif pointer is not None and hasattr(pointer, "s2"):
