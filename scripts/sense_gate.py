@@ -1,4 +1,6 @@
 import argparse
+import inspect
+from functools import lru_cache
 import json
 import os
 import sys
@@ -9,10 +11,11 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from couch.agent.chain import CEIL, FLOOR
-from couch.agent.sense import Hurt
+from couch.agent.sense import LV, Hits, Hurt
 from sense_label import OUT, R, dec, ex, fades, pieces, piece, telem
 
 GATE = {"s3/x3C": range(8), "s3/x3D": range(8), "hands/f5": (10, 11), "vrl/exp/v0": range(12)}
+TRAIN = {"hands/f5": range(10), "s3/x3D": range(8, 16), "s3/x3C": range(8, 16)}
 BOB, HOUR, TAG = 9, 36000, "hurt7"
 
 
@@ -85,76 +88,141 @@ def pr(tp, nd, found, ne):
     return {"precision": round(tp / max(nd, 1), 3), "recall": round(found / max(ne, 1), 3), "detections": int(nd), "events": int(ne)}
 
 
-def score(net, dev, wetok, shift=False):
+def signals(a, wetok):
+    pr, lum = a["prob"].astype(np.float32), a["lum"].astype(np.float32)
+    return pr[:, :7].argmax(1), (pr[:, 7] >= 0.5) if wetok else (pr[:, :7].argmax(1) == 1), a["pair"].astype(np.float32), (lum < FLOOR) | (lum > CEIL)
+
+
+def decode(arrs, wetok, kw):
+    n, T = len(arrs), max(len(x["tick"]) for x in arrs)
+    S = [np.zeros((T, n), int), np.zeros((T, n), bool), np.zeros((T, n), np.float32), np.ones((T, n), bool)]
+    for i, x in enumerate(arrs):
+        for s, v in zip(S, signals(x, wetok)):
+            s[:len(v), i] = v
+    d, hit, lvl = Hits(n, **kw), np.zeros((T, n), bool), np.zeros((T, n), int)
+    for t in range(T):
+        hit[t] = d.step(S[0][t], S[1][t], S[2][t], S[3][t])
+        lvl[t] = LV[d.s]
+    return [(np.flatnonzero(hit[:len(x["tick"]), i]), lvl[:len(x["tick"]), i]) for i, x in enumerate(arrs)]
+
+
+@lru_cache(None)
+def body(net, run, b, dev):
+    tl = telem(run)
+    hp, lv, act = tl["health"].astype(np.int64) >> 8, tl["level"], tl["action"].astype(np.int64)
+    a = apply(net, run, b, dev)
+    ok = a["tick"].astype(int) < len(hp)
+    a = {k: v[ok] for k, v in a.items()}
+    tick = a["tick"].astype(int)
+    T = len(tick)
+    h, l, ac = hp[tick, b], lv[tick, b], act[tick, b]
+    swim = np.convolve(((ac & 0x1C0) == 0xC0).astype(float), np.ones(31), "full")[:T] > 0
+    lvch = np.convolve(np.r_[False, l[1:] != l[:-1]].astype(float), np.ones(41), "same") > 0
+    same = np.r_[False, l[1:] == l[:-1]]
+    drop = np.flatnonzero(same & np.r_[False, h[1:] < h[:-1]])
+    mask = swim | lvch
+    th = drop[~mask[drop]]
+    tr = {"tick": tick, "h": h, "mask": mask, "drop": drop, "th": th, "ev": th[np.r_[True, np.diff(th) > 10]] if len(th) else th,
+          "death": np.flatnonzero(same & (l == BOB) & np.r_[False, (h[1:] < 1) & (h[:-1] >= 1)]),
+          "d_all": np.flatnonzero(same & np.r_[False, (h[1:] < 1) & (h[:-1] >= 1)])}
+    return a, tr, rule(a, net.wetok > 0)
+
+
+def hitcount(hits, tr):
+    dh = hits[~tr["mask"][hits]] if len(hits) else hits
+    out = {}
+    for k, det, tru in (("hit", dh, tr["th"]), ("hit_event", dh, tr["ev"]), ("hit_raw", hits, tr["drop"])):
+        tp, found = match(det, tru, -10, 10)
+        out[k] = (tp, len(det), found, len(tru))
+    return out
+
+
+def add(acc, k, v):
+    acc[k] = [x + y for x, y in zip(acc.get(k, [0, 0, 0, 0]), v)]
+
+
+def score(net, dev, wetok, shift=False, dec=None, sets=GATE, quiet=False):
     res = {}
-    for run, bodies in GATE.items():
-        tl = telem(run)
-        hp, lv, act = tl["health"].astype(np.int64) >> 8, tl["level"], tl["action"].astype(np.int64)
+    for run, bodies in sets.items():
         lf = {}
         for e, t in fades(run):
             lf.setdefault(e, []).append(t)
-        acc = {k: [0, 0, 0, 0] for k in ("hit", "hit_raw", "death_v1", "death_v0", "death_any_fade")}
-        bh, sym = 0.0, [0, 0, 0, 0]
-        for b in bodies:
-            a = apply(net, run, b, dev)
-            tick = a["tick"].astype(int)
-            ok = tick < len(hp)
-            a = {k: v[ok] for k, v in a.items()}
-            tick = tick[ok]
-            T = len(tick)
+        acc, bh, sym = {}, 0.0, [0, 0, 0, 0]
+        data = [body(net, run, b, dev) for b in bodies]
+        decs = decode([a for a, _, _ in data], wetok, dec) if dec is not None else None
+        for i, (b, (a, tr, (hits, onsets, low, band, dark))) in enumerate(zip(bodies, data)):
+            tick, T = tr["tick"], len(tr["tick"])
             bh += T / HOUR
-            hits, onsets, low, band, dark = rule(a, wetok)
+            lvl = np.array([8, 8, 7, 5, 3, 1, 0])[band]
+            if decs is not None:
+                hits, lvl = decs[i]
             sh = (lambda x: np.sort((np.asarray(x, int) + T // 2) % T)) if shift else (lambda x: np.asarray(x, int))
-            hits = sh(hits)
-            h, l, ac = hp[tick, b], lv[tick, b], act[tick, b]
-            swim = np.convolve(((ac & 0x1C0) == 0xC0).astype(float), np.ones(31), "full")[:T] > 0
-            lvch = np.convolve(np.r_[False, l[1:] != l[:-1]].astype(float), np.ones(41), "same") > 0
-            same = np.r_[False, l[1:] == l[:-1]]
-            drop = np.flatnonzero(same & np.r_[False, h[1:] < h[:-1]])
-            mask = swim | lvch
-            th = drop[~mask[drop]]
-            dh = hits[~mask[hits]] if len(hits) else hits
-            tp, found = match(dh, th, -10, 10)
-            acc["hit"] = [x + y for x, y in zip(acc["hit"], (tp, len(dh), found, len(th)))]
-            tp, found = match(hits, drop, -10, 10)
-            acc["hit_raw"] = [x + y for x, y in zip(acc["hit_raw"], (tp, len(hits), found, len(drop)))]
-            death = np.flatnonzero(same & (l == BOB) & np.r_[False, (h[1:] < 1) & (h[:-1] >= 1)])
-            band_lvl = np.array([8, 8, 7, 5, 3, 1, 0])[band]
-            ok2 = ~dark
-            bl = band_lvl[ok2]
-            sym[0] += int((np.diff(bl) < 0).sum())
-            sym[1] += int((np.diff(bl) > 0).sum())
-            hh = np.minimum(h, 8)
-            sym[2] += int((np.diff(hh) < 0).sum())
-            sym[3] += int((np.diff(hh) > 0).sum())
+            for k, v in hitcount(sh(hits), tr).items():
+                add(acc, k, v)
+            bl = lvl[~dark]
+            hh = np.minimum(tr["h"], 8)
+            sym = [x + y for x, y in zip(sym, (int((np.diff(bl) < 0).sum()), int((np.diff(bl) > 0).sum()), int((np.diff(hh) < 0).sum()), int((np.diff(hh) > 0).sum())))]
             if run in ("s3/x3C", "s3/x3D"):
-                ti = {int(t): i for i, t in enumerate(tick)}
-                lv_ticks = [ti[t] for t in lf.get(b, []) if t in ti]
+                ti = {int(t): j for j, t in enumerate(tick)}
                 v0, v1 = [], []
-                for t in lv_ticks:
+                for t in [ti[t] for t in lf.get(b, []) if t in ti]:
                     on = onsets[onsets <= t]
                     if len(on) and t - on[-1] <= 80:
                         v0.append(int(on[-1]))
                         if low[len(on) - 1]:
                             v1.append(int(on[-1]))
                 for k, det in (("death_v1", sh(v1)), ("death_v0", sh(v0))):
-                    tp, found = match(det, death, 0, 100)
-                    acc[k] = [x + y for x, y in zip(acc[k], (tp, len(det), found, len(death)))]
+                    tp, found = match(det, tr["death"], 0, 100)
+                    add(acc, k, (tp, len(det), found, len(tr["death"])))
             else:
                 det = sh([int(o) for o, w in zip(onsets, low) if w])
-                d_all = np.flatnonzero(same & np.r_[False, (h[1:] < 1) & (h[:-1] >= 1)])
-                tp, found = match(det, d_all, 0, 100)
-                acc["death_any_fade"] = [x + y for x, y in zip(acc["death_any_fade"], (tp, len(det), found, len(d_all)))]
-        res[run] = {k: pr(*v) for k, v in acc.items() if v[1] or v[3]} | {"body_h": round(bh, 2), "bodies": list(bodies),
-                                                                          "band_down_up_sensed_vs_true": sym}
-        print(run, json.dumps(res[run]), flush=True)
+                tp, found = match(det, tr["d_all"], 0, 100)
+                add(acc, "death_any_fade", (tp, len(det), found, len(tr["d_all"])))
+        res[run] = {k: pr(*v) for k, v in acc.items() if v[1] or v[3]} | {"body_h": round(bh, 2), "bodies": list(bodies), "band_down_up_sensed_vs_true": sym}
+        if not quiet:
+            print(run, json.dumps(res[run]), flush=True)
     return res
+
+
+def pooled(res, keys=("hit", "hit_event", "death_v1", "death_v0")):
+    tot = {}
+    for k in keys:
+        v = np.zeros(4)
+        for run, r in res.items():
+            r = r.get(k)
+            if r and (k.startswith("hit") or run in ("s3/x3C", "s3/x3D")):
+                v += [r["precision"] * r["detections"], r["detections"], r["recall"] * r["events"], r["events"]]
+        tot[k] = pr(*np.round(v).astype(int))
+    return tot
+
+
+def merit(tot, k="hit_event"):
+    return min(tot[k]["precision"] / 0.8, tot[k]["recall"] / 0.7)
+
+
+GRID = {"k": (2, 3, 4, 5, 6, 8), "m": (0, 5, 10, 20), "j": (1, 3, 5), "th": (0.5, 0.8), "refr": (5, 15, 30), "w": (0, 10), "alone": (False, True), "wetback": (10, 30, 60), "back": (0, 50, 100, 300, 1000)}
+
+
+def tune(net, dev, wetok, passes=2):
+    kw, log = dict(k=5, m=10, j=3, th=0.5, refr=15, w=0, alone=False, wetback=30, back=100), []
+    best = merit(pooled(score(net, dev, wetok, dec=kw, sets=TRAIN, quiet=True)))
+    for _ in range(passes):
+        for key, vals in GRID.items():
+            for v in vals:
+                c = kw | {key: v}
+                tot = pooled(score(net, dev, wetok, dec=c, sets=TRAIN, quiet=True), ("hit", "hit_event"))
+                log.append([c, tot["hit_event"], tot["hit"]])
+                if merit(tot) > best:
+                    best, kw = merit(tot), c
+            print(key, kw, round(best, 3), flush=True)
+    return kw, best, log
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--head", default=OUT + "hurt7.pt")
     ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--decode", default="", help="'' = the old per-tick rule; 'live' = sense.Hits defaults; 'tune' = coordinate search on TRAIN, then the held-out sets")
     a = ap.parse_args()
     sd = torch.load(a.head, map_location=a.device)
     sd.setdefault("wetok", torch.zeros(()))
@@ -162,16 +230,22 @@ if __name__ == "__main__":
     net.load_state_dict(sd)
     TAG = os.path.basename(a.head)[:-3]
     wetok = bool(net.wetok > 0)
-    out = {"head": a.head, "wet_logit": wetok, "real": score(net, a.device, wetok), "shifted": score(net, a.device, wetok, shift=True)}
-    tot = {}
-    for k in ("hit", "death_v1", "death_v0"):
-        v = np.zeros(4)
-        for run in ("s3/x3C", "s3/x3D") + (("hands/f5", "vrl/exp/v0") if k == "hit" else ()):
-            r = out["real"][run].get(k)
-            if r:
-                v += [r["precision"] * r["detections"], r["detections"], r["recall"] * r["events"], r["events"]]
-        tot[k] = pr(*np.round(v).astype(int))
-    out["pooled"] = tot
-    out["pass"] = {"death": bool(tot["death_v1"]["precision"] >= 0.9 and tot["death_v1"]["recall"] >= 0.8), "hit": bool(tot["hit"]["precision"] >= 0.8 and tot["hit"]["recall"] >= 0.7)}
-    json.dump(out, open(OUT + ("gate.json" if TAG == "hurt7" else f"gate_{TAG}.json"), "w"), indent=1)
-    print(json.dumps({"pooled": tot, "pass": out["pass"]}), flush=True)
+    out = {"head": a.head, "wet_logit": wetok}
+    dec = None
+    if a.decode == "tune":
+        dec, best, log = tune(net, a.device, wetok)
+        json.dump({"split": {k: list(v) for k, v in TRAIN.items()}, "objective": "min(P/0.8, R/0.7) of hit_event pooled over TRAIN", "best": best, "decoder": dec, "log": log}, open(OUT + "decoder_tune.json", "w"), indent=1)
+    elif a.decode == "live":
+        dec = {}
+    if dec is not None:
+        out["decoder"] = {k: v.default for k, v in inspect.signature(Hits).parameters.items() if k != "n"} | dec
+        out["train"] = score(net, a.device, wetok, dec=dec, sets=TRAIN)
+        out["train_pooled"] = pooled(out["train"], ("hit", "hit_event"))
+    out["real"], out["shifted"] = score(net, a.device, wetok, dec=dec), score(net, a.device, wetok, shift=True, dec=dec)
+    tot = out["pooled"] = pooled(out["real"])
+    out["shifted_pooled"] = pooled(out["shifted"], ("hit", "hit_event"))
+    out["first_drop_share"] = round(tot["hit_event"]["events"] / max(tot["hit"]["events"], 1), 3)
+    out["pass"] = {"death": bool(tot["death_v1"]["precision"] >= 0.9 and tot["death_v1"]["recall"] >= 0.8)} | {k: bool(tot[k]["precision"] >= 0.8 and tot[k]["recall"] >= 0.7) for k in ("hit", "hit_event")}
+    name = ("gate" if TAG == "hurt7" else f"gate_{TAG}") + ("_decoded" if dec is not None else "")
+    json.dump(out, open(OUT + name + ".json", "w"), indent=1)
+    print(json.dumps({"pooled": tot, "pass": out["pass"], "decoder": dec}), flush=True)

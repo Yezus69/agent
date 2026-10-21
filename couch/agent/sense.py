@@ -52,15 +52,50 @@ class Danger(nn.Module):
         return torch.sigmoid((self.net(x) + self.bias[None, :, None, None]).mean((2, 3)))
 
 
+LV = np.array([8, 7, 7, 5, 3, 1, 0])
+
+
+class Hits:
+    def __init__(self, n, k=6, m=10, j=3, th=0.5, refr=30, w=0, alone=False, wetback=30, back=100, bands=True):
+        self.k, self.m, self.j, self.th, self.refr, self.w, self.alone, self.wetback, self.back, self.bands = k, m, j, th, refr, w, alone, wetback, back, bands
+        self.t, self.s, self.age, self.cand, self.run = 0, np.zeros(n, int), np.zeros(n, int), np.full(n, -1), np.zeros(n, int)
+        self.fresh, self.prun, self.pt, self.wrun = np.ones(n, bool), np.zeros(n, int), np.full(n, -10 ** 9), np.zeros(n, int)
+        self.wett, self.last, self.up, self.prev = np.full(n, -10 ** 9), np.full(n, 10 ** 9), np.full(n, -10 ** 9), np.zeros(n, int)
+
+    def step(self, band, wet, p, dark):
+        self.t += 1
+        self.wrun = np.where(wet & ~dark, self.wrun + 1, 0)
+        self.wett = np.where(self.wrun >= 3, self.t, self.wett)
+        self.prun = np.where((p >= self.th) & ~dark, self.prun + 1, 0)
+        self.pt = np.where(self.prun > 0, self.t, self.pt)
+        self.run = np.where(band == self.cand, self.run + 1, 1)
+        self.cand = band.copy()
+        conf = (self.run == self.k) & (band != self.s) & ~dark
+        bev = conf & (LV[band] < LV[self.s]) & ((self.s != 0) | (band != 1)) & (self.age >= self.m) & ~self.fresh & (self.t - self.pt <= self.w if self.w else True) & self.bands
+        bev &= (LV[band] != LV[self.prev]) | (self.t - self.up > self.back)
+        rise = conf & (LV[band] > LV[self.s])
+        self.prev, self.up = np.where(rise, self.s, self.prev), np.where(rise, self.t, self.up)
+        self.s, self.age = np.where(conf, band, self.s), np.where(conf, self.k, self.age + 1)
+        self.fresh = (self.fresh & (self.run < self.k)) | dark
+        self.cand[dark], self.run[dark] = -1, 0
+        hit = (bev | (self.alone & (self.prun == self.j))) & ~dark & (self.t - self.wett > self.wetback) & (self.last >= self.refr)
+        self.last = np.where(hit, 0, self.last + 1)
+        return hit
+
+
+PAIR = dict(k=1, m=0, j=1, th=0.5, refr=15, w=0, alone=True, back=0, bands=False)
+
+
 class Sense:
     def __init__(self, hurt, danger, n, dev, gap=8, back=30):
         self.hurt, self.danger, self.gap, self.back = hurt, danger, gap, back
         self.bands = hurt.state[-1].out_features == 8
+        self.dec = Hits(n) if self.bands else Hits(n, **PAIR)
         self.ring, self.t = None, 0
-        self.p, self.risk, self.calm, self.hits = torch.zeros(n, device=dev), torch.zeros(n, 3, device=dev), torch.full((n,), 99, device=dev), 0
-        self.meter = np.full(n, 255, np.uint8)
-        self.lowt, self.wett, self.onset = np.full(n, -10 ** 9), np.full(n, -10 ** 9), np.full(n, -10 ** 9)
-        self.wrun, self.dark, self.low = np.zeros(n, int), np.zeros(n, bool), np.zeros(n, bool)
+        self.p, self.risk, self.hits = torch.zeros(n, device=dev), torch.zeros(n, 3, device=dev), 0
+        self.meter, self.prob = np.full(n, 255, np.uint8), np.zeros((n, 8), np.float32)
+        self.lowt, self.onset = np.full(n, -10 ** 9), np.full(n, -10 ** 9)
+        self.dark, self.low = np.zeros(n, bool), np.zeros(n, bool)
 
     @torch.no_grad()
     def step(self, frames, tok3, foot3, d):
@@ -74,20 +109,17 @@ class Sense:
         on = dark & ~self.dark
         self.low[on], self.onset[on] = self.t - self.lowt[on] <= self.back, self.t
         self.dark = dark
-        bits = np.zeros(len(lum), np.uint8)
+        band, wet = np.zeros(len(lum), int), np.zeros(len(lum), bool)
         if self.bands:
             z = self.hurt.state(f)
-            pr = z[:, :7].softmax(1).cpu().numpy()
-            self.meter = np.where(dark, 255, pr.argmax(1) + 0).astype(np.uint8)
-            self.lowt = np.where(~dark & (pr[:, 4:7].sum(1) >= 0.5), self.t, self.lowt)
-            wet = (torch.sigmoid(z[:, 7]).cpu().numpy() >= 0.5) if self.hurt.wetok > 0 else (self.meter == 1)
-            self.wrun = np.where(wet & ~dark, self.wrun + 1, 0)
-            self.wett = np.where(self.wrun >= 3, self.t, self.wett)
-            bits |= np.where(self.wrun >= 3, WET, 0).astype(np.uint8)
-        hit = (self.p >= 0.5) & (self.calm >= 15) & torch.as_tensor((self.t - self.wett > 30) & ~dark, device=self.p.device)
-        self.calm = torch.where(hit, torch.zeros_like(self.calm), self.calm + 1)
+            self.prob = torch.cat([z[:, :7].softmax(1), torch.sigmoid(z[:, 7:])], 1).float().cpu().numpy()
+            band = self.prob[:, :7].argmax(1)
+            self.meter = np.where(dark, 255, band).astype(np.uint8)
+            self.lowt = np.where(~dark & (self.prob[:, 4:7].sum(1) >= 0.5), self.t, self.lowt)
+            wet = (self.prob[:, 7] >= 0.5) if self.hurt.wetok > 0 else (self.meter == 1)
+        hit = self.dec.step(band, wet, self.p.float().cpu().numpy(), dark | d.cpu().numpy())
         self.hits += int(hit.sum())
-        bits |= np.where(hit.cpu().numpy(), HIT, 0).astype(np.uint8)
+        bits = np.where(self.dec.wrun >= 3, WET, 0).astype(np.uint8) | np.where(hit, HIT, 0).astype(np.uint8)
         self.risk = self.danger(tok3, foot3)
         return bits, self.meter.copy()
 

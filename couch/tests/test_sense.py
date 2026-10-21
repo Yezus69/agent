@@ -1,7 +1,7 @@
 import numpy as np
 import torch
 
-from couch.agent.sense import DEATH, ENTRY, EXIT, FADE, HIT, WET, Sense, outcome
+from couch.agent.sense import DEATH, ENTRY, EXIT, FADE, HIT, PAIR, WET, Hits, Sense, outcome
 
 
 class Head:
@@ -90,10 +90,40 @@ def test_wet_suppresses_hit():
     s = sense()
     bits = run(s, 1, wet=True, ticks=20)
     assert bits[-1][0][0] & WET
-    bits = run(s, 3, drop=0.9, ticks=5)
+    bits = run(s, 2, ticks=10) + run(s, 3, ticks=10)
     assert not any(b[0][0] & HIT for b in bits)
-    bits = run(s, 3, drop=0.0, ticks=30) + run(s, 3, drop=0.9, ticks=1)
-    assert bits[-1][0][0] & HIT
+    bits = run(s, 3, ticks=60) + run(s, 4, ticks=10)
+    assert sum(bool(b[0][0] & HIT) for b in bits) == 1
+
+
+def flicker(seq, **kw):
+    d = Hits(1, **kw)
+    return [int(d.step(np.array([b]), np.array([False]), np.array([p]), np.array([dk]))[0]) for b, p, dk in seq]
+
+
+def test_decoder_ignores_flicker_and_counts_each_drop_once():
+    seq = [(0, 0.0, False)] * 30 + [(2, 0.0, False)] * 4
+    seq += [(1 if i % 3 == 0 else 2, 0.0, False) for i in range(56)]
+    seq += [(3, 0.0, False) if i % 7 else (4, 0.0, False) for i in range(60)]
+    seq += [(4, 0.0, False)] * 40 + [(5, 0.0, False), (4, 0.0, False)] * 10 + [(4, 0.0, False)] * 20
+    hit = flicker(seq, k=3, m=5, alone=False, refr=15)
+    assert sum(hit) == 3
+    assert hit[30:40].count(1) == 1 and hit[90:100].count(1) == 1 and hit[150:160].count(1) == 1
+
+
+def test_decoder_hidden_to_full_is_not_a_hit_and_fade_resets():
+    seq = [(0, 0.0, False)] * 20 + [(1, 0.0, False)] * 20 + [(0, 0.0, False)] * 20 + [(3, 0.0, False)] * 20
+    seq += [(0, 0.0, True)] * 10 + [(5, 0.0, False)] * 20
+    hit = flicker(seq, k=3, m=5, alone=False)
+    assert sum(hit) == 1 and hit[60:70].count(1) == 1
+
+
+def test_decoder_pair_agreement_and_pair_alone():
+    seq = [(2, 0.0, False)] * 30 + [(3, 0.0, False)] * 30 + [(3, 0.9, False)] * 3 + [(4, 0.0, False)] * 20 + [(4, 0.9, False)] * 3 + [(4, 0.0, False)] * 20
+    hit = flicker(seq, k=3, m=5, w=10, alone=False, refr=15, back=0)
+    assert sum(hit) == 1 and hit[63:66].count(1) == 1
+    assert sum(flicker(seq, k=3, m=5, alone=True, j=3, refr=15, back=0)) == 3
+    assert sum(flicker(seq, **PAIR)) == 2
 
 
 def test_meter_rule_when_wet_logit_untrained():
@@ -109,3 +139,9 @@ def test_dark_frame_has_no_hit_and_unknown_meter():
     run(s, 3, ticks=30)
     bits, meter = run(s, 3, lum=0, drop=0.9)[-1]
     assert not bits[0] & HIT and meter[0] == 255
+
+
+def test_decoder_ping_pong_between_neighbour_bands_is_not_a_hit():
+    seq = [(4, 0.0, False)] * 40 + ([(3, 0.0, False)] * 12 + [(4, 0.0, False)] * 12) * 3
+    assert sum(flicker(seq, k=6, m=10, back=100)) == 0
+    assert sum(flicker(seq, k=6, m=10, back=0, refr=5)) == 3
