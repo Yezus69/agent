@@ -35,6 +35,24 @@ def stores(root="/home/yezus/agent/runs", factors=FACT):
     return out
 
 
+def remapped(s):
+    if s.map is None or s.R < L + 2:
+        return np.zeros((0, 2), np.int64)
+    out, w = [], np.arange(1, s.R - L + 1)
+    for b in s.bodies:
+        ok = (s.map[w - 1, b] > 0) & (s.mseg[w - 1, b] == s.mseg[w + L - 1, b]) & (s.cont[w - 1, b] == s.cont[w + L - 1, b])
+        if s.bad is not None:
+            c = np.r_[0, np.cumsum(s.bad[:, b])]
+            ok &= c[w + L] == c[w - 1]
+        out.append(np.c_[w[ok], np.full(ok.sum(), b)])
+    return np.concatenate(out).astype(np.int64)
+
+
+def factor(root, weight):
+    r = "/" + str(root).strip("/") + "/"
+    return float(np.prod([f for k, f in weight.items() if "/" + k.strip("/") + "/" in r]))
+
+
 def prep(s):
     s.wsens = s.sensed[[1, 0, 2, 3]]
     s.evs = np.stack([s.hit, s.death, s.dealt, s.ms], -1) * s.wsens.astype(np.uint8)
@@ -84,8 +102,8 @@ def stack(rows):
 
 
 class Data:
-    def __init__(self, roots, A=6, xp=4.0, seed=0, threads=24, log=print):
-        self.src, self.skipped, self.A, self.lock = [], {}, A, threading.Lock()
+    def __init__(self, roots, A=6, xp=4.0, seed=0, threads=24, log=print, remap=0.0, weight=None):
+        self.src, self.skipped, self.A, self.lock, self.remap, self.weight = [], {}, A, threading.Lock(), remap, dict(weight or {})
         for r in roots:
             try:
                 s = prep(Source(r))
@@ -98,17 +116,34 @@ class Data:
             fr, fb, _ = s.forced
             k = np.isin(fb, s.bodies) & (fr >= WARM + 1) & (fr + L < s.R)
             s.fx = np.c_[fr[k], fb[k]]
+            s.rx = remapped(s)
             self.src.append(s)
-        self.U = np.array([s.R * len(s.bodies) for s in self.src], np.float64)
-        self.Fn = np.array([len(s.fx) for s in self.src], np.float64)
+        self.f = np.array([factor(s.root, self.weight) for s in self.src], np.float64)
+        self.U = np.array([s.R * len(s.bodies) for s in self.src], np.float64) * self.f
+        self.Fn = np.array([len(s.fx) for s in self.src], np.float64) * self.f
+        self.Rn = np.array([len(s.rx) for s in self.src], np.float64) * self.f
         nu, nf = self.U.sum(), self.Fn.sum()
         self.pf = xp * nf / (nu + (xp - 1) * nf) if nf else 0.0
+        self.pr = remap if self.Rn.sum() else 0.0
         self.rng = np.random.default_rng(seed)
         self.pool = ThreadPoolExecutor(threads)
 
+    def mapped(self, s, b, w0):
+        return s.map is not None and s.map[w0 - 1, b] > 0
+
+    def shares(self, n=2000, seed=12345):
+        rng, c, m = np.random.default_rng(seed), np.zeros(len(self.src)), 0
+        for _ in range(n):
+            si, s, b, w0, _ = self.draw(rng)
+            c[si] += 1
+            m += self.mapped(s, b, w0)
+        return {str(self.src[i].root): round(c[i] / n, 4) for i in np.flatnonzero(c)}, round(m / n, 4)
+
     def info(self):
+        sh, rm = self.shares() if self.src else ({}, 0.0)
         return {"stores": len(self.src), "frames": int(sum(s.R * s.n for s in self.src)), "train_frames": int(self.U.sum()), "forced": int(self.Fn.sum()), "p_forced": round(self.pf, 4),
-                "per_store": {str(s.root): {"rows": s.R, "n": s.n, "frames": s.R * s.n, "forced": len(s.fx), "sensed": s.sensed.tolist(), "ent": s.ent is not None, "maps": s.map is not None} for s in self.src},
+                "remap_share": self.remap, "p_remap": self.pr, "store_weight": self.weight, "remap_windows": int(sum(len(s.rx) for s in self.src)), "drawn_remapped": rm, "drawn_share": sh,
+                "per_store": {str(s.root): {"rows": s.R, "n": s.n, "frames": s.R * s.n, "forced": len(s.fx), "sensed": s.sensed.tolist(), "ent": s.ent is not None, "maps": s.map is not None, "remap": len(s.rx), "weight": float(f)} for s, f in zip(self.src, self.f)},
                 "skipped": self.skipped}
 
     def valid(self, s, b, w0):
@@ -117,6 +152,12 @@ class Data:
         return s.bad is None or not s.bad[w0 - 1:w0 + L, b].any()
 
     def draw(self, rng):
+        if self.pr and rng.random() < self.pr:
+            si = int(rng.choice(len(self.src), p=self.Rn / self.Rn.sum()))
+            s = self.src[si]
+            w0, b = (int(x) for x in s.rx[rng.integers(len(s.rx))])
+            pos = np.unique(np.r_[CTX - 1, rng.integers(WARM, CTX, self.A)])[:self.A]
+            return si, s, b, w0, np.sort(np.r_[pos, rng.integers(WARM, CTX, self.A - len(pos))])
         for _ in range(200):
             if rng.random() < self.pf:
                 si = int(rng.choice(len(self.src), p=self.Fn / self.Fn.sum()))
@@ -128,7 +169,7 @@ class Data:
                 si = int(rng.choice(len(self.src), p=self.U / self.U.sum()))
                 s = self.src[si]
                 b, w0, p = int(rng.choice(s.bodies)), int(rng.integers(1, s.R - L + 1)), CTX - 1
-            if self.valid(s, b, w0):
+            if self.valid(s, b, w0) and not (self.pr and self.mapped(s, b, w0)):
                 pos = np.unique(np.r_[p, CTX - 1, rng.integers(WARM, CTX, self.A)])[:self.A]
                 pos = np.sort(np.r_[pos, rng.integers(WARM, CTX, self.A - len(pos))])
                 return si, s, b, w0, pos
