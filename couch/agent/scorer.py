@@ -420,9 +420,11 @@ class Scorer:
             with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=futs.is_cuda):
                 b, e = bel.state(ids, dev), self.E(ids, dev)
                 out = bel.model.predict(tok3[jt], prev[jt], foot3[jt], futs[jt], b, **ek(e))
-                if "ent_c" in out:
-                    c = torch.where(out["ent_ok"][:, None, :, None], out["ent_c"].float(), 0).amax((-1, -2))
-                    self.stats["ent_c_mean"], self.stats["ent_c_max"] = float(c.mean()), float(c.max())
+                if "ent_c" in out and out["ent_ok"].any():
+                    c = out["ent_c"].float().amax(-1)[out["ent_ok"][:, None].expand(-1, out["ent_c"].shape[1], -1)]
+                    k = self.stats.get("ent_c_n", 0)
+                    self.stats["ent_c_mean"] = (self.stats.get("ent_c_mean", 0.0) * k + float(c.sum())) / (k + len(c))
+                    self.stats["ent_c_n"], self.stats["ent_c_max"] = k + len(c), max(self.stats.get("ent_c_max", 0.0), float(c.max()))
                 if self.ents and self.ent is not None:
                     sc = self.scene(bel.model, bel.model.start(emb(bel.model, tok3[jt], prev[jt], foot3[jt], e), b), b, ids, futs.shape[2])
                     out["hit"] = torch.maximum(out["hit"].float(), touch(out["pix"].float(), sc["E"][:, None], sc))
