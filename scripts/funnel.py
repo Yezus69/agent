@@ -51,7 +51,7 @@ DEFS = {
     "hit_s": "sensed hits (events.jsonl kind hit) at in-course ticks",
     "death_s": "sensed deaths (events.jsonl kind death) at in-course ticks",
     "per_ch": "x_ch columns are per course-hour, x_bh per body-hour",
-    "precision": "sensed death true iff a telemetry in-course health < 0x100 in the 0-15 s before it; telemetry death recalled iff a sensed death within 15 s after it; sensed hit true iff a telemetry hit (hit_t) within +-10 ticks; hits in the swim mask are dropped on both sides; last 2 h",
+    "precision": "sensed death true iff a telemetry in-course health < 0x100 in the 0-15 s before it; telemetry death recalled iff a sensed death within 15 s after it; sensed hit true iff a telemetry hit (hit_t) within +-10 ticks; hits in the swim mask are dropped on both sides; last 2 h, clipped to the current launch (log.jsonl start_tick) so events logged by earlier code are not scored against it",
 }
 
 
@@ -229,7 +229,7 @@ def process(run, trainers, E, now):
     n = json.load(open(run / "store" / "meta.json"))["n"] if (run / "store" / "meta.json").exists() else 0
     size = lambda f: (run / "store" / f).stat().st_size if (run / "store" / f).exists() else None
     age = lambda p: now - p.stat().st_mtime if p.exists() else None
-    p = {"tick": last.get("tick"), "tps": last.get("tps"), "minutes": last.get("minutes"), "log_age_s": age(run / "log.jsonl"), "stop": (run / "STOP").exists(),
+    p = {"tick": last.get("tick"), "start_tick": int(last.get("start_tick") or 0), "tps": last.get("tps"), "minutes": last.get("minutes"), "log_age_s": age(run / "log.jsonl"), "stop": (run / "STOP").exists(),
          "tok_rows": size("tok.bin") // (n * TOKB) if n and size("tok.bin") is not None else None, "ev_rows": size("ev.bin") // n if n and size("ev.bin") is not None else None,
          "tok_age_s": age(run / "store" / "tok.bin"), "ev_age_s": age(run / "store" / "ev.bin"), "disk_free_gb": shutil.disk_usage(run).free / 2 ** 30,
          "lost": last.get("chain_lost"), "found": last.get("chain_found"), "advances": {}}
@@ -397,14 +397,15 @@ def funnel(run, out=None, hours=1 / 3, draw=True, trainers=(), last=6, state=Non
     groups = arms(run, n)
     for name, bodies in groups.items():
         res["arms"][name] = {"bodies": bodies, "rows": table(m, E, bodies, row0, w)}
-    t2 = row0 + T - 2 * HOUR
+    p = process(run, trainers, E, now)
+    res["process"] = p
+    t2 = max(row0 + T - 2 * HOUR, p["start_tick"])
     res["sensed"] = sensed(E, t2, tel["died"], tel["hit"], tel["wet"], row0)
+    res["sensed_from"] = t2
     rec = [e for e in E if e[2] >= t2]
     re = [e[3] for e in rec if e[0] in ("reent_x", "reent_d")]
     res["recent"] = {"reentry_median": float(np.median(re)) if re else None, "restarts": sum(e[0] == "restart" for e in rec), "rfail": sum(e[0] == "rfail" for e in rec),
                      "course30": {nm: int(m["bob"][-HOUR // 2:, bs].sum()) for nm, bs in groups.items()} if T >= HOUR // 2 else {}}
-    p = process(run, trainers, E, now)
-    res["process"] = p
     if draw:
         res["sheets"] = sheets(run, out, t, E, row0)
     state = {} if state is None else state
@@ -419,7 +420,7 @@ def funnel(run, out=None, hours=1 / 3, draw=True, trainers=(), last=6, state=Non
     text += [f"  {k}: {v}" for k, v in DEFS.items()]
     text += [fmt(nm, a["bodies"], a["rows"], last) for nm, a in res["arms"].items()]
     s = res["sensed"]
-    text.append("sensed vs telemetry, last 2 h (value, n): " + ", ".join(f"{k} {v[0] if v[0] is None else round(v[0], 3)} n={v[1]}" for k, v in s.items()))
+    text.append(f"sensed vs telemetry, last 2 h from tick {res['sensed_from']} (not before this launch's start_tick) (value, n): " + ", ".join(f"{k} {v[0] if v[0] is None else round(v[0], 3)} n={v[1]}" for k, v in s.items()))
     text.append(f"process: tick {p['tick']} tps {p['tps']} tok_rows {p['tok_rows']} ev_rows {p['ev_rows']} disk_free {p['disk_free_gb']:.0f} GB alive {p['alive']}")
     text.append(f"advances per waypoint: {p['advances']}; lost {p['lost']} found {p['found']}; grounder {p['grounder']}")
     text.append(f"scorer: {p['scorer']}; trainers: {p['trainers']}")

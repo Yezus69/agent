@@ -2114,3 +2114,21 @@ def test_funnel_two_body_fixture(tmp_path):
     assert b.get("hit_t", 0) == 0 and b.get("hit_s", 0) == 0 and b["far_east"] == 1.0 and b["course"] == 1.0
     assert res["sensed"]["death_precision"] == (1.0, 1) and res["sensed"]["hit_precision"] == (1.0, 1)
     assert (tmp_path / "ALERTS.txt").exists() and (tmp_path / "funnel.txt").exists()
+
+
+
+def test_funnel_sensed_window_starts_at_launch(tmp_path):
+    funnel = _script("funnel")
+    T = 3000
+    lv, pos = np.full((T, 1), 9, np.int16), np.zeros((T, 1, 3), np.float32)
+    hp, act = np.full((T, 1), 0x880, np.int16), np.full((T, 1), 0x0C400201, np.uint32)
+    hp[500:1000], lv[550:1000], hp[2000:], lv[2050:] = 0, 6, 0, 6
+    (tmp_path / "telem").mkdir()
+    np.savez(tmp_path / "telem" / "t00000000.npz", level=lv, pos=pos, health=hp, action=act, stars=np.zeros((T, 1), np.int16), has=np.zeros((T, 1), bool),
+             cam=np.zeros((T, 1, 3), np.float32), focus=np.zeros((T, 1, 3), np.float32), goal=np.zeros((T, 1, 2), np.float32))
+    (tmp_path / "events.jsonl").write_text("".join(json.dumps({"kind": "death", "tick": k, "env": 0}) + "\n" for k in (560, 2030)))
+    res, _ = funnel.funnel(tmp_path, draw=False)
+    assert res["sensed"]["death_recall"] == (0.5, 2) and res["sensed_from"] == 0
+    (tmp_path / "log.jsonl").write_text(json.dumps({"tick": 2900, "start_tick": 1500}) + "\n")
+    res, text = funnel.funnel(tmp_path, draw=False)
+    assert res["sensed"]["death_recall"] == (1.0, 1) and res["sensed"]["death_precision"] == (1.0, 1) and res["sensed_from"] == 1500 and "from tick 1500" in text
