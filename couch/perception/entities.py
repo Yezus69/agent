@@ -87,7 +87,6 @@ class Entities:
         self.born, self.conf, self.vis = np.zeros((n, SLOTS), np.int64), np.zeros((n, SLOTS), np.float32), np.zeros((n, SLOTS), bool)
         self.miss, self.dmiss, self.tmpl = np.zeros((n, SLOTS), np.int64), np.zeros((n, SLOTS), np.int64), None
         self.prevd, self.plast, self.hud = [[] for _ in range(n)], [None] * n, None
-        self.pk, self.pkv = np.zeros((n, SLOTS, 2), np.float32), np.zeros((n, SLOTS), bool)
         self.stats = {"det_frames": 0, "det_batches": 0, "det_lag": 0}
 
     def clear(self, mask):
@@ -119,8 +118,7 @@ class Entities:
         meas = ((w[..., None] * self.g).sum(2) / w.sum(-1, keepdim=True).clamp_min(1e-6)).cpu().numpy()
         peak = peak.float().cpu().numpy()
         ok = on & (peak >= self.tau)
-        new = np.where((ok & self.pkv)[..., None], self.c + meas - self.pk, pred)
-        self.pk, self.pkv = np.where(ok[..., None], meas, self.pk).astype(np.float32), ok
+        new = np.where(ok[..., None], 0.7 * meas + 0.3 * pred, pred)
         self.v = np.where(ok[..., None], 0.5 * self.v + 0.5 * (new - self.c), 0.9 * self.v).astype(np.float32)
         self.c = np.where(on[..., None], new, self.c).astype(np.float32)
         self.vis, self.miss = ok, np.where(ok, 0, self.miss + on)
@@ -184,7 +182,7 @@ class Entities:
                     self.id[i, k], self.cls[i, k], self.born[i, k], self.v[i, k] = eid, cls, t0, 0
                     self.tmpl[i, k] = ft
                 used[k] = True
-                self.c[i, k], self.wh[i, k], self.conf[i, k], self.vis[i, k], self.miss[i, k], self.dmiss[i, k], self.pkv[i, k] = b[:2] + self.v[i, k] * dt, b[2:], s, True, 0, 0, False
+                self.c[i, k], self.wh[i, k], self.conf[i, k], self.vis[i, k], self.miss[i, k], self.dmiss[i, k] = b[:2] + self.v[i, k] * dt, b[2:], s, True, 0, 0
             self.dmiss[i] += (self.id[i] > 0) & ~used
             m = np.zeros_like(self.vis)
             m[i] = self.dmiss[i] >= self.dlost
