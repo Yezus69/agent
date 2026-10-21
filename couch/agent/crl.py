@@ -678,7 +678,11 @@ class Source:
         o = np.argsort(pt, kind="stable")
         i = o[np.clip(np.searchsorted(pt[o], tick), 0, len(pt) - 1)]
         q = pl[i]
-        self.pt = (pt[i] == tick)[:, None] & (q["i"] >= 0) & ((q["flag"] & (FORCED | XP)) == 0) & own[None]
+        ok = (pt[i] == tick)[:, None] & (q["i"] >= 0) & ((q["flag"] & (FORCED | XP)) == 0) & own[None]
+        c = np.cumsum(np.r_[np.zeros((1, self.n), np.int64), ~ok], 0)
+        self.pt = np.zeros_like(ok)
+        if self.R >= H:
+            self.pt[:self.R - H + 1] = (c[H:] - c[:-H] == 0) & (self.seg[H - 1:] == self.seg[:self.R - H + 1])
         self.pt[max(self.R - H, 0):] = False
         self.pg = np.stack([q["gx"], q["gy"]], -1).astype(np.float32)
 

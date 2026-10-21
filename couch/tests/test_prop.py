@@ -130,6 +130,7 @@ def test_trainer_targets_own_arm_plans_and_imagined_rows_and_trains_only_the_hea
     from couch.agent.crl import Source
     s = Source(tmp_path / "store", parms=["V"])
     assert s.pt[50, 0] and not s.pt[50, 1] and not s.pt[100, 0] and not s.pt[R - 5, 0]
+    assert s.pt[100 - H, 0] and not s.pt[100 - H + 1, 0] and not s.pt[90, 0] and s.pt[101, 0] and s.pt[R - H - 1, 0] and not s.pt[R - H, 0]
     rec = np.zeros(2, IMG)
     rec["root"], rec["row"], rec["body"], rec["weight"] = s.sid, [60, 70], [1, 5], 0.8
     rec["chunk"][0, :, 0] = 7
