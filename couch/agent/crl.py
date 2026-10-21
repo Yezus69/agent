@@ -13,7 +13,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from couch.agent.motor import ARRIVE, DEATH, EXIT, HIT, H, Dyn, Store, decode, onehot, twohot
+from couch.agent.motor import ARRIVE, CELL, DEATH, EXIT, GRID, HIT, H, Dyn, Store, decode, onehot, twohot
 from couch.agent.scorer import FORCED, ROW, XP
 from couch.agent.sense import chain_rows
 
@@ -28,6 +28,7 @@ HIT, DEATH, EXIT, BACK, DH = 1, 2, 16, 150, 600
 DEALT, MS = 128, 1
 HZ = ((1, 20), (1, 50), (2, 50))
 OUTCOMES = ("death", "hit", "dealt", "milestone")
+OK, OTHR, MEM = (5, 10, 20, 30, 50), (8.0, 9.1, 9.4, 9.5, 9.7), tuple(range(45, 0, -5))
 CHAIN = "/home/yezus/agent/runs/s3/chain/chain.json"
 PLACES = len(json.load(open(CHAIN))["waypoints"]) if os.path.exists(CHAIN) else 6
 
@@ -92,10 +93,52 @@ def boot(sid, b, rows, m=4, block=100):
     return ((x >> np.uint64(40)) & np.uint64(1)).astype(np.float32)
 
 
-class CRL(nn.Module):
-    def __init__(self, factors, belief=True, w=256, hb=512):
+def body(foot):
+    c, r = ((foot[..., 0] - 8) / CELL).round(), ((foot[..., 1] - 8) / CELL).round()
+    gx, gy = ((GRID[:, 0] - 8) / CELL).to(foot.device), ((GRID[:, 1] - 8) / CELL).to(foot.device)
+    dy = gy - r[..., None]
+    return ((gx - c[..., None]).abs() <= 2) & (dy >= -3) & (dy <= 1) & (foot[..., 2] > 0.5)[..., None]
+
+
+def scene(t0, tk, f0, fk):
+    d = (decode(tk) - decode(t0)).flatten(-3, -2)
+    keep = ~(body(torch.nan_to_num(f0)) | body(torch.nan_to_num(fk)))
+    med = torch.where(keep[..., None], d, torch.nan).nanmedian(-2, keepdim=True).values
+    return d - torch.nan_to_num(med), keep
+
+
+class Opp(nn.Module):
+    def __init__(self, w=256, hb=512, g=128, hid=256, D=64, mem=0):
         super().__init__()
-        self.factors, self.A, self.hb, self.belief = list(factors), sum(factors), hb, belief
+        self.g, self.pos, self.cell = mlp(w + hb, 512, g), nn.Parameter(torch.randn(300, 32) * 0.1), mlp(2 * D + 32 + g + len(OK) + (D if mem else 0), hid, D + 1)
+        self.mem = nn.GRU(D, D, batch_first=True) if mem else None
+
+    def memory(self, cur, past):
+        N, T = past.shape[:2]
+        x = (past - cur[:, None]).permute(0, 2, 1, 3).reshape(N * 300, T, -1)
+        return self.mem(x)[1][0].view(N, 300, -1)
+
+    def forward(self, h, b, cur, vel, ki, z=None):
+        g = self.g(torch.cat([h, b.to(h.dtype)], -1))
+        N, dt = len(h), g.dtype
+        x = [cur.to(dt), vel.to(dt), self.pos.to(dt).expand(N, -1, -1), g[:, None].expand(-1, 300, -1), F.one_hot(ki, len(OK)).to(dt)[:, None].expand(-1, 300, -1)] + ([] if z is None else [z.to(dt)])
+        o = self.cell(torch.cat(x, -1))
+        return o[..., 0], o[..., 1:]
+
+
+def memory(m, t0, past):
+    return m.opp.memory(decode(t0).flatten(1, 2), decode(past).flatten(2, 3)) if m.opp.mem is not None else None
+
+
+def opp_rows(m, h, b, t0, tp, ki, z=None):
+    hk = h[torch.arange(len(h), device=h.device), torch.tensor([min(k, H) - 1 for k in OK], device=h.device)[ki]]
+    return m.opp(hk, b, decode(t0).flatten(1, 2), (decode(t0) - decode(tp)).flatten(1, 2), ki, z)
+
+
+class CRL(nn.Module):
+    def __init__(self, factors, belief=True, w=256, hb=512, mem=0):
+        super().__init__()
+        self.factors, self.A, self.hb, self.belief, self.memo = list(factors), sum(factors), hb, belief, mem
         self.dyn = Dyn(factors, w=w)
         if belief:
             self.bel, self.mix = nn.GRU(w + self.A, hb, batch_first=True), nn.Linear(hb, w)
@@ -111,6 +154,8 @@ class CRL(nn.Module):
             self.hz = mlp(w + hb, 256, len(HZ))
         with torch.random.fork_rng(devices=[]):
             self.prop = Prop(factors, w)
+        with torch.random.fork_rng(devices=[]):
+            self.opp = Opp(w, hb, mem=mem)
         self.register_buffer("mu", torch.zeros(len(KS), 768))
         self.register_buffer("sd", torch.ones(len(KS), 768))
         self.register_buffer("start_pad", torch.tensor([factors[0] // 2] + [0] * (len(factors) - 1)))
@@ -179,26 +224,26 @@ class CRL(nn.Module):
 
     def save(self, path, **extra):
         tmp = Path(path).with_suffix(".tmp")
-        torch.save({"crl": self.state_dict(), "factors": self.factors, "belief": self.belief} | {k: getattr(self, k, None) for k in STATS} | extra, tmp)
+        torch.save({"crl": self.state_dict(), "factors": self.factors, "belief": self.belief, "mem": self.memo} | {k: getattr(self, k, None) for k in STATS} | extra, tmp)
         os.replace(tmp, path)
 
     @classmethod
     def load(cls, path, dev="cpu", ens=False):
         s = torch.load(path, map_location=dev)
-        m = cls(s["factors"], s["belief"]).to(dev)
+        m = cls(s["factors"], s["belief"], mem=s.get("mem", 0)).to(dev)
         own = m.state_dict()
         sd, grown = fit({k: v for k, v in s["crl"].items() if not k.startswith("ens.") or (k in own and own[k].shape == v.shape)}, own)
         if not ens and not all(k in sd for k in own if k.startswith("ens.")):
             m.ens, sd = None, {k: v for k, v in sd.items() if not k.startswith("ens.")}
         miss = m.load_state_dict(sd, strict=False).missing_keys
-        if any(not k.startswith(("ens.", "pv.", "u.", "hz.", "prop.")) for k in miss):
+        if any(not k.startswith(("ens.", "pv.", "u.", "hz.", "prop.", "opp.")) for k in miss):
             raise KeyError(f"{path} lacks {miss}")
         stamp(m, s, miss)
         return m.eval()
 
     @classmethod
-    def warm(cls, dyn_path, factors, belief=True, dev="cpu"):
-        m = cls(factors, belief)
+    def warm(cls, dyn_path, factors, belief=True, dev="cpu", mem=0):
+        m = cls(factors, belief, mem=mem)
         s = torch.load(dyn_path, map_location="cpu")
         m.dyn.load_state_dict(s.get("dyn", s))
         return m.to(dev)
@@ -359,6 +404,7 @@ def losses(m, bt, diag=None, pvt=None, ut=None):
         mk = (pk > 0).float()
         bce = lambda s: (F.binary_cross_entropy_with_logits(m.progress(s, g).float(), y, reduction="none") * mk).sum() / mk.sum().clamp_min(1)
         l["pv"], l["pv0"] = bce(h[:, -1]), bce(s0)
+    l["opp"], l["opp_m"] = opp_loss(m, h, ba, tok, foot, flag, pos)
     if "pw" in bt:
         pw = bt["pw"].flatten(0, 1).float()
         k = pw > 0
@@ -368,6 +414,30 @@ def losses(m, bt, diag=None, pvt=None, ut=None):
             st, bb = m.prop.logp(s0.detach()[k].float(), g, bt["pf"].flatten(0, 1)[k])
             l["prop"] = (-(st.float() + bb.float().sum(-1)).mean(-1) * pw[k]).sum() / pw[k].sum()
     return l
+
+
+def opp_loss(m, h, ba, tok, foot, flag, pos):
+    W, A = pos.shape
+    L, nk = tok.shape[1], len(OK)
+    j0 = (pos + 2).flatten()
+    wi = torch.arange(W, device=tok.device).repeat_interleave(A)
+    za = memory(m, tok[wi, j0], tok[wi[:, None], j0[:, None] - torch.tensor(MEM, device=tok.device)]) if m.opp.mem is not None else None
+    ki = torch.arange(nk, device=tok.device).repeat(len(j0))
+    r, j0, wi = torch.arange(len(j0), device=tok.device).repeat_interleave(nk), j0.repeat_interleave(nk), wi.repeat_interleave(nk)
+    k = torch.tensor(OK, device=tok.device)[ki]
+    jk = (j0 + k).clamp(max=L - 1)
+    fl = (flag > 0).long().cumsum(1)
+    ok = (j0 + k < L) & (fl[wi, jk] == fl[wi, j0])
+    zero = torch.zeros((), device=tok.device)
+    if not ok.any():
+        return zero, zero
+    r, j0, wi, ki, jk = r[ok], j0[ok], wi[ok], ki[ok], jk[ok]
+    d, keep = scene(tok[wi, j0], tok[wi, jk], foot[wi, j0], foot[wi, jk])
+    mv = (d.norm(dim=-1) > torch.tensor(OTHR, device=tok.device)[ki][:, None]) & keep
+    lo, yo = opp_rows(m, h[r], ba[r], tok[wi, j0], tok[wi, j0 - 2], ki, None if za is None else za[r])
+    lm = (F.binary_cross_entropy_with_logits(lo.float(), mv.float(), reduction="none") * keep).sum() / keep.sum().clamp_min(1)
+    lr = (((yo.float() - d) ** 2).mean(-1) * mv).sum() / mv.sum().clamp_min(1)
+    return lr, lm
 
 
 def goals(chain=CHAIN, dev="cpu"):

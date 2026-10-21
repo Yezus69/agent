@@ -13,7 +13,7 @@ import torch
 
 from couch.agent.crl import CHAIN, CRL, HZ, PLACES, Windows, device, fit, goals, losses, stats, stores
 
-WEIGHT = {"foot": 1.0, "sup": 1.0, "saw": 0.5, "fade": 1.0, "hit": 0.5, "lat": 0.25, "q": 0.5, "v": 0.5, "reach": 0.5, "ens": 1.0, "pv": 1.0, "pv0": 1.0, "u": 1.0, "u0": 1.0, "hz": 1.0, "prop": 0.5}
+WEIGHT = {"foot": 1.0, "sup": 1.0, "saw": 0.5, "fade": 1.0, "hit": 0.5, "lat": 0.25, "q": 0.5, "v": 0.5, "reach": 0.5, "ens": 1.0, "pv": 1.0, "pv0": 1.0, "u": 1.0, "u0": 1.0, "hz": 1.0, "prop": 0.5, "opp": 0.25, "opp_m": 0.5}
 
 
 def main():
@@ -39,6 +39,9 @@ def main():
     ap.add_argument("--ms-gate", default="", help="path of an admission file: until it exists the checkpoint carries t_ms None, so the scorer prices milestones 0 while the head keeps training")
     ap.add_argument("--arrive-milestone", type=int, default=1, help="1: a verified chain advance (ev ARRIVE, chain.jsonl advance why=verified) is a milestone positive at its row for u and the price; Fs rolls it with the other outcomes")
     ap.add_argument("--reinit", default="", help="comma list of heads re-initialised after loading: fade (ev row 3), u, hz")
+    ap.add_argument("--opp-mem", type=int, default=0, help="1: the scene head reads a per-cell memory (GRU over each cell's last 4.5 s at 0.5 s steps)")
+    ap.add_argument("--every-steps", type=int, default=0, help="also save <name>_s<step>.pt at every multiple of this step count (step-matched comparisons across lineages)")
+    ap.add_argument("--until-step", type=int, default=0, help="stop (and save) at this step")
     a = ap.parse_args()
     out, name, dev = Path(a.out), ("t0" if a.twin else "crl") + (f"_{a.name}" if a.name else ""), torch.device(a.dev)
     out.mkdir(parents=True, exist_ok=True)
@@ -59,13 +62,13 @@ def main():
         gv = [G[k] for k in ids][:PLACES]
     win = Windows(stores(), seed=a.seed + 7 * a.twin, arm=a.xp_arm, remap=a.remap_weight, place=a.progress, goals=gv, shuffle=a.seed + 1 if a.shuffle_outcomes else None, parms=[x for x in a.prop_arms.split(",") if x], imagined=a.imagined or None, arrive=bool(a.arrive_milestone))
     factors = win.src[0].factors
-    m = CRL.warm(a.dyn, factors, belief=not a.twin)
+    m = CRL.warm(a.dyn, factors, belief=not a.twin, mem=state.get("mem", a.opp_mem) if state is not None and src == ck else a.opp_mem)
     step, grown, miss = 0, [], [k for k in m.state_dict()]
     if state is not None:
         own = m.state_dict()
         sd, grown = fit({k: v for k, v in state["crl"].items() if not k.startswith("ens.") or (k in own and own[k].shape == v.shape)}, own)
         miss = m.load_state_dict(sd, strict=False).missing_keys
-        if any(not k.startswith(("ens.", "pv.", "u.", "hz.", "prop.")) for k in miss):
+        if any(not k.startswith(("ens.", "pv.", "u.", "hz.", "prop.", "opp.")) for k in miss):
             raise KeyError(f"{src} lacks {miss}")
         step = state["step"]
         miss = miss + grown
@@ -127,7 +130,7 @@ def main():
     names = list(win.MIX) + ["raised_own_sense", "not_raised", "identity", "remapped"]
     fs, fn = torch.zeros(len(names), device=dev), torch.zeros(len(names), device=dev)
     pc = np.zeros(4, np.int64)
-    while time.time() - t0 < a.minutes * 60:
+    while time.time() - t0 < a.minutes * 60 and not (a.until_step and step >= a.until_step):
         tw = time.time()
         bt = q.get()
         if "pk" in bt:
@@ -169,6 +172,8 @@ def main():
             indexed = now
             nf, nh, m.p_dh = tally()
             w(event="reindex", step=step, time=now, grown=win.refresh(stores()), props=m.props, skipped=win.skipped, cells={str(s.root): s.cells for s in win.src if s.map is not None}, places={str(s.root): int((s.lab >= 0).sum()) for s in win.src if s.lstamp is not None})
+        if a.every_steps and step % a.every_steps == 0:
+            m.save(out / f"{name}_s{step}.pt", step=step, pvt=pvt.state_dict(), ut=ut.state_dict(), **keep)
         if now - saved >= a.save * 60:
             saved = now
             m.save(ck, opt=opt.state_dict(), step=step, pvt=pvt.state_dict(), ut=ut.state_dict(), **keep)
