@@ -150,6 +150,10 @@ def main():
     ap.add_argument("--crl-control", default="", help="arm W: a second CRL checkpoint (the shuffled-outcome twin) priced like arm V, with its own belief ring and hot reload")
     ap.add_argument("--crl-ret", type=float, default=60.0, help="arms V/W: seconds a death costs when no waypoint reports its own measured return cost ('ret') yet; the price of a death is 30 px per second of it, of a hit p_dh times that")
     ap.add_argument("--prop", type=int, default=0, help="candidates per pool sampled from the proposal head (--prop-head) in place of the last random rows before the warm row; plan.bin flag PROP, the picked proposal goes to <run>/prop.bin; needs --crl; without --prop-head each body samples from its own lineage's head inside the CRL (arm W bodies from --crl-control), trained by crl_train on its arm's planned rows and imagined.bin, hot-reloaded with the model")
+    ap.add_argument("--timing", default="", help="crl arms (V,W) whose planner also tries every top --timing-k candidate after a hold of 0/5/10/20/30/50 neutral ticks in the CRL's own rollout (priced cost at the chunk's end + the delay's ticks at the planner's pixel rate); the body holds, replans each tick and may shorten the hold; plan.bin flag WAIT, <run>/timing.bin, experiments.jsonl kind delay what=wait")
+    ap.add_argument("--timing-k", type=int, default=16)
+    ap.add_argument("--timing-terms", default="death,hit,dealt", help="priced outcomes the hold decision counts (death, hit, dealt, milestone); the milestone head has not passed its chunk-level gate, and at its price (t_ms) its noise alone made the lineage hold on 37%% of rows far from any hit (runs/s4/opp/O2)")
+    ap.add_argument("--timing-margin", type=float, default=0.0, help="a hold starts only if it lowers the best cost by more than this")
     ap.add_argument("--prop-head", default="", help="optional override: a frozen proposal head checkpoint (scripts/prop_gate.py prop_P.pt), bound to the frozen --crl it was trained on")
     ap.add_argument("--prop-twin", default="", help="the control twin head (prop_T.pt): odd bodies sample from it, even bodies from --prop-head (prop_arms.json)")
     ap.add_argument("--xp-model", default="", help="the CRL checkpoint whose ensemble spread chooses the experiments of arm A (default: the --crl model); hot-reloaded when the file changes, with its own belief ring")
@@ -170,6 +174,8 @@ def main():
         raise ValueError("--remap needs the lock-step fleet")
     if not set(a.crl_arms.split(",")) <= {"K", "S", "C", "P", "V", "W"}:
         raise ValueError("--crl-arms takes K, S, C, P, V and W")
+    if a.timing and not (a.crl and set(a.timing.split(",")) <= set(a.crl_arms.split(",")) & {"V", "W"}):
+        raise ValueError("--timing takes V and/or W among --crl-arms and needs --crl")
     if "W" in a.crl_arms.split(",") and not a.crl_control:
         raise ValueError("arm W needs --crl-control")
     outcome_config = json.loads(Path(a.outcome).read_text()) if a.outcome else None
@@ -336,7 +342,8 @@ def main():
             xpath = a.xp_model or a.crl or None
             crl = Scorer(a.envs, env.factors, buttons, [b for b in buttons if not b.startswith("C_") and b != "START"], run, a.seed, a.xp, tuple(a.crl_arms.split(",")) if a.crl else ("C",), CRL.load(a.crl, dev) if a.crl else None, route.t,
                          path=a.crl or None, xmodel=CRL.load(xpath, dev) if xpath and xpath != a.crl and Path(xpath).exists() else None, xpath=xpath, cmodel=CRL.load(a.crl_control, dev) if a.crl_control else None, cpath=a.crl_control or None, ret=a.crl_ret,
-                         prop=a.prop, phead=Prop.load(a.prop_head, dev) if a.prop and a.prop_head else None, ptwin=Prop.load(a.prop_twin, dev) if a.prop and a.prop_twin else None)
+                         prop=a.prop, phead=Prop.load(a.prop_head, dev) if a.prop and a.prop_head else None, ptwin=Prop.load(a.prop_twin, dev) if a.prop and a.prop_twin else None,
+                         timing=tuple(x for x in a.timing.split(",") if x), tk=a.timing_k, tmargin=a.timing_margin, tterms=tuple(("death", "hit", "dealt", "milestone").index(x) for x in a.timing_terms.split(",") if x))
         out = drive(env, run, a.minutes, tokens, foot, flow, dyn, pointer, labels, learner, seed=a.seed, film=a.film, hz=0.0 if a.rt else a.hz, watch=route, save=run / "dyn.pt" if a.learn and not a.study else None, still=bool(a.still),
                     store=store, reader=reader, study=study, ground=ground, dodge=bool(a.dodge), avoid=bool(a.avoid), samples=a.samples, support=a.support, afloat=tuple(b for b in a.afloat.split(",") if b), eps=a.eps, jitter=a.jitter, sense=sense, keep=a.keep, fast=a.fast, student=student, starm=starm, options=opts, device=a.device, outcome=outcome,
                     trigger=trigger, verifier=verifier, ask_floor=a.ask_floor, checker=checker, tick0=route.t, crl=crl,

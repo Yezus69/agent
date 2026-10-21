@@ -9,8 +9,10 @@ import torch
 from couch.agent.motor import H
 
 ROW = np.dtype([("tick", "<i4"), ("i", "<i2"), ("flag", "u1"), ("allow", "u1"), ("cell", "u1"), ("gx", "<f2"), ("gy", "<f2"), ("sum", "<i8")])
-FORCED, XP, COMMIT, ACTIVE, CONTROL, PV, PROP = 1, 2, 4, 8, 16, 32, 64
+FORCED, XP, COMMIT, ACTIVE, CONTROL, PV, PROP, WAIT = 1, 2, 4, 8, 16, 32, 64, 128
 GAMMA, PX = 0.995, 30.0
+DELAYS = (0, 5, 10, 20, 30, 50)
+TROW = np.dtype([("tick", "<i4"), ("i", "<i2"), ("d", "u1"), ("hold", "u1"), ("gain", "<f4")])
 
 
 def family(nact):
@@ -36,6 +38,39 @@ def worth(out, m):
     near = lambda q, k: hit + (1 - hit) * GAMMA ** (H + k) * q
     h = torch.maximum(u[..., 1], torch.maximum(near(hz[..., 0], 20), near(hz[..., 1], 50)))
     return torch.stack([torch.maximum(u[..., 0], fade), h, torch.maximum(u[..., 2], GAMMA ** (H + 50) * hz[..., 2]), u[..., 3]], -1)
+
+
+def delayed(m, s0, b, cand, dl, foot, goal, P, ks, cost, parts=False):
+    B, N = dl.shape
+    L, z = int(dl.max()), torch.zeros(B, 1, device=s0.device)
+    hs, ph, pf = s0[:, None], z, z
+    if L:
+        hp = m.roll(s0, m.start_pad.expand(B, L, -1))
+        e = torch.sigmoid(m.ev(hp).float())
+        hs, ph, pf = torch.cat([s0[:, None], hp.to(s0.dtype)], 1), torch.cat([z, e[..., 4].cummax(1).values], 1), torch.cat([z, e[..., 3].cummax(1).values], 1)
+    st = hs.gather(1, dl[..., None].expand(-1, -1, hs.shape[-1]))
+    h = m.roll(st.flatten(0, 1), cand.flatten(0, 1))
+    T = h.shape[1]
+    o, ev = m.dyn.out(h).float().view(B, N, T, 3), m.ev(h).float().view(B, N, T, 5)
+    stand, f, g = ev[..., :3].softmax(-1)[..., 0], foot[:, None, None], goal[:, None, None]
+    dist = stand * (f + o[..., :2] - g).norm(dim=-1) + (1 - stand) * (f - g).norm(dim=-1)
+    k = torch.as_tensor(ks, device=dl.device)
+    gc = (dist[..., k] + cost * (dl[..., None] + k + 1).float()).min(-1).values + dist[..., -1]
+    bs = b[:, None].expand(-1, N, -1).flatten(0, 1)
+    out = {"u": m.value(h[:, -1], bs).float().view(B, N, -1), "hz": m.horizon(h[:, -1], bs).float().view(B, N, -1),
+           "hit": torch.maximum(ph.gather(1, dl)[..., None], torch.sigmoid(ev[..., 4])), "fade": torch.maximum(pf.gather(1, dl)[..., None], torch.sigmoid(ev[..., 3]))}
+    r = torch.as_tensor(P, device=dl.device, dtype=torch.float32)[:, None] * worth(out, m)
+    return torch.cat([gc[..., None], r], -1) if parts else gc + r.sum(-1)
+
+
+def grid(nk, hd=None, delays=DELAYS):
+    dl = torch.as_tensor(delays).repeat_interleave(nk)
+    ci = torch.arange(nk).repeat(len(delays))
+    if hd is None:
+        return dl[None], ci[None]
+    B = len(hd)
+    dl, ci = torch.cat([dl[None].expand(B, -1), torch.as_tensor(hd)[:, None]], 1), torch.cat([ci, torch.tensor([nk - 1])])[None].expand(B, -1)
+    return dl, ci
 
 
 def price(m, pd):
@@ -105,7 +140,7 @@ def checksum(futs):
 
 
 class Scorer:
-    def __init__(self, n, factors, buttons, act, run, seed=0, xp=0.3, arms=("C",), model=None, tick=0, structured=48, ctx=150, path=None, xmodel=None, xpath=None, cmodel=None, cpath=None, ret=60.0, prop=0, phead=None, ptwin=None):
+    def __init__(self, n, factors, buttons, act, run, seed=0, xp=0.3, arms=("C",), model=None, tick=0, structured=48, ctx=150, path=None, xmodel=None, xpath=None, cmodel=None, cpath=None, ret=60.0, prop=0, phead=None, ptwin=None, timing=(), tk=16, tmargin=0.0, tterms=(0, 1, 2)):
         self.n, self.factors, self.xp, self.tick, self.m, self.run = n, list(factors), xp, tick, structured, Path(run)
         self.live = Belief(model, path, ctx)
         self.xb = self.live if xpath is None or xpath == path else Belief(xmodel, xpath, ctx)
@@ -135,6 +170,9 @@ class Scorer:
         self.stats |= {"risk_plans": 0} if {"V", "W"} & set(arms) else {}
         self.prop, self.phead, self.ptwin, self.pon, self.pchunk = prop, phead, ptwin, np.zeros(n, bool), [None] * n
         self.parm = [("T" if ptwin is not None and i % 2 else "P") if phead is not None else ("W" if self.arm[i] == "W" else "V") for i in range(n)]
+        self.tarms, self.tk, self.tmargin, self.tterms, self.hc, self.hd, self.tw, self.trows = set(timing), tk, tmargin, np.isin(np.arange(4), tterms).astype(np.float32), [None] * n, np.zeros(n, int), np.zeros(n, int), []
+        if self.tarms:
+            self.stats |= {"timing_plans": 0, "timing_holds": 0, "timing_go": 0, "timing_wait_ticks": 0, "timing_broken": 0}
         self.prow = np.dtype([("tick", "<i4"), ("i", "<i2"), ("pick", "<i2"), ("chunk", "i1", (H, len(factors)))])
         if prop:
             self.stats |= {"prop_plans": 0, "prop_picks": 0}
@@ -320,6 +358,7 @@ class Scorer:
             jt = torch.as_tensor(own, device=d.device)
             futs[jt, a:a + self.m] = self.raw[jt]
         self.sum[idx], self.futs = self.check(futs).cpu().numpy(), futs
+        g0 = d.clone()
         if self.model is not None:
             d = self.risk(idx, tok3, prev, foot3, futs, self.value(idx, tok3, prev, foot3, futs, self.crl(idx, tok3, prev, foot3, futs, d, goals), P))
         x = torch.cat([(goals - foot3[:, -1, :2]).norm(dim=-1, keepdim=True), ((foot3[:, -1, 2] > 0.5) & (foot3[:, -1, 3] > 0.5)).float()[:, None], goals], 1).cpu().numpy()
@@ -356,6 +395,46 @@ class Scorer:
                 self.stats["xp_control"] += ctl
                 self.log({"kind": "xp", "env": int(i), "tick": self.tick, "family": int(self.mem[j, r]), "row": r, "p": self.xp, "q": float(q[r]), "control": ctl, "pc": float(q[r]) * 0.5, "arm": self.arm[i], "xarm": self.xa[i],
                           "fallback": self.xa[i] == "A" and not info, "len": L, "gap": round(float(gap), 1)} | {k: v[r] if k == "s" else v for k, v in info.items()})
+        return self.timing(idx, tok3, prev, foot3, futs, d, goals, g0) if self.tarms and self.model is not None else d
+
+    def timing(self, idx, tok3, prev, foot3, futs, d, goals, g0):
+        for arm, name, bel in (("V", "live", self.live), ("W", "control", self.ctl)):
+            J = [j for j, i in enumerate(idx) if self.arm[i] == arm and arm in self.tarms and not self.rk[i] and self.plan.left[i] <= 0]
+            if not J or bel is None or bel.model is None:
+                continue
+            m, ids, dev = bel.model, [idx[j] for j in J], d.device
+            jt = torch.as_tensor(J, device=dev)
+            k = max(1, min(self.tk, d.shape[1]) // 2)
+            cand = futs[jt[:, None], torch.cat([g0[jt].argsort(-1)[:, :k], d[jt].argsort(-1)[:, :k]], 1)]
+            held = [self.hc[i] is not None for i in ids]
+            if any(held):
+                cand = torch.cat([cand, torch.stack([self.hc[i] if self.hc[i] is not None else cand[q, 0] for q, i in enumerate(ids)])[:, None]], 1)
+            dl, ci = grid(cand.shape[1], self.hd[ids] if any(held) else None)
+            dl, ci = dl.to(dev).expand(len(J), -1).contiguous(), ci.to(dev).expand(len(J), -1)
+            with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=futs.is_cuda):
+                b = bel.state(ids, dev)
+                s0 = m.start(m.embed(tok3[jt], prev[jt], foot3[jt]), b)
+                c = delayed(m, s0, b, cand[torch.arange(len(J), device=dev)[:, None], ci], dl, foot3[jt, -1, :2].float(), goals[jt].float(), self.prices(name, bel, ids) * self.tterms, self.plan.ks, self.plan.cost)
+            hm = torch.as_tensor(held, device=dev)[:, None]
+            c = torch.where(hm & (dl > torch.as_tensor(self.hd[ids], device=dev)[:, None]), float("inf"), c)
+            if any(held):
+                c[:, -1] = torch.where(hm[:, 0], c[:, -1], float("inf"))
+            best = c.argmin(-1)
+            gain = (torch.where(dl == 0, c, float("inf")).min(-1).values - c.gather(1, best[:, None])[:, 0]).float().cpu().numpy()
+            bd, bc = dl.gather(1, best[:, None])[:, 0].cpu().numpy(), cand[torch.arange(len(J), device=dev), ci.gather(1, best[:, None])[:, 0]]
+            for q, (j, i) in enumerate(zip(J, ids)):
+                w = int(bd[q])
+                if w and (held[q] or gain[q] > self.tmargin):
+                    sp = m.start_pad.to(dev).to(futs.dtype)
+                    futs[j, -1], d[j, -1], self.tw[i], self.hc[i] = torch.cat([sp.expand(w, -1), bc[q]])[:H], -float("inf"), w, bc[q].clone()
+                    if not held[q]:
+                        self.stats["timing_holds"] += 1
+                        self.log({"kind": "delay", "what": "wait", "env": int(i), "tick": int(self.tick), "d": w, "gain": round(float(gain[q]), 2), "arm": arm})
+                elif held[q]:
+                    futs[j, -1], d[j, -1], self.hc[i], self.hd[i] = bc[q], -float("inf"), None, 0
+                    self.stats["timing_go"] += 1
+                self.trows.append((int(self.tick), int(i), w, int(self.tw[i] > 0) | 2 * int(held[q]), float(gain[q])))
+            self.stats["timing_plans"] += len(J)
         return d
 
     def active(self, i, tok3, prev, foot3, cand, goal):
@@ -447,6 +526,20 @@ class Scorer:
             if self.rp[i] >= self.rl[i] or not ok or done[i] or cut[i]:
                 self.stats[name + ("_full" if self.rp[i] >= self.rl[i] else "_cut")] += 1
                 self.rc[i], self.rk[i] = None, 0
+        if self.tarms:
+            sp = np.array([self.factors[0] // 2] + [0] * (len(self.factors) - 1))
+            for i in range(self.n):
+                if self.tw[i] and self.planned[i] and (pads[i] == sp).all() and not (done[i] or cut[i]):
+                    flag[i] |= WAIT
+                    self.hd[i] = self.tw[i] - 1
+                    self.stats["timing_wait_ticks"] += 1
+                elif self.hc[i] is not None:
+                    self.hc[i], self.hd[i] = None, 0
+                    self.stats["timing_broken"] += 1
+            if self.trows:
+                with open(self.run / "timing.bin", "ab") as fh:
+                    fh.write(np.array(self.trows, TROW).tobytes())
+            self.tw[:], self.trows = 0, []
         rows["flag"] = flag | np.where(self.pon & self.planned, PROP, 0)
         got = [i for i in range(self.n) if self.pchunk[i] is not None and self.planned[i]]
         if got:
