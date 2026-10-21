@@ -296,6 +296,14 @@ fleets (x2) lose bodies to Lakitu's opening dialog (no A on land): let experimen
   teacher that cannot play hard real-time games.
 
 ## System 2 and VLMs
+- **Qwen first look for DEALT (damage dealt / object changed by own action)** (10-20 W1, runs/s4/full/W1/rate.json) —
+  6,633 own-frame pairs 1 s apart (x1K, x3C, x3D, gbN, gbR, n1; 5,738 chosen by own B/Z presses, 895 uniform): Qwen
+  says yes on 11.7% of action pairs, Luna (8 pairs per call, 4 calls/min, meter 1% -> 1% for ~105 calls) confirms 15/240
+  (precision 0.063 [0.039, 0.102]) and 0/30 uniform-window yeses; Qwen missed 3/331 uniform positives (all Luna yeses on
+  uniform windows were Qwen misses). Own play barely deals: 18 Luna yeses in ~1,240 judged pairs, 11 doors, 2
+  platforms, 4 enemies (none in a s4 course); n1 uniform windows 2/150 yes = 48 [13, 170] events per body-hour, both
+  doors; enemy hits 0/150. No detector is admissible (gate: >= 100 held-out firings at Luna precision >= 0.8) because the
+  held-out film holds far fewer true events. Qwen cannot screen; DEALT supply needs the agent to attack first.
 - **Progress from stills or short clips** (09-19 R3a/b, 09-22, 09-28, 10-03) — 27B route stage Spearman -0.54, pairwise
   -0.35 (order consistency 0.61); clip "higher or lower" balanced accuracy 0.45; per-frame name-then-rank 0.55; Luna
   height pairwise 64%; Luna single frame -0.11. Whole episodes in time order work (Sol 0.67, AUC 0.84; shuffled order

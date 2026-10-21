@@ -419,13 +419,14 @@ def held(b):
     return b % 6 == 5
 
 
-def dpick(n_act=1800, n_rand=900, seed=0, out=W1 + "items.npz"):
+def dpick(n_act=1800, n_rand=900, seed=0, out=W1 + "items.npz", runs=None):
     rng = np.random.default_rng(seed)
     keys, jpgs = [], []
     old = {k.rsplit(":", 1)[0] for k in ditems()[0]} if os.path.exists(W1 + "items.npz") else set()
-    for run, nb in SRCD.items():
+    src = {r: SRCD.get(r, 40) for r in runs} if runs else SRCD
+    for run, nb in src.items():
         ps = [(b, f) for b in range(nb) for f, _ in pieces(run, b)]
-        quota = {"act": n_act * nb // sum(SRCD.values()), "rand": n_rand * nb // sum(SRCD.values())}
+        quota = {"act": n_act * nb // sum(src.values()), "rand": n_rand * nb // sum(src.values())}
         act, rnd = [], []
         for k in rng.permutation(len(ps))[:max(8, len(ps) // 3)]:
             b, f = ps[k]
@@ -456,8 +457,8 @@ def dpick(n_act=1800, n_rand=900, seed=0, out=W1 + "items.npz"):
     print("items", len(keys), flush=True)
 
 
-def ditems(paths=(W1 + "items.npz", W1 + "items2.npz")):
-    zs = [np.load(p) for p in paths if os.path.exists(p)]
+def ditems(paths=None):
+    zs = [np.load(p) for p in paths or sorted(glob.glob(W1 + "items*.npz"))]
     keys, src = [], []
     for j, z in enumerate(zs):
         keys += list(z["keys"])
@@ -667,13 +668,13 @@ def dclean(log=W1 + "luna_clean.jsonl"):
     print("clean", collections.Counter(d["dealt"] for d in r.values()), flush=True)
 
 
-def drecall(n_rand=240, n_act=80, seed=0, log=W1 + "luna_recall.jsonl"):
+def drecall(n_rand=240, n_act=80, seed=0, log=W1 + "luna_recall.jsonl", run=""):
     keys, get, y, body = dlabels(luna=False)
     a = done(W1 + "qwen.jsonl")
     rng = np.random.default_rng(seed)
     pick = []
     for src, n in (("rand", n_rand), ("act", n_act)):
-        ix = [k for k in range(len(keys)) if keys[k].endswith(":" + src) and keys[k] in a and not a[keys[k]]["dealt"]]
+        ix = [k for k in range(len(keys)) if keys[k].endswith(":" + src) and keys[k] in a and (run or not a[keys[k]]["dealt"]) and keys[k].startswith(run)]
         pick += [ix[i] for i in rng.permutation(len(ix))[:n]]
     luna([(keys[k], *get(k)) for k in pick], log, seed=seed)
     rate()
@@ -691,7 +692,7 @@ def rate(out=W1 + "rate.json"):
     keys, _ = ditems()
     a = done(W1 + "qwen.jsonl")
     lj = lambda p: {json.loads(x)["key"]: json.loads(x)["dealt"] for x in open(p)} if os.path.exists(p) else {}
-    clean, rec = lj(W1 + "luna_clean.jsonl"), lj(W1 + "luna_recall.jsonl")
+    clean, rec = lj(W1 + "luna_clean.jsonl"), lj(W1 + "luna_recall.jsonl") | lj(W1 + "luna_recall_n1.jsonl")
     r = {}
     for src in ("rand", "act"):
         ks = [k for k in keys if k.endswith(":" + src) and k in a]
@@ -705,6 +706,10 @@ def rate(out=W1 + "rate.json"):
                   "luna_on_qwen_no": [cn.count("yes"), len(cn)], "miss_rate": round(pn, 4), "miss_ci": wilson(cn.count("yes"), cn.count("yes") + cn.count("no")), "dealt_per_window": round(p, 5),
                   "qwen_recall": round(len(qy) * py / max(len(qy) * py + len(qn) * pn, 1e-9), 3)}
     r["dealt_per_body_hour_est"] = round(r["rand"]["dealt_per_window"] * 3600, 1)
+    for run in SRCD:
+        v = [clean.get(k) or rec.get(k) for k in keys if k.startswith(run + ":") and k.endswith(":rand") and (k in clean or k in rec)]
+        y, n = v.count("yes"), v.count("yes") + v.count("no")
+        r["rand_" + run] = {"luna_judged": n, "yes": y, "per_body_hour": round(3600 * y / max(n, 1), 1), "per_body_hour_ci": [round(3600 * x, 1) for x in wilson(y, n)]}
     r["things_yes"] = [(k, clean.get(k) or rec.get(k)) for k in keys if (clean.get(k) == "yes" or rec.get(k) == "yes")]
     json.dump(r, open(out, "w"), indent=1)
     print(json.dumps(r), flush=True)
@@ -745,6 +750,10 @@ if __name__ == "__main__":
     ap.add_argument("--out", default=OUT + "hurt7.pt")
     ap.add_argument("--runs", default="s4/n1")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--n-rand", type=int, default=240)
+    ap.add_argument("--n-act", type=int, default=80)
+    ap.add_argument("--prefix", default="")
+    ap.add_argument("--log", default="luna_recall.jsonl")
     ap.add_argument("--which", default="real,shuffled")
     ap.add_argument("--threads", type=int, default=16)
     ap.add_argument("--bodies", default="all")
@@ -762,7 +771,7 @@ if __name__ == "__main__":
     elif a.mode == "quality8":
         quality8()
     elif a.mode == "dpick":
-        dpick(seed=a.seed, out=W1 + ("items.npz" if a.seed == 0 else f"items{a.seed + 1}.npz"), n_act=1800 if a.seed == 0 else 4000, n_rand=900 if a.seed == 0 else 0)
+        dpick(seed=a.seed, out=W1 + ("items.npz" if a.seed == 0 else f"items{a.seed + 1}.npz"), n_act=a.n_act, n_rand=a.n_rand, runs=None if a.runs == "s4/n1" else a.runs.split(","))
     elif a.mode == "dask":
         dask()
     elif a.mode == "dlook2":
@@ -777,7 +786,7 @@ if __name__ == "__main__":
     elif a.mode == "dclean":
         dclean()
     elif a.mode == "drecall":
-        drecall()
+        drecall(n_rand=a.n_rand, n_act=a.n_act, run=a.prefix, log=W1 + a.log)
     elif a.mode == "rate":
         rate()
     else:
