@@ -29,7 +29,7 @@ def chain(tmp, timeout=60.0, program0=True, restart=None):
 
 JPG = {v: cv2.imencode(".jpg", np.full((240, 320, 3), v, np.uint8))[1].tobytes() for v in (0, 120, 246, 255)}
 G = torch.Generator().manual_seed(0)
-VIEW = {k: torch.randint(-127, 128, (15, 20, 64), generator=G, dtype=torch.int8) for k in ("menu", "spawn", "lobby")}
+VIEW = {k: torch.randint(-127, 128, (15, 20, 64), generator=G, dtype=torch.int8) for k in ("menu", "spawn", "lobby", "course", "cave")}
 
 
 def entry(lead=12):
@@ -162,6 +162,26 @@ def test_castle_to_course_and_reset(tmp_path):
     assert [r["why"] for r in rows if r["kind"] == "leave"] == ["fade"]
     ptr.drop(1)
     assert not ptr.inside[1] and 1 in ptr.proposer.drops
+
+
+def test_false_leave_in_course_cancelled_then_death_dated_to_onset(tmp_path):
+    from couch.agent.motor import DEATH
+    from couch.agent.play import outcomes
+    ptr, sim = make(tmp_path, n=1), Sim(1)
+    lead = [("lobby", 120)] * 40 + entry() + [("course", 120)] * 60 + [("cave", 120)] * 10
+    quick = [("black", 0)] * 6 + [("cave", 120)] * 3 + [("black", 0)] * 6 + [("course", 120)] * 60
+    walk = [("walk", 120)] * 400
+    sim.push(0, lead + quick + walk + [("black", 0)] * 6 + [("lobby", 120)] * 60)
+    onset, rows = len(lead + quick + walk), []
+    run(ptr, sim, 0, len(lead) + len(quick), lambda t, out: rows.extend(outcomes(ptr, t)))
+    assert ptr.inside[0] and [r["kind"] for r in log(tmp_path) if r["kind"] in ("leave", "leave_cancelled")] == ["leave_cancelled"] and rows == [(0, "entry", 32, rows[0][3], 0)]
+    run(ptr, sim, len(lead) + len(quick), onset + 66, lambda t, out: rows.extend(outcomes(ptr, t)))
+    left = [r for r in log(tmp_path) if r["kind"] == "leave"]
+    assert not ptr.inside[0] and len(left) == 1 and left[0]["why"] == "fade" and left[0]["cout"] > left[0]["cin"]
+    death = [r for r in rows if r[1] == "death"]
+    assert len(death) == 1 and death[0][2] & DEATH and death[0][3] - death[0][4] == onset
+    twin = make(tmp_path, n=1)
+    assert 0 < len(twin.outs) == twin.nout < ptr.nout
 
 
 def test_qwen_emits_queue_and_advances_on_reached(tmp_path):
