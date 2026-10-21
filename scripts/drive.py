@@ -336,7 +336,7 @@ def main():
             xpath = a.xp_model or a.crl or None
             crl = Scorer(a.envs, env.factors, buttons, [b for b in buttons if not b.startswith("C_") and b != "START"], run, a.seed, a.xp, tuple(a.crl_arms.split(",")) if a.crl else ("C",), CRL.load(a.crl, dev) if a.crl else None, route.t,
                          path=a.crl or None, xmodel=CRL.load(xpath, dev) if xpath and xpath != a.crl and Path(xpath).exists() else None, xpath=xpath, cmodel=CRL.load(a.crl_control, dev) if a.crl_control else None, cpath=a.crl_control or None, ret=a.crl_ret,
-                         prop=a.prop, phead=Prop.load(a.prop_head, dev) if a.prop else None, ptwin=Prop.load(a.prop_twin, dev) if a.prop and a.prop_twin else None)
+                         prop=a.prop, phead=Prop.load(a.prop_head, dev) if a.prop and a.prop_head else None, ptwin=Prop.load(a.prop_twin, dev) if a.prop and a.prop_twin else None)
         out = drive(env, run, a.minutes, tokens, foot, flow, dyn, pointer, labels, learner, seed=a.seed, film=a.film, hz=0.0 if a.rt else a.hz, watch=route, save=run / "dyn.pt" if a.learn and not a.study else None, still=bool(a.still),
                     store=store, reader=reader, study=study, ground=ground, dodge=bool(a.dodge), avoid=bool(a.avoid), samples=a.samples, support=a.support, afloat=tuple(b for b in a.afloat.split(",") if b), eps=a.eps, jitter=a.jitter, sense=sense, keep=a.keep, fast=a.fast, student=student, starm=starm, options=opts, device=a.device, outcome=outcome,
                     trigger=trigger, verifier=verifier, ask_floor=a.ask_floor, checker=checker, tick0=route.t, crl=crl,
