@@ -72,6 +72,8 @@ def test_bucket_burst_and_refill():
     assert sum(b.take() for _ in range(20)) == 10
     c.t = 200.0
     assert sum(b.take(2) for _ in range(20)) == 8 and b.take() and b.take() and not b.take()
+    c, b = Clock(), Bucket(9, Clock())
+    assert b.size == 3 and b.take(1) and b.take(1) and not b.take(1) and b.take() and not b.take()
 
 
 def test_luna_skip_timeout_and_log(tmp_path):
@@ -80,6 +82,8 @@ def test_luna_skip_timeout_and_log(tmp_path):
     frame = np.zeros((4, 4, 3), np.uint8)
     assert lu.ask("arrive", "0:1:5", 0, 5, frame, "q") and lu.ask("near", "1:2:5", 1, 5, frame, "q")
     assert not lu.ask("ontop", "2:2:5", 2, 5, frame, "q")
+    off = Luna(tmp_path / "off", client=Client(), clock=c, kinds=("arrive",)) if (tmp_path / "off").mkdir() is None else None
+    assert not off.ask("near", "9:0:1", 9, 1, frame, "q") and not (tmp_path / "off" / "events.jsonl").exists() and off.ask("arrive", "9:0:1", 9, 1, frame, "q")
     assert lu.busy("near", 1) and not lu.busy("near", 0) and not lu.busy("arrive", 1)
     cl.futs[0][2].set_result({"yes": True})
     assert lu.verdicts(("near",)) == [] and lu.verdicts(("arrive",)) == [("0:1:5", "arrive", True)]

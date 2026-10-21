@@ -43,6 +43,12 @@ estimates from commit and note dates. Telemetry was used only to score unless an
   controls learned from experiments + planning. Details in the entries below.
 
 ## Perception
+- **Luna (gpt-6-luna) as the confirmer of Qwen's NEAR yes (S4, 10-20 19:50, runs/s4/luna, offline, telemetry scores
+  only)** - same NEAR prompt on B3b's 100 frames within 300 units of the stake and 100 post-leg frames beyond 900:
+  Luna recall 0.30 (30/100), precision 0.97 (1 false yes at 6,739 units); Qwen recall 0.66, precision 1.00 (0/100);
+  Qwen-yes AND Luna-yes keeps 23 of Qwen's 66 true holds. Luna is stricter, not better, on this question; the brake
+  hold stays Qwen-only (--luna-checks arrive,ontop). On-top (f3 b11, 13 frames): Luna 5/13 per phrase vs Qwen 4/13,
+  both 0/20 false yes. Account limit: exactly 10 Luna calls/min sustained (p50 2.4 s, p90 56 s queued behind it).
 - **Geometric "on target" firing at a student-pointed post (S3 x1F, 10-19 21:00)** - the step student points look-alikes for
   "the post": 30 firings in BoB 2,400-8,000 units from the stake. Fixed by a free Qwen on-top check (recall on the only
   on-top frames f3 b11: 4/4 and 3/4, 0 false yes on 28 hanging/near/far frames).

@@ -142,7 +142,7 @@ def sheet(ims, secs, head, path, cols=5):
 
 class Bucket:
     def __init__(self, per_min, clock=time.monotonic):
-        self.rate, self.size, self.clock = per_min / 60.0, max(1.0, per_min / 6.0), clock
+        self.rate, self.size, self.clock = per_min / 60.0, max(3.0, per_min / 6.0), clock
         self.level, self.t = self.size, clock()
 
     def take(self, keep=0):
@@ -154,19 +154,21 @@ class Bucket:
         return True
 
 
-KEEP = {"near": 2}
+KEEP = {"near": 2, "ontop": 1}
 LUNA_BASE = "You judge screenshots of a video game. Answer only with the requested JSON. Never run commands, never read or write files."
 
 
 class Luna:
-    def __init__(self, run, model="gpt-6-luna", cap=60, flight=6, timeout=20.0, client=None, clock=time.monotonic, every=600.0):
+    def __init__(self, run, model="gpt-6-luna", cap=60, flight=6, timeout=20.0, client=None, clock=time.monotonic, every=600.0, kinds=("arrive", "near", "ontop")):
         from couch.agent.player import CHECKS
-        self.run, self.timeout, self.flight, self.clock, self.every, self.schema = Path(run), timeout, flight, clock, every, CHECKS
+        self.run, self.timeout, self.flight, self.clock, self.every, self.schema, self.kinds = Path(run), timeout, flight, clock, every, CHECKS, set(kinds)
         self.s2 = client or S2(model=model, effort="low", instructions="Answer only with the requested JSON.", base=LUNA_BASE, workers=flight, limit=flight, timeout=timeout, max_weekly=99, log=str(self.run / "luna_s2.jsonl"))
         self.bucket, self.pend, self.counts, self.secs, self.metered = Bucket(cap, clock), [], collections.Counter(), [], clock()
         self.log = open(self.run / "luna.jsonl", "a")
 
     def ask(self, kind, mid, body, tick, frame, text):
+        if kind not in self.kinds:
+            return False
         why = "flight" if len(self.pend) >= self.flight else "cool" if self.s2.cooling() else None if self.bucket.take(KEEP.get(kind, 0)) else "cap"
         if why:
             self.counts["skip"] += 1
