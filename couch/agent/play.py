@@ -589,7 +589,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     stats["floored"] += int(hit.sum())
                     flo[hit] = pointer.asked[hit]
                     ready = ready & ~floor
-                outs = pointer(tick, ready)
+                outs = pointer.step(tick, ready, ent) if hasattr(pointer, "step") else pointer(tick, ready)
                 outcome_log(run, store, outcomes(pointer, tick, sense))
                 pa = prog.active()
                 walking = has & ~follow & (edge < 0) & ~frame
@@ -953,7 +953,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         brk = pointer.nearby() & ~(has & frame) & brake_arm & pads
                         stop |= brk & ~has
                     else:
-                        brk = has & ~frame & (edge < 0) & (gap < brake) & brake_arm & pads
+                        brk = ((has & ~frame & (edge < 0) & (gap < brake)) | (pointer.engaged() if hasattr(pointer, "engaged") else False)) & brake_arm & pads
                     for i in np.flatnonzero(brk & ~braked):
                         tlog("brake", i)
                     braked = brk

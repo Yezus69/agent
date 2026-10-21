@@ -20,7 +20,8 @@ from couch.configs import load
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
 FACTORS = [25] + [2] * len(BUTTONS)
 OUT = Path("/home/yezus/agent/runs/s4")
-KEYS = ("id", "phrase", "variants", "expect", "milestone", "program", "cycles", "timeout_s")
+KEYS = ("id", "phrase", "variants", "expect", "milestone", "program", "cycles", "timeout_s", "entity", "on")
+KINDS, ONS = ("avatar", "enemy", "object", "pickup"), ("top", "side", "near")
 XKEYS = ("id", "hypothesis", "at", "when", "expect", "variants", "control", "bit", "direction")
 BITS = ("hit", "death", "fade", "exit", "dealt", "milestone", "arrive", "effect")
 LOST, ROWS, COLS = 600, 6, 10
@@ -31,7 +32,10 @@ HANDS = ("HOW YOUR BODIES USE THE CHAIN (without you): after entering the course
          "head for the next waypoint. A waypoint whose timeout runs out is tried again from wherever the body is. A waypoint with a program holds the "
          "body there and fires the program once the vision model says Mario stands on top of the place. When a body has spent longer on a waypoint "
          "than its own measured cost of coming back to it, it may run the restart program and re-enter. A death or an exit from the course restarts "
-         "the chain at waypoint 1 after the next entry. Your bodies also sense on their own when Mario is hurt (HIT) and when a life ends in a death "
+         "the chain at waypoint 1 after the next entry. Your bodies track on every frame the ENTITIES you list (an object detector finds each by "
+         "your phrase and follows its box between detections); a waypoint that names an entity is pursued by heading for that entity's box on the "
+         "screen instead of the pointer's guess, and counts as reached when the character's box touches it for 0.3 s (with on top: when his feet "
+         "stand inside the top of its box); the vision model still confirms a waypoint without a program. Your bodies also sense on their own when Mario is hurt (HIT) and when a life ends in a death "
          "(DEATH); these are their own senses, not the game's memory. EXPERIMENTS you name are run by the bodies themselves: while a body pursues the "
          "experiment's waypoint, the local vision model checks a fresh frame every 2 s for the experiment's moment; on its yes the body runs the control "
          "half of the time and one of the variants (chosen at random) otherwise, and records which of its own senses fired within 5 s of the start: HIT, "
@@ -57,7 +61,11 @@ FIELDS = ("For each waypoint: id; phrase, ONE visually distinguishable destinati
           "brief define it (up = forward, away from the camera), a tilt (full or half), the buttons held during the step, and a duration in ticks of "
           "0.1 s (total at most 100 per cycle). Buttons listed in a step are held down for the whole step and the game counts that as ONE press; the "
           "same button in consecutive steps stays held; to press again put a step without it in between (ticks 1). restart: the program that exits "
-          "the course through the game's pause menu.")
+          "the course through the game's pause menu. entity: the id of one of your entities when the destination is that thing itself, null when it is a "
+          "place; on: how the character must be at that entity, top (feet on its top), side (touching it) or near (within about its own size of it); "
+          "null without an entity. entities: the things on the screen your bodies should track: the character you control (kind avatar, id 1) and each "
+          "enemy, object or pickup that matters for the objective (kinds enemy, object, pickup), each with a unique integer id of 2 or more (keep the id "
+          "of every entity you keep) and a phrase of 1-4 words saying how it looks, the words an object detector understands (a color and a noun).")
 TASK = ("REVISE THE CHAIN for the same objective from what your bodies did. Keep the id of every waypoint you keep (the bodies' learned statistics "
         "are keyed by id) and keep their order; you may remove a waypoint that does not help, but keep the last one; you may add up to 3 new "
         "waypoints anywhere, each with a new unique id, for instance an approach waypoint, or one whose phrase names the right moment as it looks on "
@@ -81,15 +89,18 @@ XTASK = ("EXPERIMENTS: also name up to 3 hypotheses about how to get past the pl
 def shape(n):
     step = pschema(BUTTONS)["properties"]["action"]["properties"]["program"]
     wp = {"type": "object", "properties": {"id": {"type": "string"}, "phrase": {"type": "string"}, "variants": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 3}, "expect": {"type": "string"}, "milestone": {"type": "boolean"},
-                                           "program": step | {"maxItems": 16}, "cycles": {"type": "integer"}, "timeout_s": {"type": "number"}},
+                                           "program": step | {"maxItems": 16}, "cycles": {"type": "integer"}, "timeout_s": {"type": "number"},
+                                           "entity": {"type": ["integer", "null"]}, "on": {"type": ["string", "null"], "enum": list(ONS) + [None]}},
           "required": list(KEYS), "additionalProperties": False}
     arm = {"type": "object", "properties": {"program": step | {"maxItems": 16}, "cycles": {"type": "integer"}}, "required": ["program", "cycles"], "additionalProperties": False}
     x = {"type": "object", "properties": {"id": {"type": "string"}, "hypothesis": {"type": "string"}, "at": {"type": "string"}, "when": {"type": "string"}, "expect": {"type": "string"}, "variants": {"type": "array", "items": arm, "minItems": 1, "maxItems": 3},
                                           "control": arm, "bit": {"type": "string", "enum": list(BITS)}, "direction": {"type": "string", "enum": ["more", "fewer"]}}, "required": list(XKEYS), "additionalProperties": False}
+    ent = {"type": "object", "properties": {"id": {"type": "integer"}, "phrase": {"type": "string"}, "kind": {"type": "string", "enum": list(KINDS)}}, "required": ["id", "phrase", "kind"], "additionalProperties": False}
     verdict = {"type": "object", "properties": {"id": {"type": "string"}, "keep": {"type": "boolean"}, "conclusion": {"type": "string"}}, "required": ["id", "keep", "conclusion"], "additionalProperties": False}
     return {"type": "object", "properties": {"objective": {"type": "string"}, "waypoints": {"type": "array", "items": wp, "minItems": 2, "maxItems": n + 3}, "restart": step | {"minItems": 1, "maxItems": 16},
+                                             "entities": {"type": "array", "items": ent, "minItems": 1, "maxItems": 8},
                                              "experiments": {"type": "array", "items": x, "maxItems": 3}, "verdicts": {"type": "array", "items": verdict}, "rationale": {"type": "string"}},
-            "required": ["objective", "waypoints", "restart", "experiments", "verdicts", "rationale"], "additionalProperties": False}
+            "required": ["objective", "waypoints", "restart", "entities", "experiments", "verdicts", "rationale"], "additionalProperties": False}
 
 
 def checked(new, book, v):
@@ -106,6 +117,23 @@ def checked(new, book, v):
         else:
             out.append(x)
     return out[:3], why
+
+
+def entities(ans):
+    out, ids = [], {}
+    for e in ans.get("entities") or []:
+        ph, kind, old = str(e.get("phrase") or "").strip(), e.get("kind"), e.get("id")
+        if not ph or kind not in KINDS or (kind == "avatar" and any(x["kind"] == "avatar" for x in out)):
+            continue
+        used = {x["id"] for x in out} | {1}
+        new = 1 if kind == "avatar" else int(old) if isinstance(old, int) and old >= 2 and old not in used else max(used) + 1
+        ids.setdefault(old, new)
+        out.append({"id": new, "phrase": ph, "kind": kind})
+    wps = []
+    for w in ans["waypoints"]:
+        e = ids.get(w.get("entity"))
+        wps.append(w | {"entity": e if e is not None and e != 1 else None, "on": (w.get("on") if w.get("on") in ONS else "near") if e is not None and e != 1 else None})
+    return out, wps
 
 
 def table(run, ids=None):
@@ -348,7 +376,7 @@ def build(a, run, here, since):
     sheets = [sheet(film, plan, lrows, sense, vdir / "sheet_lost.jpg", "L", cap), sheet(film, plan, prows, sense, vdir / "sheet_post.jpg", "P", cap, tail=True)]
     ltxt = "\n".join(f"L{j + 1}: confirmed {x['reached']} at +0 s, then did not confirm {x['next']} for {(x['t1'] - x['t0']) / 10:.0f} s ({x['timeouts']} timeouts, {x['deaths']} deaths); the life ended by {x['end']}" for j, x in enumerate(lrows))
     ptxt = "\n".join(f"P{j + 1}: {s['wp']} pursued for {(s['t1'] - s['t0']) / 10:.0f} s over {s['tries']} tries, ended by {s['end']}, deaths {s['deaths']}, on-top asks {s['asks']} (yes {s['yes']})" for j, s in enumerate(prows))
-    current = {"objective": chain["objective"], "waypoints": [{k: w.get(k) for k in KEYS} for w in chain["waypoints"]], "restart": chain.get("restart"), "experiments": chain.get("experiments") or []}
+    current = {"objective": chain["objective"], "waypoints": [{k: w.get(k) for k in KEYS} for w in chain["waypoints"]], "restart": chain.get("restart"), "entities": chain.get("entities") or [], "experiments": chain.get("experiments") or []}
     own = (f"- window: ticks {since}..{end} ({(end - since) / 36000:.2f} h of play), {n} bodies, {len(lives)} course lives, "
            f"lives ended by: {dict(collections.Counter(l['end'] for l in lives))}\n{counts(sp, chain)}")
     book = json.loads((here / "notebook.json").read_text()) if (here / "notebook.json").exists() else {}
@@ -368,7 +396,8 @@ def apply(a, here, b, ans, meta, run, since):
     added, removed = validate(chain, ans)
     book = remember(book, [], ans.get("verdicts"), b["tab"], v)
     xps, why = checked(ans, book, v)
-    new = {"objective": ans["objective"], "restart": ans["restart"], "waypoints": [w | {"program": w["program"] or None} for w in ans["waypoints"]], "experiments": xps, "experiments_rejected": why,
+    ents, wps = entities(ans)
+    new = {"objective": ans["objective"], "restart": ans["restart"], "entities": ents, "waypoints": [w | {"program": w["program"] or None} for w in wps], "experiments": xps, "experiments_rejected": why,
            "written": meta["time"], "source": "thinker", "model": meta["model"], "previous": a.chain, "evidence": [str(run)], "since": since, "prompt": str(b["vdir"] / "prompt.txt"), "added": added, "removed": removed}
     path = here / f"chain_v{v}.json"
     path.write_text(json.dumps(new, indent=1))
