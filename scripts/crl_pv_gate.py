@@ -104,7 +104,7 @@ def states(m, s, b, T, dev, B=512):
 @torch.no_grad()
 def values(m, x, G):
     N = len(x)
-    return torch.sigmoid(m.value(x[:, None].expand(-1, len(G), -1).reshape(N * len(G), -1), G[None].expand(N, -1, -1).reshape(N * len(G), -1)).float()).view(N, len(G))
+    return torch.sigmoid(m.progress(x[:, None].expand(-1, len(G), -1).reshape(N * len(G), -1), G[None].expand(N, -1, -1).reshape(N * len(G), -1)).float()).view(N, len(G))
 
 
 def boot(units, f, n=500, seed=0):

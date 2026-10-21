@@ -456,13 +456,37 @@ class Risky(Lift):
 
     def predict(self, tok3, prev, foot3, futs, b=None, goal=None):
         x = self.k * (futs[..., 0] == 12).float()
-        return {"fade": x / 4, "hit": x / 2, "u": torch.stack([x.mean(-1) / 8, x.mean(-1) / 3], -1)}
+        z = x.mean(-1)
+        return {"fade": x / 4, "hit": x / 2, "u": torch.stack([z / 8 + 0.2, z / 3 + 0.4, z / 5, z / 7], -1), "hz": torch.stack([z / 2, z / 4, z / 6], -1)}
 
 
 def want(m, futs, pd, ph):
     o = m.predict(None, None, None, futs)
-    g = 0.995 ** 20
-    return pd * (o["fade"].amax(-1) + g * o["u"][..., 0]) + ph * (o["hit"].amax(-1) + g * o["u"][..., 1])
+    return pd * torch.maximum(o["fade"].amax(-1), o["u"][..., 0]) + ph * torch.maximum(o["hit"].amax(-1), o["u"][..., 1])
+
+
+def test_worth_reads_horizons_as_lower_bounds_and_prices_only_sensed_outcomes():
+    from couch.agent.scorer import price, worth
+    m = Risky()
+    futs = torch.zeros(1, 3, 20, 9, dtype=torch.long)
+    futs[0, :2, :, 0] = 12
+    futs[0, 1, 10:, 0] = 3
+    o = m.predict(None, None, None, futs)
+    w0 = worth(o, m)
+    assert torch.allclose(w0[..., 0], torch.maximum(o["fade"].amax(-1), o["u"][..., 0])) and torch.allclose(w0[..., 2], o["u"][..., 2]) and torch.allclose(w0[..., 3], o["u"][..., 3])
+    m.hzevents = [5, 5, 3]
+    w1 = worth(o, m)
+    h, g = o["hit"].amax(-1), 0.995
+    lb = torch.maximum(h + (1 - h) * g ** 40 * o["hz"][..., 0], h + (1 - h) * g ** 70 * o["hz"][..., 1])
+    assert torch.allclose(w1[..., 1], torch.maximum(o["u"][..., 1], lb)) and torch.allclose(w1[..., 2], torch.maximum(o["u"][..., 2], g ** 70 * o["hz"][..., 2]))
+    assert (w1 >= w0 - 1e-7).all()
+    pd = np.array([300.0, 60.0], np.float32)
+    assert price(m, pd).tolist() == [[300.0, 75.0, 0.0, 0.0], [60.0, 15.0, 0.0, 0.0]]
+    m.events, m.t_ms, m.p_md = [3, 9, 4, 1], 1200.0, 0.1
+    P = price(m, pd)
+    assert P[:, 3].tolist() == [-3600.0, -3600.0] and P[:, 2].tolist() == [-360.0, -360.0] and P[:, 1].tolist() == [75.0, 15.0]
+    m.p_md, m.t_ms = 0.0, None
+    assert price(m, pd)[:, 2].tolist() == [-75.0, -15.0] and price(m, pd)[:, 3].tolist() == [-300.0, -60.0]
 
 
 def test_risk_arm_is_the_dyn_arm_at_zero_price_and_adds_the_priced_risk(tmp_path):
