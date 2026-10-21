@@ -9,7 +9,7 @@ import torch
 from couch.agent.motor import H
 
 ROW = np.dtype([("tick", "<i4"), ("i", "<i2"), ("flag", "u1"), ("allow", "u1"), ("cell", "u1"), ("gx", "<f2"), ("gy", "<f2"), ("sum", "<i8")])
-FORCED, XP, COMMIT, ACTIVE, CONTROL, PV = 1, 2, 4, 8, 16, 32
+FORCED, XP, COMMIT, ACTIVE, CONTROL, PV, PROP = 1, 2, 4, 8, 16, 32, 64
 GAMMA, PX = 0.995, 30.0
 
 
@@ -105,7 +105,7 @@ def checksum(futs):
 
 
 class Scorer:
-    def __init__(self, n, factors, buttons, act, run, seed=0, xp=0.3, arms=("C",), model=None, tick=0, structured=48, ctx=150, path=None, xmodel=None, xpath=None, cmodel=None, cpath=None, ret=60.0):
+    def __init__(self, n, factors, buttons, act, run, seed=0, xp=0.3, arms=("C",), model=None, tick=0, structured=48, ctx=150, path=None, xmodel=None, xpath=None, cmodel=None, cpath=None, ret=60.0, prop=0, phead=None, ptwin=None):
         self.n, self.factors, self.xp, self.tick, self.m, self.run = n, list(factors), xp, tick, structured, Path(run)
         self.live = Belief(model, path, ctx)
         self.xb = self.live if xpath is None or xpath == path else Belief(xmodel, xpath, ctx)
@@ -133,6 +133,12 @@ class Scorer:
         self.stats = {"xp_asks": 0, "xp": 0, "xp_ticks": 0, "xp_full": 0, "xp_cut": 0, "xp_active": 0, "xp_fallback": 0, "xp_control": 0} | ({"crl_plans": 0, "commit": 0, "commit_ticks": 0, "commit_full": 0, "commit_cut": 0, "reloads": 0} if model is not None else {})
         self.stats |= {"pv_plans": 0, "pv_fallback": 0, "pv_nogoal": 0} if "P" in arms else {}
         self.stats |= {"risk_plans": 0} if {"V", "W"} & set(arms) else {}
+        self.prop, self.phead, self.ptwin, self.pon, self.pchunk = prop, phead, ptwin, np.zeros(n, bool), [None] * n
+        self.parm = ["T" if ptwin is not None and i % 2 else "P" for i in range(n)]
+        self.prow = np.dtype([("tick", "<i4"), ("i", "<i2"), ("pick", "<i2"), ("chunk", "i1", (H, len(factors)))])
+        if prop:
+            self.stats |= {"prop_plans": 0, "prop_picks": 0}
+            json.dump({a: [i for i in range(n) if self.parm[i] == a] for a in ("P", "T")} | {"k": prop}, open(self.run / "prop_arms.json", "w"))
 
     def chunk(self, m, k):
         dev = m.device
@@ -168,20 +174,48 @@ class Scorer:
         return futs
 
     def regen(self, chunks, row, i, samples, stops, dev):
-        k = (self.ring.to(dev) == int(row["cell"])).nonzero()[0]
-        futs = self.draw(chunks, row["tick"], [i], k, samples, len(stops), dev)
+        row, i = np.atleast_1d(row), [int(x) for x in np.atleast_1d(i)]
+        k = (self.ring.to(dev)[None] == torch.as_tensor(row["cell"].astype(np.int64), device=dev)[:, None]).long().argmax(1)
+        futs = self.draw(chunks, row["tick"][0], i, k, samples, len(stops), dev)
         for m, s in enumerate(stops):
             futs[:, m, s:, 0], futs[:, m, s:, 1:] = self.factors[0] // 2, 0
-        futs[..., 1:] *= torch.as_tensor(np.unpackbits(np.array([row["allow"]], np.uint8), bitorder="little")[:len(self.factors) - 1], dtype=futs.dtype, device=dev)
-        if self.arm[i] in ("K", "S") or row["flag"] & PV:
-            futs[:, len(stops):len(stops) + self.m] = self.raw
+        futs[..., 1:] *= torch.as_tensor(np.unpackbits(row["allow"][:, None], 1, bitorder="little")[:, :len(self.factors) - 1], dtype=futs.dtype, device=dev)[:, None, None]
+        for j, (r, b) in enumerate(zip(row, i)):
+            if self.arm[b] in ("K", "S") or r["flag"] & PV:
+                futs[j, len(stops):len(stops) + self.m] = self.raw[j]
+            if r["flag"] & PROP:
+                futs[j, samples - 1 - self.prop:samples - 1] = 0
         return futs
 
-    def pool(self, plan, idx, foot3, goals, allow):
+    def check(self, futs):
+        if self.prop:
+            futs = futs.clone()
+            futs[:, futs.shape[1] - 1 - self.prop:-1] = 0
+        return checksum(futs)
+
+    def propose(self, idx, tok3, prev, foot3, goals, futs):
+        from couch.agent.crl import goalvec
+        m, dev, S = self.model, futs.device, futs.shape[1]
+        assert S - 1 - self.prop >= self.m + len(self.plan.stops)
+        with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=futs.is_cuda):
+            s = m.start(m.embed(tok3, prev, foot3), self.belief(idx, dev)).float()
+        g = goalvec(foot3[:, -1].float(), goals.float())
+        for arm, head in (("P", self.phead), ("T", self.ptwin)):
+            J = [j for j, i in enumerate(idx) if self.parm[i] == arm]
+            if J and head is not None:
+                jt = torch.as_tensor(J, device=dev)
+                futs[jt, S - 1 - self.prop:S - 1] = head.sample(s[jt], g[jt], self.prop, self.gen[dev]).to(futs.dtype)
+                self.pon[[idx[j] for j in J]] = True
+                self.stats["prop_plans"] += len(J)
+
+    def pool(self, plan, idx, foot3, goals, allow, tok3=None, prev=None):
         k, self.plan = self.toward(goals - foot3[:, -1, :2]), plan
         self.planned[idx], self.cell[idx], self.goal[idx] = True, self.ring[k.cpu()].numpy(), goals.cpu().numpy()
         self.allow[idx] = np.packbits(np.asarray(allow, bool).reshape(len(idx), -1), 1, bitorder="little")[:, 0] if allow is not None else 255
-        return self.draw(plan.chunks, self.tick, idx, k, plan.samples, len(plan.stops), goals.device)
+        futs = self.draw(plan.chunks, self.tick, idx, k, plan.samples, len(plan.stops), goals.device)
+        if self.prop and self.model is not None and tok3 is not None:
+            self.propose(idx, tok3, prev, foot3, goals, futs)
+        return futs
 
     def predict(self, tok3, prev, foot3, futs, b):
         m, (B, S, T) = self.model, futs.shape[:3]
@@ -284,7 +318,7 @@ class Scorer:
         if own:
             jt = torch.as_tensor(own, device=d.device)
             futs[jt, a:a + self.m] = self.raw[jt]
-        self.sum[idx], self.futs = checksum(futs).cpu().numpy(), futs
+        self.sum[idx], self.futs = self.check(futs).cpu().numpy(), futs
         if self.model is not None:
             d = self.risk(idx, tok3, prev, foot3, futs, self.value(idx, tok3, prev, foot3, futs, self.crl(idx, tok3, prev, foot3, futs, d, goals), P))
         x = torch.cat([(goals - foot3[:, -1, :2]).norm(dim=-1, keepdim=True), ((foot3[:, -1, 2] > 0.5) & (foot3[:, -1, 3] > 0.5)).float()[:, None], goals], 1).cpu().numpy()
@@ -351,6 +385,10 @@ class Scorer:
         for i, _ in plan.forced:
             self.eleft[i] = plan.commit
         self.pick[idx] = b.cpu().numpy()
+        S = self.futs.shape[1]
+        for j, i in enumerate(idx):
+            if self.pon[i] and S - 1 - self.prop <= self.pick[i] < S - 1:
+                self.pchunk[i] = self.futs[j, b[j]].cpu().numpy()
         self.note()
         a = len(plan.stops)
         st = [j for j, i in enumerate(idx) if (self.arm[i] in ("K", "S") or self.pvon[i]) and a <= self.pick[i] < a + self.m and not self.rk[i]]
@@ -408,7 +446,14 @@ class Scorer:
             if self.rp[i] >= self.rl[i] or not ok or done[i] or cut[i]:
                 self.stats[name + ("_full" if self.rp[i] >= self.rl[i] else "_cut")] += 1
                 self.rc[i], self.rk[i] = None, 0
-        rows["flag"] = flag
+        rows["flag"] = flag | np.where(self.pon & self.planned, PROP, 0)
+        got = [i for i in range(self.n) if self.pchunk[i] is not None and self.planned[i]]
+        if got:
+            pr = np.zeros(len(got), self.prow)
+            pr["tick"], pr["i"], pr["pick"], pr["chunk"] = tick, got, self.pick[got], np.stack([self.pchunk[i] for i in got])
+            with open(self.run / "prop.bin", "ab") as fh:
+                fh.write(pr.tobytes())
+            self.stats["prop_picks"] += len(got)
         self.live.push(tok3, prev, foot3, pads)
         if self.xb is not self.live:
             self.xb.push(tok3, prev, foot3, pads)
@@ -420,6 +465,6 @@ class Scorer:
         if wps is not None:
             self.wp = [w["id"] if w is not None and w.get("pads") is None else None for w in wps]
             self.ret = [w.get("ret") if w is not None else None for w in wps]
-        self.planned[:], self.forced[:], self.goal[:], self.pvon[:] = False, False, 0, False
+        self.planned[:], self.forced[:], self.goal[:], self.pvon[:], self.pon[:], self.pchunk = False, False, 0, False, False, [None] * self.n
         self.tick = tick + 1
         return self.stats

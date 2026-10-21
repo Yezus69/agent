@@ -265,7 +265,7 @@ class Planner:
 
     def __call__(self, dyn, idx, tok3, prev, foot3, goals, psi=None, frame=None, tokg=None, footg=None, allow=None, haz=None, hold=None, risk=None, eps=None):
         dev = goals.device
-        futs = self.chunks.gseq(len(idx), self.samples, dev) if self.score is None else self.score.pool(self, idx, foot3, goals, allow)
+        futs = self.chunks.gseq(len(idx), self.samples, dev) if self.score is None else self.score.pool(self, idx, foot3, goals, allow, tok3, prev)
         for j, i in enumerate(idx):
             if self.best[i] is not None:
                 futs[j, -1] = torch.cat([self.best[i][1:], self.best[i][-1:]], 0)

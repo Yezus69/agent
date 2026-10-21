@@ -1,0 +1,110 @@
+import numpy as np
+import torch
+
+from couch.agent.crl import CRL, Prop, goalvec
+from couch.agent.motor import H, Chunks, Planner
+from couch.agent.scorer import PROP, ROW, Scorer
+
+BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
+FACTORS = [25] + [2] * len(BUTTONS)
+
+
+def test_head_shapes_and_sampler_fits_a_chunk():
+    torch.manual_seed(0)
+    p = Prop(FACTORS)
+    s, g = torch.randn(4, 256), torch.randn(4, 4)
+    fut = torch.zeros(4, H, 9, dtype=torch.long)
+    fut[..., 0], fut[:, 7:9, 1], fut[:, 12, 3] = 3, 1, 1
+    st, bt = p.logp(s, g, fut)
+    assert st.shape == (4, H) and bt.shape == (4, H, 8) and (st <= 0).all() and (bt <= 0).all()
+    x = p.sample(s, g, 5, torch.Generator().manual_seed(1))
+    assert x.shape == (4, 5, H, 9) and x[..., 0].max() < 25 and x[..., 1:].max() <= 1 and x.min() >= 0
+    opt = torch.optim.Adam(p.parameters(), 3e-3)
+    for _ in range(800):
+        st, bt = p.logp(s, g, fut)
+        loss = -(st.sum(1) + bt.sum((1, 2))).mean()
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    assert torch.equal(p.sample(s, g, 1, greedy=True)[:, 0], fut)
+    y = p.sample(s, g, 64, torch.Generator().manual_seed(2))
+    assert (y[:, :, 7, 1] == 1).float().mean() > 0.9 and (y[:, :, 6, 1] == 0).float().mean() > 0.9
+
+
+def test_goalvec():
+    f = torch.tensor([[160.0, 120.0, 1, 1, 0]])
+    assert torch.allclose(goalvec(f, torch.tensor([[260.0, 20.0]])), torch.tensor([[1.0, -1.0, 0.0, 0.0]]))
+
+
+class Toward:
+    def __init__(self, block, goal):
+        self.block, self.goal = block, goal
+
+    def rollout(self, tok3, prev, foot3, futs, support=False):
+        pred = foot3[:, -1, None, None, :2].expand(*futs.shape[:3], 2).clone()
+        pred[:, self.block] = self.goal
+        return pred
+
+
+def test_proposals_fill_the_block_flag_prop_and_regen_exactly(tmp_path):
+    torch.manual_seed(0)
+    n, S, K = 4, 80, 8
+    m = CRL(FACTORS).eval()
+    p, t = Prop(FACTORS).eval(), Prop(FACTORS).eval()
+    sc = Scorer(n, FACTORS, BUTTONS, ("A", "B", "Z"), tmp_path, seed=5, xp=0.0, arms=("C",), model=m, ctx=8, prop=K, phead=p, ptwin=t)
+    plan = Planner(n, Chunks(n, FACTORS, 5), S)
+    plan.score = sc
+    foot = torch.zeros(n, 3, 5)
+    foot[..., 0], foot[..., 1], foot[..., 2], foot[..., 3] = 160.0, 120.0, 1.0, 1.0
+    goals = torch.tensor([160.0, 60.0]).expand(n, 2).clone()
+    tok = torch.randint(-60, 60, (n, 3, 15, 20, 64), dtype=torch.int8)
+    prev = torch.zeros(n, 2, len(FACTORS), dtype=torch.long)
+    allow = np.ones((n, len(BUTTONS)), bool)
+    sent = []
+    for k in range(10):
+        dyn = Toward(slice(S - 1 - K, S - 1) if k % 2 else slice(0, 1), torch.tensor([160.0, 60.0]))
+        out = plan(dyn, list(range(n)), tok, prev, foot, goals, allow=allow)
+        sc.step(k, tok, prev, foot, out, np.zeros(n, bool), np.zeros(n, bool))
+        sent.append(out)
+    rows = np.fromfile(tmp_path / "plan.bin", ROW).reshape(-1, n)
+    pr = np.fromfile(tmp_path / "prop.bin", sc.prow)
+    assert (rows["flag"] & PROP).all() and len(pr) == 5 * n and sc.parm == ["P", "T", "P", "T"]
+    assert ((pr["pick"] >= S - 1 - K) & (pr["pick"] < S - 1)).all()
+    for r in pr:
+        assert (r["chunk"][0] == sent[r["tick"]][r["i"]]).all()
+    for k in range(10):
+        for i in range(n):
+            f = sc.regen(plan.chunks, rows[k, i], i, S, plan.stops, "cpu")
+            assert int(sc.check(f)[0]) == int(rows[k, i]["sum"]) and (f[0, S - 1 - K:S - 1] == 0).all()
+
+
+def test_no_prop_keeps_the_old_checksum(tmp_path):
+    from couch.agent.scorer import checksum
+    sc = Scorer(2, FACTORS, BUTTONS, ("A", "B", "Z"), tmp_path, seed=5, xp=0.0)
+    f = torch.randint(0, 2, (2, 64, H, 9))
+    assert torch.equal(sc.check(f), checksum(f))
+
+
+def test_batched_regen_equals_one_body_regen(tmp_path):
+    torch.manual_seed(0)
+    n, S = 6, 64
+    m = CRL(FACTORS).eval()
+    sc = Scorer(n, FACTORS, BUTTONS, ("A", "B", "Z"), tmp_path, seed=3, xp=0.0, arms=("K", "S", "C"), model=m, ctx=8)
+    plan = Planner(n, Chunks(n, FACTORS, 3), S)
+    plan.score = sc
+    foot = torch.zeros(n, 3, 5)
+    foot[..., 0], foot[..., 1], foot[..., 2], foot[..., 3] = 160.0, 120.0, 1.0, 1.0
+    goals = torch.tensor([[160.0, 60.0], [60.0, 120.0], [300.0, 200.0]]).repeat(2, 1)
+    tok = torch.randint(-60, 60, (n, 3, 15, 20, 64), dtype=torch.int8)
+    prev = torch.zeros(n, 2, len(FACTORS), dtype=torch.long)
+    allow = np.ones((n, len(BUTTONS)), bool)
+    allow[1, 1] = allow[4, 0] = False
+    for k in range(4):
+        out = plan(m.dyn, list(range(n)), tok, prev, foot, goals, allow=allow)
+        sc.step(k, tok, prev, foot, out, np.zeros(n, bool), np.zeros(n, bool))
+    rows = np.fromfile(tmp_path / "plan.bin", ROW).reshape(-1, n)
+    for k in range(4):
+        f = sc.regen(plan.chunks, rows[k], np.arange(n), S, plan.stops, "cpu")
+        assert (sc.check(f).numpy() == rows[k]["sum"]).all()
+        for i in range(n):
+            assert torch.equal(f[i], sc.regen(plan.chunks, rows[k, i], i, S, plan.stops, "cpu")[0])

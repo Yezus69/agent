@@ -223,6 +223,51 @@ def stamp(m, s, miss):
         m.hzevents = [0] * len(HZ)
 
 
+def goalvec(foot, goals):
+    return torch.cat([(goals - foot[:, :2]) / 100, foot[:, :2] / torch.tensor([160.0, 120.0], device=foot.device) - 1], -1)
+
+
+class Prop(nn.Module):
+    def __init__(self, factors, w=256, g=4, hid=256):
+        super().__init__()
+        self.factors, self.A, self.K = list(factors), sum(factors), factors[0]
+        self.h0, self.gru, self.out = mlp(w + g, 512, hid), nn.GRU(self.A, hid, batch_first=True), nn.Linear(hid, factors[0] + len(factors) - 1)
+        self.register_buffer("start_pad", torch.tensor([factors[0] // 2] + [0] * (len(factors) - 1)))
+
+    def init(self, s, g):
+        return torch.tanh(self.h0(torch.cat([s.float(), g.float()], -1)))
+
+    def logp(self, s, g, fut):
+        x = torch.cat([self.start_pad.expand(len(fut), 1, -1), fut[:, :-1]], 1)
+        o = self.out(self.gru(onehot(x, self.factors), self.init(s, g)[None].contiguous())[0])
+        st = o[..., :self.K].log_softmax(-1).gather(-1, fut[..., :1].long())[..., 0]
+        return st, -F.binary_cross_entropy_with_logits(o[..., self.K:], fut[..., 1:].float(), reduction="none")
+
+    @torch.no_grad()
+    def sample(self, s, g, k, gen=None, greedy=False, T=H):
+        n = len(s) * k
+        h, x, out = self.init(s, g).repeat_interleave(k, 0)[None].contiguous(), self.start_pad.expand(n, -1), []
+        for _ in range(T):
+            y, h = self.gru(onehot(x, self.factors)[:, None], h)
+            o = self.out(y[:, 0])
+            if greedy:
+                st, bt = o[:, :self.K].argmax(-1), (o[:, self.K:] > 0).long()
+            else:
+                st = torch.multinomial(o[:, :self.K].softmax(-1), 1, generator=gen)[:, 0]
+                bt = (torch.rand(o[:, self.K:].shape, generator=gen, device=o.device) < torch.sigmoid(o[:, self.K:])).long()
+            x = torch.cat([st[:, None], bt], -1)
+            out.append(x)
+        return torch.stack(out, 1).view(len(s), k, T, -1)
+
+    @classmethod
+    def load(cls, path, dev="cpu"):
+        s = torch.load(path, map_location=dev)
+        m = cls(s["factors"]).to(dev)
+        m.load_state_dict(s["prop"])
+        m.crl = s.get("crl")
+        return m.eval()
+
+
 def losses(m, bt, diag=None, pvt=None, ut=None):
     tok, foot, pad, flag, pos = bt["tok"], bt["foot"], bt["pad"], bt["flag"], bt["pos"]
     W, A = pos.shape

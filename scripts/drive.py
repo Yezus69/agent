@@ -149,6 +149,9 @@ def main():
     ap.add_argument("--crl-arms", default="K,S,C", help="arms by body index modulo their count: K (CRL), S (CRL with each candidate's buttons from another candidate), C (the Dyn planner), P (on a chain waypoint without a program: the candidate with the highest predicted value of reaching that waypoint minus half its predicted hit and fade risk, committed like K; needs a --crl checkpoint with goals and a pv head, otherwise C; pv.jsonl), V (C plus the priced risk of a death and a hit from the CRL u/fade/hit heads), W (V with the --crl-control model)")
     ap.add_argument("--crl-control", default="", help="arm W: a second CRL checkpoint (the shuffled-outcome twin) priced like arm V, with its own belief ring and hot reload")
     ap.add_argument("--crl-ret", type=float, default=60.0, help="arms V/W: seconds a death costs when no waypoint reports its own measured return cost ('ret') yet; the price of a death is 30 px per second of it, of a hit p_dh times that")
+    ap.add_argument("--prop", type=int, default=0, help="candidates per pool sampled from the proposal head (--prop-head) in place of the last random rows before the warm row; plan.bin flag PROP, the picked proposal goes to <run>/prop.bin; needs --crl (the frozen CRL the head was trained on)")
+    ap.add_argument("--prop-head", default="", help="a proposal head checkpoint (scripts/prop_gate.py prop_P.pt)")
+    ap.add_argument("--prop-twin", default="", help="the control twin head (prop_T.pt): odd bodies sample from it, even bodies from --prop-head (prop_arms.json)")
     ap.add_argument("--xp-model", default="", help="the CRL checkpoint whose ensemble spread chooses the experiments of arm A (default: the --crl model); hot-reloaded when the file changes, with its own belief ring")
     ap.add_argument("--xp", type=float, default=0.0, help="probability that a standing body blocked 15-80 px from its target runs one structured button-timing chunk (logged in experiments.jsonl and plan.bin); with --crl or --xp > 0 every pool holds 48 structured candidates and is logged per tick in <run>/plan.bin")
     ap.add_argument("--remap", type=float, default=0.0, help="controller remapping (lock-step fleet): each body plays under one of 48 mappings (8 stick-grid symmetries x 6 A/B/Z permutations) and draws a new one every this many seconds of game time; the agent chooses, logs and learns its own pads, the game receives the remapped pad; changes in <run>/maps.bin; 0 = off")
@@ -327,10 +330,13 @@ def main():
         crl = None
         if a.crl or a.xp:
             from couch.agent.scorer import Scorer
-            from couch.agent.crl import CRL
+            from couch.agent.crl import CRL, Prop
+            if a.prop and not (a.crl and a.prop_head):
+                raise ValueError("--prop needs --crl and --prop-head")
             xpath = a.xp_model or a.crl or None
             crl = Scorer(a.envs, env.factors, buttons, [b for b in buttons if not b.startswith("C_") and b != "START"], run, a.seed, a.xp, tuple(a.crl_arms.split(",")) if a.crl else ("C",), CRL.load(a.crl, dev) if a.crl else None, route.t,
-                         path=a.crl or None, xmodel=CRL.load(xpath, dev) if xpath and xpath != a.crl and Path(xpath).exists() else None, xpath=xpath, cmodel=CRL.load(a.crl_control, dev) if a.crl_control else None, cpath=a.crl_control or None, ret=a.crl_ret)
+                         path=a.crl or None, xmodel=CRL.load(xpath, dev) if xpath and xpath != a.crl and Path(xpath).exists() else None, xpath=xpath, cmodel=CRL.load(a.crl_control, dev) if a.crl_control else None, cpath=a.crl_control or None, ret=a.crl_ret,
+                         prop=a.prop, phead=Prop.load(a.prop_head, dev) if a.prop else None, ptwin=Prop.load(a.prop_twin, dev) if a.prop and a.prop_twin else None)
         out = drive(env, run, a.minutes, tokens, foot, flow, dyn, pointer, labels, learner, seed=a.seed, film=a.film, hz=0.0 if a.rt else a.hz, watch=route, save=run / "dyn.pt" if a.learn and not a.study else None, still=bool(a.still),
                     store=store, reader=reader, study=study, ground=ground, dodge=bool(a.dodge), avoid=bool(a.avoid), samples=a.samples, support=a.support, afloat=tuple(b for b in a.afloat.split(",") if b), eps=a.eps, jitter=a.jitter, sense=sense, keep=a.keep, fast=a.fast, student=student, starm=starm, options=opts, device=a.device, outcome=outcome,
                     trigger=trigger, verifier=verifier, ask_floor=a.ask_floor, checker=checker, tick0=route.t, crl=crl,
