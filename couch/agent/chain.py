@@ -512,7 +512,7 @@ class ChainPointer:
         elif moved and self.inside[i]:
             if self.tick - self.exiting[i] <= 150:
                 return self.leave(i, "exit")
-            c = self.where(i, post)
+            c = self.nearest(i, post)
             if c is not None and c[0] > c[1] + MARGIN:
                 return self.note("leave_cancelled", i, cin=round(c[0], 4), cout=round(c[1], 4))
             self.leave(i, "fade", **({} if c is None else {"cin": round(c[0], 4), "cout": round(c[1], 4)}))
@@ -528,7 +528,7 @@ class ChainPointer:
         elif j < OUTS:
             self.outs.append(tok.cpu())
 
-    def where(self, i, post):
+    def nearest(self, i, post):
         if not self.seen[i] or not self.outs:
             return None
         x = post.cpu()[None]
