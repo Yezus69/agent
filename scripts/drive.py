@@ -107,6 +107,7 @@ def main():
     ap.add_argument("--sense", type=int, default=1, help="System 1's damage sense: a whole-frame hit detector and a scene danger estimate (both distilled from VLM labels of own frames); logs <run>/sense.bin, tells the thinker when its body is hurt, raises --eps in dangerous scenes")
     ap.add_argument("--hurt-head", default="/home/yezus/agent/runs/hands/harm_map/student.pt")
     ap.add_argument("--danger-head", default="/home/yezus/agent/runs/hands/harm_map/harm_const.pt")
+    ap.add_argument("--dealt-head", default="", help="System 1's damage-dealt sense (an own-frame pair detector 1 s apart, distilled from VLM labels): marks DEALT in the store and events.jsonl; with --verify, a DEALT in a course asks Luna whether the chain's objective happened (MILESTONE)")
     ap.add_argument("--fast", type=int, default=0, help="the grounder becomes a step tactician: every N ticks per body it points where the feet should be in ~1 s toward the thinker's intent (safe ground, jump flag, done) and the planner follows; 0 = the 1 Hz intent grounder")
     ap.add_argument("--student", default="", help="a step student (couch/agent/student.py weights) re-points the fast loop's step every tick between the VLM's answers")
     ap.add_argument("--options", default="", help="arm a go answer's then-program as an option for its first intent and fire it by arm: ready (the grounder says Mario is in position; fires after a random 0-15 ticks), uniform (a random tick within 8 s of arming), current (only on arrival or done); probabilities, e.g. 0.5,0.25,0.25")
@@ -289,7 +290,7 @@ def main():
         sense = None
         if a.sense:
             from couch.agent.sense import load as load_sense
-            sense = load_sense(a.hurt_head, a.danger_head, a.envs, dev)
+            sense = load_sense(a.hurt_head, a.danger_head, a.envs, dev, a.dealt_head)
         if outcome_config is not None:
             from couch.agent.outcome import Outcome
             outcome = Outcome(run, env.factors, a.envs, dev, a.seed, outcome_config)

@@ -402,9 +402,280 @@ def train(dev, steps=5000, seed=0, shuffle=False, wet_ok=True, out=OUT + "hurt7.
     return net.eval()
 
 
+W1 = R + "s4/full/W1/"
+SRCD = {"s4/n1": 16, "s4/gbN": 20, "s4/gbR": 20, "s3/x3C": 16, "s3/x3D": 16, "s3/x1K": 8}
+GAP = 10
+ASKD = ("These are two frames of Super Mario 64, upscaled 3x, the second 1 second after the first. Between the first and the second frame, did Mario, by his own action "
+        "(a punch, a kick, a jump or stomp onto it, a ground pound, a throw, a dive), do something to another thing in the world: defeat, flatten, knock back, knock over or "
+        "make explode an enemy or creature, or break, open, press, push or change an object (a box, a post, a switch, a block)? Mario only touching a coin or star, walking, "
+        "jumping in the air, or getting hurt himself does not count. Answer as JSON: dealt is true only if such an effect of Mario's action is visible in these frames.")
+SCHD = {"type": "object", "properties": {"mario_visible": {"type": "boolean"}, "kind": {"type": "string", "enum": ["none", "enemy_defeated", "enemy_knocked", "object_changed", "item_collected", "mario_hurt"]},
+                                         "what": {"type": "string", "maxLength": 80}, "dealt": {"type": "boolean"}},
+        "required": ["mario_visible", "kind", "what", "dealt"], "additionalProperties": False}
+
+
+def held(b):
+    return b % 6 == 5
+
+
+def dpick(n_act=1800, n_rand=900, seed=0, out=W1 + "items.npz"):
+    rng = np.random.default_rng(seed)
+    keys, jpgs = [], []
+    old = {k.rsplit(":", 1)[0] for k in ditems()[0]} if os.path.exists(W1 + "items.npz") else set()
+    for run, nb in SRCD.items():
+        ps = [(b, f) for b in range(nb) for f, _ in pieces(run, b)]
+        quota = {"act": n_act * nb // sum(SRCD.values()), "rand": n_rand * nb // sum(SRCD.values())}
+        act, rnd = [], []
+        for k in rng.permutation(len(ps))[:max(8, len(ps) // 3)]:
+            b, f = ps[k]
+            tk, pad = np.load(f)["film_tick"], np.load(f)["film_pad"]
+            for i in range(0, len(tk) - GAP, 5):
+                if tk[i + GAP] != tk[i] + GAP:
+                    continue
+                w = pad[max(i - 5, 0):i + GAP]
+                (act if (w[:, 2] > 0).any() or (w[:, 3] > 0).any() else rnd).append((b, f, i))
+        for src, pool in (("act", act), ("rand", rnd + act)):
+            for j in rng.permutation(len(pool))[:quota[src]]:
+                b, f, i = pool[j]
+                tk, jpg, off = piece(f)
+                if f"{run}:{b}:{int(tk[i])}" in old:
+                    continue
+                a, c = bytes(jpg[off[i]:off[i + 1]]), bytes(jpg[off[i + GAP]:off[i + GAP + 1]])
+                if cv2.imdecode(np.frombuffer(a, np.uint8), cv2.IMREAD_REDUCED_GRAYSCALE_4).mean() < 30:
+                    continue
+                keys.append(f"{run}:{b}:{int(tk[i])}:{src}")
+                jpgs += [a, c]
+        print(run, len(act), len(rnd), len(keys), flush=True)
+    order = np.argsort(keys)
+    keys, jpgs = [keys[i] for i in order], [x for i in order for x in jpgs[2 * i:2 * i + 2]]
+    _, u = np.unique([k.rsplit(":", 1)[0] for k in keys], return_index=True)
+    keys, jpgs = [keys[i] for i in u], [x for i in u for x in jpgs[2 * i:2 * i + 2]]
+    off = np.r_[0, np.cumsum([len(x) for x in jpgs])]
+    np.savez(out, keys=np.array(keys), jpg=np.frombuffer(b"".join(jpgs), np.uint8), off=off)
+    print("items", len(keys), flush=True)
+
+
+def ditems(paths=(W1 + "items.npz", W1 + "items2.npz")):
+    zs = [np.load(p) for p in paths if os.path.exists(p)]
+    keys, src = [], []
+    for j, z in enumerate(zs):
+        keys += list(z["keys"])
+        src += [(j, k) for k in range(len(z["keys"]))]
+    data = [(z["jpg"], z["off"]) for z in zs]
+    return keys, lambda k: (dec(*data[src[k][0]], 2 * src[k][1]), dec(*data[src[k][0]], 2 * src[k][1] + 1))
+
+
+def dask(log=W1 + "qwen.jsonl", workers=8):
+    from couch.agent.s2 import Local
+    keys, get = ditems()
+    have = done(log)
+    q = Local(temperature=0.0, workers=workers, timeout=120.0, max_tokens=200, log=log, instructions="Answer only with the requested JSON.")
+    t0, futs = time.time(), []
+    try:
+        for k in np.random.default_rng(0).permutation(len(keys)):
+            if keys[k] in have:
+                continue
+            futs.append(q.ask(ASKD, list(get(k)), schema=SCHD, scale=3, key=keys[k]))
+            while sum(not f.done() for f in futs[-64:]) > workers:
+                time.sleep(0.01)
+            if len(futs) % 250 == 0:
+                print(len(futs), round(time.time() - t0), q.stats(), flush=True)
+        for f in futs:
+            f.result()
+    finally:
+        q.close()
+    print("done", len(futs), round(time.time() - t0), q.stats(), flush=True)
+
+
+ASKD2 = ("These are two frames of Super Mario 64, upscaled 3x, the second 1 second after the first. Look carefully at every enemy, creature and object near Mario in both frames. "
+         "Name the one thing Mario acted on (or \"none\"), describe its state in the first frame and in the second frame, and say whether Mario's own action (a punch, kick, stomp, "
+         "ground pound, throw or dive) caused a visible change to it: defeated, flattened, knocked back or over, exploded, broken, opened, pressed or pushed. The camera moving, Mario "
+         "moving, Mario collecting a coin, or Mario getting hurt is not such a change. dealt is true only if you can point to that change in these two frames.")
+SCHD2 = {"type": "object", "properties": {"thing": {"type": "string", "maxLength": 60}, "first": {"type": "string", "maxLength": 100}, "second": {"type": "string", "maxLength": 100},
+                                          "caused_by_mario": {"type": "boolean"}, "dealt": {"type": "boolean"}},
+         "required": ["thing", "first", "second", "caused_by_mario", "dealt"], "additionalProperties": False}
+LUNAD = ("You audit pairs of frames from a video game (Super Mario 64). Each pair is two consecutive images: the first and then the same view 1 second later. For every pair, in order, "
+         "decide whether between its two frames the player character, by his own action (a punch, kick, stomp or jump onto it, ground pound, throw or dive), visibly did something to "
+         "another thing in the world: defeated, flattened, knocked back or over, or exploded an enemy or creature, or broke, opened, pressed or pushed an object. The camera or the "
+         "character moving, collecting a coin or star, or the character getting hurt himself does not count. dealt is yes only if the change is visible in the pair, no if it is not, "
+         "unclear if the frames are too dark or occluded to tell.")
+
+
+def lunad_schema(k):
+    row = {"type": "object", "properties": {"pair": {"type": "integer"}, "thing": {"type": "string"}, "change": {"type": "string"}, "dealt": {"type": "string", "enum": ["yes", "no", "unclear"]}},
+           "required": ["pair", "thing", "change", "dealt"], "additionalProperties": False}
+    return {"type": "object", "properties": {"pairs": {"type": "array", "items": row, "minItems": k, "maxItems": k}}, "required": ["pairs"], "additionalProperties": False}
+
+
+def dlook2(log=W1 + "qwen2.jsonl", workers=8):
+    from couch.agent.s2 import Local
+    keys, get = ditems()
+    first, have = done(W1 + "qwen.jsonl"), done(log)
+    q = Local(temperature=0.0, workers=workers, timeout=120.0, max_tokens=300, log=log, instructions="Answer only with the requested JSON.")
+    futs = [q.ask(ASKD2, list(get(k)), schema=SCHD2, scale=3, key=keys[k]) for k in range(len(keys)) if first.get(keys[k], {}).get("dealt") and keys[k] not in have]
+    for f in futs:
+        f.result()
+    q.close()
+    print("look2", len(futs), q.stats(), flush=True)
+
+
+def dlabels():
+    keys, get = ditems()
+    a, b = done(W1 + "qwen.jsonl"), done(W1 + "qwen2.jsonl")
+    y = np.array([-1 if k not in a else 0 if not a[k]["dealt"] else (1 if b.get(k, {}).get("dealt") and b[k].get("caused_by_mario") else -1) for k in keys])
+    body = np.array([int(k.split(":")[1]) for k in keys])
+    return keys, get, y, body
+
+
+def auc(p, y):
+    from scipy.stats import rankdata
+    p, y = np.asarray(p, float), np.asarray(y, bool)
+    if y.all() or not y.any():
+        return float("nan")
+    r = rankdata(p)
+    return float((r[y].sum() - y.sum() * (y.sum() + 1) / 2) / (y.sum() * (~y).sum()))
+
+
+def dfit(dev, X, y, tr, steps, seed, lr=3e-4, batch=64):
+    from couch.agent.sense import Dealt
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    m = Dealt().to(dev)
+    m.eye.load_state_dict(torch.load(OUT + "hurt8.pt", map_location=dev), strict=False)
+    opt = torch.optim.AdamW([{"params": m.eye.parameters(), "lr": lr / 3}, {"params": m.head.parameters(), "lr": lr}], weight_decay=0.05)
+    pos, neg = tr[y[tr] == 1], tr[y[tr] == 0]
+    for s in range(steps):
+        j = np.r_[rng.choice(pos, batch // 4), rng.choice(neg, batch - batch // 4)]
+        x = X[j].to(dev).float()
+        x = x * (0.8 + 0.4 * torch.rand(len(x), 1, 1, 1, 1, device=dev)) + 24 * (torch.rand(len(x), 1, 1, 1, 3, device=dev) - 0.5)
+        x = torch.roll(x, (int(rng.integers(-6, 7)), int(rng.integers(-8, 9))), (2, 3)).clamp(0, 255)
+        o = m.logit(m.feat(x[:, 0]), m.feat(x[:, 1]))
+        loss = F.binary_cross_entropy_with_logits(o, torch.as_tensor(y[j], device=dev).float())
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+        if s % 250 == 0:
+            print(s, round(float(loss), 4), flush=True)
+    return m.eval()
+
+
+@torch.no_grad()
+def dprob(m, X, ix, dev):
+    return np.concatenate([torch.sigmoid(m.logit(m.feat(X[ix[s:s + 64], 0].to(dev)), m.feat(X[ix[s:s + 64], 1].to(dev)))).float().cpu().numpy() for s in range(0, len(ix), 64)]) if len(ix) else np.zeros(0)
+
+
+def dtrain(dev, steps=1500, seed=0, out=W1 + "dealt.pt", prec=0.8):
+    keys, get, y, body = dlabels()
+    X = torch.from_numpy(np.stack(list(ex.map(lambda k: np.stack(get(k)), range(len(keys))))))
+    tr, va, ho = [np.flatnonzero((y >= 0) & f) for f in (body % 6 < 4, body % 6 == 4, body % 6 == 5)]
+    print("pairs", len(keys), "labelled", int((y >= 0).sum()), "pos", int((y == 1).sum()), "train/val/held", len(tr), len(va), len(ho), "pos", [int((y[i] == 1).sum()) for i in (tr, va, ho)], flush=True)
+    r = {"n_pairs": len(keys), "pos_train": int((y[tr] == 1).sum()), "neg_train": int((y[tr] == 0).sum())}
+    ys = y.copy()
+    ys[y >= 0] = np.random.default_rng(seed + 7).permutation(y[y >= 0])
+    for tag, yy in (("real", y), ("shuffled", ys)):
+        m = dfit(dev, X, yy, tr, steps, seed)
+        pv, ph = dprob(m, X, va, dev), dprob(m, X, ho, dev)
+        th = next((t for t in np.linspace(0.3, 0.98, 69) if (pv >= t).sum() >= 3 and y[va][pv >= t].mean() >= prec), 0.9)
+        r[tag] = {"auc_val": round(auc(pv, y[va] == 1), 3), "auc_held": round(auc(ph, y[ho] == 1), 3), "th": round(float(th), 3), "held_fired": int((ph >= th).sum()),
+                  "held_prec_vs_qwen": round(float(y[ho][ph >= th].mean()), 3) if (ph >= th).any() else None, "held_recall_vs_qwen": round(float((ph[y[ho] == 1] >= th).mean()), 3) if (y[ho] == 1).any() else None,
+                  "n_val": len(va), "n_held": len(ho), "pos_held": int((y[ho] == 1).sum())}
+        print(tag, r[tag], flush=True)
+        if tag == "real":
+            m.th.fill_(float(th))
+            torch.save(m.state_dict(), out)
+    json.dump(r, open(W1 + "train.json", "w"), indent=1)
+
+
+@torch.no_grad()
+def dscan(dev, runs=("s4/n1",), bodies=None, path=W1 + "dealt.pt", out=W1 + "scan_n1.json"):
+    from couch.agent.sense import Pulse, load_dealt
+    from couch.agent.chain import CEIL, FLOOR
+    m = load_dealt(path, dev)
+    g, rows, ticks = int(m.gap), [], 0
+    for run in runs:
+        nb = SRCD.get(run, 16)
+        for b in (range(nb) if bodies is None else [x for x in bodies if x < nb]):
+            for f, _ in pieces(run, b):
+                tk, jpg, off = piece(f)
+                pulse, fs, ok = Pulse(1, float(m.th)), [], []
+                for s0 in range(0, len(tk), 256):
+                    ims = np.stack(list(ex.map(lambda i: dec(jpg, off, i), range(s0, min(s0 + 256, len(tk))))))
+                    x = torch.from_numpy(ims).to(dev)
+                    fs.append(torch.cat([m.feat(x[j:j + 128]) for j in range(0, len(x), 128)]))
+                    lum = ims[:, ::4, ::4].astype(np.float32) @ np.array([0.299, 0.587, 0.114], np.float32)
+                    lum = lum.mean((1, 2))
+                    ok.append((lum >= FLOOR) & (lum <= CEIL))
+                fs, ok = torch.cat(fs), np.concatenate(ok)
+                cont = np.r_[np.zeros(g, bool), tk[g:] - tk[:-g] == g]
+                okp = cont & ok & np.r_[np.zeros(g, bool), ok[:-g]]
+                p = np.zeros(len(tk), np.float32)
+                p[g:] = np.concatenate([torch.sigmoid(m.logit(fs[s:s + 512][:len(fs) - g - s], fs[s + g:s + g + 512])).float().cpu().numpy() for s in range(0, len(fs) - g, 512)]) if len(fs) > g else []
+                for i in range(len(tk)):
+                    if pulse.step(p[i:i + 1], okp[i:i + 1])[0]:
+                        rows.append([run, int(b), int(tk[i]), round(float(p[i]), 3)])
+                ticks += len(tk)
+            print(run, b, len(rows), ticks, flush=True)
+    r = {"runs": list(runs), "th": float(m.th), "events": len(rows), "film_ticks": ticks, "body_hours": round(ticks / 36000, 2), "per_body_hour": round(len(rows) / max(ticks / 36000, 1e-9), 2), "rows": rows}
+    json.dump(r, open(out, "w"))
+    print({k: v for k, v in r.items() if k != "rows"}, flush=True)
+    return r
+
+
+def daudit(n=120, k=6, shift=50, per_min=3.0, seed=0, scan=W1 + "scan_held.json", log=W1 + "luna_audit.jsonl", out=W1 + "audit.json"):
+    from couch.agent.s2 import S2
+    rng = np.random.default_rng(seed)
+    ev = json.load(open(scan))["rows"]
+    ev = [ev[i] for i in rng.permutation(len(ev))[:n]]
+    items = [(r, b, t, "event", p) for r, b, t, p in ev] + [(r, b, t + shift, "shifted", p) for r, b, t, p in ev]
+    pairs = []
+    for r, b, t, kind, p in items:
+        a, c = frame(r, b, t - GAP), frame(r, b, t)
+        if a is not None and c is not None:
+            pairs.append(((r, b, t, kind, p), a, c))
+    order = rng.permutation(len(pairs))
+    have = {}
+    if os.path.exists(log):
+        for line in open(log):
+            d = json.loads(line)
+            have[tuple(d["key"])] = d
+    cli = S2(model="gpt-6-luna", effort="low", instructions="Answer only with the requested JSON.", workers=2, limit=2, timeout=180.0, max_weekly=99, log=W1 + "luna_s2.jsonl")
+    try:
+        todo = [pairs[i] for i in order if (pairs[i][0][0], pairs[i][0][1], pairs[i][0][2], pairs[i][0][3]) not in have]
+        for s0 in range(0, len(todo), k):
+            grp = todo[s0:s0 + k]
+            ims = [x for g in grp for x in (g[1], g[2])]
+            txt = LUNAD + f"\nThere are {len(grp)} pairs, {2 * len(grp)} images: images {', '.join(f'{2 * j + 1}-{2 * j + 2} are pair {j + 1}' for j in range(len(grp)))}. Answer for every pair in order."
+            t0 = time.time()
+            try:
+                ans = cli.ask(txt, ims, schema=lunad_schema(len(grp)), effort="low", key=f"daudit:{s0}", scale=2, timeout=180).result(200)
+            except Exception as e:
+                ans = {"error": str(e)[:200]}
+            rows = ans.get("pairs") if isinstance(ans, dict) else None
+            with open(log, "a") as fh:
+                for j, g in enumerate(grp):
+                    a = rows[j] if isinstance(rows, list) and len(rows) == len(grp) else {}
+                    d = {"key": list(g[0][:4]), "p": g[0][4], "dealt": a.get("dealt"), "thing": a.get("thing"), "change": a.get("change")}
+                    have[tuple(g[0][:4])] = d
+                    fh.write(json.dumps(d) + "\n")
+            print(s0, len(todo), round(time.time() - t0, 1), cli.weekly, flush=True)
+            time.sleep(max(0.0, 60.0 / per_min - (time.time() - t0)))
+    finally:
+        cli.close()
+    res = {}
+    for kind in ("event", "shifted"):
+        v = [d["dealt"] for kk, d in have.items() if kk[3] == kind]
+        yes, no = v.count("yes"), v.count("no")
+        res[kind] = {"n": len(v), "yes": yes, "no": no, "unclear_or_none": len(v) - yes - no, "precision": round(yes / max(yes + no, 1), 3)}
+    res["pass"] = res["event"]["yes"] + res["event"]["no"] >= 100 and res["event"]["precision"] >= 0.8
+    res["meter"] = cli.weekly
+    json.dump(res, open(out, "w"), indent=1)
+    print(res, flush=True)
+    return res
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=("pick", "ask", "quality", "train", "pick8", "ask8", "quality8"))
+    ap.add_argument("mode", choices=("pick", "ask", "quality", "train", "pick8", "ask8", "quality8", "dpick", "dask", "dlook2", "dtrain", "dscan", "daudit"))
     ap.add_argument("--init", default="")
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--device", default="cuda:0")
@@ -413,6 +684,9 @@ if __name__ == "__main__":
     ap.add_argument("--part", type=int, default=0)
     ap.add_argument("--parts", type=int, default=1)
     ap.add_argument("--out", default=OUT + "hurt7.pt")
+    ap.add_argument("--runs", default="s4/n1")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--bodies", default="all")
     a = ap.parse_args()
     if a.mode == "pick":
         pick(a.device)
@@ -426,6 +700,18 @@ if __name__ == "__main__":
         ask8()
     elif a.mode == "quality8":
         quality8()
+    elif a.mode == "dpick":
+        dpick(seed=a.seed, out=W1 + ("items.npz" if a.seed == 0 else f"items{a.seed + 1}.npz"), n_act=1800 if a.seed == 0 else 4000, n_rand=900 if a.seed == 0 else 0)
+    elif a.mode == "dask":
+        dask()
+    elif a.mode == "dlook2":
+        dlook2()
+    elif a.mode == "dtrain":
+        dtrain(a.device, a.steps)
+    elif a.mode == "dscan":
+        dscan(a.device, tuple(a.runs.split(",")), None if a.bodies == "all" else [b for b in range(40) if b % 6 == 5], out=a.out)
+    elif a.mode == "daudit":
+        daudit()
     else:
         q = json.load(open(OUT + "quality.json")) if os.path.exists(OUT + "quality.json") else {"wet_pass": False}
         train(a.device, a.steps, shuffle=bool(a.shuffle), wet_ok=bool(q["wet_pass"]), out=a.out, init=a.init, batch=a.batch)

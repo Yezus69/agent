@@ -10,7 +10,7 @@ import numpy as np
 
 from couch.agent.s2 import S2
 
-KINDS = ("arrival", "program", "pound", "star")
+KINDS = ("arrival", "program", "pound", "star", "milestone")
 
 PROMPT32 = ("You are verifying the outcome of one attempted task in a video game using only the supplied images, which are ordered in time. "
             "Image 1 is a BEFORE view taken shortly before the attempt started; image 2 is the REFERENCE at the start of the attempt; the rest are observations during and just after it. "
@@ -36,6 +36,15 @@ STAR = ("You are verifying one claimed collection of a goal item in a video game
         "collected is yes only with that direct evidence, no when the images clearly show the item was not obtained (it is still in place, or nothing was celebrated before the fade), unclear when occlusion, darkness or missing frames prevent a decision; died is yes, no or unclear in the same way. counter gives the item counter values you can read before and after, or 'none'. "
         "Do not infer collection from the camera moving, from a fade alone, or from a scene change alone: many games fade on death, on entering a door, or on leaving an area. A collection that appears only after a death, respawn, or reset does not count (continuity reset). "
         "First describe each image briefly in order in observations. Then decide: verdict success only if collected is yes and died is no; failure if collected is no or died is yes; unresolved otherwise. evidence_frames are actual image numbers. Return only the requested JSON.")
+
+MILE = ("You are verifying one claimed goal event in a video game using only the supplied images, which are ordered in time. "
+        "Image 1 is a BEFORE view taken shortly before the claimed moment; image 2 is the REFERENCE; the rest are observations during and just after it. "
+        "The words of the claim name the event (for example an opponent or boss defeated, thrown, knocked out or staggered, a gate opened, an item awarded); judge that event only. "
+        "The event happened only with the game's own visible response in these images: the named opponent visibly defeated, thrown, knocked down or removed, its health bar emptied or shortened, "
+        "a banner, message or victory pose, an item or reward appearing because of it, or an on-screen counter changing because of it. The character being near the opponent or attacking at it is not the event. "
+        "Separately check for a death of the player's character in these images (losing its last health, a death or lost-life animation, a game-over screen); set died to yes if it comes before the event. "
+        "happened is yes only with that direct evidence, no when the images clearly show it did not happen, unclear when occlusion, darkness or missing frames prevent a decision. A response that appears only after a death, respawn or reset does not count (continuity reset). "
+        "First describe each image briefly in order in observations. Then decide: verdict success only if happened is yes and died is no; failure if happened is no or died is yes; unresolved otherwise. evidence_frames are actual image numbers. Return only the requested JSON.")
 
 LIFE = ("You are verifying which destinations a player's character reached during one life in a video game, using only one contact sheet of numbered frames in time order (frame 1 is the earliest; each frame's number is in its top-left corner). Judge each route phrase separately, in the order given. "
         "Step 1, the destination test, which is about the WORDS of the phrase only, not about what the frames happen to show. A phrase is checkable if it names ONE destination a player could recognise on sight and tell apart from its surroundings: a specific object or structure, or a specific part of one (a door, a painting, a sign, a tree, a post, a box, a coin, a platform, a staircase, a bridge, a ramp, the near or far end or the top of a named bridge or ramp, the landing at the top of a named lift or elevator, a doorway, a marked spot, an item to touch), and the place to stand is ON or AT that thing itself. "
@@ -82,6 +91,8 @@ def schema(n, kind):
     tail |= {"verdict": {"type": "string", "enum": ["success", "failure", "unresolved"]}, "reason": {"type": "string"}}
     if kind == "star":
         p = {"observations": obs, "item": {"type": "string"}, "collected": ENUM, "died": ENUM, "counter": {"type": "string"}} | tail
+    elif kind == "milestone":
+        p = {"observations": obs, "event": {"type": "string"}, "happened": ENUM, "died": ENUM} | tail
     else:
         p = {"observations": obs, "destination": {"type": "string"}, "concrete": {"type": "boolean"}, "already_true": {"type": "boolean"}, "event_interval": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}} | tail
     return {"type": "object", "properties": p, "required": list(p), "additionalProperties": False}
@@ -90,7 +101,9 @@ def schema(n, kind):
 def text(kind, intent, expect, secs, at=0.0):
     ex = f" The player's own stated expectation for this attempt was: \"{expect}\"." if expect else ""
     times = f"Times in seconds relative to the reference: {[round(s, 1) for s in secs]}."
-    if kind == "star":
+    if kind == "milestone":
+        head = f"Claim: this goal event happened: \"{intent}\".{ex} There are {len(secs)} images. Image 1 is BEFORE, image 2 is the REFERENCE. {times}"
+    elif kind == "star":
         head = f"Claim: the player collected this: \"{intent}\".{ex} There are {len(secs)} images. Image 1 is BEFORE, image 2 is the REFERENCE. The fade or scene change was detected near time {at:.1f} s. {times}"
     else:
         head = f"Task: get to or do this: \"{intent}\".{ex} There are {len(secs)} images. Image 1 is BEFORE, image 2 is the REFERENCE (start). {times}" + (" " + LOWER if kind == "pound" else "")
@@ -109,6 +122,12 @@ def verdict3(ans, ticks):
 
 
 def decide(kind, ans, ticks, fade=None):
+    if kind == "milestone":
+        if not isinstance(ans, dict):
+            return "abstain", {"evidence": "no answer"}
+        got, died, v = ans.get("happened"), ans.get("died"), ans.get("verdict")
+        out = "failed" if died == "yes" or got == "no" or v == "failure" else "achieved" if v == "success" and got == "yes" and died == "no" and ans.get("continuity") != "reset" else "abstain"
+        return out, {"evidence": f"[{ans.get('event', '')}] " + (ans.get("reason") or ""), "happened": got, "died": died, "continuity": ans.get("continuity"), "raw": v}
     if kind != "star":
         out, info = verdict3(ans, ticks)
         if kind == "pound":
@@ -219,7 +238,7 @@ class Verifier:
         self.run, self.n, self.cap, self.before, self.after, self.frames, self.life_cap = Path(run), n, cap_per_hour, before, after, frames, life_cap
         (self.run / "claims").mkdir(parents=True, exist_ok=True)
         make = client or (lambda ins, k: S2(model=model, effort="low", instructions=ins, workers=max(6, k), limit=k, timeout=120.0, log=str(self.run / "verify_s2.jsonl")))
-        self.clients = {"judge": make(PROMPT32, 4), "star": make(STAR, 4), "life": make(LIFE, life_flight)}
+        self.clients = {"judge": make(PROMPT32, 4), "star": make(STAR, 4), "milestone": make(MILE, 2), "life": make(LIFE, life_flight)}
         self.meter0 = self.clients["judge"].weekly
         self.ring = [collections.deque(maxlen=3 * before + 2 * after + 30) for _ in range(n)]
         self.sparse = [collections.deque(maxlen=600) for _ in range(n)]
@@ -307,7 +326,7 @@ class Verifier:
             ticks, secs = [t for t, _ in pick], [(t - c["ref"]) / 10 for t, _ in pick]
             ims, t0 = [cv2.imdecode(np.frombuffer(j, np.uint8), cv2.IMREAD_COLOR)[..., ::-1].copy() for _, j in pick], time.time()
             try:
-                ans = self.clients["star" if c["kind"] == "star" else "judge"].ask(text(c["kind"], c["intent"], c["expect"], secs, (c["tick"] - c["ref"]) / 10), ims, schema=schema(len(ims), c["kind"]),
+                ans = self.clients[c["kind"] if c["kind"] in ("star", "milestone") else "judge"].ask(text(c["kind"], c["intent"], c["expect"], secs, (c["tick"] - c["ref"]) / 10), ims, schema=schema(len(ims), c["kind"]),
                                                                                    effort="low", key=f"verify:{c['cid']}", scale=2, timeout=120).result(130)
             except Exception as e:
                 ans = {"error": f"{type(e).__name__} {str(e)[:120]}"}
