@@ -1,10 +1,99 @@
-# State (2026-10-16 evening)
+# State (2026-10-21 morning)
 
 Goal and rules: AGENTS.md. Failed ideas with numbers, cost and why: `docs/FAILED.md` (read before proposing anything).
 Everything before 2026-10-16 (runs n1-n8, M1, M2, the credit defect, gates, panels) is in git history at 6aec23b; the
 afternoon's state (route runs dv1-dv6, swimming, practice, the distilled head) at ce82d6e. Older history by tag.
 
 ## Start here (next session)
+MORNING 2026-10-21 (session S4, 10-20 17:00 - 10-21 07:00; Fable commanding, Opus 5.5 builders; everything in runs/s4:
+DECISIONS.md = the owner's directives + the boss-fight decomposition (addendum 20:50), FULL.md = the full-system spec + W3
+addendum, VERDICTS.md = every verdict with numbers, PLAN.md BRIEFS A1/A2/B1/B2/B34/C/D, full/run = the proof run (funnel.txt,
+curve.txt), evalprep, sense, proposal/REPORT.md, full/W4; owner 21:00: "build the complete system before you train or spend
+compute; the architecture that will play Bloodborne and fight its boss"). ZERO stars; 0 ground pounds on the stake in any S4
+run. What is now true:
+- BUILT: the full system S1-S7 as one 10 Hz loop on branch s4-int (head a18fdb8; integration 83b795c + 1d5a572, 355 tests,
+  4-body smoke clean). S1 senses from the whole frame into the Store: HIT, DEATH, WET, FADE, EXIT, ENTRY, ARRIVE, plus the DEALT
+  bit and `ms` (milestone) column with no dealt detector behind them. S2 the CRL world model (couch/agent/crl.py; 15 s belief,
+  remap adaptation kept) with value heads u = (death, hit, dealt, milestone) by n-step TD and horizon heads. S3 the proposal
+  head `crl.Prop` sampled into the planner's pool (--prop 64, PROP flag, exact replay), trained inside scripts/crl_train.py on
+  the priced planner's picks and imagined targets. S4 practice in imagination (scripts/imagine.py: remembered moments before
+  sensed outcomes, search in the model's own rollout, ensemble-agreed solutions -> imagined.bin; no game stepping). S5 the
+  thinker's reflection loop with experiments (scripts/route.py --reflect --every 90 --install 1; route v1 -> v4 in the proof
+  run). S6 one trainer per lineage + a shuffled-outcome twin with equal compute, hot-reloaded into play. S7 the proof harness
+  (scripts/funnel.py --curve/--regions, crl_vgate.py, crl_adapt.py, s4_summary.py, runs/s4/full.sh, runs/s4/eval_full.sh).
+- PASSED with controls (held-out FORCED rows, executed-vs-foreign chunk pair AUC, 90% body CI;
+  runs/s4/full/crl/V/gate_ms_0405.out, F s692057 vs twin Fs s691733): the death value ranks chunks u_death 0.73 [0.65, 0.83] vs
+  twin 0.44 (31 positives; worth_death 0.733), the hit value worth_hit 0.61 [0.56, 0.66] vs 0.45, F-Fs [+0.07, +0.23] (41
+  positives); hit-in-chunk 0.85 vs 0.46. First time a value trained on own play ranks action chunks (FAILED's 10-17 rule).
+  Imagination (W4, runs/s4/full/W4/gate_F_Fs.out, 16,419 rows, 30 units): the executed chunk's real outcome ranked 0.70 [0.67,
+  0.73] vs a random-chunk control 0.505, F-Fs [+0.015, +0.083]; adverse rate 3.69% in imagination's worst quartile vs 0.55% in
+  its best (n 2,924 / 901); measured on the P2-lineage checkpoint crl_F_s766247, re-gate on the M lineage that plays. Proposals
+  (W3, runs/s4/proposal/REPORT.md, 3,037 held-out rows, 9 bodies): 64 samples beat 256 random candidates in the planner's own
+  cost, -2.06 [-2.61, -1.66] vs twin -0.36: search efficiency only. Senses vs telemetry (scoring only): hits 0.86/0.82 (hurt8
+  gate, runs/s4/sense/gate_hurt8.json), live 0.92/0.91 on n1 (n 444/828), 0.89/0.84 in the proof run (n 232/394); deaths
+  precision 1.0, recall 0.95-0.99 (n 36-79) after the fade back-dating fix and the false-leave check (917b523); backfill of S3
+  stores runs/s4/ev/backfill.json (deaths 0.94-1.0 / 0.93-1.0 on x1K/x3A-D, shifted control <= 0.013; x1F 0.21/0.63).
+- FAILED (each in docs/FAILED.md): DEALT on this data (Luna confirms 15/240 Qwen yeses; 0/150 enemy hits in n1's uniform
+  windows; 0 DEALT sensed in the proof run, so u_dealt has 0 positives); the combined planner cost at chance offline at 85 min
+  (0.531 [0.487, 0.557], F-Fs [-0.02, +0.04]; at 04:10 0.570 vs 0.521, CI crosses 0): the state alone predicts hits and deaths
+  at 0.88-0.99, the action adds little yet; the milestone head 0.59 [0.50, 0.68] vs twin 0.56 at 64 held-out positives (bar
+  100); hz_hit2 INVERTED (0.325 vs 0.493, F-Fs [-0.31, -0.07]) and it sat in V's danger term; proposals' press-timing AUC 0.49 =
+  twin; the hybrid pointer (student vis AUC 0.46); B1 pause-menu restart (approaches 0.284 vs 0.284 per body-hour, re-entry 386
+  s); route v2 (the reflection removed working waypoints: far east 0.19 -> 0.5); the goal-pixel brake.
+- THE PROOF RUN (runs/s4/full/run, 23:45 -> ~06:15, 40 bodies by parity, 133 course-h at 05:30; V = the full lineage priced by
+  real sensed outcomes, W = its shuffled-outcome twin, both from crl_M_s537703; telemetry scores only;
+  runs/s4/full/run/curve.txt): V vs W per course-hour: telemetry hits 4.1 vs 8.7 (diff CI [-6.9, -2.2], perm p 0.0025), deaths
+  0.32 vs 0.80, approaches to the stake zone 0.16 (11) vs 0.39 (25) (diff [-0.37, -0.08], p 0.022), zone 40 vs 72 s in all, post
+  (<300 units) 1.6 vs 15.6 s, far east 0.74 vs 0.34, program firings 0.44 vs 1.03 (p 0.0075); 0 pounds and 0 stars in both; no
+  slope separates (p 0.38-0.64). V halves hits and deaths and does not engage. Mechanism (timidity): until 04:10 the price was
+  harm only (P_d 93,807 and P_h 362-2,215 own ticks; P_dl 0 because nothing was dealt; P_m 0 before admission), and harm is
+  densest where the goal is (Chomp zone ~1,900-2,800 hits+deaths per course-hour vs 3-5 in the far east,
+  runs/s4/evalprep/regions_gbN_gbR.txt), so the cheapest plan sends V to the safe far east. The arrival milestone (ARRIVE = a
+  Luna-confirmed waypoint arrival as a positive, 52bd3e3, 735 positives in the stores) was admitted provisionally at 04:10
+  (a18fdb8 gate; kill rule V deaths > 2x W, not fired; live P_m -24,857): one V window of 0.705 approaches (5 visits, 18 s in
+  the zone), then 0 in the next two.
+- SUPPLY at the stake is the binding limit: n1 11 approaches in 6.5 h; G-B route gbR 0.77 vs gbN 0.16 approaches per
+  course-hour; the proof run's 40 bodies 36 approaches / 37 visits in 133 course-h, 24 visits end on the low field within 10 s,
+  1 of 93 fence lives reaches the zone within 60 s, 17 s within 300 units in all, 0 s on top; re-entry after a death median 322
+  s.
+- THINKER AND JUDGE: Luna confirms the thinker's arrival phrases 32/709 on route v3's tightened phrases (n1 on v2: 111/349);
+  NEAR recall 0.30 vs Qwen 0.66; the account serves 10 Luna calls/min. The chain starved (7 advances in 2 h); after v4 (04:30)
+  advances bridge_entrance 27, chomp_path_crest 20, bridge_deck 17, bridge_far_landing 6, chomp_gate_front 2, stake_jump_base 0,
+  post_center 0. The reflection loop (runs/s4/full/run/route: chain_v1-v4, rationale_v*.txt, notebook.json, meter.jsonl) read
+  its own counts and rewrote the route three times in the night. Paid cost of the session: ~7 Sol calls (51-117 s each: route
+  v1, reflections on gbR, n1 x2 and the proof run at 01:27/02:58/04:30), Luna's live confirms and ~105 DEALT audit calls; the
+  Codex meter stayed at 1%; Qwen is free.
+- REMAP LINEAGE: the P2 lineage used by the first trainers (runs/s3/crl/pv2/crl_P2.pt, remap-weight 0) had LOST in-context
+  adaptation to unseen controller mappings (g_twin -0.49 [-0.70, -0.33], g_swap -0.04) while crl_M_s537703 keeps it (+0.18
+  [0.09, 0.26], +0.27 [0.15, 0.37]; 122 onsets, 3 bodies; runs/s4/evalprep). Trainers restarted from crl_M_s537703 at 20:45
+  (runs/s4/crl2); the proof run's lineages (runs/s4/full/crl/V, W; trainers pids 3853663/3853919, --minutes 420 from ~02:18)
+  start from it with remap-weight 0.5.
+- PROGRAMS vs LEARNED SKILLS: the pound and the hop-then-pound at the stake (chain waypoints stake_jump_base, post_center) are
+  thinker-written programs, i.e. bootstraps, never reported as learned skills; they fired 0.44-1.03 times per course-hour and
+  produced 0 pounds on the stake. Learned and accumulating in weights: the senses (hurt8), the world model, values, horizons and
+  proposals; on disk: the thinker's notebook and chain. Hand-set knobs still in the loop: NEAR hold 30 ticks, cadence 5, eps
+  0.10, Luna cap 9/min, the price rule and the admission bars. Audit 20:40: no SM64 noun or coordinate in agent code outside the
+  telemetry scorer.
+- MORNING EVALUATION: [MORNING EVAL: frozen h0/F_end/Fs_end/F_end_off, real-time, remap, regions -> runs/s4/eval/SUMMARY.md]
+- WHAT BLOCKS THE BAR: no positive outcome the agent senses at a rate that trains (DEALT 0; milestones through a rate-capped
+  judge at ~1% of rows), so every priced value turns timid; supply at the hard spot is 0.2-0.4 approaches per course-hour; the
+  heads rank chunks on death and hit but the combined cost does not beat its twin; timing (chained, precise presses) is learned
+  by nothing yet.
+Next, in order (the boss-fight decomposition's missing pieces, DECISIONS.md addendum; SM64 tests):
+1. Damage-dealt examples: the thinker's experiments at the stake and on the enemies on the way (stomp, punch, kick, throw) run
+   as armed variants with controls, so DEALT positives exist; then the whole-frame DEALT detector (Qwen first look, Luna audit;
+   gate >= 100 held-out firings at precision >= 0.8). Without a sensed positive the values stay harm-only.
+2. Opponent-conditioned hit horizon: fix hz_hit2's target and sign and condition it on the opponent's motion in the screen
+   tokens; SM64 test: the Chain Chomp's timed lunge, hits within 2 s ranked on forced rows vs the twin, before it re-enters the
+   danger term.
+3. Proposal training on priced picks over several rounds (search -> proposals -> search finds longer chains) with the twin;
+   gate: press-timing AUC above the twin and a best-cost gain that grows per round; re-gate W3/W4 on the M lineage.
+4. Supply: arrival phrases Luna can confirm (the thinker writes them from frames Luna confirmed) or a learned confirm policy (a
+   head distilled on own frames, Luna auditing a sample), so the chain advances and the milestone head gets >= 100 positives per
+   night; admit milestones at chunk AUC > 0.55 with >= 100 positives.
+5. The King Bob-omb fight as the boss test (grab from behind with B, carry, throw x3, avoid his grab and the rim): DEALT and
+   MILESTONE from his own reactions on the screen, same code, no per-boss code.
+
 MORNING 2026-10-20 (Opus-only stars session S3, 17:35-07:00; everything in runs/s3: LOG.md is the timeline, astra/review.out.md
 the independent review; owner's bar in memory feedback-the-bar-2026-10-19-night: intelligence = speed of learning, world
 model + planning, novel, general). ZERO stars. What is now true:
@@ -347,19 +436,20 @@ runs/motor/propose/head_final.pt --store 1 --study 1 --study-dev cuda:1 --dyn ru
 records every tick and trains the controls model from the whole store on the second 4090; the fleet renders on GPU 0,
 move it with `gpus` in scripts/drive.py when the PRO 5000 is free). Always a new run name and seed.
 
-## Distance to the bar (why ce82d6e could not reach 120 stars; confirmed by at least two independent reviewers each)
-1. No learned value beyond 2 s: the planner's cost was hand-set (pixel distance + 3 px per tick); hazards never entered
-   weights; every route env drowned before the castle door (dv5/dv6 door-before-death 0/6 and 0/6).
-2. Goals existed only as a pixel carried by flow: dropped when out of view (dv3 359/392), drift p90 130-158 px, no goal
-   in water, nothing the agent reached could be named again (no return, no archive, no frontier).
-3. Deaths are not boundaries: the fleet's `done` fires only at boot and crash; a drowning respawn is an ordinary
-   transition, so any value learned on these trajectories pays the death warp (FAILED, three times).
-4. The objective is connected to nothing: `drive` read no counter; the only star/lives reader is unreliable (below).
-5. No outcome model for buttons: the ground pound (A, then Z airborne) is unreachable by a pixel target.
-6. Experience was a 5 min ring; nothing accumulated across runs but `Dyn`'s weights.
-Tonight removes 1-2 in structure (a frame goal and a learned time cost the planner consumes) and 6 (the lifetime store);
-3 and 4 are blocked by the missing death/star signal; 5 is untouched. The first star still needs System 2's pointing plus
-random A-then-Z on the post.
+## Distance to the bar (2026-10-21; the 10-16 list is in git at a18fdb8)
+1. No positive outcome sensed at a usable rate: DEALT 0 in 133 course-h; milestones only through a judge capped at 10 calls/min
+   (32/709 confirms). A value priced on harm alone is timid (proof run V vs W).
+2. Supply at hard spots: 0.2-0.4 approaches per course-hour at the first stake, 0 s on top; re-entry after a death 5-6 min; the
+   game's restart (B1) did not help.
+3. Precise timed chains: proposals learned search efficiency, not timing (0.49 = twin); the combined cost is at chance vs its
+   twin; hz_hit2 is inverted; imagination ranks real outcomes (0.70) but has not yet trained chains over several rounds.
+4. Opponent model: no hit horizon conditioned on the opponent passes; the boss test (King Bob-omb) has not been run.
+5. Hand-set pieces that stay as written with more compute: hold/cadence/eps knobs, the Luna cap, the price rule, admission bars,
+   and the thinker's stake programs (bootstraps).
+6. Measured at one spot of one course; generalisation across regions and to remapped controls on the playing lineage is the
+   morning evaluation.
+Closed since 10-16: deaths are episode boundaries (sensed 1.0 / 0.95+); experience accumulates in the lifetime store and one
+resumed lineage; values beyond 2 s exist and rank chunks for death and hit; remap adaptation is kept in the playing lineage.
 
 ## The architecture in the tree (changes tonight in bold)
 - Experiments (`motor.Chunks`), heads `Foot` / `Flow` on DINOv3 PCA-64 tokens, online hindsight labels (`motor.Labels`,

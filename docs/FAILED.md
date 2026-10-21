@@ -1,4 +1,4 @@
-# Failed ideas (2026-07 to 2026-10-16)
+# Failed ideas (2026-07 to 2026-10-21)
 
 Every idea this project tried that did not work: what was tried, the measured result, the time it cost, why it failed,
 and what would have to change to revisit it. Read before proposing an idea; add an entry when a verdict lands; keep each
@@ -43,6 +43,19 @@ estimates from commit and note dates. Telemetry was used only to score unless an
   controls learned from experiments + planning. Details in the entries below.
 
 ## Perception
+- **Luna as the arrival judge on the thinker's own waypoint phrases (S4 proof run runs/s4/full/run, 10-21 00:00-05:30, live,
+  Luna at its 10 calls/min cap, meter 1% -> 1%)** - on route v3/v4's phrases (tightened by the reflection after false
+  confirmations) Luna said yes 32 of 709 times (4.5%; n1 on v2's phrases 111/349 = 32%); offline NEAR recall 0.30 vs Qwen 0.66
+  at equal precision (the Luna NEAR entry below). The chain starved (7 advances in 2 h; stake_jump_base and post_center 0 all
+  night) and the milestone head got 64 held-out positives (AUC 0.59 vs twin 0.56, bar 100). Why: a strict judge behind a rate
+  cap on phrases tightened for precision spends all the supply. Revisit with phrases written from frames Luna already confirmed,
+  or a confirm head distilled on own frames with Luna auditing a sample, so arrivals reach >= 100 per night.
+- **Hybrid pointer: step student while its vis >= 0.5, Qwen FIND when lost (S4 B2a, 10-20, runs/s4/pointer/gate.json, offline,
+  564 x3C/x3D frames within 3,500 units of the stake, 423 Qwen calls, Opus builder time)** - the student's vis does not know
+  whether the post is in view: AUC 0.461 (wrong phrase 0.527, bar 0.70); in view it hits within 25 px 0/227 (median 138 px), out
+  of view it emits a goal on 91% of frames; the grounder hits 2.2% and answers on 5% of in-view frames; hybrid 2.2%, noise 12%.
+  Not admitted; the student stayed. Why: nothing in the student was trained on "not in view"; it points at look-alikes. Revisit
+  with a pointer trained on own frames labelled in/out of view.
 - **Luna (gpt-6-luna) as the confirmer of Qwen's NEAR yes (S4, 10-20 19:50, runs/s4/luna, offline, telemetry scores
   only)** - same NEAR prompt on B3b's 100 frames within 300 units of the stake and 100 post-leg frames beyond 900:
   Luna recall 0.30 (30/100), precision 0.97 (1 false yes at 6,739 units); Qwen recall 0.66, precision 1.00 (0/100);
@@ -94,6 +107,12 @@ estimates from commit and note dates. Telemetry was used only to score unless an
   ground error is 58% below both twins. Open: the moat holds 53% of experiment ticks; needs a longer horizon or state.
 
 ## Exploration and reward
+- **B1: end a stuck life by the pause menu's exit and re-enter (S4 gbR restart:on vs off, 10-20 18:51-20:06, 10 + 10 bodies, 75
+  min, zero paid calls, Opus builder time)** - 35 exits, median re-entry 386 s (the castle walk back to the painting); course
+  share 0.23 vs 0.50; approaches to the post zone per body-hour 0.284 vs 0.284 (gate >= 1.5x: FAIL; 0.185 vs 0.369 at 60 min);
+  restart:on also took 2.7x [1.5, 6.1] the hits+deaths per course-hour in the sparse regions (runs/s4/evalprep/regions_gbR.txt).
+  Why: the game's own restart costs a 5-6 min castle leg and pays only if re-entry is fast. Revisit when castle->painting
+  re-entry is learned to < 60 s, or in games whose restart is cheap.
 - **Appearance novelty: RND, DINO view clusters, frame CLS cells, patch SimHash** (Aug mind; 09-19 R2; 09-22; 10-03) —
   RND on SM64: camera sink (C_UP held 54%), castle 0/1,776; without camera buttons 0/1,008, local acrobatics; view
   clusters paid turning (climb exposure 6.5 -> 0.96 s/course-min); CLS cells passed offline, farmed live in 11 min (C_UP
@@ -158,6 +177,26 @@ gate (0.988 vs 0.918) leaked post-outcome pads and the afloat mask into the "exe
 fleets (x2) lose bodies to Lakitu's opening dialog (no A on land): let experiments vary buttons at a known rate.
 
 ## Credit and learners
+- **Value priced on harm only -> a timid agent (S4 proof run runs/s4/full/run, 10-20 23:45 - 10-21 05:30, 40 bodies, 133
+  course-h, zero paid tokens in the loop except Luna confirms)** - arm V (death/hit values learned from its own senses, priced
+  in its own ticks: P_d 93,807, P_h 362-2,215, dealt 0, milestone 0 until 04:10) vs its shuffled-outcome twin W, per
+  course-hour: telemetry hits 4.1 vs 8.7 (perm p 0.0025), deaths 0.32 vs 0.80, but approaches to the stake zone 0.16 (11) vs
+  0.39 (25) (p 0.022), post (<300 units) 1.6 vs 15.6 s, far east 0.74 vs 0.34, program firings 0.44 vs 1.03; 0 pounds, 0 stars
+  in both. The provisionally admitted arrival milestone (04:10, P_m -24,857) gave one window of 0.705 approaches, then 0. Why:
+  harm is densest where the goal is (Chomp zone ~1,900-2,800 hits+deaths per course-hour vs 3-5 in the far east), so with no
+  sensed positive the cheapest plan avoids the goal (predicted 10-17 in runs/hands/rl_design.md). Revisit only with a positive
+  outcome sensed at a rate that trains (DEALT, milestones >= 100 per night) priced in the same units.
+- **hz_hit2: P(hit within 2 s after the chunk) in the planner's danger term (S4 W2, 04:10 gate
+  runs/s4/full/crl/V/gate_ms_0405.out)** - executed-vs-foreign pair AUC 0.325 [0.22, 0.41] vs twin 0.493, F-Fs [-0.31, -0.07]:
+  INVERTED on 15 held-out positives (02:25 checkpoint 0.43, CI crosses 0.5); hz_hit5 0.48 null; it sat in V's danger term all
+  night. Why: open (a guess: 2-4 s after the chunk the hit is set by the opponent's timing, which the head does not condition
+  on). Fix the target and sign and condition on the opponent before it re-enters the cost; test on the Chain Chomp's lunge.
+- **The P2 world-model lineage for the S4 trainers (10-20 19:15-20:45, two trainers on cuda:1 for ~1.5 h)** - crl_P2 (S3 pv2,
+  trained with remap-weight 0) had LOST in-context adaptation to unseen controller mappings: g_twin -0.49 [-0.70, -0.33], g_swap
+  -0.04, while the remap lineage crl_M_s537703 keeps it (+0.18 [0.09, 0.26], +0.27 [0.15, 0.37]; 122 held-out onsets, 3 bodies;
+  runs/s4/evalprep). Trainers restarted from M at 20:45 (remap-weight 0.5). The W3 proposal base and the W4 imagination gate
+  were measured on P2-lineage checkpoints (crl_F_s766247): re-gate on M. Why: a lineage trained without remapped play forgets
+  the adaptation. Run scripts/crl_adapt.py on every lineage before it trains anything.
 - **The same TD progress value on Luna whole-life labels and Luna's 4-landmark route (S3 x3C/x3D, 10-20 12:00-16:00, ~1% of a
   Codex week)** - Luna's route (bridge, fence at the bridge top, post, star) fixed the triple-named bridge: old hands on it 4.0 vs
   4.1 verified arrivals per course-hour (no gain). Luna life labels: fence 1.00 precision (recall 0.23), bridge 0.68, post never
@@ -296,6 +335,12 @@ fleets (x2) lose bodies to Lakitu's opening dialog (no A on land): let experimen
   teacher that cannot play hard real-time games.
 
 ## System 2 and VLMs
+- **Route v2: the thinker's reflection removed two working waypoints (S4 n1 relaunch 20:57, 1 Sol call 54 s, meter 1% -> 1%)** -
+  on gbR's logs (post_center pursued 179, confirmed 0, 14 deaths on it) Sol dropped the two intermediate waypoints and
+  re-targeted the stake base; installed with no gate. Far-east share of course time 0.07-0.14 (v1, n1 windows 2-3; gbR 0.19) ->
+  0.21, 0.43, 0.51, 0.58 (v2, windows 4-7); approaches 1.47 -> 0.7-1.2 per course-hour; 0 pounds. Why: the intermediate
+  waypoints held the bodies on the line seen from the bridge; the reflection read the deaths on them as their fault. Revisit: a
+  route change is an A/B arm against the current route, never an install.
 - **Qwen first look for DEALT (damage dealt / object changed by own action)** (10-20 W1, runs/s4/full/W1/rate.json) —
   6,633 own-frame pairs 1 s apart (x1K, x3C, x3D, gbN, gbR, n1; 5,738 chosen by own B/Z presses, 895 uniform): Qwen
   says yes on 11.7% of action pairs, Luna (8 pairs per call, 4 calls/min, meter 1% -> 1% for ~105 calls) confirms 15/240
@@ -304,6 +349,8 @@ fleets (x2) lose bodies to Lakitu's opening dialog (no A on land): let experimen
   platforms, 4 enemies (none in a s4 course); n1 uniform windows 2/150 yes = 48 [13, 170] events per body-hour, both
   doors; enemy hits 0/150. No detector is admissible (gate: >= 100 held-out firings at Luna precision >= 0.8) because the
   held-out film holds far fewer true events. Qwen cannot screen; DEALT supply needs the agent to attack first.
+  Amendment (10-21): the proof run sensed 0 DEALT in 133 course-h (u_dealt, hz_dealt5 have 0 positives), the interfaces (DEALT
+  bit, `ms` column, Luna milestone) stay built with no dealt head; examples must come from the thinker's experiments on enemies.
 - **Progress from stills or short clips** (09-19 R3a/b, 09-22, 09-28, 10-03) — 27B route stage Spearman -0.54, pairwise
   -0.35 (order consistency 0.61); clip "higher or lower" balanced accuracy 0.45; per-frame name-then-rank 0.55; Luna
   height pairwise 64%; Luna single frame -0.11. Whole episodes in time order work (Sol 0.67, AUC 0.84; shuffled order
@@ -381,6 +428,11 @@ fleets (x2) lose bodies to Lakitu's opening dialog (no A on land): let experimen
   pounds on the post, killed; thinker-off evals 0 pounds in all arms.
 
 ## Skills and goals
+- **Arrive-and-hold brake keyed on the goal pixel (S4 B34 --brake 60, 10-20, runs/s4/B34/brake_profile.jsonl on the x3C/x3D post
+  legs, offline, Opus builder time)** - the rule (goal within 60 px of the feet) fires on 50-52% of post-leg ticks with a goal:
+  52% of the ticks > 3,000 units from the stake and 42% at 900-3,000, vs 0-10% within 300 units (n 2 and 39 ticks there). Why:
+  the post goal is a look-alike pixel near the feet wherever the student points; image distance is not distance to the target.
+  Replaced by Qwen's NEAR check (54da3dc: yes on 66% of frames within 300 units, 0/100 beyond 900).
 - **Hand-written Chain Chomp post skill** (09-26..27, about 30 h) — Luna-labelled spot detectors + ground-plane servo +
   leap-and-pound macro on the frozen r5a policy: first star; real-time v5 33/288 vs 0/96 shuffled (all RT evals 73/768 vs
   0/288). Rejected by rule (owner 09-27/28): a recipe that memorises one star; no hand-written skills or routes, even as
