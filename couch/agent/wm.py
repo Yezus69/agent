@@ -36,7 +36,8 @@ def stores(root="/home/yezus/agent/runs", factors=FACT):
 
 
 def prep(s):
-    s.evs = np.stack([s.hit, s.death, s.dealt, s.ms], -1) * s.sensed.astype(np.uint8)
+    s.wsens = s.sensed[[1, 0, 2, 3]]
+    s.evs = np.stack([s.hit, s.death, s.dealt, s.ms], -1) * s.wsens.astype(np.uint8)
     return s
 
 
@@ -75,7 +76,7 @@ def fetch(s, b, w0, pos, ks=KS, swap=None):
         x = entarr(np.asarray(s.ent[w0:w0 + L, b]))
         ent[:len(x)] = x
     return {"tok": tok, "tg": tg, "pad": pad, "foot": s.foot[sl, b].astype(np.float32), "ev": e.astype(np.float32), "ent": ent, "pos": np.asarray(pos, np.int64),
-            "y": y, "gm": g, "sensed": s.sensed.astype(np.float32), "hasent": np.float32(s.ent is not None)}
+            "y": y, "gm": g, "sensed": s.wsens.astype(np.float32), "hasent": np.float32(s.ent is not None)}
 
 
 def stack(rows):

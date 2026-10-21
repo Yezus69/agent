@@ -71,7 +71,9 @@ def main():
         bt = device(q.get(), dev)
         wait += time.time() - tw
         lr = a.lr * min(1.0, (step + 1) / 500)
-        perm = torch.randperm(a.batch, device=dev, generator=gen)
+        rp = torch.randperm(a.batch, device=dev, generator=gen)
+        perm = torch.empty_like(rp)
+        perm[rp] = rp.roll(1)
         for x in lin:
             for g in x["opt"].param_groups:
                 g["lr"] = lr
@@ -82,6 +84,10 @@ def main():
             x["opt"].zero_grad(set_to_none=True)
             loss.backward()
             gn = torch.nn.utils.clip_grad_norm_(x["m"].parameters(), 1.0)
+            if not torch.isfinite(gn):
+                x["bad"] = x.get("bad", 0) + 1
+                w(event="nonfinite", step=step, name=x["name"], bad=x["bad"])
+                continue
             x["opt"].step()
             for k, v in l.items():
                 x["ema"][k] = 0.98 * x["ema"].get(k, v.detach()) + 0.02 * v.detach()
@@ -91,7 +97,7 @@ def main():
         if step % 50 == 0:
             dt = now - last
             w(event="step", step=step, time=now, sps=round((step - n0) / dt, 3), windows_s=round((step - n0) * a.batch / dt, 1), frames_s=round((step - n0) * a.batch * 150 / dt, 1), wait=round(wait / dt, 3),
-              mem=round(torch.cuda.max_memory_allocated(dev) / 2 ** 30, 2), **{x["name"]: {k: round(float(v), 5) for k, v in x["ema"].items()} | {"gn": round(float(x["gn"]), 3)} for x in lin})
+              mem=round(torch.cuda.max_memory_allocated(dev) / 2 ** 30, 2), **{x["name"]: {k: round(float(v), 5) for k, v in x["ema"].items()} | {"gn": round(float(x["gn"]), 3), "bad": x.get("bad", 0)} for x in lin})
             last, n0, wait = now, step, 0.0
         if now - saved >= a.save_min * 60 or (a.every_steps and step % a.every_steps == 0):
             saved = now if now - saved >= a.save_min * 60 else saved

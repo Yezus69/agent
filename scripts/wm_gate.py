@@ -91,7 +91,7 @@ def cells(ent, f):
     return m.ravel() if f else m
 
 
-def g1(models, dev, cap, seed, B=12):
+def g1(models, dev, cap, seed, B=6):
     ks = G1K + G4K
     ki = [KS.index(k) for k in ks]
     rec = []
@@ -145,7 +145,7 @@ def g1report(rec, names, ks, seed):
     return out
 
 
-def g2(models, dev, cap, seed, B=12):
+def g2(models, dev, cap, seed, B=6):
     ki = [KS.index(k) for k in G2K]
     rec, info = [], {}
     for root in stores():
@@ -162,7 +162,7 @@ def g2(models, dev, cap, seed, B=12):
         if len(x) < 2:
             continue
         info[str(root)] = len(x)
-        other = x[1:] + x[:1]
+        other = x[len(x) // 2:] + x[:len(x) // 2]
         for i in range(0, len(x), B):
             part, op = x[i:i + B], other[i:i + B]
             rows = [fetch(s, b, t - CTX + 1, np.array([CTX - 1])) for b, t in part]
@@ -199,7 +199,7 @@ def g2report(rec, names, k, seed):
     return out
 
 
-def g3(models, dev, seed, B=12):
+def g3(models, dev, seed, B=6):
     s = prep(Source(RUNS / "s3/x2M/store"))
     rng = np.random.default_rng(seed)
     rows, meta = [], []

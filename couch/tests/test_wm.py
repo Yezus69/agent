@@ -125,3 +125,12 @@ def test_gate_auc_boot_cells_and_step_match(tmp_path):
             (tmp_path / f"{n}_s{s}.pt").write_bytes(b"")
     paths, S = g.pick(tmp_path, ["wm", "t0", "ta"])
     assert S == 200 and paths["wm"].endswith("wm_s200.pt")
+
+
+def test_sensed_mask_follows_label_columns(tmp_path):
+    s = Source(run(tmp_path / "r"))
+    s.sensed = np.array([True, False, False, False])
+    s.death[40, 2] = 1
+    s = prep(s)
+    x = fetch(s, 2, 30, np.array([5]))
+    assert s.evs[..., 0].sum() == 0 and s.evs[40, 2, 1] == 1 and x["sensed"].tolist() == [0, 1, 0, 0]
