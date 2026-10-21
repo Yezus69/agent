@@ -205,3 +205,33 @@ def test_world_model_arm_proposes_flags_prop_replays_exactly_and_holds(tmp_path)
     assert len(tb) > 0 and set(tb["i"].tolist()) <= {0, 2}
     assert ((rows["flag"] & WAIT) > 0).sum() == sc.stats["timing_wait_ticks"]
     assert sc.wmp.len == 12 and (sc.wmp.ev[1, sc.wmp.order()[-12:], 0] == 1).all()
+
+
+def test_drive_plays_the_world_model_arm_end_to_end(monkeypatch, tmp_path):
+    import sys
+    import types
+
+    import couch.tests.test_play_post as pp
+    from couch.agent import play
+    monkeypatch.setattr(play, "Eyes", pp.Eyes)
+    mod = types.ModuleType("couch.agent.trigger")
+    mod.features = lambda foot3, fhist, target, tage, tok3: torch.zeros(len(tok3), 4)
+    monkeypatch.setitem(sys.modules, "couch.agent.trigger", mod)
+    wm, pol = tiny()
+    pol.p_dh, pol.p_md, pol.t_ms, pol.events = 0.3, 0.1, None, [1, 5, 0, 0]
+    pol.save(tmp_path / "wmp.pt")
+    sc = Scorer(2, FACT, BUTTONS, ("A", "B", "Z"), tmp_path, seed=1, xp=0.0, prop=8, wm=wm, wpol=pol, wpath=tmp_path / "wmp.pt", warm=np.array([True, False]), timing=("M",))
+
+    class Dyn(pp.Dyn):
+        def rollout(self, tok3, prev, foot3, futs, support=False):
+            return foot3[:, -1, None, None, :2].expand(*futs.shape[:3], 2).clone()
+
+    th = pp.Thinker(2, {0: [(0, "ask"), (1, "ask")], 3: [(0, pp.go(220, ["the hill"])), (1, pp.go(220, ["the hill"]))]}, [])
+    env = pp.Env(tmp_path, 2, 40)
+    play.drive(env, tmp_path, 5, pp.Tokens(), pp.Foot(), pp.Flow(), Dyn(), th, ground=pp.Ground(2, {}), fast=2, device="cpu", film=0, crl=sc, samples=64)
+    rows = np.fromfile(tmp_path / "plan.bin", ROW).reshape(-1, 2)
+    planned = rows["i"] >= 0
+    assert planned[:, 0].sum() > 10 and sc.stats["wm_plans"] == planned[:, 0].sum() and sc.stats["wm_props"] == planned[:, 0].sum()
+    assert ((rows["flag"][planned[:, 0], 0] & PROP) > 0).all() and not (rows["flag"][:, 1] & PROP).any() and sc.wmp.len == len(rows)
+    log = [json.loads(x) for x in open(tmp_path / "experiments.jsonl")]
+    assert log[0]["kind"] == "wm" and log[0]["bodies"] == [0]

@@ -31,7 +31,8 @@ class Actor(nn.Module):
     def __init__(self, factors=FACT, d=256, w=256):
         super().__init__()
         self.factors, P = list(factors), sum(factors)
-        self.inp, self.cell, self.out = mlp(2 * d + G, w, w), nn.GRUCell(P, w), nn.Linear(w, P)
+        self.inp, self.cell, self.out, self.keep = mlp(2 * d + G, w, w), nn.GRUCell(P, w), nn.Linear(w, P), nn.Parameter(torch.zeros(len(factors)))
+        self.register_buffer("fi", torch.repeat_interleave(torch.arange(len(factors)), torch.tensor(factors)))
         nn.init.zeros_(self.out.weight)
         nn.init.zeros_(self.out.bias)
 
@@ -46,7 +47,7 @@ class Actor(nn.Module):
         lg = []
         for t in range(T):
             h = self.cell(x[:, t], h)
-            lg.append(self.out(h))
+            lg.append(self.out(h) + self.keep[self.fi] * x[:, t])
         lg = torch.stack(lg, 1).float()
         lp, ent, o = 0.0, 0.0, 0
         for j, k in enumerate(self.factors):
@@ -64,7 +65,7 @@ class Actor(nn.Module):
         out = torch.zeros(N * M, T, len(self.factors), dtype=torch.long, device=dev)
         for t in range(T):
             h = self.cell(x.to(h.dtype), h)
-            lg = self.out(h).float() / temp - torch.log(-torch.log(torch.rand(N * M, sum(self.factors), generator=gen, device=dev).clamp(1e-9, 1 - 1e-9)))
+            lg = (self.out(h) + self.keep[self.fi] * x).float() / temp - torch.log(-torch.log(torch.rand(N * M, sum(self.factors), generator=gen, device=dev).clamp(1e-9, 1 - 1e-9)))
             o = 0
             for j, k in enumerate(self.factors):
                 out[:, t, j] = lg[:, o:o + k].argmax(-1)

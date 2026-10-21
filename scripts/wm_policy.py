@@ -75,7 +75,7 @@ def step_losses(wm, pol, bt, a, rng, chunks, P, dev):
     st = smp[..., 0]
     with torch.no_grad():
         met = {"c_actor": c[:, :S].mean(), "c_logged": c[:, S], "c_random": c[:, S + 1:].mean(), "best_actor": (c.argmin(1) < S).float().mean(), "ent": ent[:, :S].mean(), "trust": trust.mean(),
-               "press": (smp[..., 1:] > 0).float().mean(), "cells": torch.tensor([float(len(torch.unique(x))) for x in st[:8].flatten(0, 1)]).mean(), "switch": (st[..., 1:] != st[..., :-1]).float().mean(),
+               "press": (smp[..., 1:] > 0).float().mean(), "press_logged": (logged[..., 1:] > 0).float().mean(), "switch_logged": (logged[:, 1:, 0] != logged[:, :-1, 0]).float().mean(), "cells": torch.tensor([float(len(torch.unique(x))) for x in st[:8].flatten(0, 1)]).mean(), "switch": (st[..., 1:] != st[..., :-1]).float().mean(),
                "div": (st[:, :, None] != st[:, None]).float().mean(), "p_hit": info["p"][..., 1].mean(), "p_death": info["p"][..., 0].mean(), "q_hit": torch.sigmoid(q[..., 0]).mean(), "gc": info["gc"].mean()}
     return {"im": l_im, "bc": l_bc, "q": l_q, "ent": ent[:, :S].mean()}, {k: float(v.mean()) for k, v in met.items()}
 
@@ -100,6 +100,8 @@ def main():
     ap.add_argument("--beta", type=float, default=1.0, help="pessimism: cost + beta * |ensemble disagreement|")
     ap.add_argument("--tcost", type=float, default=3.0)
     ap.add_argument("--ret", type=float, default=60.0, help="seconds a death costs (the scorer's default)")
+    ap.add_argument("--ms-admit", default="", help="a file whose existence admits the measured milestone price (t_ms); until then t_ms is None and a milestone is priced like a death (scorer.price), so the actor does not chase an ungated milestone head")
+    ap.add_argument("--warm", type=int, default=2000, help="steps of the own-pad prior and the critic alone before imagination trains the actor")
     ap.add_argument("--stores", default="")
     ap.add_argument("--refresh-min", type=float, default=30, help="re-index the stores this often (the fleet's own store grows)")
     ap.add_argument("--follow", type=int, default=0, help="1: reload the newest world-model snapshot at each refresh")
@@ -119,7 +121,7 @@ def main():
         d = Data(roots(), A=a.anchors, seed=a.seed, threads=a.threads, log=lambda s: w(event="skip", why=s))
         mo = Moments(d, A=a.anchors, seed=a.seed, threads=a.threads)
         st = tally(d.src)
-        w(event="data", seconds=round(time.time() - t0, 1), stores=len(d.src), train_frames=int(d.U.sum()), **mo.info(), **st)
+        w(event="data", seconds=round(time.time() - t0, 1), stores=len(d.src), train_frames=int(d.U.sum()), moments=mo.info(), prices=st)
         return mo, st
 
     def model(path):
@@ -131,7 +133,7 @@ def main():
     wpath = latest(a.wm)
     wm = model(wpath)
     pol = Policy(wm.factors, wm.cfg["d"]).to(dev).train()
-    opt = torch.optim.AdamW(pol.parameters(), lr=a.lr, weight_decay=0.01)
+    opt = torch.optim.AdamW([{"params": [p for k, p in pol.named_parameters() if k != "actor.keep"], "base": a.lr}, {"params": [pol.actor.keep], "base": 30 * a.lr, "weight_decay": 0.0}], lr=a.lr, weight_decay=0.01)
     ck = out / f"{a.name}.pt"
     if ck.exists():
         st = torch.load(ck, map_location="cpu", weights_only=False)
@@ -140,7 +142,7 @@ def main():
         pol.step = st.get("step", 0)
     mo, stt = index()
     for k, v in stt.items():
-        setattr(pol, k, v)
+        setattr(pol, k, v if k != "t_ms" or (a.ms_admit and os.path.exists(a.ms_admit)) else None)
     pol.wm_path = wpath
     rng = np.random.default_rng(a.seed + 7)
     chunks = Chunks(1, wm.factors, a.seed)
@@ -157,18 +159,18 @@ def main():
 
     while time.time() - start < a.minutes * 60 and not (out / f"STOP_{a.name}").exists():
         bt = device(q.get(), dev)
-        lr = a.lr * min(1.0, (pol.step + 1) / 200)
+        lr = min(1.0, (pol.step + 1) / 200)
         for g in opt.param_groups:
-            g["lr"] = lr
+            g["lr"] = g["base"] * lr
         l, met = step_losses(wm, pol, bt, a, rng, chunks, P(a.batch * a.anchors), dev)
-        loss = l["im"] + a.bc * l["bc"] + l["q"] - a.entropy * l["ent"]
+        loss = (l["im"] if pol.step >= a.warm else 0.0) + a.bc * l["bc"] + l["q"] - a.entropy * l["ent"]
         opt.zero_grad(set_to_none=True)
         loss.backward()
         gn = torch.nn.utils.clip_grad_norm_(pol.parameters(), 1.0)
         opt.step()
         pol.step += 1
         for k, v in list(l.items()) + list(met.items()):
-            v = float(v)
+            v = float(v.detach()) if torch.is_tensor(v) else float(v)
             ema[k] = v if k not in ema else 0.95 * ema[k] + 0.05 * v
         now = time.time()
         if pol.step % 25 == 0:
@@ -182,7 +184,7 @@ def main():
             mo.alive = False
             mo, stt = index()
             for k, v in stt.items():
-                setattr(pol, k, v)
+                setattr(pol, k, v if k != "t_ms" or (a.ms_admit and os.path.exists(a.ms_admit)) else None)
             q = mo.stream(a.batch)
             if a.follow:
                 np_ = latest(a.wm)
