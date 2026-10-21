@@ -20,9 +20,9 @@ from couch.configs import load
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
 FACTORS = [25] + [2] * len(BUTTONS)
 OUT = Path("/home/yezus/agent/runs/s4")
-KEYS = ("id", "phrase", "variants", "expect", "program", "cycles", "timeout_s")
-XKEYS = ("id", "hypothesis", "at", "when", "variants", "control", "bit", "direction")
-BITS = ("hit", "death", "fade", "exit", "dealt", "milestone", "arrive")
+KEYS = ("id", "phrase", "variants", "expect", "milestone", "program", "cycles", "timeout_s")
+XKEYS = ("id", "hypothesis", "at", "when", "expect", "variants", "control", "bit", "direction")
+BITS = ("hit", "death", "fade", "exit", "dealt", "milestone", "arrive", "effect")
 LOST, ROWS, COLS = 600, 6, 10
 HANDS = ("HOW YOUR BODIES USE THE CHAIN (without you): after entering the course a body heads for waypoint 1. A small pointer network, distilled from "
          "the local vision model's answers on earlier play, points on every fresh frame at the place named by the current waypoint's phrase (or one of "
@@ -48,7 +48,10 @@ LOOK = ("FRAMES OF YOUR OWN BODIES (attached, two sheets, one life per row, {col
         "Some confirmations may be false: judge from the frames where each body really was.")
 FIELDS = ("For each waypoint: id; phrase, ONE visually distinguishable destination as it looks on the screen AND the observable relation that completes "
           "it (such as feet on top of a platform, at the foot of a staircase), never a direction or unbounded terrain; variants, 1-3 other ways to say "
-          "the same destination; expect, what the screen shows when the waypoint is reached and its program worked; program, the move to do there (an "
+          "the same destination; expect, what the screen shows when the waypoint is reached and its program worked (after a program fires, a vision "
+          "model is shown the frame before it and the frames 1 s and 3 s later and asked whether expect happened: a yes is the effect bit and counts as "
+          "an effect your body had on the world); milestone, true only when expect is a goal event of the game itself (an opponent beaten, a gate "
+          "opened, an item awarded), so that its yes counts as a milestone; program, the move to do there (an "
           "empty list when there is none); cycles, how many times in a row to run the program (1-8); timeout_s, the seconds a body may take from the "
           "previous waypoint before the attempt counts as failed (20-60). A program is up to 16 steps, each a stick direction as the controls of the "
           "brief define it (up = forward, away from the camera), a tilt (full or half), the buttons held during the step, and a duration in ticks of "
@@ -65,7 +68,8 @@ TASK = ("REVISE THE CHAIN for the same objective from what your bodies did. Keep
 XTASK = ("EXPERIMENTS: also name up to 3 hypotheses about how to get past the place where your bodies fail, as experiments for the next hours. "
          "Each: id (a new unique id, or the id of one you keep testing unchanged); hypothesis, one sentence; at, the id of a waypoint of your new chain, "
          "the one the body is pursuing when the experiment may start; when, the moment to start it as it looks on one frame of the screen (a short "
-         "phrase the vision model can judge from a single frame); variants, 1-3 programs (the step format above, each with its cycles) that try the "
+         "phrase the vision model can judge from a single frame); expect, what a person watching the screen would see happen within 3 s of the start "
+         "if the hypothesis holds (judged by a vision model on the frames before, 1 s and 3 s after, for variants and control alike: the effect bit); variants, 1-3 programs (the step format above, each with its cycles) that try the "
          "hypothesis in different ways; control, the program it is compared against at the same moment (an empty program: the body carries on as it "
          "would without the experiment); bit, the sensed outcome the hypothesis is about (hit, death, fade, exit, dealt, milestone, arrive); direction, "
          "whether the variants should cause more or fewer of it than the control. verdicts: one per experiment in the OUTCOME TABLE: keep (the "
@@ -76,11 +80,11 @@ XTASK = ("EXPERIMENTS: also name up to 3 hypotheses about how to get past the pl
 
 def shape(n):
     step = pschema(BUTTONS)["properties"]["action"]["properties"]["program"]
-    wp = {"type": "object", "properties": {"id": {"type": "string"}, "phrase": {"type": "string"}, "variants": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 3}, "expect": {"type": "string"},
+    wp = {"type": "object", "properties": {"id": {"type": "string"}, "phrase": {"type": "string"}, "variants": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 3}, "expect": {"type": "string"}, "milestone": {"type": "boolean"},
                                            "program": step | {"maxItems": 16}, "cycles": {"type": "integer"}, "timeout_s": {"type": "number"}},
           "required": list(KEYS), "additionalProperties": False}
     arm = {"type": "object", "properties": {"program": step | {"maxItems": 16}, "cycles": {"type": "integer"}}, "required": ["program", "cycles"], "additionalProperties": False}
-    x = {"type": "object", "properties": {"id": {"type": "string"}, "hypothesis": {"type": "string"}, "at": {"type": "string"}, "when": {"type": "string"}, "variants": {"type": "array", "items": arm, "minItems": 1, "maxItems": 3},
+    x = {"type": "object", "properties": {"id": {"type": "string"}, "hypothesis": {"type": "string"}, "at": {"type": "string"}, "when": {"type": "string"}, "expect": {"type": "string"}, "variants": {"type": "array", "items": arm, "minItems": 1, "maxItems": 3},
                                           "control": arm, "bit": {"type": "string", "enum": list(BITS)}, "direction": {"type": "string", "enum": ["more", "fewer"]}}, "required": list(XKEYS), "additionalProperties": False}
     verdict = {"type": "object", "properties": {"id": {"type": "string"}, "keep": {"type": "boolean"}, "conclusion": {"type": "string"}}, "required": ["id", "keep", "conclusion"], "additionalProperties": False}
     return {"type": "object", "properties": {"objective": {"type": "string"}, "waypoints": {"type": "array", "items": wp, "minItems": 2, "maxItems": n + 3}, "restart": step | {"minItems": 1, "maxItems": 16},
@@ -109,8 +113,8 @@ def table(run, ids=None):
     by = collections.defaultdict(lambda: collections.defaultdict(list))
     for r in rows:
         if r.get("kind") == "experiment" and (ids is None or r["id"] in ids):
-            by[r["id"]][int(r["variant"])].append(r["bits"])
-    return {x: {v: {"n": len(b)} | {k: sum(int(y.get(k, 0)) for y in b) for k in BITS} for v, b in sorted(arms.items())} for x, arms in by.items()}
+            by[r["id"]][int(r["variant"])].append(r["bits"] | {"judged": int(r.get("effect") is not None)})
+    return {x: {v: {"n": len(b)} | {k: sum(int(y.get(k, 0)) for y in b) for k in BITS + ("judged",)} for v, b in sorted(arms.items())} for x, arms in by.items()}
 
 
 def diff(a, c, k):
@@ -123,7 +127,7 @@ def outcomes(tab, book):
     lines, name = [], lambda v: "control" if v < 0 else f"variant {v + 1}"
     for xid, arms in tab.items():
         x, c = book.get(xid, {}), arms.get(-1)
-        lines.append(f"- {xid} (at {x.get('at')}, when '{x.get('when')}', about {x.get('bit')}, {x.get('direction')}): " + "; ".join(f"{name(v)} n={a['n']}: " + ", ".join(f"{k} {a[k]}" for k in BITS) for v, a in arms.items()))
+        lines.append(f"- {xid} (at {x.get('at')}, when '{x.get('when')}', about {x.get('bit')}, {x.get('direction')}): " + "; ".join(f"{name(v)} n={a['n']}: " + ", ".join(f"{k} {a[k]}" for k in BITS) + f" (effect judged {a.get('judged', 0)})" for v, a in arms.items()))
         for v, a in arms.items():
             if v >= 0 and c is not None and x.get("bit") in BITS:
                 d, lo, hi = diff(a, c, x["bit"])

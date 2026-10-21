@@ -173,7 +173,7 @@ class Bucket:
         return True
 
 
-KEEP = {"near": 2, "ontop": 1}
+KEEP = {"near": 2, "ontop": 1, "effect": 0}
 PARTLY = "partly"
 
 
@@ -189,11 +189,11 @@ LUNA_BASE = "You judge screenshots of a video game. Answer only with the request
 
 
 class Luna:
-    def __init__(self, run, model="gpt-6-luna", cap=60, flight=6, timeout=20.0, client=None, clock=time.monotonic, every=600.0, kinds=("arrive", "near", "ontop")):
+    def __init__(self, run, model="gpt-6-luna", cap=60, flight=6, timeout=20.0, client=None, clock=time.monotonic, every=600.0, kinds=("arrive", "near", "ontop", "effect")):
         from couch.agent.player import CHECKS
         self.run, self.timeout, self.flight, self.clock, self.every, self.schema, self.kinds = Path(run), timeout, flight, clock, every, CHECKS, set(kinds)
         self.s2 = client or S2(model=model, effort="low", instructions="Answer only with the requested JSON.", base=LUNA_BASE, workers=flight, limit=flight, timeout=timeout, max_weekly=99, log=str(self.run / "luna_s2.jsonl"))
-        self.bucket, self.pend, self.counts, self.secs, self.metered = Bucket(cap, clock), [], collections.Counter(), [], clock()
+        self.bucket, self.pend, self.counts, self.secs, self.metered, self.answers = Bucket(cap, clock), [], collections.Counter(), [], clock(), {}
         self.log = open(self.run / "luna.jsonl", "a")
 
     def ask(self, kind, mid, body, tick, frame, text, schema=None):
@@ -225,9 +225,11 @@ class Luna:
             except Exception:
                 a = None
             yes = answer(a)
+            if isinstance(a, dict) and len(a) > 1:
+                self.answers[mid] = a
             self.counts[word(yes)] += 1
             self.secs.append(now - t0)
-            self.log.write(json.dumps({"kind": kind, "mid": mid, "env": body, "tick": tick, "secs": round(now - t0, 2), "verdict": yes}) + "\n")
+            self.log.write(json.dumps({"kind": kind, "mid": mid, "env": body, "tick": tick, "secs": round(now - t0, 2), "verdict": yes} | ({"answer": a} if isinstance(a, dict) and len(a) > 1 else {})) + "\n")
             self.log.flush()
             out.append((mid, kind, yes))
         self.pend = left

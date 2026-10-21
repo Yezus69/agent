@@ -346,6 +346,10 @@ def outcomes(pointer, tick, sense=None):
                 rows.append((int(env), "exit" if bit & EXIT else "fade", bit, tick, 0))
     if hasattr(pointer, "ended"):
         pointer.ended.clear()
+    for env, kind, back in getattr(pointer, "effects", ()):
+        rows.append((int(env), kind, MILESTONE if kind == "milestone" else DEALT, tick, int(min(BACK, back))))
+    if hasattr(pointer, "effects"):
+        pointer.effects.clear()
     return rows
 
 
@@ -926,6 +930,8 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         why = "the grounder judged the body in position" if inpos[i] else f"the body was {int(tdist[i])} px from your point"
                         report(i, f"the controller fired your {'standing program' if r[5] == 'standing' else 'then-program'} ({r[6]}) for '{r[1] or 'the go point'}' at a moment its own timing test chose ({why}), not at your answer")
                         tlog("firing", i, fid=str(fid), key=r[0], place=r[1], src=r[5], inpos=bool(inpos[i]), dist=round(float(tdist[i]), 1) if tptv[i] else None, vertical=bool(r[7]))
+                        if hasattr(pointer, "fired"):
+                            pointer.fired(i, r[4], "trigger", r[0])
                         if verifier is not None:
                             claim(i, tick, "pound" if r[7] else "program", r[1], r[4], fid, r[0], r[1], r[6])
                     stats["windows"] = stats.get("windows", 0) + int(win.sum())

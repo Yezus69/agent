@@ -7,6 +7,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -527,8 +528,33 @@ def dlabels(luna=True):
     y = np.array([-1 if k not in a else 0 if not a[k]["dealt"] else (1 if b.get(k, {}).get("dealt") and b[k].get("caused_by_mario") else -1) for k in keys])
     c = {json.loads(x)["key"]: json.loads(x)["dealt"] for x in open(W1 + "luna_clean.jsonl")} if luna and os.path.exists(W1 + "luna_clean.jsonl") else {}
     y = np.array([{"yes": 1, "no": 0}.get(c[k], -1) if v == 1 and k in c else v for k, v in zip(keys, y)])
+    e = done(W1 + "effect.jsonl")
+    y = np.array([{"yes": 1, "no": 0}[e[k]["dealt"]] if k in e else v for k, v in zip(keys, y)])
     body = np.array([int(k.split(":")[1]) for k in keys])
     return keys, get, y, body
+
+
+def deffect(dirs, out=W1):
+    keys, jpgs, labs = [], [], []
+    for d in dirs:
+        d = Path(d if os.path.isabs(d) else R + d)
+        for name in ("experiments.jsonl", "effects.jsonl"):
+            for r in (json.loads(x) for x in open(d / name) if '"effect"' in x) if (d / name).exists() else ():
+                f = d / "effects" / f"{str(r.get('mid', '')).replace(':', '_')}.npz"
+                key = f"{r.get('run') or str(d).replace(R, '')}:{r['env']}:{r['tick']}:effect"
+                if r.get("kind") != "effect" or r.get("yes") is None or not f.exists() or key in keys:
+                    continue
+                fr = np.load(f)["frames"]
+                keys.append(key)
+                jpgs += [cv2.imencode(".jpg", np.ascontiguousarray(x[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 92])[1].tobytes() for x in fr[:2]]
+                labs.append({"key": key, "answer": {"dealt": "yes" if r["yes"] else "no", "expect": r.get("expect"), "seen": r.get("seen")}})
+    off = np.r_[0, np.cumsum([len(x) for x in jpgs])]
+    np.savez(out + "items_effect.npz", keys=np.array(keys), jpg=np.frombuffer(b"".join(jpgs), np.uint8), off=off)
+    with open(out + "effect.jsonl", "w") as fh:
+        for x in labs:
+            fh.write(json.dumps(x) + "\n")
+    print("effect items", len(keys), "yes", sum(x["answer"]["dealt"] == "yes" for x in labs), flush=True)
+    return keys
 
 
 def auc(p, y):
@@ -739,7 +765,7 @@ def daudit(n=120, shift=50, seed=0, scan=W1 + "scan_held.json", log=W1 + "luna_a
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=("pick", "ask", "quality", "train", "pick8", "ask8", "quality8", "dpick", "dask", "dlook2", "dtrain", "dscan", "daudit", "dclean", "drecall", "rate"))
+    ap.add_argument("mode", choices=("pick", "ask", "quality", "train", "pick8", "ask8", "quality8", "dpick", "dask", "dlook2", "dtrain", "dscan", "daudit", "dclean", "drecall", "rate", "deffect"))
     ap.add_argument("--init", default="")
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--device", default="cuda:0")
@@ -789,6 +815,8 @@ if __name__ == "__main__":
         drecall(n_rand=a.n_rand, n_act=a.n_act, run=a.prefix, log=W1 + a.log)
     elif a.mode == "rate":
         rate()
+    elif a.mode == "deffect":
+        deffect(a.runs.split(","), a.prefix or W1)
     else:
         q = json.load(open(OUT + "quality.json")) if os.path.exists(OUT + "quality.json") else {"wet_pass": False}
         train(a.device, a.steps, shuffle=bool(a.shuffle), wet_ok=bool(q["wet_pass"]), out=a.out, init=a.init, batch=a.batch)
