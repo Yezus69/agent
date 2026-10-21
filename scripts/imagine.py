@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch.agent.crl import CRL, KS, Source, roll, stores, take
 from couch.agent.motor import DEATH, H, Chunks, onehot
 from couch.agent import scorer as SC
-from couch.agent.scorer import G20, PX, ROW, Scorer
+from couch.agent.scorer import PX, ROW, Scorer
 from couch.agent.trigger import auc
 
 IMG = np.dtype([("root", "<u4"), ("row", "<i4"), ("body", "<i2"), ("chunk", "i1", (H, 9)), ("weight", "<f2")])
@@ -172,10 +172,7 @@ def state(m, tok, foot, pad, flag):
 @torch.no_grad()
 def worth(m, h, b, ev, B, S):
     hit, fade = torch.sigmoid(ev[..., 4]), torch.sigmoid(ev[..., 3])
-    if hasattr(m, "horizon") and hasattr(SC, "worth"):
-        return SC.worth({"u": m.value(h[:, -1], b).float().view(B, S, -1), "hz": m.horizon(h[:, -1], b).float().view(B, S, -1), "hit": hit, "fade": fade}, m)
-    u = torch.sigmoid(m.risk(h[:, -1], b).float()).view(B, S, 2)
-    return torch.stack([fade.amax(-1) + G20 * u[..., 0], hit.amax(-1) + G20 * u[..., 1]], -1)
+    return SC.worth({"u": m.value(h[:, -1], b).float().view(B, S, -1), "hz": m.horizon(h[:, -1], b).float().view(B, S, -1), "hit": hit, "fade": fade}, m)
 
 
 def evaluate(m, s0, bb, foot, goal, futs, P):
@@ -202,8 +199,7 @@ def evaluate(m, s0, bb, foot, goal, futs, P):
 
 def prices(m, B, dev, ret):
     pd = np.full(B, PX * ret, np.float32)
-    P = SC.price(m, pd) if hasattr(m, "horizon") and hasattr(SC, "price") else np.stack([pd, pd * float(m.p_dh or 0.0)], 1)
-    return torch.as_tensor(P, dtype=torch.float32, device=dev)
+    return torch.as_tensor(SC.price(m, pd), dtype=torch.float32, device=dev)
 
 
 @torch.no_grad()
