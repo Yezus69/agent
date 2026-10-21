@@ -24,6 +24,8 @@ EFFECT = ("These are three frames of a video game in time order: frame 1 just be
           "frame 3 three seconds later. The player expected this to happen: \"{expect}\". In seen, say briefly what changes from frame 1 to frames 2 and 3 "
           "(the character, other characters or creatures, objects; not the camera). yes only if the expected thing visibly happens in frame 2 or 3; no if it "
           "does not, or if you cannot tell.")
+ID, CLS, EX, EY, EW, EH, EVX, EVY, EAGE, ECONF, EVIS = range(11)
+AVATAR, TOP, BAND, SIDE, WIDE, STAY, ENEAR, AW, AH = 1, 0.2, 0.45, 0.25, 1.0, 3, 24.0, 12.0, 24.0
 EFFECTS = {"type": "object", "properties": {"seen": {"type": "string", "maxLength": 240}, "yes": {"type": "boolean"}}, "required": ["seen", "yes"], "additionalProperties": False}
 
 
@@ -52,9 +54,26 @@ def load(path, buttons, factors):
     for w in c["waypoints"]:
         pads, reps = compiled(w.get("program"), w.get("cycles"), buttons, factors)
         arms = list(dict.fromkeys([w["phrase"]] + [v for v in w.get("variants") or [] if v]))[:4]
-        out.append({"id": str(w["id"]), "arms": arms, "expect": w.get("expect", ""), "milestone": bool(w.get("milestone")), "pads": pads, "cycles": reps, "timeout": int(10 * min(60.0, max(20.0, float(w.get("timeout_s") or 45))))})
+        out.append({"id": str(w["id"]), "arms": arms, "expect": w.get("expect", ""), "milestone": bool(w.get("milestone")), "pads": pads, "cycles": reps, "timeout": int(10 * min(60.0, max(20.0, float(w.get("timeout_s") or 45)))),
+                    "entity": int(w["entity"]) if w.get("entity") is not None and int(w["entity"]) > AVATAR else None, "on": w.get("on") if w.get("on") in ("top", "side", "near") else "near"})
     pads = program(c.get("restart") or [], list(buttons), list(factors))
     return c.get("objective", ""), out, pads if len(pads) else None, trials(c, {w["id"] for w in out}, buttons, factors)
+
+
+def gap(a, b):
+    return float(np.hypot(max(0.0, abs(a[0] - b[0]) - (a[2] + b[2]) / 2), max(0.0, abs(a[1] - b[1]) - (a[3] + b[3]) / 2)))
+
+
+def aim(b, on):
+    return (float(b[0]), float(b[1] - b[3] / 2 + TOP * b[3])) if on == "top" else (float(b[0]), float(b[1] + b[3] / 2))
+
+
+def contact(a, feet, ground, b, on):
+    if on == "top":
+        d = float(np.hypot(feet[0] - aim(b, on)[0], feet[1] - aim(b, on)[1])) if feet is not None else np.inf
+        return feet is not None and ground and abs(feet[0] - b[0]) <= b[2] / 2 and b[1] - b[3] / 2 <= feet[1] <= b[1] - b[3] / 2 + BAND * b[3], d
+    d = gap(a, b)
+    return d <= (SIDE if on == "side" else WIDE) * min(b[2], b[3]) + 2, d
 
 
 def curve(done, cut):
@@ -182,6 +201,7 @@ class ChainPointer:
         self.k, self.v, self.start, self.inside, self.entered = np.full(n, -1), np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool), np.zeros(n, bool)
         self.reach, self.busy, self.decided, self.sent, self.trying = [collections.deque(maxlen=3) for _ in range(n)], np.zeros(n, int), np.full(n, -10 ** 9), [None] * n, [None] * n
         self.lost = [None] * n
+        self.ent, self.touching, self.tk, self.egap, self.eat = None, np.zeros(n, int), np.full(n, -1), np.full(n, np.inf), np.full(n, -10 ** 9)
         self.fx, self.fxwait, self.effects = [None] * n, {}, []
         self.xask, self.xgo, self.xrun, self.xnext, self.xrng = [None] * n, [None] * n, [None] * n, np.zeros(n, int), np.random.default_rng(seed + 29)
         self.evpos = os.stat(self.run / "events.jsonl").st_size if self.run is not None and (self.run / "events.jsonl").exists() else 0
@@ -263,7 +283,7 @@ class ChainPointer:
             return None
         w = self.wps[self.k[i]]
         R = self.ret(w["id"])
-        return {"id": w["id"], "k": int(self.k[i]), "phrase": w["arms"][self.v[i]], "pads": w["pads"], "cycles": w["cycles"], "expect": w["expect"], "milestone": w["milestone"], "ret": None if R is None else R / 10}
+        return {"id": w["id"], "k": int(self.k[i]), "phrase": w["arms"][self.v[i]], "pads": w["pads"], "cycles": w["cycles"], "expect": w["expect"], "milestone": w["milestone"], "ret": None if R is None else R / 10, "entity": w["entity"], "on": w["on"]}
 
     def prime(self, paths):
         if not self.timed and paths:
@@ -619,6 +639,73 @@ class ChainPointer:
         self.busy[i], self.asked[i] = self.tick + len(pads) + 2, self.tick
         self.counts[kind] += 1
 
+    def step(self, tick, ready, ent=None):
+        self.ent = None if ent is None else np.asarray(ent.cpu() if torch.is_tensor(ent) else ent, np.float32)
+        return self(tick, ready)
+
+    def box(self, i, eid):
+        if self.ent is None or eid is None:
+            return None
+        e = self.ent[i]
+        m = (e[:, ID] == eid) & (e[:, EVIS] > 0.5) & (e[:, EW] > 0) & (e[:, EH] > 0)
+        return e[np.flatnonzero(m)[np.argmax(e[m, ECONF])], EX:EH + 1] if m.any() else None
+
+    def body(self, i):
+        a, f = self.box(i, AVATAR), self.foot3[i, -1].float().cpu().numpy() if self.foot3 is not None else None
+        feet = f[:2] if f is not None and f[2] > 0.5 else None if a is None else np.array([a[0], a[1] + a[3] / 2])
+        if a is None and feet is not None:
+            a = np.array([feet[0], feet[1] - AH / 2, AW, AH])
+        return a, feet, f is not None and f[3] > 0.5
+
+    def engaged(self):
+        return self.inside & (self.owner == CHAIN) & (self.eat == self.tick) & (self.egap <= ENEAR)
+
+    def entity(self, out, mine):
+        H, W = self.hw
+        got = set()
+        for i in mine:
+            w = self.wps[self.k[i]]
+            b = self.box(i, w["entity"])
+            if self.tk[i] != self.k[i]:
+                self.tk[i], self.touching[i] = self.k[i], 0
+            if b is None:
+                self.touching[i] = 0
+                continue
+            got.add(i)
+            a, feet, ground = self.body(i)
+            ok, d = contact(a, feet, ground, b, w["on"]) if a is not None else (False, np.inf)
+            self.egap[i], self.eat[i], self.touching[i] = d if w["on"] != "top" else np.inf, self.tick, self.touching[i] + 1 if ok else 0
+            self.counts["entity_seen"] += 1
+            if self.touching[i] >= STAY:
+                self.touched(out, i, w, d)
+                continue
+            if i in self.confirm or self.tick - self.decided[i] < 5:
+                continue
+            x, y = aim(b, w["on"])
+            self.decided[i] = self.tick
+            out[i], self.asked[i] = ("goal", min(W - 1.0, max(0.0, x)), min(H - 1.0, max(0.0, y)), [], None, True, [w["arms"][self.v[i]]]), self.tick
+            self.counts["entity_goals"] += 1
+        return got
+
+    def touched(self, out, i, w, d):
+        k = int(self.k[i])
+        self.touching[i] = 0
+        self.note("entity_arrive", i, wp=w["id"], entity=w["entity"], on=w["on"], px=round(d, 1))
+        if w["pads"] is not None:
+            self.advance(i, "entity")
+            self.program(out, i, w["pads"], "standing")
+            self.fired(i, w["expect"], "program", w["id"], w["milestone"])
+            return
+        if i in self.confirm:
+            return
+        mid, ph = f"{i}:{k}:{self.tick}:{w['id']}", w["arms"][self.v[i]]
+        old = np.array(self.past[0][i]) if len(self.past) == self.past.maxlen and len(self.past[0]) > i else None
+        if self.luna is not None and self.frames is not None and self.luna.ask("arrive", mid, i, self.tick, *arrival(np.array(self.frames[i]), ph, w["expect"], old), schema=ANSWER):
+            self.confirm[i] = (k, 10 ** 18)
+            self.counts["entity_asks"] += 1
+        else:
+            self.reached(i, k)
+
     def __call__(self, tick, ready):
         self.tick, out = tick, [None] * self.n
         if self.path is not None and tick % 600 == 0:
@@ -657,6 +744,9 @@ class ChainPointer:
         self.restart(out)
         mine = [i for i in mine if self.busy[i] <= tick]
         self.arrived()
+        mine = [i for i in mine if self.busy[i] <= tick and 0 <= self.k[i] < len(self.wps)]
+        tracked = self.entity(out, [i for i in mine if self.wps[self.k[i]]["entity"] is not None])
+        mine = [i for i in mine if i not in tracked and self.busy[i] <= tick and 0 <= self.k[i] < len(self.wps)]
         if self.mode == "qwen":
             for i in mine:
                 ph = self.wps[self.k[i]]["arms"][self.v[i]]
@@ -869,7 +959,7 @@ class ChainPointer:
             self.counts["arrive_asks"] += 1
         if self.near:
             for i in np.flatnonzero(self.inside & (self.owner == CHAIN) & ((self.tick + 7 * np.arange(self.n)) % self.near == 0)):
-                if 0 <= self.k[i] < len(self.wps) and self.wps[self.k[i]]["pads"] is not None and self.tick >= self.mute[i]:
+                if 0 <= self.k[i] < len(self.wps) and self.wps[self.k[i]]["pads"] is not None and self.tick >= self.mute[i] and self.eat[i] < self.tick - 1:
                     self.look(i, int(self.k[i]), 2)
                     self.counts["near_asks"] += 1
 
@@ -880,7 +970,7 @@ class ChainPointer:
 
     def nearby(self):
         win = max(self.near + 5, NEAR_HOLD)
-        return self.inside & (((self.tick - self.close <= win) & np.array([0 <= k < len(self.wps) and self.wps[k]["pads"] is not None for k in self.k])) | ((self.tick - self.part <= win) & (self.pk >= self.k)))
+        return self.engaged() | self.inside & (((self.tick - self.close <= win) & np.array([0 <= k < len(self.wps) and self.wps[k]["pads"] is not None for k in self.k])) | ((self.tick - self.part <= win) & (self.pk >= self.k)))
 
     def student(self, out, due):
         if not due:

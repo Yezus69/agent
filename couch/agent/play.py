@@ -369,7 +369,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
     pads, hist = np.tile(start, (n, 1)), np.tile(start, (2, n, 1))
     remap = getattr(env, "remap", None)
     ahist = hist.copy()
-    tok3 = foot3 = None
+    tok3 = foot3 = ent = None
     goal, has, close, left = torch.zeros(n, 2, device=dev), np.zeros(n, bool), np.zeros(n, int), np.zeros(n, int)
     psi, frame, lift, ring = torch.zeros(n, dyn.h0.out_features, device=dev), np.zeros(n, bool), np.zeros(n, bool), Ring(n, dev)
     gtok, gfoot = torch.zeros(n, 15, 20, 64, dtype=torch.int8, device=dev), torch.zeros(n, 5, device=dev)
@@ -586,7 +586,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     stats["floored"] += int(hit.sum())
                     flo[hit] = pointer.asked[hit]
                     ready = ready & ~floor
-                outs = pointer(tick, ready)
+                outs = pointer.step(tick, ready, ent) if hasattr(pointer, "step") else pointer(tick, ready)
                 outcome_log(run, store, outcomes(pointer, tick, sense))
                 pa = prog.active()
                 walking = has & ~follow & (edge < 0) & ~frame
@@ -950,7 +950,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         brk = pointer.nearby() & ~(has & frame) & brake_arm & pads
                         stop |= brk & ~has
                     else:
-                        brk = has & ~frame & (edge < 0) & (gap < brake) & brake_arm & pads
+                        brk = ((has & ~frame & (edge < 0) & (gap < brake)) | (pointer.engaged() if hasattr(pointer, "engaged") else False)) & brake_arm & pads
                     for i in np.flatnonzero(brk & ~braked):
                         tlog("brake", i)
                     braked = brk
