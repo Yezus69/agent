@@ -331,7 +331,8 @@ def build(a, run, here, since):
     vdir.mkdir(parents=True, exist_ok=True)
     chain = json.loads(Path(a.chain).read_text())
     ids = [w["id"] for w in chain["waypoints"]]
-    n = len(json.loads((run / "chain_state.json").read_text())["k"])
+    cs = run / "chain_state.json"
+    n = len(json.loads(cs.read_text())["k"]) if cs.exists() else json.loads((run / "store/meta.json").read_text())["n"]
     sp, lives, sense, end = spells(run, since)
     L = lost(lives, ids)
     deep, lrows = sorted({x["depth"] for x in L}, reverse=True), []
