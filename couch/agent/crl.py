@@ -22,6 +22,9 @@ HELD = (7, 13, 19, 26, 31, 38, 42, 47)
 MAPROW = np.dtype([("tick", "<i4"), ("body", "<i2"), ("map", "<i2")])
 GAMMA = 0.995
 HIT, DEATH, EXIT, BACK, DH = 1, 2, 16, 150, 600
+DEALT, MS = 128, 1
+HZ = ((1, 20), (1, 50), (2, 50))
+OUTCOMES = ("death", "hit", "dealt", "milestone")
 CHAIN = "/home/yezus/agent/runs/s3/chain/chain.json"
 PLACES = len(json.load(open(CHAIN))["waypoints"]) if os.path.exists(CHAIN) else 6
 
@@ -100,7 +103,9 @@ class CRL(nn.Module):
         with torch.random.fork_rng(devices=[]):
             self.pv = mlp(w + 256, 256, 1)
         with torch.random.fork_rng(devices=[]):
-            self.u = mlp(w + hb, 256, 2)
+            self.u = mlp(w + hb, 256, len(OUTCOMES))
+        with torch.random.fork_rng(devices=[]):
+            self.hz = mlp(w + hb, 256, len(HZ))
         self.register_buffer("mu", torch.zeros(len(KS), 768))
         self.register_buffer("sd", torch.ones(len(KS), 768))
         self.register_buffer("start_pad", torch.tensor([factors[0] // 2] + [0] * (len(factors) - 1)))
@@ -119,11 +124,20 @@ class CRL(nn.Module):
     def roll(self, s0, fut):
         return self.dyn.gru(onehot(fut, self.factors).to(s0.dtype), s0[None].contiguous())[0]
 
-    def value(self, s, g, head=None):
+    def progress(self, s, g, head=None):
         return (self.pv if head is None else head)(torch.cat([s, g.to(s.dtype)], -1))[..., 0]
 
-    def risk(self, s, b):
-        return self.u(torch.cat([s, b.to(s.dtype)], -1))
+    def risk(self, s, b, head=None):
+        return (self.u if head is None else head)(torch.cat([s, b.to(s.dtype)], -1))
+
+    def near(self, s, b):
+        return self.hz(torch.cat([s, b.to(s.dtype)], -1))
+
+    def value(self, s, b):
+        return torch.sigmoid(self.risk(s, b))
+
+    def horizon(self, s, b):
+        return torch.sigmoid(self.near(s, b))
 
     def heads(self, h, b):
         return self.dyn.out(h), self.ev(h), self.lat(h[:, list(KS)]), self.q(torch.cat([h[:, -1], b], -1)), self.v(b)
@@ -152,15 +166,15 @@ class CRL(nn.Module):
         bs = b[:, None].expand(-1, S, -1).reshape(B * S, -1)
         o, ev, lat, q, v = self.heads(h, bs)
         o, ev = o.view(B, S, T, 3), ev.view(B, S, T, 5)
-        out = {"u": torch.sigmoid(self.risk(h[:, -1], bs)).view(B, S, 2), "pix": foot3[:, -1, None, None, :2] + o[..., :2], "sup": torch.sigmoid(o[..., 2]), "saw": ev[..., :3].softmax(-1), "fade": torch.sigmoid(ev[..., 3]),
+        out = {"u": self.value(h[:, -1], bs).view(B, S, -1), "hz": self.horizon(h[:, -1], bs).view(B, S, -1), "pix": foot3[:, -1, None, None, :2] + o[..., :2], "sup": torch.sigmoid(o[..., 2]), "saw": ev[..., :3].softmax(-1), "fade": torch.sigmoid(ev[..., 3]),
                "hit": torch.sigmoid(ev[..., 4]), "lat": lat.view(B, S, len(KS), -1), "q": torch.sigmoid(q).view(B, S, 2), "v": torch.sigmoid(v), "e": e}
         if goal is not None:
-            out["pv"] = torch.sigmoid(self.value(h[:, -1], goal[:, None].expand(-1, S, -1).reshape(B * S, -1))).view(B, S)
+            out["pv"] = torch.sigmoid(self.progress(h[:, -1], goal[:, None].expand(-1, S, -1).reshape(B * S, -1))).view(B, S)
         return out
 
     def save(self, path, **extra):
         tmp = Path(path).with_suffix(".tmp")
-        torch.save({"crl": self.state_dict(), "factors": self.factors, "belief": self.belief, "p_dh": getattr(self, "p_dh", None)} | extra, tmp)
+        torch.save({"crl": self.state_dict(), "factors": self.factors, "belief": self.belief} | {k: getattr(self, k, None) for k in STATS} | extra, tmp)
         os.replace(tmp, path)
 
     @classmethod
@@ -168,13 +182,13 @@ class CRL(nn.Module):
         s = torch.load(path, map_location=dev)
         m = cls(s["factors"], s["belief"]).to(dev)
         own = m.state_dict()
-        sd = {k: v for k, v in s["crl"].items() if not k.startswith("ens.") or (k in own and own[k].shape == v.shape)}
+        sd, grown = fit({k: v for k, v in s["crl"].items() if not k.startswith("ens.") or (k in own and own[k].shape == v.shape)}, own)
         if not ens and not all(k in sd for k in own if k.startswith("ens.")):
             m.ens, sd = None, {k: v for k, v in sd.items() if not k.startswith("ens.")}
         miss = m.load_state_dict(sd, strict=False).missing_keys
-        if any(not k.startswith(("ens.", "pv.", "u.")) for k in miss):
+        if any(not k.startswith(("ens.", "pv.", "u.", "hz.")) for k in miss):
             raise KeyError(f"{path} lacks {miss}")
-        m.p_dh = s.get("p_dh")
+        stamp(m, s, miss)
         return m.eval()
 
     @classmethod
@@ -183,6 +197,30 @@ class CRL(nn.Module):
         s = torch.load(dyn_path, map_location="cpu")
         m.dyn.load_state_dict(s.get("dyn", s))
         return m.to(dev)
+
+
+STATS = ("p_dh", "p_md", "t_ms", "events", "hzevents")
+
+
+def fit(sd, own):
+    out, grown = dict(sd), []
+    for k, v in sd.items():
+        o = own.get(k)
+        if o is not None and o.shape != v.shape and o.dim() == v.dim() and o.shape[1:] == v.shape[1:] and v.shape[0] < o.shape[0]:
+            out[k] = torch.cat([v.to(o.dtype), o[v.shape[0]:].to(v.device)])
+            grown.append(k)
+    return out, grown
+
+
+def stamp(m, s, miss):
+    for k in STATS:
+        setattr(m, k, s.get(k))
+    if m.events is None:
+        m.events = [int(not any(k.startswith("u.") for k in miss))] * 2 + [0, 0]
+    if any(k.startswith("u.") for k in miss):
+        m.events = [0] * len(OUTCOMES)
+    if m.hzevents is None or any(k.startswith("hz.") for k in miss):
+        m.hzevents = [0] * len(HZ)
 
 
 def losses(m, bt, diag=None, pvt=None, ut=None):
@@ -256,16 +294,18 @@ def losses(m, bt, diag=None, pvt=None, ut=None):
         eh, bh = (take(e, pos + H).flatten(0, 1), take(b, pos + H - 1).flatten(0, 1)) if m.belief else (m.context(tok, foot, pad, flag, pos + H)[0].flatten(0, 1), ba)
         sh = m.start(eh, bh)
         uk = bt["uk"].flatten(0, 1)
-        uy = torch.where(uk == 2, torch.sigmoid((m.u if ut is None else ut)(torch.cat([sh, bh.to(sh.dtype)], -1)).float()) * GAMMA ** H, bt["uy"].flatten(0, 1).float())
+        uy = torch.where(uk == 2, torch.sigmoid(m.risk(sh, bh, ut).float()) * GAMMA ** H, bt["uy"].flatten(0, 1).float())
     um = (uk > 0).float()
     ubce = lambda s: (F.binary_cross_entropy_with_logits(m.risk(s, ba).float(), uy, reduction="none") * um).sum() / um.sum().clamp_min(1)
     l["u"], l["u0"] = ubce(h[:, -1]), ubce(s0)
+    hm = (bt["hk"].flatten(0, 1) > 0).float()
+    l["hz"] = (F.binary_cross_entropy_with_logits(m.near(h[:, -1], ba).float(), bt["hy"].flatten(0, 1).float(), reduction="none") * hm).sum() / hm.sum().clamp_min(1)
     if pv:
         g, pk = bt["g"].flatten(0, 1), bt["pk"].flatten(0, 1)
         with torch.no_grad():
-            y = torch.where(pk == 2, torch.sigmoid(m.value(sh, g, pvt).float()) * GAMMA ** H, bt["py"].flatten(0, 1).float())
+            y = torch.where(pk == 2, torch.sigmoid(m.progress(sh, g, pvt).float()) * GAMMA ** H, bt["py"].flatten(0, 1).float())
         mk = (pk > 0).float()
-        bce = lambda s: (F.binary_cross_entropy_with_logits(m.value(s, g).float(), y, reduction="none") * mk).sum() / mk.sum().clamp_min(1)
+        bce = lambda s: (F.binary_cross_entropy_with_logits(m.progress(s, g).float(), y, reduction="none") * mk).sum() / mk.sum().clamp_min(1)
         l["pv"], l["pv0"] = bce(h[:, -1]), bce(s0)
     return l
 
@@ -399,24 +439,50 @@ class Source:
         return (1, 0.0) if len(stop) else (2, 0.0)
 
     def utarget(self, t, b):
-        k, y = np.zeros(2, np.int64), np.zeros(2, np.float32)
+        k, y = np.zeros(len(OUTCOMES), np.int64), np.zeros(len(OUTCOMES), np.float32)
         if t + H >= self.R:
             return k, y
         sl = slice(t + 1, t + H + 1)
         st = np.flatnonzero(self.ustop[sl, b] | (self.seg[sl, b] != self.seg[t, b]))
         s0 = st[0] if len(st) else H
-        for i, e in enumerate((self.dt, self.hit)):
-            a = np.flatnonzero(e[sl, b])
-            k[i], y[i] = (1, 1.0) if len(a) and a[0] <= s0 else (1 if len(st) else 2, 0.0)
+        for i, e in enumerate(self.outcomes()):
+            if self.sensed[i]:
+                a = np.flatnonzero(e[sl, b])
+                k[i], y[i] = (1, 1.0) if len(a) and a[0] <= s0 else (1 if len(st) else 2, 0.0)
         return k, y
 
-    def followed(self, tick):
+    def outcomes(self):
+        return self.dt, self.hit, self.dealt, self.ms
+
+    def within(self, t, b, e, lo, hi):
+        if t + hi >= self.R or not self.sensed[e]:
+            return None
+        sl = slice(t + 1, t + hi + 1)
+        st = np.flatnonzero(self.ustop[sl, b] | (self.seg[sl, b] != self.seg[t, b]))
+        a = np.flatnonzero(self.outcomes()[e][sl, b])
+        a = a[a >= lo]
+        return bool(len(a) and a[0] <= (st[0] if len(st) else hi))
+
+    def htarget(self, t, b):
+        k, y = np.zeros(len(HZ), np.int64), np.zeros(len(HZ), np.float32)
+        for i, (e, w) in enumerate(HZ):
+            v = self.within(t, b, e, H, H + w)
+            if v is not None:
+                k[i], y[i] = 1, float(v)
+        return k, y
+
+    def followed(self, tick, src=None, dst=None):
         tb, n, f = self.bodies, 0, 0
-        for r, b in zip(*np.nonzero(self.hit[:, tb])):
+        src, dst = self.hit if src is None else src, self.death if dst is None else dst
+        for r, b in zip(*np.nonzero(src[:, tb])):
             b, e = tb[b], min(r + DH + 1, self.R)
             ok = tick[r + 1:e] - tick[r] == np.arange(1, e - r)
-            n, f = n + 1, f + int((self.death[r + 1:e, b].astype(bool) & ok).any())
+            n, f = n + 1, f + int((dst[r + 1:e, b].astype(bool) & ok).any())
         return n, f
+
+    def lifetimes(self):
+        tb = self.bodies
+        return [int(r - np.searchsorted(self.seg[:, tb[c]], self.seg[r, tb[c]])) for r, c in zip(*np.nonzero(self.ms[:, tb]))]
 
     def hindsight(self, t, b):
         r, v, nx = self.lrow[b], self.lval[b], self.lnext[b]
@@ -473,17 +539,25 @@ class Source:
             else:
                 self.why = f"sense LAG extra={self.extra}"
                 print(f"skip {self.root}: {self.why}", flush=True)
-        self.death, self.xit = np.zeros((R, self.n), np.uint8), np.zeros((R, self.n), np.uint8)
+        self.death, self.xit, self.dealt, self.ms = (np.zeros((R, self.n), np.uint8) for _ in range(4))
         if ev is not None:
-            self.death, self.xit = ((ev & DEATH) > 0).astype(np.uint8), ((ev & EXIT) > 0).astype(np.uint8)
+            self.death, self.xit, self.dealt = ((ev & DEATH) > 0).astype(np.uint8), ((ev & EXIT) > 0).astype(np.uint8), ((ev & DEALT) > 0).astype(np.uint8)
+        hasms = bool((self.root / "ms.bin").exists() and R)
+        if hasms:
+            x = np.asarray(self.view("ms", np.uint8)[:R])
+            self.ms = ((np.r_[x, np.zeros((R - len(x), self.n), np.uint8)] & MS) > 0).astype(np.uint8)
+        self.sensed = np.array([ev is not None, self.sense, ev is not None and (em.get("dealt") is True or bool(self.dealt.any())), hasms])
         self.dt = deathtime(self.death, self.hit, tick)
         if self.shuffle is not None:
             rng = np.random.default_rng([self.shuffle, self.sid])
             self.hit, self.death, self.xit, self.dt = (roll(x, rng) for x in (self.hit, self.death, self.xit, self.dt))
+            self.dealt, self.ms = roll(self.dealt, rng), roll(self.ms, rng)
         self.forced = self.experiments()
         self.places(tick)
         self.ustop = self.stop | self.death.astype(bool) | self.xit.astype(bool)
         self.dh = self.followed(tick)
+        self.dm, self.tm = self.followed(tick, self.dealt, self.ms), self.lifetimes()
+        self.count = [int(e[:, self.bodies].sum()) if self.sensed[i] else 0 for i, e in enumerate(self.outcomes())]
         tb = self.bodies
         ev = {}
         A = self.pad[:, tb][..., [1 + k for k in self.held]] > 0
@@ -671,9 +745,11 @@ class Windows:
         out, outm = np.zeros((self.A, 2), np.float32), np.zeros((self.A, 2), np.float32)
         gk = np.full(self.A, np.nan, np.float32)
         tokg, footg = np.zeros((self.A, 3, 15, 20, 64), np.int8), np.zeros((self.A, 3, 5), np.float32)
-        uk, uy = np.zeros((self.A, 2), np.int64), np.zeros((self.A, 2), np.float32)
+        uk, uy = np.zeros((self.A, len(OUTCOMES)), np.int64), np.zeros((self.A, len(OUTCOMES)), np.float32)
+        hk, hy = np.zeros((self.A, len(HZ)), np.int64), np.zeros((self.A, len(HZ)), np.float32)
         for a, t in enumerate(tau):
             uk[a], uy[a] = s.utarget(t, b)
+            hk[a], hy[a] = s.htarget(t, b)
             e = min(t + self.horizon + 1, s.R)
             same = s.seg[t + 1:e, b] == s.seg[t, b]
             ok = e == t + self.horizon + 1 and same.all()
@@ -695,7 +771,7 @@ class Windows:
                 pk[a], py[a] = s.target(t, b, pg[a])
             pv = {"g": self.goals[pg - 1], "pk": pk, "py": py}
         return pv | {"tok": tok, "foot": s.foot[sl, b].astype(np.float32), "pad": s.pad[sl, b].astype(np.int64), "flag": s.flag[sl, b].astype(np.int64), "hit": s.hit[sl, b].astype(np.int64),
-                "dt": s.dt[sl, b].astype(np.int64), "uk": uk, "uy": uy, "pos": pos.astype(np.int64), "cat": cat, "raised": raised, "boot": boot(s.sid, b, tau), "y": y, "out": out, "outm": outm, "gk": gk, "tokg": tokg, "footg": footg,
+                "dt": s.dt[sl, b].astype(np.int64), "uk": uk, "uy": uy, "hk": hk, "hy": hy, "pos": pos.astype(np.int64), "cat": cat, "raised": raised, "boot": boot(s.sid, b, tau), "y": y, "out": out, "outm": outm, "gk": gk, "tokg": tokg, "footg": footg,
                 "labels": np.array(s.labels), "sense": np.array(s.sense, np.float32), "src": np.array(si), "body": np.array(b), "w0": np.array(w0), "mapped": np.array(s.mapped(w0 - 2, b))}
 
     def batch(self, W):

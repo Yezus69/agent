@@ -10,7 +10,7 @@ from couch.agent.motor import H
 
 ROW = np.dtype([("tick", "<i4"), ("i", "<i2"), ("flag", "u1"), ("allow", "u1"), ("cell", "u1"), ("gx", "<f2"), ("gy", "<f2"), ("sum", "<i8")])
 FORCED, XP, COMMIT, ACTIVE, CONTROL, PV = 1, 2, 4, 8, 16, 32
-G20, PX = 0.995 ** 20, 30.0
+GAMMA, PX = 0.995, 30.0
 
 
 def family(nact):
@@ -28,6 +28,23 @@ def temper(s, cap=0.5):
         mid = math.sqrt(lo * hi)
         lo, hi = (mid, hi) if p(mid).max() > cap else (lo, mid)
     return hi, p(hi)
+
+
+def worth(out, m):
+    u, hit, fade = out["u"], out["hit"].amax(-1), out["fade"].amax(-1)
+    hz = out["hz"] * torch.as_tensor([float(x > 0) for x in (getattr(m, "hzevents", None) or [0, 0, 0])], device=u.device, dtype=u.dtype)
+    near = lambda q, k: hit + (1 - hit) * GAMMA ** (H + k) * q
+    h = torch.maximum(u[..., 1], torch.maximum(near(hz[..., 0], 20), near(hz[..., 1], 50)))
+    return torch.stack([torch.maximum(u[..., 0], fade), h, torch.maximum(u[..., 2], GAMMA ** (H + 50) * hz[..., 2]), u[..., 3]], -1)
+
+
+def price(m, pd):
+    ph = pd * float(m.p_dh or 0.0)
+    tm = getattr(m, "t_ms", None)
+    pm = np.full_like(pd, PX * tm / 10) if tm else pd.copy()
+    pdl = np.maximum(pm * float(getattr(m, "p_md", None) or 0.0), ph)
+    on = np.array([float(x > 0) for x in (getattr(m, "events", None) or [1, 1, 0, 0])], np.float32)
+    return np.stack([pd, ph, -pdl, -pm], 1).astype(np.float32) * on[None]
 
 
 def stamp(path):
@@ -234,14 +251,15 @@ class Scorer:
         return d
 
     def prices(self, name, bel, ids):
+        m = bel.model
         known = [r for r in self.ret if r is not None]
         dflt = float(np.median(known)) if known else self.dret
-        pd = np.array([PX * (self.ret[i] if self.ret[i] is not None else dflt) for i in ids], np.float32)
-        ph = pd * float(bel.model.p_dh or 0.0)
+        P = price(m, np.array([PX * (self.ret[i] if self.ret[i] is not None else dflt) for i in ids], np.float32))
         if name not in self.priced:
             self.priced.add(name)
-            self.log({"kind": "price", "model": name, "path": str(bel.path), "tick": int(self.tick), "p_dh": bel.model.p_dh, "ret_known": len(known), "ret_default": dflt, "P_d": float(np.median(pd)), "P_h": float(np.median(ph))})
-        return pd, ph
+            self.log({"kind": "price", "model": name, "path": str(bel.path), "tick": int(self.tick), "p_dh": m.p_dh, "p_md": getattr(m, "p_md", None), "t_ms": getattr(m, "t_ms", None), "events": getattr(m, "events", None), "hzevents": getattr(m, "hzevents", None),
+                      "ret_known": len(known), "ret_default": dflt, "P_d": float(np.median(P[:, 0])), "P_h": float(np.median(P[:, 1])), "P_dl": float(np.median(P[:, 2])), "P_m": float(np.median(P[:, 3]))})
+        return P
 
     def risk(self, idx, tok3, prev, foot3, futs, d):
         for arm, name, bel in (("V", "live", self.live), ("W", "control", self.ctl)):
@@ -249,14 +267,13 @@ class Scorer:
             if not J or bel is None or bel.model is None:
                 continue
             ids, dev = [idx[j] for j in J], d.device
-            pd, ph = self.prices(name, bel, ids)
-            if not (pd.any() or ph.any()):
+            P = self.prices(name, bel, ids)
+            if not P.any():
                 continue
             jt = torch.as_tensor(J, device=dev)
             with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=futs.is_cuda):
                 out = bel.model.predict(tok3[jt], prev[jt], foot3[jt], futs[jt], bel.state(ids, dev))
-            u = out["u"].float()
-            r = torch.as_tensor(pd, device=dev)[:, None] * (out["fade"].float().amax(-1) + G20 * u[..., 0]) + torch.as_tensor(ph, device=dev)[:, None] * (out["hit"].float().amax(-1) + G20 * u[..., 1])
+            r = (torch.as_tensor(P, device=dev)[:, None] * worth({k: v.float() for k, v in out.items() if k in ("u", "hz", "hit", "fade")}, bel.model)).sum(-1)
             d[jt] = d[jt] + r.to(d.dtype)
             self.stats["risk_plans"] += len(J)
         return d

@@ -214,8 +214,8 @@ def test_progress_value_head_predict_and_old_checkpoints(tmp_path):
         e = m.embed(tok3, prev, foot3)
         s0 = m.start(e, torch.zeros(B, m.hb))
         h = m.roll(s0[:, None].expand(-1, S, -1).reshape(B * S, -1), futs.flatten(0, 1))
-        want = torch.sigmoid(m.value(h[:, -1], g[:, None].expand(-1, S, -1).reshape(B * S, -1))).view(B, S)
-    assert torch.allclose(out["pv"], want, atol=1e-6) and m.value(s0, g).shape == (B,)
+        want = torch.sigmoid(m.progress(h[:, -1], g[:, None].expand(-1, S, -1).reshape(B * S, -1))).view(B, S)
+    assert torch.allclose(out["pv"], want, atol=1e-6) and m.progress(s0, g).shape == (B,)
     sd = {k: v for k, v in m.state_dict().items() if not k.startswith("pv.")}
     torch.save({"crl": sd, "factors": FACT, "belief": True}, tmp_path / "old.pt")
     old = CRL.load(tmp_path / "old.pt")
@@ -354,18 +354,18 @@ def test_death_time_moves_to_the_last_hit_and_td_stops_at_death_and_exit(tmp_pat
     s = Source(evstore(tmp_path))
     assert np.flatnonzero(s.dt[:, 0]).tolist() == [50] and np.flatnonzero(s.dt[:, 2]).tolist() == [99] and np.flatnonzero(s.dt[:, 3]).tolist() == [135]
     k, y = s.utarget(35, 0)
-    assert k.tolist() == [1, 1] and y.tolist() == [1.0, 1.0]
+    assert k.tolist() == [1, 1, 0, 0] and y.tolist() == [1.0, 1.0, 0.0, 0.0]
     k, y = s.utarget(10, 0)
-    assert k.tolist() == [2, 2] and y.tolist() == [0.0, 0.0]
+    assert k.tolist() == [2, 2, 0, 0] and y.tolist() == [0.0, 0.0, 0.0, 0.0]
     k, y = s.utarget(55, 0)
-    assert k.tolist() == [1, 1] and y.tolist() == [0.0, 0.0]
+    assert k.tolist() == [1, 1, 0, 0] and y.tolist() == [0.0, 0.0, 0.0, 0.0]
     k, y = s.utarget(75, 1)
-    assert k.tolist() == [1, 1] and y.tolist() == [0.0, 0.0]
+    assert k.tolist() == [1, 1, 0, 0] and y.tolist() == [0.0, 0.0, 0.0, 0.0]
     k, y = s.utarget(85, 1)
-    assert k.tolist() == [2, 1] and y.tolist() == [0.0, 1.0]
+    assert k.tolist() == [2, 1, 0, 0] and y.tolist() == [0.0, 1.0, 0.0, 0.0]
     k, y = s.utarget(85, 2)
-    assert k.tolist() == [1, 1] and y.tolist() == [1.0, 0.0]
-    assert s.utarget(190, 0)[0].tolist() == [0, 0]
+    assert k.tolist() == [1, 1, 0, 0] and y.tolist() == [1.0, 0.0, 0.0, 0.0]
+    assert s.utarget(190, 0)[0].tolist() == [0, 0, 0, 0]
     assert s.dh == (7, 6)
     r, b = s.ev["death"]
     assert sorted(zip(r.tolist(), b.tolist())) == [(50, 0), (99, 2), (135, 3)]
@@ -386,7 +386,7 @@ def test_shuffle_rolls_only_the_outcomes_and_keeps_their_counts(tmp_path):
 class Const(torch.nn.Module):
     def forward(self, x):
         self.x = x
-        return torch.full((len(x), 2), 0.7)
+        return torch.full((len(x), 4), 0.7)
 
 
 def test_u_loss_bootstraps_from_the_target_after_the_chunk(tmp_path):
@@ -417,7 +417,7 @@ def test_u_loss_bootstraps_from_the_target_after_the_chunk(tmp_path):
     g = torch.autograd.grad(l["u"], [p for k, p in m.named_parameters() if k.startswith("u.")])
     assert all(torch.isfinite(x).all() and x.abs().sum() > 0 for x in g)
     out = m.eval().predict(bt["tok"][:2, :3], torch.zeros(2, 2, 9, dtype=torch.long), bt["foot"][:2, :3], torch.zeros(2, 5, 20, 9, dtype=torch.long))
-    assert out["u"].shape == (2, 5, 2)
+    assert out["u"].shape == (2, 5, 4) and out["hz"].shape == (2, 5, 3) and torch.isfinite(l["hz"])
 
 
 def test_refresh_adds_store_roots_that_appear_after_start(tmp_path):
@@ -428,3 +428,94 @@ def test_refresh_adds_store_roots_that_appear_after_start(tmp_path):
     got = w.refresh([a, b, tmp_path / "x3/store"])
     assert list(got) == [str(b)] and len(w.src) == 2 and str(tmp_path / "x3/store") in w.skipped
     assert w.refresh([a, b]) == {}
+
+
+def test_dealt_and_milestone_are_sensed_targets_with_horizons_and_are_rolled_by_the_shuffle(tmp_path):
+    st = evstore(tmp_path / "a", R=300)
+    ev = np.fromfile(st / "ev.bin", np.uint8).reshape(300, 6)
+    ev[70, 4] |= 128
+    ev[200, 4] |= 128
+    ev.tofile(st / "ev.bin")
+    ms = np.zeros((300, 6), np.uint8)
+    ms[100, 4] = 1
+    ms.tofile(st / "ms.bin")
+    s = Source(st)
+    assert s.sensed.tolist() == [True, True, True, True] and s.count == [3, 7, 2, 1] and s.dm == (2, 1) and s.tm == [100]
+    k, y = s.utarget(55, 4)
+    assert k.tolist() == [2, 2, 1, 2] and y.tolist() == [0.0, 0.0, 1.0, 0.0]
+    k, y = s.utarget(85, 4)
+    assert k.tolist() == [2, 2, 2, 1] and y.tolist() == [0.0, 0.0, 0.0, 1.0]
+    assert s.within(45, 4, 2, 20, 40) is True and s.within(55, 4, 2, 20, 40) is False and s.within(25, 4, 2, 20, 40) is False
+    k, y = s.htarget(25, 4)
+    assert k.tolist() == [1, 1, 1] and y.tolist() == [0.0, 0.0, 1.0]
+    k, y = s.htarget(25, 0)
+    assert y.tolist() == [1.0, 1.0, 0.0]
+    k, y = s.htarget(45, 0)
+    assert k.tolist() == [1, 1, 1] and y.tolist() == [0.0, 0.0, 0.0]
+    assert s.htarget(290, 0)[0].tolist() == [0, 0, 0]
+    r = Source(st, shuffle=3)
+    assert r.dealt.sum() == s.dealt.sum() and r.ms.sum() == s.ms.sum() and not np.array_equal(r.dealt, s.dealt) and not np.array_equal(r.ms, s.ms)
+    (st / "ms.bin").unlink()
+    ev[:] &= 127
+    ev.tofile(st / "ev.bin")
+    s = Source(st)
+    assert s.sensed.tolist() == [True, True, False, False] and s.utarget(55, 4)[0].tolist()[2:] == [0, 0] and s.htarget(25, 4)[0].tolist() == [1, 1, 0]
+    w = Windows([st], ctx=12, warm=4, anchors=4, seed=5, threads=2)
+    bt = w.batch(4)
+    assert bt["hk"].shape == (4, 4, 3) and bt["uk"].shape == (4, 4, 4) and (bt["uk"][..., 2:] == 0).all()
+    m = CRL(FACT).train()
+    l = losses(m, bt)
+    assert torch.isfinite(l["hz"]) and all(x.abs().sum() > 0 for x in torch.autograd.grad(l["hz"], [p for k, p in m.named_parameters() if k.startswith("hz.")]))
+
+
+def test_an_old_two_outcome_checkpoint_grows_to_four_and_only_trained_outputs_count(tmp_path):
+    from couch.agent.crl import fit
+    torch.manual_seed(0)
+    m = CRL(FACT)
+    sd = {k: (v[:2] if k in ("u.2.weight", "u.2.bias") else v) for k, v in m.state_dict().items() if not k.startswith("hz.")}
+    torch.save({"crl": sd, "factors": FACT, "belief": True, "p_dh": 0.1}, tmp_path / "old.pt")
+    a = CRL.load(tmp_path / "old.pt")
+    assert torch.equal(a.u[2].weight[:2], m.u[2].weight[:2]) and a.u[2].weight.shape == (4, 256) and a.events == [1, 1, 0, 0] and a.hzevents == [0, 0, 0] and a.p_dh == 0.1
+    torch.save({"crl": {k: v for k, v in sd.items() if not k.startswith("u.")}, "factors": FACT, "belief": True}, tmp_path / "nou.pt")
+    assert CRL.load(tmp_path / "nou.pt").events == [0, 0, 0, 0]
+    a.events, a.hzevents, a.t_ms, a.p_md = [3, 4, 5, 6], [4, 4, 5], 900.0, 0.2
+    a.save(tmp_path / "new.pt")
+    b = CRL.load(tmp_path / "new.pt")
+    assert b.events == [3, 4, 5, 6] and b.hzevents == [4, 4, 5] and b.t_ms == 900.0 and b.p_md == 0.2
+    out, grown = fit({"x": torch.ones(2, 3)}, {"x": torch.zeros(4, 3)})
+    assert grown == ["x"] and out["x"][:2].eq(1).all() and out["x"][2:].eq(0).all()
+    e = torch.zeros(2, 256)
+    assert a.value(e, torch.zeros(2, 512)).shape == (2, 4) and a.horizon(e, torch.zeros(2, 512)).shape == (2, 3)
+
+
+def test_head_gate_scores_executed_against_foreign_chunks_on_held_out_forced_rows(tmp_path, monkeypatch):
+    import importlib.util
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+    spec = importlib.util.spec_from_file_location("crl_vgate", Path(__file__).resolve().parents[2] / "scripts/crl_vgate.py")
+    vg = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vg)
+    st = evstore(tmp_path / "x", R=420)
+    ev = np.fromfile(st / "ev.bin", np.uint8).reshape(420, 6)
+    ev[[175, 205, 240], 5] |= 1
+    ev.tofile(st / "ev.bin")
+    rows = list(range(160, 240, 6))
+    with open(tmp_path / "x/experiments.jsonl", "w") as fh:
+        fh.writelines(json.dumps({"kind": "forced", "env": 5, "tick": 1000 + r}) + "\n" for r in rows)
+        fh.write(json.dumps({"kind": "forced", "env": 4, "tick": 1170}) + "\n")
+    monkeypatch.setattr(vg, "RUNS", tmp_path)
+    torch.manual_seed(1)
+    models = {"F": CRL(FACT).eval(), "Fs": CRL(FACT).eval()}
+    for m in models.values():
+        m.events, m.hzevents, m.p_dh, m.p_md, m.t_ms = [1, 1, 0, 0], [1, 1, 0], 0.5, 0.0, None
+    rec, info = vg.head_gate(models, ["x"], torch.device("cpu"), 0)
+    assert info["x"]["rows"] == len(rows) == len(rec) and all(r["b"] == 5 for r in rec)
+    s = Source(st)
+    assert [r["y"][0] for r in rec] == [s.within(t, 5, 1, 0, 20) for t in rows] and any(r["y"][0] for r in rec)
+    assert rec[0]["F"].shape == (2, len(vg.HEADS)) and not np.allclose(rec[0]["F"][0], rec[0]["F"][1])
+    x = np.array([[r, 5] for r in rows])
+    p = vg.predict_rows(models, s, x, x, torch.device("cpu"))
+    assert np.allclose(p["F"][:, 0], p["F"][:, 1])
+    rep = vg.head_report(rec, models)
+    assert rep["hit"]["n"] == len(rows) and rep["hit"]["positives"] == sum(r["y"][0] for r in rec) and 0 <= rep["hit"]["F"]["exec"] <= 1 and rep["u_dealt"]["n"] == 0
