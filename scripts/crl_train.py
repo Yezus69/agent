@@ -36,6 +36,7 @@ def main():
     ap.add_argument("--shuffle-outcomes", type=int, default=0, help="1: lineage Fs, every store's outcome bits (hit, death, exit, dealt, milestone) are rolled per body by a seeded offset in [R/3, 2R/3]; same windows, same compute")
     ap.add_argument("--prop-arms", default="V", help="comma list of crl arms (<run>/crl_arms.json) whose planned rows (not FORCED/XP) train the proposal head on the executed chunk with the plan's goal; F takes V, its twin Fs takes W")
     ap.add_argument("--imagined", default="", help="scripts/imagine.py output of this lineage (imagined_<name>.bin): its agreed solutions train the proposal head at their rows, weighted by agreement; re-read when it changes")
+    ap.add_argument("--ms-gate", default="", help="path of an admission file: until it exists the checkpoint carries t_ms None, so the scorer prices milestones 0 while the head keeps training")
     ap.add_argument("--arrive-milestone", type=int, default=1, help="1: a verified chain advance (ev ARRIVE, chain.jsonl advance why=verified) is a milestone positive at its row for u and the price; Fs rolls it with the other outcomes")
     ap.add_argument("--reinit", default="", help="comma list of heads re-initialised after loading: fade (ev row 3), u, hz")
     a = ap.parse_args()
@@ -90,7 +91,7 @@ def main():
         m.hzevents = [m.events[e] for e, _ in HZ]
         n, f = (sum(s.dm[i] for s in win.src) for i in (0, 1))
         m.p_md, tm = f / n if n else 0.0, [t for s in win.src for t in s.tm]
-        m.t_ms = float(np.median(tm)) if tm else None
+        m.t_ms = float(np.median(tm)) if tm and (not a.ms_gate or os.path.exists(a.ms_gate)) else None
         m.props = sum(s.props for s in win.src)
         return pdh()
 
