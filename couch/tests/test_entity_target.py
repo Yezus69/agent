@@ -77,6 +77,9 @@ def test_load_keeps_entity_and_on_and_drops_bad_ones(tmp_path):
     p.write_text(json.dumps(c))
     _, wps, _, _ = load(p, BUTTONS, FACTORS)
     assert [(w["entity"], w["on"]) for w in wps] == [(2, "side"), (None, "near"), (2, "top")]
+    for w, c0 in zip(wps, c["waypoints"]):
+        last = next((q["buttons"] for q in reversed(c0.get("program") or []) if q.get("buttons")), [])
+        assert w["strike"] == list(c0.get("strike") or last)
 
 
 def test_tracked_entity_replaces_student_goal_and_untracked_falls_back(tmp_path):
@@ -141,6 +144,8 @@ def test_contact_geometry():
     assert contact(np.array([117.0, 128, 12, 24]), None, True, b, "side")[0]
     assert not contact(np.array([125.0, 128, 12, 24]), None, True, b, "side")[0]
     assert contact(np.array([125.0, 128, 12, 24]), None, True, b, "near")[0]
+    assert not contact(np.array([117.0, 160, 12, 24]), None, True, b, "side")[0]
+    assert not contact(np.array([117.0, 128, 12, 24]), np.array([117.0, 175.0]), True, b, "near")[0]
     assert contact(None, np.array([100.0, 105.0]), True, b, "top")[0]
     assert not contact(None, np.array([100.0, 135.0]), True, b, "top")[0]
     assert not contact(None, np.array([100.0, 105.0]), False, b, "top")[0]

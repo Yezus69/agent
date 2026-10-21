@@ -25,7 +25,7 @@ EFFECT = ("These are three frames of a video game in time order: frame 1 just be
           "(the character, other characters or creatures, objects; not the camera). yes only if the expected thing visibly happens in frame 2 or 3; no if it "
           "does not, or if you cannot tell.")
 ID, CLS, EX, EY, EW, EH, EVX, EVY, EAGE, ECONF, EVIS = range(11)
-AVATAR, TOP, BAND, SIDE, WIDE, STAY, ENEAR, AW, AH = 1, 0.2, 0.45, 0.25, 1.0, 3, 24.0, 12.0, 24.0
+AVATAR, TOP, BAND, SIDE, WIDE, STAY, ENEAR, AW, AH, BASE = 1, 0.2, 0.45, 0.25, 1.0, 3, 24.0, 12.0, 24.0, 0.25
 EFFECTS = {"type": "object", "properties": {"seen": {"type": "string", "maxLength": 240}, "yes": {"type": "boolean"}}, "required": ["seen", "yes"], "additionalProperties": False}
 
 
@@ -55,7 +55,8 @@ def load(path, buttons, factors):
         pads, reps = compiled(w.get("program"), w.get("cycles"), buttons, factors)
         arms = list(dict.fromkeys([w["phrase"]] + [v for v in w.get("variants") or [] if v]))[:4]
         out.append({"id": str(w["id"]), "arms": arms, "expect": w.get("expect", ""), "milestone": bool(w.get("milestone")), "pads": pads, "cycles": reps, "timeout": int(10 * min(60.0, max(20.0, float(w.get("timeout_s") or 45)))),
-                    "entity": int(w["entity"]) if w.get("entity") is not None and int(w["entity"]) > AVATAR else None, "on": w.get("on") if w.get("on") in ("top", "side", "near") else "near"})
+                    "entity": int(w["entity"]) if w.get("entity") is not None and int(w["entity"]) > AVATAR else None, "on": w.get("on") if w.get("on") in ("top", "side", "near") else "near",
+                    "strike": list(w.get("strike") or next((p["buttons"] for p in reversed(w.get("program") or []) if p.get("buttons")), []))})
     pads = program(c.get("restart") or [], list(buttons), list(factors))
     return c.get("objective", ""), out, pads if len(pads) else None, trials(c, {w["id"] for w in out}, buttons, factors)
 
@@ -72,7 +73,8 @@ def contact(a, feet, ground, b, on):
     if on == "top":
         d = float(np.hypot(feet[0] - aim(b, on)[0], feet[1] - aim(b, on)[1])) if feet is not None else np.inf
         return feet is not None and ground and abs(feet[0] - b[0]) <= b[2] / 2 and b[1] - b[3] / 2 <= feet[1] <= b[1] - b[3] / 2 + BAND * b[3], d
-    d = gap(a, b)
+    y = feet[1] if feet is not None else a[1] + a[3] / 2
+    d = gap(a, b) + max(0.0, abs(y - b[1] - b[3] / 2) - BASE * b[3])
     return d <= (SIDE if on == "side" else WIDE) * min(b[2], b[3]) + 2, d
 
 
@@ -283,7 +285,7 @@ class ChainPointer:
             return None
         w = self.wps[self.k[i]]
         R = self.ret(w["id"])
-        return {"id": w["id"], "k": int(self.k[i]), "phrase": w["arms"][self.v[i]], "pads": w["pads"], "cycles": w["cycles"], "expect": w["expect"], "milestone": w["milestone"], "ret": None if R is None else R / 10, "entity": w["entity"], "on": w["on"]}
+        return {"id": w["id"], "k": int(self.k[i]), "phrase": w["arms"][self.v[i]], "pads": w["pads"], "cycles": w["cycles"], "expect": w["expect"], "milestone": w["milestone"], "ret": None if R is None else R / 10, "entity": w["entity"], "on": w["on"], "strike": w["strike"]}
 
     def prime(self, paths):
         if not self.timed and paths:
