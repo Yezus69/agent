@@ -22,6 +22,9 @@ SCALE = torch.linspace(8, 60, H)[list(Store.SLOTS)]
 SKIP = ("scratch", "build", "fixture", "probe", "smoke", "cells")
 HELD = (7, 13, 19, 26, 31, 38, 42, 47)
 IMG = np.dtype([("root", "<u4"), ("row", "<i4"), ("body", "<i2"), ("chunk", "i1", (H, 9)), ("weight", "<f2")])
+ENT = np.dtype([("id", "u1"), ("cls", "u1"), ("x", "<f2"), ("y", "<f2"), ("w", "<f2"), ("h", "<f2"), ("vx", "<f2"), ("vy", "<f2"), ("age", "<u2"), ("conf", "<f2"), ("vis", "u1"), ("pad", "u1")])
+KIND = {"avatar": 1, "enemy": 2, "object": 3, "pickup": 4}
+NE, EF, ER = 4, 16, 50
 MAPROW = np.dtype([("tick", "<i4"), ("body", "<i2"), ("map", "<i2")])
 GAMMA = 0.995
 HIT, DEATH, EXIT, BACK, DH = 1, 2, 16, 150, 600
@@ -107,6 +110,63 @@ def scene(t0, tk, f0, fk):
     return d - torch.nan_to_num(med), keep
 
 
+def entarr(rec):
+    return np.stack([rec[k].astype(np.float32) for k in ENT.names[:11]], -1)
+
+
+def entsel(ent):
+    on = ent[..., 0] > 0
+    av = on & (ent[..., 1] == 1)
+    ai, has = av.float().argmax(-1), av.any(-1)
+    a = ent.gather(-2, ai[..., None, None].expand(*ai.shape, 1, ent.shape[-1]))[..., 0, :]
+    ax, ay = torch.where(has, a[..., 2], 160.0), torch.where(has, a[..., 3], 120.0)
+    d = torch.where(on & ~av, torch.hypot(ent[..., 2] - ax[..., None], ent[..., 3] - ay[..., None]), torch.inf)
+    dn, ni = d.sort(-1)
+    return ai, has, ni[..., :NE], torch.isfinite(dn[..., :NE]), ax, ay
+
+
+def slotf(s, ax, ay):
+    ax, ay = ax[..., None, None], ay[..., None, None]
+    cls = F.one_hot((s[..., 1].long() - 1).clamp(0, 3), 4).to(s.dtype)
+    return torch.cat([torch.ones_like(s[..., :1]), s[..., 10:11], (s[..., 2:3] - ax) / 160, (s[..., 3:4] - ay) / 120, s[..., 2:3] / 160 - 1, s[..., 3:4] / 120 - 1, s[..., 4:5] / 160, s[..., 5:6] / 120, s[..., 6:8] / 8, s[..., 8:9].clamp(max=300) / 300, s[..., 9:10], cls], -1)
+
+
+def entfeat(ent):
+    ent = ent.float()
+    ai, has, ni, nok, ax, ay = entsel(ent)
+    idx, ok = torch.cat([ai[..., None], ni], -1), torch.cat([has[..., None], nok], -1)
+    f = slotf(ent.gather(-2, idx[..., None].expand(*idx.shape, ent.shape[-1])), ax, ay) * ok[..., None]
+    return f, idx, ok
+
+
+class Ent(nn.Module):
+    def __init__(self, w=256, hb=512, hid=256):
+        super().__init__()
+        self.inp = mlp((NE + 1) * EF, 256, w)
+        self.net = mlp(w + hb + 2 * EF + len(OK), hid, 5)
+        nn.init.zeros_(self.inp[-1].weight)
+        nn.init.zeros_(self.inp[-1].bias)
+
+    def embed(self, ent):
+        return self.inp(entfeat(ent)[0].flatten(-2))
+
+    def forward(self, hk, b, sf, af, ki):
+        dt = hk.dtype
+        return self.net(torch.cat([hk, b.to(dt), sf.to(dt), af.to(dt), F.one_hot(ki, len(OK)).to(dt)], -1))
+
+
+def ent_rows(m, h, b, ent):
+    f, idx, ok = entfeat(ent)
+    N, T = len(h), h.shape[1]
+    kk = torch.tensor([min(k, T) - 1 for k in OK], device=h.device)
+    hk = h[:, kk][:, None].expand(-1, NE, -1, -1)
+    sf = f[:, 1:, None].expand(-1, -1, len(OK), -1)
+    af = f[:, :1, None].expand(-1, NE, len(OK), -1)
+    ki = torch.arange(len(OK), device=h.device).expand(N, NE, -1)
+    o = m.enth(hk, b[:, None, None].expand(-1, NE, len(OK), -1), sf, af, ki).float()
+    return o, idx[:, 1:], ok[:, 1:]
+
+
 class Opp(nn.Module):
     def __init__(self, w=256, hb=512, g=128, hid=256, D=64, mem=0):
         super().__init__()
@@ -156,12 +216,15 @@ class CRL(nn.Module):
             self.prop = Prop(factors, w)
         with torch.random.fork_rng(devices=[]):
             self.opp = Opp(w, hb, mem=mem)
+        with torch.random.fork_rng(devices=[]):
+            self.enth = Ent(w, hb)
         self.register_buffer("mu", torch.zeros(len(KS), 768))
         self.register_buffer("sd", torch.ones(len(KS), 768))
         self.register_buffer("start_pad", torch.tensor([factors[0] // 2] + [0] * (len(factors) - 1)))
 
-    def embed(self, tok3, prev, foot3):
-        return self.dyn.init(tok3, torch.cat([onehot(prev[:, 0], self.factors), onehot(prev[:, 1], self.factors)], -1), foot3)
+    def embed(self, tok3, prev, foot3, ent=None):
+        e = self.dyn.init(tok3, torch.cat([onehot(prev[:, 0], self.factors), onehot(prev[:, 1], self.factors)], -1), foot3)
+        return e if ent is None else e + self.enth.embed(ent).to(e.dtype)
 
     def track(self, e, pad, b=None):
         if not self.belief:
@@ -199,17 +262,17 @@ class CRL(nn.Module):
         prev = torch.stack([torch.where(f1[..., None], sp, take(pad, p)), torch.where(f2[..., None], sp, take(pad, p + 1))], -2)
         return take(tok, ix), take(torch.nan_to_num(foot), ix), prev
 
-    def context(self, tok, foot, pad, flag, p=None):
+    def context(self, tok, foot, pad, flag, p=None, ent=None):
         W, P = tok.shape[0], tok.shape[1] - 2
         p = torch.arange(P, device=tok.device)[None].expand(W, -1) if p is None else p
         tok3, foot3, prev = self.inputs(tok, foot, pad, flag, p)
-        e = self.embed(tok3.flatten(0, 1), prev.flatten(0, 1).long(), foot3.flatten(0, 1)).view(*p.shape, -1)
+        e = self.embed(tok3.flatten(0, 1), prev.flatten(0, 1).long(), foot3.flatten(0, 1), None if ent is None else take(ent, p + 2).flatten(0, 1)).view(*p.shape, -1)
         return e, self.track(e, take(pad, p + 2).long())
 
     @torch.no_grad()
-    def predict(self, tok3, prev, foot3, futs, b=None, goal=None):
+    def predict(self, tok3, prev, foot3, futs, b=None, goal=None, ent=None):
         B, S, T = futs.shape[:3]
-        e = self.embed(tok3, prev, foot3)
+        e = self.embed(tok3, prev, foot3, ent)
         b = torch.zeros(B, self.hb, device=e.device) if b is None else b
         s0 = self.start(e, b)[:, None].expand(-1, S, -1).reshape(B * S, -1)
         h = self.roll(s0, futs.flatten(0, 1))
@@ -218,6 +281,10 @@ class CRL(nn.Module):
         o, ev = o.view(B, S, T, 3), ev.view(B, S, T, 5)
         out = {"u": self.value(h[:, -1], bs).view(B, S, -1), "hz": self.horizon(h[:, -1], bs).view(B, S, -1), "pix": foot3[:, -1, None, None, :2] + o[..., :2], "sup": torch.sigmoid(o[..., 2]), "saw": ev[..., :3].softmax(-1), "fade": torch.sigmoid(ev[..., 3]),
                "hit": torch.sigmoid(ev[..., 4]), "lat": lat.view(B, S, len(KS), -1), "q": torch.sigmoid(q).view(B, S, 2), "v": torch.sigmoid(v), "e": e}
+        if ent is not None:
+            o, idx, ok = ent_rows(self, h, bs, ent[:, None].expand(-1, S, -1, -1).reshape(B * S, *ent.shape[1:]))
+            cur = ent.float().gather(1, idx.view(B, S, NE)[:, 0, :, None].expand(-1, -1, ent.shape[-1]))
+            out |= {"ent_slot": idx.view(B, S, NE)[:, 0], "ent_ok": ok.view(B, S, NE)[:, 0], "ent_xy": cur[:, None, :, None, 2:4] + 50 * o[..., :2].view(B, S, NE, len(OK), 2), "ent_c": torch.sigmoid(o[..., 4]).view(B, S, NE, len(OK))}
         if goal is not None:
             out["pv"] = torch.sigmoid(self.progress(h[:, -1], goal[:, None].expand(-1, S, -1).reshape(B * S, -1))).view(B, S)
         return out
@@ -236,7 +303,7 @@ class CRL(nn.Module):
         if not ens and not all(k in sd for k in own if k.startswith("ens.")):
             m.ens, sd = None, {k: v for k, v in sd.items() if not k.startswith("ens.")}
         miss = m.load_state_dict(sd, strict=False).missing_keys
-        if any(not k.startswith(("ens.", "pv.", "u.", "hz.", "prop.", "opp.")) for k in miss):
+        if any(not k.startswith(("ens.", "pv.", "u.", "hz.", "prop.", "opp.", "enth.")) for k in miss):
             raise KeyError(f"{path} lacks {miss}")
         stamp(m, s, miss)
         return m.eval()
@@ -321,15 +388,15 @@ class Prop(nn.Module):
 
 
 def losses(m, bt, diag=None, pvt=None, ut=None):
-    tok, foot, pad, flag, pos = bt["tok"], bt["foot"], bt["pad"], bt["flag"], bt["pos"]
+    tok, foot, pad, flag, pos, ent = bt["tok"], bt["foot"], bt["pad"], bt["flag"], bt["pos"], bt.get("ent")
     W, A = pos.shape
     P, pv = tok.shape[1] - 2 - H, "pk" in bt
     if m.belief:
         k = P + 2 + H
-        e, b = m.context(tok[:, :k], foot[:, :k], pad[:, :k], flag[:, :k])
+        e, b = m.context(tok[:, :k], foot[:, :k], pad[:, :k], flag[:, :k], ent=None if ent is None else ent[:, :k])
         ea, ba = take(e, pos), take(b, pos - 1)
     else:
-        ea, _ = m.context(tok, foot, pad, flag, pos)
+        ea, _ = m.context(tok, foot, pad, flag, pos, ent=ent)
         ba = torch.zeros(W, A, m.hb, device=tok.device, dtype=ea.dtype)
     ea, ba = ea.flatten(0, 1), ba.flatten(0, 1)
     j = (pos[..., None] + 2 + torch.arange(H + 1, device=tok.device)).flatten(0, 1)
@@ -388,7 +455,7 @@ def losses(m, bt, diag=None, pvt=None, ut=None):
         r = m.dyn.reach(hsg, psi[:, None].expand(-1, H + 1, -1)).float()
         l["reach"] = -(twohot(tgt.flatten(), m.dyn.bins).view(len(kk), H + 1, -1) * r.log_softmax(-1)).sum(-1).mean()
     with torch.no_grad():
-        eh, bh = (take(e, pos + H).flatten(0, 1), take(b, pos + H - 1).flatten(0, 1)) if m.belief else (m.context(tok, foot, pad, flag, pos + H)[0].flatten(0, 1), ba)
+        eh, bh = (take(e, pos + H).flatten(0, 1), take(b, pos + H - 1).flatten(0, 1)) if m.belief else (m.context(tok, foot, pad, flag, pos + H, ent=ent)[0].flatten(0, 1), ba)
         sh = m.start(eh, bh)
         uk = bt["uk"].flatten(0, 1)
         uy = torch.where(uk == 2, torch.sigmoid(m.risk(sh, bh, ut).float()) * GAMMA ** H, bt["uy"].flatten(0, 1).float())
@@ -405,6 +472,8 @@ def losses(m, bt, diag=None, pvt=None, ut=None):
         bce = lambda s: (F.binary_cross_entropy_with_logits(m.progress(s, g).float(), y, reduction="none") * mk).sum() / mk.sum().clamp_min(1)
         l["pv"], l["pv0"] = bce(h[:, -1]), bce(s0)
     l["opp"], l["opp_m"] = opp_loss(m, h, ba, tok, foot, flag, pos)
+    if ent is not None:
+        l["ent"], l["ent_c"] = ent_loss(m, h, ba, take(ent, pos + 2).flatten(0, 1), bt["ey"].flatten(0, 1), bt["em"].flatten(0, 1), bt["ec"].flatten(0, 1), bt["ecm"].flatten(0, 1))
     if "pw" in bt:
         pw = bt["pw"].flatten(0, 1).float()
         k = pw > 0
@@ -414,6 +483,16 @@ def losses(m, bt, diag=None, pvt=None, ut=None):
             st, bb = m.prop.logp(s0.detach()[k].float(), g, bt["pf"].flatten(0, 1)[k])
             l["prop"] = (-(st.float() + bb.float().sum(-1)).mean(-1) * pw[k]).sum() / pw[k].sum()
     return l
+
+
+def ent_loss(m, h, ba, e0, ey, em, ec, ecm):
+    o, idx, ok = ent_rows(m, h, ba, e0)
+    g = lambda x: x.gather(1, idx.view(*idx.shape, *([1] * (x.dim() - 2))).expand(-1, -1, *x.shape[2:]))
+    ey, em, ec, ecm = g(ey).float(), g(em).float() * ok[..., None], g(ec).float(), g(ecm).float() * ok[..., None]
+    y = torch.cat([ey[..., :2] / 50, ey[..., 2:] / 8], -1)
+    lr = (F.smooth_l1_loss(o[..., :4], y, reduction="none").sum(-1) * em).sum() / em.sum().clamp_min(1)
+    lc = (F.binary_cross_entropy_with_logits(o[..., 4], ec, reduction="none") * ecm).sum() / ecm.sum().clamp_min(1)
+    return lr, lc
 
 
 def opp_loss(m, h, ba, tok, foot, flag, pos):
@@ -691,6 +770,7 @@ class Source:
             self.hit, self.death, self.xit, self.dt = (roll(x, rng) for x in (self.hit, self.death, self.xit, self.dt))
             self.dealt, self.ms = roll(self.dealt, rng), roll(self.ms, rng)
         self.forced = self.experiments()
+        self.entities()
         self.plans(tick)
         self.places(tick)
         self.ustop = self.stop | self.death.astype(bool) | self.xit.astype(bool)
@@ -722,6 +802,11 @@ class Source:
             up[:R - H] = (np.isfinite(dy) & (dy <= -RISE)).any(-1)[:R - H] & (f[:R - H, :, 2] > 0.5) & (c[H:R] - c[:R - H] > 0)
         ev["raised"] = np.nonzero(up)
         ev["prop"] = np.nonzero(self.pt[:, tb])
+        eo = np.zeros((R, len(tb)), bool)
+        if self.ent is not None:
+            x = np.asarray(self.ent[:R][:, tb])
+            eo[:len(x)] = ((x["id"] > 0) & (x["cls"] > 1) & (x["vis"] > 0)).any(-1)
+        ev["ent"] = np.nonzero(eo)
         dom = np.zeros((R, len(tb)), np.int8) if self.map is None else np.where(self.bad[:, tb], -1, self.map[:, tb] > 0).astype(np.int8)
         self.cells = [int((dom == d).sum()) for d in (0, 1)]
         ev = {k: (r[dom[r, c] >= 0], c[dom[r, c] >= 0]) for k, (r, c) in ev.items()}
@@ -730,6 +815,47 @@ class Source:
         self.key = {k: np.sort(b.astype(np.int64) * (R + 1) + r) for k, (r, b) in self.ev.items()}
         self.dom = dom
         self.imagine(self.irec)
+
+    def entities(self):
+        self.ent = None
+        for p in (self.root / "ent.bin", self.root / "entities.bin", self.run / "entities.bin"):
+            if p.exists() and p.stat().st_size >= self.n * 8 * ENT.itemsize:
+                self.ent = np.memmap(p, ENT, "r", shape=(p.stat().st_size // (self.n * 8 * ENT.itemsize), self.n, 8))
+                break
+
+    def entwin(self, b, r0, L):
+        out = np.zeros((L, 8, 11), np.float32)
+        if self.ent is not None and r0 < len(self.ent):
+            x = entarr(np.asarray(self.ent[r0:r0 + L, b]))
+            out[:len(x)] = x
+        return out
+
+    def etarget(self, t, b):
+        K = len(OK)
+        ey, em, ec, ecm = np.zeros((8, K, 4), np.float32), np.zeros((8, K), np.float32), np.zeros((8, K), np.float32), np.zeros((8, K), np.float32)
+        if self.ent is None or t >= len(self.ent):
+            return ey, em, ec, ecm
+        hi = min(t + ER + 1, self.R, len(self.ent))
+        x = entarr(np.asarray(self.ent[t:hi, b]))
+        T, same = len(x), np.cumprod(self.seg[t:hi, b] == self.seg[t, b]).astype(bool)
+        av = (x[..., 0] > 0) & (x[..., 1] == 1)
+        a = x[np.arange(T), av.argmax(1)]
+        ah = av.any(1)
+        for sl in range(8):
+            i, c = x[0, sl, 0], x[0, sl, 1]
+            if i == 0 or c == 1:
+                continue
+            mt = x[..., 0] == i
+            r = x[np.arange(T), mt.argmax(1)]
+            vis = mt.any(1) & (r[:, 10] > 0) & same
+            ov = vis & ah & (np.abs(r[:, 2] - a[:, 2]) < (r[:, 4] + a[:, 4]) / 2) & (np.abs(r[:, 3] - a[:, 3]) < (r[:, 5] + a[:, 5]) / 2)
+            cc = np.maximum.accumulate(ov[1:]) if T > 1 else ov[:0]
+            for q, k in enumerate(OK):
+                if k < T and same[k]:
+                    ec[sl, q], ecm[sl, q] = cc[k - 1], 1
+                    if vis[k]:
+                        ey[sl, q], em[sl, q] = (r[k, 2] - x[0, sl, 2], r[k, 3] - x[0, sl, 3], r[k, 6], r[k, 7]), 1
+        return ey, em, ec, ecm
 
     def plans(self, tick):
         self.pt, self.pg = np.zeros((self.R, self.n), bool), np.zeros((self.R, self.n, 2), np.float32)
@@ -836,8 +962,8 @@ class Source:
 
 
 class Windows:
-    MIX = {"uniform": 0.2, "raised": 0.2, "xp": 0.2, "forced": 0.1, "held": 0.1, "hit": 0.1, "rise": 0.1, "death": 0.05}
-    OFF = {"prop": (0, 0), "imag": (0, 0), "raised": (0, 0), "xp": (0, 0), "forced": (0, 0), "held": (0, 4), "hit": (1, 20), "rise": (1, 20), "place": (0, 0), "death": (1, 20)}
+    MIX = {"uniform": 0.2, "raised": 0.2, "xp": 0.2, "forced": 0.1, "held": 0.1, "hit": 0.1, "rise": 0.1, "death": 0.05, "ent": 0.2}
+    OFF = {"ent": (0, 0), "prop": (0, 0), "imag": (0, 0), "raised": (0, 0), "xp": (0, 0), "forced": (0, 0), "held": (0, 4), "hit": (1, 20), "rise": (1, 20), "place": (0, 0), "death": (1, 20)}
 
     def __init__(self, roots, ctx=150, warm=50, anchors=8, horizon=100, kmax=2560, seed=0, threads=16, hold=6, arm=None, remap=0.5, rwarm=5, place=None, goals=None, shuffle=None, parms=(), imagined=None, arrive=True):
         self.shuffle, self.skipped, self.parms, self.ipath, self.arrive = shuffle, {}, tuple(parms), Path(imagined) if imagined else None, arrive
@@ -941,6 +1067,7 @@ class Windows:
         uk, uy = np.zeros((self.A, len(OUTCOMES)), np.int64), np.zeros((self.A, len(OUTCOMES)), np.float32)
         hk, hy = np.zeros((self.A, len(HZ)), np.int64), np.zeros((self.A, len(HZ)), np.float32)
         pf, pw, pg = np.zeros((self.A, H, len(s.factors)), np.int64), np.zeros(self.A, np.float32), s.pg[tau, b]
+        ey, em, ec, ecm = (np.stack(x) for x in zip(*[s.etarget(int(t), b) for t in tau]))
         for a, t in enumerate(tau):
             x = s.im.get((int(t), b))
             if x is not None:
@@ -970,7 +1097,7 @@ class Windows:
                 pk[a], py[a] = s.target(t, b, pg[a])
             pv = {"g": self.goals[pg - 1], "pk": pk, "py": py}
         pp = {"pf": pf, "pw": pw, "pg": pg} if self.parms or self.ipath else {}
-        return pv | pp | {"tok": tok, "foot": s.foot[sl, b].astype(np.float32), "pad": s.pad[sl, b].astype(np.int64), "flag": s.flag[sl, b].astype(np.int64), "hit": s.hit[sl, b].astype(np.int64),
+        return pv | pp | {"ent": s.entwin(b, r0, L), "ey": ey, "em": em, "ec": ec, "ecm": ecm, "tok": tok, "foot": s.foot[sl, b].astype(np.float32), "pad": s.pad[sl, b].astype(np.int64), "flag": s.flag[sl, b].astype(np.int64), "hit": s.hit[sl, b].astype(np.int64),
                 "dt": s.dt[sl, b].astype(np.int64), "uk": uk, "uy": uy, "hk": hk, "hy": hy, "pos": pos.astype(np.int64), "cat": cat, "raised": raised, "boot": boot(s.sid, b, tau), "y": y, "out": out, "outm": outm, "gk": gk, "tokg": tokg, "footg": footg,
                 "labels": np.array(s.labels), "sense": np.array(s.sense, np.float32), "src": np.array(si), "body": np.array(b), "w0": np.array(w0), "mapped": np.array(s.mapped(w0 - 2, b))}
 

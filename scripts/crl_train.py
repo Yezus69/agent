@@ -13,7 +13,7 @@ import torch
 
 from couch.agent.crl import CHAIN, CRL, HZ, PLACES, Windows, device, fit, goals, losses, stats, stores
 
-WEIGHT = {"foot": 1.0, "sup": 1.0, "saw": 0.5, "fade": 1.0, "hit": 0.5, "lat": 0.25, "q": 0.5, "v": 0.5, "reach": 0.5, "ens": 1.0, "pv": 1.0, "pv0": 1.0, "u": 1.0, "u0": 1.0, "hz": 1.0, "prop": 0.5, "opp": 0.25, "opp_m": 0.5}
+WEIGHT = {"foot": 1.0, "sup": 1.0, "saw": 0.5, "fade": 1.0, "hit": 0.5, "lat": 0.25, "q": 0.5, "v": 0.5, "reach": 0.5, "ens": 1.0, "pv": 1.0, "pv0": 1.0, "u": 1.0, "u0": 1.0, "hz": 1.0, "prop": 0.5, "opp": 0.25, "opp_m": 0.5, "ent": 0.5, "ent_c": 0.5}
 
 
 def main():
@@ -42,7 +42,10 @@ def main():
     ap.add_argument("--opp-mem", type=int, default=0, help="1: the scene head reads a per-cell memory (GRU over each cell's last 4.5 s at 0.5 s steps)")
     ap.add_argument("--every-steps", type=int, default=0, help="also save <name>_s<step>.pt at every multiple of this step count (step-matched comparisons across lineages)")
     ap.add_argument("--until-step", type=int, default=0, help="stop (and save) at this step")
+    ap.add_argument("--stores", default="", help="comma list of store dirs to train on instead of every store under runs/")
+    ap.add_argument("--hold", type=int, default=6, help="bodies b %% hold == hold - 1 are held out of training")
     a = ap.parse_args()
+    roots = (lambda: [Path(x) for x in a.stores.split(",")]) if a.stores else stores
     out, name, dev = Path(a.out), ("t0" if a.twin else "crl") + (f"_{a.name}" if a.name else ""), torch.device(a.dev)
     out.mkdir(parents=True, exist_ok=True)
     if dev.type == "cuda":
@@ -60,7 +63,7 @@ def main():
         ids = [x["id"] for x in json.load(open(a.chain))["waypoints"]]
         assert set(ids) <= set(G), f"goals lack {set(ids) - set(G)}"
         gv = [G[k] for k in ids][:PLACES]
-    win = Windows(stores(), seed=a.seed + 7 * a.twin, arm=a.xp_arm, remap=a.remap_weight, place=a.progress, goals=gv, shuffle=a.seed + 1 if a.shuffle_outcomes else None, parms=[x for x in a.prop_arms.split(",") if x], imagined=a.imagined or None, arrive=bool(a.arrive_milestone))
+    win = Windows(roots(), hold=a.hold, seed=a.seed + 7 * a.twin, arm=a.xp_arm, remap=a.remap_weight, place=a.progress, goals=gv, shuffle=a.seed + 1 if a.shuffle_outcomes else None, parms=[x for x in a.prop_arms.split(",") if x], imagined=a.imagined or None, arrive=bool(a.arrive_milestone))
     factors = win.src[0].factors
     m = CRL.warm(a.dyn, factors, belief=not a.twin, mem=state.get("mem", a.opp_mem) if state is not None and src == ck else a.opp_mem)
     step, grown, miss = 0, [], [k for k in m.state_dict()]
@@ -68,7 +71,7 @@ def main():
         own = m.state_dict()
         sd, grown = fit({k: v for k, v in state["crl"].items() if not k.startswith("ens.") or (k in own and own[k].shape == v.shape)}, own)
         miss = m.load_state_dict(sd, strict=False).missing_keys
-        if any(not k.startswith(("ens.", "pv.", "u.", "hz.", "prop.", "opp.")) for k in miss):
+        if any(not k.startswith(("ens.", "pv.", "u.", "hz.", "prop.", "opp.", "enth.")) for k in miss):
             raise KeyError(f"{src} lacks {miss}")
         step = state["step"]
         miss = miss + grown
@@ -171,7 +174,7 @@ def main():
         if now - indexed >= a.reindex * 60:
             indexed = now
             nf, nh, m.p_dh = tally()
-            w(event="reindex", step=step, time=now, grown=win.refresh(stores()), props=m.props, skipped=win.skipped, cells={str(s.root): s.cells for s in win.src if s.map is not None}, places={str(s.root): int((s.lab >= 0).sum()) for s in win.src if s.lstamp is not None})
+            w(event="reindex", step=step, time=now, grown=win.refresh(roots()), props=m.props, skipped=win.skipped, cells={str(s.root): s.cells for s in win.src if s.map is not None}, places={str(s.root): int((s.lab >= 0).sum()) for s in win.src if s.lstamp is not None})
         if a.every_steps and step % a.every_steps == 0:
             m.save(out / f"{name}_s{step}.pt", step=step, pvt=pvt.state_dict(), ut=ut.state_dict(), **keep)
         if now - saved >= a.save * 60:

@@ -82,6 +82,14 @@ def price(m, pd):
     return np.stack([pd, ph, -pdl, -pm], 1).astype(np.float32) * on[None]
 
 
+def emb(m, tok3, prev, foot3, ent=None):
+    return m.embed(tok3, prev, foot3) if ent is None else m.embed(tok3, prev, foot3, ent)
+
+
+def ek(ent):
+    return {} if ent is None else {"ent": ent}
+
+
 def stamp(path):
     return Path(path).stat().st_mtime if path and Path(path).exists() else None
 
@@ -102,11 +110,11 @@ class Belief:
         self.E, self.P, self.len, self.head = None, None, 0, 0
         self.goals, self.pv = vectors(model, path), None
 
-    def push(self, tok3, prev, foot3, pads):
+    def push(self, tok3, prev, foot3, pads, ent=None):
         if self.model is None:
             return
         with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=tok3.is_cuda):
-            e = self.model.embed(tok3, prev, foot3).float()
+            e = emb(self.model, tok3, prev, foot3, ent).float()
         if self.E is None:
             self.E, self.P = torch.zeros(len(e), self.ctx, e.shape[-1], device=e.device), torch.zeros(len(e), self.ctx, np.asarray(pads).shape[-1], dtype=torch.long, device=e.device)
         self.E[:, self.head], self.P[:, self.head] = e, torch.as_tensor(pads, device=e.device)
@@ -142,6 +150,7 @@ def checksum(futs):
 class Scorer:
     def __init__(self, n, factors, buttons, act, run, seed=0, xp=0.3, arms=("C",), model=None, tick=0, structured=48, ctx=150, path=None, xmodel=None, xpath=None, cmodel=None, cpath=None, ret=60.0, prop=0, phead=None, ptwin=None, timing=(), tk=16, tmargin=0.0, tterms=(0, 1, 2)):
         self.n, self.factors, self.xp, self.tick, self.m, self.run = n, list(factors), xp, tick, structured, Path(run)
+        self.ent = None
         self.live = Belief(model, path, ctx)
         self.xb = self.live if xpath is None or xpath == path else Belief(xmodel, xpath, ctx)
         self.ctl = Belief(cmodel, cpath, ctx) if cpath else None
@@ -242,7 +251,7 @@ class Scorer:
             if J and head is not None:
                 jt, m = torch.as_tensor(J, device=dev), bel.model
                 with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=futs.is_cuda):
-                    s = m.start(m.embed(tok3[jt], prev[jt], foot3[jt]), bel.state([idx[j] for j in J], dev)).float()
+                    s = m.start(emb(m, tok3[jt], prev[jt], foot3[jt], self.E([idx[j] for j in J], dev)), bel.state([idx[j] for j in J], dev)).float()
                 futs[jt, S - 1 - self.prop:S - 1] = head.sample(s, g[jt], self.prop, self.gen[dev]).to(futs.dtype)
                 self.pon[[idx[j] for j in J]] = True
                 self.stats["prop_plans"] += len(J)
@@ -256,10 +265,13 @@ class Scorer:
             self.propose(idx, tok3, prev, foot3, goals, futs)
         return futs
 
-    def predict(self, tok3, prev, foot3, futs, b):
+    def E(self, ids, dev):
+        return None if self.ent is None else torch.as_tensor(self.ent, dtype=torch.float32)[torch.as_tensor(np.asarray(ids), dtype=torch.long)].to(dev)
+
+    def predict(self, tok3, prev, foot3, futs, b, ent=None):
         m, (B, S, T) = self.model, futs.shape[:3]
         with torch.autocast("cuda", torch.bfloat16, enabled=futs.is_cuda):
-            h = m.roll(m.start(m.embed(tok3, prev, foot3), b)[:, None].expand(-1, S, -1).reshape(B * S, -1), futs.flatten(0, 1))
+            h = m.roll(m.start(emb(m, tok3, prev, foot3, ent), b)[:, None].expand(-1, S, -1).reshape(B * S, -1), futs.flatten(0, 1))
             o, ev = m.dyn.out(h).float().view(B, S, T, 3), m.ev(h).float().view(B, S, T, 5)
         return foot3[:, -1, None, None, :2] + o[..., :2], ev[..., :3].softmax(-1)[..., 0]
 
@@ -282,7 +294,7 @@ class Scorer:
             fs = f.clone()
             fs[..., 1:] = f[torch.arange(len(J), device=dev)[:, None], self.perm[jt]][..., 1:]
             f = torch.where(sh[:, None, None, None], fs, f)
-        pix, stand = self.predict(tok3[jt], prev[jt], foot3[jt], f, self.belief([idx[j] for j in J], dev))
+        pix, stand = self.predict(tok3[jt], prev[jt], foot3[jt], f, self.belief([idx[j] for j in J], dev), self.E([idx[j] for j in J], dev))
         g = goals[jt][:, None, None]
         dist = stand * (pix - g).norm(dim=-1) + (1 - stand) * (foot3[jt, -1, None, None, :2] - g).norm(dim=-1)
         ks = torch.tensor(plan.ks, device=dev)
@@ -315,7 +327,7 @@ class Scorer:
         dev, ids = d.device, [idx[j] for j in J]
         jt, g = torch.as_tensor(J, device=dev), torch.stack([self.live.goals[self.wp[i]] for i in ids]).to(dev)
         with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=futs.is_cuda):
-            out = self.model.predict(tok3[jt], prev[jt], foot3[jt], futs[jt], self.belief(ids, dev), goal=g)
+            out = self.model.predict(tok3[jt], prev[jt], foot3[jt], futs[jt], self.belief(ids, dev), goal=g, **ek(self.E(ids, dev)))
         pv = out["pv"].float()
         s = pv - 0.5 * (out["hit"].float().amax(-1) + out["fade"].float().amax(-1))
         d[jt] = -s
@@ -345,7 +357,7 @@ class Scorer:
                 continue
             jt = torch.as_tensor(J, device=dev)
             with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=futs.is_cuda):
-                out = bel.model.predict(tok3[jt], prev[jt], foot3[jt], futs[jt], bel.state(ids, dev))
+                out = bel.model.predict(tok3[jt], prev[jt], foot3[jt], futs[jt], bel.state(ids, dev), **ek(self.E(ids, dev)))
             r = (torch.as_tensor(P, device=dev)[:, None] * worth({k: v.float() for k, v in out.items() if k in ("u", "hz", "hit", "fade")}, bel.model)).sum(-1)
             d[jt] = d[jt] + r.to(d.dtype)
             self.stats["risk_plans"] += len(J)
@@ -413,7 +425,7 @@ class Scorer:
             dl, ci = dl.to(dev).expand(len(J), -1).contiguous(), ci.to(dev).expand(len(J), -1)
             with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=futs.is_cuda):
                 b = bel.state(ids, dev)
-                s0 = m.start(m.embed(tok3[jt], prev[jt], foot3[jt]), b)
+                s0 = m.start(emb(m, tok3[jt], prev[jt], foot3[jt], self.E(ids, dev)), b)
                 c = delayed(m, s0, b, cand[torch.arange(len(J), device=dev)[:, None], ci], dl, foot3[jt, -1, :2].float(), goals[jt].float(), self.prices(name, bel, ids) * self.tterms, self.plan.ks, self.plan.cost)
             hm = torch.as_tensor(held, device=dev)[:, None]
             c = torch.where(hm & (dl > torch.as_tensor(self.hd[ids], device=dev)[:, None]), float("inf"), c)
@@ -449,7 +461,7 @@ class Scorer:
                 s = None
             if s is None:
                 return None, {}
-            out = self.xb.model.predict(tok3, prev, foot3, cand[None], b)
+            out = self.xb.model.predict(tok3, prev, foot3, cand[None], b, **ek(self.E([i], cand.device)))
             g, ks = goal[:, None, None], torch.tensor(self.plan.ks, device=cand.device)
             stand = out["saw"][..., 0]
             dist = stand * (out["pix"] - g).norm(dim=-1) + (1 - stand) * (foot3[:, -1, None, None, :2] - g).norm(dim=-1)
@@ -548,11 +560,12 @@ class Scorer:
             with open(self.run / "prop.bin", "ab") as fh:
                 fh.write(pr.tobytes())
             self.stats["prop_picks"] += len(got)
-        self.live.push(tok3, prev, foot3, pads)
+        ent = self.E(np.arange(self.n), tok3.device)
+        self.live.push(tok3, prev, foot3, pads, ent)
         if self.xb is not self.live:
-            self.xb.push(tok3, prev, foot3, pads)
+            self.xb.push(tok3, prev, foot3, pads, ent)
         if self.ctl is not None:
-            self.ctl.push(tok3, prev, foot3, pads)
+            self.ctl.push(tok3, prev, foot3, pads, ent)
         with open(self.run / "plan.bin", "ab") as fh:
             fh.write(rows.tobytes())
         self.hn[np.asarray(done, bool)] = 0
