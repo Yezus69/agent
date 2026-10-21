@@ -156,6 +156,10 @@ def main():
     ap.add_argument("--prop", type=int, default=0, help="candidates per pool sampled from the proposal head (--prop-head) in place of the last random rows before the warm row; plan.bin flag PROP, the picked proposal goes to <run>/prop.bin; needs --crl; without --prop-head each body samples from its own lineage's head inside the CRL (arm W bodies from --crl-control), trained by crl_train on its arm's planned rows and imagined.bin, hot-reloaded with the model")
     ap.add_argument("--timing", default="", help="crl arms (V,W) whose planner also tries every top --timing-k candidate after a hold of 0/5/10/20/30/50 neutral ticks in the CRL's own rollout (priced cost at the chunk's end + the delay's ticks at the planner's pixel rate); the body holds, replans each tick and may shorten the hold; plan.bin flag WAIT, <run>/timing.bin, experiments.jsonl kind delay what=wait")
     ap.add_argument("--timing-k", type=int, default=16)
+    ap.add_argument("--wm", default="", help="a world-model checkpoint (couch/agent/wm.py; default: the one the --wm-policy was trained on): on the --arm-wm bodies (scorer arm M) its open-loop rollout scores every candidate chunk (goal cost at 5/10/20 ticks + priced hit/death/dealt/milestone + the policy's critic after the chunk, ensemble-pessimistic) in place of the controls model and the CRL; --timing M runs the hold search through the same rollout")
+    ap.add_argument("--wm-policy", default="", help="the world-model actor-critic (scripts/wm_policy.py); its actor fills the --prop proposal rows of arm M bodies; hot-reloaded when the file changes")
+    ap.add_argument("--arm-wm", default="none", help="bodies on the world-model arm M (all|none|even|odd|b,b,..; needed with --wm-policy); the others keep the current hands")
+    ap.add_argument("--wm-beta", type=float, default=1.0, help="arm M: cost + this times the ensemble's disagreement")
     ap.add_argument("--timing-terms", default="death,hit,dealt", help="priced outcomes the hold decision counts (death, hit, dealt, milestone); the milestone head has not passed its chunk-level gate, and at its price (t_ms) its noise alone made the lineage hold on 37%% of rows far from any hit (runs/s4/opp/O2)")
     ap.add_argument("--timing-margin", type=float, default=0.0, help="a hold starts only if it lowers the best cost by more than this")
     ap.add_argument("--ent-price", type=int, default=0, help="1: the priced planner and the timing search add each tracked enemy's predicted contact with the avatar (box overlap along the CRL's predicted feet and the entity's predicted path: the CRL's ent_ahead head, else constant velocity) to the hit risk; a waypoint naming an entity aims at its predicted box (top for on=top)")
@@ -180,8 +184,10 @@ def main():
         raise ValueError("--remap needs the lock-step fleet")
     if not set(a.crl_arms.split(",")) <= {"K", "S", "C", "P", "V", "W"}:
         raise ValueError("--crl-arms takes K, S, C, P, V and W")
-    if a.timing and not (a.crl and set(a.timing.split(",")) <= set(a.crl_arms.split(",")) & {"V", "W"}):
-        raise ValueError("--timing takes V and/or W among --crl-arms and needs --crl")
+    if a.timing and not set(a.timing.split(",")) <= (set(a.crl_arms.split(",")) & {"V", "W"} if a.crl else set()) | ({"M"} if a.wm_policy else set()):
+        raise ValueError("--timing takes V and/or W among --crl-arms (needs --crl) and M (needs --wm-policy)")
+    if bool(a.wm) > bool(a.wm_policy) or (a.wm_policy and a.arm_wm == "none"):
+        raise ValueError("--wm needs --wm-policy, and --wm-policy needs --arm-wm")
     if "W" in a.crl_arms.split(",") and not a.crl_control:
         raise ValueError("arm W needs --crl-control")
     outcome_config = json.loads(Path(a.outcome).read_text()) if a.outcome else None
@@ -346,16 +352,19 @@ def main():
             from couch.adapter.remap import Schedule
             env.remap = route.remap = Schedule(a.envs, round(a.remap * 10), {int(x) for x in a.remap_held.split(",") if x}, run, a.seed, route.t - 2, tuple(1 + buttons.index(b) for b in ("A", "B", "Z")))
         crl = None
-        if a.crl or a.xp:
+        if a.crl or a.xp or a.wm_policy:
             from couch.agent.scorer import Scorer
             from couch.agent.crl import CRL, Prop
-            if a.prop and not a.crl:
-                raise ValueError("--prop needs --crl")
+            from couch.agent.wmp import load as load_wm
+            wm, wpol = load_wm(a.wm or None, a.wm_policy, dev) if a.wm_policy else (None, None)
+            if a.prop and not (a.crl or a.wm_policy):
+                raise ValueError("--prop needs --crl or --wm-policy")
             xpath = a.xp_model or a.crl or None
             crl = Scorer(a.envs, env.factors, buttons, [b for b in buttons if not b.startswith("C_") and b != "START"], run, a.seed, a.xp, tuple(a.crl_arms.split(",")) if a.crl else ("C",), CRL.load(a.crl, dev) if a.crl else None, route.t,
                          path=a.crl or None, xmodel=CRL.load(xpath, dev) if xpath and xpath != a.crl and Path(xpath).exists() else None, xpath=xpath, cmodel=CRL.load(a.crl_control, dev) if a.crl_control else None, cpath=a.crl_control or None, ret=a.crl_ret,
                          prop=a.prop, phead=Prop.load(a.prop_head, dev) if a.prop and a.prop_head else None, ptwin=Prop.load(a.prop_twin, dev) if a.prop and a.prop_twin else None,
-                         timing=tuple(x for x in a.timing.split(",") if x), tk=a.timing_k, tmargin=a.timing_margin, tterms=tuple(("death", "hit", "dealt", "milestone").index(x) for x in a.timing_terms.split(",") if x), ents=bool(a.ent_price), strike=bool(a.strike))
+                         timing=tuple(x for x in a.timing.split(",") if x), tk=a.timing_k, tmargin=a.timing_margin, tterms=tuple(("death", "hit", "dealt", "milestone").index(x) for x in a.timing_terms.split(",") if x), ents=bool(a.ent_price), strike=bool(a.strike),
+                         wm=wm, wpol=wpol, wpath=a.wm_policy or None, warm=bodies(a.arm_wm, a.envs) if wm is not None else None, wbeta=a.wm_beta)
         out = drive(env, run, a.minutes, tokens, foot, flow, dyn, pointer, labels, learner, seed=a.seed, film=a.film, hz=0.0 if a.rt else a.hz, watch=route, save=run / "dyn.pt" if a.learn and not a.study else None, still=bool(a.still),
                     store=store, reader=reader, study=study, ground=ground, dodge=bool(a.dodge), avoid=bool(a.avoid), samples=a.samples, support=a.support, afloat=tuple(b for b in a.afloat.split(",") if b), eps=a.eps, jitter=a.jitter, sense=sense, keep=a.keep, fast=a.fast, student=student, starm=starm, options=opts, device=a.device, outcome=outcome,
                     trigger=trigger, verifier=verifier, ask_floor=a.ask_floor, checker=checker, tick0=route.t, crl=crl,

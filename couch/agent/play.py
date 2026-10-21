@@ -322,13 +322,14 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
     return {"lives": lives, "ticks": tick}
 
 
-def outcome_log(run, store, rows):
+def outcome_log(run, store, rows, wm=None):
     if not rows:
         return
     with open(run / "events.jsonl", "a") as fh:
         for env, kind, bit, tick, back in rows:
-            if store is not None and hasattr(store, "mark"):
-                store.mark(env, back, bit, "ms" if kind == "milestone" else "ev")
+            for x in (store, wm):
+                if x is not None and hasattr(x, "mark"):
+                    x.mark(env, back, bit, "ms" if kind == "milestone" else "ev")
             fh.write(json.dumps({"tick": tick - back, "row_tick": tick - back, "seen": tick, "env": env, "kind": kind}) + "\n")
 
 
@@ -592,7 +593,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     flo[hit] = pointer.asked[hit]
                     ready = ready & ~floor
                 outs = pointer.step(tick, ready, ent) if hasattr(pointer, "step") else pointer(tick, ready)
-                outcome_log(run, store, outcomes(pointer, tick, sense))
+                outcome_log(run, store, outcomes(pointer, tick, sense), crl)
                 pa = prog.active()
                 walking = has & ~follow & (edge < 0) & ~frame
                 for i in range(n):
@@ -820,7 +821,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     with open(run / "sense.bin", "ab") as fh:
                         fh.write(np.stack([(sense.p * 255).byte().cpu().numpy(), (sense.risk[:, 2] * 255).clamp(0, 255).byte().cpu().numpy()], 1).tobytes())
                     dealt = (sev & DEALT) > 0
-                    outcome_log(run, store, [(int(i), "hit", HIT, tick, 0) for i in np.flatnonzero(hit)] + [(int(i), "dealt", DEALT, tick, 0) for i in np.flatnonzero(dealt)])
+                    outcome_log(run, store, [(int(i), "hit", HIT, tick, 0) for i in np.flatnonzero(hit)] + [(int(i), "dealt", DEALT, tick, 0) for i in np.flatnonzero(dealt)], crl)
                     stats["dealt"] = sense.dealts
                     for i in np.flatnonzero(dealt):
                         if verifier is not None and getattr(pointer, "objective", "") and hasattr(pointer, "in_course") and pointer.in_course(i) and tick - mtick[i] >= 300:
@@ -858,7 +859,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         stats["verified"] += int(yes)
                         if yes and kind in ("star", "milestone") and isinstance(info, dict) and isinstance(info.get("tick"), int):
                             stats["milestones"] += 1
-                            outcome_log(run, store, [(int(i), "milestone", MILESTONE, tick, max(tick - info["tick"], 0))])
+                            outcome_log(run, store, [(int(i), "milestone", MILESTONE, tick, max(tick - info["tick"], 0))], crl)
                         tlog("verdict", i, cid=str(cid), claim=kind, verdict=verdict, info=str(info)[:300])
                         if c is None:
                             continue

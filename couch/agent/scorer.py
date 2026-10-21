@@ -14,6 +14,7 @@ GAMMA, PX = 0.995, 30.0
 DELAYS = (0, 5, 10, 20, 30, 50)
 TROW = np.dtype([("tick", "<i4"), ("i", "<i2"), ("d", "u1"), ("hold", "u1"), ("gain", "<f4")])
 EK, AVATAR, ENEMY, ES, ASZ = (5, 10, 20, 30, 50), 1, 2, 6.0, (16.0, 24.0)
+KSW = (5, 10, 20, 30, 50, 100, 150)
 
 
 def paths(m, s0, b, ent, n):
@@ -197,7 +198,7 @@ def checksum(futs):
 
 
 class Scorer:
-    def __init__(self, n, factors, buttons, act, run, seed=0, xp=0.3, arms=("C",), model=None, tick=0, structured=48, ctx=150, path=None, xmodel=None, xpath=None, cmodel=None, cpath=None, ret=60.0, prop=0, phead=None, ptwin=None, timing=(), tk=16, tmargin=0.0, tterms=(0, 1, 2), ents=False, strike=False):
+    def __init__(self, n, factors, buttons, act, run, seed=0, xp=0.3, arms=("C",), model=None, tick=0, structured=48, ctx=150, path=None, xmodel=None, xpath=None, cmodel=None, cpath=None, ret=60.0, prop=0, phead=None, ptwin=None, timing=(), tk=16, tmargin=0.0, tterms=(0, 1, 2), ents=False, strike=False, wm=None, wpol=None, wpath=None, warm=None, wbeta=1.0):
         self.n, self.factors, self.xp, self.tick, self.m, self.run = n, list(factors), xp, tick, structured, Path(run)
         self.ent = None
         self.live = Belief(model, path, ctx)
@@ -207,8 +208,14 @@ class Scorer:
         if "W" in arms and self.ctl is None:
             raise ValueError("arm W needs a control model")
         self.arm = [arms[i % len(arms)] for i in range(n)]
-        if model is not None:
-            json.dump({"arms": list(arms), "envs": {a: [i for i in range(n) if self.arm[i] == a] for a in arms}}, open(self.run / "crl_arms.json", "w"))
+        self.wm, self.wpol, self.wpath, self.wbeta, self.wmp, self.wmc = wm, wpol, wpath, wbeta, None, {}
+        if wm is not None:
+            from couch.agent.wmp import Belief as Frames
+            self.arm = ["M" if warm is None or warm[i] else a for i, a in enumerate(self.arm)]
+            self.wmp, self.wmt = Frames(n, factors, next(wm.parameters()).device), stamp(wpath)
+        if model is not None or wm is not None:
+            arms = list(dict.fromkeys(list(arms) + ["M"] * (wm is not None)))
+            json.dump({"arms": arms, "envs": {a: [i for i in range(n) if self.arm[i] == a] for a in arms}}, open(self.run / "crl_arms.json", "w"))
         self.xa = ["A" if i % 4 < 2 else "U" for i in range(n)]
         json.dump({a: [i for i in range(n) if self.xa[i] == a] for a in ("A", "U")}, open(self.run / "xp_arms.json", "w"))
         g = int(round(math.sqrt(factors[0])))
@@ -227,7 +234,7 @@ class Scorer:
         self.stats |= {"pv_plans": 0, "pv_fallback": 0, "pv_nogoal": 0} if "P" in arms else {}
         self.stats |= {"risk_plans": 0} if {"V", "W"} & set(arms) else {}
         self.prop, self.phead, self.ptwin, self.pon, self.pchunk = prop, phead, ptwin, np.zeros(n, bool), [None] * n
-        self.parm = [("T" if ptwin is not None and i % 2 else "P") if phead is not None else ("W" if self.arm[i] == "W" else "V") for i in range(n)]
+        self.parm = ["M" if self.arm[i] == "M" else ("T" if ptwin is not None and i % 2 else "P") if phead is not None else ("W" if self.arm[i] == "W" else "V") for i in range(n)]
         self.tarms, self.tk, self.tmargin, self.tterms, self.hc, self.hd, self.tw, self.trows = set(timing), tk, tmargin, np.isin(np.arange(4), tterms).astype(np.float32), [None] * n, np.zeros(n, int), np.zeros(n, int), []
         if self.tarms:
             self.stats |= {"timing_plans": 0, "timing_holds": 0, "timing_go": 0, "timing_wait_ticks": 0, "timing_broken": 0}
@@ -238,7 +245,11 @@ class Scorer:
         self.prow = np.dtype([("tick", "<i4"), ("i", "<i2"), ("pick", "<i2"), ("chunk", "i1", (H, len(factors)))])
         if prop:
             self.stats |= {"prop_plans": 0, "prop_picks": 0}
-            json.dump({a: [i for i in range(n) if self.parm[i] == a] for a in ("P", "T", "V", "W")} | {"k": prop}, open(self.run / "prop_arms.json", "w"))
+            json.dump({a: [i for i in range(n) if self.parm[i] == a] for a in ("P", "T", "V", "W", "M")} | {"k": prop}, open(self.run / "prop_arms.json", "w"))
+        if wm is not None:
+            self.stats |= {"wm_plans": 0, "wm_props": 0, "wm_reloads": 0, "wm_aim": 0}
+            self.log({"kind": "wm", "wm": str(wpol.wm_path), "policy": str(wpath), "policy_step": int(wpol.step), "wm_step": int(getattr(wm, "step", -1)), "beta": wbeta, "tick": int(tick), "bodies": [i for i in range(n) if self.arm[i] == "M"],
+                      "p_dh": wpol.p_dh, "p_md": wpol.p_md, "t_ms": wpol.t_ms, "events": wpol.events})
 
     def chunk(self, m, k):
         dev = m.device
@@ -308,15 +319,75 @@ class Scorer:
                 futs[jt, S - 1 - self.prop:S - 1] = head.sample(s, g[jt], self.prop, self.gen[dev]).to(futs.dtype)
                 self.pon[[idx[j] for j in J]] = True
                 self.stats["prop_plans"] += len(J)
+        J = [j for j, i in enumerate(idx) if self.parm[i] == "M"]
+        if J and self.wm is not None:
+            from couch.agent.wmp import gfeat, summary
+            ids, jt = [idx[j] for j in J], torch.as_tensor(J, device=dev)
+            s = summary(self.wmem(ids, tok3[jt, -1], foot3[jt, -1]))
+            with torch.no_grad():
+                x = self.wpol.actor.sample(s, gfeat(foot3[jt, -1], self.waim(ids, goals[jt]), torch.ones(len(J), device=dev)), self.wmp.last[ids].to(dev), self.prop, self.gen[dev])
+            futs[jt, S - 1 - self.prop:S - 1] = x.to(futs.dtype)
+            self.pon[ids] = True
+            self.stats["prop_plans"] += len(J)
+            self.stats["wm_props"] += len(J)
 
     def pool(self, plan, idx, foot3, goals, allow, tok3=None, prev=None):
         k, self.plan = self.toward(goals - foot3[:, -1, :2]), plan
         self.planned[idx], self.cell[idx], self.goal[idx] = True, self.ring[k.cpu()].numpy(), goals.cpu().numpy()
         self.allow[idx] = np.packbits(np.asarray(allow, bool).reshape(len(idx), -1), 1, bitorder="little")[:, 0] if allow is not None else 255
         futs = self.draw(plan.chunks, self.tick, idx, k, plan.samples, len(plan.stops), goals.device)
-        if self.prop and self.model is not None and tok3 is not None:
+        if self.prop and (self.model is not None or self.wm is not None) and tok3 is not None:
             self.propose(idx, tok3, prev, foot3, goals, futs)
         return futs
+
+    def wmem(self, ids, tok, foot):
+        miss = [q for q, i in enumerate(ids) if i not in self.wmc]
+        if miss:
+            sel = torch.as_tensor(miss, device=tok.device)
+            ent = None if self.ent is None else self.ent[[ids[q] for q in miss]].numpy()
+            for i, m in zip([ids[q] for q in miss], self.wmp.mem(self.wm, [ids[q] for q in miss], tok[sel], foot[sel], ent)):
+                self.wmc[i] = m
+        return torch.stack([self.wmc[i] for i in ids])
+
+    def waim(self, ids, goals):
+        if not self.ents or self.ent is None:
+            return goals.float()
+        g, e = goals.float().clone(), self.ent[ids].to(goals.device)
+        for q, i in enumerate(ids):
+            on = (e[q, :, 0] == float(self.tgt[i])) & (e[q, :, 10] > 0) & (self.tgt[i] > 0)
+            if on.any():
+                r = e[q, int(on.float().argmax())]
+                g[q] = torch.stack([r[2], r[3] - float(self.top[i]) * r[5] / 2])
+                self.stats["wm_aim"] += 1
+        return g
+
+    def pd(self, ids):
+        known = [r for r in self.ret if r is not None]
+        dflt = float(np.median(known)) if known else self.dret
+        return np.array([PX * (self.ret[i] if self.ret[i] is not None else dflt) for i in ids], np.float32), known, dflt
+
+    def wcost(self, idx, tok3, foot3, futs, d, goals):
+        J = [j for j, i in enumerate(idx) if self.arm[i] == "M"]
+        if not J:
+            return d
+        from couch.agent.wmp import cost
+        ids, dev = [idx[j] for j in J], d.device
+        jt = torch.as_tensor(J, device=dev)
+        P = torch.as_tensor(price(self.wpol, self.pd(ids)[0]), device=dev)
+        with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=futs.is_cuda):
+            c = cost(self.wm, self.wpol, self.wmem(ids, tok3[jt, -1], foot3[jt, -1]), futs[jt], foot3[jt, -1, :2].float(), self.waim(ids, goals[jt]), torch.ones(len(J), device=dev), P, H, self.plan.cost, self.wbeta)[0].float()
+        if self.plan.keep:
+            warm = torch.as_tensor([self.plan.best[i] is not None for i in ids], device=dev)
+            c[:, -1] = torch.where(warm, c[:, -1] - self.plan.keep, c[:, -1])
+        d[jt] = c.to(d.dtype)
+        self.stats["wm_plans"] += len(J)
+        return d
+
+    def wdelayed(self, ids, tok, foot, cand, dl, goals, P):
+        from couch.agent.wmp import cost, place
+        kend = torch.as_tensor([min(k for k in KSW if k >= x) for x in range(int(dl.max()) + H + 1)], device=dl.device)[dl + H]
+        pads = place(cand, dl, int(kend.max()), self.factors)
+        return cost(self.wm, self.wpol, self.wmem(ids, tok, foot), pads, foot[:, :2].float(), self.waim(ids, goals), torch.ones(len(ids), device=dl.device), P, kend, self.plan.cost, self.wbeta)[0]
 
     def E(self, ids, dev):
         return None if self.ent is None else torch.as_tensor(self.ent, dtype=torch.float32)[torch.as_tensor(np.asarray(ids), dtype=torch.long)].to(dev)
@@ -390,9 +461,8 @@ class Scorer:
 
     def prices(self, name, bel, ids):
         m = bel.model
-        known = [r for r in self.ret if r is not None]
-        dflt = float(np.median(known)) if known else self.dret
-        P = price(m, np.array([PX * (self.ret[i] if self.ret[i] is not None else dflt) for i in ids], np.float32))
+        pd, known, dflt = self.pd(ids)
+        P = price(m, pd)
         if name not in self.priced:
             self.priced.add(name)
             self.log({"kind": "price", "model": name, "path": str(bel.path), "tick": int(self.tick), "p_dh": m.p_dh, "p_md": getattr(m, "p_md", None), "t_ms": getattr(m, "t_ms", None), "events": getattr(m, "events", None), "hzevents": getattr(m, "hzevents", None),
@@ -443,6 +513,8 @@ class Scorer:
         g0 = d.clone()
         if self.model is not None:
             d = self.risk(idx, tok3, prev, foot3, futs, self.value(idx, tok3, prev, foot3, futs, self.crl(idx, tok3, prev, foot3, futs, d, goals), P))
+        if self.wm is not None:
+            d = self.wcost(idx, tok3, foot3, futs, d, goals)
         x = torch.cat([(goals - foot3[:, -1, :2]).norm(dim=-1, keepdim=True), ((foot3[:, -1, 2] > 0.5) & (foot3[:, -1, 3] > 0.5)).float()[:, None], goals], 1).cpu().numpy()
         for j, i in enumerate(idx):
             gap = x[j, 0]
@@ -477,14 +549,14 @@ class Scorer:
                 self.stats["xp_control"] += ctl
                 self.log({"kind": "xp", "env": int(i), "tick": self.tick, "family": int(self.mem[j, r]), "row": r, "p": self.xp, "q": float(q[r]), "control": ctl, "pc": float(q[r]) * 0.5, "arm": self.arm[i], "xarm": self.xa[i],
                           "fallback": self.xa[i] == "A" and not info, "len": L, "gap": round(float(gap), 1)} | {k: v[r] if k == "s" else v for k, v in info.items()})
-        return self.timing(idx, tok3, prev, foot3, futs, d, goals, g0) if self.tarms and self.model is not None else d
+        return self.timing(idx, tok3, prev, foot3, futs, d, goals, g0) if self.tarms and (self.model is not None or self.wm is not None) else d
 
     def timing(self, idx, tok3, prev, foot3, futs, d, goals, g0):
-        for arm, name, bel in (("V", "live", self.live), ("W", "control", self.ctl)):
+        for arm, name, bel in (("V", "live", self.live), ("W", "control", self.ctl), ("M", "wm", None)):
             J = [j for j, i in enumerate(idx) if self.arm[i] == arm and arm in self.tarms and not self.rk[i] and self.plan.left[i] <= 0]
-            if not J or bel is None or bel.model is None:
+            if not J or (self.wm is None if arm == "M" else bel is None or bel.model is None):
                 continue
-            m, ids, dev = bel.model, [idx[j] for j in J], d.device
+            m, ids, dev = None if arm == "M" else bel.model, [idx[j] for j in J], d.device
             jt = torch.as_tensor(J, device=dev)
             k = max(1, min(self.tk, d.shape[1]) // 2)
             cand = futs[jt[:, None], torch.cat([g0[jt].argsort(-1)[:, :k], d[jt].argsort(-1)[:, :k]], 1)]
@@ -494,9 +566,12 @@ class Scorer:
             dl, ci = grid(cand.shape[1], self.hd[ids] if any(held) else None)
             dl, ci = dl.to(dev).expand(len(J), -1).contiguous(), ci.to(dev).expand(len(J), -1)
             with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=futs.is_cuda):
-                b = bel.state(ids, dev)
-                s0 = m.start(emb(m, tok3[jt], prev[jt], foot3[jt], self.E(ids, dev)), b)
-                c = delayed(m, s0, b, cand[torch.arange(len(J), device=dev)[:, None], ci], dl, foot3[jt, -1, :2].float(), goals[jt].float(), self.prices(name, bel, ids) * self.tterms, self.plan.ks, self.plan.cost, ent=self.scene(m, s0, b, ids, int(dl.max()) + H))
+                if arm == "M":
+                    c = self.wdelayed(ids, tok3[jt, -1], foot3[jt, -1], cand[torch.arange(len(J), device=dev)[:, None], ci], dl, goals[jt].float(), torch.as_tensor(price(self.wpol, self.pd(ids)[0]) * self.tterms, device=dev)).float()
+                else:
+                    b = bel.state(ids, dev)
+                    s0 = m.start(emb(m, tok3[jt], prev[jt], foot3[jt], self.E(ids, dev)), b)
+                    c = delayed(m, s0, b, cand[torch.arange(len(J), device=dev)[:, None], ci], dl, foot3[jt, -1, :2].float(), goals[jt].float(), self.prices(name, bel, ids) * self.tterms, self.plan.ks, self.plan.cost, ent=self.scene(m, s0, b, ids, int(dl.max()) + H))
             hm = torch.as_tensor(held, device=dev)[:, None]
             c = torch.where(hm & (dl > torch.as_tensor(self.hd[ids], device=dev)[:, None]), float("inf"), c)
             if any(held):
@@ -507,7 +582,7 @@ class Scorer:
             for q, (j, i) in enumerate(zip(J, ids)):
                 w = int(bd[q])
                 if w and (held[q] or gain[q] > self.tmargin):
-                    sp = m.start_pad.to(dev).to(futs.dtype)
+                    sp = torch.as_tensor([self.factors[0] // 2] + [0] * (len(self.factors) - 1), device=dev, dtype=futs.dtype)
                     futs[j, -1], d[j, -1], self.tw[i], self.hc[i] = torch.cat([sp.expand(w, -1), bc[q]])[:H], -float("inf"), w, bc[q].clone()
                     if not held[q]:
                         self.stats["timing_holds"] += 1
@@ -575,7 +650,7 @@ class Scorer:
             return
         _, tok3, prev, foot3 = self.at
         for name, bel in (("live", self.live), ("control", self.ctl)):
-            K = [j for j in J if (self.arm[idx[j]] == "W") == (name == "control")]
+            K = [j for j in J if (self.arm[idx[j]] == "W") == (name == "control") and self.arm[idx[j]] != "M"]
             if not K or bel is None or bel.model is None:
                 continue
             m, ids, dev = bel.model, [idx[j] for j in K], self.futs.device
@@ -624,7 +699,21 @@ class Scorer:
         with open(self.run / "experiments.jsonl", "a") as fh:
             fh.write(json.dumps(row) + "\n")
 
+    def mark(self, i, back, bit, col="ev"):
+        if self.wmp is not None:
+            self.wmp.mark(i, back, bit, col)
+
     def reload(self, dev):
+        if self.wm is not None and stamp(self.wpath) not in (None, self.wmt):
+            from couch.agent.wmp import load
+            try:
+                wm, pol = load(None, self.wpath, dev)
+            except (OSError, RuntimeError, EOFError, KeyError):
+                wm = None
+            if wm is not None:
+                self.wm, self.wpol, self.wmt, self.wmc = wm, pol, stamp(self.wpath), {}
+                self.stats["wm_reloads"] += 1
+                self.log({"kind": "reload", "model": "wm", "path": str(self.wpath), "wm": str(pol.wm_path), "policy_step": int(pol.step), "tick": int(self.tick)})
         for name, b in [("live", self.live)] + [("xp", self.xb)] * (self.xb is not self.live) + [("control", self.ctl)] * (self.ctl is not None):
             if b.reload(dev):
                 self.priced.discard(name)
@@ -676,6 +765,9 @@ class Scorer:
             self.xb.push(tok3, prev, foot3, pads, ent)
         if self.ctl is not None:
             self.ctl.push(tok3, prev, foot3, pads, ent)
+        if self.wmp is not None:
+            self.wmp.push(tok3[:, -1], foot3[:, -1], pads, None if self.ent is None else self.ent.numpy())
+            self.wmc = {}
         with open(self.run / "plan.bin", "ab") as fh:
             fh.write(rows.tobytes())
         self.hn[np.asarray(done, bool)] = 0
