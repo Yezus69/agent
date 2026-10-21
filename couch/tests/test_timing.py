@@ -30,7 +30,7 @@ class Opp:
         self.phase, self.period, self.outt, self.now, self.dyn = phase, period, out, 0, Dyn()
         self.start_pad = torch.tensor([12] + [0] * len(BUTTONS))
 
-    def embed(self, tok3, prev, foot3):
+    def embed(self, tok3, prev, foot3, ent=None):
         e = torch.zeros(len(tok3), 3)
         e[:, 0] = self.phase + self.now
         return e
@@ -57,7 +57,7 @@ class Opp:
     def horizon(self, s, b):
         return torch.zeros(len(s), 3)
 
-    def predict(self, tok3, prev, foot3, futs, b=None, goal=None):
+    def predict(self, tok3, prev, foot3, futs, b=None, goal=None, ent=None):
         B, S = futs.shape[:2]
         s0 = self.start(self.embed(tok3, prev, foot3), b)[:, None].expand(-1, S, -1).reshape(B * S, -1)
         h = self.roll(s0, futs.flatten(0, 1))

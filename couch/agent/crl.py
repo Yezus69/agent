@@ -269,6 +269,18 @@ class CRL(nn.Module):
         return e, self.track(e, take(pad, p + 2).long())
 
     @torch.no_grad()
+    def ent_ahead(self, s0, b, ent):
+        ent = ent.float()
+        k = torch.tensor(OK, device=ent.device, dtype=torch.float32)
+        cv = ent[:, None, :, 2:4] + k[None, :, None, None] * ent[:, None, :, 6:8]
+        if not getattr(self, "enth_ok", True):
+            return cv
+        o, idx, ok = ent_rows(self, self.roll(s0, self.start_pad.expand(len(s0), H, -1)), b, ent)
+        at = idx[:, None, :, None].expand(-1, len(OK), -1, 2)
+        xy = ent.gather(1, idx[..., None].expand(-1, -1, ent.shape[-1]))[:, :, None, 2:4] + 50 * o[..., :2]
+        return cv.scatter(2, at, torch.where(ok[:, None, :, None], xy.transpose(1, 2), cv.gather(2, at)))
+
+    @torch.no_grad()
     def predict(self, tok3, prev, foot3, futs, b=None, goal=None, ent=None):
         B, S, T = futs.shape[:3]
         e = self.embed(tok3, prev, foot3, ent)
@@ -305,6 +317,7 @@ class CRL(nn.Module):
         if any(not k.startswith(("ens.", "pv.", "u.", "hz.", "prop.", "opp.", "enth.")) for k in miss):
             raise KeyError(f"{path} lacks {miss}")
         stamp(m, s, miss)
+        m.enth_ok = not any(k.startswith("enth.") for k in miss)
         return m.eval()
 
     @classmethod

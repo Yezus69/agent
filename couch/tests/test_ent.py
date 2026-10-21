@@ -96,3 +96,24 @@ def test_scorer_belief_takes_live_tracks():
     a.push(tok3, prev, foot3, np.zeros((2, 9), np.int64), ent)
     b.push(tok3, prev, foot3, np.zeros((2, 9), np.int64))
     assert not torch.allclose(a.state([0, 1], "cpu"), b.state([0, 1], "cpu"))
+
+
+def test_ent_ahead_feeds_the_timing_seam_and_falls_back_to_constant_velocity_untrained(tmp_path):
+    m = CRL(FACTORS)
+    sd = {k: v for k, v in m.state_dict().items() if not k.startswith("enth.")}
+    torch.save({"crl": sd, "factors": FACTORS, "belief": True}, tmp_path / "old.pt")
+    old = CRL.load(tmp_path / "old.pt")
+    torch.save({"crl": m.state_dict(), "factors": FACTORS, "belief": True}, tmp_path / "new.pt")
+    new = CRL.load(tmp_path / "new.pt")
+    ent = torch.from_numpy(entarr(tracks(1, 2)[0]))
+    tok3, prev, foot3 = torch.zeros(2, 3, 15, 20, 64, dtype=torch.int8), torch.zeros(2, 2, 9, dtype=torch.long), torch.zeros(2, 3, 5)
+    k = torch.tensor(OK, dtype=torch.float32)
+    cv = ent[:, None, :, 2:4] + k[None, :, None, None] * ent[:, None, :, 6:8]
+    for m in (old, new):
+        b = torch.zeros(2, m.hb)
+        s0 = m.start(m.embed(tok3, prev, foot3, ent), b)
+        y = m.ent_ahead(s0, b, ent)
+        assert y.shape == (2, len(OK), 8, 2)
+    assert not old.enth_ok and torch.allclose(old.ent_ahead(s0, b, ent), cv)
+    y = new.ent_ahead(s0, b, ent)
+    assert torch.allclose(y[:, :, 0], cv[:, :, 0]) and not torch.allclose(y[:, :, 3], cv[:, :, 3])

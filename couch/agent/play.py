@@ -544,6 +544,8 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                 foot3 = f[:, None].repeat(1, 3, 1) if foot3 is None else torch.where(dm[:, None, None], f[:, None], torch.cat([foot3[:, 1:], f[:, None]], 1))
                 if ents is not None:
                     ent = ents.step(frames, patches, tok, d)
+                    if crl is not None:
+                        crl.see(ent)
                     stats["tracks"], stats["ent_lag"] = float((ent[:, :, 10] > 0).sum(1).mean()), ents.stats["det_lag"]
                 prev = torch.as_tensor(hist.transpose(1, 0, 2), device=dev)
                 phys = torch.as_tensor(ahist.transpose(1, 0, 2), device=dev) if remap is not None else prev
