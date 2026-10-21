@@ -1,4 +1,5 @@
 import argparse
+import collections
 import glob
 import json
 import os
@@ -519,10 +520,12 @@ def dlook2(log=W1 + "qwen2.jsonl", workers=8):
     print("look2", len(futs), q.stats(), flush=True)
 
 
-def dlabels():
+def dlabels(luna=True):
     keys, get = ditems()
     a, b = done(W1 + "qwen.jsonl"), done(W1 + "qwen2.jsonl")
     y = np.array([-1 if k not in a else 0 if not a[k]["dealt"] else (1 if b.get(k, {}).get("dealt") and b[k].get("caused_by_mario") else -1) for k in keys])
+    c = {json.loads(x)["key"]: json.loads(x)["dealt"] for x in open(W1 + "luna_clean.jsonl")} if luna and os.path.exists(W1 + "luna_clean.jsonl") else {}
+    y = np.array([{"yes": 1, "no": 0}.get(c[k], -1) if v == 1 and k in c else v for k, v in zip(keys, y)])
     body = np.array([int(k.split(":")[1]) for k in keys])
     return keys, get, y, body
 
@@ -564,7 +567,7 @@ def dprob(m, X, ix, dev):
     return np.concatenate([torch.sigmoid(m.logit(m.feat(X[ix[s:s + 64], 0].to(dev)), m.feat(X[ix[s:s + 64], 1].to(dev)))).float().cpu().numpy() for s in range(0, len(ix), 64)]) if len(ix) else np.zeros(0)
 
 
-def dtrain(dev, steps=1500, seed=0, out=W1 + "dealt.pt", prec=0.8):
+def dtrain(dev, steps=1500, seed=0, out=W1 + "dealt.pt", prec=0.8, which=("real", "shuffled"), batch=64):
     keys, get, y, body = dlabels()
     X = torch.from_numpy(np.stack(list(ex.map(lambda k: np.stack(get(k)), range(len(keys))))))
     tr, va, ho = [np.flatnonzero((y >= 0) & f) for f in (body % 6 < 4, body % 6 == 4, body % 6 == 5)]
@@ -573,17 +576,18 @@ def dtrain(dev, steps=1500, seed=0, out=W1 + "dealt.pt", prec=0.8):
     ys = y.copy()
     ys[y >= 0] = np.random.default_rng(seed + 7).permutation(y[y >= 0])
     for tag, yy in (("real", y), ("shuffled", ys)):
-        m = dfit(dev, X, yy, tr, steps, seed)
+        if tag not in which:
+            continue
+        m = dfit(dev, X, yy, tr, steps, seed, batch=batch)
         pv, ph = dprob(m, X, va, dev), dprob(m, X, ho, dev)
         th = next((t for t in np.linspace(0.3, 0.98, 69) if (pv >= t).sum() >= 3 and y[va][pv >= t].mean() >= prec), 0.9)
         r[tag] = {"auc_val": round(auc(pv, y[va] == 1), 3), "auc_held": round(auc(ph, y[ho] == 1), 3), "th": round(float(th), 3), "held_fired": int((ph >= th).sum()),
                   "held_prec_vs_qwen": round(float(y[ho][ph >= th].mean()), 3) if (ph >= th).any() else None, "held_recall_vs_qwen": round(float((ph[y[ho] == 1] >= th).mean()), 3) if (y[ho] == 1).any() else None,
                   "n_val": len(va), "n_held": len(ho), "pos_held": int((y[ho] == 1).sum())}
         print(tag, r[tag], flush=True)
-        if tag == "real":
-            m.th.fill_(float(th))
-            torch.save(m.state_dict(), out)
-    json.dump(r, open(W1 + "train.json", "w"), indent=1)
+        m.th.fill_(float(th))
+        torch.save(m.state_dict(), out if tag == "real" else out.replace(".pt", "_shuffled.pt"))
+    json.dump(r, open(W1 + f"train_{'_'.join(which)}.json", "w"), indent=1)
 
 
 @torch.no_grad()
@@ -621,61 +625,116 @@ def dscan(dev, runs=("s4/n1",), bodies=None, path=W1 + "dealt.pt", out=W1 + "sca
     return r
 
 
-def daudit(n=120, k=6, shift=50, per_min=3.0, seed=0, scan=W1 + "scan_held.json", log=W1 + "luna_audit.jsonl", out=W1 + "audit.json"):
+def luna(pairs, log, k=8, per_min=4.0, seed=0):
     from couch.agent.s2 import S2
-    rng = np.random.default_rng(seed)
-    ev = json.load(open(scan))["rows"]
-    ev = [ev[i] for i in rng.permutation(len(ev))[:n]]
-    items = [(r, b, t, "event", p) for r, b, t, p in ev] + [(r, b, t + shift, "shifted", p) for r, b, t, p in ev]
-    pairs = []
-    for r, b, t, kind, p in items:
-        a, c = frame(r, b, t - GAP), frame(r, b, t)
-        if a is not None and c is not None:
-            pairs.append(((r, b, t, kind, p), a, c))
-    order = rng.permutation(len(pairs))
     have = {}
     if os.path.exists(log):
         for line in open(log):
             d = json.loads(line)
-            have[tuple(d["key"])] = d
+            have[d["key"]] = d
+    todo = [pairs[i] for i in np.random.default_rng(seed).permutation(len(pairs)) if pairs[i][0] not in have]
     cli = S2(model="gpt-6-luna", effort="low", instructions="Answer only with the requested JSON.", workers=2, limit=2, timeout=180.0, max_weekly=99, log=W1 + "luna_s2.jsonl")
     try:
-        todo = [pairs[i] for i in order if (pairs[i][0][0], pairs[i][0][1], pairs[i][0][2], pairs[i][0][3]) not in have]
+        cli.meter()
+        m0 = cli.weekly
         for s0 in range(0, len(todo), k):
-            grp = todo[s0:s0 + k]
-            ims = [x for g in grp for x in (g[1], g[2])]
-            txt = LUNAD + f"\nThere are {len(grp)} pairs, {2 * len(grp)} images: images {', '.join(f'{2 * j + 1}-{2 * j + 2} are pair {j + 1}' for j in range(len(grp)))}. Answer for every pair in order."
-            t0 = time.time()
+            grp, t0 = todo[s0:s0 + k], time.time()
+            txt = LUNAD + f"\nThere are {len(grp)} pairs, {2 * len(grp)} images: " + ", ".join(f"images {2 * j + 1}-{2 * j + 2} are pair {j + 1}" for j in range(len(grp))) + ". Answer for every pair in order."
             try:
-                ans = cli.ask(txt, ims, schema=lunad_schema(len(grp)), effort="low", key=f"daudit:{s0}", scale=2, timeout=180).result(200)
+                ans = cli.ask(txt, [x for g in grp for x in g[1:3]], schema=lunad_schema(len(grp)), effort="low", key=f"luna:{os.path.basename(log)}:{s0}", scale=2, timeout=180).result(200)
             except Exception as e:
                 ans = {"error": str(e)[:200]}
             rows = ans.get("pairs") if isinstance(ans, dict) else None
             with open(log, "a") as fh:
                 for j, g in enumerate(grp):
                     a = rows[j] if isinstance(rows, list) and len(rows) == len(grp) else {}
-                    d = {"key": list(g[0][:4]), "p": g[0][4], "dealt": a.get("dealt"), "thing": a.get("thing"), "change": a.get("change")}
-                    have[tuple(g[0][:4])] = d
+                    d = {"key": g[0], "dealt": a.get("dealt"), "thing": a.get("thing"), "change": a.get("change")}
+                    have[g[0]] = d
                     fh.write(json.dumps(d) + "\n")
-            print(s0, len(todo), round(time.time() - t0, 1), cli.weekly, flush=True)
+            print(s0, len(todo), round(time.time() - t0, 1), flush=True)
             time.sleep(max(0.0, 60.0 / per_min - (time.time() - t0)))
+        cli.meter()
+        print("luna meter", m0, "->", cli.weekly, flush=True)
     finally:
         cli.close()
-    res = {}
+    return have
+
+
+def dclean(log=W1 + "luna_clean.jsonl"):
+    keys, get, y, body = dlabels(luna=False)
+    pairs = [(keys[k], *get(k)) for k in np.flatnonzero(y == 1)]
+    r = luna(pairs, log)
+    print("clean", collections.Counter(d["dealt"] for d in r.values()), flush=True)
+
+
+def drecall(n_rand=240, n_act=80, seed=0, log=W1 + "luna_recall.jsonl"):
+    keys, get, y, body = dlabels(luna=False)
+    a = done(W1 + "qwen.jsonl")
+    rng = np.random.default_rng(seed)
+    pick = []
+    for src, n in (("rand", n_rand), ("act", n_act)):
+        ix = [k for k in range(len(keys)) if keys[k].endswith(":" + src) and keys[k] in a and not a[keys[k]]["dealt"]]
+        pick += [ix[i] for i in rng.permutation(len(ix))[:n]]
+    luna([(keys[k], *get(k)) for k in pick], log, seed=seed)
+    rate()
+
+
+def wilson(k, n, z=1.96):
+    if not n:
+        return [0.0, 1.0]
+    p, d = k / n, 1 + z * z / n
+    c, h = (p + z * z / (2 * n)) / d, z * np.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
+    return [round(max(c - h, 0), 4), round(min(c + h, 1), 4)]
+
+
+def rate(out=W1 + "rate.json"):
+    keys, _ = ditems()
+    a = done(W1 + "qwen.jsonl")
+    lj = lambda p: {json.loads(x)["key"]: json.loads(x)["dealt"] for x in open(p)} if os.path.exists(p) else {}
+    clean, rec = lj(W1 + "luna_clean.jsonl"), lj(W1 + "luna_recall.jsonl")
+    r = {}
+    for src in ("rand", "act"):
+        ks = [k for k in keys if k.endswith(":" + src) and k in a]
+        qy = [k for k in ks if a[k]["dealt"]]
+        qn = [k for k in ks if not a[k]["dealt"]]
+        cy, cn = [clean[k] for k in qy if k in clean], [rec[k] for k in qn if k in rec]
+        py = cy.count("yes") / max(cy.count("yes") + cy.count("no"), 1)
+        pn = cn.count("yes") / max(cn.count("yes") + cn.count("no"), 1)
+        p = (len(qy) * py + len(qn) * pn) / max(len(ks), 1)
+        r[src] = {"pairs": len(ks), "qwen_yes": len(qy), "luna_on_qwen_yes": [cy.count("yes"), len(cy)], "qwen_precision": round(py, 3), "qwen_precision_ci": wilson(cy.count("yes"), cy.count("yes") + cy.count("no")),
+                  "luna_on_qwen_no": [cn.count("yes"), len(cn)], "miss_rate": round(pn, 4), "miss_ci": wilson(cn.count("yes"), cn.count("yes") + cn.count("no")), "dealt_per_window": round(p, 5),
+                  "qwen_recall": round(len(qy) * py / max(len(qy) * py + len(qn) * pn, 1e-9), 3)}
+    r["dealt_per_body_hour_est"] = round(r["rand"]["dealt_per_window"] * 3600, 1)
+    r["things_yes"] = [(k, clean.get(k) or rec.get(k)) for k in keys if (clean.get(k) == "yes" or rec.get(k) == "yes")]
+    json.dump(r, open(out, "w"), indent=1)
+    print(json.dumps(r), flush=True)
+    return r
+
+
+def daudit(n=120, shift=50, seed=0, scan=W1 + "scan_held.json", log=W1 + "luna_audit.jsonl", out=W1 + "audit.json"):
+    rng = np.random.default_rng(seed)
+    ev = json.load(open(scan))["rows"]
+    ev = [ev[i] for i in rng.permutation(len(ev))[:n]]
+    pairs = []
+    for kind, dt in (("event", 0), ("shifted", shift)):
+        for r, b, t, p in ev:
+            a, c = frame(r, b, t + dt - GAP), frame(r, b, t + dt)
+            if a is not None and c is not None:
+                pairs.append((f"{kind}:{r}:{b}:{t + dt}", a, c))
+    have = luna(pairs, log, seed=seed)
+    res = {"scan": scan, "th": json.load(open(scan))["th"]}
     for kind in ("event", "shifted"):
-        v = [d["dealt"] for kk, d in have.items() if kk[3] == kind]
+        v = [d["dealt"] for kk, d in have.items() if kk.startswith(kind + ":")]
         yes, no = v.count("yes"), v.count("no")
         res[kind] = {"n": len(v), "yes": yes, "no": no, "unclear_or_none": len(v) - yes - no, "precision": round(yes / max(yes + no, 1), 3)}
     res["pass"] = res["event"]["yes"] + res["event"]["no"] >= 100 and res["event"]["precision"] >= 0.8
-    res["meter"] = cli.weekly
     json.dump(res, open(out, "w"), indent=1)
     print(res, flush=True)
     return res
 
-
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=("pick", "ask", "quality", "train", "pick8", "ask8", "quality8", "dpick", "dask", "dlook2", "dtrain", "dscan", "daudit"))
+    ap.add_argument("mode", choices=("pick", "ask", "quality", "train", "pick8", "ask8", "quality8", "dpick", "dask", "dlook2", "dtrain", "dscan", "daudit", "dclean", "drecall", "rate"))
     ap.add_argument("--init", default="")
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--device", default="cuda:0")
@@ -686,6 +745,8 @@ if __name__ == "__main__":
     ap.add_argument("--out", default=OUT + "hurt7.pt")
     ap.add_argument("--runs", default="s4/n1")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--which", default="real,shuffled")
+    ap.add_argument("--threads", type=int, default=16)
     ap.add_argument("--bodies", default="all")
     a = ap.parse_args()
     if a.mode == "pick":
@@ -707,11 +768,18 @@ if __name__ == "__main__":
     elif a.mode == "dlook2":
         dlook2()
     elif a.mode == "dtrain":
-        dtrain(a.device, a.steps)
+        torch.set_num_threads(a.threads)
+        dtrain(a.device, a.steps, which=tuple(a.which.split(",")), batch=a.batch)
     elif a.mode == "dscan":
         dscan(a.device, tuple(a.runs.split(",")), None if a.bodies == "all" else [b for b in range(40) if b % 6 == 5], out=a.out)
     elif a.mode == "daudit":
-        daudit()
+        daudit(scan=a.out)
+    elif a.mode == "dclean":
+        dclean()
+    elif a.mode == "drecall":
+        drecall()
+    elif a.mode == "rate":
+        rate()
     else:
         q = json.load(open(OUT + "quality.json")) if os.path.exists(OUT + "quality.json") else {"wet_pass": False}
         train(a.device, a.steps, shuffle=bool(a.shuffle), wet_ok=bool(q["wet_pass"]), out=a.out, init=a.init, batch=a.batch)

@@ -134,3 +134,36 @@ def test_a_milestone_claim_is_judged_by_its_own_prompt_end_to_end(tmp_path):
     asked = [m for m in made.values() if m.asked]
     assert (c, i, kind, out) == (cid, 0, "milestone", "achieved") and info["tick"] == 100 and len(asked) == 1 and asked[0].ins.startswith("You are verifying one claimed goal event")
     assert "defeat the boss" in asked[0].asked[0][0]
+
+
+def test_luna_batches_pairs_resumes_from_its_log_and_keeps_answers_in_order(tmp_path, monkeypatch):
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "scripts"))
+    import sense_label as L
+    import couch.agent.s2 as s2
+
+    class Fake:
+        weekly, calls = 3, []
+
+        def __init__(self, **kw):
+            pass
+
+        def meter(self):
+            return 3
+
+        def ask(self, text, frames, schema=None, **kw):
+            k = len(frames) // 2
+            Fake.calls.append(k)
+            f = Future()
+            f.set_result({"pairs": [{"pair": j + 1, "thing": "t", "change": "c", "dealt": "yes" if frames[2 * j][0, 0, 0] else "no"} for j in range(k)]})
+            return f
+
+        def close(self):
+            pass
+    monkeypatch.setattr(s2, "S2", Fake)
+    im = lambda v: np.full((4, 4, 3), v, np.uint8)
+    pairs = [(f"k{i}", im(i % 2), im(0)) for i in range(11)]
+    log = tmp_path / "l.jsonl"
+    L.luna(pairs[:5], str(log), k=4, per_min=1e9)
+    r = L.luna(pairs, str(log), k=4, per_min=1e9)
+    assert Fake.calls == [4, 1, 4, 2] and len(r) == 11 and all(r[f"k{i}"]["dealt"] == ("yes" if i % 2 else "no") for i in range(11))
