@@ -1,0 +1,127 @@
+import json
+
+import numpy as np
+import torch
+
+from couch.agent.crl import Source
+from couch.agent.motor import HIT, Store
+from couch.agent.wm import CTX, FACT, KS, L, WM, Data, fetch, losses, prep, stores
+
+N, R = 6, 420
+
+
+def run(root, seed=0):
+    rng = np.random.default_rng(seed)
+    st = Store(root / "store", N, FACT)
+    for t in range(R):
+        pad = np.stack([rng.integers(0, 25, N)] + [rng.random(N) < 0.3 for _ in range(8)], 1)
+        foot = np.concatenate([rng.uniform(0, 300, (N, 2)), rng.random((N, 1)) < 0.9, rng.random((N, 2)) * 0.5], 1)
+        tok = np.full((N, 15, 20, 64), t % 100, np.int8)
+        tok[:, 0, 0, 0] = np.arange(N)
+        ev = np.where((t % 37 == 0) & (t > 0), HIT, 0) * np.ones(N, np.uint8)
+        ent = np.zeros((N, 8), [("id", "u1"), ("cls", "u1"), ("x", "f2"), ("y", "f2"), ("w", "f2"), ("h", "f2"), ("vx", "f2"), ("vy", "f2"), ("age", "u2"), ("conf", "f2"), ("vis", "u1")])
+        ent["id"][:, 0], ent["cls"][:, 0], ent["x"][:, 0], ent["y"][:, 0], ent["w"][:, 0], ent["h"][:, 0], ent["vis"][:, 0] = 1, 1, 100, 100, 20, 30, 1
+        ent["id"][:, 1], ent["cls"][:, 1], ent["x"][:, 1], ent["y"][:, 1], ent["w"][:, 1], ent["h"][:, 1], ent["vis"][:, 1] = 2, 2, 50 + t % 200, 80, 30, 30, 1
+        st.add(tok=tok, foot=foot, pad=pad, y=rng.normal(0, 9, (N, 4, 2)), flag=np.zeros(N), count=np.zeros((N, 4)), tick=np.full(N, t), ev=ev, ent=ent)
+    st.close()
+    json.dump({"hit": True, "death": True}, open(root / "store" / "ev.json", "w"))
+    (root / "experiments.jsonl").write_text("".join(json.dumps({"kind": "forced", "env": b, "tick": t}) + "\n" for t in (60, 90, 200) for b in (0, 1, 5)))
+    return root / "store"
+
+
+def small(mem=CTX):
+    torch.manual_seed(0)
+    return WM(d=32, slots=4, layers=1, heads=2, mem=mem)
+
+
+def test_layout_alignment_and_labels(tmp_path):
+    root = run(tmp_path / "r")
+    assert stores(str(tmp_path)) == [root]
+    s = prep(Source(root))
+    assert s.ent is not None and s.sensed[0] and s.sensed[1]
+    b, w0, pos = 2, 30, np.array([20, 70, 149])
+    x = fetch(s, b, w0, pos)
+    assert x["tok"].shape == (CTX, 15, 20, 64) and x["tg"].shape == (3, len(KS), 15, 20, 64) and x["pad"].shape == (L + 1, 9)
+    assert (x["pad"][0] == s.pad[w0 - 1, b]).all() and (x["pad"][1 + 70] == s.pad[w0 + 70, b]).all()
+    assert x["tok"][0, 1, 0, 0] == w0 % 100 and x["tok"][0, 0, 0, 0] == b
+    for a, p in enumerate(pos):
+        for j, k in enumerate(KS):
+            assert x["tg"][a, j, 1, 0, 0] == (w0 + p + k) % 100
+            assert x["y"][a, j, 0] == float(s.within(w0 + p, b, 1, 0, k)) and x["y"][a, j, 1] == 0
+    assert x["ent"][5, 1, 2] == 50 + (w0 + 5) % 200
+
+
+def test_data_draws_train_bodies_and_forced(tmp_path):
+    for i in range(2):
+        run(tmp_path / f"r{i}", seed=i)
+    d = Data(stores(str(tmp_path)), A=4, xp=4.0, threads=2)
+    info = d.info()
+    assert info["stores"] == 2 and info["frames"] == 2 * R * N and info["forced"] == 2 * 4
+    bt = d.batch(8)
+    assert set(bt["body"].tolist()) <= {0, 1, 2, 3, 4} and bt["pos"].shape == (8, 4) and (bt["pos"][:, -1] == CTX - 1).all() or (bt["pos"] >= 20).all()
+    assert bt["tok"].shape == (8, CTX, 15, 20, 64) and bt["y"].shape == (8, 4, len(KS), 4)
+
+
+def test_model_shapes_causality_and_twins(tmp_path):
+    root = run(tmp_path / "r")
+    s = prep(Source(root))
+    rows = [fetch(s, b, 20 + 3 * b, np.array([40, 100, 149])) for b in range(3)]
+    bt = {k: torch.from_numpy(np.stack([r[k] for r in rows])) for k in rows[0]}
+    m = small().eval()
+    o = m(bt)
+    assert o["grid"].shape == (3, 3, 2, len(KS), 300, 64) and o["foot"].shape == (3, 3, 2, len(KS), 5) and o["out"].shape == (3, 3, 2, len(KS), 4) and o["ent"].shape == (3, 3, 2, len(KS), 8, 3)
+    l = losses(o, bt)
+    assert all(torch.isfinite(v) for v in l.values())
+    sum(l.values()).backward()
+    with torch.no_grad():
+        bt2 = dict(bt)
+        bt2["tok"] = bt["tok"].clone()
+        bt2["tok"][:, 120:] = 7
+        o2 = m(bt2)
+        assert torch.allclose(o["foot"][:, :2], o2["foot"][:, :2], atol=1e-5) and not torch.allclose(o["foot"][:, 2], o2["foot"][:, 2], atol=1e-5)
+        bt3 = dict(bt)
+        bt3["pad"] = bt["pad"].clone()
+        bt3["pad"][:, 150:] = 0
+        o3 = m(bt3)
+        assert not torch.allclose(o["out"][:, 1], o3["out"][:, 1])
+        t0 = small(mem=2).eval()
+        a = t0(bt)
+        bt4 = dict(bt)
+        bt4["tok"] = bt["tok"].clone()
+        bt4["tok"][:, :38] = 9
+        assert torch.allclose(a["foot"], t0(bt4)["foot"], atol=1e-5)
+        perm = torch.tensor([1, 2, 0])
+        p1 = m(bt, shuffle=perm)
+        bt5 = dict(bt)
+        bt5["pad"] = bt["pad"][perm]
+        assert torch.allclose(p1["foot"], m(bt5)["foot"], atol=1e-5)
+    m.save(tmp_path / "m.pt", step=3)
+    m2 = WM.load(tmp_path / "m.pt")
+    assert m2.step == 3 and m2.cfg == m.cfg
+
+
+def gate():
+    import importlib.util
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location("wm_gate", Path(__file__).resolve().parents[2] / "scripts/wm_gate.py")
+    g = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(g)
+    return g
+
+
+def test_gate_auc_boot_cells_and_step_match(tmp_path):
+    g = gate()
+    assert g.auc([0.1, 0.4, 0.35, 0.8], [0, 0, 1, 1]) == 0.75 and g.auc([1, 1, 1], [0, 1, 1]) == 0.5
+    ci = g.boot([0, 0, 1, 1, 2, 2], lambda sel: float(len(sel)), B=50)
+    assert ci == [6.0, 6.0]
+    e = np.zeros((8, 11), np.float32)
+    e[1, :] = (3, 2, 100, 50, 20, 10, 0, 0, 0, 1, 1)
+    m = g.cells(e, False)
+    assert m[3, 6] and not m[0, 0] and m.sum() == 4
+    e[1, 10] = 0
+    assert not g.cells(e, True).any()
+    for n, ss in (("wm", (100, 200, 300)), ("t0", (100, 200)), ("ta", (100, 200))):
+        for s in ss:
+            (tmp_path / f"{n}_s{s}.pt").write_bytes(b"")
+    paths, S = g.pick(tmp_path, ["wm", "t0", "ta"])
+    assert S == 200 and paths["wm"].endswith("wm_s200.pt")
