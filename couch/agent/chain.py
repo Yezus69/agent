@@ -10,7 +10,8 @@ import torch
 import torch.nn.functional as F
 
 from couch.agent.motor import Chunks
-from couch.agent.player import CHECK, NEAR, Ledger, program
+from couch.agent.player import ANSWER, NEAR, Ledger, arrival, program
+from couch.agent.verify import PARTLY, word
 
 FLOOR, CEIL, RUN, RUN_WHITE, SETTLE, WINDOW = 24.0, 250.0, 5, 4, 5, 30
 SPAWN, MENU, SCENE, STEADY, CALM, STILL, HOLD, PUSH = 0.99, 0.95, 0.9, 0.995, 0.95, 0.97, 30, 0.935
@@ -170,6 +171,7 @@ class ChainPointer:
         self.tok3 = self.foot3 = self.frames = self.arrive = None
         self.confirm, self.near, self.close = {}, 0, np.full(n, -10 ** 9)
         self.luna, self.shots, self.held, self.nq, self.mute = None, {}, np.zeros(n, bool), np.zeros(n, bool), np.full(n, -10 ** 9)
+        self.past, self.part, self.pk = collections.deque(maxlen=11), np.full(n, -10 ** 9), np.full(n, -1)
         self.emits, self.vec, self.limit, self.pool = [], {}, n, ThreadPoolExecutor(8)
         self.k, self.v, self.start, self.inside, self.entered = np.full(n, -1), np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool), np.zeros(n, bool)
         self.reach, self.busy, self.decided, self.sent, self.trying = [collections.deque(maxlen=3) for _ in range(n)], np.zeros(n, int), np.full(n, -10 ** 9), [None] * n, [None] * n
@@ -742,11 +744,14 @@ class ChainPointer:
         mid, ph = f"{i}:{k}:{self.tick}:{self.wps[k]['id']}", self.wps[k]["arms"][self.v[i] if k == self.k[i] else 0]
         self.arrive.check(mid, stage, self.frames[i], ph)
         if self.luna is not None and stage != 1:
-            self.shots[mid] = (np.array(self.frames[i]), ph)
+            old = np.array(self.past[0][i]) if len(self.past) == self.past.maxlen and len(self.past[0]) > i else None
+            self.shots[mid] = (np.array(self.frames[i]), ph, old, self.wps[k]["expect"])
 
     def arrived(self):
         if self.arrive is None or self.frames is None:
             return
+        if not self.past or self.past[-1] is not self.frames:
+            self.past.append(self.frames)
         win = max(self.near + 5, NEAR_HOLD)
         self.held &= self.tick - self.close <= win
         for mid, stage, yes in self.arrive.verdicts():
@@ -766,13 +771,13 @@ class ChainPointer:
             if not (yes and self.inside[i] and self.k[i] <= k < len(self.wps) and self.wps[k]["pads"] is None):
                 continue
             if stage == 0:
-                lun = self.luna is not None and shot is not None and self.luna.ask("arrive", mid, i, self.tick, *shot_text(shot, CHECK))
+                lun = self.luna is not None and shot is not None and self.luna.ask("arrive", mid, i, self.tick, *arrival(shot[0], shot[1], shot[3], shot[2]), schema=ANSWER)
                 self.confirm[i] = (k, 10 ** 18 if lun else self.tick + 10)
             else:
                 self.reached(i, k)
         for mid, kind, yes in self.luna.verdicts(("arrive", "near")) if self.luna is not None else ():
             i, k = self.where(mid)
-            self.counts[f"luna_{kind}_" + {True: "yes", False: "no", None: "none"}[yes]] += 1
+            self.counts[f"luna_{kind}_" + word(yes)] += 1
             if kind == "near":
                 self.nq[i] = False
                 if yes is False and self.k[i] == k:
@@ -784,7 +789,9 @@ class ChainPointer:
             if self.confirm.get(i) != (k, 10 ** 18):
                 continue
             del self.confirm[i]
-            if yes is None:
+            if yes == PARTLY:
+                self.part[i], self.pk[i] = self.tick, k
+            elif yes is None:
                 self.confirm[i] = (k, self.tick)
             elif yes and self.inside[i] and self.k[i] <= k < len(self.wps) and self.wps[k]["pads"] is None:
                 self.reached(i, k)
@@ -811,7 +818,8 @@ class ChainPointer:
             self.advance(i, "verified", self.k[i] == k)
 
     def nearby(self):
-        return self.inside & (self.tick - self.close <= max(self.near + 5, NEAR_HOLD)) & np.array([0 <= k < len(self.wps) and self.wps[k]["pads"] is not None for k in self.k])
+        win = max(self.near + 5, NEAR_HOLD)
+        return self.inside & (((self.tick - self.close <= win) & np.array([0 <= k < len(self.wps) and self.wps[k]["pads"] is not None for k in self.k])) | ((self.tick - self.part <= win) & (self.pk >= self.k)))
 
     def student(self, out, due):
         if not due:

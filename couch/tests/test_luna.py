@@ -51,10 +51,11 @@ class Arrive:
 
 class Confirm:
     def __init__(self, ok=True):
-        self.ok, self.asked, self.out = ok, [], []
+        self.ok, self.asked, self.out, self.frames = ok, [], [], []
 
-    def ask(self, kind, mid, body, tick, frame, text):
+    def ask(self, kind, mid, body, tick, frame, text, schema=None):
         self.asked.append((kind, mid, body, tick, text))
+        self.frames.append((frame, schema))
         return self.ok
 
     def verdicts(self, kinds):
@@ -223,3 +224,28 @@ def test_near_skip_keeps_qwen_hold_without_reasking(tmp_path):
     ptr.arrive.out = [("0:0:10:w0", 2, True)]
     at(ptr, 11)
     assert len(lu.asked) == 1 and ptr.nearby()[0]
+
+
+def test_arrival_asks_two_frames_with_expect_and_partly_brakes_without_advancing(tmp_path):
+    from couch.agent.player import ANSWER
+    from couch.agent.verify import PARTLY, answer, word
+    assert [answer({"answer": a}) for a in ("yes", "partly", "no", "maybe")] == [True, PARTLY, False, None] and answer({"yes": False}) is False and answer(None) is None
+    assert [word(v) for v in (True, PARTLY, False, None)] == ["yes", "partly", "no", "none"]
+    lu = Confirm()
+    ptr = setup(tmp_path, lu)
+    for t in range(31):
+        ptr.frames = np.full((1, 240, 320, 3), t, np.uint8)
+        at(ptr, t)
+    mid = ptr.arrive.asked[-1][0]
+    k = int(mid.split(":")[1])
+    ptr.arrive.out = [(mid, 0, True)]
+    at(ptr, 31)
+    (fr, schema), text = lu.frames[-1], lu.asked[-1][4]
+    assert schema == ANSWER and [int(f[0, 0, 0]) for f in fr] == [20, 30] and ptr.wps[k]["expect"] in text and ptr.wps[k]["arms"][0] in text and "second frame" in text
+    lu.out = [(mid, "arrive", PARTLY)]
+    at(ptr, 33)
+    assert ptr.k[0] == 0 and 0 not in ptr.confirm and ptr.nearby()[0] and ptr.counts["luna_arrive_partly"] == 1
+    at(ptr, 63)
+    assert ptr.nearby()[0]
+    at(ptr, 64)
+    assert not ptr.nearby()[0] and ptr.k[0] == 0
