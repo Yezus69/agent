@@ -11,7 +11,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from couch.agent.crl import EF, NE, Source, entarr, entfeat, mlp
-from couch.agent.motor import decode, onehot
+from couch.agent.motor import H, Store, decode, onehot
 
 CTX, FUT = 150, 150
 L = CTX + FUT
@@ -21,6 +21,8 @@ BLIND = 120
 CD = 128
 SKIP = ("scratch", "build", "fixture", "smoke", "pytest", "test_", "cells")
 FACT = (25,) + (2,) * 8
+MOVE = tuple(k + 1 for k in Store.SLOTS)
+MSCALE = torch.linspace(8, 60, H)[list(Store.SLOTS)]
 
 
 def stores(root="/home/yezus/agent/runs", factors=FACT):
@@ -43,7 +45,7 @@ def remapped(s):
         return np.zeros((0, 2), np.int64)
     out, w = [], np.arange(1, s.R - L + 1)
     for b in s.bodies:
-        ok = (s.map[w - 1, b] > 0) & (s.mseg[w - 1, b] == s.mseg[w + L - 1, b]) & (s.cont[w - 1, b] == s.cont[w + L - 1, b])
+        ok = (s.map[w + L - 1, b] > 0) & (s.cont[w - 1, b] == s.cont[w + L - 1, b])
         if s.bad is not None:
             c = np.r_[0, np.cumsum(s.bad[:, b])]
             ok &= c[w + L] == c[w - 1]
@@ -96,8 +98,12 @@ def fetch(s, b, w0, pos, ks=KS, swap=None):
     if s.ent is not None and w0 < len(s.ent):
         x = entarr(np.asarray(s.ent[w0:w0 + L, b]))
         ent[:len(x)] = x
+    t = w0 + np.asarray(pos, np.int64)
+    mv = np.asarray(s.y[t, b], np.float32) if s.labels else np.full((len(t), len(MOVE), 2), np.inf, np.float32)
+    ok = np.isfinite(mv).all(-1) & (s.seg[t[:, None] + np.asarray(MOVE), b] == s.seg[t, b][:, None]) & (np.nan_to_num(s.foot[t, b, 2].astype(np.float32)) > 0.5)[:, None]
+    mv[~ok] = np.nan
     return {"tok": tok, "tg": tg, "pad": pad, "foot": s.foot[sl, b].astype(np.float32), "ev": e.astype(np.float32), "ent": ent, "pos": np.asarray(pos, np.int64),
-            "y": y, "gm": g, "sensed": s.wsens.astype(np.float32), "hasent": np.float32(s.ent is not None)}
+            "y": y, "gm": g, "sensed": s.wsens.astype(np.float32), "hasent": np.float32(s.ent is not None), "move": mv}
 
 
 def anchors(rng, A, *req):
@@ -137,7 +143,7 @@ class Data:
         self.pool = ThreadPoolExecutor(threads)
 
     def mapped(self, s, b, w0):
-        return s.map is not None and s.map[w0 - 1, b] > 0
+        return s.map is not None and s.map[w0 + L - 1, b] > 0
 
     def shares(self, n=2000, seed=12345):
         rng, c, m = np.random.default_rng(seed), np.zeros(len(self.src)), 0
@@ -246,10 +252,10 @@ ERAW = 12
 
 
 class WM(nn.Module):
-    def __init__(self, factors=FACT, ctx=CTX, d=256, slots=16, layers=6, heads=8, ens=2, mem=CTX, recur=0):
+    def __init__(self, factors=FACT, ctx=CTX, d=256, slots=16, layers=6, heads=8, ens=2, mem=CTX, recur=0, move=0):
         super().__init__()
-        self.cfg = {"factors": list(factors), "ctx": ctx, "d": d, "slots": slots, "layers": layers, "heads": heads, "ens": ens, "mem": mem} | ({"recur": recur} if recur else {})
-        self.factors, self.mem, self.S, self.q, self.recur = list(factors), mem, slots, 0.5, bool(recur)
+        self.cfg = {"factors": list(factors), "ctx": ctx, "d": d, "slots": slots, "layers": layers, "heads": heads, "ens": ens, "mem": mem} | ({"recur": recur} if recur else {}) | ({"move": move} if move else {})
+        self.factors, self.mem, self.S, self.q, self.recur, self.move = list(factors), mem, slots, 0.5, bool(recur), bool(move)
         self.nt = slots + 2 + self.recur
         P = sum(factors)
         self.cell, self.cpos, self.sq = nn.Linear(64, d), nn.Parameter(torch.randn(300, d) * 0.02), nn.Parameter(torch.randn(slots, d) * 0.02)
@@ -273,6 +279,11 @@ class WM(nn.Module):
                 nn.init.zeros_(r.weight)
                 nn.init.zeros_(r.bias)
         self.cq, self.ck, self.ct = mlp(2 * d, d, CD), mlp(slots * d, d, CD), nn.Parameter(torch.tensor(math.log(10.0)))
+        if move:
+            self.memb, self.moveh = nn.Parameter(torch.randn(len(MOVE), d) * 0.02), nn.ModuleList(mlp(2 * d, d, 2) for _ in range(ens))
+            for f in self.moveh:
+                nn.init.zeros_(f[-1].weight)
+                nn.init.zeros_(f[-1].bias)
 
     def slots(self, tok, blind=None):
         N, T = tok.shape[:2]
@@ -335,6 +346,9 @@ class WM(nn.Module):
             mm, bqs = mm[:, :-1], [(0 if bq is None else bq) + r(mm[:, -1]).to(z.dtype) for r in self.rq]
         out = {"grid": torch.stack([x0[:, None] + d(x0.to(z.dtype), mm, z, b) for d, b in zip(self.dec, bqs)], 1),
                "foot": torch.stack([f(hz) for f in self.footh], 1), "out": torch.stack([f(hz) for f in self.outh], 1), "hz": hz}
+        if self.move:
+            hm = torch.cat([h[:, None].expand(-1, len(MOVE), -1), o[:, [k - 1 for k in MOVE]] + self.memb.to(o.dtype)], -1)
+            out["move"] = torch.stack([f(hm) for f in self.moveh], 1) * MSCALE.to(hm.device, hm.dtype)[:, None]
         er = entraw(e0).to(z.dtype)
         ehz = torch.cat([hz[:, :, None].expand(-1, -1, 8, -1), er[:, None].expand(-1, len(KS), -1, -1)], -1)
         out["ent"] = torch.stack([f(ehz) for f in self.enth], 1)
@@ -479,14 +493,20 @@ def losses(o, bt):
     lev = (F.binary_cross_entropy_with_logits(eo[..., 2], hit[:, :, None].float().expand_as(eo[..., 2]), reduction="none") * me).sum() / me.sum().clamp_min(1)
     mh = hit[:, :, None].expand(-1, -1, E, -1, -1)
     lexy = (F.smooth_l1_loss(eo[..., :2], dxy[:, :, None].expand_as(eo[..., :2]), reduction="none").sum(-1) * mh).sum() / mh.sum().clamp_min(1)
-    return {"grid": lg, "foot": lxy, "vis": lv, "sup": ls, "out": lo, "ent": lexy, "ent_vis": lev}
+    r = {"grid": lg, "foot": lxy, "vis": lv, "sup": ls, "out": lo, "ent": lexy, "ent_vis": lev}
+    if "move" in o:
+        t, mo, sc = bt["move"].float(), o["move"].float(), MSCALE.to(pos.device)[:, None]
+        mm = torch.isfinite(t[..., 0])[:, :, None].expand(-1, -1, E, -1)
+        lm = F.smooth_l1_loss(mo / sc, (torch.nan_to_num(t) / sc)[:, :, None].expand_as(mo), reduction="none").sum(-1)
+        r["move"] = (lm * mm).sum() / mm.sum().clamp_min(1)
+    return r
 
 
-WEIGHT = {"grid": 4.0, "foot": 1.0, "vis": 0.25, "sup": 0.25, "out": 1.0, "ent": 1.0, "ent_vis": 0.5}
+WEIGHT = {"grid": 4.0, "foot": 1.0, "vis": 0.25, "sup": 0.25, "out": 1.0, "ent": 1.0, "ent_vis": 0.5, "move": 1.0}
 
 
-def twin(kind, factors=FACT, recur=0):
-    return WM(factors, mem=2 if kind == "t0" else CTX, recur=recur)
+def twin(kind, factors=FACT, recur=0, move=0):
+    return WM(factors, mem=2 if kind == "t0" else CTX, recur=recur, move=move)
 
 
 def device(bt, dev):

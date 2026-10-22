@@ -18,15 +18,18 @@ def fixture(tmp):
     return [a, b, c]
 
 
-def test_remap_draws_stay_inside_one_training_map(tmp_path):
+def test_remap_draws_end_in_a_training_map_and_may_contain_a_switch(tmp_path):
     d = Data(fixture(tmp_path), A=4, seed=0, threads=2, remap=1.0)
     s = d.src[1]
-    assert len(s.rx) == 4 * 200 and set(np.unique(s.rx[:, 1])) == {0, 1, 2, 3}
+    assert len(s.rx) >= 4 * 200 and set(np.unique(s.rx[:, 1])) == {0, 1, 2, 3}
+    switches = 0
     for _ in range(3000):
         si, s, b, w0, pos = d.draw(d.rng)
         m = s.map[w0 - 1:w0 + L, b]
-        assert si == 1 and b % 6 != 5 and (m == m[0]).all() and m[0] > 0 and not np.isin(m, HELD).any() and d.valid(s, b, w0)
+        assert si == 1 and b % 6 != 5 and m[-1] > 0 and not np.isin(m, HELD).any() and (m >= 0).all() and d.valid(s, b, w0)
         assert (pos >= WARM).all() and (pos < CTX).all() and len(pos) == 4
+        switches += (m != m[-1]).any()
+    assert switches > 0
 
 
 def test_store_weight_and_remap_share_are_realised(tmp_path):
