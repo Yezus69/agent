@@ -110,7 +110,6 @@ def main():
     ap.add_argument("--dealt-head", default="", help="System 1's damage-dealt sense (an own-frame pair detector 1 s apart, distilled from VLM labels): marks DEALT in the store and events.jsonl; with --verify, a DEALT in a course asks Luna whether the chain's objective happened (MILESTONE)")
     ap.add_argument("--fast", type=int, default=0, help="the grounder becomes a step tactician: every N ticks per body it points where the feet should be in ~1 s toward the thinker's intent (safe ground, jump flag, done) and the planner follows; 0 = the 1 Hz intent grounder")
     ap.add_argument("--student", default="", help="a step student (couch/agent/student.py weights) re-points the fast loop's step every tick between the VLM's answers")
-    ap.add_argument("--options", default="", help="arm a go answer's then-program as an option for its first intent and fire it by arm: ready (the grounder says Mario is in position; fires after a random 0-15 ticks), uniform (a random tick within 8 s of arming), current (only on arrival or done); probabilities, e.g. 0.5,0.25,0.25")
     ap.add_argument("--student-arm", default="0,3", help="bodies i with i %% 4 in this set use the student (the others are the VLM-only control)")
     ap.add_argument("--keep", type=float, default=0.0, help="hysteresis (px): the planner keeps its current plan unless another candidate is better by this much")
     ap.add_argument("--support", type=float, default=0.0, help="planner cost (px) for a chunk the controls model predicts ends without footing (water, a fall); 0 = off")
@@ -139,14 +138,10 @@ def main():
     ap.add_argument("--chain", default="", help="a chain.json the thinker wrote (ordered waypoints of an objective from the course start); bodies follow it in the course, the pointer head drives castle legs")
     ap.add_argument("--chain-mode", default="student", choices=("student", "qwen", "hybrid", "thinker"), help="student: the 10 Hz step student points the chain phrase; qwen: the grounder's fast loop (--fast) walks the chain phrases; hybrid: the student points while its own vis >= 0.5, else the grounder is asked (one lost goal per lost spell); thinker: the Player plays in the course and before the first entry, the pointer head drives later castle legs")
     ap.add_argument("--chain-cap", type=int, default=0, help="thinker mode: at most this many bodies with the Player at once, deepest chain progress first (0 = no cap)")
-    ap.add_argument("--trigger", type=int, default=0, help="standing programs: the thinker writes them at notebook rewrites (a go's then-program counts too); a body whose intents name a program's place keeps it armed, may press A near the place, holds still once there, and the trigger fires the program inside that window")
-    ap.add_argument("--hazard", type=float, default=1 / 15, help="the trigger's firing probability per tick inside a window while its learned head is not trusted")
     ap.add_argument("--verify", type=int, default=0, help="Luna judges claims: every firing, and every fade while a body was in a course (a star or a death)")
     ap.add_argument("--verify-cap", type=int, default=300, help="at most this many Luna verdicts per hour")
     ap.add_argument("--arrive", type=int, default=0, help="chain: the local VLM checks every 3 s per body whether Mario has reached the current (or next) waypoint; the chain advances only on its yes, never on a timeout")
-    ap.add_argument("--ontop-check", type=int, default=0, help="without the grounder loop: an on-top program fires only after the local VLM says, on a fresh frame, that the body stands on top of the program's place")
     ap.add_argument("--life-cap", type=int, default=200, help="at most this many Luna life verdicts per hour (separate from --verify-cap)")
-    ap.add_argument("--practice", default="", help="deliberate practice (couch/agent/practice.py): chain = the PRACTICE goal in the chain file ({\"practice\": {\"entity\": id, \"relation\": \"on_top\", \"expect\": ..., \"until\": N}}, reloaded); or a fixed goal entity=3,relation=on_top,until=3[,at=waypoint,radius=6]: a candidate track of the entity within radius box sizes is first identified by --verify-effect-model (two frames, the track boxed, at most one call per body per 600 ticks and 6 a minute fleet-wide, below attempts and effects; a fleet-wide memory of confirmed/refused views lets other bodies skip the call); a body that sees a confirmed track within radius owns the goal for the rest of the run (resumes after lost tracks, hits and deaths with its value table and false-target memory), approaches its base, backs off along the line away from an approaching enemy track, attempts when every enemy recedes (the waypoint's program first, then the scorer's chunk families that Dyn predicts move the avatar toward the box, x a wait offset, chosen by a per-spot value table of the judge's verdicts, epsilon 0.2), and has each attempt judged by --verify-effect-model on five frames; two not-visible verdicts remember the track's view and refuse matching tracks; needs --chain, --ent and a Luna client (--arrive or --ontop-check)")
     ap.add_argument("--ask-floor", type=float, default=0.0, help="no new thinker ask within this many seconds of the last unless the body's queue is empty or an event happened (fade, hit, camera cut, verdict); 0 = off")
     ap.add_argument("--crl", default="", help="a CRL checkpoint (couch/agent/crl.py) that scores the planner's candidates on the bodies of arms K, S and P")
     ap.add_argument("--crl-arms", default="K,S,C", help="arms by body index modulo their count: K (CRL), S (CRL with each candidate's buttons from another candidate), C (the Dyn planner), P (on a chain waypoint without a program: the candidate with the highest predicted value of reaching that waypoint minus half its predicted hit and fade risk, committed like K; needs a --crl checkpoint with goals and a pv head, otherwise C; pv.jsonl), V (C plus the priced risk of a death and a hit from the CRL u/fade/hit heads), W (V with the --crl-control model)")
@@ -169,14 +164,10 @@ def main():
     ap.add_argument("--xp", type=float, default=0.0, help="probability that a standing body blocked 15-80 px from its target runs one structured button-timing chunk (logged in experiments.jsonl and plan.bin); with --crl or --xp > 0 every pool holds 48 structured candidates and is logged per tick in <run>/plan.bin")
     ap.add_argument("--remap", type=float, default=0.0, help="controller remapping (lock-step fleet): each body plays under one of 48 mappings (8 stick-grid symmetries x 6 A/B/Z permutations) and draws a new one every this many seconds of game time; the agent chooses, logs and learns its own pads, the game receives the remapped pad; changes in <run>/maps.bin; 0 = off")
     ap.add_argument("--remap-held", default="", help="comma-separated bodies that draw only from the 8 held-out mappings (all other bodies never use them)")
-    ap.add_argument("--brake", type=float, default=0.0, help="a body within this many px of a waypoint that has a program plans the hold objective toward it (stop there, buttons zeroed) instead of running past; 0 = off")
-    ap.add_argument("--luna", default="gpt-6-luna", help="the Codex model that confirms every state-changing local-VLM yes (chain arrival, NEAR brake hold) and alone judges the on-top check; none = the local VLM only")
+    ap.add_argument("--luna", default="gpt-6-luna", help="the Codex model that confirms every state-changing local-VLM yes (chain arrival); with --verify-effect-model, --ent and a chain, the always-on loop (couch/agent/loop.py) has the stronger model judge every salient moment near the goal box; none = the local VLM only and no loop")
     ap.add_argument("--luna-cap", type=int, default=60, help="at most this many confirmation calls per minute (token bucket); an overflow is logged (events.jsonl luna_skip) and the local VLM's second look decides")
-    ap.add_argument("--verify-effect-model", default="", help="a stronger Codex model (e.g. gpt-6.1-sol) that judges the effect checks (its own client, flight 3, timeout 90 s, outside the --luna-cap bucket) and the verifier's star and milestone claims; empty = --luna judges them")
-    ap.add_argument("--luna-checks", default="arrive,near,ontop,effect", help="which local-VLM decisions Luna confirms (arrive, near) or judges (ontop, effect: did a fired program's or experiment's expect happen, frames before / +1 s / +3 s); the others stay Qwen-only")
-    ap.add_argument("--brake-near", type=int, default=0, help="with --brake and --arrive: the brake keys on the local VLM saying, every this many ticks, that the body is within a few steps of its current waypoint that has a program (not on the goal pixel's distance); 0 = the pixel rule")
-    ap.add_argument("--arm-brake", default="all", help="bodies that brake: all, none, even, odd or a comma list")
-    ap.add_argument("--gap", type=int, default=0, help="a chain waypoint's program with two or more button runs waits a random 0..gap neutral ticks after its first run, one draw per firing shared by every cycle (logged as delay what=gap)")
+    ap.add_argument("--verify-effect-model", default="", help="a stronger Codex model (e.g. gpt-6.1-sol) that judges the loop's attempts and identity looks (its own client, flight 3, timeout 90 s, outside the --luna-cap bucket) and the verifier's star and milestone claims; empty = no loop")
+    ap.add_argument("--luna-checks", default="arrive", help="which local-VLM decisions Luna confirms (arrive); the loop adds its own attempt and identify kinds")
     ap.add_argument("--timings", default="", help="comma-separated own chain.jsonl files that seed the chain's measured timings (re-entry, entry to each waypoint, time at each waypoint) when the run has none yet")
     ap.add_argument("--arm-restart", default="none", help="bodies (all|none|even|odd|b,b,..) that end a life unlikely to progress by the chain's restart program (stopping over own timings)")
     a = ap.parse_args()
@@ -216,7 +207,7 @@ def main():
     buttons = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
     gpus = tuple(int(g) for g in a.gpus.split(","))
     env = RtFleet(a.envs, run / "sims", a.seed, tick_hz=a.hz, buttons=buttons, gpus=gpus) if a.rt else make(a.envs, run / "sims", a.seed, shards=min(8, a.envs), buttons=buttons, gpus=gpus)
-    s2 = route = ground = writer = outcome = trigger = verifier = practice = checker = luna = None
+    s2 = route = ground = writer = outcome = verifier = loop = luna = None
     try:
         tokens = Tokens().to(dev)
         tokens.load_state_dict({k[7:]: v for k, v in torch.load(a.tokens, map_location="cpu", weights_only=False)["net"].items() if k.startswith("tokens.")})
@@ -275,13 +266,7 @@ def main():
         if a.study:
             study = Study(dyn, store, a.study_dev)
         ground = Grounder(Local(model=a.ground_model, log=str(run / "ground_raw.jsonl"), workers=2 * a.envs + 2, timeout=3.0 if a.fast else 10.0, temperature=0.0, max_tokens=80 if a.fast else 300, instructions="Answer only with the requested JSON."), a.envs, env.frame_hw, fast=bool(a.fast)) if grounded(a) else None
-        checker = Grounder(Local(model=a.ground_model, log=str(run / "ontop_raw.jsonl"), workers=8, timeout=10.0, temperature=0.0, max_tokens=40, instructions="Answer only with the requested JSON."), a.envs, env.frame_hw) if a.ontop_check and (ground is None or a.chain_mode == "hybrid") else None
         student, starm = None, None
-        opts = np.array([float(x) for x in a.options.split(",")]) if a.options else None
-        assert opts is None or (len(opts) == 3 and a.fast and a.ground), "--options needs three probabilities, --fast and the grounder"
-        opts = opts / opts.sum() if opts is not None else None
-        if opts is not None:
-            pointer.options = True
         if a.chain or a.chain_mode == "thinker":
             from couch.agent.chain import ChainPointer
             assert a.chain_mode != "thinker" or a.point, "--chain-mode thinker needs --point 1"
@@ -302,7 +287,6 @@ def main():
             pointer.prime([x for x in a.timings.split(",") if x])
             if a.arrive:
                 pointer.arrive = Grounder(Local(model=a.ground_model, log=str(run / "arrive_raw.jsonl"), workers=16, timeout=10.0, temperature=0.0, max_tokens=40, instructions="Answer only with the requested JSON."), a.envs, env.frame_hw)
-                pointer.near = a.brake_near if a.brake else 0
         if a.student:
             from couch.agent.student import load as load_student
             from couch.agent.words import Words
@@ -315,13 +299,7 @@ def main():
         if outcome_config is not None:
             from couch.agent.outcome import Outcome
             outcome = Outcome(run, env.factors, a.envs, dev, a.seed, outcome_config)
-        if a.trigger:
-            assert (a.point or a.chain) and opts is None, "--trigger needs the thinker or a chain and replaces --options"
-            from couch.agent.trigger import Trigger
-            trigger = Trigger(a.envs, run, dev, hazard=a.hazard, seed=a.seed)
-            trigger.load()
-            pointer.trigger = True
-        if a.luna != "none" and (checker is not None or getattr(pointer, "arrive", None) is not None):
+        if a.luna != "none" and getattr(pointer, "arrive", None) is not None:
             from couch.agent.verify import Luna
             luna = Luna(run, a.luna, a.luna_cap, kinds=[k for k in a.luna_checks.split(",") if k], fx=a.verify_effect_model or None)
             if getattr(pointer, "arrive", None) is not None:
@@ -329,11 +307,10 @@ def main():
         if a.verify:
             from couch.agent.verify import Verifier
             verifier = Verifier(run, a.envs, cap_per_hour=a.verify_cap, life_cap=a.life_cap, model=a.luna if a.luna != "none" else "gpt-6-luna", strong=a.verify_effect_model or None)
-        if a.practice:
-            assert a.chain and a.ent and luna is not None and luna.sx is not None, "--practice needs --chain, --ent, a Luna client (--arrive or --ontop-check) and --verify-effect-model"
-            from couch.agent.practice import Practice
+        if a.chain and a.ent and luna is not None and luna.sx is not None:
+            from couch.agent.loop import Loop
             luna.kinds |= {"attempt", "identify"}
-            practice = Practice(run, a.envs, a.chain, luna, buttons, env.factors, a.practice, a.seed)
+            loop = Loop(run, a.envs, a.chain, luna, env.factors)
         ents = None
         if a.ent:
             from couch.perception.entities import Entities, roster
@@ -359,9 +336,8 @@ def main():
                          timing=tuple(x for x in a.timing.split(",") if x), tk=a.timing_k, tmargin=a.timing_margin, tterms=tuple(("death", "hit", "dealt", "milestone").index(x) for x in a.timing_terms.split(",") if x), ents=bool(a.ent_price), strike=bool(a.strike),
                          wm=wm, wpol=wpol, wpath=a.wm_policy or None, warm=bodies(a.arm_wm, a.envs) if wm is not None else None, wbeta=a.wm_beta)
         out = drive(env, run, a.minutes, tokens, foot, flow, dyn, pointer, labels, learner, seed=a.seed, film=a.film, hz=0.0 if a.rt else a.hz, watch=route, save=run / "dyn.pt" if a.learn and not a.study else None, still=bool(a.still),
-                    store=store, reader=reader, study=study, ground=ground, dodge=bool(a.dodge), avoid=bool(a.avoid), samples=a.samples, support=a.support, afloat=tuple(b for b in a.afloat.split(",") if b), eps=a.eps, jitter=a.jitter, sense=sense, keep=a.keep, fast=a.fast, student=student, starm=starm, options=opts, device=a.device, outcome=outcome,
-                    trigger=trigger, verifier=verifier, ask_floor=a.ask_floor, checker=checker, tick0=route.t, crl=crl,
-                    brake=a.brake, brake_arm=bodies(a.arm_brake, a.envs), pgap=a.gap, luna=luna, ents=ents, practice=practice)
+                    store=store, reader=reader, study=study, ground=ground, dodge=bool(a.dodge), avoid=bool(a.avoid), samples=a.samples, support=a.support, afloat=tuple(b for b in a.afloat.split(",") if b), eps=a.eps, jitter=a.jitter, sense=sense, keep=a.keep, fast=a.fast, student=student, starm=starm, device=a.device, outcome=outcome,
+                    verifier=verifier, ask_floor=a.ask_floor, tick0=route.t, crl=crl, luna=luna, ents=ents, loop=loop)
         if pointer is not None:
             earlier = json.loads((run / "answers.json").read_text()) if (run / "answers.json").exists() else []
             json.dump(earlier + pointer.answers, open(run / "answers.json", "w"), default=str)
@@ -377,16 +353,10 @@ def main():
             s2.close()
         if ground is not None:
             ground.local.close()
-        if checker is not None:
-            checker.local.close()
         if getattr(pointer, "arrive", None) is not None:
             pointer.arrive.local.close()
         if writer is not None:
             writer.close()
-        if trigger is not None:
-            trigger.close()
-        if practice is not None:
-            practice.close()
         if verifier is not None:
             verifier.close()
         if luna is not None:

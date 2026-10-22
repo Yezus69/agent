@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from crl_gate import CRLM, LAND, OUT, RUNS, Run, chunks, fetch, held, landings
 from couch.agent.crl import EK, spread
 from couch.agent.motor import Store, onehot
-from couch.agent.trigger import auc
+from couch.agent.scorer import auc
 
 
 @torch.no_grad()

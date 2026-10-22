@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from crl_gate import CTX, RUNS, Run, chunks, fetch, held, stages
 from funnel import STAKE
 from couch.agent.crl import CRL, MEM, OK, OTHR, memory, opp_rows, scene
-from couch.agent.trigger import auc
+from couch.agent.scorer import auc
 
 MID = (10, 20, 30)
 

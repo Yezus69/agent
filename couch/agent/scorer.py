@@ -60,6 +60,17 @@ def over(feet, air, s, E):
     return (s["tgt"] >= 0) & s["top"] & (air > 0.5) & ((feet[:, 0] - c[:, 0]).abs() <= sz[:, 0] / 2) & (feet[:, 1] <= top + sz[:, 1] / 4) & (feet[:, 1] >= top - 2 * s["asz"][:, 1])
 
 
+def auc(p, y):
+    p, y = np.asarray(p, float), np.asarray(y, bool)
+    if y.all() or not y.any():
+        return float("nan")
+    _, inv, cnt = np.unique(p, return_inverse=True, return_counts=True)
+    r = np.empty(len(p))
+    r[np.argsort(p, kind="stable")] = np.arange(1, len(p) + 1)
+    r = (np.bincount(inv, r) / cnt)[inv]
+    return float((r[y].sum() - y.sum() * (y.sum() + 1) / 2) / (y.sum() * (~y).sum()))
+
+
 def family(nact):
     sec = [(-1, 0)] + [(b, g) for b in range(nact) for g in (0, 2)]
     return np.array([(b, h, s, g, o, r) for b in range(nact) for h in (1, 2, 3, 5) for s, g in sec for o in (-1, 0, 1) for r in (0, 3)], np.int64)
@@ -238,7 +249,8 @@ class Scorer:
         self.tarms, self.tk, self.tmargin, self.tterms, self.hc, self.hd, self.hg, self.tw, self.trows = set(timing), tk, tmargin, np.isin(np.arange(4), tterms).astype(np.float32), [None] * n, np.zeros(n, int), np.zeros(n, np.float32), np.zeros(n, int), []
         if self.tarms:
             self.stats |= {"timing_plans": 0, "timing_holds": 0, "timing_go": 0, "timing_wait_ticks": 0, "timing_broken": 0}
-        self.ents, self.strike, self.ent, self.buttons, self.at = ents, strike, None, list(buttons), None
+        self.ents, self.strike, self.ent, self.buttons, self.at, self.fams = ents, strike, None, list(buttons), None, [None] * n
+        self.stats |= {"fam_plans": 0, "fam_picks": 0}
         self.tgt, self.top, self.sk, self.lastsk = np.zeros(n, np.int64), np.zeros(n, bool), [None] * n, np.full(n, -10 ** 9)
         if strike:
             self.stats |= {"strike_checks": 0, "strikes": 0}
@@ -336,6 +348,11 @@ class Scorer:
         self.planned[idx], self.cell[idx], self.goal[idx] = True, self.ring[k.cpu()].numpy(), goals.cpu().numpy()
         self.allow[idx] = np.packbits(np.asarray(allow, bool).reshape(len(idx), -1), 1, bitorder="little")[:, 0] if allow is not None else 255
         futs = self.draw(plan.chunks, self.tick, idx, k, plan.samples, len(plan.stops), goals.device)
+        a = len(plan.stops) + self.m
+        for j, i in enumerate(idx):
+            if self.fams[i] is not None:
+                futs[j, a:a + len(self.fams[i])] = torch.as_tensor(self.fams[i], device=futs.device, dtype=futs.dtype)
+                self.stats["fam_plans"] += 1
         if self.prop and (self.model is not None or self.wm is not None) and tok3 is not None:
             self.propose(idx, tok3, prev, foot3, goals, futs)
         return futs
@@ -623,6 +640,8 @@ class Scorer:
         for i, _ in plan.forced:
             self.eleft[i] = plan.commit
         self.pick[idx] = b.cpu().numpy()
+        a = len(plan.stops) + self.m
+        self.stats["fam_picks"] += sum(self.fams[i] is not None and a <= self.pick[i] < a + len(self.fams[i]) for i in idx)
         if self.strike:
             self.hit(idx, b)
         S = self.futs.shape[1]

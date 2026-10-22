@@ -77,20 +77,6 @@ def schema(buttons):
 
 REFLECTED = {"type": "object", "properties": {"notebook": {"type": "string"}, "keep": {"type": "array", "items": {"type": "integer"}}, "assign": {"type": "array", "items": {"type": "string"}}},
              "required": ["notebook", "keep", "assign"], "additionalProperties": False}
-STANDING = (" Also give standing: the decisive moves of the objectives as standing programs (at most 8), each with place: where the body must be "
-            "when the move starts, a few words naming it as it looks on the screen, written exactly as your bodies will name it in their intents; "
-            "start: where the body stands when the move begins, on top of that thing or at or in front of it; program: the move, in the same step format as a program in play; cycles: how many times in a row (1-8); expect: what the screen "
-            "shows when it worked. The controller arms a standing program whenever a body's intents name its place, holds the body still once it "
-            "stands where its start says, and fires the program itself at a moment its own timing test chooses. Keep the ones still needed, change the ones that failed (their verified counts are in YOUR ATTEMPTS), drop the rest.")
-
-
-def reflected(buttons):
-    step = schema(buttons)["properties"]["action"]["properties"]["program"]
-    item = {"type": "object", "properties": {"place": {"type": "string"}, "start": {"type": "string", "enum": ["on top of it", "at or in front of it"]}, "program": step, "cycles": {"type": "integer"}, "expect": {"type": "string"}},
-            "required": ["place", "start", "program", "cycles", "expect"], "additionalProperties": False}
-    return {**REFLECTED, "properties": {**REFLECTED["properties"], "standing": {"type": "array", "items": item}}, "required": REFLECTED["required"] + ["standing"]}
-
-
 def program(steps, buttons, factors, limit=100):
     out, total = [], 0
     for s in steps[:16]:
@@ -185,7 +171,6 @@ class Notebook:
         self.written = done + len(self.fresh)
         self.assign = json.loads((self.root / "assign.json").read_text()) if (self.root / "assign.json").exists() else []
         self.ledger = Ledger(self.root / "ledger.json")
-        self.standing = json.loads((self.root / "standing.json").read_text()) if (self.root / "standing.json").exists() else None
 
     def note(self, env, t, text, frame=None):
         with self.lock:
@@ -219,14 +204,11 @@ class Notebook:
             ImageDraw.Draw(im).text((x + 4, y + 2), f"#{j + 1} {r['note'][:26]}", fill=(0, 0, 0), font=FONT)
         return np.asarray(im), rows
 
-    def rewrite(self, text, keep, rows, seen, assign=(), standing=None):
+    def rewrite(self, text, keep, rows, seen, assign=()):
         with self.lock:
             if assign:
                 self.assign = list(assign)
                 (self.root / "assign.json").write_text(json.dumps(self.assign))
-            if standing is not None:
-                self.standing = list(standing)
-                (self.root / "standing.json").write_text(json.dumps(self.standing))
             kept = {rows[k - 1]["frame"] for k in keep if 1 <= k <= len(rows)}
             shown = {r["frame"] for r in rows}
             for r in self.places:
@@ -370,7 +352,6 @@ class Player:
         self.reflecting, self.reflected, self.reflections, self.t0 = None, {}, 0, time.time()
         self.calls = self.failed = self.reflex = 0
         self.hasked, self.since, self.metered, self.lat, self.wait = np.full(n, -10 ** 9), np.full(n, -1), time.time(), 70, 60.0
-        self.trigger, self.parsed = False, {}
 
     def offer(self, jpgs):
         for i, j in enumerate(jpgs):
@@ -384,21 +365,6 @@ class Player:
 
     def attempt(self, phrase, kind, secs=0.0, env=0):
         self.books[env].ledger.event(phrase, kind, secs)
-
-    def standing(self, i):
-        book = self.books[i]
-        c = self.parsed.get(id(book))
-        if c is None or c[0] is not book.standing:
-            rows = []
-            for s in book.standing or []:
-                if not isinstance(s, dict) or not str(s.get("place", "")).strip():
-                    continue
-                p, k = looped(s.get("program"), self.buttons, self.factors, s.get("cycles"))
-                if len(p) and p[:, 1:].any():
-                    place = str(s["place"]).strip()[:120]
-                    rows.append((place, place, p, k, str(s.get("expect", "")), {"on top of it": True, "at or in front of it": False}.get(s.get("start"))))
-            c = self.parsed[id(book)] = (book.standing, rows)
-        return c[1]
 
     def same(self, a, b):
         if not a or not b:
@@ -428,16 +394,6 @@ class Player:
         if getattr(self, "concrete_intents", False):
             hands += " each intent must name one visually distinguishable destination AND the observable relation that completes it, such as feet on top of a platform, through a doorway into the next room, or at the foot of a staircase; do not give only an object's name; avoid direction-only instructions or unbounded terrain such as open grass, continuing left, or a path away from something; use a program when there is no distinguishable destination,"
             notes += "Your hands now learn from verified outcomes of your own attempts. Use your own attempt history to practise unresolved obstacles that block the game's objective, then move on when they work; assign that practice yourself at notebook reflections.\n"
-        if getattr(self, "options", False):
-            hands += " it starts a go's then-program when it sees on a fresh frame that the body is where that program must begin (judged from your expect), on the way to the first intent or on arrival, so say in expect where it must start,"
-        if self.trigger:
-            hands += (" it keeps your STANDING PROGRAMS and a go's then-program armed: whenever a body's intents name a standing program's place (a then-program: "
-                      "the go's first intent), it holds the body still once it stands there and fires the program itself at a moment its own timing test chooses "
-                      "(a standing program from where its start says; a then-program that starts with a jump or a pound with the stick released only when the body "
-                      "stands ON TOP of the thing it acts on, any other right at or in front of it), then tells you whether the result was verified; so name a standing program's place in the intents exactly as it is written,")
-            notes += "STANDING PROGRAMS (yours, from your notebook rewrites; armed whenever a body's intents name the place):\n" + ("".join(
-                f"- '{s['place']}'" + (f" (from {s['start']})" if s.get("start") else "") + f": {self.steps(s.get('program') or [])}" + (f" x{s['cycles']}" if (s.get("cycles") or 1) > 1 else "") + f"; expect: {s.get('expect', '')}\n"
-                for s in book.standing or [] if isinstance(s, dict) and s.get("place")) or "- none yet (you write them at your next notebook rewrite)\n") + "\n"
         return (head + notes + last + f"\nYou are body {i} of {self.n}. Game time for this body: {round(t / self.hz)} s since power-on. OBJECTIVE FOR THIS BODY (from your last notebook rewrite): {goal}\n\n"
                 + PLAY.format(lat=max(1, round(self.lat / self.hz)), hands=hands, steer="steering around enemies but not drops or water" if self.avoid else "it avoids nothing",
                               coords="x and y relative to the image in 0-1000, 0 0 at the top left and 1000 1000 at the bottom right" if self.rel else "pixels of the ORIGINAL frame = half the position in the image you see; origin top left, x right, y down"))
@@ -563,13 +519,11 @@ class Player:
             except Exception:
                 a = None
             if isinstance(a, dict) and isinstance(a.get("notebook"), str) and a["notebook"].strip() and len(a["notebook"].split()) <= 1400:
-                book.rewrite(a["notebook"], [k for k in (a.get("keep") or []) if isinstance(k, int)], rows, seen, [str(x)[:160] for x in (a.get("assign") or [])][:self.n],
-                             [s for s in a.get("standing") or [] if isinstance(s, dict) and isinstance(s.get("program"), list) and all(isinstance(x, dict) and {"stick", "tilt", "buttons", "ticks"} <= x.keys() for x in s["program"])][:8]
-                             if self.trigger and isinstance(a.get("standing"), list) else None)
+                book.rewrite(a["notebook"], [k for k in (a.get("keep") or []) if isinstance(k, int)], rows, seen, [str(x)[:160] for x in (a.get("assign") or [])][:self.n])
                 self.reflections += 1
             return
         books = list(dict.fromkeys(self.books))
-        ready = [b for b in books if (not b.assign and time.time() - self.t0 > 60) or (self.trigger and b.standing is None and b not in self.reflected and time.time() - self.t0 > 60)
+        ready = [b for b in books if (not b.assign and time.time() - self.t0 > 60)
                  or (b.recent() and (time.time() - self.reflected.get(b, self.t0) >= self.reflect_every or len(b.recent()) >= 60))]
         if not ready:
             return
@@ -586,11 +540,8 @@ class Player:
                 + (f"KEPT FRAMES: {len(rows)} on the sheet, numbered.\n\n" if rows else "KEPT FRAMES: none.\n\n") + REFLECT.replace("{n}", str(self.n)))
         if getattr(self, "concrete_intents", False):
             text += "\nYour hands learn from verified outcomes of your own attempts. Assign practice on unresolved obstacles from your own play that block the game's objective; repeat informative attempts and move on when they work. You choose what to practise from the evidence above."
-        if self.trigger:
-            text = text.replace(" Answer JSON only.", STANDING + " Answer JSON only.") + "\nCURRENT STANDING PROGRAMS:\n" + ("".join(
-                f"- place '{s['place']}'" + (f", start {s['start']}" if s.get("start") else "") + f": {self.steps(s.get('program') or [])} x{s.get('cycles') or 1}; expect: {s.get('expect', '')}\n" for s in book.standing or [] if isinstance(s, dict) and s.get("place")) or "- none yet\n")
         model, cap = self.reflector or self.models[min(self.tier, len(self.models) - 1)]
-        self.reflecting = ((self.writer or self.s2).ask(text, [sheet] if sheet is not None else [], schema=reflected(self.buttons) if self.trigger else REFLECTED, effort="high", key=f"reflect:{self.reflections}:{model}", scale=1, model=model, cap=cap), rows, len(fresh), book)
+        self.reflecting = ((self.writer or self.s2).ask(text, [sheet] if sheet is not None else [], schema=REFLECTED, effort="high", key=f"reflect:{self.reflections}:{model}", scale=1, model=model, cap=cap), rows, len(fresh), book)
 
     def stats(self):
         books = list(dict.fromkeys(self.books))

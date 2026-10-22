@@ -18,6 +18,16 @@ from couch.agent.scorer import PX, price
 from couch.agent.wm import WM, Data, device, stores
 from couch.agent.wmp import MIX, ORDER, QK, REL, RSC, Moments, Policy, attach, cost, gfeat, roll, summary, tally, tdloss
 
+SMALL = 0.1
+
+
+def resume(pol, opt, st):
+    own = pol.state_dict()
+    pol.load_state_dict({k: v if own[k].shape == v.shape else torch.cat([v.to(own[k].device), own[k][len(v):]]) for k, v in st["model"].items()})
+    if all(own[k].shape == v.shape for k, v in st["model"].items()):
+        opt.load_state_dict(st["opt"])
+    pol.step = st.get("step", 0)
+
 
 def latest(path):
     p = Path(path)
@@ -155,7 +165,7 @@ def main():
     ap.add_argument("--follow", type=int, default=0, help="1: reload the newest world-model snapshot at each refresh")
     ap.add_argument("--threads", type=int, default=16)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--relation", default="", help="a relation from the general vocabulary (near, touching, on_top, away_from, inside) between the avatar and the target entity: its progress and held events join the critic's TD target, priced in ticks")
+    ap.add_argument("--relation", default="", help="a relation from the general vocabulary (near, touching, on_top, away_from, inside) between the avatar and the target entity, counted only on tracks the fleet's judge confirmed (events.jsonl attempt rows; stores without them carry no relation labels): its progress and held events join the critic's TD targets; only the progress is priced, at SMALL times its measured ticks per unit (the judged attempt successes carry the reward)")
     ap.add_argument("--target-id", type=int, default=3, help="the target's entity id in the thinker's chain.json entities")
     ap.add_argument("--target-cls", type=int, default=0, help="match the target by entity class instead of id")
     ap.add_argument("--rel-conf", type=float, default=0.3)
@@ -175,7 +185,7 @@ def main():
         d = Data(roots(), A=a.anchors, seed=a.seed, threads=a.threads, log=lambda s: w(event="skip", why=s), weight={k: float(v) for k, v in (x.split("=") for x in a.weight.split(",") if x)})
         rp = attach(d.src, a.target_cls or a.target_id, a.relation, "cls" if a.target_cls else "id", a.rel_conf) if a.relation else None
         mo = Moments(d, mix=[float(x) for x in a.mix.split(",")], A=a.anchors, seed=a.seed, threads=a.threads, n=a.nstep)
-        st = tally(d.src) | ({"rprice": [rp["held"], rp["prog"]]} if rp else {})
+        st = tally(d.src) | ({"rprice": [None, SMALL * rp["prog"]]} if rp else {})
         if rp:
             w(event="relation", prices=rp, rel=a.relation, target=a.target_cls or a.target_id, by="cls" if a.target_cls else "id", conf=a.rel_conf, events=[int(s.rev[:, s.bodies].sum()) for s in d.src], on=[int(s.ron[:, s.bodies].sum()) for s in d.src])
         w(event="data", seconds=round(time.time() - t0, 1), stores=len(d.src), train_frames=int(d.U.sum()), moments=mo.info(), prices=st)
@@ -196,10 +206,7 @@ def main():
         opt = torch.optim.AdamW([{"params": [p for k, p in pol.named_parameters() if k != "actor.keep"], "base": a.lr}, {"params": [pol.actor.keep], "base": 30 * a.lr, "weight_decay": 0.0}], lr=a.lr, weight_decay=0.01)
         ck = out / f"{nm}.pt"
         if ck.exists():
-            st = torch.load(ck, map_location="cpu", weights_only=False)
-            pol.load_state_dict(st["model"])
-            opt.load_state_dict(st["opt"])
-            pol.step = st.get("step", 0)
+            resume(pol, opt, torch.load(ck, map_location="cpu", weights_only=False))
         pols.append(pol)
         opts.append(opt)
         cks.append(ck)

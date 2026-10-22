@@ -1,4 +1,5 @@
 import importlib.util
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -51,12 +52,16 @@ def test_relation_td_target_equals_the_monte_carlo_value_and_the_50_tick_label()
 
 
 def test_the_relation_critic_trains_with_a_shuffled_twin_and_prices_into_the_cost(tmp_path):
-    for i in range(2):
+    for i in range(3):
         synth(tmp_path / f"r{i}", seed=i)
         ents(tmp_path / f"r{i}", seed=i)
-    d = Data([tmp_path / f"r{i}" / "store" for i in range(2)], A=3, threads=2)
+        if i < 2:
+            (tmp_path / f"r{i}" / "events.jsonl").write_text("".join(json.dumps({"kind": "attempt", "env": b, "track": [3, 0], "confirmed": True}) + "\n" for b in range(N)))
+    d = Data([tmp_path / f"r{i}" / "store" for i in range(3)], A=3, threads=2)
     rp = attach(d.src, 3, "on_top")
-    assert rp["events"] > 0 and rp["held"] > 0 and all(s.rev.any() and s.rsens for s in d.src)
+    assert rp["events"] > 0 and rp["held"] > 0 and all(s.rev.any() and s.rsens for s in d.src[:2]) and not d.src[2].rsens and not d.src[2].rev.any()
+    d.src = d.src[:2]
+    d.f, d.U, d.Fn, d.Rn = d.f[:2], d.U[:2], d.Fn[:2], d.Rn[:2]
     mo = Moments(d, A=3, seed=0, threads=2)
     bt = mo.batch(6)
     assert bt["rl"].shape == (6, 3, 5) and bt["rm"].shape == (6, 3, 2) and (bt["rs"] == 1).all() and (bt["rm"][..., 1] == 1).all()

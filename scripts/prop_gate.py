@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch.agent.crl import CRL, Prop, goalvec
 from couch.agent.motor import H, Chunks, Dyn, Planner
 from couch.agent.scorer import FORCED, ROW, Scorer
-from couch.agent.trigger import auc
+from couch.agent.scorer import auc
 
 RUNS = Path("/home/yezus/agent/runs")
 F_ = [25] + [2] * 8

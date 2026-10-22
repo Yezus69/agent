@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, "/home/yezus/agent/runs/rl/build")
 from eval_score import stages
 from couch.agent.motor import Dyn, H, Store, onehot
-from couch.agent.trigger import auc
+from couch.agent.scorer import auc
 
 RUNS = Path("/home/yezus/agent/runs")
 OUT = RUNS / "s3/crl/gate"

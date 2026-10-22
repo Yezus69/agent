@@ -175,7 +175,7 @@ def cost(wm, pol, mem, pads, foot0, goal, has, P, kend=H, tcost=3.0, beta=1.0, r
     return c, info
 
 
-def tdlabels(e, stop, seg, pos, ks=QK, n=NSTEP, h=H, gamma=GAMMA, ctx=CTX):
+def tdlabels(e, stop, seg, pos, ks=QK, n=NSTEP, h=H, gamma=GAMMA, ctx=CTX, w=None):
     pos = np.asarray(pos, np.int64)
     A, K, C = len(pos), len(ks), e.shape[1]
     r, b, m = np.zeros((A, K, C), np.float32), np.zeros((A, K, C), np.float32), np.zeros((A, K), np.float32)
@@ -190,8 +190,8 @@ def tdlabels(e, stop, seg, pos, ks=QK, n=NSTEP, h=H, gamma=GAMMA, ctx=CTX):
             st = stop[sl] | (seg[sl] != seg[p])
             s0 = int(np.argmax(st)) + 1 if st.any() else da
             ev = e[sl].astype(bool) & (np.arange(1, da + 1) <= s0)[:, None]
-            got = ev.any(0)
-            r[a, j] = np.where(got, gamma ** (ev.argmax(0) + 1.0), 0.0)
+            got, f = ev.any(0), ev.argmax(0)
+            r[a, j] = np.where(got, gamma ** (f + 1.0) * (1.0 if w is None else w[sl][f, np.arange(C)]), 0.0)
             b[a, j] = np.where(got | st.any(), 0.0, gamma ** da)
             m[a, j] = 1
     return r, b, m, d
@@ -232,7 +232,7 @@ def window(s, b, w0, pos, n=NSTEP):
     sl = slice(w0, w0 + L)
     e = s.evs[sl, b]
     y, gm = labels(e, s.ustop[sl, b], s.seg[sl, b], pos)
-    qy, qb, qm, qd = tdlabels(e, s.ustop[sl, b], s.seg[sl, b], pos, n=n)
+    qy, qb, qm, qd = tdlabels(e, s.ustop[sl, b], s.seg[sl, b], pos, n=n, w=np.c_[np.ones((L, 3), np.float32), s.msw[sl, b]] if hasattr(s, "msw") else None)
     ent = np.zeros((L, 8, 11), np.float32)
     if s.ent is not None and w0 < len(s.ent):
         x = entarr(np.asarray(s.ent[w0:w0 + L, b]))
@@ -245,16 +245,36 @@ def window(s, b, w0, pos, n=NSTEP):
     return out
 
 
+def confirmed(run):
+    keep, p = {}, Path(run) / "events.jsonl"
+    for line in open(p, "rb") if p.exists() else ():
+        if b'"kind": "attempt"' not in line:
+            continue
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if (r.get("confirmed") or r.get("identity") is True) and isinstance(r.get("track"), list):
+            keep.setdefault(int(r["env"]), set()).add(tuple(int(x) for x in r["track"]))
+    return keep
+
+
 def attach(src, target, rel="on_top", by="id", conf=0.3):
     E, Pg, S = [], [], []
     for s in src:
         s.rev, s.rprog, s.ron = np.zeros((s.R, s.n), bool), np.zeros((s.R, s.n), np.float32), np.zeros((s.R, s.n), bool)
-        s.rsens = s.ent is not None
+        keep = confirmed(s.run)
+        s.rsens = s.ent is not None and bool(keep)
         if not s.rsens:
             continue
         R = min(s.R, len(s.ent))
+        t = np.concatenate([t0 + np.arange(k) for t0, k in zip(s.tick0, s.lens)])[:R]
         for b in range(s.n):
-            r = relation(entarr(np.asarray(s.ent[:R, b])), target, rel, by, seg=s.seg[:R, b], conf=conf)
+            x = entarr(np.asarray(s.ent[:R, b]))
+            born = np.rint(t[:, None] - x[..., 8]).astype(np.int64)
+            known = np.isin(np.arange(x.shape[1])[None] * 2 ** 40 + born, [k * 2 ** 40 + t0 for k, t0 in keep.get(b, ())])
+            x[..., 0] = np.where((x[..., 1 if by == "cls" else 0] == target) & ~known, 0, x[..., 0])
+            r = relation(x, target, rel, by, seg=s.seg[:R, b], conf=conf)
             s.rev[:R, b], s.rprog[:R, b], s.ron[:R, b] = r["event"], r["prog"], r["on"]
         E.append(s.rev[:, s.bodies])
         Pg.append(s.rprog[:, s.bodies])

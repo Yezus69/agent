@@ -9,7 +9,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch.agent.crl import CHAIN, CRL, GAMMA, PLACES, Source, goals
 from couch.agent.motor import H
-from couch.agent.trigger import auc
+from couch.agent.scorer import auc
 
 S3 = Path("/home/yezus/agent/runs/s3")
 C, GAP, FAR, SOON, BLOCK = 150, 30, 600, 50, 3000

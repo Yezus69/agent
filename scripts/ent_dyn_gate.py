@@ -9,7 +9,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch.agent.crl import CRL, ER, NE, OK, Source, entarr, ent_rows
 from couch.agent.motor import H
-from couch.agent.trigger import auc
+from couch.agent.scorer import auc
 
 MID = (10, 20, 30)
 CTX = 152

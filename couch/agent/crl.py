@@ -13,7 +13,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from couch.agent.motor import ARRIVE, CELL, DEATH, EXIT, GRID, HIT, H, Dyn, Store, decode, onehot, twohot
+from couch.agent.motor import ARRIVE, ATTEMPT_OK, CELL, DEATH, EXIT, GRID, HIT, H, Dyn, Store, decode, onehot, twohot
 from couch.agent.scorer import FORCED, ROW, XP
 from couch.agent.sense import chain_rows
 from couch.perception.entities import KIND, REC as ENT
@@ -763,26 +763,29 @@ class Source:
             else:
                 self.why = f"sense LAG extra={self.extra}"
                 print(f"skip {self.root}: {self.why}", flush=True)
-        self.death, self.xit, self.dealt, self.ms = (np.zeros((R, self.n), np.uint8) for _ in range(4))
+        self.death, self.xit, self.dealt, self.ms, self.ok = (np.zeros((R, self.n), np.uint8) for _ in range(5))
         if ev is not None:
             self.death, self.xit, self.dealt = ((ev & DEATH) > 0).astype(np.uint8), ((ev & EXIT) > 0).astype(np.uint8), ((ev & DEALT) > 0).astype(np.uint8)
         hasms = bool((self.root / "ms.bin").exists() and R)
         if hasms:
             x = np.asarray(self.view("ms", np.uint8)[:R])
-            self.ms = ((np.r_[x, np.zeros((R - len(x), self.n), np.uint8)] & MS) > 0).astype(np.uint8)
+            x = np.r_[x, np.zeros((R - len(x), self.n), np.uint8)]
+            self.ms, self.ok = ((x & MS) > 0).astype(np.uint8), ((x & ATTEMPT_OK) > 0).astype(np.uint8)
         self.arr = np.zeros((R, self.n), np.uint8) if ev is None else ((ev & ARRIVE) > 0).astype(np.uint8)
         for r, env, _, why, hi, t in chain_rows(self.run / "chain.jsonl", tick, ("advance",)):
             if why == "verified" and env < self.n and r < hi and tick[r] == t:
                 self.arr[r, env] = 1
-        mson = hasms and (em.get("milestone") is True or bool(self.ms.any()))
+        mson = hasms and (em.get("milestone") is True or bool(self.ms.any()) or bool(self.ok.any()))
         if self.arrive:
             self.ms, mson = self.ms | self.arr, mson or bool(self.arr.any())
+        self.ok &= 1 - self.ms
         self.sensed = np.array([ev is not None, self.sense, ev is not None and (em.get("dealt") is True or bool(self.dealt.any())), mson])
         self.dt = deathtime(self.death, self.hit, tick)
         if self.shuffle is not None:
             rng = np.random.default_rng([self.shuffle, self.sid])
             self.hit, self.death, self.xit, self.dt = (roll(x, rng) for x in (self.hit, self.death, self.xit, self.dt))
             self.dealt, self.ms = roll(self.dealt, rng), roll(self.ms, rng)
+            self.ok = roll(self.ok, rng) & (1 - self.ms)
         self.forced = self.experiments()
         self.entities()
         self.plans(tick)
@@ -790,6 +793,8 @@ class Source:
         self.ustop = self.stop | self.death.astype(bool) | self.xit.astype(bool)
         self.dh = self.followed(tick)
         self.dm, self.tm = self.followed(tick, self.dealt, self.ms), self.lifetimes()
+        share = json.load(open(self.run / "loop.json")).get("share", 1.0) if (self.run / "loop.json").exists() else 1.0
+        self.msw, self.ms = np.where(self.ok > 0, np.float32(share), np.float32(1.0)), self.ms | self.ok
         self.count = [int(e[:, self.bodies].sum()) if self.sensed[i] else 0 for i, e in enumerate(self.outcomes())]
         tb = self.bodies
         ev = {}
