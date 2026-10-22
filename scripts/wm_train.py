@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import numpy as np
 import torch
 
-from couch.agent.wm import WEIGHT, Data, device, losses, stores, twin
+from couch.agent.wm import WEIGHT, Data, device, losses, resume, stores, twin
 
 NAME = {"none": "wm", "t0": "t0", "ta": "ta"}
 
@@ -32,6 +32,7 @@ def main():
     ap.add_argument("--remap-share", type=float, default=0.0, help="share of windows drawn whole inside one remapped controller segment (maps.bin map > 0); held-out maps are never drawn")
     ap.add_argument("--store-weight", default="", help="NAME=FACTOR,... multiplies the draw probability of stores whose path contains /NAME/")
     ap.add_argument("--blind", type=float, default=0.5, help="share of windows whose last 1-30 frames are masked (pads kept): the state must predict from memory and its own actions")
+    ap.add_argument("--recur", type=int, default=0, help="1 adds the recurrent summary token (a GRU over the frames' final-layer tokens) to the state; an 18-token checkpoint resumes with rd zero-padded and the new parts fresh")
     a = ap.parse_args()
     out, dev = Path(a.out), torch.device(a.dev)
     out.mkdir(parents=True, exist_ok=True)
@@ -49,21 +50,14 @@ def main():
     lin = []
     for k in kinds:
         torch.manual_seed(a.seed)
-        m = twin(k).to(dev).train()
+        m = twin(k, recur=a.recur).to(dev).train()
         opt = torch.optim.AdamW(m.parameters(), lr=a.lr, weight_decay=0.05, betas=(0.9, 0.95))
-        ck, step = out / f"{NAME[k]}.pt", 0
+        ck = out / f"{NAME[k]}.pt"
         if ck.exists():
-            st = torch.load(ck, map_location="cpu", weights_only=False)
-            m.load_state_dict(st["model"], strict=False)
-            names = [n for n, _ in m.named_parameters()]
-            old = [n for n in names if n in st["model"]]
-            st["opt"]["state"] = {names.index(old[i]): v for i, v in st["opt"]["state"].items()}
-            st["opt"]["param_groups"][0]["params"] = list(range(len(names)))
-            opt.load_state_dict(st["opt"])
-            step = st["step"]
+            resume(m, opt, torch.load(ck, map_location="cpu", weights_only=False))
         lin.append({"kind": k, "name": NAME[k], "m": m, "opt": opt, "ck": ck, "ema": {}})
     step = max(0, min(torch.load(x["ck"], map_location="cpu", weights_only=False)["step"] for x in lin) if all(x["ck"].exists() for x in lin) else 0)
-    w(event="start", time=time.time(), step=step, kinds=kinds, dev=a.dev, batch=a.batch, anchors=a.anchors, remap_share=a.remap_share, store_weight=sw, blind=a.blind, params={x["name"]: sum(p.numel() for p in x["m"].parameters()) for x in lin})
+    w(event="start", time=time.time(), step=step, kinds=kinds, dev=a.dev, batch=a.batch, anchors=a.anchors, remap_share=a.remap_share, store_weight=sw, blind=a.blind, recur=a.recur, params={x["name"]: sum(p.numel() for p in x["m"].parameters()) for x in lin})
     data.rng = np.random.default_rng([a.seed, step])
     q = data.stream(a.batch)
     stop = out / f"STOP_{tag}"

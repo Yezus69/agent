@@ -244,10 +244,11 @@ ERAW = 12
 
 
 class WM(nn.Module):
-    def __init__(self, factors=FACT, ctx=CTX, d=256, slots=16, layers=6, heads=8, ens=2, mem=CTX):
+    def __init__(self, factors=FACT, ctx=CTX, d=256, slots=16, layers=6, heads=8, ens=2, mem=CTX, recur=0):
         super().__init__()
-        self.cfg = {"factors": list(factors), "ctx": ctx, "d": d, "slots": slots, "layers": layers, "heads": heads, "ens": ens, "mem": mem}
-        self.factors, self.mem, self.S, self.q = list(factors), mem, slots, 0.5
+        self.cfg = {"factors": list(factors), "ctx": ctx, "d": d, "slots": slots, "layers": layers, "heads": heads, "ens": ens, "mem": mem} | ({"recur": recur} if recur else {})
+        self.factors, self.mem, self.S, self.q, self.recur = list(factors), mem, slots, 0.5, bool(recur)
+        self.nt = slots + 2 + self.recur
         P = sum(factors)
         self.cell, self.cpos, self.sq = nn.Linear(64, d), nn.Parameter(torch.randn(300, d) * 0.02), nn.Parameter(torch.randn(slots, d) * 0.02)
         self.pool, self.pn = nn.MultiheadAttention(d, heads, batch_first=True), nn.LayerNorm(d)
@@ -259,11 +260,16 @@ class WM(nn.Module):
         self.footh = nn.ModuleList(mlp(2 * d, d, 5) for _ in range(ens))
         self.outh = nn.ModuleList(mlp(2 * d, d, 4) for _ in range(ens))
         self.enth = nn.ModuleList(mlp(2 * d + ERAW, d, 3) for _ in range(ens))
-        self.mtok, self.bemb, self.rd = nn.Parameter(torch.randn(d) * 0.02), nn.Parameter(torch.randn(d) * 0.02), nn.Linear((slots + 2) * d, d)
+        self.mtok, self.bemb, self.rd = nn.Parameter(torch.randn(d) * 0.02), nn.Parameter(torch.randn(d) * 0.02), nn.Linear(self.nt * d, d)
         nn.init.zeros_(self.rd.weight)
         nn.init.zeros_(self.rd.bias)
         with torch.no_grad():
-            self.rd.weight[:, -d:] = torch.eye(d)
+            self.rd.weight[:, (slots + 1) * d:(slots + 2) * d] = torch.eye(d)
+        if recur:
+            self.rin, self.rec, self.rq = nn.Linear(3 * d, d), nn.GRU(d, d, batch_first=True), nn.ModuleList(nn.Linear(d, d) for _ in range(ens))
+            for r in self.rq:
+                nn.init.zeros_(r.weight)
+                nn.init.zeros_(r.bias)
 
     def encode(self, tok, prev, foot, ev, ent, blind=None):
         N, T = tok.shape[:2]
@@ -282,7 +288,12 @@ class WM(nn.Module):
         z = z.reshape(N, T * (self.S + 2), -1)
         for b in self.blocks:
             z = b(z)
-        return self.norm(z).view(N, T, self.S + 2, -1)
+        z = self.norm(z).view(N, T, self.S + 2, -1)
+        if self.recur:
+            with torch.autocast(z.device.type, enabled=False):
+                s = self.rec(self.rin(torch.cat([z[:, :, 2:].mean(2), z[:, :, 0], z[:, :, 1]], -1).float()))[0]
+            z = torch.cat([z, s[:, :, None].to(z.dtype)], 2)
+        return z
 
     def state(self, bt, shuffle=None):
         tok, pad, foot, ev, ent, pos = bt["tok"], bt["pad"], bt["foot"], bt["ev"], bt["ent"], bt["pos"]
@@ -298,7 +309,7 @@ class WM(nn.Module):
             idx = pos[..., None] + torch.arange(-self.mem + 1, 1, device=pos.device)
             idx = idx.clamp_min(0)
             g = lambda x: x[ar[..., None], idx].flatten(0, 1)
-            mem = self.encode(g(tok), g(pad[:, :CTX]), g(foot[:, :CTX]), g(ev[:, :CTX]), g(ent[:, :CTX]), None if blind is None else g(blind))[:, -1].view(B, A, self.S + 2, -1)
+            mem = self.encode(g(tok), g(pad[:, :CTX]), g(foot[:, :CTX]), g(ev[:, :CTX]), g(ent[:, :CTX]), None if blind is None else g(blind))[:, -1].view(B, A, self.nt, -1)
         fut = pad[ar[..., None], pos[..., None] + 1 + torch.arange(FUT, device=pos.device)]
         return mem, fut
 
@@ -311,7 +322,10 @@ class WM(nn.Module):
         x0, e0, bq = decode(x0).reshape(B * A, 300, 64), e0.flatten(0, 1), None
         if ba is not None:
             x0, bq = x0 * (~ba).flatten()[:, None, None], (ba.flatten()[:, None] * self.bemb).to(z.dtype)
-        out = {"grid": torch.stack([x0[:, None] + d(x0.to(z.dtype), mem.flatten(0, 1), z, bq) for d in self.dec], 1),
+        mm, bqs = mem.flatten(0, 1), [bq] * len(self.dec)
+        if self.recur:
+            mm, bqs = mm[:, :-1], [(0 if bq is None else bq) + r(mm[:, -1]).to(z.dtype) for r in self.rq]
+        out = {"grid": torch.stack([x0[:, None] + d(x0.to(z.dtype), mm, z, b) for d, b in zip(self.dec, bqs)], 1),
                "foot": torch.stack([f(hz) for f in self.footh], 1), "out": torch.stack([f(hz) for f in self.outh], 1)}
         er = entraw(e0).to(z.dtype)
         ehz = torch.cat([hz[:, :, None].expand(-1, -1, 8, -1), er[:, None].expand(-1, len(KS), -1, -1)], -1)
@@ -334,12 +348,29 @@ class WM(nn.Module):
         torch.save({"cfg": self.cfg, "model": self.state_dict()} | extra, path)
 
     @classmethod
-    def load(cls, path, dev="cpu"):
+    def load(cls, path, dev="cpu", **kw):
         st = torch.load(path, map_location="cpu", weights_only=False)
-        m = cls(**st["cfg"])
-        m.load_state_dict(st["model"], strict=False)
+        m = cls(**(st["cfg"] | kw))
+        resume(m, None, st)
         m.step = st.get("step", -1)
         return m.to(dev).eval()
+
+
+def grow(v, p):
+    return F.pad(v, (0, p.shape[-1] - v.shape[-1])) if v.dim() == p.dim() and v.shape[:-1] == p.shape[:-1] and v.shape[-1] < p.shape[-1] else v
+
+
+def resume(m, opt, st):
+    ps = dict(m.named_parameters())
+    m.load_state_dict({k: grow(v, ps[k]) if k in ps else v for k, v in st["model"].items()}, strict=False)
+    if opt is not None and "opt" in st:
+        names = list(ps)
+        old = [n for n in names if n in st["model"]]
+        o = dict(st["opt"])
+        o["state"] = {names.index(old[i]): {k: grow(x, ps[old[i]]) for k, x in v.items()} for i, v in st["opt"]["state"].items()}
+        o["param_groups"] = [dict(st["opt"]["param_groups"][0], params=list(range(len(names))))]
+        opt.load_state_dict(o)
+    return st.get("step", 0)
 
 
 def gather(x, pos, ks=KS):
@@ -404,8 +435,8 @@ def losses(o, bt):
 WEIGHT = {"grid": 4.0, "foot": 1.0, "vis": 0.25, "sup": 0.25, "out": 1.0, "ent": 1.0, "ent_vis": 0.5}
 
 
-def twin(kind, factors=FACT):
-    return WM(factors, mem=2 if kind == "t0" else CTX)
+def twin(kind, factors=FACT, recur=0):
+    return WM(factors, mem=2 if kind == "t0" else CTX, recur=recur)
 
 
 def device(bt, dev):

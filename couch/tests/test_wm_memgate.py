@@ -23,7 +23,7 @@ def test_labels_split_extract_probe_table(tmp_path):
     records((-2, [(b, 1) for b in range(6)]), (200, [(b, 2 + 6 * b) for b in range(1, 6)])).tofile(tmp_path / "r" / "maps.bin")
     s = prep(Source(root))
     d = g.chomp(s)
-    assert np.allclose(d[30, 2, 0], np.hypot(80 - 100, 50 + 30 % 200 - 100), atol=0.1)
+    assert np.allclose(d[30, 2, 0], np.hypot((50 + 30 % 200 + 200) / 2 - 100, (80 + 150) / 2 - 100), atol=0.1)
     wins = g.lantern_windows(s, d, 40, 0)
     assert {w[0] for w in wins} == {"train", "test"} and all((w[1] % 6 == 5) == (w[0] == "test") for w in wins)
     assert all(CTX <= w[2] < s.R - CTX - 1 for w in wins) and sum(w[0] == "test" for w in wins) == 40

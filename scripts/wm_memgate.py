@@ -231,7 +231,7 @@ def table(res):
         if r:
             orc = "; ".join(f"{n[6:]} {ci(v)}" for n, v in r.items() if n.startswith("input."))
             rows.append(f"| {title} | {r['n']} / {r['n_train']} | {r['bodies']} | {r['chance']:.3f} | {ci(r['wm'])} | {ci(r['wm.blind10'])} | {ci(r['t0'])} | {ci(r['wm-t0'], '+')} | {ci(r['wm.blind10-t0'], '+')} | {orc} |")
-    return head + "\n".join(rows) + "\nState = all 18 last-layer tokens at CTX-1; wm.blind10 = the last 10 context frames blinded (grid, foot, entities, events; pads kept); L2-logistic probes, lambda chosen on train bodies b%6==4; CI90 body bootstrap.\n"
+    return head + "\n".join(rows) + "\nState = all last-layer tokens at CTX-1 (18, or 19 with the recurrent summary); wm.blind10 = the last 10 context frames blinded (grid, foot, entities, events; pads kept); L2-logistic probes, lambda chosen on train bodies b%6==4; CI90 body bootstrap.\n"
 
 
 def main():
