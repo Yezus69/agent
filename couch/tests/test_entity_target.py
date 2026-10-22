@@ -93,14 +93,14 @@ def test_tracked_entity_replaces_student_goal_and_untracked_falls_back(tmp_path)
     assert goals and goals[-1][1:3] == (3 * 16 + 8.0, 5 * 16 + 8.0)
 
 
-def test_side_contact_three_ticks_advances_and_fires_program(tmp_path):
+def test_side_contact_three_ticks_fires_program_without_advancing(tmp_path):
     ptr, sim = enter(tmp_path)
     touch = ent(1, slot(AVATAR, 117, 128, 12, 24, cls=1), POST)
     flick = lambda t: ent(1, FAR, POST) if t % 3 == 2 else touch
     go(ptr, sim, 120, 135, flick)
     assert ptr.k[0] == 0 and ptr.counts["entity_seen"] >= 15
     outs = go(ptr, sim, 135, 138, touch)
-    assert ptr.k[0] == 1 and outs[-1][0][0] == "program" and len(outs[-1][0][1]) == 5 and ptr.counts["standing"] == 1
+    assert ptr.k[0] == 0 and outs[-1][0][0] == "program" and len(outs[-1][0][1]) == 5 and ptr.counts["standing"] == 1
     r = [x for x in log(tmp_path) if x["kind"] == "entity_arrive"]
     assert len(r) == 1 and r[0]["wp"] == "w0" and r[0]["on"] == "side" and r[0]["px"] <= 2
 
@@ -124,7 +124,37 @@ def test_near_waypoint_asks_luna_then_on_top_needs_grounded_feet_in_top_band(tmp
     assert ptr.k[0] == 2
     sim.foot3[..., 3] = 1.0
     outs = go(ptr, sim, 140, 143, on)
-    assert ptr.k[0] == 3 and outs[-1][0][0] == "program"
+    assert ptr.k[0] == 2 and outs[-1][0][0] == "program"
+
+
+class Said(Luna):
+    def __init__(self, yes):
+        super().__init__()
+        self.yes, self.out = yes, []
+
+    def ask(self, kind, mid, i, t, *a, **kw):
+        self.asks.append((kind, mid))
+        self.out.append((mid, kind, self.yes))
+        return True
+
+    def verdicts(self, kinds):
+        out, self.out = [v for v in self.out if v[1] in kinds], [v for v in self.out if v[1] not in kinds]
+        return out
+
+
+def test_a_program_waypoint_advances_only_on_a_judged_effect_and_fires_once_per_judgment(tmp_path):
+    for yes, k in ((False, 0), (True, 1)):
+        (tmp_path / str(yes)).mkdir()
+        luna = Said(yes)
+        ptr, sim = enter(tmp_path / str(yes), luna=luna)
+        ptr.frames = np.zeros((1, 240, 320, 3), np.uint8)
+        touch = ent(1, slot(AVATAR, 117, 128, 12, 24, cls=1), POST)
+        outs = go(ptr, sim, 120, 160, touch)
+        fired = [t for t, o in zip(range(120, 160), outs) if o[0] is not None and o[0][0] == "program"]
+        assert fired and ptr.k[0] == k and [a[0] for a in luna.asks] == ["effect"] * len([a for a in luna.asks])
+        assert len(fired) == (1 if yes else len(luna.asks) + (ptr.fx[0] is not None)) and all(b - a >= 30 for a, b in zip(fired, fired[1:]))
+        adv = [r for r in log(tmp_path / str(yes)) if r["kind"] == "advance"]
+        assert [r["why"] for r in adv] == ["effect"] * yes
 
 
 def test_engaged_brakes_on_target_distance_not_on_top(tmp_path):

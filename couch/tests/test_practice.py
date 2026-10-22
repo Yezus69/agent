@@ -189,12 +189,12 @@ def test_far_or_unverified_entity_does_not_engage_and_a_blind_judge_disengages(t
     assert ev[2]["t0"] - ev[1]["tick"] >= 600 and pr.cool[0] - ev[3]["seen"] == 1200
 
 
-def test_handoff_runs_the_entity_waypoint_program_and_advances_the_chain(tmp_path):
+def test_handoff_runs_the_entity_waypoint_program_without_advancing_past_it(tmp_path):
     from couch.tests.test_entity_target import Luna
     ptr, sim = enter(tmp_path, luna=Luna())
     ptr.frames = [np.zeros((24, 32, 3), np.uint8)]
     pads = ptr.handoff(0, "w2")
-    assert pads is not None and ptr.k[0] == 3 and ptr.fx[0]["ref"] == "w2" and ptr.busy[0] > ptr.tick
+    assert pads is not None and ptr.k[0] == 2 and ptr.fx[0]["ref"] == "w2" and ptr.busy[0] > ptr.tick
     assert ptr.handoff(0, "w2") is None
     ptr.paused[0] = True
     ptr.busy[0] = 0

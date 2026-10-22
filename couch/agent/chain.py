@@ -699,9 +699,9 @@ class ChainPointer:
         self.touching[i] = 0
         self.note("entity_arrive", i, wp=w["id"], entity=w["entity"], on=w["on"], px=round(d, 1))
         if w["pads"] is not None:
-            self.advance(i, "entity")
-            self.program(out, i, w["pads"], "standing")
-            self.fired(i, w["expect"], "program", w["id"], w["milestone"])
+            if not self.judging(i):
+                self.program(out, i, w["pads"], "standing")
+                self.fired(i, w["expect"], "program", w["id"], w["milestone"])
             return
         if i in self.confirm:
             return
@@ -855,6 +855,9 @@ class ChainPointer:
             r["wait"] = True
         return True
 
+    def judging(self, i):
+        return self.fx[i] is not None or any(j == i for j, _ in self.fxhold) or any(f["mid"].split(":")[0] == str(i) for f in self.fxwait.values())
+
     def unwait(self, i, f, why, yes=None, seen=None, ms=False):
         if self.fx[i] is f:
             self.fx[i] = None
@@ -900,6 +903,9 @@ class ChainPointer:
             dealt = yes is True
             ms = dealt and f["milestone"]
             self.unwait(i, f, word(yes), yes, seen, ms)
+            w = self.waypoint(i)
+            if dealt and f["tag"] in ("program", "trigger") and w is not None and w["id"] == f["ref"] and w["pads"] is not None:
+                self.advance(i, "effect")
             back = self.tick - f["tick"]
             self.effects += [(i, "dealt", back)] * dealt + [(i, "milestone", back)] * ms
             if self.run is not None:
@@ -1017,9 +1023,10 @@ class ChainPointer:
                 skip = min(self.reach[i])
                 w = self.wps[self.k[i] + skip]
                 self.note("claim", i, source="student", wp=w["id"], phrase=texts[j][skip], skip=skip, done=round(float(pd[first[j] + skip]), 3))
-                for s in range(skip + 1):
+                for s in range(skip + (w["pads"] is None)):
                     self.advance(i, "done", s == 0)
-                if w["pads"] is not None:
+                self.reach[i].clear()
+                if w["pads"] is not None and not self.judging(i):
                     self.program(out, i, w["pads"], "standing")
                     self.fired(i, w["expect"], "program", w["id"], w["milestone"])
             elif self.mode != "hybrid" or vis[j] >= 0.5:
@@ -1060,7 +1067,6 @@ class ChainPointer:
         self.note("practice_handoff", i, wp=w["id"], program=w["pads"] is not None)
         if w["pads"] is None:
             return None
-        self.advance(i, "practice")
         self.busy[i], self.asked[i] = self.tick + len(w["pads"]) + 2, self.tick
         self.fired(i, w["expect"], "program", w["id"], w["milestone"])
         return w["pads"]

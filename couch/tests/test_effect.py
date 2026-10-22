@@ -207,7 +207,12 @@ def fleet(tmp, yes, cap=60, starve=0, T=420):
 def test_program_firing_end_to_end_marks_the_store_and_logs_the_effect(tmp_path, yes):
     ptr, st, fx, ev = fleet(tmp_path, yes)
     r, n, answer = fx[0], int(yes), "yes" if yes else "no"
-    assert len(fx) == 1 and r["tag"] == "program" and r["ref"] == "w2" and r["milestone"] and r["why"] == answer and r["yes"] is yes and r["ms"] is yes
+    assert r["tag"] == "program" and r["ref"] == "w2" and r["milestone"] and r["why"] == answer and r["yes"] is yes and r["ms"] is yes
+    e = [x for x in ev if x["kind"] == "effect"]
+    assert (len(fx), int(ptr.k[0])) == (1, 3) if yes else len(fx) >= 3 and int(ptr.k[0]) == 2 and all(x["ref"] == "w2" and x["answer"] == "no" and x["tick"] >= y["seen"] for x, y in zip(e[1:], e))
+    adv = [x for x in map(json.loads, open(tmp_path / "chain.jsonl")) if x["kind"] == "advance" and x["wp"] == "w2"]
+    assert [x["why"] for x in adv] == (["effect"] if yes else [])
+    n = int(yes)
     t0 = r["tick"]
     e = [x for x in ev if x["kind"] == "effect"]
     assert e[0] == {"tick": t0, "env": 0, "kind": "effect", "seen": e[0]["seen"], "tag": "program", "ref": "w2", "waypoint": "w2", "expect": "post sinks", "answer": answer, "dealt": yes, "milestone": yes}

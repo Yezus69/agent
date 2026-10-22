@@ -218,7 +218,7 @@ def test_student_goals_hop_and_done(tmp_path):
     ptr.net.jump, ptr.net.done = -10.0, 10.0
     outs = run(ptr, sim, 150, 200)
     prog = [o[0] for o in outs if o[0] is not None and o[0][0] == "program" and len(o[0][1]) == 18]
-    assert ptr.k[0] == 3 and prog and prog[0][3] == []
+    assert ptr.k[0] == 2 and prog and prog[0][3] == [ptr.wps[2]["arms"][ptr.v[0]]]
     claims = [r for r in log(tmp_path) if r["kind"] == "claim"]
     assert claims[0]["source"] == "student" and claims[0]["wp"] == "w2" and claims[0]["skip"] == 2
     assert sum(ptr.arms["w0"]["a"]) == 4.0 and sum(ptr.arms["w1"]["a"]) == 2.0
