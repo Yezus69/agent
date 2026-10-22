@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from couch.agent.chain import EFFECT, EFFECTS, ChainPointer
 from couch.agent.motor import DEALT, MILESTONE
@@ -164,3 +165,62 @@ def test_effect_answers_become_dealt_labels(tmp_path, monkeypatch):
     assert ks == keys and list(y) == [1, 0] and list(body) == [3, 5]
     a, b = get(0)
     assert abs(int(a[0, 0, 0]) - 13) <= 2 and abs(int(b[0, 0, 0]) - 103) <= 2
+
+
+def fleet(tmp, yes, cap=60, starve=0, T=420):
+    import torch
+    from couch.agent.motor import Labels, Store
+    from couch.agent.play import outcome_log
+    from couch.tests.test_chain import FakeNet, FakeWords as W
+    from couch.tests.test_dealt import FACT, Shift
+    path = chain(tmp, timeout=60.0)
+    c = json.loads(path.read_text())
+    c["waypoints"][2]["milestone"] = True
+    path.write_text(json.dumps(c))
+    ptr, sim = ChainPointer(path, 1, FakeProposer(1), (240, 320), words=W(), seed=3, log=tmp, mode="student", student=FakeNet(done=10.0), buttons=BUTTONS, factors=FACTORS), Sim(1)
+    clk, cl = Clock(), Client()
+    ptr.luna = Luna(tmp, cap=cap, client=cl, clock=clk)
+    first = []
+    sim.push(0, entry())
+    L, st = Labels(1, FACT, torch.device("cpu"), ring=64, k=20), Store(tmp / "store", 1, FACT)
+    tok3 = torch.zeros(1, 3, 15, 20, 64, dtype=torch.int8)
+
+    def hook(t, out):
+        clk.t = t / 10
+        first.extend([ptr.fx[0]["tick"]] if ptr.fx[0] is not None and not first else [])
+        if starve and (not first or t < first[0] + starve):
+            ptr.luna.bucket.level, ptr.luna.bucket.t = -0.5, clk.t
+        for key, _, f in cl.futs:
+            if key.startswith("effect:") and not f.done():
+                f.set_result({"seen": "the post sank a little", "yes": yes})
+        outcome_log(tmp, st, outcomes(ptr, t))
+        L.step(Shift(), tok3, None, torch.tensor([[160.0, 180.0, 1, 1, 0]]), torch.zeros(1, 9, dtype=torch.long), torch.tensor([t == 0]))
+        st.step(L, tick=t)
+        frames_at(ptr, 1, t + 1)
+    frames_at(ptr, 1, 0)
+    run(ptr, sim, 0, T, hook)
+    st.close()
+    return ptr, st, read(tmp, "effect"), [json.loads(x) for x in open(tmp / "events.jsonl")]
+
+
+@pytest.mark.parametrize("yes", [True, False])
+def test_program_firing_end_to_end_marks_the_store_and_logs_the_effect(tmp_path, yes):
+    ptr, st, fx, ev = fleet(tmp_path, yes)
+    r, n, answer = fx[0], int(yes), "yes" if yes else "no"
+    assert len(fx) == 1 and r["tag"] == "program" and r["ref"] == "w2" and r["milestone"] and r["why"] == answer and r["yes"] is yes and r["ms"] is yes
+    t0 = r["tick"]
+    e = [x for x in ev if x["kind"] == "effect"]
+    assert e[0] == {"tick": t0, "env": 0, "kind": "effect", "seen": e[0]["seen"], "tag": "program", "ref": "w2", "waypoint": "w2", "expect": "post sinks", "answer": answer, "dealt": yes, "milestone": yes}
+    assert e[0]["seen"] >= t0 + 30
+    tick, col_ev, col_ms = np.asarray(st.view("tick"))[:, 0], np.asarray(st.view("ev"))[:, 0], np.asarray(st.view("ms"))[:, 0]
+    assert tick[np.flatnonzero(col_ev & DEALT)].tolist() == tick[np.flatnonzero(col_ms & MILESTONE)].tolist() == [t0] * n
+    assert [x["tick"] for x in ev if x["kind"] == "dealt"] == [x["tick"] for x in ev if x["kind"] == "milestone"] == [t0] * n
+
+
+def test_an_effect_over_the_cap_is_held_and_asked_when_a_token_comes_back(tmp_path):
+    ptr, st, fx, ev = fleet(tmp_path, True, cap=6, starve=60, T=500)
+    r = fx[0]
+    skips = [x for x in ev if x["kind"] == "luna_skip" and x["check"] == "effect"]
+    assert skips and r["why"] == "yes" and ptr.counts["effect_asks"] == 1 and ptr.counts.get("effect_skip", 0) == 0
+    assert all((x["tick"] - r["tick"]) % 10 == 0 for x in skips) and [x["tick"] for x in ev if x["kind"] == "dealt"] == [r["tick"]]
+    assert np.asarray(st.view("tick"))[np.flatnonzero(np.asarray(st.view("ev"))[:, 0] & DEALT), 0].tolist() == [r["tick"]]

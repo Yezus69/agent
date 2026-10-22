@@ -19,7 +19,7 @@ EVERY, SEEN, OUTS, MARGIN = 10, 300, 256, 0.05
 PLAYER, PROPOSER, CHAIN = 0, 1, 2
 WHEN, FRESH, XWIN, XLAG, COOL = 20, 30, 50, 100, 160
 KINDS = ("hit", "death", "fade", "exit", "entry", "dealt", "milestone", "arrive", "effect")
-AFTER, FXWAIT = (10, 30), 600
+AFTER, FXWAIT, FXHOLD = (10, 30), 600, 300
 EFFECT = ("These are three frames of a video game in time order: frame 1 just before the player's character started an attempt, frame 2 one second later, "
           "frame 3 three seconds later. The player expected this to happen: \"{expect}\". In seen, say briefly what changes from frame 1 to frames 2 and 3 "
           "(the character, other characters or creatures, objects; not the camera). yes only if the expected thing visibly happens in frame 2 or 3; no if it "
@@ -204,7 +204,7 @@ class ChainPointer:
         self.reach, self.busy, self.decided, self.sent, self.trying = [collections.deque(maxlen=3) for _ in range(n)], np.zeros(n, int), np.full(n, -10 ** 9), [None] * n, [None] * n
         self.lost = [None] * n
         self.ent, self.touching, self.tk, self.egap, self.eat = None, np.zeros(n, int), np.full(n, -1), np.full(n, np.inf), np.full(n, -10 ** 9)
-        self.fx, self.fxwait, self.effects = [None] * n, {}, []
+        self.fx, self.fxwait, self.fxhold, self.effects = [None] * n, {}, [], []
         self.xask, self.xgo, self.xrun, self.xnext, self.xrng = [None] * n, [None] * n, [None] * n, np.zeros(n, int), np.random.default_rng(seed + 29)
         self.evpos = os.stat(self.run / "events.jsonl").st_size if self.run is not None and (self.run / "events.jsonl").exists() else 0
         self.owner = np.full(n, PLAYER if player is not None else PROPOSER)
@@ -784,7 +784,7 @@ class ChainPointer:
             self.xnext[i] = self.tick + COOL
             self.counts["trial_control" if ctl else "trial_variant"] += 1
             self.xlog(i, "experiment_fired", {k: v for k, v in self.xrun[i].items() if k != "bits"})
-            self.fired(i, x["expect"], "experiment", x["id"], w["milestone"], variant=v, control=ctl)
+            self.fired(i, x["expect"], "experiment", x["id"], w["milestone"], variant=v, control=ctl, at=x["at"])
         if not self.xps or self.arrive is None or self.frames is None:
             return
         due = self.inside & (self.owner == CHAIN) & ((self.tick + 3 * np.arange(self.n)) % WHEN == 0) & (self.tick >= self.xnext) & (self.busy <= self.tick)
@@ -813,7 +813,7 @@ class ChainPointer:
             self.xgo[i] = (a[1], a[2])
 
     def bit(self, i, kind, t):
-        r = self.xrun[i] if 0 <= i < self.n else None
+        r = self.xrun[i] if 0 <= i < self.n and kind != "effect" else None
         if r is not None and r["tick"] <= t < r["tick"] + XWIN:
             r["bits"][kind] = 1
 
@@ -849,7 +849,7 @@ class ChainPointer:
             r["wait"] = True
         return True
 
-    def unwait(self, i, f, why, yes=None, seen=None):
+    def unwait(self, i, f, why, yes=None, seen=None, ms=False):
         if self.fx[i] is f:
             self.fx[i] = None
         r = self.xrun[i]
@@ -858,7 +858,7 @@ class ChainPointer:
             if yes:
                 r["bits"]["effect"] = r["bits"]["dealt"] = 1
         self.counts["effect_" + why] += 1
-        self.xlog(i, "effect", {k: v for k, v in f.items() if k != "shots"} | {"yes": yes, "why": why, "seen": seen})
+        self.xlog(i, "effect", {k: v for k, v in f.items() if k != "shots"} | {"yes": yes, "why": why, "seen": seen, "ms": ms})
 
     def effect(self):
         for i, f in enumerate(self.fx):
@@ -871,21 +871,35 @@ class ChainPointer:
             if self.run is not None:
                 (self.run / "effects").mkdir(exist_ok=True)
                 np.savez_compressed(self.run / "effects" / f"{f['mid'].replace(':', '_')}.npz", frames=np.stack(f["shots"]), ticks=np.array([f["tick"]] + [f["tick"] + a for a in AFTER]))
-            if self.luna.ask("effect", f["mid"], i, self.tick, list(f["shots"]), EFFECT.format(expect=f["expect"]), schema=EFFECTS):
+            for j, g in self.fxhold:
+                if j == i:
+                    self.unwait(i, g, "replaced")
+            self.fxhold = [(j, g) for j, g in self.fxhold if j != i] + [(i, f)]
+        hold, self.fxhold = self.fxhold, []
+        for i, f in hold:
+            if (self.tick - f["tick"]) % 10:
+                self.fxhold.append((i, f))
+            elif self.luna.ask("effect", f["mid"], i, self.tick, list(f["shots"]), EFFECT.format(expect=f["expect"]), schema=EFFECTS):
                 self.fxwait[f["mid"]] = f
                 self.counts["effect_asks"] += 1
-            else:
+            elif self.tick - f["tick"] >= FXHOLD:
                 self.unwait(i, f, "skip")
+            else:
+                self.fxhold.append((i, f))
         for mid, kind, yes in self.luna.verdicts(("effect",)) if self.luna is not None else ():
             f = self.fxwait.pop(mid, None)
             if f is None:
                 continue
-            i = int(mid.split(":")[0])
-            seen = (getattr(self.luna, "answers", {}).pop(mid, None) or {}).get("seen")
-            self.unwait(i, f, "yes" if yes else "no" if yes is False else "none", yes, seen)
-            if yes:
-                back = self.tick - f["tick"]
-                self.effects += [(i, "dealt", back)] + ([(i, "milestone", back)] if f["milestone"] else [])
+            i, seen = int(mid.split(":")[0]), (getattr(self.luna, "answers", {}).pop(mid, None) or {}).get("seen")
+            dealt = yes is True
+            ms = dealt and f["milestone"]
+            self.unwait(i, f, word(yes), yes, seen, ms)
+            back = self.tick - f["tick"]
+            self.effects += [(i, "dealt", back)] * dealt + [(i, "milestone", back)] * ms
+            if self.run is not None:
+                with open(self.run / "events.jsonl", "a") as fh:
+                    fh.write(json.dumps({"tick": int(f["tick"]), "env": i, "kind": "effect", "seen": int(self.tick), "tag": f["tag"], "ref": f["ref"], "waypoint": f.get("at", f["ref"]),
+                                         "expect": f["expect"], "answer": word(yes), "dealt": dealt, "milestone": ms}) + "\n")
 
     def xlog(self, i, kind, row):
         self.counts[kind] += 1

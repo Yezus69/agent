@@ -173,7 +173,7 @@ class Bucket:
         return True
 
 
-KEEP = {"near": 2, "ontop": 1, "effect": 0}
+KEEP = {"near": 2, "ontop": 1, "effect": -1}
 PARTLY = "partly"
 
 
