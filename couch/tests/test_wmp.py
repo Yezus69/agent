@@ -99,6 +99,12 @@ def test_roll_matches_the_world_model_heads_and_cost_shapes(tmp_path):
         pads = place(cand, dl, 100, FACT)
         cd, _ = cost(wm, pol, mem.flatten(0, 1), pads, foot0, goal, torch.ones(4), P, kend)
     assert c.shape == (4, 5) and torch.isfinite(c).all() and (c0.abs() < 1e-6).all() and info["p"].shape == (4, 5, 4) and cd.shape == (4, 5) and torch.isfinite(cd).all()
+    torch.nn.init.normal_(pol.critic[-1].weight, std=1.0)
+    with torch.no_grad():
+        cr, ir = cost(wm, pol, mem.flatten(0, 1), cand, foot0, goal, torch.ones(4), P, ref=2)
+        cn, iq = cost(wm, pol, mem.flatten(0, 1), cand, foot0, goal, torch.ones(4), P)
+    assert torch.equal(ir["q"][..., :2], iq["q"][..., :2]) and (ir["q"][..., 2:] <= ir["q"][:, 2:3, 2:]).all() and torch.equal(ir["q"][:, 2], iq["q"][:, 2])
+    assert (cr >= cn - 1e-4).all() and (cr > cn + 1e-3).any() and torch.allclose(cr[:, 2], cn[:, 2])
     assert pads.shape == (4, 5, 100, 9) and torch.equal(pads[:, 1, 5:25], cand[:, 1]) and (pads[:, 1, :5, 0] == 12).all() and (pads[:, 1, 25:, 1:] == 0).all() and torch.equal(pads[:, 0, :H], cand[:, 0])
 
 

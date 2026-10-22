@@ -16,7 +16,7 @@ import torch.nn.functional as F
 from couch.agent.motor import H, Chunks
 from couch.agent.scorer import PX, price
 from couch.agent.wm import WM, Data, device, stores
-from couch.agent.wmp import QK, Moments, Policy, cost, gfeat, roll, summary, tally
+from couch.agent.wmp import ORDER, QK, Moments, Policy, cost, gfeat, roll, summary, tally
 
 
 def latest(path):
@@ -59,7 +59,8 @@ def step_losses(wm, pol, bt, a, rng, chunks, P, dev):
     rnd = chunks.gseq(N, a.random, dev)
     cand = torch.cat([smp, logged[:, None], rnd], 1)
     with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=dev.type == "cuda"):
-        c, info = cost(wm, pol, mem, cand, f0[:, :2], g, has, P, H, a.tcost, a.beta)
+        c, info = cost(wm, pol, mem, cand, f0[:, :2], g, has, P, H, a.tcost, a.beta, ref=a.samples)
+        hza = roll(wm, mem, smp, [H])[0][:, :, 0]
     c = c.float()
     sd = c.std(1, keepdim=True) + 1.0
     w = torch.softmax(-(c - c.mean(1, keepdim=True)) / sd / a.tau, 1)
@@ -71,12 +72,15 @@ def step_losses(wm, pol, bt, a, rng, chunks, P, dev):
     q = pol.critic(hzq.float())
     m = (bt["qm"].flatten(0, 1)[..., None] * bt["sensed"].repeat_interleave(A, 0)[:, None]).expand_as(q)
     l_q = (F.binary_cross_entropy_with_logits(q, bt["qy"].flatten(0, 1), reduction="none") * m).sum() / m.sum().clamp_min(1)
+    with torch.no_grad():
+        qa, ql = torch.sigmoid(pol.critic(hza.float()))[..., ORDER], torch.sigmoid(q[:, QK.index(H)])[..., ORDER]
     S = a.samples
     st = smp[..., 0]
     with torch.no_grad():
         met = {"c_actor": c[:, :S].mean(), "c_logged": c[:, S], "c_random": c[:, S + 1:].mean(), "best_actor": (c.argmin(1) < S).float().mean(), "ent": ent[:, :S].mean(), "trust": trust.mean(),
                "press": (smp[..., 1:] > 0).float().mean(), "press_logged": (logged[..., 1:] > 0).float().mean(), "switch_logged": (logged[:, 1:, 0] != logged[:, :-1, 0]).float().mean(), "cells": torch.tensor([float(len(torch.unique(x))) for x in st[:8].flatten(0, 1)]).mean(), "switch": (st[..., 1:] != st[..., :-1]).float().mean(),
-               "div": (st[:, :, None] != st[:, None]).float().mean(), "p_hit": info["p"][..., 1].mean(), "p_death": info["p"][..., 0].mean(), "q_hit": torch.sigmoid(q[..., 0]).mean(), "gc": info["gc"].mean()}
+               "div": (st[:, :, None] != st[:, None]).float().mean(), "p_hit": info["p"][..., 1].mean(), "p_death": info["p"][..., 0].mean(), "q_hit": torch.sigmoid(q[..., 0]).mean(), "gc": info["gc"].mean(),
+               "qa_ms": qa[..., 3].mean(), "ql_ms": ql[..., 3].mean(), "qa_hit": qa[..., 1].mean(), "ql_hit": ql[..., 1].mean(), "qa_death": qa[..., 0].mean(), "ql_death": ql[..., 0].mean(), "gc_actor": info["gc"][:, :S].mean(), "gc_logged": info["gc"][:, S].mean()}
     return {"im": l_im, "bc": l_bc, "q": l_q, "ent": ent[:, :S].mean()}, {k: float(v.mean()) for k, v in met.items()}
 
 

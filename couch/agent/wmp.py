@@ -121,7 +121,7 @@ def place(cand, dl, T, factors):
     return torch.where(inside[..., None], got, neutral(factors, cand.device))
 
 
-def price_terms(wm, pol, mem, pads, foot0, goal, has, P, kend, tcost, ks=(5, 10, 20)):
+def price_terms(wm, pol, mem, pads, foot0, goal, has, P, kend, tcost, ks=(5, 10, 20), ref=None):
     N, M, T = pads.shape[:3]
     kmax = int(kend.max()) if torch.is_tensor(kend) else int(kend)
     kk = [k for k in KS if k <= kmax]
@@ -137,13 +137,15 @@ def price_terms(wm, pol, mem, pads, foot0, goal, has, P, kend, tcost, ks=(5, 10,
     gc = (near + dist.gather(-1, je[None, ..., None].expand(E, N, M, 1))[..., 0]) * has.float()[None, :, None]
     p = torch.sigmoid(out.gather(-2, je[None, ..., None, None].expand(E, N, M, 1, 4))[..., 0, :])[..., ORDER]
     q = torch.sigmoid(pol.critic(hz.gather(2, je[..., None, None].expand(N, M, 1, hz.shape[-1]))[:, :, 0]).float())[..., ORDER][None]
+    if ref is not None:
+        q = torch.where(P[None, :, None] < 0, torch.minimum(q, q[:, :, [ref]]), q)
     w = p + (1 - p) * q
     c = gc + (P[None, :, None] * w).sum(-1)
     return c, {"gc": gc.mean(0), "p": p.mean(0), "q": q[0], "dis": (c[0] - c[-1]).abs()}
 
 
-def cost(wm, pol, mem, pads, foot0, goal, has, P, kend=H, tcost=3.0, beta=1.0):
-    c, info = price_terms(wm, pol, mem, pads, foot0, goal, has, P, kend, tcost)
+def cost(wm, pol, mem, pads, foot0, goal, has, P, kend=H, tcost=3.0, beta=1.0, ref=None):
+    c, info = price_terms(wm, pol, mem, pads, foot0, goal, has, P, kend, tcost, ref=ref)
     return c.mean(0) + beta * info["dis"], info
 
 

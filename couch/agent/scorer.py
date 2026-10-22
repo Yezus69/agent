@@ -375,7 +375,7 @@ class Scorer:
         jt = torch.as_tensor(J, device=dev)
         P = torch.as_tensor(price(self.wpol, self.pd(ids)[0]), device=dev)
         with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=futs.is_cuda):
-            c = cost(self.wm, self.wpol, self.wmem(ids, tok3[jt, -1], foot3[jt, -1]), futs[jt], foot3[jt, -1, :2].float(), self.waim(ids, goals[jt]), torch.ones(len(J), device=dev), P, H, self.plan.cost, self.wbeta)[0].float()
+            c = cost(self.wm, self.wpol, self.wmem(ids, tok3[jt, -1], foot3[jt, -1]), futs[jt], foot3[jt, -1, :2].float(), self.waim(ids, goals[jt]), torch.ones(len(J), device=dev), P, H, self.plan.cost, self.wbeta, ref=-1)[0].float()
         if self.plan.keep:
             warm = torch.as_tensor([self.plan.best[i] is not None for i in ids], device=dev)
             c[:, -1] = torch.where(warm, c[:, -1] - self.plan.keep, c[:, -1])
