@@ -1,4 +1,5 @@
 import json
+import math
 import queue
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +18,7 @@ L = CTX + FUT
 KS = (5, 10, 20, 30, 50, 100, 150)
 WARM = 20
 BLIND = 30
+CD = 128
 SKIP = ("scratch", "build", "fixture", "smoke", "pytest", "test_", "cells")
 FACT = (25,) + (2,) * 8
 
@@ -262,16 +264,21 @@ class WM(nn.Module):
         nn.init.zeros_(self.rd.bias)
         with torch.no_grad():
             self.rd.weight[:, -d:] = torch.eye(d)
+        self.cq, self.ck, self.ct = mlp(2 * d, d, CD), mlp(slots * d, d, CD), nn.Parameter(torch.tensor(math.log(10.0)))
+
+    def slots(self, tok, blind=None):
+        N, T = tok.shape[:2]
+        x = self.cell(decode(tok).reshape(N * T, 300, 64)) + self.cpos
+        if blind is not None:
+            x = torch.where(blind.reshape(N * T, 1, 1), (self.mtok + self.cpos).to(x.dtype), x)
+        q = self.sq.expand(N * T, -1, -1)
+        return self.pn(self.pool(q, x, x, need_weights=False)[0] + q).view(N, T, self.S, -1)
 
     def encode(self, tok, prev, foot, ev, ent, blind=None):
         N, T = tok.shape[:2]
-        x = self.cell(decode(tok).reshape(N * T, 300, 64)) + self.cpos
-        fin = torch.isfinite(foot)
+        sl, fin = self.slots(tok, blind), torch.isfinite(foot)
         if blind is not None:
-            x = torch.where(blind.reshape(N * T, 1, 1), (self.mtok + self.cpos).to(x.dtype), x)
             fin, ev, ent = fin & ~blind[..., None], ev * ~blind[..., None], ent * ~blind[..., None, None]
-        q = self.sq.expand(N * T, -1, -1)
-        sl = self.pn(self.pool(q, x, x, need_weights=False)[0] + q).view(N, T, self.S, -1)
         side = self.side(torch.cat([onehot(prev, self.factors).to(sl.dtype), (torch.nan_to_num(foot) * fin).to(sl.dtype) / torch.tensor([320, 240, 1, 1, 1], device=foot.device, dtype=sl.dtype), fin.to(sl.dtype), ev.to(sl.dtype)], -1))
         if blind is not None:
             side = side + blind[..., None].to(side.dtype) * self.bemb.to(side.dtype)
@@ -311,7 +318,7 @@ class WM(nn.Module):
             keep = (~ba).flatten()
             x0, e0, bq = x0 * keep[:, None, None], e0 * keep[:, None, None], (ba.flatten()[:, None] * self.bemb).to(z.dtype)
         out = {"grid": torch.stack([x0[:, None] + d(x0.to(z.dtype), mem.flatten(0, 1), z, bq) for d in self.dec], 1),
-               "foot": torch.stack([f(hz) for f in self.footh], 1), "out": torch.stack([f(hz) for f in self.outh], 1)}
+               "foot": torch.stack([f(hz) for f in self.footh], 1), "out": torch.stack([f(hz) for f in self.outh], 1), "hz": hz}
         er = entraw(e0).to(z.dtype)
         ehz = torch.cat([hz[:, :, None].expand(-1, -1, 8, -1), er[:, None].expand(-1, len(KS), -1, -1)], -1)
         out["ent"] = torch.stack([f(ehz) for f in self.enth], 1)
@@ -324,6 +331,36 @@ class WM(nn.Module):
         x0, e0 = bt["tok"][ar, bt["pos"]], bt["ent"][ar, bt["pos"]]
         ba = None if bt.get("m") is None else bt["pos"] >= (CTX - bt["m"])[:, None]
         return self.heads(mem, f if fut is None else fut, x0, e0, ba)
+
+    def keys(self, tg):
+        with torch.no_grad():
+            sl = self.slots(tg.flatten(0, 1))
+        return F.normalize(self.ck(sl.flatten(-2)).float(), dim=-1).view(*tg.shape[:3], -1)
+
+    def contrast(self, o, bt):
+        B, A, K = bt["gm"].shape
+        n = B * A * K
+        q = F.normalize(self.cq(o["hz"]).float(), dim=-1).reshape(n, -1)
+        k = self.keys(bt["tg"]).reshape(n, -1)
+        dv = q.device
+        with torch.autocast(dv.type, enabled=False):
+            lg = q @ k.T * self.ct.float().clamp(max=math.log(100)).exp()
+        win = torch.arange(B, device=dv).repeat_interleave(A * K)
+        tid = (bt["pos"][..., None] + torch.tensor(KS, device=dv)).flatten()
+        same, eye = win[:, None] == win[None], torch.eye(n, dtype=torch.bool, device=dv)
+        dup = same & (tid[:, None] == tid[None]) & ~eye
+        lg = lg.masked_fill(dup, float("-inf"))
+        i = torch.arange(n, device=dv)
+        ce = F.cross_entropy(lg, i, reduction="none")
+        ok = (bt["gm"] > 0).flatten().float()
+        loss = (ce * ok).sum() / ok.sum().clamp_min(1)
+        with torch.no_grad():
+            per = lambda x: ((x * ok).view(-1, K).sum(0) / ok.view(-1, K).sum(0).clamp_min(1))
+            lw = lg.masked_fill(~same, float("-inf"))
+            acc, tacc = (lg.argmax(-1) == i).float(), (lw.argmax(-1) == i).float()
+            mi = (~dup).sum(-1).float().log() - ce.detach()
+            tmi = (same & ~dup).sum(-1).float().log() - F.cross_entropy(lw, i, reduction="none")
+        return {"ctr": loss, "acc": per(acc), "tacc": per(tacc), "mi": per(mi), "tmi": per(tmi), "tau": self.ct.detach().clamp(max=math.log(100)).exp().reciprocal()}
 
     def save(self, path, **extra):
         torch.save({"cfg": self.cfg, "model": self.state_dict()} | extra, path)
