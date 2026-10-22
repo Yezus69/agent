@@ -555,3 +555,13 @@ def test_value_arm_falls_back_on_a_waypoint_without_a_goal(tmp_path):
     tick(sc, plan, 0, [0, 1], foot, goals, allow, n, wps=[{"id": "post_center", "pads": None}] * n)
     tick(sc, plan, 1, [0, 1], foot, goals, allow, n, wps=[{"id": "post_center", "pads": None}] * n)
     assert sc.stats["pv_nogoal"] >= 1 and sc.stats["pv_fallback"] >= sc.stats["pv_nogoal"] and not sc.pvon.any()
+
+
+def test_waim_aims_arm_m_at_the_target_box():
+    from types import SimpleNamespace
+    e = torch.zeros(3, 8, 11)
+    e[0, 1, [0, 2, 3, 5, 10]] = torch.tensor([3.0, 100.0, 80.0, 20.0, 1.0])
+    e[2, 0, [0, 2, 3, 5, 10]] = torch.tensor([3.0, 50.0, 60.0, 10.0, 1.0])
+    s = SimpleNamespace(ents=True, ent=e, tgt=np.array([3, 0, 3]), top=np.array([True, False, False]), stats={"wm_aim": 0})
+    g = Scorer.waim(s, [0, 1, 2], torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]))
+    assert g.tolist() == [[100.0, 70.0], [3.0, 4.0], [50.0, 60.0]] and s.stats["wm_aim"] == 2

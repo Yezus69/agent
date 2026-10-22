@@ -354,8 +354,8 @@ class Scorer:
             return goals.float()
         g, e = goals.float().clone(), self.ent[ids].to(goals.device)
         for q, i in enumerate(ids):
-            on = (e[q, :, 0] == float(self.tgt[i])) & (e[q, :, 10] > 0) & (self.tgt[i] > 0)
-            if on.any():
+            on = (e[q, :, 0] == float(self.tgt[i])) & (e[q, :, 10] > 0)
+            if self.tgt[i] > 0 and on.any():
                 r = e[q, int(on.float().argmax())]
                 g[q] = torch.stack([r[2], r[3] - float(self.top[i]) * r[5] / 2])
                 self.stats["wm_aim"] += 1
