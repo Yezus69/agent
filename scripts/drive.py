@@ -156,11 +156,11 @@ def main():
     ap.add_argument("--prop", type=int, default=0, help="candidates per pool sampled from the proposal head (--prop-head) in place of the last random rows before the warm row; plan.bin flag PROP, the picked proposal goes to <run>/prop.bin; needs --crl; without --prop-head each body samples from its own lineage's head inside the CRL (arm W bodies from --crl-control), trained by crl_train on its arm's planned rows and imagined.bin, hot-reloaded with the model")
     ap.add_argument("--timing", default="", help="crl arms (V,W) whose planner also tries every top --timing-k candidate after a hold of 0/5/10/20/30/50 neutral ticks in the CRL's own rollout (priced cost at the chunk's end + the delay's ticks at the planner's pixel rate); the body holds, replans each tick and may shorten the hold; plan.bin flag WAIT, <run>/timing.bin, experiments.jsonl kind delay what=wait")
     ap.add_argument("--timing-k", type=int, default=16)
-    ap.add_argument("--wm", default="", help="a world-model checkpoint (couch/agent/wm.py; default: the one the --wm-policy was trained on): on the --arm-wm bodies (scorer arm M) its open-loop rollout scores every candidate chunk (goal cost at 5/10/20 ticks + priced hit/death/dealt/milestone + the policy's critic after the chunk, ensemble-pessimistic) in place of the controls model and the CRL; --timing M runs the hold search through the same rollout")
+    ap.add_argument("--wm", default="", help="a world-model checkpoint (couch/agent/wm.py; default: the one the --wm-policy was trained on): on the --arm-wm bodies (scorer arm M) its open-loop rollout adds to the hands' goal cost of every candidate chunk the --timing-terms outcomes, priced (event heads and the policy's critic after the chunk, ensemble-pessimistic); --timing M runs the hold search on the candidate's goal cost + the hold's ticks at the planner's pixel rate + the same priced outcomes after the hold")
     ap.add_argument("--wm-policy", default="", help="the world-model actor-critic (scripts/wm_policy.py); its actor fills the --prop proposal rows of arm M bodies; hot-reloaded when the file changes")
     ap.add_argument("--arm-wm", default="none", help="bodies on the world-model arm M (all|none|even|odd|b,b,..; needed with --wm-policy); the others keep the current hands")
     ap.add_argument("--wm-beta", type=float, default=1.0, help="arm M: cost + this times the ensemble's disagreement")
-    ap.add_argument("--timing-terms", default="death,hit,dealt", help="priced outcomes the hold decision counts (death, hit, dealt, milestone); the milestone head has not passed its chunk-level gate, and at its price (t_ms) its noise alone made the lineage hold on 37%% of rows far from any hit (runs/s4/opp/O2)")
+    ap.add_argument("--timing-terms", default="death,hit,dealt", help="priced outcomes the hold decision and arm M's pool count (death, hit, dealt, milestone); the milestone head has not passed its chunk-level gate, and at its price (t_ms) its noise alone made the lineage hold on 37%% of rows far from any hit (runs/s4/opp/O2)")
     ap.add_argument("--timing-margin", type=float, default=0.0, help="a hold starts only if it lowers the best cost by more than this")
     ap.add_argument("--ent-price", type=int, default=0, help="1: the priced planner and the timing search add each tracked enemy's predicted contact with the avatar (box overlap along the CRL's predicted feet and the entity's predicted path: the CRL's ent_ahead head, else constant velocity) to the hit risk; a waypoint naming an entity aims at its predicted box (top for on=top)")
     ap.add_argument("--strike", type=int, default=0, help="1: on a waypoint with an entity and on=top, the planner presses the waypoint's strike buttons (its 'strike' list, else its program's last pressed buttons) for 2 ticks when the CRL predicts the feet airborne over the target box 2 ticks ahead; experiments.jsonl kind strike")
@@ -173,6 +173,7 @@ def main():
     ap.add_argument("--brake", type=float, default=0.0, help="a body within this many px of a waypoint that has a program plans the hold objective toward it (stop there, buttons zeroed) instead of running past; 0 = off")
     ap.add_argument("--luna", default="gpt-6-luna", help="the Codex model that confirms every state-changing local-VLM yes (chain arrival, NEAR brake hold) and alone judges the on-top check; none = the local VLM only")
     ap.add_argument("--luna-cap", type=int, default=60, help="at most this many confirmation calls per minute (token bucket); an overflow is logged (events.jsonl luna_skip) and the local VLM's second look decides")
+    ap.add_argument("--verify-effect-model", default="", help="a stronger Codex model (e.g. gpt-6.1-sol) that judges the effect checks (its own client, flight 3, timeout 90 s, outside the --luna-cap bucket) and the verifier's star and milestone claims; empty = --luna judges them")
     ap.add_argument("--luna-checks", default="arrive,near,ontop,effect", help="which local-VLM decisions Luna confirms (arrive, near) or judges (ontop, effect: did a fired program's or experiment's expect happen, frames before / +1 s / +3 s); the others stay Qwen-only")
     ap.add_argument("--brake-near", type=int, default=0, help="with --brake and --arrive: the brake keys on the local VLM saying, every this many ticks, that the body is within a few steps of its current waypoint that has a program (not on the goal pixel's distance); 0 = the pixel rule")
     ap.add_argument("--arm-brake", default="all", help="bodies that brake: all, none, even, odd or a comma list")
@@ -323,12 +324,12 @@ def main():
             pointer.trigger = True
         if a.luna != "none" and (checker is not None or getattr(pointer, "arrive", None) is not None):
             from couch.agent.verify import Luna
-            luna = Luna(run, a.luna, a.luna_cap, kinds=[k for k in a.luna_checks.split(",") if k])
+            luna = Luna(run, a.luna, a.luna_cap, kinds=[k for k in a.luna_checks.split(",") if k], fx=a.verify_effect_model or None)
             if getattr(pointer, "arrive", None) is not None:
                 pointer.luna = luna
         if a.verify:
             from couch.agent.verify import Verifier
-            verifier = Verifier(run, a.envs, cap_per_hour=a.verify_cap, life_cap=a.life_cap, model=a.luna if a.luna != "none" else "gpt-6-luna")
+            verifier = Verifier(run, a.envs, cap_per_hour=a.verify_cap, life_cap=a.life_cap, model=a.luna if a.luna != "none" else "gpt-6-luna", strong=a.verify_effect_model or None)
         if a.practice:
             assert a.chain and a.chain_mode == "student" and verifier is not None, "--practice needs --chain, --chain-mode student and --verify 1"
             from couch.agent.practice import Practice

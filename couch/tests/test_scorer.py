@@ -555,3 +555,84 @@ def test_value_arm_falls_back_on_a_waypoint_without_a_goal(tmp_path):
     tick(sc, plan, 0, [0, 1], foot, goals, allow, n, wps=[{"id": "post_center", "pads": None}] * n)
     tick(sc, plan, 1, [0, 1], foot, goals, allow, n, wps=[{"id": "post_center", "pads": None}] * n)
     assert sc.stats["pv_nogoal"] >= 1 and sc.stats["pv_fallback"] >= sc.stats["pv_nogoal"] and not sc.pvon.any()
+
+
+def test_waim_aims_arm_m_at_the_target_box():
+    from types import SimpleNamespace
+    e = torch.zeros(3, 8, 11)
+    e[0, 1, [0, 2, 3, 5, 10]] = torch.tensor([3.0, 100.0, 80.0, 20.0, 1.0])
+    e[2, 0, [0, 2, 3, 5, 10]] = torch.tensor([3.0, 50.0, 60.0, 10.0, 1.0])
+    s = SimpleNamespace(ents=True, ent=e, tgt=np.array([3, 0, 3]), top=np.array([True, False, False]), stats={"wm_aim": 0})
+    g = Scorer.waim(s, [0, 1, 2], torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]))
+    assert g.tolist() == [[100.0, 70.0], [3.0, 4.0], [50.0, 60.0]] and s.stats["wm_aim"] == 2
+
+
+class Lean:
+    def rollout(self, tok3, prev, foot3, futs, support=False):
+        x = 3.0 * (futs[..., 0] % 5 - 2).float().cumsum(-1)
+        return foot3[:, -1, None, None, :2] + torch.stack([x, torch.zeros_like(x)], -1)
+
+
+def wm_arm(tmp_path, monkeypatch, out=None, drift=False, timing=(), n=2, S=64, ticks=6):
+    import couch.agent.wmp as wmp
+    from couch.agent.wm import WM
+    torch.manual_seed(0)
+    wm, pol = WM(d=32, slots=4, layers=1, heads=2).eval(), wmp.Policy(FACTORS, d=32, w=32)
+    pol.p_dh, pol.p_md, pol.t_ms, pol.events = 0.3, 0.1, 800.0, [1, 1, 1, 1]
+    pol.save(tmp_path / "wmp.pt")
+
+    def roll(m, mem, pads, ks):
+        N, M, T = pads.shape[:3]
+        x, k = 3.0 * (pads[..., 0] % 5 - 2).float().cumsum(-1), torch.as_tensor(ks)
+        fo, o = torch.zeros(2, N, M, len(ks), 5), torch.full((2, N, M, len(ks), 4), -9.0)
+        fo[..., 0] = (k / 50).clamp(max=1).float() if drift else -x[..., (k - 1).clamp(max=T - 1)] / 60
+        if out is not None:
+            o[:] = out(x)[None, :, :, None]
+        return torch.zeros(N, M, len(ks), 64), fo, o
+
+    monkeypatch.setattr(wmp, "roll", roll)
+    sc = Scorer(n, FACTORS, BUTTONS, ("A", "B", "Z"), tmp_path, seed=7, xp=0.0, prop=8, wm=wm, wpol=pol, wpath=tmp_path / "wmp.pt", warm=np.arange(n) == 0, timing=timing)
+    plan = Planner(n, Chunks(n, FACTORS, 7), S)
+    plan.score = sc
+    foot, goals = body(n, [220.0, 120.0])
+    tok, prev, allow = torch.zeros(n, 3, 15, 20, 64, dtype=torch.int8), torch.zeros(n, 2, len(FACTORS), dtype=torch.long), np.ones((n, len(BUTTONS)), bool)
+    seen = []
+    for t in range(ticks):
+        o = plan(Lean(), list(range(n)), tok, prev, foot, goals, allow=allow)
+        f = sc.futs.clone()
+        pred = Lean().rollout(tok, prev, foot, f)
+        ks = torch.tensor(plan.ks)
+        g0 = ((pred[:, :, ks] - goals[:, None, None]).norm(dim=-1) + plan.cost * (ks + 1).float()).min(-1).values + (pred[:, :, -1] - goals[:, None]).norm(dim=-1)
+        seen.append((g0, sc.pick.copy(), (pred[..., -1, 0] - foot[:, -1, None, 0]), o))
+        if t == 0 and "M" in timing:
+            c = sc.wdelayed([0], tok[:1, -1], foot[:1, -1], f[:1, [3, 3]], torch.tensor([[0, 30]]), torch.zeros(1, 2))
+            seen[0] += (c,)
+        sc.step(t, tok, prev, foot, o, np.zeros(n, bool), np.zeros(n, bool))
+    return sc, seen
+
+
+def test_wm_arm_follows_the_hands_goal_cost_not_the_world_models_foot(tmp_path, monkeypatch):
+    sc, seen = wm_arm(tmp_path, monkeypatch)
+    for g0, pick, x, _ in seen:
+        assert float(g0[0, pick[0]]) <= float(g0[0].min()) + 1e-3 and float(x[0, pick[0]]) >= 30
+    assert sc.stats["wm_plans"] == 6 and sc.stats["wm_props"] == 6
+    rows = np.fromfile(tmp_path / "plan.bin", ROW).reshape(-1, 2)
+    assert (rows["flag"][:, 0] & 64).all() and not (rows["flag"][:, 1] & 64).any()
+
+
+def test_wm_arm_drops_the_milestone_price_and_keeps_the_harm_prices(tmp_path, monkeypatch):
+    (tmp_path / "a").mkdir(), (tmp_path / "b").mkdir(), (tmp_path / "c").mkdir()
+    _, base = wm_arm(tmp_path / "a", monkeypatch)
+    _, ms = wm_arm(tmp_path / "b", monkeypatch, out=lambda x: torch.where((x[..., -1] < 0)[..., None], torch.tensor([-9.0, -9.0, -9.0, 9.0]), torch.tensor(-9.0)))
+    _, die = wm_arm(tmp_path / "c", monkeypatch, out=lambda x: torch.where((x[..., -1] >= 30)[..., None], torch.tensor([-9.0, 9.0, -9.0, -9.0]), torch.tensor(-9.0)))
+    assert all(a[1][0] == b[1][0] and np.array_equal(a[3], b[3]) for a, b in zip(base, ms))
+    assert all(float(x[0, p[0]]) >= 30 for _, p, x, _ in base) and all(float(x[0, p[0]]) < 30 for _, p, x, _ in die)
+
+
+def test_wm_arm_charges_a_hold_its_ticks_so_equal_harm_goes_now(tmp_path, monkeypatch):
+    sc, seen = wm_arm(tmp_path, monkeypatch, drift=True, timing=("M",), ticks=8)
+    c = seen[0][4]
+    assert torch.allclose(c[0, 1] - c[0, 0], torch.tensor(3.0 * 30))
+    rows = np.fromfile(tmp_path / "plan.bin", ROW).reshape(-1, 2)
+    assert sc.stats["timing_plans"] == 8 and sc.stats["timing_holds"] == 0 and not (rows["flag"] & 128).any()
+    assert all(float(g0[0, p[0]]) <= float(g0[0].min()) + 1e-3 for g0, p, _, _, *r in seen)

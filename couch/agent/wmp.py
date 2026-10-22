@@ -1,3 +1,4 @@
+import json
 import queue
 import threading
 from pathlib import Path
@@ -9,12 +10,15 @@ import torch.nn.functional as F
 
 from couch.agent.crl import entarr, mlp
 from couch.agent.motor import H, onehot
+from couch.agent.scorer import COMMIT, GAMMA, ROW, WAIT
 from couch.agent.wm import CTX, FACT, KS, L, WARM, WM, labels, stack
 from couch.perception.entities import pack
 
-GAMMA, NQ, QK, G = 0.99, 100, (20, 30, 50, 100), 5
+QK, G, NSTEP = (20, 30, 50, 100), 5, 2
 ORDER = [1, 0, 2, 3]
 STATS = ("p_dh", "p_md", "t_ms", "events")
+SOURCES, MIX = ("event", "forced", "thinker", "flag", "uniform"), (0.3, 0.15, 0.2, 0.1, 0.25)
+SPOTS = (b'"kind": "experiment', b'"kind": "program', b'"kind": "effect"')
 
 
 def gfeat(foot, goal, has):
@@ -79,6 +83,7 @@ class Policy(nn.Module):
         super().__init__()
         self.cfg = {"factors": list(factors), "d": d, "w": w}
         self.actor, self.critic = Actor(factors, d, w), mlp(2 * d, w, 4)
+        nn.init.constant_(self.critic[-1].bias, -4.0)
         self.p_dh = self.p_md = self.t_ms = self.events = None
         self.wm_path, self.step = None, 0
 
@@ -99,7 +104,7 @@ class Policy(nn.Module):
 
 def roll(wm, mem, pads, ks):
     N, M, T = pads.shape[:3]
-    h = mem[:, -1]
+    h = wm.rd(mem.flatten(1))
     h0 = torch.tanh(wm.h0(h))[:, None].expand(-1, M, -1).reshape(1, N * M, -1).contiguous()
     o = wm.act(onehot(pads.flatten(0, 1), wm.factors).to(h0.dtype), h0)[0]
     z = o[:, [k - 1 for k in ks]] + wm.kemb[[KS.index(k) for k in ks]].to(o.dtype)
@@ -121,7 +126,7 @@ def place(cand, dl, T, factors):
     return torch.where(inside[..., None], got, neutral(factors, cand.device))
 
 
-def price_terms(wm, pol, mem, pads, foot0, goal, has, P, kend, tcost, ks=(5, 10, 20)):
+def price_terms(wm, pol, mem, pads, foot0, goal, has, P, kend, tcost, ks=(5, 10, 20), ref=None, dl=0):
     N, M, T = pads.shape[:3]
     kmax = int(kend.max()) if torch.is_tensor(kend) else int(kend)
     kk = [k for k in KS if k <= kmax]
@@ -132,97 +137,154 @@ def price_terms(wm, pol, mem, pads, foot0, goal, has, P, kend, tcost, ks=(5, 10,
     sel = torch.tensor([k in ks for k in kk], device=pads.device)[None, None] | (kt[None, None] > ks[-1])
     sel = sel & (kt[None, None] <= kend[..., None])
     dist = (foot0[None, :, None, None] + 60 * fo[..., :2] - goal[None, :, None, None]).norm(dim=-1)
-    near = torch.where(sel[None], dist + tcost * kt, float("inf")).min(-1).values
+    near = torch.where(sel[None], dist + tcost * kt, float("inf")).min(-1).values + tcost * torch.as_tensor(dl, device=pads.device)
     E = dist.shape[0]
     gc = (near + dist.gather(-1, je[None, ..., None].expand(E, N, M, 1))[..., 0]) * has.float()[None, :, None]
     p = torch.sigmoid(out.gather(-2, je[None, ..., None, None].expand(E, N, M, 1, 4))[..., 0, :])[..., ORDER]
     q = torch.sigmoid(pol.critic(hz.gather(2, je[..., None, None].expand(N, M, 1, hz.shape[-1]))[:, :, 0]).float())[..., ORDER][None]
+    if ref is not None:
+        q = torch.where(P[None, :, None] < 0, torch.minimum(q, q[:, :, [ref]]), q)
     w = p + (1 - p) * q
     c = gc + (P[None, :, None] * w).sum(-1)
-    return c, {"gc": gc.mean(0), "p": p.mean(0), "q": q[0], "dis": (c[0] - c[-1]).abs()}
+    fe = 60 * fo.gather(-2, je[None, ..., None, None].expand(E, N, M, 1, 5))[..., 0, :2]
+    return c, {"gc": gc.mean(0), "p": p.mean(0), "q": q[0], "dis": (c[0] - c[-1]).abs(), "w": w, "fe": fe}
 
 
-def cost(wm, pol, mem, pads, foot0, goal, has, P, kend=H, tcost=3.0, beta=1.0):
-    c, info = price_terms(wm, pol, mem, pads, foot0, goal, has, P, kend, tcost)
-    return c.mean(0) + beta * info["dis"], info
+def curious(info, P):
+    w, fe = info["w"], info["fe"]
+    u = (fe[0] - fe[-1]).norm(dim=-1) + (P.abs()[:, None] * (w[0] - w[-1]).abs()).sum(-1)
+    return u * (1 - w[..., :2]).prod(-1).min(0).values
 
 
-def qlabels(e, stop, seg, pos, ks=QK, n=NQ, gamma=GAMMA):
-    A, K = len(pos), len(ks)
-    y, m = np.zeros((A, K, e.shape[1]), np.float32), np.zeros((A, K), np.float32)
+def cost(wm, pol, mem, pads, foot0, goal, has, P, kend=H, tcost=3.0, beta=1.0, ref=None, curiosity=0.0, dl=0):
+    c, info = price_terms(wm, pol, mem, pads, foot0, goal, has, P, kend, tcost, ref=ref, dl=dl)
+    c = c.mean(0) + beta * info["dis"]
+    if curiosity:
+        info["cur"] = curious(info, P)
+        c = c - curiosity * info["cur"]
+    return c, info
+
+
+def tdlabels(e, stop, seg, pos, ks=QK, n=NSTEP, h=H, gamma=GAMMA, ctx=CTX):
+    pos = np.asarray(pos, np.int64)
+    A, K, C = len(pos), len(ks), e.shape[1]
+    r, b, m = np.zeros((A, K, C), np.float32), np.zeros((A, K, C), np.float32), np.zeros((A, K), np.float32)
+    d = np.clip(ctx - 1 - pos, 0, n * h)
     for a, p in enumerate(pos):
-        p = int(p)
+        p, da = int(p), int(d[a])
         for j, k in enumerate(ks):
-            lo, hi = p + k, p + k + n
-            if hi > len(e) - 1 or (stop[p + 1:lo + 1] | (seg[p + 1:lo + 1] != seg[p])).any():
+            lo, hi = p + k, p + k + da
+            if da < 1 or hi > len(e) - 1 or (stop[p + 1:lo + 1] | (seg[p + 1:lo + 1] != seg[p])).any():
                 continue
             sl = slice(lo + 1, hi + 1)
             st = stop[sl] | (seg[sl] != seg[p])
-            s0 = int(np.argmax(st)) + 1 if st.any() else 10 ** 6
-            ev = e[sl].astype(bool)
-            a0 = np.where(ev.any(0), ev.argmax(0) + 1, 10 ** 6)
-            y[a, j] = np.where((a0 <= s0) & (a0 <= n), gamma ** np.minimum(a0, n), 0.0)
+            s0 = int(np.argmax(st)) + 1 if st.any() else da
+            ev = e[sl].astype(bool) & (np.arange(1, da + 1) <= s0)[:, None]
+            got = ev.any(0)
+            r[a, j] = np.where(got, gamma ** (ev.argmax(0) + 1.0), 0.0)
+            b[a, j] = np.where(got | st.any(), 0.0, gamma ** da)
             m[a, j] = 1
-    return y, m
+    return r, b, m, d
 
 
-def window(s, b, w0, pos):
+def tdloss(critic, hz, hzb, r, b, m):
+    with torch.no_grad():
+        y = r + b * torch.sigmoid(critic(hzb).float())
+    q = critic(hz).float()
+    return (F.binary_cross_entropy_with_logits(q, y, reduction="none") * m).sum() / m.sum().clamp_min(1), q, y
+
+
+def window(s, b, w0, pos, n=NSTEP):
     sl = slice(w0, w0 + L)
     e = s.evs[sl, b]
     y, gm = labels(e, s.ustop[sl, b], s.seg[sl, b], pos)
-    qy, qm = qlabels(e, s.ustop[sl, b], s.seg[sl, b], pos)
+    qy, qb, qm, qd = tdlabels(e, s.ustop[sl, b], s.seg[sl, b], pos, n=n)
     ent = np.zeros((L, 8, 11), np.float32)
     if s.ent is not None and w0 < len(s.ent):
         x = entarr(np.asarray(s.ent[w0:w0 + L, b]))
         ent[:len(x)] = x
     return {"tok": s.frames(b, w0, CTX, np.empty((CTX, 15, 20, 64), np.int8)), "pad": s.pad[w0 - 1:w0 + L, b].astype(np.int64), "foot": s.foot[sl, b].astype(np.float32), "ev": e.astype(np.float32),
-            "ent": ent, "pos": np.asarray(pos, np.int64), "y": y, "gm": gm, "qy": qy, "qm": qm, "sensed": s.wsens.astype(np.float32)}
+            "ent": ent, "pos": np.asarray(pos, np.int64), "y": y, "gm": gm, "qy": qy, "qb": qb, "qm": qm, "qd": qd, "sensed": s.wsens.astype(np.float32)}
+
+
+def rowsat(s, t):
+    t, out = np.asarray(t, np.int64), np.full(len(t), -1, np.int64)
+    for r0, t0, k in zip(s.starts, s.tick0, s.lens):
+        x = (t >= t0) & (t < t0 + k)
+        out = np.where(x, np.where(out == -1, r0 + t - t0, -2), out)
+    return np.maximum(out, -1)
+
+
+def spots(s, flags=COMMIT | WAIT):
+    t, b = [], []
+    for f in ("events.jsonl", "experiments.jsonl"):
+        p = s.run / f
+        for line in open(p, "rb") if p.exists() else ():
+            if not any(k in line for k in SPOTS):
+                continue
+            try:
+                j = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(j.get("tick"), int) and isinstance(j.get("env"), int):
+                t.append(j["tick"])
+                b.append(j["env"])
+    th = np.c_[rowsat(s, t), np.asarray(b, np.int64)].reshape(-1, 2)
+    fl, p = np.zeros((0, 2), np.int64), s.run / "plan.bin"
+    if p.exists() and p.stat().st_size >= ROW.itemsize * s.n:
+        pl = np.memmap(p, ROW, "r", shape=(p.stat().st_size // (ROW.itemsize * s.n), s.n))
+        on = (np.asarray(pl["flag"]) & flags) > 0
+        r, c = np.nonzero(on & ~np.r_[np.zeros((1, s.n), bool), on[:-1]])
+        fl = np.c_[rowsat(s, np.asarray(pl["tick"][r, 0])), c].reshape(-1, 2)
+    keep = lambda x: np.unique(x[np.isin(x[:, 1], s.bodies) & (x[:, 0] > WARM + H) & (x[:, 0] + L < s.R)], axis=0)
+    return keep(th), keep(fl)
 
 
 class Moments:
-    def __init__(self, data, mix=(0.4, 0.2, 0.4), A=4, seed=0, threads=16):
-        self.d, self.A, self.lock = data, A, threading.Lock()
-        self.ev = []
+    def __init__(self, data, mix=MIX, A=4, seed=0, threads=16, n=NSTEP):
+        self.d, self.A, self.n, self.lock = data, A, n, threading.Lock()
+        self.ev, self.th, self.fl = [], [], []
         for s in data.src:
             r, b = np.nonzero(s.evs.any(-1))
             k = np.isin(b, s.bodies) & (r > WARM)
             self.ev.append(np.c_[r[k], b[k]])
-        self.En = np.array([len(x) for x in self.ev], np.float64)
-        mix = np.asarray(mix, np.float64) * [self.En.sum() > 0, data.Fn.sum() > 0, 1]
-        self.mix, self.rng = mix / mix.sum(), np.random.default_rng(seed)
+            th, fl = spots(s)
+            self.th.append(th)
+            self.fl.append(fl)
+        f = data.f if len(data.src) else np.zeros(0)
+        self.N = np.c_[[len(x) for x in self.ev] * f, data.Fn, [len(x) for x in self.th] * f, [len(x) for x in self.fl] * f, data.U].reshape(-1, len(SOURCES)).astype(np.float64)
+        mix = np.asarray(mix, np.float64) * (self.N.sum(0) > 0)
+        self.mix, self.rng, self.at = mix / mix.sum(), np.random.default_rng(seed), (self.ev, [s.fx for s in data.src], self.th, self.fl)
         from concurrent.futures import ThreadPoolExecutor
         self.pool = ThreadPoolExecutor(threads)
 
-    def info(self):
-        return {"events": int(self.En.sum()), "forced": int(self.d.Fn.sum()), "mix": self.mix.round(3).tolist()}
+    def info(self, n=2000):
+        rng, got = np.random.default_rng(12345), np.zeros(len(SOURCES))
+        for _ in range(n if self.d.src else 0):
+            got[self.draw(rng)[0]] += 1
+        return {"counts": dict(zip(SOURCES, self.N.sum(0).astype(int).tolist())), "mix": dict(zip(SOURCES, self.mix.round(3).tolist())), "drawn": dict(zip(SOURCES, (got / max(got.sum(), 1)).round(3).tolist())), "nstep": self.n}
 
     def draw(self, rng):
-        d = self.d
-        for _ in range(200):
-            kind = int(rng.choice(3, p=self.mix))
-            if kind == 0:
-                si = int(rng.choice(len(d.src), p=self.En / self.En.sum()))
-                r, b = self.ev[si][rng.integers(len(self.ev[si]))]
-                t = int(r) - int(rng.integers(1, CTX + 1))
-            elif kind == 1:
-                si = int(rng.choice(len(d.src), p=d.Fn / d.Fn.sum()))
-                r, b = d.src[si].fx[rng.integers(len(d.src[si].fx))]
-                t = int(r)
-            else:
-                si = int(rng.choice(len(d.src), p=d.U / d.U.sum()))
-                s = d.src[si]
+        d, kind = self.d, int(rng.choice(len(SOURCES), p=self.mix))
+        for i in range(400):
+            k = kind if i < 200 else len(SOURCES) - 1
+            si = int(rng.choice(len(d.src), p=self.N[:, k] / self.N[:, k].sum()))
+            s = d.src[si]
+            if k == len(SOURCES) - 1:
                 b, t = int(rng.choice(s.bodies)), int(rng.integers(CTX, s.R - CTX))
-            s, b = d.src[si], int(b)
-            p = int(rng.integers(WARM, CTX))
+            else:
+                x = self.at[k][si]
+                r, b = x[rng.integers(len(x))]
+                t = int(r) - (int(rng.integers(1, CTX + 1)) if k == 0 else 0 if k == 1 else int(rng.integers(0, H + 1)))
+            b, p = int(b), int(rng.integers(WARM, CTX))
             if d.valid(s, b, t - p):
-                pos = np.sort(np.r_[p, rng.integers(WARM, CTX, self.A - 1)])
-                return kind, s, b, t - p, pos
+                return k, s, b, t - p, np.sort(np.r_[p, rng.integers(WARM, CTX, self.A - 1)])
         raise RuntimeError("no valid window")
 
     def one(self, seed):
         rng = np.random.default_rng(seed)
         kind, s, b, w0, pos = self.draw(rng)
-        return window(s, b, w0, pos) | {"kind": np.int64(kind)}
+        return window(s, b, w0, pos, self.n) | {"kind": np.int64(kind)}
 
     def batch(self, B):
         with self.lock:
