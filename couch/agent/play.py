@@ -487,6 +487,12 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
         claims[cid] = (kind, fid, *rest)
         stats["claims"] += 1
         tlog("claim", i, cid=str(cid), claim=kind, place=place, expect=expect)
+    def hands(i, x, y):
+        from couch.agent.practice import options
+        with lock, torch.no_grad():
+            return options(crl, dyn, tok3, prev, foot3, i, x, y)
+    if practice is not None and crl is not None:
+        practice.hands = hands
     frames = env.step(pads).copy()
     d = env.dones()
     tick, t0, last, started = outcome.tick + 1 if outcome is not None else tick0, time.time(), time.time(), False
@@ -883,7 +889,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                             report(i,"the screen faded while this body was in a course; the verifier judged " + (f"that a star was collected: {info}" if yes else f"that no star was collected ({verdict}): {info}"))
                 if practice is not None:
                     hurt = (sev & HIT) > 0 if sev is not None else np.zeros(n, bool)
-                    for i, act in enumerate(practice.step(tick, ent, foot3[:, -1].float().cpu().numpy(), pointer.inside, frames, hurt, d, prog.active())):
+                    for i, act in enumerate(practice.step(tick, ent, foot3[:, -1].float().cpu().numpy(), pointer.inside, frames, hurt, d, prog.active(), tok3[:, -1], jp)):
                         if act is None:
                             continue
                         if act[0] == "goal":
@@ -902,7 +908,6 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                                 prog.set(i, hp, 1, pgap if wpad(hp) else 0)
                                 wasprog[i] = True
                             has[i] = False
-                    has &= ~practice.still()
                     outcome_log(run, store, [(int(i), "attempt_ok", ATTEMPT_OK, tick, int(back)) for i, back in practice.marks], crl)
                     practice.marks.clear()
                 win, stay = np.zeros(n, bool), np.zeros(n, bool)
@@ -1041,8 +1046,6 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                 running = prog.active()
                 owned = (has | hold) & ~running
                 prog(new)
-                if practice is not None:
-                    new[practice.still() & ~running] = start
                 if crl is not None:
                     stats |= crl.step(tick, tok3, prev, foot3, new, d, cuts | (dark > 0), [None if practice is not None and practice.mode[i] else pointer.waypoint(i) for i in range(n)] if hasattr(pointer, "waypoint") else None)
                 if outcome is not None:

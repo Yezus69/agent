@@ -53,7 +53,7 @@ class Route:
         self.k0 = self.t if not self.rows else self.k0
         self.rows.append((tel["level"].astype(np.int16), np.stack([tel["x"], tel["y"], tel["z"]], 1).astype(np.float32), tel["health"].astype(np.int16), tel["action"].astype(np.uint32), st.astype(np.int16), np.array(has, bool),
                           *((tel["cam"].astype(np.float32), tel["focus"].astype(np.float32)) if "cam" in tel.dtype.names else (np.zeros((len(st), 3), np.float32),) * 2), goal.detach().cpu().numpy().astype(np.float32)))
-        if len(self.rows) >= 3000:
+        if len(self.rows) >= 600:
             self.flush()
         if self.t % 50 == 0:
             self.trace.append(s.tolist())
@@ -146,7 +146,7 @@ def main():
     ap.add_argument("--arrive", type=int, default=0, help="chain: the local VLM checks every 3 s per body whether Mario has reached the current (or next) waypoint; the chain advances only on its yes, never on a timeout")
     ap.add_argument("--ontop-check", type=int, default=0, help="without the grounder loop: an on-top program fires only after the local VLM says, on a fresh frame, that the body stands on top of the program's place")
     ap.add_argument("--life-cap", type=int, default=200, help="at most this many Luna life verdicts per hour (separate from --verify-cap)")
-    ap.add_argument("--practice", default="", help="deliberate practice (couch/agent/practice.py): chain = the PRACTICE goal in the chain file ({\"practice\": {\"entity\": id, \"relation\": \"on_top\", \"expect\": ..., \"until\": N}}, reloaded); or a fixed goal entity=3,relation=on_top,until=3[,at=waypoint,radius=6]: a body that sees the verified entity within radius box sizes owns its pads, approaches, attempts (the waypoint's program, then its own timing/direction/run-up variations), has each attempt judged by --verify-effect-model and adapts; needs --chain, --ent and a Luna client (--arrive or --ontop-check)")
+    ap.add_argument("--practice", default="", help="deliberate practice (couch/agent/practice.py): chain = the PRACTICE goal in the chain file ({\"practice\": {\"entity\": id, \"relation\": \"on_top\", \"expect\": ..., \"until\": N}}, reloaded); or a fixed goal entity=3,relation=on_top,until=3[,at=waypoint,radius=6]: a body that sees the entity as a verified track within radius box sizes owns the goal for the rest of the run (resumes after lost tracks, hits and deaths with its value table and false-target memory), approaches its base, backs off along the line away from an approaching enemy track, attempts when every enemy recedes (the waypoint's program first, then the scorer's chunk families that Dyn predicts move the avatar toward the box, x a wait offset, chosen by a per-spot value table of the judge's verdicts, epsilon 0.2), and has each attempt judged by --verify-effect-model on five frames; two not-visible verdicts remember the track's view and refuse matching tracks; needs --chain, --ent and a Luna client (--arrive or --ontop-check)")
     ap.add_argument("--ask-floor", type=float, default=0.0, help="no new thinker ask within this many seconds of the last unless the body's queue is empty or an event happened (fade, hit, camera cut, verdict); 0 = off")
     ap.add_argument("--crl", default="", help="a CRL checkpoint (couch/agent/crl.py) that scores the planner's candidates on the bodies of arms K, S and P")
     ap.add_argument("--crl-arms", default="K,S,C", help="arms by body index modulo their count: K (CRL), S (CRL with each candidate's buttons from another candidate), C (the Dyn planner), P (on a chain waypoint without a program: the candidate with the highest predicted value of reaching that waypoint minus half its predicted hit and fade risk, committed like K; needs a --crl checkpoint with goals and a pv head, otherwise C; pv.jsonl), V (C plus the priced risk of a death and a hit from the CRL u/fade/hit heads), W (V with the --crl-control model)")
@@ -386,7 +386,7 @@ def main():
         if trigger is not None:
             trigger.close()
         if practice is not None:
-            practice.save()
+            practice.close()
         if verifier is not None:
             verifier.close()
         if luna is not None:

@@ -1,24 +1,30 @@
 import json
 
 import numpy as np
+import torch
 
 from couch.agent.chain import compiled
 from couch.agent.motor import ATTEMPT_OK
 from couch.agent.play import outcome_log
-from couch.agent.practice import ARMS, DEFAULT, IDLE, RECOVERY, SCHEMA, Practice, choose, chunk, parse
+from couch.agent.practice import APPROACH, BACK, BACKT, IDLE, OFFSETS, SCHEMA, SHOTS, Practice, options, parse, same, signature
 from couch.tests.test_chain import BUTTONS, FACTORS
 from couch.tests.test_entity_target import enter
 
 JUMP = [{"stick": "none", "tilt": "full", "buttons": [], "ticks": 2}, {"stick": "up", "tilt": "half", "buttons": ["A"], "ticks": 3}, {"stick": "none", "tilt": "full", "buttons": [], "ticks": 12}]
 POUND = [{"stick": "none", "tilt": "full", "buttons": ["A"], "ticks": 2}, {"stick": "none", "tilt": "full", "buttons": [], "ticks": 3}, {"stick": "none", "tilt": "full", "buttons": ["Z"], "ticks": 2}]
+PLACES = {k: np.random.default_rng(k).integers(-100, 100, (15, 20, 64)).astype(np.int8) for k in (0, 1)}
 
 
-def good(p):
-    return p["runup"] >= 10 and p["timing"] >= 0
+def yes(r):
+    return {"target_visible": True, "landed": True, "miss": "", "evidence_frame": 5}
 
 
-def short(r):
-    return {"visible": True, "seen": "runs at it", "landed": True, "miss": "none"} if good(r["params"]) else {"visible": True, "seen": "stops in front", "landed": False, "miss": "short"}
+def no(r):
+    return {"target_visible": True, "landed": False, "miss": "stopped in front of it", "evidence_frame": 5}
+
+
+def blind(r):
+    return {"target_visible": False, "landed": False, "miss": "no post in view", "evidence_frame": 1}
 
 
 class Judge:
@@ -26,7 +32,7 @@ class Judge:
         self.answer, self.pr, self.asked, self.ready, self.answers = answer, None, [], [], {}
 
     def ask(self, kind, mid, i, t, frames, text, schema=None):
-        self.asked.append((kind, mid, len(frames), text, schema))
+        self.asked.append((kind, mid, len(frames), text, schema, [int(f[0, 0, 0]) for f in frames], t))
         self.ready.append(mid)
         return True
 
@@ -36,19 +42,19 @@ class Judge:
             a = self.answer(self.pr.wait[mid])
             if a is not None:
                 self.answers[mid] = a
-            out.append((mid, "attempt", None if a is None else a["landed"]))
+            out.append((mid, "attempt", None if a is None else a.get("landed")))
         self.ready = []
         return out
 
 
-def world(tmp, answer, until=2, goal=True, spec="chain"):
+def world(tmp, answer, until=2, goal=True, spec="chain", hands=None):
     p = tmp / "chain.json"
-    c = {"objective": "t", "entities": [{"id": 1, "phrase": "small man", "kind": "avatar"}, {"id": 3, "phrase": "tall post", "kind": "object"}],
+    c = {"objective": "t", "entities": [{"id": 1, "phrase": "small man", "kind": "avatar"}, {"id": 2, "phrase": "biter", "kind": "enemy"}, {"id": 3, "phrase": "tall post", "kind": "object"}],
          "waypoints": [{"id": "base", "phrase": "the base of the post", "expect": "jumps onto the post top", "program": JUMP, "cycles": 1},
                        {"id": "top", "phrase": "the post top", "expect": "the post sinks", "program": POUND, "cycles": 1, "entity": 3, "on": "top"}]}
     p.write_text(json.dumps(c | ({"practice": {"entity": 3, "relation": "on_top", "until": until}} if goal else {})))
     judge = Judge(answer)
-    judge.pr = Practice(tmp, 1, p, judge, BUTTONS, FACTORS, spec, seed=1)
+    judge.pr = Practice(tmp, 1, p, judge, BUTTONS, FACTORS, spec, seed=1, hands=hands)
     return judge.pr, judge
 
 
@@ -60,14 +66,25 @@ class Store:
         self.marks.append((i, back, bit, col))
 
 
-def play(pr, tmp, ticks, hurt=lambda t, pr: False, dead=lambda t, pr: False, feet0=(160.0, 200.0), store=None):
+POST = [3, 3, 160, 100, 30, 50, 0, 0, 10, 0.3, 1]
+
+
+def scene(t, feet, pr, post=POST, enemy=None, place=0):
+    e = np.zeros((1, 8, 11), np.float32)
+    e[0, 0] = [1, 1, feet[0], feet[1] - 12, 12, 24, 0, 0, 10, 0.9, 1]
+    if post is not None:
+        e[0, 1] = post
+    if enemy is not None:
+        e[0, 2] = [2, 2, *enemy, 40, 40, 0, 0, 10, 0.8, 1]
+    return e, PLACES[place][None]
+
+
+def play(pr, tmp, ticks, see=scene, hurt=lambda t, pr: False, dead=lambda t, pr: False, inside=lambda t: True, feet0=(160.0, 200.0), store=None, t0=1):
     feet, busy, acts = np.array(feet0), 0, []
-    for t in range(1, ticks):
-        e = np.zeros((1, 8, 11), np.float32)
-        e[0, 0] = [1, 1, feet[0], feet[1] - 12, 12, 24, 0, 0, 10, 0.9, 1]
-        e[0, 1] = [3, 3, 160, 100, 30, 50, 0, 0, 10, 0.3, 1]
+    for t in range(t0, ticks):
+        e, tok = see(t, feet, pr)
         foot = np.array([[feet[0], feet[1], 1, 1, 0]], np.float32)
-        out = pr.step(t, e, foot, np.ones(1, bool), np.full((1, 24, 32, 3), t % 250, np.uint8), np.array([hurt(t, pr)]), np.array([dead(t, pr)]), np.array([busy > 0]))
+        out = pr.step(t, e, foot, np.array([inside(t)]), np.full((1, 240, 320, 3), t % 250, np.uint8), np.array([hurt(t, pr)]), np.array([dead(t, pr)]), np.array([busy > 0]), tok, [b"j%d" % t])
         busy = max(busy - 1, 0)
         if store is not None:
             outcome_log(tmp, store, [(int(i), "attempt_ok", ATTEMPT_OK, t, int(b)) for i, b in pr.marks])
@@ -87,106 +104,186 @@ def play(pr, tmp, ticks, hurt=lambda t, pr: False, dead=lambda t, pr: False, fee
 
 
 def events(tmp, kind="attempt"):
-    return [r for r in map(json.loads, open(tmp / "events.jsonl")) if r["kind"] == kind]
+    return [r for r in map(json.loads, open(tmp / "events.jsonl")) if r["kind"] == kind] if (tmp / "events.jsonl").exists() else []
 
 
-def test_default_arm_is_the_program_and_variations_shift_turn_and_run():
-    p, _ = compiled(JUMP, 1, BUTTONS, FACTORS)
-    q, k = chunk(p, 0, 0, 0)
-    assert (q == p).all() and k == 2
-    q, k = chunk(p, 5, 1, 0)
-    assert k == 7 and q[k, 1] == 1 and not q[:k, 1].any() and set(q[2:k + 3, 0]) == {18} and len(q) == len(p) + 5
-    q, k = chunk(p, -10, 0, 10)
-    assert k == 12 and q[:10, 0].tolist() == [2] * 10 and q[10:12, 0].tolist() == [22, 22] and q[k:k + 3, 1].tolist() == [1, 1, 1]
-    q, k = chunk(p, 0, -2, 0)
-    assert q[2, 0] == 11 and q[0, 0] == 12
-    assert ARMS[DEFAULT].tolist() == [0, 0, 0] and len(ARMS) == 125
+def logs(tmp, kind):
+    return [r for r in map(json.loads, open(tmp / "practice" / "log.jsonl")) if r["kind"] == kind]
 
 
-def test_bandit_walks_the_miss_direction_to_the_success_and_keeps_it():
-    rng, hist = np.random.default_rng(0), []
-    for _ in range(30):
-        k = choose(hist, rng)
-        p = dict(zip(("timing", "turn", "runup"), ARMS[k].tolist()))
-        hist.append([k, int(good(p)), "none" if good(p) else "short"])
-    ok = [h[1] for h in hist]
-    first = ok.index(1)
-    assert first <= 5 and sum(ok[first:]) >= 0.9 * len(ok[first:])
-    assert hist[0][0] == hist[1][0] == DEFAULT
-    left = choose([[DEFAULT, 0, "beside_left"]] * 2, np.random.default_rng(1))
-    right = choose([[DEFAULT, 0, "beside_right"]] * 2, np.random.default_rng(1))
-    assert ARMS[left][1] > 0 > ARMS[right][1]
-
-
-def test_practice_approaches_attempts_adapts_and_hands_off_after_n_landings(tmp_path):
-    pr, judge = world(tmp_path, short, until=2)
-    store = Store()
-    acts = play(pr, tmp_path, 400, store=store)
-    kinds = [a[0] for _, a in acts]
-    assert kinds[0] == "goal" and "pads" in kinds and kinds[-1] == "done" and acts[-1][1][1] == "top"
+def test_judge_sees_five_frames_of_the_trajectory_and_the_answer_is_logged_whole(tmp_path):
+    pr, judge = world(tmp_path, no, until=9)
+    play(pr, tmp_path, 160)
     ev = events(tmp_path)
-    v = [r["verdict"] for r in ev]
-    assert v[:2] == ["miss", "miss"] and v[-2:] == ["landed", "landed"] and len(v) <= 8
-    assert all(r["kind"] == "attempt" and {"timing", "turn", "runup"} == set(r["params"]) for r in ev)
-    assert ev[0]["params"] == {"timing": 0, "turn": 0, "runup": 0} and good(ev[-1]["params"])
-    assert [k[0] for k in judge.asked] == ["attempt"] * len(ev) and all(k[2] == 3 and "tall post" in k[3] and "small man" in k[3] and k[4] is SCHEMA for k in judge.asked)
-    assert all(r["ticks"][1] == r["t0"] + r["press"] + 5 and r["ticks"][2] == r["t0"] + r["press"] + 20 for r in ev)
-    landed = sorted(r["tick"] for r in ev if r["verdict"] == "landed")
-    assert sorted(store.ticks) == landed and all(m[2] == ATTEMPT_OK and m[3] == "ms" for m in store.marks)
-    done = events(tmp_path, "practice_done")
-    assert len(done) == 1 and done[0]["wins"] == 2 and pr.mode[0] == IDLE and pr.done[0]
+    assert ev and all(r["verdict"] == "miss" and r["answer"] == no(None) for r in ev)
+    for kind, mid, k, text, schema, px, t in judge.asked:
+        r = next(x for x in ev if x["mid"] == mid)
+        assert kind == "attempt" and k == 5 and schema is SCHEMA and "five frames" in text and "tall post" in text and "small man" in text
+        assert r["ticks"] == [r["t0"] + s for s in SHOTS] and px == [x % 250 for x in r["ticks"]] and t >= r["ticks"][-1]
+    assert set(SCHEMA["required"]) == {"target_visible", "landed", "miss", "evidence_frame"}
     assert len(list((tmp_path / "practice" / "shots").glob("*.npz"))) == len(ev)
+
+
+def test_landings_count_mark_the_store_and_hand_off_after_n(tmp_path):
+    pr, judge = world(tmp_path, yes, until=2)
+    store = Store()
+    acts = play(pr, tmp_path, 300, store=store)
+    ev = events(tmp_path)
+    done = events(tmp_path, "practice_done")
+    assert [r["verdict"] for r in ev][:2] == ["landed", "landed"] and len(done) == 1 and done[0]["wins"] == 2 and pr.done[0] and pr.mode[0] == IDLE
+    assert [a for t, a in acts if a[0] == "done"] == [("done", "top")]
+    assert sorted(store.ticks) == sorted(r["tick"] for r in ev if r["verdict"] == "landed") and all(m[2] == ATTEMPT_OK and m[3] == "ms" for m in store.marks)
+    assert ev[0]["family"] == "p" and ev[0]["offset"] == 0 and pr.table["3:on_top"]["p:0"] == [len(ev), len(ev)]
+
+
+def test_the_body_never_stands_still_while_a_verdict_is_pending(tmp_path):
+    pr, judge = world(tmp_path, no, until=9)
+    judge.verdicts, real = (lambda kinds: [] if pr.tick < 400 else real(kinds)), judge.verdicts
+    acts = play(pr, tmp_path, 400)
+    pads = [t for t, a in acts if a[0] == "pads"]
+    assert len(pads) >= 3 and pr.wait and all(a[0] in ("goal", "pads") for t, a in acts)
+    gaps = np.diff(pads)
+    assert gaps.max() < 120
+
+
+def test_ownership_persists_through_death_and_lost_tracks_with_its_value_table_and_memory(tmp_path):
+    pr, judge = world(tmp_path, no, until=9)
+    play(pr, tmp_path, 120)
+    n0 = pr.tries["0:3:on_top"]
+    assert pr.own[0] and n0 >= 2
+    play(pr, tmp_path, 160, dead=lambda t, p: t == 120, inside=lambda t: t < 125, t0=120)
+    assert pr.mode[0] == IDLE and pr.own[0]
+    play(pr, tmp_path, 330, see=lambda t, f, p: scene(t, f, p, post=None if t < 200 else POST), t0=160)
+    on = logs(tmp_path, "on")
+    assert on[0]["resume"] is False and on[-1]["resume"] is True and on[-1]["tick"] >= 200 and pr.tries["0:3:on_top"] > n0
+    off = logs(tmp_path, "off")
+    assert "death" in [r["why"] for r in off]
+    play(pr, tmp_path, 600, see=lambda t, f, p: scene(t, f, p, post=None if 340 <= t < 460 else POST), t0=330)
+    whys = [r["why"] for r in logs(tmp_path, "off")]
+    assert "lost" in whys and logs(tmp_path, "on")[-1]["tick"] - next(r["tick"] for r in logs(tmp_path, "off") if r["why"] == "lost") <= 150
     s = json.loads((tmp_path / "practice" / "state.json").read_text())
-    assert len(s["hist"]["0:3:on_top"]) == len(ev)
     again = Practice(tmp_path, 1, tmp_path / "chain.json", judge, BUTTONS, FACTORS)
-    assert again.hist == pr.hist and again.goal["at"] == "base" and again.goal["next"] == "top"
+    assert again.table == pr.table == s["table"] and again.tries == pr.tries and again.goal["at"] == "base" and again.goal["next"] == "top"
+    films = sorted((tmp_path / "practice" / "film").glob("b00_*.npz"))
+    assert films and np.load(films[0])["tick"][0] >= on[0]["tick"]
 
 
-def test_hit_and_death_mid_attempt_do_not_crash_and_keep_the_bandit(tmp_path):
-    pr, judge = world(tmp_path, short, until=9)
-    seen = {"hit": None, "death": None, "n": 0}
+def test_an_approaching_enemy_makes_the_body_back_off_away_from_it_and_attempts_wait_for_calm(tmp_path):
+    pr, judge = world(tmp_path, no, until=9)
+
+    def see(t, feet, p):
+        if 30 <= t < 60:
+            return scene(t, feet, p, enemy=(feet[0] + 90 - 2.5 * (t - 30), feet[1] - 12))
+        if 60 <= t < 75:
+            return scene(t, feet, p, enemy=(feet[0] + 20 + 4 * (t - 60), feet[1] - 12))
+        return scene(t, feet, p)
+    acts = play(pr, tmp_path, 140, see=see)
+    backs = [(t, a) for t, a in acts if 40 <= t < 60 and a[0] == "goal"]
+    assert backs and all(a[1] < 140 for t, a in backs[2:]) and [r["why"] for r in logs(tmp_path, "back")][:1] == ["approach"]
+    starts = [r["t0"] - r["offset"] for r in events(tmp_path)]
+    assert not [t for t in starts if 36 <= t < 66] and any(t >= 66 for t in starts)
+    assert all(r["calm"] >= 5 for r in events(tmp_path))
+
+
+def test_a_hit_backs_off_first_then_reapproaches_and_attempts_again(tmp_path):
+    pr, judge = world(tmp_path, no, until=9)
+    hit = {}
 
     def hurt(t, p):
-        if seen["hit"] is None and p.mode[0] == 2 and p.cur[0]["n"] == 1 and t > p.cur[0]["t0"] + 2:
-            seen["hit"] = t
+        if not hit and p.mode[0] == 2 and p.cur[0] is not None and t > p.cur[0]["t0"] + 1:
+            hit["t"] = t
             return True
         return False
-
-    def dead(t, p):
-        if seen["death"] is None and p.mode[0] == 2 and p.cur[0]["n"] == 4 and t > p.cur[0]["t0"] + 2:
-            seen["death"] = t
-            return True
-        return False
-    acts = play(pr, tmp_path, 400, hurt=hurt, dead=dead)
+    acts = play(pr, tmp_path, 260, hurt=hurt)
+    h = hit["t"]
     ev = events(tmp_path)
-    v = [r["verdict"] for r in ev]
-    h, d = seen["hit"], seen["death"]
-    assert h and d and v[0] == "hit" and ("clear" in [a[0] for t, a in acts if t == h])
-    assert all(a[0] != "goal" and a[0] != "pads" for t, a in acts if h < t < h + RECOVERY)
-    assert "death" in v and v.index("death") == 3 and any(t > d and a[0] == "pads" for t, a in acts)
-    assert len(pr.hist["0:3:on_top"]) == v.count("miss") + v.count("landed") >= 3 and pr.tries["0:3:on_top"] >= 5
+    assert ev[0]["verdict"] == "hit" and ("clear",) in [a for t, a in acts if t == h]
+    back = [a for t, a in acts if h < t < h + BACKT]
+    assert back and all(a[0] == "goal" and a[2] > 200 for a in back)
+    later = [r for r in ev if r["t0"] > h]
+    assert later and later[0]["after_hit"] and later[0]["prev"] == ev[0]["mid"]
+
+
+def test_two_invisible_verdicts_remember_the_view_and_refuse_matching_tracks_only(tmp_path):
+    pr, judge = world(tmp_path, lambda r: blind(r) if r["box"][0] < 200 else no(r), until=9)
+    play(pr, tmp_path, 400)
+    rem = logs(tmp_path, "practice_false_target")
+    assert rem[0]["what"] == "remember" and rem[0]["n"] == 2 and len(pr.false[0]) == 2 and "false" in [r["why"] for r in logs(tmp_path, "off")]
+    n = len(events(tmp_path))
+    assert n <= 4 and any(r["what"] == "refuse" for r in rem)
+    assert same(signature(PLACES[0], POST[2:6]), pr.false[0]) and not same(signature(PLACES[1], POST[2:6]), pr.false[0])
+    elsewhere = [3, 3, 230, 100, 30, 50, 0, 0, 10, 0.3, 1]
+    play(pr, tmp_path, 600, see=lambda t, f, p: scene(t, f, p, post=elsewhere, place=1), t0=400, feet0=(230.0, 200.0))
+    assert len(events(tmp_path)) > n and logs(tmp_path, "on")[-1]["tick"] >= 400
+    again = Practice(tmp_path, 1, tmp_path / "chain.json", judge, BUTTONS, FACTORS)
+    assert len(again.false[0]) == 2 and same(signature(PLACES[0], POST[2:6]), again.false[0])
+
+
+class Hands:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, i, x, y):
+        self.calls.append((x, y))
+        futs = np.zeros((6, 20, len(FACTORS)), np.int64)
+        futs[:, :, 0] = 12
+        futs[np.arange(6), 0, 1] = 1
+        futs[:, 1, 0] = np.arange(6)
+        p0 = np.array([160.0, 200.0])
+        v = np.array([x, y]) - p0
+        steps = np.linspace(0, 1, 20)[None, :, None]
+        pix = p0 + np.where((np.arange(6) % 2 == 0)[:, None, None], v * steps, -v * steps)
+        return futs, pix
+
+
+def test_attempts_draw_from_chunks_dyn_moves_toward_the_target_scored_by_the_verdicts(tmp_path):
+    hands = Hands()
+    pr, judge = world(tmp_path, lambda r: yes(r) if r["key"] == "2:3" else no(r), until=99, hands=hands)
+    play(pr, tmp_path, 2600)
+    ev = [r for r in events(tmp_path) if r["verdict"] in ("landed", "miss")]
+    fams = [r["family"] for r in ev]
+    assert fams[:2] == ["p", "p"] and all(f == "p" or f % 2 == 0 for f in fams) and hands.calls
+    assert all(r["eligible"] == 3 for r in ev[2:]) and {r["offset"] for r in ev} <= set(OFFSETS)
+    first = next(k for k, r in enumerate(ev) if r["key"] == "2:3")
+    after = ev[first + 1:]
+    assert len(after) >= 10 and np.mean([r["key"] == "2:3" for r in after]) >= 0.65 and any(r["how"] == "explore" for r in after)
+    tab = pr.table["3:on_top"]
+    assert tab["2:3"][0] == tab["2:3"][1] >= 1 and all(v[1] == 0 for k, v in tab.items() if k != "2:3") and sum(v[0] for v in tab.values()) == len(ev)
+
+
+def test_unknown_verdicts_leave_the_table_alone(tmp_path):
+    pr, judge = world(tmp_path, lambda r: {"something": "else"}, until=9)
+    play(pr, tmp_path, 200)
+    assert {r["verdict"] for r in events(tmp_path)} == {"none"} and pr.table == {}
 
 
 def test_no_goal_no_engagement_and_fixed_spec_engages(tmp_path):
-    pr, _ = world(tmp_path, short, goal=False)
+    pr, _ = world(tmp_path, no, goal=False)
     assert pr.goal is None and play(pr, tmp_path, 30) == []
     assert parse("entity=3,relation=on_top,until=3,radius=4") == {"entity": 3, "relation": "on_top", "until": 3, "radius": 4.0} and parse("chain") is None
     (tmp_path / "y").mkdir()
-    pr, _ = world(tmp_path / "y", short, goal=False, spec="entity=3,relation=on_top,until=1")
+    pr, _ = world(tmp_path / "y", no, goal=False, spec="entity=3,relation=on_top,until=1")
     assert pr.goal["until"] == 1 and pr.goal["at"] == "base"
     assert play(pr, tmp_path / "y", 30)[0][1][0] == "goal"
 
 
-def test_far_or_unverified_entity_does_not_engage_and_a_blind_judge_disengages(tmp_path):
-    pr, _ = world(tmp_path, short)
-    assert play(pr, tmp_path, 30, feet0=(160.0, 239.0 + 400.0)) == []
-    (tmp_path / "z").mkdir()
-    pr, _ = world(tmp_path / "z", lambda r: {"visible": False, "seen": "no post", "landed": False, "miss": "unknown"})
-    acts = play(pr, tmp_path / "z", 1400)
-    ev = events(tmp_path / "z")
-    v = [r["verdict"] for r in ev]
-    assert v == ["invisible"] * 4 and pr.mode[0] == IDLE and pr.hist["0:3:on_top"] == [] and pr.fails[0] == 2
-    assert ev[2]["t0"] - ev[1]["tick"] >= 600 and pr.cool[0] - ev[3]["seen"] == 1200
+def test_far_entity_does_not_engage(tmp_path):
+    pr, _ = world(tmp_path, no)
+    assert play(pr, tmp_path, 30, feet0=(160.0, 639.0)) == []
+
+
+def test_options_are_the_scorers_family_chunks_toward_the_target_with_dyn_paths():
+    from couch.agent.scorer import Scorer
+
+    class Dyn:
+        def rollout(self, tok3, prev, foot3, futs):
+            return foot3[:, -1, None, None, :2] + futs[..., :1].float().expand(*futs.shape[:-1], 2)
+    sc = Scorer(1, FACTORS, BUTTONS, ("A", "B", "Z"), "/tmp", xp=0.0)
+    foot3 = torch.tensor([[[160.0, 200.0, 1, 1, 0]] * 3])
+    futs, pix = options(sc, Dyn(), torch.zeros(1, 3, 15, 20, 64, dtype=torch.int8), torch.zeros(1, 2, len(FACTORS), dtype=torch.long), foot3, 0, 260.0, 200.0)
+    ref, _ = sc.chunk(torch.arange(len(sc.fam)), sc.toward(torch.tensor([[100.0, 0.0]])).expand(len(sc.fam)))
+    assert futs.shape == (len(sc.fam), 20, len(FACTORS)) and (futs == ref.numpy()).all() and pix.shape == (len(sc.fam), 20, 2)
+    assert np.allclose(pix[:, 0, 0], 160.0 + futs[:, 0, 0])
 
 
 def test_handoff_runs_the_entity_waypoint_program_without_advancing_past_it(tmp_path):
@@ -221,15 +318,13 @@ def test_drive_hands_the_pads_to_practice_pauses_the_chain_and_marks_landings(mo
 
     class Drill:
         def __init__(self, n, script):
-            self.n, self.script, self.mode, self.marks, self.paused = n, script, np.zeros(n, int), [], []
+            self.n, self.script, self.mode, self.marks, self.got = n, script, np.zeros(n, int), [], []
 
         def engaged(self):
             return self.mode > 0
 
-        def still(self):
-            return self.mode == 3
-
-        def step(self, tick, ent, foot, inside, frames, hurt, dead, busy):
+        def step(self, tick, ent, foot, inside, frames, hurt, dead, busy, tok=None, jpgs=None):
+            self.got.append((tuple(tok.shape), len(jpgs)))
             out = [None] * self.n
             for i, a, m in self.script.get(tick, []):
                 out[i], self.mode[i] = a, m
@@ -240,16 +335,16 @@ def test_drive_hands_the_pads_to_practice_pauses_the_chain_and_marks_landings(mo
         def stats(self):
             return {"practice_now": int(self.engaged().sum())}
     ptr = Chainy(2, {5: [(0, "ask"), (1, "ask")], 6: [(0, ("goal", 10.0, 10.0, [], None, True, ["x"])), (1, ("goal", 30.0, 30.0, [], None, True, ["y"]))]})
-    drill = Drill(2, {5: [(0, ("goal", 200.0, 150.0), 1)], 8: [(0, ("pads", DIVE), 2)], 9: [(0, None, 3)], 25: [(0, None, 1)], 26: [(0, ("pads", DIVE), 2)], 27: [(0, ("clear",), 1)], 30: [(0, ("done", "top"), 0)]})
+    drill = Drill(2, {5: [(0, ("goal", 200.0, 150.0), 1)], 8: [(0, ("pads", DIVE), 2)], 25: [(0, None, 1)], 26: [(0, ("pads", DIVE), 2)], 27: [(0, ("clear",), 1)], 30: [(0, ("done", "top"), 0)]})
     env = Env(tmp_path, 2, 60)
     P.drive(env, tmp_path, 5, Tokens(), Foot(), Flow(), Dyn(), ptr, device="cpu", film=0, practice=drill)
+    assert drill.got and all(g == ((2, 15, 20, 64), 2) for g in drill.got)
     goals = {tuple(g[j].tolist()) for idx, _, g in HOLDS for j, i in enumerate(idx) if i == 0}
     assert (200.0, 150.0) in goals and (10.0, 10.0) not in goals
     assert any(i == 1 and tuple(g[j].tolist()) == (30.0, 30.0) for idx, _, g in HOLDS for j, i in enumerate(idx))
     s0 = [int(p[0, 0]) for p in env.sent]
     dive = DIVE[:, 0].tolist()
     k = next(j for j in range(len(s0)) if s0[j:j + len(dive)] == dive and all(env.sent[j + q][0, 1:].tolist() == DIVE[q, 1:].tolist() for q in range(len(dive))))
-    assert all(int(p[0, 0]) == 12 and not p[0, 1:].any() for p in env.sent[k + len(dive):k + len(dive) + 10])
     assert ptr.handed == [(30, 0, "top")] and any(s0[j:j + len(POUND)] == POUND[:, 0].tolist() and all(env.sent[j + q][0, 1:].tolist() == POUND[q, 1:].tolist() for q in range(len(POUND))) for j in range(k + 10, len(s0)))
     ev = [json.loads(x) for x in open(tmp_path / "events.jsonl")]
     assert [(r["kind"], r["env"], r["tick"]) for r in ev] == [("attempt_ok", 0, 9)]
