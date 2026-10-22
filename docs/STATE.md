@@ -1,10 +1,71 @@
-# State (2026-10-21 evening)
+# State (2026-10-22 morning)
 
 Goal and rules: AGENTS.md. Failed ideas with numbers, cost and why: `docs/FAILED.md` (read before proposing anything).
 Everything before 2026-10-16 (runs n1-n8, M1, M2, the credit defect, gates, panels) is in git history at 6aec23b; the
 afternoon's state (route runs dv1-dv6, swimming, practice, the distilled head) at ce82d6e. Older history by tag.
 
 ## Start here (next session)
+MORNING 2026-10-22 (night S4 20:00-07:00; Fable commanding, Opus 5.5 builders; runs/s4: VERDICTS.md after "19:45", wm2/GATES.md,
+wmfleet3/run/curve_final.out, wmfleet3/LOOK.md, memprobe/RESULT.md, RECUR.md, CONTRAST.md, wm/NIGHT.md). ZERO stars; 0 pounds on
+the stake. s4-int d8ccb95 merges s4-launch 80fda40 (= the play tree + s4-wm-night 9fcd97c); 79 wm/wmp/scorer/effect tests pass.
+- MEMORY PROBE (old lineage, s20k-s30k): the 15 s state held less of the opponent than its own input: time since lunge onset from
+  all 18 tokens 0.40 (majority 0.47) vs the raw 15 s track 0.75 (n 2,500); radial sign AUC 0.59-0.61 (t0 0.58) vs the raw record
+  0.79; the remap stick class was in the state (0.32 vs oracle 0.33, t0 0.20, n 1,341) and unused; a 2-frame cut made the foot
+  6.7% better. Cause: SHORTCUTS: every head also saw the raw present (decoder query and residual x0, the raw entity record,
+  displacement targets); the state was never the only path to a target. The first blind fix on those weights read nothing at
+  hour 4 (stick wm-t0 -0.025 [-0.038, -0.012]); a review found the anchor sampler drew the gated position in 12% of windows.
+- FIXES, then a restart from step 0 (21:45, runs/s4/wm2): blind intervals (half the windows mask their last frames, pads kept);
+  repaired anchors (required positions kept, shortcut-free anchors at real frames q 0.5, own-slot entity targets); stale
+  references (the decoder predicts the change since the last-seen frame: the gradient audit found 86% of the blind error was
+  layout); a recurrent summary token (GRU, 19th token); loss weights from that audit; the temporal InfoNCE objective, chosen
+  by a paired A/B at hour 1 (same seed and batches: grid/foot/ent losses 2-4% lower; vs its 2-frame cut since-onset +0.021,
+  radial +0.038, stick +0.022 [+0.007, +0.038] where A had -0.052; A stopped at s16797); the switch-window remap sampler (00:06:
+  no training window had held a mapping switch, while G3 tests 2-4 s after one).
+- THE FRESH LINEAGE (wm2/GATES.md, held-out bodies, body CI90; controls: the same checkpoint cut to 2 frames, and FROZEN old
+  references t0 s66387 (2-frame) and ta s25964 (pads deranged), not step-matched). G3 remap g_twin hours 1-8: -0.107, -0.110,
+  +0.008 (first hour after the sampler fix), +0.027, +0.015, +0.044, +0.050 [+0.046, +0.055], +0.070 [+0.063, +0.077] (wm 18.9
+  px vs t0 20.3). G5 stick class from the state vs its 2-frame cut: h7 0.567 vs 0.359 (+0.207 [+0.187, +0.228]), h8 0.584 vs
+  0.354 (oracle 0.340); through a 10-frame gap +0.037 [+0.016, +0.058] (h7), +0.052 [+0.014, +0.093] (h8). Opponent: G1 cells
+  1-3 s vs ta +0.035 (h2) -> +0.070 [+0.064, +0.077] (h7), +0.072 (h8); vs t0 -0.096 (h1) -> -0.003 [-0.009, +0.002] (h7),
+  -0.002 (h8): caught up with the 66k-step no-memory model, not beaten; radial sign gains ~0 from memory (so does the oracle,
+  0.756 vs 0.792); since-onset vs the cut +0.018, +0.037, 0, +0.052, 0, 0, 0, +0.014: the probe collapses to the majority
+  class in 4 of 8 hours, descriptive only. G2 (executed vs foreign chunk) noisy. Move head (camera-compensated displacement at
+  5-20 ticks in dyn's scale, 9fcd97c, on since s53195): loss 0.443 -> 0.29 (s103.8k); its px gate is not built.
+- POLICY AND LAUNCHER: the 20:50 smoke and the 21:05 audit found five launcher-path bugs, fixed before launch: strict load of
+  post-fix checkpoints (phase 1 crash), imagined rollouts reading slot 15 instead of the trained readout, the actor exploiting
+  the critic's milestone column on its own chunks (presses 25% vs 2.6% logged), no binaries symlink (fleet stops at startup),
+  the effect judgement off (no positive bit possible); also the gate's old rule, no --ms-admit, no entities. 01:25: the stake
+  path was DEAD without --trigger 1 (program waypoints skip arrive checks and never time out; the proof run drew
+  stake_jump_base 2,662 times and post_center 0). Policy: wm_policy.py 100 min from wm_s16766, then frozen for the fleet.
+- W COULD NOT NAVIGATE (fleets 00:46, 01:25): course entries W 0 vs C 7 at 26 min (in the castle 0 vs 8 at 19 min), stick
+  neutral 32% vs 6%, WAIT 29% vs 3%. Cause (CPU replay, 100 pools): the WM foot head predicts the SCREEN position, which the
+  camera holds still (57 px vs dyn's 25; its goal cost vs dyn's Spearman -0.82); the milestone price entered arm M's pool
+  uncapped (-24,560; spread 133 vs 31 for the goal); holds were free. Fix 47f8248: dyn's goal cost + WM-priced death/hit/dealt,
+  milestone off at run time, holds pay their ticks (pick vs dyn Spearman 0.01 -> 0.69, holds 36% -> 5%); W vs C = WM
+  harm/timing/proposals vs the CRL's.
+- FLEET3 (02:21-06:51, 40 bodies lock-step, 79,079 ticks; W = 20 even bodies arm M, C = 20 odd crl:V; telemetry scores only;
+  curve_final.out): course-h W 24.5 / C 27.6; stake approaches W 0 vs C 0.145 [0.033, 0.295]/ch (n 0 vs 4, perm p 0.17); zone
+  W 0 vs C 0.77 [0.13, 1.60] s/ch; hits+deaths W 4.61 [3.29, 5.82] vs C 2.94 [1.49, 4.90]/ch (diff [-0.70, +3.47], p 0.23);
+  firings W 2,094 vs C 1,033/ch (p 0.05). Sol: 2,400 effect judgements (median 4.1 s, 17.7M tokens). Every DEALT bit was
+  false: 20 from the thinker's experiment bridge_wrong_pit_exit_v8 (it selects Exit Course; Sol rightly says yes to its
+  expectation; W 4 / C 16) = a REWARD HOLE (the policy was frozen), 1 a false W yes on a cliff ledge. No pound, no star.
+- W'S FALSE TARGET (LOOK.md, sheets): W fired the stake_jump_base program 2,072 times (C 243), median 7,720 units from the stake,
+  0 within 900; 89% within 300 units of one corner near the spawn (grass against a rock wall); 10 of 20 W bodies went there,
+  35% of all W course time (C 0 rows). Not a stake detection (stake track at 0.14% of firings): the chain advanced on false
+  arrivals (Luna arrival yes at the corner 10 of 32; "Chain Chomp" boxes on Mario's own sprite in 78% of 36) and the trigger
+  fires within 60 px of the pointer's point. The 06:05 VERDICTS reading (detector calls objects the stake) is not supported.
+  The trap is W's navigation (body 0 spent 94% of its course time there, never firing; cause unmeasured); C's 4 approaches were
+  accidents on the path (no program fired in the zone).
+- DISTANCE TO THE BAR: the memory bar is met for the controller mapping (in-context remap beats the no-memory reference and
+  survives a gap), partial for the opponent (phase readable in some hours; prediction = the no-memory model); play unchanged
+  (W 0 approaches, C 0.145/ch, 0 pounds, 0 stars). Missing: world-frame motion in the model for navigation (move head trains,
+  ungated); target localisation (arrivals and entity boxes fire on Mario, walls, the HUD); DEALT only from judged program
+  waypoints (no general dealt sense); sample efficiency (4 approaches in 52 course-h).
+Next: (1) move-head gate (k=20 error vs dyn's 25 px, held-out castle-grounds rows); (2) arm M on the move head if it passes, and
+the cause of W's corner trap; (3) entity threshold + arrival verification (reject boxes inside the avatar or the HUD band,
+require a stake track; sheets); (4) DEALT/MILESTONE only from waypoint programs' expects; (5) W vs C rerun with (1)-(4),
+primaries approaches and hits+deaths per approach; (6) the real-time eval (10 Hz, frozen) of the winner.
+
 EVENING 2026-10-21 (S4 day 07:00-20:00; Fable commanding, Opus 5.5 builders; runs/s4: VERDICTS.md after "06:55", OPPONENT.md,
 lantern/RESULT.md, ENTITY.md, lantern2/, ent/phase/gate.json, WM.md, wm/GATES.md, memprobe/RESULT.md). Owner 16:15 (WM.md):
 LLMs/VLMs are slow and never real-time, that was the point of System 1 / System 2; stop drifting; the core problem and ONE

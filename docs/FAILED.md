@@ -1,4 +1,4 @@
-# Failed ideas (2026-07 to 2026-10-21)
+# Failed ideas (2026-07 to 2026-10-22)
 
 Every idea this project tried that did not work: what was tried, the measured result, the time it cost, why it failed,
 and what would have to change to revisit it. Read before proposing an idea; add an entry when a verdict lands; keep each
@@ -43,6 +43,13 @@ estimates from commit and note dates. Telemetry was used only to score unless an
   controls learned from experiments + planning. Details in the entries below.
 
 ## Perception
+- **Entity boxes and loose arrival claims as the trigger for a waypoint program: W's false target (S4 wmfleet3, 10-22
+  02:21-06:51, 20 W bodies, 24.5 course-h; runs/s4/wmfleet3/LOOK.md, sheets)** - W fired the stake_jump_base pound program 2,072
+  times (C 243), median 7,720 units from the stake, 0 within 900; 89% within 300 units of one corner by the course spawn (grass
+  against a rock wall), where 10 of 20 W bodies spent 35% of all W course time (C 0). The stake track is in 0.14% of W firings: the
+  chain advanced on false arrivals (Luna arrival yes at the corner 10 of 32; OWLv2 "Chain Chomp" boxes on Mario's own sprite in
+  78% of 36 entity arrivals, conf 0.20-0.39) and the trigger fires within 60 px of the pointer's point. Why: boxes at threshold 0.2
+  and phrase judgements are not localisation. Revisit with arrivals verified (avatar-box and HUD rejection, a target track).
 - **Luna as the arrival judge on the thinker's own waypoint phrases (S4 proof run runs/s4/full/run, 10-21 00:00-05:30, live,
   Luna at its 10 calls/min cap, meter 1% -> 1%)** - on route v3/v4's phrases (tightened by the reflection after false
   confirmations) Luna said yes 32 of 709 times (4.5%; n1 on v2's phrases 111/349 = 32%); offline NEAR recall 0.30 vs Qwen 0.66
@@ -107,6 +114,12 @@ estimates from commit and note dates. Telemetry was used only to score unless an
   ground error is 58% below both twins. Open: the moat holds 53% of experiment ticks; needs a longer horizon or state.
 
 ## Exploration and reward
+- **An effect "yes" on the thinker's exploratory experiment written as DEALT (S4 wmfleet3, 10-22 02:21-06:51, Sol effect judge,
+  2,400 calls, 17.7M tokens)** - the experiment bridge_wrong_pit_exit_v8 pauses and selects Exit Course; Sol answered yes to the
+  experiment's own expectation ("Exit Course selected, Mario back in the lobby": correct), and each yes wrote a DEALT bit: 20 of
+  the night's 21 DEALT bits (W 4 / C 16; the 21st a false yes on a cliff ledge). The policy was frozen, so nothing learned to
+  leave the course. Why: an experiment's expectation is a hypothesis, not the objective; paying its confirmation pays whatever
+  the thinker guessed. DEALT/MILESTONE only from waypoint programs' expects toward the objective; experiments go to the reflection.
 - **B1: end a stuck life by the pause menu's exit and re-enter (S4 gbR restart:on vs off, 10-20 18:51-20:06, 10 + 10 bodies, 75
   min, zero paid calls, Opus builder time)** - 35 exits, median re-entry 386 s (the castle walk back to the painting); course
   share 0.23 vs 0.50; approaches to the post zone per body-hour 0.284 vs 0.284 (gate >= 1.5x: FAIL; 0.185 vs 0.369 at 60 min);
@@ -179,16 +192,32 @@ Amendment (10-21): a memory is learned only where it is the only path to a targe
 raw present (query and residual on the current grid, the raw entity record, displacement targets), and its 15 s state carried
 less of the opponent than its own input (0.40 vs 0.75). Gate every memory against a 2-frame twin with a probe of the past
 (time since an event), not with prediction error alone.
+Amendment (10-22): a memory also needs training data that contain the event its gate tests: no remap window held a mapping
+switch, and G3 sat at -0.110 until windows could (+0.008 one hour later, +0.070 at hour 8). A learned cost replaces a working one
+only after it agrees with it on the planner's own pools (the WM foot cost ran against dyn's at Spearman -0.82).
 
 ## Credit and learners
-- **The world model's first three hours: memory absent (S4 WM couch/agent/wm.py, 10-21 16:36-19:35, both 4090s ~3 h, 36,447
-  steps on 53.7M frames; runs/s4/wm/GATES.md, runs/s4/memprobe/RESULT.md)** - action grounding passed (G2 hit within 20 ticks,
-  executed vs foreign chunk, wm-ta +0.10 [+0.03, +0.15], 291 positives, 40 bodies), but the 15 s memory matched the 2-frame twin
-  on every probe: G1 opponent cells 1-3 s 1-wm/t0 +0.2% [+0.0, +0.4]; G3 remap g_twin -0.017, then -0.087 after 8x more remap
-  data; time-since-lunge-onset from all 18 state tokens 0.40 (majority 0.47) vs 0.75 from the raw entity track (n 2,500); Chomp
-  radial sign 0.59-0.61 (t0 0.58) vs the raw record 0.79; a 2-frame memory cut made the foot 6.7% better. Why: every head had a
-  shortcut to the raw present (decoder query and residual x0, the entity head's raw record with velocity, displacement foot
-  target): the state was never the only path to a target. Fix under test: blind intervals (s4-wm-mem 4194389, resumed 19:39).
+- **The world model's first lineage: shortcut heads, memory absent (S4 WM couch/agent/wm.py, 10-21 16:36-21:34, both 4090s ~5 h,
+  wm 58,698 / t0 66,387 steps; runs/s4/wm/GATES.md, runs/s4/memprobe/RESULT.md)** - action grounding passed (G2 wm-ta +0.10 [+0.03,
+  +0.15], 291 positives), but the 15 s memory matched its 2-frame twin: G1 1-wm/t0 +0.2% [+0.0, +0.4]; G3 g_twin -0.017, then
+  -0.087 after 8x more remap data. Probes: time since lunge onset from all 18 tokens 0.40 (majority 0.47) vs the raw 15 s track
+  0.75 (n 2,500); radial sign 0.59-0.61 (t0 0.58) vs the raw record 0.79; stick class 0.32 (oracle 0.33, t0 0.20) unused by the
+  foot head; a 2-frame cut made the foot 6.7% better. The first blind fix on these weights read nothing at hour 4 (stick wm-t0
+  -0.025 [-0.038, -0.012]; the sampler drew the gated position in 12% of windows). Why: every head had a shortcut to the raw
+  present (query and residual x0, raw entity record, displacement targets). Restarted from step 0 (STATE 10-22).
+- **Planning navigation with the world model's screen-space foot head (S4 wmfleet 00:46 and wmfleet2, 10-22, 35 + ~60 min, 20 W
+  bodies)** - arm M's goal cost came from the WM foot head, which predicts the raw future SCREEN position (12 px, corr 0.83) that
+  a following camera keeps nearly still, not the camera-compensated displacement the goal needs: 57 px error, x corr -0.21, vs
+  dyn's 25 px, corr 0.87; WM vs dyn goal cost over 100 castle-grounds pools Spearman -0.82. W: course entries 0 vs C 7 at 26 min,
+  stick neutral 32% vs 6%, WAIT 29% vs 3%, 331 health drops (327 underwater) vs 124. Why: a low foot loss measured the camera, not
+  motion. Fixed 47f8248 (dyn's goal cost; pick vs dyn Spearman 0.01 -> 0.69); revisit through the move head (9fcd97c) once its px
+  gate beats dyn's 25 px.
+- **The critic's milestone price uncapped in arm M's pool cost (same fleets)** - the arrival milestone priced at -24,560 entered
+  every candidate's cost at run time: spread 133 across a pool vs 31 for the goal; the pick sat -679 below the pool mean on
+  milestone and -6.8 on goal; the WM's own milestone probability is ~0, so the pull came through the critic's column; holds were
+  free in the timing search (36% of picks). Why: a rare-event price on an ungated column outweighs the dense goal term, and the
+  pick follows its noise. Fixed 47f8248 (milestone off at run time, holds pay their ticks: holds 5%, priced milestone 0.065 ->
+  0.020); price a rare outcome only after its head ranks chunks on held-out forced rows.
 - **Phase features of entity tracks in the belief (S4 ent/phase, 10-21 15:23-16:03, 3 models x 25 min on cuda:1 from crl_F, 8
   lantern-film bodies; runs/s4/ent/phase/gate.json)** - looming, depth, radial velocity, tether and ticks-since features; target
   the sensed hit 1-3 s ahead. Held-out arena bodies: belief 0.78 vs cut twin (3 frames) 0.92 vs no track 0.83 (n 11,101 / 207
@@ -634,6 +663,12 @@ less of the opponent than its own input (0.40 vs 0.75). Gate every memory agains
   server, in-flight turns compounded (p90 14 -> 56 s, failures +8/min) and Sol then failed at any concurrency for 2.5 h
   (a throttle, most likely). Replaced by a 60 s per-call timeout that sends turn/interrupt; never re-ask a running call.
 ## Infrastructure (each cost hours)
+- **A chain whose program waypoints advance only through --trigger (S4 proof run runs/s4/full/run, 10-20/21, ~150 course-h; first
+  night fleet 10-22 00:46, 35 min)** - stake_jump_base has a program and no entity; arrive checks are skipped at program
+  waypoints (chain.py:972), a yes there is ignored (:938), and timeouts never advance with --arrive on (:739); only the trigger
+  path (play.py:879-942, --trigger 1) advances a body. The proof run drew stake_jump_base 2,662 times and post_center 0: no body
+  could reach the pound in 150 course-h. Why: a flag outside the tested path (x3C/x3D had --trigger and reached post_center
+  751/315 draws). Fixed by --trigger 1 (policy_launch4.sh); a smoke must reach every waypoint of the chain before a long run.
 - Fleets returned one shared frame buffer: `s.motion` was 0 in every run before 09-21. `fleet.py` reassigned the shard's
   `wipe` (saves deleted or kept unasked, 10-04). The save was deleted at every reset until 09-28 and again 10-03..04.
 - Disk: a crash emptied docs/STATE.md and it was committed empty (09-26); label stores of full DINO patches (0.92 MB per
@@ -651,6 +686,18 @@ less of the opponent than its own input (0.40 vs 0.75). Gate every memory agains
   hour vs 47 real, cutting every review window (10-05); an uncapped verify stage grew a workflow to 122 agents (09-01).
 
 ## Evaluation traps (false positives and false negatives)
+- **A descriptive linear probe as a kill criterion (S4 G5 memory gate, since-lunge-onset bucket, 10-21/22)** - the L2-logistic
+  probe (lambda chosen on train bodies) collapsed to the majority class (0.469, delta exactly 0) at hours 3, 5, 6 and 7 of the
+  fresh lineage, between reads of +0.037 [+0.018, +0.059] (h2) and +0.052 [+0.047, +0.056] (h4); the pre-registered hour-3 rule
+  (continue only if since-onset and radial vs the cut keep CI90 > 0) read stop at the hour the mapping memory passed (stick
+  +0.143 [+0.122, +0.162]); the lineage went on only by deviating from its letter. Why: the probe's selection flips between hours,
+  and a predictive objective need not carry a descriptive label. Gate on functional tests (G3, G1); report probes as trajectories.
+- **A control whose answer is known by construction: the action-deranged twin TA (S4 WM, 10-21 16:36-19:47, half of cuda:1 for
+  3.2 h, 25,964 steps)** - TA trains on deranged pads, so its executed-vs-foreign chunk pair AUC is 0.5 by construction (measured
+  0.48-0.59, exec = foreign within 0.001), and wm-ta in G2 is wm's own pair AUC minus 0.5 plus noise; as a frozen G1 reference
+  it mixes action use with training length (1-wm/ta +0.072 at 102k vs 26k steps is neither a memory nor an action claim). Why:
+  the executed-vs-foreign pair on the same checkpoint already is the action control. Spend twin compute only on a question the
+  model's own numbers cannot answer (the 2-frame cut at inference is free).
 - **Underpowered frozen evals at the hard spot (S4 morning eval runs/s4/full/eval, 10-21 06:32-08:44, both 4090s 2.2 h; 7 evals
   x 16 bodies x 25 min from power-on + 1 real-time eval of 8)** - 0.32-4.86 course-h per eval; 3 approaches to the stake zone in
   all 8 (h0 2, rt_F_end 1); every primary "too few events (2, need 20)"; F_end's 1.8 hits/ch is 1 hit in 0.57 ch. Only the remap
