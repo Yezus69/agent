@@ -17,7 +17,7 @@ CTX, FUT = 150, 150
 L = CTX + FUT
 KS = (5, 10, 20, 30, 50, 100, 150)
 WARM = 20
-BLIND = 30
+BLIND = 120
 CD = 128
 SKIP = ("scratch", "build", "fixture", "smoke", "pytest", "test_", "cells")
 FACT = (25,) + (2,) * 8
@@ -183,7 +183,7 @@ class Data:
     def one(self, seed):
         rng = np.random.default_rng(seed)
         si, s, b, w0, pos = self.draw(rng)
-        m = int(rng.integers(1, BLIND + 1)) if self.blind and rng.random() < self.blind else 0
+        m = int(math.exp(rng.uniform(0, math.log(BLIND + 1)))) if self.blind and rng.random() < self.blind else 0
         return fetch(s, b, w0, pos) | {"src": np.int64(si), "body": np.int64(b), "w0": np.int64(w0), "m": np.int64(m)}
 
     def batch(self, B):
@@ -262,7 +262,7 @@ class WM(nn.Module):
         self.footh = nn.ModuleList(mlp(2 * d, d, 5) for _ in range(ens))
         self.outh = nn.ModuleList(mlp(2 * d, d, 4) for _ in range(ens))
         self.enth = nn.ModuleList(mlp(2 * d + ERAW, d, 3) for _ in range(ens))
-        self.mtok, self.bemb, self.rd = nn.Parameter(torch.randn(d) * 0.02), nn.Parameter(torch.randn(d) * 0.02), nn.Linear(self.nt * d, d)
+        self.mtok, self.bemb, self.rd, self.dq = nn.Parameter(torch.randn(d) * 0.02), nn.Parameter(torch.randn(d) * 0.02), nn.Linear(self.nt * d, d), nn.Linear(1, d)
         nn.init.zeros_(self.rd.weight)
         nn.init.zeros_(self.rd.bias)
         with torch.no_grad():
@@ -320,15 +320,16 @@ class WM(nn.Module):
         fut = pad[ar[..., None], pos[..., None] + 1 + torch.arange(FUT, device=pos.device)]
         return mem, fut
 
-    def heads(self, mem, fut, x0, e0, ba=None):
+    def heads(self, mem, fut, x0, e0, stale=None):
         B, A = mem.shape[:2]
         h = self.rd(mem.flatten(0, 1).flatten(1))
         o = self.act(onehot(fut.flatten(0, 1), self.factors).to(h.dtype), torch.tanh(self.h0(h))[None].contiguous())[0]
         z = o[:, [k - 1 for k in KS]] + self.kemb.to(o.dtype)
         hz = torch.cat([h[:, None].expand(-1, len(KS), -1), z], -1)
         x0, e0, bq = decode(x0).reshape(B * A, 300, 64), e0.flatten(0, 1), None
-        if ba is not None:
-            x0, bq = x0 * (~ba).flatten()[:, None, None], (ba.flatten()[:, None] * self.bemb).to(z.dtype)
+        if stale is not None:
+            st = stale.flatten().to(z.dtype)[:, None]
+            bq = self.dq(st / BLIND) * (st > 0)
         mm, bqs = mem.flatten(0, 1), [bq] * len(self.dec)
         if self.recur:
             mm, bqs = mm[:, :-1], [(0 if bq is None else bq) + r(mm[:, -1]).to(z.dtype) for r in self.rq]
@@ -343,13 +344,19 @@ class WM(nn.Module):
         mem, f = self.state(bt, shuffle)
         B, A = bt["pos"].shape
         ar = torch.arange(B, device=mem.device)[:, None]
-        x0, e0, ba = bt["tok"][ar, bt["pos"]], bt["ent"][ar, bt["pos"]], None
+        pos = bt["pos"]
+        x0, e0, src = bt["tok"][ar, pos], bt["ent"][ar, pos], None
         if bt.get("m") is not None:
-            e0, _ = entq(bt)
-            ba = bt["pos"] >= (CTX - bt["m"])[:, None]
+            d = None
             if self.training:
-                ba = ba | (torch.rand(ba.shape, device=ba.device) < self.q)
-        return self.heads(mem, f if fut is None else fut, x0, e0, ba)
+                u = torch.rand(pos.shape, device=pos.device)
+                d = torch.where(u < self.q, torch.exp(torch.rand(pos.shape, device=pos.device) * math.log(BLIND + 1)).long().clamp(1, BLIND), torch.zeros_like(pos))
+            src = refidx(bt, d)
+            x0, e0 = bt["tok"][ar, src], bt["ent"][ar, src]
+        o = self.heads(mem, f if fut is None else fut, x0, e0, None if src is None else pos - src)
+        if src is not None:
+            o["src"] = src
+        return o
 
     def keys(self, tg):
         with torch.no_grad():
@@ -416,17 +423,23 @@ def gather(x, pos, ks=KS):
     return x[ar, pos[..., None] + torch.tensor(ks, device=pos.device)]
 
 
-def entq(bt):
+def refidx(bt, d=None):
     pos, m = bt["pos"], bt["m"]
-    ar = torch.arange(len(pos), device=pos.device)[:, None]
-    src = torch.where(pos >= (CTX - m)[:, None], (CTX - 1 - m).clamp_min(0)[:, None].expand_as(pos), pos)
+    blind = pos >= (CTX - m)[:, None]
+    src = torch.where(blind, (CTX - 1 - m).clamp_min(0)[:, None].expand_as(pos), pos)
+    return src if d is None else torch.where(blind, src, (pos - d).clamp_min(0))
+
+
+def entq(bt, src=None):
+    src = refidx(bt) if src is None else src
+    ar = torch.arange(len(src), device=src.device)[:, None]
     return bt["ent"][ar, src], src
 
 
-def enttargets(bt):
+def enttargets(bt, src=None):
     pos, gm = bt["pos"], bt["gm"]
     ar = torch.arange(len(pos), device=pos.device)[:, None]
-    e0, src = entq(bt) if bt.get("m") is not None else (bt["ent"][ar, pos], pos)
+    e0, src = entq(bt, src) if bt.get("m") is not None else (bt["ent"][ar, pos], pos)
     ek, e0k = gather(bt["ent"], pos), e0[:, :, None]
     ok0 = (e0[..., 0] > 0) & (e0[..., 1] != 1) & (e0[..., 10] > 0)
     gap = (pos[..., None] + torch.tensor(KS, device=pos.device) - src[..., None])[..., None]
@@ -460,7 +473,7 @@ def losses(o, bt):
     ls = (-(t3[:, :, None] * l3).sum(-1) * ms).sum() / ms.sum().clamp_min(1)
     mo = bt["sensed"][:, None, None, None, :].expand(-1, A, E, len(KS), -1)
     lo = (F.binary_cross_entropy_with_logits(o["out"].float(), y[:, :, None].expand_as(o["out"]), reduction="none") * mo).sum() / mo.sum().clamp_min(1)
-    ok0, hit, dxy = enttargets(bt)
+    ok0, hit, dxy = enttargets(bt, o.get("src"))
     eo = o["ent"].float()
     me = (ok0[:, :, None] & (gm[..., None] > 0))[:, :, None].expand(-1, -1, E, -1, -1)
     lev = (F.binary_cross_entropy_with_logits(eo[..., 2], hit[:, :, None].float().expand_as(eo[..., 2]), reduction="none") * me).sum() / me.sum().clamp_min(1)

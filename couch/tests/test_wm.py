@@ -215,6 +215,6 @@ def test_blind_interval_forces_memory_and_resumes_exactly(tmp_path):
     opt1.step()
     d = Data(stores(str(tmp_path)), A=3, threads=2, blind=0.5)
     b8 = d.batch(16)
-    assert b8["m"].dtype == torch.int64 and (b8["m"] >= 0).all() and (b8["m"] <= 30).all() and (b8["m"] == 0).any() and (b8["m"] > 0).any()
+    assert b8["m"].dtype == torch.int64 and (b8["m"] >= 0).all() and (b8["m"] <= 120).all() and (b8["m"] == 0).any() and (b8["m"] > 0).any()
     assert (b8["pos"][:, -1] == CTX - 1).all() and ((b8["pos"].max(1).values >= CTX - b8["m"]) | (b8["m"] == 0)).all()
     assert all(x == 0 for x in Data(stores(str(tmp_path)), A=3, threads=2, blind=0.0).batch(4)["m"].tolist())
