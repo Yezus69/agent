@@ -1,352 +1,253 @@
-import importlib.util
 import json
-import zlib
-from collections import Counter
-from pathlib import Path
 
 import numpy as np
-import pytest
-import torch
 
-from couch.agent.practice import Practice, surrogate
-from couch.agent.student import Student
+from couch.agent.chain import compiled
+from couch.agent.motor import ATTEMPT_OK
+from couch.agent.play import outcome_log
+from couch.agent.practice import ARMS, DEFAULT, IDLE, RECOVERY, SCHEMA, Practice, choose, chunk, parse
+from couch.tests.test_chain import BUTTONS, FACTORS
+from couch.tests.test_entity_target import enter
 
-CFG = {"frames": 3, "k": 8, "w": 16, "z": 32, "dil": (1, 2)}
-REAL = Path("/home/yezus/agent/runs/hands/student/student.pt")
-F5 = Path("/home/yezus/agent/runs/hands/f5")
-torch.set_num_threads(8)
-
-
-class Words:
-    def embed(self, texts):
-        out = []
-        for t in texts:
-            v = torch.randn(256, generator=torch.Generator().manual_seed(zlib.crc32(t.encode())))
-            out.append(v / v.norm())
-        return torch.stack(out)
+JUMP = [{"stick": "none", "tilt": "full", "buttons": [], "ticks": 2}, {"stick": "up", "tilt": "half", "buttons": ["A"], "ticks": 3}, {"stick": "none", "tilt": "full", "buttons": [], "ticks": 12}]
+POUND = [{"stick": "none", "tilt": "full", "buttons": ["A"], "ticks": 2}, {"stick": "none", "tilt": "full", "buttons": [], "ticks": 3}, {"stick": "none", "tilt": "full", "buttons": ["Z"], "ticks": 2}]
 
 
-def make(root, arms, seed=0, **kw):
-    path = Path(root) / "student.pt"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not path.exists():
-        torch.manual_seed(0)
-        torch.save({"net": Student(**CFG).state_dict(), "cfg": CFG}, path)
-    return type("Toy", (Practice,), {"cap": 1 << 14, "lr": 1e-4} | kw)(path, Words(), root, len(arms), arms, "cpu", "cpu", seed)
+def good(p):
+    return p["runup"] >= 10 and p["timing"] >= 0
 
 
-def obs(seed, i, k, mark):
-    r = np.random.default_rng([seed, i, k])
-    t = r.integers(-30, 31, (3, 15, 20, 8)).astype(np.int8)
-    if mark:
-        t[..., 0] = 127
-    f = np.concatenate([r.uniform(0, 300, (3, 2)), np.ones((3, 1)), np.zeros((3, 2))], 1).astype(np.float32)
-    return t, f
-
-
-def region(c):
-    return (c // 20 < 5) & (c % 20 < 5)
-
-
-class Credit:
-    def __init__(self, p, seed=0, D=6):
-        self.p, self.seed, self.D, n = p, seed, D, p.n
-        self.d, self.cnt, self.hit, self.tick = np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool), 0
-        self.res = {"L": [], "P": []}
-
-    def step(self, learn=True):
-        p = self.p
-        for i in np.flatnonzero(self.d == 0):
-            p.segment(i, self.tick, "start", key="corner")
-        ob = [obs(self.seed, i, self.cnt[i], self.d[i] == 3) for i in range(p.n)]
-        _, _, ex = p.act(np.arange(p.n), torch.from_numpy(np.stack([o[0] for o in ob])), torch.from_numpy(np.stack([o[1] for o in ob])), ["reach the corner"] * p.n)
-        m = self.d == 3
-        self.hit[m] = region(ex["cell"][m])
-        self.d += 1
-        self.cnt += 1
-        for i in np.flatnonzero(self.d == self.D):
-            p.segment(i, self.tick, "end", reward=float(self.hit[i]))
-            self.res[p.arm[i]].append(int(self.hit[i]))
-            self.d[i] = 0
-        self.tick += 5
-        while learn and p.learn():
-            pass
-
-    def run(self, segs):
-        while min(len(v) for v in self.res.values()) < segs:
-            self.step()
-        return {a: np.array(v[:segs]) for a, v in self.res.items()}
-
-
-@torch.no_grad()
-def mass(net, seed=99, n=64):
-    ob = [obs(seed, i, 0, True) for i in range(n)]
-    e = Words().embed(["reach the corner"]).expand(n, -1)
-    cell = net(torch.from_numpy(np.stack([o[0] for o in ob])), torch.from_numpy(np.stack([o[1] for o in ob])), e)[0].softmax(1)
-    return float(cell[:, region(np.arange(300))].sum(1).mean())
-
-
-def arms(n):
-    return ["L" if i % 2 == 0 else "P" for i in range(n)]
-
-
-def test_credit_anchored(tmp_path):
-    p = make(tmp_path, arms(32))
-    r = Credit(p).run(2000)
-    m = {"sft": mass(p.sft), "L": mass(p.net["L"]), "P": mass(p.net["P"])}
-    print("anchored", {a: [round(float(v[k:k + 250].mean()), 3) for k in range(0, 2000, 250)] for a, v in r.items()}, m, p.stats()["beta"])
-    assert r["L"][-500:].mean() - r["P"][-500:].mean() > 0.03
-    assert m["L"] > 1.5 * m["sft"] and abs(m["P"] - m["sft"]) < 0.3 * m["sft"]
-    assert p.updates["L"] == p.updates["P"] > 0
-    rows = [json.loads(x) for x in open(tmp_path / "practice" / "rounds.jsonl")]
-    assert all(r[a]["recon"] is None or r[a]["recon"][1] < 1e-5 for r in rows for a in "LP")
-    assert not p.stats()["alarms"]
-
-
-def test_credit_unanchored(tmp_path):
-    p = make(tmp_path, arms(32), lr=1e-3, mb=128, beta0=0.0, kl_target=1e9)
-    r = Credit(p).run(2000)
-    print("unanchored", {a: [round(float(v[k:k + 250].mean()), 3) for k in range(0, 2000, 250)] for a, v in r.items()})
-    assert r["L"][-250:].mean() > 0.8 and r["P"][-250:].mean() < 0.2
-
-
-def surrogate_grad(p):
-    r = p.ring["L"]
-    rows = np.flatnonzero(r.serial >= 0)
-    b = p.dev(p.batch("L", rows))
-    out = p.net["L"](b["tok"], b["foot"], b["emb"])
-    cell, jump = out[0].detach().requires_grad_(True), out[2].detach().requires_grad_(True)
-    term, _ = surrogate(cell, jump, b, p.eps, p.clip)
-    term.sum().backward()
-    return r.serial[rows], np.isfinite(r.adv[rows]), np.concatenate([cell.grad.numpy(), jump.grad.numpy()[:, None]], 1)
-
-
-def test_alignment(tmp_path):
-    grads = {}
-    for reward in (0.0, 1.0):
-        p = make(tmp_path / str(reward), ["L"], lag=0)
-        tick, k = 0, 0
-
-        def act():
-            nonlocal k
-            t, f = obs(0, 0, k, False)
-            k += 1
-            p.act([0], torch.from_numpy(t[None]), torch.from_numpy(f[None]), ["go"], tick=tick)
-
-        for r in (1.0, 0.0, 1.0, 0.0):
-            p.segment(0, tick, "start", key="w")
-            act()
-            p.segment(0, tick, "end", reward=r)
-            tick += 5
-        p.segment(0, tick, "start", key="w")
-        for _ in range(5):
-            act()
-            tick += 5
-        t = tick - 5
-        for _ in range(2):
-            act()
-            tick += 5
-        p.segment(0, t, "end", reward=reward)
-        p.segment(0, tick, "start", key="w")
-        for _ in range(4):
-            act()
-            tick += 5
-        grads[reward] = surrogate_grad(p)
-        assert p.count["L"]["late_rows"] == 2
-    s0, f0, g0 = grads[0.0]
-    s1, f1, g1 = grads[1.0]
-    assert (s0 == s1).all() and (f0 == f1).all()
-    test = (s0 >= 4) & (s0 < 9)
-    after = s0 >= 9
-    assert f0[test].all() and not f0[after].any()
-    assert (g0[after] == 0).all() and (g1[after] == 0).all()
-    assert (np.abs(g1[test] - g0[test]).sum(1) > 0).all()
-
-
-def test_resume(tmp_path):
-    def env(p):
-        return Credit(p, seed=3)
-
-    a = make(tmp_path / "a", arms(8), mb=64)
-    ea = env(a)
-    for _ in range(240):
-        ea.step()
-    b = make(tmp_path / "b", arms(8), mb=64)
-    eb = env(b)
-    for _ in range(120):
-        eb.step()
-    b.save()
-    c = make(tmp_path / "b", arms(8), mb=64)
-    assert c.load()
-    eb.p = c
-    for _ in range(120):
-        eb.step()
-    assert a.rounds == c.rounds > 0 and a.updates == c.updates and a.version == c.version and a.beta == c.beta
-    for k in "LP":
-        for x, y in ((a.net[k], c.net[k]), (a.actor[k], c.actor[k])):
-            assert all(torch.equal(u, v) for u, v in zip(x.state_dict().values(), y.state_dict().values()))
-        sa, sc = a.opt[k].state_dict()["state"], c.opt[k].state_dict()["state"]
-        assert all(torch.equal(sa[j][q], sc[j][q]) for j in sa for q in sa[j])
-        ra, rc = a.ring[k].state(), c.ring[k].state()
-        assert all(np.array_equal(ra[q], rc[q], equal_nan=ra[q].dtype.kind == "f") for q in ra if q != "n") and ra["n"] == rc["n"]
-    assert a.rng.bit_generator.state == c.rng.bit_generator.state and a.lrng.bit_generator.state == c.lrng.bit_generator.state
-    assert ea.res == eb.res
-
-
-def test_thread(tmp_path):
-    p = make(tmp_path, arms(16), mb=64)
-    e = Credit(p)
-    p.start()
-    for _ in range(300):
-        e.step(learn=False)
-    alive = p.thread.is_alive()
-    p.stop()
-    p.save()
-    assert alive and p.rounds > 0 and p.updates["L"] == p.updates["P"] and not p.error
-    assert (tmp_path / "practice" / "state.pt").exists()
-
-
-def test_placebo_within_block(tmp_path):
-    p = make(tmp_path, arms(16), block=300, lag=8)
-    rng = np.random.default_rng(5)
-    d = np.zeros(16, int)
-    for tick in range(0, 6000, 5):
-        for i in np.flatnonzero(d == 0):
-            p.segment(i, tick, "start", key=f"w{i % 3}")
-        t, f = obs(0, 0, tick, False)
-        p.act(np.arange(16), torch.from_numpy(np.repeat(t[None], 16, 0)), torch.from_numpy(np.repeat(f[None], 16, 0)), ["go"] * 16)
-        d += 1
-        for i in np.flatnonzero(d >= rng.integers(2, 9, 16)):
-            p.segment(i, tick, "end", reward=float(rng.random() < 0.3))
-            d[i] = 0
-    rows = [json.loads(x) for x in open(tmp_path / "practice" / "segments.jsonl")]
-    L, P = [r for r in rows if r["arm"] == "L"], [r for r in rows if r["arm"] == "P"]
-    assert all(r["used"] == r["a"] for r in L)
-    closed = sorted({r["block"] for r in P if r["block"] < p.cur["P"]})
-    assert len(closed) >= 10
-    for blk in closed:
-        b = [r for r in P if r["block"] == blk]
-        used, own = Counter(round(r["used"], 6) for r in b), Counter(round(r["a"], 6) for r in b)
-        assert sum((used - own).values()) <= 1 and set(used - own) <= {0.0}
-    a, u = np.array([r["a"] for r in P]), np.array([r["used"] for r in P])
-    assert np.mean(a == u) < 0.2 and abs(np.corrcoef(a, u)[0, 1]) < 0.15
-    assert p.count["P"]["released"] + len(p.pending["P"]) == p.count["P"]["ended"]
-
-
-@pytest.mark.skipif(not REAL.exists(), reason="no student weights")
-def test_real_student(tmp_path):
-    p = type("Real", (Practice,), {"cap": 256, "mb": 8, "lag": 0})(REAL, Words(), tmp_path, 4, ["L", "P", "L", "P"], "cpu", "cpu")
-    rng = np.random.default_rng(0)
-    for tick in range(0, 60, 5):
-        for i in range(4):
-            if tick % 20 == 0:
-                if tick:
-                    p.segment(i, tick, "end", reward=float(rng.random() < 0.5))
-                p.segment(i, tick, "start", key="plank")
-        xy, lp, ex = p.act(np.arange(4), torch.from_numpy(rng.integers(-60, 60, (4, 3, 15, 20, 64)).astype(np.int8)), torch.from_numpy(rng.uniform(0, 300, (4, 3, 5)).astype(np.float32)),
-                           ["cross the wooden plank"] * 4)
-        assert xy.shape == (4, 2) and np.isfinite(lp).all() and (lp <= 0).all()
-    assert p.learn()
-    row = json.loads(open(tmp_path / "practice" / "rounds.jsonl").readline())
-    assert row["L"]["recon"][1] < 1e-4 and row["L"]["kl"] < 0.01 and row["L"]["mi0"] > 0
-    p.save()
-    assert torch.load(tmp_path / "practice" / "L.pt", weights_only=False)["version"] == 1
-
-
-def funnel():
-    spec = importlib.util.spec_from_file_location("funnel", Path(__file__).parents[2] / "scripts" / "funnel.py")
-    m = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(m)
-    return m
-
-
-@pytest.mark.skipif(not (F5 / "telem").exists(), reason="no f5 run")
-def test_funnel_f5():
-    res, text = funnel().funnel(F5, draw=False)
-    tot = res["arms"]["all"]["rows"][-1]
-    assert res["bodies"] == 12 and tot["window"] == "total" and tot["body_h"] == 30.0
-    assert tot["zone_s"] == 38.4 and tot["post_s"] == 3.0 and tot["top_s"] == 0 and tot["death_t"] == 56
-
-
-class Pro:
-    answers = []
-
-    def __init__(self, n):
-        self.n, self.tok3 = n, None
-
-    def __call__(self, tick, ready, free):
-        return [None] * self.n
-
-    def drop(self, i):
-        pass
+def short(r):
+    return {"visible": True, "seen": "runs at it", "landed": True, "miss": "none"} if good(r["params"]) else {"visible": True, "seen": "stops in front", "landed": False, "miss": "short"}
 
 
 class Judge:
-    def __init__(self):
-        self.calls, self.out = [], []
+    def __init__(self, answer):
+        self.answer, self.pr, self.asked, self.ready, self.answers = answer, None, [], [], {}
 
-    def life(self, i, ticks, phrases):
-        self.calls.append((len(self.calls) + 1, int(i), list(ticks), list(phrases)))
-        return len(self.calls)
+    def ask(self, kind, mid, i, t, frames, text, schema=None):
+        self.asked.append((kind, mid, len(frames), text, schema))
+        self.ready.append(mid)
+        return True
 
-    def results(self):
-        out, self.out = self.out, []
+    def verdicts(self, kinds):
+        out = []
+        for mid in self.ready:
+            a = self.answer(self.pr.wait[mid])
+            if a is not None:
+                self.answers[mid] = a
+            out.append((mid, "attempt", None if a is None else a["landed"]))
+        self.ready = []
         return out
 
 
-def test_chain_life_path(tmp_path):
-    from couch.agent.chain import ChainPointer
-    torch.manual_seed(0)
-    net = Student(**CFG)
-    with torch.no_grad():
-        net.edge[2].bias[:2] = -50.0
-    torch.save({"net": net.state_dict(), "cfg": CFG}, tmp_path / "student.pt")
-    wps = [{"id": f"w{k}", "phrase": ph, "variants": [], "expect": "", "program": None, "cycles": 1, "timeout_s": 60} for k, ph in enumerate(("the plank", "the lift", "the post"))]
-    (tmp_path / "chain.json").write_text(json.dumps({"objective": "star", "waypoints": wps, "written": "now", "source": "thinker"}))
-    n = 4
-    p = make(tmp_path, arms(n), mb=32, lag=2)
-    c = ChainPointer(tmp_path / "chain.json", n, Pro(n), (240, 320), words=Words(), log=tmp_path, student=p.sft, buttons=("A", "B", "Z"), factors=[25, 2, 2, 2])
-    c.policy, c.verifier = p, Judge()
-    judge, tick, rng = c.verifier, 0, np.random.default_rng(0)
+def world(tmp, answer, until=2, goal=True, spec="chain"):
+    p = tmp / "chain.json"
+    c = {"objective": "t", "entities": [{"id": 1, "phrase": "small man", "kind": "avatar"}, {"id": 3, "phrase": "tall post", "kind": "object"}],
+         "waypoints": [{"id": "base", "phrase": "the base of the post", "expect": "jumps onto the post top", "program": JUMP, "cycles": 1},
+                       {"id": "top", "phrase": "the post top", "expect": "the post sinks", "program": POUND, "cycles": 1, "entity": 3, "on": "top"}]}
+    p.write_text(json.dumps(c | ({"practice": {"entity": 3, "relation": "on_top", "until": until}} if goal else {})))
+    judge = Judge(answer)
+    judge.pr = Practice(tmp, 1, p, judge, BUTTONS, FACTORS, spec, seed=1)
+    return judge.pr, judge
 
-    def run(ticks):
-        nonlocal tick
-        for _ in range(ticks):
-            c.tok3 = torch.from_numpy(rng.integers(-30, 31, (n, 3, 15, 20, 8)).astype(np.int8))
-            c.foot3 = torch.from_numpy(rng.uniform(0, 300, (n, 3, 5)).astype(np.float32))
-            out = c(tick, np.ones(n, bool))
-            assert all(o is None or o[0] in ("goal", "program") for o in out)
-            tick += 1
 
-    for life in range(12):
-        c.tick = tick
-        for i in range(n):
-            c.enter(i, 1.0)
-        run(60)
-        c.tick = tick
-        for i in range(n):
-            c.advance(i, "test")
-        run(60)
-        c.tick = tick
-        for i in range(n):
-            c.leave(i, "fade")
-        for cid, i, ticks, phrases in judge.calls[-n:]:
-            assert phrases == ["the plank", "the lift"] and len(ticks) == 16 and ticks[0] == tick - 120 and ticks[-1] == tick
-            first = tick - 90 if (life + i) % 3 == 0 else tick - 30
-            verdict = "abstain" if life == 0 and i == 0 else "achieved"
-            judge.out.append((cid, i, "life", verdict, {"reached": [True, False], "first_tick": [first, -1], "abstain": [verdict == "abstain"] * 2}))
-        judge.out.append((999, 0, "star", "failed", {}))
-        assert c.verdicts(judge.results()) == [(999, 0, "star", "failed", {})]
-        while p.learn():
-            pass
-    rows = [json.loads(x) for x in open(tmp_path / "practice" / "segments.jsonl")]
-    assert len(rows) == 2 * n * 12 - 2 - sum(len(p.pending[a]) for a in "LP")
-    for r in rows:
-        assert r["r"] == float(r["key"] == "w0" and (r["t0"] // 120 + r["body"]) % 3 == 0)
-        assert r["live"] == r["n"] > 0 and r["t1"] - r["t0"] == 60
-    assert p.count["L"]["abandoned"] == 2 and not c.lives
-    assert p.rounds > 0 and p.updates["L"] == p.updates["P"]
-    L, P = [r for r in rows if r["arm"] == "L"], [r for r in rows if r["arm"] == "P"]
-    assert all(r["used"] == r["a"] for r in L) and any(r["a"] != 0 for r in L)
-    assert any(r["used"] != r["a"] for r in P)
-    assert c.stats()["practice_L_released"] == len(L)
+class Store:
+    def __init__(self):
+        self.marks, self.ticks = [], []
+
+    def mark(self, i, back, bit, col):
+        self.marks.append((i, back, bit, col))
+
+
+def play(pr, tmp, ticks, hurt=lambda t, pr: False, dead=lambda t, pr: False, feet0=(160.0, 200.0), store=None):
+    feet, busy, acts = np.array(feet0), 0, []
+    for t in range(1, ticks):
+        e = np.zeros((1, 8, 11), np.float32)
+        e[0, 0] = [1, 1, feet[0], feet[1] - 12, 12, 24, 0, 0, 10, 0.9, 1]
+        e[0, 1] = [3, 3, 160, 100, 30, 50, 0, 0, 10, 0.3, 1]
+        foot = np.array([[feet[0], feet[1], 1, 1, 0]], np.float32)
+        out = pr.step(t, e, foot, np.ones(1, bool), np.full((1, 24, 32, 3), t % 250, np.uint8), np.array([hurt(t, pr)]), np.array([dead(t, pr)]), np.array([busy > 0]))
+        busy = max(busy - 1, 0)
+        if store is not None:
+            outcome_log(tmp, store, [(int(i), "attempt_ok", ATTEMPT_OK, t, int(b)) for i, b in pr.marks])
+            store.ticks += [t - m[1] for m in store.marks[len(store.ticks):]]
+            pr.marks.clear()
+        a = out[0]
+        if a is None:
+            continue
+        acts.append((t, a))
+        if a[0] == "goal":
+            feet = feet + np.clip(np.array(a[1:]) - feet, -8, 8)
+        elif a[0] == "pads":
+            busy = len(a[1])
+        elif a[0] == "clear":
+            busy = 0
+    return acts
+
+
+def events(tmp, kind="attempt"):
+    return [r for r in map(json.loads, open(tmp / "events.jsonl")) if r["kind"] == kind]
+
+
+def test_default_arm_is_the_program_and_variations_shift_turn_and_run():
+    p, _ = compiled(JUMP, 1, BUTTONS, FACTORS)
+    q, k = chunk(p, 0, 0, 0)
+    assert (q == p).all() and k == 2
+    q, k = chunk(p, 5, 1, 0)
+    assert k == 7 and q[k, 1] == 1 and not q[:k, 1].any() and set(q[2:k + 3, 0]) == {18} and len(q) == len(p) + 5
+    q, k = chunk(p, -10, 0, 10)
+    assert k == 12 and q[:10, 0].tolist() == [2] * 10 and q[10:12, 0].tolist() == [22, 22] and q[k:k + 3, 1].tolist() == [1, 1, 1]
+    q, k = chunk(p, 0, -2, 0)
+    assert q[2, 0] == 11 and q[0, 0] == 12
+    assert ARMS[DEFAULT].tolist() == [0, 0, 0] and len(ARMS) == 125
+
+
+def test_bandit_walks_the_miss_direction_to_the_success_and_keeps_it():
+    rng, hist = np.random.default_rng(0), []
+    for _ in range(30):
+        k = choose(hist, rng)
+        p = dict(zip(("timing", "turn", "runup"), ARMS[k].tolist()))
+        hist.append([k, int(good(p)), "none" if good(p) else "short"])
+    ok = [h[1] for h in hist]
+    first = ok.index(1)
+    assert first <= 5 and sum(ok[first:]) >= 0.9 * len(ok[first:])
+    assert hist[0][0] == hist[1][0] == DEFAULT
+    left = choose([[DEFAULT, 0, "beside_left"]] * 2, np.random.default_rng(1))
+    right = choose([[DEFAULT, 0, "beside_right"]] * 2, np.random.default_rng(1))
+    assert ARMS[left][1] > 0 > ARMS[right][1]
+
+
+def test_practice_approaches_attempts_adapts_and_hands_off_after_n_landings(tmp_path):
+    pr, judge = world(tmp_path, short, until=2)
+    store = Store()
+    acts = play(pr, tmp_path, 400, store=store)
+    kinds = [a[0] for _, a in acts]
+    assert kinds[0] == "goal" and "pads" in kinds and kinds[-1] == "done" and acts[-1][1][1] == "top"
+    ev = events(tmp_path)
+    v = [r["verdict"] for r in ev]
+    assert v[:2] == ["miss", "miss"] and v[-2:] == ["landed", "landed"] and len(v) <= 8
+    assert all(r["kind"] == "attempt" and {"timing", "turn", "runup"} == set(r["params"]) for r in ev)
+    assert ev[0]["params"] == {"timing": 0, "turn": 0, "runup": 0} and good(ev[-1]["params"])
+    assert [k[0] for k in judge.asked] == ["attempt"] * len(ev) and all(k[2] == 3 and "tall post" in k[3] and "small man" in k[3] and k[4] is SCHEMA for k in judge.asked)
+    assert all(r["ticks"][1] == r["t0"] + r["press"] + 5 and r["ticks"][2] == r["t0"] + r["press"] + 20 for r in ev)
+    landed = sorted(r["tick"] for r in ev if r["verdict"] == "landed")
+    assert sorted(store.ticks) == landed and all(m[2] == ATTEMPT_OK and m[3] == "ms" for m in store.marks)
+    done = events(tmp_path, "practice_done")
+    assert len(done) == 1 and done[0]["wins"] == 2 and pr.mode[0] == IDLE and pr.done[0]
+    assert len(list((tmp_path / "practice" / "shots").glob("*.npz"))) == len(ev)
+    s = json.loads((tmp_path / "practice" / "state.json").read_text())
+    assert len(s["hist"]["0:3:on_top"]) == len(ev)
+    again = Practice(tmp_path, 1, tmp_path / "chain.json", judge, BUTTONS, FACTORS)
+    assert again.hist == pr.hist and again.goal["at"] == "base" and again.goal["next"] == "top"
+
+
+def test_hit_and_death_mid_attempt_do_not_crash_and_keep_the_bandit(tmp_path):
+    pr, judge = world(tmp_path, short, until=9)
+    seen = {"hit": None, "death": None, "n": 0}
+
+    def hurt(t, p):
+        if seen["hit"] is None and p.mode[0] == 2 and p.cur[0]["n"] == 1 and t > p.cur[0]["t0"] + 2:
+            seen["hit"] = t
+            return True
+        return False
+
+    def dead(t, p):
+        if seen["death"] is None and p.mode[0] == 2 and p.cur[0]["n"] == 4 and t > p.cur[0]["t0"] + 2:
+            seen["death"] = t
+            return True
+        return False
+    acts = play(pr, tmp_path, 400, hurt=hurt, dead=dead)
+    ev = events(tmp_path)
+    v = [r["verdict"] for r in ev]
+    h, d = seen["hit"], seen["death"]
+    assert h and d and v[0] == "hit" and ("clear" in [a[0] for t, a in acts if t == h])
+    assert all(a[0] != "goal" and a[0] != "pads" for t, a in acts if h < t < h + RECOVERY)
+    assert "death" in v and v.index("death") == 3 and any(t > d and a[0] == "pads" for t, a in acts)
+    assert len(pr.hist["0:3:on_top"]) == v.count("miss") + v.count("landed") >= 3 and pr.tries["0:3:on_top"] >= 5
+
+
+def test_no_goal_no_engagement_and_fixed_spec_engages(tmp_path):
+    pr, _ = world(tmp_path, short, goal=False)
+    assert pr.goal is None and play(pr, tmp_path, 30) == []
+    assert parse("entity=3,relation=on_top,until=3,radius=4") == {"entity": 3, "relation": "on_top", "until": 3, "radius": 4.0} and parse("chain") is None
+    (tmp_path / "y").mkdir()
+    pr, _ = world(tmp_path / "y", short, goal=False, spec="entity=3,relation=on_top,until=1")
+    assert pr.goal["until"] == 1 and pr.goal["at"] == "base"
+    assert play(pr, tmp_path / "y", 30)[0][1][0] == "goal"
+
+
+def test_far_or_unverified_entity_does_not_engage_and_a_blind_judge_disengages(tmp_path):
+    pr, _ = world(tmp_path, short)
+    assert play(pr, tmp_path, 30, feet0=(160.0, 239.0 + 400.0)) == []
+    (tmp_path / "z").mkdir()
+    pr, _ = world(tmp_path / "z", lambda r: {"visible": False, "seen": "no post", "landed": False, "miss": "unknown"})
+    acts = play(pr, tmp_path / "z", 150)
+    v = [r["verdict"] for r in events(tmp_path / "z")]
+    assert v == ["invisible", "invisible"] and pr.mode[0] == IDLE and pr.cool[0] > 100 and pr.hist["0:3:on_top"] == []
+
+
+def test_handoff_runs_the_entity_waypoint_program_and_advances_the_chain(tmp_path):
+    from couch.tests.test_entity_target import Luna
+    ptr, sim = enter(tmp_path, luna=Luna())
+    ptr.frames = [np.zeros((24, 32, 3), np.uint8)]
+    pads = ptr.handoff(0, "w2")
+    assert pads is not None and ptr.k[0] == 3 and ptr.fx[0]["ref"] == "w2" and ptr.busy[0] > ptr.tick
+    assert ptr.handoff(0, "w2") is None
+    ptr.paused[0] = True
+    ptr.busy[0] = 0
+    ptr(ptr.tick + 1, np.ones(1, bool))
+    assert ptr.busy[0] == ptr.tick + 1
+
+
+def test_drive_hands_the_pads_to_practice_pauses_the_chain_and_marks_landings(monkeypatch, tmp_path):
+    from couch.agent import play as P
+    from couch.tests.test_play_post import DIVE, HOLDS, POUND, Dyn, Env, Flow, Foot, Thinker, Tokens, setup
+    setup(monkeypatch, tmp_path)
+
+    class Chainy(Thinker):
+        def __init__(self, n, script):
+            super().__init__(n, script, [])
+            self.paused, self.inside, self.handed = np.zeros(n, bool), np.ones(n, bool), []
+
+        def in_course(self, i):
+            return True
+
+        def handoff(self, i, wid):
+            self.handed.append((self.t, i, wid))
+            return POUND
+
+    class Drill:
+        def __init__(self, n, script):
+            self.n, self.script, self.mode, self.marks, self.paused = n, script, np.zeros(n, int), [], []
+
+        def engaged(self):
+            return self.mode > 0
+
+        def still(self):
+            return self.mode == 3
+
+        def step(self, tick, ent, foot, inside, frames, hurt, dead, busy):
+            out = [None] * self.n
+            for i, a, m in self.script.get(tick, []):
+                out[i], self.mode[i] = a, m
+            if tick == 12:
+                self.marks.append((0, 3))
+            return out
+
+        def stats(self):
+            return {"practice_now": int(self.engaged().sum())}
+    ptr = Chainy(2, {5: [(0, "ask"), (1, "ask")], 6: [(0, ("goal", 10.0, 10.0, [], None, True, ["x"])), (1, ("goal", 30.0, 30.0, [], None, True, ["y"]))]})
+    drill = Drill(2, {5: [(0, ("goal", 200.0, 150.0), 1)], 8: [(0, ("pads", DIVE), 2)], 9: [(0, None, 3)], 25: [(0, None, 1)], 26: [(0, ("pads", DIVE), 2)], 27: [(0, ("clear",), 1)], 30: [(0, ("done", "top"), 0)]})
+    env = Env(tmp_path, 2, 60)
+    P.drive(env, tmp_path, 5, Tokens(), Foot(), Flow(), Dyn(), ptr, device="cpu", film=0, practice=drill)
+    goals = {tuple(g[j].tolist()) for idx, _, g in HOLDS for j, i in enumerate(idx) if i == 0}
+    assert (200.0, 150.0) in goals and (10.0, 10.0) not in goals
+    assert any(i == 1 and tuple(g[j].tolist()) == (30.0, 30.0) for idx, _, g in HOLDS for j, i in enumerate(idx))
+    s0 = [int(p[0, 0]) for p in env.sent]
+    dive = DIVE[:, 0].tolist()
+    k = next(j for j in range(len(s0)) if s0[j:j + len(dive)] == dive and all(env.sent[j + q][0, 1:].tolist() == DIVE[q, 1:].tolist() for q in range(len(dive))))
+    assert all(int(p[0, 0]) == 12 and not p[0, 1:].any() for p in env.sent[k + len(dive):k + len(dive) + 10])
+    assert ptr.handed == [(30, 0, "top")] and any(s0[j:j + len(POUND)] == POUND[:, 0].tolist() and all(env.sent[j + q][0, 1:].tolist() == POUND[q, 1:].tolist() for q in range(len(POUND))) for j in range(k + 10, len(s0)))
+    ev = [json.loads(x) for x in open(tmp_path / "events.jsonl")]
+    assert [(r["kind"], r["env"], r["tick"]) for r in ev] == [("attempt_ok", 0, 9)]

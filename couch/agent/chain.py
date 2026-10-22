@@ -78,6 +78,19 @@ def contact(a, feet, ground, b, on):
     return d <= (SIDE if on == "side" else WIDE) * min(b[2], b[3]) + 2, d
 
 
+def pick(e, eid):
+    m = (e[:, ID] == eid) & (e[:, EVIS] > 0.5) & (e[:, EW] > 0) & (e[:, EH] > 0)
+    return e[np.flatnonzero(m)[np.argmax(e[m, ECONF])], EX:EH + 1] if m.any() else None
+
+
+def avatar(e, f):
+    a = None if e is None else pick(e, AVATAR)
+    feet = f[:2] if f is not None and f[2] > 0.5 else None if a is None else np.array([a[0], a[1] + a[3] / 2])
+    if a is None and feet is not None:
+        a = np.array([feet[0], feet[1] - AH / 2, AW, AH])
+    return a, feet, f is not None and f[3] > 0.5
+
+
 def curve(done, cut):
     t, d = np.r_[done, cut].astype(float), np.r_[np.ones(len(done), bool), np.zeros(len(cut), bool)]
     u, dj = np.unique(t[d], return_counts=True)
@@ -202,7 +215,7 @@ class ChainPointer:
         self.emits, self.vec, self.limit, self.pool = [], {}, n, ThreadPoolExecutor(8)
         self.k, self.v, self.start, self.inside, self.entered = np.full(n, -1), np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool), np.zeros(n, bool)
         self.reach, self.busy, self.decided, self.sent, self.trying = [collections.deque(maxlen=3) for _ in range(n)], np.zeros(n, int), np.full(n, -10 ** 9), [None] * n, [None] * n
-        self.lost = [None] * n
+        self.lost, self.paused = [None] * n, np.zeros(n, bool)
         self.ent, self.touching, self.tk, self.egap, self.eat = None, np.zeros(n, int), np.full(n, -1), np.full(n, np.inf), np.full(n, -10 ** 9)
         self.fx, self.fxwait, self.fxhold, self.effects = [None] * n, {}, [], []
         self.xask, self.xgo, self.xrun, self.xnext, self.xrng = [None] * n, [None] * n, [None] * n, np.zeros(n, int), np.random.default_rng(seed + 29)
@@ -646,18 +659,10 @@ class ChainPointer:
         return self(tick, ready)
 
     def box(self, i, eid):
-        if self.ent is None or eid is None:
-            return None
-        e = self.ent[i]
-        m = (e[:, ID] == eid) & (e[:, EVIS] > 0.5) & (e[:, EW] > 0) & (e[:, EH] > 0)
-        return e[np.flatnonzero(m)[np.argmax(e[m, ECONF])], EX:EH + 1] if m.any() else None
+        return None if self.ent is None or eid is None else pick(self.ent[i], eid)
 
     def body(self, i):
-        a, f = self.box(i, AVATAR), self.foot3[i, -1].float().cpu().numpy() if self.foot3 is not None else None
-        feet = f[:2] if f is not None and f[2] > 0.5 else None if a is None else np.array([a[0], a[1] + a[3] / 2])
-        if a is None and feet is not None:
-            a = np.array([feet[0], feet[1] - AH / 2, AW, AH])
-        return a, feet, f is not None and f[3] > 0.5
+        return avatar(self.ent[i] if self.ent is not None else None, self.foot3[i, -1].float().cpu().numpy() if self.foot3 is not None else None)
 
     def engaged(self):
         return self.inside & (self.owner == CHAIN) & (self.eat == self.tick) & (self.egap <= ENEAR)
@@ -710,6 +715,7 @@ class ChainPointer:
 
     def __call__(self, tick, ready):
         self.tick, out = tick, [None] * self.n
+        self.busy[self.paused] = np.maximum(self.busy[self.paused], tick + 1)
         if self.path is not None and tick % 600 == 0:
             self.reload()
         if self.tok3 is not None:
@@ -967,14 +973,14 @@ class ChainPointer:
                 del self.confirm[i]
                 if self.inside[i] and self.k[i] <= k < len(self.wps):
                     self.look(i, k, 1)
-        due = self.inside & (self.owner == CHAIN) & ((self.tick + 7 * np.arange(self.n)) % ARRIVE == 0)
+        due = self.inside & (self.owner == CHAIN) & ~self.paused & ((self.tick + 7 * np.arange(self.n)) % ARRIVE == 0)
         for i in np.flatnonzero(due):
             if i in self.confirm or not 0 <= self.k[i] < len(self.wps) or self.wps[self.k[i]]["pads"] is not None:
                 continue
             self.look(i, int(self.k[i]) + int((self.tick // ARRIVE + i) % 2 and self.k[i] + 1 < len(self.wps) and self.wps[self.k[i] + 1]["pads"] is None), 0)
             self.counts["arrive_asks"] += 1
         if self.near:
-            for i in np.flatnonzero(self.inside & (self.owner == CHAIN) & ((self.tick + 7 * np.arange(self.n)) % self.near == 0)):
+            for i in np.flatnonzero(self.inside & (self.owner == CHAIN) & ~self.paused & ((self.tick + 7 * np.arange(self.n)) % self.near == 0)):
                 if 0 <= self.k[i] < len(self.wps) and self.wps[self.k[i]]["pads"] is not None and self.tick >= self.mute[i] and self.eat[i] < self.tick - 1:
                     self.look(i, int(self.k[i]), 2)
                     self.counts["near_asks"] += 1
@@ -1043,6 +1049,21 @@ class ChainPointer:
             elif conf[q] >= 0.3 and far[q]:
                 out[i], self.asked[i] = ("goal", x, y, [], None, True, [texts[j][0]]), self.tick
                 self.counts["goals"] += 1
+
+    def handoff(self, i, wid):
+        j = next((k for k, w in enumerate(self.wps) if w["id"] == wid), None)
+        if j is None or not self.inside[i] or self.k[i] > j:
+            return None
+        while self.k[i] < j:
+            self.advance(i, "practice", self.k[i] == j - 1)
+        w = self.wps[j]
+        self.note("practice_handoff", i, wp=w["id"], program=w["pads"] is not None)
+        if w["pads"] is None:
+            return None
+        self.advance(i, "practice")
+        self.busy[i], self.asked[i] = self.tick + len(w["pads"]) + 2, self.tick
+        self.fired(i, w["expect"], "program", w["id"], w["milestone"])
+        return w["pads"]
 
     def grounding(self):
         return np.array([x is not None for x in self.lost]) & self.inside & (self.owner == CHAIN) if self.mode == "hybrid" else None

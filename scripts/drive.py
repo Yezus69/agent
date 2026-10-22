@@ -146,8 +146,7 @@ def main():
     ap.add_argument("--arrive", type=int, default=0, help="chain: the local VLM checks every 3 s per body whether Mario has reached the current (or next) waypoint; the chain advances only on its yes, never on a timeout")
     ap.add_argument("--ontop-check", type=int, default=0, help="without the grounder loop: an on-top program fires only after the local VLM says, on a fresh frame, that the body stands on top of the program's place")
     ap.add_argument("--life-cap", type=int, default=200, help="at most this many Luna life verdicts per hour (separate from --verify-cap)")
-    ap.add_argument("--practice", type=int, default=0, help="the chain's step student learns from the verifier's judgment of each course life (one Luna call per life: which chain phrases were reached, and when): GRPO over waypoint segments, bodies alternate arm L (real advantages) and P (yoked placebo); needs --chain-mode student and --verify 1")
-    ap.add_argument("--practice-dev", default="cuda:1", help="the practice learner's device (the acting copy is on --device)")
+    ap.add_argument("--practice", default="", help="deliberate practice (couch/agent/practice.py): chain = the PRACTICE goal in the chain file ({\"practice\": {\"entity\": id, \"relation\": \"on_top\", \"expect\": ..., \"until\": N}}, reloaded); or a fixed goal entity=3,relation=on_top,until=3[,at=waypoint,radius=6]: a body that sees the verified entity within radius box sizes owns its pads, approaches, attempts (the waypoint's program, then its own timing/direction/run-up variations), has each attempt judged by --verify-effect-model and adapts; needs --chain, --ent and a Luna client (--arrive or --ontop-check)")
     ap.add_argument("--ask-floor", type=float, default=0.0, help="no new thinker ask within this many seconds of the last unless the body's queue is empty or an event happened (fade, hit, camera cut, verdict); 0 = off")
     ap.add_argument("--crl", default="", help="a CRL checkpoint (couch/agent/crl.py) that scores the planner's candidates on the bodies of arms K, S and P")
     ap.add_argument("--crl-arms", default="K,S,C", help="arms by body index modulo their count: K (CRL), S (CRL with each candidate's buttons from another candidate), C (the Dyn planner), P (on a chain waypoint without a program: the candidate with the highest predicted value of reaching that waypoint minus half its predicted hit and fade risk, committed like K; needs a --crl checkpoint with goals and a pv head, otherwise C; pv.jsonl), V (C plus the priced risk of a death and a hit from the CRL u/fade/hit heads), W (V with the --crl-control model)")
@@ -331,17 +330,10 @@ def main():
             from couch.agent.verify import Verifier
             verifier = Verifier(run, a.envs, cap_per_hour=a.verify_cap, life_cap=a.life_cap, model=a.luna if a.luna != "none" else "gpt-6-luna", strong=a.verify_effect_model or None)
         if a.practice:
-            assert a.chain and a.chain_mode == "student" and verifier is not None, "--practice needs --chain, --chain-mode student and --verify 1"
+            assert a.chain and a.ent and luna is not None and luna.sx is not None, "--practice needs --chain, --ent, a Luna client (--arrive or --ontop-check) and --verify-effect-model"
             from couch.agent.practice import Practice
-            arms = ["L" if i % 2 == 0 else "P" for i in range(a.envs)]
-            json.dump({"arms": ["L", "P"], "envs": {k: [i for i in range(a.envs) if arms[i] == k] for k in ("L", "P")}}, open(run / "arms.json", "w"))
-            practice = Practice(a.student or STUDENT, pointer.words, run, a.envs, arms, a.device, a.practice_dev, seed=a.seed)
-            if practice.load():
-                for sid in list(practice.segs):
-                    practice.close(sid, None, 0)
-            pointer.policy, pointer.verifier, raw = practice, verifier, verifier.results
-            verifier.results = lambda: pointer.verdicts(raw())
-            practice.start()
+            luna.kinds.add("attempt")
+            practice = Practice(run, a.envs, a.chain, luna, buttons, env.factors, a.practice, a.seed)
         ents = None
         if a.ent:
             from couch.perception.entities import Entities, roster
@@ -369,7 +361,7 @@ def main():
         out = drive(env, run, a.minutes, tokens, foot, flow, dyn, pointer, labels, learner, seed=a.seed, film=a.film, hz=0.0 if a.rt else a.hz, watch=route, save=run / "dyn.pt" if a.learn and not a.study else None, still=bool(a.still),
                     store=store, reader=reader, study=study, ground=ground, dodge=bool(a.dodge), avoid=bool(a.avoid), samples=a.samples, support=a.support, afloat=tuple(b for b in a.afloat.split(",") if b), eps=a.eps, jitter=a.jitter, sense=sense, keep=a.keep, fast=a.fast, student=student, starm=starm, options=opts, device=a.device, outcome=outcome,
                     trigger=trigger, verifier=verifier, ask_floor=a.ask_floor, checker=checker, tick0=route.t, crl=crl,
-                    brake=a.brake, brake_arm=bodies(a.arm_brake, a.envs), pgap=a.gap, luna=luna, ents=ents)
+                    brake=a.brake, brake_arm=bodies(a.arm_brake, a.envs), pgap=a.gap, luna=luna, ents=ents, practice=practice)
         if pointer is not None:
             earlier = json.loads((run / "answers.json").read_text()) if (run / "answers.json").exists() else []
             json.dump(earlier + pointer.answers, open(run / "answers.json", "w"), default=str)
@@ -394,7 +386,6 @@ def main():
         if trigger is not None:
             trigger.close()
         if practice is not None:
-            practice.stop()
             practice.save()
         if verifier is not None:
             verifier.close()

@@ -178,8 +178,8 @@ PARTLY = "partly"
 
 
 def answer(a):
-    if isinstance(a, dict) and "yes" in a:
-        return bool(a["yes"])
+    if isinstance(a, dict) and ("yes" in a or "landed" in a):
+        return bool(a["yes"] if "yes" in a else a["landed"])
     return {"yes": True, "partly": PARTLY, "no": False}.get(a.get("answer")) if isinstance(a, dict) else None
 
 
@@ -201,7 +201,7 @@ class Luna:
     def ask(self, kind, mid, body, tick, frame, text, schema=None):
         if kind not in self.kinds:
             return False
-        c = self.sx if kind == "effect" and self.sx is not None else self.s2
+        c = self.sx if kind in ("effect", "attempt") and self.sx is not None else self.s2
         fly = sum(p[6] is c for p in self.pend) >= (self.flight if c is self.s2 else self.fx_flight)
         why = "flight" if fly else "cool" if c.cooling() else None if c is not self.s2 or self.bucket.take(KEEP.get(kind, 0)) else "cap"
         if why:
