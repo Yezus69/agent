@@ -189,25 +189,30 @@ LUNA_BASE = "You judge screenshots of a video game. Answer only with the request
 
 
 class Luna:
-    def __init__(self, run, model="gpt-6-luna", cap=60, flight=6, timeout=20.0, client=None, clock=time.monotonic, every=600.0, kinds=("arrive", "near", "ontop", "effect")):
+    def __init__(self, run, model="gpt-6-luna", cap=60, flight=6, timeout=20.0, client=None, clock=time.monotonic, every=600.0, kinds=("arrive", "near", "ontop", "effect"), fx=None, fx_flight=3, fx_timeout=90.0):
         from couch.agent.player import CHECKS
         self.run, self.timeout, self.flight, self.clock, self.every, self.schema, self.kinds = Path(run), timeout, flight, clock, every, CHECKS, set(kinds)
         self.s2 = client or S2(model=model, effort="low", instructions="Answer only with the requested JSON.", base=LUNA_BASE, workers=flight, limit=flight, timeout=timeout, max_weekly=99, log=str(self.run / "luna_s2.jsonl"))
+        self.sx = S2(model=fx, effort="low", instructions="Answer only with the requested JSON.", base=LUNA_BASE, workers=fx_flight, limit=fx_flight, timeout=fx_timeout, max_weekly=99, log=str(self.run / "effect_s2.jsonl")) if isinstance(fx, str) and fx else fx or None
+        self.fx_flight, self.fx_timeout, self.fxsecs = fx_flight, fx_timeout, []
         self.bucket, self.pend, self.counts, self.secs, self.metered, self.answers = Bucket(cap, clock), [], collections.Counter(), [], clock(), {}
         self.log = open(self.run / "luna.jsonl", "a")
 
     def ask(self, kind, mid, body, tick, frame, text, schema=None):
         if kind not in self.kinds:
             return False
-        why = "flight" if len(self.pend) >= self.flight else "cool" if self.s2.cooling() else None if self.bucket.take(KEEP.get(kind, 0)) else "cap"
+        c = self.sx if kind == "effect" and self.sx is not None else self.s2
+        fly = sum(p[6] is c for p in self.pend) >= (self.flight if c is self.s2 else self.fx_flight)
+        why = "flight" if fly else "cool" if c.cooling() else None if c is not self.s2 or self.bucket.take(KEEP.get(kind, 0)) else "cap"
         if why:
             self.counts["skip"] += 1
             with open(self.run / "events.jsonl", "a") as fh:
                 fh.write(json.dumps({"tick": int(tick), "env": int(body), "kind": "luna_skip", "check": kind, "why": why}) + "\n")
             return False
         frames = list(frame) if isinstance(frame, (list, tuple)) else [frame]
-        self.pend.append((mid, kind, int(body), int(tick), self.clock(), self.s2.ask(text, frames, schema=schema or self.schema, key=f"{kind}:{mid}", timeout=self.timeout)))
-        self.counts["asks"] += 1
+        tmo = self.timeout if c is self.s2 else self.fx_timeout
+        self.pend.append((mid, kind, int(body), int(tick), self.clock(), c.ask(text, frames, schema=schema or self.schema, key=f"{kind}:{mid}", timeout=tmo), c, tmo))
+        self.counts["asks" if c is self.s2 else "fx_asks"] += 1
         return True
 
     def busy(self, kind, body):
@@ -216,8 +221,8 @@ class Luna:
     def verdicts(self, kinds):
         now, out, left = self.clock(), [], []
         for p in self.pend:
-            mid, kind, body, tick, t0, f = p
-            if kind not in kinds or not (f.done() or now - t0 > self.timeout + 2):
+            mid, kind, body, tick, t0, f, c, tmo = p
+            if kind not in kinds or not (f.done() or now - t0 > tmo + 2):
                 left.append(p)
                 continue
             try:
@@ -228,8 +233,8 @@ class Luna:
             if isinstance(a, dict) and len(a) > 1:
                 self.answers[mid] = a
             self.counts[word(yes)] += 1
-            self.secs.append(now - t0)
-            self.log.write(json.dumps({"kind": kind, "mid": mid, "env": body, "tick": tick, "secs": round(now - t0, 2), "verdict": yes} | ({"answer": a} if isinstance(a, dict) and len(a) > 1 else {})) + "\n")
+            (self.secs if c is self.s2 else self.fxsecs).append(now - t0)
+            self.log.write(json.dumps({"kind": kind, "mid": mid, "env": body, "tick": tick, "secs": round(now - t0, 2), "verdict": yes, "by": getattr(c, "model", None)} | ({"answer": a} if isinstance(a, dict) and len(a) > 1 else {})) + "\n")
             self.log.flush()
             out.append((mid, kind, yes))
         self.pend = left
@@ -240,19 +245,22 @@ class Luna:
             self.metered = self.clock()
             threading.Thread(target=self.s2.meter, daemon=True).start()
         s = np.array(self.secs[-500:]) if self.secs else np.zeros(1)
-        return {f"luna_{k}": self.counts.get(k, 0) for k in ("asks", "yes", "partly", "no", "none", "skip")} | {"luna_p50": round(float(np.median(s)), 2), "luna_p90": round(float(np.percentile(s, 90)), 2), "s2_weekly": self.s2.weekly}
+        return {f"luna_{k}": self.counts.get(k, 0) for k in ("asks", "fx_asks", "yes", "partly", "no", "none", "skip")} | {"luna_p50": round(float(np.median(s)), 2), "luna_p90": round(float(np.percentile(s, 90)), 2), "s2_weekly": self.s2.weekly} | ({"fx_p50": round(float(np.median(self.fxsecs[-200:])), 2)} if self.fxsecs else {})
 
     def close(self):
         self.s2.close()
+        if self.sx is not None:
+            self.sx.close()
         self.log.close()
 
 
 class Verifier:
-    def __init__(self, run, n, cap_per_hour=300, model="gpt-6-luna", before=30, after=30, frames=13, client=None, life_cap=200, life_flight=6):
+    def __init__(self, run, n, cap_per_hour=300, model="gpt-6-luna", before=30, after=30, frames=13, client=None, life_cap=200, life_flight=6, strong=None):
         self.run, self.n, self.cap, self.before, self.after, self.frames, self.life_cap = Path(run), n, cap_per_hour, before, after, frames, life_cap
         (self.run / "claims").mkdir(parents=True, exist_ok=True)
-        make = client or (lambda ins, k: S2(model=model, effort="low", instructions=ins, workers=max(6, k), limit=k, timeout=120.0, log=str(self.run / "verify_s2.jsonl")))
-        self.clients = {"judge": make(PROMPT32, 4), "star": make(STAR, 4), "milestone": make(MILE, 2), "life": make(LIFE, life_flight)}
+        make = client or (lambda ins, k, m=None: S2(model=m or model, effort="low", instructions=ins, workers=max(6, k), limit=k, timeout=120.0, log=str(self.run / "verify_s2.jsonl")))
+        big = (lambda ins, k: make(ins, k, strong)) if strong else make
+        self.clients = {"judge": make(PROMPT32, 4), "star": big(STAR, 4), "milestone": big(MILE, 2), "life": make(LIFE, life_flight)}
         self.meter0 = self.clients["judge"].weekly
         self.ring = [collections.deque(maxlen=3 * before + 2 * after + 30) for _ in range(n)]
         self.sparse = [collections.deque(maxlen=600) for _ in range(n)]

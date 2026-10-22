@@ -249,3 +249,25 @@ def test_arrival_asks_two_frames_with_expect_and_partly_brakes_without_advancing
     assert ptr.nearby()[0]
     at(ptr, 64)
     assert not ptr.nearby()[0] and ptr.k[0] == 0
+
+
+def test_effect_goes_to_its_own_judge_outside_the_bucket(tmp_path):
+    c, cl, fx = Clock(), Client(), Client()
+    fx.model = "strong"
+    lu = Luna(tmp_path, cap=9, flight=1, timeout=20.0, client=cl, clock=c, fx=fx, fx_flight=2, fx_timeout=90.0)
+    frame = np.zeros((4, 4, 3), np.uint8)
+    lu.bucket.level = 0
+    assert lu.ask("effect", "0:e:5:w", 0, 5, [frame] * 3, "q") and lu.ask("effect", "1:e:5:w", 1, 5, [frame] * 3, "q") and not lu.ask("effect", "2:e:5:w", 2, 5, [frame] * 3, "q")
+    assert len(fx.futs) == 2 and not cl.futs and not lu.ask("arrive", "3:0:5", 3, 5, frame, "q")
+    lu.bucket.level = 3
+    assert lu.ask("arrive", "3:0:5", 3, 5, frame, "q") and len(cl.futs) == 1
+    c.t = 30.0
+    assert lu.verdicts(("arrive",)) == [("3:0:5", "arrive", None)] and lu.verdicts(("effect",)) == []
+    fx.futs[0][2].set_result({"seen": "s", "yes": True})
+    assert lu.verdicts(("effect",)) == [("0:e:5:w", "effect", True)]
+    c.t = 93.0
+    assert lu.verdicts(("effect",)) == [("1:e:5:w", "effect", None)]
+    rows = [json.loads(l) for l in open(tmp_path / "luna.jsonl")]
+    assert [r["by"] for r in rows] == [None, "strong", "strong"]
+    st = lu.stats()
+    assert (st["luna_asks"], st["luna_fx_asks"], st["fx_p50"]) == (1, 2, 61.5)

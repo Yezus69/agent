@@ -173,6 +173,7 @@ def main():
     ap.add_argument("--brake", type=float, default=0.0, help="a body within this many px of a waypoint that has a program plans the hold objective toward it (stop there, buttons zeroed) instead of running past; 0 = off")
     ap.add_argument("--luna", default="gpt-6-luna", help="the Codex model that confirms every state-changing local-VLM yes (chain arrival, NEAR brake hold) and alone judges the on-top check; none = the local VLM only")
     ap.add_argument("--luna-cap", type=int, default=60, help="at most this many confirmation calls per minute (token bucket); an overflow is logged (events.jsonl luna_skip) and the local VLM's second look decides")
+    ap.add_argument("--verify-effect-model", default="", help="a stronger Codex model (e.g. gpt-6.1-sol) that judges the effect checks (its own client, flight 3, timeout 90 s, outside the --luna-cap bucket) and the verifier's star and milestone claims; empty = --luna judges them")
     ap.add_argument("--luna-checks", default="arrive,near,ontop,effect", help="which local-VLM decisions Luna confirms (arrive, near) or judges (ontop, effect: did a fired program's or experiment's expect happen, frames before / +1 s / +3 s); the others stay Qwen-only")
     ap.add_argument("--brake-near", type=int, default=0, help="with --brake and --arrive: the brake keys on the local VLM saying, every this many ticks, that the body is within a few steps of its current waypoint that has a program (not on the goal pixel's distance); 0 = the pixel rule")
     ap.add_argument("--arm-brake", default="all", help="bodies that brake: all, none, even, odd or a comma list")
@@ -323,12 +324,12 @@ def main():
             pointer.trigger = True
         if a.luna != "none" and (checker is not None or getattr(pointer, "arrive", None) is not None):
             from couch.agent.verify import Luna
-            luna = Luna(run, a.luna, a.luna_cap, kinds=[k for k in a.luna_checks.split(",") if k])
+            luna = Luna(run, a.luna, a.luna_cap, kinds=[k for k in a.luna_checks.split(",") if k], fx=a.verify_effect_model or None)
             if getattr(pointer, "arrive", None) is not None:
                 pointer.luna = luna
         if a.verify:
             from couch.agent.verify import Verifier
-            verifier = Verifier(run, a.envs, cap_per_hour=a.verify_cap, life_cap=a.life_cap, model=a.luna if a.luna != "none" else "gpt-6-luna")
+            verifier = Verifier(run, a.envs, cap_per_hour=a.verify_cap, life_cap=a.life_cap, model=a.luna if a.luna != "none" else "gpt-6-luna", strong=a.verify_effect_model or None)
         if a.practice:
             assert a.chain and a.chain_mode == "student" and verifier is not None, "--practice needs --chain, --chain-mode student and --verify 1"
             from couch.agent.practice import Practice

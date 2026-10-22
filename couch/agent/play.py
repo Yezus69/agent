@@ -348,7 +348,7 @@ def outcomes(pointer, tick, sense=None):
     if hasattr(pointer, "ended"):
         pointer.ended.clear()
     for env, kind, back in getattr(pointer, "effects", ()):
-        rows.append((int(env), kind, MILESTONE if kind == "milestone" else DEALT, tick, int(min(BACK, back))))
+        rows.append((int(env), kind, MILESTONE if kind == "milestone" else DEALT, tick, int(back)))
     if hasattr(pointer, "effects"):
         pointer.effects.clear()
     return rows

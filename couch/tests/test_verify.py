@@ -187,3 +187,11 @@ def test_life_without_frames_or_answer_abstains(tmp_path):
     assert r[a][3] == "abstain" and r[a][4]["evidence"] == "no frames or phrases"
     assert r[b][3] == "abstain" and r[b][4]["abstain"] == [True, True] and r[b][4]["first_tick"] == [-1, -1]
     v.close()
+
+
+def test_strong_model_judges_star_and_milestone(tmp_path):
+    made = []
+    v = Verifier(tmp_path, 2, client=lambda ins, k, m=None: made.append((ins, m)) or Fake(ins, arrival), strong="strong")
+    v.close()
+    by = dict(made)
+    assert by[STAR] == "strong" and by[PROMPT32] is None and by[LIFE] is None and sum(m == "strong" for _, m in made) == 2

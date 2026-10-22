@@ -65,7 +65,8 @@ FIELDS = ("For each waypoint: id; phrase, ONE visually distinguishable destinati
           "place; on: how the character must be at that entity, top (feet on its top), side (touching it) or near (within about its own size of it); "
           "null without an entity. entities: the things on the screen your bodies should track: the character you control (kind avatar, id 1) and each "
           "enemy, object or pickup that matters for the objective (kinds enemy, object, pickup), each with a unique integer id of 2 or more (keep the id "
-          "of every entity you keep), a phrase (its usual name) and alts, 2 plain descriptions of 1-4 words saying how it looks, the words an object detector understands (a color and a shape or noun); list things, not the ground, walls, water or sky.")
+          "of every entity you keep), a phrase (its usual name) and alts, 2 plain descriptions of 1-4 words saying how it looks, the words an object detector understands (a color and a shape or noun); list things, not the ground, walls, water or sky. "
+          "Each firing is judged alone on the frame before it and the frames 1 s and 3 s after it, so write a program waypoint's expect as what ONE firing (its first cycle) visibly does within those 3 s, never what several cycles or a later event achieve together; set milestone true on the waypoint where the objective itself is awarded and false on every other.")
 TASK = ("REVISE THE CHAIN for the same objective from what your bodies did. Keep the id of every waypoint you keep (the bodies' learned statistics "
         "are keyed by id) and keep their order; you may remove a waypoint that does not help, but keep the last one; you may add up to 3 new "
         "waypoints anywhere, each with a new unique id, for instance an approach waypoint, or one whose phrase names the right moment as it looks on "
