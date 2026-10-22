@@ -166,7 +166,7 @@ def test_blind_interval_forces_memory_and_resumes_exactly(tmp_path):
     assert all(torch.isfinite(v) for v in l.values())
     sum(l.values()).backward()
     assert m.mtok.grad is not None and m.rd.weight.grad.abs().sum() > 0
-    opt = torch.optim.AdamW(m0.parameters(), lr=1e-3)
+    opt = torch.optim.AdamW([p for n, p in m0.named_parameters() if n in sd], lr=1e-3)
     l0 = losses(m0.train()(bt), bt)
     sum(l0.values()).backward()
     opt.step()
@@ -174,9 +174,16 @@ def test_blind_interval_forces_memory_and_resumes_exactly(tmp_path):
     m1 = small()
     m1.load_state_dict(st["model"], strict=False)
     opt1 = torch.optim.AdamW(m1.parameters(), lr=1e-3)
-    st["opt"]["param_groups"][0]["params"] = list(range(len(list(m1.parameters()))))
+    names = [n for n, _ in m1.named_parameters()]
+    old = [n for n in names if n in st["model"]]
+    st["opt"]["state"] = {names.index(old[i]): v for i, v in st["opt"]["state"].items()}
+    st["opt"]["param_groups"][0]["params"] = list(range(len(names)))
     opt1.load_state_dict(st["opt"])
-    assert len(opt1.state) == len(opt.state) and all(opt1.state[p]["step"] == 1 for p in list(m1.parameters())[:3])
+    assert len(opt1.state) == len(opt.state) and all(opt1.state[p]["step"] == 1 and opt1.state[p]["exp_avg"].shape == p.shape for n, p in m1.named_parameters() if n in old)
+    assert all(p not in opt1.state for n, p in m1.named_parameters() if n not in old)
+    l1 = losses(m1.train()(bt), bt)
+    sum(l1.values()).backward()
+    opt1.step()
     d = Data(stores(str(tmp_path)), A=3, threads=2, blind=0.5)
     b8 = d.batch(16)
     assert b8["m"].dtype == torch.int64 and (b8["m"] >= 0).all() and (b8["m"] <= 30).all() and (b8["m"] == 0).any() and (b8["m"] > 0).any()

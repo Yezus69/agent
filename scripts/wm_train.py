@@ -54,7 +54,10 @@ def main():
         if ck.exists():
             st = torch.load(ck, map_location="cpu", weights_only=False)
             m.load_state_dict(st["model"], strict=False)
-            st["opt"]["param_groups"][0]["params"] = list(range(len(list(m.parameters()))))
+            names = [n for n, _ in m.named_parameters()]
+            old = [n for n in names if n in st["model"]]
+            st["opt"]["state"] = {names.index(old[i]): v for i, v in st["opt"]["state"].items()}
+            st["opt"]["param_groups"][0]["params"] = list(range(len(names)))
             opt.load_state_dict(st["opt"])
             step = st["step"]
         lin.append({"kind": k, "name": NAME[k], "m": m, "opt": opt, "ck": ck, "ema": {}})
