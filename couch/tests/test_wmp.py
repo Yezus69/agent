@@ -78,6 +78,7 @@ def test_roll_matches_the_world_model_heads_and_cost_shapes(tmp_path):
     root = synth(tmp_path / "r")
     s = prep(Source(root))
     wm, pol = tiny()
+    torch.nn.init.normal_(wm.rd.weight, std=0.05)
     rows = [window(s, b, 30 + b, np.array([40, 149])) for b in range(2)]
     bt = {k: torch.from_numpy(np.stack([r[k] for r in rows])) for k in rows[0]}
     with torch.no_grad():

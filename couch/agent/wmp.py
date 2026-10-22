@@ -99,7 +99,7 @@ class Policy(nn.Module):
 
 def roll(wm, mem, pads, ks):
     N, M, T = pads.shape[:3]
-    h = mem[:, -1]
+    h = wm.rd(mem.flatten(1))
     h0 = torch.tanh(wm.h0(h))[:, None].expand(-1, M, -1).reshape(1, N * M, -1).contiguous()
     o = wm.act(onehot(pads.flatten(0, 1), wm.factors).to(h0.dtype), h0)[0]
     z = o[:, [k - 1 for k in ks]] + wm.kemb[[KS.index(k) for k in ks]].to(o.dtype)
