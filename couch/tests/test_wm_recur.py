@@ -55,9 +55,10 @@ def test_recur_off_is_bitwise_head(tmp_path):
     d = Data(stores(str(tmp_path)), A=3, threads=2, blind=0.0, seed=3)
     bt = d.batch(4)
     a, b = small(), small(cls=g.WM)
-    for n in ("cq", "ck", "ct", "dq"):
+    for n in ("cq", "ck", "ct"):
         delattr(a, n)
-    assert a.cfg == b.cfg and list(a.state_dict()) == list(b.state_dict()) and all(torch.equal(x, y) for x, y in zip(a.state_dict().values(), b.state_dict().values()))
+    sa = {k: v for k, v in a.state_dict().items() if not k.startswith("dq.")}
+    assert a.cfg == b.cfg and list(sa) == list(b.state_dict()) and all(torch.equal(x, y) for x, y in zip(sa.values(), b.state_dict().values()))
     with torch.no_grad():
         ea, eb = a.eval()(bt), b.eval()(bt)
         assert all(torch.equal(ea[k], eb[k]) for k in eb)
