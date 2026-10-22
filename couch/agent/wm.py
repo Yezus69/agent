@@ -43,7 +43,7 @@ def remapped(s):
         return np.zeros((0, 2), np.int64)
     out, w = [], np.arange(1, s.R - L + 1)
     for b in s.bodies:
-        ok = (s.map[w - 1, b] > 0) & (s.mseg[w - 1, b] == s.mseg[w + L - 1, b]) & (s.cont[w - 1, b] == s.cont[w + L - 1, b])
+        ok = (s.map[w + L - 1, b] > 0) & (s.cont[w - 1, b] == s.cont[w + L - 1, b])
         if s.bad is not None:
             c = np.r_[0, np.cumsum(s.bad[:, b])]
             ok &= c[w + L] == c[w - 1]
@@ -137,7 +137,7 @@ class Data:
         self.pool = ThreadPoolExecutor(threads)
 
     def mapped(self, s, b, w0):
-        return s.map is not None and s.map[w0 - 1, b] > 0
+        return s.map is not None and s.map[w0 + L - 1, b] > 0
 
     def shares(self, n=2000, seed=12345):
         rng, c, m = np.random.default_rng(seed), np.zeros(len(self.src)), 0
