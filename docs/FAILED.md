@@ -128,6 +128,16 @@ estimates from commit and note dates. Telemetry was used only to score unless an
   actor's top chunk P(on_top <= 5 s) 0.004 vs logged 0.061: held priced at 264 (arena ticks) vs hit 550 / death 1,800 buys avoidance.
   Why: box geometry is not a contact sense, and a cheap positive beside dense harm teaches timidity. Revisit with a depth-resolving
   on-top sense gated >= 0.5 precision first, and the positive priced from power-on time, not arena placement.
+- **Deliberate practice cycle 2 from power-on, 40 bodies (S5, 10-22 15:03-16:04, 1f72420, runs/s5/practice/run40)** - persistent
+  ownership, threat back-off from enemy tracks, judged-only waypoint advance, false-target memory, Dyn-filtered chunk pool with a
+  per-spot value table, Sol on 5 trajectory frames. First window MISSED at 60 wall-min (21,277 ticks/body): 21/40 bodies entered the
+  course, none came within 900 units of the post (closest 1,121; 6 bodies < 1,500); the chain never passed waypoint 2 of 8. Practice
+  held 66% of in-course body-ticks (145k/219k) at false targets: 342 engagements (321 resumes) on signposts, brown blocks and platform
+  pivots 1,350-8,100 units away (median attempt 5,033), 272 attempts, Sol not-visible 251/256; 88 remembered views refused 747 times
+  but new views kept matching. Sol called a signpost "the stake" 5/256 (the only "genuine" attempts). 735 back-offs, mostly from
+  Bob-ombs detected as the enemy class. Why: persistence + a 6-box-size radius on a look-alike detector turns every wooden thing into
+  a goal that pauses the chain; identity starved delivery. Revisit with engagement gated on the chain's own progress (the practised
+  waypoint reached) or a fleet-shared identity memory, not per-body views.
 - **An effect "yes" on the thinker's exploratory experiment written as DEALT (S4 wmfleet3, 10-22 02:21-06:51, Sol effect judge,
   2,400 calls, 17.7M tokens)** - the experiment bridge_wrong_pit_exit_v8 pauses and selects Exit Course; Sol answered yes to the
   experiment's own expectation ("Exit Course selected, Mario back in the lobby": correct), and each yes wrote a DEALT bit: 20 of
