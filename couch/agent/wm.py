@@ -1,4 +1,5 @@
 import json
+import math
 import queue
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -16,7 +17,8 @@ CTX, FUT = 150, 150
 L = CTX + FUT
 KS = (5, 10, 20, 30, 50, 100, 150)
 WARM = 20
-BLIND = 30
+BLIND = 120
+CD = 128
 SKIP = ("scratch", "build", "fixture", "smoke", "pytest", "test_", "cells")
 FACT = (25,) + (2,) * 8
 
@@ -181,7 +183,7 @@ class Data:
     def one(self, seed):
         rng = np.random.default_rng(seed)
         si, s, b, w0, pos = self.draw(rng)
-        m = int(rng.integers(1, BLIND + 1)) if self.blind and rng.random() < self.blind else 0
+        m = int(math.exp(rng.uniform(0, math.log(BLIND + 1)))) if self.blind and rng.random() < self.blind else 0
         return fetch(s, b, w0, pos) | {"src": np.int64(si), "body": np.int64(b), "w0": np.int64(w0), "m": np.int64(m)}
 
     def batch(self, B):
@@ -244,10 +246,11 @@ ERAW = 12
 
 
 class WM(nn.Module):
-    def __init__(self, factors=FACT, ctx=CTX, d=256, slots=16, layers=6, heads=8, ens=2, mem=CTX):
+    def __init__(self, factors=FACT, ctx=CTX, d=256, slots=16, layers=6, heads=8, ens=2, mem=CTX, recur=0):
         super().__init__()
-        self.cfg = {"factors": list(factors), "ctx": ctx, "d": d, "slots": slots, "layers": layers, "heads": heads, "ens": ens, "mem": mem}
-        self.factors, self.mem, self.S, self.q = list(factors), mem, slots, 0.5
+        self.cfg = {"factors": list(factors), "ctx": ctx, "d": d, "slots": slots, "layers": layers, "heads": heads, "ens": ens, "mem": mem} | ({"recur": recur} if recur else {})
+        self.factors, self.mem, self.S, self.q, self.recur = list(factors), mem, slots, 0.5, bool(recur)
+        self.nt = slots + 2 + self.recur
         P = sum(factors)
         self.cell, self.cpos, self.sq = nn.Linear(64, d), nn.Parameter(torch.randn(300, d) * 0.02), nn.Parameter(torch.randn(slots, d) * 0.02)
         self.pool, self.pn = nn.MultiheadAttention(d, heads, batch_first=True), nn.LayerNorm(d)
@@ -259,21 +262,31 @@ class WM(nn.Module):
         self.footh = nn.ModuleList(mlp(2 * d, d, 5) for _ in range(ens))
         self.outh = nn.ModuleList(mlp(2 * d, d, 4) for _ in range(ens))
         self.enth = nn.ModuleList(mlp(2 * d + ERAW, d, 3) for _ in range(ens))
-        self.mtok, self.bemb, self.rd = nn.Parameter(torch.randn(d) * 0.02), nn.Parameter(torch.randn(d) * 0.02), nn.Linear((slots + 2) * d, d)
+        self.mtok, self.bemb, self.rd, self.dq = nn.Parameter(torch.randn(d) * 0.02), nn.Parameter(torch.randn(d) * 0.02), nn.Linear(self.nt * d, d), nn.Linear(1, d)
         nn.init.zeros_(self.rd.weight)
         nn.init.zeros_(self.rd.bias)
         with torch.no_grad():
-            self.rd.weight[:, -d:] = torch.eye(d)
+            self.rd.weight[:, (slots + 1) * d:(slots + 2) * d] = torch.eye(d)
+        if recur:
+            self.rin, self.rec, self.rq = nn.Linear(3 * d, d), nn.GRU(d, d, batch_first=True), nn.ModuleList(nn.Linear(d, d) for _ in range(ens))
+            for r in self.rq:
+                nn.init.zeros_(r.weight)
+                nn.init.zeros_(r.bias)
+        self.cq, self.ck, self.ct = mlp(2 * d, d, CD), mlp(slots * d, d, CD), nn.Parameter(torch.tensor(math.log(10.0)))
+
+    def slots(self, tok, blind=None):
+        N, T = tok.shape[:2]
+        x = self.cell(decode(tok).reshape(N * T, 300, 64)) + self.cpos
+        if blind is not None:
+            x = torch.where(blind.reshape(N * T, 1, 1), (self.mtok + self.cpos).to(x.dtype), x)
+        q = self.sq.expand(N * T, -1, -1)
+        return self.pn(self.pool(q, x, x, need_weights=False)[0] + q).view(N, T, self.S, -1)
 
     def encode(self, tok, prev, foot, ev, ent, blind=None):
         N, T = tok.shape[:2]
-        x = self.cell(decode(tok).reshape(N * T, 300, 64)) + self.cpos
-        fin = torch.isfinite(foot)
+        sl, fin = self.slots(tok, blind), torch.isfinite(foot)
         if blind is not None:
-            x = torch.where(blind.reshape(N * T, 1, 1), (self.mtok + self.cpos).to(x.dtype), x)
             fin, ev, ent = fin & ~blind[..., None], ev * ~blind[..., None], ent * ~blind[..., None, None]
-        q = self.sq.expand(N * T, -1, -1)
-        sl = self.pn(self.pool(q, x, x, need_weights=False)[0] + q).view(N, T, self.S, -1)
         side = self.side(torch.cat([onehot(prev, self.factors).to(sl.dtype), (torch.nan_to_num(foot) * fin).to(sl.dtype) / torch.tensor([320, 240, 1, 1, 1], device=foot.device, dtype=sl.dtype), fin.to(sl.dtype), ev.to(sl.dtype)], -1))
         if blind is not None:
             side = side + blind[..., None].to(side.dtype) * self.bemb.to(side.dtype)
@@ -282,7 +295,12 @@ class WM(nn.Module):
         z = z.reshape(N, T * (self.S + 2), -1)
         for b in self.blocks:
             z = b(z)
-        return self.norm(z).view(N, T, self.S + 2, -1)
+        z = self.norm(z).view(N, T, self.S + 2, -1)
+        if self.recur:
+            with torch.autocast(z.device.type, enabled=False):
+                s = self.rec(self.rin(torch.cat([z[:, :, 2:].mean(2), z[:, :, 0], z[:, :, 1]], -1).float()))[0]
+            z = torch.cat([z, s[:, :, None].to(z.dtype)], 2)
+        return z
 
     def state(self, bt, shuffle=None):
         tok, pad, foot, ev, ent, pos = bt["tok"], bt["pad"], bt["foot"], bt["ev"], bt["ent"], bt["pos"]
@@ -298,21 +316,25 @@ class WM(nn.Module):
             idx = pos[..., None] + torch.arange(-self.mem + 1, 1, device=pos.device)
             idx = idx.clamp_min(0)
             g = lambda x: x[ar[..., None], idx].flatten(0, 1)
-            mem = self.encode(g(tok), g(pad[:, :CTX]), g(foot[:, :CTX]), g(ev[:, :CTX]), g(ent[:, :CTX]), None if blind is None else g(blind))[:, -1].view(B, A, self.S + 2, -1)
+            mem = self.encode(g(tok), g(pad[:, :CTX]), g(foot[:, :CTX]), g(ev[:, :CTX]), g(ent[:, :CTX]), None if blind is None else g(blind))[:, -1].view(B, A, self.nt, -1)
         fut = pad[ar[..., None], pos[..., None] + 1 + torch.arange(FUT, device=pos.device)]
         return mem, fut
 
-    def heads(self, mem, fut, x0, e0, ba=None):
+    def heads(self, mem, fut, x0, e0, stale=None):
         B, A = mem.shape[:2]
         h = self.rd(mem.flatten(0, 1).flatten(1))
         o = self.act(onehot(fut.flatten(0, 1), self.factors).to(h.dtype), torch.tanh(self.h0(h))[None].contiguous())[0]
         z = o[:, [k - 1 for k in KS]] + self.kemb.to(o.dtype)
         hz = torch.cat([h[:, None].expand(-1, len(KS), -1), z], -1)
         x0, e0, bq = decode(x0).reshape(B * A, 300, 64), e0.flatten(0, 1), None
-        if ba is not None:
-            x0, bq = x0 * (~ba).flatten()[:, None, None], (ba.flatten()[:, None] * self.bemb).to(z.dtype)
-        out = {"grid": torch.stack([x0[:, None] + d(x0.to(z.dtype), mem.flatten(0, 1), z, bq) for d in self.dec], 1),
-               "foot": torch.stack([f(hz) for f in self.footh], 1), "out": torch.stack([f(hz) for f in self.outh], 1)}
+        if stale is not None:
+            st = stale.flatten().to(z.dtype)[:, None]
+            bq = self.dq(st / BLIND) * (st > 0)
+        mm, bqs = mem.flatten(0, 1), [bq] * len(self.dec)
+        if self.recur:
+            mm, bqs = mm[:, :-1], [(0 if bq is None else bq) + r(mm[:, -1]).to(z.dtype) for r in self.rq]
+        out = {"grid": torch.stack([x0[:, None] + d(x0.to(z.dtype), mm, z, b) for d, b in zip(self.dec, bqs)], 1),
+               "foot": torch.stack([f(hz) for f in self.footh], 1), "out": torch.stack([f(hz) for f in self.outh], 1), "hz": hz}
         er = entraw(e0).to(z.dtype)
         ehz = torch.cat([hz[:, :, None].expand(-1, -1, 8, -1), er[:, None].expand(-1, len(KS), -1, -1)], -1)
         out["ent"] = torch.stack([f(ehz) for f in self.enth], 1)
@@ -322,24 +344,77 @@ class WM(nn.Module):
         mem, f = self.state(bt, shuffle)
         B, A = bt["pos"].shape
         ar = torch.arange(B, device=mem.device)[:, None]
-        x0, e0, ba = bt["tok"][ar, bt["pos"]], bt["ent"][ar, bt["pos"]], None
+        pos = bt["pos"]
+        x0, e0, src = bt["tok"][ar, pos], bt["ent"][ar, pos], None
         if bt.get("m") is not None:
-            e0, _ = entq(bt)
-            ba = bt["pos"] >= (CTX - bt["m"])[:, None]
+            d = None
             if self.training:
-                ba = ba | (torch.rand(ba.shape, device=ba.device) < self.q)
-        return self.heads(mem, f if fut is None else fut, x0, e0, ba)
+                u = torch.rand(pos.shape, device=pos.device)
+                d = torch.where(u < self.q, torch.exp(torch.rand(pos.shape, device=pos.device) * math.log(BLIND + 1)).long().clamp(1, BLIND), torch.zeros_like(pos))
+            src = refidx(bt, d)
+            x0, e0 = bt["tok"][ar, src], bt["ent"][ar, src]
+        o = self.heads(mem, f if fut is None else fut, x0, e0, None if src is None else pos - src)
+        if src is not None:
+            o["src"] = src
+        return o
+
+    def keys(self, tg):
+        with torch.no_grad():
+            sl = self.slots(tg.flatten(0, 1))
+        return F.normalize(self.ck(sl.flatten(-2)).float(), dim=-1).view(*tg.shape[:3], -1)
+
+    def contrast(self, o, bt):
+        B, A, K = bt["gm"].shape
+        n = B * A * K
+        q = F.normalize(self.cq(o["hz"]).float(), dim=-1).reshape(n, -1)
+        k = self.keys(bt["tg"]).reshape(n, -1)
+        dv = q.device
+        with torch.autocast(dv.type, enabled=False):
+            lg = q @ k.T * self.ct.float().clamp(max=math.log(100)).exp()
+        win = torch.arange(B, device=dv).repeat_interleave(A * K)
+        tid = (bt["pos"][..., None] + torch.tensor(KS, device=dv)).flatten()
+        same, eye = win[:, None] == win[None], torch.eye(n, dtype=torch.bool, device=dv)
+        dup = same & (tid[:, None] == tid[None]) & ~eye
+        lg = lg.masked_fill(dup, float("-inf"))
+        i = torch.arange(n, device=dv)
+        ce = F.cross_entropy(lg, i, reduction="none")
+        ok = (bt["gm"] > 0).flatten().float()
+        loss = (ce * ok).sum() / ok.sum().clamp_min(1)
+        with torch.no_grad():
+            per = lambda x: ((x * ok).view(-1, K).sum(0) / ok.view(-1, K).sum(0).clamp_min(1))
+            lw = lg.masked_fill(~same, float("-inf"))
+            acc, tacc = (lg.argmax(-1) == i).float(), (lw.argmax(-1) == i).float()
+            mi = (~dup).sum(-1).float().log() - ce.detach()
+            tmi = (same & ~dup).sum(-1).float().log() - F.cross_entropy(lw, i, reduction="none")
+        return {"ctr": loss, "acc": per(acc), "tacc": per(tacc), "mi": per(mi), "tmi": per(tmi), "tau": self.ct.detach().clamp(max=math.log(100)).exp().reciprocal()}
 
     def save(self, path, **extra):
         torch.save({"cfg": self.cfg, "model": self.state_dict()} | extra, path)
 
     @classmethod
-    def load(cls, path, dev="cpu"):
+    def load(cls, path, dev="cpu", **kw):
         st = torch.load(path, map_location="cpu", weights_only=False)
-        m = cls(**st["cfg"])
-        m.load_state_dict(st["model"], strict=False)
+        m = cls(**(st["cfg"] | kw))
+        resume(m, None, st)
         m.step = st.get("step", -1)
         return m.to(dev).eval()
+
+
+def grow(v, p):
+    return F.pad(v, (0, p.shape[-1] - v.shape[-1])) if v.dim() == p.dim() > 0 and v.shape[:-1] == p.shape[:-1] and v.shape[-1] < p.shape[-1] else v
+
+
+def resume(m, opt, st):
+    ps = dict(m.named_parameters())
+    m.load_state_dict({k: grow(v, ps[k]) if k in ps else v for k, v in st["model"].items()}, strict=False)
+    if opt is not None and "opt" in st:
+        names = list(ps)
+        old = [n for n in names if n in st["model"]]
+        o = dict(st["opt"])
+        o["state"] = {names.index(old[i]): {k: grow(x, ps[old[i]]) for k, x in v.items()} for i, v in st["opt"]["state"].items()}
+        o["param_groups"] = [dict(st["opt"]["param_groups"][0], params=list(range(len(names))))]
+        opt.load_state_dict(o)
+    return st.get("step", 0)
 
 
 def gather(x, pos, ks=KS):
@@ -348,17 +423,23 @@ def gather(x, pos, ks=KS):
     return x[ar, pos[..., None] + torch.tensor(ks, device=pos.device)]
 
 
-def entq(bt):
+def refidx(bt, d=None):
     pos, m = bt["pos"], bt["m"]
-    ar = torch.arange(len(pos), device=pos.device)[:, None]
-    src = torch.where(pos >= (CTX - m)[:, None], (CTX - 1 - m).clamp_min(0)[:, None].expand_as(pos), pos)
+    blind = pos >= (CTX - m)[:, None]
+    src = torch.where(blind, (CTX - 1 - m).clamp_min(0)[:, None].expand_as(pos), pos)
+    return src if d is None else torch.where(blind, src, (pos - d).clamp_min(0))
+
+
+def entq(bt, src=None):
+    src = refidx(bt) if src is None else src
+    ar = torch.arange(len(src), device=src.device)[:, None]
     return bt["ent"][ar, src], src
 
 
-def enttargets(bt):
+def enttargets(bt, src=None):
     pos, gm = bt["pos"], bt["gm"]
     ar = torch.arange(len(pos), device=pos.device)[:, None]
-    e0, src = entq(bt) if bt.get("m") is not None else (bt["ent"][ar, pos], pos)
+    e0, src = entq(bt, src) if bt.get("m") is not None else (bt["ent"][ar, pos], pos)
     ek, e0k = gather(bt["ent"], pos), e0[:, :, None]
     ok0 = (e0[..., 0] > 0) & (e0[..., 1] != 1) & (e0[..., 10] > 0)
     gap = (pos[..., None] + torch.tensor(KS, device=pos.device) - src[..., None])[..., None]
@@ -392,7 +473,7 @@ def losses(o, bt):
     ls = (-(t3[:, :, None] * l3).sum(-1) * ms).sum() / ms.sum().clamp_min(1)
     mo = bt["sensed"][:, None, None, None, :].expand(-1, A, E, len(KS), -1)
     lo = (F.binary_cross_entropy_with_logits(o["out"].float(), y[:, :, None].expand_as(o["out"]), reduction="none") * mo).sum() / mo.sum().clamp_min(1)
-    ok0, hit, dxy = enttargets(bt)
+    ok0, hit, dxy = enttargets(bt, o.get("src"))
     eo = o["ent"].float()
     me = (ok0[:, :, None] & (gm[..., None] > 0))[:, :, None].expand(-1, -1, E, -1, -1)
     lev = (F.binary_cross_entropy_with_logits(eo[..., 2], hit[:, :, None].float().expand_as(eo[..., 2]), reduction="none") * me).sum() / me.sum().clamp_min(1)
@@ -404,8 +485,8 @@ def losses(o, bt):
 WEIGHT = {"grid": 4.0, "foot": 1.0, "vis": 0.25, "sup": 0.25, "out": 1.0, "ent": 1.0, "ent_vis": 0.5}
 
 
-def twin(kind, factors=FACT):
-    return WM(factors, mem=2 if kind == "t0" else CTX)
+def twin(kind, factors=FACT, recur=0):
+    return WM(factors, mem=2 if kind == "t0" else CTX, recur=recur)
 
 
 def device(bt, dev):
