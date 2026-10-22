@@ -2,10 +2,11 @@ import collections
 import json
 from pathlib import Path
 
+import cv2
 import numpy as np
 import torch
 
-from couch.agent.chain import CLS, EH, EVIS, EW, EX, EY, ID, ECONF, aim, avatar, contact, gap, load
+from couch.agent.chain import CLS, EAGE, EH, EVIS, EW, EX, EY, ID, ECONF, aim, avatar, contact, gap, load
 from couch.agent.player import program
 from couch.perception.entities import CELL, SLOTS
 
@@ -18,7 +19,15 @@ JUDGE = ("These are five frames of a video game in time order, one attempt by th
          "false, landed is false.")
 SCHEMA = {"type": "object", "properties": {"target_visible": {"type": "boolean"}, "landed": {"type": "boolean"}, "miss": {"type": "string", "maxLength": 240}, "evidence_frame": {"type": "integer", "minimum": 1, "maximum": 5}},
           "required": ["target_visible", "landed", "miss", "evidence_frame"], "additionalProperties": False}
+IDENT = ("These are two frames of a video game one second apart, frame 1 earlier and frame 2 now{who}. In frame 2 a magenta rectangle marks a candidate for the named object: \"{phrase}\". "
+         "seen: one line naming what is inside the magenta rectangle. in_view: is the named object itself visible anywhere in frame 2? quadrant: the quadrant of frame 2 that holds the named object "
+         "(none if it is not in view). marked: is the thing inside the magenta rectangle the named object itself, and not a similar-looking different object (a sign, another post, a stump, a block, "
+         "a pillar, a platform, a rock, a tree, a wall)? Say false if you are not sure.")
+QUADS = ("top_left", "top_right", "bottom_left", "bottom_right")
+ISCHEMA = {"type": "object", "properties": {"seen": {"type": "string", "maxLength": 200}, "in_view": {"type": "boolean"}, "quadrant": {"type": "string", "enum": list(QUADS) + ["none"]}, "marked": {"type": "boolean"}},
+           "required": ["seen", "in_view", "quadrant", "marked"], "additionalProperties": False}
 SHOTS, OFFSETS, EPS, FIRST = (0, 3, 6, 10, 20), (0, 3, 6, 10), 0.2, 2
+IDEVERY, KNOW, BACKF, PAD, STALE = 600, 0.85, 10, 4, 30
 VERIFY, RADIUS, REACH, OVER, LOST, SLOW, HOLDCAP, BLIND = 2, 6.0, 12.0, 0.5, 100, 600, 300, 2
 ENEMY, CALM, STEP, NEARH, BACKH, BACKT, SAME, REEL = 2, 5, 2.0, 2.0, 3.0, 15, 0.75, 600
 IDLE, APPROACH, ATTEMPT, BACK = range(4)
@@ -47,11 +56,36 @@ def signature(tok, b):
     return np.concatenate([loc / (np.linalg.norm(loc) + 1e-6), glo / (np.linalg.norm(glo) + 1e-6)])
 
 
-def same(s, mem):
+def sims(s, mem):
     if s is None or not len(mem):
-        return False
+        return np.zeros(0)
     m, k = np.asarray(mem, np.float32), len(s) // 2
-    return bool(((m[:, :k] @ s[:k] >= SAME) & (m[:, k:] @ s[k:] >= SAME)).any())
+    return np.minimum(m[:, :k] @ s[:k], m[:, k:] @ s[k:])
+
+
+def same(s, mem):
+    return bool((sims(s, mem) >= SAME).any())
+
+
+def quads(b, hw):
+    H, W = hw
+    xs = [q for q, ok in ((0, b[0] - b[2] / 2 < W / 2), (1, b[0] + b[2] / 2 >= W / 2)) if ok]
+    ys = [q for q, ok in ((0, b[1] - b[3] / 2 < H / 2), (2, b[1] + b[3] / 2 >= H / 2)) if ok]
+    return {QUADS[x + y] for x in xs for y in ys}
+
+
+def marked(frame, b):
+    f = np.ascontiguousarray(frame).copy()
+    p = max(PAD, 0.3 * max(b[2], b[3]))
+    x0, y0, x1, y1 = (int(round(v)) for v in (b[0] - b[2] / 2 - p, b[1] - b[3] / 2 - p, b[0] + b[2] / 2 + p, b[1] + b[3] / 2 + p))
+    cv2.rectangle(f, (x0, y0), (x1, y1), (255, 0, 255), 1)
+    return f
+
+
+def identity(a, b, hw):
+    if not isinstance(a, dict) or "marked" not in a:
+        return None
+    return bool(a.get("in_view") and a.get("marked") and a.get("quadrant") in quads(b, hw))
 
 
 def options(crl, dyn, tok3, prev, foot3, i, x, y):
@@ -73,15 +107,14 @@ class Practice:
         self.mode, self.since, self.seen, self.cool, self.boxat, self.act, self.calm, self.life, self.enat, self.visit = z(), z(), z(), z(), z(-10 ** 9), z(), z(), z(), z(-10 ** 9), z()
         self.box, self.sig, self.cur, self.prev, self.enemy = [None] * n, [None] * n, [None] * n, [None] * n, [None] * n
         self.wins, self.blind, self.own, self.done, self.hit = z(), z(), np.zeros(n, bool), np.zeros(n, bool), np.zeros(n, bool)
-        self.dh, self.blinds, self.reel, self.said = [collections.deque(maxlen=CALM + 1) for _ in range(n)], [[] for _ in range(n)], [[] for _ in range(n)], z(-10 ** 9)
-        self.table, self.tries, self.false, self.queue, self.wait, self.marks, self.counts = {}, {}, [[] for _ in range(n)], [], {}, [], collections.Counter()
+        self.dh, self.blinds, self.reel, self.idat = [collections.deque(maxlen=CALM + 1) for _ in range(n)], [[] for _ in range(n)], [[] for _ in range(n)], z(-10 ** 9)
+        self.yes, self.no, self.track, self.ring = [set() for _ in range(n)], [set() for _ in range(n)], [None] * n, [collections.deque(maxlen=BACKF + 1) for _ in range(n)]
+        self.table, self.tries, self.mem, self.queue, self.idq, self.wait, self.marks, self.counts = {}, {}, [], [], [], {}, [], collections.Counter()
         state = self.run / "practice" / "state.json"
         if state.exists():
             s = json.loads(state.read_text())
-            self.table, self.tries = s.get("table", {}), s["tries"]
-            for i, m in s.get("false", {}).items():
-                if int(i) < n:
-                    self.false[int(i)] = [np.array(x, np.float32) for x in m]
+            self.table, self.tries, self.mem = s.get("table", {}), s["tries"], [[np.array(x, np.float32), bool(ok), int(k)] for x, ok, k in s.get("mem", [])]
+        self.M = np.stack([m[0] for m in self.mem]) if self.mem else np.zeros((0, 0), np.float32)
         self.reload()
 
     def reload(self):
@@ -121,22 +154,60 @@ class Practice:
         with open(self.run / "events.jsonl", "a") as fh:
             fh.write(json.dumps({"tick": int(r["ticks"][-1]), "seen": int(self.tick), "env": int(r["env"]), "kind": "attempt", "verdict": verdict} | {k: v for k, v in r.items() if k not in ("shots", "text", "sig", "env")} | kw) + "\n")
 
+    def recall(self, s):
+        if s is None or not self.mem:
+            return None
+        sm = sims(s, self.M)
+        y = sum(m[2] for m, x in zip(self.mem, sm) if m[1] and x >= KNOW)
+        n = sum(m[2] for m, x in zip(self.mem, sm) if not m[1] and x >= SAME)
+        return True if y > n else False if n > y else None
+
+    def remember(self, s, ok):
+        if s is None:
+            return
+        sm = sims(s, self.M)
+        j = next((j for j in np.argsort(-sm) if sm[j] >= KNOW and self.mem[j][1] == ok), None)
+        if j is not None:
+            self.mem[j][2] += 1
+            return
+        self.mem.append([np.asarray(s, np.float32), bool(ok), 1])
+        self.M = np.stack([m[0] for m in self.mem])
+
     def target(self, i, e, a, tok):
+        best = (None, None, None, False)
         if e is None:
-            return None, None
+            return best
         m = (e[:, ID] == self.goal["entity"]) & (e[:, EVIS] > 0.5) & (e[:, EW] > 0) & (e[:, EH] > 0)
         for k in np.flatnonzero(m)[np.argsort(-e[m, ECONF])]:
             b = e[k, EX:EH + 1].copy()
             if a is not None and cover(b, a) > OVER:
                 continue
-            s = signature(tok, b) if tok is not None else None
-            if same(s, self.false[i]):
-                if self.tick - self.said[i] >= 100:
-                    self.said[i] = self.tick
-                    self.log(i, "practice_false_target", what="refuse", box=[round(float(x), 1) for x in b])
+            key = (int(k), int(round(self.tick - e[k, EAGE])))
+            if key in self.no[i]:
                 continue
-            return b, s
-        return None, None
+            s = signature(tok, b) if tok is not None else None
+            if key in self.yes[i]:
+                return b, s, key, True
+            v = self.recall(s)
+            if v is not None:
+                (self.yes if v else self.no)[i].add(key)
+                self.counts["identify_memory_" + ("yes" if v else "no")] += 1
+                self.log(i, "identify", how="memory", track=list(key), box=[round(float(x), 1) for x in b], answer=v, verdict=v, cost=None)
+                if v:
+                    return b, s, key, True
+                continue
+            if best[0] is None:
+                best = (b, s, key, False)
+        return best
+
+    def identify(self, i, tick, frame, b, s, key):
+        if tick - self.idat[i] < IDEVERY or any(r["env"] == i for r in self.idq) or any(r["env"] == i and r.get("kind") == "identify" for r in self.wait.values()):
+            return
+        g, box = self.goal, [round(float(x), 1) for x in b]
+        t1, old = self.ring[i][0] if self.ring[i] else (tick, np.array(frame))
+        self.idq.append({"kind": "identify", "mid": f"{i}:i:{tick}", "env": int(i), "tick": int(tick), "ticks": [int(t1), int(tick)], "track": list(key), "box": box, "sig": s, "visit": int(self.visit[i]), "hw": list(np.shape(frame)[:2]),
+                         "shots": [old, marked(frame, b)], "text": IDENT.format(who=f" (the player's character is {g['who']})" if g["who"] else "", phrase=g["phrase"])})
+        self.log(i, "identify_ask", track=list(key), box=box)
 
     def threat(self, i, e, a):
         ids, d = np.zeros(SLOTS), np.full(SLOTS, np.nan)
@@ -169,7 +240,7 @@ class Practice:
         return ("goal", float(q[0]), float(q[1]))
 
     def pending(self, i):
-        return any(r["env"] == i for r in self.queue) or any(r["env"] == i for r in self.wait.values())
+        return any(r["env"] == i for r in self.queue) or any(r["env"] == i and r.get("kind") != "identify" for r in self.wait.values())
 
     def step(self, tick, ent, foot, inside, frames, hurt, dead, busy, tok=None, jpgs=None):
         self.tick = tick
@@ -187,16 +258,24 @@ class Practice:
                     self.visit[i] += 1
                 self.done[i], self.wins[i] = self.done[i] and not dead[i] and bool(inside[i]), 0
                 self.own[i] &= g is not None
-                self.seen[i], self.calm[i], self.prev[i], self.hit[i] = 0, 0, None, False
-                self.dh[i].clear()
+                self.seen[i], self.calm[i], self.prev[i], self.hit[i], self.track[i] = 0, 0, None, False, None
+                for q in (self.dh, self.yes, self.no, self.ring):
+                    q[i].clear()
                 self.film(i)
                 continue
+            self.ring[i].append((tick, np.array(frames[i])))
             e = None if ent is None else ent[i]
             a, feet, ground = avatar(e, foot[i])
-            b, s = self.target(i, e, a, None if tok is None else tok[i])
+            b, s, key, ok = self.target(i, e, a, None if tok is None else tok[i])
             self.seen[i] = self.seen[i] + 1 if b is not None else 0
-            if self.seen[i] >= VERIFY:
-                self.box[i], self.boxat[i], self.sig[i] = b, tick, s
+            if self.seen[i] >= VERIFY and ok:
+                self.box[i], self.boxat[i], self.sig[i], self.track[i] = b, tick, s, key
+            if self.mode[i] != IDLE:
+                self.counts["ticks_engaged"] += 1
+                self.counts["ticks_unconfirmed"] += self.track[i] not in self.yes[i]
+            reach = a is not None and b is not None and self.seen[i] >= VERIFY and gap(a, b) <= g["radius"] * max(b[2], b[3])
+            if reach and not ok and not self.done[i]:
+                self.identify(i, tick, frames[i], b, s, key)
             near = self.threat(i, e, a)
             if self.own[i] and jpgs is not None:
                 self.reel[i].append((tick, jpgs[i], int(self.mode[i])))
@@ -206,11 +285,11 @@ class Practice:
                 continue
             m = self.mode[i]
             if m == IDLE:
-                if self.done[i] or tick < self.cool[i] or busy[i] or self.seen[i] < VERIFY or a is None or gap(a, b) > g["radius"] * max(b[2], b[3]):
+                if self.done[i] or tick < self.cool[i] or busy[i] or not (reach and ok):
                     continue
                 self.mode[i], self.since[i], self.act[i], self.blind[i], self.life[i], m = APPROACH, tick, tick, 0, self.life[i] + 1, APPROACH
                 self.blinds[i] = []
-                self.log(i, "on", gap=round(gap(a, b), 1), box=[round(float(x), 1) for x in b], spot=g["spot"], resume=bool(self.own[i]), life=int(self.life[i]))
+                self.log(i, "on", gap=round(gap(a, b), 1), box=[round(float(x), 1) for x in b], spot=g["spot"], resume=bool(self.own[i]), life=int(self.life[i]), track=list(key))
                 self.own[i] = True
             hw = np.shape(frames[i])[:2]
             p = feet if feet is not None else None if a is None else np.array([a[0], a[1] + a[3] / 2])
@@ -292,7 +371,7 @@ class Practice:
         pads = np.concatenate([wait, np.asarray(chunk, np.int64)])
         t0 = tick + o
         self.cur[i] = {"mid": f"{i}:a:{tick}", "env": int(i), "spot": g["spot"], "n": self.tries[key], "key": f"{f}:{o}", "family": f, "offset": int(o), "eligible": int(k), "how": how, "t0": int(t0), "len": len(pads),
-                       "ticks": [int(t0 + s) for s in SHOTS], "shots": [], "life": int(self.life[i]), "visit": int(self.visit[i]), "prev": self.prev[i], "after_hit": bool(self.hit[i]), "calm": int(self.calm[i]), "sig": self.sig[i],
+                       "ticks": [int(t0 + s) for s in SHOTS], "shots": [], "track": list(self.track[i]), "life": int(self.life[i]), "visit": int(self.visit[i]), "prev": self.prev[i], "after_hit": bool(self.hit[i]), "calm": int(self.calm[i]), "sig": self.sig[i],
                        "box": [round(float(x), 1) for x in b], "feet": [round(float(x), 1) for x in feet],
                        "text": JUDGE.format(who=f" ({g['who']})" if g["who"] else "", expect=g["expect"], phrase=g["phrase"], rel=RELS.get(g["relation"], RELS["on_top"])), "until": g["until"], "next": g["next"]}
         self.prev[i], self.hit[i], self.act[i] = self.cur[i]["mid"], False, tick
@@ -324,12 +403,37 @@ class Practice:
                 self.event(r, "skip")
             else:
                 left.append(r)
-        self.queue = left
+        self.queue, left, room = left, [], getattr(self.judge, "room", lambda kind: None)
+        for r in self.idq:
+            if self.tick - r["tick"] > STALE:
+                self.log(r["env"], "identify_skip", track=r["track"], asked=r["tick"])
+            elif not room("identify") and self.judge.ask("identify", r["mid"], r["env"], self.tick, r["shots"], r["text"], schema=ISCHEMA):
+                self.wait[r["mid"]], self.idat[r["env"]] = r, self.tick
+                self.counts["identify_calls"] += 1
+                np.savez_compressed(self.run / "practice" / "shots" / f"{r['mid'].replace(':', '_')}.npz", frames=np.stack(r["shots"]), ticks=np.array(r["ticks"]))
+            else:
+                left.append(r)
+        self.idq = left
+
+    def told(self, r):
+        i, a = r["env"], self.judge.answers.pop(r["mid"], None)
+        cost = getattr(self.judge, "took", {}).pop(r["mid"], None)
+        v, here = identity(a, r["box"], r["hw"]), r["visit"] == self.visit[i]
+        if v is not None:
+            self.remember(r["sig"], v)
+            if here:
+                (self.yes if v else self.no)[i].add(tuple(r["track"]))
+        self.counts["identify_" + {True: "yes", False: "no", None: "none"}[v]] += 1
+        self.log(i, "identify", how="call", mid=r["mid"], asked=r["tick"], track=r["track"], box=r["box"], answer=a, verdict=v, late=not here, cost={"secs": cost})
+        self.save()
 
     def heard(self, out):
-        for mid, _, _ in self.judge.verdicts(("attempt",)):
+        for mid, _, _ in self.judge.verdicts(("attempt", "identify")):
             r = self.wait.pop(mid, None)
             if r is None:
+                continue
+            if r.get("kind") == "identify":
+                self.told(r)
                 continue
             i, a = r["env"], self.judge.answers.pop(mid, None) or {}
             v = "none" if "target_visible" not in a else "invisible" if not a["target_visible"] else "landed" if a.get("landed") else "miss"
@@ -358,8 +462,11 @@ class Practice:
                     fh.write(json.dumps({"tick": int(self.tick), "env": int(i), "kind": "practice_done", "spot": r["spot"], "wins": int(self.wins[i]), "tries": int(r["n"])}) + "\n")
             elif self.blind[i] >= BLIND:
                 new = [s for s in self.blinds[i] if s is not None]
-                self.false[i] += new
-                self.log(i, "practice_false_target", what="remember", n=len(new), memory=len(self.false[i]), box=r["box"])
+                for s in new:
+                    self.remember(s, False)
+                self.yes[i].discard(tuple(r["track"]))
+                self.no[i].add(tuple(r["track"]))
+                self.log(i, "practice_false_target", what="remember", n=len(new), memory=len(self.mem), box=r["box"], track=r["track"])
                 self.blinds[i], self.blind[i] = [], 0
                 if self.mode[i] != IDLE:
                     self.off(i, "false")
@@ -375,7 +482,7 @@ class Practice:
 
     def save(self):
         p = self.run / "practice" / "state.json"
-        p.with_suffix(".tmp").write_text(json.dumps({"table": self.table, "tries": self.tries, "false": {str(i): [[round(float(x), 4) for x in s] for s in m] for i, m in enumerate(self.false) if m}}))
+        p.with_suffix(".tmp").write_text(json.dumps({"table": self.table, "tries": self.tries, "mem": [[[round(float(x), 4) for x in s], ok, k] for s, ok, k in self.mem]}))
         p.with_suffix(".tmp").replace(p)
 
     def close(self):
@@ -385,4 +492,4 @@ class Practice:
 
     def stats(self):
         return {"practice_" + k: int(v) for k, v in self.counts.items()} | {"practice_now": int(self.engaged().sum()), "practice_own": int(self.own.sum()), "practice_wait": len(self.wait) + len(self.queue),
-                                                                            "practice_false": int(sum(len(m) for m in self.false))}
+                                                                            "practice_mem_yes": sum(m[2] for m in self.mem if m[1]), "practice_mem_no": sum(m[2] for m in self.mem if not m[1]), "practice_mem": len(self.mem)}

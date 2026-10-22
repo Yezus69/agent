@@ -173,7 +173,7 @@ class Bucket:
         return True
 
 
-KEEP = {"near": 2, "ontop": 1, "effect": -1}
+KEEP, FLY, IDCAP = {"near": 2, "ontop": 1, "effect": -1, "identify": 3}, {"identify": 1}, 6
 PARTLY = "partly"
 
 
@@ -195,15 +195,27 @@ class Luna:
         self.s2 = client or S2(model=model, effort="low", instructions="Answer only with the requested JSON.", base=LUNA_BASE, workers=flight, limit=flight, timeout=timeout, max_weekly=99, log=str(self.run / "luna_s2.jsonl"))
         self.sx = S2(model=fx, effort="low", instructions="Answer only with the requested JSON.", base=LUNA_BASE, workers=fx_flight, limit=fx_flight, timeout=fx_timeout, max_weekly=99, log=str(self.run / "effect_s2.jsonl")) if isinstance(fx, str) and fx else fx or None
         self.fx_flight, self.fx_timeout, self.fxsecs = fx_flight, fx_timeout, []
-        self.bucket, self.pend, self.counts, self.secs, self.metered, self.answers = Bucket(cap, clock), [], collections.Counter(), [], clock(), {}
+        self.bucket, self.pend, self.counts, self.secs, self.metered, self.answers, self.took, self.idents = Bucket(cap, clock), [], collections.Counter(), [], clock(), {}, {}, collections.deque()
         self.log = open(self.run / "luna.jsonl", "a")
+
+    def client(self, kind):
+        return self.sx if kind in ("effect", "attempt", "identify") and self.sx is not None else self.s2
+
+    def room(self, kind):
+        if kind not in self.kinds:
+            return "off"
+        c, now = self.client(kind), self.clock()
+        while self.idents and now - self.idents[0] >= 60:
+            self.idents.popleft()
+        if sum(p[6] is c for p in self.pend) >= (self.flight if c is self.s2 else self.fx_flight) - FLY.get(kind, 0):
+            return "flight"
+        return "cool" if c.cooling() else "cap" if kind == "identify" and len(self.idents) >= IDCAP else None
 
     def ask(self, kind, mid, body, tick, frame, text, schema=None):
         if kind not in self.kinds:
             return False
-        c = self.sx if kind in ("effect", "attempt") and self.sx is not None else self.s2
-        fly = sum(p[6] is c for p in self.pend) >= (self.flight if c is self.s2 else self.fx_flight)
-        why = "flight" if fly else "cool" if c.cooling() else None if c is not self.s2 or self.bucket.take(KEEP.get(kind, 0)) else "cap"
+        c, why = self.client(kind), self.room(kind)
+        why = why or (None if c is not self.s2 or self.bucket.take(KEEP.get(kind, 0)) else "cap")
         if why:
             self.counts["skip"] += 1
             with open(self.run / "events.jsonl", "a") as fh:
@@ -212,6 +224,9 @@ class Luna:
         frames = list(frame) if isinstance(frame, (list, tuple)) else [frame]
         tmo = self.timeout if c is self.s2 else self.fx_timeout
         self.pend.append((mid, kind, int(body), int(tick), self.clock(), c.ask(text, frames, schema=schema or self.schema, key=f"{kind}:{mid}", timeout=tmo), c, tmo))
+        if kind == "identify":
+            self.idents.append(self.clock())
+            self.counts["identify"] += 1
         self.counts["asks" if c is self.s2 else "fx_asks"] += 1
         return True
 
@@ -232,6 +247,8 @@ class Luna:
             yes = answer(a)
             if isinstance(a, dict) and len(a) > 1:
                 self.answers[mid] = a
+            if kind in ("attempt", "identify"):
+                self.took[mid] = round(now - t0, 2)
             self.counts[word(yes)] += 1
             (self.secs if c is self.s2 else self.fxsecs).append(now - t0)
             self.log.write(json.dumps({"kind": kind, "mid": mid, "env": body, "tick": tick, "secs": round(now - t0, 2), "verdict": yes, "by": getattr(c, "model", None)} | ({"answer": a} if isinstance(a, dict) and len(a) > 1 else {})) + "\n")
@@ -245,7 +262,7 @@ class Luna:
             self.metered = self.clock()
             threading.Thread(target=self.s2.meter, daemon=True).start()
         s = np.array(self.secs[-500:]) if self.secs else np.zeros(1)
-        return {f"luna_{k}": self.counts.get(k, 0) for k in ("asks", "fx_asks", "yes", "partly", "no", "none", "skip")} | {"luna_p50": round(float(np.median(s)), 2), "luna_p90": round(float(np.percentile(s, 90)), 2), "s2_weekly": self.s2.weekly} | ({"fx_p50": round(float(np.median(self.fxsecs[-200:])), 2)} if self.fxsecs else {})
+        return {f"luna_{k}": self.counts.get(k, 0) for k in ("asks", "fx_asks", "yes", "partly", "no", "none", "skip", "identify")} | {"luna_p50": round(float(np.median(s)), 2), "luna_p90": round(float(np.percentile(s, 90)), 2), "s2_weekly": self.s2.weekly} | ({"fx_p50": round(float(np.median(self.fxsecs[-200:])), 2)} if self.fxsecs else {})
 
     def close(self):
         self.s2.close()
