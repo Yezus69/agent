@@ -152,7 +152,7 @@ def test_blind_interval_forces_memory_and_resumes_exactly(tmp_path):
     m = small().eval()
     with torch.no_grad():
         o = m(bt)
-        sd = {k: v for k, v in m.state_dict().items() if k.split(".")[0] not in ("mtok", "bemb", "rd")}
+        sd = {k: v for k, v in m.state_dict().items() if k.split(".")[0] not in ("mtok", "bemb", "rd", "cq", "ck", "ct")}
         m0 = small().eval()
         m0.load_state_dict(sd, strict=False)
         assert torch.allclose(o["foot"], m0(bt)["foot"], atol=1e-6) and torch.allclose(o["grid"], m0(bt)["grid"], atol=1e-6)

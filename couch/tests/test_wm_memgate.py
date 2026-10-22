@@ -67,3 +67,30 @@ def test_labels_split_extract_probe_table(tmp_path):
             (tmp_path / f"{nm}_s{st}.pt").write_bytes(b"")
     paths, S = g.pick(tmp_path, ["wm", "t0"])
     assert S is None and paths["wm"].endswith("wm_s9000.pt") and paths["t0"].endswith("t0_s200.pt")
+
+
+def test_control_m2_is_the_same_checkpoint_cut_to_two_frames(tmp_path):
+    g = gate()
+    s = prep(Source(run(tmp_path / "r")))
+    wins = g.lantern_windows(s, g.chomp(s), 4, 0)[:3]
+    m = small()
+    z = g.extract({"wm": m}, s, wins, torch.device("cpu"), 2)
+    assert m.mem == CTX and set(z) >= {"wm", "wm.blind10", "m2"} and "t0" not in z
+    m2 = small()
+    m2.mem = 2
+    zt = g.extract({"wm": small(), "t0": m2}, s, wins, torch.device("cpu"), 2)
+    assert np.array_equal(z["m2"], zt["t0"]) and np.array_equal(z["wm"], zt["wm"]) and not np.allclose(z["wm"], z["m2"])
+    rng = np.random.default_rng(1)
+    n, bb = 600, rng.integers(0, 24, 600)
+    split, y = np.where(bb % 6 == 5, "test", "train"), rng.integers(0, 2, 600)
+    sig = np.c_[y + rng.normal(0, 0.3, n), rng.normal(0, 1, (n, 5))]
+    r = g.probe({"wm": sig, "wm.blind10": sig, "m2": rng.normal(0, 1, (n, 6))}, y, np.ones(n, bool), split, bb, 2)
+    assert r["wm-m2"]["est"] > 0.3 and r["wm-m2"]["ci90"][0] > 0.2 and "wm-t0" not in r and r["wm.blind10-m2"]["ci90"] is not None
+    tb = g.table({"tag": "a", "hour": 1.0, "steps": {"wm": 5}, "matched": True, "control": "m2", "stamp": "x", "seconds": 1.0, "lantern2.radial10": r})
+    assert "| m2 | wm-m2 | wm.blind10-m2 |" in tb and "context cut to 2 frames" in tb and "## G5 memory A" in tb
+    (tmp_path / "ref").mkdir()
+    for f in ("wm_s100.pt", "wm_s300.pt", "ref/t0_s0.pt"):
+        (tmp_path / f).write_bytes(b"")
+    paths, S = g.pick(tmp_path, ["wm", "t0"], [tmp_path, tmp_path / "ref"])
+    assert S is None and paths["wm"].endswith("wm_s300.pt") and paths["t0"].endswith("ref/t0_s0.pt")
+    assert g.pick(tmp_path, ["wm"])[0] == {"wm": str(tmp_path / "wm_s300.pt")}

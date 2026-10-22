@@ -251,12 +251,14 @@ def g3report(rec, seed):
     if not rec:
         return None
     units = [r["b"] for r in rec]
-    E = {n: np.array([r[n] for r in rec]) for n in ("wm", "t0", "swapped") if n in rec[0]}
+    E = {n: np.array([r[n] for r in rec]) for n in ("wm", "t0", "base", "swapped") if n in rec[0]}
     rel = lambda c: (lambda sel: 1 - E["wm"][sel].mean() / E[c][sel].mean())
     al = np.arange(len(rec))
     out = {"n": len(rec), "bodies": len(set(units)), "err_px": {n: round(float(v.mean()), 3) for n, v in E.items()}}
     if "t0" in E:
         out["g_twin"] = {"est": round(rel("t0")(al), 4), "ci90": boot(units, rel("t0"), seed=seed)}
+    if "base" in E:
+        out["g_base"] = {"est": round(rel("base")(al), 4), "ci90": boot(units, rel("base"), seed=seed)}
     out["g_swap"] = {"est": round(rel("swapped")(al), 4), "ci90": boot(units, rel("swapped"), seed=seed)}
     return out
 
@@ -271,15 +273,15 @@ def table(res):
         r = res.get(key)
         if r:
             e = r["err"]
-            L.append(f"{title}: n {r['n']} bodies {r['bodies']} (ent-box rows {r['ent_rows']}); L1 err wm {e.get('wm')} t0 {e.get('t0')} ta {e.get('ta')} nochange {e['nochange']} cv {e['cv']}")
-            L.append("  " + "; ".join(f"1-wm/{c} {r[f'wm_vs_{c}']['est']:+.4f} {fmt(r[f'wm_vs_{c}']['ci90'])}" for c in ("t0", "ta", "nochange", "cv") if f"wm_vs_{c}" in r))
+            L.append(f"{title}: n {r['n']} bodies {r['bodies']} (ent-box rows {r['ent_rows']}); L1 err wm {e.get('wm')} t0 {e.get('t0')} ta {e.get('ta')} base {e.get('base')} nochange {e['nochange']} cv {e['cv']}")
+            L.append("  " + "; ".join(f"1-wm/{c} {r[f'wm_vs_{c}']['est']:+.4f} {fmt(r[f'wm_vs_{c}']['ci90'])}" for c in ("t0", "ta", "base", "nochange", "cv") if f"wm_vs_{c}" in r))
     for k, r in res.get("G2", {}).items():
         if r:
-            L.append(f"G2 hit within {k}: n {r['n']} pos {r['positives']} bodies {r['bodies']}; " + "; ".join(f"{n} exec {r[n]['exec']:.3f} foreign {r[n]['foreign']:.3f} pair {r[n]['pair']:.3f} {fmt(r[n]['pair_ci90'])}" for n in ("wm", "ta", "t0") if n in r))
-            L.append("  " + "; ".join(f"wm-{c} pair {r[f'wm_minus_{c}_pair']['est']:+.4f} {fmt(r[f'wm_minus_{c}_pair']['ci90'])}" for c in ("ta", "t0") if f"wm_minus_{c}_pair" in r))
+            L.append(f"G2 hit within {k}: n {r['n']} pos {r['positives']} bodies {r['bodies']}; " + "; ".join(f"{n} exec {r[n]['exec']:.3f} foreign {r[n]['foreign']:.3f} pair {r[n]['pair']:.3f} {fmt(r[n]['pair_ci90'])}" for n in ("wm", "ta", "t0", "base") if n in r))
+            L.append("  " + "; ".join(f"wm-{c} pair {r[f'wm_minus_{c}_pair']['est']:+.4f} {fmt(r[f'wm_minus_{c}_pair']['ci90'])}" for c in ("ta", "t0", "base") if f"wm_minus_{c}_pair" in r))
     r = res.get("G3")
     if r:
-        L.append(f"G3 remap (x2M held maps, foot k 5/10, 2-4 s after onset): n {r['n']} bodies {r['bodies']} err px {r['err_px']}; g_twin {r['g_twin']['est']:+.4f} {fmt(r['g_twin']['ci90'])}; g_swap {r['g_swap']['est']:+.4f} {fmt(r['g_swap']['ci90'])}")
+        L.append(f"G3 remap (x2M held maps, foot k 5/10, 2-4 s after onset): n {r['n']} bodies {r['bodies']} err px {r['err_px']}; " + "; ".join(f"{g} {r[g]['est']:+.4f} {fmt(r[g]['ci90'])}" for g in ("g_twin", "g_swap", "g_base") if g in r))
     L.append(f"KILL rule (hour 1: G1 wm-t0 and G2 wm-ta both CI incl 0): {res['kill']}")
     return "\n".join(L) + "\n"
 
@@ -293,14 +295,18 @@ def main():
     ap.add_argument("--hour", type=float, default=0)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--gates", default="1,2,3")
+    ap.add_argument("--ref", default="", help="another lineage dir: its wm checkpoint at this dir's wm step (else its latest) is gated as 'base', the same model trained without the change")
     a = ap.parse_args()
     dev, out, t0 = torch.device(a.dev), Path(a.out), time.time()
     if dev.type == "cuda":
         torch.cuda.set_device(dev)
     paths, S = pick(out, ["wm", "t0", "ta"])
+    if a.ref:
+        sr = steps(a.ref, "wm")
+        paths["base"] = sr.get(int(re.search(r"_s(\d+)\.pt$", paths["wm"])[1]), sr[max(sr)])
     models = {n: WM.load(p, dev) for n, p in paths.items()}
     names = list(models)
-    res = {"stamp": time.strftime("%Y-%m-%d %H:%M"), "hour": a.hour, "paths": paths, "steps": {n: m.step for n, m in models.items()}, "matched": S is not None}
+    res = {"stamp": time.strftime("%Y-%m-%d %H:%M"), "hour": a.hour, "paths": paths, "steps": {n: m.step for n, m in models.items()}, "matched": len({m.step for m in models.values()}) == 1}
     gs = a.gates.split(",")
     if "1" in gs:
         r1 = g1(models, dev, a.cap1, a.seed)
@@ -313,7 +319,7 @@ def main():
     c1 = (res.get("G1") or {}).get("wm_vs_t0", {}).get("ci90")
     c2 = ((res.get("G2") or {}).get(20) or {}).get("wm_minus_ta_pair", {}).get("ci90")
     flat = lambda c: c is None or c[0] <= 0 <= c[1] or c[1] < 0
-    res["kill"] = bool(a.hour and a.hour <= 1.5 and flat(c1) and flat(c2))
+    res["kill"] = bool(a.hour and a.hour <= 1.5 and not a.ref and flat(c1) and flat(c2))
     res["seconds"] = round(time.time() - t0, 1)
     (out / "gates").mkdir(exist_ok=True)
     json.dump(res, open(out / "gates" / f"gate_{time.strftime('%m%d_%H%M')}.json", "w"), indent=1, default=str)

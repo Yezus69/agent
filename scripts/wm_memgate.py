@@ -19,16 +19,14 @@ from couch.agent.wm import CTX, L, WM, device, fetch, prep, stack
 RUNS = Path("/home/yezus/agent/runs")
 SETS = {"lantern2": RUNS / "s4/lantern2/probe/store", "x2M": RUNS / "s3/x2M/store"}
 BL, EDGES, LAMS = 10, (10, 30, 80, 145), (1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0, 1e3, 1e4)
-ARMS = ("wm", "wm.blind10", "t0")
-DIFFS = (("wm", "t0"), ("wm.blind10", "t0"))
 
 
 def steps(out, name):
     return {int(re.search(r"_s(\d+)\.pt$", p)[1]): p for p in glob.glob(f"{out}/{name}_s*.pt")}
 
 
-def pick(out, names):
-    st = [steps(out, n) for n in names]
+def pick(out, names, dirs=None):
+    st = [steps(d, n) for d, n in zip(dirs or [out] * len(names), names)]
     common = set.intersection(*[set(s) for s in st]) if all(st) else set()
     if common and all(max(s) - max(common) <= 2000 for s in st):
         S = max(common)
@@ -92,6 +90,24 @@ def x2m_windows(s, cap, seed):
     return [out[i] for i in sorted(keep)]
 
 
+def arms(models):
+    return ("wm", "wm.blind10", "t0" if "t0" in models else "m2")
+
+
+def ctl(feats):
+    c = "t0" if "t0" in feats else "m2"
+    return (("wm", c), ("wm.blind10", c))
+
+
+def state(m, x, mem):
+    old = m.mem
+    m.mem = mem or old
+    try:
+        return m.state(x)[0][:, 0]
+    finally:
+        m.mem = old
+
+
 @torch.no_grad()
 def extract(models, s, wins, dev, B=2):
     f, put = {}, lambda k, v: f.setdefault(k, []).append(v)
@@ -99,9 +115,9 @@ def extract(models, s, wins, dev, B=2):
         part = wins[i:i + B]
         bt = device(stack([fetch(s, int(w[1]), int(w[2]) - CTX + 1, np.array([CTX - 1])) for w in part]), dev)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=dev.type == "cuda"):
-            for arm in ARMS:
+            for arm in arms(models):
                 x = bt | {"m": torch.full((len(part),), BL, dtype=torch.int64, device=dev)} if arm.endswith(".blind10") else bt
-                put(arm, models[arm.split(".")[0]].state(x)[0][:, 0].flatten(1).float().cpu().half().numpy())
+                put(arm, state(models["wm" if arm == "m2" else arm.split(".")[0]], x, 2 if arm == "m2" else 0).flatten(1).float().cpu().half().numpy())
         put("ent0", bt["ent"][:, CTX - 1].flatten(1).float().cpu().numpy())
         put("pad", bt["pad"][:, :CTX].cpu().numpy())
         put("foot", bt["foot"][:, :CTX].float().cpu().numpy())
@@ -209,7 +225,7 @@ def probe(feats, y, ok, split, b, C, vb=lambda b: b % 6 == 4):
     res = {"n": int(te.sum()), "n_train": int(tr.sum()), "bodies": len(set(bb.tolist())), "chance": round(float(np.bincount(yy, minlength=C).max() / len(yy)), 3) if C > 2 else 0.5}
     for n in lg:
         res[n] = {"est": round(sc(n)(al), 3), "ci90": boot(bb, sc(n)), "lam": lams[n]}
-    for a, c in DIFFS:
+    for a, c in ctl(feats):
         d = lambda s, a=a, c=c: sc(a)(s) - sc(c)(s)
         res[f"{a}-{c}"] = {"est": round(d(al), 3), "ci90": boot(bb, d)}
     return res
@@ -224,13 +240,15 @@ TARGETS = (("lantern2.since", "lantern2 since-onset bucket (5 cls), acc"), ("lan
 
 
 def table(res):
-    head = f"\n## G5 memory{' ' + res['tag'].upper() if res['tag'] else ''} (hour {res['hour']}, steps {res['steps']}{' step-matched' if res['matched'] else ' NOT step-matched'}) {res['stamp']}, {res['seconds']} s\n"
-    rows = ["| target (test bodies b%6==5) | n test / train | bodies | chance | wm | wm.blind10 | t0 | wm-t0 | wm.blind10-t0 | input oracles |", "|---|---|---|---|---|---|---|---|---|---|"]
+    c = res.get("control", "t0")
+    how = "control m2 = the same checkpoint with its context cut to 2 frames" if c == "m2" else ("step-matched" if res["matched"] else "NOT step-matched")
+    head = f"\n## G5 memory{' ' + res['tag'].upper() if res['tag'] else ''} (hour {res['hour']}, steps {res['steps']}, {how}) {res['stamp']}, {res['seconds']} s\n"
+    rows = [f"| target (test bodies b%6==5) | n test / train | bodies | chance | wm | wm.blind10 | {c} | wm-{c} | wm.blind10-{c} | input oracles |", "|---|---|---|---|---|---|---|---|---|---|"]
     for k, title in TARGETS:
         r = res.get(k)
         if r:
             orc = "; ".join(f"{n[6:]} {ci(v)}" for n, v in r.items() if n.startswith("input."))
-            rows.append(f"| {title} | {r['n']} / {r['n_train']} | {r['bodies']} | {r['chance']:.3f} | {ci(r['wm'])} | {ci(r['wm.blind10'])} | {ci(r['t0'])} | {ci(r['wm-t0'], '+')} | {ci(r['wm.blind10-t0'], '+')} | {orc} |")
+            rows.append(f"| {title} | {r['n']} / {r['n_train']} | {r['bodies']} | {r['chance']:.3f} | {ci(r['wm'])} | {ci(r['wm.blind10'])} | {ci(r[c])} | {ci(r[f'wm-{c}'], '+')} | {ci(r[f'wm.blind10-{c}'], '+')} | {orc} |")
     return head + "\n".join(rows) + "\nState = all last-layer tokens at CTX-1 (18, or 19 with the recurrent summary); wm.blind10 = the last 10 context frames blinded (grid, foot, entities, events; pads kept); L2-logistic probes, lambda chosen on train bodies b%6==4; CI90 body bootstrap.\n"
 
 
@@ -243,17 +261,22 @@ def main():
     ap.add_argument("--hour", type=float, default=0)
     ap.add_argument("--tag", default="")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--control", default="m2", choices=("m2", "t0"), help="m2: the same wm checkpoint with its context cut to 2 frames; t0: the latest t0_s*.pt of --ref (else of --out)")
+    ap.add_argument("--ref", default="", help="dir holding the t0 checkpoints for --control t0")
+    ap.add_argument("--md", default="", help="markdown log to append the table to (default OUT/GATES.md)")
     a = ap.parse_args()
     dev, out, t0 = torch.device(a.dev), Path(a.out), time.time()
     if dev.type == "cuda":
         torch.cuda.set_device(dev)
     torch.set_num_threads(16)
-    paths, S = pick(out, ["wm", "t0"])
+    names = ["wm"] + (["t0"] if a.control == "t0" else [])
+    paths, S = pick(out, names, [out, Path(a.ref or out)][:len(names)])
+    assert set(paths) == set(names), f"missing checkpoints: {set(names) - set(paths)} in {out} {a.ref}"
     models = {}
     for n, p in paths.items():
         torch.manual_seed(0)
         models[n] = WM.load(p, dev)
-    res = {"stamp": time.strftime("%Y-%m-%d %H:%M"), "hour": a.hour, "tag": a.tag, "paths": paths, "steps": {n: m.step for n, m in models.items()}, "matched": S is not None, "n_per_set": a.n, "blind": BL, "sec": {}}
+    res = {"stamp": time.strftime("%Y-%m-%d %H:%M"), "hour": a.hour, "tag": a.tag, "paths": paths, "steps": {n: m.step for n, m in models.items()}, "matched": S is not None or a.control == "m2", "control": a.control, "n_per_set": a.n, "blind": BL, "sec": {}}
     for name, root in SETS.items():
         t1 = time.time()
         s = prep(Source(root))
@@ -263,7 +286,7 @@ def main():
         res["sec"][f"extract.{name}"] = round(time.time() - t1, 1)
         t1 = time.time()
         split, b, t = np.array([w[0] for w in wins]), np.array([w[1] for w in wins]), np.array([w[2] for w in wins])
-        feats = {k: z[k].astype(np.float32) for k in ARMS}
+        feats = {k: z[k].astype(np.float32) for k in arms(models)}
         if d is not None:
             rad, rok, since, hist = lantern_labels(d, b, t)
             orc = {"input.track_hist15s": hist, "input.track_now": np.c_[hist[:, 149], hist[:, 299], hist[:, 449], z["ent0"] / 100]}
@@ -277,7 +300,7 @@ def main():
     res["seconds"] = round(time.time() - t0, 1)
     (out / "gates").mkdir(exist_ok=True)
     json.dump(res, open(out / "gates" / f"mem_{time.strftime('%m%d_%H%M')}{'_' + a.tag if a.tag else ''}.json", "w"), indent=1, default=str)
-    with open(out / "GATES.md", "a") as fh:
+    with open(a.md or out / "GATES.md", "a") as fh:
         fh.write(table(res))
     print(table(res), flush=True)
 
