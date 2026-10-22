@@ -69,8 +69,10 @@ def runs(on, cut):
     return np.where(on, t - last + 1, 0)
 
 
-def relation(rows, target_id, rel, by="id", seg=None, lag=LAG, hold=HOLD, conf=CONF):
+def relation(rows, target_id, rel, by="id", seg=None, lag=LAG, hold=HOLD, conf=CONF, sensed=None):
     f = features(rows, target_id, by, seg, conf)
+    if sensed is not None:
+        f["on_top"] = np.asarray(sensed, bool).reshape(f["on_top"].shape)
     T, sh = f["verified"].shape[0], f["verified"].shape[1:]
     cut = cuts(T, sh, seg)
     d = f["top"] if rel == "on_top" else f["dist"]
@@ -101,7 +103,7 @@ def prices(event, prog, seg=None):
     return {"held": PX * t_held / 10 if t_held else None, "prog": PX * tpu / 10, "t_held": t_held, "ticks_per_unit": tpu, "events": len(tl)}
 
 
-def reward(rows, target_id, rel, P=None, by="id", seg=None):
-    r = relation(rows, target_id, rel, by, seg)
+def reward(rows, target_id, rel, P=None, by="id", seg=None, sensed=None):
+    r = relation(rows, target_id, rel, by, seg, sensed=sensed)
     P = P or prices(r["event"], r["prog"], seg)
     return P["prog"] * r["prog"] + (P["held"] or 0.0) * r["event"]

@@ -82,3 +82,14 @@ def test_progress_is_the_distance_decrease_over_five_ticks_and_prices_in_ticks()
     assert P["t_held"] == (7 + 15) / 2 and np.isclose(P["held"], PX * 11 / 10) and np.isclose(P["prog"], PX / v / 10, rtol=1e-4)
     rw = reward(rows(30, lambda t: (20 + 4 * t, 100), stake), 3, "near", P=P)
     assert np.allclose(rw[LAG + 1:], P["prog"] * v, rtol=1e-4)
+
+
+def test_sensed_on_top_replaces_the_box_relation_and_keeps_box_progress():
+    stake = lambda t: (160, 150)
+    r = rows(12, lambda t: (100 + 4 * t, 150), stake)
+    box = relation(r, 3, "on_top")
+    s = np.zeros(12, bool)
+    s[4:9] = True
+    got = relation(r, 3, "on_top", sensed=s)
+    assert (got["on"] == s).all() and got["event"].sum() == 1 and got["event"][4 + HOLD - 1]
+    assert np.allclose(got["prog"], box["prog"]) and (got["near"] == box["near"]).all()

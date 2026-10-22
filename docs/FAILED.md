@@ -114,6 +114,12 @@ estimates from commit and note dates. Telemetry was used only to score unless an
   ground error is 58% below both twins. Open: the moat holds 53% of experiment ticks; needs a longer horizon or state.
 
 ## Exploration and reward
+- **An on-top sense distilled from Sol's labels of own clips (S5, 10-22 11:45-12:30, 561 Sol calls, runs/s5/ONTOP.md)** - 501 clips
+  (64 bodies, stratified by telemetry), Sol yes/over then a visible-first confirm pass: 11 standing and 35 on-or-above positives (the first
+  pass named posts that were not in the frame in 8 of 12 false yeses); a 5-member token + box classifier on them: held-out event precision
+  0.133 [0.061, 0.266] vs shuffled 0.000 and box 0.000, recall 0.14 of 35 visits; Astra's gate impossible (24 separated events, 3 true).
+  Why: the relation is rare in all own experience (13 grounded visits to the stake top ever; the gate's on-top is 66% mid-jump), so the
+  judge cannot supply enough positives, and the false events are the same 2-D depth and look-alike-post traps as the boxes.
 - **General relation reward on OWLv2 boxes (on_top the stake) priced in ticks, critic + shuffled twin (S5 stage A, 10-22 10:30-11:55,
   offline, 2 x 60 min on cuda:1, runs/s5/STAGE_A.md)** - with the specified conf >= 0.3 the sense saw 0 of 1,215 real on-top ticks
   (stake conf p50 0.24 when Mario is on it); at the detector's 0.2, event precision 0.051 (shuffled 0.007), recall 0.33; false on-tops

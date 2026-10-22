@@ -145,3 +145,37 @@ def test_decoder_ping_pong_between_neighbour_bands_is_not_a_hit():
     seq = [(4, 0.0, False)] * 40 + ([(3, 0.0, False)] * 12 + [(4, 0.0, False)] * 12) * 3
     assert sum(flicker(seq, k=6, m=10, back=100)) == 0
     assert sum(flicker(seq, k=6, m=10, back=0, refr=5)) == 3
+
+
+def test_support_needs_the_avatar_near_the_named_object_and_holds_three_ticks():
+    from couch.agent.sense import Relate, Support
+    torch.manual_seed(0)
+    m = Support(m=2).eval()
+    for r in m.members:
+        torch.nn.init.zeros_(r.head[-1].weight)
+        torch.nn.init.constant_(r.head[-1].bias, 3.0)
+    ent = torch.zeros(2, 3, 8, 11)
+    ent[:, :, 0, :] = torch.tensor([1, 1, 160, 100, 20, 30, 0, 0, 5, 0.9, 1])
+    ent[:, :, 2, :] = torch.tensor([3, 3, 160, 140, 30, 50, 0, 0, 5, 0.3, 1])
+    ent[1, :, 2, 2] = 20
+    tok = torch.zeros(2, 3, 15, 20, 64, dtype=torch.int8)
+    p = m(tok, ent, 3)
+    assert p.shape == (2, 2) and (p[0] > 0.9).all() and (p[1] == 0).all()
+    m.near.fill_(0.0)
+    assert (m(tok, ent, 3)[1] > 0.9).all() and (m(tok, ent, 4) == m(tok, ent, 4)).all()
+    m.near.fill_(1.0)
+    assert (m(tok, ent, 4) == 0).all()
+    rel = Relate(m, 2, "cpu")
+    d = torch.zeros(2, dtype=torch.bool)
+    held = [rel.step(tok[:, 1], ent[:, 1], 3, d) for _ in range(3)]
+    assert [h.tolist() for h in held] == [[False, False], [False, False], [True, False]]
+
+
+def test_support_ignores_a_target_box_drawn_on_the_avatar():
+    from couch.agent.sense import Support
+    m = Support(m=1).eval()
+    torch.nn.init.constant_(m.members[0].head[-1].bias, 3.0)
+    ent = torch.zeros(1, 3, 8, 11)
+    ent[:, :, 0, :] = torch.tensor([1, 1, 160, 100, 20, 30, 0, 0, 5, 0.9, 1])
+    ent[:, :, 2, :] = torch.tensor([3, 3, 160, 100, 16, 24, 0, 0, 5, 0.3, 1])
+    assert (m(torch.zeros(1, 3, 15, 20, 64, dtype=torch.int8), ent, 3) == 0).all()

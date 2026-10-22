@@ -67,6 +67,89 @@ class Dealt(nn.Module):
         return self.head(torch.cat([fa, fb, fb - fa], 1))[:, 0]
 
 
+def boxmask(e, ok):
+    gx, gy = torch.arange(20, device=e.device, dtype=e.dtype), torch.arange(15, device=e.device, dtype=e.dtype)
+    x0, x1, y0, y1 = (e[..., 2] - e[..., 4] / 2) / 16, (e[..., 2] + e[..., 4] / 2) / 16, (e[..., 3] - e[..., 5] / 2) / 16, (e[..., 3] + e[..., 5] / 2) / 16
+    ox = (torch.minimum(x1[..., None], gx + 1) - torch.maximum(x0[..., None], gx)).clamp(0, 1)
+    oy = (torch.minimum(y1[..., None], gy + 1) - torch.maximum(y0[..., None], gy)).clamp(0, 1)
+    return oy[..., :, None] * ox[..., None, :] * ok[..., None, None]
+
+
+def slots(ent, target):
+    av, s = ent[..., 0, :], ent[..., 1:, :]
+    pa = (av[..., 0] > 0) & (av[..., 1] == 1) & (av[..., 10] > 0)
+    tg = torch.as_tensor(target, device=ent.device, dtype=ent.dtype)
+    ok = (s[..., 0] == (tg.view(-1, *([1] * (s.dim() - 2))) if tg.dim() else tg)) & (s[..., 10] > 0) & (s[..., 4] > 0) & (s[..., 5] > 0)
+    k = torch.where(ok, s[..., 9], -1.0).argmax(-1)
+    return av, pa, s.gather(-2, k[..., None, None].expand(*k.shape, 1, s.shape[-1]))[..., 0, :], ok.any(-1)
+
+
+def support_in(tok3, ent3, target):
+    av, pa, tg, pt = slots(ent3.float(), target)
+    ab, tt, tw, th = av[..., 3] + av[..., 5] / 2, tg[..., 3] - tg[..., 5] / 2, tg[..., 4].clamp(min=4), tg[..., 5].clamp(min=4)
+    am, tm = boxmask(av, pa), boxmask(tg, pt)
+    ov = (am * tm).sum((-2, -1)) / tm.sum((-2, -1)).clamp(min=1e-3)
+    a = torch.stack([av[..., 2] / 160 - 1, av[..., 3] / 120 - 1, av[..., 4] / 160, av[..., 5] / 120, ab / 120 - 1], -1) * pa[..., None]
+    t = torch.stack([tg[..., 2] / 160 - 1, tg[..., 3] / 120 - 1, tg[..., 4] / 160, tg[..., 5] / 120, tg[..., 9], tg[..., 8].clamp(max=300) / 300], -1) * pt[..., None]
+    r = torch.stack([(av[..., 2] - tg[..., 2]) / tw, (ab - tt) / th, ov, av[..., 5] / th], -1).clamp(-4, 4) * (pa & pt)[..., None]
+    v = torch.cat([pa[..., None], pt[..., None], a, t, r], -1).flatten(1).float()
+    gap = torch.maximum((av[..., 2] - tg[..., 2]).abs() - (av[..., 4] + tg[..., 4]) / 2, (av[..., 3] - tg[..., 3]).abs() - (av[..., 5] + tg[..., 5]) / 2)
+    iw = (torch.minimum(av[..., 2] + av[..., 4] / 2, tg[..., 2] + tg[..., 4] / 2) - torch.maximum(av[..., 2] - av[..., 4] / 2, tg[..., 2] - tg[..., 4] / 2)).clamp(min=0)
+    ih = (torch.minimum(av[..., 3] + av[..., 5] / 2, tg[..., 3] + tg[..., 5] / 2) - torch.maximum(av[..., 3] - av[..., 5] / 2, tg[..., 3] - tg[..., 5] / 2)).clamp(min=0)
+    near = (pa & pt & (gap <= torch.maximum(tg[..., 4], tg[..., 5])) & (iw * ih <= 0.5 * tw * th))[:, 1]
+    return torch.cat([tokmap(tok3), am, tm], 1).float(), v, am[:, 1], tm[:, 1], near
+
+
+class Rel(nn.Module):
+    def __init__(self, k=64, w=64, heads=2, v=51):
+        super().__init__()
+        self.net = nn.Sequential(nn.Conv2d(3 * k + 8, w, 1), Res(w, 1), Res(w, 2), Res(w, 1))
+        self.vec = nn.Sequential(nn.Linear(v, 64), nn.GELU())
+        self.head = nn.Sequential(nn.Linear(3 * w + 64, 128), nn.GELU(), nn.Dropout(0.3), nn.Linear(128, heads))
+
+    def forward(self, x, v, am, tm):
+        h = self.net(x)
+        pool = lambda m: (h * m[:, None]).sum((2, 3)) / m.sum((1, 2)).clamp(min=1e-3)[:, None]
+        return self.head(torch.cat([h.mean((2, 3)), pool(am), pool(tm), self.vec(v)], 1))
+
+
+class Support(nn.Module):
+    def __init__(self, m=5, heads=2, lag=5):
+        super().__init__()
+        self.members = nn.ModuleList([Rel(heads=heads) for _ in range(m)])
+        self.register_buffer("pos", torch.stack(torch.meshgrid(torch.linspace(-1, 1, 15), torch.linspace(-1, 1, 20), indexing="ij"))[None])
+        self.register_buffer("th", torch.full((heads,), 0.5))
+        self.register_buffer("lag", torch.tensor(lag))
+        self.register_buffer("near", torch.ones(()))
+
+    def logits(self, tok3, ent3, target):
+        x, v, am, tm, near = support_in(tok3, ent3, target)
+        x = torch.cat([x, self.pos.expand(len(x), -1, -1, -1)], 1)
+        return torch.stack([r(x, v, am, tm) for r in self.members]), near
+
+    @torch.no_grad()
+    def forward(self, tok3, ent3, target):
+        lo, near = self.logits(tok3, ent3, target)
+        return torch.sigmoid(lo.mean(0)) * (near | (self.near < 0.5))[:, None]
+
+
+class Relate:
+    def __init__(self, net, n, dev, head=0, hold=3):
+        self.net, self.head, self.hold, self.lag = net, head, hold, int(net.lag)
+        self.tok, self.ent, self.p, self.run = None, None, np.zeros(n, np.float32), np.zeros(n, int)
+
+    @torch.no_grad()
+    def step(self, tok, ent, target, d):
+        tok, ent = tok[None], ent[None].float()
+        self.tok = tok.repeat(2 * self.lag + 1, 1, 1, 1, 1) if self.tok is None else torch.cat([self.tok[1:], tok])
+        self.ent = ent.repeat(2 * self.lag + 1, 1, 1, 1) if self.ent is None else torch.cat([self.ent[1:], ent])
+        self.tok[:, d], self.ent[:, d] = tok[0, d], ent[0, d]
+        k = [0, self.lag, 2 * self.lag]
+        self.p = self.net(self.tok[k].transpose(0, 1), self.ent[k].transpose(0, 1), target)[:, self.head].float().cpu().numpy()
+        self.run = np.where((self.p >= float(self.net.th[self.head])) & ~d.cpu().numpy(), self.run + 1, 0)
+        return self.run >= self.hold
+
+
 class Pulse:
     def __init__(self, n, th, k=2, refr=20):
         self.th, self.k, self.refr, self.run, self.last = th, k, refr, np.zeros(n, int), np.full(n, 10 ** 9)
@@ -113,8 +196,9 @@ PAIR = dict(k=1, m=0, j=1, th=0.5, refr=15, w=0, alone=True, back=0, bands=False
 
 
 class Sense:
-    def __init__(self, hurt, danger, n, dev, gap=8, back=30, dealer=None):
-        self.hurt, self.danger, self.gap, self.back, self.dealer = hurt, danger, gap, back, dealer
+    def __init__(self, hurt, danger, n, dev, gap=8, back=30, dealer=None, rel=None):
+        self.hurt, self.danger, self.gap, self.back, self.dealer, self.rel = hurt, danger, gap, back, dealer, rel
+        self.held = np.zeros(n, bool)
         self.dring, self.dok, self.pd, self.dealts, self.dnow = None, None, torch.zeros(n, device=dev), 0, np.zeros(n, bool)
         self.pulse = Pulse(n, float(dealer.th)) if dealer is not None else None
         self.bands = hurt.state[-1].out_features == 8
@@ -126,8 +210,10 @@ class Sense:
         self.dark, self.low = np.zeros(n, bool), np.zeros(n, bool)
 
     @torch.no_grad()
-    def step(self, frames, tok3, foot3, d):
+    def step(self, frames, tok3, foot3, d, ent=None, target=None):
         self.t += 1
+        if self.rel is not None and ent is not None and target is not None:
+            self.held = self.rel.step(tok3[:, -1], ent, target, d)
         f = self.hurt.feat(frames)
         self.ring = f[None].repeat(self.gap + 1, 1, 1) if self.ring is None else torch.cat([self.ring[1:], f[None]])
         self.ring[:, d] = f[d]
@@ -168,6 +254,9 @@ class Sense:
     def dealt(self, i):
         return bool(self.dnow[i])
 
+    def ontop(self, i):
+        return bool(self.held[i]) if self.rel is not None else None
+
     def died(self, i):
         return bool(self.low[i]) if self.bands else None
 
@@ -187,13 +276,21 @@ def load_dealt(path, dev):
     return m
 
 
-def load(hurt_path, danger_path, n, dev, dealt_path=""):
+def load_support(path, dev):
+    sd = torch.load(path, map_location=dev)
+    sd.setdefault("near", torch.ones((), device=dev))
+    m = Support(m=1 + max(int(k.split(".")[1]) for k in sd if k.startswith("members.")), heads=sd["th"].shape[0], lag=int(sd["lag"])).to(dev).eval()
+    m.load_state_dict(sd)
+    return m
+
+
+def load(hurt_path, danger_path, n, dev, dealt_path="", ontop_path=""):
     sd = torch.load(hurt_path, map_location=dev)
     h, g = Hurt(classes=sd["state.3.weight"].shape[0]).to(dev).eval(), Danger().to(dev).eval()
     sd.setdefault("wetok", torch.zeros(()))
     h.load_state_dict(sd)
     g.load_state_dict(torch.load(danger_path, map_location=dev))
-    return Sense(h, g, n, dev, dealer=load_dealt(dealt_path, dev) if dealt_path else None)
+    return Sense(h, g, n, dev, dealer=load_dealt(dealt_path, dev) if dealt_path else None, rel=Relate(load_support(ontop_path, dev), n, dev) if ontop_path else None)
 
 
 def chain_rows(path, tick, kinds=("enter", "leave")):
