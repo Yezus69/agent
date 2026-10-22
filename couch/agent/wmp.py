@@ -10,13 +10,15 @@ import torch.nn.functional as F
 
 from couch.agent.crl import entarr, mlp
 from couch.agent.motor import H, onehot
+from couch.agent.relation import prices as rprices, relation
 from couch.agent.scorer import COMMIT, GAMMA, ROW, WAIT
 from couch.agent.wm import CTX, FACT, KS, L, WARM, WM, labels, stack
 from couch.perception.entities import pack
 
 QK, G, NSTEP = (20, 30, 50, 100), 5, 2
 ORDER = [1, 0, 2, 3]
-STATS = ("p_dh", "p_md", "t_ms", "events")
+STATS = ("p_dh", "p_md", "t_ms", "events", "rprice")
+REL, RSC, W50 = 3, 10.0, 50
 SOURCES, MIX = ("event", "forced", "thinker", "flag", "uniform"), (0.3, 0.15, 0.2, 0.1, 0.25)
 SPOTS = (b'"kind": "experiment', b'"kind": "program', b'"kind": "effect"')
 
@@ -79,12 +81,14 @@ class Actor(nn.Module):
 
 
 class Policy(nn.Module):
-    def __init__(self, factors=FACT, d=256, w=256):
+    def __init__(self, factors=FACT, d=256, w=256, rel=0):
         super().__init__()
-        self.cfg = {"factors": list(factors), "d": d, "w": w}
-        self.actor, self.critic = Actor(factors, d, w), mlp(2 * d, w, 4)
+        self.cfg = {"factors": list(factors), "d": d, "w": w} | ({"rel": rel} if rel else {})
+        self.actor, self.critic, self.rel = Actor(factors, d, w), mlp(2 * d, w, 4 + rel), rel
         nn.init.constant_(self.critic[-1].bias, -4.0)
-        self.p_dh = self.p_md = self.t_ms = self.events = None
+        if rel:
+            nn.init.zeros_(self.critic[-1].bias[5:6])
+        self.p_dh = self.p_md = self.t_ms = self.events = self.rprice = None
         self.wm_path, self.step = None, 0
 
     def save(self, path, **extra):
@@ -141,13 +145,19 @@ def price_terms(wm, pol, mem, pads, foot0, goal, has, P, kend, tcost, ks=(5, 10,
     E = dist.shape[0]
     gc = (near + dist.gather(-1, je[None, ..., None].expand(E, N, M, 1))[..., 0]) * has.float()[None, :, None]
     p = torch.sigmoid(out.gather(-2, je[None, ..., None, None].expand(E, N, M, 1, 4))[..., 0, :])[..., ORDER]
-    q = torch.sigmoid(pol.critic(hz.gather(2, je[..., None, None].expand(N, M, 1, hz.shape[-1]))[:, :, 0]).float())[..., ORDER][None]
+    qa = pol.critic(hz.gather(2, je[..., None, None].expand(N, M, 1, hz.shape[-1]))[:, :, 0]).float()
+    q = torch.sigmoid(qa[..., :4])[..., ORDER][None]
     if ref is not None:
         q = torch.where(P[None, :, None] < 0, torch.minimum(q, q[:, :, [ref]]), q)
     w = p + (1 - p) * q
     c = gc + (P[None, :, None] * w).sum(-1)
     fe = 60 * fo.gather(-2, je[None, ..., None, None].expand(E, N, M, 1, 5))[..., 0, :2]
-    return c, {"gc": gc.mean(0), "p": p.mean(0), "q": q[0], "dis": (c[0] - c[-1]).abs(), "w": w, "fe": fe}
+    info = {"gc": gc.mean(0), "p": p.mean(0), "q": q[0], "dis": (c[0] - c[-1]).abs(), "w": w, "fe": fe}
+    if getattr(pol, "rel", 0) and pol.rprice:
+        rv = float(pol.rprice[0] or 0.0) * torch.sigmoid(qa[..., 4]) + float(pol.rprice[1]) * qa[..., 5] / RSC
+        c = c - rv[None]
+        info |= {"rel": rv, "p50": torch.sigmoid(qa[..., 6])}
+    return c, info
 
 
 def curious(info, P):
@@ -189,9 +199,33 @@ def tdlabels(e, stop, seg, pos, ks=QK, n=NSTEP, h=H, gamma=GAMMA, ctx=CTX):
 
 def tdloss(critic, hz, hzb, r, b, m):
     with torch.no_grad():
-        y = r + b * torch.sigmoid(critic(hzb).float())
-    q = critic(hz).float()
+        y = r + b * torch.sigmoid(critic(hzb)[..., :4].float())
+    q = critic(hz)[..., :4].float()
     return (F.binary_cross_entropy_with_logits(q, y, reduction="none") * m).sum() / m.sum().clamp_min(1), q, y
+
+
+def rellabels(ev, prog, on, stop, seg, pos, n=NSTEP, h=H, gamma=GAMMA, ctx=CTX, w=W50):
+    pos = np.asarray(pos, np.int64)
+    r, m = np.zeros((len(pos), 5), np.float32), np.zeros((len(pos), 2), np.float32)
+    d = np.clip(ctx - 1 - pos, 0, n * h)
+    for a, p in enumerate(pos):
+        p, D = int(p), int(d[a])
+        hi = p + max(D, w)
+        if hi > len(ev) - 1:
+            continue
+        st = stop[p + 1:hi + 1] | (seg[p + 1:hi + 1] != seg[p])
+        s0 = int(np.argmax(st)) + 1 if st.any() else hi - p
+        al = np.arange(1, hi - p + 1) <= s0
+        r[a, 4], m[a, 1] = float((on[p + 1:p + w + 1] & al[:w]).any()), 1
+        if D < 1:
+            continue
+        e, alive = ev[p + 1:p + D + 1] & al[:D], not st[:D].any()
+        r[a, 0] = gamma ** (e.argmax() + 1.0) if e.any() else 0.0
+        r[a, 1] = gamma ** D if alive and not e.any() else 0.0
+        r[a, 2] = float((gamma ** np.arange(D) * prog[p + 1:p + D + 1] * al[:D]).sum())
+        r[a, 3] = gamma ** D if alive else 0.0
+        m[a, 0] = 1
+    return r, m, d
 
 
 def window(s, b, w0, pos, n=NSTEP):
@@ -203,8 +237,29 @@ def window(s, b, w0, pos, n=NSTEP):
     if s.ent is not None and w0 < len(s.ent):
         x = entarr(np.asarray(s.ent[w0:w0 + L, b]))
         ent[:len(x)] = x
-    return {"tok": s.frames(b, w0, CTX, np.empty((CTX, 15, 20, 64), np.int8)), "pad": s.pad[w0 - 1:w0 + L, b].astype(np.int64), "foot": s.foot[sl, b].astype(np.float32), "ev": e.astype(np.float32),
-            "ent": ent, "pos": np.asarray(pos, np.int64), "y": y, "gm": gm, "qy": qy, "qb": qb, "qm": qm, "qd": qd, "sensed": s.wsens.astype(np.float32)}
+    out = {"tok": s.frames(b, w0, CTX, np.empty((CTX, 15, 20, 64), np.int8)), "pad": s.pad[w0 - 1:w0 + L, b].astype(np.int64), "foot": s.foot[sl, b].astype(np.float32), "ev": e.astype(np.float32),
+           "ent": ent, "pos": np.asarray(pos, np.int64), "y": y, "gm": gm, "qy": qy, "qb": qb, "qm": qm, "qd": qd, "sensed": s.wsens.astype(np.float32)}
+    if hasattr(s, "rev"):
+        rl, rm, _ = rellabels(s.rev[sl, b], s.rprog[sl, b], s.ron[sl, b], s.ustop[sl, b], s.seg[sl, b], pos, n=n)
+        out |= {"rl": rl, "rm": rm, "rs": np.float32(s.rsens and w0 + L <= len(s.ent))}
+    return out
+
+
+def attach(src, target, rel="on_top", by="id", conf=0.3):
+    E, Pg, S = [], [], []
+    for s in src:
+        s.rev, s.rprog, s.ron = np.zeros((s.R, s.n), bool), np.zeros((s.R, s.n), np.float32), np.zeros((s.R, s.n), bool)
+        s.rsens = s.ent is not None
+        if not s.rsens:
+            continue
+        R = min(s.R, len(s.ent))
+        for b in range(s.n):
+            r = relation(entarr(np.asarray(s.ent[:R, b])), target, rel, by, seg=s.seg[:R, b], conf=conf)
+            s.rev[:R, b], s.rprog[:R, b], s.ron[:R, b] = r["event"], r["prog"], r["on"]
+        E.append(s.rev[:, s.bodies])
+        Pg.append(s.rprog[:, s.bodies])
+        S.append(s.seg[:, s.bodies])
+    return rprices(E, Pg, S)
 
 
 def rowsat(s, t):
@@ -245,7 +300,7 @@ class Moments:
         self.d, self.A, self.n, self.lock = data, A, n, threading.Lock()
         self.ev, self.th, self.fl = [], [], []
         for s in data.src:
-            r, b = np.nonzero(s.evs.any(-1))
+            r, b = np.nonzero(s.evs.any(-1) | (s.rev if hasattr(s, "rev") else False))
             k = np.isin(b, s.bodies) & (r > WARM)
             self.ev.append(np.c_[r[k], b[k]])
             th, fl = spots(s)
