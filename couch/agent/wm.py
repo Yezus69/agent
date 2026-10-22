@@ -98,6 +98,11 @@ def fetch(s, b, w0, pos, ks=KS, swap=None):
             "y": y, "gm": g, "sensed": s.wsens.astype(np.float32), "hasent": np.float32(s.ent is not None)}
 
 
+def anchors(rng, A, *req):
+    req = list(dict.fromkeys(int(r) for r in req))
+    return np.sort(np.r_[req, rng.integers(WARM, CTX, A - len(req))].astype(np.int64))
+
+
 def stack(rows):
     return {k: torch.from_numpy(np.stack([r[k] for r in rows])) for k in rows[0]}
 
@@ -157,8 +162,7 @@ class Data:
             si = int(rng.choice(len(self.src), p=self.Rn / self.Rn.sum()))
             s = self.src[si]
             w0, b = (int(x) for x in s.rx[rng.integers(len(s.rx))])
-            pos = np.unique(np.r_[CTX - 1, rng.integers(WARM, CTX, self.A)])[:self.A]
-            return si, s, b, w0, np.sort(np.r_[pos, rng.integers(WARM, CTX, self.A - len(pos))])
+            return si, s, b, w0, anchors(rng, self.A, CTX - 1)
         for _ in range(200):
             if rng.random() < self.pf:
                 si = int(rng.choice(len(self.src), p=self.Fn / self.Fn.sum()))
@@ -171,9 +175,7 @@ class Data:
                 s = self.src[si]
                 b, w0, p = int(rng.choice(s.bodies)), int(rng.integers(1, s.R - L + 1)), CTX - 1
             if self.valid(s, b, w0) and not (self.pr and self.mapped(s, b, w0)):
-                pos = np.unique(np.r_[p, CTX - 1, rng.integers(WARM, CTX, self.A)])[:self.A]
-                pos = np.sort(np.r_[pos, rng.integers(WARM, CTX, self.A - len(pos))])
-                return si, s, b, w0, pos
+                return si, s, b, w0, anchors(rng, self.A, p, CTX - 1)
         raise RuntimeError("no valid window")
 
     def one(self, seed):
@@ -245,7 +247,7 @@ class WM(nn.Module):
     def __init__(self, factors=FACT, ctx=CTX, d=256, slots=16, layers=6, heads=8, ens=2, mem=CTX):
         super().__init__()
         self.cfg = {"factors": list(factors), "ctx": ctx, "d": d, "slots": slots, "layers": layers, "heads": heads, "ens": ens, "mem": mem}
-        self.factors, self.mem, self.S = list(factors), mem, slots
+        self.factors, self.mem, self.S, self.q = list(factors), mem, slots, 0.5
         P = sum(factors)
         self.cell, self.cpos, self.sq = nn.Linear(64, d), nn.Parameter(torch.randn(300, d) * 0.02), nn.Parameter(torch.randn(slots, d) * 0.02)
         self.pool, self.pn = nn.MultiheadAttention(d, heads, batch_first=True), nn.LayerNorm(d)
@@ -308,8 +310,7 @@ class WM(nn.Module):
         hz = torch.cat([h[:, None].expand(-1, len(KS), -1), z], -1)
         x0, e0, bq = decode(x0).reshape(B * A, 300, 64), e0.flatten(0, 1), None
         if ba is not None:
-            keep = (~ba).flatten()
-            x0, e0, bq = x0 * keep[:, None, None], e0 * keep[:, None, None], (ba.flatten()[:, None] * self.bemb).to(z.dtype)
+            x0, bq = x0 * (~ba).flatten()[:, None, None], (ba.flatten()[:, None] * self.bemb).to(z.dtype)
         out = {"grid": torch.stack([x0[:, None] + d(x0.to(z.dtype), mem.flatten(0, 1), z, bq) for d in self.dec], 1),
                "foot": torch.stack([f(hz) for f in self.footh], 1), "out": torch.stack([f(hz) for f in self.outh], 1)}
         er = entraw(e0).to(z.dtype)
@@ -321,8 +322,12 @@ class WM(nn.Module):
         mem, f = self.state(bt, shuffle)
         B, A = bt["pos"].shape
         ar = torch.arange(B, device=mem.device)[:, None]
-        x0, e0 = bt["tok"][ar, bt["pos"]], bt["ent"][ar, bt["pos"]]
-        ba = None if bt.get("m") is None else bt["pos"] >= (CTX - bt["m"])[:, None]
+        x0, e0, ba = bt["tok"][ar, bt["pos"]], bt["ent"][ar, bt["pos"]], None
+        if bt.get("m") is not None:
+            e0, _ = entq(bt)
+            ba = bt["pos"] >= (CTX - bt["m"])[:, None]
+            if self.training:
+                ba = ba | (torch.rand(ba.shape, device=ba.device) < self.q)
         return self.heads(mem, f if fut is None else fut, x0, e0, ba)
 
     def save(self, path, **extra):
@@ -341,6 +346,25 @@ def gather(x, pos, ks=KS):
     B, A = pos.shape
     ar = torch.arange(B, device=pos.device)[:, None, None]
     return x[ar, pos[..., None] + torch.tensor(ks, device=pos.device)]
+
+
+def entq(bt):
+    pos, m = bt["pos"], bt["m"]
+    ar = torch.arange(len(pos), device=pos.device)[:, None]
+    src = torch.where(pos >= (CTX - m)[:, None], (CTX - 1 - m).clamp_min(0)[:, None].expand_as(pos), pos)
+    return bt["ent"][ar, src], src
+
+
+def enttargets(bt):
+    pos, gm = bt["pos"], bt["gm"]
+    ar = torch.arange(len(pos), device=pos.device)[:, None]
+    e0, src = entq(bt) if bt.get("m") is not None else (bt["ent"][ar, pos], pos)
+    ek, e0k = gather(bt["ent"], pos), e0[:, :, None]
+    ok0 = (e0[..., 0] > 0) & (e0[..., 1] != 1) & (e0[..., 10] > 0)
+    gap = (pos[..., None] + torch.tensor(KS, device=pos.device) - src[..., None])[..., None]
+    hit = (ek[..., 0] == e0k[..., 0]) & (ek[..., 10] > 0) & ((ek[..., 8] - e0k[..., 8] - gap).abs() <= 1) & ok0[:, :, None] & (gm[..., None] > 0)
+    dxy = torch.stack([(ek[..., 2] - e0k[..., 2]) / 40, (ek[..., 3] - e0k[..., 3]) / 40], -1)
+    return ok0, hit, dxy
 
 
 def losses(o, bt):
@@ -368,13 +392,7 @@ def losses(o, bt):
     ls = (-(t3[:, :, None] * l3).sum(-1) * ms).sum() / ms.sum().clamp_min(1)
     mo = bt["sensed"][:, None, None, None, :].expand(-1, A, E, len(KS), -1)
     lo = (F.binary_cross_entropy_with_logits(o["out"].float(), y[:, :, None].expand_as(o["out"]), reduction="none") * mo).sum() / mo.sum().clamp_min(1)
-    e0, ek = bt["ent"][ar, pos], gather(bt["ent"], pos)
-    ok0 = (e0[..., 0] > 0) & (e0[..., 1] != 1)
-    same = (ek[..., None, :, 0] == e0[:, :, None, :, None, 0]) & (ek[..., None, :, 10] > 0) & (ek[..., None, :, 0] > 0)
-    hit = same.any(-1) & ok0[:, :, None] & (gm[..., None] > 0)
-    j = same.float().argmax(-1)
-    ekm = ek.gather(-2, j[..., None].expand(*j.shape, 11))
-    dxy = torch.stack([(ekm[..., 2] - e0[:, :, None, :, 2]) / 40, (ekm[..., 3] - e0[:, :, None, :, 3]) / 40], -1)
+    ok0, hit, dxy = enttargets(bt)
     eo = o["ent"].float()
     me = (ok0[:, :, None] & (gm[..., None] > 0))[:, :, None].expand(-1, -1, E, -1, -1)
     lev = (F.binary_cross_entropy_with_logits(eo[..., 2], hit[:, :, None].float().expand_as(eo[..., 2]), reduction="none") * me).sum() / me.sum().clamp_min(1)

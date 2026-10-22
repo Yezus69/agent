@@ -5,7 +5,7 @@ import torch
 
 from couch.agent.crl import Source
 from couch.agent.motor import HIT, Store
-from couch.agent.wm import CTX, FACT, KS, L, WM, Data, fetch, losses, prep, stores
+from couch.agent.wm import CTX, FACT, KS, L, WM, Data, anchors, enttargets, entq, fetch, losses, prep, stores
 
 N, R = 6, 420
 
@@ -22,6 +22,8 @@ def run(root, seed=0):
         ent = np.zeros((N, 8), [("id", "u1"), ("cls", "u1"), ("x", "f2"), ("y", "f2"), ("w", "f2"), ("h", "f2"), ("vx", "f2"), ("vy", "f2"), ("age", "u2"), ("conf", "f2"), ("vis", "u1")])
         ent["id"][:, 0], ent["cls"][:, 0], ent["x"][:, 0], ent["y"][:, 0], ent["w"][:, 0], ent["h"][:, 0], ent["vis"][:, 0] = 1, 1, 100, 100, 20, 30, 1
         ent["id"][:, 1], ent["cls"][:, 1], ent["x"][:, 1], ent["y"][:, 1], ent["w"][:, 1], ent["h"][:, 1], ent["vis"][:, 1] = 2, 2, 50 + t % 200, 80, 30, 30, 1
+        ent["id"][:, 2], ent["cls"][:, 2], ent["x"][:, 2], ent["y"][:, 2], ent["vis"][:, 2] = 2, 2, 200, 150, 1
+        ent["age"][:, :3] = t
         st.add(tok=tok, foot=foot, pad=pad, y=rng.normal(0, 9, (N, 4, 2)), flag=np.zeros(N), count=np.zeros((N, 4)), tick=np.full(N, t), ev=ev, ent=ent)
     st.close()
     json.dump({"hit": True, "death": True}, open(root / "store" / "ev.json", "w"))
@@ -58,7 +60,13 @@ def test_data_draws_train_bodies_and_forced(tmp_path):
     info = d.info()
     assert info["stores"] == 2 and info["frames"] == 2 * R * N and info["forced"] == 2 * 4
     bt = d.batch(8)
-    assert set(bt["body"].tolist()) <= {0, 1, 2, 3, 4} and bt["pos"].shape == (8, 4) and (bt["pos"][:, -1] == CTX - 1).all() or (bt["pos"] >= 20).all()
+    assert set(bt["body"].tolist()) <= {0, 1, 2, 3, 4} and bt["pos"].shape == (8, 4)
+    assert (bt["pos"][:, -1] == CTX - 1).all() and (bt["pos"] >= 20).all()
+    rng = np.random.default_rng(0)
+    for _ in range(50):
+        p = int(rng.integers(20, CTX))
+        a = anchors(rng, 4, p, CTX - 1)
+        assert len(a) == 4 and p in a and CTX - 1 in a and (np.diff(a) >= 0).all()
     assert bt["tok"].shape == (8, CTX, 15, 20, 64) and bt["y"].shape == (8, 4, len(KS), 4)
 
 
@@ -158,12 +166,33 @@ def test_blind_interval_forces_memory_and_resumes_exactly(tmp_path):
         bt6["tok"], bt6["ent"] = bt["tok"].clone(), bt["ent"].clone()
         bt6["tok"][2, 90:], bt6["ent"][2, 90:] = 5, 0
         assert torch.allclose(ob["grid"][2], m(bt6)["grid"][2], atol=1e-5) and torch.allclose(ob["ent"][2], m(bt6)["ent"][2], atol=1e-5)
+        eq, src = entq(bt)
+        assert src.tolist() == [[40, 100, 149], [40, 100, 139], [40, 89, 89]] and torch.equal(eq[1, 2], bt["ent"][1, 139]) and torch.equal(eq[0, 2], bt["ent"][0, 149])
+        ok0, hit, dxy = enttargets(bt)
+        assert not ok0[..., 0].any() and ok0[0, 0, 1] and ok0[0, 0, 2]
+        a0 = bt["ent"][0, 40]
+        assert hit[0, 0, :, 1].all() and hit[0, 0, :, 2].all() and not hit[0, 0, :, 3:].any()
+        assert torch.allclose(dxy[0, 0, :, 1, 0] * 40, torch.tensor([float((a0[1, 2] - 50 + k) % 200 + 50 - a0[1, 2]) for k in KS])) and (dxy[0, 0, :, 2] == 0).all()
+        assert hit[1, 2, 0, 1] and torch.isclose(dxy[1, 2, 0, 1, 0] * 40, bt["ent"][1, 154, 1, 2] - bt["ent"][1, 139, 1, 2])
+        bt7 = dict(bt)
+        bt7["ent"] = bt["ent"].clone()
+        bt7["ent"][0, 45:, 1, 8] = 0
+        assert not enttargets(bt7)[1][0, 0, :, 1].any() and enttargets(bt7)[1][0, 0, :, 2].all()
         t0 = small(mem=2).eval()
         a, b = t0(bt), t0(dict(bt, m=torch.zeros(3, dtype=torch.int64)))
         assert torch.allclose(a["foot"][0], b["foot"][0], atol=1e-6) and not torch.allclose(a["foot"][1, 2], b["foot"][1, 2], atol=1e-5)
     m.train()
+    torch.manual_seed(1)
     l = losses(m(bt), bt)
     assert all(torch.isfinite(v) for v in l.values())
+    with torch.no_grad():
+        z0 = dict(bt, m=torch.zeros(3, dtype=torch.int64))
+        f1, f2 = m(z0)["grid"], m(z0)["grid"]
+        assert not torch.allclose(f1, f2)
+        m.q = 0.0
+        assert torch.allclose(m(z0)["grid"], m.eval()(z0)["grid"], atol=1e-5)
+        m.q = 0.5
+        m.train()
     sum(l.values()).backward()
     assert m.mtok.grad is not None and m.rd.weight.grad.abs().sum() > 0
     opt = torch.optim.AdamW([p for n, p in m0.named_parameters() if n in sd], lr=1e-3)
@@ -187,4 +216,5 @@ def test_blind_interval_forces_memory_and_resumes_exactly(tmp_path):
     d = Data(stores(str(tmp_path)), A=3, threads=2, blind=0.5)
     b8 = d.batch(16)
     assert b8["m"].dtype == torch.int64 and (b8["m"] >= 0).all() and (b8["m"] <= 30).all() and (b8["m"] == 0).any() and (b8["m"] > 0).any()
+    assert (b8["pos"][:, -1] == CTX - 1).all() and ((b8["pos"].max(1).values >= CTX - b8["m"]) | (b8["m"] == 0)).all()
     assert all(x == 0 for x in Data(stores(str(tmp_path)), A=3, threads=2, blind=0.0).batch(4)["m"].tolist())

@@ -7,6 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import numpy as np
 import torch
 
 from couch.agent.wm import WEIGHT, Data, device, losses, stores, twin
@@ -63,9 +64,10 @@ def main():
         lin.append({"kind": k, "name": NAME[k], "m": m, "opt": opt, "ck": ck, "ema": {}})
     step = max(0, min(torch.load(x["ck"], map_location="cpu", weights_only=False)["step"] for x in lin) if all(x["ck"].exists() for x in lin) else 0)
     w(event="start", time=time.time(), step=step, kinds=kinds, dev=a.dev, batch=a.batch, anchors=a.anchors, remap_share=a.remap_share, store_weight=sw, blind=a.blind, params={x["name"]: sum(p.numel() for p in x["m"].parameters()) for x in lin})
+    data.rng = np.random.default_rng([a.seed, step])
     q = data.stream(a.batch)
     stop = out / f"STOP_{tag}"
-    gen = torch.Generator(device=dev).manual_seed(a.seed + 1)
+    gen = torch.Generator(device=dev).manual_seed(a.seed + 1 + step)
     start = last = saved = time.time()
     n0, wait = step, 0.0
 
@@ -86,9 +88,10 @@ def main():
         for x in lin:
             for g in x["opt"].param_groups:
                 g["lr"] = lr
+            bk = dict(bt, m=torch.zeros_like(bt["m"])) if x["kind"] == "t0" else bt
             with torch.autocast(dev.type, dtype=torch.bfloat16):
-                o = x["m"](bt, shuffle=perm if x["kind"] == "ta" else None)
-            l = losses(o, bt)
+                o = x["m"](bk, shuffle=perm if x["kind"] == "ta" else None)
+            l = losses(o, bk)
             loss = sum(WEIGHT[k] * v for k, v in l.items())
             x["opt"].zero_grad(set_to_none=True)
             loss.backward()
