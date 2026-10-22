@@ -1,10 +1,56 @@
-# State (2026-10-21 morning)
+# State (2026-10-21 evening)
 
 Goal and rules: AGENTS.md. Failed ideas with numbers, cost and why: `docs/FAILED.md` (read before proposing anything).
 Everything before 2026-10-16 (runs n1-n8, M1, M2, the credit defect, gates, panels) is in git history at 6aec23b; the
 afternoon's state (route runs dv1-dv6, swimming, practice, the distilled head) at ce82d6e. Older history by tag.
 
 ## Start here (next session)
+EVENING 2026-10-21 (S4 day 07:00-20:00; Fable commanding, Opus 5.5 builders; runs/s4: VERDICTS.md after "06:55", OPPONENT.md,
+lantern/RESULT.md, ENTITY.md, lantern2/, ent/phase/gate.json, WM.md, wm/GATES.md, memprobe/RESULT.md). Owner 16:15 (WM.md):
+LLMs/VLMs are slow and never real-time, that was the point of System 1 / System 2; stop drifting; the core problem and ONE
+path. ZERO stars; pounds within 150 units of the stake only under diagnostic placement (lantern 1 per arm, arena test 2 one).
+- BUILT on s4-int (head 0b7295d): O1-O4 (a190673); the ENTITY layer E1-E4 (OWLv2 + DINOv3 patch tracker on the thinker's named
+  entities -> entities.bin; tracks in the CRL belief with dynamics/CONTACT heads; entity targets; contact priced in timing); THE
+  WORLD MODEL OF RECORD couch/agent/wm.py (16 slot tokens + side token + entity token per frame, causal transformer over 150
+  frames, pads as tokens; heads: PCA-64 grid at k 5-150 residual on x0, foot, 4 outcomes, entity displacement), twins T0 (2-frame
+  context) and TA (actions deranged), scripts/wm_train.py, hourly gates scripts/wm_gate.py -> runs/s4/wm/GATES.md; 63 stores,
+  53.7M frames, 3.3-3.45 steps/s on cuda:0; review caught a fatal label bug first (46ed5ee: sensed mask in the wrong column order,
+  x3A's 168 deaths lost; restart 16:36); the policy stage (wmp.py, scripts/wm_policy.py, scorer arm M) waits behind the gates.
+- MEASURED (held-out bodies, body CI90, telemetry scores only). O-gates: the 15 s belief adds < 1% to opponent motion at 1-3 s
+  (cut minus full +0.0069 [0.0033, 0.0114]); timing wait-gain AUC 0.494; hz_hit2 NOT inverted (gate artefact; logit pair 0.53,
+  then 0.46 vs twin 0.50); proof run with deaths counted apart: V vs W hits 3.86 vs 9.05, deaths 0.30 vs 0.83 per course-hour.
+  Lantern diagnostic (diag placement 400-675 units from the stake, 24 bodies, 42.8 course-h, 221x the proof run's exposure):
+  per-cell opponent head 1.79 -> 0.72 in 30 min, then flat; its 2-frame twin better (-0.009 [-0.011, -0.008]); timing on vs off
+  hits per approach 0.525 vs 0.537 (p 0.93). Arena test 2 (entity layer, same placement, 37 min, 7.9 course-h): 188 s/ch within
+  300 units (diagnostic 1: ~0), stake arrivals 52/ch, 95 pound-program firings, 29 s on top; timing on vs off hits 261 vs 253/ch
+  (p 0.81), deaths 39 vs 48 (p 0.37). E2: Chomp 1-3 s ahead 36.9 px vs constant velocity 97.1, no-change 46.4, belief-cut twin
+  37.2 (L-E +0.47 [-1.95, +4.30], n 670). Phase features: hit 1-3 s ahead belief 0.78 vs cut twin 0.92 vs no track 0.83 (n
+  11,101 / 207 hits; training bodies 0.9996). WM hour 1 / hour 2 (steps 8k / 18k, step-matched): G2 hit within 20 ticks,
+  executed vs foreign chunk, wm-ta +0.08 [+0.02, +0.14] / +0.10 [+0.03, +0.15] (291 positives, 40 bodies): ACTION GROUNDING
+  PASSES. MEMORY ABSENT: G1 opponent cells 1-3 s wm 0.678 vs no-change 1.015, cv 1.609, but 1-wm/t0 +0.3% / +0.2% [+0.0, +0.4];
+  G3 remap g_twin -0.047 / -0.017. PRE-FIX (s36447, 35 min of the 19:00 mix: remap share 0.3, arena x6): G1 +1.3% [+0.9, +1.7],
+  G3 -0.087 [-0.100, -0.075] (wm 23.5 px vs t0 21.6), G2 at 20 ticks -0.004 [-0.074, +0.081]. Memory probe (linear probes):
+  time-since-lunge-onset bucket from all 18 state tokens 0.40 (majority 0.47) vs 0.75 from the raw 15 s entity track (n 2,500);
+  Chomp radial-motion sign AUC state 0.59-0.61, t0 0.58, raw current record 0.79 (n 1,578): the state holds less of the present
+  than its input; the remap stick class is in the state (0.32 [0.28, 0.35] vs pad x foot oracle 0.33, t0 0.20, n 1,341) but the
+  foot head does not use it; attention reaches back (55-74% beyond 2 s); 2-frame memory cut: grid 1.6% worse, foot 6.7% BETTER.
+- CAUSE AND FIX: every head had a shortcut to the raw present (decoder query and residual x0, the entity head's raw current
+  record with velocity, a displacement foot target): the state was never the only path to any target. Fix on s4-wm-mem (4194389,
+  f5e4b7f, e9ddbdb; not yet merged; tests pass): BLIND intervals (half the windows replace the last 1-30 frames' grid by a learned
+  token and zero foot/entities/events, pads kept; anchors inside also lose x0 and the raw entity record), heads read all 18 tokens
+  through a readout initialised as the old slot selector (exact resume, max |delta| 0), entity targets also out of view, ent
+  weight 1.0. Resumed 19:39 from wm s36447 / t0,ta s25065 (launch_mem.sh; 8 min lost to an optimizer-resume crash); TA frozen at
+  s25964 (action-blind by construction), t0 alone on cuda:1; 20:03 wm step 41,450, losses finite.
+- OPEN PROBLEM: no predictor of the opponent has beaten its 2-frame twin (per-cell O1, entity E2, phase features, the WM); the
+  tracks carry the phase (0.75), the trained state drops it; whether blind intervals make the state carry it is unmeasured. On
+  the course the Chomp is seen ~130 s in 150 course-h; arena placement is a diagnostic, never a result.
+- DISTANCE TO THE BAR: no star in any S4 run; the controller has never had a memory that carries an opponent, so "wait, then
+  go" has no predicted value and the harm value learns to stay away. True by morning or the fix dies (kill at hour 6): G5
+  (memory gate, being built): since-onset from the state well above 0.40 (track 0.75), G3 g_twin > 0, G1 wm-t0 > 0, G2 wm-ta > 0.
+Next: (1) hourly gates with G5 on the resumed lineage; (2) once they pass, the actor-critic in the WM's imagination (cuda:1), then
+the 40-body fleet from power-on, 8 h: W = WM scores the pool + actor proposals + timing through the WM vs C = today's hands;
+kill W at 3 fleet h if its hits+deaths/ch exceed C's with CI90 > 1; (3) merge s4-wm-mem into s4-int once G5 passes.
+
 MORNING 2026-10-21 (session S4, 10-20 17:00 - 10-21 07:00; Fable commanding, Opus 5.5 builders; everything in runs/s4:
 DECISIONS.md = the owner's directives + the boss-fight decomposition (addendum 20:50), FULL.md = the full-system spec + W3
 addendum, VERDICTS.md = every verdict with numbers, PLAN.md BRIEFS A1/A2/B1/B2/B34/C/D, full/run = the proof run (funnel.txt,
@@ -442,8 +488,10 @@ move it with `gpus` in scripts/drive.py when the PRO 5000 is free). Always a new
 2. Supply at hard spots: 0.2-0.4 approaches per course-hour at the first stake, 0 s on top; re-entry after a death 5-6 min; the
    game's restart (B1) did not help.
 3. Precise timed chains: proposals learned search efficiency, not timing (0.49 = twin); the combined cost is at chance vs its
-   twin; hz_hit2 is inverted; imagination ranks real outcomes (0.70) but has not yet trained chains over several rounds.
-4. Opponent model: no hit horizon conditioned on the opponent passes; the boss test (King Bob-omb) has not been run.
+   twin; hz_hit2 predicts danger from the state, not the chunk (not inverted, O4); imagination ranks real outcomes (0.70)
+   but has not yet trained chains over several rounds.
+4. Opponent model: no hit horizon conditioned on the opponent passes; no memory carries the opponent (every predictor = its
+   2-frame twin; evening entry); the boss test (King Bob-omb) has not been run.
 5. Hand-set pieces that stay as written with more compute: hold/cadence/eps knobs, the Luna cap, the price rule, admission bars,
    and the thinker's stake programs (bootstraps).
 6. Measured at one spot of one course; generalisation across regions and to remapped controls on the playing lineage is the

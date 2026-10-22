@@ -175,8 +175,33 @@ for water entry on forced rows (the entering chunk in the wettest quartile 51-70
 values on forced rows, residual AUC 0.54-0.59) and a categorical landing head (-0.04 nats) failed. My first reading of that
 gate (0.988 vs 0.918) leaked post-outcome pads and the afloat mask into the "executed chunk". Thinker-off experiment
 fleets (x2) lose bodies to Lakitu's opening dialog (no A on land): let experiments vary buttons at a known rate.
+Amendment (10-21): a memory is learned only where it is the only path to a target. Every head of the S4 world model also saw the
+raw present (query and residual on the current grid, the raw entity record, displacement targets), and its 15 s state carried
+less of the opponent than its own input (0.40 vs 0.75). Gate every memory against a 2-frame twin with a probe of the past
+(time since an event), not with prediction error alone.
 
 ## Credit and learners
+- **The world model's first three hours: memory absent (S4 WM couch/agent/wm.py, 10-21 16:36-19:35, both 4090s ~3 h, 36,447
+  steps on 53.7M frames; runs/s4/wm/GATES.md, runs/s4/memprobe/RESULT.md)** - action grounding passed (G2 hit within 20 ticks,
+  executed vs foreign chunk, wm-ta +0.10 [+0.03, +0.15], 291 positives, 40 bodies), but the 15 s memory matched the 2-frame twin
+  on every probe: G1 opponent cells 1-3 s 1-wm/t0 +0.2% [+0.0, +0.4]; G3 remap g_twin -0.017, then -0.087 after 8x more remap
+  data; time-since-lunge-onset from all 18 state tokens 0.40 (majority 0.47) vs 0.75 from the raw entity track (n 2,500); Chomp
+  radial sign 0.59-0.61 (t0 0.58) vs the raw record 0.79; a 2-frame memory cut made the foot 6.7% better. Why: every head had a
+  shortcut to the raw present (decoder query and residual x0, the entity head's raw record with velocity, displacement foot
+  target): the state was never the only path to a target. Fix under test: blind intervals (s4-wm-mem 4194389, resumed 19:39).
+- **Phase features of entity tracks in the belief (S4 ent/phase, 10-21 15:23-16:03, 3 models x 25 min on cuda:1 from crl_F, 8
+  lantern-film bodies; runs/s4/ent/phase/gate.json)** - looming, depth, radial velocity, tether and ticks-since features; target
+  the sensed hit 1-3 s ahead. Held-out arena bodies: belief 0.78 vs cut twin (3 frames) 0.92 vs no track 0.83 (n 11,101 / 207
+  hits, B-C [-0.18, -0.10]); training bodies 0.9996 (145 hits memorised); approach onset 0.62 vs 0.59 [+0.005, +0.07], the only
+  gain. Why: ~150 hits cannot train an opponent model from scratch; the belief overfits where the short-context twin generalises.
+  Revisit only through a memory trained on dense targets (the WM's future frames), never on hits alone.
+- **The entity layer at the arena (S4 arena test 2, runs/s4/lantern2/probe, 10-21 15:20-15:57; 4 builders 14:05-15:20; 24
+  bodies placed 400-675 units from the stake by the diag binary, 37 min, 7.9 course-h, 308 Luna calls)** - entity targets fixed
+  reaching and holding: 188 s/ch within 300 units (lantern 1: ~0), stake arrivals 52/ch, 95 pound-program firings, 29 s on top;
+  but hits 257/ch, deaths 44/ch; timing on vs off hits 261 vs 253/ch (p 0.81), deaths 39 vs 48 (p 0.37); 1 pound (no program
+  firing before it), 0 stars, Luna effect yes 9/303. Sheet post_b00_t00011999: placed beside the stake, bitten within 3 s; the
+  thinker's hop is too low for the ~205-unit top. Why: placement is inside the Chomp's reach and nothing predicts its lunge (E2
+  36.9 px = belief-cut twin 37.2). Revisit only with a memory that carries the opponent's phase.
 - **Per-cell opponent-motion target + timing search, tested with an arena reset (S4 lantern diagnostic, 10-21 10:30-13:30,
   24 bodies x 120 min, same weights timing on/off, zero paid tokens; runs/s4/lantern/RESULT.md)** - exposure 57.6 placements
   per course-hour (221x the proof run); the head locates movers in 30 min (error 1.79 -> 0.72, AUC 0.48 -> 0.78) then is
@@ -198,6 +223,8 @@ fleets (x2) lose bodies to Lakitu's opening dialog (no A on land): let experimen
   INVERTED on 15 held-out positives (02:25 checkpoint 0.43, CI crosses 0.5); hz_hit5 0.48 null; it sat in V's danger term all
   night. Why: open (a guess: 2-4 s after the chunk the hit is set by the opponent's timing, which the head does not condition
   on). Fix the target and sign and condition on the opponent before it re-enters the cost; test on the Chain Chomp's lunge.
+  CORRECTED 10-21 (O4): not inverted; the gate's raw-difference AUC was the artefact (logit pair 0.53, then 0.46 vs twin 0.50):
+  the horizon heads predict danger from the state, not from the chunk.
 - **The P2 world-model lineage for the S4 trainers (10-20 19:15-20:45, two trainers on cuda:1 for ~1.5 h)** - crl_P2 (S3 pv2,
   trained with remap-weight 0) had LOST in-context adaptation to unseen controller mappings: g_twin -0.49 [-0.70, -0.33], g_swap
   -0.04, while the remap lineage crl_M_s537703 keeps it (+0.18 [0.09, 0.26], +0.27 [0.15, 0.37]; 122 held-out onsets, 3 bodies;
@@ -342,6 +369,13 @@ fleets (x2) lose bodies to Lakitu's opening dialog (no A on land): let experimen
   teacher that cannot play hard real-time games.
 
 ## System 2 and VLMs
+- **The thinker as the player at the arena (S4 player, 591ddcd on worktree-wf_6a5ba560-c55-1, never merged; 10-21, one Opus
+  builder, stopped 16:15; 4-body 6-min smoke with local Qwen, runs/s4/player/smoke_local)** - couch/agent/tactic.py asked the
+  thinker at 1.5 Hz for wait/go/jump/strike/back/done from 2 frames + entity tracks as text + its last 3 outcomes: 49 decisions,
+  median 2.8 s (2.2-3.4) per answer against a 0.7 s decision period, 36 wait / 12 go, 5 failures; its reasons invented lore
+  ("waiting for the Chain Chomp to hit the post"). Rejected by rule before any full run (owner 16:15, AGENTS.md: the controller
+  never waits for the thinker; LLMs/VLMs are never in the real-time loop); as a player it failed before ("Cheap thinkers as the
+  player", 10-18/19).
 - **Route v2: the thinker's reflection removed two working waypoints (S4 n1 relaunch 20:57, 1 Sol call 54 s, meter 1% -> 1%)** -
   on gbR's logs (post_center pursued 179, confirmed 0, 14 deaths on it) Sol dropped the two intermediate waypoints and
   re-targeted the stake base; installed with no gate. Far-east share of course time 0.07-0.14 (v1, n1 windows 2-3; gbR 0.19) ->
@@ -617,6 +651,12 @@ fleets (x2) lose bodies to Lakitu's opening dialog (no A on land): let experimen
   hour vs 47 real, cutting every review window (10-05); an uncapped verify stage grew a workflow to 122 agents (09-01).
 
 ## Evaluation traps (false positives and false negatives)
+- **Underpowered frozen evals at the hard spot (S4 morning eval runs/s4/full/eval, 10-21 06:32-08:44, both 4090s 2.2 h; 7 evals
+  x 16 bodies x 25 min from power-on + 1 real-time eval of 8)** - 0.32-4.86 course-h per eval; 3 approaches to the stake zone in
+  all 8 (h0 2, rt_F_end 1); every primary "too few events (2, need 20)"; F_end's 1.8 hits/ch is 1 hit in 0.57 ch. Only the remap
+  readout (122 onsets) gave a claim. Why: from power-on most of 25 min is spent reaching the course, and the hard spot yields
+  0.2-0.4 approaches per course-hour, so 20 events need ~50-100 course-h per arm. Size an eval by the events its primary needs
+  before launching; if it cannot get them, read the long run's per-window curve against its twin instead.
 - **Leaky world-model gate** (10-15) — "rank the logged pad sequence first among shuffled / other-env / constant" passed
   for every model: pads resampled each tick from the frame read out the future. Clean tests (first decision only, or the
   actor's alternative at the same belief) gave 60-69% vs 49-51%. Only randomly forced pads test consequences.
