@@ -30,6 +30,7 @@ def main():
     ap.add_argument("--stores", default="")
     ap.add_argument("--remap-share", type=float, default=0.0, help="share of windows drawn whole inside one remapped controller segment (maps.bin map > 0); held-out maps are never drawn")
     ap.add_argument("--store-weight", default="", help="NAME=FACTOR,... multiplies the draw probability of stores whose path contains /NAME/")
+    ap.add_argument("--blind", type=float, default=0.5, help="share of windows whose last 1-30 frames are masked (pads kept): the state must predict from memory and its own actions")
     a = ap.parse_args()
     out, dev = Path(a.out), torch.device(a.dev)
     out.mkdir(parents=True, exist_ok=True)
@@ -42,7 +43,7 @@ def main():
     w = lambda **r: (log.write(json.dumps(r) + "\n"), log.flush())
     roots = [Path(x) for x in a.stores.split(",")] if a.stores else stores()
     t0 = time.time()
-    data = Data(roots, A=a.anchors, seed=a.seed, threads=a.threads, remap=a.remap_share, weight=sw, log=lambda s: w(event="skip", why=s))
+    data = Data(roots, A=a.anchors, seed=a.seed, threads=a.threads, remap=a.remap_share, weight=sw, blind=a.blind, log=lambda s: w(event="skip", why=s))
     w(event="data", seconds=round(time.time() - t0, 1), **data.info())
     lin = []
     for k in kinds:
@@ -52,12 +53,13 @@ def main():
         ck, step = out / f"{NAME[k]}.pt", 0
         if ck.exists():
             st = torch.load(ck, map_location="cpu", weights_only=False)
-            m.load_state_dict(st["model"])
+            m.load_state_dict(st["model"], strict=False)
+            st["opt"]["param_groups"][0]["params"] = list(range(len(list(m.parameters()))))
             opt.load_state_dict(st["opt"])
             step = st["step"]
         lin.append({"kind": k, "name": NAME[k], "m": m, "opt": opt, "ck": ck, "ema": {}})
     step = max(0, min(torch.load(x["ck"], map_location="cpu", weights_only=False)["step"] for x in lin) if all(x["ck"].exists() for x in lin) else 0)
-    w(event="start", time=time.time(), step=step, kinds=kinds, dev=a.dev, batch=a.batch, anchors=a.anchors, remap_share=a.remap_share, store_weight=sw, params={x["name"]: sum(p.numel() for p in x["m"].parameters()) for x in lin})
+    w(event="start", time=time.time(), step=step, kinds=kinds, dev=a.dev, batch=a.batch, anchors=a.anchors, remap_share=a.remap_share, store_weight=sw, blind=a.blind, params={x["name"]: sum(p.numel() for p in x["m"].parameters()) for x in lin})
     q = data.stream(a.batch)
     stop = out / f"STOP_{tag}"
     gen = torch.Generator(device=dev).manual_seed(a.seed + 1)
