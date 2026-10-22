@@ -103,7 +103,7 @@ class Practice:
         (self.run / "practice" / "shots").mkdir(parents=True, exist_ok=True)
         self.rng, self.goal, self.mtime, self.tick = np.random.default_rng(seed + 53), None, None, 0
         self.mode, self.since, self.seen, self.cool, self.boxat = np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.full(n, -10 ** 9)
-        self.box, self.cur, self.wins, self.blind, self.done = [None] * n, [None] * n, np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool)
+        self.box, self.cur, self.wins, self.blind, self.fails, self.done = [None] * n, [None] * n, np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool)
         self.hist, self.tries, self.queue, self.wait, self.marks, self.counts = {}, {}, [], {}, [], collections.Counter()
         state = self.run / "practice" / "state.json"
         if state.exists():
@@ -165,6 +165,7 @@ class Practice:
                 if self.mode[i] != IDLE:
                     self.off(i, "death" if dead[i] else "left" if not inside[i] else "withdrawn")
                 self.done[i] &= g is not None and not dead[i] and bool(inside[i])
+                self.fails[i] *= g is not None and not dead[i] and bool(inside[i])
                 continue
             e = None if ent is None else ent[i]
             b = None if e is None else pick(e, g["entity"])
@@ -275,6 +276,7 @@ class Practice:
                 self.marks.append((i, max(self.tick - r["ticks"][-1], 0)))
                 self.wins[i] += mine
             self.blind[i] = self.blind[i] + 1 if verdict == "invisible" else 0
+            self.fails[i] *= verdict in ("invisible", "none")
             self.event(r, verdict, visible=a.get("visible"), miss=miss, said=seen, wins=int(self.wins[i]), late=not mine)
             self.save()
             if not mine:
@@ -288,7 +290,7 @@ class Practice:
                     fh.write(json.dumps({"tick": int(self.tick), "env": int(i), "kind": "practice_done", "spot": r["spot"], "wins": int(self.wins[i]), "tries": self.tries[r["key"]]}) + "\n")
             elif self.blind[i] >= BLIND:
                 self.off(i, "invisible")
-                self.cool[i] = self.tick + COOL
+                self.cool[i], self.fails[i] = self.tick + COOL * 2 ** min(self.fails[i], 4), self.fails[i] + 1
             else:
                 self.mode[i], self.since[i] = APPROACH, self.tick
 

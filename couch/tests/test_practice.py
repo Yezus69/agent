@@ -182,9 +182,11 @@ def test_far_or_unverified_entity_does_not_engage_and_a_blind_judge_disengages(t
     assert play(pr, tmp_path, 30, feet0=(160.0, 239.0 + 400.0)) == []
     (tmp_path / "z").mkdir()
     pr, _ = world(tmp_path / "z", lambda r: {"visible": False, "seen": "no post", "landed": False, "miss": "unknown"})
-    acts = play(pr, tmp_path / "z", 150)
-    v = [r["verdict"] for r in events(tmp_path / "z")]
-    assert v == ["invisible", "invisible"] and pr.mode[0] == IDLE and pr.cool[0] > 100 and pr.hist["0:3:on_top"] == []
+    acts = play(pr, tmp_path / "z", 1400)
+    ev = events(tmp_path / "z")
+    v = [r["verdict"] for r in ev]
+    assert v == ["invisible"] * 4 and pr.mode[0] == IDLE and pr.hist["0:3:on_top"] == [] and pr.fails[0] == 2
+    assert ev[2]["t0"] - ev[1]["tick"] >= 600 and pr.cool[0] - ev[3]["seen"] == 1200
 
 
 def test_handoff_runs_the_entity_waypoint_program_and_advances_the_chain(tmp_path):
