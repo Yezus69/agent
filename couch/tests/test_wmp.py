@@ -4,6 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 
 from couch.agent.crl import Source
@@ -43,9 +44,9 @@ def synth(root, seed=0, spots=False):
     return root / "store"
 
 
-def tiny():
+def tiny(recur=0):
     torch.manual_seed(0)
-    return WM(d=32, slots=4, layers=1, heads=2).eval(), Policy(FACT, d=32, w=32)
+    return WM(d=32, slots=4, layers=1, heads=2, recur=recur).eval(), Policy(FACT, d=32, w=32)
 
 
 def test_td_target_equals_the_monte_carlo_value_on_two_chunks():
@@ -114,10 +115,11 @@ def test_actor_shapes_sample_logp_and_save(tmp_path):
     assert q.p_dh == 0.3 and q.events == [1, 2, 0, 0] and q.wm_path == "x.pt" and q.step == 9 and torch.equal(q.actor.out.weight, pol.actor.out.weight)
 
 
-def test_roll_matches_the_world_model_heads_and_cost_shapes(tmp_path):
+@pytest.mark.parametrize("recur", [0, 1])
+def test_roll_matches_the_world_model_heads_and_cost_shapes(tmp_path, recur):
     root = synth(tmp_path / "r")
     s = prep(Source(root))
-    wm, pol = tiny()
+    wm, pol = tiny(recur)
     torch.nn.init.normal_(wm.rd.weight, std=0.05)
     rows = [window(s, b, 30 + b, np.array([40, 149])) for b in range(2)]
     bt = {k: torch.from_numpy(np.stack([r[k] for r in rows])) for k in rows[0]}
@@ -125,7 +127,8 @@ def test_roll_matches_the_world_model_heads_and_cost_shapes(tmp_path):
         o = wm(bt)
         mem, fut = wm.state(bt)
         hz, fo, out = roll(wm, mem.flatten(0, 1), fut.flatten(0, 1)[:, None], list(KS))
-    assert hz.shape == (4, 1, len(KS), 64) and fo.shape == (2, 4, 1, len(KS), 5)
+        cut = roll(wm, torch.cat([mem[:, :, :-1], torch.zeros_like(mem[:, :, -1:])], 2).flatten(0, 1), fut.flatten(0, 1)[:, None], list(KS))[1]
+    assert mem.shape[2] == 6 + recur and not torch.allclose(cut, fo, atol=1e-4) and hz.shape == (4, 1, len(KS), 64) and fo.shape == (2, 4, 1, len(KS), 5)
     assert torch.allclose(fo[:, :, 0].permute(1, 0, 2, 3), o["foot"].flatten(0, 1), atol=1e-5) and torch.allclose(out[:, :, 0].permute(1, 0, 2, 3), o["out"].flatten(0, 1), atol=1e-5)
     cand = torch.randint(0, 2, (4, 5, H, 9))
     cand[..., 0] = torch.randint(0, 25, (4, 5, H))
@@ -179,7 +182,8 @@ def test_moments_sample_before_events_at_experiments_thinker_spots_and_flags_in_
     assert abs(dr["thinker"] - 0.5) < 0.04 and dr["forced"] == dr["flag"] == 0 and dr["uniform"] < 0.01
 
 
-def test_the_trainer_learns_the_td_critic_and_curiosity_zero_is_bitwise_unchanged(tmp_path):
+@pytest.mark.parametrize("recur", [0, 1])
+def test_the_trainer_learns_the_td_critic_and_curiosity_zero_is_bitwise_unchanged(tmp_path, recur):
     for i in range(2):
         synth(tmp_path / f"r{i}", seed=i)
     d = Data([tmp_path / f"r{i}" / "store" for i in range(2)], A=3, threads=2)
@@ -190,7 +194,7 @@ def test_the_trainer_learns_the_td_critic_and_curiosity_zero_is_bitwise_unchange
     spec = importlib.util.spec_from_file_location("wm_policy", Path(__file__).resolve().parents[2] / "scripts/wm_policy.py")
     wp = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(wp)
-    wm, pol = tiny()
+    wm, pol = tiny(recur)
     for p in wm.parameters():
         p.requires_grad_(False)
     pol.p_dh, pol.p_md, pol.t_ms, pol.events = 0.3, 0.1, None, [1, 5, 0, 0]
@@ -242,8 +246,9 @@ def test_curiosity_zero_cost_is_bitwise_the_old_cost_and_the_bonus_is_safe_disag
     assert torch.allclose(i1["cur"], u * torch.minimum((1 - w[0, ..., 0]) * (1 - w[0, ..., 1]), (1 - w[1, ..., 0]) * (1 - w[1, ..., 1])))
 
 
-def test_belief_ring_marks_and_current_frame():
-    wm, _ = tiny()
+@pytest.mark.parametrize("recur", [0, 1])
+def test_belief_ring_marks_and_current_frame(recur):
+    wm, _ = tiny(recur)
     b = Belief(3, FACT, torch.device("cpu"), ctx=CTX)
     tok = lambda v: torch.full((3, 15, 20, 64), v, dtype=torch.int8)
     foot = torch.tensor([[100.0, 100.0, 1.0, 1.0, 0.0]]).expand(3, -1)
@@ -261,13 +266,14 @@ def test_belief_ring_marks_and_current_frame():
     oo = o[1:]
     x = wm.encode(torch.cat([b.tok[[0, 2]][:, oo], tok(9)[:2, None]], 1), torch.cat([b.pad[[0, 2]][:, oo], b.last[[0, 2], None]], 1), torch.cat([b.foot[[0, 2]][:, oo], foot[:2, None]], 1),
                   torch.cat([b.ev[[0, 2]][:, oo], b.now[[0, 2], None]], 1), torch.cat([b.ent[[0, 2]][:, oo], torch.zeros(2, 1, 8, 11)], 1))[:, -1]
-    assert m.shape == (2, 6, 32) and torch.allclose(m, x, atol=1e-5) and b.last[0, 0] == 4
+    assert m.shape == (2, 6 + recur, 32) and torch.allclose(m, x, atol=1e-5) and b.last[0, 0] == 4
 
 
-def test_world_model_arm_proposes_flags_prop_replays_exactly_and_holds(tmp_path):
+@pytest.mark.parametrize("recur", [0, 1])
+def test_world_model_arm_proposes_flags_prop_replays_exactly_and_holds(tmp_path, recur):
     torch.manual_seed(0)
     n, S, K = 4, 96, 8
-    wm, pol = tiny()
+    wm, pol = tiny(recur)
     pol.p_dh, pol.p_md, pol.t_ms, pol.events = 0.3, 0.1, None, [1, 5, 0, 0]
     pol.save(tmp_path / "wmp.pt")
     sc = Scorer(n, FACT, BUTTONS, ("A", "B", "Z"), tmp_path, seed=5, xp=0.0, prop=K, wm=wm, wpol=pol, wpath=tmp_path / "wmp.pt", warm=np.arange(n) % 2 == 0, timing=("M",))
@@ -303,7 +309,8 @@ def test_world_model_arm_proposes_flags_prop_replays_exactly_and_holds(tmp_path)
     assert sc.wmp.len == 12 and (sc.wmp.ev[1, sc.wmp.order()[-12:], 0] == 1).all()
 
 
-def test_drive_plays_the_world_model_arm_end_to_end(monkeypatch, tmp_path):
+@pytest.mark.parametrize("recur", [0, 1])
+def test_drive_plays_the_world_model_arm_end_to_end(monkeypatch, tmp_path, recur):
     import sys
     import types
 
@@ -313,7 +320,7 @@ def test_drive_plays_the_world_model_arm_end_to_end(monkeypatch, tmp_path):
     mod = types.ModuleType("couch.agent.trigger")
     mod.features = lambda foot3, fhist, target, tage, tok3: torch.zeros(len(tok3), 4)
     monkeypatch.setitem(sys.modules, "couch.agent.trigger", mod)
-    wm, pol = tiny()
+    wm, pol = tiny(recur)
     pol.p_dh, pol.p_md, pol.t_ms, pol.events = 0.3, 0.1, None, [1, 5, 0, 0]
     pol.save(tmp_path / "wmp.pt")
     sc = Scorer(2, FACT, BUTTONS, ("A", "B", "Z"), tmp_path, seed=1, xp=0.0, prop=8, wm=wm, wpol=pol, wpath=tmp_path / "wmp.pt", warm=np.array([True, False]), timing=("M",))
