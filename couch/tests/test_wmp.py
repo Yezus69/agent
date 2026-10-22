@@ -338,3 +338,16 @@ def test_drive_plays_the_world_model_arm_end_to_end(monkeypatch, tmp_path, recur
     assert ((rows["flag"][planned[:, 0], 0] & PROP) > 0).all() and not (rows["flag"][:, 1] & PROP).any() and sc.wmp.len == len(rows)
     log = [json.loads(x) for x in open(tmp_path / "experiments.jsonl")]
     assert log[0]["kind"] == "wm" and log[0]["bodies"] == [0]
+
+
+def test_a_placed_hold_pays_its_ticks_in_the_goal_cost_and_not_in_the_harm():
+    wm, pol = tiny()
+    torch.manual_seed(1)
+    mem, cand = torch.randn(2, 6, 32), torch.randint(0, 2, (2, 1, H, 9))
+    cand[..., 0] = torch.randint(0, 25, (2, 1, H))
+    pads = place(cand.expand(-1, 2, -1, -1), torch.tensor([[30, 30]]).expand(2, -1), 50, FACT)
+    P, f, g = torch.tensor([[1800.0, 540.0, -540.0, 0.0]]).expand(2, -1), torch.full((2, 2), 100.0), torch.full((2, 2), 150.0)
+    with torch.no_grad():
+        c, _ = cost(wm, pol, mem, pads, f, g, torch.ones(2), P, 50, 3.0, dl=torch.tensor([[0, 30]]))
+        h, _ = cost(wm, pol, mem, pads, f, g, torch.zeros(2), P, 50, 3.0, dl=torch.tensor([[0, 30]]))
+    assert torch.allclose(c[:, 1] - c[:, 0], torch.tensor(90.0)) and torch.equal(h[:, 0], h[:, 1])

@@ -235,7 +235,7 @@ class Scorer:
         self.stats |= {"risk_plans": 0} if {"V", "W"} & set(arms) else {}
         self.prop, self.phead, self.ptwin, self.pon, self.pchunk = prop, phead, ptwin, np.zeros(n, bool), [None] * n
         self.parm = ["M" if self.arm[i] == "M" else ("T" if ptwin is not None and i % 2 else "P") if phead is not None else ("W" if self.arm[i] == "W" else "V") for i in range(n)]
-        self.tarms, self.tk, self.tmargin, self.tterms, self.hc, self.hd, self.tw, self.trows = set(timing), tk, tmargin, np.isin(np.arange(4), tterms).astype(np.float32), [None] * n, np.zeros(n, int), np.zeros(n, int), []
+        self.tarms, self.tk, self.tmargin, self.tterms, self.hc, self.hd, self.hg, self.tw, self.trows = set(timing), tk, tmargin, np.isin(np.arange(4), tterms).astype(np.float32), [None] * n, np.zeros(n, int), np.zeros(n, np.float32), np.zeros(n, int), []
         if self.tarms:
             self.stats |= {"timing_plans": 0, "timing_holds": 0, "timing_go": 0, "timing_wait_ticks": 0, "timing_broken": 0}
         self.ents, self.strike, self.ent, self.buttons, self.at = ents, strike, None, list(buttons), None
@@ -366,28 +366,26 @@ class Scorer:
         dflt = float(np.median(known)) if known else self.dret
         return np.array([PX * (self.ret[i] if self.ret[i] is not None else dflt) for i in ids], np.float32), known, dflt
 
-    def wcost(self, idx, tok3, foot3, futs, d, goals):
+    def wcost(self, idx, tok3, foot3, futs, d):
         J = [j for j, i in enumerate(idx) if self.arm[i] == "M"]
         if not J:
             return d
-        from couch.agent.wmp import cost
-        ids, dev = [idx[j] for j in J], d.device
-        jt = torch.as_tensor(J, device=dev)
-        P = torch.as_tensor(price(self.wpol, self.pd(ids)[0]), device=dev)
+        jt = torch.as_tensor(J, device=d.device)
         with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=futs.is_cuda):
-            c = cost(self.wm, self.wpol, self.wmem(ids, tok3[jt, -1], foot3[jt, -1]), futs[jt], foot3[jt, -1, :2].float(), self.waim(ids, goals[jt]), torch.ones(len(J), device=dev), P, H, self.plan.cost, self.wbeta)[0].float()
-        if self.plan.keep:
-            warm = torch.as_tensor([self.plan.best[i] is not None for i in ids], device=dev)
-            c[:, -1] = torch.where(warm, c[:, -1] - self.plan.keep, c[:, -1])
-        d[jt] = c.to(d.dtype)
+            d[jt] = d[jt] + self.harm([idx[j] for j in J], tok3[jt, -1], foot3[jt, -1], futs[jt], H).to(d.dtype)
         self.stats["wm_plans"] += len(J)
         return d
 
-    def wdelayed(self, ids, tok, foot, cand, dl, goals, P):
-        from couch.agent.wmp import cost, place
+    def harm(self, ids, tok, foot, pads, kend, dl=0):
+        from couch.agent.wmp import cost
+        dev, f = pads.device, foot[:, :2].float()
+        P = torch.as_tensor(price(self.wpol, self.pd(ids)[0]) * self.tterms, device=dev)
+        return cost(self.wm, self.wpol, self.wmem(ids, tok, foot), pads, f, f, torch.zeros(len(ids), device=dev), P, kend, self.plan.cost, self.wbeta, dl=dl)[0].float()
+
+    def wdelayed(self, ids, tok, foot, cand, dl, g0):
+        from couch.agent.wmp import place
         kend = torch.as_tensor([min(k for k in KSW if k >= x) for x in range(int(dl.max()) + H + 1)], device=dl.device)[dl + H]
-        pads = place(cand, dl, int(kend.max()), self.factors)
-        return cost(self.wm, self.wpol, self.wmem(ids, tok, foot), pads, foot[:, :2].float(), self.waim(ids, goals), torch.ones(len(ids), device=dl.device), P, kend, self.plan.cost, self.wbeta)[0]
+        return g0.float() + self.plan.cost * dl + self.harm(ids, tok, foot, place(cand, dl, int(kend.max()), self.factors), kend, dl)
 
     def E(self, ids, dev):
         return None if self.ent is None else torch.as_tensor(self.ent, dtype=torch.float32)[torch.as_tensor(np.asarray(ids), dtype=torch.long)].to(dev)
@@ -514,7 +512,7 @@ class Scorer:
         if self.model is not None:
             d = self.risk(idx, tok3, prev, foot3, futs, self.value(idx, tok3, prev, foot3, futs, self.crl(idx, tok3, prev, foot3, futs, d, goals), P))
         if self.wm is not None:
-            d = self.wcost(idx, tok3, foot3, futs, d, goals)
+            d = self.wcost(idx, tok3, foot3, futs, d)
         x = torch.cat([(goals - foot3[:, -1, :2]).norm(dim=-1, keepdim=True), ((foot3[:, -1, 2] > 0.5) & (foot3[:, -1, 3] > 0.5)).float()[:, None], goals], 1).cpu().numpy()
         for j, i in enumerate(idx):
             gap = x[j, 0]
@@ -559,15 +557,17 @@ class Scorer:
             m, ids, dev = None if arm == "M" else bel.model, [idx[j] for j in J], d.device
             jt = torch.as_tensor(J, device=dev)
             k = max(1, min(self.tk, d.shape[1]) // 2)
-            cand = futs[jt[:, None], torch.cat([g0[jt].argsort(-1)[:, :k], d[jt].argsort(-1)[:, :k]], 1)]
+            top = torch.cat([g0[jt].argsort(-1)[:, :k], d[jt].argsort(-1)[:, :k]], 1)
+            cand, gq = futs[jt[:, None], top], g0[jt[:, None], top]
             held = [self.hc[i] is not None for i in ids]
             if any(held):
                 cand = torch.cat([cand, torch.stack([self.hc[i] if self.hc[i] is not None else cand[q, 0] for q, i in enumerate(ids)])[:, None]], 1)
+                gq = torch.cat([gq, torch.as_tensor(self.hg[ids], device=dev, dtype=gq.dtype)[:, None]], 1)
             dl, ci = grid(cand.shape[1], self.hd[ids] if any(held) else None)
             dl, ci = dl.to(dev).expand(len(J), -1).contiguous(), ci.to(dev).expand(len(J), -1)
             with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=futs.is_cuda):
                 if arm == "M":
-                    c = self.wdelayed(ids, tok3[jt, -1], foot3[jt, -1], cand[torch.arange(len(J), device=dev)[:, None], ci], dl, goals[jt].float(), torch.as_tensor(price(self.wpol, self.pd(ids)[0]) * self.tterms, device=dev)).float()
+                    c = self.wdelayed(ids, tok3[jt, -1], foot3[jt, -1], cand[torch.arange(len(J), device=dev)[:, None], ci], dl, gq.gather(1, ci))
                 else:
                     b = bel.state(ids, dev)
                     s0 = m.start(emb(m, tok3[jt], prev[jt], foot3[jt], self.E(ids, dev)), b)
@@ -578,12 +578,13 @@ class Scorer:
                 c[:, -1] = torch.where(hm[:, 0], c[:, -1], float("inf"))
             best = c.argmin(-1)
             gain = (torch.where(dl == 0, c, float("inf")).min(-1).values - c.gather(1, best[:, None])[:, 0]).float().cpu().numpy()
-            bd, bc = dl.gather(1, best[:, None])[:, 0].cpu().numpy(), cand[torch.arange(len(J), device=dev), ci.gather(1, best[:, None])[:, 0]]
+            bi = ci.gather(1, best[:, None])[:, 0]
+            bd, bc, bg = dl.gather(1, best[:, None])[:, 0].cpu().numpy(), cand[torch.arange(len(J), device=dev), bi], gq.gather(1, bi[:, None])[:, 0].float().cpu().numpy()
             for q, (j, i) in enumerate(zip(J, ids)):
                 w = int(bd[q])
                 if w and (held[q] or gain[q] > self.tmargin):
                     sp = torch.as_tensor([self.factors[0] // 2] + [0] * (len(self.factors) - 1), device=dev, dtype=futs.dtype)
-                    futs[j, -1], d[j, -1], self.tw[i], self.hc[i] = torch.cat([sp.expand(w, -1), bc[q]])[:H], -float("inf"), w, bc[q].clone()
+                    futs[j, -1], d[j, -1], self.tw[i], self.hc[i], self.hg[i] = torch.cat([sp.expand(w, -1), bc[q]])[:H], -float("inf"), w, bc[q].clone(), bg[q]
                     if not held[q]:
                         self.stats["timing_holds"] += 1
                         self.log({"kind": "delay", "what": "wait", "env": int(i), "tick": int(self.tick), "d": w, "gain": round(float(gain[q]), 2), "arm": arm})

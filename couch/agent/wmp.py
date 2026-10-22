@@ -126,7 +126,7 @@ def place(cand, dl, T, factors):
     return torch.where(inside[..., None], got, neutral(factors, cand.device))
 
 
-def price_terms(wm, pol, mem, pads, foot0, goal, has, P, kend, tcost, ks=(5, 10, 20), ref=None):
+def price_terms(wm, pol, mem, pads, foot0, goal, has, P, kend, tcost, ks=(5, 10, 20), ref=None, dl=0):
     N, M, T = pads.shape[:3]
     kmax = int(kend.max()) if torch.is_tensor(kend) else int(kend)
     kk = [k for k in KS if k <= kmax]
@@ -137,7 +137,7 @@ def price_terms(wm, pol, mem, pads, foot0, goal, has, P, kend, tcost, ks=(5, 10,
     sel = torch.tensor([k in ks for k in kk], device=pads.device)[None, None] | (kt[None, None] > ks[-1])
     sel = sel & (kt[None, None] <= kend[..., None])
     dist = (foot0[None, :, None, None] + 60 * fo[..., :2] - goal[None, :, None, None]).norm(dim=-1)
-    near = torch.where(sel[None], dist + tcost * kt, float("inf")).min(-1).values
+    near = torch.where(sel[None], dist + tcost * kt, float("inf")).min(-1).values + tcost * torch.as_tensor(dl, device=pads.device)
     E = dist.shape[0]
     gc = (near + dist.gather(-1, je[None, ..., None].expand(E, N, M, 1))[..., 0]) * has.float()[None, :, None]
     p = torch.sigmoid(out.gather(-2, je[None, ..., None, None].expand(E, N, M, 1, 4))[..., 0, :])[..., ORDER]
@@ -156,8 +156,8 @@ def curious(info, P):
     return u * (1 - w[..., :2]).prod(-1).min(0).values
 
 
-def cost(wm, pol, mem, pads, foot0, goal, has, P, kend=H, tcost=3.0, beta=1.0, ref=None, curiosity=0.0):
-    c, info = price_terms(wm, pol, mem, pads, foot0, goal, has, P, kend, tcost, ref=ref)
+def cost(wm, pol, mem, pads, foot0, goal, has, P, kend=H, tcost=3.0, beta=1.0, ref=None, curiosity=0.0, dl=0):
+    c, info = price_terms(wm, pol, mem, pads, foot0, goal, has, P, kend, tcost, ref=ref, dl=dl)
     c = c.mean(0) + beta * info["dis"]
     if curiosity:
         info["cur"] = curious(info, P)
