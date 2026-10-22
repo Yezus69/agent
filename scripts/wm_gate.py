@@ -32,7 +32,7 @@ def steps(out, name):
 def pick(out, names):
     st = [steps(out, n) for n in names]
     common = set.intersection(*[set(s) for s in st]) if all(st) else set()
-    if common:
+    if common and all(max(s) - max(common) <= 2000 for s in st):
         S = max(common)
         return {n: s[S] for n, s in zip(names, st)}, S
     return {n: s[max(s)] for n, s in zip(names, st) if s}, None

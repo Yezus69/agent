@@ -134,3 +134,57 @@ def test_sensed_mask_follows_label_columns(tmp_path):
     s = prep(s)
     x = fetch(s, 2, 30, np.array([5]))
     assert s.evs[..., 0].sum() == 0 and s.evs[40, 2, 1] == 1 and x["sensed"].tolist() == [0, 1, 0, 0]
+
+
+def test_blind_interval_forces_memory_and_resumes_exactly(tmp_path):
+    root = run(tmp_path / "r")
+    s = prep(Source(root))
+    rows = [fetch(s, b, 20 + 3 * b, np.array([40, 100, 149])) for b in range(3)]
+    bt = {k: torch.from_numpy(np.stack([r[k] for r in rows])) for k in rows[0]}
+    m = small().eval()
+    with torch.no_grad():
+        o = m(bt)
+        sd = {k: v for k, v in m.state_dict().items() if k.split(".")[0] not in ("mtok", "bemb", "rd")}
+        m0 = small().eval()
+        m0.load_state_dict(sd, strict=False)
+        assert torch.allclose(o["foot"], m0(bt)["foot"], atol=1e-6) and torch.allclose(o["grid"], m0(bt)["grid"], atol=1e-6)
+        assert torch.allclose(m.rd(m.encode(bt["tok"], bt["pad"][:, :CTX], bt["foot"][:, :CTX], bt["ev"][:, :CTX], bt["ent"][:, :CTX])[:, -1].flatten(1)), m.encode(bt["tok"], bt["pad"][:, :CTX], bt["foot"][:, :CTX], bt["ev"][:, :CTX], bt["ent"][:, :CTX])[:, -1, -1], atol=1e-6)
+        bt["m"] = torch.tensor([0, 10, 60])
+        ob = m(bt)
+        for k in ("grid", "foot", "out", "ent"):
+            assert torch.allclose(o[k][0], ob[k][0], atol=1e-5) and torch.allclose(o[k][1, :2], ob[k][1, :2], atol=1e-5) and torch.allclose(o[k][2, :1], ob[k][2, :1], atol=1e-5)
+            assert not torch.allclose(o[k][1, 2], ob[k][1, 2], atol=1e-5) and not torch.allclose(o[k][2, 1:], ob[k][2, 1:], atol=1e-5)
+        bt6 = dict(bt)
+        bt6["tok"], bt6["ent"] = bt["tok"].clone(), bt["ent"].clone()
+        bt6["tok"][2, 90:], bt6["ent"][2, 90:] = 5, 0
+        assert torch.allclose(ob["grid"][2], m(bt6)["grid"][2], atol=1e-5) and torch.allclose(ob["ent"][2], m(bt6)["ent"][2], atol=1e-5)
+        t0 = small(mem=2).eval()
+        a, b = t0(bt), t0(dict(bt, m=torch.zeros(3, dtype=torch.int64)))
+        assert torch.allclose(a["foot"][0], b["foot"][0], atol=1e-6) and not torch.allclose(a["foot"][1, 2], b["foot"][1, 2], atol=1e-5)
+    m.train()
+    l = losses(m(bt), bt)
+    assert all(torch.isfinite(v) for v in l.values())
+    sum(l.values()).backward()
+    assert m.mtok.grad is not None and m.rd.weight.grad.abs().sum() > 0
+    opt = torch.optim.AdamW([p for n, p in m0.named_parameters() if n in sd], lr=1e-3)
+    l0 = losses(m0.train()(bt), bt)
+    sum(l0.values()).backward()
+    opt.step()
+    st = {"model": sd, "opt": opt.state_dict()}
+    m1 = small()
+    m1.load_state_dict(st["model"], strict=False)
+    opt1 = torch.optim.AdamW(m1.parameters(), lr=1e-3)
+    names = [n for n, _ in m1.named_parameters()]
+    old = [n for n in names if n in st["model"]]
+    st["opt"]["state"] = {names.index(old[i]): v for i, v in st["opt"]["state"].items()}
+    st["opt"]["param_groups"][0]["params"] = list(range(len(names)))
+    opt1.load_state_dict(st["opt"])
+    assert len(opt1.state) == len(opt.state) and all(opt1.state[p]["step"] == 1 and opt1.state[p]["exp_avg"].shape == p.shape for n, p in m1.named_parameters() if n in old)
+    assert all(p not in opt1.state for n, p in m1.named_parameters() if n not in old)
+    l1 = losses(m1.train()(bt), bt)
+    sum(l1.values()).backward()
+    opt1.step()
+    d = Data(stores(str(tmp_path)), A=3, threads=2, blind=0.5)
+    b8 = d.batch(16)
+    assert b8["m"].dtype == torch.int64 and (b8["m"] >= 0).all() and (b8["m"] <= 30).all() and (b8["m"] == 0).any() and (b8["m"] > 0).any()
+    assert all(x == 0 for x in Data(stores(str(tmp_path)), A=3, threads=2, blind=0.0).batch(4)["m"].tolist())

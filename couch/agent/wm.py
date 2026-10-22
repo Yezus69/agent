@@ -16,6 +16,7 @@ CTX, FUT = 150, 150
 L = CTX + FUT
 KS = (5, 10, 20, 30, 50, 100, 150)
 WARM = 20
+BLIND = 30
 SKIP = ("scratch", "build", "fixture", "smoke", "pytest", "test_", "cells")
 FACT = (25,) + (2,) * 8
 
@@ -33,6 +34,24 @@ def stores(root="/home/yezus/agent/runs", factors=FACT):
         if m.get("factors") == list(factors) and m.get("stride", 1) == 1 and tb.exists() and tb.stat().st_size >= (L + 2) * m["n"] * 19200:
             out.append(p.parent)
     return out
+
+
+def remapped(s):
+    if s.map is None or s.R < L + 2:
+        return np.zeros((0, 2), np.int64)
+    out, w = [], np.arange(1, s.R - L + 1)
+    for b in s.bodies:
+        ok = (s.map[w - 1, b] > 0) & (s.mseg[w - 1, b] == s.mseg[w + L - 1, b]) & (s.cont[w - 1, b] == s.cont[w + L - 1, b])
+        if s.bad is not None:
+            c = np.r_[0, np.cumsum(s.bad[:, b])]
+            ok &= c[w + L] == c[w - 1]
+        out.append(np.c_[w[ok], np.full(ok.sum(), b)])
+    return np.concatenate(out).astype(np.int64)
+
+
+def factor(root, weight):
+    r = "/" + str(root).strip("/") + "/"
+    return float(np.prod([f for k, f in weight.items() if "/" + k.strip("/") + "/" in r]))
 
 
 def prep(s):
@@ -84,8 +103,8 @@ def stack(rows):
 
 
 class Data:
-    def __init__(self, roots, A=6, xp=4.0, seed=0, threads=24, log=print):
-        self.src, self.skipped, self.A, self.lock = [], {}, A, threading.Lock()
+    def __init__(self, roots, A=6, xp=4.0, seed=0, threads=24, log=print, remap=0.0, weight=None, blind=0.5):
+        self.src, self.skipped, self.A, self.lock, self.remap, self.weight, self.blind = [], {}, A, threading.Lock(), remap, dict(weight or {}), blind
         for r in roots:
             try:
                 s = prep(Source(r))
@@ -98,17 +117,34 @@ class Data:
             fr, fb, _ = s.forced
             k = np.isin(fb, s.bodies) & (fr >= WARM + 1) & (fr + L < s.R)
             s.fx = np.c_[fr[k], fb[k]]
+            s.rx = remapped(s)
             self.src.append(s)
-        self.U = np.array([s.R * len(s.bodies) for s in self.src], np.float64)
-        self.Fn = np.array([len(s.fx) for s in self.src], np.float64)
+        self.f = np.array([factor(s.root, self.weight) for s in self.src], np.float64)
+        self.U = np.array([s.R * len(s.bodies) for s in self.src], np.float64) * self.f
+        self.Fn = np.array([len(s.fx) for s in self.src], np.float64) * self.f
+        self.Rn = np.array([len(s.rx) for s in self.src], np.float64) * self.f
         nu, nf = self.U.sum(), self.Fn.sum()
         self.pf = xp * nf / (nu + (xp - 1) * nf) if nf else 0.0
+        self.pr = remap if self.Rn.sum() else 0.0
         self.rng = np.random.default_rng(seed)
         self.pool = ThreadPoolExecutor(threads)
 
+    def mapped(self, s, b, w0):
+        return s.map is not None and s.map[w0 - 1, b] > 0
+
+    def shares(self, n=2000, seed=12345):
+        rng, c, m = np.random.default_rng(seed), np.zeros(len(self.src)), 0
+        for _ in range(n):
+            si, s, b, w0, _ = self.draw(rng)
+            c[si] += 1
+            m += self.mapped(s, b, w0)
+        return {str(self.src[i].root): round(c[i] / n, 4) for i in np.flatnonzero(c)}, round(m / n, 4)
+
     def info(self):
-        return {"stores": len(self.src), "frames": int(sum(s.R * s.n for s in self.src)), "train_frames": int(self.U.sum()), "forced": int(self.Fn.sum()), "p_forced": round(self.pf, 4),
-                "per_store": {str(s.root): {"rows": s.R, "n": s.n, "frames": s.R * s.n, "forced": len(s.fx), "sensed": s.sensed.tolist(), "ent": s.ent is not None, "maps": s.map is not None} for s in self.src},
+        sh, rm = self.shares() if self.src else ({}, 0.0)
+        return {"stores": len(self.src), "frames": int(sum(s.R * s.n for s in self.src)), "train_frames": int(self.U.sum()), "forced": int(self.Fn.sum()), "p_forced": round(self.pf, 4), "blind": self.blind,
+                "remap_share": self.remap, "p_remap": self.pr, "store_weight": self.weight, "remap_windows": int(sum(len(s.rx) for s in self.src)), "drawn_remapped": rm, "drawn_share": sh,
+                "per_store": {str(s.root): {"rows": s.R, "n": s.n, "frames": s.R * s.n, "forced": len(s.fx), "sensed": s.sensed.tolist(), "ent": s.ent is not None, "maps": s.map is not None, "remap": len(s.rx), "weight": float(f)} for s, f in zip(self.src, self.f)},
                 "skipped": self.skipped}
 
     def valid(self, s, b, w0):
@@ -117,6 +153,12 @@ class Data:
         return s.bad is None or not s.bad[w0 - 1:w0 + L, b].any()
 
     def draw(self, rng):
+        if self.pr and rng.random() < self.pr:
+            si = int(rng.choice(len(self.src), p=self.Rn / self.Rn.sum()))
+            s = self.src[si]
+            w0, b = (int(x) for x in s.rx[rng.integers(len(s.rx))])
+            pos = np.unique(np.r_[CTX - 1, rng.integers(WARM, CTX, self.A)])[:self.A]
+            return si, s, b, w0, np.sort(np.r_[pos, rng.integers(WARM, CTX, self.A - len(pos))])
         for _ in range(200):
             if rng.random() < self.pf:
                 si = int(rng.choice(len(self.src), p=self.Fn / self.Fn.sum()))
@@ -128,7 +170,7 @@ class Data:
                 si = int(rng.choice(len(self.src), p=self.U / self.U.sum()))
                 s = self.src[si]
                 b, w0, p = int(rng.choice(s.bodies)), int(rng.integers(1, s.R - L + 1)), CTX - 1
-            if self.valid(s, b, w0):
+            if self.valid(s, b, w0) and not (self.pr and self.mapped(s, b, w0)):
                 pos = np.unique(np.r_[p, CTX - 1, rng.integers(WARM, CTX, self.A)])[:self.A]
                 pos = np.sort(np.r_[pos, rng.integers(WARM, CTX, self.A - len(pos))])
                 return si, s, b, w0, pos
@@ -137,7 +179,8 @@ class Data:
     def one(self, seed):
         rng = np.random.default_rng(seed)
         si, s, b, w0, pos = self.draw(rng)
-        return fetch(s, b, w0, pos) | {"src": np.int64(si), "body": np.int64(b), "w0": np.int64(w0)}
+        m = int(rng.integers(1, BLIND + 1)) if self.blind and rng.random() < self.blind else 0
+        return fetch(s, b, w0, pos) | {"src": np.int64(si), "body": np.int64(b), "w0": np.int64(w0), "m": np.int64(m)}
 
     def batch(self, B):
         with self.lock:
@@ -177,9 +220,9 @@ class Dec(nn.Module):
         nn.init.zeros_(self.out.weight)
         nn.init.zeros_(self.out.bias)
 
-    def forward(self, x0, mem, z):
+    def forward(self, x0, mem, z, bq=None):
         N, K, D = z.shape
-        q = (self.qx(x0) + self.pos)[:, None] + z[:, :, None]
+        q = (self.qx(x0) + self.pos + (0 if bq is None else bq[:, None]))[:, None] + z[:, :, None]
         q = q.reshape(N * K, 300, D)
         m = torch.cat([mem[:, None].expand(-1, K, -1, -1), z[:, :, None]], 2).reshape(N * K, -1, D)
         hd = D // self.h
@@ -214,14 +257,24 @@ class WM(nn.Module):
         self.footh = nn.ModuleList(mlp(2 * d, d, 5) for _ in range(ens))
         self.outh = nn.ModuleList(mlp(2 * d, d, 4) for _ in range(ens))
         self.enth = nn.ModuleList(mlp(2 * d + ERAW, d, 3) for _ in range(ens))
+        self.mtok, self.bemb, self.rd = nn.Parameter(torch.randn(d) * 0.02), nn.Parameter(torch.randn(d) * 0.02), nn.Linear((slots + 2) * d, d)
+        nn.init.zeros_(self.rd.weight)
+        nn.init.zeros_(self.rd.bias)
+        with torch.no_grad():
+            self.rd.weight[:, -d:] = torch.eye(d)
 
-    def encode(self, tok, prev, foot, ev, ent):
+    def encode(self, tok, prev, foot, ev, ent, blind=None):
         N, T = tok.shape[:2]
         x = self.cell(decode(tok).reshape(N * T, 300, 64)) + self.cpos
+        fin = torch.isfinite(foot)
+        if blind is not None:
+            x = torch.where(blind.reshape(N * T, 1, 1), (self.mtok + self.cpos).to(x.dtype), x)
+            fin, ev, ent = fin & ~blind[..., None], ev * ~blind[..., None], ent * ~blind[..., None, None]
         q = self.sq.expand(N * T, -1, -1)
         sl = self.pn(self.pool(q, x, x, need_weights=False)[0] + q).view(N, T, self.S, -1)
-        fin = torch.isfinite(foot)
-        side = self.side(torch.cat([onehot(prev, self.factors).to(sl.dtype), torch.nan_to_num(foot).to(sl.dtype) / torch.tensor([320, 240, 1, 1, 1], device=foot.device, dtype=sl.dtype), fin.to(sl.dtype), ev.to(sl.dtype)], -1))
+        side = self.side(torch.cat([onehot(prev, self.factors).to(sl.dtype), (torch.nan_to_num(foot) * fin).to(sl.dtype) / torch.tensor([320, 240, 1, 1, 1], device=foot.device, dtype=sl.dtype), fin.to(sl.dtype), ev.to(sl.dtype)], -1))
+        if blind is not None:
+            side = side + blind[..., None].to(side.dtype) * self.bemb.to(side.dtype)
         en = self.entin(entfeat(ent)[0].flatten(-2).to(sl.dtype))
         z = torch.cat([side[:, :, None], en[:, :, None], sl], 2) + self.kind + self.tpos[:T, None]
         z = z.reshape(N, T * (self.S + 2), -1)
@@ -235,27 +288,31 @@ class WM(nn.Module):
             pad = pad[shuffle]
         B, A = pos.shape
         ar = torch.arange(B, device=pos.device)[:, None]
+        blind = None if bt.get("m") is None else torch.arange(CTX, device=pos.device)[None] >= (CTX - bt["m"])[:, None]
         if self.mem >= tok.shape[1]:
-            h = self.encode(tok, pad[:, :CTX], foot[:, :CTX], ev[:, :CTX], ent[:, :CTX])
+            h = self.encode(tok, pad[:, :CTX], foot[:, :CTX], ev[:, :CTX], ent[:, :CTX], blind)
             mem = h[ar, pos]
         else:
             idx = pos[..., None] + torch.arange(-self.mem + 1, 1, device=pos.device)
             idx = idx.clamp_min(0)
             g = lambda x: x[ar[..., None], idx].flatten(0, 1)
-            mem = self.encode(g(tok), g(pad[:, :CTX]), g(foot[:, :CTX]), g(ev[:, :CTX]), g(ent[:, :CTX]))[:, -1].view(B, A, self.S + 2, -1)
+            mem = self.encode(g(tok), g(pad[:, :CTX]), g(foot[:, :CTX]), g(ev[:, :CTX]), g(ent[:, :CTX]), None if blind is None else g(blind))[:, -1].view(B, A, self.S + 2, -1)
         fut = pad[ar[..., None], pos[..., None] + 1 + torch.arange(FUT, device=pos.device)]
         return mem, fut
 
-    def heads(self, mem, fut, x0, e0):
+    def heads(self, mem, fut, x0, e0, ba=None):
         B, A = mem.shape[:2]
-        h = mem[:, :, -1].flatten(0, 1)
+        h = self.rd(mem.flatten(0, 1).flatten(1))
         o = self.act(onehot(fut.flatten(0, 1), self.factors).to(h.dtype), torch.tanh(self.h0(h))[None].contiguous())[0]
         z = o[:, [k - 1 for k in KS]] + self.kemb.to(o.dtype)
         hz = torch.cat([h[:, None].expand(-1, len(KS), -1), z], -1)
-        x0 = decode(x0).reshape(B * A, 300, 64)
-        out = {"grid": torch.stack([x0[:, None] + d(x0.to(z.dtype), mem.flatten(0, 1), z) for d in self.dec], 1),
+        x0, e0, bq = decode(x0).reshape(B * A, 300, 64), e0.flatten(0, 1), None
+        if ba is not None:
+            keep = (~ba).flatten()
+            x0, e0, bq = x0 * keep[:, None, None], e0 * keep[:, None, None], (ba.flatten()[:, None] * self.bemb).to(z.dtype)
+        out = {"grid": torch.stack([x0[:, None] + d(x0.to(z.dtype), mem.flatten(0, 1), z, bq) for d in self.dec], 1),
                "foot": torch.stack([f(hz) for f in self.footh], 1), "out": torch.stack([f(hz) for f in self.outh], 1)}
-        er = entraw(e0.flatten(0, 1)).to(z.dtype)
+        er = entraw(e0).to(z.dtype)
         ehz = torch.cat([hz[:, :, None].expand(-1, -1, 8, -1), er[:, None].expand(-1, len(KS), -1, -1)], -1)
         out["ent"] = torch.stack([f(ehz) for f in self.enth], 1)
         return {k: v.view(B, A, *v.shape[1:]) for k, v in out.items()}
@@ -265,7 +322,8 @@ class WM(nn.Module):
         B, A = bt["pos"].shape
         ar = torch.arange(B, device=mem.device)[:, None]
         x0, e0 = bt["tok"][ar, bt["pos"]], bt["ent"][ar, bt["pos"]]
-        return self.heads(mem, f if fut is None else fut, x0, e0)
+        ba = None if bt.get("m") is None else bt["pos"] >= (CTX - bt["m"])[:, None]
+        return self.heads(mem, f if fut is None else fut, x0, e0, ba)
 
     def save(self, path, **extra):
         torch.save({"cfg": self.cfg, "model": self.state_dict()} | extra, path)
@@ -274,7 +332,7 @@ class WM(nn.Module):
     def load(cls, path, dev="cpu"):
         st = torch.load(path, map_location="cpu", weights_only=False)
         m = cls(**st["cfg"])
-        m.load_state_dict(st["model"])
+        m.load_state_dict(st["model"], strict=False)
         m.step = st.get("step", -1)
         return m.to(dev).eval()
 
@@ -311,7 +369,7 @@ def losses(o, bt):
     mo = bt["sensed"][:, None, None, None, :].expand(-1, A, E, len(KS), -1)
     lo = (F.binary_cross_entropy_with_logits(o["out"].float(), y[:, :, None].expand_as(o["out"]), reduction="none") * mo).sum() / mo.sum().clamp_min(1)
     e0, ek = bt["ent"][ar, pos], gather(bt["ent"], pos)
-    ok0 = (e0[..., 0] > 0) & (e0[..., 1] != 1) & (e0[..., 10] > 0)
+    ok0 = (e0[..., 0] > 0) & (e0[..., 1] != 1)
     same = (ek[..., None, :, 0] == e0[:, :, None, :, None, 0]) & (ek[..., None, :, 10] > 0) & (ek[..., None, :, 0] > 0)
     hit = same.any(-1) & ok0[:, :, None] & (gm[..., None] > 0)
     j = same.float().argmax(-1)
@@ -325,7 +383,7 @@ def losses(o, bt):
     return {"grid": lg, "foot": lxy, "vis": lv, "sup": ls, "out": lo, "ent": lexy, "ent_vis": lev}
 
 
-WEIGHT = {"grid": 4.0, "foot": 1.0, "vis": 0.25, "sup": 0.25, "out": 1.0, "ent": 0.5, "ent_vis": 0.25}
+WEIGHT = {"grid": 4.0, "foot": 1.0, "vis": 0.25, "sup": 0.25, "out": 1.0, "ent": 1.0, "ent_vis": 0.5}
 
 
 def twin(kind, factors=FACT):
