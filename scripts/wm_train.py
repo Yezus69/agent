@@ -63,7 +63,8 @@ def main():
     ap.add_argument("--blind", type=float, default=0.5, help="share of windows whose last 1-30 frames are masked (pads kept): the state must predict from memory and its own actions")
     ap.add_argument("--recur", type=int, default=0, help="1 adds the recurrent summary token (a GRU over the frames' final-layer tokens) to the state; an 18-token checkpoint resumes with rd zero-padded and the new parts fresh")
     ap.add_argument("--contrast", type=float, default=None, help="weight of the temporal InfoNCE head: the state plus the future pads must pick the true frame at t+k among the window's other targets and the batch's (0 = off); overrides contrast= in --weights")
-    ap.add_argument("--weights", default="", help="NAME=W,... overrides loss weights (grid foot vis sup out ent ent_vis contrast); the realised dict is in the start event")
+    ap.add_argument("--move", type=int, default=0, help="1 adds the move head: the camera-compensated displacement of the avatar at the store's flow horizons (y labels, px), from the state and the action GRU; an older checkpoint resumes with the head fresh")
+    ap.add_argument("--weights", default="", help="NAME=W,... overrides loss weights (grid foot vis sup out ent ent_vis move contrast); the realised dict is in the start event")
     a = ap.parse_args()
     wt = WEIGHT | {"contrast": 0.0}
     for k, v in (x.split("=") for x in a.weights.split(",") if x):
@@ -87,14 +88,14 @@ def main():
     lin = []
     for k in kinds:
         torch.manual_seed(a.seed)
-        m = twin(k, recur=a.recur).to(dev).train()
+        m = twin(k, recur=a.recur, move=a.move).to(dev).train()
         opt = torch.optim.AdamW(m.parameters(), lr=a.lr, weight_decay=0.05, betas=(0.9, 0.95))
         ck = out / f"{NAME[k]}.pt"
         if ck.exists():
             resume(m, opt, torch.load(ck, map_location="cpu", weights_only=False))
         lin.append({"kind": k, "name": NAME[k], "m": m, "opt": opt, "ck": ck, "ema": {}})
     step = max(0, min(torch.load(x["ck"], map_location="cpu", weights_only=False)["step"] for x in lin) if all(x["ck"].exists() for x in lin) else 0)
-    w(event="start", time=time.time(), step=step, kinds=kinds, dev=a.dev, batch=a.batch, anchors=a.anchors, remap_share=a.remap_share, store_weight=sw, blind=a.blind, recur=a.recur, contrast=wt["contrast"], weights=wt, params={x["name"]: sum(p.numel() for p in x["m"].parameters()) for x in lin})
+    w(event="start", time=time.time(), step=step, kinds=kinds, dev=a.dev, batch=a.batch, anchors=a.anchors, remap_share=a.remap_share, store_weight=sw, blind=a.blind, recur=a.recur, move=a.move, contrast=wt["contrast"], weights=wt, params={x["name"]: sum(p.numel() for p in x["m"].parameters()) for x in lin})
     data.rng = np.random.default_rng([a.seed, step])
     q = data.stream(a.batch)
     stop = out / f"STOP_{tag}"
