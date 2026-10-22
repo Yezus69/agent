@@ -27,12 +27,12 @@ def telem_top(run, R, n):
     return out
 
 
-def sense(s, target_id, rel):
+def sense(s, target_id, rel, conf=0.3):
     R = min(s.R, len(s.ent))
     keys = ("verified", "on", "held", "event", "prog", "near", "touching", "on_top")
     out = {k: np.zeros((R, s.n), np.float32 if k == "prog" else bool) for k in keys}
     for b in range(s.n):
-        r = relation(entarr(np.asarray(s.ent[:R, b])), target_id, rel, seg=s.seg[:R, b])
+        r = relation(entarr(np.asarray(s.ent[:R, b])), target_id, rel, seg=s.seg[:R, b], conf=conf)
         for k in keys:
             out[k][:, b] = r[k]
     return out
@@ -57,7 +57,7 @@ def labels(a):
     for run in a.runs.split(","):
         s = Source(Path(run) / "store")
         R = min(s.R, len(s.ent))
-        f = sense(s, a.target, a.relation)
+        f = sense(s, a.target, a.relation, a.rel_conf)
         top = telem_top(run, R, s.n)
         bh = R * s.n / 36000
         rng = np.random.default_rng(0)
@@ -141,8 +141,8 @@ def gate(a):
                 for n, pol in pols.items():
                     smp = pol.actor.sample(summary(mem), gfeat(f0, f0[:, :2], torch.zeros(B, device=dev)), prev, a.samples, gen=gen)
                     cand = torch.cat([ex[:, None], fo[:, None], smp], 1)
-                    P = torch.as_tensor(price(pol, np.full(B, PX * 60.0, np.float32)), device=dev)
-                    c, _ = cost(wm, pol, mem, cand, f0[:, :2], f0[:, :2], torch.zeros(B, device=dev), P, H, 3.0, 0.0)
+                    P = torch.as_tensor(price(pol, np.full(B, PX * 60.0, np.float32)) * np.array([1, 1, 1, 0], np.float32), device=dev)
+                    c, _ = cost(wm, pol, mem, cand, f0[:, :2], f0[:, :2], torch.zeros(B, device=dev), P, H, 3.0, 1.0)
                     qa = pol.critic(roll(wm, mem, cand, [H])[0][:, :, 0].float()).float()
                     held, prog, p50 = torch.sigmoid(qa[..., 4]), qa[..., 5] / RSC, torch.sigmoid(qa[..., 6])
                     top_i = 2 + c[:, 2:].float().argmin(1)
@@ -207,6 +207,7 @@ def main():
     ap.add_argument("--runs", default="/home/yezus/agent/runs/s4/lantern2/probe,/home/yezus/agent/runs/s4/wmfleet3/run")
     ap.add_argument("--target", type=int, default=3)
     ap.add_argument("--relation", default="on_top")
+    ap.add_argument("--rel-conf", type=float, default=0.3)
     ap.add_argument("--out", default="/home/yezus/agent/runs/s5/labels.json")
     ap.add_argument("--wm", default="/home/yezus/agent/runs/s5/wm.pt")
     ap.add_argument("--pols", default="", help="name=path@conf,... (a shuffled twin is named name_shuf)")
