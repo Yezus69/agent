@@ -114,6 +114,14 @@ estimates from commit and note dates. Telemetry was used only to score unless an
   ground error is 58% below both twins. Open: the moat holds 53% of experiment ticks; needs a longer horizon or state.
 
 ## Exploration and reward
+- **General relation reward on OWLv2 boxes (on_top the stake) priced in ticks, critic + shuffled twin (S5 stage A, 10-22 10:30-11:55,
+  offline, 2 x 60 min on cuda:1, runs/s5/STAGE_A.md)** - with the specified conf >= 0.3 the sense saw 0 of 1,215 real on-top ticks
+  (stake conf p50 0.24 when Mario is on it); at the detector's 0.2, event precision 0.051 (shuffled 0.007), recall 0.33; false on-tops
+  are Mario behind a close stake (2-D depth) or by stump-like objects 1,200-2,000 units away. Gate A (held-out, executed vs foreign
+  chunk): value pair vs twin +0.000 [-0.019, +0.017] (forced, 13 positives), +0.007 [-0.031, +0.042] (all lantern2 rows, 135); the
+  actor's top chunk P(on_top <= 5 s) 0.004 vs logged 0.061: held priced at 264 (arena ticks) vs hit 550 / death 1,800 buys avoidance.
+  Why: box geometry is not a contact sense, and a cheap positive beside dense harm teaches timidity. Revisit with a depth-resolving
+  on-top sense gated >= 0.5 precision first, and the positive priced from power-on time, not arena placement.
 - **An effect "yes" on the thinker's exploratory experiment written as DEALT (S4 wmfleet3, 10-22 02:21-06:51, Sol effect judge,
   2,400 calls, 17.7M tokens)** - the experiment bridge_wrong_pit_exit_v8 pauses and selects Exit Course; Sol answered yes to the
   experiment's own expectation ("Exit Course selected, Mario back in the lobby": correct), and each yes wrote a DEALT bit: 20 of
