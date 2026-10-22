@@ -11,12 +11,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 
 from couch.agent.motor import H, Chunks
 from couch.agent.scorer import PX, price
 from couch.agent.wm import WM, Data, device, stores
-from couch.agent.wmp import ORDER, QK, Moments, Policy, cost, gfeat, roll, summary, tally
+from couch.agent.wmp import MIX, ORDER, QK, Moments, Policy, cost, gfeat, roll, summary, tally, tdloss
 
 
 def latest(path):
@@ -45,11 +44,14 @@ def goals(bt, pos, rng, dev):
 def step_losses(wm, pol, bt, a, rng, chunks, P, dev):
     pos = bt["pos"]
     B, A = pos.shape
-    ar = torch.arange(B, device=dev)[:, None]
+    ar, span, W = torch.arange(B, device=dev)[:, None], 1 + torch.arange(max(QK), device=dev), getattr(a, "curiosity", 0.0)
+    pb = pos + bt["qd"]
     with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=dev.type == "cuda"):
-        mem = wm.state(bt)[0].flatten(0, 1)
-        fut = bt["pad"][ar[..., None], pos[..., None] + 1 + torch.arange(max(QK), device=dev)].flatten(0, 1)
+        mm = wm.state(bt | {"pos": torch.cat([pos, pb], 1)})[0]
+        mem, memb = mm[:, :A].flatten(0, 1), mm[:, A:].flatten(0, 1)
+        fut = bt["pad"][ar[..., None], pos[..., None] + span].flatten(0, 1)
         hzq = roll(wm, mem, fut[:, None], QK)[0][:, 0]
+        hzb = roll(wm, memb, bt["pad"][ar[..., None], pb[..., None] + span].flatten(0, 1)[:, None], QK)[0][:, 0]
     s, N = summary(mem), B * A
     prev = bt["pad"][ar, pos].flatten(0, 1)
     logged = fut[:, :H]
@@ -59,7 +61,7 @@ def step_losses(wm, pol, bt, a, rng, chunks, P, dev):
     rnd = chunks.gseq(N, a.random, dev)
     cand = torch.cat([smp, logged[:, None], rnd], 1)
     with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=dev.type == "cuda"):
-        c, info = cost(wm, pol, mem, cand, f0[:, :2], g, has, P, H, a.tcost, a.beta, ref=a.samples)
+        c, info = cost(wm, pol, mem, cand, f0[:, :2], g, has, P, H, a.tcost, a.beta, ref=a.samples, curiosity=W)
         hza = roll(wm, mem, smp, [H])[0][:, :, 0]
     c = c.float()
     sd = c.std(1, keepdim=True) + 1.0
@@ -69,18 +71,21 @@ def step_losses(wm, pol, bt, a, rng, chunks, P, dev):
     l_im = -(trust * (w * lp).sum(1)).sum() / trust.sum().clamp_min(1e-6) / H
     lb, _ = pol.actor.logp(s, gh, prev, logged[:, None])
     l_bc = -lb.mean() / H
-    q = pol.critic(hzq.float())
-    m = (bt["qm"].flatten(0, 1)[..., None] * bt["sensed"].repeat_interleave(A, 0)[:, None]).expand_as(q)
-    l_q = (F.binary_cross_entropy_with_logits(q, bt["qy"].flatten(0, 1), reduction="none") * m).sum() / m.sum().clamp_min(1)
+    m = (bt["qm"].flatten(0, 1)[..., None] * bt["sensed"].repeat_interleave(A, 0)[:, None]).expand(-1, -1, 4)
+    l_q, q, y = tdloss(pol.critic, hzq.float(), hzb.float(), bt["qy"].flatten(0, 1), bt["qb"].flatten(0, 1), m)
     with torch.no_grad():
         qa, ql = torch.sigmoid(pol.critic(hza.float()))[..., ORDER], torch.sigmoid(q[:, QK.index(H)])[..., ORDER]
+        ym = lambda j: (y[..., j] * m[..., j]).sum() / m[..., j].sum().clamp_min(1)
     S = a.samples
     st = smp[..., 0]
     with torch.no_grad():
         met = {"c_actor": c[:, :S].mean(), "c_logged": c[:, S], "c_random": c[:, S + 1:].mean(), "best_actor": (c.argmin(1) < S).float().mean(), "ent": ent[:, :S].mean(), "trust": trust.mean(),
                "press": (smp[..., 1:] > 0).float().mean(), "press_logged": (logged[..., 1:] > 0).float().mean(), "switch_logged": (logged[:, 1:, 0] != logged[:, :-1, 0]).float().mean(), "cells": torch.tensor([float(len(torch.unique(x))) for x in st[:8].flatten(0, 1)]).mean(), "switch": (st[..., 1:] != st[..., :-1]).float().mean(),
                "div": (st[:, :, None] != st[:, None]).float().mean(), "p_hit": info["p"][..., 1].mean(), "p_death": info["p"][..., 0].mean(), "q_hit": torch.sigmoid(q[..., 0]).mean(), "gc": info["gc"].mean(),
-               "qa_ms": qa[..., 3].mean(), "ql_ms": ql[..., 3].mean(), "qa_hit": qa[..., 1].mean(), "ql_hit": ql[..., 1].mean(), "qa_death": qa[..., 0].mean(), "ql_death": ql[..., 0].mean(), "gc_actor": info["gc"][:, :S].mean(), "gc_logged": info["gc"][:, S].mean()}
+               "qa_ms": qa[..., 3].mean(), "ql_ms": ql[..., 3].mean(), "qa_hit": qa[..., 1].mean(), "ql_hit": ql[..., 1].mean(), "qa_death": qa[..., 0].mean(), "ql_death": ql[..., 0].mean(), "gc_actor": info["gc"][:, :S].mean(), "gc_logged": info["gc"][:, S].mean(),
+               "y_hit": ym(0), "y_death": ym(1), "y_ms": ym(3), "boot": (bt["qb"].flatten(0, 1) * m > 0).float().sum() / m.sum().clamp_min(1)}
+        if W:
+            met |= {"cur_actor": info["cur"][:, :S].mean(), "cur_logged": info["cur"][:, S].mean(), "cur_random": info["cur"][:, S + 1:].mean()}
     return {"im": l_im, "bc": l_bc, "q": l_q, "ent": ent[:, :S].mean()}, {k: float(v.mean()) for k, v in met.items()}
 
 
@@ -102,6 +107,9 @@ def main():
     ap.add_argument("--tau", type=float, default=0.5)
     ap.add_argument("--temp", type=float, default=1.0)
     ap.add_argument("--beta", type=float, default=1.0, help="pessimism: cost + beta * |ensemble disagreement|")
+    ap.add_argument("--curiosity", type=float, default=0.0, help="the actor's cost - W * the ensemble's foot/outcome disagreement (priced) where both members see little harm; the critic's target never sees it")
+    ap.add_argument("--nstep", type=int, default=2, help="chunks of sensed outcomes before the critic bootstraps from its own value at the remembered moment that many chunks later")
+    ap.add_argument("--mix", default=",".join(map(str, MIX)), help="practice-moment shares: before sensed events, forced/xp rows, thinker spots (experiment/program/effect), plan flags (commit/wait), uniform")
     ap.add_argument("--tcost", type=float, default=3.0)
     ap.add_argument("--ret", type=float, default=60.0, help="seconds a death costs (the scorer's default)")
     ap.add_argument("--ms-admit", default="", help="a file whose existence admits the measured milestone price (t_ms); until then t_ms is None and a milestone is priced like a death (scorer.price), so the actor does not chase an ungated milestone head")
@@ -123,7 +131,7 @@ def main():
     def index():
         t0 = time.time()
         d = Data(roots(), A=a.anchors, seed=a.seed, threads=a.threads, log=lambda s: w(event="skip", why=s))
-        mo = Moments(d, A=a.anchors, seed=a.seed, threads=a.threads)
+        mo = Moments(d, mix=[float(x) for x in a.mix.split(",")], A=a.anchors, seed=a.seed, threads=a.threads, n=a.nstep)
         st = tally(d.src)
         w(event="data", seconds=round(time.time() - t0, 1), stores=len(d.src), train_frames=int(d.U.sum()), moments=mo.info(), prices=st)
         return mo, st
