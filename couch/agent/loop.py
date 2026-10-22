@@ -23,7 +23,7 @@ SCHEMA = {"type": "object", "properties": {"target_visible": {"type": "boolean"}
                                            "marked": {"type": "boolean"}, "quadrant": {"type": "string", "enum": list(QUADS) + ["none"]}},
           "required": ["target_visible", "landed", "miss", "evidence_frame", "marked", "quadrant"], "additionalProperties": False}
 SHOTS, OFFSETS, LEAD, RING = (0, 3, 6, 10, 20), (0, 3, 6, 10), 6, 32
-ENEMY, CALM, STEP, NEARH, BACKH, BACKT, OVER, KEEP, SURE = 2, 5, 2.0, 2.0, 3.0, 15, 0.5, 30, 0.3
+ENEMY, CALM, STEP, NEARH, BACKH, BACKT, OVER, KEEP, SURE = 2, 5, 1.0, 2.0, 3.0, 15, 0.5, 30, 0.3
 VERIFY, RADIUS, KNOW, SAME, BLIND, EVERY, HOLDCAP, PAD, AIR = 2, 6.0, 0.85, 0.85, 2, 300, 300, 4, 2
 
 
@@ -97,9 +97,9 @@ class Loop:
         self.focus = int(p["entity"]) if p.get("entity") is not None else None
         (self.run / "loop.json").write_text(json.dumps({"share": 1.0 / max(1, int(p.get("until") or 1)), "focus": self.focus}))
         z = lambda v=0: np.full(n, v)
-        self.calm, self.enat, self.backat, self.last, self.air, self.up, self.visit, self.seen, self.blind = z(), z(-10 ** 9), z(-10 ** 9), z(-10 ** 9), z(), z(), z(), z(), z()
-        self.enemy, self.src, self.key, self.cur = [None] * n, [None] * n, [None] * n, [None] * n
-        self.dh, self.ring = [collections.deque(maxlen=CALM + 1) for _ in range(n)], [collections.deque(maxlen=RING) for _ in range(n)]
+        self.enat, self.backat, self.last, self.air, self.up, self.visit, self.seen, self.blind = z(-10 ** 9), z(-10 ** 9), z(-10 ** 9), z(), z(), z(), z(), z()
+        self.enemy, self.src, self.key, self.cur, self.speed = [None] * n, [None] * n, [None] * n, [None] * n, np.zeros(n)
+        self.dh, self.ring = [collections.deque(maxlen=CALM) for _ in range(n)], [collections.deque(maxlen=RING) for _ in range(n)]
         self.yes, self.no, self.came, self.was = [set() for _ in range(n)], [set() for _ in range(n)], [set() for _ in range(n)], [(False, False)] * n
         self.wins, self.ins, self.confirmed = [collections.Counter() for _ in range(n)], np.zeros(n, bool), np.zeros(n, bool)
         self.queue, self.wait, self.marks, self.counts, self.mem, self.tick = [], {}, [], collections.Counter(), [], 0
@@ -158,24 +158,30 @@ class Loop:
                 best = (b, s, key, False)
         return best
 
-    def threat(self, i, e, a):
-        ids, d = np.zeros(SLOTS), np.full(SLOTS, np.nan)
+    def threat(self, i, e, a, prev, c):
+        keys, sp = np.full(SLOTS, -1.0), np.zeros(SLOTS)
         if e is not None and a is not None:
             m = (e[:, CLS] == ENEMY) & (e[:, EVIS] > 0.5) & (e[:, EW] > 0) & (e[:, EH] > 0) & (e[:, ECONF] >= SURE)
             m &= np.array([cover(e[k, EX:EH + 1], a) <= OVER for k in range(len(e))])
-            ids[m], d[m] = e[m, ID], np.hypot(e[m, EX] - a[0], e[m, EY] - a[1])
+            born = np.rint(self.tick - e[:, EAGE])
+            keys = np.where(m, e[:, ID] * 1e6 + born, -1.0)
+            if prev is not None and c is not None:
+                same = m & (prev[:, ID] == e[:, ID]) & (np.rint(self.tick - 1 - prev[:, EAGE]) == born)
+                u = a[None, :2] - e[:, EX:EY + 1]
+                u = u / (np.linalg.norm(u, axis=1, keepdims=True) + 1e-6)
+                sp = np.where(same, ((e[:, EX:EY + 1] - c) * u).sum(1), 0.0)
             if m.any():
-                k = np.flatnonzero(m)[np.nanargmin(d[m])]
+                k = np.flatnonzero(m)[np.argmin(np.hypot(e[m, EX] - a[0], e[m, EY] - a[1]))]
                 self.enemy[i], self.enat[i] = e[k, EX:EY + 1].copy(), self.tick
-        self.dh[i].append((ids, d))
-        if len(self.dh[i]) <= CALM:
+        self.dh[i].append((keys, sp))
+        if len(self.dh[i]) < CALM or a is None:
             return None
-        oi, od = self.dh[i][0]
-        with np.errstate(invalid="ignore"):
-            toward = (ids == oi) & (ids > 0) & (d < od - STEP)
-        self.calm[i] = 0 if toward.any() else self.calm[i] + 1
-        close = [k for k in np.flatnonzero(toward) if gap(a, e[k, EX:EH + 1]) <= NEARH * a[3]]
-        return e[min(close, key=lambda k: d[k]), EX:EY + 1].copy() if close else None
+        tot = sum(np.where(k == keys, s, 0.0) for k, s in self.dh[i])
+        cnt = sum((k == keys).astype(int) for k, _ in self.dh[i])
+        close = [k for k in np.flatnonzero((keys >= 0) & (cnt == CALM) & (tot > STEP * a[3])) if gap(a, e[k, EX:EH + 1]) <= NEARH * a[3]]
+        k = max(close, key=lambda k: tot[k]) if close else None
+        self.speed[i] = 0.0 if k is None else tot[k] / a[3]
+        return None if k is None else e[k, EX:EY + 1].copy()
 
     def away(self, p, src, hw, ah):
         v = np.asarray(p, float) - np.asarray(src, float)
@@ -197,7 +203,7 @@ class Loop:
         self.was[i], self.air[i], self.seen[i], self.key[i], self.confirmed[i], self.blind[i] = (False, False), 0, 0, None, False, 0
         self.visit[i] += 1
 
-    def step(self, tick, ent, foot, frames, jpgs, tok, hurt, dead, ptr=None, gapx=None, has=None):
+    def step(self, tick, ent, foot, frames, jpgs, tok, hurt, dead, ptr=None, gapx=None, has=None, still=None):
         self.tick = tick
         out, fams = [None] * self.n, [None] * self.n
         self.heard(ptr)
@@ -210,14 +216,15 @@ class Loop:
             if dead[i]:
                 continue
             e = None if ent is None else np.asarray(ent[i], np.float32)
+            prev = self.ring[i][-1][2] if self.ring[i] and self.ring[i][-1][0] == tick - 1 else None
             self.ring[i].append((tick, jpgs[i], None if e is None else e.copy()))
             a, feet, ground = avatar(e, foot[i])
             p = feet if feet is not None else None if a is None else np.array([a[0], a[1] + a[3] / 2])
             ah = a[3] if a is not None else 24.0
-            near = self.threat(i, e, a)
+            near = self.threat(i, e, a, prev, None if still is None else still[i])
             if near is not None or (hurt[i] and tick - self.enat[i] <= KEEP):
                 if tick - self.backat[i] >= BACKT:
-                    self.log(i, "back", why="hit" if near is None else "approach", enemy=[round(float(x), 1) for x in (self.enemy[i] if near is None else near)])
+                    self.log(i, "back", why="hit" if near is None else "approach", enemy=[round(float(x), 1) for x in (self.enemy[i] if near is None else near)], speed=round(float(self.speed[i]), 2), inside=inside)
                 self.backat[i], self.src[i] = tick, self.enemy[i] if near is None else near
             if tick - self.backat[i] < BACKT and p is not None and self.src[i] is not None:
                 out[i] = ("back", *self.away(p, self.src[i], hw, ah), BACKT + 1)

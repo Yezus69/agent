@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from couch.agent.chain import EX, EY
 from couch.agent.motor import ATTEMPT_OK, BACK, DEALT, DEATH, ENTRY, EXIT, FADE, HIT, MILESTONE
 from couch.agent.novelty import jpeg
 from couch.agent.sense import HIT, outcome as cut
@@ -369,7 +370,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
     pads, hist = np.tile(start, (n, 1)), np.tile(start, (2, n, 1))
     remap = getattr(env, "remap", None)
     ahist = hist.copy()
-    tok3 = foot3 = ent = None
+    tok3 = foot3 = ent = ent0 = carried = None
     goal, has, close, left = torch.zeros(n, 2, device=dev), np.zeros(n, bool), np.zeros(n, int), np.zeros(n, int)
     psi, frame, lift, ring = torch.zeros(n, dyn.h0.out_features, device=dev), np.zeros(n, bool), np.zeros(n, bool), Ring(n, dev)
     gtok, gfoot = torch.zeros(n, 15, 20, 64, dtype=torch.int8, device=dev), torch.zeros(n, 5, device=dev)
@@ -460,14 +461,15 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                 f = foot(tok3, torch.from_numpy(frames).to(dev))
                 foot3 = f[:, None].repeat(1, 3, 1) if foot3 is None else torch.where(dm[:, None, None], f[:, None], torch.cat([foot3[:, 1:], f[:, None]], 1))
                 if ents is not None:
-                    ent = ents.step(frames, patches, tok, d)
+                    ent0, ent = ent, ents.step(frames, patches, tok, d)
                     if crl is not None:
                         crl.see(ent)
                     stats["tracks"], stats["ent_lag"] = float((ent[:, :, 10] > 0).sum(1).mean()), ents.stats["det_lag"]
                 prev = torch.as_tensor(hist.transpose(1, 0, 2), device=dev)
                 phys = torch.as_tensor(ahist.transpose(1, 0, 2), device=dev) if remap is not None else prev
-                moved, vis = flow.carry(torch.cat([goal[:, None], asks.pts, gk.pts, haz, qpt[:, None]], 1), tok3[:, 1], tok3[:, 2], phys)
-                goal, haz, qpt = moved[:, 0], moved[:, 601:609], moved[:, 609]
+                ec = torch.as_tensor(np.asarray(ent0, np.float32)[..., EX:EY + 1] if ent0 is not None else np.zeros((n, 8, 2), np.float32), device=dev)
+                moved, vis = flow.carry(torch.cat([goal[:, None], asks.pts, gk.pts, haz, qpt[:, None], ec], 1), tok3[:, 1], tok3[:, 2], phys)
+                goal, haz, qpt, carried = moved[:, 0], moved[:, 601:609], moved[:, 609], moved[:, 610:618]
                 still_cam = ((moved[:, 1:301] - asks.pts).norm(dim=-1).mean(1) < 1.0).cpu().numpy()
                 calm = np.where(still_cam, calm + 1, 0)
                 asks.update(moved[:, 1:301], vis[:, 1:301])
@@ -769,7 +771,8 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                             report(i,"the screen faded while this body was in a course; the verifier judged " + (f"that a star was collected: {info}" if yes else f"that no star was collected ({verdict}): {info}"))
                 fams = [None] * n
                 if loop is not None:
-                    acts, fams = loop.step(tick, ent, foot3[:, -1].float().cpu().numpy(), frames, jp, tok3[:, -1].cpu().numpy() if ent is not None else None, (sev & HIT) > 0 if sev is not None else np.zeros(n, bool), d, pointer, gap, has)
+                    sc = None if ent0 is None or carried is None else np.where((jump > 0.35)[:, None, None], np.nan, carried.float().cpu().numpy())
+                    acts, fams = loop.step(tick, ent, foot3[:, -1].float().cpu().numpy(), frames, jp, tok3[:, -1].cpu().numpy() if ent is not None else None, (sev & HIT) > 0 if sev is not None else np.zeros(n, bool), d, pointer, gap, has, sc)
                     for i, a in enumerate(acts):
                         if a is None:
                             continue

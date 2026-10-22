@@ -83,15 +83,17 @@ def scene(feet, post=True, enemy=None):
     return e
 
 
-def run(loop, ticks, feet=(200.0, 130.0), ptr=None, air=(), enemy=lambda t: None, hurt=(), post=True, t0=1):
-    outs = []
+def run(loop, ticks, feet=(200.0, 130.0), ptr=None, air=(), enemy=lambda t: None, hurt=(), post=True, t0=1, camera=False):
+    outs, last = [], None
     for t in range(t0, ticks):
         e = scene(feet, post, enemy(t))
-        e[0, 1, 8] = t
+        e[0, 1, 8], e[0, 2, 8] = t, t
         up = t in air
         foot = np.array([[feet[0], feet[1], 1, 0 if up else 1, 1 if up else 0]], np.float32)
-        out, fams = loop.step(t, e, foot, FRAME[None], [JPG], TOK[None], np.array([t in hurt]), np.array([False]), ptr, np.array([0.0]), np.array([True]))
+        still = (e if camera or last is None else last)[None, 0, :, 2:4]
+        out, fams = loop.step(t, e, foot, FRAME[None], [JPG], TOK[None], np.array([t in hurt]), np.array([False]), ptr, np.array([0.0]), np.array([True]), still)
         outs.append((t, out[0], fams[0]))
+        last = e
     return outs
 
 
@@ -107,20 +109,24 @@ def test_the_practice_goal_folds_into_its_waypoint_and_every_waypoint_has_a_rela
 
 def test_the_threat_term_backs_a_body_with_no_goal_away_from_an_approaching_enemy(tmp_path):
     loop = Loop(tmp_path, 1, chain(tmp_path), Judge(landed), FACTORS)
-    outs = run(loop, 20, feet=(160.0, 200.0), post=False, enemy=lambda t: (90.0 + 3 * t, 190.0))
+    outs = run(loop, 15, feet=(160.0, 200.0), post=False, enemy=lambda t: (40.0 + 8 * t, 190.0))
     back = [(t, o) for t, o, _ in outs if o is not None]
     assert back and all(o[0] == "back" and o[1] > 160 and o[3] > 1 for _, o in back) and back[0][0] == 6
+    still = Loop(tmp_path / "cam", 1, chain(tmp_path), Judge(landed), FACTORS)
+    assert all(o is None for _, o, _ in run(still, 15, feet=(160.0, 200.0), post=False, enemy=lambda t: (40.0 + 8 * t, 190.0), camera=True))
+    slow = Loop(tmp_path / "slow", 1, chain(tmp_path), Judge(landed), FACTORS)
+    assert all(o is None for _, o, _ in run(slow, 30, feet=(160.0, 200.0), post=False, enemy=lambda t: (90.0 + 2 * t, 190.0)))
     assert [r["kind"] for r in map(json.loads, open(tmp_path / "loop" / "log.jsonl"))] == ["back"]
-    calm = run(loop, 60, feet=(160.0, 200.0), post=False, enemy=lambda t: (200.0, 190.0), t0=20)
+    calm = run(loop, 60, feet=(160.0, 200.0), post=False, enemy=lambda t: (200.0, 190.0), t0=15)
     assert all(o is None for t, o, _ in calm if t >= 40)
 
 
 def test_a_box_on_the_avatar_itself_or_an_unsure_one_is_not_a_threat_and_a_sure_one_is(tmp_path):
-    for size, threat in (((14.0, 26.0, 0.8), False), ((40.0, 40.0, 0.25), False), ((40.0, 40.0, 0.8), True)):
+    for x0, size, threat in ((3.0, (14.0, 26.0, 0.8), False), (60.0, (40.0, 40.0, 0.25), False), (60.0, (40.0, 40.0, 0.8), True)):
         d = tmp_path / "_".join(map(str, size))
         d.mkdir()
         loop = Loop(d, 1, chain(d), Judge(landed), FACTORS)
-        outs = run(loop, 30, feet=(160.0, 200.0), post=False, enemy=lambda t: (160.0 + max(0.0, 3.0 - 0.5 * t), 188.0, *size))
+        outs = run(loop, 30, feet=(160.0, 200.0), post=False, enemy=lambda t: (160.0 + max(0.0, x0 - 8.0 * t), 188.0, *size))
         assert any(o is not None for _, o, _ in outs) == threat
 
 
@@ -250,7 +256,7 @@ def test_drive_plans_toward_the_loops_goals_with_the_programs_buttons_and_marks_
         def __init__(self):
             self.marks, self.confirmed, self.got = [], np.zeros(2, bool), []
 
-        def step(self, tick, ent, foot, frames, jpgs, tok, hurt, dead, ptr, gapx, has):
+        def step(self, tick, ent, foot, frames, jpgs, tok, hurt, dead, ptr, gapx, has, still):
             self.got.append((tick, len(jpgs), hurt.shape, has.copy()))
             out, fams = [None, None], [None, None]
             if 5 <= tick < 10:
