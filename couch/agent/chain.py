@@ -1065,7 +1065,7 @@ class ChainPointer:
             self.advance(i, "practice", self.k[i] == j - 1)
         w = self.wps[j]
         self.note("practice_handoff", i, wp=w["id"], program=w["pads"] is not None)
-        if w["pads"] is None:
+        if w["pads"] is None or self.judging(i):
             return None
         self.busy[i], self.asked[i] = self.tick + len(w["pads"]) + 2, self.tick
         self.fired(i, w["expect"], "program", w["id"], w["milestone"])
