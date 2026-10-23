@@ -1,4 +1,4 @@
-# Failed ideas (2026-07 to 2026-10-22)
+# Failed ideas (2026-07 to 2026-10-23)
 
 Every idea this project tried that did not work: what was tried, the measured result, the time it cost, why it failed,
 and what would have to change to revisit it. Read before proposing an idea; add an entry when a verdict lands; keep each
@@ -149,6 +149,32 @@ estimates from commit and note dates. Telemetry was used only to score unless an
   PCA-token view mean does not separate a wooden post from wooden signs, a refused track stays refused while the body walks up to
   it, and the per-body 600-tick budget blocks a fresh look on arrival. Revisit with symmetric thresholds (LOOP uses 0.85) and
   survival before identity.
+- **The always-on LOOP at a guarded goal object, 40 bodies from power-on (S5 run41, 10-22 21:44-03:54, 3ced738..3ca4617, 6 h fleet
+  + 6 h trainer on cuda:0, runs/s5/loop/RESULT41.md)** - 9 arrivals within 900 units of the post in 6 h (7 in the first 2 h; control
+  run40c 10 in 2 h), 3.9 s alive (body CI90 2.8-6.0) vs 6.7, 4/9 dead < 20 s vs 5/10, 0 attempt asks and 0 judged attempts at the
+  post, 0 successes; the trainer's relation events stayed 0 for 351k steps. Sheets: the body walks into the Chomp's lunge and is
+  bitten, knocked down or killed; it never jumps toward the post. Why: the threat term only backs off; nothing proposes approach-
+  and-jump at a guarded target, and a 3-5 s visit leaves no time for a confirmed identity plus an attempt look. Revisit with
+  engagement learned from outcomes (world-model practice from recorded visits), not a back-off rule.
+- **A judge's identity yes that re-routes the chain (the Loop's focus shortcut, S5 run41)** - Sol's identify looks confirmed 88
+  false objects (a cannon on a stone mound, brown blocks, signs near the start) vs the real post once; each yes let the chain skip
+  to the practice waypoint: 90 skips to stake_jump_base/post_center at 4.9-7.8k units (none < 2k), 692 timeouts there, and all 26
+  judged attempts (arm M) at false objects 5.8-8.8k units away. Astra flagged it before launch (run41_review risk 2; not applied,
+  design change). Why: one VLM yes on a 5-frame look is not grounding (look-alikes, 2-D depth), and letting it move the global goal
+  turns each false yes into minutes of travel to the wrong place. Revisit with identity precision measured offline on the stored
+  shots (>= 0.5 on the real post) and no chain skip from a track.
+- **Per-body coaching by the thinker every 15 min (S5 run41, 079b805, 24 Sol calls, 0.81M tokens, meter 3% -> 5% with the looks)** -
+  645 goals on 40 bodies (373 place, 272 waypoint), 245 confirmed coached arrivals, 2 coach_skip (by design); delivery 25/40 in the
+  course at 120 min vs the uncoached control run40c 28/40 (V-only 16/20 vs 28/40, exact p 0.54; expected >= 34/40); 76 coached
+  arrivals inside the course, none within 900 units of the post; no goal named the post. Why: its post and lost-lives sheets were
+  black in 24/24 and 23/24 calls (frames read from episode pieces flushed every 9,000 ticks, ~31 wall-min), so it coached from each
+  body's last 3 key frames: local unsticking (moat, painting, "leave the recess"), never the route to the goal. Revisit with sheets
+  that render (checked before each call) and a within-run control (--coach list).
+- **Arm M (WM-policy proposals, hot-reloaded) as the fleet's controller (S5 run41; S4 wmfleet3 before it)** - delivery 13/20 vs V
+  19/20 bodies (exact p 0.044; 9 vs 16 at 120 min, p 0.048), 0/20 bodies at the post vs 6/20 (p 0.02); M's course positions pile up
+  in the start area (median 7.3k units from the post vs V 5.3k). The second run in which M navigates worse (fleet3: W 0 stake
+  approaches vs C 4). Why: not measured (47f8248 kept dyn's goal cost; the WM prices harm and timing and proposes chunks; its
+  trainer had no goal signal). Revisit only after an offline gate of M's picks vs V's on held-out course rows.
 - **An effect "yes" on the thinker's exploratory experiment written as DEALT (S4 wmfleet3, 10-22 02:21-06:51, Sol effect judge,
   2,400 calls, 17.7M tokens)** - the experiment bridge_wrong_pit_exit_v8 pauses and selects Exit Course; Sol answered yes to the
   experiment's own expectation ("Exit Course selected, Mario back in the lobby": correct), and each yes wrote a DEALT bit: 20 of
@@ -721,6 +747,10 @@ only after it agrees with it on the planner's own pools (the WM foot cost ran ag
   hour vs 47 real, cutting every review window (10-05); an uncapped verify stage grew a workflow to 122 agents (09-01).
 
 ## Evaluation traps (false positives and false negatives)
+- **A kill that counts events which cannot produce its outcome** (S5 run41 watcher, 10-22 23:14) - the automated learning kill
+  ("0 successes after 50 judged") counted verdicts over ALL looks, mostly identify looks that can never write a success; it would
+  have stopped run41 at ~100 min with 0 attempt asks. Fixed mid-run (evaluation only, watch.py.orig kept). Count only the events
+  that can yield the outcome the rule waits for.
 - **A descriptive linear probe as a kill criterion (S4 G5 memory gate, since-lunge-onset bucket, 10-21/22)** - the L2-logistic
   probe (lambda chosen on train bodies) collapsed to the majority class (0.469, delta exactly 0) at hours 3, 5, 6 and 7 of the
   fresh lineage, between reads of +0.037 [+0.018, +0.059] (h2) and +0.052 [+0.047, +0.056] (h4); the pre-registered hour-3 rule
