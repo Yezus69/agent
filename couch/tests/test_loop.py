@@ -300,3 +300,13 @@ def test_the_trainer_resumes_a_policy_without_relation_heads_into_one_with_them(
     fresh = new.critic[-1].weight[4:].clone()
     wp.resume(new, opt, torch.load(tmp_path / "p.pt", weights_only=False))
     assert new.step == 77 and (new.critic[-1].weight[:4] == 0.5).all() and torch.equal(new.critic[-1].weight[4:], fresh) and new.critic[-1].bias[5] == 0 and not opt.state
+
+
+def test_an_unconfirmed_practice_object_ahead_of_the_chain_is_looked_at_and_a_yes_skips_the_chain_to_it(tmp_path):
+    judge = Judge(landed)
+    loop, ptr = Loop(tmp_path, 1, chain(tmp_path), judge, FACTORS), Ptr(chain(tmp_path), k=0)
+    outs = run(loop, 40, ptr=ptr)
+    assert [a["kind"] for a in judge.asked] == ["identify"] and "lands on the post top" in judge.asked[0]["text"]
+    r = events(tmp_path)
+    assert [(x["why"], x["wid"], x["k"], x["identity"]) for x in r] == [("arrive", "base", 1, True)]
+    assert ptr.got == [("goto", 0, 1)] and ptr.k[0] == 1 and all(o is None for t, o, _ in outs if t < 21)

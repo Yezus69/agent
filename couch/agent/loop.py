@@ -246,17 +246,19 @@ class Loop:
                 b, s, key, ok = self.target(i, e, a, tok[i] if tok is not None else None, eid)
                 if b is not None and (got is None or (ok and not got[4])):
                     got = (eid, b, s, key, ok)
-            if got is not None and got[0] != w["entity"] and got[4] and a is not None and gap(a, got[1]) <= RADIUS * max(got[1][2], got[1][3]):
+            if got is not None and got[0] != w["entity"]:
                 j = next((k for k in range(w["k"] + 1, len(ptr.wps)) if ptr.wps[k]["entity"] == got[0]), None)
-                if j is not None:
+                if j is not None and got[4] and a is not None and gap(a, got[1]) <= RADIUS * max(got[1][2], got[1][3]):
                     ptr.goto(i, j)
                     w = ptr.waypoint(i)
+                elif j is not None:
+                    w = ptr.wps[j] | {"k": j, "ahead": True}
             if got is not None and got[0] == w["entity"]:
                 eid, b, s, key, ok = got
                 self.seen[i] = self.seen[i] + 1 if self.key[i] == key else 1
                 self.key[i] = key
                 stable, reach = self.seen[i] >= VERIFY, a is not None and gap(a, b) <= RADIUS * max(b[2], b[3])
-                if ok and stable:
+                if ok and stable and not w.get("ahead"):
                     self.confirmed[i] = True
                     if out[i] is None:
                         out[i] = ("goal", *aim(b, w["on"]), 200)
