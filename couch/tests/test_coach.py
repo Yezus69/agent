@@ -184,3 +184,19 @@ def test_a_place_goal_ends_when_the_body_enters_the_course_and_an_entity_place_g
     sim.push(0, entry())
     run(ptr, sim, 700, 860)
     assert ptr.inside[0] and ptr.over[0] is None and ptr.k[0] == 0 and [r["why"] for r in log(tmp_path) if r["kind"] == "uncoach"] == ["entered"]
+
+
+def test_the_post_sheet_built_at_tick_1200_shows_frames_before_any_episode_piece_is_written(tmp_path):
+    rec = Recorder(tmp_path, 2, 0)
+    for t in range(0, 1201):
+        for i in range(2):
+            rec.add(i, t, "course", np.zeros(9, np.int8), cv2.imencode(".jpg", np.full((240, 320, 3), 40 + 80 * i + t % 50, np.uint8))[1].tobytes())
+    rec.saver.submit(lambda: None).result()
+    assert not list((tmp_path / "episodes").glob("*.npz")) and (tmp_path / "now" / "e01_open.npz").exists()
+    path = route.sheet(route.Film(tmp_path), {}, [{"env": 1, "t0": 700, "t1": 1150}, {"env": 0, "t0": 200, "t1": 1190}], {0: [], 1: []}, tmp_path / "sheet_post.jpg", "P", 450, tail=True)
+    img = cv2.imread(str(path))
+    tiles = [img[r * 208 + 16:(r + 1) * 208, c * 256:(c + 1) * 256] for r in range(2) for c in range(route.COLS)]
+    assert len(tiles) == 2 * route.COLS and min(t.mean() for t in tiles) > 20
+    rec.close(1, {"ticks": 1200})
+    rec.saver.submit(lambda: None).result()
+    assert list((tmp_path / "episodes").glob("e01_*.npz")) and not (tmp_path / "now" / "e01_open.npz").exists() and (tmp_path / "now" / "e00_open.npz").exists()

@@ -47,6 +47,9 @@ class Recorder:
             self.keys[i] = self.keys[i][-2:] + [(tick, jpg)]
             self.saver.submit(dump, self.now / f"e{i:02d}.npz", tick=np.array([t for t, _ in self.keys[i]], np.int32), jpg=np.frombuffer(b"".join(j for _, j in self.keys[i]), np.uint8),
                               off=np.cumsum([0] + [len(j) for _, j in self.keys[i]]))
+            rows = list(self.rows[i])
+            self.saver.submit(dump, self.now / f"e{i:02d}_open.npz", tick=np.array([r[0] for r in rows], np.int32), jpg=np.frombuffer(b"".join(r[2] for r in rows), np.uint8),
+                              off=np.cumsum([0] + [len(r[2]) for r in rows]))
         if i < self.film and tick % self.stride == 0:
             self.frames[i].append((tick, pad.copy(), jpg))
 
@@ -62,6 +65,7 @@ class Recorder:
              jpg=np.frombuffer(b"".join(jp), np.uint8), off=np.cumsum([0] + [len(x) for x in jp]), film_tick=np.array([r[0] for r in frames], np.int32),
              film_pad=np.array([r[1] for r in frames] or np.zeros((0, 0)), np.int8), film_jpg=np.frombuffer(b"".join(fj), np.uint8),
              film_off=np.cumsum([0] + [len(x) for x in fj]), outcome=np.array(json.dumps(outcome)))
+        (self.now / f"e{i:02d}_open.npz").unlink(missing_ok=True)
         for old in sorted(self.path.glob(f"e{i:02d}_?????.npz"))[:-self.keep]:
             old.unlink(missing_ok=True)
 

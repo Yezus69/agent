@@ -455,9 +455,11 @@ def spread(cands, k, key):
 class Film:
     def __init__(self, run):
         self.files, self.last = collections.defaultdict(list), (None, None)
-        for f in sorted(glob.glob(str(run / "episodes" / "e*_*.npz"))):
-            z = np.load(f)
-            t = z["tick"]
+        for f in sorted(glob.glob(str(run / "episodes" / "e*_*.npz"))) + sorted(glob.glob(str(run / "now" / "e*_open.npz"))) + sorted(glob.glob(str(run / "now" / "e[0-9][0-9].npz"))):
+            try:
+                t = np.load(f)["tick"]
+            except (OSError, ValueError, KeyError):
+                continue
             if len(t):
                 self.files[int(Path(f).name[1:3])].append((int(t[0]), int(t[-1]), f))
 
@@ -465,8 +467,11 @@ class Film:
         for t0, t1, f in self.files[b]:
             if t0 <= t <= t1 + 10:
                 if self.last[0] != f:
-                    z = np.load(f)
-                    self.last = (f, {k: z[k] for k in ("tick", "off", "jpg")})
+                    try:
+                        z = np.load(f)
+                        self.last = (f, {k: z[k] for k in ("tick", "off", "jpg")})
+                    except (OSError, ValueError, KeyError):
+                        continue
                 z = self.last[1]
                 ticks, k = z["tick"], int(np.searchsorted(z["tick"], t, side="right")) - 1
                 if k >= 0 and t - ticks[k] <= 10:
@@ -547,7 +552,8 @@ def build(a, run, here, since):
     (vdir / "prompt.txt").write_text(text)
     (vdir / "rows.json").write_text(json.dumps({"run": str(run), "since": since, "lost": lrows, "visits": prows, "n_lost": len(L), "n_visits": len(P), "table": tab, "bodies": B, "now": now}, indent=1))
     print(json.dumps({"v": v, "prompt_chars": len(text), "lost_lives": len(L), "lost_rows": len(lrows), "visits": len(P), "visit_rows": len(prows), "experiments_run": {k: sum(a["n"] for a in t.values()) for k, t in tab.items()},
-                      "bodies": n, "in_course": sum(b["inside"] for b in B), "no_progress": sum(b["stuck"] for b in B), "coached": sum(b["coach"] is not None for b in B), "sheets": [str(s) for s in sheets]}), flush=True)
+                      "bodies": n, "in_course": sum(b["inside"] for b in B), "no_progress": sum(b["stuck"] for b in B), "coached": sum(b["coach"] is not None for b in B), "sheets": [str(s) for s in sheets],
+                      "sheet_means": [round(float(cv2.imread(str(s)).mean()), 1) for s in sheets]}), flush=True)
     return {"v": v, "vdir": vdir, "chain": chain, "text": text, "sheets": sheets, "book": book, "tab": tab, "end": end, "ids": ids, "n": n}
 
 
