@@ -14,7 +14,7 @@ from crl_vgate import frows
 from couch.agent.crl import CRL, OUTCOMES, Source
 from couch.agent.motor import H
 from couch.agent.scorer import DELAYS, PX, ROW, delayed, grid, price
-from couch.agent.trigger import auc
+from couch.agent.scorer import auc
 
 NAMES = ("s4/full/run", "s4/n1", "s4/gbR")
 LONG = max(DELAYS) + H

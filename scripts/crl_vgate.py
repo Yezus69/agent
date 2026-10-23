@@ -16,7 +16,7 @@ from crl_gate import CTX, F_, RUNS, Run, chunks, fetch, held, stages
 from couch.agent.crl import CRL, DEATH, HIT, Source
 from couch.agent.motor import H, Chunks, Planner
 from couch.agent.scorer import ROW, Scorer, checksum, price, worth
-from couch.agent.trigger import auc
+from couch.agent.scorer import auc
 
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
 NAMES = ("s3/x1K", "s3/x3A", "s3/x3B", "s3/x3C", "s3/x3D", "s4/gbN", "s4/gbR", "s4/n1")

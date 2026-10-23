@@ -110,9 +110,9 @@ def test_luna_skip_timeout_and_log(tmp_path):
     assert cl.metered == 1
 
 
-def setup(tmp, luna=None, program0=False, near=0):
+def setup(tmp, luna=None, program0=False):
     ptr = make(tmp, n=1, program0=program0)
-    ptr.arrive, ptr.luna, ptr.near = Arrive(), luna, near
+    ptr.arrive, ptr.luna = Arrive(), luna
     ptr.inside[0], ptr.k[0], ptr.owner[0], ptr.frames = True, 0, CHAIN, np.zeros((1, 240, 320, 3), np.uint8)
     return ptr
 
@@ -176,57 +176,7 @@ def test_luna_skip_and_none_mode_keep_qwen_second_look(tmp_path):
         assert ptr.k[0] == 1 and not ptr.shots
 
 
-def test_near_hold_starts_at_once_and_luna_no_releases_and_mutes(tmp_path):
-    lu = Confirm()
-    ptr = setup(tmp_path, lu, program0=True, near=5)
-    at(ptr, 5)
-    assert ptr.arrive.asked[-1] == ("0:0:5:w0", 2, ptr.wps[0]["arms"][0])
-    ptr.arrive.out = [("0:0:5:w0", 2, True)]
-    at(ptr, 7)
-    assert ptr.nearby()[0] and lu.asked[-1][:2] == ("near", "0:0:5:w0") and ptr.nq[0]
-    at(ptr, 10)
-    ptr.arrive.out = [("0:0:10:w0", 2, True)]
-    at(ptr, 12)
-    assert len(lu.asked) == 1 and ptr.close[0] == 10
-    lu.out = [("0:0:5:w0", "near", False)]
-    at(ptr, 14)
-    assert not ptr.nearby()[0] and ptr.mute[0] == 114 and not ptr.nq[0]
-    n = len(ptr.arrive.asked)
-    for t in range(15, 114):
-        at(ptr, t)
-    assert len(ptr.arrive.asked) == n
-    ptr.arrive.out = [("0:0:10:w0", 2, True)]
-    at(ptr, 114)
-    assert not ptr.nearby()[0]
-    at(ptr, 115)
-    ptr.arrive.out = [("0:0:115:w0", 2, True)]
-    at(ptr, 116)
-    assert ptr.nearby()[0] and len(lu.asked) == 2
-    lu.out = [("0:0:115:w0", "near", True)]
-    at(ptr, 117)
-    assert ptr.held[0] and ptr.nearby()[0]
-    at(ptr, 120)
-    ptr.arrive.out = [("0:0:120:w0", 2, True)]
-    at(ptr, 121)
-    assert len(lu.asked) == 2 and ptr.close[0] == 120
-    at(ptr, 160)
-    assert not ptr.held[0] and not ptr.nearby()[0]
-
-
-def test_near_skip_keeps_qwen_hold_without_reasking(tmp_path):
-    lu = Confirm(ok=False)
-    ptr = setup(tmp_path, lu, program0=True, near=5)
-    at(ptr, 5)
-    ptr.arrive.out = [("0:0:5:w0", 2, True)]
-    at(ptr, 6)
-    assert ptr.nearby()[0] and ptr.held[0] and len(lu.asked) == 1
-    at(ptr, 10)
-    ptr.arrive.out = [("0:0:10:w0", 2, True)]
-    at(ptr, 11)
-    assert len(lu.asked) == 1 and ptr.nearby()[0]
-
-
-def test_arrival_asks_two_frames_with_expect_and_partly_brakes_without_advancing(tmp_path):
+def test_arrival_asks_two_frames_with_expect_and_partly_does_not_advance(tmp_path):
     from couch.agent.player import ANSWER
     from couch.agent.verify import PARTLY, answer, word
     assert [answer({"answer": a}) for a in ("yes", "partly", "no", "maybe")] == [True, PARTLY, False, None] and answer({"yes": False}) is False and answer(None) is None
@@ -244,11 +194,9 @@ def test_arrival_asks_two_frames_with_expect_and_partly_brakes_without_advancing
     assert schema == ANSWER and [int(f[0, 0, 0]) for f in fr] == [20, 30] and ptr.wps[k]["expect"] in text and ptr.wps[k]["arms"][0] in text and "second frame" in text
     lu.out = [(mid, "arrive", PARTLY)]
     at(ptr, 33)
-    assert ptr.k[0] == 0 and 0 not in ptr.confirm and ptr.nearby()[0] and ptr.counts["luna_arrive_partly"] == 1
-    at(ptr, 63)
-    assert ptr.nearby()[0]
+    assert ptr.k[0] == 0 and 0 not in ptr.confirm and ptr.counts["luna_arrive_partly"] == 1
     at(ptr, 64)
-    assert not ptr.nearby()[0] and ptr.k[0] == 0
+    assert ptr.k[0] == 0
 
 
 def test_effect_goes_to_its_own_judge_outside_the_bucket(tmp_path):

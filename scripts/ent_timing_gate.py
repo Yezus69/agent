@@ -15,7 +15,7 @@ from crl_gate import Run, stages
 from couch.agent.crl import CRL, Source
 from couch.agent.motor import H
 from couch.agent.scorer import DELAYS, EK, PX, ROW, delayed, grid, over, price, scene, touch
-from couch.agent.trigger import auc
+from couch.agent.scorer import auc
 
 AGENT = Path("/home/yezus/agent")
 STAKE = (260.0, 1920.0)

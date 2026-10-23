@@ -311,15 +311,9 @@ def test_world_model_arm_proposes_flags_prop_replays_exactly_and_holds(tmp_path,
 
 @pytest.mark.parametrize("recur", [0, 1])
 def test_drive_plays_the_world_model_arm_end_to_end(monkeypatch, tmp_path, recur):
-    import sys
-    import types
-
     import couch.tests.test_play_post as pp
     from couch.agent import play
     monkeypatch.setattr(play, "Eyes", pp.Eyes)
-    mod = types.ModuleType("couch.agent.trigger")
-    mod.features = lambda foot3, fhist, target, tage, tok3: torch.zeros(len(tok3), 4)
-    monkeypatch.setitem(sys.modules, "couch.agent.trigger", mod)
     wm, pol = tiny(recur)
     pol.p_dh, pol.p_md, pol.t_ms, pol.events = 0.3, 0.1, None, [1, 5, 0, 0]
     pol.save(tmp_path / "wmp.pt")

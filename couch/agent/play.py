@@ -10,15 +10,15 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from couch.agent.motor import BACK, DEALT, DEATH, ENTRY, EXIT, FADE, HIT, MILESTONE
+from couch.agent.chain import EX, EY
+from couch.agent.motor import ATTEMPT_OK, BACK, DEALT, DEATH, ENTRY, EXIT, FADE, HIT, MILESTONE
 from couch.agent.novelty import jpeg
-from couch.agent.player import ONTOP, words
 from couch.agent.sense import HIT, outcome as cut
 from couch.agent.policy import counters, start_pad
 from couch.agent.replay import store
 from couch.perception.encoder import Eyes
 
-PIECE = 9000
+PIECE, KEY = 9000, 600
 
 
 def dump(path, **cols):
@@ -29,8 +29,10 @@ def dump(path, **cols):
 
 class Recorder:
     def __init__(self, run, n, film, stride=1, keep=40):
-        self.path, self.stars = Path(run) / "episodes", Path(run) / "stars"
+        self.path, self.stars, self.now = Path(run) / "episodes", Path(run) / "stars", Path(run) / "now"
         self.path.mkdir(parents=True, exist_ok=True)
+        self.now.mkdir(exist_ok=True)
+        self.keys = [[] for _ in range(n)]
         self.film, self.stride, self.keep, self.off = film, stride, keep, False
         self.saver = ThreadPoolExecutor(1)
         self.ep = np.array([1 + max([int(p.stem.split("_")[1]) for p in self.path.glob(f"e{i:02d}_?????.npz")], default=-1) for i in range(n)])
@@ -41,6 +43,10 @@ class Recorder:
             return
         if tick % 10 == 0:
             self.rows[i].append((tick, label, jpg))
+        if tick % KEY == 0:
+            self.keys[i] = self.keys[i][-2:] + [(tick, jpg)]
+            self.saver.submit(dump, self.now / f"e{i:02d}.npz", tick=np.array([t for t, _ in self.keys[i]], np.int32), jpg=np.frombuffer(b"".join(j for _, j in self.keys[i]), np.uint8),
+                              off=np.cumsum([0] + [len(j) for _, j in self.keys[i]]))
         if i < self.film and tick % self.stride == 0:
             self.frames[i].append((tick, pad.copy(), jpg))
 
@@ -329,7 +335,7 @@ def outcome_log(run, store, rows, wm=None):
         for env, kind, bit, tick, back in rows:
             for x in (store, wm):
                 if x is not None and hasattr(x, "mark"):
-                    x.mark(env, back, bit, "ms" if kind == "milestone" else "ev")
+                    x.mark(env, back, bit, "ms" if kind in ("milestone", "attempt_ok") else "ev")
             fh.write(json.dumps({"tick": tick - back, "row_tick": tick - back, "seen": tick, "env": env, "kind": kind}) + "\n")
 
 
@@ -354,8 +360,8 @@ def outcomes(pointer, tick, sense=None):
     return rows
 
 
-def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, store=None, reader=None, study=None, ground=None, dodge=False, avoid=False, support=0.0, afloat=(), eps=0.0, jitter=0, harm=None, sense=None, keep=0.0, fast=0, student=None, starm=None, options=None, device="cuda", outcome=None,
-          trigger=None, verifier=None, ask_floor=0.0, checker=None, tick0=0, crl=None, brake=0.0, brake_arm=None, pgap=0, luna=None, ents=None):
+def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, store=None, reader=None, study=None, ground=None, dodge=False, avoid=False, support=0.0, afloat=(), eps=0.0, jitter=0, harm=None, sense=None, keep=0.0, fast=0, student=None, starm=None, device="cuda", outcome=None,
+          verifier=None, ask_floor=0.0, tick0=0, crl=None, luna=None, ents=None, loop=None):
     from couch.agent.motor import Asks, Chunks, Planner, Program, Ring, onehot, subgoal
     run, dev, n = Path(run), torch.device(device), env.n
     run.mkdir(parents=True, exist_ok=True)
@@ -370,7 +376,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
     pads, hist = np.tile(start, (n, 1)), np.tile(start, (2, n, 1))
     remap = getattr(env, "remap", None)
     ahist = hist.copy()
-    tok3 = foot3 = ent = None
+    tok3 = foot3 = ent = ent0 = carried = None
     goal, has, close, left = torch.zeros(n, 2, device=dev), np.zeros(n, bool), np.zeros(n, int), np.zeros(n, int)
     psi, frame, lift, ring = torch.zeros(n, dyn.h0.out_features, device=dev), np.zeros(n, bool), np.zeros(n, bool), Ring(n, dev)
     gtok, gfoot = torch.zeros(n, 15, 20, 64, dtype=torch.int8, device=dev), torch.zeros(n, 5, device=dev)
@@ -381,57 +387,18 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
     qpt, queue, iage = torch.zeros(n, 2, device=dev), [[] for _ in range(n)], np.zeros(n, int)
     arm, armrng = np.ones(n, int), np.random.default_rng(seed + 41)
     pending, mids, vec = [], {}, {}
-    MODES = ("ready", "uniform", "current")
-    omode, oat, oarm, oready, omove, ointent, owait = np.full(n, -1), np.full(n, -1), np.zeros(n, int), np.zeros(n, bool), [None] * n, [None] * n, []
 
-    def olog(i, stage, **kw):
-        with open(run / "experiments.jsonl", "a") as fh:
-            fh.write(json.dumps({"kind": "option", "stage": stage, "env": int(i), "tick": tick, "mode": MODES[omode[i]], "armed": int(oarm[i]), "intent": ointent[i]} | kw) + "\n")
-
-    def oclose(i, stage, **kw):
-        olog(i, stage, wait=int(tick - oarm[i]), **kw)
-        omode[i], oat[i], oready[i] = -1, -1, False
-
-    def option(i):
-        if options is None or prog.then[i] is None or not prog.then[i][:, 1:].any():
-            return
-        ex = pointer.last[i][-1][3] if getattr(pointer, "last", None) and pointer.last[i] else ""
-        omode[i], oarm[i], oready[i], ointent[i] = int(armrng.choice(3, p=options)), tick, False, intent[i]
-        omove[i] = f"{ex} (pressing {words(prog.then[i], names)})" if ex else words(prog.then[i], names)
-        oat[i] = tick + (int(armrng.choice(owait)) if len(owait) >= 20 else int(armrng.integers(0, 81))) if omode[i] == 1 else -1
-        olog(i, "armed", at=int(oat[i]), move=omove[i], p=[float(x) for x in options])
-
-    def launch(idx, by):
-        idx = list(idx)
-        hit = [i for i in idx if omode[i] >= 0 and prog.then[i] is not None]
-        prog.arrived(idx)
-        for i in hit:
-            if by == "ready":
-                owait.append(int(tick - oarm[i]))
-            mids[i] = ("option:" + MODES[omode[i]], ointent[i], max(0, int(prog.lastdelay[i])))
-            oclose(i, "fired", by=by, delay=int(prog.lastdelay[i]))
     calm, edge, wasprog, offside = np.zeros(n, int), np.full(n, -1), np.zeros(n, bool), np.zeros(n, bool)
     names, allow = list(getattr(env, "buttons", ())), np.ones((n, len(env.factors) - 1), bool)
     gap, fhist, held, heldat = np.zeros(n), torch.zeros(n, 10, 2, device=dev), [None] * n, np.zeros(n, int)
     freet, cutat, cuts, lastjump = np.zeros(n, int), np.full(n, -1), np.zeros(n, bool), np.zeros(n)
     sides = ("left", "right", "top", "bottom")
-    brake_arm, braked = np.ones(n, bool) if brake_arm is None else np.asarray(brake_arm, bool), np.zeros(n, bool)
-
-    def wpad(p):
-        return any(w["pads"] is not None and np.array_equal(w["pads"], p) for w in getattr(pointer, "wps", ()))
     live = pointer is not None and not getattr(pointer, "instant", False)
     report = pointer.report if hasattr(pointer, "report") else (lambda i, what: None)
     attempt = (lambda i, phrase, kind, secs=0.0: pointer.attempt(phrase, kind, secs, env=i)) if hasattr(pointer, "attempt") else (lambda i, phrase, kind, secs=0.0: None)
     same = pointer.same if hasattr(pointer, "same") else (lambda a, b: a == b)
-    tk, tlive, tarmt, tpend, tsig, tdead = [None] * n, np.zeros(n, bool), np.full(n, -1), [None] * n, [None] * n, np.zeros(n, bool)
-    tpt, tptv, trd, trdi = torch.zeros(n, 2, device=dev), np.zeros(n, bool), np.full(n, -10 ** 9), [None] * n
-    okat, chk, mtick = np.full(n, -10 ** 9), np.full(n, -10 ** 9), np.full(n, -10 ** 9)
-    claims, dark, evt, flo, tptat = {}, np.zeros(n, int), np.full(n, -10 ** 9), np.full(n, -10 ** 9), np.zeros(n, int)
-    abz = [1 + names.index(b) for b in ("A", "B", "Z") if b in names]
-    watchfades = trigger is not None or verifier is not None or bool(ask_floor)
-    if trigger is not None:
-        from couch.agent.trigger import features
-        stats |= {"armed": 0, "fired": 0}
+    mtick, claims, dark, evt, flo = np.full(n, -10 ** 9), {}, np.zeros(n, int), np.full(n, -10 ** 9), np.full(n, -10 ** 9)
+    watchfades = verifier is not None or bool(ask_floor)
     if verifier is not None:
         stats |= {"claims": 0, "verified": 0, "verified_stars": 0, "milestones": 0}
     if ask_floor:
@@ -440,47 +407,6 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
     def tlog(kind, i, **kw):
         with open(run / "experiments.jsonl", "a") as fh:
             fh.write(json.dumps({"kind": kind, "env": int(i), "tick": tick} | kw) + "\n")
-
-    def vertical(p):
-        hit = np.flatnonzero(p[:, abz].any(1)) if abz and p is not None and len(p) else []
-        return len(hit) > 0 and bool((p[:hit[0] + 1, 0] == start[0]).all())
-
-    def tarm(i, key, place, p, cycles, expect, src, on=None):
-        tk[i], tlive[i], tarmt[i], tpend[i] = (key, place, p, cycles, expect, src, words(p, names), vertical(p) if on is None else on), True, tick, None
-        trigger.arm(i, tick, key, p, tk[i][6], expect)
-        stats["armed"] += 1
-        tlog("armed", i, key=key, place=place, src=src, move=tk[i][6], vertical=tk[i][7], cycles=int(cycles))
-
-    def tdisarm(i, why):
-        if trigger is not None and tk[i] is not None:
-            if tlive[i]:
-                trigger.disarm(i, why)
-            tlog("disarmed", i, key=tk[i][0], why=why)
-        tk[i], tlive[i], tpend[i], trdi[i] = None, False, None, None
-
-    def tmatch(i):
-        return tk[i] is not None and (same(tk[i][1], intent[i]) if tk[i][1] else intent[i] is None)
-
-    def tthen(i, p):
-        if trigger is None or p is None or not p[:, 1:].any():
-            prog.arm(i, p)
-            option(i)
-            return False
-        tarm(i, intent[i] or "the go point", intent[i], p, 1, pointer.last[i][-1][3] if getattr(pointer, "last", None) and pointer.last[i] else "", "then")
-        return True
-
-    def gmove(i):
-        if omode[i] >= 0 and prog.then[i] is not None:
-            return omove[i], vertical(prog.then[i])
-        if trigger is not None and tlive[i] and tmatch(i):
-            return (f"{tk[i][4]} (pressing {tk[i][6]})" if tk[i][4] else tk[i][6]), tk[i][7]
-        return None, False
-
-    def standing(i):
-        w = pointer.waypoint(i) if hasattr(pointer, "waypoint") else None
-        p = w.get("pads") if w else None
-        own = [(w["id"], w["phrase"], p, 1, w.get("expect", ""), None)] if p is not None and len(p) and p[:, 1:].any() else []
-        return own + (pointer.standing(i) if hasattr(pointer, "standing") else [])
 
     def claim(i, t, kind, place, expect, fid, *rest):
         cid = verifier.claim(i, t, kind, place or "", expect, fid=fid)
@@ -521,8 +447,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     ground.fut[i] = None
                 if pointer is not None:
                     pointer.drop(i)
-                tdisarm(i, "restart")
-                evt[i], tdead[i], tptv[i] = tick, True, False
+                evt[i] = tick
             if watchfades:
                 lum = frames[:, ::4, ::4].reshape(n, -1).mean(1)
                 dark = np.where((lum < 24) | (lum > 250), dark + 1, 0)
@@ -530,8 +455,6 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     evt[i] = tick
                     if verifier is not None and hasattr(pointer, "in_course") and pointer.in_course(i):
                         claim(i, tick - 5, "star", intent[i], "a star was collected: the star dance played, then the screen faded", None, None, intent[i], None)
-                    tdead[i], tptv[i] = True, False
-                    tdisarm(i, "fade")
             if verifier is not None:
                 verifier.feed(tick, jp)
             new = chunks.step().copy()
@@ -544,16 +467,15 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                 f = foot(tok3, torch.from_numpy(frames).to(dev))
                 foot3 = f[:, None].repeat(1, 3, 1) if foot3 is None else torch.where(dm[:, None, None], f[:, None], torch.cat([foot3[:, 1:], f[:, None]], 1))
                 if ents is not None:
-                    ent = ents.step(frames, patches, tok, d)
+                    ent0, ent = ent, ents.step(frames, patches, tok, d)
                     if crl is not None:
                         crl.see(ent)
                     stats["tracks"], stats["ent_lag"] = float((ent[:, :, 10] > 0).sum(1).mean()), ents.stats["det_lag"]
                 prev = torch.as_tensor(hist.transpose(1, 0, 2), device=dev)
                 phys = torch.as_tensor(ahist.transpose(1, 0, 2), device=dev) if remap is not None else prev
-                moved, vis = flow.carry(torch.cat([goal[:, None], asks.pts, gk.pts, haz, qpt[:, None]] + ([tpt[:, None]] if trigger is not None else []), 1), tok3[:, 1], tok3[:, 2], phys)
-                goal, haz, qpt = moved[:, 0], moved[:, 601:609], moved[:, 609]
-                if trigger is not None:
-                    tpt = moved[:, 610]
+                ec = torch.as_tensor(np.asarray(ent0, np.float32)[..., EX:EY + 1] if ent0 is not None else np.zeros((n, 8, 2), np.float32), device=dev)
+                moved, vis = flow.carry(torch.cat([goal[:, None], asks.pts, gk.pts, haz, qpt[:, None], ec], 1), tok3[:, 1], tok3[:, 2], phys)
+                goal, haz, qpt, carried = moved[:, 0], moved[:, 601:609], moved[:, 609], moved[:, 610:618]
                 still_cam = ((moved[:, 1:301] - asks.pts).norm(dim=-1).mean(1) < 1.0).cpu().numpy()
                 calm = np.where(still_cam, calm + 1, 0)
                 asks.update(moved[:, 1:301], vis[:, 1:301])
@@ -563,7 +485,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                 jump = (1 - torch.nn.functional.cosine_similarity(tok3[:, 1].float().flatten(1), tok3[:, 2].float().flatten(1), dim=1)).cpu().numpy()
                 cuts, lastjump = (lastjump > 0.35) & (jump < 0.15) & ~d, jump
                 cutat[cuts] = tick
-                tptv[cuts], evt[cuts] = False, tick
+                evt[cuts] = tick
                 hlive[torch.as_tensor(cuts, device=dev)] = 0
                 for i in np.flatnonzero(cuts & np.array([h is not None for h in held])):
                     held[i] = None
@@ -592,7 +514,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     stats["floored"] += int(hit.sum())
                     flo[hit] = pointer.asked[hit]
                     ready = ready & ~floor
-                outs = pointer.step(tick, ready, ent) if hasattr(pointer, "step") else pointer(tick, ready)
+                outs = pointer(tick, ready)
                 outcome_log(run, store, outcomes(pointer, tick, sense), crl)
                 pa = prog.active()
                 walking = has & ~follow & (edge < 0) & ~frame
@@ -619,8 +541,6 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         stats["cuts"] += 1
                         continue
                     prog.arm(i, None)
-                    if omode[i] >= 0:
-                        oclose(i, "replaced")
                     edge[i], offside[i], follow[i] = -1, False, False
                     if harm is not None:
                         arm[i] = armrng.choice(3, p=harm.arms)
@@ -635,12 +555,8 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         attempt(i, old, "replaced")
                         attempt(i, intent[i], "tries")
                         iage[i] = 0
-                    if trigger is not None:
-                        tptv[i], tdead[i] = False, False
-                        if tk[i] is not None and (tpend[i] == "done" or (tk[i][5] == "then" and not (tk[i][1] and any(same(tk[i][1], x) for x in queue[i])))):
-                            tdisarm(i, "answered")
                     if a[0] == "program":
-                        prog.set(i, a[1], len(a) > 2 and a[2], pgap if wpad(a[1]) else 0)
+                        prog.set(i, a[1], len(a) > 2 and a[2])
                         has[i], frame[i], lift[i], wasprog[i] = False, False, False, True
                         stats["programs"] += 1
                         continue
@@ -671,7 +587,8 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         stats["dropped"] += 1
                         has[i] = False
                         if intent[i] and isinstance(a[4], np.ndarray) and len(a[4]):
-                            lost = f" (its then-program stays armed for '{intent[i]}')" if tthen(i, a[4]) else " (its then-program runs when the body reaches the intent)"
+                            prog.arm(i, a[4])
+                            lost = " (its then-program runs when the body reaches the intent)"
                         report(i, "the view changed while you were deciding, so that point was lost" + (f"; the controller looks for '{intent[i]}' on the new frame" if intent[i] else "; decide again from the new frames") + lost)
                         continue
                     if not (0 <= q[0] < W and 0 <= q[1] < H):
@@ -686,9 +603,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         continue
                     goal[i] = q
                     has[i], frame[i], close[i], left[i] = True, False, 0, 200
-                    tthen(i, a[4] if isinstance(a[4], np.ndarray) and len(a[4]) else None)
-                    if trigger is not None:
-                        tpt[i], tptv[i], tptat[i] = q, True, tick
+                    prog.arm(i, a[4] if isinstance(a[4], np.ndarray) and len(a[4]) else None)
                     plan.best[i] = None
                     stats["goals"] += 1
                 for i in np.flatnonzero(pointer.asked == tick):
@@ -722,7 +637,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         report(i, f"stopped {int(gap[i])} px from the target after 20 s" + (" and ran the then-program" if prog.then[i] is not None else ""))
                     else:
                         report(i, f"gave up after 20 s, {int(gap[i])} px from the target")
-                launch(np.flatnonzero(fire), "arrival")
+                prog.arrived(np.flatnonzero(fire))
                 wasprog |= prog.active()
                 has &= ~done
                 edge[~has], offside[~has] = -1, False
@@ -754,14 +669,6 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                             stats["hazards"] += len(pts)
                         if "target" not in a or a["intent"] is None or a["intent"] != intent[i] or not want[i]:
                             continue
-                        if omode[i] >= 0 and not oready[i] and a.get("ready") and a["t"] >= oarm[i]:
-                            oready[i] = True
-                            oat[i] = tick if omode[i] == 0 else oat[i]
-                            olog(i, "ready", seen=int(a["t"]))
-                        if trigger is not None and tlive[i] and tmatch(i) and a["t"] >= tarmt[i] and (a.get("ready") or (a["done"] and not tk[i][7])):
-                            trd[i], trdi[i] = a["t"], intent[i]
-                            if a["done"]:
-                                continue
                         if a["done"]:
                             if verifier is not None and hasattr(pointer, "waypoint"):
                                 w = pointer.waypoint(i)
@@ -770,7 +677,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                                 outcome.boundary(i, tick, "reached")
                             report(i, f"the body reached '{intent[i]}'" + (" and ran the then-program" if prog.then[i] is not None else ""))
                             attempt(i, intent[i], "reached", iage[i] / 10)
-                            launch([i], "done")
+                            prog.arrived([i])
                             queue[i] = queue[i][1:]
                             intent[i], follow[i], has[i], iage[i] = (queue[i][0] if queue[i] else None), False, False, 0
                             attempt(i, intent[i], "tries")
@@ -812,7 +719,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                             continue
                         if ground.fut[i] is None and ((fast and tick - ground.asked[i] >= fast) or (not fast and tick % 10 == i % 10 and tick - ground.asked[i] >= 10) or (want[i] and not has[i] and tick - ground.asked[i] >= 3)):
                             gk.seed(i)
-                            ground.ask(i, tick, frames[i], intent[i] if want[i] else None, *(gmove(i) if want[i] else (None, False)))
+                            ground.ask(i, tick, frames[i], intent[i] if want[i] else None, None, False)
                 ring.step(tick, tok3[:, -1], foot3[:, -1])
                 sev = smeter = None
                 if sense is not None:
@@ -865,83 +772,26 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                             continue
                         _, fid, key, place, move = c
                         info = str(info.get("evidence", "") if isinstance(info, dict) else info)[:200]
-                        if kind in ("program", "pound"):
-                            if verdict != "abstain":
-                                trigger.outcome(fid, yes, "luna")
-                                attempt(i, place, "verified" if yes else "not_verified")
-                            report(i, f"your program ({move}) at '{place or 'the go point'}' was " + (f"verified: {info}" if yes else f"not verified ({verdict}): {info}"))
-                            if tk[i] is not None and tk[i][0] == key and tpend[i] == "wait":
-                                tpend[i] = "done" if yes else "again"
-                        elif kind == "star":
+                        if kind == "star":
                             stats["verified_stars"] += int(yes)
                             report(i,"the screen faded while this body was in a course; the verifier judged " + (f"that a star was collected: {info}" if yes else f"that no star was collected ({verdict}): {info}"))
-                win, stay = np.zeros(n, bool), np.zeros(n, bool)
-                if trigger is not None:
-                    for i in range(n):
-                        if tdead[i] or (tk[i] is not None and tk[i][5] == "then"):
+                fams = [None] * n
+                if loop is not None:
+                    sc = None if ent0 is None or carried is None else np.where((jump > 0.35)[:, None, None], np.nan, carried.float().cpu().numpy())
+                    acts, fams = loop.step(tick, ent, foot3[:, -1].float().cpu().numpy(), frames, jp, tok3[:, -1].cpu().numpy() if ent is not None else None, (sev & HIT) > 0 if sev is not None else np.zeros(n, bool), d, pointer, gap, has, sc)
+                    for i, a in enumerate(acts):
+                        if a is None:
                             continue
-                        st = standing(i)
-                        cand = [x for x in [intent[i]] + queue[i] if x]
-                        sig = (tuple(cand), tuple(s[0] for s in st), None if tk[i] is None else tk[i][0])
-                        if sig == tsig[i]:
-                            continue
-                        tsig[i] = sig
-                        if tk[i] is not None and all(s[0] != tk[i][0] for s in st):
-                            tdisarm(i, "cleared")
-                        if tk[i] is not None and any(same(tk[i][1], x) for x in cand):
-                            continue
-                        best = next((s for x in cand for s in st if same(s[1], x)), None)
-                        if best is not None:
-                            tarm(i, *best[:5], "standing", best[5])
-                    pa = prog.active()
-                    for i in np.flatnonzero(~pa & np.array([p == "again" for p in tpend])):
-                        tarm(i, *tk[i][:6], tk[i][7])
-                    tm = np.array([bool(tlive[i]) and tmatch(i) for i in range(n)])
-                    inpos = tm & np.array([trdi[i] is not None and trdi[i] == intent[i] and tick - trd[i] <= 30 for i in range(n)])
-                    tdist = (tpt - foot3[:, -1, :2]).norm(dim=-1).cpu().numpy()
-                    near = tm & tptv & (tdist < 60)
-                    if ground is None or checker is not None:
-                        spot = near & (tdist < 15) & (foot3[:, -1, 3] > 0.5).cpu().numpy()
-                        if checker is not None:
-                            for mid, _, yes in checker.verdicts():
-                                b, t = (int(x) for x in mid.split(":"))
-                                okat[b] = t if yes else okat[b]
-                                stats["ontop_yes"] = stats.get("ontop_yes", 0) + int(bool(yes))
-                            for mid, _, yes in luna.verdicts(("ontop",)) if luna is not None else ():
-                                b = int(mid.split(":")[0])
-                                if yes is None and tk[b] is not None:
-                                    checker.ontop(f"{b}:{tick}", frames[b], tk[b][1] or intent[b] or "")
-                                okat[b] = tick if yes else okat[b]
-                                stats["ontop_yes"] = stats.get("ontop_yes", 0) + int(bool(yes))
-                            for i in np.flatnonzero(spot & np.array([tk[i] is not None and tk[i][7] and (luna is None or not luna.busy("ontop", i)) for i in range(n)]) & (tick - chk >= 15)):
-                                what = tk[i][1] or intent[i] or ""
-                                if luna is None or not luna.ask("ontop", f"{i}:{tick}", i, tick, frames[i], ONTOP.format(intent=what)):
-                                    checker.ontop(f"{i}:{tick}", frames[i], what)
-                                chk[i] = tick
-                                stats["ontop_asks"] = stats.get("ontop_asks", 0) + 1
-                            spot = spot & ((tick - okat <= 15) | ~np.array([tk[i] is not None and tk[i][7] for i in range(n)]))
-                        inpos = inpos | spot
-                    vert = np.array([tk[i] is not None and tk[i][7] for i in range(n)])
-                    win = tm & ~pa & (inpos | near)
-                    stay = win & (foot3[:, -1, 3] > 0.5).cpu().numpy() & (inpos | (near & (tdist < 12) & ~vert))
-                    with lock, torch.no_grad():
-                        feats = features(foot3, fhist, torch.where(torch.as_tensor(tptv, device=dev)[:, None], tpt, goal), np.where(tptv, tick - tptat, 0), tok3)
-                    trigger.step(tick, win & (inpos | ~vert), feats)
-                    for i, fid, p in trigger.last_fired():
-                        r = tk[i]
-                        prog.set(i, p, r[3], pgap if r[5] == "standing" and wpad(p) else 0)
-                        has[i], follow[i], wasprog[i], tlive[i], stay[i] = False, False, True, False, False
-                        tpend[i], mids[i] = "wait" if verifier is not None else "again", ("trigger", r[1], -1)
-                        stats["fired"] += 1
-                        why = "the grounder judged the body in position" if inpos[i] else f"the body was {int(tdist[i])} px from your point"
-                        report(i, f"the controller fired your {'standing program' if r[5] == 'standing' else 'then-program'} ({r[6]}) for '{r[1] or 'the go point'}' at a moment its own timing test chose ({why}), not at your answer")
-                        tlog("firing", i, fid=str(fid), key=r[0], place=r[1], src=r[5], inpos=bool(inpos[i]), dist=round(float(tdist[i]), 1) if tptv[i] else None, vertical=bool(r[7]))
-                        if hasattr(pointer, "fired"):
-                            pointer.fired(i, r[4], "trigger", r[0])
-                        if verifier is not None:
-                            claim(i, tick, "pound" if r[7] else "program", r[1], r[4], fid, r[0], r[1], r[6])
-                    stats["windows"] = stats.get("windows", 0) + int(win.sum())
-                    stats["stays"] = stats.get("stays", 0) + int(stay.sum())
+                        if not has[i] or frame[i] or edge[i] >= 0:
+                            plan.best[i] = None
+                        goal[i] = torch.tensor(a[1:3], device=dev, dtype=goal.dtype)
+                        has[i], frame[i], lift[i], follow[i], edge[i], left[i], allow[i] = True, False, False, False, -1, a[3], False
+                        if a[0] == "back" and prog.active()[i]:
+                            prog.clear(i)
+                    outcome_log(run, store, [(int(i), "attempt_ok", ATTEMPT_OK, tick, int(back)) for i, back in loop.marks], crl)
+                    loop.marks.clear()
+                    if crl is not None:
+                        crl.fams = fams
                 idle = ~has & ~prog.active()
                 hold = np.zeros(n, bool)
                 if dodge and avoid and ground is not None:
@@ -949,20 +799,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     stats["holds"] += int(hold.sum())
                     stats["follow"] = stats.get("follow", 0) + int((has & follow).sum())
                 hm, stop = torch.as_tensor(hold, device=dev)[:, None], hold.copy()
-                if brake:
-                    wp = [pointer.waypoint(i) if hasattr(pointer, "waypoint") else None for i in range(n)]
-                    pads = np.array([w is not None and w.get("pads") is not None for w in wp])
-                    if getattr(pointer, "near", 0):
-                        brk = pointer.nearby() & ~(has & frame) & brake_arm & pads
-                        stop |= brk & ~has
-                    else:
-                        brk = ((has & ~frame & (edge < 0) & (gap < brake)) | (pointer.engaged() if hasattr(pointer, "engaged") else False)) & brake_arm & pads
-                    for i in np.flatnonzero(brk & ~braked):
-                        tlog("brake", i)
-                    braked = brk
-                    stats["brakes"] = stats.get("brakes", 0) + int(brk.sum())
-                    hold = hold | brk
-                idx = list(np.flatnonzero((has | hold) & ~stay))
+                idx = list(np.flatnonzero(has | hold))
                 if idx:
                     aim = torch.where(torch.as_tensor(stop, device=dev)[:, None], foot3[:, -1, :2], goal)
                     keep = hlive * (((haz - aim[:, None]).norm(dim=-1) > 40) | hm) if ground is not None and avoid else None
@@ -971,10 +808,9 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     for b in afloat:
                         if b in names:
                             use[wet, names.index(b)] = True
-                    for i in np.flatnonzero(win):
-                        use[i] |= tk[i][2][:, 1:].any(0)
-                        if "A" in names:
-                            use[i, names.index("A")] = True
+                    for i, fm in enumerate(fams):
+                        if fm is not None:
+                            use[i] |= fm[..., 1:].any((0, 1))
                     stats["afloat"] = stats.get("afloat", 0) + int(wet[idx].sum())
                     risk = None
                     if harm is not None:
@@ -992,26 +828,14 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     new[idle & ~hold] = start
                 elif pointer is not None and still:
                     new[~has & ~prog.active() & np.array([f is not None for f in pointer.fut])] = start
-                new[stay] = start
-                if options is not None:
-                    for i in np.flatnonzero((omode >= 0) & (omode < 2) & (oat >= 0) & (oat <= tick)):
-                        if prog.active()[i]:
-                            oat[i] = -1 if omode[i] == 0 else oat[i]
-                            oready[i] = False if omode[i] == 0 else oready[i]
-                            continue
-                        if prog.then[i] is None:
-                            continue
-                        report(i, "the controller judged the body in position for your then-program and ran it" if omode[i] == 0 else
-                               f"the controller ran your then-program {(tick - oarm[i]) / 10:.1f} s after your answer at a random moment (a timing test), not because the body was in position")
-                        launch([i], MODES[omode[i]])
-                        has[i], follow[i] = False, False
-                    for i in np.flatnonzero((omode >= 0) & np.array([t is None for t in prog.then])):
-                        oclose(i, "expired", why="death" if d[i] else "cleared")
-                    stats["options"] = int((omode >= 0).sum())
-                owned = (has | hold) & ~prog.active()
+                running = prog.active()
+                owned = (has | hold) & ~running
                 prog(new)
                 if crl is not None:
-                    stats |= crl.step(tick, tok3, prev, foot3, new, d, cuts | (dark > 0), [pointer.waypoint(i) for i in range(n)] if hasattr(pointer, "waypoint") else None)
+                    wps = [pointer.waypoint(i) for i in range(n)] if hasattr(pointer, "waypoint") else None
+                    if wps is not None and loop is not None:
+                        wps = [w if w is None or w["entity"] is None or loop.confirmed[i] else w | {"entity": None} for i, w in enumerate(wps)]
+                    stats |= crl.step(tick, tok3, prev, foot3, new, d, cuts | (dark > 0), wps)
                 if outcome is not None:
                     outcome.commit(new, owned)
                 if plan.forced or prog.delays or prog.gaps:
@@ -1093,9 +917,6 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     outcome.save()
                 if hasattr(env, "deadline_stats"):
                     row |= env.deadline_stats()
-                if trigger is not None:
-                    trigger.save()
-                    row |= {"armed_now": int(tlive.sum())} | trigger.stats()
                 if verifier is not None:
                     row |= {"verify_" + k: v for k, v in verifier.cost().items()}
                 if luna is not None:
@@ -1104,6 +925,8 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     row |= pointer.stats()
                 if ents is not None:
                     row |= {"ent_" + k: v for k, v in ents.stats.items()}
+                if loop is not None:
+                    row |= loop.stats()
                 if ground is not None:
                     row |= ground.stats()
                 elif pointer is not None and hasattr(pointer, "s2"):
@@ -1125,6 +948,6 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
         pool.shutdown()
         if outcome is not None:
             outcome.close()
-        if trigger is not None:
-            trigger.save()
+        if loop is not None:
+            loop.close()
     return {"ticks": tick, "start_tick": first_tick} | stats

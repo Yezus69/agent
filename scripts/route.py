@@ -24,7 +24,7 @@ KEYS = ("id", "phrase", "variants", "expect", "milestone", "program", "cycles", 
 KINDS, ONS = ("avatar", "enemy", "object", "pickup"), ("top", "side", "near")
 XKEYS = ("id", "hypothesis", "at", "when", "expect", "variants", "control", "bit", "direction")
 BITS = ("hit", "death", "fade", "exit", "dealt", "milestone", "arrive", "effect")
-LOST, ROWS, COLS = 600, 6, 10
+LOST, ROWS, COLS, STUCK, KEY, PER = 600, 6, 10, 6000, 600, 4
 HANDS = ("HOW YOUR BODIES USE THE CHAIN (without you): after entering the course a body heads for waypoint 1. A small pointer network, distilled from "
          "the local vision model's answers on earlier play, points on every fresh frame at the place named by the current waypoint's phrase (or one of "
          "its variants, chosen by a bandit that keeps the variants that get reached), and the body walks there. The local vision model looks at a fresh "
@@ -41,7 +41,7 @@ HANDS = ("HOW YOUR BODIES USE THE CHAIN (without you): after entering the course
          "half of the time and one of the variants (chosen at random) otherwise, and records which of its own senses fired within 5 s of the start: HIT, "
          "DEATH, FADE (the screen faded out), EXIT (left the course), DEALT (it damaged, defeated or changed something by its own action), MILESTONE (a "
          "named goal event such as a star, confirmed by a second look) and ARRIVE (the next waypoint confirmed).")
-LOOK = ("FRAMES OF YOUR OWN BODIES (attached, two sheets, one life per row, {cols} frames per row spread evenly over the row's span, the band above each "
+LOOK = ("FRAMES OF YOUR OWN BODIES (attached, sheets 1 and 2, one life per row, {cols} frames per row spread evenly over the row's span, the band above each "
         "frame gives the row, the seconds since the row's start, and HIT or DEATH when the body sensed one since the previous frame; the small yellow "
         "circle is where the pointer was sending the body at that frame, no circle: it pointed nowhere).\n"
         "Sheet 1 (rows L1..): lives that reached their deepest confirmed waypoint and then did not confirm the next one for more than {lost} s. Each "
@@ -86,8 +86,23 @@ XTASK = ("EXPERIMENTS: also name up to 3 hypotheses about how to get past the pl
          "worse), with a one-sentence conclusion for your notebook; to keep testing an undecided one, give it no verdict and list it again unchanged "
          "under experiments. Do not repeat a dropped hypothesis.")
 
+BODIES = ("YOUR BODIES NOW ({n} bodies, B0 to B{last}; each line comes from that body's own logs, never from the game's memory; the game runs at 10 ticks per second, a "
+          "game-minute is 600 ticks; sheet 3 shows each body's last 3 key frames, about one game-minute apart, oldest first, the band gives the body and how many "
+          "game-seconds ago the frame was; outside the course a body without a goal from you is walked by the controller's own pointer head):\n{lines}")
+COACH = ("COACH YOUR BODIES (you review them every few minutes): bodies, a list of the bodies that get their OWN goal now, each with env (the body's number), a goal and "
+         "note (one line for yourself: what you saw and why). A goal is EITHER wp, the id of a waypoint of your new chain, for a body in the course only (it goes to that "
+         "waypoint at once, forward or back, then follows the chain from there; phrase, entity, on and expect null), OR wp null and phrase, ONE place or thing visible on "
+         "that body's latest frame or just beyond it, written like a waypoint phrase, with entity (one of your entities when it is that thing, else null), on (as for "
+         "waypoints, null without an entity) and expect (what the screen shows when the body is there). A body with a place goal follows it instead of the chain, in or "
+         "out of the course, until the vision model confirms it is there (then it returns to the chain, or outside the course to the pointer head), until the body "
+         "enters or leaves the course (the place it was for is then gone), or until you leave the body out of a later list (that clears it); entities you add now are "
+         "tracked only after the next fleet start, so a place goal is confirmed by the vision model's look in any case. Listing a body again with exactly the same entry keeps its goal and its clock; a changed entry replaces it. "
+         "Coach every body marked NO PROGRESS (none for 10 game-minutes or more), for instance a body outside the course toward the next place on its way into the course "
+         "as its frames show it; send bodies near the end of the chain to the waypoint where the objective's move is done; leave out bodies that are progressing. If the "
+         "chain itself works, return it unchanged.")
 
-def shape(n):
+
+def shape(n, m=64):
     step = pschema(BUTTONS)["properties"]["action"]["properties"]["program"]
     wp = {"type": "object", "properties": {"id": {"type": "string"}, "phrase": {"type": "string"}, "variants": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 3}, "expect": {"type": "string"}, "milestone": {"type": "boolean"},
                                            "program": step | {"maxItems": 16}, "cycles": {"type": "integer"}, "timeout_s": {"type": "number"},
@@ -98,10 +113,13 @@ def shape(n):
                                           "control": arm, "bit": {"type": "string", "enum": list(BITS)}, "direction": {"type": "string", "enum": ["more", "fewer"]}}, "required": list(XKEYS), "additionalProperties": False}
     ent = {"type": "object", "properties": {"id": {"type": "integer"}, "phrase": {"type": "string"}, "kind": {"type": "string", "enum": list(KINDS)}, "alts": {"type": "array", "items": {"type": "string"}, "maxItems": 2}}, "required": ["id", "phrase", "kind", "alts"], "additionalProperties": False}
     verdict = {"type": "object", "properties": {"id": {"type": "string"}, "keep": {"type": "boolean"}, "conclusion": {"type": "string"}}, "required": ["id", "keep", "conclusion"], "additionalProperties": False}
+    coach = {"type": "object", "properties": {"env": {"type": "integer"}, "wp": {"type": ["string", "null"]}, "phrase": {"type": ["string", "null"]}, "entity": {"type": ["integer", "null"]},
+                                              "on": {"type": ["string", "null"], "enum": list(ONS) + [None]}, "expect": {"type": ["string", "null"]}, "note": {"type": "string"}},
+             "required": ["env", "wp", "phrase", "entity", "on", "expect", "note"], "additionalProperties": False}
     return {"type": "object", "properties": {"objective": {"type": "string"}, "waypoints": {"type": "array", "items": wp, "minItems": 2, "maxItems": n + 3}, "restart": step | {"minItems": 1, "maxItems": 16},
                                              "entities": {"type": "array", "items": ent, "minItems": 1, "maxItems": 8},
-                                             "experiments": {"type": "array", "items": x, "maxItems": 3}, "verdicts": {"type": "array", "items": verdict}, "rationale": {"type": "string"}},
-            "required": ["objective", "waypoints", "restart", "entities", "experiments", "verdicts", "rationale"], "additionalProperties": False}
+                                             "experiments": {"type": "array", "items": x, "maxItems": 3}, "verdicts": {"type": "array", "items": verdict}, "bodies": {"type": "array", "items": coach, "maxItems": m}, "rationale": {"type": "string"}},
+            "required": ["objective", "waypoints", "restart", "entities", "experiments", "verdicts", "bodies", "rationale"], "additionalProperties": False}
 
 
 def checked(new, book, v):
@@ -134,7 +152,141 @@ def entities(ans):
     for w in ans["waypoints"]:
         e = ids.get(w.get("entity"))
         wps.append(w | {"entity": e if e is not None and e != 1 else None, "on": (w.get("on") if w.get("on") in ONS else "near") if e is not None and e != 1 else None})
-    return out, wps
+    return out, wps, ids
+
+
+def arm(spec, n):
+    return set(range(n)) if spec == "all" else {int(x) for x in spec.split(",") if x}
+
+
+def coaching(ans, ids, emap, ents, n, mine=None):
+    out, why, kinds = {}, [], {e["id"]: e["kind"] for e in ents}
+    for c in ans.get("bodies") or []:
+        i, note = c.get("env"), str(c.get("note") or "").strip()[:200]
+        if not isinstance(i, int) or not 0 <= i < n or str(i) in out:
+            why.append(f"{i}: bad or repeated env")
+        elif mine is not None and i not in mine:
+            why.append(f"{i}: control body")
+        elif c.get("wp"):
+            if c["wp"] in ids:
+                out[str(i)] = {"goal": c["wp"], "note": note}
+            else:
+                why.append(f"{i}: unknown waypoint {c['wp']}")
+        elif str(c.get("phrase") or "").strip():
+            e = emap.get(c.get("entity"))
+            e = e if kinds.get(e) not in (None, "avatar") else None
+            out[str(i)] = {"goal": {"phrase": c["phrase"].strip(), "entity": e, "on": (c.get("on") if c.get("on") in ONS else "near") if e is not None else None, "expect": str(c.get("expect") or "").strip()}, "note": note}
+        else:
+            why.append(f"{i}: no waypoint and no phrase")
+    return out, why
+
+
+def jl(path):
+    return [json.loads(l) for l in open(path)] if path.exists() else []
+
+
+def mins(t):
+    return f"{t / KEY:.1f} game-min"
+
+
+def status(run, ids, n):
+    rows, ev, lu = jl(run / "chain.jsonl"), jl(run / "events.jsonl"), jl(run / "luna.jsonl")
+    cs = json.loads((run / "chain_state.json").read_text()) if (run / "chain_state.json").exists() else {}
+    now = max([int(r["tick"]) for r in rows + ev + lu if isinstance(r.get("tick"), int)] + [int(cs.get("tick", 0))])
+    B = [{"env": i, "inside": False, "entered": 0, "wp": None, "since": 0, "timeouts": 0, "progress": None, "confirmed": None, "deep": -1, "left": None, "coach": None, "sent": None, "ended": None, "skip": None,
+          "hits": 0, "deaths": 0, "judged": [], "looks": 0, "yes": 0} for i in range(n)]
+    names = {}
+    for r in rows:
+        if not 0 <= r.get("env", -1) < n:
+            continue
+        b, k, t = B[r["env"]], r["kind"], r["tick"]
+        if k == "enter":
+            b.update(inside=True, entered=b["entered"] + 1, progress=t, wp=None, deep=-1, left=None)
+        elif k == "leave":
+            b.update(inside=False, wp=None, left=(t, r.get("why")))
+        elif k == "draw" and r["wp"] != b["wp"]:
+            b.update(wp=r["wp"], since=t, timeouts=0)
+        elif k in ("timeout", "timeout_advance"):
+            b["timeouts"] += 1
+        elif k == "advance":
+            b["progress"] = t
+        elif k == "arrived":
+            b.update(progress=t, confirmed=(t, r["wp"]), deep=max(b["deep"], ids.index(r["wp"]) if r["wp"] in ids else -1))
+        elif k == "coach" and isinstance(r.get("goal"), dict):
+            b.update(coach=(t, r["goal"], r.get("note", ""), r.get("id")), skip=None)
+            names[r.get("id")] = f"your place goal '{r['goal'].get('phrase')}'"
+        elif k == "coach":
+            b.update(sent=(t, r["goal"], r.get("note", "")), skip=None)
+        elif k == "uncoach":
+            b.update(coach=None, ended=(t, r.get("why")))
+        elif k == "coach_skip":
+            b["skip"] = (t, r.get("goal"), r.get("why"))
+    for r in ev:
+        if 0 <= r.get("env", -1) < n:
+            b = B[r["env"]]
+            if r["kind"] in ("hit", "death"):
+                b[r["kind"] + "s"] += 1
+            elif r["kind"] == "attempt":
+                b["judged"].append((r.get("seen", r["tick"]), f"{r.get('ask', 'attempt')} at {r.get('wid')}: {r.get('verdict')}"))
+    for r in lu:
+        if r.get("kind") == "arrive" and 0 <= r.get("env", -1) < n:
+            B[r["env"]]["judged"].append((r["tick"], f"arrive at {str(r.get('mid', '')).split(':', 3)[-1]}: {'yes' if r.get('verdict') is True else 'no' if r.get('verdict') is False else 'unsure'}"))
+    for r in jl(run / "arrive_raw.jsonl"):
+        try:
+            i, _, t, wid = json.loads(r["key"])["check"].split(":", 3)
+            b = B[int(i)]
+        except (KeyError, ValueError, IndexError, TypeError):
+            continue
+        goal = b["coach"][3] if b["coach"] else b["wp"]
+        if wid == goal and int(t) >= (b["coach"][0] if b["coach"] else b["since"]):
+            b["looks"] += 1
+            b["yes"] += bool((r.get("answer") or {}).get("yes"))
+    lines = []
+    for b in B:
+        if b["inside"]:
+            where = f"in the course (entry {b['entered']}), " + (f"deepest confirmed waypoint this life {ids[b['deep']]}" if b["deep"] >= 0 else "no confirmed waypoint this life")
+        elif b["left"] is not None:
+            where = f"outside the course since it left it ({b['left'][1]}) {mins(now - b['left'][0])} ago, entered {b['entered']} times"
+        else:
+            where = "has not entered the course since power-on"
+        if b["coach"]:
+            t, g, note, _ = b["coach"]
+            goal = f"YOUR PLACE GOAL '{g.get('phrase')}'" + (f" (entity {g['entity']}, {g.get('on')})" if g.get("entity") is not None else "") + f" for {mins(now - t)} (your note: {note})"
+        elif b["inside"] and b["wp"]:
+            goal = f"chain waypoint {b['wp']} for {mins(now - b['since'])}, {b['timeouts']} timeouts"
+        else:
+            goal = "none from you"
+        looks = f", {b['looks']} vision looks at it (local yes {b['yes']})" if b["coach"] or (b["inside"] and b["wp"]) else ""
+        conf = f"last confirmed arrival {names.get(b['confirmed'][1], b['confirmed'][1])} {mins(now - b['confirmed'][0])} ago" if b["confirmed"] else "no confirmed arrival yet"
+        hist = "".join([f"; you sent it to waypoint {b['sent'][1]} {mins(now - b['sent'][0])} ago" if b["sent"] else "",
+                        f"; your last place goal ended {mins(now - b['ended'][0])} ago ({b['ended'][1]})" if b["ended"] and not b["coach"] else "",
+                        f"; your last coaching was not applied ({b['skip'][2]})" if b["skip"] else ""])
+        judged = "; ".join(x for _, x in sorted(b["judged"])[-3:]) or "none"
+        idle = now - (b["progress"] if b["progress"] is not None else 0)
+        b["stuck"] = idle >= STUCK
+        lines.append(f"B{b['env']}: {where}; goal: {goal}{looks}; {conf}{hist}; hits {b['hits']}, deaths {b['deaths']}; last judgments: {judged}" + (f"; NO PROGRESS for {mins(idle)}" if b["stuck"] else ""))
+    return B, lines, now
+
+
+def keyframes(run, film, n, now, path):
+    blocks = []
+    for b in range(n):
+        f, shots = run / "now" / f"e{b:02d}.npz", []
+        if f.exists():
+            z = np.load(f)
+            shots = [(int(t), cv2.imdecode(z["jpg"][z["off"][j]:z["off"][j + 1]], cv2.IMREAD_COLOR)) for j, t in enumerate(z["tick"])]
+        elif film.files[b]:
+            t1 = film.files[b][-1][1]
+            shots = list({at: (at, im) for im, at in (film.frame(b, t) for t in (t1 - 2 * KEY, t1 - KEY, t1)) if im is not None}.values())
+        tiles = []
+        for t, im in (shots[-3:] + [(None, None)] * 3)[:3]:
+            band = np.zeros((14, 128, 3), np.uint8)
+            cv2.putText(band, f"B{b} " + (f"-{(now - t) / 10:.0f}s" if t is not None else "no frame"), (3, 11), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 255, 255), 1)
+            tiles.append(np.vstack([band, cv2.resize(im, (128, 96)) if im is not None else np.zeros((96, 128, 3), np.uint8)]))
+        blocks.append(np.hstack(tiles + [np.full((110, 6, 3), 60, np.uint8)]))
+    blocks += [np.zeros_like(blocks[0])] * (-len(blocks) % PER)
+    cv2.imwrite(str(path), np.vstack([np.hstack(blocks[j:j + PER]) for j in range(0, len(blocks), PER)]), [cv2.IMWRITE_JPEG_QUALITY, 85])
+    return path
 
 
 def table(run, ids=None):
@@ -199,8 +351,7 @@ def validate(old, new):
 
 
 def spells(run, since):
-    rows = [json.loads(l) for l in open(run / "chain.jsonl")]
-    ev = [json.loads(l) for l in open(run / "events.jsonl")] if (run / "events.jsonl").exists() else []
+    rows, ev = jl(run / "chain.jsonl"), jl(run / "events.jsonl")
     end = max([r["tick"] for r in rows] + [0])
     cur, out, lives, life = {}, [], [], {}
 
@@ -303,7 +454,7 @@ def spread(cands, k, key):
 
 class Film:
     def __init__(self, run):
-        self.files = collections.defaultdict(list)
+        self.files, self.last = collections.defaultdict(list), (None, None)
         for f in sorted(glob.glob(str(run / "episodes" / "e*_*.npz"))):
             z = np.load(f)
             t = z["tick"]
@@ -313,7 +464,10 @@ class Film:
     def frame(self, b, t):
         for t0, t1, f in self.files[b]:
             if t0 <= t <= t1 + 10:
-                z = np.load(f)
+                if self.last[0] != f:
+                    z = np.load(f)
+                    self.last = (f, {k: z[k] for k in ("tick", "off", "jpg")})
+                z = self.last[1]
                 ticks, k = z["tick"], int(np.searchsorted(z["tick"], t, side="right")) - 1
                 if k >= 0 and t - ticks[k] <= 10:
                     off = z["off"]
@@ -375,6 +529,9 @@ def build(a, run, here, since):
     prows = spread(P, ROWS, lambda s: s["t0"])
     film, plan, cap = Film(run), goals(run, n), int(a.cap * 10)
     sheets = [sheet(film, plan, lrows, sense, vdir / "sheet_lost.jpg", "L", cap), sheet(film, plan, prows, sense, vdir / "sheet_post.jpg", "P", cap, tail=True)]
+    B, blines, now = status(run, ids, n)
+    blines = [x if b["env"] in arm(a.coach, n) else x + " [control body: you cannot coach it]" for b, x in zip(B, blines)]
+    sheets.append(keyframes(run, film, n, now, vdir / "sheet_bodies.jpg"))
     ltxt = "\n".join(f"L{j + 1}: confirmed {x['reached']} at +0 s, then did not confirm {x['next']} for {(x['t1'] - x['t0']) / 10:.0f} s ({x['timeouts']} timeouts, {x['deaths']} deaths); the life ended by {x['end']}" for j, x in enumerate(lrows))
     ptxt = "\n".join(f"P{j + 1}: {s['wp']} pursued for {(s['t1'] - s['t0']) / 10:.0f} s over {s['tries']} tries, ended by {s['end']}, deaths {s['deaths']}, on-top asks {s['asks']} (yes {s['yes']})" for j, s in enumerate(prows))
     current = {"objective": chain["objective"], "waypoints": [{k: w.get(k) for k in KEYS} for w in chain["waypoints"]], "restart": chain.get("restart"), "entities": chain.get("entities") or [], "experiments": chain.get("experiments") or []}
@@ -384,12 +541,14 @@ def build(a, run, here, since):
     tab = table(run, set(book))
     text = (f"{load('sm64')['brief'].strip()}\n\n{HANDS}\n\nCURRENT CHAIN (written by you earlier from your own play):\n{json.dumps(current, indent=1)}\n\n"
             f"WHAT YOUR BODIES DID WITH IT (own counts from the run logs):\n{own}\n\n{LOOK.format(cols=COLS, lost=LOST // 10, cap=int(a.cap), lrows=ltxt, prows=ptxt)}\n\n"
+            f"{BODIES.format(n=n, last=n - 1, lines=chr(10).join(blines))}\n\n"
             f"YOUR EXPERIMENT NOTEBOOK (hypotheses you named before and your verdicts):\n{notes(book)}\n\n"
-            f"OUTCOME TABLE (your bodies' own senses at each experiment start, all play so far):\n{outcomes(tab, book)}\n\n{TASK}\n\n{XTASK}")
+            f"OUTCOME TABLE (your bodies' own senses at each experiment start, all play so far):\n{outcomes(tab, book)}\n\n{TASK}\n\n{XTASK}\n\n{COACH}")
     (vdir / "prompt.txt").write_text(text)
-    (vdir / "rows.json").write_text(json.dumps({"run": str(run), "since": since, "lost": lrows, "visits": prows, "n_lost": len(L), "n_visits": len(P), "table": tab}, indent=1))
-    print(json.dumps({"v": v, "prompt_chars": len(text), "lost_lives": len(L), "lost_rows": len(lrows), "visits": len(P), "visit_rows": len(prows), "experiments_run": {k: sum(a["n"] for a in t.values()) for k, t in tab.items()}, "sheets": [str(s) for s in sheets]}), flush=True)
-    return {"v": v, "vdir": vdir, "chain": chain, "text": text, "sheets": sheets, "book": book, "tab": tab, "end": end, "ids": ids}
+    (vdir / "rows.json").write_text(json.dumps({"run": str(run), "since": since, "lost": lrows, "visits": prows, "n_lost": len(L), "n_visits": len(P), "table": tab, "bodies": B, "now": now}, indent=1))
+    print(json.dumps({"v": v, "prompt_chars": len(text), "lost_lives": len(L), "lost_rows": len(lrows), "visits": len(P), "visit_rows": len(prows), "experiments_run": {k: sum(a["n"] for a in t.values()) for k, t in tab.items()},
+                      "bodies": n, "in_course": sum(b["inside"] for b in B), "no_progress": sum(b["stuck"] for b in B), "coached": sum(b["coach"] is not None for b in B), "sheets": [str(s) for s in sheets]}), flush=True)
+    return {"v": v, "vdir": vdir, "chain": chain, "text": text, "sheets": sheets, "book": book, "tab": tab, "end": end, "ids": ids, "n": n}
 
 
 def apply(a, here, b, ans, meta, run, since):
@@ -397,14 +556,16 @@ def apply(a, here, b, ans, meta, run, since):
     added, removed = validate(chain, ans)
     book = remember(book, [], ans.get("verdicts"), b["tab"], v)
     xps, why = checked(ans, book, v)
-    ents, wps = entities(ans)
+    ents, wps, emap = entities(ans)
+    bodies, bwhy = coaching(ans, [w["id"] for w in wps], emap, ents, b["n"], arm(a.coach, b["n"]))
     new = {"objective": ans["objective"], "restart": ans["restart"], "entities": ents, "waypoints": [w | {"program": w["program"] or None} for w in wps], "experiments": xps, "experiments_rejected": why,
-           "written": meta["time"], "source": "thinker", "model": meta["model"], "previous": a.chain, "evidence": [str(run)], "since": since, "prompt": str(b["vdir"] / "prompt.txt"), "added": added, "removed": removed}
+           "bodies": bodies, "bodies_rejected": bwhy, "written": meta["time"], "source": "thinker", "model": meta["model"], "previous": a.chain, "evidence": [str(run)], "since": since, "prompt": str(b["vdir"] / "prompt.txt"),
+           "added": added, "removed": removed} | ({"practice": chain["practice"]} if chain.get("practice") else {})
     path = here / f"chain_v{v}.json"
     path.write_text(json.dumps(new, indent=1))
     (here / f"rationale_v{v}.txt").write_text(ans["rationale"].strip() + "\n")
     (here / "notebook.json").write_text(json.dumps(remember(book, xps, [], b["tab"], v), indent=1))
-    print("added", added, "removed", removed, "experiments", [x["id"] for x in xps], "rejected", why, "->", path, flush=True)
+    print("added", added, "removed", removed, "experiments", [x["id"] for x in xps], "rejected", why, "bodies", json.dumps(bodies), "bodies_rejected", bwhy, "->", path, flush=True)
     if a.install:
         if not (here / "chain_v1.json").exists():
             shutil.copy(a.chain, here / "chain_v1.json")
@@ -438,13 +599,14 @@ def reflect(a, since):
         s2 = S2(model=a.model, effort=a.effort, workers=1, limit=1, timeout=1200.0, log=str(b["vdir"] / "s2_raw.jsonl"), max_weekly=93)
         try:
             meta["weekly_before"], t0 = s2.meter(), time.time()
-            ans = s2.ask(b["text"], b["sheets"], schema=shape(len(b["ids"])), key=f"s4-reflect-v{b['v']}-{int(t0)}", scale=1).result()
+            ans = s2.ask(b["text"], b["sheets"], schema=shape(len(b["ids"]), b["n"]), key=f"s4-reflect-v{b['v']}-{int(t0)}", scale=1).result()
             meta["weekly_after"], meta["secs"] = s2.meter(), round(time.time() - t0, 1)
+            meta["tokens"] = (jl(b["vdir"] / "s2_raw.jsonl") or [{}])[-1].get("tokens")
         finally:
             s2.close()
         with open(here / "meter.jsonl", "a") as fh:
             fh.write(json.dumps(meta) + "\n")
-        print(json.dumps({k: meta[k] for k in ("weekly_before", "weekly_after", "secs")}), flush=True)
+        print(json.dumps({k: meta[k] for k in ("weekly_before", "weekly_after", "secs", "tokens")}), flush=True)
     (b["vdir"] / "answer.json").write_text(json.dumps(meta | {"answer": ans}, indent=1))
     apply(a, here, b, ans, meta, run, since)
     return b["end"]
@@ -464,13 +626,15 @@ def main():
     ap.add_argument("--cap", type=float, default=120.0)
     ap.add_argument("--every", type=float, default=0.0)
     ap.add_argument("--calls", type=int, default=10)
+    ap.add_argument("--coach", default="all")
     a = ap.parse_args()
     since = a.since
     while True:
+        t0 = time.time()
         since = reflect(a, since)
         if not a.every or since is None or (Path(a.reflect) / "STOP").exists():
             break
-        time.sleep(a.every * 60)
+        time.sleep(max(0.0, a.every * 60 - (time.time() - t0)))
 
 
 if __name__ == "__main__":

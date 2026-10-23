@@ -16,7 +16,7 @@ from couch.perception.entities import REC, SLOTS, pack
 
 H, CELL, CROP, PAD, BACK = 20, 16, 64, 40, 600
 HIT, DEATH, WET, FADE, EXIT, ENTRY, ARRIVE, DEALT = 1, 2, 4, 8, 16, 32, 64, 128
-MILESTONE = 1
+MILESTONE, ATTEMPT_OK = 1, 2
 BINS = (10, 20, 40, 80, 160, 320, 640, 1280, 2560)
 YY, XX = torch.meshgrid(torch.arange(15), torch.arange(20), indexing="ij")
 GRID = torch.stack([XX.flatten() * CELL + 8, YY.flatten() * CELL + 8], -1).float()

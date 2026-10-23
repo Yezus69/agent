@@ -60,6 +60,9 @@ def factor(root, weight):
 
 def prep(s):
     s.wsens = s.sensed[[1, 0, 2, 3]]
+    ok = getattr(s, "ok", None)
+    if ok is not None and ok.any():
+        s.ms, s.wsens[3] = s.ms | ok, True
     s.evs = np.stack([s.hit, s.death, s.dealt, s.ms], -1) * s.wsens.astype(np.uint8)
     return s
 

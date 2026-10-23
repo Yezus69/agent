@@ -114,6 +114,41 @@ estimates from commit and note dates. Telemetry was used only to score unless an
   ground error is 58% below both twins. Open: the moat holds 53% of experiment ticks; needs a longer horizon or state.
 
 ## Exploration and reward
+- **An on-top sense distilled from Sol's labels of own clips (S5, 10-22 11:45-12:30, 561 Sol calls, runs/s5/ONTOP.md)** - 501 clips
+  (64 bodies, stratified by telemetry), Sol yes/over then a visible-first confirm pass: 11 standing and 35 on-or-above positives (the first
+  pass named posts that were not in the frame in 8 of 12 false yeses); a 5-member token + box classifier on them: held-out event precision
+  0.133 [0.061, 0.266] vs shuffled 0.000 and box 0.000, recall 0.14 of 35 visits; Astra's gate impossible (24 separated events, 3 true).
+  Why: the relation is rare in all own experience (13 grounded visits to the stake top ever; the gate's on-top is 66% mid-jump), so the
+  judge cannot supply enough positives, and the false events are the same 2-D depth and look-alike-post traps as the boxes.
+- **General relation reward on OWLv2 boxes (on_top the stake) priced in ticks, critic + shuffled twin (S5 stage A, 10-22 10:30-11:55,
+  offline, 2 x 60 min on cuda:1, runs/s5/STAGE_A.md)** - with the specified conf >= 0.3 the sense saw 0 of 1,215 real on-top ticks
+  (stake conf p50 0.24 when Mario is on it); at the detector's 0.2, event precision 0.051 (shuffled 0.007), recall 0.33; false on-tops
+  are Mario behind a close stake (2-D depth) or by stump-like objects 1,200-2,000 units away. Gate A (held-out, executed vs foreign
+  chunk): value pair vs twin +0.000 [-0.019, +0.017] (forced, 13 positives), +0.007 [-0.031, +0.042] (all lantern2 rows, 135); the
+  actor's top chunk P(on_top <= 5 s) 0.004 vs logged 0.061: held priced at 264 (arena ticks) vs hit 550 / death 1,800 buys avoidance.
+  Why: box geometry is not a contact sense, and a cheap positive beside dense harm teaches timidity. Revisit with a depth-resolving
+  on-top sense gated >= 0.5 precision first, and the positive priced from power-on time, not arena placement.
+- **Deliberate practice cycle 2 from power-on, 40 bodies (S5, 10-22 15:03-16:04, 1f72420, runs/s5/practice/run40)** - persistent
+  ownership, threat back-off from enemy tracks, judged-only waypoint advance, false-target memory, Dyn-filtered chunk pool with a
+  per-spot value table, Sol on 5 trajectory frames. First window MISSED at 60 wall-min (21,277 ticks/body): 21/40 bodies entered the
+  course, none came within 900 units of the post (closest 1,121; 6 bodies < 1,500); the chain never passed waypoint 2 of 8. Practice
+  held 66% of in-course body-ticks (145k/219k) at false targets: 342 engagements (321 resumes) on signposts, brown blocks and platform
+  pivots 1,350-8,100 units away (median attempt 5,033), 272 attempts, Sol not-visible 251/256; 88 remembered views refused 747 times
+  but new views kept matching. Sol called a signpost "the stake" 5/256 (the only "genuine" attempts). 735 back-offs, mostly from
+  Bob-ombs detected as the enemy class. Why: persistence + a 6-box-size radius on a look-alike detector turns every wooden thing into
+  a goal that pauses the chain; identity starved delivery. Revisit with engagement gated on the chain's own progress (the practised
+  waypoint reached) or a fleet-shared identity memory, not per-body views.
+- **Deliberate practice cycle 3, judge-confirmed identity, 40 bodies (S5, 10-22 16:22-18:31, 5ea7666, runs/s5/practice/run40c)** -
+  a candidate track is engaged only after a Sol identify call (2 frames, track boxed) or a fleet-wide view memory (yes >= 0.85,
+  no >= 0.75). Stopped at 128 wall-min (43,944 ticks/body) by the LOOP rebuild, 0 attempts. Capture at false targets fell from 66%
+  to 0.3% of in-course ticks (2,067/697k, ticks_unconfirmed 0) and delivery came back: 31/40 in course, chain depth 6, 10 bodies
+  within 900 units of the post (0 in cycle 2). Sol identify: 207 calls (1.6/min), 194 no (all looked right on the sheet), 13 yes
+  (2 the real post from 1.9-2.7k units, others a cannon, a Goomba, far specks). Failed links at the post: identity (14 memory
+  refusals of tracks near the post, 3 checked by eye were the real post refused at 0.76-0.81 against a sign or tree view; only 4
+  identify calls at the post) and survival (8 of 16 arrivals died within ~10 s, bitten). Why: a 0.75 refusal threshold on a
+  PCA-token view mean does not separate a wooden post from wooden signs, a refused track stays refused while the body walks up to
+  it, and the per-body 600-tick budget blocks a fresh look on arrival. Revisit with symmetric thresholds (LOOP uses 0.85) and
+  survival before identity.
 - **An effect "yes" on the thinker's exploratory experiment written as DEALT (S4 wmfleet3, 10-22 02:21-06:51, Sol effect judge,
   2,400 calls, 17.7M tokens)** - the experiment bridge_wrong_pit_exit_v8 pauses and selects Exit Course; Sol answered yes to the
   experiment's own expectation ("Exit Course selected, Mario back in the lobby": correct), and each yes wrote a DEALT bit: 20 of
