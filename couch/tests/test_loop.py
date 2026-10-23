@@ -320,6 +320,7 @@ def test_an_unconfirmed_practice_object_ahead_of_the_chain_is_looked_at_and_a_ye
     assert [(x["why"], x["wid"], x["k"], x["identity"]) for x in r] == [("arrive", "base", 1, True)]
     assert ptr.got == [("goto", 0, 1)] and ptr.k[0] == 1 and all(o is None for t, o, _ in outs if t < 21)
 
+
 def test_a_landed_verdict_on_a_sliver_box_is_unverified_and_writes_no_bit(tmp_path):
     judge = Judge(landed)
     loop, ptr = Loop(tmp_path, 1, chain(tmp_path), judge, FACTORS), Ptr(chain(tmp_path))
@@ -330,13 +331,15 @@ def test_a_landed_verdict_on_a_sliver_box_is_unverified_and_writes_no_bit(tmp_pa
     assert not loop.marks and not ptr.got and json.loads((tmp_path / "loop.json").read_text())["minbox"] == [8.0, 16.0, 320, 240]
 
 
-def test_a_landed_verdict_on_an_identity_seen_only_in_the_same_look_is_unverified(tmp_path):
+def test_a_landed_verdict_on_an_identity_seen_only_in_the_same_look_is_unverified_and_a_later_landing_counts(tmp_path):
     judge = Judge(landed)
     loop, ptr = Loop(tmp_path, 1, chain(tmp_path), judge, FACTORS), Ptr(chain(tmp_path))
-    run(loop, 150, ptr=ptr, air=range(50, 54))
+    run(loop, 60, ptr=ptr)
     r = events(tmp_path)
     assert [q["kind"] for q in judge.asked] == ["identify"] and [(x["verdict"], x["refuse"], x["identity"], x["success"]) for x in r] == [("unverified", ["identity"], True, False)]
     assert not loop.marks and not ptr.got and (1, 0) in loop.yes[0]
+    run(loop, 420, ptr=ptr, air=range(340, 344), t0=60)
+    assert [q["kind"] for q in judge.asked] == ["identify", "attempt", "attempt"] and [(x["verdict"], x["success"]) for x in events(tmp_path)] == [("unverified", False), ("landed", True)] and len(loop.marks) == 1
 
 
 def test_two_agreeing_looks_write_the_bit_and_a_disagreeing_strict_look_writes_unverified(tmp_path):
@@ -365,4 +368,4 @@ def test_a_look_at_a_candidate_does_not_spend_the_bodys_budget_at_the_confirmed_
     run(loop, 30, ptr=ptr)
     assert [a["kind"] for a in judge.asked] == ["identify"]
     run(loop, 120, ptr=ptr, air=range(50, 54), t0=30)
-    assert [a["kind"] for a in judge.asked] == ["identify", "attempt"] and [x["why"] for x in events(tmp_path)] == ["arrive", "landing"]
+    assert [a["kind"] for a in judge.asked] == ["identify", "attempt", "attempt"] and [x["why"] for x in events(tmp_path)] == ["arrive", "landing"]

@@ -271,7 +271,7 @@ class Loop:
                         fams[i] = family(w["pads"], self.factors)
                 if stable and reach and a is not None:
                     on, side = contact(a, feet, ground, b, w["on"])[0], contact(a, feet, ground, b, "side")[0]
-                    why = "arrive" if not ok and key not in self.came[i] else "landing" if landed and gap(a, b) <= NEARH * ah else "on" if on and not self.was[i][0] else "contact" if side and not self.was[i][1] else "hit" if hurt[i] else None
+                    why = ("arrive" if key not in self.came[i] else None) if not ok else "landing" if landed and gap(a, b) <= NEARH * ah else "on" if on and not self.was[i][0] else "contact" if side and not self.was[i][1] else "hit" if hurt[i] else None
                     if why is not None:
                         self.claim(i, why, int(self.up[i]) if why == "landing" else tick - LEAD, w, eid, b, s, key, ok, gap(a, b) / max(b[2], b[3]))
                     self.came[i].add(key)
@@ -288,10 +288,10 @@ class Loop:
         if self.cur[i] is not None:
             self.counts["salient_busy"] += 1
             return
-        if self.tick - self.last[i] < EVERY:
+        if ok and self.tick - self.last[i] < EVERY:
             self.counts["salient_budget"] += 1
             return
-        self.last[i] = self.tick
+        self.last[i] = self.tick if ok else self.last[i]
         t0 = max(int(t0), self.ring[i][0][0])
         self.cur[i] = {"mid": f"{i}:l:{self.tick}", "env": int(i), "kind": "attempt" if ok else "identify", "why": why, "t0": t0, "ticks": [t0 + d for d in SHOTS], "jpgs": {}, "box": [round(float(x), 1) for x in b],
                        "sig": s, "track": list(key), "confirmed": bool(ok), "entity": int(eid), "wid": w["id"], "k": int(w["k"]), "until": int(w["until"]), "visit": int(self.visit[i]), "close": round(float(close), 2),
