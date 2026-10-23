@@ -315,9 +315,10 @@ class Loop:
         rows = [(i, b, a) for i, _, b, a in todo] + wins
         en = lambda i: [list(x[EX:EH + 1]) + [x[ECONF]] for x in np.asarray(ent[i], np.float32) if int(x[ID]) in self.cids and x[EVIS] > 0.5]
         sc = P.score(self.look([frames[i] for i, _, _ in rows], [b for _, b, _ in rows]), [beside(b, en(i), a) for i, b, a in rows])
-        for (i, key, _, _), v in zip(todo, sc[:len(todo)]):
+        for (i, key, b, _), v in zip(todo, sc[:len(todo)]):
             self.pscore[i][key] = (float(v), self.tick)
             self.counts["proto_looks"] += 1
+            self.log(i, "proto", track=list(key), box=[round(float(x), 1) for x in b], score=round(float(v), 3))
         best = {}
         for (i, w, _), v in zip(wins, sc[len(todo):]):
             self.counts["find_looks"] += 1
@@ -338,6 +339,7 @@ class Loop:
         t0 = max(int(t0), self.ring[i][0][0])
         self.cur[i] = {"mid": f"{i}:l:{self.tick}", "env": int(i), "kind": "attempt" if ok else "identify", "why": why, "t0": t0, "ticks": [t0 + d for d in SHOTS], "jpgs": {}, "box": [round(float(x), 1) for x in b],
                        "sig": s, "track": list(key), "confirmed": bool(ok), "entity": int(eid), "wid": w["id"], "k": int(w["k"]), "until": int(w["until"]), "visit": int(self.visit[i]), "close": round(float(close), 2),
+                       "proto": None if self.pscore[i].get(key) is None else round(self.pscore[i][key][0], 3),
                        "text": JUDGE.format(who=f" ({self.who})" if self.who else "", expect=w["expect"], phrase=self.phrase.get(eid, "the named object"), rel=RELS.get(w["relation"], RELS["near"]), mark="{mark}"), "at": int(self.tick)}
         ph = self.phrase.get(eid, "the named object")
         self.cur[i]["text2"] = STRICT.format(who=f" ({self.who})" if self.who else "", rel=(ONTOP if w["relation"] == "on_top" else RELS.get(w["relation"], RELS["near"])).replace("the named object", f"the named object \"{ph}\""))
