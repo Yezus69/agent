@@ -223,6 +223,9 @@ def test_family_offsets_the_program_inside_one_chunk_and_the_scorer_puts_it_in_t
         futs = sc.pool(plan, [0, 1], torch.zeros(2, 3, 5), torch.ones(2, 2) * 50, np.ones((2, 8), bool))
         a = len(plan.stops) + sc.m
         assert (futs[0, a:a + 4].numpy() == f).all() and not (futs[1, a:a + 4].numpy() == f).all() and sc.stats["fam_plans"] == 1
+        sc.futs = futs
+        sc.chose(plan, [0, 1], torch.tensor([a + 1, 3]))
+        assert sc.stats["fam_picks"] == 1 and json.loads(json.dumps(sc.stats))["fam_picks"] == 1
 
 
 def test_the_trainer_reads_the_attempt_bit_as_a_milestone_class_event_at_the_goal_share(tmp_path):

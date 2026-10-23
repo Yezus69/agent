@@ -641,7 +641,7 @@ class Scorer:
             self.eleft[i] = plan.commit
         self.pick[idx] = b.cpu().numpy()
         a = len(plan.stops) + self.m
-        self.stats["fam_picks"] += sum(self.fams[i] is not None and a <= self.pick[i] < a + len(self.fams[i]) for i in idx)
+        self.stats["fam_picks"] += int(sum(self.fams[i] is not None and a <= self.pick[i] < a + len(self.fams[i]) for i in idx))
         if self.strike:
             self.hit(idx, b)
         S = self.futs.shape[1]
