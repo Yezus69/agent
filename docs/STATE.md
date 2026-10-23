@@ -1,10 +1,53 @@
-# State (2026-10-22 morning)
+# State (2026-10-23 morning)
 
 Goal and rules: AGENTS.md. Failed ideas with numbers, cost and why: `docs/FAILED.md` (read before proposing anything).
 Everything before 2026-10-16 (runs n1-n8, M1, M2, the credit defect, gates, panels) is in git history at 6aec23b; the
 afternoon's state (route runs dv1-dv6, swimming, practice, the distilled head) at ce82d6e. Older history by tag.
 
 ## Start here (next session)
+MORNING 2026-10-23 (S5 night: run41 21:44-03:54; Opus monitors + morning writer; runs/s5/loop: NIGHT2.md, COACH.md, RESULT41.md,
+run41/NOTES.md, run41/sheets/; runs/s5/LOOP.md; runs/s4/VERDICTS.md after "18:32"). ZERO stars, 0 pounds, 0 judged attempts at the post.
+s4-int 9bb7726 merges s5-one 80f4678 (tree = run41's 3ca4617); test_loop/coach/wmp/wm: 45 passed on CPU.
+- BUILT ON s5-one (10-22): the always-on LOOP (couch/agent/loop.py replaces the practice mode, 3ced738..fd9b967): one goal per body from
+  the chain (the practice field folded in as {entity, relation, until}); every tick the hands' goal cost + a back-off from enemy tracks
+  that approach by their own camera-compensated motion; own-sense salient moments looked at by Sol (identify for unconfirmed candidates,
+  attempt for confirmed ones, 5 frames); judged successes as ATTEMPT_OK into the store; the policy trainer follows the fleet (arm M
+  hot-reloads it). SUCCESS VALIDITY (c451d5d: prior identity + box >= 8x16 px + a second strict look, else "unverified", no bit).
+  Per-body COACHING (079b805: Sol reads each body's own logs + its last 3 frames every 15 min, sets a waypoint or place goal per body).
+- RUN41: 40 bodies from power-on, 360 min, 104,898 ticks/body; V = 20 frozen-CRL bodies, M = 20 WM-policy bodies; all 40 coached.
+  Control run40c (no coaching, 40 V bodies, stopped at 128 min). Delivery (ever in the course): 25/40 at 120 min (V 16, M 9) vs
+  run40c 28/40 (Wilson CI90 0.49-0.74 vs 0.57-0.80; V-only 16/20 vs 28/40, exact p 0.54): coaching gave no gain (expected >= 34/40).
+  32/40 at 360 min (V 19, M 13). Arm M delivered worse (13/20 vs 19/20, p 0.04) and never reached the post (0/20 vs 6/20 bodies,
+  p 0.02), as W did in wmfleet3.
+- AT THE POST (telemetry < 900 u, scoring only): 9 arrivals / 6 bodies in 6 h, all V, 7 in the first 2 h (control: 10 in 2 h);
+  3.9 s alive (body CI90 2.8-6.0) vs 6.7; hits 0.78 (0.50-1.25); dead 4/9 (0.25-0.67) vs 5/10, all < 20 s; arrivals 1-5 4.9 s and
+  1 dead, 6-9 2.7 s and 3 dead: no gain. 10 identify looks there, the post confirmed once (the body left 2.9 s later); 0 attempt
+  asks, 0 judged attempts, 0 successes. Sheets: Mario walks into the Chomp's lunge, is bitten, knocked down or dies; he never jumps
+  toward the post.
+- THE FALSE TARGET: 26 judged attempts, all arm M, all at a cannon, blocks or signs near the start 5.8-8.8k u from the post (Sol: "the
+  wooden anchor stake ... miss"); identify confirmations 88 false : 1 real; the Loop's focus shortcut skipped chains to stake_jump_base/
+  post_center 90 times at 4.9-7.8k u (none < 2k) and that waypoint timed out 692 times. In-course body-ticks within 2k u of the post:
+  1.1% V / 0.8% M; V's share fell from 4.4% (60-120 min) to <= 0.8% after 120 min while skips rose (14 -> 42/h); cause not isolated.
+- THE THINKER WAS BLIND AT THE POST: its post sheet was black in all 24 calls (lost-lives sheet in 23); it rendered only after the
+  fleet's final episode flush (pieces are written every 9,000 ticks, ~31 wall-min). No coach goal named the post; 76 coached in-course
+  arrivals, none within 900 u. Cost: 24 Sol coaching calls 0.81M tokens; 1,738 Sol looks 14.7M; 2,170 Luna arrival checks 15.1M;
+  weekly meter 3% -> 5%.
+- LEARNER: wmp 144,611 -> 495,806 steps on cuda:0, 25 saves, 23 fleet reloads; relation events 0 all night: nothing about the goal to learn.
+- KILLS: delivery read at 120 min not met (25 >= 20); survival (9 < 10 arrivals) and learning (26 < 50) never evaluable. One
+  evaluation-only watcher fix (its learning kill counted identify looks; it would have stopped the run at ~100 min). No crash, no
+  restart; all four processes exited by themselves.
+- DISTANCE TO THE BAR (all 120 stars, same code): unchanged and large. 0 stars, 0 pounds; in 240 body-hours the agent visited the
+  first star's object 9 times, attempted it 0 times, and its learner got 0 positive labels. Blockers in order: (1) goal identity (Sol
+  confirms look-alikes 88:1 and a confirmation re-routes the chain); (2) navigation inside a course (median 5-7k u from the goal; M
+  worse than V); (3) engagement beside a hazard (the threat term backs off or the body is bitten; nothing approaches and jumps);
+  (4) arrival supply (~1.5/h on 40 bodies), far below what a learner needs; (5) the thinker sees no frame of the decisive moments.
+Next (each gated on existing data within the hour, per the 10-21 rule): (1) the thinker's sheets from frames that exist (the live
+ring in run/now, or a flush per call) with a brightness check before each call (CPU test + 1 call); (2) identity measured offline on
+run41's 1,636 stored identify shots (telemetry labels, evaluation only): precision on the real post must beat 0.5 before any run, and
+no chain skip from a confirmed track until it does; (3) arm M out of the fleet until it navigates (2 runs against it); (4) engagement
+at the post practised in the world model from run41's 9 recorded visits (store + episodes; run40c's frames are deleted), not by
+more fleet hours; (5) then one 40-body V run with a shuffled-verdict twin, primaries arrivals and judged attempts at the post.
+
 MORNING 2026-10-22 (night S4 20:00-07:00; Fable commanding, Opus 5.5 builders; runs/s4: VERDICTS.md after "19:45", wm2/GATES.md,
 wmfleet3/run/curve_final.out, wmfleet3/LOOK.md, memprobe/RESULT.md, RECUR.md, CONTRAST.md, wm/NIGHT.md). ZERO stars; 0 pounds on
 the stake. s4-int d8ccb95 merges s4-launch 80fda40 (= the play tree + s4-wm-night 9fcd97c); 79 wm/wmp/scorer/effect tests pass.
