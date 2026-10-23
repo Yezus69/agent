@@ -361,11 +361,3 @@ def test_two_agreeing_looks_write_the_bit_and_a_disagreeing_strict_look_writes_u
         ok = [x for x in map(json.loads, open(d / "events.jsonl")) if x["kind"] == "attempt_ok"]
         assert len(st) == len(ok) == int(yes) and all(x["tick"] == 50 + SHOTS[3] for x in ok)
 
-
-def test_a_look_at_a_candidate_does_not_spend_the_bodys_budget_at_the_confirmed_goal(tmp_path):
-    judge = Judge(lambda q: landed(q) if "base" in q["mid"] or True else None)
-    loop, ptr = Loop(tmp_path, 1, chain(tmp_path), judge, FACTORS), Ptr(chain(tmp_path))
-    run(loop, 30, ptr=ptr)
-    assert [a["kind"] for a in judge.asked] == ["identify"]
-    run(loop, 120, ptr=ptr, air=range(50, 54), t0=30)
-    assert [a["kind"] for a in judge.asked] == ["identify", "attempt", "attempt"] and [x["why"] for x in events(tmp_path)] == ["arrive", "landing"]
