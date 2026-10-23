@@ -393,7 +393,7 @@ def tally(src):
     return {"p_dh": f / n if n else 0.0, "p_md": fm / nm if nm else 0.0, "t_ms": float(np.median(tm)) if tm else None, "events": [sum(s.count[i] for s in src) for i in range(4)]}
 
 
-EVCOL = {("ev", 1): 0, ("ev", 2): 1, ("ev", 128): 2, ("ms", 1): 3}
+EVCOL = {("ev", 1): 0, ("ev", 2): 1, ("ev", 128): 2, ("ms", 1): 3, ("ms", 2): 3}
 
 
 class Belief:
