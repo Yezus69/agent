@@ -156,13 +156,20 @@ estimates from commit and note dates. Telemetry was used only to score unless an
   bitten, knocked down or killed; it never jumps toward the post. Why: the threat term only backs off; nothing proposes approach-
   and-jump at a guarded target, and a 3-5 s visit leaves no time for a confirmed identity plus an attempt look. Revisit with
   engagement learned from outcomes (world-model practice from recorded visits), not a back-off rule.
-- **A judge's identity yes that re-routes the chain (the Loop's focus shortcut, S5 run41)** - Sol's identify looks confirmed 88
-  false objects (a cannon on a stone mound, brown blocks, signs near the start) vs the real post once; each yes let the chain skip
-  to the practice waypoint: 90 skips to stake_jump_base/post_center at 4.9-7.8k units (none < 2k), 692 timeouts there, and all 26
-  judged attempts (arm M) at false objects 5.8-8.8k units away. Astra flagged it before launch (run41_review risk 2; not applied,
-  design change). Why: one VLM yes on a 5-frame look is not grounding (look-alikes, 2-D depth), and letting it move the global goal
-  turns each false yes into minutes of travel to the wrong place. Revisit with identity precision measured offline on the stored
-  shots (>= 0.5 on the real post) and no chain skip from a track.
+- **One judge look as goal identity over the detector's candidate stream (S5 run41 identify looks, 10-22 21:44-03:54; re-measured
+  offline by the FIX42 gate)** - Sol answered 1,633 identify looks: 89 confirmations, 88 of them false (a cannon on a stone mound,
+  brown blocks, signs near the start) vs the real post ONCE (body 11 at 65 min, which left 2.9 s later); 1,544 refusals. Only 3 of
+  the 1,633 shots had the post inside the box with the body < 900 u (7 at any distance); the detector held a track on the post for 63
+  of the 257 body-ticks within 900 u. Re-asked with the same look, Sol says yes again to 55/88 false yeses, to 0/149 refusals: not
+  noise. Why: one VLM yes on a 5-frame look (look-alikes, 2-D depth, 88% of looks boxing frame 1 with a box 6 ticks later) over a
+  stream that is 99.6% wrong. Revisit with independent second views of a track or a cleaner stream, gated offline on > 7 positives.
+- **The goal jump: a confirmed identity moves the body's chain step to the target's waypoint (the Loop's focus shortcut, ec9dd07,
+  S5 run41; removed 211e681)** - 118 chain skips, 90 of them to stake_jump_base/post_center from 4.9-7.8k units (median 7.1k, none
+  < 2k; per hour 3/14/24/42/23/12); that waypoint timed out 692 times (555 arm M, median 7.2k u); all 26 judged attempts (arm M) were
+  at false objects 5.8-8.8k units away; arm V's in-course share within 2k u of the post fell from 4.4% (60-120 min) to <= 0.8% after
+  120 min while skips rose (cause not isolated). Astra flagged it before launch (run41_review risk 2; not applied, design change).
+  Why: each false yes re-routes the global goal and costs minutes of travel to the wrong place. 211e681: forward only by confirmed
+  arrivals or coach goals (3 CPU tests); its effect on navigation is unmeasured (run42 did not run).
 - **A better identify prompt as the fix for goal identity (FIX42 gate, 10-23 04:17-04:33, scripts/identity_gate.py, 741 Sol calls,
   5.4M tokens, meter 5% -> 6%, runs/s5/loop/FIX42.md)** - run41's 1,633 answered identify shots re-asked on 240 (all 3 real, all 88
   false confirmations, 149 of 1,542 refusals) + 7 detector tracks on the post as extra positives; V1 the loop's 5-frame look, V2 one

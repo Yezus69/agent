@@ -1,4 +1,4 @@
-# State (2026-10-23 morning, FIX42 05:00)
+# State (2026-10-23 morning, 08:00 update)
 
 Goal and rules: AGENTS.md. Failed ideas with numbers, cost and why: `docs/FAILED.md` (read before proposing anything).
 Everything before 2026-10-16 (runs n1-n8, M1, M2, the credit defect, gates, panels) is in git history at 6aec23b; the
@@ -41,16 +41,26 @@ s4-int 9bb7726 merges s5-one 80f4678 (tree = run41's 3ca4617); test_loop/coach/w
   confirms look-alikes 88:1 and a confirmation re-routes the chain); (2) navigation inside a course (median 5-7k u from the goal; M
   worse than V); (3) engagement beside a hazard (the threat term backs off or the body is bitten; nothing approaches and jumps);
   (4) arrival supply (~1.5/h on 40 bodies), far below what a learner needs; (5) the thinker sees no frame of the decisive moments.
-FIX42 (10-23 04:00-05:00, s5-one 99951cb/211e681/f0b7ca5, runs/s5/loop/FIX42.md): (B) a confirmed identity no longer moves a chain
-step; (D) the Recorder writes each body's open piece to run/now/eNN_open.npz every 600 ticks and the thinker's sheets read it; (C)
-runs/s5/loop/run42/cmd.sh = run41 without arm M (not launched); (A) the identity gate on run41's stored shots FAILED for every prompt
-(best V3: precision 0.031 at recall 0.90; 1 held-out positive), so no prompt was adopted and no fleet ran. CPU suite 442 passed.
-Next (each gated on existing data within the hour, per the 10-21 rule): (1) the thinker's sheets from frames that exist (the live
-ring in run/now, or a flush per call) with a brightness check before each call (CPU test + 1 call); (2) identity measured offline on
-run41's 1,636 stored identify shots (telemetry labels, evaluation only): precision on the real post must beat 0.5 before any run, and
-no chain skip from a confirmed track until it does; (3) arm M out of the fleet until it navigates (2 runs against it); (4) engagement
-at the post practised in the world model from run41's 9 recorded visits (store + episodes; run40c's frames are deleted), not by
-more fleet hours; (5) then one 40-body V run with a shuffled-verdict twin, primaries arrivals and judged attempts at the post.
+08:00 UPDATE (night writer 2, written 04:45; runs/s5/loop/FIX42.md, gate42/result.json; no RESULT42). s4-int fast-forwarded to s5-one
+000506f (A 99951cb, B 211e681, D f0b7ca5); CPU suite 442 passed (FIX42); test_loop + test_coach 25 passed after the merge.
+- (A) IDENTITY GATE FAILED. scripts/identity_gate.py re-asked Sol (gpt-6.1-sol, low) on run41's stored identify shots; real = body
+  < 900 u and the post projected inside the padded box (telemetry scores only). n 247 = 240 of 1,633 answered shots (all 3 real, all
+  88 false confirmations, 149 of 1,542 refusals, weight 10.3) + 7 detector tracks on the post; 10 positives; body-bootstrap CI90.
+  Gate: precision >= 0.90 at recall >= 0.5 on held-out bodies b%6==5 (n 28, ONE positive).
+    V1 the loop's 5-frame look, frame-1 box:  precision 0.018 (0.00-0.06)    recall 0.60 (0.17-0.88)  held-out 0.50 (0.0-1.0)
+    V2 claim-tick frame + box + phrase:       precision 0.011 (0.003-0.023)  recall 0.80 (0.67-1.00)  held-out 0.016 (0.0-0.05)
+    V3 V2 + chain-derived context, "instead": precision 0.031 (0.007-0.081)  recall 0.90 (0.67-1.00)  held-out 0.031 (0.0-0.16)
+  Nothing adopted; loop.py's look unchanged. Why: 3 of 1,633 shots are real (the stream is 99.6% wrong), so 0.90 needs a false-yes
+  rate of ~0.03%; V3's is 5.8% (V1 3.4%, V2 17%); V1's false yeses are systematic (re-asked: yes again on 55/88, on 0/149 refusals).
+  Post seen from 1.8-2.2k u counted real: V3 0.27 (0.06-0.54). Unfixed: 88% of V1 looks box frame 1 with the box from 6 ticks
+  later. Cost 741 Sol calls, 5.37M tokens, 16 min, weekly meter 5% -> 6%.
+- (B) a confirmed identity never moves a chain step (forward only by confirmed arrivals or coach goals). (D) the Recorder writes each
+  body's open piece every 600 ticks and the thinker's sheets read it (CPU test: no black panel at tick 1,200). B and D untested live.
+  (C) runs/s5/loop/run42/cmd.sh = run41 without arm M (40 V bodies, seed 32, stores without lantern2/probe and wmfleet3): ready.
+- RUN42 DID NOT RUN: the gate failed and the rule says stop after B-D; this look would still send attempts to signs and cannons.
+Next: identity from more than one look, gated offline first: V3 on two independent views of one track; a cleaner candidate stream
+(detector confidence/size); identity only past the preceding waypoint. Each gate needs > 7 positive tracks (~1.5 arrivals/h on 40
+bodies); then engagement at the post in the world model from run41's 9 visits; then one V run with a shuffled-verdict twin.
 
 MORNING 2026-10-22 (night S4 20:00-07:00; Fable commanding, Opus 5.5 builders; runs/s4: VERDICTS.md after "19:45", wm2/GATES.md,
 wmfleet3/run/curve_final.out, wmfleet3/LOOK.md, memprobe/RESULT.md, RECUR.md, CONTRAST.md, wm/NIGHT.md). ZERO stars; 0 pounds on
