@@ -5,7 +5,7 @@ import torch
 
 from couch.agent.chain import load
 from couch.agent.crl import Source
-from couch.agent.loop import SCHEMA, SHOTS, Loop, family, quads
+from couch.agent.loop import CHECK, SCHEMA, SHOTS, Loop, family, quads
 from couch.agent.motor import ATTEMPT_OK, MILESTONE, H
 from couch.agent.novelty import jpeg
 from couch.agent.play import outcome_log
@@ -18,6 +18,7 @@ from couch.tests.test_wmp import synth
 JUMP = [{"stick": "none", "tilt": "full", "buttons": [], "ticks": 2}, {"stick": "up", "tilt": "half", "buttons": ["A"], "ticks": 3}, {"stick": "none", "tilt": "full", "buttons": [], "ticks": 12}]
 POUND = [{"stick": "none", "tilt": "full", "buttons": ["A"], "ticks": 2}, {"stick": "none", "tilt": "full", "buttons": [], "ticks": 3}, {"stick": "none", "tilt": "full", "buttons": ["Z"], "ticks": 2}]
 POST, FRAME = [3, 3, 160, 100, 30, 50, 0, 0, 0, 0.3, 1], np.full((240, 320, 3), 90, np.uint8)
+SLIVER = [3, 3, 170, 120, 2.5, 12.6, 0, 0, 0, 0.3, 1]
 JPG, TOK = jpeg(FRAME), np.random.default_rng(0).integers(-100, 100, (15, 20, 64)).astype(np.int8)
 
 
@@ -70,6 +71,8 @@ class Judge:
 
 
 def landed(q):
+    if q["schema"] is CHECK:
+        return {"yes": True, "object": "the tall post"}
     return {"target_visible": True, "landed": True, "miss": "", "evidence_frame": 4, "marked": True, "quadrant": sorted(quads([160, 100, 30, 50], (240, 320)))[0]}
 
 
@@ -77,7 +80,7 @@ def scene(feet, post=True, enemy=None):
     e = np.zeros((1, 8, 11), np.float32)
     e[0, 0] = [1, 1, feet[0], feet[1] - 12, 12, 24, 0, 0, 10, 0.9, 1]
     if post:
-        e[0, 1] = POST
+        e[0, 1] = POST if post is True else post
     if enemy is not None:
         e[0, 2] = [2, 2, *enemy[:2], *(enemy[2:4] or (40, 40)), 0, 0, 10, *(enemy[4:] or (0.8,)), 1]
     return e
@@ -135,7 +138,9 @@ def test_a_salient_landing_near_the_goal_raises_exactly_one_claim_with_five_mark
     loop, ptr = Loop(tmp_path, 1, chain(tmp_path), judge, FACTORS), Ptr(chain(tmp_path))
     loop.yes[0].add((1, 0))
     outs = run(loop, 150, ptr=ptr, air=range(50, 54))
-    assert len(judge.asked) == 1 and judge.asked[0]["kind"] == "attempt" and judge.asked[0]["schema"] is SCHEMA and judge.asked[0]["t"] == 50 + SHOTS[-1]
+    assert [q["kind"] for q in judge.asked] == ["attempt", "attempt"] and judge.asked[0]["schema"] is SCHEMA and judge.asked[1]["schema"] is CHECK and judge.asked[0]["t"] == 50 + SHOTS[-1]
+    s = judge.asked[1]
+    assert len(s["frames"]) == 4 and not any((x == [255, 0, 255]).all(-1).any() for x in s["frames"]) and "ON TOP of the named object \"tall post\"" in s["text"] and "(small man)" in s["text"]
     f = judge.asked[0]["frames"]
     assert len(f) == 5 and (f[0] == [255, 0, 255]).all(-1).any() and not (f[1] == [255, 0, 255]).all(-1).any()
     assert "tall post" in judge.asked[0]["text"] and "lands on the post top" in judge.asked[0]["text"]
@@ -144,6 +149,7 @@ def test_a_salient_landing_near_the_goal_raises_exactly_one_claim_with_five_mark
     assert all(fm is not None and fm.shape == (4, H, len(FACTORS)) for t, _, fm in outs if t > 2)
     r = events(tmp_path)
     assert len(r) == 1 and r[0]["why"] == "landing" and r[0]["t0"] == 50 and r[0]["ticks"] == [50 + d for d in SHOTS] and r[0]["verdict"] == "landed" and r[0]["success"]
+    assert r[0]["second"] == {"yes": True, "object": "the tall post"} and r[0]["refuse"] == [] and r[0]["minbox"] == [8.0, 16.0] and r[0]["secs"] == r[0]["secs2"] == 2.0
 
 
 def test_the_verdict_prices_the_stored_row_and_until_successes_advance_the_waypoint(tmp_path):
@@ -313,3 +319,50 @@ def test_an_unconfirmed_practice_object_ahead_of_the_chain_is_looked_at_and_a_ye
     r = events(tmp_path)
     assert [(x["why"], x["wid"], x["k"], x["identity"]) for x in r] == [("arrive", "base", 1, True)]
     assert ptr.got == [("goto", 0, 1)] and ptr.k[0] == 1 and all(o is None for t, o, _ in outs if t < 21)
+
+def test_a_landed_verdict_on_a_sliver_box_is_unverified_and_writes_no_bit(tmp_path):
+    judge = Judge(landed)
+    loop, ptr = Loop(tmp_path, 1, chain(tmp_path), judge, FACTORS), Ptr(chain(tmp_path))
+    loop.yes[0].add((1, 0))
+    run(loop, 150, ptr=ptr, air=range(50, 54), post=SLIVER)
+    r = events(tmp_path)
+    assert [q["kind"] for q in judge.asked] == ["attempt"] and [(x["verdict"], x["refuse"], x["success"], x["minbox"]) for x in r] == [("unverified", ["box"], False, [8.0, 16.0])]
+    assert not loop.marks and not ptr.got and json.loads((tmp_path / "loop.json").read_text())["minbox"] == [8.0, 16.0, 320, 240]
+
+
+def test_a_landed_verdict_on_an_identity_seen_only_in_the_same_look_is_unverified(tmp_path):
+    judge = Judge(landed)
+    loop, ptr = Loop(tmp_path, 1, chain(tmp_path), judge, FACTORS), Ptr(chain(tmp_path))
+    run(loop, 150, ptr=ptr, air=range(50, 54))
+    r = events(tmp_path)
+    assert [q["kind"] for q in judge.asked] == ["identify"] and [(x["verdict"], x["refuse"], x["identity"], x["success"]) for x in r] == [("unverified", ["identity"], True, False)]
+    assert not loop.marks and not ptr.got and (1, 0) in loop.yes[0]
+
+
+def test_two_agreeing_looks_write_the_bit_and_a_disagreeing_strict_look_writes_unverified(tmp_path):
+    for yes in (True, False):
+        d = tmp_path / str(yes)
+        d.mkdir()
+        judge = Judge(lambda q: landed(q) if yes or q["schema"] is not CHECK else {"yes": False, "object": "a cannon"})
+        loop, ptr = Loop(d, 1, chain(d), judge, FACTORS), Ptr(chain(d))
+        loop.yes[0].add((1, 0))
+        st = []
+        for t in range(1, 150):
+            run(loop, t + 1, ptr=ptr, air=range(50, 54), t0=t)
+            st += [(i, back) for i, back in loop.marks]
+            outcome_log(d, None, [(int(i), "attempt_ok", ATTEMPT_OK, t, int(back)) for i, back in loop.marks])
+            loop.marks.clear()
+        r = events(d)
+        assert [q["kind"] for q in judge.asked] == ["attempt", "attempt"] and [q["mid"] for q in judge.asked][1] == judge.asked[0]["mid"] + ":s"
+        assert [(x["verdict"], x["refuse"], x["success"], x["wins"], x["answer"]["landed"], x["second"]["yes"]) for x in r] == [("landed", [], True, 1, True, True) if yes else ("unverified", ["strict"], False, 0, True, False)]
+        ok = [x for x in map(json.loads, open(d / "events.jsonl")) if x["kind"] == "attempt_ok"]
+        assert len(st) == len(ok) == int(yes) and all(x["tick"] == 50 + SHOTS[3] for x in ok)
+
+
+def test_a_look_at_a_candidate_does_not_spend_the_bodys_budget_at_the_confirmed_goal(tmp_path):
+    judge = Judge(lambda q: landed(q) if "base" in q["mid"] or True else None)
+    loop, ptr = Loop(tmp_path, 1, chain(tmp_path), judge, FACTORS), Ptr(chain(tmp_path))
+    run(loop, 30, ptr=ptr)
+    assert [a["kind"] for a in judge.asked] == ["identify"]
+    run(loop, 120, ptr=ptr, air=range(50, 54), t0=30)
+    assert [a["kind"] for a in judge.asked] == ["identify", "attempt"] and [x["why"] for x in events(tmp_path)] == ["arrive", "landing"]
