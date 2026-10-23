@@ -265,7 +265,7 @@ def test_drive_plans_toward_the_loops_goals_with_the_programs_buttons_and_marks_
         def __init__(self):
             self.marks, self.confirmed, self.got = [], np.zeros(2, bool), []
 
-        def step(self, tick, ent, foot, frames, jpgs, tok, hurt, dead, ptr, gapx, has, still):
+        def step(self, tick, ent, foot, frames, jpgs, tok, hurt, dead, ptr, gapx, has, still, patches=None):
             self.got.append((tick, len(jpgs), hurt.shape, has.copy()))
             out, fams = [None, None], [None, None]
             if 5 <= tick < 10:
@@ -389,3 +389,82 @@ def test_a_look_at_a_candidate_does_not_spend_the_bodys_budget_at_the_confirmed_
     assert [a["kind"] for a in judge.asked] == ["identify"]
     run(loop, 120, ptr=ptr, air=range(50, 54), t0=30)
     assert [a["kind"] for a in judge.asked] == ["identify", "attempt", "attempt"] and [x["why"] for x in events(tmp_path)] == ["arrive", "landing"]
+
+
+class Seen:
+    def __init__(self, v):
+        self.v, self.calls = np.asarray(v, np.float32), []
+
+    def __call__(self, frames, boxes):
+        self.calls.append([list(b) for b in boxes])
+        return np.repeat(self.v[None], len(boxes), 0)
+
+
+def proto(thr=0.5, fthr=0.6):
+    from couch.perception.prototype import Prototype
+    e0 = np.eye(8, dtype=np.float32)[0]
+    return Prototype(e0[None], np.zeros(8), grid=e0[None], gmu=np.zeros(8), thr=thr, fthr=fthr, gfloor=0.5, ctx=0.1)
+
+
+def test_a_candidate_below_the_prototype_threshold_gets_no_judge_look_and_one_above_gets_one_per_remembered_view(tmp_path):
+    for above in (False, True):
+        d = tmp_path / str(above)
+        d.mkdir()
+        judge = Judge(landed)
+        loop, ptr = Loop(d, 1, chain(d), judge, FACTORS, proto=proto()), Ptr(chain(d))
+        loop.look = Seen(np.eye(8)[0] if above else np.eye(8)[1])
+        run(loop, 40, ptr=ptr)
+        assert loop.look.calls[0] == [[160.0, 100.0, 30.0, 50.0]] and len(loop.look.calls) == (3 if above else 4)
+        assert [a["kind"] for a in judge.asked] == (["identify"] if above else []) and (loop.counts["proto_no"] > 0) != above
+        if above:
+            assert events(d)[0]["identity"] is True and len(loop.mem) == 1
+            loop.reset(0, "left")
+            run(loop, 80, ptr=ptr, t0=40, post=[3, 3, 160, 100, 30, 50, 0, 0, 0, 0.3, 1])
+            assert [a["kind"] for a in judge.asked] == ["identify"] and loop.counts["memory_yes"] > 0
+
+
+def test_the_finder_offers_the_target_where_the_detector_has_no_box_and_entities_track_it(tmp_path):
+    from couch.perception.entities import Entities
+    loop, ptr = Loop(tmp_path, 1, chain(tmp_path), Judge(landed), FACTORS, proto=proto()), Ptr(chain(tmp_path))
+    loop.look = Seen(np.eye(8)[0])
+    g = np.zeros((1, 300, 8), np.float32)
+    g[0, :, 1] = 1
+    g[0, 6 * 20 + 13, :2] = (1, 0)
+    e = scene((200.0, 130.0), post=False)
+    loop.step(1, e, np.array([[200.0, 130.0, 1, 1, 0]], np.float32), FRAME[None], [JPG], TOK[None], np.zeros(1, bool), np.zeros(1, bool), ptr, np.zeros(1), np.ones(1, bool), patches=g)
+    assert [(i, eid) for i, eid, _, _ in loop.found] == [(0, 3)] * 1 and loop.found[0][2][:2] == [13 * 16 + 8, 6 * 16 + 8] and loop.found[0][3] >= 0.6
+    loop.step(2, e, np.array([[200.0, 130.0, 1, 1, 0]], np.float32), FRAME[None], [JPG], TOK[None], np.zeros(1, bool), np.zeros(1, bool), ptr, np.zeros(1), np.ones(1, bool), patches=g)
+    assert len(loop.found) == 1
+    loop.look = Seen(np.eye(8)[1])
+    loop.found.clear()
+    loop.step(30, e, np.array([[200.0, 130.0, 1, 1, 0]], np.float32), FRAME[None], [JPG], TOK[None], np.zeros(1, bool), np.zeros(1, bool), ptr, np.zeros(1), np.ones(1, bool), patches=g)
+    assert not loop.found
+
+    class NoDet:
+        def __call__(self, frames):
+            return np.zeros((len(frames), 4, 3), np.float32), np.zeros((len(frames), 4, 4), np.float32)
+    ros = [{"id": 1, "phrase": "small man", "kind": "avatar"}, {"id": 2, "phrase": "biter", "kind": "enemy"}, {"id": 3, "phrase": "tall post", "kind": "object"}]
+    ents = Entities(ros, 1, "cpu", det=NoDet(), sync=True)
+    p = torch.from_numpy(np.random.default_rng(0).normal(0, 1, (1, 15, 20, 64))).float()
+    ents.step(FRAME[None], p)
+    ents.offer(0, 3, [216.0, 104.0, 8.0, 16.0], 0.7)
+    out = ents.step(FRAME[None], p)
+    k = np.flatnonzero(out[0, :, 0] == 3)
+    assert len(k) == 1 and np.allclose(out[0, k[0], 2:6], [216.0, 104.0, 8.0, 16.0]) and np.isclose(out[0, k[0], 9], 0.7) and ents.stats["det_lag"] == 0
+
+
+def test_the_marked_frame_is_the_first_shot_that_holds_the_track_with_that_ticks_own_box(tmp_path):
+    judge = Judge(landed)
+    loop, ptr = Loop(tmp_path, 1, chain(tmp_path), judge, FACTORS), Ptr(chain(tmp_path))
+    born = 20
+    for t in range(1, 50):
+        e = scene((200.0, 130.0), post=t >= born)
+        if t >= born:
+            e[0, 1, 2], e[0, 1, 8] = 120.0 + 5 * (t - born), t - born
+        loop.step(t, e, np.array([[200.0, 130.0, 1, 1, 0]], np.float32), FRAME[None], [JPG], TOK[None], np.zeros(1, bool), np.zeros(1, bool), ptr, np.zeros(1), np.ones(1, bool))
+    q = judge.asked[0]
+    r = events(tmp_path)[0]
+    claim = r["ticks"][0] + 6
+    assert claim == born + 1 and r["mark"] == 3 and r["box0"][0] == 120.0 + 5 * (claim - born)
+    assert (q["frames"][2] == [255, 0, 255]).all(-1).any() and not (q["frames"][0] == [255, 0, 255]).all(-1).any()
+    assert "In frame 3 a magenta rectangle" in q["text"] and "{mark}" not in q["text"] and "the quadrant of frame 3" in q["text"]

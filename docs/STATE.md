@@ -5,6 +5,13 @@ Everything before 2026-10-16 (runs n1-n8, M1, M2, the credit defect, gates, pane
 afternoon's state (route runs dv1-dv6, swimming, practice, the distilled head) at ce82d6e. Older history by tag.
 
 ## Start here (next session)
+PROTO 2026-10-23 06:20 (runs/s5/loop/PROTO.md, runs/s5/loop/proto/): one-shot visual memory of the named target, couch/perception/prototype.py, gated
+and wired. Sol confirmed 83 first sightings (77/120 lantern2 train views, all real by telemetry, 0 of its 43 no's real; 6/7 run41 post tracks); DINOv3 crop
+look (2x box, 224 px, Eyes weights) vs 4 k-means prototypes (+4 from Sol-no views) + 0.1 if the entity named in the phrase is beside it; thr 0.408 = train
+recall 0.55. Held-out (b%6==5, body CI90): lantern2 boxes+finder precision 0.970 [0.959, 0.984], recall 0.633 [0.542, 0.673] (swapped-label control 0.524);
+run41 identify shots 1 yes of 132, true, recall 1/2 (Sol's look on the same shots: 3 yes, 1 true): PASS by the rule, but ONE yes; run41 train bodies
+(variants chosen there) 11/13 = 0.846. Finder recall 0.246 of posts the detector missed, its yeses 0.945. Wired: no judge look below thr, one Sol identify
+look per remembered view above it, finder -> Entities.offer, marked frame aligned with its own tick's box. run42/cmd.sh adds --proto (not launched).
 MORNING 2026-10-23 (S5 night: run41 21:44-03:54; Opus monitors + morning writer; runs/s5/loop: NIGHT2.md, COACH.md, RESULT41.md,
 run41/NOTES.md, run41/sheets/; runs/s5/LOOP.md; runs/s4/VERDICTS.md after "18:32"). ZERO stars, 0 pounds, 0 judged attempts at the post.
 s4-int 9bb7726 merges s5-one 80f4678 (tree = run41's 3ca4617); test_loop/coach/wmp/wm: 45 passed on CPU.

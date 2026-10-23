@@ -164,6 +164,7 @@ def main():
     ap.add_argument("--xp", type=float, default=0.0, help="probability that a standing body blocked 15-80 px from its target runs one structured button-timing chunk (logged in experiments.jsonl and plan.bin); with --crl or --xp > 0 every pool holds 48 structured candidates and is logged per tick in <run>/plan.bin")
     ap.add_argument("--remap", type=float, default=0.0, help="controller remapping (lock-step fleet): each body plays under one of 48 mappings (8 stick-grid symmetries x 6 A/B/Z permutations) and draws a new one every this many seconds of game time; the agent chooses, logs and learns its own pads, the game receives the remapped pad; changes in <run>/maps.bin; 0 = off")
     ap.add_argument("--remap-held", default="", help="comma-separated bodies that draw only from the 8 held-out mappings (all other bodies never use them)")
+    ap.add_argument("--proto", default="", help="the loop's one-shot visual memory of its practice target (couch/perception/prototype.py, built by scripts/proto_gate.py from thinker-confirmed first sightings): candidates of that entity pass a DINOv3 prototype check before any judge look (one judge look per remembered view), and a finder proposes the target where the detector has no box; empty = every candidate goes to the judge")
     ap.add_argument("--luna", default="gpt-6-luna", help="the Codex model that confirms every state-changing local-VLM yes (chain arrival); with --verify-effect-model, --ent and a chain, the always-on loop (couch/agent/loop.py) has the stronger model judge every salient moment near the goal box; none = the local VLM only and no loop")
     ap.add_argument("--luna-cap", type=int, default=60, help="at most this many confirmation calls per minute (token bucket); an overflow is logged (events.jsonl luna_skip) and the local VLM's second look decides")
     ap.add_argument("--verify-effect-model", default="", help="a stronger Codex model (e.g. gpt-6.1-sol) that judges the loop's attempts and identity looks (its own client, flight 3, timeout 90 s, outside the --luna-cap bucket) and the verifier's star and milestone claims; empty = no loop")
@@ -310,7 +311,9 @@ def main():
         if a.chain and a.ent and luna is not None and luna.sx is not None:
             from couch.agent.loop import Loop
             luna.kinds |= {"attempt", "identify"}
-            loop = Loop(run, a.envs, a.chain, luna, env.factors)
+            if a.proto:
+                from couch.perception.prototype import Prototype
+            loop = Loop(run, a.envs, a.chain, luna, env.factors, proto=Prototype.load(a.proto) if a.proto else None)
         ents = None
         if a.ent:
             from couch.perception.entities import Entities, roster

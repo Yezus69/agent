@@ -9,15 +9,16 @@ import torch
 from couch.agent.chain import CLS, EAGE, ECONF, EH, EVIS, EW, EX, EY, ID, aim, avatar, contact, gap
 from couch.agent.motor import H
 from couch.perception.entities import CELL, SLOTS
+from couch.perception.prototype import near as beside
 
 RELS = {"on_top": "standing on top of the named object (supported by it, feet on its top surface), not beside, behind or in front of it and not in the air above it",
         "touching": "touching the named object", "near": "standing right next to the named object", "inside": "inside the named object", "away_from": "far away from the named object"}
 JUDGE = ("These are five frames of a video game in time order, one attempt by the player's character{who}: frame 1 at the start of the attempt, frames 2, 3, 4 and 5 at 0.3, 0.6, 1 and 2 seconds "
-         "after it. The attempt: \"{expect}\". The named object is: \"{phrase}\". In frame 1 a magenta rectangle marks the thing the character went for. target_visible: is the named object itself "
+         "after it. The attempt: \"{expect}\". The named object is: \"{phrase}\". In frame {mark} a magenta rectangle marks the thing the character went for. target_visible: is the named object itself "
          "visible in at least one frame? A different object (a platform, block, pillar, bar, rock, tree, fence, sign or wall) is not it; say false if you cannot point to it. landed: in frame 5, is "
          "the character {rel}? miss: if landed is false, one line on what the character did and where it ended relative to the named object; empty if landed is true. evidence_frame: the frame "
-         "(1 to 5) that best shows your landed answer. marked: is the thing inside the magenta rectangle in frame 1 the named object itself, and not a similar-looking different object? quadrant: "
-         "the quadrant of frame 1 that holds the named object (none if it is not in frame 1). If target_visible is false, landed and marked are false.")
+         "(1 to 5) that best shows your landed answer. marked: is the thing inside the magenta rectangle in frame {mark} the named object itself, and not a similar-looking different object? quadrant: "
+         "the quadrant of frame {mark} that holds the named object (none if it is not in frame {mark}). If target_visible is false, landed and marked are false.")
 QUADS = ("top_left", "top_right", "bottom_left", "bottom_right")
 SCHEMA = {"type": "object", "properties": {"target_visible": {"type": "boolean"}, "landed": {"type": "boolean"}, "miss": {"type": "string", "maxLength": 240}, "evidence_frame": {"type": "integer", "minimum": 1, "maximum": 5},
                                            "marked": {"type": "boolean"}, "quadrant": {"type": "string", "enum": list(QUADS) + ["none"]}},
@@ -30,6 +31,7 @@ MINBOX = (8.0, 16.0, 320, 240)
 SHOTS, OFFSETS, LEAD, RING = (0, 3, 6, 10, 20), (0, 3, 6, 10), 6, 32
 ENEMY, CALM, STEP, NEARH, BACKH, BACKT, OVER, KEEP, SURE = 2, 5, 1.0, 2.0, 3.0, 15, 0.5, 30, 0.3
 VERIFY, RADIUS, KNOW, SAME, BLIND, EVERY, HOLDCAP, PAD, AIR = 2, 6.0, 0.85, 0.85, 2, 300, 300, 4, 2
+RESCORE, FIND = 10, 20
 
 
 def cover(b, a):
@@ -91,8 +93,8 @@ def jpg(b):
 
 
 class Loop:
-    def __init__(self, run, n, chain, judge, factors):
-        self.run, self.n, self.judge, self.factors = Path(run), n, judge, list(factors)
+    def __init__(self, run, n, chain, judge, factors, proto=None):
+        self.run, self.n, self.judge, self.factors, self.proto, self.look = Path(run), n, judge, list(factors), proto, None
         (self.run / "loop" / "shots").mkdir(parents=True, exist_ok=True)
         c = json.loads(Path(chain).read_text())
         ents = {int(x["id"]): x for x in c.get("entities") or []}
@@ -100,6 +102,10 @@ class Loop:
         self.who = next((x["phrase"] for x in ents.values() if x.get("kind") == "avatar"), "")
         p = c.get("practice") or {}
         self.focus = int(p["entity"]) if p.get("entity") is not None else None
+        ph = getattr(proto, "phrase", "")
+        self.pid = next((k for k, x in ents.items() if ph and x["phrase"] == ph), self.focus) if proto is not None else None
+        low = self.phrase.get(self.pid, "").lower()
+        self.cids = {k for k, x in ents.items() if k != self.pid and x.get("kind") != "avatar" and x["phrase"].lower() in low}
         (self.run / "loop.json").write_text(json.dumps({"share": 1.0 / max(1, int(p.get("until") or 1)), "focus": self.focus, "minbox": MINBOX}))
         z = lambda v=0: np.full(n, v)
         self.enat, self.backat, self.last, self.air, self.up, self.visit, self.seen, self.blind = z(-10 ** 9), z(-10 ** 9), z(-10 ** 9), z(), z(), z(), z(), z()
@@ -108,6 +114,7 @@ class Loop:
         self.yes, self.no, self.came, self.was = [set() for _ in range(n)], [set() for _ in range(n)], [set() for _ in range(n)], [(False, False)] * n
         self.wins, self.ins, self.confirmed = [collections.Counter() for _ in range(n)], np.zeros(n, bool), np.zeros(n, bool)
         self.queue, self.wait, self.marks, self.counts, self.mem, self.tick = [], {}, [], collections.Counter(), [], 0
+        self.pscore, self.found, self.fat = [{} for _ in range(n)], [], z(-10 ** 9)
         state = self.run / "loop" / "state.json"
         if state.exists():
             self.mem = [[np.array(x, np.float32), bool(ok), int(k)] for x, ok, k in json.loads(state.read_text()).get("mem", [])]
@@ -146,6 +153,9 @@ class Loop:
                 continue
             key = (int(k), int(round(self.tick - e[k, EAGE])))
             if key in self.no[i]:
+                continue
+            if eid == self.pid and self.look is not None and key not in self.yes[i] and self.pscore[i].get(key, (-9.0,))[0] < self.proto.thr:
+                self.counts["proto_no"] += 1
                 continue
             s = signature(tok, b) if tok is not None else None
             if key not in self.yes[i]:
@@ -203,16 +213,18 @@ class Loop:
         if self.cur[i] is not None:
             self.event(self.cur[i], why)
             self.cur[i] = None
-        for q in (self.yes, self.no, self.came, self.dh, self.ring):
+        for q in (self.yes, self.no, self.came, self.dh, self.ring, self.pscore):
             q[i].clear()
         self.was[i], self.air[i], self.seen[i], self.key[i], self.confirmed[i], self.blind[i] = (False, False), 0, 0, None, False, 0
         self.visit[i] += 1
 
-    def step(self, tick, ent, foot, frames, jpgs, tok, hurt, dead, ptr=None, gapx=None, has=None, still=None):
+    def step(self, tick, ent, foot, frames, jpgs, tok, hurt, dead, ptr=None, gapx=None, has=None, still=None, patches=None):
         self.tick = tick
         out, fams = [None] * self.n, [None] * self.n
         self.heard(ptr)
         hw = np.shape(frames)[1:3]
+        if self.look is not None and ent is not None:
+            self.identify(ent, foot, frames, patches, dead, ptr)
         for i in range(self.n):
             inside = bool(ptr is not None and ptr.inside[i])
             if dead[i] or (self.ins[i] and not inside):
@@ -281,6 +293,40 @@ class Loop:
         self.send()
         return out, fams
 
+    def identify(self, ent, foot, frames, patches, dead, ptr):
+        P, todo, wins = self.proto, [], []
+        for i in range(self.n):
+            if dead[i] or (ptr is not None and not ptr.inside[i]):
+                continue
+            e = np.asarray(ent[i], np.float32)
+            a = avatar(e, foot[i])[0]
+            m = (e[:, ID] == self.pid) & (e[:, EVIS] > 0.5) & (e[:, EW] > 0) & (e[:, EH] > 0)
+            for k in np.flatnonzero(m):
+                key = (int(k), int(round(self.tick - e[k, EAGE])))
+                if key not in self.yes[i] and key not in self.no[i] and self.tick - self.pscore[i].get(key, (0, -10 ** 9))[1] >= RESCORE:
+                    todo.append((i, key, e[k, EX:EH + 1].copy(), a))
+            if patches is not None and not m.any() and self.tick - self.fat[i] >= FIND:
+                self.fat[i] = self.tick
+                g = patches[i].float().cpu().numpy() if torch.is_tensor(patches) else np.asarray(patches[i], np.float32)
+                g = g.reshape(np.shape(frames)[1] // CELL, np.shape(frames)[2] // CELL, -1)
+                wins += [(i, w, a) for w in P.windows(P.cells(g), a)]
+        if not todo and not wins:
+            return
+        rows = [(i, b, a) for i, _, b, a in todo] + wins
+        en = lambda i: [list(x[EX:EH + 1]) + [x[ECONF]] for x in np.asarray(ent[i], np.float32) if int(x[ID]) in self.cids and x[EVIS] > 0.5]
+        sc = P.score(self.look([frames[i] for i, _, _ in rows], [b for _, b, _ in rows]), [beside(b, en(i), a) for i, b, a in rows])
+        for (i, key, _, _), v in zip(todo, sc[:len(todo)]):
+            self.pscore[i][key] = (float(v), self.tick)
+            self.counts["proto_looks"] += 1
+        best = {}
+        for (i, w, _), v in zip(wins, sc[len(todo):]):
+            self.counts["find_looks"] += 1
+            if v >= P.fthr and v > best.get(i, (None, -9.0))[1]:
+                best[i] = (w, float(v))
+        for i, (w, v) in best.items():
+            self.found.append((i, self.pid, w, v))
+            self.log(i, "found", box=[round(float(x), 1) for x in w], score=round(v, 3))
+
     def claim(self, i, why, t0, w, eid, b, s, key, ok, close):
         if self.cur[i] is not None:
             self.counts["salient_busy"] += 1
@@ -292,7 +338,7 @@ class Loop:
         t0 = max(int(t0), self.ring[i][0][0])
         self.cur[i] = {"mid": f"{i}:l:{self.tick}", "env": int(i), "kind": "attempt" if ok else "identify", "why": why, "t0": t0, "ticks": [t0 + d for d in SHOTS], "jpgs": {}, "box": [round(float(x), 1) for x in b],
                        "sig": s, "track": list(key), "confirmed": bool(ok), "entity": int(eid), "wid": w["id"], "k": int(w["k"]), "until": int(w["until"]), "visit": int(self.visit[i]), "close": round(float(close), 2),
-                       "text": JUDGE.format(who=f" ({self.who})" if self.who else "", expect=w["expect"], phrase=self.phrase.get(eid, "the named object"), rel=RELS.get(w["relation"], RELS["near"]))}
+                       "text": JUDGE.format(who=f" ({self.who})" if self.who else "", expect=w["expect"], phrase=self.phrase.get(eid, "the named object"), rel=RELS.get(w["relation"], RELS["near"]), mark="{mark}"), "at": int(self.tick)}
         ph = self.phrase.get(eid, "the named object")
         self.cur[i]["text2"] = STRICT.format(who=f" ({self.who})" if self.who else "", rel=(ONTOP if w["relation"] == "on_top" else RELS.get(w["relation"], RELS["near"])).replace("the named object", f"the named object \"{ph}\""))
         self.counts["claims_" + why] += 1
@@ -312,17 +358,21 @@ class Loop:
             self.event(r, "lost")
             self.cur[i] = None
             return
-        pick = [r["jpgs"][min(have, key=lambda t: abs(t - x))] for x in r["ticks"]]
-        b, e0 = r["box"], pick[0][1]
-        if e0 is not None:
-            k, born = r["track"]
-            if e0[k, ID] == r["entity"] and int(round(r["ticks"][0] - e0[k, EAGE])) == born:
-                b = [float(x) for x in e0[k, EX:EH + 1]]
-        shots = [jpg(x[0]) for x in pick]
-        shots[0], r["box0"], r["hw"] = marked(shots[0], b), [round(float(x), 1) for x in b], list(shots[0].shape[:2])
+        near_ = [min(have, key=lambda t: abs(t - x)) for x in r["ticks"]]
+        pick = [r["jpgs"][t] for t in near_]
+        k, born = r["track"]
+        j = next((j for j, (t, (_, e)) in enumerate(zip(near_, pick)) if e is not None and e[k, ID] == r["entity"] and int(round(t - e[k, EAGE])) == born and e[k, EVIS] > 0.5), None)
+        if j is None:
+            j, b = int(np.argmin([abs(t - r["at"]) for t in near_])), r["box"]
+        else:
+            b = [float(x) for x in pick[j][1][k, EX:EH + 1]]
+        raw = [jpg(x[0]) for x in pick]
+        shots = list(raw)
+        shots[j], r["box0"], r["hw"], r["mark"] = marked(raw[j], b), [round(float(x), 1) for x in b], list(raw[0].shape[:2]), j + 1
+        r["text"] = r["text"].replace("{mark}", str(j + 1))
         r["minbox"] = [round(MINBOX[0] * r["hw"][1] / MINBOX[2], 1), round(MINBOX[1] * r["hw"][0] / MINBOX[3], 1)]
         np.savez_compressed(self.run / "loop" / "shots" / f"{r['mid'].replace(':', '_')}.npz", frames=np.stack(shots), ticks=np.array(r["ticks"]))
-        r["shots"], r["asked"] = shots, None
+        r["shots"], r["raw"], r["asked"] = shots, raw, None
         del r["jpgs"]
         self.queue.append(r)
         self.cur[i] = None
@@ -373,7 +423,7 @@ class Loop:
                 small = min(r["box"][2], r["box0"][2]) < r["minbox"][0] or min(r["box"][3], r["box0"][3]) < r["minbox"][1]
                 refuse = [x for x, bad in (("identity", not r["confirmed"] or (here and key in self.no[i])), ("box", small)) if bad] if v == "landed" else []
                 if v == "landed" and not refuse:
-                    self.queue.append(r | {"mid": r["mid"] + ":s", "first": a, "idv": idv, "secs": cost, "heard": self.tick, "shots": r["shots"][1:], "text": r["text2"]})
+                    self.queue.append(r | {"mid": r["mid"] + ":s", "first": a, "idv": idv, "secs": cost, "heard": self.tick, "shots": r["raw"][1:], "text": r["text2"]})
                     continue
                 ok, second, v = False, None, "unverified" if refuse else v
             done = False
@@ -391,7 +441,7 @@ class Loop:
     def event(self, r, verdict, **kw):
         self.counts["v_" + verdict] += 1
         with open(self.run / "events.jsonl", "a") as fh:
-            fh.write(json.dumps({"tick": int(r["ticks"][-1]), "seen": int(self.tick), "env": int(r["env"]), "kind": "attempt", "verdict": verdict} | {k: v for k, v in r.items() if k not in ("shots", "text", "text2", "sig", "env", "jpgs", "kind", "first", "idv")} | {"ask": r["kind"]} | kw) + "\n")
+            fh.write(json.dumps({"tick": int(r["ticks"][-1]), "seen": int(self.tick), "env": int(r["env"]), "kind": "attempt", "verdict": verdict} | {k: v for k, v in r.items() if k not in ("shots", "raw", "text", "text2", "sig", "env", "jpgs", "kind", "first", "idv")} | {"ask": r["kind"]} | kw) + "\n")
 
     def save(self):
         p = self.run / "loop" / "state.json"

@@ -165,7 +165,7 @@ def texts(chain, wps, eid, r):
     who = next((x["phrase"] for x in ents.values() if x.get("kind") == "avatar"), "")
     w = next((w for w in wps if w["id"] == r.get("wid")), None) or next(w for w in wps if w["entity"] == eid)
     ph = ents[eid]["phrase"]
-    v1 = JUDGE.format(who=f" ({who})" if who else "", expect=w["expect"], phrase=ph, rel=RELS.get(w["relation"], RELS["near"]))
+    v1 = JUDGE.format(who=f" ({who})" if who else "", expect=w["expect"], phrase=ph, rel=RELS.get(w["relation"], RELS["near"]), mark=1)
     v2 = NAME.format(phrase=ph, context="", instead="")
     v3 = NAME.format(phrase=ph, context=context(ents, eid), instead=INSTEAD)
     return {"V1": (v1, SCHEMA), "V2": (v2, V2S), "V3": (v3, V3S)}

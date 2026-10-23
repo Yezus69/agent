@@ -370,6 +370,9 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
     run, dev, n = Path(run), torch.device(device), env.n
     run.mkdir(parents=True, exist_ok=True)
     eyes, rec, pool = Eyes(dev, env.frame_hw, batch_size=n), Recorder(run, n, film, 1, 40), ThreadPoolExecutor(8)
+    if loop is not None and getattr(loop, "proto", None) is not None:
+        from couch.perception.prototype import Look
+        loop.look = Look(eyes.encoder.model, dev, loop.proto.k, loop.proto.lo, loop.proto.out)
     chunks, prog, asks, gk = Chunks(n, env.factors, seed), Program(n, jitter=jitter, neutral=env.factors[0] // 2, seed=seed), Asks(n, dev, env.frame_hw), Asks(n, dev, env.frame_hw)
     plan = Planner(n, chunks, samples, support=support, eps=eps, seed=seed, keep=keep)
     plan.score = crl
@@ -782,7 +785,11 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                 fams = [None] * n
                 if loop is not None:
                     sc = None if ent0 is None or carried is None else np.where((jump > 0.35)[:, None, None], np.nan, carried.float().cpu().numpy())
-                    acts, fams = loop.step(tick, ent, foot3[:, -1].float().cpu().numpy(), frames, jp, tok3[:, -1].cpu().numpy() if ent is not None else None, (sev & HIT) > 0 if sev is not None else np.zeros(n, bool), d, pointer, gap, has, sc)
+                    acts, fams = loop.step(tick, ent, foot3[:, -1].float().cpu().numpy(), frames, jp, tok3[:, -1].cpu().numpy() if ent is not None else None, (sev & HIT) > 0 if sev is not None else np.zeros(n, bool), d, pointer, gap, has, sc, patches=patches)
+                    for fi, fe, fb, fs in getattr(loop, "found", []):
+                        ents.offer(fi, fe, fb, fs)
+                    if getattr(loop, "found", None):
+                        loop.found.clear()
                     for i, a in enumerate(acts):
                         if a is None:
                             continue

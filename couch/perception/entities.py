@@ -86,8 +86,13 @@ class Entities:
         self.c, self.wh, self.v = np.zeros((n, SLOTS, 2), np.float32), np.zeros((n, SLOTS, 2), np.float32), np.zeros((n, SLOTS, 2), np.float32)
         self.born, self.conf, self.vis = np.zeros((n, SLOTS), np.int64), np.zeros((n, SLOTS), np.float32), np.zeros((n, SLOTS), bool)
         self.miss, self.dmiss, self.tmpl = np.zeros((n, SLOTS), np.int64), np.zeros((n, SLOTS), np.int64), None
-        self.prevd, self.plast, self.hud = [[] for _ in range(n)], [None] * n, None
+        self.prevd, self.plast, self.hud, self.extra = [[] for _ in range(n)], [None] * n, None, {}
         self.stats = {"det_frames": 0, "det_batches": 0, "det_lag": 0}
+
+    def offer(self, i, eid, b, s):
+        j = np.flatnonzero(self.qid == eid)
+        if len(j):
+            self.extra.setdefault(int(i), []).append((int(j[0]), np.asarray(b, np.float32), float(s)))
 
     def clear(self, mask):
         for a in (self.id, self.cls, self.c, self.wh, self.v, self.conf, self.vis, self.miss, self.dmiss):
@@ -139,7 +144,7 @@ class Entities:
             out.append(sorted(dets, key=lambda d: -d[2]))
         return idx, out
 
-    def merge(self, t0, idx, dets, pn0):
+    def merge(self, t0, idx, dets, pn0, ext=False):
         dt = self.t - t0
         self.stats["det_lag"] = dt
         gw = int(self.g[:, 0].max().item() // CELL + 1)
@@ -147,7 +152,7 @@ class Entities:
             self.hud = np.zeros((len(self.ents), len(self.g)), np.float32)
         for r, (i, ds) in enumerate(zip(idx, dets)):
             used = np.zeros(SLOTS, bool)
-            moved = self.plast[i] is not None and float((pn0[r] * self.plast[i]).sum(-1).mean()) < self.scene
+            moved = not ext and self.plast[i] is not None and float((pn0[r] * self.plast[i]).sum(-1).mean()) < self.scene
             keep = []
             for j, b, s in ds:
                 c = int(np.clip(b[1] // CELL, 0, len(self.g) // gw - 1) * gw + np.clip(b[0] // CELL, 0, gw - 1))
@@ -156,7 +161,8 @@ class Entities:
                     self.hud[j, c] = self.hud[j, c] + 1 if same else self.hud[j, c] * 0.5
                 if self.hud[j, c] < self.hudn:
                     keep.append((j, b, s))
-            self.prevd[i], self.plast[i] = ds, pn0[r]
+            if not ext:
+                self.prevd[i], self.plast[i] = ds, pn0[r]
             for j, _, _ in set((j, 0, 0) for j, _, _ in ds) - set((j, 0, 0) for j, _, _ in keep):
                 self.stats[f"hud_{self.qid[j]}"] = self.stats.get(f"hud_{self.qid[j]}", 0) + 1
             for j, b, s in keep:
@@ -183,6 +189,8 @@ class Entities:
                     self.tmpl[i, k] = ft
                 used[k] = True
                 self.c[i, k], self.wh[i, k], self.conf[i, k], self.vis[i, k], self.miss[i, k], self.dmiss[i, k] = b[:2] + self.v[i, k] * dt, b[2:], s, True, 0, 0
+            if ext:
+                continue
             self.dmiss[i] += (self.id[i] > 0) & ~used
             m = np.zeros_like(self.vis)
             m[i] = self.dmiss[i] >= self.dlost
@@ -198,6 +206,10 @@ class Entities:
             self.clear(np.asarray(done, bool))
             self.last[np.asarray(done, bool)] = -10 ** 9
         self.track(pn)
+        if self.extra:
+            idx, lag = np.array(sorted(self.extra)), self.stats["det_lag"]
+            self.merge(self.t, idx, [self.extra[i] for i in idx], pn[idx], ext=True)
+            self.extra, self.stats["det_lag"] = {}, lag
         if self.fut is not None and self.fut[2].done():
             self.merge(self.fut[0], *self.fut[2].result(), self.fut[1])
             self.fut = None
