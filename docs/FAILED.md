@@ -155,7 +155,9 @@ estimates from commit and note dates. Telemetry was used only to score unless an
   post, 0 successes; the trainer's relation events stayed 0 for 351k steps. Sheets: the body walks into the Chomp's lunge and is
   bitten, knocked down or killed; it never jumps toward the post. Why: the threat term only backs off; nothing proposes approach-
   and-jump at a guarded target, and a 3-5 s visit leaves no time for a confirmed identity plus an attempt look. Revisit with
-  engagement learned from outcomes (world-model practice from recorded visits), not a back-off rule.
+  engagement learned from outcomes (world-model practice from recorded visits), not a back-off rule. Re-run with identity fixed
+  (run42, PROTO, 40 V, 150 min): 24 arrivals / 16 bodies, 10 attempt asks, 8 judged, all miss, 0 successes: identity was not the
+  only missing link; the hands still never jump onto the stake.
 - **One judge look as goal identity over the detector's candidate stream (S5 run41 identify looks, 10-22 21:44-03:54; re-measured
   offline by the FIX42 gate)** - Sol answered 1,633 identify looks: 89 confirmations, 88 of them false (a cannon on a stone mound,
   brown blocks, signs near the start) vs the real post ONCE (body 11 at 65 min, which left 2.9 s later); 1,544 refusals. Only 3 of
@@ -187,6 +189,11 @@ estimates from commit and note dates. Telemetry was used only to score unless an
   black in 24/24 and 23/24 calls (frames read from episode pieces flushed every 9,000 ticks, ~31 wall-min), so it coached from each
   body's last 3 key frames: local unsticking (moat, painting, "leave the recess"), never the route to the goal. Revisit with sheets
   that render (checked before each call) and a within-run control (--coach list).
+- **Thinker sheets from each body's open piece (FIX42-D f0b7ca5, S5 run42, 10 Sol coaching calls, 346k tokens)** - the frames now
+  exist (lost-lives sheet non-black in 7/10 calls vs 1/24 in run41), but the post sheet was empty (mean 0.0) in 10/10 calls while
+  24 arrivals reached < 900 units of the post: route.py selects post visits by the body's chain step (stake_jump_base/post_center),
+  which no body held (0 spells; the chain advances only by confirmed arrivals since B). Why: a visit defined by the plan's step, not
+  by the agent's own sense of being at the target. Revisit keyed on own-sense arrivals at a confirmed target track.
 - **Arm M (WM-policy proposals, hot-reloaded) as the fleet's controller (S5 run41; S4 wmfleet3 before it)** - delivery 13/20 vs V
   19/20 bodies (exact p 0.044; 9 vs 16 at 120 min, p 0.048), 0/20 bodies at the post vs 6/20 (p 0.02); M's course positions pile up
   in the start area (median 7.3k units from the post vs V 5.3k). The second run in which M navigates worse (fleet3: W 0 stake

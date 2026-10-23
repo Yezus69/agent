@@ -1,4 +1,4 @@
-# State (2026-10-23 morning, 08:00 update)
+# State (2026-10-23 late morning update)
 
 Goal and rules: AGENTS.md. Failed ideas with numbers, cost and why: `docs/FAILED.md` (read before proposing anything).
 Everything before 2026-10-16 (runs n1-n8, M1, M2, the credit defect, gates, panels) is in git history at 6aec23b; the
@@ -11,7 +11,7 @@ look (2x box, 224 px, Eyes weights) vs 4 k-means prototypes (+4 from Sol-no view
 recall 0.55. Held-out (b%6==5, body CI90): lantern2 boxes+finder precision 0.970 [0.959, 0.984], recall 0.633 [0.542, 0.673] (swapped-label control 0.524);
 run41 identify shots 1 yes of 132, true, recall 1/2 (Sol's look on the same shots: 3 yes, 1 true): PASS by the rule, but ONE yes; run41 train bodies
 (variants chosen there) 11/13 = 0.846. Finder recall 0.246 of posts the detector missed, its yeses 0.945. Wired: no judge look below thr, one Sol identify
-look per remembered view above it, finder -> Entities.offer, marked frame aligned with its own tick's box. run42/cmd.sh adds --proto (not launched).
+look per remembered view above it, finder -> Entities.offer, marked frame aligned with its own tick's box. run42 ran with --proto: LATE MORNING UPDATE below.
 MORNING 2026-10-23 (S5 night: run41 21:44-03:54; Opus monitors + morning writer; runs/s5/loop: NIGHT2.md, COACH.md, RESULT41.md,
 run41/NOTES.md, run41/sheets/; runs/s5/LOOP.md; runs/s4/VERDICTS.md after "18:32"). ZERO stars, 0 pounds, 0 judged attempts at the post.
 s4-int 9bb7726 merges s5-one 80f4678 (tree = run41's 3ca4617); test_loop/coach/wmp/wm: 45 passed on CPU.
@@ -68,6 +68,25 @@ s4-int 9bb7726 merges s5-one 80f4678 (tree = run41's 3ca4617); test_loop/coach/w
 Next: identity from more than one look, gated offline first: V3 on two independent views of one track; a cleaner candidate stream
 (detector confidence/size); identity only past the preceding waypoint. Each gate needs > 7 positive tracks (~1.5 arrivals/h on 40
 bodies); then engagement at the post in the world model from run41's 9 visits; then one V run with a shuffled-verdict twin.
+LATE MORNING UPDATE (night writer 3, 08:30; runs/s5/loop/PROTO.md, proto/result.json, run42/RESULT42.md, run42/NOTES.md). s4-int fast-forwarded to s5-one db79e60
+(PROTO b5a425e + score logging db79e60); test_prototype + test_loop + test_coach 34 passed on CPU.
+- PROTO GATE PASSED (pre-registered: precision >= 0.90 at recall >= 0.5 on both held-out sets b%6==5, body-bootstrap CI90, control = Sol's yes/no labels swapped).
+  Seeds: 127 Sol calls (lantern2 placed-start views, DIAGNOSTIC data: 77 yes all real, 43 no none real; run41 post tracks 6/7) -> 83 pos / 44 neg views; thr 0.408
+  (train recall 0.55) and finder 0.533 (train precision 0.914) fixed on train bodies before any held-out number.
+    run41 held-out identify shots (132, 5 bodies): 1 yes, precision 1.00 [1.00, 1.00], recall 1/2 [0.00, 1.00]; swapped 0.023; Sol's own look 3 yes, 0.333
+    lantern2 held-out boxes + finder (6,188):      601 yes, precision 0.970 [0.959, 0.984], recall 0.633 [0.542, 0.673]; swapped 0.524 (recall 0.548)
+  The run41 half rests on ONE yes (run41 train bodies, variants chosen there: 0.846 [0.625, 1.00]); finder recall 0.246 [0.095, 0.371]. Cost 0.83M tokens, meter
+  6% -> 6%, cuda:0 ~20 min; 11 ms per 24 crops live. WIRED (drive.py --proto): no judge look below thr, above it the fleet view memory else one Sol identify look;
+  finder -> Entities.offer; the marked frame carries its own tick's box. Not wired: live re-seeding; a confirmed key is never re-scored (one tracker hop onto Mario).
+- RUN42 RAN (run42/cmd.sh after setup.sh, 05:52-08:22; 40 bodies all V, no arm M, coaching 10 calls, trainer cuda:0; smoke42 passed; 0 crash/restart/kill).
+  Identity FIXED live: 31 Sol target confirmations: 28 on the post by label, 2 on the stake by sheet, 1 unclear = 0.97 (CI90 0.87-0.99) vs run41 1-4 of 89; prototype >= thr
+  rows on the post 89/99 = 0.90 (0.84-0.94) uncapped, 0.58 strict; recall 57/89 boxes = 0.64 (0.55-0.72); 38 Sol target looks vs 1,633. Delivery 38/40 at 120 min
+  vs run40c 28/40 (Fisher p 0.006), run41 V 16/20 (p 0.09); post arrivals 24 / 16 bodies (CI90 15-34) vs run41 V x2 = 14 (6-23); 3.7 s alive, 3/24 dead.
+  The delivery gain's cause is NOT isolated (no arm M, no goal jump, prototype, tps 222-235 vs ~205); no concurrent shuffled twin.
+- ENGAGEMENT UNCHANGED: 10 attempt asks, 8 judged, all miss (boxes on the stake 6/8): Mario runs past, is knocked down or bitten, never jumps onto it; 0 successes,
+  0 stars; 1 telemetry on-top spell (e6, 18 ticks, no look); trainer 495,806 -> 646,554 steps, 0 positive labels. Post sheet empty in 10/10 calls (route.py counts
+  visits by chain step; no body held it); lost sheet rendered 7/10. Cost 346k coaching tokens, 123 Sol looks, 864 Luna asks, meter 6% -> 6%.
+Next: engagement at the post learned in the world model from the 33 recorded visits (run41 9 + run42 24), gated offline; post sheets keyed on own-sense arrivals.
 
 MORNING 2026-10-22 (night S4 20:00-07:00; Fable commanding, Opus 5.5 builders; runs/s4: VERDICTS.md after "19:45", wm2/GATES.md,
 wmfleet3/run/curve_final.out, wmfleet3/LOOK.md, memprobe/RESULT.md, RECUR.md, CONTRAST.md, wm/NIGHT.md). ZERO stars; 0 pounds on
