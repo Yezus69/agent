@@ -22,6 +22,11 @@ QUADS = ("top_left", "top_right", "bottom_left", "bottom_right")
 SCHEMA = {"type": "object", "properties": {"target_visible": {"type": "boolean"}, "landed": {"type": "boolean"}, "miss": {"type": "string", "maxLength": 240}, "evidence_frame": {"type": "integer", "minimum": 1, "maximum": 5},
                                            "marked": {"type": "boolean"}, "quadrant": {"type": "string", "enum": list(QUADS) + ["none"]}},
           "required": ["target_visible", "landed", "miss", "evidence_frame", "marked", "quadrant"], "additionalProperties": False}
+STRICT = ("These are four frames of a video game in time order, the last one 2 seconds after an attempt by the player's character{who}. In the last frame, is the character {rel}, the object clearly "
+          "and fully visible? Answer yes only if certain. object: say which object you see under or at the character in the last frame.")
+ONTOP = "standing ON TOP of the named object, feet on its top surface"
+CHECK = {"type": "object", "properties": {"yes": {"type": "boolean"}, "object": {"type": "string", "maxLength": 160}}, "required": ["yes", "object"], "additionalProperties": False}
+MINBOX = (8.0, 16.0, 320, 240)
 SHOTS, OFFSETS, LEAD, RING = (0, 3, 6, 10, 20), (0, 3, 6, 10), 6, 32
 ENEMY, CALM, STEP, NEARH, BACKH, BACKT, OVER, KEEP, SURE = 2, 5, 1.0, 2.0, 3.0, 15, 0.5, 30, 0.3
 VERIFY, RADIUS, KNOW, SAME, BLIND, EVERY, HOLDCAP, PAD, AIR = 2, 6.0, 0.85, 0.85, 2, 300, 300, 4, 2
@@ -95,7 +100,7 @@ class Loop:
         self.who = next((x["phrase"] for x in ents.values() if x.get("kind") == "avatar"), "")
         p = c.get("practice") or {}
         self.focus = int(p["entity"]) if p.get("entity") is not None else None
-        (self.run / "loop.json").write_text(json.dumps({"share": 1.0 / max(1, int(p.get("until") or 1)), "focus": self.focus}))
+        (self.run / "loop.json").write_text(json.dumps({"share": 1.0 / max(1, int(p.get("until") or 1)), "focus": self.focus, "minbox": MINBOX}))
         z = lambda v=0: np.full(n, v)
         self.enat, self.backat, self.last, self.air, self.up, self.visit, self.seen, self.blind = z(-10 ** 9), z(-10 ** 9), z(-10 ** 9), z(), z(), z(), z(), z()
         self.enemy, self.src, self.key, self.cur, self.speed = [None] * n, [None] * n, [None] * n, [None] * n, np.zeros(n)
@@ -236,13 +241,13 @@ class Loop:
             landed = ground and self.air[i] >= AIR
             if ground or not airborne:
                 self.air[i] = 0
-            w = ptr.waypoint(i) if inside else None
+            w = ptr.waypoint(i) if ptr is not None else None
             self.confirmed[i] = False
             if w is None or e is None:
                 self.collect(i)
                 continue
             got = None
-            for eid in dict.fromkeys(x for x in (w["entity"], self.focus) if x is not None):
+            for eid in dict.fromkeys(x for x in (w["entity"], self.focus if inside else None) if x is not None):
                 b, s, key, ok = self.target(i, e, a, tok[i] if tok is not None else None, eid)
                 if b is not None and (got is None or (ok and not got[4])):
                     got = (eid, b, s, key, ok)
@@ -291,6 +296,8 @@ class Loop:
         self.cur[i] = {"mid": f"{i}:l:{self.tick}", "env": int(i), "kind": "attempt" if ok else "identify", "why": why, "t0": t0, "ticks": [t0 + d for d in SHOTS], "jpgs": {}, "box": [round(float(x), 1) for x in b],
                        "sig": s, "track": list(key), "confirmed": bool(ok), "entity": int(eid), "wid": w["id"], "k": int(w["k"]), "until": int(w["until"]), "visit": int(self.visit[i]), "close": round(float(close), 2),
                        "text": JUDGE.format(who=f" ({self.who})" if self.who else "", expect=w["expect"], phrase=self.phrase.get(eid, "the named object"), rel=RELS.get(w["relation"], RELS["near"]))}
+        ph = self.phrase.get(eid, "the named object")
+        self.cur[i]["text2"] = STRICT.format(who=f" ({self.who})" if self.who else "", rel=(ONTOP if w["relation"] == "on_top" else RELS.get(w["relation"], RELS["near"])).replace("the named object", f"the named object \"{ph}\""))
         self.counts["claims_" + why] += 1
         self.collect(i)
 
@@ -316,6 +323,7 @@ class Loop:
                 b = [float(x) for x in e0[k, EX:EH + 1]]
         shots = [jpg(x[0]) for x in pick]
         shots[0], r["box0"], r["hw"] = marked(shots[0], b), [round(float(x), 1) for x in b], list(shots[0].shape[:2])
+        r["minbox"] = [round(MINBOX[0] * r["hw"][1] / MINBOX[2], 1), round(MINBOX[1] * r["hw"][0] / MINBOX[3], 1)]
         np.savez_compressed(self.run / "loop" / "shots" / f"{r['mid'].replace(':', '_')}.npz", frames=np.stack(shots), ticks=np.array(r["ticks"]))
         r["shots"], r["asked"] = shots, None
         del r["jpgs"]
@@ -326,12 +334,15 @@ class Loop:
         room = getattr(self.judge, "room", lambda kind: None)
         left = []
         for r in sorted(self.queue, key=lambda r: (not r["confirmed"], r["close"])):
-            if self.tick - r["ticks"][-1] > HOLDCAP:
-                self.event(r, "skip")
-            elif room(r["kind"]) is None and self.judge.ask(r["kind"], r["mid"], r["env"], self.tick, r["shots"], r["text"], schema=SCHEMA):
+            if self.tick - r.get("heard", r["ticks"][-1]) > HOLDCAP:
+                if "first" in r:
+                    self.event(r, "unverified", answer=r["first"], identity=r["idv"], success=False, secs=r["secs"], refuse=["skip"])
+                else:
+                    self.event(r, "skip")
+            elif room(r["kind"]) is None and self.judge.ask(r["kind"], r["mid"], r["env"], self.tick, r["shots"], r["text"], schema=CHECK if "first" in r else SCHEMA):
                 r["asked"] = self.tick
                 self.wait[r["mid"]] = r
-                self.counts["asks_" + r["kind"]] += 1
+                self.counts["asks_" + ("strict" if "first" in r else r["kind"])] += 1
             else:
                 left.append(r)
         self.queue = left
@@ -342,38 +353,48 @@ class Loop:
             if r is None:
                 continue
             i, a = r["env"], self.judge.answers.pop(mid, None) or {}
-            cost = getattr(self.judge, "took", {}).pop(mid, None)
-            v = "none" if "target_visible" not in a else "invisible" if not a["target_visible"] else "landed" if a.get("landed") else "miss"
+            cost, secs2 = getattr(self.judge, "took", {}).pop(mid, None), None
             here, key = r["visit"] == self.visit[i], tuple(r["track"])
-            idv = None if r["confirmed"] else identity(a, r["box0"], r["hw"])
-            if idv is not None:
-                self.remember(r["sig"], idv)
-                if here:
-                    (self.yes if idv else self.no)[i].add(key)
-            if r["confirmed"] and here and v in ("invisible", "landed", "miss"):
-                self.blind[i] = self.blind[i] + 1 if v == "invisible" else 0
-                if self.blind[i] >= BLIND:
-                    self.yes[i].discard(key)
-                    self.no[i].add(key)
-                    self.remember(r["sig"], False)
-                    self.blind[i] = 0
-                    self.log(i, "refuse", track=r["track"], box=r["box"])
-            ok = v == "landed" and (r["confirmed"] or idv is True)
+            if "first" in r:
+                ok, second, a, idv, cost, secs2 = a.get("yes") is True, a, r["first"], r["idv"], r["secs"], cost
+                v, refuse = ("landed", []) if ok else ("unverified", ["strict"])
+            else:
+                v = "none" if "target_visible" not in a else "invisible" if not a["target_visible"] else "landed" if a.get("landed") else "miss"
+                idv = None if r["confirmed"] else identity(a, r["box0"], r["hw"])
+                if idv is not None:
+                    self.remember(r["sig"], idv)
+                    if here:
+                        (self.yes if idv else self.no)[i].add(key)
+                if r["confirmed"] and here and v in ("invisible", "landed", "miss"):
+                    self.blind[i] = self.blind[i] + 1 if v == "invisible" else 0
+                    if self.blind[i] >= BLIND:
+                        self.yes[i].discard(key)
+                        self.no[i].add(key)
+                        self.remember(r["sig"], False)
+                        self.blind[i] = 0
+                        self.log(i, "refuse", track=r["track"], box=r["box"])
+                small = min(r["box"][2], r["box0"][2]) < r["minbox"][0] or min(r["box"][3], r["box0"][3]) < r["minbox"][1]
+                refuse = [x for x, bad in (("identity", not r["confirmed"] or (here and key in self.no[i])), ("box", small)) if bad] if v == "landed" else []
+                if v == "landed" and not refuse:
+                    self.queue.append(r | {"mid": r["mid"] + ":s", "first": a, "idv": idv, "secs": cost, "heard": self.tick, "shots": r["shots"][1:], "text": r["text2"]})
+                    continue
+                ok, second, v = False, None, "unverified" if refuse else v
             done = False
             if ok:
                 ev = a.get("evidence_frame") if isinstance(a.get("evidence_frame"), int) and 1 <= a["evidence_frame"] <= 5 else 5
                 self.marks.append((i, max(self.tick - r["ticks"][ev - 1], 0)))
                 self.wins[i][r["wid"]] += 1
-                if self.wins[i][r["wid"]] >= r["until"] and ptr is not None and ptr.inside[i] and ptr.k[i] == r["k"]:
-                    ptr.reached(i, r["k"])
+                w = ptr.waypoint(i) if ptr is not None else None
+                if self.wins[i][r["wid"]] >= r["until"] and w is not None and w["id"] == r["wid"]:
+                    ptr.reached(i, w["k"], r["wid"])
                     self.wins[i][r["wid"]], done = 0, True
-            self.event(r, v, answer=a, identity=idv, success=ok, done=done, wins=int(self.wins[i][r["wid"]]), secs=cost, late=not here)
+            self.event(r, v, answer=a, second=second, identity=idv, success=ok, done=done, wins=int(self.wins[i][r["wid"]]), secs=cost, secs2=secs2, late=not here, refuse=refuse)
             self.save()
 
     def event(self, r, verdict, **kw):
         self.counts["v_" + verdict] += 1
         with open(self.run / "events.jsonl", "a") as fh:
-            fh.write(json.dumps({"tick": int(r["ticks"][-1]), "seen": int(self.tick), "env": int(r["env"]), "kind": "attempt", "verdict": verdict} | {k: v for k, v in r.items() if k not in ("shots", "text", "sig", "env", "jpgs", "kind")} | {"ask": r["kind"]} | kw) + "\n")
+            fh.write(json.dumps({"tick": int(r["ticks"][-1]), "seen": int(self.tick), "env": int(r["env"]), "kind": "attempt", "verdict": verdict} | {k: v for k, v in r.items() if k not in ("shots", "text", "text2", "sig", "env", "jpgs", "kind", "first", "idv")} | {"ask": r["kind"]} | kw) + "\n")
 
     def save(self):
         p = self.run / "loop" / "state.json"

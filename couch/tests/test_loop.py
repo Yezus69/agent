@@ -43,7 +43,7 @@ class Ptr:
         self.got.append(("goto", i, j))
         self.k[i] = j
 
-    def reached(self, i, k):
+    def reached(self, i, k, wid=None):
         self.got.append(("reached", i, k, self.k[i]))
         self.k[i] = k + 1
 

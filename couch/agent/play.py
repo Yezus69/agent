@@ -18,7 +18,7 @@ from couch.agent.policy import counters, start_pad
 from couch.agent.replay import store
 from couch.perception.encoder import Eyes
 
-PIECE = 9000
+PIECE, KEY = 9000, 600
 
 
 def dump(path, **cols):
@@ -29,8 +29,10 @@ def dump(path, **cols):
 
 class Recorder:
     def __init__(self, run, n, film, stride=1, keep=40):
-        self.path, self.stars = Path(run) / "episodes", Path(run) / "stars"
+        self.path, self.stars, self.now = Path(run) / "episodes", Path(run) / "stars", Path(run) / "now"
         self.path.mkdir(parents=True, exist_ok=True)
+        self.now.mkdir(exist_ok=True)
+        self.keys = [[] for _ in range(n)]
         self.film, self.stride, self.keep, self.off = film, stride, keep, False
         self.saver = ThreadPoolExecutor(1)
         self.ep = np.array([1 + max([int(p.stem.split("_")[1]) for p in self.path.glob(f"e{i:02d}_?????.npz")], default=-1) for i in range(n)])
@@ -41,6 +43,10 @@ class Recorder:
             return
         if tick % 10 == 0:
             self.rows[i].append((tick, label, jpg))
+        if tick % KEY == 0:
+            self.keys[i] = self.keys[i][-2:] + [(tick, jpg)]
+            self.saver.submit(dump, self.now / f"e{i:02d}.npz", tick=np.array([t for t, _ in self.keys[i]], np.int32), jpg=np.frombuffer(b"".join(j for _, j in self.keys[i]), np.uint8),
+                              off=np.cumsum([0] + [len(j) for _, j in self.keys[i]]))
         if i < self.film and tick % self.stride == 0:
             self.frames[i].append((tick, pad.copy(), jpg))
 

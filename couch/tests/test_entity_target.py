@@ -100,6 +100,6 @@ def test_route_entities_schema_and_sanitizer():
     ans = {"entities": [{"id": 4, "phrase": "small man", "kind": "avatar"}, {"id": 1, "phrase": "tall post", "kind": "object"}, {"id": 7, "phrase": "red door", "kind": "object"},
                         {"id": 7, "phrase": "blue ball", "kind": "enemy"}, {"id": 9, "phrase": "", "kind": "pickup"}],
            "waypoints": [{"id": "a", "entity": 1, "on": "top"}, {"id": "b", "entity": 4, "on": "side"}, {"id": "c", "entity": 7, "on": "bogus"}, {"id": "d", "entity": None, "on": "top"}]}
-    ents, wps = route.entities(ans)
+    ents, wps, _ = route.entities(ans)
     assert ents == [{"id": 1, "phrase": "small man", "kind": "avatar"}, {"id": 2, "phrase": "tall post", "kind": "object"}, {"id": 7, "phrase": "red door", "kind": "object"}, {"id": 8, "phrase": "blue ball", "kind": "enemy"}]
     assert [(w["entity"], w["on"]) for w in wps] == [(2, "top"), (None, None), (7, "near"), (None, None)]
