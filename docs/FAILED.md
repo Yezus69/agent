@@ -163,6 +163,16 @@ estimates from commit and note dates. Telemetry was used only to score unless an
   design change). Why: one VLM yes on a 5-frame look is not grounding (look-alikes, 2-D depth), and letting it move the global goal
   turns each false yes into minutes of travel to the wrong place. Revisit with identity precision measured offline on the stored
   shots (>= 0.5 on the real post) and no chain skip from a track.
+- **A better identify prompt as the fix for goal identity (FIX42 gate, 10-23 04:17-04:33, scripts/identity_gate.py, 741 Sol calls,
+  5.4M tokens, meter 5% -> 6%, runs/s5/loop/FIX42.md)** - run41's 1,633 answered identify shots re-asked on 240 (all 3 real, all 88
+  false confirmations, 149 of 1,542 refusals) + 7 detector tracks on the post as extra positives; V1 the loop's 5-frame look, V2 one
+  claim-tick frame with the box and phrase, V3 V2 + chain-derived context ("belongs to the <entity in its phrase>, yes only if it is
+  visible near") + "instead". Precision at run41's mix (box on the post, body < 900 u): V1 0.018, V2 0.011, V3 0.031 (CI90 0.007-0.081),
+  recall 0.60 / 0.80 / 0.90; held-out bodies b%6==5 hold 1 positive; gate (0.90 at 0.5) failed, nothing adopted, no fleet. V3 drops
+  77/88 false confirmations but says yes to 5% of V1's refusals; counting the post seen from 2 km as real, V3 reaches 0.27 (0.06-0.54).
+  Why: the candidate stream is 99.6% wrong (the detector's target class fires on signs, blocks, a cannon, stumps, HUD), so a judge
+  would need a false-yes rate of ~0.03%; also 88% of V1 shots mark frame 1 with the box from 6 ticks later. Revisit with a cleaner
+  candidate stream or independent second views, gated offline on more than 7 positive tracks.
 - **Per-body coaching by the thinker every 15 min (S5 run41, 079b805, 24 Sol calls, 0.81M tokens, meter 3% -> 5% with the looks)** -
   645 goals on 40 bodies (373 place, 272 waypoint), 245 confirmed coached arrivals, 2 coach_skip (by design); delivery 25/40 in the
   course at 120 min vs the uncoached control run40c 28/40 (V-only 16/20 vs 28/40, exact p 0.54; expected >= 34/40); 76 coached

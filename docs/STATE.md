@@ -1,4 +1,4 @@
-# State (2026-10-23 morning)
+# State (2026-10-23 morning, FIX42 05:00)
 
 Goal and rules: AGENTS.md. Failed ideas with numbers, cost and why: `docs/FAILED.md` (read before proposing anything).
 Everything before 2026-10-16 (runs n1-n8, M1, M2, the credit defect, gates, panels) is in git history at 6aec23b; the
@@ -41,6 +41,10 @@ s4-int 9bb7726 merges s5-one 80f4678 (tree = run41's 3ca4617); test_loop/coach/w
   confirms look-alikes 88:1 and a confirmation re-routes the chain); (2) navigation inside a course (median 5-7k u from the goal; M
   worse than V); (3) engagement beside a hazard (the threat term backs off or the body is bitten; nothing approaches and jumps);
   (4) arrival supply (~1.5/h on 40 bodies), far below what a learner needs; (5) the thinker sees no frame of the decisive moments.
+FIX42 (10-23 04:00-05:00, s5-one 99951cb/211e681/f0b7ca5, runs/s5/loop/FIX42.md): (B) a confirmed identity no longer moves a chain
+step; (D) the Recorder writes each body's open piece to run/now/eNN_open.npz every 600 ticks and the thinker's sheets read it; (C)
+runs/s5/loop/run42/cmd.sh = run41 without arm M (not launched); (A) the identity gate on run41's stored shots FAILED for every prompt
+(best V3: precision 0.031 at recall 0.90; 1 held-out positive), so no prompt was adopted and no fleet ran. CPU suite 442 passed.
 Next (each gated on existing data within the hour, per the 10-21 rule): (1) the thinker's sheets from frames that exist (the live
 ring in run/now, or a flush per call) with a brightness check before each call (CPU test + 1 call); (2) identity measured offline on
 run41's 1,636 stored identify shots (telemetry labels, evaluation only): precision on the real post must beat 0.5 before any run, and
