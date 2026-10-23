@@ -206,11 +206,11 @@ def test_the_first_look_at_a_candidate_confirms_it_and_a_refusal_is_remembered_f
         assert len(loop2.mem) == 1 and loop2.recall(loop.mem[0][0]) is yes
 
 
-def test_a_confirmed_practice_object_within_reach_skips_the_chain_ahead_to_its_goal(tmp_path):
+def test_a_confirmed_practice_object_within_reach_never_moves_the_chain_step(tmp_path):
     loop, ptr = Loop(tmp_path, 1, chain(tmp_path), Judge(landed), FACTORS), Ptr(chain(tmp_path), k=0)
     loop.yes[0].add((1, 0))
-    run(loop, 10, ptr=ptr)
-    assert ptr.got == [("goto", 0, 1)] and ptr.k[0] == 1
+    outs = run(loop, 60, ptr=ptr)
+    assert ptr.got == [] and ptr.k[0] == 0 and all(o is None or o[0] != "goal" for _, o, _ in outs)
 
 
 def test_family_offsets_the_program_inside_one_chunk_and_the_scorer_puts_it_in_the_pool():
@@ -311,14 +311,34 @@ def test_the_trainer_resumes_a_policy_without_relation_heads_into_one_with_them(
     assert new.step == 77 and (new.critic[-1].weight[:4] == 0.5).all() and torch.equal(new.critic[-1].weight[4:], fresh) and new.critic[-1].bias[5] == 0 and not opt.state
 
 
-def test_an_unconfirmed_practice_object_ahead_of_the_chain_is_looked_at_and_a_yes_skips_the_chain_to_it(tmp_path):
+def test_an_unconfirmed_practice_object_ahead_of_the_chain_is_looked_at_and_a_yes_leaves_the_chain_step_unchanged(tmp_path):
     judge = Judge(landed)
     loop, ptr = Loop(tmp_path, 1, chain(tmp_path), judge, FACTORS), Ptr(chain(tmp_path), k=0)
     outs = run(loop, 40, ptr=ptr)
     assert [a["kind"] for a in judge.asked] == ["identify"] and "lands on the post top" in judge.asked[0]["text"]
     r = events(tmp_path)
     assert [(x["why"], x["wid"], x["k"], x["identity"]) for x in r] == [("arrive", "base", 1, True)]
-    assert ptr.got == [("goto", 0, 1)] and ptr.k[0] == 1 and all(o is None for t, o, _ in outs if t < 21)
+    assert ptr.got == [] and ptr.k[0] == 0 and all(o is None for t, o, _ in outs)
+
+
+def test_a_false_confirmation_far_from_the_goal_leaves_the_real_chain_step_unchanged(tmp_path):
+    from couch.agent.chain import ChainPointer
+
+    class Proposer:
+        answers = []
+
+        def drop(self, i):
+            pass
+
+    path = chain(tmp_path)
+    ptr = ChainPointer(path, 1, Proposer(), (240, 320), log=tmp_path, buttons=BUTTONS, factors=FACTORS)
+    ptr.inside[0], ptr.k[0] = True, 0
+    loop = Loop(tmp_path, 1, path, Judge(landed), FACTORS)
+    run(loop, 120, ptr=ptr, air=range(70, 74))
+    r = events(tmp_path)
+    assert r and r[0]["ask"] == "identify" and r[0]["identity"] is True and r[0]["k"] == 1
+    notes = [json.loads(x) for x in open(tmp_path / "chain.jsonl")] if (tmp_path / "chain.jsonl").exists() else []
+    assert ptr.k[0] == 0 and not [x for x in notes if x["kind"] in ("skip", "advance")]
 
 
 def test_a_landed_verdict_on_a_sliver_box_is_unverified_and_writes_no_bit(tmp_path):
