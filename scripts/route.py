@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from couch.agent import atlas_view
 from couch.agent.map3d import Map
-from couch.agent.player import program, schema as pschema
+from couch.agent.player import family, goals_schema, program, schema as pschema
 from couch.agent.scorer import ROW
 from couch.configs import load
 
@@ -641,9 +641,102 @@ def reflect(a, since):
     return b["end"]
 
 
+GTASK = ("REVIEW THE GOALS YOU GAVE YOUR BODIES. Your hands are a learned controller that plays every tick by itself and learns from its own experience, "
+         "including how to reach a frame you show it; you never press buttons. A goal is one frame from the KEYFRAMES sheet (each tile has its id above it): the "
+         "body's hands try to make its screen look like that frame within the deadline (ticks of 0.1 s, at most {limit}). A body without a goal explores on its "
+         "own, and at most half of the bodies have goals at any time. The GOAL TABLE and RECENT ENDS come from your bodies' own logs: reached means the hands' own "
+         "goal sense fired (it can be wrong), deadline means not reached in time, death means the life ended first. Choose goals that move toward the game's "
+         "objective and that the hands can learn to reach: repeat goals they nearly reach, drop goals that keep failing, and spread goals over places worth "
+         "practising. goals: up to {n} entries, each env (a body number, or -1 for every exploring body), goal (a keyframe id exactly as on the sheet), deadline "
+         "(ticks), name (a few words naming the goal as it looks on the screen), note (one line for yourself: why) and try (null, or an experiment the body runs "
+         "while it holds the goal: ordered segments of stick none / toward the point you mark on the goal frame / an angle in degrees relative to the camera, a tilt, "
+         "the buttons held and a duration range in ticks, plus point [x, y] on the goal frame in 0-1000 or null; attempts start more often the closer the body is "
+         "to the goal, and each is filmed). A goal already held with a new try changes only the experiment. rationale: one paragraph. Answer JSON only.")
+
+
+def goal_shape(n):
+    fam = goals_schema(BUTTONS)["properties"]["try"]
+    g = {"type": "object", "properties": {"env": {"type": "integer"}, "goal": {"type": "string"}, "deadline": {"type": "integer"}, "name": {"type": "string"}, "note": {"type": "string"}, "try": fam},
+         "required": ["env", "goal", "deadline", "name", "note", "try"], "additionalProperties": False}
+    return {"type": "object", "properties": {"goals": {"type": "array", "items": g, "maxItems": n}, "rationale": {"type": "string"}}, "required": ["goals", "rationale"], "additionalProperties": False}
+
+
+def goal_table(rows, hz=10.0):
+    by = collections.defaultdict(collections.Counter)
+    for r in rows:
+        if r["kind"] == "end":
+            k = by[(r["goal"], r.get("name", ""))]
+            k[r["why"]] += 1
+            k["secs"] += r["ticks"] / hz if r["why"] == "reached" else 0
+    return "".join(f"- {g} ('{nm}'): " + ", ".join(f"{w} {c[w]}" for w in ("reached", "deadline", "death", "replaced") if c[w]) + (f", mean {c['secs'] / c['reached']:.0f} s to reach" if c["reached"] else "") + "\n"
+                   for (g, nm), c in sorted(by.items(), key=lambda x: -sum(v for k, v in x[1].items() if k != "secs"))[:30]) or "- none yet\n"
+
+
+def goal_reflect(a):
+    from couch.agent.play import Keys, sheet
+    run, here = Path(a.reflect), Path(a.out)
+    here.mkdir(parents=True, exist_ok=True)
+    n = json.loads((run / "store" / "meta.json").read_text())["n"]
+    rows = jl(run / "goals.jsonl")
+    open_ = {}
+    for r in rows:
+        if r["kind"] == "command":
+            open_[r["body"]] = r
+        elif r["kind"] == "end":
+            open_.pop(r["body"], None)
+    keys = Keys(run, n).restore()
+    ids = keys.pick(-1, 36)
+    v = 1 + len(list(here.glob("goals_v*")))
+    vdir = here / f"goals_v{v}"
+    vdir.mkdir(parents=True, exist_ok=True)
+    im = sheet([(k, keys.get(k)) for k in ids])
+    if im is None:
+        print(json.dumps({"stop": "no keyframes"}), flush=True)
+        return None
+    cv2.imwrite(str(vdir / "sheet.jpg"), np.ascontiguousarray(im[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 88])
+    book = (run / "notebook" / "notebook.md").read_text() if (run / "notebook" / "notebook.md").exists() else ""
+    ends = [r for r in rows if r["kind"] == "end"][-30:]
+    recent = "".join(f"- body {r['body']}, tick {r['tick']}: {r['goal']} ('{r.get('name', '')}') {r['why']} after {r['ticks'] / 10:.0f} s\n" for r in ends) or "- none yet\n"
+    status = "".join(f"- B{b}: " + (f"goal {open_[b]['goal']} ('{open_[b].get('name', '')}') since tick {open_[b]['tick']}" if b in open_ else "exploring") + "\n" for b in range(n))
+    text = (f"{load('sm64')['brief'].strip()}\n\nNOTEBOOK (your own):\n{book or '(empty)'}\n\nGOAL TABLE (all goals so far, by keyframe id):\n{goal_table(rows)}\nRECENT ENDS:\n{recent}\n"
+            f"BODIES NOW:\n{status}\n{GTASK.format(limit=a.limit, n=n)}\n\nKEYFRAMES on the sheet ({len(ids)}): {', '.join(ids)}")
+    (vdir / "prompt.txt").write_text(text)
+    if a.dry:
+        return 0
+    if a.answer:
+        got = json.loads(Path(a.answer).read_text())
+        ans, model = got.get("answer", got), "replay:" + a.answer
+    else:
+        if calls(here) >= a.calls:
+            print(json.dumps({"stop": "call cap", "calls": calls(here), "cap": a.calls}), flush=True)
+            return None
+        from couch.agent.s2 import S2
+        s2 = S2(model=a.model, effort=a.effort, workers=1, limit=1, timeout=1200.0, log=str(vdir / "s2_raw.jsonl"), max_weekly=93)
+        try:
+            ans, model = s2.ask(text, [vdir / "sheet.jpg"], schema=goal_shape(n), key=f"goals-v{v}-{int(time.time())}", scale=1).result(), a.model
+        finally:
+            s2.close()
+        with open(here / "meter.jsonl", "a") as fh:
+            fh.write(json.dumps({"unix": time.time(), "model": a.model, "v": v, "kind": "goals"}) + "\n")
+    good, bad = [], []
+    for g in (ans or {}).get("goals") or []:
+        env, gid = g.get("env"), str(g.get("goal", "")).strip()
+        if gid not in ids or not isinstance(env, int) or not -1 <= env < n:
+            bad.append(g)
+            continue
+        good.append({"body": "all" if env < 0 else env, "goal": gid, "deadline": int(min(a.limit, max(10, int(g.get("deadline") or a.limit)))), "name": str(g.get("name", ""))[:80], "source": "route", "note": str(g.get("note", ""))[:200], "v": v} | ({"try": f} if (f := family(g.get("try"))) else {}))
+    with open(run / "commands.jsonl", "a") as fh:
+        fh.write("".join(json.dumps(c) + "\n" for c in good))
+    (vdir / "answer.json").write_text(json.dumps({"model": model, "answer": ans, "commands": good, "rejected": bad}, indent=1))
+    print(json.dumps({"v": v, "commands": len(good), "rejected": len(bad), "shown": len(ids)}), flush=True)
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--reflect", required=True)
+    ap.add_argument("--goals", type=int, default=0, help="1: the learner-mode goal protocol: review <run>/goals.jsonl and the run's keyframes, append goal commands (keyframe id, deadline, body or all) to <run>/commands.jsonl")
+    ap.add_argument("--limit", type=int, default=600, help="the longest goal deadline in ticks (--goals)")
     ap.add_argument("--since", type=int, default=0)
     ap.add_argument("--chain", default=str(OUT / "chain.json"))
     ap.add_argument("--out", default=str(OUT / "route"))
@@ -661,7 +754,7 @@ def main():
     since = a.since
     while True:
         t0 = time.time()
-        since = reflect(a, since)
+        since = goal_reflect(a) if a.goals else reflect(a, since)
         if not a.every or since is None or (Path(a.reflect) / "STOP").exists():
             break
         time.sleep(max(0.0, a.every * 60 - (time.time() - t0)))
