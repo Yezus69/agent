@@ -188,6 +188,11 @@ def test_agent_facade(tmp_path):
         h, z = ag.observe(tok, thumb, hud, pads(3, 1)[:, 0], first)
         first = torch.tensor([False, i == 1, False])
     assert z.shape == (3, 32) and h["len"].tolist() == [3, 1, 3] and (h["a"][1, -1] == torch.tensor(NEUTRAL)).all()
+    err = ag.stats()["err"]
+    assert err.shape == (3,) and err.dtype == np.float32 and np.isnan(err[1]) and np.isfinite(err[[0, 2]]).all()
+    ag2 = load("init", 1, FACT, "cpu", **TINY)
+    ag2.observe(tok[:1], thumb[:1], hud[:1], pads(1, 1)[:, 0], torch.tensor([True]))
+    assert np.isnan(ag2.stats()["err"]).all()
     g = ag.encode_goal(tok[:2], thumb[:2], hud[:2])
     m = ag.encode_goal(toks(2, 5))
     assert g.shape == (2, 16) and m.shape == (2, 16)

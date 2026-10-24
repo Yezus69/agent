@@ -177,6 +177,7 @@ class Agent:
         self.a = torch.tensor(NEUTRAL, device=self.dev).repeat(n, model.ctx, 1)
         self.len = torch.zeros(n, dtype=torch.long, device=self.dev)
         self.learner, self.thread, self.alive, self.info, self.llock = None, None, False, {}, threading.Lock()
+        self.err = np.full(n, np.nan, np.float32)
         self.amp = lambda: torch.autocast(self.dev.type, torch.bfloat16, enabled=self.dev.type == "cuda")
 
     @torch.no_grad()
@@ -189,6 +190,10 @@ class Agent:
             self.a = torch.where(first[:, None, None], nt, self.a)
             self.a = torch.cat([self.a[:, 1:], torch.where(first[:, None], nt, pad.long())[:, None]], 1)
             z = self.model.encode(tok).float()
+            if self.model.k == 1:
+                zp = self.model.predict(self.z, padvec(self.a))[:, -1].float()
+                e = (self.model.place(zp) - self.model.place(z)).pow(2).mean(-1)
+                self.err = torch.where(first | (self.len == 0), float("nan"), e).cpu().numpy().astype(np.float32)
             self.z = torch.cat([self.z[:, 1:], z[:, None]], 1)
             self.len = (self.len + 1).clamp(max=self.model.ctx)
             h = {"z": self.z.clone(), "a": self.a.clone(), "len": self.len.clone()}
@@ -278,7 +283,7 @@ class Agent:
             self.thread.join(timeout=60)
 
     def stats(self):
-        return dict(self.info, level=self.level, running=self.alive)
+        return dict(self.info, level=self.level, running=self.alive, err=self.err.copy())
 
 
 def load(path="init", n=1, factors=FACT, device="cuda", plan=False, **cfg):
