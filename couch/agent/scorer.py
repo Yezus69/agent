@@ -251,6 +251,7 @@ class Scorer:
             self.stats |= {"timing_plans": 0, "timing_holds": 0, "timing_go": 0, "timing_wait_ticks": 0, "timing_broken": 0}
         self.ents, self.strike, self.ent, self.buttons, self.at, self.fams = ents, strike, None, list(buttons), None, [None] * n
         self.stats |= {"fam_plans": 0, "fam_picks": 0}
+        self.famat = np.full(n, -10 ** 9)
         self.tgt, self.top, self.sk, self.lastsk = np.zeros(n, np.int64), np.zeros(n, bool), [None] * n, np.full(n, -10 ** 9)
         if strike:
             self.stats |= {"strike_checks": 0, "strikes": 0}
@@ -641,7 +642,13 @@ class Scorer:
             self.eleft[i] = plan.commit
         self.pick[idx] = b.cpu().numpy()
         a = len(plan.stops) + self.m
-        self.stats["fam_picks"] += int(sum(self.fams[i] is not None and a <= self.pick[i] < a + len(self.fams[i]) for i in idx))
+        got = [i for i in idx if self.fams[i] is not None and a <= self.pick[i] < a + len(self.fams[i])]
+        self.stats["fam_picks"] += len(got)
+        for i in got:
+            if self.tick - self.famat[i] >= 10:
+                self.famat[i] = self.tick
+                with open(self.run / "loop" / "log.jsonl", "a") as fh:
+                    fh.write(json.dumps({"kind": "pick", "tick": int(self.tick), "env": int(i), "row": int(self.pick[i] - a), "pick": int(self.pick[i])}) + "\n")
         if self.strike:
             self.hit(idx, b)
         S = self.futs.shape[1]

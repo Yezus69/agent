@@ -218,6 +218,7 @@ def test_a_confirmed_stable_practice_object_seen_ahead_jumps_the_chain_to_its_go
         assert all((fm is not None) != far for t, _, fm in outs if t >= 2)
         rows = list(map(json.loads, open(d / "loop" / "log.jsonl")))
         assert [(r["env"], r["tick"], r["frm"], r["to"], r["box"], r["score"]) for r in rows if r["kind"] == "goto"] == [(0, 2, 0, 1, [float(x) for x in (post if post is not True else POST)[2:6]], None)]
+        assert [(r["tick"], r["wid"]) for r in rows if r["kind"] == "fam"] == ([] if far else [(2, "base")]) and all(r["gap"] >= 0 for r in rows if r["kind"] == "fam")
 
 
 def test_an_unconfirmed_or_sliver_practice_object_seen_ahead_never_moves_the_chain_step(tmp_path):
@@ -248,8 +249,13 @@ def test_family_offsets_the_program_inside_one_chunk_and_the_scorer_puts_it_in_t
         a = len(plan.stops) + sc.m
         assert (futs[0, a:a + 4].numpy() == f).all() and not (futs[1, a:a + 4].numpy() == f).all() and sc.stats["fam_plans"] == 1
         sc.futs = futs
-        sc.chose(plan, [0, 1], torch.tensor([a + 1, 3]))
-        assert sc.stats["fam_picks"] == 1 and json.loads(json.dumps(sc.stats))["fam_picks"] == 1
+        (sc.run / "loop").mkdir()
+        for t in (5, 9, 15):
+            sc.tick = t
+            sc.chose(plan, [0, 1], torch.tensor([a + 1, 3]))
+        assert sc.stats["fam_picks"] == 3 and json.loads(json.dumps(sc.stats))["fam_picks"] == 3
+        rows = [json.loads(x) for x in open(sc.run / "loop" / "log.jsonl")]
+        assert [(r["kind"], r["tick"], r["env"], r["row"], r["pick"]) for r in rows] == [("pick", 5, 0, 1, a + 1), ("pick", 15, 0, 1, a + 1)]
 
 
 def test_the_trainer_reads_the_attempt_bit_as_a_milestone_class_event_at_the_goal_share(tmp_path):
