@@ -454,6 +454,34 @@ def post(dev):
     (OUT / "M1_build.json").write_text(json.dumps(out, indent=1))
 
 
+def why(dev):
+    TR, HO, m = load("run42", dev), pool(load("run45", dev), load("run46", dev)), Map.load(OUT / "map_run42", dev)
+    pos, lv, spread = places(m, TR)
+    z = np.load(OUT / "loc_map42_on_45+46.npz")
+    top, nn, sv = z["top"], np.full(len(z["top"]), -1), np.zeros(len(z["top"]))
+    for L in ("in", "out"):
+        q = np.flatnonzero(HO["level"] == L)
+        for s in range(0, len(q), 4096):
+            k = q[s:s + 4096]
+            v, j = (HO["x"][k] @ m.A[L][:m.n[L]].T).float().max(1)
+            nn[k], sv[k] = np.array(m.rows[L])[j.cpu().numpy()], v.cpu().numpy()
+    dh, dn, sp, out = dist(HO, pos, lv, top), dist(HO, pos, lv, nn), spread[np.maximum(top, 0), 1], {}
+    for L in ("in", "out"):
+        k = HO["level"] == L
+        kl = k & (top >= 0)
+        wrong = kl & (dh >= NEAR)
+        out[L] = dict(frames=int(k.sum()), localised=int(kl.sum()), filter_precision=float((dh[kl] < NEAR).mean()), filter_precision_600=float((dh[kl] <= FAR).mean()),
+                      nearest_anchor_precision=float((dn[k] < NEAR).mean()), wrong=int(wrong.sum()), wrong_within_600=float((dh[wrong] <= FAR).mean()),
+                      wrong_on_merged_node=float((sp[wrong] > FAR).mean()), localised_on_pure_nodes=float((kl & (sp <= FAR)).sum() / kl.sum()),
+                      precision_on_pure_nodes=float((dh[kl & (sp <= FAR)] < NEAR).mean()), agree_with_nearest_anchor=float((top[kl] == nn[kl]).mean()),
+                      nearest_anchor_by_similarity={str(a): [float((dn[k & (sv >= a)] < NEAR).mean()), float((k & (sv >= a)).sum() / k.sum())] for a in (0.94, 0.96, 0.97, 0.98)})
+    o = np.lexsort((HO["tick"], HO["body"]))
+    same = HO["body"][o][1:] == HO["body"][o][:-1]
+    out["top_change_rate"] = dict(filter=float(np.mean((top[o][1:] != top[o][:-1])[same])), nearest_anchor=float(np.mean((nn[o][1:] != nn[o][:-1])[same])))
+    print(json.dumps(out, indent=1))
+    (OUT / "M1_why.json").write_text(json.dumps(out, indent=1))
+
+
 def feat(name, dev):
     from couch.agent.map import describe
     from couch.perception.encoder import Eyes
@@ -491,3 +519,5 @@ if __name__ == "__main__":
         gate(sys.argv[2])
     if mode == "post":
         post(sys.argv[2])
+    if mode == "why":
+        why(sys.argv[2])
