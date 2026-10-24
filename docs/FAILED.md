@@ -61,6 +61,11 @@ Use READ_FIRST.md: revisiting requires a materially changed mechanism, condition
   next-view goals 5-20 s away and action discrimination (M-2) untested. Own-recognition arrival per remembered view passes 0.95 precision at 0.59 recall
   (nav_gateA2/GATE_A2.md) while per waypoint id it fails (one id = several places; permanent chain skips).
 
+- **Own-anchor arrival on new runs** (10-24 08:00, runs/s5/arrival/ARRIVAL_GATE.md, run45/46 vs run42's confirmed anchors, derived threshold 0.9404) — precision 0.92,
+  per-visit recall 0.05 (course); 9 of 10 run45 ids had no memory (the thinker's revisions dropped the id strings), 3 of 10 anchors were the judge's wrong
+  pit-floor yeses, and recognition from another angle fails (global+grid score; patch-level reached 0.59 within run42). Judge chain on the same visits 0 of 266.
+  Valid negative for single-view anchors keyed to the thinker's ids; recall grows only with many views per place.
+
 ## Whole architectures (retired)
 - **RSSM "mind"** (July-Aug, weeks) — RSSM world model, imagination actor-critic, replay, self-imitation, place memory,
   novelty, savestate curricula. 5.23M decisions, 211k learner steps, 55k archive nodes: 0 stars, best sealed student 1/16

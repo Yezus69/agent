@@ -3,6 +3,16 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## MORNING 2026-10-24 08:15: night closed; the owner decides the direction (runs/s5/STEPBACK.md 08:10)
+The arrival gate failed on new runs (precision 0.92, recall 0.05: ids drift, wrong anchors, single-view recognition). Every cheap
+repair since 04:40 failed its held-out gate; what holds: hands walk fine (buttons must be learned), eyes recognise an exact re-view
+but not another angle, a dense own-view map localises the course at 600 u (0.974) but merges castle look-alikes, judge place
+confirmations are unreliable, a far time-to-place value is action-indifferent. Options with evidence in STEPBACK.md: (A) the
+own-experience map built like a human's (many views per place over visits, coarse places, continuity, the thinker's route over
+map places + its local pointing), measured vs today's chain with frozen hands; (B) viewpoint-tolerant place representation first;
+(C) rethink the perception substrate (depth + masks + 3-D self-vs-object state). Fable recommends (A) with the patch-level score.
+Nothing runs; nothing is being built.
+
 ## MORNING 2026-10-24 07:30: M-1 failed (dense map); the sparse own-view memory is the usable piece (runs/s5/map/M1.md, STEPBACK.md 07:30)
 Dense map of every own view: course per-visit precision 0.886 at recall 0.72 at 300 u (0.974 at 600 u), castle 0.40 (look-alike
 merges), path times unranked; module + gate merged (couch/agent/map.py, scripts/map_gate.py) for the next iteration. The sparse
