@@ -3,6 +3,17 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 15:45: the path to the first star (runs/s5/STAR.md; owner 15:40: "short term goal is the first star")
+Five links: get around (reduced v2 + the thinker's goal moments), hold the moment (ten attempts per visit instead of one),
+discover the pound with no exemplar (the thinker attaches an experiment chunk family in the agent's own XP format to a goal
+moment; the hands execute sampled chunks, attempts are archived and filmed; the thinker names what happened from the clips and
+the named moment becomes a goal), repeat the own success as a contextual search prior, the star by novelty and the HUD counter.
+Astra round 15 accepts it as contextual experimentation: similarity biases attempt frequency and is never a gate; nothing from
+runs 43-46 returns; do not assume surprise sees the small sinking stake, keep ordered clips of every attempt; the Chomp is the
+real cost (three pounds before a death ~12%). Ordered now, beside B's cap: a frozen-weights supply pilot at naturally reached
+stakes (arms shaped / uniform / shuffled-moment; stop at < 30 usable attempts per hour or 0/300 shaped attempts). Astra's odds:
+5% compliant star in 48 h, 15% in a week. A three-angle design panel on link 3 is running.
+
 ## 2026-10-24 15:30: Astra round 14 folded; reduced v2 is what B builds (runs/s5/JEPA.md 15:30)
 Dropped from v2: the hard self/world split (masks lose limbs and things behind Mario; contacts need joint dynamics), the
 camera-only invariance loss (the stick turns Mario before the camera follows), measured flow as an input (future leaks, absent in
