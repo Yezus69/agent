@@ -3,6 +3,16 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 18:13: owner asks "are we wasting time?"; the ceiling test before any further latent iteration (runs/s5/probe_pos)
+Partly yes: the stake pilot tested link 3 before link 1 existed (four agent-hours, no evidence about the pound), and today was
+the fourth attempt at a learned sense of place within a scene (quasimetric 09-29, time-to-goal head 10-16, map gate M-1 this
+morning, JEPA v2 this afternoon, v3 tonight), all hitting the same wall. Before another objective: a supervised probe on the
+FROZEN tokens predicting course position on held-out bodies (telemetry as the probe's target only, evaluation; the probe never
+enters the agent), single frame / 1 s / 5 s windows, vs training-mean and token-cosine retrieval baselines, with a yaw probe as
+the sanity check. Decision rule: if a probe places a body within 300 u, the information is in the substrate and the loss is the
+problem (v3-style work continues); if not, the substrate (PCA-64 DINO tokens on 15x20) is the problem and the next change is the
+input (raw features, the thumbnails, a longer window), not the objective. ~45 min on cuda:0 beside v3.
+
 ## 2026-10-24 17:57: goal moments carry their executed pads (s4-int 1016c77); still-body data is scarce
 B's slow goal state is a GRU over the 25 goal frames AND their ordered pads, so the loop now passes pad = (k, M, F) from the goal
 run's Store to encode_goal when the agent's signature has `pad` (neutral where a row is missing); agent.moment = -24..0, goals
