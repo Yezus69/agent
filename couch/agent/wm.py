@@ -175,15 +175,23 @@ class Slow(nn.Module):
         return s + rows(self.pred, torch.cat([s, pv.flatten(-2)], -1))
 
 
-def still(pad, foot, k):
+def still(pad, foot, n=64, lo=5, hi=30):
     B, T = pad.shape[:2]
     ok = (pad[..., 0] == NEUTRAL[0]) & (pad[..., 1:4] == 0).all(-1)
-    c = torch.cat([torch.zeros_like(ok[:, :1], dtype=torch.long), (~ok).long().cumsum(1)], 1)
     sup = (torch.nan_to_num(foot[..., 2]) > 0.5) & (torch.nan_to_num(foot[..., 3] + foot[..., 4]) > 0.5) if foot is not None else torch.ones_like(ok)
-    t = torch.randint(0, T - k.max().item() - 1, k.shape, device=pad.device)
-    b = torch.arange(B, device=pad.device)[:, None].expand_as(t)
-    v = (c[b, t + k] - c[b, t] == 0) & sup[b, t] & sup[b, t + k]
-    return b, t, v
+    run = torch.zeros(B, T + 1, dtype=torch.long, device=pad.device)
+    for t in range(T - 1, -1, -1):
+        run[:, t] = (run[:, t + 1] + 1) * ok[:, t]
+    run = run[:, :T]
+    b, t = ((run > lo) & sup).nonzero(as_tuple=True)
+    if len(b) == 0:
+        z = torch.zeros(0, dtype=torch.long, device=pad.device)
+        return z, z, z
+    i = torch.randint(0, len(b), (n,), device=pad.device)
+    b, t = b[i], t[i]
+    k = (lo + (torch.rand(n, device=pad.device) * (torch.minimum(run[b, t], torch.full_like(t, hi + 1)) - lo)).long()).clamp(max=T - 1 - t)
+    v = sup[b, t + k] & (k >= lo)
+    return b[v], t[v], k[v]
 
 
 class Model(nn.Module):
@@ -300,12 +308,11 @@ class Model(nn.Module):
                 loss = loss + self.wev * out[name]
             out["ev_rate"] = (y * m).sum((0, 1, 3)).float() / m.sum((0, 1, 3)).clamp_min(1)
         if self.winv:
-            kk = torch.randint(5, 31, (z.shape[0], 64), device=z.device)
-            b, t, v = still(pad, foot, kk)
-            d = (self.place(z[b, t]) - self.place(z[b, t + kk])).float().pow(2).mean(-1)
-            out["inv"] = (d * v).sum() / v.sum().clamp_min(1)
-            out["inv_pairs"] = v.float().sum()
-            loss = loss + self.winv * out["inv"]
+            b, t, kk = still(pad, foot)
+            if len(b):
+                out["inv"] = (self.place(z[b, t]) - self.place(z[b, t + kk])).float().pow(2).mean()
+                loss = loss + self.winv * out["inv"]
+            out["inv_pairs"] = torch.tensor(float(len(b)), device=z.device)
         if self.slow is not None and z.shape[1] >= 3 * SLOW:
             sj = self.slowstate(z, pad)
             J = sj.shape[1]
