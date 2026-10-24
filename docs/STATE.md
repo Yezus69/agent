@@ -3,6 +3,21 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 16:03: learner-mode loop merged (Builder C; s4-int 258d37f, 538 tests)
+drive.py --learner runs play.live: every tick tokens + 96x72 thumbnail + HUD (clean band reader; lives/coins/stars from reader_v8)
+to observe(), act() with the goal and the remaining horizon, every button allowed; no planner, chain, loop, judge or arm object
+exists in this mode (tested). Store v2 rows with thumb/hud/prob/ack/err and commands.jsonl; sensed death = lives drop held 30
+ticks plus empty meter or dark screen. Goals: keyframe ids from a labelled sheet with deadlines (<= 600 ticks), 5-frame moments,
+at most half the bodies commanded, ends logged; the try field (chunk families; attempts at a rate rising with the agent's own
+goal similarity from 1/60 s to 1/6 s, archived in the XP index, filmed -3..+3 s, hourly manifest of the most surprising plus 2
+random). Smokes with the stub only: 4 bodies 8 min, all buttons and stick cells used, 127 scheduled return goals ended by
+deadline, 99.94% of rows confirm the executed pad, save/resume identical, leak audit clean. Real-time load (stub + 2 Hz stub
+planner): 40 bodies at 10 Hz, capture-to-applied p99 66-95 ms (bar 100), plan age p99 ~430 ms, 100% replans within 500 ms,
+DINOv3 24.5 ms + HUD 3 ms + overhead ~10 ms per tick, so B's observe+act gets ~10-25 ms at 40 bodies. eval_goals.py: return
+mode (1/2/5 s lags, twice the lag, same level within 300 u for 0.5 s, already-satisfied excluded, death shortcuts counted,
+body-bootstrap CI95, sheets) and goal-set mode (frozen predicates; agrees with verify.json on 33/33 non-coin exemplars). Not
+run: anything with a real learner; the 32-seed evaluation waits for B's checkpoint.
+
 ## 2026-10-24 15:50: learner interface additions (Builder C, s5-learner-c b5c834e) and a known gap in the parked goal targets
 The live loop reads agent.err (per-tick world-stream prediction error, NaN when absent) right after observe() into a Store
 column; goals as moments: an agent with a `moment` attribute (tick offsets) receives (k, M, ...) frames in encode_goal, missing
