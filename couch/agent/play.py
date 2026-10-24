@@ -1146,7 +1146,7 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
     left, goal, gid = torch.zeros(n, dtype=torch.long, device=dev), None, [None] * n
     gat, gdl, gname, gsrc = np.zeros(n, np.int64), np.zeros(n, np.int64), [""] * n, [""] * n
     presses, sticks = np.zeros(len(env.factors) - 1, np.int64), np.zeros(env.factors[0], np.int64)
-    stats, ftp, rtl, row, tok3, lastjump, lat = collections.Counter(), [], [], None, None, np.zeros(n), collections.defaultdict(list)
+    stats, ftp, rtl, row, tok3, lastjump, lat, game = collections.Counter(), [], [], None, None, np.zeros(n), collections.defaultdict(list), {}
     cfile, queue, recent = run / "commands.jsonl", [], [collections.deque(maxlen=17) for _ in range(n)]
     cpos = int((run / "commands.pos").read_text()) if (run / "commands.pos").exists() else 0
     tick = tick0
@@ -1229,6 +1229,8 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
             exe = env.executed_actions() if hasattr(env, "executed_actions") else exe
             seen = env.frame_times_ns() if hasattr(env, "frame_times_ns") else np.full(n, t_obs, np.int64)
             info = env.stats() if hasattr(env, "stats") else {}
+            if "missed_deadlines" in info and not game:
+                game = {k: int(info[k].astype(np.int64).sum()) for k in ("missed_deadlines", "missed_actions")}
             lv = env.live()
             fr = torch.from_numpy(frames).to(dev, non_blocking=True)
             dm = torch.as_tensor(d, device=dev)
@@ -1325,6 +1327,10 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
                 r |= {k: v for k, v in stats.items() if k not in ("commanded", "ticks")} | ({"rt_latency_p99": round(float(np.percentile(rtl, 99)), 2)} if rtl else {})
                 r |= {f"{k}_{q}": round(float(np.percentile(v, q) if q != "max" else np.max(v)), 2) for k, v in lat.items() if v for q in (50, 95, 99, "max")}
                 r |= {"cap_misses": int((np.asarray(lat["cap"]) > MISS).sum())} if lat["cap"] else {}
+                if "missed_deadlines" in info:
+                    now = {k: int(info[k].astype(np.int64).sum()) for k in ("missed_deadlines", "missed_actions")}
+                    r |= {"game_" + k: v - game.get(k, v) for k, v in now.items()}
+                    game = now
                 r |= (env.deadline_stats() if hasattr(env, "deadline_stats") else {}) | ({"store_rows": store.rows} if store is not None else {})
                 r |= (agent.stats() if hasattr(agent, "stats") else {}) | (thinker.stats() if thinker is not None and hasattr(thinker, "stats") else {})
                 ftp, rtl, stats, lat = [], [], collections.Counter(), collections.defaultdict(list)

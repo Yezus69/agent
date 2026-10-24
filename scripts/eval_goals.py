@@ -114,7 +114,8 @@ def trials(run, mode, sets, D):
             if key not in sets:
                 continue
             goal, p = True, sets[key]["predicate"]
-        rec = {"run": str(run), "body": b, "tick": t0, "deadline": dl, "goal": key, "shown": c.get("shown", c["goal"]), "source": c.get("source"), "end": e["why"] if e else None, "end_tick": e["tick"] if e else None}
+        rec = {"run": str(run), "body": b, "tick": t0, "deadline": dl, "goal": key, "shown": c.get("shown", c["goal"]), "source": c.get("source"), "end": e["why"] if e else None, "end_tick": e["tick"] if e else None,
+               "target": c.get("target") or (c["ref"] if isinstance(c.get("ref"), dict) else None)}
         if goal is None or t0 + dl >= D["T"] or D["level"][t0, b] < 0:
             out.append(rec | {"out": "unscorable"})
             continue
@@ -212,10 +213,11 @@ def contact(run, ts, sets, path, k=4):
     from couch.agent.play import frame_at, sheet
     tiles = []
     for t in [x for x in ts if x["out"] == "opportunity" and x["success"]][:k] + [x for x in ts if x["out"] == "opportunity" and not x["success"]][:k]:
-        tag = f"{t['goal']} b{t['body']} {'OK' if t['success'] else 'no'}"
+        tag, g = f"{t['goal']} b{t['body']} {'OK' if t['success'] else 'no'}", t.get("target") or {}
+        tiles.append((f"GOAL {t['goal']}", frame_at(g.get("run", run) if "body" in g and "run" in g and Path(g["run"]).exists() else run, g["body"], g["tick"], 10)[0] if "body" in g and "tick" in g else None))
         for at in (t["tick"], t["tick"] + t["deadline"] // 2, t["tick"] + (t["ticks"] or t["deadline"])):
             tiles.append((f"{tag} +{(at - t['tick']) / 10:.0f}s", frame_at(run, t["body"], at, 10)[0]))
-    im = sheet(tiles, 3)
+    im = sheet(tiles, 4)
     if im is not None:
         cv2.imwrite(str(path), np.ascontiguousarray(im[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 85])
         return str(path)

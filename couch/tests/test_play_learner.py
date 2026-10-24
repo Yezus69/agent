@@ -116,6 +116,48 @@ def test_learner_loop_goal_pad_and_store(tmp_path, monkeypatch):
     assert np.isfinite(prob).all() and (prob < 0).all()
 
 
+class S2:
+    weekly, secs, log = 0, [], None
+
+    def __init__(self):
+        self.texts = []
+
+    def ask(self, text, pics, **kw):
+        from concurrent.futures import Future
+        self.texts.append(text)
+        ids = text.rsplit(": ", 1)[1].split(", ")
+        f = Future()
+        f.set_result({"worked": "unclear", "where": "grass", "goal": ids[0], "for": "body", "deadline": 20, "name": "the spot", "expect": "", "note": "", "keep_frame": False})
+        return f
+
+    def meter(self):
+        return 0
+
+    def stats(self):
+        return {}
+
+
+def test_thinker_goal_protocol(tmp_path, monkeypatch):
+    from couch.agent.player import Commander, Notebook
+    monkeypatch.setattr(play, "Eyes", Eyes)
+    forbid(monkeypatch)
+    n, s2 = 4, S2()
+    env, agent = Env(tmp_path, n, 60), Agent(n, FACT, "cpu", 0)
+    lib = play.Library(play.Keys(tmp_path, n))
+    thinker = Commander(s2, "brief", n, Notebook(tmp_path / "notebook"), lib, every=30, gap=5)
+    play.live(env, tmp_path, 1, Tokens(), agent, Hud(), Foot(), None, thinker, lib, film=0, device="cpu")
+    rows = [json.loads(line) for line in open(tmp_path / "goals.jsonl")]
+    cmds, ends = [r for r in rows if r["kind"] == "command"], [r for r in rows if r["kind"] == "end"]
+    assert cmds and all(r["source"] == "thinker" and r["deadline"] == 20 and r["name"] == "the spot" for r in cmds)
+    assert {e["why"] for e in ends} <= {"deadline", "censored"} and any(e["why"] == "deadline" and e["ticks"] == 20 for e in ends)
+    has = np.zeros((60, n), int)
+    for c in cmds:
+        e = next(e for e in ends if e["body"] == c["body"] and e["tick"] >= c["tick"])
+        has[c["tick"] + 1:e["tick"] + 1, c["body"]] = 1
+    assert has.sum(1).max() <= n // 2
+    assert any("deadline" in t.split("HINDSIGHT")[1].split("LAST DECISIONS")[0] for t in s2.texts)
+
+
 def test_stub_save_resume_identical(tmp_path):
     a = stub.load("stub", 3, FACT, "cpu", 1)
     tok, th, hud = torch.randint(-50, 50, (3, 15, 20, 64), dtype=torch.int8), torch.randint(0, 255, (3, 72, 96, 3), dtype=torch.uint8), torch.zeros(3, 4)
