@@ -3,6 +3,14 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 15:25: ONE LEARNER spec written (runs/s5/ONE_LEARNER_SPEC.md); Astra round 11 in, round 12 pending
+Astra round 11: a defensible direction, currently a recombination; the missing commitment is an actor that improves through
+bootstrapped goal values on successes AND failures with retention; captions are semantic abstraction over reached-state hindsight,
+not the foundation; 3-7 continuous training days with behavioural gates at 6/24/72 h; delete chain executors, loop gates,
+relation sensors, arm controllers, arrival judges; first fleet = full learner vs reached-state-only vs caption-shuffled vs frozen
+parent; odds 10-20% for a compliant first star within a week. The naming pilot (300 own clips: local VLM vs Sol vs telemetry)
+is running; the harm sense building. Nothing on the fleet.
+
 ## 2026-10-24 15:00: the owner rejects the per-star pattern; ONE LEARNER proposed (runs/s5/ONE_LEARNER.md; Astra round 11 pending)
 The first-star build (relation sensor + sensed condition + judged certification) was stopped: one hand-built scalar per interaction
 is the brittle pattern. Proposed instead: one loop with nothing hand-built between frame and pad: a world model trained
