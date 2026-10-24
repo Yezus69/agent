@@ -3,6 +3,14 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 10:45: atlas pieces merged (s4-int 371f633, 512 tests)
+P2 map object (couch/agent/map3d.py), P4 thinker atlas view + goal protocol (couch/agent/atlas_view.py; player.py/route.py prompts
+and schemas, inert without an atlas attached), P6 evaluator (scripts/eval3d.py: remembered-goal trials, nav, local3d, merges,
+report, leak audit; runs/s5/PREREG_RUN3D.md). Running: G3D-2 window-local 3-D measurement (slam/local), P5 hands chunk record +
+3-D hindsight + goal term (s5-hands3d), the provenance review of every loaded artifact (runs/s5/PROVENANCE.md; the leak audit found
+103 off-loop telemetry reads in gate/label scripts, none in the loop). Not built yet: P1 production perception stream (window-local
+3-D per body into the store and the atlas) and the atlas verifier (loop closure); both wait for G3D-2's format and numbers.
+
 ## 2026-10-24 10:15: G3D-1 verdict and the atlas (runs/s5/MAP3D.md 10:15; slam/mast3r, slam/vggt; Astra rounds 5-6)
 Both feed-forward SLAM priors FAIL as global SLAM on own 320x240 footage (MASt3R: tracking lost 21x/min, scale collapse, door
 merges; VGGT-SLAM 2.0: median 1,655-2,058 u after one prefix fit, 233/1,311 false closures, pose latency p95 7-10 s) and both see
