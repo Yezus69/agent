@@ -27,7 +27,7 @@ PINNED = {
     "couch/adapter/sm64_process.py": ("bridge: reads the TELEMv2 bytes from the game socket", {"5a3c81c760": 1, "a5e61eda9e": 1, "36712b0fd5": 1}),
     "couch/adapter/sm64_rt.py": ("real-time fleet: telem() for the recorder", {"f3b6208bdf": 1}),
     "couch/agent/loop.py": ("the loop's own focus field in loop.json, not telemetry", {"27f9e5e272": 1}),
-    "couch/agent/play.py": ("env.telem() only when the recorder (watch) is set, passed only to it", {"41ed122ae0": 1, "8309ffcf18": 1, "442118aaed": 1, "aa0e226a9e": 1}),
+    "couch/agent/play.py": ("env.telem() only when the recorder (watch) is set, passed only to it; live() (the learner loop) hands it to the evaluation-only Route of scripts/drive.py", {"41ed122ae0": 1, "8309ffcf18": 1, "442118aaed": 1, "aa0e226a9e": 1, "a2babe25b4": 1}),
     "scripts/drive.py": ("Route: the recorder that writes run/telem and route.json (read by nothing in couch/)",
                          {"36e2086685": 1, "06340b26dc": 1, "5c5b5732dc": 1, "3b2b5a8191": 1, "7286adef4b": 1, "68d609955f": 1, "fcc35c2912": 1, "101237bc2d": 1, "79fe8d9ffa": 1, "244d2f4ced": 1}),
 }

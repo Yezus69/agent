@@ -1,0 +1,131 @@
+import json
+
+import numpy as np
+import pytest
+import torch
+
+from couch.agent import chain, loop, motor, play
+from couch.agent import stub_learner as stub
+
+BUTTONS = ["A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START"]
+FACT = [25] + [2] * 8
+
+
+class Env:
+    def __init__(self, run, n, stop):
+        self.run, self.n, self.stop, self.sent = run, n, stop, []
+        self.frame_hw, self.factors, self.buttons = (240, 320), FACT, BUTTONS
+
+    def send(self, pads):
+        self.sent.append(np.array(pads).copy())
+        if len(self.sent) >= self.stop:
+            (self.run / "STOP").touch()
+
+    def recv(self):
+        t = len(self.sent)
+        return np.stack([np.full((240, 320, 3), (7 * t + 13 * i) % 200 + 20, np.uint8) for i in range(self.n)])
+
+    def step(self, pads):
+        self.send(pads)
+        return self.recv()
+
+    def dones(self):
+        return np.zeros(self.n, bool)
+
+    def live(self):
+        return np.ones(self.n, bool)
+
+
+class Eyes:
+    def __init__(self, *a, **k):
+        pass
+
+    def __call__(self, frames):
+        x = frames if torch.is_tensor(frames) else torch.from_numpy(np.asarray(frames))
+        return x.float().mean((1, 2, 3)), None
+
+
+class Tokens:
+    ready = True
+
+    def encode(self, p):
+        return (p.round() % 100).to(torch.int8)[:, None, None, None].expand(len(p), 15, 20, 64).contiguous()
+
+
+class Hud:
+    def __call__(self, frames, fr, tok, d):
+        n = len(frames)
+        return np.tile(np.array([1, 4, 0, 0], np.int16), (n, 1)), np.ones(n, np.uint8), np.zeros((n, 4), np.int16), np.zeros(n, bool)
+
+    def once(self, frames, fr, tok):
+        return np.tile(np.array([1, 4, 0, 0], np.int16), (len(frames), 1))
+
+
+class Foot:
+    def __call__(self, tok3, img):
+        return torch.zeros(len(tok3), 5)
+
+
+class Agent(stub.Stub):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.level, self.log = 2.0, []
+
+    def act(self, h, z, goal, left):
+        dist, sample = super().act(h, z, goal, left), None
+        draw = dist.sample
+
+        def keep():
+            out = draw()
+            self.log.append(out.clone())
+            return out
+        dist.sample = keep
+        return dist
+
+
+def forbid(monkeypatch):
+    def no(*a, **k):
+        raise AssertionError("the learner loop constructed a planner, chain, loop or program object")
+    for mod, name in ((motor, "Planner"), (motor, "Chunks"), (motor, "Program"), (motor, "Asks"), (chain, "ChainPointer"), (loop, "Loop")):
+        monkeypatch.setattr(getattr(mod, name), "__init__", no)
+
+
+def test_learner_loop_goal_pad_and_store(tmp_path, monkeypatch):
+    monkeypatch.setattr(play, "Eyes", Eyes)
+    forbid(monkeypatch)
+    n = 4
+    env, agent = Env(tmp_path, n, 30), Agent(n, FACT, "cpu", 0)
+    (tmp_path / "commands.jsonl").write_text(json.dumps({"tick": 5, "body": 1, "goal": "b0-0", "deadline": 8, "source": "script"}) + "\n")
+    store = stub.Columns(tmp_path / "store", n, FACT)
+    play.live(env, tmp_path, 1, Tokens(), agent, Hud(), Foot(), store, film=1, device="cpu")
+    rows = [json.loads(line) for line in open(tmp_path / "goals.jsonl")]
+    assert [(r["kind"], r["body"], r["tick"], r.get("why")) for r in rows] == [("command", 1, 5, None), ("end", 1, 13, "deadline")]
+    lefts = [int(l[1]) for _, l in agent.seen]
+    assert lefts[6:14] == list(range(8, 0, -1)) and lefts[5] == 0 and lefts[14] == 0
+    goals = [g[1] for g, _ in agent.seen]
+    assert all(g.abs().sum() > 0 for g in goals[6:14]) and goals[5].abs().sum() == 0 and goals[14].abs().sum() == 0
+    assert rows[0]["ref"] == "b0-0" and abs(int(play.Keys.get(play.Keys(tmp_path, n), "b0-0").mean()) - 27) <= 1
+    sent = np.stack(env.sent[1:])
+    assert (sent == torch.stack(agent.log).numpy()).all()
+    assert (sent[:, :, 1:].sum((0, 1)) > 0).all()
+    pad, prob, ack, hud, thumb = (store.view(c) for c in ("pad", "prob", "ack", "hud", "thumb"))
+    k = len(pad)
+    assert k == len(sent) - 1 and (pad == sent[:k]).all() and (ack["ok"] == 1).all() and (ack["act_ns"] >= ack["obs_ns"]).all()
+    assert thumb.shape == (k, n, 72, 96, 3) and (hud[..., 1] == 4).all()
+    assert np.isfinite(prob).all() and (prob < 0).all()
+
+
+def test_stub_save_resume_identical(tmp_path):
+    a = stub.load("stub", 3, FACT, "cpu", 1)
+    tok, th, hud = torch.randint(-50, 50, (3, 15, 20, 64), dtype=torch.int8), torch.randint(0, 255, (3, 72, 96, 3), dtype=torch.uint8), torch.zeros(3, 4)
+    pad, first = torch.zeros(3, 9, dtype=torch.long), torch.zeros(3, dtype=torch.bool)
+    for _ in range(3):
+        a.observe(tok, th, hud, pad, first)
+        a.act(*a.observe(tok, th, hud, pad, first), torch.zeros(3, 64), torch.zeros(3, dtype=torch.long)).sample()
+    a.save(tmp_path / "s.pt")
+    b = stub.load(str(tmp_path / "s.pt"), 3, FACT, "cpu", 9)
+    for _ in range(5):
+        ha, hb = a.observe(tok, th, hud, pad, first)[0], b.observe(tok, th, hud, pad, first)[0]
+        assert torch.equal(ha, hb)
+        g = torch.zeros(3, 64)
+        assert torch.equal(a.act(ha, None, g, pad[:, 0]).sample(), b.act(hb, None, g, pad[:, 0]).sample())

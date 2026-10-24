@@ -1,4 +1,6 @@
 import argparse
+import importlib
+import importlib.util
 import json
 import math
 import os
@@ -68,6 +70,93 @@ class Route:
     def save(self):
         json.dump({"tick": self.t, "best": self.best.tolist(), "before_death": self.clean.tolist(), "died": self.died.tolist(), "stars": self.stars.tolist(), "star_events": self.events, "trace": self.trace} | ({"map": self.remap.maps.tolist()} if self.remap is not None else {}), open(self.run / "route.tmp", "w"))
         os.replace(self.run / "route.tmp", self.run / "route.json")
+
+
+class Hud:
+    def __init__(self, reader, harm, n, dev):
+        from couch.agent.hud import Reader
+        spec = importlib.util.spec_from_file_location("harm_sense", Path(harm).with_name("harm.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.net, self.reader = mod.load(harm, dev), Reader(reader, dev)
+        self.ring = mod.Ring(self.net, n, dev)
+        self.stable, self.cand, self.same, self.risk, self.t = np.full(n, -1), np.full(n, -1), np.zeros(n, int), np.full(n, -10 ** 9), 0
+
+    @torch.no_grad()
+    def read(self, frames, fr, band):
+        from couch.agent.hud import SLOTS, split, value
+        p = split(self.reader.head(fr))
+        v = {k: np.array([value(x) for x in p[k].argmax(-1).cpu().numpy()]) for k in SLOTS}
+        hp = p["health"].argmax(-1).cpu().numpy()
+        lum = frames[:, ::4, ::4].reshape(len(frames), -1).mean(1)
+        dark = (lum < 24) | (lum > 250)
+        meter = np.where(dark, 255, band.argmax(1).cpu().numpy())
+        hud = np.stack([np.where(dark, -1, meter), v["lives"], v["coins"], v["stars"]], 1).astype(np.int16)
+        count = np.where(dark[:, None], -1, np.stack([v["coins"], v["stars"], v["lives"], np.where(hp == 9, -1, hp)], 1)).astype(np.int16)
+        return hud, meter.astype(np.uint8), count, dark
+
+    def __call__(self, frames, fr, tok, d):
+        band = self.ring.step(fr, tok, torch.as_tensor(d, device=fr.device))[4]
+        hud, meter, count, dark = self.read(frames, fr, band)
+        lives, self.t = hud[:, 1].astype(int), self.t + 1
+        self.risk = np.where(dark | (meter == 6), self.t, self.risk)
+        self.same = np.where(lives == self.cand, self.same + 1, 1)
+        self.cand = lives
+        ok = (self.same >= 30) & (lives >= 0)
+        died = ok & (self.stable >= 0) & (lives < self.stable) & (self.t - self.risk <= 400) & ~d
+        self.stable = np.where(d, -1, np.where(ok, lives, self.stable))
+        return hud, meter, count, died
+
+    @torch.no_grad()
+    def once(self, frames, fr, tok):
+        return self.read(frames, fr, self.net.lin("band", self.net.frame(tok)))[0]
+
+
+def learn(a, env, run, cfg, buttons):
+    from couch.agent.motor import Foot, Store, layout
+    from couch.agent.play import Keys, Library, live
+    from couch.agent.player import Commander, Notebook
+    from couch.agent.replay import Tokens
+    from couch.agent.s2 import S2, Local
+    dev, s2, route = torch.device(a.device), None, Route(run, a.envs)
+    try:
+        tokens = Tokens().to(dev)
+        tokens.load_state_dict({k[7:]: v for k, v in torch.load(a.tokens, map_location="cpu", weights_only=False)["net"].items() if k.startswith("tokens.")})
+        foot = Foot().to(dev).eval()
+        foot.load_state_dict(torch.load(f"{a.heads}/foot/foot_head.pt", map_location=dev))
+        mod = importlib.import_module("couch.agent.stub_learner" if a.learner == "stub" else a.learner_module)
+        own = run / "learner.pt"
+        agent = mod.load(str(own) if a.resume and own.exists() else None if a.learner == "stub" else a.learner, n=a.envs, factors=env.factors, device=dev, **({"train_device": a.learner_dev} if a.learner_dev else {}))
+        if "thumb" in layout(env.factors):
+            store = Store(run / "store", a.envs, env.factors)
+        else:
+            from couch.agent.stub_learner import Columns
+            store = Columns(run / "store", a.envs, env.factors)
+        sets = [json.loads(Path(p).read_text()) for x in a.goal_sets.split(",") if x for p in (sorted(Path(x).glob("*.json")) if Path(x).is_dir() else [Path(x)])]
+        lib = Library(Keys(run, a.envs), sets, a.runs_root, a.seed)
+        thinker = None
+        if a.point:
+            if a.thinker == "local":
+                s2, models = Local(url=a.local_url, model=a.local_model, log=str(run / "s2_raw.jsonl"), workers=a.envs + 2, timeout=60.0, think=False, temperature=0.5), ((a.local_model, 100),)
+            else:
+                other = "gpt-6-luna" if a.model == "gpt-6.1-sol" else "gpt-6.1-sol"
+                s2, models = S2(model=a.model, effort=a.effort, workers=a.envs + 2, timeout=120.0, log=str(run / "s2_raw.jsonl"), max_weekly=99, base=BASE, tier=a.tier or None, limit=a.inflight), ((a.model, a.weekly), (other, 99))
+            thinker = Commander(s2, cfg["brief"].strip(), a.envs, Notebook(a.notebook or run / "notebook"), lib, env.frame_hw, every=a.every, gap=a.gap, effort=a.effort, reflect=a.reflect, hz=a.hz or 10.0, models=models,
+                                reflector=(a.reflector, 99) if a.thinker != "local" else None, lanes=[m for m in a.lanes.split(",") if m] if a.thinker != "local" else (), limit=a.horizon)
+        out = live(env, run, a.minutes, tokens, agent, Hud(a.reader, a.harm, a.envs, dev), foot, store, thinker, lib, seed=a.seed, film=a.film, hz=0.0 if a.rt else a.hz, watch=route, horizon=a.horizon, share=a.share,
+                   tick0=route.t, save=own, learn=not a.frozen, device=a.device)
+        if thinker is not None:
+            earlier = json.loads((run / "answers.json").read_text()) if (run / "answers.json").exists() else []
+            json.dump(earlier + thinker.answers, open(run / "answers.json", "w"), default=str)
+        res = out | ({"deadline": env.deadline_stats()} if a.rt else {}) | {"learner": a.learner, "frozen": bool(a.frozen), "stars": route.stars.tolist(), "star_events": route.events}
+        json.dump(res, open(run / "meta.json", "w"), indent=1)
+        print(json.dumps(res), flush=True)
+    finally:
+        route.flush()
+        route.save()
+        env.close()
+        if s2 is not None:
+            s2.close()
 
 
 def s4_arms(a, run):
@@ -180,6 +269,17 @@ def main():
     ap.add_argument("--goal3", default="", help="the 3-D goal term's weights (hands3d.Goal3); empty = <run>/goal3.pt if present, else a fresh model; saved to <run>/goal3.pt")
     ap.add_argument("--goal3-term", type=int, default=0, help="1: the planner adds the learned 3-D goal term (hands3d.Term) for bodies with an atlas goal in the current window; off by default in every arm until a foreground-validation gate passes")
     ap.add_argument("--goal3-fit", type=int, default=0, help="1: train the 3-D goal term beside play on the store's own window records (hands3d.Fit), whether or not the planner uses it")
+    ap.add_argument("--learner", default="", help="the one-learner live loop (couch/agent/play.live): stub (couch/agent/stub_learner.py) or a checkpoint for --learner-module; every tick the actor's pad goes to the game with full authority; the thinker (--point) only names goals; none of the planner, chain, loop, judge or arm flags apply")
+    ap.add_argument("--learner-module", default="couch.agent.learn", help="the module whose load(path, n, factors, device) returns the learner facade (observe, encode_goal, act, hit, level, save, start, stop, stats)")
+    ap.add_argument("--learner-dev", default="", help="the learner's training device, passed to load() as train_device")
+    ap.add_argument("--frozen", type=int, default=0, help="1: the learner does not train (evaluation of a frozen checkpoint)")
+    ap.add_argument("--share", type=float, default=0.5, help="at most this share of the bodies follows a goal at any time; the others explore")
+    ap.add_argument("--horizon", type=int, default=600, help="the longest goal deadline in ticks")
+    ap.add_argument("--every", type=int, default=300, help="ticks before a body whose thinker answer was 'explore' is asked again")
+    ap.add_argument("--gap", type=int, default=50, help="ticks between thinker answers for one body")
+    ap.add_argument("--goal-sets", default="", help="comma-separated goal-set JSON files or directories (runs/s5/goals): the thinker's goal library instead of the run's own keyframes")
+    ap.add_argument("--runs-root", default="/home/yezus/agent", help="the directory relative run paths in goal sets resolve against")
+    ap.add_argument("--harm", default="/home/yezus/agent/runs/s5/harm/harm_clean.pt", help="the clean health band reader (runs/s5/harm/harm.py)")
     a = ap.parse_args()
     if (a.atlas and not a.hands3d) or (a.goal3d_log and not a.atlas) or (a.hands3d and a.hands3d != "stub") or not set(a.arm3d.split(",")) <= {"A", "J", "S"}:
         raise ValueError("--hands3d takes stub (a real window stream implements couch/agent/local3d.Source later); --atlas needs --hands3d, --goal3d-log needs --atlas; --arm3d takes A, J and S")
@@ -219,6 +319,8 @@ def main():
     buttons = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
     gpus = tuple(int(g) for g in a.gpus.split(","))
     env = RtFleet(a.envs, run / "sims", a.seed, tick_hz=a.hz, buttons=buttons, gpus=gpus) if a.rt else make(a.envs, run / "sims", a.seed, shards=min(8, a.envs), buttons=buttons, gpus=gpus)
+    if a.learner:
+        return learn(a, env, run, cfg, buttons)
     s2 = route = ground = writer = outcome = verifier = loop = luna = hands3d = world = fit3 = g3 = None
     try:
         tokens = Tokens().to(dev)

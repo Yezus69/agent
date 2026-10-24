@@ -570,3 +570,140 @@ class Player:
     def stats(self):
         books = list(dict.fromkeys(self.books))
         return {"play_calls": self.calls, "play_failed": self.failed, "reflex": self.reflex, "lat": self.lat, "tier": self.models[self.tier][0] if self.tier < len(self.models) else "reflex", "notes": sum(len(b.recent()) for b in books), "places": sum(len(b.places) for b in books), "reflections": self.reflections} | self.s2.stats()
+
+
+GOAL = ("You are playing this game yourself, for the first time, the way a person does on a couch: you watch the screen, you remember what you saw and what "
+        "happened, you work out what the game wants and you go and do it. Several of your bodies play the same game in parallel; they all share the NOTEBOOK "
+        "above, your own memory of this game, written by you from your own play. Use everything you already know about games like this. Your hands are a "
+        "learned controller that plays every tick by itself and learns from its own experience, including how to reach what you show it; you never press "
+        "buttons. You give a body a GOAL: one frame from the KEYFRAMES sheet (the last image; each tile has its id above it) that the hands then try to reach, "
+        "making the body's screen look like that frame, within a deadline in ticks of 0.1 s (at most {limit}). A body without a goal explores on its own, and "
+        "at most half of your bodies have goals at any time, so give a goal when it is worth practising. You are shown 4 frames of THIS body in time order: 15 s "
+        "ago, 10 s ago, 5 s ago and NOW, each upscaled 2x, then the KEYFRAMES sheet. HINDSIGHT lists your recent goals and how each ended: reached (the hands' own "
+        "goal sense fired; it can be wrong), deadline (not reached in time) or death. Prefer goals a few seconds to a minute of play ahead of where a body is, on "
+        "the way to the game's objective; repeat a goal the hands nearly reach and change one that keeps failing. worked: whether your last goal for this body "
+        "worked (yes, no, partly, unclear). goal: a keyframe id exactly as written on the sheet, or none to let this body explore. for: body (this body) or all "
+        "(every exploring body, up to the cap). deadline: ticks. name: a few words naming the goal place or thing as it looks on the screen. expect: what the "
+        "screen shows when it is reached. note: a sentence ONLY when you learned something durable about this game worth keeping in the NOTEBOOK, else an empty "
+        "string. keep_frame: true when the NOW frame shows a place or thing worth remembering with the note. Answer JSON only.")
+GOALS = {"type": "object", "properties": {"worked": {"type": "string", "enum": ["yes", "no", "partly", "unclear"]}, "where": {"type": "string"}, "goal": {"type": "string"}, "for": {"type": "string", "enum": ["body", "all"]},
+                                         "deadline": {"type": "integer"}, "name": {"type": "string"}, "expect": {"type": "string"}, "note": {"type": "string"}, "keep_frame": {"type": "boolean"}},
+         "required": ["worked", "where", "goal", "for", "deadline", "name", "expect", "note", "keep_frame"], "additionalProperties": False}
+
+
+def hindsight(record, t, hz=10.0):
+    return "".join(f"- body {i}, {round((t - u) / hz)} s ago: goal {g} ('{nm}', deadline {dl / hz:.0f} s): {why}" + (f" after {k / hz:.0f} s" if why in ("reached", "death") else "") + "\n"
+                   for u, i, g, nm, why, k, dl in record) or "- none yet\n"
+
+
+class Commander(Player):
+    def __init__(self, s2, brief, n, notebook, library, hw=(240, 320), every=300, gap=50, effort="low", reflect=600.0, hz=10.0, models=(("gpt-6.1-sol", 95), ("gpt-6-luna", 99)), reflector=None, writer=None, lanes=(), limit=600):
+        super().__init__(s2, brief, n, (), [1], notebook, hw, every=every, gap=gap, effort=effort, reflect=reflect, hz=hz, models=models, reflector=reflector, writer=writer, lanes=lanes)
+        self.lib, self.limit, self.schema = library, limit, GOALS
+        self.ring, self.shown, self.record = [collections.deque(maxlen=16) for _ in range(n)], [()] * n, collections.deque(maxlen=12)
+        self.commands, self.invalid = 0, 0
+
+    def ended(self, i, gid, name, why, ticks, t, deadline=0):
+        self.record.append((t, i, gid, name, why, ticks, deadline))
+        self.books[i].ledger.event(name, {"reached": "reached", "deadline": "gave_up", "replaced": "replaced"}.get(why, "died"), ticks / self.hz)
+        if self.last[i] and gid and f"goal {gid} " in self.last[i][-1][2]:
+            self.last[i][-1][4] = f"{why} after {ticks / self.hz:.0f} s"
+
+    def text(self, i, t, ids=()):
+        book = self.books[i]
+        notes = "".join(f"- body {r['env']}, {round((t - r['t']) / self.hz)} s ago: {r['note']}\n" for r in book.recent()[-15:]) or "- none yet\n"
+        tried = book.ledger.text()
+        last = "".join(f"- {round((t - u) / self.hz)} s ago, at {w}: {a}; expected: {e}; outcome: {o or 'running'}\n" for u, w, a, e, o in self.last[i]) or "- none yet\n"
+        goal = book.assign[i] if i < len(book.assign) and book.assign[i] else "none assigned yet: follow the notebook's OBJECTIVES"
+        return (f"{self.brief}\n\nNOTEBOOK (your own, shared by all your bodies):\n{book.text or '(empty: you have just started this game)'}\n\nRECENT NOTES from your bodies, not yet merged into the notebook (oldest first):\n{notes}\n"
+                + (f"YOUR GOALS SO FAR (all bodies; tries and outcomes by name):\n{tried}\n" if tried else "") + f"HINDSIGHT (your recent goals, all bodies, oldest first):\n{hindsight(self.record, t, self.hz)}\n"
+                + f"LAST DECISIONS for this body (oldest first):\n{last}\nYou are body {i} of {self.n}. Game time for this body: {round(t / self.hz)} s. OBJECTIVE FOR THIS BODY (from your last notebook rewrite): {goal}\n\n"
+                + GOAL.format(limit=self.limit) + f"\n\nKEYFRAMES on the sheet ({len(ids)}): {', '.join(ids)}")
+
+    def ask(self, i, t):
+        r = self.ring[i]
+        if not len(r) or self.fut[i] is not None:
+            return
+        ids, sheet = self.lib.show(i)
+        if not ids or sheet is None:
+            return
+        if self.last[i] and not self.last[i][-1][4]:
+            self.last[i][-1][4] = self.settled(i, t)
+        frames = [cv2.imdecode(np.frombuffer(r[max(0, len(r) - 1 - j)], np.uint8), cv2.IMREAD_COLOR)[..., ::-1] for j in (15, 10, 5, 0)]
+        model, cap = self.models[self.tier]
+        model = self.lanes[i % len(self.lanes)] if self.lanes and self.tier == 0 else model
+        text, key = self.text(i, t, ids), f"goal:{i}:{t}:{model}"
+        if getattr(self.s2, "log", None):
+            with open(Path(self.s2.log).with_name("prompts.jsonl"), "a") as fh:
+                fh.write(json.dumps({"key": key, "text": text, "ids": list(ids)}) + "\n")
+        pics = [cv2.resize(f, (f.shape[1] * 2, f.shape[0] * 2), interpolation=cv2.INTER_NEAREST) for f in frames] + [sheet]
+        self.shown[i] = tuple(ids)
+        self.fut[i], self.asked[i] = (t, frames[-1], self.s2.ask(text, pics, schema=self.schema, effort=self.effort, key=key, scale=1, model=model, cap=cap, timeout=self.wait)), t
+        self.calls += 1
+
+    def offer(self, jpgs):
+        for i, j in enumerate(jpgs):
+            if j is not None:
+                self.ring[i].append(j)
+
+    def decide(self, i, t0, t, frame, a):
+        if not isinstance(a, dict):
+            raise ValueError("no answer")
+        g, name = str(a.get("goal", "none")).strip(), str(a.get("name", "")).strip()[:80]
+        dl = int(min(self.limit, max(10, int(a.get("deadline") or self.limit))))
+        if self.last[i] and not self.last[i][-1][4]:
+            self.last[i][-1][4] = self.settled(i, t)
+        self.last[i].append([t0, str(a.get("where", "")), f"goal {g} ('{name}') for {a.get('for', 'body')}, deadline {dl / self.hz:.0f} s" if g.lower() != "none" else "explore", str(a.get("expect", "")), ""])
+        self.outcome[i] = ""
+        if a.get("note"):
+            self.books[i].note(i, t0, str(a["note"]), frame if a.get("keep_frame") else None)
+        if g.lower() == "none":
+            self.asked[i] = t + self.every - self.gap
+            return None
+        if g not in self.shown[i]:
+            self.invalid += 1
+            self.report(i, f"'{g}' is not an id on the sheet, so no goal was set")
+            return None
+        self.commands += 1
+        self.books[i].ledger.event(name, "tries")
+        return {"body": i if a.get("for") != "all" else "all", "goal": g, "deadline": dl, "name": name, "source": "thinker", "asked": int(t0), "from": i}
+
+    def __call__(self, t, has, room):
+        out = []
+        for i in range(self.n):
+            f = self.fut[i]
+            if f is None or not f[2].done():
+                continue
+            t0, frame, fut = f
+            self.fut[i] = None
+            try:
+                a = fut.result()
+            except Exception:
+                a = None
+            try:
+                c = self.decide(i, t0, t, frame, a)
+            except (KeyError, TypeError, ValueError, AttributeError, IndexError):
+                c, a = None, None
+            self.answers.append({"env": i, "asked": int(t0), "t": int(t), "answer": a})
+            if a is None:
+                self.failed += 1
+                self.asked[i] = t + 300 - self.gap
+            if c is not None:
+                out.append(c)
+        if time.time() - self.metered > 600:
+            self.metered = time.time()
+            self.s2.meter()
+            self.tier = next((k for k, (_, cap) in enumerate(self.models) if (self.s2.weekly or 0) < cap), len(self.models))
+        free = room - sum(f is not None for f in self.fut) - len(out)
+        if self.tier >= len(self.models) or (self.s2.weekly or 0) >= self.models[self.tier][1]:
+            return out
+        for i in np.roll(np.arange(self.n), -(t % self.n)):
+            lane = self.lanes[i % len(self.lanes)] if self.lanes and self.tier == 0 else self.models[self.tier][0]
+            if free > 0 and not has[i] and self.fut[i] is None and t - self.asked[i] >= self.gap and t >= 15 * i and not getattr(self.s2, "cooling", lambda m=None: False)(lane):
+                self.ask(i, t)
+                free -= self.fut[i] is not None
+        self.reflect()
+        return out
+
+    def stats(self):
+        return super().stats() | {"goal_commands": self.commands, "goal_invalid": self.invalid}

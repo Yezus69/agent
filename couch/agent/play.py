@@ -1,3 +1,4 @@
+import collections
 import contextlib
 import copy
 import json
@@ -7,6 +8,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import cv2
 import numpy as np
 import torch
 
@@ -19,6 +21,8 @@ from couch.agent.replay import store
 from couch.perception.encoder import Eyes
 
 PIECE, KEY = 9000, 600
+THUMB, EVERY, SHOW, MISS = (72, 96), 50, 24, 100.0
+ACK = np.dtype([("ok", "u1"), ("late", "u1"), ("obs_ns", "<i8"), ("act_ns", "<i8"), ("seq", "<i8")])
 
 
 def dump(path, **cols):
@@ -993,3 +997,332 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
         if world is not None:
             world.close()
     return {"ticks": tick, "start_tick": first_tick} | stats
+
+
+def thumbs(fr):
+    x = torch.nn.functional.interpolate(fr.permute(0, 3, 1, 2).float(), THUMB, mode="area")
+    return x.round().clamp(0, 255).to(torch.uint8).permute(0, 2, 3, 1).contiguous()
+
+
+def unjpeg(b):
+    return np.ascontiguousarray(cv2.imdecode(np.frombuffer(b, np.uint8), cv2.IMREAD_COLOR)[..., ::-1])
+
+
+def frame_at(run, body, tick, slack=5):
+    run, best = Path(run), (None, None, slack + 1)
+
+    def look(ticks, get):
+        nonlocal best
+        if len(ticks):
+            j = int(np.abs(np.asarray(ticks, np.int64) - tick).argmin())
+            if abs(int(ticks[j]) - tick) < best[2]:
+                best = (get(j), int(ticks[j]), abs(int(ticks[j]) - tick))
+    keys = sorted(run.glob("keys/k*.npz"))
+    for f in [k for k in keys if int(k.stem[1:]) <= tick][-1:] + [k for k in keys if int(k.stem[1:]) > tick][:1]:
+        z = np.load(f)
+        m = np.flatnonzero(z["body"] == body)
+        look(z["tick"][m], lambda j: unjpeg(z["jpg"][z["off"][m[j]]:z["off"][m[j] + 1]]))
+    for f in sorted(run.glob(f"episodes/e{body:02d}_*.npz")) + [run / "now" / f"e{body:02d}_open.npz", run / "now" / f"e{body:02d}.npz"]:
+        if best[2] == 0 or not f.exists():
+            continue
+        try:
+            z = np.load(f)
+            if "film_tick" in z.files:
+                look(z["film_tick"], lambda j: unjpeg(z["film_jpg"][z["film_off"][j]:z["film_off"][j + 1]]))
+            look(z["tick"], lambda j: unjpeg(z["jpg"][z["off"][j]:z["off"][j + 1]]))
+        except (OSError, ValueError, KeyError):
+            continue
+    return best[0], best[1]
+
+
+class Keys:
+    def __init__(self, run, n, every=EVERY, cap=6000):
+        self.run, self.n, self.every, self.cap = Path(run), n, every, cap
+        (self.run / "keys").mkdir(parents=True, exist_ok=True)
+        self.rows, self.buf = collections.OrderedDict(), []
+
+    def add(self, tick, jp, emb):
+        for i, (j, e) in enumerate(zip(jp, emb)):
+            self.rows[f"b{i}-{tick}"] = (i, tick, j, e)
+            self.buf.append(f"b{i}-{tick}")
+        while len(self.rows) > self.cap:
+            self.rows.popitem(last=False)
+        if len(self.buf) >= 12 * self.n:
+            self.flush()
+
+    def flush(self):
+        rows, self.buf = [(k,) + self.rows[k] for k in self.buf if k in self.rows], []
+        if rows:
+            jp = [r[3] for r in rows]
+            dump(self.run / "keys" / f"k{rows[0][2]:09d}.npz", id=np.array([r[0] for r in rows]), body=np.array([r[1] for r in rows], np.int32), tick=np.array([r[2] for r in rows], np.int64),
+                 jpg=np.frombuffer(b"".join(jp), np.uint8), off=np.cumsum([0] + [len(x) for x in jp]), emb=np.stack([r[4] for r in rows]).astype(np.float16))
+
+    def get(self, key):
+        r = self.rows.get(key)
+        if r is not None:
+            return unjpeg(r[2])
+        try:
+            b, t = key[1:].split("-")
+            return frame_at(self.run, int(b), int(t), 0)[0]
+        except ValueError:
+            return None
+
+    def pick(self, i, k=SHOW):
+        rows = list(self.rows.items())
+        own = [key for key, r in rows if r[0] == i][-4:]
+        rest = [(key, r[3]) for key, r in rows[-3000:] if key not in own]
+        out = list(own)
+        if rest:
+            E = np.stack([e for _, e in rest]).astype(np.float32)
+            E /= np.linalg.norm(E, axis=1, keepdims=True).clip(1e-6)
+            got, dmin = [len(rest) - 1], 1 - E @ E[-1]
+            while len(got) < min(k - len(own), len(rest)):
+                j = int(dmin.argmax())
+                got.append(j)
+                dmin = np.minimum(dmin, 1 - E @ E[j])
+            out += [rest[j][0] for j in sorted(got)]
+        return out
+
+
+def sheet(tiles, cols=6):
+    out = []
+    for key, im in tiles:
+        im = cv2.resize(im, (160, 120)) if im is not None else np.zeros((120, 160, 3), np.uint8)
+        band = np.zeros((18, 160, 3), np.uint8)
+        cv2.putText(band, str(key)[:22], (3, 13), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
+        out.append(np.vstack([band, im]))
+    out += [np.zeros((138, 160, 3), np.uint8)] * (-len(out) % cols)
+    return np.vstack([np.hstack(out[j:j + cols]) for j in range(0, len(out), cols)]) if out else None
+
+
+class Library:
+    def __init__(self, keys, sets=(), root=".", seed=0):
+        self.keys, self.sets, self.root, self.rng = keys, {s["name"]: s for s in sets}, Path(root), np.random.default_rng(seed)
+
+    def where(self, run):
+        return Path(run) if Path(run).is_absolute() else self.root / run
+
+    def exemplars(self, name):
+        s = self.sets[name]
+        return list(s["exemplars"]) + [{"run": c["run"], "body": c["body"], "tick": c["tick1"]} for c in s.get("temporal", [])]
+
+    def resolve(self, ref):
+        if isinstance(ref, dict):
+            return frame_at(self.where(ref["run"]), int(ref["body"]), int(ref["tick"]))[0], ref
+        if str(ref) in self.sets:
+            ex = self.exemplars(str(ref))
+            e = ex[int(self.rng.integers(len(ex)))]
+            return frame_at(self.where(e["run"]), int(e["body"]), int(e["tick"]))[0], e
+        return self.keys.get(str(ref)), str(ref)
+
+    def show(self, i):
+        if self.sets:
+            ids = sorted(self.sets)
+            return ids, sheet([(k, self.resolve(self.exemplars(k)[0])[0]) for k in ids])
+        ids = self.keys.pick(i)
+        return ids, sheet([(k, self.keys.get(k)) for k in ids])
+
+
+def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=None, library=None, seed=0, film=4, hz=0.0, watch=None, horizon=600, share=0.5, tick0=0, save=None, snap=10.0, learn=True, device="cuda"):
+    run, dev, n = Path(run), torch.device(device), env.n
+    run.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(seed)
+    if not bool(tokens.ready):
+        raise ValueError("the learner loop needs fitted PCA tokens")
+    eyes, rec, pool = Eyes(dev, env.frame_hw, batch_size=n), Recorder(run, n, film, 1, 40), ThreadPoolExecutor(8)
+    lib = library or Library(Keys(run, n))
+    keys, lock = lib.keys, getattr(agent, "lock", None) or contextlib.nullcontext()
+    rng, cap, names = np.random.default_rng(seed + 7), int(n * share), list(getattr(env, "buttons", ()))
+    start = np.array(start_pad(env.factors))
+    st = torch.as_tensor(start, device=dev)
+    pads, exe, aim = np.tile(start, (n, 1)), np.tile(start, (n, 1)), torch.zeros(n, 2)
+    left, goal, gid = torch.zeros(n, dtype=torch.long, device=dev), None, [None] * n
+    gat, gdl, gname, gsrc = np.zeros(n, np.int64), np.zeros(n, np.int64), [""] * n, [""] * n
+    presses, sticks = np.zeros(len(env.factors) - 1, np.int64), np.zeros(env.factors[0], np.int64)
+    stats, ftp, rtl, row, tok3, lastjump = collections.Counter(), [], [], None, None, np.zeros(n)
+    cfile, queue = run / "commands.jsonl", []
+    cpos = int((run / "commands.pos").read_text()) if (run / "commands.pos").exists() else 0
+    tick = tick0
+
+    def jlog(name, r):
+        with open(run / name, "a") as fh:
+            fh.write(json.dumps(r) + "\n")
+
+    def end(i, why, p=None):
+        jlog("goals.jsonl", {"kind": "end", "body": int(i), "tick": tick, "goal": gid[i], "name": gname[i], "source": gsrc[i], "why": why, "ticks": int(tick - gat[i]), "deadline": int(gdl[i])} | ({"p": round(float(p), 4)} if p is not None else {}))
+        stats["end_" + why] += 1
+        if thinker is not None and hasattr(thinker, "ended"):
+            thinker.ended(int(i), gid[i], gname[i], why, int(tick - gat[i]), tick, int(gdl[i]))
+        left[i], gid[i] = 0, None
+        goal[i] = 0
+
+    def due():
+        nonlocal cpos, queue
+        if cfile.exists() and cfile.stat().st_size > cpos:
+            with open(cfile, "rb") as fh:
+                fh.seek(cpos)
+                data = fh.read()
+            data = data[:data.rfind(b"\n") + 1]
+            cpos += len(data)
+            for line in data.decode(errors="replace").splitlines():
+                try:
+                    queue.append(json.loads(line))
+                except ValueError:
+                    stats["bad_command"] += 1
+        now = [c for c in queue if int(c.get("tick", -1)) <= tick]
+        queue = [c for c in queue if int(c.get("tick", -1)) > tick]
+        return now
+
+    def command(cs):
+        has, todo = (left > 0).cpu().numpy(), []
+        for c in cs:
+            b = c.get("body", "all")
+            room = cap - int(has.sum())
+            for i in ([int(b)] if not isinstance(b, str) else [int(x) for x in rng.permutation(n) if not has[x]]):
+                if not 0 <= i < n:
+                    continue
+                if not has[i] and room <= 0:
+                    stats["capped"] += 1
+                    jlog("goals.jsonl", {"kind": "capped", "body": i, "tick": tick, "goal": str(c.get("goal")), "source": c.get("source", "file")})
+                    continue
+                frame, ref = lib.resolve(c["goal"])
+                if frame is None:
+                    stats["unresolved"] += 1
+                    jlog("goals.jsonl", {"kind": "unresolved", "body": i, "tick": tick, "goal": str(c.get("goal")), "source": c.get("source", "file")})
+                    continue
+                room -= not has[i]
+                has[i] = True
+                todo.append((i, c, frame, ref))
+        if not todo:
+            return
+        fr = torch.from_numpy(np.stack([f if f.shape[:2] == tuple(env.frame_hw) else cv2.resize(f, env.frame_hw[::-1]) for _, _, f, _ in todo])).to(dev)
+        with lock, torch.no_grad():
+            gt = tokens.encode(eyes(fr)[0])
+            gv = agent.encode_goal(gt, thumbs(fr), torch.as_tensor(hud.once(fr.cpu().numpy(), fr, gt), device=dev))
+        for (i, c, _, ref), v in zip(todo, gv):
+            if gid[i] is not None:
+                end(i, "replaced")
+            goal[i], left[i], gid[i], gat[i] = v, max(1, min(int(c.get("deadline", horizon)), horizon)), str(c.get("id", c["goal"])), tick
+            gdl[i], gname[i], gsrc[i] = int(left[i]), str(c.get("name", "")), str(c.get("source", "file"))
+            stats["commands"] += 1
+            jlog("goals.jsonl", {"kind": "command", "body": int(i), "tick": tick, "goal": gid[i], "ref": ref, "name": gname[i], "deadline": int(gdl[i]), "source": gsrc[i]} | {k: c[k] for k in ("shown", "trial", "asked", "from") if k in c})
+
+    frames = env.step(pads).copy()
+    d, t_obs, t0 = env.dones(), time.perf_counter_ns(), time.time()
+    last = snapped = t0
+    if learn and hasattr(agent, "start"):
+        agent.start()
+    try:
+        while time.time() - t0 < minutes * 60 and not (run / "STOP").exists():
+            if watch is not None: watch(env.telem(), d, (left > 0).cpu().numpy(), aim, None)
+            exe = env.executed_actions() if hasattr(env, "executed_actions") else exe
+            lv = env.live()
+            fr = torch.from_numpy(frames).to(dev, non_blocking=True)
+            dm = torch.as_tensor(d, device=dev)
+            patches, _ = eyes(frames)
+            tok = tokens.encode(patches)
+            th = thumbs(fr)
+            hv, meter, count, died = hud(frames, fr, tok, d)
+            hvt = torch.as_tensor(hv, device=dev)
+            prev = torch.where(dm[:, None], st, torch.as_tensor(exe, device=dev))
+            if row is not None:
+                row["pad"], row["ack"]["ok"] = exe, (exe == row.pop("sampled")).all(1)
+                store.add(**row)
+            with lock, torch.no_grad():
+                h, z = agent.observe(tok, th, hvt, prev, dm)
+                if goal is None:
+                    goal = torch.zeros(n, agent.encode_goal(tok[:1], th[:1], hvt[:1]).shape[-1], device=dev)
+                for i in np.flatnonzero((d | died) & (left > 0).cpu().numpy()):
+                    end(i, "death")
+                dist = agent.act(h, z, goal, left)
+                act = dist.sample()
+                logp = dist.log_prob(act)
+            act = torch.where(torch.as_tensor(lv, device=dev)[:, None], act, st)
+            pads = act.cpu().numpy()
+            env.send(pads)
+            t_act = time.perf_counter_ns()
+            ftp.append((t_act - t_obs) / 1e6)
+            late = env.late_actions() if hasattr(env, "late_actions") else np.zeros(n, bool)
+            seq = env.submitted_sequences() if hasattr(env, "submitted_sequences") else np.full(n, tick, np.int64)
+            ms = env.latency_ms() if hasattr(env, "latency_ms") else None
+            if ms is not None and np.isfinite(ms).any():
+                rtl.append(float(np.nanmax(ms)))
+            presses += (pads[:, 1:] > 0).sum(0)
+            sticks += np.bincount(pads[:, 0], minlength=len(sticks))
+            cmd = left > 0
+            with lock, torch.no_grad():
+                p = agent.hit(h, z, goal)
+            reached = cmd & (p >= agent.level)
+            left -= cmd.long()
+            for i in np.flatnonzero(reached.cpu().numpy()):
+                end(i, "reached", p[i])
+            for i in np.flatnonzero((cmd & ~reached & (left <= 0)).cpu().numpy()):
+                end(i, "deadline", p[i])
+            stats["commanded"] += int((left > 0).sum())
+            stats["ticks"] += n
+            if thinker is not None:
+                command(thinker(tick, (left > 0).cpu().numpy(), cap - int((left > 0).sum())))
+            command(due())
+            jump = np.zeros(n) if tok3 is None else (1 - torch.nn.functional.cosine_similarity(tok3[:, 2].float().flatten(1), tok.float().flatten(1), dim=1)).cpu().numpy()
+            cuts, lastjump = (lastjump > 0.35) & (jump < 0.15) & ~d, jump
+            tok3 = tok[:, None].repeat(1, 3, 1, 1, 1) if tok3 is None else torch.where(dm[:, None, None, None, None], tok[:, None], torch.cat([tok3[:, 1:], tok[:, None]], 1))
+            for kind, m in (("reset", d), ("death", died), ("cut", cuts)):
+                for i in np.flatnonzero(m):
+                    jlog("events.jsonl", {"tick": tick, "env": int(i), "kind": kind})
+                stats[kind] += int(m.sum())
+            jp, want = [None] * n, np.flatnonzero((np.arange(n) < film) | (tick % 10 == 0) | (tick % EVERY == 0))
+            for i, j in zip(want, pool.map(jpeg, frames[want])):
+                jp[i] = j
+            if tick % EVERY == 0:
+                keys.add(tick, jp, tok.float().mean((1, 2)).cpu().numpy())
+            if thinker is not None and tick % 10 == 0:
+                thinker.offer(jp)
+            for i in np.flatnonzero(d | ((tick % PIECE == 0) & (tick > tick0))):
+                rec.close(i, {"ticks": int(tick), "piece": True})
+            for i in range(n):
+                rec.add(i, tick, "", pads[i], jp[i])
+            if store is not None:
+                with torch.no_grad():
+                    ft = foot(tok3, fr).float().cpu().numpy() if foot is not None else np.zeros((n, 5), np.float32)
+                row = {"tok": tok.cpu().numpy(), "foot": ft, "y": np.full((n, 4, 2), np.inf, np.float16), "flag": (d * 1 | cuts * 2 | died * 4).astype(np.uint8), "count": count, "tick": np.full(n, tick), "ev": np.zeros(n, np.uint8),
+                       "meter": meter, "ms": np.zeros(n, np.uint8), "thumb": th.cpu().numpy(), "hud": hv, "prob": logp.float().cpu().numpy(), "sampled": pads.copy(),
+                       "ack": np.array([(0, x, t_obs, t_act, s) for x, s in zip(late, seq)], ACK)}
+            exe = pads
+            tick += 1
+            if hz:
+                slack = t0 + (tick - tick0) / hz - time.time()
+                stats["late"] += int(slack < -0.05)
+                time.sleep(max(0.0, slack))
+            if time.time() - last >= 60:
+                last, f = time.time(), np.asarray(ftp)
+                r = {"minutes": round((last - t0) / 60, 1), "tick": tick, "start_tick": tick0, "tps": round((tick - tick0) * n / (last - t0), 1), "ftp_p50": round(float(np.percentile(f, 50)), 2), "ftp_p99": round(float(np.percentile(f, 99)), 2),
+                     "ftp_max": round(float(f.max()), 2), "misses": int((f > MISS).sum()), "decisions": len(f), "commanded": round(stats["commanded"] / max(1, stats["ticks"]), 4), "uncommanded": round(1 - stats["commanded"] / max(1, stats["ticks"]), 4),
+                     "presses": dict(zip(names or map(str, range(len(presses))), presses.tolist())), "sticks_used": int((sticks > 0).sum()), "vram_gb": round(torch.cuda.max_memory_allocated(dev) / 2 ** 30, 2) if dev.type == "cuda" else 0.0}
+                r |= {k: v for k, v in stats.items() if k not in ("commanded", "ticks")} | ({"rt_latency_p99": round(float(np.percentile(rtl, 99)), 2)} if rtl else {})
+                r |= (env.deadline_stats() if hasattr(env, "deadline_stats") else {}) | ({"store_rows": store.rows} if store is not None else {})
+                r |= (agent.stats() if hasattr(agent, "stats") else {}) | (thinker.stats() if thinker is not None and hasattr(thinker, "stats") else {})
+                ftp, rtl, stats = [], [], collections.Counter()
+                log(run, r)
+                (run / "commands.pos").write_text(str(cpos))
+                if save and last - snapped >= snap * 60:
+                    snapped = last
+                    with lock:
+                        agent.save(save)
+            frames = env.recv().copy()
+            d, t_obs = env.dones(), time.perf_counter_ns()
+    finally:
+        if hasattr(agent, "stop"):
+            agent.stop()
+        if store is not None:
+            store.close()
+        keys.flush()
+        for i in range(n):
+            if gid[i] is not None:
+                end(i, "censored")
+            rec.close(i, {"ticks": int(tick), "censored": True})
+        rec.saver.shutdown()
+        pool.shutdown()
+        (run / "commands.pos").write_text(str(cpos))
+        if save:
+            agent.save(save)
+    return {"ticks": tick, "start_tick": tick0, "presses": dict(zip(names or map(str, range(len(presses))), presses.tolist()))}
