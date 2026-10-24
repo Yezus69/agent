@@ -7,7 +7,7 @@ import torch
 import torch.nn.functional as F
 
 from couch.agent.policy import PRIOR, Pad, Policy, cem, explore
-from couch.agent.wm import FACT, NEUTRAL, Model, blocks, padvec
+from couch.agent.wm import FACT, NEUTRAL, Feed, Model, blocks, padvec
 
 COUNTERS = ("coins", "stars", "lives", "health")
 ERRCTX = 32
@@ -178,7 +178,7 @@ class Agent:
         self.a = torch.tensor(NEUTRAL, device=self.dev).repeat(n, model.ctx, 1)
         self.len = torch.zeros(n, dtype=torch.long, device=self.dev)
         self.learner, self.thread, self.alive, self.info, self.llock = None, None, False, {}, threading.Lock()
-        self.err, self.moment = np.full(n, np.nan, np.float32), (-20, -10, 0, 10, 20)
+        self.err, self.moment, self.train_device = np.full(n, np.nan, np.float32), (-20, -10, 0, 10, 20), "cuda:1"
         self.amp = lambda: torch.autocast(self.dev.type, torch.bfloat16, enabled=self.dev.type == "cuda")
 
     @torch.no_grad()
@@ -247,8 +247,11 @@ class Agent:
         torch.save(self.state_dict(), tmp)
         tmp.replace(path)
 
-    def start(self, archive, device="cuda:1", sync=50, **kw):
-        self.learner = Learner.build(self.state_dict(), archive, device, **kw)
+    def start(self, archive=None, device=None, sync=50, **kw):
+        if archive is None:
+            from couch.agent.archive import Archive, stores
+            archive = Feed(Archive(stores()), self.model.ctx)
+        self.learner = Learner.build(self.state_dict(), archive, device or self.train_device, **kw)
         self.alive = True
         self.thread = threading.Thread(target=self.loop, args=(sync,), daemon=True)
         self.thread.start()
@@ -287,16 +290,20 @@ class Agent:
         return dict(self.info, level=self.level, running=self.alive, err=self.err.copy())
 
 
-def load(path="init", n=1, factors=FACT, device="cuda", plan=False, **cfg):
+def load(path="init", n=1, factors=FACT, device="cuda", plan=False, train_device="cuda:1", **cfg):
     if tuple(factors) != FACT:
         raise ValueError(f"the JEPA pad layout is {FACT}, got {tuple(factors)}")
     if path in (None, "", "init") or not Path(path).exists():
         if path not in (None, "", "init"):
             print(f"learn.load: {path} does not exist, fresh init", flush=True)
         m = Model(**cfg)
-        return Agent(m, Policy(m.d, m.k, goal=m.d - m.v), n, device, plan=plan)
+        ag = Agent(m, Policy(m.d, m.k, goal=m.d - m.v), n, device, plan=plan)
+        ag.train_device = train_device
+        return ag
     st = torch.load(path, map_location="cpu", weights_only=False)
     m, p = Model(**st["cfg"]), Policy(**st["pcfg"])
     m.load_state_dict(st["model"])
     p.load_state_dict(st["policy"])
-    return Agent(m, p, n, device, st, plan)
+    ag = Agent(m, p, n, device, st, plan)
+    ag.train_device = train_device
+    return ag
