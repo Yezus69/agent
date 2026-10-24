@@ -1,0 +1,211 @@
+import json
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from couch.agent.learn import Agent, Learner, load
+from couch.agent.policy import PRIOR, Pad, Policy, cem, explore
+from couch.agent.wm import FACT, NEUTRAL, TICK, Model, Seqs, SIGReg, Store, blocks, padvec
+
+TINY = {"d": 32, "depth": 2, "heads": 2, "dh": 16, "hid": 64, "span": 40, "ctx": 30}
+
+
+def pads(B, T, g=None):
+    return torch.stack([torch.randint(0, 25, (B, T), generator=g), *[torch.randint(0, 2, (B, T), generator=g) for _ in range(8)]], -1)
+
+
+def toks(B, T, g=None):
+    return torch.randint(-127, 128, (B, T, 15, 20, 64), dtype=torch.int8, generator=g)
+
+
+def store(root, n=3, R=60, cut=None):
+    root.mkdir(parents=True, exist_ok=True)
+    json.dump({"n": n, "factors": list(FACT), "stride": 1}, open(root / "meta.json", "w"))
+    rng = np.random.default_rng(0)
+    tok = rng.integers(-127, 128, (R, n, 15, 20, 64), dtype=np.int8)
+    tok[..., 0, 0, 0] = np.arange(R)[:, None] % 100
+    tok.tofile(root / "tok.bin")
+    np.stack([rng.integers(0, 25, (R, n)), *[rng.integers(0, 2, (R, n)) for _ in range(8)]], -1).astype(np.int8).tofile(root / "pad.bin")
+    np.repeat(np.arange(R, dtype=np.int64)[:, None], n, 1).tofile(root / "tick.bin")
+    f = np.zeros((R, n), np.uint8)
+    if cut is not None:
+        f[cut] = 1
+    f.tofile(root / "flag.bin")
+    return root
+
+
+def randomize(m):
+    for l in m.layers:
+        torch.nn.init.normal_(l.ada[-1].weight, std=0.05)
+    torch.nn.init.normal_(m.pproj[-1].weight, std=0.05)
+
+
+def test_loss_shapes_and_backward():
+    for k in (1, 5):
+        m = Model(block=k, **TINY)
+        o = m.loss(toks(2, 30), pads(2, 30))
+        assert all(torch.isfinite(v) for v in o.values())
+        o["loss"].backward()
+        assert m.enc[0].weight.grad.abs().sum() > 0 and m.idm[0].weight.grad.abs().sum() > 0
+        z = m.encode(toks(2, 4))
+        assert z.shape == (2, 4, 32)
+        assert m.predict(z, blocks(pads(2, 4 * k), k)).shape == (2, 4, 32)
+        assert m.inverse(z[:, :1], z[:, 1:2]).shape == (2, 1, m.m * k, TICK)
+
+
+def test_prediction_starts_at_persistence():
+    m = Model(**TINY).eval()
+    z = torch.randn(2, 6, 32)
+    assert torch.allclose(m.predict(z, blocks(pads(2, 6), 1)), z)
+
+
+def test_cached_rollout_matches_full_forward():
+    torch.manual_seed(0)
+    for k in (1, 5):
+        m = Model(block=k, **TINY).eval()
+        randomize(m)
+        z, a = torch.randn(2, 6, 32), blocks(pads(2, 9 * k), k)
+        r = m.rollout(z, a[:, :6], a[:, 5:8])
+        assert torch.allclose(r[:, 0], m.predict(z, a[:, :6])[:, -1], atol=1e-5)
+        z2 = torch.cat([z, r[:, :1]], 1)
+        assert torch.allclose(r[:, 1], m.predict(z2, torch.cat([a[:, :5], a[:, 5:7]], 1))[:, -1], atol=1e-5)
+        z3 = torch.cat([z2, r[:, 1:2]], 1)
+        assert torch.allclose(r[:, 2], m.predict(z3, torch.cat([a[:, :5], a[:, 5:8]], 1))[:, -1], atol=1e-5)
+
+
+def test_inverse_targets_are_the_executed_pads_between_the_pair():
+    p = torch.zeros(1, 20, 9, dtype=torch.long)
+    p[0, :, 0] = torch.arange(20)
+    m1, m5 = Model(block=1, idm=5, **TINY), Model(block=5, idm=5, **TINY)
+    t1 = m1.targets(p, 15)
+    assert t1.shape == (1, 15, 5, 9) and t1[0, 3, :, 0].tolist() == [3, 4, 5, 6, 7]
+    t5 = m5.targets(p, 3)
+    assert t5.shape == (1, 3, 5, 9) and t5[0, 2, :, 0].tolist() == [10, 11, 12, 13, 14]
+
+
+def test_sigreg_penalises_collapse():
+    s = SIGReg()
+    g = torch.randn(8, 128, 32)
+    assert s(g) * 5 < s(0.05 * torch.randn(8, 128, 32) + 1.0)
+
+
+def test_pad_distribution_and_explore():
+    lg = torch.randn(4, TICK)
+    d = Pad(lg)
+    a = d.sample()
+    assert a.shape == (4, 9) and (a[:, 0] < 25).all() and ((a[:, 1:] == 0) | (a[:, 1:] == 1)).all()
+    ps, pb = lg[:, :25].softmax(-1), torch.sigmoid(lg[:, 25:])
+    man = ps.gather(1, a[:, :1]).squeeze(1).log() + torch.where(a[:, 1:] > 0, pb, 1 - pb).log().sum(1)
+    assert torch.allclose(d.log_prob(a), man, atol=1e-5)
+    e = explore(d, torch.tensor([True, False, True, False]))
+    assert torch.allclose(e.probs[0], PRIOR) and torch.allclose(e.probs[1], d.probs[1])
+
+
+class Toy:
+    def prefix(self, z, a):
+        return None
+
+    def imagine(self, z, a, plan, kv=None):
+        return plan[..., :25].cumsum(2)
+
+
+def test_cem_finds_the_planted_best_action():
+    g = torch.Generator().manual_seed(0)
+    K = 4
+    goal = K * F.one_hot(torch.tensor([7, 19]), 25).float()
+    best, probs, cost = cem(Toy(), torch.zeros(2, 3, 25), torch.zeros(2, 3, TICK), goal, K, 1, S=200, E=20, iters=6, gen=g)
+    assert best.shape == (2, K, 9)
+    assert (best[0, :, 0] == 7).all() and (best[1, :, 0] == 19).all()
+    assert probs[0, 7] > 0.9 and probs[1, 19] > 0.9 and torch.allclose(cost, torch.zeros(2), atol=1e-4)
+
+
+def test_policy_distills_planted_targets():
+    torch.manual_seed(0)
+    lr = Learner(Model(**TINY), device="cpu", policy=Policy(32, 1))
+    g = torch.randn(64, 32)
+    plan = torch.zeros(64, 1, 9, dtype=torch.long)
+    plan[:, 0, 0] = (g[:, 0] > 0).long() * 7 + 3
+    plan[:, 0, 1] = (g[:, 1] > 0).long()
+    z, left = torch.randn(64, 32), torch.full((64,), 20)
+    for _ in range(300):
+        lr.distill(z, g, left, plan)
+    m = Pad(lr.policy(z, g, left)[:, 0]).mode()
+    assert (m[:, 0] == plan[:, 0, 0]).float().mean() > 0.95 and (m[:, 1] == plan[:, 0, 1]).float().mean() > 0.95
+
+
+def test_store_windows_never_cross_a_cut(tmp_path):
+    s = Store(store(tmp_path / "s", cut=(slice(29, 30), slice(None))))
+    d = Seqs([s], T=12, seed=1)
+    for _ in range(20):
+        bt = d.sample(4)
+        t0 = bt["tokens"][:, :, 0, 0, 0].long()
+        assert bt["tokens"].shape == (4, 12, 15, 20, 64) and bt["pad"].shape == (4, 12, 9)
+        assert ((t0[:, -1] < 30) | (t0[:, 0] >= 30)).all()
+        assert (t0[:, 1:] - t0[:, :-1] == 1).all()
+    assert d.cursor == 80
+
+
+def test_save_resume_identical(tmp_path):
+    torch.manual_seed(0)
+    d = Seqs([Store(store(tmp_path / "s", R=80))], T=30, seed=2)
+    lr = Learner(Model(**TINY), d, "cpu", batch=2, seq=30, warm=1)
+    for _ in range(2):
+        lr.update(d.sample(2))
+    lr.save(tmp_path / "c.pt")
+    lr2 = Learner.build(torch.load(tmp_path / "c.pt", weights_only=False), Seqs([Store(tmp_path / "s")], T=30), "cpu", batch=2, seq=30, warm=1)
+    assert lr2.n == 2 and lr2.sampler.cursor == d.cursor
+    bt = d.sample(2)
+    lr.model.eval(), lr2.model.eval()
+    with torch.no_grad():
+        assert torch.equal(lr.model.encode(bt["tokens"]), lr2.model.encode(bt["tokens"]))
+    lr.model.train(), lr2.model.train()
+    torch.manual_seed(5)
+    lr.update(bt)
+    torch.manual_seed(5)
+    lr2.update(bt)
+    for a, b in zip(lr.model.parameters(), lr2.model.parameters()):
+        assert torch.equal(a, b)
+    assert torch.equal(lr.prior, lr2.prior)
+
+
+def test_agent_facade(tmp_path):
+    torch.manual_seed(0)
+    ag = load("init", 3, FACT, "cpu", **TINY)
+    assert ag.level == 0.5
+    tok, thumb, hud = toks(1, 3)[0], torch.zeros(3, 72, 96, 3, dtype=torch.uint8), torch.full((3, 4), -1, dtype=torch.int16)
+    first = torch.tensor([True, True, True])
+    for i in range(3):
+        h, z = ag.observe(tok, thumb, hud, pads(3, 1)[:, 0], first)
+        first = torch.tensor([False, i == 1, False])
+    assert z.shape == (3, 32) and h["len"].tolist() == [3, 1, 3] and (h["a"][1, -1] == torch.tensor(NEUTRAL)).all()
+    g = ag.encode_goal(tok[:2], thumb[:2], hud[:2])
+    goal = torch.cat([g, torch.zeros(1, 32)])
+    d = ag.act(h, z, goal, torch.tensor([20, 50, 0]))
+    a = d.sample()
+    assert a.shape == (3, 9) and d.log_prob(a).shape == (3,) and torch.allclose(d.probs[2], PRIOR)
+    p = ag.hit(h, z, goal)
+    assert p.shape == (3,) and ((p > 0) & (p < 1)).all()
+    ag.save(tmp_path / "a.pt")
+    ag2 = load(tmp_path / "a.pt", 3, FACT, "cpu")
+    assert torch.allclose(ag2.act(h, z, goal, torch.tensor([20, 50, 0])).probs, d.probs)
+    ag.plan = True
+    dp = ag.act(h, z, goal, torch.tensor([20, 50, 0]), horizon=2)
+    assert dp.probs.shape == (3, TICK) and torch.allclose(dp.probs[2], PRIOR)
+
+
+def test_learner_thread_trains_and_swaps(tmp_path):
+    d = Seqs([Store(store(tmp_path / "s", R=80))], T=30, seed=3)
+    ag = load("init", 2, FACT, "cpu", **TINY)
+    before = ag.model.enc[0].weight.clone()
+    ag.start(d, "cpu", sync=2, batch=2, seq=30, warm=1)
+    for _ in range(600):
+        if ag.stats().get("step", 0) >= 4:
+            break
+        import time
+        time.sleep(0.05)
+    ag.stop()
+    st = ag.stats()
+    assert "error" not in st and st["step"] >= 4
+    assert not torch.equal(before, ag.model.enc[0].weight)
+    assert ag.state_dict()["step"] == ag.learner.n

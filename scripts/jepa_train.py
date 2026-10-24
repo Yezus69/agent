@@ -1,0 +1,61 @@
+import argparse
+import json
+import time
+from pathlib import Path
+
+import torch
+
+from couch.agent.learn import Learner, tensors
+from couch.agent.wm import Model, Seqs, split
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--block", type=int, default=1)
+    ap.add_argument("--hours", type=float, default=6.0)
+    ap.add_argument("--device", default="cuda:1")
+    ap.add_argument("--batch", type=int, default=32)
+    ap.add_argument("--seq", type=int, default=200)
+    ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--widm", type=float, default=1.0)
+    ap.add_argument("--save-min", type=float, default=20.0)
+    ap.add_argument("--seed", type=int, default=0)
+    a = ap.parse_args()
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(a.seed)
+    tr, ho = split()
+    data, val = Seqs(tr, a.seq, a.seed), Seqs(ho, a.seq, a.seed + 99)
+    ck = out / "ckpt.pt"
+    if ck.exists():
+        lr = Learner.build(torch.load(ck, map_location="cpu", weights_only=False), data, a.device, batch=a.batch, seq=a.seq, lr=a.lr)
+    else:
+        lr = Learner(Model(block=a.block, widm=a.widm), data, a.device, batch=a.batch, seq=a.seq, lr=a.lr)
+    info = {"args": vars(a), "train": [str(x) for x in tr], "held": [str(x) for x in ho], "params": sum(p.numel() for p in lr.model.parameters()), "policy_params": sum(p.numel() for p in lr.policy.parameters()), "resumed_step": lr.n}
+    print(json.dumps(info), flush=True)
+    json.dump(info, open(out / "info.json", "w"), indent=1)
+    vq, log = val.stream(a.batch, a.seq, depth=2, workers=1), open(out / "log.jsonl", "a")
+    t0 = last = time.time()
+    n0 = lr.n
+    while time.time() - t0 < a.hours * 3600:
+        m = lr.step()
+        if lr.n % 100 == 0:
+            m |= {"step": lr.n, "sec": round(time.time() - t0, 1), "ups": round((lr.n - n0) / (time.time() - t0), 3), "vram_gb": round(torch.cuda.max_memory_allocated(lr.dev) / 2 ** 30, 2)}
+            if lr.n % 1000 == 0:
+                lr.model.eval()
+                with torch.no_grad(), lr.amp():
+                    bt = tensors(vq.get(), lr.dev)
+                    v = lr.model.loss(bt["tokens"], bt["pad"].long())
+                m |= {f"val_{k}": float(x) for k, x in v.items()}
+            log.write(json.dumps(m) + "\n")
+            log.flush()
+        if time.time() - last > a.save_min * 60:
+            lr.save(ck)
+            torch.save(lr.state_dict(), out / f"ckpt_{lr.n:07d}.pt")
+            last = time.time()
+    lr.save(ck)
+
+
+if __name__ == "__main__":
+    main()
