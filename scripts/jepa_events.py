@@ -1,3 +1,4 @@
+import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -51,7 +52,7 @@ def main():
     Path(EVDIR).mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     with ProcessPoolExecutor(11) as ex:
-        for f, R, c in ex.map(one, stores()):
+        for f, R, c in ex.map(one, (stores() if len(sys.argv) < 2 else [Path(x) for x in sys.argv[1].split(",")])):
             print(f, R, "stable lives/coins/stars", c[:3], "unstable", c[3:], round(time.time() - t0, 1), "s", flush=True)
 
 

@@ -22,10 +22,10 @@ def tensors(x, dev):
 
 
 class Learner:
-    def __init__(self, model, sampler=None, device="cuda", batch=32, seq=50, lr=1e-4, wd=1e-3, clip=1.0, warm=1000, policy=None, plr=3e-4, every=50, states=64, plan=(128, 16, 4), horizons=(10, 20)):
+    def __init__(self, model, sampler=None, device="cuda", batch=32, seq=50, lr=1e-4, wd=1e-3, clip=1.0, warm=1000, policy=None, plr=3e-4, every=50, states=64, plan=(128, 16, 4), horizons=(10, 20), chunk=False):
         self.dev = torch.device(device)
         self.model, self.sampler, self.batch, self.seq, self.clip, self.warm, self.lr = model.to(self.dev), sampler, batch, seq, clip, warm, lr
-        self.every, self.states, self.plan, self.horizons = every, states, plan, horizons
+        self.every, self.states, self.plan, self.horizons, self.chunk = every, states, plan, horizons, chunk
         self.policy = (policy or Policy(model.d, model.k, goal=model.d - model.v)).to(self.dev)
         self.opt = torch.optim.AdamW(self.model.parameters(), lr=lr, weight_decay=wd)
         self.popt = torch.optim.AdamW(self.policy.parameters(), lr=plr, weight_decay=wd)
@@ -38,7 +38,7 @@ class Learner:
         for g in self.opt.param_groups:
             g["lr"] = self.lr * min(1.0, (self.n + 1) / self.warm)
         with self.amp():
-            o = self.model.loss(bt["tokens"], bt["pad"].long(), bt.get("cam"), bt.get("evb"), bt.get("term"))
+            o = self.model.loss(bt["tokens"], bt["pad"].long(), bt.get("cam"), bt.get("evb"), bt.get("term"), bt.get("foot"))
         self.opt.zero_grad(set_to_none=True)
         o["loss"].backward()
         o["gnorm"] = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.clip)
@@ -66,7 +66,7 @@ class Learner:
         best = torch.zeros(len(b), 9, dtype=torch.long, device=z.device)
         for hh in h.unique().tolist():
             j = (h == hh).nonzero().flatten()
-            plan, _, _ = cem(md, zc[j], ac[j], g[j], hh, 1, S=S, E=E, iters=it, prior=self.prior, space=md.place)
+            plan, _, _ = cem(md, zc[j], ac[j], g[j], hh, 1, S=S, E=E, iters=it, prior=self.prior, space=md.place, chunk=self.chunk)
             best[j] = plan[:, 0]
         return z[b, t], g, best
 
@@ -187,7 +187,7 @@ def num(x):
 
 
 class Agent:
-    def __init__(self, model, policy, n, device, st=None, plan=True, horizon=20, hz=2.0, search=(128, 16, 4)):
+    def __init__(self, model, policy, n, device, st=None, plan=True, horizon=20, hz=2.0, search=(128, 16, 4), chunk=True):
         self.dev = torch.device(device)
         self.model, self.policy = model.to(self.dev).eval(), policy.to(self.dev).eval()
         self.n, self.ckpt, self.plan, self.lock = n, st, plan, threading.RLock()
@@ -201,7 +201,7 @@ class Agent:
         self.goal, self.left = torch.zeros(n, model.d - model.v, device=self.dev), torch.zeros(n, dtype=torch.long, device=self.dev)
         self.plans = torch.zeros(n, horizon, 9, dtype=torch.long, device=self.dev)
         self.ptick = torch.full((n,), -10 ** 9, dtype=torch.long, device=self.dev)
-        self.horizon, self.hz, self.search, self.version, self.pver, self.nplan, self.ptimes, self.blend = horizon, hz, search, 0, -1, 0, [], False
+        self.horizon, self.hz, self.search, self.version, self.pver, self.nplan, self.ptimes, self.blend, self.chunk = horizon, hz, search, 0, -1, 0, [], False, chunk
         self.learner, self.thread, self.planner, self.alive, self.planning, self.info, self.llock = None, None, None, False, False, {}, threading.Lock()
         self.err, self.moment, self.train_device, self.live_store, self.feed = np.full(n, np.nan, np.float32), MOMENT, "cuda:1", None, None
         self.chunks, self.xp, self.pstream = Chunks(n, FACT, int(time.time()) % 2 ** 31), np.zeros(n, bool), None
@@ -288,7 +288,7 @@ class Agent:
                     if cs is not None:
                         cs.wait_stream(torch.cuda.current_stream(self.dev))
                     with (torch.cuda.stream(cs) if cs is not None else contextlib.nullcontext()), self.amp():
-                        best, _, _ = cem(self.pmodel, zc, ac, g, self.horizon, 1, S=S, E=E, iters=it, prior=self.prior, space=self.pmodel.place)
+                        best, _, _ = cem(self.pmodel, zc, ac, g, self.horizon, 1, S=S, E=E, iters=it, prior=self.prior, space=self.pmodel.place, chunk=self.chunk)
                     if cs is not None:
                         cs.synchronize()
                     with self.lock:
@@ -385,7 +385,7 @@ class Agent:
         return out | {k: v for k, v in self.info.items() if isinstance(v, (int, float, str, list)) and not isinstance(v, bool)}
 
 
-def load(path="init", n=1, factors=FACT, device="cuda", plan=True, train_device="cuda:1", horizon=20, hz=2.0, search=(128, 16, 4), **cfg):
+def load(path="init", n=1, factors=FACT, device="cuda", plan=True, train_device="cuda:1", horizon=20, hz=2.0, search=(128, 16, 4), chunk=True, **cfg):
     if tuple(factors) != FACT:
         raise ValueError(f"the JEPA pad layout is {FACT}, got {tuple(factors)}")
     st = None
@@ -393,11 +393,11 @@ def load(path="init", n=1, factors=FACT, device="cuda", plan=True, train_device=
         st = torch.load(path, map_location="cpu", weights_only=False)
     elif path not in (None, "", "init"):
         print(f"learn.load: {path} does not exist, fresh init", flush=True)
-    m = Model(**(st["cfg"] if st else cfg))
+    m = Model(**((st["cfg"] | {k: v for k, v in cfg.items() if k in ("winv", "wslow", "waux")}) if st else cfg))
     p = Policy(**st["pcfg"]) if st else Policy(m.d, m.k, goal=m.d - m.v)
     if st:
-        m.load_state_dict(st["model"])
+        m.load_state_dict(st["model"], strict=False)
         p.load_state_dict(st["policy"])
-    ag = Agent(m, p, n, device, st, plan, horizon, hz, search)
+    ag = Agent(m, p, n, device, st, plan, horizon, hz, search, chunk)
     ag.train_device = train_device
     return ag

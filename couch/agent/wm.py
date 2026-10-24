@@ -128,7 +128,7 @@ class Layer(nn.Module):
         return x + b2 * self.ff(self.n2(x) * (1 + g2) + s2), kv
 
 
-EV, HOR, QUIET, VIEW = ("lives", "coins", "stars", "term"), (5, 25), 10, 16
+EV, HOR, QUIET, VIEW, SLOW = ("lives", "coins", "stars", "term"), (5, 25), 10, 16, 25
 CAMSCALE = torch.tensor([8.0, 4.0, 1.5])
 
 
@@ -154,11 +154,45 @@ def events(evb, term, hor=HOR, back=100):
     return torch.stack(ys, -1).float(), torch.stack(ms, -1)
 
 
-class Model(nn.Module):
-    def __init__(self, block=1, d=256, depth=6, heads=8, dh=64, hid=1024, drop=0.1, span=200, ctx=150, idm=5, lam=0.1, widm=1.0, view=VIEW, wview=1.0, wev=1.0):
+class Slow(nn.Module):
+    def __init__(self, d, ds=128, hid=256, block=SLOW):
         super().__init__()
-        self.cfg = {"block": block, "d": d, "depth": depth, "heads": heads, "dh": dh, "hid": hid, "drop": drop, "span": span, "ctx": ctx, "idm": idm, "lam": lam, "widm": widm, "view": view, "wview": wview, "wev": wev}
+        self.block, self.ds = block, ds
+        self.gru = nn.GRU(d + TICK, hid, batch_first=True)
+        self.out = mlp(hid, 1024, ds)
+        self.pred = nn.Sequential(nn.Linear(ds + block * TICK, 1024), nn.GELU(), nn.Linear(1024, 1024), nn.GELU(), nn.Linear(1024, ds))
+        self.aux = mlp(2 * ds, 256, 3, nn.LayerNorm)
+        nn.init.zeros_(self.pred[-1].weight)
+        nn.init.zeros_(self.pred[-1].bias)
+
+    def state(self, x, pv):
+        B, J = x.shape[:2]
+        with torch.autocast(x.device.type, enabled=False):
+            h = self.gru(torch.cat([x, pv], -1).flatten(0, 1).float())[0][:, -1]
+        return self.out(h).view(B, J, self.ds)
+
+    def step(self, s, pv):
+        return s + rows(self.pred, torch.cat([s, pv.flatten(-2)], -1))
+
+
+def still(pad, foot, k):
+    B, T = pad.shape[:2]
+    ok = (pad[..., 0] == NEUTRAL[0]) & (pad[..., 1:4] == 0).all(-1)
+    c = torch.cat([torch.zeros_like(ok[:, :1], dtype=torch.long), (~ok).long().cumsum(1)], 1)
+    sup = (torch.nan_to_num(foot[..., 2]) > 0.5) & (torch.nan_to_num(foot[..., 3] + foot[..., 4]) > 0.5) if foot is not None else torch.ones_like(ok)
+    t = torch.randint(0, T - k.max().item() - 1, k.shape, device=pad.device)
+    b = torch.arange(B, device=pad.device)[:, None].expand_as(t)
+    v = (c[b, t + k] - c[b, t] == 0) & sup[b, t] & sup[b, t + k]
+    return b, t, v
+
+
+class Model(nn.Module):
+    def __init__(self, block=1, d=256, depth=6, heads=8, dh=64, hid=1024, drop=0.1, span=200, ctx=150, idm=5, lam=0.1, widm=1.0, view=VIEW, wview=1.0, wev=1.0, winv=0.0, wslow=0.0, waux=0.1):
+        super().__init__()
+        self.cfg = {"block": block, "d": d, "depth": depth, "heads": heads, "dh": dh, "hid": hid, "drop": drop, "span": span, "ctx": ctx, "idm": idm, "lam": lam, "widm": widm, "view": view, "wview": wview, "wev": wev, "winv": winv, "wslow": wslow, "waux": waux}
         self.k, self.d, self.span, self.ctx, self.lam, self.widm, self.v, self.wview, self.wev = block, d, span, ctx, lam, widm, view, wview, wev
+        self.winv, self.wslow, self.waux = winv, wslow, waux
+        self.slow = Slow(d - view) if wslow else None
         self.m = max(1, idm // block)
         self.enc = nn.Sequential(nn.Conv2d(64, 128, 3, 1, 1), nn.GELU(), nn.Conv2d(128, 256, 3, 2, 1), nn.GELU(), nn.Conv2d(256, 256, 3, 2, 1), nn.GELU(), nn.Flatten(), nn.Linear(256 * 20, d))
         self.proj, self.pproj = mlp(d, 2048, d), mlp(d, 2048, d)
@@ -231,7 +265,12 @@ class Model(nn.Module):
     def view(self, z0, z1):
         return rows(self.vh, torch.cat([z0[..., :self.v], z1[..., :self.v]], -1))
 
-    def loss(self, tok, pad, cam=None, evb=None, term=None):
+    def slowstate(self, z, pad):
+        J = z.shape[1] // SLOW
+        x = self.place(z[:, :J * SLOW]).unflatten(1, (J, SLOW))
+        return self.slow.state(x, padvec(pad[:, :J * SLOW]).unflatten(1, (J, SLOW)))
+
+    def loss(self, tok, pad, cam=None, evb=None, term=None, foot=None):
         z = self.encode(tok)
         a = blocks(pad, self.k)
         zk = z[:, ::self.k][:, :a.shape[1]]
@@ -260,6 +299,31 @@ class Model(nn.Module):
                 out[name] = (b * m).sum() / m.sum().clamp_min(1)
                 loss = loss + self.wev * out[name]
             out["ev_rate"] = (y * m).sum((0, 1, 3)).float() / m.sum((0, 1, 3)).clamp_min(1)
+        if self.winv:
+            kk = torch.randint(5, 31, (z.shape[0], 64), device=z.device)
+            b, t, v = still(pad, foot, kk)
+            d = (self.place(z[b, t]) - self.place(z[b, t + kk])).float().pow(2).mean(-1)
+            out["inv"] = (d * v).sum() / v.sum().clamp_min(1)
+            out["inv_pairs"] = v.float().sum()
+            loss = loss + self.winv * out["inv"]
+        if self.slow is not None and z.shape[1] >= 3 * SLOW:
+            sj = self.slowstate(z, pad)
+            J = sj.shape[1]
+            pv = padvec(pad[:, :J * SLOW]).unflatten(1, (J, SLOW))
+            s1 = self.slow.step(sj[:, :-1], pv[:, 1:])
+            s2 = self.slow.step(s1[:, :-1], pv[:, 2:])
+            out["slow1"], out["slow2"] = (s1 - sj[:, 1:]).float().pow(2).mean(), (s2 - sj[:, 2:]).float().pow(2).mean()
+            f = sj.reshape(-1, sj.shape[-1])
+            n = min(128, len(f))
+            out["slow_sig"] = self.sig(f[torch.randperm(len(f), device=f.device)[:len(f) // n * n]].view(-1, n, f.shape[-1]))
+            loss = loss + self.wslow * (out["slow1"] + out["slow2"] + self.lam * out["slow_sig"])
+            if cam is not None:
+                c = cam[:, :J * SLOW].unflatten(1, (J, SLOW))[:, 1:]
+                ok = torch.isfinite(c).all(-1).all(-1)
+                y = (torch.nan_to_num(c).sum(2) / (CAMSCALE.to(cam.device) * SLOW ** 0.5)).clamp(-6, 6)
+                e = F.smooth_l1_loss(rows(self.slow.aux, torch.cat([sj[:, :-1], sj[:, 1:]], -1)).float(), y, reduction="none").sum(-1)
+                out["slow_aux"] = (e * ok).sum() / ok.sum().clamp_min(1)
+                loss = loss + self.waux * out["slow_aux"]
         with torch.no_grad():
             out["idm_acc"] = (lg[..., :25].argmax(-1) == tgt[..., 0]).float().mean()
             out["idm_major"] = (tgt[..., 0] == tgt[..., 0].flatten().mode().values).float().mean()
@@ -312,11 +376,12 @@ class Feed:
         for i in range(L):
             out[i] = np.frombuffer(os.pread(self.fd[s], 19200, ((t + i) * run.n + b) * 19200), np.int8).reshape(15, 20, 64)
         r = np.arange(t, t + L)
-        return out, np.asarray(run.v["pad"][t:t + L, b], np.int64), self.cam(s, t, b, L), self.evb(s, t, b, L), run.term[r, b]
+        foot = np.asarray(run.v["foot"][t:t + L, b], np.float32) if run.v.get("foot") is not None else np.full((L, 5), np.nan, np.float32)
+        return out, np.asarray(run.v["pad"][t:t + L, b], np.int64), self.cam(s, t, b, L), self.evb(s, t, b, L), run.term[r, b], foot
 
     def read(self, key, L):
         cols = zip(*self.pool.map(lambda x: self.one(int(x[0]), int(x[1]), int(x[2]), L), key))
-        return {k: torch.from_numpy(np.stack(v)) for k, v in zip(("tokens", "pad", "cam", "evb", "term"), cols)}
+        return {k: torch.from_numpy(np.stack(v)) for k, v in zip(("tokens", "pad", "cam", "evb", "term", "foot"), cols)}
 
     def sample(self, batch, seq_len, hist=None, split="train"):
         L = (self.hist if hist is None else hist) + seq_len

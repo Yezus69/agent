@@ -45,12 +45,13 @@ def store(flow, run, dev, rows=96):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--device", default="cuda:1")
+    ap.add_argument("stores", nargs="?", default="")
     a = ap.parse_args()
     dev = torch.device(a.device)
     Path(CAMDIR).mkdir(parents=True, exist_ok=True)
     flow = Flow(FACT).to(dev).eval()
     flow.load_state_dict(torch.load(HEADS, map_location=dev))
-    for run in sorted((Run(s, settle=0) for s in stores()), key=lambda r: r.R):
+    for run in sorted((Run(s, settle=0) for s in (stores() if not a.stores else [Path(x) for x in a.stores.split(",")])), key=lambda r: r.R):
         t0 = time.time()
         out, k = store(flow, run, dev)
         print(out, k, "rows", round(time.time() - t0, 1), "s", flush=True)

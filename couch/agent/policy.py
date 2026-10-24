@@ -89,7 +89,7 @@ class Policy(nn.Module):
 
 
 @torch.no_grad()
-def cem(model, z, a, goal, K, k, S=300, E=30, iters=10, gen=None, prior=PRIOR, mix=0.5, space=None):
+def cem(model, z, a, goal, K, k, S=300, E=30, iters=10, gen=None, prior=PRIOR, mix=0.5, space=None, chunk=False, lo=2, hi=25):
     N, dev, T = len(z), z.device, K * k
     kv = model.prefix(z[:, :-1], a[:, :z.shape[1] - 1]) if z.shape[1] > 1 else None
     ps = prior[:25].to(dev).expand(N, T, 25).clone()
@@ -98,6 +98,13 @@ def cem(model, z, a, goal, K, k, S=300, E=30, iters=10, gen=None, prior=PRIOR, m
     ar = torch.arange(N, device=dev)[:, None]
     for _ in range(iters):
         st = torch.multinomial(ps.reshape(-1, 25), S, replacement=True, generator=gen).view(N, T, S).transpose(1, 2)
+        if chunk:
+            d = torch.exp(math.log(lo) + torch.rand(N, S, T, device=dev, generator=gen) * math.log(hi / lo)).round().long()
+            ends = d.cumsum(-1)
+            first = torch.zeros(N, S, T + hi + 1, dtype=torch.bool, device=dev).scatter_(2, ends.clamp(max=T + hi), True)[..., :T]
+            first[..., 0] = True
+            t = torch.arange(T, device=dev).expand(N, S, T)
+            st = st.gather(2, torch.where(first, t, 0).cummax(2).values)
         bt = (torch.rand(N, S, T, 8, device=dev, generator=gen) < pb[:, None]).long()
         cand = torch.cat([st[..., None], bt], -1)
         zz = model.imagine(z, a, padvec(cand).reshape(N, S, K, k * TICK), kv)
