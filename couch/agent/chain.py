@@ -810,8 +810,11 @@ class ChainPointer:
             self.counts["arrive_asks"] += 1
 
     def goto(self, i, j):
-        if self.inside[i] and 0 <= self.k[i] < j < len(self.wps):
-            self.note("skip", i, frm=self.wps[self.k[i]]["id"], to=self.wps[j]["id"])
+        if self.inside[i] and 0 <= self.k[i] <= j < len(self.wps):
+            if self.over[i] is not None:
+                self.uncoach(i, "objective")
+            if self.k[i] < j:
+                self.note("skip", i, frm=self.wps[self.k[i]]["id"], to=self.wps[j]["id"])
             while self.k[i] < j:
                 self.advance(i, "skip", False)
 

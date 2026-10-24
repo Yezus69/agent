@@ -216,20 +216,15 @@ def test_a_confirmed_stable_practice_object_seen_ahead_jumps_the_chain_to_its_go
         assert ptr.got == [("goto", 0, 1)] and ptr.k[0] == 1
         assert all(o is None for t, o, _ in outs if t < 2) and all(o is not None and o[0] == "goal" for t, o, _ in outs if t >= 2)
         assert all((fm is not None) != far for t, _, fm in outs if t >= 2)
-        rows = [r for r in map(json.loads, open(d / "loop" / "log.jsonl")) if r["kind"] == "goto"]
-        assert [(r["env"], r["tick"], r["frm"], r["to"], r["box"], r["score"]) for r in rows] == [(0, 2, 0, 1, [float(x) for x in (post if post is not True else POST)[2:6]], None)]
+        rows = list(map(json.loads, open(d / "loop" / "log.jsonl")))
+        assert [(r["env"], r["tick"], r["frm"], r["to"], r["box"], r["score"]) for r in rows if r["kind"] == "goto"] == [(0, 2, 0, 1, [float(x) for x in (post if post is not True else POST)[2:6]], None)]
 
 
-class Coached(Ptr):
-    def waypoint(self, i):
-        return super().waypoint(i) | {"id": "coach_0_1"}
-
-
-def test_an_unconfirmed_or_sliver_practice_object_seen_ahead_or_one_seen_under_a_coach_goal_never_moves_the_chain_step(tmp_path):
-    for yes, post, P in ((False, True, Ptr), (True, SLIVER, Ptr), (True, True, Coached)):
-        d = tmp_path / f"{yes}{P.__name__}{post is True}"
+def test_an_unconfirmed_or_sliver_practice_object_seen_ahead_never_moves_the_chain_step(tmp_path):
+    for yes, post in ((False, True), (True, SLIVER)):
+        d = tmp_path / str(yes)
         d.mkdir()
-        loop, ptr = Loop(d, 1, chain(d), Judge(landed), FACTORS), P(chain(d), k=0)
+        loop, ptr = Loop(d, 1, chain(d), Judge(landed), FACTORS), Ptr(chain(d), k=0)
         if yes:
             loop.yes[0].add((1, 0))
         outs = run(loop, 20, ptr=ptr, post=post)
@@ -350,15 +345,15 @@ def test_an_unconfirmed_practice_object_ahead_of_the_chain_is_looked_at_and_only
         assert all((o is not None and o[0] == "goal") == yes for t, o, _ in outs if t >= r[0]["seen"])
 
 
+class Proposer:
+    answers = []
+
+    def drop(self, i):
+        pass
+
+
 def test_a_confirmation_ahead_skips_the_real_chain_step_once_and_a_refusal_or_a_sliver_leaves_it(tmp_path):
     from couch.agent.chain import ChainPointer
-
-    class Proposer:
-        answers = []
-
-        def drop(self, i):
-            pass
-
     for name, ans, post in (("yes", landed, True), ("no", lambda q: landed(q) | {"marked": False}, True), ("sliver", landed, SLIVER)):
         d = tmp_path / name
         d.mkdir()
@@ -502,3 +497,22 @@ def test_the_marked_frame_is_the_first_shot_that_holds_the_track_with_that_ticks
     assert claim == born + 1 and r["mark"] == 3 and r["box0"][0] == 120.0 + 5 * (claim - born)
     assert (q["frames"][2] == [255, 0, 255]).all(-1).any() and not (q["frames"][0] == [255, 0, 255]).all(-1).any()
     assert "In frame 3 a magenta rectangle" in q["text"] and "{mark}" not in q["text"] and "the quadrant of frame 3" in q["text"]
+
+
+def test_a_coached_body_that_confirms_the_objective_yields_the_coach_goal_to_the_objectives_waypoint(tmp_path):
+    from couch.agent.chain import ChainPointer
+    for k in (0, 1):
+        d = tmp_path / str(k)
+        d.mkdir()
+        path = chain(d)
+        ptr = ChainPointer(path, 1, Proposer(), (240, 320), log=d, buttons=BUTTONS, factors=FACTORS)
+        ptr.inside[0], ptr.k[0] = True, k
+        ptr.coach({"0": {"goal": {"phrase": "the far fence", "entity": None}}})
+        assert ptr.over[0] is not None and ptr.cur(0)["id"].startswith("coach_")
+        loop = Loop(d, 1, path, Judge(landed), FACTORS)
+        loop.yes[0].add((1, 0))
+        outs = run(loop, 20, ptr=ptr)
+        notes = [json.loads(x) for x in open(d / "chain.jsonl")]
+        assert ptr.over[0] is None and ptr.cur(0) is ptr.wps[1] and ptr.k[0] == 1
+        assert [x["why"] for x in notes if x["kind"] == "uncoach"] == ["objective"] and len([x for x in notes if x["kind"] == "skip"]) == 1 - k
+        assert all(o is not None and o[0] == "goal" for t, o, _ in outs if t >= 2)

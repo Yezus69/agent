@@ -268,9 +268,9 @@ class Loop:
                 b, s, key, ok = self.target(i, e, a, tok[i] if tok is not None else None, eid)
                 if b is not None and (got is None or (ok and not got[4])):
                     got = (eid, b, s, key, ok)
-            k0, own = w["k"], 0 <= w["k"] < len(ptr.wps) and ptr.wps[w["k"]]["id"] == w["id"]
+            k0 = w["k"]
             if got is not None and got[0] != w["entity"]:
-                j = next((k for k in range(w["k"] + 1, len(ptr.wps)) if ptr.wps[k]["entity"] == got[0]), None)
+                j = next((k for k in range(w["k"], len(ptr.wps)) if ptr.wps[k]["entity"] == got[0]), None)
                 if j is not None:
                     w = ptr.wps[j] | {"k": j, "ahead": True}
             if got is not None and got[0] == w["entity"]:
@@ -278,7 +278,7 @@ class Loop:
                 self.seen[i] = self.seen[i] + 1 if self.key[i] == key else 1
                 self.key[i] = key
                 stable, reach = self.seen[i] >= VERIFY, a is not None and gap(a, b) <= RADIUS * max(b[2], b[3])
-                if ok and stable and own and w.get("ahead") and b[2] >= fl[0] and b[3] >= fl[1]:
+                if ok and stable and w.get("ahead") and b[2] >= fl[0] and b[3] >= fl[1]:
                     self.log(i, "goto", frm=int(k0), to=int(w["k"]), box=[round(float(x), 1) for x in b], score=None if self.pscore[i].get(key) is None else round(self.pscore[i][key][0], 3))
                     ptr.goto(i, w["k"])
                     w = ptr.waypoint(i)
