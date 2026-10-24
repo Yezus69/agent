@@ -78,6 +78,10 @@ Use READ_FIRST.md: revisiting requires a materially changed mechanism, condition
   negatives for the UNCALIBRATED, per-body sequential setting; both see local geometry (VGGT per window 105 u camera error). Not yet tested: the TRUE fixed
   intrinsics (vertical FOV 45 deg -> fy 290 px) and global multi-body reconstruction with online relocalisation (MAP3D.md 11:10).
 
+- **Prototype rebuilt from run41's ungated looks** (10-24 12:30, runs/s5/proto41/PROTO41.md) — judge precision 0.67 [0.35, 0.88] at recall 0.25 (bar 0.8 at 0.5);
+  run41 holds at most 5-27 real views of the object among 1,705 judged boxes, so its 108 "yes" looks are mostly the judge's ~6% false-yes rate. Valid negative:
+  a prototype cannot be seeded from a run whose bodies never reached the object; seeds need arrivals plus a second independent look.
+
 ## Whole architectures (retired)
 - **RSSM "mind"** (July-Aug, weeks) — RSSM world model, imagination actor-critic, replay, self-imitation, place memory,
   novelty, savestate curricula. 5.23M decisions, 211k learner steps, 55k archive nodes: 0 stars, best sealed student 1/16
