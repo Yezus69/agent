@@ -6,10 +6,11 @@ The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally 
 ## 2026-10-24 16:38: pilot restarted without its one gate (Builder D)
 At 26 minutes D found that the shaped and uniform arms could never fire: attempts required the body's chain step to be at the
 stake waypoint, and the chain never advances that far (run42 had 0 chain-step spells there in 150 min despite 24 physical
-arrivals; this run had a body 84 u from the post with its step still at waypoint 0). Restarted at ~16:50 with the condition
-dropped: every body in the course is eligible at 1/600 * 10^s per tick with s = Dyn's own similarity to the stake exemplars (one
+arrivals; this run had a body 84 u from the post with its step still at waypoint 0). Correction (D, 16:45): the first launch had also crashed at 11 and 13 min on a clip bookkeeping bug (overlapping clips of one body) that D missed by reading
+the last log rows without checking the processes; so the delivery baseline is 11/13 min, not 26. Restarted at 16:38:40 (s5-pilot
+f398cc8, clip bug fixed and re-tested offline) with the condition dropped: every body in the course is eligible at 1/600 * 10^s per tick with s = Dyn's own similarity to the stake exemplars (one
 attempt per ~40 s on the route, one per 6 s at the exemplars); the shuffled arm draws a random s'. The first 26 minutes stay as
-the delivery baseline. Stop rule at 60 minutes from the restart; report by ~19:00.
+the delivery baseline. Reads at 17:08 and 17:38 (the 60-minute stop rule, supply first), end ~18:19; every read first confirms both processes alive.
 
 ## 2026-10-24 16:25: the stake pilot is running (Builder D; branch s5-pilot; runs/s5/pilot; 16:11 to ~18:11)
 20 bodies on the clean carrier (f5 Dyn walk-only, chain delivery, coaching; no CRL V, no prototype, no hit sense) and 20 on
