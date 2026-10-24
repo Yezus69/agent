@@ -3,6 +3,21 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 18:31: THE PROBE: position IS in the frozen tokens; what fails is tying views of one place (runs/s5/probe_pos/README.md)
+Held-out bodies (33, 40k course ticks; training 300k ticks from 143 bodies; telemetry as the probe's target only): one pooled
+frame of PCA-64 tokens predicts course position to a median of 38 u [36, 42], 96.7% within 300 u, 98.6% within 650 u; 1-s and
+5-s windows add nothing (42 u); a conv on the full grid 51 u; yaw to 0.6 deg. Plain nearest neighbour by token cosine against
+the archive: 41 u, 95.6% within 300 u, as good from a different store (42 u). So the morning's "single-view place recognition at
+chance (0.20)" was a sparse-memory artefact: against the dense lifetime archive (~9k training frames within 300 u and 45 deg of
+a typical held tick) retrieval localises. The limit is the view: restricted to frames whose camera yaw differs by > 45 deg,
+retrieval misses by a median of 1,101 u, although 99.5% of held ticks have such a frame within 300 u. In the thinnest-coverage
+decile the probes drop to 169-222 u (63-71% within 300 u). Verdict: the substrate carries place; the tokens are a place-plus-view
+code; our losses never tie different views of one place together, which is exactly test (i). Consequences: (1) the agent can
+localise itself by retrieval against its own archive wherever it has been (a route of remembered frames is available without
+coordinates); (2) the latent needs a cross-view tie from the agent's own data: own-pad-integrated motion as the target of the
+metric (pairs close in own displacement are the same place whatever the camera did), not the 0.53% still-body pairs. Astra
+round 17 asked; B prepares v4 for after the 19:30 read.
+
 ## 2026-10-24 18:29: honest shot, tests that inform ability, faster rejection (owner 18:20; runs/s5/STAR.md 18:25)
 Navigation restated: steer toward a visible thing, find a thing out of view (camera, route of landmarks), undo own motion over
 seconds; representation object-centric and egocentric, not a place code. Behavioural read from now: the thinker's goal sets
