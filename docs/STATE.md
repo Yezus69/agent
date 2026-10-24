@@ -3,19 +3,29 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
-## 2026-10-24 15:50: naming pilot: the local VLM cannot name events; Sol can, at a price (runs/s5/naming/NAMING.md)
+## 2026-10-24 15:22: ten evaluation goal sets frozen (runs/s5/goals/GOALS.md); Builder A merged (s4-int e41476f, 533 tests)
+Sol named ten goals from 594 thumbnails of our own films (9 calls, meter 11% -> 11%): two transitions, four movement, one
+interaction (a coin), three recovery; four primary. It found no frame of a landing on the stake, a pound, a freed Chomp, the star,
+the summit or the boss, and said so. Evaluator-only predicates from the game's geometry disagree with its picks on the primary
+"approach the stake" (0/3 pass: two picks 1,700-1,900 u away, one 675 u) and on single picks of three others; the picks stay,
+flagged. The heading times of today's entries from 09:59 on were written ahead of the clock and are now the commit times.
+Builder A: Store v2 columns (thumb as JPEG blob + index, hud, prob, ack, flag bits; old stores open padded), lifetime Archive
+(run/body split, JEPA windows with history and no cut inside, goal targets and Retrace parked, XP-chunk index of 80,596 chunks,
+exact resume); 701k rows index in 0.8 s; a cold 8x192 batch reads in 0.7-1.6 s, so the learner prefetches.
+
+## 2026-10-24 15:07: naming pilot: the local VLM cannot name events; Sol can, at a price (runs/s5/naming/NAMING.md)
 Qwen misses most events and invents some (shuffled labels score nearly as well); Sol 0.95 on 40 withheld clips, ~8,000 clips a week
 at the whole budget. Captions are not the foundation (JEPA path unaffected); Sol labels clips the agent's own senses flag, and
 Sol/Luna run the model/rival goal protocol at low frequency.
 
-## 2026-10-24 15:45: JEPA plan of record with Astra's gates (runs/s5/JEPA.md 15:45)
+## 2026-10-24 15:07: JEPA plan of record with Astra's gates (runs/s5/JEPA.md 15:45)
 B builds the flat JEPA on the clean archive (tokens compressed, stick categorical + button bits, inverse-dynamics head, SIGReg,
 discrete CEM, amortised 10 Hz policy) with the H1 offline gate (6-h cap, cuda:1); A finishes the archive/Store/resume and a
 run-split sequence sampler plus the XP-chunk index; C finishes the learner-mode loop with deadline metrics and the H2 "return to own
 recent frames" protocol in the evaluator. H2 live by 24 h on new seeds with controls. Odds (Astra): <= 5% star in 48 h, 10-20% in
 a week; the pivot buys a faster behavioural test, not higher odds.
 
-## 2026-10-24 15:25: pivot to JEPA (runs/s5/JEPA.md; owner: 10-20%/week is not enough; H-JEPA arXiv 2610.06805, LeWM 2603.19312)
+## 2026-10-24 15:00: pivot to JEPA (runs/s5/JEPA.md; owner: 10-20%/week is not enough; H-JEPA arXiv 2610.06805, LeWM 2603.19312)
 LeWM: end-to-end JEPA from pixels, two losses (next-embedding MSE + SIGReg), 15M params, one GPU for hours, reward- and label-free
 from any own trajectories, CEM planning to a goal image; H-JEPA: a hierarchy of such JEPAs, top-down planning with upper-level
 predictions as subgoals, Visual AntMaze 18% -> 73% at less planner compute. This replaces the Dreamer-style actor-critic as the
@@ -26,7 +36,7 @@ H1 today: LeWM level 1 on the clean archive's tokens + pads (cuda:1), gate = off
 on new seeds; H2: levels 2-3 and the remembered-goal live run; H3: the star via goal frames near the stake. Builder B redirected to
 the JEPA code; A (archive/Store) and C (live loop/evaluator) continue; Astra round 13 pending.
 
-## 2026-10-24 15:50: ONE LEARNER spec v2 frozen (Astra round 12): builders A/B/C start
+## 2026-10-24 14:50: ONE LEARNER spec v2 frozen (Astra round 12): builders A/B/C start
 First-hit goal value with bootstrapping failures and censoring cuts (H 600 ticks, gamma 0.999), Retrace n=5 real backups,
 20-tick imagination with lambda 0.95, equal goal mixing (commanded/future-frame/independent), exact-endpoint positives only,
 lifetime archive (no eviction), RSSM h 512 / z 32x16 over frozen DINO + a thumbnail pixel path + HUD readings, stakes from the
@@ -34,14 +44,14 @@ HUD, exploration by prediction error for uncommanded bodies, the thinker command
 thinker-named evaluation goal sets, the 0/6 h readout with controls. Builders: A store/replay/targets, B model/actor/critic/learner,
 C live loop + disconnects + evaluator. Astra's odds 10-20% for a compliant first star within a week.
 
-## 2026-10-24 15:35: clean harm sense (runs/s5/harm/HARM.md): health band reader usable, death bit not
+## 2026-10-24 14:48: clean harm sense (runs/s5/harm/HARM.md): health band reader usable, death bit not
 Own-judge labels only (400 calls): damage precision 1.00 / recall 0.89 held-out but only underwater drain was covered; death
 recall 0.29 (15 judged deaths in all); the HEALTH BAND reader is 0.956 accurate (within one wedge on 80% of 307k ticks), 0.61 ms
 per tick for 40 bodies. For ONE LEARNER the stakes are the HUD readings themselves (health band, lives digit) as observations the
 model predicts: damage = the band drops, death = the lives digit drops (51/51 in run43 by the pixel rule), no judge in the loop.
 hurt8 and its decoder stay retired.
 
-## 2026-10-24 15:25: ONE LEARNER spec written (runs/s5/ONE_LEARNER_SPEC.md); Astra round 11 in, round 12 pending
+## 2026-10-24 14:40: ONE LEARNER spec written (runs/s5/ONE_LEARNER_SPEC.md); Astra round 11 in, round 12 pending
 Astra round 11: a defensible direction, currently a recombination; the missing commitment is an actor that improves through
 bootstrapped goal values on successes AND failures with retention; captions are semantic abstraction over reached-state hindsight,
 not the foundation; 3-7 continuous training days with behavioural gates at 6/24/72 h; delete chain executors, loop gates,
@@ -49,7 +59,7 @@ relation sensors, arm controllers, arrival judges; first fleet = full learner vs
 parent; odds 10-20% for a compliant first star within a week. The naming pilot (300 own clips: local VLM vs Sol vs telemetry)
 is running; the harm sense building. Nothing on the fleet.
 
-## 2026-10-24 15:00: the owner rejects the per-star pattern; ONE LEARNER proposed (runs/s5/ONE_LEARNER.md; Astra round 11 pending)
+## 2026-10-24 14:34: the owner rejects the per-star pattern; ONE LEARNER proposed (runs/s5/ONE_LEARNER.md; Astra round 11 pending)
 The first-star build (relation sensor + sensed condition + judged certification) was stopped: one hand-built scalar per interaction
 is the brittle pattern. Proposed instead: one loop with nothing hand-built between frame and pad: a world model trained
 continuously on every tick (retrained from clean stores for days), goals as states/descriptions, hindsight naming of the agent's
@@ -57,7 +67,7 @@ own play by the VLM at scale (the ghost names what the animal did), HUD stakes, 
 planner, learning curves of frozen checkpoints on named goals. First measurement (after Astra): can the local VLM name what the
 agent did in 300 own clips, audited by Sol. Harm sense (own-judge HUD labels) still building on cuda:1.
 
-## 2026-10-24 14:30: relation sense measured; the first-star loop is being built (branch s5-firststar; runs/s5/relation/RELATION.md)
+## 2026-10-24 14:16: relation sense measured; the first-star loop is being built (branch s5-firststar; runs/s5/relation/RELATION.md)
 The single-frame on-top contact claim fails (0.31-0.56 at recall 0.5; the judge's own single-frame labels are not feet-on-top), but
 the continuous relation works: feet-to-top vertical offset tracks true relative height at Spearman 0.79, a body appearance template
 finds the body where the foot head marks the ground, masks cost 3 ms/frame. No run so far holds a real landing on the post. Build
@@ -66,20 +76,20 @@ relation as the hands' goal and hands3d's hindsight label; the thinker's program
 (adjacency / above), replacing last night's gates; asynchronous attempt labels (terminal relation + two independent judge
 adjudications); arms L/F/S by balanced random assignment; the primary metric script; the launch command. Harm sense still building.
 
-## 2026-10-24 14:10: the first-star experiment design (runs/s5/FIRSTSTAR.md; Astra round 10)
+## 2026-10-24 13:57: the first-star experiment design (runs/s5/FIRSTSTAR.md; Astra round 10)
 Arms L/F/S by balanced random assignment, only the relation update differs; primary = target-size-normalised terminal landing error
 over attempt index; the sense's live gate = natural-stream replay through the exact live path (P 0.8 / R 0.5 at a frozen threshold,
 absent-target negatives); supply must be shown first (dwell and attempts per arrival; 60-min exposure stop); delivery's permissions
 preserved; the thinker's program executes on its own authored condition sensed by the agent; hindsight on every visible object.
 Waiting on the relation sense (cuda:0) and the clean harm sense (cuda:1).
 
-## 2026-10-24 13:55: compute refocused on the local crux (owner 14:40: "the crux is local"; results wanted)
+## 2026-10-24 13:57: compute refocused on the local crux (owner 14:40: "the crux is local"; results wanted)
 Killed the wide-baseline matching adaptation on cuda:1 (a global-map bet, off the critical path; partial note in runs/s5/slam/adapt).
 Running: cuda:0 the relation sense (depth + per-pixel masks on the judged clips); cuda:1 a CLEAN harm sense from the HUD with
 own-judge labels (replacing hurt8 and the telemetry-tuned hit decoder); Astra round 10 on the first-star design (relation-goal hands
 with the online hindsight learner, arms L/F/S, primary = landing offset over attempts). No fleet runs until both senses have numbers.
 
-## 2026-10-24 13:45: the place sensor fails at scale; the navigation run is parked; the crux is the local relation sense
+## 2026-10-24 13:57: the place sensor fails at scale; the navigation run is parked; the crux is the local relation sense
 Route plumbing works (branch s5-route: cross-patch goals reach the frame-goal channel hop by hop) but recognising a place from one
 view against the agent's whole keyframe memory is at chance (recall 0.20, precision 0.20 vs 0.18 base; ROUTE.md). The pre-registered
 navigation run cannot launch on it. Owner's step-back (13:30, Karpathy's animals vs ghosts): the agent must learn like an animal from
@@ -89,7 +99,7 @@ hands never had is that relation sense. Next measurement: contact/relation from 
 the 501 judged clips (box features failed at 0.27; the depth silhouettes showed the contact). MASt3R matching adaptation still
 running on cuda:1 (4-h gate).
 
-## 2026-10-24 13:15: two bounded moves (Astra round 9; MAP3D.md 13:15)
+## 2026-10-24 13:02: two bounded moves (Astra round 9; MAP3D.md 13:15)
 Running: (1) adapt MASt3R's descriptor head on tracks mined from own video (image-only checks), reconstruct by fixed-K
 triangulation + bundle adjustment; 4-h cap on cuda:1; gate vs the unchanged calibrated tracker and a shuffled twin (breaks -50%,
 coverage >= 95%, 1-s errors -20%, reprojection <= 2 px); odds 35% local, < 20% coarse global. (2) the launcher's cross-patch goal
@@ -97,7 +107,7 @@ delivery (place-level route over traversals -> next place's keyframe as the fram
 6-body smoke that must show real cross-patch trials; then the pre-registered navigation run (runs/s5/PREREG_RUN3D.md). Nothing on
 the fleet beyond smokes.
 
-## 2026-10-24 13:00: T-B failed; the honest map status (runs/s5/MAP3D.md 13:00; slam/sfm/TB.md; slam/mast3r/calib/CALIB.md)
+## 2026-10-24 12:55: T-B failed; the honest map status (runs/s5/MAP3D.md 13:00; slam/sfm/TB.md; slam/mast3r/calib/CALIB.md)
 Global reconstruction with MASt3R-SfM and the true camera: median 1,986 u, 37% of cross-body links wrong, relocalisation 56% at
 2,014 u; root cause measured: the model's pairwise 3-D does not fit this rendering (12-14% of its own points agree at 4 px). What is
 true after seven measurements: pretrained wide-baseline geometry does not transfer to this flat-shaded world; consecutive-frame
@@ -107,14 +117,14 @@ topological spatial memory is (P2/P4/P5/P6 + launcher integration exist; the cal
 source). A real global map from frames alone needs geometry LEARNED on this rendering from own video (self-supervised depth + ego-
 motion with the known K); Astra round 9 asked whether to start it now. Nothing runs on the fleet.
 
-## 2026-10-24 11:40: launcher integration merged (s4-int b7a8d6d, 523 tests; runs/s5/integrate/SMOKE.md)
+## 2026-10-24 11:33: launcher integration merged (s4-int b7a8d6d, 523 tests; runs/s5/integrate/SMOKE.md)
 scripts/drive.py: --atlas <dir> (one map per arm), --arm3d A,J,S per body, --hands3d stub (tests/smoke only; a real source plugs
 into couch/agent/local3d.py Source), --goal3d-log 1 (eval3d schemas), --goal-every <s> (the matched remembered-goal schedule),
 --goal3-term 0 (default off). 8-min smoke with 4 bodies passed its checks (cuts -> submaps, goal rows, 4,438 window rows per body,
 17,744 chunk records, learner steps, save/reload equal). Finding for the real source: 478 of 3,455 windows contain a per-tick camera
 jump (median 675 u) that the fleet's cut detector does not record: localisation must be per keyframe, not sequential.
 
-## 2026-10-24 11:35: the map, corrected (runs/s5/MAP3D.md 11:10-11:35; Astra round 8)
+## 2026-10-24 11:12: the map, corrected (runs/s5/MAP3D.md 11:10-11:35; Astra round 8)
 What G3D-1/2 got wrong: no fixed intrinsics given (the game camera is one fixed projection, vertical FOV 45 deg, 289.7 px at
 320x240), and per-body sequential SLAM instead of a GLOBAL reconstruction from all bodies' keyframes with online relocalisation.
 Plan of record now: one map per world built from every body's keyframes (MASt3R-SfM sparse global alignment, K frozen), refined as
@@ -123,7 +133,7 @@ SLAM chains are cancelled; the hands' 3-D term stays off until foreground valida
 FAIL). Decisive test T-B running on cuda:1 (bars in MAP3D.md; odds 50% coarse / 25% strict); calibrated MASt3R re-test on cuda:0;
 the launcher integration (atlas goals, logging, stub for tests only) finishing.
 
-## 2026-10-24 10:50: provenance review (runs/s5/PROVENANCE.md) — CORRECTION of the 01:20 note
+## 2026-10-24 10:42: provenance review (runs/s5/PROVENANCE.md) — CORRECTION of the 01:20 note
 crl_F.pt and hurt8.pt are contaminated by TELEMETRY-GATED LABELS (sense_backfill kept death/hit bits only above a telemetry
 precision; night.py promoted crl_F's ancestor by a telemetry-scored gate; hurt8's water labels and gate used telemetry; its init
 descends from harm_map labels tuned on placed-start frames), the hit decoder defaults were fitted against telemetry health drops,
@@ -133,7 +143,7 @@ the chain, notebook and timings. First atlas run: arm C hands only, --sense 0, n
 Object phase needs: prototype from run41's ungated looks, hurt head and hit decoder re-fit on own-judge labels, CRL retrained
 without telemetry gates or dropped.
 
-## 2026-10-24 10:45: atlas pieces merged (s4-int 371f633, 512 tests)
+## 2026-10-24 10:41: atlas pieces merged (s4-int 371f633, 512 tests)
 P2 map object (couch/agent/map3d.py), P4 thinker atlas view + goal protocol (couch/agent/atlas_view.py; player.py/route.py prompts
 and schemas, inert without an atlas attached), P6 evaluator (scripts/eval3d.py: remembered-goal trials, nav, local3d, merges,
 report, leak audit; runs/s5/PREREG_RUN3D.md). Running: G3D-2 window-local 3-D measurement (slam/local), P5 hands chunk record +
@@ -141,7 +151,7 @@ report, leak audit; runs/s5/PREREG_RUN3D.md). Running: G3D-2 window-local 3-D me
 103 off-loop telemetry reads in gate/label scripts, none in the loop). Not built yet: P1 production perception stream (window-local
 3-D per body into the store and the atlas) and the atlas verifier (loop closure); both wait for G3D-2's format and numbers.
 
-## 2026-10-24 10:15: G3D-1 verdict and the atlas (runs/s5/MAP3D.md 10:15; slam/mast3r, slam/vggt; Astra rounds 5-6)
+## 2026-10-24 09:59: G3D-1 verdict and the atlas (runs/s5/MAP3D.md 10:15; slam/mast3r, slam/vggt; Astra rounds 5-6)
 Both feed-forward SLAM priors FAIL as global SLAM on own 320x240 footage (MASt3R: tracking lost 21x/min, scale collapse, door
 merges; VGGT-SLAM 2.0: median 1,655-2,058 u after one prefix fit, 233/1,311 false closures, pose latency p95 7-10 s) and both see
 correct local 3-D (VGGT per 17-frame window: 105 u median vs 377 shuffled). Decision: the map is an ATLAS of locally metric 3-D
