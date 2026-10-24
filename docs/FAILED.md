@@ -61,7 +61,7 @@ Use READ_FIRST.md: revisiting requires a materially changed mechanism, condition
   next-view goals 5-20 s away and action discrimination (M-2) untested. Own-recognition arrival per remembered view passes 0.95 precision at 0.59 recall
   (nav_gateA2/GATE_A2.md) while per waypoint id it fails (one id = several places; permanent chain skips).
 
-- **Own-anchor arrival on new runs** (10-24 08:00, runs/s5/arrival/ARRIVAL_GATE.md, run45/46 vs run42's confirmed anchors, derived threshold 0.9404) — precision 0.92,
+- **Own-anchor arrival on new runs** (10-24 07:25, runs/s5/arrival/ARRIVAL_GATE.md, run45/46 vs run42's confirmed anchors, derived threshold 0.9404) — precision 0.92,
   per-visit recall 0.05 (course); 9 of 10 run45 ids had no memory (the thinker's revisions dropped the id strings), 3 of 10 anchors were the judge's wrong
   pit-floor yeses, and recognition from another angle fails (global+grid score; patch-level reached 0.59 within run42). Judge chain on the same visits 0 of 266.
   Valid negative for single-view anchors keyed to the thinker's ids; recall grows only with many views per place.
@@ -88,7 +88,7 @@ Use READ_FIRST.md: revisiting requires a materially changed mechanism, condition
   rendering's true camera (12-14% of a pair's points agree at 4 px; rotation correlation 0.4). Valid negative for pretrained wide-baseline geometry on this
   rendering; consecutive-frame tracking stays usable (calibrated MASt3R-SLAM 122 u per segment, runs/s5/slam/mast3r/calib/CALIB.md).
 
-- **Single-view place recognition against the agent's own keyframe memory (10-24 14:30, runs/s5/integrate/ROUTE.md route2)** — DINO CLS + 3x4 grid descriptor, threshold
+- **Single-view place recognition against the agent's own keyframe memory (10-24 13:50, runs/s5/integrate/ROUTE.md route2)** — DINO CLS + 3x4 grid descriptor, threshold
   derived from own step statistics, 2-keyframe agreement: recall 0.20, precision 0.20 at 300 u vs a 0.18 base rate (best match with no threshold); the earlier global
   cosine the same. G-A2's 0.95 at 0.59 held only against a small curated memory of judge-confirmed frames. Valid negative: this world is too self-similar for single-
   view descriptors against a large own memory; the navigation-memory run is parked until a place sensor exists (sequence matching, geometric verification, or a
@@ -100,6 +100,11 @@ Use READ_FIRST.md: revisiting requires a materially changed mechanism, condition
   the feet-to-top vertical offset tracks true relative height (Spearman 0.79), a DINOv3 appearance template finds the body, masks + features cost 3 ms/frame. No run
   so far contains a real landing on the post (all 93 attempt shots > 300 u away; Sol's "landed" were errors). Valid negative for a single-frame contact claim; the
   continuous relation (dy, dx, size ratio) is the usable signal and asynchronous attempt labels replace the per-tick contact claim.
+
+- **Local VLM (Qwen3.6-35B) naming what the agent did, 300 own clips (10-24 15:06, runs/s5/naming/NAMING.md)** — withheld action precision 0.88 / outcome 0.90 by the
+  lenient measure but shuffled labels score 0.43 / 0.81 (generic labels carry it); events missed: damage 0/9, knocked back 0/17, jump 5/33; never abstains; Qwen vs Sol
+  agreement 55% (kappa 0.48). Sol: 0.95 on 40 withheld clips (uncertified; ~180 clips to clear a 0.90 lower bound at ~2.3% of the weekly meter), 8,000 clips/week at
+  full budget. Valid negative for dense local captioning as goal supervision; Sol on sense-flagged clips is the usable form.
 
 ## Whole architectures (retired)
 - **RSSM "mind"** (July-Aug, weeks) — RSSM world model, imagination actor-critic, replay, self-imitation, place memory,
