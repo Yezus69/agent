@@ -3,6 +3,16 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## MORNING 2026-10-24 07:15: the map is the problem (runs/s5/STEPBACK.md 07:15, NAV_PLAN.md, nav_gateA/GATE_A.md, thinker_t1/T1.md)
+Measured on run42's own data, no fleet: the agent's eyes recognise places it has been (view similarity vs position AUC 0.96, precision
+0.93 at recall 0.5); the chain's arrival judge accepts look-alikes (its yeses for "ramp top" sit on the pit floor, for "bridge
+entrance" on the fenced path by the Chomp; nearly deterministic, so wording x view, not noise); the thinker, shown those yeses,
+rewrites waypoints to describe the look-alikes. The map is corrupted at the source and nothing checks a place against the agent's own
+continuity. Direction: the agent's own-experience map (views + walked paths + time) as the source of truth for places; the thinker
+chooses places in it; arrival = own recognition + continuity; time-to-place by TD across trajectories; the judge for object identity
+and success only. Gate G-A2 (false advances per visit over whole trajectories, >= 0.95 precision at 0.5 recall) running; G-B
+informational. No fleet runs until the gate and a reviewed spec.
+
 ## MORNING 2026-10-24 05:05: step back (runs/s5/STEPBACK.md)
 Owner 04:30: the night's runs were gate-driven and brittle; stop wasting compute; think at the whole-game level; why do humans succeed.
 Run46 stopped at 04:40. Four runs settled mechanics only: the hands had no buttons (run42); buttons on frozen hands wreck navigation
