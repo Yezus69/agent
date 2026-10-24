@@ -3,6 +3,17 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## MORNING 2026-10-24 05:05: step back (runs/s5/STEPBACK.md)
+Owner 04:30: the night's runs were gate-driven and brittle; stop wasting compute; think at the whole-game level; why do humans succeed.
+Run46 stopped at 04:40. Four runs settled mechanics only: the hands had no buttons (run42); buttons on frozen hands wreck navigation
+(run43 camera mashing + drowning, run44 falls); the thinker's program executes only through gates I wrote (run45: 5 fires, 0 adjacent).
+Depth gate FAILED (runs/s5/depth/GATE.md): box-averaged depth adds nothing; the depth map is good and cheap; positives too few.
+Astra (runs/rl/astra/stepback.out.md): the gap is action learning and the objective, not perception alone; nothing trained all night.
+Direction: an online learner that makes navigation faster and safer from every second of play (hindsight progress + sensed harm,
+buttons allowed), measured as a learning curve vs a frozen arm in one run; specs being mapped read-only (runs/s5/NAV_LEARNER.md,
+NAV_SLOW.md). No fleet runs until the spec is reviewed. Rules adopted: no run without a learner in the loop and a pre-registered
+learning metric vs a control; no tests per gate; remove the gates (goto/fire/depth thresholds) from the design, not add to them.
+
 ## NIGHT 2026-10-23/24, 04:12: run46 launched (s4-int eac60ee; runs/s5/loop/run46/PLAN46.md, 240 min)
 Run45 (02:59-04:12, RESULT45.md): delivery back to run42's (21/40 vs 24 at the same tick; --act none); 4 of 5 arrivals confirmed
 (e6881cc worked); 6 gotos, 5 FIRES: the deliberate path (confirm -> chain jump -> the thinker's program runs) executed live for the
