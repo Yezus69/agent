@@ -7,6 +7,7 @@ import threading
 import time
 from pathlib import Path
 
+import cv2
 import numpy as np
 import torch
 import torch.nn as nn
@@ -650,21 +651,34 @@ def twohot(k, bins):
     return torch.where(never[:, None], F.one_hot(torch.full_like(i, len(bins)), len(bins) + 1).float(), t)
 
 
-def layout(factors):
+ACK = np.dtype([("ok", "u1"), ("late", "u1"), ("obs_ns", "<i8"), ("act_ns", "<i8"), ("seq", "<i8")])
+THUMB, VERSION = (72, 96), 2
+
+
+def layout(factors, extra=True):
     return {"tok": (np.int8, (15, 20, 64)), "foot": (np.float16, (5,)), "pad": (np.int8, (len(factors),)), "y": (np.float16, (len(Store.SLOTS), 2)), "flag": (np.uint8, ()), "count": (np.int16, (4,)), "tick": (np.int64, ()),
-            "ev": (np.uint8, ()), "meter": (np.uint8, ()), "ms": (np.uint8, ()), "ent": (REC, (SLOTS,))}
+            "ev": (np.uint8, ()), "meter": (np.uint8, ()), "ms": (np.uint8, ()), "ent": (REC, (SLOTS,))} | ({"thumb": (np.int64, (2,)), "hud": (np.int16, (4,)), "prob": (np.float16, ()), "ack": (ACK, ())} if extra else {})
+
+
+def jpeg(rgb, quality=90):
+    return [cv2.imencode(".jpg", np.ascontiguousarray(x[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, quality])[1].tobytes() for x in np.asarray(rgb, np.uint8)]
+
+
+def unjpeg(blob, ix):
+    o, k = int(ix[0]), int(ix[1])
+    return None if o < 0 or k <= 0 else cv2.imdecode(np.frombuffer(blob[o:o + k], np.uint8), cv2.IMREAD_COLOR)[..., ::-1]
 
 
 class Store:
     SLOTS = (4, 9, 14, 19)
-    FILL = {"ev": 0, "meter": 255, "ms": 0, "ent": 0}
+    FILL = {"ev": 0, "meter": 255, "ms": 0, "ent": 0, "thumb": 255, "hud": 255, "prob": 255, "ack": 255}
     MARK = ("ev", "ms")
     FILE = {"ent": "../entities.bin"}
 
-    def __init__(self, root, n, factors, stride=1):
+    def __init__(self, root, n, factors, stride=1, extra=True):
         self.root, self.n, self.stride, self.K = Path(root), n, stride, H
         self.root.mkdir(parents=True, exist_ok=True)
-        self.cols = layout(factors)
+        self.cols = layout(factors, extra)
         meta = {"n": n, "factors": list(factors), "stride": stride}
         if (self.root / "meta.json").exists() and json.load(open(self.root / "meta.json")) != meta:
             raise ValueError(f"store {self.root} was written with a different layout: {json.load(open(self.root / 'meta.json'))}")
@@ -673,7 +687,7 @@ class Store:
         have = {c: self.file(c).stat().st_size // size[c] if self.file(c).exists() else 0 for c in self.cols}
         base = min(v for c, v in have.items() if c not in self.FILL)
         for c, v in self.FILL.items():
-            if have[c] < base:
+            if c in have and have[c] < base:
                 with open(self.file(c), "r+b" if self.file(c).exists() else "wb") as fh:
                     fh.truncate(have[c] * size[c])
                     fh.seek(0, 2)
@@ -687,19 +701,37 @@ class Store:
                     fh.truncate(self.rows * size[c])
         self.fh = {c: open(self.file(c), "ab") for c in self.cols}
         self.fd, self.hist = {c: os.open(self.file(c), os.O_RDWR) for c in self.MARK}, collections.deque(maxlen=5 * BACK)
-        self.ext = []
+        self.ext, self.blob = [], None
+        if extra:
+            vp = self.root / "version.json"
+            v = json.load(open(vp)) if vp.exists() else {"version": VERSION, "since": self.rows, "thumb": {"hw": list(THUMB), "codec": "jpeg", "blob": "thumb.dat", "index": "thumb.bin [offset, length] int64, -1 absent"},
+                                                         "flag": {"1": "done", "2": "cut", "4": "death"}, "row": "observation t + the pad executed after it"}
+            json.dump(v, open(vp, "w"))
+            ix, end, r = self.view("thumb"), 0, self.rows
+            while r > 0 and not end:
+                e = np.asarray(ix[max(r - 4096, 0):r]).sum(-1)
+                end, r = max(int(e.max()), 0), r - 4096
+            with open(self.root / "thumb.dat", "r+b" if (self.root / "thumb.dat").exists() else "wb") as fh:
+                fh.truncate(end)
+            self.blob, self.bend = open(self.root / "thumb.dat", "ab"), end
 
     def file(self, c):
         return self.root / self.FILE.get(c, f"{c}.bin")
 
     def add(self, **cols):
         for c, (dt, shape) in self.cols.items():
-            if c not in cols:
+            if cols.get(c) is None:
                 x = np.full(self.n * np.dtype(dt).itemsize * int(np.prod(shape)), self.FILL[c], np.uint8)
-            elif np.dtype(dt).names:
-                x = np.ascontiguousarray(np.asarray(cols[c], dt).reshape(self.n, *shape))
+            elif c == "thumb":
+                js = jpeg(cols[c])
+                k = np.array([len(j) for j in js], np.int64)
+                x = np.stack([self.bend + np.r_[0, np.cumsum(k)[:-1]], k], 1)
+                self.blob.write(b"".join(js))
+                self.blob.flush()
+                self.bend += int(k.sum())
             else:
-                x = np.ascontiguousarray(np.asarray(cols[c]).astype(dt).reshape(self.n, *shape))
+                x = np.asarray(cols[c], dt) if np.dtype(dt).names else np.asarray(cols[c]).astype(dt)
+                x = np.ascontiguousarray(x.reshape(self.n, *shape) if x.size == self.n * int(np.prod(shape)) else np.broadcast_to(x, (self.n, *shape)))
             self.fh[c].write(x.tobytes())
         for f in self.fh.values():
             f.flush()
@@ -752,6 +784,8 @@ class Store:
             os.close(fd)
         for x in self.ext:
             x.close()
+        if self.blob is not None:
+            self.blob.close()
 
 
 class Study(threading.Thread):
