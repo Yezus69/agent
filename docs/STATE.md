@@ -3,6 +3,17 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 16:25: the stake pilot is running (Builder D; branch s5-pilot; runs/s5/pilot; 16:11 to ~18:11)
+20 bodies on the clean carrier (f5 Dyn walk-only, chain delivery, coaching; no CRL V, no prototype, no hit sense) and 20 on
+run42's exact carrier as a delivery hedge (its store excluded from any archive), two processes, rendering on GPU 2, hands on
+cuda:0. Sol wrote the four-chunk family in one call (used verbatim); attempts start at a rate rising with Dyn's own time-to-goal
+similarity to the three stake exemplars (exemplars 1.0, 10 s before 0.70, random 0.18-0.21), arms shaped / uniform /
+shuffled-moment rotating per visit; every attempt filmed every tick from -3 s to +3 s and archived. Smoke2 passed (one shaped
+attempt with its clip). Own senses (entity box height, foot-head air-to-stand) and telemetry scores (raised landings at any
+object, distance bins, seconds alive within 300 u, lives at the stake, whether a death reloads the post) are computed after the
+fact; the thinker reviews 16 strips at ~60/90/120 min in three separate calls, any revised family kept for the next run.
+Pre-registered: stop at 60 min if attempts within 300 u of the post are under 10 per fleet-hour; supply numbers first.
+
 ## 2026-10-24 16:21: first joint run of B's agent in C's loop fails at the first tick (Runner E; six faults, all on B's side)
 CUDA tensors passed through np.asarray; a plain Lock taken on both sides (deadlock); stats() not JSON-serialisable; no planner
 thread (plan=False by default, and plan=True runs CEM synchronously inside act(), ~1 s); hit() uncalibrated (0.93 against an empty
