@@ -3,6 +3,24 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 17:41: the stake pilot stopped under its rule at 60 min (D, 17:39); the joint smoke rerun is null (E)
+Pilot: 0 attempts within 300 u of the post (rule: 10 per fleet-hour). No carrier delivered: clean 2 lives within 900 u (0.4 and
+0.9 s, one died there), hedge 0; the rule fired at ~24.7k ticks per body while run42's first body within 600 u came at ~24k, so
+the hour was too short for this delivery (8 ticks per body per second), recorded as a mismatch, the rule not un-fired. What
+worked: the try mechanism, 808 completed and filmed attempts fleet-wide in the hour (clean 574/h, hedge 236/h), 63 landings on
+raised things (bridge boxes, ledges: clean shaped 11 / uniform 20 / shuffled 18). The clean carrier (no CRL V critic, no hit
+sense) died 16 times in 24k ticks on its own route, only 2 within 10 s of an attempt, the same rate as the first launch with
+almost no attempts: a harm-blind walk-only route kills bodies, and run42's survival came from the contaminated critic. The chain
+step reads the stake waypoint for ~6k body-ticks while the body is > 900 u away (look-alike arrival yeses advance it). Sol
+review on 16 strips, death and raised-landing sheets, and the report follow; the clean store is archive-eligible, the hedge
+store excluded. No re-run tonight.
+Joint smoke on B's 3618f3c with the one-hour checkpoint (E): mechanics right (322/322 goals to deadline, replans ~1.45 per body
+per second, plan age 2-6 ticks, chunks hold pads at 0.89 repeat), behaviour null: return 0.172 vs shuffled 0.148, CI [-0.019,
+0.068]; bodies drift away in both arms; under a goal the plan changes the stick cell almost every tick. The latent does not
+separate places within a scene (test i), so the planner matches views. v3 ordered for cuda:0 at ~18:30: still-body invariance
+from the agent's own pad, the slow level (25-tick pooled latent predicted 25/50 ticks ahead as the goal distance beyond 5 s),
+chunked CEM candidates; Astra round 16 reviewing.
+
 ## 2026-10-24 17:17: reduced v2 at one hour (step 46,957, gate_0046957; the run continues to 20:44) and the behaviour fixes (B 3618f3c)
 Held-out: XP executed vs shuffled AUC 0.85 [0.84, 0.87] at 10 ticks, 0.77 at 20, 0.58 at 50 (button chunks 0.84/0.74/0.57);
 latent error vs persistence -58/-71/-61/-39% at 1/10/20/50; inverse dynamics stick 0.36 (majority 0.08), button ranking A 0.94,
