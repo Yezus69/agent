@@ -1266,7 +1266,7 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
     keys, lock = lib.keys, getattr(agent, "lock", None) or contextlib.nullcontext()
     moment = getattr(agent, "moment", None)
     offsets = tuple(moment) if moment else (0,)
-    rng, cap, names = np.random.default_rng(seed + 7), int(n * share), list(getattr(env, "buttons", ()))
+    rng, cap, names = np.random.default_rng(seed + 7), max(1, int(n * share)), list(getattr(env, "buttons", ()))
     start = np.array(start_pad(env.factors))
     st = torch.as_tensor(start, device=dev)
     pads, exe, aim = np.tile(start, (n, 1)), np.tile(start, (n, 1)), torch.zeros(n, 2)
@@ -1383,6 +1383,7 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
     d, t_obs, t0 = env.dones(), time.perf_counter_ns(), time.time()
     last = snapped = t0
     if learn and hasattr(agent, "start"):
+        agent.live_store = store
         agent.start()
     try:
         while time.time() - t0 < minutes * 60 and not (run / "STOP").exists():
