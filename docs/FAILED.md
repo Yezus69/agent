@@ -107,6 +107,17 @@ Use READ_FIRST.md: revisiting requires a materially changed mechanism, condition
   so far contains a real landing on the post (all 93 attempt shots > 300 u away; Sol's "landed" were errors). Valid negative for a single-frame contact claim; the
   continuous relation (dy, dx, size ratio) is the usable signal and asynchronous attempt labels replace the per-tick contact claim.
 
+- **Stake pilot: thinker-attached experiment chunks on run42's delivery, 60 min, 20 clean + 20 hedge bodies (10-24 16:38-17:39, runs/s5/pilot/, branch s5-pilot)** —
+  stopped by its pre-registered rule (0 attempts within 300 u of the post vs 10 per fleet-hour required). Underpowered on delivery, NOT a
+  negative on the mechanism: the rule fired at ~24.7k ticks per body while run42's first body within 600 u came at ~24k ticks; neither
+  carrier delivered in the hour (clean 2 lives within 900 u, hedge 0). What is valid: the try mechanism fired 808 filmed attempts in
+  the hour wherever the bodies were (shaped/uniform/shuffled arms, 63 raised landings on bridge boxes and ledges); the clean carrier
+  (f5 Dyn walk-only, no harm sense) died 16 times in 24k ticks on its own route, independent of attempts, so run42's survival came
+  from the contaminated CRL critic; the chain step reads the stake waypoint for thousands of body-ticks with the body > 900 u away
+  (judged look-alike arrivals). A re-run needs a delivery that survives and arrives (the learner's own navigation, link 1) and a rule
+  in arrivals per body-hour after tick 24k. The clean store is archive-eligible; the hedge store is excluded. Earlier the same day:
+  the first launch crashed at 11/13 min on a clip bookkeeping bug and was misread as alive; the first version gated attempts on the
+  chain step reaching the stake waypoint, which never happens (removed before the restart).
 - **Local VLM (Qwen3.6-35B) naming what the agent did, 300 own clips (10-24 15:06, runs/s5/naming/NAMING.md)** — withheld action precision 0.88 / outcome 0.90 by the
   lenient measure but shuffled labels score 0.43 / 0.81 (generic labels carry it); events missed: damage 0/9, knocked back 0/17, jump 5/33; never abstains; Qwen vs Sol
   agreement 55% (kappa 0.48). Sol: 0.95 on 40 withheld clips (uncertified; ~180 clips to clear a 0.90 lower bound at ~2.3% of the weekly meter), 8,000 clips/week at
