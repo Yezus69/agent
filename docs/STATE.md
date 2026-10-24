@@ -3,7 +3,7 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
-## 2026-10-24 15:56: held-out evaluation sets for the learner's tests (runs/s5/learner/eval/README.md)
+## 2026-10-24 15:47: held-out evaluation sets for the learner's tests (runs/s5/learner/eval/README.md)
 Relation triplets ready: 2,000 same-place different-view positives (median 214 u apart, yaw 78 deg, 1,811 across bodies, 500 per
 level) each with a look-alike negative (median 2,238 u away); raw PCA tokens put the negative closer in 97.6% of triplets, so the
 80% bar demands real place invariance; sheets checked by eye. Camera-only chunks: NONE exist (the agent's experiments never
