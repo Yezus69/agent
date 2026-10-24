@@ -3,6 +3,13 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 17:57: goal moments carry their executed pads (s4-int 1016c77); still-body data is scarce
+B's slow goal state is a GRU over the 25 goal frames AND their ordered pads, so the loop now passes pad = (k, M, F) from the goal
+run's Store to encode_goal when the agent's signature has `pad` (neutral where a row is missing); agent.moment = -24..0, goals
+with >= 10 s left plan 50 ticks through the slow predictor, the rest 20 ticks in the fast latent. Still runs (stick neutral,
+A/B/Z released > 5 ticks) start at only 0.53% of archive ticks, 11.5% of those masked as unsupported, so each batch's 64
+invariance pairs come from ~30 distinct starts: if v3 equals v3b, the invariance was starved, not refuted.
+
 ## 2026-10-24 17:53: v3 training (B; s5-learner-b 02cc30f; cuda:0 from 17:53, 3-h cap; runs/s5/learner/jepa/v3 and v3b)
 Two runs from v2's step-72,522 weights with fresh optimisers, sharing cuda:0: v3 = still-body invariance (pairs from still runs
 with stick neutral and A/B/Z released 5-30 ticks, own foot head supported at both ends) + Astra's endpoint-anchored recurrent
