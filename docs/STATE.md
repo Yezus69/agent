@@ -3,6 +3,15 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 10:15: G3D-1 verdict and the atlas (runs/s5/MAP3D.md 10:15; slam/mast3r, slam/vggt; Astra rounds 5-6)
+Both feed-forward SLAM priors FAIL as global SLAM on own 320x240 footage (MASt3R: tracking lost 21x/min, scale collapse, door
+merges; VGGT-SLAM 2.0: median 1,655-2,058 u after one prefix fit, 233/1,311 false closures, pose latency p95 7-10 s) and both see
+correct local 3-D (VGGT per 17-frame window: 105 u median vs 377 shuffled). Decision: the map is an ATLAS of locally metric 3-D
+patches (window-local VGGT point maps with the avatar and entities in 3-D) connected by observed traversals and VERIFIED transforms,
+globally topological, built by every body into one atlas per world (P2's submaps/constraints/retraction already support it); the
+thinker gets places, local renders, traversals, danger, attempts; the hands get window-relative 3-D targets and dense 3-D
+hindsight. Gate G3D-2 (window-local avatar/entity 3-D error, latency) running on the VGGT install. P2 merged (3b1e3b1, 503 tests).
+
 ## MORNING 2026-10-24 08:30: the owner chose C — one 3-D map built by all bodies, shared by both systems (runs/s5/MAP3D.md, MAP3D_CONTRACTS.md)
 Design reviewed by Astra (round 4, runs/rl/astra/map3d.out.md) before any builder started: feed-forward SLAM prior (MASt3R-SLAM
 first, VGGT-SLAM 2.0 second), submaps at visual discontinuities merged only after geometric relocalisation, avatar/HUD/moving
