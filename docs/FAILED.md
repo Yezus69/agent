@@ -72,6 +72,12 @@ Use READ_FIRST.md: revisiting requires a materially changed mechanism, condition
   prototype) violate "telemetry is evaluation-only" on the LABEL/selection side. Constraint-incompatible, not disproven: every run since 10-21 that used them
   (run40c-46) carries that ancestry. Rebuild list in PREREG_RUN3D.md.
 
+- **Feed-forward SLAM priors, uncalibrated, on own 320x240 footage (G3D-1a/b, G3D-2; 10-24, runs/s5/slam/)** — MASt3R-SLAM (self-calibrated focal 456-1,038 px on
+  one fixed camera, scale collapse 80x, tracking lost 21x/min, door merges across levels, camera median 352 u / p95 3,204 u); VGGT-SLAM 2.0 (median 1,655-2,058 u,
+  233/1,311 false closures, pose latency 7-10 s); window-local VGGT (avatar 360 u median vs 434 u for a trivial prior; positions and rotations disagree). Valid
+  negatives for the UNCALIBRATED, per-body sequential setting; both see local geometry (VGGT per window 105 u camera error). Not yet tested: the TRUE fixed
+  intrinsics (vertical FOV 45 deg -> fy 290 px) and global multi-body reconstruction with online relocalisation (MAP3D.md 11:10).
+
 ## Whole architectures (retired)
 - **RSSM "mind"** (July-Aug, weeks) — RSSM world model, imagination actor-critic, replay, self-imitation, place memory,
   novelty, savestate curricula. 5.23M decisions, 211k learner steps, 55k archive nodes: 0 stars, best sealed student 1/16
