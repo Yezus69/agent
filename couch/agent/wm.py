@@ -1,10 +1,8 @@
-import json
 import math
 import os
 import queue
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
 import numpy as np
 import torch
@@ -15,8 +13,6 @@ FACT = (25,) + (2,) * 8
 TICK = 25 + 8
 CAM = (3, 4, 5, 6)
 NEUTRAL = (12,) + (0,) * 8
-CLEAN = "/home/yezus/agent/runs/s5/learner/CLEAN_STORES.json"
-HELD = ("run45", "run46")
 
 
 def decode(t):
@@ -173,77 +169,49 @@ class Model(nn.Module):
         return {"loss": pred + self.lam * sig + self.widm * (st + bt), "pred": pred, "sigreg": sig, "idm_stick": st, "idm_btn": bt, "idm_acc": acc, "persist": per, "std": z.float().std((0, 1)).mean()}
 
 
-def view(root, col, dt, shape, n):
-    p = Path(root) / col
-    R = p.stat().st_size // (n * np.dtype(dt).itemsize * int(np.prod(shape)))
-    return np.memmap(p, dt, "r", shape=(R, n, *shape))
+class Feed:
+    def __init__(self, archive, hist=150, threads=32):
+        self.ar, self.hist, self.lock, self.cursor = archive, hist, threading.Lock(), 0
+        self.fd = [os.open(r.root / "tok.bin", os.O_RDONLY) for r in archive.runs]
+        self.pool = ThreadPoolExecutor(threads)
 
-
-class Store:
-    def __init__(self, root, bodies=None):
-        self.root = Path(root)
-        self.n = json.load(open(self.root / "meta.json"))["n"]
-        self.tok, self.pad = view(root, "tok.bin", np.int8, (15, 20, 64), self.n), view(root, "pad.bin", np.int8, (9,), self.n)
-        tick, flag = view(root, "tick.bin", np.int64, (), self.n), view(root, "flag.bin", np.uint8, (), self.n)
-        self.R = min(len(self.tok), len(self.pad), len(tick), len(flag))
-        tick, flag, one = np.asarray(tick[:self.R]), np.asarray(flag[:self.R]) > 0, np.ones((1, self.n), bool)
-        cut = np.r_[one, np.diff(tick, axis=0) != 1] | np.r_[one, flag[:-1]]
-        if (self.root / "continuity_id.bin").exists():
-            c = np.asarray(view(root, "continuity_id.bin", np.int64, (), self.n)[:self.R])
-            cut |= np.r_[one, np.diff(c, axis=0) != 0]
-        self.seg = np.cumsum(cut, 0, dtype=np.int32)
-        self.bodies = np.arange(self.n) if bodies is None else np.asarray(bodies)
-        self.fd = os.open(self.root / "tok.bin", os.O_RDONLY)
-
-    def ok(self, t, b, T):
-        return t >= 0 and t + T <= self.R and self.seg[t, b] == self.seg[t + T - 1, b]
-
-    def window(self, t, b, T):
-        out = np.empty((T, 15, 20, 64), np.int8)
-        for i in range(T):
-            out[i] = np.frombuffer(os.pread(self.fd, 19200, ((t + i) * self.n + b) * 19200), np.int8).reshape(15, 20, 64)
-        return out, np.asarray(self.pad[t:t + T, b], np.int64)
-
-
-def split(held=HELD, path=CLEAN, root="/home/yezus/agent"):
-    tr, ho = [], []
-    for s in json.load(open(path))["clean"]:
-        (ho if any(f"/{h}/" in "/" + s["store"] + "/" for h in held) else tr).append(Path(root) / s["store"])
-    return tr, ho
-
-
-class Seqs:
-    def __init__(self, roots, T=200, seed=0):
-        self.src = [r if isinstance(r, Store) else Store(r) for r in roots]
-        self.T, self.rng, self.lock = T, np.random.default_rng(seed), threading.Lock()
-        self.w = np.array([s.R * len(s.bodies) for s in self.src], np.float64)
-        self.w /= self.w.sum()
-        self.cursor, self.pool = 0, ThreadPoolExecutor(32)
-
-    def draw(self, rng, T):
-        while True:
-            s = self.src[rng.choice(len(self.src), p=self.w)]
-            b, t = int(rng.choice(s.bodies)), int(rng.integers(0, s.R - T + 1))
-            if s.ok(t, b, T):
-                return s, t, b
-
-    def sample(self, B, T=None, mix=None):
-        T = T or self.T
+    def keys(self, batch, L, split="train", recent=None):
+        recent = np.arange(batch) < batch // 2 if recent is None else recent
         with self.lock:
-            rng = np.random.default_rng(self.rng.integers(2 ** 63))
-            self.cursor += B
-        w = [self.draw(rng, T) for _ in range(B)]
-        tok, pad = zip(*self.pool.map(lambda x: x[0].window(x[1], x[2], T), w))
-        return {"tokens": torch.from_numpy(np.stack(tok)), "pad": torch.from_numpy(np.stack(pad))}
+            self.cursor += batch
+            return np.array([self.ar.window(L, bool(recent[i]), split) for i in range(batch)], np.int64).reshape(batch, 3)
 
-    def stream(self, B, T=None, depth=6, workers=3):
+    def one(self, s, t, b, L):
+        run, out = self.ar.runs[s], np.empty((L, 15, 20, 64), np.int8)
+        for i in range(L):
+            out[i] = np.frombuffer(os.pread(self.fd[s], 19200, ((t + i) * run.n + b) * 19200), np.int8).reshape(15, 20, 64)
+        return out, np.asarray(run.v["pad"][t:t + L, b], np.int64)
+
+    def read(self, key, L):
+        tok, pad = zip(*self.pool.map(lambda x: self.one(int(x[0]), int(x[1]), int(x[2]), L), key))
+        return torch.from_numpy(np.stack(tok)), torch.from_numpy(np.stack(pad))
+
+    def sample(self, batch, seq_len, hist=None, split="train"):
+        L = (self.hist if hist is None else hist) + seq_len
+        key = self.keys(batch, L, split)
+        tok, pad = self.read(key, L)
+        return {"tokens": tok, "pad": pad, "key": torch.from_numpy(key)}
+
+    def stream(self, batch, seq_len, depth=6, workers=3):
         q = queue.Queue(depth)
 
         def fill():
             while True:
-                x = self.sample(B, T)
+                x = self.sample(batch, seq_len)
                 q.put({k: v.pin_memory() for k, v in x.items()} if torch.cuda.is_available() else x)
 
         for _ in range(workers):
             threading.Thread(target=fill, daemon=True).start()
         return q
+
+    def state_dict(self):
+        return {"archive": self.ar.state(), "cursor": self.cursor}
+
+    def load_state_dict(self, st):
+        self.ar.load(st["archive"])
+        self.cursor = st["cursor"]

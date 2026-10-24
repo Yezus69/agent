@@ -19,7 +19,7 @@ def tensors(x, dev):
 
 
 class Learner:
-    def __init__(self, model, sampler=None, device="cuda", batch=32, seq=200, lr=1e-4, wd=1e-3, clip=1.0, warm=1000, policy=None, plr=3e-4):
+    def __init__(self, model, sampler=None, device="cuda", batch=32, seq=50, lr=1e-4, wd=1e-3, clip=1.0, warm=1000, policy=None, plr=3e-4):
         self.dev = torch.device(device)
         self.model, self.sampler, self.batch, self.seq, self.clip, self.warm, self.lr = model.to(self.dev), sampler, batch, seq, clip, warm, lr
         self.policy = (policy or Policy(model.d, model.k)).to(self.dev)

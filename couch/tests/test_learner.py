@@ -4,9 +4,10 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from couch.agent.learn import Agent, Learner, load
+from couch.agent.archive import Archive
+from couch.agent.learn import Learner, load
 from couch.agent.policy import PRIOR, Pad, Policy, cem, explore
-from couch.agent.wm import FACT, NEUTRAL, TICK, Model, Seqs, SIGReg, Store, blocks, padvec
+from couch.agent.wm import FACT, NEUTRAL, TICK, Feed, Model, SIGReg, blocks
 
 TINY = {"d": 32, "depth": 2, "heads": 2, "dh": 16, "hid": 64, "span": 40, "ctx": 30}
 
@@ -19,7 +20,7 @@ def toks(B, T, g=None):
     return torch.randint(-127, 128, (B, T, 15, 20, 64), dtype=torch.int8, generator=g)
 
 
-def store(root, n=3, R=60, cut=None):
+def store(root, n=3, R=60):
     root.mkdir(parents=True, exist_ok=True)
     json.dump({"n": n, "factors": list(FACT), "stride": 1}, open(root / "meta.json", "w"))
     rng = np.random.default_rng(0)
@@ -28,10 +29,7 @@ def store(root, n=3, R=60, cut=None):
     tok.tofile(root / "tok.bin")
     np.stack([rng.integers(0, 25, (R, n)), *[rng.integers(0, 2, (R, n)) for _ in range(8)]], -1).astype(np.int8).tofile(root / "pad.bin")
     np.repeat(np.arange(R, dtype=np.int64)[:, None], n, 1).tofile(root / "tick.bin")
-    f = np.zeros((R, n), np.uint8)
-    if cut is not None:
-        f[cut] = 1
-    f.tofile(root / "flag.bin")
+    np.zeros((R, n), np.uint8).tofile(root / "flag.bin")
     return root
 
 
@@ -134,28 +132,39 @@ def test_policy_distills_planted_targets():
     assert (m[:, 0] == plan[:, 0, 0]).float().mean() > 0.95 and (m[:, 1] == plan[:, 0, 1]).float().mean() > 0.95
 
 
-def test_store_windows_never_cross_a_cut(tmp_path):
-    s = Store(store(tmp_path / "s", cut=(slice(29, 30), slice(None))))
-    d = Seqs([s], T=12, seed=1)
+def feed(root, hist=6, seed=0):
+    return Feed(Archive([root], settle=0, seed=seed, held=lambda r, b: b == 2), hist, threads=4)
+
+
+def test_feed_windows_never_cross_a_cut_or_the_split(tmp_path):
+    root = store(tmp_path / "s", R=60)
+    ticks = np.repeat(np.arange(60, dtype=np.int64)[:, None], 3, 1)
+    ticks[30:] += 5
+    ticks.tofile(root / "tick.bin")
+    d = feed(root)
     for _ in range(20):
-        bt = d.sample(4)
+        bt = d.sample(4, 6)
+        assert (bt["key"][:, 2] != 2).all()
         t0 = bt["tokens"][:, :, 0, 0, 0].long()
         assert bt["tokens"].shape == (4, 12, 15, 20, 64) and bt["pad"].shape == (4, 12, 9)
         assert ((t0[:, -1] < 30) | (t0[:, 0] >= 30)).all()
         assert (t0[:, 1:] - t0[:, :-1] == 1).all()
+        assert torch.equal(bt["pad"], torch.from_numpy(np.stack([np.fromfile(root / "pad.bin", np.int8).reshape(60, 3, 9)[k[1]:k[1] + 12, k[2]] for k in bt["key"].numpy()]).astype(np.int64)))
     assert d.cursor == 80
+    assert (d.sample(2, 6, split="held")["key"][:, 2] == 2).all()
 
 
 def test_save_resume_identical(tmp_path):
     torch.manual_seed(0)
-    d = Seqs([Store(store(tmp_path / "s", R=80))], T=30, seed=2)
-    lr = Learner(Model(**TINY), d, "cpu", batch=2, seq=30, warm=1)
+    d = feed(store(tmp_path / "s", R=80), hist=20, seed=2)
+    lr = Learner(Model(**TINY), d, "cpu", batch=2, seq=10, warm=1)
     for _ in range(2):
-        lr.update(d.sample(2))
+        lr.update(d.sample(2, 10))
     lr.save(tmp_path / "c.pt")
-    lr2 = Learner.build(torch.load(tmp_path / "c.pt", weights_only=False), Seqs([Store(tmp_path / "s")], T=30), "cpu", batch=2, seq=30, warm=1)
+    lr2 = Learner.build(torch.load(tmp_path / "c.pt", weights_only=False), feed(tmp_path / "s", hist=20, seed=7), "cpu", batch=2, seq=10, warm=1)
     assert lr2.n == 2 and lr2.sampler.cursor == d.cursor
-    bt = d.sample(2)
+    assert torch.equal(lr2.sampler.sample(2, 10)["key"], d.sample(2, 10)["key"])
+    bt = d.sample(2, 10)
     lr.model.eval(), lr2.model.eval()
     with torch.no_grad():
         assert torch.equal(lr.model.encode(bt["tokens"]), lr2.model.encode(bt["tokens"]))
@@ -195,10 +204,10 @@ def test_agent_facade(tmp_path):
 
 
 def test_learner_thread_trains_and_swaps(tmp_path):
-    d = Seqs([Store(store(tmp_path / "s", R=80))], T=30, seed=3)
+    d = feed(store(tmp_path / "s", R=80), hist=20, seed=3)
     ag = load("init", 2, FACT, "cpu", **TINY)
     before = ag.model.enc[0].weight.clone()
-    ag.start(d, "cpu", sync=2, batch=2, seq=30, warm=1)
+    ag.start(d, "cpu", sync=2, batch=2, seq=10, warm=1)
     for _ in range(600):
         if ag.stats().get("step", 0) >= 4:
             break

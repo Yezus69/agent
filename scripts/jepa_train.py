@@ -5,8 +5,9 @@ from pathlib import Path
 
 import torch
 
+from couch.agent.archive import Archive, stores
 from couch.agent.learn import Learner, tensors
-from couch.agent.wm import Model, Seqs, split
+from couch.agent.wm import Feed, Model
 
 
 def main():
@@ -16,7 +17,8 @@ def main():
     ap.add_argument("--hours", type=float, default=6.0)
     ap.add_argument("--device", default="cuda:1")
     ap.add_argument("--batch", type=int, default=32)
-    ap.add_argument("--seq", type=int, default=200)
+    ap.add_argument("--seq", type=int, default=50)
+    ap.add_argument("--hist", type=int, default=150)
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--widm", type=float, default=1.0)
     ap.add_argument("--save-min", type=float, default=20.0)
@@ -25,17 +27,17 @@ def main():
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(a.seed)
-    tr, ho = split()
-    data, val = Seqs(tr, a.seq, a.seed), Seqs(ho, a.seq, a.seed + 99)
+    S = stores()
+    data, val = Feed(Archive(S, seed=a.seed), a.hist), Feed(Archive(S, seed=a.seed + 99), a.hist)
     ck = out / "ckpt.pt"
     if ck.exists():
         lr = Learner.build(torch.load(ck, map_location="cpu", weights_only=False), data, a.device, batch=a.batch, seq=a.seq, lr=a.lr)
     else:
         lr = Learner(Model(block=a.block, widm=a.widm), data, a.device, batch=a.batch, seq=a.seq, lr=a.lr)
-    info = {"args": vars(a), "train": [str(x) for x in tr], "held": [str(x) for x in ho], "params": sum(p.numel() for p in lr.model.parameters()), "policy_params": sum(p.numel() for p in lr.policy.parameters()), "resumed_step": lr.n}
+    info = {"args": vars(a), "stores": [str(x) for x in S], "held_bodies": [b.tolist() for b in data.ar.bodies["held"]], "params": sum(p.numel() for p in lr.model.parameters()), "policy_params": sum(p.numel() for p in lr.policy.parameters()), "resumed_step": lr.n}
     print(json.dumps(info), flush=True)
     json.dump(info, open(out / "info.json", "w"), indent=1)
-    vq, log = val.stream(a.batch, a.seq, depth=2, workers=1), open(out / "log.jsonl", "a")
+    log = open(out / "log.jsonl", "a")
     t0 = last = time.time()
     n0 = lr.n
     while time.time() - t0 < a.hours * 3600:
@@ -45,7 +47,7 @@ def main():
             if lr.n % 1000 == 0:
                 lr.model.eval()
                 with torch.no_grad(), lr.amp():
-                    bt = tensors(vq.get(), lr.dev)
+                    bt = tensors(val.sample(a.batch, a.seq, split="held"), lr.dev)
                     v = lr.model.loss(bt["tokens"], bt["pad"].long())
                 m |= {f"val_{k}": float(x) for k, x in v.items()}
             log.write(json.dumps(m) + "\n")
