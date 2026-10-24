@@ -3,6 +3,23 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 17:57: goal moments carry their executed pads (s4-int 1016c77); still-body data is scarce
+B's slow goal state is a GRU over the 25 goal frames AND their ordered pads, so the loop now passes pad = (k, M, F) from the goal
+run's Store to encode_goal when the agent's signature has `pad` (neutral where a row is missing); agent.moment = -24..0, goals
+with >= 10 s left plan 50 ticks through the slow predictor, the rest 20 ticks in the fast latent. Still runs (stick neutral,
+A/B/Z released > 5 ticks) start at only 0.53% of archive ticks, 11.5% of those masked as unsupported, so each batch's 64
+invariance pairs come from ~30 distinct starts: if v3 equals v3b, the invariance was starved, not refuted.
+
+## 2026-10-24 17:53: v3 training (B; s5-learner-b 02cc30f; cuda:0 from 17:53, 3-h cap; runs/s5/learner/jepa/v3 and v3b)
+Two runs from v2's step-72,522 weights with fresh optimisers, sharing cuda:0: v3 = still-body invariance (pairs from still runs
+with stick neutral and A/B/Z released 5-30 ticks, own foot head supported at both ends) + Astra's endpoint-anchored recurrent
+slow state (GRU over each 25-tick block's non-viewpoint latents and ordered pads, residual predictor to the next block end at 25
+and 50 ticks, SIGReg, the block's summed measured image motion as the auxiliary target) + chunked interruptible CEM; v3b = the
+same without the invariance (ablation; v2 is the no-slow baseline). 13 stores of record. Before the 19:30 read B adds the
+within-scene triplet gate with ties as failures, the slow-space 50-tick XP ranking and the slow goal distance for lags >= 5 s
+(goal context = 25 archived ticks via agent.moment). Runner E runs matched frozen smokes (v3 / v3b / v2 weights / shuffled, same
+code) on the first checkpoint ~19:00. v2 continues on cuda:1 to its 20:44 gate.
+
 ## 2026-10-24 17:51: clean-store list of record = runs/s5/learner/CLEAN_STORES.json (13 stores, 732k rows); Archive reads it (s4-int bd19a3b)
 The Archive's hard-coded list (11 stores) and the json (8) disagreed; runs/s4/gbR, gbN and n1 are S4 natural chain runs from
 power-on on the strict binary with no placed starts (checked), added to the json with the two clean pilot stores; the hedge
