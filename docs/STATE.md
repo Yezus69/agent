@@ -3,6 +3,14 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 18:29: honest shot, tests that inform ability, faster rejection (owner 18:20; runs/s5/STAR.md 18:25)
+Navigation restated: steer toward a visible thing, find a thing out of view (camera, route of landmarks), undo own motion over
+seconds; representation object-centric and egocentric, not a place code. Behavioural read from now: the thinker's goal sets
+(approach / reach / enter / climb) with telemetry distance change for approach goals, plus the 5-s lag; 1-2 s lags dropped.
+Standing harness on every hourly checkpoint (4 bodies x 10 min + shuffled, 25 min); rejection ladder in STAR.md. E's 19:30
+read and B's promotion rule changed accordingly; v2's gate and v3's run continue as the honest shot; next design change if v3
+does not move the approach goals: goal encoder attends to the goal's thing, planner cost = relation to it, inside the same JEPA.
+
 ## 2026-10-24 18:13: owner asks "are we wasting time?"; the ceiling test before any further latent iteration (runs/s5/probe_pos)
 Partly yes: the stake pilot tested link 3 before link 1 existed (four agent-hours, no evidence about the pound), and today was
 the fourth attempt at a learned sense of place within a scene (quasimetric 09-29, time-to-goal head 10-16, map gate M-1 this
