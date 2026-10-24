@@ -182,6 +182,14 @@ def frames(model, feed, keys, dev):
     return torch.cat(z)
 
 
+def shift(ar, keys, o):
+    out = keys.copy()
+    for i, (s, r, b) in enumerate(keys):
+        run = ar.runs[s]
+        out[i, 1] = min(max(r + o, int(run.lbeg[r, b])), int(run.send[r, b]), run.R - 1)
+    return out
+
+
 def score_relation(model, feed, ar, dev, rng, hitp):
     rp = loadj("relation_pairs.json")
     P, Nn = rp["positives"], rp["negatives"]
@@ -196,6 +204,11 @@ def score_relation(model, feed, ar, dev, rng, hitp):
         w = lambda i: float((dp[i] < dn[i]).mean())
         out[nm] = {"win": round(w(np.arange(len(dp))), 4), "ci95": boot(g, w, rng)}
     out["pass_80"] = bool(out["place"]["win"] >= 0.80)
+    mo = lambda k: model.moment(torch.stack([frames(model, feed, shift(ar, k, o), dev) for o in (-20, -10, 0, 10, 20)], 1))
+    ma, mp, mn = mo(ka), mo(kp), mo(kn)
+    dp, dn = (ma - mp).pow(2).mean(-1).numpy(), (ma - mn).pow(2).mean(-1).numpy()
+    w = lambda i: float((dp[i] < dn[i]).mean())
+    out["moment_place"] = {"win": round(w(np.arange(len(dp))), 4), "ci95": boot(g, w, rng), "note": "each end pooled over its own +-10/+-20 neighbours (the goal-as-moment encoding); diagnostic, the frozen bar is on single frames"}
     co = loadj("camera_only.json")
     ch = [c for c in co["chunks"] + co["pad_stream"] if (c.get("eval") or {}).get("dyaw", 0) >= 20]
     out["camera_only_n"] = len(ch)
