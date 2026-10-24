@@ -10,6 +10,15 @@ Historical "Do not revisit" wording applies to the failed setup; it is not an ow
 Use READ_FIRST.md: revisiting requires a materially changed mechanism, conditions or evidence, not a new name.
 
 ## Latest controlled verdict
+- **Own-experience map, offline gate M-1** (10-24 07:10, runs/s5/map/M1.md, branch s5-map, map built from run42's 198,680 frames, held out run45+46: 80 bodies, 39 body-h) —
+  fails every pooled bar: per-visit precision 0.54 [0.51, 0.57] at recall 0.65 (bar 0.95 at 0.5), merged nodes 19.7% at build (bar 5%), path-time Spearman 0.41
+  (bar 0.7); shuffled map at chance (0.011). Course alone (34 bodies, 9.1 body-h): per-visit precision 0.886 [0.871, 0.903] at recall 0.72, build-time merged
+  3.9%, 79% of misses within 600 u (precision 0.974 at 600 u; a node is one own step, ~190 u). Castle: 0.40, look-alike views (moat water, walls) merged by
+  appearance; a continuity-checked membership rule (dev split) halves merging but does not raise precision. The posterior is overconfident (no precision/recall
+  trade-off); continuity buys recall (0.72 vs 0.56) not precision; one-step edges do not rank travel times. Every threshold is derived from the agent's own
+  frames (radius = 1-step vs 2-step boundary, LR from consecutive vs random pairs with the revisit mixture removed); the design was iterated with sight of
+  run46. Valid negative for "appearance clusters + count/kernel filter" at the M-1 bars; the course result is near the bar at the map's own resolution.
+
 - **Matched Dyn continuation** (10-23, runs/audit23; 20 min collection, ~82 s parallel training, 40 min parallel evaluation) — 10000 updates each: course entries real 2/12, frozen parent 3/12, future-action-shuffled 0/12 with thinker off; thinker on 0/12 in every arm; zero stars.
   Valid completed test; no gameplay gain established (real-parent -8.3 pp, paired CI95 [-41.7,+25.0]); thinker-on lacked primary exposure. Fresh prediction improved 7.11→5.35 px, older prediction worsened 13.18→14.98; shuffled old error 27.22.
   Collection preceded the additional button-default repair; every scored arm used the same repaired code. All 53123 sustained-neither windows lacked motion targets and were excluded by this sampler; this limits coverage, not a demonstrated sole cause of failure.
