@@ -88,6 +88,12 @@ Use READ_FIRST.md: revisiting requires a materially changed mechanism, condition
   rendering's true camera (12-14% of a pair's points agree at 4 px; rotation correlation 0.4). Valid negative for pretrained wide-baseline geometry on this
   rendering; consecutive-frame tracking stays usable (calibrated MASt3R-SLAM 122 u per segment, runs/s5/slam/mast3r/calib/CALIB.md).
 
+- **Descriptor-head adaptation of MASt3R on tracks mined from own video (10-24 11:30-13:55, runs/s5/slam/adapt/ADAPT_PARTIAL.md)** — stopped
+  by the coordinator at the map step-back, no gate verdict (4 of 31 reserved windows scored). What the partial evidence shows: the head
+  did not match better, it got more confident: held-out matching 0.892 -> 0.894 (1.5-2 s gaps 0.826 -> 0.824), median confidence at true
+  matches 5.9 -> 12.4, pixels passing the tracker's 1.5 gate 0.57 -> 0.75; the shuffled twin collapsed (useless control). Why: LK-verifiable
+  supervision lies exactly where the original head already matches, so it never reached the failure regime. An early, valid negative on the
+  mechanism; superseded by the move away from pretrained wide-baseline geometry (JEPA v2). Caches kept under runs/s5/slam/adapt/.
 - **Single-view place recognition against the agent's own keyframe memory (10-24 13:50, runs/s5/integrate/ROUTE.md route2)** — DINO CLS + 3x4 grid descriptor, threshold
   derived from own step statistics, 2-keyframe agreement: recall 0.20, precision 0.20 at 300 u vs a 0.18 base rate (best match with no threshold); the earlier global
   cosine the same. G-A2's 0.95 at 0.59 held only against a small curated memory of judge-confirmed frames. Valid negative: this world is too self-similar for single-
