@@ -3,6 +3,13 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 15:50: learner interface additions (Builder C, s5-learner-c b5c834e) and a known gap in the parked goal targets
+The live loop reads agent.err (per-tick world-stream prediction error, NaN when absent) right after observe() into a Store
+column; goals as moments: an agent with a `moment` attribute (tick offsets) receives (k, M, ...) frames in encode_goal, missing
+neighbours filled with the centre frame. Known gap (parked first-hit path, archive.goal_targets): rows at or after the goal row of
+the same body are masked, so a goal that is the body's own past frame trains nothing there and commanded goals never yield r = 1;
+the JEPA path does not use goal_targets, so this is left as recorded.
+
 ## 2026-10-24 15:47: held-out evaluation sets for the learner's tests (runs/s5/learner/eval/README.md)
 Relation triplets ready: 2,000 same-place different-view positives (median 214 u apart, yaw 78 deg, 1,811 across bodies, 500 per
 level) each with a look-alike negative (median 2,238 u away); raw PCA tokens put the negative closer in 97.6% of triplets, so the
