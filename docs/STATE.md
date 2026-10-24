@@ -3,6 +3,16 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 15:56: held-out evaluation sets for the learner's tests (runs/s5/learner/eval/README.md)
+Relation triplets ready: 2,000 same-place different-view positives (median 214 u apart, yaw 78 deg, 1,811 across bodies, 500 per
+level) each with a look-alike negative (median 2,238 u away); raw PCA tokens put the negative closer in 97.6% of triplets, so the
+80% bar demands real place invariance; sheets checked by eye. Camera-only chunks: NONE exist (the agent's experiments never
+pressed a C button or held the stick neutral), so the false-arrival check is unmeasured until new play. HUD events in the clean
+stores are mostly the old count reader's flicker (lives rise/fall pairs, coins 3->8->3, star 0 read as 6; health band unknown in
+every clean store); after a stability rule on the reader's own readings: coin rise 325 independent, terminal 49, the rest under
+the bar. Event heads train on stable changes only; test (iii) reports coin rise and terminal, others unmeasured. runs/s4/full
+(186k rows) has no telemetry or films: training only.
+
 ## 2026-10-24 15:45: the path to the first star (runs/s5/STAR.md; owner 15:40: "short term goal is the first star")
 Five links: get around (reduced v2 + the thinker's goal moments), hold the moment (ten attempts per visit instead of one),
 discover the pound with no exemplar (the thinker attaches an experiment chunk family in the agent's own XP format to a goal
