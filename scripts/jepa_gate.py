@@ -10,7 +10,7 @@ import torch
 from couch.agent.archive import Archive, stores
 from couch.agent.learn import Learner
 from couch.agent.policy import Pad
-from couch.agent.wm import CAMSCALE, EV, HOR, Feed, padvec
+from couch.agent.wm import CAMSCALE, EV, HOR, SLOW, Feed, padvec
 
 HORIZONS, HIST, N, BOOT, NEAR = (10, 20, 50), 150, 1000, 1000, 10
 L = HIST + max(HORIZONS)
@@ -201,6 +201,31 @@ def shift(ar, keys, o):
     return out
 
 
+@torch.no_grad()
+def slowat(model, feed, keys, dev):
+    k = keys.copy()
+    k[:, 1] -= SLOW - 1
+    out = []
+    for i in range(0, len(k), 64):
+        x = feed.read(k[i:i + 64], SLOW)
+        with torch.autocast("cuda", torch.bfloat16):
+            out.append(model.slowstate(model.encode(x["tokens"].to(dev)), x["pad"].to(dev)).float()[:, 0].cpu())
+    return torch.cat(out)
+
+
+@torch.no_grad()
+def slowroll(model, z, pad, dev):
+    out = []
+    for i in range(0, len(z), 64):
+        zz, pp = z[i:i + 64].to(dev), pad[i:i + 64].to(dev)
+        with torch.autocast("cuda", torch.bfloat16):
+            s = model.slowstate(zz[:, HIST - SLOW:HIST + 2 * SLOW], pp[:, HIST - SLOW:HIST + 2 * SLOW]).float()
+            pv = padvec(pp[:, HIST:HIST + 2 * SLOW]).unflatten(1, (2, SLOW))
+            s2 = model.slow.step(model.slow.step(s[:, 0], pv[:, 0]), pv[:, 1]).float()
+        out.append(torch.stack([s2, s[:, 2]], 1).cpu())
+    return torch.cat(out)
+
+
 def score_relation(model, feed, ar, dev, rng, hitp):
     rp = loadj("relation_pairs.json")
     P, Nn = rp["positives"], rp["negatives"]
@@ -215,6 +240,14 @@ def score_relation(model, feed, ar, dev, rng, hitp):
         w = lambda i: float((dp[i] < dn[i]).mean())
         out[nm] = {"win": round(w(np.arange(len(dp))), 4), "ci95": boot(g, w, rng)}
     out["pass_80"] = bool(out["place"]["win"] >= 0.80)
+    same = np.array([n["eval"]["level_a"] == n["eval"]["level_b"] for n in Nn])
+    dp, dn = (model.place(za) - model.place(zp)).pow(2).mean(-1).numpy(), (model.place(za) - model.place(zn)).pow(2).mean(-1).numpy()
+    w = lambda i: float((dp[i] < dn[i]).mean())
+    out["within_scene_place"] = {"n": int(same.sum()), "win_ties_fail": round(w(np.flatnonzero(same)), 4), "ci95": boot(g[same], lambda i: float((dp[same][i] < dn[same][i]).mean()), rng), "pass_80": bool(w(np.flatnonzero(same)) >= 0.80)}
+    if model.slow is not None:
+        sa, sp, sn = slowat(model, feed, ka, dev), slowat(model, feed, kp, dev), slowat(model, feed, kn, dev)
+        dp, dn = (sa - sp).pow(2).mean(-1).numpy(), (sa - sn).pow(2).mean(-1).numpy()
+        out["slow_state"] = {"win": round(float((dp < dn).mean()), 4), "within_scene_win_ties_fail": round(float((dp[same] < dn[same]).mean()), 4), "ci95": boot(g, lambda i: float((dp[i] < dn[i]).mean()), rng)}
     mo = lambda k: model.moment(torch.stack([frames(model, feed, shift(ar, k, o), dev) for o in (-20, -10, 0, 10, 20)], 1))
     ma, mp, mn = mo(ka), mo(kp), mo(kn)
     dp, dn = (ma - mp).pow(2).mean(-1).numpy(), (ma - mn).pow(2).mean(-1).numpy()
@@ -328,12 +361,18 @@ def main():
             n = min(it[3], h)
             sh[i, HIST - 1:HIST - 1 + n] = alt[i, HIST - 1:HIST - 1 + n]
         ze, zs = predict(model, x["z"], x["pad"], h, dev), predict(model, x["z"], sh, h, dev)
+        if h == max(HORIZONS):
+            sh_full = sh
         ee, es = (ze - tgt).pow(2).sum(-1).numpy(), (zs - tgt).pow(2).sum(-1).numpy()
         A = auc(ee, es)
         ci = boot(gx, lambda i: auc(ee[i], es[i]), rng)
         disc[h] = {"auc": round(A, 4), "ci95": ci, "auc_with_buttons": round(auc(ee[btn], es[btn]), 4) if btn.any() else None, "auc_stick_only": round(auc(ee[~btn], es[~btn]), 4) if (~btn).any() else None,
                    "auc_place_latent": round(auc((model.place(ze) - model.place(tgt)).pow(2).sum(-1).numpy(), (model.place(zs) - model.place(tgt)).pow(2).sum(-1).numpy()), 4),
                    "identical_pads": round(float((sh == x["pad"]).all(-1).all(-1).float().mean()), 4), "pass": bool(A >= 0.65 and ci[0] > 0.55)}
+    if model.slow is not None:
+        se, ss = slowroll(model, x["z"], x["pad"], dev), slowroll(model, x["z"], sh_full, dev)
+        ee, es = (se[:, 0] - se[:, 1]).pow(2).sum(-1).numpy(), (ss[:, 0] - se[:, 1]).pow(2).sum(-1).numpy()
+        disc["slow_50"] = {"auc": round(auc(ee, es), 4), "ci95": boot(gx, lambda i: auc(ee[i], es[i]), rng), "note": "slow state two 25-tick blocks after the chunk start, executed vs shuffled pads, against the real block-end state"}
     res["ii_xp_discrimination"] = disc
     res["policy_agreement"] = agreement(lr, w, dev)
     res["iii_events"] = score_events(model, feed, ar, dev, rng, a.neg)

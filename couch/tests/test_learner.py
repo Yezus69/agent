@@ -189,7 +189,7 @@ def test_agent_facade(tmp_path):
         first = torch.tensor([False, i == 1, False])
     assert z.shape == (3, 32) and h["len"].tolist() == [3, 1, 3] and (h["a"][1, -1] == torch.tensor(NEUTRAL)).all()
     err = ag.err
-    assert abs(ag.stats()["err_mean"] - float(np.nanmean(err))) < 1e-4 and ag.moment == (-20, -10, 0, 10, 20)
+    assert abs(ag.stats()["err_mean"] - float(np.nanmean(err))) < 1e-4 and ag.moment == tuple(range(-24, 1))
     assert err.shape == (3,) and err.dtype == np.float32 and np.isnan(err[1]) and np.isfinite(err[[0, 2]]).all()
     ag2 = load("init", 1, FACT, "cpu", plan=False, **TINY)
     ag2.observe(tok[:1], thumb[:1], hud[:1], pads(1, 1)[:, 0], torch.tensor([True]))
@@ -227,10 +227,10 @@ def test_planner_thread_feeds_act_without_blocking():
         if ag.stats()["plans"] > 0:
             break
         time.sleep(0.01)
-    h, z = ag.observe(tok, thumb, hud, d.sample(), first)
-    d = ag.act(h, z, goal, torch.tensor([30, 0]))
     st = ag.stats()
     ag.stop()
+    h, z = ag.observe(tok, thumb, hud, d.sample(), first)
+    d = ag.act(h, z, goal, torch.tensor([30, 0]))
     assert st["plans"] > 0 and st["planning"] and st["plan_age_p50"] is not None and "plan_error" not in st
     assert d.probs[0].max() == 1 and torch.equal(d.sample()[0], ag.plans[0, (ag.tick - ag.ptick)[0]]) and d.probs[1, :25].max() == 1 and ag.xp.tolist() == [False, True]
     json.dumps(st)
@@ -302,3 +302,29 @@ def test_update_distils_planner_targets_at_visited_states(tmp_path):
     m = lr.update(d.sample(2, 50))
     assert "distill" in m and 0 <= m["pol_stick"] <= 1
     assert any(not torch.equal(a, b) for a, b in zip(before, lr.policy.parameters()))
+
+
+def test_slow_goals_plan_fifty_ticks_through_the_slow_state():
+    torch.manual_seed(0)
+    ag = load("init", 2, FACT, "cpu", horizon=4, hz=50.0, search=(8, 2, 1), **(TINY | {"wslow": 1.0, "span": 80, "ctx": 30}))
+    tok, thumb, hud = toks(1, 2)[0], torch.zeros(2, 72, 96, 3, dtype=torch.uint8), torch.full((2, 4), -1, dtype=torch.int16)
+    first = torch.ones(2, dtype=torch.bool)
+    for _ in range(26):
+        h, z = ag.observe(tok, thumb, hud, pads(2, 1)[:, 0], first)
+        first[:] = False
+    g = ag.encode_goal(toks(2, 25), pad=pads(2, 25))
+    assert g.shape == (2, 16 + 128) and g[:, 16:].abs().sum() > 0
+    ag.act(h, z, g, torch.tensor([150, 30]))
+    import time
+    for _ in range(400):
+        if ag.stats()["plans"] >= 2:
+            break
+        time.sleep(0.01)
+    st = ag.stats()
+    ag.stop()
+    assert "plan_error" not in st and ag.plen.tolist() == [50, 4]
+    m = Model(**(TINY | {"wslow": 1.0, "winv": 1.0, "span": 80, "ctx": 30}))
+    pd = pads(2, 80)
+    pd[:, 10:40, 0], pd[:, 10:40, 1:4] = 12, 0
+    o = m.loss(toks(2, 80), pd, torch.randn(2, 80, 3), torch.zeros(2, 80, dtype=torch.uint8), torch.zeros(2, 80, dtype=torch.bool), torch.tensor([[0.0, 0.0, 1.0, 1.0, 0.0]]).expand(2, 80, 5))
+    assert all(torch.isfinite(o[k]) for k in ("inv", "slow1", "slow2", "slow_sig", "slow_aux", "loss")) and o["inv_pairs"] > 0

@@ -9,7 +9,7 @@ import torch.nn.functional as F
 
 from couch.agent.motor import Chunks
 from couch.agent.policy import PRIOR, Pad, Policy, cem
-from couch.agent.wm import FACT, NEUTRAL, Feed, Model, blocks, padvec
+from couch.agent.wm import FACT, NEUTRAL, SLOW, Feed, Model, blocks, padvec
 
 COUNTERS = ("coins", "stars", "lives", "health")
 ERRCTX = 32
@@ -148,6 +148,7 @@ class Learner:
 
 
 MOMENT = (-20, -10, 0, 10, 20)
+GOALCTX, FAST = tuple(range(-SLOW + 1, 1)), (-20, -15, -10, -5, 0)
 
 
 @torch.no_grad()
@@ -198,12 +199,14 @@ class Agent:
         self.a = torch.tensor(NEUTRAL, device=self.dev).repeat(n, model.ctx, 1)
         self.len = torch.zeros(n, dtype=torch.long, device=self.dev)
         self.tick = torch.zeros(n, dtype=torch.long, device=self.dev)
-        self.goal, self.left = torch.zeros(n, model.d - model.v, device=self.dev), torch.zeros(n, dtype=torch.long, device=self.dev)
-        self.plans = torch.zeros(n, horizon, 9, dtype=torch.long, device=self.dev)
+        self.gdim = model.d - model.v
+        self.goal, self.left = torch.zeros(n, self.gdim + (model.slow.ds if model.slow is not None else 0), device=self.dev), torch.zeros(n, dtype=torch.long, device=self.dev)
+        self.plans = torch.zeros(n, max(horizon, 2 * SLOW), 9, dtype=torch.long, device=self.dev)
+        self.plen = torch.full((n,), horizon, dtype=torch.long, device=self.dev)
         self.ptick = torch.full((n,), -10 ** 9, dtype=torch.long, device=self.dev)
-        self.horizon, self.hz, self.search, self.version, self.pver, self.nplan, self.ptimes, self.blend, self.chunk = horizon, hz, search, 0, -1, 0, [], False, chunk
+        self.horizon, self.hz, self.search, self.version, self.pver, self.nplan, self.ptimes, self.blend, self.chunk, self.slowleft = horizon, hz, search, 0, -1, 0, [], False, chunk, 100
         self.learner, self.thread, self.planner, self.alive, self.planning, self.info, self.llock = None, None, None, False, False, {}, threading.Lock()
-        self.err, self.moment, self.train_device, self.live_store, self.feed = np.full(n, np.nan, np.float32), MOMENT, "cuda:1", None, None
+        self.err, self.moment, self.train_device, self.live_store, self.feed = np.full(n, np.nan, np.float32), GOALCTX, "cuda:1", None, None
         self.chunks, self.xp, self.pstream = Chunks(n, FACT, int(time.time()) % 2 ** 31), np.zeros(n, bool), None
         self.amp = lambda: torch.autocast(self.dev.type, torch.bfloat16, enabled=self.dev.type == "cuda")
 
@@ -227,28 +230,39 @@ class Agent:
         return h, z
 
     @torch.no_grad()
-    def encode_goal(self, tok, thumb=None, hud=None):
+    def encode_goal(self, tok, thumb=None, hud=None, pad=None):
         tok = ten(tok, self.dev)
         with self.lock, self.amp():
-            z = self.model.encode(tok if tok.dim() == 5 else tok[:, None])
-            return self.model.moment(z)
+            z = self.model.encode(tok if tok.dim() == 5 else tok[:, None]).float()
+            M = z.shape[1]
+            fast = self.model.moment(z[:, [o + M - 1 for o in FAST if o + M - 1 >= 0]] if M == len(self.moment) else z)
+            if self.model.slow is None:
+                return fast
+            if M == SLOW:
+                pv = ten(pad, self.dev).long() if pad is not None else torch.tensor(NEUTRAL, device=self.dev).expand(len(z), SLOW, -1)
+                slow = self.model.slowstate(z, pv)[:, 0].float()
+            else:
+                slow = torch.zeros(len(z), self.model.slow.ds, device=self.dev)
+            return torch.cat([fast, slow], -1)
 
     @torch.no_grad()
     def act(self, h, z, goal, left):
         goal, left, z = ten(goal, self.dev).float(), ten(left, self.dev).long(), ten(z, self.dev).float()
         has = left > 0
+        if goal.shape[-1] == self.gdim:
+            goal = torch.cat([goal, torch.zeros(len(goal), self.goal.shape[-1] - self.gdim, device=self.dev)], -1)
         hot = lambda p: torch.cat([F.one_hot(p[..., 0].long(), 25).float(), p[..., 1:].float()], -1)
         with self.lock, self.amp():
             new = ~has | (left > self.left) | (goal != self.goal).any(-1)
             self.ptick = torch.where(new, -10 ** 9, self.ptick)
             self.goal, self.left = torch.where(has[:, None], goal, self.goal), left.clone()
             j = self.tick - self.ptick
-            use = has & (j >= 0) & (j < self.horizon)
+            use = has & (j >= 0) & (j < self.plen)
             probs = hot(torch.tensor(NEUTRAL, device=self.dev)).expand(self.n, -1)
             if self.blend:
-                probs = Pad(self.policy(z, goal, left)[:, 0]).probs
+                probs = Pad(self.policy(z, goal[:, :self.gdim], left)[:, 0]).probs
             if use.any():
-                probs = torch.where(use[:, None], hot(self.plans[torch.arange(self.n, device=self.dev), j.clamp(0, self.horizon - 1)]), probs)
+                probs = torch.where(use[:, None], hot(self.plans[torch.arange(self.n, device=self.dev), j.clamp(0, self.plans.shape[1] - 1)]), probs)
             probs = torch.where(has[:, None], probs, hot(torch.as_tensor(self.chunks.step(), device=self.dev)))
             self.xp = (~has).cpu().numpy()
         if self.plan and self.planner is None:
@@ -257,7 +271,7 @@ class Agent:
 
     @torch.no_grad()
     def hit(self, h, z, goal):
-        d = (self.model.place(ten(z, self.dev).float()) - ten(goal, self.dev).float()).pow(2).mean(-1)
+        d = (self.model.place(ten(z, self.dev).float()) - ten(goal, self.dev).float()[:, :self.gdim]).pow(2).mean(-1)
         return torch.sigmoid(self.hitp["a"] * d + self.hitp["b"])
 
     def plan_start(self):
@@ -280,21 +294,34 @@ class Agent:
                     if self.pver != self.version:
                         self.pmodel.load_state_dict(self.model.state_dict())
                         self.pver = self.version
-                    idx = ((self.left > 0) & (self.len > 1)).nonzero().flatten()
-                    zc, a, g, tk = self.z[idx].clone(), self.a[idx].clone(), self.goal[idx].clone(), self.tick[idx].clone()
-                if len(idx):
-                    ac = padvec(torch.cat([a[:, 1:], a[:, -1:]], 1))
-                    cs = self.pstream
-                    if cs is not None:
-                        cs.wait_stream(torch.cuda.current_stream(self.dev))
+                    live = (self.left > 0) & (self.len > 1)
+                    slow = live & (self.left >= self.slowleft) & (self.goal[:, self.gdim:].abs().sum(-1) > 0) & (self.len >= SLOW) if self.pmodel.slow is not None else torch.zeros_like(live)
+                    snap = {k: (self.z[m].clone(), self.a[m].clone(), self.goal[m].clone(), self.tick[m].clone(), m.nonzero().flatten()) for k, m in (("fast", live & ~slow), ("slow", slow))}
+                cs = self.pstream
+                if cs is not None:
+                    cs.wait_stream(torch.cuda.current_stream(self.dev))
+                done = []
+                for kind, (zc, a, g, tk, idx) in snap.items():
+                    if not len(idx):
+                        continue
                     with (torch.cuda.stream(cs) if cs is not None else contextlib.nullcontext()), self.amp():
-                        best, _, _ = cem(self.pmodel, zc, ac, g, self.horizon, 1, S=S, E=E, iters=it, prior=self.prior, space=self.pmodel.place, chunk=self.chunk)
-                    if cs is not None:
-                        cs.synchronize()
-                    with self.lock:
-                        self.plans[idx], self.ptick[idx] = best, tk
+                        if kind == "fast":
+                            ac = padvec(torch.cat([a[:, 1:], a[:, -1:]], 1))
+                            best, _, _ = cem(self.pmodel, zc, ac, g[:, :self.gdim], self.horizon, 1, S=S, E=E, iters=it, prior=self.prior, space=self.pmodel.place, chunk=self.chunk)
+                        else:
+                            s0 = self.pmodel.slowstate(zc[:, -SLOW:], torch.cat([a[:, -SLOW + 1:], a[:, -1:]], 1))[:, 0]
+                            sl = self.pmodel.slow
+                            roll = lambda pv: sl.step(sl.step(s0[:, None].expand(-1, pv.shape[1], -1), pv[:, :, :SLOW]), pv[:, :, SLOW:])
+                            best, _, _ = cem(self.pmodel, zc, None, g[:, self.gdim:], 2 * SLOW, 1, S=4 * S, E=4 * E, iters=it, prior=self.prior, chunk=self.chunk, roll=roll)
+                    done.append((idx, best, tk))
+                if cs is not None:
+                    cs.synchronize()
+                with self.lock:
+                    for idx, best, tk in done:
+                        self.plans[idx, :best.shape[1]], self.ptick[idx], self.plen[idx] = best, tk, best.shape[1]
                         self.nplan += len(idx)
-                        self.ptimes = (self.ptimes + [(time.time(), time.time() - t0, len(idx))])[-200:]
+                    if done:
+                        self.ptimes = (self.ptimes + [(time.time(), time.time() - t0, sum(len(d[0]) for d in done))])[-200:]
             except Exception as e:
                 self.info = dict(self.info, plan_error=repr(e))
             time.sleep(max(0.0, 1.0 / self.hz - (time.time() - t0)))
