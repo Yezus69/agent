@@ -3,6 +3,20 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## NIGHT 2026-10-23/24: run43 (Fable leads; Opus built; Astra reviewed) — pre-registered in runs/s5/loop/run43/PLAN43.md
+Run42's own logs (run42/BUTTONS_AT_POST.md): the planner's button mask was 0 on every planned tick of the whole run except
+foot-head "wet" misreads; no goal ever gave the hands a button anywhere; the thinker's jump program never entered the pool
+(fam_plans 0); Mario stood on the post once (a ledge grab after a wet-enabled A) and could not press Z. Two execution gates, no
+learning failure: play.py allow=False on loop goals and chain goals with use [] (fixed f41fc0b), and 211e681's removed goto (a
+body confirming the objective while its chain step is earlier got no goal and no program).
+Run43 (s4-int 120acf2, 40 bodies, 360 min from power-on, lock-step, same chain/controller/judges as run42): goto restored on
+confirmed stable identity (box >= 8x16, uncoaches), compliant prototype from run42's own looks (PROTO43.md: independent 60-candidate
+Sol check precision 0.84 [0.66, 0.94], recall 0.94; run42's placed-start prototype retired), thinker visit sheets from attempt
+rows, loop-log provenance rows goto/fam/pick, no trainer (no body used it). It tests SUPPLY of attempts at the object, not
+learning: nothing trains. First window at the 10th confirmed arrival: family picks and non-wet A onsets toward the target; kill
+rules in PLAN43.md and run43/watch.py. Next build is chosen from the attempt sheets (hands cannot land -> hindsight landing-offset
+training / bandit over thinker variants / timing; see Astra's review runs/rl/astra/review43.out.md).
+
 ## What is established
 
 The general agent is not built. The current compliant lineage has useful learned navigation/control components, but no demonstrated autonomous star acquisition or cross-game learning. The active drive runner is SM64-specific. A broad adapter registry does not establish broader gameplay.
