@@ -77,6 +77,17 @@ def boot(groups, fn, rng, n=BOOT):
     return [round(float(np.nanpercentile(v, 2.5)), 4), round(float(np.nanpercentile(v, 97.5)), 4)]
 
 
+BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
+
+
+def rank_auc(x, y):
+    if y.min() == y.max():
+        return float("nan")
+    r = np.argsort(np.argsort(x, kind="stable"), kind="stable") + 1.0
+    n1 = y.sum()
+    return float((r[y > 0].sum() - n1 * (n1 + 1) / 2) / (n1 * (len(y) - n1)))
+
+
 def auc(e, s):
     return float(((e < s) + 0.5 * (e == s)).mean())
 
@@ -296,7 +307,12 @@ def main():
         tg = model.targets(w["pad"][:, :HIST].to(dev), lg.shape[1])
     st_t = tg[..., 0].flatten()
     res["inverse_dynamics"] = {"stick_acc": round(float((lg[..., :25].argmax(-1) == tg[..., 0]).float().mean()), 4), "stick_majority": round(float((st_t == st_t.mode().values).float().mean()), 4),
-                               "btn_acc": round(float(((lg[..., 25:] > 0).long() == tg[..., 1:]).float().mean()), 4), "btn_all_zero": round(float((tg[..., 1:] == 0).float().mean()), 4)}
+                               "btn_acc": round(float(((lg[..., 25:] > 0).long() == tg[..., 1:]).float().mean()), 4), "btn_all_zero": round(float((tg[..., 1:] == 0).float().mean()), 4), "per_button": {}}
+    for j, nm in enumerate(BUTTONS):
+        y, x = tg[..., 1 + j].flatten().cpu().numpy(), lg[..., 25 + j].flatten().float().cpu().numpy()
+        pr = x > 0
+        au = rank_auc(x, y)
+        res["inverse_dynamics"]["per_button"][nm] = {"press_rate": round(float(y.mean()), 5), "auc": round(au, 4) if au == au else None, "recall": round(float(pr[y > 0].mean()), 4) if y.any() else None, "precision": round(float(y[pr].mean()), 4) if pr.any() else None}
     X = xp_items(ar, rng)[:a.n]
     kx = np.array([(s, t, b) for s, t, b, *_ in X], np.int64).reshape(-1, 3)
     ka = np.array([(s, t2, b2) for s, _, _, _, t2, b2 in X], np.int64).reshape(-1, 3)
