@@ -10,6 +10,7 @@ from couch.agent.policy import PRIOR, Pad, Policy, cem, explore
 from couch.agent.wm import FACT, NEUTRAL, Model, blocks, padvec
 
 COUNTERS = ("coins", "stars", "lives", "health")
+ERRCTX = 32
 
 
 def tensors(x, dev):
@@ -191,7 +192,7 @@ class Agent:
             self.a = torch.cat([self.a[:, 1:], torch.where(first[:, None], nt, pad.long())[:, None]], 1)
             z = self.model.encode(tok).float()
             if self.model.k == 1:
-                zp = self.model.predict(self.z, padvec(self.a))[:, -1].float()
+                zp = self.model.predict(self.z[:, -ERRCTX:], padvec(self.a[:, -ERRCTX:]))[:, -1].float()
                 e = (self.model.place(zp) - self.model.place(z)).pow(2).mean(-1)
                 self.err = torch.where(first | (self.len == 0), float("nan"), e).cpu().numpy().astype(np.float32)
             self.z = torch.cat([self.z[:, 1:], z[:, None]], 1)
