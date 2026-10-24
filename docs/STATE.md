@@ -3,6 +3,15 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## MORNING 2026-10-24 08:30: the owner chose C — one 3-D map built by all bodies, shared by both systems (runs/s5/MAP3D.md, MAP3D_CONTRACTS.md)
+Design reviewed by Astra (round 4, runs/rl/astra/map3d.out.md) before any builder started: feed-forward SLAM prior (MASt3R-SLAM
+first, VGGT-SLAM 2.0 second), submaps at visual discontinuities merged only after geometric relocalisation, avatar/HUD/moving
+pixels masked, uncertainty-weighted reversible fusion, relative scale, layered surfaces; geometry proposes and the learned policy
+selects pads; dense 3-D hindsight; the thinker gets the render + RGB + keyframes and marks goals; dynamic layer per environment
+instance with learned motion statistics. Running 08:20: G3D-1 feasibility on own 320x240 footage, one agent per model, Astra's bars
+(coverage >= 95%, avatar error median/p95 <= 150/300 u, recovery >= 90% within 2 s, zero false merges, cross-body p95 <= 300 u,
+4 bodies at >= 2 keyframes/s). Contracts (P6) fixed so P1-P5 build in parallel after the feasibility verdict.
+
 ## MORNING 2026-10-24 08:15: night closed; the owner decides the direction (runs/s5/STEPBACK.md 08:10)
 The arrival gate failed on new runs (precision 0.92, recall 0.05: ids drift, wrong anchors, single-view recognition). Every cheap
 repair since 04:40 failed its held-out gate; what holds: hands walk fine (buttons must be learned), eyes recognise an exact re-view
