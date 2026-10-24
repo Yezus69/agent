@@ -24,8 +24,8 @@ def sim(yaw, s, t):
     return G
 
 
-def plate(x0, x1, y0, y1, z):
-    u, v = np.meshgrid(np.arange(x0, x1 + 1e-9, STEP), np.arange(y0, y1 + 1e-9, STEP))
+def plate(x0, x1, y0, y1, z, step=STEP):
+    u, v = np.meshgrid(np.arange(x0, x1 + 1e-9, step), np.arange(y0, y1 + 1e-9, step))
     return np.stack([u, v, np.full_like(u, z)], -1)
 
 
@@ -338,3 +338,50 @@ def test_learned_edge_scores_change_rankings_and_unsupported_edges_stay_unknown(
                  "goal": m.anchor(sc, mid["G"]), "ok": False, "tick": 200 + i, "tick_end": 210 + i, "chunk": None})
     p2 = m.path(m.anchor(sc, mid["S"]), sid["G"])
     assert p2["routes"][0]["surfaces"][1] == sid["C"] and p2["routes"][1]["edges"][1]["evidence"]["fail"] == 6
+
+
+def test_two_hundred_appends_are_incremental_and_a_retraction_still_equals_a_clean_replay():
+    base, labels, fix, link, retract, A, B = scenario()
+    G = sim(0.5, 1.5, (3, 4, 0.5))
+    walk = [kf("b0", 90 + 5 * i, B, look((8 + 0.05 * i, -6, 10), (8 + 0.05 * i, 5, 0)),
+               [plate(7 + 0.05 * i, 9 + 0.05 * i, -3 + i % 5, -1 + i % 5, 0.1 + 0.02 * (i % 3))], world=G) for i in range(200)]
+    late = kf("b0", 333, B, look((12, -6, 10), (12, 5, 0)), [plate(11, 13, 11, 12, 0.1)], world=G)
+    full, once = Map(ARM, voxel=V, stride=1), Map(ARM, voxel=V, stride=1)
+    for x in base + labels + link:
+        feed(full, x)
+    full.summary(A)
+    for x in walk + [late]:
+        feed(full, x)
+        full.summary(A)
+    assert full.fusions["incremental"] >= 190 and full.fusions["full"] <= 8
+    for x in base + labels + link + walk + [late]:
+        feed(once, x)
+    assert full.summary(A).digest() == once.summary(A).digest() and full.summary(A).kids == once.summary(A).kids
+    n = full.fusions["full"]
+    for x in (fix, retract):
+        feed(full, x)
+        full.summary(A)
+    assert full.fusions["full"] == n + 2
+    clean = Map(ARM, voxel=V, stride=1)
+    for x in base + labels + walk + [late, fix]:
+        feed(clean, x)
+    assert full.scenes() == clean.scenes() == [A, B]
+    assert all(full.summary(s).digest() == clean.summary(s).digest() for s in (A, B)) and resolved(full) == resolved(clean)
+
+
+def test_voxel_size_comes_from_cross_view_agreement_or_an_injected_scale(tmp_path):
+    A = sub("b0", 0)
+    k0 = kf("b0", 0, A, look((2, -6, 10), (2, 2, 0)), [plate(0, 4, 0, 4, 0.0, step=0.05)])
+    k1 = kf("b0", 10, A, look((-6, 2, 10), (2, 2, 0)), [plate(0, 4, 0, 4, 0.3, step=0.05)])
+    one = Map(ARM, stride=1)
+    feed(one, k0)
+    assert one.summary(A).prov["voxel_source"].startswith("single-view") and abs(one.summary(A).v - 0.05) < 1e-6
+    m = Map(ARM, stride=1)
+    feed(m, k0), feed(m, k1)
+    s = m.summary(A)
+    assert abs(s.v - 0.3) < 0.01 and s.prov["voxel_source"].startswith("cross-view agreement") and s.prov["first"] == [k0.kid, k1.kid]
+    m.save(tmp_path / "m")
+    assert Map.load(tmp_path / "m").summary(A).v == s.v and "cross-view" in (tmp_path / "m" / "state.json").read_text()
+    b = Map(ARM, stride=1, sizer=lambda P, N, up, prm: (0.7, {"voxel_source": "backend scale"}))
+    feed(b, k0), feed(b, k1)
+    assert b.summary(A).v == 0.7 and b.summary(A).prov["voxel_source"] == "backend scale"
