@@ -3,6 +3,16 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## NIGHT 2026-10-23/24, 02:59: run45 launched (s4-int e6881cc; runs/s5/loop/run45/PLAN45.md, 240 min)
+Run44 (01:41-02:59, RESULT44.md): drowning gone (2 deaths = run42) but delivery halved (12/40 vs 24 at the same tick; 21 bodies
+still in the castle grounds vs 4; falls 18 vs 7 per body-hour): the frozen planner given A,B,Z presses A on 30-43% of ticks. Its one
+arrival (body 17, 64 u from the target, prototype 0.72-0.77) was never confirmed: Loop.step tried the CURRENT waypoint's entity first
+and the thinker's revised chain put a "near the enemy" waypoint before the stake, so 490 looks/h went to enemy-class boxes and the
+target got none. Stopped at 77 min (deviation from the 120-min rule, NOTES.md): the fire path could not engage either way.
+Run45 = run44 with two changes: --act none (walk-only planner as in run42; programs, explicit use lists, afloat unchanged) and
+e6881cc (the practice entity's candidate takes the target first whenever a waypoint at or after the step names it). The thinker's
+chain and notebook continue from run44. Nothing trains. First window: fire rows among the first 10 confirmed arrivals (kill < 3).
+
 ## NIGHT 2026-10-23/24, 01:41: run44 launched (s4-int 5da0154; runs/s5/loop/run44/PLAN44.md)
 Run43 was stopped at 119 min by its exposure rule: 0 arrivals at the post (run42: 12 at the same tick), 21/40 in the course, 51 deaths
 (42 drownings). Its one behavioural change, every button for the frozen planner, made the planner mash camera buttons (C_LEFT on 21.7%

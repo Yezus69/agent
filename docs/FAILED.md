@@ -22,6 +22,12 @@ Use READ_FIRST.md: revisiting requires a materially changed mechanism, condition
   a program that starts idle cannot win the goal-distance race. Valid negative for "offer the thinker's program to the cost race" and for "unlock every
   button on a controller that never learned them"; the goal jump itself worked. Own death sense recorded 1 of 43 deaths (drowning unsensed). RESULT43.md, DEATHS43.md.
 
+- **Run44: A,B,Z for the frozen planner + the thinker's program executed at the confirmed objective** (10-24 01:41-02:59, runs/s5/loop/run44, 77 min) —
+  invalid for the deliberate-program question (no confirmation ever: the loop tried the current waypoint's entity first and the thinker's "near the enemy"
+  waypoint ate every look; fixed e6881cc) and a valid negative for action buttons on a controller that never trained with them: course entries 12/40 vs
+  run42's 24 at the same tick, 21 bodies still in the grounds vs 4, falls 2.6x, A on 30-43% of ticks. Drowning gone (2 deaths): run43's cause was the
+  camera buttons. RESULT44.md, DEATHS44.md.
+
 ## Whole architectures (retired)
 - **RSSM "mind"** (July-Aug, weeks) — RSSM world model, imagination actor-critic, replay, self-imitation, place memory,
   novelty, savestate curricula. 5.23M decisions, 211k learner steps, 55k archive nodes: 0 stars, best sealed student 1/16
