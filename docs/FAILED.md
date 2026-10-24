@@ -33,6 +33,19 @@ Use READ_FIRST.md: revisiting requires a materially changed mechanism, condition
   11-22 px boxes) and a confirmed track hopped onto the enemy (never rescored). Valid negative for "screen distance = reach"; fixed by a same-depth test (box
   height >= 0.9 avatar heights) and rescoring (eac60ee, b147639). Delivery with --act none = run42's. RESULT45.md.
 
+- **Depth prior as box features for the on-top sense** (10-24 04:50, runs/s5/depth/GATE.md, 501 judged clips, no run) — held-out precision 0.27 at recall 0.5
+  (bar 0.8), AUC 0.72 with depth vs 0.73 without; the depth map is clean and cheap (0.5 ms/frame batched) but box averages cannot express silhouette contact,
+  the avatar box sits on the HUD icon in 59/501 clips, the target track is often another object, and 3-7 held-out positives are too few. Valid negative for
+  "box-averaged depth features"; per-pixel masks and more positives untested.
+- **Own-view arrival recognition scored against the judge (G-A)** (10-24 06:00, runs/s5/nav_gateA/GATE_A.md, run42's 870 arrival asks) — precision 0.24-0.27 at
+  recall 0.5 vs the judge, but the judge's yeses are look-alikes (same spot: yes 22%; one name spans 13,900 u) while the same similarity predicts "within 300 u of
+  a confirmed spot" at AUC 0.96, precision 0.93 at recall 0.5. Invalid as a test of recognition (label noise); valid finding: the phrase-judged arrival is the
+  broken part, the agent's eyes are not.
+- **Thinker self-revision of waypoints scored on withheld visits (T-1)** (10-24 07:00, runs/s5/thinker_t1/T1.md, 3 Sol + 240 Luna calls) — 0 of 3 waypoints
+  improved; the position labels came from the judge's own look-alike yeses (ramp-top yeses on the pit floor), so the test could not pass; the judge is nearly
+  deterministic (37/38 repeat agreement); the thinker diagnoses correctly when its evidence holds the real place and reinforces the look-alike when it does
+  not. Invalid by label; the finding (the map is corrupted at the source) stands.
+
 ## Whole architectures (retired)
 - **RSSM "mind"** (July-Aug, weeks) — RSSM world model, imagination actor-critic, replay, self-imitation, place memory,
   novelty, savestate curricula. 5.23M decisions, 211k learner steps, 55k archive nodes: 0 stars, best sealed student 1/16
