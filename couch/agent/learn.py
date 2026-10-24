@@ -7,7 +7,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from couch.agent.policy import PRIOR, Pad, Policy, cem, explore
+from couch.agent.motor import Chunks
+from couch.agent.policy import PRIOR, Pad, Policy, cem
 from couch.agent.wm import FACT, NEUTRAL, Feed, Model, blocks, padvec
 
 COUNTERS = ("coins", "stars", "lives", "health")
@@ -28,7 +29,7 @@ class Learner:
         self.policy = (policy or Policy(model.d, model.k, goal=model.d - model.v)).to(self.dev)
         self.opt = torch.optim.AdamW(self.model.parameters(), lr=lr, weight_decay=wd)
         self.popt = torch.optim.AdamW(self.policy.parameters(), lr=plr, weight_decay=wd)
-        self.n, self.q, self.hitp, self.prior = 0, None, {"a": -4.0, "b": 1.0, "level": 0.5}, PRIOR.clone().to(self.dev)
+        self.n, self.q, self.hitp, self.prior = 0, None, {"a": -4.0, "b": 1.0, "level": 1.01}, PRIOR.clone().to(self.dev)
         self.amp = lambda: torch.autocast(self.dev.type, torch.bfloat16, enabled=self.dev.type == "cuda")
 
     def update(self, bt):
@@ -172,8 +173,8 @@ def calibrate(model, feed, n=1024, rate=0.05, amp=None, split="held"):
     lag = {f"lag{L}_rate": round(float(((model.place(z[:, 20 - L]) - m).pow(2).mean(-1) < tau).float().mean()), 4) for L in (10, 20)}
     sep = self_rate > 0.5
     k = 10.0 / max(tau, 1e-6)
-    return {"a": -k, "b": k * tau, "level": 0.5 if sep else 1.01, "tau": tau, "random_pair_rate": rate, "same_moment_rate": round(self_rate, 4), "separable": sep, "pairs": int(ok.sum())} | lag | {
-            "rule": "held-out bodies: at most 5% of random frame-vs-moment pairs (same store, different body) count as hit; if the own moment is not hit above 50% at that level, level > 1 (no goal ends on hit); lagN_rate = own frame N ticks before the moment's centre judged a hit"}
+    return {"a": -k, "b": k * tau, "level": 1.01, "tau_level": 0.5, "tau": tau, "random_pair_rate": rate, "same_moment_rate": round(self_rate, 4), "separable": sep, "pairs": int(ok.sum())} | lag | {
+            "rule": "diagnostic only: p(hit) >= tau_level where at most 5% of held-out random frame-vs-moment pairs (same store, different body) are hits; level > 1 so no goal ends on hit (live, short-lag and other-body goals read as hits at once); lagN_rate = own frame N ticks before the moment's centre judged a hit"}
 
 
 def ten(x, dev):
@@ -200,9 +201,10 @@ class Agent:
         self.goal, self.left = torch.zeros(n, model.d - model.v, device=self.dev), torch.zeros(n, dtype=torch.long, device=self.dev)
         self.plans = torch.zeros(n, horizon, 9, dtype=torch.long, device=self.dev)
         self.ptick = torch.full((n,), -10 ** 9, dtype=torch.long, device=self.dev)
-        self.horizon, self.hz, self.search, self.version, self.pver, self.nplan, self.ptimes = horizon, hz, search, 0, -1, 0, []
+        self.horizon, self.hz, self.search, self.version, self.pver, self.nplan, self.ptimes, self.blend = horizon, hz, search, 0, -1, 0, [], False
         self.learner, self.thread, self.planner, self.alive, self.planning, self.info, self.llock = None, None, None, False, False, {}, threading.Lock()
         self.err, self.moment, self.train_device, self.live_store, self.feed = np.full(n, np.nan, np.float32), MOMENT, "cuda:1", None, None
+        self.chunks, self.xp, self.pstream = Chunks(n, FACT, int(time.time()) % 2 ** 31), np.zeros(n, bool), None
         self.amp = lambda: torch.autocast(self.dev.type, torch.bfloat16, enabled=self.dev.type == "cuda")
 
     @torch.no_grad()
@@ -235,18 +237,23 @@ class Agent:
     def act(self, h, z, goal, left):
         goal, left, z = ten(goal, self.dev).float(), ten(left, self.dev).long(), ten(z, self.dev).float()
         has = left > 0
+        hot = lambda p: torch.cat([F.one_hot(p[..., 0].long(), 25).float(), p[..., 1:].float()], -1)
         with self.lock, self.amp():
+            new = ~has | (left > self.left) | (goal != self.goal).any(-1)
+            self.ptick = torch.where(new, -10 ** 9, self.ptick)
             self.goal, self.left = torch.where(has[:, None], goal, self.goal), left.clone()
-            probs = Pad(self.policy(z, goal, left)[:, 0]).probs
             j = self.tick - self.ptick
             use = has & (j >= 0) & (j < self.horizon)
+            probs = hot(torch.tensor(NEUTRAL, device=self.dev)).expand(self.n, -1)
+            if self.blend:
+                probs = Pad(self.policy(z, goal, left)[:, 0]).probs
             if use.any():
-                p = self.plans[torch.arange(self.n, device=self.dev), j.clamp(0, self.horizon - 1)]
-                hot = torch.cat([F.one_hot(p[:, 0], 25).float(), p[:, 1:].float()], -1)
-                probs = torch.where(use[:, None], 0.9 * hot + 0.1 * probs, probs)
+                probs = torch.where(use[:, None], hot(self.plans[torch.arange(self.n, device=self.dev), j.clamp(0, self.horizon - 1)]), probs)
+            probs = torch.where(has[:, None], probs, hot(torch.as_tensor(self.chunks.step(), device=self.dev)))
+            self.xp = (~has).cpu().numpy()
         if self.plan and self.planner is None:
             self.plan_start()
-        return explore(Pad.from_probs(probs), ~has, self.prior)
+        return Pad.from_probs(probs)
 
     @torch.no_grad()
     def hit(self, h, z, goal):
@@ -259,6 +266,7 @@ class Agent:
                 return
             self.planning = True
             self.pmodel = Model(**self.model.cfg).to(self.dev).eval()
+            self.pstream = torch.cuda.Stream(self.dev) if self.dev.type == "cuda" else None
             self.planner = threading.Thread(target=self.plan_loop, daemon=True)
         self.planner.start()
 
@@ -276,7 +284,7 @@ class Agent:
                     zc, a, g, tk = self.z[idx].clone(), self.a[idx].clone(), self.goal[idx].clone(), self.tick[idx].clone()
                 if len(idx):
                     ac = padvec(torch.cat([a[:, 1:], a[:, -1:]], 1))
-                    cs = torch.cuda.Stream(self.dev) if self.dev.type == "cuda" else None
+                    cs = self.pstream
                     if cs is not None:
                         cs.wait_stream(torch.cuda.current_stream(self.dev))
                     with (torch.cuda.stream(cs) if cs is not None else contextlib.nullcontext()), self.amp():
@@ -370,7 +378,7 @@ class Agent:
             pt = [x for x in self.ptimes if x[0] > time.time() - 60]
             out = {"err_mean": num(e.mean()) if len(e) else None, "err_p50": num(np.percentile(e, 50)) if len(e) else None, "err_p99": num(np.percentile(e, 99)) if len(e) else None,
                    "plan_age_p50": num(np.percentile(age, 50)) if len(age) else None, "plan_age_p99": num(np.percentile(age, 99)) if len(age) else None,
-                   "replans_per_s": num(sum(x[2] for x in pt) / 60.0), "plan_ms_p99": num(1000 * np.percentile([x[1] for x in pt], 99)) if pt else None, "plans": int(self.nplan),
+                   "replans_per_s": num(sum(x[2] for x in pt) / max(1.0, min(60.0, time.time() - pt[0][0] + 1.0 / self.hz))) if pt else 0.0, "plan_ms_p99": num(1000 * np.percentile([x[1] for x in pt], 99)) if pt else None, "plans": int(self.nplan),
                    "level": float(self.level), "running": bool(self.alive), "planning": bool(self.planning)}
         if self.feed is not None and self.live_store is not None:
             out |= {"live_rows": int(self.feed.ar.runs[-1].R), "live_windows": int(self.feed.drawn.get(len(self.feed.ar.runs) - 1, 0))}

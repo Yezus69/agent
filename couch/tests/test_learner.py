@@ -200,12 +200,13 @@ def test_agent_facade(tmp_path):
     goal = torch.cat([g, torch.zeros(1, 16)])
     d = ag.act(h, z, goal, torch.tensor([20, 50, 0]))
     a = d.sample()
-    assert a.shape == (3, 9) and d.log_prob(a).shape == (3,) and torch.allclose(d.probs[2], PRIOR)
+    assert a.shape == (3, 9) and d.log_prob(a).shape == (3,) and d.probs[2, :25].max() == 1 and ag.xp.tolist() == [False, False, True]
+    assert torch.equal(d.probs[0], torch.cat([F.one_hot(torch.tensor(12), 25).float(), torch.zeros(8)])) and torch.equal(a[0], torch.tensor(NEUTRAL))
     p = ag.hit(h, z, goal)
     assert p.shape == (3,) and ((p > 0) & (p < 1)).all()
     ag.save(tmp_path / "a.pt")
     ag2 = load(tmp_path / "a.pt", 3, FACT, "cpu", plan=False)
-    assert torch.allclose(ag2.act(h, z, goal, torch.tensor([20, 50, 0])).probs, d.probs)
+    assert torch.allclose(ag2.act(h, z, goal, torch.tensor([20, 50, 0])).probs[:2], d.probs[:2])
     json.dumps(ag.stats())
     with ag.lock:
         ag.observe(tok, thumb, hud, pads(3, 1)[:, 0], torch.zeros(3, dtype=torch.bool))
@@ -231,7 +232,7 @@ def test_planner_thread_feeds_act_without_blocking():
     st = ag.stats()
     ag.stop()
     assert st["plans"] > 0 and st["planning"] and st["plan_age_p50"] is not None and "plan_error" not in st
-    assert d.probs[0].max() >= 0.9 and torch.allclose(d.probs[1], PRIOR)
+    assert d.probs[0].max() == 1 and torch.equal(d.sample()[0], ag.plans[0, (ag.tick - ag.ptick)[0]]) and d.probs[1, :25].max() == 1 and ag.xp.tolist() == [False, True]
     json.dumps(st)
 
 
