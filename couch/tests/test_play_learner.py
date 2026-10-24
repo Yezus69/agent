@@ -170,6 +170,30 @@ def test_thinker_goal_protocol(tmp_path, monkeypatch):
     assert any("deadline" in t.split("HINDSIGHT")[1].split("LAST DECISIONS")[0] for t in s2.texts)
 
 
+def test_goal_try_family(tmp_path, monkeypatch):
+    monkeypatch.setattr(play, "Eyes", Eyes)
+    forbid(monkeypatch)
+    n = 2
+    env, agent = Env(tmp_path, n, 40), Agent(n, FACT, "cpu", 0)
+    agent.level, agent.err = -1.0, torch.arange(n, dtype=torch.float32)
+    fam = {"segments": [{"stick": 90, "tilt": "full", "buttons": ["A"], "ticks": [3, 3]}, {"stick": "none", "buttons": ["Z"], "ticks": [2, 2]}], "rate": [10.0, 10.0]}
+    (tmp_path / "commands.jsonl").write_text(json.dumps({"tick": 2, "body": 1, "goal": "b0-0", "deadline": 30, "try": fam}) + "\n")
+    store = motor.Store(tmp_path / "store", n, FACT, extra=True)
+    play.live(env, tmp_path, 1, Tokens(), agent, Hud(), Foot(), store, film=0, device="cpu")
+    rows = [json.loads(line) for line in open(tmp_path / "goals.jsonl")]
+    tries = [r for r in rows if r["kind"] == "try"]
+    assert tries[0]["tick"] == 3 and tries[0]["params"]["ticks"] == [3, 2] and [r["why"] for r in rows if r["kind"] == "end"] == ["deadline"]
+    sent = np.stack(env.sent[1:])
+    assert (sent[4:7, 1, 0] == 14).all() and (sent[4:7, 1, 1] == 1).all() and (sent[7:9, 1, 0] == 12).all() and (sent[7:9, 1, 3] == 1).all() and not sent[4:9, 1][:, [2, 4, 5, 6, 7, 8]].any()
+    prob, err = store.view("prob"), store.view("err")
+    assert np.isnan(prob[4:9, 1].astype(np.float32)).all() and np.isfinite(prob[4:9, 0].astype(np.float32)).all() and (err[:, 1] == 1).all()
+    assert any(json.loads(line).get("kind") == "xp" and json.loads(line)["tick"] == 4 for line in open(tmp_path / "experiments.jsonl"))
+    plan = np.fromfile(tmp_path / "plan.bin", play.ROW).reshape(-1, n)
+    assert (plan["flag"][:, 1] & play.XP).any() and not (plan["flag"][:, 0] & play.XP).any()
+    clips = sorted((tmp_path / "clips").glob("b0_0_b1_a*.npz"))
+    assert clips and json.loads((tmp_path / "clips" / "manifest_0001.json").read_text())["clips"]
+
+
 def test_stub_save_resume_identical(tmp_path):
     a = stub.load("stub", 3, FACT, "cpu", 1)
     tok, th, hud = torch.randint(-50, 50, (3, 15, 20, 64), dtype=torch.int8), torch.randint(0, 255, (3, 72, 96, 3), dtype=torch.uint8), torch.zeros(3, 4)
