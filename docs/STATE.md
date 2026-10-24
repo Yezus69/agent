@@ -13,7 +13,7 @@ pilot is first a supply measurement; a death reloads the post, so three pounds m
 ## 2026-10-24 16:14: reduced JEPA v2, first look at 20 min of training (Builder B interim; NOT the gate)
 cuda:1 since 15:49, ends ~20:44. Held-out bodies: executed-vs-shuffled XP chunk AUC 0.82 [0.80, 0.85] at 10 ticks, 0.71 at 20,
 0.55 at 50 (buttons-only 0.81/0.69/0.57); latent error vs persistence -45/-64/-55/-29% at 1/10/20/50 ticks; inverse dynamics
-stick 0.32 vs majority 0.08, buttons 0.980 vs trivial 0.977; no collapse (effective rank 146/256); the viewpoint block explains
+stick 0.32 vs majority 0.08, buttons 0.980 vs trivial 0.977 (a threshold artefact: per-button ranking AUC A 0.93, Z 0.87, B 0.86, C buttons 0.86-0.91 at press rates 0.4-9.9%); no collapse (effective rank 146/256); the viewpoint block explains
 pan/tilt/zoom with R2 0.85/0.79/0.58. Relation triplets 9.3% [7.5, 11.1] (raw tokens 2.4%, bar 80%): the latent is still the
 view; this does not block the return test (its goals are the body's own recent frames) and the planned next change is the slow
 level (pooled non-viewpoint latent predicted 25-50 ticks ahead). Stable coin rise AUPRC 0.37 vs prevalence 0.045 but no gain over
