@@ -89,17 +89,6 @@ def auprc(p, y):
     return float((tp / np.arange(1, len(y) + 1))[y[o] > 0].sum() / y.sum())
 
 
-@torch.no_grad()
-def heads(model, z, pad, dev, state=False):
-    out = []
-    for i in range(0, len(z), 32):
-        zz, pp = z[i:i + 32].to(dev), pad[i:i + 32].to(dev)
-        with torch.autocast("cuda", torch.bfloat16):
-            x = zz[:, :-1] if state else model.predict(zz[:, :-1], padvec(pp[:, :-1]))
-            out.append(torch.sigmoid(model.event(x.float(), state).float()).cpu())
-    return torch.cat(out)
-
-
 TYPES = {"coin_rise": "coins", "terminal": "term"}
 UNMEASURED = ("lives_drop", "star_rise", "health_drop_reader", "band_drop")
 
