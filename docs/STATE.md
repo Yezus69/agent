@@ -3,6 +3,13 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 16:16: design panel on the pound link folded into runs/s5/STAR.md (16:20 section)
+Taken: the thinker's one-JSON command (moments, family <= 8 steps / 60 ticks, rate capped at 5% of ticks, note); fire probability
+from the PERCENTILE of the body's own similarity against its last hour (never a gate); an online outcome head on attempt rows with
+a shuffled twin that shifts later draws inside the thinker's ranges (B, after H2); a 20-minute thinker review of 16 strips with
+`saw` labels that mark exemplars. Warning: existing data predict 1-2 attempts within 300 u of the stake per fleet-hour, so D's
+pilot is first a supply measurement; a death reloads the post, so three pounds must land in one life.
+
 ## 2026-10-24 16:14: reduced JEPA v2, first look at 20 min of training (Builder B interim; NOT the gate)
 cuda:1 since 15:49, ends ~20:44. Held-out bodies: executed-vs-shuffled XP chunk AUC 0.82 [0.80, 0.85] at 10 ticks, 0.71 at 20,
 0.55 at 50 (buttons-only 0.81/0.69/0.57); latent error vs persistence -45/-64/-55/-29% at 1/10/20/50 ticks; inverse dynamics
