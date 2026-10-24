@@ -3,6 +3,13 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 11:40: launcher integration merged (s4-int b7a8d6d, 523 tests; runs/s5/integrate/SMOKE.md)
+scripts/drive.py: --atlas <dir> (one map per arm), --arm3d A,J,S per body, --hands3d stub (tests/smoke only; a real source plugs
+into couch/agent/local3d.py Source), --goal3d-log 1 (eval3d schemas), --goal-every <s> (the matched remembered-goal schedule),
+--goal3-term 0 (default off). 8-min smoke with 4 bodies passed its checks (cuts -> submaps, goal rows, 4,438 window rows per body,
+17,744 chunk records, learner steps, save/reload equal). Finding for the real source: 478 of 3,455 windows contain a per-tick camera
+jump (median 675 u) that the fleet's cut detector does not record: localisation must be per keyframe, not sequential.
+
 ## 2026-10-24 11:35: the map, corrected (runs/s5/MAP3D.md 11:10-11:35; Astra round 8)
 What G3D-1/2 got wrong: no fixed intrinsics given (the game camera is one fixed projection, vertical FOV 45 deg, 289.7 px at
 320x240), and per-body sequential SLAM instead of a GLOBAL reconstruction from all bodies' keyframes with online relocalisation.
