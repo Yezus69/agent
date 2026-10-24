@@ -204,7 +204,7 @@ def shift(ar, keys, o):
 @torch.no_grad()
 def slowat(model, feed, keys, dev):
     k = keys.copy()
-    k[:, 1] -= SLOW - 1
+    k[:, 1] = np.maximum(k[:, 1] - SLOW + 1, 0)
     out = []
     for i in range(0, len(k), 64):
         x = feed.read(k[i:i + 64], SLOW)
