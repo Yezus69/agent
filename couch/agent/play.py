@@ -1429,6 +1429,9 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
                 xp = tries.busy()
                 for i in np.flatnonzero(xp):
                     act[i] = torch.as_tensor(tries.pad(i, feet[i] if feet is not None else None), device=dev)
+                axp = getattr(agent, "xp", None)
+                if axp is not None:
+                    xp = xp | np.asarray(axp.cpu() if torch.is_tensor(axp) else axp, bool).reshape(n)
                 logp = torch.where(torch.as_tensor(xp, device=dev), torch.full_like(logp, float("nan")), logp)
             act = torch.where(torch.as_tensor(lv, device=dev)[:, None], act, st)
             pads = act.cpu().numpy()
