@@ -26,7 +26,7 @@ class Refresh:
         self.kind, self.marks = kind, []
 
     def step(self, tick, *args, **kwargs):
-        return [(self.kind, 250.0, 120.0, 200)] * 2, [None] * 2
+        return [(self.kind, 250.0, 120.0, 200)] * 2, [None] * 2, [None] * 2
 
     def close(self):
         pass
@@ -176,3 +176,33 @@ def test_act_is_the_planners_own_button_set_for_goals_without_a_use_list(tmp_pat
     assert rows(0, range(10)) == [[not act or b in act for b in BUTTONS]] * 10
     assert rows(1, range(16)) == [[b == "C_UP" for b in BUTTONS]] * 16
     assert rows(0, range(10, 16)) == [[True] * len(BUTTONS)] * 6
+
+
+class Fire:
+    def __init__(self, pads, at):
+        self.pads, self.at, self.marks = pads, at, []
+
+    def step(self, tick, ent, foot, frames, jpgs, tok, hurt, dead, ptr, *args, **kwargs):
+        runs = [None, None]
+        if tick == self.at:
+            ptr.program(runs, 0, self.pads, "fires")
+        return [("goal", 250.0, 120.0, 200)] * 2, [None] * 2, runs
+
+    def close(self):
+        pass
+
+
+def test_a_loop_firing_runs_the_program_through_the_chain_pointers_program_path(tmp_path, monkeypatch):
+    from couch.agent.player import program
+    from couch.tests.test_play_post import setup
+    setup(monkeypatch, tmp_path)
+    pads = program([{"stick": "left", "tilt": "full", "buttons": ["A"], "ticks": 1}, {"stick": "right", "tilt": "half", "buttons": ["Z"], "ticks": 1}, {"stick": "down", "tilt": "full", "buttons": ["B"], "ticks": 2}], BUTTONS, FACT)
+    env, pointer = Env(tmp_path, 2, 12), ChainPointer(None, 2, Proposer(PointHead(), 2), (240, 320), buttons=BUTTONS, factors=FACT)
+    try:
+        res = play.drive(env, tmp_path, 1, Tokens(), Foot(), Flow(), Dyn(), pointer=pointer, device="cpu", film=0, loop=Fire(pads, 3))
+    finally:
+        pointer.pool.shutdown()
+    sent = np.stack(env.sent)
+    assert (sent[5:9, 0] == pads).all() and (sent[[4, 9], 0, 0] == 13).all() and not sent[[4, 9], 0, 1:].any()
+    assert (sent[2:, 1, 0] == 13).all() and not sent[2:, 1, 1:].any()
+    assert res["programs"] == 1 and pointer.counts["fires"] == 1 and pointer.busy[0] == 3 + len(pads) + 2

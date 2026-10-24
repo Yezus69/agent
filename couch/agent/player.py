@@ -66,7 +66,7 @@ except OSError:
 
 
 def schema(buttons):
-    step = {"type": "object", "properties": {"stick": {"type": "string", "enum": list(STICKS)}, "tilt": {"type": "string", "enum": list(TILTS)}, "buttons": {"type": "array", "items": {"type": "string", "enum": list(buttons)}}, "ticks": {"type": "integer"}},
+    step = {"type": "object", "properties": {"stick": {"type": "string", "enum": list(STICKS) + ["toward"]}, "tilt": {"type": "string", "enum": list(TILTS)}, "buttons": {"type": "array", "items": {"type": "string", "enum": list(buttons)}}, "ticks": {"type": "integer"}},
             "required": ["stick", "tilt", "buttons", "ticks"], "additionalProperties": False}
     action = {"type": "object", "properties": {"kind": {"type": "string", "enum": ["go", "program", "edge"]}, "x": {"type": "integer"}, "y": {"type": "integer"}, "use": {"type": "array", "items": {"type": "string", "enum": list(buttons)}},
                                                "edge": {"type": "string", "enum": ["none", "left", "right", "top", "bottom"]}, "then": {"type": "array", "items": step}, "program": {"type": "array", "items": step}, "cycles": {"type": "integer"}},
@@ -77,13 +77,21 @@ def schema(buttons):
 
 REFLECTED = {"type": "object", "properties": {"notebook": {"type": "string"}, "keep": {"type": "array", "items": {"type": "integer"}}, "assign": {"type": "array", "items": {"type": "string"}}},
              "required": ["notebook", "keep", "assign"], "additionalProperties": False}
-def program(steps, buttons, factors, limit=100):
+def toward(d, half, cells):
+    g = int(round(np.sqrt(cells)))
+    c, r, m = g // 2, 1 if half else g // 2, 0.0 if d is None else max(abs(d[0]), abs(d[1]))
+    dx, dy = (0.0, -1.0) if m < 1e-6 else (d[0] / m, d[1] / m)
+    return (c + int(round(-dy * r))) * g + c + int(round(dx * r))
+
+
+def program(steps, buttons, factors, limit=100, d=None):
     out, total = [], 0
     for s in steps[:16]:
         n = max(1, min(int(s.get("ticks", 1)), limit - total))
         if total >= limit:
             break
-        pad = [stick_cell(s.get("stick", "none"), s.get("tilt") == "half") if s.get("stick", "none") != "none" else factors[0] // 2] + [0] * (len(factors) - 1)
+        st, half = s.get("stick", "none"), s.get("tilt") == "half"
+        pad = [factors[0] // 2 if st == "none" else toward(d, half, factors[0]) if st == "toward" else stick_cell(st, half)] + [0] * (len(factors) - 1)
         for b in s.get("buttons", []):
             if b in buttons:
                 pad[1 + buttons.index(b)] = 1
@@ -92,8 +100,8 @@ def program(steps, buttons, factors, limit=100):
     return np.array(out, np.int64).reshape(-1, len(factors))
 
 
-def looped(steps, buttons, factors, cycles=1):
-    pads, cycles = program(steps or [], buttons, factors), min(8, max(1, int(cycles or 1)))
+def looped(steps, buttons, factors, cycles=1, d=None):
+    pads, cycles = program(steps or [], buttons, factors, d=d), min(8, max(1, int(cycles or 1)))
     if cycles > 1 and len(pads) and (pads[0, 1:] & pads[-1, 1:]).any():
         pads = np.concatenate([pads, np.array([[pads[-1, 0]] + [0] * (len(factors) - 1)], np.int64)], 0)
     return pads, cycles

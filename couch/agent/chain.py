@@ -24,8 +24,8 @@ ON = {v: k for k, v in REL.items()}
 
 
 
-def compiled(steps, cycles, buttons, factors):
-    pads, reps = program(steps or [], list(buttons), list(factors)), min(8, max(1, int(cycles or 1)))
+def compiled(steps, cycles, buttons, factors, d=None):
+    pads, reps = program(steps or [], list(buttons), list(factors), d=d), min(8, max(1, int(cycles or 1)))
     if reps > 1 and len(pads):
         gap = np.array([[pads[-1, 0]] + [0] * (len(factors) - 1)], np.int64)
         pads = np.concatenate([np.concatenate([pads, gap], 0)] * reps, 0)[:300]
@@ -38,7 +38,7 @@ def load(path, buttons, factors):
     for w in c["waypoints"]:
         pads, reps = compiled(w.get("program"), w.get("cycles"), buttons, factors)
         arms = list(dict.fromkeys([w["phrase"]] + [v for v in w.get("variants") or [] if v]))[:4]
-        out.append({"id": str(w["id"]), "arms": arms, "expect": w.get("expect", ""), "milestone": bool(w.get("milestone")), "pads": pads, "cycles": reps, "timeout": int(10 * min(60.0, max(20.0, float(w.get("timeout_s") or 45)))),
+        out.append({"id": str(w["id"]), "arms": arms, "expect": w.get("expect", ""), "milestone": bool(w.get("milestone")), "pads": pads, "program": w.get("program") or None, "cycles": reps, "timeout": int(10 * min(60.0, max(20.0, float(w.get("timeout_s") or 45)))),
                     "entity": int(w["entity"]) if w.get("entity") is not None and int(w["entity"]) > AVATAR else None, "on": w.get("on") if w.get("on") in REL else "near", "until": 1,
                     "strike": list(w.get("strike") or next((p["buttons"] for p in reversed(w.get("program") or []) if p.get("buttons")), []))})
         out[-1]["relation"] = REL[out[-1]["on"]]
@@ -336,7 +336,7 @@ class ChainPointer:
         if w is None:
             return None
         R = self.ret(w["id"])
-        return {"id": w["id"], "k": int(self.k[i]), "phrase": self.phrase(i), "pads": w["pads"], "cycles": w["cycles"], "expect": w["expect"], "milestone": w["milestone"], "ret": None if R is None else R / 10, "entity": w["entity"], "on": w["on"],
+        return {"id": w["id"], "k": int(self.k[i]), "phrase": self.phrase(i), "pads": w["pads"], "program": w.get("program"), "cycles": w["cycles"], "expect": w["expect"], "milestone": w["milestone"], "ret": None if R is None else R / 10, "entity": w["entity"], "on": w["on"],
                 "relation": w["relation"], "until": w["until"], "strike": w["strike"]}
 
     def prime(self, paths):

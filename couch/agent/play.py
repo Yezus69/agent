@@ -788,7 +788,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                 fams = [None] * n
                 if loop is not None:
                     sc = None if ent0 is None or carried is None else np.where((jump > 0.35)[:, None, None], np.nan, carried.float().cpu().numpy())
-                    acts, fams = loop.step(tick, ent, foot3[:, -1].float().cpu().numpy(), frames, jp, tok3[:, -1].cpu().numpy() if ent is not None else None, (sev & HIT) > 0 if sev is not None else np.zeros(n, bool), d, pointer, gap, has, sc, patches=patches)
+                    acts, fams, runs = loop.step(tick, ent, foot3[:, -1].float().cpu().numpy(), frames, jp, tok3[:, -1].cpu().numpy() if ent is not None else None, (sev & HIT) > 0 if sev is not None else np.zeros(n, bool), d, pointer, gap, has, sc, patches=patches)
                     for fi, fe, fb, fs in getattr(loop, "found", []):
                         ents.offer(fi, fe, fb, fs)
                     if getattr(loop, "found", None):
@@ -802,6 +802,12 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         has[i], frame[i], lift[i], follow[i], edge[i], left[i] = True, False, False, False, -1, a[3]
                         if a[0] == "back" and prog.active()[i]:
                             prog.clear(i)
+                    for i, a in enumerate(runs):
+                        if a is not None:
+                            prog.arm(i, None)
+                            prog.set(i, a[1], a[2])
+                            has[i], frame[i], lift[i], follow[i], edge[i], wasprog[i] = False, False, False, False, -1, True
+                            stats["programs"] += 1
                     outcome_log(run, store, [(int(i), "attempt_ok", ATTEMPT_OK, tick, int(back)) for i, back in loop.marks], crl)
                     loop.marks.clear()
                     if crl is not None:

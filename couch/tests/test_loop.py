@@ -22,10 +22,10 @@ SLIVER = [3, 3, 170, 120, 2.5, 12.6, 0, 0, 0, 0.3, 1]
 JPG, TOK = jpeg(FRAME), np.random.default_rng(0).integers(-100, 100, (15, 20, 64)).astype(np.int8)
 
 
-def chain(tmp, until=2):
+def chain(tmp, until=2, jump=JUMP):
     p = tmp / "chain.json"
     p.write_text(json.dumps({"objective": "t", "entities": [{"id": 1, "phrase": "small man", "kind": "avatar"}, {"id": 2, "phrase": "biter", "kind": "enemy"}, {"id": 3, "phrase": "tall post", "kind": "object"}],
-                             "waypoints": [{"id": "lawn", "phrase": "the lawn", "expect": "on the lawn"}, {"id": "base", "phrase": "the base of the post", "expect": "jumps onto the post top", "program": JUMP},
+                             "waypoints": [{"id": "lawn", "phrase": "the lawn", "expect": "on the lawn"}, {"id": "base", "phrase": "the base of the post", "expect": "jumps onto the post top", "program": jump},
                                            {"id": "top", "phrase": "the post top", "expect": "the post sinks", "program": POUND, "entity": 3, "on": "top"}],
                              "practice": {"entity": 3, "relation": "on_top", "until": until, "expect": "lands on the post top"}}))
     return p
@@ -34,11 +34,15 @@ def chain(tmp, until=2):
 class Ptr:
     def __init__(self, path, n=1, k=1):
         _, self.wps, _ = load(path, BUTTONS, FACTORS)
-        self.inside, self.k, self.got = np.ones(n, bool), np.full(n, k), []
+        self.inside, self.k, self.got, self.busy, self.names, self.fired = np.ones(n, bool), np.full(n, k), [], np.zeros(n, int), list(BUTTONS), []
 
     def waypoint(self, i):
         w = self.wps[self.k[i]]
         return w | {"k": int(self.k[i])}
+
+    def program(self, out, i, pads, kind):
+        out[i] = ("program", pads, 1, [])
+        self.fired.append((i, pads, kind))
 
     def goto(self, i, j):
         self.got.append(("goto", i, j))
@@ -94,7 +98,7 @@ def run(loop, ticks, feet=(200.0, 130.0), ptr=None, air=(), enemy=lambda t: None
         up = t in air
         foot = np.array([[feet[0], feet[1], 1, 0 if up else 1, 1 if up else 0]], np.float32)
         still = (e if camera or last is None else last)[None, 0, :, 2:4]
-        out, fams = loop.step(t, e, foot, FRAME[None], [JPG], TOK[None], np.array([t in hurt]), np.array([False]), ptr, np.array([0.0]), np.array([True]), still)
+        out, fams, _ = loop.step(t, e, foot, FRAME[None], [JPG], TOK[None], np.array([t in hurt]), np.array([False]), ptr, np.array([0.0]), np.array([True]), still)
         outs.append((t, out[0], fams[0]))
         last = e
     return outs
@@ -196,7 +200,7 @@ def test_the_first_look_at_a_candidate_confirms_it_and_a_refusal_is_remembered_f
             e = np.concatenate([scene((200.0, 130.0)), scene((200.0, 130.0))])
             e[:, 1, 8] = t
             foot = np.array([[200.0, 130.0, 1, 1, 0]] * 2, np.float32)
-            out, _ = loop.step(t, e, foot, np.stack([FRAME] * 2), [JPG] * 2, np.stack([TOK] * 2), np.zeros(2, bool), np.zeros(2, bool), ptr, np.zeros(2), np.ones(2, bool))
+            out, _, _ = loop.step(t, e, foot, np.stack([FRAME] * 2), [JPG] * 2, np.stack([TOK] * 2), np.zeros(2, bool), np.zeros(2, bool), ptr, np.zeros(2), np.ones(2, bool))
             outs.append(out)
         assert [a["kind"] for a in judge.asked] == ["identify", "identify"] and [x["why"] for x in events(d)] == ["arrive", "arrive"]
         assert [x["identity"] for x in events(d)] == [yes, yes] and len(loop.mem) == 1 and loop.mem[0][1] is yes
@@ -298,7 +302,7 @@ def test_drive_plans_toward_the_loops_goals_with_the_programs_buttons_and_marks_
                 out[1], fams[1] = ("goal", 40.0, 60.0, 200), fam
             if tick == 15:
                 self.marks.append((1, 4))
-            return out, fams
+            return out, fams, [None, None]
 
         def stats(self):
             return {"loop_x": 1}
@@ -522,3 +526,63 @@ def test_a_coached_body_that_confirms_the_objective_yields_the_coach_goal_to_the
         assert ptr.over[0] is None and ptr.cur(0) is ptr.wps[1] and ptr.k[0] == 1
         assert [x["why"] for x in notes if x["kind"] == "uncoach"] == ["objective"] and len([x for x in notes if x["kind"] == "skip"]) == 1 - k
         assert all(o is not None and o[0] == "goal" for t, o, _ in outs if t >= 2)
+
+
+TOWARD = [{"stick": "toward", "tilt": "full", "buttons": ["A"], "ticks": 3}, {"stick": "up", "tilt": "half", "buttons": [], "ticks": 2}, {"stick": "toward", "tilt": "half", "buttons": [], "ticks": 1}]
+
+
+def fires(tmp):
+    return [r for r in map(json.loads, open(tmp / "loop" / "log.jsonl")) if r["kind"] == "fire"] if (tmp / "loop" / "log.jsonl").exists() else []
+
+
+def test_a_confirmed_target_within_two_avatar_heights_fires_the_waypoints_program_once_per_30_ticks(tmp_path):
+    from couch.agent.chain import compiled
+    loop, ptr = Loop(tmp_path, 1, chain(tmp_path), Judge(landed), FACTORS), Ptr(chain(tmp_path))
+    loop.yes[0].add((1, 0))
+    run(loop, 40, ptr=ptr)
+    assert [(r["tick"], r["wid"], r["gap"], r["cycles"]) for r in fires(tmp_path)] == [(2, "base", 0.79, 1), (32, "base", 0.79, 1)]
+    assert len(ptr.fired) == 2 and all((p == compiled(JUMP, 1, BUTTONS, FACTORS)[0]).all() and k == "fires" for _, p, k in ptr.fired)
+    busy = Ptr(chain(tmp_path))
+    busy.busy[0] = 10 ** 9
+    d = tmp_path / "busy"
+    loop = Loop(d, 1, chain(tmp_path), Judge(landed), FACTORS)
+    loop.yes[0].add((1, 0))
+    run(loop, 40, ptr=busy)
+    assert busy.fired == [] and fires(d) == []
+
+
+def test_no_firing_while_backing_off_airborne_far_or_unconfirmed(tmp_path):
+    blind = {"target_visible": False, "landed": False, "miss": "", "evidence_frame": 1, "marked": False, "quadrant": "none"}
+    for name, kw, judge, yes in (("back", {}, landed, True), ("air", {"air": range(1, 10)}, landed, True), ("far", {"feet": (300.0, 200.0)}, landed, True), ("unconfirmed", {}, lambda q: blind, False)):
+        d = tmp_path / name
+        d.mkdir()
+        loop, ptr = Loop(d, 1, chain(d), Judge(judge), FACTORS), Ptr(chain(d))
+        if yes:
+            loop.yes[0].add((1, 0))
+        if name == "back":
+            loop.threat = lambda i, e, a, prev, c: np.array([260.0, 118.0])
+        outs = run(loop, 20, ptr=ptr, **kw)
+        got = [r["tick"] for r in fires(d)]
+        assert got == ([10] if name == "air" else []), name
+        if name == "back":
+            assert all(o[0] == "back" for _, o, _ in outs)
+        if name == "far":
+            assert all(fm is not None for t, _, fm in outs if t >= 2)
+
+
+def test_toward_rows_point_at_the_targets_aim_point_and_the_rest_are_unchanged(tmp_path):
+    from couch.agent.chain import compiled
+    from couch.agent.player import looped
+    for name, box, full, half in (("left", [160, 140, 30, 50], 10, 11), ("above", [200, 60, 30, 50], 22, 17)):
+        d = tmp_path / name
+        d.mkdir()
+        loop, ptr = Loop(d, 1, chain(d, jump=TOWARD), Judge(landed), FACTORS), Ptr(chain(d, jump=TOWARD))
+        loop.yes[0].add((1, 0))
+        outs = run(loop, 5, ptr=ptr, post=[3, 3, *box, 0, 0, 0, 0.3, 1])
+        (_, pads, _), = ptr.fired
+        assert pads[:, 0].tolist() == [full] * 3 + [17] * 2 + [half] and pads[:3, 1].all() and not pads[3:, 1:].any(), name
+        assert (outs[1][2][0, :len(pads)] == pads).all()
+    up = compiled(TOWARD, 1, BUTTONS, FACTORS)[0]
+    assert up[:, 0].tolist() == [22] * 3 + [17] * 3 and (looped(TOWARD, BUTTONS, FACTORS)[0] == up).all()
+    assert looped(TOWARD, BUTTONS, FACTORS, d=(-40.0, -5.0))[0][:, 0].tolist() == [10] * 3 + [17] * 2 + [11]
+    assert (family(up, FACTORS)[0, :len(up)] == up).all()
