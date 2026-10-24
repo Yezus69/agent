@@ -3,6 +3,15 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 11:35: the map, corrected (runs/s5/MAP3D.md 11:10-11:35; Astra round 8)
+What G3D-1/2 got wrong: no fixed intrinsics given (the game camera is one fixed projection, vertical FOV 45 deg, 289.7 px at
+320x240), and per-body sequential SLAM instead of a GLOBAL reconstruction from all bodies' keyframes with online relocalisation.
+Plan of record now: one map per world built from every body's keyframes (MASt3R-SfM sparse global alignment, K frozen), refined as
+keyframes accumulate; each body localises online by retrieval + matching + PnP; P2/P4/P5/P6 stay; the atlas verifier and per-body
+SLAM chains are cancelled; the hands' 3-D term stays off until foreground validation passes (window-local VGGT: avatar 360 u median,
+FAIL). Decisive test T-B running on cuda:1 (bars in MAP3D.md; odds 50% coarse / 25% strict); calibrated MASt3R re-test on cuda:0;
+the launcher integration (atlas goals, logging, stub for tests only) finishing.
+
 ## 2026-10-24 10:50: provenance review (runs/s5/PROVENANCE.md) — CORRECTION of the 01:20 note
 crl_F.pt and hurt8.pt are contaminated by TELEMETRY-GATED LABELS (sense_backfill kept death/hit bits only above a telemetry
 precision; night.py promoted crl_F's ancestor by a telemetry-scored gate; hurt8's water labels and gate used telemetry; its init
