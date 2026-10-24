@@ -1,6 +1,10 @@
+import threading
+import time
+
 import numpy as np
 import pytest
 
+import couch.agent.map3d as map3d
 from couch.agent.map3d import Keyframe, Map, Pick, apply, inv, nid, unit
 
 RUN, ARM, V, STEP = "r0", "real", 0.5, 0.25
@@ -186,7 +190,7 @@ def test_merge_then_pose_correction_then_retraction_equals_a_clean_replay():
         assert f.digest() == c.digest() and f.vox.tobytes() == c.vox.tobytes() and f.q.tobytes() == c.q.tobytes() and f.sid == c.sid
     assert resolved(full) == resolved(clean) != merged
     a, b = full.resolve(goal["anchor"]), clean.resolve(goal["anchor"])
-    assert a.pop("revision") != b.pop("revision") and a == b and a["scene"] == B
+    assert a.pop("revision") != b.pop("revision") and a.pop("segmentation")["stale"] is b.pop("segmentation")["stale"] is False and a == b and a["scene"] == B
     assert full.labels("place")[0]["surface_now"] is not None
     d = full.render(B)["danger"]
     assert np.nanmax(d) == pytest.approx(2 / 3) and np.isnan(d).mean() > 0.9
@@ -385,3 +389,48 @@ def test_voxel_size_comes_from_cross_view_agreement_or_an_injected_scale(tmp_pat
     b = Map(ARM, stride=1, sizer=lambda P, N, up, prm: (0.7, {"voxel_source": "backend scale"}))
     feed(b, k0), feed(b, k1)
     assert b.summary(A).v == 0.7 and b.summary(A).prov["voxel_source"] == "backend scale"
+
+
+def test_live_queries_serve_the_last_segmentation_while_one_refresh_runs_and_swaps_atomically(monkeypatch):
+    base, labels, fix, link, retract, A, B = scenario()
+    G = sim(0.5, 1.5, (3, 4, 0.5))
+    walk = [kf("b0", 90 + 5 * i, B, look((8 + 0.5 * i, -6, 10), (8 + 0.5 * i, 5, 0)), [plate(7 + 0.5 * i, 9 + 0.5 * i, -4, -1, 0.1)], world=G) for i in range(6)]
+    m, body = Map(ARM, voxel=V, stride=1, live=True), base[0].body
+    for x in base + labels + link:
+        feed(m, x)
+    old = m.seg(A)
+    assert m.where(body)["segmentation"]["stale"] is False
+    started, gate, real = threading.Event(), threading.Event(), map3d.surfaces_of
+
+    def slow(s):
+        started.set()
+        gate.wait(10)
+        return real(s)
+    monkeypatch.setattr(map3d, "surfaces_of", slow)
+    feed(m, walk[0])
+    w = m.where(body)
+    assert w["segmentation"] == {"revision": old.rev, "stale": True, "keyframes_behind": 1, "revisions_behind": 1} and m._seg[A] is old
+    assert started.wait(5) and m.worker.is_alive()
+    for x in walk[1:]:
+        t = time.perf_counter()
+        feed(m, x)
+        assert time.perf_counter() - t < 0.5
+    assert m.refresh() is None and m.worker.is_alive()
+    snap, w = m.render(A, body=body), m.where(body)
+    assert m._seg[A] is old and old.s._s is not None and snap["revision"] == old.rev and snap["segmentation"]["stale"]
+    pl = m.places()[0]
+    assert w["segmentation"]["keyframes_behind"] == len(walk) and pl["surface_now"] is not None and pl["surface_now"] in old.s.sid
+    gate.set()
+    m.worker.join(10)
+    new = m._seg[A]
+    assert new is not old and new.rev == old.rev + 1 and new.s._s is not None
+    fresh = Map(ARM, voxel=V, stride=1)
+    for x in base + labels + link + walk[:1]:
+        feed(fresh, x)
+    assert new.s.digest() == fresh.summary(A).digest()
+    assert m.where(body)["segmentation"]["keyframes_behind"] == len(walk) - 1
+    monkeypatch.setattr(map3d, "surfaces_of", real)
+    m.refresh(wait=True)
+    for x in walk[1:]:
+        feed(fresh, x)
+    assert m.where(body)["segmentation"]["stale"] is False and m._seg[A].s.digest() == fresh.summary(A).digest()

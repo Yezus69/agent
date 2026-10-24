@@ -2,7 +2,8 @@ import hashlib
 import heapq
 import json
 import math
-from collections import defaultdict, deque
+import threading
+from collections import defaultdict, deque, namedtuple
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -12,6 +13,7 @@ import torch
 HARM = ("hit", "death", "fall", "drown")
 OUTCOMES = HARM + ("success", "attempt", "arrival")
 AUTHORS = ("thinker", "judge")
+Seg = namedtuple("Seg", "s rev light mats")
 
 
 def _merge_key(e):
@@ -342,7 +344,7 @@ def surfaces_of(s):
     np.minimum.at(lo, pi, d)
     np.maximum.at(hi, pi, d)
     n = np.bincount(pi, minlength=len(pairs))
-    adj = {(int(p // L), int(p % L)): [float(a), float(b), int(c)] for p, a, b, c in zip(pairs, lo, hi, n)}
+    adj = {"a": pairs // max(L, 1), "b": pairs % max(L, 1), "lo": lo, "hi": hi, "n": n}
     return {"tk": tk, "tz": tz, "tl": tl, "cols": dict(cols), "sid": [f"{s.scene}#{l}" for l in range(L)], "adj": adj}
 
 
@@ -350,7 +352,7 @@ class Summary:
     def __init__(self, scene, key, kids, frame, V, prm):
         self.scene, self.key, self.kids, self.R, self.v, self.prov, self.prm = scene, key, kids, frame["R"], frame["v"], frame["prov"], prm
         self.code, self.w, self.n, self.nk, self.q, self.nrm, self.rgb, self.wrgb, self.unc, self.best = (V[f] for f in STATS)
-        self._vox, self._s, self._desc = None, None, None
+        self._vox, self._s, self._desc, self._t = None, None, None, None
 
     @property
     def vox(self):
@@ -399,15 +401,27 @@ class Summary:
         out[ok] = self.code[p] == k
         return out
 
+    def table(self):
+        if self._t is None:
+            o = np.argsort(self.tl, kind="stable")
+            t, st = self.tk[o], np.r_[0, np.flatnonzero(np.diff(self.tl[o])) + 1] if len(o) else np.zeros(0, np.int64)
+            n = np.diff(np.r_[st, len(o)])
+            red = lambda f, a: f.reduceat(a, st) if len(st) else a[:0]
+            nr, v = red(np.add, self.nrm[t]), self.vox[t]
+            nr = nr / np.maximum(np.linalg.norm(nr, axis=1, keepdims=True), 1e-12)
+            el, un = red(np.add, self.tz[o]) / np.maximum(n, 1), red(np.add, self.unc[t]) / np.maximum(n, 1)
+            lo, hi = red(np.minimum, v), red(np.maximum, v)
+            self._t = {sid: {"id": sid, "cells": int(n[l]), "elev": float(el[l]), "normal": nr[l].tolist(), "box": [int(lo[l, 0]), int(lo[l, 1]), int(hi[l, 0]), int(hi[l, 1])],
+                             "unc": float(un[l])} for l, sid in enumerate(self.sid)}
+        return self._t
+
     def surfaces(self):
-        out = []
-        for l, s in enumerate(self.sid):
-            j = np.flatnonzero(self.tl == l)
-            t = self.tk[j]
-            out.append({"id": s, "cells": int(len(j)), "elev": float(self.tz[j].mean()), "normal": unit(self.nrm[t].mean(0)).tolist(),
-                        "box": [int(self.vox[t, 0].min()), int(self.vox[t, 1].min()), int(self.vox[t, 0].max()), int(self.vox[t, 1].max())],
-                        "unc": float(self.unc[t].mean())})
-        return out
+        return list(self.table().values())
+
+    def out(self, sid):
+        A, l = self.adj, int(sid.rsplit("#", 1)[1])
+        i, j = np.searchsorted(A["a"], l, "left"), np.searchsorted(A["a"], l, "right")
+        return [(self.sid[b], {"dz": [lo, hi], "contacts": n}) for b, lo, hi, n in zip(*(A[f][i:j].tolist() for f in ("b", "lo", "hi", "n")))]
 
 
 def constant_velocity(view, dt):
@@ -430,14 +444,15 @@ def layers(snap, x, y):
 
 class Map:
     def __init__(self, arm, voxel=None, first=8, probe=256, stride=4, clear=1, step=1, flat=0.5, up=None, roll=1e-4, reach=1, prior=(1.0, 1.0), k=4,
-                 budget=20000, gate=3.0, app=0.5, vel_unc=None, tick_s=None, hist=8, seed=0, scorer=None, predictor=None, sizer=None):
+                 budget=20000, gate=3.0, app=0.5, vel_unc=None, tick_s=None, hist=8, seed=0, live=False, scorer=None, predictor=None, sizer=None):
         self.arm = arm
         self.params = dict(arm=arm, voxel=voxel, first=first, probe=probe, stride=stride, clear=clear, step=step, flat=flat, up=None if up is None else [float(a) for a in up], roll=roll,
                            reach=reach, prior=[float(a) for a in prior], k=k, budget=budget, gate=gate, app=app, vel_unc=vel_unc, tick_s=tick_s,
-                           hist=hist, seed=seed)
+                           hist=hist, seed=seed, live=live)
         self.scorer, self.predictor, self.sizer = scorer, predictor or constant_velocity, sizer or agreement
         self.log, self.obs, self.rev = {}, {}, 0
         self._g, self._sum, self._cells, self._frames, self.fusions = None, {}, {}, {}, defaultdict(int)
+        self._seg, self._lock, self._fuse, self._busy, self.worker = {}, threading.Lock(), threading.RLock(), threading.Lock(), None
         self.tracks, self.episode, self.count, self.now = defaultdict(dict), {}, defaultdict(int), {}
         self.stats = defaultdict(lambda: [0, 0.0])
         self.me, self.trail = {}, defaultdict(list)
@@ -461,14 +476,15 @@ class Map:
         if kind == "keyframe" and (obs is None or digest([obs[k] for k in sorted(obs)]) != e["digest"]):
             raise ValueError("keyframe without its observations")
         k = self.key(e)
-        if k in self.log:
-            if self.log[k] != e:
-                raise ValueError(f"{k} is immutable")
-            return False
-        if obs is not None:
-            self.obs[k] = obs
-        self.log[k] = e
-        self.rev += 1
+        with self._lock:
+            if k in self.log:
+                if self.log[k] != e:
+                    raise ValueError(f"{k} is immutable")
+                return False
+            if obs is not None:
+                self.obs[k] = obs
+            self.log[k] = e
+            self.rev += 1
         return True
 
     def add_keyframe(self, kf):
@@ -480,9 +496,11 @@ class Map:
         return self.add(e, o)
 
     def graph(self):
-        if self._g is not None and self._g["rev"] == self.rev:
-            return self._g
-        ev = sorted(self.log.items(), key=lambda x: (x[1]["tick"], x[0]))
+        g = self._g
+        if g is not None and g["rev"] == self.rev:
+            return g
+        with self._lock:
+            ev, rev = sorted(self.log.items(), key=lambda x: (x[1]["tick"], x[0])), self.rev
         kf, pose, born, cons, gone, joins, reloc, inst = {}, {}, {}, {}, set(), [], {}, {}
 
         def seen(s, t):
@@ -553,23 +571,25 @@ class Map:
                         heapq.heappush(heap, (d + u, t))
             for s in members:
                 scene[s] = root
-        self._g = {"rev": self.rev, "kf": kf, "pose": pose, "born": born, "cons": cons, "gone": gone, "used": [c["id"] for c in used],
-                   "merges": [_merge_key(m) for m in live], "S": S_of, "cu": cu, "scene": scene, "reloc": reloc, "inst": inst}
-        return self._g
+        g = {"rev": rev, "kf": kf, "pose": pose, "born": born, "cons": cons, "gone": gone, "used": [c["id"] for c in used],
+             "merges": [_merge_key(m) for m in live], "S": S_of, "cu": cu, "scene": scene, "reloc": reloc, "inst": inst, "light": {}}
+        if self._g is None or self._g["rev"] < rev:
+            self._g = g
+        return g
 
     def scenes(self):
         return sorted(set(self.graph()["scene"].values()))
 
-    def cam(self, kid):
-        g = self.graph()
+    def cam(self, kid, g=None):
+        g = g or self.graph()
         e, p = g["kf"][kid], g["pose"].get(kid)
         T, u = (h4(p["T"]), float(p["unc"])) if p else (h4(e["T"]), float(e["unc"]))
         s = e["submap"]
         S = g["S"][s]
         return S @ T, scale(S) * u + g["cu"][s], g["scene"][s]
 
-    def frame(self, scene, kids, mats):
-        g, prm = self.graph(), self.params
+    def frame(self, scene, kids, mats, g):
+        prm = self.params
         first = sorted(kids, key=lambda k: (g["kf"][k]["tick"], k))[:prm["first"]]
         key = tuple((k, g["kf"][k]["key"], mats[k][0].tobytes()) for k in first)
         hit = self._frames.get(scene)
@@ -589,30 +609,91 @@ class Map:
         self._frames[scene] = {"key": key, "R": np.stack([e1, np.cross(up, e1), up]), "v": v, "prov": prov}
         return self._frames[scene]
 
-    def summary(self, scene):
+    def fused(self, scene, g):
+        return sorted(k for k, e in g["kf"].items() if g["scene"][e["submap"]] == scene and e.get("validity", 1) and len(self.obs[e["key"]]["p"]))
+
+    def summary(self, scene, g=None):
+        with self._fuse:
+            g = g or self.graph()
+            kids = self.fused(scene, g)
+            if not kids:
+                raise ValueError(f"scene {scene} has no fused observations")
+            mats = {k: self.cam(k, g) for k in kids}
+            sig = {k: (g["kf"][k]["key"], mats[k][0].tobytes() + np.float64(mats[k][1]).tobytes()) for k in kids}
+            key = tuple(sig[k] for k in kids)
+            hit = self._sum.get(scene)
+            if hit is not None and hit.key == key:
+                return hit
+            fr = self.frame(scene, kids, mats, g)
+            c = self._cells.get(scene)
+            if c is None or c.frame is not fr or any(sig.get(k) != v for k, v in c.sig.items()):
+                c = self._cells[scene] = Cells(fr)
+                self.fusions["full"] += 1
+            else:
+                self.fusions["incremental"] += 1
+            c.add([(k, sig[k], self.obs[g["kf"][k]["key"]], mats[k][0], mats[k][1]) for k in kids if k not in c.sig])
+            self._sum[scene] = Summary(scene, key, list(c.kids), fr, c.V, self.params)
+            return self._sum[scene]
+
+    def light(self, scene, g):
+        if scene not in g["light"]:
+            g["light"][scene] = {k: (g["kf"][k]["key"], (g["pose"].get(k) or {}).get("key"), g["S"][g["kf"][k]["submap"]].tobytes(), g["cu"][g["kf"][k]["submap"]])
+                                 for k in self.fused(scene, g)}
+        return g["light"][scene]
+
+    def behind(self, scene, rev, light):
         g = self.graph()
-        kids = sorted(k for k, e in g["kf"].items() if g["scene"][e["submap"]] == scene and e.get("validity", 1) and len(self.obs[e["key"]]["p"]))
-        if not kids:
-            raise ValueError(f"scene {scene} has no fused observations")
-        mats = {k: self.cam(k) for k in kids}
-        sig = {k: (g["kf"][k]["key"], mats[k][0].tobytes() + np.float64(mats[k][1]).tobytes()) for k in kids}
-        key = tuple(sig[k] for k in kids)
-        hit = self._sum.get(scene)
-        if hit is not None and hit.key == key:
-            return hit
-        fr = self.frame(scene, kids, mats)
-        c = self._cells.get(scene)
-        if c is None or c.frame is not fr or any(sig.get(k) != v for k, v in c.sig.items()):
-            c = self._cells[scene] = Cells(fr)
-            self.fusions["full"] += 1
-        else:
-            self.fusions["incremental"] += 1
-        c.add([(k, sig[k], self.obs[g["kf"][k]["key"]], mats[k][0], mats[k][1]) for k in kids if k not in c.sig])
-        self._sum[scene] = Summary(scene, key, list(c.kids), fr, c.V, self.params)
-        return self._sum[scene]
+        now = self.light(scene, g)
+        n = sum(now.get(k) != v for k, v in light.items()) + sum(k not in light for k in now)
+        return {"revision": rev, "stale": n > 0, "keyframes_behind": n, "revisions_behind": g["rev"] - rev}
+
+    def segment(self, scene):
+        with self._fuse:
+            g = self.graph()
+            s = self.summary(scene, g)
+            sg = Seg(s, g["rev"], self.light(scene, g), {k: self.cam(k, g)[0] for k in s.kids})
+        s.surf(), s.table()
+        self._seg[scene] = sg
+        return sg
+
+    def refresh(self, scenes=None, wait=False):
+        if not self._busy.acquire(blocking=wait):
+            return None
+
+        def run():
+            try:
+                for sc in scenes or self.scenes():
+                    try:
+                        self.segment(sc)
+                    except ValueError:
+                        pass
+            finally:
+                self._busy.release()
+        if wait:
+            run()
+            return True
+        self.worker = threading.Thread(target=run, daemon=True)
+        self.worker.start()
+        return self.worker
+
+    def seg(self, scene):
+        sg = self._seg.get(scene)
+        stale = sg is not None and self.behind(scene, sg.rev, sg.light)["stale"]
+        if sg is None or (stale and not self.params["live"]):
+            self.refresh([scene], wait=True)
+            sg = self._seg.get(scene)
+            if sg is None:
+                raise ValueError(f"scene {scene} has no fused observations")
+        elif stale:
+            self.refresh([scene])
+        return sg
+
+    def status(self, scene, sg):
+        return self.behind(scene, sg.rev, sg.light)
 
     def voxel_desc(self, scene):
-        s = self.summary(scene)
+        sg = self.seg(scene)
+        s = sg.s
         if s._desc is None:
             g, acc = self.graph(), None
             for k in s.kids:
@@ -620,13 +701,13 @@ class Map:
                 if "grid" in o:
                     D = o["grid"].astype(np.float64)[o["cell"]] * o["c"][:, None]
                     acc = np.zeros((len(s.vox), D.shape[1])) if acc is None else acc
-                    np.add.at(acc, np.searchsorted(s.code, encode(np.floor(apply(self.cam(k)[0], o["p"]) @ s.R.T / s.v).astype(np.int64))), D)
+                    np.add.at(acc, np.searchsorted(s.code, encode(np.floor(apply(sg.mats[k], o["p"]) @ s.R.T / s.v).astype(np.int64))), D)
             s._desc = None if acc is None else (acc / np.maximum(np.linalg.norm(acc, axis=1, keepdims=True), 1e-12)).astype(np.float32)
         return s._desc
 
-    def surface_at(self, scene, xyz):
+    def surface_at(self, scene, xyz, sg=None):
         try:
-            s = self.summary(scene)
+            s = (sg or self.seg(scene)).s
         except ValueError:
             return None
         q = s.R @ np.asarray(xyz, np.float64)
@@ -641,14 +722,20 @@ class Map:
         g = self.graph()
         if a is None or a.get("kid") not in g["kf"]:
             return None
-        M, u, sc = self.cam(a["kid"])
+        M, u, sc = self.cam(a["kid"], g)
         xyz = apply(M, a["offset"])
-        return {"scene": sc, "xyz": xyz.tolist(), "unc": u + scale(M) * float(a.get("unc", 0.0)), "scale": scale(M),
-                "surface": self.surface_at(sc, xyz) if surface else None, "revision": self.rev}
+        r = {"scene": sc, "xyz": xyz.tolist(), "unc": u + scale(M) * float(a.get("unc", 0.0)), "scale": scale(M), "surface": None, "revision": g["rev"]}
+        if surface:
+            try:
+                sg = self.seg(sc)
+                r["surface"], r["segmentation"] = self.surface_at(sc, xyz, sg), self.status(sc, sg)
+            except ValueError:
+                pass
+        return r
 
     def anchor(self, scene, xyz, kid=None):
-        s = self.summary(scene)
         if kid is None:
+            s = self.seg(scene).s
             q = s.R @ np.asarray(xyz, np.float64)
             kid = s.kids[s.best[int(np.argmin(np.linalg.norm(s.q - q, axis=1)))]]
         return {"kid": kid, "offset": apply(inv(self.cam(kid)[0]), xyz).tolist()}
@@ -703,9 +790,13 @@ class Map:
             M = S @ h4(r["T"])
             sc = g["scene"][r["submap"]]
             x = {"scene": sc, "xyz": M[:3, 3].tolist(), "unc": scale(S) * float(r["unc"]) + g["cu"][r["submap"]], "surface": self.surface_at(sc, M[:3, 3])}
+            try:
+                x["segmentation"] = self.status(sc, self.seg(sc))
+            except ValueError:
+                pass
         inst = r.get("instance") or g["inst"].get(body)
         return {"body": body, "instance": inst, "tick": r["tick"], "scene": x["scene"], "xyz": x["xyz"], "unc": x["unc"], "surface": x["surface"],
-                "status": r["status"], "extent": r.get("extent"), "hypotheses": r.get("hypotheses"), "revision": self.rev}
+                "status": r["status"], "extent": r.get("extent"), "hypotheses": r.get("hypotheses"), "revision": g["rev"], "segmentation": x.get("segmentation")}
 
     self = where
 
@@ -830,14 +921,15 @@ class Map:
             if points is not None:
                 P = np.asarray(points, np.float64).reshape(-1, 3)
                 P = P[np.isfinite(P).all(1)]
-                s = self.summary(sc)
+                s = self.seg(sc).s
                 f = float(s.has(np.floor(apply(M, P) @ s.R.T / s.v).astype(np.int64)).mean()) if len(P) else 0.0
                 h["evidence"]["inliers"], h["score"] = f, cos * f
             out.append(h)
         return sorted(out, key=lambda h: (-h["score"], h["kid"]))
 
     def frontier(self, scene):
-        s = self.summary(scene)
+        sg = self.seg(scene)
+        s = sg.s
         occ = set(map(tuple, s.vox[:, :2].tolist()))
         by = defaultdict(list)
         for j, t in enumerate(s.tk):
@@ -849,7 +941,9 @@ class Map:
             c = s.q[s.tk[js]].mean(0)
             j = js[int(np.argmin(np.linalg.norm(s.q[s.tk[js]] - c, axis=1)))]
             xyz = s.q[s.tk[j]] @ s.R
-            out.append({"surface": s.sid[l], "cells": len(js), "xyz": xyz.tolist(), "anchor": self.anchor(scene, xyz, s.kids[s.best[s.tk[j]]]), "revision": self.rev})
+            kid = s.kids[s.best[s.tk[j]]]
+            a = {"kid": kid, "offset": apply(inv(sg.mats[kid]), xyz).tolist()}
+            out.append({"surface": s.sid[l], "cells": len(js), "xyz": self.resolve(a, surface=False)["xyz"], "anchor": a, "segmentation": self.status(scene, sg)})
         return sorted(out, key=lambda f: (-f["cells"], f["surface"]))
 
     def node(self, x):
@@ -866,8 +960,8 @@ class Map:
             return (w["scene"], self.surface_at(w["scene"], w["xyz"]), w["xyz"])
         return None
 
-    def edges(self, scene):
-        s = self.summary(scene)
+    def edges(self, scene, sg):
+        s = sg.s
         ev = defaultdict(lambda: {"ok": 0, "fail": 0, "dur": [], "tried": [], "ids": []})
         for k, e in sorted((k, e) for k, e in self.log.items() if e["kind"] == "traversal"):
             ra, rb = self.resolve(e["start"]), self.resolve(e["end"])
@@ -881,32 +975,46 @@ class Map:
             if rg is not None and rg["scene"] == scene and rg["surface"] not in (None, ra["surface"]) and (not e["ok"] or rb is None or rb["surface"] != rg["surface"]):
                 x = ev[(ra["surface"], rg["surface"])]
                 x["fail"], x["tried"], x["ids"] = x["fail"] + 1, x["tried"] + [d], x["ids"] + [e["id"]]
-        geo = {(s.sid[a], s.sid[b]): {"dz": [g[0], g[1]], "contacts": g[2]} for (a, b), g in s.adj.items()}
-        table = {t["id"]: t for t in s.surfaces()}
-        known, unknown = {}, []
-        for a, b in sorted(set(geo) | set(ev)):
-            x = ev.get((a, b))
-            m = self.scorer({"from": table[a], "to": table[b], "geometry": geo.get((a, b)), "revision": self.rev}) if self.scorer else None
-            if m is None and x is None:
-                unknown.append({"from": a, "to": b, "status": "unknown", "geometry": geo.get((a, b))})
-                continue
-            x = x or {"ok": 0, "fail": 0, "dur": [], "tried": [], "ids": []}
-            a0, b0 = m["p"] if m is not None else self.params["prior"]
-            al, be = a0 + x["ok"], b0 + x["fail"]
-            p = {"mean": al / (al + be), "a": al, "b": be, "sd": math.sqrt(al * be / ((al + be) ** 2 * (al + be + 1)))}
-            if x["dur"]:
-                dur = {"mean": float(np.mean(x["dur"])), "sd": float(np.std(x["dur"])), "n": len(x["dur"]), "source": "evidence"}
-            elif m is not None and m.get("dur") is not None:
-                dur = {"mean": float(m["dur"][0]), "sd": float(m["dur"][1]), "n": 0, "source": "model"}
-            elif x["tried"]:
-                dur = {"mean": float(np.mean(x["tried"])), "sd": float(np.std(x["tried"])), "n": len(x["tried"]), "source": "attempts"}
-            else:
-                dur = None
-            st = "+".join(n for n, f in (("evidence", x["ok"] + x["fail"]), ("model", m is not None)) if f)
-            known[(a, b)] = {"from": a, "to": b, "status": st, "p": p, "dur": dur, "unc": p["sd"], "geometry": geo.get((a, b)),
-                             "evidence": {"ok": x["ok"], "fail": x["fail"], "ids": x["ids"]}, "version": None if m is None else m.get("version"),
-                             "cost": math.inf if dur is None else dur["mean"] / p["mean"]}
-        return known, unknown
+        evo = defaultdict(list)
+        for a, b in ev:
+            evo[a].append(b)
+        table, cache = s.table(), {}
+
+        def nbr(a):
+            if a not in cache:
+                tos = dict(s.out(a))
+                for b in evo.get(a, ()):
+                    tos.setdefault(b, None)
+                known, unknown = {}, []
+                for b in sorted(tos):
+                    e = self.edge(a, b, tos[b], ev.get((a, b)), table)
+                    if e["status"] == "unknown":
+                        unknown.append(e)
+                    else:
+                        known[b] = e
+                cache[a] = (known, unknown)
+            return cache[a]
+        return nbr
+
+    def edge(self, a, b, geo, x, table):
+        m = self.scorer({"from": table[a], "to": table[b], "geometry": geo, "revision": self.rev}) if self.scorer else None
+        if m is None and x is None:
+            return {"from": a, "to": b, "status": "unknown", "geometry": geo}
+        x = x or {"ok": 0, "fail": 0, "dur": [], "tried": [], "ids": []}
+        a0, b0 = m["p"] if m is not None else self.params["prior"]
+        al, be = a0 + x["ok"], b0 + x["fail"]
+        p = {"mean": al / (al + be), "a": al, "b": be, "sd": math.sqrt(al * be / ((al + be) ** 2 * (al + be + 1)))}
+        if x["dur"]:
+            dur = {"mean": float(np.mean(x["dur"])), "sd": float(np.std(x["dur"])), "n": len(x["dur"]), "source": "evidence"}
+        elif m is not None and m.get("dur") is not None:
+            dur = {"mean": float(m["dur"][0]), "sd": float(m["dur"][1]), "n": 0, "source": "model"}
+        elif x["tried"]:
+            dur = {"mean": float(np.mean(x["tried"])), "sd": float(np.std(x["tried"])), "n": len(x["tried"]), "source": "attempts"}
+        else:
+            dur = None
+        st = "+".join(n for n, f in (("evidence", x["ok"] + x["fail"]), ("model", m is not None)) if f)
+        return {"from": a, "to": b, "status": st, "p": p, "dur": dur, "unc": p["sd"], "geometry": geo, "evidence": {"ok": x["ok"], "fail": x["fail"], "ids": x["ids"]},
+                "version": None if m is None else m.get("version"), "cost": math.inf if dur is None else dur["mean"] / p["mean"]}
 
     def path(self, a, b, k=None):
         A, B = self.node(a), self.node(b)
@@ -915,17 +1023,15 @@ class Map:
             return out
         if A[0] != B[0]:
             return dict(out, status="different scenes; no known transition")
-        known, unknown = self.edges(A[0])
-        nbr = defaultdict(list)
-        for (x, y), e in sorted(known.items()):
-            nbr[x].append((y, e))
+        sg = self.seg(A[0])
+        nbr = self.edges(A[0], sg)
         heap, pops, rng = [(0.0, [A[1]])], 0, np.random.default_rng(self.params["seed"])
         reach = {A[1]}
         while heap and len(out["routes"]) < (k or self.params["k"]) and pops < self.params["budget"]:
             c, nodes = heapq.heappop(heap)
             pops += 1
             if nodes[-1] == B[1]:
-                es = [known[(x, y)] for x, y in zip(nodes, nodes[1:])]
+                es = [nbr(x)[0][y] for x, y in zip(nodes, nodes[1:])]
                 sm = np.prod([rng.beta(e["p"]["a"], e["p"]["b"], 1000) for e in es], 0) if es else np.ones(1)
                 ds = [e["dur"] for e in es]
                 out["routes"].append({"surfaces": nodes, "edges": es, "cost": c, "p": {"mean": float(np.prod([e["p"]["mean"] for e in es])),
@@ -933,16 +1039,18 @@ class Map:
                                       "dur": None if any(d is None for d in ds) else {"mean": float(sum(d["mean"] for d in ds)), "sd": math.sqrt(sum(d["sd"] ** 2 for d in ds))},
                                       "versions": sorted({e["version"] for e in es if e["version"]})})
                 continue
-            for y, e in nbr[nodes[-1]]:
+            for y, e in nbr(nodes[-1])[0].items():
                 if y not in nodes:
                     reach.add(y)
                     heapq.heappush(heap, (c + e["cost"], nodes + [y]))
-        out["unknown"] = [u for u in unknown if u["from"] in reach]
+        out["unknown"] = [u for x in sorted(reach) for u in nbr(x)[1]]
         out["status"] = "known routes" if out["routes"] else "no known route; unknown edges listed"
+        out["segmentation"] = self.status(A[0], sg)
         return out
 
     def render(self, scene, body=None, layers=None, size=512):
-        s = self.summary(scene)
+        sg = self.seg(scene)
+        s = sg.s
         lo, hi = layers if layers is not None else (-math.inf, math.inf)
         x0, x1 = int(s.vox[:, 0].min()), int(s.vox[:, 0].max())
         y0, y1 = int(s.vox[:, 1].min()), int(s.vox[:, 1].max())
@@ -991,14 +1099,14 @@ class Map:
         js = sel[np.lexsort((-s.tz[sel], s.vox[s.tk[sel], 1], s.vox[s.tk[sel], 0]))]
         t = s.tk[js]
         lay = {"cc": ((s.vox[t, 0] + OFF) << 21) | (s.vox[t, 1] + OFF), "tl": s.tl[js], "elev": s.tz[js], "xyz": s.q[t] @ s.R, "kid": s.best[t], "kids": list(s.kids)}
-        Ms = {s.kids[i]: self.cam(s.kids[i])[0] for i in np.unique(lay["kid"])}
+        Ms = {s.kids[i]: sg.mats[s.kids[i]] for i in np.unique(lay["kid"])}
         me = self.where(body) if body is not None else None
         inst = (me or {}).get("instance") or g["inst"].get(body)
         ents = [dict(w, px=px(w["xyz"])) for w in (self.entities(inst) if inst in self.tracks else []) if w and w["scene"] == scene]
         pls = [dict(p, px=px(p["xyz"])) for p in self.places() if p["scene"] == scene]
         trail = [px(r["xyz"]) for r in (self.resolve(a, surface=False) for _, a in self.trail.get(body, [])) if r and r["scene"] == scene]
         self.snaps += 1
-        return {"id": f"{self.arm}/snap/{self.rev}/{self.snaps}", "revision": self.rev, "scene": scene, "body": body, "layers": [lo, hi],
+        return {"id": f"{self.arm}/snap/{sg.rev}/{self.snaps}", "revision": sg.rev, "segmentation": self.status(scene, sg), "_light": sg.light, "scene": scene, "body": body, "layers": [lo, hi],
                 "origin": [x0, y1], "cell_px": c, "voxel": s.v, "R": s.R.tolist(), "rgb": img, "elev": up(elev), "depth": up(np.nanmax(elev) + s.v - elev),
                 "surface": up(sidb), "surfaces": list(s.sid), "explored": up(explored), "danger": up(danger), "unc": up(unc),
                 "entities": ents, "places": pls, "self": None if me is None or me["scene"] != scene else dict(me, px=px(me["xyz"])), "trail": trail,
@@ -1021,18 +1129,18 @@ class Map:
             raise Pick("surface not under the pixel", under)
         a = {"kid": hit["kid"], "offset": apply(inv(snap["_M"][hit["kid"]]), hit["xyz"]).tolist()}
         r = self.resolve(a)
-        stale = snap["revision"] != self.rev
+        stale = self.behind(snap["scene"], snap["revision"], snap["_light"])["stale"]
         if r is None or (stale and r["surface"] is None):
             raise Pick("stale snapshot: the anchored point has no surface now", under)
         return {"anchor": a, "surface": r["surface"], "picked": hit["surface"], "scene": r["scene"], "xyz": r["xyz"], "unc": r["unc"],
-                "revision": self.rev, "snapshot": snap["id"], "snapshot_revision": snap["revision"], "stale": stale,
+                "revision": r["revision"], "segmentation": r.get("segmentation"), "snapshot": snap["id"], "snapshot_revision": snap["revision"], "stale": stale,
                 "moved": float(np.linalg.norm(np.asarray(r["xyz"]) - hit["xyz"])) if stale else 0.0}
 
     def arrived(self, body, pid):
         me, p = self.where(body), next((p for p in self.places() if p["pid"] == pid), None)
         if me is None or p is None or p["scene"] != me["scene"]:
             return False
-        R = self.summary(me["scene"]).R
+        R = self.seg(me["scene"]).s.R
         return bool(np.all(np.abs(R @ (np.asarray(me["xyz"]) - p["xyz"])) <= p["extent_scene"]) and me["surface"] == p["surface_now"])
 
     def digest(self):
@@ -1041,12 +1149,14 @@ class Map:
     def save(self, path):
         p = Path(path)
         p.mkdir(parents=True, exist_ok=True)
-        ids = sorted(self.obs)
-        (p / "log.json").write_text(json.dumps([e for _, e in sorted(self.log.items(), key=lambda x: (x[1]["tick"], x[0]))], sort_keys=True))
-        np.savez(p / "obs.npz", **{f"o{i}_{k}": v for i, n in enumerate(ids) for k, v in self.obs[n].items()})
+        with self._lock:
+            log, obs, rev = dict(self.log), dict(self.obs), self.rev
+        ids = sorted(obs)
+        (p / "log.json").write_text(json.dumps([e for _, e in sorted(log.items(), key=lambda x: (x[1]["tick"], x[0]))], sort_keys=True))
+        np.savez(p / "obs.npz", **{f"o{i}_{k}": v for i, n in enumerate(ids) for k, v in obs[n].items()})
         tracks = [{"eid": t.eid, "instance": t.instance, "episode": t.episode, "cls": t.cls, "hist": list(t.hist), "extent": t.extent, "desc": t.desc,
                    "seen": t.seen, "occluded": t.occluded, "innov": t.innov} for d in self.tracks.values() for t in d.values()]
-        st = {"revision": self.rev, "params": self.params, "obs": ids, "tracks": tracks, "episode": self.episode, "now": self.now,
+        st = {"revision": rev, "params": self.params, "obs": ids, "tracks": tracks, "episode": self.episode, "now": self.now,
               "count": [[k[0], k[1], v] for k, v in self.count.items()], "frames": {k: f["prov"] for k, f in self._frames.items()}, "stats": dict(self.stats), "me": self.me, "trail": dict(self.trail)}
         (p / "state.json").write_text(json.dumps(st, sort_keys=True, default=jsonable))
 
