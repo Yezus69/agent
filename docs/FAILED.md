@@ -115,7 +115,9 @@ Use READ_FIRST.md: revisiting requires a materially changed mechanism, condition
   (f5 Dyn walk-only, no harm sense) died 16 times in 24k ticks on its own route, independent of attempts, so run42's survival came
   from the contaminated CRL critic; the chain step reads the stake waypoint for thousands of body-ticks with the body > 900 u away
   (judged look-alike arrivals). A re-run needs a delivery that survives and arrives (the learner's own navigation, link 1) and a rule
-  in arrivals per body-hour after tick 24k. The clean store is archive-eligible; the hedge store is excluded. Earlier the same day:
+  in arrivals per body-hour after tick 24k. Final (17:48): all 16 deaths were enemy knockbacks; the old controller's similarity to the
+  stake exemplars is nearly flat across the course (0.36 near vs 0.30 far), so it does not sense the moment; Sol from strips called
+  look-alike posts "beside the stake" at 4,800-7,700 u; raised landings per attempt equal in all arms (0.08-0.10). The clean store is archive-eligible; the hedge store is excluded. Earlier the same day:
   the first launch crashed at 11/13 min on a clip bookkeeping bug and was misread as alive; the first version gated attempts on the
   chain step reaching the stake waypoint, which never happens (removed before the restart).
 - **Local VLM (Qwen3.6-35B) naming what the agent did, 300 own clips (10-24 15:06, runs/s5/naming/NAMING.md)** — withheld action precision 0.88 / outcome 0.90 by the

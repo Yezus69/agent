@@ -3,6 +3,18 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 17:49: pilot final (D; runs/s5/pilot/RESULT.md; branch s5-pilot 43ef295, not merged)
+Three measured defects beyond delivery: (a) the chain step sat at the stake waypoint with bodies 2,400-8,600 u away (look-alike
+confirmations of an earlier waypoint); (b) the old controller's time-to-goal similarity to the three stake exemplars is nearly
+flat across the course (0.36 within 900 u vs 0.29-0.31 far), so the attempt rate was ~one per 30-40 s everywhere and the agent
+does not sense the stake moment, the same finding as the JEPA latent's within-scene blindness; (c) all 16 clean deaths were
+enemy knockbacks (8 iron balls, 4-5 Bob-ombs, 2 water bombs, 1 Chomp), only 2 within 10 s of an attempt. Raised landings per
+attempt are the same in all arms (0.08-0.10), all on lifts and slopes > 2,000 u from the post. Sol's review from strips called
+three look-alike posts near the start "beside the stake" (4,800-7,700 u away), kept 2 pounds as exemplars and shortened the
+family (saved, not applied); on telemetry-chosen strips it named the lifts and slopes correctly as "not the stake". 11 Sol
+calls, meter unchanged. At run42's rate 20 bodies should have had ~4.5 arrivals by tick 24.8k; clean had 2 (p ~ 0.18). The
+tries mechanism on the old loop is not merged (C's loop has its own try field); the clean stores are archive-eligible.
+
 ## 2026-10-24 17:43: Astra round 16 on v3 folded (runs/s5/JEPA.md 17:42)
 The still-body term is invariance, not separation (gate it by within-scene triplets with ties as failures); the slow level must
 be an endpoint-anchored recurrent state over ordered pads, not a pooled average, supervised by the agent's own tracked landmark
