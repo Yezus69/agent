@@ -3,6 +3,17 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 15:33: Astra round 14 folded; reduced v2 is what B builds (runs/s5/JEPA.md 15:32)
+Dropped from v2: the hard self/world split (masks lose limbs and things behind Mario; contacts need joint dynamics), the
+camera-only invariance loss (the stick turns Mario before the camera follows), measured flow as an input (future leaks, absent in
+search), the surprise head and error-weighted sampling (error is not learnable uncertainty). Kept: temporal JEPA with inverse
+dynamics and SIGReg; a small predicted viewpoint block supervised by measured past image motion and excluded from achievement
+distance; event heads on own HUD readings and respawn transitions from hour one, as observation targets never rewards; goals as
+moments; the amortised policy actually distilled. Tests: relation across views >= 80% with camera-only false arrivals <= 5%;
+XP-chunk outcome ranking AUC >= 0.65; pre-event AUPRC >= 2x prevalence at 5/25 ticks, >= 50 events per type or unmeasured.
+Astra's odds by 24 h (live / passing H2): reduced v2 75% / 30%, flat 80% / 15%, full v2 50% / 20%. Six-hour cap from B's first
+real v2 step; one-body smoke by hour 8; H2 on new seeds after.
+
 ## 2026-10-24 15:28: JEPA v2, the papers' ideas adapted to our agent (runs/s5/JEPA.md v2; owner 15:20: ideas, not a spec)
 The idea kept: a representation in which the future is predictable from the action and nothing else, stacked over time scales,
 with planning in it as the policy. Why the recipe fails on SM64 from the screen: the following camera dominates pixel change so a
