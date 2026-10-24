@@ -172,7 +172,17 @@ def main():
     ap.add_argument("--luna-checks", default="arrive", help="which local-VLM decisions Luna confirms (arrive); the loop adds its own attempt and identify kinds")
     ap.add_argument("--timings", default="", help="comma-separated own chain.jsonl files that seed the chain's measured timings (re-entry, entry to each waypoint, time at each waypoint) when the run has none yet")
     ap.add_argument("--arm-restart", default="none", help="bodies (all|none|even|odd|b,b,..) that end a life unlikely to progress by the chain's restart program (stopping over own timings)")
+    ap.add_argument("--hands3d", default="", help="stub: the hands' per-tick 3-D window state (hands3d.Win beside the store, the 3-D goal term in the planner) from couch/agent/local3d.Stub; a real window stream implements local3d.Source later")
+    ap.add_argument("--atlas", default="", help="a directory of per-arm atlases (map3d.Map, loaded if present, saved every 5 min and at the end): keyframes from the --hands3d source, cuts, outcomes, places; a Player sees its arm's graph and panels and may answer with atlas kinds")
+    ap.add_argument("--arm3d", default="A", help="comma-separated arms repeated over the bodies: A atlas, J today's goal channel only, S the atlas with identity-shuffled places (seeded permutation at load) and moments")
+    ap.add_argument("--goal3d-log", type=int, default=0, help="1: write <run>/goal3d.jsonl and <run>/local3d.jsonl (with link3d rows) in the scripts/eval3d.py schema")
+    ap.add_argument("--goal-every", type=float, default=0.0, help="the matched goal schedule of runs/s5/PREREG_RUN3D.md: every this many seconds per body a remembered moment of its own, 30-120 s old on its current submap, issued through its arm's goal channel and held 20 s; 0 = off")
+    ap.add_argument("--goal3", default="", help="the 3-D goal term's weights (hands3d.Goal3); empty = <run>/goal3.pt if present, else a fresh model; saved to <run>/goal3.pt")
+    ap.add_argument("--goal3-term", type=int, default=0, help="1: the planner adds the learned 3-D goal term (hands3d.Term) for bodies with an atlas goal in the current window; off by default in every arm until a foreground-validation gate passes")
+    ap.add_argument("--goal3-fit", type=int, default=0, help="1: train the 3-D goal term beside play on the store's own window records (hands3d.Fit), whether or not the planner uses it")
     a = ap.parse_args()
+    if (a.atlas and not a.hands3d) or (a.goal3d_log and not a.atlas) or (a.hands3d and a.hands3d != "stub") or not set(a.arm3d.split(",")) <= {"A", "J", "S"}:
+        raise ValueError("--hands3d takes stub (a real window stream implements couch/agent/local3d.Source later); --atlas needs --hands3d, --goal3d-log needs --atlas; --arm3d takes A, J and S")
     if a.remap and a.rt:
         raise ValueError("--remap needs the lock-step fleet")
     if not set(a.crl_arms.split(",")) <= {"K", "S", "C", "P", "V", "W"}:
@@ -209,7 +219,7 @@ def main():
     buttons = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
     gpus = tuple(int(g) for g in a.gpus.split(","))
     env = RtFleet(a.envs, run / "sims", a.seed, tick_hz=a.hz, buttons=buttons, gpus=gpus) if a.rt else make(a.envs, run / "sims", a.seed, shards=min(8, a.envs), buttons=buttons, gpus=gpus)
-    s2 = route = ground = writer = outcome = verifier = loop = luna = None
+    s2 = route = ground = writer = outcome = verifier = loop = luna = hands3d = world = fit3 = g3 = None
     try:
         tokens = Tokens().to(dev)
         tokens.load_state_dict({k[7:]: v for k, v in torch.load(a.tokens, map_location="cpu", weights_only=False)["net"].items() if k.startswith("tokens.")})
@@ -325,6 +335,30 @@ def main():
         if a.remap:
             from couch.adapter.remap import Schedule
             env.remap = route.remap = Schedule(a.envs, round(a.remap * 10), {int(x) for x in a.remap_held.split(",") if x}, run, a.seed, route.t - 2, tuple(1 + buttons.index(b) for b in ("A", "B", "Z")))
+        if a.hands3d:
+            from couch.agent.hands3d import Fit, Goal3, Hands, Source as Rows
+            from couch.agent.local3d import Stub, World
+            from couch.agent.player import schema
+            if store is None:
+                raise ValueError("--hands3d needs --store 1")
+            arms3 = [x for x in a.arm3d.split(",") if x]
+            arms3 = [arms3[i % len(arms3)] for i in range(a.envs)]
+            ids = [f"{run.name}/{x}/i{i}/b{i}" for i, x in enumerate(arms3)]
+            if a.goal3_term or a.goal3_fit:
+                g3, p3 = Goal3(env.factors, scale=1.0, r=0.1).to(dev).eval(), Path(a.goal3) if a.goal3 else run / "goal3.pt"
+                if p3.exists():
+                    g3.load_state_dict(torch.load(p3, map_location=dev))
+            hands3d = Hands(store, g3 if a.goal3_term else None, None, Stub(a.envs, env.frame_hw, ids, env.factors))
+            if a.goal3_fit:
+                fit3 = Fit(g3, Rows(store, hands3d.win), dev)
+                if hands3d.term is not None:
+                    hands3d.term.lock = fit3.lock
+                fit3.start()
+            if a.atlas:
+                player = pointer if isinstance(pointer, Player) else getattr(pointer, "player", None)
+                world = World(run, a.envs, arms3, hands3d.source, a.atlas, ids, hands=hands3d, store=store, hz=a.hz or 10.0, every=a.goal_every, log=bool(a.goal3d_log), thinker=player is not None, seed=a.seed, dev=dev, fit=fit3)
+                if player is not None:
+                    player.atlas, player.schema = world, schema(player.buttons, True)
         crl = None
         if a.crl or a.xp or a.wm_policy:
             from couch.agent.scorer import Scorer
@@ -341,7 +375,7 @@ def main():
                          wm=wm, wpol=wpol, wpath=a.wm_policy or None, warm=bodies(a.arm_wm, a.envs) if wm is not None else None, wbeta=a.wm_beta)
         out = drive(env, run, a.minutes, tokens, foot, flow, dyn, pointer, labels, learner, seed=a.seed, film=a.film, hz=0.0 if a.rt else a.hz, watch=route, save=run / "dyn.pt" if a.learn and not a.study else None, still=bool(a.still),
                     store=store, reader=reader, study=study, ground=ground, dodge=bool(a.dodge), avoid=bool(a.avoid), samples=a.samples, support=a.support, afloat=tuple(b for b in a.afloat.split(",") if b), act=tuple(b for b in a.act.split(",") if b), eps=a.eps, jitter=a.jitter, sense=sense, keep=a.keep, fast=a.fast, student=student, starm=starm, device=a.device, outcome=outcome,
-                    verifier=verifier, ask_floor=a.ask_floor, tick0=route.t, crl=crl, luna=luna, ents=ents, loop=loop)
+                    verifier=verifier, ask_floor=a.ask_floor, tick0=route.t, crl=crl, luna=luna, ents=ents, loop=loop, hands3d=hands3d, world=world)
         if pointer is not None:
             earlier = json.loads((run / "answers.json").read_text()) if (run / "answers.json").exists() else []
             json.dump(earlier + pointer.answers, open(run / "answers.json", "w"), default=str)
@@ -352,6 +386,11 @@ def main():
         if route is not None:
             route.flush()
             route.save()
+        if fit3 is not None:
+            fit3.stop = True
+            fit3.join(30)
+        if g3 is not None:
+            torch.save(g3.state_dict(), run / "goal3.pt")
         env.close()
         if s2 is not None:
             s2.close()

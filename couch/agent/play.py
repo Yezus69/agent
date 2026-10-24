@@ -332,9 +332,11 @@ def fly(env, run, minutes, net, reward, novelty=None, learner=None, replay=None,
     return {"lives": lives, "ticks": tick}
 
 
-def outcome_log(run, store, rows, wm=None):
+def outcome_log(run, store, rows, wm=None, world=None):
     if not rows:
         return
+    if world is not None:
+        world.events(rows)
     with open(run / "events.jsonl", "a") as fh:
         for env, kind, bit, tick, back in rows:
             for x in (store, wm):
@@ -365,7 +367,7 @@ def outcomes(pointer, tick, sense=None):
 
 
 def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, store=None, reader=None, study=None, ground=None, dodge=False, avoid=False, support=0.0, afloat=(), eps=0.0, jitter=0, harm=None, sense=None, keep=0.0, fast=0, student=None, starm=None, device="cuda", outcome=None,
-          verifier=None, ask_floor=0.0, tick0=0, crl=None, luna=None, ents=None, loop=None, act=(), hands3d=None):
+          verifier=None, ask_floor=0.0, tick0=0, crl=None, luna=None, ents=None, loop=None, act=(), hands3d=None, world=None):
     from couch.agent.motor import Asks, Chunks, Planner, Program, Ring, onehot, subgoal
     run, dev, n = Path(run), torch.device(device), env.n
     run.mkdir(parents=True, exist_ok=True)
@@ -404,7 +406,8 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
     sides = ("left", "right", "top", "bottom")
     live = pointer is not None and not getattr(pointer, "instant", False)
     report = pointer.report if hasattr(pointer, "report") else (lambda i, what: None)
-    attempt = (lambda i, phrase, kind, secs=0.0: pointer.attempt(phrase, kind, secs, env=i)) if hasattr(pointer, "attempt") else (lambda i, phrase, kind, secs=0.0: None)
+    told = (lambda i, phrase, kind, secs=0.0: pointer.attempt(phrase, kind, secs, env=i)) if hasattr(pointer, "attempt") else (lambda i, phrase, kind, secs=0.0: None)
+    attempt = told if world is None else (lambda i, phrase, kind, secs=0.0: (world.attempt(i, phrase, kind), told(i, phrase, kind, secs)))
     same = pointer.same if hasattr(pointer, "same") else (lambda a, b: a == b)
     mtick, claims, dark, evt, flo = np.full(n, -10 ** 9), {}, np.zeros(n, int), np.full(n, -10 ** 9), np.full(n, -10 ** 9)
     watchfades = verifier is not None or bool(ask_floor)
@@ -483,7 +486,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                 prev = torch.as_tensor(hist.transpose(1, 0, 2), device=dev)
                 phys = torch.as_tensor(ahist.transpose(1, 0, 2), device=dev) if remap is not None else prev
                 ec = torch.as_tensor(np.asarray(ent0, np.float32)[..., EX:EY + 1] if ent0 is not None else np.zeros((n, 8, 2), np.float32), device=dev)
-                moved, vis = flow.carry(torch.cat([goal[:, None], asks.pts, gk.pts, haz, qpt[:, None], ec], 1), tok3[:, 1], tok3[:, 2], phys)
+                moved, vis = flow.carry(torch.cat([goal[:, None], asks.pts, gk.pts, haz, qpt[:, None], ec] + ([foot3[:, -2, None, :2]] if world is not None else []), 1), tok3[:, 1], tok3[:, 2], phys)
                 goal, haz, qpt, carried = moved[:, 0], moved[:, 601:609], moved[:, 609], moved[:, 610:618]
                 still_cam = ((moved[:, 1:301] - asks.pts).norm(dim=-1).mean(1) < 1.0).cpu().numpy()
                 calm = np.where(still_cam, calm + 1, 0)
@@ -504,6 +507,10 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     has[i], frame[i], lift[i], follow[i] = False, False, False, False
                     prog.arm(i, None)
                     stats["cuts"] += 1
+                if world is not None:
+                    world.done(d)
+                    world.step(tick, foot3[:, -1, :3].float().cpu().numpy(), (moved[:, -1] - foot3[:, -2, :2]).float().cpu().numpy(), ent, cuts | d,
+                               None if patches is None else patches.float().flatten(1, -2).mean(1).cpu().numpy(), frames, jp)
             if pointer is not None:
                 pointer.offer(jp)
                 pointer.tok3, pointer.foot3, pointer.frames = tok3, foot3, frames
@@ -524,7 +531,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     flo[hit] = pointer.asked[hit]
                     ready = ready & ~floor
                 outs = pointer(tick, ready)
-                outcome_log(run, store, outcomes(pointer, tick, sense), crl)
+                outcome_log(run, store, outcomes(pointer, tick, sense), crl, world)
                 pa = prog.active()
                 walking = has & ~follow & (edge < 0) & ~frame
                 for i in range(n):
@@ -542,10 +549,12 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         else:
                             held[i], heldat[i] = a, tick
                         outs[i] = None
+                if world is not None:
+                    world.due(tick, outs, held)
                 for i, a in enumerate(outs):
                     if a is None:
                         continue
-                    if live and cutat[i] > pointer.asked[i] and not (a[0] == "goal" and len(a) > 5 and a[5] in ("held", "lost")):
+                    if live and cutat[i] > pointer.asked[i] and a[0] not in ("atlas", "frame") and not (a[0] == "goal" and len(a) > 5 and a[5] in ("held", "lost")):
                         report(i, "the camera cut to a new view after the frames you saw, so that instruction was dropped; decide again")
                         stats["cuts"] += 1
                         continue
@@ -556,7 +565,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         with open(run / "arms.jsonl", "a") as fh:
                             fh.write(json.dumps({"env": int(i), "tick": tick, "arm": int(arm[i])}) + "\n")
                     old = intent[i]
-                    queue[i] = [x for x in (a[-1] if a[0] in ("goal", "edge", "program") and len(a) in (3, 4, 7) and isinstance(a[-1], list) else []) if isinstance(x, str) and x]
+                    queue[i] = [x for x in (a[-1] if a[0] in ("goal", "edge", "program", "atlas") and len(a) in (3, 4, 7) and isinstance(a[-1], list) else []) if isinstance(x, str) and x]
                     intent[i] = queue[i][0] if queue[i] else None
                     if outcome is not None and old != intent[i]:
                         outcome.boundary(i, tick, "replaced")
@@ -564,6 +573,11 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         attempt(i, old, "replaced")
                         attempt(i, intent[i], "tries")
                         iage[i] = 0
+                    if a[0] == "atlas":
+                        fr = world.take(i, a[1], tick, a[3] if len(a) > 3 else "thinker", len(a) > 3) if world is not None else None
+                        if fr is None:
+                            continue
+                        a = fr
                     if a[0] == "program":
                         prog.set(i, a[1], len(a) > 2 and a[2])
                         has[i], frame[i], lift[i], wasprog[i] = False, False, False, True
@@ -738,7 +752,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     with open(run / "sense.bin", "ab") as fh:
                         fh.write(np.stack([(sense.p * 255).byte().cpu().numpy(), (sense.risk[:, 2] * 255).clamp(0, 255).byte().cpu().numpy()], 1).tobytes())
                     dealt = (sev & DEALT) > 0
-                    outcome_log(run, store, [(int(i), "hit", HIT, tick, 0) for i in np.flatnonzero(hit)] + [(int(i), "dealt", DEALT, tick, 0) for i in np.flatnonzero(dealt)], crl)
+                    outcome_log(run, store, [(int(i), "hit", HIT, tick, 0) for i in np.flatnonzero(hit)] + [(int(i), "dealt", DEALT, tick, 0) for i in np.flatnonzero(dealt)], crl, world)
                     stats["dealt"] = sense.dealts
                     for i in np.flatnonzero(dealt):
                         if verifier is not None and getattr(pointer, "objective", "") and hasattr(pointer, "in_course") and pointer.in_course(i) and tick - mtick[i] >= 300:
@@ -776,7 +790,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         stats["verified"] += int(yes)
                         if yes and kind in ("star", "milestone") and isinstance(info, dict) and isinstance(info.get("tick"), int):
                             stats["milestones"] += 1
-                            outcome_log(run, store, [(int(i), "milestone", MILESTONE, tick, max(tick - info["tick"], 0))], crl)
+                            outcome_log(run, store, [(int(i), "milestone", MILESTONE, tick, max(tick - info["tick"], 0))], crl, world)
                         tlog("verdict", i, cid=str(cid), claim=kind, verdict=verdict, info=str(info)[:300])
                         if c is None:
                             continue
@@ -808,7 +822,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                             prog.set(i, a[1], a[2])
                             has[i], frame[i], lift[i], follow[i], edge[i], wasprog[i] = False, False, False, False, -1, True
                             stats["programs"] += 1
-                    outcome_log(run, store, [(int(i), "attempt_ok", ATTEMPT_OK, tick, int(back)) for i, back in loop.marks], crl)
+                    outcome_log(run, store, [(int(i), "attempt_ok", ATTEMPT_OK, tick, int(back)) for i, back in loop.marks], crl, world)
                     loop.marks.clear()
                     if crl is not None:
                         crl.fams = fams
@@ -890,6 +904,8 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                 wasprog &= prog.active()
                 if hands3d is not None:
                     hands3d.tick(tick, plan, has | hold, env)
+                if world is not None:
+                    world.after(plan)
                 if labels is not None:
                     labels.step(flow, tok3, phys, f, torch.as_tensor(new, device=dev), torch.as_tensor(d, device=dev))
                     if store is not None:
@@ -949,6 +965,8 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     row |= {"ent_" + k: v for k, v in ents.stats.items()}
                 if loop is not None:
                     row |= loop.stats()
+                if world is not None:
+                    row |= world.stats()
                 if ground is not None:
                     row |= ground.stats()
                 elif pointer is not None and hasattr(pointer, "s2"):
@@ -972,4 +990,6 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
             outcome.close()
         if loop is not None:
             loop.close()
+        if world is not None:
+            world.close()
     return {"ticks": tick, "start_tick": first_tick} | stats
