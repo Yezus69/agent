@@ -82,6 +82,12 @@ Use READ_FIRST.md: revisiting requires a materially changed mechanism, condition
   run41 holds at most 5-27 real views of the object among 1,705 judged boxes, so its 108 "yes" looks are mostly the judge's ~6% false-yes rate. Valid negative:
   a prototype cannot be seeded from a run whose bodies never reached the object; seeds need arrivals plus a second independent look.
 
+- **Global multi-body reconstruction with MASt3R-SfM, K frozen (T-B, 10-24 11:11-12:55, runs/s5/slam/sfm/TB.md)** — 1,500 run42 keyframes over 40 bodies: camera median
+  1,986 u, p95 6,258 u (coarse bar 600/1,200), registration 91.6%, 37% of cross-body links off by > 1,000 u, cameras collapse toward the scene centre; relocalisation
+  of run45/46 queries 56% at median 2,014 u, no better than the best-matching keyframe's camera. Root cause measured: MASt3R's pairwise 3-D does not fit this
+  rendering's true camera (12-14% of a pair's points agree at 4 px; rotation correlation 0.4). Valid negative for pretrained wide-baseline geometry on this
+  rendering; consecutive-frame tracking stays usable (calibrated MASt3R-SLAM 122 u per segment, runs/s5/slam/mast3r/calib/CALIB.md).
+
 ## Whole architectures (retired)
 - **RSSM "mind"** (July-Aug, weeks) — RSSM world model, imagination actor-critic, replay, self-imitation, place memory,
   novelty, savestate curricula. 5.23M decisions, 211k learner steps, 55k archive nodes: 0 stars, best sealed student 1/16

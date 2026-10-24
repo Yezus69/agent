@@ -3,6 +3,16 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 13:00: T-B failed; the honest map status (runs/s5/MAP3D.md 13:00; slam/sfm/TB.md; slam/mast3r/calib/CALIB.md)
+Global reconstruction with MASt3R-SfM and the true camera: median 1,986 u, 37% of cross-body links wrong, relocalisation 56% at
+2,014 u; root cause measured: the model's pairwise 3-D does not fit this rendering (12-14% of its own points agree at 4 px). What is
+true after seven measurements: pretrained wide-baseline geometry does not transfer to this flat-shaded world; consecutive-frame
+tracking with the true lens is accurate when it holds (122 u per segment, 77-109 u on some bodies) and fragments on grass; place
+recognition works for exact re-views. A global metric map from these priors is not achievable today; a locally metric, globally
+topological spatial memory is (P2/P4/P5/P6 + launcher integration exist; the calibrated tracker replaces the stub as the patch
+source). A real global map from frames alone needs geometry LEARNED on this rendering from own video (self-supervised depth + ego-
+motion with the known K); Astra round 9 asked whether to start it now. Nothing runs on the fleet.
+
 ## 2026-10-24 11:40: launcher integration merged (s4-int b7a8d6d, 523 tests; runs/s5/integrate/SMOKE.md)
 scripts/drive.py: --atlas <dir> (one map per arm), --arm3d A,J,S per body, --hands3d stub (tests/smoke only; a real source plugs
 into couch/agent/local3d.py Source), --goal3d-log 1 (eval3d schemas), --goal-every <s> (the matched remembered-goal schedule),
