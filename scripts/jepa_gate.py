@@ -9,6 +9,7 @@ import torch
 
 from couch.agent.archive import Archive, stores
 from couch.agent.learn import Learner
+from couch.agent.policy import Pad
 from couch.agent.wm import EV, HOR, Feed, blocks, events, padvec
 
 HORIZONS, HIST, N, BOOT, NEAR = (10, 20, 50), 150, 1000, 1000, 10
@@ -220,6 +221,22 @@ def score_relation(model, feed, ar, dev, rng, hitp):
     return out
 
 
+@torch.no_grad()
+def agreement(lr, w, dev, n=256):
+    z, pad = w["z"][:n].to(dev), w["pad"][:n].to(dev)
+    b = torch.arange(len(z), device=dev)
+    h = torch.tensor(lr.horizons, device=dev)[b % len(lr.horizons)]
+    t = torch.full_like(b, HIST - 1)
+    with lr.amp():
+        zt, g, best = (torch.cat(x) for x in zip(*(lr.targets(z, pad, b[i:i + 32], t[i:i + 32], h[i:i + 32]) for i in range(0, len(b), 32))))
+        mode = Pad(lr.policy(zt, g, h)[:, 0]).mode()
+    lp = pad[b, t]
+    prior = Pad(probs=lr.prior.expand(len(b), -1)).mode()
+    f = lambda x, y: round(float((x == y).float().mean()), 4)
+    return {"states": len(b), "horizons": list(lr.horizons), "plan": list(lr.plan), "policy_vs_planner_stick": f(mode[:, 0], best[:, 0]), "policy_vs_planner_btn": f(mode[:, 1:], best[:, 1:]),
+            "prior_mode_vs_planner_stick": f(prior[:, 0], best[:, 0]), "prior_mode_vs_planner_btn": f(prior[:, 1:], best[:, 1:]), "logged_vs_planner_stick": f(lp[:, 0], best[:, 0]), "policy_vs_logged_stick": f(mode[:, 0], lp[:, 0])}
+
+
 def collapse(z):
     f = z.flatten(0, 1).float()
     f = f[torch.randperm(len(f))[:20000]]
@@ -289,6 +306,7 @@ def main():
                    "auc_place_latent": round(auc((model.place(ze) - model.place(tgt)).pow(2).sum(-1).numpy(), (model.place(zs) - model.place(tgt)).pow(2).sum(-1).numpy()), 4),
                    "identical_pads": round(float((sh == x["pad"]).all(-1).all(-1).float().mean()), 4), "pass": bool(A >= 0.65 and ci[0] > 0.55)}
     res["ii_xp_discrimination"] = disc
+    res["policy_agreement"] = agreement(lr, w, dev)
     res["iii_events"] = score_events(model, feed, ar, dev, rng, a.neg)
     res["hit_calibration"] = hitp
     res["i_relation"] = score_relation(model, feed, ar, dev, rng, hitp)
