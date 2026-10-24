@@ -46,6 +46,12 @@ Use READ_FIRST.md: revisiting requires a materially changed mechanism, condition
   deterministic (37/38 repeat agreement); the thinker diagnoses correctly when its evidence holds the real place and reinforces the look-alike when it does
   not. Invalid by label; the finding (the map is corrupted at the source) stands.
 
+- **Time-to-place reach head as a far navigation value (G-B)** (10-24 06:00, runs/s5/nav_gateB/GATE_B.md, f5 Dyn fine-tuned 30 min on reach loss, 387 arrivals) —
+  held-out Spearman 0.42 (bar 0.5), pairwise 0.625 (bar 0.7), action-shuffled twin 0.40 (rankings nearly action-indifferent, as on 10-16), signal only within
+  60 s of arrival; judge-based arrival labels are late and inconsistent. Valid negative for a FAR time-to-place value from single-trajectory hindsight;
+  next-view goals 5-20 s away and action discrimination (M-2) untested. Own-recognition arrival per remembered view passes 0.95 precision at 0.59 recall
+  (nav_gateA2/GATE_A2.md) while per waypoint id it fails (one id = several places; permanent chain skips).
+
 ## Whole architectures (retired)
 - **RSSM "mind"** (July-Aug, weeks) — RSSM world model, imagination actor-critic, replay, self-imitation, place memory,
   novelty, savestate curricula. 5.23M decisions, 211k learner steps, 55k archive nodes: 0 stars, best sealed student 1/16
