@@ -3,6 +3,11 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 17:51: clean-store list of record = runs/s5/learner/CLEAN_STORES.json (13 stores, 732k rows); Archive reads it (s4-int bd19a3b)
+The Archive's hard-coded list (11 stores) and the json (8) disagreed; runs/s4/gbR, gbN and n1 are S4 natural chain runs from
+power-on on the strict binary with no placed starts (checked), added to the json with the two clean pilot stores; the hedge
+stores stay excluded. v2 trained on 11 of the 13, all natural, so its gate stands; v3 trains on all 13.
+
 ## 2026-10-24 17:49: pilot final (D; runs/s5/pilot/RESULT.md; branch s5-pilot 43ef295, not merged)
 Three measured defects beyond delivery: (a) the chain step sat at the stake waypoint with bodies 2,400-8,600 u away (look-alike
 confirmations of an earlier waypoint); (b) the old controller's time-to-goal similarity to the three stake exemplars is nearly
