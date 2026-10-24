@@ -3,6 +3,14 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 13:15: two bounded moves (Astra round 9; MAP3D.md 13:15)
+Running: (1) adapt MASt3R's descriptor head on tracks mined from own video (image-only checks), reconstruct by fixed-K
+triangulation + bundle adjustment; 4-h cap on cuda:1; gate vs the unchanged calibrated tracker and a shuffled twin (breaks -50%,
+coverage >= 95%, 1-s errors -20%, reprojection <= 2 px); odds 35% local, < 20% coarse global. (2) the launcher's cross-patch goal
+delivery (place-level route over traversals -> next place's keyframe as the frame goal; own-recognition hops; 3-D term off), with a
+6-body smoke that must show real cross-patch trials; then the pre-registered navigation run (runs/s5/PREREG_RUN3D.md). Nothing on
+the fleet beyond smokes.
+
 ## 2026-10-24 13:00: T-B failed; the honest map status (runs/s5/MAP3D.md 13:00; slam/sfm/TB.md; slam/mast3r/calib/CALIB.md)
 Global reconstruction with MASt3R-SfM and the true camera: median 1,986 u, 37% of cross-body links wrong, relocalisation 56% at
 2,014 u; root cause measured: the model's pairwise 3-D does not fit this rendering (12-14% of its own points agree at 4 px). What is
