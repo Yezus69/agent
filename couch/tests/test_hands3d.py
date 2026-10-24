@@ -7,7 +7,7 @@ import torch
 
 from couch.agent.hands3d import (CAPTURE, ENTITY, HISTORY, HZ, MEASURED, POINT, STATE, Data, Fit, Goal3, Hands, Source, Term, Win, app, blank, bound, evaluate, fit_step,
                                  label, precommitted, rank, reached, sc, scales, wdtype)
-from couch.agent.motor import HIT, Chunks, Dyn, Labels, Planner, Store
+from couch.agent.motor import HIT, H, Chunks, Dyn, Labels, Planner, Store
 
 FACT = [25] + [2] * 8
 
@@ -357,3 +357,33 @@ def test_precommitted_decisions_are_scored_by_own_sensed_arrival_within_the_wind
     assert ok.tolist() == [True, False, True] and known.tolist() == [True, True, True]
     ok, known = reached(w, flag, ev, sel[np.argsort(sel["row"])], r=1e-6, lim=np.inf)
     assert ok.tolist() == [False, False, False] and known.tolist() == [True, True, False]
+
+
+def test_drive_adds_the_3d_term_to_its_planner_call_and_records_one_window_state_per_tick(tmp_path, monkeypatch):
+    from couch.agent import play
+    from couch.tests.test_play_permissions import Dyn as Fixed, Refresh
+    from couch.tests.test_play_post import Env, Eyes, Flow, Foot, Tokens
+    monkeypatch.setattr(play, "Eyes", Eyes)
+
+    class Rec:
+        def __init__(self, cost):
+            self.cost, self.calls, self.ticks = cost, [], []
+
+        def term(self, idx, tok3, prev, foot3, futs, price):
+            self.calls.append((list(idx), tuple(futs.shape), price))
+            return self.cost(futs)
+
+        def tick(self, tick, plan, planned, env):
+            self.ticks.append((tick, planned.copy(), [b is not None for b in plan.best]))
+
+    sent = []
+    for k, h in enumerate((None, Rec(lambda f: torch.zeros(f.shape[:2])), Rec(lambda f: torch.where(torch.arange(f.shape[1]) == f.shape[1] - 2, 1e6, 0.0).expand(f.shape[0], -1)))):
+        run = tmp_path / str(k)
+        run.mkdir()
+        env = Env(run, 2, 6)
+        play.drive(env, run, 1, Tokens(), Foot(), Flow(), Fixed(), loop=Refresh("goal"), device="cpu", film=0, samples=16, hands3d=h)
+        sent.append(np.stack(env.sent))
+        if h is not None:
+            assert len(h.calls) == len(h.ticks) >= 3 and all(c == ([0, 1], (2, 16, H, len(FACT)), 3.0) for c in h.calls)
+            assert all(p.all() and all(b) for _, p, b in h.ticks) and [t for t, _, _ in h.ticks] == sorted(set(t for t, _, _ in h.ticks))
+    assert np.array_equal(sent[0], sent[1]) and not np.array_equal(sent[0], sent[2])

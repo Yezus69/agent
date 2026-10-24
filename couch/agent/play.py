@@ -842,7 +842,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     with lock, torch.no_grad():
                         fr = frame[idx] & ~lift[idx]
                         new[idx] = plan(dyn, idx, tok3[idx], prev[idx], foot3[idx], aim[idx], psi[idx] if fr.any() else None, fr, gtok[idx], gfoot[idx], np.where(hold[idx, None], False, use[idx]),
-                                        haz=(haz[idx], keep[idx]) if keep is not None else None, hold=hold[idx], risk=risk, goal3=None if hands3d is None else hands3d.term)
+                                        haz=(haz[idx], keep[idx]) if keep is not None else None, hold=hold[idx], risk=risk, **({} if hands3d is None else {"goal3": hands3d.term}))
                     stats["plans"] += len(idx)
                 if pointer is not None and live:
                     new[idle & ~hold] = start
