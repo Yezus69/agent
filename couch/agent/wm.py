@@ -127,7 +127,7 @@ class Layer(nn.Module):
         return x + b2 * self.ff(self.n2(x) * (1 + g2) + s2), kv
 
 
-EV, HOR, QUIET, HOLD, VIEW = ("band", "lives", "coins", "stars", "term"), (5, 25), 10, 3, 16
+EV, HOR, QUIET, HOLD, VIEW = ("health", "lives", "coins", "stars", "term"), (5, 25), 10, 3, 16
 CAMSCALE = torch.tensor([8.0, 4.0, 1.5])
 
 
@@ -145,7 +145,7 @@ def events(hud, term, hor=HOR):
     for j in range(1, HOLD):
         hold &= (shift(h, j, -2) == h) & (shift(h, -1 - j, -3) == pv)
     raw = ok & (h != pv)
-    hit = torch.stack([raw[..., 0], ok[..., 1] & (h[..., 1] < pv[..., 1]), ok[..., 2] & (h[..., 2] > pv[..., 2]), ok[..., 3] & (h[..., 3] > pv[..., 3])], -1) & hold
+    hit = torch.stack([ok[..., 0] & (h[..., 0] < pv[..., 0]), ok[..., 1] & (h[..., 1] < pv[..., 1]), ok[..., 2] & (h[..., 2] > pv[..., 2]), ok[..., 3] & (h[..., 3] > pv[..., 3])], -1) & hold
     tm = shift(term.bool(), -1, False)
     on = torch.cat([hit, tm[..., None]], -1)
     anyc = torch.cat([raw, tm[..., None]], -1).long()
@@ -308,7 +308,11 @@ class Feed:
         for i in range(L):
             out[i] = np.frombuffer(os.pread(self.fd[s], 19200, ((t + i) * run.n + b) * 19200), np.int8).reshape(15, 20, 64)
         r = np.arange(t, t + L)
-        return out, np.asarray(run.v["pad"][t:t + L, b], np.int64), self.cam(s, t, b, L), run.hud(r, b), run.term[r, b]
+        hud = run.hud(r, b)
+        if run.v.get("count") is not None:
+            c = np.asarray(run.v["count"][r, b, 3]).astype(np.int16)
+            hud[:, 0] = np.where((hud[:, 0] < 0) & (r < run.since) & (c >= 0), c, hud[:, 0])
+        return out, np.asarray(run.v["pad"][t:t + L, b], np.int64), self.cam(s, t, b, L), hud, run.term[r, b]
 
     def read(self, key, L):
         cols = zip(*self.pool.map(lambda x: self.one(int(x[0]), int(x[1]), int(x[2]), L), key))

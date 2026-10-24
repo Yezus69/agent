@@ -246,7 +246,7 @@ def test_event_labels_onsets_masks_and_no_post_event_leak():
     assert y[0, 42, st, 0] == 0
     assert y[0, 46, tm, 0] == 1 and y[0, 45, tm, 0] == 0
     assert not m[0, 30:41, c].any() and not m[0, 40:51, l].any() and not m[0, :10].any() and not m[0, 20:32, l].any() and m[0, 35, l, 0] and m[0, 15, l, 1]
-    assert not m[0, :, EV.index("band")].any()
+    assert not m[0, :, EV.index("health")].any()
     assert not m[0, T - 5:, :, 0].any() and not m[0, T - 25:, :, 1].any()
 
 
