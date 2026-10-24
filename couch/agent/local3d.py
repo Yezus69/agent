@@ -184,7 +184,7 @@ class World:
             fh.write(json.dumps({"kind": kind, "env": int(i), "tick": int(self.tick)} | kw, default=str) + "\n")
 
     def step(self, tick, feet, shift, ents, cut, desc=None, rgb=None, jpgs=None):
-        self.tick = tick
+        self.tick, got = tick, time.time()
         self.busy[(self.busy >= 0) & (tick - self.busy >= self.horizon)] = -1
         self.src.step(tick, feet, shift, ents, cut, desc, rgb)
         for i in np.flatnonzero(cut):
@@ -207,7 +207,7 @@ class World:
                                            cam=None if c is None else np.asarray(c).tolist(), self=None if rec["status"][i] == UNKNOWN else rec["xyz"][i].tolist(),
                                            ents={str(int(e)): x.tolist() for e, x, s in zip(rec["eid"][i], rec["exyz"][i], rec["estatus"][i]) if e >= 0 and s},
                                            goal=None if g is None or self.aimw[i] is None else {"trial": g["trial"], "xyz": self.aimw[i].tolist()},
-                                           times={"capture": None, "publish": float(rec["t"][i, 1]), "decision": time.time()}))
+                                           times={"capture": got, "publish": float(rec["t"][i, 1]), "decision": time.time()}))
         if time.time() - self.saved >= self.save_every:
             self.save()
 
