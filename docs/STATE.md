@@ -3,6 +3,12 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 17:43: Astra round 16 on v3 folded (runs/s5/JEPA.md 17:42)
+The still-body term is invariance, not separation (gate it by within-scene triplets with ties as failures); the slow level must
+be an endpoint-anchored recurrent state over ordered pads, not a pooled average, supervised by the agent's own tracked landmark
+displacement; chunk candidates yes, compulsory completion no. 19:30 read = geometry + matched frozen smokes (v3 / v2 / shuffled,
+same chunk planner); v3 to H2 only on better place discrimination and live gains over both controls; else H2 on v2. Odds ~10%.
+
 ## 2026-10-24 17:41: the stake pilot stopped under its rule at 60 min (D, 17:39); the joint smoke rerun is null (E)
 Pilot: 0 attempts within 300 u of the post (rule: 10 per fleet-hour). No carrier delivered: clean 2 lives within 900 u (0.4 and
 0.9 s, one died there), hedge 0; the rule fired at ~24.7k ticks per body while run42's first body within 600 u came at ~24k, so
