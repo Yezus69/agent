@@ -3,6 +3,13 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 15:35: clean harm sense (runs/s5/harm/HARM.md): health band reader usable, death bit not
+Own-judge labels only (400 calls): damage precision 1.00 / recall 0.89 held-out but only underwater drain was covered; death
+recall 0.29 (15 judged deaths in all); the HEALTH BAND reader is 0.956 accurate (within one wedge on 80% of 307k ticks), 0.61 ms
+per tick for 40 bodies. For ONE LEARNER the stakes are the HUD readings themselves (health band, lives digit) as observations the
+model predicts: damage = the band drops, death = the lives digit drops (51/51 in run43 by the pixel rule), no judge in the loop.
+hurt8 and its decoder stay retired.
+
 ## 2026-10-24 15:25: ONE LEARNER spec written (runs/s5/ONE_LEARNER_SPEC.md); Astra round 11 in, round 12 pending
 Astra round 11: a defensible direction, currently a recombination; the missing commitment is an actor that improves through
 bootstrapped goal values on successes AND failures with retention; captions are semantic abstraction over reached-state hindsight,
