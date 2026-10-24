@@ -273,14 +273,17 @@ class Feed:
     def __init__(self, archive, hist=150, threads=32, camdir=CAMDIR):
         self.ar, self.hist, self.lock, self.cursor, self.camdir = archive, hist, threading.Lock(), 0, camdir
         self.fd = [os.open(r.root / "tok.bin", os.O_RDONLY) for r in archive.runs]
-        self.cams, self.evs = [None] * len(archive.runs), [None] * len(archive.runs)
+        self.cams, self.evs, self.drawn = [None] * len(archive.runs), [None] * len(archive.runs), {}
         self.pool = ThreadPoolExecutor(threads)
 
     def keys(self, batch, L, split="train", recent=None):
         recent = np.arange(batch) < batch // 2 if recent is None else recent
         with self.lock:
             self.cursor += batch
-            return np.array([self.ar.window(L, bool(recent[i]), split) for i in range(batch)], np.int64).reshape(batch, 3)
+            k = np.array([self.ar.window(L, bool(recent[i]), split) for i in range(batch)], np.int64).reshape(batch, 3)
+            for s in k[:, 0]:
+                self.drawn[int(s)] = self.drawn.get(int(s), 0) + 1
+            return k
 
     def cam(self, s, t, b, L):
         run, c = self.ar.runs[s], self.cams[s]

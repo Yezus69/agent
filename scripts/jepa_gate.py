@@ -279,7 +279,7 @@ def main():
     model = lr.model.eval()
     ar = Archive(stores(), seed=a.seed)
     feed = Feed(ar, HIST)
-    hitp = lr.calibrate(feed.sample(32, 50))
+    hitp = lr.calibrate(feed)
     model.eval()
     res = {"ckpt": a.ckpt, "step": st.get("step"), "split": "Archive held bodies (b % 6 == 5) of every clean store", "horizons": HORIZONS, "hist": HIST, "view_dims": model.v}
     W = feed.keys(a.n, L, "held", np.zeros(a.n, bool))

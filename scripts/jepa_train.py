@@ -54,7 +54,7 @@ def main():
             log.write(json.dumps(m) + "\n")
             log.flush()
         if time.time() - last > a.save_min * 60:
-            lr.calibrate(data.sample(a.batch, a.seq))
+            lr.calibrate(val)
             lr.save(ck)
             torch.save(lr.state_dict(), out / f"ckpt_{lr.n:07d}.pt")
             last = time.time()

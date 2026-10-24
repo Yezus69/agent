@@ -5,7 +5,7 @@ import torch
 import torch.nn.functional as F
 
 from couch.agent.archive import Archive
-from couch.agent.learn import Learner, load
+from couch.agent.learn import Learner, calibrate, load
 from couch.agent.policy import PRIOR, Pad, Policy, cem, explore
 from couch.agent.wm import EV, FACT, NEUTRAL, TICK, Feed, Model, SIGReg, blocks, events
 
@@ -132,8 +132,8 @@ def test_policy_distills_planted_targets():
     assert (m[:, 0] == plan[:, 0, 0]).float().mean() > 0.95 and (m[:, 1] == plan[:, 0, 1]).float().mean() > 0.95
 
 
-def feed(root, hist=6, seed=0):
-    return Feed(Archive([root], settle=0, seed=seed, held=lambda r, b: b == 2), hist, threads=4)
+def feed(root, hist=6, seed=0, held=lambda r, b: b == 2):
+    return Feed(Archive([root], settle=0, seed=seed, held=held), hist, threads=4)
 
 
 def test_feed_windows_never_cross_a_cut_or_the_split(tmp_path):
@@ -180,8 +180,8 @@ def test_save_resume_identical(tmp_path):
 
 def test_agent_facade(tmp_path):
     torch.manual_seed(0)
-    ag = load("init", 3, FACT, "cpu", **TINY)
-    assert ag.level == 0.5
+    ag = load("init", 3, FACT, "cpu", plan=False, **TINY)
+    assert ag.level > 1
     tok, thumb, hud = toks(1, 3)[0], torch.zeros(3, 72, 96, 3, dtype=torch.uint8), torch.full((3, 4), -1, dtype=torch.int16)
     first = torch.tensor([True, True, True])
     for i in range(3):
@@ -189,11 +189,11 @@ def test_agent_facade(tmp_path):
         first = torch.tensor([False, i == 1, False])
     assert z.shape == (3, 32) and h["len"].tolist() == [3, 1, 3] and (h["a"][1, -1] == torch.tensor(NEUTRAL)).all()
     err = ag.err
-    assert np.array_equal(err, ag.stats()["err"], equal_nan=True) and ag.moment == (-20, -10, 0, 10, 20)
+    assert abs(ag.stats()["err_mean"] - float(np.nanmean(err))) < 1e-4 and ag.moment == (-20, -10, 0, 10, 20)
     assert err.shape == (3,) and err.dtype == np.float32 and np.isnan(err[1]) and np.isfinite(err[[0, 2]]).all()
-    ag2 = load("init", 1, FACT, "cpu", **TINY)
+    ag2 = load("init", 1, FACT, "cpu", plan=False, **TINY)
     ag2.observe(tok[:1], thumb[:1], hud[:1], pads(1, 1)[:, 0], torch.tensor([True]))
-    assert np.isnan(ag2.stats()["err"]).all()
+    assert np.isnan(ag2.err).all() and ag2.stats()["err_mean"] is None
     g = ag.encode_goal(tok[:2], thumb[:2], hud[:2])
     m = ag.encode_goal(toks(2, 5))
     assert g.shape == (2, 16) and m.shape == (2, 16)
@@ -204,11 +204,41 @@ def test_agent_facade(tmp_path):
     p = ag.hit(h, z, goal)
     assert p.shape == (3,) and ((p > 0) & (p < 1)).all()
     ag.save(tmp_path / "a.pt")
-    ag2 = load(tmp_path / "a.pt", 3, FACT, "cpu")
+    ag2 = load(tmp_path / "a.pt", 3, FACT, "cpu", plan=False)
     assert torch.allclose(ag2.act(h, z, goal, torch.tensor([20, 50, 0])).probs, d.probs)
-    ag.plan = True
-    dp = ag.act(h, z, goal, torch.tensor([20, 50, 0]), horizon=2)
-    assert dp.probs.shape == (3, TICK) and torch.allclose(dp.probs[2], PRIOR)
+    json.dumps(ag.stats())
+    with ag.lock:
+        ag.observe(tok, thumb, hud, pads(3, 1)[:, 0], torch.zeros(3, dtype=torch.bool))
+
+
+def test_planner_thread_feeds_act_without_blocking():
+    torch.manual_seed(0)
+    ag = load("init", 2, FACT, "cpu", horizon=4, hz=50.0, search=(8, 2, 1), **TINY)
+    tok, thumb, hud = toks(1, 2)[0], torch.zeros(2, 72, 96, 3, dtype=torch.uint8), torch.full((2, 4), -1, dtype=torch.int16)
+    first = torch.ones(2, dtype=torch.bool)
+    for _ in range(3):
+        h, z = ag.observe(tok, thumb, hud, pads(2, 1)[:, 0], first)
+        first[:] = False
+    goal = ag.encode_goal(tok)
+    d = ag.act(h, z, goal, torch.tensor([30, 0]))
+    import time
+    for _ in range(400):
+        if ag.stats()["plans"] > 0:
+            break
+        time.sleep(0.01)
+    h, z = ag.observe(tok, thumb, hud, d.sample(), first)
+    d = ag.act(h, z, goal, torch.tensor([30, 0]))
+    st = ag.stats()
+    ag.stop()
+    assert st["plans"] > 0 and st["planning"] and st["plan_age_p50"] is not None and "plan_error" not in st
+    assert d.probs[0].max() >= 0.9 and torch.allclose(d.probs[1], PRIOR)
+    json.dumps(st)
+
+
+def test_hit_calibration_on_held_bodies(tmp_path):
+    d = feed(store(tmp_path / "s", R=120), hist=20, held=lambda r, b: b >= 1)
+    hp = calibrate(Model(**TINY), d, n=32)
+    assert set(hp) >= {"a", "b", "level", "tau", "same_moment_rate", "separable"} and (hp["level"] == 0.5) == hp["separable"]
 
 
 def test_learner_thread_trains_and_swaps(tmp_path):
