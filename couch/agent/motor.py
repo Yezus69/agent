@@ -265,7 +265,7 @@ class Planner:
         self.eps, self.commit, self.left, self.rng, self.forced = eps, commit, np.zeros(n, int), np.random.default_rng(seed + 29), []
         self.outcome = self.score = None
 
-    def __call__(self, dyn, idx, tok3, prev, foot3, goals, psi=None, frame=None, tokg=None, footg=None, allow=None, haz=None, hold=None, risk=None, eps=None):
+    def __call__(self, dyn, idx, tok3, prev, foot3, goals, psi=None, frame=None, tokg=None, footg=None, allow=None, haz=None, hold=None, risk=None, eps=None, goal3=None):
         dev = goals.device
         futs = self.chunks.gseq(len(idx), self.samples, dev) if self.score is None else self.score.pool(self, idx, foot3, goals, allow, tok3, prev)
         for j, i in enumerate(idx):
@@ -300,6 +300,8 @@ class Planner:
             d[:, -1] = torch.where(warm, d[:, -1] - self.keep, d[:, -1])
         if self.score is not None:
             d = self.score.cost(idx, tok3, prev, foot3, futs, d, goals)
+        if goal3 is not None:
+            d = d + goal3(idx, tok3, prev, foot3, futs, self.cost)
         b = d.argmin(-1)
         if self.outcome is not None:
             b = self.outcome.choose(idx, futs, d, pred, sup if sup is not None else torch.ones_like(pred[..., 0]), foot3[:, -1], goals)
@@ -682,6 +684,7 @@ class Store:
                     fh.truncate(self.rows * size[c])
         self.fh = {c: open(self.file(c), "ab") for c in self.cols}
         self.fd, self.hist = {c: os.open(self.file(c), os.O_RDWR) for c in self.MARK}, collections.deque(maxlen=5 * BACK)
+        self.ext = []
 
     def file(self, c):
         return self.root / self.FILE.get(c, f"{c}.bin")
@@ -698,6 +701,8 @@ class Store:
         for f in self.fh.values():
             f.flush()
         self.rows += 1
+        for x in self.ext:
+            x.added(cols)
 
     def mark(self, i, back, bit, col="ev"):
         back, q = max(int(back), 0), self.q[col]
@@ -742,6 +747,8 @@ class Store:
             f.close()
         for fd in self.fd.values():
             os.close(fd)
+        for x in self.ext:
+            x.close()
 
 
 class Study(threading.Thread):
