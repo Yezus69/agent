@@ -1215,6 +1215,9 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
             for i in ([int(b)] if not isinstance(b, str) else [int(x) for x in rng.permutation(n) if not has[x]]):
                 if not 0 <= i < n:
                     continue
+                if gid[i] is not None and gsrc[i] == "schedule" and c.get("source") != "schedule":
+                    stats["kept_schedule"] += 1
+                    continue
                 if not has[i] and room <= 0:
                     stats["capped"] += 1
                     jlog("goals.jsonl", {"kind": "capped", "body": i, "tick": tick, "goal": str(c.get("goal")), "source": c.get("source", "file")})
@@ -1358,7 +1361,7 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
                 last, f = time.time(), np.asarray(ftp)
                 r = {"minutes": round((last - t0) / 60, 1), "tick": tick, "start_tick": tick0, "tps": round((tick - tick0) * n / (last - t0), 1), "ftp_p50": round(float(np.percentile(f, 50)), 2), "ftp_p99": round(float(np.percentile(f, 99)), 2),
                      "ftp_max": round(float(f.max()), 2), "misses": int((f > MISS).sum()), "timed": len(f), "commanded": round(stats["commanded"] / max(1, stats["ticks"]), 4), "uncommanded": round(1 - stats["commanded"] / max(1, stats["ticks"]), 4),
-                     "presses": dict(zip(names or map(str, range(len(presses))), presses.tolist())), "executed": dict(zip(names or map(str, range(len(applied))), applied.tolist())), "sticks_used": int((sticks > 0).sum()), "vram_gb": round(torch.cuda.max_memory_allocated(dev) / 2 ** 30, 2) if dev.type == "cuda" else 0.0}
+                     "presses": dict(zip(names or map(str, range(len(presses))), presses.tolist())), "executed": dict(zip(names or map(str, range(len(applied))), applied.tolist())), "sticks_used": int((sticks > 0).sum()), "vram_gb": round(torch.cuda.max_memory_allocated(dev) / 2 ** 30, 2) if dev.type == "cuda" else 0.0, "vram_reserved_gb": round(torch.cuda.max_memory_reserved(dev) / 2 ** 30, 2) if dev.type == "cuda" else 0.0}
                 r |= {k: v for k, v in stats.items() if k not in ("commanded", "ticks")} | ({"rt_latency_p99": round(float(np.percentile(rtl, 99)), 2)} if rtl else {})
                 r |= {f"{k}_{q}": round(float(np.percentile(v, q) if q != "max" else np.max(v)), 2) for k, v in lat.items() if v for q in (50, 95, 99, "max")}
                 r |= {"cap_misses": int((np.asarray(lat["cap"]) > MISS).sum())} if lat["cap"] else {}

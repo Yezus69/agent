@@ -306,7 +306,7 @@ def cmd_plan(a):
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     Path(a.out).write_text("".join(json.dumps(c) + "\n" for c in out))
     per = collections.Counter(c["name"] for c in out)
-    return {"cmd": "plan", "commands": len(out), "per_goal": dict(per), "out": a.out}, f"wrote {len(out)} commands to {a.out}: {dict(per)}\nlaunch: copy it to <eval run>/commands.jsonl, then scripts/drive.py --run <eval run> --envs {n} --seed <held-out> --minutes {a.minutes:g} --learner <ckpt> --frozen 1 --share {1.0 if a.bodies == 'all' else 0.5} --point <0|1> --gpus 0 --device cuda:0" + (" --goal-sets " + a.sets if a.mode == "sets" else "")
+    return {"cmd": "plan", "commands": len(out), "per_goal": dict(per), "out": a.out}, f"wrote {len(out)} commands to {a.out}: {dict(per)}\nlaunch: copy it to <eval run>/commands.jsonl, then scripts/drive.py --run <eval run> --envs {n} --seed <held-out> --minutes {a.minutes:g} --learner <ckpt> --frozen 1 --share 1 --point {0 if a.bodies == 'all' else 1} --gpus 0 --device cuda:0" + (" --goal-sets " + a.sets if a.mode == "sets" else "")
 
 
 def load_sets(spec):
