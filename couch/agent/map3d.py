@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
+import torch
 
 HARM = ("hit", "death", "fall", "drown")
 OUTCOMES = HARM + ("success", "attempt", "arrival")
@@ -174,46 +175,229 @@ def upward(Ms, roll):
     return unit(np.linalg.solve(X.T @ X / len(X) + roll * np.eye(3), b))
 
 
-@dataclass
+OFF, MASK = 1 << 20, (1 << 21) - 1
+FIELDS = ("code", "pi", "slot", "c", "q", "nb", "rgb", "hr", "u")
+STATS = ("code", "w", "n", "nk", "q", "nrm", "rgb", "wrgb", "unc", "best")
+
+
+def encode(c):
+    if len(c) and np.abs(c).max() >= OFF:
+        raise ValueError("scene extent exceeds the voxel code range")
+    c = c + OFF
+    return (c[:, 0] << 42) | (c[:, 1] << 21) | c[:, 2]
+
+
+def decode(k):
+    return np.stack([(k >> 42) - OFF, ((k >> 21) & MASK) - OFF, (k & MASK) - OFF], 1)
+
+
+def spans(lo, hi):
+    n = hi - lo
+    if not len(n):
+        return np.zeros(0, np.int64)
+    return np.repeat(lo - np.r_[0, np.cumsum(n)[:-1]], n) + np.arange(n.sum())
+
+
+def agreement(points, normals, up, prm):
+    sel = [p[n @ up >= prm["flat"]] for p, n in zip(points, normals)]
+    rng, d = np.random.default_rng(prm["seed"]), []
+    for i, p in enumerate(sel):
+        ref = [q for j, q in enumerate(sel) if j != i and len(q)]
+        if len(p) and ref:
+            x = p[np.sort(rng.choice(len(p), min(prm["probe"], len(p)), replace=False))]
+            d.append(torch.cdist(torch.from_numpy(np.ascontiguousarray(x)), torch.from_numpy(np.concatenate(ref)),
+                                 compute_mode="donot_use_mm_for_euclid_dist").min(1).values.numpy())
+    if not d:
+        return None, {"voxel_source": "no cross-view pairs among the first keyframes"}
+    d = np.concatenate(d)
+    return float(np.median(d)), {"voxel_source": "cross-view agreement: median nearest distance between upward observations of different keyframes",
+                                 "pairs": int(len(d)), "q25": float(np.quantile(d, 0.25)), "q75": float(np.quantile(d, 0.75))}
+
+
+def reduce(P, idx, rank, ac):
+    code, r = P["code"][idx], rank[P["slot"][idx]]
+    o = np.lexsort((P["pi"][idx], r, code))
+    idx, r = idx[o], r[o]
+    iv, K = np.searchsorted(ac, code[o]), len(ac)
+    C, q, nb, rgb, hr, u = (P[f][idx] for f in ("c", "q", "nb", "rgb", "hr", "u"))
+
+    def bc(x):
+        return np.bincount(iv, x, K)
+    w = bc(C)
+    nr = np.stack([bc(C * nb[:, j]) for j in range(3)], 1)
+    wr = bc(C * hr)
+    m = int(r.max()) + 1 if len(r) else 1
+    pairs, pv = np.unique(iv * m + r, return_inverse=True)
+    wk = np.bincount(pv.ravel(), C, len(pairs))
+    pv, pk = pairs // m, pairs % m
+    nk = np.bincount(pv, minlength=K)
+    s = np.lexsort((pk, -wk, pv))
+    s = s[np.r_[True, pv[s][1:] != pv[s][:-1]]]
+    best = np.zeros(K, np.int64)
+    best[pv[s]] = pk[s]
+    return {"code": ac, "w": w, "n": np.bincount(iv, minlength=K), "nk": nk, "q": np.stack([bc(C * q[:, j]) for j in range(3)], 1) / w[:, None],
+            "nrm": nr / np.maximum(np.linalg.norm(nr, axis=1, keepdims=True), 1e-12), "wrgb": wr, "unc": bc(C * u) / w / np.sqrt(nk), "best": best,
+            "rgb": np.round(np.stack([bc(C * hr * rgb[:, j]) for j in range(3)], 1) / np.maximum(wr, 1e-12)[:, None]).astype(np.uint8)}
+
+
+def merge(V, ac, new, remap):
+    pos = np.searchsorted(V["code"], ac)
+    hit = pos < len(V["code"])
+    hit[hit] = V["code"][pos[hit]] == ac[hit]
+    add = ac[~hit]
+    opos = np.arange(len(V["code"])) + np.searchsorted(add, V["code"])
+    npos = pos + np.searchsorted(add, ac)
+    out = {}
+    for f in STATS:
+        a = remap[V[f]] if f == "best" else V[f]
+        b = np.empty((len(V["code"]) + len(add),) + a.shape[1:], a.dtype)
+        b[opos], b[npos] = a, new[f]
+        out[f] = b
+    return out
+
+
+class Cells:
+    def __init__(self, frame):
+        self.frame, self.slot, self.sig, self.kids, self.n, self.P = frame, {}, {}, [], 0, None
+        self.scode, self.sref = np.zeros(0, np.int64), np.zeros(0, np.int64)
+        z = lambda *s, d=np.float64: np.zeros((0,) + s, d)
+        self.V = {"code": z(d=np.int64), "w": z(), "n": z(d=np.int64), "nk": z(d=np.int64), "q": z(3), "nrm": z(3), "rgb": z(3, d=np.uint8),
+                  "wrgb": z(), "unc": z(), "best": z(d=np.int64)}
+
+    def add(self, items):
+        R, v, old, rows = self.frame["R"], self.frame["v"], list(self.kids), []
+        for kid, sig, o, M, u in items:
+            s, sk, k = len(self.slot), scale(M), len(o["p"])
+            self.slot[kid], self.sig[kid] = s, sig
+            q = apply(M, o["p"]) @ R.T
+            rows.append({"code": encode(np.floor(q / v).astype(np.int64)), "pi": np.arange(k), "slot": np.full(k, s), "c": o["c"].astype(np.float64), "q": q,
+                         "nb": o["n"].astype(np.float64) @ (M[:3, :3] / sk).T @ R.T, "rgb": o["rgb"].astype(np.float64), "hr": np.full(k, float(bool(o["has_rgb"]))),
+                         "u": np.full(k, u + (float(o["foot"]) * sk if np.isfinite(o["foot"]) else 0.0))})
+        self.kids = sorted(self.slot)
+        rank = {k: i for i, k in enumerate(self.kids)}
+        self.rank = np.array([rank[k] for k in sorted(self.slot, key=self.slot.get)], np.int64)
+        new = {f: np.concatenate([r[f] for r in rows]) for f in FIELDS}
+        ids = np.arange(self.n, self.n + len(new["code"]))
+        if self.P is None or self.n + len(ids) > len(self.P["code"]):
+            cap = max(self.n + len(ids), 2 * (0 if self.P is None else len(self.P["code"])))
+            self.P = {f: np.concatenate([self.P[f][:self.n] if self.P else new[f][:0], np.zeros((cap - self.n,) + new[f].shape[1:], new[f].dtype)]) for f in FIELDS}
+        for f in FIELDS:
+            self.P[f][ids] = new[f]
+        self.n += len(ids)
+        o = np.argsort(new["code"], kind="stable")
+        at = np.searchsorted(self.scode, new["code"][o], "right")
+        self.scode, self.sref = np.insert(self.scode, at, new["code"][o]), np.insert(self.sref, at, ids[o])
+        ac = np.unique(new["code"])
+        idx = self.sref[spans(np.searchsorted(self.scode, ac, "left"), np.searchsorted(self.scode, ac, "right"))]
+        self.V = merge(self.V, ac, reduce(self.P, idx, self.rank, ac), np.array([rank[k] for k in old] or [0], np.int64))
+
+
+def surfaces_of(s):
+    vox, prm = s.vox, s.prm
+    same = np.all(vox[1:, :2] == vox[:-1, :2], 1)
+    dz = np.r_[np.where(same, vox[1:, 2] - vox[:-1, 2], np.iinfo(np.int64).max), np.iinfo(np.int64).max]
+    tk = np.flatnonzero((dz > prm["clear"]) & (s.nrm[:, 2] >= prm["flat"]))
+    tz, tv = s.q[tk, 2], vox[tk]
+    vl, zl, step = tv.tolist(), tz.tolist(), prm["step"]
+    cols = defaultdict(list)
+    for j, (x, y, _) in enumerate(vl):
+        cols[(x, y)].append(j)
+    for c in cols.values():
+        c.sort(key=lambda j: -zl[j])
+    lab, L = [-1] * len(vl), 0
+    for a in np.lexsort((tv[:, 1], tv[:, 0], tv[:, 2])).tolist():
+        if lab[a] >= 0:
+            continue
+        lab[a] = L
+        seen, dq = {(vl[a][0], vl[a][1])}, deque([a])
+        while dq:
+            x, y, z = vl[dq.popleft()]
+            for cc in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+                if cc in seen:
+                    continue
+                for j in cols.get(cc, ()):
+                    if lab[j] < 0 and abs(vl[j][2] - z) <= step:
+                        lab[j] = L
+                        seen.add(cc)
+                        dq.append(j)
+                        break
+        L += 1
+    tl = np.array(lab, np.int64)
+    cc = ((tv[:, 0] + OFF) << 21) | (tv[:, 1] + OFF)
+    o = np.argsort(cc, kind="stable")
+    src, dst, r = [], [], prm["reach"]
+    for dx in range(-r, r + 1):
+        for dy in range(-r, r + 1):
+            if dx or dy:
+                nc = ((tv[:, 0] + dx + OFF) << 21) | (tv[:, 1] + dy + OFF)
+                lo, hi = np.searchsorted(cc[o], nc, "left"), np.searchsorted(cc[o], nc, "right")
+                src.append(np.repeat(np.arange(len(tk)), hi - lo))
+                dst.append(o[spans(lo, hi)])
+    src, dst = np.concatenate(src), np.concatenate(dst)
+    keep = tl[src] != tl[dst]
+    src, dst = src[keep], dst[keep]
+    pairs, pi = np.unique(tl[src] * max(L, 1) + tl[dst], return_inverse=True)
+    d = tz[dst] - tz[src]
+    lo, hi = np.full(len(pairs), np.inf), np.full(len(pairs), -np.inf)
+    np.minimum.at(lo, pi, d)
+    np.maximum.at(hi, pi, d)
+    n = np.bincount(pi, minlength=len(pairs))
+    adj = {(int(p // L), int(p % L)): [float(a), float(b), int(c)] for p, a, b, c in zip(pairs, lo, hi, n)}
+    return {"tk": tk, "tz": tz, "tl": tl, "cols": dict(cols), "sid": [f"{s.scene}#{l}" for l in range(L)], "adj": adj}
+
+
 class Summary:
-    scene: str
-    key: tuple
-    kids: list
-    R: np.ndarray
-    v: float
-    vox: np.ndarray
-    w: np.ndarray
-    n: np.ndarray
-    nk: np.ndarray
-    q: np.ndarray
-    nrm: np.ndarray
-    rgb: np.ndarray
-    wrgb: np.ndarray
-    unc: np.ndarray
-    best: np.ndarray
-    tk: np.ndarray
-    tl: np.ndarray
-    tz: np.ndarray
-    sid: list
-    cols: dict
-    adj: dict
-    prov: dict
-    _occ: object = None
-    _desc: object = None
+    def __init__(self, scene, key, kids, frame, V, prm):
+        self.scene, self.key, self.kids, self.R, self.v, self.prov, self.prm = scene, key, kids, frame["R"], frame["v"], frame["prov"], prm
+        self.code, self.w, self.n, self.nk, self.q, self.nrm, self.rgb, self.wrgb, self.unc, self.best = (V[f] for f in STATS)
+        self._vox, self._s, self._desc = None, None, None
+
+    @property
+    def vox(self):
+        if self._vox is None:
+            self._vox = decode(self.code)
+        return self._vox
+
+    def surf(self):
+        if self._s is None:
+            self._s = surfaces_of(self)
+        return self._s
+
+    @property
+    def tk(self):
+        return self.surf()["tk"]
+
+    @property
+    def tz(self):
+        return self.surf()["tz"]
+
+    @property
+    def tl(self):
+        return self.surf()["tl"]
+
+    @property
+    def cols(self):
+        return self.surf()["cols"]
+
+    @property
+    def sid(self):
+        return self.surf()["sid"]
+
+    @property
+    def adj(self):
+        return self.surf()["adj"]
 
     def digest(self):
-        return digest([self.R, np.float64(self.v), self.vox, self.w, self.n, self.nk, self.q, self.nrm, self.rgb, self.unc, self.best, self.tk, self.tl, self.tz,
+        return digest([self.R, np.float64(self.v), self.code, self.w, self.n, self.nk, self.q, self.nrm, self.rgb, self.unc, self.best, self.tk, self.tl, self.tz,
                        np.array(self.kids, dtype=str), np.array(self.sid, dtype=str)])
 
-    def index(self, cells):
-        lo, n = self.vox.min(0), self.vox.max(0) - self.vox.min(0) + 1
-        enc = lambda c: ((c[:, 0] - lo[0]) * n[1] + c[:, 1] - lo[1]) * n[2] + c[:, 2] - lo[2]
-        return np.searchsorted(enc(self.vox), enc(cells))
-
-    def occupied(self):
-        if self._occ is None:
-            self._occ = set(map(tuple, self.vox.tolist()))
-        return self._occ
+    def has(self, cells):
+        ok = (np.abs(cells) < OFF).all(1)
+        k = encode(cells[ok])
+        p = np.minimum(np.searchsorted(self.code, k), max(len(self.code) - 1, 0))
+        out = np.zeros(len(cells), bool)
+        out[ok] = self.code[p] == k
+        return out
 
     def surfaces(self):
         out = []
@@ -224,92 +408,6 @@ class Summary:
                         "box": [int(self.vox[t, 0].min()), int(self.vox[t, 1].min()), int(self.vox[t, 0].max()), int(self.vox[t, 1].max())],
                         "unc": float(self.unc[t].mean())})
         return out
-
-
-def fuse(scene, key, kids, ticks, obs, mats, prm):
-    Ms = [m[0] for m in mats]
-    up = unit(prm["up"]) if prm["up"] is not None else upward(Ms, prm["roll"])
-    f = Ms[min(range(len(kids)), key=lambda i: (ticks[i], kids[i]))]
-    e1 = unit(f[:3, 0] - up * (f[:3, 0] @ up))
-    R = np.stack([e1, np.cross(up, e1), up])
-    sk = [scale(M) for M in Ms]
-    feet = [float(o["foot"]) * s for o, s in zip(obs, sk) if np.isfinite(o["foot"])]
-    v = float(prm["voxel"]) if prm["voxel"] is not None else float(np.median(feet))
-    prov = {"voxel": v, "voxel_source": "param" if prm["voxel"] is not None else "median sample footprint", "voxel_n": len(feet),
-            "up": up.tolist(), "up_source": "param" if prm["up"] is not None else "roll-free camera x-axes, ridge toward camera up"}
-    P = np.concatenate([apply(M, o["p"]) for M, o in zip(Ms, obs)])
-    N = np.concatenate([o["n"].astype(np.float64) @ (M[:3, :3] / s).T for M, o, s in zip(Ms, obs, sk)])
-    C = np.concatenate([o["c"].astype(np.float64) for o in obs])
-    K = np.concatenate([np.full(len(o["p"]), i, np.int64) for i, o in enumerate(obs)])
-    U = np.concatenate([np.full(len(o["p"]), m[1] + (float(o["foot"]) * s if np.isfinite(o["foot"]) else 0.0)) for m, o, s in zip(mats, obs, sk)])
-    RGB = np.concatenate([o["rgb"].astype(np.float64) for o in obs])
-    HR = np.concatenate([np.full(len(o["p"]), float(bool(o["has_rgb"]))) for o in obs])
-    q = P @ R.T
-    vox, iv, n = np.unique(np.floor(q / v).astype(np.int64), axis=0, return_inverse=True, return_counts=True)
-    iv = iv.ravel()
-    M_ = len(vox)
-    bc = lambda x: np.bincount(iv, x, M_)
-    w = bc(C)
-    mq = np.stack([bc(C * q[:, j]) for j in range(3)], 1) / w[:, None]
-    nb = N @ R.T
-    nr = np.stack([bc(C * nb[:, j]) for j in range(3)], 1)
-    nr = nr / np.maximum(np.linalg.norm(nr, axis=1, keepdims=True), 1e-12)
-    wr = bc(C * HR)
-    rgb = np.stack([bc(C * HR * RGB[:, j]) for j in range(3)], 1) / np.maximum(wr, 1e-12)[:, None]
-    pairs, pi = np.unique(iv * len(kids) + K, return_inverse=True)
-    wk = np.bincount(pi.ravel(), C, len(pairs))
-    pv, pk = pairs // len(kids), pairs % len(kids)
-    nk = np.bincount(pv, minlength=M_)
-    o = np.lexsort((pk, -wk, pv))
-    first = o[np.r_[True, pv[o][1:] != pv[o][:-1]]]
-    best = np.zeros(M_, np.int64)
-    best[pv[first]] = pk[first]
-    unc = bc(C * U) / w / np.sqrt(nk)
-    same = np.all(vox[1:, :2] == vox[:-1, :2], 1)
-    dz = np.r_[np.where(same, vox[1:, 2] - vox[:-1, 2], np.iinfo(np.int64).max), np.iinfo(np.int64).max]
-    tk = np.flatnonzero((dz > prm["clear"]) & (nr[:, 2] >= prm["flat"]))
-    tz = mq[tk, 2]
-    cols = defaultdict(list)
-    for j, t in enumerate(tk):
-        cols[(int(vox[t, 0]), int(vox[t, 1]))].append(j)
-    for c in cols:
-        cols[c].sort(key=lambda j: -tz[j])
-    tl = np.full(len(tk), -1, np.int64)
-    L = 0
-    for s in np.lexsort((vox[tk, 1], vox[tk, 0], vox[tk, 2])):
-        if tl[s] >= 0:
-            continue
-        tl[s] = L
-        seen, dq = {(int(vox[tk[s], 0]), int(vox[tk[s], 1]))}, deque([s])
-        while dq:
-            c = dq.popleft()
-            x, y, z = (int(a) for a in vox[tk[c]])
-            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                cc = (x + dx, y + dy)
-                if cc in seen:
-                    continue
-                for j in cols.get(cc, ()):
-                    if tl[j] < 0 and abs(int(vox[tk[j], 2]) - z) <= prm["step"]:
-                        tl[j] = L
-                        seen.add(cc)
-                        dq.append(j)
-                        break
-        L += 1
-    adj, r = {}, prm["reach"]
-    for j, t in enumerate(tk):
-        x, y = int(vox[t, 0]), int(vox[t, 1])
-        for dx in range(-r, r + 1):
-            for dy in range(-r, r + 1):
-                if not (dx or dy):
-                    continue
-                for j2 in cols.get((x + dx, y + dy), ()):
-                    a, b = int(tl[j]), int(tl[j2])
-                    if a != b:
-                        g = adj.setdefault((a, b), [math.inf, -math.inf, 0])
-                        d = float(tz[j2] - tz[j])
-                        g[0], g[1], g[2] = min(g[0], d), max(g[1], d), g[2] + 1
-    return Summary(scene, key, list(kids), R, v, vox, w, n, nk, mq, nr, np.round(rgb).astype(np.uint8), wr, unc, best, tk, tl, tz,
-                   [f"{scene}#{l}" for l in range(L)], dict(cols), adj, prov)
 
 
 def constant_velocity(view, dt):
@@ -324,16 +422,22 @@ def ramp(t, lo, hi):
     return (k[i] * (1 - f) + k[i + 1] * f).astype(np.uint8)
 
 
+def layers(snap, x, y):
+    L, c = snap["_layers"], ((x + OFF) << 21) | (y + OFF)
+    lo, hi = np.searchsorted(L["cc"], c, "left"), np.searchsorted(L["cc"], c, "right")
+    return [{"surface": snap["surfaces"][L["tl"][i]], "elev": float(L["elev"][i]), "xyz": L["xyz"][i].tolist(), "kid": L["kids"][L["kid"][i]]} for i in range(lo, hi)]
+
+
 class Map:
-    def __init__(self, arm, voxel=None, stride=4, clear=1, step=1, flat=0.5, up=None, roll=1e-4, reach=1, prior=(1.0, 1.0), k=4, budget=20000,
-                 gate=3.0, app=0.5, vel_unc=None, tick_s=None, hist=8, seed=0, scorer=None, predictor=None):
+    def __init__(self, arm, voxel=None, first=8, probe=256, stride=4, clear=1, step=1, flat=0.5, up=None, roll=1e-4, reach=1, prior=(1.0, 1.0), k=4,
+                 budget=20000, gate=3.0, app=0.5, vel_unc=None, tick_s=None, hist=8, seed=0, scorer=None, predictor=None, sizer=None):
         self.arm = arm
-        self.params = dict(arm=arm, voxel=voxel, stride=stride, clear=clear, step=step, flat=flat, up=None if up is None else [float(a) for a in up], roll=roll,
+        self.params = dict(arm=arm, voxel=voxel, first=first, probe=probe, stride=stride, clear=clear, step=step, flat=flat, up=None if up is None else [float(a) for a in up], roll=roll,
                            reach=reach, prior=[float(a) for a in prior], k=k, budget=budget, gate=gate, app=app, vel_unc=vel_unc, tick_s=tick_s,
                            hist=hist, seed=seed)
-        self.scorer, self.predictor = scorer, predictor or constant_velocity
+        self.scorer, self.predictor, self.sizer = scorer, predictor or constant_velocity, sizer or agreement
         self.log, self.obs, self.rev = {}, {}, 0
-        self._g, self._sum = None, {}
+        self._g, self._sum, self._cells, self._frames, self.fusions = None, {}, {}, {}, defaultdict(int)
         self.tracks, self.episode, self.count, self.now = defaultdict(dict), {}, defaultdict(int), {}
         self.stats = defaultdict(lambda: [0, 0.0])
         self.me, self.trail = {}, defaultdict(list)
@@ -464,19 +568,48 @@ class Map:
         S = g["S"][s]
         return S @ T, scale(S) * u + g["cu"][s], g["scene"][s]
 
+    def frame(self, scene, kids, mats):
+        g, prm = self.graph(), self.params
+        first = sorted(kids, key=lambda k: (g["kf"][k]["tick"], k))[:prm["first"]]
+        key = tuple((k, g["kf"][k]["key"], mats[k][0].tobytes()) for k in first)
+        hit = self._frames.get(scene)
+        if hit is not None and hit["key"] == key:
+            return hit
+        Ms, obs = [mats[k][0] for k in first], [self.obs[g["kf"][k]["key"]] for k in first]
+        up = unit(prm["up"]) if prm["up"] is not None else upward(Ms, prm["roll"])
+        e1 = unit(Ms[0][:3, 0] - up * (Ms[0][:3, 0] @ up))
+        if prm["voxel"] is not None:
+            v, pv = float(prm["voxel"]), {"voxel_source": "param"}
+        else:
+            v, pv = self.sizer([apply(M, o["p"]) for M, o in zip(Ms, obs)], [o["n"].astype(np.float64) @ (M[:3, :3] / scale(M)).T for M, o in zip(Ms, obs)], up, prm)
+            if v is None:
+                v = float(np.median([float(o["foot"]) * scale(M) for M, o in zip(Ms, obs) if np.isfinite(o["foot"])]))
+                pv = dict(pv, voxel_source=f"single-view sample footprint ({pv['voxel_source']})")
+        prov = dict(pv, voxel=v, first=first, up=up.tolist(), up_source="param" if prm["up"] is not None else "roll-free camera x-axes, ridge toward camera up")
+        self._frames[scene] = {"key": key, "R": np.stack([e1, np.cross(up, e1), up]), "v": v, "prov": prov}
+        return self._frames[scene]
+
     def summary(self, scene):
         g = self.graph()
         kids = sorted(k for k, e in g["kf"].items() if g["scene"][e["submap"]] == scene and e.get("validity", 1) and len(self.obs[e["key"]]["p"]))
-        mats = [self.cam(k) for k in kids]
-        key = (tuple(g["kf"][k]["key"] for k in kids), b"".join(m[0].tobytes() + np.float64(m[1]).tobytes() for m in mats))
+        if not kids:
+            raise ValueError(f"scene {scene} has no fused observations")
+        mats = {k: self.cam(k) for k in kids}
+        sig = {k: (g["kf"][k]["key"], mats[k][0].tobytes() + np.float64(mats[k][1]).tobytes()) for k in kids}
+        key = tuple(sig[k] for k in kids)
         hit = self._sum.get(scene)
         if hit is not None and hit.key == key:
             return hit
-        if not kids:
-            raise ValueError(f"scene {scene} has no fused observations")
-        s = fuse(scene, key, kids, [g["kf"][k]["tick"] for k in kids], [self.obs[g["kf"][k]["key"]] for k in kids], mats, self.params)
-        self._sum[scene] = s
-        return s
+        fr = self.frame(scene, kids, mats)
+        c = self._cells.get(scene)
+        if c is None or c.frame is not fr or any(sig.get(k) != v for k, v in c.sig.items()):
+            c = self._cells[scene] = Cells(fr)
+            self.fusions["full"] += 1
+        else:
+            self.fusions["incremental"] += 1
+        c.add([(k, sig[k], self.obs[g["kf"][k]["key"]], mats[k][0], mats[k][1]) for k in kids if k not in c.sig])
+        self._sum[scene] = Summary(scene, key, list(c.kids), fr, c.V, self.params)
+        return self._sum[scene]
 
     def voxel_desc(self, scene):
         s = self.summary(scene)
@@ -487,7 +620,7 @@ class Map:
                 if "grid" in o:
                     D = o["grid"].astype(np.float64)[o["cell"]] * o["c"][:, None]
                     acc = np.zeros((len(s.vox), D.shape[1])) if acc is None else acc
-                    np.add.at(acc, s.index(np.floor(apply(self.cam(k)[0], o["p"]) @ s.R.T / s.v).astype(np.int64)), D)
+                    np.add.at(acc, np.searchsorted(s.code, encode(np.floor(apply(self.cam(k)[0], o["p"]) @ s.R.T / s.v).astype(np.int64))), D)
             s._desc = None if acc is None else (acc / np.maximum(np.linalg.norm(acc, axis=1, keepdims=True), 1e-12)).astype(np.float32)
         return s._desc
 
@@ -698,9 +831,7 @@ class Map:
                 P = np.asarray(points, np.float64).reshape(-1, 3)
                 P = P[np.isfinite(P).all(1)]
                 s = self.summary(sc)
-                occ = s.occupied()
-                cells = np.floor(apply(M, P) @ s.R.T / s.v).astype(np.int64)
-                f = float(np.mean([tuple(c) in occ for c in cells.tolist()])) if len(cells) else 0.0
+                f = float(s.has(np.floor(apply(M, P) @ s.R.T / s.v).astype(np.int64)).mean()) if len(P) else 0.0
                 h["evidence"]["inliers"], h["score"] = f, cos * f
             out.append(h)
         return sorted(out, key=lambda h: (-h["score"], h["kid"]))
@@ -857,12 +988,10 @@ class Map:
         ii, kk = np.mgrid[0:ny * c, 0:nx * c]
         img[(up(nl) > 1) & ((ii + kk) % 4 == 0)] = 0
         px = lambda xyz: [(float((s.R[0] @ np.asarray(xyz)) / s.v) - x0) * c, (y1 + 1 - float((s.R[1] @ np.asarray(xyz)) / s.v)) * c]
-        cols, Ms = defaultdict(list), {}
-        for jj in sel[np.argsort(-s.tz[sel], kind="stable")]:
-            t = s.tk[jj]
-            kid = s.kids[s.best[t]]
-            Ms.setdefault(kid, self.cam(kid)[0])
-            cols[(int(s.vox[t, 0]), int(s.vox[t, 1]))].append({"surface": s.sid[s.tl[jj]], "elev": float(s.tz[jj]), "xyz": (s.q[t] @ s.R).tolist(), "kid": kid})
+        js = sel[np.lexsort((-s.tz[sel], s.vox[s.tk[sel], 1], s.vox[s.tk[sel], 0]))]
+        t = s.tk[js]
+        lay = {"cc": ((s.vox[t, 0] + OFF) << 21) | (s.vox[t, 1] + OFF), "tl": s.tl[js], "elev": s.tz[js], "xyz": s.q[t] @ s.R, "kid": s.best[t], "kids": list(s.kids)}
+        Ms = {s.kids[i]: self.cam(s.kids[i])[0] for i in np.unique(lay["kid"])}
         me = self.where(body) if body is not None else None
         inst = (me or {}).get("instance") or g["inst"].get(body)
         ents = [dict(w, px=px(w["xyz"])) for w in (self.entities(inst) if inst in self.tracks else []) if w and w["scene"] == scene]
@@ -873,7 +1002,7 @@ class Map:
                 "origin": [x0, y1], "cell_px": c, "voxel": s.v, "R": s.R.tolist(), "rgb": img, "elev": up(elev), "depth": up(np.nanmax(elev) + s.v - elev),
                 "surface": up(sidb), "surfaces": list(s.sid), "explored": up(explored), "danger": up(danger), "unc": up(unc),
                 "entities": ents, "places": pls, "self": None if me is None or me["scene"] != scene else dict(me, px=px(me["xyz"])), "trail": trail,
-                "_cols": dict(cols), "_M": Ms}
+                "_layers": lay, "_M": Ms}
 
     def click(self, snap, px, surface=None):
         c = snap["cell_px"]
@@ -881,7 +1010,7 @@ class Map:
         h, w = snap["surface"].shape
         if not (0 <= px[0] < w and 0 <= px[1] < h):
             raise Pick("outside the snapshot")
-        lay = snap["_cols"].get((x0 + int(px[0]) // c, y1 - int(px[1]) // c), [])
+        lay = layers(snap, x0 + int(px[0]) // c, y1 - int(px[1]) // c)
         if not lay:
             raise Pick("no surface under the pixel")
         under = [{"surface": l["surface"], "elev": l["elev"]} for l in lay]
@@ -918,14 +1047,14 @@ class Map:
         tracks = [{"eid": t.eid, "instance": t.instance, "episode": t.episode, "cls": t.cls, "hist": list(t.hist), "extent": t.extent, "desc": t.desc,
                    "seen": t.seen, "occluded": t.occluded, "innov": t.innov} for d in self.tracks.values() for t in d.values()]
         st = {"revision": self.rev, "params": self.params, "obs": ids, "tracks": tracks, "episode": self.episode, "now": self.now,
-              "count": [[k[0], k[1], v] for k, v in self.count.items()], "stats": dict(self.stats), "me": self.me, "trail": dict(self.trail)}
+              "count": [[k[0], k[1], v] for k, v in self.count.items()], "frames": {k: f["prov"] for k, f in self._frames.items()}, "stats": dict(self.stats), "me": self.me, "trail": dict(self.trail)}
         (p / "state.json").write_text(json.dumps(st, sort_keys=True, default=jsonable))
 
     @classmethod
-    def load(cls, path, scorer=None, predictor=None):
+    def load(cls, path, scorer=None, predictor=None, sizer=None):
         p = Path(path)
         st = json.loads((p / "state.json").read_text())
-        m = cls(**st["params"], scorer=scorer, predictor=predictor)
+        m = cls(**st["params"], scorer=scorer, predictor=predictor, sizer=sizer)
         z = np.load(p / "obs.npz")
         obs = defaultdict(dict)
         for f in z.files:
