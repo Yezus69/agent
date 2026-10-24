@@ -365,7 +365,7 @@ def outcomes(pointer, tick, sense=None):
 
 
 def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, store=None, reader=None, study=None, ground=None, dodge=False, avoid=False, support=0.0, afloat=(), eps=0.0, jitter=0, harm=None, sense=None, keep=0.0, fast=0, student=None, starm=None, device="cuda", outcome=None,
-          verifier=None, ask_floor=0.0, tick0=0, crl=None, luna=None, ents=None, loop=None, act=()):
+          verifier=None, ask_floor=0.0, tick0=0, crl=None, luna=None, ents=None, loop=None, act=(), hands3d=None):
     from couch.agent.motor import Asks, Chunks, Planner, Program, Ring, onehot, subgoal
     run, dev, n = Path(run), torch.device(device), env.n
     run.mkdir(parents=True, exist_ok=True)
@@ -842,7 +842,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     with lock, torch.no_grad():
                         fr = frame[idx] & ~lift[idx]
                         new[idx] = plan(dyn, idx, tok3[idx], prev[idx], foot3[idx], aim[idx], psi[idx] if fr.any() else None, fr, gtok[idx], gfoot[idx], np.where(hold[idx, None], False, use[idx]),
-                                        haz=(haz[idx], keep[idx]) if keep is not None else None, hold=hold[idx], risk=risk)
+                                        haz=(haz[idx], keep[idx]) if keep is not None else None, hold=hold[idx], risk=risk, goal3=None if hands3d is None else hands3d.term)
                     stats["plans"] += len(idx)
                 if pointer is not None and live:
                     new[idle & ~hold] = start
@@ -888,6 +888,8 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                             for mid, stage, yes in vs:
                                 fh.write(json.dumps({"kind": "check", "mid": mid, "stage": stage, "yes": yes}) + "\n")
                 wasprog &= prog.active()
+                if hands3d is not None:
+                    hands3d.tick(tick, plan, has | hold, env)
                 if labels is not None:
                     labels.step(flow, tok3, phys, f, torch.as_tensor(new, device=dev), torch.as_tensor(d, device=dev))
                     if store is not None:
