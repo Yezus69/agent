@@ -14,6 +14,7 @@ TICK = 25 + 8
 CAM = (3, 4, 5, 6)
 NEUTRAL = (12,) + (0,) * 8
 CAMDIR = "/home/yezus/agent/runs/s5/learner/cam"
+EVDIR = "/home/yezus/agent/runs/s5/learner/events"
 YY, XX = torch.meshgrid(torch.arange(15), torch.arange(20), indexing="ij")
 
 
@@ -127,7 +128,7 @@ class Layer(nn.Module):
         return x + b2 * self.ff(self.n2(x) * (1 + g2) + s2), kv
 
 
-EV, HOR, QUIET, HOLD, VIEW = ("health", "lives", "coins", "stars", "term"), (5, 25), 10, 3, 16
+EV, HOR, QUIET, VIEW = ("lives", "coins", "stars", "term"), (5, 25), 10, 16
 CAMSCALE = torch.tensor([8.0, 4.0, 1.5])
 
 
@@ -135,32 +136,21 @@ def shift(x, j, fill):
     return torch.cat([x[:, j:], torch.full_like(x[:, :j], fill)], 1) if j > 0 else torch.cat([torch.full_like(x[:, :-j], fill), x[:, :j]], 1)
 
 
-def events(hud, term, hor=HOR):
-    h = hud.long()
-    B, T = h.shape[:2]
-    k = h >= 0
-    ok = k & shift(k, -1, False)
-    pv = shift(h, -1, -1)
-    hold = torch.ones_like(ok)
-    for j in range(1, HOLD):
-        hold &= (shift(h, j, -2) == h) & (shift(h, -1 - j, -3) == pv)
-    raw = ok & (h != pv)
-    hit = torch.stack([ok[..., 0] & (h[..., 0] < pv[..., 0]), ok[..., 1] & (h[..., 1] < pv[..., 1]), ok[..., 2] & (h[..., 2] > pv[..., 2]), ok[..., 3] & (h[..., 3] > pv[..., 3])], -1) & hold
-    tm = shift(term.bool(), -1, False)
-    on = torch.cat([hit, tm[..., None]], -1)
-    anyc = torch.cat([raw, tm[..., None]], -1).long()
-    c = torch.cat([torch.zeros_like(anyc[:, :1]), anyc.cumsum(1)], 1)
-    t = torch.arange(T, device=h.device)
-    quiet = (c[:, t + 1] - c[:, (t - QUIET).clamp(min=0)]) == 0
-    quiet &= (t >= QUIET)[None, :, None]
-    o = on.long()
-    cs = torch.cat([torch.zeros_like(o[:, :1]), o.cumsum(1)], 1)
+def events(evb, term, hor=HOR, back=100):
+    e = evb.long()
+    B, T = e.shape
+    st = torch.stack([(e >> j) & 1 for j in range(3)] + [shift(term.bool(), -1, False).long()], -1)
+    un = torch.stack([(e >> (3 + j)) & 1 for j in range(3)] + [torch.zeros_like(e)], -1)
+    on, bad = st, un
+    cs = lambda x: torch.cat([torch.zeros_like(x[:, :1]), x.cumsum(1)], 1)
+    co, cb = cs(on), cs(bad)
+    t = torch.arange(T, device=e.device)
+    past = (co[:, t + 1] - co[:, (t - back).clamp(min=0)]) == 0
     ys, ms = [], []
-    kk = torch.cat([k, torch.ones_like(k[..., :1])], -1)
     for n in hor:
-        e = (t + n).clamp(max=T - 1)
-        ys.append((cs[:, e + 1] - cs[:, t + 1]) > 0)
-        ms.append(quiet & (t + n <= T - 1)[None, :, None] & kk & kk[:, e])
+        q = (t + n).clamp(max=T - 1)
+        ys.append((co[:, q + 1] - co[:, t + 1]) > 0)
+        ms.append(past & ((cb[:, q + 1] - cb[:, (t - QUIET).clamp(min=0)]) == 0) & ((t >= QUIET) & (t + n <= T - 1))[None, :, None])
     return torch.stack(ys, -1).float(), torch.stack(ms, -1)
 
 
@@ -241,7 +231,7 @@ class Model(nn.Module):
     def view(self, z0, z1):
         return rows(self.vh, torch.cat([z0[..., :self.v], z1[..., :self.v]], -1))
 
-    def loss(self, tok, pad, cam=None, hud=None, term=None):
+    def loss(self, tok, pad, cam=None, evb=None, term=None):
         z = self.encode(tok)
         a = blocks(pad, self.k)
         zk = z[:, ::self.k][:, :a.shape[1]]
@@ -262,8 +252,8 @@ class Model(nn.Module):
             e = F.smooth_l1_loss(self.view(z[:, :-1], z[:, 1:]).float(), y, reduction="none").sum(-1)
             out["view"] = (e * ok).sum() / ok.sum().clamp_min(1)
             loss = loss + self.wview * out["view"]
-        if hud is not None and self.k == 1:
-            y, m = events(hud, term)
+        if evb is not None and self.k == 1:
+            y, m = events(evb, term)
             y, m = y[:, :-1], m[:, :-1]
             for name, x in (("ev_pred", self.event(p)), ("ev_state", self.event(zk[:, :-1].detach(), True))):
                 b = F.binary_cross_entropy_with_logits(x.float(), y, reduction="none")
@@ -283,7 +273,7 @@ class Feed:
     def __init__(self, archive, hist=150, threads=32, camdir=CAMDIR):
         self.ar, self.hist, self.lock, self.cursor, self.camdir = archive, hist, threading.Lock(), 0, camdir
         self.fd = [os.open(r.root / "tok.bin", os.O_RDONLY) for r in archive.runs]
-        self.cams = [None] * len(archive.runs)
+        self.cams, self.evs = [None] * len(archive.runs), [None] * len(archive.runs)
         self.pool = ThreadPoolExecutor(threads)
 
     def keys(self, batch, L, split="train", recent=None):
@@ -303,20 +293,27 @@ class Feed:
         out[:len(x)] = x
         return out
 
+    def evb(self, s, t, b, L):
+        run = self.ar.runs[s]
+        if self.evs[s] is None or len(self.evs[s]) < t + L:
+            f = os.path.join(EVDIR, str(run.root).split("/runs/")[-1].replace("/", "_") + ".bin")
+            k = os.path.getsize(f) // run.n if os.path.exists(f) else 0
+            self.evs[s] = np.memmap(f, np.uint8, "r", shape=(k, run.n)) if k else np.zeros((0, run.n), np.uint8)
+        out = np.full(L, 56, np.uint8)
+        x = np.asarray(self.evs[s][t:t + L, b])
+        out[:len(x)] = x
+        return out
+
     def one(self, s, t, b, L):
         run, out = self.ar.runs[s], np.empty((L, 15, 20, 64), np.int8)
         for i in range(L):
             out[i] = np.frombuffer(os.pread(self.fd[s], 19200, ((t + i) * run.n + b) * 19200), np.int8).reshape(15, 20, 64)
         r = np.arange(t, t + L)
-        hud = run.hud(r, b)
-        if run.v.get("count") is not None:
-            c = np.asarray(run.v["count"][r, b, 3]).astype(np.int16)
-            hud[:, 0] = np.where((hud[:, 0] < 0) & (r < run.since) & (c >= 0), c, hud[:, 0])
-        return out, np.asarray(run.v["pad"][t:t + L, b], np.int64), self.cam(s, t, b, L), hud, run.term[r, b]
+        return out, np.asarray(run.v["pad"][t:t + L, b], np.int64), self.cam(s, t, b, L), self.evb(s, t, b, L), run.term[r, b]
 
     def read(self, key, L):
         cols = zip(*self.pool.map(lambda x: self.one(int(x[0]), int(x[1]), int(x[2]), L), key))
-        return {k: torch.from_numpy(np.stack(v)) for k, v in zip(("tokens", "pad", "cam", "hud", "term"), cols)}
+        return {k: torch.from_numpy(np.stack(v)) for k, v in zip(("tokens", "pad", "cam", "evb", "term"), cols)}
 
     def sample(self, batch, seq_len, hist=None, split="train"):
         L = (self.hist if hist is None else hist) + seq_len

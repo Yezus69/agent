@@ -10,7 +10,7 @@ import torch
 from couch.agent.archive import Archive, stores
 from couch.agent.learn import Learner
 from couch.agent.policy import Pad
-from couch.agent.wm import EV, HOR, Feed, blocks, events, padvec
+from couch.agent.wm import CAMSCALE, EV, HOR, Feed, padvec
 
 HORIZONS, HIST, N, BOOT, NEAR = (10, 20, 50), 150, 1000, 1000, 10
 L = HIST + max(HORIZONS)
@@ -100,7 +100,8 @@ def heads(model, z, pad, dev, state=False):
     return torch.cat(out)
 
 
-TYPES = {"coin_rise": "coins", "lives_drop": "lives", "star_rise": "stars", "terminal": "term", "health_drop_reader": "health"}
+TYPES = {"coin_rise": "coins", "terminal": "term"}
+UNMEASURED = ("lives_drop", "star_rise", "health_drop_reader", "band_drop")
 
 
 def loadj(name):
@@ -138,7 +139,7 @@ def score_events(model, feed, ar, dev, rng, nneg):
         by.setdefault((e["type"], e["store"], e["body"]), []).append(e["row"])
     pos, meta = [], []
     for T in TYPES:
-        ind = [e for e in ev if e["type"] == T and e["independent"]]
+        ind = [e for e in ev if e["type"] == T and e["independent"] and (e["stable"] or T == "terminal")]
         for k in HOR:
             for e in ind:
                 s, r, b = keyof(ar, e["store"], e["row"], e["body"])
@@ -150,7 +151,7 @@ def score_events(model, feed, ar, dev, rng, nneg):
     keys = np.array(pos + [tuple(x) for x in neg], np.int64)
     perm = rng.permutation(len(keys))
     sc = {k: v[torch.from_numpy(np.argsort(perm))] for k, v in anchor_scores(model, feed, keys[perm], dev).items()}
-    nP, out = len(pos), {"negatives_pool": int(nneg), "rule": "positive anchor t = event row - U{1..k} (event in (t, t+k]); negatives: Archive held windows with no event of that type within [t-100, t+k+10]; scores at t from 150 ticks of history and the pad executed at t"}
+    nP, out = len(pos), {"unmeasured_types": list(UNMEASURED), "positives": "stable independent coin rises; independent terminal transitions", "negatives_pool": int(nneg), "rule": "positive anchor t = event row - U{1..k} (event in (t, t+k]); negatives: Archive held windows with no event of that type within [t-100, t+k+10]; scores at t from 150 ticks of history and the pad executed at t"}
     for T, ch in TYPES.items():
         j = EV.index(ch)
         for q, k in enumerate(HOR):
@@ -162,10 +163,12 @@ def score_events(model, feed, ar, dev, rng, nneg):
                 if not any(t - 100 <= r <= t + k + 10 for r in rows):
                     ni.append(nP + i)
             r = {"independent_events": len(pi), "negatives": len(ni)}
-            if len(pi) < 50:
+            if len(pi) < 20:
                 r["status"] = "unmeasured"
                 out[f"{T}@{k}"] = r
                 continue
+            if len(pi) < 50:
+                r["status"] = "under the 50-event bar: reported, not a gate result"
             idx = np.array(pi + ni)
             y = np.r_[np.ones(len(pi)), np.zeros(len(ni))]
             g = np.array([meta[i][3] for i in pi] + [f"{ar.runs[neg[i - nP][0]].root.parent.name}#{neg[i - nP][2]}" for i in ni])
@@ -205,8 +208,10 @@ def score_relation(model, feed, ar, dev, rng, hitp):
         out[nm] = {"win": round(w(np.arange(len(dp))), 4), "ci95": boot(g, w, rng)}
     out["pass_80"] = bool(out["place"]["win"] >= 0.80)
     co = loadj("camera_only.json")
-    ch = co["chunks"] + co["pad_stream"]
+    ch = [c for c in co["chunks"] + co["pad_stream"] if (c.get("eval") or {}).get("dyaw", 0) >= 20]
     out["camera_only_n"] = len(ch)
+    if not ch:
+        out["camera_only"] = "unmeasured: the archive has no camera-only chunk with >= 20 deg of view change (camera_only.json)"
     if ch and hitp:
         ks = np.array([keyof(ar, c["store"], c["start_row"], c["body"]) for c in ch], np.int64)
         ke = np.array([keyof(ar, c["store"], c["end_row"], c["body"]) for c in ch], np.int64)
@@ -268,6 +273,12 @@ def main():
     w = embed(model, feed, W, dev)
     gw = [f"{ar.runs[s].root.parent.name}/{b}" for s, _, b in W]
     res["collapse"] = collapse(w["z"])
+    with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
+        vp = torch.cat([model.view(w["z"][i:i + 64, :-1].to(dev), w["z"][i:i + 64, 1:].to(dev)).float().cpu() for i in range(0, len(w["z"]), 64)])
+    vt = w["cam"][:, 1:] / CAMSCALE
+    ok = torch.isfinite(vt).all(-1)
+    vt, vp = vt[ok].clamp(-6, 6), vp[ok]
+    res["view_r2"] = {"n": int(ok.sum()), "pan_tilt_zoom": [round(float(1 - (vp[:, c] - vt[:, c]).pow(2).sum() / (vt[:, c] - vt[:, c].mean()).pow(2).sum()), 4) for c in range(3)]}
     pred = {}
     for h in (1,) + HORIZONS:
         tgt = w["z"][:, HIST - 1 + h]

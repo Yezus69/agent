@@ -35,7 +35,7 @@ class Learner:
         for g in self.opt.param_groups:
             g["lr"] = self.lr * min(1.0, (self.n + 1) / self.warm)
         with self.amp():
-            o = self.model.loss(bt["tokens"], bt["pad"].long(), bt.get("cam"), bt.get("hud"), bt.get("term"))
+            o = self.model.loss(bt["tokens"], bt["pad"].long(), bt.get("cam"), bt.get("evb"), bt.get("term"))
         self.opt.zero_grad(set_to_none=True)
         o["loss"].backward()
         o["gnorm"] = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.clip)
@@ -177,7 +177,7 @@ class Agent:
         self.a = torch.tensor(NEUTRAL, device=self.dev).repeat(n, model.ctx, 1)
         self.len = torch.zeros(n, dtype=torch.long, device=self.dev)
         self.learner, self.thread, self.alive, self.info, self.llock = None, None, False, {}, threading.Lock()
-        self.err = np.full(n, np.nan, np.float32)
+        self.err, self.moment = np.full(n, np.nan, np.float32), (-20, -10, 0, 10, 20)
         self.amp = lambda: torch.autocast(self.dev.type, torch.bfloat16, enabled=self.dev.type == "cuda")
 
     @torch.no_grad()
