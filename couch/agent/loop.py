@@ -263,10 +263,10 @@ class Loop:
             if w is None or e is None:
                 self.collect(i)
                 continue
-            got = None
-            for eid in dict.fromkeys(x for x in (w["entity"], self.focus if inside else None) if x is not None):
+            got, f = None, self.focus if inside and any(x["entity"] == self.focus for x in ptr.wps[w["k"]:]) else None
+            for eid in dict.fromkeys(x for x in (f, w["entity"]) if x is not None):
                 b, s, key, ok = self.target(i, e, a, tok[i] if tok is not None else None, eid)
-                if b is not None and (got is None or (ok and not got[4])):
+                if b is not None and got is None:
                     got = (eid, b, s, key, ok)
             k0, fg = w["k"], None
             if got is not None and got[0] != w["entity"]:

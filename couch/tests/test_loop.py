@@ -3,7 +3,7 @@ import json
 import numpy as np
 import torch
 
-from couch.agent.chain import load
+from couch.agent.chain import aim, load
 from couch.agent.crl import Source
 from couch.agent.loop import CHECK, SCHEMA, SHOTS, Loop, family, quads
 from couch.agent.motor import ATTEMPT_OK, MILESTONE, H
@@ -353,6 +353,24 @@ def test_an_unconfirmed_practice_object_ahead_of_the_chain_is_looked_at_and_only
         assert [(x["why"], x["wid"], x["k"], x["identity"]) for x in r] == [("arrive", "base", 1, yes)]
         assert ptr.got == ([("goto", 0, 1)] if yes else []) and ptr.k[0] == int(yes) and all(o is None for t, o, _ in outs if t < r[0]["seen"])
         assert all((o is not None and o[0] == "goal") == yes for t, o, _ in outs if t >= r[0]["seen"])
+
+
+def test_a_practice_object_candidate_ahead_takes_the_look_from_the_current_waypoints_entity_and_a_yes_jumps_the_chain_while_without_one_or_behind_the_waypoints_entity_keeps_it(tmp_path):
+    for name, post, k in (("ahead", True, 0), ("none", False, 0), ("behind", True, 3)):
+        d = tmp_path / name
+        d.mkdir()
+        c = json.loads(chain(d).read_text())
+        c["waypoints"][0]["entity"] = 2
+        c["waypoints"].append({"id": "star", "phrase": "the star", "expect": "touches the star", "entity": 2})
+        (d / "chain.json").write_text(json.dumps(c))
+        judge = Judge(lambda q: landed(q) | {"quadrant": "bottom_right"})
+        loop, ptr = Loop(d, 1, d / "chain.json", judge, FACTORS), Ptr(d / "chain.json", k=k)
+        outs = run(loop, 40, ptr=ptr, post=post, enemy=lambda t: [240.0, 120.0, 30.0, 30.0])
+        r, ahead = events(d), name == "ahead"
+        assert [a["kind"] for a in judge.asked] == ["identify"] and [(x["why"], x["entity"], x["wid"], x["k"], x["identity"]) for x in r] == [("arrive", 3, "base", 1, True) if ahead else ("arrive", 2, "star" if k else "lawn", k, True)]
+        assert ptr.got == ([("goto", 0, 1)] if ahead else []) and ptr.k[0] == (1 if ahead else k)
+        late = [o for t, o, _ in outs if t > r[0]["seen"]]
+        assert late and all(o is not None and o[0] == "goal" and o[1:3] == (aim(POST[2:6], "top") if ahead else (240.0, 135.0)) for o in late)
 
 
 class Proposer:
