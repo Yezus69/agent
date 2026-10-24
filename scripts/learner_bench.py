@@ -88,7 +88,7 @@ def main():
     a = ap.parse_args()
     dev = torch.device(a.device)
     res = {"device": torch.cuda.get_device_name(dev), "updates": [updates(dev, 32, 200), updates(dev, 16, 200), updates(dev, 8, 200)],
-           "plan_search": plans(dev, (300, 30, 10)), "plan_distill_setting": plans(dev, (128, 16, 4)), "act_40": act(dev)}
+           "plan_search": plans(dev, (300, 30, 10)), "plan_distill_setting": plans(dev, (128, 16, 4)), "observe_act": [act(dev, n) for n in (1, 8, 40)]}
     print(json.dumps(res, indent=1), flush=True)
     if a.out:
         json.dump(res, open(a.out, "w"), indent=1)
