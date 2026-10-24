@@ -101,6 +101,11 @@ Use READ_FIRST.md: revisiting requires a materially changed mechanism, condition
   so far contains a real landing on the post (all 93 attempt shots > 300 u away; Sol's "landed" were errors). Valid negative for a single-frame contact claim; the
   continuous relation (dy, dx, size ratio) is the usable signal and asynchronous attempt labels replace the per-tick contact claim.
 
+- **Local VLM (Qwen3.6-35B) naming what the agent did, 300 own clips (10-24 15:06, runs/s5/naming/NAMING.md)** — withheld action precision 0.88 / outcome 0.90 by the
+  lenient measure but shuffled labels score 0.43 / 0.81 (generic labels carry it); events missed: damage 0/9, knocked back 0/17, jump 5/33; never abstains; Qwen vs Sol
+  agreement 55% (kappa 0.48). Sol: 0.95 on 40 withheld clips (uncertified; ~180 clips to clear a 0.90 lower bound at ~2.3% of the weekly meter), 8,000 clips/week at
+  full budget. Valid negative for dense local captioning as goal supervision; Sol on sense-flagged clips is the usable form.
+
 ## Whole architectures (retired)
 - **RSSM "mind"** (July-Aug, weeks) — RSSM world model, imagination actor-critic, replay, self-imitation, place memory,
   novelty, savestate curricula. 5.23M decisions, 211k learner steps, 55k archive nodes: 0 stars, best sealed student 1/16

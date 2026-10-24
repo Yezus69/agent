@@ -3,6 +3,11 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 15:50: naming pilot: the local VLM cannot name events; Sol can, at a price (runs/s5/naming/NAMING.md)
+Qwen misses most events and invents some (shuffled labels score nearly as well); Sol 0.95 on 40 withheld clips, ~8,000 clips a week
+at the whole budget. Captions are not the foundation (JEPA path unaffected); Sol labels clips the agent's own senses flag, and
+Sol/Luna run the model/rival goal protocol at low frequency.
+
 ## 2026-10-24 15:45: JEPA plan of record with Astra's gates (runs/s5/JEPA.md 15:45)
 B builds the flat JEPA on the clean archive (tokens compressed, stick categorical + button bits, inverse-dynamics head, SIGReg,
 discrete CEM, amortised 10 Hz policy) with the H1 offline gate (6-h cap, cuda:1); A finishes the archive/Store/resume and a
