@@ -12,7 +12,7 @@ from couch.agent.crl import entarr, mlp
 from couch.agent.motor import H, onehot
 from couch.agent.relation import prices as rprices, relation
 from couch.agent.scorer import COMMIT, GAMMA, ROW, WAIT
-from couch.agent.wm import CTX, FACT, KS, L, WARM, WM, labels, stack
+from couch.agent.wm import CTX, FACT, KS, L, MOVE, WARM, WM, labels, stack
 from couch.perception.entities import pack
 
 QK, G, NSTEP = (20, 30, 50, 100), 5, 2
@@ -130,7 +130,7 @@ def place(cand, dl, T, factors):
     return torch.where(inside[..., None], got, neutral(factors, cand.device))
 
 
-def price_terms(wm, pol, mem, pads, foot0, goal, has, P, kend, tcost, ks=(5, 10, 20), ref=None, dl=0):
+def price_terms(wm, pol, mem, pads, foot0, goal, has, P, kend, tcost, ks=(5, 10, 20), ref=None, dl=0, anchor_xy=None):
     N, M, T = pads.shape[:3]
     kmax = int(kend.max()) if torch.is_tensor(kend) else int(kend)
     kk = [k for k in KS if k <= kmax]
@@ -140,10 +140,17 @@ def price_terms(wm, pol, mem, pads, foot0, goal, has, P, kend, tcost, ks=(5, 10,
     je = (kt[None, None] < kend[..., None]).sum(-1)
     sel = torch.tensor([k in ks for k in kk], device=pads.device)[None, None] | (kt[None, None] > ks[-1])
     sel = sel & (kt[None, None] <= kend[..., None])
-    dist = (foot0[None, :, None, None] + 60 * fo[..., :2] - goal[None, :, None, None]).norm(dim=-1)
-    near = torch.where(sel[None], dist + tcost * kt, float("inf")).min(-1).values + tcost * torch.as_tensor(dl, device=pads.device)
-    E = dist.shape[0]
-    gc = (near + dist.gather(-1, je[None, ..., None].expand(E, N, M, 1))[..., 0]) * has.float()[None, :, None]
+    E = fo.shape[0]
+    if anchor_xy is None:
+        if has.bool().any():
+            raise ValueError("goal costs require camera-compensated anchor_xy positions; raw WM screen feet are not navigation geometry")
+        gc = fo.new_zeros(E, N, M)
+    else:
+        if anchor_xy.shape != (N, M, T, 2):
+            raise ValueError("anchor_xy must give each candidate tick's position in the anchor camera frame")
+        dist = (anchor_xy[:, :, [k - 1 for k in kk]].float() - goal[:, None, None]).norm(dim=-1)
+        near = torch.where(sel, dist + tcost * kt, float("inf")).min(-1).values + tcost * torch.as_tensor(dl, device=pads.device)
+        gc = ((near + dist.gather(-1, je[..., None])[..., 0]) * has.float()[:, None])[None].expand(E, -1, -1)
     p = torch.sigmoid(out.gather(-2, je[None, ..., None, None].expand(E, N, M, 1, 4))[..., 0, :])[..., ORDER]
     qa = pol.critic(hz.gather(2, je[..., None, None].expand(N, M, 1, hz.shape[-1]))[:, :, 0]).float()
     q = torch.sigmoid(qa[..., :4])[..., ORDER][None]
@@ -166,8 +173,8 @@ def curious(info, P):
     return u * (1 - w[..., :2]).prod(-1).min(0).values
 
 
-def cost(wm, pol, mem, pads, foot0, goal, has, P, kend=H, tcost=3.0, beta=1.0, ref=None, curiosity=0.0, dl=0):
-    c, info = price_terms(wm, pol, mem, pads, foot0, goal, has, P, kend, tcost, ref=ref, dl=dl)
+def cost(wm, pol, mem, pads, foot0, goal, has, P, kend=H, tcost=3.0, beta=1.0, ref=None, curiosity=0.0, dl=0, anchor_xy=None):
+    c, info = price_terms(wm, pol, mem, pads, foot0, goal, has, P, kend, tcost, ref=ref, dl=dl, anchor_xy=anchor_xy)
     c = c.mean(0) + beta * info["dis"]
     if curiosity:
         info["cur"] = curious(info, P)
@@ -237,8 +244,12 @@ def window(s, b, w0, pos, n=NSTEP):
     if s.ent is not None and w0 < len(s.ent):
         x = entarr(np.asarray(s.ent[w0:w0 + L, b]))
         ent[:len(x)] = x
+    t = w0 + np.asarray(pos, np.int64)
+    move = np.asarray(s.y[t, b], np.float32) if s.labels else np.full((len(t), len(MOVE), 2), np.nan, np.float32)
+    ok = np.isfinite(move).all(-1) & (s.seg[t[:, None] + np.asarray(MOVE), b] == s.seg[t, b][:, None]) & (np.nan_to_num(s.foot[t, b, 2].astype(np.float32)) > 0.5)[:, None]
+    move[~ok] = np.nan
     out = {"tok": s.frames(b, w0, CTX, np.empty((CTX, 15, 20, 64), np.int8)), "pad": s.pad[w0 - 1:w0 + L, b].astype(np.int64), "foot": s.foot[sl, b].astype(np.float32), "ev": e.astype(np.float32),
-           "ent": ent, "pos": np.asarray(pos, np.int64), "y": y, "gm": gm, "qy": qy, "qb": qb, "qm": qm, "qd": qd, "sensed": s.wsens.astype(np.float32)}
+           "ent": ent, "pos": np.asarray(pos, np.int64), "y": y, "gm": gm, "qy": qy, "qb": qb, "qm": qm, "qd": qd, "sensed": s.wsens.astype(np.float32), "move": move, "seg": s.seg[sl, b]}
     if hasattr(s, "rev"):
         rl, rm, _ = rellabels(s.rev[sl, b], s.rprog[sl, b], s.ron[sl, b], s.ustop[sl, b], s.seg[sl, b], pos, n=n)
         out |= {"rl": rl, "rm": rm, "rs": np.float32(s.rsens and w0 + L <= len(s.ent))}

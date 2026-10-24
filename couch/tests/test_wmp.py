@@ -44,6 +44,10 @@ def synth(root, seed=0, spots=False):
     return root / "store"
 
 
+def still_dyn():
+    return SimpleNamespace(rollout=lambda tok3, prev, foot3, futs: foot3[:, -1, None, None, :2].expand(*futs.shape[:3], 2).clone())
+
+
 def tiny(recur=0):
     torch.manual_seed(0)
     return WM(d=32, slots=4, layers=1, heads=2, recur=recur).eval(), Policy(FACT, d=32, w=32)
@@ -134,18 +138,19 @@ def test_roll_matches_the_world_model_heads_and_cost_shapes(tmp_path, recur):
     cand[..., 0] = torch.randint(0, 25, (4, 5, H))
     P = torch.tensor([[1800.0, 540.0, -540.0, -300.0]]).expand(4, -1)
     foot0, goal = torch.full((4, 2), 100.0), torch.full((4, 2), 150.0)
+    anchor_xy = foot0[:, None, None].expand(4, 5, H, 2)
     with torch.no_grad():
-        c, info = cost(wm, pol, mem.flatten(0, 1), cand, foot0, goal, torch.ones(4), P)
+        c, info = cost(wm, pol, mem.flatten(0, 1), cand, foot0, goal, torch.ones(4), P, anchor_xy=anchor_xy)
         c0, _ = cost(wm, pol, mem.flatten(0, 1), cand, foot0, goal, torch.zeros(4), P * 0, beta=0.0)
         dl = torch.tensor([[0, 5, 10, 50, 30]]).expand(4, -1)
         kend = torch.tensor([20, 30, 30, 100, 50])[None].expand(4, -1)
         pads = place(cand, dl, 100, FACT)
-        cd, _ = cost(wm, pol, mem.flatten(0, 1), pads, foot0, goal, torch.ones(4), P, kend)
+        cd, _ = cost(wm, pol, mem.flatten(0, 1), pads, foot0, goal, torch.ones(4), P, kend, anchor_xy=foot0[:, None, None].expand(4, 5, 100, 2))
     assert c.shape == (4, 5) and torch.isfinite(c).all() and (c0.abs() < 1e-6).all() and info["p"].shape == (4, 5, 4) and cd.shape == (4, 5) and torch.isfinite(cd).all()
     torch.nn.init.normal_(pol.critic[-1].weight, std=1.0)
     with torch.no_grad():
-        cr, ir = cost(wm, pol, mem.flatten(0, 1), cand, foot0, goal, torch.ones(4), P, ref=2)
-        cn, iq = cost(wm, pol, mem.flatten(0, 1), cand, foot0, goal, torch.ones(4), P)
+        cr, ir = cost(wm, pol, mem.flatten(0, 1), cand, foot0, goal, torch.ones(4), P, ref=2, anchor_xy=anchor_xy)
+        cn, iq = cost(wm, pol, mem.flatten(0, 1), cand, foot0, goal, torch.ones(4), P, anchor_xy=anchor_xy)
     assert torch.equal(ir["q"][..., :2], iq["q"][..., :2]) and (ir["q"][..., 2:] <= ir["q"][:, 2:3, 2:]).all() and torch.equal(ir["q"][:, 2], iq["q"][:, 2])
     assert (cr >= cn - 1e-4).all() and (cr > cn + 1e-3).any() and torch.allclose(cr[:, 2], cn[:, 2])
     assert pads.shape == (4, 5, 100, 9) and torch.equal(pads[:, 1, 5:25], cand[:, 1]) and (pads[:, 1, :5, 0] == 12).all() and (pads[:, 1, 25:, 1:] == 0).all() and torch.equal(pads[:, 0, :H], cand[:, 0])
@@ -199,20 +204,21 @@ def test_the_trainer_learns_the_td_critic_and_curiosity_zero_is_bitwise_unchange
         p.requires_grad_(False)
     pol.p_dh, pol.p_md, pol.t_ms, pol.events = 0.3, 0.1, None, [1, 5, 0, 0]
     a = SimpleNamespace(samples=6, random=2, temp=1.0, tcost=3.0, beta=1.0, tau=0.5)
+    torch.nn.init.normal_(pol.actor.out.weight, std=0.05)
     opt = torch.optim.Adam(pol.parameters(), 3e-3)
     from couch.agent.scorer import PX, price
     P = torch.as_tensor(price(pol, np.full(12, PX * 60.0, np.float32)))
     chunks, rng, hist = Chunks(1, FACT, 0), np.random.default_rng(1), []
     fixed = mo.batch(4)
     assert fixed["qb"].shape == fixed["qy"].shape == (4, 3, len(QK), 4) and fixed["qd"].shape == (4, 3) and (fixed["qd"] <= 2 * H).all() and (fixed["qb"] > 0).any()
-    run = lambda a, seed: (torch.manual_seed(seed), wp.step_losses(wm, pol, fixed, a, np.random.default_rng(seed), Chunks(1, FACT, seed), P, torch.device("cpu")))[1]
+    run = lambda a, seed: (torch.manual_seed(seed), wp.step_losses(wm, pol, fixed, a, np.random.default_rng(seed), Chunks(1, FACT, seed), P, torch.device("cpu"), dyn=still_dyn()))[1]
     with torch.no_grad():
         l0, m0 = run(a, 3)
         l1, m1 = run(SimpleNamespace(**vars(a), curiosity=0.0), 3)
         l2, m2 = run(SimpleNamespace(**vars(a), curiosity=1.0), 3)
     assert all(torch.equal(l0[k], l1[k]) for k in l0) and m0 == m1 and torch.equal(l0["q"], l2["q"]) and l2["im"] != l0["im"] and m2["cur_actor"] > 0 and np.isfinite(m2["cur_logged"])
     for _ in range(40):
-        l, met = wp.step_losses(wm, pol, fixed, a, rng, chunks, P, torch.device("cpu"))
+        l, met = wp.step_losses(wm, pol, fixed, a, rng, chunks, P, torch.device("cpu"), dyn=still_dyn())
         loss = l["im"] + 0.5 * l["bc"] + l["q"]
         opt.zero_grad()
         loss.backward()
@@ -235,11 +241,12 @@ def test_curiosity_zero_cost_is_bitwise_the_old_cost_and_the_bonus_is_safe_disag
     cand[..., 0] = torch.randint(0, 25, (4, 5, H))
     P = torch.tensor([[1800.0, 540.0, -540.0, -300.0]]).expand(4, -1)
     foot0, goal = torch.full((4, 2), 100.0), torch.full((4, 2), 150.0)
+    anchor_xy = foot0[:, None, None].expand(4, 5, H, 2)
     with torch.no_grad():
         mem = wm.state(bt)[0].flatten(0, 1)
-        c, i = cost(wm, pol, mem, cand, foot0, goal, torch.ones(4), P)
-        c0, i0 = cost(wm, pol, mem, cand, foot0, goal, torch.ones(4), P, curiosity=0.0)
-        c1, i1 = cost(wm, pol, mem, cand, foot0, goal, torch.ones(4), P, curiosity=2.0)
+        c, i = cost(wm, pol, mem, cand, foot0, goal, torch.ones(4), P, anchor_xy=anchor_xy)
+        c0, i0 = cost(wm, pol, mem, cand, foot0, goal, torch.ones(4), P, curiosity=0.0, anchor_xy=anchor_xy)
+        c1, i1 = cost(wm, pol, mem, cand, foot0, goal, torch.ones(4), P, curiosity=2.0, anchor_xy=anchor_xy)
     assert torch.equal(c, c0) and "cur" not in i0 and (i1["cur"] > 0).all() and torch.allclose(c1, c - 2.0 * i1["cur"])
     w, fe = i1["w"], i1["fe"]
     u = (fe[0] - fe[1]).norm(dim=-1) + (P.abs()[:, None] * (w[0] - w[1]).abs()).sum(-1)
@@ -342,6 +349,6 @@ def test_a_placed_hold_pays_its_ticks_in_the_goal_cost_and_not_in_the_harm():
     pads = place(cand.expand(-1, 2, -1, -1), torch.tensor([[30, 30]]).expand(2, -1), 50, FACT)
     P, f, g = torch.tensor([[1800.0, 540.0, -540.0, 0.0]]).expand(2, -1), torch.full((2, 2), 100.0), torch.full((2, 2), 150.0)
     with torch.no_grad():
-        c, _ = cost(wm, pol, mem, pads, f, g, torch.ones(2), P, 50, 3.0, dl=torch.tensor([[0, 30]]))
+        c, _ = cost(wm, pol, mem, pads, f, g, torch.ones(2), P, 50, 3.0, dl=torch.tensor([[0, 30]]), anchor_xy=f[:, None, None].expand(2, 2, 50, 2))
         h, _ = cost(wm, pol, mem, pads, f, g, torch.zeros(2), P, 50, 3.0, dl=torch.tensor([[0, 30]]))
     assert torch.allclose(c[:, 1] - c[:, 0], torch.tensor(90.0)) and torch.equal(h[:, 0], h[:, 1])

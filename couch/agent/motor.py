@@ -527,7 +527,7 @@ class Proposer:
         for j, i in enumerate(due):
             self.asked[i] = t
             kk = int(k[j])
-            out[i] = ("edge", self.edges[kk - 300]) if kk >= 300 else ("goal", float(xy[j, 0]), float(xy[j, 1]), "walk", -1)
+            out[i] = ("edge", self.edges[kk - 300]) if kk >= 300 else ("goal", float(xy[j, 0]), float(xy[j, 1]), None, -1)
             self.answers.append({"env": i, "t": int(t), "k": kk})
         return out
 

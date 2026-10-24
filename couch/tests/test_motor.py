@@ -222,7 +222,7 @@ def test_the_proposer_points_at_once_and_turns_edges_into_edge_answers():
     p = Proposer(FixedHead(), 2)
     p.tok3 = torch.zeros(2, 3, 15, 20, 64, dtype=torch.int8)
     out = p(0, np.array([True, True]))
-    assert out[0] == ("goal", 88.0, 24.0, "walk", -1) and out[1] == ("edge", "top")
+    assert out[0] == ("goal", 88.0, 24.0, None, -1) and out[1] == ("edge", "top")
     assert p(1, np.array([True, True])) == [None, None]
 
 
@@ -348,7 +348,7 @@ def test_the_player_falls_back_to_its_reflex_pointer_while_system_2_is_capped(tm
     for t in range(200):
         p.offer([j])
         outs.append(p(t, np.array([True]))[0])
-    assert s2.calls == 0 and p.reflex >= 2 and outs[0] == ("goal", 88.0, 24.0, "walk", None, True)
+    assert s2.calls == 0 and p.reflex >= 2 and outs[0] == ("goal", 88.0, 24.0, None, None, True)
     assert "reflex" in p.settled(0, 199)
     s2.weekly = 50
     p.offer([j])

@@ -722,7 +722,7 @@ class ChainPointer:
             for i in np.flatnonzero(free):
                 a = got[i]
                 if a is not None:
-                    out[i], self.asked[i] = a if self.instant or a[0] != "goal" else ("goal", a[1], a[2], "walk", None, True), tick
+                    out[i], self.asked[i] = a if self.instant or a[0] != "goal" else ("goal", a[1], a[2], a[3], None, True), tick
         for i in np.flatnonzero(((self.still >= HOLD) | ((self.fstill >= HOLD) & (self.ema >= PUSH) & (self.owner == PROPOSER))) & (self.owner != PLAYER) & (self.busy <= tick)):
             self.program(out, i, self.chunks.seq(1, int(self.rng.integers(20, 41)))[0], "release")
             self.still[i] = self.fstill[i] = 0
@@ -746,7 +746,7 @@ class ChainPointer:
             for i in mine:
                 w, ph = self.cur(i), self.phrase(i)
                 if self.sent[i] != (w["id"], self.v[i]) or not self.same(self.trying[i], ph):
-                    out[i], self.sent[i], self.asked[i] = ("goal", 0, 0, [], w["pads"], "lost", self.queue(i)), (w["id"], self.v[i]), tick
+                    out[i], self.sent[i], self.asked[i] = ("goal", 0, 0, None, w["pads"], "lost", self.queue(i)), (w["id"], self.v[i]), tick
                     self.emits.append({"env": int(i), "t": int(tick), "wp": w["id"], "phrase": ph})
                     self.counts["sent"] += 1
         elif self.net is not None and self.tok3 is not None:
@@ -859,7 +859,7 @@ class ChainPointer:
                 go.append(j)
             elif self.lost[i] != (self.k[i], self.v[i], self.start[i]):
                 self.lost[i] = (self.k[i], self.v[i], self.start[i])
-                out[i], self.asked[i] = ("goal", 0, 0, [], self.cur(i)["pads"], "lost", self.queue(i)), self.tick
+                out[i], self.asked[i] = ("goal", 0, 0, None, self.cur(i)["pads"], "lost", self.queue(i)), self.tick
                 self.counts["lost"] += 1
         if not go:
             return
@@ -877,7 +877,7 @@ class ChainPointer:
             if jump[q] and far[q]:
                 self.program(out, i, self.hop(i, (x, y)), "hops")
             elif conf[q] >= 0.3 and far[q]:
-                out[i], self.asked[i] = ("goal", x, y, [], None, True, [texts[j][0]]), self.tick
+                out[i], self.asked[i] = ("goal", x, y, None, None, True, [texts[j][0]]), self.tick
                 self.counts["goals"] += 1
 
     def grounding(self):

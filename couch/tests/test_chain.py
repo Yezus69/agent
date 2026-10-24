@@ -190,7 +190,7 @@ def test_qwen_emits_queue_and_advances_on_reached(tmp_path):
     sent = []
     run(ptr, sim, 0, 120, lambda t, out: sent.append(out[0]) if out[0] is not None and out[0][5:6] == ("lost",) else None)
     a = sent[0]
-    assert a[0] == "goal" and a[5] == "lost" and a[6][0] in ptr.wps[0]["arms"] and a[6][1:] == ["the far end of the bridge", "the top of the anchor post"]
+    assert a[0] == "goal" and a[3] is None and a[5] == "lost" and a[6][0] in ptr.wps[0]["arms"] and a[6][1:] == ["the far end of the bridge", "the top of the anchor post"]
     assert isinstance(a[4], np.ndarray) and len(a[4]) == 2 * 6
     ptr.attempt(a[6][0], "tries", env=0)
     out = tick(ptr, sim, 120)
@@ -210,7 +210,7 @@ def test_student_goals_hop_and_done(tmp_path):
     sim.push(0, entry())
     outs = run(ptr, sim, 0, 140)
     goals = [o[0] for o in outs if o[0] is not None and len(o[0]) == 7 and o[0][5] is True]
-    assert goals and goals[-1][1:3] == (3 * 16 + 8.0, 5 * 16 + 8.0) and goals[-1][6] == [ptr.wps[0]["arms"][ptr.v[0]]]
+    assert goals and goals[-1][1:3] == (3 * 16 + 8.0, 5 * 16 + 8.0) and goals[-1][3] is None and goals[-1][6] == [ptr.wps[0]["arms"][ptr.v[0]]]
     ptr.net.jump = 10.0
     outs = run(ptr, sim, 140, 150)
     hop = [o[0] for o in outs if o[0] is not None and o[0][0] == "program"][0]
@@ -531,7 +531,7 @@ def test_hybrid_lost_spell_then_found(tmp_path):
     sim.push(0, entry())
     outs = run(ptr, sim, 0, 140)
     lost = [o[0] for o in outs if o[0] is not None and o[0][0] == "goal" and o[0][5:6] == ("lost",)]
-    assert len(lost) == 1 and lost[0][1:3] == (0, 0) and lost[0][6][0] in ptr.wps[0]["arms"]
+    assert len(lost) == 1 and lost[0][1:3] == (0, 0) and lost[0][3] is None and lost[0][6][0] in ptr.wps[0]["arms"]
     assert not [o[0] for o in outs if o[0] is not None and o[0][5:6] == (True,)] and ptr.counts["hops"] == 0
     assert ptr.counts["lost"] == 1 and ptr.grounding().tolist() == [True]
     ptr.attempt(lost[0][6][0], "reached", 3.0, env=0)

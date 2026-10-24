@@ -6,6 +6,14 @@ entry to 2-4 lines. Numbers come from memory notes, git history (tags `pre-*`, `
 docs/STATE.md; they hold for the setup named. BIASED = later found biased by a harness bug: re-measure before building on
 it. "Rejected by rule" = not disproven, only against an owner rule in AGENTS.md (the rule is named). Times are wall-clock
 estimates from commit and note dates. Telemetry was used only to score unless an entry says otherwise.
+Historical "Do not revisit" wording applies to the failed setup; it is not an owner-imposed ban on an algorithm family.
+Use READ_FIRST.md: revisiting requires a materially changed mechanism, conditions or evidence, not a new name.
+
+## Latest controlled verdict
+- **Matched Dyn continuation** (10-23, runs/audit23; 20 min collection, ~82 s parallel training, 40 min parallel evaluation) — 10000 updates each: course entries real 2/12, frozen parent 3/12, future-action-shuffled 0/12 with thinker off; thinker on 0/12 in every arm; zero stars.
+  Valid completed test; no gameplay gain established (real-parent -8.3 pp, paired CI95 [-41.7,+25.0]); thinker-on lacked primary exposure. Fresh prediction improved 7.11→5.35 px, older prediction worsened 13.18→14.98; shuffled old error 27.22.
+  Collection preceded the additional button-default repair; every scored arm used the same repaired code. All 53123 sustained-neither windows lacked motion targets and were excluded by this sampler; this limits coverage, not a demonstrated sole cause of failure.
+  Preserve the parent, descendants, optimizer/RNG, replay and saves. Next tests need valid supervision in failed states and useful executed practice; keep frozen-parent and shuffled controls. See runs/audit23/RESULT.md, ANALYSIS.md, SUPPORT_LABEL_AUDIT.md.
 
 ## Whole architectures (retired)
 - **RSSM "mind"** (July-Aug, weeks) — RSSM world model, imagination actor-critic, replay, self-imitation, place memory,
@@ -446,7 +454,9 @@ only after it agrees with it on the planner's own pools (the WM foot cost ran ag
 
 - **Thinker-off outcome RL on course re-entry (R1, 10-18 morning, runs/rl/exp/r1, ~4 GPU-h + a night of team design)** —
   the VLM was taken out of the loop for a clean evaluation, so the only stage with supply was re-entering the course from the
-  painting room, which the prior already did 83-95%; 0/144 body-cycles reached the castle door alive, 0 bridge crossings.
+  painting room, which the prior already did 83-95%. CORRECTION (2026-10-23): the former claim of 0/144 alive door
+  arrivals and zero bridge crossings was retracted in runs/s3/MINED_SYNTHESIS.md: blank loading frames were counted
+  as deaths; F0 reached the door 15/48 before death and P crossed three times. Do not use the old number as a premise.
   No evidence either way; the learner also had five defects found after the run (runs/rl/design/R1_DIAGNOSIS.md). Rule:
   train where the agent fails AND sometimes succeeds, with the thinker and grounder in.
 - **VLM + RL pilot: outcome-trained selector over the hands' chunks (r1, 10-18 16:48-17:49, runs/vrl/exp/r1, 12 bodies,

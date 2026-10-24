@@ -569,8 +569,9 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         continue
                     prog.clear(i)
                     wasprog[i] = False
-                    allow[i] = a[0] == "frame"
-                    for b in (a[3] if a[0] == "goal" and isinstance(a[3], list) else []):
+                    use = a[3] if a[0] == "goal" else a[2] if a[0] == "edge" and len(a) == 4 else None
+                    allow[i] = use is None or a[0] == "frame"
+                    for b in use if isinstance(use, list) else []:
                         if b in names:
                             allow[i, names.index(b)] = True
                     if a[0] == "edge":
@@ -796,7 +797,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                         if not has[i] or frame[i] or edge[i] >= 0:
                             plan.best[i] = None
                         goal[i] = torch.tensor(a[1:3], device=dev, dtype=goal.dtype)
-                        has[i], frame[i], lift[i], follow[i], edge[i], left[i], allow[i] = True, False, False, False, -1, a[3], False
+                        has[i], frame[i], lift[i], follow[i], edge[i], left[i] = True, False, False, False, -1, a[3]
                         if a[0] == "back" and prog.active()[i]:
                             prog.clear(i)
                     outcome_log(run, store, [(int(i), "attempt_ok", ATTEMPT_OK, tick, int(back)) for i, back in loop.marks], crl)

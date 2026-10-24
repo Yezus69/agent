@@ -282,7 +282,9 @@ def test_drive_plans_toward_the_loops_goals_with_the_programs_buttons_and_marks_
         def close(self):
             pass
     loop = Fake()
-    play.drive(Env(tmp_path, 2, 30), tmp_path, 5, Tokens(), Foot(), Flow(), Dyn(), Thinker(2, {}, []), device="cpu", film=0, loop=loop)
+    pointer = Thinker(2, {1: [(i, ("goal", 250, 120, [], None, True, ["target"])) for i in range(2)]}, [])
+    pointer.asked[:] = 0
+    play.drive(Env(tmp_path, 2, 30), tmp_path, 5, Tokens(), Foot(), Flow(), Dyn(), pointer, device="cpu", film=0, loop=loop)
     assert loop.got and all(g[1] == 2 for g in loop.got) and not loop.got[0][3].any()
     away = [t for t, (idx, _, g) in enumerate(HOLDS) if 0 in idx and g[idx.index(0)].tolist() == [300.0, 200.0]]
     toward = [(idx, a) for (idx, a), (_, _, g) in zip(calls, HOLDS) if 1 in idx and g[idx.index(1)].tolist() == [40.0, 60.0]]

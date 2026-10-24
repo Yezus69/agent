@@ -11,7 +11,7 @@ from couch.agent.scorer import GAMMA, PX, price
 from couch.agent.wm import CTX, FACT, L, WM, Data
 from couch.agent.wmp import QK, REL, W50, Moments, Policy, attach, cost, rellabels
 from couch.perception.entities import pack
-from couch.tests.test_wmp import N, R, synth
+from couch.tests.test_wmp import N, R, still_dyn, synth
 
 
 def ents(root, seed=0):
@@ -86,7 +86,7 @@ def test_the_relation_critic_trains_with_a_shuffled_twin_and_prices_into_the_cos
         row = []
         for i, (pol, opt) in enumerate(zip(pols, opts)):
             perm = (torch.arange(6) + 1) % 6 if i else None
-            l, met = wp.step_losses(wm, pol, bt, a, rng, Chunks(1, FACT, 0), P, dev, pre, perm)
+            l, met = wp.step_losses(wm, pol, bt, a, rng, Chunks(1, FACT, 0), P, dev, pre, perm, dyn=still_dyn())
             loss = l["im"] + 0.5 * l["bc"] + l["q"] + l["rel"]
             opt.zero_grad()
             loss.backward()
@@ -102,9 +102,9 @@ def test_the_relation_critic_trains_with_a_shuffled_twin_and_prices_into_the_cos
         cand = torch.randint(0, 2, (18, 5, H, 9))
         cand[..., 0] = torch.randint(0, 25, (18, 5, H))
         foot0, goal = torch.full((18, 2), 100.0), torch.full((18, 2), 150.0)
-        c, info = cost(wm, pol, mem, cand, foot0, goal, torch.ones(18), P)
+        c, info = cost(wm, pol, mem, cand, foot0, goal, torch.ones(18), P, anchor_xy=foot0[:, None, None].expand(18, 5, H, 2))
         pol.rprice = None
-        c0, i0 = cost(wm, pol, mem, cand, foot0, goal, torch.ones(18), P)
+        c0, i0 = cost(wm, pol, mem, cand, foot0, goal, torch.ones(18), P, anchor_xy=foot0[:, None, None].expand(18, 5, H, 2))
     assert "rel" in info and "rel" not in i0 and torch.allclose(c, c0 - info["rel"], atol=1e-3) and (info["p50"] >= 0).all()
     path = tmp_path / "p.pt"
     pols[1].save(path)

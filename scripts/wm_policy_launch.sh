@@ -3,7 +3,7 @@
 # refuses on a KILL or on gates that did not separate (FORCE=1 overrides), trains the WM actor-critic on cuda:1 for $P1 min, then plays
 # a $ENVS-body fleet from power-on for $MINUTES min, arms by parity: W = even bodies (scorer arm M: the WM's open-loop rollout scores the
 # whole pool, the actor fills the 64 proposal rows, the timing search runs through the WM) vs C = odd bodies (current hands: controls
-# model + CRL crl_F priced, its proposals and timing). The policy keeps training on cuda:1 over every store including the fleet's own
+# model + CRL crl_F priced, its proposals and timing). Phase 1 uses explicit STORES; phase 2 adds the current fleet's RUN/store
 # (re-indexed every 30 min); the fleet hot-reloads it at each save. Watcher: learning curve W vs C every 20 min, regions every hour.
 # Kill W (touch $RUN/STOP) if after 3 fleet hours W's (hits+deaths) per course-hour is above C's with CI90 > 1, or W reaches the course
 # on fewer than half of C's lives (curve.txt); expected: W fewer hits per approach than C (the WM prices the chunk), arrivals equal.
@@ -11,6 +11,8 @@
 set -euo pipefail
 cd /home/yezus/agent
 MODE=${MODE:-dry}
+: "${DYN:?Set DYN to the audited planner checkpoint shared by policy training and play}"
+: "${STORES:?Set STORES to explicit comma-separated own-experience Store directories}"
 PY=/home/yezus/venvs/gpu/bin/python
 TREE=${TREE:-/home/yezus/agent/.claude/worktrees/wf_3babceca-bf3-2}
 WMD=${WMD:-runs/s4/wm}
@@ -26,19 +28,19 @@ SEED=${SEED:-31}
 FORCE=${FORCE:-0}
 REFLECT=${REFLECT:-1}
 log() { echo "$(date '+%F %T') wm_policy_launch[$MODE]: $*"; }
-POL1=($TREE/scripts/wm_policy.py --wm $WMD --out $POUT --dev cuda:1 --minutes $P1 --batch 16 --anchors 4 --samples 16 --warm 2000 --save-min 15 --refresh-min 0)
-POL2=($TREE/scripts/wm_policy.py --wm $WMD --out $POUT --dev cuda:1 --minutes $((MINUTES + 30)) --batch 16 --anchors 4 --samples 16 --warm 2000 --save-min 30 --refresh-min 30 --follow 1)
+POL1=("$TREE/scripts/wm_policy.py" --wm "$WMD" --dyn "$DYN" --stores "$STORES" --out "$POUT" --dev cuda:1 --minutes "$P1" --batch 16 --anchors 4 --samples 16 --warm 2000 --save-min 15 --refresh-min 0)
+POL2=("$TREE/scripts/wm_policy.py" --wm "$WMD" --dyn "$DYN" --stores "$STORES,$RUN/store" --out "$POUT" --dev cuda:1 --minutes "$((MINUTES + 30))" --batch 16 --anchors 4 --samples 16 --warm 2000 --save-min 30 --refresh-min 30 --follow 1)
 DRIVE=($TREE/scripts/drive.py --run $RUN --envs $ENVS --minutes $MINUTES --hz 0 --point 0 --chain $RUN/chain.json --chain-mode student --arrive 1 --ontop-check 1 --xp 0.3 --eps 0.10
        --crl $CRL --crl-arms V --prop 64 --timing V,M --timing-k 16 --timing-terms death,hit,dealt --wm-policy $POUT/wmp.pt --arm-wm even
        --verify 1 --verify-cap 60 --life-cap 60 --store 1 --sense 1 --hurt-head $HURT --arm-restart none
        --timings runs/s3/x3C/chain.jsonl,runs/s3/x3D/chain.jsonl,runs/s4/gbR/chain.jsonl,runs/s4/full/run/chain.jsonl --brake 60 --arm-brake all --brake-near 5 --gap 12
-       --luna gpt-6-luna --luna-cap 9 --luna-checks arrive,ontop --film 16 --gpus 2 --device cuda:0 --keep 8 --afloat A,B,Z --dyn runs/hands/f5/dyn.pt --seed $SEED --resume 0)
+       --luna gpt-6-luna --luna-cap 9 --luna-checks arrive,ontop --film 16 --gpus 2 --device cuda:0 --keep 8 --afloat A,B,Z --dyn "$DYN" --seed $SEED --resume 0)
 WATCH=($TREE/scripts/funnel.py $RUN --watch 20 --curve 1 --pair crl:M,crl:V)
 REG=($TREE/scripts/funnel.py $RUN --regions 1 --ref crl:V --stores s4/n1,s3/x1K --out $RUN/regions.json)
 REFL=($TREE/scripts/route.py --reflect $RUN --chain $RUN/chain.json --out $RUN/route --effort medium --every 90 --calls 10 --install 1 --dry 0)
 CMDS=("${POL1[*]}" "${POL2[*]}" "${DRIVE[*]}" "${WATCH[*]}" "${REG[*]}" "${REFL[*]}")
 miss=()
-for f in "$CRL" "$CHAIN0" "$HURT" runs/hands/f5/dyn.pt runs/s3/x3C/chain.jsonl runs/s3/x3D/chain.jsonl runs/s4/gbR/chain.jsonl runs/s4/full/run/chain.jsonl $WMD/pids.txt; do test -f "$f" || miss+=("file $f"); done
+for f in "$CRL" "$CHAIN0" "$HURT" "$DYN" runs/s3/x3C/chain.jsonl runs/s3/x3D/chain.jsonl runs/s4/gbR/chain.jsonl runs/s4/full/run/chain.jsonl "$WMD/pids.txt"; do test -f "$f" || miss+=("file $f"); done
 declare -A HELP
 for c in "${CMDS[@]}"; do
   s=${c%% *}

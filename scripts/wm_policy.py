@@ -1,5 +1,6 @@
 import argparse
 import glob
+import hashlib
 import json
 import os
 import re
@@ -13,10 +14,10 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from couch.agent.motor import H, Chunks
+from couch.agent.motor import H, Chunks, Dyn
 from couch.agent.scorer import PX, price
-from couch.agent.wm import WM, Data, device, stores
-from couch.agent.wmp import MIX, ORDER, QK, REL, RSC, Moments, Policy, attach, cost, gfeat, roll, summary, tally, tdloss
+from couch.agent.wm import MOVE, WM, Data, device
+from couch.agent.wmp import MIX, ORDER, QK, REL, RSC, Moments, Policy, attach, cost, gfeat, neutral, roll, summary, tally, tdloss
 
 SMALL = 0.1
 
@@ -40,16 +41,30 @@ def latest(path):
 def goals(bt, pos, rng, dev):
     B, A = pos.shape
     ar = torch.arange(B, device=dev)[:, None]
-    f0 = torch.nan_to_num(bt["foot"][ar, pos]).flatten(0, 1)
-    kg = torch.as_tensor(rng.integers(10, 51, (B, A)), device=dev)
-    fk = bt["foot"][ar, (pos + kg).clamp(max=bt["foot"].shape[1] - 1)].flatten(0, 1)
-    ok = torch.isfinite(fk[:, :2]).all(-1) & (fk[:, 2] > 0.5)
-    hind = torch.where(ok[:, None], torch.nan_to_num(fk[:, :2]), f0[:, :2])
+    foot = bt["foot"][ar, pos].flatten(0, 1)
+    visible = torch.isfinite(foot[:, :2]).all(-1) & (foot[:, 2] > 0.5)
+    f0 = torch.nan_to_num(foot)
+    move = bt["move"][:, :, MOVE.index(H)].flatten(0, 1)
+    ok = torch.isfinite(move).all(-1) & visible
+    hind = f0[:, :2] + torch.where(ok[:, None], move, 0.0)
     u = torch.as_tensor(rng.random(B * A), device=dev)
     rnd = (f0[:, :2] + torch.as_tensor(rng.uniform(-120, 120, (B * A, 2)), device=dev, dtype=torch.float32)).clamp(torch.tensor([0.0, 0.0], device=dev), torch.tensor([319.0, 239.0], device=dev))
     g = torch.where((u < 0.5)[:, None], hind, rnd)
-    has = (u < 0.8) & ((u >= 0.5) | ok)
+    has = visible & (u < 0.8) & ((u >= 0.5) | ok)
     return f0, g, has.float(), hind, ok.float()
+
+
+def dynstate(bt, factors):
+    pos, dev = bt["pos"], bt["pos"].device
+    ar = torch.arange(len(pos), device=dev)[:, None, None]
+    ix = pos[..., None] + torch.arange(-2, 1, device=dev)
+    seg = bt["seg"][ar, ix]
+    first = torch.where(seg[..., 1] != seg[..., 2], pos, torch.where(seg[..., 0] != seg[..., 2], pos - 1, pos - 2))
+    tok3 = bt["tok"][ar, ix.clamp_min(first[..., None])].flatten(0, 1)
+    foot3 = torch.nan_to_num(bt["foot"][ar, ix.clamp_min(first[..., None])]).flatten(0, 1)
+    prev = bt["pad"][ar, ix[..., :2] + 1]
+    prev = torch.where((seg[..., :2] == seg[..., 2:])[..., None], prev, neutral(factors, dev)).flatten(0, 1)
+    return tok3, prev, foot3
 
 
 def wmstate(wm, bt, dev):
@@ -88,7 +103,7 @@ def rel_loss(pol, bt, hzq, hzb, perm=None):
     return lh + lp + l5, met
 
 
-def step_losses(wm, pol, bt, a, rng, chunks, P, dev, pre=None, perm=None):
+def step_losses(wm, pol, bt, a, rng, chunks, P, dev, pre=None, perm=None, *, dyn):
     pos = bt["pos"]
     B, A = pos.shape
     ar, W = torch.arange(B, device=dev)[:, None], getattr(a, "curiosity", 0.0)
@@ -102,7 +117,8 @@ def step_losses(wm, pol, bt, a, rng, chunks, P, dev, pre=None, perm=None):
     rnd = chunks.gseq(N, a.random, dev)
     cand = torch.cat([smp, logged[:, None], rnd], 1)
     with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=dev.type == "cuda"):
-        c, info = cost(wm, pol, mem, cand, f0[:, :2], g, has, P, H, a.tcost, a.beta, ref=a.samples, curiosity=W)
+        anchor_xy = dyn.rollout(*dynstate(bt, wm.factors), cand)
+        c, info = cost(wm, pol, mem, cand, f0[:, :2], g, has, P, H, a.tcost, a.beta, ref=a.samples, curiosity=W, anchor_xy=anchor_xy)
         hza = roll(wm, mem, smp, [H])[0][:, :, 0]
     c = c.float()
     sd = c.std(1, keepdim=True) + 1.0
@@ -111,7 +127,7 @@ def step_losses(wm, pol, bt, a, rng, chunks, P, dev, pre=None, perm=None):
     lp, ent = pol.actor.logp(s, gi, prev, cand)
     l_im = -(trust * (w * lp).sum(1)).sum() / trust.sum().clamp_min(1e-6) / H
     lb, _ = pol.actor.logp(s, gh, prev, logged[:, None])
-    l_bc = -lb.mean() / H
+    l_bc = -(lb[:, 0] * hok).sum() / hok.sum().clamp_min(1) / H
     m = (bt["qm"].flatten(0, 1)[..., None] * bt["sensed"].repeat_interleave(A, 0)[:, None]).expand(-1, -1, 4)
     l_q, q, y = tdloss(pol.critic, hzq.float(), hzb.float(), bt["qy"].flatten(0, 1), bt["qb"].flatten(0, 1), m)
     with torch.no_grad():
@@ -124,7 +140,7 @@ def step_losses(wm, pol, bt, a, rng, chunks, P, dev, pre=None, perm=None):
                "press": (smp[..., 1:] > 0).float().mean(), "press_logged": (logged[..., 1:] > 0).float().mean(), "switch_logged": (logged[:, 1:, 0] != logged[:, :-1, 0]).float().mean(), "cells": torch.tensor([float(len(torch.unique(x))) for x in st[:8].flatten(0, 1)]).mean(), "switch": (st[..., 1:] != st[..., :-1]).float().mean(),
                "div": (st[:, :, None] != st[:, None]).float().mean(), "p_hit": info["p"][..., 1].mean(), "p_death": info["p"][..., 0].mean(), "q_hit": torch.sigmoid(q[..., 0]).mean(), "gc": info["gc"].mean(),
                "qa_ms": qa[..., 3].mean(), "ql_ms": ql[..., 3].mean(), "qa_hit": qa[..., 1].mean(), "ql_hit": ql[..., 1].mean(), "qa_death": qa[..., 0].mean(), "ql_death": ql[..., 0].mean(), "gc_actor": info["gc"][:, :S].mean(), "gc_logged": info["gc"][:, S].mean(),
-               "y_hit": ym(0), "y_death": ym(1), "y_ms": ym(3), "boot": (bt["qb"].flatten(0, 1) * m > 0).float().sum() / m.sum().clamp_min(1)}
+               "y_hit": ym(0), "y_death": ym(1), "y_ms": ym(3), "boot": (bt["qb"].flatten(0, 1) * m > 0).float().sum() / m.sum().clamp_min(1), "hindsight_rows": hok.sum()}
         if W:
             met |= {"cur_actor": info["cur"][:, :S].mean(), "cur_logged": info["cur"][:, S].mean(), "cur_random": info["cur"][:, S + 1:].mean()}
     out = {"im": l_im, "bc": l_bc, "q": l_q, "ent": ent[:, :S].mean()}
@@ -138,7 +154,8 @@ def step_losses(wm, pol, bt, a, rng, chunks, P, dev, pre=None, perm=None):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--wm", required=True, help="a world-model checkpoint, or a directory whose newest wm_s*.pt is used (and followed with --follow)")
-    ap.add_argument("--out", default="/home/yezus/agent/runs/s4/wm/policy")
+    ap.add_argument("--dyn", required=True, help="the runtime planner's Dyn checkpoint, frozen for camera-compensated navigation costs")
+    ap.add_argument("--out", required=True, help="explicit output directory; an existing NAME.pt is resumed with its optimizer")
     ap.add_argument("--name", default="wmp")
     ap.add_argument("--dev", default="cuda:1")
     ap.add_argument("--minutes", type=float, default=60)
@@ -160,7 +177,7 @@ def main():
     ap.add_argument("--ret", type=float, default=60.0, help="seconds a death costs (the scorer's default)")
     ap.add_argument("--ms-admit", default="", help="a file whose existence admits the measured milestone price (t_ms); until then t_ms is None and a milestone is priced like a death (scorer.price), so the actor does not chase an ungated milestone head")
     ap.add_argument("--warm", type=int, default=2000, help="steps of the own-pad prior and the critic alone before imagination trains the actor")
-    ap.add_argument("--stores", default="")
+    ap.add_argument("--stores", required=True, help="explicit comma-separated own-experience stores; verify their ancestry before training")
     ap.add_argument("--refresh-min", type=float, default=30, help="re-index the stores this often (the fleet's own store grows)")
     ap.add_argument("--follow", type=int, default=0, help="1: reload the newest world-model snapshot at each refresh")
     ap.add_argument("--threads", type=int, default=16)
@@ -172,13 +189,15 @@ def main():
     ap.add_argument("--twin", type=int, default=0, help="1: also train a shuffled-relation twin in this process on the same batches (relation labels permuted across windows)")
     ap.add_argument("--weight", default="", help="store sampling factors, e.g. s4/lantern2=8")
     a = ap.parse_args()
+    if not any(x.strip() for x in a.stores.split(",")):
+        ap.error("--stores must name the own-experience stores explicitly")
     out, dev = Path(a.out), torch.device(a.dev)
     out.mkdir(parents=True, exist_ok=True)
     if dev.type == "cuda":
         torch.cuda.set_device(dev)
     log = open(out / f"{a.name}_train.jsonl", "a")
     w = lambda **r: (log.write(json.dumps(r) + "\n"), log.flush())
-    roots = lambda: [Path(x) for x in a.stores.split(",")] if a.stores else stores()
+    roots = lambda: [Path(x.strip()) for x in a.stores.split(",") if x.strip()]
 
     def index():
         t0 = time.time()
@@ -199,6 +218,13 @@ def main():
 
     wpath = latest(a.wm)
     wm = model(wpath)
+    dyn = Dyn(wm.factors).to(dev).eval()
+    with open(a.dyn, "rb") as fh:
+        geometry = {"frame": "anchor_camera", "hindsight_ticks": H, "dyn": str(Path(a.dyn).resolve()), "sha256": hashlib.file_digest(fh, "sha256").hexdigest()}
+        fh.seek(0)
+        sd = torch.load(fh, map_location="cpu", weights_only=False)
+    dyn.load_state_dict(sd.get("dyn", sd))
+    dyn.requires_grad_(False)
     names = [a.name] + ([a.name + "_shuf"] if a.twin else [])
     pols, opts, cks = [], [], []
     for nm in names:
@@ -224,15 +250,15 @@ def main():
     rng = np.random.default_rng(a.seed + 7)
     chunks = Chunks(1, wm.factors, a.seed)
     P = lambda n: torch.as_tensor(price(pol, np.full(n, PX * a.ret, np.float32)), device=dev)
-    w(event="start", time=time.time(), wm=wpath, wm_step=wm.step, step=pol.step, args=vars(a), prices=P(1)[0].tolist(), rprice=pol.rprice, names=names, params=sum(p.numel() for p in pol.parameters()))
+    w(event="start", time=time.time(), wm=wpath, wm_step=wm.step, step=pol.step, args=vars(a), geometry=geometry, prices=P(1)[0].tolist(), rprice=pol.rprice, names=names, params=sum(p.numel() for p in pol.parameters()))
     q = mo.stream(a.batch)
     start = saved = refreshed = last = time.time()
     ema, n0 = [{} for _ in pols], pol.step
 
     def save(final=False):
         for p, o, ck, nm in zip(pols, opts, cks, names):
-            p.save(ck, opt=o.state_dict())
-            p.save(out / f"{nm}_s{p.step}.pt")
+            p.save(ck, opt=o.state_dict(), geometry=geometry)
+            p.save(out / f"{nm}_s{p.step}.pt", geometry=geometry)
         w(event="save", step=pol.step, time=time.time(), wm=pol.wm_path, final=final)
 
     while time.time() - start < a.minutes * 60 and not (out / f"STOP_{a.name}").exists():
@@ -245,7 +271,7 @@ def main():
             for g in opt.param_groups:
                 g["lr"] = g["base"] * lr
             perm = (torch.arange(B, device=dev) + int(rng.integers(1, B))) % B if i else None
-            l, met = step_losses(wm, p, bt, a, rng, chunks, P(a.batch * a.anchors), dev, pre, perm)
+            l, met = step_losses(wm, p, bt, a, rng, chunks, P(a.batch * a.anchors), dev, pre, perm, dyn=dyn)
             loss = (l["im"] if p.step >= a.warm else 0.0) + a.bc * l["bc"] + l["q"] + l.get("rel", 0.0) - a.entropy * l["ent"]
             opt.zero_grad(set_to_none=True)
             loss.backward()

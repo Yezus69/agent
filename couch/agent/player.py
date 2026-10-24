@@ -479,7 +479,7 @@ class Player:
         with torch.no_grad():
             k, xy = self.head.point(self.tok3[i:i + 1])
         kk = int(k[0])
-        return ("edge", ("left", "right", "top", "bottom")[kk - 300]) if kk >= 300 else ("goal", float(xy[0, 0]), float(xy[0, 1]), "walk", None, True)
+        return ("edge", ("left", "right", "top", "bottom")[kk - 300]) if kk >= 300 else ("goal", float(xy[0, 0]), float(xy[0, 1]), None, None, True)
 
     def decide(self, i, t0, t, frame, a):
         if not isinstance(a, dict) or not isinstance(a.get("action"), dict):
@@ -496,7 +496,7 @@ class Player:
         if act["kind"] == "program":
             out = ("program", *looped(act.get("program"), self.buttons, self.factors, act.get("cycles")), intent)
         elif act["kind"] == "edge":
-            out = ("edge", act["edge"] if act["edge"] in ("left", "right", "top", "bottom") else "top", intent)
+            out = ("edge", act["edge"] if act["edge"] in ("left", "right", "top", "bottom") else "top", [b for b in (act.get("use") or []) if b in self.buttons], intent)
         else:
             x, y = (act["x"] * self.hw[1] / 1000, act["y"] * self.hw[0] / 1000) if self.rel else (act["x"], act["y"])
             out = ("goal", min(self.hw[1] - 1, max(0, int(x))), min(self.hw[0] - 1, max(0, int(y))), [b for b in (act.get("use") or []) if b in self.buttons], then, False, intent)
