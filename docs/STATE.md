@@ -3,6 +3,17 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 17:17: reduced v2 at one hour (step 46,957, gate_0046957; the run continues to 20:44) and the behaviour fixes (B 3618f3c)
+Held-out: XP executed vs shuffled AUC 0.85 [0.84, 0.87] at 10 ticks, 0.77 at 20, 0.58 at 50 (button chunks 0.84/0.74/0.57);
+latent error vs persistence -58/-71/-61/-39% at 1/10/20/50; inverse dynamics stick 0.36 (majority 0.08), button ranking A 0.94,
+Z 0.89, B 0.88; viewpoint block R2 0.90/0.85/0.66; no collapse (rank 176/256). Relation triplets 10.5% single frame, 25.5%
+moment-pooled (bar 80%): within one scene the latent does not separate places, which is also why hit() failed live (a raw
+distance threshold calibrated on cross-body pairs; own frames 1-2 s apart fall under it 91-92% of the time). Coin rise: no gain
+over state-only, fail; terminal under the bar. Policy-vs-planner agreement 0.09 (prior 0.07). Fixes in 3618f3c: no goal ends on
+hit (level 1.01, hit logged as a diagnostic), plans executed open-loop between 2 Hz replans, Chunks experiments for uncommanded
+bodies marked by agent.xp, one planner stream, plan age per live goal. Loop: agent.xp rows are flagged XP in plan.bin with NaN
+behaviour probability (s4-int). Runner E reruns 4 bodies plus the shuffled control on gate_0046957.
+
 ## 2026-10-24 17:05: the joint smoke runs; the live agent is not goal-directed yet, for wiring reasons (Runner E, B at bdab492)
 Three 10-minute runs (1 body, 4 bodies, 4-body shuffled control; frozen gate_0008414.pt, cuda:0): no tracebacks, no deadlock,
 observe/act/encode_goal/hit/err/save all work; capture-to-pad p99 84-103 ms at 4 bodies beside other jobs (not a timing claim).
