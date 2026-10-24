@@ -124,9 +124,10 @@ def learn(a, env, run, cfg, buttons):
         tokens.load_state_dict({k[7:]: v for k, v in torch.load(a.tokens, map_location="cpu", weights_only=False)["net"].items() if k.startswith("tokens.")})
         foot = Foot().to(dev).eval()
         foot.load_state_dict(torch.load(f"{a.heads}/foot/foot_head.pt", map_location=dev))
-        mod = importlib.import_module("couch.agent.stub_learner" if a.learner == "stub" else a.learner_module)
-        own = run / "learner.pt"
-        agent = mod.load(str(own) if a.resume and own.exists() else None if a.learner == "stub" else a.learner, n=a.envs, factors=env.factors, device=dev, **({"train_device": a.learner_dev} if a.learner_dev else {}))
+        stub, own = a.learner in ("stub", "random"), run / "learner.pt"
+        mod = importlib.import_module("couch.agent.stub_learner" if stub else a.learner_module)
+        kw = ({"plan_hz": a.stub_plan} if stub else {}) | ({"train_device": a.learner_dev} if a.learner_dev else {})
+        agent = mod.load(str(own) if a.resume and own.exists() else a.learner, n=a.envs, factors=env.factors, device=dev, **kw)
         if "thumb" in layout(env.factors):
             store = Store(run / "store", a.envs, env.factors)
         else:
@@ -269,8 +270,9 @@ def main():
     ap.add_argument("--goal3", default="", help="the 3-D goal term's weights (hands3d.Goal3); empty = <run>/goal3.pt if present, else a fresh model; saved to <run>/goal3.pt")
     ap.add_argument("--goal3-term", type=int, default=0, help="1: the planner adds the learned 3-D goal term (hands3d.Term) for bodies with an atlas goal in the current window; off by default in every arm until a foreground-validation gate passes")
     ap.add_argument("--goal3-fit", type=int, default=0, help="1: train the 3-D goal term beside play on the store's own window records (hands3d.Fit), whether or not the planner uses it")
-    ap.add_argument("--learner", default="", help="the one-learner live loop (couch/agent/play.live): stub (couch/agent/stub_learner.py) or a checkpoint for --learner-module; every tick the actor's pad goes to the game with full authority; the thinker (--point) only names goals; none of the planner, chain, loop, judge or arm flags apply")
+    ap.add_argument("--learner", default="", help="the one-learner live loop (couch/agent/play.live): stub or random (random 2-10 tick chunks, a control; couch/agent/stub_learner.py) or a checkpoint for --learner-module; every tick the actor's pad goes to the game with full authority; the thinker (--point) only names goals; none of the planner, chain, loop, judge or arm flags apply")
     ap.add_argument("--learner-module", default="couch.agent.learn", help="the module whose load(path, n, factors, device) returns the learner facade (observe, encode_goal, act, hit, level, save, start, stop, stats)")
+    ap.add_argument("--stub-plan", type=float, default=0.0, help="with --learner stub: a background planner thread at this rate (Hz) whose latest plan biases every tick's pad (a harness check that act() never waits on planning)")
     ap.add_argument("--learner-dev", default="", help="the learner's training device, passed to load() as train_device")
     ap.add_argument("--frozen", type=int, default=0, help="1: the learner does not train (evaluation of a frozen checkpoint)")
     ap.add_argument("--share", type=float, default=0.5, help="at most this share of the bodies follows a goal at any time; the others explore")

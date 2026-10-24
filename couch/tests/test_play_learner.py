@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -129,3 +130,26 @@ def test_stub_save_resume_identical(tmp_path):
         assert torch.equal(ha, hb)
         g = torch.zeros(3, 64)
         assert torch.equal(a.act(ha, None, g, pad[:, 0]).sample(), b.act(hb, None, g, pad[:, 0]).sample())
+
+
+def test_eval_goals_lag_scoring(tmp_path):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("eval_goals", Path(__file__).resolve().parents[2] / "scripts" / "eval_goals.py")
+    ev = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ev)
+    T, n = 200, 2
+    pos = np.zeros((T, n, 3), np.float32)
+    pos[15:40, 0, 0] = 1000.0
+    pos[:, 1, 0] = 1000.0
+    (tmp_path / "telem").mkdir()
+    np.savez(tmp_path / "telem" / "t00000000.npz", level=np.full((T, n), 16, np.int16), pos=pos, health=np.full((T, n), 0x880, np.int16), action=np.ones((T, n), np.uint32), stars=np.zeros((T, n), np.int16))
+    rows = [{"kind": "command", "body": 0, "tick": 20, "goal": "g0", "ref": {"run": "x", "body": 0, "tick": 10, "lag": 10}, "deadline": 40, "target": {"body": 0, "tick": 10}},
+            {"kind": "end", "body": 0, "tick": 60, "goal": "g0", "why": "deadline"},
+            {"kind": "command", "body": 0, "tick": 100, "goal": "g1", "ref": {"run": "x", "body": 0, "tick": 90, "lag": 10}, "deadline": 20},
+            {"kind": "command", "body": 1, "tick": 20, "goal": "g2", "ref": {"run": "x", "body": 0, "tick": 10, "lag": 10}, "deadline": 40, "target": {"body": 0, "tick": 10}}]
+    (tmp_path / "goals.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    ts = ev.trials(tmp_path, "lag", {}, ev.telemetry(tmp_path))
+    assert [(t["body"], t["out"], t["success"], t["ticks"]) for t in ts] == [(0, "opportunity", True, 20), (0, "initially", True, 1), (1, "opportunity", False, None)]
+    args = type("A", (), {"run": [f"a={tmp_path}", f"b={tmp_path}"], "mode": "lag", "sets": "", "candidate": "a", "controls": "b", "ckpt": "", "ckpt_for": "", "sheets": "", "seed": 0})()
+    res, _ = ev.cmd_score(args)
+    assert res["arms"]["a"]["goals"]["lag10"]["opportunities"] == 2 and res["comparisons"]["a vs b"]["macro"]["delta"] == 0.0

@@ -1057,6 +1057,13 @@ class Keys:
             dump(self.run / "keys" / f"k{rows[0][2]:09d}.npz", id=np.array([r[0] for r in rows]), body=np.array([r[1] for r in rows], np.int32), tick=np.array([r[2] for r in rows], np.int64),
                  jpg=np.frombuffer(b"".join(jp), np.uint8), off=np.cumsum([0] + [len(x) for x in jp]), emb=np.stack([r[4] for r in rows]).astype(np.float16))
 
+    def restore(self, files=8):
+        for f in sorted((self.run / "keys").glob("k*.npz"))[-files:]:
+            z = np.load(f)
+            for j, k in enumerate(z["id"]):
+                self.rows[str(k)] = (int(z["body"][j]), int(z["tick"][j]), z["jpg"][z["off"][j]:z["off"][j + 1]].tobytes(), z["emb"][j])
+        return self
+
     def get(self, key):
         r = self.rows.get(key)
         if r is not None:
@@ -1139,8 +1146,8 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
     left, goal, gid = torch.zeros(n, dtype=torch.long, device=dev), None, [None] * n
     gat, gdl, gname, gsrc = np.zeros(n, np.int64), np.zeros(n, np.int64), [""] * n, [""] * n
     presses, sticks = np.zeros(len(env.factors) - 1, np.int64), np.zeros(env.factors[0], np.int64)
-    stats, ftp, rtl, row, tok3, lastjump = collections.Counter(), [], [], None, None, np.zeros(n)
-    cfile, queue = run / "commands.jsonl", []
+    stats, ftp, rtl, row, tok3, lastjump, lat = collections.Counter(), [], [], None, None, np.zeros(n), collections.defaultdict(list)
+    cfile, queue, recent = run / "commands.jsonl", [], [collections.deque(maxlen=17) for _ in range(n)]
     cpos = int((run / "commands.pos").read_text()) if (run / "commands.pos").exists() else 0
     tick = tick0
 
@@ -1173,6 +1180,10 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
         queue = [c for c in queue if int(c.get("tick", -1)) > tick]
         return now
 
+    def back(j, lag):
+        got = [(t, b) for t, b in recent[j] if t == tick - lag] if 0 <= j < n else []
+        return (unjpeg(got[0][1]), {"run": str(run), "body": j, "tick": int(got[0][0]), "lag": lag}) if got else (None, None)
+
     def command(cs):
         has, todo = (left > 0).cpu().numpy(), []
         for c in cs:
@@ -1185,7 +1196,7 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
                     stats["capped"] += 1
                     jlog("goals.jsonl", {"kind": "capped", "body": i, "tick": tick, "goal": str(c.get("goal")), "source": c.get("source", "file")})
                     continue
-                frame, ref = lib.resolve(c["goal"])
+                frame, ref = lib.resolve(c["goal"]) if not (isinstance(c["goal"], dict) and "lag" in c["goal"]) else back(int(c["goal"].get("of", i)), int(c["goal"]["lag"]))
                 if frame is None:
                     stats["unresolved"] += 1
                     jlog("goals.jsonl", {"kind": "unresolved", "body": i, "tick": tick, "goal": str(c.get("goal")), "source": c.get("source", "file")})
@@ -1205,7 +1216,7 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
             goal[i], left[i], gid[i], gat[i] = v, max(1, min(int(c.get("deadline", horizon)), horizon)), str(c.get("id", c["goal"])), tick
             gdl[i], gname[i], gsrc[i] = int(left[i]), str(c.get("name", "")), str(c.get("source", "file"))
             stats["commands"] += 1
-            jlog("goals.jsonl", {"kind": "command", "body": int(i), "tick": tick, "goal": gid[i], "ref": ref, "name": gname[i], "deadline": int(gdl[i]), "source": gsrc[i]} | {k: c[k] for k in ("shown", "trial", "asked", "from") if k in c})
+            jlog("goals.jsonl", {"kind": "command", "body": int(i), "tick": tick, "goal": gid[i], "ref": ref, "name": gname[i], "deadline": int(gdl[i]), "source": gsrc[i]} | {k: c[k] for k in ("shown", "trial", "asked", "from", "target") if k in c})
 
     frames = env.step(pads).copy()
     d, t_obs, t0 = env.dones(), time.perf_counter_ns(), time.time()
@@ -1216,6 +1227,8 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
         while time.time() - t0 < minutes * 60 and not (run / "STOP").exists():
             if watch is not None: watch(env.telem(), d, (left > 0).cpu().numpy(), aim, None)
             exe = env.executed_actions() if hasattr(env, "executed_actions") else exe
+            seen = env.frame_times_ns() if hasattr(env, "frame_times_ns") else np.full(n, t_obs, np.int64)
+            info = env.stats() if hasattr(env, "stats") else {}
             lv = env.live()
             fr = torch.from_numpy(frames).to(dev, non_blocking=True)
             dm = torch.as_tensor(d, device=dev)
@@ -1227,6 +1240,11 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
             prev = torch.where(dm[:, None], st, torch.as_tensor(exe, device=dev))
             if row is not None:
                 row["pad"], row["ack"]["ok"] = exe, (exe == row.pop("sampled")).all(1)
+                if "applied_action_seq" in info:
+                    got = info["applied_action_seq"].astype(np.int64) >= row["ack"]["seq"]
+                    lat["ack"] += ((seen - row["ack"]["obs_ns"])[got] / 1e6).tolist()
+                    stats["unacked"] += int((~got).sum())
+                    lat["age"] += info["frame_age_ms"].tolist()
                 store.add(**row)
             with lock, torch.no_grad():
                 h, z = agent.observe(tok, th, hvt, prev, dm)
@@ -1242,6 +1260,7 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
             env.send(pads)
             t_act = time.perf_counter_ns()
             ftp.append((t_act - t_obs) / 1e6)
+            lat["cap"] += ((t_act - seen) / 1e6).tolist()
             late = env.late_actions() if hasattr(env, "late_actions") else np.zeros(n, bool)
             seq = env.submitted_sequences() if hasattr(env, "submitted_sequences") else np.full(n, tick, np.int64)
             ms = env.latency_ms() if hasattr(env, "latency_ms") else None
@@ -1275,6 +1294,11 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
                 jp[i] = j
             if tick % EVERY == 0:
                 keys.add(tick, jp, tok.float().mean((1, 2)).cpu().numpy())
+            for i in range(n):
+                if d[i]:
+                    recent[i].clear()
+                if tick % 10 == 0:
+                    recent[i].append((tick, jp[i]))
             if thinker is not None and tick % 10 == 0:
                 thinker.offer(jp)
             for i in np.flatnonzero(d | ((tick % PIECE == 0) & (tick > tick0))):
@@ -1286,7 +1310,7 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
                     ft = foot(tok3, fr).float().cpu().numpy() if foot is not None else np.zeros((n, 5), np.float32)
                 row = {"tok": tok.cpu().numpy(), "foot": ft, "y": np.full((n, 4, 2), np.inf, np.float16), "flag": (d * 1 | cuts * 2 | died * 4).astype(np.uint8), "count": count, "tick": np.full(n, tick), "ev": np.zeros(n, np.uint8),
                        "meter": meter, "ms": np.zeros(n, np.uint8), "thumb": th.cpu().numpy(), "hud": hv, "prob": logp.float().cpu().numpy(), "sampled": pads.copy(),
-                       "ack": np.array([(0, x, t_obs, t_act, s) for x, s in zip(late, seq)], ACK)}
+                       "ack": np.array([(0, x, c, t_act, s) for x, c, s in zip(late, seen, seq)], ACK)}
             exe = pads
             tick += 1
             if hz:
@@ -1299,9 +1323,11 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
                      "ftp_max": round(float(f.max()), 2), "misses": int((f > MISS).sum()), "decisions": len(f), "commanded": round(stats["commanded"] / max(1, stats["ticks"]), 4), "uncommanded": round(1 - stats["commanded"] / max(1, stats["ticks"]), 4),
                      "presses": dict(zip(names or map(str, range(len(presses))), presses.tolist())), "sticks_used": int((sticks > 0).sum()), "vram_gb": round(torch.cuda.max_memory_allocated(dev) / 2 ** 30, 2) if dev.type == "cuda" else 0.0}
                 r |= {k: v for k, v in stats.items() if k not in ("commanded", "ticks")} | ({"rt_latency_p99": round(float(np.percentile(rtl, 99)), 2)} if rtl else {})
+                r |= {f"{k}_{q}": round(float(np.percentile(v, q) if q != "max" else np.max(v)), 2) for k, v in lat.items() if v for q in (50, 95, 99, "max")}
+                r |= {"cap_misses": int((np.asarray(lat["cap"]) > MISS).sum())} if lat["cap"] else {}
                 r |= (env.deadline_stats() if hasattr(env, "deadline_stats") else {}) | ({"store_rows": store.rows} if store is not None else {})
                 r |= (agent.stats() if hasattr(agent, "stats") else {}) | (thinker.stats() if thinker is not None and hasattr(thinker, "stats") else {})
-                ftp, rtl, stats = [], [], collections.Counter()
+                ftp, rtl, stats, lat = [], [], collections.Counter(), collections.defaultdict(list)
                 log(run, r)
                 (run / "commands.pos").write_text(str(cpos))
                 if save and last - snapped >= snap * 60:
