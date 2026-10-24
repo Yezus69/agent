@@ -3,6 +3,14 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 15:00: the owner rejects the per-star pattern; ONE LEARNER proposed (runs/s5/ONE_LEARNER.md; Astra round 11 pending)
+The first-star build (relation sensor + sensed condition + judged certification) was stopped: one hand-built scalar per interaction
+is the brittle pattern. Proposed instead: one loop with nothing hand-built between frame and pad: a world model trained
+continuously on every tick (retrained from clean stores for days), goals as states/descriptions, hindsight naming of the agent's
+own play by the VLM at scale (the ghost names what the animal did), HUD stakes, imagination/search, the thinker as namer and
+planner, learning curves of frozen checkpoints on named goals. First measurement (after Astra): can the local VLM name what the
+agent did in 300 own clips, audited by Sol. Harm sense (own-judge HUD labels) still building on cuda:1.
+
 ## 2026-10-24 14:30: relation sense measured; the first-star loop is being built (branch s5-firststar; runs/s5/relation/RELATION.md)
 The single-frame on-top contact claim fails (0.31-0.56 at recall 0.5; the judge's own single-frame labels are not feet-on-top), but
 the continuous relation works: feet-to-top vertical offset tracks true relative height at Spearman 0.79, a body appearance template
