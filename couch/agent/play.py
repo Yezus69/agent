@@ -1,6 +1,7 @@
 import collections
 import contextlib
 import copy
+import inspect
 import json
 import math
 import os
@@ -1245,6 +1246,23 @@ class Tries:
         return path
 
 
+def pads_at(store, body, ticks):
+    store = Path(store)
+    if not (store / "meta.json").exists() or not (store / "pad.bin").exists():
+        return None
+    meta = json.load(open(store / "meta.json"))
+    n, F = meta["n"], len(meta["factors"])
+    t, pads = np.memmap(store / "tick.bin", np.int64, "r"), np.memmap(store / "pad.bin", np.int8, "r")
+    R = min(len(t) // n, len(pads) // (n * F))
+    t, pads = t[:R * n].reshape(R, n)[:, body], pads[:R * n * F].reshape(R, n, F)[:, body]
+    out = np.tile(np.r_[meta["factors"][0] // 2, np.zeros(F - 1, np.int64)], (len(ticks), 1))
+    for j, tt in enumerate(ticks):
+        r = np.flatnonzero(t == int(tt))
+        if len(r):
+            out[j] = pads[r[0]]
+    return out
+
+
 def rowof(store, body, tick):
     store = Path(store)
     if not (store / "meta.json").exists() or not (store / "tick.bin").exists():
@@ -1266,6 +1284,7 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
     keys, lock = lib.keys, getattr(agent, "lock", None) or contextlib.nullcontext()
     moment = getattr(agent, "moment", None)
     offsets = tuple(moment) if moment else (0,)
+    wants_pad = "pad" in inspect.signature(agent.encode_goal).parameters
     rng, cap, names = np.random.default_rng(seed + 7), max(1, int(n * share)), list(getattr(env, "buttons", ()))
     start = np.array(start_pad(env.factors))
     st = torch.as_tensor(start, device=dev)
@@ -1359,7 +1378,12 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
         with lock, torch.no_grad():
             gt = tokens.encode(eyes(fr)[0])
             gh, k = torch.as_tensor(hud.once(fr.cpu().numpy(), fr, gt), device=dev), len(offsets)
-            gv = agent.encode_goal(*(x.view(len(todo), k, *x.shape[1:]) if moment else x for x in (gt, thumbs(fr), gh)))
+            args = [x.view(len(todo), k, *x.shape[1:]) if moment else x for x in (gt, thumbs(fr), gh)]
+            if wants_pad:
+                gp = [pads_at(lib.where(r["run"]) / "store", int(r["body"]), [int(r["tick"]) + o for o in offsets]) if isinstance(r, dict) else None for _, _, _, r in todo]
+                gp = np.stack([x if x is not None else np.tile(np.r_[env.factors[0] // 2, np.zeros(len(env.factors) - 1, np.int64)], (k, 1)) for x in gp])
+                args.append(torch.as_tensor(gp if moment else gp[:, 0], device=dev))
+            gv = agent.encode_goal(*args)
         for (i, c, _, ref), v in zip(todo, gv):
             if gid[i] is not None:
                 end(i, "replaced")
