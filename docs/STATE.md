@@ -3,6 +3,16 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 14:30: the place sensor fails at scale; the navigation run is parked; the crux is the local relation sense
+Route plumbing works (branch s5-route: cross-patch goals reach the frame-goal channel hop by hop) but recognising a place from one
+view against the agent's whole keyframe memory is at chance (recall 0.20, precision 0.20 vs 0.18 base; ROUTE.md). The pre-registered
+navigation run cannot launch on it. Owner's step-back (13:30, Karpathy's animals vs ghosts): the agent must learn like an animal from
+its own experience with stakes, with the ghost (VLM/LLM) as the prior; a person wins the first star with innate LOCAL 3-D sense
+(feet on the thing, distance, contact) giving every attempt its own verdict, and uses the map to make the next stars cheap. What the
+hands never had is that relation sense. Next measurement: contact/relation from the depth map + per-pixel body and object masks on
+the 501 judged clips (box features failed at 0.27; the depth silhouettes showed the contact). MASt3R matching adaptation still
+running on cuda:1 (4-h gate).
+
 ## 2026-10-24 13:15: two bounded moves (Astra round 9; MAP3D.md 13:15)
 Running: (1) adapt MASt3R's descriptor head on tracks mined from own video (image-only checks), reconstruct by fixed-K
 triangulation + bundle adjustment; 4-h cap on cuda:1; gate vs the unchanged calibrated tracker and a shuffled twin (breaks -50%,

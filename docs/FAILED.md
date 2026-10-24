@@ -88,6 +88,12 @@ Use READ_FIRST.md: revisiting requires a materially changed mechanism, condition
   rendering's true camera (12-14% of a pair's points agree at 4 px; rotation correlation 0.4). Valid negative for pretrained wide-baseline geometry on this
   rendering; consecutive-frame tracking stays usable (calibrated MASt3R-SLAM 122 u per segment, runs/s5/slam/mast3r/calib/CALIB.md).
 
+- **Single-view place recognition against the agent's own keyframe memory (10-24 14:30, runs/s5/integrate/ROUTE.md route2)** — DINO CLS + 3x4 grid descriptor, threshold
+  derived from own step statistics, 2-keyframe agreement: recall 0.20, precision 0.20 at 300 u vs a 0.18 base rate (best match with no threshold); the earlier global
+  cosine the same. G-A2's 0.95 at 0.59 held only against a small curated memory of judge-confirmed frames. Valid negative: this world is too self-similar for single-
+  view descriptors against a large own memory; the navigation-memory run is parked until a place sensor exists (sequence matching, geometric verification, or a
+  learned time-to-view signal are the untested options). The cross-patch route plumbing itself works (444/444 hop keyframes reached the frame channel).
+
 ## Whole architectures (retired)
 - **RSSM "mind"** (July-Aug, weeks) — RSSM world model, imagination actor-critic, replay, self-imitation, place memory,
   novelty, savestate curricula. 5.23M decisions, 211k learner steps, 55k archive nodes: 0 stars, best sealed student 1/16
