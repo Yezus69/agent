@@ -102,6 +102,7 @@ def main():
     ap.add_argument("--inflight", type=int, default=4, help="at most this many thinker turns in flight per model lane")
     ap.add_argument("--lanes", default="", help="comma-separated Codex models that play, body i on lane i mod len (each model has its own concurrency limit); empty = --model")
     ap.add_argument("--afloat", default="", help="comma-separated buttons the planner may also press when the foot head says the body is neither standing nor airborne (in water)")
+    ap.add_argument("--act", default="", help="comma-separated buttons the planner may press on its own toward a goal that names no buttons of its own (a goal's explicit use list, --afloat, programs and frame goals are unaffected); empty = every button")
     ap.add_argument("--eps", type=float, default=0.0, help="share of planner ticks that execute a random top-quartile candidate for 10 ticks (logged experiments that let consequences be learned)")
     ap.add_argument("--jitter", type=int, default=0, help="a single button program waits a random 0..jitter ticks before it fires (logged experiments for timing)")
     ap.add_argument("--sense", type=int, default=1, help="System 1's damage sense: a whole-frame hit detector and a scene danger estimate (both distilled from VLM labels of own frames); logs <run>/sense.bin, tells the thinker when its body is hurt, raises --eps in dangerous scenes")
@@ -339,7 +340,7 @@ def main():
                          timing=tuple(x for x in a.timing.split(",") if x), tk=a.timing_k, tmargin=a.timing_margin, tterms=tuple(("death", "hit", "dealt", "milestone").index(x) for x in a.timing_terms.split(",") if x), ents=bool(a.ent_price), strike=bool(a.strike),
                          wm=wm, wpol=wpol, wpath=a.wm_policy or None, warm=bodies(a.arm_wm, a.envs) if wm is not None else None, wbeta=a.wm_beta)
         out = drive(env, run, a.minutes, tokens, foot, flow, dyn, pointer, labels, learner, seed=a.seed, film=a.film, hz=0.0 if a.rt else a.hz, watch=route, save=run / "dyn.pt" if a.learn and not a.study else None, still=bool(a.still),
-                    store=store, reader=reader, study=study, ground=ground, dodge=bool(a.dodge), avoid=bool(a.avoid), samples=a.samples, support=a.support, afloat=tuple(b for b in a.afloat.split(",") if b), eps=a.eps, jitter=a.jitter, sense=sense, keep=a.keep, fast=a.fast, student=student, starm=starm, device=a.device, outcome=outcome,
+                    store=store, reader=reader, study=study, ground=ground, dodge=bool(a.dodge), avoid=bool(a.avoid), samples=a.samples, support=a.support, afloat=tuple(b for b in a.afloat.split(",") if b), act=tuple(b for b in a.act.split(",") if b), eps=a.eps, jitter=a.jitter, sense=sense, keep=a.keep, fast=a.fast, student=student, starm=starm, device=a.device, outcome=outcome,
                     verifier=verifier, ask_floor=a.ask_floor, tick0=route.t, crl=crl, luna=luna, ents=ents, loop=loop)
         if pointer is not None:
             earlier = json.loads((run / "answers.json").read_text()) if (run / "answers.json").exists() else []

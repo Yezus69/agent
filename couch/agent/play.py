@@ -365,7 +365,7 @@ def outcomes(pointer, tick, sense=None):
 
 
 def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None, learner=None, seed=0, film=4, hz=0.0, watch=None, samples=256, save=None, still=True, store=None, reader=None, study=None, ground=None, dodge=False, avoid=False, support=0.0, afloat=(), eps=0.0, jitter=0, harm=None, sense=None, keep=0.0, fast=0, student=None, starm=None, device="cuda", outcome=None,
-          verifier=None, ask_floor=0.0, tick0=0, crl=None, luna=None, ents=None, loop=None):
+          verifier=None, ask_floor=0.0, tick0=0, crl=None, luna=None, ents=None, loop=None, act=()):
     from couch.agent.motor import Asks, Chunks, Planner, Program, Ring, onehot, subgoal
     run, dev, n = Path(run), torch.device(device), env.n
     run.mkdir(parents=True, exist_ok=True)
@@ -396,7 +396,9 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
     pending, mids, vec = [], {}, {}
 
     calm, edge, wasprog, offside = np.zeros(n, int), np.full(n, -1), np.zeros(n, bool), np.zeros(n, bool)
-    names, allow = list(getattr(env, "buttons", ())), np.ones((n, len(env.factors) - 1), bool)
+    names = list(getattr(env, "buttons", ()))
+    own = np.array([b in act for b in names]) if act else np.ones(len(env.factors) - 1, bool)
+    allow = np.tile(own, (n, 1))
     gap, fhist, held, heldat = np.zeros(n), torch.zeros(n, 10, 2, device=dev), [None] * n, np.zeros(n, int)
     freet, cutat, cuts, lastjump = np.zeros(n, int), np.full(n, -1), np.zeros(n, bool), np.zeros(n)
     sides = ("left", "right", "top", "bottom")
@@ -570,7 +572,7 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
                     prog.clear(i)
                     wasprog[i] = False
                     use = a[3] if a[0] == "goal" else a[2] if a[0] == "edge" and len(a) == 4 else None
-                    allow[i] = use is None or a[0] == "frame"
+                    allow[i] = True if a[0] == "frame" else own if use is None else False
                     for b in use if isinstance(use, list) else []:
                         if b in names:
                             allow[i, names.index(b)] = True

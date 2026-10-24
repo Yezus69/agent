@@ -147,3 +147,32 @@ def test_player_explicit_permissions_reach_scored_and_submitted_actions(tmp_path
     assert all(not f[..., 2:].any() for f in dyn.candidates)
     if not use:
         assert all(not f[..., 1:].any() for f in dyn.candidates)
+
+
+class FrameDyn(Dyn):
+    def goal(self, tok, foot):
+        return torch.zeros(len(tok), 8)
+
+    def init(self, *args):
+        return None
+
+    def reach(self, h, psi):
+        return None
+
+    def ticks(self, r):
+        return torch.tensor(99.0), torch.tensor(1.0)
+
+
+@pytest.mark.parametrize("act", [(), ("A", "B", "Z")])
+def test_act_is_the_planners_own_button_set_for_goals_without_a_use_list(tmp_path, monkeypatch, act):
+    from couch.tests.test_play_post import setup
+    calls = setup(monkeypatch, tmp_path)
+    frame = ("frame", torch.zeros(3, 15, 20, 64, dtype=torch.int8), torch.zeros(3, 5), 100)
+    pointer = Thinker(2, {0: [(0, ("goal", 250, 120, None, EMPTY, True, ["target"])), (1, ("goal", 250, 120, ["C_UP"], EMPTY, True, ["target"]))], 10: [(0, frame)]}, [])
+    pointer.asked[:] = 0
+    play.drive(Env(tmp_path, 2, 20), tmp_path, 1, Tokens(), Foot(), Flow(), FrameDyn(), pointer=pointer, device="cpu", film=0, act=act)
+    rows = lambda i, ts: [a[idx.index(i)].tolist() for t, (idx, a) in enumerate(calls) if i in idx and t in ts]
+    assert len(calls) >= 16
+    assert rows(0, range(10)) == [[not act or b in act for b in BUTTONS]] * 10
+    assert rows(1, range(16)) == [[b == "C_UP" for b in BUTTONS]] * 16
+    assert rows(0, range(10, 16)) == [[True] * len(BUTTONS)] * 6
