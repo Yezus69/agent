@@ -987,11 +987,6 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
             if th is not None:
                 th.stop = True
         if store is not None:
-            if row is not None:
-                row["pad"] = row.pop("sampled")
-                pend.append(row)
-            for r in pend:
-                store.add(**r)
             store.close()
         for i in range(n):
             rec.close(i, {"ticks": int(tick), "censored": True})
