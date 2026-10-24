@@ -66,6 +66,12 @@ Use READ_FIRST.md: revisiting requires a materially changed mechanism, condition
   pit-floor yeses, and recognition from another angle fails (global+grid score; patch-level reached 0.59 within run42). Judge chain on the same visits 0 of 266.
   Valid negative for single-view anchors keyed to the thinker's ids; recall grows only with many views per place.
 
+- **Provenance of the loaded harm models (review 10-24, runs/s5/PROVENANCE.md)** — crl_F.pt (telemetry-gated labels via sense_backfill precision gates; ancestor
+  promoted by crl_gate's telemetry-scored landing rows in runs/s3/crl/night.py), hurt8.pt (telemetry-admitted water labels, telemetry-chosen gate, harm_map init
+  from placed-start frames), the hit decoder defaults (tuned against telemetry health drops, b89c30e) and the run43 prototype (seeds gated by the lantern2
+  prototype) violate "telemetry is evaluation-only" on the LABEL/selection side. Constraint-incompatible, not disproven: every run since 10-21 that used them
+  (run40c-46) carries that ancestry. Rebuild list in PREREG_RUN3D.md.
+
 ## Whole architectures (retired)
 - **RSSM "mind"** (July-Aug, weeks) — RSSM world model, imagination actor-critic, replay, self-imitation, place memory,
   novelty, savestate curricula. 5.23M decisions, 211k learner steps, 55k archive nodes: 0 stars, best sealed student 1/16

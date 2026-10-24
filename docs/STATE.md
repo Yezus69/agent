@@ -3,6 +3,16 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 10:50: provenance review (runs/s5/PROVENANCE.md) — CORRECTION of the 01:20 note
+crl_F.pt and hurt8.pt are contaminated by TELEMETRY-GATED LABELS (sense_backfill kept death/hit bits only above a telemetry
+precision; night.py promoted crl_F's ancestor by a telemetry-scored gate; hurt8's water labels and gate used telemetry; its init
+descends from harm_map labels tuned on placed-start frames), the hit decoder defaults were fitted against telemetry health drops,
+and the run43 prototype inherits run42's lantern2/telemetry-thresholded prototype through its seeds. The 01:20 note checked only
+placed-start dates and was wrong about labels. Clean by hash chain: f5 Dyn, tokens/foot/flow heads, head_final, the step student,
+the chain, notebook and timings. First atlas run: arm C hands only, --sense 0, no CRL/prototype, place goals only (PREREG amendment).
+Object phase needs: prototype from run41's ungated looks, hurt head and hit decoder re-fit on own-judge labels, CRL retrained
+without telemetry gates or dropped.
+
 ## 2026-10-24 10:45: atlas pieces merged (s4-int 371f633, 512 tests)
 P2 map object (couch/agent/map3d.py), P4 thinker atlas view + goal protocol (couch/agent/atlas_view.py; player.py/route.py prompts
 and schemas, inert without an atlas attached), P6 evaluator (scripts/eval3d.py: remembered-goal trials, nav, local3d, merges,
