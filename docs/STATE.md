@@ -3,6 +3,17 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## NIGHT 2026-10-23/24, 04:12: run46 launched (s4-int eac60ee; runs/s5/loop/run46/PLAN46.md, 240 min)
+Run45 (02:59-04:12, RESULT45.md): delivery back to run42's (21/40 vs 24 at the same tick; --act none); 4 of 5 arrivals confirmed
+(e6881cc worked); 6 gotos, 5 FIRES: the deliberate path (confirm -> chain jump -> the thinker's program runs) executed live for the
+first time. 0 of 5 fires adjacent to the object: four fired 1,000-1,950 u away (the reach test was a screen gap in avatar heights with
+no depth sense; the far box was 11-22 px wide) and one at a track that had hopped onto the enemy (box 43x85 -> 132x132 px; confirmed
+keys were never rescored). 0 landings, 0 stars.
+Run46 = run45 + two loop fixes: confirmed tracks rescored every 10 ticks and unconfirmed on a 2.5x box change or a prototype score
+below thr (b147639, kind unconfirm); fire only when the object's box is >= 0.9 avatar heights tall (same depth) within 2 avatar
+heights (eac60ee, kind far when near on screen but small). Chain/notebook continue from run45. Nothing trains. First window: 10 fires
+or 120 min: share of fires adjacent (telemetry < 300 u), far rows, judged landings.
+
 ## NIGHT 2026-10-23/24, 02:59: run45 launched (s4-int e6881cc; runs/s5/loop/run45/PLAN45.md, 240 min)
 Run44 (01:41-02:59, RESULT44.md): drowning gone (2 deaths = run42) but delivery halved (12/40 vs 24 at the same tick; 21 bodies
 still in the castle grounds vs 4; falls 18 vs 7 per body-hour): the frozen planner given A,B,Z presses A on 30-43% of ticks. Its one

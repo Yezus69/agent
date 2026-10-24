@@ -28,6 +28,11 @@ Use READ_FIRST.md: revisiting requires a materially changed mechanism, condition
   run42's 24 at the same tick, 21 bodies still in the grounds vs 4, falls 2.6x, A on 30-43% of ticks. Drowning gone (2 deaths): run43's cause was the
   camera buttons. RESULT44.md, DEATHS44.md.
 
+- **Run45: walk-only planner + practice entity first + the thinker's program fired within 2 avatar heights on screen** (10-24 02:59-04:12, runs/s5/loop/run45, 73 min) —
+  the deliberate path executed (5 fires) but 0 of 5 fires were adjacent to the object: a screen gap in avatar heights has no depth (four fires 1,000-1,950 u away at
+  11-22 px boxes) and a confirmed track hopped onto the enemy (never rescored). Valid negative for "screen distance = reach"; fixed by a same-depth test (box
+  height >= 0.9 avatar heights) and rescoring (eac60ee, b147639). Delivery with --act none = run42's. RESULT45.md.
+
 ## Whole architectures (retired)
 - **RSSM "mind"** (July-Aug, weeks) — RSSM world model, imagination actor-critic, replay, self-imitation, place memory,
   novelty, savestate curricula. 5.23M decisions, 211k learner steps, 55k archive nodes: 0 stars, best sealed student 1/16
