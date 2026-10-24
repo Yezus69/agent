@@ -3,6 +3,12 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 14:50: compute refocused on the local crux (owner 14:40: "the crux is local"; results wanted)
+Killed the wide-baseline matching adaptation on cuda:1 (a global-map bet, off the critical path; partial note in runs/s5/slam/adapt).
+Running: cuda:0 the relation sense (depth + per-pixel masks on the judged clips); cuda:1 a CLEAN harm sense from the HUD with
+own-judge labels (replacing hurt8 and the telemetry-tuned hit decoder); Astra round 10 on the first-star design (relation-goal hands
+with the online hindsight learner, arms L/F/S, primary = landing offset over attempts). No fleet runs until both senses have numbers.
+
 ## 2026-10-24 14:30: the place sensor fails at scale; the navigation run is parked; the crux is the local relation sense
 Route plumbing works (branch s5-route: cross-patch goals reach the frame-goal channel hop by hop) but recognising a place from one
 view against the agent's whole keyframe memory is at chance (recall 0.20, precision 0.20 vs 0.18 base; ROUTE.md). The pre-registered
