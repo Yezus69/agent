@@ -72,7 +72,11 @@ class Foot:
 class Agent(stub.Stub):
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
-        self.level, self.log = 2.0, []
+        self.level, self.log, self.shapes = 2.0, [], []
+
+    def encode_goal(self, tok, thumb, hud):
+        self.shapes.append((tuple(tok.shape), tuple(thumb.shape), tuple(hud.shape)))
+        return super().encode_goal(tok, thumb, hud)
 
     def act(self, h, z, goal, left):
         dist, sample = super().act(h, z, goal, left), None
@@ -107,7 +111,8 @@ def test_learner_loop_goal_pad_and_store(tmp_path, monkeypatch):
     assert lefts[6:14] == list(range(8, 0, -1)) and lefts[5] == 0 and lefts[14] == 0
     goals = [g[1] for g, _ in agent.seen]
     assert all(g.abs().sum() > 0 for g in goals[6:14]) and goals[5].abs().sum() == 0 and goals[14].abs().sum() == 0
-    assert rows[0]["ref"] == "b0-0" and abs(int(play.Keys.get(play.Keys(tmp_path, n), "b0-0").mean()) - 27) <= 1
+    assert ((1, 5, 15, 20, 64), (1, 5, 72, 96, 3), (1, 5, 4)) in agent.shapes
+    assert rows[0]["ref"]["id"] == "b0-0" and abs(int(play.Keys.get(play.Keys(tmp_path, n), "b0-0").mean()) - 27) <= 1
     sent = np.stack(env.sent[1:])
     assert (sent == torch.stack(agent.log).numpy()).all()
     assert (sent[:, :, 1:].sum((0, 1)) > 0).all()
@@ -191,14 +196,17 @@ def test_eval_goals_lag_scoring(tmp_path):
     pos[15:40, 0, 0] = 1000.0
     pos[:, 1, 0] = 1000.0
     (tmp_path / "telem").mkdir()
-    np.savez(tmp_path / "telem" / "t00000000.npz", level=np.full((T, n), 16, np.int16), pos=pos, health=np.full((T, n), 0x880, np.int16), action=np.ones((T, n), np.uint32), stars=np.zeros((T, n), np.int16))
+    hp = np.full((T, n), 0x880, np.int16)
+    hp[30, 0] = 0
+    np.savez(tmp_path / "telem" / "t00000000.npz", level=np.full((T, n), 16, np.int16), pos=pos, health=hp, action=np.ones((T, n), np.uint32), stars=np.zeros((T, n), np.int16))
     rows = [{"kind": "command", "body": 0, "tick": 20, "goal": "g0", "ref": {"run": "x", "body": 0, "tick": 10, "lag": 10}, "deadline": 40, "target": {"body": 0, "tick": 10}},
             {"kind": "end", "body": 0, "tick": 60, "goal": "g0", "why": "deadline"},
             {"kind": "command", "body": 0, "tick": 100, "goal": "g1", "ref": {"run": "x", "body": 0, "tick": 90, "lag": 10}, "deadline": 20},
             {"kind": "command", "body": 1, "tick": 20, "goal": "g2", "ref": {"run": "x", "body": 0, "tick": 10, "lag": 10}, "deadline": 40, "target": {"body": 0, "tick": 10}}]
     (tmp_path / "goals.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
     ts = ev.trials(tmp_path, "lag", {}, ev.telemetry(tmp_path))
-    assert [(t["body"], t["out"], t["success"], t["ticks"]) for t in ts] == [(0, "opportunity", True, 20), (0, "initially", True, 1), (1, "opportunity", False, None)]
+    assert [(t["body"], t["out"], t["success"], t["shortcut"]) for t in ts] == [(0, "opportunity", False, True), (0, "initially", True, False), (1, "opportunity", False, False)]
     args = type("A", (), {"run": [f"a={tmp_path}", f"b={tmp_path}"], "mode": "lag", "sets": "", "candidate": "a", "controls": "b", "ckpt": "", "ckpt_for": "", "sheets": "", "seed": 0})()
     res, _ = ev.cmd_score(args)
-    assert res["arms"]["a"]["goals"]["lag10"]["opportunities"] == 2 and res["comparisons"]["a vs b"]["macro"]["delta"] == 0.0
+    g = res["arms"]["a"]["goals"]["lag10"]
+    assert (g["opportunities"], g["success"], g["death_shortcuts"], g["initially_satisfied_excluded"]) == (2, 0, 1, 1) and res["comparisons"]["a vs b"]["macro"]["delta"] == 0.0

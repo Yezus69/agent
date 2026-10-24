@@ -41,7 +41,7 @@ class Stub:
         self.w = {"tok": w(d, hid), "hud": w(4, hid), "pad": w(sum(factors), hid), "act": w(hid, sum(factors)) * 0.1, "goal": w(d, sum(factors)) * 0.1, "left": w(1, sum(factors)) * 0.1, "bias": bias, "key": w(hid, d)}
         self.w["dyn"] = w(hid, hid)
         self.h = torch.zeros(n, hid, device=self.dev)
-        self.level, self.steps, self.seen, self.press = 0.95, 0, [], press
+        self.level, self.steps, self.seen, self.press, self.moment = 0.95, 0, [], press, (-20, -10, 0, 10, 20)
         self.plan_hz, self.plan_k, self.chunks, self.halt, self.thread = plan_hz, plan_k, chunks, False, None
         self.plan, self.plan_t, self.snap, self.ages, self.gaps, self.replans = torch.zeros(n, sum(factors), device=self.dev), None, None, [], [], 0
         self.hold, self.held = torch.zeros(n, dtype=torch.long, device=self.dev), torch.zeros(n, len(factors), dtype=torch.long, device=self.dev)
@@ -104,7 +104,7 @@ class Stub:
         return loss / (tok.shape[1] - 1)
 
     def encode_goal(self, tok, thumb, hud):
-        return self.feat(tok)
+        return self.feat(tok if tok.dim() == 4 else tok[:, tok.shape[1] // 2])
 
     def act(self, h, z, goal, left):
         self.seen.append((goal.clone(), left.clone()))

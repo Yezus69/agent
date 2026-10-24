@@ -1117,19 +1117,34 @@ class Library:
         s = self.sets[name]
         return list(s["exemplars"]) + [{"run": c["run"], "body": c["body"], "tick": c["tick1"]} for c in s.get("temporal", [])]
 
-    def resolve(self, ref):
-        if isinstance(ref, dict):
-            return frame_at(self.where(ref["run"]), int(ref["body"]), int(ref["tick"]))[0], ref
+    def resolve(self, ref, offsets=(0,), mem=None):
         if str(ref) in self.sets:
             ex = self.exemplars(str(ref))
-            e = ex[int(self.rng.integers(len(ex)))]
-            return frame_at(self.where(e["run"]), int(e["body"]), int(e["tick"]))[0], e
-        return self.keys.get(str(ref)), str(ref)
+            ref = ex[int(self.rng.integers(len(ex)))]
+        if not isinstance(ref, dict):
+            try:
+                b, t = (int(x) for x in str(ref)[1:].split("-"))
+            except ValueError:
+                return None, ref
+            ref = {"run": str(self.keys.run), "body": b, "tick": t, "id": str(ref)}
+        run, b, t = self.where(ref["run"]), int(ref["body"]), int(ref["tick"])
+        own = mem is not None and run.resolve() == self.keys.run.resolve()
+
+        def get(tt, slack):
+            if own and (x := mem(b, tt)) is not None:
+                return x
+            if tt == t and "id" in ref and (x := self.keys.get(ref["id"])) is not None:
+                return x
+            return frame_at(run, b, tt, slack)[0]
+        c = get(t, 5)
+        if c is None:
+            return None, ref
+        return [c if o == 0 else (get(t + o, 0) if (x := get(t + o, 0)) is not None else c) for o in offsets], ref
 
     def show(self, i):
         if self.sets:
             ids = sorted(self.sets)
-            return ids, sheet([(k, self.resolve(self.exemplars(k)[0])[0]) for k in ids])
+            return ids, sheet([(k, (self.resolve(self.exemplars(k)[0])[0] or [None])[0]) for k in ids])
         ids = self.keys.pick(i)
         return ids, sheet([(k, self.keys.get(k)) for k in ids])
 
@@ -1153,6 +1168,8 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
     eyes, rec, pool = Eyes(dev, env.frame_hw, batch_size=n), Recorder(run, n, film, 1, 40), ThreadPoolExecutor(8)
     lib = library or Library(Keys(run, n))
     keys, lock = lib.keys, getattr(agent, "lock", None) or contextlib.nullcontext()
+    moment = getattr(agent, "moment", None)
+    offsets = tuple(moment) if moment else (0,)
     rng, cap, names = np.random.default_rng(seed + 7), int(n * share), list(getattr(env, "buttons", ()))
     start = np.array(start_pad(env.factors))
     st = torch.as_tensor(start, device=dev)
@@ -1194,9 +1211,11 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
         queue = [c for c in queue if int(c.get("tick", -1)) > tick]
         return now
 
-    def back(j, lag):
-        got = [(t, b) for t, b in recent[j] if t == tick - lag] if 0 <= j < n else []
-        return (unjpeg(got[0][1]), {"run": str(run), "body": j, "tick": int(got[0][0]), "lag": lag}) if got else (None, None)
+    def mem(b, t):
+        if not 0 <= b < n:
+            return None
+        got = [j for tt, j in recent[b] if tt == t] or [r[2] for r in rec.rows[b] if r[0] == t]
+        return unjpeg(got[0]) if got else None
 
     def archived(ref):
         if isinstance(ref, str) and ref.startswith("b") and "-" in ref:
@@ -1222,7 +1241,9 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
                     stats["capped"] += 1
                     jlog("goals.jsonl", {"kind": "capped", "body": i, "tick": tick, "goal": str(c.get("goal")), "source": c.get("source", "file")})
                     continue
-                frame, ref = lib.resolve(c["goal"]) if not (isinstance(c["goal"], dict) and "lag" in c["goal"]) else back(int(c["goal"].get("of", i)), int(c["goal"]["lag"]))
+                g = c["goal"]
+                g = {"run": str(run), "body": int(g.get("of", i)), "tick": tick - int(g["lag"]), "lag": int(g["lag"])} if isinstance(g, dict) and "lag" in g else g
+                frame, ref = lib.resolve(g, offsets, mem)
                 if frame is None:
                     stats["unresolved"] += 1
                     jlog("goals.jsonl", {"kind": "unresolved", "body": i, "tick": tick, "goal": str(c.get("goal")), "source": c.get("source", "file")})
@@ -1232,10 +1253,11 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
                 todo.append((i, c, frame, ref))
         if not todo:
             return
-        fr = torch.from_numpy(np.stack([f if f.shape[:2] == tuple(env.frame_hw) else cv2.resize(f, env.frame_hw[::-1]) for _, _, f, _ in todo])).to(dev)
+        fr = torch.from_numpy(np.stack([f if f.shape[:2] == tuple(env.frame_hw) else cv2.resize(f, env.frame_hw[::-1]) for _, _, fs, _ in todo for f in fs])).to(dev)
         with lock, torch.no_grad():
             gt = tokens.encode(eyes(fr)[0])
-            gv = agent.encode_goal(gt, thumbs(fr), torch.as_tensor(hud.once(fr.cpu().numpy(), fr, gt), device=dev))
+            gh, k = torch.as_tensor(hud.once(fr.cpu().numpy(), fr, gt), device=dev), len(offsets)
+            gv = agent.encode_goal(*(x.view(len(todo), k, *x.shape[1:]) if moment else x for x in (gt, thumbs(fr), gh)))
         for (i, c, _, ref), v in zip(todo, gv):
             if gid[i] is not None:
                 end(i, "replaced")
@@ -1275,6 +1297,10 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
                 if "applied_action_seq" in info:
                     got = info["applied_action_seq"].astype(np.int64) >= row["ack"]["seq"]
                     lat["ack"] += ((seen - row["ack"]["obs_ns"])[got] / 1e6).tolist()
+                    if getattr(env, "_meta", None) and "deadline_ns" in env._meta[0]:
+                        d0, per = np.array([m["deadline_ns"] for m in env._meta], np.int64), 1e9 / 30
+                        on = d0 + np.ceil((row["ack"]["act_ns"] - d0) / per) * per
+                        lat["applied"] += ((on - row["ack"]["obs_ns"])[got] / 1e6).tolist()
                     stats["unacked"] += int((~got).sum())
                     lat["age"] += info["frame_age_ms"].tolist()
                 pend.append(row)

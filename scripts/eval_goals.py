@@ -45,12 +45,13 @@ def telemetry(run):
             if k in z:
                 D[k][t0:t0 + len(z["level"])] = z[k]
     s = Path(run) / "store"
-    if (s / "hud.bin").exists() and (s / "tick.bin").exists():
-        hud, tk = np.fromfile(s / "hud.bin", np.int16).reshape(-1, n, 4), np.fromfile(s / "tick.bin", np.int64).reshape(-1, n)
+    if ((s / "hud.bin").exists() or (s / "count.bin").exists()) and (s / "tick.bin").exists():
+        tk = np.fromfile(s / "tick.bin", np.int64).reshape(-1, n)
+        c = np.fromfile(s / "hud.bin", np.int16).reshape(-1, n, 4)[..., 2] if (s / "hud.bin").exists() else np.fromfile(s / "count.bin", np.int16).reshape(-1, n, 4)[..., 0]
         D["coins"] = np.full((T, n), -1, np.int64)
         for j in range(n):
-            m = (tk[:, j] >= 0) & (tk[:, j] < T)
-            D["coins"][tk[m, j], j] = hud[m, j, 2]
+            m = (tk[:len(c), j] >= 0) & (tk[:len(c), j] < T)
+            D["coins"][tk[:len(c)][m, j], j] = c[m, j]
     D["alive"] = D["health"] >= 0x100
     D["dead0"] = ~D["alive"] & (D["action"] != 0) & np.r_[np.zeros((1, n), bool), D["alive"][:-1]]
     D["T"], D["n"] = T, n
@@ -177,8 +178,9 @@ def trials(run, mode, sets, D):
         ok = held(sat_lag(D, b, w, goal) if mode == "lag" else sat_set(D, b, w, t0, p), HOLD if mode == "lag" else 1)
         dd = np.flatnonzero(D["dead0"][t0 + 1:t0 + dl + 1, b]) + 1
         hit = np.flatnonzero(ok[1:]) + 1
-        rec |= {"initially": bool(ok[0]), "in_scope": p is None or start(D, b, t0, p), "success": bool(len(hit)), "ticks": int(hit[0]) if len(hit) else None,
-                "before_death": bool(len(hit) and (not len(dd) or hit[0] < dd[0])), "death": bool(len(dd)), "reached_claim": rec["end"] == "reached"}
+        first = bool(len(hit) and (not len(dd) or hit[0] < dd[0]))
+        rec |= {"initially": bool(ok[0]), "in_scope": p is None or start(D, b, t0, p), "success": first, "unconditional": bool(len(hit)), "shortcut": bool(len(hit)) and not first,
+                "ticks": int(hit[0]) if first else None, "death": bool(len(dd)), "reached_claim": rec["end"] == "reached"}
         rec["out"] = "initially" if rec["initially"] else "opportunity" if rec["in_scope"] else "out_of_scope"
         out.append(rec)
     return out
@@ -319,6 +321,25 @@ def load_sets(spec):
     return out
 
 
+def exemplars(sets):
+    cache, out = {}, {}
+    for k, g in sets.items():
+        p, rows = g["predicate"], []
+        for e in g["exemplars"] + [{"run": c["run"], "body": c["body"], "tick": c["tick1"], "clip": c["tick0"]} for c in g.get("temporal", [])]:
+            try:
+                D = cache.setdefault(e["run"], telemetry(ROOT / e["run"]))
+            except SystemExit:
+                rows.append(e | {"fires": None})
+                continue
+            t, b = int(e["tick"]), int(e["body"])
+            t0 = int(e.get("clip", t - 10))
+            fire = bool(sat_set(D, b, slice(t, t + 1), max(t0, 0), p)[0]) if p["kind"] != "level_change" else int(D["level"][t, b]) == p["to"]
+            near = bool(sat_set(D, b, slice(max(t - 10, 0), t + 11), max(t0, 0), p).any()) if p["kind"] != "level_change" else fire
+            rows.append({"run": e["run"], "body": b, "tick": t, "fires": fire, "within_1s": near} | ({"clip_start_holds": bool(sat_set(D, b, slice(t0, t0 + 1), max(t0 - 10, 0), p)[0]) if p["kind"] != "level_change" else int(D["level"][t0, b]) == p["to"]} if "clip" in e else {}))
+        out[k] = {"fires": sum(bool(r["fires"]) for r in rows), "of": len(rows), "rejected": [r for r in rows if r["fires"] is False]}
+    return out
+
+
 def cmd_score(a):
     sets = {s["name"]: s for s in load_sets(a.sets)} if a.mode == "sets" else {}
     runs = [(x.split("=", 1)[0], Path(x.split("=", 1)[1])) for x in a.run]
@@ -334,8 +355,9 @@ def cmd_score(a):
             opp = [t for t in g if t["out"] == "opportunity"]
             s = [t for t in opp if t["success"]]
             per[k] = {"opportunities": len(opp), "bodies": len({t["body"] for t in opp}), "success": len(s), "rate": round(len(s) / len(opp), 4) if opp else None,
-                      "before_death": sum(t["before_death"] for t in opp), "rate_before_death": round(sum(t["before_death"] for t in opp) / len(opp), 4) if opp else None,
-                      "initially_satisfied": sum(t["out"] == "initially" for t in g), "initially_then_success": sum(t["success"] for t in g if t["out"] == "initially"), "out_of_scope": sum(t["out"] == "out_of_scope" for t in g),
+                      "unconditional": sum(t["unconditional"] for t in opp), "rate_unconditional": round(sum(t["unconditional"] for t in opp) / len(opp), 4) if opp else None,
+                      "death_shortcuts": sum(t["shortcut"] for t in opp), "died": sum(t["death"] for t in opp),
+                      "initially_satisfied_excluded": sum(t["out"] == "initially" for t in g), "out_of_scope": sum(t["out"] == "out_of_scope" for t in g),
                       "unscorable": sum(t["out"] == "unscorable" for t in g), "arrival_ticks_median": float(np.median([t["ticks"] for t in s])) if s else None,
                       "reached_claims": sum(t["reached_claim"] for t in g), "reached_claims_true": sum(t["reached_claim"] and t["success"] for t in g),
                       "primary": bool(sets[k].get("primary", True)) if k in sets else True}
@@ -349,6 +371,8 @@ def cmd_score(a):
             res["arms"][label]["sheet"] = contact(run, ts, sets, Path(a.sheets) / f"{label.replace(':', '_')}.jpg")
         if a.ckpt and label in a.ckpt_for.split(","):
             res["arms"][label]["discrimination"] = discrimination(run, a.ckpt, a.module, a.chunks, a.seed, a.device)
+    if sets:
+        res["exemplar_check"] = exemplars(sets)
     if a.candidate:
         ts_a, n = T[a.candidate]
         for c in [x for x in a.controls.split(",") if x]:
@@ -359,9 +383,9 @@ def cmd_score(a):
             keys = sorted({t["goal"] for t in ts_a} & {t["goal"] for t in ts_c})
             prim = [k for k in keys if res["arms"][a.candidate]["goals"][k]["primary"]]
             ra, rc = rates(ts_a, range(n), keys, "success"), rates(ts_c, range(n), keys, "success")
-            rb, rcb = rates(ts_a, range(n), keys, "before_death"), rates(ts_c, range(n), keys, "before_death")
+            rb, rcb = rates(ts_a, range(n), keys, "unconditional"), rates(ts_c, range(n), keys, "unconditional")
             kept = [k for k in keys if res["arms"][c]["goals"][k]["success"] >= 5 and (res["arms"][c]["goals"][k]["rate"] or 0) >= 0.1]
-            res["comparisons"][f"{a.candidate} vs {c}"] = {"macro": compare(ra, rc, prim, n, rng), "macro_before_death": compare(rb, rcb, prim, n, rng),
+            res["comparisons"][f"{a.candidate} vs {c}"] = {"macro": compare(ra, rc, prim, n, rng), "macro_unconditional": compare(rb, rcb, prim, n, rng),
                                                            "retention": compare(ra, rc, kept, n, rng) | {"goals": kept, "rule": "goals the control solved >= 5 times at rate >= 0.1"}}
     txt = [f"{label}: macro {v['macro']} primary {v['macro_primary']} trials {v['trials']} " + " ".join(f"{k}={g['success']}/{g['opportunities']}" for k, g in v["goals"].items()) for label, v in res["arms"].items()]
     txt += [f"{k}: {json.dumps(v)}" for k, v in res["comparisons"].items()] + res["flags"]
