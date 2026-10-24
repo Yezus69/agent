@@ -88,6 +88,10 @@ def family(pads, factors):
     return np.stack(out)
 
 
+def floor(hw):
+    return [round(MINBOX[0] * hw[1] / MINBOX[2], 1), round(MINBOX[1] * hw[0] / MINBOX[3], 1)]
+
+
 def jpg(b):
     return cv2.imdecode(np.frombuffer(b, np.uint8), cv2.IMREAD_COLOR)[..., ::-1]
 
@@ -223,6 +227,7 @@ class Loop:
         out, fams = [None] * self.n, [None] * self.n
         self.heard(ptr)
         hw = np.shape(frames)[1:3]
+        fl = floor(hw)
         if self.look is not None and ent is not None:
             self.identify(ent, foot, frames, patches, dead, ptr)
         for i in range(self.n):
@@ -263,6 +268,7 @@ class Loop:
                 b, s, key, ok = self.target(i, e, a, tok[i] if tok is not None else None, eid)
                 if b is not None and (got is None or (ok and not got[4])):
                     got = (eid, b, s, key, ok)
+            k0, own = w["k"], 0 <= w["k"] < len(ptr.wps) and ptr.wps[w["k"]]["id"] == w["id"]
             if got is not None and got[0] != w["entity"]:
                 j = next((k for k in range(w["k"] + 1, len(ptr.wps)) if ptr.wps[k]["entity"] == got[0]), None)
                 if j is not None:
@@ -272,6 +278,10 @@ class Loop:
                 self.seen[i] = self.seen[i] + 1 if self.key[i] == key else 1
                 self.key[i] = key
                 stable, reach = self.seen[i] >= VERIFY, a is not None and gap(a, b) <= RADIUS * max(b[2], b[3])
+                if ok and stable and own and w.get("ahead") and b[2] >= fl[0] and b[3] >= fl[1]:
+                    self.log(i, "goto", frm=int(k0), to=int(w["k"]), box=[round(float(x), 1) for x in b], score=None if self.pscore[i].get(key) is None else round(self.pscore[i][key][0], 3))
+                    ptr.goto(i, w["k"])
+                    w = ptr.waypoint(i)
                 if ok and stable and not w.get("ahead"):
                     self.confirmed[i] = True
                     if out[i] is None:
@@ -372,7 +382,7 @@ class Loop:
         shots = list(raw)
         shots[j], r["box0"], r["hw"], r["mark"] = marked(raw[j], b), [round(float(x), 1) for x in b], list(raw[0].shape[:2]), j + 1
         r["text"] = r["text"].replace("{mark}", str(j + 1))
-        r["minbox"] = [round(MINBOX[0] * r["hw"][1] / MINBOX[2], 1), round(MINBOX[1] * r["hw"][0] / MINBOX[3], 1)]
+        r["minbox"] = floor(r["hw"])
         np.savez_compressed(self.run / "loop" / "shots" / f"{r['mid'].replace(':', '_')}.npz", frames=np.stack(shots), ticks=np.array(r["ticks"]))
         r["shots"], r["raw"], r["asked"] = shots, raw, None
         del r["jpgs"]

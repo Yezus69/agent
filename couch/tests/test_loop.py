@@ -206,11 +206,34 @@ def test_the_first_look_at_a_candidate_confirms_it_and_a_refusal_is_remembered_f
         assert len(loop2.mem) == 1 and loop2.recall(loop.mem[0][0]) is yes
 
 
-def test_a_confirmed_practice_object_within_reach_never_moves_the_chain_step(tmp_path):
-    loop, ptr = Loop(tmp_path, 1, chain(tmp_path), Judge(landed), FACTORS), Ptr(chain(tmp_path), k=0)
-    loop.yes[0].add((1, 0))
-    outs = run(loop, 60, ptr=ptr)
-    assert ptr.got == [] and ptr.k[0] == 0 and all(o is None or o[0] != "goal" for _, o, _ in outs)
+def test_a_confirmed_stable_practice_object_seen_ahead_jumps_the_chain_to_its_goal_from_wherever_it_is_seen(tmp_path):
+    for far, post, feet in ((False, True, (200.0, 130.0)), (True, [3, 3, 40, 40, 10, 20, 0, 0, 0, 0.3, 1], (300.0, 230.0))):
+        d = tmp_path / str(far)
+        d.mkdir()
+        loop, ptr = Loop(d, 1, chain(d), Judge(landed), FACTORS), Ptr(chain(d), k=0)
+        loop.yes[0].add((1, 0))
+        outs = run(loop, 60, ptr=ptr, post=post, feet=feet)
+        assert ptr.got == [("goto", 0, 1)] and ptr.k[0] == 1
+        assert all(o is None for t, o, _ in outs if t < 2) and all(o is not None and o[0] == "goal" for t, o, _ in outs if t >= 2)
+        assert all((fm is not None) != far for t, _, fm in outs if t >= 2)
+        rows = [r for r in map(json.loads, open(d / "loop" / "log.jsonl")) if r["kind"] == "goto"]
+        assert [(r["env"], r["tick"], r["frm"], r["to"], r["box"], r["score"]) for r in rows] == [(0, 2, 0, 1, [float(x) for x in (post if post is not True else POST)[2:6]], None)]
+
+
+class Coached(Ptr):
+    def waypoint(self, i):
+        return super().waypoint(i) | {"id": "coach_0_1"}
+
+
+def test_an_unconfirmed_or_sliver_practice_object_seen_ahead_or_one_seen_under_a_coach_goal_never_moves_the_chain_step(tmp_path):
+    for yes, post, P in ((False, True, Ptr), (True, SLIVER, Ptr), (True, True, Coached)):
+        d = tmp_path / f"{yes}{P.__name__}{post is True}"
+        d.mkdir()
+        loop, ptr = Loop(d, 1, chain(d), Judge(landed), FACTORS), P(chain(d), k=0)
+        if yes:
+            loop.yes[0].add((1, 0))
+        outs = run(loop, 20, ptr=ptr, post=post)
+        assert ptr.got == [] and ptr.k[0] == 0 and all(o is None for _, o, _ in outs)
 
 
 def test_family_offsets_the_program_inside_one_chunk_and_the_scorer_puts_it_in_the_pool():
@@ -313,17 +336,21 @@ def test_the_trainer_resumes_a_policy_without_relation_heads_into_one_with_them(
     assert new.step == 77 and (new.critic[-1].weight[:4] == 0.5).all() and torch.equal(new.critic[-1].weight[4:], fresh) and new.critic[-1].bias[5] == 0 and not opt.state
 
 
-def test_an_unconfirmed_practice_object_ahead_of_the_chain_is_looked_at_and_a_yes_leaves_the_chain_step_unchanged(tmp_path):
-    judge = Judge(landed)
-    loop, ptr = Loop(tmp_path, 1, chain(tmp_path), judge, FACTORS), Ptr(chain(tmp_path), k=0)
-    outs = run(loop, 40, ptr=ptr)
-    assert [a["kind"] for a in judge.asked] == ["identify"] and "lands on the post top" in judge.asked[0]["text"]
-    r = events(tmp_path)
-    assert [(x["why"], x["wid"], x["k"], x["identity"]) for x in r] == [("arrive", "base", 1, True)]
-    assert ptr.got == [] and ptr.k[0] == 0 and all(o is None for t, o, _ in outs)
+def test_an_unconfirmed_practice_object_ahead_of_the_chain_is_looked_at_and_only_a_yes_jumps_the_chain_to_it(tmp_path):
+    for yes in (True, False):
+        d = tmp_path / str(yes)
+        d.mkdir()
+        judge = Judge(lambda q: landed(q) if yes else landed(q) | {"marked": False})
+        loop, ptr = Loop(d, 1, chain(d), judge, FACTORS), Ptr(chain(d), k=0)
+        outs = run(loop, 40, ptr=ptr)
+        assert [a["kind"] for a in judge.asked] == ["identify"] and "lands on the post top" in judge.asked[0]["text"]
+        r = events(d)
+        assert [(x["why"], x["wid"], x["k"], x["identity"]) for x in r] == [("arrive", "base", 1, yes)]
+        assert ptr.got == ([("goto", 0, 1)] if yes else []) and ptr.k[0] == int(yes) and all(o is None for t, o, _ in outs if t < r[0]["seen"])
+        assert all((o is not None and o[0] == "goal") == yes for t, o, _ in outs if t >= r[0]["seen"])
 
 
-def test_a_false_confirmation_far_from_the_goal_leaves_the_real_chain_step_unchanged(tmp_path):
+def test_a_confirmation_ahead_skips_the_real_chain_step_once_and_a_refusal_or_a_sliver_leaves_it(tmp_path):
     from couch.agent.chain import ChainPointer
 
     class Proposer:
@@ -332,15 +359,20 @@ def test_a_false_confirmation_far_from_the_goal_leaves_the_real_chain_step_uncha
         def drop(self, i):
             pass
 
-    path = chain(tmp_path)
-    ptr = ChainPointer(path, 1, Proposer(), (240, 320), log=tmp_path, buttons=BUTTONS, factors=FACTORS)
-    ptr.inside[0], ptr.k[0] = True, 0
-    loop = Loop(tmp_path, 1, path, Judge(landed), FACTORS)
-    run(loop, 120, ptr=ptr, air=range(70, 74))
-    r = events(tmp_path)
-    assert r and r[0]["ask"] == "identify" and r[0]["identity"] is True and r[0]["k"] == 1
-    notes = [json.loads(x) for x in open(tmp_path / "chain.jsonl")] if (tmp_path / "chain.jsonl").exists() else []
-    assert ptr.k[0] == 0 and not [x for x in notes if x["kind"] in ("skip", "advance")]
+    for name, ans, post in (("yes", landed, True), ("no", lambda q: landed(q) | {"marked": False}, True), ("sliver", landed, SLIVER)):
+        d = tmp_path / name
+        d.mkdir()
+        path = chain(d)
+        ptr = ChainPointer(path, 1, Proposer(), (240, 320), log=d, buttons=BUTTONS, factors=FACTORS)
+        ptr.inside[0], ptr.k[0] = True, 0
+        loop = Loop(d, 1, path, Judge(ans), FACTORS)
+        if name == "sliver":
+            loop.yes[0].add((1, 0))
+        run(loop, 120, ptr=ptr, post=post)
+        notes = [json.loads(x) for x in open(d / "chain.jsonl")] if (d / "chain.jsonl").exists() else []
+        skips = [(x["frm"], x["to"]) for x in notes if x["kind"] == "skip"]
+        assert (ptr.k[0], skips) == ((1, [("lawn", "base")]) if name == "yes" else (0, []))
+        assert not [x for x in notes if x["kind"] == "advance" and x["why"] != "skip"]
 
 
 def test_a_landed_verdict_on_a_sliver_box_is_unverified_and_writes_no_bit(tmp_path):
