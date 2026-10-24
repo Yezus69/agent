@@ -3,6 +3,15 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 16:21: first joint run of B's agent in C's loop fails at the first tick (Runner E; six faults, all on B's side)
+CUDA tensors passed through np.asarray; a plain Lock taken on both sides (deadlock); stats() not JSON-serialisable; no planner
+thread (plan=False by default, and plan=True runs CEM synchronously inside act(), ~1 s); hit() uncalibrated (0.93 against an empty
+goal, 0.98 against the current frame at level 0.47, so every return goal would end "reached" at once); start() trains only on
+old stores, never on the live run. B is fixing all six on its branch (RLock, tensor inputs, floats in stats, a 1-2 Hz planner
+thread with act() never waiting, a hit level calibrated so at most 5% of random held-out pairs count as hit, the live store in
+the Archive feed); the loop now hands the learner its own Store (agent.live_store) before start() and floors the commanded-goal
+cap at one body (s4-int 347f30e). The runner reruns 1 and 4 bodies when B's commit lands.
+
 ## 2026-10-24 16:16: design panel on the pound link folded into runs/s5/STAR.md (16:20 section)
 Taken: the thinker's one-JSON command (moments, family <= 8 steps / 60 ticks, rate capped at 5% of ticks, note); fire probability
 from the PERCENTILE of the body's own similarity against its last hour (never a gate); an online outcome head on attempt rows with
