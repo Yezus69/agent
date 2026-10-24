@@ -3,6 +3,16 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## MORNING 2026-10-24 06:10: plan of record = the agent's own-experience map (runs/s5/MAP_PLAN.md, Astra rounds 1-3)
+All five overnight measurements are in (STEPBACK.md, FAILED.md): own-view recognition localises the agent (0.95 precision at 0.59
+recall per remembered view over whole trajectories); the chain's ids and judged arrivals are the corrupted map; a far time-to-place
+value is action-indifferent (G-B 0.42, shuffled 0.40). Plan: M-1 build the map offline from run42/45/46's frames (nodes = own view
+clusters with multiple hypotheses and continuity, edges = observed traversals with failures, recovery after deaths) and gate it on
+held-out runs with independent labels; then a bounded grounding check of next-node exemplars through the existing pointer; then ONE
+run: map vs today's chain with identical frozen hands and a shuffled-map control (objective-arrival probability, restricted mean
+arrival time); then M-2 (action discrimination of the goal model, Astra's protocol) and only then the learning run (L/F/shuffled). No
+constant I choose is a runtime rule: thresholds and prices come from the agent's own statistics. M-1 builder started 06:10.
+
 ## MORNING 2026-10-24 05:40: the map is the problem (runs/s5/STEPBACK.md 05:40, NAV_PLAN.md, nav_gateA/GATE_A.md, thinker_t1/T1.md)
 Measured on run42's own data, no fleet: the agent's eyes recognise places it has been (view similarity vs position AUC 0.96, precision
 0.93 at recall 0.5); the chain's arrival judge accepts look-alikes (its yeses for "ramp top" sit on the pit floor, for "bridge
