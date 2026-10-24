@@ -3,6 +3,17 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 15:25: pivot to JEPA (runs/s5/JEPA.md; owner: 10-20%/week is not enough; H-JEPA arXiv 2610.06805, LeWM 2603.19312)
+LeWM: end-to-end JEPA from pixels, two losses (next-embedding MSE + SIGReg), 15M params, one GPU for hours, reward- and label-free
+from any own trajectories, CEM planning to a goal image; H-JEPA: a hierarchy of such JEPAs, top-down planning with upper-level
+predictions as subgoals, Visual AntMaze 18% -> 73% at less planner compute. This replaces the Dreamer-style actor-critic as the
+policy mechanism: planning in the learned latent is the improvement, the model improves with data, goals are the thinker's frames,
+the hierarchy is the mental map (slow state kept, fast detail dropped). Parrot (model/rival): Sol proposes the next goal, Luna
+critiques against the record, referential corrections at the moment of error; the local VLM on GPU 2 names what the agent did.
+H1 today: LeWM level 1 on the clean archive's tokens + pads (cuda:1), gate = offline planning to held-out goal frames then execution
+on new seeds; H2: levels 2-3 and the remembered-goal live run; H3: the star via goal frames near the stake. Builder B redirected to
+the JEPA code; A (archive/Store) and C (live loop/evaluator) continue; Astra round 13 pending.
+
 ## 2026-10-24 15:50: ONE LEARNER spec v2 frozen (Astra round 12): builders A/B/C start
 First-hit goal value with bootstrapping failures and censoring cuts (H 600 ticks, gamma 0.999), Retrace n=5 real backups,
 20-tick imagination with lambda 0.95, equal goal mixing (commanded/future-frame/independent), exact-endpoint positives only,
