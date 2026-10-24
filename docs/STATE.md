@@ -3,7 +3,7 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
-## 2026-10-24 15:33: Astra round 14 folded; reduced v2 is what B builds (runs/s5/JEPA.md 15:32)
+## 2026-10-24 15:30: Astra round 14 folded; reduced v2 is what B builds (runs/s5/JEPA.md 15:30)
 Dropped from v2: the hard self/world split (masks lose limbs and things behind Mario; contacts need joint dynamics), the
 camera-only invariance loss (the stick turns Mario before the camera follows), measured flow as an input (future leaks, absent in
 search), the surprise head and error-weighted sampling (error is not learnable uncertainty). Kept: temporal JEPA with inverse
