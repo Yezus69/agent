@@ -7,7 +7,7 @@ import torch.nn.functional as F
 from couch.agent.archive import Archive
 from couch.agent.learn import Learner, load
 from couch.agent.policy import PRIOR, Pad, Policy, cem, explore
-from couch.agent.wm import FACT, NEUTRAL, TICK, Feed, Model, SIGReg, blocks
+from couch.agent.wm import EV, FACT, NEUTRAL, TICK, Feed, Model, SIGReg, blocks, events
 
 TINY = {"d": 32, "depth": 2, "heads": 2, "dh": 16, "hid": 64, "span": 40, "ctx": 30}
 
@@ -189,7 +189,9 @@ def test_agent_facade(tmp_path):
         first = torch.tensor([False, i == 1, False])
     assert z.shape == (3, 32) and h["len"].tolist() == [3, 1, 3] and (h["a"][1, -1] == torch.tensor(NEUTRAL)).all()
     g = ag.encode_goal(tok[:2], thumb[:2], hud[:2])
-    goal = torch.cat([g, torch.zeros(1, 32)])
+    m = ag.encode_goal(toks(2, 5))
+    assert g.shape == (2, 16) and m.shape == (2, 16)
+    goal = torch.cat([g, torch.zeros(1, 16)])
     d = ag.act(h, z, goal, torch.tensor([20, 50, 0]))
     a = d.sample()
     assert a.shape == (3, 9) and d.log_prob(a).shape == (3,) and torch.allclose(d.probs[2], PRIOR)
@@ -218,3 +220,52 @@ def test_learner_thread_trains_and_swaps(tmp_path):
     assert "error" not in st and st["step"] >= 4
     assert not torch.equal(before, ag.model.enc[0].weight)
     assert ag.state_dict()["step"] == ag.learner.n
+
+
+def test_event_labels_onsets_masks_and_no_post_event_leak():
+    T = 60
+    hud = torch.full((1, T, 4), -1, dtype=torch.int16)
+    hud[0, :, 1], hud[0, :, 2], hud[0, :, 3] = 4, 0, 0
+    hud[0, 30:, 2] = 1
+    hud[0, 40:, 1] = 3
+    hud[0, 20, 1] = 9
+    hud[0, 45, 3] = 1
+    term = torch.zeros(1, T, dtype=torch.bool)
+    term[0, 50] = True
+    y, m = events(hud, term)
+    c, l, st, tm = EV.index("coins"), EV.index("lives"), EV.index("stars"), EV.index("term")
+    assert y.shape == (1, T, len(EV), 2)
+    assert y[0, 26, c, 0] == 1 and y[0, 24, c, 0] == 0 and y[0, 24, c, 1] == 1
+    assert y[0, 36, l, 0] == 1 and m[0, 36, l, 0]
+    assert y[0, 10:20, l, 0].sum() == 0 and y[0, 0:15, l, 1].sum() == 0 and y[0, 15, l, 1] == 1
+    assert y[0, 42, st, 0] == 0
+    assert y[0, 46, tm, 0] == 1 and y[0, 45, tm, 0] == 0
+    assert not m[0, 30:41, c].any() and not m[0, 40:51, l].any() and not m[0, :10].any() and not m[0, 20:32, l].any() and m[0, 35, l, 0] and m[0, 15, l, 1]
+    assert not m[0, :, EV.index("band")].any()
+    assert not m[0, T - 5:, :, 0].any() and not m[0, T - 25:, :, 1].any()
+
+
+def test_view_and_event_losses_train_their_heads():
+    torch.manual_seed(0)
+    m = Model(**TINY)
+    tok, pad = toks(2, 30), pads(2, 30)
+    cam = torch.randn(2, 30, 3)
+    cam[:, :5] = float("nan")
+    hud = torch.zeros(2, 30, 4, dtype=torch.int16)
+    hud[:, 15:, 2] = 1
+    o = m.loss(tok, pad, cam, hud, torch.zeros(2, 30, dtype=torch.bool))
+    assert all(torch.isfinite(o[k]) for k in ("view", "ev_pred", "ev_state", "loss"))
+    o["loss"].backward()
+    assert m.vh[0].weight.grad.abs().sum() > 0 and m.ep[0].weight.grad.abs().sum() > 0 and m.es[0].weight.grad.abs().sum() > 0
+    assert m.place(torch.zeros(3, 32)).shape == (3, 16)
+
+
+def test_update_distils_planner_targets_at_visited_states(tmp_path):
+    torch.manual_seed(0)
+    d = feed(store(tmp_path / "s", R=120), hist=30, seed=4)
+    md = Model(**(TINY | {"span": 80, "ctx": 30}))
+    lr = Learner(md, d, "cpu", batch=2, seq=50, warm=1, every=1, states=4, plan=(8, 2, 1), horizons=(5,))
+    before = [p.clone() for p in lr.policy.parameters()]
+    m = lr.update(d.sample(2, 50))
+    assert "distill" in m and 0 <= m["pol_stick"] <= 1
+    assert any(not torch.equal(a, b) for a, b in zip(before, lr.policy.parameters()))

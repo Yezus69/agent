@@ -74,10 +74,11 @@ def explore(d, mask, prior=PRIOR):
 
 
 class Policy(nn.Module):
-    def __init__(self, d=256, block=1, width=512):
+    def __init__(self, d=256, block=1, width=512, goal=None):
         super().__init__()
-        self.cfg, self.k = {"d": d, "block": block, "width": width}, block
-        self.net = nn.Sequential(nn.Linear(2 * d + 3, width), nn.LayerNorm(width), nn.GELU(), nn.Linear(width, width), nn.LayerNorm(width), nn.GELU(), nn.Linear(width, block * TICK))
+        goal = d if goal is None else goal
+        self.cfg, self.k = {"d": d, "block": block, "width": width, "goal": goal}, block
+        self.net = nn.Sequential(nn.Linear(d + goal + 3, width), nn.LayerNorm(width), nn.GELU(), nn.Linear(width, width), nn.LayerNorm(width), nn.GELU(), nn.Linear(width, block * TICK))
 
     def forward(self, z, goal, left):
         return self.net(torch.cat([z.float(), goal.float(), hfeat(left)], -1)).unflatten(-1, (self.k, TICK))
@@ -88,7 +89,7 @@ class Policy(nn.Module):
 
 
 @torch.no_grad()
-def cem(model, z, a, goal, K, k, S=300, E=30, iters=10, gen=None, prior=PRIOR, mix=0.5):
+def cem(model, z, a, goal, K, k, S=300, E=30, iters=10, gen=None, prior=PRIOR, mix=0.5, space=None):
     N, dev, T = len(z), z.device, K * k
     kv = model.prefix(z[:, :-1], a[:, :z.shape[1] - 1]) if z.shape[1] > 1 else None
     ps = prior[:25].to(dev).expand(N, T, 25).clone()
@@ -100,7 +101,8 @@ def cem(model, z, a, goal, K, k, S=300, E=30, iters=10, gen=None, prior=PRIOR, m
         bt = (torch.rand(N, S, T, 8, device=dev, generator=gen) < pb[:, None]).long()
         cand = torch.cat([st[..., None], bt], -1)
         zz = model.imagine(z, a, padvec(cand).reshape(N, S, K, k * TICK), kv)
-        cost = (zz[:, :, -1].float() - goal[:, None].float()).pow(2).sum(-1)
+        zl = zz[:, :, -1].float()
+        cost = ((zl if space is None else space(zl)) - goal[:, None].float()).pow(2).sum(-1)
         v, i = cost.topk(E, largest=False)
         el = cand[ar, i]
         better = v[:, 0] < bc

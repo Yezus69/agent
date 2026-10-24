@@ -22,6 +22,7 @@ def main():
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--widm", type=float, default=1.0)
     ap.add_argument("--save-min", type=float, default=20.0)
+    ap.add_argument("--every", type=int, default=100)
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
     out = Path(a.out)
@@ -31,9 +32,9 @@ def main():
     data, val = Feed(Archive(S, seed=a.seed), a.hist), Feed(Archive(S, seed=a.seed + 99), a.hist)
     ck = out / "ckpt.pt"
     if ck.exists():
-        lr = Learner.build(torch.load(ck, map_location="cpu", weights_only=False), data, a.device, batch=a.batch, seq=a.seq, lr=a.lr)
+        lr = Learner.build(torch.load(ck, map_location="cpu", weights_only=False), data, a.device, batch=a.batch, seq=a.seq, lr=a.lr, every=a.every)
     else:
-        lr = Learner(Model(block=a.block, widm=a.widm), data, a.device, batch=a.batch, seq=a.seq, lr=a.lr)
+        lr = Learner(Model(block=a.block, widm=a.widm), data, a.device, batch=a.batch, seq=a.seq, lr=a.lr, every=a.every)
     info = {"args": vars(a), "stores": [str(x) for x in S], "held_bodies": [b.tolist() for b in data.ar.bodies["held"]], "params": sum(p.numel() for p in lr.model.parameters()), "policy_params": sum(p.numel() for p in lr.policy.parameters()), "resumed_step": lr.n}
     print(json.dumps(info), flush=True)
     json.dump(info, open(out / "info.json", "w"), indent=1)

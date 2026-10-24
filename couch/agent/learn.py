@@ -19,10 +19,11 @@ def tensors(x, dev):
 
 
 class Learner:
-    def __init__(self, model, sampler=None, device="cuda", batch=32, seq=50, lr=1e-4, wd=1e-3, clip=1.0, warm=1000, policy=None, plr=3e-4):
+    def __init__(self, model, sampler=None, device="cuda", batch=32, seq=50, lr=1e-4, wd=1e-3, clip=1.0, warm=1000, policy=None, plr=3e-4, every=50, states=64, plan=(128, 16, 4), horizons=(10, 20)):
         self.dev = torch.device(device)
         self.model, self.sampler, self.batch, self.seq, self.clip, self.warm, self.lr = model.to(self.dev), sampler, batch, seq, clip, warm, lr
-        self.policy = (policy or Policy(model.d, model.k)).to(self.dev)
+        self.every, self.states, self.plan, self.horizons = every, states, plan, horizons
+        self.policy = (policy or Policy(model.d, model.k, goal=model.d - model.v)).to(self.dev)
         self.opt = torch.optim.AdamW(self.model.parameters(), lr=lr, weight_decay=wd)
         self.popt = torch.optim.AdamW(self.policy.parameters(), lr=plr, weight_decay=wd)
         self.n, self.q, self.hitp, self.prior = 0, None, {"a": -4.0, "b": 1.0, "level": 0.5}, PRIOR.clone().to(self.dev)
@@ -34,7 +35,7 @@ class Learner:
         for g in self.opt.param_groups:
             g["lr"] = self.lr * min(1.0, (self.n + 1) / self.warm)
         with self.amp():
-            o = self.model.loss(bt["tokens"], bt["pad"].long())
+            o = self.model.loss(bt["tokens"], bt["pad"].long(), bt.get("cam"), bt.get("hud"), bt.get("term"))
         self.opt.zero_grad(set_to_none=True)
         o["loss"].backward()
         o["gnorm"] = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.clip)
@@ -42,13 +43,58 @@ class Learner:
         self.n += 1
         with torch.no_grad():
             self.prior.mul_(0.99).add_(0.01 * padvec(bt["pad"]).flatten(0, -2).mean(0))
-        return dict(zip(o, torch.stack([v.detach().float() for v in o.values()]).tolist()))
+        rate = o.pop("ev_rate", None)
+        m = dict(zip(o, torch.stack([v.detach().float() for v in o.values()]).tolist()))
+        if rate is not None:
+            m["ev_rate"] = [round(x, 5) for x in rate.tolist()]
+        if self.every and self.n % self.every == 0 and self.model.k == 1:
+            m |= self.teach(bt)
+        return m
+
+    @torch.no_grad()
+    def targets(self, z, pad, b, t, h):
+        md = self.model
+        P = md.ctx
+        i = torch.arange(P, device=z.device)
+        zc = z[b[:, None], t[:, None] - P + 1 + i]
+        ac = padvec(pad[b[:, None], t[:, None] - P + 1 + i])
+        g = md.moment(z[b[:, None], (t + h)[:, None] + torch.tensor([-20, -10, 0, 10, 20], device=z.device)])
+        S, E, it = self.plan
+        best = torch.zeros(len(b), 9, dtype=torch.long, device=z.device)
+        for hh in h.unique().tolist():
+            j = (h == hh).nonzero().flatten()
+            plan, _, _ = cem(md, zc[j], ac[j], g[j], hh, 1, S=S, E=E, iters=it, prior=self.prior, space=md.place)
+            best[j] = plan[:, 0]
+        return z[b, t], g, best
+
+    def teach(self, bt):
+        md = self.model
+        md.eval()
+        with self.amp(), torch.no_grad():
+            z = md.encode(bt["tokens"]).float()
+        B, T = z.shape[:2]
+        hmax = max(self.horizons) + 20
+        if T - 1 - hmax < md.ctx - 1:
+            md.train()
+            return {}
+        b = torch.randint(0, B, (self.states,), device=z.device)
+        t = torch.randint(md.ctx - 1, T - hmax, (self.states,), device=z.device)
+        h = torch.tensor(self.horizons, device=z.device)[torch.randint(0, len(self.horizons), (self.states,), device=z.device)]
+        with self.amp():
+            zt, g, best = self.targets(z, bt["pad"].long(), b, t, h)
+        md.train()
+        l = self.distill(zt, g, h, best[:, None])
+        with torch.no_grad():
+            mode = Pad(self.policy(zt, g, h)[:, 0]).mode()
+            lp = bt["pad"].long()[b, t]
+        return {"distill": l, "pol_stick": float((mode[:, 0] == best[:, 0]).float().mean()), "pol_btn": float((mode[:, 1:] == best[:, 1:]).float().mean()),
+                "plan_vs_logged_stick": float((best[:, 0] == lp[:, 0]).float().mean())}
 
     @torch.no_grad()
     def calibrate(self, bt, near=2, far=150, steps=300):
         self.model.eval()
         with self.amp():
-            z = self.model.encode(tensors(bt["tokens"], self.dev)).float()
+            z = self.model.place(self.model.encode(tensors(bt["tokens"], self.dev))).float()
         B, T = z.shape[:2]
         t = torch.randint(0, T - far, (4096,), device=z.device)
         b = torch.randint(0, B, (4096,), device=z.device)
@@ -150,8 +196,10 @@ class Agent:
 
     @torch.no_grad()
     def encode_goal(self, tok, thumb=None, hud=None):
+        tok = torch.as_tensor(np.asarray(tok)).to(self.dev)
         with self.lock, self.amp():
-            return self.model.encode(torch.as_tensor(np.asarray(tok)).to(self.dev)).float()
+            z = self.model.encode(tok if tok.dim() == 5 else tok[:, None])
+            return self.model.moment(z)
 
     @torch.no_grad()
     def act(self, h, z, goal, left, horizon=20):
@@ -163,14 +211,14 @@ class Agent:
                 zc = h["z"][:, k - 1::k]
                 ac = blocks(h["a"][:, k:], k)
                 ac = torch.cat([ac, torch.zeros_like(ac[:, :1])], 1)
-                d = Pad.from_probs(cem(self.model, zc, ac, goal, max(1, horizon // k), k, prior=self.prior)[1])
+                d = Pad.from_probs(cem(self.model, zc, ac, goal, max(1, horizon // k), k, prior=self.prior, space=self.model.place)[1])
             else:
                 d = Pad(self.policy(z, goal, left)[:, 0])
         return explore(d, ~has, self.prior)
 
     @torch.no_grad()
     def hit(self, h, z, goal):
-        d = (z.float() - torch.as_tensor(np.asarray(goal)).to(self.dev).float()).pow(2).mean(-1)
+        d = (self.model.place(z.float()) - torch.as_tensor(np.asarray(goal)).to(self.dev).float()).pow(2).mean(-1)
         return torch.sigmoid(self.hitp["a"] * d + self.hitp["b"])
 
     def state_dict(self):
@@ -240,7 +288,7 @@ def load(path="init", n=1, factors=FACT, device="cuda", plan=False, **cfg):
         if path not in (None, "", "init"):
             print(f"learn.load: {path} does not exist, fresh init", flush=True)
         m = Model(**cfg)
-        return Agent(m, Policy(m.d, m.k), n, device, plan=plan)
+        return Agent(m, Policy(m.d, m.k, goal=m.d - m.v), n, device, plan=plan)
     st = torch.load(path, map_location="cpu", weights_only=False)
     m, p = Model(**st["cfg"]), Policy(**st["pcfg"])
     m.load_state_dict(st["model"])

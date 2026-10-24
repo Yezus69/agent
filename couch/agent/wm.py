@@ -13,6 +13,41 @@ FACT = (25,) + (2,) * 8
 TICK = 25 + 8
 CAM = (3, 4, 5, 6)
 NEUTRAL = (12,) + (0,) * 8
+CAMDIR = "/home/yezus/agent/runs/s5/learner/cam"
+YY, XX = torch.meshgrid(torch.arange(15), torch.arange(20), indexing="ij")
+
+
+def avatar(foot):
+    u = (foot[..., 0] / 16).floor().clamp(0, 19)
+    v = (foot[..., 1] / 16).floor().clamp(0, 14)
+    yy, xx = YY.to(foot.device), XX.to(foot.device)
+    m = ((yy - v[..., None, None]).abs() <= 1) & ((xx - u[..., None, None]).abs() <= 1)
+    m |= ((yy - v[..., None, None] + 2).abs() <= 1) & ((xx - u[..., None, None]).abs() <= 1)
+    return m & (torch.nan_to_num(foot[..., 2]) > 0.5)[..., None, None]
+
+
+R5 = torch.arange(-5, 6)
+NB = ((YY.flatten()[:, None, None] + 5 + R5[None, :, None]) * 30 + XX.flatten()[:, None, None] + 5 + R5[None, None, :]).flatten(1)
+
+
+def corr(a, b):
+    a, b = F.normalize(a, dim=1), F.pad(F.normalize(b, dim=1), (5, 5, 5, 5))
+    s = a.flatten(2).transpose(1, 2) @ b.flatten(2)
+    return s.gather(2, NB.to(a.device).expand(len(a), -1, -1)).transpose(1, 2).reshape(len(a), 121, 15, 20)
+
+
+def flowfield(flow, a, b, prev):
+    p = F.gelu(flow.pin(prev))[..., None, None].expand(-1, -1, 15, 20)
+    x = torch.cat([a, b, corr(a, b), corr(b, a), p, flow.pos.expand(len(a), -1, -1, -1)], 1)
+    return flow.flow(flow.body(flow.inp(x)))
+
+
+def cammotion(o, av):
+    yy, xx = YY.to(o.device).float() * 16 - 112, XX.to(o.device).float() * 16 - 152
+    dx, dy = o[:, 0].masked_fill(av, float("nan")), o[:, 1].masked_fill(av, float("nan"))
+    r2 = xx.square() + yy.square()
+    z = ((xx * dx + yy * dy) / r2).masked_fill(r2 < 1600, float("nan"))
+    return torch.stack([dx.flatten(1).nanmedian(1).values, dy.flatten(1).nanmedian(1).values, 100 * z.flatten(1).nanmedian(1).values], -1).nan_to_num()
 
 
 def decode(t):
@@ -71,27 +106,69 @@ class Layer(nn.Module):
 
     def forward(self, x, c, past=None):
         s1, g1, b1, s2, g2, b2 = self.ada(c).chunk(6, -1)
-        q, k, v = (self.split(y) for y in self.qkv(self.n1(x) * (1 + g1) + s1).chunk(3, -1))
+        y = self.qkv(self.n1(x) * (1 + g1) + s1)
         if past is None:
+            q, k, v = (self.split(u) for u in y.chunk(3, -1))
             a = F.scaled_dot_product_attention(q, k, v, dropout_p=self.drop if self.training else 0.0, is_causal=True)
             kv = (k, v)
+            a = a.transpose(-2, -3).flatten(-2)
         else:
+            N, S = x.shape[:2]
+            q, k, v = (u.reshape(N, S, self.h, self.dh).transpose(1, 2) for u in y.chunk(3, -1))
             kp, vp, ks, vs = past
-            ks, vs = (k, v) if ks is None else (torch.cat([ks, k], -2), torch.cat([vs, v], -2))
-            sc = torch.cat([q @ kp.unsqueeze(1).transpose(-1, -2), q @ ks.transpose(-1, -2)], -1) / math.sqrt(self.dh)
+            ks, vs = (k[..., None, :], v[..., None, :]) if ks is None else (torch.cat([ks, k[..., None, :]], -2), torch.cat([vs, v[..., None, :]], -2))
+            sc = torch.cat([q @ kp.transpose(-1, -2), (q[..., None, :] @ ks.transpose(-1, -2))[..., 0, :]], -1) / math.sqrt(self.dh)
             w = sc.float().softmax(-1).to(q.dtype)
             P = kp.shape[-2]
-            a = w[..., :P] @ vp.unsqueeze(1) + w[..., P:] @ vs
+            a = w[..., :P] @ vp + (w[..., None, P:] @ vs)[..., 0, :]
             kv = (ks, vs)
-        x = x + b1 * self.out(a.transpose(-2, -3).flatten(-2))
+            a = a.transpose(1, 2).reshape(N, S, 1, self.h * self.dh)
+        x = x + b1 * self.out(a)
         return x + b2 * self.ff(self.n2(x) * (1 + g2) + s2), kv
 
 
+EV, HOR, QUIET, HOLD, VIEW = ("band", "lives", "coins", "stars", "term"), (5, 25), 10, 3, 16
+CAMSCALE = torch.tensor([8.0, 4.0, 1.5])
+
+
+def shift(x, j, fill):
+    return torch.cat([x[:, j:], torch.full_like(x[:, :j], fill)], 1) if j > 0 else torch.cat([torch.full_like(x[:, :-j], fill), x[:, :j]], 1)
+
+
+def events(hud, term, hor=HOR):
+    h = hud.long()
+    B, T = h.shape[:2]
+    k = h >= 0
+    ok = k & shift(k, -1, False)
+    pv = shift(h, -1, -1)
+    hold = torch.ones_like(ok)
+    for j in range(1, HOLD):
+        hold &= (shift(h, j, -2) == h) & (shift(h, -1 - j, -3) == pv)
+    raw = ok & (h != pv)
+    hit = torch.stack([raw[..., 0], ok[..., 1] & (h[..., 1] < pv[..., 1]), ok[..., 2] & (h[..., 2] > pv[..., 2]), ok[..., 3] & (h[..., 3] > pv[..., 3])], -1) & hold
+    tm = shift(term.bool(), -1, False)
+    on = torch.cat([hit, tm[..., None]], -1)
+    anyc = torch.cat([raw, tm[..., None]], -1).long()
+    c = torch.cat([torch.zeros_like(anyc[:, :1]), anyc.cumsum(1)], 1)
+    t = torch.arange(T, device=h.device)
+    quiet = (c[:, t + 1] - c[:, (t - QUIET).clamp(min=0)]) == 0
+    quiet &= (t >= QUIET)[None, :, None]
+    o = on.long()
+    cs = torch.cat([torch.zeros_like(o[:, :1]), o.cumsum(1)], 1)
+    ys, ms = [], []
+    kk = torch.cat([k, torch.ones_like(k[..., :1])], -1)
+    for n in hor:
+        e = (t + n).clamp(max=T - 1)
+        ys.append((cs[:, e + 1] - cs[:, t + 1]) > 0)
+        ms.append(quiet & (t + n <= T - 1)[None, :, None] & kk & kk[:, e])
+    return torch.stack(ys, -1).float(), torch.stack(ms, -1)
+
+
 class Model(nn.Module):
-    def __init__(self, block=1, d=256, depth=6, heads=8, dh=64, hid=1024, drop=0.1, span=200, ctx=150, idm=5, lam=0.1, widm=1.0):
+    def __init__(self, block=1, d=256, depth=6, heads=8, dh=64, hid=1024, drop=0.1, span=200, ctx=150, idm=5, lam=0.1, widm=1.0, view=VIEW, wview=1.0, wev=1.0):
         super().__init__()
-        self.cfg = {"block": block, "d": d, "depth": depth, "heads": heads, "dh": dh, "hid": hid, "drop": drop, "span": span, "ctx": ctx, "idm": idm, "lam": lam, "widm": widm}
-        self.k, self.d, self.span, self.ctx, self.lam, self.widm = block, d, span, ctx, lam, widm
+        self.cfg = {"block": block, "d": d, "depth": depth, "heads": heads, "dh": dh, "hid": hid, "drop": drop, "span": span, "ctx": ctx, "idm": idm, "lam": lam, "widm": widm, "view": view, "wview": wview, "wev": wev}
+        self.k, self.d, self.span, self.ctx, self.lam, self.widm, self.v, self.wview, self.wev = block, d, span, ctx, lam, widm, view, wview, wev
         self.m = max(1, idm // block)
         self.enc = nn.Sequential(nn.Conv2d(64, 128, 3, 1, 1), nn.GELU(), nn.Conv2d(128, 256, 3, 2, 1), nn.GELU(), nn.Conv2d(256, 256, 3, 2, 1), nn.GELU(), nn.Flatten(), nn.Linear(256 * 20, d))
         self.proj, self.pproj = mlp(d, 2048, d), mlp(d, 2048, d)
@@ -102,12 +179,20 @@ class Model(nn.Module):
         self.layers = nn.ModuleList(Layer(d, heads, dh, hid, drop) for _ in range(depth))
         self.norm = nn.LayerNorm(d)
         self.idm = mlp(2 * d, 512, self.m * block * TICK, nn.LayerNorm)
+        self.vh = mlp(2 * view, 128, 3, nn.LayerNorm)
+        self.ep, self.es = mlp(d, 512, len(EV) * len(HOR), nn.LayerNorm), mlp(d, 512, len(EV) * len(HOR), nn.LayerNorm)
         self.sig = SIGReg()
 
     def encode(self, tok):
         lead = tok.shape[:-3]
         x = self.enc(decode(tok.reshape(-1, 15, 20, 64)).permute(0, 3, 1, 2))
         return self.proj(x).view(*lead, self.d)
+
+    def place(self, z):
+        return z[..., self.v:]
+
+    def moment(self, z):
+        return self.place(z).float().mean(-2)
 
     def predict(self, z, a, start=0):
         x = z + self.pos[start:start + z.shape[1]]
@@ -150,29 +235,55 @@ class Model(nn.Module):
     def targets(self, pad, L):
         return pad.unfold(1, self.m * self.k, self.k)[:, :L].transpose(-1, -2)
 
-    def loss(self, tok, pad):
+    def event(self, x, state=False):
+        return rows(self.es if state else self.ep, x).unflatten(-1, (len(EV), len(HOR)))
+
+    def view(self, z0, z1):
+        return rows(self.vh, torch.cat([z0[..., :self.v], z1[..., :self.v]], -1))
+
+    def loss(self, tok, pad, cam=None, hud=None, term=None):
         z = self.encode(tok)
         a = blocks(pad, self.k)
-        z = z[:, ::self.k][:, :a.shape[1]]
-        p = self.predict(z[:, :-1], a[:, :-1])
-        pred = (p - z[:, 1:]).pow(2).mean()
+        zk = z[:, ::self.k][:, :a.shape[1]]
+        p = self.predict(zk[:, :-1], a[:, :-1])
+        pred = (p - zk[:, 1:]).pow(2).mean()
         f = z.reshape(-1, self.d)
         n = min(128, len(f))
         sig = self.sig(f[torch.randperm(len(f), device=f.device)[:len(f) // n * n]].view(-1, n, self.d))
-        lg = self.inverse(z[:, :-self.m], z[:, self.m:]).float()
+        lg = self.inverse(zk[:, :-self.m], zk[:, self.m:]).float()
         tgt = self.targets(pad, lg.shape[1])
         st = F.cross_entropy(lg[..., :25].flatten(0, -2), tgt[..., 0].flatten().long())
         bt = F.binary_cross_entropy_with_logits(lg[..., 25:], tgt[..., 1:].float())
+        out = {"pred": pred, "sigreg": sig, "idm_stick": st, "idm_btn": bt}
+        loss = pred + self.lam * sig + self.widm * (st + bt)
+        if cam is not None:
+            ok = torch.isfinite(cam).all(-1)[:, 1:]
+            y = (torch.nan_to_num(cam[:, 1:]) / CAMSCALE.to(cam.device)).clamp(-6, 6)
+            e = F.smooth_l1_loss(self.view(z[:, :-1], z[:, 1:]).float(), y, reduction="none").sum(-1)
+            out["view"] = (e * ok).sum() / ok.sum().clamp_min(1)
+            loss = loss + self.wview * out["view"]
+        if hud is not None and self.k == 1:
+            y, m = events(hud, term)
+            y, m = y[:, :-1], m[:, :-1]
+            for name, x in (("ev_pred", self.event(p)), ("ev_state", self.event(zk[:, :-1].detach(), True))):
+                b = F.binary_cross_entropy_with_logits(x.float(), y, reduction="none")
+                out[name] = (b * m).sum() / m.sum().clamp_min(1)
+                loss = loss + self.wev * out[name]
+            out["ev_rate"] = (y * m).sum((0, 1, 3)).float() / m.sum((0, 1, 3)).clamp_min(1)
         with torch.no_grad():
-            acc = (lg[..., :25].argmax(-1) == tgt[..., 0]).float().mean()
-            per = (z[:, :-1] - z[:, 1:]).pow(2).mean()
-        return {"loss": pred + self.lam * sig + self.widm * (st + bt), "pred": pred, "sigreg": sig, "idm_stick": st, "idm_btn": bt, "idm_acc": acc, "persist": per, "std": z.float().std((0, 1)).mean()}
+            out["idm_acc"] = (lg[..., :25].argmax(-1) == tgt[..., 0]).float().mean()
+            out["idm_major"] = (tgt[..., 0] == tgt[..., 0].flatten().mode().values).float().mean()
+            out["persist"] = (zk[:, :-1] - zk[:, 1:]).pow(2).mean()
+            out["std"] = z.float().std((0, 1)).mean()
+        out["loss"] = loss
+        return out
 
 
 class Feed:
-    def __init__(self, archive, hist=150, threads=32):
-        self.ar, self.hist, self.lock, self.cursor = archive, hist, threading.Lock(), 0
+    def __init__(self, archive, hist=150, threads=32, camdir=CAMDIR):
+        self.ar, self.hist, self.lock, self.cursor, self.camdir = archive, hist, threading.Lock(), 0, camdir
         self.fd = [os.open(r.root / "tok.bin", os.O_RDONLY) for r in archive.runs]
+        self.cams = [None] * len(archive.runs)
         self.pool = ThreadPoolExecutor(threads)
 
     def keys(self, batch, L, split="train", recent=None):
@@ -181,21 +292,32 @@ class Feed:
             self.cursor += batch
             return np.array([self.ar.window(L, bool(recent[i]), split) for i in range(batch)], np.int64).reshape(batch, 3)
 
+    def cam(self, s, t, b, L):
+        run, c = self.ar.runs[s], self.cams[s]
+        if c is None or len(c) < t + L:
+            f = os.path.join(self.camdir, str(run.root).split("/runs/")[-1].replace("/", "_") + ".bin")
+            k = os.path.getsize(f) // (run.n * 6) if os.path.exists(f) else 0
+            c = self.cams[s] = np.memmap(f, np.float16, "r", shape=(k, run.n, 3)) if k else np.zeros((0, run.n, 3), np.float16)
+        out = np.full((L, 3), np.nan, np.float32)
+        x = np.asarray(c[t:t + L, b], np.float32)
+        out[:len(x)] = x
+        return out
+
     def one(self, s, t, b, L):
         run, out = self.ar.runs[s], np.empty((L, 15, 20, 64), np.int8)
         for i in range(L):
             out[i] = np.frombuffer(os.pread(self.fd[s], 19200, ((t + i) * run.n + b) * 19200), np.int8).reshape(15, 20, 64)
-        return out, np.asarray(run.v["pad"][t:t + L, b], np.int64)
+        r = np.arange(t, t + L)
+        return out, np.asarray(run.v["pad"][t:t + L, b], np.int64), self.cam(s, t, b, L), run.hud(r, b), run.term[r, b]
 
     def read(self, key, L):
-        tok, pad = zip(*self.pool.map(lambda x: self.one(int(x[0]), int(x[1]), int(x[2]), L), key))
-        return torch.from_numpy(np.stack(tok)), torch.from_numpy(np.stack(pad))
+        cols = zip(*self.pool.map(lambda x: self.one(int(x[0]), int(x[1]), int(x[2]), L), key))
+        return {k: torch.from_numpy(np.stack(v)) for k, v in zip(("tokens", "pad", "cam", "hud", "term"), cols)}
 
     def sample(self, batch, seq_len, hist=None, split="train"):
         L = (self.hist if hist is None else hist) + seq_len
         key = self.keys(batch, L, split)
-        tok, pad = self.read(key, L)
-        return {"tokens": tok, "pad": pad, "key": torch.from_numpy(key)}
+        return self.read(key, L) | {"key": torch.from_numpy(key)}
 
     def stream(self, batch, seq_len, depth=6, workers=3):
         q = queue.Queue(depth)
