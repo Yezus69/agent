@@ -847,9 +847,10 @@ class Map:
             q = s.R @ np.asarray(e["xyz"])
             i, k = y1 - int(np.floor(q[1] / s.v)), int(np.floor(q[0] / s.v)) - x0
             if 0 <= i < ny and 0 <= k < nx:
-                h[i, k] += e["outcome"] in HARM
-                E[i, k] += max(float(e["exposure"]), 1.0)
-        danger = np.where(E > 0, (h + 0.5) / (E + 1), np.nan)
+                h[i, k] += e["outcome"] in HARM and not e["censored"]
+                E[i, k] += float(e["exposure"])
+        a0, b0 = self.params["prior"]
+        danger = np.where(E > 0, (h + a0) / (E + a0 + b0), np.nan)
         up = lambda a: np.repeat(np.repeat(a, c, 0), c, 1)
         img = up(rgb)
         ii, kk = np.mgrid[0:ny * c, 0:nx * c]

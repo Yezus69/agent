@@ -188,6 +188,8 @@ def test_merge_then_pose_correction_then_retraction_equals_a_clean_replay():
     a, b = full.resolve(goal["anchor"]), clean.resolve(goal["anchor"])
     assert a.pop("revision") != b.pop("revision") and a == b and a["scene"] == B
     assert full.labels("place")[0]["surface_now"] is not None
+    d = full.render(B)["danger"]
+    assert np.nanmax(d) == pytest.approx(2 / 3) and np.isnan(d).mean() > 0.9
 
 
 def test_duplicate_and_out_of_order_events_are_idempotent():
