@@ -3,6 +3,183 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 17:51: clean-store list of record = runs/s5/learner/CLEAN_STORES.json (13 stores, 732k rows); Archive reads it (s4-int bd19a3b)
+The Archive's hard-coded list (11 stores) and the json (8) disagreed; runs/s4/gbR, gbN and n1 are S4 natural chain runs from
+power-on on the strict binary with no placed starts (checked), added to the json with the two clean pilot stores; the hedge
+stores stay excluded. v2 trained on 11 of the 13, all natural, so its gate stands; v3 trains on all 13.
+
+## 2026-10-24 17:49: pilot final (D; runs/s5/pilot/RESULT.md; branch s5-pilot 43ef295, not merged)
+Three measured defects beyond delivery: (a) the chain step sat at the stake waypoint with bodies 2,400-8,600 u away (look-alike
+confirmations of an earlier waypoint); (b) the old controller's time-to-goal similarity to the three stake exemplars is nearly
+flat across the course (0.36 within 900 u vs 0.29-0.31 far), so the attempt rate was ~one per 30-40 s everywhere and the agent
+does not sense the stake moment, the same finding as the JEPA latent's within-scene blindness; (c) all 16 clean deaths were
+enemy knockbacks (8 iron balls, 4-5 Bob-ombs, 2 water bombs, 1 Chomp), only 2 within 10 s of an attempt. Raised landings per
+attempt are the same in all arms (0.08-0.10), all on lifts and slopes > 2,000 u from the post. Sol's review from strips called
+three look-alike posts near the start "beside the stake" (4,800-7,700 u away), kept 2 pounds as exemplars and shortened the
+family (saved, not applied); on telemetry-chosen strips it named the lifts and slopes correctly as "not the stake". 11 Sol
+calls, meter unchanged. At run42's rate 20 bodies should have had ~4.5 arrivals by tick 24.8k; clean had 2 (p ~ 0.18). The
+tries mechanism on the old loop is not merged (C's loop has its own try field); the clean stores are archive-eligible.
+
+## 2026-10-24 17:43: Astra round 16 on v3 folded (runs/s5/JEPA.md 17:42)
+The still-body term is invariance, not separation (gate it by within-scene triplets with ties as failures); the slow level must
+be an endpoint-anchored recurrent state over ordered pads, not a pooled average, supervised by the agent's own tracked landmark
+displacement; chunk candidates yes, compulsory completion no. 19:30 read = geometry + matched frozen smokes (v3 / v2 / shuffled,
+same chunk planner); v3 to H2 only on better place discrimination and live gains over both controls; else H2 on v2. Odds ~10%.
+
+## 2026-10-24 17:41: the stake pilot stopped under its rule at 60 min (D, 17:39); the joint smoke rerun is null (E)
+Pilot: 0 attempts within 300 u of the post (rule: 10 per fleet-hour). No carrier delivered: clean 2 lives within 900 u (0.4 and
+0.9 s, one died there), hedge 0; the rule fired at ~24.7k ticks per body while run42's first body within 600 u came at ~24k, so
+the hour was too short for this delivery (8 ticks per body per second), recorded as a mismatch, the rule not un-fired. What
+worked: the try mechanism, 808 completed and filmed attempts fleet-wide in the hour (clean 574/h, hedge 236/h), 63 landings on
+raised things (bridge boxes, ledges: clean shaped 11 / uniform 20 / shuffled 18). The clean carrier (no CRL V critic, no hit
+sense) died 16 times in 24k ticks on its own route, only 2 within 10 s of an attempt, the same rate as the first launch with
+almost no attempts: a harm-blind walk-only route kills bodies, and run42's survival came from the contaminated critic. The chain
+step reads the stake waypoint for ~6k body-ticks while the body is > 900 u away (look-alike arrival yeses advance it). Sol
+review on 16 strips, death and raised-landing sheets, and the report follow; the clean store is archive-eligible, the hedge
+store excluded. No re-run tonight.
+Joint smoke on B's 3618f3c with the one-hour checkpoint (E): mechanics right (322/322 goals to deadline, replans ~1.45 per body
+per second, plan age 2-6 ticks, chunks hold pads at 0.89 repeat), behaviour null: return 0.172 vs shuffled 0.148, CI [-0.019,
+0.068]; bodies drift away in both arms; under a goal the plan changes the stick cell almost every tick. The latent does not
+separate places within a scene (test i), so the planner matches views. v3 ordered for cuda:0 at ~18:30: still-body invariance
+from the agent's own pad, the slow level (25-tick pooled latent predicted 25/50 ticks ahead as the goal distance beyond 5 s),
+chunked CEM candidates; Astra round 16 reviewing.
+
+## 2026-10-24 17:17: reduced v2 at one hour (step 46,957, gate_0046957; the run continues to 20:44) and the behaviour fixes (B 3618f3c)
+Held-out: XP executed vs shuffled AUC 0.85 [0.84, 0.87] at 10 ticks, 0.77 at 20, 0.58 at 50 (button chunks 0.84/0.74/0.57);
+latent error vs persistence -58/-71/-61/-39% at 1/10/20/50; inverse dynamics stick 0.36 (majority 0.08), button ranking A 0.94,
+Z 0.89, B 0.88; viewpoint block R2 0.90/0.85/0.66; no collapse (rank 176/256). Relation triplets 10.5% single frame, 25.5%
+moment-pooled (bar 80%): within one scene the latent does not separate places, which is also why hit() failed live (a raw
+distance threshold calibrated on cross-body pairs; own frames 1-2 s apart fall under it 91-92% of the time). Coin rise: no gain
+over state-only, fail; terminal under the bar. Policy-vs-planner agreement 0.09 (prior 0.07). Fixes in 3618f3c: no goal ends on
+hit (level 1.01, hit logged as a diagnostic), plans executed open-loop between 2 Hz replans, Chunks experiments for uncommanded
+bodies marked by agent.xp, one planner stream, plan age per live goal. Loop: agent.xp rows are flagged XP in plan.bin with NaN
+behaviour probability (s4-int). Runner E reruns 4 bodies plus the shuffled control on gate_0046957.
+
+## 2026-10-24 17:05: the joint smoke runs; the live agent is not goal-directed yet, for wiring reasons (Runner E, B at bdab492)
+Three 10-minute runs (1 body, 4 bodies, 4-body shuffled control; frozen gate_0008414.pt, cuda:0): no tracebacks, no deadlock,
+observe/act/encode_goal/hit/err/save all work; capture-to-pad p99 84-103 ms at 4 bodies beside other jobs (not a timing claim).
+Behaviour: 313 of 322 goals ended "reached", 262 of them one tick after the command at ~0.97, median 354 u from the target by
+telemetry, and 176 of 322 goals from OTHER bodies also read as reached: the hit head's 5% random-pair calibration does not hold
+live; the planner therefore never acted (plan age null). With no goal (94% of ticks) the pad was an independent draw per tick
+from the prior (stick cell repeat 5.5% vs 5.4% chance): jitter, not exploration; the bodies wander the castle grounds (one swims
+in the moat and dies four times). Return test real vs shuffled: macro 0.158 vs 0.172, delta -0.014 [-0.107, 0.106]: null, as a
+jitter policy must be. Fixes ordered on B's branch before the 1-hour checkpoint: goals end by deadline only (hit as a logged
+diagnostic), the planner's pads executed open-loop between replans, experiment chunks with durations in free play. E reruns 4
+bodies plus the shuffled control on that checkpoint. Sheets and runs: runs/s5/learner/smoke_e/.
+
+## 2026-10-24 16:38: pilot restarted without its one gate (Builder D)
+At 26 minutes D found that the shaped and uniform arms could never fire: attempts required the body's chain step to be at the
+stake waypoint, and the chain never advances that far (run42 had 0 chain-step spells there in 150 min despite 24 physical
+arrivals; this run had a body 84 u from the post with its step still at waypoint 0). Correction (D, 16:45): the first launch had also crashed at 11 and 13 min on a clip bookkeeping bug (overlapping clips of one body) that D missed by reading
+the last log rows without checking the processes; so the delivery baseline is 11/13 min, not 26. Restarted at 16:38:40 (s5-pilot
+f398cc8, clip bug fixed and re-tested offline) with the condition dropped: every body in the course is eligible at 1/600 * 10^s per tick with s = Dyn's own similarity to the stake exemplars (one
+attempt per ~40 s on the route, one per 6 s at the exemplars); the shuffled arm draws a random s'. The first 26 minutes stay as
+the delivery baseline. Reads at 17:08 and 17:38 (the 60-minute stop rule, supply first), end ~18:19; every read first confirms both processes alive.
+
+## 2026-10-24 16:25: the stake pilot is running (Builder D; branch s5-pilot; runs/s5/pilot; 16:11 to ~18:11)
+20 bodies on the clean carrier (f5 Dyn walk-only, chain delivery, coaching; no CRL V, no prototype, no hit sense) and 20 on
+run42's exact carrier as a delivery hedge (its store excluded from any archive), two processes, rendering on GPU 2, hands on
+cuda:0. Sol wrote the four-chunk family in one call (used verbatim); attempts start at a rate rising with Dyn's own time-to-goal
+similarity to the three stake exemplars (exemplars 1.0, 10 s before 0.70, random 0.18-0.21), arms shaped / uniform /
+shuffled-moment rotating per visit; every attempt filmed every tick from -3 s to +3 s and archived. Smoke2 passed (one shaped
+attempt with its clip). Own senses (entity box height, foot-head air-to-stand) and telemetry scores (raised landings at any
+object, distance bins, seconds alive within 300 u, lives at the stake, whether a death reloads the post) are computed after the
+fact; the thinker reviews 16 strips at ~60/90/120 min in three separate calls, any revised family kept for the next run.
+Pre-registered: stop at 60 min if attempts within 300 u of the post are under 10 per fleet-hour; supply numbers first.
+
+## 2026-10-24 16:21: first joint run of B's agent in C's loop fails at the first tick (Runner E; six faults, all on B's side)
+CUDA tensors passed through np.asarray; a plain Lock taken on both sides (deadlock); stats() not JSON-serialisable; no planner
+thread (plan=False by default, and plan=True runs CEM synchronously inside act(), ~1 s); hit() uncalibrated (0.93 against an empty
+goal, 0.98 against the current frame at level 0.47, so every return goal would end "reached" at once); start() trains only on
+old stores, never on the live run. B is fixing all six on its branch (RLock, tensor inputs, floats in stats, a 1-2 Hz planner
+thread with act() never waiting, a hit level calibrated so at most 5% of random held-out pairs count as hit, the live store in
+the Archive feed); the loop now hands the learner its own Store (agent.live_store) before start() and floors the commanded-goal
+cap at one body (s4-int 347f30e). The runner reruns 1 and 4 bodies when B's commit lands.
+
+## 2026-10-24 16:16: design panel on the pound link folded into runs/s5/STAR.md (16:20 section)
+Taken: the thinker's one-JSON command (moments, family <= 8 steps / 60 ticks, rate capped at 5% of ticks, note); fire probability
+from the PERCENTILE of the body's own similarity against its last hour (never a gate); an online outcome head on attempt rows with
+a shuffled twin that shifts later draws inside the thinker's ranges (B, after H2); a 20-minute thinker review of 16 strips with
+`saw` labels that mark exemplars. Warning: existing data predict 1-2 attempts within 300 u of the stake per fleet-hour, so D's
+pilot is first a supply measurement; a death reloads the post, so three pounds must land in one life.
+
+## 2026-10-24 16:14: reduced JEPA v2, first look at 20 min of training (Builder B interim; NOT the gate)
+cuda:1 since 15:49, ends ~20:44. Held-out bodies: executed-vs-shuffled XP chunk AUC 0.82 [0.80, 0.85] at 10 ticks, 0.71 at 20,
+0.55 at 50 (buttons-only 0.81/0.69/0.57); latent error vs persistence -45/-64/-55/-29% at 1/10/20/50 ticks; inverse dynamics
+stick 0.32 vs majority 0.08, buttons 0.980 vs trivial 0.977 (a threshold artefact: per-button ranking AUC A 0.93, Z 0.87, B 0.86, C buttons 0.86-0.91 at press rates 0.4-9.9%); no collapse (effective rank 146/256); the viewpoint block explains
+pan/tilt/zoom with R2 0.85/0.79/0.58. Relation triplets 9.3% [7.5, 11.1] (raw tokens 2.4%, bar 80%): the latent is still the
+view; this does not block the return test (its goals are the body's own recent frames) and the planned next change is the slow
+level (pooled non-viewpoint latent predicted 25-50 ticks ahead). Stable coin rise AUPRC 0.37 vs prevalence 0.045 but no gain over
+a state-only head: fails by rule; terminal 49 events, under the bar. Bench: 19.9 updates/s at 32x200 (5.5 GB), 14.0M model +
+0.54M policy; observe+act p99 2.5 ms at 1/8/40 bodies; CEM 300x30x10 for 40 bodies 1.0 s at 10 ticks, 2.5 s at 20, 10 s at 50.
+Runner E (Opus) is running gate_0008414.pt inside C's merged loop (1 body then 4, 10 min each) for the first joint run.
+
+## 2026-10-24 16:03: learner-mode loop merged (Builder C; s4-int 258d37f, 538 tests)
+drive.py --learner runs play.live: every tick tokens + 96x72 thumbnail + HUD (clean band reader; lives/coins/stars from reader_v8)
+to observe(), act() with the goal and the remaining horizon, every button allowed; no planner, chain, loop, judge or arm object
+exists in this mode (tested). Store v2 rows with thumb/hud/prob/ack/err and commands.jsonl; sensed death = lives drop held 30
+ticks plus empty meter or dark screen. Goals: keyframe ids from a labelled sheet with deadlines (<= 600 ticks), 5-frame moments,
+at most half the bodies commanded, ends logged; the try field (chunk families; attempts at a rate rising with the agent's own
+goal similarity from 1/60 s to 1/6 s, archived in the XP index, filmed -3..+3 s, hourly manifest of the most surprising plus 2
+random). Smokes with the stub only: 4 bodies 8 min, all buttons and stick cells used, 127 scheduled return goals ended by
+deadline, 99.94% of rows confirm the executed pad, save/resume identical, leak audit clean. Real-time load (stub + 2 Hz stub
+planner): 40 bodies at 10 Hz, capture-to-applied p99 66-95 ms (bar 100), plan age p99 ~430 ms, 100% replans within 500 ms,
+DINOv3 24.5 ms + HUD 3 ms + overhead ~10 ms per tick, so B's observe+act gets ~10-25 ms at 40 bodies. eval_goals.py: return
+mode (1/2/5 s lags, twice the lag, same level within 300 u for 0.5 s, already-satisfied excluded, death shortcuts counted,
+body-bootstrap CI95, sheets) and goal-set mode (frozen predicates; agrees with verify.json on 33/33 non-coin exemplars). Not
+run: anything with a real learner; the 32-seed evaluation waits for B's checkpoint.
+
+## 2026-10-24 15:50: learner interface additions (Builder C, s5-learner-c b5c834e) and a known gap in the parked goal targets
+The live loop reads agent.err (per-tick world-stream prediction error, NaN when absent) right after observe() into a Store
+column; goals as moments: an agent with a `moment` attribute (tick offsets) receives (k, M, ...) frames in encode_goal, missing
+neighbours filled with the centre frame. Known gap (parked first-hit path, archive.goal_targets): rows at or after the goal row of
+the same body are masked, so a goal that is the body's own past frame trains nothing there and commanded goals never yield r = 1;
+the JEPA path does not use goal_targets, so this is left as recorded.
+
+## 2026-10-24 15:47: held-out evaluation sets for the learner's tests (runs/s5/learner/eval/README.md)
+Relation triplets ready: 2,000 same-place different-view positives (median 214 u apart, yaw 78 deg, 1,811 across bodies, 500 per
+level) each with a look-alike negative (median 2,238 u away); raw PCA tokens put the negative closer in 97.6% of triplets, so the
+80% bar demands real place invariance; sheets checked by eye. Camera-only chunks: NONE exist (the agent's experiments never
+pressed a C button or held the stick neutral), so the false-arrival check is unmeasured until new play. HUD events in the clean
+stores are mostly the old count reader's flicker (lives rise/fall pairs, coins 3->8->3, star 0 read as 6; health band unknown in
+every clean store); after a stability rule on the reader's own readings: coin rise 325 independent, terminal 49, the rest under
+the bar. Event heads train on stable changes only; test (iii) reports coin rise and terminal, others unmeasured. runs/s4/full
+(186k rows) has no telemetry or films: training only.
+
+## 2026-10-24 15:45: the path to the first star (runs/s5/STAR.md; owner 15:40: "short term goal is the first star")
+Five links: get around (reduced v2 + the thinker's goal moments), hold the moment (ten attempts per visit instead of one),
+discover the pound with no exemplar (the thinker attaches an experiment chunk family in the agent's own XP format to a goal
+moment; the hands execute sampled chunks, attempts are archived and filmed; the thinker names what happened from the clips and
+the named moment becomes a goal), repeat the own success as a contextual search prior, the star by novelty and the HUD counter.
+Astra round 15 accepts it as contextual experimentation: similarity biases attempt frequency and is never a gate; nothing from
+runs 43-46 returns; do not assume surprise sees the small sinking stake, keep ordered clips of every attempt; the Chomp is the
+real cost (three pounds before a death ~12%). Ordered now, beside B's cap: a frozen-weights supply pilot at naturally reached
+stakes (arms shaped / uniform / shuffled-moment; stop at < 30 usable attempts per hour or 0/300 shaped attempts). Astra's odds:
+5% compliant star in 48 h, 15% in a week. A three-angle design panel on link 3 is running.
+
+## 2026-10-24 15:30: Astra round 14 folded; reduced v2 is what B builds (runs/s5/JEPA.md 15:30)
+Dropped from v2: the hard self/world split (masks lose limbs and things behind Mario; contacts need joint dynamics), the
+camera-only invariance loss (the stick turns Mario before the camera follows), measured flow as an input (future leaks, absent in
+search), the surprise head and error-weighted sampling (error is not learnable uncertainty). Kept: temporal JEPA with inverse
+dynamics and SIGReg; a small predicted viewpoint block supervised by measured past image motion and excluded from achievement
+distance; event heads on own HUD readings and respawn transitions from hour one, as observation targets never rewards; goals as
+moments; the amortised policy actually distilled. Tests: relation across views >= 80% with camera-only false arrivals <= 5%;
+XP-chunk outcome ranking AUC >= 0.65; pre-event AUPRC >= 2x prevalence at 5/25 ticks, >= 50 events per type or unmeasured.
+Astra's odds by 24 h (live / passing H2): reduced v2 75% / 30%, flat 80% / 15%, full v2 50% / 20%. Six-hour cap from B's first
+real v2 step; one-body smoke by hour 8; H2 on new seeds after.
+
+## 2026-10-24 15:28: JEPA v2, the papers' ideas adapted to our agent (runs/s5/JEPA.md v2; owner 15:20: ideas, not a spec)
+The idea kept: a representation in which the future is predictable from the action and nothing else, stacked over time scales,
+with planning in it as the policy. Why the recipe fails on SM64 from the screen: the following camera dominates pixel change so a
+next-embedding loss learns the camera (re-views 0.95, single-view places 0.20); a goal image is one view of one pose; progress is
+rare discrete events a mean-squared loss averages away; our data is unskilled and sparse at the relations that matter; the top
+level drops the fast detail that is the task at the moment of action. Adaptation inside one model: camera motion as an input with
+an invariance loss on camera-only chunks; self and world streams (fast/slow) by the avatar mask; event heads predicting the
+agent's own sensed outcomes (HUD, death, hit, surprise) so stakes and the thinker's words share the agent's event space; error-
+and event-weighted sampling; goals as moments (frames around an exemplar plus its events), matched on the world stream. H1 is
+replaced by held-out tests of camera invariance, self inverse dynamics, event AUCs, XP discrimination; H2 unchanged. Builder B
+redirected (its trainer runs, ~12 updates/s); Astra round 14 on v2 launched.
+
 ## 2026-10-24 15:22: ten evaluation goal sets frozen (runs/s5/goals/GOALS.md); Builder A merged (s4-int e41476f, 533 tests)
 Sol named ten goals from 594 thumbnails of our own films (9 calls, meter 11% -> 11%): two transitions, four movement, one
 interaction (a coin), three recovery; four primary. It found no frame of a landing on the stake, a pound, a freed Chomp, the star,

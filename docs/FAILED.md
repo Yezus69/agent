@@ -88,6 +88,12 @@ Use READ_FIRST.md: revisiting requires a materially changed mechanism, condition
   rendering's true camera (12-14% of a pair's points agree at 4 px; rotation correlation 0.4). Valid negative for pretrained wide-baseline geometry on this
   rendering; consecutive-frame tracking stays usable (calibrated MASt3R-SLAM 122 u per segment, runs/s5/slam/mast3r/calib/CALIB.md).
 
+- **Descriptor-head adaptation of MASt3R on tracks mined from own video (10-24 11:30-13:55, runs/s5/slam/adapt/ADAPT_PARTIAL.md)** — stopped
+  by the coordinator at the map step-back, no gate verdict (4 of 31 reserved windows scored). What the partial evidence shows: the head
+  did not match better, it got more confident: held-out matching 0.892 -> 0.894 (1.5-2 s gaps 0.826 -> 0.824), median confidence at true
+  matches 5.9 -> 12.4, pixels passing the tracker's 1.5 gate 0.57 -> 0.75; the shuffled twin collapsed (useless control). Why: LK-verifiable
+  supervision lies exactly where the original head already matches, so it never reached the failure regime. An early, valid negative on the
+  mechanism; superseded by the move away from pretrained wide-baseline geometry (JEPA v2). Caches kept under runs/s5/slam/adapt/.
 - **Single-view place recognition against the agent's own keyframe memory (10-24 13:50, runs/s5/integrate/ROUTE.md route2)** — DINO CLS + 3x4 grid descriptor, threshold
   derived from own step statistics, 2-keyframe agreement: recall 0.20, precision 0.20 at 300 u vs a 0.18 base rate (best match with no threshold); the earlier global
   cosine the same. G-A2's 0.95 at 0.59 held only against a small curated memory of judge-confirmed frames. Valid negative: this world is too self-similar for single-
@@ -101,6 +107,19 @@ Use READ_FIRST.md: revisiting requires a materially changed mechanism, condition
   so far contains a real landing on the post (all 93 attempt shots > 300 u away; Sol's "landed" were errors). Valid negative for a single-frame contact claim; the
   continuous relation (dy, dx, size ratio) is the usable signal and asynchronous attempt labels replace the per-tick contact claim.
 
+- **Stake pilot: thinker-attached experiment chunks on run42's delivery, 60 min, 20 clean + 20 hedge bodies (10-24 16:38-17:39, runs/s5/pilot/, branch s5-pilot)** —
+  stopped by its pre-registered rule (0 attempts within 300 u of the post vs 10 per fleet-hour required). Underpowered on delivery, NOT a
+  negative on the mechanism: the rule fired at ~24.7k ticks per body while run42's first body within 600 u came at ~24k ticks; neither
+  carrier delivered in the hour (clean 2 lives within 900 u, hedge 0). What is valid: the try mechanism fired 808 filmed attempts in
+  the hour wherever the bodies were (shaped/uniform/shuffled arms, 63 raised landings on bridge boxes and ledges); the clean carrier
+  (f5 Dyn walk-only, no harm sense) died 16 times in 24k ticks on its own route, independent of attempts, so run42's survival came
+  from the contaminated CRL critic; the chain step reads the stake waypoint for thousands of body-ticks with the body > 900 u away
+  (judged look-alike arrivals). A re-run needs a delivery that survives and arrives (the learner's own navigation, link 1) and a rule
+  in arrivals per body-hour after tick 24k. Final (17:48): all 16 deaths were enemy knockbacks; the old controller's similarity to the
+  stake exemplars is nearly flat across the course (0.36 near vs 0.30 far), so it does not sense the moment; Sol from strips called
+  look-alike posts "beside the stake" at 4,800-7,700 u; raised landings per attempt equal in all arms (0.08-0.10). The clean store is archive-eligible; the hedge store is excluded. Earlier the same day:
+  the first launch crashed at 11/13 min on a clip bookkeeping bug and was misread as alive; the first version gated attempts on the
+  chain step reaching the stake waypoint, which never happens (removed before the restart).
 - **Local VLM (Qwen3.6-35B) naming what the agent did, 300 own clips (10-24 15:06, runs/s5/naming/NAMING.md)** — withheld action precision 0.88 / outcome 0.90 by the
   lenient measure but shuffled labels score 0.43 / 0.81 (generic labels carry it); events missed: damage 0/9, knocked back 0/17, jump 5/33; never abstains; Qwen vs Sol
   agreement 55% (kappa 0.48). Sol: 0.95 on 40 withheld clips (uncertified; ~180 clips to clear a 0.90 lower bound at ~2.3% of the weekly meter), 8,000 clips/week at

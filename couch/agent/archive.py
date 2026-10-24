@@ -17,8 +17,11 @@ CLEAN = ("s4/full/run", "s4/gbR", "s4/gbN", "s4/n1") + tuple(f"s5/loop/run{k}/ru
 CHUNK = np.dtype([("store", "<i4"), ("body", "<i2"), ("row", "<i8"), ("tick", "<i8"), ("len", "<i4"), ("planned", "<i4"), ("control", "u1"), ("active", "u1")])
 
 
-def stores(root="/home/yezus/agent/runs", names=CLEAN):
-    return [Path(root) / x / "store" for x in names if (Path(root) / x / "store" / "tok.bin").exists()]
+def stores(root="/home/yezus/agent/runs", names=None):
+    listed = Path(root) / "s5/learner/CLEAN_STORES.json"
+    if names is None and listed.exists():
+        return [Path(root).parent / e["store"] for e in json.load(open(listed))["clean"] if (Path(root).parent / e["store"] / "tok.bin").exists()]
+    return [Path(root) / x / "store" for x in (CLEAN if names is None else names) if (Path(root) / x / "store" / "tok.bin").exists()]
 
 
 def heldout(root, body):
