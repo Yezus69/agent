@@ -10,10 +10,11 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 ROOT, B, R, HOLD, MIN_OPP = Path("/home/yezus/agent"), 2000, 300.0, 5, 20
-SCHEMA = ("goal set (runs/s5/goals/<name>.json, frozen in runs/s5/ONE_LEARNER_SPEC.md): {name, deadline_ticks <= 600, exemplars: [{run, body, tick, note}] (>= 3), temporal: [{run, body, tick0, tick1}], primary, "
-          "predicate: {kind: region|level_change|counter|height|event, ...}, missing}. Predicates (evaluator-only, telemetry): region {level, center [x,y,z], radius, dims xz|xyz}; level_change {to, from?}; "
-          "counter {field stars|health, delta}; height {level, min_y, center?, radius?}; event {event star|death|heal|action, ids?}; all take hold_ticks (default 1) and scope_levels (opportunity = the body starts in "
-          "one of them, default [level] when given). The lag protocol (H2) needs no set: target = the body's own frame L ticks back; success = same level and within 300 u for 0.5 s.")
+SCHEMA = ("goal set (runs/s5/goals/<name>.json, frozen in runs/s5/ONE_LEARNER_SPEC.md and runs/s5/goals/GOALS.md): {name, deadline_ticks <= 600, exemplars: [{run, body, tick, note}] (>= 3), temporal: [{run, body, tick0, tick1}], "
+          "primary, predicate: {kind: region|level_change|height|counter, ...}, missing}. Predicates (evaluator-only): region/height {level, x_max, y_min, y_range, center_xz + radius (+ min_radius), segment_xz + max_dist, box_xz, "
+          "supported, not_knockback, min_health, start}; level_change {from, to}; counter {field coins, source hud, delta} scored from the run's own HUD reader (store hud column). A trial is an opportunity when its start "
+          "condition holds and the predicate does not already hold at the command tick. The lag protocol (H2) needs no set: target = the body's own frame L ticks back; success = same level (the recorder has no area) "
+          "and within 300 u for 0.5 s.")
 
 
 def jl(p):
@@ -43,6 +44,13 @@ def telemetry(run):
         for k in D:
             if k in z:
                 D[k][t0:t0 + len(z["level"])] = z[k]
+    s = Path(run) / "store"
+    if (s / "hud.bin").exists() and (s / "tick.bin").exists():
+        hud, tk = np.fromfile(s / "hud.bin", np.int16).reshape(-1, n, 4), np.fromfile(s / "tick.bin", np.int64).reshape(-1, n)
+        D["coins"] = np.full((T, n), -1, np.int64)
+        for j in range(n):
+            m = (tk[:, j] >= 0) & (tk[:, j] < T)
+            D["coins"][tk[m, j], j] = hud[m, j, 2]
     D["alive"] = D["health"] >= 0x100
     D["dead0"] = ~D["alive"] & (D["action"] != 0) & np.r_[np.zeros((1, n), bool), D["alive"][:-1]]
     D["T"], D["n"] = T, n
@@ -71,29 +79,75 @@ def sat_lag(D, b, w, goal):
     return (D["level"][w, b] == gl) & (np.nan_to_num(np.linalg.norm(D["pos"][w, b] - g, axis=-1), nan=np.inf) <= R)
 
 
+def seg(x, z, a, b):
+    (ax, az), (bx, bz) = a, b
+    dx, dz = bx - ax, bz - az
+    u = np.clip(((x - ax) * dx + (z - az) * dz) / (dx * dx + dz * dz), 0, 1)
+    return np.hypot(x - ax - u * dx, z - az - u * dz)
+
+
+def place(D, b, w, p):
+    lv, pos, act = D["level"][w, b], np.nan_to_num(D["pos"][w, b], nan=1e9), D["action"][w, b].astype(np.int64)
+    x, y, z = pos[:, 0], pos[:, 1], pos[:, 2]
+    ok = lv == p["level"]
+    if "x_max" in p:
+        ok &= x <= p["x_max"]
+    if "y_min" in p:
+        ok &= y >= p["y_min"]
+    if "y_range" in p:
+        ok &= (y >= p["y_range"][0]) & (y <= p["y_range"][1])
+    if "center_xz" in p:
+        r = np.hypot(x - p["center_xz"][0], z - p["center_xz"][1])
+        ok &= (r <= p["radius"]) & (r >= p.get("min_radius", 0.0))
+    if "segment_xz" in p:
+        ok &= seg(x, z, *p["segment_xz"]) <= p["max_dist"]
+    if "box_xz" in p:
+        (x0, z0), (x1, z1) = p["box_xz"]
+        ok &= (x >= x0) & (x <= x1) & (z >= z0) & (z <= z1)
+    if p.get("supported"):
+        ok &= np.isin(act & 0x1C0, (0x000, 0x040, 0x140))
+    if p.get("not_knockback"):
+        ok &= (act & 0x20000) == 0
+    if "min_health" in p:
+        ok &= D["health"][w, b] >= p["min_health"]
+    return ok
+
+
+def coins(D, b, t):
+    v = D["coins"][max(0, t[0]):t[1] + 1, b] if "coins" in D else np.zeros(0, np.int64)
+    v = v[v >= 0]
+    return int(np.bincount(v).argmax()) if len(v) else None
+
+
 def sat_set(D, b, w, t0, p):
-    k, lv, pos = p["kind"], D["level"][w, b], D["pos"][w, b]
-    near = lambda: np.nan_to_num(np.linalg.norm((pos - np.asarray(p["center"], float))[:, [0, 2] if p.get("dims", "xz") == "xz" else [0, 1, 2]], axis=-1), nan=np.inf) <= float(p["radius"])
-    if k == "region":
-        return (lv == p["level"]) & near()
+    k = p["kind"]
+    if k in ("region", "height"):
+        return place(D, b, w, p)
     if k == "level_change":
-        return lv == p["to"]
+        return D["level"][w, b] == p["to"]
     if k == "counter":
-        x = D[p["field"]][:, b].astype(int) >> (8 if p["field"] == "health" else 0)
-        return x[w] - x[t0] >= int(p.get("delta", 1))
-    if k == "height":
-        return (lv == p["level"]) & (np.nan_to_num(pos[:, 1], nan=-np.inf) >= float(p["min_y"])) & (near() if "center" in p else True)
-    if k == "event":
-        e = p["event"]
-        if e == "star":
-            return D["stars"][w, b] > D["stars"][t0, b]
-        if e == "death":
-            return D["dead0"][w, b]
-        if e == "heal":
-            return (D["health"][w, b] >> 8) > (D["health"][t0, b] >> 8)
-        if e == "action":
-            return np.isin(D["action"][w, b], p.get("ids", []))
+        c0 = coins(D, b, (t0 - 5, t0))
+        got = [coins(D, b, (t, t + 5)) for t in range(w.start, w.stop)]
+        return np.array([c0 is not None and c is not None and c - c0 >= p.get("delta", 1) for c in got])
     raise ValueError(f"unknown predicate {p}")
+
+
+def start(D, b, t0, p):
+    if p["kind"] == "level_change":
+        return int(D["level"][t0, b]) == p["from"]
+    if p["kind"] == "counter":
+        return coins(D, b, (t0 - 5, t0)) is not None
+    if int(D["level"][t0, b]) != p["level"]:
+        return False
+    s, (x, y, z), act = p.get("start", ""), D["pos"][t0, b].astype(float), int(D["action"][t0, b])
+    if "in the pit" in s:
+        return y < 150 and np.hypot(x - p["center_xz"][0], z - p["center_xz"][1]) <= p["radius"]
+    if s.startswith("swimming"):
+        return (act & 0x1C0) == 0x0C0 and y < p["y_range"][0]
+    if s.startswith("a health-wedge decrease"):
+        hp = D["health"][max(0, t0 - 30):t0 + 1, b] >> 8
+        return bool((np.diff(hp) < 0).any()) and np.hypot(x - p["center_xz"][0], z - p["center_xz"][1]) <= p["min_radius"]
+    return True
 
 
 def trials(run, mode, sets, D):
@@ -120,11 +174,10 @@ def trials(run, mode, sets, D):
             out.append(rec | {"out": "unscorable"})
             continue
         w = slice(t0, t0 + dl + 1)
-        ok = held(sat_lag(D, b, w, goal) if mode == "lag" else sat_set(D, b, w, t0, p), int((p or {}).get("hold_ticks", HOLD if mode == "lag" else 1)))
-        scope = (p or {}).get("scope_levels", [p["level"]] if p and "level" in p else None)
+        ok = held(sat_lag(D, b, w, goal) if mode == "lag" else sat_set(D, b, w, t0, p), HOLD if mode == "lag" else 1)
         dd = np.flatnonzero(D["dead0"][t0 + 1:t0 + dl + 1, b]) + 1
         hit = np.flatnonzero(ok[1:]) + 1
-        rec |= {"initially": bool(ok[0]), "in_scope": scope is None or int(D["level"][t0, b]) in scope, "success": bool(len(hit)), "ticks": int(hit[0]) if len(hit) else None,
+        rec |= {"initially": bool(ok[0]), "in_scope": p is None or start(D, b, t0, p), "success": bool(len(hit)), "ticks": int(hit[0]) if len(hit) else None,
                 "before_death": bool(len(hit) and (not len(dd) or hit[0] < dd[0])), "death": bool(len(dd)), "reached_claim": rec["end"] == "reached"}
         rec["out"] = "initially" if rec["initially"] else "opportunity" if rec["in_scope"] else "out_of_scope"
         out.append(rec)
@@ -159,7 +212,7 @@ def minute(run):
         return {}
     last = L[-1]
     return {"minutes": last["minutes"], "ftp_p99_max": max(r["ftp_p99"] for r in L), "ftp_p99_median": float(np.median([r["ftp_p99"] for r in L])), "deadline_misses": sum(r.get("misses", 0) for r in L),
-            "decisions": sum(r.get("decisions", 0) for r in L), "rt_latency_p99_max": max([r["rt_latency_p99"] for r in L if "rt_latency_p99" in r], default=None),
+            "timed_ticks": sum(r.get("timed", 0) for r in L), "rt_latency_p99_max": max([r["rt_latency_p99"] for r in L if "rt_latency_p99" in r], default=None),
             "late_decisions": last.get("late_decisions"), "peak_vram_gb": max(r.get("vram_gb", 0) for r in L), "updates": last.get("updates"), "replay_ratio": last.get("replay_ratio"),
             "commanded_share": float(np.mean([r.get("commanded", 0) for r in L])), "tps": float(np.median([r["tps"] for r in L]))}
 
@@ -181,7 +234,7 @@ def coverage(run):
 
 
 def discrimination(run, ckpt, module, chunks, seed, device):
-    from couch.agent.play import THUMB
+    from couch.agent.motor import THUMB, unjpeg
     s = Path(run) / "store"
     n = json.load(open(s / "meta.json"))["n"]
     factors = json.load(open(s / "meta.json"))["factors"]
@@ -193,15 +246,18 @@ def discrimination(run, ckpt, module, chunks, seed, device):
     rows = np.fromfile(s / "flag.bin", np.uint8).reshape(-1, n)
     tok = np.memmap(s / "tok.bin", np.int8, "r", shape=(len(rows), n, 15, 20, 64))
     pad = np.fromfile(s / "pad.bin", np.int8).reshape(len(rows), n, -1)
-    thumb = np.memmap(s / "thumb.bin", np.uint8, "r", shape=(len(rows), n, *THUMB, 3)) if (s / "thumb.bin").exists() else None
+    ix = np.fromfile(s / "thumb.bin", np.int64).reshape(len(rows), n, 2) if (s / "thumb.bin").exists() else None
+    blob = np.memmap(s / "thumb.dat", np.uint8, "r") if ix is not None else None
     hud = np.fromfile(s / "hud.bin", np.int16).reshape(len(rows), n, 4) if (s / "hud.bin").exists() else np.zeros((len(rows), n, 4), np.int16)
     rng, T = np.random.default_rng(seed), 20
-    ok = [(t, b) for t, b in zip(rng.integers(0, len(rows) - T, 20 * chunks), rng.integers(0, n, 20 * chunks)) if not (rows[t + 1:t + T, b] & 3).any()][:chunks]
+    ok = [(t, b) for t, b in zip(rng.integers(0, len(rows) - T, 20 * chunks), rng.integers(0, n, 20 * chunks)) if not (rows[t + 1:t + T, b] & 7).any()][:chunks]
     if len(ok) < 8:
         return {"discrimination": None, "why": "fewer than 8 uncut chunks"}
     g = lambda x: torch.as_tensor(np.stack([x[t:t + T, b] for t, b in ok]), device=device)
     tk, hd, pd = g(tok), g(hud), g(pad).long()
-    th = g(thumb) if thumb is not None else torch.zeros(len(ok), T, *THUMB, 3, dtype=torch.uint8, device=device)
+    blank = np.zeros((*THUMB, 3), np.uint8)
+    pic = lambda t, b: (unjpeg(blob, ix[t, b]) if ix is not None else None)
+    th = torch.as_tensor(np.stack([np.stack([x if x is not None else blank for x in (pic(t + k, b) for k in range(T))]) for t, b in ok]), device=device)
     real = agent.chunk_loss(tk, th, hd, pd).float().cpu().numpy()
     shuf = agent.chunk_loss(tk, th, hd, pd[torch.as_tensor(np.roll(np.arange(len(ok)), 1))]).float().cpu().numpy()
     win = (real < shuf).astype(float)

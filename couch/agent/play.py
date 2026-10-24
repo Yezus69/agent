@@ -1159,7 +1159,7 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
     pads, exe, aim = np.tile(start, (n, 1)), np.tile(start, (n, 1)), torch.zeros(n, 2)
     left, goal, gid = torch.zeros(n, dtype=torch.long, device=dev), None, [None] * n
     gat, gdl, gname, gsrc = np.zeros(n, np.int64), np.zeros(n, np.int64), [""] * n, [""] * n
-    presses, sticks = np.zeros(len(env.factors) - 1, np.int64), np.zeros(env.factors[0], np.int64)
+    presses, applied, sticks = np.zeros(len(env.factors) - 1, np.int64), np.zeros(len(env.factors) - 1, np.int64), np.zeros(env.factors[0], np.int64)
     stats, ftp, rtl, row, tok3, lastjump, lat, game = collections.Counter(), [], [], None, None, np.zeros(n), collections.defaultdict(list), {}
     cfile, queue, recent = run / "commands.jsonl", [], [collections.deque(maxlen=17) for _ in range(n)]
     cpos = int((run / "commands.pos").read_text()) if (run / "commands.pos").exists() else 0
@@ -1268,6 +1268,7 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
             prev = torch.where(dm[:, None], st, torch.as_tensor(exe, device=dev))
             if row is not None:
                 row["pad"], row["ack"]["ok"] = exe, (exe == row.pop("sampled")).all(1)
+                applied += (exe[:, 1:] > 0).sum(0)
                 if "applied_action_seq" in info:
                     got = info["applied_action_seq"].astype(np.int64) >= row["ack"]["seq"]
                     lat["ack"] += ((seen - row["ack"]["obs_ns"])[got] / 1e6).tolist()
@@ -1356,8 +1357,8 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
             if time.time() - last >= 60:
                 last, f = time.time(), np.asarray(ftp)
                 r = {"minutes": round((last - t0) / 60, 1), "tick": tick, "start_tick": tick0, "tps": round((tick - tick0) * n / (last - t0), 1), "ftp_p50": round(float(np.percentile(f, 50)), 2), "ftp_p99": round(float(np.percentile(f, 99)), 2),
-                     "ftp_max": round(float(f.max()), 2), "misses": int((f > MISS).sum()), "decisions": len(f), "commanded": round(stats["commanded"] / max(1, stats["ticks"]), 4), "uncommanded": round(1 - stats["commanded"] / max(1, stats["ticks"]), 4),
-                     "presses": dict(zip(names or map(str, range(len(presses))), presses.tolist())), "sticks_used": int((sticks > 0).sum()), "vram_gb": round(torch.cuda.max_memory_allocated(dev) / 2 ** 30, 2) if dev.type == "cuda" else 0.0}
+                     "ftp_max": round(float(f.max()), 2), "misses": int((f > MISS).sum()), "timed": len(f), "commanded": round(stats["commanded"] / max(1, stats["ticks"]), 4), "uncommanded": round(1 - stats["commanded"] / max(1, stats["ticks"]), 4),
+                     "presses": dict(zip(names or map(str, range(len(presses))), presses.tolist())), "executed": dict(zip(names or map(str, range(len(applied))), applied.tolist())), "sticks_used": int((sticks > 0).sum()), "vram_gb": round(torch.cuda.max_memory_allocated(dev) / 2 ** 30, 2) if dev.type == "cuda" else 0.0}
                 r |= {k: v for k, v in stats.items() if k not in ("commanded", "ticks")} | ({"rt_latency_p99": round(float(np.percentile(rtl, 99)), 2)} if rtl else {})
                 r |= {f"{k}_{q}": round(float(np.percentile(v, q) if q != "max" else np.max(v)), 2) for k, v in lat.items() if v for q in (50, 95, 99, "max")}
                 r |= {"cap_misses": int((np.asarray(lat["cap"]) > MISS).sum())} if lat["cap"] else {}
@@ -1396,4 +1397,4 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
         (run / "commands.pos").write_text(str(cpos))
         if save:
             agent.save(save)
-    return {"ticks": tick, "start_tick": tick0, "presses": dict(zip(names or map(str, range(len(presses))), presses.tolist()))}
+    return {"ticks": tick, "start_tick": tick0, "presses": dict(zip(names or map(str, range(len(presses))), presses.tolist())), "executed": dict(zip(names or map(str, range(len(applied))), applied.tolist()))}
