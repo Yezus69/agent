@@ -323,6 +323,7 @@ def main():
     res["i_relation"] = score_relation(model, feed, ar, dev, rng, hitp)
     res["sec"] = round(time.time() - t0, 1)
     json.dump(res, open(a.out, "w"), indent=1)
+    torch.save(st | {"hit": hitp}, str(Path(a.out).with_suffix(".pt")))
     print(json.dumps(res, indent=1), flush=True)
 
 
