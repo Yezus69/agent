@@ -3,6 +3,17 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## NIGHT 2026-10-23/24, 01:41: run44 launched (s4-int 5da0154; runs/s5/loop/run44/PLAN44.md)
+Run43 was stopped at 119 min by its exposure rule: 0 arrivals at the post (run42: 12 at the same tick), 21/40 in the course, 51 deaths
+(42 drownings). Its one behavioural change, every button for the frozen planner, made the planner mash camera buttons (C_LEFT on 21.7%
+of course ticks, 19-27x the offered rate: a camera pan moves the goal on screen and reads as progress) and drown; the goal jump worked
+(1 confirmed arrival) but the thinker's program, offered to the cost race, was never picked (28 plans / 0 picks). RESULT43.md, DEATHS43.md.
+Run44 (240 min, 40 bodies, nothing trains): --act A,B,Z (the planner's own buttons = the adapter's action buttons; explicit use lists,
+afloat, programs unchanged); the thinker's program EXECUTES (ChainPointer.program -> prog.set) when the confirmed objective is within
+2 avatar heights, not backing off, not airborne, once per 3 s (loop-log kind fire); stick "toward" aims rows at the object; the thinker
+revised its chain in one reflection call (stake_jump_base: toward half + A 5 ticks). First window: fire rows among the first 10
+confirmed arrivals (kill < 3), judged landings; delivery/deaths vs run42 at the same tick.
+
 ## NIGHT 2026-10-23/24: run43 (Fable leads; Opus built; Astra reviewed) — pre-registered in runs/s5/loop/run43/PLAN43.md
 Run42's own logs (run42/BUTTONS_AT_POST.md): the planner's button mask was 0 on every planned tick of the whole run except
 foot-head "wet" misreads; no goal ever gave the hands a button anywhere; the thinker's jump program never entered the pool

@@ -15,6 +15,13 @@ Use READ_FIRST.md: revisiting requires a materially changed mechanism, condition
   Collection preceded the additional button-default repair; every scored arm used the same repaired code. All 53123 sustained-neither windows lacked motion targets and were excluded by this sampler; this limits coverage, not a demonstrated sole cause of failure.
   Preserve the parent, descendants, optimizer/RNG, replay and saves. Next tests need valid supervision in failed states and useful executed practice; keep frozen-parent and shuffled controls. See runs/audit23/RESULT.md, ANALYSIS.md, SUPPORT_LABEL_AUDIT.md.
 
+- **Run43: all 8 buttons for the frozen planner + goal jump on confirmed identity** (10-23/24 night, runs/s5/loop/run43, 119 min, 40 bodies; stopped by the pre-registered exposure rule) —
+  0 arrivals at the post by 120 min (run42: 12 at the same tick), 21/40 in the course (38/40), 51 deaths (42 drownings; run42 ~8). The planner picked camera
+  buttons 19-27x their offered rate (C_LEFT on 21.7% of course ticks): a camera pan moves the goal on screen and reads as progress; under water it pressed C
+  instead of A and drowned. The one confirmed arrival shows the goal jump and the program offer working and the program never picked (28 plans, 0 picks):
+  a program that starts idle cannot win the goal-distance race. Valid negative for "offer the thinker's program to the cost race" and for "unlock every
+  button on a controller that never learned them"; the goal jump itself worked. Own death sense recorded 1 of 43 deaths (drowning unsensed). RESULT43.md, DEATHS43.md.
+
 ## Whole architectures (retired)
 - **RSSM "mind"** (July-Aug, weeks) — RSSM world model, imagination actor-critic, replay, self-imitation, place memory,
   novelty, savestate curricula. 5.23M decisions, 211k learner steps, 55k archive nodes: 0 stars, best sealed student 1/16
