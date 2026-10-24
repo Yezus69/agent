@@ -200,3 +200,15 @@ def test_the_post_sheet_built_at_tick_1200_shows_frames_before_any_episode_piece
     rec.close(1, {"ticks": 1200})
     rec.saver.submit(lambda: None).result()
     assert list((tmp_path / "episodes").glob("e01_*.npz")) and not (tmp_path / "now" / "e01_open.npz").exists() and (tmp_path / "now" / "e00_open.npz").exists()
+
+
+def test_post_visits_come_from_the_loops_judged_looks_whatever_the_chain_step(tmp_path):
+    chain = {"waypoints": [{"id": "lawn"}, {"id": "crest"}, {"id": "base", "program": [{"stick": "up", "tilt": "full", "buttons": ["A"], "ticks": 3}]}]}
+    look = lambda env, t0, seen, wid, v: {"kind": "attempt", "env": env, "t0": t0, "tick": t0 + 20, "seen": seen, "wid": wid, "verdict": v, "k": 2}
+    rows(tmp_path / "events.jsonl", [look(1, 1000, 1080, "base", "miss"), {"kind": "hit", "tick": 1100, "env": 1}, look(1, 1150, 1200, "base", "invisible"), look(1, 1500, 1560, "base", "miss"),
+                                     {"kind": "death", "tick": 1570, "env": 1}, look(2, 900, 960, "crest", "miss"), look(3, 100, 150, "base", "miss"), look(3, 2000, 2050, "base", "landed")])
+    rows(tmp_path / "ontop_raw.jsonl", [{"key": json.dumps({"ontop": "1:1100:0"}), "answer": {"yes": True}}, {"key": json.dumps({"ontop": "3:3000:0"}), "answer": {"yes": False}}])
+    _, _, sense, _ = route.spells(tmp_path, 0)
+    got = route.visits(chain, tmp_path, 500, sense)
+    assert [(v["env"], v["wp"], v["t0"], v["t1"], v["tries"], v["end"], v["deaths"], v["asks"], v["yes"]) for v in got] == [
+        (1, "base", 1000, 1200, 2, "invisible", 0, 1, 1), (1, "base", 1500, 1560, 1, "death", 1, 0, 0), (3, "base", 2000, 2050, 1, "landed", 0, 0, 0)]

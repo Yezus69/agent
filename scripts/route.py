@@ -24,7 +24,7 @@ KEYS = ("id", "phrase", "variants", "expect", "milestone", "program", "cycles", 
 KINDS, ONS = ("avatar", "enemy", "object", "pickup"), ("top", "side", "near")
 XKEYS = ("id", "hypothesis", "at", "when", "expect", "variants", "control", "bit", "direction")
 BITS = ("hit", "death", "fade", "exit", "dealt", "milestone", "arrive", "effect")
-LOST, ROWS, COLS, STUCK, KEY, PER = 600, 6, 10, 6000, 600, 4
+LOST, ROWS, COLS, STUCK, KEY, PER, MERGE = 600, 6, 10, 6000, 600, 4, 100
 HANDS = ("HOW YOUR BODIES USE THE CHAIN (without you): after entering the course a body heads for waypoint 1. A small pointer network, distilled from "
          "the local vision model's answers on earlier play, points on every fresh frame at the place named by the current waypoint's phrase (or one of "
          "its variants, chosen by a bandit that keeps the variants that get reached), and the body walks there. The local vision model looks at a fresh "
@@ -46,9 +46,9 @@ LOOK = ("FRAMES OF YOUR OWN BODIES (attached, sheets 1 and 2, one life per row, 
         "circle is where the pointer was sending the body at that frame, no circle: it pointed nowhere).\n"
         "Sheet 1 (rows L1..): lives that reached their deepest confirmed waypoint and then did not confirm the next one for more than {lost} s. Each "
         "row starts at the moment the deepest waypoint was confirmed and ends when that life ended (or {cap} s later).\n{lrows}\n"
-        "Sheet 2 (rows P1..): visits to a waypoint with a program (the place where the move is done): each row ends when the body left that "
-        "waypoint, whether by a confirmation, a death or the end of the life, and shows the last {cap} s of the visit at most; the band counts seconds "
-        "since the body began the waypoint.\n{prows}\n"
+        "Sheet 2 (rows P1..): visits to the object of a waypoint with a program (the place where the move is done), whatever waypoint the body was "
+        "on: a visit runs from the first to the last of your bodies' judged looks at that object (looks less than {merge} s apart are one visit) and "
+        "shows its last {cap} s at most; the band counts seconds since the visit began.\n{prows}\n"
         "Some confirmations may be false: judge from the frames where each body really was.")
 FIELDS = ("For each waypoint: id; phrase, ONE visually distinguishable destination as it looks on the screen AND the observable relation that completes "
           "it (such as feet on top of a platform, at the foot of a staircase), never a direction or unbounded terrain; variants, 1-3 other ways to say "
@@ -420,7 +420,7 @@ def lost(lives, ids):
     return out
 
 
-def visits(lives, chain, run):
+def visits(chain, run, since, sense, gap=MERGE):
     prog = {w["id"] for w in chain["waypoints"] if w.get("program")}
     asks = collections.defaultdict(list)
     if (run / "ontop_raw.jsonl").exists():
@@ -430,18 +430,19 @@ def visits(lives, chain, run):
             if ":" in key:
                 b, t = map(int, key.split(":")[:2])
                 asks[b].append((t, bool((r.get("answer") or {}).get("yes"))))
-    out = []
-    for l in lives:
-        for s in l["spells"]:
-            if s["wp"] not in prog:
-                continue
-            if out and out[-1]["env"] == s["env"] and out[-1]["wp"] == s["wp"] and out[-1]["t1"] == s["t0"]:
-                out[-1] |= {"t1": s["t1"], "end": s["end"], "deaths": out[-1]["deaths"] + s["deaths"], "tries": out[-1]["tries"] + 1}
-            else:
-                out.append(dict(s) | {"tries": 1})
+    out, last = [], {}
+    for r in sorted((r for r in jl(run / "events.jsonl") if r["kind"] == "attempt" and r.get("wid") in prog and r.get("t0", -1) >= since), key=lambda r: (r["env"], r["t0"])):
+        v = last.get(r["env"])
+        if v is not None and r["t0"] - v["t1"] <= gap:
+            v |= {"t1": max(v["t1"], r["seen"]), "end": r["verdict"], "tries": v["tries"] + 1}
+        else:
+            v = last[r["env"]] = {"env": r["env"], "wp": r["wid"], "t0": r["t0"], "t1": r["seen"], "end": r["verdict"], "tries": 1}
+            out.append(v)
     for v in out:
         mine = [a for a in asks[v["env"]] if v["t0"] <= a[0] <= v["t1"]]
         v["asks"], v["yes"] = len(mine), sum(y for _, y in mine)
+        v["deaths"] = sum(v["t0"] <= t < v["t1"] + 20 and k == "death" for t, k in sense[v["env"]])
+        v["end"] = "death" if v["deaths"] else v["end"]
     return out
 
 
@@ -530,7 +531,7 @@ def build(a, run, here, since):
     deep, lrows = sorted({x["depth"] for x in L}, reverse=True), []
     for j, d in enumerate(deep):
         lrows += spread([y for y in L if y["depth"] == d], max(1, (ROWS - len(lrows)) // (len(deep) - j)), lambda y: y["t0"])
-    P = visits(lives, chain, run)
+    P = visits(chain, run, since, sense)
     prows = spread(P, ROWS, lambda s: s["t0"])
     film, plan, cap = Film(run), goals(run, n), int(a.cap * 10)
     sheets = [sheet(film, plan, lrows, sense, vdir / "sheet_lost.jpg", "L", cap), sheet(film, plan, prows, sense, vdir / "sheet_post.jpg", "P", cap, tail=True)]
@@ -538,14 +539,14 @@ def build(a, run, here, since):
     blines = [x if b["env"] in arm(a.coach, n) else x + " [control body: you cannot coach it]" for b, x in zip(B, blines)]
     sheets.append(keyframes(run, film, n, now, vdir / "sheet_bodies.jpg"))
     ltxt = "\n".join(f"L{j + 1}: confirmed {x['reached']} at +0 s, then did not confirm {x['next']} for {(x['t1'] - x['t0']) / 10:.0f} s ({x['timeouts']} timeouts, {x['deaths']} deaths); the life ended by {x['end']}" for j, x in enumerate(lrows))
-    ptxt = "\n".join(f"P{j + 1}: {s['wp']} pursued for {(s['t1'] - s['t0']) / 10:.0f} s over {s['tries']} tries, ended by {s['end']}, deaths {s['deaths']}, on-top asks {s['asks']} (yes {s['yes']})" for j, s in enumerate(prows))
+    ptxt = "\n".join(f"P{j + 1}: the object of {s['wp']} seen for {(s['t1'] - s['t0']) / 10:.0f} s over {s['tries']} judged looks, last verdict {s['end']}, deaths {s['deaths']}, on-top asks {s['asks']} (yes {s['yes']})" for j, s in enumerate(prows))
     current = {"objective": chain["objective"], "waypoints": [{k: w.get(k) for k in KEYS} for w in chain["waypoints"]], "restart": chain.get("restart"), "entities": chain.get("entities") or [], "experiments": chain.get("experiments") or []}
     own = (f"- window: ticks {since}..{end} ({(end - since) / 36000:.2f} h of play), {n} bodies, {len(lives)} course lives, "
            f"lives ended by: {dict(collections.Counter(l['end'] for l in lives))}\n{counts(sp, chain)}")
     book = json.loads((here / "notebook.json").read_text()) if (here / "notebook.json").exists() else {}
     tab = table(run, set(book))
     text = (f"{load('sm64')['brief'].strip()}\n\n{HANDS}\n\nCURRENT CHAIN (written by you earlier from your own play):\n{json.dumps(current, indent=1)}\n\n"
-            f"WHAT YOUR BODIES DID WITH IT (own counts from the run logs):\n{own}\n\n{LOOK.format(cols=COLS, lost=LOST // 10, cap=int(a.cap), lrows=ltxt, prows=ptxt)}\n\n"
+            f"WHAT YOUR BODIES DID WITH IT (own counts from the run logs):\n{own}\n\n{LOOK.format(cols=COLS, lost=LOST // 10, cap=int(a.cap), merge=MERGE // 10, lrows=ltxt, prows=ptxt)}\n\n"
             f"{BODIES.format(n=n, last=n - 1, lines=chr(10).join(blines))}\n\n"
             f"YOUR EXPERIMENT NOTEBOOK (hypotheses you named before and your verdicts):\n{notes(book)}\n\n"
             f"OUTCOME TABLE (your bodies' own senses at each experiment start, all play so far):\n{outcomes(tab, book)}\n\n{TASK}\n\n{XTASK}\n\n{COACH}")
