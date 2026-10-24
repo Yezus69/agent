@@ -31,7 +31,7 @@ MINBOX = (8.0, 16.0, 320, 240)
 SHOTS, OFFSETS, LEAD, RING = (0, 3, 6, 10, 20), (0, 3, 6, 10), 6, 32
 ENEMY, CALM, STEP, NEARH, BACKH, BACKT, OVER, KEEP, SURE = 2, 5, 1.0, 2.0, 3.0, 15, 0.5, 30, 0.3
 VERIFY, RADIUS, KNOW, SAME, BLIND, EVERY, HOLDCAP, PAD, AIR = 2, 6.0, 0.85, 0.85, 2, 300, 300, 4, 2
-RESCORE, FIND, SPELL, REFIRE = 10, 20, 100, 30
+RESCORE, FIND, SPELL, REFIRE, GROW = 10, 20, 100, 30, 2.5
 
 
 def cover(b, a):
@@ -118,7 +118,7 @@ class Loop:
         self.yes, self.no, self.came, self.was = [set() for _ in range(n)], [set() for _ in range(n)], [set() for _ in range(n)], [(False, False)] * n
         self.wins, self.ins, self.confirmed = [collections.Counter() for _ in range(n)], np.zeros(n, bool), np.zeros(n, bool)
         self.queue, self.wait, self.marks, self.counts, self.mem, self.tick = [], {}, [], collections.Counter(), [], 0
-        self.pscore, self.found, self.fat, self.famat, self.fired = [{} for _ in range(n)], [], z(-10 ** 9), z(-10 ** 9), z(-10 ** 9)
+        self.pscore, self.cbox, self.found, self.fat, self.famat, self.fired = [{} for _ in range(n)], [{} for _ in range(n)], [], z(-10 ** 9), z(-10 ** 9), z(-10 ** 9)
         state = self.run / "loop" / "state.json"
         if state.exists():
             self.mem = [[np.array(x, np.float32), bool(ok), int(k)] for x, ok, k in json.loads(state.read_text()).get("mem", [])]
@@ -158,6 +158,8 @@ class Loop:
             key = (int(k), int(round(self.tick - e[k, EAGE])))
             if key in self.no[i]:
                 continue
+            if key in self.yes[i]:
+                self.doubt(i, eid, key, b)
             if eid == self.pid and self.look is not None and key not in self.yes[i] and self.pscore[i].get(key, (-9.0,))[0] < self.proto.thr:
                 self.counts["proto_no"] += 1
                 continue
@@ -170,12 +172,23 @@ class Loop:
                     continue
                 if v:
                     self.yes[i].add(key)
+                    self.cbox[i][key] = b
                     self.counts["memory_yes"] += 1
             if key in self.yes[i]:
                 return b, s, key, True
             if best[0] is None:
                 best = (b, s, key, False)
         return best
+
+    def doubt(self, i, eid, key, b):
+        c, v = self.cbox[i].setdefault(key, b), self.pscore[i].get(key, (None,))[0]
+        r = b[2] * b[3] / max(c[2] * c[3], 1e-6)
+        why = "proto" if eid == self.pid and self.look is not None and v is not None and v < self.proto.thr else "box" if max(r, 1 / max(r, 1e-6)) > GROW else None
+        if why is not None:
+            self.yes[i].discard(key)
+            self.came[i].discard(key)
+            del self.cbox[i][key]
+            self.log(i, "unconfirm", key=list(key), why=why, score=None if v is None else round(v, 3), box=[round(float(x), 1) for x in b], was=[round(float(x), 1) for x in c])
 
     def threat(self, i, e, a, prev, c):
         keys, sp = np.full(SLOTS, -1.0), np.zeros(SLOTS)
@@ -217,7 +230,7 @@ class Loop:
         if self.cur[i] is not None:
             self.event(self.cur[i], why)
             self.cur[i] = None
-        for q in (self.yes, self.no, self.came, self.dh, self.ring, self.pscore):
+        for q in (self.yes, self.no, self.came, self.dh, self.ring, self.pscore, self.cbox):
             q[i].clear()
         self.was[i], self.air[i], self.seen[i], self.key[i], self.confirmed[i], self.blind[i], self.famat[i] = (False, False), 0, 0, None, False, 0, -10 ** 9
         self.visit[i] += 1
@@ -327,7 +340,7 @@ class Loop:
             m = (e[:, ID] == self.pid) & (e[:, EVIS] > 0.5) & (e[:, EW] > 0) & (e[:, EH] > 0)
             for k in np.flatnonzero(m):
                 key = (int(k), int(round(self.tick - e[k, EAGE])))
-                if key not in self.yes[i] and key not in self.no[i] and self.tick - self.pscore[i].get(key, (0, -10 ** 9))[1] >= RESCORE:
+                if key not in self.no[i] and self.tick - self.pscore[i].get(key, (0, -10 ** 9))[1] >= RESCORE:
                     todo.append((i, key, e[k, EX:EH + 1].copy(), a))
             if patches is not None and not m.any() and self.tick - self.fat[i] >= FIND:
                 self.fat[i] = self.tick
@@ -438,6 +451,7 @@ class Loop:
                     self.remember(r["sig"], idv)
                     if here:
                         (self.yes if idv else self.no)[i].add(key)
+                        self.cbox[i][key] = r["box0"]
                 if r["confirmed"] and here and v in ("invisible", "landed", "miss"):
                     self.blind[i] = self.blind[i] + 1 if v == "invisible" else 0
                     if self.blind[i] >= BLIND:

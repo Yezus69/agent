@@ -471,7 +471,7 @@ def test_a_candidate_below_the_prototype_threshold_gets_no_judge_look_and_one_ab
         loop, ptr = Loop(d, 1, chain(d), judge, FACTORS, proto=proto()), Ptr(chain(d))
         loop.look = Seen(np.eye(8)[0] if above else np.eye(8)[1])
         run(loop, 40, ptr=ptr)
-        assert loop.look.calls[0] == [[160.0, 100.0, 30.0, 50.0]] and len(loop.look.calls) == (3 if above else 4)
+        assert loop.look.calls[0] == [[160.0, 100.0, 30.0, 50.0]] and len(loop.look.calls) == 4
         assert [a["kind"] for a in judge.asked] == (["identify"] if above else []) and (loop.counts["proto_no"] > 0) != above
         if above:
             assert events(d)[0]["identity"] is True and len(loop.mem) == 1
@@ -604,3 +604,42 @@ def test_toward_rows_point_at_the_targets_aim_point_and_the_rest_are_unchanged(t
     assert up[:, 0].tolist() == [22] * 3 + [17] * 3 and (looped(TOWARD, BUTTONS, FACTORS)[0] == up).all()
     assert looped(TOWARD, BUTTONS, FACTORS, d=(-40.0, -5.0))[0][:, 0].tolist() == [10] * 3 + [17] * 2 + [11]
     assert (family(up, FACTORS)[0, :len(up)] == up).all()
+
+
+def unconfirms(tmp):
+    return [(r["tick"], r["key"], r["why"], r["score"], r["box"], r["was"]) for r in map(json.loads, open(tmp / "loop" / "log.jsonl")) if r["kind"] == "unconfirm"]
+
+
+def test_a_confirmed_target_whose_box_area_changes_past_2_5x_is_unconfirmed_with_no_goto_or_fire_and_gets_a_fresh_look_while_a_2x_change_stays_confirmed(tmp_path):
+    big, grown = [3, 3, 160, 100, 60, 75, 0, 0, 0, 0.3, 1], [3, 3, 160, 100, 42, 71, 0, 0, 0, 0.3, 1]
+    for k, t, post in ((0, 22, big), (1, 52, big), (1, 52, grown)):
+        d = tmp_path / f"{k}_{post[4]}"
+        d.mkdir()
+        judge = Judge(lambda q: landed(q) | ({"marked": False} if q["t"] > 21 else {}))
+        loop, ptr = Loop(d, 1, chain(d), judge, FACTORS), Ptr(chain(d), k=k)
+        run(loop, t, ptr=ptr)
+        assert loop.cbox[0] == ({(1, 0): POST[2:6]} if k else {}) and loop.yes[0] == ({(1, 0)} if k else set())
+        run(loop, 90, ptr=ptr, post=post, t0=t)
+        if post is grown:
+            assert unconfirms(d) == [] and (1, 0) in loop.yes[0] and [r["tick"] for r in fires(d)] == [22, 52, 82]
+            continue
+        assert unconfirms(d) == [(t, [1, 0], "box", None, big[2:6], POST[2:6])]
+        assert ptr.got == [] and [r["tick"] for r in fires(d)] == ([22] if k else []) and [a["kind"] for a in judge.asked] == ["identify"] * 2
+        assert (1, 0) in loop.no[0] and not loop.yes[0] and loop.counts["unconfirm"] == 1
+
+
+def test_a_confirmed_practice_object_is_rescored_and_unconfirmed_when_its_prototype_score_drops_below_the_threshold_and_stays_while_it_holds(tmp_path):
+    for drop in (False, True):
+        d = tmp_path / str(drop)
+        d.mkdir()
+        judge = Judge(landed)
+        loop, ptr = Loop(d, 1, chain(d), judge, FACTORS, proto=proto()), Ptr(chain(d))
+        loop.look = Seen(np.eye(8)[0])
+        run(loop, 25, ptr=ptr)
+        assert (1, 0) in loop.yes[0]
+        if drop:
+            loop.look = Seen(np.eye(8)[1])
+        run(loop, 60, ptr=ptr, t0=25)
+        assert unconfirms(d) == ([(31, [1, 0], "proto", 0.0, POST[2:6], POST[2:6])] if drop else [])
+        assert ((1, 0) in loop.yes[0]) != drop and [r["tick"] for r in fires(d)] == ([22] if drop else [22, 52]) and len(loop.look.calls) == (3 if drop else 6)
+        assert [a["kind"] for a in judge.asked] == ["identify"] and (1, 0) not in loop.no[0]
