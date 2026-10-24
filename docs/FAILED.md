@@ -94,6 +94,13 @@ Use READ_FIRST.md: revisiting requires a materially changed mechanism, condition
   view descriptors against a large own memory; the navigation-memory run is parked until a place sensor exists (sequence matching, geometric verification, or a
   learned time-to-view signal are the untested options). The cross-patch route plumbing itself works (444/444 hop keyframes reached the frame channel).
 
+- **On-top contact sense from depth + per-pixel masks, single frame (10-24 14:20, runs/s5/relation/RELATION.md)** — precision 0.31-0.56 at recall 0.5 vs Sol on
+  stake-visible clips (bar 0.8); the judge's single-frame "yes" is not a feet-on-top label (2 of 11 truly on the surface; the rest edge-hangs or in the air); one
+  frame cannot separate a surface stand from an edge hang (above vs on separates at AUC 0.90); the foot head marks the ground under an elevated body. What works:
+  the feet-to-top vertical offset tracks true relative height (Spearman 0.79), a DINOv3 appearance template finds the body, masks + features cost 3 ms/frame. No run
+  so far contains a real landing on the post (all 93 attempt shots > 300 u away; Sol's "landed" were errors). Valid negative for a single-frame contact claim; the
+  continuous relation (dy, dx, size ratio) is the usable signal and asynchronous attempt labels replace the per-tick contact claim.
+
 ## Whole architectures (retired)
 - **RSSM "mind"** (July-Aug, weeks) — RSSM world model, imagination actor-critic, replay, self-imitation, place memory,
   novelty, savestate curricula. 5.23M decisions, 211k learner steps, 55k archive nodes: 0 stars, best sealed student 1/16

@@ -3,6 +3,15 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 14:30: relation sense measured; the first-star loop is being built (branch s5-firststar; runs/s5/relation/RELATION.md)
+The single-frame on-top contact claim fails (0.31-0.56 at recall 0.5; the judge's own single-frame labels are not feet-on-top), but
+the continuous relation works: feet-to-top vertical offset tracks true relative height at Spearman 0.79, a body appearance template
+finds the body where the foot head marks the ground, masks cost 3 ms/frame. No run so far holds a real landing on the post. Build
+in progress: the live relation sense (dy, dx, size ratio, adjacency, above, uncertainty) every tick for confirmed targets; the
+relation as the hands' goal and hands3d's hindsight label; the thinker's program executed on its own authored condition as sensed
+(adjacency / above), replacing last night's gates; asynchronous attempt labels (terminal relation + two independent judge
+adjudications); arms L/F/S by balanced random assignment; the primary metric script; the launch command. Harm sense still building.
+
 ## 2026-10-24 14:10: the first-star experiment design (runs/s5/FIRSTSTAR.md; Astra round 10)
 Arms L/F/S by balanced random assignment, only the relation update differs; primary = target-size-normalised terminal landing error
 over attempt index; the sense's live gate = natural-stream replay through the exact live path (P 0.8 / R 0.5 at a frozen threshold,
