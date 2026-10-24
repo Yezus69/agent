@@ -3,6 +3,13 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 15:45: JEPA plan of record with Astra's gates (runs/s5/JEPA.md 15:45)
+B builds the flat JEPA on the clean archive (tokens compressed, stick categorical + button bits, inverse-dynamics head, SIGReg,
+discrete CEM, amortised 10 Hz policy) with the H1 offline gate (6-h cap, cuda:1); A finishes the archive/Store/resume and a
+run-split sequence sampler plus the XP-chunk index; C finishes the learner-mode loop with deadline metrics and the H2 "return to own
+recent frames" protocol in the evaluator. H2 live by 24 h on new seeds with controls. Odds (Astra): <= 5% star in 48 h, 10-20% in
+a week; the pivot buys a faster behavioural test, not higher odds.
+
 ## 2026-10-24 15:25: pivot to JEPA (runs/s5/JEPA.md; owner: 10-20%/week is not enough; H-JEPA arXiv 2610.06805, LeWM 2603.19312)
 LeWM: end-to-end JEPA from pixels, two losses (next-embedding MSE + SIGReg), 15M params, one GPU for hours, reward- and label-free
 from any own trajectories, CEM planning to a goal image; H-JEPA: a hierarchy of such JEPAs, top-down planning with upper-level
