@@ -9,10 +9,11 @@ import torch
 
 from couch.agent.archive import Archive, stores
 from couch.agent.learn import Learner
-from couch.agent.wm import CAM, NEUTRAL, Feed, blocks
+from couch.agent.wm import EV, HOR, Feed, blocks, events, padvec
 
 HORIZONS, HIST, N, BOOT, NEAR = (10, 20, 50), 150, 1000, 1000, 10
 L = HIST + max(HORIZONS)
+EVAL = Path("/home/yezus/agent/runs/s5/learner/eval")
 
 
 def telemetry(run):
@@ -44,25 +45,26 @@ def xp_items(ar, rng):
 
 
 @torch.no_grad()
-def embed(model, feed, key, dev):
-    zs, ps = [], []
+def embed(model, feed, key, dev, n=L):
+    cols = {}
     for i in range(0, len(key), 16):
-        tok, pad = feed.read(key[i:i + 16], L)
+        x = feed.read(key[i:i + 16], n)
         with torch.autocast("cuda", torch.bfloat16):
-            zs.append(model.encode(tok.to(dev)).float().cpu())
-        ps.append(pad)
-    return torch.cat(zs), torch.cat(ps)
+            x["z"] = model.encode(x["tokens"].to(dev)).float().cpu()
+        x.pop("tokens")
+        for k, v in x.items():
+            cols.setdefault(k, []).append(v)
+    return {k: torch.cat(v) for k, v in cols.items()}
 
 
 @torch.no_grad()
 def predict(model, z, p, h, dev):
-    k, out = model.k, []
-    P = HIST // k
+    out = []
     for i in range(0, len(z), 64):
         zz, pp = z[i:i + 64].to(dev), p[i:i + 64].to(dev)
-        a = blocks(pp[:, k - 1:k - 1 + (P - 1 + h // k) * k], k)
+        a = padvec(pp[:, :HIST - 1 + h])
         with torch.autocast("cuda", torch.bfloat16):
-            out.append(model.rollout(zz[:, k - 1:HIST:k], a[:, :P], a[:, P - 1:P - 1 + h // k])[:, -1].float().cpu())
+            out.append(model.rollout(zz[:, :HIST], a[:, :HIST], a[:, HIST - 1:HIST - 1 + h])[:, -1].float().cpu())
     return torch.cat(out)
 
 
@@ -71,11 +73,159 @@ def boot(groups, fn, rng, n=BOOT):
     idx = {x: np.flatnonzero(g == x) for x in np.unique(g)}
     u = list(idx)
     v = [fn(np.concatenate([idx[u[j]] for j in rng.integers(len(u), size=len(u))])) for _ in range(n)]
-    return [round(float(np.percentile(v, 2.5)), 4), round(float(np.percentile(v, 97.5)), 4)]
+    return [round(float(np.nanpercentile(v, 2.5)), 4), round(float(np.nanpercentile(v, 97.5)), 4)]
 
 
 def auc(e, s):
     return float(((e < s) + 0.5 * (e == s)).mean())
+
+
+def auprc(p, y):
+    if y.sum() == 0:
+        return float("nan")
+    o = np.argsort(-p, kind="stable")
+    tp = np.cumsum(y[o])
+    return float((tp / np.arange(1, len(y) + 1))[y[o] > 0].sum() / y.sum())
+
+
+@torch.no_grad()
+def heads(model, z, pad, dev, state=False):
+    out = []
+    for i in range(0, len(z), 32):
+        zz, pp = z[i:i + 32].to(dev), pad[i:i + 32].to(dev)
+        with torch.autocast("cuda", torch.bfloat16):
+            x = zz[:, :-1] if state else model.predict(zz[:, :-1], padvec(pp[:, :-1]))
+            out.append(torch.sigmoid(model.event(x.float(), state).float()).cpu())
+    return torch.cat(out)
+
+
+TYPES = {"coin_rise": "coins", "lives_drop": "lives", "star_rise": "stars", "terminal": "term", "health_drop_reader": "health"}
+
+
+def loadj(name):
+    return json.load(open(EVAL / name))
+
+
+def keyof(ar, store, row, body):
+    return ar.where[str((Path("/home/yezus/agent") / store).resolve())], int(row), int(body)
+
+
+def valid(ar, s, t, b, n):
+    run = ar.runs[s]
+    return 0 <= t and t + n <= run.R and run.send[t, b] >= t + n - 1
+
+
+@torch.no_grad()
+def anchor_scores(model, feed, keys, dev):
+    out = {"model": [], "state_only": [], "shuffled_pads": []}
+    for i in range(0, len(keys), 32):
+        x = feed.read(keys[i:i + 32], HIST)
+        zz, pp = None, x["pad"].to(dev)
+        with torch.autocast("cuda", torch.bfloat16):
+            zz = model.encode(x["tokens"].to(dev))
+            sh = pp.roll(1, 0)
+            for nm, v in (("model", model.predict(zz, padvec(pp))[:, -1]), ("shuffled_pads", model.predict(zz, padvec(sh))[:, -1])):
+                out[nm].append(torch.sigmoid(model.event(v.float()).float()).cpu())
+            out["state_only"].append(torch.sigmoid(model.event(zz[:, -1].float(), True).float()).cpu())
+    return {k: torch.cat(v) for k, v in out.items()}
+
+
+def score_events(model, feed, ar, dev, rng, nneg):
+    ev = [e for e in loadj("events.json")["events"] if e["type"] in TYPES]
+    by = {}
+    for e in ev:
+        by.setdefault((e["type"], e["store"], e["body"]), []).append(e["row"])
+    pos, meta = [], []
+    for T in TYPES:
+        ind = [e for e in ev if e["type"] == T and e["independent"]]
+        for k in HOR:
+            for e in ind:
+                s, r, b = keyof(ar, e["store"], e["row"], e["body"])
+                t = r - int(rng.integers(1, k + 1))
+                if valid(ar, s, t - HIST + 1, b, HIST + k):
+                    pos.append((s, t - HIST + 1, b))
+                    meta.append((T, k, 1, f"{e['store']}#{b}"))
+    neg = feed.keys(nneg, HIST + max(HOR) + 10, "held", np.zeros(nneg, bool))
+    keys = np.array(pos + [tuple(x) for x in neg], np.int64)
+    perm = rng.permutation(len(keys))
+    sc = {k: v[torch.from_numpy(np.argsort(perm))] for k, v in anchor_scores(model, feed, keys[perm], dev).items()}
+    nP, out = len(pos), {"negatives_pool": int(nneg), "rule": "positive anchor t = event row - U{1..k} (event in (t, t+k]); negatives: Archive held windows with no event of that type within [t-100, t+k+10]; scores at t from 150 ticks of history and the pad executed at t"}
+    for T, ch in TYPES.items():
+        j = EV.index(ch)
+        for q, k in enumerate(HOR):
+            pi = [i for i, m in enumerate(meta) if m[0] == T and m[1] == k]
+            ni = []
+            for i, (s, t0, b) in enumerate(neg):
+                t = t0 + HIST - 1
+                rows = by.get((T, str(ar.runs[s].root).split("/agent/")[-1], int(b)), [])
+                if not any(t - 100 <= r <= t + k + 10 for r in rows):
+                    ni.append(nP + i)
+            r = {"independent_events": len(pi), "negatives": len(ni)}
+            if len(pi) < 50:
+                r["status"] = "unmeasured"
+                out[f"{T}@{k}"] = r
+                continue
+            idx = np.array(pi + ni)
+            y = np.r_[np.ones(len(pi)), np.zeros(len(ni))]
+            g = np.array([meta[i][3] for i in pi] + [f"{ar.runs[neg[i - nP][0]].root.parent.name}#{neg[i - nP][2]}" for i in ni])
+            P = {nm: v[idx, j, q].numpy() for nm, v in sc.items()}
+            r["prevalence"] = round(float(y.mean()), 4)
+            for nm, v in P.items():
+                r[f"auprc_{nm}"] = round(auprc(v, y), 4)
+            r["gain_vs_state_ci95"] = boot(g, lambda i: auprc(P["model"][i], y[i]) - auprc(P["state_only"][i], y[i]), rng, 300)
+            r["gain_vs_shuffled_ci95"] = boot(g, lambda i: auprc(P["model"][i], y[i]) - auprc(P["shuffled_pads"][i], y[i]), rng, 300)
+            r["pass"] = bool(r["auprc_model"] >= 2 * r["prevalence"] and r["gain_vs_state_ci95"][0] > 0 and r["gain_vs_shuffled_ci95"][0] > 0)
+            out[f"{T}@{k}"] = r
+    return out
+
+
+@torch.no_grad()
+def frames(model, feed, keys, dev):
+    z = []
+    for i in range(0, len(keys), 256):
+        x = feed.read(keys[i:i + 256], 1)
+        with torch.autocast("cuda", torch.bfloat16):
+            z.append(model.encode(x["tokens"][:, 0].to(dev)).float().cpu())
+    return torch.cat(z)
+
+
+def score_relation(model, feed, ar, dev, rng, hitp):
+    rp = loadj("relation_pairs.json")
+    P, Nn = rp["positives"], rp["negatives"]
+    ka = np.array([keyof(ar, p["a"]["store"], p["a"]["row"], p["a"]["body"]) for p in P], np.int64)
+    kp = np.array([keyof(ar, p["b"]["store"], p["b"]["row"], p["b"]["body"]) for p in P], np.int64)
+    kn = np.array([keyof(ar, p["b"]["store"], p["b"]["row"], p["b"]["body"]) for p in Nn], np.int64)
+    za, zp, zn = frames(model, feed, ka, dev), frames(model, feed, kp, dev), frames(model, feed, kn, dev)
+    g = np.array([f"{p['a']['store']}#{p['a']['body']}" for p in P])
+    out = {"triplets": len(P)}
+    for nm, f in (("place", model.place), ("full", lambda z: z), ("view_block", lambda z: z[..., :model.v])):
+        dp, dn = (f(za) - f(zp)).pow(2).mean(-1).numpy(), (f(za) - f(zn)).pow(2).mean(-1).numpy()
+        w = lambda i: float((dp[i] < dn[i]).mean())
+        out[nm] = {"win": round(w(np.arange(len(dp))), 4), "ci95": boot(g, w, rng)}
+    out["pass_80"] = bool(out["place"]["win"] >= 0.80)
+    co = loadj("camera_only.json")
+    ch = co["chunks"] + co["pad_stream"]
+    out["camera_only_n"] = len(ch)
+    if ch and hitp:
+        ks = np.array([keyof(ar, c["store"], c["start_row"], c["body"]) for c in ch], np.int64)
+        ke = np.array([keyof(ar, c["store"], c["end_row"], c["body"]) for c in ch], np.int64)
+        zs, ze = model.place(frames(model, feed, ks, dev)), model.place(frames(model, feed, ke, dev))
+        goals = model.place(zn)
+        hit = lambda z: torch.sigmoid(hitp["a"] * (z[:, None] - goals[None]).pow(2).mean(-1) + hitp["b"]) >= hitp["level"]
+        new = hit(ze) & ~hit(zs)
+        out["camera_only_false_arrival_rate"] = round(float(new.float().mean()), 5)
+        out["camera_only_self_arrival"] = round(float((torch.sigmoid(hitp["a"] * (ze - zs).pow(2).mean(-1) + hitp["b"]) >= hitp["level"]).float().mean()), 4)
+        out["camera_only_pass_5pct"] = bool(out["camera_only_false_arrival_rate"] <= 0.05)
+        out["camera_only_note"] = "false arrival = a look-alike wrong-place goal (the 2,000 negatives) judged reached at the chunk end but not at its start; n chunks is small"
+    return out
+
+
+def collapse(z):
+    f = z.flatten(0, 1).float()
+    f = f[torch.randperm(len(f))[:20000]]
+    s = torch.linalg.svdvals(f - f.mean(0))
+    p = s / s.sum()
+    return {"dim_std_mean": round(float(f.std(0).mean()), 4), "dim_std_min": round(float(f.std(0).min()), 4), "effective_rank": round(float(torch.exp(-(p * p.clamp_min(1e-12).log()).sum())), 1), "dims": f.shape[1]}
 
 
 def main():
@@ -85,62 +235,63 @@ def main():
     ap.add_argument("--device", default="cuda:1")
     ap.add_argument("--seed", type=int, default=12345)
     ap.add_argument("--n", type=int, default=N)
+    ap.add_argument("--neg", type=int, default=6000)
     a = ap.parse_args()
     dev, rng, t0 = torch.device(a.device), np.random.default_rng(a.seed), time.time()
+    torch.manual_seed(a.seed)
     st = torch.load(a.ckpt, map_location="cpu", weights_only=False)
-    model = Learner.build(st, None, a.device).model.eval()
+    lr = Learner.build(st, None, a.device)
+    model = lr.model.eval()
     ar = Archive(stores(), seed=a.seed)
     feed = Feed(ar, HIST)
-    res = {"ckpt": a.ckpt, "step": st.get("step"), "block": model.k, "split": "Archive held bodies (b % 6 == 5)", "horizons": HORIZONS, "hist": HIST}
+    hitp = lr.calibrate(feed.sample(32, 50))
+    model.eval()
+    res = {"ckpt": a.ckpt, "step": st.get("step"), "split": "Archive held bodies (b % 6 == 5) of every clean store", "horizons": HORIZONS, "hist": HIST, "view_dims": model.v}
     W = feed.keys(a.n, L, "held", np.zeros(a.n, bool))
-    zw, pw = embed(model, feed, W, dev)
+    w = embed(model, feed, W, dev)
     gw = [f"{ar.runs[s].root.parent.name}/{b}" for s, _, b in W]
-    pred, decoy = {}, {}
-    for h in HORIZONS:
-        tgt = zw[:, HIST - 1 + h]
-        em = (predict(model, zw, pw, h, dev) - tgt).pow(2).mean(-1).numpy()
-        ep = (zw[:, HIST - 1] - tgt).pow(2).mean(-1).numpy()
+    res["collapse"] = collapse(w["z"])
+    pred = {}
+    for h in (1,) + HORIZONS:
+        tgt = w["z"][:, HIST - 1 + h]
+        zh = predict(model, w["z"], w["pad"], h, dev)
+        em, ep = (zh - tgt).pow(2).mean(-1).numpy(), (w["z"][:, HIST - 1] - tgt).pow(2).mean(-1).numpy()
+        pl = (model.place(zh) - model.place(tgt)).pow(2).mean(-1).numpy()
         red = lambda i: 1 - em[i].mean() / ep[i].mean()
-        r0 = red(np.arange(len(em)))
-        pred[h] = {"n": len(em), "bodies": len(set(gw)), "model_err": round(float(em.mean()), 5), "persist_err": round(float(ep.mean()), 5), "reduction": round(float(r0), 4), "ci95": boot(gw, red, rng), "pass": bool(r0 >= 0.20)}
-        noc = ~(pw[:, HIST - 1:HIST - 1 + h, 1 + CAM[0]:2 + CAM[-1]] > 0).any(-1).any(-1).numpy()
-        zz, pp, g = zw[noc], pw[noc], tgt[noc]
-        cost = lambda p: (predict(model, zz, p, h, dev) - g).pow(2).sum(-1).numpy()
-        stat = pp.clone()
-        stat[:, HIST - 1:] = torch.tensor(NEUTRAL)
-        cs, cl = cost(stat), cost(pp)
-        decoy[h] = {"n": int(noc.sum()), "stationary": round(float(cs.mean()), 4), "logged": round(float(cl.mean()), 4)}
-        ok = True
-        for j, name in zip(CAM, ("C_LEFT", "C_RIGHT", "C_UP", "C_DOWN")):
-            cp = stat.clone()
-            cp[:, HIST - 1:HIST - 1 + h, 1 + j] = 1
-            c = cost(cp)
-            decoy[h][name] = {"mean": round(float(c.mean()), 4), "reduction_vs_stationary": round(float(1 - c.mean() / cs.mean()), 4), "frac_below_stationary": round(float((c < cs).mean()), 4)}
-            ok &= bool(c.mean() >= cs.mean())
-        decoy[h]["pass"] = ok
-    res["prediction"], res["decoy"] = pred, decoy
+        pred[h] = {"n": len(em), "model_err": round(float(em.mean()), 5), "persist_err": round(float(ep.mean()), 5), "reduction": round(float(red(np.arange(len(em)))), 4), "ci95": boot(gw, red, rng), "place_err": round(float(pl.mean()), 5)}
+    res["prediction_vs_persistence"] = pred
+    with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
+        zz = w["z"][:, :HIST].to(dev)
+        lg = model.inverse(zz[:, :-model.m], zz[:, model.m:]).float()
+        tg = model.targets(w["pad"][:, :HIST].to(dev), lg.shape[1])
+    st_t = tg[..., 0].flatten()
+    res["inverse_dynamics"] = {"stick_acc": round(float((lg[..., :25].argmax(-1) == tg[..., 0]).float().mean()), 4), "stick_majority": round(float((st_t == st_t.mode().values).float().mean()), 4),
+                               "btn_acc": round(float(((lg[..., 25:] > 0).long() == tg[..., 1:]).float().mean()), 4), "btn_all_zero": round(float((tg[..., 1:] == 0).float().mean()), 4)}
     X = xp_items(ar, rng)[:a.n]
-    res["n_xp"] = len(X)
     kx = np.array([(s, t, b) for s, t, b, *_ in X], np.int64).reshape(-1, 3)
     ka = np.array([(s, t2, b2) for s, _, _, _, t2, b2 in X], np.int64).reshape(-1, 3)
-    zx, px = embed(model, feed, kx, dev)
-    alt = torch.cat([feed.read(ka[i:i + 64], L)[1] for i in range(0, len(ka), 64)])
+    x = embed(model, feed, kx, dev)
+    alt = torch.cat([feed.read(ka[i:i + 64], L)["pad"] for i in range(0, len(ka), 64)])
     gx = [f"{ar.runs[s].root.parent.name}/{b}" for s, _, b in kx]
-    disc = {}
+    btn = np.array([bool((x["pad"][i, HIST - 1:HIST - 1 + it[3], 1:] > 0).any()) for i, it in enumerate(X)])
+    disc = {"n": len(X), "bodies": len(set(gx)), "xp_len_median": float(np.median([it[3] for it in X])) if X else None, "with_buttons": int(btn.sum())}
     for h in HORIZONS:
-        tgt = zx[:, HIST - 1 + h]
-        ee = (predict(model, zx, px, h, dev) - tgt).pow(2).sum(-1).numpy()
-        sh = px.clone()
+        tgt = x["z"][:, HIST - 1 + h]
+        sh = x["pad"].clone()
         for i, it in enumerate(X):
             n = min(it[3], h)
             sh[i, HIST - 1:HIST - 1 + n] = alt[i, HIST - 1:HIST - 1 + n]
-        es = (predict(model, zx, sh, h, dev) - tgt).pow(2).sum(-1).numpy()
+        ze, zs = predict(model, x["z"], x["pad"], h, dev), predict(model, x["z"], sh, h, dev)
+        ee, es = (ze - tgt).pow(2).sum(-1).numpy(), (zs - tgt).pow(2).sum(-1).numpy()
         A = auc(ee, es)
         ci = boot(gx, lambda i: auc(ee[i], es[i]), rng)
-        disc[h] = {"n": len(ee), "bodies": len(set(gx)), "auc": round(A, 4), "ci95": ci, "identical_pads": round(float((sh == px).all(-1).all(-1).float().mean()), 4), "pass": bool(A >= 0.65 and ci[0] > 0.55)}
-    res["discrimination"] = disc
-    res["xp_len_median"] = float(np.median([it[3] for it in X])) if X else None
-    res["pass"] = {"prediction": all(v["pass"] for v in pred.values()), "discrimination": all(v["pass"] for v in disc.values()), "decoy": all(v["pass"] for v in decoy.values())}
+        disc[h] = {"auc": round(A, 4), "ci95": ci, "auc_with_buttons": round(auc(ee[btn], es[btn]), 4) if btn.any() else None, "auc_stick_only": round(auc(ee[~btn], es[~btn]), 4) if (~btn).any() else None,
+                   "auc_place_latent": round(auc((model.place(ze) - model.place(tgt)).pow(2).sum(-1).numpy(), (model.place(zs) - model.place(tgt)).pow(2).sum(-1).numpy()), 4),
+                   "identical_pads": round(float((sh == x["pad"]).all(-1).all(-1).float().mean()), 4), "pass": bool(A >= 0.65 and ci[0] > 0.55)}
+    res["ii_xp_discrimination"] = disc
+    res["iii_events"] = score_events(model, feed, ar, dev, rng, a.neg)
+    res["hit_calibration"] = hitp
+    res["i_relation"] = score_relation(model, feed, ar, dev, rng, hitp)
     res["sec"] = round(time.time() - t0, 1)
     json.dump(res, open(a.out, "w"), indent=1)
     print(json.dumps(res, indent=1), flush=True)
