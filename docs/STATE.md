@@ -3,6 +3,17 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 18:59: v3 / v3b / v2 offline at one hour (B; held-out bodies; retrieval ceiling 41 u)
+Relation triplets, single frame: v3 15.2% [13.3, 17.3], v3b 11.7%, v2 10.5%; within-scene with ties failing v3 13.7%;
+moment-pooled 29.5 / 27.6 / 25.5%; the recurrent SLOW STATE 45.6% (v3) and 47.4% (v3b): the only part that moves the number,
+still far from 80%; the starved invariance adds ~3 points to single frames, nothing to the slow state, and costs ~5 points of XP
+discrimination at 20 ticks. Slow-state 50-tick XP ranking 0.49-0.52: the slow predictor does not discriminate actions yet. Fast
+XP AUC unchanged (0.84 / 0.73-0.77 / 0.55-0.59). Steer metric (Spearman of latent distance to a goal's exemplar moments vs
+telemetry distance to its centre, 3,000 held-out frames per goal): the stake +0.38 to +0.41 in all three (a visible landmark);
+the red-coin mound -0.28 to -0.39, the platform pit -0.19 to -0.30, the lift ledge -0.17 to -0.25, the enclosure ~0: for those
+the latent distance GROWS as the body approaches, the exemplar views resemble far-away views. Coin rise still no gain over
+state-only. v4's precompute (residual ground motion) waits for the 19:30 behavioural read and a free GPU.
+
 ## 2026-10-24 18:34: Astra round 17 folded (runs/s5/STAR.md 18:35): routes by recall first (40%), raw-pad metric rejected (5%)
 Builder F builds couch/agent/recall.py on s5-recall: retrieval localisation over the archive, directed temporal + guarded mutual-
 kNN edges, reverse Dijkstra per goal, subgoal frames for encode_goal, offline test on held-out bodies vs shuffled-links and
