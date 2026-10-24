@@ -29,7 +29,7 @@ ONTOP = "standing ON TOP of the named object, feet on its top surface"
 CHECK = {"type": "object", "properties": {"yes": {"type": "boolean"}, "object": {"type": "string", "maxLength": 160}}, "required": ["yes", "object"], "additionalProperties": False}
 MINBOX = (8.0, 16.0, 320, 240)
 SHOTS, OFFSETS, LEAD, RING = (0, 3, 6, 10, 20), (0, 3, 6, 10), 6, 32
-ENEMY, CALM, STEP, NEARH, BACKH, BACKT, OVER, KEEP, SURE = 2, 5, 1.0, 2.0, 3.0, 15, 0.5, 30, 0.3
+ENEMY, CALM, STEP, NEARH, TALL, BACKH, BACKT, OVER, KEEP, SURE = 2, 5, 1.0, 2.0, 0.9, 3.0, 15, 0.5, 30, 0.3
 VERIFY, RADIUS, KNOW, SAME, BLIND, EVERY, HOLDCAP, PAD, AIR = 2, 6.0, 0.85, 0.85, 2, 300, 300, 4, 2
 RESCORE, FIND, SPELL, REFIRE, GROW = 10, 20, 100, 30, 2.5
 
@@ -118,7 +118,7 @@ class Loop:
         self.yes, self.no, self.came, self.was = [set() for _ in range(n)], [set() for _ in range(n)], [set() for _ in range(n)], [(False, False)] * n
         self.wins, self.ins, self.confirmed = [collections.Counter() for _ in range(n)], np.zeros(n, bool), np.zeros(n, bool)
         self.queue, self.wait, self.marks, self.counts, self.mem, self.tick = [], {}, [], collections.Counter(), [], 0
-        self.pscore, self.cbox, self.found, self.fat, self.famat, self.fired = [{} for _ in range(n)], [{} for _ in range(n)], [], z(-10 ** 9), z(-10 ** 9), z(-10 ** 9)
+        self.pscore, self.cbox, self.found, self.fat, self.famat, self.fired, self.farat = [{} for _ in range(n)], [{} for _ in range(n)], [], z(-10 ** 9), z(-10 ** 9), z(-10 ** 9), z(-10 ** 9)
         state = self.run / "loop" / "state.json"
         if state.exists():
             self.mem = [[np.array(x, np.float32), bool(ok), int(k)] for x, ok, k in json.loads(state.read_text()).get("mem", [])]
@@ -302,10 +302,15 @@ class Loop:
                     pads = self.steered(w, ptr, None if p is None else np.subtract(aim(b, w["on"]), p))
                     if reach and pads is not None:
                         fams[i], fg = family(pads, self.factors), gap(a, b)
-                    if pads is not None and a is not None and gap(a, b) <= NEARH * ah and out[i][0] != "back" and not airborne and tick - self.fired[i] >= REFIRE and ptr.busy[i] <= tick:
-                        self.fired[i] = tick
-                        ptr.program(runs, i, pads, "fires")
-                        self.log(i, "fire", wid=w["id"], gap=round(float(gap(a, b) / ah), 2), cycles=int(w["cycles"]))
+                    if pads is not None and a is not None and gap(a, b) <= NEARH * ah:
+                        r = float(b[3] / ah)
+                        if r < TALL and tick - self.farat[i] >= SPELL:
+                            self.farat[i] = tick
+                            self.log(i, "far", wid=w["id"], gap=round(float(gap(a, b) / ah), 2), ratio=round(r, 2))
+                        if r >= TALL and out[i][0] != "back" and not airborne and tick - self.fired[i] >= REFIRE and ptr.busy[i] <= tick:
+                            self.fired[i] = tick
+                            ptr.program(runs, i, pads, "fires")
+                            self.log(i, "fire", wid=w["id"], gap=round(float(gap(a, b) / ah), 2), ratio=round(r, 2), cycles=int(w["cycles"]))
                 if stable and reach and a is not None:
                     on, side = contact(a, feet, ground, b, w["on"])[0], contact(a, feet, ground, b, "side")[0]
                     why = ("arrive" if key not in self.came[i] else None) if not ok else "landing" if landed and gap(a, b) <= NEARH * ah else "on" if on and not self.was[i][0] else "contact" if side and not self.was[i][1] else "hit" if hurt[i] else None

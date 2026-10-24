@@ -588,6 +588,20 @@ def test_no_firing_while_backing_off_airborne_far_or_unconfirmed(tmp_path):
             assert all(fm is not None for t, _, fm in outs if t >= 2)
 
 
+def test_a_confirmed_target_near_on_screen_but_half_the_avatars_height_is_far_in_depth_logs_far_and_never_fires_while_one_1_2_tall_fires_with_its_ratio(tmp_path):
+    for h in (12.0, 28.8):
+        d = tmp_path / str(h)
+        d.mkdir()
+        loop, ptr = Loop(d, 1, chain(d), Judge(landed), FACTORS), Ptr(chain(d))
+        loop.yes[0].add((1, 0))
+        run(loop, 250, ptr=ptr, post=[3, 3, 154, 118, 20, h, 0, 0, 0, 0.3, 1])
+        far = [(r["env"], r["tick"], r["wid"], r["gap"], r["ratio"]) for r in map(json.loads, open(d / "loop" / "log.jsonl")) if r["kind"] == "far"]
+        if h < 24:
+            assert far == [(0, t, "base", 1.25, 0.5) for t in (2, 102, 202)] and fires(d) == [] and ptr.fired == []
+        else:
+            assert far == [] and [(r["tick"], r["gap"], r["ratio"]) for r in fires(d)] == [(t, 1.25, 1.2) for t in range(2, 250, 30)] and len(ptr.fired) == 9
+
+
 def test_toward_rows_point_at_the_targets_aim_point_and_the_rest_are_unchanged(tmp_path):
     from couch.agent.chain import compiled
     from couch.agent.player import looped
