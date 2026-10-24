@@ -11,7 +11,6 @@ import numpy as np
 HARM = ("hit", "death", "fall", "drown")
 OUTCOMES = HARM + ("success", "attempt", "arrival")
 AUTHORS = ("thinker", "judge")
-LABELS = ("place", "note", "outcome", "traversal", "goal")
 
 
 def _merge_key(e):
@@ -353,6 +352,8 @@ class Map:
         names = [x for n in names for x in (n if isinstance(n, list) else [n])]
         if any(arm_of(x) != self.arm for x in names):
             raise ValueError(f"{names} not in arm {self.arm}")
+        if (kind == "outcome" and e["outcome"] not in OUTCOMES) or (kind == "place" and e["author"] not in AUTHORS):
+            raise ValueError(f"bad {kind}: outcome in {OUTCOMES}, author in {AUTHORS}")
         if kind == "keyframe" and (obs is None or digest([obs[k] for k in sorted(obs)]) != e["digest"]):
             raise ValueError("keyframe without its observations")
         k = self.key(e)
