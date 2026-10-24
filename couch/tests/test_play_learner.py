@@ -58,7 +58,7 @@ class Hud:
 
     def __call__(self, frames, fr, tok, d):
         n, self.t = len(frames), self.t + 1
-        return np.tile(np.array([1, 4, 0, 0], np.int16), (n, 1)), np.ones(n, np.uint8), np.zeros((n, 4), np.int16), (np.arange(n) == 2) & (self.t == 20)
+        return np.tile(np.array([1, 4, 0, 0], np.int16), (n, 1)), np.ones(n, np.uint8), np.zeros((n, 4), np.int16), (np.arange(n) == 2) & (self.t == 21)
 
     def once(self, frames, fr, tok):
         return np.tile(np.array([1, 4, 0, 0], np.int16), (len(frames), 1))

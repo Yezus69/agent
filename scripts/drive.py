@@ -129,7 +129,7 @@ def learn(a, env, run, cfg, buttons):
         kw = ({"plan_hz": a.stub_plan} if stub else {}) | ({"train_device": a.learner_dev} if a.learner_dev else {})
         agent = mod.load(str(own) if a.resume and own.exists() else a.learner, n=a.envs, factors=env.factors, device=dev, **kw)
         store = Store(run / "store", a.envs, env.factors, extra=True)
-        sets = [json.loads(Path(p).read_text()) for x in a.goal_sets.split(",") if x for p in (sorted(Path(x).glob("*.json")) if Path(x).is_dir() else [Path(x)])]
+        sets = [g for x in a.goal_sets.split(",") if x for p in (sorted(Path(x).glob("*.json")) if Path(x).is_dir() else [Path(x)]) if isinstance(g := json.loads(p.read_text()), dict) and "exemplars" in g and "name" in g]
         lib = Library(Keys(run, a.envs), sets, a.runs_root, a.seed)
         thinker = None
         if a.point:

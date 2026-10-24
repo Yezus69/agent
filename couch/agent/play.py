@@ -1269,6 +1269,13 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
                 with open(store.root / "commands.jsonl", "a") as fh:
                     fh.write(json.dumps({"body": int(i), "row": base + tick + 1 - tick0, "deadline": int(gdl[i]), "goal": archived(ref), "tick": tick, "source": gsrc[i], "name": gname[i]}) + "\n")
 
+    zero = np.zeros((n, *env.frame_hw, 3), np.uint8)
+    with torch.no_grad():
+        zt, zf = tokens.encode(eyes(zero)[0]), torch.from_numpy(zero).to(dev)
+        thumbs(zf)
+        hud(zero, zf, zt, np.ones(n, bool))
+        if foot is not None:
+            foot(zt[:, None].repeat(1, 3, 1, 1, 1), zf)
     frames = env.step(pads).copy()
     d, t_obs, t0 = env.dones(), time.perf_counter_ns(), time.time()
     last = snapped = t0
