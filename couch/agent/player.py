@@ -585,10 +585,31 @@ GOAL = ("You are playing this game yourself, for the first time, the way a perso
         "worked (yes, no, partly, unclear). goal: a keyframe id exactly as written on the sheet, or none to let this body explore. for: body (this body) or all "
         "(every exploring body, up to the cap). deadline: ticks. name: a few words naming the goal place or thing as it looks on the screen. expect: what the "
         "screen shows when it is reached. note: a sentence ONLY when you learned something durable about this game worth keeping in the NOTEBOOK, else an empty "
-        "string. keep_frame: true when the NOW frame shows a place or thing worth remembering with the note. Answer JSON only.")
+        "string. keep_frame: true when the NOW frame shows a place or thing worth remembering with the note. try: an experiment for the body to run while it holds "
+        "the goal, or null: ordered segments, each a stick (none; toward the point you mark on the goal frame; or angle, in degrees relative to the camera, 0 away "
+        "from the camera, 90 right), a tilt, the buttons held during the segment and a duration range in ticks; point: [x, y] on the goal frame in 0-1000, or null. The "
+        "body samples the durations and starts attempts more often the closer it is to the goal (about one every 6 s at the goal, one every 60 s far from it); "
+        "every attempt is filmed for you. Answer JSON only.")
 GOALS = {"type": "object", "properties": {"worked": {"type": "string", "enum": ["yes", "no", "partly", "unclear"]}, "where": {"type": "string"}, "goal": {"type": "string"}, "for": {"type": "string", "enum": ["body", "all"]},
                                          "deadline": {"type": "integer"}, "name": {"type": "string"}, "expect": {"type": "string"}, "note": {"type": "string"}, "keep_frame": {"type": "boolean"}},
          "required": ["worked", "where", "goal", "for", "deadline", "name", "expect", "note", "keep_frame"], "additionalProperties": False}
+
+
+def goals_schema(buttons):
+    seg = {"type": "object", "properties": {"stick": {"type": "string", "enum": ["none", "toward", "angle"]}, "angle": {"type": "number"}, "tilt": {"type": "string", "enum": list(TILTS)},
+                                           "buttons": {"type": "array", "items": {"type": "string", "enum": list(buttons)}}, "ticks_min": {"type": "integer"}, "ticks_max": {"type": "integer"}},
+           "required": ["stick", "angle", "tilt", "buttons", "ticks_min", "ticks_max"], "additionalProperties": False}
+    fam = {"type": ["object", "null"], "properties": {"segments": {"type": "array", "items": seg, "minItems": 1, "maxItems": 8}, "point": {"type": ["array", "null"], "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}},
+           "required": ["segments", "point"], "additionalProperties": False}
+    return GOALS | {"properties": GOALS["properties"] | {"try": fam}, "required": GOALS["required"] + ["try"]}
+
+
+def family(t):
+    if not isinstance(t, dict) or not t.get("segments"):
+        return None
+    segs = [{"stick": float(s.get("angle", 0)) if s.get("stick") == "angle" else s.get("stick", "none"), "tilt": s.get("tilt", "full"), "buttons": list(s.get("buttons") or []),
+             "ticks": [max(1, int(s.get("ticks_min", 1))), max(1, int(s.get("ticks_max", s.get("ticks_min", 1))))]} for s in t["segments"][:8]]
+    return {"segments": segs, "point": t.get("point") if isinstance(t.get("point"), list) and len(t["point"]) == 2 else None}
 
 
 def hindsight(record, t, hz=10.0):
@@ -597,9 +618,9 @@ def hindsight(record, t, hz=10.0):
 
 
 class Commander(Player):
-    def __init__(self, s2, brief, n, notebook, library, hw=(240, 320), every=300, gap=50, effort="low", reflect=600.0, hz=10.0, models=(("gpt-6.1-sol", 95), ("gpt-6-luna", 99)), reflector=None, writer=None, lanes=(), limit=600):
+    def __init__(self, s2, brief, n, notebook, library, hw=(240, 320), every=300, gap=50, effort="low", reflect=600.0, hz=10.0, models=(("gpt-6.1-sol", 95), ("gpt-6-luna", 99)), reflector=None, writer=None, lanes=(), limit=600, buttons=()):
         super().__init__(s2, brief, n, (), [1], notebook, hw, every=every, gap=gap, effort=effort, reflect=reflect, hz=hz, models=models, reflector=reflector, writer=writer, lanes=lanes)
-        self.lib, self.limit, self.schema = library, limit, GOALS
+        self.lib, self.limit, self.schema = library, limit, goals_schema(buttons)
         self.ring, self.shown, self.record = [collections.deque(maxlen=16) for _ in range(n)], [()] * n, collections.deque(maxlen=12)
         self.commands, self.invalid = 0, 0
 
@@ -666,7 +687,7 @@ class Commander(Player):
             return None
         self.commands += 1
         self.books[i].ledger.event(name, "tries")
-        return {"body": i if a.get("for") != "all" else "all", "goal": g, "deadline": dl, "name": name, "source": "thinker", "asked": int(t0), "from": i}
+        return {"body": i if a.get("for") != "all" else "all", "goal": g, "deadline": dl, "name": name, "source": "thinker", "asked": int(t0), "from": i} | ({"try": f} if (f := family(a.get("try"))) else {})
 
     def __call__(self, t, has, room):
         out = []

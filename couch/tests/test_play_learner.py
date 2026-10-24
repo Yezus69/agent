@@ -139,7 +139,8 @@ class S2:
         self.texts.append(text)
         ids = text.rsplit(": ", 1)[1].split(", ")
         f = Future()
-        f.set_result({"worked": "unclear", "where": "grass", "goal": ids[0], "for": "body", "deadline": 20, "name": "the spot", "expect": "", "note": "", "keep_frame": False})
+        f.set_result({"worked": "unclear", "where": "grass", "goal": ids[0], "for": "body", "deadline": 20, "name": "the spot", "expect": "", "note": "", "keep_frame": False,
+                      "try": {"segments": [{"stick": "angle", "angle": 90, "tilt": "full", "buttons": ["A"], "ticks_min": 2, "ticks_max": 4}], "point": None}})
         return f
 
     def meter(self):
@@ -161,6 +162,7 @@ def test_thinker_goal_protocol(tmp_path, monkeypatch):
     rows = [json.loads(line) for line in open(tmp_path / "goals.jsonl")]
     cmds, ends = [r for r in rows if r["kind"] == "command"], [r for r in rows if r["kind"] == "end"]
     assert cmds and all(r["source"] == "thinker" and r["deadline"] == 20 and r["name"] == "the spot" for r in cmds)
+    assert cmds[0]["try"] == {"segments": [{"stick": 90.0, "tilt": "full", "buttons": ["A"], "ticks": [2, 4]}], "point": None}
     assert {e["why"] for e in ends} <= {"deadline", "censored"} and any(e["why"] == "deadline" and e["ticks"] == 20 for e in ends)
     has = np.zeros((60, n), int)
     for c in cmds:

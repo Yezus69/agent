@@ -113,7 +113,7 @@ class Hud:
 
 
 def learn(a, env, run, cfg, buttons):
-    from couch.agent.motor import Foot, Store
+    from couch.agent.motor import Flow, Foot, Store
     from couch.agent.play import Keys, Library, live
     from couch.agent.player import Commander, Notebook
     from couch.agent.replay import Tokens
@@ -124,6 +124,8 @@ def learn(a, env, run, cfg, buttons):
         tokens.load_state_dict({k[7:]: v for k, v in torch.load(a.tokens, map_location="cpu", weights_only=False)["net"].items() if k.startswith("tokens.")})
         foot = Foot().to(dev).eval()
         foot.load_state_dict(torch.load(f"{a.heads}/foot/foot_head.pt", map_location=dev))
+        flow = Flow(env.factors).to(dev).eval()
+        flow.load_state_dict(torch.load(f"{a.heads}/flow/flow_head.pt", map_location=dev))
         stub, own = a.learner in ("stub", "random"), run / "learner.pt"
         mod = importlib.import_module("couch.agent.stub_learner" if stub else a.learner_module)
         kw = ({"plan_hz": a.stub_plan} if stub else {}) | ({"train_device": a.learner_dev} if a.learner_dev else {})
@@ -139,9 +141,9 @@ def learn(a, env, run, cfg, buttons):
                 other = "gpt-6-luna" if a.model == "gpt-6.1-sol" else "gpt-6.1-sol"
                 s2, models = S2(model=a.model, effort=a.effort, workers=a.envs + 2, timeout=120.0, log=str(run / "s2_raw.jsonl"), max_weekly=99, base=BASE, tier=a.tier or None, limit=a.inflight), ((a.model, a.weekly), (other, 99))
             thinker = Commander(s2, cfg["brief"].strip(), a.envs, Notebook(a.notebook or run / "notebook"), lib, env.frame_hw, every=a.every, gap=a.gap, effort=a.effort, reflect=a.reflect, hz=a.hz or 10.0, models=models,
-                                reflector=(a.reflector, 99) if a.thinker != "local" else None, lanes=[m for m in a.lanes.split(",") if m] if a.thinker != "local" else (), limit=a.horizon)
+                                reflector=(a.reflector, 99) if a.thinker != "local" else None, lanes=[m for m in a.lanes.split(",") if m] if a.thinker != "local" else (), limit=a.horizon, buttons=buttons)
         out = live(env, run, a.minutes, tokens, agent, Hud(a.reader, a.harm, a.envs, dev), foot, store, thinker, lib, seed=a.seed, film=a.film, hz=0.0 if a.rt else a.hz, watch=route, horizon=a.horizon, share=a.share,
-                   tick0=route.t, save=own, learn=not a.frozen, device=a.device)
+                   tick0=route.t, save=own, learn=not a.frozen, device=a.device, flow=flow)
         if thinker is not None:
             earlier = json.loads((run / "answers.json").read_text()) if (run / "answers.json").exists() else []
             json.dump(earlier + thinker.answers, open(run / "answers.json", "w"), default=str)

@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from couch.agent import atlas_view
 from couch.agent.map3d import Map
-from couch.agent.player import program, schema as pschema
+from couch.agent.player import family, goals_schema, program, schema as pschema
 from couch.agent.scorer import ROW
 from couch.configs import load
 
@@ -648,12 +648,16 @@ GTASK = ("REVIEW THE GOALS YOU GAVE YOUR BODIES. Your hands are a learned contro
          "goal sense fired (it can be wrong), deadline means not reached in time, death means the life ended first. Choose goals that move toward the game's "
          "objective and that the hands can learn to reach: repeat goals they nearly reach, drop goals that keep failing, and spread goals over places worth "
          "practising. goals: up to {n} entries, each env (a body number, or -1 for every exploring body), goal (a keyframe id exactly as on the sheet), deadline "
-         "(ticks), name (a few words naming the goal as it looks on the screen) and note (one line for yourself: why). rationale: one paragraph. Answer JSON only.")
+         "(ticks), name (a few words naming the goal as it looks on the screen), note (one line for yourself: why) and try (null, or an experiment the body runs "
+         "while it holds the goal: ordered segments of stick none / toward the point you mark on the goal frame / an angle in degrees relative to the camera, a tilt, "
+         "the buttons held and a duration range in ticks, plus point [x, y] on the goal frame in 0-1000 or null; attempts start more often the closer the body is "
+         "to the goal, and each is filmed). A goal already held with a new try changes only the experiment. rationale: one paragraph. Answer JSON only.")
 
 
 def goal_shape(n):
-    g = {"type": "object", "properties": {"env": {"type": "integer"}, "goal": {"type": "string"}, "deadline": {"type": "integer"}, "name": {"type": "string"}, "note": {"type": "string"}},
-         "required": ["env", "goal", "deadline", "name", "note"], "additionalProperties": False}
+    fam = goals_schema(BUTTONS)["properties"]["try"]
+    g = {"type": "object", "properties": {"env": {"type": "integer"}, "goal": {"type": "string"}, "deadline": {"type": "integer"}, "name": {"type": "string"}, "note": {"type": "string"}, "try": fam},
+         "required": ["env", "goal", "deadline", "name", "note", "try"], "additionalProperties": False}
     return {"type": "object", "properties": {"goals": {"type": "array", "items": g, "maxItems": n}, "rationale": {"type": "string"}}, "required": ["goals", "rationale"], "additionalProperties": False}
 
 
@@ -720,7 +724,7 @@ def goal_reflect(a):
         if gid not in ids or not isinstance(env, int) or not -1 <= env < n:
             bad.append(g)
             continue
-        good.append({"body": "all" if env < 0 else env, "goal": gid, "deadline": int(min(a.limit, max(10, int(g.get("deadline") or a.limit)))), "name": str(g.get("name", ""))[:80], "source": "route", "note": str(g.get("note", ""))[:200], "v": v})
+        good.append({"body": "all" if env < 0 else env, "goal": gid, "deadline": int(min(a.limit, max(10, int(g.get("deadline") or a.limit)))), "name": str(g.get("name", ""))[:80], "source": "route", "note": str(g.get("note", ""))[:200], "v": v} | ({"try": f} if (f := family(g.get("try"))) else {}))
     with open(run / "commands.jsonl", "a") as fh:
         fh.write("".join(json.dumps(c) + "\n" for c in good))
     (vdir / "answer.json").write_text(json.dumps({"model": model, "answer": ans, "commands": good, "rejected": bad}, indent=1))
