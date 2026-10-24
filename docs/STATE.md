@@ -3,6 +3,13 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## MORNING 2026-10-24 07:30: M-1 failed (dense map); the sparse own-view memory is the usable piece (runs/s5/map/M1.md, STEPBACK.md 07:30)
+Dense map of every own view: course per-visit precision 0.886 at recall 0.72 at 300 u (0.974 at 600 u), castle 0.40 (look-alike
+merges), path times unranked; module + gate merged (couch/agent/map.py, scripts/map_gate.py) for the next iteration. The sparse
+memory (own confirmed views of a place, G-A2: 0.95 at 0.59) is what passed. Next: own-recognition ARRIVAL replacing the phrase
+judge's per-visit authority (the judge anchors once), gated by replay on held-out runs with own-derived thresholds, then one run
+own-arrival vs judge-arrival with frozen hands and a shuffled-memory control (ARRIVAL_PLAN.md). Gate replay started 07:35.
+
 ## MORNING 2026-10-24 06:10: plan of record = the agent's own-experience map (runs/s5/MAP_PLAN.md, Astra rounds 1-3)
 All five overnight measurements are in (STEPBACK.md, FAILED.md): own-view recognition localises the agent (0.95 precision at 0.59
 recall per remembered view over whole trajectories); the chain's ids and judged arrivals are the corrupted map; a far time-to-place
