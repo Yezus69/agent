@@ -54,9 +54,11 @@ class Tokens:
 
 
 class Hud:
+    back, t = 3, -1
+
     def __call__(self, frames, fr, tok, d):
-        n = len(frames)
-        return np.tile(np.array([1, 4, 0, 0], np.int16), (n, 1)), np.ones(n, np.uint8), np.zeros((n, 4), np.int16), np.zeros(n, bool)
+        n, self.t = len(frames), self.t + 1
+        return np.tile(np.array([1, 4, 0, 0], np.int16), (n, 1)), np.ones(n, np.uint8), np.zeros((n, 4), np.int16), (np.arange(n) == 2) & (self.t == 20)
 
     def once(self, frames, fr, tok):
         return np.tile(np.array([1, 4, 0, 0], np.int16), (len(frames), 1))
@@ -97,7 +99,7 @@ def test_learner_loop_goal_pad_and_store(tmp_path, monkeypatch):
     n = 4
     env, agent = Env(tmp_path, n, 30), Agent(n, FACT, "cpu", 0)
     (tmp_path / "commands.jsonl").write_text(json.dumps({"tick": 5, "body": 1, "goal": "b0-0", "deadline": 8, "source": "script"}) + "\n")
-    store = stub.Columns(tmp_path / "store", n, FACT)
+    store = motor.Store(tmp_path / "store", n, FACT, extra=True)
     play.live(env, tmp_path, 1, Tokens(), agent, Hud(), Foot(), store, film=1, device="cpu")
     rows = [json.loads(line) for line in open(tmp_path / "goals.jsonl")]
     assert [(r["kind"], r["body"], r["tick"], r.get("why")) for r in rows] == [("command", 1, 5, None), ("end", 1, 13, "deadline")]
@@ -111,8 +113,13 @@ def test_learner_loop_goal_pad_and_store(tmp_path, monkeypatch):
     assert (sent[:, :, 1:].sum((0, 1)) > 0).all()
     pad, prob, ack, hud, thumb = (store.view(c) for c in ("pad", "prob", "ack", "hud", "thumb"))
     k = len(pad)
-    assert k == len(sent) - 1 and (pad == sent[:k]).all() and (ack["ok"] == 1).all() and (ack["act_ns"] >= ack["obs_ns"]).all()
-    assert thumb.shape == (k, n, 72, 96, 3) and (hud[..., 1] == 4).all()
+    assert k == len(sent) and (pad == sent).all() and (ack["ok"][:-1] == 1).all() and (ack["ok"][-1] == 0).all() and (ack["act_ns"] >= ack["obs_ns"]).all()
+    arch = [json.loads(line) for line in open(tmp_path / "store" / "commands.jsonl")]
+    assert arch == [{"body": 1, "row": 6, "deadline": 8, "goal": {"store": str(tmp_path / "store"), "row": 0, "body": 0}, "tick": 5, "source": "script", "name": ""}]
+    blob = (tmp_path / "store" / "thumb.dat").read_bytes()
+    flag = store.view("flag")
+    assert flag[17, 2] & 4 and (flag & 4).sum() == 4 and json.loads(open(tmp_path / "events.jsonl").readlines()[-1])["kind"] in ("death", "reset", "cut")
+    assert thumb.shape == (k, n, 2) and motor.unjpeg(blob, thumb[3, 2]).shape == (72, 96, 3) and (hud[..., 1] == 4).all()
     assert np.isfinite(prob).all() and (prob < 0).all()
 
 

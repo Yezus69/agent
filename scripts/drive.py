@@ -80,7 +80,7 @@ class Hud:
         spec.loader.exec_module(mod)
         self.net, self.reader = mod.load(harm, dev), Reader(reader, dev)
         self.ring = mod.Ring(self.net, n, dev)
-        self.stable, self.cand, self.same, self.risk, self.t = np.full(n, -1), np.full(n, -1), np.zeros(n, int), np.full(n, -10 ** 9), 0
+        self.stable, self.cand, self.same, self.risk, self.t, self.back = np.full(n, -1), np.full(n, -1), np.zeros(n, int), np.full(n, -10 ** 9), 0, 29
 
     @torch.no_grad()
     def read(self, frames, fr, band):
@@ -113,7 +113,7 @@ class Hud:
 
 
 def learn(a, env, run, cfg, buttons):
-    from couch.agent.motor import Foot, Store, layout
+    from couch.agent.motor import Foot, Store
     from couch.agent.play import Keys, Library, live
     from couch.agent.player import Commander, Notebook
     from couch.agent.replay import Tokens
@@ -128,11 +128,7 @@ def learn(a, env, run, cfg, buttons):
         mod = importlib.import_module("couch.agent.stub_learner" if stub else a.learner_module)
         kw = ({"plan_hz": a.stub_plan} if stub else {}) | ({"train_device": a.learner_dev} if a.learner_dev else {})
         agent = mod.load(str(own) if a.resume and own.exists() else a.learner, n=a.envs, factors=env.factors, device=dev, **kw)
-        if "thumb" in layout(env.factors):
-            store = Store(run / "store", a.envs, env.factors)
-        else:
-            from couch.agent.stub_learner import Columns
-            store = Columns(run / "store", a.envs, env.factors)
+        store = Store(run / "store", a.envs, env.factors, extra=True)
         sets = [json.loads(Path(p).read_text()) for x in a.goal_sets.split(",") if x for p in (sorted(Path(x).glob("*.json")) if Path(x).is_dir() else [Path(x)])]
         lib = Library(Keys(run, a.envs), sets, a.runs_root, a.seed)
         thinker = None

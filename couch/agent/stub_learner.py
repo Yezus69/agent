@@ -5,11 +5,6 @@ import time
 import numpy as np
 import torch
 
-from couch.agent.motor import Store
-from couch.agent.play import ACK, THUMB
-
-EXTRA = {"thumb": (np.uint8, (*THUMB, 3)), "hud": (np.int16, (4,)), "prob": (np.float32, ()), "ack": (ACK, ())}
-
 
 class Pad:
     def __init__(self, logits, factors, gen):
@@ -166,36 +161,3 @@ def load(path, n, factors, device="cuda", seed=0, plan_hz=0.0):
     if path not in (None, "", "stub", "random"):
         agent.load_state_dict(torch.load(path, map_location="cpu", weights_only=False))
     return agent
-
-
-class Columns(Store):
-    def __init__(self, root, n, factors, stride=1):
-        super().__init__(root, n, factors, stride)
-        self.extra = {}
-        for c, (dt, shape) in EXTRA.items():
-            size, f = n * np.dtype(dt).itemsize * int(np.prod(shape)), self.root / f"{c}.bin"
-            with open(f, "r+b" if f.exists() else "wb") as fh:
-                have = fh.seek(0, 2) // size
-                fh.truncate(min(have, self.rows) * size)
-                fh.write(np.zeros((max(0, self.rows - have)) * size, np.uint8).tobytes())
-            self.extra[c] = open(f, "ab")
-
-    def add(self, **cols):
-        for c, (dt, shape) in EXTRA.items():
-            x = np.zeros((self.n, *shape), dt) if c not in cols else np.asarray(cols[c], dt).reshape(self.n, *shape)
-            self.extra[c].write(np.ascontiguousarray(x).tobytes())
-            self.extra[c].flush()
-        super().add(**cols)
-
-    def view(self, c):
-        if c not in EXTRA:
-            return super().view(c)
-        dt, shape = EXTRA[c]
-        f = self.root / f"{c}.bin"
-        rows = f.stat().st_size // (self.n * np.dtype(dt).itemsize * int(np.prod(shape)))
-        return np.memmap(f, dt, "r", shape=(rows, self.n, *shape)) if rows else np.zeros((0, self.n, *shape), dt)
-
-    def close(self):
-        for f in self.extra.values():
-            f.close()
-        super().close()

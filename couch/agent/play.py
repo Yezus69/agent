@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 from couch.agent.chain import EX, EY
-from couch.agent.motor import ATTEMPT_OK, BACK, DEALT, DEATH, ENTRY, EXIT, FADE, HIT, MILESTONE
+from couch.agent.motor import ACK, ATTEMPT_OK, BACK, DEALT, DEATH, ENTRY, EXIT, FADE, HIT, MILESTONE, THUMB
 from couch.agent.novelty import jpeg
 from couch.agent.sense import HIT, outcome as cut
 from couch.agent.policy import counters, start_pad
@@ -21,8 +21,7 @@ from couch.agent.replay import store
 from couch.perception.encoder import Eyes
 
 PIECE, KEY = 9000, 600
-THUMB, EVERY, SHOW, MISS = (72, 96), 50, 24, 100.0
-ACK = np.dtype([("ok", "u1"), ("late", "u1"), ("obs_ns", "<i8"), ("act_ns", "<i8"), ("seq", "<i8")])
+EVERY, SHOW, MISS = 50, 24, 100.0
 
 
 def dump(path, **cols):
@@ -985,6 +984,11 @@ def drive(env, run, minutes, tokens, foot, flow, dyn, pointer=None, labels=None,
             if th is not None:
                 th.stop = True
         if store is not None:
+            if row is not None:
+                row["pad"] = row.pop("sampled")
+                pend.append(row)
+            for r in pend:
+                store.add(**r)
             store.close()
         for i in range(n):
             rec.close(i, {"ticks": int(tick), "censored": True})
@@ -1130,6 +1134,16 @@ class Library:
         return ids, sheet([(k, self.keys.get(k)) for k in ids])
 
 
+def rowof(store, body, tick):
+    store = Path(store)
+    if not (store / "meta.json").exists() or not (store / "tick.bin").exists():
+        return None
+    n = json.load(open(store / "meta.json"))["n"]
+    t = np.memmap(store / "tick.bin", np.int64, "r")
+    j = np.flatnonzero(t[:len(t) // n * n].reshape(-1, n)[:, body] == tick)
+    return int(j[0]) if len(j) else None
+
+
 def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=None, library=None, seed=0, film=4, hz=0.0, watch=None, horizon=600, share=0.5, tick0=0, save=None, snap=10.0, learn=True, device="cuda"):
     run, dev, n = Path(run), torch.device(device), env.n
     run.mkdir(parents=True, exist_ok=True)
@@ -1149,7 +1163,7 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
     stats, ftp, rtl, row, tok3, lastjump, lat, game = collections.Counter(), [], [], None, None, np.zeros(n), collections.defaultdict(list), {}
     cfile, queue, recent = run / "commands.jsonl", [], [collections.deque(maxlen=17) for _ in range(n)]
     cpos = int((run / "commands.pos").read_text()) if (run / "commands.pos").exists() else 0
-    tick = tick0
+    tick, base, pend, late_by = tick0, store.rows if store is not None else 0, collections.deque(), getattr(hud, "back", 0)
 
     def jlog(name, r):
         with open(run / name, "a") as fh:
@@ -1184,6 +1198,15 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
         got = [(t, b) for t, b in recent[j] if t == tick - lag] if 0 <= j < n else []
         return (unjpeg(got[0][1]), {"run": str(run), "body": j, "tick": int(got[0][0]), "lag": lag}) if got else (None, None)
 
+    def archived(ref):
+        if isinstance(ref, str) and ref.startswith("b") and "-" in ref:
+            ref = {"run": str(run), "body": int(ref[1:].split("-")[0]), "tick": int(ref.split("-")[1])}
+        if not isinstance(ref, dict) or "tick" not in ref:
+            return None
+        r = lib.where(ref["run"])
+        own = r.resolve() == run.resolve() and int(ref["tick"]) >= tick0
+        return {"store": str(r / "store"), "row": base + int(ref["tick"]) - tick0 if own else rowof(r / "store", int(ref["body"]), int(ref["tick"])), "body": int(ref["body"])}
+
     def command(cs):
         has, todo = (left > 0).cpu().numpy(), []
         for c in cs:
@@ -1217,6 +1240,9 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
             gdl[i], gname[i], gsrc[i] = int(left[i]), str(c.get("name", "")), str(c.get("source", "file"))
             stats["commands"] += 1
             jlog("goals.jsonl", {"kind": "command", "body": int(i), "tick": tick, "goal": gid[i], "ref": ref, "name": gname[i], "deadline": int(gdl[i]), "source": gsrc[i]} | {k: c[k] for k in ("shown", "trial", "asked", "from", "target") if k in c})
+            if store is not None:
+                with open(store.root / "commands.jsonl", "a") as fh:
+                    fh.write(json.dumps({"body": int(i), "row": base + tick + 1 - tick0, "deadline": int(gdl[i]), "goal": archived(ref), "tick": tick, "source": gsrc[i], "name": gname[i]}) + "\n")
 
     frames = env.step(pads).copy()
     d, t_obs, t0 = env.dones(), time.perf_counter_ns(), time.time()
@@ -1247,7 +1273,9 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
                     lat["ack"] += ((seen - row["ack"]["obs_ns"])[got] / 1e6).tolist()
                     stats["unacked"] += int((~got).sum())
                     lat["age"] += info["frame_age_ms"].tolist()
-                store.add(**row)
+                pend.append(row)
+            while len(pend) > late_by:
+                store.add(**pend.popleft())
             with lock, torch.no_grad():
                 h, z = agent.observe(tok, th, hvt, prev, dm)
                 if goal is None:
@@ -1287,6 +1315,12 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
             jump = np.zeros(n) if tok3 is None else (1 - torch.nn.functional.cosine_similarity(tok3[:, 2].float().flatten(1), tok.float().flatten(1), dim=1)).cpu().numpy()
             cuts, lastjump = (lastjump > 0.35) & (jump < 0.15) & ~d, jump
             tok3 = tok[:, None].repeat(1, 3, 1, 1, 1) if tok3 is None else torch.where(dm[:, None, None, None, None], tok[:, None], torch.cat([tok3[:, 1:], tok[:, None]], 1))
+            undated = died.copy()
+            for i in np.flatnonzero(died):
+                hit = [r for r in pend if r["tick"][0] == tick - late_by] if late_by else []
+                if hit:
+                    hit[0]["flag"][i] |= 4
+                    undated[i] = False
             for kind, m in (("reset", d), ("death", died), ("cut", cuts)):
                 for i in np.flatnonzero(m):
                     jlog("events.jsonl", {"tick": tick, "env": int(i), "kind": kind})
@@ -1310,7 +1344,7 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
             if store is not None:
                 with torch.no_grad():
                     ft = foot(tok3, fr).float().cpu().numpy() if foot is not None else np.zeros((n, 5), np.float32)
-                row = {"tok": tok.cpu().numpy(), "foot": ft, "y": np.full((n, 4, 2), np.inf, np.float16), "flag": (d * 1 | cuts * 2 | died * 4).astype(np.uint8), "count": count, "tick": np.full(n, tick), "ev": np.zeros(n, np.uint8),
+                row = {"tok": tok.cpu().numpy(), "foot": ft, "y": np.full((n, 4, 2), np.inf, np.float16), "flag": (d * 1 | cuts * 2 | undated * 4).astype(np.uint8), "count": count, "tick": np.full(n, tick), "ev": np.zeros(n, np.uint8),
                        "meter": meter, "ms": np.zeros(n, np.uint8), "thumb": th.cpu().numpy(), "hud": hv, "prob": logp.float().cpu().numpy(), "sampled": pads.copy(),
                        "ack": np.array([(0, x, c, t_act, s) for x, c, s in zip(late, seen, seq)], ACK)}
             exe = pads
@@ -1346,6 +1380,11 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
         if hasattr(agent, "stop"):
             agent.stop()
         if store is not None:
+            if row is not None:
+                row["pad"] = row.pop("sampled")
+                pend.append(row)
+            for r in pend:
+                store.add(**r)
             store.close()
         keys.flush()
         for i in range(n):
