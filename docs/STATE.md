@@ -3,6 +3,18 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 17:05: the joint smoke runs; the live agent is not goal-directed yet, for wiring reasons (Runner E, B at bdab492)
+Three 10-minute runs (1 body, 4 bodies, 4-body shuffled control; frozen gate_0008414.pt, cuda:0): no tracebacks, no deadlock,
+observe/act/encode_goal/hit/err/save all work; capture-to-pad p99 84-103 ms at 4 bodies beside other jobs (not a timing claim).
+Behaviour: 313 of 322 goals ended "reached", 262 of them one tick after the command at ~0.97, median 354 u from the target by
+telemetry, and 176 of 322 goals from OTHER bodies also read as reached: the hit head's 5% random-pair calibration does not hold
+live; the planner therefore never acted (plan age null). With no goal (94% of ticks) the pad was an independent draw per tick
+from the prior (stick cell repeat 5.5% vs 5.4% chance): jitter, not exploration; the bodies wander the castle grounds (one swims
+in the moat and dies four times). Return test real vs shuffled: macro 0.158 vs 0.172, delta -0.014 [-0.107, 0.106]: null, as a
+jitter policy must be. Fixes ordered on B's branch before the 1-hour checkpoint: goals end by deadline only (hit as a logged
+diagnostic), the planner's pads executed open-loop between replans, experiment chunks with durations in free play. E reruns 4
+bodies plus the shuffled control on that checkpoint. Sheets and runs: runs/s5/learner/smoke_e/.
+
 ## 2026-10-24 16:38: pilot restarted without its one gate (Builder D)
 At 26 minutes D found that the shaped and uniform arms could never fire: attempts required the body's chain step to be at the
 stake waypoint, and the chain never advances that far (run42 had 0 chain-step spells there in 150 min despite 24 physical
