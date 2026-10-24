@@ -3,6 +3,14 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 15:50: ONE LEARNER spec v2 frozen (Astra round 12): builders A/B/C start
+First-hit goal value with bootstrapping failures and censoring cuts (H 600 ticks, gamma 0.999), Retrace n=5 real backups,
+20-tick imagination with lambda 0.95, equal goal mixing (commanded/future-frame/independent), exact-endpoint positives only,
+lifetime archive (no eviction), RSSM h 512 / z 32x16 over frozen DINO + a thumbnail pixel path + HUD readings, stakes from the
+HUD, exploration by prediction error for uncommanded bodies, the thinker commanding at most half the bodies, ten frozen
+thinker-named evaluation goal sets, the 0/6 h readout with controls. Builders: A store/replay/targets, B model/actor/critic/learner,
+C live loop + disconnects + evaluator. Astra's odds 10-20% for a compliant first star within a week.
+
 ## 2026-10-24 15:35: clean harm sense (runs/s5/harm/HARM.md): health band reader usable, death bit not
 Own-judge labels only (400 calls): damage precision 1.00 / recall 0.89 held-out but only underwater drain was covered; death
 recall 0.29 (15 judged deaths in all); the HEALTH BAND reader is 0.956 accurate (within one wedge on 80% of 307k ticks), 0.61 ms
