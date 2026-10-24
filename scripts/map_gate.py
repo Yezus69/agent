@@ -356,9 +356,12 @@ def tile(im, text):
     return np.vstack([band, im])
 
 
-def sheets(m, TR, TE, aux):
-    pos, lv, spread, top = aux["pos"], aux["lv"], aux["spread"], aux["top"]
-    pur = {n: (md, p9, c) for n, md, p9, c in aux["pur"]}
+def sheets(m, TR, TE, top):
+    pos, lv, spread = places(m, TR)
+    d, per = dist(TE, pos, lv, top), collections.defaultdict(list)
+    for i in np.flatnonzero(top >= 0):
+        per[int(top[i])].append(d[i])
+    pur = {n: (np.median(v), np.quantile(v, 0.9), len(v)) for n, v in per.items()}
     good = sorted([n for n, (md, p9, c) in pur.items() if c >= 4 and len(m.mem[n]) >= 4 and p9 < NEAR], key=lambda n: -len(m.mem[n]))
     rng, rows = np.random.default_rng(0), []
     pick = [good[i] for i in sorted(rng.choice(len(good), min(12, len(good)), replace=False))] if good else []
@@ -380,7 +383,7 @@ def sheets(m, TR, TE, aux):
         mem = m.exemplar(n)
         ex = [mem[0]] + [mem[i] for i in sorted(rng.choice(np.arange(1, len(mem)), min(1, len(mem) - 1), replace=False))] if len(mem) > 1 else [mem[0]]
         ho = np.flatnonzero(top == n)
-        dd = dist(TE, pos, lv, np.full(len(ho), n))
+        dd = d[ho]
         ho = ho[np.argsort(-np.where(np.isfinite(dd), dd, 1e9))][:4]
         tiles = [tile(still(TR["name"], b, t), f"MERGED n{n} build e{b} t{t}") for b, t in ex]
         tiles += [tile(still(TE["name"], int(TE["body"][i]), int(TE["tick"][i])), f"HO e{TE['body'][i]} t{TE['tick'][i]} " + (f"{np.linalg.norm(TE['pos'][i] - pos[n]):.0f}u" if TE["tlevel"][i] == lv[n] else f"lvl{TE['tlevel'][i]}")) for i in ho]
@@ -406,32 +409,48 @@ def sub(D, k, name):
 
 
 def gate(dev):
-    res, R42 = {}, load("run42", dev)
-    build(R42, OUT / "map_run42")
+    j, R42 = OUT / "M1.json", load("run42", dev)
+    res = json.loads(j.read_text()) if j.exists() else {}
+    save = lambda: j.write_text(json.dumps(res, indent=1, default=float))
+    if not (OUT / "map_run42.npz").exists():
+        build(R42, OUT / "map_run42")
     T45, T46 = load("run45", dev), load("run46", dev)
     HO = pool(T45, T46)
     del T45, T46
-    save = lambda: (OUT / "M1.json").write_text(json.dumps(res, indent=1, default=float))
     res["provenance_map42"] = Map.load(OUT / "map_run42", dev).prov
-    res["map42_on_45+46"], aux = evaluate(Map.load(OUT / "map_run42", dev), R42, HO, "map42_on_45+46")
-    np.savez(OUT / "loc_map42_on_45+46.npz", top=aux["top"], p=aux["p"])
-    save()
-    for j, name in enumerate(("run45", "run46")):
-        k = np.flatnonzero(HO["body"] // 100 == j)
-        res[f"map42_on_{name}"], _ = evaluate(Map.load(OUT / "map_run42", dev), R42, sub(HO, k, name), f"map42_on_{name}", sweep=(None, 0.9, 0.99), loc=(aux["top"][k], aux["p"][k]))
-    save()
+    if "map42_on_45+46" not in res:
+        res["map42_on_45+46"], aux = evaluate(Map.load(OUT / "map_run42", dev), R42, HO, "map42_on_45+46")
+        np.savez(OUT / "loc_map42_on_45+46.npz", top=aux["top"], p=aux["p"])
+        save()
+    z = np.load(OUT / "loc_map42_on_45+46.npz")
+    for i, name in enumerate(("run45", "run46")):
+        k = np.flatnonzero(HO["body"] // 100 == i)
+        if f"map42_on_{name}" not in res:
+            res[f"map42_on_{name}"], _ = evaluate(Map.load(OUT / "map_run42", dev), R42, sub(HO, k, name), f"map42_on_{name}", sweep=(None, 0.9, 0.99), loc=(z["top"][k], z["p"][k]))
+            save()
     STILL.clear()
-    sheets(Map.load(OUT / "map_run42", dev), R42, HO, aux)
-    res["continuity_off_map42_on_45+46"], _ = evaluate(Map.load(OUT / "map_run42", dev), R42, HO, "continuity_off", sweep=(None, 0.9, 0.99), amnesic=True)
-    save()
-    res["shuffled_map42_on_45+46"], _ = evaluate(Map.load(OUT / "map_run42", dev), R42, HO, "shuffled", shuffle=True, sweep=(None, 0.9, 0.99))
-    save()
+    sheets(Map.load(OUT / "map_run42", dev), R42, HO, z["top"])
+    if "continuity_off_map42_on_45+46" not in res:
+        res["continuity_off_map42_on_45+46"], _ = evaluate(Map.load(OUT / "map_run42", dev), R42, HO, "continuity_off", sweep=(None, 0.9, 0.99), amnesic=True)
+        save()
+    if "shuffled_map42_on_45+46" not in res:
+        res["shuffled_map42_on_45+46"], _ = evaluate(Map.load(OUT / "map_run42", dev), R42, HO, "shuffled", shuffle=True, sweep=(None, 0.9, 0.99))
+        save()
     T45 = sub(HO, np.flatnonzero(HO["body"] < 100), "run45")
     del HO
     build(T45, OUT / "map_run45")
     res["provenance_map45"] = Map.load(OUT / "map_run45", dev).prov
     res["map45_on_run42"], _ = evaluate(Map.load(OUT / "map_run45", dev), T45, R42, "map45_on_run42", sweep=(None, 0.9, 0.99))
     save()
+
+
+def levels(dev):
+    j, R42 = OUT / "M1_levels.json", load("run42", dev)
+    res, HO, z = {}, pool(load("run45", dev), load("run46", dev)), np.load(OUT / "loc_map42_on_45+46.npz")
+    for L in ("in", "out"):
+        k = np.flatnonzero(HO["level"] == L)
+        res[f"map42_on_45+46_{L}"], _ = evaluate(Map.load(OUT / "map_run42", dev), R42, sub(HO, k, HO["name"]), f"map42_on_45+46_{L}", sweep=(None, 0.9, 0.99), loc=(z["top"][k], z["p"][k]))
+        j.write_text(json.dumps(res, indent=1, default=float))
 
 
 def post(dev):
@@ -521,3 +540,5 @@ if __name__ == "__main__":
         post(sys.argv[2])
     if mode == "why":
         why(sys.argv[2])
+    if mode == "levels":
+        levels(sys.argv[2])
