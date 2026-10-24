@@ -288,6 +288,58 @@ def agreement(lr, w, dev, n=256):
             "prior_mode_vs_planner_stick": f(prior[:, 0], best[:, 0]), "prior_mode_vs_planner_btn": f(prior[:, 1:], best[:, 1:]), "logged_vs_planner_stick": f(lp[:, 0], best[:, 0]), "policy_vs_logged_stick": f(mode[:, 0], lp[:, 0])}
 
 
+GOALS = Path("/home/yezus/agent/runs/s5/goals")
+PROBE_CEILING_U = 41
+
+
+def centre(pr):
+    if "center_xz" in pr:
+        return np.array(pr["center_xz"], np.float64)
+    if "box_xz" in pr:
+        return np.mean(pr["box_xz"], 0)
+    if "segment_xz" in pr:
+        return np.mean(pr["segment_xz"], 0)
+    return None
+
+
+def spearman(a, b):
+    ra, rb = np.argsort(np.argsort(a)), np.argsort(np.argsort(b))
+    return float(np.corrcoef(ra, rb)[0, 1])
+
+
+def score_steer(model, feed, ar, dev, rng, n=3000, near=3000.0):
+    tel = {si: telemetry(run.root.parent) for si, run in enumerate(ar.runs)}
+    out = {"rule": "held-out bodies, frames of the goal's level within 3,000 u of its centre (telemetry, evaluation only): Spearman between the non-viewpoint latent distance to the goal (mean of its exemplars' +-10/+-20 moments) and the telemetry distance to the goal centre; positive = the latent distance falls as the body nears the goal"}
+    for f in sorted(GOALS.glob("*.json")):
+        g = json.loads(f.read_text())
+        pr = g.get("predicate") or {}
+        c = centre(pr) if pr.get("kind") in ("region", "height") and "level" in pr else None
+        if c is None or not g.get("exemplars"):
+            continue
+        ek = np.array([keyof(ar, str(Path(e["run"]) / "store"), e["tick"], e["body"]) for e in g["exemplars"]], np.int64)
+        gm = model.moment(torch.stack([frames(model, feed, shift(ar, ek, o), dev) for o in (-20, -10, 0, 10, 20)], 1)).mean(0)
+        cand = []
+        for si, run in enumerate(ar.runs):
+            if tel[si] is None:
+                continue
+            lv, pos = tel[si]
+            R = min(run.R, len(lv))
+            for b in ar.bodies["held"][si]:
+                d = np.hypot(pos[:R, b, 0] - c[0], pos[:R, b, 2] - c[1])
+                r = np.flatnonzero((lv[:R, b] == pr["level"]) & (d < near))
+                cand += [(si, int(x), int(b), float(d[x])) for x in r]
+        if len(cand) < 100:
+            out[g["name"]] = {"frames": len(cand), "status": "unmeasured"}
+            continue
+        pick = [cand[i] for i in rng.choice(len(cand), min(n, len(cand)), replace=False)]
+        k = np.array([x[:3] for x in pick], np.int64)
+        dt = np.array([x[3] for x in pick])
+        dl = (model.place(frames(model, feed, k, dev)) - gm).pow(2).mean(-1).numpy()
+        grp = np.array([f"{ar.runs[x[0]].root.parent.name}/{x[2]}" for x in pick])
+        out[g["name"]] = {"frames": len(pick), "bodies": len(set(grp)), "spearman": round(spearman(dl, dt), 4), "ci95": boot(grp, lambda i: spearman(dl[i], dt[i]), rng, 300)}
+    return out
+
+
 def collapse(z):
     f = z.flatten(0, 1).float()
     f = f[torch.randperm(len(f))[:20000]]
@@ -378,6 +430,8 @@ def main():
     res["iii_events"] = score_events(model, feed, ar, dev, rng, a.neg)
     res["hit_calibration"] = hitp
     res["i_relation"] = score_relation(model, feed, ar, dev, rng, hitp)
+    res["steer"] = score_steer(model, feed, ar, dev, rng)
+    res["probe_ceiling_u"] = PROBE_CEILING_U
     res["sec"] = round(time.time() - t0, 1)
     json.dump(res, open(a.out, "w"), indent=1)
     torch.save(st | {"hit": hitp}, str(Path(a.out).with_suffix(".pt")))
