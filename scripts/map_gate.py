@@ -434,6 +434,26 @@ def gate(dev):
     save()
 
 
+def post(dev):
+    TR, m = load("run42", dev), Map.load(OUT / "map_run42", dev)
+    pos, lv, spread = places(m, TR)
+    sz, out = np.array([len(x) for x in m.mem]), {}
+    for L in ("in", "out"):
+        rows = np.array(m.rows[L])
+        multi = rows[(sz[rows] > 1) & np.isfinite(spread[rows, 1])]
+        bad = spread[multi, 1] > FAR
+        out[L] = dict(nodes=len(rows), singletons=int((sz[rows] == 1).sum()), members=int(sz[rows].sum()), multi_member_nodes=len(multi), merged_share_multi=float(bad.mean()),
+                      merged_member_share=float(sz[multi][bad].sum() / sz[rows].sum()), median_p90_spread=float(np.median(spread[multi, 1])),
+                      telemetry_levels=dict(collections.Counter(map(int, lv[rows]))))
+    E = {k: v for k, v in m.edge.items() if k[0] != k[1]}
+    out["edges"] = dict(n=len(E), traversals=int(sum(v[0] for v in E.values())), median_count=float(np.median([v[0] for v in E.values()])),
+                        mean_ticks_q10_50_90=np.quantile([v[1] / v[0] for v in E.values()], [0.1, 0.5, 0.9]).tolist(), nodes_with_failures=len(m.fail),
+                        failures=dict(sum((v[0] for v in m.fail.values()), collections.Counter())))
+    out["frontier_no_out_traversal"] = int(sum(r[1] == 0 for r in m.frontier()))
+    print(json.dumps(out, indent=1))
+    (OUT / "M1_build.json").write_text(json.dumps(out, indent=1))
+
+
 def feat(name, dev):
     from couch.agent.map import describe
     from couch.perception.encoder import Eyes
@@ -469,3 +489,5 @@ if __name__ == "__main__":
         build(load(sys.argv[2], sys.argv[3]), OUT / f"map_{sys.argv[2]}")
     if mode == "gate":
         gate(sys.argv[2])
+    if mode == "post":
+        post(sys.argv[2])
