@@ -3,6 +3,18 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 15:28: JEPA v2, the papers' ideas adapted to our agent (runs/s5/JEPA.md v2; owner 15:20: ideas, not a spec)
+The idea kept: a representation in which the future is predictable from the action and nothing else, stacked over time scales,
+with planning in it as the policy. Why the recipe fails on SM64 from the screen: the following camera dominates pixel change so a
+next-embedding loss learns the camera (re-views 0.95, single-view places 0.20); a goal image is one view of one pose; progress is
+rare discrete events a mean-squared loss averages away; our data is unskilled and sparse at the relations that matter; the top
+level drops the fast detail that is the task at the moment of action. Adaptation inside one model: camera motion as an input with
+an invariance loss on camera-only chunks; self and world streams (fast/slow) by the avatar mask; event heads predicting the
+agent's own sensed outcomes (HUD, death, hit, surprise) so stakes and the thinker's words share the agent's event space; error-
+and event-weighted sampling; goals as moments (frames around an exemplar plus its events), matched on the world stream. H1 is
+replaced by held-out tests of camera invariance, self inverse dynamics, event AUCs, XP discrimination; H2 unchanged. Builder B
+redirected (its trainer runs, ~12 updates/s); Astra round 14 on v2 launched.
+
 ## 2026-10-24 15:22: ten evaluation goal sets frozen (runs/s5/goals/GOALS.md); Builder A merged (s4-int e41476f, 533 tests)
 Sol named ten goals from 594 thumbnails of our own films (9 calls, meter 11% -> 11%): two transitions, four movement, one
 interaction (a coin), three recovery; four primary. It found no frame of a landing on the stake, a pound, a freed Chomp, the star,
