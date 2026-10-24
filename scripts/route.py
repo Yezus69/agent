@@ -13,6 +13,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from couch.agent import atlas_view
+from couch.agent.map3d import Map
 from couch.agent.player import program, schema as pschema
 from couch.agent.scorer import ROW
 from couch.configs import load
@@ -104,7 +106,7 @@ COACH = ("COACH YOUR BODIES (you review them every few minutes): bodies, a list 
          "chain itself works, return it unchanged.")
 
 
-def shape(n, m=64):
+def shape(n, m=64, atlas=False):
     step = pschema(BUTTONS)["properties"]["action"]["properties"]["program"]
     wp = {"type": "object", "properties": {"id": {"type": "string"}, "phrase": {"type": "string"}, "variants": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 3}, "expect": {"type": "string"}, "milestone": {"type": "boolean"},
                                            "program": step | {"maxItems": 16}, "cycles": {"type": "integer"}, "timeout_s": {"type": "number"},
@@ -118,6 +120,9 @@ def shape(n, m=64):
     coach = {"type": "object", "properties": {"env": {"type": "integer"}, "wp": {"type": ["string", "null"]}, "phrase": {"type": ["string", "null"]}, "entity": {"type": ["integer", "null"]},
                                               "on": {"type": ["string", "null"], "enum": list(ONS) + [None]}, "expect": {"type": ["string", "null"]}, "note": {"type": "string"}},
              "required": ["env", "wp", "phrase", "entity", "on", "expect", "note"], "additionalProperties": False}
+    if atlas:
+        coach["properties"] |= {"map": {"type": ["string", "null"]}, "relation": {"type": ["string", "null"], "enum": list(atlas_view.RELATIONS) + [None]}}
+        coach["required"] += ["map", "relation"]
     return {"type": "object", "properties": {"objective": {"type": "string"}, "waypoints": {"type": "array", "items": wp, "minItems": 2, "maxItems": n + 3}, "restart": step | {"minItems": 1, "maxItems": 16},
                                              "entities": {"type": "array", "items": ent, "minItems": 1, "maxItems": 8},
                                              "experiments": {"type": "array", "items": x, "maxItems": 3}, "verdicts": {"type": "array", "items": verdict}, "bodies": {"type": "array", "items": coach, "maxItems": m}, "rationale": {"type": "string"}},
@@ -161,7 +166,7 @@ def arm(spec, n):
     return set(range(n)) if spec == "all" else {int(x) for x in spec.split(",") if x}
 
 
-def coaching(ans, ids, emap, ents, n, mine=None):
+def coaching(ans, ids, emap, ents, n, mine=None, atlas=None):
     out, why, kinds = {}, [], {e["id"]: e["kind"] for e in ents}
     for c in ans.get("bodies") or []:
         i, note = c.get("env"), str(c.get("note") or "").strip()[:200]
@@ -169,6 +174,14 @@ def coaching(ans, ids, emap, ents, n, mine=None):
             why.append(f"{i}: bad or repeated env")
         elif mine is not None and i not in mine:
             why.append(f"{i}: control body")
+        elif atlas is not None and c.get("map"):
+            ref = str(c["map"])
+            kind = {"N": "place", "F": "frontier", "E": "relation" if c.get("relation") else "entity"}.get(ref[:1])
+            g = atlas_view.goal(*atlas, {"kind": kind, "id": ref, "relation": c.get("relation")}) if kind else {"error": "not an N, F or E id"}
+            if "error" in g:
+                why.append(f"{i}: map {ref}: {g['error']}")
+            else:
+                out[str(i)] = {"goal": {"atlas": g}, "note": note}
         elif c.get("wp"):
             if c["wp"] in ids:
                 out[str(i)] = {"goal": c["wp"], "note": note}
@@ -540,6 +553,13 @@ def build(a, run, here, since):
     B, blines, now = status(run, ids, n)
     blines = [x if b["env"] in arm(a.coach, n) else x + " [control body: you cannot coach it]" for b, x in zip(B, blines)]
     sheets.append(keyframes(run, film, n, now, vdir / "sheet_bodies.jpg"))
+    atlas, atext = None, ""
+    if a.map:
+        m = Map.load(a.map)
+        view = atlas_view.graph(m, body=sorted({e["body"] for e in m.graph()["kf"].values()}))
+        cv2.imwrite(str(vdir / "atlas.png"), np.ascontiguousarray(view["rgb"][..., ::-1]))
+        sheets.append(vdir / "atlas.png")
+        atlas, atext = (m, view), f"\n\n{atlas_view.COACH}\n{atlas_view.brief(view)}"
     ltxt = "\n".join(f"L{j + 1}: confirmed {x['reached']} at +0 s, then did not confirm {x['next']} for {(x['t1'] - x['t0']) / 10:.0f} s ({x['timeouts']} timeouts, {x['deaths']} deaths); the life ended by {x['end']}" for j, x in enumerate(lrows))
     ptxt = "\n".join(f"P{j + 1}: the object of {s['wp']} seen for {(s['t1'] - s['t0']) / 10:.0f} s over {s['tries']} judged looks, last verdict {s['end']}, deaths {s['deaths']}, on-top asks {s['asks']} (yes {s['yes']})" for j, s in enumerate(prows))
     current = {"objective": chain["objective"], "waypoints": [{k: w.get(k) for k in KEYS} for w in chain["waypoints"]], "restart": chain.get("restart"), "entities": chain.get("entities") or [], "experiments": chain.get("experiments") or []}
@@ -551,13 +571,13 @@ def build(a, run, here, since):
             f"WHAT YOUR BODIES DID WITH IT (own counts from the run logs):\n{own}\n\n{LOOK.format(cols=COLS, lost=LOST // 10, cap=int(a.cap), merge=MERGE // 10, lrows=ltxt, prows=ptxt)}\n\n"
             f"{BODIES.format(n=n, last=n - 1, lines=chr(10).join(blines))}\n\n"
             f"YOUR EXPERIMENT NOTEBOOK (hypotheses you named before and your verdicts):\n{notes(book)}\n\n"
-            f"OUTCOME TABLE (your bodies' own senses at each experiment start, all play so far):\n{outcomes(tab, book)}\n\n{TASK}\n\n{XTASK}\n\n{COACH}")
+            f"OUTCOME TABLE (your bodies' own senses at each experiment start, all play so far):\n{outcomes(tab, book)}\n\n{TASK}\n\n{XTASK}\n\n{COACH}{atext}")
     (vdir / "prompt.txt").write_text(text)
     (vdir / "rows.json").write_text(json.dumps({"run": str(run), "since": since, "lost": lrows, "visits": prows, "n_lost": len(L), "n_visits": len(P), "table": tab, "bodies": B, "now": now}, indent=1))
     print(json.dumps({"v": v, "prompt_chars": len(text), "lost_lives": len(L), "lost_rows": len(lrows), "visits": len(P), "visit_rows": len(prows), "experiments_run": {k: sum(a["n"] for a in t.values()) for k, t in tab.items()},
                       "bodies": n, "in_course": sum(b["inside"] for b in B), "no_progress": sum(b["stuck"] for b in B), "coached": sum(b["coach"] is not None for b in B), "sheets": [str(s) for s in sheets],
                       "sheet_means": [round(float(cv2.imread(str(s)).mean()), 1) for s in sheets]}), flush=True)
-    return {"v": v, "vdir": vdir, "chain": chain, "text": text, "sheets": sheets, "book": book, "tab": tab, "end": end, "ids": ids, "n": n}
+    return {"v": v, "vdir": vdir, "chain": chain, "text": text, "sheets": sheets, "book": book, "tab": tab, "end": end, "ids": ids, "n": n, "atlas": atlas}
 
 
 def apply(a, here, b, ans, meta, run, since):
@@ -566,7 +586,7 @@ def apply(a, here, b, ans, meta, run, since):
     book = remember(book, [], ans.get("verdicts"), b["tab"], v)
     xps, why = checked(ans, book, v)
     ents, wps, emap = entities(ans)
-    bodies, bwhy = coaching(ans, [w["id"] for w in wps], emap, ents, b["n"], arm(a.coach, b["n"]))
+    bodies, bwhy = coaching(ans, [w["id"] for w in wps], emap, ents, b["n"], arm(a.coach, b["n"]), b.get("atlas"))
     new = {"objective": ans["objective"], "restart": ans["restart"], "entities": ents, "waypoints": [w | {"program": w["program"] or None} for w in wps], "experiments": xps, "experiments_rejected": why,
            "bodies": bodies, "bodies_rejected": bwhy, "written": meta["time"], "source": "thinker", "model": meta["model"], "previous": a.chain, "evidence": [str(run)], "since": since, "prompt": str(b["vdir"] / "prompt.txt"),
            "added": added, "removed": removed} | ({"practice": chain["practice"]} if chain.get("practice") else {})
@@ -608,7 +628,7 @@ def reflect(a, since):
         s2 = S2(model=a.model, effort=a.effort, workers=1, limit=1, timeout=1200.0, log=str(b["vdir"] / "s2_raw.jsonl"), max_weekly=93)
         try:
             meta["weekly_before"], t0 = s2.meter(), time.time()
-            ans = s2.ask(b["text"], b["sheets"], schema=shape(len(b["ids"]), b["n"]), key=f"s4-reflect-v{b['v']}-{int(t0)}", scale=1).result()
+            ans = s2.ask(b["text"], b["sheets"], schema=shape(len(b["ids"]), b["n"], b.get("atlas") is not None), key=f"s4-reflect-v{b['v']}-{int(t0)}", scale=1).result()
             meta["weekly_after"], meta["secs"] = s2.meter(), round(time.time() - t0, 1)
             meta["tokens"] = (jl(b["vdir"] / "s2_raw.jsonl") or [{}])[-1].get("tokens")
         finally:
@@ -636,6 +656,7 @@ def main():
     ap.add_argument("--every", type=float, default=0.0)
     ap.add_argument("--calls", type=int, default=10)
     ap.add_argument("--coach", default="all")
+    ap.add_argument("--map", default="")
     a = ap.parse_args()
     since = a.since
     while True:

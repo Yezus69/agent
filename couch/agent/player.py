@@ -10,6 +10,7 @@ import torch
 from PIL import Image, ImageDraw, ImageFont
 
 from couch.adapter.base import stick_cell
+from couch.agent import atlas_view
 
 STICKS = ("none", "up", "up-right", "right", "down-right", "down", "down-left", "left", "up-left")
 PLAY = ("You are playing this game yourself, for the first time, the way a person does on a couch: you hold the controller, you watch the screen, "
@@ -66,12 +67,15 @@ except OSError:
     FONT = ImageFont.load_default(22)
 
 
-def schema(buttons):
+def schema(buttons, atlas=False):
     step = {"type": "object", "properties": {"stick": {"type": "string", "enum": list(STICKS) + ["toward"]}, "tilt": {"type": "string", "enum": list(TILTS)}, "buttons": {"type": "array", "items": {"type": "string", "enum": list(buttons)}}, "ticks": {"type": "integer"}},
             "required": ["stick", "tilt", "buttons", "ticks"], "additionalProperties": False}
-    action = {"type": "object", "properties": {"kind": {"type": "string", "enum": ["go", "program", "edge"]}, "x": {"type": "integer"}, "y": {"type": "integer"}, "use": {"type": "array", "items": {"type": "string", "enum": list(buttons)}},
+    action = {"type": "object", "properties": {"kind": {"type": "string", "enum": ["go", "program", "edge"] + list(atlas_view.KINDS if atlas else ())}, "x": {"type": "integer"}, "y": {"type": "integer"}, "use": {"type": "array", "items": {"type": "string", "enum": list(buttons)}},
                                                "edge": {"type": "string", "enum": ["none", "left", "right", "top", "bottom"]}, "then": {"type": "array", "items": step}, "program": {"type": "array", "items": step}, "cycles": {"type": "integer"}},
               "required": ["kind", "x", "y", "use", "edge", "then", "program", "cycles"], "additionalProperties": False}
+    if atlas:
+        action["properties"] |= {"id": {"type": ["string", "null"]}, "surface": {"type": ["string", "null"]}, "relation": {"type": ["string", "null"], "enum": list(atlas_view.RELATIONS) + [None]}}
+        action["required"] += ["id", "surface", "relation"]
     return {"type": "object", "properties": {"worked": {"type": "string", "enum": ["yes", "no", "partly", "unclear"]}, "where": {"type": "string"}, "action": action, "intents": {"type": "array", "items": {"type": "string"}, "maxItems": 3}, "expect": {"type": "string"},
                                             "note": {"type": "string"}, "keep_frame": {"type": "boolean"}}, "required": ["worked", "where", "action", "intents", "expect", "note", "keep_frame"], "additionalProperties": False}
 
@@ -347,13 +351,14 @@ class Grounder:
 class Player:
     instant = False
 
-    def __init__(self, s2, brief, n, buttons, factors, notebook, hw=(240, 320), every=200, gap=10, effort="medium", reflect=600.0, hz=10.0, log=None, head=None, models=(("gpt-6.1-sol", 95), ("gpt-6-luna", 99)), reflector=None, avoid=False, rel=False, writer=None, lanes=()):
+    def __init__(self, s2, brief, n, buttons, factors, notebook, hw=(240, 320), every=200, gap=10, effort="medium", reflect=600.0, hz=10.0, log=None, head=None, models=(("gpt-6.1-sol", 95), ("gpt-6-luna", 99)), reflector=None, avoid=False, rel=False, writer=None, lanes=(), atlas=None):
         self.s2, self.brief, self.n, self.buttons, self.factors, self.book, self.hw = s2, brief, n, list(buttons), list(factors), notebook, hw
         self.books = notebook if isinstance(notebook, list) else [notebook] * n
         self.book = self.books[0]
         self.every, self.gap, self.effort, self.reflect_every, self.hz, self.log, self.head = every, gap, effort, reflect, hz, log, head
         self.models, self.tier, self.streak, self.reflector, self.avoid, self.rel, self.writer, self.lanes = list(models), 0, 0, reflector, avoid, rel, writer, list(lanes)
-        self.schema = schema(self.buttons)
+        self.atlas = atlas
+        self.schema = schema(self.buttons, atlas is not None)
         self.ring = [collections.deque(maxlen=151) for _ in range(n)]
         self.fut, self.asked, self.answers, self.void = [None] * n, np.full(n, -10 ** 9), [], np.zeros(n, bool)
         self.last = [collections.deque(maxlen=3) for _ in range(n)]
@@ -420,11 +425,13 @@ class Player:
         frames = [cv2.imdecode(np.frombuffer(r[max(0, len(r) - 1 - j)], np.uint8), cv2.IMREAD_COLOR)[..., ::-1] for j in (150, 100, 50, 0)]
         model, cap = self.models[self.tier]
         model = self.lanes[i % len(self.lanes)] if self.lanes and self.tier == 0 else model
-        text, key = self.text(i, t), f"play:{i}:{t}:{model}"
+        maps, extra = self.atlas.show(i, t) if self.atlas is not None else ([], "")
+        text, key = self.text(i, t) + extra, f"play:{i}:{t}:{model}"
         if getattr(self.s2, "log", None):
             with open(Path(self.s2.log).with_name("prompts.jsonl"), "a") as fh:
                 fh.write(json.dumps({"key": key, "text": text}) + "\n")
-        self.fut[i], self.asked[i] = (t, frames[-1], self.s2.ask(text, frames, schema=self.schema, effort=self.effort, key=key, scale=2, model=model, cap=cap, timeout=self.wait)), t
+        pics = [cv2.resize(f, (f.shape[1] * 2, f.shape[0] * 2), interpolation=cv2.INTER_NEAREST) for f in frames] + maps if maps else frames
+        self.fut[i], self.asked[i] = (t, frames[-1], self.s2.ask(text, pics, schema=self.schema, effort=self.effort, key=key, scale=1 if maps else 2, model=model, cap=cap, timeout=self.wait)), t
         self.calls += 1
 
     def describe(self, a):
@@ -433,6 +440,8 @@ class Player:
             return f"go to ({act['x']}, {act['y']})" + (f" using {'+'.join(act['use'])}" if act.get("use") else "") + (f" then {self.steps(act.get('then') or act.get('program') or [])}" if act.get("then") or act.get("program") else "") + toward
         if act["kind"] == "program":
             return f"program {self.steps(act['program'])}" + (f" x{act['cycles']}" if (act.get("cycles") or 1) > 1 else "") + toward
+        if act["kind"] in atlas_view.KINDS:
+            return f"map {act['kind']} {act.get('id')}" + (f" at ({act['x']}, {act['y']})" if act["kind"] == "click" else "") + (f" on {act['surface']}" if act.get("surface") else "") + (f" {act['relation']}" if act.get("relation") else "") + toward
         return f"go off screen to the {act['edge']}" + toward
 
     def steps(self, steps):
@@ -502,7 +511,11 @@ class Player:
         if act["kind"] == "go" and reps > 1 and len(then):
             gap = np.array([[then[-1, 0]] + [0] * (len(self.factors) - 1)], np.int64)
             then = np.concatenate([np.concatenate([then, gap], 0)] * reps, 0)[:300]
-        if act["kind"] == "program":
+        g = None
+        if act["kind"] in atlas_view.KINDS and self.atlas is not None:
+            g = self.atlas.goal(i, {"kind": act["kind"], "id": act.get("id"), "rel": [act.get("x", 0), act.get("y", 0)], "surface": act.get("surface"), "relation": act.get("relation")})
+            out = None if "error" in g else ("atlas", g, intent)
+        elif act["kind"] == "program":
             out = ("program", *looped(act.get("program"), self.buttons, self.factors, act.get("cycles")), intent)
         elif act["kind"] == "edge":
             out = ("edge", act["edge"] if act["edge"] in ("left", "right", "top", "bottom") else "top", [b for b in (act.get("use") or []) if b in self.buttons], intent)
@@ -513,6 +526,8 @@ class Player:
             self.last[i][-1][4] = self.settled(i, t)
         self.last[i].append([t0, str(a.get("where", "")), text, str(a.get("expect", "")), ""])
         self.outcome[i], self.since[i] = "", -1
+        if g is not None and "error" in g:
+            self.report(i, f"the map answer could not be used: {g['error']}" + ("; layers under that point, top first: " + ", ".join(x["surface"] for x in g["surfaces"]) if g.get("surfaces") else ""))
         if a.get("note"):
             self.books[i].note(i, t0, str(a["note"]), frame if a.get("keep_frame") else None)
         return out
