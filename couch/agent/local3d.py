@@ -150,10 +150,10 @@ def shuffle(m, seed):
 
 
 class World:
-    def __init__(self, run, n, arms, source, root, ids, hands=None, store=None, hz=10.0, every=0.0, log=True, thinker=False, seed=0, cos=0.9, extent=0.05,
+    def __init__(self, run, n, arms, source, root, ids, hands=None, store=None, hz=10.0, every=0.0, log=True, thinker=False, seed=0, extent=0.05,
                  horizon=200, age=(30.0, 120.0), film=20, save=300.0, dev="cpu", fit=None):
         self.run, self.n, self.arms, self.src, self.hands, self.store, self.ids = Path(run), n, list(arms), source, hands, store, list(ids)
-        self.hz, self.every, self.log, self.thinker, self.seed, self.cos, self.extent, self.horizon = hz, every, log, thinker, seed, cos, extent, horizon
+        self.hz, self.every, self.log, self.thinker, self.seed, self.extent, self.horizon = hz, every, log, thinker, seed, extent, horizon
         self.age, self.film, self.save_every, self.dev, self.root, self.fit = (int(age[0] * hz), int(age[1] * hz)), film, save, dev, Path(root), fit
         self.maps, self.perm, self.atlas = {}, {}, {}
         for arm in sorted(set(self.arms) - {"J"}):
@@ -162,12 +162,12 @@ class World:
             self.perm[arm] = shuffle(self.maps[arm], seed) if arm == "S" else {}
             self.atlas[arm] = Atlas(self.maps[arm], self.ids, load=frame)
             (p / "frames").mkdir(parents=True, exist_ok=True)
-        self.kf, self.me, self.mine, self.desc = {}, {}, [[] for _ in range(n)], {arm: [np.zeros((0, 1), np.float32), []] for arm in self.maps}
+        self.kf, self.me, self.mine = {}, {}, [[] for _ in range(n)]
         for arm, m in self.maps.items():
             for kid, e in m.graph()["kf"].items():
                 self.kf[kid] = (e["submap"], h4(e["T"]), float(e["unc"]), e["body"], int(e["tick"]))
         self.aimw, self.trial, self.busy, self.next = [None] * n, [None] * n, np.full(n, -1), np.zeros(n, np.int64)
-        self.last, self.jpg, self.jsub, self.oat, self.pairs, self.rng = [None] * n, np.full(n, -10 ** 9), [None] * n, np.zeros(n, np.int64), set(), np.random.default_rng(seed + 53)
+        self.last, self.jpg, self.jsub, self.oat, self.rng = [None] * n, np.full(n, -10 ** 9), [None] * n, np.zeros(n, np.int64), np.random.default_rng(seed + 53)
         self.count = defaultdict(int)
         self.saved, self.tick = time.time(), 0
         self.fh = {k: open(self.run / f"{k}.jsonl", "a") for k in ("goal3d", "local3d")} if log else {}
@@ -228,25 +228,6 @@ class World:
         self.count["keyframes"] += 1
         if off is not None:
             m.observe_self(k.body, k.instance, k.tick, {"kid": k.kid, "offset": off.tolist()}, unc=k.unc, status="prediction")
-        if k.desc is None:
-            return
-        d = (k.desc / max(float(np.linalg.norm(k.desc)), 1e-12)).astype(np.float32)
-        D, who = self.desc[self.arms[i]]
-        if D.shape[1] != len(d) or len(who) == len(D):
-            D = self.desc[self.arms[i]][0] = np.concatenate([D if D.shape[1] == len(d) else np.zeros((0, len(d)), np.float32), np.zeros((max(256, len(who)), len(d)), np.float32)])
-        if who:
-            c = D[:len(who)] @ d
-            other = np.array([b != k.body for b, _, _ in who])
-            if other.any():
-                j = int(np.argmax(np.where(other, c, -np.inf)))
-                b, kid, sub = who[j]
-                if c[j] >= self.cos and (sub, k.submap) not in self.pairs:
-                    self.pairs.add((sub, k.submap))
-                    m.add({"kind": "constraint_add", "id": f"{k.kid}/c", "submap_a": sub, "submap_b": k.submap, "S_ab": np.eye(4), "unc": 1e6,
-                           "evidence": {"kids": [kid, k.kid], "residual": None, "n_views": 1, "cos": float(c[j]), "verified": False}, "tick": int(k.tick)})
-                    self.count["candidates"] += 1
-        D[len(who)] = d
-        who.append((k.body, k.kid, k.submap))
 
     def anchor(self, i):
         kid = self.last[i]

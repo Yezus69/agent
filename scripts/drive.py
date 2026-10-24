@@ -178,7 +178,8 @@ def main():
     ap.add_argument("--goal3d-log", type=int, default=0, help="1: write <run>/goal3d.jsonl and <run>/local3d.jsonl (with link3d rows) in the scripts/eval3d.py schema")
     ap.add_argument("--goal-every", type=float, default=0.0, help="the matched goal schedule of runs/s5/PREREG_RUN3D.md: every this many seconds per body a remembered moment of its own, 30-120 s old on its current submap, issued through its arm's goal channel and held 20 s; 0 = off")
     ap.add_argument("--goal3", default="", help="the 3-D goal term's weights (hands3d.Goal3); empty = <run>/goal3.pt if present, else a fresh model; saved to <run>/goal3.pt")
-    ap.add_argument("--goal3-fit", type=int, default=0, help="1: train the 3-D goal term beside play on the store's own window records (hands3d.Fit)")
+    ap.add_argument("--goal3-term", type=int, default=0, help="1: the planner adds the learned 3-D goal term (hands3d.Term) for bodies with an atlas goal in the current window; off by default in every arm until a foreground-validation gate passes")
+    ap.add_argument("--goal3-fit", type=int, default=0, help="1: train the 3-D goal term beside play on the store's own window records (hands3d.Fit), whether or not the planner uses it")
     a = ap.parse_args()
     if (a.atlas and not a.hands3d) or (a.goal3d_log and not a.atlas) or (a.hands3d and a.hands3d != "stub") or not set(a.arm3d.split(",")) <= {"A", "J", "S"}:
         raise ValueError("--hands3d takes stub (a real window stream implements couch/agent/local3d.Source later); --atlas needs --hands3d, --goal3d-log needs --atlas; --arm3d takes A, J and S")
@@ -218,7 +219,7 @@ def main():
     buttons = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
     gpus = tuple(int(g) for g in a.gpus.split(","))
     env = RtFleet(a.envs, run / "sims", a.seed, tick_hz=a.hz, buttons=buttons, gpus=gpus) if a.rt else make(a.envs, run / "sims", a.seed, shards=min(8, a.envs), buttons=buttons, gpus=gpus)
-    s2 = route = ground = writer = outcome = verifier = loop = luna = hands3d = world = fit3 = None
+    s2 = route = ground = writer = outcome = verifier = loop = luna = hands3d = world = fit3 = g3 = None
     try:
         tokens = Tokens().to(dev)
         tokens.load_state_dict({k[7:]: v for k, v in torch.load(a.tokens, map_location="cpu", weights_only=False)["net"].items() if k.startswith("tokens.")})
@@ -343,13 +344,15 @@ def main():
             arms3 = [x for x in a.arm3d.split(",") if x]
             arms3 = [arms3[i % len(arms3)] for i in range(a.envs)]
             ids = [f"{run.name}/{x}/i{i}/b{i}" for i, x in enumerate(arms3)]
-            g3, p3 = Goal3(env.factors, scale=1.0, r=0.1).to(dev).eval(), Path(a.goal3) if a.goal3 else run / "goal3.pt"
-            if p3.exists():
-                g3.load_state_dict(torch.load(p3, map_location=dev))
-            hands3d = Hands(store, g3, None, Stub(a.envs, env.frame_hw, ids, env.factors))
+            if a.goal3_term or a.goal3_fit:
+                g3, p3 = Goal3(env.factors, scale=1.0, r=0.1).to(dev).eval(), Path(a.goal3) if a.goal3 else run / "goal3.pt"
+                if p3.exists():
+                    g3.load_state_dict(torch.load(p3, map_location=dev))
+            hands3d = Hands(store, g3 if a.goal3_term else None, None, Stub(a.envs, env.frame_hw, ids, env.factors))
             if a.goal3_fit:
                 fit3 = Fit(g3, Rows(store, hands3d.win), dev)
-                hands3d.term.lock = fit3.lock
+                if hands3d.term is not None:
+                    hands3d.term.lock = fit3.lock
                 fit3.start()
             if a.atlas:
                 player = pointer if isinstance(pointer, Player) else getattr(pointer, "player", None)
@@ -386,9 +389,8 @@ def main():
         if fit3 is not None:
             fit3.stop = True
             fit3.join(30)
-        if hands3d is not None:
-            with hands3d.term.lock:
-                torch.save(hands3d.term.model.state_dict(), run / "goal3.pt")
+        if g3 is not None:
+            torch.save(g3.state_dict(), run / "goal3.pt")
         env.close()
         if s2 is not None:
             s2.close()
