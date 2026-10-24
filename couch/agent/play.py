@@ -1412,10 +1412,8 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
                 if "applied_action_seq" in info:
                     got = info["applied_action_seq"].astype(np.int64) >= row["ack"]["seq"]
                     lat["ack"] += ((seen - row["ack"]["obs_ns"])[got] / 1e6).tolist()
-                    if getattr(env, "_meta", None) and "deadline_ns" in env._meta[0]:
-                        d0, per = np.array([m["deadline_ns"] for m in env._meta], np.int64), 1e9 / 30
-                        on = d0 + np.ceil((row["ack"]["act_ns"] - d0) / per) * per
-                        lat["applied"] += ((on - row["ack"]["obs_ns"])[got] / 1e6).tolist()
+                    on = seen + np.ceil((row["ack"]["act_ns"] - seen) / (1e9 / 30)) * (1e9 / 30)
+                    lat["applied"] += ((on - row["ack"]["obs_ns"])[got] / 1e6).tolist()
                     stats["unacked"] += int((~got).sum())
                     lat["age"] += info["frame_age_ms"].tolist()
                 pend.append(row)
