@@ -3,6 +3,13 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 18:34: Astra round 17 folded (runs/s5/STAR.md 18:35): routes by recall first (40%), raw-pad metric rejected (5%)
+Builder F builds couch/agent/recall.py on s5-recall: retrieval localisation over the archive, directed temporal + guarded mutual-
+kNN edges, reverse Dijkstra per goal, subgoal frames for encode_goal, offline test on held-out bodies vs shuffled-links and
+temporal-only controls (2.5 h). B prepares v4 as visually grounded camera-compensated net displacement constraining a place
+component (20%), launched only if v3/v3b do not move the approach goals at 19:30. Screen = the goal-set harness, 4 bodies x 10
+min per arm vs parent and mechanism-shuffled control; primary = median approach-distance reduction.
+
 ## 2026-10-24 18:31: THE PROBE: position IS in the frozen tokens; what fails is tying views of one place (runs/s5/probe_pos/README.md)
 Held-out bodies (33, 40k course ticks; training 300k ticks from 143 bodies; telemetry as the probe's target only): one pooled
 frame of PCA-64 tokens predicts course position to a median of 38 u [36, 42], 96.7% within 300 u, 98.6% within 650 u; 1-s and
