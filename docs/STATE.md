@@ -3,6 +3,14 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 16:38: pilot restarted without its one gate (Builder D)
+At 26 minutes D found that the shaped and uniform arms could never fire: attempts required the body's chain step to be at the
+stake waypoint, and the chain never advances that far (run42 had 0 chain-step spells there in 150 min despite 24 physical
+arrivals; this run had a body 84 u from the post with its step still at waypoint 0). Restarted at ~16:50 with the condition
+dropped: every body in the course is eligible at 1/600 * 10^s per tick with s = Dyn's own similarity to the stake exemplars (one
+attempt per ~40 s on the route, one per 6 s at the exemplars); the shuffled arm draws a random s'. The first 26 minutes stay as
+the delivery baseline. Stop rule at 60 minutes from the restart; report by ~19:00.
+
 ## 2026-10-24 16:25: the stake pilot is running (Builder D; branch s5-pilot; runs/s5/pilot; 16:11 to ~18:11)
 20 bodies on the clean carrier (f5 Dyn walk-only, chain delivery, coaching; no CRL V, no prototype, no hit sense) and 20 on
 run42's exact carrier as a delivery hedge (its store excluded from any archive), two processes, rendering on GPU 2, hands on
