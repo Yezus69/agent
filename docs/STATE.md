@@ -3,7 +3,7 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
-## 2026-10-24 19:07: routes by recall built and merged (Builder F; couch/agent/recall.py; s4-int 7b21a72; runs/s5/recall)
+## 2026-10-24 19:07: routes by recall built and merged (Builder F; couch/agent/recall.py; s4-int 7b21a72; runs/s5/recall; suite 542 passed on the merged tree, one earlier failure did not reproduce and was load-flakiness)
 Index over the 11 telemetry stores (held-out bodies excluded): 2.31M nodes (every 5th tick, pooled tokens PCA-128), 2.28M
 directed temporal edges (cut at token jumps and respawns), 3.0M mutual-kNN retrieval edges above the own-data threshold 0.39
 with a same-direction look-alike guard; 720 MB on the GPU, built in 287 s, reloads in 1.2 s. Offline on 500 held-out pairs
