@@ -3,6 +3,19 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 21:54: PRIOR-ART AUDIT (three readers over FAILED.md, memory, git; wf_8bfdd9f0): tonight is a recombination
+Per component: the counter ledger ran at least seven times (Quest, t1, k1, chains, e1, slice 1, n1); a long-horizon value in e1
+(0.999), n1 (0.9997), chains, S4, wmp, x3B; planning with a value in RSSM, slice 2, CRL K, x3B, S4, arm M, r3/r4; thinker
+chains with judged arrival 09-22 to 10-23 and return-to-own-views 09-05 to 09-24; attempts at the stake today and in P1-P3,
+the practice cycles, runs 44-45; hourly frozen reads in S4, audit23, g3, c1. New tonight: the signed game-currency ledger with
+the band reader; V and the objective heads inside the JEPA CEM next to the validated goal term (no objective-priced JEPA plan
+has steered live yet); arrival by Recall instead of a judge. Recurring killers and the checks now required for launch: an
+exact-target test of the n-step V index (the 10-03 off-by-one, 55 h); reader_v8 supplies lives/coins/stars although FAILED.md
+says "do not reuse reader_v8" (per-field audit decides; failing fields excluded); respawn/warp masks verified; goal-approach
+non-regression ON vs OFF (the S4 timidity defect); the C-only assertion back; Recall arrival vs telemetry; a delivery
+pre-check and a looked-at film of the smoke; the objective-OFF arm restored; hourly reads 12 x 20 min; an event-count-based
+kill; no mid-run goal revision. The launch waits for V0-V5 and my reading of them.
+
 ## 2026-10-24 21:43: one tree (branch s5-loopon, Integrator): learner + attempts + Recall merged, the gate-era loop deleted
 B (2e1b4b7) and G (c92ca5a) merged without conflicts; deleted in 1794345: loop, chain, scorer, wmp, crl, sense, outcome,
 relation, verify, student, hands3d, local3d, map3d, atlas_view, map, words, review, reward, 39 test modules and the old
