@@ -3,6 +3,83 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 19:07: routes by recall built and merged (Builder F; couch/agent/recall.py; s4-int 7b21a72; runs/s5/recall)
+Index over the 11 telemetry stores (held-out bodies excluded): 2.31M nodes (every 5th tick, pooled tokens PCA-128), 2.28M
+directed temporal edges (cut at token jumps and respawns), 3.0M mutual-kNN retrieval edges above the own-data threshold 0.39
+with a same-direction look-alike guard; 720 MB on the GPU, built in 287 s, reloads in 1.2 s. Offline on 500 held-out pairs
+(stake / bars / course / own frames 5-30 s back): the subgoal 10-20 ticks along the recalled route is closer to the goal in 68%
+[65, 72] vs 47% following own memory forward and 42% with shuffled retrieval links; median gain 149 u; localisation 53 u median,
+94% within 300 u, never the wrong level. Known limits: 10.5% of retrieval edges join frames > 300 u apart (look-alike open
+grass), 9% of subgoals land > 1,000 u away; entering the course has no path by construction (token-jump edges cut; F is fixing
+by keeping them in the travel direction and stopping the subgoal before the jump). Cost 0.3-0.5 ms per body, 9-14 ms to localise
+40 bodies, 0.3 s per new goal's route (in the 2 Hz planner thread, never in act()). B integrates it into plan_loop with recall
+on / off / shuffled-links switches; tonight's screen on v2 weights: the two grounds goals and the 5-s lag, three arms.
+
+## 2026-10-24 19:06: two castle-grounds goal sets written (runs/s5/goals: approach_castle_door, enter_the_castle)
+Sol named them from a new sheet of the fleet's own believed castle-entrance moments (sheets A/B alone offered side-entrance
+courtyard frames). Approach the door: region on level 16 within 650 u of the front door (0, -3155), standing or door-opening,
+start outside; 2 exemplars, 1 passes (the other is 2,581 u out, kept and flagged). Enter the castle: level 16 -> 6; 2 exemplars
+and 2 clips, all pass. All four pictures come from one body's single entry (run45 body 12); a third exemplar from another body is
+being added. 12 goal files, 41 exemplars, 6 primary. E runs the harness primary on these two now.
+
+## 2026-10-24 19:02: the standing harness needs goals that start where the bodies are (Runner E)
+Ten-minute runs from power-on never leave the castle grounds (level 16; 12 body-runs so far), and all ten thinker goal sets
+start inside the castle or the course, so the goal-set primary had zero opportunities in every arm. Two grounds goal sets are
+being named by the thinker (approach the castle door; enter the castle, level 16 -> 6) and become the harness primary for
+10-minute runs from power-on, with the 5-s lag as secondary; the course goals are read only on runs long enough to get there.
+GPU 0 holds v3, v3b and F's index build, so E runs two arms at a time.
+
+## 2026-10-24 18:59: v3 / v3b / v2 offline at one hour (B; held-out bodies; retrieval ceiling 41 u)
+Relation triplets, single frame: v3 15.2% [13.3, 17.3], v3b 11.7%, v2 10.5%; within-scene with ties failing v3 13.7%;
+moment-pooled 29.5 / 27.6 / 25.5%; the recurrent SLOW STATE 45.6% (v3) and 47.4% (v3b): the only part that moves the number,
+still far from 80%; the starved invariance adds ~3 points to single frames, nothing to the slow state, and costs ~5 points of XP
+discrimination at 20 ticks. Slow-state 50-tick XP ranking 0.49-0.52: the slow predictor does not discriminate actions yet. Fast
+XP AUC unchanged (0.84 / 0.73-0.77 / 0.55-0.59). Steer metric (Spearman of latent distance to a goal's exemplar moments vs
+telemetry distance to its centre, 3,000 held-out frames per goal): the stake +0.38 to +0.41 in all three (a visible landmark);
+the red-coin mound -0.28 to -0.39, the platform pit -0.19 to -0.30, the lift ledge -0.17 to -0.25, the enclosure ~0: for those
+the latent distance GROWS as the body approaches, the exemplar views resemble far-away views. Coin rise still no gain over
+state-only. v4's precompute (residual ground motion) waits for the 19:30 behavioural read and a free GPU.
+
+## 2026-10-24 18:34: Astra round 17 folded (runs/s5/STAR.md 18:35): routes by recall first (40%), raw-pad metric rejected (5%)
+Builder F builds couch/agent/recall.py on s5-recall: retrieval localisation over the archive, directed temporal + guarded mutual-
+kNN edges, reverse Dijkstra per goal, subgoal frames for encode_goal, offline test on held-out bodies vs shuffled-links and
+temporal-only controls (2.5 h). B prepares v4 as visually grounded camera-compensated net displacement constraining a place
+component (20%), launched only if v3/v3b do not move the approach goals at 19:30. Screen = the goal-set harness, 4 bodies x 10
+min per arm vs parent and mechanism-shuffled control; primary = median approach-distance reduction.
+
+## 2026-10-24 18:31: THE PROBE: position IS in the frozen tokens; what fails is tying views of one place (runs/s5/probe_pos/README.md)
+Held-out bodies (33, 40k course ticks; training 300k ticks from 143 bodies; telemetry as the probe's target only): one pooled
+frame of PCA-64 tokens predicts course position to a median of 38 u [36, 42], 96.7% within 300 u, 98.6% within 650 u; 1-s and
+5-s windows add nothing (42 u); a conv on the full grid 51 u; yaw to 0.6 deg. Plain nearest neighbour by token cosine against
+the archive: 41 u, 95.6% within 300 u, as good from a different store (42 u). So the morning's "single-view place recognition at
+chance (0.20)" was a sparse-memory artefact: against the dense lifetime archive (~9k training frames within 300 u and 45 deg of
+a typical held tick) retrieval localises. The limit is the view: restricted to frames whose camera yaw differs by > 45 deg,
+retrieval misses by a median of 1,101 u, although 99.5% of held ticks have such a frame within 300 u. In the thinnest-coverage
+decile the probes drop to 169-222 u (63-71% within 300 u). Verdict: the substrate carries place; the tokens are a place-plus-view
+code; our losses never tie different views of one place together, which is exactly test (i). Consequences: (1) the agent can
+localise itself by retrieval against its own archive wherever it has been (a route of remembered frames is available without
+coordinates); (2) the latent needs a cross-view tie from the agent's own data: own-pad-integrated motion as the target of the
+metric (pairs close in own displacement are the same place whatever the camera did), not the 0.53% still-body pairs. Astra
+round 17 asked; B prepares v4 for after the 19:30 read.
+
+## 2026-10-24 18:29: honest shot, tests that inform ability, faster rejection (owner 18:20; runs/s5/STAR.md 18:25)
+Navigation restated: steer toward a visible thing, find a thing out of view (camera, route of landmarks), undo own motion over
+seconds; representation object-centric and egocentric, not a place code. Behavioural read from now: the thinker's goal sets
+(approach / reach / enter / climb) with telemetry distance change for approach goals, plus the 5-s lag; 1-2 s lags dropped.
+Standing harness on every hourly checkpoint (4 bodies x 10 min + shuffled, 25 min); rejection ladder in STAR.md. E's 19:30
+read and B's promotion rule changed accordingly; v2's gate and v3's run continue as the honest shot; next design change if v3
+does not move the approach goals: goal encoder attends to the goal's thing, planner cost = relation to it, inside the same JEPA.
+
+## 2026-10-24 18:13: owner asks "are we wasting time?"; the ceiling test before any further latent iteration (runs/s5/probe_pos)
+Partly yes: the stake pilot tested link 3 before link 1 existed (four agent-hours, no evidence about the pound), and today was
+the fourth attempt at a learned sense of place within a scene (quasimetric 09-29, time-to-goal head 10-16, map gate M-1 this
+morning, JEPA v2 this afternoon, v3 tonight), all hitting the same wall. Before another objective: a supervised probe on the
+FROZEN tokens predicting course position on held-out bodies (telemetry as the probe's target only, evaluation; the probe never
+enters the agent), single frame / 1 s / 5 s windows, vs training-mean and token-cosine retrieval baselines, with a yaw probe as
+the sanity check. Decision rule: if a probe places a body within 300 u, the information is in the substrate and the loss is the
+problem (v3-style work continues); if not, the substrate (PCA-64 DINO tokens on 15x20) is the problem and the next change is the
+input (raw features, the thumbnails, a longer window), not the objective. ~45 min on cuda:0 beside v3.
+
 ## 2026-10-24 17:57: goal moments carry their executed pads (s4-int 1016c77); still-body data is scarce
 B's slow goal state is a GRU over the 25 goal frames AND their ordered pads, so the loop now passes pad = (k, M, F) from the goal
 run's Store to encode_goal when the agent's signature has `pad` (neutral where a row is missing); agent.moment = -24..0, goals

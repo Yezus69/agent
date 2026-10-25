@@ -100,6 +100,10 @@ Use READ_FIRST.md: revisiting requires a materially changed mechanism, condition
   view descriptors against a large own memory; the navigation-memory run is parked until a place sensor exists (sequence matching, geometric verification, or a
   learned time-to-view signal are the untested options). The cross-patch route plumbing itself works (444/444 hop keyframes reached the frame channel).
 
+  CORRECTION (10-24 18:35, runs/s5/probe_pos): against the DENSE lifetime archive (732k rows) token-cosine retrieval localises a held-out course
+  frame to 41 u median (95.6% within 300 u, as good from a different store), and a supervised probe on one frame to 38 u; the earlier "at
+  chance" was a sparse-memory artefact (one body's keyframes). The valid negative is narrower: retrieval fails ACROSS views (camera yaw > 45
+  deg apart: 1,101 u) and in thin coverage (170-220 u); the tokens are a place-plus-view code.
 - **On-top contact sense from depth + per-pixel masks, single frame (10-24 14:20, runs/s5/relation/RELATION.md)** — precision 0.31-0.56 at recall 0.5 vs Sol on
   stake-visible clips (bar 0.8); the judge's single-frame "yes" is not a feet-on-top label (2 of 11 truly on the surface; the rest edge-hangs or in the air); one
   frame cannot separate a surface stand from an edge hang (above vs on separates at AUC 0.90); the foot head marks the ground under an elevated body. What works:
