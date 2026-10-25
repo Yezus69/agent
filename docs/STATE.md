@@ -3,6 +3,13 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 21:43: one tree (branch s5-loopon, Integrator): learner + attempts + Recall merged, the gate-era loop deleted
+B (2e1b4b7) and G (c92ca5a) merged without conflicts; deleted in 1794345: loop, chain, scorer, wmp, crl, sense, outcome,
+relation, verify, student, hands3d, local3d, map3d, atlas_view, map, words, review, reward, 39 test modules and the old
+gate/wm scripts; drive.py is learner-only; ROW/XP/ACTIVE/CONTROL moved to motor.py. Suite 113 passed, 1 skipped (the live-game
+test), one pre-existing flaky fake-game race in test_adapter_sm64. The ledger is being built; V1 (reader audit) next; the
+launch is held for the prior-art audit's checks.
+
 ## 2026-10-24 21:37: CORRECTION to the 21:23 entry: the objective ledger HAS run before; a prior-art audit is running
 My claim that "the objective -> value -> action link was never switched on" was false as stated: the 10-03 rebuild had reward.py
 (the game's own counters: objective ledger + progress potential); run n1 (10-05) played 22.5 h on a star-only reward with the
