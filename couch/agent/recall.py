@@ -26,7 +26,7 @@ class Recall:
         self.rng, self.io = np.random.default_rng(seed), ThreadPoolExecutor(4)
         self.routes, self.cache, self.lookup, self.info, self.goals = OrderedDict(), OrderedDict(), {}, {}, {}
         self.W, self.cut, self.tie, self.N, self.F, self.g = None, None, None, 0, None, None
-        self.S, self.R, self.B, self.nxt, self.prv, self.gap = (np.zeros(0, t) for t in (np.int32, np.int64, np.int32, np.int64, np.int64, np.int32))
+        self.S, self.R, self.B, self.nxt, self.prv, self.gap, self.jmp = (np.zeros(0, t) for t in (np.int32, np.int64, np.int32, np.int64, np.int64, np.int32, bool))
         self.pairs, self.ksim, self.done, self.last = np.zeros((0, 2), np.int64), np.zeros((0, k), np.float32), [0] * len(self.runs), {}
         if build:
             self.build()
@@ -64,6 +64,7 @@ class Recall:
             w, v = torch.linalg.eigh(p.T @ p / len(p))
             self.W = v[:, -self.dim:].flip(1).contiguous()
             del p
+        self.grow(sum(int(self.grid(i, self.done[i], run.R)[1].sum()) for i, run in enumerate(self.runs)))
         cand = []
         for i, run in enumerate(self.runs):
             cand.append(self.add(i, self.done[i], run.R))
@@ -113,6 +114,7 @@ class Recall:
         S, R, B = (np.concatenate(z) for z in zip(*out))
         self.S, self.R, self.B = np.r_[self.S, S], np.r_[self.R, R], np.r_[self.B, B]
         self.nxt, self.prv, self.gap = np.r_[self.nxt, np.full(len(S), -1)], np.r_[self.prv, np.full(len(S), -1)], np.r_[self.gap, np.zeros(len(S), np.int32)]
+        self.jmp = np.r_[self.jmp, np.zeros(len(S), bool)]
         self.ksim = np.r_[self.ksim, np.full((len(S), self.k), -2.0, np.float32)]
         self.lookup.pop(i, None)
         idx = base + np.lexsort((R, B))
@@ -138,11 +140,8 @@ class Recall:
         return np.concatenate(out)
 
     def link(self, u, v, c):
-        keep = c >= self.cut
-        u, v = u[keep], v[keep]
-        self.nxt[u], self.prv[v], self.gap[u] = v, u, (self.R[v] - self.R[u]).astype(np.int32)
-        self.info["temporal"] = int((self.nxt >= 0).sum())
-        self.info["jumps"] = self.info.get("jumps", 0) + int((~keep).sum())
+        self.nxt[u], self.prv[v], self.gap[u], self.jmp[u] = v, u, (self.R[v] - self.R[u]).astype(np.int32), c < self.cut
+        self.info["temporal"], self.info["jumps"] = int((self.nxt >= 0).sum()), int(self.jmp.sum())
 
     def knn(self, q, qb=1024, db=131072):
         vals, idx = [], []
@@ -165,7 +164,8 @@ class Recall:
     def offset(self, x, s):
         p = self.nxt if s > 0 else self.prv
         for _ in range(abs(s)):
-            x = np.where(x >= 0, p[np.maximum(x, 0)], -1)
+            y = np.where(x >= 0, p[np.maximum(x, 0)], -1)
+            x = np.where((y >= 0) & ~self.jmp[np.maximum(x if s > 0 else y, 0)], y, -1)
         return x
 
     def guard(self, i, j):
@@ -283,19 +283,21 @@ class Recall:
             run = Run(s, EXCLUDE)
         return self.resolve(np.asarray(run.v["tok"][int(r), int(b)]))
 
-    def ahead(self, u, g, d, succ):
-        if d[u] <= 2 * REACH:
-            return g
-        v, t = u, 0
+    def ahead(self, u, g, succ):
+        v, t, pick = u, 0, None
         for _ in range(256):
             w = succ[v]
             if v == g or w < 0:
                 break
+            if self.nxt[v] == w and self.jmp[v]:
+                return v, t
+            if t >= REACH:
+                break
             t += self.gap[v] if self.nxt[v] == w else 0
             v = int(w)
-            if t >= AHEAD:
-                break
-        return v
+            if pick is None and t >= AHEAD:
+                pick = v, t
+        return (v, t) if v == g or pick is None else pick
 
     def frames(self, v):
         if v in self.cache:
@@ -330,8 +332,8 @@ class Recall:
             if not pick:
                 continue
             u = int(nb[j, pick[0]])
-            v = self.ahead(u, g, d, succ)
-            out[i] = (self.frames(v) | {"node": v, "at": u, "goal": g, "left": int(d[u] // 2)}, float(sim[j, pick[0]]))
+            v, t = self.ahead(u, g, succ)
+            out[i] = (self.frames(v) | {"node": v, "at": u, "goal": g, "left": int(t), "total": int(d[u] // 2), "jump": bool(self.jmp[v] and succ[v] == self.nxt[v] and v != g)}, float(sim[j, pick[0]]))
         self.info["t_call"] = round(time.time() - t0, 4)
         return out
 
@@ -356,7 +358,7 @@ class Recall:
         return self.N - n0
 
     def state(self):
-        return {"W": self.W.cpu(), "cut": self.cut, "tie": self.tie, "F": self.F[:self.N].cpu(), "S": self.S, "R": self.R, "B": self.B, "nxt": self.nxt, "prv": self.prv, "gap": self.gap,
+        return {"W": self.W.cpu(), "cut": self.cut, "tie": self.tie, "F": self.F[:self.N].cpu(), "S": self.S, "R": self.R, "B": self.B, "nxt": self.nxt, "prv": self.prv, "gap": self.gap, "jmp": self.jmp,
                 "pairs": self.pairs, "ksim": self.ksim, "done": list(self.done), "last": dict(self.last), "roots": [str(r.root) for r in self.runs], "allow": [a.copy() for a in self.allow],
                 "cfg": {"dim": self.dim, "step": self.step, "k": self.k, "hop": self.hop}, "info": dict(self.info)}
 
@@ -364,7 +366,7 @@ class Recall:
         for root in st["roots"][len(self.runs):]:
             self.runs.append(Run(root, EXCLUDE))
         self.allow = [np.asarray(a) for a in st["allow"]]
-        for x in ("cut", "tie", "S", "R", "B", "nxt", "prv", "gap", "pairs", "ksim", "last", "info"):
+        for x in ("cut", "tie", "S", "R", "B", "nxt", "prv", "gap", "jmp", "pairs", "ksim", "last", "info"):
             setattr(self, x, st[x])
         self.dim, self.step, self.k, self.hop = (st["cfg"][x] for x in ("dim", "step", "k", "hop"))
         self.done, self.W, self.N, self.F = list(st["done"]), st["W"].to(self.dev), 0, None
