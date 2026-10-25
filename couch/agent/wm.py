@@ -290,7 +290,7 @@ class Model(nn.Module):
         x = self.place(z[:, :J * SLOW]).unflatten(1, (J, SLOW))
         return self.slow.state(x, padvec(pad[:, :J * SLOW]).unflatten(1, (J, SLOW)))
 
-    def loss(self, tok, pad, cam=None, evb=None, term=None, foot=None, par=None):
+    def loss(self, tok, pad, cam=None, evb=None, term=None, foot=None, par=None, keep=False):
         z = self.encode(tok)
         a = blocks(pad, self.k)
         zk = z[:, ::self.k][:, :a.shape[1]]
@@ -364,6 +364,8 @@ class Model(nn.Module):
             out["persist"] = (zk[:, :-1] - zk[:, 1:]).pow(2).mean()
             out["std"] = z.float().std((0, 1)).mean()
         out["loss"] = loss
+        if keep:
+            out["z"] = z.detach()
         return out
 
 
@@ -372,6 +374,7 @@ class Feed:
         self.ar, self.hist, self.lock, self.cursor, self.camdir = archive, hist, threading.Lock(), 0, camdir
         self.fd = [os.open(r.root / "tok.bin", os.O_RDONLY) for r in archive.runs]
         self.cams, self.pars, self.evs, self.drawn = [None] * len(archive.runs), [None] * len(archive.runs), [None] * len(archive.runs), {}
+        self.objs = [None] * len(archive.runs)
         self.pool = ThreadPoolExecutor(threads)
 
     def keys(self, batch, L, split="train", recent=None):
@@ -409,17 +412,34 @@ class Feed:
         out[:len(x)] = x
         return out
 
+    def obj(self, s, t, b, L):
+        from couch.agent.ledger import LABELS, name
+        run = self.ar.runs[s]
+        if run.v.get("r") is not None:
+            x = (np.asarray(run.v["r"][t:t + L, b], np.float32), np.asarray(run.v["rsrc"][t:t + L, b], np.uint8))
+        else:
+            if self.objs[s] is None or len(self.objs[s][0]) < t + L:
+                f = os.path.join(LABELS, name(run.root))
+                k = os.path.getsize(f + ".src.bin") // run.n if os.path.exists(f + ".src.bin") else 0
+                self.objs[s] = (np.memmap(f + ".r.bin", np.float16, "r", shape=(k, run.n)), np.memmap(f + ".src.bin", np.uint8, "r", shape=(k, run.n))) if k else (np.zeros((0, run.n), np.float16), np.zeros((0, run.n), np.uint8))
+            x = (np.asarray(self.objs[s][0][t:t + L, b], np.float32), np.asarray(self.objs[s][1][t:t + L, b], np.uint8))
+        r, src = np.zeros(L, np.float32), np.zeros(L, np.uint8)
+        r[:len(x[0])], src[:len(x[1])] = x
+        return r, src
+
     def one(self, s, t, b, L):
         run, out = self.ar.runs[s], np.empty((L, 15, 20, 64), np.int8)
         for i in range(L):
             out[i] = np.frombuffer(os.pread(self.fd[s], 19200, ((t + i) * run.n + b) * 19200), np.int8).reshape(15, 20, 64)
         r = np.arange(t, t + L)
         foot = np.asarray(run.v["foot"][t:t + L, b], np.float32) if run.v.get("foot") is not None else np.full((L, 5), np.nan, np.float32)
-        return out, np.asarray(run.v["pad"][t:t + L, b], np.int64), self.cam(s, t, b, L), self.evb(s, t, b, L), run.term[r, b], foot, self.cam(s, t, b, L, "par")
+        cnt = np.asarray(run.v["count"][t:t + L, b], np.int16) if run.v.get("count") is not None else np.full((L, 4), -1, np.int16)
+        flag = np.asarray(run.v["flag"][t:t + L, b], np.uint8)
+        return (out, np.asarray(run.v["pad"][t:t + L, b], np.int64), self.cam(s, t, b, L), self.evb(s, t, b, L), run.term[r, b], foot, self.cam(s, t, b, L, "par"), *self.obj(s, t, b, L), cnt, flag)
 
     def read(self, key, L):
         cols = zip(*self.pool.map(lambda x: self.one(int(x[0]), int(x[1]), int(x[2]), L), key))
-        return {k: torch.from_numpy(np.stack(v)) for k, v in zip(("tokens", "pad", "cam", "evb", "term", "foot", "par"), cols)}
+        return {k: torch.from_numpy(np.stack(v)) for k, v in zip(("tokens", "pad", "cam", "evb", "term", "foot", "par", "r", "src", "cnt", "flag"), cols)}
 
     def sample(self, batch, seq_len, hist=None, split="train"):
         L = (self.hist if hist is None else hist) + seq_len

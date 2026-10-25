@@ -659,7 +659,7 @@ THUMB, VERSION = (72, 96), 2
 
 def layout(factors, extra=True):
     return {"tok": (np.int8, (15, 20, 64)), "foot": (np.float16, (5,)), "pad": (np.int8, (len(factors),)), "y": (np.float16, (len(Store.SLOTS), 2)), "flag": (np.uint8, ()), "count": (np.int16, (4,)), "tick": (np.int64, ()),
-            "ev": (np.uint8, ()), "meter": (np.uint8, ()), "ms": (np.uint8, ()), "ent": (REC, (SLOTS,))} | ({"thumb": (np.int64, (2,)), "hud": (np.int16, (4,)), "prob": (np.float16, ()), "ack": (ACK, ()), "err": (np.float16, ())} if extra else {})
+            "ev": (np.uint8, ()), "meter": (np.uint8, ()), "ms": (np.uint8, ()), "ent": (REC, (SLOTS,))} | ({"thumb": (np.int64, (2,)), "hud": (np.int16, (4,)), "prob": (np.float16, ()), "ack": (ACK, ()), "err": (np.float16, ()), "r": (np.float16, ()), "rsrc": (np.uint8, ())} if extra else {})
 
 
 def jpeg(rgb, quality=90):
@@ -673,7 +673,7 @@ def unjpeg(blob, ix):
 
 class Store:
     SLOTS = (4, 9, 14, 19)
-    FILL = {"ev": 0, "meter": 255, "ms": 0, "ent": 0, "thumb": 255, "hud": 255, "prob": 255, "ack": 255, "err": 255}
+    FILL = {"ev": 0, "meter": 255, "ms": 0, "ent": 0, "thumb": 255, "hud": 255, "prob": 255, "ack": 255, "err": 255, "r": 0, "rsrc": 0}
     MARK = ("ev", "ms")
     FILE = {"ent": "../entities.bin"}
 

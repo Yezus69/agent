@@ -18,6 +18,49 @@ from couch.agent.wm import EV as EVN, FACT, NEUTRAL, SLOW, Feed, Model, blocks, 
 
 COUNTERS = ("coins", "stars", "lives", "health")
 ERRCTX = 32
+GAMMA, NSTEP, ARRIVE, TCOPY, LAM = 0.999, 10, 10, 250, 0.5
+MODES = ("on", "off", "shuffled")
+
+
+def hudfeat(cnt):
+    v = torch.as_tensor(cnt)[..., :3].float()
+    return torch.cat([torch.log1p(v.clamp(min=0)) / 3, (v >= 0).float()], -1)
+
+
+class Value(nn.Module):
+    def __init__(self, d=240, g=240, w=512):
+        super().__init__()
+        self.cfg = {"d": d, "g": g, "w": w}
+        self.net = nn.Sequential(nn.Linear(d + g + 1 + 6, w), nn.LayerNorm(w), nn.GELU(), nn.Linear(w, w), nn.LayerNorm(w), nn.GELU(), nn.Linear(w, 1))
+
+    def forward(self, z, goal, paid, hud):
+        return self.net(torch.cat([z.float(), goal.float(), paid.float()[..., None], hud.float()], -1))[..., 0]
+
+
+def ends(src, flag):
+    from couch.agent.ledger import DONE, LIFE_DOWN
+    return ((torch.as_tensor(src).long() & LIFE_DOWN) > 0) | ((torch.as_tensor(flag).long() & DONE) > 0)
+
+
+def vtarget(r, end, vnext, n=NSTEP, gamma=GAMMA):
+    B, L = r.shape
+    T = L - n
+    c = torch.cat([torch.zeros_like(r[:, :1]), end.float().cumsum(1)], 1)
+    t = torch.arange(T, device=r.device)
+    g = torch.zeros(B, T, device=r.device)
+    for k in range(1, n + 1):
+        alive = (c[:, t + k] - c[:, t + 1]) == 0
+        g = g + (gamma ** (k - 1)) * r[:, t + k] * alive
+    boot = (c[:, t + n + 1] - c[:, t + 1]) == 0
+    return g + (gamma ** n) * vnext[:, n:] * boot
+
+
+def evbits(src, flag):
+    from couch.agent.ledger import COIN_UP, LIFE_DOWN, STAR
+    s = torch.as_tensor(src).long()
+    e = ((s & LIFE_DOWN) > 0).long() | (((s & COIN_UP) > 0).long() << 1) | (((s & STAR) > 0).long() << 2)
+    end = ends(src, flag)
+    return e.to(torch.uint8), torch.cat([end[:, 1:], torch.zeros_like(end[:, :1])], 1)
 
 
 def tensors(x, dev):
@@ -74,7 +117,7 @@ class Attempts:
 
 
 class Learner:
-    def __init__(self, model, sampler=None, device="cuda", batch=32, seq=50, lr=1e-4, wd=1e-3, clip=1.0, warm=1000, policy=None, plr=3e-4, every=50, states=64, plan=(128, 16, 4), horizons=(10, 20), chunk=False):
+    def __init__(self, model, sampler=None, device="cuda", batch=32, seq=50, lr=1e-4, wd=1e-3, clip=1.0, warm=1000, policy=None, plr=3e-4, every=50, states=64, plan=(128, 16, 4), horizons=(10, 20), chunk=False, value=None, mode=None, heads=False, seed=0):
         self.dev = torch.device(device)
         self.model, self.sampler, self.batch, self.seq, self.clip, self.warm, self.lr = model.to(self.dev), sampler, batch, seq, clip, warm, lr
         self.every, self.states, self.plan, self.horizons, self.chunk = every, states, plan, horizons, chunk
@@ -87,26 +130,79 @@ class Learner:
         self.popt = torch.optim.AdamW(self.policy.parameters(), lr=plr, weight_decay=wd)
         self.n, self.q, self.hitp, self.prior = 0, None, {"a": -4.0, "b": 1.0, "level": 1.01}, PRIOR.clone().to(self.dev)
         self.amp = lambda: torch.autocast(self.dev.type, torch.bfloat16, enabled=self.dev.type == "cuda")
+        self.mode = mode or os.environ.get("JEPA_OBJECTIVE", "on")
+        if self.mode not in MODES:
+            raise ValueError(f"JEPA_OBJECTIVE must be one of {MODES}")
+        self.value = (value or Value(model.d - model.v, model.d - model.v)).to(self.dev)
+        self.vtarget = Value(**self.value.cfg).to(self.dev)
+        self.vtarget.load_state_dict(self.value.state_dict())
+        self.vopt = torch.optim.AdamW(self.value.parameters(), lr=3e-4, weight_decay=wd)
+        self.heads, self.gen = heads, torch.Generator(device="cpu").manual_seed(seed)
+        if heads:
+            for k, q in self.model.named_parameters():
+                q.requires_grad_(k.startswith(("ep.", "es.")))
+
+    def outcomes(self, bt):
+        B = bt["r"].shape[0]
+        if self.mode == "shuffled":
+            perm = torch.randperm(B, generator=self.gen).to(self.dev)
+            for k in ("r", "src"):
+                bt[k] = bt[k][perm]
+        bt["evb"], bt["term"] = evbits(bt["src"], bt["flag"])
+        return bt
+
+    def vupdate(self, bt, z):
+        from couch.agent.ledger import GOAL, RATE
+        md, B, L = self.model, *bt["r"].shape
+        zp = md.place(z.float())
+        hud = hudfeat(bt["cnt"])
+        r = bt["r"].float() - RATE["goal"] * ((bt["src"].long() & GOAL) > 0).float()
+        end = ends(bt["src"], bt["flag"])
+        kind = torch.randint(0, 3, (B,), generator=self.gen).to(self.dev)
+        grow = (L // 2 + torch.randint(0, L - L // 2, (B,), generator=self.gen)).to(self.dev)
+        arr = (grow - ARRIVE).clamp(min=1)
+        if self.mode == "shuffled":
+            arr = arr[torch.randperm(B, generator=self.gen).to(self.dev)]
+        rows = torch.arange(L, device=self.dev)
+        gv = zp[torch.arange(B, device=self.dev), grow]
+        gv = torch.where((kind == 0)[:, None], torch.zeros_like(gv), torch.where((kind == 2)[:, None], gv.roll(1, 0), gv))
+        hind = (kind == 1)[:, None]
+        paid = hind & (rows[None] >= arr[:, None])
+        r = r + RATE["goal"] * (hind & (rows[None] == arr[:, None])).float()
+        G = gv[:, None].expand(B, L, -1)
+        with torch.no_grad():
+            vn = self.vtarget(zp, G, paid, hud)
+            tgt = vtarget(r, end, vn)
+        v = self.value(zp[:, :L - NSTEP], G[:, :L - NSTEP], paid[:, :L - NSTEP], hud[:, :L - NSTEP])
+        loss = F.smooth_l1_loss(v, tgt, beta=0.1)
+        self.vopt.zero_grad(set_to_none=True)
+        loss.backward()
+        self.vopt.step()
+        if self.n % TCOPY == 0:
+            self.vtarget.load_state_dict(self.value.state_dict())
+        return {"v_loss": float(loss.detach()), "v_mean": float(v.detach().mean()), "v_std": float(v.detach().std()), "r_events": float((r != 0).float().sum())}
 
     def update(self, bt):
-        bt = tensors(bt, self.dev)
-        self.model.train()
+        bt = self.outcomes(tensors(bt, self.dev))
+        self.model.train(not self.heads)
         for g in self.opt.param_groups:
             g["lr"] = self.lr * min(1.0, (self.n + 1) / self.warm)
         with self.amp():
-            o = self.model.loss(bt["tokens"], bt["pad"].long(), bt.get("cam"), bt.get("evb"), bt.get("term"), bt.get("foot"), bt.get("par"))
+            o = self.model.loss(bt["tokens"], bt["pad"].long(), bt.get("cam"), bt.get("evb"), bt.get("term"), bt.get("foot"), bt.get("par"), keep=True)
+        z = o.pop("z")
         self.opt.zero_grad(set_to_none=True)
         o["loss"].backward()
-        o["gnorm"] = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.clip)
+        o["gnorm"] = torch.nn.utils.clip_grad_norm_([q for q in self.model.parameters() if q.requires_grad], self.clip)
         self.opt.step()
         self.n += 1
+        vm = self.vupdate(bt, z)
         with torch.no_grad():
             self.prior.mul_(0.99).add_(0.01 * padvec(bt["pad"]).flatten(0, -2).mean(0))
         rate = o.pop("ev_rate", None)
-        m = dict(zip(o, torch.stack([v.detach().float() for v in o.values()]).tolist()))
+        m = dict(zip(o, torch.stack([v.detach().float() for v in o.values()]).tolist())) | vm
         if rate is not None:
             m["ev_rate"] = [round(x, 5) for x in rate.tolist()]
-        if self.every and self.n % self.every == 0 and self.model.k == 1:
+        if self.every and self.n % self.every == 0 and self.model.k == 1 and not self.heads:
             m |= self.teach(bt)
         if self.attempts is not None and self.n % 5 == 0:
             m |= self.attempt_update()
@@ -267,7 +363,8 @@ class Learner:
     def state_dict(self):
         cur = self.sampler.state_dict() if hasattr(self.sampler, "state_dict") else getattr(self.sampler, "cursor", None)
         return {"cfg": self.model.cfg, "pcfg": self.policy.cfg, "model": self.model.state_dict(), "policy": self.policy.state_dict(), "opt": self.opt.state_dict(), "popt": self.popt.state_dict(),
-                "step": self.n, "cursor": cur, "hit": dict(self.hitp), "prior": self.prior.cpu(), "hithead": self.hithead.state_dict()}
+                "step": self.n, "cursor": cur, "hit": dict(self.hitp), "prior": self.prior.cpu(), "hithead": self.hithead.state_dict(),
+                "vcfg": self.value.cfg, "value": self.value.state_dict(), "vtarget": self.vtarget.state_dict(), "vopt": self.vopt.state_dict(), "objective": self.mode, "unit": getattr(self, "unit", None)}
 
     def load_state_dict(self, st):
         self.model.load_state_dict(st["model"])
@@ -279,6 +376,12 @@ class Learner:
         self.prior = st.get("prior", self.prior).to(self.dev)
         if "hithead" in st:
             self.hithead.load_state_dict(st["hithead"])
+        if "value" in st:
+            self.value.load_state_dict(st["value"])
+            self.vtarget.load_state_dict(st.get("vtarget", st["value"]))
+            if "vopt" in st and not self.heads:
+                self.vopt.load_state_dict(st["vopt"])
+        self.unit = st.get("unit")
         cur = st.get("cursor")
         if cur is not None and self.sampler is not None:
             if hasattr(self.sampler, "load_state_dict"):
@@ -425,6 +528,24 @@ class Agent:
         self.harm, self.hstat = os.environ.get("JEPA_HARM", "off") == "on", []
         self.chunks, self.xp, self.pstream = Chunks(n, FACT, int(time.time()) % 2 ** 31), np.zeros(n, bool), None
         self.amp = lambda: torch.autocast(self.dev.type, torch.bfloat16, enabled=self.dev.type == "cuda")
+        self.objective = os.environ.get("JEPA_OBJECTIVE", "off")
+        if self.objective not in MODES:
+            raise ValueError(f"JEPA_OBJECTIVE must be one of {MODES}")
+        self.free = os.environ.get("JEPA_FREEPLAN", "0") == "1"
+        if self.free and self.objective == "off":
+            raise ValueError("JEPA_FREEPLAN needs JEPA_OBJECTIVE on or shuffled")
+        self.value = Value(**st.get("vcfg", {"d": self.gdim, "g": self.gdim})).to(self.dev).eval()
+        if "value" in st:
+            self.value.load_state_dict(st["value"])
+        elif self.objective != "off":
+            raise ValueError("JEPA_OBJECTIVE is on but the checkpoint has no value head")
+        self.unit = st.get("unit")
+        if self.objective != "off" and not self.unit:
+            raise ValueError("JEPA_OBJECTIVE is on but the checkpoint has no goal-distance unit")
+        self.paid, self.hud = torch.zeros(n, dtype=torch.bool, device=self.dev), torch.zeros(n, 6, device=self.dev)
+        self.route = np.full(n, -1, np.int64)
+        self.src, self.pver_of = np.zeros(n, np.uint8), torch.full((n,), -1, dtype=torch.long, device=self.dev)
+        self.plog, self.pbuf = None, []
 
     @torch.no_grad()
     def observe(self, tok, thumb, hud, pad, first):
@@ -488,6 +609,7 @@ class Agent:
             self.ptick = torch.where(new, -10 ** 9, self.ptick)
             for i in new.nonzero().flatten().tolist():
                 self.gframe[i] = self.gframes.get(graw[i].cpu().numpy().tobytes()) if has[i] else None
+                self.route[i] = -1
             self.goal, self.left = torch.where(has[:, None], goal, self.goal), left.clone()
             j = self.tick - self.ptick
             use = has & (j >= 0) & (j < self.plen)
@@ -496,11 +618,23 @@ class Agent:
                 probs = Pad(self.policy(z, goal[:, :self.gdim], left)[:, 0]).probs
             if use.any() and not self.blend:
                 probs = torch.where(use[:, None], hot(self.plans[torch.arange(self.n, device=self.dev), j.clamp(0, self.plans.shape[1] - 1)]), probs)
-            probs = torch.where(has[:, None], probs, hot(torch.as_tensor(self.chunks.step(), device=self.dev)))
-            self.xp = (~has).cpu().numpy()
+            free = ~has & (j >= 0) & (j < self.plen) & self.free
+            if free.any():
+                probs = torch.where(free[:, None], hot(self.plans[torch.arange(self.n, device=self.dev), j.clamp(0, self.plans.shape[1] - 1)]), probs)
+            cmd = has | free
+            probs = torch.where(cmd[:, None], probs, hot(torch.as_tensor(self.chunks.step(), device=self.dev)))
+            self.xp = (~cmd).cpu().numpy()
+            src = torch.where(~cmd, 3, torch.where(torch.as_tensor(self.blend, device=self.dev) & has, 2, torch.where(use | free, 1, 0)))
+            self.src = src.to(torch.uint8).cpu().numpy()
         if self.plan and self.planner is None:
             self.plan_start()
         return Pad.from_probs(probs)
+
+    @torch.no_grad()
+    def context(self, paid, cnt):
+        with self.lock:
+            self.paid = torch.as_tensor(np.asarray(paid, bool), device=self.dev)
+            self.hud = hudfeat(np.asarray(cnt)).to(self.dev)
 
     @torch.no_grad()
     def hit(self, h, z, goal):
@@ -521,6 +655,7 @@ class Agent:
                 return
             self.planning = True
             self.pmodel = Model(**self.model.cfg).to(self.dev).eval()
+            self.pvalue = Value(**self.value.cfg).to(self.dev).eval()
             self.pstream = torch.cuda.Stream(self.dev) if self.dev.type == "cuda" and os.environ.get("JEPA_PSTREAM", "1") != "0" else None
             self.planner = threading.Thread(target=self.plan_loop, daemon=True)
         self.planner.start()
@@ -534,10 +669,12 @@ class Agent:
                 with self.lock:
                     if self.pver != self.version:
                         self.pmodel.load_state_dict(self.model.state_dict())
+                        self.pvalue.load_state_dict(self.value.state_dict())
                         self.pver = self.version
-                    live = (self.left > 0) & (self.len > 1)
+                    live = ((self.left > 0) | torch.as_tensor(self.free, device=self.dev)) & (self.len > 1)
                     slow = live & (self.left >= self.slowleft) & (self.goal[:, self.gdim:].abs().sum(-1) > 0) & (self.len >= SLOW) if self.pmodel.slow is not None else torch.zeros_like(live)
-                    snap = {k: (self.z[m].clone(), self.a[m].clone(), self.goal[m].clone(), self.tick[m].clone(), m.nonzero().flatten()) for k, m in (("fast", live & ~slow), ("slow", slow))}
+                    snap = {k: (self.z[m].clone(), self.a[m].clone(), torch.where((self.left[m] > 0)[:, None], self.goal[m], torch.zeros_like(self.goal[m])), self.tick[m].clone(), m.nonzero().flatten()) for k, m in (("fast", live & ~slow), ("slow", slow))}
+                    ctx = (self.paid.clone(), self.hud.clone(), self.left.clone())
                     rq = [i for i in live.nonzero().flatten().tolist() if self.gframe[i] is not None] if self.recall is not None else []
                     rtok = self.tok[rq].clone() if rq else None
                 if rq:
@@ -553,7 +690,10 @@ class Agent:
                         if kind == "fast":
                             ac = padvec(torch.cat([a[:, 1:], a[:, -1:]], 1))
                             hinfo = {}
-                            best, _, _ = cem(self.pmodel, zc, ac, g[:, :self.gdim], self.horizon, 1, S=S, E=E, iters=it, prior=self.prior, space=self.pmodel.place, chunk=self.chunk, reach=self.cost == "reach", harm=self.harmfn(), info=hinfo)
+                            ob = self.objfn(g[:, :self.gdim], ctx[0][idx], ctx[1][idx], ctx[2][idx] > 0) if self.objective != "off" else None
+                            best, _, _ = cem(self.pmodel, zc, ac, g[:, :self.gdim], self.horizon, 1, S=S, E=E, iters=it, prior=self.prior, space=self.pmodel.place, chunk=self.chunk, reach=self.cost == "reach", harm=self.harmfn(), info=hinfo, objective=ob)
+                            if ob is not None and "parts" in hinfo:
+                                self.pbuf.append((idx.cpu().numpy(), tk.cpu().numpy(), hinfo["parts"].float().cpu().numpy(), hinfo["spread"].float().cpu().numpy(), self.pver))
                             if "harm" in hinfo:
                                 self.hstat = (self.hstat + [float(hinfo["harm"].mean()), float(hinfo["harm"].amin(1).mean())])[-200:]
                         else:
@@ -569,12 +709,38 @@ class Agent:
                 with self.lock:
                     for idx, best, tk in done:
                         self.plans[idx, :best.shape[1]], self.ptick[idx], self.plen[idx] = best, tk, best.shape[1]
+                        self.pver_of[idx] = self.pver
                         self.nplan += len(idx)
                     if done:
                         self.ptimes = (self.ptimes + [(time.time(), time.time() - t0, sum(len(d[0]) for d in done))])[-200:]
+                self.flushlog()
             except Exception as e:
                 self.info = dict(self.info, plan_error=repr(e))
             time.sleep(max(0.0, 1.0 / self.hz - (time.time() - t0)))
+
+    def objfn(self, goal, paid, hud, has):
+        from couch.agent.ledger import RATE
+        md, V, H, unit = self.pmodel, self.pvalue, self.horizon, float(self.unit)
+
+        def f(zs, gcost):
+            N, S = zs.shape[:2]
+            zl = zs[:, :, -1]
+            p = torch.sigmoid(md.event(zl).float())[..., 1]
+            rhat = RATE["stars"] * p[..., 2] + RATE["coins"] * p[..., 1] - RATE["lives"] * torch.maximum(p[..., 0], p[..., 3])
+            v = (GAMMA ** H) * V(md.place(zl), goal[:, None].expand(N, S, -1), paid[:, None].expand(N, S), hud[:, None].expand(N, S, -1))
+            gt = torch.where(has[:, None], LAM * gcost / unit, torch.zeros_like(gcost))
+            return rhat + v, torch.stack([gt, rhat, v], -1)
+        return f
+
+    def flushlog(self):
+        if self.plog is None or not self.pbuf:
+            self.pbuf = []
+            return
+        with open(self.plog, "a") as fh:
+            for idx, tk, parts, spread, ver in self.pbuf:
+                for i, t, pt, sp in zip(idx.tolist(), tk.tolist(), parts.tolist(), spread.tolist()):
+                    fh.write(json.dumps({"body": i, "tick": t, "goal": round(pt[0], 5), "reward": round(pt[1], 6), "value": round(pt[2], 5), "cost": round(pt[0] - pt[1] - pt[2], 5), "spread": round(sp, 5), "version": ver}) + "\n")
+        self.pbuf = []
 
     def attach_recall(self, mode="on", index="/home/yezus/agent/runs/s5/recall/index.pt", seed=0):
         from couch.agent.archive import Archive
@@ -606,6 +772,7 @@ class Agent:
             if i in sub:
                 g["subgoal"] += 1
                 ttg = int(sub[i][0].get("total", sub[i][0]["left"]))
+                self.route[i] = ttg
                 g["ticks_to_goal"].append(ttg)
                 self.rstat["subgoal_replans"] += 1
                 self.rstat["ticks_to_goal"] = (self.rstat["ticks_to_goal"] + [ttg])[-500:]
@@ -637,6 +804,7 @@ class Agent:
         head = subprocess.run(["g" + "it", "rev-parse", "HEAD"], cwd=here, capture_output=True, text=True).stdout.strip()
         return {"code_commit": head, "parent_checkpoint": self.src, "step": int((self.ckpt or {}).get("step", 0)), "goal": self.goalkind, "cost": self.cost, "harm": self.harm, "harm_op": self.hitp.get("harm_op"),
                 "recall": self.rmode, "recall_index": os.environ.get("JEPA_RECALL_INDEX", "/home/yezus/agent/runs/s5/recall/index.pt") if self.rmode != "off" else None, "chunk": self.chunk,
+                "objective": self.objective, "unit": self.unit, "lambda": LAM, "gamma": GAMMA, "nstep": NSTEP, "free": self.free,
                 "search": list(self.search), "horizon": self.horizon, "hz": self.hz, "hit_level": self.level, "moment": list(self.moment), "model_cfg": self.model.cfg}
 
     def state_dict(self):
@@ -645,7 +813,8 @@ class Agent:
                 return self.learner.state_dict()
         if self.ckpt is not None:
             return self.ckpt
-        return {"cfg": self.model.cfg, "pcfg": self.policy.cfg, "model": self.model.state_dict(), "policy": self.policy.state_dict(), "step": 0, "hit": self.hitp, "prior": self.prior.cpu()}
+        return {"cfg": self.model.cfg, "pcfg": self.policy.cfg, "model": self.model.state_dict(), "policy": self.policy.state_dict(), "step": 0, "hit": self.hitp, "prior": self.prior.cpu(),
+                "vcfg": self.value.cfg, "value": self.value.state_dict(), "unit": self.unit}
 
     def load_state_dict(self, st):
         with self.lock:
@@ -670,7 +839,7 @@ class Agent:
             live = [Path(self.live_store.root)] if self.live_store is not None else []
             archive = Feed(Archive(stores() + live), self.model.ctx)
         self.feed = archive
-        self.learner = Learner.build(self.state_dict(), archive, device or self.train_device, **kw)
+        self.learner = Learner.build(self.state_dict(), archive, device or self.train_device, mode=self.objective, **kw)
         if self.live_store is not None and hasattr(archive, "ar"):
             self.learner.attempts = Attempts(archive, self.live_store.root)
         self.alive = True
@@ -720,10 +889,12 @@ class Agent:
         with self.llock:
             ms = {k: v.to(self.dev, copy=True) for k, v in self.learner.model.state_dict().items()}
             ps = {k: v.to(self.dev, copy=True) for k, v in self.learner.policy.state_dict().items()}
+            vs = {k: v.to(self.dev, copy=True) for k, v in self.learner.value.state_dict().items()}
             hp, pr = dict(self.learner.hitp), self.learner.prior.to(self.dev, copy=True)
         with self.lock:
             self.model.load_state_dict(ms)
             self.policy.load_state_dict(ps)
+            self.value.load_state_dict(vs)
             self.hitp, self.level, self.prior = hp, float(hp["level"]), pr
             self.version += 1
 
