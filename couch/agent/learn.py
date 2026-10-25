@@ -1,4 +1,5 @@
 import contextlib
+import os
 import threading
 import time
 from pathlib import Path
@@ -207,6 +208,8 @@ class Agent:
         self.horizon, self.hz, self.search, self.version, self.pver, self.nplan, self.ptimes, self.blend, self.chunk, self.slowleft = horizon, hz, search, 0, -1, 0, [], False, chunk, 100
         self.learner, self.thread, self.planner, self.alive, self.planning, self.info, self.llock = None, None, None, False, False, {}, threading.Lock()
         self.err, self.moment, self.train_device, self.live_store, self.feed = np.full(n, np.nan, np.float32), GOALCTX, "cuda:1", None, None
+        self.tok, self.gframes, self.gframe, self.recall, self.rmode, self.rlast = None, {}, [None] * n, None, "off", 0.0
+        self.rstat = {"replans": 0, "subgoal_replans": 0, "ticks_to_goal": [], "goals": {}}
         self.chunks, self.xp, self.pstream = Chunks(n, FACT, int(time.time()) % 2 ** 31), np.zeros(n, bool), None
         self.amp = lambda: torch.autocast(self.dev.type, torch.bfloat16, enabled=self.dev.type == "cuda")
 
@@ -226,11 +229,23 @@ class Agent:
             self.z = torch.cat([self.z[:, 1:], z[:, None]], 1)
             self.len = (self.len + 1).clamp(max=self.model.ctx)
             self.tick += 1
+            self.tok = tok.clone()
             h = {"z": self.z.clone(), "a": self.a.clone(), "len": self.len.clone()}
         return h, z
 
     @torch.no_grad()
-    def encode_goal(self, tok, thumb=None, hud=None, pad=None):
+    def encode_goal(self, tok, thumb=None, hud=None, pad=None, remember=True):
+        g = self.goalvec(tok, pad)
+        if remember:
+            t = ten(tok, self.dev)
+            for v, c in zip(g, t[:, -1] if t.dim() == 5 else t):
+                self.gframes[v.cpu().numpy().tobytes()] = c.clone()
+            while len(self.gframes) > 256:
+                self.gframes.pop(next(iter(self.gframes)))
+        return g
+
+    @torch.no_grad()
+    def goalvec(self, tok, pad=None):
         tok = ten(tok, self.dev)
         with self.lock, self.amp():
             z = self.model.encode(tok if tok.dim() == 5 else tok[:, None]).float()
@@ -248,13 +263,15 @@ class Agent:
     @torch.no_grad()
     def act(self, h, z, goal, left):
         goal, left, z = ten(goal, self.dev).float(), ten(left, self.dev).long(), ten(z, self.dev).float()
-        has = left > 0
+        has, graw = left > 0, goal
         if goal.shape[-1] == self.gdim:
             goal = torch.cat([goal, torch.zeros(len(goal), self.goal.shape[-1] - self.gdim, device=self.dev)], -1)
         hot = lambda p: torch.cat([F.one_hot(p[..., 0].long(), 25).float(), p[..., 1:].float()], -1)
         with self.lock, self.amp():
             new = ~has | (left > self.left) | (goal != self.goal).any(-1)
             self.ptick = torch.where(new, -10 ** 9, self.ptick)
+            for i in new.nonzero().flatten().tolist():
+                self.gframe[i] = self.gframes.get(graw[i].cpu().numpy().tobytes()) if has[i] else None
             self.goal, self.left = torch.where(has[:, None], goal, self.goal), left.clone()
             j = self.tick - self.ptick
             use = has & (j >= 0) & (j < self.plen)
@@ -297,6 +314,10 @@ class Agent:
                     live = (self.left > 0) & (self.len > 1)
                     slow = live & (self.left >= self.slowleft) & (self.goal[:, self.gdim:].abs().sum(-1) > 0) & (self.len >= SLOW) if self.pmodel.slow is not None else torch.zeros_like(live)
                     snap = {k: (self.z[m].clone(), self.a[m].clone(), self.goal[m].clone(), self.tick[m].clone(), m.nonzero().flatten()) for k, m in (("fast", live & ~slow), ("slow", slow))}
+                    rq = [i for i in live.nonzero().flatten().tolist() if self.gframe[i] is not None] if self.recall is not None else []
+                    rtok = self.tok[rq].clone() if rq else None
+                if rq:
+                    self.recall_tick(snap, rq, rtok)
                 cs = self.pstream
                 if cs is not None:
                     cs.wait_stream(torch.cuda.current_stream(self.dev))
@@ -325,6 +346,65 @@ class Agent:
             except Exception as e:
                 self.info = dict(self.info, plan_error=repr(e))
             time.sleep(max(0.0, 1.0 / self.hz - (time.time() - t0)))
+
+    def attach_recall(self, mode="on", index="/home/yezus/agent/runs/s5/recall/index.pt", seed=0):
+        from couch.agent.archive import Archive
+        from couch.agent.recall import Recall
+        self.rmode = mode
+        if mode == "off":
+            return
+        if not Path(index).exists():
+            raise FileNotFoundError(f"recall index {index} is missing (scripts/recall_eval.py writes it)")
+        st = torch.load(index, map_location="cpu", weights_only=False)
+        rec = Recall(Archive(st["roots"]), self.dev, build=False)
+        rec.load(st)
+        if mode == "shuffled":
+            sh = rec.pairs.copy()
+            sh[:, 1] = np.random.default_rng(seed).permutation(sh[:, 1])
+            rec.graph(sh)
+        self.recall = rec
+
+    @torch.no_grad()
+    def recall_tick(self, snap, rq, rtok):
+        if self.live_store is not None and time.time() - self.rlast > 60:
+            self.rlast = time.time()
+            try:
+                self.recall.refresh(self.live_store)
+            except Exception as e:
+                self.info = dict(self.info, recall_refresh_error=repr(e))
+        res = self.recall.subgoals(rtok, [self.gframe[i] for i in rq])
+        sub = {i: r for i, r in zip(rq, res) if r[0] is not None and r[1] > 0}
+        for i in rq:
+            key = id(self.gframe[i])
+            g = self.rstat["goals"].setdefault(key, {"replans": 0, "subgoal": 0, "ticks_to_goal": []})
+            g["replans"] += 1
+            self.rstat["replans"] += 1
+            if i in sub:
+                g["subgoal"] += 1
+                g["ticks_to_goal"].append(int(sub[i][0]["left"]))
+                self.rstat["subgoal_replans"] += 1
+                self.rstat["ticks_to_goal"] = (self.rstat["ticks_to_goal"] + [int(sub[i][0]["left"])])[-500:]
+        while len(self.rstat["goals"]) > 100:
+            self.rstat["goals"].pop(next(iter(self.rstat["goals"])))
+        if not sub:
+            return
+        gv = self.goalvec(torch.stack([torch.as_tensor(sub[i][0]["tok"]) for i in sub]).to(self.dev), torch.stack([torch.as_tensor(sub[i][0]["pad"]) for i in sub]).to(self.dev))
+        for kind, (zc, a, g, tk, idx) in list(snap.items()):
+            hitm = [j for j, i in enumerate(idx.tolist()) if i in sub]
+            if not hitm:
+                continue
+            g = g.clone()
+            for j in hitm:
+                g[j, :gv.shape[1]] = gv[list(sub).index(idx[j].item())]
+            if kind == "slow":
+                f = snap["fast"]
+                keep = [j for j in range(len(idx)) if j not in hitm]
+                move = torch.tensor(hitm, dtype=torch.long, device=idx.device)
+                snap["fast"] = tuple(torch.cat([x, y[move]]) for x, y in zip(f, (zc, a, g, tk, idx)))
+                kk = torch.tensor(keep, dtype=torch.long, device=idx.device)
+                snap["slow"] = tuple(y[kk] for y in (zc, a, g, tk, idx))
+            else:
+                snap["fast"] = (zc, a, g, tk, idx)
 
     def state_dict(self):
         if self.learner is not None:
@@ -407,12 +487,16 @@ class Agent:
                    "plan_age_p50": num(np.percentile(age, 50)) if len(age) else None, "plan_age_p99": num(np.percentile(age, 99)) if len(age) else None,
                    "replans_per_s": num(sum(x[2] for x in pt) / max(1.0, min(60.0, time.time() - pt[0][0] + 1.0 / self.hz))) if pt else 0.0, "plan_ms_p99": num(1000 * np.percentile([x[1] for x in pt], 99)) if pt else None, "plans": int(self.nplan),
                    "level": float(self.level), "running": bool(self.alive), "planning": bool(self.planning)}
+        if self.rmode != "off":
+            tt = self.rstat["ticks_to_goal"]
+            out |= {"recall": self.rmode, "recall_replans": self.rstat["replans"], "recall_subgoal_replans": self.rstat["subgoal_replans"],
+                    "recall_ticks_to_goal_p50": num(np.percentile(tt, 50)) if tt else None, "recall_goals": [[g["replans"], g["subgoal"], int(np.median(g["ticks_to_goal"])) if g["ticks_to_goal"] else None] for g in list(self.rstat["goals"].values())[-20:]]}
         if self.feed is not None and self.live_store is not None:
             out |= {"live_rows": int(self.feed.ar.runs[-1].R), "live_windows": int(self.feed.drawn.get(len(self.feed.ar.runs) - 1, 0))}
         return out | {k: v for k, v in self.info.items() if isinstance(v, (int, float, str, list)) and not isinstance(v, bool)}
 
 
-def load(path="init", n=1, factors=FACT, device="cuda", plan=True, train_device="cuda:1", horizon=20, hz=2.0, search=(128, 16, 4), chunk=True, **cfg):
+def load(path="init", n=1, factors=FACT, device="cuda", plan=True, train_device="cuda:1", horizon=20, hz=2.0, search=(128, 16, 4), chunk=True, recall=None, **cfg):
     if tuple(factors) != FACT:
         raise ValueError(f"the JEPA pad layout is {FACT}, got {tuple(factors)}")
     st = None
@@ -427,4 +511,7 @@ def load(path="init", n=1, factors=FACT, device="cuda", plan=True, train_device=
         p.load_state_dict(st["policy"])
     ag = Agent(m, p, n, device, st, plan, horizon, hz, search, chunk)
     ag.train_device = train_device
+    mode = recall or os.environ.get("JEPA_RECALL", "off")
+    if mode != "off":
+        ag.attach_recall(mode, os.environ.get("JEPA_RECALL_INDEX", "/home/yezus/agent/runs/s5/recall/index.pt"))
     return ag

@@ -345,3 +345,38 @@ def test_place_tie_pulls_low_parallax_pairs_only():
     fl[:, 3] = 1.0
     r = parallax(fl, torch.zeros(2, 15, 20, dtype=torch.bool), torch.tensor([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]]))
     assert torch.allclose(r[:, 0], torch.zeros(2)) and torch.allclose(r[:, 1], torch.ones(2))
+
+
+class FakeRecall:
+    def __init__(self):
+        self.calls = 0
+
+    def subgoals(self, tok, goals):
+        self.calls += 1
+        g = torch.Generator().manual_seed(1)
+        return [({"tok": toks(1, 25, g)[0], "pad": pads(1, 25, g)[0], "left": 40}, 0.9) if x is not None else (None, 0.0) for x in goals]
+
+    def refresh(self, live):
+        return 0
+
+
+def test_recall_subgoals_replace_the_goal_in_the_planner():
+    torch.manual_seed(0)
+    ag = load("init", 2, FACT, "cpu", horizon=4, hz=50.0, search=(8, 2, 1), **TINY)
+    ag.recall, ag.rmode = FakeRecall(), "on"
+    tok, thumb, hud = toks(1, 2)[0], torch.zeros(2, 72, 96, 3, dtype=torch.uint8), torch.full((2, 4), -1, dtype=torch.int16)
+    first = torch.ones(2, dtype=torch.bool)
+    for _ in range(3):
+        h, z = ag.observe(tok, thumb, hud, pads(2, 1)[:, 0], first)
+        first[:] = False
+    g = ag.encode_goal(toks(2, 25))
+    ag.act(h, z, g, torch.tensor([30, 0]))
+    import time
+    for _ in range(400):
+        if ag.stats()["plans"] > 0:
+            break
+        time.sleep(0.01)
+    st = ag.stats()
+    ag.stop()
+    assert ag.recall.calls > 0 and st["recall_subgoal_replans"] >= 1 and st["recall_ticks_to_goal_p50"] == 40 and "plan_error" not in st
+    json.dumps(st)
