@@ -3,6 +3,15 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 19:40: recall routes cross level transitions as ordinary travel (F, s5-recall cd91ee4 merged)
+With token-jump temporal edges kept in the travel direction: enter-the-course pairs go from 64% no-path to 0%, closer 0.46
+[0.31, 0.60] vs 0.36 follow-forward (the shuffled control's 0.76 is course-side teleports with steps of thousands of u); the
+painting entry is never a token jump (the zoom/fade is gradual, all 267 castle-to-course edges above the 0.39 threshold) and the
+sensed-cut flag is set in 0 rows of all 13 stores, so routes already walk into the painting like travel; the before-jump rule
+fires only on camera cuts, doors and respawn-like jumps. Overall closer 0.71 [0.67, 0.75] / 0.47 / 0.57 (full / forward /
+shuffled), with steps <= 1,000 u 0.64 / 0.45 / 0.19. No transition sense added. index.pt rebuilt with jumps (11 stores); the
+13-store index after v3's cap.
+
 ## 2026-10-24 19:07: routes by recall built and merged (Builder F; couch/agent/recall.py; s4-int 7b21a72; runs/s5/recall; suite 542 passed on the merged tree, one earlier failure did not reproduce and was load-flakiness)
 Index over the 11 telemetry stores (held-out bodies excluded): 2.31M nodes (every 5th tick, pooled tokens PCA-128), 2.28M
 directed temporal edges (cut at token jumps and respawns), 3.0M mutual-kNN retrieval edges above the own-data threshold 0.39
