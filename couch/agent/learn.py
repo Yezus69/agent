@@ -210,6 +210,7 @@ class Agent:
         self.err, self.moment, self.train_device, self.live_store, self.feed = np.full(n, np.nan, np.float32), GOALCTX, "cuda:1", None, None
         self.tok, self.gframes, self.gframe, self.recall, self.rmode, self.rlast = None, {}, [None] * n, None, "off", 0.0
         self.rstat = {"replans": 0, "subgoal_replans": 0, "ticks_to_goal": [], "goals": {}}
+        self.goalkind, self.cost = os.environ.get("JEPA_GOAL", "frame"), os.environ.get("JEPA_COST", "reach")
         self.chunks, self.xp, self.pstream = Chunks(n, FACT, int(time.time()) % 2 ** 31), np.zeros(n, bool), None
         self.amp = lambda: torch.autocast(self.dev.type, torch.bfloat16, enabled=self.dev.type == "cuda")
 
@@ -250,7 +251,10 @@ class Agent:
         with self.lock, self.amp():
             z = self.model.encode(tok if tok.dim() == 5 else tok[:, None]).float()
             M = z.shape[1]
-            fast = self.model.moment(z[:, [o + M - 1 for o in FAST if o + M - 1 >= 0]] if M == len(self.moment) else z)
+            if self.goalkind == "moment":
+                fast = self.model.moment(z[:, [o + M - 1 for o in FAST if o + M - 1 >= 0]] if M == len(self.moment) else z)
+            else:
+                fast = self.model.place(z[:, -1])
             if self.model.slow is None:
                 return fast
             if M == SLOW:
@@ -328,7 +332,7 @@ class Agent:
                     with (torch.cuda.stream(cs) if cs is not None else contextlib.nullcontext()), self.amp():
                         if kind == "fast":
                             ac = padvec(torch.cat([a[:, 1:], a[:, -1:]], 1))
-                            best, _, _ = cem(self.pmodel, zc, ac, g[:, :self.gdim], self.horizon, 1, S=S, E=E, iters=it, prior=self.prior, space=self.pmodel.place, chunk=self.chunk)
+                            best, _, _ = cem(self.pmodel, zc, ac, g[:, :self.gdim], self.horizon, 1, S=S, E=E, iters=it, prior=self.prior, space=self.pmodel.place, chunk=self.chunk, reach=self.cost == "reach")
                         else:
                             s0 = self.pmodel.slowstate(zc[:, -SLOW:], torch.cat([a[:, -SLOW + 1:], a[:, -1:]], 1))[:, 0]
                             sl = self.pmodel.slow
