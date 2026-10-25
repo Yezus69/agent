@@ -3,6 +3,18 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 21:08: Builder B status (s5-learner-b faf1552): harm cost, AWR on attempts, hourly live checkpoints
+Harm avoidance switchable (JEPA_HARM=on): the max over the plan's ticks of the predicted lives-drop / terminal-within-5-ticks
+probability, divided by its held-out operating point (median prediction 1-5 ticks before 411 held-out stable lives drops:
+0.00137 for v2; random states 1e-5, 3.9% above it), added to the goal cost normalised across candidates; no band term yet (no
+stable band changes recorded). AWR on judged attempts plumbed in start(): reads <live store>/attempts.jsonl (id '<goal>#<n>',
+reward = the agent's own senses, event tick ends imitation, never bridges a death), every 5 updates on up to 16 attempts,
+weights exp((reward - goal mean)/0.5) clipped at 20; held-out attempts by id hash; the AWR policy is NOT blended into live
+behaviour until its held-out agreement with successful pads justifies it (logged hourly), so tonight's live improvement path is
+the world model training on the live store and the planner choosing better. Hourly live checkpoints with calibration;
+agent.versions() for info.json. Not built: the goal-hit head on success moments; a start-latent-matched baseline. The serve line
+for Qwen3.8-27B-FP8 is ready (runs/s5/judge_local/serve_qwen38.sh; 12 images per prompt) for the owner's decision.
+
 ## 2026-10-24 21:07: the served local VLM cannot judge attempts; Sol only partly (runs/s5/judge_local/README.md)
 Pilot attempts with telemetry truth, attempt-judgement framing (goal exemplar + note + a -1..+4 s strip; the server allows 6
 images per prompt, so 11 frames went as one composite or as 5 tiles): outcome A "ended standing on something raised" (147
