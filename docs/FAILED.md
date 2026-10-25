@@ -130,6 +130,11 @@ Use READ_FIRST.md: revisiting requires a materially changed mechanism, condition
   full budget. Valid negative for dense local captioning as goal supervision; Sol on sense-flagged clips is the usable form.
 
 ## Whole architectures (retired)
+- **Local VLM (Qwen3.6-35B-A3B, served) as a per-attempt JUDGE (10-24 21:10, runs/s5/judge_local/README.md)** — attempt-judgement framing on
+  the pilot's filmed attempts with telemetry truth: "ended standing on something raised" recall 0.02 (precision undefined, it claims
+  nothing); "got hurt" precision 0.71-0.77 at recall 0.64-0.67 (a Chomp bite called "dodged"); never abstains. Sol on 40 of the same
+  strips: hurt 0.91 / 1.0; landed-on 0.83 / 0.50. Valid negative for the served 3B-active model as a judge of either outcome; Sol
+  partial. The per-attempt judge must be the agent's own senses first; the VLM is a secondary label and a capped audit.
 - **RSSM "mind"** (July-Aug, weeks) — RSSM world model, imagination actor-critic, replay, self-imitation, place memory,
   novelty, savestate curricula. 5.23M decisions, 211k learner steps, 55k archive nodes: 0 stars, best sealed student 1/16
   second-scene entries (later 0/16). Why: credit across minute-long chains; novelty easier than progress (door

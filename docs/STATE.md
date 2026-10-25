@@ -3,6 +3,18 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 21:07: the served local VLM cannot judge attempts; Sol only partly (runs/s5/judge_local/README.md)
+Pilot attempts with telemetry truth, attempt-judgement framing (goal exemplar + note + a -1..+4 s strip; the server allows 6
+images per prompt, so 11 frames went as one composite or as 5 tiles): outcome A "ended standing on something raised" (147
+strips, 49 positive): Qwen3.6-35B-A3B recall 0.02 (it says "fail" to nearly everything; lifts and slopes read as "fell off");
+outcome B "got hurt" (117 strips, 39 positive): precision 0.71-0.77 [0.58-0.89], recall 0.64-0.67; it calls a boulder hit, a
+Bob-omb blast and a Chomp bite "dodged". Sol on the same 40 strips: B 0.91 precision (10/11) recall 1.0; A 0.83 (5/6) recall
+0.50. Neither model ever abstained or said "partial". Shuffled-truth precision ~0.33. Verdict: the served model is not a judge of
+either outcome; Sol is usable for "hurt", not for "landed on". Consequence for the practice loop: the primary judge of an
+attempt is the agent's OWN senses (foot-head air-to-stand with height gain, the entity box change, HUD change) with the VLM as a
+secondary label and Sol as a capped audit; the agent's goal-hit head learns from those. Qwen3.8-27B-FP8 (downloading) gets the
+same test once served; swapping the served model is the owner's call.
+
 ## 2026-10-24 21:04: the smartest local model that fits (owner: find it, don't repeat the old failures)
 The served model (Qwen3.6-35B-A3B-FP8 on GPU 2, 64 GB at 0.85 utilisation, 6 images per prompt) has only 3B active parameters:
 fast, shallow, and it failed event naming. Candidates that fit a 72 GB card at FP8 with vLLM 0.31 support: Qwen3.8-27B-FP8
