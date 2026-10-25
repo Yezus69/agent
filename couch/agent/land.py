@@ -1,5 +1,6 @@
 import collections
 import copy
+import json
 import threading
 import time
 
@@ -51,9 +52,16 @@ class Score:
         a = self.agent
         with a.hlock:
             p = torch.sigmoid(a.land(pooled(a.dyn, a.h0[idx], futs)))
+        out = d - a.weight * p
+        b0, b1 = d.argmin(-1), out.argmin(-1)
+        flip = (b0 != b1).cpu().numpy()
         a.counts["bonus_spread"] += float((p.amax(-1) - p.amin(-1)).sum()) * a.weight
         a.counts["bonus_n"] += len(idx)
-        return d - a.weight * p
+        a.counts["flips"] += int(flip.sum())
+        for j in np.flatnonzero(flip)[:1]:
+            a.log({"kind": "flip", "body": int(idx[j]), "t": a.t, "p_new": round(float(p[j, b1[j]]), 5), "p_old": round(float(p[j, b0[j]]), 5), "d_new": round(float(d[j, b1[j]]), 1), "d_old": round(float(d[j, b0[j]]), 1),
+                   "a_new": int(futs[j, b1[j], :, 1].sum()), "a_old": int(futs[j, b0[j], :, 1].sum())})
+        return out
 
     def chose(self, plan, idx, b):
         pass
@@ -67,7 +75,7 @@ class Lander(hands.Hands):
         self.h0, self.ring, self.wins, self.resets = None, collections.deque(maxlen=T + LAG + WAIT + 4), [[] for _ in range(self.n)], [[] for _ in range(self.n)]
         self.pos, self.neg, self.evals, self.negs, self.seen = [], collections.deque(maxlen=200000), [], 0, 0
         self.rng, self.halt, self.thread, self.steps, self.loss = np.random.default_rng(seed + 101), False, None, 0, 0.0
-        self.tdev = torch.device(train_device) if train_device else self.dev
+        self.tdev, self.plog = torch.device(train_device) if train_device else self.dev, None
         self.live = copy.deepcopy(self.land).to(self.tdev).train()
         self.opt = torch.optim.AdamW(self.live.parameters(), lr, weight_decay=1e-4)
 
@@ -84,10 +92,16 @@ class Lander(hands.Hands):
             self.settle(t - T - LAG - WAIT)
         return out
 
+    def log(self, row):
+        if self.plog is not None:
+            with open(self.plog, "a") as fh:
+                fh.write(json.dumps(row) + "\n")
+
     def outcome(self, i, onset, success):
         self.seen += 1
         if success:
             self.wins[i].append(onset)
+            self.log({"kind": "outcome", "body": int(i), "onset": int(onset), "t": self.t})
 
     @torch.no_grad()
     def settle(self, t):
@@ -102,6 +116,11 @@ class Lander(hands.Hands):
                 continue
             y = any(t < o <= t + T + LAG for o in self.wins[i])
             keep = y or self.rng.random() < self.keep
+            if y:
+                with self.hlock:
+                    p = float(torch.sigmoid(self.land(z[i].float().to(self.dev))))
+                self.log({"kind": "positive", "body": i, "t": t, "held": i % self.held == self.held - 1, "onsets": [o for o in self.wins[i] if t < o <= t + T + LAG], "p": round(p, 5),
+                          "pads": futs[i].tolist()})
             with self.block:
                 if i % self.held == self.held - 1:
                     if keep:
@@ -148,6 +167,8 @@ class Lander(hands.Hands):
         if self.steps % 50 == 0:
             with self.hlock:
                 self.land.load_state_dict(self.live.state_dict())
+        if self.steps % 1000 == 0:
+            self.log({"kind": "update", "steps": self.steps, "loss": round(self.loss, 6), "pos": P, "negs": self.negs, "t": self.t})
         return True
 
     def save(self, path):
@@ -157,8 +178,8 @@ class Lander(hands.Hands):
 
     @torch.no_grad()
     def stats(self):
-        spread = self.counts["bonus_spread"] / max(self.counts["bonus_n"], 1)
-        out = super().stats() | {"learner": "lander", "steps": self.steps, "loss": round(self.loss, 5), "pos": len(self.pos), "negs": self.negs, "outcomes": self.seen, "bonus_spread": round(spread, 2)}
+        spread, flips = self.counts["bonus_spread"] / max(self.counts["bonus_n"], 1), self.counts["flips"]
+        out = super().stats() | {"learner": "lander", "steps": self.steps, "loss": round(self.loss, 5), "pos": len(self.pos), "negs": self.negs, "outcomes": self.seen, "bonus_spread": round(spread, 2), "flips": flips}
         with self.block:
             ev = list(self.evals)
         if ev:
