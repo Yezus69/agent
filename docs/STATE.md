@@ -3,6 +3,13 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 21:01: v2 final gate (5 h, step 171,600) and the planner fix committed (B c087489); r5 launching
+v2 at its cap: XP executed-vs-shuffled AUC 0.84 / 0.77 / 0.61 at 10 / 20 / 50 ticks (50-tick still under 0.65), relation
+triplets 11.4% (within-scene 10.3%), coin rise fails by rule, terminal 49 events under the bar. The wiring fix (centre-frame
+goal, reach-anytime cost, reach/trace in policy.py) is committed at c087489 and smoked (4 bodies, commanded goals, recall on: 66
+plans in 12 s, no errors, a subgoal on every replan, observe+act p99 37 ms); E launches r5 on it. v3/v3b final gates next, then
+the harm cost and AWR on judged attempts.
+
 ## 2026-10-24 20:58: owner: priors plus practice confirmed; the thinker may act at 1-3 s; but no Sol/Luna per attempt (runs/s5/GAME.md 20:58)
 Judge structure: proposals local, judgements distilled into the agent's own goal-hit head from a few hundred Sol-labelled attempts
 per outcome type, Sol as a capped hourly audit; nothing in the tick loop. A 40-minute test asks whether the local VLM can judge
