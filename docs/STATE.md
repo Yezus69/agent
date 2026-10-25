@@ -3,6 +3,13 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 19:06: two castle-grounds goal sets written (runs/s5/goals: approach_castle_door, enter_the_castle)
+Sol named them from a new sheet of the fleet's own believed castle-entrance moments (sheets A/B alone offered side-entrance
+courtyard frames). Approach the door: region on level 16 within 650 u of the front door (0, -3155), standing or door-opening,
+start outside; 2 exemplars, 1 passes (the other is 2,581 u out, kept and flagged). Enter the castle: level 16 -> 6; 2 exemplars
+and 2 clips, all pass. All four pictures come from one body's single entry (run45 body 12); a third exemplar from another body is
+being added. 12 goal files, 41 exemplars, 6 primary. E runs the harness primary on these two now.
+
 ## 2026-10-24 19:02: the standing harness needs goals that start where the bodies are (Runner E)
 Ten-minute runs from power-on never leave the castle grounds (level 16; 12 body-runs so far), and all ten thinker goal sets
 start inside the castle or the course, so the goal-set primary had zero opportunities in every arm. Two grounds goal sets are
