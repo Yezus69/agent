@@ -24,7 +24,7 @@ class Recall:
         self.runs = list(archive.runs)
         self.allow = [np.array([b in set(archive.bodies[split][i].tolist()) for b in range(r.n)]) if split else np.ones(r.n, bool) for i, r in enumerate(self.runs)]
         self.rng, self.io = np.random.default_rng(seed), ThreadPoolExecutor(4)
-        self.routes, self.cache, self.lookup, self.info = OrderedDict(), OrderedDict(), {}, {}
+        self.routes, self.cache, self.lookup, self.info, self.goals = OrderedDict(), OrderedDict(), {}, {}, {}
         self.W, self.cut, self.tie, self.N, self.F, self.g = None, None, None, 0, None, None
         self.S, self.R, self.B, self.nxt, self.prv, self.gap = (np.zeros(0, t) for t in (np.int32, np.int64, np.int32, np.int64, np.int64, np.int32))
         self.pairs, self.ksim, self.done, self.last = np.zeros((0, 2), np.int64), np.zeros((0, k), np.float32), [0] * len(self.runs), {}
@@ -215,6 +215,7 @@ class Recall:
         w = np.r_[2 * self.gap[t], np.full(2 * len(pairs), 2 * self.hop + 1)]
         self.g = tuple(torch.as_tensor(x.astype(np.int64 if k < 2 else np.int32), device=self.dev) for k, x in enumerate((src, dst, w)))
         self.routes.clear()
+        self.goals.clear()
 
     def route(self, goal, cap=4096):
         if goal in self.routes:
@@ -262,6 +263,12 @@ class Recall:
     def goal(self, ref):
         if ref is None:
             return None
+        key = (ref.cpu().numpy() if torch.is_tensor(ref) else ref).tobytes() if torch.is_tensor(ref) or isinstance(ref, np.ndarray) else str(ref)
+        if key not in self.goals:
+            self.goals[key] = self.resolve(ref)
+        return self.goals[key]
+
+    def resolve(self, ref):
         if torch.is_tensor(ref) or isinstance(ref, np.ndarray):
             v, i = self.locate(self.feats(ref.reshape(1, 15, 20, 64)), 1)
             return int(i[0, 0]) if v[0, 0] >= self.tie else None
@@ -274,7 +281,7 @@ class Recall:
             run = self.runs[i]
         else:
             run = Run(s, EXCLUDE)
-        return self.goal(np.asarray(run.v["tok"][int(r), int(b)]))
+        return self.resolve(np.asarray(run.v["tok"][int(r), int(b)]))
 
     def ahead(self, u, g, d, succ):
         if d[u] <= 2 * REACH:
