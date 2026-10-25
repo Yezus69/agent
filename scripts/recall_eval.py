@@ -68,89 +68,109 @@ if FULL:
     res["index13"] = {"stores": [STORES[i] for i in use], "bodies": "all", "stats": rec.stats(), "state_file": str(IX), "state_mb": round(IX.stat().st_size / 2 ** 20, 1), "edges": edges()}
     json.dump(res, open(OUT / "results.json", "w"), indent=1)
     print(json.dumps(res["index13"], indent=1), flush=True)
-    sys.exit()
+    held = np.zeros(rec.N, bool)
+    for s in range(len(A.runs)):
+        m = rec.S == s
+        held[m] = np.isin(rec.B[m], A.bodies["held"][s])
+    rec.F[torch.as_tensor(np.flatnonzero(held), device=DEV)] = 0
+    for x in (rec.nxt, rec.prv):
+        x[held] = -1
+        x[(x >= 0) & held[np.maximum(x, 0)]] = -1
+    rec.pairs = rec.pairs[~held[rec.pairs].any(1)]
+    rec.S = np.where(held, -1, rec.S).astype(np.int32)
+    rec.lookup = {}
+    rec.graph()
+    print("held-out bodies masked", int(held.sum()), "nodes; retrieval edges left", len(rec.pairs), flush=True)
+SUF = "13" if FULL else ""
 
-def held_ticks(s, level):
-    run, D = A.runs[s], T[s]
-    R = min(run.R, D["T"])
-    hb = A.bodies["held"][s]
-    ok = D["ok"][:R][:, hb] & (D["level"][:R][:, hb] == level) & ~run.scene[:R][:, hb]
-    r, j = np.nonzero(ok)
-    return np.stack([np.full(len(r), s), r, hb[j]], 1)
+if FULL:
+    use11 = [i for i, x in enumerate(STORES) if telem(i) is not None]
+    pairs = []
+    for p in json.load(open(OUT / "perpair.json"))["pairs"]:
+        st = A.where[str((Path("/home/yezus/agent") / STORES[use11[p["start"][0]]]).resolve())]
+        pairs.append(p | {"start": (st, *p["start"][1:]), "sp": np.array(p["sp"]), "gp": np.array(p["gp"])})
+else:
+    def held_ticks(s, level):
+        run, D = A.runs[s], T[s]
+        R = min(run.R, D["T"])
+        hb = A.bodies["held"][s]
+        ok = D["ok"][:R][:, hb] & (D["level"][:R][:, hb] == level) & ~run.scene[:R][:, hb]
+        r, j = np.nonzero(ok)
+        return np.stack([np.full(len(r), s), r, hb[j]], 1)
 
-course = np.concatenate([held_ticks(s, 9) for s in range(len(A.runs))])
-castle = np.concatenate([held_ticks(s, 6) for s in range(len(A.runs))])
-pairs, EX = [], {}
-for name, slug in SETS.items():
-    g = json.load(open(f"/home/yezus/agent/runs/s5/goals/{slug}.json"))
-    ex = []
-    for e in g["exemplars"]:
-        s = A.where[str((Path("/home/yezus/agent") / e["run"] / "store").resolve())]
-        lv, p = tel(s, np.array(e["tick"]), np.array(e["body"]))
-        ex.append((s, int(e["tick"]), int(e["body"]), int(lv), p))
-    EX[name] = ex
-    if name == "enter":
-        got = 0
-        for _ in range(200000):
-            if got >= NPAIR[name]:
-                break
-            s, r, b = castle[rng.integers(len(castle))]
-            run, D = A.runs[s], T[s]
-            hi = min(r + 600, D["T"] - 1, int(run.lend[r, b]))
-            lv = D["level"][r + 1:hi + 1, b]
-            k = np.flatnonzero(lv == 9)
-            if not len(k) or k[0] + 1 < 200 or (D["level"][r + 1:r + 1 + k[0], b] != 6).any():
-                continue
-            e = r + k[0]
-            x = ex[rng.integers(len(ex))]
-            pairs.append({"set": name, "start": (int(s), int(r), int(b)), "goal": {"store": str(A.runs[x[0]].root), "row": x[1], "body": x[2]}, "gl": 9, "gp": xz(D["pos"][e, b]), "sl": 6, "sp": xz(D["pos"][r, b])})
-            got += 1
-    else:
-        got = 0
-        for _ in range(200000):
-            if got >= NPAIR[name]:
-                break
-            s, r, b = course[rng.integers(len(course))]
-            x = ex[rng.integers(len(ex))]
-            sp = xz(T[s]["pos"][r, b])
-            if x[3] != 9 or np.hypot(*(sp - xz(x[4]))) < 300:
-                continue
-            pairs.append({"set": name, "start": (int(s), int(r), int(b)), "goal": {"store": str(A.runs[x[0]].root), "row": x[1], "body": x[2]}, "gl": 9, "gp": xz(x[4]), "sl": 9, "sp": sp})
-            got += 1
-got = 0
-for _ in range(200000):
-    if got >= NPAIR["own"]:
-        break
-    s, r, b = course[rng.integers(len(course))]
-    run, D = A.runs[s], T[s]
-    lag = int(rng.integers(50, 301))
-    q = r - lag
-    if q < run.lbeg[r, b] or not D["ok"][q, b] or D["level"][q, b] != 9 or run.scene[q, b]:
-        continue
-    sp, gp = xz(D["pos"][r, b]), xz(D["pos"][q, b])
-    if np.hypot(*(sp - gp)) < 300:
-        continue
-    pairs.append({"set": "own", "start": (int(s), int(r), int(b)), "goal": {"store": str(run.root), "row": int(q), "body": int(b)}, "gl": 9, "gp": gp, "sl": 9, "sp": sp, "lag": lag})
-    got += 1
-ent = []
-for s in range(len(A.runs)):
-    D, run = T[s], A.runs[s]
-    R = min(run.R, D["T"]) - 1
-    for b in A.bodies["held"][s]:
-        lv = D["level"][:R + 1, b]
-        for t in np.flatnonzero((lv[:-1] == 6) & (lv[1:] == 9) & D["ok"][:R, b]):
-            ent.append((s, int(t), int(b)))
-for k in rng.permutation(len(ent)):
-    if sum(p["set"] == "near" for p in pairs) >= NPAIR["near"]:
-        break
-    s, t, b = ent[k]
-    run, D = A.runs[s], T[s]
-    r = t - int(rng.integers(5, 21))
-    if r < run.lbeg[t, b] or run.lend[r, b] < t or run.scene[r, b] or not D["ok"][r, b] or (D["level"][r:t + 1, b] != 6).any():
-        continue
-    x = EX["enter"][rng.integers(len(EX["enter"]))]
-    pairs.append({"set": "near", "start": (int(s), int(r), int(b)), "goal": {"store": str(A.runs[x[0]].root), "row": x[1], "body": x[2]}, "gl": 9, "gp": xz(D["pos"][t, b]), "sl": 6, "sp": xz(D["pos"][r, b])})
-print("entries", len(ent), flush=True)
+    course = np.concatenate([held_ticks(s, 9) for s in range(len(A.runs))])
+    castle = np.concatenate([held_ticks(s, 6) for s in range(len(A.runs))])
+    pairs, EX = [], {}
+    for name, slug in SETS.items():
+        g = json.load(open(f"/home/yezus/agent/runs/s5/goals/{slug}.json"))
+        ex = []
+        for e in g["exemplars"]:
+            s = A.where[str((Path("/home/yezus/agent") / e["run"] / "store").resolve())]
+            lv, p = tel(s, np.array(e["tick"]), np.array(e["body"]))
+            ex.append((s, int(e["tick"]), int(e["body"]), int(lv), p))
+        EX[name] = ex
+        if name == "enter":
+            got = 0
+            for _ in range(200000):
+                if got >= NPAIR[name]:
+                    break
+                s, r, b = castle[rng.integers(len(castle))]
+                run, D = A.runs[s], T[s]
+                hi = min(r + 600, D["T"] - 1, int(run.lend[r, b]))
+                lv = D["level"][r + 1:hi + 1, b]
+                k = np.flatnonzero(lv == 9)
+                if not len(k) or k[0] + 1 < 200 or (D["level"][r + 1:r + 1 + k[0], b] != 6).any():
+                    continue
+                e = r + k[0]
+                x = ex[rng.integers(len(ex))]
+                pairs.append({"set": name, "start": (int(s), int(r), int(b)), "goal": {"store": str(A.runs[x[0]].root), "row": x[1], "body": x[2]}, "gl": 9, "gp": xz(D["pos"][e, b]), "sl": 6, "sp": xz(D["pos"][r, b])})
+                got += 1
+        else:
+            got = 0
+            for _ in range(200000):
+                if got >= NPAIR[name]:
+                    break
+                s, r, b = course[rng.integers(len(course))]
+                x = ex[rng.integers(len(ex))]
+                sp = xz(T[s]["pos"][r, b])
+                if x[3] != 9 or np.hypot(*(sp - xz(x[4]))) < 300:
+                    continue
+                pairs.append({"set": name, "start": (int(s), int(r), int(b)), "goal": {"store": str(A.runs[x[0]].root), "row": x[1], "body": x[2]}, "gl": 9, "gp": xz(x[4]), "sl": 9, "sp": sp})
+                got += 1
+    got = 0
+    for _ in range(200000):
+        if got >= NPAIR["own"]:
+            break
+        s, r, b = course[rng.integers(len(course))]
+        run, D = A.runs[s], T[s]
+        lag = int(rng.integers(50, 301))
+        q = r - lag
+        if q < run.lbeg[r, b] or not D["ok"][q, b] or D["level"][q, b] != 9 or run.scene[q, b]:
+            continue
+        sp, gp = xz(D["pos"][r, b]), xz(D["pos"][q, b])
+        if np.hypot(*(sp - gp)) < 300:
+            continue
+        pairs.append({"set": "own", "start": (int(s), int(r), int(b)), "goal": {"store": str(run.root), "row": int(q), "body": int(b)}, "gl": 9, "gp": gp, "sl": 9, "sp": sp, "lag": lag})
+        got += 1
+    ent = []
+    for s in range(len(A.runs)):
+        D, run = T[s], A.runs[s]
+        R = min(run.R, D["T"]) - 1
+        for b in A.bodies["held"][s]:
+            lv = D["level"][:R + 1, b]
+            for t in np.flatnonzero((lv[:-1] == 6) & (lv[1:] == 9) & D["ok"][:R, b]):
+                ent.append((s, int(t), int(b)))
+    for k in rng.permutation(len(ent)):
+        if sum(p["set"] == "near" for p in pairs) >= NPAIR["near"]:
+            break
+        s, t, b = ent[k]
+        run, D = A.runs[s], T[s]
+        r = t - int(rng.integers(5, 21))
+        if r < run.lbeg[t, b] or run.lend[r, b] < t or run.scene[r, b] or not D["ok"][r, b] or (D["level"][r:t + 1, b] != 6).any():
+            continue
+        x = EX["enter"][rng.integers(len(EX["enter"]))]
+        pairs.append({"set": "near", "start": (int(s), int(r), int(b)), "goal": {"store": str(A.runs[x[0]].root), "row": x[1], "body": x[2]}, "gl": 9, "gp": xz(D["pos"][t, b]), "sl": 6, "sp": xz(D["pos"][r, b])})
+    print("entries", len(ent), flush=True)
 print("pairs", {k: sum(p["set"] == k for p in pairs) for k in NPAIR}, flush=True)
 tok = np.stack([np.asarray(A.runs[p["start"][0]].v["tok"][p["start"][1], p["start"][2]]) for p in pairs])
 
@@ -161,6 +181,8 @@ def score(p, res):
         return {"path": False, "closer": False, "red": 0.0, "wrong": False, "d0": d0, "jump": False}
     v = f["node"]
     lv, sp = int(NL[v]), xz(NP[v])
+    if lv < 0:
+        return {"path": True, "closer": False, "red": 0.0, "wrong": False, "d0": d0, "sub": v, "at": f["at"], "conf": c, "step": np.inf, "jump": bool(f.get("jump")), "unscored": True}
     st = float(np.hypot(*(sp - p["sp"]))) if lv == p["sl"] else np.inf
     if p["set"] in ("enter", "near") and lv == 9:
         return {"path": True, "closer": True, "red": d0, "wrong": False, "d0": d0, "sub": v, "at": f["at"], "conf": c, "step": st, "jump": bool(f.get("jump"))}
@@ -182,7 +204,7 @@ def run_variant(name, pr, temporal=True):
         out += [score(p, x) for p, x in zip(pairs[a:a + 40], res)]
     return out, float(np.median(tcall))
 
-json.dump([{k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in p.items()} for p in pairs], open(OUT / "pairs.json", "w"))
+json.dump([{k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in p.items()} for p in pairs], open(OUT / f"pairs{SUF}.json", "w"))
 gp = rec.pairs.copy()
 sh = gp.copy()
 sh[:, 1] = rng.permutation(sh[:, 1])
@@ -213,7 +235,7 @@ ub = np.unique(bodies)
 def summary(res, sel):
     idx = np.flatnonzero(sel)
     def m(ix):
-        r = [res[i] for i in ix]
+        r = [res[i] for i in ix if not res[i].get("unscored")]
         withp = [x for x in r if x["path"]]
         return [np.mean([x["closer"] for x in r]), np.median([x["red"] for x in r]), np.mean([not x["path"] for x in r]),
                 np.mean([x["closer"] for x in withp]) if withp else np.nan, np.median([x["red"] for x in withp]) if withp else np.nan, np.mean([x["wrong"] for x in r]),
@@ -228,7 +250,7 @@ def summary(res, sel):
         bs.append(m(ix))
     bs = np.array(bs)
     names = ["closer", "median_reduction_u", "no_path", "closer_given_path", "median_reduction_given_path_u", "wrong_level", "median_step_u", "step_over_1000", "subgoal_before_jump", "closer_and_step_le_1000", "subgoal_on_course"]
-    return {n: [round(float(point[k]), 3), round(float(np.nanpercentile(bs[:, k], 5)), 3), round(float(np.nanpercentile(bs[:, k], 95)), 3)] for k, n in enumerate(names)} | {"n": len(idx), "bodies": len(keys)}
+    return {n: [round(float(point[k]), 3), round(float(np.nanpercentile(bs[:, k], 5)), 3), round(float(np.nanpercentile(bs[:, k], 95)), 3)] for k, n in enumerate(names)} | {"n": len(idx), "bodies": len(keys), "unscored": int(sum(bool(res[i].get("unscored")) for i in idx))}
 
 sel = {"all": np.array([p["set"] != "near" for p in pairs])} | {k: np.array([p["set"] == k for p in pairs]) for k in NPAIR}
 report = {"index": rec.stats(), "pairs": {k: int(v.sum()) for k, v in sel.items()}}
@@ -241,10 +263,11 @@ sim, nb = rec.locate(f, 1)
 loc = []
 for p, s, n in zip(pairs, sim[:, 0], nb[:, 0]):
     ok = NL[n] == p["sl"]
-    loc.append(float(np.hypot(*(xz(NP[n]) - p["sp"]))) if ok else np.inf)
+    loc.append(np.nan if NL[n] < 0 else float(np.hypot(*(xz(NP[n]) - p["sp"]))) if ok else np.inf)
 loc = np.array(loc)
-conf_ok = sim[:, 0] >= rec.tie
-report["localisation"] = {"median_u": round(float(np.median(loc)), 1), "within_300": round(float((loc < 300).mean()), 4), "wrong_level": round(float(np.isinf(loc).mean()), 4),
+sc = ~np.isnan(loc)
+nloc, loc, conf_ok = int((~sc).sum()), loc[sc], (sim[:, 0] >= rec.tie)[sc]
+report["localisation"] = {"unscored_no_telemetry": nloc, "median_u": round(float(np.median(loc)), 1), "within_300": round(float((loc < 300).mean()), 4), "wrong_level": round(float(np.isinf(loc).mean()), 4),
                           "confident_share": round(float(conf_ok.mean()), 4), "median_u_confident": round(float(np.median(loc[conf_ok])), 1), "within_300_confident": round(float((loc[conf_ok] < 300).mean()), 4)}
 
 q = rng.choice(rec.N, 20000, replace=False)
@@ -265,8 +288,8 @@ for p in pairs[:20]:
     rec.route(g)
     rt.append(time.time() - t)
 report["timing"] = {"route_s_median": round(float(np.median(rt)), 3), "route_iters_last": rec.info.get("route_iters"), "build": {k: rec.info.get(k) for k in ("t_index", "t_knn", "t_build")}}
-json.dump(report, open(OUT / "results.json", "w"), indent=1)
-json.dump({"pairs": [{k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in p.items()} for p in pairs]} | {k: [{a: (int(b) if isinstance(b, (np.integer, np.bool_)) else b) for a, b in x.items()} for x in V[k]] for k in ("full", "strict", "forward", "shuffled", "temporal")}, open(OUT / "perpair.json", "w"))
+json.dump(report, open(OUT / f"results{SUF}.json", "w"), indent=1)
+json.dump({"pairs": [{k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in p.items()} for p in pairs]} | {k: [{a: (int(b) if isinstance(b, (np.integer, np.bool_)) else b) for a, b in x.items()} for x in V[k]] for k in ("full", "strict", "forward", "shuffled", "temporal")}, open(OUT / f"perpair{SUF}.json", "w"))
 print(json.dumps(report, indent=1), flush=True)
 
 W, H, S = 192, 144, 192
@@ -301,5 +324,5 @@ for k in pick:
     rows.append(np.concatenate([a, c, d, cv2.resize(top, (S, H + 40))], 1))
 pairs_rows = [np.concatenate(rows[j:j + 2], 1) if j + 1 < len(rows) else np.concatenate([rows[j], np.zeros_like(rows[j])], 1) for j in range(0, len(rows), 2)]
 sheet = np.concatenate(pairs_rows, 0)
-cv2.imwrite(str(OUT / "routes.jpg"), sheet, [cv2.IMWRITE_JPEG_QUALITY, 85])
+cv2.imwrite(str(OUT / f"routes{SUF}.jpg"), sheet, [cv2.IMWRITE_JPEG_QUALITY, 85])
 print("sheet", sheet.shape, flush=True)
