@@ -23,7 +23,8 @@ def place(r, b):
     return (r // 5 + (0, 4, 8 if r < 100 else 1)[b]) % P
 
 
-def write(root, lo, hi, v, rng):
+def write(root, lo, hi, v, rng, look=None):
+    look = look or (lambda r, b: v[place(r, b)])
     root.mkdir(parents=True, exist_ok=True)
     json.dump({"n": 3, "factors": FACT, "stride": 1}, open(root / "meta.json", "w"))
     cols = layout(FACT, False)
@@ -42,7 +43,7 @@ def write(root, lo, hi, v, rng):
         if c == "tok":
             for j, r in enumerate(rows):
                 for b in range(3):
-                    x[j, b] = np.clip(v[place(r, b)][None, None] + rng.normal(0, 2, (15, 20, 64)), -127, 127).astype(np.int8)
+                    x[j, b] = np.clip(look(r, b)[None, None] + rng.normal(0, 2, (15, 20, 64)), -127, 127).astype(np.int8)
         with open(root / f"{c}.bin", "ab") as fh:
             fh.write(x.tobytes())
 
@@ -86,7 +87,7 @@ def test_no_shortcut_through_lookalike_and_subgoal_follows_the_loop(tmp_path):
     assert f0 is None and c0 == 0.0
     assert f1 is not None and c1 > 0.9 and where(rec, f1["at"]) == 1 and where(rec, f1["node"]) == 4
     assert f1["tok"].shape == (25, 15, 20, 64) and f1["pad"].shape == (25, 3) and f1["hud"].shape == (25, 4) and f1["thumb"].shape[0] == 25
-    assert f1["ref"]["row"] == rec.R[f1["node"]] and f1["left"] >= 45
+    assert f1["ref"]["row"] == rec.R[f1["node"]] and f1["left"] == 15 and f1["total"] >= 45 and not f1["jump"]
     assert f9 is not None and f9["node"] == f9["goal"] == rec.goal(goal)
     t0 = rec.subgoals(query(v, 1), [query(v, 10)[0]])[0][0]
     assert t0 is not None and where(rec, t0["node"]) == 4
@@ -120,3 +121,30 @@ def test_resume_round_trip_and_refresh(tmp_path):
     assert not (((a2 == 2) & (b2 == 8)) | ((a2 == 8) & (b2 == 2))).any()
     f = rec.subgoals(query(v, 1), [{"store": str(tmp_path / "s"), "row": 170, "body": 0}])[0][0]
     assert f is not None and where(rec, f["node"]) == 4
+
+
+def loop(seed, n=6):
+    rng = np.random.default_rng(seed)
+    a, b = rng.normal(size=64), rng.normal(size=64)
+    th = 2 * np.pi * np.arange(n) / n
+    v = np.cos(th)[:, None] * a + np.sin(th)[:, None] * b + 0.3 * rng.normal(size=(n, 64))
+    return v / np.abs(v).max() * 60
+
+
+def test_routes_cross_a_level_change_and_stop_before_the_jump(tmp_path):
+    C, Kv = loop(3), loop(4)
+    seq = lambda r, b: (r // 5 + b) % 12 if b < 2 else 6 + (r // 5) % 6
+    look = lambda r, b: C[seq(r, b)] if seq(r, b) < 6 else Kv[seq(r, b) - 6]
+    write(tmp_path / "s", 0, 120, None, np.random.default_rng(1), look)
+    A = Archive([tmp_path / "s"], settle=0)
+    rec = Recall(A, "cpu", dim=16, fit=2000, cut=10, tie=20)
+    j = np.flatnonzero(rec.jmp)
+    assert len(j) > 0 and all(seq(rec.R[x], rec.B[x]) in (5, 11) for x in j) and (rec.R[rec.nxt[j]] > rec.R[j]).all()
+    assert (rec.offset(j, 2) == -1).all() and (rec.offset(rec.nxt[j], -2) == -1).all()
+    goal = {"store": str(tmp_path / "s"), "row": 20, "body": 2}
+    assert seq(20, 2) == 10
+    q = lambda v: torch.as_tensor(np.clip(v[None, None, None] + np.zeros((1, 15, 20, 64)), -127, 127).astype(np.int8))
+    (f2, c2), (f1, c1), (fk, ck) = rec.subgoals(torch.cat([q(C[2]), q(C[1]), q(Kv[1])]), [goal, goal, goal])
+    for f, t in ((f2, 15), (f1, 20)):
+        assert f is not None and f["jump"] and seq(rec.R[f["node"]], rec.B[f["node"]]) == 5 and f["left"] == t and f["total"] > t
+    assert fk is not None and not fk["jump"] and fk["node"] == fk["goal"] == rec.goal(goal) and fk["left"] == 15 and fk["total"] >= 15
