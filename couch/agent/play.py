@@ -594,6 +594,8 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
                 pend.append(row)
             while len(pend) > late_by:
                 settle(pend.popleft())
+            if hasattr(agent, "see"):
+                agent.see(fr)
             with lock, torch.no_grad():
                 h, z = agent.observe(tok, th, hvt, prev, dm)
                 e = getattr(agent, "err", None)

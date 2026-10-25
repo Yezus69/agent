@@ -1,6 +1,7 @@
 import argparse
 import importlib
 import importlib.util
+import inspect
 import json
 import math
 import os
@@ -125,7 +126,7 @@ def learn(a, env, run, cfg, buttons):
         flow.load_state_dict(torch.load(f"{a.heads}/flow/flow_head.pt", map_location=dev))
         stub, own = a.learner in ("stub", "random"), run / "learner.pt"
         mod = importlib.import_module("couch.agent.stub_learner" if stub else a.learner_module)
-        kw = ({"plan_hz": a.stub_plan} if stub else {}) | ({"train_device": a.learner_dev} if a.learner_dev else {})
+        kw = ({"plan_hz": a.stub_plan} if stub else {}) | ({"train_device": a.learner_dev} if a.learner_dev else {}) | ({"seed": a.seed} if "seed" in inspect.signature(mod.load).parameters else {})
         agent = mod.load(str(own) if a.resume and own.exists() else a.learner, n=a.envs, factors=env.factors, device=dev, **kw)
         store = Store(run / "store", a.envs, env.factors, extra=True)
         sets = [g for x in a.goal_sets.split(",") if x for p in (sorted(Path(x).glob("*.json")) if Path(x).is_dir() else [Path(x)]) if isinstance(g := json.loads(p.read_text()), dict) and "exemplars" in g and "name" in g]
