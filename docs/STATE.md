@@ -3,6 +3,20 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 20:25: first harness reads are null and at the noise floor; the planner does not steer even toward a route subgoal (Runner E r3/r4)
+r3 (same code, weights differ; 4 bodies x 10 min, frozen): castle-grounds goals from ~7,000 u away: door 0-3/34-42, enter
+0-1/37-43 in every arm including shuffled; door-distance change medians -759 to +337 u, all inside noise; 5-s returns v3
+0.272 vs shuffled 0.184 (+0.088 [-0.023, 0.213]), v3b 0.191, v2 0.240. Two nominally identical v2 arms (same seed) gave 0.240 vs
+0.173 and -111 vs -759 u: at 4 x 10 min, rate differences under ~0.07 and a few hundred u are noise. r4 (recall on v2 weights):
+100% of replans used a route subgoal 15 ticks ahead, and on = off = shuffled on every measure (5-s return 0.201 / 0.173 /
+0.174; door 0/42 everywhere). Planner stats fine (stick repeat 0.76-0.79 under a goal, replans 1.4-1.8 per body per second, plan
+age p99 <= 13 ticks); capture-to-pad p99 rose to 240-450 ms with recall (localisation in the loop's thread; not a claim, GPU 0
+shared). Reading: the planner cannot steer toward a frame 1-2 s ahead even when handed one, although the model discriminates
+executed from shuffled chunks at 0.85 at 10 ticks. Ordered: B's offline bisection (rank of the executed chunk among the planner's
+own candidates for the actual t+10 frame as goal; sound planner -> live wiring at fault; chance -> the cost is flat for what pads
+control); harness after 20:55 at 8 bodies x 15 min with a same-weights second-seed arm and door approach scored from starts
+within 2,500 u.
+
 ## 2026-10-24 19:40: recall routes cross level transitions as ordinary travel (F, s5-recall cd91ee4 merged)
 With token-jump temporal edges kept in the travel direction: enter-the-course pairs go from 64% no-path to 0%, closer 0.46
 [0.31, 0.60] vs 0.36 follow-forward (the shuffled control's 0.76 is course-side teleports with steps of thousands of u); the
