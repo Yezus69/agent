@@ -3,6 +3,13 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 19:02: the standing harness needs goals that start where the bodies are (Runner E)
+Ten-minute runs from power-on never leave the castle grounds (level 16; 12 body-runs so far), and all ten thinker goal sets
+start inside the castle or the course, so the goal-set primary had zero opportunities in every arm. Two grounds goal sets are
+being named by the thinker (approach the castle door; enter the castle, level 16 -> 6) and become the harness primary for
+10-minute runs from power-on, with the 5-s lag as secondary; the course goals are read only on runs long enough to get there.
+GPU 0 holds v3, v3b and F's index build, so E runs two arms at a time.
+
 ## 2026-10-24 18:59: v3 / v3b / v2 offline at one hour (B; held-out bodies; retrieval ceiling 41 u)
 Relation triplets, single frame: v3 15.2% [13.3, 17.3], v3b 11.7%, v2 10.5%; within-scene with ties failing v3 13.7%;
 moment-pooled 29.5 / 27.6 / 25.5%; the recurrent SLOW STATE 45.6% (v3) and 47.4% (v3b): the only part that moves the number,
