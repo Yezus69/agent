@@ -328,3 +328,20 @@ def test_slow_goals_plan_fifty_ticks_through_the_slow_state():
     pd[:, 10:40, 0], pd[:, 10:40, 1:4] = 12, 0
     o = m.loss(toks(2, 80), pd, torch.randn(2, 80, 3), torch.zeros(2, 80, dtype=torch.uint8), torch.zeros(2, 80, dtype=torch.bool), torch.tensor([[0.0, 0.0, 1.0, 1.0, 0.0]]).expand(2, 80, 5))
     assert all(torch.isfinite(o[k]) for k in ("inv", "slow1", "slow2", "slow_sig", "slow_aux", "loss")) and o["inv_pairs"] > 0
+
+
+def test_place_tie_pulls_low_parallax_pairs_only():
+    torch.manual_seed(0)
+    m = Model(**(TINY | {"wplace": 1.0, "pc": 8, "span": 80, "ctx": 30}))
+    par = torch.stack([torch.rand(2, 80) * 5, torch.ones(2, 80)], -1)
+    par[:, 20:60, 0] = 0.0
+    o = m.loss(toks(2, 80), pads(2, 80), par=par)
+    assert torch.isfinite(o["place_tie"]) and o["place_pairs"] > 0 and m.placec(torch.zeros(3, 32)).shape == (3, 8)
+    o["loss"].backward()
+    assert m.enc[0].weight.grad.abs().sum() > 0
+    from couch.agent.wm import parallax
+    fl = torch.zeros(2, 4, 15, 20)
+    fl[1, 0] = 3.0
+    fl[:, 3] = 1.0
+    r = parallax(fl, torch.zeros(2, 15, 20, dtype=torch.bool), torch.tensor([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]]))
+    assert torch.allclose(r[:, 0], torch.zeros(2)) and torch.allclose(r[:, 1], torch.ones(2))

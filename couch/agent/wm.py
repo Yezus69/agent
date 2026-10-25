@@ -51,6 +51,15 @@ def cammotion(o, av):
     return torch.stack([dx.flatten(1).nanmedian(1).values, dy.flatten(1).nanmedian(1).values, 100 * z.flatten(1).nanmedian(1).values], -1).nan_to_num()
 
 
+def parallax(o, av, c):
+    yy, xx = YY.to(o.device).float() * 16 - 112, XX.to(o.device).float() * 16 - 152
+    z = c[:, 2, None, None] / 100
+    rx, ry = o[:, 0] - c[:, 0, None, None] - z * xx, o[:, 1] - c[:, 1, None, None] - z * yy
+    ok = ~av & (o[:, 3] > 0)
+    r = torch.hypot(rx, ry).masked_fill(~ok, float("nan"))
+    return torch.stack([r.flatten(1).nanmedian(1).values.nan_to_num(nan=float("inf")), ok.flatten(1).float().mean(1)], -1)
+
+
 def decode(t):
     return t.float() * (4 / 127)
 
@@ -195,11 +204,11 @@ def still(pad, foot, n=64, lo=5, hi=30):
 
 
 class Model(nn.Module):
-    def __init__(self, block=1, d=256, depth=6, heads=8, dh=64, hid=1024, drop=0.1, span=200, ctx=150, idm=5, lam=0.1, widm=1.0, view=VIEW, wview=1.0, wev=1.0, winv=0.0, wslow=0.0, waux=0.1):
+    def __init__(self, block=1, d=256, depth=6, heads=8, dh=64, hid=1024, drop=0.1, span=200, ctx=150, idm=5, lam=0.1, widm=1.0, view=VIEW, wview=1.0, wev=1.0, winv=0.0, wslow=0.0, waux=0.1, wplace=0.0, pc=64, pq=0.1):
         super().__init__()
-        self.cfg = {"block": block, "d": d, "depth": depth, "heads": heads, "dh": dh, "hid": hid, "drop": drop, "span": span, "ctx": ctx, "idm": idm, "lam": lam, "widm": widm, "view": view, "wview": wview, "wev": wev, "winv": winv, "wslow": wslow, "waux": waux}
+        self.cfg = {"block": block, "d": d, "depth": depth, "heads": heads, "dh": dh, "hid": hid, "drop": drop, "span": span, "ctx": ctx, "idm": idm, "lam": lam, "widm": widm, "view": view, "wview": wview, "wev": wev, "winv": winv, "wslow": wslow, "waux": waux, "wplace": wplace, "pc": pc, "pq": pq}
         self.k, self.d, self.span, self.ctx, self.lam, self.widm, self.v, self.wview, self.wev = block, d, span, ctx, lam, widm, view, wview, wev
-        self.winv, self.wslow, self.waux = winv, wslow, waux
+        self.winv, self.wslow, self.waux, self.wplace, self.pc, self.pq = winv, wslow, waux, wplace, pc, pq
         self.slow = Slow(d - view) if wslow else None
         self.m = max(1, idm // block)
         self.enc = nn.Sequential(nn.Conv2d(64, 128, 3, 1, 1), nn.GELU(), nn.Conv2d(128, 256, 3, 2, 1), nn.GELU(), nn.Conv2d(256, 256, 3, 2, 1), nn.GELU(), nn.Flatten(), nn.Linear(256 * 20, d))
@@ -222,6 +231,9 @@ class Model(nn.Module):
 
     def place(self, z):
         return z[..., self.v:]
+
+    def placec(self, z):
+        return z[..., self.v:self.v + self.pc]
 
     def moment(self, z):
         return self.place(z).float().mean(-2)
@@ -278,7 +290,7 @@ class Model(nn.Module):
         x = self.place(z[:, :J * SLOW]).unflatten(1, (J, SLOW))
         return self.slow.state(x, padvec(pad[:, :J * SLOW]).unflatten(1, (J, SLOW)))
 
-    def loss(self, tok, pad, cam=None, evb=None, term=None, foot=None):
+    def loss(self, tok, pad, cam=None, evb=None, term=None, foot=None, par=None):
         z = self.encode(tok)
         a = blocks(pad, self.k)
         zk = z[:, ::self.k][:, :a.shape[1]]
@@ -313,6 +325,21 @@ class Model(nn.Module):
                 out["inv"] = (self.place(z[b, t]) - self.place(z[b, t + kk])).float().pow(2).mean()
                 loss = loss + self.winv * out["inv"]
             out["inv_pairs"] = torch.tensor(float(len(b)), device=z.device)
+        if self.wplace and par is not None:
+            B, T = z.shape[:2]
+            k = torch.randint(1, 51, (B, 64), device=z.device)
+            t = (torch.rand(B, 64, device=z.device) * (T - k)).long()
+            b = torch.arange(B, device=z.device)[:, None].expand_as(t)
+            r = torch.where(torch.isfinite(par[..., 0]) & (par[..., 1] > 0.3), par[..., 0], float("inf"))
+            c = torch.cat([torch.zeros_like(r[:, :1]), r.cumsum(1)], 1)
+            P = c[b, t + k + 1] - c[b, t + 1]
+            ok = torch.isfinite(P)
+            if ok.sum() > 8:
+                q = torch.quantile(P[ok], self.pq)
+                pos = ok & (P <= q)
+                out["place_tie"] = (self.placec(z[b, t]) - self.placec(z[b, t + k])).float().pow(2).mean(-1)[pos].mean()
+                out["place_pairs"] = pos.float().sum()
+                loss = loss + self.wplace * out["place_tie"]
         if self.slow is not None and z.shape[1] >= 3 * SLOW:
             sj = self.slowstate(z, pad)
             J = sj.shape[1]
@@ -344,7 +371,7 @@ class Feed:
     def __init__(self, archive, hist=150, threads=32, camdir=CAMDIR):
         self.ar, self.hist, self.lock, self.cursor, self.camdir = archive, hist, threading.Lock(), 0, camdir
         self.fd = [os.open(r.root / "tok.bin", os.O_RDONLY) for r in archive.runs]
-        self.cams, self.evs, self.drawn = [None] * len(archive.runs), [None] * len(archive.runs), {}
+        self.cams, self.pars, self.evs, self.drawn = [None] * len(archive.runs), [None] * len(archive.runs), [None] * len(archive.runs), {}
         self.pool = ThreadPoolExecutor(threads)
 
     def keys(self, batch, L, split="train", recent=None):
@@ -356,13 +383,17 @@ class Feed:
                 self.drawn[int(s)] = self.drawn.get(int(s), 0) + 1
             return k
 
-    def cam(self, s, t, b, L):
-        run, c = self.ar.runs[s], self.cams[s]
+    def cam(self, s, t, b, L, kind="cam"):
+        run, c, w = self.ar.runs[s], self.cams[s] if kind == "cam" else self.pars[s], 3 if kind == "cam" else 2
         if c is None or len(c) < t + L:
-            f = os.path.join(self.camdir, str(run.root).split("/runs/")[-1].replace("/", "_") + ".bin")
-            k = os.path.getsize(f) // (run.n * 6) if os.path.exists(f) else 0
-            c = self.cams[s] = np.memmap(f, np.float16, "r", shape=(k, run.n, 3)) if k else np.zeros((0, run.n, 3), np.float16)
-        out = np.full((L, 3), np.nan, np.float32)
+            f = os.path.join(self.camdir, str(run.root).split("/runs/")[-1].replace("/", "_") + (".bin" if kind == "cam" else ".par.bin"))
+            k = os.path.getsize(f) // (run.n * 2 * w) if os.path.exists(f) else 0
+            c = np.memmap(f, np.float16, "r", shape=(k, run.n, w)) if k else np.zeros((0, run.n, w), np.float16)
+            if kind == "cam":
+                self.cams[s] = c
+            else:
+                self.pars[s] = c
+        out = np.full((L, w), np.nan, np.float32)
         x = np.asarray(c[t:t + L, b], np.float32)
         out[:len(x)] = x
         return out
@@ -384,11 +415,11 @@ class Feed:
             out[i] = np.frombuffer(os.pread(self.fd[s], 19200, ((t + i) * run.n + b) * 19200), np.int8).reshape(15, 20, 64)
         r = np.arange(t, t + L)
         foot = np.asarray(run.v["foot"][t:t + L, b], np.float32) if run.v.get("foot") is not None else np.full((L, 5), np.nan, np.float32)
-        return out, np.asarray(run.v["pad"][t:t + L, b], np.int64), self.cam(s, t, b, L), self.evb(s, t, b, L), run.term[r, b], foot
+        return out, np.asarray(run.v["pad"][t:t + L, b], np.int64), self.cam(s, t, b, L), self.evb(s, t, b, L), run.term[r, b], foot, self.cam(s, t, b, L, "par")
 
     def read(self, key, L):
         cols = zip(*self.pool.map(lambda x: self.one(int(x[0]), int(x[1]), int(x[2]), L), key))
-        return {k: torch.from_numpy(np.stack(v)) for k, v in zip(("tokens", "pad", "cam", "evb", "term", "foot"), cols)}
+        return {k: torch.from_numpy(np.stack(v)) for k, v in zip(("tokens", "pad", "cam", "evb", "term", "foot", "par"), cols)}
 
     def sample(self, batch, seq_len, hist=None, split="train"):
         L = (self.hist if hist is None else hist) + seq_len

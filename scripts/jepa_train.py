@@ -27,6 +27,7 @@ def main():
     ap.add_argument("--winv", type=float, default=0.0)
     ap.add_argument("--wslow", type=float, default=0.0)
     ap.add_argument("--chunk", type=int, default=0)
+    ap.add_argument("--wplace", type=float, default=0.0)
     ap.add_argument("--init", default="", help="start from this checkpoint's weights (fresh optimiser) when the run has no ckpt.pt yet")
     ap.add_argument("--extra", default="", help="comma-separated extra store dirs added to Archive.stores()")
     ap.add_argument("--seed", type=int, default=0)
@@ -41,13 +42,13 @@ def main():
         lr = Learner.build(torch.load(ck, map_location="cpu", weights_only=False), data, a.device, batch=a.batch, seq=a.seq, lr=a.lr, every=a.every, chunk=bool(a.chunk))
     elif a.init:
         st = torch.load(a.init, map_location="cpu", weights_only=False)
-        m, p = Model(**(st["cfg"] | {"winv": a.winv, "wslow": a.wslow})), Policy(**st["pcfg"])
+        m, p = Model(**(st["cfg"] | {"winv": a.winv, "wslow": a.wslow, "wplace": a.wplace})), Policy(**st["pcfg"])
         m.load_state_dict(st["model"], strict=False)
         p.load_state_dict(st["policy"])
         lr = Learner(m, data, a.device, batch=a.batch, seq=a.seq, lr=a.lr, every=a.every, policy=p, chunk=bool(a.chunk))
         lr.prior = st["prior"].to(lr.dev)
     else:
-        lr = Learner(Model(block=a.block, widm=a.widm, winv=a.winv, wslow=a.wslow), data, a.device, batch=a.batch, seq=a.seq, lr=a.lr, every=a.every, chunk=bool(a.chunk))
+        lr = Learner(Model(block=a.block, widm=a.widm, winv=a.winv, wslow=a.wslow, wplace=a.wplace), data, a.device, batch=a.batch, seq=a.seq, lr=a.lr, every=a.every, chunk=bool(a.chunk))
     info = {"args": vars(a), "stores": [str(x) for x in S], "held_bodies": [b.tolist() for b in data.ar.bodies["held"]], "params": sum(p.numel() for p in lr.model.parameters()), "policy_params": sum(p.numel() for p in lr.policy.parameters()), "resumed_step": lr.n}
     print(json.dumps(info), flush=True)
     json.dump(info, open(out / "info.json", "w"), indent=1)

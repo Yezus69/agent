@@ -38,7 +38,7 @@ class Learner:
         for g in self.opt.param_groups:
             g["lr"] = self.lr * min(1.0, (self.n + 1) / self.warm)
         with self.amp():
-            o = self.model.loss(bt["tokens"], bt["pad"].long(), bt.get("cam"), bt.get("evb"), bt.get("term"), bt.get("foot"))
+            o = self.model.loss(bt["tokens"], bt["pad"].long(), bt.get("cam"), bt.get("evb"), bt.get("term"), bt.get("foot"), bt.get("par"))
         self.opt.zero_grad(set_to_none=True)
         o["loss"].backward()
         o["gnorm"] = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.clip)
@@ -420,7 +420,7 @@ def load(path="init", n=1, factors=FACT, device="cuda", plan=True, train_device=
         st = torch.load(path, map_location="cpu", weights_only=False)
     elif path not in (None, "", "init"):
         print(f"learn.load: {path} does not exist, fresh init", flush=True)
-    m = Model(**((st["cfg"] | {k: v for k, v in cfg.items() if k in ("winv", "wslow", "waux")}) if st else cfg))
+    m = Model(**((st["cfg"] | {k: v for k, v in cfg.items() if k in ("winv", "wslow", "waux", "wplace", "pq")}) if st else cfg))
     p = Policy(**st["pcfg"]) if st else Policy(m.d, m.k, goal=m.d - m.v)
     if st:
         m.load_state_dict(st["model"], strict=False)
