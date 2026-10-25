@@ -312,6 +312,8 @@ def score_steer(model, feed, ar, dev, rng, n=3000, near=3000.0):
     out = {"rule": "held-out bodies, frames of the goal's level within 3,000 u of its centre (telemetry, evaluation only): Spearman between the non-viewpoint latent distance to the goal (mean of its exemplars' +-10/+-20 moments) and the telemetry distance to the goal centre; positive = the latent distance falls as the body nears the goal"}
     for f in sorted(GOALS.glob("*.json")):
         g = json.loads(f.read_text())
+        if not isinstance(g, dict):
+            continue
         pr = g.get("predicate") or {}
         c = centre(pr) if pr.get("kind") in ("region", "height") and "level" in pr else None
         if c is None or not g.get("exemplars"):
