@@ -1,0 +1,38 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"$CLAUDE_PROJECT_DIR/scripts/lab.py\"; [ -f \"$f\" ] || { echo \"LAB: no scripts/lab.py here; the charter and the lab record live in /home/yezus/agent on branch core\"; exit 0; }; exec ~/venvs/gpu/bin/python \"$f\" status",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"$CLAUDE_PROJECT_DIR/scripts/lab.py\"; [ -f \"$f\" ] || exit 0; ~/venvs/gpu/bin/python \"$f\" remind; exit 0",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Monitor|mcp__terminal__run_in_terminal|Edit|Write|NotebookEdit|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"$CLAUDE_PROJECT_DIR/scripts/lab.py\"; [ -f \"$f\" ] || exit 0; exec ~/venvs/gpu/bin/python \"$f\" guard",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

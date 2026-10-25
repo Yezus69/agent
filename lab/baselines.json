@@ -1,0 +1,18 @@
+{
+  "f5_dyn": {
+    "path": "runs/hands/f5/dyn.pt",
+    "sha256": "0343910c2fdf0702fb02ba519486aeba2ff029dccc147c9c33dae8430d14c7a9",
+    "what": "Dyn controller (controls learned by coherent random experiments, 2-s foot dynamics, random-shooting planner); the frozen 'hands' from 10-17 to 10-24; 222,255 recorded updates",
+    "measured": "audit23 frozen, 12 new-seed bodies, 20 min real time, thinker off: castle 4/12, course 3/12, 0 stars (runs/audit23/RESULT.md)",
+    "compliance": "not in the PROVENANCE 10-24 list of telemetry-contaminated models; labels from own foot/flow heads",
+    "added": "2026-10-25"
+  },
+  "jepa_v2": {
+    "path": "runs/s5/learner/jepa/v2/gate_final.pt",
+    "sha256": "deffc887905e938d625e2777bd9f11184ed42b307228fd0980f9ad52a34abbc4",
+    "what": "JEPA latent world model v2 (couch/agent/learn.py) trained self-supervised on the clean stores (runs/s5/learner/CLEAN_STORES.json), 171,600 steps",
+    "measured": "executed vs shuffled chunk AUC 0.843 at 1 s, 0.772 at 2 s, 0.607 at 5 s; relation triplets 11-16%; its CEM planner never steered live (r3/r4 on = off = shuffled)",
+    "compliance": "self-supervised on the clean-store list; the LOOP_ON ledger built on it was telemetry-tuned and is not part of this baseline",
+    "added": "2026-10-25"
+  }
+}

@@ -1,4 +1,4 @@
-# Failed ideas (2026-07 to 2026-10-23)
+# Failed ideas (2026-07 to 2026-10-24)
 
 Every idea this project tried that did not work: what was tried, the measured result, the time it cost, why it failed,
 and what would have to change to revisit it. Read before proposing an idea; add an entry when a verdict lands; keep each
@@ -8,17 +8,10 @@ it. "Rejected by rule" = not disproven, only against an owner rule in AGENTS.md 
 estimates from commit and note dates. Telemetry was used only to score unless an entry says otherwise.
 Historical "Do not revisit" wording applies to the failed setup; it is not an owner-imposed ban on an algorithm family.
 Use READ_FIRST.md: revisiting requires a materially changed mechanism, conditions or evidence, not a new name.
+CORRECTED 10-25 marks a fix from the forensic review (runs/review_2026-10-25/REPORT.md §7; CATALOGUE.md §5 lists 63 more open
+items). Raw data before 10-02 is gone: earlier entries rest on commit-time documents and cannot be re-checked.
 
 ## Latest controlled verdict
-- **The objective -> value -> action link, verified before launch (10-24 21:30-22:50, runs/s5/loopon/VERIFY.md, branch s5-loopon; no run)** —
-  ledger from the agent's own HUD reader passes the archive-wide audit only with derived rules (lives 0.963 / 0.981 vs 210 telemetry deaths
-  when a change needs a sensed fade or a 300-row hold; coins 39/40 by eye with presence/cap/reset rules; stars 0 false; clean band reader
-  0.72 / 0.23, excluded). V (10-step TD, gamma 0.999, hindsight goals) learns death (pre-death states 0.82 vs shuffled 0.32) but not coins
-  (survival-matched counter return 0.415 vs shuffled 0.758); the planner objective separates bad states, not bad actions (held-out XP
-  chunks, 100-tick outcomes: executed 0.720 = action-shuffled 0.716; only 16 of 12,947 held-out chunks have any counter event within 25
-  ticks); C-only chunks move it 1.37x more than walking; Recall arrival keeps precision >= 0.8 at the live base rate only at <= 20 graph
-  ticks (recall 0.2%). Valid negative for "switch the link on" with these labels and this latent at this event density; the open causes
-  are event supply (counter events per experiment chunk) and a camera-sensitive latent, not the plumbing (all paths traced and tested).
 - **Own-experience map, offline gate M-1** (10-24 07:10, runs/s5/map/M1.md, branch s5-map, map built from run42's 198,680 frames, held out run45+46: 80 bodies, 39 body-h) —
   fails every pooled bar: per-visit precision 0.54 [0.51, 0.57] at recall 0.65 (bar 0.95 at 0.5), merged nodes 19.7% at build (bar 5%), path-time Spearman 0.41
   (bar 0.7); shuffled map at chance (0.011). Course alone (34 bodies, 9.1 body-h): per-visit precision 0.886 [0.871, 0.903] at recall 0.72, build-time merged
@@ -144,11 +137,29 @@ Use READ_FIRST.md: revisiting requires a materially changed mechanism, condition
   nothing); "got hurt" precision 0.71-0.77 at recall 0.64-0.67 (a Chomp bite called "dodged"); never abstains. Sol on 40 of the same
   strips: hurt 0.91 / 1.0; landed-on 0.83 / 0.50. Valid negative for the served 3B-active model as a judge of either outcome; Sol
   partial. The per-attempt judge must be the agent's own senses first; the VLM is a secondary label and a capped audit.
-- **RSSM "mind"** (July-Aug, weeks) — RSSM world model, imagination actor-critic, replay, self-imitation, place memory,
+- **The objective -> value -> action link on the JEPA latent, verified before launch (10-24 21:30-22:30, runs/s5/loopon/VERIFY.md, branch
+  s5-loopon, not run live)** — signed game-currency ledger (lives reader 0.963/0.981 after a derived fade rule; coins by eye 39/40;
+  health band EXCLUDED at 0.72/0.23), V(z, goal, paid) by exact n-step TD (V0 passed), objective heads in the chunked CEM cost. FAILED
+  the pre-registered checks: V2 held-out progress-return ranking 0.415 [0.34, 0.49] vs shuffled 0.758 (pre-death 0.82, pre-coin 0.41);
+  V3 signed outcome discrimination executed 0.720 vs action-shuffled 0.716 at 100 ticks (8 events at 25 ticks); C-only chunks move
+  the objective 1.37x more than stick chunks; Recall arrival recall 0.001 at precision 1.0. Valid negative for THIS construction (a
+  value on a view-dominated latent with the archive's event density = a death-state detector + goal distance, camera-sensitive);
+  not a verdict on an action-conditioned objective learned from denser own experience, which this archive cannot supply (the
+  prior-art audit wf_8bfdd9f0 lists the seven earlier ledger runs and their defects). Nothing was launched. CORRECTED 10-25: the
+  ledger's parameters were chosen by `scripts/loopon_v1.py` against telemetry precision and recall (55de21f), the selection-side
+  use PROVENANCE rejects, and its coin, arrival and band prices are hand-set: not a clean compliant construction.
+- **JEPA v2/v3 world model + chunked CEM planner, live (10-24 15:00-21:15, runs/s5/learner/jepa, s5-learner-b; entry added 10-25)** —
+  the model learned short-horizon consequences (executed vs shuffled chunk AUC 0.843 at 1 s, 0.772 at 2 s, 0.607 at 5 s) but did not
+  tie views of one place (relation triplets 11-16%, bar 80%); live, the planner never steered: r3/r4 (4 bodies x 10 min per arm)
+  on = off = shuffled, even with a route subgoal 15 ticks ahead. The bisection (20:47) found model and planner sound offline for a
+  single-frame goal (median rank 0.086) and the live goal encoding (a 2-s latent mean) plus a fixed-horizon terminal cost flat (rank
+  0.50); r5, the live test of the fix, was killed at 21:15 before analysis. Broken wiring and noise-floor reads, not a verdict on
+  latent planning.
+- **RSSM "mind"** (08-18..08-28, about 10 days; CORRECTED 10-25, not July) — RSSM world model, imagination actor-critic, replay, self-imitation, place memory,
   novelty, savestate curricula. 5.23M decisions, 211k learner steps, 55k archive nodes: 0 stars, best sealed student 1/16
   second-scene entries (later 0/16). Why: credit across minute-long chains; novelty easier than progress (door
   oscillation, moat, water); the intelligence lived in the human debugging loop. Do not revisit.
-- **AUTODIDACT v3** (Aug, about 3 weeks) — an autonomous research loop with ledgers, crypto reward capabilities, audits;
+- **AUTODIDACT v3** (08-28..09-01, deleted 09-04; CORRECTED 10-25, not 3 weeks) — an autonomous research loop with ledgers, crypto reward capabilities, audits;
   694 tests. One 5 h run: 684k observations at 38/s, 93 gradient updates, random entropy; 9 soaks died on ledger/lock
   bugs; 350 ms p99. Why: 32k lines of orchestration + 37k of tests around 10k of learning. Do not revisit.
 - **v4 coach + PPO bodies on savestate ladders** (09-01..05, 4 days) — Gemma coach defines skills (telemetry goal cell,
@@ -254,7 +265,8 @@ Use READ_FIRST.md: revisiting requires a materially changed mechanism, condition
   (64 bodies, stratified by telemetry), Sol yes/over then a visible-first confirm pass: 11 standing and 35 on-or-above positives (the first
   pass named posts that were not in the frame in 8 of 12 false yeses); a 5-member token + box classifier on them: held-out event precision
   0.133 [0.061, 0.266] vs shuffled 0.000 and box 0.000, recall 0.14 of 35 visits; Astra's gate impossible (24 separated events, 3 true).
-  Why: the relation is rare in all own experience (13 grounded visits to the stake top ever; the gate's on-top is 66% mid-jump), so the
+  Why: the relation is rare in all own experience (13 grounded visits to the stake top, all in the WARP-placed lantern2 diagnostic, 13 more in lantern; natural play in the
+  telemetry archive holds 2, both incidental ledge grabs, f3 b11 and run42 b6, CORRECTED 10-25; the gate's on-top is 66% mid-jump), so the
   judge cannot supply enough positives, and the false events are the same 2-D depth and look-alike-post traps as the boxes.
 - **General relation reward on OWLv2 boxes (on_top the stake) priced in ticks, critic + shuffled twin (S5 stage A, 10-22 10:30-11:55,
   offline, 2 x 60 min on cuda:1, runs/s5/STAGE_A.md)** - with the specified conf >= 0.3 the sense saw 0 of 1,215 real on-top ticks
@@ -287,7 +299,7 @@ Use READ_FIRST.md: revisiting requires a materially changed mechanism, condition
   survival before identity.
 - **The always-on LOOP at a guarded goal object, 40 bodies from power-on (S5 run41, 10-22 21:44-03:54, 3ced738..3ca4617, 6 h fleet
   + 6 h trainer on cuda:0, runs/s5/loop/RESULT41.md)** - 9 arrivals within 900 units of the post in 6 h (7 in the first 2 h; control
-  run40c 10 in 2 h), 3.9 s alive (body CI90 2.8-6.0) vs 6.7, 4/9 dead < 20 s vs 5/10, 0 attempt asks and 0 judged attempts at the
+  run40c 10 in 2 h), 3.9 s within 900 u (body CI90 2.8-6.0; a mean, not a lifetime, median 3.2 s, 5 of 9 left alive; CORRECTED 10-25) vs 6.7, 4/9 dead < 20 s vs 5/10, 0 attempt asks and 0 judged attempts at the
   post, 0 successes; the trainer's relation events stayed 0 for 351k steps. Sheets: the body walks into the Chomp's lunge and is
   bitten, knocked down or killed; it never jumps toward the post. Why: the threat term only backs off; nothing proposes approach-
   and-jump at a guarded target, and a 3-5 s visit leaves no time for a confirmed identity plus an attempt look. Revisit with
@@ -467,7 +479,10 @@ only after it agrees with it on the planner's own pools (the WM foot cost ran ag
   in both. The provisionally admitted arrival milestone (04:10, P_m -24,857) gave one window of 0.705 approaches, then 0. Why:
   harm is densest where the goal is (Chomp zone ~1,900-2,800 hits+deaths per course-hour vs 3-5 in the far east), so with no
   sensed positive the cheapest plan avoids the goal (predicted 10-17 in runs/hands/rl_design.md). Revisit only with a positive
-  outcome sensed at a rate that trains (DEALT, milestones >= 100 per night) priced in the same units.
+  outcome sensed at a rate that trains (DEALT, milestones >= 100 per night) priced in the same units. CORRECTED 10-25 (the run's
+  final table, runs/s4/full/eval/SUMMARY.md): approaches 0.161 vs 0.347 per course-hour at perm p 0.0475, above its primary alpha
+  0.0167; hits+deaths per approach (the other primary) 1.85 vs 2.19, p 0.75; hits+deaths per course-hour 3.86 vs 9.05 (p 0.001) is
+  marked secondary, no claim; a milestone price was active from ~04:20. "Harm-only value avoids the goal" is plausible, not shown.
 - **hz_hit2: P(hit within 2 s after the chunk) in the planner's danger term (S4 W2, 04:10 gate
   runs/s4/full/crl/V/gate_ms_0405.out)** - executed-vs-foreign pair AUC 0.325 [0.22, 0.41] vs twin 0.493, F-Fs [-0.31, -0.07]:
   INVERTED on 15 held-out positives (02:25 checkpoint 0.43, CI crosses 0.5); hz_hit5 0.48 null; it sat in V's danger term all
@@ -730,6 +745,11 @@ only after it agrees with it on the planner's own pools (the WM foot cost ran ag
   leap-and-pound macro on the frozen r5a policy: first star; real-time v5 33/288 vs 0/96 shuffled (all RT evals 73/768 vs
   0/288). Rejected by rule (owner 09-27/28): a recipe that memorises one star; no hand-written skills or routes, even as
   scaffolding. Its parts (verification, real-time fleet) stayed.
+- **Routes and walkthroughs in the agent's own text (rule violations, first recorded 10-25)** — v7 code carried "walk up behind the
+  giant Bob-omb king, press B ... three times" (47ce1c2, 09-08); the System 2 brief carried "THE CHAIN OF EFFECTS FROM POWER-ON TO
+  THE FIRST STAR" from ff7c0f8 (09-21) to fe1d7ef (09-29), and per-star hints ("a post to ground-pound") until c8bb5ba (10-03); a
+  developer-written per-star objective string entered the distilled pointer's training data (10-16). Results from those windows
+  (fusion, critic v2 in part, the checker loop, the chains, the distilled pointer) carry the route: constraint-incompatible.
 - **Fixed menu of pad programs for the planner** (09-27/28: 51 walk/jump/pound programs, 806 in search) — MPC1 reached
   screen goals 26.8% vs 8.1%, but no pound landed on the post in ~100 attempts. Rejected by rule as a hand-made motor
   vocabulary; replaced by coherent random chunks (10-16).
@@ -948,6 +968,10 @@ only after it agrees with it on the planner's own pools (the WM foot cost ran ag
   "reached the castle" mostly measured door -> lobby navigation after a natural reset: in the thinker-off test 29/30
   envs reached the castle but only 7/30 before any death; System 2 pointing (dv1/dv2) 8/12 but 1/12 before a death.
   Route scorers now record the best stage before the first death (`scripts/drive.py`, telemetry health, scoring only).
+  SUSPECT, CORRECTED 10-25: that scorer (`self.died |= tel["health"] < 0x100`, afce6bd; drive.py:48 on s4-int, :42 on s5-loopon,
+  still unfixed) also fires on the blank level-transition frame (health 0), so "before any death" ends at the first door or
+  painting. Re-scored with real deaths: f5 12/12, f3 10/12, run42 38/40 reached the course before death (runs/review_2026-10-25/history/x2_data_forensics.md §6; the RL team
+  found the same artefact in rl/exp/r1/RESCORE.md). Re-score every "before death" number from it before use.
 - **Moat-escape harness goals under the water surface** (10-16) — `water/escape.py`'s goal ("the ground point Mario
   last stood on") lies under the surface in about 90% of entries, so no image tracker can carry it; and its driver
   zeroed all buttons, leaving 12 of 32 envs in Lakitu's dialog for a whole run. Single 40-env runs of the same arm swing

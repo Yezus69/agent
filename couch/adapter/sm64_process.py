@@ -82,6 +82,9 @@ def artifact(exe: Path) -> dict:
 
 
 def _verify(exe: Path) -> None:
+    card = os.environ.get("LAB_CARD", "-")
+    if f"/runs/lab/{card}/" not in str(Path(__file__).resolve()) or os.environ.get("LAB_KIND") == "offline":
+        raise Sm64BridgeError("the game starts only from a scripts/lab.py launch snapshot (AGENTS.md, protocol 2)")
     if hashlib.sha256(exe.read_bytes()).hexdigest() != artifact(exe)["sha256"]:
         raise Sm64BridgeError(f"{exe.name} does not match {exe.parent / 'manifest.json'}")
 

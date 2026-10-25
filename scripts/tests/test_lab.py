@@ -1,0 +1,289 @@
+import argparse
+import datetime as dt
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+SPEC = importlib.util.spec_from_file_location("lab", Path(__file__).resolve().parents[1] / "lab.py")
+lab = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(lab)
+ROOT = lab.ROOT
+SETTINGS = ROOT / ".claude" / "settings.json"
+
+
+def blocked(cmd, cwd=ROOT, tool="Bash"):
+    return lab.guard_bash(cmd, str(cwd), tool) is not None
+
+
+@pytest.mark.parametrize("cmd", [
+    "~/venvs/gpu/bin/python scripts/drive.py --envs 4",
+    "nohup setsid ~/venvs/gpu/bin/python scripts/dyn_train.py --stores a > x.log 2>&1 &",
+    "cd /home/yezus/agent && timeout 600 python3 -u scripts/jepa_train.py --out runs/x",
+    "cd scripts && ~/venvs/gpu/bin/python drive.py",
+    "LAB_CARD=x ~/venvs/gpu/bin/python scripts/drive.py",
+    "~/venvs/gpu/bin/python scripts/lab.py status; ~/venvs/gpu/bin/python scripts/drive.py",
+    "~/venvs/gpu/bin/python scripts/lab.py status\n~/venvs/gpu/bin/python scripts/drive.py",
+    "~/venvs/gpu/bin/python - <<'EOF'\nfrom couch.adapter import make\nmake('sm64', 4)\nEOF",
+    'python -c "from couch.adapter.fleet import Fleet; Fleet(4)"',
+    "python <<'EOF'\nimport torch\nopt = torch.optim.Adam([])\nEOF",
+    "rm -rf runs/s5/loop/run41",
+    'rm -rf "runs/s5/loop"',
+    "cd runs/s5 && rm -rf loop",
+    "sudo rm runs/hands/f5/dyn.pt",
+    "ls\nrm -rf runs/s5/loop",
+    "mv runs/s5/loop /tmp/trash",
+    "find runs/s4 -name '*.jpg' -delete",
+    "find runs/s4 -exec rm {} \\;",
+    "python -c \"import shutil; shutil.rmtree('runs/s5/loop')\"",
+    "git stash",
+    "pkill -f drive.py",
+    "git clean -fdx",
+    'git commit -m "the learner works now"',
+    "echo '{}' >> lab/results.jsonl",
+    "sed -i 's/x/y/' AGENTS.md",
+    "sed -i 's/return 2/return 0/' scripts/lab.py",
+    "~/venvs/gpu/bin/python run.py --exe binaries/diag/sm64.us.diag",
+])
+def test_blocks(cmd):
+    assert blocked(cmd)
+
+
+@pytest.mark.parametrize("cmd", [
+    "cat scripts/drive.py",
+    "sed -n 1,20p scripts/drive.py",
+    "git diff scripts/drive.py",
+    "grep -n python scripts/drive.py",
+    "grep -n WARP docs/FAILED.md",
+    "~/venvs/gpu/bin/python scripts/lab.py launch lab/cards/Q1-C0.md",
+    "~/venvs/gpu/bin/python scripts/lab.py prior water novelty",
+    "~/venvs/gpu/bin/python scripts/score.py runs/s5/loop/run42",
+    "~/venvs/gpu/bin/python scripts/film.py runs/s5/loop/run42",
+    "~/venvs/gpu/bin/python scripts/drive.py --help",
+    "~/venvs/gpu/bin/python -m pytest scripts/tests/test_lab.py -q",
+    "rm -rf /tmp/claude-1000/x/runs",
+    "rm couch/agent/old.py",
+    "rm docs/checkpoints_notes.md",
+    "git worktree remove runs/lab/Q1-C0/20261025-120000/code",
+    "kill 12345",
+    'git commit -m "fix the working tree check in the before_death scorer"',
+    'git commit -m "record R029: the learner improves"',
+    'python -c "import torch; print(torch.cuda.is_available())"',
+    'python -c "from couch.adapter.base import STICK; print(STICK)"',
+    "python - <<'EOF'\nimport json\nprint(1)\nEOF",
+    "cat lab/results.jsonl",
+    "git show s5-loopon:AGENTS.md > /tmp/claude-1000/old_AGENTS.md",
+])
+def test_allows(cmd):
+    assert not blocked(cmd)
+
+
+def test_no_decide_through_the_owners_terminal():
+    assert blocked("~/venvs/gpu/bin/python scripts/lab.py decide --ratify Q1 --who owner --quote 'ratify Q1'", tool="mcp__terminal__run_in_terminal")
+
+
+def test_shell_wrapper_and_new_training_script(tmp_path):
+    (tmp_path / "launch.sh").write_text("~/venvs/gpu/bin/python scripts/drive.py --envs 40\n")
+    assert blocked("bash launch.sh", tmp_path)
+    (tmp_path / "train_new.py").write_text("import torch\nopt = torch.optim.Adam([])\nloss.backward()\n")
+    assert blocked("~/venvs/gpu/bin/python train_new.py", tmp_path)
+    (tmp_path / "plot.py").write_text("import json\nprint(1)\n")
+    assert not blocked("~/venvs/gpu/bin/python plot.py", tmp_path)
+
+
+def owner(kind, text, quote, minutes=0):
+    t = (dt.datetime.now().astimezone() - dt.timedelta(minutes=minutes)).isoformat(timespec="minutes")
+    return {"id": "D099", "date": t, "who": "owner", "kind": kind, "text": text, "quote": quote}
+
+
+def test_protected_files_need_the_owners_logged_words(tmp_path, monkeypatch):
+    monkeypatch.setattr(lab, "LAB", tmp_path)
+    d = tmp_path / "decisions.jsonl"
+    d.write_text("")
+    assert lab.guard_edit(str(ROOT / "AGENTS.md"))
+    assert lab.guard_edit(str(SETTINGS))
+    d.write_text(json.dumps({**owner("rule", "agent edits the charter", None), "who": "agent"}) + "\n")
+    assert lab.guard_edit(str(ROOT / "AGENTS.md"))
+    d.write_text(json.dumps(owner("rule", "tighten H5", "yes, add that to the charter")) + "\n")
+    assert lab.guard_edit(str(ROOT / "AGENTS.md")) is None
+    assert lab.guard_edit(str(ROOT / "lab" / "QUESTION.md"))
+    assert lab.guard_edit(str(ROOT / "lab" / "results.jsonl"))
+    assert lab.guard_edit(str(ROOT / "couch" / "agent" / "motor.py")) is None
+    d.write_text(json.dumps(owner("rule", "tighten H5", "yes", minutes=180)) + "\n")
+    assert lab.guard_edit(str(ROOT / "AGENTS.md"))
+
+
+def test_deletion_needs_an_override_naming_the_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(lab, "LAB", tmp_path)
+    (tmp_path / "decisions.jsonl").write_text(json.dumps(owner("override", "free disk", "override: delete runs/old_store, keep the rest")) + "\n")
+    assert not blocked("rm -rf runs/old_store")
+    assert blocked("rm -rf runs/s5/loop")
+
+
+def test_remind_logs_the_prompt_and_flags_duties(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(lab, "STATE", tmp_path)
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"prompt": "override: I want the map first, stars by morning"})))
+    lab.cmd_remind(None)
+    out = capsys.readouterr().out
+    assert "decide --override" in out and "evidence" in out and "final exam" in out
+    assert lab.owner_said("I want the map first")
+    assert not lab.owner_said("ratify charter")
+
+
+def repo(tmp_path, monkeypatch, ratified=True):
+    g = lambda *a: subprocess.run(["git", "-C", str(tmp_path), *a], check=True, capture_output=True)
+    g("init", "-q")
+    g("config", "user.email", "t@t")
+    g("config", "user.name", "t")
+    g("checkout", "-q", "-b", "core")
+    (tmp_path / "AGENTS.md").write_text("charter v1\n\n## Where things are\nhere\n")
+    (tmp_path / "lab" / "cards").mkdir(parents=True)
+    (tmp_path / "lab" / "QUESTION.md").write_text(f"---\nid: Q1\nrung: B0\nstatus: {'open' if ratified else 'proposed'}\nopened: 2026-10-25\n---\n")
+    (tmp_path / "base.pt").write_bytes(b"weights")
+    (tmp_path / "lab" / "baselines.json").write_text(json.dumps({"b": {"path": "base.pt", "sha256": lab.sha(tmp_path / "base.pt")}}))
+    rows = [owner("ratify", "ratified charter", "ratify charter"), owner("ratify", "ratified Q1", "ratify Q1")] if ratified else []
+    (tmp_path / "lab" / "decisions.jsonl").write_text("".join(json.dumps({**r, "id": f"D00{i + 1}"}) + "\n" for i, r in enumerate(rows)))
+    (tmp_path / "lab" / "results.jsonl").write_text(json.dumps({"id": "R001", "card": "Q1-C0", "class": "SP", "claim": "base rate"}) + "\n")
+    monkeypatch.setattr(lab, "ROOT", tmp_path)
+    monkeypatch.setattr(lab, "LAB", tmp_path / "lab")
+    monkeypatch.setattr(lab, "STATE", tmp_path / "state")
+    monkeypatch.setattr(lab, "main_repo", lambda: tmp_path)
+    return g
+
+
+def card(tmp_path, kind="learning", rate=2.0, hours=20, arms=("learn", "frozen", "control"), command="echo hi", extra=""):
+    a = "".join(f"  - name: {n}\n" + ("    baseline: b\n" if n == "frozen" else "") for n in arms)
+    c = (f"---\nid: Q1-C9\nquestion: Q1\nkind: {kind}\nauthor: t\ncharter: {lab.charter()}\nhypothesis: h\nfalsifier: f\nprimary: p\n"
+         f"effect: 0.08 -> 0.12\nbase_rate: {rate}\nbase_rate_source: R001\nexposure_body_hours_per_arm: {hours}\nmax_hours: 0.1\n"
+         f"codex_budget_pct: 0\narms:\n{a}p_success: 0.3\nstop: s\ntrace: lab/cards/Q1-C9.trace.md\n{extra}command: |\n  {command}\n---\n")
+    (tmp_path / "lab" / "cards" / "Q1-C9.md").write_text(c)
+    (tmp_path / "lab" / "cards" / "Q1-C9.trace.md").write_text("walked from runs/lab/Q1-C0/x/stdout.log: " + "step " * 100)
+    return tmp_path / "lab" / "cards" / "Q1-C9.md"
+
+
+def commit(g):
+    g("add", "-A")
+    g("commit", "-qm", "c")
+
+
+def test_check_end_to_end(tmp_path, monkeypatch):
+    g = repo(tmp_path, monkeypatch)
+    p = card(tmp_path, rate=2.0, hours=5)
+    commit(g)
+    assert any("expected primary events" in e for e in lab.check(p)[1])
+    p = card(tmp_path)
+    commit(g)
+    assert lab.check(p)[1] == []
+    p = card(tmp_path, arms=("learn", "frozen"))
+    commit(g)
+    assert any("'control' arm" in e for e in lab.check(p)[1])
+    p = card(tmp_path, kind="offline", arms=("learn",))
+    commit(g)
+    assert any("'control' arm" in e for e in lab.check(p)[1])
+    p = card(tmp_path)
+    commit(g)
+    (tmp_path / "AGENTS.md").write_text("charter v2\n\n## Where things are\nhere\n")
+    assert any("charter changed" in e for e in lab.check(p)[1])
+    (tmp_path / "AGENTS.md").write_text("charter v1\n\n## Where things are\nmoved\n")
+    assert lab.check(p)[1] == []
+    (tmp_path / "base.pt").write_bytes(b"other weights")
+    assert any("sha256 changed" in e for e in lab.check(p)[1])
+
+
+def test_learning_needs_ratification_and_a_measured_base_rate(tmp_path, monkeypatch):
+    g = repo(tmp_path, monkeypatch, ratified=False)
+    p = card(tmp_path)
+    commit(g)
+    errs = lab.check(p)[1]
+    assert any("charter is not ratified" in e for e in errs) and any("not open" in e for e in errs)
+    (tmp_path / "lab" / "results.jsonl").write_text(json.dumps({"id": "R001", "card": None, "class": "SP", "claim": "seeded"}) + "\n")
+    assert any("base_rate_source" in e for e in lab.check(p)[1])
+    p = card(tmp_path, kind="instrument", arms=())
+    (tmp_path / "lab" / "cards" / "Q1-C9.trace.md").unlink()
+    commit(g)
+    assert lab.check(p)[1] == []
+
+
+def test_override_path(tmp_path, monkeypatch):
+    g = repo(tmp_path, monkeypatch, ratified=False)
+    p = card(tmp_path, rate=0.1, hours=1, arms=("learn",))
+    commit(g)
+    assert lab.check(p)[1]
+    with open(tmp_path / "lab" / "decisions.jsonl", "a") as f:
+        f.write(json.dumps({**owner("override", "run it tonight", "override: run it tonight anyway"), "id": "D007"}) + "\n")
+    assert lab.check(p, "D007")[1] == []
+    assert any("not an owner override" in e for e in lab.check(p, "D008")[1])
+
+
+def ns(**k):
+    return argparse.Namespace(**k)
+
+
+def test_decide_refuses_unverified_owner_words_and_bad_ratify(tmp_path, monkeypatch):
+    repo(tmp_path, monkeypatch, ratified=False)
+    before = (tmp_path / "lab" / "decisions.jsonl").read_text()
+    base = dict(ratify=None, override=None, rule=None, question=None)
+    with pytest.raises(SystemExit):
+        lab.cmd_decide(ns(**{**base, "rule": "x"}, who="owner", quote="I said so"))
+    with pytest.raises(SystemExit):
+        lab.cmd_decide(ns(**{**base, "ratify": "Q2"}, who="owner", quote="ratify Q2"))
+    assert (tmp_path / "lab" / "decisions.jsonl").read_text() == before
+    lab.append(tmp_path / "state" / "prompts.jsonl", {"t": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "prompt": "ok, ratify Q1 then"})
+    lab.cmd_decide(ns(**{**base, "ratify": "Q1"}, who="owner", quote="ratify Q1"))
+    assert "status: open" in (tmp_path / "lab" / "QUESTION.md").read_text()
+    with pytest.raises(SystemExit):
+        lab.cmd_decide(ns(**{**base, "ratify": "Q1"}, who="owner", quote="ratify Q1"))
+    lab.cmd_decide(ns(**{**base, "rule": "agent note"}, who="agent", quote=None))
+    assert lab.recent_owner(("rule", "override")) is None
+
+
+def test_status_survives_a_broken_record(tmp_path, monkeypatch, capsys):
+    repo(tmp_path, monkeypatch)
+    with open(tmp_path / "lab" / "results.jsonl", "a") as f:
+        f.write('{"id": "R002", "cla')
+    assert lab.cmd_status(None) == 0
+    assert "LAB STATUS ERROR" in capsys.readouterr().out
+
+
+def test_hooks_do_not_lock_out_a_tree_without_lab(tmp_path):
+    cfg = json.loads(SETTINGS.read_text())["hooks"]
+    cmds = [h["command"] for ev in cfg.values() for m in ev for h in m["hooks"]]
+    assert len(cmds) == 3
+    for c in cmds:
+        r = subprocess.run(["sh", "-c", c], input='{"tool_name": "Bash", "tool_input": {"command": "ls"}}', capture_output=True, text=True, env={**os.environ, "CLAUDE_PROJECT_DIR": str(tmp_path)})
+        assert r.returncode == 0, (c, r.stderr)
+
+
+def reaping(alive):
+    def f(pid):
+        try:
+            os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            pass
+        return alive(pid)
+    return f
+
+
+def test_launch_and_stop_kill_the_whole_group(tmp_path, monkeypatch):
+    g = repo(tmp_path, monkeypatch)
+    monkeypatch.setattr(lab, "alive", reaping(lab.alive))
+    p = card(tmp_path, kind="instrument", arms=(), command='sleep 60 & echo "card=$LAB_CARD kind=$LAB_KIND"; wait')
+    commit(g)
+    assert lab.cmd_launch(ns(card=str(p), override=None, dry=False)) == 0
+    r = json.loads(next((tmp_path / "state" / "active").glob("*.json")).read_text())
+    log = Path(r["log"])
+    for _ in range(50):
+        if log.exists() and "card=Q1-C9" in log.read_text():
+            break
+        time.sleep(0.1)
+    assert "card=Q1-C9 kind=instrument" in log.read_text()
+    assert lab.cmd_launch(ns(card=str(p), override=None, dry=False)) == 1
+    assert lab.cmd_stop(ns(card="Q1-C9")) == 0
+    with pytest.raises(ProcessLookupError):
+        os.killpg(r["pid"], 0)
+    assert not (tmp_path / "state" / "active" / "Q1-C9.json").exists()
