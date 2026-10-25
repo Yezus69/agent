@@ -7,8 +7,8 @@ charter: e33685e62074
 hypothesis: The restored f5_dyn (couch/agent/hands.py on core's live loop, 2245225) plays like the f5_dyn the 10-23 audit evaluated, so it can be C2a's frozen arm and the oracle learner's parent.
 falsifier: Over 12 bodies x 20 minutes from power-on on the real-time fleet, thinker off, any of these (audit values in brackets, from runs/audit23/eval_off_frozen). Share of body-ticks planned toward a pointer goal below 0.6 or above 0.95 [0.82]. Pointer point goals per body-minute outside 2.5-10 [5.1]. Arrivals per body-minute outside 0.4-1.8 [0.87]. At most 1 of 12 bodies entering the castle together with none entering the course [castle 4/12, course 3/12]. Jumps from land per body-hour outside 425-1,700 [848]. More than 2% of 10 Hz boundaries held, or capture-to-pad p99 above 100 ms, in any minute from minute 2.
 primary: castle and course entries per 12 bodies; share of ticks planned; pointer goals and arrivals per body-minute; jumps from land and raised landings per body-hour; H5 latency
-effect: none (an instrument: equivalence with the audit within the bands above)
-base_rate: audit23 frozen thinker-off re-scored with scripts/landings.py: 5 raised landings in 3,391 jumps (0.0015), 848 jumps and 1.25 raised landings per body-hour
+effect: none (an instrument; equivalence with the audit within the bands above)
+base_rate: audit23 frozen thinker-off re-scored with scripts/landings.py gives 5 raised landings in 3,391 jumps (0.0015), 848 jumps and 1.25 raised landings per body-hour
 base_rate_source: R030 (evaluator); runs/audit23/eval_off_frozen (re-scored)
 exposure_body_hours_per_arm: 0
 max_hours: 1
