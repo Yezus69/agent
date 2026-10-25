@@ -3,6 +3,19 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 22:47: V5 for the record (Integrator final; s5-loopon 80cf59b, suite 126; VERIFY.md complete; nothing launched)
+Smokes on the real-time fleet, new seeds, no exceptions; 98.5-99.1% of executed pads trace to a plan with its tick and model
+version; the learner trained 2,006 updates in 6 min beside play from the live store. Per replan: goal term ~0.14, the 25-tick
+reward estimate ~1e-5 (nothing predicted), gamma^20 V ~0.17. One-body ON smoke: sensed arrival at the door fired once and the
+chain advanced; the sheet (looked at) shows ~3 of 10 min in the moat, then the stone approach, then the lobby and staircase.
+Delivery pre-check, 4 bodies, seed 712: objective ON 0/4 bodies reached the door band; OFF 2/4 with 3 arrivals and the chain
+reaching "Enter Bob-omb Battlefield": ON fails and is worse than OFF (the timidity defect, live). 20-body load test alone on
+cuda:0: capture-to-pad p99 122 / 71 / 74 / 74 ms per minute, planner p99 686 / 351 / 598 / 414 ms, 7.1-7.7 Hz per body: FAIL.
+Band reader on the smoke store 0.81 / 0.16, still excluded. Event density: of 12,947 held-out XP chunks, 16 / 28 / 67 end within
+25 / 50 / 100 ticks of any counter event (all bodies 124 / 215 / 438 of 82,109): action-conditioned outcome learning is
+unmeasurable at 25 ticks here, not shown absent. Tally: PASS V0, V1 (band excluded), V4, masks; FAIL V2, V3, C-only, ON
+delivery, 20-body latency; arrival passes precision only at 0.2% recall. GPUs 0 and 1 free; only the owner's vLLM runs.
+
 ## 2026-10-24 22:37: THE LINK FAILS VERIFICATION; NO LAUNCH (Integrator; runs/s5/loopon/VERIFY.md; branch s5-loopon)
 PASS: V0 exact n-step target test (a one-row shift fails it); V1 lives reader 0.963 / 0.981 vs 210 telemetry deaths with a
 derived rule (a lives change counts after a sensed fade or when held 300 rows; the digit drops 45-60 ticks after the fatal
