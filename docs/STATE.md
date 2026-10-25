@@ -3,6 +3,18 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 20:47: THE BISECTION: model and planner are sound; the live goal encoding and the terminal cost flattened the cost (B)
+1,000 held-out windows, the live planner exactly (chunked CEM, 512 candidates, cost on the non-viewpoint latent); rank = share
+of candidates with lower imagined cost than the chunk that was actually executed (chance 0.5). v2 gate_0046957, goal = the ACTUAL
+single frame at t+10, horizon 10: median rank 0.086, executed chunk in the top 5% in 43% of windows; t+20 / h20: 0.059 / 48%;
+control goal from another window 0.83. Goal = the 25-tick moment pooled as encoded live: 0.50 / 4% (chance). Terminal cost at a
+fixed 20-tick horizon for a 10-tick goal: 0.53 (chance). Reach-anytime cost (minimum over the plan's ticks) with the single
+frame: 0.18 / 33% at both horizons. Full latent vs non-viewpoint: same within 0.01. v3: the same pattern. Diagnosis: the fast
+goal was a mean of five latents over two seconds that no imagined state resembles, and the terminal cost was flat for goals
+nearer than the horizon. Fix (B, switchable): fast goal = the goal's centre frame, cost = minimum over the plan's ticks; the
+moment and terminal variants kept for comparison. Then the recall fixes and the GAME.md cost as a switchable term. The live
+screen reruns with the fix after 20:53 at 8 bodies x 15 min.
+
 ## 2026-10-24 20:44: the Bloodborne test (owner 20:30; runs/s5/GAME.md is the plan of record above STAR.md)
 The general learner must model what its presses cause, read its stakes off the screen, plan by predicted harm / gains / effects
 it can cause, practise at a reachable situation (the course start after death, like the lamp), with the thinker as the player.
