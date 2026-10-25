@@ -3,6 +3,18 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 19:07: routes by recall built and merged (Builder F; couch/agent/recall.py; s4-int 7b21a72; runs/s5/recall)
+Index over the 11 telemetry stores (held-out bodies excluded): 2.31M nodes (every 5th tick, pooled tokens PCA-128), 2.28M
+directed temporal edges (cut at token jumps and respawns), 3.0M mutual-kNN retrieval edges above the own-data threshold 0.39
+with a same-direction look-alike guard; 720 MB on the GPU, built in 287 s, reloads in 1.2 s. Offline on 500 held-out pairs
+(stake / bars / course / own frames 5-30 s back): the subgoal 10-20 ticks along the recalled route is closer to the goal in 68%
+[65, 72] vs 47% following own memory forward and 42% with shuffled retrieval links; median gain 149 u; localisation 53 u median,
+94% within 300 u, never the wrong level. Known limits: 10.5% of retrieval edges join frames > 300 u apart (look-alike open
+grass), 9% of subgoals land > 1,000 u away; entering the course has no path by construction (token-jump edges cut; F is fixing
+by keeping them in the travel direction and stopping the subgoal before the jump). Cost 0.3-0.5 ms per body, 9-14 ms to localise
+40 bodies, 0.3 s per new goal's route (in the 2 Hz planner thread, never in act()). B integrates it into plan_loop with recall
+on / off / shuffled-links switches; tonight's screen on v2 weights: the two grounds goals and the 5-s lag, three arms.
+
 ## 2026-10-24 19:06: two castle-grounds goal sets written (runs/s5/goals: approach_castle_door, enter_the_castle)
 Sol named them from a new sheet of the fleet's own believed castle-entrance moments (sheets A/B alone offered side-entrance
 courtyard frames). Approach the door: region on level 16 within 650 u of the front door (0, -3155), standing or door-opening,
