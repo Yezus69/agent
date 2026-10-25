@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch.agent.attempts import AFTER, REWARD, read, strip
 
 POST, LEVEL, TOP, FLOOR, FOOT, NEAR, GP_LAND, AIR, MASK, HZ = (260.0, 1920.0), 9, 973.0, 768.0, 53.0, 900.0, 0x0080023C, 0x080, 0x1C0, 10.0
+RAISE = 60.0
 ANSWERS = ("success", "partial", "fail")
 
 
@@ -51,6 +52,12 @@ def top(D, b, w):
     return (lv == LEVEL) & ((act & MASK) != AIR) & (np.hypot(pos[:, 0] - POST[0], pos[:, 2] - POST[1]) < 150) & (pos[:, 1] > 900)
 
 
+def raised(D, b, w):
+    lv, y, grp = D["level"][w, b], D["pos"][w, b, 1], D["action"][w, b].astype(np.int64) & MASK
+    air = np.maximum.accumulate((grp == AIR) & (lv == lv[0]))
+    return air & (grp != AIR) & (grp != 0x0C0) & (lv == lv[0]) & (y > y[0] + RAISE)
+
+
 def near(D, b, w):
     pos = D["pos"][w, b]
     return (D["level"][w, b] == LEVEL) & (np.hypot(pos[:, 0] - POST[0], pos[:, 2] - POST[1]) < NEAR) & D["alive"][w, b]
@@ -59,8 +66,8 @@ def near(D, b, w):
 def predicates(spec):
     out, arrive = {}, None
     for x in [x for x in spec.split(",") if x and x != "none"]:
-        if x in ("pound", "top"):
-            out[x], arrive = {"pound": pound, "top": top}[x], arrive or near
+        if x in ("pound", "top", "raised"):
+            out[x], arrive = {"pound": pound, "top": top, "raised": raised}[x], arrive or near
         else:
             p, m = json.loads(Path(x).read_text())["predicate"], goals_module()
             out[Path(x).stem] = arrive = (lambda p: lambda D, b, w: m.sat_set(D, b, w, w.start, p))(p)
@@ -68,7 +75,7 @@ def predicates(spec):
 
 
 def truth(D, f, a):
-    lo, hi = a["tick0"], max(a["tick0"] + 40, a["tick1"] + AFTER)
+    lo, hi = a["tick0"] - 1, max(a["tick0"] + 40, a["tick1"] + AFTER)
     if D is None or hi >= D["T"] or lo < 0 or not np.isfinite(D["pos"][lo:hi + 1, a["body"]]).all():
         return None
     return bool(f(D, a["body"], slice(lo, hi + 1)).any())
@@ -208,7 +215,7 @@ def sheet(rows, path, rng, k=24, frames=8):
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--run", action="append", required=True, help="arm=path (repeatable); a bare path is named after its folder")
-    ap.add_argument("--pred", default="pound,top", help="comma-separated telemetry predicates (evaluation only): pound (ground-pound landing on the stake's footprint), top (standing on the stake top), goal-set JSON files (their predicate), or none")
+    ap.add_argument("--pred", default="pound,top,raised", help="comma-separated telemetry predicates (evaluation only): pound (ground-pound landing on the stake's footprint), top (standing on the stake top), raised (after an airborne tick, supported >= 60 u above the attempt start: the truth for own_landed), goal-set JSON files (their predicate), or none")
     ap.add_argument("--sheet", default="", help="contact sheet of 24 judged attempts (default <first run>/judge/sheet.jpg; none = off)")
     ap.add_argument("--out", default="")
     ap.add_argument("--boot", type=int, default=2000)
@@ -219,7 +226,7 @@ def main(argv=None):
     for spec in a.run:
         name, path = spec.split("=", 1) if "=" in spec else (Path(spec).name, spec)
         res["arms"][name], rows = arm(path, preds, arrive, rng, a.boot)
-        first = first or (path, rows)
+        first = first or ((path, rows) if any(r["v"]["vlm"] for r in rows) else None)
     if a.sheet != "none" and first:
         res["sheet"] = str(a.sheet or Path(first[0]) / "judge" / "sheet.jpg")
         res["sheet_rows"] = sheet(first[1], res["sheet"], rng)

@@ -155,7 +155,7 @@ class Judge:
         self.count, self.audited = collections.Counter(), 0
 
     def start(self, run):
-        self.run, self.dir, self.t0 = Path(run), Path(run) / "judge", self.clock()
+        self.run, self.dir, self.t0 = Path(run).resolve(), Path(run).resolve() / "judge", self.clock()
         self.dir.mkdir(parents=True, exist_ok=True)
         self.path = self.run / "attempts.jsonl"
         self.threads = [threading.Thread(target=self.work, args=(self.q, self.primary), daemon=True) for _ in range(self.flight)]
@@ -319,7 +319,7 @@ class Attempts:
         self.on = np.where(risk & (tick - self.last > GAP), tick, self.on)
         self.last = np.where(risk, tick, self.last)
         self.d = np.asarray(d, bool)
-        for i in np.flatnonzero(self.d | np.asarray(died, bool)):
+        for i in np.flatnonzero((self.d & (tick > self.tick0)) | np.asarray(died, bool)):
             t, why = (tick, "reset") if self.d[i] else (int(self.on[i]) if tick - self.last[i] <= RISK else tick - self.late, "death")
             self.back[i].append((t, why))
             if i in self.open:
@@ -333,7 +333,7 @@ class Attempts:
         th, g = self.threshold(goal, tick), self.goals.get(i) if (self.goals.get(i) or {}).get("goal") == goal else None
         self.new[i] = {"id": f"{goal}#{attempt}", "body": int(i), "goal": goal, "attempt": int(attempt), "name": (g or {}).get("name", ""), "tick0": int(tick) + 1,
                         "row0": int(self.base + tick + 1 - self.tick0), "len": int(ticks), "pads": [], "p0": round(float(p), 4), "band": None if th is None else round(th, 4),
-                        "near": bool(th is not None and p >= th), "clip": str(clip), "_goal": g, "_obs": []}
+                        "near": bool(th is not None and p >= th), "clip": str(Path(clip).resolve()), "_goal": g, "_obs": []}
         self.count["begun"] += 1
 
     def cut(self, i, why):

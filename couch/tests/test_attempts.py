@@ -86,7 +86,7 @@ def torch_err(n):
 
 
 def feed(att, tick, p, cmd=True, meter=1, died=False, own=False, busy=False, pad=(12, 0)):
-    att.sense(tick, np.zeros(1, bool), np.array([died]), np.array([meter]))
+    att.sense(tick, np.array([tick == 0]), np.array([died]), np.array([meter]))
     att.step(tick, np.array([own]), np.array([busy]), np.array([pad]), np.array([0.0]), None, np.array([[1, 4, int(tick >= 155), 0]]), np.array([p]), np.array([cmd]), ["g"])
 
 
