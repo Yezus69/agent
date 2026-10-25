@@ -1,5 +1,7 @@
 import contextlib
+import json
 import os
+import zlib
 import types
 import threading
 import time
@@ -23,11 +25,56 @@ def tensors(x, dev):
     return torch.as_tensor(np.asarray(x) if not torch.is_tensor(x) else x).to(dev, non_blocking=True)
 
 
+class Attempts:
+    def __init__(self, feed, root, hold=5, beta=0.5, k=16, cap=64):
+        self.feed, self.path, self.hold, self.beta, self.k, self.cap = feed, Path(root) / "attempts.jsonl", hold, beta, k, cap
+        self.si = feed.ar.where.get(str(Path(root).resolve()))
+        self.off, self.rows, self.rng = 0, [], np.random.default_rng(0)
+        self.stats = {"attempts": 0, "successes": 0, "deaths": 0}
+
+    def poll(self):
+        if self.si is None or not self.path.exists():
+            return
+        with open(self.path) as fh:
+            fh.seek(self.off)
+            for line in fh:
+                if not line.endswith("\n"):
+                    break
+                self.off += len(line)
+                try:
+                    r = json.loads(line)
+                    r = {"id": str(r["id"]), "body": int(r["body"]), "row0": int(r["row0"]), "row1": int(r["row1"]), "reward": float(r["reward"]), "word": str(r.get("word", "")), "event": r.get("event")}
+                except (ValueError, KeyError, TypeError):
+                    continue
+                if r["row1"] <= r["row0"]:
+                    continue
+                run = self.feed.ar.runs[self.si]
+                d = np.flatnonzero(run.term[r["row0"]:min(r["row1"], run.R), r["body"]])
+                r["end"] = min(int(r["event"]) if r["event"] is not None else r["row1"], r["row0"] + int(d[0]) if len(d) else r["row1"])
+                r["died"] = bool(len(d))
+                r["goal"] = r["id"].rsplit("#", 1)[0]
+                r["held"] = zlib.crc32(r["id"].encode()) % self.hold == 0
+                self.rows.append(r)
+                self.stats["attempts"] += 1
+                self.stats["successes"] += r["reward"] >= 1
+                self.stats["deaths"] += r["died"]
+
+    def pick(self, held=False):
+        pool = [r for r in self.rows if r["held"] == held and r["end"] > r["row0"]]
+        if not pool:
+            return []
+        n = min(self.k, len(pool))
+        recent = pool[-max(n, len(pool) // 4):]
+        out = [recent[i] for i in self.rng.choice(len(recent), (n + 1) // 2)] + [pool[i] for i in self.rng.choice(len(pool), n // 2)]
+        return out
+
+
 class Learner:
     def __init__(self, model, sampler=None, device="cuda", batch=32, seq=50, lr=1e-4, wd=1e-3, clip=1.0, warm=1000, policy=None, plr=3e-4, every=50, states=64, plan=(128, 16, 4), horizons=(10, 20), chunk=False):
         self.dev = torch.device(device)
         self.model, self.sampler, self.batch, self.seq, self.clip, self.warm, self.lr = model.to(self.dev), sampler, batch, seq, clip, warm, lr
         self.every, self.states, self.plan, self.horizons, self.chunk = every, states, plan, horizons, chunk
+        self.attempts = None
         self.policy = (policy or Policy(model.d, model.k, goal=model.d - model.v)).to(self.dev)
         self.opt = torch.optim.AdamW(self.model.parameters(), lr=lr, weight_decay=wd)
         self.popt = torch.optim.AdamW(self.policy.parameters(), lr=plr, weight_decay=wd)
@@ -54,7 +101,75 @@ class Learner:
             m["ev_rate"] = [round(x, 5) for x in rate.tolist()]
         if self.every and self.n % self.every == 0 and self.model.k == 1:
             m |= self.teach(bt)
+        if self.attempts is not None and self.n % 5 == 0:
+            m |= self.attempt_update()
         return m
+
+    @torch.no_grad()
+    def attempt_states(self, rs):
+        md, out = self.model, []
+        md.eval()
+        for r in rs:
+            run, b = self.attempts.feed.ar.runs[self.attempts.si], r["body"]
+            lo, hi = r["row0"], min(r["end"], r["row0"] + self.attempts.cap)
+            x = self.attempts.feed.read(np.array([[self.attempts.si, lo, b]], np.int64), hi - lo + 1)
+            with self.amp():
+                z = md.encode(x["tokens"].to(self.dev))[0].float()
+            out.append((z, x["pad"][0].to(self.dev).long(), r))
+        return out
+
+    def attempt_update(self):
+        A = self.attempts
+        A.poll()
+        rs = A.pick()
+        if not rs:
+            return {}
+        succ = {}
+        for r in A.rows:
+            if r["reward"] >= 1 and not r["held"]:
+                succ[r["goal"]] = r
+        data = self.attempt_states(rs + [succ[g] for g in {r["goal"] for r in rs} if g in succ])
+        goal = {d[2]["goal"]: self.model.place(d[0][-1]) for d in data if d[2]["reward"] >= 1}
+        base = {}
+        for r in A.rows:
+            base.setdefault(r["goal"], []).append(r["reward"])
+        loss, n = 0.0, 0
+        self.model.train()
+        self.policy.train()
+        for z, pad, r in data[:len(rs)]:
+            g = goal.get(r["goal"])
+            if g is None:
+                continue
+            adv = r["reward"] - float(np.mean(base[r["goal"]]))
+            w = float(np.clip(np.exp(adv / A.beta), 0, 20))
+            T = len(z) - 1
+            left = torch.arange(T, 0, -1, device=self.dev)
+            with self.amp():
+                lg = self.policy(z[:-1], g.expand(T, -1), left)
+            loss = loss + w * self.policy.loss(lg, pad[:-1, None])
+            n += 1
+        if not n:
+            return {}
+        self.popt.zero_grad(set_to_none=True)
+        (loss / n).backward()
+        self.popt.step()
+        return {"awr": float(loss.detach()) / n, "attempts_used": n}
+
+    @torch.no_grad()
+    def attempt_eval(self):
+        A = self.attempts
+        hs = [r for r in A.rows if r["held"] and r["reward"] >= 1][-32:]
+        if not hs:
+            return {}
+        agree, tot = 0, 0
+        for z, pad, r in self.attempt_states(hs):
+            g = self.model.place(z[-1])
+            T = len(z) - 1
+            mode = Pad(self.policy(z[:-1], g.expand(T, -1), torch.arange(T, 0, -1, device=self.dev))[:, 0]).mode()
+            agree += int((mode[:, 0] == pad[:-1, 0]).sum())
+            tot += T
+        recent = A.rows[-50:]
+        return {"heldout_success_stick_agreement": agree / max(tot, 1), "deaths_per_attempt_last50": float(np.mean([r["died"] for r in recent])) if recent else None}
 
     @torch.no_grad()
     def targets(self, z, pad, b, t, h):
@@ -271,7 +386,7 @@ class Agent:
         self.err, self.moment, self.train_device, self.live_store, self.feed = np.full(n, np.nan, np.float32), GOALCTX, "cuda:1", None, None
         self.tok, self.gframes, self.gframe, self.recall, self.rmode, self.rlast = None, {}, [None] * n, None, "off", 0.0
         self.rstat = {"replans": 0, "subgoal_replans": 0, "ticks_to_goal": [], "goals": {}}
-        self.goalkind, self.cost = os.environ.get("JEPA_GOAL", "frame"), os.environ.get("JEPA_COST", "reach")
+        self.goalkind, self.cost, self.ainfo, self.hour, self.src = os.environ.get("JEPA_GOAL", "frame"), os.environ.get("JEPA_COST", "reach"), {}, time.time(), None
         self.harm, self.hstat = os.environ.get("JEPA_HARM", "off") == "on", []
         self.chunks, self.xp, self.pstream = Chunks(n, FACT, int(time.time()) % 2 ** 31), np.zeros(n, bool), None
         self.amp = lambda: torch.autocast(self.dev.type, torch.bfloat16, enabled=self.dev.type == "cuda")
@@ -479,6 +594,14 @@ class Agent:
             else:
                 snap["fast"] = (zc, a, g, tk, idx)
 
+    def versions(self):
+        import subprocess
+        here = Path(__file__).resolve().parent
+        head = subprocess.run(["g" + "it", "rev-parse", "HEAD"], cwd=here, capture_output=True, text=True).stdout.strip()
+        return {"code_commit": head, "parent_checkpoint": self.src, "step": int((self.ckpt or {}).get("step", 0)), "goal": self.goalkind, "cost": self.cost, "harm": self.harm, "harm_op": self.hitp.get("harm_op"),
+                "recall": self.rmode, "recall_index": os.environ.get("JEPA_RECALL_INDEX", "/home/yezus/agent/runs/s5/recall/index.pt") if self.rmode != "off" else None, "chunk": self.chunk,
+                "search": list(self.search), "horizon": self.horizon, "hz": self.hz, "hit_level": self.level, "moment": list(self.moment), "model_cfg": self.model.cfg}
+
     def state_dict(self):
         if self.learner is not None:
             with self.llock:
@@ -511,6 +634,8 @@ class Agent:
             archive = Feed(Archive(stores() + live), self.model.ctx)
         self.feed = archive
         self.learner = Learner.build(self.state_dict(), archive, device or self.train_device, **kw)
+        if self.live_store is not None and hasattr(archive, "ar"):
+            self.learner.attempts = Attempts(archive, self.live_store.root)
         self.alive = True
         self.thread = threading.Thread(target=self.loop, args=(sync,), daemon=True)
         self.thread.start()
@@ -526,7 +651,16 @@ class Agent:
                 if m is None:
                     time.sleep(1.0)
                     continue
-                self.info = {k: v for k, v in m.items() if isinstance(v, (int, float, list))} | {"step": self.learner.n}
+                self.info = {k: v for k, v in m.items() if isinstance(v, (int, float, list))} | {"step": self.learner.n} | self.ainfo
+                if self.learner.attempts is not None and self.learner.n % 200 == 0:
+                    self.ainfo = dict(self.learner.attempts.stats) | self.learner.attempt_eval()
+                if time.time() - self.hour > 3600:
+                    self.hour = time.time()
+                    d = Path(os.environ.get("JEPA_CKPT_DIR", str(Path(self.live_store.root).parent) if self.live_store is not None else "."))
+                    with self.llock:
+                        self.learner.calibrate(self.feed)
+                        self.learner.save(d / f"gate_{self.learner.n:07d}.pt")
+                    self.info = dict(self.info, last_checkpoint=str(d / f"gate_{self.learner.n:07d}.pt"))
                 if self.recall is not None and self.live_store is not None and time.time() - self.rlast > 60:
                     self.rlast = time.time()
                     try:
@@ -590,7 +724,7 @@ def load(path="init", n=1, factors=FACT, device="cuda", plan=True, train_device=
         m.load_state_dict(st["model"], strict=False)
         p.load_state_dict(st["policy"])
     ag = Agent(m, p, n, device, st, plan, horizon, hz, search, chunk)
-    ag.train_device = train_device
+    ag.train_device, ag.src = train_device, str(path) if st else None
     mode = recall or os.environ.get("JEPA_RECALL", "off")
     if mode != "off":
         ag.attach_recall(mode, os.environ.get("JEPA_RECALL_INDEX", "/home/yezus/agent/runs/s5/recall/index.pt"))
