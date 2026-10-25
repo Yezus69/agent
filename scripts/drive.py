@@ -21,6 +21,7 @@ class Route:
     def __init__(self, run, n):
         self.run, self.best, self.clean, self.died, self.trace, self.t = Path(run), np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool), [], 0
         self.stars, self.events, self.rows, self.remap = np.zeros(n, int), [], [], None
+        self.hp = np.full(n, -1)
         (self.run / "telem").mkdir(parents=True, exist_ok=True)
         if (self.run / "route.json").exists():
             state = json.loads((self.run / "route.json").read_text())
@@ -39,7 +40,9 @@ class Route:
 
     def __call__(self, tel, d, has, goal, foot3):
         s = np.array([self.stage(tel, i) for i in range(len(self.best))])
-        self.died |= tel["health"] < 0x100
+        hp = tel["health"].astype(int)
+        self.died |= (self.hp >= 0x100) & (hp < 0x100) & (tel["action"] != 0)
+        self.hp = hp
         st = tel["stars"].astype(int)
         for i in np.flatnonzero(st > self.stars):
             self.events.append({"env": int(i), "tick": int(self.t), "stars": int(st[i])})
