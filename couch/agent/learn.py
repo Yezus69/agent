@@ -1,5 +1,6 @@
 import contextlib
 import os
+import types
 import threading
 import time
 from pathlib import Path
@@ -177,6 +178,20 @@ def calibrate(model, feed, n=1024, rate=0.05, amp=None, split="held"):
     k = 10.0 / max(tau, 1e-6)
     return {"a": -k, "b": k * tau, "level": 1.01, "tau_level": 0.5, "tau": tau, "random_pair_rate": rate, "same_moment_rate": round(self_rate, 4), "separable": sep, "pairs": int(ok.sum())} | lag | {
             "rule": "diagnostic only: p(hit) >= tau_level where at most 5% of held-out random frame-vs-moment pairs (same store, different body) are hits; level > 1 so no goal ends on hit (live, short-lag and other-body goals read as hits at once); lagN_rate = own frame N ticks before the moment's centre judged a hit"}
+
+
+def light_frames(rec, v):
+    if v in rec.cache:
+        rec.cache.move_to_end(v)
+        return rec.cache[v]
+    i, r, b = int(rec.S[v]), int(rec.R[v]), int(rec.B[v])
+    run = rec.runs[i]
+    rows = np.clip(np.arange(r - SLOW + 1, r + 1), run.lbeg[r, b], r)
+    out = {"tok": np.asarray(run.v["tok"][rows, b]), "pad": np.asarray(run.v["pad"][rows, b]).astype(np.int64), "ref": {"store": str(run.root), "row": r, "body": b}}
+    rec.cache[v] = out
+    while len(rec.cache) > 512:
+        rec.cache.popitem(last=False)
+    return out
 
 
 def ten(x, dev):
@@ -362,6 +377,7 @@ class Agent:
         st = torch.load(index, map_location="cpu", weights_only=False)
         rec = Recall(Archive(st["roots"]), self.dev, build=False)
         rec.load(st)
+        rec.frames = types.MethodType(light_frames, rec)
         if mode == "shuffled":
             sh = rec.pairs.copy()
             sh[:, 1] = np.random.default_rng(seed).permutation(sh[:, 1])
@@ -370,12 +386,6 @@ class Agent:
 
     @torch.no_grad()
     def recall_tick(self, snap, rq, rtok):
-        if self.live_store is not None and time.time() - self.rlast > 60:
-            self.rlast = time.time()
-            try:
-                self.recall.refresh(self.live_store)
-            except Exception as e:
-                self.info = dict(self.info, recall_refresh_error=repr(e))
         res = self.recall.subgoals(rtok, [self.gframe[i] for i in rq])
         sub = {i: r for i, r in zip(rq, res) if r[0] is not None and r[1] > 0}
         for i in rq:
@@ -385,9 +395,10 @@ class Agent:
             self.rstat["replans"] += 1
             if i in sub:
                 g["subgoal"] += 1
-                g["ticks_to_goal"].append(int(sub[i][0]["left"]))
+                ttg = int(sub[i][0].get("total", sub[i][0]["left"]))
+                g["ticks_to_goal"].append(ttg)
                 self.rstat["subgoal_replans"] += 1
-                self.rstat["ticks_to_goal"] = (self.rstat["ticks_to_goal"] + [int(sub[i][0]["left"])])[-500:]
+                self.rstat["ticks_to_goal"] = (self.rstat["ticks_to_goal"] + [ttg])[-500:]
         while len(self.rstat["goals"]) > 100:
             self.rstat["goals"].pop(next(iter(self.rstat["goals"])))
         if not sub:
@@ -458,6 +469,12 @@ class Agent:
                     time.sleep(1.0)
                     continue
                 self.info = {k: v for k, v in m.items() if isinstance(v, (int, float, list))} | {"step": self.learner.n}
+                if self.recall is not None and self.live_store is not None and time.time() - self.rlast > 60:
+                    self.rlast = time.time()
+                    try:
+                        self.recall.refresh(self.live_store)
+                    except Exception as e:
+                        self.info = dict(self.info, recall_refresh_error=repr(e))
                 if self.learner.n % sync == 0:
                     self.pull()
         except Exception as e:
