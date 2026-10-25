@@ -20,8 +20,12 @@ p_success: 0.85
 stop: runs to completion (offline, about 2 minutes); stop only for a crash
 trace: the run log under runs/lab/Q1-C0-baserate/
 command: |
-  ~/venvs/gpu/bin/python scripts/landings.py runs/s5/pilot/clean/run --out ../out --sheet 24 --seed 26
+  ~/venvs/gpu/bin/python scripts/landings.py /home/yezus/agent/runs/s5/pilot/clean/run --out ../out --sheet 24 --seed 26
 ---
+
+First launch (17:47, 44a948d) crashed before reading data: in the launch snapshot `runs/` is a real directory (it holds two
+tracked files), so `scripts/lab.py launch` does not link it to the main `runs/`, and the relative pilot path was empty.
+Commands under `scripts/lab.py launch` must name `runs/` paths absolutely.
 
 ## What is frozen
 
