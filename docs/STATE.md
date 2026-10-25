@@ -3,7 +3,7 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
-## 2026-10-24 20:58: owner: priors plus practice confirmed; the thinker may act at 1-3 s; but no Sol/Luna per attempt (runs/s5/GAME.md 21:05)
+## 2026-10-24 20:58: owner: priors plus practice confirmed; the thinker may act at 1-3 s; but no Sol/Luna per attempt (runs/s5/GAME.md 20:58)
 Judge structure: proposals local, judgements distilled into the agent's own goal-hit head from a few hundred Sol-labelled attempts
 per outcome type, Sol as a capped hourly audit; nothing in the tick loop. A 40-minute test asks whether the local VLM can judge
 outcomes with ground truth (the pilot's raised landings and hurt/death) at >= 0.9 precision in the attempt framing; G's judge
