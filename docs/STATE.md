@@ -3,6 +3,15 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 20:54: Astra round 19 folded; a false premise corrected (runs/s5/GAME.md 20:55)
+A death in a course exits to the painting room, it does not respawn at the course start (the pilot logged its deaths as course
+exits): the practice cycle is re-entry through the painting plus the route, ~1.5-2 min, so supply is delivery-bound. The loop is
+a different experiment from n1/n2 only with event-aligned multi-step credit, coherent chunks and navigation retained; proof =
+a frozen-checkpoint judged pound rate rising over frozen and shuffled-judgement controls on both seeds. Judge = Sol, random
+sample for the primary rate, hourly telemetry audit with precision and recall; AWR first, imitation ends at the event, never
+bridges a death, success never broadcast over a whole chunk; smallest screen 12 bodies x 2 h x 2 seeds. Odds 15% / 35% (first
+pound on film tonight) / 3% (star in 48 h).
+
 ## 2026-10-24 20:50: correction (owner: "seek truth"): the night's run is the practice loop with per-attempt judged reward (runs/s5/GAME.md 20:50)
 Disagreements stated: "like a human" = priors plus practice, so the thinker acts at the 1-3 s scale and the hands learn timing by
 repetition; the broad general objective is the wrong next step (no measurement behind the effects head; coins/harm do not make
