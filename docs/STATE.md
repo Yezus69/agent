@@ -3,6 +3,15 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 21:08: v3 and v3b final gates (3 h each; B)
+v3 (invariance + slow state, step 61,500): relation single 15.6% [13.5, 17.9], within-scene 14.1%, moment-pooled 31.1%, slow
+state 47.9%; XP 0.85 / 0.77 / 0.61, slow-50 0.53; coin rise no gain; steer: castle door +0.68 [0.60, 0.70], stake +0.22, mound
+-0.26, pit -0.05, enclosure -0.06, lift +0.07. v3b (slow only, step 62,933): relation 12.2%, within-scene 10.9%, slow state
+49.0%; XP 0.84 / 0.77 / 0.60; steer: door -0.25, stake +0.40, mound -0.31, pit -0.35. Reading: the starved still-body term adds
+~3.5 points of single-frame place discrimination and flips the castle-door steer from -0.25 to +0.68 (its still pairs come
+mostly from the grounds) at no cost to 10/20-tick control; both stay far below the 80% bar (retrieval ceiling 41 u). A v3-weights
+arm is added to r5 (the door is r5's primary). Qwen3.8-27B-FP8 is downloaded (68 shards); the serve line waits for the owner.
+
 ## 2026-10-24 21:08: Builder B status (s5-learner-b faf1552): harm cost, AWR on attempts, hourly live checkpoints
 Harm avoidance switchable (JEPA_HARM=on): the max over the plan's ticks of the predicted lives-drop / terminal-within-5-ticks
 probability, divided by its held-out operating point (median prediction 1-5 ticks before 411 held-out stable lives drops:
