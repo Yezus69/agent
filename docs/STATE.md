@@ -3,7 +3,7 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
-## 2026-10-24 20:50: correction (owner: "seek truth"): the night's run is the practice loop with per-attempt judged reward (runs/s5/GAME.md 21:00)
+## 2026-10-24 20:50: correction (owner: "seek truth"): the night's run is the practice loop with per-attempt judged reward (runs/s5/GAME.md 20:50)
 Disagreements stated: "like a human" = priors plus practice, so the thinker acts at the 1-3 s scale and the hands learn timing by
 repetition; the broad general objective is the wrong next step (no measurement behind the effects head; coins/harm do not make
 the pound); the measured dense signal is the thinker's per-attempt judgement on clips (Sol 0.95), never yet trained into a
