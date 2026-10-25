@@ -135,6 +135,15 @@ Use READ_FIRST.md: revisiting requires a materially changed mechanism, condition
   nothing); "got hurt" precision 0.71-0.77 at recall 0.64-0.67 (a Chomp bite called "dodged"); never abstains. Sol on 40 of the same
   strips: hurt 0.91 / 1.0; landed-on 0.83 / 0.50. Valid negative for the served 3B-active model as a judge of either outcome; Sol
   partial. The per-attempt judge must be the agent's own senses first; the VLM is a secondary label and a capped audit.
+- **The objective -> value -> action link on the JEPA latent, verified before launch (10-24 21:30-22:30, runs/s5/loopon/VERIFY.md, branch
+  s5-loopon, not run live)** — signed game-currency ledger (lives reader 0.963/0.981 after a derived fade rule; coins by eye 39/40;
+  health band EXCLUDED at 0.72/0.23), V(z, goal, paid) by exact n-step TD (V0 passed), objective heads in the chunked CEM cost. FAILED
+  the pre-registered checks: V2 held-out progress-return ranking 0.415 [0.34, 0.49] vs shuffled 0.758 (pre-death 0.82, pre-coin 0.41);
+  V3 signed outcome discrimination executed 0.720 vs action-shuffled 0.716 at 100 ticks (8 events at 25 ticks); C-only chunks move
+  the objective 1.37x more than stick chunks; Recall arrival recall 0.001 at precision 1.0. Valid negative for THIS construction (a
+  value on a view-dominated latent with the archive's event density = a death-state detector + goal distance, camera-sensitive);
+  not a verdict on an action-conditioned objective learned from denser own experience, which this archive cannot supply (the
+  prior-art audit wf_8bfdd9f0 lists the seven earlier ledger runs and their defects). Nothing was launched.
 - **RSSM "mind"** (July-Aug, weeks) — RSSM world model, imagination actor-critic, replay, self-imitation, place memory,
   novelty, savestate curricula. 5.23M decisions, 211k learner steps, 55k archive nodes: 0 stars, best sealed student 1/16
   second-scene entries (later 0/16). Why: credit across minute-long chains; novelty easier than progress (door

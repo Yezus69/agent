@@ -3,6 +3,22 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 22:37: THE LINK FAILS VERIFICATION; NO LAUNCH (Integrator; runs/s5/loopon/VERIFY.md; branch s5-loopon)
+PASS: V0 exact n-step target test (a one-row shift fails it); V1 lives reader 0.963 / 0.981 vs 210 telemetry deaths with a
+derived rule (a lives change counts after a sensed fade or when held 300 rows; the digit drops 45-60 ticks after the fatal
+moment); coins by eye 39/40 (rise capped at +5 while the counter is on screen, a fall only as a reset after a transition);
+stars 0 events; respawn/level masks 0 false events after 80 deaths and 1,538 level changes; V4 exploit tests; lambda fixed from
+held-out data (unit 329 u). EXCLUDED: the health band reader (0.72 / 0.23). FAIL: V2, the value ranks scene- and survival-
+matched held-out states by their realised game-counter return at 0.415 [0.34, 0.49] vs 0.758 for shuffled labels (it ranks
+pre-death states at 0.82 but pre-coin states at 0.41; with hindsight goals 0.653 vs shuffled 0.632, not creditable); V3, with
+25-tick outcomes only 8 held-out events exist, with 100-tick outcomes executed pads 0.720 vs action-shuffled 0.716: the
+objective sees bad states, not bad actions; the C-only check, C-button chunks move the objective 1.37x more than stick chunks
+(run43's camera-as-progress mode). V4b arrival by Recall: precision 1.0 at 10 graph ticks with recall 0.001; only R <= 20 keeps
+precision >= 0.8 at the live base rate (recall 0.002); the chain would almost never advance. The thinker kept both door goals
+and ordered: door -> castle -> painting room -> BoB -> stake (with the family) -> barred enclosure (one Sol call). Reading: as
+built, the link is a death-state detector plus a goal-distance term; turning it on would not produce progress. Not patched.
+The smokes finish ~22:41 for the record; the builder stands down after committing VERIFY.md.
+
 ## 2026-10-24 21:54: PRIOR-ART AUDIT (three readers over FAILED.md, memory, git; wf_8bfdd9f0): tonight is a recombination
 Per component: the counter ledger ran at least seven times (Quest, t1, k1, chains, e1, slice 1, n1); a long-horizon value in e1
 (0.999), n1 (0.9997), chains, S4, wmp, x3B; planning with a value in RSSM, slice 2, CRL K, x3B, S4, arm M, r3/r4; thinker
