@@ -108,7 +108,7 @@ class Hud:
 
 def learn(a, env, run, cfg, buttons):
     from couch.agent.motor import Flow, Foot, Store
-    from couch.agent.play import Keys, Library, live
+    from couch.agent.play import Keys, Library, Plan, live
     from couch.agent.player import Commander, Notebook
     from couch.agent.replay import Tokens
     from couch.agent.s2 import S2, Local
@@ -128,6 +128,20 @@ def learn(a, env, run, cfg, buttons):
         sets = [g for x in a.goal_sets.split(",") if x for p in (sorted(Path(x).glob("*.json")) if Path(x).is_dir() else [Path(x)]) if isinstance(g := json.loads(p.read_text()), dict) and "exemplars" in g and "name" in g]
         lib = Library(Keys(run, a.envs), sets, a.runs_root, a.seed)
         thinker = None
+        if a.chain:
+            if a.point:
+                raise ValueError("--chain is the thinker's fixed chain; pass --point 0")
+            ch = json.loads(Path(a.chain).read_text())
+            names = [x["goal"] for x in ch["answer"]["chain"]]
+            byname = {g["name"]: g for g in sets}
+            fam = None
+            for f in (a.family or "").split(","):
+                if f and Path(f).exists():
+                    fam = json.loads(Path(f).read_text())
+                    break
+            stake = next((x for x in names if ch["slugs"].get(x) == "approach_tether_stake"), None)
+            tries = {"segments": [dict(seg, ticks=[seg.get("min_ticks", 1), seg.get("max_ticks", 1)], stick="none" if seg.get("stick") == "neutral" else seg.get("stick")) for seg in fam["family"][0]["segments"]], "note": fam["family"][0].get("why"), "family": fam} if fam else None
+            thinker = Plan(run, names, a.envs, {x: min(a.horizon, int(byname[x].get("deadline_ticks", a.horizon))) for x in names}, tries, stake)
         if a.point:
             if a.thinker == "local":
                 s2, models = Local(url=a.local_url, model=a.local_model, log=str(run / "s2_raw.jsonl"), workers=a.envs + 2, timeout=60.0, think=False, temperature=0.5), ((a.local_model, 100),)
@@ -146,7 +160,7 @@ def learn(a, env, run, cfg, buttons):
             judge = Judge(prim, model, cap=a.judge_cap, random=a.judge_random, audit=aud, audit_model="fake_audit" if a.judge == "fake" else a.audit_model, audit_hour=a.sol_audit, audit_max=a.sol_max,
                           weekly=a.weekly, effort=a.judge_effort, game=cfg["brief"].split("\n")[0].removeprefix("GAME: ").split(" (")[0], seed=a.seed)
         out = live(env, run, a.minutes, tokens, agent, Hud(a.reader, a.harm, a.envs, dev), foot, store, thinker, lib, seed=a.seed, film=a.film, hz=0.0 if a.rt else a.hz, watch=route, horizon=a.horizon, share=a.share,
-                   tick0=route.t, save=own, learn=not a.frozen, device=a.device, flow=flow, judge=judge)
+                   tick0=route.t, save=own, learn=not a.frozen, device=a.device, flow=flow, judge=judge, arrive=a.arrive)
         if thinker is not None:
             earlier = json.loads((run / "answers.json").read_text()) if (run / "answers.json").exists() else []
             json.dump(earlier + thinker.answers, open(run / "answers.json", "w"), default=str)
@@ -217,6 +231,9 @@ def main():
     ap.add_argument("--sol-audit", type=int, default=20, help="per hour, a random sample of judged attempts also judged by --audit-model (field 'audit' beside the primary judgement); 0 = off")
     ap.add_argument("--sol-max", type=int, default=200, help="at most this many audit calls in a run")
     ap.add_argument("--audit-model", default="gpt-6.1-sol")
+    ap.add_argument("--chain", default="", help="the thinker's own fixed goal chain (runs/s5/loopon/chain.json, written by scripts/loopon_chain.py): goals issued per body in order, re-issued after a death or at the deadline, advanced on sensed arrival")
+    ap.add_argument("--family", default="", help="comma-separated stake family files; the first that exists becomes the try field of the chain's stake goal")
+    ap.add_argument("--arrive", type=int, default=-1, help="sensed arrival: the body's Recall route to the goal node is at most this many graph ticks (-1: off)")
     ap.add_argument("--goal-sets", default="", help="comma-separated goal-set JSON files or directories (runs/s5/goals): the thinker's goal library instead of the run's own keyframes")
     ap.add_argument("--runs-root", default="/home/yezus/agent", help="the directory relative run paths in goal sets resolve against")
     ap.add_argument("--harm", default="/home/yezus/agent/runs/s5/harm/harm_clean.pt", help="the clean health band reader (runs/s5/harm/harm.py)")

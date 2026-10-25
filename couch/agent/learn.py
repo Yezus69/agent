@@ -762,7 +762,8 @@ class Agent:
 
     @torch.no_grad()
     def recall_tick(self, snap, rq, rtok):
-        res = self.recall.subgoals(rtok, [self.gframe[i] for i in rq])
+        gfs = [self.gframe[i] for i in rq]
+        res = self.recall.subgoals(rtok, gfs)
         sub = {i: r for i, r in zip(rq, res) if r[0] is not None and r[1] > 0}
         for i in rq:
             key = id(self.gframe[i])
@@ -772,7 +773,9 @@ class Agent:
             if i in sub:
                 g["subgoal"] += 1
                 ttg = int(sub[i][0].get("total", sub[i][0]["left"]))
-                self.route[i] = ttg
+                with self.lock:
+                    if self.gframe[i] is gfs[rq.index(i)]:
+                        self.route[i] = ttg
                 g["ticks_to_goal"].append(ttg)
                 self.rstat["subgoal_replans"] += 1
                 self.rstat["ticks_to_goal"] = (self.rstat["ticks_to_goal"] + [ttg])[-500:]

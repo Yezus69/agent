@@ -13,6 +13,7 @@ import numpy as np
 import torch
 
 from couch.agent.attempts import Attempts, number as att_number
+from couch.agent.ledger import GOAL, Ledger, patch, readings
 from couch.agent.motor import ACK, ACTIVE, ROW, THUMB, XP
 from couch.agent.novelty import jpeg
 from couch.agent.player import toward
@@ -343,6 +344,39 @@ class Tries:
         return path
 
 
+class Plan:
+    def __init__(self, run, chain, n, deadlines, tries=None, stake=None):
+        self.path, self.chain, self.n, self.dl, self.tries, self.stake = Path(run) / "chain_state.json", list(chain), n, deadlines, tries, stake
+        self.pos = np.zeros(n, np.int64)
+        if self.path.exists():
+            st = json.loads(self.path.read_text())
+            if len(st["pos"]) == n and st["chain"] == self.chain:
+                self.pos = np.asarray(st["pos"], np.int64)
+        self.counts = collections.Counter()
+
+    def __call__(self, tick, has, room):
+        out = []
+        for i in np.flatnonzero(~np.asarray(has, bool))[:max(room, 0)]:
+            name = self.chain[self.pos[i]]
+            c = {"body": int(i), "goal": name, "id": name, "name": name, "deadline": int(self.dl[name]), "source": "chain"}
+            if self.tries and name == self.stake:
+                c["try"] = self.tries
+            out.append(c)
+        return out
+
+    def ended(self, i, gid, name, why, ticks, tick, deadline):
+        self.counts[why] += 1
+        if why == "arrived":
+            self.pos[i] = min(self.pos[i] + 1, len(self.chain) - 1)
+        self.path.write_text(json.dumps({"chain": self.chain, "pos": self.pos.tolist()}))
+
+    def stats(self):
+        return {"chain_pos": np.bincount(self.pos, minlength=len(self.chain)).tolist()} | {"goal_" + k: v for k, v in self.counts.items()}
+
+
+TRACE = np.dtype([("tick", "<i8"), ("body", "<i2"), ("src", "u1"), ("ptick", "<i8"), ("pver", "<i4"), ("ver", "<i4"), ("pad", "i1", (9,))])
+
+
 def pads_at(store, body, ticks):
     store = Path(store)
     if not (store / "meta.json").exists() or not (store / "pad.bin").exists():
@@ -370,7 +404,7 @@ def rowof(store, body, tick):
     return int(j[0]) if len(j) else None
 
 
-def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=None, library=None, seed=0, film=4, hz=0.0, watch=None, horizon=600, share=0.5, tick0=0, save=None, snap=10.0, learn=True, device="cuda", flow=None, hour=3600.0, judge=None):
+def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=None, library=None, seed=0, film=4, hz=0.0, watch=None, horizon=600, share=0.5, tick0=0, save=None, snap=10.0, learn=True, device="cuda", flow=None, hour=3600.0, judge=None, arrive=-1):
     run, dev, n = Path(run), torch.device(device), env.n
     run.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(seed)
@@ -396,6 +430,23 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
     tries, feet, hist2, errn, tmade = Tries(run, n, names, env.factors, env.frame_hw, seed), None, np.tile(start, (2, n, 1)), np.full(n, np.nan, np.float32), time.time()
     att = Attempts(run, n, base, tick0, late_by, judge, hz or 10.0)
     tries.count.update(att_number(run))
+    led, lstate = Ledger(n), run / "ledger_state.json"
+    if lstate.exists():
+        led.load(json.loads(lstate.read_text()))
+    if hasattr(agent, "plog"):
+        agent.plog = str(run / "plans.jsonl")
+    trace, payr, pays = open(run / "trace.bin", "ab"), np.zeros(n, np.float32), np.zeros(n, np.uint8)
+
+    def settle(rw):
+        store.add(**rw)
+        rix = store.rows - 1
+        val, dk = readings(np.asarray(rw["count"])[None], np.asarray(rw["hud"])[None])
+        for e in led.step(rix, val[0], dk[0], rw["flag"]):
+            if e["r"]:
+                patch(store.root, "r", e["tick"], e["body"], n, e["r"])
+            patch(store.root, "rsrc", e["tick"], e["body"], n, e["src"])
+            jlog("ledger.jsonl", e | {"row": e["tick"], "tick": int(e["tick"] - base + tick0), "seen_tick": int(rw["tick"][0])})
+            stats["r_" + e["field"]] += 1
 
     def jlog(name, r):
         with open(run / name, "a") as fh:
@@ -542,7 +593,7 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
                     lat["age"] += info["frame_age_ms"].tolist()
                 pend.append(row)
             while len(pend) > late_by:
-                store.add(**pend.popleft())
+                settle(pend.popleft())
             with lock, torch.no_grad():
                 h, z = agent.observe(tok, th, hvt, prev, dm)
                 e = getattr(agent, "err", None)
@@ -551,12 +602,16 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
                     goal = torch.zeros(n, agent.encode_goal(tok[:1], th[:1], hvt[:1]).shape[-1], device=dev)
                 for i in np.flatnonzero((d | died) & (left > 0).cpu().numpy()):
                     end(i, "death")
+                if hasattr(agent, "context"):
+                    agent.context([f"{i}|{gid[i]}" in led.paid for i in range(n)], count)
                 dist = agent.act(h, z, goal, left)
                 act = dist.sample()
                 logp = dist.log_prob(act)
                 xp = own = tries.busy()
+                psrc = np.array(getattr(agent, "src", np.zeros(n, np.uint8)), np.uint8)
                 for i in np.flatnonzero(xp):
                     act[i] = torch.as_tensor(tries.pad(i, feet[i] if feet is not None else None), device=dev)
+                    psrc[i] = 4
                 axp = getattr(agent, "xp", None)
                 if axp is not None:
                     xp = xp | np.asarray(axp.cpu() if torch.is_tensor(axp) else axp, bool).reshape(n)
@@ -564,6 +619,12 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
             act = torch.where(torch.as_tensor(lv, device=dev)[:, None], act, st)
             pads = act.cpu().numpy()
             env.send(pads)
+            psrc[~np.asarray(lv, bool)] = 5
+            tr = np.zeros(n, TRACE)
+            tr["tick"], tr["body"], tr["src"], tr["pad"] = tick, np.arange(n), psrc, pads
+            if hasattr(agent, "ptick"):
+                tr["ptick"], tr["pver"], tr["ver"] = agent.ptick.cpu().numpy(), agent.pver_of.cpu().numpy(), agent.version
+            trace.write(tr.tobytes())
             t_act = time.perf_counter_ns()
             ftp.append((t_act - t_obs) / 1e6)
             lat["cap"] += ((t_act - seen) / 1e6).tolist()
@@ -588,9 +649,23 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
                 stats["tries"] += 1
             reached, held = matched & ~fam, cmd.cpu().numpy()
             left -= cmd.long()
+            payr[:], pays[:], came = 0.0, 0, np.zeros(n, bool)
+            if arrive >= 0 and hasattr(agent, "route"):
+                rt = np.asarray(agent.route)
+                for i in np.flatnonzero(held & (rt >= 0) & (rt <= arrive)):
+                    if gid[i] is None:
+                        continue
+                    pr = led.pay(i, gid[i])
+                    payr[i], pays[i] = payr[i] + pr, pays[i] | (GOAL if pr else 0)
+                    jlog("ledger.jsonl", {"body": int(i), "tick": tick, "field": "goal", "goal": gid[i], "route_ticks": int(rt[i]), "r": round(float(pr), 4), "src": int(GOAL) if pr else 0})
+                    stats["arrived"] += 1
+                    stats["goal_paid"] += pr > 0
+                    end(i, "arrived")
+                    came[i] = True
+                    lstate.write_text(json.dumps(led.state()))
             for i in np.flatnonzero(reached.cpu().numpy()):
                 end(i, "reached", p[i])
-            for i in np.flatnonzero((cmd & ~reached & (left <= 0)).cpu().numpy()):
+            for i in np.flatnonzero((cmd & ~reached & (left <= 0)).cpu().numpy() & ~came):
                 end(i, "deadline", p[i])
             stats["commanded"] += int((left > 0).sum())
             stats["ticks"] += n
@@ -643,7 +718,7 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
                 feet = ft[:, :2] if foot is not None else None
             if store is not None:
                 row = {"tok": tok.cpu().numpy(), "foot": ft, "y": np.full((n, 4, 2), np.inf, np.float16), "flag": (d * 1 | cuts * 2 | undated * 4).astype(np.uint8), "count": count, "tick": np.full(n, tick), "ev": np.zeros(n, np.uint8),
-                       "meter": meter, "ms": np.zeros(n, np.uint8), "thumb": th.cpu().numpy(), "hud": hv, "prob": logp.float().cpu().numpy(), "err": errn.astype(np.float16), "sampled": pads.copy(),
+                       "meter": meter, "ms": np.zeros(n, np.uint8), "thumb": th.cpu().numpy(), "hud": hv, "prob": logp.float().cpu().numpy(), "err": errn.astype(np.float16), "sampled": pads.copy(), "r": payr.astype(np.float16), "rsrc": pays.copy(),
                        "ack": np.array([(0, x, c, t_act, s) for x, c, s in zip(late, seen, seq)], ACK)}
             att.step(tick, own, tries.busy(), pads, errn, ft if foot is not None else None, hv, sim, held, gid)
             exe = pads
@@ -666,6 +741,9 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
                     game = now
                 r |= (env.deadline_stats() if hasattr(env, "deadline_stats") else {}) | ({"store_rows": store.rows} if store is not None else {})
                 r |= (agent.stats() if hasattr(agent, "stats") else {}) | (thinker.stats() if thinker is not None and hasattr(thinker, "stats") else {}) | att.stats() | (judge.stats() if judge is not None else {})
+                r |= {"ledger": led.count, "paid": len(led.paid)}
+                trace.flush()
+                lstate.write_text(json.dumps(led.state()))
                 ftp, rtl, stats, lat = [], [], collections.Counter(), collections.defaultdict(list)
                 log(run, r)
                 (run / "commands.pos").write_text(str(cpos))
@@ -686,8 +764,10 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
                 row["pad"] = row.pop("sampled")
                 pend.append(row)
             for r in pend:
-                store.add(**r)
+                settle(r)
             store.close()
+        lstate.write_text(json.dumps(led.state()))
+        trace.close()
         keys.flush()
         for o in list(tries.open):
             tries.save(o)
