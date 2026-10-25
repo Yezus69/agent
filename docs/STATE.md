@@ -3,6 +3,17 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 21:37: CORRECTION to the 21:23 entry: the objective ledger HAS run before; a prior-art audit is running
+My claim that "the objective -> value -> action link was never switched on" was false as stated: the 10-03 rebuild had reward.py
+(the game's own counters: objective ledger + progress potential); run n1 (10-05) played 22.5 h on a star-only reward with the
+replay learner, reached the Chain Chomp by itself, learned no precise action, with eight credit defects and two evaluation traps
+(docs/FAILED.md); run k1 (09-29) trained PPO on a coin objective with a flaky reader; slice 1 (10-04) collapsed. What has not
+run is the link through a learned world model with a planner, routes from the agent's own memory, and attempts rewarded by its
+own senses, online with hourly frozen reads. Owner (21:40): "make sure you are not running the same tests and runs previously
+done ... every time the ideas-to-code execution has never worked in six months." A three-reader audit of FAILED.md, the memory
+files and git history is producing the table of prior runs per component with their defects; the Integrator holds the launch
+until its checks are added to V1-V5.
+
 ## 2026-10-24 21:32: owner: no separate frozen test; the learning run launches as soon as the correctness checks pass (LOOP_ON.md 21:32)
 Phase B as a standalone is dropped (it would not push the agent and a weak offline value could read as nothing either way); its
 comparison lives inside the learning run as the frozen-parent and shuffled-outcome arms on the same seeds. V1-V5 remain as
