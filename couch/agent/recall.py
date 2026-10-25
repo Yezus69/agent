@@ -64,6 +64,7 @@ class Recall:
             w, v = torch.linalg.eigh(p.T @ p / len(p))
             self.W = v[:, -self.dim:].flip(1).contiguous()
             del p
+        self.grow(sum(int(self.grid(i, self.done[i], run.R)[1].sum()) for i, run in enumerate(self.runs)))
         cand = []
         for i, run in enumerate(self.runs):
             cand.append(self.add(i, self.done[i], run.R))
