@@ -3,6 +3,16 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 21:25: the link's spec is written (runs/s5/LOOP_ON.md); Astra round 20 reviewing before the one build
+Objective in the game's own currency from the agent's own reader (star 1, coin 0.01, life -0.5, band -0.06, thinker goal arrival
+0.2 sensed by Recall localisation); value V(z) with gamma 0.999 by n-step TD on the archive and the live store; the planner's
+cost = predicted reward along the plan + gamma^H V + the validated goal distance; fixed thinker goals from the frozen goal sets
+(the thinker's own chain toward the star) with the stake family as the try field and own-sense attempt rewards; no paid call per
+attempt. Verification V1-V5 before launch (reward audit, value sanity, planner ranking on reward windows, exploit assertions,
+one-body then four-body smoke with every path asserted); the run pre-registered with a frozen parent, shuffled rewards and a
+second seed, kill at 2 h. Pieces to integrate: B's s5-learner-b (2e1b4b7), G's s5-judge (c92ca5a, attempts + own-sense
+outcome + VLM judge + Sol audit + attempts_eval), F's index13.pt (5.33M nodes).
+
 ## 2026-10-24 21:23: EVERYTHING KILLED (owner): the one thing never run is next, built once, verified before it runs
 Owner (21:15-21:20): "none of the code ever written, given infinite compute, will achieve a single star" — correct for the code
 as it stands, because the loop that turns the game's own objective into value and value into action was never switched on
