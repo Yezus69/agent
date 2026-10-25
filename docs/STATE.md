@@ -9,8 +9,18 @@ covers why nothing learned, and `CATALOGUE.md` lists all 50 architectures. The l
 - No learned policy has taken a star. Learning from own experience worked only for frequent, self-sensed events (R001-R010).
   Every precise act at the Chain Chomp post came from authored code (R012, R013).
 - The charter was ratified on 10-25 (D011). The protected question Q1 (rung B0) is open since 10-25 (D012): can a learner here
-  improve a precise, object-relative act from its outcomes, and is the sense or the learner the block? Next: the C0
-  instrument cards.
+  improve a precise, object-relative act from its outcomes, and is the sense or the learner the block?
+- C0 (instruments) ran on 10-25. Q1's base rate is R030: 0.038 raised landings per jump from land (138 of 3,607) in the
+  pilot's clean run, under the frozen evaluator `scripts/landings.py`. It depends on the site: 0.083 in the castle painting
+  room, 0.024 in BoB's lift pit, 0.001 on the castle grounds. The provisional 0.08 counted slopes, short stays and lift rides.
+  Supply and latency on core's live path (R031): 16 bodies per process meet H5 (10.0 decisions per second per body, 0.08% of
+  boundaries held, capture-to-pad p99 at most 64 ms, fleet counter at most 94 ms) with 708 jumps from land per body-hour. All
+  those jumps were on the castle grounds and none was a raised landing (0 of 2,332). The planner was idle (no goals), so a
+  C2 learner's own compute is not covered.
+- **Before C2a can launch:** its frozen arm `f5_dyn` cannot run on `core` (commit 1794345 deleted the Dyn live path from
+  `scripts/drive.py`). From power-on without goals, bodies stay on the castle grounds, where raised landings are about 1 in
+  1,000 jumps. C2 needs the agent itself to reach places with raised surfaces (H4 forbids placement), a frozen arm that runs
+  on its command, and an online version of the evaluator's outcome for the oracle arm.
 
 ## What exists and is measured (use it; do not rebuild it)
 
@@ -19,7 +29,10 @@ covers why nothing learned, and `CATALOGUE.md` lists all 50 architectures. The l
 - **Perception.** Frozen DINOv3 ViT-B/16 tokens (PCA-64). Position is decodable from one frame; raw retrieval is view-bound
   (R011).
 - **Controls.** Dyn f5 (baseline `f5_dyn`): walking learned by experiment (R008); a random-shooting planner over coherent chunks.
-  Land-button permissions were repaired on 10-23 but are unverified on a launch command (Q1 C0).
+  No command on `core` plays it (its live path was deleted on 10-24); the pilot ran it from branch `s5-pilot`.
+- **Q1's evaluator** (`scripts/landings.py`, evaluation only, never read by the agent). An attempt is a jump from land; falls
+  and knockbacks are not attempts. A success lands at least 60 u above the take-off floor and stays there 0.5 s, on an object
+  or a step (game collision meshes from `extern/sm64-port`). Two 24+24 check sheets agreed with the film 96/96 (R030).
 - **World model.** JEPA v2 (baseline `jepa_v2`) is action-conditioned at 1-2 s (R010). Its live planner wiring never steered
   (R022).
 - **Senses an agent may load** (no telemetry in labels, thresholds or selection): the lives reader (0.963 / 0.981), coins (39/40
@@ -39,7 +52,9 @@ covers why nothing learned, and `CATALOGUE.md` lists all 50 architectures. The l
 
 ## Open defects (fix before relying on the measurement)
 
-- The route scorer's `before_death` counts blank level-transition frames as deaths (`scripts/drive.py:42`; R026).
+- `scripts/lab.py launch` snapshots lack `runs/` (it holds two tracked files, so the link is skipped) and the `extern/sm64-port`
+  submodule. Card commands must name `runs/` paths absolutely; `scripts/landings.py` reads the meshes from the main checkout.
+  Fixing the launcher needs the owner's decision (`scripts/lab.py` is protected).
 - Real-time replay logs the chosen pads, not the acknowledged ones; real-time learning needs acks or a delay model.
 - Every result before 10-02 rests on documents only; the raw data is gone.
 - The three `scripts/lab.py` guard holes found after the hooks went live were fixed on 10-25, under the owner's D003. System
@@ -55,6 +70,7 @@ covers why nothing learned, and `CATALOGUE.md` lists all 50 architectures. The l
 - Harm-only objectives buy avoidance, not progress (R015).
 - Appearance novelty is farmed through the camera (R019). Temporal-distance novelty is not farmed, but it is undirected (R020).
 - Per-tick sampling at temperature 1 destroys behaviour the policy's mode holds. Use coherent chunks (FAILED.md, "Dithering").
-- Drowning respawns Mario at the castle door, so score door-before-death, with the fixed scorer.
+- Drowning respawns Mario at the castle door, so score door-before-death. The route scorer counts a death only when health
+  crosses below 0x100 with a nonzero action (fixed 10-25, fa974eb; f5 re-scored 12/12 before death, as in R026).
 - One VLM "yes" over a candidate stream that is 99% wrong is not identity (FAILED.md, run41 identify looks).
 - On-policy fine-tuning on a narrow target overwrote unpaid skills (R014; FAILED.md, "PPO on the one network").
