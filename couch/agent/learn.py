@@ -9,6 +9,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
 from couch.agent.motor import Chunks
@@ -43,7 +44,10 @@ class Attempts:
                 self.off += len(line)
                 try:
                     r = json.loads(line)
-                    r = {"id": str(r["id"]), "body": int(r["body"]), "row0": int(r["row0"]), "row1": int(r["row1"]), "reward": float(r["reward"]), "word": str(r.get("word", "")), "event": r.get("event")}
+                    au = r.get("audit")
+                    au = (au.get("reward", au.get("success")) if isinstance(au, dict) else au) if au is not None else None
+                    r = {"id": str(r["id"]), "body": int(r["body"]), "row0": int(r["row0"]), "row1": int(r["row1"]), "reward": float(r["reward"]), "word": str(r.get("word", "")), "event": r.get("event"),
+                         "audit": None if au is None else float(au)}
                 except (ValueError, KeyError, TypeError):
                     continue
                 if r["row1"] <= r["row0"]:
@@ -75,6 +79,9 @@ class Learner:
         self.model, self.sampler, self.batch, self.seq, self.clip, self.warm, self.lr = model.to(self.dev), sampler, batch, seq, clip, warm, lr
         self.every, self.states, self.plan, self.horizons, self.chunk = every, states, plan, horizons, chunk
         self.attempts = None
+        d = model.d - model.v
+        self.hithead = nn.Sequential(nn.Linear(3 * d, 256), nn.LayerNorm(256), nn.GELU(), nn.Linear(256, 1)).to(self.dev)
+        self.hopt = torch.optim.AdamW(self.hithead.parameters(), lr=3e-4)
         self.policy = (policy or Policy(model.d, model.k, goal=model.d - model.v)).to(self.dev)
         self.opt = torch.optim.AdamW(self.model.parameters(), lr=lr, weight_decay=wd)
         self.popt = torch.optim.AdamW(self.policy.parameters(), lr=plr, weight_decay=wd)
@@ -153,7 +160,16 @@ class Learner:
         self.popt.zero_grad(set_to_none=True)
         (loss / n).backward()
         self.popt.step()
-        return {"awr": float(loss.detach()) / n, "attempts_used": n}
+        out = {"awr": float(loss.detach()) / n, "attempts_used": n}
+        pairs = [(self.model.place(z[-1]).detach(), goal[r["goal"]], float(r["audit"] if r["audit"] is not None else r["reward"] >= 1)) for z, pad, r in data[:len(rs)] if r["goal"] in goal]
+        if pairs:
+            e, g, y = (torch.stack([x[k] if k < 2 else torch.tensor(x[k], device=self.dev) for x in pairs]) for k in range(3))
+            hl = F.binary_cross_entropy_with_logits(self.hithead(torch.cat([e, g, e * g], -1).float())[:, 0], y.float())
+            self.hopt.zero_grad(set_to_none=True)
+            hl.backward()
+            self.hopt.step()
+            out["hit_head_loss"] = float(hl.detach())
+        return out
 
     @torch.no_grad()
     def attempt_eval(self):
@@ -175,9 +191,18 @@ class Learner:
                     best, _, _ = cem(self.model, z[None, :j + 1], padvec(pad[None, :j + 1]), g[None], min(20, T - j), 1, S=S, E=E, iters=it, prior=self.prior, space=self.model.place, chunk=self.chunk, reach=True)
                 pa += int(best[0, 0, 0] == pad[j, 0])
                 pt += 1
+        au = [r for r in A.rows if r["held"] and r["audit"] is not None][-64:]
+        ag = None
+        if au:
+            succ = {r["goal"]: r for r in A.rows if r["reward"] >= 1 and not r["held"]}
+            got = [(z, r) for z, pad, r in self.attempt_states([r for r in au if r["goal"] in succ])]
+            gz = {r["goal"]: self.model.place(z[-1]) for z, pad, r in self.attempt_states([succ[g] for g in {r["goal"] for _, r in got}])}
+            if got:
+                pr = torch.stack([torch.sigmoid(self.hithead(torch.cat([self.model.place(z[-1]), gz[r["goal"]], self.model.place(z[-1]) * gz[r["goal"]]], -1).float()))[0] for z, r in got])
+                ag = float(((pr.cpu() >= 0.5).float() == torch.tensor([float(r["audit"] >= 0.5) for _, r in got])).float().mean())
         recent = A.rows[-50:]
         pol, pln = agree / max(tot, 1), pa / max(pt, 1)
-        return {"heldout_success_stick_agreement": pol, "planner_success_stick_agreement": pln, "blend": bool(pt >= 10 and pol > pln), "deaths_per_attempt_last50": float(np.mean([r["died"] for r in recent])) if recent else None}
+        return {"hit_head_audit_agreement": ag, "audited_heldout": len(au), "heldout_success_stick_agreement": pol, "planner_success_stick_agreement": pln, "blend": bool(pt >= 10 and pol > pln), "deaths_per_attempt_last50": float(np.mean([r["died"] for r in recent])) if recent else None}
 
     @torch.no_grad()
     def targets(self, z, pad, b, t, h):
@@ -242,7 +267,7 @@ class Learner:
     def state_dict(self):
         cur = self.sampler.state_dict() if hasattr(self.sampler, "state_dict") else getattr(self.sampler, "cursor", None)
         return {"cfg": self.model.cfg, "pcfg": self.policy.cfg, "model": self.model.state_dict(), "policy": self.policy.state_dict(), "opt": self.opt.state_dict(), "popt": self.popt.state_dict(),
-                "step": self.n, "cursor": cur, "hit": dict(self.hitp), "prior": self.prior.cpu()}
+                "step": self.n, "cursor": cur, "hit": dict(self.hitp), "prior": self.prior.cpu(), "hithead": self.hithead.state_dict()}
 
     def load_state_dict(self, st):
         self.model.load_state_dict(st["model"])
@@ -252,6 +277,8 @@ class Learner:
             self.popt.load_state_dict(st["popt"])
         self.n, self.hitp = st.get("step", 0), dict(st.get("hit", self.hitp))
         self.prior = st.get("prior", self.prior).to(self.dev)
+        if "hithead" in st:
+            self.hithead.load_state_dict(st["hithead"])
         cur = st.get("cursor")
         if cur is not None and self.sampler is not None:
             if hasattr(self.sampler, "load_state_dict"):

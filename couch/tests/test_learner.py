@@ -388,14 +388,14 @@ def test_judged_attempts_train_the_policy_by_advantage(tmp_path):
     d = feed(root, hist=30, held=lambda r, b: b == 2)
     with open(root / "attempts.jsonl", "w") as fh:
         for i, (b, r0, r1, rw) in enumerate([(0, 10, 40, 1.0), (1, 10, 40, 0.0), (0, 50, 80, 1.0), (1, 50, 70, 0.0), (0, 85, 110, 0.5)]):
-            fh.write(json.dumps({"id": f"door#{i}", "body": b, "row0": r0, "row1": r1, "reward": rw, "word": "x"}) + "\n")
+            fh.write(json.dumps({"id": f"door#{i}", "body": b, "row0": r0, "row1": r1, "reward": rw, "word": "x", "audit": {"reward": rw}}) + "\n")
     from couch.agent.learn import Attempts
     lr = Learner(Model(**(TINY | {"span": 80, "ctx": 30})), d, "cpu", batch=2, seq=20, warm=1, every=0)
     lr.attempts = Attempts(d, root, hold=1000)
     lr.attempts.k = 4
     before = [p.clone() for p in lr.policy.parameters()]
     m = lr.attempt_update()
-    assert lr.attempts.stats == {"attempts": 5, "successes": 2, "deaths": 0} and m["attempts_used"] > 0 and m["awr"] > 0
+    assert lr.attempts.stats == {"attempts": 5, "successes": 2, "deaths": 0} and m["attempts_used"] > 0 and m["awr"] > 0 and "hit_head_loss" in m
     assert any(not torch.equal(a, b) for a, b in zip(before, lr.policy.parameters()))
     lr.attempts = Attempts(d, root, hold=1)
     lr.attempts.poll()
