@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-SRC = Path(__file__).resolve().parents[1] / "extern" / "sm64-port" / "levels"
+SRC = Path("/home/yezus/agent/extern/sm64-port/levels")
 LEVELS = {6: "castle_inside", 9: "bob", 16: "castle_grounds", 26: "castle_courtyard"}
 AIR, GROUP, KNOCK = 0x080, 0x1C0, 0x20000
 FALLS = (0x0100088C, 0x010008A1, 0x0300088E, 0x010008A2)

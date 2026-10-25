@@ -27,6 +27,9 @@ First launch (17:47, 44a948d) crashed before reading data: in the launch snapsho
 tracked files), so `scripts/lab.py launch` does not link it to the main `runs/`, and the relative pilot path was empty.
 Commands under `scripts/lab.py launch` must name `runs/` paths absolutely.
 
+Second launch (17:48, 4899414) crashed the same way: `extern/sm64-port` is a submodule the snapshot does not check out,
+so the level meshes were missing. `scripts/landings.py` now reads them from the main checkout (static game data).
+
 ## What is frozen
 
 `scripts/landings.py` `RULES`, committed at 25b1beb with tests written from the falsifiers (13 tests; each of five injected
