@@ -3,6 +3,13 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 20:47: Astra round 18 on the Bloodborne test folded (runs/s5/GAME.md 20:47)
+Objective = expected gains minus harm plus goal progress plus a diminishing exploration value; effects learned by an
+action-conditioned head from actual-vs-shuffled press advantage on camera-compensated world change, with XP chunks as the causal
+evidence; the native respawn is a compliant practice reset with attempt-level credit ending at death and restored health never
+counted; the learning run pre-registers ONE primary (visible-target reach, +15 points, sample size from r5's variability), fixed
+versions, parent and shuffled-goal controls on matched and independent seeds, thinker on/off, stop at two hours. Odds 35% / 15%.
+
 ## 2026-10-24 20:47: THE BISECTION: model and planner are sound; the live goal encoding and the terminal cost flattened the cost (B)
 1,000 held-out windows, the live planner exactly (chunked CEM, 512 candidates, cost on the non-viewpoint latent); rank = share
 of candidates with lower imagined cost than the chunk that was actually executed (chance 0.5). v2 gate_0046957, goal = the ACTUAL
