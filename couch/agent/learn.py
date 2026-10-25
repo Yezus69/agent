@@ -521,7 +521,7 @@ class Agent:
                 return
             self.planning = True
             self.pmodel = Model(**self.model.cfg).to(self.dev).eval()
-            self.pstream = torch.cuda.Stream(self.dev) if self.dev.type == "cuda" else None
+            self.pstream = torch.cuda.Stream(self.dev) if self.dev.type == "cuda" and os.environ.get("JEPA_PSTREAM", "1") != "0" else None
             self.planner = threading.Thread(target=self.plan_loop, daemon=True)
         self.planner.start()
 
@@ -564,6 +564,8 @@ class Agent:
                     done.append((idx, best, tk))
                 if cs is not None:
                     cs.synchronize()
+                    for _, best, _ in done:
+                        best.record_stream(torch.cuda.current_stream(self.dev))
                 with self.lock:
                     for idx, best, tk in done:
                         self.plans[idx, :best.shape[1]], self.ptick[idx], self.plen[idx] = best, tk, best.shape[1]
