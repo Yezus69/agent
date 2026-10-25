@@ -89,7 +89,7 @@ class Policy(nn.Module):
 
 
 @torch.no_grad()
-def cem(model, z, a, goal, K, k, S=300, E=30, iters=10, gen=None, prior=PRIOR, mix=0.5, space=None, chunk=False, lo=2, hi=25, roll=None, trace=None, reach=False):
+def cem(model, z, a, goal, K, k, S=300, E=30, iters=10, gen=None, prior=PRIOR, mix=0.5, space=None, chunk=False, lo=2, hi=25, roll=None, trace=None, reach=False, harm=None, info=None):
     N, dev, T = len(z), z.device, K * k
     kv = model.prefix(z[:, :-1], a[:, :z.shape[1] - 1]) if z.shape[1] > 1 and roll is None else None
     ps = prior[:25].to(dev).expand(N, T, 25).clone()
@@ -107,9 +107,16 @@ def cem(model, z, a, goal, K, k, S=300, E=30, iters=10, gen=None, prior=PRIOR, m
             st = st.gather(2, torch.where(first, t, 0).cummax(2).values)
         bt = (torch.rand(N, S, T, 8, device=dev, generator=gen) < pb[:, None]).long()
         cand = torch.cat([st[..., None], bt], -1)
-        zl = (roll(padvec(cand)) if roll is not None else model.imagine(z, a, padvec(cand).reshape(N, S, K, k * TICK), kv)[:, :, slice(None) if reach else -1]).float()
+        zs = roll(padvec(cand)) if roll is not None else model.imagine(z, a, padvec(cand).reshape(N, S, K, k * TICK), kv)
+        zl = (zs if roll is not None or reach else zs[:, :, -1]).float()
         cost = ((zl if space is None else space(zl)) - goal[:, None, None].float() if reach else (zl if space is None else space(zl)) - goal[:, None].float()).pow(2).sum(-1)
         cost = cost.amin(-1) if reach else cost
+        if harm is not None:
+            hz = harm(zs.float())
+            lo_, hi_ = cost.amin(1, keepdim=True), cost.amax(1, keepdim=True)
+            cost = (cost - lo_) / (hi_ - lo_).clamp_min(1e-6) + hz
+            if info is not None:
+                info["harm"] = hz
         if trace is not None:
             trace.append(cost)
         v, i = cost.topk(E, largest=False)

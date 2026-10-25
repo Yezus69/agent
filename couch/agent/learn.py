@@ -11,7 +11,7 @@ import torch.nn.functional as F
 
 from couch.agent.motor import Chunks
 from couch.agent.policy import PRIOR, Pad, Policy, cem
-from couch.agent.wm import FACT, NEUTRAL, SLOW, Feed, Model, blocks, padvec
+from couch.agent.wm import EV as EVN, FACT, NEUTRAL, SLOW, Feed, Model, blocks, padvec
 
 COUNTERS = ("coins", "stars", "lives", "health")
 ERRCTX = 32
@@ -149,7 +149,7 @@ class Learner:
         return lr
 
 
-MOMENT = (-20, -10, 0, 10, 20)
+MOMENT, HIST = (-20, -10, 0, 10, 20), 150
 GOALCTX, FAST = tuple(range(-SLOW + 1, 1)), (-20, -15, -10, -5, 0)
 
 
@@ -176,7 +176,8 @@ def calibrate(model, feed, n=1024, rate=0.05, amp=None, split="held"):
     lag = {f"lag{L}_rate": round(float(((model.place(z[:, 20 - L]) - m).pow(2).mean(-1) < tau).float().mean()), 4) for L in (10, 20)}
     sep = self_rate > 0.5
     k = 10.0 / max(tau, 1e-6)
-    return {"a": -k, "b": k * tau, "level": 1.01, "tau_level": 0.5, "tau": tau, "random_pair_rate": rate, "same_moment_rate": round(self_rate, 4), "separable": sep, "pairs": int(ok.sum())} | lag | {
+    harm = harmcal(model, feed, amp, split)
+    return harm | {"a": -k, "b": k * tau, "level": 1.01, "tau_level": 0.5, "tau": tau, "random_pair_rate": rate, "same_moment_rate": round(self_rate, 4), "separable": sep, "pairs": int(ok.sum())} | lag | {
             "rule": "diagnostic only: p(hit) >= tau_level where at most 5% of held-out random frame-vs-moment pairs (same store, different body) are hits; level > 1 so no goal ends on hit (live, short-lag and other-body goals read as hits at once); lagN_rate = own frame N ticks before the moment's centre judged a hit"}
 
 
@@ -192,6 +193,51 @@ def light_frames(rec, v):
     while len(rec.cache) > 512:
         rec.cache.popitem(last=False)
     return out
+
+
+HARM = ("lives", "term")
+
+
+@torch.no_grad()
+def harmcal(model, feed, amp=None, split="held", n=2000, cap=600, seed=0):
+    from couch.agent.wm import EV
+    H, rng, dev = model.ctx, np.random.default_rng(seed), next(model.parameters()).device
+    L = H + 1
+    pos = []
+    for si, run in enumerate(feed.ar.runs):
+        feed.evb(si, 0, 0, 1)
+        ev = feed.evs[si]
+        for b in feed.ar.bodies[split][si]:
+            rows = np.flatnonzero(run.term[:run.R, b]) + 1
+            if len(ev):
+                rows = np.r_[rows, np.flatnonzero((np.asarray(ev[:min(run.R, len(ev)), b]) & 1) > 0)]
+            for r in rows:
+                t0 = int(r) - int(rng.integers(0, 5)) - H
+                if t0 >= 0 and t0 + L <= run.R and run.send[t0, b] >= t0 + L - 1:
+                    pos.append((si, t0, int(b)))
+    if len(pos) < 20:
+        return {"harm_op": float("inf"), "harm_positives": len(pos)}
+    pos = [pos[i] for i in rng.permutation(len(pos))[:cap]]
+    try:
+        neg = feed.keys(len(pos), L, split, np.zeros(len(pos), bool))
+    except ValueError:
+        return {"harm_op": float("inf"), "harm_positives": len(pos)}
+    j = [EV.index(h) for h in HARM]
+
+    def score(keys):
+        out = []
+        for i in range(0, len(keys), 32):
+            x = feed.read(np.asarray(keys[i:i + 32], np.int64), L)
+            tok, pad = x["tokens"].to(dev), x["pad"].to(dev)
+            with (amp() if amp else torch.autocast(dev.type, torch.bfloat16, enabled=dev.type == "cuda")):
+                pr = torch.sigmoid(model.event(model.predict(model.encode(tok)[:, :-1], padvec(pad[:, :-1]))[:, -1].float()).float())
+            out.append(pr[..., j, 0].amax(-1).cpu())
+        return torch.cat(out)
+
+    pp, pn = score(pos), score(neg)
+    op = float(pp.median())
+    return {"harm_op": op, "harm_positives": len(pos), "harm_pos_median": round(op, 5), "harm_neg_median": round(float(pn.median()), 5), "harm_neg_above_op": round(float((pn >= op).float().mean()), 4),
+            "harm_rule": "harm_op = the median predicted lives-drop/terminal-within-5-ticks probability on held-out states 1-5 ticks before a stable lives drop or a terminal transition; the planner pays p/harm_op (1 = a typical pre-death state) on top of the goal cost normalised to [0, 1] across candidates"}
 
 
 def ten(x, dev):
@@ -226,6 +272,7 @@ class Agent:
         self.tok, self.gframes, self.gframe, self.recall, self.rmode, self.rlast = None, {}, [None] * n, None, "off", 0.0
         self.rstat = {"replans": 0, "subgoal_replans": 0, "ticks_to_goal": [], "goals": {}}
         self.goalkind, self.cost = os.environ.get("JEPA_GOAL", "frame"), os.environ.get("JEPA_COST", "reach")
+        self.harm, self.hstat = os.environ.get("JEPA_HARM", "off") == "on", []
         self.chunks, self.xp, self.pstream = Chunks(n, FACT, int(time.time()) % 2 ** 31), np.zeros(n, bool), None
         self.amp = lambda: torch.autocast(self.dev.type, torch.bfloat16, enabled=self.dev.type == "cuda")
 
@@ -310,6 +357,14 @@ class Agent:
         d = (self.model.place(ten(z, self.dev).float()) - ten(goal, self.dev).float()[:, :self.gdim]).pow(2).mean(-1)
         return torch.sigmoid(self.hitp["a"] * d + self.hitp["b"])
 
+    def harmfn(self):
+        op = self.hitp.get("harm_op", float("inf"))
+        if not self.harm or not np.isfinite(op):
+            return None
+        j = [EVN.index(h) for h in HARM]
+        md = self.pmodel
+        return lambda zs: torch.sigmoid(md.event(zs).float())[..., j, 0].amax(-1).amax(-1) / op
+
     def plan_start(self):
         with self.lock:
             if self.planner is not None:
@@ -347,7 +402,10 @@ class Agent:
                     with (torch.cuda.stream(cs) if cs is not None else contextlib.nullcontext()), self.amp():
                         if kind == "fast":
                             ac = padvec(torch.cat([a[:, 1:], a[:, -1:]], 1))
-                            best, _, _ = cem(self.pmodel, zc, ac, g[:, :self.gdim], self.horizon, 1, S=S, E=E, iters=it, prior=self.prior, space=self.pmodel.place, chunk=self.chunk, reach=self.cost == "reach")
+                            hinfo = {}
+                            best, _, _ = cem(self.pmodel, zc, ac, g[:, :self.gdim], self.horizon, 1, S=S, E=E, iters=it, prior=self.prior, space=self.pmodel.place, chunk=self.chunk, reach=self.cost == "reach", harm=self.harmfn(), info=hinfo)
+                            if "harm" in hinfo:
+                                self.hstat = (self.hstat + [float(hinfo["harm"].mean()), float(hinfo["harm"].amin(1).mean())])[-200:]
                         else:
                             s0 = self.pmodel.slowstate(zc[:, -SLOW:], torch.cat([a[:, -SLOW + 1:], a[:, -1:]], 1))[:, 0]
                             sl = self.pmodel.slow
@@ -507,7 +565,8 @@ class Agent:
             out = {"err_mean": num(e.mean()) if len(e) else None, "err_p50": num(np.percentile(e, 50)) if len(e) else None, "err_p99": num(np.percentile(e, 99)) if len(e) else None,
                    "plan_age_p50": num(np.percentile(age, 50)) if len(age) else None, "plan_age_p99": num(np.percentile(age, 99)) if len(age) else None,
                    "replans_per_s": num(sum(x[2] for x in pt) / max(1.0, min(60.0, time.time() - pt[0][0] + 1.0 / self.hz))) if pt else 0.0, "plan_ms_p99": num(1000 * np.percentile([x[1] for x in pt], 99)) if pt else None, "plans": int(self.nplan),
-                   "level": float(self.level), "running": bool(self.alive), "planning": bool(self.planning)}
+                   "level": float(self.level), "running": bool(self.alive), "planning": bool(self.planning),
+                   "harm": bool(self.harm and np.isfinite(self.hitp.get("harm_op", float("inf")))), "harm_cost_mean": num(np.mean(self.hstat[0::2])) if self.hstat else None, "harm_cost_best_mean": num(np.mean(self.hstat[1::2])) if self.hstat else None}
         if self.rmode != "off":
             tt = self.rstat["ticks_to_goal"]
             out |= {"recall": self.rmode, "recall_replans": self.rstat["replans"], "recall_subgoal_replans": self.rstat["subgoal_replans"],
