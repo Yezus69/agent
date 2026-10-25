@@ -42,6 +42,8 @@ Prior art leans toward C:
 **C2a. Ceiling** (kind: learning; needs the owner's yes to open question (a), the H1 diagnostic exception). The C2 learner is
 paid by C0's telemetry outcome (the oracle).
 - Arms: the oracle; an oracle-shuffled arm (the same outcomes, permuted across attempts); frozen `f5_dyn`.
+- `f5_dyn` runs on `core` through `couch/agent/hands.py`, its thinker-off live path restored on 10-25 (D013): the distilled
+  pointer's screen goals, the Dyn planner, and random chunks when idle. It is checked against the 10-23 audit before any arm runs.
 - The oracle arm's weights are quarantined: never a baseline, a parent or a result artefact.
 - If the oracle does not rise against both controls, and the instrument checks passed, the verdict is **C**. C1 and C2b then do
   not run.
@@ -65,9 +67,14 @@ For both C2a and C2b:
 - **Report beside it:** attempts, successes and deaths per body-hour, course entries (retention), and, in C2b, the sensor's
   precision against telemetry in each window (a falling precision means the learner is gaming its sensor). More successes per
   hour from more jumping is not a rise in per-attempt success.
-- **Size by power, clustered by body.** At 0.08 per attempt, a rise to 0.12 needs about 880 attempts per arm, or about 1,500 with
-  a body design effect of 1.7. That is about 35-40 body-hours per arm at about 42 attempts per body-hour, or 2-3 fleet-hours per
-  arm.
+- **Start from power-on** (owner, 10-25, D013). Bodies reach raised surfaces with their own controller: no delivery chain, no
+  thinker goals, no placement. Getting there is part of what the learner must improve.
+- **Size by power, clustered by body.** An attempt is a jump from land, scored by `scripts/landings.py` (R030). From power-on,
+  frozen `f5_dyn` lands on raised surfaces 0.0015 times per jump (5 of 3,391, about 850 jumps and 1.25 landings per body-hour,
+  audit23 re-scored), all after walking into the castle or BoB and none on the castle grounds. The pilot's sites gave 0.038.
+  - From power-on a 3x rise needs about 9,000 jumps per arm with a body design effect of 1.7 (about 10 body-hours).
+  - A 1.5x rise needs about 90,000 (about 100 body-hours).
+  - A card names the effect it is sized for.
 - **Thinker off.** No reading depends on it. The final frozen read includes one arm paced in real time on the real-time fleet,
   with latency (H5).
 - **The card names the update and the choice it changes**, and says what differs from x1K and from the pilot's try families.
@@ -87,6 +94,8 @@ For both C2a and C2b:
 - P(the C2a oracle rises 1.5x against both controls) = 0.35. Basis: x1K's near-oracle per-jump CI crossing 0, the pilot's equal
   families, and the 10-17 rule, offset by cf2's forced-row water ranking.
 - P(C2b rises, given that C2a rose) = 0.4. On-top sensors so far reached precision 0.13-0.56.
+- These were written for the pilot's sites. D013 starts C2 from power-on, where raised landings are 25 times rarer; each C2 card
+  states its own forecast for the effect it is sized for.
 
 ## Budget and rules for this window
 
