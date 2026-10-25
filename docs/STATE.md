@@ -3,6 +3,12 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 21:32: owner: no separate frozen test; the learning run launches as soon as the correctness checks pass (LOOP_ON.md 21:36)
+Phase B as a standalone is dropped (it would not push the agent and a weak offline value could read as nothing either way); its
+comparison lives inside the learning run as the frozen-parent and shuffled-outcome arms on the same seeds. V1-V5 remain as
+correctness checks; the Integrator launches on V5 passing, pre-registered in runs/s5/loopon/RUN.md, hourly reads in the game's
+own currency, kill at 2 h or on any fault.
+
 ## 2026-10-24 21:30: Astra round 20 folded (runs/s5/LOOP_ON.md 21:30): three phases; the small ON-vs-OFF test before any learning run
 Astra: 75% that the 20-body learning run as written was the wrong thing tonight (surrogate weights, unverified labels,
 occurrence heads double-counted along a plan, my door goals, unchecked arrival sensing, V blind to the goal and its payment).
