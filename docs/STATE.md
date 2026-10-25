@@ -3,6 +3,18 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 21:23: EVERYTHING KILLED (owner): the one thing never run is next, built once, verified before it runs
+Owner (21:15-21:20): "none of the code ever written, given infinite compute, will achieve a single star" — correct for the code
+as it stands, because the loop that turns the game's own objective into value and value into action was never switched on
+(designed 10-03, parked as the first-hit value today, built as the general objective at 20:30, switched off at 20:50).
+Decision: "kill everything first, then be absolutely sure that turning that link on will produce useful behaviour, progress
+within the game; run the one thing never run; bug free; no mistakes." Done: Runner E's r5 (six arms), Builder G's attempt
+plumbing (branch s5-judge, unmerged), Builder F's 13-store index (built: 5.33M nodes, 6.87M retrieval edges, 899 s; its
+held-out eval was cut), the pilot's hourly script: all stopped by PID; GPUs 0 and 1 idle; only the owner's vLLM runs. Next:
+the closed-loop spec (objective -> value -> action, with the thinker's goals), Astra's review of the spec, ONE build with a
+verification checklist (tests, offline checks that the value sees progress and the cost prefers progress, a one-body smoke
+with every signal path asserted), then the run with its kill pre-registered.
+
 ## 2026-10-24 21:10: Builder B's final report (s5-learner-b; summary of the day's learner)
 The learner of record: conv encoder over the stored tokens, a causal predictor over 150 ticks conditioned on the pad, SIGReg,
 inverse dynamics, a 16-dim viewpoint block on measured camera motion, event heads on stable own-HUD changes; v3 adds the
