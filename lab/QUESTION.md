@@ -1,8 +1,8 @@
 ---
 id: Q1
 rung: B0
-status: proposed
-opened: null
+status: open
+opened: 2026-10-25
 closes_by: 10 days after opening, or at the C2a verdict if it reads C, or at the C2b verdict
 ---
 

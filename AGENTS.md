@@ -1,14 +1,13 @@
 # Charter
 
-**Status: PROPOSED (2026-10-25), not yet ratified by the owner.** On 10-25 the owner set his three core rules plus H4-H6 and the
-pushback rule (D001, D002). The rest of this text is the agents' proposal, drawn from the forensic review
-(`runs/review_2026-10-25/REPORT.md`). It takes effect when he says "ratify charter", logged with
-`scripts/lab.py decide --ratify charter --who owner --quote "<his words>"`.
+**Status: RATIFIED by the owner on 2026-10-25 (D011; Q1 opened the same day, D012).** He set his three core rules plus H4-H6
+and the pushback rule (D001, D002). The rest was drafted from the forensic review (`runs/review_2026-10-25/REPORT.md`) and
+adopted with the ratification.
 
-It changes four of his earlier instructions. He accepts or strikes each one at ratification:
-1. The 10-21 first-window kill on the primary becomes an instrument check (protocol 4).
-2. "Purge failed ideas' data" (10-16) becomes never deleting evidence (protocol 7).
-3. Stars as the acceptance test become the ladder B0-B5.
+It replaced four of his earlier instructions:
+1. The 10-21 first-window kill on the primary became an instrument check (protocol 4).
+2. "Purge failed ideas' data" (10-16) became never deleting evidence (protocol 7).
+3. Stars as the acceptance test became the ladder B0-B5.
 4. Measurement rules now bind how the thinker-and-hands direction is tested; the direction itself is unchanged.
 
 Questions answered by the owner on 10-25:
@@ -16,7 +15,7 @@ Questions answered by the owner on 10-25:
 - (b) A detailed brief within H2 (D008).
 - (c) Thinker-written controllers: an unrestricted tool, not the agent's learning (D005, D009).
 
-After ratification only the owner changes this file. **At most one rule change per verdict** (protocol 9). Every change is
+Only the owner changes this file. **At most one rule change per verdict** (protocol 9). Every change is
 logged with `scripts/lab.py decide` and invalidates the experiment cards written under the old text. `CLAUDE.md` delegates here.
 
 ## The goal

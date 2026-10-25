@@ -8,8 +8,9 @@ covers why nothing learned, and `CATALOGUE.md` lists all 50 architectures. The l
 
 - No learned policy has taken a star. Learning from own experience worked only for frequent, self-sensed events (R001-R010).
   Every precise act at the Chain Chomp post came from authored code (R012, R013).
-- The protected question is Q1 (rung B0): what blocks learning a precise, object-relative act. It is proposed and waits for
-  the owner's ratification.
+- The charter was ratified on 10-25 (D011). The protected question Q1 (rung B0) is open since 10-25 (D012): can a learner here
+  improve a precise, object-relative act from its outcomes, and is the sense or the learner the block? Next: the C0
+  instrument cards.
 
 ## What exists and is measured (use it; do not rebuild it)
 
@@ -44,8 +45,8 @@ covers why nothing learned, and `CATALOGUE.md` lists all 50 architectures. The l
 - The three `scripts/lab.py` guard holes found after the hooks went live were fixed on 10-25, under the owner's D003. System
   notifications are no longer taken as his words. Moves and deletions of protected files are blocked. `git stash list` and
   `git stash show` are allowed.
-- Open questions (a)-(c) were answered on 10-25 (D004, D005, D006). Q1's C2a text still says it "needs the owner's yes"; D004
-  is that yes.
+- Open questions (a)-(c) were answered by the owner on 10-25 (D007-D010). Q1's C2a text says it "needs the owner's yes";
+  D004/D007 is that yes.
 
 ## Lessons with evidence (run `scripts/lab.py prior` before contradicting one)
 
