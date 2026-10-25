@@ -3,6 +3,15 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 21:04: the smartest local model that fits (owner: find it, don't repeat the old failures)
+The served model (Qwen3.6-35B-A3B-FP8 on GPU 2, 64 GB at 0.85 utilisation, 6 images per prompt) has only 3B active parameters:
+fast, shallow, and it failed event naming. Candidates that fit a 72 GB card at FP8 with vLLM 0.31 support: Qwen3.8-27B-FP8
+(dense 27B, vision, Apache 2.0, released 2026-08-14, 31 GB; rated the top open-weight vision model on Roboflow's October
+suite) and Gemma 4 31B (FP8 ~31 GB; Qwen3.6-27B beats it on Roboflow's image tasks). Qwen3.8-27B-FP8 is downloading to
+~/models; the test that matters is runs/s5/judge_local (attempt outcomes vs telemetry truth, baseline on the served model now).
+Swapping the served model is the owner's call (his server). Old failures to avoid: thin probes (full-context strips), worked
+examples in prompts (the model copies them), testing the VLM as a player, Gemma's serving quirks, the 6-image limit.
+
 ## 2026-10-24 21:01: v2 final gate (5 h, step 171,600) and the planner fix committed (B c087489); r5 launching
 v2 at its cap: XP executed-vs-shuffled AUC 0.84 / 0.77 / 0.61 at 10 / 20 / 50 ticks (50-tick still under 0.65), relation
 triplets 11.4% (within-scene 10.3%), coin rise fails by rule, terminal 49 events under the bar. The wiring fix (centre-frame
