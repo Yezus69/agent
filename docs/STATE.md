@@ -3,6 +3,16 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 20:44: the Bloodborne test (owner 20:30; runs/s5/GAME.md is the plan of record above STAR.md)
+The general learner must model what its presses cause, read its stakes off the screen, plan by predicted harm / gains / effects
+it can cause, practise at a reachable situation (the course start after death, like the lamp), with the thinker as the player.
+The trap: a day on place codes and return rates that a boss fight never needs, while choosing presses by consequences was never
+measured until 20:25 (the planner does not move toward a handed frame). Metrics from now: deaths/min, health lost/min, coins/min,
+effects caused/min, commanded visible targets reached, the star; on new seeds, frozen hourly checkpoints, a same-weights
+second-seed arm beside every number; learning = these curves moving over hours of own play vs a frozen copy. The planner's cost
+becomes the general objective (harm, gains, effects, the thinker's goal), overruling "observation targets only". Tonight: the
+bisection, then the first live learning run with the general objective, killed at 2 h if nothing moves beyond noise.
+
 ## 2026-10-24 20:25: first harness reads are null and at the noise floor; the planner does not steer even toward a route subgoal (Runner E r3/r4)
 r3 (same code, weights differ; 4 bodies x 10 min, frozen): castle-grounds goals from ~7,000 u away: door 0-3/34-42, enter
 0-1/37-43 in every arm including shuffled; door-distance change medians -759 to +337 u, all inside noise; 5-s returns v3
