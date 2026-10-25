@@ -118,7 +118,7 @@ def learn(a, env, run, cfg, buttons):
     from couch.agent.player import Commander, Notebook
     from couch.agent.replay import Tokens
     from couch.agent.s2 import S2, Local
-    dev, s2, route = torch.device(a.device), None, Route(run, a.envs)
+    dev, s2, route, judge = torch.device(a.device), None, Route(run, a.envs), None
     try:
         tokens = Tokens().to(dev)
         tokens.load_state_dict({k[7:]: v for k, v in torch.load(a.tokens, map_location="cpu", weights_only=False)["net"].items() if k.startswith("tokens.")})
@@ -142,8 +142,17 @@ def learn(a, env, run, cfg, buttons):
                 s2, models = S2(model=a.model, effort=a.effort, workers=a.envs + 2, timeout=120.0, log=str(run / "s2_raw.jsonl"), max_weekly=99, base=BASE, tier=a.tier or None, limit=a.inflight), ((a.model, a.weekly), (other, 99))
             thinker = Commander(s2, cfg["brief"].strip(), a.envs, Notebook(a.notebook or run / "notebook"), lib, env.frame_hw, every=a.every, gap=a.gap, effort=a.effort, reflect=a.reflect, hz=a.hz or 10.0, models=models,
                                 reflector=(a.reflector, 99) if a.thinker != "local" else None, lanes=[m for m in a.lanes.split(",") if m] if a.thinker != "local" else (), limit=a.horizon, buttons=buttons)
+        if a.judge != "none":
+            from couch.agent.attempts import INSTRUCT, Fake, Judge
+            (run / "judge").mkdir(parents=True, exist_ok=True)
+            sol = lambda m, tag: S2(model=m, effort=a.judge_effort, workers=4, limit=4, timeout=300.0, max_weekly=99, log=str(run / "judge" / f"{tag}_raw.jsonl"), instructions=INSTRUCT)
+            model = a.local_model if a.judge == "local" else a.judge_model if a.judge == "codex" else "fake"
+            prim = Local(url=a.local_url, model=a.local_model, log=str(run / "judge" / "local_raw.jsonl"), workers=4, timeout=120.0, instructions=INSTRUCT, temperature=0.2) if a.judge == "local" else sol(model, "judge") if a.judge == "codex" else Fake(3.0)
+            aud = None if not (a.sol_audit and a.sol_max) else Fake(6.0, seed=1) if a.judge == "fake" else sol(a.audit_model, "audit")
+            judge = Judge(prim, model, cap=a.judge_cap, random=a.judge_random, audit=aud, audit_model="fake_audit" if a.judge == "fake" else a.audit_model, audit_hour=a.sol_audit, audit_max=a.sol_max,
+                          weekly=a.weekly, effort=a.judge_effort, game=cfg["brief"].split("\n")[0].removeprefix("GAME: ").split(" (")[0], seed=a.seed)
         out = live(env, run, a.minutes, tokens, agent, Hud(a.reader, a.harm, a.envs, dev), foot, store, thinker, lib, seed=a.seed, film=a.film, hz=0.0 if a.rt else a.hz, watch=route, horizon=a.horizon, share=a.share,
-                   tick0=route.t, save=own, learn=not a.frozen, device=a.device, flow=flow)
+                   tick0=route.t, save=own, learn=not a.frozen, device=a.device, flow=flow, judge=judge)
         if thinker is not None:
             earlier = json.loads((run / "answers.json").read_text()) if (run / "answers.json").exists() else []
             json.dump(earlier + thinker.answers, open(run / "answers.json", "w"), default=str)
@@ -156,6 +165,8 @@ def learn(a, env, run, cfg, buttons):
         env.close()
         if s2 is not None:
             s2.close()
+        if judge is not None:
+            judge.close(0.0)
 
 
 def s4_arms(a, run):
@@ -277,6 +288,14 @@ def main():
     ap.add_argument("--horizon", type=int, default=600, help="the longest goal deadline in ticks")
     ap.add_argument("--every", type=int, default=300, help="ticks before a body whose thinker answer was 'explore' is asked again")
     ap.add_argument("--gap", type=int, default=50, help="ticks between thinker answers for one body")
+    ap.add_argument("--judge", default="local", choices=("none", "local", "codex", "fake"), help="learner mode: the attempt judge (couch/agent/attempts.Judge): every finished attempt of a goal's try field is written to <run>/attempts.jsonl; a judged sample is answered success / partial / fail / abstain by the local vLLM (--local-url, --local-model), a Codex model (--judge-model) or a fake client (tests, smokes; no calls), asynchronously, never a gate")
+    ap.add_argument("--judge-model", default="gpt-6.1-sol", help="the Codex model with --judge codex")
+    ap.add_argument("--judge-cap", type=int, default=200, help="at most this many judged attempts per hour")
+    ap.add_argument("--judge-random", type=int, default=150, help="of --judge-cap, the content-independent random sample per hour (the primary rate is computed from it); the rest goes to near-band and sense-flagged attempts")
+    ap.add_argument("--judge-effort", default="medium", help="reasoning effort of Codex judge and audit calls")
+    ap.add_argument("--sol-audit", type=int, default=20, help="per hour, a random sample of judged attempts also judged by --audit-model (field 'audit' beside the primary judgement); 0 = off")
+    ap.add_argument("--sol-max", type=int, default=200, help="at most this many audit calls in a run")
+    ap.add_argument("--audit-model", default="gpt-6.1-sol")
     ap.add_argument("--goal-sets", default="", help="comma-separated goal-set JSON files or directories (runs/s5/goals): the thinker's goal library instead of the run's own keyframes")
     ap.add_argument("--runs-root", default="/home/yezus/agent", help="the directory relative run paths in goal sets resolve against")
     ap.add_argument("--harm", default="/home/yezus/agent/runs/s5/harm/harm_clean.pt", help="the clean health band reader (runs/s5/harm/harm.py)")

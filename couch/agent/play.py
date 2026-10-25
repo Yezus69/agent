@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 import torch
 
+from couch.agent.attempts import Attempts, number as att_number
 from couch.agent.chain import EX, EY
 from couch.agent.motor import ACK, ATTEMPT_OK, BACK, DEALT, DEATH, ENTRY, EXIT, FADE, HIT, MILESTONE, THUMB
 from couch.agent.novelty import jpeg
@@ -1185,8 +1186,8 @@ class Tries:
         ticks = [int(round(math.exp(self.rng.uniform(math.log(lo), math.log(hi))))) for lo, hi in rng]
         p = f.get("point")
         self.pt[i] = (p[0] * self.hw[1] / 1000, p[1] * self.hw[0] / 1000) if isinstance(p, list) and len(p) == 2 else (np.nan, np.nan)
-        self.count[(i, goal)] += 1
-        a = self.count[(i, goal)]
+        self.count[goal] += 1
+        a = self.count[goal]
         self.on[i] = {"segs": segs, "ticks": ticks, "pos": 0}
         params = {"ticks": ticks, "point": None if np.isnan(self.pt[i]).any() else [round(float(x), 1) for x in self.pt[i]]}
         self.open.append({"body": i, "goal": goal, "attempt": a, "tick": tick, "len": sum(ticks), "params": params, "frames": list(self.ring[i]), "until": tick + sum(ticks) + self.post})
@@ -1217,12 +1218,15 @@ class Tries:
             if tick >= o["until"]:
                 self.save(o)
 
+    def clip(self, goal, body, attempt):
+        return self.root / f"{''.join(c if c.isalnum() else '_' for c in str(goal))[:60]}_b{body}_a{attempt:04d}.npz"
+
     def save(self, o):
         self.open.remove(o)
         fr = o.pop("frames")
         e = np.array([x[3] for x in fr if x[0] >= o["tick"]], np.float32)
         o["surprise"] = float(np.nanmax(e)) if np.isfinite(e).any() else None
-        o["file"] = str(self.root / f"{''.join(c if c.isalnum() else '_' for c in str(o['goal']))[:60]}_b{o['body']}_a{o['attempt']:04d}.npz")
+        o["file"] = str(self.clip(o["goal"], o["body"], o["attempt"]))
         jp = [x[1] for x in fr]
         dump(Path(o["file"]), tick=np.array([x[0] for x in fr], np.int64), jpg=np.frombuffer(b"".join(jp), np.uint8), off=np.cumsum([0] + [len(x) for x in jp]),
              pad=np.array([x[2] for x in fr], np.int8).reshape(len(fr), -1), err=np.array([x[3] for x in fr], np.float32), meta=np.array(json.dumps({k: v for k, v in o.items() if k != "file"})))
@@ -1273,7 +1277,7 @@ def rowof(store, body, tick):
     return int(j[0]) if len(j) else None
 
 
-def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=None, library=None, seed=0, film=4, hz=0.0, watch=None, horizon=600, share=0.5, tick0=0, save=None, snap=10.0, learn=True, device="cuda", flow=None, hour=3600.0):
+def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=None, library=None, seed=0, film=4, hz=0.0, watch=None, horizon=600, share=0.5, tick0=0, save=None, snap=10.0, learn=True, device="cuda", flow=None, hour=3600.0, judge=None):
     run, dev, n = Path(run), torch.device(device), env.n
     run.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(seed)
@@ -1297,6 +1301,8 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
     cpos = int((run / "commands.pos").read_text()) if (run / "commands.pos").exists() else 0
     tick, base, pend, late_by = tick0, store.rows if store is not None else 0, collections.deque(), getattr(hud, "back", 0)
     tries, feet, hist2, errn, tmade = Tries(run, n, names, env.factors, env.frame_hw, seed), None, np.tile(start, (2, n, 1)), np.full(n, np.nan, np.float32), time.time()
+    att = Attempts(run, n, base, tick0, late_by, judge, hz or 10.0)
+    tries.count.update(att_number(run))
 
     def jlog(name, r):
         with open(run / name, "a") as fh:
@@ -1307,6 +1313,7 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
         stats["end_" + why] += 1
         if thinker is not None and hasattr(thinker, "ended"):
             thinker.ended(int(i), gid[i], gname[i], why, int(tick - gat[i]), tick, int(gdl[i]))
+        att.cut(i, why)
         left[i], gid[i] = 0, None
         goal[i] = 0
         tries.set(i, None)
@@ -1384,12 +1391,13 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
                 gp = np.stack([x if x is not None else np.tile(np.r_[env.factors[0] // 2, np.zeros(len(env.factors) - 1, np.int64)], (k, 1)) for x in gp])
                 args.append(torch.as_tensor(gp if moment else gp[:, 0], device=dev))
             gv = agent.encode_goal(*args)
-        for (i, c, _, ref), v in zip(todo, gv):
+        for (i, c, fs, ref), v in zip(todo, gv):
             if gid[i] is not None:
                 end(i, "replaced")
             goal[i], left[i], gid[i], gat[i] = v, max(1, min(int(c.get("deadline", horizon)), horizon)), str(c.get("id", c["goal"])), tick
             gdl[i], gname[i], gsrc[i] = int(left[i]), str(c.get("name", "")), str(c.get("source", "file"))
             tries.set(i, c.get("try"))
+            att.goal(i, gid[i], gname[i], c.get("note") or (ref.get("note") if isinstance(ref, dict) else None) or (c.get("try") or {}).get("note"), fs[offsets.index(0)] if 0 in offsets else fs[len(fs) // 2])
             stats["commands"] += 1
             jlog("goals.jsonl", {"kind": "command", "body": int(i), "tick": tick, "goal": gid[i], "ref": ref, "name": gname[i], "deadline": int(gdl[i]), "source": gsrc[i]} | {k: c[k] for k in ("shown", "trial", "asked", "from", "target", "try") if k in c})
             if store is not None:
@@ -1409,6 +1417,8 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
     if learn and hasattr(agent, "start"):
         agent.live_store = store
         agent.start()
+    if judge is not None:
+        judge.start(run)
     try:
         while time.time() - t0 < minutes * 60 and not (run / "STOP").exists():
             if watch is not None: watch(env.telem(), d, (left > 0).cpu().numpy(), aim, None)
@@ -1424,6 +1434,7 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
             tok = tokens.encode(patches)
             th = thumbs(fr)
             hv, meter, count, died = hud(frames, fr, tok, d)
+            att.sense(tick, d, died, meter)
             hvt = torch.as_tensor(hv, device=dev)
             prev = torch.where(dm[:, None], st, torch.as_tensor(exe, device=dev))
             if row is not None:
@@ -1450,7 +1461,7 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
                 dist = agent.act(h, z, goal, left)
                 act = dist.sample()
                 logp = dist.log_prob(act)
-                xp = tries.busy()
+                xp = own = tries.busy()
                 for i in np.flatnonzero(xp):
                     act[i] = torch.as_tensor(tries.pad(i, feet[i] if feet is not None else None), device=dev)
                 axp = getattr(agent, "xp", None)
@@ -1478,10 +1489,11 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
             sim = p.float().clamp(0, 1).cpu().numpy()
             for i in np.flatnonzero((cmd & fam).cpu().numpy() & ~tries.busy() & (rng.random(n) < tries.rate(sim, hz or 10.0))):
                 a, params = tries.start(i, tick, gid[i])
+                att.begin(i, tick, gid[i], a, sim[i], tries.clip(gid[i], i, a), sum(params["ticks"]))
                 jlog("goals.jsonl", {"kind": "try", "body": int(i), "tick": tick, "goal": gid[i], "attempt": a, "params": params, "p": round(float(p[i]), 4)})
                 jlog("experiments.jsonl", {"kind": "xp", "tick": tick + 1, "env": int(i), "len": sum(params["ticks"]), "goal": gid[i], "attempt": a, "params": params})
                 stats["tries"] += 1
-            reached = matched & ~fam
+            reached, held = matched & ~fam, cmd.cpu().numpy()
             left -= cmd.long()
             for i in np.flatnonzero(reached.cpu().numpy()):
                 end(i, "reached", p[i])
@@ -1540,6 +1552,7 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
                 row = {"tok": tok.cpu().numpy(), "foot": ft, "y": np.full((n, 4, 2), np.inf, np.float16), "flag": (d * 1 | cuts * 2 | undated * 4).astype(np.uint8), "count": count, "tick": np.full(n, tick), "ev": np.zeros(n, np.uint8),
                        "meter": meter, "ms": np.zeros(n, np.uint8), "thumb": th.cpu().numpy(), "hud": hv, "prob": logp.float().cpu().numpy(), "err": errn.astype(np.float16), "sampled": pads.copy(),
                        "ack": np.array([(0, x, c, t_act, s) for x, c, s in zip(late, seen, seq)], ACK)}
+            att.step(tick, own, tries.busy(), pads, errn, ft if foot is not None else None, hv, sim, held, gid)
             exe = pads
             tick += 1
             if hz:
@@ -1559,7 +1572,7 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
                     r |= {"game_" + k: v - game.get(k, v) for k, v in now.items()}
                     game = now
                 r |= (env.deadline_stats() if hasattr(env, "deadline_stats") else {}) | ({"store_rows": store.rows} if store is not None else {})
-                r |= (agent.stats() if hasattr(agent, "stats") else {}) | (thinker.stats() if thinker is not None and hasattr(thinker, "stats") else {})
+                r |= (agent.stats() if hasattr(agent, "stats") else {}) | (thinker.stats() if thinker is not None and hasattr(thinker, "stats") else {}) | att.stats() | (judge.stats() if judge is not None else {})
                 ftp, rtl, stats, lat = [], [], collections.Counter(), collections.defaultdict(list)
                 log(run, r)
                 (run / "commands.pos").write_text(str(cpos))
@@ -1586,6 +1599,9 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
         for o in list(tries.open):
             tries.save(o)
         tries.manifest(tick)
+        att.flush(tick)
+        if judge is not None:
+            judge.close()
         for i in range(n):
             if gid[i] is not None:
                 end(i, "censored")
