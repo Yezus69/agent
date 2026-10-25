@@ -6,13 +6,12 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.path.insert(1, "/home/yezus/agent/runs/s5/learner/eval")
-from common import STORES, telem
 from couch.agent.archive import Archive
 from couch.agent.learn import GAMMA, Value, hudfeat
 from couch.agent.ledger import GOAL, LABELS, LIFE_DOWN, RATE, name
-from couch.agent.policy import PRIOR, cem
 from couch.agent.wm import NEUTRAL, Model, padvec
+sys.path.insert(1, "/home/yezus/agent/runs/s5/learner/eval")
+from common import STORES, telem
 
 DEV = torch.device(sys.argv[1] if len(sys.argv) > 1 else "cuda:0")
 OUT = Path("/home/yezus/agent/runs/s5/loopon")
@@ -108,7 +107,10 @@ def v2(models, rng):
         prim = S[:, 3] + gret
         out[tag] = {"primary_ledger_return_with_hindsight_goal_scene_and_survival_matched": auc_pairs(vg[alive], prim[alive], lvl[alive], body[alive], np.random.default_rng(1)),
                     "counter_return_no_goal_scene_and_survival_matched": auc_pairs(v0[alive], S[alive, 3], lvl[alive], body[alive], np.random.default_rng(2)),
-                    "counter_return_no_goal_scene_matched_deaths_included": auc_pairs(v0, S[:, 3], lvl, body, np.random.default_rng(3))}
+                    "counter_return_no_goal_scene_matched_deaths_included": auc_pairs(v0, S[:, 3], lvl, body, np.random.default_rng(3)),
+                    "exploratory_pickups_only_vs_zero_survival_matched": auc_pairs(v0[alive & (S[:, 3] >= 0)], S[alive & (S[:, 3] >= 0), 3], lvl[alive & (S[:, 3] >= 0)], body[alive & (S[:, 3] >= 0)], np.random.default_rng(5)),
+                    "exploratory_losses_only_vs_zero_deaths_included": auc_pairs(v0[S[:, 3] <= 0], S[S[:, 3] <= 0, 3], lvl[S[:, 3] <= 0], body[S[:, 3] <= 0], np.random.default_rng(6)),
+                    "returns": {"positive": int((S[:, 3] > 0).sum()), "negative": int((S[:, 3] < 0).sum()), "negative_alive": int(((S[:, 3] < 0) & alive).sum())}}
         out[tag]["goal_progress_reach_vs_foreign_same_state"] = {"own_goal_mean_v": round(float(vg[kind & reach].mean()), 5), "foreign_goal_mean_v": round(float(vg[~kind].mean()), 5)}
     out["n_states"] = int(len(S))
     out["died_share"] = round(float(died.mean()), 4)
@@ -217,6 +219,9 @@ def main():
     models = {"on": load(OUT / "phase_a/on/ckpt.pt"), "shuffled": load(OUT / "phase_a/shuffled/ckpt.pt")}
     res = {"v2": v2(models, rng)}
     print(json.dumps(res["v2"], indent=1), flush=True)
+    if len(sys.argv) > 2:
+        (OUT / "v2_explore.json").write_text(json.dumps(res, indent=1))
+        return
     res["v3"] = v3(models, rng)
     print(json.dumps(res["v3"], indent=1), flush=True)
     res["v4_c_only"] = conly(models, rng)

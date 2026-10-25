@@ -10,6 +10,15 @@ Historical "Do not revisit" wording applies to the failed setup; it is not an ow
 Use READ_FIRST.md: revisiting requires a materially changed mechanism, conditions or evidence, not a new name.
 
 ## Latest controlled verdict
+- **The objective -> value -> action link, verified before launch (10-24 21:30-22:50, runs/s5/loopon/VERIFY.md, branch s5-loopon; no run)** —
+  ledger from the agent's own HUD reader passes the archive-wide audit only with derived rules (lives 0.963 / 0.981 vs 210 telemetry deaths
+  when a change needs a sensed fade or a 300-row hold; coins 39/40 by eye with presence/cap/reset rules; stars 0 false; clean band reader
+  0.72 / 0.23, excluded). V (10-step TD, gamma 0.999, hindsight goals) learns death (pre-death states 0.82 vs shuffled 0.32) but not coins
+  (survival-matched counter return 0.415 vs shuffled 0.758); the planner objective separates bad states, not bad actions (held-out XP
+  chunks, 100-tick outcomes: executed 0.720 = action-shuffled 0.716; only 16 of 12,947 held-out chunks have any counter event within 25
+  ticks); C-only chunks move it 1.37x more than walking; Recall arrival keeps precision >= 0.8 at the live base rate only at <= 20 graph
+  ticks (recall 0.2%). Valid negative for "switch the link on" with these labels and this latent at this event density; the open causes
+  are event supply (counter events per experiment chunk) and a camera-sensitive latent, not the plumbing (all paths traced and tested).
 - **Own-experience map, offline gate M-1** (10-24 07:10, runs/s5/map/M1.md, branch s5-map, map built from run42's 198,680 frames, held out run45+46: 80 bodies, 39 body-h) —
   fails every pooled bar: per-visit precision 0.54 [0.51, 0.57] at recall 0.65 (bar 0.95 at 0.5), merged nodes 19.7% at build (bar 5%), path-time Spearman 0.41
   (bar 0.7); shuffled map at chance (0.011). Course alone (34 bodies, 9.1 body-h): per-visit precision 0.886 [0.871, 0.903] at recall 0.72, build-time merged

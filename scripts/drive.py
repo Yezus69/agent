@@ -161,7 +161,7 @@ def learn(a, env, run, cfg, buttons):
                           weekly=a.weekly, effort=a.judge_effort, game=cfg["brief"].split("\n")[0].removeprefix("GAME: ").split(" (")[0], seed=a.seed)
         out = live(env, run, a.minutes, tokens, agent, Hud(a.reader, a.harm, a.envs, dev), foot, store, thinker, lib, seed=a.seed, film=a.film, hz=0.0 if a.rt else a.hz, watch=route, horizon=a.horizon, share=a.share,
                    tick0=route.t, save=own, learn=not a.frozen, device=a.device, flow=flow, judge=judge, arrive=a.arrive)
-        if thinker is not None:
+        if thinker is not None and hasattr(thinker, "answers"):
             earlier = json.loads((run / "answers.json").read_text()) if (run / "answers.json").exists() else []
             json.dump(earlier + thinker.answers, open(run / "answers.json", "w"), default=str)
         res = out | ({"deadline": env.deadline_stats()} if a.rt else {}) | {"learner": a.learner, "frozen": bool(a.frozen), "stars": route.stars.tolist(), "star_events": route.events}

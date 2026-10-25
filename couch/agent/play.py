@@ -706,7 +706,7 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
                     recent[i].clear()
                 if tick % 10 == 0:
                     recent[i].append((tick, jp[i]))
-            if thinker is not None and tick % 10 == 0:
+            if thinker is not None and hasattr(thinker, "offer") and tick % 10 == 0:
                 thinker.offer(jp)
             for i in np.flatnonzero(d | ((tick % PIECE == 0) & (tick > tick0))):
                 rec.close(i, {"ticks": int(tick), "piece": True})

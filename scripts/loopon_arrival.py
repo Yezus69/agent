@@ -7,10 +7,10 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.path.insert(1, "/home/yezus/agent/runs/s5/learner/eval")
-from common import STORES, telem
 from couch.agent.archive import Archive
 from couch.agent.recall import INF, Recall
+sys.path.insert(1, "/home/yezus/agent/runs/s5/learner/eval")
+from common import STORES, telem
 
 OUT = Path("/home/yezus/agent/runs/s5/loopon")
 DEV = torch.device(sys.argv[1] if len(sys.argv) > 1 else "cuda:0")
