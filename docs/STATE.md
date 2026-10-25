@@ -3,6 +3,12 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 20:55: r5 held on an uncommitted fix; both GPUs free; v3 and v3b ended at their cap
+B's 46aa34e cannot plan (learn.py passes reach= to a cem() that the committed policy.py lacks; the fix sits uncommitted in B's
+worktree), caught by E's pre-launch check; B told to commit and smoke first. v3/v3b ended at ~step 52,600 (gate reports pending).
+r5 (8 bodies x 15 min, five arms incl. a same-weights second seed, seeds 601/602, door goals and 5-s lag, real and shuffled)
+is staged to run all at once on GPU 0; F's 13-store index can build now; E's gameplay-metrics scorer runs on r3/r4 meanwhile.
+
 ## 2026-10-24 20:54: Astra round 19 folded; a false premise corrected (runs/s5/GAME.md 20:55)
 A death in a course exits to the painting room, it does not respawn at the course start (the pilot logged its deaths as course
 exits): the practice cycle is re-entry through the painting plus the route, ~1.5-2 min, so supply is delivery-bound. The loop is
