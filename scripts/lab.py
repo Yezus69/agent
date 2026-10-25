@@ -27,6 +27,8 @@ WRAP = {"sudo", "env", "nohup", "nice", "command", "exec", "xargs", "time", "set
 READERS = {"git", "grep", "echo", "printf", "cat", "sed", "head", "tail", "less", "wc", "ls", "awk", "diff", "jq", "file", "stat", "du", "sort", "uniq", "cut"}
 PROTECTED = {"AGENTS.md": ("rule", "override"), "lab/QUESTION.md": ("question", "override"), "scripts/lab.py": ("rule", "override"), ".claude/settings.json": ("rule", "override")}
 APPEND_ONLY = ("lab/results.jsonl", "lab/decisions.jsonl")
+SYSTEM_PROMPT = re.compile(r"^\s*<(task-notification|system-reminder|side-sessions-event|ci-monitor-event)\b|\[SYSTEM NOTIFICATION")
+SETTINGS_NAMES = ("settings.json", "settings.local.json")
 SHELL_TOOLS = ("Bash", "Monitor", "mcp__terminal__run_in_terminal")
 EDIT_TOOLS = ("Edit", "Write", "NotebookEdit", "MultiEdit")
 WINDOW_H = 2
@@ -155,7 +157,7 @@ def norm(s):
 def owner_said(words):
     w = norm(words)
     cut = now() - dt.timedelta(hours=WINDOW_H)
-    return bool(w) and any(w in norm(r.get("prompt", "")) for r in jsonl(STATE / "prompts.jsonl") if when(r["t"]) >= cut)
+    return bool(w) and any(w in norm(r.get("prompt", "")) for r in jsonl(STATE / "prompts.jsonl") if when(r["t"]) >= cut and not SYSTEM_PROMPT.search(r.get("prompt", "")))
 
 
 def record_tree():
@@ -497,7 +499,7 @@ def warnings():
 def status():
     q = question()
     rat = next((d for d in owner_rows(("ratify",)) if d["text"] == "ratified charter"), None)
-    lines = [f"LAB STATUS  branch {git('branch', '--show-current') or '?'}  charter {charter()} " + (f"ratified {rat['id']} {rat['date'][:10]}" if rat else "PROPOSED, not ratified by the owner (ask him: 'ratify charter', plus the open questions in AGENTS.md)")]
+    lines = [f"LAB STATUS  branch {git('branch', '--show-current') or '?'}  charter {charter()} " + (f"ratified {rat['id']} {rat['date'][:10]}" if rat else "PROPOSED, not ratified by the owner (ask him to say 'ratify charter' after reading AGENTS.md)")]
     day = f", day {(now().date() - dt.date.fromisoformat(str(q['opened'])[:10])).days + 1}" if q.get("opened") else ""
     lines.append(f"Protected question {q.get('id')} [{q.get('rung')}] {'open' if question_open(q) else 'proposed'}{day}; closes by: {q.get('closes_by')}")
     if not question_open(q):
@@ -555,6 +557,8 @@ def cmd_remind(a):
         prompt = json.loads(sys.stdin.read() or "{}").get("prompt", "")
     except Exception:
         prompt = ""
+    if SYSTEM_PROMPT.search(prompt):
+        return 0
     try:
         if prompt:
             append(STATE / "prompts.jsonl", {"t": now().isoformat(timespec="seconds"), "prompt": prompt})
@@ -614,6 +618,30 @@ def shell_files(cmd, cwd):
     return out
 
 
+def protected_kinds(path, cwd):
+    p = Path(path).expanduser()
+    p = (p if p.is_absolute() else Path(cwd) / p).resolve()
+    if p.name in SETTINGS_NAMES and ".claude" in p.parts:
+        return ("rule", "override")
+    for base in (ROOT, main_repo()):
+        try:
+            rel = str(p.relative_to(base))
+        except ValueError:
+            continue
+        if rel in PROTECTED:
+            return PROTECTED[rel]
+        if rel in APPEND_ONLY:
+            return ("override",)
+    return None
+
+
+def moved_or_removed(toks):
+    if toks[:2] in (["git", "rm"], ["git", "mv"]):
+        args = [x for x in toks[2:] if not x.startswith("-")]
+        return args[:-1] if toks[1] == "mv" else args
+    return deletes(toks)
+
+
 def overridden_path(path):
     d = recent_owner(("override",))
     return bool(d) and (path in d.get("quote", "") or path in d.get("text", ""))
@@ -626,13 +654,17 @@ def guard_bash(cmd, cwd, tool="Bash"):
         return None
     if re.search(r"\bLAB_(CARD|KIND|COMMIT|QUESTION)=", cmd):
         return "LAB_CARD and friends are set only by scripts/lab.py launch. After an owner override use scripts/lab.py launch <card> --override D###."
-    if re.search(r"\bgit\s+stash\b", cmd):
-        return "git stash is not allowed (another agent may be editing this tree). Commit to a branch instead."
-    if re.search(r"\bpkill\s+(-\w+\s+)*-f\b|\bkillall\b", cmd):
-        return "Kill only processes you started, by PID or with scripts/lab.py stop. pkill -f and killall are not allowed."
-    if re.search(r"\bgit\s+clean\b[^;&|\n]*-[a-zA-Z]*[xX]", cmd):
-        return "git clean -x deletes ignored files, including runs/ evidence. Not allowed."
     for toks, d in segments(cmd, cwd):
+        if toks[:2] == ["git", "stash"] and (len(toks) < 3 or toks[2] not in ("list", "show")):
+            return "git stash is not allowed (another agent may be editing this tree). Commit to a branch instead. git stash list and show are fine."
+        if (toks[:1] == ["pkill"] and any(re.fullmatch(r"-\w*f\w*", x) for x in toks[1:])) or toks[:1] == ["killall"]:
+            return "Kill only processes you started, by PID or with scripts/lab.py stop. pkill -f and killall are not allowed."
+        if toks[:2] == ["git", "clean"] and any(re.fullmatch(r"-[a-zA-Z]*[xX][a-zA-Z]*", x) for x in toks[2:]):
+            return "git clean -x deletes ignored files, including runs/ evidence. Not allowed."
+        for x in moved_or_removed(toks):
+            kinds = protected_kinds(x, d)
+            if kinds and not recent_owner(kinds):
+                return f"Moving or deleting {x} needs the owner's decision logged with his quote: it holds the charter, the guard, the hooks or the record."
         risky = [x for x in deletes(toks) if not str(Path(d) / x).startswith("/tmp/") and (EVIDENCE.search(x) or EVIDENCE.search(str(Path(d) / x))) and not overridden_path(x)]
         if risky:
             return f"Deleting or moving evidence or learned state ({', '.join(risky[:3])}) needs the owner's override naming the paths (charter protocol 7). For a finished launch snapshot use scripts/lab.py stop."

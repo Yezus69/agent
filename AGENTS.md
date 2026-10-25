@@ -11,10 +11,10 @@ It changes four of his earlier instructions. He accepts or strikes each one at r
 3. Stars as the acceptance test become the ladder B0-B5.
 4. Measurement rules now bind how the thinker-and-hands direction is tested; the direction itself is unchanged.
 
-Open questions for him at ratification:
-- (a) May telemetry pay a quarantined oracle arm as a diagnostic (H1)?
-- (b) May manual-level content (controls, HUD layout, the 100-coin and red-coin rules) stay in `couch/configs/sm64.yaml` (H6)?
-- (c) Does a controller the thinker writes count as the agent's learning, or only once it is distilled into weights (H3)?
+Questions answered on 10-25:
+- (a) The quarantined oracle arm in H1: delegated to the agents' judgement, D004.
+- (b) What the text brief may hold (H6): the agents' reading, D006, which he may strike.
+- (c) Thinker-written controllers (H3): his answer, D005.
 
 After ratification only the owner changes this file. **At most one rule change per verdict** (protocol 9). Every change is
 logged with `scripts/lab.py decide` and invalidates the experiment cards written under the old text. `CLAUDE.md` delegates here.
@@ -37,7 +37,10 @@ the primary of an A/B while its rate cannot be measured.
   becomes an input, a label, a reward, a threshold, an automatic checkpoint promotion or a data weight.
   - Health and counters read from the screen are the agent's own senses.
   - Choosing between designs from a sealed frozen evaluation is what evaluation is for.
-  - Open question (a): a quarantined oracle arm.
+  - **Diagnostic oracle arm** (D004). Telemetry may pay one arm, marked `diagnostic: oracle` on its card, to measure whether the
+    learner can improve at all when told the true outcome. Its weights, labels and thresholds are quarantined: they never become
+    an input, label, reward, threshold, baseline or parent of anything else. Its result can answer a question but never passes a
+    rung and never counts as the agent's learning.
 - **H2 Priors yes, human gameplay data no.** Pretrained models are wanted.
   - No gameplay videos, demonstrations, teleoperation, routes, walkthroughs or replayed action tapes.
   - No developer-written game solutions: per-star text, coordinates, hand-tuned skills.
@@ -47,7 +50,10 @@ the primary of an A/B while its rate cannot be measured.
   - own replay;
   - imagination inside its own world model, starting from any remembered moment (09-28);
   - the thinker's own notes, prompts and code written in its harness from its own play, kept across runs (09-20, 10-16).
-  - Open question (c): does a thinker-written controller count as learning?
+  - **A controller the thinker writes is a tool, not the agent's learning** (D005). It fits one scenario or star, while the same
+    system has to play the whole game and other games. It never passes a rung by itself. It counts only once what it does has
+    been learned into the shared controller's weights, and that skill then works where no thinker-written controller exists:
+    a withheld instance, another course, another game. Every result reports thinker-written code on and off.
 - **H4 No restores and no placement.** No savestate or emulator restore of any kind, even in training, even of states the agent
   reached itself. No placement either: WARP, SETPOS, `binaries/diag`, not even as a diagnostic (10-19 "never place Mario"; 10-22
   no placed starts, not even for training). Only natural deaths, respawns and game restarts. A placement needs his
@@ -57,7 +63,9 @@ the primary of an A/B while its rate cannot be measured.
   - Nothing in the architecture may depend on stepping the game: online games give real-time experience only.
   - A result counts only from frozen play paced in real time on the real-time fleet, with frame-to-pad latency reported.
 - **H6 Same code for every game.** No per-game, per-course or per-star logic. Per game there is an adapter (frames in, pad out)
-  and a text brief, nothing else (09-20, 09-28). Open question (b): manual content in the brief.
+  and a text brief, nothing else (09-20, 09-28). The brief holds what the game's printed manual and its own screens tell a new
+  player (D006, the agents' reading, which he may strike): the overall goal, the controls, what the HUD shows, and scoring rules
+  that apply to every level. It never names a specific level, place, object, route or order, or how to get a particular star.
 
 **Rewards may be general** (10-22): own deaths and hits, HUD counter changes, contact, novelty, the thinker's judgement of its own
 clips. A reward that names a game, object, place or star is per-game logic (H6). Test every hand-set piece: with 100x compute,

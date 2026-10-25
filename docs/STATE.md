@@ -41,14 +41,11 @@ covers why nothing learned, and `CATALOGUE.md` lists all 50 architectures. The l
 - The route scorer's `before_death` counts blank level-transition frames as deaths (`scripts/drive.py:42`; R026).
 - Real-time replay logs the chosen pads, not the acknowledged ones; real-time learning needs acks or a delay model.
 - Every result before 10-02 rests on documents only; the raw data is gone.
-- `scripts/lab.py` guard defects found after the hooks went live. Each fix needs the owner's logged go-ahead, because lab.py is
-  protected:
-  1. `remind` logs system notifications (subagent results) as owner prompts, so text planted in a subagent's output could pass
-     the quote check. Skip prompts that start with `<task-notification>`, `<system-reminder>`, `<side-sessions-event>` or
-     `<ci-monitor-event>`, or that contain `[SYSTEM NOTIFICATION`.
-  2. A move of a protected file to `/tmp` is not blocked. Block `mv`, `rm` and `cp` with a protected file as the source.
-  3. The words "git stash" anywhere in a command are blocked, including the read-only `git stash list` and quoted text. Match
-     only a real `git stash` segment that is not `list` or `show`.
+- The three `scripts/lab.py` guard holes found after the hooks went live were fixed on 10-25, under the owner's D003. System
+  notifications are no longer taken as his words. Moves and deletions of protected files are blocked. `git stash list` and
+  `git stash show` are allowed.
+- Open questions (a)-(c) were answered on 10-25 (D004, D005, D006). Q1's C2a text still says it "needs the owner's yes"; D004
+  is that yes.
 
 ## Lessons with evidence (run `scripts/lab.py prior` before contradicting one)
 
