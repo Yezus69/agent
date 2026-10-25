@@ -11,10 +11,10 @@ It changes four of his earlier instructions. He accepts or strikes each one at r
 3. Stars as the acceptance test become the ladder B0-B5.
 4. Measurement rules now bind how the thinker-and-hands direction is tested; the direction itself is unchanged.
 
-Questions answered on 10-25:
-- (a) The quarantined oracle arm in H1: delegated to the agents' judgement, D004.
-- (b) What the text brief may hold (H6): the agents' reading, D006, which he may strike.
-- (c) Thinker-written controllers (H3): his answer, D005.
+Questions answered by the owner on 10-25:
+- (a) The quarantined oracle arm in H1 (D004, D007).
+- (b) A detailed brief within H2 (D008).
+- (c) Thinker-written controllers: an unrestricted tool, not the agent's learning (D005, D009).
 
 After ratification only the owner changes this file. **At most one rule change per verdict** (protocol 9). Every change is
 logged with `scripts/lab.py decide` and invalidates the experiment cards written under the old text. `CLAUDE.md` delegates here.
@@ -50,6 +50,7 @@ the primary of an A/B while its rate cannot be measured.
   - own replay;
   - imagination inside its own world model, starting from any remembered moment (09-28);
   - the thinker's own notes, prompts and code written in its harness from its own play, kept across runs (09-20, 10-16).
+  - **Do not handicap the thinker** (D009). It may write and run any notes, prompts and code from its own play.
   - **A controller the thinker writes is a tool, not the agent's learning** (D005). It fits one scenario or star, while the same
     system has to play the whole game and other games. It never passes a rung by itself. It counts only once what it does has
     been learned into the shared controller's weights, and that skill then works where no thinker-written controller exists:
@@ -63,9 +64,10 @@ the primary of an A/B while its rate cannot be measured.
   - Nothing in the architecture may depend on stepping the game: online games give real-time experience only.
   - A result counts only from frozen play paced in real time on the real-time fleet, with frame-to-pad latency reported.
 - **H6 Same code for every game.** No per-game, per-course or per-star logic. Per game there is an adapter (frames in, pad out)
-  and a text brief, nothing else (09-20, 09-28). The brief holds what the game's printed manual and its own screens tell a new
-  player (D006, the agents' reading, which he may strike): the overall goal, the controls, what the HUD shows, and scoring rules
-  that apply to every level. It never names a specific level, place, object, route or order, or how to get a particular star.
+  and a text brief, nothing else (09-20, 09-28). The brief is as detailed about the game as possible (D008): everything the
+  game's manual and its own screens tell a player. That covers the goal, the controls and full move set, what the HUD shows,
+  items, the kinds of enemies and how they behave in general, and rules that hold on every level. It never contains a
+  walkthrough, a route, coordinates, or how to get a particular star (H2), unless the owner overrides.
 
 **Rewards may be general** (10-22): own deaths and hits, HUD counter changes, contact, novelty, the thinker's judgement of its own
 clips. A reward that names a game, object, place or star is per-game logic (H6). Test every hand-set piece: with 100x compute,
