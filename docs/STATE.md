@@ -3,6 +3,20 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 21:10: Builder B's final report (s5-learner-b; summary of the day's learner)
+The learner of record: conv encoder over the stored tokens, a causal predictor over 150 ticks conditioned on the pad, SIGReg,
+inverse dynamics, a 16-dim viewpoint block on measured camera motion, event heads on stable own-HUD changes; v3 adds the
+switchable still-body term and the 25-tick recurrent slow state. Planner: chunked CEM (stick 25-way, 8 button bits, chunks of
+2-25 ticks) in its own 2 Hz thread, act() never waits; uncommanded bodies run experiment chunks; optional Recall subgoals and
+harm cost; judged attempts train the amortised policy (AWR), which takes over from the planner only when its held-out agreement
+beats the planner's; training continues on the live store with hourly checkpoints. 14.0M parameters + 0.54M policy; 19.9
+updates/s at 32x200; observe+act p99 2.5 ms at 40 bodies; light CEM 0.17 s per replan at 10 ticks for 40 bodies. Gates: see the
+entries above (relation far below the bar; XP 0.84-0.85 at 10 ticks; steer right only for the stake; the bisection fix in
+c087489). No version has steered live yet; r5 is the open test. Integration cost: B's rewrite of wm.py / policy.py / learn.py
+breaks 12 legacy test modules (test_wm*, test_wmp*, test_core, test_loop, test_coach) and the old wm-policy scripts, i.e. the
+gate-era loop; decision: after r5's read, merge B's branch into s4-int and delete that legacy and its tests (the learner-mode
+loop is the live path), keeping the pilot branch for the record.
+
 ## 2026-10-24 21:08: v3 and v3b final gates (3 h each; B)
 v3 (invariance + slow state, step 61,500): relation single 15.6% [13.5, 17.9], within-scene 14.1%, moment-pooled 31.1%, slow
 state 47.9%; XP 0.85 / 0.77 / 0.61, slow-50 0.53; coin rise no gain; steer: castle door +0.68 [0.60, 0.70], stake +0.22, mound
