@@ -3,6 +3,22 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-25: forensic review of the whole project (read-only; runs/review_2026-10-25/, untracked)
+Owner-requested account of why nothing learned. Read `REPORT.md` §0, §3, §5 and §6 before proposing anything; `CATALOGUE.md` lists
+all 50 architectures, the module inventory, 125 measured positives and 153 corrections (63 still open). Verified conclusions:
+- No learned policy took a star. Stars came only from the hand-written Mount skill; Chomp releases came only from LLM-written programs.
+  Learning worked where a frequent, self-sensed signal existed (castle entry, water, castle to course, walking controls) and stalled
+  where it ended. At the post every link was missing: 15,563 in-course pounds in the telemetry archive and 0 on the post, no own
+  on-top sense, no credit path that reached the act (the 10-03..10-15 defect, later no learner in the pad path), and a walk-only
+  land planner from 10-16 to 10-23.
+- The record rarely refutes a method: at least 24 run families were invalidated or biased by defects found after launch, and most
+  late A/Bs were too small for the event rate (a 2x change in stake approaches needs >= 78 course-h per arm).
+- The review's suggested tests: learning-speed curves on frequent events against a frozen copy, transfer to a withheld instance,
+  and a second game (REPORT §5.3, B0-B5), with the star as the final exam.
+Corrections folded in on 10-25: FAILED.md (marked CORRECTED 10-25) and the restore-rule attribution in AGENTS.md. The no-restore rule
+is the owner's (09-02/05/06; restated 10-19 and 10-22 on human-parity grounds); on 09-28 an agent closed only the open training-only
+option. The MEMORY index no longer carries "no network trained over 110 min" (false after 10-04: n1 33.5 h, M1 431 min).
+
 ## 2026-10-24 22:47: V5 for the record (Integrator final; s5-loopon 80cf59b, suite 126; VERIFY.md complete; nothing launched)
 Smokes on the real-time fleet, new seeds, no exceptions; 98.5-99.1% of executed pads trace to a plan with its tick and model
 version; the learner trained 2,006 updates in 6 min beside play from the live store. Per replan: goal term ~0.14, the 25-tick
@@ -826,5 +842,7 @@ Two late on-dialog stalls were traced through six fresh thinker responses: all p
 ## Remaining implementation risk
 
 Ordinary real-time drive replay logs newly chosen pads and decision ticks even when the adapter holds an earlier action or skips scheduled intervals. Only the outcome branch substitutes acknowledged action history. These records must not be treated as verified executed actions at fixed durations. The current experiment therefore collects in lock-step and uses real time only for frozen evaluation. A later RT learner should record acknowledgements/timing or explicitly model command delay and variable duration, then validate that interpretation; this is not a ban on learning with noisy actuation.
+
+The route scorer's `before_death` is wrong and unfixed: `self.died |= tel["health"] < 0x100` (afce6bd; `scripts/drive.py:48` on s4-int, `:42` on s5-loopon) also fires on the blank level-transition frame, so a body counts as dead at its first door or painting. Re-scored with real deaths, f5 reached the course before death 12/12, f3 10/12, run42 38/40. Fix it or re-score before trusting any "before death" number.
 
 The other unresolved bottlenecks are relevant practice supply, reliable goal identity, useful action-conditioned predictions, objective-preserving credit and conversion of model improvements into executed behavior. Do not begin another long frontier run solely because unit tests or losses pass. Use the current experiment's verdict to choose the next causal question; preserve all learned state and report constraints honestly.
