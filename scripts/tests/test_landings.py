@@ -108,3 +108,30 @@ def test_the_real_course_mesh_holds_the_floor_under_the_stake():
 def test_wall_hours_scale_the_last_logged_minute_to_the_telemetry(tmp_path):
     (tmp_path / "log.jsonl").write_text('{"minutes": 1.0, "tick": 500, "start_tick": 0}\n{"minutes": 2.0, "tick": 1000, "start_tick": 0}\n')
     assert L.wall(tmp_path, 1200, 16) == pytest.approx(16 * 2.0 / 60 * 1.2)
+
+
+TEL = np.dtype([("level", "<i2"), ("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("action", "<u4"), ("health", "<i2")])
+
+
+def feed(stream, seq, level=16):
+    out = []
+    for t, (a, x, y) in enumerate(seq):
+        out += stream.step(t, np.array([(level, x, y, 0.0, a, 0x880)], TEL))
+    return out
+
+
+def test_stream_emits_each_resolved_attempt_once_as_the_offline_scorer_does():
+    s = L.Stream(1, "on")
+    s.meshes = {16: L.Mesh(STEP(100))}
+    seq = leap(100, 6)
+    assert feed(s, seq) == [(0, r["tick"], r["success"]) for r in run(seq, STEP(100)) if not r["censored"]] == [(0, 3, True)]
+
+
+def test_stream_shuffled_keeps_the_rate_but_not_the_link(monkeypatch):
+    monkeypatch.setattr(L, "jumps", lambda lv, pos, act, hp, meshes, body: [{"tick": int(k), "censored": False, "success": bool(act[k] == 2)} for k in np.flatnonzero(act > 0)])
+    seq = [((2 if (t // 5) % 4 == 0 else 1) if t % 5 == 0 else 0, 0.0, 0.0) for t in range(4000)]
+    true = [(0, o, s) for _, o, s in feed(L.Stream(1, "on"), seq)]
+    shuf = feed(L.Stream(1, "shuffled", seed=3), seq)
+    assert [o for _, o, _ in shuf] == [o for _, o, _ in true]
+    assert abs(np.mean([s for _, _, s in shuf]) - np.mean([s for _, _, s in true])) < 0.05
+    assert np.mean([a == b for (_, _, a), (_, _, b) in zip(shuf, true) if b]) < 0.5

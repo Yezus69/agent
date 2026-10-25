@@ -22,7 +22,7 @@ class Route:
     def __init__(self, run, n):
         self.run, self.best, self.clean, self.died, self.trace, self.t = Path(run), np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool), [], 0
         self.stars, self.events, self.rows, self.remap = np.zeros(n, int), [], [], None
-        self.hp = np.full(n, -1)
+        self.hp, self.oracle, self.pay = np.full(n, -1), None, None
         (self.run / "telem").mkdir(parents=True, exist_ok=True)
         if (self.run / "route.json").exists():
             state = json.loads((self.run / "route.json").read_text())
@@ -58,6 +58,9 @@ class Route:
         if self.t % 50 == 0:
             self.trace.append(s.tolist())
             self.save()
+        if self.oracle is not None:
+            for i, onset, success in self.oracle.step(self.t, tel):
+                self.pay(i, onset, success)
         self.t += 1
 
     def flush(self):
@@ -126,8 +129,14 @@ def learn(a, env, run, cfg, buttons):
         flow.load_state_dict(torch.load(f"{a.heads}/flow/flow_head.pt", map_location=dev))
         stub, own = a.learner in ("stub", "random"), run / "learner.pt"
         mod = importlib.import_module("couch.agent.stub_learner" if stub else a.learner_module)
-        kw = ({"plan_hz": a.stub_plan} if stub else {}) | ({"train_device": a.learner_dev} if a.learner_dev else {}) | ({"seed": a.seed} if "seed" in inspect.signature(mod.load).parameters else {})
+        takes = inspect.signature(mod.load).parameters
+        kw = ({"plan_hz": a.stub_plan} if stub else {}) | ({"train_device": a.learner_dev} if a.learner_dev else {}) | {k: v for k, v in (("seed", a.seed), ("learn", not a.frozen), ("eps", a.eps)) if k in takes}
         agent = mod.load(str(own) if a.resume and own.exists() else a.learner, n=a.envs, factors=env.factors, device=dev, **kw)
+        if a.oracle != "off":
+            import landings
+            if not hasattr(agent, "outcome"):
+                raise ValueError("--oracle needs a learner module with outcome(body, onset, success)")
+            route.oracle, route.pay = landings.Stream(a.envs, a.oracle, a.seed), agent.outcome
         store = Store(run / "store", a.envs, env.factors, extra=True)
         sets = [g for x in a.goal_sets.split(",") if x for p in (sorted(Path(x).glob("*.json")) if Path(x).is_dir() else [Path(x)]) if isinstance(g := json.loads(p.read_text()), dict) and "exemplars" in g and "name" in g]
         lib = Library(Keys(run, a.envs), sets, a.runs_root, a.seed)
@@ -223,6 +232,8 @@ def main():
     ap.add_argument("--stub-plan", type=float, default=0.0, help="with --learner stub: a background planner thread at this rate (Hz) whose latest plan biases every tick's pad (a harness check that act() never waits on planning)")
     ap.add_argument("--learner-dev", default="", help="the learner's training device, passed to load() as train_device")
     ap.add_argument("--frozen", type=int, default=0, help="1: the learner does not train (evaluation of a frozen checkpoint)")
+    ap.add_argument("--eps", type=float, default=0.0, help="forced exploration of learner modules that take eps (the Dyn planner commits to a random top-quartile chunk)")
+    ap.add_argument("--oracle", default="off", choices=("off", "on", "shuffled"), help="DIAGNOSTIC ONLY (H1 exception, D004/D007): pay the learner's outcome() with telemetry raised landings (scripts/landings.Stream); shuffled permutes them across attempts. Only on cards marked diagnostic: oracle; the weights are quarantined")
     ap.add_argument("--share", type=float, default=0.5, help="at most this share of the bodies follows a goal at any time; the others explore")
     ap.add_argument("--horizon", type=int, default=600, help="the longest goal deadline in ticks")
     ap.add_argument("--every", type=int, default=300, help="ticks before a body whose thinker answer was 'explore' is asked again")

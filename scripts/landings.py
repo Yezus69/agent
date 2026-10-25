@@ -1,4 +1,5 @@
 import argparse
+import collections
 import glob
 import io
 import json
@@ -113,6 +114,35 @@ def jumps(level, pos, act, hp, meshes, body=0):
             r["success"] = bool(y1 - y0 >= RISE and hold >= HOLD and surface != "ground" and not (lift and obj) and not stake)
         out.append(r)
     return out
+
+
+class Stream:
+    def __init__(self, n, mode="on", seed=0, keep=150, every=10):
+        self.n, self.mode, self.every, self.meshes = n, mode, every, {lv: Mesh.level(lv) for lv in LEVELS}
+        self.buf, self.done, self.flags = collections.deque(maxlen=keep), [set() for _ in range(n)], []
+        self.rng, self.count = np.random.default_rng(seed + 7), collections.Counter()
+
+    def step(self, t, tel):
+        self.buf.append((t, np.asarray(tel["level"], int), np.stack([tel["x"], tel["y"], tel["z"]], 1).astype(np.float32), np.asarray(tel["action"], np.int64), np.asarray(tel["health"], int)))
+        if t % self.every or len(self.buf) < 3:
+            return []
+        t0, out = self.buf[0][0], []
+        lv, pos, act, hp = (np.stack([b[k] for b in self.buf]) for k in (1, 2, 3, 4))
+        for i in range(self.n):
+            for r in jumps(lv[:, i], pos[:, i], act[:, i], hp[:, i], self.meshes, i):
+                o = t0 + r["tick"]
+                if r["censored"] or r["tick"] < 2 or o in self.done[i]:
+                    continue
+                self.done[i].add(o)
+                s = bool(r["success"])
+                self.count["attempts"] += 1
+                self.count["successes"] += s
+                if self.mode == "shuffled":
+                    self.flags.append(s)
+                    s = bool(self.flags[self.rng.integers(len(self.flags))])
+                out.append((i, o, s))
+            self.done[i] = {o for o in self.done[i] if o >= t0}
+        return out
 
 
 def mesh_floor(mesh, x, z, y):
