@@ -157,6 +157,12 @@ def rate(rows, B=2000, seed=0):
     return {"attempts": int(a.sum()), "successes": int(s.sum()), "rate": round(float(s.sum() / a.sum()), 4), "ci90": [round(float(v), 4) for v in np.nanpercentile(bs, [5, 95])], "bodies": len(bodies)}
 
 
+def wall(run, T, n):
+    rows = [r for r in (json.loads(x) for x in open(Path(run) / "log.jsonl") if x.strip()) if r.get("minutes")]
+    r = rows[-1]
+    return n * r["minutes"] / 60 * T / max(r["tick"] - r.get("start_tick", 0), 1)
+
+
 def score(run, hours=None):
     D = telemetry(run)
     T, n = D["level"].shape
@@ -165,7 +171,7 @@ def score(run, hours=None):
     win = planned(run, n)
     for r in rows:
         r["planned"] = any(a <= r["tick"] <= b for a, b in win[r["body"]])
-    bh = hours if hours is not None else n * T / 36000
+    bh = wall(run, T, n) if hours == "wall" else float(hours) if hours is not None else n * T / 36000
     used = [r for r in rows if not r["censored"] and not r["near_stake"]]
     S = {"run": str(run), "rules": RULES, "ticks": int(T), "bodies": int(n), "body_hours": round(bh, 3), "all": rate(rows),
          "attempts_per_body_hour": round(len(used) / bh, 1), "successes_per_body_hour": round(sum(r["success"] for r in used) / bh, 2),
@@ -241,7 +247,7 @@ def main():
     p = argparse.ArgumentParser(description="Q1's frozen evaluator (evaluation only, never read by the agent): attempts and raised landings from a run's telemetry")
     p.add_argument("run")
     p.add_argument("--out", help="directory for landings.json, landings.jsonl and the sheet (default: the run)")
-    p.add_argument("--hours", type=float, help="body-hours of play (default: bodies x ticks / 36000, lock-step at 10 Hz)")
+    p.add_argument("--hours", help="body-hours of play: a number, or 'wall' for bodies x wall minutes from the run's log.jsonl (real-time fleet); default bodies x ticks / 36000 (lock-step at 10 Hz)")
     p.add_argument("--sheet", type=int, default=0, help="contact sheet of this many random successes and as many random failures")
     p.add_argument("--seed", type=int, default=0)
     a = p.parse_args()

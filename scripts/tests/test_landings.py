@@ -103,3 +103,8 @@ def test_blank_frame_in_flight_and_censoring():
 def test_the_real_course_mesh_holds_the_floor_under_the_stake():
     h, ny = L.Mesh.level(9).floor([260.0], [2100.0], [900.0])
     assert h[0] == pytest.approx(768.0) and ny[0] == pytest.approx(1.0)
+
+
+def test_wall_hours_scale_the_last_logged_minute_to_the_telemetry(tmp_path):
+    (tmp_path / "log.jsonl").write_text('{"minutes": 1.0, "tick": 500, "start_tick": 0}\n{"minutes": 2.0, "tick": 1000, "start_tick": 0}\n')
+    assert L.wall(tmp_path, 1200, 16) == pytest.approx(16 * 2.0 / 60 * 1.2)
