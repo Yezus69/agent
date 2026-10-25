@@ -279,7 +279,7 @@ def test_live_store_growth_is_indexed_on_refresh(tmp_path):
 
 
 def test_xp_chunks_are_indexed_from_plan_bin(tmp_path):
-    from couch.agent.scorer import CONTROL, ROW, XP
+    from couch.agent.motor import CONTROL, ROW, XP
     n, R = 3, 200
     root = raw(tmp_path / "run" / "store", n, R, tick=np.arange(R) + 50)
     pl = np.zeros((R + 20, n), ROW)

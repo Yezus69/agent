@@ -10,7 +10,6 @@ import torch
 from PIL import Image, ImageDraw, ImageFont
 
 from couch.adapter.base import stick_cell
-from couch.agent import atlas_view
 
 STICKS = ("none", "up", "up-right", "right", "down-right", "down", "down-left", "left", "up-left")
 PLAY = ("You are playing this game yourself, for the first time, the way a person does on a couch: you hold the controller, you watch the screen, "
@@ -67,15 +66,12 @@ except OSError:
     FONT = ImageFont.load_default(22)
 
 
-def schema(buttons, atlas=False):
+def schema(buttons):
     step = {"type": "object", "properties": {"stick": {"type": "string", "enum": list(STICKS) + ["toward"]}, "tilt": {"type": "string", "enum": list(TILTS)}, "buttons": {"type": "array", "items": {"type": "string", "enum": list(buttons)}}, "ticks": {"type": "integer"}},
             "required": ["stick", "tilt", "buttons", "ticks"], "additionalProperties": False}
-    action = {"type": "object", "properties": {"kind": {"type": "string", "enum": ["go", "program", "edge"] + list(atlas_view.KINDS if atlas else ())}, "x": {"type": "integer"}, "y": {"type": "integer"}, "use": {"type": "array", "items": {"type": "string", "enum": list(buttons)}},
+    action = {"type": "object", "properties": {"kind": {"type": "string", "enum": ["go", "program", "edge"]}, "x": {"type": "integer"}, "y": {"type": "integer"}, "use": {"type": "array", "items": {"type": "string", "enum": list(buttons)}},
                                                "edge": {"type": "string", "enum": ["none", "left", "right", "top", "bottom"]}, "then": {"type": "array", "items": step}, "program": {"type": "array", "items": step}, "cycles": {"type": "integer"}},
               "required": ["kind", "x", "y", "use", "edge", "then", "program", "cycles"], "additionalProperties": False}
-    if atlas:
-        action["properties"] |= {"id": {"type": ["string", "null"]}, "surface": {"type": ["string", "null"]}, "relation": {"type": ["string", "null"], "enum": list(atlas_view.RELATIONS) + [None]}}
-        action["required"] += ["id", "surface", "relation"]
     return {"type": "object", "properties": {"worked": {"type": "string", "enum": ["yes", "no", "partly", "unclear"]}, "where": {"type": "string"}, "action": action, "intents": {"type": "array", "items": {"type": "string"}, "maxItems": 3}, "expect": {"type": "string"},
                                             "note": {"type": "string"}, "keep_frame": {"type": "boolean"}}, "required": ["worked", "where", "action", "intents", "expect", "note", "keep_frame"], "additionalProperties": False}
 
@@ -243,122 +239,16 @@ class Notebook:
             return list(self.fresh)
 
 
-GROUND = ("The player controls Mario in this 3D game and wants this next: \"{intent}\". On this image, point_2d is where Mario's feet should stand next to get "
-          "there: a spot on clear walkable ground toward it, about 2-5 s of walking from Mario, or the place itself when it is that close. done is true when Mario "
-          "is already there. visible is false when the place is not on the image, and side then says where it is. hazards: every enemy or hazard on the image "
-          "that could hurt Mario. All points relative to the image in 0-1000.")
-HAZARDS = "The player controls Mario in this 3D game. hazards: every enemy or hazard on this image that could hurt Mario, points relative to the image in 0-1000."
-STEP = ("The player controls Mario in this 3D game and is heading for: \"{intent}\". point_2d is a spot on solid walkable ground about two seconds of "
-        "running ahead of Mario, clearly away from his feet, in the direction that makes progress toward that place (if it is off screen, toward the edge "
-        "it lies beyond): not into water, not off an edge, not into an enemy. jump is true when Mario must jump now (onto a ledge or a platform, over a gap, "
-        "an obstacle or an enemy). done is true only when Mario is already standing at that place. visible says whether the place itself is on the image. "
-        "Points relative to the image in 0-1000.")
-READY = (" Next the player will do this: {move}. ready is true only when, on this image, Mario is already at the spot where that must begin: right at "
-         "or in front of the thing it acts on; false while he is still on the way or that spot is not on the image.")
-READY_ON = (" Next the player will do this from where Mario stands: {move}. It starts by jumping or pounding straight up, so ready is true only when, "
-            "on this image, Mario is standing ON TOP of the thing it acts on; false while he is beside it, under it or still on the way, or it is not on the image.")
-PT = {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}
-CHECK = ("The player controls Mario in this 3D game and was trying to get to: \"{intent}\". Is Mario at that place now (standing on it, or right at it)? "
-         "Answer yes only when you can see it.")
-NEAR = ("The player controls Mario in this 3D game and is heading for: \"{intent}\". Is Mario close to that place now: the place itself is on the image and "
-        "Mario is within a few steps of it, about two seconds of walking or less? Answer no when it is farther away, hidden, not on the image, or you are unsure.")
-CHECKS = {"type": "object", "properties": {"yes": {"type": "boolean"}}, "required": ["yes"], "additionalProperties": False}
-ARRIVE2 = ("{n} The player was trying to get the character to: \"{intent}\".{expect} Is the character at that place now, in the {last} frame? "
-           "Answer yes when it stands on it or right at it; partly when the place is on the image and the character is at its edge, a step or two from it, or on the way onto it; "
-           "no when it is farther away, not on the image, or you cannot tell.")
-EXPECT = " The player expected this: \"{expect}\"."
-ANSWER = {"type": "object", "properties": {"answer": {"type": "string", "enum": ["yes", "partly", "no"]}}, "required": ["answer"], "additionalProperties": False}
-
-
-def arrival(now, intent, expect="", before=None):
-    two = before is not None
-    text = ARRIVE2.format(n="Two frames of a video game, one second apart; the second is now." if two else "One frame of a video game.", intent=intent, expect=EXPECT.format(expect=expect) if expect else "", last="second" if two else "")
-    return ([before, now] if two else [now]), text.replace("in the  frame", "in this frame")
-WHEN = ("This is one frame of a video game. Does the frame show this right now: \"{intent}\"? Answer yes only when you can see it; no when it is not "
-        "on the image or you are unsure.")
-ONTOP = ("The player controls Mario in this 3D game. Is Mario standing ON TOP of this: \"{intent}\"? Answer yes only when his feet are on its top "
-         "surface; no when he is beside it, under it, in the air, on something else that looks similar, or it is not on the image.")
-STEPS = {"type": "object", "properties": {"visible": {"type": "boolean"}, "side": {"type": "string", "enum": ["none", "left", "right", "ahead", "behind"]}, "done": {"type": "boolean"},
-                                         "jump": {"type": "boolean"}, "point_2d": PT}, "required": ["visible", "side", "done", "jump", "point_2d"], "additionalProperties": False}
-STEPSR = {**STEPS, "properties": {**STEPS["properties"], "ready": {"type": "boolean"}}, "required": STEPS["required"] + ["ready"]}
-SEEN = {"type": "object", "properties": {"hazards": {"type": "array", "items": PT, "maxItems": 8}}, "required": ["hazards"], "additionalProperties": False}
-FIND = {"type": "object", "properties": {"visible": {"type": "boolean"}, "side": {"type": "string", "enum": ["none", "left", "right", "ahead", "behind"]}, "done": {"type": "boolean"},
-                                         "point_2d": PT, "hazards": SEEN["properties"]["hazards"]}, "required": ["visible", "side", "done", "point_2d", "hazards"], "additionalProperties": False}
-
-
-class Grounder:
-    def __init__(self, local, n, hw=(240, 320), overlay=0.3, fast=False):
-        self.local, self.n, self.hw, self.overlay, self.fast = local, n, hw, overlay, fast
-        self.fut, self.asked = [None] * n, np.full(n, -10 ** 9)
-        self.cells, self.looks, self.calls, self.lost = np.zeros(300), 0, 0, 0
-        self.checks = []
-
-    def check(self, mid, stage, frame, intent):
-        self.checks.append((mid, stage, self.local.ask((NEAR if stage == 2 else WHEN if stage == 3 else CHECK).format(intent=intent), [frame], schema=CHECKS, key=json.dumps({"check": mid, "stage": stage}), scale=1)))
-
-    def ontop(self, mid, frame, intent):
-        self.checks.append((mid, 0, self.local.ask(ONTOP.format(intent=intent), [frame], schema=CHECKS, key=json.dumps({"ontop": mid}), scale=1)))
-
-    def verdicts(self):
-        done, self.checks = [c for c in self.checks if c[2].done()], [c for c in self.checks if not c[2].done()]
-        out = []
-        for mid, stage, f in done:
-            try:
-                a = f.result()
-            except Exception:
-                a = None
-            out.append((mid, stage, bool(a.get("yes")) if isinstance(a, dict) else None))
-        return out
-
-    def ask(self, i, t, frame, intent=None, move=None, on=False):
-        if self.fast:
-            text, schema, scale = (STEP.format(intent=intent) + (READY_ON if on else READY).format(move=move), STEPSR, 1) if move else (STEP.format(intent=intent), STEPS, 1)
-        else:
-            text, schema, scale = (GROUND.format(intent=intent), FIND, 2) if intent else (HAZARDS, SEEN, 2)
-        self.fut[i], self.asked[i] = (t, intent, self.local.ask(text, [frame], schema=schema, key=json.dumps({"env": i, "t": int(t), "intent": intent, "fast": self.fast} | ({"move": move} if move else {})), scale=scale)), t
-        self.calls += 1
-
-    def px(self, p):
-        return min(self.hw[1] - 1.0, max(0.0, p[0] * self.hw[1] / 1000)), min(self.hw[0] - 1.0, max(0.0, p[1] * self.hw[0] / 1000))
-
-    def take(self, i):
-        f = self.fut[i]
-        if f is None or not f[2].done():
-            return None
-        self.fut[i] = None
-        try:
-            a = f[2].result()
-        except Exception:
-            a = None
-        if not isinstance(a, dict):
-            self.lost += 1
-            return None
-        pts = [self.px(p) for p in a.get("hazards") or [] if isinstance(p, list) and len(p) == 2]
-        cell = [int(y // 16) * 20 + int(x // 16) for x, y in pts]
-        self.looks += 1
-        for c in set(cell):
-            self.cells[c] += 1
-        keep = [p for p, c in zip(pts, cell) if self.looks < 40 or self.cells[c] / self.looks < self.overlay]
-        out = {"t": f[0], "intent": f[1], "hazards": keep}
-        if f[1] and isinstance(a.get("point_2d"), list) and len(a["point_2d"]) == 2:
-            out |= {"visible": bool(a.get("visible")), "side": a.get("side", "none"), "done": bool(a.get("done")), "jump": bool(a.get("jump")), "ready": bool(a.get("ready")), "target": self.px(a["point_2d"])}
-        return out
-
-    def stats(self):
-        return {"ground_calls": self.calls, "ground_lost": self.lost} | {"ground_" + k[3:]: v for k, v in self.local.stats().items() if k in ("s2_p50", "s2_p90")}
-
-
 class Player:
     instant = False
 
-    def __init__(self, s2, brief, n, buttons, factors, notebook, hw=(240, 320), every=200, gap=10, effort="medium", reflect=600.0, hz=10.0, log=None, head=None, models=(("gpt-6.1-sol", 95), ("gpt-6-luna", 99)), reflector=None, avoid=False, rel=False, writer=None, lanes=(), atlas=None):
+    def __init__(self, s2, brief, n, buttons, factors, notebook, hw=(240, 320), every=200, gap=10, effort="medium", reflect=600.0, hz=10.0, log=None, head=None, models=(("gpt-6.1-sol", 95), ("gpt-6-luna", 99)), reflector=None, avoid=False, rel=False, writer=None, lanes=()):
         self.s2, self.brief, self.n, self.buttons, self.factors, self.book, self.hw = s2, brief, n, list(buttons), list(factors), notebook, hw
         self.books = notebook if isinstance(notebook, list) else [notebook] * n
         self.book = self.books[0]
         self.every, self.gap, self.effort, self.reflect_every, self.hz, self.log, self.head = every, gap, effort, reflect, hz, log, head
         self.models, self.tier, self.streak, self.reflector, self.avoid, self.rel, self.writer, self.lanes = list(models), 0, 0, reflector, avoid, rel, writer, list(lanes)
-        self.atlas = atlas
-        self.schema = schema(self.buttons, atlas is not None)
+        self.schema = schema(self.buttons)
         self.ring = [collections.deque(maxlen=151) for _ in range(n)]
         self.fut, self.asked, self.answers, self.void = [None] * n, np.full(n, -10 ** 9), [], np.zeros(n, bool)
         self.last = [collections.deque(maxlen=3) for _ in range(n)]
@@ -425,13 +315,11 @@ class Player:
         frames = [cv2.imdecode(np.frombuffer(r[max(0, len(r) - 1 - j)], np.uint8), cv2.IMREAD_COLOR)[..., ::-1] for j in (150, 100, 50, 0)]
         model, cap = self.models[self.tier]
         model = self.lanes[i % len(self.lanes)] if self.lanes and self.tier == 0 else model
-        maps, extra = self.atlas.show(i, t) if self.atlas is not None else ([], "")
-        text, key = self.text(i, t) + extra, f"play:{i}:{t}:{model}"
+        text, key = self.text(i, t), f"play:{i}:{t}:{model}"
         if getattr(self.s2, "log", None):
             with open(Path(self.s2.log).with_name("prompts.jsonl"), "a") as fh:
                 fh.write(json.dumps({"key": key, "text": text}) + "\n")
-        pics = [cv2.resize(f, (f.shape[1] * 2, f.shape[0] * 2), interpolation=cv2.INTER_NEAREST) for f in frames] + maps if maps else frames
-        self.fut[i], self.asked[i] = (t, frames[-1], self.s2.ask(text, pics, schema=self.schema, effort=self.effort, key=key, scale=1 if maps else 2, model=model, cap=cap, timeout=self.wait)), t
+        self.fut[i], self.asked[i] = (t, frames[-1], self.s2.ask(text, frames, schema=self.schema, effort=self.effort, key=key, scale=2, model=model, cap=cap, timeout=self.wait)), t
         self.calls += 1
 
     def describe(self, a):
@@ -440,8 +328,6 @@ class Player:
             return f"go to ({act['x']}, {act['y']})" + (f" using {'+'.join(act['use'])}" if act.get("use") else "") + (f" then {self.steps(act.get('then') or act.get('program') or [])}" if act.get("then") or act.get("program") else "") + toward
         if act["kind"] == "program":
             return f"program {self.steps(act['program'])}" + (f" x{act['cycles']}" if (act.get("cycles") or 1) > 1 else "") + toward
-        if act["kind"] in atlas_view.KINDS:
-            return f"map {act['kind']} {act.get('id')}" + (f" at ({act['x']}, {act['y']})" if act["kind"] == "click" else "") + (f" on {act['surface']}" if act.get("surface") else "") + (f" {act['relation']}" if act.get("relation") else "") + toward
         return f"go off screen to the {act['edge']}" + toward
 
     def steps(self, steps):
@@ -511,11 +397,7 @@ class Player:
         if act["kind"] == "go" and reps > 1 and len(then):
             gap = np.array([[then[-1, 0]] + [0] * (len(self.factors) - 1)], np.int64)
             then = np.concatenate([np.concatenate([then, gap], 0)] * reps, 0)[:300]
-        g = None
-        if act["kind"] in atlas_view.KINDS and self.atlas is not None:
-            g = self.atlas.goal(i, {"kind": act["kind"], "id": act.get("id"), "rel": [act.get("x", 0), act.get("y", 0)], "surface": act.get("surface"), "relation": act.get("relation")})
-            out = None if "error" in g else ("atlas", g, intent)
-        elif act["kind"] == "program":
+        if act["kind"] == "program":
             out = ("program", *looped(act.get("program"), self.buttons, self.factors, act.get("cycles")), intent)
         elif act["kind"] == "edge":
             out = ("edge", act["edge"] if act["edge"] in ("left", "right", "top", "bottom") else "top", [b for b in (act.get("use") or []) if b in self.buttons], intent)
@@ -526,8 +408,6 @@ class Player:
             self.last[i][-1][4] = self.settled(i, t)
         self.last[i].append([t0, str(a.get("where", "")), text, str(a.get("expect", "")), ""])
         self.outcome[i], self.since[i] = "", -1
-        if g is not None and "error" in g:
-            self.report(i, f"the map answer could not be used: {g['error']}" + ("; layers under that point, top first: " + ", ".join(x["surface"] for x in g["surfaces"]) if g.get("surfaces") else ""))
         if a.get("note"):
             self.books[i].note(i, t0, str(a["note"]), frame if a.get("keep_frame") else None)
         return out

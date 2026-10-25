@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 import torch
 
-from couch.agent import chain, loop, motor, play
+from couch.agent import motor, play
 from couch.agent import stub_learner as stub
 
 BUTTONS = ["A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START"]
@@ -92,8 +92,8 @@ class Agent(stub.Stub):
 
 def forbid(monkeypatch):
     def no(*a, **k):
-        raise AssertionError("the learner loop constructed a planner, chain, loop or program object")
-    for mod, name in ((motor, "Planner"), (motor, "Chunks"), (motor, "Program"), (motor, "Asks"), (chain, "ChainPointer"), (loop, "Loop")):
+        raise AssertionError("the learner loop constructed a planner or program object")
+    for mod, name in ((motor, "Planner"), (motor, "Chunks"), (motor, "Program"), (motor, "Asks")):
         monkeypatch.setattr(getattr(mod, name), "__init__", no)
 
 

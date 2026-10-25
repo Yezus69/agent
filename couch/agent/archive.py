@@ -5,8 +5,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from couch.agent.motor import DEATH, EXIT, THUMB, layout, unjpeg
-from couch.agent.scorer import ACTIVE, CONTROL, ROW, XP
+from couch.agent.motor import ACTIVE, CONTROL, DEATH, EXIT, ROW, THUMB, XP, layout, unjpeg
 
 H, GAMMA, SETTLE, RECENT, DEBOUNCE, DARK = 600, 0.999, 32, 72000, 3, 400
 DONE, CUT, DIED = 1, 2, 4

@@ -652,6 +652,8 @@ def twohot(k, bins):
 
 
 ACK = np.dtype([("ok", "u1"), ("late", "u1"), ("obs_ns", "<i8"), ("act_ns", "<i8"), ("seq", "<i8")])
+ROW = np.dtype([("tick", "<i4"), ("i", "<i2"), ("flag", "u1"), ("allow", "u1"), ("cell", "u1"), ("gx", "<f2"), ("gy", "<f2"), ("sum", "<i8")])
+FORCED, XP, COMMIT, ACTIVE, CONTROL, PV, PROP, WAIT = 1, 2, 4, 8, 16, 32, 64, 128
 THUMB, VERSION = (72, 96), 2
 
 
