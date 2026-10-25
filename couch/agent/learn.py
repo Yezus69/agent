@@ -161,15 +161,23 @@ class Learner:
         hs = [r for r in A.rows if r["held"] and r["reward"] >= 1][-32:]
         if not hs:
             return {}
-        agree, tot = 0, 0
+        agree, tot, pa, pt = 0, 0, 0, 0
+        S, E, it = self.plan
         for z, pad, r in self.attempt_states(hs):
             g = self.model.place(z[-1])
             T = len(z) - 1
             mode = Pad(self.policy(z[:-1], g.expand(T, -1), torch.arange(T, 0, -1, device=self.dev))[:, 0]).mode()
             agree += int((mode[:, 0] == pad[:-1, 0]).sum())
             tot += T
+            if T >= 2:
+                j = int(self.attempts.rng.integers(1, T))
+                with self.amp():
+                    best, _, _ = cem(self.model, z[None, :j + 1], padvec(pad[None, :j + 1]), g[None], min(20, T - j), 1, S=S, E=E, iters=it, prior=self.prior, space=self.model.place, chunk=self.chunk, reach=True)
+                pa += int(best[0, 0, 0] == pad[j, 0])
+                pt += 1
         recent = A.rows[-50:]
-        return {"heldout_success_stick_agreement": agree / max(tot, 1), "deaths_per_attempt_last50": float(np.mean([r["died"] for r in recent])) if recent else None}
+        pol, pln = agree / max(tot, 1), pa / max(pt, 1)
+        return {"heldout_success_stick_agreement": pol, "planner_success_stick_agreement": pln, "blend": bool(pt >= 10 and pol > pln), "deaths_per_attempt_last50": float(np.mean([r["died"] for r in recent])) if recent else None}
 
     @torch.no_grad()
     def targets(self, z, pad, b, t, h):
@@ -386,7 +394,7 @@ class Agent:
         self.err, self.moment, self.train_device, self.live_store, self.feed = np.full(n, np.nan, np.float32), GOALCTX, "cuda:1", None, None
         self.tok, self.gframes, self.gframe, self.recall, self.rmode, self.rlast = None, {}, [None] * n, None, "off", 0.0
         self.rstat = {"replans": 0, "subgoal_replans": 0, "ticks_to_goal": [], "goals": {}}
-        self.goalkind, self.cost, self.ainfo, self.hour, self.src = os.environ.get("JEPA_GOAL", "frame"), os.environ.get("JEPA_COST", "reach"), {}, time.time(), None
+        self.goalkind, self.cost, self.ainfo, self.hour, self.src, self.ups, self.blog = os.environ.get("JEPA_GOAL", "frame"), os.environ.get("JEPA_COST", "reach"), {}, time.time(), None, [], []
         self.harm, self.hstat = os.environ.get("JEPA_HARM", "off") == "on", []
         self.chunks, self.xp, self.pstream = Chunks(n, FACT, int(time.time()) % 2 ** 31), np.zeros(n, bool), None
         self.amp = lambda: torch.autocast(self.dev.type, torch.bfloat16, enabled=self.dev.type == "cuda")
@@ -459,7 +467,7 @@ class Agent:
             probs = hot(torch.tensor(NEUTRAL, device=self.dev)).expand(self.n, -1)
             if self.blend:
                 probs = Pad(self.policy(z, goal[:, :self.gdim], left)[:, 0]).probs
-            if use.any():
+            if use.any() and not self.blend:
                 probs = torch.where(use[:, None], hot(self.plans[torch.arange(self.n, device=self.dev), j.clamp(0, self.plans.shape[1] - 1)]), probs)
             probs = torch.where(has[:, None], probs, hot(torch.as_tensor(self.chunks.step(), device=self.dev)))
             self.xp = (~has).cpu().numpy()
@@ -652,8 +660,14 @@ class Agent:
                     time.sleep(1.0)
                     continue
                 self.info = {k: v for k, v in m.items() if isinstance(v, (int, float, list))} | {"step": self.learner.n} | self.ainfo
+                self.ups.append(time.time())
+                self.ups = [x for x in self.ups if x > time.time() - 3600]
+                self.info["updates_last_hour"] = len(self.ups)
                 if self.learner.attempts is not None and self.learner.n % 200 == 0:
                     self.ainfo = dict(self.learner.attempts.stats) | self.learner.attempt_eval()
+                    self.blend = bool(self.ainfo.get("blend", False))
+                    self.blog = (self.blog + [{"t": round(time.time()), "step": self.learner.n, "policy": self.ainfo.get("heldout_success_stick_agreement"), "planner": self.ainfo.get("planner_success_stick_agreement"), "blend": self.blend}])[-24:]
+                    self.info["blend_log"] = self.blog
                 if time.time() - self.hour > 3600:
                     self.hour = time.time()
                     d = Path(os.environ.get("JEPA_CKPT_DIR", str(Path(self.live_store.root).parent) if self.live_store is not None else "."))

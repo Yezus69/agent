@@ -397,3 +397,7 @@ def test_judged_attempts_train_the_policy_by_advantage(tmp_path):
     m = lr.attempt_update()
     assert lr.attempts.stats == {"attempts": 5, "successes": 2, "deaths": 0} and m["attempts_used"] > 0 and m["awr"] > 0
     assert any(not torch.equal(a, b) for a, b in zip(before, lr.policy.parameters()))
+    lr.attempts = Attempts(d, root, hold=1)
+    lr.attempts.poll()
+    ev = lr.attempt_eval()
+    assert 0 <= ev["heldout_success_stick_agreement"] <= 1 and 0 <= ev["planner_success_stick_agreement"] <= 1 and isinstance(ev["blend"], bool)
