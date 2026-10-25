@@ -67,7 +67,7 @@ the primary of an A/B while its rate cannot be measured.
   and a text brief, nothing else (09-20, 09-28). The brief is as detailed about the game as possible (D008): everything the
   game's manual and its own screens tell a player. That covers the goal, the controls and full move set, what the HUD shows,
   items, the kinds of enemies and how they behave in general, and rules that hold on every level. It never contains a
-  walkthrough, a route, coordinates, or how to get a particular star (H2), unless the owner overrides.
+  walkthrough, a route, coordinates, or how to get a particular star (H2, D010).
 
 **Rewards may be general** (10-22): own deaths and hits, HUD counter changes, contact, novelty, the thinker's judgement of its own
 clips. A reward that names a game, object, place or star is per-game logic (H6). Test every hand-set piece: with 100x compute,
