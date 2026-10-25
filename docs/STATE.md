@@ -3,6 +3,17 @@
 Read `READ_FIRST.md`, then this file, then relevant `FAILED.md` entries and their original evidence. Constraints and latest owner decisions: `../AGENTS.md`.
 The previous 753-line state is preserved at `873229e:docs/STATE.md` and locally in `runs/audit23/STATE_before.md`; older evidence remains in git history and tags.
 
+## 2026-10-24 21:30: Astra round 20 folded (runs/s5/LOOP_ON.md 21:30): three phases; the small ON-vs-OFF test before any learning run
+Astra: 75% that the 20-body learning run as written was the wrong thing tonight (surrogate weights, unverified labels,
+occurrence heads double-counted along a plan, my door goals, unchecked arrival sensing, V blind to the goal and its payment).
+Corrected: confirmed signed counter changes with respawn/warp windows masked and goal payment persisted; V conditioned on goal
+and paid flag with a held-out progress-return ranking test (AUC >= 0.60 vs shuffled); one reward estimate per plan plus
+gamma^H V with a fixed lambda; signed outcome discrimination on XP chunks vs action-shuffled; the thinker writes its own chain
+(one Sol call); Recall arrival checked against telemetry offline; checkpoint-to-pad tracing and a 20-body real-time load test.
+Phase A build + verify; Phase B = same frozen weights, objective ON vs OFF vs shuffled outcomes vs no goals, 8 bodies x 20 min x
+2 seeds, primary = net objective per minute in the game's currency (telemetry-verified); Phase C (learning on) only if B passes.
+One Opus builder integrates B (2e1b4b7), G (c92ca5a) and F (index13) and runs the checks.
+
 ## 2026-10-24 21:25: the link's spec is written (runs/s5/LOOP_ON.md); Astra round 20 reviewing before the one build
 Objective in the game's own currency from the agent's own reader (star 1, coin 0.01, life -0.5, band -0.06, thinker goal arrival
 0.2 sensed by Recall localisation); value V(z) with gamma 0.999 by n-step TD on the archive and the live store; the planner's
