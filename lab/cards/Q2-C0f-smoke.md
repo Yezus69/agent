@@ -4,9 +4,9 @@ question: Q2
 kind: instrument
 author: claude-opus-5-5 (session d5d5e7fd, Q2 C0'-f, first live run of couch.agent.climb)
 charter: e33685e62074
-hypothesis: couch.agent.climb (Q2's learner) runs live in lock-step from a parent checkpoint built by scripts/parent.py: the online senses finalize fades, decisions settle with their pay, the Q and chunk heads update, checkpoints and the replay are written, and scripts/trace_climb.py can walk one paid decision.
+hypothesis: couch.agent.climb (Q2's learner) runs live in lock-step from a parent checkpoint built by scripts/parent.py. The online senses finalize fades, decisions settle with their pay, the Q and chunk heads update, checkpoints and the replay are written, and scripts/trace_climb.py can walk one paid decision.
 falsifier: A traceback; no settled decision, no Q update or no fade in the log; an online fade sequence that differs from scripts/senses.py own() run offline on the same store; a trace whose replay tokens differ from the store rows.
-primary: none (an instrument): counts of decisions, settled decisions, fades by kind, paid arrivals, Q and chunk-head steps; online-offline fade agreement per body
+primary: none (an instrument), so the counts of decisions, settled decisions, fades by kind, paid arrivals, Q and chunk-head steps; online-offline fade agreement per body
 effect: none
 base_rate: none (first live run)
 base_rate_source: none
