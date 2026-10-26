@@ -344,9 +344,9 @@ def sheet(D, names, pairs, auc, path, per=6):
     chosen, seen = [], set()
     for order, hi in ((o[::-1], True), (o, False)):
         for j in [j for j in order if (auc[j] >= 0.5) == hi]:
-            if D["w"][pairs[j]] not in seen and sum((a >= 0.5) == hi for _, a in chosen) < per:
+            if D["run"][D["w"][pairs[j]]] not in seen and sum((a >= 0.5) == hi for _, a in chosen) < per:
                 chosen.append((pairs[j], auc[j]))
-                seen.add(D["w"][pairs[j]])
+                seen.add(D["run"][D["w"][pairs[j]]])
     rows, cache = [], {}
     for p, a in chosen:
         w = D["w"][p]
@@ -371,14 +371,28 @@ def sheet(D, names, pairs, auc, path, per=6):
     return [{"pair": int(p), "store": names[D["store"][D["w"][p]]], "body": int(D["body"][D["w"][p]]), "t": int(D["t"][D["w"][p]]), "k": int(D["k"][p]), "auc": round(float(a), 3)} for p, a in chosen]
 
 
+def perwin(v, w, run):
+    u, inv = np.unique(w, return_inverse=True)
+    return stat(np.bincount(inv, v) / np.bincount(inv), run[u]) if len(v) else stat([], [])
+
+
+def blind(D, pairs):
+    w = D["w"][pairs]
+    return within(-torch.from_numpy((np.concatenate([D["ex"][w][:, None], D["dr"][w]], 1)[..., 1:] > 0).sum((2, 3)).astype(np.float32)))
+
+
 def gates(D, nets, dyn, dev):
     k, pw, f0, cl = D["k"], D["part"][D["w"]], D["f0"][D["w"]], D["run"][D["w"]]
     test, far, val = (np.flatnonzero((pw == p) & m) for p, m in ((2, (k >= LO) & (k <= MID)), (2, k > MID), (1, k >= LO)))
     sc = lambda arm, pairs, mode="learn", DD=D: logits(nets[arm], dyn, DD, mode, pairs, dev)
     f = sc(("learn", 0), test)
     L0, L1, T = within(f), within(sc(("learn", 1), test)), within(sc(("twin", 0), test))
-    c = cl[test]
-    out = {"a": {"learn": stat(L0, c), "learn_seed1": stat(L1, c), "twin": stat(T, c), "learn_minus_twin": stat(L0 - T, c)}}
+    c, wt = cl[test], D["w"][test]
+    perm = np.random.default_rng(5).permutation(test)
+    Dg = dict(D, patch=D["patch"].copy(), y=D["y"].copy())
+    Dg["patch"][test], Dg["y"][test] = D["patch"][perm], D["y"][perm]
+    out = {"a": {"learn": stat(L0, c), "learn_seed1": stat(L1, c), "twin": stat(T, c), "learn_minus_twin": stat(L0 - T, c), "learn_goals_shuffled": stat(within(sc(("learn", 0), test, DD=Dg)), c),
+                 "chunk_only_minus_button_ticks": stat(blind(D, test), c), "learn_per_window": perwin(L0, wt, D["run"]), "learn_minus_twin_per_window": perwin(L0 - T, wt, D["run"])}}
     hz = {f"{a}-{b}": (k[test] >= a) & (k[test] <= b) for a, b in ((10, 19), (20, 30))}
     out["a"]["by_horizon"] = {h: {"learn": stat(L0[m], c[m])["mean"], "twin": stat(T[m], c[m])["mean"], "pairs": int(m.sum())} for h, m in hz.items()}
     if len(far):
@@ -392,7 +406,7 @@ def gates(D, nets, dyn, dev):
     out["b"] = {"logistic_dyn_critic": [round(float(x), 4) for x in coef], "w_px_per_logit": round(float(100 * coef[1] / coef[0]), 3) if float(coef[0]) > 0 else None,
                 "not_standing_pairs": int(ns.sum()), "frozen_dyn": stat(dy[ns], c[ns]), "combined": stat(comb[ns], c[ns]), "combined_minus_dyn": stat(comb[ns] - dy[ns], c[ns]),
                 "critic": stat(L0[ns], c[ns]), "twin": stat(T[ns], c[ns]), "all_starts": {"frozen_dyn": stat(dy, c), "combined": stat(comb, c)}}
-    out["b"]["pass"] = bool(ns.any() and out["b"]["combined_minus_dyn"]["mean"] >= 0.05)
+    out["b"]["pass"] = bool(ns.any() and float(coef[0]) > 0 and float(coef[1]) > 0 and out["b"]["combined_minus_dyn"]["mean"] >= 0.05)
     flat = (f0[test, 3] >= 0.5) & (k[test] <= H)
     out["c"] = {"flat_pairs": int(flat.sum()), "critic": stat(spearman(f[flat], -cost[flat]), c[flat]) if flat.any() else stat([], []), "combined": stat(spearman(both[flat], -cost[flat]), c[flat]) if flat.any() else stat([], [])}
     out["c"]["pass"] = bool(flat.any() and out["c"]["critic"]["mean"] >= 0.3)
@@ -404,14 +418,11 @@ def gates(D, nets, dyn, dev):
                 "shift_minus_twin_paired": stat(S - Ts, cl[sh]), "learn_on_shifted_minus_twin_paired": stat(E - Ts, cl[sh]), "learn_seed0_minus_seed1": stat(L0 - L1, c),
                 "seed_gap": round(gap, 4), "half_margin": round(margin / 2, 4)}
     out["d"]["pass"] = bool(len(sh) and abs(out["d"]["shift_minus_twin"]) <= 0.02 and abs(out["d"]["learn_on_shifted_minus_twin"]) <= 0.02 and margin > 0 and gap <= margin / 2)
-    perm = np.random.default_rng(5).permutation(test)
-    Dg = dict(D, patch=D["patch"].copy(), y=D["y"].copy())
-    Dg["patch"][test], Dg["y"][test] = D["patch"][perm], D["y"][perm]
     Dm = dict(D, ex=D["ex"].copy(), dr=D["dr"].copy())
     Dm["ex"][..., 1], Dm["dr"][..., 1] = 0, 0
     fm = sc(("learn", 0), test, DD=Dm)
     A = D["ex"][D["w"][test], :, 1].sum(1) > 0
-    out["diagnostics"] = {"learn_goals_shuffled": stat(within(sc(("learn", 0), test, DD=Dg)), c), "exec_with_A_share": round(float(A.mean()), 4) if len(test) else None,
+    out["diagnostics"] = {"exec_with_A_share": round(float(A.mean()), 4) if len(test) else None,
                           "learn_exec_with_A": stat(L0[A], c[A]), "learn_exec_with_A_zeroed": stat(within(fm)[A], c[A]), "mean_abs_exec_logit_change_A_zeroed": round(float((f[A, 0] - fm[A, 0]).abs().mean()), 4) if A.any() else None,
                           "not_standing_share": round(float(ns.mean()), 4) if len(test) else None, "learn_standing_start": stat(L0[~ns], c[~ns]), "frozen_dyn_standing_start": stat(dy[~ns], c[~ns])}
     return out, test, L0
@@ -420,15 +431,15 @@ def gates(D, nets, dyn, dev):
 def report(R):
     T, G = R["total"], R["gates"]
     m = lambda s: "n/a" if not s or s.get("mean") is None else f"{s['mean']:.3f} [{s['ci90'][0]:.3f}, {s['ci90'][1]:.3f}] ({s['pairs']} pairs, {s['runs']} clusters)"
-    lines = ["# Foothold critic pre-check", "", f"Verdict: {'PASS' if R['pass'] else 'KILL'} (a {G['a']['pass']}, b {G['b']['pass']}, c {G['c']['pass']}, d {G['d']['pass']}); {R['minutes']} min.", "",
+    lines = ["# Foothold critic pre-check", "", f"Verdict: {'PASS' if R['pass'] else 'KILL'} (a {G['a']['pass']}, b {G['b']['pass']}, c {G['c']['pass']}, d {G['d']['pass']}); {R['minutes']} min. (d)'s paired CI90s: shift - twin {G['d']['shift_minus_twin_paired'].get('ci90')}, learn on shifted - twin {G['d']['learn_on_shifted_minus_twin_paired'].get('ci90')}; a (d) failure whose paired CI90 reaches inside +-0.02 is noise of this size (card).", "",
              "## Positive counts (own senses; held-out = bodies i % 4 == 3)", "", "| store | body-h | rows (whole random chunks) | chunk clusters | pairs | pairs 1-3 s | windows with pairs | clusters with pairs | not-standing pairs 1-3 s | dropped not visible | train/val/test pairs |", "|---|---|---|---|---|---|---|---|---|---|---|"]
     for c in R["positives"] + [dict(T, store="total")]:
         lines.append(f"| {c['store']} | {c.get('body_h', 0)} | {c.get('windows', 0)} | {c.get('runs', 0)} | {c.get('pairs', 0)} | {c.get('pairs_1_3s', 0)} | {c.get('windows_with_pairs', 0)} | {c.get('runs_with_pairs', 0)} | {c.get('start_not_standing_pairs_1_3s', 0)} | {c.get('dropped_not_visible', '')} | {c.get('pairs_by_part', '')} |")
     lines += ["", "## Gates (held-out bodies, 1-3 s unless stated; CI90 by chunk cluster)", "",
-              f"- (a) executed-chunk AUC against 63 draws: learn {m(G['a']['learn'])}; twin {m(G['a']['twin'])}; learn - twin {m(G['a']['learn_minus_twin'])}. Bar >= 0.65 and >= 0.10 above the twin.",
-              f"- (b) starts not standing: frozen Dyn cost {m(G['b']['frozen_dyn'])}; combined {m(G['b']['combined'])}; combined - Dyn {m(G['b']['combined_minus_dyn'])}; w = {G['b']['w_px_per_logit']} px per logit. Bar >= 0.05.",
+              f"- (a) executed-chunk AUC against 63 draws: learn {m(G['a']['learn'])}; twin {m(G['a']['twin'])}; learn - twin {m(G['a']['learn_minus_twin'])}. Bar >= 0.65 and >= 0.10 above the twin. Beside it: learn with goals shuffled {m(G['a']['learn_goals_shuffled'])}; untrained chunk-only score (minus button ticks) {m(G['a']['chunk_only_minus_button_ticks'])}; per window (counts are windows): learn {m(G['a']['learn_per_window'])}, learn - twin {m(G['a']['learn_minus_twin_per_window'])}.",
+              f"- (b) starts not standing: frozen Dyn cost {m(G['b']['frozen_dyn'])}; combined {m(G['b']['combined'])}; combined - Dyn {m(G['b']['combined_minus_dyn'])}; logistic (Dyn, critic) {G['b']['logistic_dyn_critic']}, w = {G['b']['w_px_per_logit']} px per logit. Bar >= 0.05 with both coefficients > 0.",
               f"- (c) flat goals (start standing, k <= 20): Spearman critic vs -Dyn cost {m(G['c']['critic'])}. Bar >= 0.3.",
-              f"- (d) shift arm {m(G['d']['shift_arm'])}; learn on shifted pairs {m(G['d']['learn_on_shifted'])}; twin on the same pairs {m(G['d']['twin_same_pairs'])}; seed gap {G['d']['seed_gap']} vs half margin {G['d']['half_margin']}. Bar: both within 0.02 of the twin, seed gap <= half the margin.",
+              f"- (d) shift arm {m(G['d']['shift_arm'])}; learn on shifted pairs {m(G['d']['learn_on_shifted'])}; twin on the same pairs {m(G['d']['twin_same_pairs'])}; paired: shift - twin {m(G['d']['shift_minus_twin_paired'])}, learn on shifted - twin {m(G['d']['learn_on_shifted_minus_twin_paired'])}; seed gap {G['d']['seed_gap']} vs half margin {G['d']['half_margin']}. Bar: both within 0.02 of the twin, seed gap <= half the margin.",
               "", "## Diagnostics", "", "```", json.dumps({"by_horizon": G["a"]["by_horizon"], **G["diagnostics"]}, indent=1), "```", "", "## Fits", ""]
     lines += [f"- {f['arm']} seed {f['seed']}: {f['train_pairs']} train / {f['val_pairs']} val pairs, best val AUC {f['best_val_auc']} at step {f['best_step']}, {f['seconds']} s" for f in R["fits"]]
     return "\n".join(lines) + "\n"

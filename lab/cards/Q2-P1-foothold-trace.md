@@ -5,10 +5,10 @@ kind: instrument
 author: claude-opus-5-5 (builder of the foothold pre-check; the owner approved the offline pre-check only, 10-26)
 charter: e33685e62074
 hypothesis: scripts/foothold.py, the exact pre-check command of Q2-P1-foothold on a small subset (one store, bodies 0-7, 300 updates per arm), runs end to end on own senses only, and its log walks one real forced chunk from the store to a changed ranking - chunk, label, stored row, update, ranking.
-falsifier: A traceback; the walked chunk's store pads differ from the reproduced generator stream or its trace src is not 3 on every tick (shifted by one); its stored chunk, goal patch or tokens differ from the store's rows; the update leaves the pair's ranking unchanged; any gate value missing; a telemetry column read; the 12-row sheet shows a goal that is not under a foot that stands again.
+falsifier: A traceback; the walked chunk's store pads differ from the reproduced generator stream or its trace src is not 3 on every tick (shifted by one); its stored chunk, goal patch or tokens differ from the store's rows; the update leaves the pair's ranking unchanged; any gate value missing; a telemetry column read; the sheet (up to 12 rows, one per chunk cluster) shows a goal that is not under a foot that stands again.
 primary: none (an instrument), so the trace links, row and pair counts, the gate values on this subset (not read as a result) and minutes per stage
 effect: none
-base_rate: none (the first run of this script)
+base_rate: none (an instrument; R050 was the first run, this one follows the gate (b) weight guard and the reporting fixes)
 base_rate_source: none
 exposure_body_hours_per_arm: 0
 max_hours: 1

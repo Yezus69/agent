@@ -52,9 +52,11 @@ def world(root, m, R, future=0):
     return pad, idle
 
 
-def data(m, root, R=300, future=0):
+def data(m, root, R=300, future=0, edit=None):
     m.LAB = root
     pad, idle = world(root, m, R, future)
+    if edit:
+        edit(root / "run" / "store", R)
     torch.manual_seed(0)
     dyn = m.Dyn(m.FACT).to(DEV).eval()
     d, c = m.extract("run", SEED, list(range(N)), dyn, Carry(), DEV, (m.Chunks(1, m.FACT, 1), m.Chunks(1, m.FACT, 2)))
@@ -176,3 +178,70 @@ def test_within_state_auc_and_cluster_ci():
     assert np.allclose(m.within(torch.tensor([[3.0, 1.0, 2.0, 5.0], [1.0, 1.0, 1.0, 1.0]])), [2 / 3, 0.5])
     lo, hi = m.ci(np.r_[np.ones(50), np.zeros(50)], np.r_[np.zeros(50), np.ones(50)])
     assert lo <= 0.5 <= hi
+
+
+def sitting(S, R):
+    foot = np.fromfile(S / "foot.bin", np.float16).reshape(R, N, 5)
+    foot[np.random.default_rng(4).random((R, N)) < 0.3, 3] = 0
+    foot.tofile(S / "foot.bin")
+
+
+def fades(S, R):
+    rng = np.random.default_rng(3)
+    meter, flag = np.zeros((R, N), np.uint8), np.zeros((R, N), np.uint8)
+    meter[rng.random((R, N)) < 0.01] = 255
+    flag[rng.random((R, N)) < 0.01] = 4
+    meter.tofile(S / "meter.bin")
+    flag.tofile(S / "flag.bin")
+
+
+def oracle(scale):
+    return lambda net, dyn, D, mode, pairs, dev, B=64: scale * torch.nn.functional.one_hot(torch.zeros(len(pairs), dtype=torch.long, device=DEV), 64).float()
+
+
+def test_split_and_gates_follow_the_card(tmp_path):
+    m = module()
+    D, c, dyn, pad, idle = data(m, tmp_path, 2000, edit=sitting)
+    pw = D["part"][D["w"]]
+    calls, dc = [], m.dcost
+    m.dcost = lambda D_, pairs, dev, B=4096: calls.append(np.asarray(pairs)) or dc(D_, pairs, dev, B)
+    nets = {}
+    for mode, seed in m.ARMS:
+        nets[(mode, seed)], info, _ = m.fit(D, dyn, mode, seed, 50, 50, DEV)
+        assert info["train_pairs"] == int(m.usable(D, mode, pw == 0).sum()) and info["val_pairs"] == int(m.usable(D, mode, pw == 1).sum())
+    G, test, L0 = m.gates(D, nets, dyn, DEV)
+    assert (pw[calls[0]] == 1).all() and (pw[calls[1]] == 2).all() and (pw[test] == 2).all()
+    a, cc = G["a"], G["c"]
+    assert a["pass"] == (a["learn"]["mean"] >= 0.65 and a["learn_minus_twin"]["mean"] >= 0.10)
+    assert cc["pass"] == (cc["critic"]["mean"] is not None and cc["critic"]["mean"] >= 0.3)
+    m.combine = lambda cost, f, iters=400: torch.tensor([1.0, 0.0], device=cost.device)
+    G0 = m.gates(D, nets, dyn, DEV)[0]
+    assert G0["b"]["not_standing_pairs"] > 0 and abs(G0["b"]["combined_minus_dyn"]["mean"]) < 1e-6 and not G0["b"]["pass"]
+    G1 = m.gates(D, {**nets, ("twin", 0): nets[("learn", 0)], ("shift", 0): nets[("learn", 0)]}, dyn, DEV)[0]
+    assert abs(G1["a"]["learn_minus_twin"]["mean"]) < 1e-6 and not G1["a"]["pass"] and not G1["d"]["pass"]
+
+
+def test_gate_b_needs_the_margin_and_a_positive_weight_on_both_terms(tmp_path):
+    m = module()
+    D, c, dyn, pad, idle = data(m, tmp_path, 2000, edit=sitting)
+    for scale, coef, ok in ((0.0, [1.0, 0.5], False), (1.0, [0.01, 1.0], True), (-1.0, [0.01, -1.0], False), (1.0, [-0.01, 1.0], False)):
+        m.logits, m.combine = oracle(scale), lambda cost, f, iters=400, k=coef: torch.tensor(k, device=cost.device)
+        b = m.gates(D, {arm: None for arm in m.ARMS}, dyn, DEV)[0]["b"]
+        assert b["not_standing_pairs"] > 0 and b["pass"] == ok and (b["combined_minus_dyn"]["mean"] >= 0.05) == (scale != 0), (scale, coef, b["combined_minus_dyn"])
+
+
+def test_no_positive_crosses_a_fade_or_an_own_sensed_death(tmp_path):
+    m = module()
+    D, c, dyn, pad, idle = data(m, tmp_path, 2000, edit=fades)
+    S = tmp_path / "run" / "store"
+    cut = (np.fromfile(S / "meter.bin", np.uint8).reshape(2000, N) == 255) | (np.fromfile(S / "flag.bin", np.uint8).reshape(2000, N) > 0)
+    t, i, k = D["t"][D["w"]], D["body"][D["w"]], D["k"]
+    assert len(k) > 100 and not any(cut[a + 1:a + b + 1, e].any() for a, e, b in zip(t, i, k))
+
+
+def test_a_critic_as_good_in_every_arm_cannot_pass(tmp_path):
+    m = module()
+    D, c, dyn, pad, idle = data(m, tmp_path, R=2000)
+    m.logits = oracle(1.0)
+    G = m.gates(D, {arm: None for arm in m.ARMS}, dyn, DEV)[0]
+    assert G["a"]["learn"]["mean"] == 1.0 and G["a"]["learn_minus_twin"]["mean"] == 0.0 and not G["a"]["pass"] and not G["d"]["pass"]
