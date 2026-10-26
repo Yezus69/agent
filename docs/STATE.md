@@ -1,4 +1,4 @@
-# State (branch `core`, 2026-10-25)
+# State (branch `core`, 2026-10-26)
 
 Read `AGENTS.md` (the charter) first, then `lab/QUESTION.md`. History: `runs/review_2026-10-25/` (`REPORT.md` on why nothing
 learned, `CATALOGUE.md` with all 50 architectures); the last long state file is `s4-int:docs/STATE.md` at 664f96d. Keep this
@@ -8,11 +8,10 @@ file under 80 lines. Results go to `lab/results.jsonl`, not here.
 
 - No learned policy has taken a star. Learning from own experience worked only for frequent, self-sensed events (R001-R010).
   Every precise act at the Chain Chomp post came from authored code (R012, R013).
-- Charter ratified 10-25 (D011). Q1 was superseded (D014). **Q2** (rung B1, opened 10-25, D015) asks whether, from power-on, a
-  learner paid by its own sensed level changes and deaths takes the agent further than its frozen parent and a shuffled twin.
+- Charter ratified 10-25 (D011). Q1 superseded (D014); Q2 (thinker off) closed by D019. **Q3** (proposed 10-26): thinker on in
+  every arm, a 10 Hz controller that never waits; does the agent pass where it gets stuck more often as its experience grows?
 - **f5_dyn is a reference read only (R034, CI):** its pointer came from Sol answers under a per-star objective line. The owner
   chose f5_sol goals, accepted Dyn, and a fresh Sol-labelled lives head (D016).
-- From Q1 (R030-R033): `scripts/landings.py`, `couch/agent/hands.py` (f5's hands), `couch/agent/land.py` (chunk head).
 
 ## Q2's C0' instruments (10-25; cards in `lab/cards/`)
 
@@ -33,7 +32,8 @@ file under 80 lines. Results go to `lab/results.jsonl`, not here.
 - **C1 stopped by the owner at 02:45 (D018, R049 UP)** after about 40 of 600 game body-h per arm: learned Q changed 1.6% of
   greedy goals (twin 1.2%), and the learner cannot change movement. The owner's motor-learner proposal
   (`lab/proposals/2026-10-26-foothold-critic.md`) failed its offline pre-check (R052 VN): no foothold credit beyond the twin, no
-  gain in air or water, A ignored. No live run; Q2 unchanged; the next step is the owner's.
+  gain in air or water, A ignored. Owner's direction D019: thinker on in every arm; Q3 proposed
+  (`lab/QUESTION.md`), Q2 closed. R053 VN: clean Sol pointing through today's hands, BoB 0/16, 101 grounds deaths.
 - **What Q2's text misses.** The ladder's health-only death rule misses some drownings that own sense catches (4 in R038),
   and a pit death lowers lives but not health (`WARP_OP_WARP_FLOOR`). Lives drop when Mario lands from the death exit, 1-2 s
   after the fade in BoB. Castle doors between areas fade and most f5_free arrivals are castle rooms, so a level-id truth

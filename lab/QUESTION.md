@@ -1,197 +1,239 @@
 ---
-id: Q2
+id: Q3
 rung: B1
-status: open
-opened: 2026-10-25
-closes_by: 2026-11-01 (opened 10-25, D015); C1's verdict by about 10-30
+status: proposed
+opened: 2026-10-26 (proposed under D019; Q2 closed with R049 UP and R052 VN)
+closes_by: 2026-11-09 with most of two weekly Codex windows, else 2026-11-16; build about 2 days, C0 about 3 days
 ---
 
-# Q2: from power-on, does the agent get further into the game as its own play accumulates?
+# Q3: with the thinker on, does the agent get better at getting past where it gets stuck as its own play grows?
 
-Q2 skips B0 by the owner's decision (D014). Precise acts are read through the chunk head and the painting jump's success per
-attempt.
+**The question.** The thinker (Sol) is on in every arm. Every 10-20 s it sets a target from the frozen D008 brief and its own
+notebook, and a 10 Hz controller acts every tick without waiting for it. As the agent's own experience grows, does it pass the
+obstacle where it gets stuck more often per visit, and get further from power-on? It is compared with a frozen copy of itself
+and a shuffled-outcome twin, on frozen checkpoints played in real time on new seeds. The controller must learn the 0.1-5 s
+execution in its weights; the thinker may learn in its notebook.
 
-**The question.** From power-on with the thinker off, does a learner that changes where the hands go and which chunk they execute,
-paid only by level changes and deaths it senses itself, take the agent further into the game (castle, painting room, Bob-omb
-Battlefield, beyond) than its frozen parent and a shuffled-outcome twin, on frozen checkpoints played in real time?
+## Why this question now
 
-## Why this question first
+- **The owner (D019):** "thinker needs to be on along with a real time controller both working in sync and our agents actually
+  learning as they gain more experience and following thinkers directions and goals set".
+- **With the thinker off, learning starved.** Q2's C1 paid 64 arrivals in 39.7 body-h; learned goal changes 1.6% vs the twin's
+  1.2% (R049 UP). The stores held about 15 usable forced chunks per body-h (R052 VN). f5_sol reaches BoB in 0 of 32 reads (R045).
+- **The thinker navigates; its clean play was never measured.** On 10-16/17 Sol played per decision with no objective line
+  (drive.py from 2eee552; R034's line was in review.Pointer's dv1/dv2). From an empty notebook (couch1) 1 of 8 bodies reached BoB
+  within 40 min; with inherited notebooks (couch16/17) 16 of 16 within 32 min, none above the lower battlefield, 0 stars in 62
+  body-h (CATALOGUE A37). That harness also had a 192-word brief, button programs (about 5,500 runs) and online Dyn Study.
+- **Clean live pointing through today's hands does not progress (R053 VN).** Sol on the D008 brief, its raw pixel aimed about
+  10 s late with no carry, notebook or reports: castle 7 of 16 bodies, none before a death; BoB 0 of 16; 101 deaths, all on the
+  castle grounds. The sync, carry and try reports below are what the 10-16 player had and R043's path lacks.
+- **The review's split:** "Priors helped where decisions were slow and coarse; no permitted prior covers the 0.1-5 s band"
+  (REPORT, line 649). The thinker chooses where to go and what to try; the controller must learn how.
 
-- **The owner's intent** (D014): "the goal is to play the game and progress in the game and not learn jumping skills".
-- **The core problem lies on his path.** Bodies in the painting room jump often (R030: 847 jumps from land there in the pilot's
-  13.8 body-hours; the rate from power-on is measured in C0'-d). The jump's outcome is a fade within a second, sensed at
-  0.98-1.00 (FAILED.md, W2).
-- **Run before only with a route or the warp.** R001 and R003 raised castle entry (37/96 vs 6/96 shuffled) and castle-to-course
-  conversion (63/64 vs 2/60) from own events, partly through the route brief and the drowning warp. Q2 runs that loop with a
-  compliant parent, credit cut at death, and frozen real-time reads. A rise at the castle or course entry is a compliant
-  replication, not new gameplay.
-- **Scope.** Nothing pays progress inside a course. The chance that Q2 shows the agent past course entry is about 0.1; the star
-  area needs a within-course own signal (Q3).
+## The two-speed agent (requirements; C0 checks each)
 
-## The parent
+- **The thinker emits** a target (a point on the newest frame it saw) or a screen edge, hint buttons, how many tries (1-5),
+  what success will look like, its verdict on the last try (`worked`) and an optional note. In training, REFLECT rewrites the
+  notebook every 10 minutes and assigns each body an objective.
+- **Cadence.** One call per body in flight at most. The next ask goes out when the body starts the last try of its queue, or at
+  once after an edge, at most once every 12 s. Answers took 10.8 s at p50 and 18.8 s at p90 with 16 bodies (R043).
+- **The controller never waits.** Every tick it picks a pad from the newest frame, replanning over 256 two-second chunks through
+  Dyn. A try runs until success, death, give-up or a 20 s deadline; an answer that lands during a try waits for it to end
+  (unless the try was voided), so every try has an outcome. An edge lasts until the next answer or 10 s and makes no try. From
+  the end of the queue to the next answer, the body follows the frozen f5_sol head (R043) and never stands still; reflex goals
+  make no rows. Half of the candidates raise the hint buttons' press rate; the rest and every forced chunk use the default pool.
+  No button is ever masked. A threat meets whatever the controller does that tick: no hit sense can be loaded (STATE), so
+  survival is learned from deaths only, with no hand-written avoidance.
+- **Sync.** Each prompt carries frames from 15, 10, 5 and 0 s before the ask (a 1 Hz ring per body) and a report on each try
+  since the last answer: success, stalled, gave up, died, lost, or running with its elapsed time. The ask seeds a carried grid
+  (motor.Asks) that Flow advances every tick, so nothing is replayed when the answer lands. A target that has left the view
+  (carried visibility below 0.5, or off frame) becomes an edge toward where it left, or is dropped as lost; a target the body
+  stands on starts no try; a fade, cut or reset since the ask voids the answer. The next prompt says which.
+- **The prompt** is a new PLAY text, hashed before C0-a and the same in every arm (REFLECT kept and hashed). It describes these
+  hands as they are (answer age, carry and loss, no programs or phrase intents, edge length, reflex goals, no avoidance, try
+  reports) and says in every arm that the hands learn from their tries. No example names anything absent from the brief (PLAY's
+  'wooden bridge' and 'fenced field', e010a5a, go); R043's names rule covers the text.
+- **One model, one cap.** gpt-6.1-sol at medium effort plays and reflects, up to the meter at launch plus the card's points. A
+  failed call changes no tier; at the cap the arm stops and its read is censored. Every card passes
+  `--point 0 --judge none --sol-audit 0`.
+- **H5 with the thinker running.** The meter RPC (player.py:365, up to 30 s), JPEG encoding in S2.ask (20.6 ms p99), the frame
+  sheet and file writes leave the loop thread. Per process-minute from minute 2, with calls in flight on every body and a rewrite
+  in the window: capture-to-pad p99 and fleet rt_latency_p99 under 100 ms, at most 1% of 10 Hz boundaries held. H5 was measured
+  thinker-off only (R047: 77.7 ms).
 
-- **f5_dyn's pointer is CI** (R034; FAILED.md, "Routes and walkthroughs"). hands.py loads `runs/motor/propose/head_final.pt`, distilled
-  from 1,674 Sol answers. 1,147 were asked under drive.py's default objective "Behind Chain Chomp's Gate ..." (5ad5143); the other
-  527 very likely too, since their harness's predecessor (`runs/motor/point/point.py:16`) hard-codes it. f5_dyn is a reference
-  read only (R032 and R033 played this head). Its progress is mostly the drowning warp: castle 1 of 24
-  bodies before the first death, 11 at any time, 10 of them after a drowning respawned them by the door (R032 and audit23
-  re-scored).
-- **f5's Dyn, foot and flow** took no telemetry labels (PROVENANCE 10-24), but Dyn's ancestor fit (`runs/motor/worth/reach.py`) used
-  dv1-dv5 frames steered by that prompt, cut at reader_v8 deaths. Dyn stays: the owner accepted such frames as own experience (D016).
-- **The parent** keeps f5's Dyn, foot, flow and planner. Its goals come from **f5_sol** (D016: a pointer re-distilled from Sol's
-  answers to the current brief, with no objective line) if it passes C0'-c; otherwise from **f5_free**, uniform goals (10-16:
-  castle 11 of 30, BoB 0 of 30). Base reads never choose it. hands.py takes its goal source explicitly, and the head_final.pt
-  default goes (a bug fix). The parent is one checkpoint holding all it loads, registered in
-  `lab/baselines.json`; traces print each loaded file's sha256.
+## What learns, and from what (general signals only; telemetry is for evaluation only)
 
-## The learning signal (self-sensed; telemetry never trains, selects, stops or sets a constant)
+- **A try's outcome** is declared on C0-c's card before any telemetry is opened, and scored once.
+  - Success: feet within 12 px of the carried target, grounded and steady for 3 ticks, or a fade climb.Sense reads as an
+    arrival, before the deadline. Within 40 px and still for 2 s is 'stalled', a give-up paying 0. A success with a camera press
+    in its last 2 s pays 0. An unread fade drops the row. Death: climb.Sense only (dark frames, then a lives drop by R041's
+    head; floor case, R044, R046).
+  - Bars, declared now: precision at least 0.8 and recall at least 0.5, with the positive count, against the evaluator's pass on
+    C0-a's tries at the obstacle, plus a looked-at 12 + 12 sheet. A failed rule is revised from its sheet and rescored once on
+    fresh play.
+  - The thinker's `worked` verdict on its own clip is a general reward; it pays only if C1's card says so before scoring.
+- **The controller** learns to execute the thinker's targets at 0.1-5 s, and to survive.
+  - Update: land.py's chunk head on Dyn's imagined chunks, fresh, with a target input, trained on the executed chunks of tries
+    with each try's outcome weighted once. A chunk is positive when it starts within 2.2 s before a success.
+  - Forced variation: eps 0.5 on a retry when Dyn predicts arrival within 20 ticks, 0.1 elsewhere, 0 in reads. Forced ticks log
+    their 256 candidate pads, both costs and the propensity.
+  - Gate (R052's gates a and b; FAILED.md's 10-17 rule): the head sits at weight 0 in the cost until, on held-out bodies'
+    own-sensed forced rows from all sites, the executed chunk's rank under d - w·p predicts success with an AUC 0.05 above d
+    alone and 0.10 above a pad-swapped twin (CI90 by chunk cluster above 0). It is checked at fixed exposure marks by one rule in
+    both arms. w keeps the head's spread within the goal term's (FAILED.md: 133 vs 31). The hint buttons' forced supply and the
+    score shift with them zeroed are reported (R052's critic ignored A).
+  - Dyn, foot and flow stay frozen (R014). Continuing Dyn by Study is queued: it uses no outcome labels, so the twin cannot
+    control it.
+- **The thinker** learns in training through its notebook, notes, kept frames and ledger of tries (player.py), written from its
+  own play (H3) and shared by an arm's bodies. Every arm starts from one time-zero notebook: before any play, one REFLECT call
+  on the brief alone writes MAP, CONTROLS, OBJECTIVES and each body's assign from the thinker's prior, and is hashed. Nothing is
+  copied from earlier runs. R043's names rule covers it, every rewrite and every assign.
+- **Not used:** telemetry, the evaluator's zones, coins, the health band, the hit head, and anything naming a place, object or
+  star.
 
-- **Fade:** at least 3 dark ticks at 10 Hz (`Hud.read`'s luminance test, below 24 or above 250).
-- **Arrival:** a fade, then game view, with no lives drop in a window measured on the agent's own film. It pays once per life for
-  each arrival scene the agent tells apart by its frozen features (one constant, fixed from its own arrivals); the scene where the
-  life began counts as visited. Pause exits cannot occur (the chunks never press START).
-- **Death:** a fade, then a lives drop. Credit stops there, so the drowning warp pays nothing.
-- **Star:** a rise in the counter the schema marks `objective` pays as one arrival, once C0'-b shows no false rises. Code reads
-  schema roles; lives becomes the loss counter.
-- **Not used:** coins, the health band, stored r/rsrc/DIED columns, ledger.py PARAMS, VERIFY and Hud.died constants, thinker
-  goals, and anything naming a place, object or star.
-- **The lives digit** comes from a fresh head (D016), trained on own frames labelled by Sol (not Qwen, R027) and scored once in
-  C0'-b. reader_v8 (fit partly on frames from 121 hand-made save files) never pays the learner; its stored count column serves
-  only C0'-b's first scoring of the fade rules.
+## What the thinker solves, and what it does not
 
-## The learner
-
-The card names the update and what differs from R003, R021 and the selectors that never left their prior (RL-team R1, VRL r1 and
-run2).
-- **Goal head.** It picks the hands' next goal (300 screen cells or 4 edges) on the pointer's schedule, skipping dark frames.
-  - Score: the parent's log-probabilities plus beta·Q(last 3 frames' tokens, goal), through the parent's group rule (on screen if
-    the cells hold more softmax mass than the edges, then the argmax inside that group).
-  - Q starts fresh with a zero output layer and no `runs/motor/propose/` weights, so the trace shows choices equal to the
-    parent's while Q is zero. Ties go to the parent's argmax (random for f5_free).
-  - beta lets a Q gap of 0.5 outweigh the median log-prior gap between the parent's 1st and 5th goals.
-  - In training, 10% of decisions are drawn from the parent's 16 best goals (all 304 for f5_free), with propensity logged. Reads
-    use epsilon 0.
-- **Target:** SARSA over a life's decisions, as in critic v2 (R003): Q(s_k, g_k) <- A_k + gamma^dt_k Q(s_k+1, g_k+1).
-  - A_k is the arrival pay between decisions.
-  - The target is 0 after a death; the decision before a game restart is not trained.
-  - gamma's time constant is the parent's median castle-to-frontier gap (f5_dyn: 117 s, range 59-570 s; R032 and audit23).
-- **Chunk head:** land.py's head on Dyn's imagined chunks, fresh, its weight fixed on the card. A chunk is paid when a paid arrival
-  begins within its 2-s horizon.
-- **Frozen:** Dyn, foot and flow (R014). Weights and replay persist. Training is lock-step only, so the real-time ack defect does
-  not apply. Arms stop only for an instrument, a breach or spend.
+- **Supply.** The thinker sends bodies back where they failed and asks for several tries; the way back is a natural death,
+  fall or respawn, never a restore (H4). The learner is fed by forced chunks starting within 2.2 s before a try's outcome:
+  tries per body-h at the site × forced starts per decisive window × pass rate. Illustration, not measurement: 90 × 0.2 (eps
+  0.1) × 10% is about 2 forced positives per body-h, C1's 1.6 again; eps 0.5 at retries raises the middle factor about
+  fivefold. C0-a measures tries and their pass rate at the obstacle; C1's first window measures forced rows.
+- **Prior art (protocol 6):** VRL r1 and run 2 (10-18: thinker intents, an outcome-trained selector over the hands' chunks,
+  2,550 attempts, KL 0.0002 from its prior), A39/A40, the 10-16 time-to-arrival cost (4,237 attempts, nothing beyond
+  distance), A37, x1S (stopped on cost), R046/R049, R052. What differs: tries concentrated at one site (r1 saw about 2 min of
+  plank per hour); a within-state rank gate on forced rows; credit within 2.2 s of the outcome, not over about 50 segments; a
+  point target and a tight own sense, not vague intents and a clip judge (about 0.55 precision); frozen real-time reads. If C0
+  projects fewer held-out forced positives than the gate needs within the cap, this is r1 again and C1 does not launch (UP).
+- **Not solved:** credit itself (every head here that had to learn which pads cause an outcome failed); reacting to enemies and
+  bosses at 0.1-1 s (only deaths teach it; Q3 tests it only if the obstacle is an enemy); the thinker's view of short outcomes
+  (landed-on 0.83/0.50, R027) and layout errors (10-16: 24% wrong); a cost linear in play (x1S).
 
 ## Arms
 
-- **learn** starts from the parent; **frozen** is the parent.
-- **control**, the shuffled twin, runs the same updates. Each decision's (pay, death before next) pair, and each chunk's pay, comes
-  from a random decision or chunk of the same arm in its last 30 game-minutes. The twin bootstraps where the borrowed pair has no
-  death.
-- **References** (protocol 7): f5_dyn (R032 and audit23 re-scored) and jepa_v2 (16 bodies).
-- **Thinker off** for the primary: `--point 0 --judge none --sol-audit 0`, no notebook, and 0 Codex calls in the trace.
-- **Thinker on** for the parent and the last checkpoint, 16 bodies each. Sol's point enters at the parent's best score, and Q
-  re-ranks it against the parent's next 8 goals. The hands never wait for Sol (last goal or random chunks); latency is reported.
+- **learn:** the notebook and the controller learn.
+- **frozen:** the parent controller with the time-zero notebook, read-only; `q3_parent` in `lab/baselines.json`, with the
+  prompt, REFLECT, brief (e154275c), model, effort, cadence, concurrency, f5_sol head and time-zero notebook by hash.
+- **control, the shuffled twin:** the same updates and update count. Only the controller's training labels are shuffled: each
+  try's outcome comes from a random try of the same arm in its last 30 game-minutes (climb.py's twin rule). Its thinker sees
+  true outcomes.
+- **Read-only, in every read:** notebook, notes, ledger, kept frames and assignments are a copied snapshot of the checkpoint that
+  nothing writes to; REFLECT is off; only each body's own last 3 decisions change.
+- **Programs** are off in every arm, so the controller's learning is what is measured. Frozen and learn's last checkpoint are
+  also read with programs on (D005). Programs off limits the thinker (D009): the owner confirms it before C0-a.
+- **Thinker off:** learn's last controller and the parent with f5_sol goals and 0 Codex calls, on R045's read list (retention
+  and attribution).
 
-## The primary and the evaluator (fixed before any arm runs; telemetry for evaluation only)
+## The primary and the evaluator (fixed before C0-a; telemetry for evaluation only)
 
-- **Reads:** frozen, from power-on, 20 min per body, on the real-time fleet with latency (H5). Every arm and C0'-d use one list of
-  new seeds and one save file.
-- **The ladder** is the owner's D014 milestones, as drive.py's Route stages: castle (2), painting-room area (3), BoB (4), the
-  Chomp's lawn (5).
-  - A death is health below 0x100 with a nonzero action.
-  - The stages never reach the agent as goal, reward, label, threshold, restart rule, curriculum or checkpoint choice.
-- **Primary:** the share of bodies that reach the frontier, the deepest stage the parent reaches in 15-40% of its C0'-d reads.
-  - If the parent reaches the frontier before its first death in at least 15% of reads, only arrivals before the first death
-    count.
-  - Otherwise any arrival counts, and a pass also needs learn's per-life rate above frozen's in power-on lives and in respawn
-    lives separately (point estimates).
-  - If no stage is in the band, the primary is the time to the deepest stage reached in over 40% of reads (20 min if never; a
-    one-sided rank test).
-- **Sizing:** the larger of the launcher's 20-event floor and joint power 0.8 at 2x against both controls (one-sided Fisher,
-  simulated). That is 67 bodies per arm at a base of 0.30, 80 at 0.25, 100 at 0.20 and 135 at 0.15; below that, 3x.
-- **Test:** the 600-h checkpoint must beat each control (Fisher, p < 0.05). Its deaths per minute alive before each body's first
-  frontier arrival must not be up against frozen: the CI90 of the ratio may not lie wholly above 1.
-- **B1** also needs distinct arrival kinds per life, by the agent's frozen sense, to rise against both controls. Otherwise the
-  result is a gameplay gain, not B1.
-- **Reported beside:** stages before the first death and the time to each; per-life rates by how the life began; distinct levels
-  and deaths per minute by level; course minutes and the deepest course zone; painting-jump attempts per body-hour and success per
-  attempt (BoB within 3 s); the share of goals changed; retention against frozen (goal arrivals per minute, jumps per hour);
-  body-hours to the first checkpoint above both controls; a looked-at sheet of 12 frontier lives and 12 deaths.
+- **Reads.** Frozen checkpoints from power-on, 40 min per body, eps 0, on the real-time fleet with H5, new seeds, one save. C0-a
+  only chooses the obstacle and sets the size; C2's reads run in one block after C1, two arms per 40-min window (one per process,
+  16 bodies per GPU), counterbalanced. Concurrency stays at C0-a's 32 thinker bodies. A window with p50 answer age over 20 s or
+  over 5% failed calls is void and re-run.
+- **The ladder:** scripts/ladder.py's stages plus zones inside the first course, declared before C0-a. They never reach the agent.
+- **The obstacle:** the first transition whose start stage at least half of C0-a's reads reach and at most 40% of those pass. A
+  visit is an entry to its approach zone, ending in a pass, a death, leaving, or 60 s without a pass. If none qualifies, the
+  primary is the time from the deepest stage reached in over 40% of reads to the next (40 min if never; one-sided rank test).
+- **Primary, the agent:** passes per visit, learn's last checkpoint (controller and notebook) against frozen.
+- **Primary, the controller:** passes per visit, learn's last controller against control's last controller and against the
+  parent, all with the time-zero notebook.
+- **Tests:** one-sided body-permutation tests at p < 0.05, denominators visits and time alive in the zone; joint power 0.8 at 2x
+  over the three comparisons from C0-a's pass rate and visits per body-hour, inflated by the body design effect, floored at 20
+  events per arm.
+- **B1 (SP)** needs both primaries and learn's pass rate rising across checkpoints 0 (frozen), middle and last (one-sided
+  slope test). The agent primary alone is PP. learn against control, each with its own notebook, is reported, not tested.
+- **Guard:** from power-on, stages before the obstacle and the time to it are not worse than frozen's (CI90 not wholly below 0),
+  and deaths per minute alive are not up.
+- **Retention:** castle before the first death, and thinker-off painting-room share and goal arrivals per minute, are not below
+  the parent's.
+- **Secondary** (one-sided, never passes B1): the deepest stage within 40 min, learn against frozen.
+- **Reported beside:** tries and visits per body-hour at the obstacle and time back to it (B3); the follow rate (targets reached
+  per target issued, 24-target sheet); deaths per minute alive by goal age (0-5, 5-15, over 15 s) and pending answer, with a
+  12-death sheet; the camera-button share (learn over 1.5x frozen's is BR); stages and deaths by stage; points per body-hour and
+  answer age; names (R043's rule); looked-at sheets of 12 passes and 12 failures.
 
-## Steps (each a card; R030-R033 carry over)
+## Steps (each a card)
 
-**C0'. Instruments** (at most 2 fleet-hours each).
-- **a.** `scripts/ladder.py` scores R032 and audit23 into the f5_dyn reference row, giving per-stage rates per body and per life,
-  shares before the first death, gaps, and the design effect.
-- **b.** The sense rules are declared in the card before any telemetry is opened. They are then scored once on CPU, on the stored
-  count column (dark = all -1, lives in column 2) of R032, the pilot's clean store and run40-46; the Q1-C2a-trace stores are not
-  used.
-  - Report precision and recall; deaths paid as arrivals, with a 12-death sheet; which transitions fade (the lobby-to-painting-room
-    door included); the scene rule's leak and miss; false star rises.
-  - If the leak is above 0.25, at most 2 arrivals pay per life.
-  - A failed rule is revised from the sheet and rescored once on fresh play, never iterated against telemetry.
-  - Pre-check (73 body-h): 635/635 level changes fade; a lives drop follows 40/40 deaths and 0/607 other fades.
-  - The fresh lives head (D016): Sol labels the lives digit on own frames from stores split by body, at most 1% of the weekly
-    meter. Report its accuracy on held-out bodies and rescore the death rule with it before C1.
-- **c.** f5_sol. Restore 5ad5143's `review.Pointer` as a hands.py goal source; it is also the thinker-on path.
-  - The prompt has no objective line and asks for "progress toward the brief's objective"; review.BODY is not used.
-  - The D008 brief is finished first and frozen by hash.
-  - Sol is the only goal source: 16 bodies for about 60 min, about 1,700 answers. Stop if s2_weekly rises 2 points.
-  - Tracked distillation scripts write only under `runs/lab/<card>/`; `runs/motor/propose/*` stays untouched.
-  - Pass: it beats a shuffled-label head and the mean heatmap on held-out agreement.
-  - Report the share of Sol's targets that name a course, a star or its object.
-- **d.** Base reads of f5_sol and f5_free (32 bodies x 20 min each) set the frontier, the primary's form, the size and gamma.
-- **e.** A `restart_every` flag in fleet.py relaunches each game every 30 game-minutes and keeps the save (a game restart, H4). The
-  interval is hand-set and the same in both arms.
-  - Measure body-hours per wall-hour (R033: 43).
-  - Measure H5 at 16 bodies in one and in two real-time processes; only 12 have been measured (R032: p99 64 ms, fleet counter
-    95 ms). If 16 fails, reads use 12 per process.
-- **f.** The trace follows one goal decision end to end: tokens, goal, chunk, pads, fade, lives window, pay, stored row, target,
-  update, changed choice. It lists the columns the update reads and shows `Route.oracle` is None.
+**Built first** (one builder, one reviewer who runs it): every requirement above not yet in the tree, including a learner load
+path that gives the goal source the run and the brief (land.load passes neither today), forced-tick logging, meter logs per
+window, zones and visits in ladder.py, and q3_parent. Tests fail on a stale or uncarried answer, a pre-empted try, a goal set by
+an answer from before a fade, a read that writes or leaks between bodies, a call to another model, a tick over 100 ms with a fake
+S2 that sleeps 5 s, and a wrong frame age.
 
-**C1. Learning, then frozen reads.** learn and control train side by side in lock-step, 16 bodies each. Checkpoints fall at 25, 75,
-200 and 600 game body-hours; 600 is about 14 wall-hours.
-- **Reads** follow training: 600 h, control and frozen at C0'-d's size; the other checkpoints, jepa_v2 and thinker-on at 16 bodies.
-  They take 4-6 h on two real-time processes.
-- **First window** (with protocol 4): Q varies across a state's goals; at least 5% of decisions change the parent's goal; a
-  changed goal changes the planner's pick from the same pool; the chunk head changes some picks; control's rates beside.
-- **At 75 h:** on held-out bodies' exploratory decisions, Q's within-state rank of the drawn goal predicts arrival (AUC, with its
-  positive count) better than the twin's.
+**C0. Instruments** (at most 2 fleet-hours each; Codex points on each card)
+- **a. Thinker-led base read.** Nothing learns; frozen's first read. 2 x 16 bodies x 40 min from power-on in real time: 21.3
+  body-h, about 13 points at 0.6 (9-21 at 0.4-1.0). It gives the stages and time to each, the obstacle, visits, passes and tries
+  per body-hour there, the tries' pass rate, time back, deaths per minute alive, the design effect, points per body-hour, answer
+  age and names, all to be measured in C0-a. If its p50 is over 15 s, every window runs 2 x 8 and C0-a is read again.
+- **b. H5 with the thinker running**, in a's read, with the slowest ticks around answers and rewrites. If 16 per process fail,
+  12 (R032).
+- **c. Sync and senses**, on CPU: 24 carried points at the measured p50 and p90 answer age against the thinker's phrase (bar 'at
+  least k of 24 on the named thing', k on the card before scoring; C1 waits for it); the try outcome against its bars; the death
+  rule (as R046).
+- **d. Trace**, paced lock-step with learning on, the exact Q3 learner module: one answer end to end (ask frame, carried point,
+  candidates, pads, outcome, next prompt's report, stored row, update, changed choice) and one note through a rewrite.
+  `Route.oracle` is None.
 
-**C2. Only at a stall** (diagnostic: oracle, D004/D007).
-- The same learner, from the same parent, is also paid by new 500-u telemetry cells per life. The lawn stays withheld.
-- Its weights, replay, pay rule and grid stay in its own directory. They never become a parent, initialisation, baseline, label or
-  threshold, and it passes no rung.
-- learn and control run with `--oracle off`.
+**C1. Learning.** learn and control side by side, 16 bodies each, thinker on, lock-step paced at 10 Hz (so the thinker's lag in
+game time equals real time, and the ack defect does not apply). Restarts only at game over; the save persists; at least 3
+checkpoints. The card states body-hours and points per arm, and sizes the gate from C0's projection (held-out forced positives
+for an AUC gain of 0.10 at power 0.8).
+- **First window** (protocol 4): the head updates and its ranking varies within a state; forced chunks include every button at a
+  logged rate; forced rows per body-hour are measured in both arms; a 12-try sheet is looked at; no telemetry is in the loop. C1
+  stops as UP (spend) if the projection at the cap falls short.
+- **Report-only** (nothing switches on them, H1): the gate's AUC on obstacle-zone rows, labelled by own-sensed outcome; the share
+  of training ticks in retries.
+
+**C2. Frozen reads**, one interleaved block after C1: at C0-a's size, frozen, learn's last checkpoint, and learn's and control's
+last controllers with the time-zero notebook; at 16 bodies, learn's middle checkpoint, control's last with its own notebook, the
+parent with learn's notebook, and frozen and learn's last with programs on (D005); thinker-off reads, free.
+
+**C3. Only at a stall** (diagnostic: oracle, D004/D007): the same learner paid by the evaluator's passes, quarantined, passing
+no rung.
+
+## The Codex budget
+
+- **Measured, points per thinker-on body-hour:** R043 0.13-0.40 (meter 0 -> 2 in whole points over 7.54 body-h, short prompt);
+  couch16+17 0.40 (192-word brief); VRL r1 about 1.0; REPORT line 276 0.42-1.17; x1S 0.7-1.2. Q3's prompt is about 1.7x
+  couch16's. Plan at 0.6 and stress-test at 1.0 until C0-a measures.
+- **Cost:** C0 about 30 body-h; C2 about 139 (four reads of 21.3, five of 10.7); together about 101 points at 0.6, 169 at 1.0.
+  C1 burns 32 body-h, about 19 points, per wall-hour at 0.6; each further point buys 0.83 training body-h per arm.
+- **The meter is weekly**, reads 0% now and resets 11-01 and 11-08. With all of two windows, C1 gets about 82 body-h per arm at
+  0.6 and about 15 at 1.0 (R049 had 40).
+- **The owner sets the cap** before C0-a. Each card states its points, and `s2.max_weekly` stops it there.
 
 ## Readings
 
-- **Up against both controls, pre-frontier deaths not up, retention kept:** the loop closes on self-sensed progress. At a castle
-  or course-entry frontier it is recorded as a compliant replication of R003. The first stage that did not rise sets Q3; B2 (the
-  stake) is read once lives reach the lawn.
-- **Painting-jump success per attempt up:** a precise act was learned from its own outcome. Attempts up, success flat: goal credit
-  only.
-- **Up against frozen only:** goal re-ranking, not credit.
-- **Flat, instruments passing:** under about 100 frontier arrivals in training (telemetry count) is UP (supply). Otherwise C2
-  runs: oracle up, the own signal is too sparse (next, a within-level sense, R020); oracle flat, the learner or credit is the block.
-- **Ladder flat, distinct arrivals up:** progress off the ladder, not a null.
-- **Pre-frontier deaths up:** a death is paid as an arrival; BR after the film. **Gain only with the thinker on:** scaffolding.
-  **Failed instrument:** BR.
+- **Both primaries, guard, retention, rising curve:** B1. The controller learned to execute the thinker's targets from its own
+  outcomes, a first here.
+- **Agent primary only:** the notebook carries the gain: thinker learning (H3), PP. With one notebook lineage per arm, a second
+  lineage is needed before it is called learning.
+- **Controller primary only:** PP, with the notebook diff.
+- **Visits up, passes per visit flat:** the thinker learned where to practise, not how.
+- **Up thinker-on, flat thinker-off:** the controller learned to follow, not to act alone.
+- The thinker's prior, including the time-zero notebook, is in every arm, so it cannot make learn beat frozen.
+- **Flat, instruments passing:** UP if forced positives fell short or the cap stopped an arm; otherwise VN for this learner, and
+  C3 next. **learn below frozen:** VN after the notebook diff and the film.
+- **Deaths up, a death or stall paid as success, camera share over 1.5x, or a failed instrument:** BR.
 
 ## Forecast (author's judgement)
 
-- P(pass) = 0.3 at a castle frontier, 0.2 at a BoB frontier. For: goal and chunk are explicit choices, and R001 and R003 learned
-  door and course conversion from own events. Against: no learner here changed frozen play from events this sparse without a
-  route or the warp; selectors over the hands never left their prior (RL-team R1; VRL r1, KL 0.0002); heads learned the scene,
-  not the choice; castle to BoB takes 59-570 s with no own event between; R021 and R016 were nulls; forecasts at the objective
-  were optimistic (R028).
-- P(stall at or before course entry | rise) = 0.7.
+- **P(C0-a names an obstacle by the band rule) = 0.65.** Basis: couch1 (1 of 8 to BoB within 40 min) and R045 (thinker off:
+  painting room 8 of 32, BoB 0). Likely the painting jump or the walk into the castle.
+- **Outcome:** SP 0.07; PP through the notebook 0.17; UP (supply or cap) 0.30; VN 0.36, of which learn below frozen 0.12; BR 0.10.
+- **For:** aimed, repeated tries with forced variation where credit falls; the prior cancels; the gate is the one rule that has
+  ranked forced candidates here (P(dry), FAILED.md 10-17).
+- **Against:** learning in the controller has never worked here (R052, R049, R046, VRL r1, x1F, the 10-16 time-to-arrival
+  cost); directions are 10-19 s stale; the cap may buy fewer training hours than R049's null; forecasts at the objective have
+  been optimistic (R028).
 
-## Budget and rules for this window
+## Rules for this window
 
-- **Time and Codex.** C0' takes about 3 days and 6-8 fleet-hours, C1 about 1.5 days, and C2 1 day if needed. Codex is at most
-  2% in C0'-c, 1% for the lives labels, 0% with the thinker off, and its share for the thinker-on reads is set on their card.
-- **The stake is withheld.** It is never a goal, label or practice site; lawn arrivals and stake landings are reported.
-- **Nothing outside Q2 launches** apart from its instruments, bug fixes and owner requests that leave it unchanged. Ideas go to
-  `lab/ideas.md`; a change of direction gets pushback, then queue or override.
-- **Opened** by the owner on 10-25 (D015), with his answers in D016. The clean parent replaces f5_dyn as D013's frozen arm. Until
-  C1's verdict the deliverable is a classified answer with numbers, not a star. No within-course signal enters before Q3 (D016).
+- **Frozen by hash, the same in every arm:** model (gpt-6.1-sol), effort (medium), cadence, concurrency, prompt and REFLECT text,
+  brief, time-zero notebook and reflex head. They are set on C0-a's card, which measures cost at those settings. C1's card may
+  change only the number of checkpoints; any other change is a new card and a fresh read of frozen.
+- **The obstacle is the evaluator's**: never a goal, prompt line, label, reward, threshold or curriculum. No developer text names
+  a place, object or star.
+- **Nothing outside Q3 launches** apart from its instruments, bug fixes and owner requests that leave it unchanged. Ideas go to
+  `lab/ideas.md`.
+- **Q2 closes with R049 (UP) and R052 (VN)** when Q3 is ratified. Until C1's verdict, the deliverable is a classified answer
+  with numbers, not a star.
