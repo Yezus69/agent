@@ -17,10 +17,16 @@ covers why nothing learned, and `CATALOGUE.md` lists all 50 architectures. The l
   boundaries held, capture-to-pad p99 at most 64 ms, fleet counter at most 94 ms) with 708 jumps from land per body-hour. All
   those jumps were on the castle grounds and none was a raised landing (0 of 2,332). The planner was idle (no goals), so a
   C2 learner's own compute is not covered.
-- **Before C2a can launch:** its frozen arm `f5_dyn` cannot run on `core` (commit 1794345 deleted the Dyn live path from
-  `scripts/drive.py`). From power-on without goals, bodies stay on the castle grounds, where raised landings are about 1 in
-  1,000 jumps. C2 needs the agent itself to reach places with raised surfaces (H4 forbids placement), a frozen arm that runs
-  on its command, and an online version of the evaluator's outcome for the oracle arm.
+- **Q1 was superseded by the owner at 19:09 (D014).** The progress question replaces it once red-teamed. The landing-skill
+  C2a plan was dropped and not launched. What its setup left on `core` (D013, R032, R033):
+  - `f5_dyn` restored as `couch/agent/hands.py`, matching the audit: castle 7/12, course 4/12, 0.0017 raised landings per
+    jump, H5 met at 12 bodies. `jepa_v2` never leaves the castle grounds (R031).
+  - The online evaluator `scripts/landings.Stream` equals the offline one (350/350). `couch/agent/land.py` is an
+    oracle-paid landing head on Dyn's imagined chunks (`drive.py --oracle`, diagnostic only).
+  - Lock-step runs about 43 game body-hours per wall-hour at 16 bodies per process.
+  - **Site drifts with play time.** After 13-69 game-minutes some bodies reach the courtyard and land on its walkways about
+    100 times each. Both learning arms reached 0.012-0.016 raised landings per jump against 0.0017 frozen, the shuffled twin
+    higher. Read progress only on frozen checkpoints of fixed length from power-on.
 
 ## What exists and is measured (use it; do not rebuild it)
 
@@ -28,8 +34,9 @@ covers why nothing learned, and `CATALOGUE.md` lists all 50 architectures. The l
   fleet (protocol v5). ViZDoom adapter (`couch/adapter/doom.py`), never trained on.
 - **Perception.** Frozen DINOv3 ViT-B/16 tokens (PCA-64). Position is decodable from one frame; raw retrieval is view-bound
   (R011).
-- **Controls.** Dyn f5 (baseline `f5_dyn`): walking learned by experiment (R008); a random-shooting planner over coherent chunks.
-  No command on `core` plays it (its live path was deleted on 10-24); the pilot ran it from branch `s5-pilot`.
+- **Controls.** Dyn f5 (baseline `f5_dyn`): walking learned by experiment (R008); a random-shooting planner over coherent chunks
+  toward the distilled pointer's screen goals. Its thinker-off path runs on `core` through `couch/agent/hands.py`
+  (`--learner runs/hands/f5/dyn.pt --learner-module couch.agent.hands`; R032).
 - **Q1's evaluator** (`scripts/landings.py`, evaluation only, never read by the agent). An attempt is a jump from land; falls
   and knockbacks are not attempts. A success lands at least 60 u above the take-off floor and stays there 0.5 s, on an object
   or a step (game collision meshes from `extern/sm64-port`). Two 24+24 check sheets agreed with the film 96/96 (R030).
@@ -57,11 +64,8 @@ covers why nothing learned, and `CATALOGUE.md` lists all 50 architectures. The l
   Fixing the launcher needs the owner's decision (`scripts/lab.py` is protected).
 - Real-time replay logs the chosen pads, not the acknowledged ones; real-time learning needs acks or a delay model.
 - Every result before 10-02 rests on documents only; the raw data is gone.
-- The three `scripts/lab.py` guard holes found after the hooks went live were fixed on 10-25, under the owner's D003. System
-  notifications are no longer taken as his words. Moves and deletions of protected files are blocked. `git stash list` and
-  `git stash show` are allowed.
-- Open questions (a)-(c) were answered by the owner on 10-25 (D007-D010). Q1's C2a text says it "needs the owner's yes";
-  D004/D007 is that yes.
+- `couch/tests/test_adapter_sm64.py::test_close_quits_and_releases_lease` fails only inside the full suite (passes 5/5
+  alone): a race in its fake socket, untouched since 2b0355d.
 
 ## Lessons with evidence (run `scripts/lab.py prior` before contradicting one)
 
