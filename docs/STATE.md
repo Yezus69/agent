@@ -48,6 +48,7 @@ file under 80 lines. Results go to `lab/results.jsonl`, not here.
 - **Evaluators** (telemetry, evaluation only): landings (R030, 96/96 on the film), the ladder with painting jumps (R035, R039),
   the own-sense scorer (R038).
 - **World model.** JEPA v2 (baseline `jepa_v2`) is action-conditioned at 1-2 s (R010); its live planner never steered (R022).
+  Thinker: Codex CLI (Sol about 10 s per answer; about 1 weekly point per 1,000 medium-effort calls, R043); vLLM off.
 - **Senses an agent may load** (no telemetry in labels, thresholds or selection): lives (R041's Sol-labelled head; reader_v8
   misreads the digit 1), coins (39/40 by eye; `runs/s5/loopon/VERIFY.md`), Dyn's foot head (it marks the ground under an elevated body).
 - **Not loadable until rebuilt as in `runs/s5/PROVENANCE.md`:** self-sensed deaths (stored bits admitted by telemetry
@@ -55,7 +56,6 @@ file under 80 lines. Results go to `lab/results.jsonl`, not here.
   the diagnostic-only avatar.npz). Excluded as telemetry-contaminated: crl_F, hurt8, the hit-decoder defaults, the run43
   prototype, and the WM2 lineage trained on placed starts.
 - **Stores.** About 1.65 TB of own play; the clean list is `runs/s5/learner/CLEAN_STORES.json` (13 stores, 740 body-hours).
-- **Thinker.** Codex CLI (Sol, Astra, Luna), about 8 s per answer, rate-limited; the local vLLM stays off.
 
 ## Open defects (fix before relying on the measurement)
 
