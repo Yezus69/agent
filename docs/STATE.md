@@ -33,29 +33,23 @@ file under 80 lines. Results go to `lab/results.jsonl`, not here.
 
 ## C0 status (10-26; cards in `lab/cards/`; about 4 of the 30 C0 points spent)
 
-- **C0-a read (R062 PP)**, gpt-6.1-sol, 16 reads x 40 min (2 windows x 8 thinker bodies, D021; concurrency frozen at that
-  for every later read, at most 4 calls in flight): door 15/16, castle 11/16, BoB 1/16; answer age p50 7.6 s; 0 failed
-  calls; H5 holds at 8 bodies per process (C0-b, p99 at most 52.8 ms); 0.375 points per body-hour. **Follow rate 3.1%**
-  (25 of 801 targets reached): 57% of tries end with the target carried off the frame. **The declared painting-room zone is
-  wrong** (Q2's stage 3, an x-z circle with no height test, takes in the lobby's west staircase and landing; frames looked
-  at): the declared obstacle painting room -> BoB is an artifact; with the room at level 6, x < -3300 (post hoc,
-  `runs/lab/Q3-C0a-base/20261026-123710/room_boundary_*`) the obstacle is castle -> painting room (11 reach, 3 pass, 0.13
-  passes per visit, 0 passes during tries). The corrected zone must be declared before C1; R045's painting-room counts used
-  the same flawed zone.
-- **C0-c (R063 VN):** the carried target sits on the named thing in 3 of 24 looked-at tiles (bar 16), so C1 waits (Q3);
-  the try outcome cannot be scored at the obstacle (no try passed it); the death rule calls 40/40 health deaths but misreads
-  door wipes at 0 lives as deaths (6 of 46, floor case).
-- **Thinker capacity:** Sol was throttled by day (R056, R058, R059: 429 then 10-min lockouts) but served all of C0-a from
-  12:37 with no retry. gpt-6.1-terra (R064, replay of 120 C0-a prompts): 2.6x faster, agrees with Sol on 9 of 12 pairs,
-  Sol better on 2. Luna pipeline check R060. **C0-d (R065 SP)** on Sol: every link of one answer closed with learning on
-  (ask, carried point, try success, report in the next prompt, 29 rows, 10 updates, rankings changed, w 0), a note
-  reached a rewrite, 0.5 points per body-hour; D023/D024 invalidate the card for the new design.
-- **Owner, 10-26:** D023 made gpt-6.1-terra the thinker and asked for a pixel hand-off fix; D024 (14:14) dropped that fix
-  and asked for a design, checked against prior art and sized, of a command-based link (short plans in the thinker's
-  words, a controller conditioned on them that learns from hindsight descriptions, the thinker's grades and its own
-  senses, a thinker that learns what the body can do), brought to him before anything is built. The pixel fix was
-  built and tested but never run: parked in `runs/lab/Q3-handoff-fix/` (patch, match calibration, and a one-life death
-  rule that removes R063's 6 false deaths offline).
+- **C0-a read (R062 PP)**, Sol, 16 reads x 40 min (2 windows x 8 bodies, D021; at most 4 calls in flight for every
+  later read): door 15/16, castle 11/16, BoB 1/16; answer age p50 7.6 s; 0 failed calls; H5 holds (C0-b, p99 at most
+  52.8 ms); 0.375 points per body-hour. **Follow rate 3.1%** (25 of 801): 57% of tries end with the target off the frame.
+  **The declared painting-room zone is wrong** (an x-z circle that takes in the lobby's west staircase); with the room at
+  level 6, x < -3300 (post hoc, `room_boundary_*` in the run) the obstacle is castle -> painting room (11 reach, 3 pass,
+  0 passes during tries). Declare the corrected zone before C1; R045's room counts used the flawed zone.
+- **C0-c (R063 VN):** the carried target is on the named thing in 3 of 24 looked-at tiles (bar 16); the try outcome is
+  unscorable at the obstacle; the death rule calls 40/40 health deaths but reads 6 door wipes at 0 lives as deaths.
+- **Thinker:** Sol was throttled by day (R056, R058, R059) but served C0-a with no retry. Terra (R064, 120 replayed
+  prompts): 2.6x faster, agrees with Sol on 9 of 12 pairs, Sol better on 2. Luna pipeline check R060.
+- **C0-d (R065 SP)** on Sol: every link of one answer closed with learning on (carried point, try success, report in the
+  next prompt, 29 rows, 10 updates, rankings changed, w 0), a note reached a rewrite; D023/D024 invalidate the card.
+- **Owner, 10-26:** D023 made gpt-6.1-terra the thinker. D024 (14:14) dropped D023's pixel hand-off fix and asked for a
+  design, checked against prior art and sized, of a command-based link (short plans in the thinker's words, a controller
+  conditioned on them that learns from hindsight descriptions, the thinker's grades and its own senses, a thinker that
+  learns what the body can do), brought to him before anything is built. The pixel fix (built, 31 tests, never run) is
+  parked in `runs/lab/Q3-handoff-fix/` with a one-life death rule that removes R063's 6 false deaths offline.
 
 ## Open defects (fix before relying on the measurement)
 
