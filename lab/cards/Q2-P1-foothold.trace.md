@@ -1,7 +1,8 @@
 # Trace for Q2-P1-foothold: one forced chunk, from the store to a changed ranking
 
-Source: Q2-P1-foothold-trace (R050), the exact command on `Q2-C1-trace/20261026-012759/learn`, bodies 0-7, 300 updates per arm.
-Log and outputs: `runs/lab/Q2-P1-foothold-trace/20261026-044330/{stdout.log,foothold.json,foothold.md,sheet.jpg}`. Models from
+Source: Q2-P1-foothold-trace (R051 at b742604, after the review's fixes; R050 at 8cee7ee walked the same chunk with identical numbers),
+the exact command on `Q2-C1-trace/20261026-012759/learn`, bodies 0-7, 300 updates per arm.
+Log and outputs: `runs/lab/Q2-P1-foothold-trace/20261026-053857/{stdout.log,foothold.json,foothold.md,sheet.jpg}`. Models from
 `runs/lab/Q2-C0f-trace/20261025-232251/parent.pt` (baseline `q2_parent_sol`, sha256 e07d5249...).
 
 1. **Observation.** Body 0, tick 2014 of the store. Dyn's state h0 is computed from the store's token rows 2012-2014, the foot
@@ -29,5 +30,5 @@ Log and outputs: `runs/lab/Q2-P1-foothold-trace/20261026-044330/{stdout.log,foot
 9. **No telemetry.** The script reads the store's tok, foot, pad, meter (fades), flag (resets, cuts, own-sensed deaths) and thumb
    columns and trace.bin's src; never `telem/` or any RAM value.
 10. **What the trace also showed.** The training loss fell to 0.07 within 100 updates on 100 training rows (memorisation), so the
-    card validates every 50 updates and keeps the best validation state. The sheet read true on 9 of 12 rows; three rows of one
-    cluster put the goal about 40 px from the later foot after a camera turn (Flow drift).
+    card validates every 50 updates and keeps the best validation state. R051's sheet, one row per chunk cluster, reads true on 7
+    of 10 rows; 3 cannot be judged from the thumbnails after large camera changes, and none is clearly wrong.
