@@ -46,3 +46,9 @@ The relaunch runs the same command on code that fixes two learning bugs found by
 fades counted as arrivals; R068) and five smaller ones. The walked links above are unchanged by the fixes: the first window of
 Q3-body-learn2 re-checks the stored executed pads against learn/trace.bin, the weighted share of the greedy candidate, and that
 unpaid fades reach Terra for grading.
+
+## Addendum after R069 (for Q3-body-learn3)
+
+Same command and walked links; the heads changed (goal- and words-centred dot products, replay ratio 2, dropout and weight decay)
+and every check row now carries held-out losses against chance, so the first window of Q3-body-learn3 re-checks that the reach and
+did-line heads sit at or below chance on held-out decisions while their shuffled copies stay at chance.

@@ -24,7 +24,7 @@ from couch.agent.stub_learner import Point
 
 K, EVERY, EPS, EPS_FAIL, HINT, STALE, SMAX = 16, 10, 0.3, 0.5, 60, 100, 15
 GAP, BACK, SLOTS, TURN, HELD, MEMORY, MATURE, PH, RING = 120, (150, 100, 50), 16, 15, 4, 18000, 1200, 1024, 64
-HORIZONS, CHECK, BAR, BATCH, RATIO, CAPACITY = (10, 20, 30, 40, 50), 9000, 0.05, 64, 8, 400000
+HORIZONS, CHECK, BAR, BATCH, RATIO, CAPACITY, E, DROP, DECAY, SLACK = (10, 20, 30, 40, 50), 9000, 0.05, 64, 2, 400000, 64, 0.2, 1e-2, 0.02
 MODEL, EFFORT, CALLS, SPACE, COOL, WAIT = "gpt-6.1-terra", "medium", 4, 1.0, 600.0, 60.0
 CONS = ("dx10", "dy10", "dx20", "dy20", "air10", "air20", "land10", "land20", "fade10", "fade20", "death20", "coin20", "star20")
 NB, NX, NC, NG = 4, 808, 256, 256
@@ -236,11 +236,12 @@ class Commands(player.Thinker):
 
 
 class MLP(nn.Module):
-    def __init__(self, i, o, hid=256):
+    def __init__(self, i, o, hid=256, drop=DROP, zero=True):
         super().__init__()
-        self.net = nn.Sequential(nn.Linear(i, hid), nn.GELU(), nn.Linear(hid, hid), nn.GELU(), nn.Linear(hid, o))
-        nn.init.zeros_(self.net[-1].weight)
-        nn.init.zeros_(self.net[-1].bias)
+        self.net = nn.Sequential(nn.Linear(i, hid), nn.GELU(), nn.Dropout(drop), nn.Linear(hid, hid), nn.GELU(), nn.Dropout(drop), nn.Linear(hid, o))
+        if zero:
+            nn.init.zeros_(self.net[-1].weight)
+            nn.init.zeros_(self.net[-1].bias)
 
     def forward(self, x):
         return self.net(x)
@@ -249,17 +250,43 @@ class MLP(nn.Module):
 class Heads(nn.Module):
     def __init__(self):
         super().__init__()
-        self.C, self.R, self.A, self.V = MLP(NX, len(CONS)), MLP(NX + NG + 1, 1), MLP(NX + NC, 1), MLP(256 + NC, 1)
+        self.C, self.V = MLP(NX, len(CONS)), MLP(256 + NC, 1)
+        self.fR, self.gR, self.fA, self.gA = MLP(NX, E, zero=False), MLP(NG + 1, E, zero=False), MLP(NX, E, zero=False), MLP(NC, E, zero=False)
+        self.register_buffer("rbar", torch.zeros(1, E))
+        self.register_buffer("abar", torch.zeros(1, E))
 
-    def q(self, x, c):
-        return self.A(torch.cat([x, c[:, None].expand(-1, x.shape[1], -1)], -1))[..., 0]
+    @staticmethod
+    def centre(e, bar, train):
+        if not train:
+            return e - bar
+        m = e.mean(0, keepdim=True)
+        with torch.no_grad():
+            bar.mul_(0.99).add_(0.01 * m.detach())
+        return e - m
+
+    def q(self, x, c, train=False):
+        u = self.centre(self.gA(c), self.abar, train)
+        return (self.fA(x) * u[:, None]).sum(-1) / math.sqrt(E)
 
     def v(self, h0, c):
         return self.V(torch.cat([h0, c], -1))[..., 0]
 
-    def r(self, x, g, hz):
-        B, S = x.shape[:2]
-        return self.R(torch.cat([x, g[:, None].expand(-1, S, -1), hz[:, None, None].expand(-1, S, 1)], -1))[..., 0]
+    def r(self, x, g, hz, train=False):
+        u = self.centre(self.gR(torch.cat([g, hz[:, None]], -1)), self.rbar, train)
+        return (self.fR(x) * u[:, None]).sum(-1) / math.sqrt(E)
+
+
+def closs(o, y):
+    m = ~torch.isnan(y)
+    yb = torch.nan_to_num(y)
+    l = torch.where(m[:, :NB], F.smooth_l1_loss(o[:, :NB], yb[:, :NB], reduction="none"), 0).sum() / m[:, :NB].sum().clamp_min(1)
+    return l + torch.where(m[:, NB:], F.binary_cross_entropy_with_logits(o[:, NB:], yb[:, NB:], reduction="none"), 0).sum() / m[:, NB:].sum().clamp_min(1)
+
+
+def const(mu, n, dev):
+    mu = np.nan_to_num(np.asarray(mu, np.float64))
+    o = np.concatenate([mu[:NB], np.log(np.clip(mu[NB:], 1e-4, 1 - 1e-4) / (1 - np.clip(mu[NB:], 1e-4, 1 - 1e-4)))])
+    return torch.as_tensor(np.tile(o, (n, 1)), dtype=torch.float32, device=dev)
 
 
 def summary(futs, factors):
@@ -328,7 +355,8 @@ class Body(hands.Hands):
         if learn:
             self.tdyn = copy.deepcopy(dyn).to(self.tdev).eval()
             self.live, self.base = copy.deepcopy(self.ctrl).to(self.tdev).train(), Heads().to(self.tdev).train()
-            self.opt = torch.optim.AdamW(list(self.live.parameters()) + list(self.base.parameters()), lr, weight_decay=1e-4)
+            self.opt = torch.optim.AdamW(list(self.live.parameters()) + list(self.base.parameters()), lr, weight_decay=DECAY)
+        self.used, self.above = collections.Counter(), collections.Counter()
 
     def log(self, name, row):
         if self.dir is not None:
@@ -729,30 +757,32 @@ class Body(hands.Hands):
         src = recent if len(recent) else ok
         return v[field][src[self.rng.integers(0, len(src), size)]]
 
+    def room(self, name, size):
+        if size == 0 or self.used[name] + BATCH > RATIO * size:
+            return False
+        self.used[name] += BATCH
+        return True
+
     def update(self):
         with self.block:
             n = self.ndata
-        if n < 4 * BATCH or self.steps * BATCH >= n * RATIO:
+        if n < 4 * BATCH:
             return False
         dev, losses, total = self.tdev, {}, 0.0
         to = lambda x, dt=torch.float32: torch.as_tensor(np.ascontiguousarray(x), device=dev).to(dt)
         v, ok = self.pool(lambda v: np.ones(len(v), bool))
-        b = self.batch(v, ok)
-        h0, exe = to(b["h0"]), to(b["exe"], torch.long)
-        with torch.no_grad():
-            xe = feat(self.tdyn, h0, exe[:, None])[:, 0]
-        for net, lab in ((self.live, b["cons"] if not self.shuffle else self.shuffled(v, ok, "cons", BATCH)), (self.base, self.shuffled(v, ok, "cons", BATCH))):
-            y = to(lab)
-            m = ~torch.isnan(y)
-            o = net.C(xe)
-            yb = torch.nan_to_num(y)
-            l = torch.where(m[:, :NB], F.smooth_l1_loss(o[:, :NB], yb[:, :NB], reduction="none"), 0).sum() / m[:, :NB].sum().clamp_min(1)
-            l = l + torch.where(m[:, NB:], F.binary_cross_entropy_with_logits(o[:, NB:], yb[:, NB:], reduction="none"), 0).sum() / m[:, NB:].sum().clamp_min(1)
-            losses["C" + ("" if net is self.live else "_base")] = float(l.detach())
-            total = total + l
+        if self.room("C", len(ok)):
+            b = self.batch(v, ok)
+            h0, exe = to(b["h0"]), to(b["exe"], torch.long)
+            with torch.no_grad():
+                xe = feat(self.tdyn, h0, exe[:, None])[:, 0]
+            for net, lab in ((self.live, b["cons"] if not self.shuffle else self.shuffled(v, ok, "cons", BATCH)), (self.base, self.shuffled(v, ok, "cons", BATCH))):
+                l = closs(net.C(xe), to(lab))
+                losses["C" + ("" if net is self.live else "_base")] = float(l.detach())
+                total = total + l
         v, ok = self.pool(lambda v: v["xp"] & v["gmask"].any(1))
-        b = self.batch(v, ok)
-        if b is not None:
+        if self.room("R", len(ok)):
+            b = self.batch(v, ok)
             h0, futs, pick = to(b["h0"]), to(b["futs"], torch.long), to(b["pick"], torch.long)
             with torch.no_grad():
                 x = feat(self.tdyn, h0, futs)
@@ -760,13 +790,13 @@ class Body(hands.Hands):
                                   (self.base, (self.shuffled(v, ok, "goals", BATCH), self.shuffled(v, ok, "gmask", BATCH)))):
                 hz = np.array([self.rng.choice(np.flatnonzero(m)) for m in gm])
                 g = to(gs[np.arange(BATCH), hz])
-                l = F.cross_entropy(net.r(x, g, to(hz / (len(HORIZONS) - 1))), pick)
+                l = F.cross_entropy(net.r(x, g, to(hz / (len(HORIZONS) - 1)), train=True), pick)
                 losses["R" + ("" if net is self.live else "_base")] = float(l.detach())
                 total = total + l
         v, ok = self.pool(lambda v: v["y"] >= 0)
-        b = self.batch(v, ok)
-        if b is not None and self.words is not None:
-            h0, futs, pick, xp = to(b["h0"]), to(b["futs"], torch.long), to(b["pick"], torch.long), to(b["xp"], torch.bool)
+        if self.words is not None and self.room("Q", len(ok)):
+            b = self.batch(v, ok)
+            h0, futs, pick = to(b["h0"]), to(b["futs"], torch.long), to(b["pick"], torch.long)
             c = self.words.vectors(b["c"].tolist()).to(dev)
             wn = ipw(b["eps"], b["prop"])
             wt, self.wt = to(wn), (b["pick"].astype(np.int64), wn)
@@ -775,22 +805,24 @@ class Body(hands.Hands):
             for net, ys in ((self.live, b["y"] if not self.shuffle else self.shuffled(v, ok, "y", BATCH)), (self.base, self.shuffled(v, ok, "y", BATCH))):
                 y = to(ys)
                 vv = net.v(h0, c)
-                a = net.q(x, c)
+                a = net.q(x, c, train=True)
                 adv = a.gather(1, pick[:, None])[:, 0] - a.mean(1)
                 l = F.binary_cross_entropy_with_logits(vv, y) + (F.binary_cross_entropy_with_logits(vv.detach() + adv, y, reduction="none") * wt).sum() / wt.sum().clamp_min(1e-6)
                 losses["Q" + ("" if net is self.live else "_base")] = float(l.detach())
                 total = total + l
         v, ok = self.pool(lambda v: v["xp"] & (v["did"] >= 0))
-        b = self.batch(v, ok)
-        if b is not None and self.words is not None:
+        if self.words is not None and self.room("D", len(ok)):
+            b = self.batch(v, ok)
             h0, futs, pick = to(b["h0"]), to(b["futs"], torch.long), to(b["pick"], torch.long)
             with torch.no_grad():
                 x = feat(self.tdyn, h0, futs)
             for net, dids in ((self.live, b["did"] if not self.shuffle else self.shuffled(v, ok, "did", BATCH)), (self.base, self.shuffled(v, ok, "did", BATCH))):
                 c = self.words.vectors(dids.tolist()).to(dev)
-                l = F.cross_entropy(net.q(x, c), pick)
+                l = F.cross_entropy(net.q(x, c, train=True), pick)
                 losses["D" + ("" if net is self.live else "_base")] = float(l.detach())
                 total = total + l
+        if not losses:
+            return False
         self.opt.zero_grad()
         total.backward()
         self.opt.step()
@@ -802,6 +834,41 @@ class Body(hands.Hands):
                 self.ctrl.load_state_dict({k: x.to(self.dev) for k, x in self.live.state_dict().items()})
             self.probe()
         return True
+
+    @torch.no_grad()
+    def heldout(self, net, v):
+        dev, out = self.tdev, {}
+        to = lambda x, dt=torch.float32: torch.as_tensor(np.ascontiguousarray(x), device=dev).to(dt)
+        tr, ho = v[~v["held"]], v[v["held"]][-6000:]
+        if len(ho) == 0 or len(tr) == 0:
+            return out
+        mu, L, Z = np.nanmean(tr["cons"], 0), 0.0, 0.0
+        for b in (ho[s:s + 256] for s in range(0, len(ho), 256)):
+            y = to(b["cons"])
+            L += float(closs(net.C(feat(self.tdyn, to(b["h0"]), to(b["exe"], torch.long)[:, None])[:, 0]), y)) * len(b)
+            Z += float(closs(const(mu, len(b), dev), y)) * len(b)
+        out["C"] = (L / len(ho), Z / len(ho))
+        r = ho[ho["xp"] & ho["gmask"][:, 1]]
+        if len(r):
+            L = sum(float(F.cross_entropy(net.r(feat(self.tdyn, to(b["h0"]), to(b["futs"], torch.long)), to(b["goals"][:, 1]), torch.full((len(b),), 0.25, device=dev)), to(b["pick"], torch.long), reduction="sum"))
+                    for b in (r[s:s + 256] for s in range(0, len(r), 256)))
+            out["R"] = (L / len(r), math.log(K))
+        if self.words is not None and len(self.words.texts):
+            d = ho[ho["xp"] & (ho["did"] >= 0)]
+            if len(d):
+                L = sum(float(F.cross_entropy(net.q(feat(self.tdyn, to(b["h0"]), to(b["futs"], torch.long)), self.words.vectors(b["did"].tolist()).to(dev)), to(b["pick"], torch.long), reduction="sum"))
+                        for b in (d[s:s + 256] for s in range(0, len(d), 256)))
+                out["D"] = (L / len(d), math.log(K))
+            q, qt = ho[ho["y"] >= 0], tr[tr["y"] >= 0]
+            if len(q) and len(qt):
+                p, L = float(np.clip(qt["y"].mean(), 1e-3, 1 - 1e-3)), 0.0
+                for b in (q[s:s + 256] for s in range(0, len(q), 256)):
+                    h0, c, pick = to(b["h0"]), self.words.vectors(b["c"].tolist()).to(dev), to(b["pick"], torch.long)
+                    a = net.q(feat(self.tdyn, h0, to(b["futs"], torch.long)), c)
+                    L += float(F.binary_cross_entropy_with_logits(net.v(h0, c) + a.gather(1, pick[:, None])[:, 0] - a.mean(1), to(b["y"]), reduction="sum"))
+                yq = q["y"].astype(np.float64)
+                out["Q"] = (L / len(q), float(-(yq * math.log(p) + (1 - yq) * math.log(1 - p)).mean()))
+        return out
 
     @torch.no_grad()
     def scores(self, net, rows):
@@ -842,6 +909,12 @@ class Body(hands.Hands):
             rr = ranks(torch.as_tensor(sc["r"]), pick).numpy()
             res[f"r_auc_{name}"] = float(1 - rr[gm].mean() / (K - 1)) if gm.any() else None
             res["q_n"], res["q_pos"], res["q_neg"] = int(lab.sum()), int((ev["y"][lab] == 1.0).sum()), int((ev["y"][lab] == 0.0).sum())
+        for name, net in heads.items():
+            for h, (lo, ch) in self.heldout(net, v).items():
+                res.setdefault("heldout", {}).setdefault(h, {"chance": round(ch, 4)})[name] = round(lo, 4)
+        for h, row in res.get("heldout", {}).items():
+            self.above[h] = self.above[h] + 1 if row.get("ctrl", 0.0) > row["chance"] + SLACK else 0
+        res["above_chance"], res["broken"] = [h for h in self.above if self.above[h] > 0], [h for h in self.above if self.above[h] >= 2]
         qa, qb = res.get("q_auc_ctrl"), res.get("q_auc_base")
         res["q_gain_p5"] = self.boot(ev, rq) if qa is not None and qb is not None else None
         res["gate"] = bool(qa is not None and qb is not None and res["q_n"] >= 30 and res["q_pos"] >= 5 and res["q_neg"] >= 5 and qa - qb >= BAR and res["q_gain_p5"] is not None and res["q_gain_p5"] > 0)
@@ -879,7 +952,9 @@ class Body(hands.Hands):
             ev = v[v["held"] & v["xp"] & (v["c"] >= 0)][:8].copy()
         row = {"kind": "update", "steps": self.steps, "loss": {k: round(x, 5) for k, x in self.loss.items()}, "data": int(self.ndata), "w": self.w}
         if len(ev) and self.words is not None:
-            sc = self.scores(self.live, ev)
+            with self.hlock:
+                net = copy.deepcopy(self.live).eval()
+            sc = self.scores(net, ev)
             row["probes"] = [{"t": int(r["t"]), "body": int(r["body"]), "pick": int(r["pick"]), "y": float(r["y"]), "rank_pick": int((sc["q"][m] > sc["q"][m, r["pick"]]).sum()), "best": int(sc["q"][m].argmax()),
                               "spread": round(float(sc["q"][m].max() - sc["q"][m].min()), 5)} for m, r in enumerate(ev)]
         self.log("learn.jsonl", row)
@@ -961,7 +1036,10 @@ def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn
         if not points or points <= 0:
             s2.close()
             raise ValueError("--points: the card's Codex points above the meter at launch")
-        cap = s2.weekly + points
+        cap = float(os.environ["BODY_CAP"]) if os.environ.get("BODY_CAP") else s2.weekly + points
+        if cap <= s2.weekly:
+            s2.close()
+            raise ValueError(f"the Codex meter {s2.weekly} is already at the cap {cap}")
         s2.max_weekly = cap
         player.jlog(Path(run) / "body" / "meter.jsonl", {"time": round(time.time(), 1), "weekly": s2.weekly, "start": True, "cap": cap, "points": points})
         th = Commands(s2, brief, n, player.Notebook(dst), run, words, hw, read=not learn, reflect=CADENCE["reflect_s"], effort=EFFORT, model=MODEL, wait=WAIT, cap=cap, slots=Slots(CALLS), space=SPACE)

@@ -1,3 +1,4 @@
+import math
 import threading
 import time
 from concurrent.futures import Future
@@ -228,43 +229,87 @@ def player_rows(tmp, name):
     return [json.loads(x) for x in open(p)] if p.exists() else []
 
 
-def synth(a, N, seed=0):
+def synth(a, N, seed=0, goal="early"):
     rng = np.random.default_rng(seed)
     ch = Chunks(1, FACT, seed)
     futs = ch.gseq(N, body.K, torch.device("cpu"))
     pick = rng.integers(0, body.K, N)
     exe = futs[np.arange(N), pick]
     early = exe[:, :5, 1].any(-1).numpy()
+    cmd = rng.integers(0, 2, N)
     rec = np.zeros(N, a.DEC)
-    rec["t"], rec["body"] = np.arange(N) * 10, np.arange(N) % 8
+    rec["t"], rec["body"], rec["step"] = np.arange(N) * 10, np.arange(N) % 8, np.arange(N) // 5
     rec["held"], rec["xp"], rec["pick"], rec["plan"], rec["eps"], rec["prop"] = rec["body"] % 4 == 3, True, pick, -1, body.EPS, body.EPS / body.K
-    rec["c"], rec["did"], rec["y"] = 0, 1, early.astype(np.float32)
+    rec["c"], rec["y"] = cmd, np.where(cmd == 0, early, ~early).astype(np.float32)
     rec["h0"] = (rng.standard_normal((N, 256)) * 0.1).astype(np.float16)
     rec["futs"], rec["exe"] = futs.numpy().astype(np.int8), exe.numpy().astype(np.int8)
     cons = np.full((N, len(body.CONS)), np.nan, np.float32)
     cons[:, body.CONS.index("air10")] = early
     rec["cons"] = cons
-    e = np.zeros((2, body.NG), np.float16)
-    e[0, 0], e[1, 1] = 1, 1
-    rec["goals"][:, 1] = e[early.astype(int)]
+    if goal == "early":
+        e = np.zeros((2, body.NG), np.float16)
+        e[0, 0], e[1, 1] = 1, 1
+        rec["goals"][:, 1] = e[early.astype(int)]
+        rec["did"] = 2 + early
+    else:
+        s = body.summary(exe[:, None], FACT)[:, 0].numpy()
+        P = np.random.default_rng(99).standard_normal((s.shape[1], body.NG))
+        g = (s - s.mean(0)) @ P
+        rec["goals"][:, 1] = (g / np.linalg.norm(g, axis=1, keepdims=True)).astype(np.float16)
+        rec["did"] = 2 + np.minimum(exe[:, :10, 1].sum(1).numpy(), 10)
     rec["gmask"][:, 1] = True
     a.data[:N], a.ndata, a.t = rec, N, N * 10
-    a.words.ids(["walk to the door", "jumped over the gap"])
+    a.words.ids(["jump now", "stay on the ground"] + [f"did {k}" for k in range(11)])
 
 
 @pytest.mark.parametrize("shuffle", [False, True])
-def test_heads_learn_what_the_a_button_does_and_the_shuffled_twin_cannot(tmp_path, shuffle):
+def test_heads_learn_what_the_a_button_does_under_each_command_and_the_shuffled_twin_cannot(tmp_path, shuffle):
     a, _ = make(tmp_path, n=8, learn=True, shuffle=shuffle, think=False, words=Words(), dev=DEV)
-    synth(a, 2400)
+    synth(a, 8000)
     while a.update():
         pass
     a.check()
     g = a.gates[-1]
     if not shuffle:
-        assert g["c_auc_ctrl"] > 0.8 and g["q_auc_ctrl"] > 0.8 and g["r_auc_ctrl"] > 0.6 and g["gate"], g
+        assert g["c_auc_ctrl"] > 0.8 and g["q_auc_ctrl"] > 0.75 and g["r_auc_ctrl"] > 0.6 and g["gate"], g
     else:
         assert g["c_auc_ctrl"] < 0.65 and g["q_auc_ctrl"] < 0.65 and not g["gate"], g
     assert g["c_auc_base"] < 0.65 and g["q_auc_base"] < 0.65, g
+
+
+def test_no_per_candidate_term_survives_without_the_goal_or_the_words():
+    torch.manual_seed(0)
+    h = body.Heads().eval()
+    x = torch.randn(1, body.K, body.NX).expand(64, -1, -1)
+    r = h.r(x, torch.randn(64, body.NG), torch.rand(64), train=True)
+    q = h.q(x, torch.randn(64, body.NC), train=True)
+    for s in (r, q):
+        assert s.std() > 1e-3 and s.mean(0).abs().max() < 1e-4 * float(s.std()) * 100, (float(s.std()), float(s.mean(0).abs().max()))
+
+
+def goal_ignoring(self, x, g, hz, train=False):
+    return self.fR(x)[..., 0] / math.sqrt(body.E)
+
+
+@pytest.mark.parametrize("arm", ["learn", "twin", "goal_ignoring"])
+def test_reach_and_did_heads_beat_chance_only_by_using_their_goal(tmp_path, monkeypatch, arm):
+    if arm == "goal_ignoring":
+        monkeypatch.setattr(body.Heads, "r", goal_ignoring)
+    if arm == "twin":
+        monkeypatch.setattr(body, "RATIO", 16)
+    a, _ = make(tmp_path, n=8, learn=True, shuffle=arm == "twin", think=False, words=Words(), dev=DEV)
+    synth(a, 8000, goal="chunk")
+    while a.update():
+        pass
+    a.check()
+    ho, chance = a.gates[-1]["heldout"], math.log(body.K)
+    assert ho["R"]["base"] >= chance - 0.05 and ho["D"]["base"] >= chance - 0.05, ho
+    if arm == "learn":
+        assert ho["R"]["ctrl"] < chance - 0.5 and ho["D"]["ctrl"] < chance - 0.2, ho
+    elif arm == "twin":
+        assert all(chance - 0.05 <= ho[h][k] <= chance + 0.1 for h in "RD" for k in ("ctrl", "base")) and not a.gates[-1]["above_chance"], ho
+    else:
+        assert ho["R"]["ctrl"] >= chance - 0.05, ho
 
 
 def test_the_twin_steers_exactly_when_the_learn_gate_is_open(tmp_path, monkeypatch):
@@ -285,7 +330,8 @@ def test_the_twin_steers_exactly_when_the_learn_gate_is_open(tmp_path, monkeypat
     assert a.w == 1.0
 
 
-def test_the_verdict_contrast_gives_every_candidate_an_equal_weighted_share_the_greedy_one_included(tmp_path):
+def test_the_verdict_contrast_gives_every_candidate_an_equal_weighted_share_the_greedy_one_included(tmp_path, monkeypatch):
+    monkeypatch.setattr(body, "RATIO", 8)
     a, _ = make(tmp_path, n=8, learn=True, think=False, words=Words(), dev=DEV)
     synth(a, 6000)
     rng = np.random.default_rng(3)
@@ -294,12 +340,13 @@ def test_the_verdict_contrast_gives_every_candidate_an_equal_weighted_share_the_
     xp = rng.random(len(rec)) < eps
     pick = np.where(xp, rng.integers(0, body.K, len(rec)), 0)
     rec["eps"], rec["xp"], rec["pick"], rec["prop"] = eps, xp, pick, eps / body.K + (1 - eps) * (pick == 0)
-    seen = np.zeros(body.K)
-    for _ in range(600):
-        assert a.update()
-        p, w = a.wt
-        np.add.at(seen, p, w)
+    seen, last, n = np.zeros(body.K), None, 0
+    while a.update():
+        if a.wt is not last:
+            last, n = a.wt, n + 1
+            np.add.at(seen, *a.wt)
     share = seen / seen.sum()
+    assert n > 400
     assert abs(share[0] * body.K - 1) < 0.2 and np.abs(share * body.K - 1).max() < 0.35, share.round(4)
 
 
