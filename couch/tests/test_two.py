@@ -47,6 +47,9 @@ class S2:
         time.sleep(self.delay)
         f.set_result({"notebook": "MAP: grass.", "keep": [], "assign": []} if key.startswith("reflect") else answer(100, 100, tries=2))
 
+    def cooling(self, model=None):
+        return False
+
     def meter(self):
         if self.delay is not None:
             time.sleep(self.delay)
@@ -623,3 +626,15 @@ def test_a_learning_run_refuses_to_resume_and_reads_show_notes_without_ages(tmp_
     book.note(2, 9000, "the door opens inward")
     th = player.Thinker(S2(), "BRIEF", 1, two.hint_buttons(BUTTONS), book, tmp_path, read=True, cap=50)
     assert "- body 2: the door opens inward" in th.text(0, 10)
+
+
+def test_calls_in_flight_are_capped_across_thinkers_and_spaced(tmp_path):
+    from couch.agent.s2 import Slots
+    a, b = S2(), S2()
+    ta, tb = (player.Thinker(s, "BRIEF", 2, two.hint_buttons(BUTTONS), player.Notebook(tmp_path / f"nb{k}"), tmp_path / f"r{k}", read=True, cap=50, slots=Slots(1, tmp_path / "slots"), space=0.0) for k, s in enumerate((a, b)))
+    fr = [np.zeros((240, 320, 3), np.uint8)] * 4
+    assert ta.ask(0, 10, fr) and not tb.ask(0, 10, fr) and not ta.ask(1, 10, fr)
+    a.calls[0]["f"].set_result(answer(100, 100))
+    assert tb.ask(0, 11, fr) and len(b.calls) == 1
+    tc = player.Thinker(S2(), "BRIEF", 2, two.hint_buttons(BUTTONS), player.Notebook(tmp_path / "nb2"), tmp_path / "r2", read=True, cap=50, space=60.0)
+    assert tc.ask(0, 10, fr) and not tc.ask(1, 10, fr) and tc.counts["asked"] == 1

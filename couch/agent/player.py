@@ -676,8 +676,9 @@ def parse(a, hw):
 
 
 class Thinker:
-    def __init__(self, s2, brief, n, buttons, book, run, hw=(240, 320), read=False, hz=10.0, reflect=600.0, effort="medium", model="gpt-6.1-sol", wait=60.0, cap=None, meter_every=60.0):
+    def __init__(self, s2, brief, n, buttons, book, run, hw=(240, 320), read=False, hz=10.0, reflect=600.0, effort="medium", model="gpt-6.1-sol", wait=60.0, cap=None, meter_every=60.0, slots=None, space=0.0):
         self.s2, self.brief, self.n, self.buttons, self.book, self.hw, self.read, self.hz = s2, brief, n, list(buttons), book, hw, read, hz
+        self.slots, self.space, self.started = slots, space, 0.0
         self.every, self.effort, self.model, self.wait, self.cap, self.meter_every = reflect, effort, model, wait, cap, meter_every
         self.dir = Path(run) / "two"
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -720,12 +721,25 @@ class Thinker:
         return (head + notes + last + f"\nYou are body {i} of {self.n}. Game time for this body: {round(t / self.hz)} s since power-on. OBJECTIVE FOR THIS BODY (from your last notebook rewrite): {goal}\n\n"
                 + HANDS.format(lat=self.lat()))
 
+    def free(self):
+        return time.time() - self.started >= self.space and not self.s2.cooling(self.model)
+
     def ask(self, i, t, frames, running=None):
+        if not self.free():
+            return False
+        slot = self.slots.take() if self.slots is not None else None
+        if self.slots is not None and slot is None:
+            self.counts["no_slot"] += 1
+            return False
         text, key = self.text(i, t, running), f"play:{i}:{t}"
         self.notices[i] = []
         self.disk.submit(jlog, self.dir / "prompts.jsonl", {"key": key, "t": int(t), "body": int(i), "text": text})
-        self.fut[i], self.asked[i] = (int(t), frames[-1], time.time(), self.s2.ask(text, list(frames), schema=self.schema, effort=self.effort, key=key, scale=2, model=self.model, cap=self.cap, timeout=self.wait)), t
+        fut = self.s2.ask(text, list(frames), schema=self.schema, effort=self.effort, key=key, scale=2, model=self.model, cap=self.cap, timeout=self.wait)
+        if slot is not None:
+            fut.add_done_callback(lambda f, s=slot: self.slots.give(s))
+        self.fut[i], self.asked[i], self.started = (int(t), frames[-1], time.time(), fut), t, time.time()
         self.counts["asked"] += 1
+        return True
 
     def describe(self, a):
         if a["kind"] == "edge":
@@ -795,10 +809,18 @@ class Thinker:
         text = reflect_text(self.brief, book, fresh, decisions, rows, self.n, self.hz)
         self.disk.submit(book.ledger.save)
         key = f"reflect:{self.reflections}"
+        slot = None
+        while self.slots is not None and slot is None and not self.halt:
+            slot = self.slots.take()
+            if slot is None:
+                time.sleep(1.0)
         try:
             a = self.s2.ask(text, [sheet] if sheet is not None else [], schema=REFLECTED, effort=self.effort, key=key, scale=1, model=self.model, cap=self.cap, timeout=300.0).result(330)
         except Exception:
             a = None
+        finally:
+            if slot is not None:
+                self.slots.give(slot)
         ok = isinstance(a, dict) and isinstance(a.get("notebook"), str) and a["notebook"].strip() and len(a["notebook"].split()) <= 1400
         if ok:
             book.rewrite(a["notebook"], [k for k in (a.get("keep") or []) if isinstance(k, int)], rows, len(fresh), [str(x)[:160] for x in (a.get("assign") or [])][:self.n])

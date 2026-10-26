@@ -19,15 +19,15 @@ from couch.agent.climb import Sense
 from couch.agent.land import auc, pooled
 from couch.agent.motor import Asks, Dyn, Flow, Foot, Head, Proposer
 from couch.agent.policy import grow
-from couch.agent.s2 import QUIET
+from couch.agent.s2 import QUIET, Slots
 from couch.agent.stub_learner import Point
 
 REFLEX, TRY, EDGE = 0, 1, 2
 GAP, DEADLINE, EDGE_T, NEAR, STALL, STILL, STEADY, CAM, PRE, MAXTRIES, TURN = 120, 200, 100, 12.0, 40.0, 20, 3, 20, 22, 5, 15
 BACK, SLOTS, HOT, EPS, EPS_RETRY, HELD, MEMORY, PENDING, PH, RATIO, BATCH = (150, 100, 50), 16, 0.6, 0.1, 0.5, 4, 18000, 300, 1024, 8, 128
-MODEL, EFFORT, MARKS = "gpt-6.1-sol", "medium", (10, 20, 40, 80)
+MODEL, EFFORT, MARKS, CALLS, SPACE, COOL = "gpt-6.1-sol", "medium", (10, 20, 40, 80), 4, 1.0, 600.0
 CADENCE = {"gap": GAP, "deadline": DEADLINE, "edge": EDGE_T, "tries": MAXTRIES, "back": BACK, "near": NEAR, "stall": STALL, "still": STILL, "steady": STEADY, "camera": CAM,
-           "positive": PRE, "hot": HOT, "eps": EPS, "eps_retry": EPS_RETRY, "reflect_s": 600.0, "wait_s": 60.0, "turn": TURN}
+           "positive": PRE, "hot": HOT, "eps": EPS, "eps_retry": EPS_RETRY, "reflect_s": 600.0, "wait_s": 60.0, "turn": TURN, "calls_in_flight": CALLS, "space_s": SPACE, "cool_s": COOL}
 SAID = {"success": "reached the point after {s} s", "camera": "reached the point after {s} s, but the camera turned in its last 2 s", "arrival": "the screen faded after {s} s and the body came out in another place",
         "stalled": "stalled {g} px from the point after {s} s, not moving", "gave_up": "gave up after {s} s, {g} px from the point", "died": "died after {s} s", "lost": "the point left the view after {s} s",
         "cut": "the camera cut to another view after {s} s, so the point was lost", "unread": "the screen faded after {s} s and what happened could not be read", "reset": "the game restarted"}
@@ -533,7 +533,7 @@ class Two(hands.Hands):
 
     def ask(self, t):
         th = self.th
-        for i in range(self.n):
+        for i in np.argsort(th.asked, kind="stable"):
             if th.fut[i] is not None or self.held[i] is not None or t - th.asked[i] < GAP or t < 15 * i or self.dark[i] or self.pend[i] or self.sense.open[i] or self.sense.run0[i] >= 0:
                 continue
             if not (self.mode[i] in (REFLEX, EDGE) or (self.mode[i] == TRY and self.qleft[i] == 0)):
@@ -541,8 +541,11 @@ class Two(hands.Hands):
             slots = [self.slot(i, t - b) for b in BACK]
             if any(s is None for s in slots):
                 continue
+            if not th.free():
+                return
             fr = torch.stack([self.rf[s, i] for s in slots] + [self.frames[i]]).cpu().numpy()
-            th.ask(i, t, list(fr), self.status(i, t))
+            if not th.ask(i, t, list(fr), self.status(i, t)):
+                return
             self.asks.seed(i)
             self.log("asks.jsonl", {"body": int(i), "t": int(t), "ticks": [int(self.rt[s, i]) for s in slots] + [int(t)], "mode": int(self.mode[i])})
 
@@ -686,7 +689,7 @@ def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn
             shutil.copytree(src, dst)
         if not learn and book_sha(dst) != book_sha(src):
             raise ValueError(f"a read starts from an untouched copy of {src}")
-        s2 = S2(model=MODEL, effort=EFFORT, workers=n + 4, timeout=CADENCE["wait_s"] + 30, log=str(Path(run) / "two" / "s2_raw.jsonl"), max_weekly=99, base=player.BASE, instructions=QUIET)
+        s2 = S2(model=MODEL, effort=EFFORT, workers=n + 4, timeout=CADENCE["wait_s"] + 30, log=str(Path(run) / "two" / "s2_raw.jsonl"), max_weekly=99, base=player.BASE, instructions=QUIET, cool=COOL)
         if s2.weekly is None:
             s2.close()
             raise RuntimeError("the Codex weekly meter cannot be read")
@@ -697,7 +700,7 @@ def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn
         s2.max_weekly = cap
         (Path(run) / "two").mkdir(parents=True, exist_ok=True)
         player.jlog(Path(run) / "two" / "meter.jsonl", {"time": round(time.time(), 1), "weekly": s2.weekly, "start": True, "cap": cap, "points": points})
-        th = player.Thinker(s2, brief, n, hint_buttons(buttons), player.Notebook(dst), run, hw, read=not learn, reflect=CADENCE["reflect_s"], effort=EFFORT, model=MODEL, wait=CADENCE["wait_s"], cap=cap)
+        th = player.Thinker(s2, brief, n, hint_buttons(buttons), player.Notebook(dst), run, hw, read=not learn, reflect=CADENCE["reflect_s"], effort=EFFORT, model=MODEL, wait=CADENCE["wait_s"], cap=cap, slots=Slots(CALLS), space=SPACE)
     print(json.dumps({"two_loaded": {str(path): digest(Path(path).read_bytes())}, "goals": goals, "learn": bool(learn), "shuffle": bool(shuffle), "w": sd.get("w", 0.0), "manifest": man,
                       "notebook": None if src is None else {"from": str(src), "sha": book_sha(src)}}), flush=True)
     return Two(dyn, foot, flow, Proposer(reflex, n), n, factors, dev, hw, samples, seed, th, head, twin, sd.get("w", 0.0), learn, shuffle, run, buttons, camera, train_device,

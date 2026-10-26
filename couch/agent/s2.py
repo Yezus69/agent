@@ -1,3 +1,4 @@
+import fcntl
 import json
 import os
 import re
@@ -14,6 +15,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+SLOTS = Path.home() / ".codex-s2-slots"
 OFF = ("apps", "browser_use", "computer_use", "in_app_browser", "image_generation", "plugins", "multi_agent", "goals")
 QUIET = "You are System 2 of a game-playing agent. Answer only with the requested JSON. Never run commands, never read or write files."
 
@@ -216,6 +218,28 @@ class S2:
             except subprocess.TimeoutExpired:
                 os.killpg(self.p.pid, signal.SIGKILL)
                 self.p.wait(5)
+
+
+class Slots:
+    def __init__(self, k, root=SLOTS):
+        self.k, self.root = k, Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    def take(self):
+        for j in range(self.k):
+            fd = os.open(self.root / f"slot{j}", os.O_CREAT | os.O_RDWR, 0o644)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except OSError:
+                os.close(fd)
+        return None
+
+    def give(self, fd):
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def bound(schema, items=16):
