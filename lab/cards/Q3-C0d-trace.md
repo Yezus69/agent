@@ -15,13 +15,13 @@ max_hours: 0.5
 codex_budget_pct: 3
 arms:
   - name: learn (trace)
-    what: couch.agent.two from q3_parent (/home/yezus/agent/runs/lab/Q3-C0-rebind/20261026-105928/parent/parent.pt), --goals think, learning on (notes, ledger, REFLECT every 10 minutes, eps 0.1 and 0.5 on near retries, the chunk head and twin training on cuda:1, w 0 until a gate), 8 bodies in paced lock-step at 10 Hz on cuda:0, fleet on GPU 2, 15 minutes, seed 35001 (outside every read list), the R041 lives head live, capped at the meter at launch plus 3 points
+    what: couch.agent.two from q3_parent (/home/yezus/agent/runs/lab/Q3-C0-rebind/20261026-111058/parent/parent.pt), --goals think, learning on (notes, ledger, REFLECT every 10 minutes, eps 0.1 and 0.5 on near retries, the chunk head and twin training on cuda:1, w 0 until a gate), 8 bodies in paced lock-step at 10 Hz on cuda:0, fleet on GPU 2, 15 minutes, seed 35001 (outside every read list), the R041 lives head live, at most 4 Codex calls in flight with starts 1 s apart (R056), capped at the meter at launch plus 3 points
 p_success: 0.7
 stop: runs to completion (about 16 minutes); stop for a crash, a breach or the cap
 trace: the run logs under runs/lab/Q3-C0d-trace/
 command: |
   L=/home/yezus/agent/runs/lab/Q2-C0b-lives/20261025-222753/lives_head.pt
-  ~/venvs/gpu/bin/python scripts/drive.py --run ../learn --learner /home/yezus/agent/runs/lab/Q3-C0-rebind/20261026-105928/parent/parent.pt --learner-module couch.agent.two --goals think --points 3 --lives $L --frozen 0 --resume 0 --point 0 --judge none --sol-audit 0 --film 4 --gpus 2 --envs 8 --minutes 15 --device cuda:0 --learner-dev cuda:1 --seed 35001 > ../learn.log 2>&1
+  ~/venvs/gpu/bin/python scripts/drive.py --run ../learn --learner /home/yezus/agent/runs/lab/Q3-C0-rebind/20261026-111058/parent/parent.pt --learner-module couch.agent.two --goals think --points 3 --lives $L --frozen 0 --resume 0 --point 0 --judge none --sol-audit 0 --film 4 --gpus 2 --envs 8 --minutes 15 --device cuda:0 --learner-dev cuda:1 --seed 35001 > ../learn.log 2>&1
   ~/venvs/gpu/bin/python scripts/q3trace.py ../learn --out ../trace.json > ../trace.log 2>&1
 ---
 
