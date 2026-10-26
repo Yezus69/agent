@@ -17,9 +17,7 @@ arms:
   - name: learn
     what: couch.agent.body from runs/lab/Q3-body-parent/20261026-161423/parent/parent.pt (f5 Dyn, foot and flow and the f5_sol reflex frozen; Terra's time-zero notebook, R066), --goals think, learning on, 8 bodies paced lock-step at 10 Hz on cuda:0 with training on cuda:0, fleet on GPU 2, from power-on, restart every 30 game-minutes with saves kept, 240 minutes, seed 36001, the R041 lives head, at most 4 Codex calls in flight across both arms, capped at the meter at launch plus 30 points shared by both arms
   - name: control
-    what: the yoked twin - identical (--shuffle 1), except every controller training label (consequences, verdict, did line, reached goal) comes from a random decision of the same arm in its last 30 game-minutes; its thinker sees true outcomes; its head steers exactly when learn's gate is open (--yoke learn's gate.json); on cuda:1
-  - name: frozen
-    what: none tonight (D025 override); the verdict rests on frozen real-time reads of learn's and the twin's last checkpoints afterwards
+    what: the yoked twin - identical (--shuffle 1), except every controller training label (consequences, verdict, did line, reached goal) comes from a random decision of the same arm in its last 30 game-minutes; its thinker sees true outcomes; its head steers exactly when learn's gate is open (--yoke learn's gate.json); on cuda:1; no frozen arm tonight (D025 override): the verdict rests on frozen real-time reads of learn's and the twin's last checkpoints afterwards
 p_success: 0.3
 stop: the planned read at 4 hours; earlier only for a broken instrument at the 30-min first window (protocol 4), a constraint breach, or spend (the trace's meter rise projects the cost; the run stops itself at the cap)
 trace: lab/cards/Q3-body-learn.trace.md
