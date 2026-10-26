@@ -28,8 +28,7 @@ file under 80 lines. Results go to `lab/results.jsonl`, not here.
   (0 of 236 painting jumps). Q2 under f5_sol: frontier the painting room, any-arrival form, 80 bodies per arm, gamma 64 s.
 - **C0'-f (R046 PP).** Parent `q2_parent_sol` in `lab/baselines.json` (beta 1.93, tau 64.4, no cap). The trace closes one
   decision end to end; floor case 60/60 deaths, none paid. H5 fixed (R047 SP, 12bc74a: disk writes off the loop's main
-  thread; fleet p99 at most 77.7 ms at 2 x 16). Learned Q changed ~1% of greedy goals after 19 body-h (19 paid decisions);
-  chunk-head AUC 0.998 looks like scene, not choice; lock-step 48 game body-h per wall-hour per process.
+  thread; fleet p99 at most 77.7 ms at 2 x 16). Lock-step 48 game body-h per wall-hour per process.
 - **Game overs** restart that game from own senses (7563bfb); C1's exact command re-traced (R048 SP; restart path unit-tested).
 - **C1 stopped by the owner at 02:45 (D018, R049 UP)** after about 40 of 600 game body-h per arm: learned Q changed 1.6% of
   greedy goals (twin 1.2%), and the learner cannot change movement. The owner's motor-learner proposal
