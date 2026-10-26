@@ -347,21 +347,115 @@ def reaping(alive):
 def test_launch_and_stop_kill_the_whole_group(tmp_path, monkeypatch):
     g = repo(tmp_path, monkeypatch)
     monkeypatch.setattr(lab, "alive", reaping(lab.alive))
-    p = card(tmp_path, kind="instrument", arms=(), command='sleep 60 & echo "card=$LAB_CARD kind=$LAB_KIND"; wait')
+    p = card(tmp_path, kind="instrument", arms=(), command='setsid sleep 60 & sleep 60 & echo "card=$LAB_CARD kind=$LAB_KIND"; wait')
     commit(g)
     assert lab.cmd_launch(ns(card=str(p), override=None, dry=False)) == 0
     r = json.loads(next((tmp_path / "state" / "active").glob("*.json")).read_text())
     log = Path(r["log"])
     for _ in range(50):
-        if log.exists() and "card=Q1-C9" in log.read_text():
+        if log.exists() and "card=Q1-C9" in log.read_text() and len(lab.run_pids(r)) >= 4:
             break
         time.sleep(0.1)
     assert "card=Q1-C9 kind=instrument" in log.read_text()
+    groups = {os.getpgid(x) for x in lab.run_pids(r)}
+    sessions = {os.getsid(x) for x in lab.run_pids(r)}
+    assert len(groups) >= 2 and len(sessions) >= 2
     assert lab.cmd_launch(ns(card=str(p), override=None, dry=False)) == 1
     assert lab.cmd_stop(ns(card="Q1-C9")) == 0
-    with pytest.raises(ProcessLookupError):
-        os.killpg(r["pid"], 0)
+    assert not lab.alive(r["pid"])
+    assert lab.run_pids(r) == []
     assert not (tmp_path / "state" / "active" / "Q1-C9.json").exists()
+
+
+def test_stop_kills_a_child_that_ignores_term_and_spares_another_card(tmp_path, monkeypatch):
+    g = repo(tmp_path, monkeypatch)
+    monkeypatch.setattr(lab, "alive", reaping(lab.alive))
+    monkeypatch.setattr(lab, "STOP_WAIT", (1, 3))
+    p = card(tmp_path, kind="instrument", arms=(), command="setsid bash -c \"trap '' TERM; exec sleep 60\" & wait")
+    q = tmp_path / "lab" / "cards" / "Q1-C8.md"
+    q.write_text(p.read_text().replace("id: Q1-C9", "id: Q1-C8").replace("setsid bash -c \"trap '' TERM; exec sleep 60\" & wait", "sleep 60 & wait"))
+    commit(g)
+    assert lab.cmd_launch(ns(card=str(p), override=None, dry=False)) == 0
+    assert lab.cmd_launch(ns(card=str(q), override=None, dry=False)) == 0
+    r9, r8 = (json.loads((tmp_path / "state" / "active" / f"{c}.json").read_text()) for c in ("Q1-C9", "Q1-C8"))
+    for _ in range(50):
+        if len(lab.run_pids(r9)) >= 4 and len(lab.run_pids(r8)) >= 4:
+            break
+        time.sleep(0.1)
+    other = sorted(lab.run_pids(r8))
+    assert len(other) >= 4
+    assert lab.cmd_stop(ns(card="Q1-C9")) == 0
+    assert lab.run_pids(r9) == []
+    assert sorted(lab.run_pids(r8)) == other
+    assert lab.cmd_stop(ns(card="Q1-C8")) == 0
+    assert lab.run_pids(r8) == []
+
+
+def test_stop_ends_only_its_own_launch_of_the_same_card(tmp_path, monkeypatch):
+    g = repo(tmp_path, monkeypatch)
+    monkeypatch.setattr(lab, "alive", reaping(lab.alive))
+    monkeypatch.setattr(lab, "STOP_WAIT", (1, 3))
+    p = card(tmp_path, kind="instrument", arms=(), command="sleep 60 & wait")
+    commit(g)
+    assert lab.cmd_launch(ns(card=str(p), override=None, dry=False)) == 0
+    f = tmp_path / "state" / "active" / "Q1-C9.json"
+    first = json.loads(f.read_text())
+    f.unlink()
+    time.sleep(1.1)
+    assert lab.cmd_launch(ns(card=str(p), override=None, dry=False)) == 0
+    second = json.loads(f.read_text())
+    for _ in range(50):
+        if len(lab.run_pids(first)) >= 3 and len(lab.run_pids(second)) >= 3:
+            break
+        time.sleep(0.1)
+    old = sorted(lab.run_pids(first))
+    assert len(old) >= 3
+    assert lab.cmd_stop(ns(card="Q1-C9")) == 0
+    assert lab.run_pids(second) == []
+    assert sorted(lab.run_pids(first)) == old
+    f.write_text(json.dumps(first))
+    assert lab.cmd_stop(ns(card="Q1-C9")) == 0
+    assert lab.run_pids(first) == []
+
+
+def test_a_reused_launcher_pid_is_not_the_run(tmp_path, monkeypatch):
+    g = repo(tmp_path, monkeypatch)
+    monkeypatch.setattr(lab, "alive", reaping(lab.alive))
+    p = card(tmp_path, kind="instrument", arms=(), command="echo done")
+    commit(g)
+    assert lab.cmd_launch(ns(card=str(p), override=None, dry=False)) == 0
+    f = next((tmp_path / "state" / "active").glob("*.json"))
+    r = json.loads(f.read_text())
+    for _ in range(50):
+        if not lab.run_pids(r):
+            break
+        time.sleep(0.1)
+    other = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    try:
+        f.write_text(json.dumps({**r, "pid": other.pid}))
+        assert [x["alive"] for x in lab.active()] == [False]
+        assert lab.cmd_stop(ns(card="Q1-C9")) == 0
+        assert other.poll() is None
+    finally:
+        other.kill()
+        other.wait()
+
+
+def test_a_run_that_outlives_its_launcher_still_counts_as_running(tmp_path, monkeypatch):
+    g = repo(tmp_path, monkeypatch)
+    monkeypatch.setattr(lab, "alive", reaping(lab.alive))
+    p = card(tmp_path, kind="instrument", arms=(), command='setsid sleep 60 & echo started')
+    commit(g)
+    assert lab.cmd_launch(ns(card=str(p), override=None, dry=False)) == 0
+    r = json.loads(next((tmp_path / "state" / "active").glob("*.json")).read_text())
+    for _ in range(50):
+        if not lab.alive(r["pid"]) and lab.run_pids(r):
+            break
+        time.sleep(0.1)
+    assert not lab.alive(r["pid"]) and lab.run_pids(r)
+    assert [x["alive"] for x in lab.active()] == [True]
+    assert lab.cmd_stop(ns(card="Q1-C9")) == 0
+    assert lab.run_pids(r) == []
 
 
 def say(monkeypatch, prompt, session="s1"):

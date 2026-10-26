@@ -42,6 +42,7 @@ SETTINGS_NAMES = ("settings.json", "settings.local.json")
 SHELL_TOOLS = ("Bash", "Monitor", "mcp__terminal__run_in_terminal")
 EDIT_TOOLS = ("Edit", "Write", "NotebookEdit", "MultiEdit")
 WINDOW_H = 2
+STOP_WAIT = (10, 5)
 
 
 def git(*args, cwd=None):
@@ -123,12 +124,43 @@ def alive(pid):
         return True
 
 
+def run_pids(r):
+    keys = [f"LAB_RUN={r['run']}".encode()] if r.get("run") else [f"LAB_CARD={r['card']}".encode(), f"LAB_COMMIT={r['commit']}".encode()]
+    out = []
+    for d in Path("/proc").iterdir():
+        if not d.name.isdigit() or int(d.name) == os.getpid():
+            continue
+        try:
+            env = (d / "environ").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if all(k in env for k in keys):
+            out.append(int(d.name))
+    return out
+
+
+def running(r):
+    return bool(run_pids(r)) or (not r.get("run") and alive(r["pid"]))
+
+
+def targets(r):
+    pids = run_pids(r)
+    groups = set() if r.get("run") else {r["pid"]}
+    for x in pids:
+        try:
+            groups.add(os.getpgid(x))
+        except OSError:
+            pass
+    groups.discard(os.getpgrp())
+    return [(os.killpg, g) for g in groups] + [(os.kill, x) for x in pids]
+
+
 def active():
     out = []
     d = STATE / "active"
     for p in sorted(d.glob("*.json")) if d.exists() else []:
         r = json.loads(p.read_text())
-        r["alive"] = r.get("boot") == boot_id() and alive(r["pid"])
+        r["alive"] = r.get("boot") == boot_id() and running(r)
         out.append(r)
     return out
 
@@ -428,10 +460,10 @@ def cmd_launch(a):
         src = main_repo() / name
         if src.exists() and not (code / name).exists():
             (code / name).symlink_to(src)
-    env = dict(os.environ, LAB_CARD=c["id"], LAB_KIND=c["kind"], LAB_COMMIT=commit, LAB_QUESTION=str(c["question"]), PYTHONPATH=os.pathsep.join([str(code)] + [x for x in [os.environ.get("PYTHONPATH")] if x]))
+    env = dict(os.environ, LAB_CARD=c["id"], LAB_KIND=c["kind"], LAB_COMMIT=commit, LAB_QUESTION=str(c["question"]), LAB_RUN=str(base), PYTHONPATH=os.pathsep.join([str(code)] + [x for x in [os.environ.get("PYTHONPATH")] if x]))
     log = open(base / "stdout.log", "ab")
     proc = subprocess.Popen(["bash", "-lc", cmd + '\necho "[lab] exit $?"'], cwd=code, env=env, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
-    row = {"card": c["id"], "question": c["question"], "kind": c["kind"], "pid": proc.pid, "boot": boot_id(), "commit": commit, "charter": charter(), "started": now().isoformat(timespec="seconds"), "command": cmd, "log": str(base / "stdout.log"), "code": str(code), "override": a.override, "diagnostic": c.get("diagnostic"), "codex_budget_pct": c.get("codex_budget_pct")}
+    row = {"card": c["id"], "question": c["question"], "kind": c["kind"], "pid": proc.pid, "run": str(base), "boot": boot_id(), "commit": commit, "charter": charter(), "started": now().isoformat(timespec="seconds"), "command": cmd, "log": str(base / "stdout.log"), "code": str(code), "override": a.override, "diagnostic": c.get("diagnostic"), "codex_budget_pct": c.get("codex_budget_pct")}
     (STATE / "active").mkdir(parents=True, exist_ok=True)
     (STATE / "active" / f"{c['id']}.json").write_text(json.dumps(row, indent=1))
     append(STATE / "launches.jsonl", row)
@@ -446,16 +478,20 @@ def cmd_stop(a):
         return 1
     r = json.loads(p.read_text())
     if r.get("boot") == boot_id():
-        for sig, wait in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)):
-            if not alive(r["pid"]):
+        for sig, wait in zip((signal.SIGTERM, signal.SIGKILL), STOP_WAIT):
+            if not running(r):
                 break
-            os.killpg(r["pid"], sig)
+            for kill, pid in targets(r):
+                try:
+                    kill(pid, sig)
+                except (ProcessLookupError, PermissionError):
+                    pass
             for _ in range(wait * 10):
-                if not alive(r["pid"]):
+                if not running(r):
                     break
                 time.sleep(0.1)
-        if alive(r["pid"]):
-            print(f"process group {r['pid']} is still alive; record kept")
+        if running(r):
+            print(f"run {a.card} still has processes {run_pids(r)} (group {r['pid']}); record kept")
             return 1
     r["stopped"] = now().isoformat(timespec="seconds")
     append(STATE / "launches.jsonl", r)
@@ -748,7 +784,7 @@ def guard_bash(cmd, cwd, tool="Bash"):
         return None
     if re.search(r"lab\.py['\"]?[\s,]+['\"]?decide\b", cmd):
         return "Run scripts/lab.py decide as a plain command of its own (python scripts/lab.py decide ...), not wrapped, chained or scripted."
-    if re.search(r"\bLAB_(CARD|KIND|COMMIT|QUESTION)=", cmd):
+    if re.search(r"\bLAB_(CARD|KIND|COMMIT|QUESTION|RUN)=", cmd):
         return "LAB_CARD and friends are set only by scripts/lab.py launch. After an owner override use scripts/lab.py launch <card> --override D###."
     for toks, d in segments(cmd, cwd):
         words = [x.replace("'", "").replace('"', "") for x in toks]
