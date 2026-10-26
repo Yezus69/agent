@@ -277,7 +277,6 @@ class Planner:
             futs[:, m, k:, 0], futs[:, m, k:, 1:] = self.chunks.factors[0] // 2, 0
         if allow is not None:
             futs[..., 1:] *= torch.as_tensor(np.asarray(allow), dtype=futs.dtype, device=dev)[:, None, None, :]
-        ks = torch.tensor(self.ks, device=dev)
         sup = None
         if psi is None and self.support:
             pred, sup = dyn.rollout(tok3, prev, foot3, futs, support=True)
@@ -285,7 +284,7 @@ class Planner:
             pred = dyn.rollout(tok3, prev, foot3, futs)
         else:
             pred, far = dyn.rollout(tok3, prev, foot3, futs, psi, tokg, footg)
-        d = ((pred[:, :, ks] - goals[:, None, None]).norm(dim=-1) + self.cost * (ks + 1).float()).min(-1).values + (pred[:, :, -1] - goals[:, None]).norm(dim=-1)
+        d = self.dist(pred, goals)
         if hold is not None:
             d = torch.where(torch.as_tensor(hold, device=dev)[:, None], (pred - goals[:, None, None]).norm(dim=-1).mean(-1), d)
         if psi is not None:
@@ -328,6 +327,10 @@ class Planner:
         for j, i in enumerate(idx):
             self.best[i] = best[j]
         return best[:, 0].cpu().numpy()
+
+    def dist(self, pred, goals):
+        ks = torch.tensor(self.ks, device=goals.device)
+        return ((pred[:, :, ks] - goals[:, None, None]).norm(dim=-1) + self.cost * (ks + 1).float()).min(-1).values + (pred[:, :, -1] - goals[:, None]).norm(dim=-1)
 
     @staticmethod
     def risky(pred, maps, ks, weight):
