@@ -286,6 +286,10 @@ def dec_dtype(nf):
                      ("y", np.float32), ("cons", np.float32, len(CONS)), ("goals", np.float16, (len(HORIZONS), NG)), ("gmask", np.bool_, len(HORIZONS))])
 
 
+def ipw(eps, prop):
+    return (np.asarray(eps, np.float64) / K) / np.asarray(prop, np.float64)
+
+
 def ranks(score, pick):
     return (score > score.gather(1, pick[:, None])).sum(1)
 
@@ -298,7 +302,7 @@ class Body(hands.Hands):
         self.cam = [1 + self.buttons.index(b) for b in camera if b in self.buttons]
         self.nf, self.DEC = len(factors), dec_dtype(len(factors))
         self.ctrl = (heads or Heads()).to(self.dev).eval()
-        self.hlock, self.block, self.w = threading.Lock(), threading.Lock(), 0.0
+        self.hlock, self.block, self.w, self.eps = threading.Lock(), threading.Lock(), 0.0, (EPS, EPS_FAIL)
         self.asks, self.sense = Asks(n, self.dev, hw), Sense(n, 0.1252)
         self.rng = np.random.default_rng(seed + 977)
         self.queue, self.step, self.ended, self.held = [[] for _ in range(n)], [None] * n, [[] for _ in range(n)], [None] * n
@@ -349,7 +353,7 @@ class Body(hands.Hands):
             self.reset_at[i], self.rt[:, i] = t, -1
             if self.step[i] is not None:
                 self.end(i, t, "reset")
-            self.queue[i], self.hint_until[i], self.buf_t[i] = [], -1, -10 ** 9
+            self.queue[i], self.ended[i], self.hint_until[i], self.buf_t[i] = [], [], -1, -10 ** 9
             if self.held[i] is not None and self.th is not None:
                 self.th.report(i, "dropped: the game restarted after the frames you saw", self.held[i][1]["did"])
             self.held[i] = None
@@ -366,9 +370,10 @@ class Body(hands.Hands):
             for d in self.open:
                 if d["body"] == i and a - 20 <= d["t"] < a and math.isnan(d["cons"][10]):
                     d["cons"][10] = float(e["kind"] == "death")
+            self.counts["fade_paid"] += int(bool(e.get("paid")))
             s = next((s for s in self.steps_by.values() if s["body"] == i and s.get("fade") == a and s.get("own") is None), None)
             if s is not None:
-                s["own"] = {"death": "died", "arrival": "arrival"}.get(e["kind"], "unread")
+                s["own"] = "died" if e["kind"] == "death" else "arrival" if e["kind"] == "arrival" and e.get("paid") else "unread"
                 self.settle(s)
             elif e["kind"] == "death" and self.th is not None:
                 self.th.report(i, "then the body died")
@@ -418,7 +423,8 @@ class Body(hands.Hands):
     def begin(self, i, t):
         s = self.queue[i].pop(0)
         self.sid += 1
-        s |= {"id": self.sid, "body": int(i), "start": int(t), "end": None, "why": None, "grade": None, "own": None, "decisions": []}
+        s |= {"id": self.sid, "body": int(i), "start": int(t), "end": None, "why": None, "grade": None, "own": None, "decisions": [],
+              "eps": self.eps[1] if self.th is not None and self.th.skills.failed(s["do"]) else self.eps[0]}
         self.step[i], self.steps_by[self.sid] = s, s
         self.counts["steps"] += 1
         if s["hint"] is not None and t - s["ask"] <= STALE:
@@ -435,6 +441,8 @@ class Body(hands.Hands):
         s["end"], s["why"] = int(t), why
         if why == "faded":
             s["fade"] = int(t)
+        if self.hint_until[i] >= 0:
+            self.has[i], self.edge[i] = False, -1
         self.hint_until[i] = -1
         self.counts["end_" + why] += 1
         if why in ("time", "faded", "cut"):
@@ -598,7 +606,7 @@ class Body(hands.Hands):
         cpu = futs.to(torch.int8).cpu().numpy()
         for j, i in enumerate(idx):
             s = self.step[i]
-            eps = EPS_FAIL if s is not None and self.th is not None and self.th.skills.failed(s["do"]) else EPS
+            eps = s["eps"] if s is not None else self.eps[0]
             greedy = int(qn[j].argmax()) if self.w > 0 and cid[j] >= 0 else 0
             xp = bool(self.rng.random() < eps)
             pick = int(self.rng.integers(K)) if xp else greedy
@@ -669,7 +677,7 @@ class Body(hands.Hands):
         for i in np.argsort(th.asked, kind="stable"):
             if th.fut[i] is not None or self.held[i] is not None or t - th.asked[i] < GAP or t < 15 * i or self.dark[i] or self.sense.open[i] or self.sense.run0[i] >= 0:
                 continue
-            fresh = [s for s in self.ended[i] if t - s["end"] <= 150 and s.get("grade") is None and s.get("own") is None]
+            fresh = [s for s in self.ended[i] if t - s["end"] <= 150 and s.get("grade") is None and s.get("own") in (None, "unread") and not s.get("final")]
             self.ended[i] = fresh
             if self.queue[i] and not fresh:
                 continue
@@ -760,7 +768,8 @@ class Body(hands.Hands):
         if b is not None and self.words is not None:
             h0, futs, pick, xp = to(b["h0"]), to(b["futs"], torch.long), to(b["pick"], torch.long), to(b["xp"], torch.bool)
             c = self.words.vectors(b["c"].tolist()).to(dev)
-            wt = to(np.where(b["xp"], (b["eps"] / K) / b["prop"], 0.0))
+            wn = ipw(b["eps"], b["prop"])
+            wt, self.wt = to(wn), (b["pick"].astype(np.int64), wn)
             with torch.no_grad():
                 x = feat(self.tdyn, h0, futs)
             for net, ys in ((self.live, b["y"] if not self.shuffle else self.shuffled(v, ok, "y", BATCH)), (self.base, self.shuffled(v, ok, "y", BATCH))):
@@ -811,7 +820,8 @@ class Body(hands.Hands):
 
     def check(self):
         with self.block:
-            v = self.data[:self.ndata].copy()
+            n = self.ndata
+        v = self.data[:n]
         ev = v[v["held"] & v["xp"]]
         res = {"kind": "check", "t": int(self.t), "body_hours": round(self.t * self.n / 36000, 3), "steps": self.steps, "decisions": int(len(v)), "held_xp": int(len(ev))}
         heads, rq = {}, {}
@@ -878,9 +888,9 @@ class Body(hands.Hands):
         if not self.learn:
             return
         with self.hlock:
-            torch.save({"heads": {k: x.detach().cpu() for k, x in self.live.state_dict().items()}, "base": {k: x.detach().cpu() for k, x in self.base.state_dict().items()}, "w": self.w,
-                        "learner": "body", "t": self.t, "steps": self.steps, "gates": self.gates, "shuffle": self.shuffle, "meta": self.meta,
-                        "words": list(self.words.texts) if self.words is not None else []}, path)
+            heads, base = {k: x.detach().cpu().clone() for k, x in self.live.state_dict().items()}, {k: x.detach().cpu().clone() for k, x in self.base.state_dict().items()}
+        torch.save({"heads": heads, "base": base, "w": self.w, "learner": "body", "t": self.t, "steps": self.steps, "gates": self.gates, "shuffle": self.shuffle, "meta": self.meta,
+                    "words": list(self.words.texts) if self.words is not None else []}, path)
         if self.th is not None and not self.th.read:
             self.th.flush()
             self.th.skills.save()
@@ -917,7 +927,14 @@ def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn
          notebook=None, yoke=None, **kw):
     from couch.agent.words import Words
     dev = torch.device(device)
-    sd = torch.load(path, map_location="cpu", weights_only=False)
+    sd, heads, w = torch.load(path, map_location="cpu", weights_only=False), None, 0.0
+    if "heads" in sd:
+        if learn:
+            raise ValueError("couch.agent.body reads a body checkpoint frozen only (--frozen 1)")
+        heads, w = Heads(), 1.0
+        heads.load_state_dict(sd["heads"])
+        path = sd["meta"]["manifest"]["parent_path"]
+        sd = torch.load(path, map_location="cpu", weights_only=False)
     if learn and run is not None and (Path(run) / "body" / "decisions.bin").exists():
         raise ValueError("couch.agent.body cannot resume a learning run: start a fresh run directory")
     if goals not in ("think", "reflex"):
@@ -927,7 +944,7 @@ def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn
     foot.load_state_dict(sd["foot"])
     flow.load_state_dict(sd["flow"])
     reflex.load_state_dict(sd["reflex"])
-    man = frozen_manifest() | {"brief": two.digest(brief or ""), "parent": two.digest(Path(path).read_bytes())}
+    man = frozen_manifest() | {"brief": two.digest(brief or ""), "parent": two.digest(Path(path).read_bytes()), "parent_path": str(Path(path).resolve())}
     th = words = src = None
     if goals == "think":
         from couch.agent.s2 import S2
@@ -951,4 +968,7 @@ def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn
         man["notebook"] = two.book_sha(src)
     print(json.dumps({"body_loaded": {str(path): man["parent"]}, "goals": goals, "learn": bool(learn), "shuffle": bool(shuffle), "yoke": yoke, "manifest": man,
                       "notebook": None if src is None else {"from": str(src), "sha": man.get("notebook")}}), flush=True)
-    return Body(dyn, foot, flow, Proposer(reflex, n), n, factors, dev, hw, samples, seed, th, words, None, learn, shuffle, run, buttons, camera, train_device, yoke=yoke, meta={"manifest": man})
+    b = Body(dyn, foot, flow, Proposer(reflex, n), n, factors, dev, hw, samples, seed, th, words, heads, learn, shuffle, run, buttons, camera, train_device, yoke=yoke, meta={"manifest": man})
+    if not learn:
+        b.eps, b.w = (0.0, 0.0), w
+    return b

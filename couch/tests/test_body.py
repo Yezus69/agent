@@ -285,6 +285,78 @@ def test_the_twin_steers_exactly_when_the_learn_gate_is_open(tmp_path, monkeypat
     assert a.w == 1.0
 
 
+def test_the_verdict_contrast_gives_every_candidate_an_equal_weighted_share_the_greedy_one_included(tmp_path):
+    a, _ = make(tmp_path, n=8, learn=True, think=False, words=Words(), dev=DEV)
+    synth(a, 6000)
+    rng = np.random.default_rng(3)
+    rec = a.data[:a.ndata]
+    eps = np.where(rng.random(len(rec)) < 0.5, 0.3, 0.5)
+    xp = rng.random(len(rec)) < eps
+    pick = np.where(xp, rng.integers(0, body.K, len(rec)), 0)
+    rec["eps"], rec["xp"], rec["pick"], rec["prop"] = eps, xp, pick, eps / body.K + (1 - eps) * (pick == 0)
+    seen = np.zeros(body.K)
+    for _ in range(600):
+        assert a.update()
+        p, w = a.wt
+        np.add.at(seen, p, w)
+    share = seen / seen.sum()
+    assert abs(share[0] * body.K - 1) < 0.2 and np.abs(share * body.K - 1).max() < 0.35, share.round(4)
+
+
+class Sense:
+    def __init__(self, n):
+        self.open, self.run0, self.queue = [[] for _ in range(n)], np.full(n, -1), []
+
+    def step(self, t, dark, lives, mt, first):
+        out = [e for e in self.queue if e["due"] <= t]
+        self.queue = [e for e in self.queue if e["due"] > t]
+        return out
+
+
+def faded_step(a, s2, kind, paid):
+    a.sense = Sense(a.n)
+    s = run_step(a, s2, within=12)
+    for _ in range(20):
+        step(a)
+    for _ in range(5):
+        step(a, hud=torch.tensor([[-1, 4, 0, 0]]))
+    assert a.step[0] is None and s["why"] == "faded"
+    a.sense.queue.append({"body": 0, "a": s["fade"], "b": s["fade"] + 5, "kind": kind, "paid": paid, "dist": 0.5 if paid else 0.01, "life": 1, "gameover": False, "due": a.t + 2})
+    for _ in range(4):
+        step(a)
+    return s
+
+
+@pytest.mark.parametrize("kind,paid,own", [("arrival", False, "unread"), ("arrival", True, "arrival"), ("death", False, "died")])
+def test_only_a_fade_into_a_new_scene_is_an_own_arrival_a_death_fails_and_other_fades_go_to_terra(tmp_path, monkeypatch, kind, paid, own):
+    monkeypatch.setattr(body, "MATURE", 600)
+    a, s2 = make(tmp_path, n=1, learn=True)
+    s = faded_step(a, s2, kind, paid)
+    assert s["own"] == own
+    if own == "unread":
+        assert s["id"] in a.steps_by and not s.get("final")
+        until(a, lambda: len(s2.calls) >= 2)
+        assert "1. 'walk to the red door'" in s2.calls[-1]["text"] and "ended: the screen faded" in s2.calls[-1]["text"]
+    else:
+        assert s.get("final") and s["id"] not in a.steps_by
+        flush(a)
+        lab = [r for r in player_rows(tmp_path, "steps.jsonl") if r["id"] == s["id"]][0]["label"]
+        assert lab["y"] == (1.0 if own == "arrival" else 0.0) and lab["at"] == s["fade"] - 1
+
+
+def test_a_restart_ends_the_running_step_and_nothing_from_before_it_is_offered_for_grading(tmp_path):
+    a, s2 = make(tmp_path, n=1, learn=True)
+    s = run_step(a, s2, within=3)
+    until(a, lambda: a.step[0] is None)
+    assert a.ended[0]
+    a.held[0] = None
+    a.queue[0] = [dict(do="jump onto the ledge", done_when="on it", within=5, c=0, ask=a.t, plan=s["plan"], k=1, hint=None)]
+    step(a, first=np.ones(1, bool))
+    assert a.step[0] is None and not a.queue[0] and not a.ended[0]
+    until(a, lambda: len(s2.calls) >= 2)
+    assert "STEPS TO GRADE (ended since your last answer; times are seconds before the NOW frame):\n- none" in s2.calls[-1]["text"]
+
+
 class Box:
     def __init__(self, run, n, seconds):
         self.run, self.n, self.times, self.end = run, n, [], time.time() + seconds

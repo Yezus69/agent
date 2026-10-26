@@ -30,11 +30,15 @@ class Words:
         keys = [canon(t) for t in texts]
         with self.lock:
             new = list(dict.fromkeys(k for k in keys if k not in self.index))
-            if new:
-                v = self.embed(new)
-                self.index |= {k: len(self.texts) + j for j, k in enumerate(new)}
-                self.texts += new
-                self.table = torch.cat([self.table, v])
+        if new:
+            v = self.embed(new)
+            with self.lock:
+                add = [(k, x) for k, x in zip(new, v) if k not in self.index]
+                if add:
+                    self.index |= {k: len(self.texts) + j for j, (k, _) in enumerate(add)}
+                    self.texts += [k for k, _ in add]
+                    self.table = torch.cat([self.table, torch.stack([x for _, x in add])])
+        with self.lock:
             return [self.index[k] for k in keys]
 
     def vectors(self, ids):

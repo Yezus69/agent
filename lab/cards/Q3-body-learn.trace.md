@@ -39,3 +39,10 @@ Files: `learn/body/{prompts,answers,asks,applied,steps,fades,learn}.jsonl`, `lea
 - Points: the meter rose 5 -> 6 in 10 minutes of 16 bodies: about 24 points for the 4-hour card at that rate (1-point
   resolution), inside its 30; the run stops itself at the meter plus 30.
 - No telemetry in the agent: couch/agent/body.py and words.py read frames, tokens, the screen HUD reader and Terra only.
+
+## Addendum after R068 (for Q3-body-learn2)
+
+The relaunch runs the same command on code that fixes two learning bugs found by the reviewer (the verdict contrast's weights and
+fades counted as arrivals; R068) and five smaller ones. The walked links above are unchanged by the fixes: the first window of
+Q3-body-learn2 re-checks the stored executed pads against learn/trace.bin, the weighted share of the greedy candidate, and that
+unpaid fades reach Terra for grading.
