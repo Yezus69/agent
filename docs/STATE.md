@@ -28,9 +28,10 @@ file under 80 lines. Results go to `lab/results.jsonl`, not here.
   a death), to be rescored once on fresh play. Learner `couch/agent/climb.py` runs live (R040 BR then R042 PP; online senses
   equal offline on four stores). After a game over a body sits on PRESS START (chunks never press START) until a restart,
   or the game segfaults (rc -11) and restarts in place: C1's sizing should count that lost time.
-- **Next, in order.** f5_sol base read (Q2-C0d-sol, running 10-25 23:01) sets frontier, size and gamma; then C0'-f
-  (Q2-C0f-trace): parent checkpoint (`scripts/parent.py`, beta from the read's states, tau from its gap), lock-step learning
-  trace (`scripts/trace_climb.py`), the floor-case death rescore on fresh play, real-time H5 through climb. Then stop: C1.
+- **f5_sol base read (R045 SP):** painting room 8/32 (2 before the first death), castle 11/32 (3 before; f5_free 0), BoB 0
+  (0 of 236 painting jumps). Q2 under f5_sol: frontier the painting room, any-arrival form, 80 bodies per arm, gamma 64 s.
+- **Next.** C0'-f (Q2-C0f-trace, running 10-25 23:22): parent `runs/lab/Q2-C0f-trace/20261025-232251/parent.pt` (beta 1.93,
+  tau 64.4, no cap), lock-step learning trace, the floor-case rescore, real-time H5 through climb. Then stop before C1.
 - **What Q2's text misses.** The ladder's health-only death rule misses some drownings that own sense catches (4 in R038),
   and a pit death lowers lives but not health (`WARP_OP_WARP_FLOOR`). Lives drop when Mario lands from the death exit, 1-2 s
   after the fade in BoB. Castle doors between areas fade and most f5_free arrivals are castle rooms, so a level-id truth
