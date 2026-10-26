@@ -38,8 +38,8 @@ command: |
   the death rule can be rerun on a per-tick column. 1,200 test frames from them; 6,000 training frames from the other 52.
 - **Labels:** Sol reads the existing `hud_prompt` (couch/configs/sm64.yaml, the H6 surface; no new per-game text) over sheets of 8
   numbered frames. Only `lives` is used: an integer, or blank when Sol says none is shown. 8 percent of frames are asked
-  twice on a different sheet to measure Sol's self-agreement. Low effort: C0'-c measured about 1 meter point per 800
-  medium-effort pointing calls, so 1 point buys about 900 sheets. Primary and repeat sheets go out in one random order;
+  twice on a different sheet to measure Sol's self-agreement. Low effort: C0'-c's meter went from 0 to 2 in about 2,100
+  medium-effort pointing calls, so 1 point buys roughly 1,000 sheets; this plan needs about 970. Primary and repeat sheets go out in one random order;
   the client stops itself at the meter's start + 1 (the meter reads whole points), so a cut leaves a random subset.
 - **The head:** `couch/agent/hud.Head` trained from scratch (`hud.fit`, its shift and brightness augmentation) with every field
   but lives masked. Saved as `lives_head.pt` in the card's run directory. reader_v8 never pays the learner and does not label.
