@@ -1,5 +1,8 @@
 import collections
+import hashlib
+import json
 import threading
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -8,15 +11,35 @@ from couch.agent.motor import Chunks, Dyn, Flow, Foot, Head, Planner, Proposer
 from couch.agent.policy import grow, start_pad
 from couch.agent.stub_learner import Point
 
-HEADS, HEAD = "/home/yezus/agent/runs/motor/labels", "/home/yezus/agent/runs/motor/propose/head_final.pt"
+HEADS = "/home/yezus/agent/runs/motor/labels"
 SIDES = ("left", "right", "top", "bottom")
 
 
+class Free:
+    instant = True
+
+    def __init__(self, n, seed=0, every=120, gap=30):
+        self.n, self.every, self.gap, self.tok3 = n, every, gap, None
+        self.asked, self.rng = np.full(n, -10 ** 9), np.random.default_rng(seed + 31)
+
+    def drop(self, i):
+        self.asked[i] = -10 ** 9
+
+    def __call__(self, t, idle, free=None):
+        out = [None] * self.n
+        for i in range(self.n):
+            if t - self.asked[i] >= self.every or (idle[i] and t - self.asked[i] >= self.gap):
+                self.asked[i] = t
+                c = int(self.rng.integers(304))
+                out[i] = ("edge", SIDES[c - 300]) if c >= 300 else ("goal", float((c % 20 + self.rng.random()) * 16), float((c // 20 + self.rng.random()) * 16), None, -1)
+        return out
+
+
 class Hands:
-    def __init__(self, dyn, foot, flow, head, n, factors, device, hw=(240, 320), samples=256, eps=0.0, seed=0):
+    def __init__(self, dyn, foot, flow, pointer, n, factors, device, hw=(240, 320), samples=256, eps=0.0, seed=0):
         self.dyn, self.foot, self.flow, self.n, self.dev, self.hw = dyn, foot, flow, n, torch.device(device), hw
         self.chunks = Chunks(n, factors, seed)
-        self.plan, self.pointer = Planner(n, self.chunks, samples, eps=eps, seed=seed), Proposer(head, n)
+        self.plan, self.pointer = Planner(n, self.chunks, samples, eps=eps, seed=seed), pointer
         H, W = hw
         self.rim = torch.tensor([(0.0, H / 2), (W - 1.0, H / 2), (W / 2, 0.0), (W / 2, H - 1.0)], device=self.dev)
         self.rest = np.array(start_pad(factors))
@@ -118,13 +141,29 @@ class Hands:
         return out
 
 
-def load(path, n, factors, device="cuda", samples=256, eps=0.0, seed=0, heads=HEADS, head=HEAD, hw=(240, 320), **kw):
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def goal_source(goals, n, dev, seed=0):
+    if goals == "free":
+        return Free(n, seed)
+    if not str(goals).endswith(".pt") or not Path(goals).exists():
+        raise ValueError(f"goals must be 'free' or an existing pointer head .pt, got {goals!r}")
+    head = Head().to(dev).eval()
+    hd = torch.load(goals, map_location=dev, weights_only=False)
+    head.load_state_dict(hd.get("state", hd))
+    return Proposer(head, n)
+
+
+def load(path, n, factors, device="cuda", goals=None, samples=256, eps=0.0, seed=0, heads=HEADS, hw=(240, 320), **kw):
     dev = torch.device(device)
-    dyn, foot, flow, pointer = Dyn(factors).to(dev).eval(), Foot().to(dev).eval(), Flow(factors).to(dev).eval(), Head().to(dev).eval()
+    files = [path, f"{heads}/foot/foot_head.pt", f"{heads}/flow/flow_head.pt"] + ([goals] if str(goals).endswith(".pt") else [])
+    print(json.dumps({"hands_loaded": {str(f): sha(f) for f in files}, "goals": str(goals)}), flush=True)
+    pointer = goal_source(goals, n, dev, seed)
+    dyn, foot, flow = Dyn(factors).to(dev).eval(), Foot().to(dev).eval(), Flow(factors).to(dev).eval()
     sd = torch.load(path, map_location=dev, weights_only=False)
     dyn.load_state_dict(grow(dyn.state_dict(), sd.get("dyn", sd)), strict=False)
-    foot.load_state_dict(torch.load(f"{heads}/foot/foot_head.pt", map_location=dev))
-    flow.load_state_dict(torch.load(f"{heads}/flow/flow_head.pt", map_location=dev))
-    hd = torch.load(head, map_location=dev, weights_only=False)
-    pointer.load_state_dict(hd.get("state", hd))
+    foot.load_state_dict(torch.load(files[1], map_location=dev))
+    flow.load_state_dict(torch.load(files[2], map_location=dev))
     return Hands(dyn, foot, flow, pointer, n, factors, dev, hw, samples, eps, seed)

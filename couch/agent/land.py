@@ -189,11 +189,11 @@ class Lander(hands.Hands):
         return out
 
 
-def load(path, n, factors, device="cuda", samples=256, eps=0.0, seed=0, learn=True, weight=200.0, train_device=None, heads=hands.HEADS, head=hands.HEAD, hw=(240, 320), **kw):
-    base = hands.load(path, n, factors, device, samples, eps, seed, heads, head, hw)
+def load(path, n, factors, device="cuda", goals=None, samples=256, eps=0.0, seed=0, learn=True, weight=200.0, train_device=None, heads=hands.HEADS, hw=(240, 320), **kw):
+    base = hands.load(path, n, factors, device, goals, samples, eps, seed, heads, hw)
     sd = torch.load(path, map_location="cpu", weights_only=False)
     land = Head()
     if "land" in sd:
         land.load_state_dict(sd["land"])
         weight = sd.get("weight", weight)
-    return Lander(base.dyn, base.foot, base.flow, base.pointer.head, n, factors, base.dev, hw, samples, eps, land=land, weight=weight, learn=learn, train_device=train_device, seed=seed)
+    return Lander(base.dyn, base.foot, base.flow, base.pointer, n, factors, base.dev, hw, samples, eps, land=land, weight=weight, learn=learn, train_device=train_device, seed=seed)

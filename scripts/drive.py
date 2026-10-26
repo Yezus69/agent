@@ -130,7 +130,7 @@ def learn(a, env, run, cfg, buttons):
         stub, own = a.learner in ("stub", "random"), run / "learner.pt"
         mod = importlib.import_module("couch.agent.stub_learner" if stub else a.learner_module)
         takes = inspect.signature(mod.load).parameters
-        kw = ({"plan_hz": a.stub_plan} if stub else {}) | ({"train_device": a.learner_dev} if a.learner_dev else {}) | {k: v for k, v in (("seed", a.seed), ("learn", not a.frozen), ("eps", a.eps)) if k in takes}
+        kw = ({"plan_hz": a.stub_plan} if stub else {}) | ({"train_device": a.learner_dev} if a.learner_dev else {}) | {k: v for k, v in (("seed", a.seed), ("learn", not a.frozen), ("eps", a.eps), ("goals", a.goals or None)) if k in takes}
         agent = mod.load(str(own) if a.resume and own.exists() else a.learner, n=a.envs, factors=env.factors, device=dev, **kw)
         if a.oracle != "off":
             import landings
@@ -232,6 +232,7 @@ def main():
     ap.add_argument("--stub-plan", type=float, default=0.0, help="with --learner stub: a background planner thread at this rate (Hz) whose latest plan biases every tick's pad (a harness check that act() never waits on planning)")
     ap.add_argument("--learner-dev", default="", help="the learner's training device, passed to load() as train_device")
     ap.add_argument("--frozen", type=int, default=0, help="1: the learner does not train (evaluation of a frozen checkpoint)")
+    ap.add_argument("--goals", default="", help="the hands' goal source for learner modules that take one: 'free' (uniform over 300 screen cells and 4 edges) or a pointer head .pt; required by couch.agent.hands and couch.agent.land")
     ap.add_argument("--eps", type=float, default=0.0, help="forced exploration of learner modules that take eps (the Dyn planner commits to a random top-quartile chunk)")
     ap.add_argument("--oracle", default="off", choices=("off", "on", "shuffled"), help="DIAGNOSTIC ONLY (H1 exception, D004/D007): pay the learner's outcome() with telemetry raised landings (scripts/landings.Stream); shuffled permutes them across attempts. Only on cards marked diagnostic: oracle; the weights are quarantined")
     ap.add_argument("--share", type=float, default=0.5, help="at most this share of the bodies follows a goal at any time; the others explore")

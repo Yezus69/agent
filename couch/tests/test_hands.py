@@ -140,3 +140,25 @@ def test_the_live_loop_can_start_and_stop_the_agent():
     assert callable(h.start) and callable(h.stop)
     h.start()
     h.stop()
+
+
+def test_free_goals_follow_the_pointer_schedule_and_cover_the_304_options():
+    f = hands.Free(2, seed=1)
+    idle = np.array([True, False])
+    asked = [[i for i, o in enumerate(f(t, idle)) if o is not None] for t in range(241)]
+    assert [t for t, a in enumerate(asked) if 0 in a] == [0, 30, 60, 90, 120, 150, 180, 210, 240]
+    assert [t for t, a in enumerate(asked) if 1 in a] == [0, 120, 240]
+    g = hands.Free(1, seed=2)
+    outs = [g(t * 120, np.array([False]))[0] for t in range(30400)]
+    edges = sum(o[0] == "edge" for o in outs)
+    cells = np.bincount([int(o[2] // 16) * 20 + int(o[1] // 16) for o in outs if o[0] == "goal"], minlength=300)
+    assert abs(edges / len(outs) - 4 / 304) < 0.004 and cells.min() > 60 and cells.max() < 140
+    assert all(0 <= o[1] < 320 and 0 <= o[2] < 240 for o in outs if o[0] == "goal")
+
+
+def test_the_goal_source_must_be_named():
+    import pytest
+    assert isinstance(hands.goal_source("free", 2, "cpu"), hands.Free)
+    for bad in (None, "", "head", "/nonexistent/head.pt"):
+        with pytest.raises(ValueError):
+            hands.goal_source(bad, 2, "cpu")
