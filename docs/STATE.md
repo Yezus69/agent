@@ -33,7 +33,7 @@ file under 80 lines. Results go to `lab/results.jsonl`, not here.
   greedy goals (twin 1.2%), and the learner cannot change movement. The owner's motor-learner proposal
   (`lab/proposals/2026-10-26-foothold-critic.md`) failed its offline pre-check (R052 VN): no foothold credit beyond the twin, no
   gain in air or water, A ignored. Owner's direction D019: thinker on in every arm; Q3 proposed
-  (`lab/QUESTION.md`), Q2 closed. R053 VN: clean Sol pointing through today's hands, BoB 0/16, 101 grounds deaths.
+  (`lab/QUESTION.md`), Q2 closed. D020: build, then C0 with 30 Codex points; C0-a's numbers to him before C1. R053 VN: clean Sol pointing through today's hands, BoB 0/16, 101 grounds deaths.
 - **What Q2's text misses.** The ladder's health-only death rule misses some drownings that own sense catches (4 in R038),
   and a pit death lowers lives but not health (`WARP_OP_WARP_FLOOR`). Lives drop when Mario lands from the death exit, 1-2 s
   after the fade in BoB. Castle doors between areas fade and most f5_free arrivals are castle rooms, so a level-id truth
@@ -61,11 +61,11 @@ file under 80 lines. Results go to `lab/results.jsonl`, not here.
 
 - `scripts/lab.py launch` snapshots lack `runs/` and the `extern/sm64-port` submodule: card commands name `runs/` paths
   absolutely, and `scripts/landings.py` reads the meshes from the main checkout. Fixing it needs the owner.
+- The guard reads a ';' inside a quoted owner quote as chaining and refuses the decide; fixing it needs his decision (10-26).
 - Owner quotes are checked against Claude Code's transcripts (origin human), not the prompt log (D017, R036). Not yet attacked:
   terminal spoofing and guard bypass (both red-team lenses were stopped). A deliberate agent can still forge files; say so.
 - Real-time replay logs the chosen pads, not the acknowledged ones; real-time learning needs acks or a delay model.
-- Every result before 10-02 rests on documents only; the raw data is gone.
-- `test_adapter_sm64.py::test_close_quits_and_releases_lease` fails now and then in the full suite (a fake-socket race).
+- Results before 10-02 rest on documents only. `test_close_quits_and_releases_lease` is flaky in the full suite.
 
 ## Lessons with evidence (run `scripts/lab.py prior` before contradicting one)
 
