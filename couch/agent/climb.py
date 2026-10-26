@@ -15,7 +15,7 @@ from couch.agent.motor import Dyn, Flow, Foot, Head
 from couch.agent.policy import grow
 
 DARK, WIN, PRE, LOOK, RUN, SETTLE, SPAN = 3, 60, 10, 600, 3, 5, 25
-MEMORY, TOP, REC = 18000, 16, 3 * 15 * 20 * 64
+MEMORY, TOP, REC, RATIO = 18000, 16, 3 * 15 * 20 * 64, 32
 
 
 def mean(rows, lo, hi):
@@ -30,7 +30,7 @@ class Sense:
         self.n, self.c, self.cap, self.left = n, c, cap, left
         self.rows = [collections.deque(maxlen=2000) for _ in range(n)]
         self.run0, self.open, self.life = np.full(n, -1), [[] for _ in range(n)], np.zeros(n, int)
-        self.visited, self.paid, self.s0, self.events = [[] for _ in range(n)], np.zeros(n, int), np.zeros(n, int), []
+        self.visited, self.paid, self.s0, self.events, self.old = [[] for _ in range(n)], np.zeros(n, int), np.zeros(n, int), [], [None] * n
 
     def at(self, i, t):
         return t - self.rows[i][0][0]
@@ -83,20 +83,24 @@ class Sense:
         k = self.kind(i, f["a"], f["b"], cut)
         if self.s0[i] >= 0:
             self.start(i, self.rows[i][-1][0])
-        if self.left and f["a"] >= self.life[i]:
+        cur = f["b"] >= self.life[i]
+        st = {"life": self.life[i], "visited": self.visited[i], "paid": self.paid[i]} if cur else self.old[i]
+        paid, dist = False, None
+        if st is not None and self.left and f["a"] >= st["life"]:
             g = self.gone(i, f["a"])
             if g is not None:
-                self.visited[i].append(g)
-        paid, dist = False, None
-        if k == "arrival" and f["b"] >= self.life[i]:
+                st["visited"].append(g)
+        if st is not None and k == "arrival" and f["b"] >= st["life"]:
             s = self.scene(i, f["b"])
-            dist = None if s is None or not self.visited[i] else round(float(min(1 - s @ u for u in self.visited[i])), 4)
-            if s is not None and all(1 - float(s @ u) > self.c for u in self.visited[i]):
-                self.visited[i].append(s)
-                if self.cap is None or self.paid[i] < self.cap:
-                    paid, self.paid[i] = True, self.paid[i] + 1
-        self.events.append({"body": i, "a": int(f["a"]), "b": int(f["b"]), "kind": k, "paid": paid, "dist": dist, "life": int(self.life[i])})
-        if k == "death":
+            dist = None if s is None or not st["visited"] else round(float(min(1 - s @ u for u in st["visited"])), 4)
+            if s is not None and all(1 - float(s @ u) > self.c for u in st["visited"]):
+                st["visited"].append(s)
+                if self.cap is None or st["paid"] < self.cap:
+                    paid, st["paid"] = True, st["paid"] + 1
+        if cur:
+            self.paid[i] = st["paid"]
+        self.events.append({"body": i, "a": int(f["a"]), "b": int(f["b"]), "kind": k, "paid": paid, "dist": dist, "life": int(st["life"]) if st else -1})
+        if k == "death" and cur:
             self.newlife(i, f["b"])
 
     def flush(self, i, cut):
@@ -107,6 +111,7 @@ class Sense:
         for i in range(self.n):
             self.rows[i].append((t, bool(dark[i]), int(lives[i]) if not dark[i] else -1, mt[i]))
             if first[i]:
+                self.old[i] = {"life": self.life[i], "visited": self.visited[i], "paid": self.paid[i]}
                 self.newlife(i, t)
             if dark[i]:
                 self.run0[i] = t if self.run0[i] < 0 else self.run0[i]
@@ -302,7 +307,7 @@ class Climb(land.Lander):
     def update(self):
         busy = super().update()
         D, ok = self.D, self.ok
-        if len(ok) < 256 or self.dir is None:
+        if len(ok) < 256 or self.dir is None or self.qsteps >= len(ok) * RATIO / 128:
             return busy
         b = np.array([ok[k] for k in self.rng.integers(0, len(ok), 128)])
         nx = np.array([D["next"][j] if D["next"][j] >= 0 else j for j in b])

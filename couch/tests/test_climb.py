@@ -153,3 +153,13 @@ def test_a_real_climb_plays_ticks_through_its_own_init(tmp_path):
     c.save(tmp_path / "learner.pt")
     sd = torch.load(tmp_path / "learner.pt", weights_only=False)
     assert sd["learner"] == "climb" and sd["t"] == 40
+
+
+def test_an_arrival_whose_window_spans_a_restart_is_paid_in_its_own_life():
+    s = climb.Sense(1, 0.1252)
+    A, B = np.eye(64)[0] * 50, np.eye(64)[1] * 50
+    seq = [("A", False, 4)] * 40 + [("A", True, -1)] * 5 + [("B", False, 4)] * 120
+    ev = []
+    for t, (sc, dk, lv) in enumerate(seq):
+        ev += s.step(t, np.array([dk]), np.array([lv]), np.array([A if sc == "A" else B]), np.array([t in (0, 75)]))
+    assert [(e["kind"], e["paid"], e["life"]) for e in ev] == [("arrival", True, 0)] and s.life[0] == 75

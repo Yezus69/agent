@@ -20,7 +20,7 @@ def check(run, c, cap):
     n, count, tick, flag, tok, dark = senses.store(run / "store")
     R = len(count)
     online = {}
-    for r in map(json.loads, open(run / "climb" / "log.jsonl")):
+    for r in map(json.loads, open(run / "plans.jsonl")):
         if r["kind"] == "fade":
             online.setdefault(r["body"], []).append((r["a"], r["b"], r["fade_kind"], r["paid"]))
     out = {"bodies": n, "rows": R, "agree": 0, "fades_online": 0, "fades_offline": 0, "differ": []}
@@ -51,7 +51,7 @@ def main():
         Path(a.out).write_text(json.dumps(res, indent=1))
         print(json.dumps(res))
         return
-    rows = [json.loads(x) for x in open(run / "climb" / "log.jsonl")]
+    rows = [json.loads(x) for x in open(run / "plans.jsonl")]
     D = {k: v for k, v in np.load(run / "climb" / "replay.npz").items()}
     probe = next(r for r in rows if r["kind"] == "probe" and not r["died"])
     j, i, t0, tn = probe["j"], probe["body"], probe["t0"], probe["tn"]
