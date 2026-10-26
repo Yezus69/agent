@@ -1,71 +1,70 @@
 # State (branch `core`, 2026-10-25)
 
-Read `AGENTS.md` (the charter) first, then `lab/QUESTION.md`. The full history is in `runs/review_2026-10-25/`: `REPORT.md`
-covers why nothing learned, and `CATALOGUE.md` lists all 50 architectures. The last long state file is
-`s4-int:docs/STATE.md` at 664f96d (830 lines). Keep this file under 80 lines. Results go to `lab/results.jsonl`, not here.
+Read `AGENTS.md` (the charter) first, then `lab/QUESTION.md`. History: `runs/review_2026-10-25/` (`REPORT.md` on why nothing
+learned, `CATALOGUE.md` with all 50 architectures); the last long state file is `s4-int:docs/STATE.md` at 664f96d. Keep this
+file under 80 lines. Results go to `lab/results.jsonl`, not here.
 
 ## Where the project stands
 
 - No learned policy has taken a star. Learning from own experience worked only for frequent, self-sensed events (R001-R010).
   Every precise act at the Chain Chomp post came from authored code (R012, R013).
-- Charter ratified 10-25 (D011). **Q1 was superseded by the owner at 19:09 (D014).** Its replacement **Q2** (rung B1,
-  red-teamed by four lenses, opened by the owner 10-25, D015) asks whether, from power-on, a learner paid by its own sensed
-  level changes and deaths takes the agent further into the game than its frozen parent and a shuffled twin. C0' comes first.
-- **f5_dyn cannot be Q2's parent or frozen arm (R034, CI).** Its pointer was distilled from Sol answers asked under the 10-16
-  per-star objective line, and thinker off its castle entries are mostly the drowning warp (1 of 24 bodies before the first
-  death, 11 at any time). The owner chose f5_sol goals, accepted Dyn, and a fresh Sol-labelled lives head (D016).
-- Carried over from Q1's C0 and C2a setup (R030-R033, D013):
-  - `scripts/landings.py`: raised landings per jump 0.038 in the pilot, by site 0.083 (castle painting room), 0.024 (BoB lift
-    pit), 0.001 (castle grounds). Its online `Stream` equals it (350/350).
-  - `f5_dyn` restored as `couch/agent/hands.py`, matching the audit: castle 7/12, course 4/12 in 20 min, H5 met (R032; a
-    reference read only, R034). 16 bodies per process meet H5 on the live path. `jepa_v2` never leaves the castle grounds (R031).
-  - `couch/agent/land.py`: an oracle-paid head on Dyn's imagined chunks that biases the planner (`--oracle`, diagnostic).
-  - Lock-step runs about 43 game body-hours per wall-hour at 16 bodies per process.
-  - **Site drifts with play time.** After 13-69 game-minutes some bodies reach the courtyard and land on its walkways about
-    100 times each. Both learning arms hit 7-10x the frozen rate, the shuffled one higher. Read progress only on frozen
-    checkpoints of fixed length from power-on.
-- The progress learner's design (goal head with SARSA over a life, chunk head, own arrival and death senses, Route stages
-  for evaluation only) is in `lab/QUESTION.md`.
+- Charter ratified 10-25 (D011). Q1 was superseded (D014). **Q2** (rung B1, opened 10-25, D015) asks whether, from power-on, a
+  learner paid by its own sensed level changes and deaths takes the agent further than its frozen parent and a shuffled twin.
+- **f5_dyn is a reference read only (R034, CI):** its pointer came from Sol answers under a per-star objective line. The owner
+  chose f5_sol goals, accepted Dyn, and a fresh Sol-labelled lives head (D016).
+- Carried over from Q1 (R030-R033): `scripts/landings.py` (raised landings, by site), `couch/agent/hands.py` (f5's thinker-off
+  hands) and `couch/agent/land.py` (an oracle-paid chunk head, diagnostic). Site drifts with play time, so read progress only
+  on frozen fixed-length reads from power-on.
+
+## Q2's C0' instruments (10-25; cards in `lab/cards/`)
+
+- **Done.** a: `scripts/ladder.py`, the f5_dyn reference row (R035). e: `restart_every` and H5 (R037): lock-step 64 game
+  body-h per wall-hour per 16-body process; 2 x 16 real-time bodies meet H5, but fleet p99 touches 98-99 ms in some minutes
+  (R037, R039). The hands' goal source is explicit (6582edd). b: `scripts/senses.py` on reader_v8's stored column (R038 PP):
+  fades 2,740/2,740 and deaths 128/133 pass, the scene rule fails only under Q2's cap, the star rule stays off (554 false
+  rises). d, f5_free's base read (R039 VN): castle 14/32 (all after a drowning, 0/32 before the first death), painting room
+  5/32, BoB 3/32; so its frontier is the painting room, any-arrival form, 129 bodies per arm, gamma 180 s.
+- **Next, in order.**
+  1. Scene rule: sheet 12 "leaks" (paid arrivals at a level already seen that life). If they are new rooms, score leak against
+     a finer place truth; revise only from sheets and rescore once on fresh play (R039's stores are fresh). Close the
+     dark-wall route: 4 of the 6 arrivals at no level change were the camera against a wall, all paid.
+  2. The fresh lives head (D016): reader_v8 misreads the digit 1 (own rows in Q2-C0e-restarts). Rescore deaths with it.
+  3. C0'-c, f5_sol: finish and hash the D008 brief, then restore 5ad5143's `review.Pointer` as a hands goal source.
+  4. f5_sol's base read on the read list: process seeds 31001 on, 16 bodies each, fresh run directories (one empty save).
+  5. C0'-f needs C1's learner (goal head with SARSA, chunk head); none of it is built.
+- **What Q2's text misses.** The ladder's health-only death rule misses some drownings that own sense catches (4 in R038),
+  and a pit death lowers lives but not health (`WARP_OP_WARP_FLOOR`). Lives drop when Mario lands from the death exit, 1-2 s
+  after the fade in BoB. Castle doors between areas fade and most f5_free arrivals are castle rooms, so a level-id truth
+  undercounts new places. Two-class Otsu merged different rooms; c = 0.1252 is three-class Otsu's lower threshold.
 
 ## What exists and is measured (use it; do not rebuild it)
 
-- **Fleets.** Headless lock-step SM64 fleet: about 8,600 env-steps/s bare, about 1,100/s per GPU with the encoder. Real-time
-  fleet (protocol v5). ViZDoom adapter (`couch/adapter/doom.py`), never trained on.
-- **Perception.** Frozen DINOv3 ViT-B/16 tokens (PCA-64). Position is decodable from one frame; raw retrieval is view-bound
-  (R011).
-- **Controls.** Dyn f5 (baseline `f5_dyn`): walking learned by experiment (R008); a random-shooting planner over coherent chunks
-  toward the distilled pointer's screen goals. Its thinker-off path runs on `core` through `couch/agent/hands.py`
-  (`--learner runs/hands/f5/dyn.pt --learner-module couch.agent.hands`; R032).
-- **Landing evaluator** (`scripts/landings.py`, evaluation only): a jump from land that lands 60 u up on an object or a step
-  (game collision meshes) and stays 0.5 s. Two 24+24 check sheets agreed with the film 96/96 (R030).
-- **World model.** JEPA v2 (baseline `jepa_v2`) is action-conditioned at 1-2 s (R010). Its live planner wiring never steered
-  (R022).
-- **Senses an agent may load** (no telemetry in labels, thresholds or selection): the lives reader (0.963 / 0.981), coins (39/40
-  by eye; `runs/s5/loopon/VERIFY.md`), Dyn's air/stand from its foot head (it marks the ground under an elevated body, not the
-  feet).
-- **Not loadable until rebuilt as in `runs/s5/PROVENANCE.md`:**
-  - self-sensed deaths (precision 1.0, recall 0.96-0.99), because the stored bits were admitted by telemetry precision;
-  - hits (student.pt from local-Qwen labels, precision 0.83, recall 0.73), because the live decoder defaults were tuned on
-    telemetry; revert to the pre-tune settings;
-  - relative height (Spearman 0.79), because it was measured with the diagnostic-only avatar.npz and the run43 prototype.
-- **Excluded as telemetry-contaminated** (`runs/s5/PROVENANCE.md`): crl_F, hurt8, the hit-decoder defaults, the run43 prototype,
-  and the WM2 lineage trained on placed starts.
-- **Stores.** About 1.65 TB of own play. The clean list is `runs/s5/learner/CLEAN_STORES.json` (13 stores, 732k rows, 740
-  body-hours).
-- **Thinker.** Codex CLI (Sol, Astra, Luna), about 8 s per answer, rate-limited. The local vLLM on the PRO 5000 is shut off; do
-  not restart it.
+- **Fleets.** Lock-step SM64 fleet (about 8,600 env-steps/s bare, 1,100/s per GPU with the encoder; `restart_every`),
+  real-time fleet (protocol v5), ViZDoom adapter (`couch/adapter/doom.py`, never trained on).
+- **Perception.** Frozen DINOv3 ViT-B/16 tokens (PCA-64); position decodes from one frame, retrieval is view-bound (R011).
+- **Controls.** Dyn f5 (baseline `f5_dyn`): walking learned by experiment (R008); a random-shooting planner over coherent
+  chunks toward screen goals (`--learner runs/hands/f5/dyn.pt --learner-module couch.agent.hands --goals free|<pointer.pt>`).
+- **Evaluators** (telemetry, evaluation only): landings (R030, 96/96 on the film), the ladder with painting jumps (R035, R039),
+  the own-sense scorer (R038).
+- **World model.** JEPA v2 (baseline `jepa_v2`) is action-conditioned at 1-2 s (R010); its live planner never steered (R022).
+- **Senses an agent may load** (no telemetry in labels, thresholds or selection): lives (0.963 / 0.981; misreads the digit 1),
+  coins (39/40 by eye; `runs/s5/loopon/VERIFY.md`), Dyn's foot head (it marks the ground under an elevated body).
+- **Not loadable until rebuilt as in `runs/s5/PROVENANCE.md`:** self-sensed deaths (stored bits admitted by telemetry
+  precision), hits (student.pt from local-Qwen labels; decoder defaults tuned on telemetry), relative height (measured with
+  the diagnostic-only avatar.npz). Excluded as telemetry-contaminated: crl_F, hurt8, the hit-decoder defaults, the run43
+  prototype, and the WM2 lineage trained on placed starts.
+- **Stores.** About 1.65 TB of own play; the clean list is `runs/s5/learner/CLEAN_STORES.json` (13 stores, 740 body-hours).
+- **Thinker.** Codex CLI (Sol, Astra, Luna), about 8 s per answer, rate-limited; the local vLLM stays off.
 
 ## Open defects (fix before relying on the measurement)
 
-- `scripts/lab.py launch` snapshots lack `runs/` (it holds two tracked files, so the link is skipped) and the `extern/sm64-port`
-  submodule. Card commands must name `runs/` paths absolutely; `scripts/landings.py` reads the meshes from the main checkout.
-  Fixing the launcher needs the owner's decision (`scripts/lab.py` is protected).
+- `scripts/lab.py launch` snapshots lack `runs/` and the `extern/sm64-port` submodule: card commands name `runs/` paths
+  absolutely, and `scripts/landings.py` reads the meshes from the main checkout. Fixing it needs the owner.
 - Owner quotes are checked against Claude Code's transcripts (origin human), not the prompt log (D017, R036). Not yet attacked:
   terminal spoofing and guard bypass (both red-team lenses were stopped). A deliberate agent can still forge files; say so.
 - Real-time replay logs the chosen pads, not the acknowledged ones; real-time learning needs acks or a delay model.
 - Every result before 10-02 rests on documents only; the raw data is gone.
-- `couch/tests/test_adapter_sm64.py::test_close_quits_and_releases_lease` fails only inside the full suite (passes 5/5
-  alone): a race in its fake socket, untouched since 2b0355d.
+- `test_adapter_sm64.py::test_close_quits_and_releases_lease` fails now and then in the full suite (a fake-socket race).
 
 ## Lessons with evidence (run `scripts/lab.py prior` before contradicting one)
 
