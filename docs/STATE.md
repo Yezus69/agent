@@ -47,9 +47,7 @@ file under 80 lines. Results go to `lab/results.jsonl`, not here.
   chunks toward screen goals (`--learner runs/hands/f5/dyn.pt --learner-module couch.agent.hands --goals free|<pointer.pt>`).
 - **Evaluators** (telemetry, evaluation only): landings (R030, 96/96 on the film), the ladder with painting jumps (R035, R039),
   the own-sense scorer (R038).
-- **World model.** JEPA v2 (baseline `jepa_v2`) is action-conditioned at 1-2 s (R010); its live planner never steered (R022).
-  Thinker: Codex CLI (Sol about 10 s per answer; about 1 weekly point per 1,000 medium-effort calls, R043); vLLM off.
-- **Senses an agent may load** (no telemetry in labels, thresholds or selection): lives (R041's Sol-labelled head; reader_v8
+- **World model.** JEPA v2 (baseline `jepa_v2`) is action-conditioned at 1-2 s (R010); its live planner never steered (R022).- **Senses an agent may load** (no telemetry in labels, thresholds or selection): lives (R041's Sol-labelled head; reader_v8
   misreads the digit 1), coins (39/40 by eye; `runs/s5/loopon/VERIFY.md`), Dyn's foot head (it marks the ground under an elevated body).
 - **Not loadable until rebuilt as in `runs/s5/PROVENANCE.md`:** self-sensed deaths (stored bits admitted by telemetry
   precision), hits (student.pt from local-Qwen labels; decoder defaults tuned on telemetry), relative height (measured with
