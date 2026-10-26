@@ -607,7 +607,7 @@ class Body(hands.Hands):
             new[i] = self.buf[i, 0]
             d = {"t": int(t), "body": int(i), "step": s["id"] if s is not None else -1, "held": i % HELD == HELD - 1, "xp": xp, "pick": pick, "plan": 0 if i in planned else -1, "prop": prop, "eps": eps,
                  "w": self.w, "c": int(cid[j]), "h0": h0[j].half().cpu().numpy(), "futs": cpu[j], "q": qn[j].astype(np.float16), "did": -1, "y": -1.0, "cons": np.full(len(CONS), np.nan, np.float32),
-                 "goals": np.zeros((len(HORIZONS), NG), np.float16), "gmask": np.zeros(len(HORIZONS), bool), "reset": int(self.reset_at[i])}
+                 "goals": np.zeros((len(HORIZONS), NG), np.float16), "gmask": np.zeros(len(HORIZONS), bool), "reset": int(self.reset_at[i]), "exe": np.zeros((20, self.nf), np.int8)}
             self.open.append(d)
             if s is not None:
                 s["decisions"].append(int(t))
@@ -632,6 +632,7 @@ class Body(hands.Hands):
                 d["cons"][k + 2] = float((self.r_air[np.r_[a, span], i][:-1] & ~air).any())
                 d["cons"][k + 4] = float(self.r_dark[span, i].any())
                 if el == 20:
+                    d["exe"] = self.ph[np.arange(d["t"] + 1, d["t"] + 21) % PH, i].astype(np.int8)
                     if not self.r_dark[span, i].any():
                         d["cons"][10] = 0.0
                     before, after = self.r_hud[(np.arange(d["t"] - 2, d["t"] + 1)) % RING, i], self.r_hud[(np.arange(t - 2, t + 1)) % RING, i]
@@ -647,10 +648,7 @@ class Body(hands.Hands):
     def mature(self, d, t):
         rec = np.zeros((), self.DEC)
         for k in self.DEC.names:
-            if k == "exe":
-                rec[k] = self.ph[np.arange(d["t"] + 1, d["t"] + 21) % PH, d["body"]].astype(np.int8)
-            else:
-                rec[k] = d[k]
+            rec[k] = d[k]
         if self.dir is not None:
             self.disk.submit(two.append, self.dir / "decisions.bin", rec.tobytes())
         self.counts["matured"] += 1
@@ -816,7 +814,7 @@ class Body(hands.Hands):
             v = self.data[:self.ndata].copy()
         ev = v[v["held"] & v["xp"]]
         res = {"kind": "check", "t": int(self.t), "body_hours": round(self.t * self.n / 36000, 3), "steps": self.steps, "decisions": int(len(v)), "held_xp": int(len(ev))}
-        heads = {}
+        heads, rq = {}, {}
         with self.hlock:
             heads["ctrl"], heads["base"] = copy.deepcopy(self.live).eval(), copy.deepcopy(self.base).eval()
         for name, net in heads.items():
@@ -824,7 +822,7 @@ class Body(hands.Hands):
             if sc is None:
                 continue
             pick = torch.as_tensor(ev["pick"].astype(np.int64))
-            r = ranks(torch.as_tensor(sc["q"]), pick).numpy()
+            r = rq[name] = ranks(torch.as_tensor(sc["q"]), pick).numpy()
             lab = (ev["y"] >= 0) & (ev["y"] != 0.5) & (ev["c"] >= 0)
             res[f"q_auc_{name}"] = auc(-r[lab], ev["y"][lab] == 1.0)
             al = ~np.isnan(ev["cons"][:, CONS.index("air10")])
@@ -835,7 +833,8 @@ class Body(hands.Hands):
             res[f"r_auc_{name}"] = float(1 - rr[gm].mean() / (K - 1)) if gm.any() else None
             res["q_n"], res["q_pos"], res["q_neg"] = int(lab.sum()), int((ev["y"][lab] == 1.0).sum()), int((ev["y"][lab] == 0.0).sum())
         qa, qb = res.get("q_auc_ctrl"), res.get("q_auc_base")
-        res["gate"] = bool(qa is not None and qb is not None and res["q_n"] >= 30 and res["q_pos"] >= 5 and res["q_neg"] >= 5 and qa - qb >= BAR)
+        res["q_gain_p5"] = self.boot(ev, rq) if qa is not None and qb is not None else None
+        res["gate"] = bool(qa is not None and qb is not None and res["q_n"] >= 30 and res["q_pos"] >= 5 and res["q_neg"] >= 5 and qa - qb >= BAR and res["q_gain_p5"] is not None and res["q_gain_p5"] > 0)
         if not self.yoke:
             self.w = 1.0 if res["gate"] else 0.0
             if self.dir is not None:
@@ -847,6 +846,21 @@ class Body(hands.Hands):
         self.log("learn.jsonl", res)
         if self.dir is not None:
             self.save(self.dir / f"ckpt_{len(self.gates):02d}.pt")
+
+    def boot(self, ev, rq, B=500):
+        lab = (ev["y"] >= 0) & (ev["y"] != 0.5) & (ev["c"] >= 0)
+        if lab.sum() < 10:
+            return None
+        st, y, ra, rb = ev["step"][lab], ev["y"][lab] == 1.0, rq["ctrl"][lab], rq["base"][lab]
+        ids = np.unique(st)
+        at = [np.flatnonzero(st == k) for k in ids]
+        rng, out = np.random.default_rng(0), []
+        for _ in range(B):
+            j = np.concatenate([at[k] for k in rng.integers(0, len(ids), len(ids))])
+            a, b = auc(-ra[j], y[j]), auc(-rb[j], y[j])
+            if a is not None and b is not None:
+                out.append(a - b)
+        return round(float(np.percentile(out, 5)), 4) if len(out) >= 50 else None
 
     @torch.no_grad()
     def probe(self):
@@ -889,7 +903,7 @@ class Body(hands.Hands):
     def stats(self):
         c, self.counts = self.counts, collections.Counter()
         out = {"learner": "body", "decisions": c["decisions"], "experiments": c["experiments"], "decisions_step": c["decisions_step"], "matured": c["matured"], "labelled": c["labelled"],
-               "steps": self.steps, "data": self.ndata, "w": self.w, "deaths_total": self.deaths, "alive_body_min": round(self.alive / 600, 2), "loss": {k: round(x, 5) for k, x in self.loss.items()}}
+               "updates": self.steps, "data": self.ndata, "w": self.w, "deaths_total": self.deaths, "alive_body_min": round(self.alive / 600, 2), "loss": {k: round(x, 5) for k, x in self.loss.items()}}
         out |= {k: v for k, v in c.items() if k.startswith(("end_", "answer_", "fade_", "graded_", "hint_", "cuts", "late_", "steps", "arrived"))}
         return out | (self.th.stats() if self.th is not None else {})
 

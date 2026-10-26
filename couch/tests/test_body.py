@@ -118,11 +118,10 @@ def flush(a):
         a.th.disk.submit(lambda: None).result()
 
 
-def test_one_decision_per_body_per_second_runs_its_chunk_open_loop_and_logs_its_propensity(tmp_path, monkeypatch):
-    monkeypatch.setattr(body, "MATURE", 40)
+def test_one_decision_per_body_per_second_runs_its_chunk_open_loop_and_logs_its_propensity(tmp_path):
     a, _ = make(tmp_path, n=3, learn=True, think=False)
     hist = {}
-    for t in range(700):
+    for t in range(body.MATURE + body.PH // 2):
         step(a)
         hist[t] = a.last.copy()
     rec = a.data[:a.ndata]
@@ -282,6 +281,7 @@ def test_the_twin_steers_exactly_when_the_learn_gate_is_open(tmp_path, monkeypat
     while a.w == 0.0 and time.time() - t0 < 12:
         time.sleep(0.2)
     a.halt = True
+    a.thread.join(10)
     assert a.w == 1.0
 
 

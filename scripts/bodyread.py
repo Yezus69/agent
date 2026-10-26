@@ -7,7 +7,6 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from couch.agent.player import Ledger
 
 WIN, HZ, ROOM = 9000, 10.0, -3300.0
 
@@ -18,6 +17,7 @@ def rows(p):
 
 
 def kinds(steps):
+    from couch.agent.player import Ledger
     out = []
     for s in steps:
         w = Ledger.words(s["do"])
@@ -125,13 +125,20 @@ def plot(out, path):
 
 def main():
     p = argparse.ArgumentParser(description="the D025 run's curves per arm and 15-min window (the agent's own logs; the painting-room passes come from telemetry and are evaluation only)")
-    p.add_argument("stamp", help="the launch directory holding learn/, twin/, learn.log and twin.log")
+    p.add_argument("stamp", help="the launch directory holding learn/, twin/, learn.log and twin.log; or a curves .json with --plot-only")
     p.add_argument("--out", required=True)
+    p.add_argument("--plot-only", type=int, default=0, help="draw the chart from an existing curves json (run with a python that has matplotlib)")
     a = p.parse_args()
+    if a.plot_only:
+        plot(json.loads(Path(a.stamp).read_text()), Path(a.out))
+        return
     s = Path(a.stamp)
     out = {name: arm(s / name, s / f"{name}.log") for name in ("learn", "twin") if (s / name).exists()}
     Path(a.out).write_text(json.dumps(out, indent=1))
-    plot(out, Path(a.out).with_suffix(".png"))
+    try:
+        plot(out, Path(a.out).with_suffix(".png"))
+    except ImportError:
+        pass
     for name, r in out.items():
         print(name, json.dumps(r["totals"]))
         for w in r["windows"]:
