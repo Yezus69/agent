@@ -31,13 +31,18 @@ def fades(dark):
     return [(int(x), int(y)) for x, y in zip(a, b) if y - x >= DARK]
 
 
-def kind(lives, a, b, nxt=None):
+def reference(lives, a):
     before = lives[max(0, a - LOOK):a]
-    before, after = before[before >= 0][-PRE:], lives[b:min(b + WIN, len(lives) if nxt is None else nxt)]
+    before = before[before >= 0][-PRE:]
+    return int(np.bincount(before).argmax()) if len(before) else None
+
+
+def kind(lives, a, b, nxt=None):
+    ref, after = reference(lives, a), lives[b:min(b + WIN, len(lives) if nxt is None else nxt)]
     after = after[after >= 0]
-    if not len(before) or len(after) < RUN:
+    if ref is None or len(after) < RUN:
         return "unread"
-    low = np.r_[False, after < np.bincount(before).argmax(), False]
+    low = np.r_[False, after < ref, False]
     starts, ends = np.flatnonzero(~low[:-1] & low[1:]), np.flatnonzero(low[:-1] & ~low[1:])
     return "death" if len(starts) and (ends - starts).max() >= RUN else "arrival"
 
@@ -95,6 +100,19 @@ def otsu(d, bins=256):
     return float(edges[int(np.argmax(between[:-1])) + 1])
 
 
+def otsu3(d, bins=256):
+    h, edges = np.histogram(d, bins)
+    p, mid = h / h.sum(), (edges[:-1] + edges[1:]) / 2
+    W, M = np.cumsum(p), np.cumsum(p * mid)
+    i, j = np.triu_indices(bins - 1, 1)
+    w0, w1, w2 = W[i], W[j] - W[i], 1 - W[j]
+    ok = (w0 > 0) & (w1 > 0) & (w2 > 0)
+    m0, m1, m2 = M[i] / np.where(ok, w0, 1), (M[j] - M[i]) / np.where(ok, w1, 1), (M[-1] - M[j]) / np.where(ok, w2, 1)
+    v = np.where(ok, w0 * (m0 - M[-1]) ** 2 + w1 * (m1 - M[-1]) ** 2 + w2 * (m2 - M[-1]) ** 2, -1)
+    k = int(np.argmax(v))
+    return float(edges[i[k] + 1]), float(edges[j[k] + 1])
+
+
 def constant(stores):
     feats, where, kinds = [], [], collections.Counter()
     for S in stores:
@@ -111,7 +129,7 @@ def constant(stores):
                     where.append((str(Path(S).parent), i, b))
     F = np.stack(feats)
     d = (1 - F @ F.T)[np.triu_indices(len(F), 1)]
-    c = otsu(d)
+    c, upper = otsu3(d)
     lead, group = [], []
     for f in F:
         j = next((j for j, u in enumerate(lead) if 1 - float(f @ u) <= c), None)
@@ -120,7 +138,8 @@ def constant(stores):
             j = len(lead) - 1
         group.append(j)
     sizes = collections.Counter(group)
-    out = {"c": round(c, 4), "arrivals": len(F), "fades": dict(kinds), "pairs": int(len(d)),
+    out = {"c": round(c, 4), "rule": "the lower threshold of three-class Otsu on the pooled pairwise cosine distances of own arrival scenes",
+           "otsu3_upper": round(upper, 4), "otsu2": round(otsu(d), 4), "arrivals": len(F), "fades": dict(kinds), "pairs": int(len(d)),
            "distance_quantiles": dict(zip(("p1", "p5", "p25", "p50", "p75", "p95", "p99"), (round(float(q), 4) for q in np.percentile(d, [1, 5, 25, 50, 75, 95, 99])))),
            "histogram": np.histogram(d, 20, (0, max(1.0, float(d.max()))))[0].tolist(), "groups_at_c": sorted(sizes.values(), reverse=True)}
     rng, rows = np.random.default_rng(0), []
@@ -184,6 +203,10 @@ def score(runs, c, cap=None):
                 m = [x for x in ev if (t <= x["start"] <= t + DEATH_LAG if how == "health" else x["start"] - MATCH <= t <= x["end"] + MATCH)]
                 x = m[0] if m else None
                 here[f"deaths_{how}"] += 1
+                if x is not None:
+                    ref = reference(count[:, i, 2], x["start"])
+                    here[f"deaths_from_{ref}"] += 1
+                    here[f"deaths_from_{ref}_called_death"] += x["kind"] == "death"
                 here[f"deaths_{how}_faded"] += x is not None
                 here[f"deaths_{how}_called_death"] += x is not None and x["kind"] == "death"
                 here[f"deaths_{how}_called_unread"] += x is not None and x["kind"] == "unread"
@@ -247,19 +270,26 @@ def score(runs, c, cap=None):
 
 
 def frame(run, i, t, cache):
-    f = Path(run) / "episodes" / f"e{i:02d}_{t // 9000 + 1:05d}.npz"
-    if not f.exists():
-        return None, None
-    if f not in cache:
-        z = np.load(f, allow_pickle=True)
-        cache.clear()
-        cache[f] = {k: z[k] for k in ("film_tick", "film_jpg", "film_off", "tick", "jpg", "off") if k in z.files}
-    z = cache[f]
-    for tk, jp, off, tol in (("film_tick", "film_jpg", "film_off", 0), ("tick", "jpg", "off", 5)):
-        if tk in z and len(z[tk]):
-            j = int(np.argmin(np.abs(z[tk].astype(int) - t)))
-            if abs(int(z[tk][j]) - t) <= tol:
-                return Image.open(io.BytesIO(z[jp][z[off][j]:z[off][j + 1]].tobytes())).convert("RGB"), int(z[tk][j])
+    key = (str(run), i)
+    if key not in cache:
+        cache[key] = []
+        for f in sorted(glob.glob(str(Path(run) / "episodes" / f"e{i:02d}_*.npz"))):
+            with np.load(f, allow_pickle=True) as z:
+                tk = [z[k] for k in ("tick", "film_tick") if k in z.files and len(z[k])]
+            if tk:
+                cache[key].append((min(int(x.min()) for x in tk), max(int(x.max()) for x in tk), f))
+    for lo, hi, f in cache[key]:
+        if not lo - 5 <= t <= hi + 5:
+            continue
+        if cache.get("file") != f:
+            z = np.load(f, allow_pickle=True)
+            cache["file"], cache["data"] = f, {k: z[k] for k in ("film_tick", "film_jpg", "film_off", "tick", "jpg", "off") if k in z.files}
+        z = cache["data"]
+        for tk, jp, off, tol in (("film_tick", "film_jpg", "film_off", 0), ("tick", "jpg", "off", 5)):
+            if tk in z and len(z[tk]):
+                j = int(np.argmin(np.abs(z[tk].astype(int) - t)))
+                if abs(int(z[tk][j]) - t) <= tol:
+                    return Image.open(io.BytesIO(z[jp][z[off][j]:z[off][j + 1]].tobytes())).convert("RGB"), int(z[tk][j])
     return None, None
 
 

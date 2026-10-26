@@ -97,6 +97,13 @@ def test_otsu_splits_two_modes():
     assert 0.15 < S.otsu(d) < 0.45
 
 
+def test_three_class_otsu_puts_its_lower_threshold_between_the_first_two_modes():
+    rng = np.random.default_rng(0)
+    d = np.r_[rng.normal(0.03, 0.02, 4000), rng.normal(0.2, 0.03, 4000), rng.normal(0.6, 0.1, 1500)].clip(0, 2)
+    lo, hi = S.otsu3(d)
+    assert 0.07 < lo < 0.15 and 0.28 < hi < 0.5 and S.otsu(d) > 0.15
+
+
 def test_truth_counts_a_course_exit_as_a_death_once_and_not_after_a_star():
     T = 3000
     D = {"level": np.full((T, 1), 9, np.int16), "health": np.full((T, 1), 0x880, np.int16), "action": np.full((T, 1), 0x0C400201, np.uint32),
