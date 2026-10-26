@@ -24,14 +24,14 @@ file under 80 lines. Results go to `lab/results.jsonl`, not here.
   fades 2,740/2,740 and deaths 128/133 pass, the scene rule fails only under Q2's cap, the star rule stays off (554 false
   rises). d, f5_free's base read (R039 VN): castle 14/32 (all after a drowning, 0/32 before the first death), painting room
   5/32, BoB 3/32; so its frontier is the painting room, any-arrival form, 129 bodies per arm, gamma 180 s.
-- **Next, in order.**
-  1. Scene rule: sheet 12 "leaks" (paid arrivals at a level already seen that life). If they are new rooms, score leak against
-     a finer place truth; revise only from sheets and rescore once on fresh play (R039's stores are fresh). Close the
-     dark-wall route: 4 of the 6 arrivals at no level change were the camera against a wall, all paid.
-  2. The fresh lives head (D016): reader_v8 misreads the digit 1 (own rows in Q2-C0e-restarts). Rescore deaths with it.
-  3. C0'-c, f5_sol: finish and hash the D008 brief, then restore 5ad5143's `review.Pointer` as a hands goal source.
-  4. f5_sol's base read on the read list: process seeds 31001 on, 16 bodies each, fresh run directories (one empty save).
-  5. C0'-f needs C1's learner (goal head with SARSA, chunk head); none of it is built.
+- **10-25 night (session d5d5e7fd).** D008 brief frozen by the owner (sha256 e154275c, 1,615 words, `couch/configs/sm64.yaml`).
+  Fresh lives head (R041 SP): 0.998 held-out agreement with Sol vs reader_v8 0.906, digit 1 9/9 vs 3/9; deaths 36/36 either
+  column; drive.py `--lives runs/lab/Q2-C0b-lives/20261025-222753/lives_head.pt`. Scene rule revised from sheets (d68e60a:
+  luminance dark, the scene just left counts as visited; 12 of 22 sheet leaks were door returns), not yet rescored.
+  Learner `couch/agent/climb.py` built (online senses equal offline on two stores); first live run crashed (R040 BR, fixed).
+- **Next, in order.** C0'-c result (`runs/lab/Q2-C0c-sol/`, Sol stopped at +2 points after 2,117 answers); f5_sol base read
+  (card Q2-C0d-sol, needs C0'-c's pass); scene and death rules rescored once on fresh play (R039, R037 rt, the base read);
+  C0'-f: parent checkpoint (`scripts/parent.py`), learning trace (`scripts/trace_climb.py`), real-time H5 with climb.
 - **What Q2's text misses.** The ladder's health-only death rule misses some drownings that own sense catches (4 in R038),
   and a pit death lowers lives but not health (`WARP_OP_WARP_FLOOR`). Lives drop when Mario lands from the death exit, 1-2 s
   after the fade in BoB. Castle doors between areas fade and most f5_free arrivals are castle rooms, so a level-id truth
@@ -47,8 +47,8 @@ file under 80 lines. Results go to `lab/results.jsonl`, not here.
 - **Evaluators** (telemetry, evaluation only): landings (R030, 96/96 on the film), the ladder with painting jumps (R035, R039),
   the own-sense scorer (R038).
 - **World model.** JEPA v2 (baseline `jepa_v2`) is action-conditioned at 1-2 s (R010); its live planner never steered (R022).
-- **Senses an agent may load** (no telemetry in labels, thresholds or selection): lives (0.963 / 0.981; misreads the digit 1),
-  coins (39/40 by eye; `runs/s5/loopon/VERIFY.md`), Dyn's foot head (it marks the ground under an elevated body).
+- **Senses an agent may load** (no telemetry in labels, thresholds or selection): lives (R041's Sol-labelled head; reader_v8
+  misreads the digit 1), coins (39/40 by eye; `runs/s5/loopon/VERIFY.md`), Dyn's foot head (it marks the ground under an elevated body).
 - **Not loadable until rebuilt as in `runs/s5/PROVENANCE.md`:** self-sensed deaths (stored bits admitted by telemetry
   precision), hits (student.pt from local-Qwen labels; decoder defaults tuned on telemetry), relative height (measured with
   the diagnostic-only avatar.npz). Excluded as telemetry-contaminated: crl_F, hurt8, the hit-decoder defaults, the run43
