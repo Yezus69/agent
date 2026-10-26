@@ -5,7 +5,7 @@ kind: instrument
 author: claude-opus-5-5 (Q3 build session, started from session 60310eeb)
 charter: e33685e62074
 hypothesis: gpt-6.1-terra, given 120 of C0-a's own recorded thinker prompts with the same text and the same four frames, answers about as fast as gpt-6.1-sol did, with no 429 lockout, and its targets agree with Sol's in kind (point or edge) and place; a looked-at sheet of 12 pairs shows whether its targets sit on the thing it names and are reachable.
-falsifier: As an instrument it fails on a traceback, a replayed prompt whose frames differ from the recorded ticks, more than 5 percent failed calls, a 429 lockout, or the meter rising more than 2 points. It has no pass bar: it informs the owner's choice of thinker before C1 and changes nothing in Q3.
+falsifier: As an instrument it fails on a traceback, a replayed prompt whose frames differ from the recorded ticks, more than 5 percent failed calls, a 429 lockout, or the meter rising more than 2 points. It has no pass bar, since it informs the owner's choice of thinker before C1 and changes nothing in Q3.
 primary: answer time p50 and p90 (Terra and Sol on the same prompts), failed calls and 429s, point and edge shares, kind agreement, pixel distance where both chose points, and the 12-pair sheet's count of targets on the named thing and reachable, for each model
 effect: none
 base_rate: Sol's recorded answers on the same prompts (C0-a window a - 1,066 answers, p50 7.7 s, p90 10.9 s, 0 failed)
