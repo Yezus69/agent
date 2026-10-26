@@ -25,7 +25,7 @@ from couch.agent.stub_learner import Point
 REFLEX, TRY, EDGE = 0, 1, 2
 GAP, DEADLINE, EDGE_T, NEAR, STALL, STILL, STEADY, CAM, PRE, MAXTRIES, TURN = 120, 200, 100, 12.0, 40.0, 20, 3, 20, 22, 5, 15
 BACK, SLOTS, HOT, EPS, EPS_RETRY, HELD, MEMORY, PENDING, PH, RATIO, BATCH = (150, 100, 50), 16, 0.6, 0.1, 0.5, 4, 18000, 300, 1024, 8, 128
-MODEL, EFFORT, MARKS, CALLS, SPACE, COOL = "gpt-6.1-sol", "medium", (10, 20, 40, 80), 4, 1.0, 600.0
+MODEL, MODELS, EFFORT, MARKS, CALLS, SPACE, COOL = "gpt-6.1-sol", ("gpt-6.1-sol", "gpt-6-luna"), "medium", (10, 20, 40, 80), 4, 1.0, 600.0
 CADENCE = {"gap": GAP, "deadline": DEADLINE, "edge": EDGE_T, "tries": MAXTRIES, "back": BACK, "near": NEAR, "stall": STALL, "still": STILL, "steady": STEADY, "camera": CAM,
            "positive": PRE, "hot": HOT, "eps": EPS, "eps_retry": EPS_RETRY, "reflect_s": 600.0, "wait_s": 60.0, "turn": TURN, "calls_in_flight": CALLS, "space_s": SPACE, "cool_s": COOL}
 SAID = {"success": "reached the point after {s} s", "camera": "reached the point after {s} s, but the camera turned in its last 2 s", "arrival": "the screen faded after {s} s and the body came out in another place",
@@ -61,9 +61,9 @@ def book_sha(d):
     return h.hexdigest()
 
 
-def frozen(buttons):
+def frozen(buttons, model=MODEL):
     return {"play": digest(player.HANDS), "reflect": digest(player.REFLECT), "base": digest(player.BASE), "quiet": digest(QUIET), "schema": digest(player.hands_schema(buttons)),
-            "model": MODEL, "effort": EFFORT, "cadence": CADENCE}
+            "model": model, "effort": EFFORT, "cadence": CADENCE}
 
 
 def hint_buttons(buttons):
@@ -667,7 +667,10 @@ def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn
     dev = torch.device(device)
     sd = torch.load(path, map_location="cpu", weights_only=False)
     man = sd["manifest"]
-    want = frozen(hint_buttons(buttons))
+    model = man.get("model")
+    if model not in MODELS:
+        raise ValueError(f"the checkpoint's thinker model {model!r} is not one of {MODELS}")
+    want = frozen(hint_buttons(buttons), model)
     bad = [k for k in want if man.get(k) != want[k]]
     if bad or (brief is not None and man.get("brief") != digest(brief)):
         raise ValueError(f"the checkpoint was frozen with other {bad or ['brief']}: a new parent and a fresh read of frozen")
@@ -692,7 +695,7 @@ def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn
             shutil.copytree(src, dst)
         if not learn and book_sha(dst) != book_sha(src):
             raise ValueError(f"a read starts from an untouched copy of {src}")
-        s2 = S2(model=MODEL, effort=EFFORT, workers=n + 4, timeout=CADENCE["wait_s"] + 30, log=str(Path(run) / "two" / "s2_raw.jsonl"), max_weekly=99, base=player.BASE, instructions=QUIET, cool=COOL)
+        s2 = S2(model=model, effort=EFFORT, workers=n + 4, timeout=CADENCE["wait_s"] + 30, log=str(Path(run) / "two" / "s2_raw.jsonl"), max_weekly=99, base=player.BASE, instructions=QUIET, cool=COOL)
         if s2.weekly is None:
             s2.close()
             raise RuntimeError("the Codex weekly meter cannot be read")
@@ -703,7 +706,7 @@ def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn
         s2.max_weekly = cap
         (Path(run) / "two").mkdir(parents=True, exist_ok=True)
         player.jlog(Path(run) / "two" / "meter.jsonl", {"time": round(time.time(), 1), "weekly": s2.weekly, "start": True, "cap": cap, "points": points})
-        th = player.Thinker(s2, brief, n, hint_buttons(buttons), player.Notebook(dst), run, hw, read=not learn, reflect=CADENCE["reflect_s"], effort=EFFORT, model=MODEL, wait=CADENCE["wait_s"], cap=cap, slots=Slots(CALLS), space=SPACE)
+        th = player.Thinker(s2, brief, n, hint_buttons(buttons), player.Notebook(dst), run, hw, read=not learn, reflect=CADENCE["reflect_s"], effort=EFFORT, model=model, wait=CADENCE["wait_s"], cap=cap, slots=Slots(CALLS), space=SPACE)
     print(json.dumps({"two_loaded": {str(path): digest(Path(path).read_bytes())}, "goals": goals, "learn": bool(learn), "shuffle": bool(shuffle), "w": sd.get("w", 0.0), "manifest": man,
                       "notebook": None if src is None else {"from": str(src), "sha": book_sha(src)}}), flush=True)
     return Two(dyn, foot, flow, Proposer(reflex, n), n, factors, dev, hw, samples, seed, th, head, twin, sd.get("w", 0.0), learn, shuffle, run, buttons, camera, train_device,

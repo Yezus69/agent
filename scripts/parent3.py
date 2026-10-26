@@ -27,6 +27,7 @@ def main():
     ap.add_argument("--bodies", type=int, default=16)
     ap.add_argument("--buttons", default="A,B,Z,C_LEFT,C_RIGHT,C_UP,C_DOWN,START")
     ap.add_argument("--points", type=float, default=1.0)
+    ap.add_argument("--model", default=two.MODEL, choices=two.MODELS, help="the thinker model frozen in the manifest (plays and reflects)")
     ap.add_argument("--notebook", default="", help="bind this earlier time-zero notebook (its files, so its hash is unchanged) instead of making a new one; no Codex call")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
@@ -44,14 +45,14 @@ def main():
     book = player.Notebook(out / "notebook")
     if book.text or book.assign:
         raise SystemExit(f"{out / 'notebook'} already holds a notebook")
-    s2 = S2(model=two.MODEL, effort=two.EFFORT, workers=2, timeout=600.0, log=str(out / "s2_raw.jsonl"), max_weekly=99, base=player.BASE, instructions=QUIET)
+    s2 = S2(model=a.model, effort=two.EFFORT, workers=2, timeout=600.0, log=str(out / "s2_raw.jsonl"), max_weekly=99, base=player.BASE, instructions=QUIET)
     w0 = s2.weekly
     if w0 is None:
         raise SystemExit("the Codex weekly meter cannot be read")
     s2.max_weekly = w0 + a.points
     text = player.reflect_text(brief, book, [], [[] for _ in range(a.bodies)], [], a.bodies)
     (out / "reflect_prompt.txt").write_text(text)
-    ans = s2.ask(text, [], schema=player.REFLECTED, effort=two.EFFORT, key="reflect:time-zero", scale=1, model=two.MODEL, timeout=600.0).result(660)
+    ans = s2.ask(text, [], schema=player.REFLECTED, effort=two.EFFORT, key="reflect:time-zero", scale=1, model=a.model, timeout=600.0).result(660)
     w1 = s2.meter()
     s2.close()
     ok = isinstance(ans, dict) and isinstance(ans.get("notebook"), str) and ans["notebook"].strip() and len(ans["notebook"].split()) <= 1400 and isinstance(ans.get("assign"), list)
@@ -74,7 +75,7 @@ def bind(a, out, brief, buttons, text, assign, extra):
     torch.manual_seed(1)
     twin = two.Chunk()
     files = {"dyn": a.dyn, "foot": f"{HEADS}/foot/foot_head.pt", "flow": f"{HEADS}/flow/flow_head.pt", "reflex": a.reflex}
-    manifest = two.frozen(two.hint_buttons(buttons)) | {"brief": two.digest(brief), "notebook": two.book_sha(out / "notebook"), "bodies": a.bodies} | {k: sha(v) for k, v in files.items()}
+    manifest = two.frozen(two.hint_buttons(buttons), a.model) | {"brief": two.digest(brief), "notebook": two.book_sha(out / "notebook"), "bodies": a.bodies} | {k: sha(v) for k, v in files.items()}
     torch.save({"dyn": dyn.get("dyn", dyn), "foot": torch.load(files["foot"], map_location="cpu"), "flow": torch.load(files["flow"], map_location="cpu"), "reflex": reflex.state_dict(),
                 "head": head.state_dict(), "twin": twin.state_dict(), "w": 0.0, "learner": "two", "manifest": manifest, "t": 0}, out / "parent.pt")
     res = {"parent": str(out / "parent.pt"), "sha256": sha(out / "parent.pt"), "manifest": manifest, "words": len(text.split()), "assign": len(assign),

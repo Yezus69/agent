@@ -656,3 +656,15 @@ def test_a_try_ending_on_a_dark_tick_starts_nothing_until_light_and_cut_counts_r
     assert a.mode[0] != two.TRY
     st = a.stats()
     assert "cuts" in st and "cuts_turn" in st
+
+
+def test_the_thinker_model_comes_from_the_parents_manifest(tmp_path):
+    from couch.agent.motor import Flow as RealFlow, Foot as RealFoot
+    torch.manual_seed(0)
+    sd = {"dyn": Dyn(FACT).state_dict(), "foot": RealFoot().state_dict(), "flow": RealFlow(FACT).state_dict(), "reflex": Head().state_dict(), "head": two.Chunk().state_dict(), "twin": two.Chunk().state_dict(), "w": 0.0}
+    torch.save(sd | {"manifest": two.frozen(two.hint_buttons(BUTTONS), "gpt-6-luna") | {"brief": two.digest("BRIEF")}}, tmp_path / "luna.pt")
+    torch.save(sd | {"manifest": two.frozen(two.hint_buttons(BUTTONS)) | {"model": "gpt-5", "brief": two.digest("BRIEF")}}, tmp_path / "other.pt")
+    a = two.load(str(tmp_path / "luna.pt"), 1, FACT, "cpu", goals="reflex", learn=False, run=str(tmp_path / "r"), brief="BRIEF", buttons=BUTTONS)
+    assert isinstance(a, two.Two) and a.meta["manifest"]["model"] == "gpt-6-luna"
+    with pytest.raises(ValueError, match="not one of"):
+        two.load(str(tmp_path / "other.pt"), 1, FACT, "cpu", goals="reflex", learn=False, run=str(tmp_path / "r"), brief="BRIEF", buttons=BUTTONS)
