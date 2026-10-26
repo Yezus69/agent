@@ -1,6 +1,7 @@
 import argparse
 import hashlib
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -26,11 +27,20 @@ def main():
     ap.add_argument("--bodies", type=int, default=16)
     ap.add_argument("--buttons", default="A,B,Z,C_LEFT,C_RIGHT,C_UP,C_DOWN,START")
     ap.add_argument("--points", type=float, default=1.0)
+    ap.add_argument("--notebook", default="", help="bind this earlier time-zero notebook (its files, so its hash is unchanged) instead of making a new one; no Codex call")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     brief, buttons = config("sm64")["brief"].strip(), a.buttons.split(",")
+    if a.notebook:
+        (out / "notebook").mkdir(parents=True, exist_ok=True)
+        for name in ("notebook.md", "assign.json", "ledger.json", "notes.jsonl", "places.jsonl", "reflected"):
+            if (Path(a.notebook) / name).exists():
+                shutil.copy(Path(a.notebook) / name, out / "notebook" / name)
+        book = player.Notebook(out / "notebook")
+        bind(a, out, brief, buttons, book.text, book.assign, {"notebook_from": a.notebook, "weekly": None})
+        return
     book = player.Notebook(out / "notebook")
     if book.text or book.assign:
         raise SystemExit(f"{out / 'notebook'} already holds a notebook")
@@ -49,8 +59,12 @@ def main():
         raise SystemExit(f"the time-zero REFLECT failed: {str(ans)[:300]}")
     assign = [str(x)[:160] for x in ans["assign"]][:a.bodies]
     book.rewrite(ans["notebook"], [], [], 0, assign)
+    bind(a, out, brief, buttons, ans["notebook"], assign, {"weekly": [w0, w1]})
+
+
+def bind(a, out, brief, buttons, text, assign, extra):
     cs = courses()
-    named = {"notebook": names(ans["notebook"], cs), "assign": [names(x, cs) for x in assign]}
+    named = {"notebook": names(text, cs), "assign": [names(x, cs) for x in assign]}
     dyn = torch.load(a.dyn, map_location="cpu", weights_only=False)
     hd = torch.load(a.reflex, map_location="cpu", weights_only=False)
     reflex = Head()
@@ -63,8 +77,8 @@ def main():
     manifest = two.frozen(two.hint_buttons(buttons)) | {"brief": two.digest(brief), "notebook": two.book_sha(out / "notebook"), "bodies": a.bodies} | {k: sha(v) for k, v in files.items()}
     torch.save({"dyn": dyn.get("dyn", dyn), "foot": torch.load(files["foot"], map_location="cpu"), "flow": torch.load(files["flow"], map_location="cpu"), "reflex": reflex.state_dict(),
                 "head": head.state_dict(), "twin": twin.state_dict(), "w": 0.0, "learner": "two", "manifest": manifest, "t": 0}, out / "parent.pt")
-    res = {"parent": str(out / "parent.pt"), "sha256": sha(out / "parent.pt"), "manifest": manifest, "weekly": [w0, w1], "words": len(ans["notebook"].split()), "assign": len(assign),
-           "sections": [s for s in ("MAP", "CONTROLS", "OBJECTIVES", "WORKED", "FAILED", "OPEN QUESTIONS") if s in ans["notebook"]], "names": named}
+    res = {"parent": str(out / "parent.pt"), "sha256": sha(out / "parent.pt"), "manifest": manifest, "words": len(text.split()), "assign": len(assign),
+           "sections": [s for s in ("MAP", "CONTROLS", "OBJECTIVES", "WORKED", "FAILED", "OPEN QUESTIONS") if s in text], "names": named} | extra
     (out / "parent.json").write_text(json.dumps(res, indent=1))
     print(json.dumps(res), flush=True)
 

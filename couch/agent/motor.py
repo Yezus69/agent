@@ -479,7 +479,7 @@ class Asks:
         self.live[d] = False
 
     def update(self, pts, vis):
-        self.pts, self.vis = pts, torch.minimum(self.vis, vis)
+        self.pts, self.vis = pts, vis
 
     def map(self, i, x, y, radius=24.0):
         if not self.live[i]:

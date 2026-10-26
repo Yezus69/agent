@@ -711,7 +711,7 @@ class Thinker:
     def text(self, i, t, running=None):
         book = self.book
         head = f"{self.brief}\n\nNOTEBOOK (your own, shared by all your bodies):\n{book.text or '(empty: you have just started this game)'}\n\n"
-        notes = "RECENT NOTES from your bodies, not yet merged into the notebook (oldest first):\n" + ("".join(f"- body {r['env']}, {round((t - r['t']) / self.hz)} s ago: {r['note']}\n" for r in book.recent()[-15:]) or "- none yet\n") + "\n"
+        notes = "RECENT NOTES from your bodies, not yet merged into the notebook (oldest first):\n" + ("".join(f"- body {r['env']}" + ("" if self.read else f", {round((t - r['t']) / self.hz)} s ago") + f": {r['note']}\n" for r in book.recent()[-15:]) or "- none yet\n") + "\n"
         tried = book.ledger.text()
         notes += ("YOUR ATTEMPTS SO FAR (all bodies, this game; targets your bodies tried and how it went):\n" + tried + "\n") if tried else ""
         last = "LAST DECISIONS for this body (oldest first):\n" + ("".join(f"- {round((t - d['t']) / self.hz)} s ago, at {d['where']}: {d['what']}; expected: {d['expect']}; hands: {'; '.join(d['reports']) or 'nothing yet'}\n" for d in self.last[i]) or "- none yet\n")
@@ -758,7 +758,7 @@ class Thinker:
                 self.notices[i].append("your previous answer did not arrive")
             else:
                 self.did += 1
-                a |= {"did": self.did, "asked": f[0], "landed": int(t)}
+                a |= {"did": self.did, "asked": f[0], "landed": int(t), "frame": f[1]}
                 self.last[i].append({"did": self.did, "t": f[0], "where": a["where"], "what": self.describe(a), "expect": a["expect"], "reports": []})
                 if not self.read and a["note"]:
                     self.disk.submit(self.book.note, i, f[0], a["note"], f[1] if a["keep_frame"] else None)
@@ -781,7 +781,8 @@ class Thinker:
             if self.reflecting.is_alive():
                 return
             self.reflecting = None
-        if not ((time.time() - self.reflected >= self.every and self.book.recent()) or len(self.book.recent()) >= 60):
+        since = time.time() - self.reflected
+        if not ((since >= self.every and self.book.recent()) or (len(self.book.recent()) >= 60 and since >= 60.0)):
             return
         self.reflected = time.time()
         self.reflecting = threading.Thread(target=self.rewrite, args=([list(d) for d in self.last],), daemon=True)
@@ -803,6 +804,12 @@ class Thinker:
             book.rewrite(a["notebook"], [k for k in (a.get("keep") or []) if isinstance(k, int)], rows, len(fresh), [str(x)[:160] for x in (a.get("assign") or [])][:self.n])
             self.reflections += 1
         self.disk.submit(jlog, self.dir / "reflections.jsonl", {"time": round(time.time(), 1), "key": key, "ok": bool(ok), "notes": len(fresh), "frames": len(rows), "answer": a})
+
+    def flush(self):
+        try:
+            self.disk.submit(self.book.ledger.save).result()
+        except RuntimeError:
+            self.book.ledger.save()
 
     def stats(self):
         c, self.counts = self.counts, collections.Counter()

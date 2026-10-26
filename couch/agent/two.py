@@ -8,6 +8,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import cv2
 import numpy as np
 import torch
 import torch.nn as nn
@@ -22,11 +23,11 @@ from couch.agent.s2 import QUIET
 from couch.agent.stub_learner import Point
 
 REFLEX, TRY, EDGE = 0, 1, 2
-GAP, DEADLINE, EDGE_T, NEAR, STALL, STILL, STEADY, CAM, PRE, MAXTRIES = 120, 200, 100, 12.0, 40.0, 20, 3, 20, 22, 5
+GAP, DEADLINE, EDGE_T, NEAR, STALL, STILL, STEADY, CAM, PRE, MAXTRIES, TURN = 120, 200, 100, 12.0, 40.0, 20, 3, 20, 22, 5, 15
 BACK, SLOTS, HOT, EPS, EPS_RETRY, HELD, MEMORY, PENDING, PH, RATIO, BATCH = (150, 100, 50), 16, 0.6, 0.1, 0.5, 4, 18000, 300, 1024, 8, 128
 MODEL, EFFORT, MARKS = "gpt-6.1-sol", "medium", (10, 20, 40, 80)
 CADENCE = {"gap": GAP, "deadline": DEADLINE, "edge": EDGE_T, "tries": MAXTRIES, "back": BACK, "near": NEAR, "stall": STALL, "still": STILL, "steady": STEADY, "camera": CAM,
-           "positive": PRE, "hot": HOT, "eps": EPS, "eps_retry": EPS_RETRY, "reflect_s": 600.0, "wait_s": 60.0}
+           "positive": PRE, "hot": HOT, "eps": EPS, "eps_retry": EPS_RETRY, "reflect_s": 600.0, "wait_s": 60.0, "turn": TURN}
 SAID = {"success": "reached the point after {s} s", "camera": "reached the point after {s} s, but the camera turned in its last 2 s", "arrival": "the screen faded after {s} s and the body came out in another place",
         "stalled": "stalled {g} px from the point after {s} s, not moving", "gave_up": "gave up after {s} s, {g} px from the point", "died": "died after {s} s", "lost": "the point left the view after {s} s",
         "cut": "the camera cut to another view after {s} s, so the point was lost", "unread": "the screen faded after {s} s and what happened could not be read", "reset": "the game restarted"}
@@ -39,6 +40,13 @@ def forced(S=256):
 def append(path, b):
     with open(path, "ab") as fh:
         fh.write(b)
+
+
+def tile(path, ask, x, y, now, qx, qy):
+    a, b = np.ascontiguousarray(ask[..., ::-1]), np.ascontiguousarray(now[..., ::-1])
+    cv2.circle(a, (int(x), int(y)), 7, (0, 0, 255), 2)
+    cv2.circle(b, (int(round(qx)), int(round(qy))), 7, (0, 165, 255), 2)
+    cv2.imwrite(str(path), np.concatenate([a, b], 1), [cv2.IMWRITE_JPEG_QUALITY, 85])
 
 
 def digest(x):
@@ -83,7 +91,7 @@ def ranks(cost, pick):
 
 
 @torch.no_grad()
-def gate(rows, head, twin, dyn, dev, w=None, hot=(), B=2000, seed=0):
+def gate(rows, head, twin, dyn, dev, w=None, B=2000, seed=0):
     rows = [r for r in rows if r["y"] >= 0]
     y = np.array([r["y"] for r in rows], bool)
     if len(rows) < 20 or y.sum() < 3 or (~y).sum() < 3:
@@ -99,10 +107,11 @@ def gate(rows, head, twin, dyn, dev, w=None, hot=(), B=2000, seed=0):
         PT.append(torch.sigmoid(twin(z, g[:, None])))
         D.append(torch.as_tensor(np.stack([r["d"] for r in b]), device=dev).float())
         K.append(torch.as_tensor([r["pick"] for r in b], device=dev))
-        if hot:
-            off = futs.clone()
-            off[..., [1 + j for j in hot]] = 0
-            A.append(torch.sigmoid(head(pooled(dyn, h0, off), g[:, None])) - P[-1])
+        for j, r in enumerate(b):
+            if r.get("hint"):
+                off = futs[j, r["pick"]].clone()
+                off[:, r["hint"]] = 0
+                A.append(float(torch.sigmoid(head(pooled(dyn, h0[j:j + 1], off[None, None]), g[j:j + 1, None]))[0, 0] - P[-1][j, r["pick"]]))
     p, pt, d, k = torch.cat(P), torch.cat(PT), torch.cat(D), torch.cat(K)
     sd, sp = (d.amax(1) - d.amin(1)).median(), (p.amax(1) - p.amin(1)).median()
     w = float(sd / sp.clamp_min(1e-6)) if w is None else w
@@ -123,9 +132,9 @@ def gate(rows, head, twin, dyn, dev, w=None, hot=(), B=2000, seed=0):
     ok = a_h - a_d >= 0.05 and a_h - a_t >= 0.10 and lo_d > 0 and lo_t > 0
     out = {"rows": len(rows), "positives": int(y.sum()), "clusters": len(ids), "w": round(w, 3), "auc_head": round(a_h, 4), "auc_d": round(a_d, 4), "auc_twin": round(a_t, 4),
            "gain_d": round(a_h - a_d, 4), "gain_twin": round(a_h - a_t, 4), "ci90_low_d": round(lo_d, 4), "ci90_low_twin": round(lo_t, 4), "pass": bool(ok)}
-    if hot:
-        ex = np.stack([r["futs"][r["pick"]] for r in rows])
-        out |= {"hint_forced_share": round(float(ex[:, :, [1 + j for j in hot]].any((1, 2)).mean()), 4), "hint_zeroed_shift": round(float(torch.cat(A).gather(1, k[:, None]).mean()), 6)}
+    hinted = [r for r in rows if r.get("hint")]
+    if hinted:
+        out |= {"hinted_rows": len(hinted), "hint_forced_share": round(float(np.mean([r["futs"][r["pick"]][:, r["hint"]].any() for r in hinted])), 4), "hint_zeroed_shift": round(float(np.mean(A)), 6)}
     return out
 
 
@@ -189,14 +198,14 @@ class Two(hands.Hands):
         self.mode, self.qleft, self.qk, self.tstart, self.did = np.zeros(n, int), np.zeros(n, int), np.ones(n, int), np.zeros(n, int), np.full(n, -1)
         self.cur, self.held, self.pend, self.phrase = [None] * n, [None] * n, [[] for _ in range(n)], [""] * n
         self.fade_at, self.cut_at, self.reset_at, self.camt, self.gset = (np.full(n, -10 ** 9) for _ in range(5))
-        self.drun, self.dark0, self.dark, self.want, self.soon = np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool), np.zeros(n, bool), np.zeros(n, bool)
+        self.drun, self.dark0, self.dark, self.want, self.soon, self.tclose = np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool), np.zeros(n, bool), np.zeros(n, bool), np.zeros(n, int)
         self.press, self.hint = np.tile(self.chunks.press, (n, 1)).astype(np.float32), [()] * n
         H, W = hw
         self.rf, self.rt = torch.zeros(SLOTS, n, H, W, 3, dtype=torch.uint8, device=self.dev), np.full((SLOTS, n), -1)
         self.fh, self.snap = torch.zeros(n, STILL + 1, 2, device=self.dev), [{} for _ in range(n)]
         self.tid, self.dir, self.rng = 0, Path(run) / "two" if run else None, np.random.default_rng(seed + 211)
         if self.dir is not None:
-            self.dir.mkdir(parents=True, exist_ok=True)
+            (self.dir / "tiles").mkdir(parents=True, exist_ok=True)
         self.disk, self.counts, self.lastjump = ThreadPoolExecutor(1), collections.Counter(), np.zeros(n)
         self.ph, self.trows, self.due, self.recent, self.fts, self.epsv = np.zeros((PH, n, len(factors)), np.int64), {}, collections.deque(), collections.deque(), {}, np.zeros(n, np.float32)
         self.train, self.evals, self.hforced, self.probes, self.gates = [], [], [], [], []
@@ -286,7 +295,7 @@ class Two(hands.Hands):
     def apply(self, i, t, t0, a):
         th, why = self.th, None
         for at, what in ((self.fade_at[i], "the screen faded"), (self.cut_at[i], "the camera cut to another view"), (self.reset_at[i], "the game restarted")):
-            if at >= t0:
+            if at > t0:
                 why = what
         row = {"body": int(i), "did": a["did"], "asked": int(t0), "landed": a["landed"], "applied": int(t)}
         if why:
@@ -321,13 +330,15 @@ class Two(hands.Hands):
             j = self.buttons.index(b)
             self.press[i, j] = max(self.press[i, j], HOT)
         self.counts["answer_try"] += 1
-        self.log("applied.jsonl", row | {"fate": "try", "x": a["x"], "y": a["y"], "carried": [round(float(q[0]), 1), round(float(q[1]), 1)], "tries": a["tries"], "hint": list(self.hint[i])})
+        self.log("applied.jsonl", row | {"fate": "try", "x": a["x"], "y": a["y"], "carried": [round(float(q[0]), 1), round(float(q[1]), 1)], "tries": a["tries"], "hint": list(self.hint[i]), "target": a["target"]})
+        if self.dir is not None and a.get("frame") is not None:
+            self.disk.submit(tile, self.dir / "tiles" / f"{a['did']}.jpg", a["frame"], a["x"], a["y"], self.frames[i].cpu().numpy(), float(q[0]), float(q[1]))
         self.begin(i, t, q)
 
     def begin(self, i, t, q=None):
         if q is not None:
             self.goal[i] = q
-        self.mode[i], self.has[i], self.close[i], self.edge[i], self.tstart[i], self.gset[i] = TRY, True, 0, -1, t, t
+        self.mode[i], self.has[i], self.close[i], self.tclose[i], self.edge[i], self.tstart[i], self.gset[i] = TRY, True, 0, 0, -1, t, t
         self.plan.best[i], self.plan.left[i] = None, 0
         self.tid += 1
         f = self.foot3[i, -1, :2].tolist()
@@ -369,21 +380,19 @@ class Two(hands.Hands):
         rows = self.trows.pop(r["id"], None)
         if not self.learn or rows is None or out in ("unread", "reset"):
             return
-        ok = out in ("success", "arrival")
-        self.recent.append((r["end"], ok))
+        true = out in ("success", "arrival")
+        self.recent.append((r["end"], true))
         while self.recent and self.recent[0][0] < r["end"] - MEMORY:
             self.recent.popleft()
-        if self.shuffle:
-            ok = self.recent[int(self.rng.integers(len(self.recent)))][1]
-        s = end if out in ("success", "arrival") or self.shuffle else -10 ** 9
-        y = [int(ok and s - PRE <= t0 < s) for t0, _, _ in rows]
+        ok = self.recent[int(self.rng.integers(len(self.recent)))][1] if self.shuffle else true
+        y = [int(ok and end - PRE <= t0 < end) for t0, _, _ in rows]
         for tf, b in self.fts.pop(r["id"], []):
-            self.log("forced_labels.jsonl", {"t": tf, "body": b, "try": r["id"], "y": int(ok and s - PRE <= tf < s)})
+            self.log("forced_labels.jsonl", {"t": tf, "body": b, "try": r["id"], "y": int(true and end - PRE <= tf < end), "trained_y": int(ok and end - PRE <= tf < end)})
         for f in self.hforced:
             if f["try"] == r["id"]:
-                f["y"] = int(ok and s - PRE <= f["t"] < s)
+                f["y"] = int(true and end - PRE <= f["t"] < end)
         if rows:
-            self.due.append((max(t0 for t0, _, _ in rows) + 21, i, r["id"], rows, y))
+            self.due.append((max(t0 for t0, _, _ in rows) + 21, int(i), r["id"], rows, y))
 
     def forced_row(self, i, futs, d, p, h0, g, pick, k):
         tr = self.cur[i]["id"] if self.mode[i] == TRY and self.cur[i] is not None else -1
@@ -394,7 +403,7 @@ class Two(hands.Hands):
         if tr >= 0:
             self.fts.setdefault(tr, []).append((int(self.t), int(i)))
             if i % HELD == HELD - 1:
-                self.hforced.append({name: f[name].copy() for name in f.dtype.names} | {"y": -1, "t": int(self.t), "body": int(i), "try": tr, "pick": pick})
+                self.hforced.append({name: f[name].copy() for name in f.dtype.names} | {"y": -1, "t": int(self.t), "body": int(i), "try": tr, "pick": pick, "hint": [1 + self.buttons.index(b) for b in self.hint[i]]})
         self.log("forced.jsonl", {"t": int(self.t), "body": int(i), "try": tr, "pick": pick, "k": k, "eps": round(float(self.epsv[i]), 3), "rank": int((f["d"] < f["d"][pick]).sum()), "propensity": round(1 / k, 5),
                                   "start_prob": round(float(self.epsv[i]) / self.plan.commit, 5)})
         if self.dir is not None:
@@ -409,7 +418,7 @@ class Two(hands.Hands):
             self.log_rows(out)
             with self.block:
                 (self.evals if i % HELD == HELD - 1 else self.train).append(out)
-                self.nrows += len(out) * (i % HELD != HELD - 1)
+                self.nrows += int(len(out)) if i % HELD != HELD - 1 else 0
 
     def log_rows(self, out):
         if self.dir is not None:
@@ -418,6 +427,8 @@ class Two(hands.Hands):
     @torch.no_grad()
     def act(self, h, z, goal, left):
         t, n, H, W = self.t, self.n, self.hw[0], self.hw[1]
+        if self.th is not None and self.th.meterer is None:
+            self.th.start()
         sent = self.next.copy()
         self.ph[t % PH] = sent
         prev = torch.as_tensor(np.stack([self.last, sent], 1), device=self.dev)
@@ -430,40 +441,18 @@ class Two(hands.Hands):
         self.asks.update(moved[:, 1:], vis[:, 1:])
         jump = (1 - F.cosine_similarity(self.tok3[:, 1].float().flatten(1), self.tok3[:, 2].float().flatten(1), dim=1)).cpu().numpy()
         cuts, self.lastjump = (self.lastjump > 0.35) & (jump < 0.15) & ~self.reset, jump
-        self.cut_at[cuts] = t
         if self.cam:
             self.camt[sent[:, self.cam].any(1)] = t
-        for i in np.flatnonzero(self.has & (self.edge >= 0)):
-            self.goal[i] = self.rim[self.edge[i]]
-        feet = self.foot3[:, -1, :2]
-        self.fh = torch.cat([self.fh[:, 1:], feet[:, None]], 1)
-        still = ((self.fh[:, -1] - self.fh[:, 0]).norm(dim=-1) < 3).cpu().numpy()
-        moved10 = (self.fh[:, -1] - self.fh[:, -11]).norm(dim=-1).cpu().numpy()
-        last_gap, self.gap = self.gap, (self.goal - feet).norm(dim=-1).cpu().numpy()
-        g = self.goal.cpu().numpy()
-        inside = (g[:, 0] >= 0) & (g[:, 0] < W) & (g[:, 1] >= 0) & (g[:, 1] < H)
-        air = (self.foot3[:, -1, 4] > 0.5).cpu().numpy()
-        on = (self.gap < NEAR) & ~air & (np.abs(self.gap - last_gap) < 4)
-        self.close = np.where(self.has & on, self.close + 1, 0)
-        for i in np.flatnonzero(self.mode == TRY):
-            el = t - self.tstart[i]
-            why = ("faded" if self.drun[i] >= 3 else "cut" if cuts[i] else "lost" if not inside[i] else "success" if self.close[i] >= STEADY
-                   else "stalled" if self.gap[i] < STALL and still[i] and el >= STILL else "gave_up" if el >= DEADLINE else None)
-            if why:
-                self.end(i, t, why)
-        self.left -= self.has & (self.mode != TRY)
-        for i in np.flatnonzero((self.mode == EDGE) & (self.left <= 0)):
-            self.mode[i], self.has[i], self.edge[i] = REFLEX, False, -1
-        rx = self.has & (self.mode == REFLEX)
-        done = rx & ((self.close >= 3) | ((self.gap < 40) & (moved10 < 3) & (self.left <= 180)) | (self.left <= 0) | (cuts & (self.edge < 0)))
-        self.counts["reflex_arrived"] += int((rx & (self.close >= 3)).sum())
-        self.has &= ~done
-        self.edge[done] = -1
+        view = cuts & (t - self.camt > TURN)
+        self.cut_at[view] = t
+        self.counts["cuts"] += int(cuts.sum())
+        self.counts["cuts_turn"] += int((cuts & ~view).sum())
+        self.has &= ~(cuts & (self.edge < 0) & (self.mode == REFLEX))
         if self.th is not None:
             for i, t0, a in self.th(t):
                 if a is None:
                     continue
-                if self.mode[i] == TRY:
+                if self.mode[i] == TRY or self.drun[i] > 0:
                     self.held[i] = (t0, a)
                     self.counts["answer_held"] += 1
                 else:
@@ -472,10 +461,42 @@ class Two(hands.Hands):
                 (self.dir.parent / "STOP").touch()
         free = self.mode == REFLEX
         self.pointer.tok3 = self.tok3
-        for i, out in enumerate(self.pointer(t, free & ~self.has, free)):
+        for i, out in enumerate(self.pointer(self.t, free & ~self.has, free)):
             if out is not None and free[i]:
                 self.aim(i, out)
                 self.gset[i] = t
+        self.fhist = torch.cat([self.fhist[:, 1:], self.foot3[:, -1, None, :2]], 1)
+        self.fh = torch.cat([self.fh[:, 1:], self.foot3[:, -1, None, :2]], 1)
+        mv = (self.fhist[:, -1] - self.fhist[:, 0]).norm(dim=-1).cpu().numpy()
+        still = ((self.fh[:, -1] - self.fh[:, 0]).norm(dim=-1) < 3).cpu().numpy()
+        last_gap, self.gap = self.gap, (self.goal - self.foot3[:, -1, :2]).norm(dim=-1).cpu().numpy()
+        airborne = (self.foot3[:, -1, 4] > 0.5).cpu().numpy()
+        on = (self.gap < NEAR) & ~airborne & (np.abs(self.gap - last_gap) < 4)
+        tries = self.mode == TRY
+        hb = self.has & ~tries
+        near = hb & (on | ((self.gap < 40) & (mv < 3) & (self.left <= 180)))
+        for i in np.flatnonzero(hb & (self.edge >= 0)):
+            self.goal[i] = self.rim[self.edge[i]]
+        self.close = np.where(near, self.close + 1, 0)
+        self.left -= hb
+        done = hb & ((self.close >= 3) | (self.left <= 0))
+        self.counts["reflex_arrived"] += int((hb & (self.close >= 3) & (self.mode == REFLEX)).sum())
+        self.has &= ~done
+        self.edge[~self.has] = -1
+        self.mode[(self.mode == EDGE) & ~self.has] = REFLEX
+        self.tclose = np.where(tries & on, self.tclose + 1, 0)
+        g = self.goal.cpu().numpy()
+        inside = (g[:, 0] >= 0) & (g[:, 0] < W) & (g[:, 1] >= 0) & (g[:, 1] < H)
+        for i in np.flatnonzero(tries):
+            el = t - self.tstart[i]
+            why = ("faded" if self.drun[i] >= 3 else "cut" if view[i] else "lost" if not inside[i] else "success" if self.tclose[i] >= STEADY
+                   else "stalled" if self.gap[i] < STALL and still[i] and el >= STILL else "gave_up" if el >= DEADLINE else None)
+            if why:
+                self.end(i, t, why)
+        for i in range(n):
+            if self.held[i] is not None and self.mode[i] != TRY and self.drun[i] == 0:
+                held, self.held[i] = self.held[i], None
+                self.apply(i, t, *held)
         if self.th is not None and not self.th.capped:
             self.ask(t)
         idx = list(np.flatnonzero(self.has))
@@ -495,7 +516,8 @@ class Two(hands.Hands):
                         self.trows[self.cur[idx[j]]["id"]].append((t, h0[m], ga[m]))
         if self.learn:
             self.rows_due(t)
-        self.src, self.xp = np.where(self.has, 1, 3).astype(np.uint8), ~self.has | forced
+        self.planned = self.has.copy()
+        self.src, self.xp = np.where(self.planned, 1, 3).astype(np.uint8), ~self.planned | forced
         self.counts["ticks"] += n
         for m, name in ((REFLEX, "reflex"), (TRY, "try"), (EDGE, "edge")):
             self.counts["mode_" + name] += int((self.mode == m).sum())
@@ -512,7 +534,7 @@ class Two(hands.Hands):
     def ask(self, t):
         th = self.th
         for i in range(self.n):
-            if th.fut[i] is not None or self.held[i] is not None or t - th.asked[i] < GAP or t < 15 * i or self.dark[i] or self.pend[i]:
+            if th.fut[i] is not None or self.held[i] is not None or t - th.asked[i] < GAP or t < 15 * i or self.dark[i] or self.pend[i] or self.sense.open[i] or self.sense.run0[i] >= 0:
                 continue
             if not (self.mode[i] in (REFLEX, EDGE) or (self.mode[i] == TRY and self.qleft[i] == 0)):
                 continue
@@ -585,10 +607,9 @@ class Two(hands.Hands):
                                             for m, r in enumerate(rows)]})
 
     def mark(self, m):
-        hot = [self.buttons.index(b) for b in ("A",) if b in self.buttons]
         with self.hlock:
             head, twin = copy.deepcopy(self.head), copy.deepcopy(self.twin)
-        res = gate(list(self.hforced), head, twin, self.dyn, self.dev, hot=hot) | {"mark_body_hours": m, "t": int(self.t)}
+        res = gate(list(self.hforced), head, twin, self.dyn, self.dev) | {"mark_body_hours": m, "t": int(self.t)}
         if res["pass"]:
             self.w = res["w"]
         self.gates.append(res)
@@ -605,9 +626,13 @@ class Two(hands.Hands):
                         "head": self.head.state_dict(), "twin": self.twin.state_dict(), "w": self.w, "learner": "two", "manifest": self.meta.get("manifest"), "t": self.t, "steps": self.steps,
                         "body_hours": round(self.t * self.n / 36000, 3), "gates": self.gates, "shuffle": self.shuffle}, path)
         if self.th is not None and not self.th.read:
-            dst = path.with_suffix(".notebook")
+            dst, tmp = path.with_suffix(".notebook"), path.with_suffix(".notebook.tmp")
+            self.th.flush()
             with self.th.book.lock:
-                shutil.copytree(self.th.book.root, dst, dirs_exist_ok=True)
+                shutil.rmtree(tmp, ignore_errors=True)
+                shutil.copytree(self.th.book.root, tmp)
+            shutil.rmtree(dst, ignore_errors=True)
+            tmp.rename(dst)
 
     def stop(self):
         self.halt = True
@@ -619,6 +644,8 @@ class Two(hands.Hands):
             if self.cur[i] is not None:
                 self.cur[i] |= {"end": int(self.t), "why": "censored", "outcome": "censored", "gap": round(float(self.gap[i]), 1)}
                 self.log("tries.jsonl", self.cur[i])
+            for r in self.pend[i]:
+                self.log("tries.jsonl", r | {"outcome": "censored"})
         self.disk.shutdown(wait=True)
 
     def stats(self):
@@ -638,6 +665,8 @@ def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn
     bad = [k for k in want if man.get(k) != want[k]]
     if bad or (brief is not None and man.get("brief") != digest(brief)):
         raise ValueError(f"the checkpoint was frozen with other {bad or ['brief']}: a new parent and a fresh read of frozen")
+    if learn and run is not None and (Path(run) / "two" / "tries.jsonl").exists():
+        raise ValueError("couch.agent.two cannot resume a learning run (its clock, try ids, marks and stored rows would restart): start a fresh run directory")
     if goals not in ("think", "reflex"):
         raise ValueError("couch.agent.two takes --goals think (the thinker on) or reflex (the f5_sol head only)")
     dyn, foot, flow, reflex = Dyn(factors).to(dev).eval(), Foot().to(dev).eval(), Flow(factors).to(dev).eval(), Head().to(dev).eval()

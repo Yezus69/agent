@@ -68,9 +68,11 @@ def make(tmp, n=2, learn=False, delay=None, samples=16, shuffle=False):
     s2 = S2(delay)
     th = player.Thinker(s2, "BRIEF", n, two.hint_buttons(BUTTONS), player.Notebook(tmp / "nb"), tmp, read=not learn, cap=50, meter_every=3600.0)
     a = two.Two(Dyn(FACT).eval(), Foot(n), Flow(), Proposer(Head().eval(), n), n, FACT, "cpu", samples=samples, thinker=th, learn=learn, shuffle=shuffle, run=tmp, buttons=BUTTONS, camera=CAMERA)
+    MADE.append(a)
     return a, s2
 
 
+MADE = []
 TOK = torch.zeros(1, 15, 20, 64, dtype=torch.int8)
 
 
@@ -95,6 +97,12 @@ def until_asked(a, s2, k=1, i=0):
 
 
 def rows(tmp, name):
+    for x in MADE:
+        for pool in (x.disk, x.th.disk if x.th is not None else None):
+            try:
+                pool.submit(lambda: None).result() if pool is not None else None
+            except RuntimeError:
+                pass
     p = Path(tmp) / "two" / name
     return [json.loads(x) for x in open(p)] if p.exists() else []
 
@@ -170,8 +178,12 @@ def test_off_frame_points_become_edges_lost_points_are_dropped_and_feet_points_s
     a.flow.vis = 0.0
     step(a)
     a.flow.vis = 1.0
+    step(a)
+    assert a.asks.map(0, 100, 100) is not None
+    a.flow.vis = 0.0
     c["f"].set_result(answer(100, 100))
     step(a)
+    a.flow.vis = 1.0
     assert a.mode[0] != two.TRY and "left the view before your answer arrived" in a.th.last[0][-1]["reports"][0]
     c = until_asked(a, s2, 3)
     c["f"].set_result(answer(161, 162))
@@ -353,7 +365,7 @@ def test_gate_passes_a_head_that_ranks_the_executed_chunk_by_its_outcome_and_fai
         futs[..., 0] = rng.integers(0, 25, (256, 20))
         pick, y = int(rng.integers(256)), k % 2
         futs[pick, :, 1] = y
-        rows.append({"futs": futs, "h0": rng.standard_normal(256).astype(np.float16), "g": np.zeros(4, np.float32), "d": rng.standard_normal(256).astype(np.float16), "pick": pick, "y": y, "try": k})
+        rows.append({"futs": futs, "h0": rng.standard_normal(256).astype(np.float16), "g": np.zeros(4, np.float32), "d": rng.standard_normal(256).astype(np.float16), "pick": pick, "y": y, "try": k, "hint": [1]})
 
     class Knows(torch.nn.Module):
         def __init__(self, k):
@@ -364,7 +376,7 @@ def test_gate_passes_a_head_that_ranks_the_executed_chunk_by_its_outcome_and_fai
             return z[..., 0] * self.k
 
     knows, flat = Knows(20.0), Knows(0.0)
-    out = two.gate(rows, knows, flat, dyn, torch.device("cpu"), w=10.0, hot=[0])
+    out = two.gate(rows, knows, flat, dyn, torch.device("cpu"), w=10.0)
     assert out["pass"] and out["auc_head"] > 0.9 and abs(out["auc_d"] - 0.5) < 0.15 and out["hint_forced_share"] > 0.4
     out = two.gate(rows, flat, flat, dyn, torch.device("cpu"), w=10.0)
     assert not out["pass"] and abs(out["gain_twin"]) < 1e-9
@@ -455,3 +467,159 @@ def test_a_checkpoint_frozen_under_another_prompt_or_brief_is_refused(tmp_path):
     torch.save(sd, tmp_path / "b.pt")
     with pytest.raises(ValueError, match="frozen with other"):
         two.load(str(tmp_path / "b.pt"), 1, FACT, "cpu", goals="reflex", run=str(tmp_path), brief="ANOTHER BRIEF", buttons=BUTTONS)
+
+
+def toks(seed):
+    g = torch.Generator().manual_seed(seed)
+    return torch.randint(-60, 60, (1, 15, 20, 64), dtype=torch.int8, generator=g)
+
+
+def test_thinker_off_plays_exactly_like_the_hands_it_wraps(tmp_path):
+    from couch.agent import hands
+    n, T = 4, 400
+    torch.manual_seed(0)
+    dyn, head = Dyn(FACT).eval(), Head().eval()
+    h = hands.Hands(dyn, Foot(n), Flow(), Proposer(head, n), n, FACT, "cpu", samples=16, seed=5)
+    w = two.Two(dyn, Foot(n), Flow(), Proposer(head, n), n, FACT, "cpu", samples=16, seed=5, thinker=None, run=None, buttons=BUTTONS, camera=CAMERA)
+    for t in range(T):
+        tok = toks(t // 37).expand(n, -1, -1, -1).clone()
+        outs = []
+        for a in (h, w):
+            a.see(frame(t, n))
+            a.observe(tok, None, torch.tensor([[1, 4, 0, 0]] * n), None, np.full(n, t == 0))
+            outs.append(a.act(None, None, None, None).sample().numpy())
+            short = (torch.arange(n) % 2 == 1) & ((a.goal - a.foot.uv).norm(dim=-1) < 25)
+            a.foot.uv += (a.goal - a.foot.uv).clamp(-4, 4) * (torch.as_tensor(a.has) & ~short).float()[:, None]
+        assert (outs[0] == outs[1]).all() and (h.has == w.has).all() and torch.equal(h.goal, w.goal) and (h.left == w.left).all(), t
+    assert h.counts["arrived"] > 0 and w.counts["cuts"] > 0
+
+
+def test_an_answer_landing_on_a_dark_tick_waits_and_is_dropped_if_the_dark_becomes_a_fade(tmp_path):
+    a, s2 = make(tmp_path, n=1)
+    dark = torch.tensor([[-1, 4, 0, 0]])
+    c = until_asked(a, s2)
+    step(a, hud=dark)
+    c["f"].set_result(answer(100, 100))
+    step(a, hud=dark)
+    assert a.held[0] is not None and a.mode[0] != two.TRY
+    step(a, hud=dark)
+    step(a, hud=dark)
+    step(a)
+    assert a.held[0] is None and a.mode[0] != two.TRY and a.th.last[0][-1]["reports"] == ["dropped: the screen faded after the frames you saw"]
+    c = until_asked(a, s2, 2)
+    step(a, hud=dark)
+    c["f"].set_result(answer(100, 100))
+    step(a, hud=dark)
+    assert a.held[0] is not None
+    step(a)
+    assert a.mode[0] == two.TRY
+
+
+def test_no_ask_goes_out_while_a_fade_is_unread_and_a_camera_turn_is_not_a_cut(tmp_path):
+    a, s2 = make(tmp_path, n=1)
+    A, B, Cc = toks(1), toks(2), toks(3)
+    c = until_asked(a, s2)
+    c["f"].set_result(None)
+    while a.t - a.th.asked[0] < two.GAP - 5:
+        step(a, tok=A)
+    for _ in range(4):
+        step(a, tok=A, hud=torch.tensor([[-1, -1, 0, 0]]))
+    calls = len(s2.calls)
+    step(a, tok=A)
+    assert a.sense.open[0] and a.t - a.th.asked[0] >= two.GAP
+    while a.sense.open[0]:
+        assert len(s2.calls) == calls
+        step(a, tok=A)
+    c = until_asked(a, s2, 2)
+    before = int(a.cut_at[0])
+    a.next[0, 1 + BUTTONS.index("C_RIGHT")] = 1
+    step(a, tok=A)
+    step(a, tok=B)
+    step(a, tok=B)
+    assert a.counts["cuts_turn"] == 1 and a.cut_at[0] == before
+    c["f"].set_result(answer(100, 100))
+    step(a, tok=B)
+    assert a.mode[0] == two.TRY
+    a.end(0, a.t, "gave_up")
+    c = until_asked(a, s2, 3)
+    for _ in range(two.TURN + 2):
+        step(a, tok=B)
+    step(a, tok=Cc)
+    step(a, tok=Cc)
+    c["f"].set_result(answer(100, 100))
+    step(a, tok=Cc)
+    assert a.mode[0] != two.TRY and "the camera cut to another view" in a.th.last[0][-1]["reports"][0]
+
+
+def test_stats_stay_json_after_rows_pending_tries_are_logged_at_stop_and_reads_meter(tmp_path):
+    a, s2 = make(tmp_path, n=4, learn=True)
+    a.cam = []
+    step(a)
+    assert a.th.meterer is not None and a.th.meterer.is_alive()
+    for i in range(4):
+        until_asked(a, s2, 1, i)["f"].set_result(answer(100, 100))
+        step(a)
+    a.foot.uv[:3] = torch.tensor([100.0, 100.0])
+    for _ in range(30):
+        step(a)
+    json.dumps(a.stats())
+    assert a.nrows > 0 and isinstance(a.nrows, int)
+    for _ in range(4):
+        step(a, hud=torch.tensor([[1, 4, 0, 0]] * 3 + [[-1, -1, 0, 0]]))
+    assert a.pend[3]
+    a.halt = True
+    a.stop()
+    assert any(r["body"] == 3 and r["outcome"] == "censored" and "fade" in r for r in rows(tmp_path, "tries.jsonl"))
+
+
+class Refuse(S2):
+    def ask(self, text, frames=(), key=None, **kw):
+        f = super().ask(text, frames, key=key, **kw)
+        if key.startswith("reflect"):
+            f.set_result({"notebook": "", "keep": [], "assign": []})
+        return f
+
+
+def test_a_failed_rewrite_is_not_asked_again_at_once(tmp_path):
+    th = player.Thinker(Refuse(), "BRIEF", 1, two.hint_buttons(BUTTONS), player.Notebook(tmp_path / "nb"), tmp_path, read=False, cap=50, meter_every=3600.0)
+    for k in range(61):
+        th.book.note(0, k, f"fact {k}")
+    th.reflected -= 1000.0
+    for _ in range(200):
+        th(0)
+        time.sleep(0.005)
+    assert sum(c["key"].startswith("reflect") for c in th.s2.calls) == 1
+
+
+def test_the_shuffled_twin_trains_on_borrowed_outcomes_but_its_gate_rows_keep_true_ones(tmp_path, monkeypatch):
+    monkeypatch.setattr(two, "EPS", 50.0)
+    a, s2 = make(tmp_path, n=4, learn=True, shuffle=True)
+    a.cam = []
+    a.recent.extend([(0, False)] * 400)
+    for i in range(4):
+        until_asked(a, s2, 1, i)["f"].set_result(answer(100, 100))
+        step(a)
+    for _ in range(25):
+        step(a)
+    a.foot.uv[:] = torch.tensor([100.0, 100.0])
+    for _ in range(30):
+        step(a)
+    f = [x for x in a.hforced if x["body"] == 3]
+    assert f and any(x["y"] == 1 for x in f)
+    lab = rows(tmp_path, "forced_labels.jsonl")
+    assert any(r["y"] == 1 and r["trained_y"] == 0 for r in lab)
+
+
+def test_a_learning_run_refuses_to_resume_and_reads_show_notes_without_ages(tmp_path):
+    torch.manual_seed(0)
+    sd = {"dyn": Dyn(FACT).state_dict(), "foot": {}, "flow": {}, "reflex": Head().state_dict(), "head": two.Chunk().state_dict(), "twin": two.Chunk().state_dict(), "w": 0.0,
+          "manifest": two.frozen(two.hint_buttons(BUTTONS)) | {"brief": two.digest("BRIEF")}}
+    torch.save(sd, tmp_path / "p.pt")
+    (tmp_path / "two").mkdir()
+    (tmp_path / "two" / "tries.jsonl").write_text("{}\n")
+    with pytest.raises(ValueError, match="cannot resume"):
+        two.load(str(tmp_path / "p.pt"), 1, FACT, "cpu", goals="reflex", learn=True, run=str(tmp_path), brief="BRIEF", buttons=BUTTONS)
+    book = player.Notebook(tmp_path / "nb")
+    book.note(2, 9000, "the door opens inward")
+    th = player.Thinker(S2(), "BRIEF", 1, two.hint_buttons(BUTTONS), book, tmp_path, read=True, cap=50)
+    assert "- body 2: the door opens inward" in th.text(0, 10)
