@@ -53,7 +53,8 @@ execution in its weights; the thinker may learn in its notebook.
   hands as they are (answer age, carry and loss, no programs or phrase intents, edge length, reflex goals, no avoidance, try
   reports) and says in every arm that the hands learn from their tries. No example names anything absent from the brief (PLAY's
   'wooden bridge' and 'fenced field', e010a5a, go); R043's names rule covers the text.
-- **One model, one cap.** gpt-6.1-sol at medium effort plays and reflects, up to the meter at launch plus the card's points. A
+- **One model, one cap.** gpt-6.1-terra at medium effort plays and reflects (D023; Sol's C0-a read, R062, stays the reference),
+  up to the meter at launch plus the card's points. A
   failed call changes no tier; at the cap the arm stops and its read is censored. Every card passes
   `--point 0 --judge none --sol-audit 0`.
 - **H5 with the thinker running.** The meter RPC (player.py:365, up to 30 s), JPEG encoding in S2.ask (20.6 ms p99), the frame
@@ -228,7 +229,7 @@ no rung.
 
 ## Rules for this window
 
-- **Frozen by hash, the same in every arm:** model (gpt-6.1-sol), effort (medium), cadence, concurrency, prompt and REFLECT text,
+- **Frozen by hash, the same in every arm:** model (gpt-6.1-terra, D023), effort (medium), cadence, concurrency, prompt and REFLECT text,
   brief, time-zero notebook and reflex head. They are set on C0-a's card, which measures cost at those settings. C1's card may
   change only the number of checkpoints; any other change is a new card and a fresh read of frozen.
 - **The obstacle is the evaluator's**: never a goal, prompt line, label, reward, threshold or curriculum. No developer text names
