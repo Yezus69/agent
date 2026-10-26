@@ -112,3 +112,14 @@ def test_the_bonus_moves_the_choice_only_when_the_head_discriminates(monkeypatch
     assert float(flat.max() - flat.min()) == 0.0
     a.land = lambda z: z[..., 0] - 3.0
     assert int(land.Score(a).cost([0], None, None, None, futs, d.clone(), None).argmin()) == 2
+
+
+def test_a_learning_arm_starts_its_trainer_thread_and_stops_it():
+    a = make()
+    a.start()
+    assert a.thread is not None and a.thread.is_alive()
+    a.stop()
+    assert not a.thread.is_alive()
+    frozen = make(learn=False)
+    frozen.start()
+    assert frozen.thread is None

@@ -19,8 +19,8 @@ class Hands:
         self.plan, self.pointer = Planner(n, self.chunks, samples, eps=eps, seed=seed), Proposer(head, n)
         H, W = hw
         self.rim = torch.tensor([(0.0, H / 2), (W - 1.0, H / 2), (W / 2, 0.0), (W / 2, H - 1.0)], device=self.dev)
-        self.start = np.array(start_pad(factors))
-        self.last, self.next = np.tile(self.start, (n, 1)), np.tile(self.start, (n, 1))
+        self.rest = np.array(start_pad(factors))
+        self.last, self.next = np.tile(self.rest, (n, 1)), np.tile(self.rest, (n, 1))
         self.goal, self.fhist = torch.zeros(n, 2, device=self.dev), torch.zeros(n, 10, 2, device=self.dev)
         self.has, self.close, self.left, self.edge = np.zeros(n, bool), np.zeros(n, int), np.zeros(n, int), np.full(n, -1)
         self.gap, self.lastjump, self.planned, self.reset = np.zeros(n), np.zeros(n), np.zeros(n, bool), np.zeros(n, bool)
@@ -38,7 +38,7 @@ class Hands:
         f = self.foot(self.tok3, self.frames)
         self.foot3 = f[:, None].repeat(1, 3, 1) if self.foot3 is None else torch.where(d[:, None, None], f[:, None], torch.cat([self.foot3[:, 1:], f[:, None]], 1))
         for i in np.flatnonzero(d.cpu().numpy()):
-            self.last[i], self.next[i], self.has[i], self.edge[i] = self.start, self.start, False, -1
+            self.last[i], self.next[i], self.has[i], self.edge[i] = self.rest, self.rest, False, -1
             self.plan.best[i] = None
             self.pointer.drop(i)
         self.reset = d.cpu().numpy()

@@ -59,7 +59,7 @@ def tick(h, first=None, tok=None):
 def test_pads_are_sent_one_tick_after_they_are_decided():
     h = make()
     first = tick(h)
-    assert (first == h.start).all()
+    assert (first == h.rest).all()
     decided = h.next.copy()
     assert (tick(h) == decided).all()
 
@@ -132,4 +132,11 @@ def test_reset_clears_the_goal_and_restarts_from_the_start_pad():
     h.pointer.script[(1, 0)] = ("goal", 100.0, 120.0, None, -1)
     tick(h)
     out = tick(h, first=np.array([True, False]))
-    assert (out[0] == h.start).all() and not h.has[0]
+    assert (out[0] == h.rest).all() and not h.has[0]
+
+
+def test_the_live_loop_can_start_and_stop_the_agent():
+    h = make()
+    assert callable(h.start) and callable(h.stop)
+    h.start()
+    h.stop()
