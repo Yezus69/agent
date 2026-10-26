@@ -73,7 +73,7 @@ def test_a_decision_is_paid_only_for_fades_that_start_in_its_interval_and_a_deat
     c.decide(1, 100, 3, 1.0, tok, 3, 0.0)
     c.settle_decisions()
     assert c.D["A"][:2] == [2.0, 0.0] and c.D["died"][:2] == [False, True] and c.D["next"][:2] == [2, 3] and c.ok == [0, 1]
-    c.close(0, 150, trunc=True)
+    c.shut(0, 150, trunc=True)
     c.t = 200
     c.settle_decisions()
     assert c.D["trunc"][2] and 2 not in c.ok and c.D["A"][2] == 1.0
@@ -131,3 +131,25 @@ def test_sense_pays_a_new_scene_once_charges_a_death_and_does_not_pay_the_way_ba
     for t, (sc, dk, lv) in enumerate(seq):
         ev += s.step(t, np.array([dk]), np.array([lv]), np.array([A if sc == "A" else B]), np.array([t == 0]))
     assert [(e["kind"], e["paid"]) for e in ev] == [("arrival", True), ("arrival", False), ("death", False)]
+
+
+def test_a_real_climb_plays_ticks_through_its_own_init(tmp_path):
+    from couch.agent import land
+    from couch.agent.hands import Free
+    from couch.agent.motor import Dyn, Flow, Foot
+    F = [25, 2, 2, 2, 2, 2, 2, 2, 2]
+    torch.manual_seed(0)
+    c = climb.Climb(Dyn(F).eval(), Foot().eval(), Flow(F).eval(), Free(2, 0), 2, F, "cpu", (240, 320), 32, 0.0, land=land.Head(), weight=200.0, learn=True, seed=0,
+                    parent=None, q=climb.qhead(), beta=1.0, tau=180.0, c=0.1252, cap=None, eps=0.1, shuffle=False, run=tmp_path, loss=1)
+    assert isinstance(c.pointer, climb.Goals) and hasattr(c.chunks, "step") and isinstance(c.close, np.ndarray)
+    for t in range(40):
+        tok = torch.randint(-60, 60, (2, 15, 20, 64), dtype=torch.int8)
+        hud = torch.tensor([[-1 if 10 <= t < 15 else 0, 4, 0, 0]] * 2)
+        c.see(torch.zeros(2, 240, 320, 3, dtype=torch.uint8))
+        c.observe(tok, None, hud, None, torch.tensor([t == 0] * 2))
+        pads = c.act(None, None, None, None).sample()
+        assert pads.shape == (2, len(F))
+    assert len(c.D["t"]) >= 2 and (tmp_path / "climb" / "tokens.bin").stat().st_size == len(c.D["t"]) * climb.REC
+    c.save(tmp_path / "learner.pt")
+    sd = torch.load(tmp_path / "learner.pt", weights_only=False)
+    assert sd["learner"] == "climb" and sd["t"] == 40

@@ -209,7 +209,7 @@ class Climb(land.Lander):
         self.tokf = open(self.dir / "tokens.bin", "ab") if self.dir is not None else None
         self.D = {k: [] for k in ("body", "t", "g", "prop", "next", "A", "died", "trunc", "settled", "k0")}
         self.cur, self.closed, self.fades = [None] * self.n, [collections.deque() for _ in range(self.n)], [collections.deque() for _ in range(self.n)]
-        self.recent, self.chunks, self.qsteps, self.qloss, self.probes, self.ok = collections.deque(), collections.deque(), 0, 0.0, [], []
+        self.recent, self.pool, self.qsteps, self.qloss, self.probes, self.ok = collections.deque(), collections.deque(), 0, 0.0, [], []
         self.counts.update({"decisions": 0, "changed": 0})
         self.marks = [m for m in marks if m * 36000 / self.n > self.t]
         if resume is not None and self.dir is not None and (self.dir / "replay.npz").exists():
@@ -227,7 +227,7 @@ class Climb(land.Lander):
         mt = torch.as_tensor(tok).float().mean((1, 2)).cpu().numpy()
         first = np.asarray(first.cpu() if torch.is_tensor(first) else first, bool)
         for i in np.flatnonzero(first):
-            self.close(i, self.t, trunc=True)
+            self.shut(i, self.t, trunc=True)
         for e in self.sense.step(self.t, self.dark, h[:, self.loss_col], mt, first):
             self.fades[e["body"]].append(e)
             self.counts[e["kind"]] += 1
@@ -241,7 +241,7 @@ class Climb(land.Lander):
         return out
 
     def decide(self, i, t, g, prop, tok3, k0, spread):
-        self.close(i, t)
+        self.shut(i, t)
         j = len(self.D["t"])
         if self.tokf is not None and self.learn:
             self.tokf.write(tok3.cpu().numpy().astype(np.int8).tobytes())
@@ -255,7 +255,7 @@ class Climb(land.Lander):
         if j < 50 or j % 500 == 0:
             self.log({"kind": "decision", "j": j, "body": i, "t": t, "g": g, "k0": k0, "prop": round(prop, 4), "q_spread": round(spread, 5), "tok": hashlib.sha1(tok3.cpu().numpy().tobytes()).hexdigest()[:16]})
 
-    def close(self, i, t, trunc=False):
+    def shut(self, i, t, trunc=False):
         j = self.cur[i]
         if j is None:
             return
@@ -287,10 +287,10 @@ class Climb(land.Lander):
                     self.log({"kind": "probe", "j": j, "body": i, "t0": t0, "tn": tn, "A": A, "died": died, "g": self.D["g"][j], "k0": self.D["k0"][j], "prop": self.D["prop"][j], "next": self.D["next"][j], "events": ev})
 
     def relabel(self, t, y):
-        self.chunks.append((t, y))
-        while self.chunks and self.chunks[0][0] < t - MEMORY:
-            self.chunks.popleft()
-        return self.chunks[int(self.rng.integers(len(self.chunks)))][1] if self.shuffle else y
+        self.pool.append((t, y))
+        while self.pool and self.pool[0][0] < t - MEMORY:
+            self.pool.popleft()
+        return self.pool[int(self.rng.integers(len(self.pool)))][1] if self.shuffle else y
 
     def tokens(self, idx):
         fd = os.open(self.dir / "tokens.bin", os.O_RDONLY)
