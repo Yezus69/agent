@@ -1,12 +1,15 @@
 ---
 id: Q1
 rung: B0
-status: open
+status: superseded
 opened: 2026-10-25
-closes_by: 10 days after opening, or at the C2a verdict if it reads C, or at the C2b verdict
+closes_by: superseded on 2026-10-25 by the owner (D014); the progress question replaces it once it is red-teamed
 ---
 
 # Q1: can a learner here improve a precise, object-relative act from its outcomes, and is the sense or the learner the block?
+
+**Superseded (D014).** The owner replaced Q1 with a progress question: does the agent's gameplay progress from power-on improve
+with its own experience? The landing-skill plan below is kept for the record; no learning card under Q1 launches.
 
 Q1 separates two of the review's readings (REPORT §5.1, §5.5):
 - **A. The outcome sense.** A learner paid by the true outcome improves, but no sense built from the agent's own pixels carries
