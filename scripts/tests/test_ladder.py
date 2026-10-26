@@ -47,3 +47,14 @@ def test_a_restart_starts_a_new_power_on_life():
     lv = play((GROUNDS, 30, 0x880, WALK), (LOBBY, 30, 0x880, WALK), (GROUNDS, 30, 0x880, WALK))
     out = L.lives(*lv, restarts=[60])
     assert [x["kind"] for x in out] == ["power-on", "power-on"] and out[0]["why"] == "restart" and out[1]["deepest"] == 0
+
+
+def test_a_painting_room_jump_that_reaches_bob_within_3_s_is_a_success_and_others_are_not():
+    from landings import Mesh
+    JUMP = 0x03000880
+    lv = play((ROOM, 20, 0x880, WALK), (ROOM, 5, 0x880, JUMP), (ROOM, 25, 0x880, WALK), (ROOM, 10, 0x880, JUMP), (SELECT, 10, 0, 0), (BOB, 20, 0x880, WALK),
+              (LOBBY, 10, 0x880, WALK), (LOBBY, 5, 0x880, JUMP), (LOBBY, 20, 0x880, WALK))
+    level, pos, hp, act = lv
+    D = {"level": level[:, None], "pos": pos[:, None], "health": hp[:, None], "action": act[:, None]}
+    out = L.painting(D, 0, Mesh.level(6))
+    assert [(j["tick"], j["bob"], j["lag"]) for j in out] == [(20, False, None), (50, True, 10)]
