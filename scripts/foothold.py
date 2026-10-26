@@ -330,7 +330,7 @@ def walkthrough(D, names, p):
     name, i, t, k = names[D["store"][w]], int(D["body"][w]), int(D["t"][w]), int(D["k"][p])
     n, R, pad, foot, dark, flag, src, tok = load(LAB / name)
     s = stream(n, R, STORES[name])
-    return {"chunk": {"store": name, "body": i, "tick": t, "trace_src_ticks_t-1_to_t+18": src[t - 1:t + H - 1, i].tolist(), "stream_block_offset": int((t - 1) % BLOCK), "draws": f"fresh from block offset {int(D['a'][w])}" if D["pre"][w] == 0 and D["e"][w] == BLOCK else f"first {int(D['pre'][w])} ticks fixed (the generator segment under way), then fresh segments",
+    return {"chunk": {"store": name, "body": i, "tick": t, "trace_src_ticks_t-1_to_t+18": src[t - 1:t + H - 1, i].tolist(), "stream_block_offset": int((t - 1) % BLOCK), "draws": f"no random pad in the {GAP} ticks before: fresh draws at block offset {int(D['a'][w])}" if D["e"][w] == BLOCK else f"first {int(D['pre'][w])} ticks shared (the generator segment under way at t), then fresh segments from its end",
                       "store_pads_equal_generator_stream": bool((pad[t:t + H, i] == s[0][t - 1:t + H - 1, i]).all()), "dark_or_flag_in_chunk": bool((dark[t:t + H, i] | (flag[t:t + H, i] > 0)).any()),
                       "pads_first_5_ticks": pad[t:t + 5, i].tolist(), "A_ticks": int(pad[t:t + H, i, 1].sum())},
             "label": {"k": k, "foot_t": np.round(foot[t, i], 3).tolist(), "foot_t+k": np.round(foot[t + k, i], 3).tolist(), "displacement_px": np.round(D["y"][p], 2).tolist(), "goal_px_in_frame_t": np.round(D["g"][p], 2).tolist(),
@@ -342,11 +342,11 @@ def walkthrough(D, names, p):
 def sheet(D, names, pairs, auc, path, per=6):
     o = np.argsort(auc, kind="stable")
     chosen, seen = [], set()
-    for j in list(o[::-1]) + list(o):
-        hi = auc[j] >= 0.5
-        if D["w"][pairs[j]] not in seen and sum((a >= 0.5) == hi for _, a in chosen) < per:
-            chosen.append((pairs[j], auc[j]))
-            seen.add(D["w"][pairs[j]])
+    for order, hi in ((o[::-1], True), (o, False)):
+        for j in [j for j in order if (auc[j] >= 0.5) == hi]:
+            if D["w"][pairs[j]] not in seen and sum((a >= 0.5) == hi for _, a in chosen) < per:
+                chosen.append((pairs[j], auc[j]))
+                seen.add(D["w"][pairs[j]])
     rows, cache = [], {}
     for p, a in chosen:
         w = D["w"][p]
@@ -401,6 +401,7 @@ def gates(D, nets, dyn, dev):
     margin, gap = out["a"]["learn_minus_twin"]["mean"] or 0.0, abs(float(L0.mean() - L1.mean())) if len(test) else 1.0
     out["d"] = {"pairs": int(len(sh)), "shift_arm": stat(S, cl[sh]), "learn_on_shifted": stat(E, cl[sh]), "twin_same_pairs": stat(Ts, cl[sh]),
                 "shift_minus_twin": round(float(S.mean() - Ts.mean()), 4) if len(sh) else None, "learn_on_shifted_minus_twin": round(float(E.mean() - Ts.mean()), 4) if len(sh) else None,
+                "shift_minus_twin_paired": stat(S - Ts, cl[sh]), "learn_on_shifted_minus_twin_paired": stat(E - Ts, cl[sh]), "learn_seed0_minus_seed1": stat(L0 - L1, c),
                 "seed_gap": round(gap, 4), "half_margin": round(margin / 2, 4)}
     out["d"]["pass"] = bool(len(sh) and abs(out["d"]["shift_minus_twin"]) <= 0.02 and abs(out["d"]["learn_on_shifted_minus_twin"]) <= 0.02 and margin > 0 and gap <= margin / 2)
     perm = np.random.default_rng(5).permutation(test)
@@ -439,7 +440,7 @@ def main():
     ap.add_argument("--stores", default=",".join(STORES))
     ap.add_argument("--bodies", default="0-15")
     ap.add_argument("--steps", type=int, default=4000)
-    ap.add_argument("--every", type=int, default=250)
+    ap.add_argument("--every", type=int, default=50)
     ap.add_argument("--device", default="cuda:0")
     a = ap.parse_args()
     lo, hi = map(int, a.bodies.split("-"))

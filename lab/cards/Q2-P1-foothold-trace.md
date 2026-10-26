@@ -25,8 +25,8 @@ p_success: 0.8
 stop: runs to completion; stop for a crash
 trace: the run log under runs/lab/Q2-P1-foothold-trace/
 command: |
-  ~/venvs/gpu/bin/python scripts/foothold.py --out .. --stores Q2-C1-trace/20261026-012759/learn --bodies 0-7 --steps 300 --every 100 --device cuda:0
+  ~/venvs/gpu/bin/python scripts/foothold.py --out .. --stores Q2-C1-trace/20261026-012759/learn --bodies 0-7 --steps 300 --device cuda:0
 ---
 
 The only differences from Q2-P1-foothold's command are `--stores` (one store), `--bodies 0-7` (held-out bodies 3 and 7,
-validation body 2) and `--steps 300 --every 100`. No game runs and nothing is written outside the launch directory.
+validation body 2) and `--steps 300` (Q2-P1-foothold runs 4000 with early stopping on validation every 50). No game runs and nothing is written outside the launch directory.
