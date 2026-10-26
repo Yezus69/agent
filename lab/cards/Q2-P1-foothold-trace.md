@@ -17,7 +17,8 @@ arms:
   - name: learn
     what: the foothold critic (InfoNCE, executed chunk vs 63 matched generator draws), seeds 0 and 1
   - name: frozen
-    what: Dyn's own planner cost from q2_parent_sol on the same 64 candidates
+    baseline: q2_parent_sol
+    what: Dyn's own planner cost on the same 64 candidates
   - name: control
     what: the pad-swapped twin (each executed chunk replaced by one fixed matched draw at the same state) and the one-decision shift arm
 p_success: 0.8
