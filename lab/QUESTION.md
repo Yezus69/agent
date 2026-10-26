@@ -39,8 +39,9 @@ Battlefield, beyond) than its frozen parent and a shuffled-outcome twin, on froz
 - **f5's Dyn, foot and flow** took no telemetry labels (PROVENANCE 10-24), but Dyn's ancestor fit (`runs/motor/worth/reach.py`) used
   dv1-dv5 frames steered by that prompt, cut at reader_v8 deaths. Dyn stays: the owner accepted such frames as own experience (D016).
 - **The parent** keeps f5's Dyn, foot, flow and planner. Its goals come from **f5_sol** (D016: a pointer re-distilled from Sol's
-  answers to the current brief, with no objective line) if it passes C0'-c; otherwise from **f5_free**, uniform goals (10-16: castle 11 of 30, BoB 0 of 30). Base reads never choose it. hands.py takes its goal source
-  explicitly, and the head_final.pt default goes (a bug fix). The parent is one checkpoint holding all it loads, registered in
+  answers to the current brief, with no objective line) if it passes C0'-c; otherwise from **f5_free**, uniform goals (10-16:
+  castle 11 of 30, BoB 0 of 30). Base reads never choose it. hands.py takes its goal source explicitly, and the head_final.pt
+  default goes (a bug fix). The parent is one checkpoint holding all it loads, registered in
   `lab/baselines.json`; traces print each loaded file's sha256.
 
 ## The learning signal (self-sensed; telemetry never trains, selects, stops or sets a constant)

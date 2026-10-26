@@ -60,6 +60,8 @@ covers why nothing learned, and `CATALOGUE.md` lists all 50 architectures. The l
 - `scripts/lab.py launch` snapshots lack `runs/` (it holds two tracked files, so the link is skipped) and the `extern/sm64-port`
   submodule. Card commands must name `runs/` paths absolutely; `scripts/landings.py` reads the meshes from the main checkout.
   Fixing the launcher needs the owner's decision (`scripts/lab.py` is protected).
+- `scripts/lab.py`'s prompt log counts cross-session messages and session-start briefs as the owner's words, and drops his
+  words when a system notice precedes them (10-25). Fixing it needs his decision; meanwhile his terminal (D015, D016) is reliable.
 - Real-time replay logs the chosen pads, not the acknowledged ones; real-time learning needs acks or a delay model.
 - Every result before 10-02 rests on documents only; the raw data is gone.
 - `couch/tests/test_adapter_sm64.py::test_close_quits_and_releases_lease` fails only inside the full suite (passes 5/5
