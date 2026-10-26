@@ -6,7 +6,7 @@ author: claude-opus-5-5 (Q3 build session, started from session 60310eeb)
 charter: e33685e62074
 hypothesis: One REFLECT call by gpt-6.1-sol at medium effort on the frozen D008 brief alone, with no play, writes a time-zero notebook with MAP, CONTROLS and OBJECTIVES and one assignment for each of 16 bodies, and scripts/parent3.py binds it with f5's Dyn, foot and flow, the f5_sol reflex head and fresh chunk and twin heads at weight 0 into the q3_parent checkpoint, frozen by hash (prompt, REFLECT, base and developer instructions, schema, brief, model, effort, cadence, notebook, weights).
 falsifier: The call fails or is refused, the notebook lacks MAP, CONTROLS or OBJECTIVES, fewer than 16 assignments come back, the notebook exceeds 1,400 words, the meter rises more than 1 point, or the checkpoint does not load through couch.agent.two (manifest mismatch).
-primary: none (an instrument): the notebook's sections, words, assignments, the names report (R043's rule on the notebook and each assignment), meter before and after, and the manifest hashes
+primary: none (an instrument), so the notebook's sections, words, assignments, the names report (R043's rule on the notebook and each assignment), meter before and after, and the manifest hashes
 effect: none
 base_rate: none (no earlier time-zero notebook; the 10-16 couch player started from an empty one)
 base_rate_source: R053
