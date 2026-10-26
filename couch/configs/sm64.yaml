@@ -91,7 +91,7 @@ brief: |
 counters:
   stars: objective
   coins: progress
-  lives: ignore
+  lives: loss
   health: ignore
 hud_prompt: >-
   The image shows {n} numbered frames of Super Mario 64 (Nintendo 64), each upscaled 2x, the number written above each frame.

@@ -72,7 +72,8 @@ class Lander(hands.Hands):
         super().__init__(*args, seed=seed, **kw)
         self.land, self.weight, self.learn, self.held, self.keep = land.to(self.dev).eval(), weight, learn, held, keep
         self.plan.score, self.hlock, self.block = Score(self), threading.Lock(), threading.Lock()
-        self.h0, self.ring, self.wins, self.resets = None, collections.deque(maxlen=T + LAG + WAIT + 4), [[] for _ in range(self.n)], [[] for _ in range(self.n)]
+        self.wait = getattr(self, "wait", WAIT)
+        self.h0, self.ring, self.wins, self.resets = None, collections.deque(maxlen=T + LAG + self.wait + 4), [[] for _ in range(self.n)], [[] for _ in range(self.n)]
         self.pos, self.neg, self.evals, self.negs, self.seen = [], collections.deque(maxlen=200000), [], 0, 0
         self.rng, self.halt, self.thread, self.steps, self.loss = np.random.default_rng(seed + 101), False, None, 0, 0.0
         self.tdev, self.plog = torch.device(train_device) if train_device else self.dev, None
@@ -89,8 +90,11 @@ class Lander(hands.Hands):
         out = super().act(h, z, goal, left)
         self.ring.append((t, self.h0.half(), self.last.copy()))
         if self.learn:
-            self.settle(t - T - LAG - WAIT)
+            self.settle(t - T - LAG - self.wait)
         return out
+
+    def relabel(self, t, y):
+        return y
 
     def log(self, row):
         if self.plog is not None:
@@ -114,7 +118,7 @@ class Lander(hands.Hands):
         for i in range(self.n):
             if any(t <= r <= t + T for r in self.resets[i]):
                 continue
-            y = any(t < o <= t + T + LAG for o in self.wins[i])
+            y = self.relabel(t, any(t < o <= t + T + LAG for o in self.wins[i]))
             keep = y or self.rng.random() < self.keep
             if y:
                 with self.hlock:
