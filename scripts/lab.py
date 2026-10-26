@@ -20,14 +20,24 @@ GATED_NAMES = ("drive", "eval3d", "dyn_train", "jepa_train", "loopon_phase_a")
 MARKERS = re.compile(r"couch\.adapter|sm64_rt|Fleet\(|Sm64Process\(|\.backward\(|torch\.optim|\bLearner\(|\bStudy\(")
 INLINE_RUN = re.compile(r"\bmake\(|Fleet\(|Sm64Process\(|\.backward\(|torch\.optim|\bLearner\(|\bStudy\(")
 INLINE = re.compile(r"(?:^|[\s;&|(])(?:\S*/)?python[0-9.]*\b[^\n]*?(\s-c\s|\s-\s*(<<|$)|\s<<|<<<)", re.M)
+WRITES = re.compile(r"open\([^)]*['\"][wax]\+?b?['\"]|write_text|write_bytes|os\.replace|os\.rename|shutil\.(copy|move)|\.unlink\(|os\.remove")
 OVERCLAIM = re.compile(r"\b(works|verified|solved|proven)\b", re.I)
 EVIDENCE = re.compile(r"(^|/)runs(/|$)|\.(pt|pth|npz|npy|ckpt|safetensors)$|(^|/)stores?(/|$)|(^|/)saves?(/|$)|(^|/)checkpoints(/|$)")
 PLACEMENT = re.compile(r"sm64\.us\.diag|binaries/diag|\bSETPOS\b|\bWARP\b|\bRL_DIAG\b")
 WRAP = {"sudo", "env", "nohup", "nice", "command", "exec", "xargs", "time", "setsid", "timeout", "stdbuf"}
 READERS = {"git", "grep", "echo", "printf", "cat", "sed", "head", "tail", "less", "wc", "ls", "awk", "diff", "jq", "file", "stat", "du", "sort", "uniq", "cut"}
 PROTECTED = {"AGENTS.md": ("rule", "override"), "lab/QUESTION.md": ("question", "override"), "scripts/lab.py": ("rule", "override"), ".claude/settings.json": ("rule", "override")}
-APPEND_ONLY = ("lab/results.jsonl", "lab/decisions.jsonl")
-SYSTEM_PROMPT = re.compile(r"^\s*<(task-notification|system-reminder|side-sessions-event|ci-monitor-event)\b|\[SYSTEM NOTIFICATION")
+APPEND_ONLY = ("lab/results.jsonl", "lab/decisions.jsonl", "runs/lab/prompts.jsonl", "runs/lab/outbound.jsonl")
+NOTICE = "task-notification|system-reminder|side-sessions-event|ci-monitor-event|cross-session-message|agent-message"
+AGENT_TEXT = re.compile(r"^\s*Background \(from the session that started this one\)|\[SYSTEM NOTIFICATION|^Another Claude session sent a message", re.M)
+TRANSCRIPTS = Path.home() / ".claude" / "projects"
+OWNER_ENTRY = ("claude-desktop", "cli")
+NEG = re.compile(r"n't\b|\b(not|never|dont|cannot)\b")
+QUOTES = str.maketrans({"’": "'", "‘": "'", "“": '"', "”": '"'})
+SENDS = ("SendMessage", "mcp__ccd_session_mgmt__send_message", "mcp__ccd_session__start_session", "mcp__ccd_session__hand_off_to_session", "CronCreate", "ScheduleWakeup", "RemoteTrigger", "mcp__scheduled-tasks__create_scheduled_task", "mcp__scheduled-tasks__update_scheduled_task", "mcp__computer-use__app_type", "mcp__computer-use__app_batch", "mcp__computer-use__computer_batch", "mcp__claude-in-chrome__computer", "mcp__claude-in-chrome__form_input", "mcp__claude-in-chrome__browser_batch")
+SENT_FIELDS = ("prompt", "message", "text", "background", "remaining_plan", "value", "body")
+AGENT_PROC = re.compile(r"/ccd-cli/|claude-code|(^|/)(claude|codex)( |$)")
+OWNER_ROOT = re.compile(r"^sshd: |(^|/)sshd( |$)|/\.vscode-server/|/\.claude/remote/srv/|(^|/)(login|agetty)( |$)")
 SETTINGS_NAMES = ("settings.json", "settings.local.json")
 SHELL_TOOLS = ("Bash", "Monitor", "mcp__terminal__run_in_terminal")
 EDIT_TOOLS = ("Edit", "Write", "NotebookEdit", "MultiEdit")
@@ -151,13 +161,89 @@ def recent_owner(kinds):
 
 
 def norm(s):
-    return " ".join(str(s).lower().split())
+    return " ".join(str(s).translate(QUOTES).lower().split())
+
+
+def owner_text(prompt):
+    p = str(prompt)
+    o = re.search(rf"(?m)^[ \t]*<({NOTICE})\b", p)
+    if o:
+        c = [m for m in re.finditer(rf"(?m)^[ \t]*</({NOTICE})>", p) if m.start() > o.start()]
+        p = p[:o.start()] + (p[c[-1].end():] if c else "")
+    return p.strip()
+
+
+def owner_messages():
+    cut = now() - dt.timedelta(hours=WINDOW_H)
+    for f in TRANSCRIPTS.glob(re.sub(r"[^A-Za-z0-9]", "-", str(main_repo())) + "*/*.jsonl"):
+        try:
+            if dt.datetime.fromtimestamp(f.stat().st_mtime).astimezone() < cut:
+                continue
+            lines = open(f, errors="ignore")
+        except OSError:
+            continue
+        with lines:
+            for line in lines:
+                if '"human"' not in line:
+                    continue
+                try:
+                    r = json.loads(line)
+                    t = dt.datetime.fromisoformat(r["timestamp"].replace("Z", "+00:00"))
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue
+                if r.get("type") != "user" or r.get("isMeta") or (r.get("origin") or {}).get("kind") != "human" or r.get("entrypoint") not in OWNER_ENTRY or t < cut:
+                    continue
+                c = (r.get("message") or {}).get("content")
+                yield norm(owner_text(c if isinstance(c, str) else " ".join(x.get("text", "") for x in c if isinstance(x, dict) and x.get("type") == "text") if isinstance(c, list) else ""))
+
+
+def said_in(w, t):
+    if t == w:
+        return True
+    if len(w.split()) < 2:
+        return False
+    for m in re.finditer(rf"(?<!\w){re.escape(w)}(?!\w)", t):
+        head = re.split(r"[.!?] ", t[:m.start()])[-1].split()[-3:]
+        tail = re.split(r"(?<=[.!?]) ", t[m.end():], maxsplit=1)[0]
+        if not NEG.search(" ".join(head)) and not tail.rstrip().endswith("?"):
+            return True
+    return False
 
 
 def owner_said(words):
     w = norm(words)
-    cut = now() - dt.timedelta(hours=WINDOW_H)
-    return bool(w) and any(w in norm(r.get("prompt", "")) for r in jsonl(STATE / "prompts.jsonl") if when(r["t"]) >= cut and not SYSTEM_PROMPT.search(r.get("prompt", "")))
+    if not w:
+        return False
+    sent = [norm(r.get("text", "")) for r in jsonl(STATE / "outbound.jsonl")]
+    return any(said_in(w, t) and not any(x and x in t and w in x for x in sent) for t in owner_messages())
+
+
+def ancestry(pid):
+    out = []
+    while pid > 1:
+        try:
+            out.append(Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="ignore").strip())
+            pid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+        except Exception:
+            break
+    return out
+
+
+def own_addrs():
+    try:
+        a = subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=5).stdout.split()
+    except Exception:
+        a = []
+    return set(a) | {"127.0.0.1", "::1"}
+
+
+def owner_terminal():
+    if not sys.stdin.isatty():
+        return False
+    chain = ancestry(os.getpid())
+    src = (os.environ.get("SSH_CONNECTION") or "").split()[:1]
+    loop = bool(src) and src[0].removeprefix("::ffff:") in own_addrs()
+    return not loop and not any(AGENT_PROC.search(c) for c in chain) and any(OWNER_ROOT.search(c) for c in chain)
 
 
 def record_tree():
@@ -412,7 +498,7 @@ def cmd_decide(a):
     if a.who == "owner":
         if not a.quote:
             raise SystemExit("an owner decision carries his exact words: --quote \"...\"")
-        if not sys.stdin.isatty() and not owner_said(a.quote):
+        if not owner_terminal() and not owner_said(a.quote):
             raise SystemExit(f"no prompt from the owner in the last {WINDOW_H} h contains that quote; paste his exact words, or record it with --who agent")
     if a.ratify:
         q = question()
@@ -554,14 +640,14 @@ DUTIES = [
 
 def cmd_remind(a):
     try:
-        prompt = json.loads(sys.stdin.read() or "{}").get("prompt", "")
+        ev = json.loads(sys.stdin.read() or "{}")
     except Exception:
-        prompt = ""
-    if SYSTEM_PROMPT.search(prompt):
+        ev = {}
+    prompt = owner_text(ev.get("prompt", ""))
+    if not prompt or AGENT_TEXT.search(prompt):
         return 0
     try:
-        if prompt:
-            append(STATE / "prompts.jsonl", {"t": now().isoformat(timespec="seconds"), "prompt": prompt})
+        append(STATE / "prompts.jsonl", {"t": now().isoformat(timespec="seconds"), "session": ev.get("session_id"), "prompt": prompt})
         q = question()
         out = [f"[charter] Protected: {q.get('id')} ({'open' if question_open(q) else 'proposed'}). Do what he asks at once unless it changes Q1, a running card or the charter; then one short pushback, then queue or override."]
         out += [d for r, d in DUTIES if r.search(prompt)]
@@ -644,17 +730,34 @@ def moved_or_removed(toks):
 
 def overridden_path(path):
     d = recent_owner(("override",))
-    return bool(d) and (path in d.get("quote", "") or path in d.get("text", ""))
+    return bool(d) and path in d.get("quote", "")
+
+
+def sent_texts(x, key=None):
+    if isinstance(x, dict):
+        return [s for k, v in x.items() for s in sent_texts(v, k)]
+    if isinstance(x, list):
+        return [s for v in x for s in sent_texts(v, key)]
+    return [x] if key in SENT_FIELDS and isinstance(x, str) and x.strip() else []
 
 
 def guard_bash(cmd, cwd, tool="Bash"):
-    if tool == "mcp__terminal__run_in_terminal" and re.search(r"lab\.py\b.*\bdecide\b", cmd):
-        return "Do not type lab.py decide into the owner's terminal. He records his own words; you log them with --quote from his message."
+    if tool == "mcp__terminal__run_in_terminal":
+        return "Agents do not type into the owner's terminal: commands run there count as his. Run it with Bash."
     if re.fullmatch(r"\s*(\S*/)?python[0-9.]*\s+\S*scripts/lab\.py\b[^;&|`$()<>\n]*", cmd):
         return None
+    if re.search(r"lab\.py['\"]?[\s,]+['\"]?decide\b", cmd):
+        return "Run scripts/lab.py decide as a plain command of its own (python scripts/lab.py decide ...), not wrapped, chained or scripted."
     if re.search(r"\bLAB_(CARD|KIND|COMMIT|QUESTION)=", cmd):
         return "LAB_CARD and friends are set only by scripts/lab.py launch. After an owner override use scripts/lab.py launch <card> --override D###."
     for toks, d in segments(cmd, cwd):
+        words = [x.replace("'", "").replace('"', "") for x in toks]
+        i = next((k for k, x in enumerate(words) if not (Path(x).name in WRAP | {"bash", "sh", "zsh", "dash"} or x.startswith("-") or re.fullmatch(r"\d+[smhd]?|[A-Za-z_]\w*=.*", x))), len(words))
+        prog, rest = (words[i], words[i + 1:]) if i < len(words) else ("", [])
+        if (Path(prog).name == "claude" or "/ccd-cli/" in prog) and not (rest and set(rest) <= {"--version", "-v", "--help", "-h"}):
+            return "Starting or resuming a Claude session from a shell sends agent text in as a user prompt, which could pass for the owner's words."
+        if (words[:1] == ["tmux"] and {"send-keys", "send", "paste-buffer", "pasteb"} & set(words)) or (words[:1] == ["screen"] and "stuff" in words):
+            return "Typing into another terminal or session would pass for the owner's own words."
         if toks[:2] == ["git", "stash"] and (len(toks) < 3 or toks[2] not in ("list", "show")):
             return "git stash is not allowed (another agent may be editing this tree). Commit to a branch instead. git stash list and show are fine."
         if (toks[:1] == ["pkill"] and any(re.fullmatch(r"-\w*f\w*", x) for x in toks[1:])) or toks[:1] == ["killall"]:
@@ -680,6 +783,10 @@ def guard_bash(cmd, cwd, tool="Bash"):
     for f, kinds in PROTECTED.items():
         if re.search(rf"(>\s*|tee\s+(-a\s+)?|sed\s+-i[^;&|\n]*|mv\s+\S+\s+|cp\s+\S+\s+)(?!/tmp/)\S*{re.escape(f)}\b", cmd) and not recent_owner(kinds):
             return f"{f} changes only after the owner's decision is logged with his quote (scripts/lab.py decide --rule/--question/--override ... --who owner --quote ...)."
+    if INLINE.search(cmd) and WRITES.search(cmd):
+        for f in list(PROTECTED) + list(APPEND_ONLY):
+            if re.search(rf"{re.escape(f)}\b", cmd) and (f in APPEND_ONLY or not recent_owner(PROTECTED[f])):
+                return f"Inline python that writes {f} is not allowed: it changes only through scripts/lab.py or after the owner's logged decision."
     for t, c0 in [(cmd, cwd)] + [(s, cwd) for s in shell_files(cmd, cwd)]:
         for toks, d in segments(t, c0):
             if not toks or toks[0] in READERS:
@@ -711,12 +818,19 @@ def guard_edit(path):
 
 
 def cmd_guard(a):
+    tool = ""
     try:
         ev = json.loads(sys.stdin.read() or "{}")
         tool, ti = ev.get("tool_name", ""), ev.get("tool_input", {}) or {}
         cwd = ti.get("cwd") or ev.get("cwd") or os.getcwd()
+        if tool in SENDS:
+            for s in sent_texts(ti):
+                append(STATE / "outbound.jsonl", {"t": now().isoformat(timespec="seconds"), "tool": tool, "text": s})
         why = guard_bash(ti.get("command", ""), cwd, tool) if tool in SHELL_TOOLS else guard_edit(ti.get("file_path") or ti.get("notebook_path") or "") if tool in EDIT_TOOLS else None
     except Exception as e:
+        if tool in SENDS:
+            print(f"Blocked by the charter guard (scripts/lab.py): this message could not be logged as agent text ({type(e).__name__}: {e}).", file=sys.stderr)
+            return 2
         print(f"lab guard error (allowed): {type(e).__name__}: {e}", file=sys.stderr)
         return 1
     if why:

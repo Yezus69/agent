@@ -60,8 +60,8 @@ covers why nothing learned, and `CATALOGUE.md` lists all 50 architectures. The l
 - `scripts/lab.py launch` snapshots lack `runs/` (it holds two tracked files, so the link is skipped) and the `extern/sm64-port`
   submodule. Card commands must name `runs/` paths absolutely; `scripts/landings.py` reads the meshes from the main checkout.
   Fixing the launcher needs the owner's decision (`scripts/lab.py` is protected).
-- `scripts/lab.py`'s prompt log counts cross-session messages and session-start briefs as the owner's words, and drops his
-  words when a system notice precedes them (10-25). Fixing it needs his decision; meanwhile his terminal (D015, D016) is reliable.
+- Owner quotes are checked against Claude Code's transcripts (origin human), not the prompt log (D017, R036). Not yet attacked:
+  terminal spoofing and guard bypass (both red-team lenses were stopped). A deliberate agent can still forge files; say so.
 - Real-time replay logs the chosen pads, not the acknowledged ones; real-time learning needs acks or a delay model.
 - Every result before 10-02 rests on documents only; the raw data is gone.
 - `couch/tests/test_adapter_sm64.py::test_close_quits_and_releases_lease` fails only inside the full suite (passes 5/5
