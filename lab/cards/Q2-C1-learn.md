@@ -60,8 +60,8 @@ left to C0' come from R041-R046.
   (R044, R046), the revised scene rule (scene just left counts as visited), lives from R041's Sol-labelled head.
 - **Frontier and size** (R045): the painting room, reached by 8 of 32 f5_sol reads (2 before the first death), so the
   any-arrival form with per-life rates; 80 reads per arm (Q2's table at 0.25; simulated joint power 0.89).
-- **H5** (Q2-C0f-h5): see its result before launch; if 16 bodies per real-time process fail, the reads use 12 per process with
-  seeds 31001-31007.
+- **H5** (R047): through climb at 2 x 16 real-time bodies, cap_99 at most 73.8 ms and fleet p99 at most 77.7 ms from minute 2,
+  held at most 0.83 percent in a minute, so the reads use 16 bodies per process.
 
 ## Training (lock-step; the protocol forbids reading the result here)
 
