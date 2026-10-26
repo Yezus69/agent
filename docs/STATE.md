@@ -8,25 +8,24 @@ covers why nothing learned, and `CATALOGUE.md` lists all 50 architectures. The l
 
 - No learned policy has taken a star. Learning from own experience worked only for frequent, self-sensed events (R001-R010).
   Every precise act at the Chain Chomp post came from authored code (R012, R013).
-- Charter ratified 10-25 (D011). **Q1 was superseded by the owner at 19:09 (D014)**; the progress question replaces it once
-  red-teamed. The landing-skill C2a plan was dropped and not launched.
+- Charter ratified 10-25 (D011). **Q1 was superseded by the owner at 19:09 (D014).** Its replacement **Q2** (rung B1, proposed,
+  red-teamed by four lenses) asks whether, from power-on, a learner paid by its own sensed level changes and deaths takes the
+  agent further into the game than its frozen parent and a shuffled twin. Its C0' instruments run while it is proposed.
+- **f5_dyn cannot be Q2's parent or frozen arm (R034, CI).** Its pointer was distilled from Sol answers asked under the 10-16
+  per-star objective line, and thinker off its castle entries are mostly the drowning warp (1 of 24 bodies before the first
+  death, 11 at any time). The parent's goal source (f5_sol or f5_free) is the owner's choice.
 - Carried over from Q1's C0 and C2a setup (R030-R033, D013):
   - `scripts/landings.py`: raised landings per jump 0.038 in the pilot, by site 0.083 (castle painting room), 0.024 (BoB lift
     pit), 0.001 (castle grounds). Its online `Stream` equals it (350/350).
-  - `f5_dyn` restored as `couch/agent/hands.py`, matching the audit: castle 7/12, course 4/12 in 20 min, H5 met. 16 bodies per
-    process meet H5 on the live path. `jepa_v2` never leaves the castle grounds (R031).
+  - `f5_dyn` restored as `couch/agent/hands.py`, matching the audit: castle 7/12, course 4/12 in 20 min, H5 met (R032; a
+    reference read only, R034). 16 bodies per process meet H5 on the live path. `jepa_v2` never leaves the castle grounds (R031).
   - `couch/agent/land.py`: an oracle-paid head on Dyn's imagined chunks that biases the planner (`--oracle`, diagnostic).
   - Lock-step runs about 43 game body-hours per wall-hour at 16 bodies per process.
   - **Site drifts with play time.** After 13-69 game-minutes some bodies reach the courtyard and land on its walkways about
     100 times each. Both learning arms hit 7-10x the frozen rate, the shuffled one higher. Read progress only on frozen
     checkpoints of fixed length from power-on.
-- **What a progress learner on `hands.py` would need** (judgement, untested):
-  - A decision on the progress horizon. The pointer's goal (5.3 per body-minute) is one; a 2-s chunk head cannot credit a route.
-  - Its own events from pixels (H1): fades (`Hud.read` dark, at every door, painting, death and exit), camera cuts, and HUD
-    lives. Old stores' death bits were admitted by telemetry (PROVENANCE).
-  - A new-place event (a fade, then tokens far from this life's scenes, no lives drop) is general (H6) and harder to farm
-    than appearance novelty (R019).
-  - Scoring by `drive.py`'s Route stages (deaths fixed, fa974eb). A game restart (3 in 43 body-hours) means a new power-on.
+- The progress learner's design (goal head with SARSA over a life, chunk head, own arrival and death senses, Route stages
+  for evaluation only) is in `lab/QUESTION.md`.
 
 ## What exists and is measured (use it; do not rebuild it)
 
