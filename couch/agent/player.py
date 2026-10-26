@@ -2,6 +2,7 @@ import collections
 import json
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
@@ -608,3 +609,214 @@ class Commander(Player):
 
     def stats(self):
         return super().stats() | {"goal_commands": self.commands, "goal_invalid": self.invalid}
+
+
+BASE = "You are the player of a video game. Read the user's message and the images, then answer only with the requested JSON. Never run commands, never read or write files."
+EDGES = ("left", "right", "top", "bottom")
+HANDS = ("You play this game yourself, the way a person does on a couch: you watch the screen, remember what happened when you tried things, work out what "
+         "the game wants and go and do it. Several of your bodies play the same game in parallel from the same power-on and share the NOTEBOOK above, your own "
+         "memory of this game, written by you from your own play. Use everything you already know about games like this. You are shown 4 frames of THIS body in "
+         "time order: 15 s ago, 10 s ago, 5 s ago and NOW (the last image), each the screen upscaled 2x. You never press buttons. Your hands are a fast "
+         "controller that chooses every button press 10 times a second by itself, never waits for you, and learns from its own tries. Give it a target. kind "
+         "point: x and y, a point on the LAST image where the feet of the character you control should stand next, 2-10 s of play away on the way to the "
+         "objective, in pixels of the ORIGINAL frame (half the position in the image you see; origin top left, x right, y down). kind edge: the place to go is "
+         "not on screen; edge names the screen edge toward it, the body heads that way for up to 10 s, and you are asked again at once. target: what is at the "
+         "point, in a few words. tries: how many attempts (1-5) the hands make at reaching the point; give several when it is hard to reach and worth "
+         "practising. A try ends when the feet stand still on the point (success), when the body stops near it without getting there (stalled), after 20 s "
+         "(gave up), at a death (died), or when the point leaves the view (lost); the next try starts from wherever the body is. buttons: buttons the hands "
+         "should try more often on the way, for example A when the point is up on a ledge; the hands still choose every press and may press any button; "
+         "normally none. Your answer reaches the hands about {lat} s after the NOW frame; meanwhile the hands carry your point along as the picture moves. If "
+         "the point leaves the view before your answer arrives, it becomes an edge toward where it left, or is lost; if the screen fades, the camera cuts to "
+         "another view, or the game restarts after the NOW frame, your answer is dropped; if the feet already stand on the point, no try is made. A try in "
+         "progress always finishes before your next answer is used. Between your answers the body follows the hands' own reflex goals and keeps moving. The "
+         "hands do not avoid enemies, hazards, drops or water; they learn that only from their own deaths. Under LAST DECISIONS are your recent answers for "
+         "this body and the hands' report on each try. You are asked again when the body starts the last try of your answer, or at once after an edge, at "
+         "most once every 12 s. worked: whether your last answer for this body did what you expected (yes, no, partly, unclear), judged from the frames and "
+         "the reports. where: where the body is now, in a few words. expect: what the screen will show when it works. note: a sentence ONLY when you learned "
+         "something durable about this game worth keeping in the NOTEBOOK (where a place leads, what a button does, a hazard, what worked), else an empty "
+         "string. keep_frame: true when the NOW frame shows a place or thing worth remembering with the note. Answer JSON only.")
+
+
+def hands_schema(buttons):
+    return {"type": "object", "properties": {"worked": {"type": "string", "enum": ["yes", "no", "partly", "unclear"]}, "where": {"type": "string"},
+                                            "kind": {"type": "string", "enum": ["point", "edge"]}, "x": {"type": "integer"}, "y": {"type": "integer"},
+                                            "edge": {"type": "string", "enum": ["none"] + list(EDGES)}, "target": {"type": "string"},
+                                            "buttons": {"type": "array", "items": {"type": "string", "enum": list(buttons)}}, "tries": {"type": "integer"},
+                                            "expect": {"type": "string"}, "note": {"type": "string"}, "keep_frame": {"type": "boolean"}},
+            "required": ["worked", "where", "kind", "x", "y", "edge", "target", "buttons", "tries", "expect", "note", "keep_frame"], "additionalProperties": False}
+
+
+def reflect_text(brief, book, fresh, decisions, rows, n, hz=10.0):
+    notes = "".join(f"- body {r['env']}, {round(r['t'] / hz)} s: {r['note']}\n" for r in fresh[-80:])
+    recent = "".join(f"- body {i}, at {d['where']}: {d['what']}; expected: {d['expect']}; hands: {'; '.join(d['reports']) or 'nothing yet'}\n" for i, ds in enumerate(decisions) for d in list(ds)[-2:])
+    tried = book.ledger.text(30)
+    return (f"{brief}\n\nCURRENT NOTEBOOK:\n{book.text or '(empty)'}\n\nNEW NOTES SINCE THE LAST REWRITE:\n{notes}\nRECENT DECISIONS AND OUTCOMES:\n{recent or '- none\n'}\n"
+            + (f"YOUR ATTEMPTS SO FAR (all bodies; tries and outcomes of each intent; let FAILED, WORKED and the assignments follow them):\n{tried}\n" if tried else "")
+            + (f"KEPT FRAMES: {len(rows)} on the sheet, numbered.\n\n" if rows else "KEPT FRAMES: none.\n\n") + REFLECT.replace("{n}", str(n)))
+
+
+def jlog(path, row):
+    with open(path, "a") as fh:
+        fh.write(json.dumps(row) + "\n")
+
+
+def parse(a, hw):
+    if not isinstance(a, dict) or a.get("kind") not in ("point", "edge"):
+        return None
+    try:
+        out = {k: str(a.get(k, ""))[:200] for k in ("where", "target", "expect", "note", "worked")} | {"kind": a["kind"], "keep_frame": bool(a.get("keep_frame")),
+               "x": min(hw[1] - 1, max(0, int(a["x"]))), "y": min(hw[0] - 1, max(0, int(a["y"]))), "tries": min(5, max(1, int(a.get("tries") or 1))),
+               "buttons": [str(b) for b in (a.get("buttons") or []) if isinstance(b, str)][:8]}
+    except (KeyError, TypeError, ValueError):
+        return None
+    out["edge"] = a.get("edge") if a.get("edge") in EDGES else None
+    if out["kind"] == "edge" and out["edge"] is None:
+        return None
+    return out
+
+
+class Thinker:
+    def __init__(self, s2, brief, n, buttons, book, run, hw=(240, 320), read=False, hz=10.0, reflect=600.0, effort="medium", model="gpt-6.1-sol", wait=60.0, cap=None, meter_every=60.0):
+        self.s2, self.brief, self.n, self.buttons, self.book, self.hw, self.read, self.hz = s2, brief, n, list(buttons), book, hw, read, hz
+        self.every, self.effort, self.model, self.wait, self.cap, self.meter_every = reflect, effort, model, wait, cap, meter_every
+        self.dir = Path(run) / "two"
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.schema = hands_schema(self.buttons)
+        self.last, self.notices = [collections.deque(maxlen=3) for _ in range(n)], [[] for _ in range(n)]
+        self.fut, self.asked, self.capped, self.halt = [None] * n, np.full(n, -10 ** 9), False, False
+        self.disk, self.counts, self.ages, self.secs = ThreadPoolExecutor(1), collections.Counter(), collections.deque(maxlen=4000), collections.deque(maxlen=200)
+        self.reflecting, self.reflected, self.reflections, self.did, self.meterer = None, time.time(), 0, 0, None
+        self.weekly = s2.weekly
+
+    def start(self):
+        if self.meterer is None:
+            self.meterer = threading.Thread(target=self.meters, daemon=True)
+            self.meterer.start()
+
+    def meters(self):
+        while not self.halt:
+            end = time.time() + self.meter_every
+            while not self.halt and time.time() < end:
+                time.sleep(0.2)
+            if self.halt:
+                return
+            w = self.s2.meter()
+            self.disk.submit(jlog, self.dir / "meter.jsonl", {"time": round(time.time(), 1), "weekly": w})
+            if w is not None:
+                self.weekly = w
+
+    def lat(self):
+        return int(np.clip(np.median(self.secs), 3, 15)) if self.secs else 10
+
+    def text(self, i, t, running=None):
+        book = self.book
+        head = f"{self.brief}\n\nNOTEBOOK (your own, shared by all your bodies):\n{book.text or '(empty: you have just started this game)'}\n\n"
+        notes = "RECENT NOTES from your bodies, not yet merged into the notebook (oldest first):\n" + ("".join(f"- body {r['env']}, {round((t - r['t']) / self.hz)} s ago: {r['note']}\n" for r in book.recent()[-15:]) or "- none yet\n") + "\n"
+        tried = book.ledger.text()
+        notes += ("YOUR ATTEMPTS SO FAR (all bodies, this game; targets your bodies tried and how it went):\n" + tried + "\n") if tried else ""
+        last = "LAST DECISIONS for this body (oldest first):\n" + ("".join(f"- {round((t - d['t']) / self.hz)} s ago, at {d['where']}: {d['what']}; expected: {d['expect']}; hands: {'; '.join(d['reports']) or 'nothing yet'}\n" for d in self.last[i]) or "- none yet\n")
+        last += "".join(f"- {x}\n" for x in self.notices[i]) + (f"NOW: {running}.\n" if running else "")
+        goal = book.assign[i] if i < len(book.assign) and book.assign[i] else "none assigned yet: follow the notebook's OBJECTIVES"
+        return (head + notes + last + f"\nYou are body {i} of {self.n}. Game time for this body: {round(t / self.hz)} s since power-on. OBJECTIVE FOR THIS BODY (from your last notebook rewrite): {goal}\n\n"
+                + HANDS.format(lat=self.lat()))
+
+    def ask(self, i, t, frames, running=None):
+        text, key = self.text(i, t, running), f"play:{i}:{t}"
+        self.notices[i] = []
+        self.disk.submit(jlog, self.dir / "prompts.jsonl", {"key": key, "t": int(t), "body": int(i), "text": text})
+        self.fut[i], self.asked[i] = (int(t), frames[-1], time.time(), self.s2.ask(text, list(frames), schema=self.schema, effort=self.effort, key=key, scale=2, model=self.model, cap=self.cap, timeout=self.wait)), t
+        self.counts["asked"] += 1
+
+    def describe(self, a):
+        if a["kind"] == "edge":
+            return f"head toward the {a['edge']} edge"
+        return f"point at '{a['target']}' ({a['x']}, {a['y']}), {a['tries']} {'try' if a['tries'] == 1 else 'tries'}" + (f", buttons {'+'.join(a['buttons'])}" if a["buttons"] else "")
+
+    def report(self, i, what, did=None):
+        d = next((d for d in reversed(self.last[i]) if did is None or d["did"] == did), None)
+        if d is None:
+            self.notices[i].append(what)
+        else:
+            d["reports"].append(what)
+
+    def __call__(self, t):
+        out = []
+        for i in range(self.n):
+            f = self.fut[i]
+            if f is None or not f[3].done():
+                continue
+            self.fut[i] = None
+            try:
+                raw = f[3].result()
+            except Exception:
+                raw = None
+            a = parse(raw, self.hw)
+            self.ages.append(t - f[0])
+            self.secs.append(time.time() - f[2])
+            self.counts["answered" if a else "failed"] += 1
+            if a is None:
+                self.notices[i].append("your previous answer did not arrive")
+            else:
+                self.did += 1
+                a |= {"did": self.did, "asked": f[0], "landed": int(t)}
+                self.last[i].append({"did": self.did, "t": f[0], "where": a["where"], "what": self.describe(a), "expect": a["expect"], "reports": []})
+                if not self.read and a["note"]:
+                    self.disk.submit(self.book.note, i, f[0], a["note"], f[1] if a["keep_frame"] else None)
+            self.disk.submit(jlog, self.dir / "answers.jsonl", {"body": int(i), "asked": f[0], "landed": int(t), "secs": round(self.secs[-1], 2), "answer": raw, "did": a["did"] if a else None})
+            out.append((i, f[0], a))
+        w = self.s2.weekly if self.s2.weekly is not None else self.weekly
+        if self.cap is not None and w is not None and w >= self.cap and not self.capped:
+            self.capped = True
+            self.disk.submit(jlog, self.dir / "meter.jsonl", {"time": round(time.time(), 1), "weekly": w, "stop": "cap", "t": int(t)})
+        if not self.read:
+            self.reflect()
+        return out
+
+    def tried(self, phrase, kind, secs=0.0):
+        if not self.read and phrase:
+            self.disk.submit(self.book.ledger.event, phrase, kind, secs)
+
+    def reflect(self):
+        if self.reflecting is not None:
+            if self.reflecting.is_alive():
+                return
+            self.reflecting = None
+        if not ((time.time() - self.reflected >= self.every and self.book.recent()) or len(self.book.recent()) >= 60):
+            return
+        self.reflected = time.time()
+        self.reflecting = threading.Thread(target=self.rewrite, args=([list(d) for d in self.last],), daemon=True)
+        self.reflecting.start()
+
+    def rewrite(self, decisions):
+        book = self.book
+        fresh = book.recent()
+        sheet, rows = book.sheet()
+        text = reflect_text(self.brief, book, fresh, decisions, rows, self.n, self.hz)
+        self.disk.submit(book.ledger.save)
+        key = f"reflect:{self.reflections}"
+        try:
+            a = self.s2.ask(text, [sheet] if sheet is not None else [], schema=REFLECTED, effort=self.effort, key=key, scale=1, model=self.model, cap=self.cap, timeout=300.0).result(330)
+        except Exception:
+            a = None
+        ok = isinstance(a, dict) and isinstance(a.get("notebook"), str) and a["notebook"].strip() and len(a["notebook"].split()) <= 1400
+        if ok:
+            book.rewrite(a["notebook"], [k for k in (a.get("keep") or []) if isinstance(k, int)], rows, len(fresh), [str(x)[:160] for x in (a.get("assign") or [])][:self.n])
+            self.reflections += 1
+        self.disk.submit(jlog, self.dir / "reflections.jsonl", {"time": round(time.time(), 1), "key": key, "ok": bool(ok), "notes": len(fresh), "frames": len(rows), "answer": a})
+
+    def stats(self):
+        c, self.counts = self.counts, collections.Counter()
+        ages = np.array(self.ages) if self.ages else np.zeros(1)
+        return {"th_" + k: v for k, v in c.items()} | {"th_age_p50": float(np.percentile(ages, 50)), "th_age_p90": float(np.percentile(ages, 90)), "th_inflight": sum(f is not None for f in self.fut),
+                                                       "th_capped": self.capped, "th_weekly": self.weekly, "th_reflections": self.reflections, "th_lat": self.lat()} | self.s2.stats()
+
+    def stop(self):
+        self.halt = True
+        if self.meterer is not None:
+            self.meterer.join(5)
+        if self.reflecting is not None:
+            self.reflecting.join(60)
+        if not self.read:
+            self.disk.submit(self.book.ledger.save)
+        self.disk.shutdown(wait=True)
+        self.s2.close()

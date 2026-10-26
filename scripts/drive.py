@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("KMP_BLOCKTIME", "0")
 HEADS = "/home/yezus/agent/runs/motor/labels"
-BASE = "You are the player of a video game. Read the user's message and the images, then answer only with the requested JSON. Never run commands, never read or write files."
+CAMERA = ("C_LEFT", "C_RIGHT", "C_UP", "C_DOWN")
 
 
 class Route:
@@ -121,7 +121,7 @@ class Hud:
 def learn(a, env, run, cfg, buttons):
     from couch.agent.motor import Flow, Foot, Store
     from couch.agent.play import Keys, Library, Plan, live
-    from couch.agent.player import Commander, Notebook
+    from couch.agent.player import BASE, Commander, Notebook
     from couch.agent.replay import Tokens
     from couch.agent.s2 import S2, Local
     dev, s2, route, judge = torch.device(a.device), None, Route(run, a.envs), None
@@ -135,7 +135,7 @@ def learn(a, env, run, cfg, buttons):
         stub, own = a.learner in ("stub", "random"), run / "learner.pt"
         mod = importlib.import_module("couch.agent.stub_learner" if stub else a.learner_module)
         takes = inspect.signature(mod.load).parameters
-        kw = ({"plan_hz": a.stub_plan} if stub else {}) | ({"train_device": a.learner_dev} if a.learner_dev else {}) | {k: v for k, v in (("seed", a.seed), ("learn", not a.frozen), ("eps", a.eps), ("goals", a.goals or None), ("run", str(run)), ("brief", cfg["brief"].strip()), ("shuffle", bool(a.shuffle)), ("counters", cfg.get("counters")), ("hud_cols", HUD_COLS)) if k in takes}
+        kw = ({"plan_hz": a.stub_plan} if stub else {}) | ({"train_device": a.learner_dev} if a.learner_dev else {}) | {k: v for k, v in (("seed", a.seed), ("learn", not a.frozen), ("eps", a.eps), ("goals", a.goals or None), ("run", str(run)), ("brief", cfg["brief"].strip()), ("shuffle", bool(a.shuffle)), ("counters", cfg.get("counters")), ("hud_cols", HUD_COLS), ("buttons", buttons), ("camera", CAMERA), ("points", a.points), ("notebook", a.notebook or None)) if k in takes}
         agent = mod.load(str(own) if a.resume and own.exists() else a.learner, n=a.envs, factors=env.factors, device=dev, **kw)
         if a.oracle != "off":
             import landings
@@ -221,7 +221,8 @@ def main():
     ap.add_argument("--tier", default="", help="Codex serviceTier for play calls ('priority' answers faster at a higher usage rate)")
     ap.add_argument("--inflight", type=int, default=4, help="at most this many thinker turns in flight per model lane")
     ap.add_argument("--lanes", default="", help="comma-separated Codex models that play, body i on lane i mod len (each model has its own concurrency limit); empty = --model")
-    ap.add_argument("--notebook", default="", help="continue from this notebook directory (default <run>/notebook)")
+    ap.add_argument("--notebook", default="", help="continue from this notebook directory (default <run>/notebook); couch.agent.two: the notebook a run starts from (default the checkpoint's own)")
+    ap.add_argument("--points", type=float, default=0.0, help="couch.agent.two with --goals think: the card's Codex points; the thinker stops, and the run ends, when the weekly meter reaches its value at launch plus these points")
     ap.add_argument("--reflect", type=float, default=600.0, help="seconds between notebook rewrites")
     ap.add_argument("--weekly", type=int, default=95, help="the first model plays until the Codex weekly budget reaches this percent, then the second until 99, then the reflex pointer")
     ap.add_argument("--model", default="gpt-6.1-sol", help="the Codex model that plays (gpt-6.1-sol or gpt-6-luna); the other is the fallback")
@@ -239,7 +240,7 @@ def main():
     ap.add_argument("--stub-plan", type=float, default=0.0, help="with --learner stub: a background planner thread at this rate (Hz) whose latest plan biases every tick's pad (a harness check that act() never waits on planning)")
     ap.add_argument("--learner-dev", default="", help="the learner's training device, passed to load() as train_device")
     ap.add_argument("--frozen", type=int, default=0, help="1: the learner does not train (evaluation of a frozen checkpoint)")
-    ap.add_argument("--goals", default="", help="the hands' goal source for learner modules that take one: 'free' (uniform over 300 screen cells and 4 edges), 'sol' (gpt-6.1-sol points on the brief, no objective line; stops at +2 weekly points) or a pointer head .pt; required by couch.agent.hands and couch.agent.land")
+    ap.add_argument("--goals", default="", help="the hands' goal source for learner modules that take one: 'free' (uniform over 300 screen cells and 4 edges), 'sol' (gpt-6.1-sol points on the brief, no objective line; stops at +2 weekly points) or a pointer head .pt; required by couch.agent.hands and couch.agent.land; couch.agent.two: 'think' (the thinker sets targets, the checkpoint's reflex head between answers) or 'reflex' (the reflex head only)")
     ap.add_argument("--shuffle", type=int, default=0, help="learner modules that take it (couch.agent.climb): the shuffled-outcome twin, whose pays and deaths are borrowed from random decisions and chunks of its own last 30 game-minutes")
     ap.add_argument("--eps", type=float, default=0.0, help="forced exploration of learner modules that take eps (the Dyn planner commits to a random top-quartile chunk)")
     ap.add_argument("--oracle", default="off", choices=("off", "on", "shuffled"), help="DIAGNOSTIC ONLY (H1 exception, D004/D007): pay the learner's outcome() with telemetry raised landings (scripts/landings.Stream); shuffled permutes them across attempts. Only on cards marked diagnostic: oracle; the weights are quarantined")

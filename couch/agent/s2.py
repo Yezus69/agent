@@ -134,8 +134,10 @@ class S2:
         return p
 
     def ask(self, text, frames=(), thread=None, schema=None, effort=None, key=None, scale=2, model=None, cap=None, timeout=None):
-        paths = [self.image(x, scale) if isinstance(x, np.ndarray) else Path(x) for x in frames]
-        return self.pool.submit(self.call, text, paths, thread, schema, effort, key, model, cap, timeout)
+        return self.pool.submit(self.encoded, text, list(frames), scale, thread, schema, effort, key, model, cap, timeout)
+
+    def encoded(self, text, frames, scale, *rest):
+        return self.call(text, [self.image(x, scale) if isinstance(x, np.ndarray) else Path(x) for x in frames], *rest)
 
     def cooling(self, model=None):
         return time.time() < self.until.get(model or self.model, 0.0)

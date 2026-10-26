@@ -63,7 +63,7 @@ class Chunks:
         out[..., 1:] = g(on) & (g(held) | ((t >= g(at)) & (t < g(at) + g(width))))
         return out
 
-    def gseq(self, b, k, dev, h=H):
+    def gseq(self, b, k, dev, h=H, press=None):
         S, nb, g = max(2, h // self.lo + 1), len(self.factors) - 1, self.gen.get(dev)
         if g is None:
             g = self.gen[dev] = torch.Generator(dev).manual_seed(int(self.rng.integers(2 ** 31)))
@@ -76,7 +76,7 @@ class Chunks:
         cell = torch.where(u(b, k, S) < self.outer, ring[(u(b, k, S) * len(ring)).long().clamp(max=len(ring) - 1)], (u(b, k, S) * self.factors[0]).long().clamp(max=self.factors[0] - 1))
         out = torch.zeros(b, k, h, len(self.factors), dtype=torch.long, device=dev)
         out[..., 0] = cell.gather(-1, seg)
-        on = u(b, k, S, nb) < torch.as_tensor(self.press, dtype=torch.float32, device=dev)
+        on = u(b, k, S, nb) < (torch.as_tensor(self.press, dtype=torch.float32, device=dev) if press is None else torch.as_tensor(press, dtype=torch.float32, device=dev)[:, None, None, :])
         held, at, width = u(b, k, S, nb) < 0.3, (u(b, k, S, nb) * d[..., None]).long(), 1 + (u(b, k, S, nb) * 3).long().clamp(max=2)
         ix = seg[..., None].expand(-1, -1, -1, nb)
         t = (torch.arange(h, device=dev) - start.gather(-1, seg))[..., None]
@@ -311,8 +311,15 @@ class Planner:
             b = self.outcome.choose(idx, futs, d, pred, sup if sup is not None else torch.ones_like(pred[..., 0]), foot3[:, -1], goals)
         eps = np.full(len(idx), self.eps) if eps is None else np.asarray(eps)
         if eps.any():
-            top = d.argsort(-1)[:, :max(1, self.samples // 4)]
-            pick = top[torch.arange(len(idx), device=dev), torch.randint(0, top.shape[1], (len(idx),), device=dev)]
+            if self.score is not None and hasattr(self.score, "plain"):
+                m = self.score.plain(idx, d)
+                k = (m.sum(-1) // 4).clamp(min=1)
+                top = torch.where(m, d, torch.full_like(d, float("inf"))).argsort(-1)[:, :int(k.max())]
+                pick = top[torch.arange(len(idx), device=dev), (torch.rand(len(idx), device=dev) * k).long().clamp(max=top.shape[1] - 1)]
+                self.top = k
+            else:
+                top = d.argsort(-1)[:, :max(1, self.samples // 4)]
+                pick = top[torch.arange(len(idx), device=dev), torch.randint(0, top.shape[1], (len(idx),), device=dev)]
             for j, i in enumerate(idx):
                 if self.left[i] <= 0 and self.rng.random() < eps[j] / self.commit:
                     self.left[i] = self.commit

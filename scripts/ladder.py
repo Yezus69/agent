@@ -7,6 +7,8 @@ import numpy as np
 from landings import telemetry, wall
 
 HZ, STAGES, JUMP_IN = 10.0, {1: "door", 2: "castle", 3: "painting room", 4: "BoB", 5: "lawn"}, 30
+ENTRY, RINGS, VISIT, BAND = (-6525.0, 6431.0), (2000.0, 5000.0), 600, (0.5, 0.4)
+ZONES = ("grounds", "door", "castle", "painting room", "BoB", "BoB 2 km", "BoB 5 km", "lawn")
 
 
 def stage(level, pos):
@@ -15,6 +17,67 @@ def stage(level, pos):
     s = np.where((level == 16) & (np.hypot(x, z + 3155) < 1200), 1, s)
     s = np.where(level == 6, np.where((np.hypot(x + 3122, z + 793) < 1500) | (x < -3000), 3, 2), s)
     return np.where(level == 9, np.where(np.hypot(x - 260, z - 1920) < 600, 5, 4), s)
+
+
+def zone(level, pos, act):
+    level, s, x, z = np.asarray(level), stage(level, pos), pos[..., 0], pos[..., 2]
+    r = np.hypot(x - ENTRY[0], z - ENTRY[1])
+    out = np.where(s == 4, np.where(r < RINGS[0], 4, np.where(r < RINGS[1], 5, 6)), np.where(s == 5, 7, np.where(s > 0, s, np.where(level == 16, 0, -1))))
+    return np.where((np.asarray(act) != 0) & (np.abs(pos).sum(-1) > 0), out, -1)
+
+
+def visits(Z, deaths, k, cap=VISIT):
+    out, start, dead = [], None, set(int(d) for d in deaths)
+    for t, z in enumerate(Z):
+        if start is not None:
+            why = "death" if t in dead else "pass" if z > k else "left" if 0 <= z < k or (z >= 0 and z != k) else "timeout" if t - start >= cap else None
+            if why:
+                out.append((start, t, why))
+                start = t if why == "timeout" else None
+        if start is None and z == k and t not in dead:
+            start = t
+    if start is not None:
+        out.append((start, len(Z), "censored"))
+    return out
+
+
+def q3(runs, hours=None):
+    B, bh = [], 0.0
+    for run in runs:
+        D = telemetry(run)
+        T, m = D["level"].shape
+        rs = resets(run, m)
+        for i in range(m):
+            Z = zone(D["level"][:, i], D["pos"][:, i], D["action"][:, i])
+            hp, act = D["health"][:, i].astype(int), D["action"][:, i].astype(np.int64)
+            deaths = list(np.flatnonzero((hp[:-1] >= 0x100) & (hp[1:] < 0x100) & (act[1:] != 0)) + 1)
+            B.append({"run": str(run), "body": i, "Z": Z, "deaths": deaths, "restarts": rs[i], "T": T, "visits": {k: visits(Z, deaths, k) for k in range(len(ZONES) - 1)}})
+        bh += wall(run, T, m) if hours == "wall" else m * T / HZ / 3600
+    n, out = len(B), {"runs": [str(r) for r in runs], "bodies": len(B), "body_hours": round(bh, 3), "zones": {}, "transitions": {}}
+    for k, name in enumerate(ZONES):
+        first = [int(np.argmax(b["Z"] >= k)) for b in B if (b["Z"] >= k).any()]
+        out["zones"][name] = {"reads": len(first), "share": round(len(first) / n, 4), "seconds_to_first": [round(float(q) / HZ, 1) for q in np.percentile(first, [10, 50, 90])] if first else None}
+    obstacle = None
+    for k in range(len(ZONES) - 1):
+        V = [v for b in B for v in b["visits"][k]]
+        reach = [b for b in B if (b["Z"] == k).any()]
+        passed = [b for b in reach if any(w == "pass" for _, _, w in b["visits"][k])]
+        alive = sum(e - s for s, e, w in V) / HZ
+        back = [(b2[0] - a[1]) / HZ for b in B for a, b2 in zip(b["visits"][k], b["visits"][k][1:]) if a[2] != "pass"]
+        row = {"from": ZONES[k], "to": ZONES[k + 1], "reads_reach": len(reach), "reads_pass": len(passed), "pass_share": round(len(passed) / max(len(reach), 1), 4), "visits": len(V),
+               "passes": sum(w == "pass" for *_, w in V), "deaths": sum(w == "death" for *_, w in V), "timeouts": sum(w == "timeout" for *_, w in V), "left": sum(w == "left" for *_, w in V),
+               "censored": sum(w == "censored" for *_, w in V), "seconds_in_zone": round(alive, 1), "visits_per_body_hour": round(len(V) / max(bh, 1e-9), 2),
+               "passes_per_visit": round(sum(w == "pass" for *_, w in V) / max(len(V), 1), 4), "seconds_back_median": round(float(np.median(back)), 1) if back else None}
+        out["transitions"][f"{k}"] = row
+        if obstacle is None and len(reach) >= BAND[0] * n and len(passed) <= BAND[1] * len(reach):
+            obstacle = k
+    out["obstacle"] = None if obstacle is None else {"transition": obstacle, "from": ZONES[obstacle], "to": ZONES[obstacle + 1]}
+    if obstacle is None:
+        deep = max([k for k, name in enumerate(ZONES) if out["zones"][name]["share"] > BAND[1]], default=0)
+        if deep + 1 < len(ZONES):
+            gaps = [((np.argmax(b["Z"] >= deep + 1) - np.argmax(b["Z"] >= deep)) / HZ if (b["Z"] >= deep + 1).any() else 2400.0) for b in B if (b["Z"] >= deep).any()]
+            out["fallback"] = {"deepest_over_band": ZONES[deep], "next": ZONES[deep + 1], "seconds_to_next": [round(float(q), 1) for q in np.percentile(gaps, [10, 50, 90])] if gaps else None}
+    return out, B
 
 
 def resets(run, n):
@@ -114,7 +177,10 @@ def main():
     p.add_argument("--hours", help="'wall' for body-hours from the run's log.jsonl (real-time fleet); default bodies x ticks / 36000")
     p.add_argument("--out")
     p.add_argument("--sheet", help="a contact sheet of 12 random lives (start, deepest stage, middle, end)")
+    p.add_argument("--q3", help="also write Q3's zones, visits per transition and the obstacle by the band rule to this file")
     a = p.parse_args()
+    if a.q3:
+        Path(a.q3).write_text(json.dumps(q3(a.runs, a.hours)[0], indent=1))
     rows = [score([r], a.hours)[0] for r in a.runs] + ([score(a.runs, a.hours)[0]] if len(a.runs) > 1 else [])
     for S in rows:
         print(json.dumps(S))
