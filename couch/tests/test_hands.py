@@ -1,3 +1,4 @@
+import json
 import numpy as np
 import torch
 
@@ -162,3 +163,83 @@ def test_the_goal_source_must_be_named():
     for bad in (None, "", "head", "/nonexistent/head.pt"):
         with pytest.raises(ValueError):
             hands.goal_source(bad, 2, "cpu")
+
+
+class FakeS2:
+    def __init__(self, weekly=5):
+        from concurrent.futures import Future
+        self.Future, self.weekly, self.max_weekly, self.calls = Future, weekly, 99, []
+
+    def ask(self, text, frames, schema=None, effort=None, key=None, scale=2):
+        f = self.Future()
+        self.calls.append((text, frames, key, f))
+        return f
+
+    def stats(self):
+        return {"s2_weekly": self.weekly}
+
+    def close(self):
+        pass
+
+
+def sol(tmp_path, n=2):
+    s2 = FakeS2()
+    s = hands.Sol(n, tmp_path, "GAME: test\nOBJECTIVE OF THE WHOLE GAME: collect stars.", "cpu", hw=(8, 8), s2=s2)
+    s.tok3 = torch.zeros(n, 3, 15, 20, 64, dtype=torch.int8)
+    return s, s2
+
+
+def feed(s, t):
+    s.see(torch.full((s.n, 8, 8, 3), t % 251, dtype=torch.uint8))
+
+
+def test_sol_asks_with_the_frames_15_10_5_and_0_s_back_and_no_objective_line(tmp_path):
+    s, s2 = sol(tmp_path)
+    idle = np.array([True, True])
+    for t in range(151):
+        feed(s, t)
+        s(t, idle)
+        assert len(s2.calls) == (0 if t < 150 else 2)
+    text, frames, key, _ = s2.calls[0]
+    assert [int(f[0, 0, 0]) for f in frames] == [0, 50, 100, 150] and key == "point:0:150"
+    assert "CURRENT OBJECTIVE" not in text and "toward the brief's objective" in text and text.startswith("GAME: test")
+    assert s.w0 == 5 and s2.max_weekly == 7
+
+
+def test_sol_answers_become_goals_and_edges_and_a_reset_voids_the_answer_in_flight(tmp_path):
+    s, s2 = sol(tmp_path)
+    idle = np.array([False, False])
+    for t in range(151):
+        feed(s, t)
+        s(t, idle)
+    s2.calls[0][3].set_result({"where": "w", "target": "a door", "x": 3, "y": 99, "reach": "walk", "edge": "none"})
+    s2.calls[1][3].set_result({"where": "w", "target": "far", "x": 7, "y": 4, "reach": "offscreen", "edge": "none"})
+    feed(s, 151)
+    out = s(151, idle)
+    assert out[0] == ("goal", 3.0, 7.0, "walk", -1) and out[1] == ("edge", "right")
+    for t in range(152, 271):
+        feed(s, t)
+        s(t, idle)
+    assert len(s2.calls) == 4
+    s.drop(1)
+    s2.calls[3][3].set_result({"where": "w", "target": "t", "x": 1, "y": 1, "reach": "walk", "edge": "none"})
+    feed(s, 271)
+    assert s(271, idle)[1] is None
+    rows = [json.loads(x) for x in open(tmp_path / "sol" / "answers.jsonl")]
+    assert [r["live"] for r in rows] == [True, True, False] and rows[0]["asked"] == 150 and rows[0]["t"] == 151
+
+
+def test_sol_stops_asking_at_two_weekly_points(tmp_path):
+    s, s2 = sol(tmp_path)
+    idle = np.array([True, True])
+    for t in range(151):
+        feed(s, t)
+        s(t, idle)
+    for c in s2.calls:
+        c[3].set_result(None)
+    s2.weekly = 7
+    for t in range(151, 400):
+        feed(s, t)
+        s(t, idle)
+    assert len(s2.calls) == 2 and s.stopped
+    assert json.loads(open(tmp_path / "sol" / "answers.jsonl").read().splitlines()[-1])["stop"] == "weekly"

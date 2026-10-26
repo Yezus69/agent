@@ -7,18 +7,87 @@ adapter:
   probe_fixup: {confirm: A, after: [START, C_UP]}
 avatar: Mario, the small man in a red cap and red shirt with blue overalls
 brief: |
-  GAME: Super Mario 64 (Nintendo 64), a third-person 3D platformer.
-  OBJECTIVE OF THE WHOLE GAME: collect Power Stars. The star counter at the top right of the screen counts them; every
-  distinct star counts once. Stars open doors; enough stars lead to the last Bowser, and beating him wins the game.
-  STRUCTURE (from the game's manual): the game starts outside Peach's castle. Courses are entered from inside the castle;
-  each course has several stars, one for 100 coins in a single visit and one for its 8 red coins. Taking a star or losing
-  all health returns Mario to the castle.
-  CONTROLS: stick moves Mario relative to the camera. A jumps (and advances text and confirms menus); B punches, grabs and
-  throws; Z crouches (Z in the air = ground pound). C_LEFT / C_RIGHT rotate the camera, C_UP enters a look-around view
-  (A resumes play), C_DOWN pulls the camera back. START pauses and resumes; on the title screen and the file select,
-  START (or A) starts the game.
-  HUD: top left, Mario's head and the lives count; top middle, a coin count (only inside a course); top right, the star
-  count. A round POWER meter (health, eight slices) appears at the top centre when Mario is hurt or under water.
+  GAME: Super Mario 64 (Nintendo 64), a third-person 3D platformer. You play Mario, the small man in a red cap and red shirt with blue overalls.
+  OBJECTIVE OF THE WHOLE GAME: collect Power Stars. Bowser has stolen the castle's 120 stars and hidden them in worlds inside its paintings and walls.
+  The star counter at the top right counts the stars you hold; every distinct star counts once, and taking a star again does not raise it. Stars open
+  sealed doors in the castle. Enough stars lead to Bowser; beating him in his last fight wins the game.
+  STRUCTURE (from the manual and the game's own screens):
+  - The game starts on the grounds outside Princess Peach's castle. The castle has several floors and many rooms, and most worlds are entered from inside it.
+  - Most worlds are inside paintings on the castle walls: jump into a painting to enter its world. A few are entered in other ways.
+  - There are 15 main courses. Each holds six stars, plus a seventh for 100 coins in one visit. The other stars are in hidden courses and secret places of
+    the castle. Bowser waits in three stages of his own; beating him in the first two gives a key, and keys open locked doors.
+  - Entering a main course shows a star-select screen: the course's name, the stars already taken there, and the name of one star to go for. The names
+    are hints. Some stars and enemies appear only while their star is selected. A starts the course.
+  - Doors open when Mario walks into them. A door marked with a star and a number opens only when you hold at least that many stars; the game says so if
+    you try earlier.
+  - Taking a star in a course, or losing a life there, ends the visit and returns Mario to the castle. Leaving a course resets it: its coins and enemies
+    come back. After each star the game asks whether to save; saving keeps the stars on the save file.
+  CONTROLS (stick, A, B, Z, START, four C buttons, R; L and the D-pad are not used):
+  - Stick: moves Mario relative to the camera (up = away from the camera). A slight tilt walks or tiptoes quietly, which some enemies do not hear; a full
+    tilt runs.
+  - A: jump; hold it longer to jump higher. A also advances text and confirms menus.
+  - B: punch (press it three times for punch, punch, kick), read a sign or talk, pick up, and throw what Mario holds. In the air B is a jump kick; while
+    running fast it is a dive (A or B gets up).
+  - Z: crouch; with the stick, crawl; held on a slope, slide down it. Z in the air is a ground pound.
+  - Camera: C_LEFT / C_RIGHT rotate it around Mario; C_UP looks around through Mario's eyes (the stick looks, A resumes play); C_DOWN pulls it back;
+    R switches between Lakitu's camera and Mario's camera directly behind him. A buzz means the camera cannot turn further.
+  - START pauses; the pause screen shows the course's coins and stars and offers to exit the course. On the title and file-select screens START or A
+    starts the game.
+  MOVES:
+  - Double jump: jump again just as Mario lands from a running jump. Triple jump: run fast and jump three times in a row with good timing; the third is
+    very high.
+  - Long jump: while running, press Z, then A: a long, low jump.
+  - Backward somersault: stand still, hold Z, press A: a high jump backward. Side somersault: run, push the stick sharply the opposite way and press A: a
+    high sideways flip.
+  - Wall kick: jump at a wall and press A again just as Mario touches it to bounce off higher; push the stick the way you want to go. Wall kicks chain
+    between facing walls.
+  - Ground pound: Z in the air. Mario drops straight down hard: it breaks some blocks, presses switches, hurts enemies below, and lessens the damage of a
+    long fall if done just before landing.
+  - Slide kick: while running, press Z, then B. Sweep kick: crouch, then B.
+  - Climb: jump at a tree, pole or pillar to grab it; stick up and down climbs, left and right circles around it, A jumps off backward; at the top push up
+    for a handstand.
+  - Ledges: Mario grabs an edge he jumps at, or one he walks slowly off, and hangs from it; stick up or A climbs up, Z or the stick toward his back lets go.
+  - Wire-mesh ceilings: jump up to one and hold A to hang from it and move along; let go of A to drop.
+  - Swim: tap A for strokes (well-timed taps are faster), hold A for a slow, steady kick; push the stick up to dive, pull it down to rise; at the surface
+    near an edge, hold the stick down and press A to jump out. Doors under water cannot be opened.
+  - Slides: push the stick forward to go faster, pull it back to slow down.
+  HUD: top left, Mario's head and the lives count; top middle, the coin count (inside a course only); top right, the star count. The round POWER meter
+  (health, eight wedges, blue when nearly full, then green, yellow, red) appears at the top centre when Mario is hurt, recovering or under water. Taking a
+  red coin briefly shows its number, 1 to 8.
+  HEALTH AND LIVES:
+  - An enemy, fire or a hazard takes one or more wedges; a long fall takes several; lava takes three and throws Mario into the air. Without his cap Mario
+    takes more damage; a lost cap stays in the course where it was lost. At zero wedges Mario loses a life.
+  - Falling into a bottomless pit or sinking into deep quicksand loses a life at once.
+  - Under water the POWER meter also counts air: it drains while Mario is under and refills while he swims at the surface; air bubbles and coins help.
+  - Coins refill the meter: yellow one wedge, red two, blue five. A spinning heart refills it as Mario runs through it, more the faster he goes.
+  - A green 1-Up mushroom gives a life. When the last life is lost the game is over and returns to the title screen; stars saved on the file are kept.
+  ITEMS AND OBJECTS:
+  - Coins: yellow (1), red (2; eight in each main course and in some hidden courses, and taking all eight makes a star appear at its star marker, a
+    shadowy outline of a star), blue (5; a ground pound on a blue coin block makes them appear for a short time). Defeated enemies often leave coins.
+    100 coins in one visit to a main course make a star appear. In some courses, passing through a ring of coins or finding a secret spot shows a red
+    number; five of them make a secret star appear.
+  - Yellow ! blocks break when Mario hits them from below or attacks them, and hold coins, a 1-Up, a Koopa shell or a star.
+  - Cap blocks: red holds the Wing Cap, green the Metal Cap, blue the Vanish Cap. They are see-through until their colour's switch is pressed in that
+    cap's hidden course; after that they are solid everywhere. A cap lasts a short time.
+  - Wing Cap: a triple jump (or a cannon shot) takes off; pull the stick back to climb, push it forward to dive, Z to land.
+  - Metal Cap: enemies and fire cannot hurt Mario, he needs no air, and he sinks and walks under water instead of swimming.
+  - Vanish Cap: Mario turns see-through; enemies miss him and he passes through some walls and wire mesh.
+  - Koopa shell: jump on one to ride it over ground, water and lava, knocking enemies away; A jumps, Z gets off.
+  - Cannons: friendly pink Bob-ombs open the cannons in their course. Walk into an open cannon to get in, aim with the stick, press A to fire.
+  - Signs and characters: stop in front, face them and press B to read or talk; A or B scrolls the text. Many give tips.
+  - Many platforms move, tilt, sink, rotate or fall when stood on; some switches change the level when pressed.
+  ENEMIES (kinds and how they behave in general; touching most of them hurts):
+  - Most small enemies are beaten by jumping on them, punching or kicking them, or a ground pound; many leave a coin.
+  - Goombas (walking brown mushrooms) wander and charge when they see Mario.
+  - Bob-ombs (black walking bombs with a fuse) chase Mario, flash and explode; one can be picked up with B and thrown before it goes off. Pink Bob-ombs
+    are friendly.
+  - Koopa Troopas (turtles): a hit knocks one out of its shell, which Mario can then ride.
+  - Boos (ghosts) turn see-through and cannot be hit while Mario faces them, and close in when he looks away.
+  - Thwomps (stone blocks with faces) rise and slam down; Whomps (stone slabs with faces) fall flat onto Mario.
+  - Piranha Plants sleep in place; noise wakes them and they bite and spit fire.
+  - Bullets, fireballs, flames, rolling and falling objects, strong wind and electricity also hurt.
+  - Big enemies and bosses take more than one hit, and some cannot be jumped on; how to beat each one is for the player to find out.
+  - Friendly characters never hurt Mario: pink Bob-ombs, the Toads in the castle, and Lakitu, who films Mario as the camera.
 counters:
   stars: objective
   coins: progress

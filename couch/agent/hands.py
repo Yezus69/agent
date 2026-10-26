@@ -5,6 +5,7 @@ import threading
 from pathlib import Path
 
 import numpy as np
+import cv2
 import torch
 
 from couch.agent.motor import Chunks, Dyn, Flow, Foot, Head, Planner, Proposer
@@ -13,6 +14,16 @@ from couch.agent.stub_learner import Point
 
 HEADS = "/home/yezus/agent/runs/motor/labels"
 SIDES = ("left", "right", "top", "bottom")
+POINT = ("You are shown 4 frames of the game in time order: 15 s ago, 10 s ago, 5 s ago and NOW (the last image); each is the screen upscaled 2x. Use the earlier frames "
+         "to work out where the player is and where they came from. Mark ONE point on the LAST image: the place the character the player controls should go next to make "
+         "progress toward the brief's objective (in first person the character is the camera). A controller will steer there and ask you again in 10-30 seconds, so mark the "
+         "next useful place on the way (a door, a path, a bridge, a slope, an object, an opponent), not the final goal if it is out of sight or out of reach. Give the point in "
+         "pixels of the ORIGINAL frame (half of the position in the image you see): origin top left, x to the right, y down. If the next place is not on screen, give a point on "
+         "the screen edge in its direction and set reach to offscreen. Answer JSON: where (where the player is now, a few words), target (a short phrase naming the place), "
+         "x, y, reach (walk: walk or run there; jump: needs a jump; offscreen: not visible), edge (the screen edge toward it if offscreen, else none).")
+POINTED = {"type": "object", "properties": {"where": {"type": "string"}, "target": {"type": "string"}, "x": {"type": "integer"}, "y": {"type": "integer"},
+                                            "reach": {"type": "string", "enum": ["walk", "jump", "offscreen"]}, "edge": {"type": "string", "enum": ["none", "left", "right", "top", "bottom"]}},
+           "required": ["where", "target", "x", "y", "reach", "edge"], "additionalProperties": False}
 
 
 class Free:
@@ -35,6 +46,79 @@ class Free:
         return out
 
 
+def side(a, hw):
+    if a.get("edge") in SIDES:
+        return a["edge"]
+    x, y = a["x"], a["y"]
+    return SIDES[int(np.argmin([x, hw[1] - 1 - x, y, hw[0] - 1 - y]))]
+
+
+class Sol:
+    instant = False
+
+    def __init__(self, n, run, brief, dev, hw=(240, 320), every=120, gap=30, budget=2, model="gpt-6.1-sol", effort="medium", s2=None):
+        from couch.agent.s2 import S2
+        self.n, self.hw, self.every, self.gap, self.effort, self.tok3, self.dir = n, hw, every, gap, effort, None, Path(run) / "sol"
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.s2 = s2 or S2(model=model, effort=effort, workers=n + 2, timeout=120.0, log=str(self.dir / "raw.jsonl"), max_weekly=99)
+        if self.s2.weekly is None:
+            raise RuntimeError("the Codex weekly meter cannot be read")
+        self.w0 = self.s2.weekly
+        self.s2.max_weekly = self.w0 + budget
+        self.text = f"{brief}\n\n{POINT}"
+        self.ring, self.k, self.fill = torch.zeros(151, n, *hw, 3, dtype=torch.uint8, device=dev), 0, np.zeros(n, int)
+        self.asked, self.fut, self.gen, self.stopped = np.full(n, -10 ** 9), [None] * n, np.zeros(n, int), False
+        self.counts = collections.Counter()
+
+    def see(self, frames):
+        self.ring[self.k % 151] = frames
+        self.k += 1
+        self.fill = np.minimum(self.fill + 1, 151)
+
+    def drop(self, i):
+        self.asked[i], self.fill[i], self.gen[i] = -10 ** 9, 1, self.gen[i] + 1
+
+    def ask(self, i, t):
+        if (self.s2.weekly or 0) >= self.s2.max_weekly:
+            if not self.stopped:
+                self.log({"stop": "weekly", "t": int(t), "weekly": self.s2.weekly, "w0": self.w0})
+            self.stopped = True
+            return
+        frames = self.ring[[(self.k - 1 - b) % 151 for b in (150, 100, 50, 0)], i].cpu().numpy()
+        cv2.imwrite(str(self.dir / f"{i:02d}_{t:07d}.jpg"), np.ascontiguousarray(frames[-1][..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 90])
+        tok = hashlib.sha1(self.tok3[i, -1].cpu().numpy().tobytes()).hexdigest()[:16] if self.tok3 is not None else None
+        self.fut[i], self.asked[i] = (int(t), self.gen[i], self.s2.ask(self.text, list(frames), schema=POINTED, effort=self.effort, key=f"point:{i}:{t}", scale=2), tok), t
+        self.counts["asked"] += 1
+
+    def log(self, row):
+        with open(self.dir / "answers.jsonl", "a") as fh:
+            fh.write(json.dumps(row) + "\n")
+
+    def __call__(self, t, idle, free=None):
+        out = [None] * self.n
+        for i in range(self.n):
+            if self.fut[i] is not None and self.fut[i][2].done():
+                t0, g, f, tok = self.fut[i]
+                self.fut[i], a = None, f.result() if f.exception() is None else None
+                ok = isinstance(a, dict) and isinstance(a.get("x"), int) and isinstance(a.get("y"), int)
+                live = bool(g == self.gen[i])
+                self.log({"env": i, "asked": t0, "t": int(t), "tok": tok, "live": live, "weekly": self.s2.weekly, "answer": a})
+                self.counts["answered" if ok else "failed"] += 1
+                if ok and live:
+                    x, y = min(self.hw[1] - 1, max(0, a["x"])), min(self.hw[0] - 1, max(0, a["y"]))
+                    out[i] = ("edge", side(a, self.hw)) if a.get("reach") == "offscreen" else ("goal", float(x), float(y), a.get("reach"), -1)
+            if self.fut[i] is None and self.fill[i] >= 151 and not self.stopped and (t - self.asked[i] >= self.every or (idle[i] and t - self.asked[i] >= self.gap)):
+                self.ask(i, t)
+        return out
+
+    def stats(self):
+        c, self.counts = self.counts, collections.Counter()
+        return {f"sol_{k}": v for k, v in c.items()} | self.s2.stats()
+
+    def stop(self):
+        self.s2.close()
+
+
 class Hands:
     def __init__(self, dyn, foot, flow, pointer, n, factors, device, hw=(240, 320), samples=256, eps=0.0, seed=0):
         self.dyn, self.foot, self.flow, self.n, self.dev, self.hw = dyn, foot, flow, n, torch.device(device), hw
@@ -53,6 +137,8 @@ class Hands:
 
     def see(self, frames):
         self.frames = frames
+        if hasattr(self.pointer, "see"):
+            self.pointer.see(frames)
 
     @torch.no_grad()
     def observe(self, tok, thumb, hud, pad, first):
@@ -132,35 +218,40 @@ class Hands:
         pass
 
     def stop(self):
-        pass
+        if hasattr(self.pointer, "stop"):
+            self.pointer.stop()
 
     def stats(self):
         c = self.counts
         out = {"learner": "hands", "goals": c["goals"], "edges": c["edges"], "arrived": c["arrived"], "cuts": c["cuts"], "planned_share": round(c["planned"] / max(c["ticks"], 1), 4)}
         self.counts = collections.Counter()
-        return out
+        return out | (self.pointer.stats() if hasattr(self.pointer, "stats") else {})
 
 
 def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def goal_source(goals, n, dev, seed=0):
+def goal_source(goals, n, dev, seed=0, run=None, brief=None, hw=(240, 320)):
     if goals == "free":
         return Free(n, seed)
+    if goals == "sol":
+        if run is None or not brief:
+            raise ValueError("goals 'sol' needs the run directory and the brief")
+        return Sol(n, run, brief, dev, hw)
     if not str(goals).endswith(".pt") or not Path(goals).exists():
-        raise ValueError(f"goals must be 'free' or an existing pointer head .pt, got {goals!r}")
+        raise ValueError(f"goals must be 'free', 'sol' or an existing pointer head .pt, got {goals!r}")
     head = Head().to(dev).eval()
     hd = torch.load(goals, map_location=dev, weights_only=False)
     head.load_state_dict(hd.get("state", hd))
     return Proposer(head, n)
 
 
-def load(path, n, factors, device="cuda", goals=None, samples=256, eps=0.0, seed=0, heads=HEADS, hw=(240, 320), **kw):
+def load(path, n, factors, device="cuda", goals=None, samples=256, eps=0.0, seed=0, heads=HEADS, hw=(240, 320), run=None, brief=None, **kw):
     dev = torch.device(device)
     files = [path, f"{heads}/foot/foot_head.pt", f"{heads}/flow/flow_head.pt"] + ([goals] if str(goals).endswith(".pt") else [])
-    print(json.dumps({"hands_loaded": {str(f): sha(f) for f in files}, "goals": str(goals)}), flush=True)
-    pointer = goal_source(goals, n, dev, seed)
+    print(json.dumps({"hands_loaded": {str(f): sha(f) for f in files}, "goals": str(goals)} | ({"brief_sha256": hashlib.sha256(brief.encode()).hexdigest()} if goals == "sol" else {})), flush=True)
+    pointer = goal_source(goals, n, dev, seed, run, brief, hw)
     dyn, foot, flow = Dyn(factors).to(dev).eval(), Foot().to(dev).eval(), Flow(factors).to(dev).eval()
     sd = torch.load(path, map_location=dev, weights_only=False)
     dyn.load_state_dict(grow(dyn.state_dict(), sd.get("dyn", sd)), strict=False)
