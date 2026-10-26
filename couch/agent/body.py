@@ -737,10 +737,17 @@ class Body(hands.Hands):
                     self.w = 1.0 if json.loads(Path(self.yoke).read_text()).get("open") else 0.0
                 except (OSError, ValueError):
                     pass
-            if self.t >= self.next_check:
-                self.next_check += CHECK
-                self.check()
-            time.sleep(0.002 if self.update() else 0.2)
+            try:
+                if self.t >= self.next_check:
+                    self.next_check += CHECK
+                    self.check()
+                busy = self.update()
+            except Exception as e:
+                self.log("learn.jsonl", {"kind": "crash", "t": int(self.t), "error": repr(e)[:500]})
+                if self.dir is not None:
+                    (self.dir.parent / "STOP").touch()
+                raise
+            time.sleep(0.002 if busy else 0.2)
 
     def pool(self, mask):
         with self.block:
@@ -769,7 +776,7 @@ class Body(hands.Hands):
         if n < 4 * BATCH:
             return False
         dev, losses, total = self.tdev, {}, 0.0
-        to = lambda x, dt=torch.float32: torch.as_tensor(np.ascontiguousarray(x), device=dev).to(dt)
+        to = lambda x, dt=torch.float32: torch.as_tensor(np.array(x), device=dev).to(dt)
         v, ok = self.pool(lambda v: np.ones(len(v), bool))
         if self.room("C", len(ok)):
             b = self.batch(v, ok)
@@ -838,7 +845,7 @@ class Body(hands.Hands):
     @torch.no_grad()
     def heldout(self, net, v):
         dev, out = self.tdev, {}
-        to = lambda x, dt=torch.float32: torch.as_tensor(np.ascontiguousarray(x), device=dev).to(dt)
+        to = lambda x, dt=torch.float32: torch.as_tensor(np.array(x), device=dev).to(dt)
         tr, ho = v[~v["held"]], v[v["held"]][-6000:]
         if len(ho) == 0 or len(tr) == 0:
             return out
@@ -873,7 +880,7 @@ class Body(hands.Hands):
     @torch.no_grad()
     def scores(self, net, rows):
         dev = self.tdev
-        to = lambda x, dt=torch.float32: torch.as_tensor(np.ascontiguousarray(x), device=dev).to(dt)
+        to = lambda x, dt=torch.float32: torch.as_tensor(np.array(x), device=dev).to(dt)
         out = {"q": [], "air": [], "r": []}
         for s in range(0, len(rows), 128):
             b = rows[s:s + 128]

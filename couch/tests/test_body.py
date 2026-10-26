@@ -277,6 +277,17 @@ def test_heads_learn_what_the_a_button_does_under_each_command_and_the_shuffled_
     assert g["c_auc_base"] < 0.65 and g["q_auc_base"] < 0.65, g
 
 
+def test_scores_probes_and_heldout_losses_take_a_single_row(tmp_path):
+    a, _ = make(tmp_path, n=8, learn=True, think=False, words=Words(), dev=DEV)
+    synth(a, 400)
+    one = a.data[:a.ndata][a.data[:a.ndata]["held"]][:1]
+    assert a.scores(a.base.eval(), one)["q"].shape == (1, body.K)
+    a.ndata = 1
+    a.data[0] = one[0]
+    a.probe()
+    assert a.heldout(a.base.eval(), a.data[:1]) == {}
+
+
 def test_no_per_candidate_term_survives_without_the_goal_or_the_words():
     torch.manual_seed(0)
     h = body.Heads().eval()
