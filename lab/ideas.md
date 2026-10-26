@@ -17,3 +17,14 @@ when the window closes.
   `gpt-6.1-terra` the same day. Not mid-C0-a: C0-a is the frozen arm's read on Sol (D021). After C0-a, a head-to-head on
   C0-a's own recorded prompts (same frames; answer age, failures, agreement with Sol, sense of place on a looked-at sheet),
   about 1 point; the owner picks the thinker before C1. Prior: Luna as player had no sense of place (FAILED.md); no Terra rows.
+
+- **2026-10-26, owner: two papers.** (1) DITTO (arXiv 2302.03086, Oxford 2023): fit a world model, roll the policy out inside
+  it from expert start states, and reward each step by latent closeness to the expert's trajectory; matches experts on Atari
+  offline. Expert demos are H2-forbidden; the legal form imitates the agent's own successes in imagination. Prior: RSSM "mind"
+  (imagination AC + SIL, 0), imagination of rare events (raised goals p 0.005 vs 2.5% real, 09-28), SIL never imitates what is
+  never paid, Dyn never modelled air, contact or water (R008); the dense latent reward overlaps the hindsight reach head R in
+  Q3-body-learn2. (2) Spiced self-play (arXiv 2606.19370, CoRL 2026): PPO self-play with a sparse goal reward plus a KL penalty
+  (lambda 0.075) toward a behaviour-cloning policy fit to 30 min of human driving; at-fault collisions with human replays 2.1%
+  -> 0.6% after 20B self-play transitions. Human data is H2-forbidden; the legal anchor is a KL toward the thinker's commands
+  or the agent's own earlier policy (prior: D2-D4 parent anchoring kept the castle 23/24, 09-28). Neither changes the running
+  card; read at its verdict.
