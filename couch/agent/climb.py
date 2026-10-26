@@ -214,15 +214,15 @@ class Climb(land.Lander):
             self.dir.mkdir(parents=True, exist_ok=True)
             self.plog = self.dir / "log.jsonl"
         self.tokf = open(self.dir / "tokens.bin", "ab") if self.dir is not None else None
-        self.D = {k: [] for k in ("body", "t", "g", "prop", "next", "A", "died", "trunc", "settled", "k0")}
+        self.D = {k: [] for k in ("body", "t", "g", "prop", "next", "A", "died", "trunc", "settled", "k0", "A0", "died0")}
         self.cur, self.closed, self.fades = [None] * self.n, [collections.deque() for _ in range(self.n)], [collections.deque() for _ in range(self.n)]
         self.recent, self.pool, self.qsteps, self.qloss, self.probes, self.ok = collections.deque(), collections.deque(), 0, 0.0, [], []
         self.counts.update({"decisions": 0, "changed": 0})
         self.marks = [m for m in marks if m * 36000 / self.n > self.t]
         if resume is not None and self.dir is not None and (self.dir / "replay.npz").exists():
             z = np.load(self.dir / "replay.npz")
-            self.D = {k: z[k].tolist() for k in self.D}
-            self.ok = [j for j in range(len(self.D["t"])) if self.D["settled"][j] and not self.D["trunc"][j] and (self.D["died"][j] or self.D["next"][j] >= 0)]
+            self.D = {k: z[k].tolist() if k in z.files else [0] * len(z["t"]) for k in self.D}
+            self.ok = [j for j in range(len(self.D["t"])) if self.D["settled"][j] and not self.D["trunc"][j] and (self.D["died"][j] or self.D["next"][j] >= 0) and self.D["body"][j] % self.held != self.held - 1]
             self.t = int(resume)
             self.tokf.truncate(len(self.D["t"]) * REC)
             self.marks = [m for m in marks if m * 36000 / self.n > self.t]
@@ -255,7 +255,7 @@ class Climb(land.Lander):
         if self.tokf is not None and self.learn:
             self.tokf.write(tok3.cpu().numpy().astype(np.int8).tobytes())
             self.tokf.flush()
-        for k, v in (("body", i), ("t", t), ("g", g), ("prop", prop), ("next", -1), ("A", 0.0), ("died", False), ("trunc", False), ("settled", False), ("k0", -1 if k0 is None else k0)):
+        for k, v in (("body", i), ("t", t), ("g", g), ("prop", prop), ("next", -1), ("A", 0.0), ("died", False), ("trunc", False), ("settled", False), ("k0", -1 if k0 is None else k0), ("A0", 0.0), ("died0", False)):
             self.D[k].append(v)
         self.cur[i] = j
         self.counts["decisions"] += 1
@@ -281,6 +281,7 @@ class Climb(land.Lander):
                     self.fades[i].popleft()
                 ev = [e for e in self.fades[i] if e["a"] < tn]
                 A, died = float(sum(e["paid"] for e in ev)), any(e["kind"] == "death" for e in ev)
+                self.D["A0"][j], self.D["died0"][j] = A, died
                 self.recent.append((self.t, A, died))
                 while self.recent and self.recent[0][0] < self.t - MEMORY:
                     self.recent.popleft()
@@ -289,7 +290,7 @@ class Climb(land.Lander):
                 self.D["A"][j], self.D["died"][j], self.D["trunc"][j], self.D["settled"][j] = A, died, trunc, True
                 self.D["next"][j] = self.cur[i] if self.cur[i] is not None and self.D["t"][self.cur[i]] == tn else next((k for k, _, _ in self.closed[i] if self.D["t"][k] == tn), -1)
                 self.counts["settled"] += 1
-                if not trunc and (died or self.D["next"][j] >= 0):
+                if not trunc and (died or self.D["next"][j] >= 0) and i % self.held != self.held - 1:
                     self.ok.append(j)
                 if A > 0 and len(self.probes) < 8:
                     self.probes.append(j)

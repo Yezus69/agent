@@ -55,9 +55,9 @@ def fake(n=2, shuffle=False):
     c = climb.Climb.__new__(climb.Climb)
     c.n, c.t, c.shuffle, c.rng, c.plog, c.probes, c.ok = n, 0, shuffle, np.random.default_rng(0), None, [], []
     c.sense = climb.Sense(n, 0.1252)
-    c.D = {k: [] for k in ("body", "t", "g", "prop", "next", "A", "died", "trunc", "settled", "k0")}
+    c.D = {k: [] for k in ("body", "t", "g", "prop", "next", "A", "died", "trunc", "settled", "k0", "A0", "died0")}
     c.cur, c.closed, c.fades, c.recent, c.counts = [None] * n, [collections.deque() for _ in range(n)], [collections.deque() for _ in range(n)], collections.deque(), collections.Counter()
-    c.tokf, c.learn, c.logs, c.llock = None, True, [], __import__("threading").Lock()
+    c.tokf, c.learn, c.logs, c.llock, c.held = None, True, [], __import__("threading").Lock(), 4
     return c
 
 
@@ -175,3 +175,23 @@ def test_a_fade_from_the_floor_is_a_death_when_the_count_vanishes_or_resets_but_
         for t, (dk, lv) in enumerate(seq):
             ev += s.step(t, np.array([dk]), np.array([lv]), np.array([A]), np.array([t == 0]))
         assert [e["kind"] for e in ev] == [want]
+
+
+def test_the_75h_auc_ranks_the_drawn_goal_within_its_state_on_held_out_exploration(tmp_path):
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+    import c1auc
+    (tmp_path / "climb").mkdir()
+    q = climb.qhead()
+    with torch.no_grad():
+        q.edge[-1].bias.copy_(torch.tensor([0.0, 0.0, 0.0, 3.0]))
+    torch.save({"q": q.state_dict(), "t": 1000}, tmp_path / "climb" / "ckpt_75h.pt")
+    n = 40
+    g = np.array([303 if j % 2 else 5 for j in range(n)])
+    body = np.array([3 if j < 30 else 0 for j in range(n)])
+    np.savez(tmp_path / "climb" / "replay.npz", body=body, t=np.arange(n) * 10, g=g, prop=np.full(n, 0.00625), settled=np.ones(n, bool), trunc=np.zeros(n, bool),
+             A=np.zeros(n), A0=(g == 303).astype(float), died=np.zeros(n, bool))
+    np.zeros((n, climb.REC), np.int8).tofile(tmp_path / "climb" / "tokens.bin")
+    r = c1auc.arm(tmp_path, 75)
+    assert r["decisions"] == 30 and r["positives"] == 15 and r["auc"] == 1.0

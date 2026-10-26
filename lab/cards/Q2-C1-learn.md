@@ -35,6 +35,7 @@ command: |
   wait $P1
   wait $P2
   test -f ../learn/climb/ckpt_600h.pt && test -f ../control/climb/ckpt_600h.pt || exit 1
+  ~/venvs/gpu/bin/python scripts/c1auc.py ../learn ../control --mark 75 --out ../auc75.json > ../auc75.log 2>&1
   mkdir -p ../reads
   R="--learner-module couch.agent.climb --lives $L --frozen 1 --resume 0 --point 0 --judge none --sol-audit 0 --film 4 --gpus 2 --envs 16 --rt 1 --minutes 20"
   go() { ~/venvs/gpu/bin/python scripts/drive.py --run ../reads/$1 --learner $2 $R --device $3 --seed $4 > ../reads/$1.log 2>&1; }
@@ -66,7 +67,12 @@ left to C0' come from R041-R046.
 ## Training (lock-step; the protocol forbids reading the result here)
 
 learn and control run side by side, 16 bodies each, until each saves its 600 game body-h checkpoint (about 12.5 wall-h at R046's
-48 body-h per wall-hour). Weights and replay persist on disk (`climb/tokens.bin`, `climb/replay.npz`).
+48 body-h per wall-hour). Weights and replay persist on disk (`climb/tokens.bin`, `climb/replay.npz`). Bodies 3, 7, 11 and 15 of
+each arm are held out of the Q and chunk-head updates (they still play and decide).
+
+**At 75 h** (lab/QUESTION.md; `scripts/c1auc.py`, read after training from the 75 h checkpoint and the replay): on the held-out
+bodies' exploratory decisions, Q's within-state rank of the goal drawn against the decision's own paid-arrival outcome, AUC with
+its positive count, learn beside the twin. A diagnostic, not part of the verdict.
 
 **First window** (protocol 4; about 30 minutes in, at the 25 h checkpoint; instruments only):
 - the learner updates (Q steps and chunk-head steps rise in both arms);
