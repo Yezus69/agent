@@ -1,9 +1,9 @@
 ---
 id: Q2
 rung: B1
-status: proposed
+status: open
 opened: 2026-10-25
-closes_by: about 7 days after the owner opens it (2026-11-02 if opened on 10-26); C1's verdict by about day 5
+closes_by: 2026-11-01 (opened 10-25, D015); C1's verdict by about 10-30
 ---
 
 # Q2: from power-on, does the agent get further into the game as its own play accumulates?
@@ -37,11 +37,9 @@ Battlefield, beyond) than its frozen parent and a shuffled-outcome twin, on froz
   bodies before the first death, 11 at any time, 10 of them after a drowning respawned them by the door (R032 and audit23
   re-scored).
 - **f5's Dyn, foot and flow** took no telemetry labels (PROVENANCE 10-24), but Dyn's ancestor fit (`runs/motor/worth/reach.py`) used
-  dv1-dv5 frames steered by that prompt, cut at reader_v8 deaths. Dyn stays only if the owner accepts PROVENANCE's ruling that such
-  frames are own experience; otherwise it is refit from b1/b2 babble and own random-chunk play before C1.
-- **The parent** keeps f5's Dyn, foot, flow and planner. Its goals come from **f5_sol** (a pointer re-distilled from Sol's answers
-  to the current brief, with no objective line) if it passes C0'-c, unless the owner vetoes an SM64 prior; otherwise from
-  **f5_free**, uniform goals (10-16: castle 11 of 30, BoB 0 of 30). Base reads never choose it. hands.py takes its goal source
+  dv1-dv5 frames steered by that prompt, cut at reader_v8 deaths. Dyn stays: the owner accepted such frames as own experience (D016).
+- **The parent** keeps f5's Dyn, foot, flow and planner. Its goals come from **f5_sol** (D016: a pointer re-distilled from Sol's
+  answers to the current brief, with no objective line) if it passes C0'-c; otherwise from **f5_free**, uniform goals (10-16: castle 11 of 30, BoB 0 of 30). Base reads never choose it. hands.py takes its goal source
   explicitly, and the head_final.pt default goes (a bug fix). The parent is one checkpoint holding all it loads, registered in
   `lab/baselines.json`; traces print each loaded file's sha256.
 
@@ -56,9 +54,9 @@ Battlefield, beyond) than its frozen parent and a shuffled-outcome twin, on froz
   schema roles; lives becomes the loss counter.
 - **Not used:** coins, the health band, stored r/rsrc/DIED columns, ledger.py PARAMS, VERIFY and Hud.died constants, thinker
   goals, and anything naming a place, object or star.
-- **The lives digit** comes from reader_v8, fit partly on frames from 121 hand-made save files (PROVENANCE: UNKNOWN). Either the
-  owner allows it, or a fresh head replaces it: trained on own frames labelled by Luna or Sol (not Qwen, R027), scored once in
-  C0'-b.
+- **The lives digit** comes from a fresh head (D016), trained on own frames labelled by Sol (not Qwen, R027) and scored once in
+  C0'-b. reader_v8 (fit partly on frames from 121 hand-made save files) never pays the learner; its stored count column serves
+  only C0'-b's first scoring of the fade rules.
 
 ## The learner
 
@@ -120,7 +118,7 @@ run2).
 
 ## Steps (each a card; R030-R033 carry over)
 
-**C0'. Instruments** (at most 2 fleet-hours each; run while Q2 is proposed).
+**C0'. Instruments** (at most 2 fleet-hours each).
 - **a.** `scripts/ladder.py` scores R032 and audit23 into the f5_dyn reference row, giving per-stage rates per body and per life,
   shares before the first death, gaps, and the design effect.
 - **b.** The sense rules are declared in the card before any telemetry is opened. They are then scored once on CPU, on the stored
@@ -131,6 +129,8 @@ run2).
   - If the leak is above 0.25, at most 2 arrivals pay per life.
   - A failed rule is revised from the sheet and rescored once on fresh play, never iterated against telemetry.
   - Pre-check (73 body-h): 635/635 level changes fade; a lives drop follows 40/40 deaths and 0/607 other fades.
+  - The fresh lives head (D016): Sol labels the lives digit on own frames from stores split by body, at most 1% of the weekly
+    meter. Report its accuracy on held-out bodies and rescore the death rule with it before C1.
 - **c.** f5_sol. Restore 5ad5143's `review.Pointer` as a hands.py goal source; it is also the thinker-on path.
   - The prompt has no objective line and asks for "progress toward the brief's objective"; review.BODY is not used.
   - The D008 brief is finished first and frozen by hash.
@@ -188,9 +188,9 @@ run2).
 ## Budget and rules for this window
 
 - **Time and Codex.** C0' takes about 3 days and 6-8 fleet-hours, C1 about 1.5 days, and C2 1 day if needed. Codex is at most
-  2% in C0'-c, 0% with the thinker off, and its share for the thinker-on reads is set on their card.
+  2% in C0'-c, 1% for the lives labels, 0% with the thinker off, and its share for the thinker-on reads is set on their card.
 - **The stake is withheld.** It is never a goal, label or practice site; lawn arrivals and stake landings are reported.
 - **Nothing outside Q2 launches** apart from its instruments, bug fixes and owner requests that leave it unchanged. Ideas go to
   `lab/ideas.md`; a change of direction gets pushback, then queue or override.
-- **Opening.** "ratify Q2" opens it and makes the clean parent D013's frozen arm. Until C1's verdict the deliverable is a
-  classified answer with numbers, not a star. While Q2 is proposed, C0' runs and nobody waits for him.
+- **Opened** by the owner on 10-25 (D015), with his answers in D016. The clean parent replaces f5_dyn as D013's frozen arm. Until
+  C1's verdict the deliverable is a classified answer with numbers, not a star. No within-course signal enters before Q3 (D016).

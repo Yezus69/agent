@@ -8,12 +8,12 @@ covers why nothing learned, and `CATALOGUE.md` lists all 50 architectures. The l
 
 - No learned policy has taken a star. Learning from own experience worked only for frequent, self-sensed events (R001-R010).
   Every precise act at the Chain Chomp post came from authored code (R012, R013).
-- Charter ratified 10-25 (D011). **Q1 was superseded by the owner at 19:09 (D014).** Its replacement **Q2** (rung B1, proposed,
-  red-teamed by four lenses) asks whether, from power-on, a learner paid by its own sensed level changes and deaths takes the
-  agent further into the game than its frozen parent and a shuffled twin. Its C0' instruments run while it is proposed.
+- Charter ratified 10-25 (D011). **Q1 was superseded by the owner at 19:09 (D014).** Its replacement **Q2** (rung B1,
+  red-teamed by four lenses, opened by the owner 10-25, D015) asks whether, from power-on, a learner paid by its own sensed
+  level changes and deaths takes the agent further into the game than its frozen parent and a shuffled twin. C0' comes first.
 - **f5_dyn cannot be Q2's parent or frozen arm (R034, CI).** Its pointer was distilled from Sol answers asked under the 10-16
   per-star objective line, and thinker off its castle entries are mostly the drowning warp (1 of 24 bodies before the first
-  death, 11 at any time). The parent's goal source (f5_sol or f5_free) is the owner's choice.
+  death, 11 at any time). The owner chose f5_sol goals, accepted Dyn, and a fresh Sol-labelled lives head (D016).
 - Carried over from Q1's C0 and C2a setup (R030-R033, D013):
   - `scripts/landings.py`: raised landings per jump 0.038 in the pilot, by site 0.083 (castle painting room), 0.024 (BoB lift
     pit), 0.001 (castle grounds). Its online `Stream` equals it (350/350).
