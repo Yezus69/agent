@@ -361,6 +361,9 @@ class Two(hands.Hands):
             self.settle(i, r, "camera" if why == "success" and r["cam"] else why)
         if why == "reset":
             return
+        if self.drun[i] > 0:
+            self.qleft[i] = 0
+            return
         if self.held[i] is not None:
             held, self.held[i] = self.held[i], None
             self.apply(i, t, *held)
@@ -656,7 +659,7 @@ class Two(hands.Hands):
         T = max(c["ticks"], 1)
         out = {"learner": "two", "tries": c["tries"], "forced": c["forced"], "steps": self.steps, "loss": round(self.loss, 5), "rows": self.nrows, "w": self.w,
                "try_share": round(c["mode_try"] / T, 4), "edge_share": round(c["mode_edge"] / T, 4), "reflex_share": round(c["mode_reflex"] / T, 4)}
-        out |= {k: v for k, v in c.items() if k.startswith(("try_", "answer_", "fade_", "reflex_"))}
+        out |= {k: v for k, v in c.items() if k.startswith(("try_", "answer_", "fade_", "reflex_", "cuts"))}
         return out | (self.th.stats() if self.th is not None else {})
 
 

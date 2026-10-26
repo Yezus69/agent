@@ -638,3 +638,21 @@ def test_calls_in_flight_are_capped_across_thinkers_and_spaced(tmp_path):
     assert tb.ask(0, 11, fr) and len(b.calls) == 1
     tc = player.Thinker(S2(), "BRIEF", 2, two.hint_buttons(BUTTONS), player.Notebook(tmp_path / "nb2"), tmp_path / "r2", read=True, cap=50, space=60.0)
     assert tc.ask(0, 10, fr) and not tc.ask(1, 10, fr) and tc.counts["asked"] == 1
+
+
+def test_a_try_ending_on_a_dark_tick_starts_nothing_until_light_and_cut_counts_reach_the_log(tmp_path):
+    a, s2 = make(tmp_path, n=1)
+    dark = torch.tensor([[-1, 4, 0, 0]])
+    c = until_asked(a, s2)
+    c["f"].set_result(answer(100, 100, tries=3))
+    a.foot.uv[0] = torch.tensor([100.0, 125.0])
+    step(a)
+    assert a.mode[0] == two.TRY and a.qleft[0] == 2
+    while a.t - a.tstart[0] < two.STILL:
+        step(a)
+    step(a, hud=dark)
+    assert a.mode[0] != two.TRY and a.cur[0] is None and a.qleft[0] == 0
+    step(a)
+    assert a.mode[0] != two.TRY
+    st = a.stats()
+    assert "cuts" in st and "cuts_turn" in st
