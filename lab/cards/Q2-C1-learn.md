@@ -12,7 +12,7 @@ base_rate: 0.75
 base_rate_note: painting-room reads per read body-hour (R045 - 8 of 32 reads, 10.66 body-h), so 20 expected per arm at 80 reads
 base_rate_source: R045
 exposure_body_hours_per_arm: 26.7
-max_hours: 22
+max_hours: 30
 codex_budget_pct: 0
 arms:
   - name: learn
@@ -27,7 +27,7 @@ trace: lab/cards/Q2-C1-learn.trace.md
 command: |
   L=/home/yezus/agent/runs/lab/Q2-C0b-lives/20261025-222753/lives_head.pt
   P=/home/yezus/agent/runs/lab/Q2-C0f-trace/20261025-232251/parent.pt
-  T="--learner $P --learner-module couch.agent.climb --lives $L --frozen 0 --resume 0 --point 0 --judge none --sol-audit 0 --film 4 --gpus 2 --envs 16 --hz 0 --restart-every 30 --minutes 1080 --seed 35001"
+  T="--learner $P --learner-module couch.agent.climb --lives $L --frozen 0 --resume 0 --point 0 --judge none --sol-audit 0 --film 4 --gpus 2 --envs 16 --hz 0 --restart-every 30 --minutes 1500 --seed 35001"
   ~/venvs/gpu/bin/python scripts/drive.py --run ../learn $T --shuffle 0 --device cuda:0 --learner-dev cuda:0 > ../learn.log 2>&1 &
   P1=$!
   ~/venvs/gpu/bin/python scripts/drive.py --run ../control $T --shuffle 1 --device cuda:1 --learner-dev cuda:1 > ../control.log 2>&1 &
@@ -67,7 +67,7 @@ left to C0' come from R041-R046.
 ## Training (lock-step; the protocol forbids reading the result here)
 
 learn and control run side by side, 16 bodies each, until each saves its 600 game body-h checkpoint (about 12.5 wall-h at R046's
-48 body-h per wall-hour). Weights and replay persist on disk (`climb/tokens.bin`, `climb/replay.npz`). Bodies 3, 7, 11 and 15 of
+48 body-h per wall-hour; capped at 25 wall-h in case sharing a GPU between hands and training slows it). Weights and replay persist on disk (`climb/tokens.bin`, `climb/replay.npz`). Bodies 3, 7, 11 and 15 of
 each arm are held out of the Q and chunk-head updates (they still play and decide).
 
 **At 75 h** (lab/QUESTION.md; `scripts/c1auc.py`, read after training from the 75 h checkpoint and the replay): on the held-out
