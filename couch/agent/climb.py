@@ -55,7 +55,7 @@ class Sense:
         after = np.array([x[2] for x in r[self.at(i, b):self.at(i, min(b + WIN, cut))] if x[2] >= 0])
         ref = int(np.bincount(before).argmax()) if before else None
         if ref == FLOOR and not (after <= FLOOR).any():
-            return "death"
+            return "gameover"
         if ref is None or len(after) < RUN:
             return "unread"
         low = np.r_[False, after < ref, False]
@@ -83,6 +83,7 @@ class Sense:
     def final(self, i, f, cut):
         self.open[i].remove(f)
         k = self.kind(i, f["a"], f["b"], cut)
+        over, k = k == "gameover", "death" if k == "gameover" else k
         if self.s0[i] >= 0:
             self.start(i, self.rows[i][-1][0])
         cur = f["b"] >= self.life[i]
@@ -101,7 +102,7 @@ class Sense:
                     paid, st["paid"] = True, st["paid"] + 1
         if cur:
             self.paid[i] = st["paid"]
-        self.events.append({"body": i, "a": int(f["a"]), "b": int(f["b"]), "kind": k, "paid": paid, "dist": dist, "life": int(st["life"]) if st else -1})
+        self.events.append({"body": i, "a": int(f["a"]), "b": int(f["b"]), "kind": k, "paid": paid, "dist": dist, "life": int(st["life"]) if st else -1, "gameover": over and cur})
         if k == "death" and cur:
             self.newlife(i, f["b"])
 
@@ -206,7 +207,7 @@ class Climb(land.Lander):
         self.qlive.load_state_dict(q.state_dict())
         self.qt.load_state_dict(q.state_dict())
         self.qopt, self.sync = torch.optim.AdamW(self.qlive.parameters(), lr, weight_decay=1e-4), sync
-        self.sense, self.dark = Sense(self.n, c, cap), np.zeros(self.n, bool)
+        self.sense, self.dark, self.want = Sense(self.n, c, cap), np.zeros(self.n, bool), np.zeros(self.n, bool)
         self.gen = torch.Generator().manual_seed(int(self.rng.integers(1 << 31)))
         self.pointer = Goals(self, self.n)
         self.dir = Path(run) / "climb" if run else None
@@ -241,6 +242,9 @@ class Climb(land.Lander):
             self.counts["paid"] += e["paid"]
             if e["paid"]:
                 self.outcome(e["body"], e["a"], True)
+            if e["gameover"]:
+                self.want[e["body"]] = True
+                self.counts["gameovers"] += 1
             self.log({"kind": "fade", "fade_kind": e["kind"]} | {k: v for k, v in e.items() if k != "kind"} | {"t": self.t})
         self.settle_decisions()
         if self.learn and self.marks and self.t * self.n / 36000 >= self.marks[0] and self.dir is not None:
@@ -368,8 +372,8 @@ class Climb(land.Lander):
         c = self.counts
         d = max(c["decisions"], 1)
         out = super().stats() | {"learner": "climb", "decisions": c["decisions"], "changed_share": round(c["changed"] / d, 4), "q_spread": round(c["spread"] / d, 5), "settled": c["settled"],
-                                 "fades_paid": c["paid"], "fades_death": c["death"], "fades_arrival": c["arrival"], "fades_unread": c["unread"], "qsteps": self.qsteps, "qloss": round(self.qloss, 6), "shuffle": self.shuffle}
-        for k in ("decisions", "changed", "spread", "settled", "paid", "death", "arrival", "unread"):
+                                 "fades_paid": c["paid"], "fades_death": c["death"], "fades_arrival": c["arrival"], "fades_unread": c["unread"], "gameovers": c["gameovers"], "qsteps": self.qsteps, "qloss": round(self.qloss, 6), "shuffle": self.shuffle}
+        for k in ("decisions", "changed", "spread", "settled", "paid", "death", "arrival", "unread", "gameovers"):
             c[k] = 0
         return out
 

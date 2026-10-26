@@ -195,3 +195,14 @@ def test_the_75h_auc_ranks_the_drawn_goal_within_its_state_on_held_out_explorati
     np.zeros((n, climb.REC), np.int8).tofile(tmp_path / "climb" / "tokens.bin")
     r = c1auc.arm(tmp_path, 75)
     assert r["decisions"] == 30 and r["positives"] == 15 and r["auc"] == 1.0
+
+
+def test_a_game_over_by_the_floor_case_asks_for_a_restart_and_an_ordinary_death_does_not():
+    for floor, want in ((0, True), (3, False)):
+        s = climb.Sense(1, 0.1252)
+        A = np.eye(64)[0] * 50
+        seq = [(False, floor)] * 40 + [(True, -1)] * 5 + [(False, -1 if floor == 0 else 2)] * 80
+        ev = []
+        for t, (dk, lv) in enumerate(seq):
+            ev += s.step(t, np.array([dk]), np.array([lv]), np.array([A]), np.array([t == 0]))
+        assert [(e["kind"], e["gameover"]) for e in ev] == [("death", want)]

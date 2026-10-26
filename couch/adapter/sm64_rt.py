@@ -377,6 +377,11 @@ class RtFleet:
     def dones(self):
         return self._dones.copy()
 
+    def restart(self, mask):
+        for i in np.flatnonzero(np.asarray(mask, bool)):
+            if self.sims[i] is not None:
+                self._restart(i, self.sims[i])
+
     def live(self):
         return np.array([game is not None for game in self.sims])
 

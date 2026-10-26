@@ -597,3 +597,39 @@ def test_the_game_log_survives_a_restart_and_a_dropped_bridge_names_the_exit_cod
             p.act_frame(0, 0, 0, 3)
         p.close()
     assert (tmp_path / "sm64.log").read_text().splitlines() == ["boot 0", "boot 1"]
+
+
+def test_an_agent_restart_relaunches_only_that_lockstep_game_in_place_and_keeps_its_save(lockstep, tmp_path, monkeypatch):
+    from couch.adapter.fleet import SAVE
+
+    paths = [tmp_path / f"sim{j}" / SAVE for j in range(2)]
+    data = [valid_save(p, j + 3, j) for j, p in enumerate(paths)]
+    monkeypatch.setattr(Path, "unlink", lambda *a, **kw: pytest.fail("adapter deleted a file"))
+    make, sims = lockstep
+    fleet = make(prefix=(5, 5))
+    action = np.zeros((2, len(fleet.factors)), np.int32)
+    action[:, 0] = 12
+    fleet.step(action)
+    fleet.step(action)
+    fleet.restart(np.array([True, False]))
+    fleet.step(action)
+    assert fleet.dones().tolist() == [True, False] and len(sims) == 3
+    assert sims[0].closed and not sims[1].closed and sims[2].d == sims[0].d and sims[2].booted == data[0]
+    assert len(sims[2].pads) >= 5 and not any(p[4] for p in sims[2].pads[:5])
+    fleet.step(action)
+    assert not fleet.dones().any() and len(sims) == 3 and [p.read_bytes() for p in paths] == data
+
+
+def test_an_agent_restart_relaunches_only_that_realtime_game(realtime):
+    make, sims = realtime
+    fleet = make()
+    action = np.zeros((2, len(fleet.factors)), np.int32)
+    action[:, 0] = 12
+    fleet.step(action)
+    fleet.step(action)
+    first = fleet.sims.copy()
+    fleet.restart(np.array([False, True]))
+    assert fleet.live().tolist() == [True, False]
+    fleet._boots[1].result(timeout=2)
+    fleet.step(action)
+    assert fleet.dones().tolist() == [False, True] and first[1].closed and not first[0].closed and fleet.sims[1].d == first[1].d

@@ -620,6 +620,13 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
                     goal = torch.zeros(n, agent.encode_goal(tok[:1], th[:1], hvt[:1]).shape[-1], device=dev)
                 for i in np.flatnonzero((d | died) & (left > 0).cpu().numpy()):
                     end(i, "death")
+                want = getattr(agent, "want", None)
+                if want is not None and want.any() and hasattr(env, "restart"):
+                    env.restart(want.copy())
+                    for i in np.flatnonzero(want):
+                        jlog("events.jsonl", {"tick": tick, "env": int(i), "kind": "restart_asked"})
+                    stats["restarts_asked"] += int(want.sum())
+                    want[:] = False
                 if hasattr(agent, "context"):
                     agent.context([f"{i}|{gid[i]}" in led.paid for i in range(n)], count)
                 dist = agent.act(h, z, goal, left)
