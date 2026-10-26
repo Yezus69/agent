@@ -163,3 +163,14 @@ def test_an_arrival_whose_window_spans_a_restart_is_paid_in_its_own_life():
     for t, (sc, dk, lv) in enumerate(seq):
         ev += s.step(t, np.array([dk]), np.array([lv]), np.array([A if sc == "A" else B]), np.array([t in (0, 75)]))
     assert [(e["kind"], e["paid"], e["life"]) for e in ev] == [("arrival", True, 0)] and s.life[0] == 75
+
+
+def test_a_fade_from_the_floor_is_a_death_when_the_count_vanishes_or_resets_but_not_when_it_returns():
+    for after, want in ((-1, "death"), (4, "death"), (0, "arrival")):
+        s = climb.Sense(1, 0.1252)
+        A = np.eye(64)[0] * 50
+        seq = [(False, 0)] * 40 + [(True, -1)] * 5 + [(False, after)] * 80
+        ev = []
+        for t, (dk, lv) in enumerate(seq):
+            ev += s.step(t, np.array([dk]), np.array([lv]), np.array([A]), np.array([t == 0]))
+        assert [e["kind"] for e in ev] == [want]

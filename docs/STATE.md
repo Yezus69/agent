@@ -12,26 +12,25 @@ file under 80 lines. Results go to `lab/results.jsonl`, not here.
   learner paid by its own sensed level changes and deaths takes the agent further than its frozen parent and a shuffled twin.
 - **f5_dyn is a reference read only (R034, CI):** its pointer came from Sol answers under a per-star objective line. The owner
   chose f5_sol goals, accepted Dyn, and a fresh Sol-labelled lives head (D016).
-- Carried over from Q1 (R030-R033): `scripts/landings.py` (raised landings, by site), `couch/agent/hands.py` (f5's thinker-off
-  hands) and `couch/agent/land.py` (an oracle-paid chunk head, diagnostic). Site drifts with play time, so read progress only
-  on frozen fixed-length reads from power-on.
+- From Q1 (R030-R033): `scripts/landings.py`, `couch/agent/hands.py` (f5's hands), `couch/agent/land.py` (chunk head).
 
 ## Q2's C0' instruments (10-25; cards in `lab/cards/`)
 
-- **Done.** a: `scripts/ladder.py`, the f5_dyn reference row (R035). e: `restart_every` and H5 (R037): lock-step 64 game
-  body-h per wall-hour per 16-body process; 2 x 16 real-time bodies meet H5, but fleet p99 touches 98-99 ms in some minutes
-  (R037, R039). The hands' goal source is explicit (6582edd). b: `scripts/senses.py` on reader_v8's stored column (R038 PP):
-  fades 2,740/2,740 and deaths 128/133 pass, the scene rule fails only under Q2's cap, the star rule stays off (554 false
-  rises). d, f5_free's base read (R039 VN): castle 14/32 (all after a drowning, 0/32 before the first death), painting room
-  5/32, BoB 3/32; so its frontier is the painting room, any-arrival form, 129 bodies per arm, gamma 180 s.
-- **10-25 night (session d5d5e7fd).** D008 brief frozen by the owner (sha256 e154275c, 1,615 words, `couch/configs/sm64.yaml`).
-  Fresh lives head (R041 SP): 0.998 held-out agreement with Sol vs reader_v8 0.906, digit 1 9/9 vs 3/9; deaths 36/36 either
-  column; drive.py `--lives runs/lab/Q2-C0b-lives/20261025-222753/lives_head.pt`. Scene rule revised from sheets (d68e60a:
-  luminance dark, the scene just left counts as visited; 12 of 22 sheet leaks were door returns), not yet rescored.
-  Learner `couch/agent/climb.py` built (online senses equal offline on two stores); first live run crashed (R040 BR, fixed).
-- **Next, in order.** C0'-c result (`runs/lab/Q2-C0c-sol/`, Sol stopped at +2 points after 2,117 answers); f5_sol base read
-  (card Q2-C0d-sol, needs C0'-c's pass); scene and death rules rescored once on fresh play (R039, R037 rt, the base read);
-  C0'-f: parent checkpoint (`scripts/parent.py`), learning trace (`scripts/trace_climb.py`), real-time H5 with climb.
+- **Done.** a: `scripts/ladder.py`, the f5_dyn reference row (R035). e: `restart_every`, H5 at 2 x 16 real-time bodies
+  (R037; fleet p99 touches 98-99 ms). b: `scripts/senses.py` (R038 PP; star rule off, 554 false rises). d, f5_free's base
+  read (R039 VN): castle 14/32 (0 before the first death), painting room 5/32, BoB 3/32; gamma 180 s.
+- **10-25 night (session d5d5e7fd).** D008 brief frozen by the owner (sha256 e154275c, 1,615 words). f5_sol passes (R043 SP):
+  Sol pointed on the brief alone (2,115 answers, 0.4% name a course or star), head hit48 0.604 vs 0.116 shuffled, 0.108 mean
+  heatmap; parent goals from `runs/lab/Q2-C0c-sol/20261025-215819/head_final.pt`. Fresh lives head (R041 SP, 0.998 vs
+  reader_v8 0.906, digit 1 9/9): `--lives runs/lab/Q2-C0b-lives/20261025-222753/lives_head.pt`. Revised scene rule (luminance
+  dark, scene just left counts as visited) passes on fresh play uncapped (R044: leak 0.12, miss 0), but the death rule
+  misses game overs (0/15 from 0 lives, 3 paid as arrivals); floor case added (a fade from 0 with no reading at or below 0 is
+  a death), to be rescored once on fresh play. Learner `couch/agent/climb.py` runs live (R040 BR then R042 PP; online senses
+  equal offline on four stores). After a game over a body sits on PRESS START (chunks never press START) until a restart,
+  or the game segfaults (rc -11) and restarts in place: C1's sizing should count that lost time.
+- **Next, in order.** f5_sol base read (Q2-C0d-sol, running 10-25 23:01) sets frontier, size and gamma; then C0'-f
+  (Q2-C0f-trace): parent checkpoint (`scripts/parent.py`, beta from the read's states, tau from its gap), lock-step learning
+  trace (`scripts/trace_climb.py`), the floor-case death rescore on fresh play, real-time H5 through climb. Then stop: C1.
 - **What Q2's text misses.** The ladder's health-only death rule misses some drownings that own sense catches (4 in R038),
   and a pit death lowers lives but not health (`WARP_OP_WARP_FLOOR`). Lives drop when Mario lands from the death exit, 1-2 s
   after the fade in BoB. Castle doors between areas fade and most f5_free arrivals are castle rooms, so a level-id truth

@@ -14,7 +14,7 @@ from couch.agent import hands, land
 from couch.agent.motor import Dyn, Flow, Foot, Head
 from couch.agent.policy import grow
 
-DARK, WIN, PRE, LOOK, RUN, SETTLE, SPAN = 3, 60, 10, 600, 3, 5, 25
+DARK, WIN, PRE, LOOK, RUN, SETTLE, SPAN, FLOOR = 3, 60, 10, 600, 3, 5, 25, 0
 MEMORY, TOP, REC, RATIO = 18000, 16, 3 * 15 * 20 * 64, 32
 
 
@@ -53,9 +53,11 @@ class Sense:
         r = list(self.rows[i])
         before = [x[2] for x in r[max(0, self.at(i, a - LOOK)):self.at(i, a)] if x[2] >= 0][-PRE:]
         after = np.array([x[2] for x in r[self.at(i, b):self.at(i, min(b + WIN, cut))] if x[2] >= 0])
-        if not before or len(after) < RUN:
+        ref = int(np.bincount(before).argmax()) if before else None
+        if ref == FLOOR and not (after <= FLOOR).any():
+            return "death"
+        if ref is None or len(after) < RUN:
             return "unread"
-        ref = int(np.bincount(before).argmax())
         low = np.r_[False, after < ref, False]
         s, e = np.flatnonzero(~low[:-1] & low[1:]), np.flatnonzero(low[:-1] & ~low[1:])
         return "death" if len(s) and (e - s).max() >= RUN else "arrival"

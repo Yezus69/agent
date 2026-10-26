@@ -13,7 +13,7 @@ from landings import telemetry
 
 DARK, WIN, PRE, LOOK, RUN, SETTLE, SPAN, STABLE = 3, 60, 10, 600, 3, 5, 25, 5
 HUBS, EXIT, MATCH, DEATH_LAG = (6, 16, 26), 600, 30, 150
-LUMINANCE, LEFT = True, True
+LUMINANCE, LEFT, FLOOR = True, True, 0
 
 
 def store(S):
@@ -44,6 +44,8 @@ def reference(lives, a):
 def kind(lives, a, b, nxt=None):
     ref, after = reference(lives, a), lives[b:min(b + WIN, len(lives) if nxt is None else nxt)]
     after = after[after >= 0]
+    if ref == FLOOR and not (after <= FLOOR).any():
+        return "death"
     if ref is None or len(after) < RUN:
         return "unread"
     low = np.r_[False, after < ref, False]
