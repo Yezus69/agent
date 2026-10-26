@@ -204,6 +204,7 @@ def main():
     ap.add_argument("--minutes", type=float, default=15.0)
     ap.add_argument("--hz", type=float, default=10.0)
     ap.add_argument("--rt", type=int, default=0, help="play on the real-time fleet (the game never waits; a late pad holds the previous one) instead of the paced lock-step fleet")
+    ap.add_argument("--restart-every", type=float, default=0.0, help="lock-step only: relaunch every game in place after this many game-minutes (600 ticks each), keeping its save (a game restart, H4); 0 = never")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--tokens", default="/home/yezus/agent/runs/n5/start.pt")
     ap.add_argument("--heads", default=HEADS)
@@ -267,7 +268,9 @@ def main():
     cfg = load("sm64")
     buttons = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
     gpus = tuple(int(g) for g in a.gpus.split(","))
-    env = RtFleet(a.envs, run / "sims", a.seed, tick_hz=a.hz, buttons=buttons, gpus=gpus) if a.rt else make(a.envs, run / "sims", a.seed, shards=min(8, a.envs), buttons=buttons, gpus=gpus)
+    if a.rt and a.restart_every:
+        raise SystemExit("--restart-every is lock-step only")
+    env = RtFleet(a.envs, run / "sims", a.seed, tick_hz=a.hz, buttons=buttons, gpus=gpus) if a.rt else make(a.envs, run / "sims", a.seed, shards=min(8, a.envs), buttons=buttons, gpus=gpus, restart_every=round(a.restart_every * 600))
     return learn(a, env, run, cfg, buttons)
 
 

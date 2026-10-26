@@ -310,8 +310,8 @@ def lockstep(tmp_path, monkeypatch):
     monkeypatch.setattr(fl.sm64_process, "kill_children_with_parent", lambda: None)
     monkeypatch.setattr(fl.sm64_process, "PORTS", None)
 
-    def make(shards=1, prefix=(1, 1)):
-        fleet = fl.make(2, tmp_path, 7, shards=shards, framebuffer=(6, 4), gpus=(0,), prefix=prefix)
+    def make(shards=1, prefix=(1, 1), **kw):
+        fleet = fl.make(2, tmp_path, 7, shards=shards, framebuffer=(6, 4), gpus=(0,), prefix=prefix, **kw)
         fleets.append(fleet)
         return fleet
 
@@ -368,6 +368,26 @@ def test_worker_keeps_saves_and_flags_process_starts_once(lockstep, tmp_path, mo
         assert not fleet.dones().any()
     assert [p.read_bytes() for p in paths] == data
     assert [p.stat().st_mtime_ns for p in paths] == stamps
+
+
+def test_scheduled_restart_relaunches_every_game_in_place_and_keeps_saves(lockstep, tmp_path, monkeypatch):
+    from couch.adapter.fleet import SAVE
+
+    paths = [tmp_path / f"sim{j}" / SAVE for j in range(2)]
+    data = [valid_save(p, j + 2, j) for j, p in enumerate(paths)]
+    monkeypatch.setattr(Path, "unlink", lambda *a, **kw: pytest.fail("adapter deleted a file"))
+    make, sims = lockstep
+    fleet = make(restart_every=3)
+    action = np.zeros((2, len(fleet.factors)), np.int32)
+    action[:, 0] = 12
+    flags = []
+    for _ in range(8):
+        fleet.step(action)
+        flags.append(fleet.dones().tolist())
+    assert flags == [[True, True], [False, False], [True, True], [False, False], [False, False], [True, True], [False, False], [False, False]]
+    assert len(sims) == 6 and all(s.closed for s in sims[:4])
+    assert sorted(s.d for s in sims[4:]) == sorted(s.d for s in sims[:2])
+    assert [s.booted for s in sorted(sims[4:], key=lambda s: s.d)] == data
 
 
 def test_second_fleet_reuses_directories_across_shards_and_start_factor(lockstep, tmp_path):

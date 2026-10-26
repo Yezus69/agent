@@ -92,7 +92,7 @@ def _views(fb, tb, ab, db, n, hw):
     )
 
 
-def _work(k, lo, hi, n, run_dir, seed, framebuffer, gpus, exe, prefix, cols, factors, bufs, conn):
+def _work(k, lo, hi, n, run_dir, seed, framebuffer, gpus, exe, prefix, cols, factors, bufs, conn, every=0):
     sm64_process.kill_children_with_parent()
     sm64_process.PORTS = itertools.cycle([20000 + 1000 * k + (os.getpid() + j) % 1000 for j in range(1000)])
     frames, telem, acts, dones = _views(*bufs, n, framebuffer[::-1])
@@ -127,7 +127,7 @@ def _work(k, lo, hi, n, run_dir, seed, framebuffer, gpus, exe, prefix, cols, fac
             frames[lo + j] = sim.get_frame().rgb
         telem[lo:hi] = fleet.telem()
 
-    restarts = 0
+    restarts = since = 0
     fleet, boot_s = boot(restarts)
     try:
         emit()
@@ -142,10 +142,14 @@ def _work(k, lo, hi, n, run_dir, seed, framebuffer, gpus, exe, prefix, cols, fac
             try:
                 fleet.send(full)
                 emit()
+                since += 1
+                why = "scheduled" if every and since >= every else None
             except (OSError, EOFError, sm64_process.Sm64BridgeError) as error:
-                print(f"shard {k}: a game failed ({error!r}); restarting in place", flush=True)
+                why = f"failed ({error!r})"
+            if why:
+                print(f"shard {k}: a game {why}; restarting in place", flush=True)
                 fleet.close()
-                restarts += 1
+                restarts, since = restarts + 1, 0
                 fleet, _ = boot(restarts)
                 emit()
                 dones[lo:hi] = True
@@ -168,6 +172,7 @@ class ShardedFleet:
         prefix=(30, 100),
         buttons=("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START"),
         exe=sm64_process.STRICT_EXE,
+        restart_every=0,
     ):
         self.n, self.factors, self.frame_hw = n, [25] + [2] * len(buttons), framebuffer[::-1]
         self.buttons = tuple(buttons)
@@ -184,7 +189,7 @@ class ShardedFleet:
         for k, (lo, hi) in enumerate(zip(self.cuts[:-1], self.cuts[1:])):
             a, b = mp.Pipe()
             args = (k, lo, hi, n, str(run_dir), seed, framebuffer, gpus, exe, prefix, cols, self.factors, bufs, b)
-            p = CTX.Process(target=_work, args=args, daemon=True)
+            p = CTX.Process(target=_work, args=args, kwargs={"every": int(restart_every)}, daemon=True)
             p.start()
             self.conns.append(a)
             self.procs.append(p)
