@@ -712,6 +712,14 @@ only after it agrees with it on the planner's own pools (the WM foot cost ran ag
   MI 0.027 bits; sighted student memorised (held NLL 4.08 -> 13.6); R6 practice round 0/64 entries. R6/R7 (55% castle,
   23-29/96 Bob-omb) dropped for 1 Hz and stage latches; rebuilding it rejected by rule (owner 10-03: no old mechanisms).
 - **VLM direct motor control** (v3-v7 menu pilots, seed players) — wrong timescale (2-5 s). Do not revisit.
+- **Phrase-conditioned grounder from the thinker's own points (R072 VN, 10-26)** — a head on the store's DINOv3 PCA-64
+  tokens, trained on 3,448 Sol/Terra points on own frames, re-finds where the thinker points on held-out bodies (hit
+  within 32 px 0.622 vs two-thinker agreement 0.646, prior 0.114; 0.42 at 258 labels, 0.62 at 2,586), and on later frames
+  12-30 s on beats the stale pixel 0.656 vs 0.183 (flow carry 0.040). But a phrase-shuffled head scores the same (0.623):
+  the words are not read. Why: on these frames the target is the obvious way forward; a phrase-only head gets 0.136 vs
+  0.112 without phrase or frame, so the labels hold no words-to-where signal (the test could not pass). The frame-only
+  pointer is a positive finding. Revisit word reading only with several things named and pointed on the same frame. Its
+  prediction jumps 14 px per tick (p90 82 px): smooth before 10 Hz use.
 
 ## Memory, maps and return
 - **Return by replaying own route actions; teach-and-repeat** (09-05, 09-23, 09-24, about 2 days) — tracks 10-30 s then
