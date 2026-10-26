@@ -13,6 +13,7 @@ from landings import telemetry
 
 DARK, WIN, PRE, LOOK, RUN, SETTLE, SPAN, STABLE = 3, 60, 10, 600, 3, 5, 25, 5
 HUBS, EXIT, MATCH, DEATH_LAG = (6, 16, 26), 600, 30, 150
+LUMINANCE, LEFT = True, True
 
 
 def store(S):
@@ -22,7 +23,10 @@ def store(S):
     R = min(len(raw) // (n * 4), len(tk) // n, (S / "tok.bin").stat().st_size // (n * 19200), (S / "flag.bin").stat().st_size // n)
     flag = np.fromfile(S / "flag.bin", np.uint8)[:R * n].reshape(R, n)
     tok = np.memmap(S / "tok.bin", np.int8, "r", shape=(R, n, 15, 20, 64))
-    return n, raw[:R * n * 4].reshape(R, n, 4), tk[:R * n].reshape(R, n), flag, tok
+    count = raw[:R * n * 4].reshape(R, n, 4)
+    lum = np.fromfile(S / "meter.bin", np.uint8)[:R * n].reshape(R, n) == 255 if (S / "hud.bin").exists() else None
+    dark = lum if LUMINANCE and lum is not None and not lum.all() else (count == -1).all(-1)
+    return n, count, tk[:R * n].reshape(R, n), flag, tok, dark
 
 
 def fades(dark):
@@ -58,6 +62,17 @@ def scene(tok, dark, b, i):
     return x / (np.linalg.norm(x) + 1e-6)
 
 
+def left(tok, dark, a, i):
+    s = a
+    while s > max(0, a - SPAN) and not dark[s - 1]:
+        s -= 1
+    hi = a - SETTLE if a - SETTLE > s else a
+    if hi <= s:
+        return None
+    x = np.asarray(tok[s:hi, i], np.float32).reshape(hi - s, -1, 64).mean((0, 1))
+    return x / (np.linalg.norm(x) + 1e-6)
+
+
 def stars(col):
     out, last, run, prev = [], None, 0, None
     for r in np.flatnonzero(col >= 0):
@@ -69,8 +84,9 @@ def stars(col):
     return out
 
 
-def own(count, flag, tok, i, c, cap=None):
-    R, dark, lives = len(count), (count[:, i] == -1).all(-1), count[:, i, 2]
+def own(count, flag, tok, i, c, cap=None, dark=None):
+    R, lives = len(count), count[:, i, 2]
+    dark = (count[:, i] == -1).all(-1) if dark is None else dark[:, i]
     fs = fades(dark)
     ev = [{"start": a, "end": b, "kind": kind(lives, a, b, fs[k + 1][0] if k + 1 < len(fs) else R)} for k, (a, b) in enumerate(fs)]
     cuts = sorted({x["end"] for x in ev if x["kind"] == "death"} | {int(r) for r in np.flatnonzero(flag[:, i] & 1) if r > 0})
@@ -81,6 +97,11 @@ def own(count, flag, tok, i, c, cap=None):
         v = scene(tok, dark, s + int(light[0]), i) if len(light) else None
         visited, paid = [v] if v is not None else [], 0
         for x in ev:
+            if not s <= x["start"] < e:
+                continue
+            g = left(tok, dark, x["start"], i) if LEFT else None
+            if g is not None:
+                visited.append(g)
             if x["kind"] != "arrival" or not s <= x["end"] < e:
                 continue
             f = scene(tok, dark, x["end"], i)
@@ -116,9 +137,9 @@ def otsu3(d, bins=256):
 def constant(stores):
     feats, where, kinds = [], [], collections.Counter()
     for S in stores:
-        n, count, _, _, tok = store(S)
+        n, count, _, _, tok, dk = store(S)
         for i in range(n):
-            dark, lives = (count[:, i] == -1).all(-1), count[:, i, 2]
+            dark, lives = dk[:, i], count[:, i, 2]
             fs = fades(dark)
             for j, (a, b) in enumerate(fs):
                 k = kind(lives, a, b, fs[j + 1][0] if j + 1 < len(fs) else len(dark))
@@ -168,21 +189,24 @@ def level_after(T, t):
     return int(T["level"][T["valid"][j]]) if j < len(T["valid"]) and T["valid"][j] - t <= 100 else None
 
 
-def score(runs, c, cap=None):
+def score(runs, c, cap=None, lives=None):
     tot, kinds, sheets, offsets, per = collections.Counter(), collections.Counter(), collections.defaultdict(list), [], []
     for run in runs:
         S = next(p for p in (Path(run) / "store", Path(run) / "run" / "store") if p.exists())
-        n, count, tick, flag, tok = store(S)
+        n, count, tick, flag, tok, dark = store(S)
         D = telemetry(S.parent)
         fs = sorted(glob.glob(str(S.parent / "telem" / "t*.npz")))
         assert int(Path(fs[0]).stem[1:]) == 0 and int(tick[0, 0]) == 0
         D["stars"] = np.concatenate([np.load(f)["stars"] for f in fs])[:len(D["level"])]
         R = min(len(count), len(D["level"]))
-        count, tick, flag, tok = count[:R], tick[:R], flag[:R], tok[:R]
+        count, tick, flag, tok, dark = count[:R], tick[:R], flag[:R], tok[:R], dark[:R]
         assert (tick == np.arange(R)[:, None]).all()
-        here = collections.Counter(body_hours=n * R / 36000)
-        for i in range(n):
-            ev, lives, rises = own(count, flag, tok, i, c, cap)
+        bodies = range(n) if lives is None else sorted(lives[str(run)])
+        here = collections.Counter(body_hours=len(bodies) * R / 36000)
+        for i in bodies:
+            if lives is not None and lives[str(run)][i] is not None:
+                count[:, i, 2] = lives[str(run)][i][:R]
+            ev, lives_, rises = own(count, flag, tok, i, c, cap, dark)
             T = truth({k: v[:R] for k, v in D.items()}, i)
             deaths = [("health", t) for t in T["health"]] + [("exit", t) for t in T["exits"]]
             here["fades"] += len(ev)
@@ -229,8 +253,8 @@ def score(runs, c, cap=None):
                     here["own_arrivals_at_a_true_death"] += "true_death" in x
                     if not at_change and "true_death" not in x:
                         sheets["other_arrivals"].append((str(S.parent), i, (x["start"] - 20, x["start"], x["end"] + 5, x["end"] + 25), f"own arrival, no level change; fade {x['start']}-{x['end']}{' PAID' if x.get('paid') else ''}"))
-            for s, e in lives:
-                light = np.flatnonzero(~(count[s:e, i] == -1).all(-1))
+            for s, e in lives_:
+                light = np.flatnonzero(~dark[s:e, i])
                 seen = {level_after(T, s + int(light[0]))} if len(light) else set()
                 for x in sorted((x for x in ev if x.get("life") == (s, e)), key=lambda x: x["start"]):
                     L = level_after(T, x["end"] + SETTLE)
@@ -241,6 +265,8 @@ def score(runs, c, cap=None):
                     here["arrivals_scored"] += 1
                     here["paid"] += bool(x.get("paid"))
                     here["leak"] += bool(x.get("paid")) and not fresh
+                    if x.get("paid") and not fresh:
+                        sheets["leaks"].append((str(S.parent), i, (x["start"] - 20, x["start"], x["end"] + 5, x["end"] + 25), f"paid arrival at level {L}, seen this life; fade {x['start']}-{x['end']}"))
                     here["fresh"] += fresh
                     here["miss"] += fresh and not x.get("paid")
                     here["miss_scene"] += fresh and not x["new"]

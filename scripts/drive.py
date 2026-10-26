@@ -74,12 +74,12 @@ class Route:
 
 
 class Hud:
-    def __init__(self, reader, harm, n, dev):
+    def __init__(self, reader, harm, n, dev, lives=""):
         from couch.agent.hud import Reader
         spec = importlib.util.spec_from_file_location("harm_sense", Path(harm).with_name("harm.py"))
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        self.net, self.reader = mod.load(harm, dev), Reader(reader, dev)
+        self.net, self.reader, self.lives = mod.load(harm, dev), Reader(reader, dev), Reader(lives, dev) if lives else None
         self.ring = mod.Ring(self.net, n, dev)
         self.stable, self.cand, self.same, self.risk, self.t, self.back = np.full(n, -1), np.full(n, -1), np.zeros(n, int), np.full(n, -10 ** 9), 0, 29
 
@@ -88,6 +88,8 @@ class Hud:
         from couch.agent.hud import SLOTS, split, value
         p = split(self.reader.head(fr))
         v = {k: np.array([value(x) for x in p[k].argmax(-1).cpu().numpy()]) for k in SLOTS}
+        if self.lives is not None:
+            v["lives"] = np.array([value(x) for x in split(self.lives.head(fr))["lives"].argmax(-1).cpu().numpy()])
         hp = p["health"].argmax(-1).cpu().numpy()
         lum = frames[:, ::4, ::4].reshape(len(frames), -1).mean(1)
         dark = (lum < 24) | (lum > 250)
@@ -172,7 +174,7 @@ def learn(a, env, run, cfg, buttons):
             aud = None if not (a.sol_audit and a.sol_max) else Fake(6.0, seed=1) if a.judge == "fake" else sol(a.audit_model, "audit")
             judge = Judge(prim, model, cap=a.judge_cap, random=a.judge_random, audit=aud, audit_model="fake_audit" if a.judge == "fake" else a.audit_model, audit_hour=a.sol_audit, audit_max=a.sol_max,
                           weekly=a.weekly, effort=a.judge_effort, game=cfg["brief"].split("\n")[0].removeprefix("GAME: ").split(" (")[0], seed=a.seed)
-        out = live(env, run, a.minutes, tokens, agent, Hud(a.reader, a.harm, a.envs, dev), foot, store, thinker, lib, seed=a.seed, film=a.film, hz=0.0 if a.rt else a.hz, watch=route, horizon=a.horizon, share=a.share,
+        out = live(env, run, a.minutes, tokens, agent, Hud(a.reader, a.harm, a.envs, dev, a.lives), foot, store, thinker, lib, seed=a.seed, film=a.film, hz=0.0 if a.rt else a.hz, watch=route, horizon=a.horizon, share=a.share,
                    tick0=route.t, save=own, learn=not a.frozen, device=a.device, flow=flow, judge=judge, arrive=a.arrive)
         if thinker is not None and hasattr(thinker, "answers"):
             earlier = json.loads((run / "answers.json").read_text()) if (run / "answers.json").exists() else []
@@ -226,6 +228,7 @@ def main():
     ap.add_argument("--device", default="cuda:0", help="the hands' device (encoder, heads, planner)")
     ap.add_argument("--gpus", default="0", help="CUDA indices the fleet renders on, round-robin over envs")
     ap.add_argument("--reader", default="/home/yezus/agent/runs/k1/hud/reader_v8.pt")
+    ap.add_argument("--lives", default="", help="a lives head (scripts/lives.py, Sol labels of own frames, D016) that replaces --reader's lives digit in the stored count column and the death sense; empty = --reader's")
     ap.add_argument("--arm-wm", default="none", help="bodies (all|none|even|odd|b,b,..) recorded in <run>/s4_arms.json")
     ap.add_argument("--arm-restart", default="none", help="bodies (all|none|even|odd|b,b,..) recorded in <run>/s4_arms.json")
     ap.add_argument("--learner", required=True, help="the one-learner live loop (couch/agent/play.live): stub or random (random 2-10 tick chunks, a control; couch/agent/stub_learner.py) or a checkpoint for --learner-module; every tick the actor's pad goes to the game with full authority; the thinker (--point) only names goals")
