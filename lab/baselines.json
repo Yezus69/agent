@@ -14,5 +14,13 @@
     "measured": "executed vs shuffled chunk AUC 0.843 at 1 s, 0.772 at 2 s, 0.607 at 5 s; relation triplets 11-16%; its CEM planner never steered live (r3/r4 on = off = shuffled)",
     "compliance": "self-supervised on the clean-store list; the LOOP_ON ledger built on it was telemetry-tuned and is not part of this baseline",
     "added": "2026-10-25"
+  },
+  "q2_parent_sol": {
+    "path": "runs/lab/Q2-C0f-trace/20261025-232251/parent.pt",
+    "sha256": "e07d5249951ef193e6601454990fd2c98e3c760f190b5f2fa8b8f20194484220",
+    "what": "Q2's parent for couch.agent.climb: f5's Dyn, foot and flow, goals from the Sol-distilled f5_sol head (R043, no objective line), a zero-output Q head and a fresh chunk head in one checkpoint; beta 1.934, tau 64.4 s, c 0.1252, no cap, chunk weight 200, eps 0.1 (scripts/parent.py)",
+    "measured": "R045 (the same goals through couch.agent.hands): 32 bodies x 20 min real time from power-on, castle 11/32 (3 before the first death), painting room 8/32 (2), BoB 0; R046: through climb its frozen choices equal the parent's",
+    "compliance": "Sol labels from the frozen D008 brief with no objective line (R043); no telemetry in labels, thresholds or selection; Dyn accepted as own experience (D016)",
+    "added": "2026-10-25"
   }
 }

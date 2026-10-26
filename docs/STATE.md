@@ -29,8 +29,11 @@ file under 80 lines. Results go to `lab/results.jsonl`, not here.
   equal offline on four stores). Some game overs segfault the game (rc -11), which restarts in place.
 - **f5_sol base read (R045 SP):** painting room 8/32 (2 before the first death), castle 11/32 (3 before; f5_free 0), BoB 0
   (0 of 236 painting jumps). Q2 under f5_sol: frontier the painting room, any-arrival form, 80 bodies per arm, gamma 64 s.
-- **Next.** C0'-f (Q2-C0f-trace, running 10-25 23:22): parent `runs/lab/Q2-C0f-trace/20261025-232251/parent.pt` (beta 1.93,
-  tau 64.4, no cap), lock-step learning trace, the floor-case rescore, real-time H5 through climb. Then stop before C1.
+- **C0'-f (R046 PP).** Parent `q2_parent_sol` in `lab/baselines.json` (beta 1.93, tau 64.4, no cap). The trace closes one
+  decision end to end; floor case 60/60 deaths, none paid. Open before C1: real time through climb misses H5 by ~1 ms (fleet
+  p99 101 ms in 2 of 4 minutes: trim climb's per-tick work or read 12 bodies per process); learned Q changed ~1% of greedy
+  goals after 19 body-h with 19 paid decisions (first window asks 5%); chunk-head AUC 0.998 looks like scene, not choice;
+  lock-step 48 game body-h per wall-hour per 16-body process (600 h about 12.5 wall-h). C1 is not launched.
 - **What Q2's text misses.** The ladder's health-only death rule misses some drownings that own sense catches (4 in R038),
   and a pit death lowers lives but not health (`WARP_OP_WARP_FLOOR`). Lives drop when Mario lands from the death exit, 1-2 s
   after the fade in BoB. Castle doors between areas fade and most f5_free arrivals are castle rooms, so a level-id truth
