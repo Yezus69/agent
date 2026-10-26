@@ -31,7 +31,10 @@ file under 80 lines. Results go to `lab/results.jsonl`, not here.
   decision end to end; floor case 60/60 deaths, none paid. H5 fixed (R047 SP, 12bc74a: disk writes off the loop's main
   thread; fleet p99 at most 77.7 ms at 2 x 16). Learned Q changed ~1% of greedy goals after 19 body-h (19 paid decisions);
   chunk-head AUC 0.998 looks like scene, not choice; lock-step 48 game body-h per wall-hour per process.
-- **C1 drafted, not launched:** `lab/cards/Q2-C1-learn.md` (passes `lab.py check`), scorer `scripts/c1score.py`. Owner reviews.
+- **Game overs** restart that game from own senses (7563bfb; floor-case death -> per-body restart, lock-step and real time).
+  R048 SP: C1's exact command re-traced (online = offline 16/16 per arm); no game over in 15 body-h, so that path is unit-tested.
+- **C1 launched 10-26** on the owner's go-ahead (00:03): `lab/cards/Q2-C1-learn.md`, run dir `runs/lab/Q2-C1-learn/`. First window
+  at the 25 h checkpoint (about 33 min in); verdict by `scripts/c1score.py` after the reads (about 17 h). Then STATE and report.
 - **What Q2's text misses.** The ladder's health-only death rule misses some drownings that own sense catches (4 in R038),
   and a pit death lowers lives but not health (`WARP_OP_WARP_FLOOR`). Lives drop when Mario lands from the death exit, 1-2 s
   after the fade in BoB. Castle doors between areas fade and most f5_free arrivals are castle rooms, so a level-id truth

@@ -2,7 +2,7 @@
 id: Q2-C1-learn
 question: Q2
 kind: learning
-author: claude-opus-5-5 (session d5d5e7fd, Q2 C1, DRAFT for the owner's review; not launched)
+author: claude-opus-5-5 (session d5d5e7fd, Q2 C1; the owner approved launch after the latency and game-over fixes, 10-26 00:03)
 charter: e33685e62074
 hypothesis: From power-on with the thinker off, the Q2 learner (couch.agent.climb), trained for 600 game body-hours from the f5_sol parent on its own sensed level changes and deaths, reaches the painting room in more frozen real-time reads than the frozen parent and than its shuffled-outcome twin trained the same way.
 falsifier: At 600 game body-hours the learn arm's share of 80 reads reaching the painting room is not above both the frozen parent's and the shuffled twin's (one-sided Fisher p >= 0.05 against either); or learn's per-life painting-room rate is not above frozen's in power-on lives and in respawn lives separately; or learn's deaths per minute alive before each read's first painting-room arrival lie wholly above frozen's (body-bootstrap CI90 of the ratio above 1).
@@ -49,8 +49,9 @@ command: |
   for k in learn25_1 learn75_1 learn200_1; do ~/venvs/gpu/bin/python scripts/ladder.py ../reads/$k --hours wall --out ../ladder_$k.json > /dev/null 2>&1; done
 ---
 
-**DRAFT for the owner's review. Not launched.** Everything below follows lab/QUESTION.md (Q2, D015, D016); numbers that QUESTION.md
-left to C0' come from R041-R046.
+The owner's go-ahead (10-26 00:03, his prompt): "Yes: fix the latency and game-over defects, then launch C1 as Q2 specifies,
+with no design changes." Everything below follows lab/QUESTION.md (Q2, D015, D016); numbers that QUESTION.md left to C0' come
+from R041-R047.
 
 ## What C0' fixed (the inputs to this card)
 
@@ -117,5 +118,6 @@ Stop only for a broken instrument, a constraint breach or spend.
 - Pay is sparse: R046 saw 19 paid decisions in 19.4 game body-h, and greedy goals changed by only about 1 percent; at 600 h that
   is roughly 600 paid decisions per arm.
 - The chunk head's held AUC of 0.998 looks like it recognises the scene before a door, not the chunk that causes the arrival.
-- After a game over the body sits on PRESS START until the next 30-minute restart (the chunks never press START).
+- Game overs: fixed in 7563bfb. The death rule's floor case (own senses) asks for that body's game restart in every arm, lock-step
+  and real time; the chunks still never press START, and credit is cut at the death as before.
 - Forecast 0.15: R003-style loops learned frequent own events, but nothing here has yet moved frozen play from events this sparse.
