@@ -26,8 +26,7 @@ file under 80 lines. Results go to `lab/results.jsonl`, not here.
   dark, scene just left counts as visited) passes on fresh play uncapped (R044: leak 0.12, miss 0), but the death rule
   misses game overs (0/15 from 0 lives, 3 paid as arrivals); floor case added (a fade from 0 with no reading at or below 0 is
   a death), to be rescored once on fresh play. Learner `couch/agent/climb.py` runs live (R040 BR then R042 PP; online senses
-  equal offline on four stores). After a game over a body sits on PRESS START (chunks never press START) until a restart,
-  or the game segfaults (rc -11) and restarts in place: C1's sizing should count that lost time.
+  equal offline on four stores). Some game overs segfault the game (rc -11), which restarts in place.
 - **f5_sol base read (R045 SP):** painting room 8/32 (2 before the first death), castle 11/32 (3 before; f5_free 0), BoB 0
   (0 of 236 painting jumps). Q2 under f5_sol: frontier the painting room, any-arrival form, 80 bodies per arm, gamma 64 s.
 - **Next.** C0'-f (Q2-C0f-trace, running 10-25 23:22): parent `runs/lab/Q2-C0f-trace/20261025-232251/parent.pt` (beta 1.93,
@@ -35,7 +34,8 @@ file under 80 lines. Results go to `lab/results.jsonl`, not here.
 - **What Q2's text misses.** The ladder's health-only death rule misses some drownings that own sense catches (4 in R038),
   and a pit death lowers lives but not health (`WARP_OP_WARP_FLOOR`). Lives drop when Mario lands from the death exit, 1-2 s
   after the fade in BoB. Castle doors between areas fade and most f5_free arrivals are castle rooms, so a level-id truth
-  undercounts new places. Two-class Otsu merged different rooms; c = 0.1252 is three-class Otsu's lower threshold.
+  undercounts new places. Two-class Otsu merged different rooms; c = 0.1252 is three-class Otsu's lower threshold. A game over
+  never lowers the lives count (floor case, R044); afterwards the body sits on PRESS START, which the chunks never press.
 
 ## What exists and is measured (use it; do not rebuild it)
 
