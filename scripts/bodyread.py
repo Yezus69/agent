@@ -80,7 +80,7 @@ def arm(run, log):
         alive0 = [r["alive_body_min"] for r in mins if "alive_body_min" in r and int(r.get("tick", 0)) <= lo]
         am = (alive[-1] if alive else 0) - (alive0[-1] if alive0 else 0)
         deaths = sum(1 for f in fades if f.get("kind") == "death" and lo <= int(f.get("a", f.get("t", 0))) < hi)
-        ck = [c for c in checks if lo < c["t"] <= hi]
+        ck = [c for c in checks if lo + 10 < c["t"] <= hi + 10]
         c = ck[-1] if ck else {}
         W.append({"window": k, "minutes": [lo / 600, hi / 600], "steps_graded": len(gr), "worked_yes": round(sum(s["grade"]["worked"] == "yes" for s in gr) / len(gr), 3) if gr else None,
                   "worked_partly": round(sum(s["grade"]["worked"] == "partly" for s in gr) / len(gr), 3) if gr else None, "own_died": sum(s.get("own") == "died" for s in st),
