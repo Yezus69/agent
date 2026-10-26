@@ -22,5 +22,13 @@
     "measured": "R045 (the same goals through couch.agent.hands): 32 bodies x 20 min real time from power-on, castle 11/32 (3 before the first death), painting room 8/32 (2), BoB 0; R046: through climb its frozen choices equal the parent's",
     "compliance": "Sol labels from the frozen D008 brief with no objective line (R043); no telemetry in labels, thresholds or selection; Dyn accepted as own experience (D016)",
     "added": "2026-10-25"
+  },
+  "q3_parent": {
+    "path": "runs/lab/Q3-C0-rebind/20261026-105928/parent/parent.pt",
+    "sha256": "37005c6981368633e56ab3f79083c6e3d13c44a815aa80a57d7a3c42510a8035",
+    "what": "Q3's parent for couch.agent.two: f5's Dyn, foot and flow (frozen), the f5_sol pointer head as the reflex between answers (R043), constant chunk and twin heads at w 0; the thinker gpt-6.1-sol at medium effort with the PLAY text player.HANDS, REFLECT, the short base instructions and the D008 brief (e154275c), cadence 12 s between asks, a 1.5-s camera-turn window, 1-5 tries of at most 20 s, 10-s edges, frames 15/10/5/0 s old, 16 bodies per process, and the time-zero notebook (one REFLECT call on the brief alone, notebook sha cd42b684, beside parent.pt); all by hash in the checkpoint's manifest, which couch.agent.two checks at load",
+    "measured": "R054 (the time-zero notebook: 6 sections, 16 assignments, names rule course 14/16 assignments) and R055 (rebound unchanged after the review's fixes); thinker-led base read pending (Q3-C0a-base)",
+    "compliance": "Sol's own prior writes the notebook (H2: names are reported, R043's rule); no telemetry in labels, thresholds or selection; Dyn accepted as own experience (D016); the notebook copy is read-only in every read",
+    "added": "2026-10-26"
   }
 }
