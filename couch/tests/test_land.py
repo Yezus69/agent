@@ -123,3 +123,19 @@ def test_a_learning_arm_starts_its_trainer_thread_and_stops_it():
     frozen = make(learn=False)
     frozen.start()
     assert frozen.thread is None
+
+
+def test_the_chunk_head_reads_the_rollout_states_it_would_have_recomputed():
+    from couch.agent.motor import Dyn
+    torch.manual_seed(0)
+    dyn = Dyn(F).eval()
+    B, S = 2, 5
+    tok3 = torch.randint(-60, 60, (B, 3, 15, 20, 64), dtype=torch.int8)
+    prev = torch.randint(0, 2, (B, 2, len(F)))
+    foot3 = torch.rand(B, 3, 5) * 100
+    futs = torch.randint(0, 2, (B, S, 20, len(F)))
+    dyn.rollout(tok3, prev, foot3, futs)
+    with torch.no_grad():
+        h0 = dyn.init(tok3, torch.cat([land.onehot(prev[:, 0], F), land.onehot(prev[:, 1], F)], -1), foot3)
+        a, b = land.pooled(dyn, dyn.last[1], futs, dyn.last[2]), land.pooled(dyn, h0, futs)
+    assert dyn.last[0] is futs and torch.allclose(a, b, atol=1e-5)

@@ -26,9 +26,10 @@ class Head(nn.Module):
         return self.net(z)[..., 0]
 
 
-def pooled(dyn, h0, futs):
+def pooled(dyn, h0, futs, h=None):
     B, S, n = futs.shape[:3]
-    h = dyn.gru(onehot(futs, dyn.factors).flatten(0, 1), h0[:, None].expand(-1, S, -1).reshape(B * S, -1)[None].contiguous())[0].view(B, S, n, -1)
+    if h is None:
+        h = dyn.gru(onehot(futs, dyn.factors).flatten(0, 1), h0[:, None].expand(-1, S, -1).reshape(B * S, -1)[None].contiguous())[0].view(B, S, n, -1)
     return torch.cat([h0[:, None].expand(-1, S, -1), h.amax(2), h[:, :, -1]], -1)
 
 
@@ -50,8 +51,14 @@ class Score:
     @torch.no_grad()
     def cost(self, idx, tok3, prev, foot3, futs, d, goals):
         a = self.agent
+        last = getattr(a.dyn, "last", None)
+        if last is not None and last[0] is futs:
+            z = pooled(a.dyn, last[1], futs, last[2])
+        else:
+            h0 = a.h0[idx] if a.h0 is not None else a.dyn.init(tok3, torch.cat([onehot(prev[:, 0], a.dyn.factors), onehot(prev[:, 1], a.dyn.factors)], -1), foot3)
+            z = pooled(a.dyn, h0, futs)
         with a.hlock:
-            p = torch.sigmoid(a.land(pooled(a.dyn, a.h0[idx], futs)))
+            p = torch.sigmoid(a.land(z))
         out = d - a.weight * p
         b0, b1 = d.argmin(-1), out.argmin(-1)
         flip = (b0 != b1).cpu().numpy()
@@ -76,30 +83,37 @@ class Lander(hands.Hands):
         self.h0, self.ring, self.wins, self.resets = None, collections.deque(maxlen=T + LAG + self.wait + 4), [[] for _ in range(self.n)], [[] for _ in range(self.n)]
         self.pos, self.neg, self.evals, self.negs, self.seen = [], collections.deque(maxlen=200000), [], 0, 0
         self.rng, self.halt, self.thread, self.steps, self.loss = np.random.default_rng(seed + 101), False, None, 0, 0.0
-        self.tdev, self.plog = torch.device(train_device) if train_device else self.dev, None
+        self.tdev, self.plog, self.logs, self.llock = torch.device(train_device) if train_device else self.dev, None, [], threading.Lock()
         self.live = copy.deepcopy(self.land).to(self.tdev).train()
         self.opt = torch.optim.AdamW(self.live.parameters(), lr, weight_decay=1e-4)
 
     @torch.no_grad()
     def act(self, h, z, goal, left):
+        t = self.t
+        if not self.learn:
+            return super().act(h, z, goal, left)
         prev = torch.as_tensor(np.stack([self.last, self.next], 1), device=self.dev)
         self.h0 = self.dyn.init(self.tok3, torch.cat([onehot(prev[:, 0], self.dyn.factors), onehot(prev[:, 1], self.dyn.factors)], -1), self.foot3)
         for i in np.flatnonzero(self.reset):
             self.resets[i].append(self.t)
-        t = self.t
         out = super().act(h, z, goal, left)
         self.ring.append((t, self.h0.half(), self.last.copy()))
-        if self.learn:
-            self.settle(t - T - LAG - self.wait)
+        self.settle(t - T - LAG - self.wait)
         return out
 
     def relabel(self, t, y):
         return y
 
     def log(self, row):
-        if self.plog is not None:
+        with self.llock:
+            self.logs.append(json.dumps(row))
+
+    def flush(self):
+        with self.llock:
+            rows, self.logs = self.logs, []
+        if self.plog is not None and rows:
             with open(self.plog, "a") as fh:
-                fh.write(json.dumps(row) + "\n")
+                fh.write("\n".join(rows) + "\n")
 
     def outcome(self, i, onset, success):
         self.seen += 1
@@ -147,6 +161,7 @@ class Lander(hands.Hands):
         self.halt = True
         if self.thread is not None:
             self.thread.join(10)
+        self.flush()
 
     def loop(self):
         while not self.halt:
@@ -182,6 +197,7 @@ class Lander(hands.Hands):
 
     @torch.no_grad()
     def stats(self):
+        self.flush()
         spread, flips = self.counts["bonus_spread"] / max(self.counts["bonus_n"], 1), self.counts["flips"]
         out = super().stats() | {"learner": "lander", "steps": self.steps, "loss": round(self.loss, 5), "pos": len(self.pos), "negs": self.negs, "outcomes": self.seen, "bonus_spread": round(spread, 2), "flips": flips}
         with self.block:

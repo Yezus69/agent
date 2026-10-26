@@ -248,6 +248,7 @@ class Dyn(nn.Module):
         p = torch.cat([onehot(prev[:, 0], self.factors), onehot(prev[:, 1], self.factors)], -1)
         h0 = self.init(tok3, p, foot3, tokg, footg)[:, None].expand(-1, S, -1).reshape(B * S, -1)
         h = self.gru(onehot(futs, self.factors).flatten(0, 1), h0[None].contiguous())[0]
+        self.last = (futs, h0.view(B, S, -1)[:, 0], h.view(B, S, T, -1))
         o = self.out(h).view(B, S, T, 3)
         pix = foot3[:, -1, None, None, :2] + o[..., :2]
         if support:

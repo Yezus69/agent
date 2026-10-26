@@ -57,7 +57,7 @@ def fake(n=2, shuffle=False):
     c.sense = climb.Sense(n, 0.1252)
     c.D = {k: [] for k in ("body", "t", "g", "prop", "next", "A", "died", "trunc", "settled", "k0")}
     c.cur, c.closed, c.fades, c.recent, c.counts = [None] * n, [collections.deque() for _ in range(n)], [collections.deque() for _ in range(n)], collections.deque(), collections.Counter()
-    c.tokf, c.learn = None, True
+    c.tokf, c.learn, c.logs, c.llock = None, True, [], __import__("threading").Lock()
     return c
 
 
@@ -98,6 +98,7 @@ def test_sarsa_target_bootstraps_from_the_next_decision_taken(tmp_path):
     c.dir, c.tdev, c.tau, c.qsteps, c.qloss, c.sync, c.qlock = tmp_path, torch.device("cpu"), 100.0, 0, 0.0, 200, __import__("threading").Lock()
     rows = []
     c.log = rows.append
+    c.logs, c.llock = [], __import__("threading").Lock()
     c.q = climb.qhead()
     c.qlive = climb.qhead()
     c.qopt = torch.optim.SGD(c.qlive.parameters(), 0.0)

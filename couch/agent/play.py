@@ -4,6 +4,7 @@ import inspect
 import json
 import math
 import os
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -24,6 +25,15 @@ PIECE, KEY = 9000, 600
 EVERY, SHOW, MISS, RATE = 50, 24, 100.0, (1 / 60, 1 / 6)
 
 
+def append(path, b):
+    with open(path, "ab") as fh:
+        fh.write(b)
+
+
+def pack(path, items, j):
+    dump(path, tick=np.array([x[0] for x in items], np.int32), jpg=np.frombuffer(b"".join(x[j] for x in items), np.uint8), off=np.cumsum([0] + [len(x[j]) for x in items]))
+
+
 def dump(path, **cols):
     with open(path.with_suffix(".tmp"), "wb") as fh:
         np.savez(fh, **cols)
@@ -39,7 +49,7 @@ class Recorder:
         self.film, self.stride, self.keep, self.off = film, stride, keep, False
         self.saver = ThreadPoolExecutor(1)
         self.ep = np.array([1 + max([int(p.stem.split("_")[1]) for p in self.path.glob(f"e{i:02d}_?????.npz")], default=-1) for i in range(n)])
-        self.rows, self.frames = [[] for _ in range(n)], [[] for _ in range(n)]
+        self.rows, self.frames, self.since = [[] for _ in range(n)], [[] for _ in range(n)], [0] * n
 
     def add(self, i, tick, label, pad, jpg):
         if self.off:
@@ -48,17 +58,15 @@ class Recorder:
             self.rows[i].append((tick, label, jpg))
         if tick % KEY == 0:
             self.keys[i] = self.keys[i][-2:] + [(tick, jpg)]
-            self.saver.submit(dump, self.now / f"e{i:02d}.npz", tick=np.array([t for t, _ in self.keys[i]], np.int32), jpg=np.frombuffer(b"".join(j for _, j in self.keys[i]), np.uint8),
-                              off=np.cumsum([0] + [len(j) for _, j in self.keys[i]]))
-            rows = list(self.rows[i])
-            self.saver.submit(dump, self.now / f"e{i:02d}_open.npz", tick=np.array([r[0] for r in rows], np.int32), jpg=np.frombuffer(b"".join(r[2] for r in rows), np.uint8),
-                              off=np.cumsum([0] + [len(r[2]) for r in rows]))
+            self.saver.submit(pack, self.now / f"e{i:02d}.npz", list(self.keys[i]), 1)
+            rows, self.since[i] = self.rows[i][self.since[i]:], len(self.rows[i])
+            self.saver.submit(pack, self.now / f"e{i:02d}_open_{tick:09d}.npz", rows, 2)
         if i < self.film and tick % self.stride == 0:
             self.frames[i].append((tick, pad.copy(), jpg))
 
     def close(self, i, outcome):
         rows, frames, path = self.rows[i], self.frames[i], self.path / f"e{i:02d}_{self.ep[i]:05d}.npz"
-        self.rows[i], self.frames[i], self.ep[i] = [], [], self.ep[i] + 1
+        self.rows[i], self.frames[i], self.ep[i], self.since[i] = [], [], self.ep[i] + 1, 0
         if rows:
             self.saver.submit(self.save, rows, frames, path, outcome, i)
 
@@ -68,7 +76,8 @@ class Recorder:
              jpg=np.frombuffer(b"".join(jp), np.uint8), off=np.cumsum([0] + [len(x) for x in jp]), film_tick=np.array([r[0] for r in frames], np.int32),
              film_pad=np.array([r[1] for r in frames] or np.zeros((0, 0)), np.int8), film_jpg=np.frombuffer(b"".join(fj), np.uint8),
              film_off=np.cumsum([0] + [len(x) for x in fj]), outcome=np.array(json.dumps(outcome)))
-        (self.now / f"e{i:02d}_open.npz").unlink(missing_ok=True)
+        for f in self.now.glob(f"e{i:02d}_open*.npz"):
+            f.unlink(missing_ok=True)
         for old in sorted(self.path.glob(f"e{i:02d}_?????.npz"))[:-self.keep]:
             old.unlink(missing_ok=True)
 
@@ -120,7 +129,7 @@ def frame_at(run, body, tick, slack=5):
         z = np.load(f)
         m = np.flatnonzero(z["body"] == body)
         look(z["tick"][m], lambda j: unjpeg(z["jpg"][z["off"][m[j]]:z["off"][m[j] + 1]]))
-    for f in sorted(run.glob(f"episodes/e{body:02d}_*.npz")) + [run / "now" / f"e{body:02d}_open.npz", run / "now" / f"e{body:02d}.npz"]:
+    for f in sorted(run.glob(f"episodes/e{body:02d}_*.npz")) + sorted(run.glob(f"now/e{body:02d}_open*.npz")) + [run / "now" / f"e{body:02d}.npz"]:
         if best[2] == 0 or not f.exists():
             continue
         try:
@@ -137,7 +146,7 @@ class Keys:
     def __init__(self, run, n, every=EVERY, cap=6000):
         self.run, self.n, self.every, self.cap = Path(run), n, every, cap
         (self.run / "keys").mkdir(parents=True, exist_ok=True)
-        self.rows, self.buf = collections.OrderedDict(), []
+        self.rows, self.buf, self.saver = collections.OrderedDict(), [], ThreadPoolExecutor(1)
 
     def add(self, tick, jp, emb):
         for i, (j, e) in enumerate(zip(jp, emb)):
@@ -152,7 +161,7 @@ class Keys:
         rows, self.buf = [(k,) + self.rows[k] for k in self.buf if k in self.rows], []
         if rows:
             jp = [r[3] for r in rows]
-            dump(self.run / "keys" / f"k{rows[0][2]:09d}.npz", id=np.array([r[0] for r in rows]), body=np.array([r[1] for r in rows], np.int32), tick=np.array([r[2] for r in rows], np.int64),
+            self.saver.submit(dump, self.run / "keys" / f"k{rows[0][2]:09d}.npz", id=np.array([r[0] for r in rows]), body=np.array([r[1] for r in rows], np.int32), tick=np.array([r[2] for r in rows], np.int64),
                  jpg=np.frombuffer(b"".join(jp), np.uint8), off=np.cumsum([0] + [len(x) for x in jp]), emb=np.stack([r[4] for r in rows]).astype(np.float16))
 
     def restore(self, files=8):
@@ -437,16 +446,21 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
         agent.plog = str(run / "plans.jsonl")
     trace, payr, pays = open(run / "trace.bin", "ab"), np.zeros(n, np.float32), np.zeros(n, np.uint8)
 
+    writer, wrote, llock, rstats = ThreadPoolExecutor(1), collections.deque(), threading.Lock(), collections.Counter()
+
     def settle(rw):
         store.add(**rw)
         rix = store.rows - 1
         val, dk = readings(np.asarray(rw["count"])[None], np.asarray(rw["hud"])[None])
-        for e in led.step(rix, val[0], dk[0], rw["flag"]):
+        with llock:
+            evs = list(led.step(rix, val[0], dk[0], rw["flag"]))
+        for e in evs:
             if e["r"]:
                 patch(store.root, "r", e["tick"], e["body"], n, e["r"])
             patch(store.root, "rsrc", e["tick"], e["body"], n, e["src"])
             jlog("ledger.jsonl", e | {"row": e["tick"], "tick": int(e["tick"] - base + tick0), "seen_tick": int(rw["tick"][0])})
-            stats["r_" + e["field"]] += 1
+            with llock:
+                rstats["r_" + e["field"]] += 1
 
     def jlog(name, r):
         with open(run / name, "a") as fh:
@@ -593,7 +607,9 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
                     lat["age"] += info["frame_age_ms"].tolist()
                 pend.append(row)
             while len(pend) > late_by:
-                settle(pend.popleft())
+                wrote.append(writer.submit(settle, pend.popleft()))
+            while wrote and wrote[0].done():
+                wrote.popleft().result()
             if hasattr(agent, "see"):
                 agent.see(fr)
             with lock, torch.no_grad():
@@ -626,7 +642,7 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
             tr["tick"], tr["body"], tr["src"], tr["pad"] = tick, np.arange(n), psrc, pads
             if hasattr(agent, "ptick"):
                 tr["ptick"], tr["pver"], tr["ver"] = agent.ptick.cpu().numpy(), agent.pver_of.cpu().numpy(), agent.version
-            trace.write(tr.tobytes())
+            wrote.append(writer.submit(trace.write, tr.tobytes()))
             t_act = time.perf_counter_ns()
             ftp.append((t_act - t_obs) / 1e6)
             lat["cap"] += ((t_act - seen) / 1e6).tolist()
@@ -657,14 +673,16 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
                 for i in np.flatnonzero(held & (rt >= 0) & (rt <= arrive)):
                     if gid[i] is None:
                         continue
-                    pr = led.pay(i, gid[i])
+                    with llock:
+                        pr = led.pay(i, gid[i])
                     payr[i], pays[i] = payr[i] + pr, pays[i] | (GOAL if pr else 0)
                     jlog("ledger.jsonl", {"body": int(i), "tick": tick, "field": "goal", "goal": gid[i], "route_ticks": int(rt[i]), "r": round(float(pr), 4), "src": int(GOAL) if pr else 0})
                     stats["arrived"] += 1
                     stats["goal_paid"] += pr > 0
                     end(i, "arrived")
                     came[i] = True
-                    lstate.write_text(json.dumps(led.state()))
+                    with llock:
+                        lstate.write_text(json.dumps(led.state()))
             for i in np.flatnonzero(reached.cpu().numpy()):
                 end(i, "reached", p[i])
             for i in np.flatnonzero((cmd & ~reached & (left <= 0)).cpu().numpy() & ~came):
@@ -701,8 +719,7 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
             if xp.any() or any(f is not None for f in tries.fam):
                 pl = np.zeros(n, ROW)
                 pl["tick"], pl["i"], pl["flag"], pl["cell"], pl["gx"], pl["gy"] = tick, -1, np.where(xp, XP | ACTIVE, 0), pads[:, 0], np.nan_to_num(tries.pt[:, 0]), np.nan_to_num(tries.pt[:, 1])
-                with open(run / "plan.bin", "ab") as fh:
-                    fh.write(pl.tobytes())
+                wrote.append(writer.submit(append, run / "plan.bin", pl.tobytes()))
             for i in range(n):
                 if d[i]:
                     recent[i].clear()
@@ -743,9 +760,11 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
                     game = now
                 r |= (env.deadline_stats() if hasattr(env, "deadline_stats") else {}) | ({"store_rows": store.rows} if store is not None else {})
                 r |= (agent.stats() if hasattr(agent, "stats") else {}) | (thinker.stats() if thinker is not None and hasattr(thinker, "stats") else {}) | att.stats() | (judge.stats() if judge is not None else {})
-                r |= {"ledger": led.count, "paid": len(led.paid)}
-                trace.flush()
-                lstate.write_text(json.dumps(led.state()))
+                with llock:
+                    r |= {"ledger": led.count, "paid": len(led.paid)} | dict(rstats)
+                    rstats.clear()
+                    lstate.write_text(json.dumps(led.state()))
+                wrote.append(writer.submit(trace.flush))
                 ftp, rtl, stats, lat = [], [], collections.Counter(), collections.defaultdict(list)
                 log(run, r)
                 (run / "commands.pos").write_text(str(cpos))
@@ -761,6 +780,9 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
     finally:
         if hasattr(agent, "stop"):
             agent.stop()
+        writer.shutdown(wait=True)
+        for f in wrote:
+            f.result()
         if store is not None:
             if row is not None:
                 row["pad"] = row.pop("sampled")
@@ -771,6 +793,7 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
         lstate.write_text(json.dumps(led.state()))
         trace.close()
         keys.flush()
+        keys.saver.shutdown(wait=True)
         for o in list(tries.open):
             tries.save(o)
         tries.manifest(tick)
