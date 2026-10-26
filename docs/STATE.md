@@ -8,25 +8,25 @@ covers why nothing learned, and `CATALOGUE.md` lists all 50 architectures. The l
 
 - No learned policy has taken a star. Learning from own experience worked only for frequent, self-sensed events (R001-R010).
   Every precise act at the Chain Chomp post came from authored code (R012, R013).
-- The charter was ratified on 10-25 (D011). The protected question Q1 (rung B0) is open since 10-25 (D012): can a learner here
-  improve a precise, object-relative act from its outcomes, and is the sense or the learner the block?
-- C0 (instruments) ran on 10-25. Q1's base rate is R030: 0.038 raised landings per jump from land (138 of 3,607) in the
-  pilot's clean run, under the frozen evaluator `scripts/landings.py`. It depends on the site: 0.083 in the castle painting
-  room, 0.024 in BoB's lift pit, 0.001 on the castle grounds. The provisional 0.08 counted slopes, short stays and lift rides.
-  Supply and latency on core's live path (R031): 16 bodies per process meet H5 (10.0 decisions per second per body, 0.08% of
-  boundaries held, capture-to-pad p99 at most 64 ms, fleet counter at most 94 ms) with 708 jumps from land per body-hour. All
-  those jumps were on the castle grounds and none was a raised landing (0 of 2,332). The planner was idle (no goals), so a
-  C2 learner's own compute is not covered.
-- **Q1 was superseded by the owner at 19:09 (D014).** The progress question replaces it once red-teamed. The landing-skill
-  C2a plan was dropped and not launched. What its setup left on `core` (D013, R032, R033):
-  - `f5_dyn` restored as `couch/agent/hands.py`, matching the audit: castle 7/12, course 4/12, 0.0017 raised landings per
-    jump, H5 met at 12 bodies. `jepa_v2` never leaves the castle grounds (R031).
-  - The online evaluator `scripts/landings.Stream` equals the offline one (350/350). `couch/agent/land.py` is an
-    oracle-paid landing head on Dyn's imagined chunks (`drive.py --oracle`, diagnostic only).
+- Charter ratified 10-25 (D011). **Q1 was superseded by the owner at 19:09 (D014)**; the progress question replaces it once
+  red-teamed. The landing-skill C2a plan was dropped and not launched.
+- Carried over from Q1's C0 and C2a setup (R030-R033, D013):
+  - `scripts/landings.py`: raised landings per jump 0.038 in the pilot, by site 0.083 (castle painting room), 0.024 (BoB lift
+    pit), 0.001 (castle grounds). Its online `Stream` equals it (350/350).
+  - `f5_dyn` restored as `couch/agent/hands.py`, matching the audit: castle 7/12, course 4/12 in 20 min, H5 met. 16 bodies per
+    process meet H5 on the live path. `jepa_v2` never leaves the castle grounds (R031).
+  - `couch/agent/land.py`: an oracle-paid head on Dyn's imagined chunks that biases the planner (`--oracle`, diagnostic).
   - Lock-step runs about 43 game body-hours per wall-hour at 16 bodies per process.
   - **Site drifts with play time.** After 13-69 game-minutes some bodies reach the courtyard and land on its walkways about
-    100 times each. Both learning arms reached 0.012-0.016 raised landings per jump against 0.0017 frozen, the shuffled twin
-    higher. Read progress only on frozen checkpoints of fixed length from power-on.
+    100 times each. Both learning arms hit 7-10x the frozen rate, the shuffled one higher. Read progress only on frozen
+    checkpoints of fixed length from power-on.
+- **What a progress learner on `hands.py` would need** (judgement, untested):
+  - A decision on the progress horizon. The pointer's goal (5.3 per body-minute) is one; a 2-s chunk head cannot credit a route.
+  - Its own events from pixels (H1): fades (`Hud.read` dark, at every door, painting, death and exit), camera cuts, and HUD
+    lives. Old stores' death bits were admitted by telemetry (PROVENANCE).
+  - A new-place event (a fade, then tokens far from this life's scenes, no lives drop) is general (H6) and harder to farm
+    than appearance novelty (R019).
+  - Scoring by `drive.py`'s Route stages (deaths fixed, fa974eb). A game restart (3 in 43 body-hours) means a new power-on.
 
 ## What exists and is measured (use it; do not rebuild it)
 
@@ -37,9 +37,8 @@ covers why nothing learned, and `CATALOGUE.md` lists all 50 architectures. The l
 - **Controls.** Dyn f5 (baseline `f5_dyn`): walking learned by experiment (R008); a random-shooting planner over coherent chunks
   toward the distilled pointer's screen goals. Its thinker-off path runs on `core` through `couch/agent/hands.py`
   (`--learner runs/hands/f5/dyn.pt --learner-module couch.agent.hands`; R032).
-- **Q1's evaluator** (`scripts/landings.py`, evaluation only, never read by the agent). An attempt is a jump from land; falls
-  and knockbacks are not attempts. A success lands at least 60 u above the take-off floor and stays there 0.5 s, on an object
-  or a step (game collision meshes from `extern/sm64-port`). Two 24+24 check sheets agreed with the film 96/96 (R030).
+- **Landing evaluator** (`scripts/landings.py`, evaluation only): a jump from land that lands 60 u up on an object or a step
+  (game collision meshes) and stays 0.5 s. Two 24+24 check sheets agreed with the film 96/96 (R030).
 - **World model.** JEPA v2 (baseline `jepa_v2`) is action-conditioned at 1-2 s (R010). Its live planner wiring never steered
   (R022).
 - **Senses an agent may load** (no telemetry in labels, thresholds or selection): the lives reader (0.963 / 0.981), coins (39/40
