@@ -21,12 +21,10 @@ file under 80 lines. Results go to `lab/results.jsonl`, not here.
   read (R039 VN): castle 14/32 (0 before the first death), painting room 5/32, BoB 3/32; gamma 180 s.
 - **10-25 night (session d5d5e7fd).** D008 brief frozen by the owner (sha256 e154275c, 1,615 words). f5_sol passes (R043 SP):
   Sol pointed on the brief alone (2,115 answers, 0.4% name a course or star), head hit48 0.604 vs 0.116 shuffled, 0.108 mean
-  heatmap; parent goals from `runs/lab/Q2-C0c-sol/20261025-215819/head_final.pt`. Fresh lives head (R041 SP, 0.998 vs
-  reader_v8 0.906, digit 1 9/9): `--lives runs/lab/Q2-C0b-lives/20261025-222753/lives_head.pt`. Revised scene rule (luminance
-  dark, scene just left counts as visited) passes on fresh play uncapped (R044: leak 0.12, miss 0), but the death rule
-  misses game overs (0/15 from 0 lives, 3 paid as arrivals); floor case added (a fade from 0 with no reading at or below 0 is
-  a death), to be rescored once on fresh play. Learner `couch/agent/climb.py` runs live (R040 BR then R042 PP; online senses
-  equal offline on four stores). Some game overs segfault the game (rc -11), which restarts in place.
+  heatmap (`runs/lab/Q2-C0c-sol/20261025-215819/head_final.pt`). Fresh lives head (R041 SP, 0.998 vs 0.906, digit 1 9/9):
+  `--lives runs/lab/Q2-C0b-lives/20261025-222753/lives_head.pt`. Scene rule revised (luminance dark, scene just left is
+  visited): uncapped on fresh play (R044: leak 0.12, miss 0); death rule's floor case for game overs (R044, R046).
+  Learner `couch/agent/climb.py` (R040, R042). Some game overs segfault the game (rc -11), which restarts in place.
 - **f5_sol base read (R045 SP):** painting room 8/32 (2 before the first death), castle 11/32 (3 before; f5_free 0), BoB 0
   (0 of 236 painting jumps). Q2 under f5_sol: frontier the painting room, any-arrival form, 80 bodies per arm, gamma 64 s.
 - **C0'-f (R046 PP).** Parent `q2_parent_sol` in `lab/baselines.json` (beta 1.93, tau 64.4, no cap). The trace closes one
