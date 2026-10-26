@@ -10,4 +10,5 @@ when the window closes.
   `lab/proposals/2026-10-26-foothold-critic.md` (evidence and the three designs in `runs/lab/proposals/2026-10-26-motor/`): a
   contrastive "foothold" critic trained on forced 2-s pad chunks, labelled by where the own foot head next stands, scoring the
   planner's chunks. Odds by its authors: offline pre-check passes 0.4, primary rises 0.15, visible BoB progress at most 0.05.
-  Prior hits: GCSL (8 tries), x1K scorer K, cf2 landing head, R006, the 10-17 forced-row rule. Awaits the owner's decision.
+  Prior hits: GCSL (8 tries), x1K scorer K, cf2 landing head, R006, the 10-17 forced-row rule. Closed 10-26 by the owner after
+  its offline pre-check failed (R052 VN); no live run.
