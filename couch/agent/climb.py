@@ -245,6 +245,8 @@ class Climb(land.Lander):
         self.settle_decisions()
         if self.learn and self.marks and self.t * self.n / 36000 >= self.marks[0] and self.dir is not None:
             self.save(self.dir / f"ckpt_{self.marks.pop(0)}h.pt")
+            if not self.marks:
+                (self.dir.parent / "STOP").touch()
         return out
 
     def decide(self, i, t, g, prop, tok3, k0, spread):
