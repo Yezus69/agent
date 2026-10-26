@@ -1,0 +1,348 @@
+import threading
+import time
+from concurrent.futures import Future
+
+import numpy as np
+import pytest
+import torch
+
+from couch.agent import body, player
+from couch.agent.motor import Chunks, Dyn, Head, Proposer
+from couch.agent.words import canon
+
+BUTTONS = ["A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START"]
+CAMERA = ("C_LEFT", "C_RIGHT", "C_UP", "C_DOWN")
+FACT = [25] + [2] * 8
+DEV = "cuda:0" if torch.cuda.is_available() else "cpu"
+
+
+class Foot:
+    def __init__(self, n):
+        self.uv, self.air = torch.full((n, 2), 160.0), torch.zeros(n)
+
+    def __call__(self, tok3, img=None):
+        return torch.cat([self.uv, torch.ones(len(self.uv), 2), self.air[:, None]], 1)
+
+
+class Flow:
+    def carry(self, px, a, b, prev):
+        return px, torch.ones(px.shape[:2])
+
+
+class Words:
+    def __init__(self, delay=0.0):
+        self.index, self.texts, self.delay, self.lock = {}, [], delay, threading.Lock()
+
+    def ids(self, texts):
+        time.sleep(self.delay)
+        with self.lock:
+            for k in map(canon, texts):
+                if k not in self.index:
+                    self.index[k] = len(self.texts)
+                    self.texts.append(k)
+            return [self.index[canon(x)] for x in texts]
+
+    def vectors(self, ids):
+        return torch.stack([torch.nn.functional.normalize(torch.randn(256, generator=torch.Generator().manual_seed(1000 + int(i))), dim=0) for i in ids])
+
+
+class S2:
+    def __init__(self, delay=None, auto=None):
+        self.weekly, self.calls, self.delay, self.auto = 0, [], delay, auto
+
+    def ask(self, text, frames=(), schema=None, effort=None, key=None, scale=2, model=None, cap=None, timeout=None, **kw):
+        f = Future()
+        self.calls.append({"text": text, "key": key, "f": f, "model": model})
+        if self.delay is not None:
+            threading.Thread(target=lambda: (time.sleep(self.delay), f.set_result(self.auto(key) if self.auto else None)), daemon=True).start()
+        return f
+
+    def cooling(self, model=None):
+        return False
+
+    def meter(self):
+        if self.delay is not None:
+            time.sleep(self.delay)
+        return self.weekly
+
+    def stats(self):
+        return {}
+
+    def close(self):
+        pass
+
+
+def plan(*steps, grades=(), hint=(-1, -1)):
+    return {"where": "grass", "grades": [{"step": k, "worked": w, "at_s": s, "did": d} for k, w, s, d in grades], "plan": [{"do": d, "done_when": "it is done", "within_s": w} for d, w in steps],
+            "hint_x": hint[0], "hint_y": hint[1], "note": "", "keep_frame": False}
+
+
+def make(tmp, n=2, learn=False, shuffle=False, think=True, s2=None, words=None, dev="cpu"):
+    torch.manual_seed(0)
+    s2, words = s2 or S2(), words or Words()
+    th = body.Commands(s2, "BRIEF", n, player.Notebook(tmp / "nb"), tmp, words, read=not learn, cap=50, meter_every=3600.0) if think else None
+    a = body.Body(Dyn(FACT).eval(), Foot(n), Flow(), Proposer(Head().eval(), n), n, FACT, dev, samples=16, thinker=th, words=words, learn=learn, shuffle=shuffle, run=tmp, buttons=BUTTONS, camera=CAMERA)
+    return a, s2
+
+
+TOK = torch.zeros(1, 15, 20, 64, dtype=torch.int8)
+
+
+def toks(seed, n):
+    return torch.randint(-60, 60, (n, 15, 20, 64), dtype=torch.int8, generator=torch.Generator().manual_seed(seed))
+
+
+def frame(t, n):
+    f = torch.zeros(n, 240, 320, 3, dtype=torch.uint8)
+    f[:, 0, 0, 0], f[:, 0, 0, 1] = t % 256, t // 256
+    return f
+
+
+def step(a, hud=None, tok=None, first=None):
+    n = a.n
+    a.see(frame(a.t, n))
+    a.observe(TOK.expand(n, -1, -1, -1).clone() if tok is None else tok, None, torch.tensor([[1, 4, 0, 0]] * n) if hud is None else hud, None, np.zeros(n, bool) if first is None else first)
+    return a.act(None, None, None, None).sample()
+
+
+def until(a, cond, limit=3000, **kw):
+    while not cond():
+        step(a, **kw)
+        assert a.t < limit
+    return a.t
+
+
+def flush(a):
+    a.disk.submit(lambda: None).result()
+    if a.th is not None:
+        a.th.disk.submit(lambda: None).result()
+
+
+def test_one_decision_per_body_per_second_runs_its_chunk_open_loop_and_logs_its_propensity(tmp_path, monkeypatch):
+    monkeypatch.setattr(body, "MATURE", 40)
+    a, _ = make(tmp_path, n=3, learn=True, think=False)
+    hist = {}
+    for t in range(700):
+        step(a)
+        hist[t] = a.last.copy()
+    rec = a.data[:a.ndata]
+    assert len(rec) > 150 and set(np.unique((rec["t"] - rec["body"]) % body.EVERY)) == {0}
+    for r in rec:
+        sent = np.stack([hist[u][r["body"]] for u in range(r["t"] + 1, r["t"] + 21)])
+        assert (r["exe"] == sent).all() and (r["exe"][:body.EVERY] == r["futs"][r["pick"], :body.EVERY]).all()
+        greedy = 0
+        assert abs(r["prop"] - (body.EPS / body.K + (1 - body.EPS) * (r["pick"] == greedy))) < 1e-6
+    assert 0.2 < rec["xp"].mean() < 0.4 and (rec["pick"][~rec["xp"]] == 0).all() and rec["held"].sum() == (rec["body"] % body.HELD == body.HELD - 1).sum()
+
+
+def test_consequence_labels_read_the_10_and_20_ticks_after_the_decision(tmp_path, monkeypatch):
+    monkeypatch.setattr(body, "MATURE", 60)
+    a, _ = make(tmp_path, n=2, learn=True, think=False)
+    hist, dark = {}, {}
+    for t in range(800):
+        a.foot.air[:] = torch.as_tensor([float(hist[t - 2][i, 1]) if t - 2 in hist else 0.0 for i in range(2)])
+        dk = (t % 97) in (40, 41, 42, 43)
+        dark[t] = dk
+        step(a, hud=torch.tensor([[-1 if dk else 1, 4, 0, 0], [1, 4, 0, 0]]))
+        hist[t] = a.last.copy()
+    rec = a.data[:a.ndata]
+    assert len(rec) > 100
+    for r in rec:
+        i, t0 = int(r["body"]), int(r["t"])
+        air = [bool(hist[u - 2][i, 1]) if u - 2 in hist else False for u in range(t0 + 1, t0 + 21)]
+        assert r["cons"][body.CONS.index("air10")] == float(any(air[:10])) and r["cons"][body.CONS.index("air20")] == float(any(air))
+        fade = [dark[u] and i == 0 for u in range(t0 + 1, t0 + 21)]
+        assert r["cons"][body.CONS.index("fade10")] == float(any(fade[:10])) and r["cons"][body.CONS.index("fade20")] == float(any(fade))
+        land = [air[k - 1] and not air[k] for k in range(1, 20)] + ([air[0] is False and (bool(hist[t0 - 2][i, 1]) if t0 - 2 in hist else False)])
+        assert r["cons"][body.CONS.index("land20")] == float(any(land))
+
+
+def test_reach_goals_are_the_tokens_10_to_50_ticks_later_and_nothing_trains_before_it_matures(tmp_path, monkeypatch):
+    monkeypatch.setattr(body, "MATURE", 80)
+    a, _ = make(tmp_path, n=1, learn=True, think=False)
+    seen = {}
+    for t in range(400):
+        tk = toks(t, 1)
+        seen[t] = body.quads(tk)[0].half().numpy()
+        step(a, tok=tk)
+        assert all(a.t - 1 - int(r["t"]) >= 80 for r in a.data[:a.ndata])
+    rec = a.data[:a.ndata]
+    assert len(rec) > 20
+    for r in rec:
+        for k, h in enumerate(body.HORIZONS):
+            assert r["gmask"][k] and (r["goals"][k] == seen[int(r["t"]) + h]).all() and not (r["goals"][k] == seen[int(r["t"])]).all()
+
+
+def run_step(a, s2, within=5):
+    c = until(a, lambda: len(s2.calls) >= 1) and s2.calls[-1]
+    c["f"].set_result(plan(("walk to the red door", within)))
+    until(a, lambda: a.step[0] is not None)
+    return a.step[0]
+
+
+def test_a_graded_step_credits_its_decisions_up_to_at_and_the_did_line_relabels_all_of_them(tmp_path, monkeypatch):
+    monkeypatch.setattr(body, "MATURE", 400)
+    a, s2 = make(tmp_path, n=1, learn=True)
+    s = run_step(a, s2)
+    sid, start = s["id"], s["start"]
+    until(a, lambda: a.step[0] is None)
+    end = a.ended[0][-1]["end"]
+    assert a.ended[0][-1]["why"] == "time" and end - start == 50
+    until(a, lambda: len(s2.calls) >= 2)
+    c = s2.calls[-1]
+    t_ask = int(c["key"].split(":")[2])
+    assert "1. 'walk to the red door'" in c["text"]
+    at_s = (t_ask - (start + 25)) / 10
+    c["f"].set_result(plan(grades=[(1, "yes", at_s, "ran forward and stopped at the door")]))
+    until(a, lambda: sid not in a.steps_by)
+    until(a, lambda: a.ndata and a.data[:a.ndata]["t"].max() >= end)
+    rec = a.data[:a.ndata]
+    mine = rec[rec["step"] == sid]
+    t_at = t_ask - round(at_s * 10)
+    assert len(mine) == 5 and (mine["y"][mine["t"] <= t_at] == 1.0).all() and (mine["y"][mine["t"] > t_at] == -1.0).all() and (mine["t"] <= t_at).sum() in (2, 3)
+    assert (mine["did"] >= 0).all() and len(set(mine["did"])) == 1 and (mine["c"] == mine["c"][0]).all() and mine["did"][0] != mine["c"][0]
+    assert a.th.skills.text().startswith("- 'walk to the red door': 1 graded, yes 1")
+
+
+def test_a_plan_asked_before_a_fade_is_dropped_but_its_grades_count(tmp_path, monkeypatch):
+    monkeypatch.setattr(body, "MATURE", 400)
+    a, s2 = make(tmp_path, n=1, learn=True)
+    s = run_step(a, s2, within=3)
+    sid = s["id"]
+    until(a, lambda: a.step[0] is None)
+    until(a, lambda: len(s2.calls) >= 2)
+    c = s2.calls[-1]
+    for _ in range(4):
+        step(a, hud=torch.tensor([[-1, 4, 0, 0]]))
+    for _ in range(3):
+        step(a)
+    c["f"].set_result(plan(("jump onto the ledge", 4), grades=[(1, "no", 2.0, "walked into the wall")]))
+    until(a, lambda: a.counts["answer_void"] >= 1, limit=a.t + 50)
+    assert a.step[0] is None and not a.queue[0] and sid not in a.steps_by
+    flush(a)
+    assert any(r.get("label", {}) and r["label"]["y"] == 0.0 for r in player_rows(tmp_path, "steps.jsonl") if r["id"] == sid)
+
+
+def player_rows(tmp, name):
+    import json
+    p = tmp / "body" / name
+    return [json.loads(x) for x in open(p)] if p.exists() else []
+
+
+def synth(a, N, seed=0):
+    rng = np.random.default_rng(seed)
+    ch = Chunks(1, FACT, seed)
+    futs = ch.gseq(N, body.K, torch.device("cpu"))
+    pick = rng.integers(0, body.K, N)
+    exe = futs[np.arange(N), pick]
+    early = exe[:, :5, 1].any(-1).numpy()
+    rec = np.zeros(N, a.DEC)
+    rec["t"], rec["body"] = np.arange(N) * 10, np.arange(N) % 8
+    rec["held"], rec["xp"], rec["pick"], rec["plan"], rec["eps"], rec["prop"] = rec["body"] % 4 == 3, True, pick, -1, body.EPS, body.EPS / body.K
+    rec["c"], rec["did"], rec["y"] = 0, 1, early.astype(np.float32)
+    rec["h0"] = (rng.standard_normal((N, 256)) * 0.1).astype(np.float16)
+    rec["futs"], rec["exe"] = futs.numpy().astype(np.int8), exe.numpy().astype(np.int8)
+    cons = np.full((N, len(body.CONS)), np.nan, np.float32)
+    cons[:, body.CONS.index("air10")] = early
+    rec["cons"] = cons
+    e = np.zeros((2, body.NG), np.float16)
+    e[0, 0], e[1, 1] = 1, 1
+    rec["goals"][:, 1] = e[early.astype(int)]
+    rec["gmask"][:, 1] = True
+    a.data[:N], a.ndata, a.t = rec, N, N * 10
+    a.words.ids(["walk to the door", "jumped over the gap"])
+
+
+@pytest.mark.parametrize("shuffle", [False, True])
+def test_heads_learn_what_the_a_button_does_and_the_shuffled_twin_cannot(tmp_path, shuffle):
+    a, _ = make(tmp_path, n=8, learn=True, shuffle=shuffle, think=False, words=Words(), dev=DEV)
+    synth(a, 2400)
+    while a.update():
+        pass
+    a.check()
+    g = a.gates[-1]
+    if not shuffle:
+        assert g["c_auc_ctrl"] > 0.8 and g["q_auc_ctrl"] > 0.8 and g["r_auc_ctrl"] > 0.6 and g["gate"], g
+    else:
+        assert g["c_auc_ctrl"] < 0.65 and g["q_auc_ctrl"] < 0.65 and not g["gate"], g
+    assert g["c_auc_base"] < 0.65 and g["q_auc_base"] < 0.65, g
+
+
+def test_the_twin_steers_exactly_when_the_learn_gate_is_open(tmp_path, monkeypatch):
+    (tmp_path / "learn").mkdir()
+    gate = tmp_path / "learn" / "gate.json"
+    gate.write_text('{"open": false}')
+    a, _ = make(tmp_path, n=1, learn=True, shuffle=True, think=False)
+    a.yoke = str(gate)
+    a.start()
+    time.sleep(0.5)
+    assert a.w == 0.0
+    gate.write_text('{"open": true}')
+    t0 = time.time()
+    while a.w == 0.0 and time.time() - t0 < 12:
+        time.sleep(0.2)
+    a.halt = True
+    assert a.w == 1.0
+
+
+class Box:
+    def __init__(self, run, n, seconds):
+        self.run, self.n, self.times, self.end = run, n, [], time.time() + seconds
+        self.frame_hw, self.factors, self.buttons = (240, 320), FACT, BUTTONS
+
+    def send(self, pads):
+        self.times.append(time.perf_counter())
+        if time.time() > self.end:
+            (self.run / "STOP").touch()
+
+    def recv(self):
+        return frame(len(self.times), self.n).numpy()
+
+    def step(self, pads):
+        self.send(pads)
+        return self.recv()
+
+    def dones(self):
+        return np.zeros(self.n, bool)
+
+    def live(self):
+        return np.ones(self.n, bool)
+
+
+class Eyes:
+    def __init__(self, *a, **k):
+        pass
+
+    def __call__(self, frames):
+        x = frames if torch.is_tensor(frames) else torch.from_numpy(np.asarray(frames))
+        return x.float().mean((1, 2, 3)), None
+
+
+class Tokens:
+    ready = True
+
+    def encode(self, p):
+        return torch.zeros(len(p), 15, 20, 64, dtype=torch.int8)
+
+
+class Hud:
+    back = 3
+
+    def __call__(self, frames, fr, tok, d):
+        n = len(frames)
+        return np.tile(np.array([1, 4, 0, 0], np.int16), (n, 1)), np.ones(n, np.uint8), np.zeros((n, 4), np.int16), np.zeros(n, bool)
+
+
+def test_no_tick_waits_for_a_thinker_or_an_encoder_that_take_seconds(tmp_path, monkeypatch):
+    from couch.agent import play
+    monkeypatch.setattr(play, "Eyes", Eyes)
+    n = 4
+    s2 = S2(3.0, auto=lambda key: plan(("walk to the door", 4)) if key.startswith("play") else {"notebook": "MAP: grass.", "keep": [], "assign": []})
+    a, _ = make(tmp_path, n=n, learn=True, s2=s2, words=Words(2.0))
+    a.loop = lambda: None
+    a.th.every = 0.0
+    env = Box(tmp_path, n, 14.0)
+    play.live(env, tmp_path, 1, Tokens(), a, Hud(), None, None, film=0, device="cpu")
+    gaps = np.diff(env.times[30:]) * 1000
+    assert len(env.times) > 300 and gaps.max() < 100, (len(env.times), float(gaps.max()))
+    assert any(c["key"].startswith("play") for c in s2.calls) and a.counts["steps"] + sum(1 for s in a.steps_by.values()) >= 0

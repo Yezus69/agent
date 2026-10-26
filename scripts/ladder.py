@@ -11,16 +11,16 @@ ENTRY, RINGS, VISIT, BAND = (-6525.0, 6431.0), (2000.0, 5000.0), 600, (0.5, 0.4)
 ZONES = ("grounds", "door", "castle", "painting room", "BoB", "BoB 2 km", "BoB 5 km", "lawn")
 
 
-def stage(level, pos):
+def stage(level, pos, room=None):
     level, x, z = np.asarray(level), pos[..., 0], pos[..., 2]
     s = np.zeros(level.shape, int)
     s = np.where((level == 16) & (np.hypot(x, z + 3155) < 1200), 1, s)
-    s = np.where(level == 6, np.where((np.hypot(x + 3122, z + 793) < 1500) | (x < -3000), 3, 2), s)
+    s = np.where(level == 6, np.where((x < room) if room is not None else ((np.hypot(x + 3122, z + 793) < 1500) | (x < -3000)), 3, 2), s)
     return np.where(level == 9, np.where(np.hypot(x - 260, z - 1920) < 600, 5, 4), s)
 
 
-def zone(level, pos, act):
-    level, s, x, z = np.asarray(level), stage(level, pos), pos[..., 0], pos[..., 2]
+def zone(level, pos, act, room=None):
+    level, s, x, z = np.asarray(level), stage(level, pos, room), pos[..., 0], pos[..., 2]
     r = np.hypot(x - ENTRY[0], z - ENTRY[1])
     out = np.where(s == 4, np.where(r < RINGS[0], 4, np.where(r < RINGS[1], 5, 6)), np.where(s == 5, 7, np.where(s > 0, s, np.where(level == 16, 0, -1))))
     return np.where((np.asarray(act) != 0) & (np.abs(pos).sum(-1) > 0), out, -1)
@@ -41,14 +41,14 @@ def visits(Z, deaths, k, cap=VISIT):
     return out
 
 
-def q3(runs, hours=None):
+def q3(runs, hours=None, room=None):
     B, bh = [], 0.0
     for run in runs:
         D = telemetry(run)
         T, m = D["level"].shape
         rs = resets(run, m)
         for i in range(m):
-            Z = zone(D["level"][:, i], D["pos"][:, i], D["action"][:, i])
+            Z = zone(D["level"][:, i], D["pos"][:, i], D["action"][:, i], room)
             hp, act = D["health"][:, i].astype(int), D["action"][:, i].astype(np.int64)
             deaths = list(np.flatnonzero((hp[:-1] >= 0x100) & (hp[1:] < 0x100) & (act[1:] != 0)) + 1)
             B.append({"run": str(run), "body": i, "Z": Z, "deaths": deaths, "restarts": rs[i], "T": T, "visits": {k: visits(Z, deaths, k) for k in range(len(ZONES) - 1)}})
@@ -178,9 +178,10 @@ def main():
     p.add_argument("--out")
     p.add_argument("--sheet", help="a contact sheet of 12 random lives (start, deepest stage, middle, end)")
     p.add_argument("--q3", help="also write Q3's zones, visits per transition and the obstacle by the band rule to this file")
+    p.add_argument("--room", type=float, default=None, help="the painting room as level 6 with x below this (declared for the D025 run: -3300, from R062's sheet); default the old circle-or-x<-3000 rule")
     a = p.parse_args()
     if a.q3:
-        Path(a.q3).write_text(json.dumps(q3(a.runs, a.hours)[0], indent=1))
+        Path(a.q3).write_text(json.dumps(q3(a.runs, a.hours, a.room)[0], indent=1))
     rows = [score([r], a.hours)[0] for r in a.runs] + ([score(a.runs, a.hours)[0]] if len(a.runs) > 1 else [])
     for S in rows:
         print(json.dumps(S))

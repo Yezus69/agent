@@ -1,0 +1,940 @@
+import collections
+import copy
+import json
+import math
+import os
+import shutil
+import threading
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from couch.agent import hands, player, two
+from couch.agent.climb import Sense
+from couch.agent.land import auc, pooled
+from couch.agent.motor import Asks, Dyn, Flow, Foot, Head, Proposer, onehot
+from couch.agent.policy import grow
+from couch.agent.s2 import QUIET, Slots
+from couch.agent.stub_learner import Point
+
+K, EVERY, EPS, EPS_FAIL, HINT, STALE, SMAX = 16, 10, 0.3, 0.5, 60, 100, 15
+GAP, BACK, SLOTS, TURN, HELD, MEMORY, MATURE, PH, RING = 120, (150, 100, 50), 16, 15, 4, 18000, 1200, 1024, 64
+HORIZONS, CHECK, BAR, BATCH, RATIO, CAPACITY = (10, 20, 30, 40, 50), 9000, 0.05, 64, 8, 400000
+MODEL, EFFORT, CALLS, SPACE, COOL, WAIT = "gpt-6.1-terra", "medium", 4, 1.0, 600.0, 60.0
+CONS = ("dx10", "dy10", "dx20", "dy20", "air10", "air20", "land10", "land20", "fade10", "fade20", "death20", "coin20", "star20")
+NB, NX, NC, NG = 4, 808, 256, 256
+WORKED = {"yes": 1.0, "partly": 0.5, "no": 0.0}
+ENDED = {"time": "its time ran out", "faded": "the screen faded", "cut": "the camera cut to another view", "reset": "the game restarted", "died": "the screen faded and the body died",
+         "arrival": "the screen faded and the body came out in another place"}
+CADENCE = {"k": K, "every": EVERY, "eps": EPS, "eps_fail": EPS_FAIL, "hint_ticks": HINT, "hint_stale": STALE, "within_max": SMAX, "gap": GAP, "back": BACK, "turn": TURN, "held": HELD,
+           "memory": MEMORY, "mature": MATURE, "horizons": HORIZONS, "check": CHECK, "bar": BAR, "batch": BATCH, "ratio": RATIO, "model": MODEL, "effort": EFFORT, "calls_in_flight": CALLS,
+           "space_s": SPACE, "cool_s": COOL, "wait_s": WAIT, "reflect_s": 600.0}
+
+PLAY = ("You play this game yourself, the way a person does on a couch: you watch the screen, remember what happened when you tried things, work out what "
+        "the game wants and go and do it. Several of your bodies play the same game in parallel from the same power-on and share the NOTEBOOK above, your own "
+        "memory of this game, written by you from your own play. Use everything you already know about games like this. You are shown 4 frames of THIS body in "
+        "time order: 15 s ago, 10 s ago, 5 s ago and NOW (the last image), each the screen upscaled 2x. You never press buttons. Your body is a fast controller "
+        "that chooses every button press 10 times a second by itself and never waits for you. Every second it tries one of several short movements, sometimes "
+        "one at random to see what happens, and it learns which movements do what you ask from your grades and from your lines on what it actually did. At "
+        "first it understands little of your words. plan: 1-3 steps for the next seconds, in order. Each step: do, what the body should do, in a few plain words "
+        "about what is on screen (for example 'jump onto the low ledge ahead', 'walk through the open door', 'climb out of the water onto the bank'), never "
+        "screen directions; done_when, what the screen will show when it is done; within_s, the seconds it may take (2-15). Ask for small, concrete, visible "
+        "steps the body can sometimes complete. hint_x and hint_y: optionally a point on the LAST image where the first step leads, in pixels of the ORIGINAL "
+        "frame (half the position in the image you see; origin top left, x right, y down), or -1 and -1 for none; the body heads toward it for at most 6 s, as "
+        "a hint only. grades: one for each step under STEPS TO GRADE. step: its number; worked: yes when it was done, partly when it got part of the way, no "
+        "when it was not done or went wrong; at_s: how many seconds before the NOW frame it was done or went wrong, read from the four images (0-15); did: one "
+        "line on what the character actually did during that step, the act first and then the outcome, for example 'ran forward, jumped and landed on the "
+        "higher floor'. Grade only from what the images and the reports show. A step ends when its time runs out, or at a fade, a death, a camera cut or a "
+        "restart; your new plan starts when the running step ends and replaces the steps not yet started. Your answer reaches the body about {lat} s after the "
+        "NOW frame; if the screen fades, the camera cuts to another view or the game restarts after the NOW frame, your new plan is dropped, but your grades "
+        "count. Under SKILLS is how each kind of step has gone so far, from your grades; under LAST PLANS are your recent plans for this body and what "
+        "happened. You are asked again about every 12 s. where: where the body is now, in a few words. note: a sentence ONLY when you learned something "
+        "durable about this game worth keeping in the NOTEBOOK (where a place leads, what a button does, a hazard, what worked), else an empty string. "
+        "keep_frame: true when the NOW frame shows a place or thing worth remembering with the note. Answer JSON only.")
+
+
+def schema():
+    step = {"type": "object", "properties": {"do": {"type": "string"}, "done_when": {"type": "string"}, "within_s": {"type": "integer"}}, "required": ["do", "done_when", "within_s"], "additionalProperties": False}
+    grade = {"type": "object", "properties": {"step": {"type": "integer"}, "worked": {"type": "string", "enum": list(WORKED)}, "at_s": {"type": "number"}, "did": {"type": "string"}},
+             "required": ["step", "worked", "at_s", "did"], "additionalProperties": False}
+    return {"type": "object", "properties": {"where": {"type": "string"}, "grades": {"type": "array", "items": grade}, "plan": {"type": "array", "items": step}, "hint_x": {"type": "integer"},
+                                            "hint_y": {"type": "integer"}, "note": {"type": "string"}, "keep_frame": {"type": "boolean"}},
+            "required": ["where", "grades", "plan", "hint_x", "hint_y", "note", "keep_frame"], "additionalProperties": False}
+
+
+def parse(a, hw, offered=0):
+    if not isinstance(a, dict) or not isinstance(a.get("plan"), list) or not isinstance(a.get("grades"), list):
+        return None
+    try:
+        plan = [{"do": str(s["do"]).strip()[:120], "done_when": str(s.get("done_when", "")).strip()[:160], "within": int(min(SMAX, max(2, int(s.get("within_s") or 8))))}
+                for s in a["plan"][:3] if isinstance(s, dict) and str(s.get("do", "")).strip()]
+        grades = {}
+        for g in a["grades"]:
+            k = int(g["step"])
+            if isinstance(g, dict) and 1 <= k <= offered and g.get("worked") in WORKED and k not in grades:
+                grades[k] = {"worked": g["worked"], "at_s": float(min(15.0, max(0.0, float(g.get("at_s") or 0.0)))), "did": str(g.get("did", "")).strip()[:160]}
+        x, y = int(a.get("hint_x", -1)), int(a.get("hint_y", -1))
+    except (KeyError, TypeError, ValueError):
+        return None
+    hint = (x, y) if 0 <= x < hw[1] and 0 <= y < hw[0] and plan else None
+    return {"where": str(a.get("where", ""))[:200], "plan": plan, "grades": grades, "hint": hint, "note": str(a.get("note", ""))[:200], "keep_frame": bool(a.get("keep_frame"))}
+
+
+class Skills:
+    def __init__(self, path):
+        self.path, self.lock = Path(path), threading.Lock()
+        self.rows = json.loads(self.path.read_text()) if self.path.exists() else []
+
+    def find(self, do, add=True):
+        w = player.Ledger.words(do)
+        best, score = None, 0.6
+        for r in self.rows:
+            k = set(r["words"])
+            j = len(w & k) / max(1, len(w | k))
+            if j >= score:
+                best, score = r, j
+        if best is None and add:
+            best = {"do": do, "words": sorted(w), "steps": 0, "yes": 0, "partly": 0, "no": 0, "secs": [], "last": None}
+            self.rows.append(best)
+        return best
+
+    def event(self, do, worked, secs=None):
+        with self.lock:
+            r = self.find(do)
+            r["steps"] += 1
+            r[worked] += 1
+            r["last"] = worked
+            if worked == "yes" and secs is not None:
+                r["secs"] = (r["secs"] + [round(float(secs), 1)])[-50:]
+
+    def failed(self, do):
+        with self.lock:
+            r = self.find(do, add=False)
+            return r is not None and r["last"] == "no"
+
+    def text(self, k=12):
+        with self.lock:
+            rows = sorted(self.rows, key=lambda r: -r["steps"])[:k]
+            return "".join(f"- '{r['do']}': {r['steps']} graded, yes {r['yes']}, partly {r['partly']}, no {r['no']}" + (f", median {np.median(r['secs']):.0f} s to done" if r["secs"] else "") + "\n"
+                           for r in rows if r["steps"])
+
+    def save(self):
+        with self.lock:
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.rows))
+            os.replace(tmp, self.path)
+
+
+class Commands(player.Thinker):
+    def __init__(self, s2, brief, n, book, run, words, hw=(240, 320), read=False, **kw):
+        super().__init__(s2, brief, n, [], book, run, hw, read, **kw)
+        self.dir = Path(run) / "body"
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.schema, self.words, self.embedder = schema(), words, ThreadPoolExecutor(1)
+        self.skills = book.ledger = Skills(book.root / "skills.json")
+
+    def text(self, i, t, running=None, grade=()):
+        book = self.book
+        head = f"{self.brief}\n\nNOTEBOOK (your own, shared by all your bodies):\n{book.text or '(empty: you have just started this game)'}\n\n"
+        notes = "RECENT NOTES from your bodies, not yet merged into the notebook (oldest first):\n" + ("".join(f"- body {r['env']}" + ("" if self.read else f", {round((t - r['t']) / self.hz)} s ago") + f": {r['note']}\n" for r in book.recent()[-15:]) or "- none yet\n") + "\n"
+        sk = self.skills.text()
+        notes += ("SKILLS (all bodies; how each kind of step has gone so far, from your grades):\n" + sk + "\n") if sk else ""
+        last = "LAST PLANS for this body (oldest first):\n" + ("".join(f"- {round((t - d['t']) / self.hz)} s ago, at {d['where']}: {d['what']}; body: {'; '.join(d['reports']) or 'nothing yet'}\n" for d in self.last[i]) or "- none yet\n")
+        last += "".join(f"- {x}\n" for x in self.notices[i])
+        g = "STEPS TO GRADE (ended since your last answer; times are seconds before the NOW frame):\n" + ("".join(
+            f"{k + 1}. '{s['do']}' (done when: {s['done_when']}), ran from {max(0, round((t - s['start']) / self.hz))} s to {max(0, round((t - s['end']) / self.hz))} s before NOW; ended: {ENDED[s['why']]}\n"
+            for k, s in enumerate(grade)) or "- none\n")
+        now = f"NOW: {running}.\n" if running else "NOW: no step is running; the body follows its own reflex.\n"
+        goal = book.assign[i] if i < len(book.assign) and book.assign[i] else "none assigned yet: follow the notebook's OBJECTIVES"
+        return (head + notes + last + "\n" + g + now + f"\nYou are body {i} of {self.n}. Game time for this body: {round(t / self.hz)} s since power-on. OBJECTIVE FOR THIS BODY (from your last notebook rewrite): {goal}\n\n"
+                + PLAY.format(lat=self.lat()))
+
+    def ask(self, i, t, frames, running=None, grade=()):
+        if not self.free():
+            return False
+        slot = self.slots.take() if self.slots is not None else None
+        if self.slots is not None and slot is None:
+            self.counts["no_slot"] += 1
+            return False
+        text, key = self.text(i, t, running, grade), f"play:{i}:{t}"
+        self.notices[i] = []
+        self.disk.submit(player.jlog, self.dir / "prompts.jsonl", {"key": key, "t": int(t), "body": int(i), "text": text, "grade": [s["id"] for s in grade]})
+        fut = self.s2.ask(text, list(frames), schema=self.schema, effort=self.effort, key=key, scale=2, model=self.model, cap=self.cap, timeout=self.wait)
+        if slot is not None:
+            fut.add_done_callback(lambda f, s=slot: self.slots.give(s))
+        out = Future()
+        fut.add_done_callback(lambda f, o=out, m=len(grade): self.later(f, o, m))
+        self.fut[i], self.asked[i], self.started = (int(t), frames[-1], time.time(), out, list(grade)), t, time.time()
+        self.counts["asked"] += 1
+        return True
+
+    def later(self, f, out, offered):
+        try:
+            self.embedder.submit(self.ready, f, out, offered)
+        except RuntimeError:
+            out.set_result((None, None))
+
+    def ready(self, f, out, offered):
+        raw = a = None
+        try:
+            raw = f.result()
+            a = parse(raw, self.hw, offered)
+            if a is not None:
+                texts = [s["do"] for s in a["plan"]] + [g["did"] for g in a["grades"].values() if g["did"]]
+                ids = self.words.ids(texts) if texts else []
+                for s, k in zip(a["plan"], ids):
+                    s["c"] = k
+                for g, k in zip([g for g in a["grades"].values() if g["did"]], ids[len(a["plan"]):]):
+                    g["d"] = k
+        except Exception as e:
+            a = None
+            raw = raw if raw is not None else {"error": repr(e)[:200]}
+        out.set_result((raw, a))
+
+    def describe(self, a):
+        if not a["plan"]:
+            return "no plan"
+        return " ".join(f"{k + 1}) '{s['do']}' (done when: {s['done_when']}; {s['within']} s)" for k, s in enumerate(a["plan"])) + (f", hint ({a['hint'][0]}, {a['hint'][1]})" if a["hint"] else "")
+
+    def __call__(self, t):
+        out = []
+        for i in range(self.n):
+            f = self.fut[i]
+            if f is None or not f[3].done():
+                continue
+            self.fut[i] = None
+            raw, a = f[3].result()
+            self.ages.append(t - f[0])
+            self.secs.append(time.time() - f[2])
+            self.counts["answered" if a else "failed"] += 1
+            if a is None:
+                self.notices[i].append("your previous answer did not arrive")
+            else:
+                self.did += 1
+                a |= {"did": self.did, "asked": f[0], "landed": int(t), "frame": f[1], "offered": f[4]}
+                self.last[i].append({"did": self.did, "t": f[0], "where": a["where"], "what": self.describe(a), "expect": a["plan"][0]["done_when"] if a["plan"] else "", "reports": []})
+                if not self.read and a["note"]:
+                    self.disk.submit(self.book.note, i, f[0], a["note"], f[1] if a["keep_frame"] else None)
+            self.disk.submit(player.jlog, self.dir / "answers.jsonl", {"body": int(i), "asked": f[0], "landed": int(t), "secs": round(self.secs[-1], 2), "answer": raw, "did": a["did"] if a else None})
+            out.append((i, f[0], a))
+        w = self.s2.weekly if self.s2.weekly is not None else self.weekly
+        if self.cap is not None and w is not None and w >= self.cap and not self.capped:
+            self.capped = True
+            self.disk.submit(player.jlog, self.dir / "meter.jsonl", {"time": round(time.time(), 1), "weekly": w, "stop": "cap", "t": int(t)})
+        if not self.read:
+            self.reflect()
+        return out
+
+    def stop(self):
+        super().stop()
+        self.embedder.shutdown(wait=False)
+
+
+class MLP(nn.Module):
+    def __init__(self, i, o, hid=256):
+        super().__init__()
+        self.net = nn.Sequential(nn.Linear(i, hid), nn.GELU(), nn.Linear(hid, hid), nn.GELU(), nn.Linear(hid, o))
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def forward(self, x):
+        return self.net(x)
+
+
+class Heads(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.C, self.R, self.A, self.V = MLP(NX, len(CONS)), MLP(NX + NG + 1, 1), MLP(NX + NC, 1), MLP(256 + NC, 1)
+
+    def q(self, x, c):
+        return self.A(torch.cat([x, c[:, None].expand(-1, x.shape[1], -1)], -1))[..., 0]
+
+    def v(self, h0, c):
+        return self.V(torch.cat([h0, c], -1))[..., 0]
+
+    def r(self, x, g, hz):
+        B, S = x.shape[:2]
+        return self.R(torch.cat([x, g[:, None].expand(-1, S, -1), hz[:, None, None].expand(-1, S, 1)], -1))[..., 0]
+
+
+def summary(futs, factors):
+    g = int(round(math.sqrt(factors[0])))
+    c = futs[..., 0]
+    s = torch.stack([(c % g - g // 2).float() / (g // 2), (c // g - g // 2).float() / (g // 2)], -1)
+    x = torch.cat([s, futs[..., 1:].float()], -1)
+    return x.unflatten(-2, (4, x.shape[-2] // 4)).mean(-2).flatten(-2)
+
+
+def feat(dyn, h0, futs):
+    return torch.cat([pooled(dyn, h0, futs), summary(futs, dyn.factors)], -1)
+
+
+def quads(tok):
+    t = tok.float() / 64.0
+    q = torch.stack([t[:, :8, :10].mean((1, 2)), t[:, :8, 10:].mean((1, 2)), t[:, 7:, :10].mean((1, 2)), t[:, 7:, 10:].mean((1, 2))], 1).flatten(1)
+    return F.normalize(q, dim=-1)
+
+
+def dec_dtype(nf):
+    return np.dtype([("t", np.int32), ("body", np.int16), ("step", np.int32), ("held", np.bool_), ("xp", np.bool_), ("pick", np.int8), ("plan", np.int8), ("prop", np.float32), ("eps", np.float32),
+                     ("w", np.float32), ("c", np.int32), ("h0", np.float16, 256), ("futs", np.int8, (K, 20, nf)), ("q", np.float16, K), ("exe", np.int8, (20, nf)), ("did", np.int32),
+                     ("y", np.float32), ("cons", np.float32, len(CONS)), ("goals", np.float16, (len(HORIZONS), NG)), ("gmask", np.bool_, len(HORIZONS))])
+
+
+def ranks(score, pick):
+    return (score > score.gather(1, pick[:, None])).sum(1)
+
+
+class Body(hands.Hands):
+    def __init__(self, dyn, foot, flow, reflex, n, factors, device, hw=(240, 320), samples=256, seed=0, thinker=None, words=None, heads=None, learn=False, shuffle=False, run=None, buttons=(),
+                 camera=(), train_device=None, lr=3e-4, yoke=None, meta=None):
+        super().__init__(dyn, foot, flow, reflex, n, factors, device, hw, samples, 0.0, seed)
+        self.th, self.words, self.learn, self.shuffle, self.buttons, self.meta, self.yoke = thinker, words, learn, shuffle, list(buttons), meta or {}, yoke
+        self.cam = [1 + self.buttons.index(b) for b in camera if b in self.buttons]
+        self.nf, self.DEC = len(factors), dec_dtype(len(factors))
+        self.ctrl = (heads or Heads()).to(self.dev).eval()
+        self.hlock, self.block, self.w = threading.Lock(), threading.Lock(), 0.0
+        self.asks, self.sense = Asks(n, self.dev, hw), Sense(n, 0.1252)
+        self.rng = np.random.default_rng(seed + 977)
+        self.queue, self.step, self.ended, self.held = [[] for _ in range(n)], [None] * n, [[] for _ in range(n)], [None] * n
+        self.steps_by, self.sid, self.hint_until = {}, 0, np.full(n, -1)
+        self.fade_at, self.cut_at, self.reset_at, self.camt = (np.full(n, -10 ** 9) for _ in range(4))
+        self.drun, self.dark0, self.dark, self.want = np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool), np.zeros(n, bool)
+        H, W = hw
+        self.rf, self.rt = torch.zeros(SLOTS, n, H, W, 3, dtype=torch.uint8, device=self.dev), np.full((SLOTS, n), -1)
+        self.ph = np.zeros((PH, n, self.nf), np.int64)
+        self.buf, self.buf_t = np.tile(self.rest, (n, 20, 1)), np.full(n, -10 ** 9)
+        self.r_foot, self.r_air, self.r_dark, self.r_hud, self.r_cut = np.zeros((RING, n, 2), np.float32), np.zeros((RING, n), bool), np.zeros((RING, n), bool), np.zeros((RING, n, 4), np.int16), np.zeros((RING, n), bool)
+        self.r_goal = np.zeros((RING, n, NG), np.float16)
+        self.hud = np.zeros((n, 4), np.int16)
+        self.open, self.lastq = collections.deque(), None
+        self.dir = Path(run) / "body" if run else None
+        if self.dir is not None:
+            self.dir.mkdir(parents=True, exist_ok=True)
+        self.disk, self.counts = ThreadPoolExecutor(1), collections.Counter()
+        self.data, self.ndata = np.zeros(CAPACITY if learn else 1, self.DEC), 0
+        self.steps, self.loss, self.halt, self.thread, self.gates, self.next_check, self.curves = 0, {}, False, None, [], CHECK, []
+        self.deaths, self.alive = 0, 0
+        self.tdev = torch.device(train_device) if train_device else self.dev
+        if learn:
+            self.tdyn = copy.deepcopy(dyn).to(self.tdev).eval()
+            self.live, self.base = copy.deepcopy(self.ctrl).to(self.tdev).train(), Heads().to(self.tdev).train()
+            self.opt = torch.optim.AdamW(list(self.live.parameters()) + list(self.base.parameters()), lr, weight_decay=1e-4)
+
+    def log(self, name, row):
+        if self.dir is not None:
+            self.disk.submit(player.jlog, self.dir / name, row)
+
+    @torch.no_grad()
+    def observe(self, tok, thumb, hud, pad, first):
+        out = super().observe(tok, thumb, hud, pad, first)
+        t, h = self.t, hud.cpu().numpy() if torch.is_tensor(hud) else np.asarray(hud)
+        first = np.asarray(first.cpu() if torch.is_tensor(first) else first, bool)
+        self.hud = h.astype(np.int16)
+        self.dark = h[:, 0] == -1
+        self.drun = np.where(self.dark, self.drun + 1, 0)
+        self.dark0 = np.where(self.dark & (self.drun == 1), t, self.dark0)
+        self.alive += int((~self.dark).sum())
+        for i in np.flatnonzero(self.drun == 3):
+            self.fade_at[i] = self.dark0[i]
+            if self.step[i] is not None:
+                self.end(i, int(self.dark0[i]), "faded")
+            self.queue[i] = []
+        for i in np.flatnonzero(first):
+            self.reset_at[i], self.rt[:, i] = t, -1
+            if self.step[i] is not None:
+                self.end(i, t, "reset")
+            self.queue[i], self.hint_until[i], self.buf_t[i] = [], -1, -10 ** 9
+            if self.held[i] is not None and self.th is not None:
+                self.th.report(i, "dropped: the game restarted after the frames you saw", self.held[i][1]["did"])
+            self.held[i] = None
+        self.asks.void(first)
+        self.r_goal[t % RING] = quads(torch.as_tensor(tok)).half().cpu().numpy()
+        mt = torch.as_tensor(tok).float().mean((1, 2)).cpu().numpy()
+        for e in self.sense.step(t, self.dark, h[:, 1], mt, first):
+            i, a = e["body"], int(e["a"])
+            self.counts["fade_" + e["kind"]] += 1
+            if e["kind"] == "death":
+                self.deaths += 1
+            if e["gameover"]:
+                self.want[i] = True
+            for d in self.open:
+                if d["body"] == i and a - 20 <= d["t"] < a and math.isnan(d["cons"][10]):
+                    d["cons"][10] = float(e["kind"] == "death")
+            s = next((s for s in self.steps_by.values() if s["body"] == i and s.get("fade") == a and s.get("own") is None), None)
+            if s is not None:
+                s["own"] = {"death": "died", "arrival": "arrival"}.get(e["kind"], "unread")
+                self.settle(s)
+            elif e["kind"] == "death" and self.th is not None:
+                self.th.report(i, "then the body died")
+            self.log("fades.jsonl", {k: (int(v) if isinstance(v, (np.integer, bool, np.bool_)) else v) for k, v in e.items()} | {"t": int(t)})
+        return out
+
+    def slot(self, i, tick):
+        d = np.abs(self.rt[:, i] - tick)
+        s = int(d.argmin())
+        return s if self.rt[s, i] >= 0 and d[s] <= 9 and self.rt[s, i] >= self.reset_at[i] else None
+
+    def carried(self, i, x, y):
+        q = self.asks.map(i, x, y)
+        if q is None:
+            return None
+        return q if 0 <= float(q[0]) < self.hw[1] and 0 <= float(q[1]) < self.hw[0] else None
+
+    def answer(self, i, t, t0, a):
+        if a is None:
+            return
+        self.counts["answer_seen"] += 1
+        for k, g in a["grades"].items():
+            s = self.steps_by.get(a["offered"][k - 1]["id"]) if k - 1 < len(a["offered"]) else None
+            if s is not None and s.get("grade") is None:
+                s["grade"] = g | {"ask": int(t0)}
+                self.counts["graded_" + g["worked"]] += 1
+                self.settle(s)
+        why = next((w for at, w in ((self.fade_at[i], "the screen faded"), (self.cut_at[i], "the camera cut to another view"), (self.reset_at[i], "the game restarted")) if at > t0), None)
+        row = {"body": int(i), "did": a["did"], "asked": int(t0), "applied": int(t), "steps": len(a["plan"]), "grades": len(a["grades"])}
+        if why:
+            self.th.report(i, f"plan dropped: {why} after the frames you saw", a["did"])
+            self.counts["answer_void"] += 1
+            return self.log("applied.jsonl", row | {"fate": "void", "why": why})
+        if self.step[i] is not None or self.drun[i] > 0:
+            self.held[i] = (t0, a)
+            self.counts["answer_held"] += 1
+            return self.log("applied.jsonl", row | {"fate": "held"})
+        self.use(i, t, t0, a)
+
+    def use(self, i, t, t0, a):
+        self.queue[i] = [dict(s, ask=int(t0), plan=a["did"], k=k, hint=a["hint"] if k == 0 else None) for k, s in enumerate(a["plan"])]
+        self.counts["answer_plan" if a["plan"] else "answer_empty"] += 1
+        self.log("applied.jsonl", {"body": int(i), "did": a["did"], "asked": int(t0), "applied": int(t), "fate": "plan" if a["plan"] else "empty", "steps": len(a["plan"])})
+        if not a["plan"]:
+            self.th.report(i, "no plan, so the body followed its own reflex", a["did"])
+
+    def begin(self, i, t):
+        s = self.queue[i].pop(0)
+        self.sid += 1
+        s |= {"id": self.sid, "body": int(i), "start": int(t), "end": None, "why": None, "grade": None, "own": None, "decisions": []}
+        self.step[i], self.steps_by[self.sid] = s, s
+        self.counts["steps"] += 1
+        if s["hint"] is not None and t - s["ask"] <= STALE:
+            q = self.carried(i, *s["hint"])
+            if q is not None:
+                self.goal[i], self.has[i], self.edge[i], self.left[i], self.close[i] = q, True, -1, HINT, 0
+                self.hint_until[i] = t + HINT
+                self.counts["hint_used"] += 1
+            else:
+                self.counts["hint_lost"] += 1
+
+    def end(self, i, t, why):
+        s, self.step[i] = self.step[i], None
+        s["end"], s["why"] = int(t), why
+        if why == "faded":
+            s["fade"] = int(t)
+        self.hint_until[i] = -1
+        self.counts["end_" + why] += 1
+        if why in ("time", "faded", "cut"):
+            self.ended[i].append(s)
+        self.th.report(i, f"step {s['k'] + 1} '{s['do']}' ran {round((t - s['start']) / 10)} s; {ENDED[why]}", s["plan"]) if self.th is not None else None
+        if why == "reset":
+            self.close_step(s, None)
+
+    def settle(self, s):
+        if s["end"] is None or s.get("final"):
+            return
+        own, g = s.get("own"), s.get("grade")
+        if s["why"] == "faded" and own is None:
+            return
+        if own in ("died", "arrival"):
+            y, at = (0.0 if own == "died" else 1.0), s["fade"] - 1
+            if self.th is not None:
+                self.th.report(s["body"], f"step {s['k'] + 1} '{s['do']}': {ENDED[own]}", s["plan"])
+        elif g is not None:
+            y, at = WORKED[g["worked"]], int(min(s["end"], max(s["start"], g["ask"] - round(g["at_s"] * 10))))
+        else:
+            return
+        if self.th is not None:
+            self.th.skills.event(s["do"], g["worked"] if own not in ("died", "arrival") else ("yes" if y == 1.0 else "no"), (at - s["start"]) / 10)
+        self.close_step(s, (y, at, g.get("d", -1) if g is not None else -1))
+
+    def sweep(self, t):
+        for s in list(self.steps_by.values()):
+            if s["end"] is None:
+                continue
+            if s["why"] == "faded" and s.get("own") is None and t - s["fade"] > 300:
+                s["own"] = "unread"
+                self.settle(s)
+            if not s.get("final") and t - s["end"] > MATURE:
+                self.close_step(s, None)
+
+    def close_step(self, s, lab):
+        s["final"] = True
+        hit = late = 0
+        if lab is not None:
+            y, at, did = lab
+            for d in self.open:
+                if d["step"] == s["id"]:
+                    hit += 1
+                    d["did"] = did
+                    if d["t"] <= at:
+                        d["y"] = y
+            late = len(s["decisions"]) - hit
+            self.counts["late_decisions"] += late
+        self.log("steps.jsonl", {k: v for k, v in s.items() if k not in ("decisions",)} | {"n_decisions": len(s["decisions"]), "label": None if lab is None else {"y": lab[0], "at": int(lab[1]), "did_id": int(lab[2])}, "late": late})
+        self.steps_by.pop(s["id"], None)
+
+    @torch.no_grad()
+    def act(self, h, z, goal, left):
+        t, n = self.t, self.n
+        if self.th is not None and self.th.meterer is None:
+            self.th.start()
+        sent = self.next.copy()
+        self.ph[t % PH] = sent
+        prev = torch.as_tensor(np.stack([self.last, sent], 1), device=self.dev)
+        gen = self.chunks.step().copy()
+        if t % 10 == 0 and self.frames is not None:
+            k = (t // 10) % SLOTS
+            self.rf[k], self.rt[k] = self.frames, t
+        moved, vis = self.flow.carry(torch.cat([self.goal[:, None], self.asks.pts], 1), self.tok3[:, 1], self.tok3[:, 2], prev)
+        self.goal = moved[:, 0]
+        self.asks.update(moved[:, 1:], vis[:, 1:])
+        jump = (1 - F.cosine_similarity(self.tok3[:, 1].float().flatten(1), self.tok3[:, 2].float().flatten(1), dim=1)).cpu().numpy()
+        cuts, self.lastjump = (self.lastjump > 0.35) & (jump < 0.15) & ~self.reset, jump
+        if self.cam:
+            self.camt[sent[:, self.cam].any(1)] = t
+        view = cuts & (t - self.camt > TURN)
+        self.cut_at[view] = t
+        self.counts["cuts"] += int(cuts.sum())
+        self.counts["cuts_turn"] += int((cuts & ~view).sum())
+        f3 = self.foot3[:, -1].cpu().numpy()
+        r = t % RING
+        self.r_foot[r], self.r_air[r], self.r_dark[r], self.r_hud[r], self.r_cut[r] = f3[:, :2], f3[:, 4] > 0.5, self.dark, self.hud, view
+        for i in range(n):
+            s = self.step[i]
+            if view[i]:
+                self.queue[i] = []
+            if s is not None and view[i]:
+                self.end(i, t, "cut")
+            elif s is not None and t - s["start"] >= s["within"] * 10:
+                self.end(i, t, "time")
+        if self.th is not None:
+            for i, t0, a in self.th(t):
+                self.answer(i, t, t0, a)
+        for i in range(n):
+            if self.step[i] is None and self.held[i] is not None and self.drun[i] == 0:
+                held, self.held[i] = self.held[i], None
+                self.answer(i, t, *held)
+            if self.step[i] is None and self.queue[i] and self.drun[i] == 0:
+                self.begin(i, t)
+            if self.hint_until[i] >= 0 and t >= self.hint_until[i]:
+                self.hint_until[i], self.has[i] = -1, False
+        if t % 10 == 0:
+            self.sweep(t)
+        hinted = self.hint_until >= 0
+        self.has &= ~(cuts & (self.edge < 0) & ~hinted)
+        self.pointer.tok3 = self.tok3
+        for i, out in enumerate(self.pointer(self.t, ~self.has & ~hinted, ~hinted)):
+            if out is not None and not hinted[i]:
+                self.aim(i, out)
+        self.fhist = torch.cat([self.fhist[:, 1:], self.foot3[:, -1, None, :2]], 1)
+        mv = (self.fhist[:, -1] - self.fhist[:, 0]).norm(dim=-1).cpu().numpy()
+        last_gap, self.gap = self.gap, (self.goal - self.foot3[:, -1, :2]).norm(dim=-1).cpu().numpy()
+        airborne = f3[:, 4] > 0.5
+        near = self.has & (((self.gap < 12) & ~airborne & (np.abs(self.gap - last_gap) < 4)) | ((self.gap < 40) & (mv < 3) & (self.left <= 180)))
+        for i in np.flatnonzero(self.has & (self.edge >= 0)):
+            self.goal[i] = self.rim[self.edge[i]]
+        self.close = np.where(near, self.close + 1, 0)
+        self.left -= self.has
+        done = self.has & ((self.close >= 3) | (self.left <= 0))
+        self.counts["arrived"] += int((done & (self.close >= 3)).sum())
+        self.has &= ~done
+        self.edge[~self.has] = -1
+        self.hint_until[~self.has] = -1
+        new = gen.copy()
+        run = (t - self.buf_t > 0) & (t - self.buf_t < EVERY)
+        new[run] = self.buf[run, t - self.buf_t[run]]
+        due = [i for i in range(n) if (t - i) % EVERY == 0 and self.drun[i] == 0]
+        if due:
+            self.decide(due, t, prev, new)
+        self.label(t)
+        if self.th is not None and not self.th.capped:
+            self.ask(t)
+        if self.th is not None and self.th.capped and self.dir is not None and not (self.dir.parent / "STOP").exists():
+            (self.dir.parent / "STOP").touch()
+        self.planned = self.has.copy()
+        self.src, self.xp = np.where(self.planned, 1, 3).astype(np.uint8), np.ones(n, bool)
+        self.counts["ticks"] += n
+        self.last, self.next, self.t = sent, new, t + 1
+        return Point(torch.as_tensor(sent, device=self.dev), torch.zeros(n, device=self.dev))
+
+    def decide(self, idx, t, prev, new):
+        dev, B = self.dev, len(idx)
+        hp = [i for i in idx if self.has[i]]
+        planned = {}
+        if hp:
+            for i in hp:
+                self.plan.best[i] = None
+            self.plan(self.dyn, hp, self.tok3[hp], prev[hp], self.foot3[hp], self.goal[hp])
+            planned = {i: self.plan.best[i] for i in hp}
+        futs = self.chunks.gseq(B, K, dev)
+        for j, i in enumerate(idx):
+            if i in planned:
+                futs[j, 0] = planned[i]
+        p = torch.cat([onehot(prev[idx, 0], self.dyn.factors), onehot(prev[idx, 1], self.dyn.factors)], -1)
+        h0 = self.dyn.init(self.tok3[idx], p, self.foot3[idx])
+        x = feat(self.dyn, h0, futs)
+        cid = np.array([self.step[i]["c"] if self.step[i] is not None else -1 for i in idx])
+        q = torch.zeros(B, K, device=dev)
+        has_c = cid >= 0
+        if has_c.any():
+            c = self.words.vectors(cid[has_c].tolist()).to(dev)
+            with self.hlock:
+                q[torch.as_tensor(has_c, device=dev)] = self.ctrl.q(x[torch.as_tensor(has_c, device=dev)], c)
+        qn = q.cpu().numpy()
+        cpu = futs.to(torch.int8).cpu().numpy()
+        for j, i in enumerate(idx):
+            s = self.step[i]
+            eps = EPS_FAIL if s is not None and self.th is not None and self.th.skills.failed(s["do"]) else EPS
+            greedy = int(qn[j].argmax()) if self.w > 0 and cid[j] >= 0 else 0
+            xp = bool(self.rng.random() < eps)
+            pick = int(self.rng.integers(K)) if xp else greedy
+            prop = eps / K + (1 - eps) * (pick == greedy)
+            self.buf[i], self.buf_t[i] = futs[j, pick].cpu().numpy(), t
+            new[i] = self.buf[i, 0]
+            d = {"t": int(t), "body": int(i), "step": s["id"] if s is not None else -1, "held": i % HELD == HELD - 1, "xp": xp, "pick": pick, "plan": 0 if i in planned else -1, "prop": prop, "eps": eps,
+                 "w": self.w, "c": int(cid[j]), "h0": h0[j].half().cpu().numpy(), "futs": cpu[j], "q": qn[j].astype(np.float16), "did": -1, "y": -1.0, "cons": np.full(len(CONS), np.nan, np.float32),
+                 "goals": np.zeros((len(HORIZONS), NG), np.float16), "gmask": np.zeros(len(HORIZONS), bool), "reset": int(self.reset_at[i])}
+            self.open.append(d)
+            if s is not None:
+                s["decisions"].append(int(t))
+            self.counts["decisions"] += 1
+            self.counts["experiments"] += int(xp)
+            self.counts["decisions_step"] += int(s is not None)
+        self.lastq = (idx, qn)
+
+    def label(self, t):
+        for d in self.open:
+            i, el = d["body"], t - d["t"]
+            if el in (10, 20):
+                a, b = d["t"] % RING, t % RING
+                span = (np.arange(d["t"] + 1, t + 1)) % RING
+                c = 0 if el == 10 else 2
+                bad = self.r_dark[span, i].any() or self.r_cut[span, i].any() or d["reset"] > d["t"] or self.reset_at[i] > d["t"]
+                if not bad:
+                    d["cons"][c:c + 2] = (self.r_foot[b, i] - self.r_foot[a, i]) / 100.0
+                air = self.r_air[span, i]
+                k = 4 if el == 10 else 5
+                d["cons"][k] = float(air.any())
+                d["cons"][k + 2] = float((self.r_air[np.r_[a, span], i][:-1] & ~air).any())
+                d["cons"][k + 4] = float(self.r_dark[span, i].any())
+                if el == 20:
+                    if not self.r_dark[span, i].any():
+                        d["cons"][10] = 0.0
+                    before, after = self.r_hud[(np.arange(d["t"] - 2, d["t"] + 1)) % RING, i], self.r_hud[(np.arange(t - 2, t + 1)) % RING, i]
+                    if (before[:, 0] >= 0).all() and (after[:, 0] >= 0).all():
+                        dc, ds = np.median(after[:, 2]) - np.median(before[:, 2]), np.median(after[:, 3]) - np.median(before[:, 3])
+                        d["cons"][11], d["cons"][12] = float(1 <= dc <= 20), float(ds == 1)
+            if el in HORIZONS and self.reset_at[i] <= d["t"]:
+                h = HORIZONS.index(el)
+                d["goals"][h], d["gmask"][h] = self.r_goal[t % RING, i], True
+        while self.open and t - self.open[0]["t"] >= MATURE:
+            self.mature(self.open.popleft(), t)
+
+    def mature(self, d, t):
+        rec = np.zeros((), self.DEC)
+        for k in self.DEC.names:
+            if k == "exe":
+                rec[k] = self.ph[np.arange(d["t"] + 1, d["t"] + 21) % PH, d["body"]].astype(np.int8)
+            else:
+                rec[k] = d[k]
+        if self.dir is not None:
+            self.disk.submit(two.append, self.dir / "decisions.bin", rec.tobytes())
+        self.counts["matured"] += 1
+        self.counts["labelled"] += int(d["y"] >= 0)
+        if self.learn and self.ndata < len(self.data):
+            with self.block:
+                self.data[self.ndata] = rec
+                self.ndata += 1
+
+    def running(self, i, t):
+        s = self.step[i]
+        if s is None:
+            return None
+        return f"step {s['k'] + 1} '{s['do']}' running for {round((t - s['start']) / 10)} s of {s['within']}"
+
+    def ask(self, t):
+        th = self.th
+        for i in np.argsort(th.asked, kind="stable"):
+            if th.fut[i] is not None or self.held[i] is not None or t - th.asked[i] < GAP or t < 15 * i or self.dark[i] or self.sense.open[i] or self.sense.run0[i] >= 0:
+                continue
+            fresh = [s for s in self.ended[i] if t - s["end"] <= 150 and s.get("grade") is None and s.get("own") is None]
+            self.ended[i] = fresh
+            if self.queue[i] and not fresh:
+                continue
+            slots = [self.slot(i, t - b) for b in BACK]
+            if any(s is None for s in slots):
+                continue
+            if not th.free():
+                return
+            fr = torch.stack([self.rf[s, i] for s in slots] + [self.frames[i]]).cpu().numpy()
+            if not th.ask(i, t, list(fr), self.running(i, t), fresh[:3]):
+                return
+            self.ended[i] = fresh[3:]
+            self.asks.seed(i)
+            self.log("asks.jsonl", {"body": int(i), "t": int(t), "ticks": [int(self.rt[s, i]) for s in slots] + [int(t)], "grade": [s["id"] for s in fresh[:3]]})
+
+    def start(self):
+        if self.th is not None:
+            self.th.start()
+        if self.learn and self.thread is None:
+            self.thread = threading.Thread(target=self.loop, daemon=True)
+            self.thread.start()
+
+    def loop(self):
+        last = 0.0
+        while not self.halt:
+            if self.yoke and time.time() - last > 5.0:
+                last = time.time()
+                try:
+                    self.w = 1.0 if json.loads(Path(self.yoke).read_text()).get("open") else 0.0
+                except (OSError, ValueError):
+                    pass
+            if self.t >= self.next_check:
+                self.next_check += CHECK
+                self.check()
+            time.sleep(0.002 if self.update() else 0.2)
+
+    def pool(self, mask):
+        with self.block:
+            n = self.ndata
+            v = self.data[:n]
+            ok = np.flatnonzero(mask(v) & ~v["held"])
+        return v, ok
+
+    def batch(self, v, ok):
+        return v[ok[self.rng.integers(0, len(ok), BATCH)]] if len(ok) else None
+
+    def shuffled(self, v, ok, field, size):
+        recent = ok[v["t"][ok] >= self.t - MEMORY]
+        src = recent if len(recent) else ok
+        return v[field][src[self.rng.integers(0, len(src), size)]]
+
+    def update(self):
+        with self.block:
+            n = self.ndata
+        if n < 4 * BATCH or self.steps * BATCH >= n * RATIO:
+            return False
+        dev, losses, total = self.tdev, {}, 0.0
+        to = lambda x, dt=torch.float32: torch.as_tensor(np.ascontiguousarray(x), device=dev).to(dt)
+        v, ok = self.pool(lambda v: np.ones(len(v), bool))
+        b = self.batch(v, ok)
+        h0, exe = to(b["h0"]), to(b["exe"], torch.long)
+        with torch.no_grad():
+            xe = feat(self.tdyn, h0, exe[:, None])[:, 0]
+        for net, lab in ((self.live, b["cons"] if not self.shuffle else self.shuffled(v, ok, "cons", BATCH)), (self.base, self.shuffled(v, ok, "cons", BATCH))):
+            y = to(lab)
+            m = ~torch.isnan(y)
+            o = net.C(xe)
+            yb = torch.nan_to_num(y)
+            l = torch.where(m[:, :NB], F.smooth_l1_loss(o[:, :NB], yb[:, :NB], reduction="none"), 0).sum() / m[:, :NB].sum().clamp_min(1)
+            l = l + torch.where(m[:, NB:], F.binary_cross_entropy_with_logits(o[:, NB:], yb[:, NB:], reduction="none"), 0).sum() / m[:, NB:].sum().clamp_min(1)
+            losses["C" + ("" if net is self.live else "_base")] = float(l.detach())
+            total = total + l
+        v, ok = self.pool(lambda v: v["xp"] & v["gmask"].any(1))
+        b = self.batch(v, ok)
+        if b is not None:
+            h0, futs, pick = to(b["h0"]), to(b["futs"], torch.long), to(b["pick"], torch.long)
+            with torch.no_grad():
+                x = feat(self.tdyn, h0, futs)
+            for net, (gs, gm) in ((self.live, (b["goals"], b["gmask"]) if not self.shuffle else (self.shuffled(v, ok, "goals", BATCH), self.shuffled(v, ok, "gmask", BATCH))),
+                                  (self.base, (self.shuffled(v, ok, "goals", BATCH), self.shuffled(v, ok, "gmask", BATCH)))):
+                hz = np.array([self.rng.choice(np.flatnonzero(m)) for m in gm])
+                g = to(gs[np.arange(BATCH), hz])
+                l = F.cross_entropy(net.r(x, g, to(hz / (len(HORIZONS) - 1))), pick)
+                losses["R" + ("" if net is self.live else "_base")] = float(l.detach())
+                total = total + l
+        v, ok = self.pool(lambda v: v["y"] >= 0)
+        b = self.batch(v, ok)
+        if b is not None and self.words is not None:
+            h0, futs, pick, xp = to(b["h0"]), to(b["futs"], torch.long), to(b["pick"], torch.long), to(b["xp"], torch.bool)
+            c = self.words.vectors(b["c"].tolist()).to(dev)
+            wt = to(np.where(b["xp"], (b["eps"] / K) / b["prop"], 0.0))
+            with torch.no_grad():
+                x = feat(self.tdyn, h0, futs)
+            for net, ys in ((self.live, b["y"] if not self.shuffle else self.shuffled(v, ok, "y", BATCH)), (self.base, self.shuffled(v, ok, "y", BATCH))):
+                y = to(ys)
+                vv = net.v(h0, c)
+                a = net.q(x, c)
+                adv = a.gather(1, pick[:, None])[:, 0] - a.mean(1)
+                l = F.binary_cross_entropy_with_logits(vv, y) + (F.binary_cross_entropy_with_logits(vv.detach() + adv, y, reduction="none") * wt).sum() / wt.sum().clamp_min(1e-6)
+                losses["Q" + ("" if net is self.live else "_base")] = float(l.detach())
+                total = total + l
+        v, ok = self.pool(lambda v: v["xp"] & (v["did"] >= 0))
+        b = self.batch(v, ok)
+        if b is not None and self.words is not None:
+            h0, futs, pick = to(b["h0"]), to(b["futs"], torch.long), to(b["pick"], torch.long)
+            with torch.no_grad():
+                x = feat(self.tdyn, h0, futs)
+            for net, dids in ((self.live, b["did"] if not self.shuffle else self.shuffled(v, ok, "did", BATCH)), (self.base, self.shuffled(v, ok, "did", BATCH))):
+                c = self.words.vectors(dids.tolist()).to(dev)
+                l = F.cross_entropy(net.q(x, c), pick)
+                losses["D" + ("" if net is self.live else "_base")] = float(l.detach())
+                total = total + l
+        self.opt.zero_grad()
+        total.backward()
+        self.opt.step()
+        self.steps += 1
+        for k, x in losses.items():
+            self.loss[k] = 0.99 * self.loss.get(k, x) + 0.01 * x
+        if self.steps % 50 == 0 or self.steps in (1, 10):
+            with self.hlock:
+                self.ctrl.load_state_dict({k: x.to(self.dev) for k, x in self.live.state_dict().items()})
+            self.probe()
+        return True
+
+    @torch.no_grad()
+    def scores(self, net, rows):
+        dev = self.tdev
+        to = lambda x, dt=torch.float32: torch.as_tensor(np.ascontiguousarray(x), device=dev).to(dt)
+        out = {"q": [], "air": [], "r": []}
+        for s in range(0, len(rows), 128):
+            b = rows[s:s + 128]
+            h0, futs = to(b["h0"]), to(b["futs"], torch.long)
+            x = feat(self.tdyn, h0, futs)
+            c = self.words.vectors(np.maximum(b["c"], 0).tolist()).to(dev) if self.words is not None and len(self.words.texts) else torch.zeros(len(b), NC, device=dev)
+            out["q"].append(net.q(x, c).cpu().numpy())
+            out["air"].append(net.C(x)[..., CONS.index("air10")].cpu().numpy())
+            out["r"].append(net.r(x, to(b["goals"][:, 1]), torch.full((len(b),), 0.25, device=dev)).cpu().numpy())
+        return {k: np.concatenate(v) if v else np.zeros((0, K)) for k, v in out.items()}
+
+    def check(self):
+        with self.block:
+            v = self.data[:self.ndata].copy()
+        ev = v[v["held"] & v["xp"]]
+        res = {"kind": "check", "t": int(self.t), "body_hours": round(self.t * self.n / 36000, 3), "steps": self.steps, "decisions": int(len(v)), "held_xp": int(len(ev))}
+        heads = {}
+        with self.hlock:
+            heads["ctrl"], heads["base"] = copy.deepcopy(self.live).eval(), copy.deepcopy(self.base).eval()
+        for name, net in heads.items():
+            sc = self.scores(net, ev) if len(ev) else None
+            if sc is None:
+                continue
+            pick = torch.as_tensor(ev["pick"].astype(np.int64))
+            r = ranks(torch.as_tensor(sc["q"]), pick).numpy()
+            lab = (ev["y"] >= 0) & (ev["y"] != 0.5) & (ev["c"] >= 0)
+            res[f"q_auc_{name}"] = auc(-r[lab], ev["y"][lab] == 1.0)
+            al = ~np.isnan(ev["cons"][:, CONS.index("air10")])
+            ra = ranks(torch.as_tensor(sc["air"]), pick).numpy()
+            res[f"c_auc_{name}"] = auc(-ra[al], ev["cons"][al, CONS.index("air10")] == 1.0)
+            gm = ev["gmask"][:, 1]
+            rr = ranks(torch.as_tensor(sc["r"]), pick).numpy()
+            res[f"r_auc_{name}"] = float(1 - rr[gm].mean() / (K - 1)) if gm.any() else None
+            res["q_n"], res["q_pos"], res["q_neg"] = int(lab.sum()), int((ev["y"][lab] == 1.0).sum()), int((ev["y"][lab] == 0.0).sum())
+        qa, qb = res.get("q_auc_ctrl"), res.get("q_auc_base")
+        res["gate"] = bool(qa is not None and qb is not None and res["q_n"] >= 30 and res["q_pos"] >= 5 and res["q_neg"] >= 5 and qa - qb >= BAR)
+        if not self.yoke:
+            self.w = 1.0 if res["gate"] else 0.0
+            if self.dir is not None:
+                tmp = self.dir / "gate.tmp"
+                tmp.write_text(json.dumps({"open": res["gate"], "t": int(self.t), "time": time.time(), "check": len(self.gates)}))
+                os.replace(tmp, self.dir / "gate.json")
+        res["w"], res["loss"] = self.w, {k: round(x, 5) for k, x in self.loss.items()}
+        self.gates.append(res)
+        self.log("learn.jsonl", res)
+        if self.dir is not None:
+            self.save(self.dir / f"ckpt_{len(self.gates):02d}.pt")
+
+    @torch.no_grad()
+    def probe(self):
+        with self.block:
+            v = self.data[:self.ndata]
+            ev = v[v["held"] & v["xp"] & (v["c"] >= 0)][:8].copy()
+        row = {"kind": "update", "steps": self.steps, "loss": {k: round(x, 5) for k, x in self.loss.items()}, "data": int(self.ndata), "w": self.w}
+        if len(ev) and self.words is not None:
+            sc = self.scores(self.live, ev)
+            row["probes"] = [{"t": int(r["t"]), "body": int(r["body"]), "pick": int(r["pick"]), "y": float(r["y"]), "rank_pick": int((sc["q"][m] > sc["q"][m, r["pick"]]).sum()), "best": int(sc["q"][m].argmax()),
+                              "spread": round(float(sc["q"][m].max() - sc["q"][m].min()), 5)} for m, r in enumerate(ev)]
+        self.log("learn.jsonl", row)
+
+    def save(self, path):
+        if not self.learn:
+            return
+        with self.hlock:
+            torch.save({"heads": {k: x.detach().cpu() for k, x in self.live.state_dict().items()}, "base": {k: x.detach().cpu() for k, x in self.base.state_dict().items()}, "w": self.w,
+                        "learner": "body", "t": self.t, "steps": self.steps, "gates": self.gates, "shuffle": self.shuffle, "meta": self.meta,
+                        "words": list(self.words.texts) if self.words is not None else []}, path)
+        if self.th is not None and not self.th.read:
+            self.th.flush()
+            self.th.skills.save()
+
+    def stop(self):
+        self.halt = True
+        if self.thread is not None:
+            self.thread.join(30)
+        if self.th is not None:
+            self.th.stop()
+        for i in range(self.n):
+            if self.step[i] is not None:
+                self.end(i, self.t, "reset")
+        if self.learn and self.ndata:
+            self.check()
+        if self.dir is not None and self.learn:
+            self.save(self.dir / "final.pt")
+        self.disk.shutdown(wait=True)
+
+    def stats(self):
+        c, self.counts = self.counts, collections.Counter()
+        out = {"learner": "body", "decisions": c["decisions"], "experiments": c["experiments"], "decisions_step": c["decisions_step"], "matured": c["matured"], "labelled": c["labelled"],
+               "steps": self.steps, "data": self.ndata, "w": self.w, "deaths_total": self.deaths, "alive_body_min": round(self.alive / 600, 2), "loss": {k: round(x, 5) for k, x in self.loss.items()}}
+        out |= {k: v for k, v in c.items() if k.startswith(("end_", "answer_", "fade_", "graded_", "hint_", "cuts", "late_", "steps", "arrived"))}
+        return out | (self.th.stats() if self.th is not None else {})
+
+
+def frozen_manifest(model=MODEL):
+    return {"play": two.digest(PLAY), "reflect": two.digest(player.REFLECT), "base": two.digest(player.BASE), "quiet": two.digest(QUIET), "schema": two.digest(schema()), "model": model,
+            "effort": EFFORT, "cadence": two.digest(CADENCE)}
+
+
+def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn=True, train_device=None, run=None, brief=None, shuffle=False, hw=(240, 320), buttons=(), camera=(), points=0.0,
+         notebook=None, yoke=None, **kw):
+    from couch.agent.words import Words
+    dev = torch.device(device)
+    sd = torch.load(path, map_location="cpu", weights_only=False)
+    if learn and run is not None and (Path(run) / "body" / "decisions.bin").exists():
+        raise ValueError("couch.agent.body cannot resume a learning run: start a fresh run directory")
+    if goals not in ("think", "reflex"):
+        raise ValueError("couch.agent.body takes --goals think (the thinker on) or reflex (the f5_sol head only)")
+    dyn, foot, flow, reflex = Dyn(factors).to(dev).eval(), Foot().to(dev).eval(), Flow(factors).to(dev).eval(), Head().to(dev).eval()
+    dyn.load_state_dict(grow(dyn.state_dict(), sd["dyn"]), strict=False)
+    foot.load_state_dict(sd["foot"])
+    flow.load_state_dict(sd["flow"])
+    reflex.load_state_dict(sd["reflex"])
+    man = frozen_manifest() | {"brief": two.digest(brief or ""), "parent": two.digest(Path(path).read_bytes())}
+    th = words = src = None
+    if goals == "think":
+        from couch.agent.s2 import S2
+        words = Words(os.environ.get("BODY_WORDS_DEVICE", "cuda:2"))
+        src = Path(notebook) if notebook else Path(path).parent / "notebook"
+        dst = Path(run) / "notebook"
+        if not dst.exists():
+            shutil.copytree(src, dst)
+        (Path(run) / "body").mkdir(parents=True, exist_ok=True)
+        s2 = S2(model=MODEL, effort=EFFORT, workers=n + 4, timeout=WAIT + 30, log=str(Path(run) / "body" / "s2_raw.jsonl"), max_weekly=99, base=player.BASE, instructions=QUIET, cool=COOL)
+        if s2.weekly is None:
+            s2.close()
+            raise RuntimeError("the Codex weekly meter cannot be read")
+        if not points or points <= 0:
+            s2.close()
+            raise ValueError("--points: the card's Codex points above the meter at launch")
+        cap = s2.weekly + points
+        s2.max_weekly = cap
+        player.jlog(Path(run) / "body" / "meter.jsonl", {"time": round(time.time(), 1), "weekly": s2.weekly, "start": True, "cap": cap, "points": points})
+        th = Commands(s2, brief, n, player.Notebook(dst), run, words, hw, read=not learn, reflect=CADENCE["reflect_s"], effort=EFFORT, model=MODEL, wait=WAIT, cap=cap, slots=Slots(CALLS), space=SPACE)
+        man["notebook"] = two.book_sha(src)
+    print(json.dumps({"body_loaded": {str(path): man["parent"]}, "goals": goals, "learn": bool(learn), "shuffle": bool(shuffle), "yoke": yoke, "manifest": man,
+                      "notebook": None if src is None else {"from": str(src), "sha": man.get("notebook")}}), flush=True)
+    return Body(dyn, foot, flow, Proposer(reflex, n), n, factors, dev, hw, samples, seed, th, words, None, learn, shuffle, run, buttons, camera, train_device, yoke=yoke, meta={"manifest": man})

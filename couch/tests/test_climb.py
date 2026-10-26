@@ -206,3 +206,14 @@ def test_a_game_over_by_the_floor_case_asks_for_a_restart_and_an_ordinary_death_
         for t, (dk, lv) in enumerate(seq):
             ev += s.step(t, np.array([dk]), np.array([lv]), np.array([A]), np.array([t == 0]))
         assert [(e["kind"], e["gameover"]) for e in ev] == [("death", want)]
+
+
+def test_a_death_costs_exactly_one_life_so_a_misread_drop_through_a_door_is_an_arrival():
+    for before, after, want in ((3, 0, "arrival"), (4, 3, "death"), (2, 1, "death"), (4, 2, "arrival")):
+        s = climb.Sense(1, 0.1252)
+        A, B = np.eye(64)[0] * 50, np.eye(64)[1] * 50
+        seq = [("A", False, before)] * 40 + [("A", True, -1)] * 5 + [("B", False, after)] * 80
+        ev = []
+        for t, (sc, dk, lv) in enumerate(seq):
+            ev += s.step(t, np.array([dk]), np.array([lv]), np.array([A if sc == "A" else B]), np.array([t == 0]))
+        assert [e["kind"] for e in ev] == [want], (before, after)

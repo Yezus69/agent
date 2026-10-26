@@ -58,8 +58,8 @@ class Sense:
             return "gameover"
         if ref is None or len(after) < RUN:
             return "unread"
-        low = np.r_[False, after < ref, False]
-        s, e = np.flatnonzero(~low[:-1] & low[1:]), np.flatnonzero(low[:-1] & ~low[1:])
+        one = np.r_[False, after == ref - 1, False]
+        s, e = np.flatnonzero(~one[:-1] & one[1:]), np.flatnonzero(one[:-1] & ~one[1:])
         return "death" if len(s) and (e - s).max() >= RUN else "arrival"
 
     def start(self, i, t):

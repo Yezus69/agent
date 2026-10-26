@@ -25,7 +25,7 @@ from couch.agent.stub_learner import Point
 REFLEX, TRY, EDGE = 0, 1, 2
 GAP, DEADLINE, EDGE_T, NEAR, STALL, STILL, STEADY, CAM, PRE, MAXTRIES, TURN = 120, 200, 100, 12.0, 40.0, 20, 3, 20, 22, 5, 15
 BACK, SLOTS, HOT, EPS, EPS_RETRY, HELD, MEMORY, PENDING, PH, RATIO, BATCH = (150, 100, 50), 16, 0.6, 0.1, 0.5, 4, 18000, 300, 1024, 8, 128
-MODEL, MODELS, EFFORT, MARKS, CALLS, SPACE, COOL = "gpt-6.1-sol", ("gpt-6.1-sol", "gpt-6-luna"), "medium", (10, 20, 40, 80), 4, 1.0, 600.0
+MODEL, MODELS, EFFORT, MARKS, CALLS, SPACE, COOL = "gpt-6.1-sol", ("gpt-6.1-sol", "gpt-6-luna", "gpt-6.1-terra"), "medium", (10, 20, 40, 80), 4, 1.0, 600.0
 CADENCE = {"gap": GAP, "deadline": DEADLINE, "edge": EDGE_T, "tries": MAXTRIES, "back": BACK, "near": NEAR, "stall": STALL, "still": STILL, "steady": STEADY, "camera": CAM,
            "positive": PRE, "hot": HOT, "eps": EPS, "eps_retry": EPS_RETRY, "reflect_s": 600.0, "wait_s": 60.0, "turn": TURN, "calls_in_flight": CALLS, "space_s": SPACE, "cool_s": COOL}
 SAID = {"success": "reached the point after {s} s", "camera": "reached the point after {s} s, but the camera turned in its last 2 s", "arrival": "the screen faded after {s} s and the body came out in another place",
