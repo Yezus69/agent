@@ -22,10 +22,8 @@ file under 80 lines. Results go to `lab/results.jsonl`, not here.
   of token-jump cuts are turns. Learner: chunk head with a target input on try chunks (positive 2.2 s before a success, each
   try weighted once, bodies i%4==3 held out), pad-swapped twin, forced ticks logged (`two/forced.bin`), `gate()` at marks.
   No resume yet: a learning run refuses to resume (C1 must run in one segment or build resume first).
-- `couch/agent/player.py` `Thinker`: new PLAY text `HANDS` (names nothing absent from the brief), schema, REFLECT reused;
-  meter, notes, image encoding and REFLECT off the loop thread; read-only in reads. `couch/agent/s2.py` `Slots`: at most 4
-  thinker calls in flight across every process (lock files in `~/.codex-s2-slots`), starts 1 s apart, 10-min pause after
-  repeated timeouts.
+- `player.Thinker`: PLAY text `HANDS` (names nothing absent from the brief), REFLECT reused, all I/O off the loop thread,
+  read-only in reads. `s2.Slots`: at most 4 calls in flight across processes, starts 1 s apart, 10-min pause after timeouts.
 - `q3_parent` (`lab/baselines.json`, R057): f5 Dyn/foot/flow, f5_sol reflex, constant chunk heads at w 0, and the manifest
   (PLAY, REFLECT, brief, model, effort, cadence, notebook) that `two.load` checks. The thinker model is read from the
   manifest (`parent3.py --model`). The time-zero notebook (R054, Sol's prior, one REFLECT on the brief alone) names courses
@@ -33,26 +31,34 @@ file under 80 lines. Results go to `lab/results.jsonl`, not here.
 - Evaluation only: `scripts/ladder.py --q3` (zones grounds..lawn with BoB rings around the entry, visits, the band rule),
   `scripts/q3read.py` (C0-a's numbers), `scripts/q3senses.py` (C0-c), `scripts/q3trace.py` (C0-d).
 
-## C0 status (cards in `lab/cards/`, all committed)
+## C0 status (10-26; cards in `lab/cards/`; about 4 of the 30 C0 points spent)
 
-- **gpt-6.1-sol is throttled by day** (R056, R058, R059 BR): after 4-5 calls it answers HTTP 429 and locks out for 10 minutes
-  (three lockouts 11:00-11:31), even alone and capped at 4 in flight; the meter shows 0% and no limit. gpt-6-luna answered 8
-  of 8 at once. On 10-25 at ~22:00 Sol served 16 at once (R043). **Owner (D021): keep Sol; run C0-a off-peak tonight at 2
-  windows x 8 thinker bodies, the same concurrency for every later read.** Probe Sol with a small burst inside the cap first;
-  if it refuses, wait and retry later in the night (a background until-loop on the clock), never switch models.
-- `Q3-C0a-base` is ready on the Sol parent (16 reads, 10.7 body-h, 22 points max; C0 total 30, meter 0 at 11:45). Then
-  `Q3-C0c-senses` (rules declared before any C0-a telemetry; launch after C0-a ends), then C0-d on Sol if capacity allows.
-- **R060 (Luna pipeline trace, decides nothing about the model):** every link closes (ask frames, carry, try, the next
-  prompt's report, rows, 900 head steps, a changed ranking, a note through a rewrite). But the hands rarely reach targets:
-  63% of tries end with the target carried off the frame, 2.3% succeed; 194 of 450 answers became edges. The hands hold a C
-  button on ~40% of body-ticks and the planner keeps the target fixed in screen space while the camera swings. Expect a low
-  follow rate in C0-a; on R043's films the grid moves 126 px in 7 s (p90 304), mostly real camera and body motion.
+- **C0-a read (R062 PP)**, gpt-6.1-sol, 16 reads x 40 min (2 windows x 8 thinker bodies, D021; concurrency frozen at that
+  for every later read, at most 4 calls in flight): door 15/16, castle 11/16, BoB 1/16; answer age p50 7.6 s; 0 failed
+  calls; H5 holds at 8 bodies per process (C0-b, p99 at most 52.8 ms); 0.375 points per body-hour. **Follow rate 3.1%**
+  (25 of 801 targets reached): 57% of tries end with the target carried off the frame. **The declared painting-room zone is
+  wrong** (Q2's stage 3, an x-z circle with no height test, takes in the lobby's west staircase and landing; frames looked
+  at): the declared obstacle painting room -> BoB is an artifact; with the room at level 6, x < -3300 (post hoc,
+  `runs/lab/Q3-C0a-base/20261026-123710/room_boundary_*`) the obstacle is castle -> painting room (11 reach, 3 pass, 0.13
+  passes per visit, 0 passes during tries). The corrected zone must be declared before C1; R045's painting-room counts used
+  the same flawed zone.
+- **C0-c (R063 VN):** the carried target sits on the named thing in 3 of 24 looked-at tiles (bar 16), so C1 waits (Q3);
+  the try outcome cannot be scored at the obstacle (no try passed it); the death rule calls 40/40 health deaths but misreads
+  door wipes at 0 lives as deaths (6 of 46, floor case).
+- **Thinker capacity:** Sol was throttled by day (R056, R058, R059: 429 then 10-min lockouts) but served all of C0-a from
+  12:37 with no retry. gpt-6.1-terra (R064, replay of 120 C0-a prompts): 2.6x faster, agrees with Sol on 9 of 12 pairs,
+  Sol better on 2. Luna pipeline check R060. **C0-d (R065 SP)** on Sol: every link of one answer closed with learning on
+  (ask, carried point, try success, report in the next prompt, 29 rows, 10 updates, rankings changed, w 0), a note
+  reached a rewrite, 0.5 points per body-hour; D023/D024 invalidate the card for the new design.
+- **Owner, 10-26:** D023 made gpt-6.1-terra the thinker and asked for a pixel hand-off fix; D024 (14:14) dropped that fix
+  and asked for a design, checked against prior art and sized, of a command-based link (short plans in the thinker's
+  words, a controller conditioned on them that learns from hindsight descriptions, the thinker's grades and its own
+  senses, a thinker that learns what the body can do), brought to him before anything is built. The pixel fix was
+  built and tested but never run: parked in `runs/lab/Q3-handoff-fix/` (patch, match calibration, and a one-life death
+  rule that removes R063's 6 false deaths offline).
 
 ## Open defects (fix before relying on the measurement)
 
-- **`scripts/lab.py stop` misses instrument runs** (R058): an instrument command runs under `timeout`, which starts its own
-  process group, and `stop` signals only the launcher's group. The parent session is fixing it under D022; until that is
-  committed, end runs by PID (SIGTERM the `drive.py` process; its Codex server then exits), then `lab.py stop <card>`.
 - `scripts/lab.py launch` snapshots lack `runs/` and the `extern/sm64-port` submodule (card commands name `runs/` paths
   absolutely). The guard reads a ';' inside a quoted owner quote as chaining, and inline Python that writes files in a
   command that mentions `lab.py` or a record path; split such commands.
@@ -66,8 +72,7 @@ file under 80 lines. Results go to `lab/results.jsonl`, not here.
   head (R043); thinker-off base read R045 (castle 11/32, painting room 8/32, BoB 0).
 - **Senses an agent may load:** lives (R041 head), coins, Dyn's foot head, the fade/death rule with the floor case (R044,
   R046). H5 thinker-off: fleet p99 at most 77.7 ms at 2 x 16 (R047).
-- **Evaluators** (telemetry, evaluation only): landings (R030), the ladder (R035, R039) with Q3 zones, the own-sense scorer.
-- **Stores.** About 1.65 TB of own play; the clean list is `runs/s5/learner/CLEAN_STORES.json`.
+- **Evaluators** (telemetry only): landings (R030), the ladder (R035) with Q3 zones. **Stores:** `runs/s5/learner/CLEAN_STORES.json`.
 
 ## Lessons with evidence (run `scripts/lab.py prior` before contradicting one)
 
