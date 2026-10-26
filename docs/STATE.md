@@ -32,7 +32,9 @@ file under 80 lines. Results go to `lab/results.jsonl`, not here.
   chunk-head AUC 0.998 looks like scene, not choice; lock-step 48 game body-h per wall-hour per process.
 - **Game overs** restart that game from own senses (7563bfb); C1's exact command re-traced (R048 SP; restart path unit-tested).
 - **C1 stopped by the owner at 02:45 (D018, R049 UP)** after about 40 of 600 game body-h per arm: learned Q changed 1.6% of
-  greedy goals (twin 1.2%), and the learner cannot change movement. Next: a sized proposal for a motor learner (owner, 10-26).
+  greedy goals (twin 1.2%), and the learner cannot change movement. The owner's motor-learner proposal
+  (`lab/proposals/2026-10-26-foothold-critic.md`) failed its offline pre-check (R052 VN): no foothold credit beyond the twin, no
+  gain in air or water, A ignored. No live run; Q2 unchanged; the next step is the owner's.
 - **What Q2's text misses.** The ladder's health-only death rule misses some drownings that own sense catches (4 in R038),
   and a pit death lowers lives but not health (`WARP_OP_WARP_FLOOR`). Lives drop when Mario lands from the death exit, 1-2 s
   after the fade in BoB. Castle doors between areas fade and most f5_free arrivals are castle rooms, so a level-id truth
