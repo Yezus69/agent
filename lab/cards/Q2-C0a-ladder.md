@@ -5,7 +5,7 @@ kind: instrument
 author: claude-opus-5-5 (session b16d96a9, Q2 C0'-a)
 charter: e33685e62074
 hypothesis: scripts/ladder.py (f761dd4) scores the owner's D014 ladder as drive.py's Route stages per body and per life, and on R032 plus audit23 it reproduces R034's counts, giving the f5_dyn reference row.
-falsifier: On the two reference runs it disagrees with R034's counts. R032: castle 7 of 12 bodies at any time, 1 before the first death, 10 of 11 deaths on the castle grounds. audit23 eval_off_frozen: castle 4 of 12, 0 before death, 8 of 9 deaths on the grounds.
+falsifier: On the two reference runs it disagrees with R034's counts, which are for R032 castle 7 of 12 bodies at any time, 1 before the first death and 10 of 11 deaths on the castle grounds, and for audit23 eval_off_frozen castle 4 of 12, 0 before death and 8 of 9 deaths on the grounds.
 primary: per stage (door, castle, painting room, BoB, lawn) bodies reaching it at any time and before the first death, per-life rates by life class with the body-bootstrap design effect, time into the life, the gap after walking into the castle; deaths by level; castle lives that began after a grounds death
 effect: none (an instrument; evaluation only)
 base_rate: R032 and audit23 (12 bodies x 20 min real time each, f5_dyn thinker off)
