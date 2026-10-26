@@ -558,3 +558,42 @@ def test_fleets_share_save_lineages(lockstep, realtime, tmp_path, rt_first):
         assert [s.booted for s in second.sims] == data
     assert [path.read_bytes() for path in paths] == data
     assert sorted(tmp_path.iterdir()) == [path.parent for path in paths]
+
+
+class CrashingGame(FakeGame):
+    def serve(self):
+        conn, _ = self.server.accept()
+        rd = conn.makefile("rb")
+        conn.sendall(HELLO)
+        self.seed = int(rd.readline().split()[1])
+        conn.sendall(json.dumps({"type": "seeded", "seed": self.seed}).encode() + b"\n")
+        rd.readline()
+        self.returncode = 139
+        conn.close()
+        self.server.close()
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+
+def test_the_game_log_survives_a_restart_and_a_dropped_bridge_names_the_exit_code(monkeypatch, tmp_path):
+    games = []
+
+    def popen(cmd, cwd, env, stdout, stderr, preexec_fn):
+        stdout.write(f"boot {len(games)}\n")
+        stdout.flush()
+        games.append((CrashingGame if games else FakeGame)(int(env["SM64_RL_PORT"])))
+        return games[-1]
+
+    monkeypatch.setattr(m, "_verify", lambda exe: None)
+    monkeypatch.setattr(m.subprocess, "Popen", popen)
+    for crash in (False, True):
+        p = m.Sm64Process(tmp_path, seed=7, executable=tmp_path / "sm64.us.strict", connect_timeout=5.0)
+        p.start()
+        if crash:
+            with pytest.raises(m.Sm64BridgeError, match="rc=139"):
+                p.act_frame(0, 0, 0, 3)
+        else:
+            p.act_frame(0, 0, 0, 3)
+        p.close()
+    assert (tmp_path / "sm64.log").read_text().splitlines() == ["boot 0", "boot 1"]

@@ -154,7 +154,7 @@ class Sm64Process:
             }
             if self.gpu is not None:
                 env["SM64_RL_GPU"] = str(self.gpu)
-            self._log = open(self.instance_dir / "sm64.log", "w", encoding="utf-8")
+            self._log = open(self.instance_dir / "sm64.log", "a", encoding="utf-8")
             self.proc = subprocess.Popen(
                 [str(self.executable)], cwd=str(self.instance_dir), env=env, stdout=self._log, stderr=subprocess.STDOUT,
                 preexec_fn=kill_children_with_parent,
@@ -261,7 +261,11 @@ class Sm64Process:
     def _read_json(self, allow_error: bool = False) -> dict:
         line = self._reader.readline()
         if not line:
-            raise Sm64BridgeError("bridge closed connection")
+            try:
+                rc = self.proc.wait(timeout=2) if self.proc is not None else None
+            except subprocess.TimeoutExpired:
+                rc = None
+            raise Sm64BridgeError(f"bridge closed connection (game rc={rc})")
         msg = json.loads(line)
         if not isinstance(msg, dict):
             raise Sm64BridgeError("bridge returned a non-object JSON message")
