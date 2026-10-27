@@ -28,3 +28,12 @@ when the window closes.
   -> 0.6% after 20B self-play transitions. Human data is H2-forbidden; the legal anchor is a KL toward the thinker's commands
   or the agent's own earlier policy (prior: D2-D4 parent anchoring kept the castle 23/24, 09-28). Neither changes the running
   card; read at its verdict.
+
+- **2026-10-26, owner: biological learning for a persistent general game agent.** Primary-source synthesis and reuse audit in
+  `docs/BIOLOGICAL_LEARNING.md`: recurring functions are closed-loop sensorimotor control, selective credit, several memory
+  timescales, and preserved adaptability; no complete universal biological learning algorithm is known. The narrow candidate
+  is to repair the measured local action-credit bottleneck while retaining the world model, search, thinker and one continuing
+  learner; research does not amend Q3 or launch a card. Prior hits: credit 50, world model 30, replay 41, novelty 32;
+  eligibility/plasticity have no literal hits, which does not establish novelty; especially R010, R019, R020, R052 and R073.
+  Read at the next verdict; no run or verdict date was scheduled by this research. Owner permits deletion only of paths the
+  owner names with an override; no paths were named and nothing was deleted.

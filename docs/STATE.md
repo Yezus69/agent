@@ -2,7 +2,7 @@
 
 Read `AGENTS.md` (the charter) first, then `lab/QUESTION.md`. History: `runs/review_2026-10-25/` (`REPORT.md` on why nothing
 learned, `CATALOGUE.md` with all 50 architectures); the last long state file is `s4-int:docs/STATE.md` at 664f96d. Keep this
-file under 80 lines. Results go to `lab/results.jsonl`, not here.
+file under 80 lines. Results go to `lab/results.jsonl`, not here. Research and reuse audit (10-26): [biological learning](BIOLOGICAL_LEARNING.md); no new gameplay result or deletion.
 
 ## Where the project stands
 
