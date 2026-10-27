@@ -251,7 +251,6 @@ with evidence, in the open, and record the outcome in `lab/decisions.jsonl` or `
 - **Docs:**
   - `docs/STATE.md`: the current state, at most 80 lines;
   - `docs/FAILED.md`: every failed idea, the prior-art corpus;
-  - `docs/READ_FIRST.md`: background on experiment design;
   - `runs/review_2026-10-25/`: the forensic review, the catalogue of all 50 architectures and the era reports.
   - `runs/` is untracked working data and stays out of git. Old code and notes sit at the tags `pre-trim-2026-09-28`,
     `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`, `pre-one-2026-10-03` and `pre-replay-2026-10-03`, and on the

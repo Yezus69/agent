@@ -23,6 +23,18 @@ from couch.agent.s2 import QUIET, Slots
 from couch.agent.stub_learner import Point
 from couch.agent.words import canon
 
+
+def cpu_state(value):
+    if torch.is_tensor(value):
+        return value.detach().cpu().clone()
+    if isinstance(value, np.ndarray):
+        return value.copy()
+    if isinstance(value, dict):
+        return {k: cpu_state(v) for k, v in value.items()}
+    if isinstance(value, (tuple, list)):
+        return type(value)(cpu_state(v) for v in value)
+    return copy.deepcopy(value)
+
 K, EVERY, EPS, EPS_FAIL, HINT, STALE, SMAX = 16, 10, 0.3, 0.5, 60, 100, 15
 GAP, BACK, SLOTS, TURN, HELD, MEMORY, MATURE, PH, RING = 120, (150, 100, 50), 16, 15, 4, 18000, 1200, 1024, 64
 HORIZONS, CHECK, BAR, BATCH, RATIO, CAPACITY, E, DROP, DECAY, SLACK = (10, 20, 30, 40, 50), 9000, 0.05, 64, 2, 400000, 64, 0.2, 1e-2, 0.02
@@ -361,6 +373,11 @@ class Body(hands.Hands):
         self.hlock, self.block, self.w, self.eps = threading.Lock(), threading.Lock(), 0.0, tuple(float(v) for v in xp)
         self.asks, self.sense = Asks(n, self.dev, hw), Sense(n, 0.1252)
         self.rng = np.random.default_rng(seed + 977)
+        self.replay_rng = np.random.default_rng(seed + 978)
+        self.saves, self.resume_rng, self.save_error, self.cold = collections.deque(), None, None, False
+        self.config = {"n": n, "factors": list(factors), "hw": list(hw), "samples": samples, "think": thinker is not None, "words": words is not None,
+                       "shuffle": shuffle, "buttons": list(buttons), "camera": list(camera), "xp": list(xp), "replan": replan, "force": force, "yoke": yoke,
+                       "device": str(self.dev), "train_device": str(torch.device(train_device or device))}
         self.queue, self.step, self.ended, self.held = [[] for _ in range(n)], [None] * n, [[] for _ in range(n)], [None] * n
         self.steps_by, self.sid, self.hint_until = {}, 0, np.full(n, -1)
         self.fade_at, self.cut_at, self.reset_at, self.camt = (np.full(n, -10 ** 9) for _ in range(4))
@@ -398,6 +415,8 @@ class Body(hands.Hands):
 
     @torch.no_grad()
     def observe(self, tok, thumb, hud, pad, first):
+        if self.cold:
+            first, self.cold = torch.ones_like(first, dtype=torch.bool), False
         out = super().observe(tok, thumb, hud, pad, first)
         t, h = self.t, hud.cpu().numpy() if torch.is_tensor(hud) else np.asarray(hud)
         first = np.asarray(first.cpu() if torch.is_tensor(first) else first, bool)
@@ -843,7 +862,20 @@ class Body(hands.Hands):
 
     def loop(self):
         last = 0.0
-        while not self.halt:
+        while not self.halt or self.saves:
+            while self.saves:
+                path, full, done = self.saves.popleft()
+                try:
+                    self.checkpoint(path, full)
+                    done.set_result(path)
+                except BaseException as e:
+                    done.set_exception(e)
+                    self.halt, self.save_error = True, e
+                    if self.dir is not None:
+                        (self.dir.parent / "STOP").touch()
+                    raise
+            if self.halt:
+                break
             if self.yoke and time.time() - last > 5.0:
                 last = time.time()
                 for path, k in ((Path(self.yoke), "w"), (Path(self.yoke).with_name("point_gate.json"), "pw")):
@@ -879,12 +911,12 @@ class Body(hands.Hands):
         return v, ok
 
     def batch(self, v, ok):
-        return v[ok[self.rng.integers(0, len(ok), BATCH)]] if len(ok) else None
+        return v[ok[self.replay_rng.integers(0, len(ok), BATCH)]] if len(ok) else None
 
     def shuffled(self, v, ok, field, size):
         recent = ok[v["t"][ok] >= self.t - MEMORY]
         src = recent if len(recent) else ok
-        return v[field][src[self.rng.integers(0, len(src), size)]]
+        return v[field][src[self.replay_rng.integers(0, len(src), size)]]
 
     def room(self, name, size):
         if size == 0 or self.used[name] + BATCH > RATIO * size:
@@ -917,7 +949,7 @@ class Body(hands.Hands):
                 x = feat(self.tdyn, h0, futs)
             for net, (gs, gm) in ((self.live, (b["goals"], b["gmask"]) if not self.shuffle else (self.shuffled(v, ok, "goals", BATCH), self.shuffled(v, ok, "gmask", BATCH))),
                                   (self.base, (self.shuffled(v, ok, "goals", BATCH), self.shuffled(v, ok, "gmask", BATCH)))):
-                hz = np.array([self.rng.choice(np.flatnonzero(m)) for m in gm])
+                hz = np.array([self.replay_rng.choice(np.flatnonzero(m)) for m in gm])
                 g = to(gs[np.arange(BATCH), hz])
                 l = F.cross_entropy(net.r(x, g, to(hz / (len(HORIZONS) - 1)), train=True), pick)
                 losses["R" + ("" if net is self.live else "_base")] = float(l.detach())
@@ -1057,7 +1089,7 @@ class Body(hands.Hands):
         self.gates.append(res)
         self.log("learn.jsonl", res)
         if self.dir is not None:
-            self.save(self.dir / f"ckpt_{len(self.gates):02d}.pt")
+            self.save(self.dir / f"ckpt_{len(self.gates):02d}.pt", full=False)
 
     def pcheck(self):
         res = self.pt.check(int(self.t))
@@ -1098,21 +1130,132 @@ class Body(hands.Hands):
                               "spread": round(float(sc["q"][m].max() - sc["q"][m].min()), 5)} for m, r in enumerate(ev)]
         self.log("learn.jsonl", row)
 
-    def save(self, path):
+    def save(self, path, full=True):
         if not self.learn:
             return
-        with self.hlock:
-            heads, base = {k: x.detach().cpu().clone() for k, x in self.live.state_dict().items()}, {k: x.detach().cpu().clone() for k, x in self.base.state_dict().items()}
-        torch.save({"heads": heads, "base": base, "w": self.w, "learner": "body", "t": self.t, "steps": self.steps, "gates": self.gates, "shuffle": self.shuffle, "meta": self.meta,
-                    "words": list(self.words.texts) if self.words is not None else [], "point": self.pt.state() if self.pt is not None else None, "pw": self.pw}, path)
+        done = Future()
+        if self.thread is not None and self.thread.is_alive() and threading.current_thread() is not self.thread:
+            self.saves.append((Path(path), full, done))
+            return done
+        self.checkpoint(Path(path), full)
+        done.set_result(Path(path))
+        return done
+
+    def checkpoint(self, path, full=True):
         if self.th is not None and not self.th.read:
             self.th.flush()
             self.th.skills.save()
+        with self.lock:
+            clock = {k: cpu_state(getattr(self, k)) for k in ("t", "sid", "deaths", "alive")}
+            control = {"rng": self.rng.bit_generator.state, "chunks_rng": self.chunks.rng.bit_generator.state, "chunks_cur": self.chunks.cur.copy(),
+                       "chunks_pos": self.chunks.pos, "chunks_gen": {str(k): g.get_state().cpu() for k, g in self.chunks.gen.items()},
+                       "plan_rng": self.plan.rng.bit_generator.state}
+            thinker = None if self.th is None else {"did": self.th.did, "cap": self.th.cap, "notebook": str(self.th.book.root.resolve())}
+            censored = len(self.open)
+            with self.block:
+                n = self.ndata
+            if full and self.pt is not None:
+                inbox, self.pt.inbox = self.pt.inbox, collections.deque()
+        sd = {"heads": cpu_state(self.live.state_dict()), "base": cpu_state(self.base.state_dict()), "ctrl": cpu_state(self.ctrl.state_dict()),
+              "w": self.w, "learner": "body", "t": clock["t"], "steps": self.steps, "gates": copy.deepcopy(self.gates), "shuffle": self.shuffle,
+              "meta": copy.deepcopy(self.meta), "words": list(self.words.texts) if self.words is not None else [], "point": self.pt.state() if self.pt is not None else None, "pw": self.pw}
+        if sd["point"] is not None:
+            sd["point"]["net"] = cpu_state(self.pt.net.state_dict())
+        if full:
+            if self.pt is not None:
+                self.pt.drain(inbox)
+            point_state = self.pt.resume_state(drain=False) if self.pt is not None else None
+            sd["resume"] = {"version": 1, "config": self.config, "run": str(self.dir.parent.resolve()) if self.dir is not None else None, "clock": clock,
+                            "control": control, "thinker": thinker, "boundary_censored": censored, "opt": cpu_state(self.opt.state_dict()), "data": self.data[:n].copy(),
+                            "words": self.words.state() if self.words is not None else None, "point": cpu_state(point_state),
+                            "training": {k: cpu_state(getattr(self, k)) for k in ("used", "above", "loss", "next_check", "next_pcheck", "curves")},
+                            "rng": {"replay": self.replay_rng.bit_generator.state, "cpu": torch.get_rng_state(),
+                                    "cuda": {str(d): torch.cuda.get_rng_state(d).cpu() for d in {self.dev, self.tdev} if d.type == "cuda"}}}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        with tmp.open("wb") as fh:
+            torch.save(sd, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+
+    def restore(self, sd):
+        try:
+            r = sd["resume"]
+            if r["version"] != 1 or r["config"] != self.config:
+                raise ValueError("incompatible body continuation configuration")
+            if r["run"] != (str(self.dir.parent.resolve()) if self.dir is not None else None):
+                raise ValueError("resume in the original run directory to retain the notebook, evidence and ordinary game saves")
+            data = r["data"]
+            if data.dtype != self.DEC or len(data) > len(self.data):
+                raise ValueError("incompatible body replay")
+            if self.words is not None:
+                if r["words"]["texts"] != sd["words"]:
+                    raise ValueError("body replay word order changed")
+                self.words.restore(r["words"])
+            nc = len(self.words.texts) if self.words is not None else 0
+            if len(data) and any((data[k] < -1).any() or (data[k] >= nc).any() for k in ("c", "did")):
+                raise ValueError("invalid body replay word references")
+            self.live.load_state_dict(sd["heads"])
+            self.base.load_state_dict(sd["base"])
+            self.ctrl.load_state_dict(sd["ctrl"])
+            self.opt.load_state_dict(r["opt"])
+            if sd["steps"] and not r["opt"]["state"]:
+                raise ValueError("body optimizer state is missing after training")
+            self.ndata = len(data)
+            self.data[:self.ndata] = data
+            for k in ("used", "above", "loss", "next_check", "next_pcheck", "curves"):
+                v = r["training"][k]
+                setattr(self, k, collections.Counter(v) if k in ("used", "above") else copy.deepcopy(v))
+            for k in ("t", "sid", "deaths", "alive"):
+                setattr(self, k, r["clock"][k])
+            self.steps, self.gates, self.w, self.pw = sd["steps"], sd["gates"], sd["w"], sd["pw"]
+            c = r["control"]
+            self.rng.bit_generator.state = c["rng"]
+            self.chunks.rng.bit_generator.state = c["chunks_rng"]
+            self.chunks.cur, self.chunks.pos = c["chunks_cur"].copy(), c["chunks_pos"]
+            self.chunks.gen = {torch.device(k): torch.Generator(k).set_state(v) for k, v in c["chunks_gen"].items()}
+            self.plan.rng.bit_generator.state = c["plan_rng"]
+            if self.pt is not None:
+                self.pt.restore(r["point"])
+            if self.th is not None:
+                self.th.did = r["thinker"]["did"]
+            if self.dir is not None and (self.dir.parent / "trace.bin").exists():
+                from couch.agent.play import TRACE
+                trace = self.dir.parent / "trace.bin"
+                count = trace.stat().st_size // TRACE.itemsize
+                if count:
+                    with trace.open("rb") as fh:
+                        fh.seek((count - 1) * TRACE.itemsize)
+                        self.t = max(self.t, int(np.frombuffer(fh.read(TRACE.itemsize), TRACE)["tick"][0]) + 1)
+                    self.sid = max(self.sid, self.n * (self.t + 1))
+                    if self.th is not None:
+                        self.th.did = max(self.th.did, self.n * (self.t + 1))
+            self.cold = True
+            self.resume_rng = r["rng"]
+            self.restore_rng()
+            self.log("learn.jsonl", {"kind": "resume", "t": self.t, "steps": self.steps, "data": self.ndata, "boundary_censored": r["boundary_censored"]})
+        except KeyError as e:
+            raise ValueError(f"incomplete body continuation checkpoint: missing {e}") from e
+
+    def restore_rng(self):
+        if self.resume_rng is not None:
+            self.replay_rng.bit_generator.state = self.resume_rng["replay"]
+            torch.set_rng_state(self.resume_rng["cpu"])
+            for dev, state in self.resume_rng["cuda"].items():
+                torch.cuda.set_rng_state(state, dev)
+
+    def prepare(self, tick0):
+        self.t = max(self.t, int(tick0))
+        self.restore_rng()
+        self.resume_rng = None
 
     def stop(self):
         self.halt = True
         if self.thread is not None:
-            self.thread.join(30)
+            self.thread.join()
+        if self.save_error is not None:
+            raise RuntimeError("body checkpoint failed") from self.save_error
         if self.th is not None:
             self.th.stop()
         for i in range(self.n):
@@ -1130,9 +1273,9 @@ class Body(hands.Hands):
         c, self.counts = self.counts, collections.Counter()
         out = {"learner": "body", "decisions": c["decisions"], "experiments": c["experiments"], "decisions_step": c["decisions_step"], "matured": c["matured"], "labelled": c["labelled"],
                "updates": self.steps, "data": self.ndata, "w": self.w, "deaths_total": self.deaths, "alive_body_min": round(self.alive / 600, 2), "loss": {k: round(x, 5) for k, x in self.loss.items()},
-               "ticks": c["ticks"], "pw": self.pw}
+               "ticks": c["ticks"], "pw": self.pw, "replay_capacity": len(self.data), "replay_full": bool(self.learn and self.ndata >= len(self.data))}
         if self.pt is not None:
-            out |= {"point_steps": self.pt.steps, "point_thr": None if math.isinf(self.pt.thr) else round(self.pt.thr, 4), "point_open": self.pt.open}
+            out |= {"point_steps": self.pt.steps, "point_thr": None if math.isinf(self.pt.thr) else round(self.pt.thr, 4), "point_open": self.pt.open, "point_dropped_full": self.pt.full}
         out |= {k: v for k, v in c.items() if k.startswith(("end_", "answer_", "fade_", "graded_", "hint_", "cuts", "late_", "steps", "arrived", "steer_", "target_", "replans", "things"))}
         return out | (self.th.stats() if self.th is not None else {})
 
@@ -1148,15 +1291,25 @@ def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn
     from couch.agent.words import Words
     dev = torch.device(device)
     sd, heads, w, pstate, pw = torch.load(path, map_location="cpu", weights_only=False), None, 0.0, None, 0.0
+    saved = None
     if "heads" in sd:
-        if learn:
-            raise ValueError("couch.agent.body reads a body checkpoint frozen only (--frozen 1)")
-        heads, w, pstate, pw = Heads(), 1.0, sd.get("point"), float(sd.get("pw", 0.0))
-        heads.load_state_dict(sd["heads"])
+        saved = sd
+        if learn and "resume" not in sd:
+            raise ValueError("this body checkpoint is inference-only: optimizer/replay state was not saved; use --frozen 1 or a full continuation checkpoint")
+        if learn and (run is None or sd["resume"].get("run") != str(Path(run).resolve())):
+            raise ValueError("resume in the original run directory to retain the notebook, evidence and ordinary game saves")
+        heads, w, pstate, pw = Heads(), float(sd.get("w", 0.0)), sd.get("point"), float(sd.get("pw", 0.0))
+        heads.load_state_dict(sd.get("ctrl", sd["heads"]))
+        if pstate is not None and "net" in pstate:
+            pstate = pstate | {"live": pstate["net"]}
+        if sd.get("resume", {}).get("point") is not None:
+            pstate = pstate | {"live": sd["resume"]["point"]["net"]}
         path = sd["meta"]["manifest"]["parent_path"]
+        if learn and two.digest(Path(path).read_bytes()) != sd["meta"]["manifest"].get("parent"):
+            raise ValueError("body continuation parent hash mismatch")
         sd = torch.load(path, map_location="cpu", weights_only=False)
-    if learn and run is not None and (Path(run) / "body" / "decisions.bin").exists():
-        raise ValueError("couch.agent.body cannot resume a learning run: start a fresh run directory")
+    if learn and saved is None and run is not None and (Path(run) / "body" / "decisions.bin").exists():
+        raise ValueError("existing body experience requires its full continuation checkpoint")
     if goals not in ("think", "reflex"):
         raise ValueError("couch.agent.body takes --goals think (the thinker on) or reflex (the f5_sol head only)")
     dyn, foot, flow, reflex = Dyn(factors).to(dev).eval(), Foot().to(dev).eval(), Flow(factors).to(dev).eval(), Head().to(dev).eval()
@@ -1165,12 +1318,20 @@ def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn
     flow.load_state_dict(sd["flow"])
     reflex.load_state_dict(sd["reflex"])
     man = frozen_manifest() | {"brief": two.digest(brief or ""), "parent": two.digest(Path(path).read_bytes()), "parent_path": str(Path(path).resolve()), "calls_in_flight": int(inflight), "steer_force": bool(steer_force), "xp": list(xp), "replan": int(replan)}
+    if learn and saved is not None:
+        old = saved["meta"]["manifest"]
+        if any(old.get(k) != v for k, v in man.items()):
+            raise ValueError("body continuation manifest changed")
     th = words = src = None
     if goals == "think":
         from couch.agent.s2 import S2
         words = Words(os.environ.get("BODY_WORDS_DEVICE", "cuda:2"))
-        src = Path(notebook) if notebook else Path(path).parent / "notebook"
+        stored_thinker = saved.get("resume", {}).get("thinker") if saved is not None else None
+        prior_thinker = stored_thinker if learn else None
+        src = Path(notebook) if notebook else Path(stored_thinker["notebook"]) if stored_thinker else Path(path).parent / "notebook"
         dst = Path(run) / "notebook"
+        if prior_thinker and (src.resolve() != dst.resolve() or not dst.is_dir() or (notebook and Path(notebook).resolve() != dst.resolve())):
+            raise ValueError("continuation requires the existing notebook in the original run")
         if not dst.exists():
             shutil.copytree(src, dst)
         (Path(run) / "body").mkdir(parents=True, exist_ok=True)
@@ -1181,7 +1342,7 @@ def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn
         if not points or points <= 0:
             s2.close()
             raise ValueError("--points: the card's Codex points above the meter at launch")
-        cap = float(os.environ["BODY_CAP"]) if os.environ.get("BODY_CAP") else s2.weekly + points
+        cap = prior_thinker["cap"] if prior_thinker else float(os.environ["BODY_CAP"]) if os.environ.get("BODY_CAP") else s2.weekly + points
         if cap <= s2.weekly:
             s2.close()
             raise ValueError(f"the Codex meter {s2.weekly} is already at the cap {cap}")
@@ -1193,7 +1354,17 @@ def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn
                       "notebook": None if src is None else {"from": str(src), "sha": man.get("notebook")}}), flush=True)
     b = Body(dyn, foot, flow, Proposer(reflex, n), n, factors, dev, hw, samples, seed, th, words, heads, learn, shuffle, run, buttons, camera, train_device, yoke=yoke, meta={"manifest": man},
              pstate=pstate if words is not None else None, force=bool(steer_force), xp=xp, replan=replan)
+    if learn and saved is not None:
+        try:
+            b.restore(saved)
+        except BaseException:
+            if b.th is not None:
+                b.th.stop()
+            b.disk.shutdown(wait=True)
+            raise
     if not learn:
+        if words is not None and saved is not None and saved.get("resume", {}).get("words") is not None:
+            words.restore(saved["resume"]["words"])
         b.eps, b.w = (0.0, 0.0), w
         b.pw = pw if b.pt is not None else 0.0
     return b

@@ -7,7 +7,11 @@ docs/STATE.md; they hold for the setup named. BIASED = later found biased by a h
 it. "Rejected by rule" = not disproven, only against an owner rule in AGENTS.md (the rule is named). Times are wall-clock
 estimates from commit and note dates. Telemetry was used only to score unless an entry says otherwise.
 Historical "Do not revisit" wording applies to the failed setup; it is not an owner-imposed ban on an algorithm family.
-Use READ_FIRST.md: revisiting requires a materially changed mechanism, conditions or evidence, not a new name.
+Under AGENTS.md protocol 6, revisiting requires a materially changed mechanism, conditions or evidence, not a new name.
+Before proposing a learner change, name the measured gameplay failure it repairs and the executed-action link it changes.
+Prediction loss, representation quality, novelty, pointer accuracy and biological resemblance do not establish useful control.
+Require a frozen gameplay learning curve against the frozen parent and shuffled control, new seeds, exposure denominators,
+an earlier skill retained, and inspected play. If these disagree with a surrogate, report the gameplay result first.
 CORRECTED 10-25 marks a fix from the forensic review (runs/review_2026-10-25/REPORT.md §7; CATALOGUE.md §5 lists 63 more open
 items). Raw data before 10-02 is gone: earlier entries rest on commit-time documents and cannot be re-checked.
 

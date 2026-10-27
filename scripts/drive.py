@@ -137,6 +137,7 @@ def learn(a, env, run, cfg, buttons):
         takes = inspect.signature(mod.load).parameters
         kw = ({"plan_hz": a.stub_plan} if stub else {}) | ({"train_device": a.learner_dev} if a.learner_dev else {}) | {k: v for k, v in (("seed", a.seed), ("learn", not a.frozen), ("eps", a.eps), ("goals", a.goals or None), ("run", str(run)), ("brief", cfg["brief"].strip()), ("shuffle", bool(a.shuffle)), ("counters", cfg.get("counters")), ("hud_cols", HUD_COLS), ("buttons", buttons), ("camera", CAMERA), ("points", a.points), ("notebook", a.notebook or None), ("yoke", a.yoke or None), ("inflight", a.inflight), ("steer_force", a.steer_force), ("xp", tuple(float(v) for v in a.xp.split(",")) if a.xp else None), ("replan", a.replan)) if k in takes}
         agent = mod.load(str(own) if a.resume and own.exists() else a.learner, n=a.envs, factors=env.factors, device=dev, **kw)
+        route.t = max(route.t, int(getattr(agent, "t", route.t)))
         if a.oracle != "off":
             import landings
             if not hasattr(agent, "outcome"):

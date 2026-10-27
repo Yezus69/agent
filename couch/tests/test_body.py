@@ -47,6 +47,13 @@ class Words:
     def vectors(self, ids):
         return torch.stack([torch.nn.functional.normalize(torch.randn(256, generator=torch.Generator().manual_seed(1000 + int(i))), dim=0) for i in ids])
 
+    def state(self):
+        return {"texts": list(self.texts), "table": self.vectors(range(len(self.texts))) if self.texts else torch.zeros(0, 256)}
+
+    def restore(self, state):
+        self.texts = list(state["texts"])
+        self.index = {text: i for i, text in enumerate(self.texts)}
+
 
 class S2:
     def __init__(self, delay=None, auto=None):

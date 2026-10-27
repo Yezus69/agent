@@ -43,3 +43,15 @@ class Words:
 
     def vectors(self, ids):
         return self.table[torch.as_tensor(ids, dtype=torch.long)]
+
+    def state(self):
+        with self.lock:
+            return {"texts": list(self.texts), "table": self.table.clone()}
+
+    def restore(self, state):
+        texts, table = state["texts"], state["table"]
+        if len(set(texts)) != len(texts) or table.shape != (len(texts), self.dim):
+            raise ValueError("invalid saved word table")
+        with self.lock:
+            self.texts, self.table = list(texts), table.cpu().clone()
+            self.index = {text: i for i, text in enumerate(texts)}

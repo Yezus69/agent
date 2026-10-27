@@ -91,9 +91,10 @@ class Pointer:
     def add(self, tok, rows):
         self.inbox.append((tok, rows))
 
-    def drain(self):
-        while self.inbox:
-            tok, rows = self.inbox.popleft()
+    def drain(self, inbox=None):
+        inbox = self.inbox if inbox is None else inbox
+        while inbox:
+            tok, rows = inbox.popleft()
             if self.nf >= FRAMES or self.nr + len(rows) > len(self.rows):
                 self.full += 1
                 continue
@@ -221,3 +222,29 @@ class Pointer:
             with self.lock:
                 return out | {"live": {k: v.detach().cpu().clone() for k, v in self.net.state_dict().items()}}
         return out | {k: {n: v.detach().cpu().clone() for n, v in m.state_dict().items()} for k, m in self.nets.items()} | {"init": self.init}
+
+    def resume_state(self, drain=True):
+        if drain:
+            self.drain()
+        with self.lock:
+            net = {k: v.detach().cpu().clone() for k, v in self.net.state_dict().items()}
+        return self.state() | {"net": net, "opt": self.opt.state_dict(), "frames": self.frames[:self.nf].copy(), "rows": self.rows[:self.nr].copy(),
+                               "used": self.used, "loss": dict(self.loss), "full": self.full, "ho": self.ho.copy(), "last": self.last, "rng": self.rng.bit_generator.state}
+
+    def restore(self, state):
+        frames, rows = state["frames"], state["rows"]
+        if frames.dtype != self.frames.dtype or frames.shape[1:] != self.frames.shape[1:] or rows.dtype != ROW or len(frames) > len(self.frames) or len(rows) > len(self.rows):
+            raise ValueError("incompatible pointer replay")
+        if len(rows) and ((rows["f"] < 0).any() or (rows["f"] >= len(frames)).any() or (rows["c"] < 0).any() or (rows["c"] >= len(self.words.texts)).any()):
+            raise ValueError("invalid pointer replay references")
+        self.net.load_state_dict(state["net"])
+        for k, net in self.nets.items():
+            net.load_state_dict(state[k])
+        self.opt.load_state_dict(state["opt"])
+        if state["steps"] and not state["opt"]["state"]:
+            raise ValueError("pointer optimizer state is missing after training")
+        self.nf, self.nr = len(frames), len(rows)
+        self.frames[:self.nf], self.rows[:self.nr] = frames, rows
+        for k in ("init", "open", "thr", "cover", "checks", "steps", "used", "loss", "full", "ho", "last"):
+            setattr(self, k, state[k])
+        self.rng.bit_generator.state = state["rng"]

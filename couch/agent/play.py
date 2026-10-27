@@ -572,6 +572,8 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
     frames = env.step(pads).copy()
     d, t_obs, t0 = env.dones(), time.perf_counter_ns(), time.time()
     last = snapped = t0
+    if hasattr(agent, "prepare"):
+        agent.prepare(tick0)
     if learn and hasattr(agent, "start"):
         agent.live_store = store
         agent.start()
