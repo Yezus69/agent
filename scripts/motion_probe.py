@@ -1,0 +1,127 @@
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from scripts.cause_probe import features
+from scripts.continuous_probe import dataset
+
+
+class Linear:
+    def __init__(self, size, output=70):
+        self.gram = np.eye(size, dtype=np.float64)
+        self.cross = np.zeros((size, output), np.float64)
+        self.weight = np.zeros_like(self.cross)
+        self.seen = 0
+
+    def add(self, x, y):
+        self.gram += x.T @ x
+        self.cross += x.T @ y
+        self.seen += len(x)
+        self.weight = np.linalg.solve(self.gram, self.cross)
+
+    def state(self):
+        return {"gram": self.gram.copy(), "cross": self.cross.copy(), "weight": self.weight.copy(), "seen": self.seen}
+
+    @classmethod
+    def restore(cls, state):
+        out = cls(len(state["gram"]))
+        out.gram, out.cross, out.weight = (state[k].copy() for k in ("gram", "cross", "weight"))
+        out.seen = state["seen"]
+        return out
+
+
+def inputs(run, cache):
+    rows, candidates, picks, factors, supply = dataset(run, 256)
+    _, actions, _, _, equivalent = features(rows, candidates, picks, factors, "cpu")
+    actions, equivalent = actions.numpy().astype(np.float64), equivalent.numpy()
+    with np.load(cache) as z:
+        identity = np.asarray([[r["body"], r["t"], r["source"]] for r in rows[::2]])
+        if not np.array_equal(z["identity"], identity) or not np.array_equal(z["lags"], np.arange(-2, 10)):
+            raise ValueError("adjacent flow source identity changed")
+        flow = z["flow"].astype(np.float64)
+    before, recent, target = [], [], []
+    for i, r in enumerate(rows):
+        f = flow[i // 2]
+        known = np.concatenate([r["prev"], r["pads"][:1]])
+        pads = np.concatenate([np.eye(k)[known[:, j]] for j, k in enumerate(factors)], 1).flatten()
+        before.append(np.concatenate([[1], f[:2].flatten(), pads, [r["horizon"]]]))
+        recent.append(f[1])
+        target.append(f[3:round(r["horizon"] * 10) + 2].mean(0))
+    return rows, np.stack(before), actions, np.stack(recent), np.stack(target), picks, equivalent, supply
+
+
+def evaluate(model, before, actions, recent, target, picks, equivalent, ids, rows):
+    d = before.shape[1]
+    common = recent[ids] + before[ids] @ model.weight[:d]
+    predictions = common[:, None] + actions[ids] @ model.weight[d:]
+    errors = ((predictions - target[ids, None]) ** 2).mean(-1)
+    actual = errors[np.arange(len(ids)), picks[ids]]
+    different = ~equivalent[ids, picks[ids]]
+    ranks = (((actual[:, None] < errors) + .5 * (actual[:, None] == errors)) * different).sum(1) / different.sum(1).clip(1)
+    wrong = (errors * different).sum(1) / different.sum(1).clip(1)
+    result = {"rows": len(ids), "mse": float(actual.mean()), "wrong_action_mse": float(wrong.mean()), "rank": float(ranks.mean()),
+              "ranks": ranks.tolist(), "errors": actual.tolist()}
+    result["by_horizon"] = {str(h): {"rows": int(sum(rows[int(i)]["horizon"] == h for i in ids)),
+        "rank": float(ranks[[rows[int(i)]["horizon"] == h for i in ids]].mean()),
+        "mse": float(actual[[rows[int(i)]["horizon"] == h for i in ids]].mean())} for h in (.3, 1.0)}
+    return result
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("run", type=Path)
+    p.add_argument("cache", type=Path)
+    p.add_argument("--out", required=True, type=Path)
+    a = p.parse_args()
+    torch.set_num_threads(1)
+    a.out.mkdir(parents=True, exist_ok=True)
+    rows, before, actions, recent, target, picks, equivalent, supply = inputs(a.run, a.cache)
+    train = np.asarray([i for i, r in enumerate(rows) if r["body"] % 4 != 3])
+    held = np.asarray([i for i, r in enumerate(rows) if r["body"] % 4 == 3])
+    actual = actions[np.arange(len(rows)), picks]
+    models = {name: Linear(before.shape[1] + actions.shape[-1]) for name in ("learn", "frozen", "shuffle_641300", "shuffle_641301", "shuffle_641302")}
+    supplied = {"learn": actual}
+    for seed in (641300, 641301, 641302):
+        rng, wrong = np.random.default_rng(seed), actual.copy()
+        for h in (.3, 1.):
+            at = np.asarray([i for i in train if rows[int(i)]["horizon"] == h])
+            wrong[at] = actual[rng.permutation(at)]
+        supplied[f"shuffle_{seed}"] = wrong
+    curves, trace, begin = {k: [] for k in models}, {}, 0
+    for mark in (0, 256, 1024, len(train)):
+        at = train[begin:mark]
+        for name, model in models.items():
+            if mark and name != "frozen":
+                x = np.concatenate([before[at], supplied[name][at]], 1)
+                y = target[at] - recent[at]
+                model.add(x, y)
+                if begin == 0:
+                    i = int(at[0])
+                    trace[name] = {"row": {k: rows[i][k] for k in ("body", "t", "source", "horizon")},
+                                   "executed_pads": rows[i]["pads"].tolist(), "target": target[i].tolist(),
+                                   "prediction_before": recent[i].tolist(), "prediction_after": (recent[i] + x[0] @ model.weight).tolist(),
+                                   "action_weight_norm": float(np.linalg.norm(model.weight[before.shape[1]:]))}
+                path = a.out / f"{name}_{mark}.npz"
+                np.savez(path, **model.state(), indexes=at, source=str(a.run))
+                with np.load(path) as z:
+                    restored = Linear.restore(z)
+                twin = Linear.restore(model.state())
+                restored.add(x[:1], y[:1])
+                twin.add(x[:1], y[:1])
+                if not np.array_equal(restored.weight, twin.weight):
+                    raise AssertionError("motion learner resume changed next update")
+            result = evaluate(model, before, actions, recent, target, picks, equivalent, held, rows)
+            curves[name].append({"seen": model.seen, "held": result})
+            print(json.dumps({"arm": name, "seen": model.seen, "mse": result["mse"], "rank": result["rank"], "by_horizon": result["by_horizon"]}), flush=True)
+        begin = mark
+    (a.out / "report.json").write_text(json.dumps({"supply": supply, "curves": curves, "trace": trace,
+        "limits": ["Diagnostic regularized linear forward head; no gameplay/control or original lifetime modification.",
+                   "One deterministic learning fit and three shuffled-action draws, not three independent learning seeds.",
+                   "Development split only; target is mean adjacent image motion, not endpoint displacement."]}, indent=2))
+
+
+if __name__ == "__main__":
+    main()
