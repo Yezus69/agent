@@ -30,5 +30,13 @@
     "measured": "R054 (the time-zero notebook: 6 sections, 16 assignments, names rule course 14/16 assignments), rebound unchanged in R055 and R057; thinker-led base read pending (Q3-C0a-base)",
     "compliance": "Sol's own prior writes the notebook (H2: names are reported, R043's rule); no telemetry in labels, thresholds or selection; Dyn accepted as own experience (D016); the notebook copy is read-only in every read",
     "added": "2026-10-26"
+  },
+  "q3_body_parent": {
+    "path": "runs/lab/Q3-body-parent/20261026-161423/parent/parent.pt",
+    "sha256": "dac7d0b0e2c6513bdf523e7aa9db6ccf60f8288cad141dcf7627754734fdaf39",
+    "what": "R066 frozen f5 Dyn, foot, flow and clean f5_sol reflex with Terra time-zero notebook; parent used unchanged by D025 and D026. Body heads are initialized by couch.agent.body; gates are closed in the parent.",
+    "measured": "R066 parent creation, R067 body trace, R074 pointer trace; Q3-point-learn launched 2026-10-27. No learned gameplay improvement established.",
+    "compliance": "Own-experience f5 lineage accepted under D016. Terra wrote its notebook from the D008 brief alone, R066. No telemetry enters the learner. All original baselines remain unchanged.",
+    "added": "2026-10-27"
   }
 }

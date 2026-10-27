@@ -13,7 +13,8 @@ effect: Target completion +0.08 and exits per water body-hour +25 percent agains
 max_hours: 2
 codex_budget_pct: 20
 arms:
-  - name: parent
+  - name: frozen
+    baseline: q3_body_parent
     what: R066 parent, immutable time-zero notebook, eight new-seed bodies from power-on for 40 minutes on the real-time fleet.
   - name: middle
     what: The learning arm's 75-minute checkpoint, same notebook and read conditions as parent.
