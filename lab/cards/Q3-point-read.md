@@ -33,6 +33,7 @@ command: |
   test -f "$TRAIN/learn/body/final.pt"
   test -f "$TRAIN/twin/body/final.pt"
   test -f "$TRAIN/learn/body/ckpt_05.pt"
+  ~/venvs/gpu/bin/python -c 'import torch; from pathlib import Path; p=Path("/home/yezus/agent/runs/lab/Q3-point-learn/20261027-043820"); rows=[(p/"learn/body/ckpt_05.pt",45000,45600),(p/"learn/body/final.pt",89990,90600),(p/"twin/body/final.pt",89990,90600)]; checks=[(str(f),torch.load(f,map_location="cpu",weights_only=False)["t"],lo,hi) for f,lo,hi in rows]; print(checks); assert all(lo <= t < hi for _,t,lo,hi in checks), "checkpoint exposure differs from the registered 75/150-minute points"'
   CAP=$(~/venvs/gpu/bin/python -c 'import json; from pathlib import Path; from couch.agent.s2 import S2; r=json.loads(Path("/home/yezus/agent/runs/lab/Q3-point-learn/20261027-043820/learn/body/meter.jsonl").read_text().splitlines()[0]); s=S2(model="gpt-6.1-terra"); left=r["cap"]-s.weekly; s.close(); assert left >= 5, "frozen reads need five remaining points within the original cap"; print(r["cap"])')
   export BODY_CAP=$CAP
   A="--learner-module couch.agent.body --goals think --notebook $N --points 20 --lives $L --frozen 1 --resume 0 --point 0 --judge none --sol-audit 0 --film 4 --gpus 2 --envs 8 --minutes 40 --rt 1 --seed 39001 --xp 0.05,0.05"
@@ -48,7 +49,7 @@ command: |
   SECOND=$!
   wait "$FIRST"
   wait "$SECOND"
-  ~/venvs/gpu/bin/python scripts/bodyread.py .. --out ../final_comparison.json > ../read.log 2>&1
+  ~/venvs/gpu/bin/python scripts/bodyread.py .. --arms parent middle learn twin --clustered --out ../final_comparison.json > ../read.log 2>&1
   ~/venvs/gpu/bin/python scripts/pointsheet.py ../learn --out ../sheets_learn >> ../read.log 2>&1
   ~/venvs/gpu/bin/python scripts/pointsheet.py ../twin --out ../sheets_twin >> ../read.log 2>&1
 ---
@@ -58,3 +59,5 @@ The original learning card requires frozen real-time reads after training. This 
 Eight bodies for 40 minutes give 5.33 body-hours per arm. At 60 percent water exposure and 64 exits per water body-hour, expect about 205 exits per arm. A 25 percent difference is only roughly 2.4 unclustered standard errors, before body clustering; target completions can also be underpowered. Report body-clustered intervals and treat this read as a diagnostic; do not convert a favorable point estimate into a supported learning claim. Full Q3-sized reads remain necessary for B1.
 
 The parent and middle run together, then the final learner and twin run together on swapped controller GPUs, preserving 16 thinker bodies and four calls in flight. Seeds differ from training. No saves are restored or bodies placed. Evaluation telemetry supplies only reported gameplay denominators and outcomes. Read the film before trusting numbers. The horizon repair does not change frozen pad choices; it changes consequence diagnostics only, and the full-length candidate summary is checked unchanged. R079's read-only repair is required for every arm.
+
+The fixed window order confounds parent-to-final differences with changes in thinker service conditions; only final-versus-twin is contemporaneous. Report that limit, per-arm thinker latency, the share of target steps graded and confirmed completions per all target steps alongside the registered graded-step primary. The latter is a missingness sensitivity check, not a rule that ungraded means failed. Checkpoint filenames are insufficient evidence of exposure: the preflight verifies actual saved ticks and refuses incomplete training.

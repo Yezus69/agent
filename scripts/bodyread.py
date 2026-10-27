@@ -95,9 +95,69 @@ def moat(D, n_win):
                 exits[min(n_win - 1, end // WIN)] += 1
                 durs[min(n_win - 1, t0 // WIN)].append((end - t0) / HZ)
             t = end + HOLD if how == "exit" else max(end, t0 + 1)
-    hours = [float(water[k * WIN:(k + 1) * WIN].sum()) / HZ / 3600 for k in range(n_win)]
-    return [{"moat_body_hours": round(h, 3), "moat_exits": int(e), "moat_exits_per_moat_body_hour": round(e / h, 1) if h else None, "moat_median_s_to_exit": round(float(np.median(d)), 1) if d else None}
-            for h, e, d in zip(hours, exits, durs)]
+    ticks = [int(water[k * WIN:(k + 1) * WIN].sum()) for k in range(n_win)]
+    return [{"moat_ticks": t, "moat_body_hours": round(t / HZ / 3600, 3), "moat_exits": int(e), "moat_exits_per_moat_body_hour": round(e * HZ * 3600 / t, 1) if t else None, "moat_median_s_to_exit": round(float(np.median(d)), 1) if d else None}
+            for t, e, d in zip(ticks, exits, durs)]
+
+
+RATES = {"done_target": ("target_yes", "target_graded", 1), "target_graded_share": ("target_graded", "target_steps", 1),
+         "target_yes_per_all_steps": ("target_yes", "target_steps", 1), "moat_exits_per_moat_body_hour": ("moat_exits", "moat_ticks", HZ * 3600),
+         "room_passes_per_visit": ("room_passes", "room_visits", 1)}
+
+
+def body_counts(run):
+    from ladder import visits, zone
+    from landings import telemetry
+    D = telemetry(run)
+    if D is None:
+        return []
+    T, n = D["level"].shape
+    steps = rows(Path(run) / "body" / "steps.jsonl")
+    out = []
+    for i in range(n):
+        st = [s for s in steps if s["body"] == i and s.get("target") and s.get("end", T) < T]
+        gr = [s for s in st if (s.get("grade") or {}).get("worked")]
+        water = moat({k: v[:, i:i + 1] for k, v in D.items()}, max(1, int(np.ceil(T / WIN))))
+        hp, act = D["health"][:, i].astype(int), D["action"][:, i].astype(np.int64)
+        deaths = list(np.flatnonzero((hp[:-1] >= 0x100) & (hp[1:] < 0x100) & (act[1:] != 0)) + 1)
+        V = visits(zone(D["level"][:, i], D["pos"][:, i], act, ROOM), deaths, 2)
+        out.append({"body": i, "ticks": T, "target_steps": len(st), "target_graded": len(gr), "target_yes": sum(s["grade"]["worked"] == "yes" for s in gr),
+                    "target_ungraded": len(st) - len(gr), "moat_ticks": sum(w["moat_ticks"] for w in water), "moat_exits": sum(w["moat_exits"] for w in water),
+                    "room_visits": len(V), "room_passes": sum(why == "pass" for _, _, why in V)})
+    return out
+
+
+def clustered(out, draws=10000, seed=0):
+    rng, rates, samples = np.random.default_rng(seed), {}, {}
+    for arm_name, arm_data in out.items():
+        b = arm_data.get("bodies", [])
+        if not b:
+            continue
+        ix = rng.integers(0, len(b), size=(draws, len(b)))
+        rates[arm_name], samples[arm_name] = {}, {}
+        for name, (num, den, scale) in RATES.items():
+            x, d = np.array([r[num] for r in b]), np.array([r[den] for r in b])
+            ds = d[ix].sum(1)
+            z = np.divide(x[ix].sum(1) * scale, ds, out=np.full(draws, np.nan), where=ds > 0)
+            valid = z[np.isfinite(z)]
+            rates[arm_name][name] = {"numerator": int(x.sum()), "denominator": int(d.sum()), "scale": scale,
+                                     "rate": float(x.sum() * scale / d.sum()) if d.sum() else None,
+                                     "ci95": np.quantile(valid, [.025, .975]).tolist() if len(valid) else None, "valid_draws": len(valid)}
+            samples[arm_name][name] = z
+    contrasts = {}
+    if "learn" in rates:
+        for ref in rates:
+            if ref == "learn":
+                continue
+            contrasts[ref] = {}
+            for name in RATES:
+                a, b = rates["learn"][name]["rate"], rates[ref][name]["rate"]
+                z = samples["learn"][name] - samples[ref][name]
+                valid = z[np.isfinite(z)]
+                contrasts[ref][name] = {"learn_minus_reference": a - b if a is not None and b is not None else None,
+                                         "ci95": np.quantile(valid, [.025, .975]).tolist() if len(valid) else None, "valid_draws": len(valid)}
+    return {"unit": "body", "method": "independent body resampling, ratios of summed counts and exposure", "draws": draws, "seed": seed,
+            "rates": rates, "learn_contrasts": contrasts, "missing_grades": "target_yes_per_all_steps treats ungraded steps as not confirmed; it does not label them failures"}
 
 
 def room(run, n_win):
@@ -200,7 +260,7 @@ def plot(out, path):
               ("room_passes_per_visit", "castle -> painting room passes per visit (evaluator)", "windows"), ("deaths_per_min", "deaths per body-minute alive", "windows"),
               ("moat_median_s_to_exit", "median s to exit the moat (evaluator)", "windows")]
     for a, (k, title, src) in zip(ax.flat, panels):
-        for name, color in (("learn", "#1f77b4"), ("twin", "#d62728")):
+        for name, color in (("parent", "#555555"), ("middle", "#2ca02c"), ("learn", "#1f77b4"), ("twin", "#d62728")):
             if name not in out:
                 continue
             W = out[name].get(src) or []
@@ -221,13 +281,23 @@ def main():
     p = argparse.ArgumentParser(description="the D025/D026 runs: curves per arm and 15-min window, the pointer per 5-min window (the agent's own logs; the painting-room passes come from telemetry and are evaluation only)")
     p.add_argument("stamp", help="the launch directory holding learn/, twin/, learn.log and twin.log; or a curves .json with --plot-only")
     p.add_argument("--out", required=True)
+    p.add_argument("--arms", nargs="+", default=["learn", "twin"])
+    p.add_argument("--clustered", action="store_true")
     p.add_argument("--plot-only", type=int, default=0, help="draw the chart from an existing curves json (run with a python that has matplotlib)")
     a = p.parse_args()
     if a.plot_only:
         plot(json.loads(Path(a.stamp).read_text()), Path(a.out))
         return
     s = Path(a.stamp)
-    out = {name: arm(s / name, s / f"{name}.log") for name in ("learn", "twin") if (s / name).exists()}
+    missing = [name for name in a.arms if not (s / name).is_dir()]
+    if missing:
+        p.error("missing requested arms: " + ", ".join(missing))
+    out = {name: arm(s / name, s / f"{name}.log") for name in a.arms}
+    if a.clustered:
+        for name, r in out.items():
+            r["bodies"] = body_counts(s / name)
+        contrasts = Path(a.out).with_name(Path(a.out).stem + "_contrasts.json")
+        contrasts.write_text(json.dumps(clustered(out), indent=1))
     Path(a.out).write_text(json.dumps(out, indent=1))
     try:
         plot(out, Path(a.out).with_suffix(".png"))
