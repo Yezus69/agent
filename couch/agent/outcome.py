@@ -90,3 +90,29 @@ def measure(answer, count, width, height):
     valid = answer["valid"] and all(available) and bool(str(answer.get("reference", "")).strip())
     return {"valid": bool(valid), "body": np.asarray(body), "target": np.asarray(target),
             "error": (np.asarray(target) - np.asarray(body)) / np.array([width, height]), "available": available}
+
+
+def correspondence(answer, frames):
+    result = {"valid": False, "roundtrip_px": [], "label_residual_px": []}
+    if not isinstance(answer, dict) or not answer.get("valid"):
+        return result
+    rows = answer.get("frames", [])
+    if len(rows) != len(frames) or any(r.get("target") is None for r in rows):
+        return result
+    gray = [cv2.cvtColor(np.asarray(f), cv2.COLOR_RGB2GRAY) for f in frames]
+    points = np.asarray([r["target"] for r in rows], np.float32)
+    if points.shape != (len(frames), 2) or not np.isfinite(points).all():
+        return result
+    result["valid"] = True
+    for j in range(1, len(frames)):
+        start = points[j - 1].reshape(1, 1, 2)
+        dest, ok, _ = cv2.calcOpticalFlowPyrLK(gray[j - 1], gray[j], start, None, winSize=(15, 15), maxLevel=3,
+                                             criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01), minEigThreshold=0.001)
+        back, reverse, _ = cv2.calcOpticalFlowPyrLK(gray[j], gray[j - 1], dest, None, winSize=(15, 15), maxLevel=3,
+                                                  criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01), minEigThreshold=0.001)
+        fb = float(np.linalg.norm(back[0, 0] - start[0, 0]))
+        residual = float(np.linalg.norm(dest[0, 0] - points[j]))
+        result["roundtrip_px"].append(fb)
+        result["label_residual_px"].append(residual)
+        result["valid"] &= bool(ok[0, 0] and reverse[0, 0] and np.isfinite([fb, residual]).all() and fb <= 2 and residual <= 8)
+    return result

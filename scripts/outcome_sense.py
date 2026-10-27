@@ -8,7 +8,7 @@ import numpy as np
 import yaml
 from PIL import Image, ImageDraw
 
-from couch.agent.outcome import PROMPT, REGION_PROMPT, REFERENCE_PROMPT, measure, prompt, region_measure
+from couch.agent.outcome import PROMPT, REGION_PROMPT, REFERENCE_PROMPT, correspondence, measure, prompt, region_measure
 from couch.agent.s2 import S2
 from scripts.motor_sense import exact_frames, view
 
@@ -27,6 +27,8 @@ def main():
     p.add_argument("--horizons", default="0,4,10")
     p.add_argument("--full-only", action="store_true")
     p.add_argument("--exclude", type=Path, action="append", default=[])
+    p.add_argument("--track", action="store_true")
+    p.add_argument("--reuse", type=Path)
     a = p.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     source = json.loads((a.source / "sensor.json").read_text())
@@ -61,21 +63,28 @@ def main():
             images[b, t] = Image.open(io.BytesIO(stream.read(int(size)))).convert("RGB")
     brief = yaml.safe_load(Path("couch/configs/sm64.yaml").read_text())["brief"]
     results = []
-    s2 = S2(model="gpt-6.1-terra", effort="medium", log=a.out / "calls.jsonl", workers=2, timeout=120)
-    if s2.weekly is None:
-        s2.close()
-        raise RuntimeError("spending meter unavailable")
-    start = s2.weekly
-    s2.max_weekly = start + a.points
+    reused = {r["row"]: r["answer"] for r in map(json.loads, a.reuse.read_text().splitlines())} if a.reuse else {}
+    s2 = S2(model="gpt-6.1-terra", effort="medium", log=a.out / "calls.jsonl", workers=2, timeout=120) if not a.reuse else None
+    if a.reuse:
+        start = 0
+    else:
+        if s2.weekly is None:
+            s2.close()
+            raise RuntimeError("spending meter unavailable")
+        start = s2.weekly
+        s2.max_weekly = start + a.points
     try:
         for job in jobs:
             frames = [images[job["body"], job["t"] + h] for h in horizons]
             kinds = [f"{im.width}x{im.height}" for im in frames]
             frames = [np.asarray(im.resize((320, 240))) for im in frames]
-            answer = s2.ask(prompt(brief, job["target"], [job["t"] + h for h in horizons], 320, 240, a.region, a.reference), frames, scale=2, key=str(job["row"])).result()
+            answer = reused[job["row"]] if a.reuse else s2.ask(prompt(brief, job["target"], [job["t"] + h for h in horizons], 320, 240, a.region, a.reference), frames, scale=2, key=str(job["row"])).result()
             try:
                 measured = (region_measure if a.region else measure)(answer, len(frames), 320, 240)
                 parsed = {k: v.tolist() if isinstance(v, np.ndarray) else v for k, v in measured.items()}
+                if a.track:
+                    parsed["correspondence"] = correspondence(answer, frames)
+                    parsed["valid"] &= parsed["correspondence"]["valid"]
                 error = None
             except (TypeError, ValueError, AttributeError) as e:
                 parsed, error = {"valid": False}, str(e)
@@ -98,19 +107,22 @@ def main():
                 if target is not None and len(target) == 2:
                     x, y = target[0] + j * 320, target[1] + 60
                     draw.ellipse((x - 5, y - 5, x + 5, y + 5), outline="yellow", width=2)
-            draw.text((4, 3), f"row{job['row']} b{job['body']} valid={parsed['valid']} target: {job['target']}", fill="white")
+            label = str(answer.get("reference", "")) if a.reference and isinstance(answer, dict) else job["target"]
+            draw.text((4, 3), f"row{job['row']} b{job['body']} valid={parsed['valid']} reference: {label}", fill="white")
             canvas.save(a.out / f"clip_{job['row']:05d}.png")
             print(json.dumps({"row": job["row"], "valid": parsed["valid"], "error": error}), flush=True)
-            s2.meter()
-            if s2.weekly is None or s2.weekly >= s2.max_weekly:
-                break
+            if s2 is not None:
+                s2.meter()
+                if s2.weekly is None or s2.weekly >= s2.max_weekly:
+                    break
         report = {"selected": len(jobs), "completed": len(results), "valid": sum(r["measurement"]["valid"] for r in results),
-                  "prompt_sha256": hashlib.sha256((REFERENCE_PROMPT if a.reference else REGION_PROMPT if a.region else PROMPT).encode()).hexdigest(), "region": a.region, "reference": a.reference, "meter_start": start, "meter_end": s2.weekly,
-                  "source": str(a.source), "seed": a.seed, "held": a.held, "horizons": horizons, "full_only": a.full_only, "stats": s2.stats()}
+                  "prompt_sha256": hashlib.sha256((REFERENCE_PROMPT if a.reference else REGION_PROMPT if a.region else PROMPT).encode()).hexdigest(), "region": a.region, "reference": a.reference, "meter_start": start, "meter_end": s2.weekly if s2 is not None else 0,
+                  "source": str(a.source), "seed": a.seed, "held": a.held, "horizons": horizons, "full_only": a.full_only, "track": a.track, "stats": s2.stats() if s2 is not None else {"s2_calls": 0}}
         (a.out / "report.json").write_text(json.dumps(report, indent=2))
         print(json.dumps(report), flush=True)
     finally:
-        s2.close()
+        if s2 is not None:
+            s2.close()
 
 
 if __name__ == "__main__":
