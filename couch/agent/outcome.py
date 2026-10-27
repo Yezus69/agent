@@ -93,7 +93,7 @@ def measure(answer, count, width, height):
 
 
 def correspondence(answer, frames):
-    result = {"valid": False, "roundtrip_px": [], "label_residual_px": []}
+    result = {"valid": False, "roundtrip_px": [], "label_residual_px": [], "tracked": [], "status": []}
     if not isinstance(answer, dict) or not answer.get("valid"):
         return result
     rows = answer.get("frames", [])
@@ -106,13 +106,15 @@ def correspondence(answer, frames):
     result["valid"] = True
     for j in range(1, len(frames)):
         start = points[j - 1].reshape(1, 1, 2)
-        dest, ok, _ = cv2.calcOpticalFlowPyrLK(gray[j - 1], gray[j], start, None, winSize=(15, 15), maxLevel=3,
-                                             criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01), minEigThreshold=0.001)
-        back, reverse, _ = cv2.calcOpticalFlowPyrLK(gray[j], gray[j - 1], dest, None, winSize=(15, 15), maxLevel=3,
-                                                  criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01), minEigThreshold=0.001)
+        dest, ok, _ = cv2.calcOpticalFlowPyrLK(gray[j - 1], gray[j], start, points[j].reshape(1, 1, 2).copy(), winSize=(15, 15), maxLevel=3,
+                                             criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01), minEigThreshold=0.001, flags=cv2.OPTFLOW_USE_INITIAL_FLOW)
+        back, reverse, _ = cv2.calcOpticalFlowPyrLK(gray[j], gray[j - 1], dest, start.copy(), winSize=(15, 15), maxLevel=3,
+                                                  criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01), minEigThreshold=0.001, flags=cv2.OPTFLOW_USE_INITIAL_FLOW)
         fb = float(np.linalg.norm(back[0, 0] - start[0, 0]))
         residual = float(np.linalg.norm(dest[0, 0] - points[j]))
         result["roundtrip_px"].append(fb)
         result["label_residual_px"].append(residual)
+        result["tracked"].append(dest[0, 0].tolist())
+        result["status"].append([bool(ok[0, 0]), bool(reverse[0, 0])])
         result["valid"] &= bool(ok[0, 0] and reverse[0, 0] and np.isfinite([fb, residual]).all() and fb <= 2 and residual <= 8)
     return result
