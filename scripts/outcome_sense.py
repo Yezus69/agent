@@ -24,21 +24,34 @@ def main():
     p.add_argument("--points", type=float, default=1)
     p.add_argument("--region", action="store_true")
     p.add_argument("--reference", action="store_true")
+    p.add_argument("--horizons", default="0,4,10")
+    p.add_argument("--full-only", action="store_true")
+    p.add_argument("--exclude", type=Path, action="append", default=[])
     a = p.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     source = json.loads((a.source / "sensor.json").read_text())
     z = np.load(a.source / "sensor.npz", allow_pickle=False)
     old = {r["row"] for r in source["selected"]}
+    for path in a.exclude:
+        old.update(r["row"] for r in json.loads(path.read_text()))
+    horizons = list(map(int, a.horizons.split(",")))
+    if len(horizons) != 3 or horizons[0] != 0 or sorted(set(horizons)) != horizons:
+        raise ValueError("need three increasing exact sample ticks starting at zero")
+    full = None
     if a.held:
         pool = np.array([i for i in range(len(z["t"])) if i not in old])
+        if a.full_only:
+            requested = {(int(z["body"][i]), int(z["t"][i]) + h) for i in pool for h in horizons}
+            full = exact_frames(a.run, requested)
+            pool = np.array([i for i in pool if all((int(z["body"][i]), int(z["t"][i]) + h) in full and
+                                                   full[int(z["body"][i]), int(z["t"][i]) + h].size == (320, 240) for h in horizons)])
         ids = np.random.default_rng(a.seed).choice(pool, min(a.count, len(pool)), replace=False).tolist()
     else:
         ids = [r["row"] for r in source["selected"] if r["selection"] == "random"][:a.count]
     jobs = [{"row": i, "body": int(z["body"][i]), "t": int(z["t"][i]), "target": str(z["target"][i])} for i in ids]
     (a.out / "selection.json").write_text(json.dumps(jobs, indent=2))
-    horizons = z["horizons"].tolist()
     requested = {(j["body"], j["t"] + h) for j in jobs for h in horizons}
-    images = exact_frames(a.run, requested)
+    images = {k: full[k] for k in requested} if full is not None else exact_frames(a.run, requested)
     n = json.loads((a.run / "store/meta.json").read_text())["n"]
     thumbs = view(a.run / "store", "thumb", np.int64, (2,), n)
     with (a.run / "store/thumb.dat").open("rb") as stream:
@@ -93,7 +106,7 @@ def main():
                 break
         report = {"selected": len(jobs), "completed": len(results), "valid": sum(r["measurement"]["valid"] for r in results),
                   "prompt_sha256": hashlib.sha256((REFERENCE_PROMPT if a.reference else REGION_PROMPT if a.region else PROMPT).encode()).hexdigest(), "region": a.region, "reference": a.reference, "meter_start": start, "meter_end": s2.weekly,
-                  "source": str(a.source), "seed": a.seed, "held": a.held, "stats": s2.stats()}
+                  "source": str(a.source), "seed": a.seed, "held": a.held, "horizons": horizons, "full_only": a.full_only, "stats": s2.stats()}
         (a.out / "report.json").write_text(json.dumps(report, indent=2))
         print(json.dumps(report), flush=True)
     finally:
