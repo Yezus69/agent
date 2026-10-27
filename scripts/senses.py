@@ -301,7 +301,8 @@ def frame(run, i, t, cache):
     key = (str(run), i)
     if key not in cache:
         cache[key] = []
-        for f in sorted(glob.glob(str(Path(run) / "episodes" / f"e{i:02d}_*.npz"))):
+        files = glob.glob(str(Path(run) / "episodes" / f"e{i:02d}_*.npz")) + glob.glob(str(Path(run) / "now" / f"e{i:02d}_open_*.npz"))
+        for f in sorted(files):
             with np.load(f, allow_pickle=True) as z:
                 tk = [z[k] for k in ("tick", "film_tick") if k in z.files and len(z[k])]
             if tk:
