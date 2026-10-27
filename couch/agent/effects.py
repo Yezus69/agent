@@ -145,7 +145,7 @@ class Online:
         order = np.arange(len(batch))
         if self.shuffle:
             for h in (.3, 1.):
-                at = np.asarray([i for i, r in enumerate(batch) if r["horizon"] == h])
+                at = np.asarray([i for i, r in enumerate(batch) if r["horizon"] == h], np.int64)
                 order[at] = self.rng.permutation(at)
         x = np.concatenate([c, a[order]], 1)
         y = np.asarray([r["target"] - r["flows"][-1] for r in batch])
