@@ -1,80 +1,66 @@
 # State (branch `core`, 2026-10-27)
 
-Read `AGENTS.md` (the charter) first, then `lab/QUESTION.md`. History: `runs/review_2026-10-25/` (`REPORT.md` on why nothing
-learned, `CATALOGUE.md` with all 50 architectures); the last long state file is `s4-int:docs/STATE.md` at 664f96d. Keep this
-file under 80 lines. Results go to `lab/results.jsonl`, not here. Research and reuse audit (10-26): [biological learning](BIOLOGICAL_LEARNING.md); no new gameplay result or deletion.
+Read `AGENTS.md`, then `lab/QUESTION.md`. History: `runs/review_2026-10-25/{REPORT,CATALOGUE}.md` and the lab ledgers.
+The biological-learning synthesis and reuse audit are in `docs/BIOLOGICAL_LEARNING.md`; research alone claims no gameplay gain.
 
 ## Where the project stands
 
-- No learned policy has taken a star. Learning from own experience worked only for frequent, self-sensed events (R001-R010).
-  Every precise act at the Chain Chomp post came from authored code (R012, R013).
-- Charter ratified 10-25 (D011). Q2 (thinker off) closed by D019 (R049 UP, R052 VN). **Q3** (proposed 10-26, not ratified):
-  thinker on in every arm, a 10 Hz controller that never waits. D020: build, then C0 with 30 Codex points; C0-a's numbers go
-  to the owner before C1 and before he ratifies Q3. R053 VN: clean Sol pointing through the old hands, BoB 0/16.
+- No learned policy has taken a star. Own-experience learning worked for frequent, self-sensed events (R001-R010).
+  Precise acts at the Chain Chomp post came from authored code (R012, R013).
+- Charter ratified 10-25 (D011). Q2 closed (R049 UP, R052 VN). Q3 remains proposed, not ratified: thinker on with a
+  nonblocking 10 Hz controller. D025/D026 explicitly authorize the experimenting body and online steering-pointer trials.
+- D026's **Q3-point-learn is running** from frozen commit `a7dfcffb19a0`, launched 2026-10-27 04:38 Chicago:
+  `runs/lab/Q3-point-learn/20261027-043820`. Eight learning vs eight shuffled bodies, 150 minutes, absolute meter cap 45
+  (25 at launch +20). Planned finish about 07:10 Chicago; stop only for a broken instrument, breach or spend.
+- Its 30-minute instrument window passed (`first_window.json`): observation hashes 532/532 and 814/814; recorded pads
+  match sent pads in 15,403 and 15,417 sequences. Eight planned-chunk interruptions per arm all cross the t17999 restart.
+  Per-minute frame-to-pad p99 <=29.6/31.94 ms; 471/556 body updates and 236/359 pointer updates; meter 28.
+- Early training diagnostics (`curves_30.json`), NOT a gameplay verdict: learn pointer hit 0.458 vs label-shuffled 0.080
+  and phrase-shuffled 0.221 on 312 held-out labels. Target-step done share 0.212 ->0.327 vs twin 0.139 ->0.163;
+  water exits/body-hour 86.9 ->79.6 vs 63.4 ->89.0. Film inspected: absent targets still get confident false locations.
+- `Q3-point-read` is prepared, not launched: frozen parent, 75-minute learn, final learn and final twin, 8x40 minutes each,
+  real-time, new seeds, common immutable R066 notebook. Uses the same absolute cap; needs >=5 points remaining. Limited
+  diagnostic power; never a B1 pass. `q3_body_parent` registers the unchanged R066 parent; every older baseline remains.
 
-## Q3 implementation and continuation
+## Active body and recent repairs
 
-- Legacy `couch/agent/two.py`: carried-point tries and chunk heads (commits 1c578d4..8c02dde; C0 history below).
-  Its learning path still refuses continuation; the persistence repair applies to the active `couch.agent.body`.
-- **Body continuation (R076 SP, instrument):** 58 tests passed, including deterministic CPU save/load equivalence,
-  optimizer/RNG negative controls, asynchronous word capture and the first recorded reset after a natural restart.
-  Full `learner.pt` and `body/final.pt` retain optimizer, replay, words, random state and gates; `body/ckpt_*.pt` are frozen-only.
-  Resume via a launch card using the original run, matching configuration/devices and `--resume 1`; keep its notebook,
-  current game saves and Codex cap. Historical frozen reads need a sealed notebook copy; replay capacity remains finite.
-  R075 was BR despite 55 passing tests: review exposed missing coverage. No gameplay gain or full-replay H5 timing claimed.
-- `player.Thinker`: PLAY text `HANDS` (names nothing absent from the brief), REFLECT reused, all I/O off the loop thread,
-  read-only in reads. `s2.Slots`: at most 4 calls in flight across processes, starts 1 s apart, 10-min pause after timeouts.
-- `q3_parent` (`lab/baselines.json`, R057): f5 Dyn/foot/flow, f5_sol reflex, constant chunk heads at w 0, and the manifest
-  (PLAY, REFLECT, brief, model, effort, cadence, notebook) that `two.load` checks. The thinker model is read from the
-  manifest (`parent3.py --model`). The time-zero notebook (R054, Sol's prior, one REFLECT on the brief alone) names courses
-  and stars and per-star methods (14 of 16 assignments name a course); a report under R043's rule, the same in every arm.
-- Evaluation only: `scripts/ladder.py --q3` (zones grounds..lawn with BoB rings around the entry, visits, the band rule),
-  `scripts/q3read.py` (C0-a's numbers), `scripts/q3senses.py` (C0-c), `scripts/q3trace.py` (C0-d).
+- `couch.agent.body` is the active controller; legacy `couch.agent.two` still refuses training continuation.
+- **Lifetime continuation (R076, independently rerun R077):** full `learner.pt` and `body/final.pt` preserve weights,
+  Adam, replay, words, RNG and gates. `body/ckpt_*.pt` are frozen-only. Resume in the original run with matching devices,
+  configuration, notebook, current ordinary game saves and cap via a launch card and `--resume 1`. No emulator restore.
+  Live ten-minute checkpoints in the current run contain replay and optimizer state. Replay capacity remains finite.
+- **Future-pad repair (R081 SP instrument):** consequence outputs at t+10/t+20 use only exe[:9]/exe[:19], since exe starts
+  at t+1 and the outcome frame precedes that tick's send. Update, held-out loss and ranking share this path; parameter shapes
+  are unchanged. 35 targeted tests passed, including legacy and one-tick mutations, live-loop ordering and continuation.
+  R078 was a test-capture failure; R080 timed out after 58 passing tests, in unchanged pointer tests. No gameplay gain claimed.
+- **Frozen memory repair (R079 SP instrument):** read-only Body no longer updates shared Skills from grades or own events.
+  Nine checks passed, including another body's unchanged prompt and mutable-training controls. All frozen reads need this fix.
+- These repairs are later commits than the running learning snapshot. Its consequence scores remain diagnostic; do not claim
+  they demonstrate causal motor learning. The repairs have not been silently inserted into its run.
+- `scripts/senses.py` can inspect saved open-episode films; `pointsheet.py --until T` bounds a sheet to completed exposure.
 
-## C0 status (10-26; cards in `lab/cards/`; about 4 of the 30 C0 points spent)
+## Prior Q3 evidence and reused components
 
-- **C0-a read (R062 PP)**, Sol, 16 reads x 40 min (2 windows x 8 bodies, D021; at most 4 calls in flight for every
-  later read): door 15/16, castle 11/16, BoB 1/16; answer age p50 7.6 s; 0 failed calls; H5 holds (C0-b, p99 at most
-  52.8 ms); 0.375 points per body-hour. **Follow rate 3.1%** (25 of 801): 57% of tries end with the target off the frame.
-  **The declared painting-room zone is wrong** (an x-z circle that takes in the lobby's west staircase); with the room at
-  level 6, x < -3300 (post hoc, `room_boundary_*` in the run) the obstacle is castle -> painting room (11 reach, 3 pass,
-  0 passes during tries). Declare the corrected zone before C1; R045's room counts used the flawed zone.
-- **C0-c (R063 VN):** the carried target is on the named thing in 3 of 24 looked-at tiles (bar 16); the try outcome is
-  unscorable at the obstacle; the death rule calls 40/40 health deaths but reads 6 door wipes at 0 lives as deaths.
-- **Thinker:** Sol was throttled by day (R056, R058, R059) but served C0-a with no retry. Terra (R064, 120 replayed
-  prompts): 2.6x faster, agrees with Sol on 9 of 12 pairs, Sol better on 2. Luna pipeline check R060.
-- **C0-d (R065 SP)** on Sol: every link of one answer closed with learning on; a pipeline record, not C1's trace.
-- **Owner, 10-26:** D023 made gpt-6.1-terra the thinker; D024 asked for a command link (`lab/proposals/2026-10-26-command-link.md`;
-  the pixel fix is parked in `runs/lab/Q3-handoff-fix/` with `REUSE.md`). D025 (override) ran the experimenting body
-  (`couch/agent/body.py`, Terra's own time-zero notebook R066, trace R067): three launches broke (R068 greedy weight and
-  repeat fades as arrivals, R069 heads memorizing picks without their goal, R070 a crash), then **R073 UP**: the verdict
-  gate never opened in 18 body-h per arm; consequences generalized, the reach head began to use its goal, play stayed flat.
-  D026 (override, 19:04) replaced it with a body steered every tick by a pointer learned from Terra's points.
+- C0-a (R062 PP), Sol: door 15/16, castle 11/16, BoB 1/16; follow rate 25/801 (3.1%), 57% of tries lost the target.
+  H5 p99 <=52.8 ms; 0.375 points/body-hour. R063: carried target correct on 3/24 tiles; six door wipes misread at zero lives.
+- The old painting-room circle was wrong. Evaluation now uses level 6, x < -3300; R045 room counts used the flawed zone.
+- D023 selected Terra after R064 (2.6x faster than Sol); D024 requested a command link; D025 authorized the experimenting body.
+  R068-R070 were broken launches; R073 UP had no verdict gate in 18 body-hours/arm. D026 added the learned steering pointer.
+- R066 is Terra's own time-zero notebook from the D008 brief, with course/star names reported. R074 traced the pointer loop;
+  R072's earlier single-point grounder did not use words. Current prompts request 2-3 distinct named things per answer.
+- `two`'s `q3_parent` baseline is Sol; `body`'s `q3_body_parent` is R066/Terra. Both retain frozen f5 Dyn/foot/flow and the
+  clean f5_sol reflex (R043). Programs off in these trials; no thinker-authored controller supplies the measured behavior.
+- Fleet adapters: SM64 lock-step and real-time protocol v5; ViZDoom exists but has not trained. Frozen DINOv3 PCA-64 tokens.
+  Admitted senses: R041 lives, coins, Dyn foot and fade/death rules (R044/R046). No hit head or telemetry-derived reward.
+- Evaluation only: `ladder.py`, `q3read.py`, `bodyread.py`, `landings.py`; gameplay telemetry never enters learning or gates.
 
-## Open defects (fix before relying on the measurement)
+## Remaining limits
 
-- `scripts/lab.py launch` snapshots lack `runs/` and the `extern/sm64-port` submodule (card commands name `runs/` paths
-  absolutely). The guard reads a ';' inside a quoted owner quote as chaining, and inline Python that writes files in a
-  command that mentions `lab.py` or a record path; split such commands.
-- Owner quotes are checked against Claude Code's transcripts (D017, R036). A deliberate agent can still forge files; say so.
-- Real-time replay logs the chosen pads, not the acknowledged ones. `test_close_quits_and_releases_lease` is flaky.
-
-## What exists and is measured (use it; do not rebuild it)
-
-- **Fleets.** Lock-step SM64 fleet (`restart_every`), real-time fleet (protocol v5), ViZDoom adapter (never trained on).
-- **Perception.** Frozen DINOv3 ViT-B/16 tokens (PCA-64). **Controls.** Dyn f5 (`f5_dyn`), its planner; f5_sol pointer
-  head (R043); thinker-off base read R045 (castle 11/32, painting room 8/32, BoB 0).
-- **Senses an agent may load:** lives (R041 head), coins, Dyn's foot head, the fade/death rule with the floor case (R044,
-  R046). H5 thinker-off: fleet p99 at most 77.7 ms at 2 x 16 (R047).
-- **Evaluators** (telemetry only): landings (R030), the ladder (R035) with Q3 zones. **Stores:** `runs/s5/learner/CLEAN_STORES.json`.
-
-## Lessons with evidence (run `scripts/lab.py prior` before contradicting one)
-
-- Value and consequence heads trained on logged play learn the scene, not the choice, unless the outcome is frequent in that
-  play (FAILED.md). Harm-only objectives buy avoidance, not progress (R015).
-- Appearance novelty is farmed through the camera (R019). Per-tick sampling at temperature 1 destroys behaviour (FAILED.md).
-- Codex capacity varies by model and hour: size thinker concurrency from a measured burst, cap calls in flight, and check the
-  Codex log (`~/.codex-s2-sqlite/logs_2.sqlite`, `responses_retry`) for 429s before calling a thinker run broken.
-- A running minimum of a per-tick visibility head drops almost every carried point within 10 s; use the current tick's.
-- A 2-15 s step's grade gives a 1-s chunk no within-decision credit (R073); a goal-conditioned head memorizes which candidate
-  ran unless its goal side is centred over the batch and held-out loss is read against a shuffled copy (R069).
+- Body's internal pad history records submitted pads; real-time acknowledgments can differ. Lock-step training avoids late
+  holds. Frozen real-time reads must report latency; do not claim this is repaired by the consequence-window fix.
+- Within-window reactive actions and aggregate outcomes can still correlate with earlier events. Prediction is not causal
+  action credit. Q/R/D score offered chunks whose later execution can be replaced; no useful motor credit is established.
+- Confidence calibrated on visible ask-frame targets does not establish correctness when the target leaves the screen.
+- Launch snapshots omit the extern submodule; use existing strict binaries. Owner-quote authentication uses Claude transcripts,
+  so it cannot authenticate this Codex chat. `test_close_quits_and_releases_lease` is flaky. Never delete runs or learned state.
+- Use `scripts/lab.py prior` before a new idea. Retention and frozen new-seed gameplay rates, with denominators, remain the bar.

@@ -1,5 +1,8 @@
 # Failed ideas (2026-07 to 2026-10-24)
 
+- **Consequence prediction with later actions as inputs (R080/R081 instruments, 10-27)** — Body used all 20 executed pads to predict both 10- and 20-tick outcomes, including pads sent after the observed outcome. The repaired feature uses only 9/19 pads, with legacy and one-tick mutation controls, unchanged model shapes and passing continuation checks. This removes future leakage, not within-window feedback confounding or proof that a useful action was learned; R073's consequence gain remains diagnostic.
+- **Frozen Body reads learning shared skill counts (R079 instrument, 10-27)** — notebook writes were disabled but grades and own arrivals/deaths still changed the Skills table in every body's prompt. Read-only settlement now leaves that table unchanged; nine integration checks cover both event paths and another body's prompt. No earlier Body frozen gameplay gain had been established.
+
 Every idea this project tried that did not work: what was tried, the measured result, the time it cost, why it failed,
 and what would have to change to revisit it. Read before proposing an idea; add an entry when a verdict lands; keep each
 entry to 2-4 lines. Numbers come from memory notes, git history (tags `pre-*`, `couch-final`, commit 6aec23b) and
