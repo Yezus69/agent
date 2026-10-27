@@ -27,7 +27,7 @@ command: |
   ~/venvs/gpu/bin/python scripts/steerbench.py --parent $P --device cuda:0 --envs 8 --ticks 600 --periods 1,2,3,5 --out ../bench.json > ../bench.log 2>&1
   CAP=$(~/venvs/gpu/bin/python -c "from couch.agent.s2 import S2; s = S2(model='gpt-6.1-terra'); print(s.weekly + 3); s.close()") || exit 1
   export BODY_CAP=$CAP
-  A="--learner $P --learner-module couch.agent.body --goals think --points 3 --lives $L --frozen 0 --resume 0 --point 0 --judge none --sol-audit 0 --film 2 --gpus 2 --envs 2 --minutes 10 --restart-every 30 --seed 36001 --inflight 2 --steer-force 1"
+  A="--learner $P --learner-module couch.agent.body --goals think --points 3 --lives $L --frozen 0 --resume 0 --point 0 --judge none --sol-audit 0 --film 2 --gpus 2 --envs 2 --minutes 10 --restart-every 30 --seed 36001 --inflight 2 --steer-force 1 --xp 0.05,0.05"
   ~/venvs/gpu/bin/python scripts/drive.py --run ../learn $A --device cuda:0 --learner-dev cuda:0 > ../learn.log 2>&1 &
   ~/venvs/gpu/bin/python scripts/drive.py --run ../twin $A --shuffle 1 --yoke ../learn/body/gate.json --device cuda:1 --learner-dev cuda:1 > ../twin.log 2>&1 &
   wait

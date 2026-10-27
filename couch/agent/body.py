@@ -352,13 +352,13 @@ def ranks(score, pick):
 
 class Body(hands.Hands):
     def __init__(self, dyn, foot, flow, reflex, n, factors, device, hw=(240, 320), samples=256, seed=0, thinker=None, words=None, heads=None, learn=False, shuffle=False, run=None, buttons=(),
-                 camera=(), train_device=None, lr=3e-4, yoke=None, meta=None, pstate=None, force=False):
+                 camera=(), train_device=None, lr=3e-4, yoke=None, meta=None, pstate=None, force=False, xp=(EPS, EPS_FAIL)):
         super().__init__(dyn, foot, flow, reflex, n, factors, device, hw, samples, 0.0, seed)
         self.th, self.words, self.learn, self.shuffle, self.buttons, self.meta, self.yoke = thinker, words, learn, shuffle, list(buttons), meta or {}, yoke
         self.cam = [1 + self.buttons.index(b) for b in camera if b in self.buttons]
         self.nf, self.DEC = len(factors), dec_dtype(len(factors))
         self.ctrl = (heads or Heads()).to(self.dev).eval()
-        self.hlock, self.block, self.w, self.eps = threading.Lock(), threading.Lock(), 0.0, (EPS, EPS_FAIL)
+        self.hlock, self.block, self.w, self.eps = threading.Lock(), threading.Lock(), 0.0, tuple(float(v) for v in xp)
         self.asks, self.sense = Asks(n, self.dev, hw), Sense(n, 0.1252)
         self.rng = np.random.default_rng(seed + 977)
         self.queue, self.step, self.ended, self.held = [[] for _ in range(n)], [None] * n, [[] for _ in range(n)], [None] * n
@@ -1137,7 +1137,8 @@ def frozen_manifest(model=MODEL):
 
 
 def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn=True, train_device=None, run=None, brief=None, shuffle=False, hw=(240, 320), buttons=(), camera=(), points=0.0,
-         notebook=None, yoke=None, inflight=CALLS, steer_force=0, **kw):
+         notebook=None, yoke=None, inflight=CALLS, steer_force=0, xp=None, **kw):
+    xp = (EPS, EPS_FAIL) if xp is None else tuple(float(v) for v in xp)
     from couch.agent.words import Words
     dev = torch.device(device)
     sd, heads, w, pstate = torch.load(path, map_location="cpu", weights_only=False), None, 0.0, None
@@ -1157,7 +1158,7 @@ def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn
     foot.load_state_dict(sd["foot"])
     flow.load_state_dict(sd["flow"])
     reflex.load_state_dict(sd["reflex"])
-    man = frozen_manifest() | {"brief": two.digest(brief or ""), "parent": two.digest(Path(path).read_bytes()), "parent_path": str(Path(path).resolve()), "calls_in_flight": int(inflight), "steer_force": bool(steer_force)}
+    man = frozen_manifest() | {"brief": two.digest(brief or ""), "parent": two.digest(Path(path).read_bytes()), "parent_path": str(Path(path).resolve()), "calls_in_flight": int(inflight), "steer_force": bool(steer_force), "xp": list(xp)}
     th = words = src = None
     if goals == "think":
         from couch.agent.s2 import S2
@@ -1185,7 +1186,7 @@ def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn
     print(json.dumps({"body_loaded": {str(path): man["parent"]}, "goals": goals, "learn": bool(learn), "shuffle": bool(shuffle), "yoke": yoke, "manifest": man,
                       "notebook": None if src is None else {"from": str(src), "sha": man.get("notebook")}}), flush=True)
     b = Body(dyn, foot, flow, Proposer(reflex, n), n, factors, dev, hw, samples, seed, th, words, heads, learn, shuffle, run, buttons, camera, train_device, yoke=yoke, meta={"manifest": man},
-             pstate=pstate if words is not None else None, force=bool(steer_force))
+             pstate=pstate if words is not None else None, force=bool(steer_force), xp=xp)
     if not learn:
         b.eps, b.w = (0.0, 0.0), w
         b.pw = 1.0 if b.pt is not None and b.pt.open else 0.0

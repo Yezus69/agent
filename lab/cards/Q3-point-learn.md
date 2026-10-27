@@ -15,7 +15,7 @@ max_hours: 3
 codex_budget_pct: 20
 arms:
   - name: learn
-    what: couch.agent.body from runs/lab/Q3-body-parent/20261026-161423/parent/parent.pt (f5 Dyn, foot and flow and the f5_sol reflex frozen; Terra's time-zero notebook, R066), --goals think, learning on (learn4's heads, gate and experiments unchanged; the pointer added), 8 bodies paced lock-step at 10 Hz on cuda:0 with training on cuda:0, fleet on GPU 2, from power-on, restart every 30 game-minutes with saves kept, 150 minutes, seed 36001, the R041 lives head, at most 4 Codex calls in flight across both arms, capped at the meter at launch plus 20 points shared by both arms
+    what: couch.agent.body from runs/lab/Q3-body-parent/20261026-161423/parent/parent.pt (f5 Dyn, foot and flow and the f5_sol reflex frozen; Terra's time-zero notebook, R066), --goals think, learning on (learn4's heads and gate unchanged; experiments cut from learn4's 0.3, and 0.5 on a failed kind, to 0.05 by --xp 0.05,0.05, because they fed heads whose gate never opened in 18 body-hours, R073, and would leave half of the moat's decisions unsteered; the pointer added), 8 bodies paced lock-step at 10 Hz on cuda:0 with training on cuda:0, fleet on GPU 2, from power-on, restart every 30 game-minutes with saves kept, 150 minutes, seed 36001, the R041 lives head, at most 4 Codex calls in flight across both arms, capped at the meter at launch plus 20 points shared by both arms
   - name: control
     what: the shuffled-pointer twin - identical (--shuffle 1), except its steering pointer trains on points drawn from other answers of the same arm in its last 30 game-minutes (phrase and tokens kept) and, as in learn4, every controller label is shuffled the same way; its Terra sees the true frames and outcomes; its pointer steers exactly when learn's pointer gate is open and its heads exactly when learn's head gate is open (--yoke learn's gate.json; point_gate.json beside it); its own confidence threshold from its own held-out hits; on cuda:1; no frozen arm tonight (D026, as D025), so the verdict rests on frozen real-time reads of both arms' last checkpoints afterwards
 p_success: 0.4
@@ -26,7 +26,7 @@ command: |
   L=/home/yezus/agent/runs/lab/Q2-C0b-lives/20261025-222753/lives_head.pt
   CAP=$(~/venvs/gpu/bin/python -c "from couch.agent.s2 import S2; s = S2(model='gpt-6.1-terra'); print(s.weekly + 20); s.close()") || exit 1
   export BODY_CAP=$CAP
-  A="--learner $P --learner-module couch.agent.body --goals think --points 20 --lives $L --frozen 0 --resume 0 --point 0 --judge none --sol-audit 0 --film 4 --gpus 2 --envs 8 --minutes 150 --restart-every 30 --seed 36001"
+  A="--learner $P --learner-module couch.agent.body --goals think --points 20 --lives $L --frozen 0 --resume 0 --point 0 --judge none --sol-audit 0 --film 4 --gpus 2 --envs 8 --minutes 150 --restart-every 30 --seed 36001 --xp 0.05,0.05"
   ~/venvs/gpu/bin/python scripts/drive.py --run ../learn $A --device cuda:0 --learner-dev cuda:0 > ../learn.log 2>&1 &
   ~/venvs/gpu/bin/python scripts/drive.py --run ../twin $A --shuffle 1 --yoke ../learn/body/gate.json --device cuda:1 --learner-dev cuda:1 > ../twin.log 2>&1 &
   wait
@@ -66,7 +66,7 @@ things per answer. Run 8 learning vs 8 shuffled-pointer, about 20 Codex points, 
 - Steering, once open, every tick for a body whose running step has a target: the estimate on this tick's tokens, an EMA per body
   (alpha 0.5; a jump above 48 px is held one tick and taken when it repeats), used above the threshold as the planner's goal in
   place of the carried hint. Greedy decisions that ran the planner's candidate re-plan toward the current target every 3 ticks
-  and send the new plan's first pads; experiments keep learn4's 2-s chunks (eps 0.3, 0.5 on a failed kind, logged propensities).
+  and send the new plan's first pads; experiments keep learn4's 2-s chunks with logged propensities at eps 0.05 on every kind (--xp; learn4 ran 0.3 and 0.5 on a failed kind, and swim-to-shore steps are mostly graded no).
   Below the threshold, with no target, or before the gate opens, the body is learn4.
 
 ## Sizing

@@ -1,3 +1,4 @@
+import inspect
 import math
 import threading
 import time
@@ -79,11 +80,11 @@ def plan(*steps, grades=(), hint=(-1, -1), things=()):
             "things": [{"name": nm, "x": x, "y": y} for nm, x, y in things], "note": "", "keep_frame": False}
 
 
-def make(tmp, n=2, learn=False, shuffle=False, think=True, s2=None, words=None, dev="cpu"):
+def make(tmp, n=2, learn=False, shuffle=False, think=True, s2=None, words=None, dev="cpu", **kw):
     torch.manual_seed(0)
     s2, words = s2 or S2(), words or Words()
     th = body.Commands(s2, "BRIEF", n, player.Notebook(tmp / "nb"), tmp, words, read=not learn, cap=50, meter_every=3600.0) if think else None
-    a = body.Body(Dyn(FACT).eval(), Foot(n), Flow(), Proposer(Head().eval(), n), n, FACT, dev, samples=16, thinker=th, words=words, learn=learn, shuffle=shuffle, run=tmp, buttons=BUTTONS, camera=CAMERA)
+    a = body.Body(Dyn(FACT).eval(), Foot(n), Flow(), Proposer(Head().eval(), n), n, FACT, dev, samples=16, thinker=th, words=words, learn=learn, shuffle=shuffle, run=tmp, buttons=BUTTONS, camera=CAMERA, **kw)
     return a, s2
 
 
@@ -635,3 +636,16 @@ def test_the_pad_loop_never_waits_for_pointer_training(tmp_path, monkeypatch):
     a.halt = True
     a.thread.join(10)
     assert a.pt.steps >= 2 and a.counts["steer_ticks"] >= 20 and max(times) < 0.25, (a.pt.steps, a.counts["steer_ticks"], max(times))
+
+
+@pytest.mark.parametrize("xp", [None, (0.05, 0.05)])
+def test_the_experiment_share_is_set_per_run_and_a_failed_kind_takes_its_own(tmp_path, xp):
+    a, s2 = make(tmp_path, n=1, **({"xp": xp} if xp else {}))
+    want = xp or (body.EPS, body.EPS_FAIL)
+    assert "xp" in inspect.signature(body.load).parameters
+    s = run_step(a, s2)
+    assert s["eps"] == want[0]
+    a.th.skills.failed = lambda do: True
+    a.queue[0].append(dict(s, hint=None))
+    a.begin(0, a.t)
+    assert a.step[0]["eps"] == want[1]
