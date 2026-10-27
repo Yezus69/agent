@@ -37,7 +37,8 @@ def auc(p, y):
     p, y = np.asarray(p, float), np.asarray(y, bool)
     if y.sum() == 0 or (~y).sum() == 0:
         return None
-    r = p.argsort().argsort() + 1.0
+    _, inverse, counts = np.unique(p, return_inverse=True, return_counts=True)
+    r = (counts.cumsum() - (counts - 1) / 2)[inverse]
     return float((r[y].sum() - y.sum() * (y.sum() + 1) / 2) / (y.sum() * (~y).sum()))
 
 
