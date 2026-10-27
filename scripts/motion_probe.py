@@ -97,13 +97,20 @@ def main():
             if mark and name != "frozen":
                 x = np.concatenate([before[at], supplied[name][at]], 1)
                 y = target[at] - recent[at]
-                model.add(x, y)
-                if begin == 0:
-                    i = int(at[0])
-                    trace[name] = {"row": {k: rows[i][k] for k in ("body", "t", "source", "horizon")},
-                                   "executed_pads": rows[i]["pads"].tolist(), "target": target[i].tolist(),
-                                   "prediction_before": recent[i].tolist(), "prediction_after": (recent[i] + x[0] @ model.weight).tolist(),
-                                   "action_weight_norm": float(np.linalg.norm(model.weight[before.shape[1]:]))}
+                for start in range(0, len(at), 32):
+                    model.add(x[start:start + 32], y[start:start + 32])
+                    if begin == start == 0:
+                        d = before.shape[1]
+                        pred = recent[at[:32], None] + (before[at[:32]] @ model.weight[:d])[:, None] + actions[at[:32]] @ model.weight[d:]
+                        scores = -((pred - target[at[:32], None]) ** 2).mean(-1)
+                        changed = np.flatnonzero(scores.argmax(1) != 0)
+                        j = int(changed[0]) if len(changed) else 0
+                        i = int(at[j])
+                        trace[name] = {"row": {k: rows[i][k] for k in ("body", "t", "source", "horizon")},
+                                       "update_indexes": at[:32].tolist(), "executed_pads": rows[i]["pads"].tolist(), "target": target[i].tolist(),
+                                       "prediction_before": recent[i].tolist(), "prediction_after": (recent[i] + x[j] @ model.weight).tolist(),
+                                       "scores_after": scores[j].tolist(), "choice_before": 0, "choice_after": int(scores[j].argmax()),
+                                       "action_weight_norm": float(np.linalg.norm(model.weight[d:]))}
                 path = a.out / f"{name}_{mark}.npz"
                 np.savez(path, **model.state(), indexes=at, source=str(a.run))
                 with np.load(path) as z:
