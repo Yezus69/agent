@@ -15,7 +15,7 @@ max_hours: 0.5
 stop: Four minutes of collection and one frozen read finish, first instrument failure or30minutes. No parameter/threshold tuning, thinker or judge calls.
 command: |
   export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 CUBLAS_WORKSPACE_CONFIG=:4096:8
-  ~/venvs/gpu/bin/python scripts/drive.py --run ../fresh --learner /home/yezus/agent/runs/lab/Q3-body-parent/20261026-161423/parent/parent.pt --learner-module couch.agent.body --goals reflex --consequence 1 --xp 1 1 --point 0 --judge none --sol-audit 0 --film 8 --gpus 2 --envs 8 --minutes 4 --seed 641320 --device cuda:0 --learner-dev cuda:1 --rt 0 --hz 10 --resume 0 > ../collect.log 2>&1 || exit 1
+  ~/venvs/gpu/bin/python scripts/drive.py --run ../fresh --learner /home/yezus/agent/runs/lab/Q3-body-parent/20261026-161423/parent/parent.pt --learner-module couch.agent.body --goals reflex --consequence 1 --xp 1,1 --point 0 --judge none --sol-audit 0 --film 8 --gpus 2 --envs 8 --minutes 4 --seed 641320 --device cuda:0 --learner-dev cuda:1 --rt 0 --hz 10 --resume 0 > ../collect.log 2>&1 || exit 1
   ~/venvs/gpu/bin/python -m scripts.motion_read ../fresh /home/yezus/agent/runs/lab/Q3-adjacent-forward/20261027-141754/probe --out ../read
 ---
 
