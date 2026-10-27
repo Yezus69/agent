@@ -39,3 +39,5 @@ when the window closes.
   owner names with an override; no paths were named and nothing was deleted.
   Read at R087 (10-27): persistent state already repaired; retained-play audit identifies disconnected sensory/choice learning,
   broad delayed grades and candidate/execution mismatch. AUC instrument repaired; no new learner or gameplay run launched.
+  Follow-through at R088/R091: executed-prefix learner path passes synthetic/integration checks, but exact visual target/body
+  triplets fail and complete RT action intervals are unavailable. Real updates/control stay disabled; no new fleet run.

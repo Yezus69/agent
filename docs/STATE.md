@@ -1,12 +1,12 @@
-# State (branch `core`, 2026-10-27, after motor-credit diagnosis)
+# State (branch `core`, 2026-10-27, after motor-credit repair instrument)
 
 Read `AGENTS.md`, then `lab/QUESTION.md`. History: `runs/review_2026-10-25/{REPORT,CATALOGUE}.md` and the lab ledgers.
 
 ## Current status
 
 - All registered runs and evaluation queue PID 2093513 are stopped. No restart or new run is queued.
-- Owner: "its 8:27 am, we dont want to waste tokens and compute, check on the run and kill it and report the numbers".
-  We stopped the live frozen read immediately and retained checkpoints, replay, saves, notebook, logs and films.
+- Latest owner request: fix executed-action credit, including interruptions, and test visual consequences before another fleet.
+  Completed instruments only; checkpoints, replay, saves, notebook, logs and films retained. No gameplay restart queued.
 - Q3 remains proposed, not ratified; D025/D026 authorized the completed experimenting-body/pointer work.
   Charter unchanged. No learned policy has a recorded star; no B1 or transfer claim.
 - Total observed shared meter: 25 ->38 training ->42 evaluation, 17 points of the approved 28-point ceiling.
@@ -54,19 +54,22 @@ Read `AGENTS.md`, then `lab/QUESTION.md`. History: `runs/review_2026-10-25/{REPO
 
 ## Remaining limits and record
 
-- **R087 SP instrument:** CPU-only retained-checkpoint audit, 4 falsifier tests and independent integration passed;
-  `runs/lab/Q3-motor-audit/20261027-092327/{audit,review}.json`. No game, updates or thinker calls; nothing running.
-- All 344 held randomized labelled decisions executed first 10 selected pads, none all 20 scored pads. Permuting only the
-  unexecuted second half changed the model's preferred candidate 268/344; model-input sensitivity, not a gameplay effect.
-- 33,196 labels came from 2,916 step verdicts (median 12 decisions/verdict, 5.8s to outcome); 80.27% were >2.2s earlier.
-- C/R prediction gradients cannot reach Q's choice parameters; Dyn stays frozen. State-only held loss 0.5164 versus
-  with-action 0.5206 and within-state candidate-permuted 0.5183: no useful action contribution established, only 2 held bodies.
-- Fixed land.auc tied ranks: identical scores formerly yielded AUC 0 or 1 by row order. Corrected Q rank AUC 0.4815 versus
-  shuffled 0.5293 still fails. Historical ledger numbers retained. Prefix/credit repairs require a measured action/outcome
-  definition; merely truncating every plan to 10 is insufficient because pointer steering replans at 3 ticks.
-- Internal pad history records submitted pads; real-time acknowledgments can differ. Lock-step training avoids late holds.
-- Reactive actions can correlate with earlier outcomes; prediction is not causal action credit. No useful Q/R/D motor
-  choice established (final learn Q ranking AUC0.483 vs shuffled0.530, w=0 after2513 body updates).
+- **R087 SP instrument:** actual first 10 selected pads matched in all 344 held randomized examples, none all 20 scored pads.
+  Median grade delay 5.8s; state-only loss 0.5164 versus with-action 0.5206. Fixed tied AUC: Q 0.4815 versus shuffled 0.5293.
+- **R088 BR:** exact t/t+4/t+10 target/body triplets fail: 0/12 clearly correct, 6 wrong, 3 absent, 3 uncertain; even 3/12
+  optimistic is below 10/12. All 12 motion-stress triplets invalid. Source `runs/lab/Q3-motor-sense/20261027-095148/sensors`.
+- **R091 SP instrument:** `runs/lab/Q3-motor-credit/20261027-101036/{tests.xml,review.json}`; 52 tests, 20.38s, exit 0.
+  Synthetic useful choices 50% frozen ->100% learned; shuffled 50%, 256 updates each. No real-label update or gameplay gain.
+- Opt-in `--motor-credit 1` adds `couch.agent.credit`: actual 1/2/3/9-pad windows, target-relative visual prediction feeding
+  choice costs, interrupted sequences preserved, abandoned suffixes excluded. New mode retains but bypasses old C/Q/R/D
+  updates/gates/choice. Existing trained weights, optimizers, replay and words remain identical; new state resumes exactly.
+- Body now consumes latest acknowledged pads. Unknown durations, reset/lost targets and unvalidated senses censor rows.
+  RT also requires `action_intervals_complete()` attestation; current RtFleet cannot supply full interval history, so RT
+  motor rows are censored. Latest acknowledged pad alone cannot identify all inputs during that interval (R090 BR).
+- Sensor validation and motor control remain OFF; current invalid visual rows cannot enter motor replay or train the head.
+  Synthetic fixture checkpoints are not gameplay parents. No new game, real-data optimizer, thinker call or timing run.
+- R089 BR fixed a direct replan no-grad entry; R090 BR exposed the RT-duration assumption despite 51 passing tests.
+  Final R091 includes their regressions. GPU continuation and concurrent H5 latency of the new mode remain unmeasured.
 - Visible-target calibration does not establish correctness after targets leave view. A second game remains untested.
 - Queue state is now `stopped_by_owner` in the training run's `evaluation_queue.json`; its history and versions are retained.
 - Source changes are committed on core; owner pushes. Existing untracked extern/sm64-port content was untouched.
