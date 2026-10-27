@@ -1,4 +1,4 @@
-# State (branch `core`, 2026-10-27, after owner stop)
+# State (branch `core`, 2026-10-27, after motor-credit diagnosis)
 
 Read `AGENTS.md`, then `lab/QUESTION.md`. History: `runs/review_2026-10-25/{REPORT,CATALOGUE}.md` and the lab ledgers.
 
@@ -54,10 +54,20 @@ Read `AGENTS.md`, then `lab/QUESTION.md`. History: `runs/review_2026-10-25/{REPO
 
 ## Remaining limits and record
 
+- **R087 SP instrument:** CPU-only retained-checkpoint audit, 4 falsifier tests and independent integration passed;
+  `runs/lab/Q3-motor-audit/20261027-092327/{audit,review}.json`. No game, updates or thinker calls; nothing running.
+- All 344 held randomized labelled decisions executed first 10 selected pads, none all 20 scored pads. Permuting only the
+  unexecuted second half changed the model's preferred candidate 268/344; model-input sensitivity, not a gameplay effect.
+- 33,196 labels came from 2,916 step verdicts (median 12 decisions/verdict, 5.8s to outcome); 80.27% were >2.2s earlier.
+- C/R prediction gradients cannot reach Q's choice parameters; Dyn stays frozen. State-only held loss 0.5164 versus
+  with-action 0.5206 and within-state candidate-permuted 0.5183: no useful action contribution established, only 2 held bodies.
+- Fixed land.auc tied ranks: identical scores formerly yielded AUC 0 or 1 by row order. Corrected Q rank AUC 0.4815 versus
+  shuffled 0.5293 still fails. Historical ledger numbers retained. Prefix/credit repairs require a measured action/outcome
+  definition; merely truncating every plan to 10 is insufficient because pointer steering replans at 3 ticks.
 - Internal pad history records submitted pads; real-time acknowledgments can differ. Lock-step training avoids late holds.
 - Reactive actions can correlate with earlier outcomes; prediction is not causal action credit. No useful Q/R/D motor
   choice established (final learn Q ranking AUC0.483 vs shuffled0.530, w=0 after2513 body updates).
 - Visible-target calibration does not establish correctness after targets leave view. A second game remains untested.
 - Queue state is now `stopped_by_owner` in the training run's `evaluation_queue.json`; its history and versions are retained.
 - Source changes are committed on core; owner pushes. Existing untracked extern/sm64-port content was untouched.
-- Read `lab/ideas.md` at verdicts and run `lab.py prior` before proposing work. No next experiment was authorized here.
+- Read `lab/ideas.md` at verdicts and run `lab.py prior` before proposing work. No next gameplay experiment is queued.

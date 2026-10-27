@@ -37,3 +37,5 @@ when the window closes.
   eligibility/plasticity have no literal hits, which does not establish novelty; especially R010, R019, R020, R052 and R073.
   Read at the next verdict; no run or verdict date was scheduled by this research. Owner permits deletion only of paths the
   owner names with an override; no paths were named and nothing was deleted.
+  Read at R087 (10-27): persistent state already repaired; retained-play audit identifies disconnected sensory/choice learning,
+  broad delayed grades and candidate/execution mismatch. AUC instrument repaired; no new learner or gameplay run launched.
