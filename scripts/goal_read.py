@@ -26,7 +26,7 @@ def goals(run):
     return {'choices': len(choices), 'alternatives': dict(collections.Counter(len(r['choices']) for r in choices)),
             'nonprior_picks': sum(r['pick'] != 0 for r in choices),
             'graded': len(graded), 'progress': dict(collections.Counter(r['progress'] for r in graded)),
-            'admitted': sum(r.get('outcome') is not None for r in graded),
+            'usable_sensed_outcomes': sum(r.get('outcome') is not None for r in graded),
             'censored': dict(collections.Counter(r['censored'] for r in outcomes if isinstance(r.get('censored'), str))),
             'objective_event_claims': sum(bool(r.get('objective_event')) for r in graded)}
 
@@ -68,10 +68,15 @@ def main():
         run = Path(source)
         if name in arms or not (run / 'meta.json').exists():
             raise ValueError('missing, duplicate, or incomplete evaluation arm')
+        proof = rows(run / 'body' / 'frozen_state.jsonl')
+        starts = [r for r in proof if r['phase'] == 'start']
+        ends = [r for r in proof if r['phase'] == 'end']
+        if len(starts) != 1 or len(ends) != 1 or not ends[0].get('unchanged') or starts[0]['sha256'] != ends[0]['sha256']:
+            raise ValueError('missing or changed frozen learned-state proof')
         g = gameplay(run)
         if not g['available']:
             raise ValueError('missing gameplay evaluation')
-        arms[name] = {'run': str(run.resolve()), 'goal_trace': goals(run), 'gameplay': g, 'latency': latency(run), 'camera': camera(run), 'motion': {'bodies': []}}
+        arms[name] = {'run': str(run.resolve()), 'frozen_state': proof, 'goal_trace': goals(run), 'gameplay': g, 'latency': latency(run), 'camera': camera(run), 'motion': {'bodies': []}}
     if arms:
         result['arms'] = arms
         result['bootstrap'] = bootstrap(arms, 10000, 41377)
