@@ -366,6 +366,7 @@ class Body(hands.Hands):
     def __init__(self, dyn, foot, flow, reflex, n, factors, device, hw=(240, 320), samples=256, seed=0, thinker=None, words=None, heads=None, learn=False, shuffle=False, run=None, buttons=(),
                  camera=(), train_device=None, lr=3e-4, yoke=None, meta=None, pstate=None, force=False, xp=(EPS, EPS_FAIL), replan=REPLAN):
         super().__init__(dyn, foot, flow, reflex, n, factors, device, hw, samples, 0.0, seed)
+        yoke = str(Path(yoke).resolve()) if yoke else None
         self.th, self.words, self.learn, self.shuffle, self.buttons, self.meta, self.yoke = thinker, words, learn, shuffle, list(buttons), meta or {}, yoke
         self.cam = [1 + self.buttons.index(b) for b in camera if b in self.buttons]
         self.nf, self.DEC = len(factors), dec_dtype(len(factors))
@@ -416,7 +417,7 @@ class Body(hands.Hands):
     @torch.no_grad()
     def observe(self, tok, thumb, hud, pad, first):
         if self.cold:
-            first, self.cold = torch.ones_like(first, dtype=torch.bool), False
+            first, self.cold = torch.ones(self.n, device=self.dev, dtype=torch.bool), False
         out = super().observe(tok, thumb, hud, pad, first)
         t, h = self.t, hud.cpu().numpy() if torch.is_tensor(hud) else np.asarray(hud)
         first = np.asarray(first.cpu() if torch.is_tensor(first) else first, bool)
@@ -1156,9 +1157,10 @@ class Body(hands.Hands):
                 n = self.ndata
             if full and self.pt is not None:
                 inbox, self.pt.inbox = self.pt.inbox, collections.deque()
+        word_state = self.words.state() if self.words is not None else None
         sd = {"heads": cpu_state(self.live.state_dict()), "base": cpu_state(self.base.state_dict()), "ctrl": cpu_state(self.ctrl.state_dict()),
               "w": self.w, "learner": "body", "t": clock["t"], "steps": self.steps, "gates": copy.deepcopy(self.gates), "shuffle": self.shuffle,
-              "meta": copy.deepcopy(self.meta), "words": list(self.words.texts) if self.words is not None else [], "point": self.pt.state() if self.pt is not None else None, "pw": self.pw}
+              "meta": copy.deepcopy(self.meta), "words": word_state["texts"] if word_state is not None else [], "point": self.pt.state() if self.pt is not None else None, "pw": self.pw}
         if sd["point"] is not None:
             sd["point"]["net"] = cpu_state(self.pt.net.state_dict())
         if full:
@@ -1167,7 +1169,7 @@ class Body(hands.Hands):
             point_state = self.pt.resume_state(drain=False) if self.pt is not None else None
             sd["resume"] = {"version": 1, "config": self.config, "run": str(self.dir.parent.resolve()) if self.dir is not None else None, "clock": clock,
                             "control": control, "thinker": thinker, "boundary_censored": censored, "opt": cpu_state(self.opt.state_dict()), "data": self.data[:n].copy(),
-                            "words": self.words.state() if self.words is not None else None, "point": cpu_state(point_state),
+                            "words": word_state, "point": cpu_state(point_state),
                             "training": {k: cpu_state(getattr(self, k)) for k in ("used", "above", "loss", "next_check", "next_pcheck", "curves")},
                             "rng": {"replay": self.replay_rng.bit_generator.state, "cpu": torch.get_rng_state(),
                                     "cuda": {str(d): torch.cuda.get_rng_state(d).cpu() for d in {self.dev, self.tdev} if d.type == "cuda"}}}

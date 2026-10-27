@@ -20,3 +20,5 @@ command: |
 ---
 
 This fixes the continuation contradiction found in the biological-learning audit. The mature replay prefix and exact word vectors travel with the canonical learner checkpoint; routine evaluation checkpoints remain smaller inference-only artifacts. Old checkpoints without optimizer/replay state stay frozen-readable and cannot claim an exact continuation. Resume retains the current ordinary game save and notebook in place, clears live physical history, and does not restore an emulator state. Passing this card establishes a persistence instrument, not useful control. The next gameplay claim still requires the charter's frozen-parent and shuffled comparisons, exposure denominators, retained skill and inspected play.
+
+R075: 55 tests passed, but independent integration review found inconsistent concurrent word snapshots and a missing restart marker in the recorded replay. The second run requires regression tests for both, plus preserving an absolute gate-source path when a shuffled arm resumes from a different launch directory. No gameplay result is inferred from either run.

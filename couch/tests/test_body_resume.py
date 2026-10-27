@@ -9,6 +9,7 @@ import torch
 
 from couch.agent import body, motor, play, point, s2, words
 from couch.tests.test_body import BUTTONS, CAMERA, FACT, S2, Box, Eyes, Hud, Tokens, synth
+from couch.tests.test_play_learner import Env
 from couch.tests.test_point import fill
 
 
@@ -30,8 +31,19 @@ class Meter(S2):
         self.weekly, self.max_weekly = self.value, kw.get("max_weekly")
 
 
+@pytest.fixture(scope="session")
+def resume_parent(tmp_path_factory):
+    parent = tmp_path_factory.mktemp("resume_parent") / "parent.pt"
+    notebook = parent.parent / "notebook"
+    notebook.mkdir(parents=True)
+    (notebook / "notebook.md").write_text("Experience retained across ordinary restarts.\n")
+    torch.manual_seed(23)
+    torch.save({"dyn": motor.Dyn(FACT).state_dict(), "foot": motor.Foot().state_dict(), "flow": motor.Flow(FACT).state_dict(), "reflex": motor.Head().state_dict()}, parent)
+    return parent
+
+
 @pytest.fixture
-def factory(tmp_path, monkeypatch):
+def factory(tmp_path, monkeypatch, resume_parent):
     monkeypatch.setattr(body, "CAPACITY", 512)
     monkeypatch.setattr(body, "BATCH", 8)
     monkeypatch.setattr(point, "FRAMES", 64)
@@ -43,19 +55,13 @@ def factory(tmp_path, monkeypatch):
     monkeypatch.setenv("BODY_CAP", "25")
     previous = torch.get_num_threads()
     torch.set_num_threads(1)
-    parent = tmp_path / "parent" / "parent.pt"
-    notebook = parent.parent / "notebook"
-    notebook.mkdir(parents=True)
-    (notebook / "notebook.md").write_text("Experience retained across ordinary restarts.\n")
-    torch.manual_seed(23)
-    torch.save({"dyn": motor.Dyn(FACT).state_dict(), "foot": motor.Foot().state_dict(), "flow": motor.Flow(FACT).state_dict(), "reflex": motor.Head().state_dict()}, parent)
     agents = []
 
     def make(source=None, **kw):
         options = {"n": 8, "factors": FACT, "device": "cpu", "goals": "think", "samples": 16, "seed": 19, "learn": True,
                    "run": tmp_path / "agent", "brief": "BRIEF", "buttons": BUTTONS, "camera": CAMERA, "points": 5}
         options.update(kw)
-        a = body.load(source or parent, **options)
+        a = body.load(source or resume_parent, **options)
         agents.append(a)
         return a
 
@@ -193,6 +199,10 @@ def test_production_live_restores_rng_after_encoder_warmup_before_start(factory,
     assert not torch.equal(seen["warmup"], saved["cpu"])
     equal(seen["start"], saved["cpu"])
     equal(seen["replay"], saved["replay"])
+    monkeypatch.setattr(b, "prepare", lambda tick0: None)
+    play.live(Box(b.dir.parent, b.n, 10), b.dir.parent, 0, Tokens(), b, Hud(), film=0, device="cpu", tick0=77, seed=91)
+    with pytest.raises(AssertionError):
+        equal(seen["start"], saved["cpu"])
 
 
 def test_replay_quotas_and_counter_state_do_not_reset(factory):
@@ -340,3 +350,52 @@ def test_failed_write_keeps_the_previous_checkpoint(factory, monkeypatch):
     with pytest.raises(OSError, match="injected"):
         a.save(path)
     assert path.read_bytes() == old
+
+
+def test_word_append_during_snapshot_keeps_both_id_tables_consistent(factory, monkeypatch):
+    a = factory()
+    a.words.ids(["known before snapshot"])
+    state = a.words.state
+
+    def append_before_capture():
+        a.words.ids(["arrived during snapshot"])
+        return state()
+
+    monkeypatch.setattr(a.words, "state", append_before_capture)
+    path = checkpoint(a)
+    sd = torch.load(path, map_location="cpu", weights_only=False)
+    assert sd["words"] == sd["resume"]["words"]["texts"] == ["known before snapshot", "arrived during snapshot"]
+    b = factory(path)
+    equal(a.words.state(), b.words.state())
+
+
+def test_resumed_live_marks_first_appended_store_row_as_a_reset(factory, monkeypatch):
+    a = factory()
+    a.t = 77
+    path = checkpoint(a)
+    b = factory(path)
+    monkeypatch.setattr(play, "Eyes", Eyes)
+    monkeypatch.setattr(b, "start", lambda: None)
+    monkeypatch.setattr(b, "stop", lambda: None)
+    store = motor.Store(b.dir.parent / "store", b.n, FACT, extra=True)
+    play.live(Env(b.dir.parent, b.n, 4), b.dir.parent, 1, Tokens(), b, Hud(), store=store, film=0, device="cpu", tick0=77)
+    flags = store.view("flag")
+    assert len(flags) >= 2
+    assert (flags[0] & 1).all() and not (flags[1:] & 1).any()
+    assert not b.cold and (b.reset_at == 77).all()
+
+
+def test_yoke_refers_to_the_same_gate_across_launch_directories(factory, monkeypatch, tmp_path):
+    first, second = tmp_path / "launch_one", tmp_path / "launch_two"
+    first.mkdir()
+    second.mkdir()
+    gate = first / "gate.json"
+    gate.write_text('{"open": false}')
+    monkeypatch.chdir(first)
+    a = factory(yoke="gate.json")
+    path = checkpoint(a)
+    monkeypatch.chdir(second)
+    b = factory(path, yoke=str(gate))
+    assert a.yoke == b.yoke == str(gate)
+    with pytest.raises(ValueError):
+        factory(path, yoke="gate.json")

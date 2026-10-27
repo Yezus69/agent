@@ -571,6 +571,8 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
             foot(zt[:, None].repeat(1, 3, 1, 1, 1), zf)
     frames = env.step(pads).copy()
     d, t_obs, t0 = env.dones(), time.perf_counter_ns(), time.time()
+    if getattr(agent, "cold", False):
+        d = np.ones(n, bool)
     last = snapped = t0
     if hasattr(agent, "prepare"):
         agent.prepare(tick0)
