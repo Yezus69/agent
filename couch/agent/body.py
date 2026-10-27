@@ -14,7 +14,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from couch.agent import continuous, credit, hands, player, point, two
+from couch.agent import continuous, credit, goals as goal_learning, hands, player, point, two
 from couch.agent.climb import Sense
 from couch.agent.land import auc, pooled
 from couch.agent.motor import Asks, Dyn, Flow, Foot, Head, Proposer, onehot
@@ -171,6 +171,7 @@ class Commands(player.Thinker):
         self.dir = Path(run) / "body"
         self.dir.mkdir(parents=True, exist_ok=True)
         self.schema, self.words, self.embedder = schema(), words, ThreadPoolExecutor(1)
+        self.goal_control = None
         self.skills = book.ledger = Skills(book.root / "skills.json")
 
     def text(self, i, t, running=None, grade=()):
@@ -187,7 +188,7 @@ class Commands(player.Thinker):
         now = f"NOW: {running}.\n" if running else "NOW: no step is running; the body follows its own reflex.\n"
         goal = book.assign[i] if i < len(book.assign) and book.assign[i] else "none assigned yet: follow the notebook's OBJECTIVES"
         return (head + notes + last + "\n" + g + now + f"\nYou are body {i} of {self.n}. Game time for this body: {round(t / self.hz)} s since power-on. OBJECTIVE FOR THIS BODY (from your last notebook rewrite): {goal}\n\n"
-                + PLAY.format(lat=self.lat()))
+                + (PLAY.format(lat=self.lat()) if self.goal_control is None else PLAY.format(lat=self.lat()).replace("LAST image", "fourth navigation image").replace("(the last image)", "(the fourth navigation image)") + "\n" + goal_learning.PROMPT))
 
     def ask(self, i, t, frames, running=None, grade=()):
         if not self.free():
@@ -199,7 +200,8 @@ class Commands(player.Thinker):
         text, key = self.text(i, t, running, grade), f"play:{i}:{t}"
         self.notices[i] = []
         self.disk.submit(player.jlog, self.dir / "prompts.jsonl", {"key": key, "t": int(t), "body": int(i), "text": text, "grade": [s["id"] for s in grade]})
-        fut = self.s2.ask(text, list(frames), schema=self.schema, effort=self.effort, key=key, scale=2, model=self.model, cap=self.cap, timeout=self.wait)
+        images = list(frames) + (self.goal_control.images(grade) if self.goal_control is not None else [])
+        fut = self.s2.ask(text, images, schema=self.schema, effort=self.effort, key=key, scale=2, model=self.model, cap=self.cap, timeout=self.wait)
         if slot is not None:
             fut.add_done_callback(lambda f, s=slot: self.slots.give(s))
         out = Future()
@@ -219,6 +221,8 @@ class Commands(player.Thinker):
         try:
             raw = f.result()
             a = parse(raw, self.hw, offered)
+            if self.goal_control is not None:
+                a = goal_learning.attach(a, raw)
             if a is not None:
                 dids = [g for g in a["grades"].values() if g["did"]]
                 texts = [s["do"] for s in a["plan"]] + [g["did"] for g in dids] + [o["name"] for o in a["things"]]
@@ -420,6 +424,7 @@ class Body(hands.Hands):
         self.sg, self.scand, self.shave, self.sjump, self.son, self.closed = np.zeros((n, 2), np.float32), np.zeros((n, 2), np.float32), np.zeros(n, bool), np.zeros(n, bool), np.zeros(n, bool), np.zeros(n, bool)
         self.motor, self.ack_tick, self.ack_ok = None, -2, np.zeros(n, bool)
         self.consequence = None
+        self.goal_control = None
 
     def enable_consequence(self, state=None):
         self.consequence = continuous.Online(self.dyn, self.n, self.dev, self.tdev, self.learn, state=state, shuffle=self.shuffle,
@@ -567,6 +572,8 @@ class Body(hands.Hands):
         self.use(i, t, t0, a)
 
     def use(self, i, t, t0, a):
+        if self.goal_control is not None:
+            a = self.goal_control.use(i, t, t0, a)
         self.queue[i] = [dict(s, ask=int(t0), plan=a["did"], k=k, hint=a["hint"] if k == 0 else None) for k, s in enumerate(a["plan"])]
         self.counts["answer_plan" if a["plan"] else "answer_empty"] += 1
         self.log("applied.jsonl", {"body": int(i), "did": a["did"], "asked": int(t0), "applied": int(t), "fate": "plan" if a["plan"] else "empty", "steps": len(a["plan"])})
@@ -579,6 +586,8 @@ class Body(hands.Hands):
         s |= {"id": self.sid, "body": int(i), "start": int(t), "end": None, "why": None, "grade": None, "own": None, "decisions": [],
               "eps": self.eps[1] if self.th is not None and self.th.skills.failed(s["do"]) else self.eps[0]}
         self.step[i], self.steps_by[self.sid] = s, s
+        if self.goal_control is not None:
+            self.goal_control.begin(i, t, s)
         self.counts["steps"] += 1
         if s["hint"] is not None and t - s["ask"] <= STALE:
             q = self.carried(i, *s["hint"])
@@ -592,6 +601,8 @@ class Body(hands.Hands):
     def end(self, i, t, why):
         s, self.step[i] = self.step[i], None
         s["end"], s["why"] = int(t), why
+        if self.goal_control is not None:
+            self.goal_control.end(i, t, s, why)
         if why == "faded":
             s["fade"] = int(t)
         if self.hint_until[i] >= 0:
@@ -605,6 +616,11 @@ class Body(hands.Hands):
             self.close_step(s, None)
 
     def settle(self, s):
+        if self.goal_control is not None:
+            if s.get("grade") is not None:
+                self.goal_control.settle(s)
+                self.close_step(s, None)
+            return
         if s["end"] is None or s.get("final"):
             return
         own, g = s.get("own"), s.get("grade")
@@ -651,6 +667,8 @@ class Body(hands.Hands):
     @torch.no_grad()
     def act(self, h, z, goal, left):
         t, n = self.t, self.n
+        if self.goal_control is not None:
+            self.goal_control.frame(t)
         if self.th is not None and self.th.meterer is None:
             self.th.start()
         sent = self.next.copy()
@@ -729,7 +747,8 @@ class Body(hands.Hands):
             if due:
                 self.decide(due, t, prev, new)
         self.counts["steer_exec"] += int((self.closed & (t - self.buf_t < self.rp)).sum())
-        self.label(t)
+        if self.goal_control is None:
+            self.label(t)
         if self.th is not None and not self.th.capped:
             self.ask(t)
         if self.th is not None and self.th.capped and self.dir is not None and not (self.dir.parent / "STOP").exists():
@@ -805,7 +824,8 @@ class Body(hands.Hands):
             d = {"t": int(t), "body": int(i), "step": s["id"] if s is not None else -1, "held": i % HELD == HELD - 1, "xp": xp, "pick": pick, "plan": 0 if i in planned else -1, "prop": prop, "eps": eps,
                  "w": self.w, "c": int(cid[j]), "h0": h0[j].half().cpu().numpy(), "futs": cpu[j], "q": qn[j].astype(np.float16), "did": -1, "y": -1.0, "cons": np.full(len(CONS), np.nan, np.float32),
                  "goals": np.zeros((len(HORIZONS), NG), np.float16), "gmask": np.zeros(len(HORIZONS), bool), "reset": int(self.reset_at[i]), "exe": np.zeros((20, self.nf), np.int8)}
-            self.open.append(d)
+            if self.goal_control is None:
+                self.open.append(d)
             self.motor_begin(i, t, d["h0"], prev[i, 1].cpu().numpy(), cpu[j, pick], xp, pick, prop)
             self.closed[i] = bool(self.son[i] and not xp and ((pick == 0 and i in planned) or i in motor_q))
             if visual_choice:
@@ -833,7 +853,7 @@ class Body(hands.Hands):
             return
         self.log("things.jsonl", {"kind": "answer", "body": int(i), "t": int(t0), "did": int(a["did"]), "landed": int(a["landed"]), "held": bool(i % HELD == HELD - 1), "things": rows})
         self.counts["things"] += len(rows)
-        if self.learn:
+        if self.learn and self.goal_control is None:
             self.pt.add(at[1], rows)
 
     def steer(self, t):
@@ -957,6 +977,8 @@ class Body(hands.Hands):
             if th.fut[i] is not None or self.held[i] is not None or t - th.asked[i] < GAP or t < 15 * i or self.dark[i] or self.sense.open[i] or self.sense.run0[i] >= 0:
                 continue
             fresh = [s for s in self.ended[i] if t - s["end"] <= 150 and s.get("grade") is None and s.get("own") in (None, "unread") and not s.get("final")]
+            if self.goal_control is not None:
+                fresh = self.goal_control.offered(fresh)
             self.ended[i] = fresh
             if self.queue[i] and not fresh:
                 continue
@@ -1007,6 +1029,10 @@ class Body(hands.Hands):
                     if k == "pw" and self.pt is not None:
                         self.pt.yoke(g.get("coverage"))
             try:
+                if self.goal_control is not None:
+                    self.goal_control.selector.update()
+                    time.sleep(0.2)
+                    continue
                 if self.t >= self.next_check and self.motor is None and self.consequence is None:
                     self.next_check += CHECK
                     self.check()
@@ -1284,6 +1310,8 @@ class Body(hands.Hands):
         sd = {"heads": cpu_state(self.live.state_dict()), "base": cpu_state(self.base.state_dict()), "ctrl": cpu_state(self.ctrl.state_dict()),
               "w": self.w, "learner": "body", "t": clock["t"], "steps": self.steps, "gates": copy.deepcopy(self.gates), "shuffle": self.shuffle,
               "meta": copy.deepcopy(self.meta), "words": word_state["texts"] if word_state is not None else [], "point": self.pt.state() if self.pt is not None else None, "pw": self.pw}
+        if self.goal_control is not None:
+            sd["goal_control"] = self.goal_control.state()
         if self.motor is not None:
             sd["motor"] = cpu_state(self.motor.state(full))
         if self.consequence is not None:
@@ -1396,9 +1424,9 @@ class Body(hands.Hands):
         for i in range(self.n):
             if self.step[i] is not None:
                 self.end(i, self.t, "reset")
-        if self.learn and self.ndata and self.consequence is None:
+        if self.learn and self.ndata and self.consequence is None and self.goal_control is None:
             self.check()
-        if self.learn and self.pt is not None and self.consequence is None:
+        if self.learn and self.pt is not None and self.consequence is None and self.goal_control is None:
             self.pcheck()
         if self.dir is not None and self.learn:
             self.save(self.dir / "final.pt")
@@ -1409,6 +1437,8 @@ class Body(hands.Hands):
         out = {"learner": "body", "decisions": c["decisions"], "experiments": c["experiments"], "decisions_step": c["decisions_step"], "matured": c["matured"], "labelled": c["labelled"],
                "updates": self.steps, "data": self.ndata, "w": self.w, "deaths_total": self.deaths, "alive_body_min": round(self.alive / 600, 2), "loss": {k: round(x, 5) for k, x in self.loss.items()},
                "ticks": c["ticks"], "pw": self.pw, "replay_capacity": len(self.data), "replay_full": bool(self.learn and self.ndata >= len(self.data))}
+        if self.goal_control is not None:
+            out |= {"goal_rows": len(self.goal_control.selector.rows), "goal_seen": self.goal_control.selector.seen, "goal_mode": self.goal_control.mode}
         if self.pt is not None:
             out |= {"point_steps": self.pt.steps, "point_thr": None if math.isinf(self.pt.thr) else round(self.pt.thr, 4), "point_open": self.pt.open, "point_dropped_full": self.pt.full}
         if self.motor is not None:
@@ -1430,7 +1460,7 @@ def frozen_manifest(model=MODEL):
 
 
 def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn=True, train_device=None, run=None, brief=None, shuffle=False, hw=(240, 320), buttons=(), camera=(), points=0.0,
-         notebook=None, yoke=None, inflight=CALLS, steer_force=0, xp=None, replan=REPLAN, motor_credit=0, consequence=0, motion_control=0, motion_goals=None, **kw):
+         notebook=None, yoke=None, inflight=CALLS, steer_force=0, xp=None, replan=REPLAN, motor_credit=0, consequence=0, motion_control=0, motion_goals=None, goal_select="off", thinker_cap=None, **kw):
     xp = (EPS, EPS_FAIL) if xp is None else tuple(float(v) for v in xp)
     from couch.agent.words import Words
     dev = torch.device(device)
@@ -1487,6 +1517,9 @@ def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn
             s2.close()
             raise ValueError("--points: the card's Codex points above the meter at launch")
         cap = prior_thinker["cap"] if prior_thinker else float(os.environ["BODY_CAP"]) if os.environ.get("BODY_CAP") else s2.weekly + points
+        if thinker_cap is not None:
+            previous_cap, cap = cap, min(float(thinker_cap), s2.weekly + points)
+            player.jlog(Path(run) / "body" / "meter.jsonl", {"cap_amendment": cap, "previous_cap": previous_cap})
         if cap <= s2.weekly:
             s2.close()
             raise ValueError(f"the Codex meter {s2.weekly} is already at the cap {cap}")
@@ -1519,9 +1552,17 @@ def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn
         b.enable_motor()
     if consequence and b.consequence is None:
         b.enable_consequence()
-    if motion_control:
+    if motion_control > 0:
         if b.consequence is None:
             b.enable_consequence()
         bank = None if not motion_goals else np.load(motion_goals)["targets"]
         b.consequence.motion.enable(bank, seed=seed, learn=learn, report=b.log)
+    if motion_control < 0 and b.consequence is not None:
+        b.consequence.motion.control = None
+    if goal_select != "off":
+        if b.th is None or b.consequence is not None or b.motor is not None:
+            raise ValueError("goal-choice instrument needs the thinker and unchanged pointer navigator")
+        b.goal_control = goal_learning.Control(b, goal_select, seed, saved.get("goal_control") if saved is not None else None)
+    elif saved is not None and "goal_control" in saved and learn:
+        raise ValueError("continuing goal state requires an explicit --goal-select mode")
     return b
