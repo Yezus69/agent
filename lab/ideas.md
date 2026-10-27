@@ -46,3 +46,12 @@ when the window closes.
   held-body improvement despite low training error and changed choices. All diagnostic states retained with gates off;
   original lifetime unchanged. No learner fleet or new architecture is queued; online sensing/duration-aware control and
   useful-action generalization remain unestablished. Exact result and trace are in `runs/lab/Q3-motor-local/20261027-114414`.
+
+- **2026-10-27, owner: Genie 4 and prompt-created robot practice environments.** Read the official announcement today:
+  https://deepmind.google/blog/genie-4-a-new-generation-of-world-simulation/ . DeepMind reports more realistic interactive
+  simulation, native audio and a Gemini-directed humanoid simulation, while listing complex physical interactions, spatial
+  accuracy and long-term consistency as unresolved. The engineering opportunity is broad scenario generation; visual quality
+  alone does not establish policy transfer to real robots. Prior: `lab.py prior consequence`, `Dyn`, `continuous`; R010's
+  predictive gain without useful control and the earlier RSSM lineage. Relevant to the long-term simulator supply, not a change
+  to Q3 or permission to import gameplay/teleoperation pretraining. Discussed today; reviewed alongside the continuous-learning
+  instrument verdict. No simulator switch, model import or new game is proposed by this entry.
