@@ -1,4 +1,5 @@
 import numpy as np
+import cv2
 
 
 PROMPT = """You are the visual outcome sense of a continuing game agent. These are its own exact consecutive clip samples, in order, at the stated times. Use only visible evidence and the supplied brief. Do not recommend actions or use game internals.
@@ -9,8 +10,46 @@ All coordinates use the ORIGINAL frame dimensions stated below, not a displayed 
 """
 
 
-def prompt(brief, target, ticks, width, height):
-    return PROMPT + f"\nOriginal dimensions: {width}x{height}. Sample ticks at 10 Hz: {list(map(int, ticks))}.\nTarget phrase: {target}\nBrief:\n{brief}"
+REGION_PROMPT = """You are the visual outcome sense of a continuing game agent, inspecting its own exact clip samples in chronological order. Use visible evidence and the supplied brief only; do not recommend actions or infer game internals.
+In every frame give the tight box of the visible controlled body, excluding shadows, trails and held objects. Use the visible body even when swimming or airborne, never projected feet. Return null if it cannot be located reliably.
+The target phrase was chosen by this agent's thinker. Identify the SAME intended visible object or surface region across the frames. Describe its identity once. Outline its actually visible pixels with a simple polygon in boundary order (3 to24 vertices). For a broad surface, outline its visible area, not an arbitrary point. Do not bridge gaps, include other surfaces, infer occluded parts or draw the area where you think it ought to be. A small discrete object uses its visible silhouette. If absent, ambiguous, too blurred, or impossible to outline as one simple polygon, return null for that frame and valid=false for the clip. Distinguish the target region from nearby similar regions.
+This instrument measures the screen distance from the visible body's center to the closest pixel of that region, zero if inside. This is NOT physical distance, contact or success. A camera move can change it. Do not assign a success verdict.
+Return JSON: {"reference": "identity of the intended visible region", "valid": boolean, "reason": "visual evidence or rejection reason", "frames": [{"index": 0, "body": [left,top,right,bottom] or null, "region": [[x,y],...] or null}, ...]}.
+Coordinates use the ORIGINAL frame dimensions below, not a displayed resize.
+"""
+
+
+def prompt(brief, target, ticks, width, height, region=False):
+    return (REGION_PROMPT if region else PROMPT) + f"\nOriginal dimensions: {width}x{height}. Sample ticks at 10 Hz: {list(map(int, ticks))}.\nTarget phrase: {target}\nBrief:\n{brief}"
+
+
+def region_measure(answer, count, width, height):
+    if not isinstance(answer, dict) or not isinstance(answer.get("frames"), list):
+        raise ValueError("missing visual frames")
+    rows = []
+    for frame in answer["frames"]:
+        poly, box = frame.get("region"), frame.get("body")
+        target = None
+        if poly is not None:
+            poly = np.asarray(poly, np.float32)
+            if poly.ndim != 2 or poly.shape[1] != 2 or not 3 <= len(poly) <= 24 or not np.isfinite(poly).all():
+                raise ValueError("invalid target polygon")
+            if np.any(poly < 0) or np.any(poly >= [width, height]) or abs(cv2.contourArea(poly)) < 1:
+                raise ValueError("target polygon outside frame or empty")
+            if box is not None:
+                box = np.asarray(box, float)
+                if box.shape != (4,):
+                    raise ValueError("invalid body box")
+                center = (box[:2] + box[2:]) / 2
+                if cv2.pointPolygonTest(poly, tuple(center), False) >= 0:
+                    target = center.tolist()
+                else:
+                    edge = np.roll(poly, -1, axis=0) - poly
+                    u = np.clip(((center - poly) * edge).sum(1) / np.maximum((edge * edge).sum(1), 1e-12), 0, 1)
+                    closest = poly + u[:, None] * edge
+                    target = closest[np.square(closest - center).sum(1).argmin()].tolist()
+        rows.append(frame | {"target": target})
+    return measure(answer | {"frames": rows}, count, width, height)
 
 
 def measure(answer, count, width, height):
