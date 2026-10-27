@@ -1417,7 +1417,9 @@ class Body(hands.Hands):
         if self.consequence is not None:
             out |= {"consequence_updates": self.consequence.learner.steps, "consequence_rows": len(self.consequence.learner.data),
                     "consequence_loss": self.consequence.learner.loss, "consequence_control": self.consequence.enabled,
-                    "motion_rows": len(self.consequence.motion.data), "motion_seen": self.consequence.motion.model.seen}
+                    "motion_rows": len(self.consequence.motion.data), "motion_seen": self.consequence.motion.model.seen,
+                    "motion_control": self.consequence.motion.control is not None,
+                    "motion_choices": self.counts["motion_choices"], "motion_changed": self.counts["motion_changed"]}
         out |= {k: v for k, v in c.items() if k.startswith(("end_", "answer_", "fade_", "graded_", "hint_", "cuts", "late_", "steps", "arrived", "steer_", "target_", "replans", "things"))}
         return out | (self.th.stats() if self.th is not None else {})
 

@@ -38,5 +38,13 @@
     "measured": "R066 parent creation, R067 body trace, R074 pointer trace; Q3-point-learn launched 2026-10-27. No learned gameplay improvement established.",
     "compliance": "Own-experience f5 lineage accepted under D016. Terra wrote its notebook from the D008 brief alone, R066. No telemetry enters the learner. All original baselines remain unchanged.",
     "added": "2026-10-27"
+  },
+  "q3_motion_128": {
+    "path": "runs/lab/Q3-motion-control-native/20261027-155037/sealed/parent.pt",
+    "sha256": "587942b8b7d720b3760095e71e37b9d09502d746a4f48b8060826dbb899fcc64",
+    "what": "R128 continuing native motion learner before steering,2336fitted rows/2361retained rows; old q3_body_parent and token learner state kept. Sealed before Q3-motion-control-native.",
+    "measured": "R128 own-motion learning and exact continuation only; no useful motion control measured.",
+    "compliance": "Own adjacent pixels and complete applied pad intervals only. No human/model grades or telemetry targets. Immutable copy; original R128 lifetime continues.",
+    "added": "2026-10-27"
   }
 }
