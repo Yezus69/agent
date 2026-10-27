@@ -70,6 +70,8 @@ def test_motion_choices_reach_actual_sent_pad_and_masked_action_fails(tmp_path, 
         assert sent[4][0, 1] == 1
         assert sent[5][0, 1] == 0
         assert not motion.data and motion.model.seen == 0
+        stats = agent.stats()
+        assert stats["motion_choices"] > 0 and stats["motion_changed"] > 0
     finally:
         agent.stop()
 

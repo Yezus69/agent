@@ -1419,7 +1419,7 @@ class Body(hands.Hands):
                     "consequence_loss": self.consequence.learner.loss, "consequence_control": self.consequence.enabled,
                     "motion_rows": len(self.consequence.motion.data), "motion_seen": self.consequence.motion.model.seen,
                     "motion_control": self.consequence.motion.control is not None,
-                    "motion_choices": self.counts["motion_choices"], "motion_changed": self.counts["motion_changed"]}
+                    "motion_choices": c["motion_choices"], "motion_changed": c["motion_changed"]}
         out |= {k: v for k, v in c.items() if k.startswith(("end_", "answer_", "fade_", "graded_", "hint_", "cuts", "late_", "steps", "arrived", "steer_", "target_", "replans", "things"))}
         return out | (self.th.stats() if self.th is not None else {})
 
