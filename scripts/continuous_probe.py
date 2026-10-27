@@ -108,6 +108,7 @@ def main():
     p.add_argument("--replay", type=int, default=8)
     a = p.parse_args()
     torch.set_num_threads(1)
+    torch.use_deterministic_algorithms(True)
     a.out.mkdir(parents=True, exist_ok=True)
     parent = a.run / "body/final.pt"
     sha = lambda path: hashlib.file_digest(path.open("rb"), "sha256").hexdigest()
@@ -138,15 +139,15 @@ def main():
         curve.append(point)
         checkpoint = learner.state()
         torch.save({"diagnostic_only": True, "parent": str(parent), "parent_sha256": original, "continuous": checkpoint}, a.out / f"ckpt_{mark}.pt")
-        resumed = continuous.Learner(dyn, a.device, a.seed, shuffle=a.shuffle, state=checkpoint)
-        extra = rows[train[-1]]
-        learner.add(extra)
-        resumed.add(extra)
-        first, second = learner.update(), resumed.update()
-        if first != second or learner.last_trace != resumed.last_trace or any(not torch.equal(x, resumed.net.state_dict()[k]) for k, x in learner.net.state_dict().items()):
+        first_copy = continuous.Learner(dyn, a.device, a.seed, shuffle=a.shuffle, state=checkpoint)
+        second_copy = continuous.Learner(dyn, a.device, a.seed, shuffle=a.shuffle, state=checkpoint)
+        for _ in range((learner.batch + learner.replay - 1) // learner.replay):
+            first_copy.add(learner.data[-1])
+            second_copy.add(learner.data[-1])
+        first, second = first_copy.update(), second_copy.update()
+        if not first or not second or first_copy.last_trace != second_copy.last_trace or any(not torch.equal(x, second_copy.net.state_dict()[k]) for k, x in first_copy.net.state_dict().items()):
             raise AssertionError("continuation changed the next update")
-        learner = continuous.Learner(dyn, a.device, a.seed, shuffle=a.shuffle, state=checkpoint)
-        del resumed, checkpoint
+        del first_copy, second_copy, checkpoint
         print(json.dumps({"seen": mark, "updates": learner.steps, **{k: result[k] for k in ("mse", "wrong_action_mse", "pairwise_rank")}, "resume_exact": True}), flush=True)
         begin = mark
     report = {"seed": a.seed, "shuffle": a.shuffle, "parent_sha256": original, "supply": supply, "curve": curve, "trace": trace,

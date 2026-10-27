@@ -4,9 +4,10 @@ import numpy as np
 import pytest
 import torch
 
-from couch.agent import continuous
+from couch.agent import body, continuous
 from couch.agent.motor import Dyn
-from couch.tests.test_body_resume import equal
+from couch.tests.test_body import make, step
+from couch.tests.test_body_resume import equal, factory, observed, populate, resume_parent
 
 
 FACTORS = [25] + [2] * 8
@@ -216,3 +217,74 @@ def test_stream_stores_prior_observation_and_actual_mixed_pads_with_future_only_
     np.testing.assert_array_equal(row["pads"], [s["pad"] for s in history["segments"]])
     np.testing.assert_allclose(row["seconds"].sum(), 0.1, rtol=0, atol=1e-7)
     assert row["t"] == 0 and row["body"] == 0
+
+
+def test_body_full_checkpoint_retains_consequence_state_and_frozen_published_weights(factory):
+    agent = factory()
+    populate(agent)
+    legacy = observed(agent)
+    agent.enable_consequence()
+    agent.consequence.inbox.extend(rows(32))
+    assert agent.update() and agent.update() and agent.update()
+    agent.consequence.net.load_state_dict(agent.consequence.learner.net.state_dict())
+    assert agent.update()
+    agent.consequence.set_goal(0, 0)
+    agent.consequence.enabled = True
+    equal(legacy, observed(agent))
+    path = agent.dir.parent / "learner.pt"
+    agent.save(path).result()
+    retained = agent.consequence.state()
+    assert agent.update()
+    expected = agent.consequence.state()
+    resumed = factory(path)
+    equal(retained, resumed.consequence.state())
+    equal(legacy, observed(resumed))
+    assert resumed.update()
+    equal(expected, resumed.consequence.state())
+    frozen = factory(path, learn=False)
+    equal(retained, frozen.consequence.state())
+    assert frozen.consequence.enabled
+    assert not frozen.update()
+    equal(retained, frozen.consequence.state())
+
+
+def test_body_shuffled_arm_reaches_the_consequence_optimizer(tmp_path):
+    agent, _ = make(tmp_path, n=1, learn=True, think=False, shuffle=True)
+    try:
+        agent.enable_consequence()
+        assert agent.consequence.learner.shuffle
+    finally:
+        agent.disk.shutdown(wait=True)
+
+
+@pytest.mark.parametrize("winner", [0, 7])
+def test_remembered_goal_choice_becomes_executed_pad_without_pointer_replan_replacement(tmp_path, monkeypatch, winner):
+    agent, _ = make(tmp_path, n=1, learn=False, think=False)
+    try:
+        agent.enable_consequence()
+        agent.consequence.learner.add(rows(2)[0])
+        agent.consequence.set_goal(0, 0)
+        agent.consequence.enabled = True
+        agent.eps = (0.0, 0.0)
+        offered, sent = [], []
+
+        def scores(tok3, prev, foot3, pads, seconds, goal):
+            offered.append(pads.detach().cpu().clone())
+            values = torch.zeros(1, pads.shape[1])
+            values[:, winner] = 10
+            return values
+
+        def steer(t):
+            agent.son[:] = True
+            agent.sg[:] = [190, 160]
+
+        monkeypatch.setattr(agent.consequence.net, "candidates", scores)
+        monkeypatch.setattr(agent, "steer", steer)
+        for _ in range(body.EVERY):
+            sent.append(step(agent).cpu().numpy()[0])
+        assert len(offered) == 1
+        np.testing.assert_array_equal(np.stack(sent), offered[0][0, winner].numpy())
+        assert not agent.closed[0]
+        assert agent.counts["replans"] == 0
+    finally:
+        agent.disk.shutdown(wait=True)
