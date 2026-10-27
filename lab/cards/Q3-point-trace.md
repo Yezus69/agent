@@ -15,7 +15,7 @@ max_hours: 0.5
 codex_budget_pct: 3
 arms:
   - name: learn
-    what: couch.agent.body from runs/lab/Q3-body-parent/20261026-161423/parent/parent.pt (f5 Dyn, foot, flow and the f5_sol reflex frozen; Terra's time-zero notebook, R066), --goals think, learning on, 2 bodies paced lock-step at 10 Hz on cuda:0 with training on cuda:0, fleet on GPU 2, 10 minutes, seed 36001, the R041 lives head, --steer-force 1 (steering from the pointer's first update, no gate and no threshold; 2 bodies have no held-out body i % 4 == 3, so the gate cannot open), at most 2 Codex calls in flight across both arms, capped at the meter at launch plus 3 points
+    what: couch.agent.body from runs/lab/Q3-body-parent/20261026-161423/parent/parent.pt (f5 Dyn, foot, flow and the f5_sol reflex frozen; Terra's time-zero notebook, R066), --goals think, learning on, 2 bodies paced lock-step at 10 Hz on cuda:0 with training on cuda:0, fleet on GPU 2, 10 minutes, seed 36001, the R041 lives head, --steer-force 1 (steering from the first step with a target, with no gate and no threshold; until the pointer has 16 training labels and its first update, its estimate is where an untrained head points; 2 bodies have no held-out body i % 4 == 3, so the gate cannot open), at most 2 Codex calls in flight across both arms, capped at the meter at launch plus 3 points
   - name: control
     what: the same with --shuffle 1 (every controller label and the steering pointer's points from random answers of the same arm in its last 30 game-minutes; its thinker sees true outcomes) and --yoke to learn's gate.json and point_gate.json, on cuda:1
 p_success: 0.6
@@ -57,7 +57,9 @@ One Terra answer in the learn arm, end to end (scripts/pointtrace.py, trace.json
 ## H5
 
 `bench.json`: observe + act of the body with 8 bodies all steering to a target on cuda:0, 600 ticks per re-plan period (1, 2,
-3, 5), learning off, the encoder, tokens and HUD reader not included (learn4's frame-to-pad p99 was 21.9-22 ms with them,
+3, 5, set with the body's `replan` setting), no experiments (so every decision is closed loop, the worst case), and the
+pointer training on 3,000 synthetic labels beside it on the same GPU. Not included: the encoder, tokens, HUD reader and the
+heads' training. The learning card's first-window frame-to-pad p99 at 8 bodies is the real H5 check (learn4's frame-to-pad p99 was 21.9-22 ms with them,
 `runs/lab/Q3-body-learn4/20261026-181654/learn.log`). Not measured at build time because Q3-body-learn4 was live on cuda:0 and
 cuda:1 (charter: no timing beside a live run). Prior evidence: couch.agent.two planned 256 candidates every tick for every body
 with a goal at 8 bodies with frame-to-pad p99 17.7-18.0 ms (`runs/lab/Q3-C0a-base/20261026-123710/a.log`). Both arms' logs

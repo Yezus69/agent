@@ -352,7 +352,7 @@ def ranks(score, pick):
 
 class Body(hands.Hands):
     def __init__(self, dyn, foot, flow, reflex, n, factors, device, hw=(240, 320), samples=256, seed=0, thinker=None, words=None, heads=None, learn=False, shuffle=False, run=None, buttons=(),
-                 camera=(), train_device=None, lr=3e-4, yoke=None, meta=None, pstate=None, force=False, xp=(EPS, EPS_FAIL)):
+                 camera=(), train_device=None, lr=3e-4, yoke=None, meta=None, pstate=None, force=False, xp=(EPS, EPS_FAIL), replan=REPLAN):
         super().__init__(dyn, foot, flow, reflex, n, factors, device, hw, samples, 0.0, seed)
         self.th, self.words, self.learn, self.shuffle, self.buttons, self.meta, self.yoke = thinker, words, learn, shuffle, list(buttons), meta or {}, yoke
         self.cam = [1 + self.buttons.index(b) for b in camera if b in self.buttons]
@@ -387,7 +387,9 @@ class Body(hands.Hands):
             self.opt = torch.optim.AdamW(list(self.live.parameters()) + list(self.base.parameters()), lr, weight_decay=DECAY)
         self.used, self.above = collections.Counter(), collections.Counter()
         self.pt = point.Pointer(words, self.dev, self.tdev, shuffle, learn, seed, pstate, lambda r: self.log("things.jsonl", r)) if words is not None else None
-        self.pw, self.force, self.next_pcheck, self.asktok, self.skey = 0.0, force, PCHECK, [None] * n, np.full(n, -1)
+        self.pw, self.force, self.next_pcheck, self.asktok, self.skey, self.rp = 0.0, force, PCHECK, [None] * n, np.full(n, -1), int(replan)
+        if yoke and self.pt is not None:
+            self.pt.cover = 0.0
         self.sg, self.scand, self.shave, self.sjump, self.son, self.closed = np.zeros((n, 2), np.float32), np.zeros((n, 2), np.float32), np.zeros(n, bool), np.zeros(n, bool), np.zeros(n, bool), np.zeros(n, bool)
 
     def log(self, name, row):
@@ -631,6 +633,7 @@ class Body(hands.Hands):
         due = [i for i in range(n) if (t - i) % EVERY == 0 and self.drun[i] == 0]
         if due:
             self.decide(due, t, prev, new)
+        self.counts["steer_exec"] += int((self.closed & self.son & (t - self.buf_t < self.rp)).sum())
         self.label(t)
         if self.th is not None and not self.th.capped:
             self.ask(t)
@@ -671,7 +674,7 @@ class Body(hands.Hands):
         for j, i in enumerate(idx):
             s = self.step[i]
             eps = s["eps"] if s is not None else self.eps[0]
-            greedy = int(qn[j].argmax()) if self.w > 0 and cid[j] >= 0 else 0
+            greedy = 0 if self.son[i] and i in planned else int(qn[j].argmax()) if self.w > 0 and cid[j] >= 0 else 0
             xp = bool(self.rng.random() < eps)
             pick = int(self.rng.integers(K)) if xp else greedy
             prop = eps / K + (1 - eps) * (pick == greedy)
@@ -685,7 +688,7 @@ class Body(hands.Hands):
             if self.son[i]:
                 self.counts["steer_decisions"] += 1
                 self.log("steered.jsonl", {"kind": "decision", "t": int(t), "body": int(i), "step": d["step"], "xp": xp, "pick": pick, "loop": bool(self.closed[i]), "goal": [round(float(v), 1) for v in self.sg[i]],
-                                           "pads": cpu[j, pick, :REPLAN].tolist()})
+                                           "pads": cpu[j, pick, :self.rp].tolist()})
             if s is not None:
                 s["decisions"].append(int(t))
             self.counts["decisions"] += 1
@@ -748,17 +751,17 @@ class Body(hands.Hands):
         self.counts["steer_ticks"] += int(self.son.sum())
 
     def replan(self, t, prev, new):
-        rp = [i for i in range(self.n) if self.closed[i] and self.son[i] and t - self.buf_t[i] == REPLAN and (t - i) % EVERY != 0]
+        rp = [i for i in range(self.n) if self.closed[i] and self.son[i] and self.rp <= t - self.buf_t[i] < EVERY and (t - i) % EVERY != 0]
         if not rp:
             return
         for i in rp:
-            b = self.plan.best[i]
-            self.plan.best[i] = None if b is None else torch.cat([b[REPLAN - 1:], b[-1:].expand(REPLAN - 1, -1)])
+            b, e = self.plan.best[i], int(t - self.buf_t[i])
+            self.plan.best[i] = None if b is None else torch.cat([b[e - 1:], b[-1:].expand(e - 1, -1)])
         self.plan(self.dyn, rp, self.tok3[rp], prev[rp], self.foot3[rp], torch.as_tensor(self.sg[rp], device=self.dev))
         best = torch.stack([self.plan.best[i] for i in rp]).cpu().numpy()
         for j, i in enumerate(rp):
             self.buf[i], self.buf_t[i], new[i] = best[j], t, best[j, 0]
-            self.log("steered.jsonl", {"kind": "replan", "t": int(t), "body": int(i), "goal": [round(float(v), 1) for v in self.sg[i]], "pads": best[j, :REPLAN].tolist()})
+            self.log("steered.jsonl", {"kind": "replan", "t": int(t), "body": int(i), "goal": [round(float(v), 1) for v in self.sg[i]], "pads": best[j, :self.rp].tolist()})
         self.counts["replans"] += len(rp)
 
     def label(self, t):
@@ -845,9 +848,12 @@ class Body(hands.Hands):
                 last = time.time()
                 for path, k in ((Path(self.yoke), "w"), (Path(self.yoke).with_name("point_gate.json"), "pw")):
                     try:
-                        setattr(self, k, 1.0 if json.loads(path.read_text()).get("open") else 0.0)
+                        g = json.loads(path.read_text())
                     except (OSError, ValueError):
-                        pass
+                        continue
+                    setattr(self, k, 1.0 if g.get("open") else 0.0)
+                    if k == "pw" and self.pt is not None:
+                        self.pt.yoke(g.get("coverage"))
             try:
                 if self.t >= self.next_check:
                     self.next_check += CHECK
@@ -1059,7 +1065,7 @@ class Body(hands.Hands):
             self.pw = 1.0 if self.pt.open else 0.0
             if self.dir is not None:
                 tmp = self.dir / "point_gate.tmp"
-                tmp.write_text(json.dumps({"open": self.pt.open, "t": int(self.t), "time": time.time(), "check": len(self.pt.checks)}))
+                tmp.write_text(json.dumps({"open": self.pt.open, "coverage": res.get("coverage_at_thr", 0.0), "thr": res.get("thr"), "t": int(self.t), "time": time.time(), "check": len(self.pt.checks)}))
                 os.replace(tmp, self.dir / "point_gate.json")
         self.log("learn.jsonl", res | {"pw": self.pw})
 
@@ -1137,15 +1143,15 @@ def frozen_manifest(model=MODEL):
 
 
 def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn=True, train_device=None, run=None, brief=None, shuffle=False, hw=(240, 320), buttons=(), camera=(), points=0.0,
-         notebook=None, yoke=None, inflight=CALLS, steer_force=0, xp=None, **kw):
+         notebook=None, yoke=None, inflight=CALLS, steer_force=0, xp=None, replan=REPLAN, **kw):
     xp = (EPS, EPS_FAIL) if xp is None else tuple(float(v) for v in xp)
     from couch.agent.words import Words
     dev = torch.device(device)
-    sd, heads, w, pstate = torch.load(path, map_location="cpu", weights_only=False), None, 0.0, None
+    sd, heads, w, pstate, pw = torch.load(path, map_location="cpu", weights_only=False), None, 0.0, None, 0.0
     if "heads" in sd:
         if learn:
             raise ValueError("couch.agent.body reads a body checkpoint frozen only (--frozen 1)")
-        heads, w, pstate = Heads(), 1.0, sd.get("point")
+        heads, w, pstate, pw = Heads(), 1.0, sd.get("point"), float(sd.get("pw", 0.0))
         heads.load_state_dict(sd["heads"])
         path = sd["meta"]["manifest"]["parent_path"]
         sd = torch.load(path, map_location="cpu", weights_only=False)
@@ -1158,7 +1164,7 @@ def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn
     foot.load_state_dict(sd["foot"])
     flow.load_state_dict(sd["flow"])
     reflex.load_state_dict(sd["reflex"])
-    man = frozen_manifest() | {"brief": two.digest(brief or ""), "parent": two.digest(Path(path).read_bytes()), "parent_path": str(Path(path).resolve()), "calls_in_flight": int(inflight), "steer_force": bool(steer_force), "xp": list(xp)}
+    man = frozen_manifest() | {"brief": two.digest(brief or ""), "parent": two.digest(Path(path).read_bytes()), "parent_path": str(Path(path).resolve()), "calls_in_flight": int(inflight), "steer_force": bool(steer_force), "xp": list(xp), "replan": int(replan)}
     th = words = src = None
     if goals == "think":
         from couch.agent.s2 import S2
@@ -1186,8 +1192,8 @@ def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn
     print(json.dumps({"body_loaded": {str(path): man["parent"]}, "goals": goals, "learn": bool(learn), "shuffle": bool(shuffle), "yoke": yoke, "manifest": man,
                       "notebook": None if src is None else {"from": str(src), "sha": man.get("notebook")}}), flush=True)
     b = Body(dyn, foot, flow, Proposer(reflex, n), n, factors, dev, hw, samples, seed, th, words, heads, learn, shuffle, run, buttons, camera, train_device, yoke=yoke, meta={"manifest": man},
-             pstate=pstate if words is not None else None, force=bool(steer_force), xp=xp)
+             pstate=pstate if words is not None else None, force=bool(steer_force), xp=xp, replan=replan)
     if not learn:
         b.eps, b.w = (0.0, 0.0), w
-        b.pw = 1.0 if b.pt is not None and b.pt.open else 0.0
+        b.pw = pw if b.pt is not None else 0.0
     return b

@@ -343,27 +343,64 @@ def test_the_twin_steers_exactly_when_the_learn_gate_is_open(tmp_path, monkeypat
     assert a.w == 1.0
 
 
-def test_the_pointer_gate_opens_steering_in_learn_and_the_twin_follows_it(tmp_path):
+def held_things(pt, n=40):
+    for k in range(n):
+        pt.add(toks(k, 1)[0], [{"x": 100.0, "y": 50.0, "c": 0, "did": k, "body": 3, "t": 0}])
+
+
+def test_the_pointer_gate_opens_steering_in_learn_and_the_twin_follows_it_on_learns_coverage(tmp_path, monkeypatch):
     (tmp_path / "learn").mkdir()
     (tmp_path / "twin").mkdir()
+    gate = tmp_path / "learn" / "body" / "point_gate.json"
     learn, _ = make(tmp_path / "learn", n=1, learn=True, think=False)
     learn.pcheck()
-    assert learn.pw == 0.0 and not body.json.loads((tmp_path / "learn" / "body" / "point_gate.json").read_text())["open"]
-    twin, _ = make(tmp_path / "twin", n=1, learn=True, shuffle=True, think=False)
-    twin.yoke = str(tmp_path / "learn" / "body" / "gate.json")
+    g = body.json.loads(gate.read_text())
+    assert learn.pw == 0.0 and not g["open"] and g["coverage"] == 0.0, g
+    twin, _ = make(tmp_path / "twin", n=1, learn=True, shuffle=True, think=False, yoke=str(tmp_path / "learn" / "body" / "gate.json"))
     (tmp_path / "learn" / "body" / "gate.json").write_text('{"open": false}')
+    monkeypatch.setattr(point, "calibrate", lambda m, h, k=10: (float(np.quantile(m, 0.75)), None, 0.25))
+    held_things(twin.pt)
+    twin.pt.open = True
+    twin.pcheck()
+    assert twin.pw == 0.0 and math.isinf(twin.pt.thr), (twin.pw, twin.pt.thr)
     twin.start()
     time.sleep(0.5)
-    assert twin.pw == 0.0 and twin.w == 0.0
+    assert twin.pw == 0.0 and twin.w == 0.0 and math.isinf(twin.pt.thr)
+    held_things(learn.pt)
     learn.pt.open = True
     learn.pcheck()
-    assert learn.pw == 1.0
+    g = body.json.loads(gate.read_text())
+    assert learn.pw == 1.0 and g["open"] and g["coverage"] == 0.25, g
+    monkeypatch.setattr(point, "calibrate", lambda m, h, k=10: (math.inf, None, 0.0))
     t0 = time.time()
-    while twin.pw == 0.0 and time.time() - t0 < 12:
+    while (twin.pw == 0.0 or math.isinf(twin.pt.thr)) and time.time() - t0 < 12:
         time.sleep(0.2)
     twin.halt = True
     twin.thread.join(10)
-    assert twin.pw == 1.0 and twin.w == 0.0
+    assert twin.pw == 1.0 and twin.w == 0.0 and np.isfinite(twin.pt.thr) and (twin.pt.ho >= twin.pt.thr).mean() == 0.25, (twin.pw, twin.pt.thr)
+    twin.pcheck()
+    assert twin.pw == 1.0 and np.isfinite(twin.pt.thr) and twin.pt.checks[-1]["coverage_at_thr"] == 0.25 and twin.pt.checks[-1]["thr_own"] is None
+
+
+def test_a_frozen_twin_steers_from_its_saved_yoked_switch_and_threshold(tmp_path, monkeypatch):
+    from couch.agent import s2 as s2mod, words as wordsmod
+    (tmp_path / "p" / "notebook").mkdir(parents=True)
+    parent = tmp_path / "p" / "parent.pt"
+    torch.save({"dyn": Dyn(FACT).state_dict(), "foot": motor.Foot().state_dict(), "flow": motor.Flow(FACT).state_dict(), "reflex": Head().state_dict()}, parent)
+    twin, _ = make(tmp_path / "twin", n=1, learn=True, shuffle=True, think=False, yoke=str(tmp_path / "gate.json"))
+    twin.meta = {"manifest": {"parent_path": str(parent)}}
+    twin.pw, twin.pt.open, twin.pt.thr, twin.pt.cover = 1.0, False, 0.37, 0.25
+    twin.save(tmp_path / "ckpt.pt")
+
+    class Frozen(S2):
+        def __init__(self, **kw):
+            super().__init__()
+            self.max_weekly = kw.get("max_weekly")
+
+    monkeypatch.setattr(s2mod, "S2", Frozen)
+    monkeypatch.setattr(wordsmod, "Words", lambda dev: Words())
+    b = body.load(tmp_path / "ckpt.pt", 1, FACT, device="cpu", goals="think", learn=False, run=tmp_path / "read", points=1)
+    assert b.pw == 1.0 and b.pt.thr == 0.37 and b.pt.cover == 0.25 and not b.pt.open, (b.pw, b.pt.thr)
 
 
 def test_the_verdict_contrast_gives_every_candidate_an_equal_weighted_share_the_greedy_one_included(tmp_path, monkeypatch):
@@ -554,7 +591,7 @@ def px(cell):
     return np.array([cell[0] * 16 + 8, cell[1] * 16 + 8], np.float32)
 
 
-def steering(tmp_path, monkeypatch, marker=True):
+def steering(tmp_path, monkeypatch, marker=True, pw=1.0):
     a, s2 = make(tmp_path, n=1, learn=True)
     goals, orig = [], motor.Planner.__call__
 
@@ -565,7 +602,7 @@ def steering(tmp_path, monkeypatch, marker=True):
     monkeypatch.setattr(motor.Planner, "__call__", rec)
     if marker:
         a.pt.net = Marker()
-    a.pt.thr, a.pw = 0.0, 1.0
+    a.pt.thr, a.pw = 0.0, pw
     until(a, lambda: len(s2.calls) >= 1, tok=marked((5, 3)))
     s2.calls[0]["f"].set_result(plan(("walk to the red door", 15, "red door"), things=[("red door", 88, 56)]))
     until(a, lambda: a.step[0] is not None, tok=marked((5, 3)))
@@ -596,8 +633,26 @@ def test_steering_follows_the_per_tick_estimate_not_the_ask_time_point(tmp_path,
     assert not a.son[0] and np.abs(g[0] - a.goal[0].numpy()).max() < 1e-3 and np.abs(g[0] - px((16, 11))).max() > 4, (g, a.goal[0])
 
 
-def test_greedy_steered_decisions_replan_every_3_ticks_and_experiments_run_their_chunk_open_loop(tmp_path, monkeypatch):
+def test_a_closed_pointer_gate_never_steers(tmp_path, monkeypatch):
+    a, goals = steering(tmp_path, monkeypatch, pw=0.0)
+    t0 = a.t
+    for _ in range(40):
+        step(a, tok=marked((15, 11)))
+    flush(a)
+    on = [r for r in player_rows(tmp_path, "steer.jsonl") if r["t"] >= t0]
+    assert on and not any(r["on"] or r["goal"] for r in on) and a.counts["steer_ticks"] == 0 and not a.son.any()
+    assert not any(np.abs(g[0] - px((15, 11))).max() < 4 for t, idx, g in goals if t >= t0), goals
+
+
+class Prefer(torch.nn.Module):
+    def q(self, x, c, train=False):
+        return torch.nn.functional.one_hot(torch.full((len(x),), 5), body.K).float()
+
+
+@pytest.mark.parametrize("w", [0.0, 1.0])
+def test_greedy_steered_decisions_replan_every_3_ticks_and_experiments_run_their_chunk_open_loop(tmp_path, monkeypatch, w):
     a, _ = steering(tmp_path, monkeypatch)
+    a.w, a.ctrl = w, Prefer()
     hist, chunks = {}, {}
     for eps in (0.0, 1.0):
         a.step[0]["eps"] = eps
@@ -620,7 +675,33 @@ def test_greedy_steered_decisions_replan_every_3_ticks_and_experiments_run_their
         assert [hist[r["t"] + u] for u in range(1, body.EVERY + 1)] == chunks[r["t"]][:body.EVERY]
 
 
+def test_a_replan_skipped_on_a_low_confidence_tick_runs_on_the_next_steered_tick(tmp_path, monkeypatch):
+    a, _ = steering(tmp_path, monkeypatch)
+    a.pt.thr, a.step[0]["eps"] = 0.5, 0.0
+    until(a, lambda: a.closed[0] and a.buf_t[0] == a.t - 1, tok=marked((15, 11)))
+    d, hist, n0 = int(a.buf_t[0]), {}, a.counts["steer_exec"]
+    unsure = marked((15, 11))
+    unsure[:, 2, 2, 0] = unsure[:, 12, 2, 0] = 127
+    for k in range(1, 9):
+        step(a, tok=unsure if k == 3 else marked((15, 11)))
+        hist[a.t - 1] = a.last[0].tolist()
+    flush(a)
+    rep = {r["t"]: r for r in player_rows(tmp_path, "steered.jsonl") if r["kind"] == "replan" and d < r["t"] < d + body.EVERY}
+    assert sorted(rep) == [d + 4, d + 7], sorted(rep)
+    assert [hist[d + 4 + u] for u in (1, 2, 3)] == rep[d + 4]["pads"]
+    assert a.counts["steer_exec"] - n0 == 7, a.counts["steer_exec"] - n0
+
+
 def test_the_pad_loop_never_waits_for_pointer_training(tmp_path, monkeypatch):
+    threads = torch.get_num_threads()
+    torch.set_num_threads(min(threads, 4))
+    try:
+        pad_loop(tmp_path, monkeypatch)
+    finally:
+        torch.set_num_threads(threads)
+
+
+def pad_loop(tmp_path, monkeypatch):
     slow = point.xent
     monkeypatch.setattr(point, "xent", lambda lg, y: (time.sleep(0.4), slow(lg, y))[1])
     a, _ = steering(tmp_path, monkeypatch, marker=False)

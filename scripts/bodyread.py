@@ -133,7 +133,7 @@ def pointer(b, mins, T):
         mm = [r for r in mins if lo < int(r.get("tick", 0)) <= hi]
         ticks = sum(r.get("ticks", 0) for r in mm)
         out.append({"window": k, "minutes": [lo / 600, hi / 600], **{x: c.get(x) for x in ("n", "train_things", "steps", "hit_live", "hit_base", "hit_blind", "gain", "gain_p5", "pass", "open", "thr", "precision_at_thr", "coverage_at_thr", "by_k")},
-                    "steer_share": round(sum(r.get("steer_ticks", 0) for r in mm) / ticks, 4) if ticks else None, "target_share": round(sum(r.get("target_ticks", 0) for r in mm) / ticks, 4) if ticks else None,
+                    "steer_share": round(sum(r.get("steer_ticks", 0) for r in mm) / ticks, 4) if ticks else None, "steer_exec_share": round(sum(r.get("steer_exec", 0) for r in mm) / ticks, 4) if ticks else None, "target_share": round(sum(r.get("target_ticks", 0) for r in mm) / ticks, 4) if ticks else None,
                     "replans": sum(r.get("replans", 0) for r in mm), "steer_decisions": sum(r.get("steer_decisions", 0) for r in mm), "pw": mm[-1].get("pw") if mm else None})
     return out
 

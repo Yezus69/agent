@@ -57,6 +57,12 @@ def test_the_pointer_reads_the_words_and_its_shuffled_copies_cannot(shuffle):
         assert g["hit_live"] <= 0.15 and not g["pass"] and not p.open and g["thr"] is None, g
         b, sy, _ = seen[-1]
         assert (p.rows["did"][sy] != p.rows["did"][b]).mean() > 0.95
+        p.yoke(0.25)
+        assert np.isfinite(p.thr) and (p.ho >= p.thr).mean() == 0.25
+        g = p.check(8000)
+        assert g["thr"] is not None and g["thr_own"] is None and g["coverage_at_thr"] == 0.25 and g["yoked_cover"] == 0.25, g
+        p.yoke(0.0)
+        assert p.thr == float("inf") and p.check(8000)["coverage_at_thr"] == 0.0
 
 
 def test_the_gate_reads_only_held_out_bodies_and_never_trains_on_them():

@@ -77,6 +77,7 @@ class Pointer:
         self.words, self.dev, self.tdev, self.shuffle, self.log = words, torch.device(dev), torch.device(tdev or dev), shuffle, log or (lambda r: None)
         self.net, self.lock, self.rng = Ground().to(self.dev).eval(), threading.Lock(), np.random.default_rng(seed + 503)
         self.inbox, self.open, self.thr, self.checks, self.steps, self.used, self.loss, self.full, self.nets, self.last = collections.deque(), False, math.inf, [], 0, 0, {}, 0, None, None
+        self.cover, self.ho = None, np.zeros(0, np.float32)
         if train:
             self.nets = {k: Ground().to(self.tdev).train() for k in ("live", "base", "blind")}
             self.init = {k: v.detach().cpu().clone() for k, v in self.nets["live"].state_dict().items()}
@@ -85,7 +86,7 @@ class Pointer:
             self.frames, self.rows, self.nf, self.nr = np.zeros((FRAMES, 15, 20, 64), np.int8), np.zeros(3 * FRAMES, ROW), 0, 0
         if state is not None:
             self.net.load_state_dict(state["live"])
-            self.open, self.thr = bool(state["open"]), float(state["thr"])
+            self.open, self.thr, self.cover = bool(state["open"]), float(state["thr"]), state.get("cover")
 
     def add(self, tok, rows):
         self.inbox.append((tok, rows))
@@ -185,15 +186,27 @@ class Pointer:
             p5 = boot(hit["live"].astype(np.float64) - hit["base"], r["did"][ho])
             ok = bool(len(ho) >= MIN and gain >= GAIN and p5 is not None and p5 > 0)
             self.open = self.open or ok
-            self.thr, prec, cover = calibrate(mass, hit["live"])
+            own = calibrate(mass, hit["live"])[0]
+            self.ho = np.sort(mass)[::-1].copy()
+            self.thr = own if self.cover is None else self.match(self.cover)
+            on = mass >= self.thr
+            prec, cover = round(float(hit["live"][on].mean()), 4) if on.any() else None, round(float(on.mean()), 4)
             multi = r["k"][ho] >= 2
             out |= {f"hit_{k}": round(float(v.mean()), 4) for k, v in hit.items()}
             out |= {"gain": round(gain, 4), "gain_p5": p5, "pass": ok, "open": self.open, "clusters": int(len(np.unique(r["did"][ho]))), "thr": None if math.isinf(self.thr) else round(self.thr, 4),
-                    "precision_at_thr": prec, "coverage_at_thr": cover,
+                    "precision_at_thr": prec, "coverage_at_thr": cover, "thr_own": None if math.isinf(own) else round(own, 4), "yoked_cover": self.cover,
                     "by_k": {name: {"n": int(m.sum())} | {k: round(float(v[m].mean()), 4) if m.any() else None for k, v in hit.items()} for name, m in (("1", ~multi), ("2-3", multi))}}
         self.checks.append(out)
         self.sync()
         return out
+
+    def match(self, cover):
+        k = int(round(float(cover or 0.0) * len(self.ho)))
+        return float(self.ho[k - 1]) if k >= 1 else math.inf
+
+    def yoke(self, cover):
+        self.cover = float(cover or 0.0)
+        self.thr = self.match(self.cover)
 
     @torch.no_grad()
     def infer(self, tok, cids):
@@ -203,7 +216,7 @@ class Pointer:
         return locate(p)
 
     def state(self):
-        out = {"open": self.open, "thr": self.thr, "checks": self.checks, "steps": self.steps}
+        out = {"open": self.open, "thr": self.thr, "cover": self.cover, "checks": self.checks, "steps": self.steps}
         if self.nets is None:
             with self.lock:
                 return out | {"live": {k: v.detach().cpu().clone() for k, v in self.net.state_dict().items()}}
