@@ -44,7 +44,7 @@ def test_held_pad_duration_uses_next_actual_boundary(tmp_path):
     assert h.read(4, 165, 3)["segments"] == []
 
 
-@pytest.mark.parametrize("fault", ["missing", "partial", "sequence", "time", "capture", "ack", "version", "buttons"])
+@pytest.mark.parametrize("fault", ["missing", "partial", "sequence", "time", "capture", "ack", "version", "buttons", "jump", "zero", "held_pad", "held_sent"])
 def test_corruption_cannot_attest_complete_history(tmp_path, fault):
     rs = records()
     if fault == "missing":
@@ -55,6 +55,14 @@ def test_corruption_cannot_attest_complete_history(tmp_path, fault):
         rs[2] = (3, 3, 44, 75, 40, 0)
     if fault == "buttons":
         rs[2] = (3, 3, 70, 75, 50, 1)
+    if fault == "jump":
+        rs[1] = (2, 3, 40, 45, 20, 0x8000)
+    if fault == "zero":
+        rs[0] = (1, 0, 10, 15, 1, 0)
+    if fault == "held_pad":
+        rs[2] = (3, 2, 70, 75, 20, 0)
+    if fault == "held_sent":
+        rs[2] = (3, 2, 70, 75, 30, 0x8000)
     path = tmp_path / "boot.rt6"
     h = write(path, rs)
     if fault == "partial":

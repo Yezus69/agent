@@ -32,6 +32,10 @@ class History:
                 if buttons & ~sum(self.masks):
                     raise ValueError("unknown executed button")
                 pad = [self.sticks.index((sx, sy))] + [int(bool(buttons & mask)) for mask in self.masks]
+                if (prior is None and seq != 1) or (prior is not None and seq not in (prior["seq"], prior["seq"] + 1)):
+                    raise ValueError("noncontiguous executed action sequence")
+                if prior is not None and seq == prior["seq"] and (pad != prior["pad"] or sent != prior["client_ns"]):
+                    raise ValueError("held action changed without a new sequence")
                 prior = dict(frame=index, seq=seq, applied_ns=start, capture_ns=end, client_ns=sent, pad=pad)
                 records.append(prior)
             latest = records[-1]
