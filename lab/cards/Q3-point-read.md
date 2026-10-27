@@ -11,7 +11,7 @@ base_rate: R073 had about 64 exits per water body-hour and target-like swim/exit
 base_rate_source: R073
 effect: Target completion +0.08 and exits per water body-hour +25 percent against both parent and twin. This is a limited frozen diagnostic, not Q3 ratification or a B1 pass.
 max_hours: 2
-codex_budget_pct: 20
+codex_budget_pct: 8
 arms:
   - name: frozen
     baseline: q3_body_parent
@@ -23,7 +23,7 @@ arms:
   - name: control
     what: Final shuffled checkpoint with its saved deployed gate/threshold, same notebook and read conditions as parent.
 p_success: 0.25
-stop: Two 40-minute windows completed, any broken instrument or constraint breach, or the original Q3-point-learn absolute Codex cap. No additional Codex allocation is opened. Do not start unless at least five points remain at the original cap and final/middle checkpoints exist. No training runs concurrently.
+stop: Two 40-minute windows completed, any broken instrument or constraint breach, or the original Q3-point-learn absolute Codex cap plus the owner's eight additional evaluation points. Training's cap stays unchanged. Do not start unless at least five points remain at the evaluation cap and final/middle checkpoints exist. No training runs concurrently.
 command: |
   set -e
   TRAIN=/home/yezus/agent/runs/lab/Q3-point-learn/20261027-043820
@@ -34,9 +34,9 @@ command: |
   test -f "$TRAIN/twin/body/final.pt"
   test -f "$TRAIN/learn/body/ckpt_05.pt"
   ~/venvs/gpu/bin/python -c 'import torch; from pathlib import Path; p=Path("/home/yezus/agent/runs/lab/Q3-point-learn/20261027-043820"); rows=[(p/"learn/body/ckpt_05.pt",45000,45600),(p/"learn/body/final.pt",89990,90600),(p/"twin/body/final.pt",89990,90600)]; checks=[(str(f),torch.load(f,map_location="cpu",weights_only=False)["t"],lo,hi) for f,lo,hi in rows]; print(checks); assert all(lo <= t < hi for _,t,lo,hi in checks), "checkpoint exposure differs from the registered 75/150-minute points"'
-  CAP=$(~/venvs/gpu/bin/python -c 'import json; from pathlib import Path; from couch.agent.s2 import S2; r=json.loads(Path("/home/yezus/agent/runs/lab/Q3-point-learn/20261027-043820/learn/body/meter.jsonl").read_text().splitlines()[0]); s=S2(model="gpt-6.1-terra"); left=r["cap"]-s.weekly; s.close(); assert left >= 5, "frozen reads need five remaining points within the original cap"; print(r["cap"])')
+  CAP=$(~/venvs/gpu/bin/python -c 'import json; from pathlib import Path; from couch.agent.s2 import S2; r=json.loads(Path("/home/yezus/agent/runs/lab/Q3-point-learn/20261027-043820/learn/body/meter.jsonl").read_text().splitlines()[0]); s=S2(model="gpt-6.1-terra"); cap=r["cap"]+8; left=cap-s.weekly; s.close(); assert left >= 5, "frozen reads need five remaining points within the approved evaluation cap"; print(cap)')
   export BODY_CAP=$CAP
-  A="--learner-module couch.agent.body --goals think --notebook $N --points 20 --lives $L --frozen 1 --resume 0 --point 0 --judge none --sol-audit 0 --film 4 --gpus 2 --envs 8 --minutes 40 --rt 1 --seed 39001 --xp 0.05,0.05"
+  A="--learner-module couch.agent.body --goals think --notebook $N --points 8 --lives $L --frozen 1 --resume 0 --point 0 --judge none --sol-audit 0 --film 4 --gpus 2 --envs 8 --minutes 40 --rt 1 --seed 39001 --xp 0.05,0.05"
   ~/venvs/gpu/bin/python scripts/drive.py --run ../parent --learner "$P" $A --device cuda:0 > ../parent.log 2>&1 &
   FIRST=$!
   ~/venvs/gpu/bin/python scripts/drive.py --run ../middle --learner "$TRAIN/learn/body/ckpt_05.pt" $A --device cuda:1 > ../middle.log 2>&1 &
@@ -55,6 +55,8 @@ command: |
 ---
 
 The original learning card requires frozen real-time reads after training. This card makes that comparison concrete before the training result is known. All four controllers use the R066 notebook to isolate weight learning. Shared skill memory, notes and assignments stay frozen; only each body's recent decisions change. Programs are off throughout, so no thinker-authored controller contributes. This does not test the separate contribution of the learned notebook or pass a rung.
+
+Owner's budget amendment in this Codex chat, 2026-10-27: "Allow up to 8 extra evaluation points" in response to the explicit request to reserve them solely for this frozen comparison after training. This raises only the evaluation ceiling from 45 to 53; the running training card remains at 45. Any unspent portion of the original allocation remains available. This is a resource choice, not a charter or protected-question change.
 
 Eight bodies for 40 minutes give 5.33 body-hours per arm. At 60 percent water exposure and 64 exits per water body-hour, expect about 205 exits per arm. A 25 percent difference is only roughly 2.4 unclustered standard errors, before body clustering; target completions can also be underpowered. Report body-clustered intervals and treat this read as a diagnostic; do not convert a favorable point estimate into a supported learning claim. Full Q3-sized reads remain necessary for B1.
 
