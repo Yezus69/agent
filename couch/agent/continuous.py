@@ -323,8 +323,10 @@ class Online:
                                      None if state is None else state.get("motion"), shuffle)
 
     def observe_motion(self, t, images, previous, staged, first):
-        if self.learn:
-            intervals = self.stream.intervals if self.stream.ack_tick == t - 1 else None
+        intervals = self.stream.intervals if self.stream.ack_tick == t - 1 else None
+        if self.motion.control is not None:
+            self.motion.sense(t, images, previous, staged, first, intervals)
+        elif self.learn:
             self.motion.observe(t, images, previous, staged, first, intervals)
 
     def enqueue(self, row):

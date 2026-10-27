@@ -1,5 +1,6 @@
 import collections
 import copy
+import threading
 
 import cv2
 import numpy as np
@@ -118,16 +119,60 @@ class Online:
         self.queue, self.batch = collections.deque(), []
         self.rng = np.random.default_rng(641330)
         self.goals, self.trace = {}, None
+        self.lock = threading.RLock()
+        self.rows = collections.deque()
+        self.control, self.report, self.learning = None, None, False
         if state is not None:
             self.model = Linear.restore(state["model"])
             self.batch = copy.deepcopy(state["batch"])
             self.rng.bit_generator.state = copy.deepcopy(state["rng"])
             self.goals = copy.deepcopy(state["goals"])
             self.trace = copy.deepcopy(state["trace"])
+            self.control = copy.deepcopy(state.get("control"))
             if archive is None:
                 self.data = copy.deepcopy(state["data"])
         self.published = self.model.weight.copy()
+        self.version = (self.published, self.model.seen)
         self.stream = Stream(factors, n, self.add, segments)
+
+    def enable(self, bank=None, seed=0, learn=False, report=None):
+        if self.control is None or not learn:
+            if bank is None:
+                if self.control is None:
+                    raise ValueError("motion control needs remembered own-motion goals")
+                bank = self.control["bank"]
+            bank = np.asarray(bank, np.float32)
+            if bank.ndim != 2 or bank.shape[1] != 70 or not len(bank) or not np.isfinite(bank).all():
+                raise ValueError("invalid remembered motion goals")
+            self.control = {"bank": bank.copy(), "seed": int(seed), "rng": {}, "active": {}}
+        elif bank is not None and not np.array_equal(bank, self.control["bank"]):
+            raise ValueError("continuing motion goal repertoire changed")
+        self.learning, self.report = learn, report
+        self.stream.emit = self.emit
+
+    def emit(self, row):
+        if self.learning:
+            self.rows.append(row)
+        if self.report is not None and row["horizon"] == 1.:
+            self.report("motion_outcomes.jsonl", {k: v.tolist() if isinstance(v, np.ndarray) else v for k, v in row.items()
+                if k in ("body", "t", "end_tick", "target", "elapsed", "horizon")})
+
+    def sense(self, *event):
+        with self.lock:
+            self.stream.observe(*event)
+
+    def target(self, body, tick):
+        active = self.control["active"].get(body)
+        if active is None or tick // 30 != active["start"] // 30:
+            rng = np.random.default_rng(self.control["seed"] + 104729 * body)
+            if body in self.control["rng"]:
+                rng.bit_generator.state = self.control["rng"][body]
+            index = int(rng.integers(len(self.control["bank"])))
+            self.control["rng"][body] = copy.deepcopy(rng.bit_generator.state)
+            active = {"start": tick - tick % 30, "index": index}
+            self.control["active"][body] = active
+        self.goals[body] = self.control["bank"][active["index"]].copy()
+        return active
 
     def observe(self, *event):
         if len(self.queue) >= 4096:
@@ -152,6 +197,7 @@ class Online:
         before = x[:1] @ self.model.weight
         self.model.add(x, y)
         self.published = self.model.weight.copy()
+        self.version = (self.published, self.model.seen)
         self.trace = {"body": batch[0]["body"], "t": batch[0]["t"], "end_tick": batch[0]["end_tick"],
                       "rows": len(self.data), "seen": self.model.seen, "action_order": order.tolist(),
                       "before": before[0].tolist(), "after": (x[:1] @ self.model.weight)[0].tolist()}
@@ -160,6 +206,8 @@ class Online:
         before = self.model.seen
         while self.queue:
             self.stream.observe(*self.queue.popleft())
+        while self.rows:
+            self.add(self.rows.popleft())
         return self.model.seen != before
 
     def choose(self, body, tick, candidates):
@@ -168,12 +216,35 @@ class Online:
             return None
         _, flows, known = current
         c = context(flows, known, 1., self.factors)
-        a = np.asarray([actions(p[:9], np.full(min(9, len(p)), .1), self.factors) for p in candidates])
-        prediction = flows[-1] + c @ self.published[:len(c)] + a @ self.published[len(c):]
-        return int(((prediction - self.goals[body]) ** 2).mean(1).argmin())
+        hot = onehot(np.asarray(candidates)[:, :9], self.factors)
+        a = np.concatenate([hot.mean(1), (hot * np.linspace(-1, 1, hot.shape[1])[None, :, None]).mean(1)], 1)
+        weights, self.choice_seen = self.version
+        prediction = flows[-1] + c @ weights[:len(c)] + a @ weights[len(c):]
+        self.costs = ((prediction - self.goals[body]) ** 2).mean(1)
+        return int(self.costs.argmin())
+
+    def steer(self, body, tick, candidates, explore=0., rng=None):
+        with self.lock:
+            active = self.target(body, tick)
+            choice = self.choose(body, tick, candidates)
+            greedy = choice
+            randomized = bool(choice is not None and explore and rng.random() < explore)
+            if randomized:
+                choice = int(rng.integers(len(candidates)))
+            if choice is not None and self.report is not None:
+                self.report("motion_choices.jsonl", {"t": tick, "body": body, "goal_id": active["index"],
+                    "goal": self.goals[body].tolist(), "goal_start": active["start"], "choice": choice,
+                    "costs": self.costs.tolist(), "greedy": greedy, "randomized": randomized,
+                    "staged": self.stream.current[body][2][-1].tolist(),
+                    "pad": candidates[choice, 0].tolist(), "candidates": candidates[:, :9].tolist(), "seen": self.choice_seen})
+            return choice
 
     def state(self):
         self.update()
+        with self.lock:
+            control = copy.deepcopy(self.control)
+            goals = copy.deepcopy(self.goals)
         return {"model": self.model.state(), "data": self.data.state() if hasattr(self.data, "state") else copy.deepcopy(self.data),
-                "batch": copy.deepcopy(self.batch), "rng": copy.deepcopy(self.rng.bit_generator.state), "goals": copy.deepcopy(self.goals),
-                "trace": copy.deepcopy(self.trace), "boundary_censored": sum(map(len, self.stream.pending))}
+                "batch": copy.deepcopy(self.batch), "rng": copy.deepcopy(self.rng.bit_generator.state),
+                "trace": copy.deepcopy(self.trace), "control": control, "goals": goals,
+                "boundary_censored": sum(map(len, self.stream.pending))}

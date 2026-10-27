@@ -424,6 +424,8 @@ class Body(hands.Hands):
     def enable_consequence(self, state=None):
         self.consequence = continuous.Online(self.dyn, self.n, self.dev, self.tdev, self.learn, state=state, shuffle=self.shuffle,
                                             archive=self.dir / "consequence" if self.dir is not None else None)
+        if self.consequence.motion.control is not None:
+            self.consequence.motion.enable(learn=self.learn, report=self.log)
 
     def acknowledge_intervals(self, tick, intervals):
         if self.consequence is not None:
@@ -480,10 +482,11 @@ class Body(hands.Hands):
         if self.cold:
             first, self.cold = torch.ones(self.n, device=self.dev, dtype=torch.bool), False
         out = super().observe(tok, thumb, hud, pad, first)
-        if self.consequence is not None and self.learn:
+        if self.consequence is not None:
             previous = self.ph[np.array([self.t - 2, self.t - 1]) % PH].transpose(1, 0, 2)
             self.consequence.observe_motion(self.t, thumb.cpu().numpy(), previous, self.next, self.reset)
-            self.consequence.stream.observe(self.t, self.tok3.cpu().numpy(), previous, self.foot3.cpu().numpy(), self.reset)
+            if self.learn:
+                self.consequence.stream.observe(self.t, self.tok3.cpu().numpy(), previous, self.foot3.cpu().numpy(), self.reset)
         if pad is not None:
             actual = pad.detach().cpu().numpy() if torch.is_tensor(pad) else np.asarray(pad)
             self.last = np.where(np.asarray(first.cpu() if torch.is_tensor(first) else first)[:, None], self.rest, actual).copy()
@@ -718,10 +721,13 @@ class Body(hands.Hands):
         new = gen.copy()
         run = (t - self.buf_t > 0) & (t - self.buf_t < EVERY)
         new[run] = self.buf[run, t - self.buf_t[run]]
-        self.replan(t, prev, new)
-        due = [i for i in range(n) if (t - i) % EVERY == 0 and self.drun[i] == 0]
-        if due:
-            self.decide(due, t, prev, new)
+        if self.consequence is not None and self.consequence.motion.control is not None:
+            self.motion_decide(t, new, gen)
+        else:
+            self.replan(t, prev, new)
+            due = [i for i in range(n) if (t - i) % EVERY == 0 and self.drun[i] == 0]
+            if due:
+                self.decide(due, t, prev, new)
         self.counts["steer_exec"] += int((self.closed & (t - self.buf_t < self.rp)).sum())
         self.label(t)
         if self.th is not None and not self.th.capped:
@@ -733,6 +739,16 @@ class Body(hands.Hands):
         self.counts["ticks"] += n
         self.last, self.next, self.t = sent, new, t + 1
         return Point(torch.as_tensor(sent, device=self.dev), torch.zeros(n, device=self.dev))
+
+    def motion_decide(self, tick, new, fallback):
+        candidates = self.chunks.gseq(self.n, K, self.dev).cpu().numpy()
+        candidates[:, 0] = fallback[:, None]
+        for i in range(self.n):
+            choice = self.consequence.motion.steer(i, tick, candidates[i], self.eps[0] if self.learn else 0., self.rng)
+            if choice is not None:
+                new[i] = candidates[i, choice, 0]
+                self.counts["motion_choices"] += 1
+                self.counts["motion_changed"] += int(choice != 0)
 
     def decide(self, idx, t, prev, new):
         dev, B = self.dev, len(idx)
@@ -1412,7 +1428,7 @@ def frozen_manifest(model=MODEL):
 
 
 def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn=True, train_device=None, run=None, brief=None, shuffle=False, hw=(240, 320), buttons=(), camera=(), points=0.0,
-         notebook=None, yoke=None, inflight=CALLS, steer_force=0, xp=None, replan=REPLAN, motor_credit=0, consequence=0, **kw):
+         notebook=None, yoke=None, inflight=CALLS, steer_force=0, xp=None, replan=REPLAN, motor_credit=0, consequence=0, motion_control=0, motion_goals=None, **kw):
     xp = (EPS, EPS_FAIL) if xp is None else tuple(float(v) for v in xp)
     from couch.agent.words import Words
     dev = torch.device(device)
@@ -1501,4 +1517,9 @@ def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn
         b.enable_motor()
     if consequence and b.consequence is None:
         b.enable_consequence()
+    if motion_control:
+        if b.consequence is None:
+            b.enable_consequence()
+        bank = None if not motion_goals else np.load(motion_goals)["targets"]
+        b.consequence.motion.enable(bank, seed=seed, learn=learn, report=b.log)
     return b
