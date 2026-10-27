@@ -87,11 +87,27 @@ def examples(n=8192, shuffle=False):
     return r
 
 
-def make_local():
+def make_local(**kw):
     torch.manual_seed(40)
     dyn = Dyn(FACT).eval()
     model = body.MLP(body.NX, len(body.CONS), hid=32, drop=0)
-    return credit.Learner(model, dyn, len(FACT), "cpu", "cpu", True)
+    return credit.Learner(model, dyn, len(FACT), "cpu", "cpu", True, **kw)
+
+
+def test_small_replay_budget_and_optimizer_continue_exactly():
+    a = make_local(batch=16, replay=4)
+    a.sensor_validated = True
+    a.inbox.extend(examples(64))
+    assert a.update()
+    saved = a.state()
+    b = make_local(state=saved)
+    assert (b.batch, b.replay) == (16, 4)
+    assert a.update() and b.update()
+    equal(a.state(), b.state())
+    count = 2
+    while a.update():
+        count += 1
+    assert count == 16 and a.used == 4 * 64
 
 
 def accuracy(a):

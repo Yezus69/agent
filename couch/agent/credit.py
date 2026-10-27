@@ -101,9 +101,12 @@ class Windows:
 
 
 class Learner:
-    def __init__(self, consequence, dyn, nf, device, train_device, learn, seed=0, state=None):
+    def __init__(self, consequence, dyn, nf, device, train_device, learn, seed=0, state=None, batch=BATCH, replay=2):
         self.dev, self.tdev, self.learn = torch.device(device), torch.device(train_device), learn
         self.dyn, self.nf = dyn, nf
+        self.batch, self.replay = int(batch), int(replay)
+        if self.batch < 1 or self.replay < 1:
+            raise ValueError("motor batch and replay ratio must be positive")
         self.live = Model(consequence).to(self.tdev)
         self.net = copy.deepcopy(self.live).to(self.dev).eval()
         self.opt = torch.optim.AdamW(self.live.parameters(), lr=3e-4, weight_decay=1e-2)
@@ -124,13 +127,13 @@ class Learner:
 
     def update(self):
         self.drain()
-        if not self.learn or not self.sensor_validated or self.size < BATCH or self.used + BATCH > 2 * self.seen:
+        if not self.learn or not self.sensor_validated or self.size < self.batch or self.used + self.batch > self.replay * self.seen:
             return False
         eligible = np.flatnonzero(self.data[:self.size]["body"] % 4 != 3)
-        if len(eligible) < BATCH:
+        if len(eligible) < self.batch:
             return False
-        rows = self.data[eligible[self.rng.integers(len(eligible), size=BATCH)]]
-        self.used += BATCH
+        rows = self.data[eligible[self.rng.integers(len(eligible), size=self.batch)]]
+        self.used += self.batch
         self.live.train()
         loss = 0
         for length in np.unique(rows["length"]):
@@ -138,7 +141,7 @@ class Learner:
             to = lambda x: torch.as_tensor(x.copy(), device=self.tdev, dtype=torch.float32)
             with torch.no_grad():
                 x = features(self.dyn, to(batch["h0"]), torch.as_tensor(batch["pads"].copy(), device=self.tdev, dtype=torch.long)[:, None], int(length))
-            loss = loss + len(batch) / BATCH * F.smooth_l1_loss(self.live(x, to(batch["before"]), int(length))[:, 0], to(batch["after"]))
+            loss = loss + len(batch) / self.batch * F.smooth_l1_loss(self.live(x, to(batch["before"]), int(length))[:, 0], to(batch["after"]))
         self.opt.zero_grad()
         loss.backward()
         self.opt.step()
@@ -156,6 +159,7 @@ class Learner:
         self.drain()
         cpu = lambda net: {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
         out = {"version": VERSION, "net": cpu(self.net), "live": cpu(self.live), "enabled": self.enabled, "sensor_validated": self.sensor_validated,
+               "batch": self.batch, "replay": self.replay,
                "steps": self.steps, "loss": self.loss, "boundary_censored": len(self.windows.pending)}
         if full:
             out["resume"] = {"data": self.data[:self.size].copy(), "seen": self.seen, "used": self.used,
@@ -165,6 +169,9 @@ class Learner:
     def restore(self, state):
         if state["version"] != VERSION:
             raise ValueError("incompatible motor credit checkpoint")
+        self.batch, self.replay = int(state.get("batch", BATCH)), int(state.get("replay", 2))
+        if self.batch < 1 or self.replay < 1:
+            raise ValueError("invalid saved motor batch or replay ratio")
         self.net.load_state_dict(state["net"])
         self.live.load_state_dict(state["live"])
         self.enabled, self.sensor_validated, self.steps, self.loss = state["enabled"], state["sensor_validated"], state["steps"], state["loss"]
