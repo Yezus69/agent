@@ -16,7 +16,7 @@ p_success: 0.85
 stop: All specified checks complete, any failed assertion, or 30 minutes. CPU only, one numerical thread, no game, no thinker calls and no latency benchmark alongside live play.
 command: |
   export CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
-  ~/venvs/gpu/bin/python -m pytest -q couch/tests/test_body_causality.py couch/tests/test_body_resume.py couch/tests/test_body.py couch/tests/test_point.py -k 'not test_no_tick_waits_for_a_thinker_or_an_encoder_that_take_seconds' --basetemp=../pytest --junitxml=../tests.xml > ../tests.log 2>&1
+  ~/venvs/gpu/bin/python -m pytest -xq couch/tests/test_body_causality.py couch/tests/test_body_resume.py couch/tests/test_body.py couch/tests/test_point.py -k 'not test_no_tick_waits_for_a_thinker_or_an_encoder_that_take_seconds and not test_the_pad_loop_never_waits_for_pointer_training' --basetemp=../pytest --junitxml=../tests.xml > ../tests.log 2>&1
 ---
 
 At decision tick t, Body queues the chosen chunk for t+1. Its replay exe[j] is the pad sent at t+1+j. The outcome frame at t+h is observed before the pad at t+h is sent. Therefore only exe[:h-1] may enter that outcome's feature: 9 pads for the 10-tick outputs, 19 for the 20-tick outputs. The initial latent already includes the staged pad at t. This is a bound on future information, not proof of causal action credit: within-window reactive actions and aggregate outcomes still require randomized-experiment controls.

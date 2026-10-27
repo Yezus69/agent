@@ -101,7 +101,7 @@ def test_training_heldout_and_candidate_scores_share_the_temporal_boundary(tmp_p
         captured = []
         handles.append(a.live.C.register_forward_pre_hook(lambda module, args: captured.append(args[0].detach().clone())))
         assert a.update()
-        x = captured[-1]
+        x = captured[0]
         torch.testing.assert_close(x[:, 0], x[:1, 0].expand_as(x[:, 0]), rtol=0, atol=0)
         assert (x[:, 1] - x[:1, 1]).abs().max() > 1e-3
         a.live.C = body.MLP(body.NX, len(body.CONS), zero=False).eval()
