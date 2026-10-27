@@ -837,6 +837,7 @@ class Body(hands.Hands):
                                          "conf": round(float(mass[j]), 4), "goal": [round(float(v), 1) for v in self.sg[i]], "on": bool(self.son[i])})
         self.counts["steer_ticks"] += int(self.son.sum())
 
+    @torch.no_grad()
     def replan(self, t, prev, new):
         rp = [i for i in range(self.n) if self.closed[i] and self.son[i] and self.rp <= t - self.buf_t[i] < EVERY and (t - i) % EVERY != 0]
         if not rp:

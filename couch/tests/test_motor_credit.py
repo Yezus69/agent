@@ -107,7 +107,7 @@ def accuracy(a):
     return float(torch.where(q.max(1).values - q.min(1).values > 0.5, correct, 0.5).mean())
 
 
-def test_visual_consequence_update_changes_choices_and_action_shuffle_fails():
+def test_visual_consequence_update_changes_choices_and_action_shuffle_fails(record_property):
     values = []
     for shuffled in (False, True):
         a = make_local()
@@ -119,7 +119,10 @@ def test_visual_consequence_update_changes_choices_and_action_shuffle_fails():
             pass
         a.net = copy.deepcopy(a.live).eval()
         values.append(accuracy(a))
+        record_property("shuffled_accuracy" if shuffled else "learned_accuracy", values[-1])
+        record_property("shuffled_updates" if shuffled else "learned_updates", a.steps)
         assert a.steps > 0 and frozen == 0.5
+    record_property("frozen_accuracy", frozen)
     assert values[0] >= 0.95 and values[1] <= 0.6, values
 
 
