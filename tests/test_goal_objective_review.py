@@ -173,3 +173,18 @@ def test_actual_boundary_resolution_does_not_require_scene_novelty_in_goal_mode(
     if goal_mode:
         assert actor.goal_control.offered([s]) == [s]
         assert not actor.goal_control.selector.rows
+
+
+def test_frozen_selector_cannot_fit_even_a_pending_objective(actor):
+    s = attempt(actor)
+    s["grade"] = grade()
+    actor.settle(s)
+    state = actor.goal_control.selector.state()
+    frozen = goals.Selector(999, learn=False)
+    frozen.restore(state)
+    assert frozen.update() is False
+    assert frozen.update(force=True) is False
+    assert frozen.seen == 0 and frozen.pending == [0]
+    np.testing.assert_array_equal(frozen.weights, state["weights"])
+    np.testing.assert_array_equal(frozen.a, state["a"])
+    np.testing.assert_array_equal(frozen.b, state["b"])
