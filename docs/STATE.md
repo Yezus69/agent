@@ -15,12 +15,21 @@ The biological-learning synthesis and reuse audit are in `docs/BIOLOGICAL_LEARNI
 - Its 30-minute instrument window passed (`first_window.json`): observation hashes 532/532 and 814/814; recorded pads
   match sent pads in 15,403 and 15,417 sequences. Eight planned-chunk interruptions per arm all cross the t17999 restart.
   Per-minute frame-to-pad p99 <=29.6/31.94 ms; 471/556 body updates and 236/359 pointer updates; meter 28.
-- Early training diagnostics (`curves_30.json`), NOT a gameplay verdict: learn pointer hit 0.458 vs label-shuffled 0.080
-  and phrase-shuffled 0.221 on 312 held-out labels. Target-step done share 0.212 ->0.327 vs twin 0.139 ->0.163;
-  water exits/body-hour 86.9 ->79.6 vs 63.4 ->89.0. Film inspected: absent targets still get confident false locations.
-- `Q3-point-read` is prepared, not launched: frozen parent, 75-minute learn, final learn and final twin, 8x40 minutes each,
-  real-time, new seeds, common immutable R066 notebook. Uses the same absolute cap; needs >=5 points remaining. Limited
-  diagnostic power; never a B1 pass. `q3_body_parent` registers the unchanged R066 parent; every older baseline remains.
+- First-hour training diagnostics (`curves_60.json`), NOT a gameplay verdict: water exits 427/4.484 water body-h
+  versus 277/4.328 (about 95.2 versus 64.0/hour); target grades yes 180/619 versus 157/1154. Missing grades differ sharply
+  between arms (at minute 51, 58% versus 87% of target steps graded). Inspected film includes confidently misplaced absent targets.
+- `Q3-point-read` is QUEUED behind training: parent, 75-minute learn, final learn and final twin, 8x40 minutes each,
+  real-time/new seeds/common immutable R066 notebook; then parent/final thinker-off 8x20 minutes each. Off policies share
+  parent Dyn/reflex by construction, so that pair checks retention/identity, not autonomous learned control.
+- Owner approved "Allow up to 8 extra evaluation points" in this Codex chat. Evaluation cap 53; training stays at 45.
+  Read card has the exact quote and scope. Expected read completion about 08:50 Chicago, then film inspection and verdict.
+- Queue PID 2093513: the training run's `continue_eval.py`; live state `evaluation_queue.json`, history/log beside it.
+  It waits for this exact training run, checks source against `69bafdd`, then uses `lab.py launch Q3-point-read`.
+  Training stop: p99>=50 ms, crash or its 3-hour deadline. Read stop from minute 2: capture/fleet p99>=100 ms, held
+  boundaries>1% per minute, missing counters, traceback, or 2-hour deadline. Eight guard fixtures passed. It rescans final
+  logs and requires all six completed outputs plus full telemetry. Final status is pending film review/verdict, never auto-SP.
+- Frozen reads remain limited diagnostics: low power and parent/middle versus final timing confounded with thinker service.
+  `q3_body_parent` registers unchanged R066; older baselines remain. No B1 claim from this read.
 
 ## Active body and recent repairs
 
@@ -37,7 +46,8 @@ The biological-learning synthesis and reuse audit are in `docs/BIOLOGICAL_LEARNI
   Nine checks passed, including another body's unchanged prompt and mutable-training controls. All frozen reads need this fix.
 - These repairs are later commits than the running learning snapshot. Its consequence scores remain diagnostic; do not claim
   they demonstrate causal motor learning. The repairs have not been silently inserted into its run.
-- `scripts/senses.py` can inspect saved open-episode films; `pointsheet.py --until T` bounds a sheet to completed exposure.
+- Films support saved open episodes and `pointsheet.py --until T`. R083/R084 scorer checks pass (6 tests on final run):
+  requested arms, exact body exposure, clustered intervals, missing grades, missing/empty data rejection, final metadata ticks.
 
 ## Prior Q3 evidence and reused components
 
