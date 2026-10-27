@@ -56,12 +56,13 @@ def main():
     p.add_argument("--k", type=int, default=12)
     p.add_argument("--filmed", type=int, default=4)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--until", type=int)
     a = p.parse_args()
     run, out = Path(a.run), Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     b = run / "body"
-    ans = {r["did"]: r for r in rows(b / "things.jsonl") if r.get("kind") == "answer"}
-    st = [r for r in rows(b / "steer.jsonl") if r["body"] < a.filmed and r.get("did") in ans]
+    ans = {r["did"]: r for r in rows(b / "things.jsonl") if r.get("kind") == "answer" and (a.until is None or r["t"] < a.until)}
+    st = [r for r in rows(b / "steer.jsonl") if r["body"] < a.filmed and r.get("did") in ans and (a.until is None or r["t"] < a.until)]
     rng, cache = np.random.default_rng(a.seed), {}
     on = [r for r in st if r["on"]]
     pool = on if len(on) >= a.k else st
