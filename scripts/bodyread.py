@@ -260,7 +260,7 @@ def plot(out, path):
               ("room_passes_per_visit", "castle -> painting room passes per visit (evaluator)", "windows"), ("deaths_per_min", "deaths per body-minute alive", "windows"),
               ("moat_median_s_to_exit", "median s to exit the moat (evaluator)", "windows")]
     for a, (k, title, src) in zip(ax.flat, panels):
-        for name, color in (("parent", "#555555"), ("middle", "#2ca02c"), ("learn", "#1f77b4"), ("twin", "#d62728")):
+        for name, color in (("parent", "#555555"), ("middle", "#2ca02c"), ("learn", "#1f77b4"), ("twin", "#d62728"), ("parent_off", "#8c564b"), ("learn_off", "#9467bd")):
             if name not in out:
                 continue
             W = out[name].get(src) or []

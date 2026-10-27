@@ -6,7 +6,7 @@ author: codex
 charter: e33685e62074
 hypothesis: The pointer experiment's frozen final controller retains any gameplay advantage over its frozen parent and shuffled twin on new seeds, with the same time-zero notebook and no shared-memory learning during evaluation.
 falsifier: Final learn does not beat both parent and twin on target-step completion and exits per water body-hour, the middle checkpoint does not support an increasing curve, earlier castle/room access deteriorates, an evaluation state changes, or the real-time controller fails H5. Inadequate exposure or exhausted shared budget yields no supported gameplay claim.
-primary: Target steps completed per graded target step and exits per water body-hour for frozen parent, learn at 75 minutes, learn at 150 minutes and final twin; per-body denominators, room passes per visit, deaths per minute alive, thinker latency and frame-to-pad latency alongside them.
+primary: Target steps completed per graded target step and exits per water body-hour for frozen parent, learn at 75 minutes, learn at 150 minutes and final twin; per-body denominators, room passes per visit, deaths per minute alive, thinker latency and frame-to-pad latency alongside them. Shorter parent/final reads with the thinker off report autonomous water exits and retention; target-step completion is undefined without assigned steps.
 base_rate: R073 had about 64 exits per water body-hour and target-like swim/exit steps completed around 0.10-0.13. This read tests the already declared Q3-point-learn effects on new play.
 base_rate_source: R073
 effect: Target completion +0.08 and exits per water body-hour +25 percent against both parent and twin. This is a limited frozen diagnostic, not Q3 ratification or a B1 pass.
@@ -22,8 +22,12 @@ arms:
     what: Final learning checkpoint, same notebook and read conditions as parent.
   - name: control
     what: Final shuffled checkpoint with its saved deployed gate/threshold, same notebook and read conditions as parent.
+  - name: parent_off
+    what: Frozen R066 parent, thinker off via goals reflex, eight new-seed bodies for 20 minutes.
+  - name: learn_off
+    what: Final learning checkpoint, thinker off via goals reflex, same 20-minute conditions as parent_off.
 p_success: 0.25
-stop: Two 40-minute windows completed, any broken instrument or constraint breach, or the original Q3-point-learn absolute Codex cap plus the owner's eight additional evaluation points. Training's cap stays unchanged. Do not start unless at least five points remain at the evaluation cap and final/middle checkpoints exist. No training runs concurrently.
+stop: Two 40-minute thinker-on windows and one 20-minute thinker-off window completed, any broken instrument or constraint breach, or the original Q3-point-learn absolute Codex cap plus the owner's eight additional evaluation points. Training's cap stays unchanged. Do not start unless at least five points remain at the evaluation cap and final/middle checkpoints exist. No training runs concurrently.
 command: |
   set -e
   TRAIN=/home/yezus/agent/runs/lab/Q3-point-learn/20261027-043820
@@ -49,7 +53,14 @@ command: |
   SECOND=$!
   wait "$FIRST"
   wait "$SECOND"
-  ~/venvs/gpu/bin/python scripts/bodyread.py .. --arms parent middle learn twin --clustered --out ../final_comparison.json > ../read.log 2>&1
+  O="--learner-module couch.agent.body --goals reflex --lives $L --frozen 1 --resume 0 --point 0 --judge none --sol-audit 0 --film 4 --gpus 2 --envs 8 --minutes 20 --rt 1 --seed 39002 --xp 0.05,0.05"
+  ~/venvs/gpu/bin/python scripts/drive.py --run ../parent_off --learner "$P" $O --device cuda:0 > ../parent_off.log 2>&1 &
+  FIRST=$!
+  ~/venvs/gpu/bin/python scripts/drive.py --run ../learn_off --learner "$TRAIN/learn/body/final.pt" $O --device cuda:1 > ../learn_off.log 2>&1 &
+  SECOND=$!
+  wait "$FIRST"
+  wait "$SECOND"
+  ~/venvs/gpu/bin/python scripts/bodyread.py .. --arms parent middle learn twin parent_off learn_off --clustered --out ../final_comparison.json > ../read.log 2>&1
   ~/venvs/gpu/bin/python scripts/pointsheet.py ../learn --out ../sheets_learn >> ../read.log 2>&1
   ~/venvs/gpu/bin/python scripts/pointsheet.py ../twin --out ../sheets_twin >> ../read.log 2>&1
 ---
@@ -63,3 +74,5 @@ Eight bodies for 40 minutes give 5.33 body-hours per arm. At 60 percent water ex
 The parent and middle run together, then the final learner and twin run together on swapped controller GPUs, preserving 16 thinker bodies and four calls in flight. Seeds differ from training. No saves are restored or bodies placed. Evaluation telemetry supplies only reported gameplay denominators and outcomes. Read the film before trusting numbers. The horizon repair does not change frozen pad choices; it changes consequence diagnostics only, and the full-length candidate summary is checked unchanged. R079's read-only repair is required for every arm.
 
 The fixed window order confounds parent-to-final differences with changes in thinker service conditions; only final-versus-twin is contemporaneous. Report that limit, per-arm thinker latency, the share of target steps graded and confirmed completions per all target steps alongside the registered graded-step primary. The latter is a missingness sensitivity check, not a rule that ungraded means failed. Checkpoint filenames are insufficient evidence of exposure: the preflight verifies actual saved ticks and refuses incomplete training.
+
+The final 20-minute thinker-off pair costs no external-model points and meets the charter's on/off reporting requirement. Its 2.67 body-hours per arm are a diagnostic of autonomous behavior, not a powered learning claim. The pointer cannot receive new named targets in this condition. Report the off-to-off comparison separately, with zero graded target steps as undefined rather than zero success.
