@@ -316,6 +316,11 @@ class Heads(nn.Module):
         u = self.centre(self.gR(torch.cat([g, hz[:, None]], -1)), self.rbar, train)
         return (self.fR(x) * u[:, None]).sum(-1) / math.sqrt(E)
 
+    def consequences(self, x):
+        early, late = self.C(x).unbind(-2)
+        mask = torch.tensor([name.endswith("10") for name in CONS], device=x.device)
+        return torch.where(mask, early, late)
+
 
 def closs(o, y):
     m = ~torch.isnan(y)
@@ -335,11 +340,15 @@ def summary(futs, factors):
     c = futs[..., 0]
     s = torch.stack([(c % g - g // 2).float() / (g // 2), (c // g - g // 2).float() / (g // 2)], -1)
     x = torch.cat([s, futs[..., 1:].float()], -1)
-    return x.unflatten(-2, (4, x.shape[-2] // 4)).mean(-2).flatten(-2)
+    return torch.stack([part.mean(-2) for part in x.tensor_split(4, dim=-2)], -2).flatten(-2)
 
 
 def feat(dyn, h0, futs):
     return torch.cat([pooled(dyn, h0, futs), summary(futs, dyn.factors)], -1)
+
+
+def consequence_features(dyn, h0, futs):
+    return torch.stack([feat(dyn, h0, futs[..., :end - 1, :]) for end in (10, 20)], -2)
 
 
 def quads(tok):
@@ -937,9 +946,9 @@ class Body(hands.Hands):
             b = self.batch(v, ok)
             h0, exe = to(b["h0"]), to(b["exe"], torch.long)
             with torch.no_grad():
-                xe = feat(self.tdyn, h0, exe[:, None])[:, 0]
+                xe = consequence_features(self.tdyn, h0, exe[:, None])[:, 0]
             for net, lab in ((self.live, b["cons"] if not self.shuffle else self.shuffled(v, ok, "cons", BATCH)), (self.base, self.shuffled(v, ok, "cons", BATCH))):
-                l = closs(net.C(xe), to(lab))
+                l = closs(net.consequences(xe), to(lab))
                 losses["C" + ("" if net is self.live else "_base")] = float(l.detach())
                 total = total + l
         v, ok = self.pool(lambda v: v["xp"] & v["gmask"].any(1))
@@ -1007,7 +1016,7 @@ class Body(hands.Hands):
         mu, L, Z = np.nanmean(tr["cons"], 0), 0.0, 0.0
         for b in (ho[s:s + 256] for s in range(0, len(ho), 256)):
             y = to(b["cons"])
-            L += float(closs(net.C(feat(self.tdyn, to(b["h0"]), to(b["exe"], torch.long)[:, None])[:, 0]), y)) * len(b)
+            L += float(closs(net.consequences(consequence_features(self.tdyn, to(b["h0"]), to(b["exe"], torch.long)[:, None])[:, 0]), y)) * len(b)
             Z += float(closs(const(mu, len(b), dev), y)) * len(b)
         out["C"] = (L / len(ho), Z / len(ho))
         r = ho[ho["xp"] & ho["gmask"][:, 1]]
@@ -1043,7 +1052,7 @@ class Body(hands.Hands):
             x = feat(self.tdyn, h0, futs)
             c = self.words.vectors(np.maximum(b["c"], 0).tolist()).to(dev) if self.words is not None and len(self.words.texts) else torch.zeros(len(b), NC, device=dev)
             out["q"].append(net.q(x, c).cpu().numpy())
-            out["air"].append(net.C(x)[..., CONS.index("air10")].cpu().numpy())
+            out["air"].append(net.consequences(consequence_features(self.tdyn, h0, futs))[..., CONS.index("air10")].cpu().numpy())
             out["r"].append(net.r(x, to(b["goals"][:, 1]), torch.full((len(b),), 0.25, device=dev)).cpu().numpy())
         return {k: np.concatenate(v) if v else np.zeros((0, K)) for k, v in out.items()}
 
