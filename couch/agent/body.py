@@ -556,7 +556,7 @@ class Body(hands.Hands):
             y, at = WORKED[g["worked"]], int(min(s["end"], max(s["start"], g["ask"] - round(g["at_s"] * 10))))
         else:
             return
-        if self.th is not None:
+        if self.th is not None and not self.th.read:
             self.th.skills.event(s["do"], g["worked"] if own not in ("died", "arrival") else ("yes" if y == 1.0 else "no"), (at - s["start"]) / 10)
         self.close_step(s, (y, at, g.get("d", -1) if g is not None else -1))
 
