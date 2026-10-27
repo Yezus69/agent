@@ -19,8 +19,18 @@ Coordinates use the ORIGINAL frame dimensions below, not a displayed resize.
 """
 
 
-def prompt(brief, target, ticks, width, height, region=False):
-    return (REGION_PROMPT if region else PROMPT) + f"\nOriginal dimensions: {width}x{height}. Sample ticks at 10 Hz: {list(map(int, ticks))}.\nTarget phrase: {target}\nBrief:\n{brief}"
+REFERENCE_PROMPT = """You are the local visual consequence sense of a continuing game agent. These are exact samples from its own play in chronological order. Use only visible evidence and the supplied brief; do not recommend actions or infer game internals.
+Identify the visible controlled body's tight box in each frame, excluding shadows, trails and held objects. Use the visible body in all poses, never a projected contact location. Return null for an obscured or indistinct body.
+Choose one distinctive stationary physical scene landmark visible in the FIRST frame, such as a local corner or texture junction, and match that SAME physical point through the remaining frames. It may be anywhere in the scene; it is a measurement reference, not a navigation goal. Do not use the HUD, the controlled body, its shadow, or an animated/deforming feature. Prefer a point whose identity and localization are unambiguous. Do not move to another point if it leaves view. If no reliable shared reference exists or a cut occurs, set valid=false and return null where unavailable.
+Return JSON: {"reference": "precise visual identity of the fixed landmark", "valid": boolean, "reason": "visible evidence or rejection reason", "frames": [{"index": 0, "body": [left,top,right,bottom] or null, "target": [x,y] or null}, ...]}.
+Coordinates use the ORIGINAL frame dimensions below, not a displayed resize. The output is screen-relative local motion, not physical distance, contact, success, or a replacement goal.
+"""
+
+
+def prompt(brief, target, ticks, width, height, region=False, reference=False):
+    text = REFERENCE_PROMPT if reference else REGION_PROMPT if region else PROMPT
+    goal = "" if reference else f"\nTarget phrase: {target}"
+    return text + f"\nOriginal dimensions: {width}x{height}. Sample ticks at 10 Hz: {list(map(int, ticks))}.{goal}\nBrief:\n{brief}"
 
 
 def region_measure(answer, count, width, height):

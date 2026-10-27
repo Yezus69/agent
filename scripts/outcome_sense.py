@@ -8,7 +8,7 @@ import numpy as np
 import yaml
 from PIL import Image, ImageDraw
 
-from couch.agent.outcome import PROMPT, REGION_PROMPT, measure, prompt, region_measure
+from couch.agent.outcome import PROMPT, REGION_PROMPT, REFERENCE_PROMPT, measure, prompt, region_measure
 from couch.agent.s2 import S2
 from scripts.motor_sense import exact_frames, view
 
@@ -23,6 +23,7 @@ def main():
     p.add_argument("--seed", type=int, default=20261028)
     p.add_argument("--points", type=float, default=1)
     p.add_argument("--region", action="store_true")
+    p.add_argument("--reference", action="store_true")
     a = p.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     source = json.loads((a.source / "sensor.json").read_text())
@@ -58,7 +59,7 @@ def main():
             frames = [images[job["body"], job["t"] + h] for h in horizons]
             kinds = [f"{im.width}x{im.height}" for im in frames]
             frames = [np.asarray(im.resize((320, 240))) for im in frames]
-            answer = s2.ask(prompt(brief, job["target"], [job["t"] + h for h in horizons], 320, 240, a.region), frames, scale=2, key=str(job["row"])).result()
+            answer = s2.ask(prompt(brief, job["target"], [job["t"] + h for h in horizons], 320, 240, a.region, a.reference), frames, scale=2, key=str(job["row"])).result()
             try:
                 measured = (region_measure if a.region else measure)(answer, len(frames), 320, 240)
                 parsed = {k: v.tolist() if isinstance(v, np.ndarray) else v for k, v in measured.items()}
@@ -91,7 +92,7 @@ def main():
             if s2.weekly is None or s2.weekly >= s2.max_weekly:
                 break
         report = {"selected": len(jobs), "completed": len(results), "valid": sum(r["measurement"]["valid"] for r in results),
-                  "prompt_sha256": hashlib.sha256((REGION_PROMPT if a.region else PROMPT).encode()).hexdigest(), "region": a.region, "meter_start": start, "meter_end": s2.weekly,
+                  "prompt_sha256": hashlib.sha256((REFERENCE_PROMPT if a.reference else REGION_PROMPT if a.region else PROMPT).encode()).hexdigest(), "region": a.region, "reference": a.reference, "meter_start": start, "meter_end": s2.weekly,
                   "source": str(a.source), "seed": a.seed, "held": a.held, "stats": s2.stats()}
         (a.out / "report.json").write_text(json.dumps(report, indent=2))
         print(json.dumps(report), flush=True)
