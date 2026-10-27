@@ -106,6 +106,7 @@ def main():
     p.add_argument("--shuffle", action="store_true")
     p.add_argument("--limit", type=int, default=512)
     p.add_argument("--replay", type=int, default=8)
+    p.add_argument("--dynamics", choices=("hold", "ticks"), default="hold")
     a = p.parse_args()
     torch.set_num_threads(1)
     torch.use_deterministic_algorithms(True)
@@ -118,7 +119,7 @@ def main():
     base = torch.load(saved["meta"]["manifest"]["parent_path"], map_location="cpu", weights_only=False)
     dyn = Dyn(factors).eval()
     dyn.load_state_dict(grow(dyn.state_dict(), base["dyn"]))
-    learner = continuous.Learner(dyn, a.device, a.seed, replay=a.replay, shuffle=a.shuffle)
+    learner = continuous.Learner(dyn, a.device, a.seed, replay=a.replay, shuffle=a.shuffle, dynamics=a.dynamics)
     held = [i for i, r in enumerate(rows) if r["body"] % 4 == 3]
     train = [i for i, r in enumerate(rows) if r["body"] % 4 != 3]
     if len(held) < 40 or len(train) < 128:

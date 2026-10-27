@@ -126,12 +126,55 @@ def test_last_executed_button_and_elapsed_time_reach_recurrent_state():
 
 def test_explicit_recurrence_matches_retained_gru_weights():
     torch.manual_seed(780)
-    model = continuous.Model(Dyn(FACTORS).eval())
+    model = continuous.Model(Dyn(FACTORS).eval(), dynamics="hold")
     tok3, prev, foot3, pads, seconds = inputs(2, 1)
     h = model.encode(tok3, prev, foot3)
     expected_gru = model.dyn.gru(onehot(pads, FACTORS), h[None].contiguous())[1][0]
     expected = h + (-torch.expm1(torch.tensor(-1.0))) * (expected_gru - h)
     torch.testing.assert_close(model.advance(h, pads, seconds), expected, rtol=1e-6, atol=1e-7)
+
+
+@pytest.mark.parametrize("ticks", [1, 3, 10])
+def test_elapsed_ticks_compose_the_original_gru_instead_of_saturating_a_single_transition(ticks):
+    torch.manual_seed(783)
+    model = continuous.Model(Dyn(FACTORS).eval(), dynamics="ticks")
+    tok3, prev, foot3, pads, seconds = inputs(2, ticks)
+    pads[1, ticks // 2:, 0] = 24
+    h = model.encode(tok3, prev, foot3)
+    expected = model.dyn.gru(onehot(pads, FACTORS), h[None].contiguous())[1][0]
+    actual = model.advance(h, pads, seconds)
+    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=2e-7)
+    legacy = copy.deepcopy(model)
+    legacy.dynamics = "hold"
+    assert (legacy.advance(h, pads, seconds) - expected).abs().max() > 1e-4
+
+
+def test_fractional_mixed_actions_are_invariant_to_native_segment_partition():
+    torch.manual_seed(784)
+    model = continuous.Model(Dyn(FACTORS).eval(), dynamics="ticks")
+    tok3, prev, foot3, _, _ = inputs(2)
+    h = model.encode(tok3, prev, foot3)
+    a, b, c = torch.zeros(3, len(FACTORS), dtype=torch.long)
+    a[0], b[0], c[0], b[7], c[2] = 12, 4, 24, 1, 1
+    coarse = torch.stack([torch.stack([a, b, c]), torch.stack([c, a, b])])
+    duration = torch.tensor([[.15, .225, .125], [.25, .1, .05]])
+    split = coarse[:, [0, 0, 1, 1, 1, 2, 2]]
+    pieces = torch.tensor([[.04, .11, .05, .075, .1, .025, .1], [.1, .15, .03, .02, .05, .02, .03]])
+    actual = model.advance(h, coarse, duration)
+    torch.testing.assert_close(actual, model.advance(h, split, pieces), rtol=1e-6, atol=2e-7)
+    expected = []
+    for i in range(2):
+        state = h[i:i + 1]
+        for pad, seconds in zip(coarse[i], duration[i]):
+            whole = int(float(seconds) / .1 + 1e-6)
+            for _ in range(whole):
+                state = model.dyn.gru(onehot(pad[None, None], FACTORS), state[None].contiguous())[1][0]
+            fraction = float(seconds) / .1 - whole
+            if fraction > 1e-6:
+                proposal = model.dyn.gru(onehot(pad[None, None], FACTORS), state[None].contiguous())[1][0]
+                state = state + fraction * (proposal - state)
+        expected.append(state[0])
+    torch.testing.assert_close(actual, torch.stack(expected), rtol=1e-6, atol=2e-7)
 
 
 def test_self_observation_loss_updates_encoder_and_recurrence_without_mutating_parent():
@@ -183,6 +226,41 @@ def test_nonempty_optimizer_replay_and_randomness_resume_the_exact_next_update(s
     assert learner.update() and restored.update()
     equal(learner.state(), restored.state())
     assert learner.last_trace["indexes"] == restored.last_trace["indexes"]
+
+
+@pytest.mark.parametrize("mode", ["hold", "ticks"])
+def test_saved_dynamics_override_new_constructor_defaults_without_changing_the_next_update(mode):
+    torch.manual_seed(785)
+    parent = Dyn(FACTORS).eval()
+    learner = continuous.Learner(parent, seed=65, batch=4, replay=4, dynamics=mode)
+    for row in rows():
+        learner.add(row)
+    assert learner.update() and learner.update()
+    state = learner.state()
+    assert state["dynamics"] == mode
+    restored = continuous.Learner(parent, seed=678, state=state, dynamics="ticks" if mode == "hold" else "hold")
+    assert restored.net.dynamics == mode
+    equal(state, restored.state())
+    assert learner.update() and restored.update()
+    equal(learner.state(), restored.state())
+    assert learner.last_trace == restored.last_trace
+
+
+def test_checkpoint_without_dynamics_keeps_the_historical_hold_semantics():
+    torch.manual_seed(786)
+    parent = Dyn(FACTORS).eval()
+    legacy = continuous.Learner(parent, seed=66, batch=4, replay=4, dynamics="hold")
+    for row in rows():
+        legacy.add(row)
+    assert legacy.update() and legacy.update()
+    checkpoint = legacy.state()
+    checkpoint.pop("dynamics")
+    restored = continuous.Learner(parent, seed=999, state=checkpoint)
+    assert restored.net.dynamics == "hold"
+    equal(legacy.state(), restored.state())
+    assert legacy.update() and restored.update()
+    equal(legacy.state(), restored.state())
+    assert legacy.last_trace == restored.last_trace
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda:0"])

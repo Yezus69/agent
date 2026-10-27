@@ -108,8 +108,11 @@ def segments(interval, factors, previous=None):
 
 
 class Model(nn.Module):
-    def __init__(self, dyn):
+    def __init__(self, dyn, dynamics="ticks"):
         super().__init__()
+        if dynamics not in ("hold", "ticks"):
+            raise ValueError("unknown consequence dynamics")
+        self.dynamics = dynamics
         self.dyn = copy.deepcopy(dyn).eval()
         for name, p in self.dyn.named_parameters():
             p.requires_grad_(name.startswith(("enc.", "prev.", "h0.", "gru.")))
@@ -131,16 +134,25 @@ class Model(nn.Module):
         for j in range(pads.shape[1]):
             elapsed = elapsed + seconds[:, j:j + 1]
             finish = torch.ones_like(elapsed, dtype=torch.bool) if j + 1 == pads.shape[1] else ((pads[:, j] != pads[:, j + 1]).any(-1, keepdim=True) | (seconds[:, j + 1:j + 2] == 0))
-            gru = self.dyn.gru
-            ir, iz, inn = F.linear(p[:, j], gru.weight_ih_l0, gru.bias_ih_l0).chunk(3, -1)
-            hr, hz, hn = F.linear(h, gru.weight_hh_l0, gru.bias_hh_l0).chunk(3, -1)
-            proposal = torch.tanh(inn + torch.sigmoid(ir + hr) * hn)
-            update = torch.sigmoid(iz + hz)
-            next_h = (1 - update) * proposal + update * h
-            amount = -torch.expm1(-elapsed / 0.1)
-            h = torch.where(finish, h + amount * (next_h - h), h)
+            if self.dynamics == "hold":
+                amount = -torch.expm1(-elapsed / 0.1)
+                h = torch.where(finish, h + amount * (self.cell(h, p[:, j]) - h), h)
+            else:
+                duration = torch.where(finish, elapsed, 0)
+                count = int(torch.ceil(duration.max() / .1 - 1e-6).item())
+                for step in range(count):
+                    amount = (duration / .1 - step).clamp(0, 1)
+                    h = h + amount * (self.cell(h, p[:, j]) - h)
             elapsed = torch.where(finish, 0, elapsed)
         return h
+
+    def cell(self, h, pad):
+        gru = self.dyn.gru
+        ir, iz, inn = F.linear(pad, gru.weight_ih_l0, gru.bias_ih_l0).chunk(3, -1)
+        hr, hz, hn = F.linear(h, gru.weight_hh_l0, gru.bias_hh_l0).chunk(3, -1)
+        proposal = torch.tanh(inn + torch.sigmoid(ir + hr) * hn)
+        update = torch.sigmoid(iz + hz)
+        return (1 - update) * proposal + update * h
 
     def predict(self, tok3, prev, foot3, pads, seconds):
         h = self.advance(self.encode(tok3, prev, foot3), pads, seconds)
@@ -167,7 +179,7 @@ def batch(rows, device):
 
 
 class Learner:
-    def __init__(self, dyn, device="cpu", seed=0, batch=16, replay=8, shuffle=False, state=None, archive=None):
+    def __init__(self, dyn, device="cpu", seed=0, batch=16, replay=8, shuffle=False, state=None, archive=None, dynamics="ticks"):
         self.device, self.batch, self.replay, self.shuffle = torch.device(device), int(batch), int(replay), bool(shuffle)
         if self.device.type == "cuda":
             torch.use_deterministic_algorithms(True)
@@ -176,7 +188,7 @@ class Learner:
         devices = [self.device.index or 0] if self.device.type == "cuda" else []
         with torch.random.fork_rng(devices=devices):
             torch.manual_seed(seed)
-            self.net = Model(dyn).to(self.device).eval()
+            self.net = Model(dyn, state.get("dynamics", "hold") if state is not None else dynamics).to(self.device).eval()
         self.opt = torch.optim.AdamW([p for p in self.net.parameters() if p.requires_grad], lr=1e-4, weight_decay=1e-2)
         self.rng = np.random.default_rng(seed)
         self.shuffle_rng = np.random.default_rng(seed + 1)
@@ -222,13 +234,17 @@ class Learner:
 
     def state(self):
         cpu = lambda x: {k: v.detach().cpu().clone() for k, v in x.items()}
-        return {"version": 1, "model": cpu(self.net.state_dict()), "optimizer": copy.deepcopy(self.opt.state_dict()),
+        return {"version": 1, "dynamics": self.net.dynamics, "model": cpu(self.net.state_dict()), "optimizer": copy.deepcopy(self.opt.state_dict()),
                 "data": self.data.state() if isinstance(self.data, DiskReplay) else copy.deepcopy(self.data), "rng": copy.deepcopy(self.rng.bit_generator.state), "shuffle_rng": copy.deepcopy(self.shuffle_rng.bit_generator.state), "steps": self.steps, "used": self.used,
                 "batch": self.batch, "replay": self.replay, "shuffle": self.shuffle, "loss": self.loss}
 
     def restore(self, state):
         if state["version"] != 1 or state["shuffle"] != self.shuffle:
             raise ValueError("incompatible consequence continuation")
+        dynamics = state.get("dynamics", "hold")
+        if dynamics not in ("hold", "ticks"):
+            raise ValueError("unknown saved consequence dynamics")
+        self.net.dynamics = dynamics
         self.net.load_state_dict(state["model"])
         self.opt.load_state_dict(copy.deepcopy(state["optimizer"]))
         data = state["data"]
