@@ -1,4 +1,4 @@
-# State (branch `core`, 2026-10-26)
+# State (branch `core`, 2026-10-27)
 
 Read `AGENTS.md` (the charter) first, then `lab/QUESTION.md`. History: `runs/review_2026-10-25/` (`REPORT.md` on why nothing
 learned, `CATALOGUE.md` with all 50 architectures); the last long state file is `s4-int:docs/STATE.md` at 664f96d. Keep this
@@ -12,16 +12,16 @@ file under 80 lines. Results go to `lab/results.jsonl`, not here. Research and r
   thinker on in every arm, a 10 Hz controller that never waits. D020: build, then C0 with 30 Codex points; C0-a's numbers go
   to the owner before C1 and before he ratifies Q3. R053 VN: clean Sol pointing through the old hands, BoB 0/16.
 
-## Q3 build (10-26, commits 1c578d4..8c02dde; two review rounds, 27 tests in `couch/tests/test_two.py`)
+## Q3 implementation and continuation
 
-- `couch/agent/two.py` (`--learner-module couch.agent.two --goals think|reflex`): tries at carried point targets (success,
-  stalled, gave up, died, lost, cut; fades read by `climb.Sense`), answers wait for a running try and for light, edges 10 s,
-  the f5_sol head between answers (thinker off it plays exactly like `hands.Hands`: 900 ticks x 8 bodies of real frames),
-  asks every 12 s at most with frames 15/10/5/0 s old, a fade, cut or restart after the ask voids it. A view change within
-  1.5 s of an own camera press is a camera turn (carried, not voided); the hands press a C button on ~32% of ticks, so ~95%
-  of token-jump cuts are turns. Learner: chunk head with a target input on try chunks (positive 2.2 s before a success, each
-  try weighted once, bodies i%4==3 held out), pad-swapped twin, forced ticks logged (`two/forced.bin`), `gate()` at marks.
-  No resume yet: a learning run refuses to resume (C1 must run in one segment or build resume first).
+- Legacy `couch/agent/two.py`: carried-point tries and chunk heads (commits 1c578d4..8c02dde; C0 history below).
+  Its learning path still refuses continuation; the persistence repair applies to the active `couch.agent.body`.
+- **Body continuation (R076 SP, instrument):** 58 tests passed, including deterministic CPU save/load equivalence,
+  optimizer/RNG negative controls, asynchronous word capture and the first recorded reset after a natural restart.
+  Full `learner.pt` and `body/final.pt` retain optimizer, replay, words, random state and gates; `body/ckpt_*.pt` are frozen-only.
+  Resume via a launch card using the original run, matching configuration/devices and `--resume 1`; keep its notebook,
+  current game saves and Codex cap. Historical frozen reads need a sealed notebook copy; replay capacity remains finite.
+  R075 was BR despite 55 passing tests: review exposed missing coverage. No gameplay gain or full-replay H5 timing claimed.
 - `player.Thinker`: PLAY text `HANDS` (names nothing absent from the brief), REFLECT reused, all I/O off the loop thread,
   read-only in reads. `s2.Slots`: at most 4 calls in flight across processes, starts 1 s apart, 10-min pause after timeouts.
 - `q3_parent` (`lab/baselines.json`, R057): f5 Dyn/foot/flow, f5_sol reflex, constant chunk heads at w 0, and the manifest
