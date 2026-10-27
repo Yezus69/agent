@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds the strict SM64 bridge binary for Linux (headless OpenGL through EGL, TELEMv2, real-time protocol v5)
+# Builds the strict SM64 bridge binary for Linux (headless OpenGL through EGL, TELEMv2, real-time protocol v6)
 # from extern/sm64-port and records it in binaries/manifest.json.
 set -euo pipefail
 A=$(cd "$(dirname "$0")/.." && pwd)
@@ -13,9 +13,9 @@ python3 - "$A/binaries/sm64.$V.strict" "$V" "$(git -C "$P" rev-parse HEAD)" "$(g
 import datetime, hashlib, json, pathlib, sys
 exe, version, revision, dirty = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3], int(sys.argv[4]) > 0
 sha = hashlib.sha256(exe.read_bytes()).hexdigest()
-manifest = {"version": 5, "game_version": version, "generated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(), "source_revision": revision, "source_clean": not dirty,
+manifest = {"version": 6, "game_version": version, "generated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(), "source_revision": revision, "source_clean": not dirty,
             "artifacts": [{"tag": "strict", "file": exe.name, "sha256": sha, "protocol": 2, "pixels": True, "renderer": "egl", "strict_build": True, "savestate": False,
-                           "realtime": True, "rt_protocol": 5, "telemetry": "TELEMv2", "telem_bytes": 64, "seed_handshake": True}]}
+                           "realtime": True, "rt_protocol": 6, "telemetry": "TELEMv2", "telem_bytes": 64, "seed_handshake": True}]}
 (exe.parent / "manifest.json").write_text(json.dumps(manifest, indent=1) + "\n")
 print(exe, sha[:16], "source", revision[:10], "dirty" if dirty else "clean")
 PY

@@ -1,0 +1,99 @@
+import argparse
+import hashlib
+import io
+import json
+from pathlib import Path
+
+import numpy as np
+import yaml
+from PIL import Image, ImageDraw
+
+from couch.agent.outcome import PROMPT, measure, prompt
+from couch.agent.s2 import S2
+from scripts.motor_sense import exact_frames, view
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("run", type=Path)
+    p.add_argument("--source", type=Path, required=True)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--count", type=int, default=12)
+    p.add_argument("--held", action="store_true")
+    p.add_argument("--seed", type=int, default=20261028)
+    p.add_argument("--points", type=float, default=1)
+    a = p.parse_args()
+    a.out.mkdir(parents=True, exist_ok=True)
+    source = json.loads((a.source / "sensor.json").read_text())
+    z = np.load(a.source / "sensor.npz", allow_pickle=False)
+    old = {r["row"] for r in source["selected"]}
+    if a.held:
+        pool = np.array([i for i in range(len(z["t"])) if i not in old])
+        ids = np.random.default_rng(a.seed).choice(pool, min(a.count, len(pool)), replace=False).tolist()
+    else:
+        ids = [r["row"] for r in source["selected"] if r["selection"] == "random"][:a.count]
+    jobs = [{"row": i, "body": int(z["body"][i]), "t": int(z["t"][i]), "target": str(z["target"][i])} for i in ids]
+    (a.out / "selection.json").write_text(json.dumps(jobs, indent=2))
+    horizons = z["horizons"].tolist()
+    requested = {(j["body"], j["t"] + h) for j in jobs for h in horizons}
+    images = exact_frames(a.run, requested)
+    n = json.loads((a.run / "store/meta.json").read_text())["n"]
+    thumbs = view(a.run / "store", "thumb", np.int64, (2,), n)
+    with (a.run / "store/thumb.dat").open("rb") as stream:
+        for b, t in requested - images.keys():
+            offset, size = thumbs[t, b]
+            stream.seek(int(offset))
+            images[b, t] = Image.open(io.BytesIO(stream.read(int(size)))).convert("RGB")
+    brief = yaml.safe_load(Path("couch/configs/sm64.yaml").read_text())["brief"]
+    results = []
+    s2 = S2(model="gpt-6.1-terra", effort="medium", log=a.out / "calls.jsonl", workers=2, timeout=120)
+    if s2.weekly is None:
+        s2.close()
+        raise RuntimeError("spending meter unavailable")
+    start = s2.weekly
+    s2.max_weekly = start + a.points
+    try:
+        for job in jobs:
+            frames = [images[job["body"], job["t"] + h] for h in horizons]
+            kinds = [f"{im.width}x{im.height}" for im in frames]
+            frames = [np.asarray(im.resize((320, 240))) for im in frames]
+            answer = s2.ask(prompt(brief, job["target"], [job["t"] + h for h in horizons], 320, 240), frames, scale=2, key=str(job["row"])).result()
+            try:
+                measured = measure(answer, len(frames), 320, 240)
+                parsed = {k: v.tolist() if isinstance(v, np.ndarray) else v for k, v in measured.items()}
+                error = None
+            except (TypeError, ValueError, AttributeError) as e:
+                parsed, error = {"valid": False}, str(e)
+            result = job | {"answer": answer, "measurement": parsed, "error": error, "kinds": kinds}
+            results.append(result)
+            with (a.out / "labels.jsonl").open("a") as stream:
+                stream.write(json.dumps(result, allow_nan=True) + "\n")
+            canvas = Image.new("RGB", (960, 300), (20, 20, 20))
+            draw = ImageDraw.Draw(canvas)
+            for j, frame in enumerate(frames):
+                canvas.paste(Image.fromarray(frame), (j * 320, 60))
+                draw.text((j * 320 + 3, 38), f"t{job['t'] + horizons[j]} {kinds[j]}", fill="white")
+                row = answer.get("frames", [])[j] if isinstance(answer, dict) and len(answer.get("frames", [])) == len(frames) else {}
+                box, target = row.get("body"), row.get("target")
+                if box is not None and len(box) == 4:
+                    draw.rectangle((box[0] + j * 320, box[1] + 60, box[2] + j * 320, box[3] + 60), outline="#00ff66", width=2)
+                if target is not None and len(target) == 2:
+                    x, y = target[0] + j * 320, target[1] + 60
+                    draw.ellipse((x - 5, y - 5, x + 5, y + 5), outline="yellow", width=2)
+            draw.text((4, 3), f"row{job['row']} b{job['body']} valid={parsed['valid']} target: {job['target']}", fill="white")
+            canvas.save(a.out / f"clip_{job['row']:05d}.png")
+            print(json.dumps({"row": job["row"], "valid": parsed["valid"], "error": error}), flush=True)
+            s2.meter()
+            if s2.weekly is None or s2.weekly >= s2.max_weekly:
+                break
+        report = {"selected": len(jobs), "completed": len(results), "valid": sum(r["measurement"]["valid"] for r in results),
+                  "prompt_sha256": hashlib.sha256(PROMPT.encode()).hexdigest(), "meter_start": start, "meter_end": s2.weekly,
+                  "source": str(a.source), "seed": a.seed, "held": a.held, "stats": s2.stats()}
+        (a.out / "report.json").write_text(json.dumps(report, indent=2))
+        print(json.dumps(report), flush=True)
+    finally:
+        s2.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -141,7 +142,9 @@ class Sm64Process:
                     if probe.getsockname()[1] not in _PORTS:
                         port = self._port = probe.getsockname()[1]
                         _PORTS.add(port)
+            self.action_log = self.instance_dir.resolve() / f"actions-{uuid.uuid4().hex}.rt6"
             env = os.environ | {
+                "SM64_RL_ACTION_LOG": str(self.action_log),
                 "SM64_RL": "1",
                 "SM64_RL_PORT": str(port),
                 "SM64_RL_HEADLESS": "1",

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
+from couch.adapter.history import History
 from couch.adapter.sm64 import BUTTONS, MASKS, Sm64, stick_xy
 from couch.adapter.sm64_process import STRICT_EXE, Sm64BridgeError
 
@@ -15,7 +16,7 @@ from couch.adapter.sm64_process import STRICT_EXE, Sm64BridgeError
 EXE = STRICT_EXE
 PAD_BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
 RECORD = struct.Struct("!4sHHIQbbHQ")
-VERSION = 5
+VERSION = 6
 HEADER = struct.Struct("!4sHHIIHHHH7QIIQhhfffIhhhHf")
 META = (
     "frame_seq", "game_tick", "applied_action_seq", "capture_ns", "deadline_ns",
@@ -62,13 +63,14 @@ class RtGame:
             self.sock.sendall(b"RTSTART\n")
             ready = self.sim.proc._read_json()
             expected = {
-                "type": "rt_ready", "protocol": 4, "hz": 30, "endian": "big",
-                "action_bytes": 32, "frame_header_bytes": 96, "action_queue_capacity": 4,
-                "terminal_action_kind": 4, "arm_kind": 5, "clock_start": "armed_action_batch",
+                "type": "rt_ready", "protocol": 6, "hz": 30, "endian": "big",
+                "action_bytes": 32, "frame_header_bytes": 128, "action_queue_capacity": 4,
+                "action_history_bytes": 56, "terminal_action_kind": 4, "arm_kind": 5, "clock_start": "armed_action_batch",
             }
             if any(ready.get(k) != v for k, v in expected.items()):
                 raise Sm64BridgeError(f"unexpected RTSTART reply: {ready}")
             self._rt = True
+            self.history = History(self.sim.proc.action_log, [stick_xy(i) for i in range(25)], masks)
             if start:
                 self.start()
         except BaseException:
@@ -217,6 +219,7 @@ class RtFleet:
         self._intervals = np.zeros(n, np.int64)
         self._held = np.zeros(n, np.int64)
         self._meta = [None] * n
+        self._history = [None] * n
         self.frames = np.empty((n, *self.frame_hw, 3), np.uint8)
         self._pool = ThreadPoolExecutor(n)
         self._epoch = None
@@ -262,6 +265,7 @@ class RtFleet:
     def _capture(self, i):
         game = self.sims[i]
         frame, self._meta[i] = game.newest()
+        self._history[i] = game.history.read(self._meta[i]["frame_seq"], self._meta[i]["capture_ns"], self._meta[i]["applied_action_seq"])
         self.frames[i] = frame
         seq = self._meta[i]["applied_action_seq"]
         self._executed[i] = self._actions[i][seq]
@@ -357,6 +361,12 @@ class RtFleet:
 
     def frame_times_ns(self):
         return np.array([m["capture_ns"] for m in self._meta], np.int64)
+
+    def action_intervals(self):
+        return [h if self.sims[i] is not None else None for i, h in enumerate(self._history)]
+
+    def action_intervals_complete(self):
+        return np.array([h is not None and h["complete"] for h in self.action_intervals()], bool)
 
     def late_actions(self):
         return self._late.copy()

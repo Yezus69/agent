@@ -587,6 +587,9 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
             exe = env.executed_actions() if hasattr(env, "executed_actions") else exe
             seen = env.frame_times_ns() if hasattr(env, "frame_times_ns") else np.full(n, t_obs, np.int64)
             info = env.stats() if hasattr(env, "stats") else {}
+            intervals = env.action_intervals() if hasattr(env, "action_intervals") else None
+            if intervals is not None:
+                wrote.append(writer.submit(append, run / "action_intervals.jsonl", (json.dumps({"tick": tick, "intervals": intervals}) + "\n").encode()))
             if "missed_deadlines" in info and not game:
                 game = {k: int(info[k].astype(np.int64).sum()) for k in ("missed_deadlines", "missed_actions")}
             lv = env.live()
@@ -607,6 +610,10 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
                     continuous &= info["applied_action_seq"].astype(np.int64) == row["ack"]["seq"]
                     complete = env.action_intervals_complete() if hasattr(env, "action_intervals_complete") else np.zeros(n, bool)
                     continuous &= np.asarray(complete, bool)
+                    if intervals is not None:
+                        continuous &= np.array([h is not None and h["from_ns"] == int(row["ack"]["obs_ns"][i]) and
+                                                all(np.array_equal(s["pad"], exe[i]) for s in h["segments"])
+                                                for i, h in enumerate(intervals)])
                     interval = 1e9 / float(env.deadline_stats()["tick_hz"])
                     elapsed = seen - row["ack"]["obs_ns"]
                     continuous &= (elapsed > 0) & (elapsed <= 1.5 * interval)
@@ -628,6 +635,8 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
             with lock, torch.no_grad():
                 if hasattr(agent, "acknowledge"):
                     agent.acknowledge(tick - 1, exe, continuous)
+                if hasattr(agent, "acknowledge_intervals") and intervals is not None:
+                    agent.acknowledge_intervals(tick - 1, intervals)
                 h, z = agent.observe(tok, th, hvt, prev, dm)
                 e = getattr(agent, "err", None)
                 errn = e.float().cpu().numpy().reshape(n) if torch.is_tensor(e) else np.asarray(e, np.float32).reshape(n) if e is not None else np.full(n, np.nan, np.float32)
