@@ -206,7 +206,8 @@ def arm(run, log):
     fades = rows(b / "fades.jsonl")
     meter = rows(b / "meter.jsonl")
     mins = [r for r in rows(log) if "minutes" in r]
-    T = max([int(r.get("tick", 0)) for r in mins] + [1])
+    meta = json.loads((run / "meta.json").read_text()) if (run / "meta.json").exists() else {}
+    T = max([int(r.get("tick", 0)) for r in mins] + [int(meta.get("ticks", 0)), 1])
     n_win = max(1, int(np.ceil(T / WIN)))
     top = [kk for kk, _ in collections.Counter(kind(s["do"]) for s in steps).most_common(6)]
     W = []

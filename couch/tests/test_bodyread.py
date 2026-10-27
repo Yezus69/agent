@@ -75,3 +75,15 @@ def test_existing_empty_arm_cannot_disappear_from_contrasts(tmp_path, monkeypatc
     with pytest.raises(SystemExit, match="2"):
         bodyread.main()
     assert not (tmp_path / "out_contrasts.json").exists()
+
+
+def test_completed_read_keeps_the_final_partial_log_interval(tmp_path, monkeypatch):
+    (tmp_path / "body").mkdir()
+    (tmp_path / "meta.json").write_text(json.dumps({"ticks": 6000, "start_tick": 0}))
+    log = tmp_path / "arm.log"
+    log.write_text(json.dumps({"minutes": 9.0, "tick": 5404}) + "\n")
+    monkeypatch.setattr(bodyread, "room", lambda *args: {"error": "fixture has no telemetry"})
+    r = bodyread.arm(tmp_path, log)
+    assert r["totals"]["ticks"] == 6000
+    assert r["windows"][-1]["minutes"][1] == 10
+    assert r["point"][-1]["minutes"][1] == 10
