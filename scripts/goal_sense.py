@@ -24,9 +24,10 @@ def claude(text, paths, model):
     content = [{'type': 'text', 'text': text}] + [{'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': base64.b64encode(Path(p).read_bytes()).decode()}} for p in paths]
     message = {'type': 'user', 'message': {'role': 'user', 'content': content}}
     with tempfile.TemporaryDirectory(prefix='agent-goal-sense-') as directory:
-        command = [str(Path.home() / '.local/bin/claude'), '--print', '--model', model, '--input-format', 'stream-json', '--output-format', 'json', '--tools', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--setting-sources', '', '--system-prompt', QUIET, '--no-session-persistence', '--permission-mode', 'dontAsk', '--json-schema', json.dumps(SCHEMA)]
+        command = [str(Path.home() / '.local/bin/claude'), '--print', '--model', model, '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--tools', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--setting-sources', '', '--system-prompt', QUIET, '--no-session-persistence', '--permission-mode', 'dontAsk', '--json-schema', json.dumps(SCHEMA)]
         result = subprocess.run(command, input=json.dumps(message) + '\n', capture_output=True, text=True, cwd=directory, timeout=150)
-    raw = json.loads(result.stdout) if result.stdout.strip() else {'error': result.stderr[-1000:]}
+    events = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
+    raw = next((event for event in reversed(events) if event.get('type') == 'result'), {'error': result.stderr[-1000:]})
     answer = raw.get('structured_output') or parse(raw.get('result', ''))
     return answer, {k: raw.get(k) for k in ('is_error', 'modelUsage', 'usage', 'total_cost_usd', 'error')}
 
