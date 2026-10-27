@@ -136,3 +136,16 @@ def test_claude_structured_transport_preserves_actual_model_and_rejects_errors(t
         assert client.stats()["s2_fails"] == int(is_error or bool(returncode))
     finally:
         client.close()
+
+
+def test_frozen_state_hash_detects_an_injected_weight_update(tmp_path):
+    from couch.tests.test_body import make
+    actor, _ = make(tmp_path, n=1, learn=False, think=False)
+    actor.start()
+    with torch.no_grad():
+        next(actor.ctrl.parameters()).add_(1.)
+    with pytest.raises(RuntimeError, match="frozen learned state changed"):
+        actor.stop()
+    records = [json.loads(line) for line in (tmp_path / "body/frozen_state.jsonl").read_text().splitlines()]
+    assert [r["phase"] for r in records] == ["start", "end"]
+    assert records[-1]["unchanged"] is False

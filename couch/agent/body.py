@@ -1,5 +1,6 @@
 import collections
 import copy
+import hashlib
 import json
 import math
 import os
@@ -34,6 +35,29 @@ def cpu_state(value):
     if isinstance(value, (tuple, list)):
         return type(value)(cpu_state(v) for v in value)
     return copy.deepcopy(value)
+
+def state_hash(value):
+    digest = hashlib.sha256()
+    def visit(x):
+        if torch.is_tensor(x):
+            visit((str(x.dtype), list(x.shape)))
+            digest.update(x.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes())
+        elif isinstance(x, np.ndarray):
+            visit((str(x.dtype), list(x.shape)))
+            digest.update(x.tobytes())
+        elif isinstance(x, dict):
+            for key in sorted(x, key=repr):
+                visit(key)
+                visit(x[key])
+        elif isinstance(x, (tuple, list, set)):
+            visit(len(x))
+            for item in sorted(x, key=repr) if isinstance(x, set) else x:
+                visit(item)
+        else:
+            digest.update(repr(x).encode() + b"\0")
+    visit(value)
+    return digest.hexdigest()
+
 
 K, EVERY, EPS, EPS_FAIL, HINT, STALE, SMAX = 16, 10, 0.3, 0.5, 60, 100, 15
 GAP, BACK, SLOTS, TURN, HELD, MEMORY, MATURE, PH, RING = 120, (150, 100, 50), 16, 15, 4, 18000, 1200, 1024, 64
@@ -426,6 +450,7 @@ class Body(hands.Hands):
         self.consequence = None
         self.goal_control = None
         self.thinker_provider = None
+        self.frozen_hash = None
 
     def enable_consequence(self, state=None):
         self.consequence = continuous.Online(self.dyn, self.n, self.dev, self.tdev, self.learn, state=state, shuffle=self.shuffle,
@@ -996,7 +1021,16 @@ class Body(hands.Hands):
             self.asks.seed(i)
             self.log("asks.jsonl", {"body": int(i), "t": int(t), "ticks": [int(self.rt[s, i]) for s in slots] + [int(t)], "grade": [s["id"] for s in fresh[:3]]})
 
+    def integrity(self):
+        nets = {name: getattr(self, name).state_dict() for name in ("dyn", "foot", "flow", "ctrl") if isinstance(getattr(self, name), nn.Module)}
+        return state_hash({"nets": nets, "point": self.pt.state() if self.pt is not None else None,
+                           "goals": self.goal_control.state() if self.goal_control is not None else None,
+                           "replay": self.data[:self.ndata], "w": self.w, "pw": self.pw})
+
     def start(self):
+        if not self.learn and self.dir is not None and self.frozen_hash is None:
+            self.frozen_hash = self.integrity()
+            self.log("frozen_state.jsonl", {"phase": "start", "sha256": self.frozen_hash})
         if self.th is not None:
             self.th.start()
         if self.learn and self.thread is None:
@@ -1433,7 +1467,14 @@ class Body(hands.Hands):
             self.pcheck()
         if self.dir is not None and self.learn:
             self.save(self.dir / "final.pt")
+        changed = False
+        if self.frozen_hash is not None:
+            after = self.integrity()
+            changed = after != self.frozen_hash
+            self.log("frozen_state.jsonl", {"phase": "end", "sha256": after, "unchanged": not changed})
         self.disk.shutdown(wait=True)
+        if changed:
+            raise RuntimeError("frozen learned state changed during evaluation")
 
     def stats(self):
         c, self.counts = self.counts, collections.Counter()
