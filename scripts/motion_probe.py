@@ -1,12 +1,15 @@
 import argparse
+import functools
 import json
 from pathlib import Path
 
+import cv2
 import numpy as np
 import torch
 
 from scripts.cause_probe import features
 from scripts.continuous_probe import dataset
+from scripts.motor_sense import view
 
 
 class Linear:
@@ -33,10 +36,38 @@ class Linear:
         return out
 
 
-def inputs(run, cache):
-    rows, candidates, picks, factors, supply = dataset(run, 256)
+def extract(run, rows, cache):
+    n = json.loads((run / "store/meta.json").read_text())["n"]
+    index = view(run / "store", "thumb", np.int64, (2,), n)
+    identity = np.asarray([[r["body"], r["t"], r["source"]] for r in rows[::2]])
+    with (run / "store/thumb.dat").open("rb") as stream:
+        @functools.lru_cache(maxsize=512)
+        def frame(body, tick):
+            offset, length = map(int, index[tick, body])
+            if offset < 0 or length <= 0:
+                raise ValueError("missing own image")
+            stream.seek(offset)
+            image = cv2.imdecode(np.frombuffer(stream.read(length), np.uint8), cv2.IMREAD_GRAYSCALE)
+            if image is None:
+                raise ValueError("invalid own image")
+            return image
+
+        @functools.lru_cache(maxsize=512)
+        def flow(body, tick):
+            a, b = frame(body, tick), frame(body, tick + 1)
+            field = cv2.calcOpticalFlowFarneback(a, b, None, .5, 3, 15, 3, 5, 1.2, 0)
+            return (cv2.resize(field, (7, 5), interpolation=cv2.INTER_AREA) / np.asarray([a.shape[1], a.shape[0]]) / .1).astype(np.float32).flatten()
+
+        measured = np.asarray([[flow(int(b), int(t) + lag) for lag in range(-2, 10)] for b, t, _ in identity])
+    np.savez(cache, identity=identity, lags=np.arange(-2, 10), flow=measured)
+
+
+def inputs(run, cache, limit=256):
+    rows, candidates, picks, factors, supply = dataset(run, limit)
     _, actions, _, _, equivalent = features(rows, candidates, picks, factors, "cpu")
     actions, equivalent = actions.numpy().astype(np.float64), equivalent.numpy()
+    if not cache.exists():
+        extract(run, rows, cache)
     with np.load(cache) as z:
         identity = np.asarray([[r["body"], r["t"], r["source"]] for r in rows[::2]])
         if not np.array_equal(z["identity"], identity) or not np.array_equal(z["lags"], np.arange(-2, 10)):
