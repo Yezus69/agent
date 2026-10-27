@@ -9,11 +9,11 @@ from pathlib import Path
 import cv2
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.motor import Flow, Res, decode, soft
+from couch.agent.motor import Flow, decode, soft
+from couch.agent.point import HIT, Ground, point, xent
 from couch.agent.words import Words, canon
 
 LAB = Path("/home/yezus/agent/runs/lab")
@@ -23,7 +23,7 @@ TERRA = ("Q3-body-trace/20261026-161505/learn", "Q3-body-trace/20261026-161505/t
 PARENT = LAB / "Q3-body-parent/20261026-161423/parent/parent.pt"
 TOKENS = Path("/home/yezus/agent/runs/n5/start.pt")
 REPLAY = LAB / "Q3-C0-terra/20261026-135747/terra/pairs.jsonl"
-W, H, JIT, FOLDS, FRACS, SAME, GAP, KINDS, HIT = 320, 240, (-2, -1, 0, 1, 2), ((0, 4), (1, 5), (2, 6), (3, 7)), (0.1, 0.25, 0.5, 1.0), 0.97, 300, 8, 32.0
+W, H, JIT, FOLDS, FRACS, SAME, GAP, KINDS = 320, 240, (-2, -1, 0, 1, 2), ((0, 4), (1, 5), (2, 6), (3, 7)), (0.1, 0.25, 0.5, 1.0), 0.97, 300, 8
 STOP = set("a an the to of and on at in by up onto into toward towards from for with its it is".split())
 
 
@@ -76,20 +76,6 @@ class Film:
         return None
 
 
-class Ground(nn.Module):
-    def __init__(self, k=64, w=128, e=256, drop=0.5):
-        super().__init__()
-        self.drop, self.inp = nn.Dropout(drop), nn.Conv2d(k + 2, w, 1)
-        self.body = nn.Sequential(Res(w, 1), Res(w, 2))
-        self.key = nn.Conv2d(w, w, 1)
-        self.q = nn.Sequential(nn.Linear(e, w), nn.GELU(), nn.Linear(w, w))
-        self.register_buffer("pos", torch.stack(torch.meshgrid(torch.linspace(-1, 1, 15), torch.linspace(-1, 1, 20), indexing="ij"))[None])
-
-    def forward(self, x, p):
-        h = self.body(self.inp(torch.cat([self.drop(x), self.pos.expand(len(x), -1, -1, -1)], 1)))
-        return (self.key(h) * self.q(p)[..., None, None]).sum(1).flatten(1) / self.key.out_channels ** 0.5
-
-
 class Feat:
     def __init__(self, X, mu=None, sd=None, fit=True):
         self.X, self.mu, self.sd = X, mu, sd
@@ -127,7 +113,7 @@ def fit(X, P, Y, seed, shuffle=False, epochs=15, bs=64, lr=1e-3, wd=0.05, steps=
             b[0], j[0] = walk["i"], feat.mid()
             walk["before"] = probe(net, feat, P, Y, walk["i"])
         net.train()
-        loss = -(soft(Y[b]) * net(feat(b, j), P[b]).log_softmax(1)).sum(1).mean()
+        loss = xent(net(feat(b, j), P[b]), Y[b])
         opt.zero_grad()
         loss.backward()
         opt.step()
@@ -155,19 +141,6 @@ def predict(net, feat, P, idx, pidx=None):
     net.eval()
     pidx = idx if pidx is None else pidx
     return point(torch.cat([net(feat(idx[s:s + 256]), P[pidx[s:s + 256]]).softmax(1) for s in range(0, len(idx), 256)]))
-
-
-def point(p):
-    pp, k = p.view(-1, 15, 20), p.argmax(1)
-    i, j, n = k // 20, k % 20, torch.arange(len(p), device=p.device)
-    num, den = torch.zeros(len(p), 2, device=p.device), torch.zeros(len(p), device=p.device)
-    for di in (-1, 0, 1):
-        for dj in (-1, 0, 1):
-            ii, jj = i + di, j + dj
-            w = pp[n, ii.clamp(0, 14), jj.clamp(0, 19)] * ((ii >= 0) & (ii < 15) & (jj >= 0) & (jj < 20))
-            num += w[:, None] * torch.stack([jj * 16 + 8, ii * 16 + 8], 1).float()
-            den += w
-    return num / den[:, None]
 
 
 def stats(d):
