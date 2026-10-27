@@ -106,9 +106,9 @@ def correspondence(answer, frames):
     result["valid"] = True
     for j in range(1, len(frames)):
         start = points[j - 1].reshape(1, 1, 2)
-        dest, ok, _ = cv2.calcOpticalFlowPyrLK(gray[j - 1], gray[j], start, points[j].reshape(1, 1, 2).copy(), winSize=(15, 15), maxLevel=3,
+        dest, ok, _ = cv2.calcOpticalFlowPyrLK(gray[j - 1], gray[j], start, points[j].reshape(1, 1, 2).copy(), winSize=(15, 15), maxLevel=0,
                                              criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01), minEigThreshold=0.001, flags=cv2.OPTFLOW_USE_INITIAL_FLOW)
-        back, reverse, _ = cv2.calcOpticalFlowPyrLK(gray[j], gray[j - 1], dest, start.copy(), winSize=(15, 15), maxLevel=3,
+        back, reverse, _ = cv2.calcOpticalFlowPyrLK(gray[j], gray[j - 1], dest, start.copy(), winSize=(15, 15), maxLevel=0,
                                                   criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01), minEigThreshold=0.001, flags=cv2.OPTFLOW_USE_INITIAL_FLOW)
         fb = float(np.linalg.norm(back[0, 0] - start[0, 0]))
         residual = float(np.linalg.norm(dest[0, 0] - points[j]))
