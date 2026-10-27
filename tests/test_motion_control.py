@@ -26,7 +26,6 @@ def analytic(online):
     online.published = weight
     online.model.weight = weight.copy()
     online.version = (online.published, online.model.seen)
-    online.version = (online.published, online.model.seen)
 
 
 def candidates():
@@ -65,7 +64,6 @@ def test_motion_choices_reach_actual_sent_pad_and_masked_action_fails(tmp_path, 
                           torch.tensor([[1, 4, 0, 0]]), None, np.asarray([tick == 0]))
             if tick == 4:
                 motion.published = np.zeros_like(motion.published)
-                motion.version = (motion.published, motion.model.seen)
                 motion.version = (motion.published, motion.model.seen)
             sent.append(agent.act(None, None, None, None).sample().cpu().numpy().copy())
         assert sent[3][0, 1] == 1

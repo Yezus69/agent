@@ -73,6 +73,7 @@ def motion(run):
         bodies.append({"body": body, "choices": len(selected), "goal_periods_with_choice": len(groups),
                        "attempts": len(attempted), "outcomes": len(complete), "missing_outcomes": len(attempted) - len(complete),
                        "choice_changes": sum(int(row["choice"]) != 0 for row in selected),
+                       "pad_changes": sum(not np.array_equal(row["pad"], row["candidates"][0][0]) for row in selected),
                        "mse": float(np.mean([row["mse"] for row in complete])) if complete else None,
                        "mse_sum": float(sum(row["mse"] for row in complete)),
                        "goal_energy": float(np.mean([row["goal_energy"] for row in complete])) if complete else None,
@@ -85,6 +86,8 @@ def motion(run):
             "mse_mean_of_bodies": float(np.mean(means)) if means else None,
             "choice_changes": sum(row["choice_changes"] for row in bodies),
             "choice_change_share": rate(sum(row["choice_changes"] for row in bodies), len(choices)),
+            "pad_changes": sum(row["pad_changes"] for row in bodies),
+            "pad_change_share": rate(sum(row["pad_changes"] for row in bodies), len(choices)),
             "goal_periods_without_start_choice": sum(row["goal_periods_with_choice"] - row["attempts"] for row in bodies)}}
 
 
@@ -97,10 +100,13 @@ def gameplay(run):
     bodies = []
     for body in range(n):
         observed = {key: value[:, body:body + 1] for key, value in data.items()}
-        water = moat(observed, max(1, int(np.ceil(ticks / 9000))))
+        bounds = [0] + sorted(set(t for t in restarts[body] if 0 < t < ticks)) + [ticks]
+        water = [row for start, end in zip(bounds, bounds[1:])
+                 for row in moat({key: value[start:end] for key, value in observed.items()}, max(1, int(np.ceil((end - start) / 9000))))]
         act, hp = data["action"][:, body].astype(np.int64), data["health"][:, body].astype(int)
         alive = (act != 0) & (hp >= 0x100)
         death = (hp[:-1] >= 0x100) & (hp[1:] < 0x100) & (act[1:] != 0)
+        death[np.asarray(bounds[1:-1], int) - 1] = False
         life = lives(data["level"][:, body], data["pos"][:, body], hp, act, restarts[body])
         stars = data["stars"][:, body].astype(int)
         bodies.append({"body": body, "ticks": ticks, "valid_ticks": int((act != 0).sum()), "alive_ticks": int(alive.sum()),
