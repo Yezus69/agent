@@ -6,7 +6,7 @@ import pytest
 from couch.adapter.history import History, RECORD
 from couch.adapter.sm64 import stick_xy
 from couch.agent import play
-from couch.agent.outcome import measure
+from couch.agent.outcome import correspondence, measure
 from couch.agent.motor import Store
 from couch.tests.test_body import FACT, Eyes, Hud, Tokens, make
 from couch.tests.test_play_learner import Env
@@ -162,3 +162,20 @@ def test_malformed_visual_geometry_fails_closed(fault):
         row["body"] = [11, 2, 1, 12]
     with pytest.raises(ValueError):
         measure({"valid": True, "reference": "visible point", "frames": [row]}, 1, 320, 240)
+
+
+@pytest.mark.parametrize("fault", ["none", "occluded", "wrong_point", "shifted_frame"])
+def test_pixel_correspondence_falsifies_inferred_reference(fault):
+    rng = np.random.default_rng(404)
+    first = rng.integers(0, 256, (96, 128, 3), dtype=np.uint8)
+    frames = [first, np.roll(first, (2, 24), (0, 1)), np.roll(first, (4, 48), (0, 1))]
+    rows = [{"index": i, "target": [40 + 24 * i, 40 + 2 * i]} for i in range(3)]
+    if fault == "occluded":
+        frames[0] = frames[0].copy()
+        frames[0][28:53, 28:53] = 255
+    if fault == "wrong_point":
+        rows[1]["target"] = [64, 62]
+    if fault == "shifted_frame":
+        frames[1], frames[2] = frames[2], frames[1]
+    result = correspondence({"valid": True, "frames": rows}, frames)
+    assert result["valid"] == (fault == "none")
