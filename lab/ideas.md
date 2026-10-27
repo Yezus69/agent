@@ -41,3 +41,8 @@ when the window closes.
   broad delayed grades and candidate/execution mismatch. AUC instrument repaired; no new learner or gameplay run launched.
   Follow-through at R088/R091: executed-prefix learner path passes synthetic/integration checks, but exact visual target/body
   triplets fail and complete RT action intervals are unavailable. Real updates/control stay disabled; no new fleet run.
+  Follow-through at R105/R106/R107: retrospective visible-body/fixed-reference sense passed the larger four-body audit;
+  native history retained every pad and duration through queued input and dropped images. Real-label motor fitting failed
+  held-body improvement despite low training error and changed choices. All diagnostic states retained with gates off;
+  original lifetime unchanged. No learner fleet or new architecture is queued; online sensing/duration-aware control and
+  useful-action generalization remain unestablished. Exact result and trace are in `runs/lab/Q3-motor-local/20261027-114414`.
