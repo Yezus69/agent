@@ -557,7 +557,7 @@ class Body(hands.Hands):
             self.counts["fade_paid"] += int(bool(e.get("paid")))
             s = next((s for s in self.steps_by.values() if s["body"] == i and s.get("fade") == a and s.get("own") is None), None)
             if s is not None:
-                s["own"] = "died" if e["kind"] == "death" else "arrival" if e["kind"] == "arrival" and e.get("paid") else "unread"
+                s["own"] = "died" if e["kind"] == "death" else "arrival" if e["kind"] == "arrival" and (self.goal_control is not None or e.get("paid")) else "unread"
                 self.settle(s)
             elif e["kind"] == "death" and self.th is not None:
                 self.th.report(i, "then the body died")
@@ -1002,7 +1002,8 @@ class Body(hands.Hands):
         for i in np.argsort(th.asked, kind="stable"):
             if th.fut[i] is not None or self.held[i] is not None or t - th.asked[i] < GAP or t < 15 * i or self.dark[i] or self.sense.open[i] or self.sense.run0[i] >= 0:
                 continue
-            fresh = [s for s in self.ended[i] if t - s["end"] <= (MATURE if self.goal_control is not None else 150) and s.get("grade") is None and s.get("own") in (None, "unread") and not s.get("final")]
+            own = (None, "unread", "arrival") if self.goal_control is not None else (None, "unread")
+            fresh = [s for s in self.ended[i] if t - s["end"] <= (MATURE if self.goal_control is not None else 150) and s.get("grade") is None and s.get("own") in own and not s.get("final")]
             if self.goal_control is not None:
                 fresh = self.goal_control.offered(fresh)
             self.ended[i] = fresh

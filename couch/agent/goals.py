@@ -85,7 +85,9 @@ class Selector:
 
     def update(self, force=False):
         with self.lock:
-            if len(self.pending) < 16 and not force or not self.pending or not self.learn:
+            if not self.pending or not self.learn:
+                return False
+            if len(self.pending) < 16 and not force and not any(self.rows[k].get("objective_target") for k in self.pending):
                 return False
             ids = self.pending[:32]
             self.pending = self.pending[len(ids):]
@@ -176,7 +178,9 @@ class Control:
             self.actor.log("goal_outcomes.jsonl", {"id": sid, "body": i, "end": t, "censored": why, "outcome": None})
 
     def offered(self, steps):
-        return [s for s in steps if s["id"] in self.clips and not self.attempts[s["id"]].get("censored", True)]
+        return [s for s in steps if s["id"] in self.clips and
+                (not self.attempts[s["id"]].get("censored", True) or
+                 self.attempts[s["id"]].get("why") == "faded" and s.get("own") == "arrival")]
 
     def images(self, steps):
         return [frame for s in steps for _, frame in self.clips[s["id"]]]
@@ -188,10 +192,18 @@ class Control:
             return
         r["settled"] = True
         progress = g.get("progress", "unknown")
+        event = g.get("objective_event") is True
+        frames = self.clips.get(sid, [])
+        changed = bool(frames) and any(not np.array_equal(frames[0][1], frame) for _, frame in frames[1:])
+        eligible = event and progress in ("forward", "unknown") and changed and bool(g.get("evidence", "").strip())
+        boundary_event = eligible and r.get("why") == "faded" and s.get("own") == "arrival"
         y = {"forward": 1., "backward": -1., "unchanged": 0.}.get(progress)
-        if r.get("censored") or len(set(r["choices"])) < 2 or not g.get("evidence", "").strip() or s.get("own") == "died":
+        if event:
+            y = 1. if eligible else None
+        if r.get("censored") and not boundary_event or len(set(r["choices"])) < 2 and not eligible or not g.get("evidence", "").strip() or s.get("own") == "died":
             y = None
-        r.update(outcome=y, progress=progress, evidence=g.get("evidence", ""), worked=g["worked"], objective_event=bool(g.get("objective_event")))
+        r.update(outcome=y, progress=progress, evidence=g.get("evidence", ""), worked=g["worked"], objective_event=event,
+                 objective_target=event and y == 1., boundary_event=boundary_event and y == 1., reward_rule="objective-or-progress-v2")
         if y is not None:
             self.selector.add(r)
         self.actor.log("goal_outcomes.jsonl", {k: v for k, v in r.items() if k not in ("context", "goals", "scores")})
