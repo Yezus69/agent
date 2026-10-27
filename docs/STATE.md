@@ -1,66 +1,55 @@
-# State (branch `core`, 2026-10-27, learned motion steering; gameplay unproved)
+# State (core, 2026-10-27, goal choice instrument; gameplay gap open)
 
-Read `AGENTS.md`, then `lab/QUESTION.md`. History: `lab/results.jsonl`, `docs/FAILED.md`, and `runs/review_2026-10-25/`.
+Read AGENTS.md and lab/QUESTION.md. No charter/question changes. Q3 remains proposed; instruments cannot pass B1. No learned policy has a recorded star.
 
-## Current work
+## Current request and resources
 
-- Q3 remains proposed, not ratified. Charter/question unchanged; instruments cannot pass B1. No learned policy has a recorded star or transfer pass.
-- Owner requested closing the unjudged motion-learning loop: actual steering, continuing updates/state, frozen and shuffled gameplay comparison.
-- Completed `Q3-motion-control-curve` at frozen7569c7f: `runs/lab/Q3-motion-control-curve/20261027-155635/`. No run remains active; all states retained.
-- R133/R134 PP instrument: eight bodies×five minutes per parent/middle/final/action-shuffled/legacy arm, real time, new seeds; no human/model grades, thinker, placement or restore.
-- Motion MSE parent0.0450157,middle0.0393015,final0.0400416,shuffle0.0518833. Final11.0percent lower thanparent,22.8percent thanmatchedshuffle; full35percent/continuing-gain criterion fails.
-- Body-bootstrap95percent final-parent[-0.009923,-0.000630],final-shuffle[-0.015888,-0.008103],final-middle[-0.004254,+0.005547].776common complete attempts preserve the modest contrast; no further7→12minute gain established.
-- GameplayUP: final6water exits/8.965exposed minutes (40.16/hour), parent5/4.797min(62.54/hour), legacy28/20.062min(83.74/hour). Sparse events do not establish useful-gameplay improvement.
-- All motion arms0/8castle/room; legacy2/8castle and1/8room, bothcastle entries after a death. All arms0stars. Navigation retention is unestablished; do not promote motionpractice as task-directed play.
-- Frozen motion arms averaged10Hz; native capture-to-send p99<=68.95ms,max190.82ms in logged windows (~first4of5min); receipt-to-send p99<=28.37ms,max188.66ms. Full-run16/24016held controller intervals each. Not perfect deadline compliance; R134 corrects R131/R133 labels.
-- Goal repertoire sealed before training:1174one-second own-motion outcomes from R128, same seeded3-second goal schedule across motion arms. No goal grading or telemetry input.
-- One builder plus one independent reviewer reconstructed every16581motion row and all445newshuffled batches; all four frozen model/score/pad/outcome/goal-bank audits pass, no evaluation writes. Contact sheets inspected.
-- Shared Codex meter remained50 at previous handoff, ceiling53; this work spends0thinker points. No new thinker calls queued.
+- Owner: learn which goals help win from own play, no hand-coded routes, demonstrate gameplay gains with more compute, aim for first star.
+- Owner approved absolute Codex ceiling80percent (meter63 then); latest observed66 after native goal trace. Do not raise it.
+- Owner also authorized Claude or local RTX models if needed, and emphasized reuse of local experience. Cached Qwen3.8-27B-FP8 is the current local instrument; Claude CLI exists but has not been used.
+- One builder plus reviewer `/root/reviewer`; reviewer runs integration/audits, no panel. No restores/placement or human gameplay data.
+- Full longer learning under proposed Q3 still needs proper authorization; do not relabel a full learning programme as an instrument to bypass the question gate.
 
-## Continuing state and controls
+## Latest evidence and active run
 
-- Continuing lifetime: `runs/lab/Q3-motion-native/20261027-142927/native/learner.pt`; use its original run directory with `--resume 1`, n1, seed641330, cuda:0/cuda:1, real-time fleet onGPU2.
-- Its model/replay/optimizer/partial batches/goal repertoire/RNG and ordinary save persist. Every leg restarts the game naturally; unfinished physical windows are censored.
-- Original Q3-point lifetime remains untouched: `runs/lab/Q3-point-learn/20261027-043820/learn/body/final.pt`, SHA256 `b8402a78dcebd16fedafaabfef5d6164149c54f741a9bcc23fb46d869d05986a`.
-- Permanent new baseline `q3_motion_128`: `runs/lab/Q3-motion-control-native/20261027-155037/sealed/parent.pt`, SHA256 `587942b8b7d720b3760095e71e37b9d09502d746a4f48b8060826dbb899fcc64`.
-- All earlier baselines remain in `lab/baselines.json`. Current native first/second immutable snapshots and curve middle/final snapshots retain historical learned states.
-- The shuffled arm starts with the same warm motion statistics and25pending rows, then receives exactly the same new observations/outcomes/32-row batches with action descriptors permuted within horizon. Only motion state differs in frozen evaluation.
-- Motion mode bypasses legacy Body.decide/replan; candidate0 is the generic chunk fallback. The legacy arm is required to assess earlier navigation separately from incremental motion-learning gain.
+- R135/R136 SP instrument:52tests pass, including selected alternative through real Body.act to actual pad, exact attempt frames, state×goal interaction, matched shuffle, duplicate/unknown censoring, frozen state, exact continuation and old navigator regressions.
+- R137 PP: `runs/lab/Q3-goal-control-native/20261027-171118/`, two natural continuation legs,4min plus3.017min at fixed cap64→66, eight bodies. No live run remains from this card.
+-241goalchoices,210graded,183unknown,25unchanged,2negative,0positive;27admitted,16fitted,11pending.0stars. Strict objective wording gives little useful signal.
+- Four live greedy preferences changed;3executed,1explored. Independent reconstruction of all241contexts/scores/propensities and native pads. Goal rows and RNG survive restart. This is limited avoidance, not learned winning.
+- All old Body/pointer weights, optimizer,70879replayrows and wordprefix unchanged. Old fitting is paused to isolate goal choice; no prior learned state discarded.
+- All416in-range middle clipPNGs match exact source images. Seven reset-censored shutdown images are tagged one tick after the last observed frame; no admitted label uses them.
+- One negative clip already shows a death iris10ticks before old luminance fade onset. End-reason censoring does not catch that visual lag. No positive reward was paid there.
+- Source trace: `lab/cards/Q3-goal-control-native.trace.md`; independent middle/final audits and inspected `reviewer_goal_clips.png` under the native run.
+- R138 BR: first local probe loaded28.51GiB of model weights but optional FlashInfer sampler failed without nvcc.0answers/updates/gameplay/Codexcalls. Failed log preserved.
+- ACTIVE: `Q3-goal-local-replay`, `runs/lab/Q3-goal-local-replay/20261027-172643/`, commit0c87252. Disables optional FlashInfer sampler. Serves Qwen3.8-27B-FP8 onGPU2, reconsiders first32unknown uncensored exact own clips, no fitting. Read server.log,probe.log,probe/report.json. Stop rule32answers/failure/30min; never delete evidence.
+- Probe prompt distinguishes visible enabling progress from completed objectives, uses only own paired images, brief and pre-run notebook. No routes, evaluator labels or previous grades/scores. Local model reliability is unproved; old Qwen3.6 failed several outcome tasks.
 
-## Motion signal and completed integration evidence
+## Continuing state
 
-- R118/R120/R121 VN: inverse future tokens, repaired time composition and endpoint-flow probes did not generalize. R119 SP fixed duration saturation; old checkpoints keep explicit legacy semantics.
-- Endpoint-flow action covariance train/held cosine0.058 versus adjacent-flow0.744; pre-action lag controls null. No action-label shift justified.
-- R123 SP: compact retained ridge forward map of past motion/known pads/candidate pads→mean adjacent motion;1s held rank0.605751 vs frozen0.5, shuffled0.485203..0.525318.
-- R127 SP:938freshclips/1876rows on8new natural-start bodies;1s ranks0.5→0.578933→0.592982→0.641358 at0/128/512/1536trainingclips; finalshuffles0.498108..0.531353. Prediction only, not gameplay.
-- R128 SP: original native no-steering lifetime retained1181→2361rows and1152→2336fitted rows across restart; all rows independently reconstructed. Original control OFF then.
-- R129 BR: enabling frozen motion observation broke two legacy token-only tests with absent thumbnails; fixed guard senses only learning or active motion-control paths.
-- R130 SP:56checks/8.68s; actual Body.act decisive-button changes and injected mask failure, frozen no-fit guard, past-only causality, goal/RNG/pending-batch/disk/shuffled continuation.
-- R131 SP: actual native steering plus persistent learning; all4700retained rows independently reconstructed,2361oldrows exact; fitted2336→3520→4672; partial25→18→28.
-- Native1190sent choices exact; frozen4792scores and4784sent pads exact,4361firstpads differ from fallback;0frozen replay writes. All goals trace to own prior replay.
-- Eight frozen bodies10Hz; native capture-to-send p99 62.70ms,max106.25ms; receipt-to-send p99 28.33ms,max78.66ms;0held controller intervals. Frozen152complete motion attempts, MSE0.04326489, between-body SD0.00862968.0castle/water exits/stars/deaths in1minute.
-- R131 source/audit/inspected play: `runs/lab/Q3-motion-control-native/20261027-155037/{reviewer_review.json,reviewer_play.png,diagnostic_read.json}`.
-- Important evaluator correction: old merged water helper counted restart at tick600 as an escape. Original R128 has0true exits/392exposed ticks, not91.8/hour. New reader splits ordinary restarts.
-- Curve middle10623rows/10592fitted/31pending; final16581rows/16576fitted/5pending. Original2361rows exact, all earlier archive prefixes and old network states retained. Twelve additional body-minutes; two correlated horizons per observation are not independent interactions.
-- Same-input executed-choice trace: `lab/cards/Q3-motion-control-curve.trace.md`. Full report, independent audits and curve image under155635. Original Q3-point checkpoint hash rechecked unchanged.
-- The final motion error is1.185times an algebraic zero-flow reference on common attempts; this is not an executed no-op policy. Final motion energy increased and camera share9.93percent vsparent10.26percent, so simple quiescence/camera exploitation does not explain the small parent contrast. Goal quality remains weak.
+- Current goal lifetime: `runs/lab/Q3-point-learn/20261027-043820/learn/learner.pt`; original run directory, n8, seed36001, device/train_device cuda:0, xp0.05,0.05, replan3, goals think. Full goal state included. Ordinary saves and notebook retained.
+- Exact pre-goal pointer state sealed at `runs/lab/Q3-goal-control-native/20261027-171118/sealed/parent.pt`, SHA256 b8402a78dcebd16fedafaabfef5d6164149c54f741a9bcc23fb46d869d05986a; notebook beside it.
+- Goal middle/final snapshots under171118retain whole lifetime. Final27rows/16fitted/11pending; no positive labels. Original final.pt in the live lifetime now contains its continuation; use the sealed copy for old evidence.
+- Separate motion lifetime preserved: `runs/lab/Q3-motion-native/20261027-142927/native/learner.pt`, n1seed641330,cuda:0/cuda:1,16581rows/16576fitted/5pending. Its motion controller remains enabled in saved state; not used by this pointer-based goal instrument.
+- All permanent baselines remain in lab/baselines.json. Never delete runs,stores,saves or checkpoints. No commits pushed; owner pushes.
 
-## Implementation and boundaries
+## Code
 
-- `couch/agent/effects.py`: same measured adjacent-motion model; current visual context sensed synchronously, fitting and replay writes remain on background learner. Atomic published(weight,seen) snapshot controls/logs actual candidate choice.
-- `Body.motion_decide` selects a next pad every tick, with30percent random exploration while learning and none during frozen reads. All generic action factors remain available. Replanning never credits an abandoned suffix: labels use actual native pads/durations.
-- `--motion-control 1 --motion-goals <sealed npz>` enables the path. Saved enabled controller, goals, goal RNG and partial batch persist on continuation. Frozen copies get the sealed goal bank and new-seed schedule, no fitting/replay writes.
-- Detailed `body/motion_choices.jsonl` and `motion_outcomes.jsonl` are the audit sources. Live7569minute summaries had0motion_choices due to a reset-counter reporting bug; corrected afterward. R132 SP:56checks pass including actual nonzero summary counts, with no extra gameplay.
-- `scripts/motion_control.py` seals source/repertoire and builds matched shuffled checkpoints; `scripts/motion_control_read.py` reads sealed telemetry only after play and reports exposure/coverage/body-bootstrap comparisons.
-- Motion mode draws remembered flow goals and bypasses the old navigation planner. There is no preference connecting those goals to the brief/HUD objective. No precise jump, task-directed goal learning, gameplay gain, second-game or robot-transfer claim follows. Steering remains opt-in and its continuing diagnostic state stays enabled/preserved.
-- Existing token predictor and original parameters remain retained. Token-control and old geometry-motor gates remain OFF; only explicit motion-control mode steers this lifetime.
+- `couch/agent/goals.py`: persistent97feature contextual ridge scorer, visual context×goal-text interaction, matched shuffled outcomes,25percent randomized training choices with logged propensities. Candidate0 is the thinker's preference. Whole-attempt credit, separate completion/progress/objective_event fields.
+- `Body` optional `--goal-select learn|prior|shuffled`; off preserves old navigation. New thinker prompt asks independent alternatives; selected goal runs through old learned pointer and Dyn planner. No Ledger/coin/star reader payment.
+- Exact START/MIDDLE/END images under body/goal_clips; goal_choices.jsonl and goal_outcomes.jsonl retain evidence. Fades/resets censored; unknown/evidenceless/single-distinct-goal outcomes do not fit. Goals store rows,batches,sufficient statistics,weights,pending,RNG in main checkpoint.
+- Old PLAY/schema/cadence hashes remain intact; goal extension has a separate prompt signature. No broad bypass of continuation checks. Saved old state must resume in its original directory.
+- `--thinker-cap` explicitly amends saved cap, bounded by both given absolute ceiling and current meter+cardpoints; amendments logged. Newly added local provider uses existing `--thinker local --local-url --local-model`; real Body local-provider gameplay path still needs a native trace.
+- `scripts/goal_replay.py`: local reconsideration of previouslyunknown own attempts; no telemetry. fit0 diagnostic, fit1 would append newly observed outcomes to preserved selector and emit middle/final checkpoints. Full learned state and raw model responses preserved. First exact command still running; don't call it built until complete.
+- `scripts/goal_read.py`: read-only goal coverage, greedy choice contrasts, gameplay/latency via sealed evaluators. No gameplay claims from proxy grades or update counts.
+- `--motion-control -1` explicitly disables restored motion steering; default0 retains saved mode as before. Goal instrument rejects active consequence/motor heads to isolate old navigator.
 
-## Earlier gameplay and remaining provenance
+## Prior gameplay evidence
 
-- R085 PP: Q3-point-learn150minutes×8bodies/arm (~20body-hours), seed36001, frozen a7dfcffb19a0. R086 UP: owner stopped frozen evaluation before complete final tails and thinker-off pairs.
-- Pointer-assisted frozen water exits/hour alive in water: parent71.08,middle115.03,final123.84,shuffled30.37; final-parent95percent +34.39..+70.53/hour. Middle-final -9.82..+29.12 does not establish continuing gain. Castle retention unresolved; no motor contribution/star.
-- R087: broad delayed labels had no within-decision action information;344/344first10pads matched but noneall20. Corrected Q AUC0.4815 vs shuffled0.5293. Legacy losses/gates are not gameplay evidence.
-- R105/R106 validated restricted retrospective visible-body/reference sensing and exact native input histories. R107 real motor fit failed all3seeds on withheld body despite low training error and changed choices; its gates remain OFF.
-- R114/R120 future-token consequence learners failed held action rankings; R113/R116/R117 verified CUDA/RNG/optimizer/disk replay and native continuation. All source data/checkpoints retained; details in ledgers and BIOLOGICAL_LEARNING.md.
-- Native strict protocol6 uses input-only append-only56-byte records; binary SHA256 `6675c7f61a4fe426d8201f3ccf386961e69a1d08547d84005d7e83f50bdc0b00`, source `cec38a8`. No evaluation telemetry pays learning.
-- `action_intervals.jsonl` records all applied segments/timing independent of store. Missing/corrupt intervals fail closed; gaps over0.15s censor adjacent-motion windows. Old binary/manifest retained under `binaries/archive/`.
+- R133/R134 PP motion steering: frozen8bodies×5min per parent/middle/final/action-shuffled/legacy arm, no thinker/human/model grades.
+- Motion MSE parent0.045016,middle0.039301,final0.040042,shuffle0.051883. Final11percent belowparent/23percentshuffle, no7→12min improvement. Full35percent target failed.
+- Gameplay not improved: all motion arms0castle/room/stars; legacy2/8castle and1/8room, bothcastle entries after death. Final6waterexits/8.965exposedmin vslegacy28/20.062min, sparse. Motion practice bypassed useful navigation.
+- Frozen native capture-to-send p99<=68.95ms,max190.82ms in logged windows; receipt-to-send is a different metric. Fullrun16/24016held intervals each. No perfect-deadline claim.
+- R085 PP pointer training: frozen water exits/hour parent71.08,middle115.03,final123.84,shuffled30.37; no reliable middle→final gain, retention/on-off read incomplete,0stars.
+- R087 legacy broad delayed labels lack within-decision action information; R088 target/body sense invalid. Old HUD stars dangerously false: R038554risesallfalse; current zero-star play contains false6for38frames. Existing Ledger was telemetry-tuned. Never reuse those as goal rewards.
+- Old Qwen3.6 local judge missed raised landings (recall0.02) and overcalled some hits; a cached/new model is not evidence of a useful sense.
+- Long-term target remains120stars and generic transfer. Current deliverable must be measured gameplay improvement against frozen and shuffled controls; first star remains unmet.
