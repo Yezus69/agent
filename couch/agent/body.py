@@ -1028,9 +1028,6 @@ class Body(hands.Hands):
                            "replay": self.data[:self.ndata], "w": self.w, "pw": self.pw})
 
     def start(self):
-        if not self.learn and self.dir is not None and self.frozen_hash is None:
-            self.frozen_hash = self.integrity()
-            self.log("frozen_state.jsonl", {"phase": "start", "sha256": self.frozen_hash})
         if self.th is not None:
             self.th.start()
         if self.learn and self.thread is None:
@@ -1449,6 +1446,9 @@ class Body(hands.Hands):
         self.t = max(self.t, int(tick0))
         self.restore_rng()
         self.resume_rng = None
+        if not self.learn and self.dir is not None and self.frozen_hash is None:
+            self.frozen_hash = self.integrity()
+            self.log("frozen_state.jsonl", {"phase": "start", "sha256": self.frozen_hash})
 
     def stop(self):
         self.halt = True
