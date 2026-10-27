@@ -263,9 +263,12 @@ class Local:
         return False
 
     def ask(self, text, frames=(), thread=None, schema=None, effort=None, key=None, scale=2, model=None, cap=None, timeout=None):
+        return self.pool.submit(self.prepare, text, list(frames), schema, key, scale, model)
+
+    def prepare(self, text, frames, schema, key, scale, model):
         pics = [cv2.imencode(".jpg", np.ascontiguousarray((x if scale == 1 else cv2.resize(x, (x.shape[1] * scale, x.shape[0] * scale), interpolation=cv2.INTER_NEAREST))[..., ::-1]),
                              [cv2.IMWRITE_JPEG_QUALITY, 92])[1].tobytes() if isinstance(x, np.ndarray) else Path(x).read_bytes() for x in frames]
-        return self.pool.submit(self.call, text, pics, schema, key, model)
+        return self.call(text, pics, schema, key, model)
 
     def call(self, text, pics, schema, key, model=None):
         import base64

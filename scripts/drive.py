@@ -225,7 +225,7 @@ def main():
     ap.add_argument("--tokens", default="/home/yezus/agent/runs/n5/start.pt")
     ap.add_argument("--heads", default=HEADS)
     ap.add_argument("--point", type=int, default=1, help="System 2 (gpt-6.1-sol) plays: watches, decides targets and button programs, keeps its own notebook")
-    ap.add_argument("--thinker", default="codex", choices=("codex", "local"), help="codex: gpt-6.1-sol / gpt-6-luna through the Codex app-server; local: the vLLM server on port 8100, no budget")
+    ap.add_argument("--thinker", default=None, choices=("codex", "local"), help="codex: gpt-6.1-sol / gpt-6-luna through the Codex app-server; local: the vLLM server on port 8100, no budget")
     ap.add_argument("--local-url", default="http://127.0.0.1:8100/v1/chat/completions")
     ap.add_argument("--local-model", default="qwen3.6-35b-a3b-fp8", help="the served model name of the local thinker")
     ap.add_argument("--effort", default="low", help="the thinker's reasoning effort per play answer")

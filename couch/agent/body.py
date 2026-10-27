@@ -425,6 +425,7 @@ class Body(hands.Hands):
         self.motor, self.ack_tick, self.ack_ok = None, -2, np.zeros(n, bool)
         self.consequence = None
         self.goal_control = None
+        self.thinker_provider = None
 
     def enable_consequence(self, state=None):
         self.consequence = continuous.Online(self.dyn, self.n, self.dev, self.tdev, self.learn, state=state, shuffle=self.shuffle,
@@ -1310,6 +1311,8 @@ class Body(hands.Hands):
         sd = {"heads": cpu_state(self.live.state_dict()), "base": cpu_state(self.base.state_dict()), "ctrl": cpu_state(self.ctrl.state_dict()),
               "w": self.w, "learner": "body", "t": clock["t"], "steps": self.steps, "gates": copy.deepcopy(self.gates), "shuffle": self.shuffle,
               "meta": copy.deepcopy(self.meta), "words": word_state["texts"] if word_state is not None else [], "point": self.pt.state() if self.pt is not None else None, "pw": self.pw}
+        if self.thinker_provider is not None:
+            sd["thinker_provider"] = copy.deepcopy(self.thinker_provider)
         if self.goal_control is not None:
             sd["goal_control"] = self.goal_control.state()
         if self.motor is not None:
@@ -1460,7 +1463,7 @@ def frozen_manifest(model=MODEL):
 
 
 def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn=True, train_device=None, run=None, brief=None, shuffle=False, hw=(240, 320), buttons=(), camera=(), points=0.0,
-         notebook=None, yoke=None, inflight=CALLS, steer_force=0, xp=None, replan=REPLAN, motor_credit=0, consequence=0, motion_control=0, motion_goals=None, goal_select="off", thinker_cap=None, thinker="codex", local_url="http://127.0.0.1:8100/v1/chat/completions", local_model="qwen3.8-27b-fp8", **kw):
+         notebook=None, yoke=None, inflight=CALLS, steer_force=0, xp=None, replan=REPLAN, motor_credit=0, consequence=0, motion_control=0, motion_goals=None, goal_select="off", thinker_cap=None, thinker=None, local_url="http://127.0.0.1:8100/v1/chat/completions", local_model="qwen3.8-27b-fp8", **kw):
     xp = (EPS, EPS_FAIL) if xp is None else tuple(float(v) for v in xp)
     from couch.agent.words import Words
     dev = torch.device(device)
@@ -1496,6 +1499,11 @@ def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn
         old = saved["meta"]["manifest"]
         if any(old.get(k) != v for k, v in man.items()):
             raise ValueError("body continuation manifest changed")
+    previous_provider = saved.get("thinker_provider", {"provider": "codex", "model": MODEL}) if saved is not None else {"provider": "codex", "model": MODEL}
+    if thinker is None:
+        thinker = previous_provider["provider"]
+        if thinker == "local":
+            local_model = previous_provider["model"]
     th = words = src = None
     if goals == "think":
         from couch.agent.s2 import S2
@@ -1539,6 +1547,7 @@ def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn
                       "notebook": None if src is None else {"from": str(src), "sha": man.get("notebook")}}), flush=True)
     b = Body(dyn, foot, flow, Proposer(reflex, n), n, factors, dev, hw, samples, seed, th, words, heads, learn, shuffle, run, buttons, camera, train_device, yoke=yoke, meta={"manifest": man},
              pstate=pstate if words is not None else None, force=bool(steer_force), xp=xp, replan=replan)
+    b.thinker_provider = {"provider": thinker, "model": local_model if thinker == "local" else MODEL, "previous": {k: previous_provider[k] for k in ("provider", "model")}}
     if learn and saved is not None:
         try:
             b.restore(saved)
