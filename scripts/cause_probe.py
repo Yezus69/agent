@@ -1,16 +1,19 @@
 import argparse
 import copy
+import functools
 import json
 import math
 from pathlib import Path
 
 import numpy as np
+import cv2
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from couch.agent.motor import onehot
 from scripts.continuous_probe import dataset
+from scripts.motor_sense import view
 
 
 class Probe(nn.Module):
@@ -48,6 +51,52 @@ def loss(scores, positive):
     return (scores.logsumexp(1) - scores.masked_fill(~positive, -torch.inf).logsumexp(1)).mean()
 
 
+def motion_features(run, rows, factors, device, cache):
+    identity = np.asarray([[r["body"], r["t"], round(r["horizon"] * 10)] for r in rows], np.int64)
+    if cache.exists():
+        with np.load(cache) as z:
+            if not np.array_equal(z["identity"], identity):
+                raise ValueError("motion replay identity changed")
+            motion = z["motion"].copy()
+    else:
+        n = json.loads((run / "store/meta.json").read_text())["n"]
+        index = view(run / "store", "thumb", np.int64, (2,), n)
+        motion = []
+        with (run / "store/thumb.dat").open("rb") as stream:
+            @functools.lru_cache(maxsize=512)
+            def frame(body, tick):
+                offset, length = map(int, index[tick, body])
+                if offset < 0 or length <= 0:
+                    raise ValueError("missing raw observed image")
+                stream.seek(offset)
+                out = cv2.imdecode(np.frombuffer(stream.read(length), np.uint8), cv2.IMREAD_GRAYSCALE)
+                if out is None:
+                    raise ValueError("unreadable raw observed image")
+                return out
+
+            @functools.lru_cache(maxsize=512)
+            def flow(body, start, end):
+                a, b = frame(body, start), frame(body, end)
+                field = cv2.calcOpticalFlowFarneback(a, b, None, .5, 3, 15, 3, 5, 1.2, 0)
+                pooled = cv2.resize(field, (7, 5), interpolation=cv2.INTER_AREA)
+                return (pooled / np.asarray([a.shape[1], a.shape[0]]) / ((end - start) / 10)).astype(np.float32).flatten()
+
+            for r in rows:
+                b, t, h = r["body"], r["t"], round(r["horizon"] * 10)
+                old, recent, future = flow(b, t - 2, t - 1), flow(b, t - 1, t), flow(b, t, t + h)
+                motion.append(np.concatenate([old, recent, future, future - recent]))
+        motion = np.stack(motion)
+        if not np.isfinite(motion).all():
+            raise ValueError("nonfinite motion sense")
+        np.savez(cache, identity=identity, motion=motion)
+    known = torch.as_tensor(np.stack([np.concatenate([r["prev"], r["pads"][:1]]) for r in rows]), device=device)
+    x = torch.cat([torch.as_tensor(motion, device=device), onehot(known, factors).flatten(1),
+                   torch.tensor([r["horizon"] for r in rows], device=device)[:, None]], 1)
+    before = x.clone()
+    before[:, 140:280] = 0
+    return x, before
+
+
 @torch.no_grad()
 def evaluate(net, x, actions, positive, different, picks, ids, rows):
     scores = torch.cat([net(x[at], actions[at]) for at in ids.split(128)])
@@ -66,6 +115,7 @@ def main():
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--seed", type=int, default=641200)
     p.add_argument("--device", default="cuda:0")
+    p.add_argument("--sense", choices=("tokens", "motion"), default="tokens")
     a = p.parse_args()
     torch.set_num_threads(1)
     torch.use_deterministic_algorithms(True)
@@ -74,6 +124,8 @@ def main():
     x, actions, positive, different, equivalent = features(rows, candidates, picks, factors, a.device)
     before = x.clone()
     before[:, 3 * 768:4 * 768] = 0
+    if a.sense == "motion":
+        x, before = motion_features(a.run, rows, factors, a.device, a.out.parent / "motion_features.npz")
     train = torch.tensor([i for i, r in enumerate(rows) if r["body"] % 4 != 3], device=a.device)
     held = torch.tensor([i for i, r in enumerate(rows) if r["body"] % 4 == 3], device=a.device)
     torch.manual_seed(a.seed)
@@ -112,7 +164,7 @@ def main():
                                 "real_picks": np.asarray(picks)[at.cpu()].tolist(), "target_picks": wrong_pick.cpu().tolist() if name == "shuffled" else np.asarray(picks)[at.cpu()].tolist(),
                                 "loss": float(value.detach()), "gradient": gradient, "choices_before": scores.argmax(1).cpu().tolist(),
                                 "choices_after": changed.argmax(1).cpu().tolist()}
-    (a.out / "report.json").write_text(json.dumps({"seed": a.seed, "supply": supply, "curves": curves, "traces": traces,
+    (a.out / "report.json").write_text(json.dumps({"seed": a.seed, "sense": a.sense, "supply": supply, "curves": curves, "traces": traces,
         "limits": ["Inverse observability diagnostic: actual future is an explicit input, unavailable to a forward controller.",
                    "R114 split reused for diagnosis; no fresh validation or gameplay claim.", "New diagnostic probe weights never replace the continuing controller."]}, indent=2))
 
