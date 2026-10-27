@@ -617,6 +617,18 @@ only after it agrees with it on the planner's own pools (the WM foot cost ran ag
   kill. Updates come ~1 per minute per arm (16 verified ~10 s attempts each); attempt-level success says little about which
   of ~12 windows mattered. Next: measure offline, on the ~3,700 judged attempts with exact propensities, whether any
   re-weighting of the logged choices changes success beyond a shuffled-return placebo before paying for more play.
+- **The D025 experimenting body: Terra's step grades as credit for 1-s chunk experiments (R073, 10-26 18:17-20:32,
+  runs/lab/Q3-body-learn4, 8 learning / 8 shuffled-label bodies, 18 body-h per arm, 11 Codex points)** — every second each
+  body ran one of 16 two-second chunks (the planner's pick plus 15 generic), ~37% uniform experiments with logged
+  propensities, scored by heads for own-sensed consequences, hindsight reach and Terra's grades of 1-3 step plans. The
+  verdict gate never opened in 9 checks: within-decision AUC of the executed chunk minus a shuffled-label copy wandered
+  -0.035..+0.036 (n 329 to 3,793), bootstrap p5 never above 0; the verdict head beat the base rate only through its state
+  term. The consequence head generalized (held-out 0.11-0.17 vs 0.25-0.32) and the reach head began to use its goal (held-out
+  2.745 vs 2.773, rank 0.50 -> 0.56). Two launches broke first: the greedy candidate's weight cut to 0.03 and repeat door
+  fades counted as arrivals (R068); heads that memorized which candidate ran per decision without using the goal (R069:
+  seen 1.27, held-out 5.14, chance 2.77; fixed with batch-centred goal embeddings, replay 2, dropout). Closest prior: the r1
+  selector above that never left its prior. Lesson: a grade of a 2-15 s step says almost nothing about one 1-s chunk; credit
+  needs an outcome at the chunk's own time scale (as the consequence head had) or steps one chunk long.
 - **Cheap thinkers as the player (10-18 v0 Luna, 10-19 q2 local Qwen3.6, both with the grounder, the agent's own notebook
   and the pre-cd5aa99 prompt variant, as f5)** — Luna 4/12 bodies in the course in 60 min, 0.6 bridge attempts per
   body-hour; Qwen 1/8 in 30 min, 0 bridge attempts; Sol/Astra with the same variant (f5) 9/12 by 34 min, 7.4 per body-hour

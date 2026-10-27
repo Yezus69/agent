@@ -43,14 +43,13 @@ file under 80 lines. Results go to `lab/results.jsonl`, not here.
   unscorable at the obstacle; the death rule calls 40/40 health deaths but reads 6 door wipes at 0 lives as deaths.
 - **Thinker:** Sol was throttled by day (R056, R058, R059) but served C0-a with no retry. Terra (R064, 120 replayed
   prompts): 2.6x faster, agrees with Sol on 9 of 12 pairs, Sol better on 2. Luna pipeline check R060.
-- **C0-d (R065 SP)** on Sol: every link of one answer closed with learning on (carried point, try success, report in the
-  next prompt, 29 rows, 10 updates, rankings changed, w 0), a note reached a rewrite. A pipeline record, not C1's trace.
-- **Owner, 10-26:** D023 made gpt-6.1-terra the thinker. D024 (14:14) dropped D023's pixel hand-off fix and asked for a
-  design, checked against prior art and sized, of a command-based link (short plans in the thinker's words, a controller
-  conditioned on them that learns from hindsight descriptions, the thinker's grades and its own senses, a thinker that
-  learns what the body can do), brought to him before anything is built. The pixel fix (built, 31 tests, never run) is
-  parked in `runs/lab/Q3-handoff-fix/` with a one-life death rule that removes R063's 6 false deaths offline; `REUSE.md`
-  there lists what the command link can take from `two.py` and `player.py` and what would change.
+- **C0-d (R065 SP)** on Sol: every link of one answer closed with learning on; a pipeline record, not C1's trace.
+- **Owner, 10-26:** D023 made gpt-6.1-terra the thinker; D024 asked for a command link (`lab/proposals/2026-10-26-command-link.md`;
+  the pixel fix is parked in `runs/lab/Q3-handoff-fix/` with `REUSE.md`). D025 (override) ran the experimenting body
+  (`couch/agent/body.py`, Terra's own time-zero notebook R066, trace R067): three launches broke (R068 greedy weight and
+  repeat fades as arrivals, R069 heads memorizing picks without their goal, R070 a crash), then **R073 UP**: the verdict
+  gate never opened in 18 body-h per arm; consequences generalized, the reach head began to use its goal, play stayed flat.
+  D026 (override, 19:04) replaced it with a body steered every tick by a pointer learned from Terra's points.
 
 ## Open defects (fix before relying on the measurement)
 
@@ -77,3 +76,5 @@ file under 80 lines. Results go to `lab/results.jsonl`, not here.
 - Codex capacity varies by model and hour: size thinker concurrency from a measured burst, cap calls in flight, and check the
   Codex log (`~/.codex-s2-sqlite/logs_2.sqlite`, `responses_retry`) for 429s before calling a thinker run broken.
 - A running minimum of a per-tick visibility head drops almost every carried point within 10 s; use the current tick's.
+- A 2-15 s step's grade gives a 1-s chunk no within-decision credit (R073); a goal-conditioned head memorizes which candidate
+  ran unless its goal side is centred over the batch and held-out loss is read against a shuffled copy (R069).
