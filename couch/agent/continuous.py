@@ -93,6 +93,8 @@ def batch(rows, device):
 class Learner:
     def __init__(self, dyn, device="cpu", seed=0, batch=16, replay=8, shuffle=False, state=None):
         self.device, self.batch, self.replay, self.shuffle = torch.device(device), int(batch), int(replay), bool(shuffle)
+        if self.device.type == "cuda":
+            torch.use_deterministic_algorithms(True)
         if self.batch < 2 or self.replay < 1:
             raise ValueError("invalid replay budget")
         devices = [self.device.index or 0] if self.device.type == "cuda" else []
