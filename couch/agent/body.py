@@ -482,6 +482,7 @@ class Body(hands.Hands):
         out = super().observe(tok, thumb, hud, pad, first)
         if self.consequence is not None and self.learn:
             previous = self.ph[np.array([self.t - 2, self.t - 1]) % PH].transpose(1, 0, 2)
+            self.consequence.observe_motion(self.t, thumb.cpu().numpy(), previous, self.next, self.reset)
             self.consequence.stream.observe(self.t, self.tok3.cpu().numpy(), previous, self.foot3.cpu().numpy(), self.reset)
         if pad is not None:
             actual = pad.detach().cpu().numpy() if torch.is_tensor(pad) else np.asarray(pad)
@@ -1399,7 +1400,8 @@ class Body(hands.Hands):
                     "motor_sensor_validated": self.motor.sensor_validated, "motor_loss": self.motor.loss}
         if self.consequence is not None:
             out |= {"consequence_updates": self.consequence.learner.steps, "consequence_rows": len(self.consequence.learner.data),
-                    "consequence_loss": self.consequence.learner.loss, "consequence_control": self.consequence.enabled}
+                    "consequence_loss": self.consequence.learner.loss, "consequence_control": self.consequence.enabled,
+                    "motion_rows": len(self.consequence.motion.data), "motion_seen": self.consequence.motion.model.seen}
         out |= {k: v for k, v in c.items() if k.startswith(("end_", "answer_", "fade_", "graded_", "hint_", "cuts", "late_", "steps", "arrived", "steer_", "target_", "replans", "things"))}
         return out | (self.th.stats() if self.th is not None else {})
 

@@ -10,30 +10,7 @@ import torch
 from scripts.cause_probe import features
 from scripts.continuous_probe import dataset
 from scripts.motor_sense import view
-
-
-class Linear:
-    def __init__(self, size, output=70):
-        self.gram = np.eye(size, dtype=np.float64)
-        self.cross = np.zeros((size, output), np.float64)
-        self.weight = np.zeros_like(self.cross)
-        self.seen = 0
-
-    def add(self, x, y):
-        self.gram += x.T @ x
-        self.cross += x.T @ y
-        self.seen += len(x)
-        self.weight = np.linalg.solve(self.gram, self.cross)
-
-    def state(self):
-        return {"gram": self.gram.copy(), "cross": self.cross.copy(), "weight": self.weight.copy(), "seen": self.seen}
-
-    @classmethod
-    def restore(cls, state):
-        out = cls(len(state["gram"]))
-        out.gram, out.cross, out.weight = (state[k].copy() for k in ("gram", "cross", "weight"))
-        out.seen = state["seen"]
-        return out
+from couch.agent.effects import Linear
 
 
 def extract(run, rows, cache):

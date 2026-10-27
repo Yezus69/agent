@@ -13,6 +13,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from couch.agent.motor import onehot
+from couch.agent import effects
 
 
 class DiskReplay:
@@ -318,6 +319,13 @@ class Online:
             self.net.load_state_dict(state["published"])
             self.goals = copy.deepcopy(state["goals"])
         self.stream = Stream(dyn.factors, n, self.enqueue)
+        self.motion = effects.Online(dyn.factors, n, None if archive is None else Path(archive) / "motion", segments, DiskReplay,
+                                     None if state is None else state.get("motion"), shuffle)
+
+    def observe_motion(self, t, images, previous, staged, first):
+        if self.learn:
+            intervals = self.stream.intervals if self.stream.ack_tick == t - 1 else None
+            self.motion.observe(t, images, previous, staged, first, intervals)
 
     def enqueue(self, row):
         if len(self.inbox) >= 4096:
@@ -331,12 +339,13 @@ class Online:
         if not self.learn:
             self.inbox.clear()
             return False
+        motion_changed = self.motion.update()
         while self.inbox:
             self.learner.add(self.inbox.popleft())
         changed = self.learner.update()
         if changed and self.learner.steps % 50 == 0:
             self.net = copy.deepcopy(self.learner.net).to(self.device).eval()
-        return changed
+        return changed or motion_changed
 
     @torch.no_grad()
     def choose(self, body, tok3, prev, foot3, staged, candidates):
@@ -348,8 +357,12 @@ class Online:
         goal = torch.as_tensor(self.goals[body], device=pads.device).float()[None] / 64
         return int(self.net.candidates(tok3[None], prev[None], foot3[None], pads, seconds, goal)[0].argmax())
 
+    def choose_motion(self, body, tick, candidates):
+        return self.motion.choose(body, tick, candidates) if self.enabled else None
+
     def state(self):
         while self.inbox:
             self.learner.add(self.inbox.popleft())
         return {"learner": self.learner.state(), "published": {k: v.detach().cpu().clone() for k, v in self.net.state_dict().items()},
-                "enabled": self.enabled, "goals": copy.deepcopy(self.goals), "boundary_censored": sum(map(len, self.stream.pending))}
+                "enabled": self.enabled, "goals": copy.deepcopy(self.goals), "boundary_censored": sum(map(len, self.stream.pending)),
+                "motion": self.motion.state()}
