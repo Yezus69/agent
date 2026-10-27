@@ -29,6 +29,8 @@ def main():
     p.add_argument("--exclude", type=Path, action="append", default=[])
     p.add_argument("--track", action="store_true")
     p.add_argument("--reuse", type=Path)
+    p.add_argument("--duplicates", type=int, default=0)
+    p.add_argument("--cap", type=float, default=100)
     a = p.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     source = json.loads((a.source / "sensor.json").read_text())
@@ -51,6 +53,12 @@ def main():
     else:
         ids = [r["row"] for r in source["selected"] if r["selection"] == "random"][:a.count]
     jobs = [{"row": i, "body": int(z["body"][i]), "t": int(z["t"][i]), "target": str(z["target"][i])} for i in ids]
+    originals = jobs.copy()
+    if a.duplicates:
+        bodies = sorted({j["body"] for j in originals})
+        for k in range(a.duplicates):
+            available = [j for j in originals if j["body"] == bodies[k % len(bodies)]]
+            jobs.append(available[k // len(bodies)] | {"duplicate": True})
     (a.out / "selection.json").write_text(json.dumps(jobs, indent=2))
     requested = {(j["body"], j["t"] + h) for j in jobs for h in horizons}
     images = {k: full[k] for k in requested} if full is not None else exact_frames(a.run, requested)
@@ -63,7 +71,7 @@ def main():
             images[b, t] = Image.open(io.BytesIO(stream.read(int(size)))).convert("RGB")
     brief = yaml.safe_load(Path("couch/configs/sm64.yaml").read_text())["brief"]
     results = []
-    reused = {r["row"]: r["answer"] for r in map(json.loads, a.reuse.read_text().splitlines())} if a.reuse else {}
+    reused = {(r["row"], r.get("duplicate", False)): r["answer"] for r in map(json.loads, a.reuse.read_text().splitlines())} if a.reuse else {}
     s2 = S2(model="gpt-6.1-terra", effort="medium", log=a.out / "calls.jsonl", workers=2, timeout=120) if not a.reuse else None
     if a.reuse:
         start = 0
@@ -72,13 +80,20 @@ def main():
             s2.close()
             raise RuntimeError("spending meter unavailable")
         start = s2.weekly
-        s2.max_weekly = start + a.points
+        s2.max_weekly = min(a.cap, start + a.points)
+    def get_frames(job):
+        return [images[job["body"], job["t"] + (0 if job.get("duplicate") else h)] for h in horizons]
+    def ask(job):
+        frames = [np.asarray(im.resize((320, 240))) for im in get_frames(job)]
+        return s2.ask(prompt(brief, job["target"], [job["t"] + h for h in horizons], 320, 240, a.region, a.reference), frames, scale=2,
+                      key=str(job["row"]) + ("-duplicate" if job.get("duplicate") else ""))
     try:
-        for job in jobs:
-            frames = [images[job["body"], job["t"] + h] for h in horizons]
+        pending = {j: ask(job) for j, job in enumerate(jobs[:2])} if s2 is not None else {}
+        for index, job in enumerate(jobs):
+            frames = get_frames(job)
             kinds = [f"{im.width}x{im.height}" for im in frames]
             frames = [np.asarray(im.resize((320, 240))) for im in frames]
-            answer = reused[job["row"]] if a.reuse else s2.ask(prompt(brief, job["target"], [job["t"] + h for h in horizons], 320, 240, a.region, a.reference), frames, scale=2, key=str(job["row"])).result()
+            answer = reused[job["row"], job.get("duplicate", False)] if a.reuse else pending.pop(index).result()
             try:
                 measured = (region_measure if a.region else measure)(answer, len(frames), 320, 240)
                 parsed = {k: v.tolist() if isinstance(v, np.ndarray) else v for k, v in measured.items()}
@@ -109,13 +124,16 @@ def main():
                     draw.ellipse((x - 5, y - 5, x + 5, y + 5), outline="yellow", width=2)
             label = str(answer.get("reference", "")) if a.reference and isinstance(answer, dict) else job["target"]
             draw.text((4, 3), f"row{job['row']} b{job['body']} valid={parsed['valid']} reference: {label}", fill="white")
-            canvas.save(a.out / f"clip_{job['row']:05d}.png")
+            canvas.save(a.out / (f"clip_{job['row']:05d}" + ("_duplicate" if job.get("duplicate") else "") + ".png"))
             print(json.dumps({"row": job["row"], "valid": parsed["valid"], "error": error}), flush=True)
             if s2 is not None:
                 s2.meter()
                 if s2.weekly is None or s2.weekly >= s2.max_weekly:
                     break
-        report = {"selected": len(jobs), "completed": len(results), "valid": sum(r["measurement"]["valid"] for r in results),
+                if index + 2 < len(jobs):
+                    pending[index + 2] = ask(jobs[index + 2])
+        report = {"selected": len(jobs), "completed": len(results), "valid": sum(r["measurement"]["valid"] for r in results if not r.get("duplicate")),
+                  "duplicates": sum(bool(r.get("duplicate")) for r in results),
                   "prompt_sha256": hashlib.sha256((REFERENCE_PROMPT if a.reference else REGION_PROMPT if a.region else PROMPT).encode()).hexdigest(), "region": a.region, "reference": a.reference, "meter_start": start, "meter_end": s2.weekly if s2 is not None else 0,
                   "source": str(a.source), "seed": a.seed, "held": a.held, "horizons": horizons, "full_only": a.full_only, "track": a.track, "stats": s2.stats() if s2 is not None else {"s2_calls": 0}}
         (a.out / "report.json").write_text(json.dumps(report, indent=2))
