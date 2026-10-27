@@ -32,7 +32,7 @@ def test_body_counts_keep_exposure_and_missing_grades_separate(tmp_path, monkeyp
 
 
 def records(yes, graded):
-    return [{"target_yes": y, "target_graded": d, "target_steps": d, "moat_ticks": 0, "moat_exits": 0, "room_passes": 0, "room_visits": 0} for y, d in zip(yes, graded)]
+    return [{"ticks": 90, "target_yes": y, "target_graded": d, "target_steps": d, "moat_ticks": 0, "moat_exits": 0, "room_passes": 0, "room_visits": 0} for y, d in zip(yes, graded)]
 
 
 def test_bootstrap_uses_bodies_and_ratios_of_counts():
