@@ -184,6 +184,29 @@ def test_nonempty_optimizer_replay_and_randomness_resume_the_exact_next_update(s
     assert learner.last_trace["indexes"] == restored.last_trace["indexes"]
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+def test_two_restores_own_optimizer_tensors_and_cannot_mutate_the_checkpoint(device):
+    if device.startswith("cuda") and not torch.cuda.is_available():
+        pytest.skip("CUDA backend required")
+    torch.manual_seed(781)
+    parent = Dyn(FACTORS).eval()
+    original = continuous.Learner(parent, device=device, seed=321, batch=4, replay=4)
+    for row in rows():
+        original.add(row)
+    assert original.update() and original.update()
+    checkpoint = original.state()
+    retained = copy.deepcopy(checkpoint)
+    first = continuous.Learner(parent, device=device, state=checkpoint)
+    second = continuous.Learner(parent, device=device, state=checkpoint)
+    second_before = second.state()
+    assert first.update()
+    equal(retained, checkpoint)
+    equal(second_before, second.state())
+    assert second.update()
+    equal(first.state(), second.state())
+    assert first.last_trace == second.last_trace
+
+
 def test_replay_owns_observations_and_inference_does_not_change_learned_state():
     learner = continuous.Learner(Dyn(FACTORS).eval(), batch=2)
     row = rows(2)[0]

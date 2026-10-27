@@ -152,7 +152,7 @@ class Learner:
         if state["version"] != 1 or state["shuffle"] != self.shuffle:
             raise ValueError("incompatible consequence continuation")
         self.net.load_state_dict(state["model"])
-        self.opt.load_state_dict(state["optimizer"])
+        self.opt.load_state_dict(copy.deepcopy(state["optimizer"]))
         self.data, self.rng.bit_generator.state = copy.deepcopy(state["data"]), copy.deepcopy(state["rng"])
         self.shuffle_rng.bit_generator.state = copy.deepcopy(state["shuffle_rng"])
         self.steps, self.used, self.loss = state["steps"], state["used"], state["loss"]
