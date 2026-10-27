@@ -135,7 +135,7 @@ def learn(a, env, run, cfg, buttons):
         stub, own = a.learner in ("stub", "random"), run / "learner.pt"
         mod = importlib.import_module("couch.agent.stub_learner" if stub else a.learner_module)
         takes = inspect.signature(mod.load).parameters
-        kw = ({"plan_hz": a.stub_plan} if stub else {}) | ({"train_device": a.learner_dev} if a.learner_dev else {}) | {k: v for k, v in (("seed", a.seed), ("learn", not a.frozen), ("eps", a.eps), ("goals", a.goals or None), ("run", str(run)), ("brief", cfg["brief"].strip()), ("shuffle", bool(a.shuffle)), ("counters", cfg.get("counters")), ("hud_cols", HUD_COLS), ("buttons", buttons), ("camera", CAMERA), ("points", a.points), ("notebook", a.notebook or None), ("yoke", a.yoke or None), ("inflight", a.inflight), ("steer_force", a.steer_force), ("xp", tuple(float(v) for v in a.xp.split(",")) if a.xp else None), ("replan", a.replan), ("motor_credit", a.motor_credit)) if k in takes}
+        kw = ({"plan_hz": a.stub_plan} if stub else {}) | ({"train_device": a.learner_dev} if a.learner_dev else {}) | {k: v for k, v in (("seed", a.seed), ("learn", not a.frozen), ("eps", a.eps), ("goals", a.goals or None), ("run", str(run)), ("brief", cfg["brief"].strip()), ("shuffle", bool(a.shuffle)), ("counters", cfg.get("counters")), ("hud_cols", HUD_COLS), ("buttons", buttons), ("camera", CAMERA), ("points", a.points), ("notebook", a.notebook or None), ("yoke", a.yoke or None), ("inflight", a.inflight), ("steer_force", a.steer_force), ("xp", tuple(float(v) for v in a.xp.split(",")) if a.xp else None), ("replan", a.replan), ("motor_credit", a.motor_credit), ("consequence", a.consequence)) if k in takes}
         agent = mod.load(str(own) if a.resume and own.exists() else a.learner, n=a.envs, factors=env.factors, device=dev, **kw)
         route.t = max(route.t, int(getattr(agent, "t", route.t)))
         if a.oracle != "off":
@@ -215,6 +215,7 @@ def main():
     ap.add_argument("--yoke", default="", help="couch.agent.body: the learn arm's body/gate.json; this arm's head steers exactly when learn's gate is open (the yoked twin)")
     ap.add_argument("--xp", default="", help="couch.agent.body: experiment share per decision as 'any,failed' (a failed kind is one whose last grade was no); empty keeps 0.3,0.5")
     ap.add_argument("--replan", type=int, default=3, help="couch.agent.body: a greedy steered decision re-plans toward the current target every this many ticks (closed loop)")
+    ap.add_argument("--consequence", type=int, default=0)
     ap.add_argument("--motor-credit", type=int, default=0, help="couch.agent.body: use acknowledged local consequence windows; learning and choice stay disabled until the visual outcome sense is validated")
     ap.add_argument("--steer-force", type=int, default=0, help="couch.agent.body, instrument cards only: steer to the pointer's estimate from its first update, with no gate and no confidence threshold, to walk the steering link")
     ap.add_argument("--tokens", default="/home/yezus/agent/runs/n5/start.pt")

@@ -14,7 +14,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from couch.agent import credit, hands, player, point, two
+from couch.agent import continuous, credit, hands, player, point, two
 from couch.agent.climb import Sense
 from couch.agent.land import auc, pooled
 from couch.agent.motor import Asks, Dyn, Flow, Foot, Head, Proposer, onehot
@@ -419,6 +419,14 @@ class Body(hands.Hands):
             self.pt.cover = 0.0
         self.sg, self.scand, self.shave, self.sjump, self.son, self.closed = np.zeros((n, 2), np.float32), np.zeros((n, 2), np.float32), np.zeros(n, bool), np.zeros(n, bool), np.zeros(n, bool), np.zeros(n, bool)
         self.motor, self.ack_tick, self.ack_ok = None, -2, np.zeros(n, bool)
+        self.consequence = None
+
+    def enable_consequence(self, state=None):
+        self.consequence = continuous.Online(self.dyn, self.n, self.dev, self.tdev, self.learn, state=state, shuffle=self.shuffle)
+
+    def acknowledge_intervals(self, tick, intervals):
+        if self.consequence is not None:
+            self.consequence.stream.acknowledge_intervals(tick, intervals)
 
     def enable_motor(self, state=None):
         if self.rp != 3:
@@ -471,6 +479,9 @@ class Body(hands.Hands):
         if self.cold:
             first, self.cold = torch.ones(self.n, device=self.dev, dtype=torch.bool), False
         out = super().observe(tok, thumb, hud, pad, first)
+        if self.consequence is not None and self.learn:
+            previous = self.ph[np.array([self.t - 2, self.t - 1]) % PH].transpose(1, 0, 2)
+            self.consequence.stream.observe(self.t, self.tok3.cpu().numpy(), previous, self.foot3.cpu().numpy(), self.reset)
         if pad is not None:
             actual = pad.detach().cpu().numpy() if torch.is_tensor(pad) else np.asarray(pad)
             self.last = np.where(np.asarray(first.cpu() if torch.is_tensor(first) else first)[:, None], self.rest, actual).copy()
@@ -755,12 +766,19 @@ class Body(hands.Hands):
                     motor_q[i] = self.motor.scores(self.dyn, h0[j:j + 1], futs[j:j + 1], error, self.rp).cpu().numpy()[0]
         for j, i in enumerate(idx):
             s = self.step[i]
+            visual_choice = False
             eps = s["eps"] if s is not None else self.eps[0]
             greedy = 0 if self.son[i] and i in planned else int(qn[j].argmax()) if self.w > 0 and cid[j] >= 0 else 0
             if self.motor is not None:
                 greedy = 0
             if i in motor_q:
                 greedy = int(motor_q[i].argmax())
+            if self.consequence is not None:
+                previous = torch.as_tensor(self.ph[np.array([t - 2, t - 1]) % PH, i], device=dev)
+                choice = self.consequence.choose(i, self.tok3[i], previous, self.foot3[i], prev[i, 1], futs[j])
+                if choice is not None:
+                    greedy = choice
+                    visual_choice = True
             xp = bool(self.rng.random() < eps)
             pick = int(self.rng.integers(K)) if xp else greedy
             prop = eps / K + (1 - eps) * (pick == greedy)
@@ -772,6 +790,8 @@ class Body(hands.Hands):
             self.open.append(d)
             self.motor_begin(i, t, d["h0"], prev[i, 1].cpu().numpy(), cpu[j, pick], xp, pick, prop)
             self.closed[i] = bool(self.son[i] and not xp and ((pick == 0 and i in planned) or i in motor_q))
+            if visual_choice:
+                self.closed[i] = False
             if self.son[i]:
                 self.counts["steer_decisions"] += 1
                 self.log("steered.jsonl", {"kind": "decision", "t": int(t), "body": int(i), "step": d["step"], "xp": xp, "pick": pick, "loop": bool(self.closed[i]), "goal": [round(float(v), 1) for v in self.sg[i]],
@@ -969,14 +989,14 @@ class Body(hands.Hands):
                     if k == "pw" and self.pt is not None:
                         self.pt.yoke(g.get("coverage"))
             try:
-                if self.t >= self.next_check and self.motor is None:
+                if self.t >= self.next_check and self.motor is None and self.consequence is None:
                     self.next_check += CHECK
                     self.check()
-                if self.pt is not None and self.t >= self.next_pcheck:
+                if self.pt is not None and self.t >= self.next_pcheck and self.consequence is None:
                     self.next_pcheck += PCHECK
                     self.pcheck()
                 busy = self.update()
-                if self.pt is not None:
+                if self.pt is not None and self.consequence is None:
                     busy = self.pt.train(int(self.t)) or busy
             except Exception as e:
                 self.log("learn.jsonl", {"kind": "crash", "t": int(self.t), "error": repr(e)[:500]})
@@ -1007,6 +1027,8 @@ class Body(hands.Hands):
         return True
 
     def update(self):
+        if self.consequence is not None:
+            return self.consequence.update()
         if self.motor is not None:
             return self.motor.update()
         with self.block:
@@ -1246,6 +1268,8 @@ class Body(hands.Hands):
               "meta": copy.deepcopy(self.meta), "words": word_state["texts"] if word_state is not None else [], "point": self.pt.state() if self.pt is not None else None, "pw": self.pw}
         if self.motor is not None:
             sd["motor"] = cpu_state(self.motor.state(full))
+        if self.consequence is not None:
+            sd["consequence"] = cpu_state(self.consequence.state())
         if sd["point"] is not None:
             sd["point"]["net"] = cpu_state(self.pt.net.state_dict())
         if full:
@@ -1324,6 +1348,9 @@ class Body(hands.Hands):
             if "motor" in sd:
                 self.enable_motor(sd["motor"])
                 self.restore_rng()
+            if "consequence" in sd:
+                self.enable_consequence(sd["consequence"])
+                self.restore_rng()
             self.log("learn.jsonl", {"kind": "resume", "t": self.t, "steps": self.steps, "data": self.ndata, "boundary_censored": r["boundary_censored"]})
         except KeyError as e:
             raise ValueError(f"incomplete body continuation checkpoint: missing {e}") from e
@@ -1351,9 +1378,9 @@ class Body(hands.Hands):
         for i in range(self.n):
             if self.step[i] is not None:
                 self.end(i, self.t, "reset")
-        if self.learn and self.ndata:
+        if self.learn and self.ndata and self.consequence is None:
             self.check()
-        if self.learn and self.pt is not None:
+        if self.learn and self.pt is not None and self.consequence is None:
             self.pcheck()
         if self.dir is not None and self.learn:
             self.save(self.dir / "final.pt")
@@ -1369,6 +1396,9 @@ class Body(hands.Hands):
         if self.motor is not None:
             out |= {"motor_updates": self.motor.steps, "motor_data": self.motor.size, "motor_enabled": self.motor.enabled,
                     "motor_sensor_validated": self.motor.sensor_validated, "motor_loss": self.motor.loss}
+        if self.consequence is not None:
+            out |= {"consequence_updates": self.consequence.learner.steps, "consequence_rows": len(self.consequence.learner.data),
+                    "consequence_loss": self.consequence.learner.loss, "consequence_control": self.consequence.enabled}
         out |= {k: v for k, v in c.items() if k.startswith(("end_", "answer_", "fade_", "graded_", "hint_", "cuts", "late_", "steps", "arrived", "steer_", "target_", "replans", "things"))}
         return out | (self.th.stats() if self.th is not None else {})
 
@@ -1379,7 +1409,7 @@ def frozen_manifest(model=MODEL):
 
 
 def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn=True, train_device=None, run=None, brief=None, shuffle=False, hw=(240, 320), buttons=(), camera=(), points=0.0,
-         notebook=None, yoke=None, inflight=CALLS, steer_force=0, xp=None, replan=REPLAN, motor_credit=0, **kw):
+         notebook=None, yoke=None, inflight=CALLS, steer_force=0, xp=None, replan=REPLAN, motor_credit=0, consequence=0, **kw):
     xp = (EPS, EPS_FAIL) if xp is None else tuple(float(v) for v in xp)
     from couch.agent.words import Words
     dev = torch.device(device)
@@ -1462,6 +1492,10 @@ def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn
         b.pw = pw if b.pt is not None else 0.0
         if saved is not None and "motor" in saved:
             b.enable_motor(saved["motor"])
+        if saved is not None and "consequence" in saved:
+            b.enable_consequence(saved["consequence"])
     if motor_credit and b.motor is None:
         b.enable_motor()
+    if consequence and b.consequence is None:
+        b.enable_consequence()
     return b

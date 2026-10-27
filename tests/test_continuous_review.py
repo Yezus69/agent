@@ -1,0 +1,218 @@
+import copy
+
+import numpy as np
+import pytest
+import torch
+
+from couch.agent import continuous
+from couch.agent.motor import Dyn
+from couch.tests.test_body_resume import equal
+
+
+FACTORS = [25] + [2] * 8
+
+
+@pytest.fixture(autouse=True)
+def one_thread():
+    previous = torch.get_num_threads()
+    torch.set_num_threads(1)
+    yield
+    torch.set_num_threads(previous)
+
+
+def interval(t=0, actions=None, durations=None):
+    if actions is None:
+        actions = [[12, 0, 0, 0, 0, 0, 0, 0, 0], [13, 1, 0, 0, 0, 0, 0, 0, 0], [14, 0, 0, 0, 0, 0, 0, 0, 0]]
+    durations = durations or [20000000, 30000000, 50000000]
+    start = 1000000000 + t * 100000000
+    history = {"version": 1, "complete": True, "generation": "native-a", "from_frame": 3 * t + 1,
+               "to_frame": 3 * t + 4, "from_ns": start, "to_ns": start + sum(durations), "segments": []}
+    for j, (pad, duration) in enumerate(zip(actions, durations)):
+        history["segments"].append({"frame": 3 * t + j + 1, "seq": 3 * t + j + 1, "applied_ns": start,
+                                    "capture_ns": start + duration, "client_ns": start - 1, "pad": pad,
+                                    "start_ns": start, "end_ns": start + duration, "duration_ns": duration, "iterations": 1})
+        start += duration
+    return history
+
+
+def inputs(n=2, ticks=3):
+    generator = torch.Generator().manual_seed(90210)
+    tok3 = torch.randint(-50, 51, (n, 3, 15, 20, 64), dtype=torch.int8, generator=generator)
+    prev = torch.zeros(n, 2, len(FACTORS), dtype=torch.long)
+    prev[..., 0] = 12
+    foot3 = torch.tensor([160., 120., 1., 1., 0.]).expand(n, 3, 5).clone()
+    pads = torch.zeros(n, ticks, len(FACTORS), dtype=torch.long)
+    pads[..., 0] = 12
+    pads[1::2, :, 1] = 1
+    return tok3, prev, foot3, pads, torch.full((n, ticks), 0.1)
+
+
+def rows(n=8):
+    tok3, prev, foot3, pads, seconds = inputs(n)
+    result = []
+    for i in range(n):
+        target = tok3[i, -1].clone()
+        target[4:11, 7:14] += 10 if i % 2 else -10
+        result.append({"tok3": tok3[i].numpy().copy(), "prev": prev[i].numpy().copy(), "foot3": foot3[i].numpy().copy(),
+                       "pads": pads[i].numpy().copy(), "seconds": seconds[i].numpy().copy(), "target": target.numpy().copy(),
+                       "body": i % 3, "t": 10 * i})
+    return result
+
+
+def test_native_mixture_keeps_each_action_and_its_actual_duration():
+    history = interval()
+    previous = {"generation": history["generation"], "to_ns": history["from_ns"], "to_frame": history["from_frame"]}
+    pads, seconds = continuous.segments(history, FACTORS, previous)
+    np.testing.assert_array_equal(pads, [s["pad"] for s in history["segments"]])
+    np.testing.assert_allclose(seconds, [0.02, 0.03, 0.05], rtol=0, atol=1e-8)
+    changed = copy.deepcopy(history)
+    changed["segments"][0]["pad"], changed["segments"][2]["pad"] = changed["segments"][2]["pad"], changed["segments"][0]["pad"]
+    alternate, _ = continuous.segments(changed, FACTORS, previous)
+    assert not np.array_equal(pads, alternate)
+
+
+@pytest.mark.parametrize("fault", ["missing_tail", "gap", "overlap", "wrong_duration", "bad_pad", "fractional_pad", "generation", "frame_gap", "incomplete"])
+def test_invalid_native_history_cannot_become_a_training_action(fault):
+    history = interval()
+    previous = {"generation": history["generation"], "to_ns": history["from_ns"], "to_frame": history["from_frame"]}
+    if fault == "missing_tail":
+        history["segments"].pop()
+    elif fault in ("gap", "overlap"):
+        history["segments"][1]["start_ns"] += 1 if fault == "gap" else -1
+    elif fault == "wrong_duration":
+        history["segments"][1]["duration_ns"] += 1
+    elif fault == "bad_pad":
+        history["segments"][1]["pad"][1] = 2
+    elif fault == "fractional_pad":
+        history["segments"][1]["pad"][0] = 12.5
+    elif fault == "generation":
+        previous["generation"] = "another-process"
+    elif fault == "frame_gap":
+        previous["to_frame"] -= 1
+    else:
+        history["complete"] = False
+    with pytest.raises(ValueError):
+        continuous.segments(history, FACTORS, previous)
+
+
+def test_native_and_planner_segmentations_have_the_same_held_input_meaning():
+    torch.manual_seed(774)
+    model = continuous.Model(Dyn(FACTORS).eval())
+    tok3, prev, foot3, pads, _ = inputs(1, 1)
+    h = model.encode(tok3, prev, foot3)
+    one = model.advance(h, pads, torch.tensor([[0.1]]))
+    split = model.advance(h, pads.expand(1, 2, -1), torch.tensor([[0.04, 0.06]]))
+    torch.testing.assert_close(one, split, rtol=1e-6, atol=1e-7)
+    zero_tail = model.advance(h, torch.cat([pads, 1 + pads], 1), torch.tensor([[0.1, 0.0]]))
+    torch.testing.assert_close(one, zero_tail, rtol=0, atol=0)
+
+
+def test_last_executed_button_and_elapsed_time_reach_recurrent_state():
+    torch.manual_seed(775)
+    model = continuous.Model(Dyn(FACTORS).eval())
+    tok3, prev, foot3, pads, seconds = inputs(1)
+    h = model.encode(tok3, prev, foot3)
+    baseline = model.advance(h, pads, seconds)
+    altered = pads.clone()
+    altered[:, -1, -1] = 1
+    assert not torch.equal(baseline, model.advance(h, altered, seconds))
+    assert not torch.equal(baseline, model.advance(h, pads, seconds * 0.5))
+    ordered = pads.clone()
+    ordered[:, 0, 1] = 1
+    assert not torch.equal(model.advance(h, ordered, seconds), model.advance(h, ordered.flip(1), seconds))
+
+
+def test_self_observation_loss_updates_encoder_and_recurrence_without_mutating_parent():
+    torch.manual_seed(776)
+    parent = Dyn(FACTORS).eval()
+    retained = copy.deepcopy(parent.state_dict())
+    learner = continuous.Learner(parent, seed=13, batch=4, replay=4)
+    for row in rows():
+        learner.add(row)
+    before = copy.deepcopy(learner.net.dyn.state_dict())
+    for _ in range(3):
+        assert learner.update()
+    equal(retained, parent.state_dict())
+    for prefix in ("enc.", "gru."):
+        assert any(not torch.equal(v, learner.net.dyn.state_dict()[k]) for k, v in before.items() if k.startswith(prefix))
+        grads = [p.grad for name, p in learner.net.dyn.named_parameters() if name.startswith(prefix) and p.grad is not None]
+        assert grads and all(torch.isfinite(g).all() for g in grads) and any(g.abs().sum() > 0 for g in grads)
+
+
+def test_goal_enters_choice_cost_but_not_future_prediction():
+    torch.manual_seed(777)
+    model = continuous.Model(Dyn(FACTORS).eval())
+    tok3, prev, foot3, pads, seconds = inputs(2)
+    goal = tok3[:, 0].float() / 64
+    before = model.predict(tok3, prev, foot3, pads, seconds).detach().clone()
+    alternatives = pads[:, None].expand(-1, 2, -1, -1).clone()
+    alternatives[:, 1, -1, 1] = 1 - alternatives[:, 1, -1, 1]
+    durations = seconds[:, None].expand(-1, 2, -1).clone()
+    scores = model.candidates(tok3, prev, foot3, alternatives, durations, goal)
+    expected = torch.stack([-(model.predict(tok3, prev, foot3, alternatives[:, k], durations[:, k]) - goal).square().mean((1, 2, 3)) for k in range(2)], 1)
+    torch.testing.assert_close(scores, expected, rtol=1e-6, atol=1e-7)
+    changed_goal = model.candidates(tok3, prev, foot3, alternatives, durations, goal + 1)
+    assert not torch.equal(scores, changed_goal)
+    torch.testing.assert_close(before, model.predict(tok3, prev, foot3, pads, seconds), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("shuffle", [False, True])
+def test_nonempty_optimizer_replay_and_randomness_resume_the_exact_next_update(shuffle):
+    torch.manual_seed(778)
+    parent = Dyn(FACTORS).eval()
+    learner = continuous.Learner(parent, seed=123, batch=4, replay=4, shuffle=shuffle)
+    for row in rows():
+        learner.add(row)
+    assert learner.update() and learner.update()
+    state = learner.state()
+    assert state["optimizer"]["state"]
+    restored = continuous.Learner(parent, seed=999, batch=2, replay=1, shuffle=shuffle, state=state)
+    equal(state, restored.state())
+    assert learner.update() and restored.update()
+    equal(learner.state(), restored.state())
+    assert learner.last_trace["indexes"] == restored.last_trace["indexes"]
+
+
+def test_replay_owns_observations_and_inference_does_not_change_learned_state():
+    learner = continuous.Learner(Dyn(FACTORS).eval(), batch=2)
+    row = rows(2)[0]
+    learner.add(row)
+    snapshot = learner.state()
+    row["tok3"][:] = 0
+    row["target"][:] = 0
+    row["seconds"][:] = 100
+    equal(snapshot, learner.state())
+    tok3, prev, foot3, pads, seconds = inputs(2)
+    with torch.no_grad():
+        learner.net.predict(tok3, prev, foot3, pads, seconds)
+        learner.net.candidates(tok3, prev, foot3, pads[:, None], seconds[:, None], tok3[:, -1].float() / 64)
+    equal(snapshot, learner.state())
+
+
+def test_stream_credits_the_observed_interval_not_a_stale_callback():
+    emitted = []
+    stream = continuous.Stream(FACTORS, 1, emitted.append, horizons=(0.1,))
+    tok3, prev, foot3, _, _ = inputs(1)
+    stream.observe(0, tok3.numpy(), prev.numpy(), foot3.numpy(), np.array([True]))
+    stream.acknowledge_intervals(-30, [interval()])
+    stream.observe(1, (tok3 + 1).numpy(), prev.numpy(), foot3.numpy(), np.array([False]))
+    assert not emitted
+
+
+def test_stream_stores_prior_observation_and_actual_mixed_pads_with_future_only_as_target():
+    emitted = []
+    stream = continuous.Stream(FACTORS, 1, emitted.append, horizons=(0.1,))
+    tok3, prev, foot3, _, _ = inputs(1)
+    original = tok3.numpy().copy()
+    stream.observe(0, original, prev.numpy(), foot3.numpy(), np.array([True]))
+    history = interval()
+    stream.acknowledge_intervals(0, [history])
+    future = (tok3 + 1).numpy()
+    stream.observe(1, future, prev.numpy(), foot3.numpy(), np.array([False]))
+    assert len(emitted) == 1
+    row = emitted[0]
+    np.testing.assert_array_equal(row["tok3"], original[0])
+    np.testing.assert_array_equal(row["target"], future[0, -1])
+    np.testing.assert_array_equal(row["pads"], [s["pad"] for s in history["segments"]])
+    np.testing.assert_allclose(row["seconds"].sum(), 0.1, rtol=0, atol=1e-7)
+    assert row["t"] == 0 and row["body"] == 0
