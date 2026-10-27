@@ -1,4 +1,4 @@
-# State (branch `core`, 2026-10-27, motion steering under frozen comparison)
+# State (branch `core`, 2026-10-27, learned motion steering; gameplay unproved)
 
 Read `AGENTS.md`, then `lab/QUESTION.md`. History: `lab/results.jsonl`, `docs/FAILED.md`, and `runs/review_2026-10-25/`.
 
@@ -6,12 +6,15 @@ Read `AGENTS.md`, then `lab/QUESTION.md`. History: `lab/results.jsonl`, `docs/FA
 
 - Q3 remains proposed, not ratified. Charter/question unchanged; instruments cannot pass B1. No learned policy has a recorded star or transfer pass.
 - Owner requested closing the unjudged motion-learning loop: actual steering, continuing updates/state, frozen and shuffled gameplay comparison.
-- Active: `Q3-motion-control-curve`, frozen code `7569c7f`, `runs/lab/Q3-motion-control-curve/20261027-155635/`.
-- Command: two further5-minute continuing learning legs; parent/middle/final/action-shuffled/legacy frozen reads, each8natural-start bodies×5minutes real time. No thinker, human/model judge, placement or restore.
-- Planned read about16:35Chicago October27; card cap72minutes, integrity/constraint failures only before planned end. Do not stop for negative play.
-- Motion-control primary:35percent lower own-goal MSE, body-bootstrap comparisons with parent/shuffled/earlier checkpoint. Useful gameplay separately reads water-exit exposure/rate, castle retention, deaths/stars/camera share. Sparse gameplay is UP.
+- Completed `Q3-motion-control-curve` at frozen7569c7f: `runs/lab/Q3-motion-control-curve/20261027-155635/`. No run remains active; all states retained.
+- R133/R134 PP instrument: eight bodies×five minutes per parent/middle/final/action-shuffled/legacy arm, real time, new seeds; no human/model grades, thinker, placement or restore.
+- Motion MSE parent0.0450157,middle0.0393015,final0.0400416,shuffle0.0518833. Final11.0percent lower thanparent,22.8percent thanmatchedshuffle; full35percent/continuing-gain criterion fails.
+- Body-bootstrap95percent final-parent[-0.009923,-0.000630],final-shuffle[-0.015888,-0.008103],final-middle[-0.004254,+0.005547].776common complete attempts preserve the modest contrast; no further7→12minute gain established.
+- GameplayUP: final6water exits/8.965exposed minutes (40.16/hour), parent5/4.797min(62.54/hour), legacy28/20.062min(83.74/hour). Sparse events do not establish useful-gameplay improvement.
+- All motion arms0/8castle/room; legacy2/8castle and1/8room, bothcastle entries after a death. All arms0stars. Navigation retention is unestablished; do not promote motionpractice as task-directed play.
+- Frozen motion arms averaged10Hz; native capture-to-send p99<=68.95ms,max190.82ms in logged windows (~first4of5min); receipt-to-send p99<=28.37ms,max188.66ms. Full-run16/24016held controller intervals each. Not perfect deadline compliance; R134 corrects R131/R133 labels.
 - Goal repertoire sealed before training:1174one-second own-motion outcomes from R128, same seeded3-second goal schedule across motion arms. No goal grading or telemetry input.
-- One builder plus one independent reviewer. Reviewer audits source rows, controls, actual sent pads, frozen weights, common-attempt sensitivity and contact sheets.
+- One builder plus one independent reviewer reconstructed every16581motion row and all445newshuffled batches; all four frozen model/score/pad/outcome/goal-bank audits pass, no evaluation writes. Contact sheets inspected.
 - Shared Codex meter remained50 at previous handoff, ceiling53; this work spends0thinker points. No new thinker calls queued.
 
 ## Continuing state and controls
@@ -35,19 +38,21 @@ Read `AGENTS.md`, then `lab/QUESTION.md`. History: `lab/results.jsonl`, `docs/FA
 - R130 SP:56checks/8.68s; actual Body.act decisive-button changes and injected mask failure, frozen no-fit guard, past-only causality, goal/RNG/pending-batch/disk/shuffled continuation.
 - R131 SP: actual native steering plus persistent learning; all4700retained rows independently reconstructed,2361oldrows exact; fitted2336→3520→4672; partial25→18→28.
 - Native1190sent choices exact; frozen4792scores and4784sent pads exact,4361firstpads differ from fallback;0frozen replay writes. All goals trace to own prior replay.
-- Eight frozen bodies10Hz; capture-to-pad p99 28.33ms,max78.66ms,0held controller intervals. Frozen152complete motion attempts, MSE0.04326489, between-body SD0.00862968.0castle/water exits/stars/deaths in1minute.
+- Eight frozen bodies10Hz; native capture-to-send p99 62.70ms,max106.25ms; receipt-to-send p99 28.33ms,max78.66ms;0held controller intervals. Frozen152complete motion attempts, MSE0.04326489, between-body SD0.00862968.0castle/water exits/stars/deaths in1minute.
 - R131 source/audit/inspected play: `runs/lab/Q3-motion-control-native/20261027-155037/{reviewer_review.json,reviewer_play.png,diagnostic_read.json}`.
 - Important evaluator correction: old merged water helper counted restart at tick600 as an escape. Original R128 has0true exits/392exposed ticks, not91.8/hour. New reader splits ordinary restarts.
-- Curve middle checkpoint currently retained10623rows/10592fitted/31pending; prior prefixes unchanged. This is continuation evidence, not control/gameplay improvement.
+- Curve middle10623rows/10592fitted/31pending; final16581rows/16576fitted/5pending. Original2361rows exact, all earlier archive prefixes and old network states retained. Twelve additional body-minutes; two correlated horizons per observation are not independent interactions.
+- Same-input executed-choice trace: `lab/cards/Q3-motion-control-curve.trace.md`. Full report, independent audits and curve image under155635. Original Q3-point checkpoint hash rechecked unchanged.
+- The final motion error is1.185times an algebraic zero-flow reference on common attempts; this is not an executed no-op policy. Final motion energy increased and camera share9.93percent vsparent10.26percent, so simple quiescence/camera exploitation does not explain the small parent contrast. Goal quality remains weak.
 
 ## Implementation and boundaries
 
 - `couch/agent/effects.py`: same measured adjacent-motion model; current visual context sensed synchronously, fitting and replay writes remain on background learner. Atomic published(weight,seen) snapshot controls/logs actual candidate choice.
 - `Body.motion_decide` selects a next pad every tick, with30percent random exploration while learning and none during frozen reads. All generic action factors remain available. Replanning never credits an abandoned suffix: labels use actual native pads/durations.
 - `--motion-control 1 --motion-goals <sealed npz>` enables the path. Saved enabled controller, goals, goal RNG and partial batch persist on continuation. Frozen copies get the sealed goal bank and new-seed schedule, no fitting/replay writes.
-- Detailed `body/motion_choices.jsonl` and `motion_outcomes.jsonl` are the audit sources. Live7569minute summaries show0motion_choices due to a reset-counter reporting bug; root code fixes it to captured counters. It does not affect actions or detailed evidence.
+- Detailed `body/motion_choices.jsonl` and `motion_outcomes.jsonl` are the audit sources. Live7569minute summaries had0motion_choices due to a reset-counter reporting bug; corrected afterward. R132 SP:56checks pass including actual nonzero summary counts, with no extra gameplay.
 - `scripts/motion_control.py` seals source/repertoire and builds matched shuffled checkpoints; `scripts/motion_control_read.py` reads sealed telemetry only after play and reports exposure/coverage/body-bootstrap comparisons.
-- Coarse image-motion matching includes camera effects. No precise jump, task-directed goal selection, gameplay gain, second-game or robot-transfer claim follows from prediction or steering alone.
+- Motion mode draws remembered flow goals and bypasses the old navigation planner. There is no preference connecting those goals to the brief/HUD objective. No precise jump, task-directed goal learning, gameplay gain, second-game or robot-transfer claim follows. Steering remains opt-in and its continuing diagnostic state stays enabled/preserved.
 - Existing token predictor and original parameters remain retained. Token-control and old geometry-motor gates remain OFF; only explicit motion-control mode steers this lifetime.
 
 ## Earlier gameplay and remaining provenance

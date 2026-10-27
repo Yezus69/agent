@@ -64,3 +64,5 @@ when the window closes.
   Read at R123/R127 (10-27): adjacent motion exposes a repeatable action effect, and a compact forward learner generalizes
   to938 fresh clips on eight new bodies (1s rank0.64136 vs frozen0.5, shuffled0.49811..0.53135). Useful game control and robot
   transfer remain unestablished. Read at R126/R128: production checks and full native source/continuation audit pass; all2361rows trace to own pixels and applied pads. Control remains off; no game-skill or robot-transfer claim.
+
+Read at R131/R133/R134 (10-27): biological-learning follow-through now reaches executed pads and retained updates without grades. Realized remembered-motion error falls11.0percent vs frozen and22.8percent vs matched action-shuffle, but no7→12minute gain, no registered full-curve pass and no useful-gameplay/retention pass. Prior navigation achieves2/8castle entries vs0/8motion arms. The remaining goal-preference gap is explicit; no new architecture, simulator, rule or protected-question change was launched. All old and new learned state remains.
