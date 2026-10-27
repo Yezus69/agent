@@ -38,7 +38,7 @@ def main():
         raise ValueError('too few independent bodies')
     rng = np.random.default_rng(47261)
     draws = rng.integers(0, len(unique), (10000, len(unique)))
-    reports, weights, records, permutations = {}, {}, [], []
+    reports, weights, records, permutations, body_errors = {}, {}, [], [], {}
     for fraction in (.5, 1.):
         predictions = np.full((len(rows), 8), np.nan)
         fold_counts = []
@@ -67,13 +67,15 @@ def main():
             raise ValueError('unpredicted held observations')
         loss = np.square(predictions - y[:, None])
         per_body = np.stack([loss[bodies == body].mean(0) for body in unique])
+        body_errors[fraction] = per_body
         comparisons = {}
         for name, reference in [('context_only', per_body[:, 1]), ('shuffled_mean', per_body[:, 2:7].mean(1)), ('constant', per_body[:, 7])]:
             difference = per_body[:, 0] - reference
             comparisons[name] = {'brier_difference': float(difference.mean()), 'relative_reduction': float(1 - per_body[:, 0].mean() / reference.mean()), 'ci95': np.quantile(difference[draws].mean(1), [.025, .975]).tolist()}
         reports[str(fraction)] = {'folds': fold_counts, 'brier_equal_body': dict(zip(['real', 'context_only', 'shuffle0', 'shuffle1', 'shuffle2', 'shuffle3', 'shuffle4', 'constant'], per_body.mean(0).tolist())), 'auc_pooled': [auc(y, predictions[:, k]) for k in range(8)], 'comparisons': comparisons}
         records += [{'fraction': fraction, 'id': r['id'], 'body': r['body'], 'completion': int(y[i]), 'prediction': predictions[i].tolist()} for i, r in enumerate(rows)]
-    report = {'scope': 'Own completion-label predictability only; no gameplay or objective-value claim. Prefix fits use retrospectively graded outcomes, not live checkpoint times. These diagnostic weights are not promoted.', 'sources': {str(p.resolve()): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}, 'rows': len(rows), 'worked': dict(collections.Counter(r['worked'] for r in rows)), 'body_clusters': unique.tolist(), 'outcome': 'worked yes=1, no=0; partly and censored excluded', 'features': 'Executed goal in its original64Dcontext and256Dgoal embedding,97fixed features. Context-only uses first33.', 'fit': 'Ridge2, leave-one-body-out; five outcome permutations perfold; no evaluator inputs.', 'uncertainty': 'Paired body bootstrap10000draws seed47261; Brier is mean of body means, AUC pooled.', 'prefixes': reports}
+    later = body_errors[1.][:, 0] - body_errors[.5][:, 0]
+    report = {'scope': 'Own completion-label predictability only; no gameplay or objective-value claim. Prefix fits use retrospectively graded outcomes, not live checkpoint times. These diagnostic weights are not promoted.', 'sources': {str(p.resolve()): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}, 'rows': len(rows), 'worked': dict(collections.Counter(r['worked'] for r in rows)), 'body_clusters': unique.tolist(), 'outcome': 'worked yes=1, no=0; partly and censored excluded', 'features': 'Executed goal in its original64Dcontext and256Dgoal embedding,97fixed features. Context-only uses first33.', 'fit': 'Ridge2, leave-one-body-out; five outcome permutations perfold; no evaluator inputs.', 'uncertainty': 'Paired body bootstrap10000draws seed47261; Brier is mean of body means, AUC pooled.', 'prefixes': reports, 'full_minus_half': {'brier_difference': float(later.mean()), 'ci95': np.quantile(later[draws].mean(1), [.025, .975]).tolist()}}
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
     (args.out / 'predictions.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in records))
