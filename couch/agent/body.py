@@ -633,7 +633,7 @@ class Body(hands.Hands):
         due = [i for i in range(n) if (t - i) % EVERY == 0 and self.drun[i] == 0]
         if due:
             self.decide(due, t, prev, new)
-        self.counts["steer_exec"] += int((self.closed & self.son & (t - self.buf_t < self.rp)).sum())
+        self.counts["steer_exec"] += int((self.closed & (t - self.buf_t < self.rp)).sum())
         self.label(t)
         if self.th is not None and not self.th.capped:
             self.ask(t)
