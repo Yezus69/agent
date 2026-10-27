@@ -55,7 +55,12 @@ class Model(nn.Module):
         for j in range(pads.shape[1]):
             elapsed = elapsed + seconds[:, j:j + 1]
             finish = torch.ones_like(elapsed, dtype=torch.bool) if j + 1 == pads.shape[1] else ((pads[:, j] != pads[:, j + 1]).any(-1, keepdim=True) | (seconds[:, j + 1:j + 2] == 0))
-            next_h = self.dyn.gru(p[:, j:j + 1], h[None].contiguous())[1][0]
+            gru = self.dyn.gru
+            ir, iz, inn = F.linear(p[:, j], gru.weight_ih_l0, gru.bias_ih_l0).chunk(3, -1)
+            hr, hz, hn = F.linear(h, gru.weight_hh_l0, gru.bias_hh_l0).chunk(3, -1)
+            proposal = torch.tanh(inn + torch.sigmoid(ir + hr) * hn)
+            update = torch.sigmoid(iz + hz)
+            next_h = (1 - update) * proposal + update * h
             amount = -torch.expm1(-elapsed / 0.1)
             h = torch.where(finish, h + amount * (next_h - h), h)
             elapsed = torch.where(finish, 0, elapsed)

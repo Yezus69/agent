@@ -5,7 +5,7 @@ import pytest
 import torch
 
 from couch.agent import body, continuous
-from couch.agent.motor import Dyn
+from couch.agent.motor import Dyn, onehot
 from couch.tests.test_body import make, step
 from couch.tests.test_body_resume import equal, factory, observed, populate, resume_parent
 
@@ -121,6 +121,16 @@ def test_last_executed_button_and_elapsed_time_reach_recurrent_state():
     ordered = pads.clone()
     ordered[:, 0, 1] = 1
     assert not torch.equal(model.advance(h, ordered, seconds), model.advance(h, ordered.flip(1), seconds))
+
+
+def test_explicit_recurrence_matches_retained_gru_weights():
+    torch.manual_seed(780)
+    model = continuous.Model(Dyn(FACTORS).eval())
+    tok3, prev, foot3, pads, seconds = inputs(2, 1)
+    h = model.encode(tok3, prev, foot3)
+    expected_gru = model.dyn.gru(onehot(pads, FACTORS), h[None].contiguous())[1][0]
+    expected = h + (-torch.expm1(torch.tensor(-1.0))) * (expected_gru - h)
+    torch.testing.assert_close(model.advance(h, pads, seconds), expected, rtol=1e-6, atol=1e-7)
 
 
 def test_self_observation_loss_updates_encoder_and_recurrence_without_mutating_parent():
@@ -288,3 +298,27 @@ def test_remembered_goal_choice_becomes_executed_pad_without_pointer_replan_repl
         assert agent.counts["replans"] == 0
     finally:
         agent.disk.shutdown(wait=True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA backend required")
+def test_cuda_backward_after_frozen_read_updates_shared_recurrence():
+    torch.manual_seed(779)
+    learner = continuous.Learner(Dyn(FACTORS).eval(), device="cuda:0", seed=17, batch=4, replay=4)
+    for row in rows():
+        learner.add(row)
+    before = copy.deepcopy(learner.net.dyn.state_dict())
+    for _ in range(3):
+        with torch.no_grad():
+            x = continuous.batch(learner.data[:4], learner.device)
+            prediction = learner.net.predict(x["tok3"], x["prev"], x["foot3"], x["pads"], x["seconds"])
+            assert torch.isfinite(prediction).all()
+        assert learner.update()
+    for prefix in ("enc.", "gru."):
+        assert any(not torch.equal(v, learner.net.dyn.state_dict()[k]) for k, v in before.items() if k.startswith(prefix))
+    assert np.isfinite(learner.loss)
+    state = learner.state()
+    resumed = continuous.Learner(Dyn(FACTORS).eval(), device="cuda:0", seed=567, state=state)
+    equal(state, resumed.state())
+    assert learner.update() and resumed.update()
+    equal(learner.state(), resumed.state())
+    assert learner.last_trace == resumed.last_trace
