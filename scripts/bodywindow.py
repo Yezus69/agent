@@ -18,7 +18,7 @@ def rows(p):
 
 
 def main():
-    p = argparse.ArgumentParser(description="D025 first window (protocol 4): updates, action-dependent scores, buttons fired by experiments, the executed-pad link, labels; one arm")
+    p = argparse.ArgumentParser(description="D025/D026 first window (protocol 4): updates, action-dependent scores, buttons fired by experiments, the executed-pad link (closed-loop steered decisions apart), labels; one arm")
     p.add_argument("run")
     a = p.parse_args()
     run = Path(a.run)
@@ -37,16 +37,21 @@ def main():
         pad = {(int(x["body"]), int(x["tick"])): x["pad"] for x in tr}
         k = np.arange(len(D))
         pk = D["futs"][k, D["pick"]]
-        ok_c = ok_e = n = 0
+        closed = {(r["body"], r["t"]) for r in rows(run / "body" / "steered.jsonl") if r.get("kind") == "decision" and r.get("loop")}
+        ok_c = ok_e = n = nl = ok_l = 0
         for j in range(len(D)):
             seq = [pad.get((int(D["body"][j]), int(D["t"][j]) + u)) for u in range(1, 21)]
             if any(s is None for s in seq):
                 continue
-            n += 1
             seq = np.stack(seq)
-            ok_c += bool((seq[:10] == pk[j, :10]).all())
             ok_e += bool((seq == D["exe"][j]).all())
-        out["executed_link"] = {"checked": n, "sent_equals_candidate_first10": ok_c, "stored_exe_equals_sent_20": ok_e}
+            if (int(D["body"][j]), int(D["t"][j])) in closed:
+                nl += 1
+                ok_l += bool((seq[:3] == pk[j, :3]).all())
+                continue
+            n += 1
+            ok_c += bool((seq[:10] == pk[j, :10]).all())
+        out["executed_link"] = {"checked": n, "sent_equals_candidate_first10": ok_c, "stored_exe_equals_sent_20": ok_e, "closed_loop_checked": nl, "closed_loop_sent_equals_candidate_first3": ok_l}
     c = D["cons"]
     out["consequence_rates"] = {name: round(float(np.nanmean(c[:, j])), 4) if (~np.isnan(c[:, j])).any() else None for j, name in enumerate(body.CONS)}
     print(json.dumps(out, indent=1))
