@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import torch
 
-from couch.agent import body, player
+from couch.agent import body, motor, player, point
 from couch.agent.motor import Chunks, Dyn, Head, Proposer
 from couch.agent.words import canon
 
@@ -73,9 +73,10 @@ class S2:
         pass
 
 
-def plan(*steps, grades=(), hint=(-1, -1)):
-    return {"where": "grass", "grades": [{"step": k, "worked": w, "at_s": s, "did": d} for k, w, s, d in grades], "plan": [{"do": d, "done_when": "it is done", "within_s": w} for d, w in steps],
-            "hint_x": hint[0], "hint_y": hint[1], "note": "", "keep_frame": False}
+def plan(*steps, grades=(), hint=(-1, -1), things=()):
+    return {"where": "grass", "grades": [{"step": k, "worked": w, "at_s": s, "did": d} for k, w, s, d in grades],
+            "plan": [{"do": st[0], "done_when": "it is done", "within_s": st[1], "target": st[2] if len(st) > 2 else ""} for st in steps], "hint_x": hint[0], "hint_y": hint[1],
+            "things": [{"name": nm, "x": x, "y": y} for nm, x, y in things], "note": "", "keep_frame": False}
 
 
 def make(tmp, n=2, learn=False, shuffle=False, think=True, s2=None, words=None, dev="cpu"):
@@ -341,6 +342,29 @@ def test_the_twin_steers_exactly_when_the_learn_gate_is_open(tmp_path, monkeypat
     assert a.w == 1.0
 
 
+def test_the_pointer_gate_opens_steering_in_learn_and_the_twin_follows_it(tmp_path):
+    (tmp_path / "learn").mkdir()
+    (tmp_path / "twin").mkdir()
+    learn, _ = make(tmp_path / "learn", n=1, learn=True, think=False)
+    learn.pcheck()
+    assert learn.pw == 0.0 and not body.json.loads((tmp_path / "learn" / "body" / "point_gate.json").read_text())["open"]
+    twin, _ = make(tmp_path / "twin", n=1, learn=True, shuffle=True, think=False)
+    twin.yoke = str(tmp_path / "learn" / "body" / "gate.json")
+    (tmp_path / "learn" / "body" / "gate.json").write_text('{"open": false}')
+    twin.start()
+    time.sleep(0.5)
+    assert twin.pw == 0.0 and twin.w == 0.0
+    learn.pt.open = True
+    learn.pcheck()
+    assert learn.pw == 1.0
+    t0 = time.time()
+    while twin.pw == 0.0 and time.time() - t0 < 12:
+        time.sleep(0.2)
+    twin.halt = True
+    twin.thread.join(10)
+    assert twin.pw == 1.0 and twin.w == 0.0
+
+
 def test_the_verdict_contrast_gives_every_candidate_an_equal_weighted_share_the_greedy_one_included(tmp_path, monkeypatch):
     monkeypatch.setattr(body, "RATIO", 8)
     a, _ = make(tmp_path, n=8, learn=True, think=False, words=Words(), dev=DEV)
@@ -476,3 +500,138 @@ def test_no_tick_waits_for_a_thinker_or_an_encoder_that_take_seconds(tmp_path, m
     gaps = np.diff(env.times[30:]) * 1000
     assert len(env.times) > 300 and gaps.max() < 100, (len(env.times), float(gaps.max()))
     assert any(c["key"].startswith("play") for c in s2.calls) and a.counts["steps"] + sum(1 for s in a.steps_by.values()) >= 0
+
+
+def test_a_step_target_is_one_of_the_named_things_or_nothing():
+    a = body.parse(plan(("walk to the red door", 5, "Red Door."), ("jump", 3, "the moon"), things=[("red door", 10, 20), ("bad", 400, 20), ("tree", -1, 5), ("red door", 30, 30)]), (240, 320))
+    assert a["things"] == [{"name": "red door", "x": 10.0, "y": 20.0}], a["things"]
+    assert (a["plan"][0]["target"], a["plan"][0]["tk"], a["plan"][1]["target"], a["plan"][1]["tk"]) == ("red door", 0, "", -1)
+    assert body.parse(plan(("walk", 5)), (240, 320))["things"] == []
+
+
+def test_terra_things_become_labels_in_pixels_on_the_ask_frame_tokens(tmp_path):
+    a, s2 = make(tmp_path, n=1, learn=True)
+    seen = {}
+
+    def tick():
+        seen[a.t] = toks(a.t, 1)
+        step(a, tok=seen[a.t])
+
+    while not s2.calls:
+        tick()
+        assert a.t < 400
+    t0 = int(s2.calls[0]["key"].split(":")[2])
+    for _ in range(7):
+        tick()
+    s2.calls[0]["f"].set_result(plan(("walk to the red door", 5, "red door"), things=[("red door", 296, 40), ("tall tree", 24, 200)]))
+    while not a.pt.inbox:
+        tick()
+        assert a.t < t0 + 100
+    tok, rows = a.pt.inbox[0]
+    assert torch.equal(tok.cpu(), seen[t0][0]) and not torch.equal(tok.cpu(), seen[a.t - 1][0])
+    assert [(r["x"], r["y"], r["t"], r["body"]) for r in rows] == [(296.0, 40.0, t0, 0), (24.0, 200.0, t0, 0)], rows
+    a.pt.drain()
+    r = a.pt.rows[:a.pt.nr]
+    assert (a.pt.frames[0] == seen[t0][0].numpy()).all() and r["x"].tolist() == [296.0, 24.0] and r["y"].tolist() == [40.0, 200.0] and r["k"].tolist() == [2, 2] and r["t"].tolist() == [t0, t0]
+    until(a, lambda: a.step[0] is not None)
+    assert a.step[0]["target"] == "red door" and a.step[0]["tc"] == rows[0]["c"] != rows[1]["c"]
+
+
+class Marker(torch.nn.Module):
+    def forward(self, x, p):
+        return x[:, 0].flatten(1) * 20
+
+
+def marked(cell, n=1):
+    tk = torch.full((n, 15, 20, 64), 30, dtype=torch.int8)
+    tk[..., 0] = 0
+    tk[:, cell[1], cell[0], 0] = 127
+    return tk
+
+
+def px(cell):
+    return np.array([cell[0] * 16 + 8, cell[1] * 16 + 8], np.float32)
+
+
+def steering(tmp_path, monkeypatch, marker=True):
+    a, s2 = make(tmp_path, n=1, learn=True)
+    goals, orig = [], motor.Planner.__call__
+
+    def rec(self, dyn, idx, tok3, prev, foot3, g, *r, **k):
+        goals.append((a.t, list(idx), g.cpu().numpy().copy()))
+        return orig(self, dyn, idx, tok3, prev, foot3, g, *r, **k)
+
+    monkeypatch.setattr(motor.Planner, "__call__", rec)
+    if marker:
+        a.pt.net = Marker()
+    a.pt.thr, a.pw = 0.0, 1.0
+    until(a, lambda: len(s2.calls) >= 1, tok=marked((5, 3)))
+    s2.calls[0]["f"].set_result(plan(("walk to the red door", 15, "red door"), things=[("red door", 88, 56)]))
+    until(a, lambda: a.step[0] is not None, tok=marked((5, 3)))
+    return a, goals
+
+
+def test_steering_follows_the_per_tick_estimate_not_the_ask_time_point(tmp_path, monkeypatch):
+    a, goals = steering(tmp_path, monkeypatch)
+    step(a, tok=marked((5, 3)))
+    assert a.son[0] and np.abs(a.sg[0] - px((5, 3))).max() < 2
+    step(a, tok=marked((15, 11)))
+    assert a.son[0] and np.abs(a.sg[0] - px((5, 3))).max() < 2
+    step(a, tok=marked((15, 11)))
+    assert np.abs(a.sg[0] - px((15, 11))).max() < 2
+    step(a, tok=marked((0, 14)))
+    assert np.abs(a.sg[0] - px((15, 11))).max() < 2
+    for _ in range(5):
+        step(a, tok=marked((16, 11)))
+    assert np.abs(a.sg[0] - px((16, 11))).max() < 1
+    t0 = a.t
+    until(a, lambda: any(t >= t0 and 0 in idx for t, idx, _ in goals), tok=marked((16, 11)))
+    g = [x for t, idx, x in goals if t >= t0 and 0 in idx][0]
+    assert np.abs(g[0] - px((16, 11))).max() < 1, g
+    a.pt.thr = 2.0
+    t1 = a.t
+    until(a, lambda: a.t - 1 > t1 and (a.t - 1) % body.EVERY == 0, tok=marked((16, 11)))
+    g = [x for t, idx, x in goals if t > t1 and 0 in idx][-1]
+    assert not a.son[0] and np.abs(g[0] - a.goal[0].numpy()).max() < 1e-3 and np.abs(g[0] - px((16, 11))).max() > 4, (g, a.goal[0])
+
+
+def test_greedy_steered_decisions_replan_every_3_ticks_and_experiments_run_their_chunk_open_loop(tmp_path, monkeypatch):
+    a, _ = steering(tmp_path, monkeypatch)
+    hist, chunks = {}, {}
+    for eps in (0.0, 1.0):
+        a.step[0]["eps"] = eps
+        for _ in range(35):
+            step(a, tok=marked((15, 11)))
+            hist[a.t - 1] = a.last[0].tolist()
+            chunks |= {d["t"]: d["futs"][d["pick"]].tolist() for d in a.open}
+    flush(a)
+    rows = player_rows(tmp_path, "steered.jsonl")
+    rep = {r["t"]: r for r in rows if r["kind"] == "replan"}
+    greedy = [r for r in rows if r["kind"] == "decision" and r["loop"] and r["t"] + 11 <= max(hist)]
+    xp = [r for r in rows if r["kind"] == "decision" and r["xp"] and r["t"] + 11 <= max(hist)]
+    assert len(greedy) >= 2 and len(xp) >= 2 and all(not r["xp"] and r["pick"] == 0 for r in greedy), rows
+    for r in greedy:
+        for k, us in ((3, (1, 2, 3)), (6, (1, 2, 3)), (9, (1,))):
+            assert r["t"] + k in rep, (r, sorted(rep))
+            assert [hist[r["t"] + k + u] for u in us] == rep[r["t"] + k]["pads"][:len(us)]
+    for r in xp:
+        assert not any(r["t"] + k in rep for k in range(1, body.EVERY))
+        assert [hist[r["t"] + u] for u in range(1, body.EVERY + 1)] == chunks[r["t"]][:body.EVERY]
+
+
+def test_the_pad_loop_never_waits_for_pointer_training(tmp_path, monkeypatch):
+    slow = point.xent
+    monkeypatch.setattr(point, "xent", lambda lg, y: (time.sleep(0.4), slow(lg, y))[1])
+    a, _ = steering(tmp_path, monkeypatch, marker=False)
+    for k in range(40):
+        a.pt.add(toks(k, 1)[0], [{"x": 100.0, "y": 50.0, "c": 0, "did": 1000 + k, "body": k % 3, "t": 0}, {"x": 200.0, "y": 150.0, "c": 1, "did": 1000 + k, "body": k % 3, "t": 0}])
+    a.update = lambda: False
+    a.start()
+    times, end = [], time.time() + 4.0
+    while time.time() < end:
+        t1 = time.perf_counter()
+        step(a, tok=marked((15, 11)))
+        times.append(time.perf_counter() - t1)
+    a.halt = True
+    a.thread.join(10)
+    assert a.pt.steps >= 2 and a.counts["steer_ticks"] >= 20 and max(times) < 0.25, (a.pt.steps, a.counts["steer_ticks"], max(times))

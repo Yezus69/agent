@@ -135,7 +135,7 @@ def learn(a, env, run, cfg, buttons):
         stub, own = a.learner in ("stub", "random"), run / "learner.pt"
         mod = importlib.import_module("couch.agent.stub_learner" if stub else a.learner_module)
         takes = inspect.signature(mod.load).parameters
-        kw = ({"plan_hz": a.stub_plan} if stub else {}) | ({"train_device": a.learner_dev} if a.learner_dev else {}) | {k: v for k, v in (("seed", a.seed), ("learn", not a.frozen), ("eps", a.eps), ("goals", a.goals or None), ("run", str(run)), ("brief", cfg["brief"].strip()), ("shuffle", bool(a.shuffle)), ("counters", cfg.get("counters")), ("hud_cols", HUD_COLS), ("buttons", buttons), ("camera", CAMERA), ("points", a.points), ("notebook", a.notebook or None), ("yoke", a.yoke or None)) if k in takes}
+        kw = ({"plan_hz": a.stub_plan} if stub else {}) | ({"train_device": a.learner_dev} if a.learner_dev else {}) | {k: v for k, v in (("seed", a.seed), ("learn", not a.frozen), ("eps", a.eps), ("goals", a.goals or None), ("run", str(run)), ("brief", cfg["brief"].strip()), ("shuffle", bool(a.shuffle)), ("counters", cfg.get("counters")), ("hud_cols", HUD_COLS), ("buttons", buttons), ("camera", CAMERA), ("points", a.points), ("notebook", a.notebook or None), ("yoke", a.yoke or None), ("inflight", a.inflight), ("steer_force", a.steer_force)) if k in takes}
         agent = mod.load(str(own) if a.resume and own.exists() else a.learner, n=a.envs, factors=env.factors, device=dev, **kw)
         if a.oracle != "off":
             import landings
@@ -212,6 +212,7 @@ def main():
     ap.add_argument("--restart-every", type=float, default=0.0, help="lock-step only: relaunch every game in place after this many game-minutes (600 ticks each), keeping its save (a game restart, H4); 0 = never")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--yoke", default="", help="couch.agent.body: the learn arm's body/gate.json; this arm's head steers exactly when learn's gate is open (the yoked twin)")
+    ap.add_argument("--steer-force", type=int, default=0, help="couch.agent.body, instrument cards only: steer to the pointer's estimate from its first update, with no gate and no confidence threshold, to walk the steering link")
     ap.add_argument("--tokens", default="/home/yezus/agent/runs/n5/start.pt")
     ap.add_argument("--heads", default=HEADS)
     ap.add_argument("--point", type=int, default=1, help="System 2 (gpt-6.1-sol) plays: watches, decides targets and button programs, keeps its own notebook")
@@ -220,7 +221,7 @@ def main():
     ap.add_argument("--local-model", default="qwen3.6-35b-a3b-fp8", help="the served model name of the local thinker")
     ap.add_argument("--effort", default="low", help="the thinker's reasoning effort per play answer")
     ap.add_argument("--tier", default="", help="Codex serviceTier for play calls ('priority' answers faster at a higher usage rate)")
-    ap.add_argument("--inflight", type=int, default=4, help="at most this many thinker turns in flight per model lane")
+    ap.add_argument("--inflight", type=int, default=4, help="at most this many thinker turns in flight per model lane; couch.agent.body: Terra calls in flight across every process on the box (file slots)")
     ap.add_argument("--lanes", default="", help="comma-separated Codex models that play, body i on lane i mod len (each model has its own concurrency limit); empty = --model")
     ap.add_argument("--notebook", default="", help="continue from this notebook directory (default <run>/notebook); couch.agent.two: the notebook a run starts from (default the checkpoint's own)")
     ap.add_argument("--points", type=float, default=0.0, help="couch.agent.two with --goals think: the card's Codex points; the thinker stops, and the run ends, when the weekly meter reaches its value at launch plus these points")

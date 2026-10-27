@@ -14,18 +14,20 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from couch.agent import hands, player, two
+from couch.agent import hands, player, point, two
 from couch.agent.climb import Sense
 from couch.agent.land import auc, pooled
 from couch.agent.motor import Asks, Dyn, Flow, Foot, Head, Proposer, onehot
 from couch.agent.policy import grow
 from couch.agent.s2 import QUIET, Slots
 from couch.agent.stub_learner import Point
+from couch.agent.words import canon
 
 K, EVERY, EPS, EPS_FAIL, HINT, STALE, SMAX = 16, 10, 0.3, 0.5, 60, 100, 15
 GAP, BACK, SLOTS, TURN, HELD, MEMORY, MATURE, PH, RING = 120, (150, 100, 50), 16, 15, 4, 18000, 1200, 1024, 64
 HORIZONS, CHECK, BAR, BATCH, RATIO, CAPACITY, E, DROP, DECAY, SLACK = (10, 20, 30, 40, 50), 9000, 0.05, 64, 2, 400000, 64, 0.2, 1e-2, 0.02
 MODEL, EFFORT, CALLS, SPACE, COOL, WAIT = "gpt-6.1-terra", "medium", 4, 1.0, 600.0, 60.0
+REPLAN, PLOG, PCHECK = 3, 5, 3000
 CONS = ("dx10", "dy10", "dx20", "dy20", "air10", "air20", "land10", "land20", "fade10", "fade20", "death20", "coin20", "star20")
 NB, NX, NC, NG = 4, 808, 256, 256
 WORKED = {"yes": 1.0, "partly": 0.5, "no": 0.0}
@@ -33,7 +35,7 @@ ENDED = {"time": "its time ran out", "faded": "the screen faded", "cut": "the ca
          "arrival": "the screen faded and the body came out in another place"}
 CADENCE = {"k": K, "every": EVERY, "eps": EPS, "eps_fail": EPS_FAIL, "hint_ticks": HINT, "hint_stale": STALE, "within_max": SMAX, "gap": GAP, "back": BACK, "turn": TURN, "held": HELD,
            "memory": MEMORY, "mature": MATURE, "horizons": HORIZONS, "check": CHECK, "bar": BAR, "batch": BATCH, "ratio": RATIO, "model": MODEL, "effort": EFFORT, "calls_in_flight": CALLS,
-           "space_s": SPACE, "cool_s": COOL, "wait_s": WAIT, "reflect_s": 600.0}
+           "space_s": SPACE, "cool_s": COOL, "wait_s": WAIT, "reflect_s": 600.0, "replan": REPLAN, "point_check": PCHECK, "point": point.CONST}
 
 PLAY = ("You play this game yourself, the way a person does on a couch: you watch the screen, remember what happened when you tried things, work out what "
         "the game wants and go and do it. Several of your bodies play the same game in parallel from the same power-on and share the NOTEBOOK above, your own "
@@ -43,10 +45,15 @@ PLAY = ("You play this game yourself, the way a person does on a couch: you watc
         "one at random to see what happens, and it learns which movements do what you ask from your grades and from your lines on what it actually did. At "
         "first it understands little of your words. plan: 1-3 steps for the next seconds, in order. Each step: do, what the body should do, in a few plain words "
         "about what is on screen (for example 'jump onto the low ledge ahead', 'walk through the open door', 'climb out of the water onto the bank'), never "
-        "screen directions; done_when, what the screen will show when it is done; within_s, the seconds it may take (2-15). Ask for small, concrete, visible "
-        "steps the body can sometimes complete. hint_x and hint_y: optionally a point on the LAST image where the first step leads, in pixels of the ORIGINAL "
-        "frame (half the position in the image you see; origin top left, x right, y down), or -1 and -1 for none; the body heads toward it for at most 6 s, as "
-        "a hint only. grades: one for each step under STEPS TO GRADE. step: its number; worked: yes when it was done, partly when it got part of the way, no "
+        "screen directions; done_when, what the screen will show when it is done; within_s, the seconds it may take (2-15); target, the name of the thing under "
+        "things that the step goes to or acts on, written exactly as there, or an empty string when the step is not about going to something. Ask for small, "
+        "concrete, visible steps the body can sometimes complete. hint_x and hint_y: optionally a point on the LAST image where the first step leads, in pixels "
+        "of the ORIGINAL frame (half the position in the image you see; origin top left, x right, y down), or -1 and -1 for none; the body heads toward it for "
+        "at most 6 s, as a hint only. things: 2-3 distinct things you can see on the LAST image, each with name, a few plain words that pick it out on the "
+        "screen, and x and y, its centre in pixels of the ORIGINAL frame (as for the hint); put the things your steps go to or act on first, and name different "
+        "things, not parts of one. The body learns from your names and points to find a named thing on the screen by itself; once it can, it steers toward the "
+        "running step's target on every new frame, wherever the target has moved on the screen. grades: one for each step under STEPS TO GRADE. step: its "
+        "number; worked: yes when it was done, partly when it got part of the way, no "
         "when it was not done or went wrong; at_s: how many seconds before the NOW frame it was done or went wrong, read from the four images (0-15); did: one "
         "line on what the character actually did during that step, the act first and then the outcome, for example 'ran forward, jumped and landed on the "
         "higher floor'. Grade only from what the images and the reports show. A step ends when its time runs out, or at a fade, a death, a camera cut or a "
@@ -59,12 +66,14 @@ PLAY = ("You play this game yourself, the way a person does on a couch: you watc
 
 
 def schema():
-    step = {"type": "object", "properties": {"do": {"type": "string"}, "done_when": {"type": "string"}, "within_s": {"type": "integer"}}, "required": ["do", "done_when", "within_s"], "additionalProperties": False}
+    step = {"type": "object", "properties": {"do": {"type": "string"}, "done_when": {"type": "string"}, "within_s": {"type": "integer"}, "target": {"type": "string"}},
+            "required": ["do", "done_when", "within_s", "target"], "additionalProperties": False}
+    thing = {"type": "object", "properties": {"name": {"type": "string"}, "x": {"type": "integer"}, "y": {"type": "integer"}}, "required": ["name", "x", "y"], "additionalProperties": False}
     grade = {"type": "object", "properties": {"step": {"type": "integer"}, "worked": {"type": "string", "enum": list(WORKED)}, "at_s": {"type": "number"}, "did": {"type": "string"}},
              "required": ["step", "worked", "at_s", "did"], "additionalProperties": False}
     return {"type": "object", "properties": {"where": {"type": "string"}, "grades": {"type": "array", "items": grade}, "plan": {"type": "array", "items": step}, "hint_x": {"type": "integer"},
-                                            "hint_y": {"type": "integer"}, "note": {"type": "string"}, "keep_frame": {"type": "boolean"}},
-            "required": ["where", "grades", "plan", "hint_x", "hint_y", "note", "keep_frame"], "additionalProperties": False}
+                                            "hint_y": {"type": "integer"}, "things": {"type": "array", "items": thing}, "note": {"type": "string"}, "keep_frame": {"type": "boolean"}},
+            "required": ["where", "grades", "plan", "hint_x", "hint_y", "things", "note", "keep_frame"], "additionalProperties": False}
 
 
 def parse(a, hw, offered=0):
@@ -79,10 +88,24 @@ def parse(a, hw, offered=0):
             if isinstance(g, dict) and 1 <= k <= offered and g.get("worked") in WORKED and k not in grades:
                 grades[k] = {"worked": g["worked"], "at_s": float(min(15.0, max(0.0, float(g.get("at_s") or 0.0)))), "did": str(g.get("did", "")).strip()[:160]}
         x, y = int(a.get("hint_x", -1)), int(a.get("hint_y", -1))
-    except (KeyError, TypeError, ValueError):
+        things, names = [], {}
+        for o in a.get("things") or []:
+            if not isinstance(o, dict):
+                continue
+            nm, px, py = str(o.get("name", "")).strip()[:60], o.get("x"), o.get("y")
+            if not nm or canon(nm) in names or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in (px, py)) or not (0 <= px < hw[1] and 0 <= py < hw[0]):
+                continue
+            names[canon(nm)] = len(things)
+            things.append({"name": nm, "x": float(px), "y": float(py)})
+            if len(things) == 3:
+                break
+        for s, o in zip(plan, [o for o in a["plan"][:3] if isinstance(o, dict) and str(o.get("do", "")).strip()]):
+            s["tk"] = names.get(canon(str(o.get("target") or "")), -1)
+            s["target"] = things[s["tk"]]["name"] if s["tk"] >= 0 else ""
+    except (KeyError, TypeError, ValueError, AttributeError):
         return None
     hint = (x, y) if 0 <= x < hw[1] and 0 <= y < hw[0] and plan else None
-    return {"where": str(a.get("where", ""))[:200], "plan": plan, "grades": grades, "hint": hint, "note": str(a.get("note", ""))[:200], "keep_frame": bool(a.get("keep_frame"))}
+    return {"where": str(a.get("where", ""))[:200], "plan": plan, "grades": grades, "hint": hint, "things": things, "note": str(a.get("note", ""))[:200], "keep_frame": bool(a.get("keep_frame"))}
 
 
 class Skills:
@@ -185,12 +208,17 @@ class Commands(player.Thinker):
             raw = f.result()
             a = parse(raw, self.hw, offered)
             if a is not None:
-                texts = [s["do"] for s in a["plan"]] + [g["did"] for g in a["grades"].values() if g["did"]]
+                dids = [g for g in a["grades"].values() if g["did"]]
+                texts = [s["do"] for s in a["plan"]] + [g["did"] for g in dids] + [o["name"] for o in a["things"]]
                 ids = self.words.ids(texts) if texts else []
                 for s, k in zip(a["plan"], ids):
                     s["c"] = k
-                for g, k in zip([g for g in a["grades"].values() if g["did"]], ids[len(a["plan"]):]):
+                for g, k in zip(dids, ids[len(a["plan"]):]):
                     g["d"] = k
+                for o, k in zip(a["things"], ids[len(a["plan"]) + len(dids):]):
+                    o["c"] = k
+                for s in a["plan"]:
+                    s["tc"] = a["things"][s["tk"]]["c"] if s["tk"] >= 0 else -1
         except Exception as e:
             a = None
             raw = raw if raw is not None else {"error": repr(e)[:200]}
@@ -199,7 +227,8 @@ class Commands(player.Thinker):
     def describe(self, a):
         if not a["plan"]:
             return "no plan"
-        return " ".join(f"{k + 1}) '{s['do']}' (done when: {s['done_when']}; {s['within']} s)" for k, s in enumerate(a["plan"])) + (f", hint ({a['hint'][0]}, {a['hint'][1]})" if a["hint"] else "")
+        return " ".join(f"{k + 1}) '{s['do']}' (done when: {s['done_when']}; {s['within']} s" + (f"; target: {s['target']}" if s.get("target") else "") + ")" for k, s in enumerate(a["plan"])) + (
+            f", hint ({a['hint'][0]}, {a['hint'][1]})" if a["hint"] else "")
 
     def __call__(self, t):
         out = []
@@ -323,7 +352,7 @@ def ranks(score, pick):
 
 class Body(hands.Hands):
     def __init__(self, dyn, foot, flow, reflex, n, factors, device, hw=(240, 320), samples=256, seed=0, thinker=None, words=None, heads=None, learn=False, shuffle=False, run=None, buttons=(),
-                 camera=(), train_device=None, lr=3e-4, yoke=None, meta=None):
+                 camera=(), train_device=None, lr=3e-4, yoke=None, meta=None, pstate=None, force=False):
         super().__init__(dyn, foot, flow, reflex, n, factors, device, hw, samples, 0.0, seed)
         self.th, self.words, self.learn, self.shuffle, self.buttons, self.meta, self.yoke = thinker, words, learn, shuffle, list(buttons), meta or {}, yoke
         self.cam = [1 + self.buttons.index(b) for b in camera if b in self.buttons]
@@ -357,6 +386,9 @@ class Body(hands.Hands):
             self.live, self.base = copy.deepcopy(self.ctrl).to(self.tdev).train(), Heads().to(self.tdev).train()
             self.opt = torch.optim.AdamW(list(self.live.parameters()) + list(self.base.parameters()), lr, weight_decay=DECAY)
         self.used, self.above = collections.Counter(), collections.Counter()
+        self.pt = point.Pointer(words, self.dev, self.tdev, shuffle, learn, seed, pstate, lambda r: self.log("things.jsonl", r)) if words is not None else None
+        self.pw, self.force, self.next_pcheck, self.asktok, self.skey = 0.0, force, PCHECK, [None] * n, np.full(n, -1)
+        self.sg, self.scand, self.shave, self.sjump, self.son, self.closed = np.zeros((n, 2), np.float32), np.zeros((n, 2), np.float32), np.zeros(n, bool), np.zeros(n, bool), np.zeros(n, bool), np.zeros(n, bool)
 
     def log(self, name, row):
         if self.dir is not None:
@@ -559,6 +591,7 @@ class Body(hands.Hands):
                 self.end(i, t, "time")
         if self.th is not None:
             for i, t0, a in self.th(t):
+                self.things(i, t0, a)
                 self.answer(i, t, t0, a)
         for i in range(n):
             if self.step[i] is None and self.held[i] is not None and self.drun[i] == 0:
@@ -570,6 +603,7 @@ class Body(hands.Hands):
                 self.hint_until[i], self.has[i] = -1, False
         if t % 10 == 0:
             self.sweep(t)
+        self.steer(t)
         hinted = self.hint_until >= 0
         self.has &= ~(cuts & (self.edge < 0) & ~hinted)
         self.pointer.tok3 = self.tok3
@@ -593,6 +627,7 @@ class Body(hands.Hands):
         new = gen.copy()
         run = (t - self.buf_t > 0) & (t - self.buf_t < EVERY)
         new[run] = self.buf[run, t - self.buf_t[run]]
+        self.replan(t, prev, new)
         due = [i for i in range(n) if (t - i) % EVERY == 0 and self.drun[i] == 0]
         if due:
             self.decide(due, t, prev, new)
@@ -601,7 +636,7 @@ class Body(hands.Hands):
             self.ask(t)
         if self.th is not None and self.th.capped and self.dir is not None and not (self.dir.parent / "STOP").exists():
             (self.dir.parent / "STOP").touch()
-        self.planned = self.has.copy()
+        self.planned = self.has | self.son
         self.src, self.xp = np.where(self.planned, 1, 3).astype(np.uint8), np.ones(n, bool)
         self.counts["ticks"] += n
         self.last, self.next, self.t = sent, new, t + 1
@@ -609,12 +644,13 @@ class Body(hands.Hands):
 
     def decide(self, idx, t, prev, new):
         dev, B = self.dev, len(idx)
-        hp = [i for i in idx if self.has[i]]
+        hp = [i for i in idx if self.has[i] or self.son[i]]
         planned = {}
         if hp:
             for i in hp:
                 self.plan.best[i] = None
-            self.plan(self.dyn, hp, self.tok3[hp], prev[hp], self.foot3[hp], self.goal[hp])
+            goals = torch.where(torch.as_tensor(self.son[hp], device=dev)[:, None], torch.as_tensor(self.sg[hp], device=dev), self.goal[hp])
+            self.plan(self.dyn, hp, self.tok3[hp], prev[hp], self.foot3[hp], goals)
             planned = {i: self.plan.best[i] for i in hp}
         futs = self.chunks.gseq(B, K, dev)
         for j, i in enumerate(idx):
@@ -645,12 +681,85 @@ class Body(hands.Hands):
                  "w": self.w, "c": int(cid[j]), "h0": h0[j].half().cpu().numpy(), "futs": cpu[j], "q": qn[j].astype(np.float16), "did": -1, "y": -1.0, "cons": np.full(len(CONS), np.nan, np.float32),
                  "goals": np.zeros((len(HORIZONS), NG), np.float16), "gmask": np.zeros(len(HORIZONS), bool), "reset": int(self.reset_at[i]), "exe": np.zeros((20, self.nf), np.int8)}
             self.open.append(d)
+            self.closed[i] = bool(self.son[i] and not xp and pick == 0 and i in planned)
+            if self.son[i]:
+                self.counts["steer_decisions"] += 1
+                self.log("steered.jsonl", {"kind": "decision", "t": int(t), "body": int(i), "step": d["step"], "xp": xp, "pick": pick, "loop": bool(self.closed[i]), "goal": [round(float(v), 1) for v in self.sg[i]],
+                                           "pads": cpu[j, pick, :REPLAN].tolist()})
             if s is not None:
                 s["decisions"].append(int(t))
             self.counts["decisions"] += 1
             self.counts["experiments"] += int(xp)
             self.counts["decisions_step"] += int(s is not None)
         self.lastq = (idx, qn)
+
+    def things(self, i, t0, a):
+        at, self.asktok[i] = self.asktok[i], None
+        if a is None or self.pt is None or not a["things"]:
+            return
+        if at is None or at[0] != t0:
+            self.counts["things_untimed"] += 1
+            return
+        rows = [{"x": o["x"], "y": o["y"], "c": int(o["c"]), "did": int(a["did"]), "body": int(i), "t": int(t0), "name": o["name"]} for o in a["things"] if o.get("c", -1) >= 0]
+        if not rows:
+            return
+        self.log("things.jsonl", {"kind": "answer", "body": int(i), "t": int(t0), "did": int(a["did"]), "landed": int(a["landed"]), "held": bool(i % HELD == HELD - 1), "things": rows})
+        self.counts["things"] += len(rows)
+        if self.learn:
+            self.pt.add(at[1], rows)
+
+    def steer(self, t):
+        self.son[:] = False
+        if self.pt is None:
+            return
+        tg = [i for i in range(self.n) if self.step[i] is not None and self.step[i].get("tc", -1) >= 0 and self.drun[i] == 0]
+        live = self.force or self.pw > 0
+        idx = tg if live else [i for i in tg if (t - i) % PLOG == 0]
+        self.counts["target_ticks"] += len(tg)
+        if not idx:
+            return
+        xy, mass = self.pt.infer(self.tok3[idx, 2], [self.step[i]["tc"] for i in idx])
+        xy, mass, thr = xy.cpu().numpy(), mass.cpu().numpy(), 0.0 if self.force else self.pt.thr
+        for j, i in enumerate(idx):
+            s, e = self.step[i], xy[j]
+            if not live:
+                self.log("steer.jsonl", {"t": int(t), "body": int(i), "step": s["id"], "ask": s["ask"], "did": s["plan"], "target": s["target"], "est": [round(float(v), 1) for v in e],
+                                         "conf": round(float(mass[j]), 4), "goal": None, "on": False})
+                continue
+            if self.skey[i] != s["id"]:
+                self.skey[i], self.shave[i], self.sjump[i] = s["id"], False, False
+            if mass[j] < thr:
+                self.sjump[i] = False
+                self.counts["steer_low"] += 1
+            elif not self.shave[i]:
+                self.sg[i], self.shave[i] = e, True
+            elif np.linalg.norm(e - self.sg[i]) <= point.JUMP:
+                self.sg[i], self.sjump[i] = point.EMA * e + (1 - point.EMA) * self.sg[i], False
+            elif self.sjump[i] and np.linalg.norm(e - self.scand[i]) <= point.JUMP:
+                self.sg[i], self.sjump[i] = e, False
+                self.counts["steer_jump_taken"] += 1
+            else:
+                self.scand[i], self.sjump[i] = e, True
+                self.counts["steer_jump_held"] += 1
+            self.son[i] = mass[j] >= thr
+            if (t - i) % PLOG == 0:
+                self.log("steer.jsonl", {"t": int(t), "body": int(i), "step": s["id"], "ask": s["ask"], "did": s["plan"], "target": s["target"], "est": [round(float(v), 1) for v in e],
+                                         "conf": round(float(mass[j]), 4), "goal": [round(float(v), 1) for v in self.sg[i]], "on": bool(self.son[i])})
+        self.counts["steer_ticks"] += int(self.son.sum())
+
+    def replan(self, t, prev, new):
+        rp = [i for i in range(self.n) if self.closed[i] and self.son[i] and t - self.buf_t[i] == REPLAN and (t - i) % EVERY != 0]
+        if not rp:
+            return
+        for i in rp:
+            b = self.plan.best[i]
+            self.plan.best[i] = None if b is None else torch.cat([b[REPLAN - 1:], b[-1:].expand(REPLAN - 1, -1)])
+        self.plan(self.dyn, rp, self.tok3[rp], prev[rp], self.foot3[rp], torch.as_tensor(self.sg[rp], device=self.dev))
+        best = torch.stack([self.plan.best[i] for i in rp]).cpu().numpy()
+        for j, i in enumerate(rp):
+            self.buf[i], self.buf_t[i], new[i] = best[j], t, best[j, 0]
+            self.log("steered.jsonl", {"kind": "replan", "t": int(t), "body": int(i), "goal": [round(float(v), 1) for v in self.sg[i]], "pads": best[j, :REPLAN].tolist()})
+        self.counts["replans"] += len(rp)
 
     def label(self, t):
         for d in self.open:
@@ -717,6 +826,7 @@ class Body(hands.Hands):
             fr = torch.stack([self.rf[s, i] for s in slots] + [self.frames[i]]).cpu().numpy()
             if not th.ask(i, t, list(fr), self.running(i, t), fresh[:3]):
                 return
+            self.asktok[i] = (int(t), self.tok3[i, 2].clone())
             self.ended[i] = fresh[3:]
             self.asks.seed(i)
             self.log("asks.jsonl", {"body": int(i), "t": int(t), "ticks": [int(self.rt[s, i]) for s in slots] + [int(t)], "grade": [s["id"] for s in fresh[:3]]})
@@ -733,15 +843,21 @@ class Body(hands.Hands):
         while not self.halt:
             if self.yoke and time.time() - last > 5.0:
                 last = time.time()
-                try:
-                    self.w = 1.0 if json.loads(Path(self.yoke).read_text()).get("open") else 0.0
-                except (OSError, ValueError):
-                    pass
+                for path, k in ((Path(self.yoke), "w"), (Path(self.yoke).with_name("point_gate.json"), "pw")):
+                    try:
+                        setattr(self, k, 1.0 if json.loads(path.read_text()).get("open") else 0.0)
+                    except (OSError, ValueError):
+                        pass
             try:
                 if self.t >= self.next_check:
                     self.next_check += CHECK
                     self.check()
+                if self.pt is not None and self.t >= self.next_pcheck:
+                    self.next_pcheck += PCHECK
+                    self.pcheck()
                 busy = self.update()
+                if self.pt is not None:
+                    busy = self.pt.train(int(self.t)) or busy
             except Exception as e:
                 self.log("learn.jsonl", {"kind": "crash", "t": int(self.t), "error": repr(e)[:500]})
                 if self.dir is not None:
@@ -937,6 +1053,16 @@ class Body(hands.Hands):
         if self.dir is not None:
             self.save(self.dir / f"ckpt_{len(self.gates):02d}.pt")
 
+    def pcheck(self):
+        res = self.pt.check(int(self.t))
+        if not self.yoke:
+            self.pw = 1.0 if self.pt.open else 0.0
+            if self.dir is not None:
+                tmp = self.dir / "point_gate.tmp"
+                tmp.write_text(json.dumps({"open": self.pt.open, "t": int(self.t), "time": time.time(), "check": len(self.pt.checks)}))
+                os.replace(tmp, self.dir / "point_gate.json")
+        self.log("learn.jsonl", res | {"pw": self.pw})
+
     def boot(self, ev, rq, B=500):
         lab = (ev["y"] >= 0) & (ev["y"] != 0.5) & (ev["c"] >= 0)
         if lab.sum() < 10:
@@ -972,7 +1098,7 @@ class Body(hands.Hands):
         with self.hlock:
             heads, base = {k: x.detach().cpu().clone() for k, x in self.live.state_dict().items()}, {k: x.detach().cpu().clone() for k, x in self.base.state_dict().items()}
         torch.save({"heads": heads, "base": base, "w": self.w, "learner": "body", "t": self.t, "steps": self.steps, "gates": self.gates, "shuffle": self.shuffle, "meta": self.meta,
-                    "words": list(self.words.texts) if self.words is not None else []}, path)
+                    "words": list(self.words.texts) if self.words is not None else [], "point": self.pt.state() if self.pt is not None else None, "pw": self.pw}, path)
         if self.th is not None and not self.th.read:
             self.th.flush()
             self.th.skills.save()
@@ -988,6 +1114,8 @@ class Body(hands.Hands):
                 self.end(i, self.t, "reset")
         if self.learn and self.ndata:
             self.check()
+        if self.learn and self.pt is not None:
+            self.pcheck()
         if self.dir is not None and self.learn:
             self.save(self.dir / "final.pt")
         self.disk.shutdown(wait=True)
@@ -995,8 +1123,11 @@ class Body(hands.Hands):
     def stats(self):
         c, self.counts = self.counts, collections.Counter()
         out = {"learner": "body", "decisions": c["decisions"], "experiments": c["experiments"], "decisions_step": c["decisions_step"], "matured": c["matured"], "labelled": c["labelled"],
-               "updates": self.steps, "data": self.ndata, "w": self.w, "deaths_total": self.deaths, "alive_body_min": round(self.alive / 600, 2), "loss": {k: round(x, 5) for k, x in self.loss.items()}}
-        out |= {k: v for k, v in c.items() if k.startswith(("end_", "answer_", "fade_", "graded_", "hint_", "cuts", "late_", "steps", "arrived"))}
+               "updates": self.steps, "data": self.ndata, "w": self.w, "deaths_total": self.deaths, "alive_body_min": round(self.alive / 600, 2), "loss": {k: round(x, 5) for k, x in self.loss.items()},
+               "ticks": c["ticks"], "pw": self.pw}
+        if self.pt is not None:
+            out |= {"point_steps": self.pt.steps, "point_thr": None if math.isinf(self.pt.thr) else round(self.pt.thr, 4), "point_open": self.pt.open}
+        out |= {k: v for k, v in c.items() if k.startswith(("end_", "answer_", "fade_", "graded_", "hint_", "cuts", "late_", "steps", "arrived", "steer_", "target_", "replans", "things"))}
         return out | (self.th.stats() if self.th is not None else {})
 
 
@@ -1006,14 +1137,14 @@ def frozen_manifest(model=MODEL):
 
 
 def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn=True, train_device=None, run=None, brief=None, shuffle=False, hw=(240, 320), buttons=(), camera=(), points=0.0,
-         notebook=None, yoke=None, **kw):
+         notebook=None, yoke=None, inflight=CALLS, steer_force=0, **kw):
     from couch.agent.words import Words
     dev = torch.device(device)
-    sd, heads, w = torch.load(path, map_location="cpu", weights_only=False), None, 0.0
+    sd, heads, w, pstate = torch.load(path, map_location="cpu", weights_only=False), None, 0.0, None
     if "heads" in sd:
         if learn:
             raise ValueError("couch.agent.body reads a body checkpoint frozen only (--frozen 1)")
-        heads, w = Heads(), 1.0
+        heads, w, pstate = Heads(), 1.0, sd.get("point")
         heads.load_state_dict(sd["heads"])
         path = sd["meta"]["manifest"]["parent_path"]
         sd = torch.load(path, map_location="cpu", weights_only=False)
@@ -1026,7 +1157,7 @@ def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn
     foot.load_state_dict(sd["foot"])
     flow.load_state_dict(sd["flow"])
     reflex.load_state_dict(sd["reflex"])
-    man = frozen_manifest() | {"brief": two.digest(brief or ""), "parent": two.digest(Path(path).read_bytes()), "parent_path": str(Path(path).resolve())}
+    man = frozen_manifest() | {"brief": two.digest(brief or ""), "parent": two.digest(Path(path).read_bytes()), "parent_path": str(Path(path).resolve()), "calls_in_flight": int(inflight), "steer_force": bool(steer_force)}
     th = words = src = None
     if goals == "think":
         from couch.agent.s2 import S2
@@ -1049,11 +1180,13 @@ def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn
             raise ValueError(f"the Codex meter {s2.weekly} is already at the cap {cap}")
         s2.max_weekly = cap
         player.jlog(Path(run) / "body" / "meter.jsonl", {"time": round(time.time(), 1), "weekly": s2.weekly, "start": True, "cap": cap, "points": points})
-        th = Commands(s2, brief, n, player.Notebook(dst), run, words, hw, read=not learn, reflect=CADENCE["reflect_s"], effort=EFFORT, model=MODEL, wait=WAIT, cap=cap, slots=Slots(CALLS), space=SPACE)
+        th = Commands(s2, brief, n, player.Notebook(dst), run, words, hw, read=not learn, reflect=CADENCE["reflect_s"], effort=EFFORT, model=MODEL, wait=WAIT, cap=cap, slots=Slots(int(inflight)), space=SPACE)
         man["notebook"] = two.book_sha(src)
     print(json.dumps({"body_loaded": {str(path): man["parent"]}, "goals": goals, "learn": bool(learn), "shuffle": bool(shuffle), "yoke": yoke, "manifest": man,
                       "notebook": None if src is None else {"from": str(src), "sha": man.get("notebook")}}), flush=True)
-    b = Body(dyn, foot, flow, Proposer(reflex, n), n, factors, dev, hw, samples, seed, th, words, heads, learn, shuffle, run, buttons, camera, train_device, yoke=yoke, meta={"manifest": man})
+    b = Body(dyn, foot, flow, Proposer(reflex, n), n, factors, dev, hw, samples, seed, th, words, heads, learn, shuffle, run, buttons, camera, train_device, yoke=yoke, meta={"manifest": man},
+             pstate=pstate if words is not None else None, force=bool(steer_force))
     if not learn:
         b.eps, b.w = (0.0, 0.0), w
+        b.pw = 1.0 if b.pt is not None and b.pt.open else 0.0
     return b
