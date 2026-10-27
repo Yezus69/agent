@@ -14,7 +14,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from couch.agent import hands, player, point, two
+from couch.agent import credit, hands, player, point, two
 from couch.agent.climb import Sense
 from couch.agent.land import auc, pooled
 from couch.agent.motor import Asks, Dyn, Flow, Foot, Head, Proposer, onehot
@@ -418,6 +418,49 @@ class Body(hands.Hands):
         if yoke and self.pt is not None:
             self.pt.cover = 0.0
         self.sg, self.scand, self.shave, self.sjump, self.son, self.closed = np.zeros((n, 2), np.float32), np.zeros((n, 2), np.float32), np.zeros(n, bool), np.zeros(n, bool), np.zeros(n, bool), np.zeros(n, bool)
+        self.motor, self.ack_tick, self.ack_ok = None, -2, np.zeros(n, bool)
+
+    def enable_motor(self, state=None):
+        if self.rp != 3:
+            raise ValueError("motor credit requires 3-tick replanning and records 1/2/3/9-pad horizons")
+        devices = sorted({d.index if d.index is not None else torch.cuda.current_device() for d in (self.dev, self.tdev) if d.type == "cuda"})
+        with torch.random.fork_rng(devices=devices):
+            self.motor = credit.Learner(self.ctrl.C, self.tdyn if self.learn else self.dyn, self.nf, self.dev, self.tdev, self.learn, state=state)
+
+    def acknowledge(self, tick, pad, continuous):
+        pad = np.asarray(pad, np.int64)
+        self.ack_tick, self.ack_ok = int(tick), np.asarray(continuous, bool).copy()
+        self.last = pad.copy()
+        self.ph[tick % PH] = pad
+        for row in self.open:
+            offset = tick - row["t"] - 1
+            if 0 <= offset < 20:
+                row["exe"][offset] = pad[row["body"]]
+
+    def motor_begin(self, i, t, h0, staged, planned, randomized=False, pick=0, prop=1.0):
+        if self.motor is None or self.step[i] is None or not self.son[i]:
+            return
+        error = (self.sg[i] - self.foot3[i, -1, :2].cpu().numpy()) / 100
+        self.motor.windows.begin(t, i, self.step[i]["id"], h0, error, staged, planned, randomized, pick, prop)
+        self.motor.windows.pending[-1]["valid"] = bool(self.foot3[i, -1, 2] > 0.5 and not self.dark[i])
+        if not self.motor.windows.pending[-1]["valid"]:
+            self.motor.windows.pending[-1]["reason"] |= 4
+
+    def motor_observe(self, t, cuts):
+        if self.motor is None:
+            return
+        foot = self.foot3[:, -1].cpu().numpy()
+        targets = np.array([s["id"] if s is not None else -1 for s in self.step])
+        visible = self.son & (foot[:, 2] > 0.5) & ~self.dark & ~cuts
+        valid = self.ack_ok & (self.ack_tick == t - 1)
+        for row in self.motor.windows.observe(t, self.last, valid, targets, (self.sg - foot[:, :2]) / 100, visible, self.reset):
+            if not self.motor.sensor_validated:
+                row["valid"], row["reason"] = False, int(row["reason"]) | 64
+            if self.dir is not None:
+                self.disk.submit(two.append, self.dir / "motor_v1.bin", row.tobytes())
+            if self.learn:
+                with self.motor.lock:
+                    self.motor.inbox.append(row)
 
     def log(self, name, row):
         if self.dir is not None:
@@ -428,6 +471,9 @@ class Body(hands.Hands):
         if self.cold:
             first, self.cold = torch.ones(self.n, device=self.dev, dtype=torch.bool), False
         out = super().observe(tok, thumb, hud, pad, first)
+        if pad is not None:
+            actual = pad.detach().cpu().numpy() if torch.is_tensor(pad) else np.asarray(pad)
+            self.last = np.where(np.asarray(first.cpu() if torch.is_tensor(first) else first)[:, None], self.rest, actual).copy()
         t, h = self.t, hud.cpu().numpy() if torch.is_tensor(hud) else np.asarray(hud)
         first = np.asarray(first.cpu() if torch.is_tensor(first) else first, bool)
         self.hud = h.astype(np.int16)
@@ -635,6 +681,7 @@ class Body(hands.Hands):
         if t % 10 == 0:
             self.sweep(t)
         self.steer(t)
+        self.motor_observe(t, cuts)
         hinted = self.hint_until >= 0
         self.has &= ~(cuts & (self.edge < 0) & ~hinted)
         self.pointer.tok3 = self.tok3
@@ -700,10 +747,20 @@ class Body(hands.Hands):
                 q[torch.as_tensor(has_c, device=dev)] = self.ctrl.q(x[torch.as_tensor(has_c, device=dev)], c)
         qn = q.cpu().numpy()
         cpu = futs.to(torch.int8).cpu().numpy()
+        motor_q = {}
+        if self.motor is not None and self.motor.enabled and self.motor.sensor_validated:
+            for j, i in enumerate(idx):
+                if self.son[i]:
+                    error = (torch.as_tensor(self.sg[i], device=dev) - self.foot3[i, -1, :2])[None] / 100
+                    motor_q[i] = self.motor.scores(self.dyn, h0[j:j + 1], futs[j:j + 1], error, self.rp).cpu().numpy()[0]
         for j, i in enumerate(idx):
             s = self.step[i]
             eps = s["eps"] if s is not None else self.eps[0]
             greedy = 0 if self.son[i] and i in planned else int(qn[j].argmax()) if self.w > 0 and cid[j] >= 0 else 0
+            if self.motor is not None:
+                greedy = 0
+            if i in motor_q:
+                greedy = int(motor_q[i].argmax())
             xp = bool(self.rng.random() < eps)
             pick = int(self.rng.integers(K)) if xp else greedy
             prop = eps / K + (1 - eps) * (pick == greedy)
@@ -713,7 +770,8 @@ class Body(hands.Hands):
                  "w": self.w, "c": int(cid[j]), "h0": h0[j].half().cpu().numpy(), "futs": cpu[j], "q": qn[j].astype(np.float16), "did": -1, "y": -1.0, "cons": np.full(len(CONS), np.nan, np.float32),
                  "goals": np.zeros((len(HORIZONS), NG), np.float16), "gmask": np.zeros(len(HORIZONS), bool), "reset": int(self.reset_at[i]), "exe": np.zeros((20, self.nf), np.int8)}
             self.open.append(d)
-            self.closed[i] = bool(self.son[i] and not xp and pick == 0 and i in planned)
+            self.motor_begin(i, t, d["h0"], prev[i, 1].cpu().numpy(), cpu[j, pick], xp, pick, prop)
+            self.closed[i] = bool(self.son[i] and not xp and ((pick == 0 and i in planned) or i in motor_q))
             if self.son[i]:
                 self.counts["steer_decisions"] += 1
                 self.log("steered.jsonl", {"kind": "decision", "t": int(t), "body": int(i), "step": d["step"], "xp": xp, "pick": pick, "loop": bool(self.closed[i]), "goal": [round(float(v), 1) for v in self.sg[i]],
@@ -788,8 +846,21 @@ class Body(hands.Hands):
             self.plan.best[i] = None if b is None else torch.cat([b[e - 1:], b[-1:].expand(e - 1, -1)])
         self.plan(self.dyn, rp, self.tok3[rp], prev[rp], self.foot3[rp], torch.as_tensor(self.sg[rp], device=self.dev))
         best = torch.stack([self.plan.best[i] for i in rp]).cpu().numpy()
+        p = torch.cat([onehot(prev[rp, 0], self.dyn.factors), onehot(prev[rp, 1], self.dyn.factors)], -1)
+        h0 = self.dyn.init(self.tok3[rp], p, self.foot3[rp]) if self.motor is not None else None
+        if self.motor is not None and self.motor.enabled and self.motor.sensor_validated:
+            candidates = self.chunks.gseq(len(rp), K, self.dev)
+            candidates[:, 0] = torch.as_tensor(best, device=self.dev)
+            error = (torch.as_tensor(self.sg[rp], device=self.dev) - self.foot3[rp, -1, :2]) / 100
+            chosen = torch.empty(len(rp), device=self.dev, dtype=torch.long)
+            for j, i in enumerate(rp):
+                length = min(self.rp, EVERY - (t - i) % EVERY)
+                chosen[j] = self.motor.scores(self.dyn, h0[j:j + 1], candidates[j:j + 1], error[j:j + 1], length).argmax(1)[0]
+            best = candidates[torch.arange(len(rp), device=self.dev), chosen].cpu().numpy()
         for j, i in enumerate(rp):
             self.buf[i], self.buf_t[i], new[i] = best[j], t, best[j, 0]
+            if h0 is not None:
+                self.motor_begin(i, t, h0[j].cpu().numpy(), prev[i, 1].cpu().numpy(), best[j])
             self.log("steered.jsonl", {"kind": "replan", "t": int(t), "body": int(i), "goal": [round(float(v), 1) for v in self.sg[i]], "pads": best[j, :self.rp].tolist()})
         self.counts["replans"] += len(rp)
 
@@ -897,7 +968,7 @@ class Body(hands.Hands):
                     if k == "pw" and self.pt is not None:
                         self.pt.yoke(g.get("coverage"))
             try:
-                if self.t >= self.next_check:
+                if self.t >= self.next_check and self.motor is None:
                     self.next_check += CHECK
                     self.check()
                 if self.pt is not None and self.t >= self.next_pcheck:
@@ -935,6 +1006,8 @@ class Body(hands.Hands):
         return True
 
     def update(self):
+        if self.motor is not None:
+            return self.motor.update()
         with self.block:
             n = self.ndata
         if n < 4 * BATCH:
@@ -1170,6 +1243,8 @@ class Body(hands.Hands):
         sd = {"heads": cpu_state(self.live.state_dict()), "base": cpu_state(self.base.state_dict()), "ctrl": cpu_state(self.ctrl.state_dict()),
               "w": self.w, "learner": "body", "t": clock["t"], "steps": self.steps, "gates": copy.deepcopy(self.gates), "shuffle": self.shuffle,
               "meta": copy.deepcopy(self.meta), "words": word_state["texts"] if word_state is not None else [], "point": self.pt.state() if self.pt is not None else None, "pw": self.pw}
+        if self.motor is not None:
+            sd["motor"] = cpu_state(self.motor.state(full))
         if sd["point"] is not None:
             sd["point"]["net"] = cpu_state(self.pt.net.state_dict())
         if full:
@@ -1245,6 +1320,9 @@ class Body(hands.Hands):
             self.cold = True
             self.resume_rng = r["rng"]
             self.restore_rng()
+            if "motor" in sd:
+                self.enable_motor(sd["motor"])
+                self.restore_rng()
             self.log("learn.jsonl", {"kind": "resume", "t": self.t, "steps": self.steps, "data": self.ndata, "boundary_censored": r["boundary_censored"]})
         except KeyError as e:
             raise ValueError(f"incomplete body continuation checkpoint: missing {e}") from e
@@ -1287,6 +1365,9 @@ class Body(hands.Hands):
                "ticks": c["ticks"], "pw": self.pw, "replay_capacity": len(self.data), "replay_full": bool(self.learn and self.ndata >= len(self.data))}
         if self.pt is not None:
             out |= {"point_steps": self.pt.steps, "point_thr": None if math.isinf(self.pt.thr) else round(self.pt.thr, 4), "point_open": self.pt.open, "point_dropped_full": self.pt.full}
+        if self.motor is not None:
+            out |= {"motor_updates": self.motor.steps, "motor_data": self.motor.size, "motor_enabled": self.motor.enabled,
+                    "motor_sensor_validated": self.motor.sensor_validated, "motor_loss": self.motor.loss}
         out |= {k: v for k, v in c.items() if k.startswith(("end_", "answer_", "fade_", "graded_", "hint_", "cuts", "late_", "steps", "arrived", "steer_", "target_", "replans", "things"))}
         return out | (self.th.stats() if self.th is not None else {})
 
@@ -1297,7 +1378,7 @@ def frozen_manifest(model=MODEL):
 
 
 def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn=True, train_device=None, run=None, brief=None, shuffle=False, hw=(240, 320), buttons=(), camera=(), points=0.0,
-         notebook=None, yoke=None, inflight=CALLS, steer_force=0, xp=None, replan=REPLAN, **kw):
+         notebook=None, yoke=None, inflight=CALLS, steer_force=0, xp=None, replan=REPLAN, motor_credit=0, **kw):
     xp = (EPS, EPS_FAIL) if xp is None else tuple(float(v) for v in xp)
     from couch.agent.words import Words
     dev = torch.device(device)
@@ -1378,4 +1459,8 @@ def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn
             words.restore(saved["resume"]["words"])
         b.eps, b.w = (0.0, 0.0), w
         b.pw = pw if b.pt is not None else 0.0
+        if saved is not None and "motor" in saved:
+            b.enable_motor(saved["motor"])
+    if motor_credit and b.motor is None:
+        b.enable_motor()
     return b

@@ -599,8 +599,15 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
             att.sense(tick, d, died, meter)
             hvt = torch.as_tensor(hv, device=dev)
             prev = torch.where(dm[:, None], st, torch.as_tensor(exe, device=dev))
+            continuous = np.zeros(n, bool)
             if row is not None:
                 row["pad"], row["ack"]["ok"] = exe, (exe == row.pop("sampled")).all(1)
+                continuous = row["ack"]["ok"].astype(bool) & ~row["ack"]["late"].astype(bool)
+                if "applied_action_seq" in info:
+                    continuous &= info["applied_action_seq"].astype(np.int64) == row["ack"]["seq"]
+                    interval = 1e9 / float(env.deadline_stats()["tick_hz"])
+                    elapsed = seen - row["ack"]["obs_ns"]
+                    continuous &= (elapsed > 0) & (elapsed <= 1.5 * interval)
                 applied += (exe[:, 1:] > 0).sum(0)
                 if "applied_action_seq" in info:
                     got = info["applied_action_seq"].astype(np.int64) >= row["ack"]["seq"]
@@ -617,6 +624,8 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
             if hasattr(agent, "see"):
                 agent.see(fr)
             with lock, torch.no_grad():
+                if hasattr(agent, "acknowledge"):
+                    agent.acknowledge(tick - 1, exe, continuous)
                 h, z = agent.observe(tok, th, hvt, prev, dm)
                 e = getattr(agent, "err", None)
                 errn = e.float().cpu().numpy().reshape(n) if torch.is_tensor(e) else np.asarray(e, np.float32).reshape(n) if e is not None else np.full(n, np.nan, np.float32)
