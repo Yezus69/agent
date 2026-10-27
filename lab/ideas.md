@@ -58,3 +58,6 @@ when the window closes.
   Read at R114 (10-27): direct future-token prediction trained from own action consequences failed all three seeds against
   frozen and action-shuffled copies. More convincing rendered futures would still need an independent test that actions cause
   the right outcomes; visual quality is not the missing evidence supplied by this result.
+  Read at R118-R121 (10-27): a real action-duration defect is repaired, but isolated forward prediction and inverse motion
+  probes remain negative. The next diagnostic checks whether adjacent-frame motion preserves action effects erased or
+  confused by endpoint correspondence; no simulator import or new direction follows from these negatives.

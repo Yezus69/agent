@@ -1,4 +1,4 @@
-# State (branch `core`, 2026-10-27, after continuous consequence comparison)
+# State (branch `core`, 2026-10-27, action-effect diagnosis)
 
 Read `AGENTS.md`, then `lab/QUESTION.md`. History: `runs/review_2026-10-25/{REPORT,CATALOGUE}.md` and the lab ledgers.
 
@@ -68,3 +68,11 @@ Read `AGENTS.md`, then `lab/QUESTION.md`. History: `runs/review_2026-10-25/{REPO
 - R116 SP:37 independent CPU/CUDA checks pass for append-only disk replay, per-row checksums, immutable checkpoint prefixes, exact list/disk updates, corruption injection and bounded queued rows. All historical payloads remain on disk; checkpoints reference absolute archive paths. Offline R114 remains unchanged.
 - R117 SP: disk-backed native repeat at `runs/lab/Q3-continuous-native/20261027-124946`, snapshot6407d61:1187→2372rows,592→1184updates, all old rows exact; independent audit of every row and new resume segment passes.1919 mixed-pad rows.188.9MB replay external; checkpoint92.64MB in both legs. Capture-to-send p99 21.32ms,3/1199 over100ms. No game-state restore, judge or thinker; control OFF. Indefinite operation, useful goals, gameplay gain and fleet H5 remain unestablished. No experiment remains running.
 - Genie4 official announcement read and queued in `lab/ideas.md`: promising scenario generation, but physical consistency and robot transfer remain unproved by visual realism. SM64 stays the test bed.
+
+## Action-effect diagnosis
+
+- R118 VN: even an inverse probe given the actual future memorizes training clips (rank0.987825) but fails withheld bodies (0.490895, before-only0.474728, shuffled0.521188). This is a probe failure, not proof that pixels contain no action information.
+- R119 SP: repaired real time-composition defect. Old held-action recurrence saturates after one update (1s and3s hidden states differ2.57e-10); new learners compose the retained GRU at0.1s plus fractional steps.44 falsifier/continuation checks pass. Old checkpoints explicitly retain legacy dynamics; no silent lifetime mutation.
+- R120 VN: isolated time repair with R114 supply/budget/three seeds still fails all bars: mean held MSElearn0.242884,frozen0.243539,shuffled0.242615; ranklearn0.515167,shuffled0.506047. Timing was defective but not the sole bottleneck.
+- R121 VN: raw-pixel endpoint motion instead of semantic appearance also fails all inverse-probe bars: held future0.515305,before0.513263,shuffle0.505165. Future targets have nearly no incremental generalization in this setup. No diagnostic weights promoted.
+- Independent randomized-effect audit finds weak aggregate train/held motion covariance (cosines0.048/0.058 at0.3/1s), exploratory factor signals only. Endpoint flow displacement nearly saturates by0.3s; adjacent-frame motion is being checked before another model change. All R118-R121 evidence and checkpoints retained under their cards in runs/lab/. No active game/training run.
