@@ -26,7 +26,15 @@ def main():
     lookup = {r['id']: r for r in choices}
     if len(lookup) != len(choices):
         raise ValueError('duplicate choice ids')
-    rows = sorted([lookup[r['id']] | r for r in outcomes if r.get('worked') in ('yes', 'no') and not r.get('censored')], key=lambda r: (r['end'], r['id']))
+    rows = []
+    for outcome in outcomes:
+        if outcome.get('worked') not in ('yes', 'no') or outcome.get('censored'):
+            continue
+        choice = lookup[outcome['id']]
+        if any(choice[k] != outcome[k] for k in choice.keys() & outcome.keys()):
+            raise ValueError('choice/outcome identity mismatch')
+        rows.append(choice | outcome)
+    rows.sort(key=lambda r: (r['end'], r['id']))
     if len({r['id'] for r in rows}) != len(rows):
         raise ValueError('duplicate completion labels')
     selector = Selector(learn=False)
@@ -73,6 +81,7 @@ def main():
             difference = per_body[:, 0] - reference
             comparisons[name] = {'brier_difference': float(difference.mean()), 'relative_reduction': float(1 - per_body[:, 0].mean() / reference.mean()), 'ci95': np.quantile(difference[draws].mean(1), [.025, .975]).tolist()}
         reports[str(fraction)] = {'folds': fold_counts, 'brier_equal_body': dict(zip(['real', 'context_only', 'shuffle0', 'shuffle1', 'shuffle2', 'shuffle3', 'shuffle4', 'constant'], per_body.mean(0).tolist())), 'auc_pooled': [auc(y, predictions[:, k]) for k in range(8)], 'comparisons': comparisons}
+        reports[str(fraction)]['per_body_brier'] = [{'body': int(body), 'errors': per_body[j].tolist()} for j, body in enumerate(unique)]
         records += [{'fraction': fraction, 'id': r['id'], 'body': r['body'], 'completion': int(y[i]), 'prediction': predictions[i].tolist()} for i, r in enumerate(rows)]
     later = body_errors[1.][:, 0] - body_errors[.5][:, 0]
     report = {'scope': 'Own completion-label predictability only; no gameplay or objective-value claim. Prefix fits use retrospectively graded outcomes, not live checkpoint times. These diagnostic weights are not promoted.', 'sources': {str(p.resolve()): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}, 'rows': len(rows), 'worked': dict(collections.Counter(r['worked'] for r in rows)), 'body_clusters': unique.tolist(), 'outcome': 'worked yes=1, no=0; partly and censored excluded', 'features': 'Executed goal in its original64Dcontext and256Dgoal embedding,97fixed features. Context-only uses first33.', 'fit': 'Ridge2, leave-one-body-out; five outcome permutations perfold; no evaluator inputs.', 'uncertainty': 'Paired body bootstrap10000draws seed47261; Brier is mean of body means, AUC pooled.', 'prefixes': reports, 'full_minus_half': {'brier_difference': float(later.mean()), 'ci95': np.quantile(later[draws].mean(1), [.025, .975]).tolist()}}
