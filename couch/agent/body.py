@@ -482,7 +482,7 @@ class Body(hands.Hands):
         if self.cold:
             first, self.cold = torch.ones(self.n, device=self.dev, dtype=torch.bool), False
         out = super().observe(tok, thumb, hud, pad, first)
-        if self.consequence is not None:
+        if self.consequence is not None and (self.learn or self.consequence.motion.control is not None):
             previous = self.ph[np.array([self.t - 2, self.t - 1]) % PH].transpose(1, 0, 2)
             self.consequence.observe_motion(self.t, thumb.cpu().numpy(), previous, self.next, self.reset)
             if self.learn:
