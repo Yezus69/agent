@@ -11,7 +11,7 @@ base_rate_source: R139
 p_success: 0.4
 codex_budget_pct: 0
 max_hours: 0.35
-stop:24queries, provider failure, or21minutes. Preserve all answers; no training.
+stop: 24queries, provider failure, or21minutes. Preserve all answers; no training.
 command: |
   export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
   ~/venvs/gpu/bin/python scripts/goal_sense.py --run /home/yezus/agent/runs/lab/Q3-point-learn/20261027-043820/learn --out ../claude --provider claude --model haiku --limit 8 > ../probe.log 2>&1
