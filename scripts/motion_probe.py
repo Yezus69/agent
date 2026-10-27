@@ -83,15 +83,19 @@ def main():
     held = np.asarray([i for i, r in enumerate(rows) if r["body"] % 4 == 3])
     actual = actions[np.arange(len(rows)), picks]
     models = {name: Linear(before.shape[1] + actions.shape[-1]) for name in ("learn", "frozen", "shuffle_641300", "shuffle_641301", "shuffle_641302")}
-    supplied = {"learn": actual}
+    supplied, supplied_indexes = {"learn": actual}, {"learn": np.arange(len(rows))}
+    marks = (0, 256, 1024, len(train))
     for seed in (641300, 641301, 641302):
-        rng, wrong = np.random.default_rng(seed), actual.copy()
-        for h in (.3, 1.):
-            at = np.asarray([i for i in train if rows[int(i)]["horizon"] == h])
-            wrong[at] = actual[rng.permutation(at)]
+        rng, wrong, source = np.random.default_rng(seed), actual.copy(), np.arange(len(rows))
+        for begin, end in zip(marks[:-1], marks[1:]):
+            for h in (.3, 1.):
+                at = np.asarray([i for i in train[begin:end] if rows[int(i)]["horizon"] == h])
+                source[at] = rng.permutation(at)
+                wrong[at] = actual[source[at]]
         supplied[f"shuffle_{seed}"] = wrong
+        supplied_indexes[f"shuffle_{seed}"] = source
     curves, trace, begin = {k: [] for k in models}, {}, 0
-    for mark in (0, 256, 1024, len(train)):
+    for mark in marks:
         at = train[begin:mark]
         for name, model in models.items():
             if mark and name != "frozen":
@@ -107,12 +111,13 @@ def main():
                         j = int(changed[0]) if len(changed) else 0
                         i = int(at[j])
                         trace[name] = {"row": {k: rows[i][k] for k in ("body", "t", "source", "horizon")},
-                                       "update_indexes": at[:32].tolist(), "executed_pads": rows[i]["pads"].tolist(), "target": target[i].tolist(),
+                                       "update_indexes": at[:32].tolist(), "supplied_action_source": int(supplied_indexes[name][i]),
+                                       "supplied_action_descriptor": supplied[name][i].tolist(), "executed_pads": rows[i]["pads"].tolist(), "target": target[i].tolist(),
                                        "prediction_before": recent[i].tolist(), "prediction_after": (recent[i] + x[j] @ model.weight).tolist(),
                                        "scores_after": scores[j].tolist(), "choice_before": 0, "choice_after": int(scores[j].argmax()),
                                        "action_weight_norm": float(np.linalg.norm(model.weight[d:]))}
                 path = a.out / f"{name}_{mark}.npz"
-                np.savez(path, **model.state(), indexes=at, source=str(a.run))
+                np.savez(path, **model.state(), indexes=at, action_sources=supplied_indexes[name][at], source=str(a.run))
                 with np.load(path) as z:
                     restored = Linear.restore(z)
                 twin = Linear.restore(model.state())
@@ -121,8 +126,9 @@ def main():
                 if not np.array_equal(restored.weight, twin.weight):
                     raise AssertionError("motion learner resume changed next update")
             result = evaluate(model, before, actions, recent, target, picks, equivalent, held, rows)
-            curves[name].append({"seen": model.seen, "held": result})
-            print(json.dumps({"arm": name, "seen": model.seen, "mse": result["mse"], "rank": result["rank"], "by_horizon": result["by_horizon"]}), flush=True)
+            fitted = evaluate(model, before, actions, recent, target, picks, equivalent, train[:mark] if mark else train, rows)
+            curves[name].append({"exposure": mark, "seen": model.seen, "held": result, "train": fitted})
+            print(json.dumps({"arm": name, "exposure": mark, "seen": model.seen, "mse": result["mse"], "rank": result["rank"], "train_rank": fitted["rank"], "by_horizon": result["by_horizon"]}), flush=True)
         begin = mark
     (a.out / "report.json").write_text(json.dumps({"supply": supply, "curves": curves, "trace": trace,
         "limits": ["Diagnostic regularized linear forward head; no gameplay/control or original lifetime modification.",
