@@ -55,3 +55,6 @@ when the window closes.
   predictive gain without useful control and the earlier RSSM lineage. Relevant to the long-term simulator supply, not a change
   to Q3 or permission to import gameplay/teleoperation pretraining. Discussed today; reviewed alongside the continuous-learning
   instrument verdict. No simulator switch, model import or new game is proposed by this entry.
+  Read at R114 (10-27): direct future-token prediction trained from own action consequences failed all three seeds against
+  frozen and action-shuffled copies. More convincing rendered futures would still need an independent test that actions cause
+  the right outcomes; visual quality is not the missing evidence supplied by this result.

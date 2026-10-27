@@ -1,4 +1,5 @@
 import copy
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -345,3 +346,131 @@ def test_cuda_backward_after_frozen_read_updates_shared_recurrence():
     assert learner.update() and resumed.update()
     equal(learner.state(), resumed.state())
     assert learner.last_trace == resumed.last_trace
+
+
+def test_disk_replay_restores_immutable_prefixes_and_owns_rows(tmp_path):
+    archive = continuous.DiskReplay(tmp_path / "archive")
+    original = rows(4)
+    for row in original:
+        archive.append(row)
+    checkpoint = archive.state()
+    retained = copy.deepcopy(checkpoint)
+    first = continuous.DiskReplay(tmp_path / "first", checkpoint)
+    second = continuous.DiskReplay(tmp_path / "second", checkpoint)
+    archive.append(rows(6)[-1])
+    first.append(rows(8)[-1])
+    original[0]["target"][:] = 0
+    read = second[0]
+    read["tok3"][:] = 0
+    equal(retained, checkpoint)
+    equal(rows(4), second[:])
+    equal(rows(4), first[:4])
+    assert len(archive) == len(first) == 5 and len(second) == 4
+    assert first.state()["parts"][-1]["path"] != checkpoint["parts"][-1]["path"]
+    second.append(rows(6)[-1])
+    assert second.state()["parts"][-1]["path"] != first.state()["parts"][-1]["path"]
+    equal(rows(4), continuous.DiskReplay(tmp_path / "old", checkpoint)[:])
+    equal(rows(6)[-1], second[-1])
+    with pytest.raises(IndexError):
+        second[len(second)]
+
+
+@pytest.mark.parametrize("fault", ["payload", "checksum", "offset", "truncate_payload", "truncate_index"])
+def test_disk_replay_rejects_corrupted_source_evidence(tmp_path, fault):
+    archive = continuous.DiskReplay(tmp_path / "archive")
+    archive.append(rows(2)[0])
+    checkpoint = archive.state()
+    path = Path(checkpoint["parts"][0]["path"])
+    if fault == "payload":
+        with path.open("r+b") as f:
+            f.seek(path.stat().st_size // 2)
+            value = f.read(1)
+            f.seek(-1, 1)
+            f.write(bytes([value[0] ^ 1]))
+    elif fault in ("checksum", "offset"):
+        with path.with_suffix(".idx").open("r+b") as f:
+            start, length, digest = archive.record.unpack(f.read(archive.record.size))
+            if fault == "offset":
+                start += 1
+            else:
+                digest = bytes([digest[0] ^ 1]) + digest[1:]
+            f.seek(0)
+            f.write(archive.record.pack(start, length, digest))
+    else:
+        broken = path if fault == "truncate_payload" else path.with_suffix(".idx")
+        with broken.open("r+b") as f:
+            f.truncate(broken.stat().st_size - 1)
+    with pytest.raises(ValueError):
+        restored = continuous.DiskReplay(tmp_path / "restore", checkpoint)
+        restored[0]
+
+
+@pytest.mark.parametrize("shuffle", [False, True])
+def test_disk_replay_migration_resume_and_bounded_reads_preserve_exact_update(tmp_path, monkeypatch, shuffle):
+    torch.manual_seed(782)
+    parent = Dyn(FACTORS).eval()
+    memory = continuous.Learner(parent, seed=61, batch=4, replay=4, shuffle=shuffle)
+    for row in rows():
+        memory.add(row)
+    assert memory.update() and memory.update()
+    checkpoint = memory.state()
+    disk = continuous.Learner(parent, seed=987, shuffle=shuffle, state=checkpoint, archive=tmp_path / "archive")
+    descriptor = disk.state()["data"]
+    assert descriptor["kind"] == "disk" and len(descriptor["parts"]) == 1
+    equal(checkpoint["data"], disk.data[:])
+    restored = continuous.Learner(parent, seed=567, shuffle=shuffle, state=disk.state())
+    equal(disk.state(), restored.state())
+    accessed = []
+    getitem = continuous.DiskReplay.__getitem__
+
+    def read(self, index):
+        accessed.append(index)
+        return getitem(self, index)
+
+    monkeypatch.setattr(continuous.DiskReplay, "__getitem__", read)
+    assert memory.update() and disk.update() and restored.update()
+    assert len(accessed) == 2 * memory.batch
+    assert all(isinstance(i, (int, np.integer)) for i in accessed)
+    assert memory.last_trace == disk.last_trace == restored.last_trace
+    expected, actual = memory.state(), disk.state()
+    equal({k: v for k, v in expected.items() if k != "data"}, {k: v for k, v in actual.items() if k != "data"})
+    equal(actual, restored.state())
+    assert len(accessed) == 2 * memory.batch
+
+
+def test_body_disk_checkpoint_branches_append_without_changing_retained_evidence(factory):
+    agent = factory()
+    agent.enable_consequence()
+    agent.consequence.inbox.extend(rows(32))
+    assert agent.update() and agent.update()
+    path = agent.dir.parent / "learner.pt"
+    agent.save(path).result()
+    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+    descriptor = checkpoint["consequence"]["learner"]["data"]
+    assert descriptor["kind"] == "disk"
+    resumed = factory(path)
+    equal(agent.consequence.state(), resumed.consequence.state())
+    extra = rows(34)[-1]
+    agent.consequence.inbox.append(extra)
+    resumed.consequence.inbox.append(extra)
+    assert agent.update() and resumed.update()
+    assert agent.consequence.learner.last_trace == resumed.consequence.learner.last_trace
+    a, b = agent.consequence.state(), resumed.consequence.state()
+    equal(a["published"], b["published"])
+    equal({k: v for k, v in a["learner"].items() if k != "data"}, {k: v for k, v in b["learner"].items() if k != "data"})
+    assert a["learner"]["data"]["parts"][-1]["path"] != b["learner"]["data"]["parts"][-1]["path"]
+    equal(agent.consequence.learner.data[:], resumed.consequence.learner.data[:])
+    frozen = factory(path, learn=False)
+    assert len(frozen.consequence.learner.data) == 32
+    equal(rows(32), frozen.consequence.learner.data[:])
+    equal(checkpoint["consequence"], frozen.consequence.state())
+
+
+def test_online_pending_queue_fails_before_discarding_evidence(tmp_path):
+    online = continuous.Online(Dyn(FACTORS).eval(), 1, "cpu", "cpu", True, archive=tmp_path / "archive")
+    row = rows(2)[0]
+    for _ in range(4096):
+        online.enqueue(row)
+    with pytest.raises(RuntimeError, match="fell behind"):
+        online.enqueue(row)
+    assert len(online.inbox) == 4096

@@ -1,5 +1,11 @@
 import collections
 import copy
+import hashlib
+import os
+import pickle
+import struct
+import uuid
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -7,6 +13,76 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from couch.agent.motor import onehot
+
+
+class DiskReplay:
+    record = struct.Struct("<QQ32s")
+
+    def __init__(self, root, state=None):
+        self.root = Path(root).resolve()
+        self.parts = copy.deepcopy(state["parts"]) if state is not None else []
+        self.writer = None
+        for part in self.parts:
+            path = Path(part["path"])
+            if path.stat().st_size < part["end"] or path.with_suffix(".idx").stat().st_size < part["count"] * self.record.size:
+                raise ValueError("truncated consequence replay")
+
+    def __len__(self):
+        return sum(p["count"] for p in self.parts)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return [self[i] for i in range(*index.indices(len(self))) if 0 <= i < len(self)]
+        index = int(index)
+        if index < 0:
+            index += len(self)
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        for part in self.parts:
+            if index >= part["count"]:
+                index -= part["count"]
+                continue
+            path = Path(part["path"])
+            with path.with_suffix(".idx").open("rb") as f:
+                f.seek(index * self.record.size)
+                start, length, digest = self.record.unpack(f.read(self.record.size))
+            if start + length > part["end"]:
+                raise ValueError("consequence replay exceeds checkpoint prefix")
+            with path.open("rb") as f:
+                f.seek(start)
+                payload = f.read(length)
+            if len(payload) != length or hashlib.sha256(payload).digest() != digest:
+                raise ValueError("corrupted consequence replay")
+            return pickle.loads(payload)
+
+    def append(self, row):
+        payload = pickle.dumps(row, protocol=5)
+        if self.writer is None:
+            self.root.mkdir(parents=True, exist_ok=True)
+            path = self.root / f"rows_{uuid.uuid4().hex}.bin"
+            path.touch(exist_ok=False)
+            path.with_suffix(".idx").touch(exist_ok=False)
+            self.writer = {"path": str(path), "count": 0, "end": 0}
+            self.parts.append(self.writer)
+        path, start = Path(self.writer["path"]), self.writer["end"]
+        with path.open("ab") as f:
+            if f.tell() != start:
+                raise ValueError("consequence replay has another writer")
+            f.write(payload)
+        with path.with_suffix(".idx").open("ab") as f:
+            if f.tell() != self.writer["count"] * self.record.size:
+                raise ValueError("consequence replay index has another writer")
+            f.write(self.record.pack(start, len(payload), hashlib.sha256(payload).digest()))
+        self.writer["end"] += len(payload)
+        self.writer["count"] += 1
+
+    def state(self):
+        if self.writer is not None:
+            path = Path(self.writer["path"])
+            for p in (path, path.with_suffix(".idx")):
+                with p.open("rb") as f:
+                    os.fsync(f.fileno())
+        return {"kind": "disk", "root": str(self.root), "parts": copy.deepcopy(self.parts)}
 
 
 def segments(interval, factors, previous=None):
@@ -91,7 +167,7 @@ def batch(rows, device):
 
 
 class Learner:
-    def __init__(self, dyn, device="cpu", seed=0, batch=16, replay=8, shuffle=False, state=None):
+    def __init__(self, dyn, device="cpu", seed=0, batch=16, replay=8, shuffle=False, state=None, archive=None):
         self.device, self.batch, self.replay, self.shuffle = torch.device(device), int(batch), int(replay), bool(shuffle)
         if self.device.type == "cuda":
             torch.use_deterministic_algorithms(True)
@@ -104,7 +180,9 @@ class Learner:
         self.opt = torch.optim.AdamW([p for p in self.net.parameters() if p.requires_grad], lr=1e-4, weight_decay=1e-2)
         self.rng = np.random.default_rng(seed)
         self.shuffle_rng = np.random.default_rng(seed + 1)
-        self.data, self.steps, self.used, self.loss = [], 0, 0, None
+        self.archive = None if archive is None else Path(archive).resolve()
+        self.data = [] if self.archive is None else DiskReplay(self.archive)
+        self.steps, self.used, self.loss = 0, 0, None
         self.last_trace = None
         if state is not None:
             self.restore(state)
@@ -145,7 +223,7 @@ class Learner:
     def state(self):
         cpu = lambda x: {k: v.detach().cpu().clone() for k, v in x.items()}
         return {"version": 1, "model": cpu(self.net.state_dict()), "optimizer": copy.deepcopy(self.opt.state_dict()),
-                "data": copy.deepcopy(self.data), "rng": copy.deepcopy(self.rng.bit_generator.state), "shuffle_rng": copy.deepcopy(self.shuffle_rng.bit_generator.state), "steps": self.steps, "used": self.used,
+                "data": self.data.state() if isinstance(self.data, DiskReplay) else copy.deepcopy(self.data), "rng": copy.deepcopy(self.rng.bit_generator.state), "shuffle_rng": copy.deepcopy(self.shuffle_rng.bit_generator.state), "steps": self.steps, "used": self.used,
                 "batch": self.batch, "replay": self.replay, "shuffle": self.shuffle, "loss": self.loss}
 
     def restore(self, state):
@@ -153,7 +231,16 @@ class Learner:
             raise ValueError("incompatible consequence continuation")
         self.net.load_state_dict(state["model"])
         self.opt.load_state_dict(copy.deepcopy(state["optimizer"]))
-        self.data, self.rng.bit_generator.state = copy.deepcopy(state["data"]), copy.deepcopy(state["rng"])
+        data = state["data"]
+        if isinstance(data, dict) and data.get("kind") == "disk":
+            self.data = DiskReplay(self.archive or data["root"], data)
+        elif self.archive is not None:
+            self.data = DiskReplay(self.archive)
+            for row in data:
+                self.data.append(row)
+        else:
+            self.data = copy.deepcopy(data)
+        self.rng.bit_generator.state = copy.deepcopy(state["rng"])
         self.shuffle_rng.bit_generator.state = copy.deepcopy(state["shuffle_rng"])
         self.steps, self.used, self.loss = state["steps"], state["used"], state["loss"]
         self.batch, self.replay = state["batch"], state["replay"]
@@ -205,16 +292,21 @@ class Stream:
 
 
 class Online:
-    def __init__(self, dyn, n, device, train_device, learn, seed=0, state=None, shuffle=False):
+    def __init__(self, dyn, n, device, train_device, learn, seed=0, state=None, shuffle=False, archive=None):
         self.device, self.learn = torch.device(device), learn
-        self.learner = Learner(dyn, train_device, seed, state=None if state is None else state["learner"], shuffle=shuffle)
+        self.learner = Learner(dyn, train_device, seed, state=None if state is None else state["learner"], shuffle=shuffle, archive=archive)
         self.net = copy.deepcopy(self.learner.net).to(self.device).eval()
         self.inbox, self.goals = collections.deque(), {}
         self.enabled = False if state is None else state["enabled"]
         if state is not None:
             self.net.load_state_dict(state["published"])
             self.goals = copy.deepcopy(state["goals"])
-        self.stream = Stream(dyn.factors, n, self.inbox.append)
+        self.stream = Stream(dyn.factors, n, self.enqueue)
+
+    def enqueue(self, row):
+        if len(self.inbox) >= 4096:
+            raise RuntimeError("consequence replay writer fell behind")
+        self.inbox.append(row)
 
     def set_goal(self, body, remembered_row):
         self.goals[int(body)] = self.learner.data[int(remembered_row)]["target"].copy()

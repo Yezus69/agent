@@ -422,7 +422,8 @@ class Body(hands.Hands):
         self.consequence = None
 
     def enable_consequence(self, state=None):
-        self.consequence = continuous.Online(self.dyn, self.n, self.dev, self.tdev, self.learn, state=state, shuffle=self.shuffle)
+        self.consequence = continuous.Online(self.dyn, self.n, self.dev, self.tdev, self.learn, state=state, shuffle=self.shuffle,
+                                            archive=self.dir / "consequence" if self.dir is not None else None)
 
     def acknowledge_intervals(self, tick, intervals):
         if self.consequence is not None:
