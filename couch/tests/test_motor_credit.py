@@ -7,7 +7,7 @@ import torch
 from couch.agent import body, credit, play
 from couch.agent.motor import Dyn, Store
 from couch.tests.test_body import FACT, Eyes, Hud, Tokens, make, step
-from couch.tests.test_body_resume import equal, factory, resume_parent
+from couch.tests.test_body_resume import equal, factory, populate, resume_parent
 from couch.tests.test_play_learner import Env
 
 
@@ -128,6 +128,7 @@ def test_visual_consequence_update_changes_choices_and_action_shuffle_fails(reco
 
 def test_motor_state_resumes_update_exactly_and_keeps_legacy_state(factory):
     a = factory()
+    populate(a)
     before = copy.deepcopy((a.live.state_dict(), a.opt.state_dict(), a.data[:a.ndata], a.words.state()))
     rng = torch.get_rng_state().clone()
     a.enable_motor()
@@ -149,7 +150,7 @@ def test_motor_state_resumes_update_exactly_and_keeps_legacy_state(factory):
     equal(before, (b.live.state_dict(), b.opt.state_dict(), b.data[:b.ndata], b.words.state()))
 
 
-@pytest.mark.parametrize("fault", ["none", "pad", "sequence", "duration"])
+@pytest.mark.parametrize("fault", ["none", "pad", "sequence", "duration", "unattested"])
 def test_production_loop_uses_ack_and_rejects_unknown_intervals(tmp_path, monkeypatch, fault):
     monkeypatch.setattr(play, "Eyes", Eyes)
     a, _ = make(tmp_path, n=1, think=False)
@@ -180,6 +181,9 @@ def test_production_loop_uses_ack_and_rejects_unknown_intervals(tmp_path, monkey
 
         def deadline_stats(self):
             return {"tick_hz": 10}
+
+        def action_intervals_complete(self):
+            return np.array([fault != "unattested"])
 
     env = HeldEnv(tmp_path, 1, 15)
     store = Store(tmp_path / "store", 1, FACT)

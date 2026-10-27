@@ -605,6 +605,8 @@ def live(env, run, minutes, tokens, agent, hud, foot=None, store=None, thinker=N
                 continuous = row["ack"]["ok"].astype(bool) & ~row["ack"]["late"].astype(bool)
                 if "applied_action_seq" in info:
                     continuous &= info["applied_action_seq"].astype(np.int64) == row["ack"]["seq"]
+                    complete = env.action_intervals_complete() if hasattr(env, "action_intervals_complete") else np.zeros(n, bool)
+                    continuous &= np.asarray(complete, bool)
                     interval = 1e9 / float(env.deadline_stats()["tick_hz"])
                     elapsed = seen - row["ack"]["obs_ns"]
                     continuous &= (elapsed > 0) & (elapsed <= 1.5 * interval)
