@@ -61,3 +61,6 @@ when the window closes.
   Read at R118-R121 (10-27): a real action-duration defect is repaired, but isolated forward prediction and inverse motion
   probes remain negative. The next diagnostic checks whether adjacent-frame motion preserves action effects erased or
   confused by endpoint correspondence; no simulator import or new direction follows from these negatives.
+  Read at R123/R127 (10-27): adjacent motion exposes a repeatable action effect, and a compact forward learner generalizes
+  to938 fresh clips on eight new bodies (1s rank0.64136 vs frozen0.5, shuffled0.49811..0.53135). Useful game control and robot
+  transfer remain unestablished. Read at R126/R128: production checks and full native source/continuation audit pass; all2361rows trace to own pixels and applied pads. Control remains off; no game-skill or robot-transfer claim.

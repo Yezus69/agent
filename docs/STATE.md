@@ -1,13 +1,10 @@
-# State (branch `core`, 2026-10-27, action-effect diagnosis)
+# State (branch `core`, 2026-10-27, adjacent-motion action learning)
 
 Read `AGENTS.md`, then `lab/QUESTION.md`. History: `runs/review_2026-10-25/{REPORT,CATALOGUE}.md` and the lab ledgers.
 
 ## Current status
 
-- Owner requested reading BIOLOGICAL_LEARNING fully, repairing visual outcomes and complete RT action history, then testing motor improvement. The document was read completely before implementation.
 - Q3 remains proposed, not ratified. Instruments only; charter/question unchanged. No learned policy has a recorded star or B1/transfer pass.
-- R105 visual instrument and R106 native recording instrument passed within their stated scope. No learner fleet ran.
-- R107 VN: real-label motor diagnostic failed held improvement. Independent exact rerun reproduces all six checkpoint trees; full real update/choice trace is committed.
 - Full original lifetime checkpoint, replay, notebook and ordinary saves remain unchanged. Diagnostic heads cannot control play.
 - Shared meter reached50; larger sensor collection used49→50. No new thinker calls are queued. Current ceiling remains53.
 
@@ -51,7 +48,6 @@ Read `AGENTS.md`, then `lab/QUESTION.md`. History: `runs/review_2026-10-25/{REPO
 - Every diagnostic checkpoint preserves motor weights/optimizer/replay/RNG/budget, but sensor/control gates are saved OFF and no diagnostic checkpoint is promoted into the original lifetime.
 - Original `body/final.pt` SHA256 `b8402a78dcebd16fedafaabfef5d6164149c54f741a9bcc23fb46d869d05986a` remains unchanged.
 - Legacy geometry motor update/control remains OFF. New native consequence updates are traced below; their control switch stays OFF. Useful action, gameplay retention and another game remain unestablished.
-- Read `lab/ideas.md` at verdicts. Source committed on core; owner pushes. Existing untracked submodule build_diag content remains untouched.
 
 ## Continuous unjudged consequence learning
 
@@ -63,11 +59,9 @@ Read `AGENTS.md`, then `lab/QUESTION.md`. History: `runs/review_2026-10-25/{REPO
 - R114 VN at `runs/lab/Q3-continuous-local/20261027-123656`, frozen source d355355:1536 train clips/3072rows;512 held clips/1024rows from bodies3/7;3 seeds,1536updates/arm,8replay uses/row. All18 saved-state continuation checks pass.
 - Final mean feature MSE learned0.242482, frozen0.243539, shuffled0.242507. Executed-action pairwise rank learned0.50861, shuffled0.50048, frozen0.5. Correct-versus-wrong-action MSE advantage0.0718%;0/3 seeds pass registered bars. No useful control or gameplay improvement established.
 - Independent reviewer traces all4096 rows to source observations/pads and confirms equal supply/update/sample indexes across arms. Only112 episode-boundary exclusions; future censoring limits inference to uninterrupted transitions. Two held bodies cannot support a general gameplay claim.
-- Looked-at held-play sheet, three-seed curves and summary are in `runs/continuous_20261027/`; no human labels added. Every diagnostic checkpoint and original lifetime remains retained.
 - R115 SP: `runs/lab/Q3-continuous-native/20261027-124004` ran two one-minute native legs, full learner resume and ordinary game restart; no thinker/judge, one body, control OFF.1168→2353rows,583→1175updates; all old rows exact, shared encoder/GRU/decoder updated. Independent reviewer traces all2353 rows to native actions and observations;1891 mixed-pad rows. Capture-to-send p99 51.89ms,3/1199 over100ms; no fleet H5 claim.
 - R116 SP:37 independent CPU/CUDA checks pass for append-only disk replay, per-row checksums, immutable checkpoint prefixes, exact list/disk updates, corruption injection and bounded queued rows. All historical payloads remain on disk; checkpoints reference absolute archive paths. Offline R114 remains unchanged.
 - R117 SP: disk-backed native repeat at `runs/lab/Q3-continuous-native/20261027-124946`, snapshot6407d61:1187→2372rows,592→1184updates, all old rows exact; independent audit of every row and new resume segment passes.1919 mixed-pad rows.188.9MB replay external; checkpoint92.64MB in both legs. Capture-to-send p99 21.32ms,3/1199 over100ms. No game-state restore, judge or thinker; control OFF. Indefinite operation, useful goals, gameplay gain and fleet H5 remain unestablished. No experiment remains running.
-- Genie4 official announcement read and queued in `lab/ideas.md`: promising scenario generation, but physical consistency and robot transfer remain unproved by visual realism. SM64 stays the test bed.
 
 ## Action-effect diagnosis
 
@@ -75,4 +69,10 @@ Read `AGENTS.md`, then `lab/QUESTION.md`. History: `runs/review_2026-10-25/{REPO
 - R119 SP: repaired real time-composition defect. Old held-action recurrence saturates after one update (1s and3s hidden states differ2.57e-10); new learners compose the retained GRU at0.1s plus fractional steps.44 falsifier/continuation checks pass. Old checkpoints explicitly retain legacy dynamics; no silent lifetime mutation.
 - R120 VN: isolated time repair with R114 supply/budget/three seeds still fails all bars: mean held MSElearn0.242884,frozen0.243539,shuffled0.242615; ranklearn0.515167,shuffled0.506047. Timing was defective but not the sole bottleneck.
 - R121 VN: raw-pixel endpoint motion instead of semantic appearance also fails all inverse-probe bars: held future0.515305,before0.513263,shuffle0.505165. Future targets have nearly no incremental generalization in this setup. No diagnostic weights promoted.
-- Independent randomized-effect audit finds weak aggregate train/held motion covariance (cosines0.048/0.058 at0.3/1s), exploratory factor signals only. Endpoint flow displacement nearly saturates by0.3s; adjacent-frame motion is being checked before another model change. All R118-R121 evidence and checkpoints retained under their cards in runs/lab/. No active game/training run.
+- Independent audit finds endpoint-flow1s action covariance train/held cosine0.058 versus adjacent-flow0.744; stick-x0.992. Lag−2/−1/0 controls are null, response begins after action application. Endpoint correspondence was hiding measurable effects; no action-label shift is justified.
+- R122 BR caught early shuffled controls drawing later training action descriptors. R123 SP after repair: compact ridge forward map of past motion/known pads/candidate pads→mean adjacent motion;1s held rank0.605751 vs frozen0.5, shuffled0.485203..0.525318. Both held bodies pass; all12 statistics/checkpoints independently reproduced. No future input or human/model/telemetry target.
+- R124 BR: fresh-collection CLI rejected before any game; corrected argument only. R127 SP fresh frozen read:938clips/1876horizonrows across8new bodies,114..120clips/body,0.533body-hours collected.1s ranks0.5→0.578933→0.592982→0.641358 at0/128/512/1536 training clips; final shuffled0.498108..0.531353. All8body ranks0.609..0.701.
+- Paired body-bootstrap95% final-minus-early +0.03040..+0.10057; final-minus-worstshuffle +0.08974..+0.13409. Independently reconstructed all1876rows/11256flowfields and12frozen hashes. Collection4min/body; evaluated decisions cover first~2min because legacy Body.mature delays archive writes1200ticks. Future-boundary exclusions remain.0.3s rank0.565547 misses +0.05 worst-shuffle bar.
+- Fresh evidence: `runs/lab/Q3-adjacent-fresh/20261027-142347/{read/report.json,reviewer_review.json,reviewer_play.png}`; inspected curve `runs/continuous_20261027/motion_transfer.png`. This is a consequence-prediction instrument, not B1, a gameplay learning curve, a solved jump or general robotics. Training sample count excludes the broader20body-hour source collection.
+- `couch/agent/effects.py` shares the exact retained linear model with the instrument. Native adjacent motion and all applied-pad durations feed it asynchronously through existing consequence integration; disk replay, statistics, weights, partial minibatch and shuffle RNG persist. Gaps over0.15s censor motion windows. Existing token learner and original lifetime retained. Motion scoring API is tested but not enabled in gameplay; goal selection/frozen real-time inference remain unestablished.
+- R125 BR empty shuffle-stratum index; R126 SP after integer-index repair:50 production/regression checks, off-by-one/segmentation/gap falsifiers, retained partial-batch and disk/RNG continuation. R128 SP native Q3-motion-native142927 at050591e:1181→2361motion rows,1152→2336fitted rows. All2361rows independently match own images/applied intervals; statistics bit-exact, old replay/pending batch/weights retained.10Hz, p99 frame-to-pad21.13/21.05ms, one>100msmiss/leg; no fleetH5/gameplay claim. No experiment running.
