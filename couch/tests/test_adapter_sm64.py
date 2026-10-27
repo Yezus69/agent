@@ -443,6 +443,7 @@ def realtime(tmp_path, monkeypatch):
             self.booted = (self.d / SAVE).read_bytes() if (self.d / SAVE).exists() else None
             self._seq, self.closed, self.fail = 1, False, None
             self._ready = threading.Event()
+            self.history = SimpleNamespace(read=lambda *args: {"complete": False, "segments": []})
             self.pads = []
             sims.append(self)
             if start:
