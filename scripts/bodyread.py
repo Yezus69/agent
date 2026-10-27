@@ -192,7 +192,7 @@ def pointer(b, mins, T):
         c = ck[-1] if ck else {}
         mm = [r for r in mins if lo < int(r.get("tick", 0)) <= hi]
         ticks = sum(r.get("ticks", 0) for r in mm)
-        out.append({"window": k, "minutes": [lo / 600, hi / 600], **{x: c.get(x) for x in ("n", "train_things", "steps", "hit_live", "hit_base", "hit_blind", "gain", "gain_p5", "pass", "open", "thr", "precision_at_thr", "coverage_at_thr", "by_k")},
+        out.append({"window": k, "minutes": [lo / 600, min(hi, T) / 600], **{x: c.get(x) for x in ("n", "train_things", "steps", "hit_live", "hit_base", "hit_blind", "gain", "gain_p5", "pass", "open", "thr", "precision_at_thr", "coverage_at_thr", "by_k")},
                     "steer_share": round(sum(r.get("steer_ticks", 0) for r in mm) / ticks, 4) if ticks else None, "steer_exec_share": round(sum(r.get("steer_exec", 0) for r in mm) / ticks, 4) if ticks else None, "target_share": round(sum(r.get("target_ticks", 0) for r in mm) / ticks, 4) if ticks else None,
                     "replans": sum(r.get("replans", 0) for r in mm), "steer_decisions": sum(r.get("steer_decisions", 0) for r in mm), "pw": mm[-1].get("pw") if mm else None})
     return out
@@ -226,7 +226,7 @@ def arm(run, log):
         wk0 = [r["th_weekly"] for r in mins if r.get("th_weekly") is not None and int(r.get("tick", 0)) <= lo]
         tg = share([s for s in st if s.get("target")])
         W.append({"done_target": tg["done_share"], "graded_target": tg["graded"], "by_kind": {kk: share([s for s in st if kind(s["do"]) == kk]) for kk in top},
-                  "points": (wk[-1] - (wk0[-1] if wk0 else wk[0])) if wk else None, "window": k, "minutes": [lo / 600, hi / 600], "steps_graded": len(gr), "worked_yes": round(sum(s["grade"]["worked"] == "yes" for s in gr) / len(gr), 3) if gr else None,
+                  "points": (wk[-1] - (wk0[-1] if wk0 else wk[0])) if wk else None, "window": k, "minutes": [lo / 600, min(hi, T) / 600], "steps_graded": len(gr), "worked_yes": round(sum(s["grade"]["worked"] == "yes" for s in gr) / len(gr), 3) if gr else None,
                   "worked_partly": round(sum(s["grade"]["worked"] == "partly" for s in gr) / len(gr), 3) if gr else None, "own_died": sum(s.get("own") == "died" for s in st),
                   "own_arrival": sum(s.get("own") == "arrival" for s in st), "deaths": deaths, "alive_body_min": round(am, 1), "deaths_per_min": round(deaths / am, 4) if am else None,
                   "decisions": dec, "experiment_share": round(xp / dec, 3) if dec else None, **{k2: c.get(k2) for k2 in ("q_auc_ctrl", "q_auc_base", "c_auc_ctrl", "c_auc_base", "r_auc_ctrl", "r_auc_base", "q_n", "q_pos", "q_neg", "gate", "w", "held_xp")}})
