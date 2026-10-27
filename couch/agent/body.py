@@ -1460,7 +1460,7 @@ def frozen_manifest(model=MODEL):
 
 
 def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn=True, train_device=None, run=None, brief=None, shuffle=False, hw=(240, 320), buttons=(), camera=(), points=0.0,
-         notebook=None, yoke=None, inflight=CALLS, steer_force=0, xp=None, replan=REPLAN, motor_credit=0, consequence=0, motion_control=0, motion_goals=None, goal_select="off", thinker_cap=None, **kw):
+         notebook=None, yoke=None, inflight=CALLS, steer_force=0, xp=None, replan=REPLAN, motor_credit=0, consequence=0, motion_control=0, motion_goals=None, goal_select="off", thinker_cap=None, thinker="codex", local_url="http://127.0.0.1:8100/v1/chat/completions", local_model="qwen3.8-27b-fp8", **kw):
     xp = (EPS, EPS_FAIL) if xp is None else tuple(float(v) for v in xp)
     from couch.agent.words import Words
     dev = torch.device(device)
@@ -1509,23 +1509,31 @@ def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn
         if not dst.exists():
             shutil.copytree(src, dst)
         (Path(run) / "body").mkdir(parents=True, exist_ok=True)
-        s2 = S2(model=MODEL, effort=EFFORT, workers=n + 4, timeout=WAIT + 30, log=str(Path(run) / "body" / "s2_raw.jsonl"), max_weekly=99, base=player.BASE, instructions=QUIET, cool=COOL)
-        if s2.weekly is None:
-            s2.close()
-            raise RuntimeError("the Codex weekly meter cannot be read")
-        if not points or points <= 0:
-            s2.close()
-            raise ValueError("--points: the card's Codex points above the meter at launch")
-        cap = prior_thinker["cap"] if prior_thinker else float(os.environ["BODY_CAP"]) if os.environ.get("BODY_CAP") else s2.weekly + points
-        if thinker_cap is not None:
-            previous_cap, cap = cap, min(float(thinker_cap), s2.weekly + points)
-            player.jlog(Path(run) / "body" / "meter.jsonl", {"cap_amendment": cap, "previous_cap": previous_cap})
-        if cap <= s2.weekly:
-            s2.close()
-            raise ValueError(f"the Codex meter {s2.weekly} is already at the cap {cap}")
-        s2.max_weekly = cap
-        player.jlog(Path(run) / "body" / "meter.jsonl", {"time": round(time.time(), 1), "weekly": s2.weekly, "start": True, "cap": cap, "points": points})
-        th = Commands(s2, brief, n, player.Notebook(dst), run, words, hw, read=not learn, reflect=CADENCE["reflect_s"], effort=EFFORT, model=MODEL, wait=WAIT, cap=cap, slots=Slots(int(inflight)), space=SPACE)
+        if thinker == "local":
+            from couch.agent.s2 import Local
+            s2 = Local(url=local_url, model=local_model, workers=int(inflight), timeout=WAIT,
+                       log=str(Path(run) / "body" / "local_raw.jsonl"))
+            cap, active_model = None, local_model
+        else:
+            s2 = S2(model=MODEL, effort=EFFORT, workers=n + 4, timeout=WAIT + 30, log=str(Path(run) / "body" / "s2_raw.jsonl"), max_weekly=99, base=player.BASE, instructions=QUIET, cool=COOL)
+            if s2.weekly is None:
+                s2.close()
+                raise RuntimeError("the Codex weekly meter cannot be read")
+            if not points or points <= 0:
+                s2.close()
+                raise ValueError("--points: the card's Codex points above the meter at launch")
+            cap = prior_thinker["cap"] if prior_thinker else float(os.environ["BODY_CAP"]) if os.environ.get("BODY_CAP") else s2.weekly + points
+            if thinker_cap is not None:
+                previous_cap, cap = cap, min(float(thinker_cap), s2.weekly + points)
+                player.jlog(Path(run) / "body" / "meter.jsonl", {"cap_amendment": cap, "previous_cap": previous_cap})
+            if cap <= s2.weekly:
+                s2.close()
+                raise ValueError(f"the Codex meter {s2.weekly} is already at the cap {cap}")
+            s2.max_weekly = cap
+            player.jlog(Path(run) / "body" / "meter.jsonl", {"time": round(time.time(), 1), "weekly": s2.weekly, "start": True, "cap": cap, "points": points})
+            active_model = MODEL
+        th = Commands(s2, brief, n, player.Notebook(dst), run, words, hw, read=not learn, reflect=CADENCE["reflect_s"], effort=EFFORT, model=active_model, wait=WAIT, cap=cap, slots=Slots(int(inflight)), space=SPACE)
+        player.jlog(Path(run) / "body" / "provider.jsonl", {"provider": thinker, "model": active_model, "cap": cap, "local_url": local_url if thinker == "local" else None})
         man["notebook"] = two.book_sha(src)
     print(json.dumps({"body_loaded": {str(path): man["parent"]}, "goals": goals, "learn": bool(learn), "shuffle": bool(shuffle), "yoke": yoke, "manifest": man,
                       "notebook": None if src is None else {"from": str(src), "sha": man.get("notebook")}}), flush=True)
