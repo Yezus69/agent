@@ -66,3 +66,12 @@ def test_missing_requested_arm_stops_cli(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["bodyread", str(tmp_path), "--out", str(tmp_path / "out.json"), "--arms", "parent", "learn"])
     with pytest.raises(SystemExit, match="2"):
         bodyread.main()
+
+
+def test_existing_empty_arm_cannot_disappear_from_contrasts(tmp_path, monkeypatch):
+    (tmp_path / "parent").mkdir()
+    monkeypatch.setattr(bodyread, "arm", lambda *args: {"totals": {}, "windows": [], "point": []})
+    monkeypatch.setattr(sys, "argv", ["bodyread", str(tmp_path), "--out", str(tmp_path / "out.json"), "--arms", "parent", "--clustered"])
+    with pytest.raises(SystemExit, match="2"):
+        bodyread.main()
+    assert not (tmp_path / "out_contrasts.json").exists()

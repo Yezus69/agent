@@ -296,6 +296,8 @@ def main():
     if a.clustered:
         for name, r in out.items():
             r["bodies"] = body_counts(s / name)
+            if not r["bodies"] or not all(b["ticks"] > 0 for b in r["bodies"]):
+                p.error("missing body evidence for requested arm: " + name)
         contrasts = Path(a.out).with_name(Path(a.out).stem + "_contrasts.json")
         contrasts.write_text(json.dumps(clustered(out), indent=1))
     Path(a.out).write_text(json.dumps(out, indent=1))
