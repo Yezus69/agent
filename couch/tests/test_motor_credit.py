@@ -181,7 +181,6 @@ def test_production_loop_uses_ack_and_rejects_unknown_intervals(tmp_path, monkey
     env = HeldEnv(tmp_path, 1, 15)
     store = Store(tmp_path / "store", 1, FACT)
     play.live(env, tmp_path, 1, Tokens(), a, Hud(), store=store, film=0, device="cpu")
-    store.close()
     assert captured
     assert all(bool(valid[0]) == (fault == "none") for _, _, valid, _ in captured[1:])
     for t, actual, _, last in captured:
