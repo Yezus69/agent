@@ -4,8 +4,8 @@ import numpy as np
 import pytest
 import torch
 
-from couch.agent import body, goals
-from couch.tests.test_body import frame, make, plan
+from couch.agent import body, goals, motor
+from couch.tests.test_body import frame, make, plan, step as body_tick
 
 
 @pytest.fixture(autouse=True)
@@ -56,6 +56,7 @@ def reply(agent, suffix=""):
     ids = agent.words.ids([s["do"] for s in parsed["plan"]])
     for step, cid in zip(parsed["plan"], ids):
         step["c"] = cid
+        step["tc"] = agent.words.ids([step["target"]])[0]
     return parsed | {"did": 1}
 
 
@@ -174,6 +175,75 @@ def test_two_body_answers_keep_their_own_context_and_deliver_selected_alternativ
             assert record["body"] == i and record["pick"] == 1
             assert record["first_possible_effective_tick"] == 21
             np.testing.assert_array_equal(record["context"], np.full(64, expected))
+    finally:
+        actor.stop()
+
+
+@pytest.mark.parametrize("selected,pad", [(0, 1), (1, 7)])
+def test_selected_goal_reaches_existing_pointer_planner_and_actual_pad(tmp_path, monkeypatch, selected, pad):
+    actor = control_agent(tmp_path, learn=False)
+    try:
+        answer = reply(actor)
+        target_ids = [s["tc"] for s in answer["plan"]]
+        actor.pw, actor.pt.thr, actor.eps = 1., 0., (0., 0.)
+        monkeypatch.setattr(actor.goal_control.selector, "choose",
+                            lambda context, embeddings, mode: {"pick": selected, "prop": 1., "scores": [0., 0.], "seen": 0, "mode": mode})
+        monkeypatch.setattr(actor.pt, "infer", lambda tokens, ids: (
+            torch.tensor([[80., 90.] if cid == target_ids[0] else [180., 90.] for cid in ids]), torch.ones(len(ids))))
+
+        def planned(planner, dyn, idx, tok3, previous, foot3, targets):
+            for j, i in enumerate(idx):
+                pads = torch.zeros(20, actor.nf, dtype=torch.long)
+                pads[:, 0] = 1 if targets[j, 0] < 100 else 7
+                planner.best[i] = pads
+
+        monkeypatch.setattr(motor.Planner, "__call__", planned)
+        actor.use(0, 20, 15, answer)
+        actor.begin(0, 20)
+        body_tick(actor)
+        sent = body_tick(actor).cpu().numpy()
+        assert actor.step[0]["tc"] == target_ids[selected]
+        assert actor.son[0] and actor.sg[0, 0] == (80 if selected == 0 else 180)
+        assert sent[0, 0] == pad
+        assert actor.consequence is None
+        assert not actor.goal_control.selector.rows
+    finally:
+        actor.stop()
+
+
+def test_commands_attach_attempt_images_and_deliver_separate_progress_grade(tmp_path, monkeypatch):
+    actor = control_agent(tmp_path)
+    try:
+        actor.use(0, 20, 15, reply(actor))
+        actor.begin(0, 20)
+        attempt = actor.step[0]
+        actor.frames = frame(30, 1)
+        actor.goal_control.frame(30)
+        actor.frames = frame(40, 1)
+        actor.end(0, 40, "time")
+        own_images = actor.goal_control.images([attempt])
+        navigation = [frame(tick, 1)[0].numpy() for tick in (45, 50, 55, 60)]
+        captured = {}
+        ask = actor.th.s2.ask
+
+        def capture(text, frames, **kwargs):
+            captured.update(text=text, frames=copy.deepcopy(frames), schema=copy.deepcopy(kwargs["schema"]))
+            return ask(text, frames, **kwargs)
+
+        monkeypatch.setattr(actor.th.s2, "ask", capture)
+        assert actor.th.ask(0, 60, navigation, grade=[attempt])
+        assert len(captured["frames"]) == 7
+        for actual, expected in zip(captured["frames"][-3:], own_images):
+            np.testing.assert_array_equal(actual, expected)
+        assert [int(image[0, 0, 0]) for image in captured["frames"]] == [45, 50, 55, 60, 20, 30, 40]
+        raw = plan(grades=[(1, "yes", 0, "completed the chosen subgoal")])
+        raw["grades"][0].update(progress="unchanged", evidence="No objective advancement is visible.", objective_event=False)
+        actor.th.s2.calls[-1]["f"].set_result(raw)
+        _, parsed = actor.th.fut[0][3].result(timeout=5)
+        assert parsed["grades"][1]["worked"] == "yes"
+        assert parsed["grades"][1]["progress"] == "unchanged"
+        actor.answer(0, 61, 60, parsed | {"offered": [attempt], "did": 2})
+        assert actor.goal_control.selector.rows[0]["outcome"] == 0.
     finally:
         actor.stop()
 

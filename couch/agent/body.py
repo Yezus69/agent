@@ -976,7 +976,7 @@ class Body(hands.Hands):
         for i in np.argsort(th.asked, kind="stable"):
             if th.fut[i] is not None or self.held[i] is not None or t - th.asked[i] < GAP or t < 15 * i or self.dark[i] or self.sense.open[i] or self.sense.run0[i] >= 0:
                 continue
-            fresh = [s for s in self.ended[i] if t - s["end"] <= 150 and s.get("grade") is None and s.get("own") in (None, "unread") and not s.get("final")]
+            fresh = [s for s in self.ended[i] if t - s["end"] <= (MATURE if self.goal_control is not None else 150) and s.get("grade") is None and s.get("own") in (None, "unread") and not s.get("final")]
             if self.goal_control is not None:
                 fresh = self.goal_control.offered(fresh)
             self.ended[i] = fresh

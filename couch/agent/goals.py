@@ -189,7 +189,7 @@ class Control:
         r["settled"] = True
         progress = g.get("progress", "unknown")
         y = {"forward": 1., "backward": -1., "unchanged": 0.}.get(progress)
-        if r.get("censored") or not g.get("evidence", "").strip() or s.get("own") == "died":
+        if r.get("censored") or len(set(r["choices"])) < 2 or not g.get("evidence", "").strip() or s.get("own") == "died":
             y = None
         r.update(outcome=y, progress=progress, evidence=g.get("evidence", ""), worked=g["worked"], objective_event=bool(g.get("objective_event")))
         if y is not None:
