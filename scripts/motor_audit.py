@@ -80,6 +80,12 @@ def audit(run):
            "recorded_final_check": checks[-1] if checks else None}
     sd = torch.load(folder / "final.pt", map_location="cpu", weights_only=False)
     factors = sd["resume"]["config"]["factors"]
+    saved = sd["resume"]["data"]
+    if body.dec_dtype(len(factors)) != dtype or len(saved) != len(data):
+        raise ValueError("checkpoint and decision log schema or length differ")
+    for field in ("t", "body", "pick", "exe", "y"):
+        if not np.array_equal(saved[field], data[field]):
+            raise ValueError(f"checkpoint and decision log differ in {field}")
     parent = Path(sd["meta"]["manifest"]["parent_path"])
     out["parent"] = {"path": str(parent), "sha256": digest(parent)}
     if out["parent"]["sha256"] != sd["meta"]["manifest"]["parent"]:
