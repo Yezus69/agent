@@ -15,7 +15,7 @@ max_hours: 0.5
 stop: All32ownattempts read, model failure, or30minutes. Preserve every answer and frame.
 command: |
   set -e
-  export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+  export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 VLLM_USE_FLASHINFER_SAMPLER=0
   CUDA_VISIBLE_DEVICES=2 ~/venvs/vllm/bin/vllm serve /home/yezus/models/Qwen3.8-27B-FP8 --served-model-name qwen3.8-27b-fp8 --host 127.0.0.1 --port 8100 --max-model-len 16384 --max-num-seqs 4 --gpu-memory-utilization 0.75 --limit-mm-per-prompt '{"image":16}' > ../server.log 2>&1 &
   VLM_PID=$!
   trap 'kill "$VLM_PID" 2>/dev/null || true' EXIT
