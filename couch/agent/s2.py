@@ -299,3 +299,42 @@ class Local:
 
     def close(self, final=True):
         self.pool.shutdown(wait=False, cancel_futures=True)
+
+
+class Claude(Local):
+    def __init__(self, model="haiku", **kw):
+        super().__init__(model=model, **kw)
+        self.cost, self.actual_models = 0., set()
+
+    def call(self, text, pics, schema, key, model=None):
+        import base64
+        import subprocess
+        import tempfile
+
+        started, answer, meta = time.time(), None, {}
+        content = [{"type": "text", "text": text}] + [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": base64.b64encode(p).decode()}} for p in pics]
+        command = [str(Path.home() / ".local/bin/claude"), "--print", "--model", model or self.model, "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--tools", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--setting-sources", "", "--system-prompt", self.instructions, "--no-session-persistence", "--permission-mode", "dontAsk"]
+        if schema:
+            command += ["--json-schema", json.dumps(schema)]
+        try:
+            with tempfile.TemporaryDirectory(prefix="agent-thinker-") as directory:
+                result = subprocess.run(command, input=json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n", text=True, capture_output=True, cwd=directory, timeout=self.timeout)
+            events = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+            raw = next((e for e in reversed(events) if e.get("type") == "result"), {"error": result.stderr[-1000:]})
+            answer = (raw.get("structured_output") or parse(raw.get("result", ""))) if result.returncode == 0 and not raw.get("is_error") else None
+            meta = {k: raw.get(k) for k in ("is_error", "modelUsage", "usage", "total_cost_usd", "error")}
+            self.cost += float(raw.get("total_cost_usd") or 0.)
+            self.actual_models.update((raw.get("modelUsage") or {}).keys())
+        except Exception as error:
+            meta = {"error": repr(error)[:500]}
+        elapsed = time.time() - started
+        self.count += 1
+        self.fails += int(answer is None)
+        self.secs.append(elapsed)
+        if self.log:
+            with open(self.log, "a") as f:
+                f.write(json.dumps({"key": key, "secs": elapsed, "answer": answer, "meta": meta}) + "\n")
+        return answer
+
+    def stats(self):
+        return super().stats() | {"claude_cost_equivalent_usd": self.cost, "claude_actual_models": sorted(self.actual_models)}

@@ -135,7 +135,7 @@ def learn(a, env, run, cfg, buttons):
         stub, own = a.learner in ("stub", "random"), run / "learner.pt"
         mod = importlib.import_module("couch.agent.stub_learner" if stub else a.learner_module)
         takes = inspect.signature(mod.load).parameters
-        kw = ({"plan_hz": a.stub_plan} if stub else {}) | ({"train_device": a.learner_dev} if a.learner_dev else {}) | {k: v for k, v in (("seed", a.seed), ("learn", not a.frozen), ("eps", a.eps), ("goals", a.goals or None), ("run", str(run)), ("brief", cfg["brief"].strip()), ("shuffle", bool(a.shuffle)), ("counters", cfg.get("counters")), ("hud_cols", HUD_COLS), ("buttons", buttons), ("camera", CAMERA), ("points", a.points), ("notebook", a.notebook or None), ("yoke", a.yoke or None), ("inflight", a.inflight), ("steer_force", a.steer_force), ("xp", tuple(float(v) for v in a.xp.split(",")) if a.xp else None), ("replan", a.replan), ("motor_credit", a.motor_credit), ("consequence", a.consequence), ("motion_control", a.motion_control), ("motion_goals", a.motion_goals), ("goal_select", a.goal_select), ("thinker_cap", a.thinker_cap), ("thinker", a.thinker), ("local_url", a.local_url), ("local_model", a.local_model)) if k in takes}
+        kw = ({"plan_hz": a.stub_plan} if stub else {}) | ({"train_device": a.learner_dev} if a.learner_dev else {}) | {k: v for k, v in (("seed", a.seed), ("learn", not a.frozen), ("eps", a.eps), ("goals", a.goals or None), ("run", str(run)), ("brief", cfg["brief"].strip()), ("shuffle", bool(a.shuffle)), ("counters", cfg.get("counters")), ("hud_cols", HUD_COLS), ("buttons", buttons), ("camera", CAMERA), ("points", a.points), ("notebook", a.notebook or None), ("yoke", a.yoke or None), ("inflight", a.inflight), ("steer_force", a.steer_force), ("xp", tuple(float(v) for v in a.xp.split(",")) if a.xp else None), ("replan", a.replan), ("motor_credit", a.motor_credit), ("consequence", a.consequence), ("motion_control", a.motion_control), ("motion_goals", a.motion_goals), ("goal_select", a.goal_select), ("thinker_cap", a.thinker_cap), ("thinker", a.thinker), ("thinker_model", a.thinker_model), ("local_url", a.local_url), ("local_model", a.local_model)) if k in takes}
         agent = mod.load(str(own) if a.resume and own.exists() else a.learner, n=a.envs, factors=env.factors, device=dev, **kw)
         route.t = max(route.t, int(getattr(agent, "t", route.t)))
         if a.oracle != "off":
@@ -225,7 +225,8 @@ def main():
     ap.add_argument("--tokens", default="/home/yezus/agent/runs/n5/start.pt")
     ap.add_argument("--heads", default=HEADS)
     ap.add_argument("--point", type=int, default=1, help="System 2 (gpt-6.1-sol) plays: watches, decides targets and button programs, keeps its own notebook")
-    ap.add_argument("--thinker", default=None, choices=("codex", "local"), help="codex: gpt-6.1-sol / gpt-6-luna through the Codex app-server; local: the vLLM server on port 8100, no budget")
+    ap.add_argument("--thinker", default=None, choices=("codex", "local", "claude"), help="codex: gpt-6.1-sol / gpt-6-luna through the Codex app-server; local: the vLLM server on port 8100, no budget")
+    ap.add_argument("--thinker-model", default=None)
     ap.add_argument("--local-url", default="http://127.0.0.1:8100/v1/chat/completions")
     ap.add_argument("--local-model", default="qwen3.6-35b-a3b-fp8", help="the served model name of the local thinker")
     ap.add_argument("--effort", default="low", help="the thinker's reasoning effort per play answer")

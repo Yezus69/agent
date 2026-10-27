@@ -1463,7 +1463,7 @@ def frozen_manifest(model=MODEL):
 
 
 def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn=True, train_device=None, run=None, brief=None, shuffle=False, hw=(240, 320), buttons=(), camera=(), points=0.0,
-         notebook=None, yoke=None, inflight=CALLS, steer_force=0, xp=None, replan=REPLAN, motor_credit=0, consequence=0, motion_control=0, motion_goals=None, goal_select="off", thinker_cap=None, thinker=None, local_url="http://127.0.0.1:8100/v1/chat/completions", local_model="qwen3.8-27b-fp8", **kw):
+         notebook=None, yoke=None, inflight=CALLS, steer_force=0, xp=None, replan=REPLAN, motor_credit=0, consequence=0, motion_control=0, motion_goals=None, goal_select="off", thinker_cap=None, thinker=None, thinker_model=None, local_url="http://127.0.0.1:8100/v1/chat/completions", local_model="qwen3.8-27b-fp8", **kw):
     xp = (EPS, EPS_FAIL) if xp is None else tuple(float(v) for v in xp)
     from couch.agent.words import Words
     dev = torch.device(device)
@@ -1502,8 +1502,9 @@ def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn
     previous_provider = saved.get("thinker_provider", {"provider": "codex", "model": MODEL}) if saved is not None else {"provider": "codex", "model": MODEL}
     if thinker is None:
         thinker = previous_provider["provider"]
-        if thinker == "local":
-            local_model = previous_provider["model"]
+        if thinker in ("local", "claude") and thinker_model is None:
+            thinker_model = previous_provider["model"]
+    active_model = thinker_model or (local_model if thinker == "local" else "haiku" if thinker == "claude" else MODEL)
     th = words = src = None
     if goals == "think":
         from couch.agent.s2 import S2
@@ -1517,11 +1518,12 @@ def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn
         if not dst.exists():
             shutil.copytree(src, dst)
         (Path(run) / "body").mkdir(parents=True, exist_ok=True)
-        if thinker == "local":
-            from couch.agent.s2 import Local
-            s2 = Local(url=local_url, model=local_model, workers=int(inflight), timeout=WAIT,
-                       log=str(Path(run) / "body" / "local_raw.jsonl"))
-            cap, active_model = None, local_model
+        if thinker in ("local", "claude"):
+            from couch.agent.s2 import Claude, Local
+            client = Claude if thinker == "claude" else Local
+            s2 = client(url=local_url, model=active_model, workers=int(inflight), timeout=WAIT,
+                        log=str(Path(run) / "body" / (thinker + "_raw.jsonl")))
+            cap = None
         else:
             s2 = S2(model=MODEL, effort=EFFORT, workers=n + 4, timeout=WAIT + 30, log=str(Path(run) / "body" / "s2_raw.jsonl"), max_weekly=99, base=player.BASE, instructions=QUIET, cool=COOL)
             if s2.weekly is None:
@@ -1547,7 +1549,7 @@ def load(path, n, factors, device="cuda", goals=None, samples=256, seed=0, learn
                       "notebook": None if src is None else {"from": str(src), "sha": man.get("notebook")}}), flush=True)
     b = Body(dyn, foot, flow, Proposer(reflex, n), n, factors, dev, hw, samples, seed, th, words, heads, learn, shuffle, run, buttons, camera, train_device, yoke=yoke, meta={"manifest": man},
              pstate=pstate if words is not None else None, force=bool(steer_force), xp=xp, replan=replan)
-    b.thinker_provider = {"provider": thinker, "model": local_model if thinker == "local" else MODEL, "previous": {k: previous_provider[k] for k in ("provider", "model")}}
+    b.thinker_provider = {"provider": thinker, "model": active_model, "previous": {k: previous_provider[k] for k in ("provider", "model")}}
     if learn and saved is not None:
         try:
             b.restore(saved)

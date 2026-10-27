@@ -46,5 +46,13 @@
     "measured": "R128 own-motion learning and exact continuation only; no useful motion control measured.",
     "compliance": "Own adjacent pixels and complete applied pad intervals only. No human/model grades or telemetry targets. Immutable copy; original R128 lifetime continues.",
     "added": "2026-10-27"
+  },
+  "q3_goal_parent": {
+    "path": "runs/lab/Q3-goal-control-native/20261027-171118/sealed/parent.pt",
+    "sha256": "b8402a78dcebd16fedafaabfef5d6164149c54f741a9bcc23fb46d869d05986a",
+    "what": "R085 full learned pointer lifetime sealed before goal-choice extension; original navigator, optimizer, replay, words and notebook preserved. Goal-selector prior is candidate0.",
+    "measured": "R085 partial frozen water-exit improvement; no learned policy star. R137 goal-extension baseline retained before its new samples.",
+    "compliance": "Own experience under D026; no new telemetry-derived labels. Original baseline remains immutable, notebook beside it.",
+    "added": "2026-10-27"
   }
 }
