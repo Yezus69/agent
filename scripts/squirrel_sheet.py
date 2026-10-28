@@ -26,15 +26,15 @@ def main():
         rows.setdefault(i, {})[t] = j
     if not rows:
         raise SystemExit("no archive")
-    T = max(max(r) for r in rows.values())
-    picks = np.linspace(0, T, a.cols).astype(int)
+    T0, T = min(min(r) for r in rows.values()), max(max(r) for r in rows.values())
+    picks = np.linspace(T0, T, a.cols).astype(int)
     out = []
     for i in sorted(rows):
         tiles = []
         for p in picks:
             t = min(rows[i], key=lambda u: abs(u - p))
             im = cv2.imdecode(np.frombuffer(rows[i][t], np.uint8), cv2.IMREAD_COLOR)
-            cv2.putText(im, f"b{i} {t / 600:.1f}m", (2, 10), cv2.FONT_HERSHEY_SIMPLEX, 0.3, (255, 255, 255), 1)
+            cv2.putText(im, f"b{i} {(t - T0) / 600:.1f}m", (2, 10), cv2.FONT_HERSHEY_SIMPLEX, 0.3, (255, 255, 255), 1)
             tiles.append(im)
         out.append(np.concatenate(tiles, 1))
     cv2.imwrite(a.out, np.concatenate(out, 0))

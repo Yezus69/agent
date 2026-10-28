@@ -46,19 +46,20 @@ class Fleet:
         self.n = n
         self.factors = [25] + [3] * 14
         self.pool = ThreadPoolExecutor(n)
-        self.sims = list(
-            self.pool.map(
-                lambda i: Sm64(
-                    Path(run_dir) / f"sim{first + i}",
-                    seed + (i << 16),
-                    exe,
-                    framebuffer=framebuffer,
-                    exclusive=False,
-                    gpu=gpus[i % len(gpus)],
-                ),
-                range(n),
-            )
-        )
+        futs = [self.pool.submit(lambda i=i: Sm64(Path(run_dir) / f"sim{first + i}", seed + (i << 16), exe, framebuffer=framebuffer, exclusive=False,
+                                                  gpu=gpus[i % len(gpus)])) for i in range(n)]
+        sims, err = [], None
+        for f in futs:
+            try:
+                sims.append(f.result())
+            except Exception as e:
+                err = e
+        if err is not None:
+            for sim in sims:
+                sim.close()
+            self.pool.shutdown()
+            raise err
+        self.sims = sims
         self.frame_hw = self.sims[0].frame.rgb.shape[:2]
         self.dtype = TELEMS[self.sims[0].proc.telem_bytes]
 
@@ -95,7 +96,7 @@ def _views(fb, tb, ab, db, wb, n, hw):
 
 def _work(k, lo, hi, n, run_dir, seed, framebuffer, gpus, exe, prefix, cols, factors, bufs, conn, every=0):
     sm64_process.kill_children_with_parent()
-    sm64_process.PORTS = itertools.cycle([20000 + 1000 * ((k + os.getppid()) % 40) + (os.getpid() + j) % 1000 for j in range(1000)])
+    sm64_process.PORTS = itertools.cycle([20000 + 1000 * ((k + os.getppid()) % 12) + (os.getpid() + j) % 1000 for j in range(1000)])
     frames, telem, acts, dones, want = _views(*bufs, n, framebuffer[::-1])
     rng, m = np.random.default_rng([seed, k]), hi - lo
     gpus = tuple(gpus[(lo + j) % len(gpus)] for j in range(len(gpus)))
@@ -103,7 +104,15 @@ def _work(k, lo, hi, n, run_dir, seed, framebuffer, gpus, exe, prefix, cols, fac
 
     def boot(restarts):
         t0 = time.perf_counter()
-        fleet = Fleet(m, run_dir, seed + (lo << 16) + restarts, framebuffer, gpus, exe, first=lo)
+        for attempt in range(6):
+            try:
+                fleet = Fleet(m, run_dir, seed + (lo << 16) + restarts, framebuffer, gpus, exe, first=lo)
+                break
+            except sm64_process.Sm64BridgeError as error:
+                if attempt == 5:
+                    raise
+                print(f"shard {k}: boot failed ({error!r}); retrying", flush=True)
+                time.sleep(1 + attempt)
         ks = rng.integers(prefix[0], prefix[1] + 1, m)
         a = np.zeros((prefix[1], m, 15), np.int64)
         a[:, :, cols] = rng.integers(0, factors, (prefix[1], m, len(factors)))

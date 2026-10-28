@@ -1,55 +1,57 @@
-# State (core, 2026-10-27 night, squirrel learner)
+# State (core, 2026-10-28 morning, squirrel learner after the credit repair)
 
 Read AGENTS.md and lab/QUESTION.md. Q3 remains proposed (unratified); only instrument cards run without the owner's
-override. No learned policy has a recorded star.
+override. No learned policy has a recorded star. No frozen squirrel weights yet play reliably better than their shuffled twin.
 
-## Owner request (10-27 evening)
+## Owner request (10-27 evening, restated 10-28 morning)
 
-- A judge-free "superlearner" on the common thread of biological learning: prediction of the consequences of one's own
-  actions, inborn general drives (pain, progress), curiosity, replay of memories, credit back in time. Extreme sample
-  efficiency, every learning signal traced, surgery on the models at every run, the whole system built before it runs, GPUs
-  used fully. The deliverable is a better Mario in frozen play from power-on, not a loss curve.
-- He agreed with world model, curiosity and pain; rejected random babble plus curiosity as the path to stars.
+- A judge-free "superlearner" on the common thread of biological learning (predict own consequences, inborn general drives,
+  replay of memories, credit back in time), extremely sample efficient, every learning signal traced, surgery on the models at
+  every run, the whole system built before it runs, all three GPUs used. The deliverable is a better Mario in frozen play from
+  power-on, not a loss curve; know within 5 minutes whether a run learns; no long runs with bugs.
 
-## The squirrel learner (couch/agent/squirrel.py, scripts/squirrel.py, couch/agent/surgery.py)
+## The squirrel learner as of 74fa9cb..HEAD (couch/agent/squirrel.py, scripts/squirrel.py, couch/agent/surgery.py)
 
-- Tokens: DINOv3 patches through the stores' own PCA-64 (runs/n5/start.pt), 15 x 20 x 64 int8, live and stored alike.
-- World model: RSSM (deter 512 S / 1024 M, 32 x 32 stochastic), token decoder, reward head (two-hot), separate action pathway,
-  own-command loss (executed 8-tick pad sequence must beat 4 swapped ones), reachability head (temporal-distance classes).
-- Rewards: only the declared own-sense rule (scripts/senses.py own() offline, couch/agent/climb.Sense live, c 0.1252): -1 at a
-  sensed death's fade end, +1 at a sensed arrival in a scene new to the life; plus 0.02 x ensemble disagreement (curiosity).
-- Learning: imagination actor-critic (horizon 15, lambda 0.95, gamma 0.997) from remembered moments, hindsight goals 4-48 ticks
-  ahead, replay value loss on real trajectories (weight 0.3), event-prioritised replay (25 percent of stored sequences around a
-  sensed event), half of each live batch from the 740 stored body-h (13 clean stores, every fifth body held out for surgery).
-- Acting: 32 imagined futures x 10 ticks per body per tick, best first press, penalty 0.05 x normalised disagreement.
-- Goal memory with routes exists (scripts/squirrel.py Goals) but stays off: a body cannot localise on another life's route with
-  the current reachability head (offline check: lost share 1.0, progress-time correlation 0.06-0.23).
-- The twin draws reward targets from a pool independent of its batch (within-batch shuffling leaked event context, R154).
-- Surgery (held-out bodies): dead/saturated units, z-class use, action-effect KL, own-command accuracy, reachability rank,
-  goal following in imagination, reward AUCs, critic value by lag before arrivals/deaths, imagined-token MSE vs copy-last.
+- World model unchanged (RSSM over DINOv3 PCA-64 tokens, own-command loss, reward head, reachability head, ensemble).
+- Rewards: own senses only (-1 sensed death, +1 arrival in a scene new to the life); curiosity as its own critic stream.
+- Credit: every stored and live tick carries the exact discounted return of later sensed rewards (gamma 0.997, cut at game
+  restarts; live events write it back along the replay, Replay.reward). The critic's outcome stream regresses it; curiosity and
+  hindsight goals have their own critic streams and advantage scales. The outcome head (`outcome`) learns the distribution of
+  real returns only (no bootstrap) and is the value for imagination and search: the critic is inflated on imagined states
+  (0.17 real, about 4 after ten imagined steps) because it learns them only from its own bootstrap (R164).
+- Actor: self-imitation of remembered presses weighted by exp(critic lambda-0.95 advantage / running std); imagination
+  actor-critic on the outcome stream. Replay of own events with priority (Replay.sample focus); the twin's focus is outcome-blind.
+- Search (--plan 32): 32 actor-proposed presses held 10 ticks, latents sampled as in training, 8 rollouts each, end states
+  scored by the outcome head (mean or --plan-q quantile), plus 0.02 x actor log-probability. Independent evaluations rank alike
+  (0.56; the old planner 0.07).
+- Twin: reward and return targets from independent pools prefilled from random ticks; replay focus at outcome-blind positions.
+- scripts/squirrel_watch.py: frozen lock-step reads from power-on of every new checkpoint during training (16-32 bodies x 3 game
+  min in 40-180 s), scored by ladder.py (evaluator telemetry only, never reaches the agent), water share, button rates, sheets.
 
-## Results tonight
+## Results 10-28 (all instruments)
 
-- R154 PP[instrument]: from stored play alone in 10 min, death/arrival AUC 0.995/0.998 and value rising before arrivals, but the
-  pads were unused (KL 0.028) because the stored pads were held in 2 s chunks.
-- R155 BR: own-command loss fixed the pads (own_command_acc 0.61, KL 0.40, goal following 35 vs 53); live phase crashed on a
-  missing import (fixed; a fake-game live-loop test now covers it).
-- R156 VN[instrument]: live bodies wandered the grounds, 0 arrivals in 0.8 body-h/arm: no pull toward the door beyond the last
-  10-15 s; live learning removed the learner's camera spam within 3 minutes.
-- R157 UP: replay value loss extends the held-out value ramp before arrivals to about 8 s (not 15-30 s); stopped before live
-  play on the owner's order to prove a better player first.
-- R158 VN: frozen real-time play from power-on, 8 bodies x 10 min, seed 9001: no squirrel weights (R155 parent, credit S/M,
-  twin) beat the untrained copy; 0/8 at the castle door for all; trained policies spammed buttons incl. the camera (0.5-0.7).
-- R159 VN: self-imitation of own stored presses weighted by real 40 s returns (plus 400-tick credit, pessimistic dreaming)
-  moved 7/8 bodies toward the castle (door stage 2/8) but the shuffled-reward twin matched it (door 5/8, one castle entry) and
-  the contact sheets show most bodies swimming in the moat: imitation of the old controllers, not credit-driven improvement.
-  Surface swimming is not deadly, so no own sense marks the moat as bad (the owner's warning).
+- R160 BR: first credit card stopped at 3 min on an independent audit: the twin imitated pre-arrival play by selection
+  (event-focused replay on true events; also in R159), and the old planner ranked by one noisy rollout.
+- R161 PP: search on the critic at 2000 updates: door 11/32 vs twins 1/32, castle 3/32 vs 0. R163: pooled over 3 checkpoints
+  castle 6/128 vs 0/128, with 12 drownings beside the castle. R164 BR: those searches rode on critic artefacts on imagined states.
+- R162 VN: with the credit repaired (held-out critic 30 s before arrivals about 2x random, twins flat) the actor alone plays like
+  the twin (castle 8 vs 5 of 256 body-reads): imitation of the stored controllers decides the play.
+- R165 VN: honest search (outcome head) also equals the twin: remembered outcomes carry too little direction on the grounds,
+  because from almost every grounds state the stored controllers wandered for minutes before entering (stored play: the first
+  arrival after a game start came within 60 s in 64 of 385 starts).
 
-## Next (owner decides the compute)
+- R166 PP: deliberate practice from own experience (game restart every 3 game-min, 32 bodies per arm, own events written back
+  and replayed with priority) separates the arms on the agent's own play for the first time: learner door passes 10.3 vs 1.7 per
+  body-hour, own new-scene arrivals 1.22 vs 0.68 per body-hour; frozen castle 8/128 vs 3/256, door 18/128 vs 12/256 (learner
+  sheet: bodies inside the castle within 0.9-1.3 min of power-on). One lineage per arm; the learner arm stopped at 20 of 45 min
+  on a game boot failure after a port race (fixed in fleet.py: ports below the ephemeral range, boot retried).
 
-- What still blocks a better player: a pull from the spawn to the door that beats the moat. Candidates, each tested by a short
-  frozen read from power-on with contact sheets before any long run: longer offline credit + self-imitation until learn
-  separates from the twin; live learning from the imitation weights (own new arrivals and deaths); the thinker as goal
-  proposer; cross-life place features for routes (offline check first: lost share must fall below 1.0).
-- Tools: scripts/squirrel_sheet.py <read run> --out sheet.jpg (one row per body over time); ladder.py on any read.
-- Baselines added: squirrel_parent_s, squirrel_birth_s (lab/baselines.json).
+## Next
+
+- Q3-squirrel-practice2 (committed, not launched, owner's go-ahead: about 2 h of all three GPUs): the same start for 100 min,
+  reads every 10 min, as a learning curve against the twin. If it keeps rising, the next stage is the painting and Bob-omb
+  Battlefield (arrivals already paid by the same sense); if it plateaus, the candidates are the thinker as the source of direction
+  (Q3 as written) and a reachability head trained without cross-life negatives (today every other-life pair is labelled far,
+  which is why routes never localised).
+- Known adapter race: game ports are picked without a cross-process lock; fleets now use separate port blocks (fleet.py).
+- Tools: squirrel_watch.py, squirrel_sheet.py, ladder.py. Baselines: squirrel_parent_s, squirrel_birth_s, squirrel_imitate_s.
