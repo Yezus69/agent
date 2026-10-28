@@ -419,6 +419,7 @@ def main():
     ap.add_argument("--plan", type=int, default=32, help="candidate futures imagined per body per tick; the best first press is taken (1 = act from the actor alone)")
     ap.add_argument("--plan-h", type=int, default=10)
     ap.add_argument("--explore", type=float, default=0.2, help="share of ticks that take the actor's own sample instead of the plan's best")
+    ap.add_argument("--repval", type=float, default=0.3, help="weight of the critic loss on real replayed trajectories (lambda-returns from the real sensed rewards): credit back along remembered time")
     ap.add_argument("--kappa", type=float, default=0.05, help="planner penalty per unit of normalised world-model disagreement (pessimism toward imagined futures the model is unsure of)")
     ap.add_argument("--contrast", type=float, default=1.0, help="weight of the own-command loss: imagined futures under the executed pads must beat swapped pads")
     ap.add_argument("--goal-p", type=float, default=0.5, help="share of imagined starts given a hindsight goal (a state the same play reached 4-48 ticks later)")
@@ -436,7 +437,7 @@ def main():
     own = run / "learner.pt"
     src = str(own) if a.resume and own.exists() and not a.frozen else a.ckpt
     agent = load(src, a.envs, dev, learn=not a.frozen, seed=a.seed, shuffle=bool(a.shuffle), beta=a.beta, ratio=a.ratio, cap=a.cap, size=a.size, old=a.old, batch=a.batch,
-                 plan=a.plan, plan_h=a.plan_h, explore=a.explore, contrast=a.contrast, goal_p=a.goal_p, kappa=a.kappa)
+                 plan=a.plan, plan_h=a.plan_h, explore=a.explore, contrast=a.contrast, goal_p=a.goal_p, kappa=a.kappa, repval=a.repval)
     if a.init and not src:
         sd = torch.load(a.init, map_location=dev, weights_only=False)["model"]
         own_sd = agent.state_dict()

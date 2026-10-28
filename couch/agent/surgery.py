@@ -29,7 +29,7 @@ def spearman(a, b):
 
 
 @torch.no_grad()
-def surgery(ag, stores, rng, B=16, T=64, Tc=200, horizons=(1, 5, 10, 20, 30)):
+def surgery(ag, stores, rng, B=16, T=64, Tc=420, horizons=(1, 5, 10, 20, 30)):
     out, acts = {}, {}
     hooks = [m[5].register_forward_hook(lambda mod, i, o, k=k: acts.__setitem__(k, o.detach())) for k, m in (("rew", ag.rew), ("critic", ag.critic.net), ("actor", ag.actor.net))]
     try:
@@ -112,7 +112,7 @@ def surgery(ag, stores, rng, B=16, T=64, Tc=200, horizons=(1, 5, 10, 20, 30)):
         out["reward"] = {"death_auc": auc(-pr[r < 0], -neg), "arrival_auc": auc(pr[r > 0], neg), "deaths": int((r < 0).sum()), "arrivals": int((r > 0).sum()),
                          "pred_death_mean": round(float(pr[r < 0].mean()), 4) if (r < 0).any() else None, "pred_arrival_mean": round(float(pr[r > 0].mean()), 4) if (r > 0).any() else None,
                          "pred_other_mean": round(float(neg.mean()), 5)}
-        lags, credit = (0, 5, 10, 20, 40, 80, 150), {"arrival": {}, "death": {}}
+        lags, credit = (0, 5, 20, 80, 150, 300), {"arrival": {}, "death": {}}
         x, a, r, f = stores.sample(rng, B, Tc, held=True, focus=1.0)
         h, z, _, _ = states(ag, x, a, f)
         fe = torch.cat([h, z], -1)
