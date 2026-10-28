@@ -467,7 +467,7 @@ def test_map_navigator_heads_toward_remembered_goals_on_the_toy():
     with torch.no_grad():
         d = ag.toward(fe[left][:64])[1].cpu().numpy()
         d_right = ag.toward(right[:64])[1].cpu().numpy()
-        acts = ag.navigate(torch.zeros(64, 1 + NB, device=ag.dev), fe[left][:64]).cpu().numpy()
+        acts = ag.navigate(torch.zeros(64, 1 + NB, device=ag.dev), fe[left][:64])[0].cpu().numpy()
     hit = np.isin(acts[:, 0], RIGHT).mean()
     print("map", {k: round(v, 3) for k, v in stats.items() if k.startswith(("map", "prog"))}, "d left", d.mean(), "d at goal", d_right.mean(), "p(right)", hit)
     assert d.mean() > 2 * d_right.mean() + 1 and hit > 0.7, (d.mean(), d_right.mean(), hit)

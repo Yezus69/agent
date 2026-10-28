@@ -487,6 +487,7 @@ class Squirrel(nn.Module):
         self.ens = Ensemble(F_ + NA, 32 * 32)
         self.phi = mlp(F_, MAPD, z["units"])
         self.prog = mlp(F_ + MAPD, NC, z["units"], zero=True)
+        self.qout = mlp(F_, NC, z["units"], zero=True)
         self.twohot = TwoHot()
         self.register_buffer("lam_map", torch.ones(()))
         self.register_buffer("ret_lo", torch.zeros(NS))
@@ -507,7 +508,7 @@ class Squirrel(nn.Module):
     def make_opt(self):
         wm = [p for m in (self.enc, self.rssm, self.dec, self.rew, self.reach) for p in m.parameters()]
         self.groups = {"wm": wm, "actor": list(self.actor.parameters()), "critic": list(self.critic.parameters()) + list(self.outcome.parameters()), "ens": list(self.ens.parameters()),
-                       "map": list(self.phi.parameters()) + list(self.prog.parameters())}
+                       "map": list(self.phi.parameters()) + list(self.prog.parameters()) + list(self.qout.parameters())}
         self.opt = {"wm": torch.optim.Adam(wm, 1e-4, eps=1e-8), "actor": torch.optim.Adam(self.groups["actor"], self.lr, eps=1e-5),
                     "critic": torch.optim.Adam(self.groups["critic"], self.lr, eps=1e-5), "ens": torch.optim.Adam(self.groups["ens"], 1e-4, eps=1e-8),
                     "map": torch.optim.Adam(self.groups["map"], 3e-4, eps=1e-5)}
@@ -545,6 +546,7 @@ class Squirrel(nn.Module):
         self.prev = np.zeros((self.n, 1 + NB), np.uint8)
         self.prev[:, 0] = 12
         self.held = np.zeros(self.n, bool)
+        self.commit = np.zeros(self.n, int)
 
     def amp(self):
         return torch.autocast("cuda", torch.bfloat16, enabled=self.dev.type == "cuda")
@@ -589,12 +591,13 @@ class Squirrel(nn.Module):
             a = sample(self.actor(f, g, m))
             if self.plan > 1:
                 a = self.search(a, f, g, m)
+            fresh_nav = hold_nav = np.zeros(self.n, bool)
             if self.nav > 0 and len(self.goal_f):
-                a = self.navigate(a, f)
+                a, fresh_nav, hold_nav = self.navigate(a, f)
         a = a.cpu().numpy().astype(np.uint8)
-        keep = self.arng.random(self.n) < self.stick
-        a[keep] = self.prev[keep]
-        self.prev, self.held = a, keep
+        keep = (self.arng.random(self.n) < self.stick) & ~fresh_nav & ~hold_nav
+        a[keep | hold_nav] = self.prev[keep | hold_nav]
+        self.prev, self.held = a, keep | hold_nav
         return self.prev.copy()
 
     @torch.no_grad()
@@ -607,15 +610,18 @@ class Squirrel(nn.Module):
     @torch.no_grad()
     def navigate(self, a, f):
         g, dmin = self.toward(f)
-        q = self.prog(torch.cat([f, g.to(f.dtype)], -1)).float()
+        q = self.prog(torch.cat([f, g.to(f.dtype)], -1)).float() + self.qout(f).float()
         idx = q.argmax(-1)
         cand = torch.zeros_like(a)
         cand[:, 0], cand[:, 1] = (idx % STICK).to(a.dtype), (idx // STICK).to(a.dtype)
-        use = (torch.rand(self.n, device=self.dev) < self.nav) & torch.as_tensor(self.depth == 0, device=self.dev)
-        self.nav_stats = {"nav_goal_dist": float(dmin.mean()), "nav_q_gap": float((q.max(-1).values - q.mean(-1)).mean()), "nav_used": float(use.float().mean())}
-        return torch.where(use[:, None], cand, a)
+        top = self.depth == 0
+        hold = top & (self.commit > 0)
+        use = top & ~hold & (self.arng.random(self.n) < self.nav)
+        self.commit = np.where(use, KQ - 1, np.where(hold, self.commit - 1, 0))
+        self.nav_stats = {"nav_goal_dist": float(dmin.mean()), "nav_q_gap": float((q.max(-1).values - q.mean(-1)).mean()), "nav_used": float((use | hold).mean())}
+        return torch.where(torch.as_tensor(use, device=self.dev)[:, None], cand, a), use, hold
 
-    def map_step(self, feat, did, r, f, n=1024, m=4):
+    def map_step(self, feat, did, r, f, G, n=1024, m=4):
         B, T, _ = feat.shape
         dv = self.dev
         with self.amp():
@@ -630,7 +636,8 @@ class Squirrel(nn.Module):
         spread = (e[bi, t1] - e[bj, tj]).norm(dim=-1).clamp(max=CAP).mean()
         T2 = T - KQ
         dead = (r < 0).float().cumsum(1)
-        ok = ((fc[:, KQ:] - fc[:, :T2]) == 0) & ((dead[:, KQ:] - dead[:, :T2]) == 0)
+        ok = (fc[:, KQ:] - fc[:, :T2]) == 0
+        died = (dead[:, KQ:] - dead[:, :T2]) > 0
         ok[:, :BURN] = False
         rows = ok.nonzero()
         rows = rows[torch.randint(len(rows), (min(len(rows), 512),), device=dv)] if len(rows) else rows
@@ -644,16 +651,24 @@ class Squirrel(nn.Module):
                     ge = self.phi(self.goal_f).float()
                 half = torch.rand(len(b), device=dv) < 0.5
                 g = torch.where(half[:, None], ge[torch.randint(len(ge), (len(b),), device=dv)], g)
-            tgt = ((ed[b, t] - g).norm(dim=-1) - (ed[b, t + KQ] - g).norm(dim=-1)) / KQ
+            tgt = torch.where(died[b, t], -2.0, ((ed[b, t] - g).norm(dim=-1) - (ed[b, t + KQ] - g).norm(dim=-1)) / KQ)
             cand = (did[b, t, 0] + STICK * did[b, t, 1]).long()
             with self.amp():
                 pred = self.prog(torch.cat([feat[b, t], g], -1)).float().gather(-1, cand[:, None]).squeeze(-1)
             lq = F.smooth_l1_loss(pred, tgt)
-        loss = (-spread + self.lam_map * viol) / CAP + lq
+        lo = torch.zeros((), device=dv)
+        okg = torch.isfinite(G[:, :-1])
+        okg[:, :BURN] = False
+        if okg.any():
+            cg = (did[..., 0] + STICK * did[..., 1]).long()[okg]
+            with self.amp():
+                po = self.qout(feat[:, :-1][okg]).float().gather(-1, cg[:, None]).squeeze(-1)
+            lo = F.smooth_l1_loss(po, G[:, :-1][okg])
+        loss = (-spread + self.lam_map * viol) / CAP + lq + lo
         g_map = self.step_opt("map", loss)
         with torch.no_grad():
             self.lam_map.mul_(torch.exp(0.02 * (viol.detach() - 1.0))).clamp_(1e-3, 1e4)
-        return {"map_viol": float(viol.detach()), "map_spread": float(spread.detach()), "map_lam": float(self.lam_map), "prog": float(lq.detach()), "g_map": float(g_map)}
+        return {"map_viol": float(viol.detach()), "map_spread": float(spread.detach()), "map_lam": float(self.lam_map), "prog": float(lq.detach()), "qout": float(lo.detach()), "g_map": float(g_map)}
 
     @torch.no_grad()
     def search(self, a, f, g, m):
@@ -829,7 +844,7 @@ class Squirrel(nn.Module):
             pred = self.ens(torch.cat([feat[:, :-1], a[:, 1:]], -1)[ok])
             ens = ((pred.float() - post.detach().flatten(-2)[:, 1:][ok].float().unsqueeze(0)) ** 2).mean()
         g_ens = self.step_opt("ens", ens)
-        mp = self.map_step(feat.detach().float(), did, r, f) if self.nav > 0 else {}
+        mp = self.map_step(feat.detach().float(), did, r, f, G) if self.nav > 0 else {}
         B, T = f.shape
         later = (torch.arange(T, device=self.dev)[None] + torch.randint(4, 49, (B, T), device=self.dev)).clamp(max=T - 1)
         gfeat = feat[torch.arange(B, device=self.dev)[:, None], later]
@@ -956,7 +971,10 @@ class Squirrel(nn.Module):
         if opt and self.learn and not legacy:
             for k, o in self.opt.items():
                 if k in s["opt"]:
-                    o.load_state_dict(s["opt"][k])
+                    try:
+                        o.load_state_dict(s["opt"][k])
+                    except ValueError:
+                        pass
         if s.get("goal_f") is not None:
             self.goal_f = s["goal_f"].to(self.dev)
         self.steps, self.updates, self.online = s["steps"], s["updates"], s.get("online", 0)
@@ -986,7 +1004,7 @@ def adapt(sd, ref):
     for k in ref:
         if k not in out:
             out[k] = ref[k]
-            legacy = legacy or not k.startswith(("phi.", "prog.", "lam_map"))
+            legacy = legacy or not k.startswith(("phi.", "prog.", "qout.", "lam_map"))
     return out, legacy
 
 
