@@ -61,9 +61,8 @@ from 1 to 16-22 of 48; R175: in real time (H5, p99 28 ms) castle 11/24 vs 2/24 s
 ## Next (10-28 13:10)
 
 - R170 VN: offline imitation of stored successes runs into the moat; its live phase separated 7/144 vs 0/144 before a stop.
-- R171-R173 (place map + progress-critic navigator): the map learns layout (distance to entry goals 13 -> 0.7 over the last 60 s;
-  spearman 0.37) and pulled bodies to the door once (8/48, closest 1,445 u, drowned); an additive outcome term took over (R172);
-  argmax stalled in dialogs and the critic did not separate presses (R173). Not reliable; a strong map is its own build.
+- R171-R173: a place map + progress-critic navigator learned some layout and pulled bodies to the door once, but was
+  not reliable (drowned bodies, stalled in dialogs, critic did not separate presses).
 - R174 SP [instrument] (Q3-squirrel-practice3): R170's lineage practised 80 more minutes (restart every 3 game-min, self-
   imitation of fresh decisions that beat the critic, half of each batch from stored own play): frozen castle before death learner
   1 -> 16-22 of 48 (last four 78/192), twin 0/192; own arrivals 0.6 -> 10.4 per body-h. Weights: practice3 learn/learner.pt.
@@ -76,7 +75,6 @@ from 1 to 16-22 of 48; R175: in real time (H5, p99 28 ms) castle 11/24 vs 2/24 s
 - D028 (owner, 13:05): no toy or synthetic learning tests; judge learning only on SM64. Toy tests removed; charter entry waits
   for his yes in a regular message. He also asked to free disk: the delete list waits for his override naming the paths.
 - Read-time noise: one 48-body read moves by 1-3 bodies by chance at 2-6% rates; pool checkpoints before reading a trend.
-- Throughput: each 4090 runs one arm's DINOv3 and its learner: about 600 env steps/s and 3 updates/s at batch 32. Next lever:
-  CUDA graphs or torch.compile for the update.
+- Throughput: about 600 env steps/s and 3 updates/s per arm (DINOv3 and learner share each 4090).
 - Inside Bob-omb Battlefield the next drives need senses that do not exist yet (star reader false on all 554 own rises, R038).
 - Tools: squirrel_watch.py (--stick, --nav for every read), squirrel_sheet.py, ladder.py.
