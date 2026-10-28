@@ -23,7 +23,7 @@ SIZES = {"S": dict(deter=512, units=512, c1=128, c2=256), "M": dict(deter=1024, 
 SCENE_C = 0.1252
 GAMMA, MC_H, BURN, NS = 0.997, 1500, 8, 3
 BACK, EVCAP = 600, 1 << 16
-MAPD, CAP, KQ, NC = 64, 600.0, 8, 2 * STICK
+MAPD, CAP, KQ, NC, NAVE = 64, 600.0, 8, 2 * STICK, 0.25
 
 
 def symlog(x):
@@ -611,7 +611,7 @@ class Squirrel(nn.Module):
     def navigate(self, a, f):
         g, dmin = self.toward(f)
         q = self.prog(torch.cat([f, g.to(f.dtype)], -1)).float() - 2.0 * (self.qout(f).float() < -0.3).float()
-        idx = q.argmax(-1)
+        idx = torch.where(torch.rand(self.n, device=self.dev) < NAVE, torch.randint(NC, (self.n,), device=self.dev), q.argmax(-1))
         cand = torch.zeros_like(a)
         cand[:, 0], cand[:, 1] = (idx % STICK).to(a.dtype), (idx // STICK).to(a.dtype)
         top = self.depth == 0
@@ -636,7 +636,8 @@ class Squirrel(nn.Module):
         spread = (e[bi, t1] - e[bj, tj]).norm(dim=-1).clamp(max=CAP).mean()
         T2 = T - KQ
         dead = (r < 0).float().cumsum(1)
-        ok = (fc[:, KQ:] - fc[:, :T2]) == 0
+        same = torch.cat([torch.zeros(B, 1, device=dv), (did[:, 1:, :2] == did[:, :-1, :2]).all(-1).float().cumsum(1)], 1)
+        ok = ((fc[:, KQ:] - fc[:, :T2]) == 0) & ((same[:, KQ - 1:KQ - 1 + T2] - same[:, :T2]) == KQ - 1)
         died = (dead[:, KQ:] - dead[:, :T2]) > 0
         ok[:, :BURN] = False
         rows = ok.nonzero()
