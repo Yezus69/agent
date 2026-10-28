@@ -1,7 +1,8 @@
-# State (core, 2026-10-28 midday, squirrel learner: positive-advantage self-imitation, split learner)
+# State (core, 2026-10-28 14:30, squirrel learner: own practice made a better player, R174)
 
 Read AGENTS.md and lab/QUESTION.md. Q3 remains proposed (unratified); only instrument cards run without the owner's
-override. No learned policy has a recorded star. No frozen squirrel weights yet play reliably better than their shuffled twin.
+override. No learned policy has a recorded star. R174: 97 minutes of own practice took frozen castle entries from power-on
+from 1 to 16-22 of 48 (lock-step); the real-time read is Q3-squirrel-rt.
 
 ## Owner request (10-27 evening, restated 10-28 morning and again 10-28 at 10:00)
 
@@ -63,8 +64,9 @@ override. No learned policy has a recorded star. No frozen squirrel weights yet 
 - R171-R173 (place map + progress-critic navigator): the map learns layout (distance to entry goals 13 -> 0.7 over the last 60 s;
   spearman 0.37) and pulled bodies to the door once (8/48, closest 1,445 u, drowned); an additive outcome term took over (R172);
   argmax stalled in dialogs and the critic did not separate presses (R173). Not reliable; a strong map is its own build.
-- Q3-squirrel-practice3 (instrument, launched 13:02, ends about 14:30): R170's live lineage resumed with replays for 80 minutes,
-  48-body reads every 5 minutes against its twin - the first long learning curve of the repaired learner.
+- R174 SP [instrument] (Q3-squirrel-practice3): R170's lineage practised 80 more minutes (restart every 3 game-min, self-
+  imitation of fresh decisions that beat the critic, half of each batch from stored own play): frozen castle before death learner
+  1 -> 16-22 of 48 (last four 78/192), twin 0/192; own arrivals 0.6 -> 10.4 per body-h. Weights: practice3 learn/learner.pt.
 - D028 (owner, 13:05): no toy or synthetic learning tests; judge learning only on SM64. Toy tests removed; charter entry waits
   for his yes in a regular message. He also asked to free disk: the delete list waits for his override naming the paths.
 - Read-time noise: one 48-body read moves by 1-3 bodies by chance at 2-6% rates; pool checkpoints before reading a trend.
