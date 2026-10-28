@@ -54,27 +54,21 @@ override. No learned policy has a recorded star. No frozen squirrel weights yet 
   sheet: bodies inside the castle within 0.9-1.3 min of power-on). One lineage per arm; the learner arm stopped at 20 of 45 min
   on a game boot failure after a port race (fixed in fleet.py: ports below the ephemeral range, boot retried).
 
-- R168 BR (Q3-squirrel-sil, stopped at 21 min): split learner, held presses (0.75) and death-cut credit ran as built (about 600
-  env steps/s, 3.1-3.4 updates/s at batch 32 vs R166's 430 and 4.4 at batch 16). A reviewer found three defects: arrival windows
-  spread over 60 s held the arrival in 8% of them, the twin imitated a tenth as many rows, and 75% of imitated presses were forced
-  repeats. Gradient surgery: successes carried about half of the actor's update.
-- R169 UP (Q3-squirrel-sil2, stopped at 15 min): with those fixed, live self-imitation still learns only from near-random
-  successes (about 3.5% of 3-minute practice lives reach the castle). Held-out check: the learner predicted presses of stored
-  successful approaches worse after 10 min (loss 1.88 -> 2.04) and got more random (stick entropy 1.59 -> 1.71); the twin's
-  practice arrivals fell to about 0.1/body-h, so arm separation came from the twin getting worse. Lesson: one random success says
-  the whole walk worked, not which press did; copying random successes mostly teaches randomness.
+- R168 BR / R169 UP: split learner, held presses and death-cut credit ran as built; self-imitation from near-random
+  successes teaches randomness (held-out loss on successful approaches 1.88 -> 2.04; the twin's decline made the arm gap).
 
-## Next
+## Next (10-28 13:10)
 
-- Q3-squirrel-clone (instrument, launched 11:34): phase A, 4000 offline updates of self-imitation restricted to the stored own
-  play's successful rows (about 2,400 castle entries in 740 body-h, 4x the current policy's rate; R159 differed: weights over all
-  rows and a leaky twin); phase B, 40 live practice minutes from that start. Frozen 48-body reads of every checkpoint.
-- Read-time noise: one 32-48 body read moves by 1-3 bodies by chance at 2-6% rates; pool checkpoints before reading a trend.
-- Throughput ceiling with the split learner: each 4090 runs one arm's DINOv3 (18 ms per 32 frames) and its learner, so play is
-  about 600 env steps/s and the learner about 3 updates/s at batch 32 (176 ms each, launch-bound). Next lever: CUDA graphs or
-  torch.compile for the update, and a held/decide bit the actor learns instead of a fixed hold probability.
-- After castle entry is reliable: Bob-omb Battlefield entries are already paid by the same arrival sense (stored own play has 208
-  castle-to-BoB level changes in 322 body-h, R038). Inside the course the next drives need senses that do not exist yet: the star
-  counter reader is false on all 554 own rises (R038) and coins need a fresh head (like R041's lives head).
-- Tools: squirrel_watch.py (--stick for every read), squirrel_sheet.py, ladder.py. Baselines: squirrel_parent_s, squirrel_birth_s,
-  squirrel_imitate_s.
+- R170 VN: offline imitation of stored successes runs into the moat; its live phase separated 7/144 vs 0/144 before a stop.
+- R171-R173 (place map + progress-critic navigator): the map learns layout (distance to entry goals 13 -> 0.7 over the last 60 s;
+  spearman 0.37) and pulled bodies to the door once (8/48, closest 1,445 u, drowned); an additive outcome term took over (R172);
+  argmax stalled in dialogs and the critic did not separate presses (R173). Not reliable; a strong map is its own build.
+- Q3-squirrel-practice3 (instrument, launched 13:02, ends about 14:30): R170's live lineage resumed with replays for 80 minutes,
+  48-body reads every 5 minutes against its twin - the first long learning curve of the repaired learner.
+- D028 (owner, 13:05): no toy or synthetic learning tests; judge learning only on SM64. Toy tests removed; charter entry waits
+  for his yes in a regular message. He also asked to free disk: the delete list waits for his override naming the paths.
+- Read-time noise: one 48-body read moves by 1-3 bodies by chance at 2-6% rates; pool checkpoints before reading a trend.
+- Throughput: each 4090 runs one arm's DINOv3 and its learner: about 600 env steps/s and 3 updates/s at batch 32. Next lever:
+  CUDA graphs or torch.compile for the update.
+- Inside Bob-omb Battlefield the next drives need senses that do not exist yet (star reader false on all 554 own rises, R038).
+- Tools: squirrel_watch.py (--stick, --nav for every read), squirrel_sheet.py, ladder.py.
