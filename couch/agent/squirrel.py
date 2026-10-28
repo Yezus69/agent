@@ -610,7 +610,7 @@ class Squirrel(nn.Module):
     @torch.no_grad()
     def navigate(self, a, f):
         g, dmin = self.toward(f)
-        q = self.prog(torch.cat([f, g.to(f.dtype)], -1)).float() + self.qout(f).float()
+        q = self.prog(torch.cat([f, g.to(f.dtype)], -1)).float() - 2.0 * (self.qout(f).float() < -0.3).float()
         idx = q.argmax(-1)
         cand = torch.zeros_like(a)
         cand[:, 0], cand[:, 1] = (idx % STICK).to(a.dtype), (idx // STICK).to(a.dtype)
