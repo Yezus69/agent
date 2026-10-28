@@ -9,7 +9,7 @@ falsifier: In frozen lock-step reads with search from power-on (16 bodies x 3 ga
 primary: Bodies (of 16) inside the castle before their first death within 3 game-minutes of power-on, frozen lock-step reads of every 5-minute live checkpoint of each arm, plus the Bob-omb Battlefield stage; own-sensed arrivals and deaths per live body-hour in each arm (the agent's own play, not the evaluator's).
 base_rate_source: R159
 base_rate: 0
-effect: Each arm's start (Q3-squirrel-optimism 10000 updates) is read first in the same protocol; R163 mean-ranked search there: learners castle 3/64 door 3/64 deaths 12, twins castle 0/64 door 2/64.
+effect: Each arm's start (Q3-squirrel-optimism 10000 updates) is read first in the same protocol; R163 mean-ranked search there gave learners castle 3/64 door 3/64 deaths 12, twins castle 0/64 door 2/64.
 exposure_body_hours_per_arm: 0
 p_success: 0.3
 codex_budget_pct: 0
