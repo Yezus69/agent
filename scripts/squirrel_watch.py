@@ -34,7 +34,7 @@ def presses(run):
 def read(a, name, ckpt, updates):
     run = Path(a.out) / f"read_{name}_u{updates}"
     cmd = [sys.executable, str(Path(__file__).resolve().parent / "squirrel.py"), "--run", str(run), "--frozen", "1", "--rt", "0", "--envs", str(a.envs), "--hours", str(a.envs * a.minutes / 60),
-           "--ckpt", str(ckpt), "--device", a.device, "--gpus", a.gpus, "--seed", str(a.seed), "--goals", "0", "--archive", "1", "--size", a.size, "--kappa", str(a.kappa), "--plan", str(a.plan)]
+           "--ckpt", str(ckpt), "--device", a.device, "--gpus", a.gpus, "--seed", str(a.seed), "--goals", "0", "--archive", "1", "--size", a.size, "--kappa", str(a.kappa), "--plan", str(a.plan), "--plan-q", str(a.plan_q)]
     t0 = time.time()
     with open(str(run) + ".log", "w") as fh:
         rc = subprocess.run(cmd, stdout=fh, stderr=subprocess.STDOUT).returncode
@@ -64,6 +64,7 @@ def main():
     ap.add_argument("--seed", type=int, default=9001)
     ap.add_argument("--size", default="S")
     ap.add_argument("--kappa", type=float, default=0.01, help="the planner's pessimism weight, the same for every read")
+    ap.add_argument("--plan-q", type=float, default=0.0, help="search ranks end states by this quantile of the outcome head (0 = critic mean)")
     ap.add_argument("--plan", type=int, default=1, help="imagined candidates per tick in reads (1 = the actor alone; the single-rollout planner ranks candidates by noise, R160)")
     ap.add_argument("--until", default="", help="stop once this file exists and every checkpoint present has been read")
     a = ap.parse_args()

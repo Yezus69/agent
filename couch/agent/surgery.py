@@ -124,12 +124,14 @@ def surgery(ag, stores, rng, B=16, T=64, Tc=640, Bc=48, horizons=(1, 5, 10, 20, 
         lags, credit, label, gap = (1, 5, 20, 80, 150, 300, 450, 600), {"arrival": {}, "death": {}}, {"arrival": {}, "death": {}}, {"arrival": {}, "death": {}}
         x, a, r, f, G = before_events(stores, rng, Bc, Tc)
         e = Tc - 2
-        vals = []
+        vals, q90 = [], []
         for k in range(0, len(x), 8):
             h, z, _, _ = states(ag, x[k:k + 8], a[k:k + 8], f[k:k + 8])
             with ag.amp():
                 vals.append(ag.value(torch.cat([h, z], -1)).float().cpu().numpy())
-        vals = np.concatenate(vals)
+                q90.append(ag.twohot.quantile(ag.outcome(torch.cat([h, z], -1)), 0.9).float().cpu().numpy())
+        vals, q90 = np.concatenate(vals), np.concatenate(q90)
+        outq = {"arrival": {}, "death": {}}
         for kind, sign in (("arrival", 1), ("death", -1)):
             rows = np.flatnonzero(np.sign(r[:, e]) == sign)
             for lag in lags:
@@ -137,12 +139,15 @@ def surgery(ag, stores, rng, B=16, T=64, Tc=640, Bc=48, horizons=(1, 5, 10, 20, 
                 credit[kind][lag] = round(float(vals[keep, e - lag].mean()), 4) if keep else None
                 label[kind][lag] = round(float(np.nanmean(G[keep, e - lag])), 4) if keep else None
                 gap[kind][lag] = round(float(np.nanmean(G[keep, e - lag] - vals[keep, e - lag])), 4) if keep else None
+                outq[kind][lag] = round(float(q90[keep, e - lag].mean()), 4) if keep else None
             credit[kind]["n"] = len(rows)
         xr, ar, rr, fr, Gr = stores.sample(rng, 16, T, held=True, focus=0.0)
         h, z, _, _ = states(ag, xr, ar, fr)
         with ag.amp():
             vr = ag.value(torch.cat([h, z], -1)).float().cpu().numpy()[:, 8:]
-        credit["random"], label["random"] = round(float(vr.mean()), 4), round(float(np.nanmean(Gr[:, 8:])), 4)
+            qr = ag.twohot.quantile(ag.outcome(torch.cat([h, z], -1)), 0.9).float().cpu().numpy()[:, 8:]
+        credit["random"], label["random"], outq["random"] = round(float(vr.mean()), 4), round(float(np.nanmean(Gr[:, 8:])), 4), round(float(qr.mean()), 4)
+        out["outcome_q90_by_lag"] = outq
         out["credit_value_by_lag"], out["return_label_by_lag"], out["advantage_by_lag"] = credit, label, gap
     finally:
         for hk in hooks:

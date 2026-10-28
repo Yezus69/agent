@@ -423,6 +423,7 @@ def main():
     ap.add_argument("--surgery-every", type=int, default=2000)
     ap.add_argument("--plan", type=int, default=32, help="candidate futures imagined per body per tick; the best first press is taken (1 = act from the actor alone)")
     ap.add_argument("--plan-h", type=int, default=10)
+    ap.add_argument("--plan-q", type=float, default=0.0, help="search ranks end states by this quantile of the outcome head's predicted distribution of real returns (0 = the critic's mean)")
     ap.add_argument("--explore", type=float, default=0.2, help="share of ticks that take the actor's own sample instead of the plan's best")
     ap.add_argument("--awr", type=float, default=1.0, help="weight of self-imitation: every remembered press weighted by exp((its real discounted return - the critic's value) / (tau * running std))")
     ap.add_argument("--tau", type=float, default=1.0, help="self-imitation temperature in units of the running std of the real advantages")
@@ -449,7 +450,7 @@ def main():
     own = run / "learner.pt"
     src = str(own) if a.resume and own.exists() and not a.frozen else a.ckpt
     agent = load(src, a.envs, dev, learn=not a.frozen, seed=a.seed, shuffle=bool(a.shuffle), beta=a.beta, ratio=a.ratio, cap=a.cap, size=a.size, old=a.old, batch=a.batch,
-                 plan=a.plan, plan_h=a.plan_h, explore=a.explore, contrast=a.contrast, goal_p=a.goal_p, kappa=a.kappa, mc=a.mc, awr=a.awr, tau=a.tau, lr=a.lr)
+                 plan=a.plan, plan_h=a.plan_h, explore=a.explore, contrast=a.contrast, goal_p=a.goal_p, kappa=a.kappa, mc=a.mc, awr=a.awr, tau=a.tau, lr=a.lr, plan_q=a.plan_q)
     if a.init and not src:
         sd = torch.load(a.init, map_location=dev, weights_only=False)["model"]
         own_sd = agent.state_dict()

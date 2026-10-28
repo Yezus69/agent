@@ -40,6 +40,10 @@ class TwoHot(nn.Module):
     def mean(self, logits):
         return symexp((logits.float().softmax(-1) * self.bins).sum(-1))
 
+    def quantile(self, logits, q):
+        cdf = logits.float().softmax(-1).cumsum(-1)
+        return symexp(self.bins[(cdf < q).sum(-1).clamp(max=BINS - 1)])
+
     def loss(self, logits, x):
         x = symlog(x.float()).clamp(-20.0, 20.0)
         i = torch.bucketize(x, self.bins).clamp(1, BINS - 1)
@@ -422,18 +426,20 @@ class Stores:
 
 class Squirrel(nn.Module):
     def __init__(self, n, device="cuda", seed=0, shuffle=False, beta=0.05, ratio=64, cap=600_000, size="S", batch=16, seq=64, horizon=15,
-                 gamma=GAMMA, lam=0.95, eta=3e-4, learn=True, warm=2048, old=0.5, contrast=1.0, goal_p=0.25, plan=32, plan_h=10, explore=0.2, kappa=0.05, mc=1.0, awr=1.0, tau=1.0, lr=1e-4):
+                 gamma=GAMMA, lam=0.95, eta=3e-4, learn=True, warm=2048, old=0.5, contrast=1.0, goal_p=0.25, plan=32, plan_h=10, explore=0.2, kappa=0.05, mc=1.0, awr=1.0, tau=1.0, lr=1e-4, plan_q=0.0):
         super().__init__()
         torch.manual_seed(seed)
         z = SIZES[size]
         self.n, self.dev, self.shuffle, self.beta, self.ratio, self.learn, self.old = n, torch.device(device), bool(shuffle), float(beta), float(ratio), bool(learn), float(old)
         self.B, self.T, self.Hz, self.gamma, self.lam, self.eta, self.warm, self.size = batch, seq, horizon, gamma, lam, eta, warm, size
         self.contrast_w, self.goal_p, self.plan, self.plan_h, self.explore, self.kappa, self.mc, self.awr, self.tau, self.lr = float(contrast), float(goal_p), int(plan), int(plan_h), float(explore), float(kappa), float(mc), float(awr), float(tau), float(lr)
+        self.plan_q = float(plan_q)
         self.enc = Encoder(z["c1"], z["c2"])
         self.rssm = RSSM(self.enc.out, z["deter"], z["units"])
         self.feat = F_ = z["deter"] + 32 * 32
         self.dec = Decoder(F_, z["c1"], z["c2"])
         self.rew = mlp(F_, BINS, z["units"], zero=True)
+        self.outcome = mlp(F_, BINS, z["units"], zero=True)
         self.reach = mlp(2 * F_, len(DCENT), z["units"])
         self.actor = Head(F_, NA, z["units"])
         with torch.no_grad():
@@ -458,7 +464,7 @@ class Squirrel(nn.Module):
 
     def make_opt(self):
         wm = [p for m in (self.enc, self.rssm, self.dec, self.rew, self.reach) for p in m.parameters()]
-        self.groups = {"wm": wm, "actor": list(self.actor.parameters()), "critic": list(self.critic.parameters()), "ens": list(self.ens.parameters())}
+        self.groups = {"wm": wm, "actor": list(self.actor.parameters()), "critic": list(self.critic.parameters()) + list(self.outcome.parameters()), "ens": list(self.ens.parameters())}
         self.opt = {"wm": torch.optim.Adam(wm, 1e-4, eps=1e-8), "actor": torch.optim.Adam(self.groups["actor"], self.lr, eps=1e-5),
                     "critic": torch.optim.Adam(self.groups["critic"], self.lr, eps=1e-5), "ens": torch.optim.Adam(self.groups["ens"], 1e-4, eps=1e-8)}
         self.clip = {"wm": 1000.0, "actor": 100.0, "critic": 100.0, "ens": 100.0}
@@ -472,6 +478,7 @@ class Squirrel(nn.Module):
             self.actor.net[-1].bias[STICK:] = -2.0
         self.critic = Head(self.feat, NS * BINS, z["units"], zero=True).to(self.dev)
         self.slow = copy.deepcopy(self.critic).requires_grad_(False)
+        self.outcome = mlp(self.feat, BINS, z["units"], zero=True).to(self.dev)
         self.ret_lo.zero_()
         self.ret_hi.zero_()
         self.a_std.fill_(1.0)
@@ -559,6 +566,8 @@ class Squirrel(nn.Module):
             ret = ret + disc * (self.twohot.mean(self.rew(fk)).float() + mm * (d0 - d1) / 8.0 - self.kappa * unc)
             d0, disc = d1, disc * self.gamma
         ve, _, vg = self.values(self.critic, fk, gg, mm)
+        if self.plan_q > 0:
+            ve = self.twohot.quantile(self.outcome(fk), self.plan_q)
         ret = (ret + disc * (ve + mm * vg)).view(n, P)
         best = ret.argmax(1)
         best = torch.where(torch.rand(n, device=self.dev) < self.explore, torch.zeros_like(best), best)
@@ -797,7 +806,7 @@ class Squirrel(nn.Module):
                 if ok.any():
                     cr = self.critic(fe, torch.zeros_like(fe), torch.zeros(fe.shape[:-1], device=self.dev)).float()[..., :BINS]
                     mc = self.twohot.loss(cr[ok], Gr[ok]).mean()
-                    critic = critic + self.mc * mc
+                    critic = critic + self.mc * (mc + self.twohot.loss(self.outcome(fe[ok]).float(), Gr[ok]).mean())
         g_c = self.step_opt("critic", critic)
         if not log:
             return {}
@@ -821,7 +830,7 @@ class Squirrel(nn.Module):
                 "rng": self.rng.bit_generator.state, "gen": self.gen.get_state(), "torch": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
                 "cfg": {"n": self.n, "shuffle": self.shuffle, "beta": self.beta, "ratio": self.ratio, "size": self.size, "B": self.B, "T": self.T, "Hz": self.Hz, "old": self.old,
                         "gamma": self.gamma, "lam": self.lam, "eta": self.eta, "warm": self.warm, "contrast": self.contrast_w, "goal_p": self.goal_p, "plan": self.plan,
-                        "plan_h": self.plan_h, "explore": self.explore, "kappa": self.kappa, "mc": self.mc, "awr": self.awr, "tau": self.tau, "lr": self.lr, "cap": None if self.replay is None else self.replay.c * self.n},
+                        "plan_h": self.plan_h, "explore": self.explore, "kappa": self.kappa, "mc": self.mc, "awr": self.awr, "tau": self.tau, "lr": self.lr, "plan_q": self.plan_q, "cap": None if self.replay is None else self.replay.c * self.n},
                 "replay_t": None if self.replay is None else self.replay.t}
 
     def save(self, path, replay=False):
@@ -871,7 +880,7 @@ def adapt(sd, ref):
 
 def load(path, n, device="cuda", learn=True, **kw):
     cfg = torch.load(path, map_location="cpu", weights_only=False)["cfg"] if path and Path(path).exists() else {}
-    keep = {k: cfg[k] for k in ("beta", "size", "shuffle", "contrast", "goal_p", "plan", "plan_h", "explore", "kappa", "mc", "awr", "tau", "lr") if k in cfg}
+    keep = {k: cfg[k] for k in ("beta", "size", "shuffle", "contrast", "goal_p", "plan", "plan_h", "explore", "kappa", "mc", "awr", "tau", "lr", "plan_q") if k in cfg}
     agent = Squirrel(n, device, learn=learn, **(keep | kw))
     if path and Path(path).exists():
         agent.restore(path, replay=learn and cfg.get("n") == n, opt=learn)
