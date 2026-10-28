@@ -9,7 +9,7 @@ falsifier: Any of - after 12000 more offline updates the held-out value 15 s (la
 primary: Frozen reads scored by scripts/ladder.py (bodies reaching castle, painting room, Bob-omb Battlefield within 15 min; seconds to first reach; deaths per minute alive); live door distance by the evaluator; held-out surgery value by lag (0, 5, 20, 80, 150, 300 ticks) before arrivals and deaths. Instrument only.
 base_rate_source: R156
 base_rate: 0
-effect: R156 (no route or replay value): median door distance 7535 -> 7592 in 3 live minutes, 0 arrivals.
+effect: R156 without route or replay value moved the median door distance 7535 -> 7592 in 3 live minutes with 0 arrivals.
 exposure_body_hours_per_arm: 0
 p_success: 0.2
 codex_budget_pct: 0
