@@ -26,8 +26,8 @@ def mean(rows, lo, hi):
 
 
 class Sense:
-    def __init__(self, n, c, cap=None, left=True):
-        self.n, self.c, self.cap, self.left = n, c, cap, left
+    def __init__(self, n, c, cap=None, left=True, every=0, keep=600):
+        self.n, self.c, self.cap, self.left, self.every, self.keep = n, c, cap, left, every, keep
         self.rows = [collections.deque(maxlen=2000) for _ in range(n)]
         self.run0, self.open, self.life = np.full(n, -1), [[] for _ in range(n)], np.zeros(n, int)
         self.visited, self.paid, self.s0, self.events, self.old = [[] for _ in range(n)], np.zeros(n, int), np.zeros(n, int), [], [None] * n
@@ -127,6 +127,11 @@ class Sense:
                 self.final(i, f, f["b"] + WIN)
             if self.s0[i] != -2:
                 self.start(i, t)
+            elif self.every and t % self.every == 0 and self.run0[i] < 0 and not self.open[i] and len(self.rows[i]) >= SETTLE:
+                r = [self.rows[i][k] for k in range(-SETTLE, 0)]
+                if not any(x[1] for x in r):
+                    self.visited[i].append(mean(r, 0, SETTLE))
+                    del self.visited[i][:-self.keep]
         out, self.events = self.events, []
         return out
 

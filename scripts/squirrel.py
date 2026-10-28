@@ -34,7 +34,7 @@ class Senses:
         self.tokens = Tokens().to(self.dev)
         self.tokens.load_state_dict({k[7:]: v for k, v in torch.load(TOKENS, map_location="cpu", weights_only=False)["net"].items() if k.startswith("tokens.")})
         self.lives = Reader(LIVES, self.dev)
-        self.sense = Sense(n, SCENE_C)
+        self.sense = Sense(n, SCENE_C, every=20)
 
     @torch.no_grad()
     def __call__(self, t, frames, first):

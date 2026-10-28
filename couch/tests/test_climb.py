@@ -217,3 +217,14 @@ def test_a_death_costs_exactly_one_life_so_a_misread_drop_through_a_door_is_an_a
         for t, (sc, dk, lv) in enumerate(seq):
             ev += s.step(t, np.array([dk]), np.array([lv]), np.array([A if sc == "A" else B]), np.array([t == 0]))
         assert [e["kind"] for e in ev] == [want], (before, after)
+
+
+def test_scene_snapshots_stop_a_return_to_a_place_walked_through_from_paying_again():
+    V = {k: np.eye(64)[j] * 50 for j, k in enumerate(("A", "L1", "L3", "L2", "C"))}
+    seq = [("A", False)] * 40 + [("A", True)] * 5 + [("L1", False)] * 60 + [("L3", False)] * 60 + [("L2", False)] * 60 + [("L2", True)] * 5 + [("C", False)] * 80 + [("C", True)] * 5 + [("L3", False)] * 80
+    for every, want in ((0, [True, True, True]), (20, [True, True, False])):
+        s = climb.Sense(1, 0.1252, every=every)
+        ev = []
+        for t, (sc, dk) in enumerate(seq):
+            ev += s.step(t, np.array([dk]), np.array([-1 if dk else 4]), np.array([V[sc]]), np.array([t == 0]))
+        assert [e["kind"] for e in ev] == ["arrival"] * 3 and [e["paid"] for e in ev] == want, (every, ev)
