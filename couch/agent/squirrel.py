@@ -426,14 +426,14 @@ class Stores:
 
 class Squirrel(nn.Module):
     def __init__(self, n, device="cuda", seed=0, shuffle=False, beta=0.05, ratio=64, cap=600_000, size="S", batch=16, seq=64, horizon=15,
-                 gamma=GAMMA, lam=0.95, eta=3e-4, learn=True, warm=2048, old=0.5, contrast=1.0, goal_p=0.25, plan=32, plan_h=10, explore=0.2, kappa=0.05, mc=1.0, awr=1.0, tau=1.0, lr=1e-4, plan_q=0.0):
+                 gamma=GAMMA, lam=0.95, eta=3e-4, learn=True, warm=2048, old=0.5, contrast=1.0, goal_p=0.25, plan=32, plan_h=10, explore=0.2, kappa=0.05, mc=1.0, awr=1.0, tau=1.0, lr=1e-4, plan_q=0.0, plan_prior=0.02, plan_m=8):
         super().__init__()
         torch.manual_seed(seed)
         z = SIZES[size]
         self.n, self.dev, self.shuffle, self.beta, self.ratio, self.learn, self.old = n, torch.device(device), bool(shuffle), float(beta), float(ratio), bool(learn), float(old)
         self.B, self.T, self.Hz, self.gamma, self.lam, self.eta, self.warm, self.size = batch, seq, horizon, gamma, lam, eta, warm, size
         self.contrast_w, self.goal_p, self.plan, self.plan_h, self.explore, self.kappa, self.mc, self.awr, self.tau, self.lr = float(contrast), float(goal_p), int(plan), int(plan_h), float(explore), float(kappa), float(mc), float(awr), float(tau), float(lr)
-        self.plan_q = float(plan_q)
+        self.plan_q, self.plan_prior, self.plan_m = float(plan_q), float(plan_prior), int(plan_m)
         self.enc = Encoder(z["c1"], z["c2"])
         self.rssm = RSSM(self.enc.out, z["deter"], z["units"])
         self.feat = F_ = z["deter"] + 32 * 32
@@ -549,26 +549,28 @@ class Squirrel(nn.Module):
 
     @torch.no_grad()
     def search(self, a, f, g, m):
-        P, n, D = self.plan, self.n, self.rssm.deter
-        cand = sample(self.actor(f.repeat_interleave(P, 0), g.repeat_interleave(P, 0), m.repeat_interleave(P, 0))).view(n, P, -1)
+        P, M, n, D = self.plan, self.plan_m, self.n, self.rssm.deter
+        logits = self.actor(f.repeat_interleave(P, 0), g.repeat_interleave(P, 0), m.repeat_interleave(P, 0))
+        cand = sample(logits).view(n, P, -1)
         cand[:, 0] = a
-        A = onehot(cand.view(n * P, -1))
-        h, z, gg, mm = f[:, :D].repeat_interleave(P, 0), f[:, D:].repeat_interleave(P, 0), g.repeat_interleave(P, 0), m.repeat_interleave(P, 0)
+        prior = logp_ent(logits, cand.view(n * P, -1))[0].float().view(n, P)
+        A = onehot(cand.view(n * P, -1)).repeat_interleave(M, 0)
+        rep = lambda x: x.repeat_interleave(P * M, 0)
+        h, z, gg, mm = rep(f[:, :D]), rep(f[:, D:]), rep(g), rep(m)
         d0 = self.dist(torch.cat([h, z], -1), gg)
-        ret, disc = torch.zeros(n * P, device=self.dev), 1.0
+        ret, disc = torch.zeros(n * P * M, device=self.dev), 1.0
         for _ in range(self.plan_h):
             unc = self.ens.disag(torch.cat([torch.cat([h, z], -1).float(), A], -1)) / self.int_m.clamp(min=1e-8)
             h = self.rssm.step(h, z, A)
-            p = self.rssm.prior(h)
-            z = F.one_hot(p.argmax(-1), self.rssm.classes).float().flatten(-2)
+            z = self.rssm.sample(self.rssm.prior(h))
             fk = torch.cat([h, z], -1)
             d1 = self.dist(fk, gg)
             ret = ret + disc * (self.twohot.mean(self.rew(fk)).float() + mm * (d0 - d1) / 8.0 - self.kappa * unc)
             d0, disc = d1, disc * self.gamma
-        ve, _, vg = self.values(self.critic, fk, gg, mm)
-        if self.plan_q > 0:
-            ve = self.twohot.quantile(self.outcome(fk), self.plan_q)
-        ret = (ret + disc * (ve + mm * vg)).view(n, P)
+        _, _, vg = self.values(self.critic, fk, gg, mm)
+        lo = self.outcome(fk)
+        ve = self.twohot.quantile(lo, self.plan_q) if self.plan_q > 0 else self.twohot.mean(lo)
+        ret = (ret + disc * (ve + mm * vg)).view(n, P, M).mean(-1) + self.plan_prior * prior
         best = ret.argmax(1)
         best = torch.where(torch.rand(n, device=self.dev) < self.explore, torch.zeros_like(best), best)
         self.plan_stats = {"plan_gain": float((ret.max(1).values - ret[:, 0]).mean()), "plan_spread": float(ret.std(1).mean()),
@@ -830,7 +832,7 @@ class Squirrel(nn.Module):
                 "rng": self.rng.bit_generator.state, "gen": self.gen.get_state(), "torch": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
                 "cfg": {"n": self.n, "shuffle": self.shuffle, "beta": self.beta, "ratio": self.ratio, "size": self.size, "B": self.B, "T": self.T, "Hz": self.Hz, "old": self.old,
                         "gamma": self.gamma, "lam": self.lam, "eta": self.eta, "warm": self.warm, "contrast": self.contrast_w, "goal_p": self.goal_p, "plan": self.plan,
-                        "plan_h": self.plan_h, "explore": self.explore, "kappa": self.kappa, "mc": self.mc, "awr": self.awr, "tau": self.tau, "lr": self.lr, "plan_q": self.plan_q, "cap": None if self.replay is None else self.replay.c * self.n},
+                        "plan_h": self.plan_h, "explore": self.explore, "kappa": self.kappa, "mc": self.mc, "awr": self.awr, "tau": self.tau, "lr": self.lr, "plan_q": self.plan_q, "plan_prior": self.plan_prior, "plan_m": self.plan_m, "cap": None if self.replay is None else self.replay.c * self.n},
                 "replay_t": None if self.replay is None else self.replay.t}
 
     def save(self, path, replay=False):
@@ -880,7 +882,7 @@ def adapt(sd, ref):
 
 def load(path, n, device="cuda", learn=True, **kw):
     cfg = torch.load(path, map_location="cpu", weights_only=False)["cfg"] if path and Path(path).exists() else {}
-    keep = {k: cfg[k] for k in ("beta", "size", "shuffle", "contrast", "goal_p", "plan", "plan_h", "explore", "kappa", "mc", "awr", "tau", "lr", "plan_q") if k in cfg}
+    keep = {k: cfg[k] for k in ("beta", "size", "shuffle", "contrast", "goal_p", "plan", "plan_h", "explore", "kappa", "mc", "awr", "tau", "lr", "plan_q", "plan_prior", "plan_m") if k in cfg}
     agent = Squirrel(n, device, learn=learn, **(keep | kw))
     if path and Path(path).exists():
         agent.restore(path, replay=learn and cfg.get("n") == n, opt=learn)
