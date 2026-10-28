@@ -67,8 +67,9 @@ from 1 to 16-22 of 48; R175: in real time (H5, p99 28 ms) castle 11/24 vs 2/24 s
 - R174 SP [instrument] (Q3-squirrel-practice3): R170's lineage practised 80 more minutes (restart every 3 game-min, self-
   imitation of fresh decisions that beat the critic, half of each batch from stored own play): frozen castle before death learner
   1 -> 16-22 of 48 (last four 78/192), twin 0/192; own arrivals 0.6 -> 10.4 per body-h. Weights: practice3 learn/learner.pt.
-- Q3-squirrel-practice4 (launched 14:33, ends about 16:10): the same lineage with 5-minute lives for the painting room and BoB;
-  48-body reads of 5 game-minutes every 5 minutes against the twin. About half of bodies still end in the moat.
+- R176 SP [instrument] (practice4, 5-minute lives): painting room 7 -> 18-28 of 48, castle 23 -> 28-35, Bob-omb Battlefield
+  1-3 of 48 per read from about 40 minutes; own arrivals 6.6 -> 12.1 per body-h; twin flat. Moat still about 40% of grounds time.
+- Q3-squirrel-practice5 (launched 16:08, ends about 18:00): 6-minute lives for the painting jump; 48-body 6-minute reads.
 - D028 (owner, 13:05): no toy or synthetic learning tests; judge learning only on SM64. Toy tests removed; charter entry waits
   for his yes in a regular message. He also asked to free disk: the delete list waits for his override naming the paths.
 - Read-time noise: one 48-body read moves by 1-3 bodies by chance at 2-6% rates; pool checkpoints before reading a trend.
