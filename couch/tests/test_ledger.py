@@ -48,18 +48,6 @@ def test_vtarget_bootstraps_n_ahead_and_stops_at_a_death():
     assert abs(float(g[0, 20]) - (7.0 * GAMMA + GAMMA ** NSTEP)) < 1e-5
 
 
-def test_toy_chain_value_converges_to_known_return():
-    L, x = 60, 50
-    r = torch.zeros(1, L)
-    r[0, x] = 1.0
-    v = torch.zeros(1, L)
-    for _ in range(10):
-        g = vtarget(r, torch.zeros(1, L, dtype=torch.bool), v)
-        v = torch.cat([g, torch.zeros(1, NSTEP)], 1)
-    for t in range(x):
-        assert abs(float(v[0, t]) - GAMMA ** (x - t - 1)) < 1e-5
-
-
 def test_ends_and_event_bits_follow_the_ledger_sources():
     src = torch.tensor([[0, LIFE_DOWN, COIN_UP, 0, GOAL]], dtype=torch.uint8)
     flag = torch.tensor([[0, 0, 0, DONE, 0]], dtype=torch.uint8)

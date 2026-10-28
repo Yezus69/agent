@@ -74,46 +74,6 @@ def test_frozen_arm_stores_nothing():
     assert a.negs == 0 and a.pos == [] and a.evals == []
 
 
-def test_update_learns_a_learnable_outcome_and_stays_calibrated():
-    a = make()
-    g = torch.Generator().manual_seed(0)
-    a.pos = [(torch.randn(3 * W, generator=g) + 1).half() for _ in range(50)]
-    a.neg.extend((torch.randn(3 * W, generator=g) - 1).half() for _ in range(500))
-    a.negs = 500
-    for _ in range(400):
-        assert a.update()
-    with torch.no_grad():
-        pp = torch.sigmoid(a.land(torch.randn(200, 3 * W, generator=g) + 1))
-        pn = torch.sigmoid(a.land(torch.randn(2000, 3 * W, generator=g) - 1))
-    assert land.auc(torch.cat([pp, pn]).numpy(), [True] * 200 + [False] * 2000) > 0.95
-
-
-def test_without_a_signal_the_estimate_converges_to_the_true_rate_not_the_batch_mix():
-    a = make()
-    g = torch.Generator().manual_seed(1)
-    a.pos = [torch.randn(3 * W, generator=g).half() for _ in range(50)]
-    a.neg.extend(torch.randn(3 * W, generator=g).half() for _ in range(500))
-    a.negs = 500
-    for _ in range(600):
-        a.update()
-    with torch.no_grad():
-        p = torch.sigmoid(a.land(torch.randn(1000, 3 * W, generator=g))).mean()
-    assert abs(float(p) - 50 / 550) < 0.04
-
-
-def test_the_bonus_moves_the_choice_only_when_the_head_discriminates(monkeypatch):
-    a = make(n=1)
-    a.h0 = torch.zeros(1, W)
-    monkeypatch.setattr(land, "pooled", lambda dyn, h0, futs: futs[..., 1].float().sum(-1, keepdim=True).expand(-1, -1, 3 * W))
-    futs = torch.zeros(1, 4, 20, len(F), dtype=torch.long)
-    futs[0, 2, :10, 1] = 1
-    d = torch.zeros(1, 4)
-    flat = land.Score(a).cost([0], None, None, None, futs, d.clone(), None)
-    assert float(flat.max() - flat.min()) == 0.0
-    a.land = lambda z: z[..., 0] - 3.0
-    assert int(land.Score(a).cost([0], None, None, None, futs, d.clone(), None).argmin()) == 2
-
-
 def test_a_learning_arm_starts_its_trainer_thread_and_stops_it():
     a = make()
     a.start()

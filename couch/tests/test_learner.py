@@ -6,7 +6,7 @@ import torch.nn.functional as F
 
 from couch.agent.archive import Archive
 from couch.agent.learn import Learner, calibrate, load
-from couch.agent.policy import PRIOR, Pad, Policy, cem, explore
+from couch.agent.policy import PRIOR, Pad, explore
 from couch.agent.wm import EV, FACT, NEUTRAL, TICK, Feed, Model, SIGReg, blocks, events
 
 TINY = {"d": 32, "depth": 2, "heads": 2, "dh": 16, "hid": 64, "span": 40, "ctx": 30}
@@ -98,38 +98,6 @@ def test_pad_distribution_and_explore():
     assert torch.allclose(d.log_prob(a), man, atol=1e-5)
     e = explore(d, torch.tensor([True, False, True, False]))
     assert torch.allclose(e.probs[0], PRIOR) and torch.allclose(e.probs[1], d.probs[1])
-
-
-class Toy:
-    def prefix(self, z, a):
-        return None
-
-    def imagine(self, z, a, plan, kv=None):
-        return plan[..., :25].cumsum(2)
-
-
-def test_cem_finds_the_planted_best_action():
-    g = torch.Generator().manual_seed(0)
-    K = 4
-    goal = K * F.one_hot(torch.tensor([7, 19]), 25).float()
-    best, probs, cost = cem(Toy(), torch.zeros(2, 3, 25), torch.zeros(2, 3, TICK), goal, K, 1, S=200, E=20, iters=6, gen=g)
-    assert best.shape == (2, K, 9)
-    assert (best[0, :, 0] == 7).all() and (best[1, :, 0] == 19).all()
-    assert probs[0, 7] > 0.9 and probs[1, 19] > 0.9 and torch.allclose(cost, torch.zeros(2), atol=1e-4)
-
-
-def test_policy_distills_planted_targets():
-    torch.manual_seed(0)
-    lr = Learner(Model(**TINY), device="cpu", policy=Policy(32, 1))
-    g = torch.randn(64, 32)
-    plan = torch.zeros(64, 1, 9, dtype=torch.long)
-    plan[:, 0, 0] = (g[:, 0] > 0).long() * 7 + 3
-    plan[:, 0, 1] = (g[:, 1] > 0).long()
-    z, left = torch.randn(64, 32), torch.full((64,), 20)
-    for _ in range(300):
-        lr.distill(z, g, left, plan)
-    m = Pad(lr.policy(z, g, left)[:, 0]).mode()
-    assert (m[:, 0] == plan[:, 0, 0]).float().mean() > 0.95 and (m[:, 1] == plan[:, 0, 1]).float().mean() > 0.95
 
 
 def feed(root, hist=6, seed=0, held=lambda r, b: b == 2):

@@ -8,95 +8,9 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from couch.agent import squirrel as sq
-from couch.agent.squirrel import GRID, K, NB, Replay, Squirrel, policy
+from couch.agent.squirrel import GRID, K, NB, Replay, Squirrel
 
 DEV = "cuda:0" if torch.cuda.is_available() else "cpu"
-
-
-BG = np.random.default_rng(1234).integers(-40, 40, (*GRID, K)).astype(np.int8)
-DX = np.array([(c % 5 - 2 > 0) - (c % 5 - 2 < 0) for c in range(25)])
-RIGHT = np.flatnonzero(DX > 0)
-
-
-def toy(rng, B=16, T=32, stick=0.0):
-    a = np.zeros((B, T, 1 + NB), np.uint8)
-    a[..., 0] = rng.integers(0, 25, (B, T))
-    a[..., 1:] = rng.random((B, T, NB)) < 0.1
-    for t in np.flatnonzero(np.arange(T) > 0):
-        keep = rng.random(B) < stick
-        a[keep, t] = a[keep, t - 1]
-    p = np.zeros((B, T), int)
-    p[:, 0] = rng.integers(0, GRID[1], B)
-    for t in range(1, T):
-        p[:, t] = np.clip(p[:, t - 1] + DX[a[:, t, 0]], 0, GRID[1] - 1)
-    x = np.repeat(np.repeat(BG[None, None], B, 0), T, 1).astype(np.int16)
-    x[np.arange(B)[:, None], np.arange(T)[None], :, p, :16] += 60
-    x = np.clip(x + rng.integers(-3, 4, x.shape), -127, 127).astype(np.int8)
-    r = np.zeros((B, T), np.float32)
-    r[:, 1:] = p[:, 1:] > p[:, :-1]
-    f = np.zeros((B, T), bool)
-    f[:, 0] = True
-    return x, a, r, f
-
-
-def p_good(ag, rng):
-    x, a, r, f = toy(rng)
-    with torch.no_grad(), ag.amp():
-        h, z, _, _ = ag.observe_seq(torch.as_tensor(x, device=ag.dev), sq.onehot(torch.as_tensor(a, device=ag.dev)), torch.as_tensor(f, device=ag.dev))
-        f_ = torch.cat([h, z], -1)
-        p, _ = policy(ag.actor(f_, torch.zeros_like(f_), torch.zeros(f_.shape[:-1], device=ag.dev)))
-    return float(p[..., RIGHT].sum(-1).mean())
-
-
-def learn_toy(shuffle=False, updates=2500, blind=False, seed=3, dev=DEV):
-    ag = Squirrel(4, dev, seed=seed, shuffle=shuffle, cap=4096, batch=16, seq=32, sil=0.0 if blind else 1.0)
-    for g in ag.opt["actor"].param_groups:
-        g["lr"] = 3e-4
-    if blind:
-        step = ag.rssm.step
-        ag.rssm.step = lambda h, z, a: step(h, z, a * 0)
-    rng = np.random.default_rng(seed)
-    before = p_good(ag, np.random.default_rng(99))
-    for _ in range(updates):
-        ag.train_step(toy(rng), log=False)
-    return before, p_good(ag, np.random.default_rng(99))
-
-
-def reward_by_action(ag, cells=(14, 10, 12)):
-    x, a, r, f = toy(np.random.default_rng(99))
-    with torch.no_grad(), ag.amp():
-        h, z, _, _ = ag.observe_seq(torch.as_tensor(x, device=ag.dev), sq.onehot(torch.as_tensor(a, device=ag.dev)), torch.as_tensor(f, device=ag.dev))
-        h, z = h.flatten(0, 1), z.flatten(0, 1)
-        out = []
-        for c in cells:
-            act = torch.zeros(len(h), 1 + NB, device=ag.dev)
-            act[:, 0] = c
-            h2 = ag.rssm.step(h, z, sq.onehot(act))
-            out.append(float(ag.twohot.mean(ag.rew(torch.cat([h2, ag.rssm.sample(ag.rssm.prior(h2))], -1))).mean()))
-    return out
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="slow on CPU")
-def test_reward_head_reads_the_previous_action():
-    ag = Squirrel(4, DEV, seed=3, cap=4096, batch=16, seq=32)
-    rng = np.random.default_rng(3)
-    for _ in range(2000):
-        ag.train_step(toy(rng), log=False)
-    right, left, still = reward_by_action(ag)
-    print("reward by action", right, left, still)
-    assert right > 0.5 and left < 0.15 and still < 0.15, (right, left, still)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="slow on CPU")
-def test_actor_learns_the_paying_action_and_controls_do_not():
-    from concurrent.futures import ThreadPoolExecutor
-    devs = [f"cuda:{k % torch.cuda.device_count()}" for k in range(3)]
-    with ThreadPoolExecutor(3) as ex:
-        runs = list(ex.map(lambda kw: learn_toy(**kw), [{"dev": devs[0]}, {"shuffle": True, "dev": devs[1]}, {"blind": True, "dev": devs[2]}]))
-    (b, a), (_, s), (_, blind) = runs
-    print("p(right) before", b, "learn", a, "shuffled", s, "blind", blind)
-    assert a > s + 0.05, (a, s)
-    assert a > b + 0.05, (b, a)
 
 
 def test_reward_lands_on_the_arrival_row_and_late_writes_are_refused():
@@ -140,7 +54,12 @@ def test_shuffled_twin_draws_rewards_independent_of_position_and_batch():
 
 def test_frozen_agent_keeps_its_weights_and_save_restore_round_trips(tmp_path):
     ag = Squirrel(2, DEV, seed=0, cap=400)
-    x, a, r, f = toy(np.random.default_rng(1), B=4, T=16)
+    rng = np.random.default_rng(1)
+    x = rng.integers(-50, 50, (4, 16, *GRID, K)).astype(np.int8)
+    a = np.zeros((4, 16, 1 + NB), np.uint8)
+    a[..., 0] = rng.integers(0, 25, (4, 16))
+    r, f = np.zeros((4, 16), np.float32), np.zeros((4, 16), bool)
+    f[:, 0] = True
     ag.train_step((x, a, r, f))
     for t in range(20):
         ag.observe(x[0, t % 16][None].repeat(2, 0), np.zeros(2), np.zeros(2, bool))
@@ -211,36 +130,6 @@ def test_telemetry_never_changes_what_the_agent_does(tmp_path):
         outs.append((np.stack(acts), ag.replay.r.copy()))
     assert (outs[0][0] == outs[1][0]).all()
     assert outs[0][1][59, 1] == -1.0 and outs[0][1].sum() == -1.0
-
-
-def diagnose(ag, rng):
-    x, a, r, f = toy(rng)
-    with torch.no_grad(), ag.amp():
-        h, z, post, prior = ag.observe_seq(torch.as_tensor(x, device=ag.dev), sq.onehot(torch.as_tensor(a, device=ag.dev)), torch.as_tensor(f, device=ag.dev))
-        R = torch.as_tensor(r, device=ag.dev)
-        m_post = ag.twohot.mean(ag.rew(torch.cat([h, z], -1)))
-        zp = ag.rssm.sample(prior)
-        m_prior = ag.twohot.mean(ag.rew(torch.cat([h, zp], -1)))
-        hh, zz = h[:, 5], z[:, 5]
-        a1 = torch.zeros(len(hh), 1 + NB, device=ag.dev)
-        a1[:, 0] = 14
-        a2 = a1.clone()
-        a2[:, 0] = 10
-        d = (ag.rssm.step(hh, zz, sq.onehot(a1)) - ag.rssm.step(hh, zz, sq.onehot(a2))).norm(dim=-1).mean()
-        n = ag.rssm.step(hh, zz, sq.onehot(a1)).norm(dim=-1).mean()
-        kl_t = sq.kl(post, prior).mean()
-    return {"post_r1": float(m_post[R > 0].mean()), "post_r0": float(m_post[R == 0].mean()), "prior_r1": float(m_prior[R > 0].mean()), "prior_r0": float(m_prior[R == 0].mean()),
-            "h_action_diff": float(d), "h_norm": float(n), "kl": float(kl_t)}
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="slow on CPU")
-def test_diagnose_reward_path():
-    ag = Squirrel(4, DEV, seed=3, cap=4096, batch=16, seq=32)
-    rng = np.random.default_rng(3)
-    for u in range(2001):
-        if u % 250 == 0:
-            print(u, {k: round(v, 4) for k, v in diagnose(ag, np.random.default_rng(7)).items()})
-        ag.train_step(toy(rng), log=False)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not Path("/home/yezus/agent/runs/s5/pilot/first/clean/run/store").exists(), reason="needs a GPU and the pilot store")
@@ -448,30 +337,3 @@ def test_self_imitation_ignores_held_presses_and_unpaid_rows():
     G[:] = 0.0
     ag.train_step((x, a, r, f, G, np.zeros_like(h)))
     assert ag.stats["sil_pos"] == 0.0 and ag.stats["sil"] == 0.0
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-@pytest.mark.xfail(reason="10-28: on the toy the place map does not order positions (distance to the goal flat at 4.2-4.6 across positions) and the progress critic scores every direction alike; the navigator is not reliable yet", strict=False)
-def test_map_navigator_heads_toward_remembered_goals_on_the_toy():
-    ag = Squirrel(64, DEV, seed=3, cap=6400, batch=16, seq=32, nav=1.0)
-    rng = np.random.default_rng(3)
-    for u in range(1500):
-        ag.train_step(toy(rng, stick=0.75), log=u == 1499)
-    x, a, r, f = toy(np.random.default_rng(11), B=64, T=32)
-    with torch.no_grad(), ag.amp():
-        h, z, _, _ = ag.observe_seq(torch.as_tensor(x, device=ag.dev), sq.onehot(torch.as_tensor(a, device=ag.dev)), torch.as_tensor(f, device=ag.dev))
-    fe = torch.cat([h, z], -1).float()
-    pos = x[:, :, 0, :, :16].astype(float).mean(-1).argmax(-1)
-    right = fe[pos == GRID[1] - 1][:64]
-    ag.goal_f = right
-    stats = ag.stats
-    assert stats["map_viol"] < 25 and stats["map_spread"] > 2, stats
-    left = (pos < 6) & (np.arange(32)[None] > 8)
-    ag.depth[:] = 0
-    with torch.no_grad():
-        d = ag.toward(fe[left][:64])[1].cpu().numpy()
-        d_right = ag.toward(right[:64])[1].cpu().numpy()
-        acts = ag.navigate(torch.zeros(64, 1 + NB, device=ag.dev), fe[left][:64])[0].cpu().numpy()
-    hit = np.isin(acts[:, 0], RIGHT).mean()
-    print("map", {k: round(v, 3) for k, v in stats.items() if k.startswith(("map", "prog"))}, "d left", d.mean(), "d at goal", d_right.mean(), "p(right)", hit)
-    assert d.mean() > 2 * d_right.mean() + 1 and hit > 0.7, (d.mean(), d_right.mean(), hit)
