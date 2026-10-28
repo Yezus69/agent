@@ -419,6 +419,9 @@ def main():
     ap.add_argument("--plan", type=int, default=32, help="candidate futures imagined per body per tick; the best first press is taken (1 = act from the actor alone)")
     ap.add_argument("--plan-h", type=int, default=10)
     ap.add_argument("--explore", type=float, default=0.2, help="share of ticks that take the actor's own sample instead of the plan's best")
+    ap.add_argument("--awr", type=float, default=1.0, help="weight of self-imitation: presses on remembered trajectories weighted by exp(advantage of their real 40 s returns)")
+    ap.add_argument("--offline-beta", type=float, default=-0.02, help="curiosity weight while dreaming offline; negative = pessimism toward the model.s blind spots")
+    ap.add_argument("--long", type=int, default=400, help="every other update the critic also learns near-Monte-Carlo returns (lambda 0.98) along 4 real trajectories of this many ticks (0 = off): credit 40 s back")
     ap.add_argument("--repval", type=float, default=0.3, help="weight of the critic loss on real replayed trajectories (lambda-returns from the real sensed rewards): credit back along remembered time")
     ap.add_argument("--kappa", type=float, default=0.05, help="planner penalty per unit of normalised world-model disagreement (pessimism toward imagined futures the model is unsure of)")
     ap.add_argument("--contrast", type=float, default=1.0, help="weight of the own-command loss: imagined futures under the executed pads must beat swapped pads")
@@ -437,7 +440,7 @@ def main():
     own = run / "learner.pt"
     src = str(own) if a.resume and own.exists() and not a.frozen else a.ckpt
     agent = load(src, a.envs, dev, learn=not a.frozen, seed=a.seed, shuffle=bool(a.shuffle), beta=a.beta, ratio=a.ratio, cap=a.cap, size=a.size, old=a.old, batch=a.batch,
-                 plan=a.plan, plan_h=a.plan_h, explore=a.explore, contrast=a.contrast, goal_p=a.goal_p, kappa=a.kappa, repval=a.repval)
+                 plan=a.plan, plan_h=a.plan_h, explore=a.explore, contrast=a.contrast, goal_p=a.goal_p, kappa=a.kappa, repval=a.repval, long=a.long, awr=a.awr)
     if a.init and not src:
         sd = torch.load(a.init, map_location=dev, weights_only=False)["model"]
         own_sd = agent.state_dict()
@@ -449,9 +452,13 @@ def main():
         stores = [s for s in a.stores.split(",") if s] or [str(Path("/home/yezus/agent") / x["store"]) for x in json.load(open(CLEAN))["clean"]]
         agent.stores = Stores(stores, Path(a.labels or run.parent / "labels"), log=lambda s: (print(s, flush=True), open(run / "stores.jsonl", "a").write(s + "\n")), focus=a.focus)
         agent.stores.start(a.seed, agent.T, workers=12)
+        if agent.long:
+            agent.stores.start(a.seed + 1, agent.long, workers=8, depth=64, focus=0.75)
     if not a.frozen and a.offline and not (a.resume and own.exists()):
         agent.save(run / "birth.pt")
+        agent.beta = a.offline_beta
         offline(agent, run, a.offline, every=a.surgery_every)
+        agent.beta = a.beta
         agent.save(run / "parent.pt")
     if a.hours <= 0 and a.minutes <= 0:
         return
