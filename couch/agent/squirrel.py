@@ -536,34 +536,35 @@ class Squirrel(nn.Module):
         with self.amp():
             a = sample(self.actor(f, g, m))
             if self.plan > 1:
-                P, n = self.plan, self.n
-                h, z, gg, mm = (x.repeat_interleave(P, 0) for x in (self.h, self.z, g, m))
-                d0 = self.dist(torch.cat([h, z], -1), gg)
-                ret, disc, first = torch.zeros(n * P, device=self.dev), 1.0, None
-                for k in range(self.plan_h):
-                    f0 = torch.cat([h, z], -1)
-                    ak = sample(self.actor(f0, gg, mm))
-                    if k == 0:
-                        ak = ak.view(n, P, -1)
-                        ak[:, 0] = a
-                        ak = ak.view(n * P, -1)
-                        first = ak
-                    unc = self.ens.disag(torch.cat([f0.float(), onehot(ak)], -1)) / self.int_m.clamp(min=1e-8)
-                    h = self.rssm.step(h, z, onehot(ak))
-                    z = self.rssm.sample(self.rssm.prior(h))
-                    fk = torch.cat([h, z], -1)
-                    d1 = self.dist(fk, gg)
-                    ret = ret + disc * (self.twohot.mean(self.rew(fk)) + mm * (d0 - d1) / 8.0 - self.kappa * unc)
-                    d0, disc = d1, disc * self.gamma
-                ve, _, vg = self.values(self.critic, fk, gg, mm)
-                ret = (ret + disc * (ve + mm * vg)).view(n, P)
-                best = ret.argmax(1)
-                keep = torch.rand(n, device=self.dev) < self.explore
-                best = torch.where(keep, torch.zeros_like(best), best)
-                a = first.view(n, P, -1)[torch.arange(n, device=self.dev), best]
-                self.plan_stats = {"plan_gain": float((ret.max(1).values - ret[:, 0]).mean()), "plan_spread": float(ret.std(1).mean())}
+                a = self.search(a, f, g, m)
         self.prev = a.cpu().numpy().astype(np.uint8)
         return self.prev.copy()
+
+    @torch.no_grad()
+    def search(self, a, f, g, m):
+        P, n, D = self.plan, self.n, self.rssm.deter
+        cand = sample(self.actor(f.repeat_interleave(P, 0), g.repeat_interleave(P, 0), m.repeat_interleave(P, 0))).view(n, P, -1)
+        cand[:, 0] = a
+        A = onehot(cand.view(n * P, -1))
+        h, z, gg, mm = f[:, :D].repeat_interleave(P, 0), f[:, D:].repeat_interleave(P, 0), g.repeat_interleave(P, 0), m.repeat_interleave(P, 0)
+        d0 = self.dist(torch.cat([h, z], -1), gg)
+        ret, disc = torch.zeros(n * P, device=self.dev), 1.0
+        for _ in range(self.plan_h):
+            unc = self.ens.disag(torch.cat([torch.cat([h, z], -1).float(), A], -1)) / self.int_m.clamp(min=1e-8)
+            h = self.rssm.step(h, z, A)
+            p = self.rssm.prior(h)
+            z = F.one_hot(p.argmax(-1), self.rssm.classes).float().flatten(-2)
+            fk = torch.cat([h, z], -1)
+            d1 = self.dist(fk, gg)
+            ret = ret + disc * (self.twohot.mean(self.rew(fk)).float() + mm * (d0 - d1) / 8.0 - self.kappa * unc)
+            d0, disc = d1, disc * self.gamma
+        ve, _, vg = self.values(self.critic, fk, gg, mm)
+        ret = (ret + disc * (ve + mm * vg)).view(n, P)
+        best = ret.argmax(1)
+        best = torch.where(torch.rand(n, device=self.dev) < self.explore, torch.zeros_like(best), best)
+        self.plan_stats = {"plan_gain": float((ret.max(1).values - ret[:, 0]).mean()), "plan_spread": float(ret.std(1).mean()),
+                           "plan_distinct": float((cand[:, :, 0].unsqueeze(2) != cand[:, :, 0].unsqueeze(1)).float().mean())}
+        return cand[torch.arange(n, device=self.dev), best]
 
     def due(self):
         if not self.learn or self.replay.t * self.n < self.warm or not self.replay.ready(self.T):
