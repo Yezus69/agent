@@ -73,7 +73,7 @@ def main():
         read(a, name, ckpt, 0)
     arms = dict(kv.split("=", 1) for kv in filter(None, a.arms.split(",")))
     done = {k: set() for k in arms}
-    while True:
+    while arms:
         finished = bool(a.until) and os.path.exists(a.until)
         todo = []
         for name, d in arms.items():
