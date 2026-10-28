@@ -175,7 +175,7 @@ class Goals:
     def feats(self, e):
         if e["src"] == "store":
             j, s, row, i = e["ref"]
-            x, a, _, f, _ = self.stores.seq(j, s, i, row - s + 1)
+            x, a, _, f = self.stores.seq(j, s, i, row - s + 1)[:4]
         else:
             rp, (s, row, i) = self.ag.replay, e["ref"]
             if not (rp.t - rp.c <= s and row < rp.t):
@@ -309,7 +309,8 @@ def learner(cfg, src, arrays):
     publish(agent, run)
     t0 = t_pub = t_log = t_op = t_keep = time.time()
     last = (agent.updates, agent.replay.t, t0)
-    while not (run / "STOP_LEARN").exists() and not (run / "STOP").exists():
+    parent = torch.multiprocessing.parent_process()
+    while not (run / "STOP_LEARN").exists() and (parent is None or parent.is_alive()):
         if not agent.due():
             time.sleep(0.01)
             continue
@@ -501,6 +502,7 @@ def main():
     ap.add_argument("--stick", type=float, default=None, help="each tick, the previous pad is held with this probability instead of the actor's new sample (default: the checkpoint's)")
     ap.add_argument("--learn-device", default="", help="train in a separate process on this device while the play loop runs (shared replay; weights published every --pub-every s)")
     ap.add_argument("--pub-every", type=float, default=15.0)
+    ap.add_argument("--load-replay", type=int, default=1, help="when starting from a checkpoint, also load its saved replay (<stem>_replay.npz) if the body count matches")
     ap.add_argument("--mc", type=float, default=1.0, help="weight of the critic loss toward each remembered tick's exact discounted return of sensed rewards (credit along all of remembered time, gamma 0.997)")
     ap.add_argument("--lr", type=float, default=1e-4, help="actor and critic learning rate")
     ap.add_argument("--offline-beta", type=float, default=0.0, help="curiosity weight (on its normalised advantage) while learning offline from stored play")
@@ -527,7 +529,7 @@ def main():
     split = bool(a.learn_device) and not a.frozen
     if split and (a.offline or a.init or a.goals):
         raise SystemExit("--learn-device runs live learning only (no --offline, --init or --goals)")
-    agent = load(src, a.envs, dev, learn=not a.frozen, **knobs(a))
+    agent = load(src, a.envs, dev, learn=not a.frozen, replay=bool(a.load_replay), **knobs(a))
     if a.init and not src:
         sd = torch.load(a.init, map_location=dev, weights_only=False)["model"]
         own_sd = agent.state_dict()
@@ -568,6 +570,7 @@ def main():
         print(json.dumps({"goal_library": goals.report()["library"]}), flush=True)
     pub = None
     if split:
+        (run / "pub.pt").unlink(missing_ok=True)
         arrays = agent.replay.share()
         proc = torch.multiprocessing.get_context("spawn").Process(target=learner, args=(vars(a), src, arrays), daemon=True)
         proc.start()
@@ -577,12 +580,13 @@ def main():
     try:
         t = loop(env, agent, Senses(a.envs, dev), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt), goals=goals, keep_min=a.keep_min, log_every=a.log_every, pub=pub)
     finally:
+        if pub is not None:
+            (run / "STOP_LEARN").touch()
         telem.flush()
         if archive is not None:
             archive.close()
         env.close()
         if pub is not None:
-            (run / "STOP_LEARN").touch()
             pub["proc"].join(900)
     if split:
         agent.replay.save(run / "learner_replay.npz")

@@ -228,7 +228,7 @@ def dclass(k):
     return torch.where(k <= 0, torch.zeros_like(k), (torch.floor(torch.log2(k.clamp(min=1).float())).long() + 1).clamp(max=len(DCENT) - 1))
 
 
-SPEC = {"x": ((GRID[0], GRID[1], K), torch.int8), "a": ((1 + NB,), torch.uint8), "r": ((), torch.float32), "f": ((), torch.bool), "G": ((), torch.float32), "dead": ((), torch.bool)}
+SPEC = {"x": ((GRID[0], GRID[1], K), torch.int8), "a": ((1 + NB,), torch.uint8), "r": ((), torch.float32), "f": ((), torch.bool), "G": ((), torch.float32), "dead": ((), torch.bool), "h": ((), torch.bool)}
 
 
 class Replay:
@@ -265,9 +265,9 @@ class Replay:
         e = self.ev[:min(int(self.meta[1]), EVCAP)]
         return e[e[:, 0] >= lo]
 
-    def add(self, x, a, r, f):
+    def add(self, x, a, r, f, h=False):
         k = self.t % self.c
-        self.x[k], self.a[k], self.r[k], self.f[k], self.G[k], self.dead[k] = x, a, 0.0, f, 0.0, False
+        self.x[k], self.a[k], self.r[k], self.f[k], self.G[k], self.dead[k], self.h[k] = x, a, 0.0, f, 0.0, False, h
         self.t += 1
         for i in np.flatnonzero(np.asarray(r) != 0):
             self.reward(self.t - 1, int(i), float(np.asarray(r)[i]))
@@ -306,15 +306,15 @@ class Replay:
             row, i = (int(v) for v in ev[int(rng.integers(len(ev)))])
             if blind:
                 row, i = int(rng.integers(lo + T, t)), int(rng.integers(self.n))
-            reach = back if back and not blind and self.r[row % self.c, i] > 0 else T
+            reach = back if back and not blind and self.r[row % self.c, i] > 0 and rng.random() < 0.5 else T
             s[b], e[b] = min(max(lo, row - int(rng.integers(T // 4, max(T // 4 + 1, reach)))), t - T), i
         e = e[:, None]
         rows = s[:, None] + np.arange(T)
         k = rows % self.c
-        return self.x[k, e], self.a[k, e], self.r[k, e], self.f[k, e], np.where(rows < t - MC_H, self.G[k, e], np.nan).astype(np.float32)
+        return self.x[k, e], self.a[k, e], self.r[k, e], self.f[k, e], np.where(rows < t - MC_H, self.G[k, e], np.nan).astype(np.float32), self.h[k, e]
 
     def save(self, path):
-        np.savez(path, x=self.x, a=self.a, r=self.r, f=self.f, G=self.G, dead=self.dead, t=self.t)
+        np.savez(path, x=self.x, a=self.a, r=self.r, f=self.f, G=self.G, dead=self.dead, h=self.h, t=self.t)
 
     def load(self, path):
         with np.load(path) as z:
@@ -323,6 +323,7 @@ class Replay:
             self.x[:], self.a[:], self.r[:], self.f[:] = z["x"], z["a"], z["r"], z["f"]
             self.t = int(z["t"])
             self.dead[:] = z["dead"] if "dead" in z else self.r < 0
+            self.h[:] = z["h"] if "h" in z else False
             if "G" in z:
                 self.G[:] = z["G"]
             else:
@@ -425,14 +426,14 @@ class Stores:
         it, out = self.items[j], np.empty((T, *GRID, K), np.int8)
         for k in range(T):
             out[k] = np.frombuffer(os.pread(it["fd"], self.ROW, ((s + k) * it["n"] + i) * self.ROW), np.int8).reshape(*GRID, K)
-        return out, it["prev"][s:s + T, i], it["r"][s:s + T, i], it["first"][s:s + T, i], it["G"][s:s + T, i]
+        return out, it["prev"][s:s + T, i], it["r"][s:s + T, i], it["first"][s:s + T, i], it["G"][s:s + T, i], np.zeros(T, bool)
 
     def pick(self, rng, T, held=False, focus=None, back=None):
         focus = self.focus if focus is None else focus
         evs = self.hev if held else self.ev
         if evs and rng.random() < focus:
             j, row, i = evs[int(rng.integers(len(evs)))]
-            reach = back if back and not self.blind and self.items[j]["r"][row, i] > 0 else T
+            reach = back if back and not self.blind and self.items[j]["r"][row, i] > 0 and rng.random() < 0.5 else T
             s = int(np.clip(row - rng.integers(T // 4, max(T // 4 + 1, reach)), 0, self.items[j]["R"] - T))
             return j, s, i
         while True:
@@ -457,7 +458,7 @@ class Stores:
             rows = [self.q.get() for _ in range(B)]
         else:
             rows = [self.seq(*self.pick(rng, T, held, focus), T) for _ in range(B)]
-        return tuple(np.stack([r[j] for r in rows]) for j in range(5))
+        return tuple(np.stack([r[j] for r in rows]) for j in range(6))
 
 
 class Squirrel(nn.Module):
@@ -536,6 +537,7 @@ class Squirrel(nn.Module):
         self.gmask = torch.zeros(self.n, device=self.dev)
         self.prev = np.zeros((self.n, 1 + NB), np.uint8)
         self.prev[:, 0] = 12
+        self.held = np.zeros(self.n, bool)
 
     def amp(self):
         return torch.autocast("cuda", torch.bfloat16, enabled=self.dev.type == "cuda")
@@ -563,7 +565,7 @@ class Squirrel(nn.Module):
     @torch.no_grad()
     def observe(self, x, r, first):
         first = np.asarray(first, bool)
-        row = self.replay.add(x.cpu().numpy() if torch.is_tensor(x) else x, self.prev, np.asarray(r, np.float32), first) if self.learn else None
+        row = self.replay.add(x.cpu().numpy() if torch.is_tensor(x) else x, self.prev, np.asarray(r, np.float32), first, self.held) if self.learn else None
         m = torch.as_tensor(~first, device=self.dev, dtype=torch.float32)[:, None]
         a = onehot(torch.as_tensor(self.prev, device=self.dev)) * m
         with self.amp():
@@ -581,10 +583,9 @@ class Squirrel(nn.Module):
             if self.plan > 1:
                 a = self.search(a, f, g, m)
         a = a.cpu().numpy().astype(np.uint8)
-        if self.stick > 0:
-            keep = self.arng.random(self.n) < self.stick
-            a[keep] = self.prev[keep]
-        self.prev = a
+        keep = self.arng.random(self.n) < self.stick
+        a[keep] = self.prev[keep]
+        self.prev, self.held = a, keep
         return self.prev.copy()
 
     @torch.no_grad()
@@ -735,6 +736,7 @@ class Squirrel(nn.Module):
         batch = batch if batch is not None else self.batch()
         x, a, r, f = batch[:4]
         G = batch[4] if len(batch) > 4 else self.window_returns(r, f)
+        fresh = ~torch.as_tensor(batch[5] if len(batch) > 5 else np.zeros_like(f), device=self.dev)[:, 1:]
         did = torch.as_tensor(a, device=self.dev)[:, 1:].float()
         x = torch.as_tensor(x, device=self.dev)
         a = onehot(torch.as_tensor(a, device=self.dev))
@@ -770,6 +772,7 @@ class Squirrel(nn.Module):
             v_slow = self.values(self.slow, feat, torch.zeros_like(feat), torch.zeros(B, T, device=self.dev))[0].float()
         okA = ~f[:, 1:]
         okA[:, :BURN] = False
+        okA = okA & fresh
         ac = self.ac_step(feat.flatten(0, 1), gfeat.flatten(0, 1), gm.flatten(), log, real=(feat, torch.nan_to_num(G), ok, okA, did, v_slow))
         with torch.no_grad():
             for s, c in zip(self.slow.parameters(), self.critic.parameters()):
@@ -825,10 +828,10 @@ class Squirrel(nn.Module):
             if real is not None and self.sil:
                 fe, Gr, ok, okA, did, vs = real
                 okS = ok[:, :-1] & okA
-                if okS.any():
-                    wt = ((Gr[:, :-1] - vs[:, :-1]).clamp(0.0, 2.0) * okS).detach()
+                wt = ((Gr[:, :-1] - vs[:, :-1]).clamp(0.0, 2.0) * (Gr[:, :-1] > 0) * okS).detach()
+                if okS.any() and wt.sum() > 0:
                     lpr, _ = logp_ent(self.actor(fe[:, :-1], torch.zeros_like(fe[:, :-1]), torch.zeros(fe.shape[0], fe.shape[1] - 1, device=self.dev)), did)
-                    sil = -(wt * lpr).sum() / okS.sum()
+                    sil = -(wt * lpr).sum() / wt.sum().clamp(min=1.0)
                     actor = actor + self.sil * sil
                     sil_pos, sil_w = float((wt > 0).sum() / okS.sum()), float(wt.sum() / okS.sum())
         g_a = self.step_opt("actor", actor)

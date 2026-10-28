@@ -42,7 +42,7 @@ def surgery(ag, stores, rng, B=16, T=64, Tc=640, Bc=48, horizons=(1, 5, 10, 20, 
     out, acts = {}, {}
     hooks = [m[5].register_forward_hook(lambda mod, i, o, k=k: acts.__setitem__(k, o.detach())) for k, m in (("rew", ag.rew), ("critic", ag.critic.net), ("actor", ag.actor.net))]
     try:
-        x, a, r, f, _ = stores.sample(rng, B, T, held=True, focus=0.0)
+        x, a, r, f = stores.sample(rng, B, T, held=True, focus=0.0)[:4]
         h, z, post, prior = states(ag, x, a, f)
         feat = torch.cat([h, z], -1)
         g0, m0 = torch.zeros_like(feat), torch.zeros(feat.shape[:-1], device=ag.dev)
@@ -113,7 +113,7 @@ def surgery(ag, stores, rng, B=16, T=64, Tc=640, Bc=48, horizons=(1, 5, 10, 20, 
         with ag.amp():
             start = float(ag.dist(s0, sg).float().mean())
         out["goal_following"] = {"dist_start": round(start, 3), "dist_end_goal": round(ends["goal"], 3), "dist_end_no_goal": round(ends["no_goal"], 3)}
-        x, a, r, f, _ = stores.sample(rng, B, T, held=True, focus=1.0)
+        x, a, r, f = stores.sample(rng, B, T, held=True, focus=1.0)[:4]
         h, z, _, _ = states(ag, x, a, f)
         with ag.amp():
             pr = ag.twohot.mean(ag.rew(torch.cat([h, z], -1))).float().cpu().numpy()
@@ -141,7 +141,7 @@ def surgery(ag, stores, rng, B=16, T=64, Tc=640, Bc=48, horizons=(1, 5, 10, 20, 
                 gap[kind][lag] = round(float(np.nanmean(G[keep, e - lag] - vals[keep, e - lag])), 4) if keep else None
                 outq[kind][lag] = round(float(q90[keep, e - lag].mean()), 4) if keep else None
             credit[kind]["n"] = len(rows)
-        xr, ar, rr, fr, Gr = stores.sample(rng, 16, T, held=True, focus=0.0)
+        xr, ar, rr, fr, Gr = stores.sample(rng, 16, T, held=True, focus=0.0)[:5]
         h, z, _, _ = states(ag, xr, ar, fr)
         with ag.amp():
             vr = ag.value(torch.cat([h, z], -1)).float().cpu().numpy()[:, 8:]
