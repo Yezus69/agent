@@ -6,7 +6,7 @@ author: claude-opus-5-5
 charter: e33685e62074
 hypothesis: Ranking the search's imagined end states by the 90th percentile of the agent's own remembered returns from similar states (an outcome head trained only on real returns, the best that has followed from here) steers frozen bodies from power-on to the castle door and inside reliably more often than the shuffled-outcome twins with the identical search, at every checkpoint read, where ranking by the critic's mean did so at 2000 updates (R161) but not at 4000.
 falsifier: On Q3-squirrel-exact's 8000-update lineages continued for 2000 updates with the outcome head, frozen lock-step reads with search from power-on (32 bodies x 3 game-minutes per checkpoint, seed 9001, evaluator telemetry only) reach the door stage in at most 4 more of 64 learner bodies than of 64 twin bodies, or the castle before a first death in no more.
-primary: Door stage and castle before the first death, bodies of 64 per arm (two lineages x 32), search ranked by the 90th percentile; beside it the same checkpoints with search ranked by the critic mean, water share, deaths, sheets. Held-out surgery: the outcome head's 90th percentile by lag before arrivals.
+primary: Door stage and castle before the first death, bodies of 64 per arm (two lineages x 32), search ranked by the 90th percentile; beside it the same checkpoints with search ranked by the critic mean, water share, deaths, sheets; held-out surgery of the outcome head's 90th percentile by lag before arrivals.
 base_rate_source: R161
 base_rate: 0
 effect: R161 2000 updates door 11/32 vs 1/32 (mean ranking); Q3-squirrel-search4k 4000 updates door 1/32 vs 2/32.
