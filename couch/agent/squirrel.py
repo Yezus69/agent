@@ -775,8 +775,10 @@ class Squirrel(nn.Module):
             d = self.dist(feats, G).float()
             r_goal = Mk[1:] * (d[:-1] - d[1:]) / 8.0
             slow = self.values(self.slow, feats, G, Mk)
+            slow[0] = self.twohot.mean(self.outcome(feats)).float()
             rets = [lambda_return(rr, vs, gam, self.lam) for rr, vs in zip((r_ext, r_int, r_goal), slow)]
             vals = self.values(self.critic, feats[:-1], G[:-1], Mk[:-1])
+            vals[0] = slow[0][:-1]
             q = torch.stack([torch.quantile(x.flatten()[:65536], torch.tensor([0.05, 0.95], device=self.dev)) for x in rets])
             self.ret_lo.mul_(0.99).add_(0.01 * q[:, 0])
             self.ret_hi.mul_(0.99).add_(0.01 * q[:, 1])

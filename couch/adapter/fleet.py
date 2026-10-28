@@ -95,7 +95,7 @@ def _views(fb, tb, ab, db, wb, n, hw):
 
 def _work(k, lo, hi, n, run_dir, seed, framebuffer, gpus, exe, prefix, cols, factors, bufs, conn, every=0):
     sm64_process.kill_children_with_parent()
-    sm64_process.PORTS = itertools.cycle([20000 + 1000 * k + (os.getpid() + j) % 1000 for j in range(1000)])
+    sm64_process.PORTS = itertools.cycle([20000 + 1000 * ((k + os.getppid()) % 40) + (os.getpid() + j) % 1000 for j in range(1000)])
     frames, telem, acts, dones, want = _views(*bufs, n, framebuffer[::-1])
     rng, m = np.random.default_rng([seed, k]), hi - lo
     gpus = tuple(gpus[(lo + j) % len(gpus)] for j in range(len(gpus)))
