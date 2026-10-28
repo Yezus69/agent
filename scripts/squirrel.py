@@ -114,8 +114,9 @@ class Trace:
         a = self.agent
         with a.amp():
             f = torch.cat([h, z], -1)
-            p, b = policy(a.actor(f))
-            r, v = a.twohot.mean(a.rew(f)), a.twohot.mean(a.critic(f))
+            g0, m0 = torch.zeros_like(f), torch.zeros(len(f), device=f.device)
+            p, b = policy(a.actor(f, g0, m0))
+            r, v = a.twohot.mean(a.rew(f)), a.twohot.mean(a.critic(f, g0, m0))
         return {"stick": p[0].float().cpu().numpy().round(4).tolist(), "buttons": b[0].float().cpu().numpy().round(4).tolist(), "reward_pred": round(float(r[0]), 4), "value": round(float(v[0]), 4)}
 
     def tick(self, t, frames, act):
@@ -148,6 +149,66 @@ class Trace:
         tiles = [r[4][i] for r in old[-12:]]
         tiles += [np.zeros_like(tiles[0])] * (12 - len(tiles))
         cv2.imwrite(str(self.path.with_suffix(".jpg")), np.concatenate([np.concatenate(tiles[j:j + 6], 1) for j in (0, 6)], 0)[..., ::-1])
+
+
+class Goals:
+    def __init__(self, agent, n, stores=None, per_depth=200, timeout=600, retry=150, seed=0):
+        self.ag, self.n, self.timeout, self.retry_t, self.rng = agent, n, timeout, retry, np.random.default_rng(seed)
+        self.lib, self.depth, self.goal = [], np.zeros(n, int), np.full(n, -1)
+        self.since, self.retry = np.zeros(n, int), np.zeros(n, int)
+        self.stats = {"set": 0, "reached": 0, "timeout": 0, "none": 0, "added": 0}
+        if stores is not None:
+            by = {}
+            for j, row, i, d in stores.arrivals():
+                by.setdefault(d, []).append((j, row, i))
+            for d, lst in sorted(by.items()):
+                for k in self.rng.permutation(len(lst))[:per_depth]:
+                    j, row, i = lst[k]
+                    x, a, _, f = stores.seq(j, row - WIN + 1, i, WIN)
+                    self.lib.append({"depth": int(d), "x": x, "a": a, "f": f, "src": "store"})
+
+    def choose(self, i, t):
+        c = [k for k, e in enumerate(self.lib) if e["depth"] == self.depth[i] + 1]
+        if not c:
+            self.goal[i], self.retry[i] = -1, t + 3 * self.retry_t
+            self.ag.clear_goal(i)
+            self.stats["none"] += 1
+            return
+        k = c[int(self.rng.integers(len(c)))]
+        e = self.lib[k]
+        self.ag.set_goal(i, self.ag.window_feat(e["x"][None], e["a"][None], e["f"][None])[0])
+        self.goal[i], self.since[i] = k, 0
+        self.stats["set"] += 1
+
+    def life(self, i, t):
+        self.depth[i] = 0
+        self.choose(i, t)
+
+    def arrival(self, i, row, t):
+        self.depth[i] += 1
+        w = self.ag.replay.window(row, i) if self.ag.learn else None
+        if w is not None:
+            self.lib.append({"depth": int(self.depth[i]), "x": w[0], "a": w[1], "f": w[2], "src": "live"})
+            self.stats["added"] += 1
+        self.stats["reached"] += int(self.goal[i] >= 0)
+        self.choose(i, t)
+
+    def tick(self, t, first):
+        for i in np.flatnonzero(first):
+            self.life(i, t)
+        self.since += 1
+        for i in np.flatnonzero((self.goal >= 0) & (self.since > self.timeout)):
+            self.goal[i], self.retry[i] = -1, t + self.retry_t
+            self.ag.clear_goal(i)
+            self.stats["timeout"] += 1
+        for i in np.flatnonzero((self.goal < 0) & (self.retry == t)):
+            self.choose(i, t)
+
+    def report(self):
+        out = dict(self.stats) | {"depth_max": int(self.depth.max()), "depth_mean": round(float(self.depth.mean()), 3), "with_goal": int((self.goal >= 0).sum()),
+                                  "library": {int(d): sum(e["depth"] == d for e in self.lib) for d in sorted({e["depth"] for e in self.lib})}}
+        self.stats = {k: 0 for k in self.stats}
+        return out
 
 
 @torch.no_grad()
@@ -194,7 +255,7 @@ def offline(agent, run, updates, log_every=200, every=2000):
     operate(agent, run, rng, "offline end")
 
 
-def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None, marks=(), log_every=60.0, rt=False):
+def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None, marks=(), log_every=60.0, rt=False, goals=None):
     run = Path(run)
     t = agent.steps
     off = (agent.replay.t - agent.steps) if agent.learn else 0
@@ -219,9 +280,16 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
                 acc["written" if ok else "late"] += 1
                 if trace is not None:
                     trace.event(e, e["b"] + off, v)
+            if goals is not None:
+                if e["kind"] == "death":
+                    goals.life(e["body"], t)
+                elif e["kind"] == "arrival" and e.get("paid"):
+                    goals.arrival(e["body"], e["b"] + off, t)
             with open(run / "events.jsonl", "a") as fh:
                 fh.write(json.dumps({"kind": "fade", "tick": int(t), "reward": v} | {k: (v_ if not isinstance(v_, np.generic) else v_.item()) for k, v_ in e.items()}) + "\n")
         agent.observe(tok, np.zeros(n, np.float32), first)
+        if goals is not None:
+            goals.tick(t, first)
         act = agent.act()
         if trace is not None:
             trace.tick(t, frames, act)
@@ -258,6 +326,11 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
             if rt and acc["lat"]:
                 row |= {"capture_to_pad_ms_p50": round(float(np.percentile(acc["lat"], 50)), 2), "capture_to_pad_ms_p99": round(float(np.percentile(acc["lat"], 99)), 2),
                         "frame_age_ms_p99": round(float(np.percentile(acc["age"], 99)), 2), "deadline": env.deadline_stats()}
+            if goals is not None:
+                row["goals"] = goals.report()
+                gd = agent.goal_dist()
+                row["goal_dist_mean"] = round(float(gd[goals.goal >= 0].mean()), 3) if (goals.goal >= 0).any() else None
+            row |= {k: round(v, 4) for k, v in agent.plan_stats.items()}
             if agent.learn and agent.online:
                 row |= {k: round(v, 5) for k, v in agent.stats.items()} | {"action_effect_kl": effect(agent)}
             with open(run / "log.jsonl", "a") as fh:
@@ -299,6 +372,14 @@ def main():
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--focus", type=float, default=0.25, help="share of stored sequences sampled around a sensed death or new-scene arrival (event-prioritised replay)")
     ap.add_argument("--surgery-every", type=int, default=2000)
+    ap.add_argument("--plan", type=int, default=32, help="candidate futures imagined per body per tick; the best first press is taken (1 = act from the actor alone)")
+    ap.add_argument("--plan-h", type=int, default=10)
+    ap.add_argument("--explore", type=float, default=0.2, help="share of ticks that take the actor's own sample instead of the plan's best")
+    ap.add_argument("--contrast", type=float, default=1.0, help="weight of the own-command loss: imagined futures under the executed pads must beat swapped pads")
+    ap.add_argument("--goal-p", type=float, default=0.5, help="share of imagined starts given a hindsight goal (a state the same play reached 4-48 ticks later)")
+    ap.add_argument("--goals", type=int, default=1, help="real play pursues remembered arrival states one scene deeper than the body's own life so far")
+    ap.add_argument("--labels", default="", help="the own-sense label cache of the stores (default <run>/../labels)")
+    ap.add_argument("--init", default="", help="initialise matching weights from this checkpoint (e.g. a world model pretrained by an earlier card), non-strict")
     a = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     torch.backends.cudnn.benchmark = True
@@ -309,11 +390,18 @@ def main():
     (run / "STOP").unlink(missing_ok=True)
     own = run / "learner.pt"
     src = str(own) if a.resume and own.exists() and not a.frozen else a.ckpt
-    agent = load(src, a.envs, dev, learn=not a.frozen, seed=a.seed, shuffle=bool(a.shuffle), beta=a.beta, ratio=a.ratio, cap=a.cap, size=a.size, old=a.old, batch=a.batch)
+    agent = load(src, a.envs, dev, learn=not a.frozen, seed=a.seed, shuffle=bool(a.shuffle), beta=a.beta, ratio=a.ratio, cap=a.cap, size=a.size, old=a.old, batch=a.batch,
+                 plan=a.plan, plan_h=a.plan_h, explore=a.explore, contrast=a.contrast, goal_p=a.goal_p)
+    if a.init and not src:
+        sd = torch.load(a.init, map_location=dev, weights_only=False)["model"]
+        own_sd = agent.state_dict()
+        keep = {k: v for k, v in sd.items() if k in own_sd and own_sd[k].shape == v.shape}
+        agent.load_state_dict(keep, strict=False)
+        print(json.dumps({"init": a.init, "loaded": len(keep), "skipped": sorted(set(own_sd) - set(keep))[:40]}), flush=True)
     json.dump(vars(a) | {"source": src, "params": sum(p.numel() for p in agent.parameters()), "steps0": agent.steps, "updates0": agent.updates}, open(run / "config.json", "a"), indent=1)
     if not a.frozen and (a.offline or a.old > 0):
         stores = [s for s in a.stores.split(",") if s] or [str(Path("/home/yezus/agent") / x["store"]) for x in json.load(open(CLEAN))["clean"]]
-        agent.stores = Stores(stores, run.parent / "labels", log=lambda s: (print(s, flush=True), open(run / "stores.jsonl", "a").write(s + "\n")), focus=a.focus)
+        agent.stores = Stores(stores, Path(a.labels or run.parent / "labels"), log=lambda s: (print(s, flush=True), open(run / "stores.jsonl", "a").write(s + "\n")), focus=a.focus)
         agent.stores.start(a.seed, agent.T, workers=12)
     if not a.frozen and a.offline and not (a.resume and own.exists()):
         agent.save(run / "birth.pt")
@@ -329,10 +417,17 @@ def main():
     marks = sorted(float(m) for m in a.marks.split(",") if m and float(m) * 36000 / a.envs > agent.steps)
     telem, archive = Telem(run), Archive(run) if a.archive else None
     trace = Trace(run, agent) if not a.frozen else None
+    goals = None
+    if a.goals:
+        if agent.stores is None:
+            stores = [s for s in a.stores.split(",") if s] or [str(Path("/home/yezus/agent") / x["store"]) for x in json.load(open(CLEAN))["clean"]]
+            agent.stores = Stores(stores, Path(a.labels or run.parent / "labels"), log=lambda s: None, focus=a.focus)
+        goals = Goals(agent, a.envs, agent.stores, seed=a.seed)
+        print(json.dumps({"goal_library": goals.report()["library"]}), flush=True)
     t0 = agent.steps
     stop = lambda t, wall: bool((a.hours and (t - t0) * a.envs / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60))
     try:
-        t = loop(env, agent, Senses(a.envs, dev), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt))
+        t = loop(env, agent, Senses(a.envs, dev), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt), goals=goals)
     finally:
         telem.flush()
         if archive is not None:

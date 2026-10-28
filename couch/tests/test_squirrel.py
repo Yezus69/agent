@@ -39,7 +39,8 @@ def p_good(ag, rng):
     x, a, r, f = toy(rng)
     with torch.no_grad(), ag.amp():
         h, z, _, _ = ag.observe_seq(torch.as_tensor(x, device=ag.dev), sq.onehot(torch.as_tensor(a, device=ag.dev)), torch.as_tensor(f, device=ag.dev))
-        p, _ = policy(ag.actor(torch.cat([h, z], -1)))
+        f_ = torch.cat([h, z], -1)
+        p, _ = policy(ag.actor(f_, torch.zeros_like(f_), torch.zeros(f_.shape[:-1], device=ag.dev)))
     return float(p[..., RIGHT].sum(-1).mean())
 
 
@@ -118,17 +119,20 @@ def test_observe_stores_the_previous_action_with_the_new_observation():
     assert (ag.replay.a[0, :, 0] == 12).all() and ag.replay.f[0].all() and not ag.replay.f[1].any()
 
 
-def test_shuffled_twin_permutes_reward_targets():
+def test_shuffled_twin_draws_rewards_independent_of_position_and_batch():
     ag = Squirrel(2, DEV, seed=0, shuffle=True, cap=200)
-    seen = []
-    orig = ag.twohot.loss
-    ag.twohot.loss = lambda logits, x: (seen.append(x.detach().cpu().numpy().copy()), orig(logits, x))[1]
-    x, a, r, f = toy(np.random.default_rng(0), B=4, T=16)
-    r = np.zeros_like(r)
-    r[0, 5] = 1.0
-    ag.train_step((x, a, r, f))
-    tgt = seen[0]
-    assert tgt.shape == r.shape and tgt.sum() == 1.0 and not np.array_equal(tgt, r)
+    hits, total = np.zeros((4, 16)), 0.0
+    for k in range(400):
+        r = torch.zeros(4, 16, device=ag.dev)
+        if k % 2 == 0:
+            r[0, 5] = 1.0
+        out = ag.pooled(r).cpu().numpy()
+        hits += out
+        total += out.sum()
+    assert set(np.unique(hits % 1)) <= {0.0}
+    rate = total / (400 * 64)
+    assert abs(rate - 0.5 / 64) < 0.004
+    assert hits[0, 5] < 4 * hits.mean() + 6
 
 
 def test_frozen_agent_keeps_its_weights_and_save_restore_round_trips(tmp_path):

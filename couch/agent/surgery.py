@@ -1,7 +1,7 @@
 import numpy as np
 import torch
 
-from couch.agent.squirrel import BUTTONS7, STICK, kl, onehot, policy, tokens
+from couch.agent.squirrel import BUTTONS7, DCENT, STICK, dclass, kl, onehot, policy, sample, tokens
 
 
 def auc(pos, neg):
@@ -23,19 +23,25 @@ def states(ag, x, a, f):
         return ag.observe_seq(torch.as_tensor(x, device=ag.dev), onehot(torch.as_tensor(a, device=ag.dev)), torch.as_tensor(f, device=ag.dev))
 
 
+def spearman(a, b):
+    ra, rb = np.argsort(np.argsort(a)), np.argsort(np.argsort(b))
+    return round(float(np.corrcoef(ra, rb)[0, 1]), 4) if len(a) > 2 else None
+
+
 @torch.no_grad()
 def surgery(ag, stores, rng, B=16, T=64, Tc=200, horizons=(1, 5, 10, 20, 30)):
     out, acts = {}, {}
-    hooks = [m[5].register_forward_hook(lambda mod, i, o, k=k: acts.__setitem__(k, o.detach())) for k, m in (("rew", ag.rew), ("critic", ag.critic), ("actor", ag.actor))]
+    hooks = [m[5].register_forward_hook(lambda mod, i, o, k=k: acts.__setitem__(k, o.detach())) for k, m in (("rew", ag.rew), ("critic", ag.critic.net), ("actor", ag.actor.net))]
     try:
         x, a, r, f = stores.sample(rng, B, T, held=True, focus=0.0)
         h, z, post, prior = states(ag, x, a, f)
         feat = torch.cat([h, z], -1)
+        g0, m0 = torch.zeros_like(feat), torch.zeros(feat.shape[:-1], device=ag.dev)
         with ag.amp():
             e = ag.enc(torch.as_tensor(x, device=ag.dev))
-            v = ag.twohot.mean(ag.critic(feat))
+            v = ag.twohot.mean(ag.critic(feat, g0, m0))
             ag.rew(feat)
-            logits = ag.actor(feat)
+            logits = ag.actor(feat, g0, m0)
         used = (post.mean((0, 1)) > 0.01).sum(-1).float()
         out["units"] = {"embed_dead": dead(e), "h_saturated": round(float(((h.abs() > 0.99).float().mean((0, 1)) > 0.95).float().mean()), 4),
                         "z_classes_used_mean": round(float(used.mean()), 2), "z_classes_used_min": int(used.min()), "post_entropy": round(float(-(post * post.log()).sum(-1).mean()), 3),
@@ -46,6 +52,12 @@ def surgery(ag, stores, rng, B=16, T=64, Tc=200, horizons=(1, 5, 10, 20, 30)):
         with ag.amp():
             p, q = ag.rssm.prior(ag.rssm.step(hh, zz, real)), ag.rssm.prior(ag.rssm.step(hh, zz, other))
         out["action_effect_kl"] = round(float(kl(p, q).mean()), 5)
+        A = onehot(torch.as_tensor(a, device=ag.dev))
+        F_ = torch.as_tensor(f, device=ag.dev)
+        with ag.amp():
+            _, acc8 = ag.contrast(h, z, post, A, F_, k=8, n=512, M=4)
+            _, acc20 = ag.contrast(h, z, post, A, F_, k=20, n=512, M=4)
+        out["own_command_acc"] = {"8": round(acc8, 4), "20": round(acc20, 4), "chance": 0.2}
         p_, b_ = policy(logits)
         ent = -(p_ * p_.log()).sum(-1)
         pf = p_.flatten(0, 1)
@@ -53,9 +65,18 @@ def surgery(ag, stores, rng, B=16, T=64, Tc=200, horizons=(1, 5, 10, 20, 30)):
         out["policy"] = {"stick_entropy": round(float(ent.mean()), 3), "stick_entropy_max": round(float(np.log(STICK)), 3),
                          "press": dict(zip(BUTTONS7, b_.mean((0, 1)).float().cpu().numpy().round(4).tolist())), "state_tv": round(float(0.5 * (pf[i] - pf[j]).abs().sum(-1).mean()), 4)}
         out["value_mean_uniform"] = round(float(v.mean()), 4)
+        t1 = torch.randint(0, T - 1, (1024,), device=ag.dev)
+        bi = torch.randint(B, (1024,), device=ag.dev)
+        t2 = (t1 + (torch.rand(1024, device=ag.dev) * (T - t1)).long()).clamp(max=T - 1)
+        clean = (F_.float().cumsum(1)[bi, t2] - F_.float().cumsum(1)[bi, t1]) == 0
+        with ag.amp():
+            dpred = ag.dist(feat[bi, t1].float(), feat[bi, t2].float()).float()
+            dfar = ag.dist(feat[bi, t1].float(), feat[(bi + 1) % B, t2].float()).float()
+        lag = (t2 - t1)[clean].cpu().numpy()
+        out["reach"] = {"spearman_lag": spearman(dpred[clean].cpu().numpy(), lag), "near_vs_other_auc": auc(-dpred[clean & ((t2 - t1) < 8)].cpu().numpy(), -dfar.cpu().numpy()),
+                        "class_acc": round(float((dclass(t2 - t1)[clean] == ag.reach(torch.cat([feat[bi, t1].float(), feat[bi, t2].float()], -1)).float().argmax(-1)[clean]).float().mean()), 4)}
         t0, real_mse, shuf_mse, copy_mse = 16, {}, {}, {}
         perm = torch.randperm(B, device=ag.dev)
-        A = onehot(torch.as_tensor(a, device=ag.dev))
         tok = tokens(torch.as_tensor(x, device=ag.dev))
         for name, AA in (("real", A), ("shuffled", A[perm])):
             hh, zz = h[:, t0], z[:, t0]
@@ -69,6 +90,20 @@ def surgery(ag, stores, rng, B=16, T=64, Tc=200, horizons=(1, 5, 10, 20, 30)):
         for k in horizons:
             copy_mse[k] = round(float(((tok[:, t0] - tok[:, t0 + k]) ** 2).mean()), 6)
         out["imagine_mse"] = {"real": real_mse, "shuffled": shuf_mse, "copy_last": copy_mse}
+        s0, sg = feat[:, 8].float(), feat[:, 40].float()
+        ends = {}
+        for name, gm in (("goal", torch.ones(B, device=ag.dev)), ("no_goal", torch.zeros(B, device=ag.dev))):
+            hh, zz = s0[:, :ag.rssm.deter], s0[:, ag.rssm.deter:]
+            hh, zz, G, M = hh.repeat(8, 1), zz.repeat(8, 1), sg.repeat(8, 1), gm.repeat(8)
+            with ag.amp():
+                for _ in range(32):
+                    act = sample(ag.actor(torch.cat([hh, zz], -1), G, M))
+                    hh = ag.rssm.step(hh, zz, onehot(act))
+                    zz = ag.rssm.sample(ag.rssm.prior(hh))
+                ends[name] = float(ag.dist(torch.cat([hh, zz], -1), G).float().mean())
+        with ag.amp():
+            start = float(ag.dist(s0, sg).float().mean())
+        out["goal_following"] = {"dist_start": round(start, 3), "dist_end_goal": round(ends["goal"], 3), "dist_end_no_goal": round(ends["no_goal"], 3)}
         x, a, r, f = stores.sample(rng, B, T, held=True, focus=1.0)
         h, z, _, _ = states(ag, x, a, f)
         with ag.amp():
@@ -80,8 +115,9 @@ def surgery(ag, stores, rng, B=16, T=64, Tc=200, horizons=(1, 5, 10, 20, 30)):
         lags, credit = (0, 5, 10, 20, 40, 80, 150), {"arrival": {}, "death": {}}
         x, a, r, f = stores.sample(rng, B, Tc, held=True, focus=1.0)
         h, z, _, _ = states(ag, x, a, f)
+        fe = torch.cat([h, z], -1)
         with ag.amp():
-            vals = ag.twohot.mean(ag.critic(torch.cat([h, z], -1))).float().cpu().numpy()
+            vals = ag.twohot.mean(ag.critic(fe, torch.zeros_like(fe), torch.zeros(fe.shape[:-1], device=ag.dev))).float().cpu().numpy()
         for kind, sign in (("arrival", 1), ("death", -1)):
             for lag in lags:
                 vs = [vals[b, t - lag] for b, t in zip(*np.nonzero(np.sign(r) == sign)) if t - lag >= 8 and not f[b, t - lag:t + 1].any()]
