@@ -277,6 +277,66 @@ def operate(agent, run, rng, tag):
     return rep
 
 
+def knobs(a):
+    return dict(seed=a.seed, shuffle=bool(a.shuffle), beta=a.beta, ratio=a.ratio, cap=a.cap, size=a.size, old=a.old, batch=a.batch, plan=a.plan, plan_h=a.plan_h, explore=a.explore,
+                contrast=a.contrast, goal_p=a.goal_p, kappa=a.kappa, mc=a.mc, sil=a.sil, stick=a.stick, lr=a.lr, plan_q=a.plan_q, plan_prior=a.plan_prior, plan_m=a.plan_m)
+
+
+def stores_of(a):
+    return [s for s in a.stores.split(",") if s] or [str(Path("/home/yezus/agent") / x["store"]) for x in json.load(open(CLEAN))["clean"]]
+
+
+def publish(agent, run):
+    tmp = Path(run) / "pub.tmp"
+    torch.save({"model": agent.state_dict(), "updates": agent.updates, "online": agent.online}, tmp)
+    os.replace(tmp, Path(run) / "pub.pt")
+
+
+def learner(cfg, src, arrays):
+    a = argparse.Namespace(**cfg)
+    torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
+    torch.backends.cudnn.benchmark = True
+    dev = torch.device(a.learn_device)
+    torch.cuda.set_device(dev)
+    run = Path(a.run)
+    agent = load(src, a.envs, dev, learn=True, replay=False, arrays=arrays, **knobs(a))
+    if a.old > 0:
+        agent.stores = Stores(stores_of(a), Path(a.labels or run.parent / "labels"), log=lambda s: open(run / "stores.jsonl", "a").write(s + "\n"), focus=a.focus, blind=bool(a.shuffle), seed=a.seed)
+        if agent.shuffle:
+            agent.prefill()
+        agent.stores.start(a.seed, agent.T, workers=12)
+    rng = np.random.default_rng(54321)
+    publish(agent, run)
+    t0 = t_pub = t_log = t_op = t_keep = time.time()
+    last = (agent.updates, agent.replay.t, t0)
+    while not (run / "STOP_LEARN").exists() and not (run / "STOP").exists():
+        if not agent.due():
+            time.sleep(0.01)
+            continue
+        agent.train_step(log=agent.updates % 25 == 0)
+        agent.online += 1
+        now = time.time()
+        if now - t_pub >= a.pub_every:
+            publish(agent, run)
+            t_pub = now
+        if now - t_log >= a.log_every:
+            u, t, w = last
+            row = {"phase": "learner", "minutes": round((now - t0) / 60, 2), "updates": agent.updates, "online_updates": agent.online, "replay_t": agent.replay.t,
+                   "updates_per_s": round((agent.updates - u) / (now - w), 2), "replayed_per_new_step": round((agent.updates - u) * agent.B * agent.T / max(1, (agent.replay.t - t) * agent.n), 2)}
+            row |= {k: round(v, 5) for k, v in agent.stats.items()}
+            with open(run / "learn.jsonl", "a") as fh:
+                fh.write(json.dumps(row) + "\n")
+            last, t_log = (agent.updates, agent.replay.t, now), now
+        if agent.stores is not None and now - t_op >= 300:
+            operate(agent, run, rng, f"learner u{agent.updates}")
+            t_op = time.time()
+        if a.keep_min and now - t_keep >= a.keep_min * 60:
+            agent.save(run / f"ckpt_u{agent.updates}.pt")
+            t_keep = now
+    agent.save(run / "learner.pt")
+    publish(agent, run)
+
+
 def offline(agent, run, updates, log_every=200, every=2000, keep=False):
     t0, last, rng = time.time(), time.time(), np.random.default_rng(12345)
     operate(agent, run, rng, "offline 0")
@@ -301,7 +361,7 @@ def offline(agent, run, updates, log_every=200, every=2000, keep=False):
     operate(agent, run, rng, "offline end")
 
 
-def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None, marks=(), log_every=60.0, rt=False, goals=None, keep_min=0.0):
+def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None, marks=(), log_every=60.0, rt=False, goals=None, keep_min=0.0, pub=None):
     run = Path(run)
     t = agent.steps
     off = (agent.replay.t - agent.steps) if agent.learn else 0
@@ -356,8 +416,17 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
             lat = env.latency_ms()
             acc["lat"] += lat[np.isfinite(lat)].tolist()
             acc["age"] += env.stats()["frame_age_ms"].tolist()
-        if agent.learn:
+        if agent.learn and pub is None:
             agent.train()
+        elif pub is not None and time.time() - pub["check"] >= 5:
+            pub["check"] = time.time()
+            if not pub["proc"].is_alive():
+                raise RuntimeError(f"the learner process exited with code {pub['proc'].exitcode}")
+            m = pub["path"].stat().st_mtime_ns if pub["path"].exists() else 0
+            if m != pub["mtime"]:
+                sd = torch.load(pub["path"], map_location=agent.dev, weights_only=False)
+                agent.load_state_dict(sd["model"])
+                agent.updates, agent.online, pub["mtime"] = sd["updates"], sd["online"], m
         t += 1
         bh = t * n / 36000
         while marks and bh >= marks[0]:
@@ -377,16 +446,16 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
                 gd = agent.goal_dist()
                 row["goal_dist_mean"] = round(float(gd[goals.goal >= 0].mean()), 3) if (goals.goal >= 0).any() else None
             row |= {k: round(v, 4) for k, v in agent.plan_stats.items()}
-            if agent.learn and agent.online:
+            if agent.learn and agent.online and pub is None:
                 row |= {k: round(v, 5) for k, v in agent.stats.items()} | {"action_effect_kl": effect(agent)}
             with open(run / "log.jsonl", "a") as fh:
                 fh.write(json.dumps(row) + "\n")
             print(json.dumps(row), flush=True)
             last, t_log, acc = {"t": t, "u": agent.updates, "time": now}, now, fresh()
-        if agent.learn and agent.stores is not None and time.time() - t_op >= 300:
+        if agent.learn and pub is None and agent.stores is not None and time.time() - t_op >= 300:
             operate(agent, run, rng_op, f"online tick {t}")
             t_op = time.time()
-        if agent.learn and keep_min and time.time() - t_keep >= keep_min * 60:
+        if agent.learn and pub is None and keep_min and time.time() - t_keep >= keep_min * 60:
             agent.save(run / f"ckpt_u{agent.updates}.pt")
             t_keep = time.time()
         if (run / "STOP").exists():
@@ -428,8 +497,10 @@ def main():
     ap.add_argument("--plan-m", type=int, default=8, help="sampled imagined rollouts averaged per search candidate (the critic is trained on sampled latent states only)")
     ap.add_argument("--plan-q", type=float, default=0.0, help="search ranks end states by this quantile of the outcome head's predicted distribution of real returns (0 = the critic's mean)")
     ap.add_argument("--explore", type=float, default=0.2, help="share of ticks that take the actor's own sample instead of the plan's best")
-    ap.add_argument("--awr", type=float, default=1.0, help="weight of self-imitation: every remembered press weighted by exp((its real discounted return - the critic's value) / (tau * running std))")
-    ap.add_argument("--tau", type=float, default=1.0, help="self-imitation temperature in units of the running std of the real advantages")
+    ap.add_argument("--sil", type=float, default=1.0, help="weight of self-imitation: each remembered press is imitated in proportion to how far its exact discounted return beat the critic's value of that moment (presses that did no better are not imitated)")
+    ap.add_argument("--stick", type=float, default=None, help="each tick, the previous pad is held with this probability instead of the actor's new sample (default: the checkpoint's)")
+    ap.add_argument("--learn-device", default="", help="train in a separate process on this device while the play loop runs (shared replay; weights published every --pub-every s)")
+    ap.add_argument("--pub-every", type=float, default=15.0)
     ap.add_argument("--mc", type=float, default=1.0, help="weight of the critic loss toward each remembered tick's exact discounted return of sensed rewards (credit along all of remembered time, gamma 0.997)")
     ap.add_argument("--lr", type=float, default=1e-4, help="actor and critic learning rate")
     ap.add_argument("--offline-beta", type=float, default=0.0, help="curiosity weight (on its normalised advantage) while learning offline from stored play")
@@ -450,10 +521,13 @@ def main():
     run = Path(a.run)
     run.mkdir(parents=True, exist_ok=True)
     (run / "STOP").unlink(missing_ok=True)
+    (run / "STOP_LEARN").unlink(missing_ok=True)
     own = run / "learner.pt"
     src = str(own) if a.resume and own.exists() and not a.frozen else a.ckpt
-    agent = load(src, a.envs, dev, learn=not a.frozen, seed=a.seed, shuffle=bool(a.shuffle), beta=a.beta, ratio=a.ratio, cap=a.cap, size=a.size, old=a.old, batch=a.batch,
-                 plan=a.plan, plan_h=a.plan_h, explore=a.explore, contrast=a.contrast, goal_p=a.goal_p, kappa=a.kappa, mc=a.mc, awr=a.awr, tau=a.tau, lr=a.lr, plan_q=a.plan_q, plan_prior=a.plan_prior, plan_m=a.plan_m)
+    split = bool(a.learn_device) and not a.frozen
+    if split and (a.offline or a.init or a.goals):
+        raise SystemExit("--learn-device runs live learning only (no --offline, --init or --goals)")
+    agent = load(src, a.envs, dev, learn=not a.frozen, **knobs(a))
     if a.init and not src:
         sd = torch.load(a.init, map_location=dev, weights_only=False)["model"]
         own_sd = agent.state_dict()
@@ -464,9 +538,8 @@ def main():
             agent.fresh_heads(a.seed)
         print(json.dumps({"init": a.init, "loaded": len(keep), "skipped": sorted(set(own_sd) - set(keep))[:40], "fresh_heads": a.fresh_heads}), flush=True)
     json.dump(vars(a) | {"source": src, "params": sum(p.numel() for p in agent.parameters()), "steps0": agent.steps, "updates0": agent.updates}, open(run / "config.json", "a"), indent=1)
-    if not a.frozen and (a.offline or a.old > 0):
-        stores = [s for s in a.stores.split(",") if s] or [str(Path("/home/yezus/agent") / x["store"]) for x in json.load(open(CLEAN))["clean"]]
-        agent.stores = Stores(stores, Path(a.labels or run.parent / "labels"), log=lambda s: (print(s, flush=True), open(run / "stores.jsonl", "a").write(s + "\n")), focus=a.focus,
+    if not a.frozen and not split and (a.offline or a.old > 0):
+        agent.stores = Stores(stores_of(a), Path(a.labels or run.parent / "labels"), log=lambda s: (print(s, flush=True), open(run / "stores.jsonl", "a").write(s + "\n")), focus=a.focus,
                               blind=bool(a.shuffle), seed=a.seed)
         if agent.shuffle:
             agent.prefill()
@@ -490,20 +563,31 @@ def main():
     goals = None
     if a.goals:
         if agent.stores is None:
-            stores = [s for s in a.stores.split(",") if s] or [str(Path("/home/yezus/agent") / x["store"]) for x in json.load(open(CLEAN))["clean"]]
-            agent.stores = Stores(stores, Path(a.labels or run.parent / "labels"), log=lambda s: None, focus=a.focus)
+            agent.stores = Stores(stores_of(a), Path(a.labels or run.parent / "labels"), log=lambda s: None, focus=a.focus)
         goals = Goals(agent, a.envs, agent.stores, seed=a.seed)
         print(json.dumps({"goal_library": goals.report()["library"]}), flush=True)
+    pub = None
+    if split:
+        arrays = agent.replay.share()
+        proc = torch.multiprocessing.get_context("spawn").Process(target=learner, args=(vars(a), src, arrays), daemon=True)
+        proc.start()
+        pub = {"proc": proc, "path": run / "pub.pt", "mtime": 0, "check": 0.0}
     t0 = agent.steps
     stop = lambda t, wall: bool((a.hours and (t - t0) * a.envs / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60))
     try:
-        t = loop(env, agent, Senses(a.envs, dev), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt), goals=goals, keep_min=a.keep_min, log_every=a.log_every)
+        t = loop(env, agent, Senses(a.envs, dev), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt), goals=goals, keep_min=a.keep_min, log_every=a.log_every, pub=pub)
     finally:
         telem.flush()
         if archive is not None:
             archive.close()
         env.close()
-    if not a.frozen:
+        if pub is not None:
+            (run / "STOP_LEARN").touch()
+            pub["proc"].join(900)
+    if split:
+        agent.replay.save(run / "learner_replay.npz")
+        agent.updates = torch.load(run / "pub.pt", map_location="cpu", weights_only=False)["updates"]
+    elif not a.frozen:
         agent.save(own, replay=True)
     res = {"ticks": t - t0, "body_hours": round((t - t0) * a.envs / 36000, 4), "steps": agent.steps, "updates": agent.updates, "online_updates": agent.online} | ({"deadline": env.deadline_stats()} if a.rt else {})
     json.dump(res, open(run / "meta.json", "w"), indent=1)

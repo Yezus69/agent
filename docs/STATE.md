@@ -1,9 +1,9 @@
-# State (core, 2026-10-28 morning, squirrel learner after the credit repair)
+# State (core, 2026-10-28 midday, squirrel learner: positive-advantage self-imitation, split learner)
 
 Read AGENTS.md and lab/QUESTION.md. Q3 remains proposed (unratified); only instrument cards run without the owner's
 override. No learned policy has a recorded star. No frozen squirrel weights yet play reliably better than their shuffled twin.
 
-## Owner request (10-27 evening, restated 10-28 morning)
+## Owner request (10-27 evening, restated 10-28 morning and again 10-28 at 10:00)
 
 - A judge-free "superlearner" on the common thread of biological learning (predict own consequences, inborn general drives,
   replay of memories, credit back in time), extremely sample efficient, every learning signal traced, surgery on the models at
@@ -19,8 +19,17 @@ override. No learned policy has a recorded star. No frozen squirrel weights yet 
   hindsight goals have their own critic streams and advantage scales. The outcome head (`outcome`) learns the distribution of
   real returns only (no bootstrap) and is the value for imagination and search: the critic is inflated on imagined states
   (0.17 real, about 4 after ten imagined steps) because it learns them only from its own bootstrap (R164).
-- Actor: self-imitation of remembered presses weighted by exp(critic lambda-0.95 advantage / running std); imagination
-  actor-critic on the outcome stream. Replay of own events with priority (Replay.sample focus); the twin's focus is outcome-blind.
+- Actor (10-28 midday): self-imitation of remembered presses only where the exact discounted return beat the critic's value
+  (weight clamp(G - V, 0, 2); presses that did no better are not imitated), plus the imagination actor-critic on the outcome
+  stream. The old exp(TD advantage / std) weighting re-learned the agent's own random presses (live stick entropy 2.93 of 3.22).
+- Credit ends at each sensed death (Replay.dead; mc_returns treats r < 0 as terminal), so a later arrival never pays the presses
+  before a death (the moat death-warp).
+- Replay of own events with priority: a positive event's window starts anywhere in the 60 s before it (BACK = 600 rows; deaths
+  keep the 6 s window); the twin's focus is outcome-blind and never gets the long window.
+- Behaviour holds the previous pad with probability --stick (0.75 in Q3-squirrel-sil, also in its frozen reads).
+- Split learner (--learn-device): the learner trains in its own process on the replay in shared memory (Replay.share) and
+  publishes weights to run/pub.pt every 15 s; the play loop reloads them every 5 s and stops if the learner dies. Measured:
+  one update 136 ms (batch 16) / 176 ms (batch 32) on a 4090; DINOv3 18 ms per 32 frames; acting 1 ms per tick.
 - Search (--plan 32): 32 actor-proposed presses held 10 ticks, latents sampled as in training, 8 rollouts each, end states
   scored by the outcome head (mean or --plan-q quantile), plus 0.02 x actor log-probability. Independent evaluations rank alike
   (0.56; the old planner 0.07).
@@ -48,10 +57,12 @@ override. No learned policy has a recorded star. No frozen squirrel weights yet 
 
 ## Next
 
-- Q3-squirrel-practice2 (committed, not launched, owner's go-ahead: about 2 h of all three GPUs): the same start for 100 min,
-  reads every 10 min, as a learning curve against the twin. If it keeps rising, the next stage is the painting and Bob-omb
-  Battlefield (arrivals already paid by the same sense); if it plateaus, the candidates are the thinker as the source of direction
-  (Q3 as written) and a reachability head trained without cross-life negatives (today every other-life pair is labelled far,
-  which is why routes never localised).
+- Q3-squirrel-sil (instrument, launched 10-28 midday, about 2 h of all three GPUs): the same two starts as R166 for 100 min with
+  the changes above, frozen reads of every 5-minute checkpoint against the twin. Stops early for broken instruments at 5 min, and
+  at 35 min if the learner's frozen castle entries are not above its start's. Q3-squirrel-practice2 is superseded by it.
+- After castle entry is reliable: Bob-omb Battlefield entries are already paid by the same arrival sense (stored own play has 208
+  castle-to-BoB level changes in 322 body-h, R038). Inside the course the next drives need senses that do not exist yet: the star
+  counter reader is false on all 554 own rises (R038) and coins need a fresh head (like R041's lives head).
 - Known adapter race: game ports are picked without a cross-process lock; fleets now use separate port blocks (fleet.py).
-- Tools: squirrel_watch.py, squirrel_sheet.py, ladder.py. Baselines: squirrel_parent_s, squirrel_birth_s, squirrel_imitate_s.
+- Tools: squirrel_watch.py (--stick for every read), squirrel_sheet.py, ladder.py. Baselines: squirrel_parent_s, squirrel_birth_s,
+  squirrel_imitate_s.

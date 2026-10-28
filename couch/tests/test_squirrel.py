@@ -1,3 +1,4 @@
+import json
 import sys
 from pathlib import Path
 
@@ -45,7 +46,7 @@ def p_good(ag, rng):
 
 
 def learn_toy(shuffle=False, updates=2500, blind=False, seed=3, dev=DEV):
-    ag = Squirrel(4, dev, seed=seed, shuffle=shuffle, cap=4096, batch=16, seq=32, awr=0.0 if blind else 1.0)
+    ag = Squirrel(4, dev, seed=seed, shuffle=shuffle, cap=4096, batch=16, seq=32, sil=0.0 if blind else 1.0)
     for g in ag.opt["actor"].param_groups:
         g["lr"] = 3e-4
     if blind:
@@ -318,8 +319,80 @@ def test_exact_returns_live_equal_offline_and_stop_at_a_restart():
         assert rp.reward(int(t), int(i), float(r[t, i]))
     ok = np.isfinite(G)
     assert np.abs(rp.G[:R][ok] - G[ok]).max() < 1e-4
+    assert G[299, 2] == -1.0 and G[200, 2] < 0 and G[310, 2] > 0 and rp.dead[300, 2] and not rp.dead[301, 2]
     x, a, rr, ff, GG = rp.sample(rng, 64, 32)
     assert np.isnan(GG).any() and np.isfinite(GG).any()
+
+
+def test_held_presses_repeat_at_the_set_rate_and_frozen_reads_keep_it(tmp_path):
+    ag = Squirrel(64, DEV, seed=0, cap=6400, stick=0.75)
+    x = np.zeros((64, *GRID, K), np.int8)
+    same = []
+    for t in range(40):
+        ag.observe(x, np.zeros(64), np.array([t == 0] * 64))
+        prev = ag.prev.copy()
+        a = ag.act()
+        if t:
+            same.append((a == prev).all(1).mean())
+    assert 0.74 < np.mean(same) < 0.85, np.mean(same)
+    ag.save(tmp_path / "s.pt")
+    assert sq.load(str(tmp_path / "s.pt"), 2, DEV, learn=False).stick == 0.75
+    assert sq.load(str(tmp_path / "s.pt"), 2, DEV, learn=False, stick=None).stick == 0.75
+    assert sq.load(str(tmp_path / "s.pt"), 2, DEV, learn=False, stick=0.5).stick == 0.5
+
+
+def test_positive_events_replay_their_approach_and_deaths_stay_local():
+    rp = Replay(4000 * 2, 2)
+    for t in range(3500):
+        rp.add(np.zeros((2, *GRID, K), np.int8), np.zeros((2, 1 + NB), np.uint8), np.zeros(2, np.float32), np.array([t == 0] * 2))
+    rp.reward(2000, 0, 1.0)
+    rng = np.random.default_rng(0)
+    x, a, r, f, G = rp.sample(rng, 256, 64, focus=1.0, back=sq.BACK)
+    hit = (r != 0).any(1).mean()
+    assert 0.03 < hit < 0.2, hit
+    x, a, r, f, G = rp.sample(rng, 64, 64, focus=1.0, back=sq.BACK, blind=True)
+    assert (r != 0).any(1).mean() < 0.1
+    rp2 = Replay(4000 * 2, 2)
+    for t in range(3500):
+        rp2.add(np.zeros((2, *GRID, K), np.int8), np.zeros((2, 1 + NB), np.uint8), np.zeros(2, np.float32), np.array([t == 0] * 2))
+    rp2.reward(2000, 1, -1.0)
+    x, a, r, f, G = rp2.sample(rng, 64, 64, focus=1.0, back=sq.BACK)
+    assert (r != 0).any(1).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_split_learner_trains_on_the_shared_replay_and_play_loads_its_weights(tmp_path):
+    import argparse
+    import time
+    import squirrel as drv
+    n = 3
+    src = tmp_path / "src.pt"
+    Squirrel(n, DEV, seed=7, cap=6000).save(src)
+    run = tmp_path / "run"
+    run.mkdir()
+    cfg = dict(learn_device=DEV, run=str(run), envs=n, old=0.0, stores="", labels="", focus=0.25, shuffle=0, seed=7, pub_every=1.0, log_every=1.0, keep_min=0.05,
+               beta=0.01, ratio=64.0, cap=90000, size="S", batch=8, plan=1, plan_h=10, explore=0.2, contrast=1.0, goal_p=0.25, kappa=0.05, mc=1.0, sil=1.0, stick=0.75,
+               lr=1e-4, plan_q=0.0, plan_prior=0.02, plan_m=8)
+    ag = sq.load(str(src), n, DEV, learn=True, **drv.knobs(argparse.Namespace(**cfg)))
+    w0 = {k: v.clone() for k, v in ag.actor.state_dict().items()}
+    arrays = ag.replay.share()
+    proc = torch.multiprocessing.get_context("spawn").Process(target=drv.learner, args=(cfg, str(src), arrays), daemon=True)
+    proc.start()
+    pub = {"proc": proc, "path": run / "pub.pt", "mtime": 0, "check": 0.0}
+    t0 = time.time()
+    t = drv.loop(FakeEnv(n, 0), ag, EventSenses(n), run, n, lambda t, w: (t >= 1200 and ag.online >= 20) or w > 240, telem=drv.Telem(run), log_every=1e9, pub=pub)
+    (run / "STOP_LEARN").touch()
+    proc.join(120)
+    print("ticks", t, "online", ag.online, "seconds", round(time.time() - t0, 1))
+    assert proc.exitcode == 0 and time.time() - t0 < 240 and t < 30000, (proc.exitcode, t)
+    assert ag.replay.r[126, 0] == 1.0 and ag.replay.G[125, 0] == 1.0 and ag.replay.r[196, 1] == -1.0 and ag.replay.dead[196, 1]
+    assert ag.online >= 20 and ag.stick == 0.75
+    assert any(not torch.equal(v, ag.actor.state_dict()[k]) for k, v in w0.items())
+    final = torch.load(run / "learner.pt", map_location="cpu", weights_only=False)
+    assert final["updates"] >= ag.updates and final["cfg"]["stick"] == 0.75 and final["cfg"]["sil"] == 1.0
+    rows = [json.loads(x) for x in open(run / "learn.jsonl")]
+    assert rows and "sil_pos" in rows[-1] and rows[-1]["updates"] > 0
+    assert list(run.glob("ckpt_u*.pt"))
 
 
 @pytest.mark.skipif(not Path("/home/yezus/agent/runs/s5/pilot/first/clean/run/store").exists(), reason="needs the pilot store")
