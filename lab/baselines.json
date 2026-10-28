@@ -54,5 +54,21 @@
     "measured": "R085 partial frozen water-exit improvement; no learned policy star. R137 goal-extension baseline retained before its new samples.",
     "compliance": "Own experience under D026; no new telemetry-derived labels. Original baseline remains immutable, notebook beside it.",
     "added": "2026-10-27"
+  },
+  "squirrel_parent_s": {
+    "path": "runs/lab/Q3-squirrel-whole/20261027-211602/learn/parent.pt",
+    "sha256": "c7a3d9f7f31695007f36bde81d641fe491fcfbdc2b5578c6a1262a2c8fa65c14",
+    "what": "Squirrel S (couch/agent/squirrel.py at ee2d693) after 6000 offline updates on the 13 clean stores only (dreamed over own play, no live play): token world model with the own-command loss, reachability head, goal-conditioned actor and critic, ensemble curiosity; rewards from the declared own-sense rule (-1 death, +1 new-scene arrival)",
+    "measured": "R155 held-out surgery: own_command_acc 0.61, death/arrival AUC 0.994/0.999, imagined goal distance 35.3 vs 53.2 without goal; no gameplay read yet",
+    "compliance": "Own stored play under H3 with the clean-store list; no telemetry, thinker, restores or human data in learning",
+    "added": "2026-10-27"
+  },
+  "squirrel_birth_s": {
+    "path": "runs/lab/Q3-squirrel-whole/20261027-211602/learn/birth.pt",
+    "sha256": "98ba70bac7e3cbffc1311e271e36fefae71a76265d467b1a2102cf4b79ddf7b8",
+    "what": "The same squirrel S network at initialisation (seed 11), before any update: the untrained copy",
+    "measured": "untrained; no read yet",
+    "compliance": "no learning",
+    "added": "2026-10-27"
   }
 }

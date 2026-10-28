@@ -23,7 +23,8 @@ arms:
   - name: capacity
     what: squirrel M resumed from its R155 parent (cuda:2); read frozen after the hour
   - name: frozen
-    what: R155's learn parent (dreamed only, no live play) and its birth copy (untrained), both read frozen beside the others
+    baseline: squirrel_parent_s
+    what: R155's learn parent (dreamed only, no live play), read frozen beside the others; its untrained birth copy squirrel_birth_s is read too
 command: |
   set -e
   export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
