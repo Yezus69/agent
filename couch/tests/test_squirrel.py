@@ -265,3 +265,34 @@ def test_auc_handles_ties_and_order():
     assert auc(np.zeros(5), np.zeros(9)) == 0.5
     assert auc(np.array([2.0, 3.0]), np.array([0.0, 1.0])) == 1.0
     assert auc(np.array([0.0]), np.array([1.0, 2.0])) == 0.0
+
+
+class EventSenses(FakeSenses):
+    def __call__(self, t, frames, first):
+        tok, lives, dark, _ = super().__call__(t, frames, first)
+        ev = []
+        if t == 150:
+            ev.append({"body": 0, "a": 120, "b": 126, "kind": "arrival", "paid": True, "gameover": False})
+        if t == 220:
+            ev.append({"body": 1, "a": 190, "b": 196, "kind": "death", "paid": False, "gameover": False})
+        if t == 260:
+            ev.append({"body": 2, "a": 230, "b": 236, "kind": "death", "paid": False, "gameover": True})
+        return tok, lives, dark, ev
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not Path("/home/yezus/agent/runs/s5/pilot/first/clean/run/store").exists(), reason="needs a GPU and the pilot store")
+def test_live_loop_with_goal_memory_runs_end_to_end(tmp_path):
+    import squirrel as drv
+    st = sq.Stores(["/home/yezus/agent/runs/s5/pilot/first/clean/run/store", "/home/yezus/agent/runs/s5/pilot/clean/run/store"], tmp_path / "labels", log=lambda s: None)
+    ag = Squirrel(3, DEV, seed=7, cap=3000, warm=600, ratio=4, plan=8, plan_h=4)
+    ag.stores = st
+    goals = drv.Goals(ag, 3, st, per_depth=20)
+    assert goals.lib and min(e["depth"] for e in goals.lib) == 1
+    run = tmp_path / "run"
+    run.mkdir()
+    t = drv.loop(FakeEnv(3, 0), ag, EventSenses(3), run, 3, lambda t, w: t >= 300, telem=drv.Telem(run), log_every=1e9, goals=goals)
+    assert t == 300 and ag.online > 0
+    assert ag.replay.r[126, 0] == 1.0 and ag.replay.r[196, 1] == -1.0
+    assert goals.stats["added"] == 1 and goals.lib[-1]["src"] == "live" and goals.lib[-1]["depth"] == 1
+    assert goals.depth[0] == 1 and goals.depth[1] == 0
+    assert (ag.gmask[:1] == 1).all() or not any(e["depth"] == 2 for e in goals.lib)

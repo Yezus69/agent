@@ -1,7 +1,7 @@
 import numpy as np
 import torch
 
-from couch.agent.squirrel import BUTTONS7, DCENT, STICK, dclass, kl, onehot, policy, sample, tokens
+from couch.agent.squirrel import BUTTONS7, STICK, dclass, kl, onehot, policy, sample, tokens
 
 
 def auc(pos, neg):
