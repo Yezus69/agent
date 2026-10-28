@@ -231,6 +231,7 @@ class Replay:
         self.r = np.zeros((self.c, n), np.float32)
         self.f = np.zeros((self.c, n), bool)
         self.G = np.zeros((self.c, n), np.float32)
+        self.events = []
 
     def add(self, x, a, r, f):
         k = self.t % self.c
@@ -244,6 +245,7 @@ class Replay:
         if not (self.t - self.c <= row < self.t):
             return False
         self.r[row % self.c, i] += v
+        self.events.append((row, i))
         d, j = v, row - 1
         while j >= max(0, self.t - self.c) and abs(d) > 1e-4 and not self.f[(j + 1) % self.c, i]:
             self.G[j % self.c, i] += d
@@ -259,9 +261,17 @@ class Replay:
     def ready(self, T):
         return self.t >= T + 1
 
-    def sample(self, rng, B, T):
-        s = rng.integers(max(0, self.t - self.c), self.t - T + 1, B)
-        e = rng.integers(0, self.n, B)[:, None]
+    def sample(self, rng, B, T, focus=0.0, blind=False):
+        lo = max(0, self.t - self.c)
+        s = rng.integers(lo, self.t - T + 1, B)
+        e = rng.integers(0, self.n, B)
+        self.events = [(row, i) for row, i in self.events if row >= lo + T]
+        for b in np.flatnonzero(rng.random(B) < focus) if self.events else []:
+            row, i = self.events[int(rng.integers(len(self.events)))]
+            if blind:
+                row, i = int(rng.integers(lo + T, self.t)), int(rng.integers(self.n))
+            s[b], e[b] = min(row - int(rng.integers(T // 4, T)), self.t - T), i
+        e = e[:, None]
         rows = s[:, None] + np.arange(T)
         k = rows % self.c
         return self.x[k, e], self.a[k, e], self.r[k, e], self.f[k, e], np.where(rows < self.t - MC_H, self.G[k, e], np.nan).astype(np.float32)
@@ -568,7 +578,7 @@ class Squirrel(nn.Module):
         if self.replay is None or not self.replay.ready(self.T) or self.replay.t * self.n < self.warm:
             return self.stores.sample(self.rng, self.B, self.T)
         k = int(round(self.B * self.old))
-        a, b = self.stores.sample(self.rng, k, self.T), self.replay.sample(self.rng, self.B - k, self.T)
+        a, b = self.stores.sample(self.rng, k, self.T), self.replay.sample(self.rng, self.B - k, self.T, self.stores.focus, self.shuffle)
         return tuple(np.concatenate([x, y]) for x, y in zip(a, b))
 
     @staticmethod
