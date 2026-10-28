@@ -48,8 +48,8 @@ override. No learned policy has taken a star. The owner stopped the 10-28 work t
 
 ## Rules and records from 10-28
 
-- D028 (owner's words, agent-recorded): no toy examples; learning is judged only on SM64. Its AGENTS.md entry waits for his yes
-  in a regular message. D029: the owner deleted runs/s3, rl, vrl, audit23 and five old replays (1.3 TB free).
+- D028/D030 (owner): no toy examples; learning is judged only on SM64; now in AGENTS.md ("How progress is measured").
+  D029: the owner deleted runs/s3, rl, vrl, audit23 and five old replays (1.3 TB free).
 - Each live run saves about 17 GB of replay per arm (learner_replay.npz); delete only with the owner's override naming paths.
 
 ## Lessons

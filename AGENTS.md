@@ -107,6 +107,9 @@ shuffled control, on new seeds.
 - Run the thinker on and off whenever it can act on the primary.
 - Losses, AUCs, green tests and review verdicts are diagnostics, never the claim.
 - Look at the play (contact sheets) before believing a number.
+- **No toy examples** (owner, D028/D030). Learning is tested and judged only on SM64 itself, never on a synthetic or toy task,
+  and no agent writes a toy or synthetic learning test. Deterministic plumbing checks on fake frames that never judge learning
+  (replay rows, saves, process wiring) are allowed.
 
 The ladder (review §5.3). A rung counts as passed only by its pre-registered test:
 - **B0** whether the outcome sense or the learner blocks learning a precise act (`lab/QUESTION.md`);
