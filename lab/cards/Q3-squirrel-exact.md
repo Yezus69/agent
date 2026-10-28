@@ -19,7 +19,7 @@ arms:
   - name: learn
     what: squirrel S, world model from the R159 learn parent (squirrel_imitate_s), reward head, critic and actor re-initialised; 8000 offline updates on the 13 clean stores with exact returns for the critic, separate outcome / curiosity / goal advantage scales and critic-advantage-weighted self-imitation; two lineages (seeds 41, 42) on cuda:0
   - name: control
-    what: the twin, identical except that reward-head targets and exact-return targets are drawn from independent pools of other ticks' values and imagined outcome rewards are permuted; two lineages (seeds 41, 42) on cuda:1
+    what: the twin, identical except that reward-head targets and exact-return targets are drawn from independent pools prefilled from random stored ticks, imagined outcome rewards are permuted, and its replay focus windows sit at outcome-blind positions (each body's true event rows shifted by a random offset; R160); two lineages (seeds 41, 42) on cuda:1
   - name: frozen
     baseline: squirrel_imitate_s
     what: the R159 parent read in the same lock-step protocol; also the untrained copy (squirrel_birth_s)
@@ -59,6 +59,12 @@ separate heads with separate scales; self-imitation weights every press by exp(A
 critic-based advantage of the press (lambda 0.95 sum of r + gamma V(next) - V(now) along the remembered window). The long lambda
 0.98 path is deleted. On the toy, weighting presses by their full return was too noisy (learn 0.38 -> 0.47 toward the paying
 press, the action-blind control as high); the critic-based advantage is what credits the press itself. The planner's pessimism weight drops from 0.05 to 0.01 (per tick it summed to about the whole value ramp).
+
+**After R160 (first launch stopped at 3 minutes on the independent audit).** The twin's event-prioritised replay picked windows
+around true sensed events, so it imitated pre-arrival play by selection (also in R159); its focus windows now sit at
+outcome-blind positions and its target pools are prefilled from random stored ticks instead of its own first batches. Reads play
+the actor alone (--plan 1): the audit measured the single-rollout planner's ranking against a 16-rollout mean at 0.07, a noise
+pick that favours high-variance presses. Planning by search returns once candidates are scored by several rollouts.
 
 **Measured in the stores before the card (labels of R154):** the first sensed arrival after a game start came within 60 s in
 64 of 385 starts (16.6 percent), median 9.2 min; 82 percent of arrivals come more than 60 s after the previous sensed event. The

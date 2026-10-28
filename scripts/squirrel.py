@@ -462,7 +462,10 @@ def main():
     json.dump(vars(a) | {"source": src, "params": sum(p.numel() for p in agent.parameters()), "steps0": agent.steps, "updates0": agent.updates}, open(run / "config.json", "a"), indent=1)
     if not a.frozen and (a.offline or a.old > 0):
         stores = [s for s in a.stores.split(",") if s] or [str(Path("/home/yezus/agent") / x["store"]) for x in json.load(open(CLEAN))["clean"]]
-        agent.stores = Stores(stores, Path(a.labels or run.parent / "labels"), log=lambda s: (print(s, flush=True), open(run / "stores.jsonl", "a").write(s + "\n")), focus=a.focus)
+        agent.stores = Stores(stores, Path(a.labels or run.parent / "labels"), log=lambda s: (print(s, flush=True), open(run / "stores.jsonl", "a").write(s + "\n")), focus=a.focus,
+                              blind=bool(a.shuffle), seed=a.seed)
+        if agent.shuffle:
+            agent.prefill()
         agent.stores.start(a.seed, agent.T, workers=12)
     if not a.frozen and a.offline and not (a.resume and own.exists()):
         agent.save(run / "birth.pt")

@@ -323,8 +323,9 @@ def depths(r, first):
 class Stores:
     ROW = GRID[0] * GRID[1] * K
 
-    def __init__(self, stores, cache_dir, log=print, focus=0.25, hold=5):
+    def __init__(self, stores, cache_dir, log=print, focus=0.25, hold=5, blind=False, seed=0):
         self.items, self.cache, self.q, self.focus, self.hold = [], Path(cache_dir), None, float(focus), int(hold)
+        srng = np.random.default_rng([seed, 7])
         self.cache.mkdir(parents=True, exist_ok=True)
         for s in stores:
             s = Path(s)
@@ -353,8 +354,11 @@ class Stores:
             held = np.array([self.held(j, i) for i in range(n)])
             ev_rows = np.argwhere(r[:R] != 0)
             ev_rows = ev_rows[(ev_rows[:, 0] >= WIN) & (ev_rows[:, 0] < R - 8)]
+            focus_rows = ev_rows.copy()
+            if blind:
+                focus_rows[:, 0] = WIN + (focus_rows[:, 0] - WIN + srng.integers(0, R - 8 - WIN, n)[focus_rows[:, 1]]) % (R - 8 - WIN)
             self.items.append({"store": str(s), "n": n, "R": R, "fd": os.open(s / "tok.bin", os.O_RDONLY), "prev": prev, "r": r[:R], "first": first, "heldmask": held,
-                               "events": ev_rows[~held[ev_rows[:, 1]]], "held_events": ev_rows[held[ev_rows[:, 1]]], "depth": depths(r[:R], first), "G": mc_returns(r[:R], first)})
+                               "events": focus_rows[~held[focus_rows[:, 1]]], "held_events": ev_rows[held[ev_rows[:, 1]]], "depth": depths(r[:R], first), "G": mc_returns(r[:R], first)})
             log(json.dumps({"store": str(s), "bodies": n, "held_bodies": int(held.sum()), "rows": R, "body_hours": round(R * n / 36000, 1)} | ev))
         w = np.array([it["R"] * (it["n"] - it["heldmask"].sum()) for it in self.items], float)
         self.w = w / w.sum()
@@ -638,6 +642,18 @@ class Squirrel(nn.Module):
 
     def shuffled(self, r):
         return r.flatten()[torch.randperm(r.numel(), generator=self.gen).to(r.device)].reshape(r.shape)
+
+    def prefill(self, size=131072):
+        st, rng = self.stores, np.random.default_rng([7, 11])
+        j = rng.choice(len(st.items), size, p=st.w)
+        rv, gv = np.zeros(size, np.float32), np.zeros(size, np.float32)
+        for k, it in enumerate(st.items):
+            m = j == k
+            rows, cols = rng.integers(0, it["R"], m.sum()), rng.integers(0, it["n"], m.sum())
+            rv[m], gv[m] = it["r"][rows, cols], it["G"][rows, cols]
+        gv = gv[np.isfinite(gv)]
+        self.pool = [torch.as_tensor(rv, device=self.dev), size, 0]
+        self.gpool = [torch.as_tensor(np.resize(gv, size), device=self.dev), size, 0]
 
     def pooled(self, r, size=131072, name="pool"):
         if not hasattr(self, name):

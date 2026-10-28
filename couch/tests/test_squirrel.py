@@ -320,3 +320,18 @@ def test_exact_returns_live_equal_offline_and_stop_at_a_restart():
     assert np.abs(rp.G[:R][ok] - G[ok]).max() < 1e-4
     x, a, rr, ff, GG = rp.sample(rng, 64, 32)
     assert np.isnan(GG).any() and np.isfinite(GG).any()
+
+
+@pytest.mark.skipif(not Path("/home/yezus/agent/runs/s5/pilot/first/clean/run/store").exists(), reason="needs the pilot store")
+def test_twin_replay_focus_carries_no_outcome(tmp_path):
+    S = ["/home/yezus/agent/runs/s5/pilot/first/clean/run/store", "/home/yezus/agent/runs/s5/pilot/clean/run/store"]
+    true, blind = sq.Stores(S, tmp_path, log=lambda s: None), sq.Stores(S, tmp_path, log=lambda s: None, blind=True, seed=3)
+    assert all((it["r"][it["events"][:, 0], it["events"][:, 1]] != 0).all() for it in true.items)
+    hit = np.mean([(it["r"][it["events"][:, 0], it["events"][:, 1]] != 0).mean() for it in blind.items])
+    assert hit < 0.02, hit
+    assert [len(it["events"]) for it in true.items] == [len(it["events"]) for it in blind.items]
+    assert all((a["held_events"] == b["held_events"]).all() for a, b in zip(true.items, blind.items))
+    rng = np.random.default_rng(0)
+    x, a, r, f, G = true.sample(rng, 16, 64, focus=1.0)
+    xb, ab, rb, fb, Gb = blind.sample(rng, 16, 64, focus=1.0)
+    assert (r != 0).any(1).mean() > 0.9 and (rb != 0).any(1).mean() < 0.3
