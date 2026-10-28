@@ -74,7 +74,6 @@ from 1 to 16-22 of 48; R175: in real time (H5, p99 28 ms) castle 11/24 vs 2/24 s
   still pays about twice per life). Habituation across lives is built and off by default (--habit) for the next card.
 - D028 (owner, 13:05): no toy or synthetic learning tests; judge learning only on SM64. Toy tests removed; charter entry waits
   for his yes in a regular message. He also asked to free disk: the delete list waits for his override naming the paths.
-- Read-time noise: one 48-body read moves by 1-3 bodies by chance at 2-6% rates; pool checkpoints before reading a trend.
 - Throughput: about 600 env steps/s and 3 updates/s per arm (DINOv3 and learner share each 4090).
 - Inside Bob-omb Battlefield the next drives need senses that do not exist yet (star reader false on all 554 own rises, R038).
 - Tools: squirrel_watch.py (--stick, --nav for every read), squirrel_sheet.py, ladder.py.
