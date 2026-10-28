@@ -337,3 +337,15 @@ def test_self_imitation_ignores_held_presses_and_unpaid_rows():
     G[:] = 0.0
     ag.train_step((x, a, r, f, G, np.zeros_like(h)))
     assert ag.stats["sil_pos"] == 0.0 and ag.stats["sil"] == 0.0
+
+
+def test_habituation_pays_a_scene_less_each_time_it_is_reached_and_a_new_scene_in_full():
+    import squirrel as drv
+    fr = drv.Frontier(2.0)
+    a, b = np.eye(64)[0], np.eye(64)[1]
+    pays = [fr.pay(a) for _ in range(5)]
+    assert pays[0] == 1.0 and all(x > y for x, y in zip(pays[1:], pays[2:])) and abs(pays[1] - 1 / np.sqrt(1.5)) < 1e-6
+    assert fr.pay(b) == 1.0 and fr.pay(a * 0.999 + b * 0.01) < 1.0
+    fr2 = drv.Frontier(1.0)
+    assert min(fr2.pay(a) for _ in range(500)) == 0.1
+    assert fr.report()["scenes"] == 2

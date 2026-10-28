@@ -46,6 +46,28 @@ class Senses:
         return tok, lives, dark, self.sense.step(t, dark, lives, mt, first)
 
 
+class Frontier:
+    def __init__(self, k, floor=0.1, c=SCENE_C):
+        self.k, self.floor, self.c, self.sig, self.n, self.paid = float(k), float(floor), c, [], [], []
+
+    def pay(self, s):
+        s, v = np.asarray(s, np.float32), 1.0
+        d = 1 - np.stack(self.sig) @ s if self.sig else np.ones(1)
+        j = int(d.argmin())
+        if self.sig and d[j] <= self.c:
+            v = max(self.floor, 1.0 / float(np.sqrt(1.0 + self.n[j] / self.k)))
+            self.n[j] += 1
+        else:
+            self.sig.append(s)
+            self.n.append(1)
+        self.paid.append(v)
+        return v
+
+    def report(self):
+        out, self.paid = {"scenes": len(self.sig), "pay_mean": round(float(np.mean(self.paid)), 3) if self.paid else None, "top_counts": sorted(self.n)[-4:]}, []
+        return out
+
+
 def pads(act, n):
     out = np.zeros((n, 1 + len(BUTTONS)), np.int64)
     out[:, :1 + NB] = act
@@ -393,7 +415,7 @@ def offline(agent, run, updates, log_every=200, every=2000, keep=False):
     operate(agent, run, rng, "offline end")
 
 
-def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None, marks=(), log_every=60.0, rt=False, goals=None, keep_min=0.0, pub=None):
+def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None, marks=(), log_every=60.0, rt=False, goals=None, keep_min=0.0, pub=None, frontier=None):
     run = Path(run)
     t = agent.steps
     off = (agent.replay.t - agent.steps) if agent.learn else 0
@@ -408,7 +430,8 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
         restart = np.zeros(n, bool)
         for e in events:
             acc[e["kind"]] = acc.get(e["kind"], 0) + 1
-            v = -1.0 if e["kind"] == "death" else 1.0 if e["kind"] == "arrival" and e.get("paid") else 0.0
+            sig = e.pop("scene", None)
+            v = -1.0 if e["kind"] == "death" else (frontier.pay(sig) if frontier is not None and sig is not None else 1.0) if e["kind"] == "arrival" and e.get("paid") else 0.0
             acc["paid"] += int(bool(e.get("paid")))
             if e.get("gameover"):
                 restart[e["body"]] = True
@@ -484,6 +507,8 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
                 gd = agent.goal_dist()
                 row["goal_dist_mean"] = round(float(gd[goals.goal >= 0].mean()), 3) if (goals.goal >= 0).any() else None
             row |= {k: round(v, 4) for k, v in (agent.plan_stats | agent.nav_stats).items()} | {"depth_mean": round(float(agent.depth.mean()), 3)}
+            if frontier is not None:
+                row["frontier"] = frontier.report()
             if agent.learn and agent.online and pub is None:
                 row |= {k: round(v, 5) for k, v in agent.stats.items()} | {"action_effect_kl": effect(agent)}
             with open(run / "log.jsonl", "a") as fh:
@@ -539,6 +564,7 @@ def main():
     ap.add_argument("--stick", type=float, default=None, help="each tick, the previous pad is held with this probability instead of the actor's new sample (default: the checkpoint's)")
     ap.add_argument("--learn-device", default="", help="train in a separate process on this device while the play loop runs (shared replay; weights published every --pub-every s)")
     ap.add_argument("--pub-every", type=float, default=15.0)
+    ap.add_argument("--habit", type=float, default=0.0, help="habituation of the new-scene reward across lives: a paid arrival in a scene already reached n times pays max(0.1, 1/sqrt(1 + n/habit)); 0 = always 1")
     ap.add_argument("--nav", type=float, default=None, help="share of ticks on which the map navigator picks the press (the candidate press its progress critic predicts brings the body fastest toward the nearest remembered first-arrival state on its learned place map); 0 = the actor alone; also turns on the map's training (default: the checkpoint's)")
     ap.add_argument("--load-replay", type=int, default=1, help="when starting from a checkpoint, also load its saved replay (<stem>_replay.npz) if the body count matches")
     ap.add_argument("--mc", type=float, default=1.0, help="weight of the critic loss toward each remembered tick's exact discounted return of sensed rewards (credit along all of remembered time, gamma 0.997)")
@@ -617,7 +643,8 @@ def main():
     t0 = agent.steps
     stop = lambda t, wall: bool((a.hours and (t - t0) * a.envs / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60))
     try:
-        t = loop(env, agent, Senses(a.envs, dev), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt), goals=goals, keep_min=a.keep_min, log_every=a.log_every, pub=pub)
+        t = loop(env, agent, Senses(a.envs, dev), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt), goals=goals, keep_min=a.keep_min, log_every=a.log_every, pub=pub,
+                 frontier=Frontier(a.habit) if a.habit > 0 and not a.frozen else None)
     finally:
         if pub is not None:
             (run / "STOP_LEARN").touch()
