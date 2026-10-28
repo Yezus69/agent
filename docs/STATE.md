@@ -37,7 +37,7 @@ override. No learned policy has a recorded star. No frozen squirrel weights yet 
 - scripts/squirrel_watch.py: frozen lock-step reads from power-on of every new checkpoint during training (16-32 bodies x 3 game
   min in 40-180 s), scored by ladder.py (evaluator telemetry only, never reaches the agent), water share, button rates, sheets.
 
-## Results 10-28 (all instruments)
+## Results 10-28 (all instruments; fleets use separate port blocks since R165)
 
 - R160 BR: first credit card stopped at 3 min on an independent audit: the twin imitated pre-arrival play by selection
   (event-focused replay on true events; also in R159), and the old planner ranked by one noisy rollout.
@@ -48,21 +48,33 @@ override. No learned policy has a recorded star. No frozen squirrel weights yet 
 - R165 VN: honest search (outcome head) also equals the twin: remembered outcomes carry too little direction on the grounds,
   because from almost every grounds state the stored controllers wandered for minutes before entering (stored play: the first
   arrival after a game start came within 60 s in 64 of 385 starts).
-
 - R166 PP: deliberate practice from own experience (game restart every 3 game-min, 32 bodies per arm, own events written back
   and replayed with priority) separates the arms on the agent's own play for the first time: learner door passes 10.3 vs 1.7 per
   body-hour, own new-scene arrivals 1.22 vs 0.68 per body-hour; frozen castle 8/128 vs 3/256, door 18/128 vs 12/256 (learner
   sheet: bodies inside the castle within 0.9-1.3 min of power-on). One lineage per arm; the learner arm stopped at 20 of 45 min
   on a game boot failure after a port race (fixed in fleet.py: ports below the ephemeral range, boot retried).
 
+- R168 BR (Q3-squirrel-sil, stopped at 21 min): split learner, held presses (0.75) and death-cut credit ran as built (about 600
+  env steps/s, 3.1-3.4 updates/s at batch 32 vs R166's 430 and 4.4 at batch 16). A reviewer found three defects: arrival windows
+  spread over 60 s held the arrival in 8% of them, the twin imitated a tenth as many rows, and 75% of imitated presses were forced
+  repeats. Gradient surgery: successes carried about half of the actor's update.
+- R169 UP (Q3-squirrel-sil2, stopped at 15 min): with those fixed, live self-imitation still learns only from near-random
+  successes (about 3.5% of 3-minute practice lives reach the castle). Held-out check: the learner predicted presses of stored
+  successful approaches worse after 10 min (loss 1.88 -> 2.04) and got more random (stick entropy 1.59 -> 1.71); the twin's
+  practice arrivals fell to about 0.1/body-h, so arm separation came from the twin getting worse. Lesson: one random success says
+  the whole walk worked, not which press did; copying random successes mostly teaches randomness.
+
 ## Next
 
-- Q3-squirrel-sil (instrument, launched 10-28 midday, about 2 h of all three GPUs): the same two starts as R166 for 100 min with
-  the changes above, frozen reads of every 5-minute checkpoint against the twin. Stops early for broken instruments at 5 min, and
-  at 35 min if the learner's frozen castle entries are not above its start's. Q3-squirrel-practice2 is superseded by it.
+- Q3-squirrel-clone (instrument, launched 11:34): phase A, 4000 offline updates of self-imitation restricted to the stored own
+  play's successful rows (about 2,400 castle entries in 740 body-h, 4x the current policy's rate; R159 differed: weights over all
+  rows and a leaky twin); phase B, 40 live practice minutes from that start. Frozen 48-body reads of every checkpoint.
+- Read-time noise: one 32-48 body read moves by 1-3 bodies by chance at 2-6% rates; pool checkpoints before reading a trend.
+- Throughput ceiling with the split learner: each 4090 runs one arm's DINOv3 (18 ms per 32 frames) and its learner, so play is
+  about 600 env steps/s and the learner about 3 updates/s at batch 32 (176 ms each, launch-bound). Next lever: CUDA graphs or
+  torch.compile for the update, and a held/decide bit the actor learns instead of a fixed hold probability.
 - After castle entry is reliable: Bob-omb Battlefield entries are already paid by the same arrival sense (stored own play has 208
   castle-to-BoB level changes in 322 body-h, R038). Inside the course the next drives need senses that do not exist yet: the star
   counter reader is false on all 554 own rises (R038) and coins need a fresh head (like R041's lives head).
-- Known adapter race: game ports are picked without a cross-process lock; fleets now use separate port blocks (fleet.py).
 - Tools: squirrel_watch.py (--stick for every read), squirrel_sheet.py, ladder.py. Baselines: squirrel_parent_s, squirrel_birth_s,
   squirrel_imitate_s.

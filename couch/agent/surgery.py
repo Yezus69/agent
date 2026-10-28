@@ -124,13 +124,21 @@ def surgery(ag, stores, rng, B=16, T=64, Tc=640, Bc=48, horizons=(1, 5, 10, 20, 
         lags, credit, label, gap = (1, 5, 20, 80, 150, 300, 450, 600), {"arrival": {}, "death": {}}, {"arrival": {}, "death": {}}, {"arrival": {}, "death": {}}
         x, a, r, f, G = before_events(stores, rng, Bc, Tc)
         e = Tc - 2
-        vals, q90 = [], []
+        vals, q90, dgoal = [], [], []
         for k in range(0, len(x), 8):
             h, z, _, _ = states(ag, x[k:k + 8], a[k:k + 8], f[k:k + 8])
             with ag.amp():
                 vals.append(ag.value(torch.cat([h, z], -1)).float().cpu().numpy())
                 q90.append(ag.twohot.quantile(ag.outcome(torch.cat([h, z], -1)), 0.9).float().cpu().numpy())
+                if len(ag.goal_f):
+                    fe = torch.cat([h, z], -1)
+                    dgoal.append(ag.toward(fe.flatten(0, 1))[1].reshape(fe.shape[:2]).cpu().numpy())
         vals, q90 = np.concatenate(vals), np.concatenate(q90)
+        if dgoal:
+            dgoal = np.concatenate(dgoal)
+            rows = [b for b in np.flatnonzero(r[:, e] > 0) if not f[b, e - 600:e + 1].any()]
+            out["map_dist_by_lag"] = {lag: round(float(dgoal[rows, e - lag].mean()), 2) for lag in lags} if rows else None
+            out["map_dist_spearman_lag"] = spearman(np.concatenate([dgoal[b, e - 600:e - 1] for b in rows]), np.tile(np.arange(600, 1, -1), len(rows))) if rows else None
         outq = {"arrival": {}, "death": {}}
         for kind, sign in (("arrival", 1), ("death", -1)):
             rows = np.flatnonzero(np.sign(r[:, e]) == sign)
