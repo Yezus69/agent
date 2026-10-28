@@ -28,18 +28,27 @@ def spearman(a, b):
     return round(float(np.corrcoef(ra, rb)[0, 1]), 4) if len(a) > 2 else None
 
 
+def before_events(stores, rng, B, T):
+    out = []
+    while len(out) < B:
+        j, row, i = stores.hev[int(rng.integers(len(stores.hev)))]
+        if row - T + 2 >= 0 and row + 2 <= stores.items[j]["R"]:
+            out.append(stores.seq(j, row - T + 2, i, T))
+    return tuple(np.stack([o[k] for o in out]) for k in range(5))
+
+
 @torch.no_grad()
-def surgery(ag, stores, rng, B=16, T=64, Tc=420, horizons=(1, 5, 10, 20, 30)):
+def surgery(ag, stores, rng, B=16, T=64, Tc=640, Bc=48, horizons=(1, 5, 10, 20, 30)):
     out, acts = {}, {}
     hooks = [m[5].register_forward_hook(lambda mod, i, o, k=k: acts.__setitem__(k, o.detach())) for k, m in (("rew", ag.rew), ("critic", ag.critic.net), ("actor", ag.actor.net))]
     try:
-        x, a, r, f = stores.sample(rng, B, T, held=True, focus=0.0)
+        x, a, r, f, _ = stores.sample(rng, B, T, held=True, focus=0.0)
         h, z, post, prior = states(ag, x, a, f)
         feat = torch.cat([h, z], -1)
         g0, m0 = torch.zeros_like(feat), torch.zeros(feat.shape[:-1], device=ag.dev)
         with ag.amp():
             e = ag.enc(torch.as_tensor(x, device=ag.dev))
-            v = ag.twohot.mean(ag.critic(feat, g0, m0))
+            v = ag.value(feat, g0, m0)
             ag.rew(feat)
             logits = ag.actor(feat, g0, m0)
         used = (post.mean((0, 1)) > 0.01).sum(-1).float()
@@ -104,7 +113,7 @@ def surgery(ag, stores, rng, B=16, T=64, Tc=420, horizons=(1, 5, 10, 20, 30)):
         with ag.amp():
             start = float(ag.dist(s0, sg).float().mean())
         out["goal_following"] = {"dist_start": round(start, 3), "dist_end_goal": round(ends["goal"], 3), "dist_end_no_goal": round(ends["no_goal"], 3)}
-        x, a, r, f = stores.sample(rng, B, T, held=True, focus=1.0)
+        x, a, r, f, _ = stores.sample(rng, B, T, held=True, focus=1.0)
         h, z, _, _ = states(ag, x, a, f)
         with ag.amp():
             pr = ag.twohot.mean(ag.rew(torch.cat([h, z], -1))).float().cpu().numpy()
@@ -112,18 +121,29 @@ def surgery(ag, stores, rng, B=16, T=64, Tc=420, horizons=(1, 5, 10, 20, 30)):
         out["reward"] = {"death_auc": auc(-pr[r < 0], -neg), "arrival_auc": auc(pr[r > 0], neg), "deaths": int((r < 0).sum()), "arrivals": int((r > 0).sum()),
                          "pred_death_mean": round(float(pr[r < 0].mean()), 4) if (r < 0).any() else None, "pred_arrival_mean": round(float(pr[r > 0].mean()), 4) if (r > 0).any() else None,
                          "pred_other_mean": round(float(neg.mean()), 5)}
-        lags, credit = (0, 5, 20, 80, 150, 300), {"arrival": {}, "death": {}}
-        x, a, r, f = stores.sample(rng, B, Tc, held=True, focus=1.0)
-        h, z, _, _ = states(ag, x, a, f)
-        fe = torch.cat([h, z], -1)
-        with ag.amp():
-            vals = ag.twohot.mean(ag.critic(fe, torch.zeros_like(fe), torch.zeros(fe.shape[:-1], device=ag.dev))).float().cpu().numpy()
+        lags, credit, label, gap = (1, 5, 20, 80, 150, 300, 450, 600), {"arrival": {}, "death": {}}, {"arrival": {}, "death": {}}, {"arrival": {}, "death": {}}
+        x, a, r, f, G = before_events(stores, rng, Bc, Tc)
+        e = Tc - 2
+        vals = []
+        for k in range(0, len(x), 8):
+            h, z, _, _ = states(ag, x[k:k + 8], a[k:k + 8], f[k:k + 8])
+            with ag.amp():
+                vals.append(ag.value(torch.cat([h, z], -1)).float().cpu().numpy())
+        vals = np.concatenate(vals)
         for kind, sign in (("arrival", 1), ("death", -1)):
+            rows = np.flatnonzero(np.sign(r[:, e]) == sign)
             for lag in lags:
-                vs = [vals[b, t - lag] for b, t in zip(*np.nonzero(np.sign(r) == sign)) if t - lag >= 8 and not f[b, t - lag:t + 1].any()]
-                credit[kind][lag] = round(float(np.mean(vs)), 4) if vs else None
-        credit["random"] = round(float(vals[:, 8:].mean()), 4)
-        out["credit_value_by_lag"] = credit
+                keep = [b for b in rows if not f[b, e - lag:e + 1].any()]
+                credit[kind][lag] = round(float(vals[keep, e - lag].mean()), 4) if keep else None
+                label[kind][lag] = round(float(np.nanmean(G[keep, e - lag])), 4) if keep else None
+                gap[kind][lag] = round(float(np.nanmean(G[keep, e - lag] - vals[keep, e - lag])), 4) if keep else None
+            credit[kind]["n"] = len(rows)
+        xr, ar, rr, fr, Gr = stores.sample(rng, 16, T, held=True, focus=0.0)
+        h, z, _, _ = states(ag, xr, ar, fr)
+        with ag.amp():
+            vr = ag.value(torch.cat([h, z], -1)).float().cpu().numpy()[:, 8:]
+        credit["random"], label["random"] = round(float(vr.mean()), 4), round(float(np.nanmean(Gr[:, 8:])), 4)
+        out["credit_value_by_lag"], out["return_label_by_lag"], out["advantage_by_lag"] = credit, label, gap
     finally:
         for hk in hooks:
             hk.remove()

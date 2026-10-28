@@ -45,7 +45,7 @@ def p_good(ag, rng):
 
 
 def learn_toy(shuffle=False, updates=2500, blind=False, seed=3, dev=DEV):
-    ag = Squirrel(4, dev, seed=seed, shuffle=shuffle, cap=4096, batch=16, seq=32)
+    ag = Squirrel(4, dev, seed=seed, shuffle=shuffle, cap=4096, batch=16, seq=32, awr=0.0 if blind else 1.0)
     for g in ag.opt["actor"].param_groups:
         g["lr"] = 3e-4
     if blind:
@@ -251,8 +251,8 @@ def test_surgery_reads_held_out_rows_of_a_real_store(tmp_path):
         assert not st.items[j]["heldmask"][i]
         j, s, i = st.pick(rng, 64, held=True)
         assert st.items[j]["heldmask"][i]
-    x, a, r, f = st.sample(rng, 8, 64, focus=1.0)
-    assert (r != 0).any(axis=1).all()
+    x, a, r, f, G = st.sample(rng, 8, 64, focus=1.0)
+    assert (r != 0).any(axis=1).all() and G.shape == r.shape
     ag = Squirrel(2, DEV, seed=0, cap=200)
     rep = surgery(ag, st, rng)
     print(rep)
@@ -296,3 +296,27 @@ def test_live_loop_with_goal_memory_runs_end_to_end(tmp_path):
     assert goals.stats["added"] == 1 and goals.lib[-1]["src"] == "live" and goals.lib[-1]["depth"] == 1
     assert goals.depth[0] == 1 and goals.depth[1] == 0
     assert (ag.gmask[:1] == 1).all() or not any(e["depth"] == 2 for e in goals.lib)
+
+
+def test_exact_returns_live_equal_offline_and_stop_at_a_restart():
+    rng = np.random.default_rng(0)
+    R, n = 3000, 3
+    r = np.zeros((R, n), np.float32)
+    f = np.zeros((R, n), bool)
+    f[0] = True
+    f[1700, 1] = True
+    for t, i, v in ((400, 0, 1.0), (1650, 1, 1.0), (1701, 1, -1.0), (2900, 2, 1.0), (300, 2, -1.0)):
+        r[t, i] = v
+    G = sq.mc_returns(r, f, tail=200)
+    assert G[399, 0] == 1.0 and abs(G[0, 0] - sq.GAMMA ** 399) < 1e-5 and G[400, 0] == 0.0
+    assert abs(G[1600, 1] - sq.GAMMA ** 49) < 1e-5 and G[1699, 1] == 0.0 and G[1700, 1] == -1.0
+    assert np.isnan(G[R - 100]).all() and np.isfinite(G[: R - 201]).all()
+    rp = Replay((R + 10) * n, n)
+    for t in range(R):
+        rp.add(np.zeros((n, *GRID, K), np.int8), np.zeros((n, 1 + NB), np.uint8), np.zeros(n, np.float32), f[t])
+    for t, i in zip(*np.nonzero(r)):
+        assert rp.reward(int(t), int(i), float(r[t, i]))
+    ok = np.isfinite(G)
+    assert np.abs(rp.G[:R][ok] - G[ok]).max() < 1e-4
+    x, a, rr, ff, GG = rp.sample(rng, 64, 32)
+    assert np.isnan(GG).any() and np.isfinite(GG).any()

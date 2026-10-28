@@ -116,7 +116,7 @@ class Trace:
             f = torch.cat([h, z], -1)
             g0, m0 = torch.zeros_like(f), torch.zeros(len(f), device=f.device)
             p, b = policy(a.actor(f, g0, m0))
-            r, v = a.twohot.mean(a.rew(f)), a.twohot.mean(a.critic(f, g0, m0))
+            r, v = a.twohot.mean(a.rew(f)), a.value(f, g0, m0)
         return {"stick": p[0].float().cpu().numpy().round(4).tolist(), "buttons": b[0].float().cpu().numpy().round(4).tolist(), "reward_pred": round(float(r[0]), 4), "value": round(float(v[0]), 4)}
 
     def tick(self, t, frames, act):
@@ -175,7 +175,7 @@ class Goals:
     def feats(self, e):
         if e["src"] == "store":
             j, s, row, i = e["ref"]
-            x, a, _, f = self.stores.seq(j, s, i, row - s + 1)
+            x, a, _, f, _ = self.stores.seq(j, s, i, row - s + 1)
         else:
             rp, (s, row, i) = self.ag.replay, e["ref"]
             if not (rp.t - rp.c <= s and row < rp.t):
@@ -257,7 +257,7 @@ class Goals:
 
 @torch.no_grad()
 def effect(agent, k=512):
-    x, a, r, f = agent.batch()
+    x, a, r, f = agent.batch()[:4]
     with agent.amp():
         h, z, _, _ = agent.observe_seq(torch.as_tensor(x[:4], device=agent.dev), onehot(torch.as_tensor(a[:4], device=agent.dev)), torch.as_tensor(f[:4], device=agent.dev))
         h, z = h[:, :-1].flatten(0, 1)[:k], z[:, :-1].flatten(0, 1)[:k]
@@ -277,7 +277,7 @@ def operate(agent, run, rng, tag):
     return rep
 
 
-def offline(agent, run, updates, log_every=200, every=2000):
+def offline(agent, run, updates, log_every=200, every=2000, keep=False):
     t0, last, rng = time.time(), time.time(), np.random.default_rng(12345)
     operate(agent, run, rng, "offline 0")
     for u in range(updates):
@@ -294,18 +294,20 @@ def offline(agent, run, updates, log_every=200, every=2000):
         if (u + 1) % every == 0:
             operate(agent, run, rng, f"offline {u + 1}")
             agent.save(Path(run) / "parent.pt")
+            if keep:
+                agent.save(Path(run) / f"ckpt_u{agent.updates}.pt")
         if (Path(run) / "STOP").exists():
             break
     operate(agent, run, rng, "offline end")
 
 
-def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None, marks=(), log_every=60.0, rt=False, goals=None):
+def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None, marks=(), log_every=60.0, rt=False, goals=None, keep_min=0.0):
     run = Path(run)
     t = agent.steps
     off = (agent.replay.t - agent.steps) if agent.learn else 0
     frames = env.step(pads(np.tile(np.array([12] + [0] * NB, np.uint8), (n, 1)), n))
     t_wall, t_log, last = time.time(), time.time(), {"t": t, "u": agent.updates, "time": time.time()}
-    t_op, rng_op = time.time(), np.random.default_rng(54321)
+    t_op, rng_op, t_keep = time.time(), np.random.default_rng(54321), time.time()
     fresh = lambda: {"death": 0, "arrival": 0, "paid": 0, "unread": 0, "gameover": 0, "written": 0, "late": 0, "press": np.zeros(NB), "ticks": 0, "lat": [], "age": [], "stick": np.zeros(STICK)}
     acc = fresh()
     while not stop(t, time.time() - t_wall):
@@ -384,6 +386,9 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
         if agent.learn and agent.stores is not None and time.time() - t_op >= 300:
             operate(agent, run, rng_op, f"online tick {t}")
             t_op = time.time()
+        if agent.learn and keep_min and time.time() - t_keep >= keep_min * 60:
+            agent.save(run / f"ckpt_u{agent.updates}.pt")
+            t_keep = time.time()
         if (run / "STOP").exists():
             break
     return t
@@ -403,7 +408,7 @@ def main():
     ap.add_argument("--stores", default="", help="comma-separated stores; default: every store in CLEAN_STORES.json")
     ap.add_argument("--old", type=float, default=0.5, help="share of each online batch drawn from the stored own play")
     ap.add_argument("--shuffle", type=int, default=0, help="the shuffled-reward twin: reward targets and imagined rewards permuted within each batch")
-    ap.add_argument("--beta", type=float, default=0.02, help="curiosity weight (ensemble disagreement, normalised to mean 1) against -1 per life lost and +1 per new scene")
+    ap.add_argument("--beta", type=float, default=0.05, help="curiosity weight: its normalised advantage (ensemble disagreement, own critic and scale) is added at this weight to the outcome advantage (-1 per life lost, +1 per new scene)")
     ap.add_argument("--ratio", type=float, default=64.0, help="replayed online steps per online environment step")
     ap.add_argument("--cap", type=int, default=600_000)
     ap.add_argument("--size", default="S")
@@ -419,13 +424,17 @@ def main():
     ap.add_argument("--plan", type=int, default=32, help="candidate futures imagined per body per tick; the best first press is taken (1 = act from the actor alone)")
     ap.add_argument("--plan-h", type=int, default=10)
     ap.add_argument("--explore", type=float, default=0.2, help="share of ticks that take the actor's own sample instead of the plan's best")
-    ap.add_argument("--awr", type=float, default=1.0, help="weight of self-imitation: presses on remembered trajectories weighted by exp(advantage of their real 40 s returns)")
-    ap.add_argument("--offline-beta", type=float, default=-0.02, help="curiosity weight while dreaming offline; negative = pessimism toward the model.s blind spots")
-    ap.add_argument("--long", type=int, default=400, help="every other update the critic also learns near-Monte-Carlo returns (lambda 0.98) along 4 real trajectories of this many ticks (0 = off): credit 40 s back")
-    ap.add_argument("--repval", type=float, default=0.3, help="weight of the critic loss on real replayed trajectories (lambda-returns from the real sensed rewards): credit back along remembered time")
+    ap.add_argument("--awr", type=float, default=1.0, help="weight of self-imitation: every remembered press weighted by exp((its real discounted return - the critic's value) / (tau * running std))")
+    ap.add_argument("--tau", type=float, default=1.0, help="self-imitation temperature in units of the running std of the real advantages")
+    ap.add_argument("--mc", type=float, default=1.0, help="weight of the critic loss toward each remembered tick's exact discounted return of sensed rewards (credit along all of remembered time, gamma 0.997)")
+    ap.add_argument("--lr", type=float, default=1e-4, help="actor and critic learning rate")
+    ap.add_argument("--offline-beta", type=float, default=0.0, help="curiosity weight (on its normalised advantage) while learning offline from stored play")
+    ap.add_argument("--fresh-heads", type=int, default=0, help="with --init: re-initialise the reward head, critic and actor (the world model is kept), so the arm learns them only from its own targets")
+    ap.add_argument("--keep", type=int, default=0, help="keep a checkpoint ckpt_u<updates>.pt at every surgery point (for frozen gameplay reads during training)")
+    ap.add_argument("--keep-min", type=float, default=0.0, help="live play: keep a checkpoint ckpt_u<updates>.pt every this many wall minutes")
     ap.add_argument("--kappa", type=float, default=0.05, help="planner penalty per unit of normalised world-model disagreement (pessimism toward imagined futures the model is unsure of)")
     ap.add_argument("--contrast", type=float, default=1.0, help="weight of the own-command loss: imagined futures under the executed pads must beat swapped pads")
-    ap.add_argument("--goal-p", type=float, default=0.5, help="share of imagined starts given a hindsight goal (a state the same play reached 4-48 ticks later)")
+    ap.add_argument("--goal-p", type=float, default=0.25, help="share of imagined starts given a hindsight goal (a state the same play reached 4-48 ticks later)")
     ap.add_argument("--goals", type=int, default=1, help="real play pursues remembered arrival states one scene deeper than the body's own life so far")
     ap.add_argument("--labels", default="", help="the own-sense label cache of the stores (default <run>/../labels)")
     ap.add_argument("--init", default="", help="initialise matching weights from this checkpoint (e.g. a world model pretrained by an earlier card), non-strict")
@@ -440,24 +449,25 @@ def main():
     own = run / "learner.pt"
     src = str(own) if a.resume and own.exists() and not a.frozen else a.ckpt
     agent = load(src, a.envs, dev, learn=not a.frozen, seed=a.seed, shuffle=bool(a.shuffle), beta=a.beta, ratio=a.ratio, cap=a.cap, size=a.size, old=a.old, batch=a.batch,
-                 plan=a.plan, plan_h=a.plan_h, explore=a.explore, contrast=a.contrast, goal_p=a.goal_p, kappa=a.kappa, repval=a.repval, long=a.long, awr=a.awr)
+                 plan=a.plan, plan_h=a.plan_h, explore=a.explore, contrast=a.contrast, goal_p=a.goal_p, kappa=a.kappa, mc=a.mc, awr=a.awr, tau=a.tau, lr=a.lr)
     if a.init and not src:
         sd = torch.load(a.init, map_location=dev, weights_only=False)["model"]
         own_sd = agent.state_dict()
         keep = {k: v for k, v in sd.items() if k in own_sd and own_sd[k].shape == v.shape}
         agent.load_state_dict(keep, strict=False)
-        print(json.dumps({"init": a.init, "loaded": len(keep), "skipped": sorted(set(own_sd) - set(keep))[:40]}), flush=True)
+        agent.steps, agent.updates = 0, 0
+        if a.fresh_heads:
+            agent.fresh_heads(a.seed)
+        print(json.dumps({"init": a.init, "loaded": len(keep), "skipped": sorted(set(own_sd) - set(keep))[:40], "fresh_heads": a.fresh_heads}), flush=True)
     json.dump(vars(a) | {"source": src, "params": sum(p.numel() for p in agent.parameters()), "steps0": agent.steps, "updates0": agent.updates}, open(run / "config.json", "a"), indent=1)
     if not a.frozen and (a.offline or a.old > 0):
         stores = [s for s in a.stores.split(",") if s] or [str(Path("/home/yezus/agent") / x["store"]) for x in json.load(open(CLEAN))["clean"]]
         agent.stores = Stores(stores, Path(a.labels or run.parent / "labels"), log=lambda s: (print(s, flush=True), open(run / "stores.jsonl", "a").write(s + "\n")), focus=a.focus)
         agent.stores.start(a.seed, agent.T, workers=12)
-        if agent.long:
-            agent.stores.start(a.seed + 1, agent.long, workers=8, depth=64, focus=0.75)
     if not a.frozen and a.offline and not (a.resume and own.exists()):
         agent.save(run / "birth.pt")
         agent.beta = a.offline_beta
-        offline(agent, run, a.offline, every=a.surgery_every)
+        offline(agent, run, a.offline, every=a.surgery_every, keep=bool(a.keep))
         agent.beta = a.beta
         agent.save(run / "parent.pt")
     if a.hours <= 0 and a.minutes <= 0:
@@ -480,7 +490,7 @@ def main():
     t0 = agent.steps
     stop = lambda t, wall: bool((a.hours and (t - t0) * a.envs / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60))
     try:
-        t = loop(env, agent, Senses(a.envs, dev), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt), goals=goals)
+        t = loop(env, agent, Senses(a.envs, dev), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt), goals=goals, keep_min=a.keep_min)
     finally:
         telem.flush()
         if archive is not None:

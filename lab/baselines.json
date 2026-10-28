@@ -70,5 +70,13 @@
     "measured": "untrained; no read yet",
     "compliance": "no learning",
     "added": "2026-10-27"
+  },
+  "squirrel_imitate_s": {
+    "path": "runs/lab/Q3-squirrel-imitate/20261027-221409/learn/parent.pt",
+    "sha256": "318ae7860d7b72fcf6fdfdd6a6ad348baba7c41a8e526a782af8e98dddeda9c7",
+    "what": "Squirrel S after the credit card (14000 updates) plus 4000 offline updates of self-imitation with lambda-0.98 credit (couch/agent/squirrel.py at 59dbc5a): the world model's longest-trained state; its actor is close to plain imitation of the stored controllers",
+    "measured": "R159: real time from power-on, 8 bodies x 10 min, seed 9001: within 3000 units of the door 7/8, door stage 2/8, castle 0/8, mostly swimming in the moat",
+    "compliance": "own stored play only (13 clean stores), own-sense rewards, no telemetry",
+    "added": "2026-10-28"
   }
 }
