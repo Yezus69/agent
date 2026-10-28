@@ -2,7 +2,7 @@
 
 Read AGENTS.md and lab/QUESTION.md. Q3 remains proposed (unratified); only instrument cards run without the owner's
 override. No learned policy has a recorded star. R174: 97 minutes of own practice took frozen castle entries from power-on
-from 1 to 16-22 of 48 (lock-step); the real-time read is Q3-squirrel-rt.
+from 1 to 16-22 of 48; R175: in real time (H5, p99 28 ms) castle 11/24 vs 2/24 start, painting room 5, Bob-omb Battlefield 1.
 
 ## Owner request (10-27 evening, restated 10-28 morning and again 10-28 at 10:00)
 
@@ -67,6 +67,8 @@ from 1 to 16-22 of 48 (lock-step); the real-time read is Q3-squirrel-rt.
 - R174 SP [instrument] (Q3-squirrel-practice3): R170's lineage practised 80 more minutes (restart every 3 game-min, self-
   imitation of fresh decisions that beat the critic, half of each batch from stored own play): frozen castle before death learner
   1 -> 16-22 of 48 (last four 78/192), twin 0/192; own arrivals 0.6 -> 10.4 per body-h. Weights: practice3 learn/learner.pt.
+- Q3-squirrel-practice4 (launched 14:33, ends about 16:10): the same lineage with 5-minute lives for the painting room and BoB;
+  48-body reads of 5 game-minutes every 5 minutes against the twin. About half of bodies still end in the moat.
 - D028 (owner, 13:05): no toy or synthetic learning tests; judge learning only on SM64. Toy tests removed; charter entry waits
   for his yes in a regular message. He also asked to free disk: the delete list waits for his override naming the paths.
 - Read-time noise: one 48-body read moves by 1-3 bodies by chance at 2-6% rates; pool checkpoints before reading a trend.
