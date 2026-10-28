@@ -69,7 +69,10 @@ from 1 to 16-22 of 48; R175: in real time (H5, p99 28 ms) castle 11/24 vs 2/24 s
   1 -> 16-22 of 48 (last four 78/192), twin 0/192; own arrivals 0.6 -> 10.4 per body-h. Weights: practice3 learn/learner.pt.
 - R176 SP [instrument] (practice4, 5-minute lives): painting room 7 -> 18-28 of 48, castle 23 -> 28-35, Bob-omb Battlefield
   1-3 of 48 per read from about 40 minutes; own arrivals 6.6 -> 12.1 per body-h; twin flat. Moat still about 40% of grounds time.
-- Q3-squirrel-practice5 (launched 16:08, ends about 18:00): 6-minute lives for the painting jump; 48-body 6-minute reads.
+- R177 VN (practice5, 6-minute lives): best reach ever (castle 39/48, painting room 27/48 within 6 game-min) but course
+  entries flat (0-4 per read): the new-scene sense was farmed (1.6 paid castle arrivals per life between lobby and courtyard).
+- Q3-squirrel-practice6 (launched 18:07, ends about 19:55): scene snapshots every 2 s (repeat courtyard pays stopped; lobby
+  still pays about twice per life). Habituation across lives is built and off by default (--habit) for the next card.
 - D028 (owner, 13:05): no toy or synthetic learning tests; judge learning only on SM64. Toy tests removed; charter entry waits
   for his yes in a regular message. He also asked to free disk: the delete list waits for his override naming the paths.
 - Read-time noise: one 48-body read moves by 1-3 bodies by chance at 2-6% rates; pool checkpoints before reading a trend.
