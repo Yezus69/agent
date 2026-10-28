@@ -1,0 +1,567 @@
+import copy
+import json
+import math
+import os
+import queue
+import threading
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+GRID, K = (15, 20), 64
+STICK, NB = 25, 7
+NA = STICK + NB
+BUTTONS7 = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN")
+BINS = 255
+SIZES = {"S": dict(deter=512, units=512, c1=128, c2=256), "M": dict(deter=1024, units=768, c1=192, c2=384)}
+SCENE_C = 0.1252
+
+
+def symlog(x):
+    return torch.sign(x) * torch.log1p(x.abs())
+
+
+def symexp(x):
+    return torch.sign(x) * torch.expm1(x.abs())
+
+
+class TwoHot(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("bins", torch.linspace(-20.0, 20.0, BINS))
+
+    def mean(self, logits):
+        return symexp((logits.float().softmax(-1) * self.bins).sum(-1))
+
+    def loss(self, logits, x):
+        x = symlog(x.float()).clamp(-20.0, 20.0)
+        i = torch.bucketize(x, self.bins).clamp(1, BINS - 1)
+        lo, hi = self.bins[i - 1], self.bins[i]
+        w = ((x - lo) / (hi - lo)).clamp(0.0, 1.0)
+        t = torch.zeros(*x.shape, BINS, device=x.device)
+        t.scatter_(-1, (i - 1).unsqueeze(-1), (1 - w).unsqueeze(-1))
+        t.scatter_add_(-1, i.unsqueeze(-1), w.unsqueeze(-1))
+        return -(t * logits.float().log_softmax(-1)).sum(-1)
+
+
+def mlp(i, o, h, n=2, zero=False):
+    layers = []
+    for _ in range(n):
+        layers += [nn.Linear(i, h, bias=False), nn.LayerNorm(h), nn.SiLU()]
+        i = h
+    out = nn.Linear(i, o)
+    if zero:
+        nn.init.zeros_(out.weight)
+        nn.init.zeros_(out.bias)
+    return nn.Sequential(*layers, out)
+
+
+class ChNorm(nn.Module):
+    def __init__(self, c):
+        super().__init__()
+        self.ln = nn.LayerNorm(c)
+
+    def forward(self, x):
+        return self.ln(x.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+
+
+def block(i, o, k, s=1, p=0):
+    return [nn.Conv2d(i, o, k, s, p, bias=False), ChNorm(o), nn.SiLU()]
+
+
+def tokens(x):
+    return x.float() / 127.0
+
+
+class Encoder(nn.Module):
+    def __init__(self, c1, c2):
+        super().__init__()
+        self.net = nn.Sequential(*block(K, c1, 3, 1, 1), *block(c1, c1, 3, 1, 1), *block(c1, c2, 5, 5))
+        self.out = c2 * (GRID[0] // 5) * (GRID[1] // 5)
+
+    def forward(self, x):
+        s = x.shape[:-3]
+        x = tokens(x).reshape(-1, *GRID, K).permute(0, 3, 1, 2)
+        return self.net(x).flatten(1).reshape(*s, self.out)
+
+
+class Decoder(nn.Module):
+    def __init__(self, feat, c1, c2):
+        super().__init__()
+        self.c2, self.lin = c2, nn.Linear(feat, c2 * (GRID[0] // 5) * (GRID[1] // 5))
+        self.net = nn.Sequential(ChNorm(c2), nn.SiLU(), nn.ConvTranspose2d(c2, c1, 5, 5, bias=False), ChNorm(c1), nn.SiLU(), *block(c1, c1, 3, 1, 1), nn.Conv2d(c1, K, 1))
+
+    def forward(self, f):
+        s = f.shape[:-1]
+        x = self.lin(f.reshape(-1, f.shape[-1])).reshape(-1, self.c2, GRID[0] // 5, GRID[1] // 5)
+        return self.net(x).permute(0, 2, 3, 1).reshape(*s, *GRID, K)
+
+
+class RSSM(nn.Module):
+    def __init__(self, embed, deter, units, stoch=32, classes=32):
+        super().__init__()
+        self.deter, self.stoch, self.classes = deter, stoch, classes
+        z = stoch * classes
+        self.inp = nn.Sequential(nn.Linear(z + NA, units, bias=False), nn.LayerNorm(units), nn.SiLU())
+        self.gru = nn.Linear(units + deter, 3 * deter, bias=False)
+        self.norm = nn.LayerNorm(3 * deter)
+        self.prior_net = nn.Sequential(nn.Linear(deter, units, bias=False), nn.LayerNorm(units), nn.SiLU(), nn.Linear(units, z))
+        self.post_net = nn.Sequential(nn.Linear(deter + embed, units, bias=False), nn.LayerNorm(units), nn.SiLU(), nn.Linear(units, z))
+
+    def probs(self, logits):
+        p = logits.float().reshape(*logits.shape[:-1], self.stoch, self.classes).softmax(-1)
+        return 0.99 * p + 0.01 / self.classes
+
+    def sample(self, p):
+        i = torch.multinomial(p.reshape(-1, self.classes), 1).squeeze(-1)
+        one = F.one_hot(i, self.classes).float().reshape(p.shape)
+        return (one + p - p.detach()).flatten(-2)
+
+    def step(self, h, z, a):
+        r, c, u = self.norm(self.gru(torch.cat([self.inp(torch.cat([z, a], -1)), h], -1))).float().chunk(3, -1)
+        r, u = torch.sigmoid(r), torch.sigmoid(u - 1.0)
+        return u * torch.tanh(r * c) + (1 - u) * h.float()
+
+    def prior(self, h):
+        return self.probs(self.prior_net(h))
+
+    def post(self, h, e):
+        return self.probs(self.post_net(torch.cat([h, e], -1)))
+
+
+def kl(p, q):
+    return (p * (p.log() - q.log())).sum((-2, -1))
+
+
+class Ensemble(nn.Module):
+    def __init__(self, i, o, k=8, h=512):
+        super().__init__()
+
+        def w(a, b):
+            return nn.Parameter(torch.randn(k, a, b) / math.sqrt(a))
+        self.w1, self.w2, self.w3 = w(i, h), w(h, h), w(h, o)
+        self.b1, self.b2, self.b3 = (nn.Parameter(torch.zeros(k, 1, n)) for n in (h, h, o))
+
+    def forward(self, x):
+        x = x.reshape(1, -1, x.shape[-1])
+        x = F.silu(torch.baddbmm(self.b1, x.expand(len(self.w1), -1, -1), self.w1))
+        x = F.silu(torch.baddbmm(self.b2, x, self.w2))
+        return torch.baddbmm(self.b3, x, self.w3)
+
+    def disag(self, x, chunk=4096):
+        s, x = x.shape[:-1], x.reshape(-1, x.shape[-1])
+        return torch.cat([self(x[i:i + chunk]).float().var(0).mean(-1) for i in range(0, len(x), chunk)]).reshape(s)
+
+
+def onehot(a):
+    a = torch.as_tensor(a)
+    return torch.cat([F.one_hot(a[..., 0].long(), STICK).float(), a[..., 1:].float()], -1)
+
+
+def policy(logits):
+    p = 0.99 * logits[..., :STICK].float().softmax(-1) + 0.01 / STICK
+    b = 0.98 * torch.sigmoid(logits[..., STICK:].float()) + 0.01
+    return p, b
+
+
+def sample(logits):
+    p, b = policy(logits)
+    s = torch.multinomial(p.reshape(-1, STICK), 1).reshape(p.shape[:-1])
+    return torch.cat([s.unsqueeze(-1).float(), torch.bernoulli(b)], -1)
+
+
+def logp_ent(logits, a):
+    p, b = policy(logits)
+    s, bits = a[..., 0].long(), a[..., 1:]
+    lp = p.log().gather(-1, s.unsqueeze(-1)).squeeze(-1) + (bits * b.log() + (1 - bits) * (1 - b).log()).sum(-1)
+    ent = -(p * p.log()).sum(-1) - (b * b.log() + (1 - b) * (1 - b).log()).sum(-1)
+    return lp, ent
+
+
+def lambda_return(r, v, g, lam):
+    out, last = torch.zeros_like(r), v[-1]
+    for k in reversed(range(len(r))):
+        last = r[k] + g * ((1 - lam) * v[k + 1] + lam * last)
+        out[k] = last
+    return out
+
+
+class Replay:
+    def __init__(self, cap, n):
+        self.n, self.c, self.t = n, cap // n, 0
+        self.x = np.zeros((self.c, n, *GRID, K), np.int8)
+        self.a = np.zeros((self.c, n, 1 + NB), np.uint8)
+        self.r = np.zeros((self.c, n), np.float32)
+        self.f = np.zeros((self.c, n), bool)
+
+    def add(self, x, a, r, f):
+        k = self.t % self.c
+        self.x[k], self.a[k], self.r[k], self.f[k] = x, a, r, f
+        self.t += 1
+        return self.t - 1
+
+    def reward(self, row, i, v):
+        if self.t - self.c <= row < self.t:
+            self.r[row % self.c, i] += v
+            return True
+        return False
+
+    def ready(self, T):
+        return self.t >= T + 1
+
+    def sample(self, rng, B, T):
+        s = rng.integers(max(0, self.t - self.c), self.t - T + 1, B)
+        e = rng.integers(0, self.n, B)[:, None]
+        k = (s[:, None] + np.arange(T)) % self.c
+        return self.x[k, e], self.a[k, e], self.r[k, e], self.f[k, e]
+
+    def save(self, path):
+        np.savez(path, x=self.x, a=self.a, r=self.r, f=self.f, t=self.t)
+
+    def load(self, path):
+        with np.load(path) as z:
+            if z["x"].shape != self.x.shape:
+                raise ValueError(f"replay shape {z['x'].shape} != {self.x.shape}")
+            self.x[:], self.a[:], self.r[:], self.f[:], self.t = z["x"], z["a"], z["r"], z["f"], int(z["t"])
+
+
+def label(store, cache=None):
+    import senses
+    n, count, tick, flag, tok, dark = senses.store(store)
+    R = len(count)
+    r = np.zeros((R, n), np.float32)
+    ev = {"deaths": 0, "arrivals": 0, "paid": 0, "unread": 0}
+    for i in range(n):
+        es, _, _ = senses.own(count, flag, tok, i, SCENE_C, None, dark)
+        for e in es:
+            if e["end"] >= R:
+                continue
+            if e["kind"] == "death":
+                r[e["end"], i] -= 1.0
+                ev["deaths"] += 1
+            elif e["kind"] == "arrival":
+                ev["arrivals"] += 1
+                if e.get("paid"):
+                    r[e["end"], i] += 1.0
+                    ev["paid"] += 1
+            else:
+                ev["unread"] += 1
+    first = (flag & 1).astype(bool)
+    first[0] = True
+    if cache is not None:
+        np.savez(cache, r=r, first=first, **{k: np.int64(v) for k, v in ev.items()})
+    return r, first, ev
+
+
+class Stores:
+    ROW = GRID[0] * GRID[1] * K
+
+    def __init__(self, stores, cache_dir, log=print, focus=0.25, hold=5):
+        self.items, self.cache, self.q, self.focus, self.hold = [], Path(cache_dir), None, float(focus), int(hold)
+        self.cache.mkdir(parents=True, exist_ok=True)
+        for s in stores:
+            s = Path(s)
+            meta = json.load(open(s / "meta.json"))
+            n = meta["n"]
+            pad = np.fromfile(s / "pad.bin", np.int8)
+            flag = np.fromfile(s / "flag.bin", np.uint8)
+            R = min(len(pad) // (n * len(meta["factors"])), (s / "tok.bin").stat().st_size // (n * self.ROW), len(flag) // n)
+            c = self.cache / (str(s).strip("/").replace("/", "_") + ".npz")
+            if c.exists():
+                with np.load(c) as z:
+                    r, ev = z["r"], {k: int(z[k]) for k in ("deaths", "arrivals", "paid", "unread")}
+            else:
+                r, _, ev = label(s, c)
+            R = min(R, len(r))
+            pad = pad[:R * n * len(meta["factors"])].reshape(R, n, -1)
+            act = np.zeros((R, n, 1 + NB), np.uint8)
+            act[..., 0] = pad[..., 0]
+            act[..., 1:] = pad[..., 1:1 + NB] > 0
+            prev = np.zeros_like(act)
+            prev[1:] = act[:-1]
+            prev[0, :, 0] = 12
+            first = (flag[:R * n].reshape(R, n) & 3).astype(bool)
+            first[0] = True
+            j = len(self.items)
+            held = np.array([self.held(j, i) for i in range(n)])
+            ev_rows = np.argwhere(r[:R] != 0)
+            ev_rows = ev_rows[(ev_rows[:, 0] >= 8) & (ev_rows[:, 0] < R - 8)]
+            self.items.append({"store": str(s), "n": n, "R": R, "fd": os.open(s / "tok.bin", os.O_RDONLY), "prev": prev, "r": r[:R], "first": first, "heldmask": held,
+                               "events": ev_rows[~held[ev_rows[:, 1]]], "held_events": ev_rows[held[ev_rows[:, 1]]]})
+            log(json.dumps({"store": str(s), "bodies": n, "held_bodies": int(held.sum()), "rows": R, "body_hours": round(R * n / 36000, 1)} | ev))
+        w = np.array([it["R"] * (it["n"] - it["heldmask"].sum()) for it in self.items], float)
+        self.w = w / w.sum()
+        self.steps = int(w.sum())
+        self.ev = [(j, int(a), int(b)) for j, it in enumerate(self.items) for a, b in it["events"]]
+        self.hev = [(j, int(a), int(b)) for j, it in enumerate(self.items) for a, b in it["held_events"]]
+
+    def held(self, j, i):
+        return self.hold > 0 and (7 * j + i) % self.hold == 0
+
+    def seq(self, j, s, i, T):
+        it, out = self.items[j], np.empty((T, *GRID, K), np.int8)
+        for k in range(T):
+            out[k] = np.frombuffer(os.pread(it["fd"], self.ROW, ((s + k) * it["n"] + i) * self.ROW), np.int8).reshape(*GRID, K)
+        return out, it["prev"][s:s + T, i], it["r"][s:s + T, i], it["first"][s:s + T, i]
+
+    def pick(self, rng, T, held=False, focus=None):
+        focus = self.focus if focus is None else focus
+        evs = self.hev if held else self.ev
+        if evs and rng.random() < focus:
+            j, row, i = evs[int(rng.integers(len(evs)))]
+            s = int(np.clip(row - rng.integers(T // 4, T), 0, self.items[j]["R"] - T))
+            return j, s, i
+        while True:
+            j = int(rng.choice(len(self.items), p=self.w))
+            i = int(rng.integers(0, self.items[j]["n"]))
+            if bool(self.items[j]["heldmask"][i]) == held:
+                return j, int(rng.integers(0, self.items[j]["R"] - T)), i
+
+    def start(self, seed, T, workers=8, depth=512):
+        self.q, self.T = queue.Queue(depth), T
+
+        def work(k):
+            rng = np.random.default_rng([seed, k])
+            while True:
+                self.q.put(self.seq(*self.pick(rng, T), T))
+        for k in range(workers):
+            threading.Thread(target=work, args=(k,), daemon=True).start()
+
+    def sample(self, rng, B, T, held=False, focus=None):
+        live = self.q is not None and T == self.T and not held and focus is None
+        rows = [self.q.get() for _ in range(B)] if live else [self.seq(*self.pick(rng, T, held, focus), T) for _ in range(B)]
+        return tuple(np.stack([r[j] for r in rows]) for j in range(4))
+
+
+class Squirrel(nn.Module):
+    def __init__(self, n, device="cuda", seed=0, shuffle=False, beta=0.02, ratio=64, cap=600_000, size="S", batch=16, seq=64, horizon=15,
+                 gamma=0.997, lam=0.95, eta=3e-4, learn=True, warm=2048, old=0.5):
+        super().__init__()
+        torch.manual_seed(seed)
+        z = SIZES[size]
+        self.n, self.dev, self.shuffle, self.beta, self.ratio, self.learn, self.old = n, torch.device(device), bool(shuffle), float(beta), float(ratio), bool(learn), float(old)
+        self.B, self.T, self.Hz, self.gamma, self.lam, self.eta, self.warm, self.size = batch, seq, horizon, gamma, lam, eta, warm, size
+        self.enc = Encoder(z["c1"], z["c2"])
+        self.rssm = RSSM(self.enc.out, z["deter"], z["units"])
+        self.feat = z["deter"] + 32 * 32
+        self.dec = Decoder(self.feat, z["c1"], z["c2"])
+        self.rew = mlp(self.feat, BINS, z["units"], zero=True)
+        self.actor = mlp(self.feat, NA, z["units"])
+        with torch.no_grad():
+            self.actor[-1].bias[STICK:] = -2.0
+        self.critic = mlp(self.feat, BINS, z["units"], zero=True)
+        self.slow = copy.deepcopy(self.critic).requires_grad_(False)
+        self.ens = Ensemble(self.feat + NA, 32 * 32)
+        self.twohot = TwoHot()
+        self.register_buffer("ret_lo", torch.zeros(()))
+        self.register_buffer("ret_hi", torch.zeros(()))
+        self.register_buffer("int_m", torch.ones(()))
+        self.to(self.dev)
+        wm = [p for m in (self.enc, self.rssm, self.dec, self.rew) for p in m.parameters()]
+        self.groups = {"wm": wm, "actor": list(self.actor.parameters()), "critic": list(self.critic.parameters()), "ens": list(self.ens.parameters())}
+        self.opt = {"wm": torch.optim.Adam(wm, 1e-4, eps=1e-8), "actor": torch.optim.Adam(self.groups["actor"], 3e-5, eps=1e-5),
+                    "critic": torch.optim.Adam(self.groups["critic"], 3e-5, eps=1e-5), "ens": torch.optim.Adam(self.groups["ens"], 1e-4, eps=1e-8)}
+        self.clip = {"wm": 1000.0, "actor": 100.0, "critic": 100.0, "ens": 100.0}
+        self.replay = Replay(cap, n) if learn else None
+        self.stores = None
+        self.rng = np.random.default_rng(seed)
+        self.gen = torch.Generator(device="cpu").manual_seed(seed)
+        self.steps, self.updates, self.online, self.stats = 0, 0, 0, {}
+        self.reset()
+
+    def reset(self):
+        self.h = torch.zeros(self.n, self.rssm.deter, device=self.dev)
+        self.z = torch.zeros(self.n, 32 * 32, device=self.dev)
+        self.prev = np.zeros((self.n, 1 + NB), np.uint8)
+        self.prev[:, 0] = 12
+
+    def amp(self):
+        return torch.autocast("cuda", torch.bfloat16, enabled=self.dev.type == "cuda")
+
+    @torch.no_grad()
+    def observe(self, x, r, first):
+        first = np.asarray(first, bool)
+        row = self.replay.add(x.cpu().numpy() if torch.is_tensor(x) else x, self.prev, np.asarray(r, np.float32), first) if self.learn else None
+        m = torch.as_tensor(~first, device=self.dev, dtype=torch.float32)[:, None]
+        a = onehot(torch.as_tensor(self.prev, device=self.dev)) * m
+        with self.amp():
+            h = self.rssm.step(self.h * m, self.z * m, a)
+            self.z = self.rssm.sample(self.rssm.post(h, self.enc(torch.as_tensor(x, device=self.dev))))
+        self.h = h
+        self.steps += 1
+        return row
+
+    @torch.no_grad()
+    def act(self):
+        with self.amp():
+            a = sample(self.actor(torch.cat([self.h, self.z], -1)))
+        self.prev = a.cpu().numpy().astype(np.uint8)
+        return self.prev.copy()
+
+    def due(self):
+        if not self.learn or self.replay.t * self.n < self.warm or not self.replay.ready(self.T):
+            return 0
+        fresh = 1.0 - (self.old if self.stores is not None else 0.0)
+        want = self.replay.t * self.n * self.ratio / (self.B * self.T * fresh)
+        return max(0, int(want) - self.online)
+
+    def batch(self):
+        if self.stores is None:
+            return self.replay.sample(self.rng, self.B, self.T)
+        if self.replay is None or not self.replay.ready(self.T) or self.replay.t * self.n < self.warm:
+            return self.stores.sample(self.rng, self.B, self.T)
+        k = int(round(self.B * self.old))
+        a, b = self.stores.sample(self.rng, k, self.T), self.replay.sample(self.rng, self.B - k, self.T)
+        return tuple(np.concatenate([x, y]) for x, y in zip(a, b))
+
+    def step_opt(self, name, loss):
+        self.opt[name].zero_grad(set_to_none=True)
+        loss.backward()
+        g = nn.utils.clip_grad_norm_(self.groups[name], self.clip[name])
+        self.opt[name].step()
+        return g
+
+    def observe_seq(self, x, a, f):
+        B, T = f.shape
+        e = self.enc(x)
+        h = torch.zeros(B, self.rssm.deter, device=self.dev)
+        z = torch.zeros(B, 32 * 32, device=self.dev)
+        hs, zs, posts, priors = [], [], [], []
+        for t in range(T):
+            m = (~f[:, t]).float()[:, None]
+            h = self.rssm.step(h * m, z * m, a[:, t] * m)
+            prior, post = self.rssm.prior(h), self.rssm.post(h, e[:, t])
+            z = self.rssm.sample(post)
+            hs.append(h)
+            zs.append(z)
+            posts.append(post)
+            priors.append(prior)
+        return torch.stack(hs, 1), torch.stack(zs, 1), torch.stack(posts, 1), torch.stack(priors, 1)
+
+    def shuffled(self, r):
+        return r.flatten()[torch.randperm(r.numel(), generator=self.gen).to(r.device)].reshape(r.shape)
+
+    def train_step(self, batch=None, log=True):
+        x, a, r, f = batch if batch is not None else self.batch()
+        x = torch.as_tensor(x, device=self.dev)
+        a = onehot(torch.as_tensor(a, device=self.dev))
+        r = torch.as_tensor(r, device=self.dev, dtype=torch.float32)
+        f = torch.as_tensor(f, device=self.dev, dtype=torch.bool)
+        if self.shuffle:
+            r = self.shuffled(r)
+        with self.amp():
+            h, z, post, prior = self.observe_seq(x, a, f)
+            feat = torch.cat([h, z], -1)
+            rec = ((self.dec(feat).float() - tokens(x)) ** 2).sum((-3, -2, -1)) / K
+            rew = self.twohot.loss(self.rew(feat), r)
+            dyn, rep = kl(post.detach(), prior), kl(post, prior.detach())
+            wm = (rec + rew + 0.5 * dyn.clamp(min=1.0) + 0.1 * rep.clamp(min=1.0)).mean()
+        g_wm = self.step_opt("wm", wm)
+        feat = feat.detach()
+        ok = ~f[:, 1:]
+        with self.amp():
+            pred = self.ens(torch.cat([feat[:, :-1], a[:, 1:]], -1)[ok])
+            ens = ((pred.float() - post.detach().flatten(-2)[:, 1:][ok].float().unsqueeze(0)) ** 2).mean()
+        g_ens = self.step_opt("ens", ens)
+        ac = self.ac_step(feat[..., :self.rssm.deter].flatten(0, 1), feat[..., self.rssm.deter:].flatten(0, 1), log)
+        with torch.no_grad():
+            for s, c in zip(self.slow.parameters(), self.critic.parameters()):
+                s.mul_(0.98).add_(c, alpha=0.02)
+        self.updates += 1
+        if log:
+            self.stats = {"rec": float(rec.mean().detach()), "rew": float(rew.mean().detach()), "dyn": float(dyn.mean().detach()), "rep": float(rep.mean().detach()), "ens": float(ens.detach()),
+                          "g_wm": float(g_wm), "g_ens": float(g_ens), "r_batch_sum": float(r.sum()), "r_pos": int((r > 0).sum()), "r_neg": int((r < 0).sum()), **ac}
+        return self.stats
+
+    def ac_step(self, h, z, log=True):
+        g = self.gamma
+        with torch.no_grad(), self.amp():
+            hs, zs, acts = [h], [z], []
+            for _ in range(self.Hz):
+                a = sample(self.actor(torch.cat([h, z], -1)))
+                h = self.rssm.step(h, z, onehot(a))
+                z = self.rssm.sample(self.rssm.prior(h))
+                hs.append(h)
+                zs.append(z)
+                acts.append(a)
+            feats = torch.cat([torch.stack(hs), torch.stack(zs)], -1).float()
+            acts = torch.stack(acts)
+            r_ext = self.twohot.mean(self.rew(feats[1:]))
+            r_int = self.ens.disag(torch.cat([feats[:-1], onehot(acts)], -1))
+            self.int_m.mul_(0.99).add_(0.01 * r_int.mean())
+            r = r_ext + self.beta * r_int / self.int_m.clamp(min=1e-8)
+            if self.shuffle:
+                r = self.shuffled(r)
+            v_slow = self.twohot.mean(self.slow(feats))
+            ret = lambda_return(r, v_slow, g, self.lam)
+            q = torch.quantile(ret.flatten()[:65536], torch.tensor([0.05, 0.95], device=self.dev))
+            self.ret_lo.mul_(0.99).add_(0.01 * q[0])
+            self.ret_hi.mul_(0.99).add_(0.01 * q[1])
+            S = (self.ret_hi - self.ret_lo).clamp(min=1.0)
+            v = self.twohot.mean(self.critic(feats[:-1]))
+            adv = (ret - v) / S
+            w = g ** torch.arange(self.Hz, device=self.dev, dtype=torch.float32)[:, None]
+        with self.amp():
+            lp, ent = logp_ent(self.actor(feats[:-1]), acts)
+            actor = -(w * (lp * adv + self.eta * ent)).mean()
+        g_a = self.step_opt("actor", actor)
+        with self.amp():
+            cl = self.critic(feats[:-1])
+            critic = (w * (self.twohot.loss(cl, ret) + self.twohot.loss(cl, v_slow[:-1]))).mean()
+        g_c = self.step_opt("critic", critic)
+        if not log:
+            return {}
+        return {"actor": float(actor.detach()), "critic": float(critic.detach()), "ent": float(ent.mean().detach()), "adv_abs": float(adv.abs().mean()), "ret": float(ret.mean()),
+                "r_ext": float(r_ext.mean()), "r_ext_min": float(r_ext.min()), "r_ext_max": float(r_ext.max()), "r_int": float(r_int.mean()), "int_m": float(self.int_m),
+                "S": float(S), "g_actor": float(g_a), "g_critic": float(g_c)}
+
+    def train(self, budget=None):
+        k = self.due() if budget is None else min(budget, self.due())
+        for j in range(k):
+            self.train_step(log=j == k - 1)
+            self.online += 1
+        return k
+
+    def state(self):
+        return {"model": self.state_dict(), "opt": {k: o.state_dict() for k, o in self.opt.items()}, "steps": self.steps, "updates": self.updates, "online": self.online,
+                "rng": self.rng.bit_generator.state, "gen": self.gen.get_state(), "torch": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+                "cfg": {"n": self.n, "shuffle": self.shuffle, "beta": self.beta, "ratio": self.ratio, "size": self.size, "B": self.B, "T": self.T, "Hz": self.Hz, "old": self.old,
+                        "gamma": self.gamma, "lam": self.lam, "eta": self.eta, "warm": self.warm, "cap": None if self.replay is None else self.replay.c * self.n},
+                "replay_t": None if self.replay is None else self.replay.t}
+
+    def save(self, path, replay=False):
+        path = Path(path)
+        tmp = path.with_suffix(".tmp")
+        torch.save(self.state(), tmp)
+        tmp.replace(path)
+        if replay and self.replay is not None:
+            self.replay.save(path.with_name(path.stem + "_replay.npz"))
+
+    def restore(self, path, replay=True, opt=True):
+        s = torch.load(path, map_location=self.dev, weights_only=False)
+        self.load_state_dict(s["model"])
+        if opt and self.learn:
+            for k, o in self.opt.items():
+                o.load_state_dict(s["opt"][k])
+        self.steps, self.updates, self.online = s["steps"], s["updates"], s.get("online", 0)
+        self.rng.bit_generator.state = s["rng"]
+        self.gen.set_state(s["gen"].cpu())
+        torch.set_rng_state(s["torch"].cpu())
+        if s.get("cuda") is not None and torch.cuda.is_available():
+            torch.cuda.set_rng_state_all([x.cpu() for x in s["cuda"]])
+        rp = Path(path).with_name(Path(path).stem + "_replay.npz")
+        if replay and self.replay is not None and rp.exists():
+            self.replay.load(rp)
+        return s
+
+
+def load(path, n, device="cuda", learn=True, **kw):
+    cfg = torch.load(path, map_location="cpu", weights_only=False)["cfg"] if path and Path(path).exists() else {}
+    keep = {k: cfg[k] for k in ("beta", "size", "shuffle") if k in cfg}
+    agent = Squirrel(n, device, learn=learn, **(keep | kw))
+    if path and Path(path).exists():
+        agent.restore(path, replay=learn and cfg.get("n") == n, opt=learn)
+    return agent

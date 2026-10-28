@@ -1,0 +1,263 @@
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from couch.agent import squirrel as sq
+from couch.agent.squirrel import GRID, K, NB, Replay, Squirrel, policy
+
+DEV = "cuda:0" if torch.cuda.is_available() else "cpu"
+
+
+BG = np.random.default_rng(1234).integers(-40, 40, (*GRID, K)).astype(np.int8)
+DX = np.array([(c % 5 - 2 > 0) - (c % 5 - 2 < 0) for c in range(25)])
+RIGHT = np.flatnonzero(DX > 0)
+
+
+def toy(rng, B=16, T=32):
+    a = np.zeros((B, T, 1 + NB), np.uint8)
+    a[..., 0] = rng.integers(0, 25, (B, T))
+    a[..., 1:] = rng.random((B, T, NB)) < 0.1
+    p = np.zeros((B, T), int)
+    p[:, 0] = rng.integers(0, GRID[1], B)
+    for t in range(1, T):
+        p[:, t] = np.clip(p[:, t - 1] + DX[a[:, t, 0]], 0, GRID[1] - 1)
+    x = np.repeat(np.repeat(BG[None, None], B, 0), T, 1).astype(np.int16)
+    x[np.arange(B)[:, None], np.arange(T)[None], :, p, :16] += 60
+    x = np.clip(x + rng.integers(-3, 4, x.shape), -127, 127).astype(np.int8)
+    r = np.zeros((B, T), np.float32)
+    r[:, 1:] = p[:, 1:] > p[:, :-1]
+    f = np.zeros((B, T), bool)
+    f[:, 0] = True
+    return x, a, r, f
+
+
+def p_good(ag, rng):
+    x, a, r, f = toy(rng)
+    with torch.no_grad(), ag.amp():
+        h, z, _, _ = ag.observe_seq(torch.as_tensor(x, device=ag.dev), sq.onehot(torch.as_tensor(a, device=ag.dev)), torch.as_tensor(f, device=ag.dev))
+        p, _ = policy(ag.actor(torch.cat([h, z], -1)))
+    return float(p[..., RIGHT].sum(-1).mean())
+
+
+def learn_toy(shuffle=False, updates=2500, blind=False, seed=3, dev=DEV):
+    ag = Squirrel(4, dev, seed=seed, shuffle=shuffle, cap=4096, batch=16, seq=32)
+    for g in ag.opt["actor"].param_groups:
+        g["lr"] = 3e-4
+    if blind:
+        step = ag.rssm.step
+        ag.rssm.step = lambda h, z, a: step(h, z, a * 0)
+    rng = np.random.default_rng(seed)
+    before = p_good(ag, np.random.default_rng(99))
+    for _ in range(updates):
+        ag.train_step(toy(rng), log=False)
+    return before, p_good(ag, np.random.default_rng(99))
+
+
+def reward_by_action(ag, cells=(14, 10, 12)):
+    x, a, r, f = toy(np.random.default_rng(99))
+    with torch.no_grad(), ag.amp():
+        h, z, _, _ = ag.observe_seq(torch.as_tensor(x, device=ag.dev), sq.onehot(torch.as_tensor(a, device=ag.dev)), torch.as_tensor(f, device=ag.dev))
+        h, z = h.flatten(0, 1), z.flatten(0, 1)
+        out = []
+        for c in cells:
+            act = torch.zeros(len(h), 1 + NB, device=ag.dev)
+            act[:, 0] = c
+            h2 = ag.rssm.step(h, z, sq.onehot(act))
+            out.append(float(ag.twohot.mean(ag.rew(torch.cat([h2, ag.rssm.sample(ag.rssm.prior(h2))], -1))).mean()))
+    return out
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="slow on CPU")
+def test_reward_head_reads_the_previous_action():
+    ag = Squirrel(4, DEV, seed=3, cap=4096, batch=16, seq=32)
+    rng = np.random.default_rng(3)
+    for _ in range(2000):
+        ag.train_step(toy(rng), log=False)
+    right, left, still = reward_by_action(ag)
+    print("reward by action", right, left, still)
+    assert right > 0.5 and left < 0.15 and still < 0.15, (right, left, still)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="slow on CPU")
+def test_actor_learns_the_paying_action_and_controls_do_not():
+    from concurrent.futures import ThreadPoolExecutor
+    devs = [f"cuda:{k % torch.cuda.device_count()}" for k in range(3)]
+    with ThreadPoolExecutor(3) as ex:
+        runs = list(ex.map(lambda kw: learn_toy(**kw), [{"dev": devs[0]}, {"shuffle": True, "dev": devs[1]}, {"blind": True, "dev": devs[2]}]))
+    (b, a), (_, s), (_, blind) = runs
+    print("p(right) before", b, "learn", a, "shuffled", s, "blind", blind)
+    assert a > b + 0.25, (b, a)
+    assert a > s + 0.2, (a, s)
+    assert a > blind + 0.2, (a, blind)
+
+
+def test_reward_lands_on_the_arrival_row_and_late_writes_are_refused():
+    rp = Replay(40, 4)
+    rows = [rp.add(np.full((4, *GRID, K), t, np.int8), np.zeros((4, 1 + NB), np.uint8), np.zeros(4, np.float32), np.zeros(4, bool)) for t in range(25)]
+    assert rows == list(range(25))
+    assert rp.reward(20, 2, -1.0)
+    assert rp.r[20 % rp.c, 2] == -1.0 and rp.x[20 % rp.c, 2, 0, 0, 0] == 20
+    assert rp.r[20 % rp.c].sum() == -1.0
+    assert not rp.reward(5, 1, 1.0)
+    assert not rp.reward(25, 1, 1.0)
+
+
+def test_observe_stores_the_previous_action_with_the_new_observation():
+    ag = Squirrel(3, DEV, seed=0, cap=300)
+    acts = []
+    for t in range(6):
+        ag.observe(np.full((3, *GRID, K), t, np.int8), np.zeros(3), np.array([t == 0] * 3))
+        acts.append(ag.act())
+    for t in range(1, 6):
+        assert (ag.replay.a[t] == acts[t - 1]).all()
+        assert ag.replay.x[t, 0, 0, 0, 0] == t
+    assert (ag.replay.a[0, :, 0] == 12).all() and ag.replay.f[0].all() and not ag.replay.f[1].any()
+
+
+def test_shuffled_twin_permutes_reward_targets():
+    ag = Squirrel(2, DEV, seed=0, shuffle=True, cap=200)
+    seen = []
+    orig = ag.twohot.loss
+    ag.twohot.loss = lambda logits, x: (seen.append(x.detach().cpu().numpy().copy()), orig(logits, x))[1]
+    x, a, r, f = toy(np.random.default_rng(0), B=4, T=16)
+    r = np.zeros_like(r)
+    r[0, 5] = 1.0
+    ag.train_step((x, a, r, f))
+    tgt = seen[0]
+    assert tgt.shape == r.shape and tgt.sum() == 1.0 and not np.array_equal(tgt, r)
+
+
+def test_frozen_agent_keeps_its_weights_and_save_restore_round_trips(tmp_path):
+    ag = Squirrel(2, DEV, seed=0, cap=400)
+    x, a, r, f = toy(np.random.default_rng(1), B=4, T=16)
+    ag.train_step((x, a, r, f))
+    for t in range(20):
+        ag.observe(x[0, t % 16][None].repeat(2, 0), np.zeros(2), np.zeros(2, bool))
+        ag.act()
+    ag.save(tmp_path / "a.pt", replay=True)
+    bg = sq.load(str(tmp_path / "a.pt"), 2, DEV, learn=True, cap=400)
+    for (k, v), (k2, v2) in zip(ag.state_dict().items(), bg.state_dict().items()):
+        assert k == k2 and torch.equal(v, v2), k
+    assert bg.updates == ag.updates and bg.steps == ag.steps and bg.replay.t == ag.replay.t
+    assert (bg.replay.x == ag.replay.x).all() and (bg.replay.a == ag.replay.a).all()
+    fz = sq.load(str(tmp_path / "a.pt"), 2, DEV, learn=False)
+    before = {k: v.clone() for k, v in fz.state_dict().items()}
+    for t in range(10):
+        fz.observe(x[0, t][None].repeat(2, 0), np.zeros(2), np.zeros(2, bool))
+        fz.act()
+    assert fz.replay is None and fz.due() == 0
+    for k, v in fz.state_dict().items():
+        assert torch.equal(v, before[k]), k
+
+
+class FakeEnv:
+    def __init__(self, n, telem_seed):
+        self.n, self.rng, self.t = n, np.random.default_rng(telem_seed), 0
+        self.dtype = np.dtype([("level", "<i2"), ("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("health", "<i2"), ("action", "<u4"), ("stars", "<i2")])
+
+    def step(self, actions):
+        self.t += 1
+        return np.full((self.n, 240, 320, 3), (self.t * 7) % 200 + 30, np.uint8)
+
+    def dones(self):
+        return np.full(self.n, self.t <= 1)
+
+    def restart(self, mask):
+        pass
+
+    def telem(self):
+        out = np.zeros(self.n, self.dtype)
+        for c in self.dtype.names:
+            out[c] = self.rng.integers(0, 1000, self.n)
+        return out
+
+    def close(self):
+        pass
+
+
+class FakeSenses:
+    def __init__(self, n):
+        self.n, self.rng = n, np.random.default_rng(5)
+
+    def __call__(self, t, frames, first):
+        tok = torch.as_tensor(self.rng.integers(-50, 50, (self.n, *GRID, K), dtype=np.int8))
+        ev = [{"body": 1, "a": t - 70, "b": t - 61, "kind": "death", "paid": False, "gameover": False}] if t == 120 else []
+        return tok, np.full(self.n, 4), np.zeros(self.n, bool), ev
+
+
+def test_telemetry_never_changes_what_the_agent_does(tmp_path):
+    import squirrel as drv
+    outs = []
+    for telem_seed in (0, 1):
+        torch.manual_seed(0)
+        ag = Squirrel(3, DEV, seed=7, cap=3000, warm=10 ** 9)
+        run = tmp_path / f"r{telem_seed}"
+        run.mkdir()
+        acts = []
+        orig = ag.act
+        ag.act = lambda: (acts.append(orig()), acts[-1])[1]
+        drv.loop(FakeEnv(3, telem_seed), ag, FakeSenses(3), run, 3, lambda t, w: t >= 150, telem=drv.Telem(run), log_every=1e9)
+        outs.append((np.stack(acts), ag.replay.r.copy()))
+    assert (outs[0][0] == outs[1][0]).all()
+    assert outs[0][1][59, 1] == -1.0 and outs[0][1].sum() == -1.0
+
+
+def diagnose(ag, rng):
+    x, a, r, f = toy(rng)
+    with torch.no_grad(), ag.amp():
+        h, z, post, prior = ag.observe_seq(torch.as_tensor(x, device=ag.dev), sq.onehot(torch.as_tensor(a, device=ag.dev)), torch.as_tensor(f, device=ag.dev))
+        R = torch.as_tensor(r, device=ag.dev)
+        m_post = ag.twohot.mean(ag.rew(torch.cat([h, z], -1)))
+        zp = ag.rssm.sample(prior)
+        m_prior = ag.twohot.mean(ag.rew(torch.cat([h, zp], -1)))
+        hh, zz = h[:, 5], z[:, 5]
+        a1 = torch.zeros(len(hh), 1 + NB, device=ag.dev)
+        a1[:, 0] = 14
+        a2 = a1.clone()
+        a2[:, 0] = 10
+        d = (ag.rssm.step(hh, zz, sq.onehot(a1)) - ag.rssm.step(hh, zz, sq.onehot(a2))).norm(dim=-1).mean()
+        n = ag.rssm.step(hh, zz, sq.onehot(a1)).norm(dim=-1).mean()
+        kl_t = sq.kl(post, prior).mean()
+    return {"post_r1": float(m_post[R > 0].mean()), "post_r0": float(m_post[R == 0].mean()), "prior_r1": float(m_prior[R > 0].mean()), "prior_r0": float(m_prior[R == 0].mean()),
+            "h_action_diff": float(d), "h_norm": float(n), "kl": float(kl_t)}
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="slow on CPU")
+def test_diagnose_reward_path():
+    ag = Squirrel(4, DEV, seed=3, cap=4096, batch=16, seq=32)
+    rng = np.random.default_rng(3)
+    for u in range(2001):
+        if u % 250 == 0:
+            print(u, {k: round(v, 4) for k, v in diagnose(ag, np.random.default_rng(7)).items()})
+        ag.train_step(toy(rng), log=False)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not Path("/home/yezus/agent/runs/s5/pilot/first/clean/run/store").exists(), reason="needs a GPU and the pilot store")
+def test_surgery_reads_held_out_rows_of_a_real_store(tmp_path):
+    from couch.agent.surgery import surgery
+    st = sq.Stores(["/home/yezus/agent/runs/s5/pilot/first/clean/run/store", "/home/yezus/agent/runs/s5/pilot/clean/run/store"], tmp_path, log=lambda s: None, hold=5)
+    assert all(it["heldmask"].any() and not it["heldmask"].all() for it in st.items)
+    rng = np.random.default_rng(0)
+    for _ in range(20):
+        j, s, i = st.pick(rng, 64)
+        assert not st.items[j]["heldmask"][i]
+        j, s, i = st.pick(rng, 64, held=True)
+        assert st.items[j]["heldmask"][i]
+    x, a, r, f = st.sample(rng, 8, 64, focus=1.0)
+    assert (r != 0).any(axis=1).all()
+    ag = Squirrel(2, DEV, seed=0, cap=200)
+    rep = surgery(ag, st, rng)
+    print(rep)
+    assert rep["reward"]["deaths"] + rep["reward"]["arrivals"] > 0
+    assert set(rep["imagine_mse"]["real"]) == {1, 5, 10, 20, 30}
+
+
+def test_auc_handles_ties_and_order():
+    from couch.agent.surgery import auc
+    assert auc(np.zeros(5), np.zeros(9)) == 0.5
+    assert auc(np.array([2.0, 3.0]), np.array([0.0, 1.0])) == 1.0
+    assert auc(np.array([0.0]), np.array([1.0, 2.0])) == 0.0

@@ -1,0 +1,351 @@
+import argparse
+import json
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("KMP_BLOCKTIME", "0")
+from couch.agent.squirrel import NB, SCENE_C, STICK, Stores, load, onehot, policy
+
+BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
+LIVES = "/home/yezus/agent/runs/lab/Q2-C0b-lives/20261025-222753/lives_head.pt"
+TOKENS = "/home/yezus/agent/runs/n5/start.pt"
+CLEAN = "/home/yezus/agent/runs/s5/learner/CLEAN_STORES.json"
+HZ = 10
+
+
+class Senses:
+    def __init__(self, n, device):
+        from couch.agent.climb import Sense
+        from couch.agent.hud import Reader
+        from couch.agent.replay import Tokens
+        from couch.perception.encoder import Eyes
+        self.n, self.dev = n, torch.device(device)
+        self.eyes = Eyes(self.dev, batch_size=n)
+        self.tokens = Tokens().to(self.dev)
+        self.tokens.load_state_dict({k[7:]: v for k, v in torch.load(TOKENS, map_location="cpu", weights_only=False)["net"].items() if k.startswith("tokens.")})
+        self.lives = Reader(LIVES, self.dev)
+        self.sense = Sense(n, SCENE_C)
+
+    @torch.no_grad()
+    def __call__(self, t, frames, first):
+        tok = self.tokens.encode(self.eyes(frames)[0])
+        lum = frames[:, ::4, ::4].reshape(self.n, -1).mean(1)
+        dark = (lum < 24) | (lum > 250)
+        lives = np.where(dark, -1, self.lives(frames)["lives"])
+        mt = tok.float().mean((1, 2)).cpu().numpy()
+        return tok, lives, dark, self.sense.step(t, dark, lives, mt, first)
+
+
+def pads(act, n):
+    out = np.zeros((n, 1 + len(BUTTONS)), np.int64)
+    out[:, :1 + NB] = act
+    return out
+
+
+class Telem:
+    COLS = ("level", "pos", "health", "action", "stars")
+
+    def __init__(self, run):
+        self.dir, self.rows, self.k0 = Path(run) / "telem", [], 0
+        self.dir.mkdir(parents=True, exist_ok=True)
+
+    def add(self, t, tel):
+        if not self.rows:
+            self.k0 = t
+        self.rows.append((tel["level"].astype(np.int16), np.stack([tel["x"], tel["y"], tel["z"]], 1).astype(np.float32), tel["health"].astype(np.int16),
+                          tel["action"].astype(np.uint32), tel["stars"].astype(np.int16)))
+        if len(self.rows) >= 600:
+            self.flush()
+
+    def flush(self):
+        if self.rows:
+            np.savez(self.dir / f"t{self.k0:08d}.npz", **{c: np.stack([r[j] for r in self.rows]) for j, c in enumerate(self.COLS)})
+            self.rows = []
+
+
+class Archive:
+    def __init__(self, run, every=1000):
+        self.dir, self.every, self.buf, self.t0, self.threads = Path(run) / "archive", every, [], 0, []
+        self.dir.mkdir(parents=True, exist_ok=True)
+
+    def add(self, t, frames, act, lives, first):
+        if not self.buf:
+            self.t0 = t
+        self.buf.append(([cv2.resize(f, (96, 72), interpolation=cv2.INTER_AREA) for f in frames], act, lives, first))
+        if len(self.buf) >= self.every:
+            self.flush()
+
+    def flush(self):
+        if not self.buf:
+            return
+        buf, t0, self.buf = self.buf, self.t0, []
+        th = threading.Thread(target=self._write, args=(buf, t0), daemon=True)
+        th.start()
+        self.threads = [x for x in self.threads if x.is_alive()] + [th]
+
+    def _write(self, buf, t0):
+        jp = [cv2.imencode(".jpg", f[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 85])[1] for row in buf for f in row[0]]
+        off = np.cumsum([0] + [len(j) for j in jp])
+        np.savez(self.dir / f"a{t0:08d}.npz", jpg=np.concatenate(jp), off=off, act=np.stack([r[1] for r in buf]), lives=np.stack([r[2] for r in buf]),
+                 first=np.stack([r[3] for r in buf]), n=len(buf[0][0]))
+
+    def close(self):
+        self.flush()
+        for th in self.threads:
+            th.join()
+
+
+class Trace:
+    def __init__(self, run, agent, after=200, back=200):
+        self.path, self.agent, self.after, self.back, self.rec, self.done, self.ring = Path(run) / "trace.json", agent, after, back, None, False, []
+
+    @torch.no_grad()
+    def probs(self, h, z):
+        a = self.agent
+        with a.amp():
+            f = torch.cat([h, z], -1)
+            p, b = policy(a.actor(f))
+            r, v = a.twohot.mean(a.rew(f)), a.twohot.mean(a.critic(f))
+        return {"stick": p[0].float().cpu().numpy().round(4).tolist(), "buttons": b[0].float().cpu().numpy().round(4).tolist(), "reward_pred": round(float(r[0]), 4), "value": round(float(v[0]), 4)}
+
+    def tick(self, t, frames, act):
+        a = self.agent
+        self.ring = (self.ring + [(t, a.h.clone(), a.z.clone(), act.copy(), np.stack([cv2.resize(f, (160, 120), interpolation=cv2.INTER_AREA) for f in frames]))])[-(self.back + 1):]
+        if self.rec is not None and not self.done and a.updates >= self.rec["updates_at_event"] + self.after:
+            self.rec["after"] = self.probs(self.h0, self.z0)
+            self.rec["updates_after"] = a.updates
+            b, c = np.array(self.rec["before"]["stick"]), np.array(self.rec["after"]["stick"])
+            self.rec["stick_tv_distance"] = round(float(0.5 * np.abs(b - c).sum()), 4)
+            self.rec["button_change"] = (np.array(self.rec["after"]["buttons"]) - np.array(self.rec["before"]["buttons"])).round(4).tolist()
+            self.rec["value_change"] = round(self.rec["after"]["value"] - self.rec["before"]["value"], 4)
+            self.path.write_text(json.dumps(self.rec, indent=1))
+            self.done = True
+
+    def event(self, e, row, value):
+        a = self.agent
+        if self.rec is not None or not a.learn or a.online == 0:
+            return
+        i = e["body"]
+        old = [r for r in self.ring if r[0] <= e["a"]]
+        if not old:
+            return
+        t0, h0, z0, a0, f0 = old[max(0, len(old) - 10)]
+        slot = row % a.replay.c
+        self.rec = {"body": i, "kind": e["kind"], "paid": e.get("paid"), "fade": [e["a"], e["b"]], "state_tick": int(t0), "updates_at_event": a.updates, "reward_written": value,
+                    "stored_row": {"row": int(row), "slot": int(slot), "reward": float(a.replay.r[slot, i]), "first": bool(a.replay.f[slot, i]), "prev_action": a.replay.a[slot, i].tolist()},
+                    "executed_pads": [r[3][i].tolist() for r in old], "before": self.probs(h0[i:i + 1], z0[i:i + 1])}
+        self.h0, self.z0 = h0[i:i + 1], z0[i:i + 1]
+        tiles = [r[4][i] for r in old[-12:]]
+        tiles += [np.zeros_like(tiles[0])] * (12 - len(tiles))
+        cv2.imwrite(str(self.path.with_suffix(".jpg")), np.concatenate([np.concatenate(tiles[j:j + 6], 1) for j in (0, 6)], 0)[..., ::-1])
+
+
+@torch.no_grad()
+def effect(agent, k=512):
+    x, a, r, f = agent.batch()
+    with agent.amp():
+        h, z, _, _ = agent.observe_seq(torch.as_tensor(x[:4], device=agent.dev), onehot(torch.as_tensor(a[:4], device=agent.dev)), torch.as_tensor(f[:4], device=agent.dev))
+        h, z = h[:, :-1].flatten(0, 1)[:k], z[:, :-1].flatten(0, 1)[:k]
+        real = onehot(torch.as_tensor(a[:4, 1:].reshape(-1, 1 + NB)[:k], device=agent.dev))
+        other = real[torch.randperm(len(real), device=agent.dev)]
+        p, q = agent.rssm.prior(agent.rssm.step(h, z, real)), agent.rssm.prior(agent.rssm.step(h, z, other))
+    return round(float((p * (p.log() - q.log())).sum((-2, -1)).mean()), 5)
+
+
+def operate(agent, run, rng, tag):
+    from couch.agent.surgery import surgery
+    t0 = time.time()
+    rep = {"tag": tag, "updates": agent.updates, "online_updates": agent.online} | surgery(agent, agent.stores, rng) | {"seconds": round(time.time() - t0, 1)}
+    with open(Path(run) / "surgery.jsonl", "a") as fh:
+        fh.write(json.dumps(rep) + "\n")
+    print("SURGERY " + json.dumps(rep), flush=True)
+    return rep
+
+
+def offline(agent, run, updates, log_every=200, every=2000):
+    t0, last, rng = time.time(), time.time(), np.random.default_rng(12345)
+    operate(agent, run, rng, "offline 0")
+    for u in range(updates):
+        s = agent.train_step(log=(u + 1) % log_every == 0)
+        if (u + 1) % log_every == 0:
+            now = time.time()
+            row = {"phase": "offline", "updates": agent.updates, "minutes": round((now - t0) / 60, 2), "updates_per_s": round(log_every / (now - last), 2)} | {k: round(v, 5) for k, v in s.items()}
+            if (u + 1) % (log_every * 5) == 0:
+                row["action_effect_kl"] = effect(agent)
+            with open(Path(run) / "log.jsonl", "a") as fh:
+                fh.write(json.dumps(row) + "\n")
+            print(json.dumps(row), flush=True)
+            last = now
+        if (u + 1) % every == 0:
+            operate(agent, run, rng, f"offline {u + 1}")
+            agent.save(Path(run) / "parent.pt")
+        if (Path(run) / "STOP").exists():
+            break
+    operate(agent, run, rng, "offline end")
+
+
+def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None, marks=(), log_every=60.0, rt=False):
+    run = Path(run)
+    t = agent.steps
+    off = (agent.replay.t - agent.steps) if agent.learn else 0
+    frames = env.step(pads(np.tile(np.array([12] + [0] * NB, np.uint8), (n, 1)), n))
+    t_wall, t_log, last = time.time(), time.time(), {"t": t, "u": agent.updates, "time": time.time()}
+    t_op, rng_op = time.time(), np.random.default_rng(54321)
+    fresh = lambda: {"death": 0, "arrival": 0, "paid": 0, "unread": 0, "gameover": 0, "written": 0, "late": 0, "press": np.zeros(NB), "ticks": 0, "lat": [], "age": [], "stick": np.zeros(STICK)}
+    acc = fresh()
+    while not stop(t, time.time() - t_wall):
+        first = env.dones()
+        tok, lives, dark, events = senses(t, frames, first)
+        restart = np.zeros(n, bool)
+        for e in events:
+            acc[e["kind"]] = acc.get(e["kind"], 0) + 1
+            v = -1.0 if e["kind"] == "death" else 1.0 if e["kind"] == "arrival" and e.get("paid") else 0.0
+            acc["paid"] += int(bool(e.get("paid")))
+            if e.get("gameover"):
+                restart[e["body"]] = True
+                acc["gameover"] += 1
+            if v and agent.learn:
+                ok = agent.replay.reward(e["b"] + off, e["body"], v)
+                acc["written" if ok else "late"] += 1
+                if trace is not None:
+                    trace.event(e, e["b"] + off, v)
+            with open(run / "events.jsonl", "a") as fh:
+                fh.write(json.dumps({"kind": "fade", "tick": int(t), "reward": v} | {k: (v_ if not isinstance(v_, np.generic) else v_.item()) for k, v_ in e.items()}) + "\n")
+        agent.observe(tok, np.zeros(n, np.float32), first)
+        act = agent.act()
+        if trace is not None:
+            trace.tick(t, frames, act)
+        if archive is not None:
+            archive.add(t, frames, act, lives, first)
+        if restart.any():
+            env.restart(restart)
+            with open(run / "events.jsonl", "a") as fh:
+                for i in np.flatnonzero(restart):
+                    fh.write(json.dumps({"kind": "reset", "env": int(i), "tick": int(t), "why": "game over (own sense)"}) + "\n")
+        frames = env.step(pads(act, n))
+        if telem is not None:
+            telem.add(t, env.telem())
+        acc["press"] += act[:, 1:].sum(0)
+        acc["stick"] += np.bincount(act[:, 0], minlength=STICK)
+        acc["ticks"] += n
+        if rt:
+            lat = env.latency_ms()
+            acc["lat"] += lat[np.isfinite(lat)].tolist()
+            acc["age"] += env.stats()["frame_age_ms"].tolist()
+        if agent.learn:
+            agent.train()
+        t += 1
+        bh = t * n / 36000
+        while marks and bh >= marks[0]:
+            agent.save(run / f"ckpt_{marks.pop(0):g}h.pt")
+        if time.time() - t_log >= log_every:
+            now = time.time()
+            p = acc["stick"] / max(acc["stick"].sum(), 1)
+            row = {"tick": t, "minutes": (now - t_wall) / 60, "body_hours": round(bh, 4), "updates": agent.updates, "online_updates": agent.online,
+                   "env_steps_per_s": round((t - last["t"]) * n / (now - last["time"]), 1), "updates_per_s": round((agent.updates - last["u"]) / (now - last["time"]), 2),
+                   **{k: acc[k] for k in ("death", "arrival", "paid", "unread", "gameover", "written", "late")}, "press": dict(zip(BUTTONS[:NB], (acc["press"] / max(acc["ticks"], 1)).round(4).tolist())),
+                   "stick_entropy": round(float(-(p[p > 0] * np.log(p[p > 0])).sum()), 3), "lives": lives.tolist()}
+            if rt and acc["lat"]:
+                row |= {"capture_to_pad_ms_p50": round(float(np.percentile(acc["lat"], 50)), 2), "capture_to_pad_ms_p99": round(float(np.percentile(acc["lat"], 99)), 2),
+                        "frame_age_ms_p99": round(float(np.percentile(acc["age"], 99)), 2), "deadline": env.deadline_stats()}
+            if agent.learn and agent.online:
+                row |= {k: round(v, 5) for k, v in agent.stats.items()} | {"action_effect_kl": effect(agent)}
+            with open(run / "log.jsonl", "a") as fh:
+                fh.write(json.dumps(row) + "\n")
+            print(json.dumps(row), flush=True)
+            last, t_log, acc = {"t": t, "u": agent.updates, "time": now}, now, fresh()
+        if agent.learn and agent.stores is not None and time.time() - t_op >= 300:
+            operate(agent, run, rng_op, f"online tick {t}")
+            t_op = time.time()
+        if (run / "STOP").exists():
+            break
+    return t
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--run", required=True)
+    ap.add_argument("--envs", type=int, default=16)
+    ap.add_argument("--hours", type=float, default=0.0, help="stop after this many game body-hours of online play")
+    ap.add_argument("--minutes", type=float, default=0.0, help="stop after this many wall minutes of online play")
+    ap.add_argument("--rt", type=int, default=0, help="the real-time fleet (frozen reads); 0 = lock-step")
+    ap.add_argument("--frozen", type=int, default=0)
+    ap.add_argument("--ckpt", default="", help="start from this checkpoint")
+    ap.add_argument("--resume", type=int, default=1, help="continue <run>/learner.pt with its replay if present")
+    ap.add_argument("--offline", type=int, default=0, help="updates on the clean own-play stores before any new play (sleep); parent.pt is saved after them")
+    ap.add_argument("--stores", default="", help="comma-separated stores; default: every store in CLEAN_STORES.json")
+    ap.add_argument("--old", type=float, default=0.5, help="share of each online batch drawn from the stored own play")
+    ap.add_argument("--shuffle", type=int, default=0, help="the shuffled-reward twin: reward targets and imagined rewards permuted within each batch")
+    ap.add_argument("--beta", type=float, default=0.02, help="curiosity weight (ensemble disagreement, normalised to mean 1) against -1 per life lost and +1 per new scene")
+    ap.add_argument("--ratio", type=float, default=64.0, help="replayed online steps per online environment step")
+    ap.add_argument("--cap", type=int, default=600_000)
+    ap.add_argument("--size", default="S")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--gpus", default="2", help="CUDA indices the games render on")
+    ap.add_argument("--marks", default="", help="online game body-hours at which ckpt_<h>h.pt is saved")
+    ap.add_argument("--restart-every", type=float, default=30.0, help="lock-step: relaunch each game after this many game-minutes, keeping its save (H4 game restart)")
+    ap.add_argument("--archive", type=int, default=1)
+    ap.add_argument("--batch", type=int, default=16)
+    ap.add_argument("--focus", type=float, default=0.25, help="share of stored sequences sampled around a sensed death or new-scene arrival (event-prioritised replay)")
+    ap.add_argument("--surgery-every", type=int, default=2000)
+    a = ap.parse_args()
+    torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
+    torch.backends.cudnn.benchmark = True
+    dev = torch.device(a.device)
+    torch.cuda.set_device(dev)
+    run = Path(a.run)
+    run.mkdir(parents=True, exist_ok=True)
+    (run / "STOP").unlink(missing_ok=True)
+    own = run / "learner.pt"
+    src = str(own) if a.resume and own.exists() and not a.frozen else a.ckpt
+    agent = load(src, a.envs, dev, learn=not a.frozen, seed=a.seed, shuffle=bool(a.shuffle), beta=a.beta, ratio=a.ratio, cap=a.cap, size=a.size, old=a.old, batch=a.batch)
+    json.dump(vars(a) | {"source": src, "params": sum(p.numel() for p in agent.parameters()), "steps0": agent.steps, "updates0": agent.updates}, open(run / "config.json", "a"), indent=1)
+    if not a.frozen and (a.offline or a.old > 0):
+        stores = [s for s in a.stores.split(",") if s] or [str(Path("/home/yezus/agent") / x["store"]) for x in json.load(open(CLEAN))["clean"]]
+        agent.stores = Stores(stores, run.parent / "labels", log=lambda s: (print(s, flush=True), open(run / "stores.jsonl", "a").write(s + "\n")), focus=a.focus)
+        agent.stores.start(a.seed, agent.T, workers=12)
+    if not a.frozen and a.offline and not (a.resume and own.exists()):
+        agent.save(run / "birth.pt")
+        offline(agent, run, a.offline, every=a.surgery_every)
+        agent.save(run / "parent.pt")
+    if a.hours <= 0 and a.minutes <= 0:
+        return
+    from couch.adapter.fleet import make
+    from couch.adapter.sm64_rt import RtFleet
+    gpus = tuple(int(g) for g in a.gpus.split(","))
+    env = RtFleet(a.envs, run / "sims", a.seed, tick_hz=HZ, buttons=BUTTONS, gpus=gpus) if a.rt else make(a.envs, run / "sims", a.seed, shards=min(8, a.envs), buttons=BUTTONS, gpus=gpus,
+                                                                                                restart_every=round(a.restart_every * 600))
+    marks = sorted(float(m) for m in a.marks.split(",") if m and float(m) * 36000 / a.envs > agent.steps)
+    telem, archive = Telem(run), Archive(run) if a.archive else None
+    trace = Trace(run, agent) if not a.frozen else None
+    t0 = agent.steps
+    stop = lambda t, wall: bool((a.hours and (t - t0) * a.envs / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60))
+    try:
+        t = loop(env, agent, Senses(a.envs, dev), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt))
+    finally:
+        telem.flush()
+        if archive is not None:
+            archive.close()
+        env.close()
+    if not a.frozen:
+        agent.save(own, replay=True)
+    res = {"ticks": t - t0, "body_hours": round((t - t0) * a.envs / 36000, 4), "steps": agent.steps, "updates": agent.updates, "online_updates": agent.online} | ({"deadline": env.deadline_stats()} if a.rt else {})
+    json.dump(res, open(run / "meta.json", "w"), indent=1)
+    print(json.dumps(res), flush=True)
+
+
+if __name__ == "__main__":
+    if not {"-h", "--help"} & set(sys.argv) and f"/runs/lab/{os.environ.get('LAB_CARD', '-')}/" not in str(Path(__file__).resolve()):
+        raise SystemExit("start this with scripts/lab.py launch <card> (AGENTS.md, protocol 2)")
+    main()
