@@ -36,13 +36,20 @@ override. No learned policy has a recorded star.
   missing import (fixed; a fake-game live-loop test now covers it).
 - R156 VN[instrument]: live bodies wandered the grounds, 0 arrivals in 0.8 body-h/arm: no pull toward the door beyond the last
   10-15 s; live learning removed the learner's camera spam within 3 minutes.
-- Running: Q3-squirrel-credit (runs/lab/Q3-squirrel-credit/20261027-214102): replay value loss, 12000 more offline updates, 30
-  live minutes, then frozen real-time reads from power-on (R155 parent, dreamed-longer, final, twin, M), scored by ladder.py.
-  At +2000 updates the held-out value is above random 2 and 8 s before arrivals (was below at 2 s).
+- R157 UP: replay value loss extends the held-out value ramp before arrivals to about 8 s (not 15-30 s); stopped before live
+  play on the owner's order to prove a better player first.
+- R158 VN: frozen real-time play from power-on, 8 bodies x 10 min, seed 9001: no squirrel weights (R155 parent, credit S/M,
+  twin) beat the untrained copy; 0/8 at the castle door for all; trained policies spammed buttons incl. the camera (0.5-0.7).
+- R159 VN: self-imitation of own stored presses weighted by real 40 s returns (plus 400-tick credit, pessimistic dreaming)
+  moved 7/8 bodies toward the castle (door stage 2/8) but the shuffled-reward twin matched it (door 5/8, one castle entry) and
+  the contact sheets show most bodies swimming in the moat: imitation of the old controllers, not credit-driven improvement.
+  Surface swimming is not deadly, so no own sense marks the moat as bad (the owner's warning).
 
-## Next
+## Next (owner decides the compute)
 
-- If the frozen reads show deeper stages than the parent: a sustained learning card (needs the owner's override or Q3 ratified).
-- Cross-life localisation (observation-based reachability or place features) before routes; the thinker as goal proposer once
-  goals are followable in real play.
+- What still blocks a better player: a pull from the spawn to the door that beats the moat. Candidates, each tested by a short
+  frozen read from power-on with contact sheets before any long run: longer offline credit + self-imitation until learn
+  separates from the twin; live learning from the imitation weights (own new arrivals and deaths); the thinker as goal
+  proposer; cross-life place features for routes (offline check first: lost share must fall below 1.0).
+- Tools: scripts/squirrel_sheet.py <read run> --out sheet.jpg (one row per body over time); ladder.py on any read.
 - Baselines added: squirrel_parent_s, squirrel_birth_s (lab/baselines.json).
