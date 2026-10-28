@@ -1,82 +1,90 @@
 {
-  "f5_dyn": {
-    "path": "runs/hands/f5/dyn.pt",
-    "sha256": "0343910c2fdf0702fb02ba519486aeba2ff029dccc147c9c33dae8430d14c7a9",
-    "what": "Dyn controller (controls learned by coherent random experiments, 2-s foot dynamics, random-shooting planner); the frozen 'hands' from 10-17 to 10-24; 222,255 recorded updates",
-    "measured": "audit23 frozen, 12 new-seed bodies, 20 min real time, thinker off: castle 4/12, course 3/12, 0 stars (runs/audit23/RESULT.md)",
-    "compliance": "not in the PROVENANCE 10-24 list of telemetry-contaminated models; labels from own foot/flow heads",
-    "added": "2026-10-25"
-  },
-  "jepa_v2": {
-    "path": "runs/s5/learner/jepa/v2/gate_final.pt",
-    "sha256": "deffc887905e938d625e2777bd9f11184ed42b307228fd0980f9ad52a34abbc4",
-    "what": "JEPA latent world model v2 (couch/agent/learn.py) trained self-supervised on the clean stores (runs/s5/learner/CLEAN_STORES.json), 171,600 steps",
-    "measured": "executed vs shuffled chunk AUC 0.843 at 1 s, 0.772 at 2 s, 0.607 at 5 s; relation triplets 11-16%; its CEM planner never steered live (r3/r4 on = off = shuffled)",
-    "compliance": "self-supervised on the clean-store list; the LOOP_ON ledger built on it was telemetry-tuned and is not part of this baseline",
-    "added": "2026-10-25"
-  },
-  "q2_parent_sol": {
-    "path": "runs/lab/Q2-C0f-trace/20261025-232251/parent.pt",
-    "sha256": "e07d5249951ef193e6601454990fd2c98e3c760f190b5f2fa8b8f20194484220",
-    "what": "Q2's parent for couch.agent.climb: f5's Dyn, foot and flow, goals from the Sol-distilled f5_sol head (R043, no objective line), a zero-output Q head and a fresh chunk head in one checkpoint; beta 1.934, tau 64.4 s, c 0.1252, no cap, chunk weight 200, eps 0.1 (scripts/parent.py)",
-    "measured": "R045 (the same goals through couch.agent.hands): 32 bodies x 20 min real time from power-on, castle 11/32 (3 before the first death), painting room 8/32 (2), BoB 0; R046: through climb its frozen choices equal the parent's",
-    "compliance": "Sol labels from the frozen D008 brief with no objective line (R043); no telemetry in labels, thresholds or selection; Dyn accepted as own experience (D016)",
-    "added": "2026-10-25"
-  },
-  "q3_parent": {
-    "path": "runs/lab/Q3-C0-rebind/20261026-111058/parent/parent.pt",
-    "sha256": "124db40637ab8c500d801878fca6c7fedf274bda96b5d0d1bc6fd20e796e22e7",
-    "what": "Q3's parent for couch.agent.two: f5's Dyn, foot and flow (frozen), the f5_sol pointer head as the reflex between answers (R043), constant chunk and twin heads at w 0; the thinker gpt-6.1-sol at medium effort with the PLAY text player.HANDS, REFLECT, the short base instructions and the D008 brief (e154275c), cadence 12 s between asks, a 1.5-s camera-turn window, at most 4 thinker calls in flight across processes with starts 1 s apart (R056), 1-5 tries of at most 20 s, 10-s edges, frames 15/10/5/0 s old, 16 bodies per process, and the time-zero notebook (one REFLECT call on the brief alone, notebook sha cd42b684, beside parent.pt); all by hash in the checkpoint's manifest, which couch.agent.two checks at load",
-    "measured": "R054 (the time-zero notebook: 6 sections, 16 assignments, names rule course 14/16 assignments), rebound unchanged in R055 and R057; thinker-led base read pending (Q3-C0a-base)",
-    "compliance": "Sol's own prior writes the notebook (H2: names are reported, R043's rule); no telemetry in labels, thresholds or selection; Dyn accepted as own experience (D016); the notebook copy is read-only in every read",
-    "added": "2026-10-26"
-  },
-  "q3_body_parent": {
-    "path": "runs/lab/Q3-body-parent/20261026-161423/parent/parent.pt",
-    "sha256": "dac7d0b0e2c6513bdf523e7aa9db6ccf60f8288cad141dcf7627754734fdaf39",
-    "what": "R066 frozen f5 Dyn, foot, flow and clean f5_sol reflex with Terra time-zero notebook; parent used unchanged by D025 and D026. Body heads are initialized by couch.agent.body; gates are closed in the parent.",
-    "measured": "R066 parent creation, R067 body trace, R074 pointer trace; Q3-point-learn launched 2026-10-27. No learned gameplay improvement established.",
-    "compliance": "Own-experience f5 lineage accepted under D016. Terra wrote its notebook from the D008 brief alone, R066. No telemetry enters the learner. All original baselines remain unchanged.",
-    "added": "2026-10-27"
-  },
-  "q3_motion_128": {
-    "path": "runs/lab/Q3-motion-control-native/20261027-155037/sealed/parent.pt",
-    "sha256": "587942b8b7d720b3760095e71e37b9d09502d746a4f48b8060826dbb899fcc64",
-    "what": "R128 continuing native motion learner before steering,2336fitted rows/2361retained rows; old q3_body_parent and token learner state kept. Sealed before Q3-motion-control-native.",
-    "measured": "R128 own-motion learning and exact continuation only; no useful motion control measured.",
-    "compliance": "Own adjacent pixels and complete applied pad intervals only. No human/model grades or telemetry targets. Immutable copy; original R128 lifetime continues.",
-    "added": "2026-10-27"
-  },
-  "q3_goal_parent": {
-    "path": "runs/lab/Q3-goal-control-native/20261027-171118/sealed/parent.pt",
-    "sha256": "b8402a78dcebd16fedafaabfef5d6164149c54f741a9bcc23fb46d869d05986a",
-    "what": "R085 full learned pointer lifetime sealed before goal-choice extension; original navigator, optimizer, replay, words and notebook preserved. Goal-selector prior is candidate0.",
-    "measured": "R085 partial frozen water-exit improvement; no learned policy star. R137 goal-extension baseline retained before its new samples.",
-    "compliance": "Own experience under D026; no new telemetry-derived labels. Original baseline remains immutable, notebook beside it.",
-    "added": "2026-10-27"
-  },
-  "squirrel_parent_s": {
-    "path": "runs/lab/Q3-squirrel-whole/20261027-211602/learn/parent.pt",
-    "sha256": "c7a3d9f7f31695007f36bde81d641fe491fcfbdc2b5578c6a1262a2c8fa65c14",
-    "what": "Squirrel S (couch/agent/squirrel.py at ee2d693) after 6000 offline updates on the 13 clean stores only (dreamed over own play, no live play): token world model with the own-command loss, reachability head, goal-conditioned actor and critic, ensemble curiosity; rewards from the declared own-sense rule (-1 death, +1 new-scene arrival)",
-    "measured": "R155 held-out surgery: own_command_acc 0.61, death/arrival AUC 0.994/0.999, imagined goal distance 35.3 vs 53.2 without goal; no gameplay read yet",
-    "compliance": "Own stored play under H3 with the clean-store list; no telemetry, thinker, restores or human data in learning",
-    "added": "2026-10-27"
-  },
-  "squirrel_birth_s": {
-    "path": "runs/lab/Q3-squirrel-whole/20261027-211602/learn/birth.pt",
-    "sha256": "98ba70bac7e3cbffc1311e271e36fefae71a76265d467b1a2102cf4b79ddf7b8",
-    "what": "The same squirrel S network at initialisation (seed 11), before any update: the untrained copy",
-    "measured": "untrained; no read yet",
-    "compliance": "no learning",
-    "added": "2026-10-27"
-  },
-  "squirrel_imitate_s": {
-    "path": "runs/lab/Q3-squirrel-imitate/20261027-221409/learn/parent.pt",
-    "sha256": "318ae7860d7b72fcf6fdfdd6a6ad348baba7c41a8e526a782af8e98dddeda9c7",
-    "what": "Squirrel S after the credit card (14000 updates) plus 4000 offline updates of self-imitation with lambda-0.98 credit (couch/agent/squirrel.py at 59dbc5a): the world model's longest-trained state; its actor is close to plain imitation of the stored controllers",
-    "measured": "R159: real time from power-on, 8 bodies x 10 min, seed 9001: within 3000 units of the door 7/8, door stage 2/8, castle 0/8, mostly swimming in the moat",
-    "compliance": "own stored play only (13 clean stores), own-sense rewards, no telemetry",
-    "added": "2026-10-28"
-  }
+ "f5_dyn": {
+  "path": "runs/hands/f5/dyn.pt",
+  "sha256": "0343910c2fdf0702fb02ba519486aeba2ff029dccc147c9c33dae8430d14c7a9",
+  "what": "Dyn controller (controls learned by coherent random experiments, 2-s foot dynamics, random-shooting planner); the frozen 'hands' from 10-17 to 10-24; 222,255 recorded updates",
+  "measured": "audit23 frozen, 12 new-seed bodies, 20 min real time, thinker off: castle 4/12, course 3/12, 0 stars (runs/audit23/RESULT.md)",
+  "compliance": "not in the PROVENANCE 10-24 list of telemetry-contaminated models; labels from own foot/flow heads",
+  "added": "2026-10-25"
+ },
+ "jepa_v2": {
+  "path": "runs/s5/learner/jepa/v2/gate_final.pt",
+  "sha256": "deffc887905e938d625e2777bd9f11184ed42b307228fd0980f9ad52a34abbc4",
+  "what": "JEPA latent world model v2 (couch/agent/learn.py) trained self-supervised on the clean stores (runs/s5/learner/CLEAN_STORES.json), 171,600 steps",
+  "measured": "executed vs shuffled chunk AUC 0.843 at 1 s, 0.772 at 2 s, 0.607 at 5 s; relation triplets 11-16%; its CEM planner never steered live (r3/r4 on = off = shuffled)",
+  "compliance": "self-supervised on the clean-store list; the LOOP_ON ledger built on it was telemetry-tuned and is not part of this baseline",
+  "added": "2026-10-25"
+ },
+ "q2_parent_sol": {
+  "path": "runs/lab/Q2-C0f-trace/20261025-232251/parent.pt",
+  "sha256": "e07d5249951ef193e6601454990fd2c98e3c760f190b5f2fa8b8f20194484220",
+  "what": "Q2's parent for couch.agent.climb: f5's Dyn, foot and flow, goals from the Sol-distilled f5_sol head (R043, no objective line), a zero-output Q head and a fresh chunk head in one checkpoint; beta 1.934, tau 64.4 s, c 0.1252, no cap, chunk weight 200, eps 0.1 (scripts/parent.py)",
+  "measured": "R045 (the same goals through couch.agent.hands): 32 bodies x 20 min real time from power-on, castle 11/32 (3 before the first death), painting room 8/32 (2), BoB 0; R046: through climb its frozen choices equal the parent's",
+  "compliance": "Sol labels from the frozen D008 brief with no objective line (R043); no telemetry in labels, thresholds or selection; Dyn accepted as own experience (D016)",
+  "added": "2026-10-25"
+ },
+ "q3_parent": {
+  "path": "runs/lab/Q3-C0-rebind/20261026-111058/parent/parent.pt",
+  "sha256": "124db40637ab8c500d801878fca6c7fedf274bda96b5d0d1bc6fd20e796e22e7",
+  "what": "Q3's parent for couch.agent.two: f5's Dyn, foot and flow (frozen), the f5_sol pointer head as the reflex between answers (R043), constant chunk and twin heads at w 0; the thinker gpt-6.1-sol at medium effort with the PLAY text player.HANDS, REFLECT, the short base instructions and the D008 brief (e154275c), cadence 12 s between asks, a 1.5-s camera-turn window, at most 4 thinker calls in flight across processes with starts 1 s apart (R056), 1-5 tries of at most 20 s, 10-s edges, frames 15/10/5/0 s old, 16 bodies per process, and the time-zero notebook (one REFLECT call on the brief alone, notebook sha cd42b684, beside parent.pt); all by hash in the checkpoint's manifest, which couch.agent.two checks at load",
+  "measured": "R054 (the time-zero notebook: 6 sections, 16 assignments, names rule course 14/16 assignments), rebound unchanged in R055 and R057; thinker-led base read pending (Q3-C0a-base)",
+  "compliance": "Sol's own prior writes the notebook (H2: names are reported, R043's rule); no telemetry in labels, thresholds or selection; Dyn accepted as own experience (D016); the notebook copy is read-only in every read",
+  "added": "2026-10-26"
+ },
+ "q3_body_parent": {
+  "path": "runs/lab/Q3-body-parent/20261026-161423/parent/parent.pt",
+  "sha256": "dac7d0b0e2c6513bdf523e7aa9db6ccf60f8288cad141dcf7627754734fdaf39",
+  "what": "R066 frozen f5 Dyn, foot, flow and clean f5_sol reflex with Terra time-zero notebook; parent used unchanged by D025 and D026. Body heads are initialized by couch.agent.body; gates are closed in the parent.",
+  "measured": "R066 parent creation, R067 body trace, R074 pointer trace; Q3-point-learn launched 2026-10-27. No learned gameplay improvement established.",
+  "compliance": "Own-experience f5 lineage accepted under D016. Terra wrote its notebook from the D008 brief alone, R066. No telemetry enters the learner. All original baselines remain unchanged.",
+  "added": "2026-10-27"
+ },
+ "q3_motion_128": {
+  "path": "runs/lab/Q3-motion-control-native/20261027-155037/sealed/parent.pt",
+  "sha256": "587942b8b7d720b3760095e71e37b9d09502d746a4f48b8060826dbb899fcc64",
+  "what": "R128 continuing native motion learner before steering,2336fitted rows/2361retained rows; old q3_body_parent and token learner state kept. Sealed before Q3-motion-control-native.",
+  "measured": "R128 own-motion learning and exact continuation only; no useful motion control measured.",
+  "compliance": "Own adjacent pixels and complete applied pad intervals only. No human/model grades or telemetry targets. Immutable copy; original R128 lifetime continues.",
+  "added": "2026-10-27"
+ },
+ "q3_goal_parent": {
+  "path": "runs/lab/Q3-goal-control-native/20261027-171118/sealed/parent.pt",
+  "sha256": "b8402a78dcebd16fedafaabfef5d6164149c54f741a9bcc23fb46d869d05986a",
+  "what": "R085 full learned pointer lifetime sealed before goal-choice extension; original navigator, optimizer, replay, words and notebook preserved. Goal-selector prior is candidate0.",
+  "measured": "R085 partial frozen water-exit improvement; no learned policy star. R137 goal-extension baseline retained before its new samples.",
+  "compliance": "Own experience under D026; no new telemetry-derived labels. Original baseline remains immutable, notebook beside it.",
+  "added": "2026-10-27"
+ },
+ "squirrel_parent_s": {
+  "path": "runs/lab/Q3-squirrel-whole/20261027-211602/learn/parent.pt",
+  "sha256": "c7a3d9f7f31695007f36bde81d641fe491fcfbdc2b5578c6a1262a2c8fa65c14",
+  "what": "Squirrel S (couch/agent/squirrel.py at ee2d693) after 6000 offline updates on the 13 clean stores only (dreamed over own play, no live play): token world model with the own-command loss, reachability head, goal-conditioned actor and critic, ensemble curiosity; rewards from the declared own-sense rule (-1 death, +1 new-scene arrival)",
+  "measured": "R155 held-out surgery: own_command_acc 0.61, death/arrival AUC 0.994/0.999, imagined goal distance 35.3 vs 53.2 without goal; no gameplay read yet",
+  "compliance": "Own stored play under H3 with the clean-store list; no telemetry, thinker, restores or human data in learning",
+  "added": "2026-10-27"
+ },
+ "squirrel_birth_s": {
+  "path": "runs/lab/Q3-squirrel-whole/20261027-211602/learn/birth.pt",
+  "sha256": "98ba70bac7e3cbffc1311e271e36fefae71a76265d467b1a2102cf4b79ddf7b8",
+  "what": "The same squirrel S network at initialisation (seed 11), before any update: the untrained copy",
+  "measured": "untrained; no read yet",
+  "compliance": "no learning",
+  "added": "2026-10-27"
+ },
+ "squirrel_imitate_s": {
+  "path": "runs/lab/Q3-squirrel-imitate/20261027-221409/learn/parent.pt",
+  "sha256": "318ae7860d7b72fcf6fdfdd6a6ad348baba7c41a8e526a782af8e98dddeda9c7",
+  "what": "Squirrel S after the credit card (14000 updates) plus 4000 offline updates of self-imitation with lambda-0.98 credit (couch/agent/squirrel.py at 59dbc5a): the world model's longest-trained state; its actor is close to plain imitation of the stored controllers",
+  "measured": "R159: real time from power-on, 8 bodies x 10 min, seed 9001: within 3000 units of the door 7/8, door stage 2/8, castle 0/8, mostly swimming in the moat",
+  "compliance": "own stored play only (13 clean stores), own-sense rewards, no telemetry",
+  "added": "2026-10-28"
+ },
+ "squirrel_practice_castle": {
+  "path": "runs/lab/Q3-squirrel-practice5/20261028-160825/learn/learner.pt",
+  "sha256": "0b0e72dbbf3e2ba67a015b0ebfe1e91f2bf2b538e16aaaba11df8d5ce8e2407f",
+  "what": "Squirrel S after offline self-imitation of stored successes (R170) and about 4 hours of live practice from power-on (R174, R176, R177; couch/agent/squirrel.py at 10eec3e): split learner, self-imitation of fresh decisions whose exact return beat the critic, credit cut at deaths, presses held at 0.75, half of each batch from the 13 clean stores; the best practised player of 10-28",
+  "measured": "R177 last checkpoint (same weights, u78333): lock-step from power-on, 48 bodies x 6 game-min, seed 9001, before a first death castle 39/48, painting room 27/48, Bob-omb Battlefield 3/48; its ancestor R174 in real time (R175, 24 x 5 min, seed 9101): castle 11/24, painting room 5, BoB 1, capture-to-pad p99 28 ms. About 45% of grounds time in the moat; no star.",
+  "compliance": "own play and own stored play only, own-sense rewards (sensed deaths, scene arrivals new to the life), telemetry only in the evaluator, no restores, no thinker, no human data",
+  "added": "2026-10-28"
+ }
 }

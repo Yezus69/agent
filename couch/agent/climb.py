@@ -102,8 +102,7 @@ class Sense:
                     paid, st["paid"] = True, st["paid"] + 1
         if cur:
             self.paid[i] = st["paid"]
-        self.events.append({"body": i, "a": int(f["a"]), "b": int(f["b"]), "kind": k, "paid": paid, "dist": dist, "life": int(st["life"]) if st else -1, "gameover": over and cur}
-                           | ({"scene": s} if self.every and paid else {}))
+        self.events.append({"body": i, "a": int(f["a"]), "b": int(f["b"]), "kind": k, "paid": paid, "dist": dist, "life": int(st["life"]) if st else -1, "gameover": over and cur})
         if k == "death" and cur:
             self.newlife(i, f["b"])
 

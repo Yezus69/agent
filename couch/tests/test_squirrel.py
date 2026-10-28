@@ -265,7 +265,7 @@ def test_split_learner_trains_on_the_shared_replay_and_play_loads_its_weights(tm
     run.mkdir()
     cfg = dict(learn_device=DEV, run=str(run), envs=n, old=0.0, stores="", labels="", focus=0.25, shuffle=0, seed=7, pub_every=1.0, log_every=1.0, keep_min=0.05,
                beta=0.01, ratio=64.0, cap=90000, size="S", batch=8, plan=1, plan_h=10, explore=0.2, contrast=1.0, goal_p=0.25, kappa=0.05, mc=1.0, sil=1.0, stick=0.75,
-               lr=1e-4, plan_q=0.0, plan_prior=0.02, plan_m=8, nav=0.5)
+               lr=1e-4, plan_q=0.0, plan_prior=0.02, plan_m=8)
     ag = sq.load(str(src), n, DEV, learn=True, **drv.knobs(argparse.Namespace(**cfg)))
     w0 = {k: v.clone() for k, v in ag.actor.state_dict().items()}
     arrays = ag.replay.share()
@@ -337,15 +337,3 @@ def test_self_imitation_ignores_held_presses_and_unpaid_rows():
     G[:] = 0.0
     ag.train_step((x, a, r, f, G, np.zeros_like(h)))
     assert ag.stats["sil_pos"] == 0.0 and ag.stats["sil"] == 0.0
-
-
-def test_habituation_pays_a_scene_less_each_time_it_is_reached_and_a_new_scene_in_full():
-    import squirrel as drv
-    fr = drv.Frontier(2.0)
-    a, b = np.eye(64)[0], np.eye(64)[1]
-    pays = [fr.pay(a) for _ in range(5)]
-    assert pays[0] == 1.0 and all(x > y for x, y in zip(pays[1:], pays[2:])) and abs(pays[1] - 1 / np.sqrt(1.5)) < 1e-6
-    assert fr.pay(b) == 1.0 and fr.pay(a * 0.999 + b * 0.01) < 1.0
-    fr2 = drv.Frontier(1.0)
-    assert min(fr2.pay(a) for _ in range(500)) == 0.1
-    assert fr.report()["scenes"] == 2

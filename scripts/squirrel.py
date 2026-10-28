@@ -46,28 +46,6 @@ class Senses:
         return tok, lives, dark, self.sense.step(t, dark, lives, mt, first)
 
 
-class Frontier:
-    def __init__(self, k, floor=0.1, c=SCENE_C):
-        self.k, self.floor, self.c, self.sig, self.n, self.paid = float(k), float(floor), c, [], [], []
-
-    def pay(self, s):
-        s, v = np.asarray(s, np.float32), 1.0
-        d = 1 - np.stack(self.sig) @ s if self.sig else np.ones(1)
-        j = int(d.argmin())
-        if self.sig and d[j] <= self.c:
-            v = max(self.floor, 1.0 / float(np.sqrt(1.0 + self.n[j] / self.k)))
-            self.n[j] += 1
-        else:
-            self.sig.append(s)
-            self.n.append(1)
-        self.paid.append(v)
-        return v
-
-    def report(self):
-        out, self.paid = {"scenes": len(self.sig), "pay_mean": round(float(np.mean(self.paid)), 3) if self.paid else None, "top_counts": sorted(self.n)[-4:]}, []
-        return out
-
-
 def pads(act, n):
     out = np.zeros((n, 1 + len(BUTTONS)), np.int64)
     out[:, :1 + NB] = act
@@ -301,7 +279,7 @@ def operate(agent, run, rng, tag):
 
 def knobs(a):
     return dict(seed=a.seed, shuffle=bool(a.shuffle), beta=a.beta, ratio=a.ratio, cap=a.cap, size=a.size, old=a.old, batch=a.batch, plan=a.plan, plan_h=a.plan_h, explore=a.explore,
-                contrast=a.contrast, goal_p=a.goal_p, kappa=a.kappa, mc=a.mc, sil=a.sil, stick=a.stick, lr=a.lr, plan_q=a.plan_q, plan_prior=a.plan_prior, plan_m=a.plan_m, nav=a.nav)
+                contrast=a.contrast, goal_p=a.goal_p, kappa=a.kappa, mc=a.mc, sil=a.sil, stick=a.stick, lr=a.lr, plan_q=a.plan_q, plan_prior=a.plan_prior, plan_m=a.plan_m)
 
 
 def stores_of(a):
@@ -310,7 +288,7 @@ def stores_of(a):
 
 def publish(agent, run):
     tmp = Path(run) / "pub.tmp"
-    torch.save({"model": agent.state_dict(), "updates": agent.updates, "online": agent.online, "goal_f": agent.goal_f.cpu()}, tmp)
+    torch.save({"model": agent.state_dict(), "updates": agent.updates, "online": agent.online}, tmp)
     os.replace(tmp, Path(run) / "pub.pt")
 
 
@@ -328,7 +306,6 @@ def learner(cfg, src, arrays):
             agent.prefill()
         agent.stores.start(a.seed, agent.T, workers=12)
     rng = np.random.default_rng(54321)
-    set_goals(agent)
     publish(agent, run)
     t0 = t_pub = t_log = t_op = t_keep = time.time()
     last = (agent.updates, agent.replay.t, t0)
@@ -339,8 +316,6 @@ def learner(cfg, src, arrays):
             continue
         agent.train_step(log=agent.updates % 25 == 0)
         agent.online += 1
-        if agent.online % 1000 == 0:
-            set_goals(agent)
         now = time.time()
         if now - t_pub >= a.pub_every:
             publish(agent, run)
@@ -363,38 +338,10 @@ def learner(cfg, src, arrays):
     publish(agent, run)
 
 
-@torch.no_grad()
-def set_goals(agent, k=512, back=30, T=32, seed=3):
-    st = agent.stores
-    if st is None or agent.nav <= 0:
-        return
-    rng = np.random.default_rng(seed)
-    if agent.shuffle:
-        picks = []
-        while len(picks) < k:
-            j = int(rng.choice(len(st.items), p=st.w))
-            picks.append((j, int(rng.integers(T + back, st.items[j]["R"])), int(rng.integers(st.items[j]["n"]))))
-    else:
-        arr = [(j, row, i) for j, row, i, d in st.arrivals() if d == 1 and row >= T + back]
-        picks = [arr[q] for q in rng.permutation(len(arr))[:k]]
-    feats = []
-    for c in range(0, len(picks), 64):
-        rows = [st.seq(j, row - back - T + 1, i, T) for j, row, i in picks[c:c + 64]]
-        x, a, f = (np.stack([r[q] for r in rows]) for q in (0, 1, 3))
-        f[:, 0] = True
-        with agent.amp():
-            h, z, _, _ = agent.observe_seq(torch.as_tensor(x, device=agent.dev), onehot(torch.as_tensor(a, device=agent.dev)), torch.as_tensor(f, device=agent.dev))
-        feats.append(torch.cat([h[:, -1], z[:, -1]], -1).float())
-    agent.goal_f = torch.cat(feats)
-
-
 def offline(agent, run, updates, log_every=200, every=2000, keep=False):
     t0, last, rng = time.time(), time.time(), np.random.default_rng(12345)
-    set_goals(agent)
     operate(agent, run, rng, "offline 0")
     for u in range(updates):
-        if u and u % 1000 == 0:
-            set_goals(agent)
         s = agent.train_step(log=(u + 1) % log_every == 0)
         if (u + 1) % log_every == 0:
             now = time.time()
@@ -415,7 +362,7 @@ def offline(agent, run, updates, log_every=200, every=2000, keep=False):
     operate(agent, run, rng, "offline end")
 
 
-def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None, marks=(), log_every=60.0, rt=False, goals=None, keep_min=0.0, pub=None, frontier=None):
+def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None, marks=(), log_every=60.0, rt=False, goals=None, keep_min=0.0, pub=None):
     run = Path(run)
     t = agent.steps
     off = (agent.replay.t - agent.steps) if agent.learn else 0
@@ -430,8 +377,7 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
         restart = np.zeros(n, bool)
         for e in events:
             acc[e["kind"]] = acc.get(e["kind"], 0) + 1
-            sig = e.pop("scene", None)
-            v = -1.0 if e["kind"] == "death" else (frontier.pay(sig) if frontier is not None and sig is not None else 1.0) if e["kind"] == "arrival" and e.get("paid") else 0.0
+            v = -1.0 if e["kind"] == "death" else 1.0 if e["kind"] == "arrival" and e.get("paid") else 0.0
             acc["paid"] += int(bool(e.get("paid")))
             if e.get("gameover"):
                 restart[e["body"]] = True
@@ -441,10 +387,6 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
                 acc["written" if ok else "late"] += 1
                 if trace is not None:
                     trace.event(e, e["b"] + off, v)
-            if e["kind"] == "death":
-                agent.depth[e["body"]] = 0
-            elif e["kind"] == "arrival" and e.get("paid"):
-                agent.depth[e["body"]] += 1
             if goals is not None:
                 if e["kind"] == "death":
                     goals.life(e["body"], t, e["b"] + off)
@@ -452,7 +394,6 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
                     goals.arrival(e["body"], e["b"] + off, t)
             with open(run / "events.jsonl", "a") as fh:
                 fh.write(json.dumps({"kind": "fade", "tick": int(t), "reward": v} | {k: (v_ if not isinstance(v_, np.generic) else v_.item()) for k, v_ in e.items()}) + "\n")
-        agent.depth[np.asarray(first, bool)] = 0
         agent.observe(tok, np.zeros(n, np.float32), first)
         if goals is not None:
             goals.tick(t, first, t + off)
@@ -486,7 +427,6 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
             if m != pub["mtime"]:
                 sd = torch.load(pub["path"], map_location=agent.dev, weights_only=False)
                 agent.load_state_dict(sd["model"])
-                agent.goal_f = sd.get("goal_f", agent.goal_f).to(agent.dev)
                 agent.updates, agent.online, pub["mtime"] = sd["updates"], sd["online"], m
         t += 1
         bh = t * n / 36000
@@ -506,9 +446,7 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
                 row["goals"] = goals.report()
                 gd = agent.goal_dist()
                 row["goal_dist_mean"] = round(float(gd[goals.goal >= 0].mean()), 3) if (goals.goal >= 0).any() else None
-            row |= {k: round(v, 4) for k, v in (agent.plan_stats | agent.nav_stats).items()} | {"depth_mean": round(float(agent.depth.mean()), 3)}
-            if frontier is not None:
-                row["frontier"] = frontier.report()
+            row |= {k: round(v, 4) for k, v in agent.plan_stats.items()}
             if agent.learn and agent.online and pub is None:
                 row |= {k: round(v, 5) for k, v in agent.stats.items()} | {"action_effect_kl": effect(agent)}
             with open(run / "log.jsonl", "a") as fh:
@@ -564,8 +502,6 @@ def main():
     ap.add_argument("--stick", type=float, default=None, help="each tick, the previous pad is held with this probability instead of the actor's new sample (default: the checkpoint's)")
     ap.add_argument("--learn-device", default="", help="train in a separate process on this device while the play loop runs (shared replay; weights published every --pub-every s)")
     ap.add_argument("--pub-every", type=float, default=15.0)
-    ap.add_argument("--habit", type=float, default=0.0, help="habituation of the new-scene reward across lives: a paid arrival in a scene already reached n times pays max(0.1, 1/sqrt(1 + n/habit)); 0 = always 1")
-    ap.add_argument("--nav", type=float, default=None, help="share of ticks on which the map navigator picks the press (the candidate press its progress critic predicts brings the body fastest toward the nearest remembered first-arrival state on its learned place map); 0 = the actor alone; also turns on the map's training (default: the checkpoint's)")
     ap.add_argument("--load-replay", type=int, default=1, help="when starting from a checkpoint, also load its saved replay (<stem>_replay.npz) if the body count matches")
     ap.add_argument("--mc", type=float, default=1.0, help="weight of the critic loss toward each remembered tick's exact discounted return of sensed rewards (credit along all of remembered time, gamma 0.997)")
     ap.add_argument("--lr", type=float, default=1e-4, help="actor and critic learning rate")
@@ -610,7 +546,6 @@ def main():
         if agent.shuffle:
             agent.prefill()
         agent.stores.start(a.seed, agent.T, workers=12)
-        set_goals(agent)
     if not a.frozen and a.offline and not (a.resume and own.exists()):
         agent.save(run / "birth.pt")
         agent.beta = a.offline_beta
@@ -643,8 +578,7 @@ def main():
     t0 = agent.steps
     stop = lambda t, wall: bool((a.hours and (t - t0) * a.envs / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60))
     try:
-        t = loop(env, agent, Senses(a.envs, dev), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt), goals=goals, keep_min=a.keep_min, log_every=a.log_every, pub=pub,
-                 frontier=Frontier(a.habit) if a.habit > 0 and not a.frozen else None)
+        t = loop(env, agent, Senses(a.envs, dev), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt), goals=goals, keep_min=a.keep_min, log_every=a.log_every, pub=pub)
     finally:
         if pub is not None:
             (run / "STOP_LEARN").touch()
