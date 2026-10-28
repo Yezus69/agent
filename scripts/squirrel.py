@@ -151,12 +151,16 @@ class Trace:
         cv2.imwrite(str(self.path.with_suffix(".jpg")), np.concatenate([np.concatenate(tiles[j:j + 6], 1) for j in (0, 6)], 0)[..., ::-1])
 
 
+ROUTE, STRIDE, AHEAD, NEAR, EVERY = 1200, 16, 3, 6.0, 5
+
+
 class Goals:
-    def __init__(self, agent, n, stores=None, per_depth=200, timeout=600, retry=150, seed=0):
-        self.ag, self.n, self.timeout, self.retry_t, self.rng = agent, n, timeout, retry, np.random.default_rng(seed)
+    def __init__(self, agent, n, stores=None, per_depth=200, retry=150, seed=0):
+        self.ag, self.n, self.retry_t, self.rng, self.stores = agent, n, retry, np.random.default_rng(seed), stores
         self.lib, self.depth, self.goal = [], np.zeros(n, int), np.full(n, -1)
-        self.since, self.retry = np.zeros(n, int), np.zeros(n, int)
-        self.stats = {"set": 0, "reached": 0, "timeout": 0, "none": 0, "added": 0}
+        self.since, self.retry, self.budget, self.anchor, self.prog = np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.full(n, -1)
+        self.route = [None] * n
+        self.stats = {"set": 0, "reached": 0, "timeout": 0, "none": 0, "added": 0, "lost": 0}
         if stores is not None:
             by = {}
             for j, row, i, d in stores.arrivals():
@@ -164,48 +168,88 @@ class Goals:
             for d, lst in sorted(by.items()):
                 for k in self.rng.permutation(len(lst))[:per_depth]:
                     j, row, i = lst[k]
-                    x, a, _, f = stores.seq(j, row - WIN + 1, i, WIN)
-                    self.lib.append({"depth": int(d), "x": x, "a": a, "f": f, "src": "store"})
+                    it, lo = stores.items[j], max(0, row - ROUTE)
+                    back = np.flatnonzero(it["first"][lo:row, i] | (it["r"][lo:row, i] != 0))
+                    self.lib.append({"depth": int(d), "src": "store", "ref": (j, lo + int(back[-1]) if len(back) else lo, row, i)})
+
+    def feats(self, e):
+        if e["src"] == "store":
+            j, s, row, i = e["ref"]
+            x, a, _, f = self.stores.seq(j, s, i, row - s + 1)
+        else:
+            rp, (s, row, i) = self.ag.replay, e["ref"]
+            if not (rp.t - rp.c <= s and row < rp.t):
+                return None
+            k = np.arange(s, row + 1) % rp.c
+            x, a, f = rp.x[k, i], rp.a[k, i], rp.f[k, i]
+        f = f.copy()
+        f[0] = True
+        w = self.ag.window_feat(x[None], a[None], f[None]) if len(x) <= WIN else None
+        if w is None:
+            with torch.no_grad(), self.ag.amp():
+                h, z, _, _ = self.ag.observe_seq(torch.as_tensor(x[None], device=self.ag.dev), onehot(torch.as_tensor(a[None], device=self.ag.dev)), torch.as_tensor(f[None], device=self.ag.dev))
+            fe = torch.cat([h[0], z[0]], -1).float()
+            idx = sorted(set(range(0, len(fe), STRIDE)) | {len(fe) - 1})
+            return fe[idx]
+        return w
 
     def choose(self, i, t):
         c = [k for k, e in enumerate(self.lib) if e["depth"] == self.depth[i] + 1]
-        if not c:
-            self.goal[i], self.retry[i] = -1, t + 3 * self.retry_t
-            self.ag.clear_goal(i)
-            self.stats["none"] += 1
-            return
-        k = c[int(self.rng.integers(len(c)))]
-        e = self.lib[k]
-        self.ag.set_goal(i, self.ag.window_feat(e["x"][None], e["a"][None], e["f"][None])[0])
-        self.goal[i], self.since[i] = k, 0
-        self.stats["set"] += 1
+        for k in self.rng.permutation(c)[:4] if c else []:
+            fe = self.feats(self.lib[k])
+            if fe is not None:
+                self.route[i], self.goal[i], self.since[i], self.prog[i] = fe, k, 0, -1
+                self.budget[i] = 2 * STRIDE * len(fe) + 300
+                self.steer(i)
+                self.stats["set"] += 1
+                return
+        self.goal[i], self.route[i], self.retry[i] = -1, None, t + 3 * self.retry_t
+        self.ag.clear_goal(i)
+        self.stats["none"] += 1
 
-    def life(self, i, t):
-        self.depth[i] = 0
+    @torch.no_grad()
+    def steer(self, i):
+        fe = self.route[i]
+        s = torch.cat([self.ag.h[i], self.ag.z[i]], -1).float().expand(len(fe), -1)
+        with self.ag.amp():
+            d = self.ag.dist(s, fe).float().cpu().numpy()
+        near = np.flatnonzero(d <= NEAR)
+        p = int(near.max()) if len(near) else int(d.argmin())
+        self.stats["lost"] += int(not len(near))
+        self.prog[i] = p
+        self.ag.set_goal(i, fe[min(p + AHEAD, len(fe) - 1)])
+
+    def life(self, i, t, row):
+        self.depth[i], self.anchor[i] = 0, row
         self.choose(i, t)
 
     def arrival(self, i, row, t):
         self.depth[i] += 1
-        w = self.ag.replay.window(row, i) if self.ag.learn else None
-        if w is not None:
-            self.lib.append({"depth": int(self.depth[i]), "x": w[0], "a": w[1], "f": w[2], "src": "live"})
+        if self.ag.learn:
+            self.lib.append({"depth": int(self.depth[i]), "src": "live", "ref": (max(int(self.anchor[i]), row - ROUTE), row, i)})
             self.stats["added"] += 1
+        self.anchor[i] = row
         self.stats["reached"] += int(self.goal[i] >= 0)
         self.choose(i, t)
 
-    def tick(self, t, first):
+    def tick(self, t, first, row):
         for i in np.flatnonzero(first):
-            self.life(i, t)
+            self.life(i, t, row)
         self.since += 1
-        for i in np.flatnonzero((self.goal >= 0) & (self.since > self.timeout)):
-            self.goal[i], self.retry[i] = -1, t + self.retry_t
+        for i in np.flatnonzero((self.goal >= 0) & (self.since > self.budget)):
+            self.goal[i], self.route[i], self.retry[i] = -1, None, t + self.retry_t
             self.ag.clear_goal(i)
             self.stats["timeout"] += 1
         for i in np.flatnonzero((self.goal < 0) & (self.retry == t)):
             self.choose(i, t)
+        if t % EVERY == 0:
+            for i in np.flatnonzero(self.goal >= 0):
+                self.steer(i)
 
     def report(self):
-        out = dict(self.stats) | {"depth_max": int(self.depth.max()), "depth_mean": round(float(self.depth.mean()), 3), "with_goal": int((self.goal >= 0).sum()),
+        on = [i for i in range(self.n) if self.route[i] is not None]
+        out = dict(self.stats) | {"depth_max": int(self.depth.max()), "depth_mean": round(float(self.depth.mean()), 3), "with_goal": len(on),
+                                  "route_progress": round(float(np.mean([(self.prog[i] + 1) / len(self.route[i]) for i in on])), 3) if on else None,
                                   "library": {int(d): sum(e["depth"] == d for e in self.lib) for d in sorted({e["depth"] for e in self.lib})}}
         self.stats = {k: 0 for k in self.stats}
         return out
@@ -282,14 +326,14 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
                     trace.event(e, e["b"] + off, v)
             if goals is not None:
                 if e["kind"] == "death":
-                    goals.life(e["body"], t)
+                    goals.life(e["body"], t, e["b"] + off)
                 elif e["kind"] == "arrival" and e.get("paid"):
                     goals.arrival(e["body"], e["b"] + off, t)
             with open(run / "events.jsonl", "a") as fh:
                 fh.write(json.dumps({"kind": "fade", "tick": int(t), "reward": v} | {k: (v_ if not isinstance(v_, np.generic) else v_.item()) for k, v_ in e.items()}) + "\n")
         agent.observe(tok, np.zeros(n, np.float32), first)
         if goals is not None:
-            goals.tick(t, first)
+            goals.tick(t, first, t + off)
         act = agent.act()
         if trace is not None:
             trace.tick(t, frames, act)
@@ -375,6 +419,7 @@ def main():
     ap.add_argument("--plan", type=int, default=32, help="candidate futures imagined per body per tick; the best first press is taken (1 = act from the actor alone)")
     ap.add_argument("--plan-h", type=int, default=10)
     ap.add_argument("--explore", type=float, default=0.2, help="share of ticks that take the actor's own sample instead of the plan's best")
+    ap.add_argument("--kappa", type=float, default=0.05, help="planner penalty per unit of normalised world-model disagreement (pessimism toward imagined futures the model is unsure of)")
     ap.add_argument("--contrast", type=float, default=1.0, help="weight of the own-command loss: imagined futures under the executed pads must beat swapped pads")
     ap.add_argument("--goal-p", type=float, default=0.5, help="share of imagined starts given a hindsight goal (a state the same play reached 4-48 ticks later)")
     ap.add_argument("--goals", type=int, default=1, help="real play pursues remembered arrival states one scene deeper than the body's own life so far")
@@ -391,7 +436,7 @@ def main():
     own = run / "learner.pt"
     src = str(own) if a.resume and own.exists() and not a.frozen else a.ckpt
     agent = load(src, a.envs, dev, learn=not a.frozen, seed=a.seed, shuffle=bool(a.shuffle), beta=a.beta, ratio=a.ratio, cap=a.cap, size=a.size, old=a.old, batch=a.batch,
-                 plan=a.plan, plan_h=a.plan_h, explore=a.explore, contrast=a.contrast, goal_p=a.goal_p)
+                 plan=a.plan, plan_h=a.plan_h, explore=a.explore, contrast=a.contrast, goal_p=a.goal_p, kappa=a.kappa)
     if a.init and not src:
         sd = torch.load(a.init, map_location=dev, weights_only=False)["model"]
         own_sd = agent.state_dict()
