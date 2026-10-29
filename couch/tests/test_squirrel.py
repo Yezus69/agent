@@ -406,7 +406,7 @@ def test_split_learner_trains_on_the_shared_replay_and_play_loads_its_weights(tm
     cfg = dict(learn_device=DEV, run=str(run), envs=n, old=0.0, stores="", labels="", focus=0.25, shuffle=0, seed=7, pub_every=1.0, log_every=1.0, keep_min=0.05,
                beta=0.01, ratio=64.0, cap=90000, size="S", batch=8, plan=1, plan_h=10, explore=0.2, contrast=1.0, goal_p=0.25, kappa=0.05, mc=1.0, sil=1.0, stick=0.75,
                lr=1e-4, plan_q=0.0, plan_prior=0.02, plan_m=8, place=1.0, place_init="", store_arrivals=0, contrast_mode=None, place_kind=None, lp=None, lp_lag=None,
-               lp_every=None, lp_pay=None, anchor=None, actor_wait=None, no_camera=None, depth=1.0, depth_q=0.1, lp_init="", hs=None, practice=0, hs_shuffle=None, wm_freeze=None)
+               lp_every=None, lp_pay=None, anchor=None, actor_wait=None, no_camera=None, depth=1.0, depth_q=0.1, lp_init="", hs=None, practice=0, hs_shuffle=None, wm_freeze=None, chooser=0)
     ag = sq.load(str(src), n, DEV, learn=True, **drv.knobs(argparse.Namespace(**cfg)))
     w0 = {k: v.clone() for k, v in ag.actor.state_dict().items()}
     arrays = ag.replay.share()
@@ -594,3 +594,38 @@ def test_frozen_world_model_keeps_its_weights_while_the_hands_learn():
     now = dict(list(ag.rssm.state_dict().items()) + list(ag.enc.state_dict().items()))
     assert all(torch.equal(v, now[k]) for k, v in w0.items())
     assert any(not torch.equal(v, ag.hands.state_dict()[k]) for k, v in h0.items())
+
+
+def test_chooser_shows_rare_remembered_moments_and_its_pick_steers_goal_choice(tmp_path):
+    from concurrent.futures import Future
+    from couch.agent.practice import DESC, Chooser, Practice
+    pr = Practice(2, DEV, cap=512, every=1, cells=8, gate=0.05, refresh=10 ** 9, tau_loc=0.9, near=1, far=20, temp=0.0)
+    basis = torch.nn.functional.normalize(torch.randn(12, DESC, device=DEV), dim=-1)
+    frames = np.random.default_rng(0).integers(0, 255, (2, 240, 320, 3), dtype=np.uint8)
+    for life in range(4):
+        pr.new_life(0, 0)
+        pr.new_life(1, 0)
+        for t in range(12):
+            pr.push(t, torch.stack([basis[t], basis[t]]), t, np.array([True, True]), frames)
+    pr.refresh()
+    asked = []
+
+    def ask(text, imgs):
+        f = Future()
+        f.set_result({"pick": 1, "why": "test"})
+        asked.append((text, imgs[0].shape))
+        return f
+    ch = Chooser(pr, ask, "GAME: test brief.", log=tmp_path / "c.jsonl", every=1.0, k=4)
+    ch.step(10.0)
+    ch.step(10.5)
+    assert asked and "test brief" in asked[0][0] and asked[0][1][2] == 3 and pr.favored is not None and ch.picks == 1
+    fav_entry = int(json.loads(open(tmp_path / "c.jsonl").readline())["entry"])
+    assert torch.allclose(pr.favored, pr.D[fav_entry].float())
+    pr.new_life(0, 100)
+    pr.until[0] = 0
+    r = pr.choose(0, basis[0], 100, only_fav=True)
+    assert r is None or float(pr.D[r["goal"]].float() @ pr.favored) >= 0.9
+    pr.save(tmp_path / "f.pt")
+    p2 = Practice(2, DEV, cap=512, learn=False)
+    p2.load(tmp_path / "f.pt")
+    assert torch.allclose(p2.favored, pr.favored)

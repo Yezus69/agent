@@ -487,7 +487,7 @@ def offline(agent, run, updates, log_every=200, every=2000, keep=False):
 
 
 def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None, marks=(), log_every=60.0, rt=False, goals=None, keep_min=0.0, pub=None, nov=None, arrive=True, fr=None, gate=None, look=None, bored=0, depth=False,
-         practice=None):
+         practice=None, chooser=None):
     import collections
     run = Path(run)
     t = agent.steps
@@ -533,7 +533,9 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
                 fh.write(json.dumps({"kind": "fade", "tick": int(t), "reward": v} | {k: (v_ if not isinstance(v_, np.generic) else v_.item()) for k, v_ in e.items()}) + "\n")
         row = agent.observe(tok, np.zeros(n, np.float32), first)
         if practice is not None:
-            for i, v in practice.step(t, tok, first, dark, row):
+            if chooser is not None:
+                chooser.step(time.time())
+            for i, v in practice.step(t, tok, first, dark, row, frames):
                 if agent.learn:
                     ok = agent.replay.reward(row, int(i), float(v))
                     acc["practice_written" if ok else "late"] += 1
@@ -645,7 +647,7 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
                 row |= {"phi_mean": round(acc["phi_sum"] / max(acc["phi_n"], 1), 4), "phi_max": round(acc["phi_max"], 4), "depth_pos": round(acc["depth_pos"], 4), "depth_neg": round(acc["depth_neg"], 4),
                         "depth_writes": acc["depth_writes"], "depth_late": acc["depth_late"]}
             if practice is not None:
-                row |= {"practice": practice.report(), "practice_written": acc["practice_written"]}
+                row |= {"practice": practice.report(), "practice_written": acc["practice_written"]} | ({"chooser": chooser.report()} if chooser is not None else {})
                 if practice.learn:
                     practice.save(run / "practice.tmp")
                     os.replace(run / "practice.tmp", run / "practice.pt")
@@ -783,6 +785,11 @@ def main():
     ap.add_argument("--hands-pre", type=int, default=0, help="before play, train the hands (a goal-conditioned copy of the actor, used only while a goal is set) this many updates by weighted hindsight on the loaded replay")
     ap.add_argument("--hs-shuffle", type=int, default=None, help="1: the control - the hands learn from goals drawn from random other rows instead of the same life's future")
     ap.add_argument("--wm-freeze", type=int, default=None, help="1: the world model (encoder, dynamics, decoder, reward and reach heads) never updates, so a frozen actor reads the inputs it was trained on")
+    ap.add_argument("--chooser", type=int, default=0, help="1: the thinker sees a sheet of the agent's own rarest remembered moments with the brief every --chooser-every s and picks one to practise; the practice engine favours routes to it (it never scores outcomes)")
+    ap.add_argument("--chooser-every", type=float, default=180.0)
+    ap.add_argument("--chooser-model", default="gpt-6.1-terra")
+    ap.add_argument("--chooser-effort", default="medium")
+    ap.add_argument("--chooser-cap", type=int, default=40, help="no thinker call once the weekly Codex meter reaches this percent")
     a = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     torch.backends.cudnn.benchmark = True
@@ -837,6 +844,13 @@ def main():
         elif not a.frozen and agent.replay is not None and agent.replay.t > 0:
             t_p = time.time()
             print(json.dumps({"practice_prime": practice.prime(agent.replay) | {"seconds": round(time.time() - t_p, 1)}}), flush=True)
+    chooser = s2 = None
+    if a.chooser and practice is not None and not a.frozen:
+        from couch.agent.practice import PICK, Chooser
+        from couch.agent.s2 import S2
+        from couch.configs import load as game_config
+        s2 = S2(model=a.chooser_model, effort=a.chooser_effort, log=run / "s2.jsonl", max_weekly=a.chooser_cap)
+        chooser = Chooser(practice, lambda text, frames: s2.ask(text, frames, schema=PICK, scale=1), game_config("sm64")["brief"], log=run / "chooser.jsonl", every=a.chooser_every)
     json.dump(vars(a) | {"source": src, "params": sum(p.numel() for p in agent.parameters()), "steps0": agent.steps, "updates0": agent.updates}, open(run / "config.json", "a"), indent=1)
     if not a.frozen and not split and (a.offline or a.old > 0):
         agent.stores = Stores(stores_of(a), Path(a.labels or run.parent / "labels"), log=lambda s: (print(s, flush=True), open(run / "stores.jsonl", "a").write(s + "\n")), focus=a.focus,
@@ -891,13 +905,15 @@ def main():
     stop = lambda t, wall: bool((a.hours and (t - t0) * a.envs / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60))
     try:
         t = loop(env, agent, Senses(a.envs, dev), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt), goals=goals, keep_min=a.keep_min, log_every=a.log_every, pub=pub,
-                 nov=nov, arrive=bool(a.arrive), fr=fr, gate=gate, look=look, bored=round(a.bored * 600), depth=bool(agent.depth), practice=practice)
+                 nov=nov, arrive=bool(a.arrive), fr=fr, gate=gate, look=look, bored=round(a.bored * 600), depth=bool(agent.depth), practice=practice, chooser=chooser)
     finally:
         if pub is not None:
             (run / "STOP_LEARN").touch()
         telem.flush()
         if archive is not None:
             archive.close()
+        if s2 is not None:
+            s2.close()
         env.close()
         if pub is not None:
             pub["proc"].join(900)

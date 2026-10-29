@@ -1,6 +1,7 @@
 import collections
 from pathlib import Path
 
+import cv2
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -22,6 +23,7 @@ class Practice:
         self.tau_loc, self.tau_wp, self.tau_goal, self.K = tau_loc, tau_wp, tau_goal, int(cells)
         self.cent, self.nl, self.seen, self.cell = None, None, set(), np.zeros(self.cap, np.int64)
         self.gate_q, self.gate_v = float(gate), np.inf
+        self.thumb, self.favored, self.favor_bonus = [None] * self.cap, None, 4.0
         self.spacing, self.near, self.far, self.window, self.lost_t, self.explore_t = spacing, near, far, window, lost, explore
         self.w_wp, self.w_goal, self.refresh_t, self.cands, self.temp = w_wp, w_goal, refresh, cands, temp
         self.D = torch.zeros(self.cap, DESC, dtype=torch.float16, device=self.dev)
@@ -39,15 +41,19 @@ class Practice:
 
     @staticmethod
     def fresh():
-        return {"set": 0, "none": 0, "success": 0, "lost": 0, "waypoints": 0, "paid": 0.0, "route_len": 0, "pushed": 0, "frontier_dens": 0.0, "ticks_goal": 0, "ticks_explore": 0, "ticks_idle": 0, "gated": 0}
+        return {"set": 0, "none": 0, "success": 0, "lost": 0, "waypoints": 0, "paid": 0.0, "route_len": 0, "pushed": 0, "frontier_dens": 0.0, "ticks_goal": 0, "ticks_explore": 0, "ticks_idle": 0, "gated": 0, "favored": 0}
 
     def new_life(self, i, t, wait=20):
         self.lives += 1
         self.cur_life[i] = self.lives
         self.route[i], self.mode[i], self.until[i], self.gmask[i] = None, 0, t + wait, False
 
-    def push(self, t, d, rows, ok):
+    def push(self, t, d, rows, ok, frames=None):
         for i in np.flatnonzero(ok & (self.cur_life >= 0)):
+            if frames is not None:
+                self.thumb[self.ptr] = cv2.imencode(".jpg", cv2.resize(np.ascontiguousarray(frames[i]), (128, 96), interpolation=cv2.INTER_AREA), [cv2.IMWRITE_JPEG_QUALITY, 80])[1].tobytes()
+            else:
+                self.thumb[self.ptr] = None
             j = self.ptr
             if self.life[j] >= 0:
                 q = self.index[int(self.life[j])]
@@ -93,9 +99,10 @@ class Practice:
             self.gate_v = float(np.quantile(self.dens[:self.N], self.gate_q))
 
     @torch.no_grad()
-    def choose(self, i, d, t):
-        if self.N == 0:
+    def choose(self, i, d, t, only_fav=False):
+        if self.N == 0 or (only_fav and self.favored is None):
             return None
+        fav = (self.D[:self.N].float() @ self.favored).cpu().numpy() >= 0.9 if self.favored is not None else np.zeros(self.N, bool)
         sims = (self.D[:self.N] @ d.half()).float()
         m = (sims >= self.tau_loc).cpu().numpy() & (self.life[:self.N] != self.cur_life[i]) & (self.life[:self.N] >= 0)
         E = np.flatnonzero(m)
@@ -109,10 +116,10 @@ class Practice:
                 continue
             idx = np.fromiter(q, np.int64)
             dt = self.tick[idx] - self.tick[e]
-            c = idx[(dt > self.near) & (dt <= self.far)]
+            c = idx[(dt > self.near) & (dt <= self.far) & (fav[idx] if only_fav else True)]
             if not len(c):
                 continue
-            s = -np.log1p(self.dens[c]) + self.temp * self.rng.gumbel(size=len(c))
+            s = -np.log1p(self.dens[c]) + self.temp * self.rng.gumbel(size=len(c)) + self.favor_bonus * fav[c]
             k = int(np.argmax(s))
             if s[k] > score:
                 score, best = s[k], (e, int(c[k]), idx)
@@ -127,16 +134,16 @@ class Practice:
         return {"idx": way, "cur": 0, "last": t, "start": t, "from": int(e), "goal": int(c), "dens": float(self.dens[c])}
 
     @torch.no_grad()
-    def step(self, t, tok, first, dark, row):
-        return self.advance(t, describe(tok.to(self.dev) if torch.is_tensor(tok) else tok).to(self.dev), first, dark, row)
+    def step(self, t, tok, first, dark, row, frames=None):
+        return self.advance(t, describe(tok.to(self.dev) if torch.is_tensor(tok) else tok).to(self.dev), first, dark, row, frames)
 
     @torch.no_grad()
-    def advance(self, t, d, first, dark, row):
+    def advance(self, t, d, first, dark, row, frames=None):
         for i in np.flatnonzero(first):
             self.new_life(i, t)
         pays = []
         if self.learn and t % self.every == 0:
-            self.push(t, d, row, ~dark)
+            self.push(t, d, row, ~dark, frames)
         if self.learn and t - self.last_refresh >= self.refresh_t:
             self.refresh()
             self.last_refresh = t
@@ -175,15 +182,14 @@ class Practice:
                     self.mode[i] = 0
             else:
                 self.stats["ticks_idle"] += 1
-                if t >= self.until[i] and not dark[i] and self.gate_q > 0 and self.cent is not None and self.nl[int((self.cent @ d[i]).argmax())] > self.gate_v:
-                    self.stats["gated"] += 1
-                    self.mode[i], self.until[i] = 2, t + 50
-                elif t >= self.until[i] and not dark[i]:
-                    r = self.choose(i, d[i], t)
+                if t >= self.until[i] and not dark[i]:
+                    gated = self.gate_q > 0 and self.cent is not None and self.nl[int((self.cent @ d[i]).argmax())] > self.gate_v
+                    r = self.choose(i, d[i], t, only_fav=gated)
                     if r is None:
-                        self.stats["none"] += 1
+                        self.stats["gated" if gated else "none"] += 1
                         self.mode[i], self.until[i] = 2, t + 50
                     else:
+                        self.stats["favored"] += int(gated)
                         self.stats["set"] += 1
                         self.stats["route_len"] += len(r["idx"])
                         self.stats["frontier_dens"] += r["dens"]
@@ -223,14 +229,15 @@ class Practice:
         k = max(s["set"], 1)
         return {"set": s["set"], "none": s["none"], "success": s["success"], "lost": s["lost"], "waypoints": s["waypoints"], "paid": round(s["paid"], 3),
                 "success_per_set": round(s["success"] / k, 3), "route_len_mean": round(s["route_len"] / k, 2), "goal_dens_mean": round(s["frontier_dens"] / k, 1),
-                "memory": int(self.N), "pushed": s["pushed"], "gated": s["gated"], "gate_v": None if not np.isfinite(self.gate_v) else round(self.gate_v, 1),
+                "memory": int(self.N), "pushed": s["pushed"], "gated": s["gated"], "favored_set": s["favored"], "favored": self.favored is not None, "gate_v": None if not np.isfinite(self.gate_v) else round(self.gate_v, 1),
                 "dens_median": float(np.median(self.dens[:self.N])) if self.N else None,
                 "share_goal": round(s["ticks_goal"] / max(1, s["ticks_goal"] + s["ticks_explore"] + s["ticks_idle"]), 3)}
 
     def save(self, path):
         N = self.N
         torch.save({"D": self.D[:N].cpu(), "row": self.row[:N], "body": self.body[:N], "life": self.life[:N], "tick": self.tick[:N], "dens": self.dens[:N],
-                    "ptr": self.ptr, "lives": self.lives, "cent": None if self.cent is None else self.cent.cpu(), "nl": self.nl, "gate_q": self.gate_q, "gate_v": self.gate_v}, Path(path))
+                    "ptr": self.ptr, "lives": self.lives, "cent": None if self.cent is None else self.cent.cpu(), "nl": self.nl, "gate_q": self.gate_q, "gate_v": self.gate_v,
+                    "favored": None if self.favored is None else self.favored.cpu()}, Path(path))
 
     def load(self, path):
         s = torch.load(path, map_location="cpu", weights_only=False)
@@ -241,7 +248,76 @@ class Practice:
         if s.get("cent") is not None:
             self.cent, self.nl = s["cent"].to(self.dev), s["nl"]
             self.gate_q, self.gate_v = float(s.get("gate_q", 0.0)), float(s.get("gate_v", np.inf))
+        if s.get("favored") is not None:
+            self.favored = s["favored"].to(self.dev)
         self.index.clear()
         order = np.argsort(self.tick[:N], kind="stable")
         for j in order:
             self.index[int(self.life[j])].append(int(j))
+
+
+PICK = {"type": "object", "properties": {"pick": {"type": "integer"}, "why": {"type": "string"}}, "required": ["pick", "why"], "additionalProperties": False}
+
+
+class Chooser:
+    def __init__(self, practice, ask, brief, log=None, every=180.0, k=12):
+        self.p, self.ask, self.brief, self.log, self.every, self.k = practice, ask, brief, log, float(every), int(k)
+        self.pending, self.last, self.calls, self.picks = None, -1e18, 0, 0
+
+    def sheet(self):
+        p = self.p
+        js = [j for j in range(p.N) if p.thumb[j] is not None]
+        if len(js) < self.k:
+            return None, None
+        js = np.array(js)
+        order = js[np.lexsort((-p.tick[js], p.dens[js]))]
+        out, cells = [], set()
+        for j in order:
+            if int(p.cell[j]) not in cells:
+                cells.add(int(p.cell[j]))
+                out.append(int(j))
+            if len(out) == self.k:
+                break
+        tiles = []
+        for n, j in enumerate(out):
+            img = cv2.imdecode(np.frombuffer(p.thumb[j], np.uint8), cv2.IMREAD_COLOR)
+            cv2.rectangle(img, (0, 0), (22, 14), (0, 0, 0), -1)
+            cv2.putText(img, str(n + 1), (2, 12), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
+            tiles.append(img)
+        while len(tiles) % 4:
+            tiles.append(np.zeros_like(tiles[0]))
+        grid = np.concatenate([np.concatenate(tiles[r:r + 4], 1) for r in range(0, len(tiles), 4)], 0)
+        return grid[..., ::-1].copy(), out
+
+    def prompt(self):
+        return ("You are the slow planning mind of an agent that is learning to play a video game from its own experience; its fast hands "
+                "learn to reach moments it has already reached. What the game's manual and its own screens tell a player:\n" + self.brief +
+                f"\nThe image shows {self.k} numbered moments that the agent itself has reached, among the rarest in its own memory. The agent will "
+                "practise getting back to one of them and exploring from there. Which ONE should it practise now to make the most progress toward "
+                'the game\'s objective? Answer with JSON {"pick": <number>, "why": "<one sentence>"}.')
+
+    def step(self, now):
+        if self.pending is not None and self.pending[0].done():
+            fut, ids, t0 = self.pending
+            self.pending = None
+            try:
+                ans = fut.result()
+            except Exception as e:
+                ans = {"error": f"{type(e).__name__} {e}"[:200]}
+            pick = ans.get("pick") if isinstance(ans, dict) else None
+            ok = isinstance(pick, int) and 1 <= pick <= len(ids)
+            if ok:
+                self.p.favored = self.p.D[ids[pick - 1]].float()
+                self.picks += 1
+            if self.log:
+                with open(self.log, "a") as fh:
+                    fh.write(__import__("json").dumps({"time": round(now, 1), "secs": round(now - t0, 1), "answer": ans, "ok": ok, "entry": ids[pick - 1] if ok else None,
+                                                       "dens": float(self.p.dens[ids[pick - 1]]) if ok else None, "shown": ids}) + "\n")
+        if self.pending is None and now - self.last >= self.every:
+            img, ids = self.sheet()
+            if img is not None:
+                self.pending, self.last = (self.ask(self.prompt(), [img]), ids, now), now
+                self.calls += 1
+
+    def report(self):
+        return {"calls": self.calls, "picks": self.picks, "favored": self.p.favored is not None}
