@@ -641,7 +641,7 @@ class Stores:
 
 class Squirrel(nn.Module):
     def __init__(self, n, device="cuda", seed=0, shuffle=False, beta=0.05, ratio=64, cap=600_000, size="S", batch=16, seq=64, horizon=15,
-                 gamma=GAMMA, lam=0.95, eta=3e-4, learn=True, warm=2048, old=0.5, contrast=1.0, goal_p=0.25, plan=32, plan_h=10, explore=0.2, kappa=0.05, mc=1.0, sil=1.0, stick=0.0, lr=1e-4, plan_q=0.0, plan_prior=0.02, plan_m=8, place=0.0, arrays=None, contrast_mode="legacy", imagine_hold=True, place_kind="v1", lp=0, lp_lag=2000, lp_every=250, lp_k=8, lp_pay=0.0, anchor=0.0, actor_wait=0):
+                 gamma=GAMMA, lam=0.95, eta=3e-4, learn=True, warm=2048, old=0.5, contrast=1.0, goal_p=0.25, plan=32, plan_h=10, explore=0.2, kappa=0.05, mc=1.0, sil=1.0, stick=0.0, lr=1e-4, plan_q=0.0, plan_prior=0.02, plan_m=8, place=0.0, arrays=None, contrast_mode="legacy", imagine_hold=True, place_kind="v1", lp=0, lp_lag=2000, lp_every=250, lp_k=8, lp_pay=0.0, anchor=0.0, actor_wait=0, no_camera=0):
         super().__init__()
         torch.manual_seed(seed)
         z = SIZES[size]
@@ -669,7 +669,7 @@ class Squirrel(nn.Module):
         self.lp, self.lp_lag, self.lp_every, self.lp_k = int(lp), int(lp_lag), int(lp_every), int(lp_k)
         self.lp_head = mlp(F_ + NA, 1, z["units"], zero=True)
         self._snaps, self._oldwm, self.lp_pay, self._lp_last = [], None, float(lp_pay), np.full(n, -1, np.int64)
-        self.anchor, self.actor_wait, self._parent_actor, self._u0 = float(anchor), int(actor_wait), None, None
+        self.anchor, self.actor_wait, self._parent_actor, self._u0, self.no_camera = float(anchor), int(actor_wait), None, None, int(no_camera)
         self.place_kind = place_kind
         if place_kind == "v2":
             from couch.agent.drives import Place2
@@ -775,7 +775,7 @@ class Squirrel(nn.Module):
     def act(self):
         f, g, m = torch.cat([self.h, self.z], -1), self.gfeat, self.gmask
         with self.amp():
-            a = sample(self.actor(f, g, m))
+            a = self.nocam(sample(self.actor(f, g, m)))
             if self.plan > 1:
                 a = self.search(a, f, g, m)
         a = a.cpu().numpy().astype(np.uint8)
@@ -788,7 +788,7 @@ class Squirrel(nn.Module):
     def search(self, a, f, g, m):
         P, M, n, D = self.plan, self.plan_m, self.n, self.rssm.deter
         logits = self.actor(f.repeat_interleave(P, 0), g.repeat_interleave(P, 0), m.repeat_interleave(P, 0))
-        cand = sample(logits).view(n, P, -1)
+        cand = self.nocam(sample(logits)).view(n, P, -1)
         cand[:, 0] = a
         prior = logp_ent(logits, cand.view(n * P, -1))[0].float().view(n, P)
         initial = cand.view(n * P, -1).repeat_interleave(M, 0)
@@ -1021,6 +1021,12 @@ class Squirrel(nn.Module):
                           "V_real": float(v_slow[ok].mean()) if ok.any() else 0.0, "goal_boundary_rejected": int((~safe_goal).sum()), **pstats, **ac}
         return self.stats
 
+    def nocam(self, a):
+        if self.no_camera:
+            a = a.clone()
+            a[..., 4:8] = 0
+        return a
+
     def wm_parts(self):
         return {"enc": self.enc, "rssm": self.rssm, "dec": self.dec}
 
@@ -1137,7 +1143,7 @@ class Squirrel(nn.Module):
         h, z, a = f0[:, :D], f0[:, D:], previous
         hs, zs, acts, decisions = [h], [z], [], []
         for t in range(self.Hz if horizon is None else horizon):
-            proposal = sample(self.actor(torch.cat([h, z], -1), g, m))
+            proposal = self.nocam(sample(self.actor(torch.cat([h, z], -1), g, m)))
             fresh = torch.ones(len(f0), dtype=torch.bool, device=self.dev)
             if self.imagine_hold and self.stick:
                 fresh = torch.rand(len(f0), device=self.dev) >= self.stick
@@ -1248,7 +1254,7 @@ class Squirrel(nn.Module):
                 "rng": self.rng.bit_generator.state, "arng": self.arng.bit_generator.state, "gen": self.gen.get_state(), "torch": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
                 "cfg": {"n": self.n, "shuffle": self.shuffle, "beta": self.beta, "ratio": self.ratio, "size": self.size, "B": self.B, "T": self.T, "Hz": self.Hz, "old": self.old,
                         "gamma": self.gamma, "lam": self.lam, "eta": self.eta, "warm": self.warm, "contrast": self.contrast_w, "contrast_mode": self.contrast_mode, "goal_p": self.goal_p, "plan": self.plan,
-                        "plan_h": self.plan_h, "explore": self.explore, "kappa": self.kappa, "mc": self.mc, "sil": self.sil, "stick": self.stick, "lr": self.lr, "plan_q": self.plan_q, "plan_prior": self.plan_prior, "plan_m": self.plan_m, "place": self.place_w, "place_kind": self.place_kind, "lp": self.lp, "lp_lag": self.lp_lag, "lp_every": self.lp_every, "lp_k": self.lp_k, "lp_pay": self.lp_pay, "anchor": self.anchor, "actor_wait": self.actor_wait, "imagine_hold": self.imagine_hold, "cap": None if self.replay is None else self.replay.c * self.n},
+                        "plan_h": self.plan_h, "explore": self.explore, "kappa": self.kappa, "mc": self.mc, "sil": self.sil, "stick": self.stick, "lr": self.lr, "plan_q": self.plan_q, "plan_prior": self.plan_prior, "plan_m": self.plan_m, "place": self.place_w, "place_kind": self.place_kind, "lp": self.lp, "lp_lag": self.lp_lag, "lp_every": self.lp_every, "lp_k": self.lp_k, "lp_pay": self.lp_pay, "anchor": self.anchor, "actor_wait": self.actor_wait, "no_camera": self.no_camera, "imagine_hold": self.imagine_hold, "cap": None if self.replay is None else self.replay.c * self.n},
                 "replay_t": None if self.replay is None else self.replay.t}
 
     def save(self, path, replay=False, replay_reference=None):
@@ -1318,7 +1324,7 @@ def adapt(sd, ref):
 
 def load(path, n, device="cuda", learn=True, replay=True, **kw):
     cfg = torch.load(path, map_location="cpu", weights_only=False)["cfg"] if path and Path(path).exists() else {}
-    keep = {k: cfg[k] for k in ("beta", "size", "shuffle", "contrast", "contrast_mode", "goal_p", "plan", "plan_h", "explore", "kappa", "mc", "sil", "stick", "lr", "plan_q", "plan_prior", "plan_m", "place", "place_kind", "lp", "lp_lag", "lp_every", "lp_k", "lp_pay", "anchor", "actor_wait", "imagine_hold", "gamma", "lam", "eta", "warm", "old", "ratio", "cap") if cfg.get(k) is not None}
+    keep = {k: cfg[k] for k in ("beta", "size", "shuffle", "contrast", "contrast_mode", "goal_p", "plan", "plan_h", "explore", "kappa", "mc", "sil", "stick", "lr", "plan_q", "plan_prior", "plan_m", "place", "place_kind", "lp", "lp_lag", "lp_every", "lp_k", "lp_pay", "anchor", "actor_wait", "no_camera", "imagine_hold", "gamma", "lam", "eta", "warm", "old", "ratio", "cap") if cfg.get(k) is not None}
     keep.update({new: cfg[old] for old, new in (("B", "batch"), ("T", "seq"), ("Hz", "horizon")) if old in cfg})
     agent = Squirrel(n, device, learn=learn, **(keep | {k: v for k, v in kw.items() if v is not None}))
     if path and Path(path).exists():

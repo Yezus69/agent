@@ -320,7 +320,7 @@ def operate(agent, run, rng, tag):
 
 def knobs(a):
     return dict(seed=a.seed, shuffle=bool(a.shuffle), beta=a.beta, ratio=a.ratio, cap=a.cap, size=a.size, old=a.old, batch=a.batch, plan=a.plan, plan_h=a.plan_h, explore=a.explore,
-                contrast=a.contrast, contrast_mode=a.contrast_mode, goal_p=a.goal_p, kappa=a.kappa, mc=a.mc, sil=a.sil, stick=a.stick, lr=a.lr, plan_q=a.plan_q, plan_prior=a.plan_prior, plan_m=a.plan_m, place=a.place, place_kind=a.place_kind, lp=a.lp, lp_lag=a.lp_lag, lp_every=a.lp_every, lp_pay=a.lp_pay, anchor=a.anchor, actor_wait=a.actor_wait)
+                contrast=a.contrast, contrast_mode=a.contrast_mode, goal_p=a.goal_p, kappa=a.kappa, mc=a.mc, sil=a.sil, stick=a.stick, lr=a.lr, plan_q=a.plan_q, plan_prior=a.plan_prior, plan_m=a.plan_m, place=a.place, place_kind=a.place_kind, lp=a.lp, lp_lag=a.lp_lag, lp_every=a.lp_every, lp_pay=a.lp_pay, anchor=a.anchor, actor_wait=a.actor_wait, no_camera=a.no_camera)
 
 
 def stores_of(a):
@@ -646,6 +646,7 @@ def main():
     ap.add_argument("--lp", type=int, default=None, help="1: the curiosity stream pays learning progress (an older world-model snapshot's k-step prediction error minus the current one's on the freshest own play, learned by a head and paid in imagination) instead of ensemble disagreement")
     ap.add_argument("--lp-lag", type=int, default=None, help="updates between the old snapshot and the current world model")
     ap.add_argument("--lp-every", type=int, default=None, help="updates between snapshots")
+    ap.add_argument("--no-camera", type=int, default=None, help="1: the agent has no camera buttons (C bits zeroed in acting, search and imagination); the game's own camera still follows")
     ap.add_argument("--lp-init", default="", help="an earlier checkpoint of the lineage whose world model is the first old snapshot, so learning progress is paid from the first update")
     ap.add_argument("--anchor", type=float, default=None, help="weight of KL(parent actor || actor) on real batch states, the starting policy kept as a leash")
     ap.add_argument("--actor-wait", type=int, default=None, help="updates of this process before the actor starts updating (critic and heads adapt first)")
