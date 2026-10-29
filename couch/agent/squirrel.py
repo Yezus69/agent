@@ -210,18 +210,16 @@ def place_loss(place, x, f, n=512, kmax=20, lag=10, tau=0.1):
 
 
 class Novelty:
-    def __init__(self, n, agent, unit=0.1, floor=0.1, habit=4.0, cap=32768, ep=512, keep=True):
+    def __init__(self, n, agent, unit=0.1, floor=0.05, habit=10.0, cap=65536, ep=512, keep=True):
         self.n, self.ag, self.dev = n, agent, agent.dev
         self.unit, self.floor, self.habit, self.cap, self.ep, self.keep = float(unit), float(floor), float(habit), int(cap), int(ep), bool(keep)
         self.P = torch.zeros(cap, PD, device=self.dev)
         self.Pt = torch.zeros((cap, *GRID, K) if keep else (1,), dtype=torch.int8, device=self.dev)
         self.c = torch.zeros(cap, device=self.dev)
-        self.last = torch.full((cap,), -1, dtype=torch.long, device=self.dev)
         self.E = torch.zeros(n, ep, PD, device=self.dev)
         self.Et = torch.zeros((n, ep, *GRID, K) if keep else (1,), dtype=torch.int8, device=self.dev)
         self.m = torch.zeros(n, dtype=torch.long, device=self.dev)
-        self.sid = torch.arange(n, device=self.dev)
-        self.N, self.next_sid, self.full = 0, n, 0
+        self.N, self.full = 0, 0
         self.acc = {"pays": 0, "frontier": 0, "pay_sum": 0.0, "new_protos": 0, "ticks": 0}
 
     def rho(self):
@@ -242,60 +240,56 @@ class Novelty:
     def step(self, tok, first, dark, phi=None):
         tok = None if tok is None else torch.as_tensor(tok, device=self.dev)
         first = torch.as_tensor(np.asarray(first, bool), device=self.dev)
-        if first.any():
-            k = int(first.sum())
-            self.m[first] = 0
-            self.sid[first] = torch.arange(self.next_sid, self.next_sid + k, device=self.dev)
-            self.next_sid += k
+        self.m[first] = 0
         phi = self.ag.place(tok) if phi is None else phi
         rho = self.rho()
+        live = ~torch.as_tensor(np.asarray(dark, bool), device=self.dev)
+        N0 = self.N
+        if N0:
+            dl, jl = torch.cdist(phi, self.P[:N0]).min(1)
+        else:
+            dl, jl = torch.full((self.n,), float("inf"), device=self.dev), torch.zeros(self.n, dtype=torch.long, device=self.dev)
+        seen = live & (dl <= rho)
         d = (phi[:, None] - self.E).norm(dim=-1)
         d = d.masked_fill(torch.arange(self.ep, device=self.dev)[None] >= self.m[:, None], float("inf")).min(1).values
-        new = (d > rho) & ~torch.as_tensor(np.asarray(dark, bool), device=self.dev) & (self.m < self.ep)
+        new = (d > rho) & live & (self.m < self.ep)
         pay = np.zeros(self.n, np.float32)
         info = []
         ids = torch.nonzero(new).flatten()
         self.acc["ticks"] += self.n
-        if not len(ids):
-            return pay, info
-        self.E[ids, self.m[ids]] = phi[ids]
-        if self.keep:
-            self.Et[ids, self.m[ids]] = tok[ids]
-        self.m[ids] += 1
-        N0 = self.N
-        if N0:
-            dmin, jmin = torch.cdist(phi[ids], self.P[:N0]).min(1)
-            dmin, jmin = dmin.cpu().numpy(), jmin.cpu().numpy()
-        else:
-            dmin, jmin = np.full(len(ids), np.inf), np.zeros(len(ids), int)
-        for q, i in enumerate(ids.cpu().numpy()):
-            j, dq = int(jmin[q]), float(dmin[q])
-            if self.N > N0:
-                dn = (self.P[N0:self.N] - phi[i]).norm(dim=-1)
-                k = int(dn.argmin())
-                if float(dn[k]) < dq:
-                    dq, j = float(dn[k]), N0 + k
-            if dq <= rho:
-                c0 = float(self.c[j])
-                if int(self.last[j]) != int(self.sid[i]):
-                    self.c[j] += 1
-                    self.last[j] = self.sid[i]
-            else:
-                c0, j = 0.0, self.N
-                if self.N < self.cap:
-                    self.P[j], self.c[j], self.last[j] = phi[i], 1.0, self.sid[i]
+        if len(ids):
+            self.E[ids, self.m[ids]] = phi[ids]
+            if self.keep:
+                self.Et[ids, self.m[ids]] = tok[ids]
+            self.m[ids] += 1
+            dmin, jmin, sn = dl[ids].cpu().numpy(), jl[ids].cpu().numpy(), seen[ids].cpu().numpy()
+            for q, i in enumerate(ids.cpu().numpy()):
+                j, dq = int(jmin[q]), float(dmin[q])
+                if self.N > N0:
+                    dn = (self.P[N0:self.N] - phi[i]).norm(dim=-1)
+                    k = int(dn.argmin())
+                    if float(dn[k]) < dq:
+                        dq, j = float(dn[k]), N0 + k
+                if dq <= rho or self.N >= self.cap:
+                    c0 = float(self.c[j])
+                    self.full += int(dq > rho)
+                else:
+                    c0, j = 0.0, self.N
+                    self.P[j], self.c[j] = phi[i], 0.0
                     if self.keep:
                         self.Pt[j] = tok[i]
                     self.N += 1
                     self.acc["new_protos"] += 1
-                else:
-                    self.full += 1
-            v = self.unit * max(self.floor, (1.0 + c0 / self.habit) ** -0.5)
-            pay[i] = v
-            info.append((int(i), v, c0, j))
-            self.acc["pays"] += 1
-            self.acc["frontier"] += int(v >= 0.5 * self.unit)
-            self.acc["pay_sum"] += v
+                if not sn[q]:
+                    self.c[j] += 1.0
+                v = self.unit * max(self.floor, (1.0 + c0 / self.habit) ** -0.5)
+                pay[i] = v
+                info.append((int(i), v, c0, j))
+                self.acc["pays"] += 1
+                self.acc["frontier"] += int(v >= 0.5 * self.unit)
+                self.acc["pay_sum"] += v
+        if N0:
+            self.c.index_add_(0, jl[seen], torch.ones_like(dl[seen]))
         return pay, info
 
     def report(self):

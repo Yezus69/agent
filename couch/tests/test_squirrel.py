@@ -250,7 +250,8 @@ def test_place_drive_pays_once_per_place_per_session_and_habituates():
     pay, _ = nov.step(None, no, no, phi=e[[1, 0]])
     assert pay[0] == pytest.approx(0.1) and pay[1] == 0
     pay, _ = nov.step(None, np.array([True, False]), no, phi=e[[0, 1]])
-    assert pay[0] == pytest.approx(0.1 / np.sqrt(1.5)) and pay[1] == pytest.approx(0.1 / np.sqrt(1.25))
+    assert pay[0] == pytest.approx(0.1 / np.sqrt(1 + 5 / 4)) and pay[1] == pytest.approx(0.1 / np.sqrt(1.25))
+    assert float(nov.c[0]) == 6.0 and float(nov.c[1]) == 2.0
     pay, _ = nov.step(None, no, yes, phi=e[[2, 3]])
     assert (pay == 0).all()
     for _ in range(400):

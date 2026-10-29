@@ -12,7 +12,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from couch.agent.squirrel import PD, Novelty, Place, Stores, place_loss
+from couch.agent.squirrel import PD, Novelty, Place, Replay, Stores, place_loss
 from couch.agent.surgery import place_quality
 from ladder import stage
 from landings import telemetry
@@ -41,8 +41,18 @@ def pretrain(a, run, dev):
     opt = torch.optim.Adam(place.parameters(), 3e-4, eps=1e-8)
     rho, rng, qrng, t0 = None, np.random.default_rng(a.seed), np.random.default_rng(a.seed + 1), time.time()
     log(run, {"phase": "untrained", "place": place_quality(place, 1.0, stores, qrng)})
+    own = None
+    if a.own:
+        with np.load(a.own) as z:
+            c, n = z["f"].shape
+        own = Replay(c * n, n)
+        own.load(a.own)
+        log(run, {"phase": "own replay loaded", "path": a.own, "rows": int(c), "bodies": int(n), "t": int(own.t)})
     for u in range(a.updates):
-        x, _, _, f = stores.sample(rng, a.batch, 64)[:4]
+        x, _, _, f = stores.sample(rng, a.batch // 2 if own is not None else a.batch, 64)[:4]
+        if own is not None:
+            x2, _, _, f2 = own.sample(rng, a.batch - a.batch // 2, 64)[:4]
+            x, f = np.concatenate([x, x2]), np.concatenate([f, f2])
         x, f = torch.as_tensor(x, device=dev), torch.as_tensor(f, device=dev)
         with torch.autocast("cuda", torch.bfloat16):
             loss, q, st = place_loss(place, x, f)
@@ -197,9 +207,10 @@ def main():
     ap.add_argument("--updates", type=int, default=3000)
     ap.add_argument("--batch", type=int, default=32)
     ap.add_argument("--unit", type=float, default=0.1)
-    ap.add_argument("--floor", type=float, default=0.1)
-    ap.add_argument("--habit", type=float, default=4.0)
-    ap.add_argument("--cap", type=int, default=32768)
+    ap.add_argument("--floor", type=float, default=0.05)
+    ap.add_argument("--habit", type=float, default=10.0)
+    ap.add_argument("--cap", type=int, default=65536)
+    ap.add_argument("--own", default="", help="also pretrain on this earlier practice replay of the same lineage (learner_replay.npz), half of each batch")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda:2")
     a = ap.parse_args()
