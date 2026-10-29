@@ -12,12 +12,12 @@ base_rate: 0
 effect: Q3-practice6 (rarity only) - frozen BoB 0-1 of 48 per read over 40 minutes with the commute kept (castle 38-40); practice-time course entries 0-1 per 5-minute window across 32 bodies.
 exposure_body_hours_per_arm: 100
 p_success: 0.3
-codex_budget_pct: 2
+codex_budget_pct: 3
 max_hours: 2
 stop: The cap (100 live minutes); earlier only for a crash, NaN losses, an idle learner, no goals set in the first 10 minutes, a Codex meter at the cap, or a constraint breach. Frozen-read numbers before the planned read are not a stop reason.
 arms:
   - name: learn
-    what: Q3-practice6's learn arm (R177 world model and actor frozen as the habit, separate hindsight hands, frontier gate at the 10th percentile) plus the thinker goal chooser (gpt-6.1-terra, medium effort, one call every 180 s for the whole arm, weekly cap 40 percent); both arms allow routes up to 90 s (practice6 30 s), since from the painting room only lives that walked to the far wall and jumped reach the course
+    what: Q3-practice6's learn arm (R177 world model and actor frozen as the habit, separate hindsight hands, frontier gate at the 10th percentile) plus the thinker goal chooser (gpt-6.1-terra, medium effort, one call every 60 s for the whole arm, weekly cap 60 percent); both arms allow routes up to 90 s (practice6 30 s), since from the painting room only lives that walked to the far wall and jumped reach the course
   - name: control
     what: the same system without the chooser (goals by rarity alone), on cuda:1
   - name: frozen
@@ -27,8 +27,8 @@ command: |
   export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
   L=/home/yezus/agent/runs/lab/Q3-squirrel-sleep/20261027-205935/labels
   P=/home/yezus/agent/runs/lab/Q3-squirrel-practice5/20261028-160825
-  A="--labels $L --seed 71 --goals 0 --plan 1 --beta 0.01 --sil 0.05 --stick 0.75 --batch 32 --focus 0.25 --old 0.3 --ratio 16 --envs 32 --minutes 100 --restart-every 6 --keep-min 5 --archive 0 --cap 900000 --gpus 2 --arrive 0 --store-arrivals 0 --practice 1 --practice-gate 0.1 --practice-far 900 --wm-freeze 1 --actor-wait 1000000000 --hs 1.0 --hands-pre 3000 --goal-p 0 --no-camera 1"
-  ~/venvs/gpu/bin/python scripts/squirrel.py --run ../learn $A --chooser 1 --chooser-every 180 --chooser-cap 40 --ckpt $P/learn/learner.pt --device cuda:0 --learn-device cuda:0 > ../learn.log 2>&1 &
+  A="--labels $L --seed 71 --goals 0 --plan 1 --beta 0.01 --sil 0.05 --stick 0.75 --batch 32 --focus 0.25 --old 0.3 --ratio 16 --envs 32 --minutes 100 --restart-every 15 --keep-min 5 --archive 0 --cap 900000 --gpus 2 --arrive 0 --store-arrivals 0 --practice 1 --practice-gate 0.1 --practice-far 900 --wm-freeze 1 --actor-wait 1000000000 --hs 1.0 --hands-pre 3000 --goal-p 0 --no-camera 1"
+  ~/venvs/gpu/bin/python scripts/squirrel.py --run ../learn $A --chooser 1 --chooser-every 60 --chooser-cap 60 --ckpt $P/learn/learner.pt --device cuda:0 --learn-device cuda:0 > ../learn.log 2>&1 &
   p1=$!
   sleep 60
   ~/venvs/gpu/bin/python scripts/squirrel.py --run ../twin $A --ckpt $P/learn/learner.pt --device cuda:1 --learn-device cuda:1 > ../twin.log 2>&1 &
@@ -46,3 +46,14 @@ command: |
 into the painting because the manual says paintings are doors to worlds. Here the agent's own thinker reads that manual and looks
 at the agent's own rarest moments, and chooses which one the hands should practise reaching. It plans; it never judges an attempt.
 The hands, the habit and the self-checked arrivals are unchanged.
+
+**Amended 10-29 17:05 before launch (the owner's Codex go-ahead: "Yes you may spend more than 2% of codex or even more if
+needed").** The thinker picks every 60 s (was 180 s) with the weekly cap at 60 percent (was 40), and games restart every 15
+game-minutes in both arms (was 6). Why: one real call through this exact path (the prompt, a 12-tile sheet, the PICK schema,
+gpt-6.1-terra at medium effort) answered in 9.0 s for 12.8k tokens with the meter unchanged at 29 percent, so faster re-picks cost
+little; Q3-wander's control arm (this engine with 15-minute lives) entered the course on 3.5 percent of painting-room visits in its
+first 55 training minutes against R213's 2.0 percent with 6-minute lives (evaluation-only telemetry, scripts/supply.py). Measured
+on R213's goal memory with the evaluator's levels: the gate shuts 85 percent of painting-room views; from 13 percent of those shut
+views a course moment is among the futures of matching memories; and three rarity rules the agent could compute itself (rarity of
+the view, of the goal, and of what followed the goal) all send castle bodies back to rare grounds spots a third of the time or more.
+Rarity alone cannot pick the painting; the thinker's pick, favoured also where the gate is shut, is what this card tests.
