@@ -1,23 +1,25 @@
-# State (core, 2026-10-28): R184, no better player from the latest continuation
+# State (core, 2026-10-28): R185, repairs still do not produce a better player
 
 Read AGENTS.md and lab/QUESTION.md first. Q3 (thinker on) is still proposed, so only instrument cards run without the owner's
 override. No learned policy has taken a star. Nothing is running. All baseline weights and experiment evidence remain.
 
-## This session: real-data surgery and frozen gameplay (R183-R184)
+## This session: continuation repair and frozen gameplay (R185)
 
-- R183 VN instrument: old own-command accuracy is not a sufficient action-effect measure. On 384 real held windows it is
-  0.849/0.669 at 0.8/2 s, and still 0.727/0.542 with future images clamped (top-1 chance 0.2). Its posterior target includes
-  future pads; changing only those pads changes target KL by 1.94/2.06. Some decoded motion information exists; not all is fake.
-- Added an opt-in visual target loss using actual frozen DINO tokens, open-loop factual prediction and alternative pad ranking
-  with shared rollout noise. Masked-action inference is exactly top-1 chance on real clips. Legacy score is labelled in surgery.
-- Three complete learners continued R177 for 200 updates each (~33 training seconds each, all three GPUs), with old optimizers.
-  Visual factual error fell 11.0%/16.3%, but pairwise rank gain at 0.8 s was 0.0273, below the registered 0.03; 2 s gain 0.0781.
-  Source: runs/lab/Q3-visual-credit/20261028-203632. This gate failed; no further training, no promoted weights.
-- R184 VN: frozen new-seed lock-step reads, 32 bodies x 6 game-minutes/arm. Castle before first death parent24, visual14,
-  shuffled15; painting room16/6/9; course0 and stars0 all. Both continuations regressed; cause is not isolated to the new loss.
-  All three sheets inspected. Source: runs/lab/Q3-visual-retention/20261028-204133. Not H5 or a learning-speed result.
-- Repairs retained: delayed death retracts already-propagated later-life credit; replay saves/rebuilds prioritized event history;
-  unwritten replay rows/windows are rejected. Independent real-event checks: runs/reviewer_20261028/patch_review.json.
+- R185 VN instrument: parent/middle/corrected/shuffled/legacy castle25/22/22/14/20 of32, painting19/20/16/9/16,
+  course1/1/1/1/0, stars0. Five frozen six-minute lock-step reads,3.2body-h each. All sheets inspected; no H5 claim.
+- Corrected water share50.55percent versus parent's40.24percent. Beating shuffled does not make it better than its parent.
+  No training extension or weight promotion. Source: runs/lab/Q3-continuation-credit/20261028-210239.
+- Actual defect: live pads held75percent of ticks, imagination changed pads95.54percent and ignored stick entirely.
+  Imagination/search now follow the deployed hold process; only fresh decisions get policy gradients. Own death/reset
+  boundaries exclude invalid hindsight goals. First32 actual input sequences independently reconstructed;94 finite gradients.
+- R183 additionally discarded all successful live replay. R185 retains half live/half old replay and parent settings/optimizers;
+  three complete arms each made200 updates in52.1s. Load now preserves saved batch/horizon/config and sticky RNG.
+- Checkpoints explicitly reference unchanged parent replay, retaining resumability without copying17GB per checkpoint.
+  Failed watcher retries preserve their evidence. Integration mutation checks: runs/reviewer_20261029/integration_review.json.
+- R183/R184 remain negatives: action-conditioned future-target score leaks pads; visual prediction gains accompanied worse
+  gameplay. The opt-in visual loss and replay/death-credit repairs remain, with all original evidence and weights preserved.
+- Owner challenged the priority: "why are you wasting time and not working on hard and core problem". Acknowledged the
+  repairs did not address the missing objective signal. No new architecture or reward was claimed as a solution.
 - Still broken: squirrel's RT observer consumes requested pads, bypassing native actual intervals repaired in R090/R106.
   The successful driver has no thinker, disables search/goals in its cards, and no positive within-course interaction signal.
   The requested full super-learner remains unbuilt. Visual loss is explicit opt-in; existing default training mode stays legacy.
