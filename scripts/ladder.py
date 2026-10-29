@@ -118,12 +118,38 @@ def painting(D, i, mesh):
     return out
 
 
+def bob(D, cell=500.0):
+    out = []
+    for i in range(D["level"].shape[1]):
+        on = (D["level"][:, i] == 9) & (D["action"][:, i] != 0) & (np.abs(D["pos"][:, i]).sum(-1) > 0)
+        if not on.any():
+            out.append(None)
+            continue
+        p = D["pos"][on, i]
+        far = np.hypot(p[:, 0] - ENTRY[0], p[:, 2] - ENTRY[1])
+        cells = len({(int(a // cell), int(b // cell)) for a, b in zip(p[:, 0], p[:, 2])})
+        out.append({"seconds": round(float(on.sum()) / HZ, 1), "far": float(far.max()), "climb": float(p[:, 1].max() - p[:min(30, len(p)), 1].min()), "cells": cells})
+    return out
+
+
+def bob_summary(rows):
+    r = [x for x in rows if x is not None]
+    if not r:
+        return {"bodies_in": 0}
+    far, climb, cells = (np.array([x[k] for x in r]) for k in ("far", "climb", "cells"))
+    return {"bodies_in": len(r), "seconds_median": round(float(np.median([x["seconds"] for x in r])), 1), "far_median": round(float(np.median(far))), "far_max": round(float(far.max())),
+            "bodies_far_2000": int((far >= 2000).sum()), "bodies_far_5000": int((far >= 5000).sum()), "climb_median": round(float(np.median(climb))), "climb_max": round(float(climb.max())),
+            "bodies_climb_1000": int((climb >= 1000).sum()), "bodies_climb_2000": int((climb >= 2000).sum()), "cells_median": float(np.median(cells)), "cells_max": int(cells.max()),
+            "cells_total": int(cells.sum())}
+
+
 def score(runs, hours=None, B=2000, seed=0):
     from landings import Mesh
-    L, bh, nr, J, mesh = [], 0.0, 0, [], Mesh.level(6)
+    L, bh, nr, J, mesh, BB = [], 0.0, 0, [], Mesh.level(6), []
     for run in runs:
         D = telemetry(run)
         T, m = D["level"].shape
+        BB += bob(D)
         rs = resets(run, m)
         L += [[dict(x, run=str(run), body=i) for x in lives(D["level"][:, i], D["pos"][:, i], D["health"][:, i], D["action"][:, i], rs[i])] for i in range(m)]
         J += [[j for j in painting(D, i, mesh) if not j["censored"]] for i in range(m)]
@@ -157,6 +183,7 @@ def score(runs, hours=None, B=2000, seed=0):
                              "lag_ticks": sorted(j["lag"] for j in pj if j["bob"])}
     warp = [x for b in L for j, x in enumerate(b) if x["deepest"] >= 2 and x["kind"] == "respawn" and j > 0 and b[j - 1]["death_level"] == 16]
     out["castle_lives_after_a_grounds_death"] = len(warp)
+    out["bob"] = bob_summary(BB)
     return out, L
 
 

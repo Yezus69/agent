@@ -14,13 +14,39 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("KMP_BLOCKTIME", "0")
-from couch.agent.squirrel import NB, SCENE_C, STICK, WIN, Stores, load, onehot, policy
+from couch.agent.squirrel import NB, SCENE_C, STICK, WIN, Novelty, Stores, load, onehot, policy
 
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
 LIVES = "/home/yezus/agent/runs/lab/Q2-C0b-lives/20261025-222753/lives_head.pt"
 TOKENS = "/home/yezus/agent/runs/n5/start.pt"
 CLEAN = "/home/yezus/agent/runs/s5/learner/CLEAN_STORES.json"
 HZ = 10
+DELAY = 80
+
+
+class Pays:
+    def __init__(self, run):
+        self.dir, self.rows = Path(run) / "pays", []
+        self.dir.mkdir(parents=True, exist_ok=True)
+
+    def add(self, t, info):
+        self.rows += [(t, i, v, c0, j) for i, v, c0, j in info]
+        if len(self.rows) >= 4096:
+            self.flush()
+
+    def flush(self):
+        if self.rows:
+            a = np.array(self.rows, np.float64)
+            np.savez(self.dir / f"p{int(a[0, 0]):08d}.npz", tick=a[:, 0].astype(np.int64), body=a[:, 1].astype(np.int16), pay=a[:, 2].astype(np.float32),
+                     count=a[:, 3].astype(np.float32), proto=a[:, 4].astype(np.int32))
+            self.rows = []
+
+
+def place_init(agent, path):
+    if path:
+        s = torch.load(path, map_location=agent.dev, weights_only=False)
+        agent.place.load_state_dict(s["place"])
+        agent.place_rho.fill_(float(s["rho"]))
 
 
 class Senses:
@@ -279,7 +305,7 @@ def operate(agent, run, rng, tag):
 
 def knobs(a):
     return dict(seed=a.seed, shuffle=bool(a.shuffle), beta=a.beta, ratio=a.ratio, cap=a.cap, size=a.size, old=a.old, batch=a.batch, plan=a.plan, plan_h=a.plan_h, explore=a.explore,
-                contrast=a.contrast, goal_p=a.goal_p, kappa=a.kappa, mc=a.mc, sil=a.sil, stick=a.stick, lr=a.lr, plan_q=a.plan_q, plan_prior=a.plan_prior, plan_m=a.plan_m)
+                contrast=a.contrast, goal_p=a.goal_p, kappa=a.kappa, mc=a.mc, sil=a.sil, stick=a.stick, lr=a.lr, plan_q=a.plan_q, plan_prior=a.plan_prior, plan_m=a.plan_m, place=a.place)
 
 
 def stores_of(a):
@@ -300,8 +326,10 @@ def learner(cfg, src, arrays):
     torch.cuda.set_device(dev)
     run = Path(a.run)
     agent = load(src, a.envs, dev, learn=True, replay=False, arrays=arrays, **knobs(a))
+    place_init(agent, a.place_init)
     if a.old > 0:
-        agent.stores = Stores(stores_of(a), Path(a.labels or run.parent / "labels"), log=lambda s: open(run / "stores.jsonl", "a").write(s + "\n"), focus=a.focus, blind=bool(a.shuffle), seed=a.seed)
+        agent.stores = Stores(stores_of(a), Path(a.labels or run.parent / "labels"), log=lambda s: open(run / "stores.jsonl", "a").write(s + "\n"), focus=a.focus, blind=bool(a.shuffle), seed=a.seed,
+                              arrivals=bool(a.store_arrivals))
         if agent.shuffle:
             agent.prefill()
         agent.stores.start(a.seed, agent.T, workers=12)
@@ -362,14 +390,18 @@ def offline(agent, run, updates, log_every=200, every=2000, keep=False):
     operate(agent, run, rng, "offline end")
 
 
-def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None, marks=(), log_every=60.0, rt=False, goals=None, keep_min=0.0, pub=None):
+def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None, marks=(), log_every=60.0, rt=False, goals=None, keep_min=0.0, pub=None, nov=None, arrive=True):
+    import collections
     run = Path(run)
     t = agent.steps
     off = (agent.replay.t - agent.steps) if agent.learn else 0
+    pend, pays = collections.deque(), Pays(run) if nov is not None else None
+    if nov is not None:
+        nov.refresh()
     frames = env.step(pads(np.tile(np.array([12] + [0] * NB, np.uint8), (n, 1)), n))
     t_wall, t_log, last = time.time(), time.time(), {"t": t, "u": agent.updates, "time": time.time()}
     t_op, rng_op, t_keep = time.time(), np.random.default_rng(54321), time.time()
-    fresh = lambda: {"death": 0, "arrival": 0, "paid": 0, "unread": 0, "gameover": 0, "written": 0, "late": 0, "press": np.zeros(NB), "ticks": 0, "lat": [], "age": [], "stick": np.zeros(STICK)}
+    fresh = lambda: {"death": 0, "arrival": 0, "paid": 0, "unread": 0, "gameover": 0, "written": 0, "novel_written": 0, "late": 0, "press": np.zeros(NB), "ticks": 0, "lat": [], "age": [], "stick": np.zeros(STICK)}
     acc = fresh()
     while not stop(t, time.time() - t_wall):
         first = env.dones()
@@ -377,7 +409,7 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
         restart = np.zeros(n, bool)
         for e in events:
             acc[e["kind"]] = acc.get(e["kind"], 0) + 1
-            v = -1.0 if e["kind"] == "death" else 1.0 if e["kind"] == "arrival" and e.get("paid") else 0.0
+            v = -1.0 if e["kind"] == "death" else 1.0 if e["kind"] == "arrival" and e.get("paid") and arrive else 0.0
             acc["paid"] += int(bool(e.get("paid")))
             if e.get("gameover"):
                 restart[e["body"]] = True
@@ -395,6 +427,20 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
             with open(run / "events.jsonl", "a") as fh:
                 fh.write(json.dumps({"kind": "fade", "tick": int(t), "reward": v} | {k: (v_ if not isinstance(v_, np.generic) else v_.item()) for k, v_ in e.items()}) + "\n")
         agent.observe(tok, np.zeros(n, np.float32), first)
+        if nov is not None:
+            _, info = nov.step(tok, first, dark)
+            if info:
+                pays.add(t, info)
+                pend.extend((t + off, i, v_, t) for i, v_, _, _ in info)
+            while pend and pend[0][0] <= t + off - DELAY:
+                row_, i_, v_, tick_ = pend.popleft()
+                if agent.learn:
+                    ok = agent.replay.reward(row_, i_, v_)
+                    acc["novel_written" if ok else "late"] += 1
+                    if trace is not None and ok and v_ >= 0.5 * nov.unit:
+                        trace.event({"body": i_, "a": tick_, "b": tick_, "kind": "novel", "paid": True}, row_, v_)
+            if pub is None and agent.learn and t % 600 == 0:
+                nov.refresh()
         if goals is not None:
             goals.tick(t, first, t + off)
         act = agent.act()
@@ -428,6 +474,8 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
                 sd = torch.load(pub["path"], map_location=agent.dev, weights_only=False)
                 agent.load_state_dict(sd["model"])
                 agent.updates, agent.online, pub["mtime"] = sd["updates"], sd["online"], m
+                if nov is not None:
+                    nov.refresh()
         t += 1
         bh = t * n / 36000
         while marks and bh >= marks[0]:
@@ -447,6 +495,8 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
                 gd = agent.goal_dist()
                 row["goal_dist_mean"] = round(float(gd[goals.goal >= 0].mean()), 3) if (goals.goal >= 0).any() else None
             row |= {k: round(v, 4) for k, v in agent.plan_stats.items()}
+            if nov is not None:
+                row["novelty"] = nov.report()
             if agent.learn and agent.online and pub is None:
                 row |= {k: round(v, 5) for k, v in agent.stats.items()} | {"action_effect_kl": effect(agent)}
             with open(run / "log.jsonl", "a") as fh:
@@ -461,6 +511,13 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
             t_keep = time.time()
         if (run / "STOP").exists():
             break
+    if nov is not None:
+        while pend:
+            row_, i_, v_, _ = pend.popleft()
+            if agent.learn:
+                agent.replay.reward(row_, i_, v_)
+        pays.flush()
+        nov.save(run / "novelty.pt")
     return t
 
 
@@ -515,6 +572,15 @@ def main():
     ap.add_argument("--goals", type=int, default=1, help="real play pursues remembered arrival states one scene deeper than the body's own life so far")
     ap.add_argument("--labels", default="", help="the own-sense label cache of the stores (default <run>/../labels)")
     ap.add_argument("--init", default="", help="initialise matching weights from this checkpoint (e.g. a world model pretrained by an earlier card), non-strict")
+    ap.add_argument("--novel", type=int, default=0, help="the place drive: a body pays itself unit x max(floor, 1/sqrt(1 + n/habit)) on reaching a place it has not reached this session, n = earlier sessions that reached it (place = the learned place sense within its own radius)")
+    ap.add_argument("--novel-unit", type=float, default=0.1)
+    ap.add_argument("--novel-floor", type=float, default=0.1)
+    ap.add_argument("--habit", type=float, default=4.0)
+    ap.add_argument("--novel-cap", type=int, default=32768, help="places kept in the lifelong memory")
+    ap.add_argument("--arrive", type=int, default=1, help="pay +1 for a new-scene arrival at a fade (the 10-28 drive); 0 = deaths only from the fade sense")
+    ap.add_argument("--store-arrivals", type=int, default=1, help="keep the +1 arrival pays of the stored play and of a loaded replay; 0 = keep only their deaths")
+    ap.add_argument("--place", type=float, default=None, help="weight of the place sense's temporal loss in each update (0 = not trained)")
+    ap.add_argument("--place-init", default="", help="load the place sense and its radius from this file (scripts/novelty_audit.py output)")
     a = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     torch.backends.cudnn.benchmark = True
@@ -530,6 +596,9 @@ def main():
     if split and (a.offline or a.init or a.goals):
         raise SystemExit("--learn-device runs live learning only (no --offline, --init or --goals)")
     agent = load(src, a.envs, dev, learn=not a.frozen, replay=bool(a.load_replay), **knobs(a))
+    place_init(agent, a.place_init)
+    if not a.frozen and not a.store_arrivals and agent.replay is not None:
+        agent.replay.drop_arrivals()
     if a.init and not src:
         sd = torch.load(a.init, map_location=dev, weights_only=False)["model"]
         own_sd = agent.state_dict()
@@ -542,7 +611,7 @@ def main():
     json.dump(vars(a) | {"source": src, "params": sum(p.numel() for p in agent.parameters()), "steps0": agent.steps, "updates0": agent.updates}, open(run / "config.json", "a"), indent=1)
     if not a.frozen and not split and (a.offline or a.old > 0):
         agent.stores = Stores(stores_of(a), Path(a.labels or run.parent / "labels"), log=lambda s: (print(s, flush=True), open(run / "stores.jsonl", "a").write(s + "\n")), focus=a.focus,
-                              blind=bool(a.shuffle), seed=a.seed)
+                              blind=bool(a.shuffle), seed=a.seed, arrivals=bool(a.store_arrivals))
         if agent.shuffle:
             agent.prefill()
         agent.stores.start(a.seed, agent.T, workers=12)
@@ -577,8 +646,12 @@ def main():
         pub = {"proc": proc, "path": run / "pub.pt", "mtime": 0, "check": 0.0}
     t0 = agent.steps
     stop = lambda t, wall: bool((a.hours and (t - t0) * a.envs / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60))
+    nov = Novelty(a.envs, agent, a.novel_unit, a.novel_floor, a.habit, a.novel_cap) if a.novel and not a.frozen else None
+    if nov is not None and (run / "novelty.pt").exists() and a.resume:
+        nov.load(run / "novelty.pt")
     try:
-        t = loop(env, agent, Senses(a.envs, dev), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt), goals=goals, keep_min=a.keep_min, log_every=a.log_every, pub=pub)
+        t = loop(env, agent, Senses(a.envs, dev), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt), goals=goals, keep_min=a.keep_min, log_every=a.log_every, pub=pub,
+                 nov=nov, arrive=bool(a.arrive))
     finally:
         if pub is not None:
             (run / "STOP_LEARN").touch()

@@ -28,6 +28,37 @@ def spearman(a, b):
     return round(float(np.corrcoef(ra, rb)[0, 1]), 4) if len(a) > 2 else None
 
 
+@torch.no_grad()
+def place_quality(place, rho, stores, rng, B=8, T=640, lags=(1, 5, 10, 20, 50, 100, 300, 600), w=3):
+    x, a, r, f = stores.sample(rng, B, T, held=True, focus=0.0)[:4]
+    dev = next(place.parameters()).device
+    phi = torch.cat([place(torch.as_tensor(x[k:k + 2], device=dev)) for k in range(0, B, 2)]).float()
+    fc = np.cumsum(f, 1)
+    out = {"rho": round(float(rho), 4), "by_lag": {}}
+    for lag in lags:
+        t = np.arange(0, T - lag)
+        ok = (fc[:, t + lag] - fc[:, t]) == 0
+        d = (phi[:, t + lag] - phi[:, t]).norm(dim=-1).cpu().numpy()[ok]
+        out["by_lag"][lag] = {"d": round(float(d.mean()), 4), "within_rho": round(float((d <= rho).mean()), 4), "n": int(len(d))} if len(d) else None
+    i, j, j2 = rng.integers(0, B, 4096), rng.integers(0, T, 4096), rng.integers(0, T, 4096)
+    i2 = (i + 1 + rng.integers(0, max(B - 1, 1), 4096)) % B
+    out["random_within_rho"] = round(float(((phi[i, j] - phi[i2, j2]).norm(dim=-1) <= rho).float().mean()), 4)
+    bi, t1 = rng.integers(0, B, 4096), rng.integers(0, T - 1, 4096)
+    t2 = t1 + 1 + (rng.random(4096) * (T - 1 - t1)).astype(int)
+    ok = (fc[bi, t2] - fc[bi, t1]) == 0
+    d = (phi[bi, t2] - phi[bi, t1]).norm(dim=-1).cpu().numpy()
+    out["spearman_lag"] = spearman(d[ok], (t2 - t1)[ok])
+    cam = a[..., 4:8].any(-1) & (a[..., 0] == 12)
+    move = ~a[..., 4:8].any(-1) & (a[..., 0] != 12)
+    for name, mask in (("camera_only", cam), ("moving", move)):
+        win = np.lib.stride_tricks.sliding_window_view(mask[:, 1:], w, axis=1).all(-1)
+        t = np.arange(win.shape[1])
+        ok = win & ((fc[:, t + w] - fc[:, t]) == 0)
+        d = (phi[:, t + w] - phi[:, t]).norm(dim=-1).cpu().numpy()[ok]
+        out[f"{name}_d{w}"] = {"d": round(float(d.mean()), 4), "n": int(len(d))} if len(d) else None
+    return out
+
+
 def before_events(stores, rng, B, T):
     out = []
     while len(out) < B:
@@ -149,6 +180,8 @@ def surgery(ag, stores, rng, B=16, T=64, Tc=640, Bc=48, horizons=(1, 5, 10, 20, 
         credit["random"], label["random"], outq["random"] = round(float(vr.mean()), 4), round(float(np.nanmean(Gr[:, 8:])), 4), round(float(qr.mean()), 4)
         out["outcome_q90_by_lag"] = outq
         out["credit_value_by_lag"], out["return_label_by_lag"], out["advantage_by_lag"] = credit, label, gap
+        if getattr(ag, "place_w", 0) > 0:
+            out["place"] = place_quality(ag.place, float(ag.place_rho), stores, rng)
     finally:
         for hk in hooks:
             hk.remove()

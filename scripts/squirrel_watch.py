@@ -49,7 +49,8 @@ def read(a, name, ckpt, updates):
         st = S["stages"]
         row |= {"bodies": S["bodies"], "deaths": S["deaths"], "warp_castle_lives": S["castle_lives_after_a_grounds_death"],
                 **{f"{k}_before_death": st[k]["bodies_before_first_death"] for k in ("door", "castle", "painting room", "BoB")},
-                **{f"{k}_any": st[k]["bodies_any"] for k in ("castle", "BoB")}, "castle_seconds_median": st["castle"]["seconds_into_life_median"]}
+                **{f"{k}_any": st[k]["bodies_any"] for k in ("castle", "BoB")}, "castle_seconds_median": st["castle"]["seconds_into_life_median"],
+                "bob_seconds_into_life_median": st["BoB"]["seconds_into_life_median"], "lawn_any": st["lawn"]["bodies_any"], "bob": S["bob"]}
         row |= water(run) | presses(run)
         subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "squirrel_sheet.py"), str(run), "--out", str(run) + ".jpg"], capture_output=True)
     with open(Path(a.out) / "watch.jsonl", "a") as fh:

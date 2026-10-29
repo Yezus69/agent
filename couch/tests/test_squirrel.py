@@ -215,6 +215,71 @@ def test_exact_returns_live_equal_offline_and_stop_at_a_restart():
     assert np.isnan(GG).any() and np.isfinite(GG).any()
 
 
+def test_frequent_pays_write_back_equals_offline_returns_and_stop_at_deaths():
+    rng = np.random.default_rng(3)
+    R, n = 2500, 3
+    r = np.zeros((R, n), np.float32)
+    f = np.zeros((R, n), bool)
+    f[0], f[1200, 0] = True, True
+    hit = rng.random((R, n)) < 0.05
+    r[hit] = rng.choice([0.01, 0.05, 0.1], int(hit.sum())).astype(np.float32)
+    r[800, 1], r[1500, 2], r[1500, 0] = -1.0, -1.0, -1.0
+    rp = Replay((R + 10) * n, n)
+    for t in range(R):
+        rp.add(np.zeros((n, *GRID, K), np.int8), np.zeros((n, 1 + NB), np.uint8), np.zeros(n, np.float32), f[t])
+    for t, i in sorted(zip(*np.nonzero(r < 0))):
+        rp.reward(int(t), int(i), float(r[t, i]))
+    for t, i in sorted(zip(*np.nonzero(r > 0))):
+        rp.reward(int(t), int(i), float(r[t, i]))
+    G = sq.mc_returns(r, f, tail=0)
+    assert np.abs(rp.G[:R] - G).max() < 1e-4
+    assert G[799, 1] < -0.99 and G[1199, 0] == 0.0
+    assert int(rp.meta[1]) == int(((r >= 0.05) | (r < 0)).sum())
+
+
+def test_place_drive_pays_once_per_place_per_session_and_habituates():
+    class Holder:
+        place, place_rho, dev = None, torch.tensor(0.5), torch.device("cpu")
+    nov = sq.Novelty(2, Holder(), unit=0.1, floor=0.1, habit=4.0, cap=8, ep=8, keep=False)
+    e = torch.eye(sq.PD)
+    no, yes = np.zeros(2, bool), np.ones(2, bool)
+    pay, _ = nov.step(None, yes, no, phi=e[[0, 0]])
+    assert pay[0] == pytest.approx(0.1) and pay[1] == pytest.approx(0.1 / np.sqrt(1.25))
+    pay, _ = nov.step(None, no, no, phi=e[[0, 0]])
+    assert (pay == 0).all()
+    pay, _ = nov.step(None, no, no, phi=e[[1, 0]])
+    assert pay[0] == pytest.approx(0.1) and pay[1] == 0
+    pay, _ = nov.step(None, np.array([True, False]), no, phi=e[[0, 1]])
+    assert pay[0] == pytest.approx(0.1 / np.sqrt(1.5)) and pay[1] == pytest.approx(0.1 / np.sqrt(1.25))
+    pay, _ = nov.step(None, no, yes, phi=e[[2, 3]])
+    assert (pay == 0).all()
+    for _ in range(400):
+        pay, _ = nov.step(None, np.array([True, False]), no, phi=e[[0, 1]])
+    assert pay[0] == pytest.approx(0.01) and nov.N == 2
+    rep = nov.report()
+    assert rep["protos"] == 2 and rep["pays_per_body_min"] > 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_live_loop_with_the_place_drive_writes_pays_after_the_delay(tmp_path):
+    import squirrel as drv
+    ag = Squirrel(3, DEV, seed=7, cap=3000, warm=10 ** 9, place=1.0)
+    ag.place_rho.fill_(0.05)
+    nov = sq.Novelty(3, ag, cap=256, ep=64)
+    run = tmp_path / "run"
+    run.mkdir()
+    t = drv.loop(FakeEnv(3, 0), ag, FakeSenses(3), run, 3, lambda t, w: t >= 200, telem=drv.Telem(run), log_every=1e9, nov=nov, arrive=False)
+    assert t == 200 and nov.N > 0
+    rp = ag.replay
+    assert (rp.r[:200] > 0).sum() >= 3 * 50 and rp.r[:200].max() <= 0.1 + 1e-6 and rp.r[59, 1] <= -0.9 + 1e-6
+    G = sq.mc_returns(rp.r[:200], rp.f[:200], tail=0)
+    assert np.abs(rp.G[:200] - G).max() < 1e-4
+    assert (run / "novelty.pt").exists() and list((run / "pays").glob("p*.npz"))
+    nov2 = sq.Novelty(3, ag, cap=256, ep=64)
+    nov2.load(run / "novelty.pt")
+    assert nov2.N == nov.N and torch.allclose(nov2.P[:nov.N], nov.P[:nov.N], atol=1e-3)
+
+
 def test_held_presses_repeat_at_the_set_rate_and_frozen_reads_keep_it(tmp_path):
     ag = Squirrel(64, DEV, seed=0, cap=6400, stick=0.75)
     x = np.zeros((64, *GRID, K), np.int8)
@@ -265,7 +330,7 @@ def test_split_learner_trains_on_the_shared_replay_and_play_loads_its_weights(tm
     run.mkdir()
     cfg = dict(learn_device=DEV, run=str(run), envs=n, old=0.0, stores="", labels="", focus=0.25, shuffle=0, seed=7, pub_every=1.0, log_every=1.0, keep_min=0.05,
                beta=0.01, ratio=64.0, cap=90000, size="S", batch=8, plan=1, plan_h=10, explore=0.2, contrast=1.0, goal_p=0.25, kappa=0.05, mc=1.0, sil=1.0, stick=0.75,
-               lr=1e-4, plan_q=0.0, plan_prior=0.02, plan_m=8)
+               lr=1e-4, plan_q=0.0, plan_prior=0.02, plan_m=8, place=1.0, place_init="", store_arrivals=0)
     ag = sq.load(str(src), n, DEV, learn=True, **drv.knobs(argparse.Namespace(**cfg)))
     w0 = {k: v.clone() for k, v in ag.actor.state_dict().items()}
     arrays = ag.replay.share()
@@ -285,6 +350,7 @@ def test_split_learner_trains_on_the_shared_replay_and_play_loads_its_weights(tm
     assert final["updates"] >= ag.updates and final["cfg"]["stick"] == 0.75 and final["cfg"]["sil"] == 1.0
     rows = [json.loads(x) for x in open(run / "learn.jsonl")]
     assert rows and "sil_pos" in rows[-1] and rows[-1]["updates"] > 0
+    assert rows[-1]["place_rho"] > 0 and rows[-1]["g_place"] > 0 and float(ag.place_rho) > 0
     assert list(run.glob("ckpt_u*.pt"))
 
 
