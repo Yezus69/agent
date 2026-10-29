@@ -1,0 +1,50 @@
+---
+id: Q3-progress-practice
+question: Q3
+kind: instrument
+author: claude-opus-5-5
+charter: 36824df8b90e
+hypothesis: With the scene-fade reward removed everywhere and the drive replaced by learning progress - the drop in the lineage's own world-model prediction error on its freshest play between a snapshot about 800 updates old and the current model, written back as a sensed reward (0.015 per positive normalised unit) and learned by a head for imagination - plus pain (deaths -1), R177's practising lineage keeps practising where its model of the world is still improving instead of where it is unpredictable (water) or mastered, so frozen bodies from power-on reach the course and cover more of it as practice grows, without losing the castle, while the outcome-blind twin does not.
+falsifier: In frozen lock-step reads from power-on (actor alone, presses held at 0.75, 48 bodies x 8 game-minutes, seed 9001, evaluator telemetry only), the learner's last four checkpoints pooled cover at most 1.5 times the start read's Bob-omb Battlefield cells per read (bob.cells_total, start 330) or enter the course before a first death in no more than 6 of 48 per read on average (start 4), or castle entries before a first death fall more than 8 of 48 below the start's 40; or water share on the grounds rises above the start's by more than 0.10 (the water trap).
+primary: Bob-omb Battlefield cells (bob.cells_total) and course entries before a first death per read, per checkpoint and arm; beside them castle and painting room before a first death, far and climb in the course, deaths, water share on the grounds; in practice the learner's LP statistics (lp_raw_pos, lp_pred_corr, lp_written), camera presses, and the LP head's values by evaluator zone on the freshest replay rows (offline, telemetry for evaluation only).
+base_rate_source: R182
+base_rate: 0
+effect: R182's start read of squirrel_practice_castle at this protocol - castle 40, painting room 31, course 4 of 48 before a first death, bob.cells_total 330, water share on the grounds 0.42. Offline (lp_audit, R177 checkpoints u71737 -> u73936 on fresh rows) learning progress at 8 ticks - water -0.00041, grounds -0.00025, castle +0.00059, door +0.0014, painting room +0.00046, object or dialog actions +0.00126; prediction error itself is highest on water and grounds.
+exposure_body_hours_per_arm: 0
+p_success: 0.25
+codex_budget_pct: 0
+max_hours: 2
+stop: The cap (90 live minutes). First window (minutes 5-12), stop as BR for - learner not updating or NaN losses; LP never ready or never written; camera presses above 1.5 times the first live minute's; a crash. Never stop on the gameplay number before minute 40 (R174 lifted off at about 20 minutes).
+arms:
+  - name: learn
+    what: squirrel_practice_castle's weights and replay (R177 learn; arrival pays dropped from replay and stores; curiosity critic stream reset because its source changes), learning progress at k 8 with an 800-update lag (snapshots every 200), written back at 0.015 per positive normalised unit and paid in imagination at beta 0.2; deaths -1; 32 bodies from power-on with a game restart every 8 game-minutes, split learner on cuda:0, batch 32 x 64, 0.3 of each batch from the stores (deaths only), focus 0.2, self-imitation 0.05, presses held at 0.75
+  - name: control
+    what: R177's twin weights and replay with the identical schedule and drive on cuda:1; its reward, return and learning-progress targets come from independent pools (outcome-blind)
+  - name: frozen
+    baseline: squirrel_practice_castle
+    what: both starts read first with the same protocol
+command: |
+  export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
+  L=/home/yezus/agent/runs/lab/Q3-squirrel-sleep/20261027-205935/labels
+  P=/home/yezus/agent/runs/lab/Q3-squirrel-practice5/20261028-160825
+  A="--labels $L --seed 41 --goals 0 --plan 1 --beta 0.2 --sil 0.05 --stick 0.75 --batch 32 --focus 0.2 --old 0.3 --ratio 8 --envs 32 --minutes 90 --restart-every 8 --keep-min 5 --archive 0 --cap 900000 --gpus 2 --arrive 0 --store-arrivals 0 --lp 1 --lp-lag 800 --lp-every 200 --lp-pay 0.015"
+  ~/venvs/gpu/bin/python scripts/squirrel.py --run ../learn $A --ckpt $P/learn/learner.pt --device cuda:0 --learn-device cuda:0 > ../learn.log 2>&1 &
+  p1=$!
+  sleep 60
+  ~/venvs/gpu/bin/python scripts/squirrel.py --run ../twin $A --shuffle 1 --ckpt $P/twin/learner.pt --device cuda:1 --learn-device cuda:1 > ../twin.log 2>&1 &
+  p2=$!
+  ~/venvs/gpu/bin/python scripts/squirrel_watch.py --out ../watch --arms learn=../learn,twin=../twin --ref learn_start=$P/learn/learner.pt,twin_start=$P/twin/learner.pt --envs 48 --minutes 8 --device cuda:2 --gpus 2 --seed 9001 --plan 1 --stick 0.75 --delay 30 --until ../TRAINED > ../watch.log 2>&1 &
+  p3=$!
+  wait $p1
+  wait $p2
+  touch ../TRAINED
+  wait $p3
+---
+
+**Why.** R193: single-view place novelty pays known places seen anew (about 9 in 10 pays) and water more than time, so a
+never-seen frontier would train water-seeking - the trap the owner named. Learning progress (Oudeyer and Kaplan; Schmidhuber's
+compression progress; Kim et al. 2020's gamma-progress) is the drive animals show in play: interest in what is being learned,
+boredom with what is mastered, and no interest in what cannot be learned. It needs no place recognition and no judge. Offline on
+R177's own checkpoints it is negative in water and on the familiar grounds and highest for interactions (grabs, punches, dialogs,
+doors), while plain prediction error is highest in water. Written back as a sensed reward it uses the same credit path that made
+R174-R177 a better player (exact returns, critic, self-imitation of decisions that beat it).

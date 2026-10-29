@@ -641,7 +641,7 @@ class Stores:
 
 class Squirrel(nn.Module):
     def __init__(self, n, device="cuda", seed=0, shuffle=False, beta=0.05, ratio=64, cap=600_000, size="S", batch=16, seq=64, horizon=15,
-                 gamma=GAMMA, lam=0.95, eta=3e-4, learn=True, warm=2048, old=0.5, contrast=1.0, goal_p=0.25, plan=32, plan_h=10, explore=0.2, kappa=0.05, mc=1.0, sil=1.0, stick=0.0, lr=1e-4, plan_q=0.0, plan_prior=0.02, plan_m=8, place=0.0, arrays=None, contrast_mode="legacy", imagine_hold=True, place_kind="v1"):
+                 gamma=GAMMA, lam=0.95, eta=3e-4, learn=True, warm=2048, old=0.5, contrast=1.0, goal_p=0.25, plan=32, plan_h=10, explore=0.2, kappa=0.05, mc=1.0, sil=1.0, stick=0.0, lr=1e-4, plan_q=0.0, plan_prior=0.02, plan_m=8, place=0.0, arrays=None, contrast_mode="legacy", imagine_hold=True, place_kind="v1", lp=0, lp_lag=2000, lp_every=250, lp_k=8, lp_pay=0.0):
         super().__init__()
         torch.manual_seed(seed)
         z = SIZES[size]
@@ -666,6 +666,9 @@ class Squirrel(nn.Module):
         self.critic = Head(F_, NS * BINS, z["units"], zero=True)
         self.slow = copy.deepcopy(self.critic).requires_grad_(False)
         self.ens = Ensemble(F_ + NA, 32 * 32)
+        self.lp, self.lp_lag, self.lp_every, self.lp_k = int(lp), int(lp_lag), int(lp_every), int(lp_k)
+        self.lp_head = mlp(F_ + NA, 1, z["units"], zero=True)
+        self._snaps, self._oldwm, self.lp_pay, self._lp_last = [], None, float(lp_pay), np.full(n, -1, np.int64)
         self.place_kind = place_kind
         if place_kind == "v2":
             from couch.agent.drives import Place2
@@ -679,6 +682,7 @@ class Squirrel(nn.Module):
         self.register_buffer("a_std", torch.ones(()))
         self.register_buffer("dcent", torch.tensor(DCENT))
         self.register_buffer("place_rho", torch.zeros(()))
+        self.register_buffer("lp_std", torch.zeros(()))
         self.to(self.dev)
         self.make_opt()
         self.replay = Replay(cap, n, arrays) if learn else None
@@ -691,11 +695,11 @@ class Squirrel(nn.Module):
     def make_opt(self):
         wm = [p for m in (self.enc, self.rssm, self.dec, self.rew, self.reach) for p in m.parameters()]
         self.groups = {"wm": wm, "actor": list(self.actor.parameters()), "critic": list(self.critic.parameters()) + list(self.outcome.parameters()), "ens": list(self.ens.parameters()),
-                       "place": list(self.place.parameters())}
+                       "place": list(self.place.parameters()), "lp": list(self.lp_head.parameters())}
         self.opt = {"wm": torch.optim.Adam(wm, 1e-4, eps=1e-8), "actor": torch.optim.Adam(self.groups["actor"], self.lr, eps=1e-5),
                     "critic": torch.optim.Adam(self.groups["critic"], self.lr, eps=1e-5), "ens": torch.optim.Adam(self.groups["ens"], 1e-4, eps=1e-8),
-                    "place": torch.optim.Adam(self.groups["place"], 3e-4, eps=1e-8)}
-        self.clip = {"wm": 1000.0, "actor": 100.0, "critic": 100.0, "ens": 100.0, "place": 100.0}
+                    "place": torch.optim.Adam(self.groups["place"], 3e-4, eps=1e-8), "lp": torch.optim.Adam(self.groups["lp"], 3e-4, eps=1e-8)}
+        self.clip = {"wm": 1000.0, "actor": 100.0, "critic": 100.0, "ens": 100.0, "place": 100.0, "lp": 100.0}
 
     def fresh_heads(self, seed=0):
         torch.manual_seed(seed)
@@ -988,6 +992,8 @@ class Squirrel(nn.Module):
             ens = ((pred.float() - post.detach().flatten(-2)[:, 1:][ok].float().unsqueeze(0)) ** 2).mean()
         g_ens = self.step_opt("ens", ens)
         pstats = self.place_step(x, f, previous) if self.place_w else {}
+        if self.lp:
+            pstats = pstats | self.lp_step()
         B, T = f.shape
         later = (torch.arange(T, device=self.dev)[None] + torch.randint(4, 49, (B, T), device=self.dev)).clamp(max=T - 1)
         gfeat = feat[torch.arange(B, device=self.dev)[:, None], later]
@@ -1013,6 +1019,93 @@ class Squirrel(nn.Module):
                           "G_rows": int(ok.sum()), "G_mean": float(G[ok].mean()) if ok.any() else 0.0, "G_max": float(G[ok].max()) if ok.any() else 0.0,
                           "V_real": float(v_slow[ok].mean()) if ok.any() else 0.0, "goal_boundary_rejected": int((~safe_goal).sum()), **pstats, **ac}
         return self.stats
+
+    def wm_parts(self):
+        return {"enc": self.enc, "rssm": self.rssm, "dec": self.dec}
+
+    def seq_with(self, parts, x, a, f):
+        B, T = f.shape
+        e = parts["enc"](x)
+        h = torch.zeros(B, self.rssm.deter, device=self.dev)
+        z = torch.zeros(B, 32 * 32, device=self.dev)
+        hs, zs = [], []
+        for t in range(T):
+            m = (~f[:, t]).float()[:, None]
+            h = parts["rssm"].step(h * m, z * m, a[:, t] * m)
+            z = parts["rssm"].sample(parts["rssm"].post(h, e[:, t]))
+            hs.append(h)
+            zs.append(z)
+        return torch.stack(hs, 1), torch.stack(zs, 1)
+
+    @torch.no_grad()
+    def lp_error(self, parts, h, z, x, A, bi, ti, k, u):
+        hh, zz = h[bi, ti], z[bi, ti]
+        for s in range(1, k + 1):
+            hh = parts["rssm"].step(hh, zz, A[bi, ti + s])
+            zz = parts["rssm"].sample(parts["rssm"].prior(hh), u[s - 1])
+        return ((parts["dec"](torch.cat([hh, zz], -1)).float() - tokens(x[bi, ti + k]).float()) ** 2).mean((-3, -2, -1))
+
+    def lp_step(self, B=8, W=48, burn=16):
+        rp, k = self.replay, self.lp_k
+        if rp is None or rp.t < W + 2:
+            return {}
+        if not self._snaps or self.updates - self._snaps[-1][0] >= self.lp_every:
+            self._snaps.append((self.updates, copy.deepcopy({n: m.state_dict() for n, m in self.wm_parts().items()})))
+        old = [j for j, (u, _) in enumerate(self._snaps) if self.updates - u >= self.lp_lag]
+        if not old:
+            return {"lp_ready": 0.0}
+        self._snaps = self._snaps[old[-1]:]
+        if self._oldwm is None:
+            self._oldwm = {n: copy.deepcopy(m).requires_grad_(False) for n, m in self.wm_parts().items()}
+        for n, m in self._oldwm.items():
+            m.load_state_dict(self._snaps[0][1][n])
+        e = rp.t - 1
+        pick = [(int(i), rp.window(e, int(i), W)) for i in self.rng.choice(rp.n, size=min(B, rp.n), replace=False)]
+        ids = np.array([i for i, w in pick if w is not None])
+        W_ = [w for _, w in pick if w is not None]
+        if not W_:
+            return {}
+        x, a, f = (torch.as_tensor(np.stack([w[q] for w in W_]), device=self.dev) for q in range(3))
+        A = onehot(a)
+        P = W - burn - k
+        bi = torch.arange(len(W_), device=self.dev).repeat_interleave(P)
+        ti = torch.arange(burn, burn + P, device=self.dev).repeat(len(W_))
+        fc = f.float().cumsum(1)
+        ok = (fc[bi, ti + k] - fc[bi, ti - burn]) == 0
+        u = torch.rand(k, len(bi), self.rssm.stoch, 1, device=self.dev)
+        with torch.no_grad(), self.amp():
+            h, z = self.seq_with(self.wm_parts(), x, A, f)
+            ho, zo = self.seq_with(self._oldwm, x, A, f)
+            lp = self.lp_error(self._oldwm, ho, zo, x, A, bi, ti, k, u) - self.lp_error(self.wm_parts(), h, z, x, A, bi, ti, k, u)
+            feat = torch.cat([h[bi, ti], z[bi, ti]], -1).float()
+            act = A[bi, ti + 1].float()
+        rows = (e - W + 1 + ti).cpu().numpy()
+        bodies = ids[bi.cpu().numpy()]
+        okn = ok.cpu().numpy()
+        lp, feat, act = lp[ok].float(), feat[ok], act[ok]
+        if len(lp) < 8:
+            return {"lp_ready": 1.0, "lp_rows": float(len(lp))}
+        sd = lp.std().clamp(min=1e-8)
+        self.lp_std.copy_(sd if float(self.lp_std) <= 0 else 0.99 * self.lp_std + 0.01 * sd)
+        tgt = (lp / self.lp_std.clamp(min=1e-8)).clamp(-5.0, 5.0)
+        written = 0
+        if self.lp_pay > 0:
+            v = (self.lp_pay * tgt.clamp(0.0, 3.0)).cpu().numpy()
+            for (r_, i_), v_ in zip(zip(rows[okn], bodies[okn]), v):
+                if r_ > self._lp_last[i_] and v_ > 0:
+                    written += int(rp.reward(int(r_), int(i_), float(v_)))
+            for i_ in np.unique(bodies[okn]):
+                self._lp_last[i_] = max(self._lp_last[i_], int(rows[okn][bodies[okn] == i_].max()))
+        if self.shuffle:
+            tgt = self.pooled(tgt, name="lppool")
+        with self.amp():
+            pred = self.lp_head(torch.cat([feat, act], -1)).float().squeeze(-1)
+            loss = ((pred - tgt) ** 2).mean()
+        g = self.step_opt("lp", loss)
+        with torch.no_grad():
+            c = torch.nan_to_num(torch.corrcoef(torch.stack([pred.detach(), tgt]))[0, 1])
+        return {"lp_ready": 1.0, "lp_rows": float(len(lp)), "lp_raw_mean": float(lp.mean()), "lp_raw_pos": float((lp > 0).float().mean()), "lp_std": float(self.lp_std),
+                "lp_loss": float(loss.detach()), "lp_pred_mean": float(pred.detach().mean()), "lp_pred_corr": float(c), "lp_lag_updates": float(self.updates - self._snaps[0][0]), "g_lp": float(g), "lp_written": float(written)}
 
     def place_step(self, x, f, previous=None):
         with self.amp():
@@ -1061,9 +1154,12 @@ class Squirrel(nn.Module):
             r_ext = self.twohot.mean(self.rew(feats[1:])).float()
             if self.shuffle:
                 r_ext = self.shuffled(r_ext)
-            r_int = self.ens.disag(torch.cat([feats[:-1], onehot(acts)], -1)).float()
-            self.int_m.mul_(0.99).add_(0.01 * r_int.mean())
-            r_int = r_int / self.int_m.clamp(min=1e-8)
+            if self.lp:
+                r_int = self.lp_head(torch.cat([feats[:-1], onehot(acts)], -1)).float().squeeze(-1)
+            else:
+                r_int = self.ens.disag(torch.cat([feats[:-1], onehot(acts)], -1)).float()
+                self.int_m.mul_(0.99).add_(0.01 * r_int.mean())
+                r_int = r_int / self.int_m.clamp(min=1e-8)
             d = self.dist(feats, G).float()
             r_goal = Mk[1:] * (d[:-1] - d[1:]) / 8.0
             slow = self.values(self.slow, feats, G, Mk)
@@ -1128,7 +1224,7 @@ class Squirrel(nn.Module):
                 "rng": self.rng.bit_generator.state, "arng": self.arng.bit_generator.state, "gen": self.gen.get_state(), "torch": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
                 "cfg": {"n": self.n, "shuffle": self.shuffle, "beta": self.beta, "ratio": self.ratio, "size": self.size, "B": self.B, "T": self.T, "Hz": self.Hz, "old": self.old,
                         "gamma": self.gamma, "lam": self.lam, "eta": self.eta, "warm": self.warm, "contrast": self.contrast_w, "contrast_mode": self.contrast_mode, "goal_p": self.goal_p, "plan": self.plan,
-                        "plan_h": self.plan_h, "explore": self.explore, "kappa": self.kappa, "mc": self.mc, "sil": self.sil, "stick": self.stick, "lr": self.lr, "plan_q": self.plan_q, "plan_prior": self.plan_prior, "plan_m": self.plan_m, "place": self.place_w, "place_kind": self.place_kind, "imagine_hold": self.imagine_hold, "cap": None if self.replay is None else self.replay.c * self.n},
+                        "plan_h": self.plan_h, "explore": self.explore, "kappa": self.kappa, "mc": self.mc, "sil": self.sil, "stick": self.stick, "lr": self.lr, "plan_q": self.plan_q, "plan_prior": self.plan_prior, "plan_m": self.plan_m, "place": self.place_w, "place_kind": self.place_kind, "lp": self.lp, "lp_lag": self.lp_lag, "lp_every": self.lp_every, "lp_k": self.lp_k, "lp_pay": self.lp_pay, "imagine_hold": self.imagine_hold, "cap": None if self.replay is None else self.replay.c * self.n},
                 "replay_t": None if self.replay is None else self.replay.t}
 
     def save(self, path, replay=False, replay_reference=None):
@@ -1192,15 +1288,21 @@ def adapt(sd, ref):
     for k in ref:
         if k not in out:
             out[k] = ref[k]
-            legacy = legacy or not k.startswith(("place.", "place_rho"))
+            legacy = legacy or not k.startswith(("place.", "place_rho", "lp_head.", "lp_std"))
     return out, legacy
 
 
 def load(path, n, device="cuda", learn=True, replay=True, **kw):
     cfg = torch.load(path, map_location="cpu", weights_only=False)["cfg"] if path and Path(path).exists() else {}
-    keep = {k: cfg[k] for k in ("beta", "size", "shuffle", "contrast", "contrast_mode", "goal_p", "plan", "plan_h", "explore", "kappa", "mc", "sil", "stick", "lr", "plan_q", "plan_prior", "plan_m", "place", "place_kind", "imagine_hold", "gamma", "lam", "eta", "warm", "old", "ratio", "cap") if cfg.get(k) is not None}
+    keep = {k: cfg[k] for k in ("beta", "size", "shuffle", "contrast", "contrast_mode", "goal_p", "plan", "plan_h", "explore", "kappa", "mc", "sil", "stick", "lr", "plan_q", "plan_prior", "plan_m", "place", "place_kind", "lp", "lp_lag", "lp_every", "lp_k", "lp_pay", "imagine_hold", "gamma", "lam", "eta", "warm", "old", "ratio", "cap") if cfg.get(k) is not None}
     keep.update({new: cfg[old] for old, new in (("B", "batch"), ("T", "seq"), ("Hz", "horizon")) if old in cfg})
     agent = Squirrel(n, device, learn=learn, **(keep | {k: v for k, v in kw.items() if v is not None}))
     if path and Path(path).exists():
         agent.restore(path, replay=replay and learn and cfg.get("n") == n, opt=learn)
+        if agent.lp and not cfg.get("lp"):
+            with torch.no_grad():
+                for head in (agent.critic, agent.slow):
+                    head.net[-1].weight[BINS:2 * BINS].zero_()
+                    head.net[-1].bias[BINS:2 * BINS].zero_()
+                agent.ret_lo[1], agent.ret_hi[1] = 0.0, 0.0
     return agent

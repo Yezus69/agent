@@ -308,9 +308,10 @@ def effect(agent, k=512):
 
 
 def operate(agent, run, rng, tag):
-    from couch.agent.surgery import surgery
+    from couch.agent.surgery import live_credit, surgery
     t0 = time.time()
-    rep = {"tag": tag, "updates": agent.updates, "online_updates": agent.online} | surgery(agent, agent.stores, rng) | {"seconds": round(time.time() - t0, 1)}
+    rep = {"tag": tag, "updates": agent.updates, "online_updates": agent.online} | surgery(agent, agent.stores, rng)
+    rep |= {"live_credit": live_credit(agent, rng) if agent.replay is not None else None, "seconds": round(time.time() - t0, 1)}
     with open(Path(run) / "surgery.jsonl", "a") as fh:
         fh.write(json.dumps(rep) + "\n")
     print("SURGERY " + json.dumps(rep), flush=True)
@@ -319,7 +320,7 @@ def operate(agent, run, rng, tag):
 
 def knobs(a):
     return dict(seed=a.seed, shuffle=bool(a.shuffle), beta=a.beta, ratio=a.ratio, cap=a.cap, size=a.size, old=a.old, batch=a.batch, plan=a.plan, plan_h=a.plan_h, explore=a.explore,
-                contrast=a.contrast, contrast_mode=a.contrast_mode, goal_p=a.goal_p, kappa=a.kappa, mc=a.mc, sil=a.sil, stick=a.stick, lr=a.lr, plan_q=a.plan_q, plan_prior=a.plan_prior, plan_m=a.plan_m, place=a.place, place_kind=a.place_kind)
+                contrast=a.contrast, contrast_mode=a.contrast_mode, goal_p=a.goal_p, kappa=a.kappa, mc=a.mc, sil=a.sil, stick=a.stick, lr=a.lr, plan_q=a.plan_q, plan_prior=a.plan_prior, plan_m=a.plan_m, place=a.place, place_kind=a.place_kind, lp=a.lp, lp_lag=a.lp_lag, lp_every=a.lp_every, lp_pay=a.lp_pay)
 
 
 def stores_of(a):
@@ -638,6 +639,10 @@ def main():
     ap.add_argument("--look", type=float, default=0.0, help="per-tick chance to start a look-around chunk (stick neutral, three camera taps; logged as held, never imitated)")
     ap.add_argument("--bored", type=float, default=0.0, help="restart a body's game after this many game-minutes without a frontier pay (own drive; 0 = off)")
     ap.add_argument("--frontier-cap", type=int, default=65536)
+    ap.add_argument("--lp", type=int, default=None, help="1: the curiosity stream pays learning progress (an older world-model snapshot's k-step prediction error minus the current one's on the freshest own play, learned by a head and paid in imagination) instead of ensemble disagreement")
+    ap.add_argument("--lp-lag", type=int, default=None, help="updates between the old snapshot and the current world model")
+    ap.add_argument("--lp-every", type=int, default=None, help="updates between snapshots")
+    ap.add_argument("--lp-pay", type=float, default=None, help="the learner also writes this x the positive normalised learning progress of the freshest own rows back into the replay as a sensed reward (exact returns, critic, self-imitation)")
     a = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     torch.backends.cudnn.benchmark = True

@@ -191,3 +191,47 @@ def surgery(ag, stores, rng, B=16, T=64, Tc=640, Bc=48, horizons=(1, 5, 10, 20, 
         for hk in hooks:
             hk.remove()
     return out
+
+
+@torch.no_grad()
+def live_credit(ag, rng, B=12, T=320, lags=(1, 5, 20, 80, 150, 300)):
+    rp = ag.replay
+    if rp is None or rp.t < T + 1:
+        return None
+    lo = max(0, rp.t - rp.c) + T
+    ev = rp.events(lo)
+    out = {}
+
+    def vals(pick):
+        W = [w for w in (rp.window(r, i, T) for r, i in pick) if w is not None]
+        if not W:
+            return None, None, None
+        x, a, f = (np.stack([w[j] for w in W]) for j in range(3))
+        v, o = [], []
+        for k in range(0, len(x), 4):
+            h, z, _, _ = states(ag, x[k:k + 4], a[k:k + 4], f[k:k + 4])
+            feat = torch.cat([h, z], -1)
+            with ag.amp():
+                v.append(ag.value(feat).float().cpu().numpy())
+                o.append(ag.twohot.mean(ag.outcome(feat)).float().cpu().numpy())
+        return np.concatenate(v), np.concatenate(o), f
+    for kind, sign in (("pay", 1), ("death", -1)):
+        rows = [(int(r), int(i)) for r, i in ev if np.sign(rp.r[int(r) % rp.c, int(i)]) == sign]
+        if not rows:
+            out[kind] = {"n": 0}
+            continue
+        v, o, f = vals([rows[k] for k in rng.integers(len(rows), size=min(B, len(rows)))])
+        if v is None:
+            out[kind] = {"n": len(rows)}
+            continue
+        e = T - 1
+        row = {"n": len(rows), "value": {}, "outcome": {}}
+        for lag in lags:
+            keep = [b for b in range(len(v)) if not f[b, e - lag + 1:e + 1].any()]
+            row["value"][lag] = round(float(v[keep, e - lag].mean()), 4) if keep else None
+            row["outcome"][lag] = round(float(o[keep, e - lag].mean()), 4) if keep else None
+        out[kind] = row
+    rr = [(int(rng.integers(lo, rp.t)), int(rng.integers(rp.n))) for _ in range(B)]
+    v, o, _ = vals(rr)
+    out["random"] = {"value": round(float(v[:, 8:].mean()), 4), "outcome": round(float(o[:, 8:].mean()), 4)} if v is not None else None
+    return out
