@@ -17,7 +17,7 @@ max_hours: 2
 stop: The cap (90 live minutes). First window (minutes 5-12), stop as BR for - learner not updating or NaN losses; LP never ready or never written; camera presses above 1.5 times the first live minute's; a crash. Never stop on the gameplay number before minute 40 (R174 lifted off at about 20 minutes).
 arms:
   - name: learn
-    what: squirrel_practice_castle's weights and replay (R177 learn; arrival pays dropped from replay and stores; curiosity critic stream reset because its source changes), learning progress at k 8 with an 800-update lag (snapshots every 200), written back at 0.015 per positive normalised unit and paid in imagination at beta 0.2; deaths -1; 32 bodies from power-on with a game restart every 8 game-minutes, split learner on cuda:0, batch 32 x 64, 0.3 of each batch from the stores (deaths only), focus 0.2, self-imitation 0.05, presses held at 0.75, replay ratio 16 (never binding: R194)
+    what: squirrel_practice_castle's weights and replay (R177 learn; arrival pays dropped from replay and stores; curiosity critic stream reset because its source changes), learning progress at k 8 with an 800-update lag (snapshots every 200), written back at 0.015 per positive normalised unit and paid in imagination at beta 0.2; deaths -1; 32 bodies from power-on with a game restart every 8 game-minutes, split learner on cuda:0, batch 32 x 64, 0.3 of each batch from the stores (deaths only), focus 0.2, self-imitation 0.05, presses held at 0.75, replay ratio 16 (never binding, R194)
   - name: control
     what: R177's twin weights and replay with the identical schedule and drive on cuda:1; its reward, return and learning-progress targets come from independent pools (outcome-blind)
   - name: frozen
