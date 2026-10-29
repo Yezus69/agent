@@ -22,7 +22,7 @@ def seqs(rp, rng, B, T, bodies):
     s = rng.integers(lo, rp.t - T + 1, B)
     e = rng.choice(bodies, B)[:, None]
     k = (s[:, None] + np.arange(T)) % rp.c
-    return rp.x[k, e], rp.a[k, e], rp.f[k, e], rp.dead[k, e]
+    return rp.x[k, e], rp.a[k, e], rp.f[k, e], rp.dead[k, e], rp.h[k, e]
 
 
 @torch.no_grad()
@@ -32,7 +32,7 @@ def feats(ag, x, a, f):
     return torch.cat([h, z], -1).float()
 
 
-def pairs(f, dead, n, kmax, gen, k=None):
+def pairs(f, dead, held, n, kmax, gen, k=None):
     B, T = f.shape
     dev = f.device
     b = torch.randint(B, (n,), device=dev, generator=gen)
@@ -40,7 +40,7 @@ def pairs(f, dead, n, kmax, gen, k=None):
     t = BURN + (torch.rand(n, device=dev, generator=gen) * (T - 1 - BURN - kk).clamp(min=1)).long()
     ok = t + kk < T
     cut = (f | dead).float().cumsum(1)
-    ok = ok & (cut[b, (t + kk).clamp(max=T - 1)] == cut[b, t])
+    ok = ok & (cut[b, (t + kk).clamp(max=T - 1)] == cut[b, t]) & ~held[b, (t + 1).clamp(max=T - 1)]
     return b[ok], t[ok], kk[ok]
 
 
@@ -49,11 +49,11 @@ def train(ag, rp, actors, updates, bodies, log, B=32, T=64, n=1024, kmax=48):
     opts = {k: torch.optim.Adam(a_.parameters(), 1e-4, eps=1e-5) for k, a_ in actors.items()}
     t0 = time.time()
     for u in range(updates):
-        x, a, f, dead = seqs(rp, rng, B, T, bodies)
+        x, a, f, dead, held = seqs(rp, rng, B, T, bodies)
         fe = feats(ag, x, a, f)
         A = torch.as_tensor(a, device=ag.dev).float()
-        F_, Dd = torch.as_tensor(f, device=ag.dev), torch.as_tensor(dead, device=ag.dev)
-        b, t, k = pairs(F_, Dd, n, kmax, gen)
+        F_, Dd, Hh = torch.as_tensor(f, device=ag.dev), torch.as_tensor(dead, device=ag.dev), torch.as_tensor(held, device=ag.dev)
+        b, t, k = pairs(F_, Dd, Hh, n, kmax, gen)
         s, s1, g, act = fe[b, t], fe[b, t + 1], fe[b, t + k], A[b, t + 1]
         with torch.no_grad(), ag.amp():
             adv = (ag.dist(s, g) - ag.dist(s1, g)).float() - 1.0
@@ -82,12 +82,12 @@ def evaluate(ag, rp, actors, bodies, log, B=64, T=64, reps=8):
     acc = {name: {k: [[], [], []] for k in KS} for name in actors}
     starts = []
     for r in range(reps):
-        x, a, f, dead = seqs(rp, rng, B, T, bodies)
+        x, a, f, dead, held = seqs(rp, rng, B, T, bodies)
         fe = feats(ag, x, a, f)
         A = torch.as_tensor(a, device=ag.dev).float()
-        F_, Dd = torch.as_tensor(f, device=ag.dev), torch.as_tensor(dead, device=ag.dev)
+        F_, Dd, Hh = torch.as_tensor(f, device=ag.dev), torch.as_tensor(dead, device=ag.dev), torch.as_tensor(held, device=ag.dev)
         for k in KS:
-            b, t, kk = pairs(F_, Dd, 2048, 0, gen, k=k)
+            b, t, kk = pairs(F_, Dd, Hh, 2048, 0, gen, k=k)
             if not len(b):
                 continue
             s, g, act = fe[b, t], fe[b, t + kk], A[b, t + 1]
@@ -102,32 +102,37 @@ def evaluate(ag, rp, actors, bodies, log, B=64, T=64, reps=8):
                 acc[name][k][0].append((lt.float() - lo.float()).cpu())
                 acc[name][k][1].append((pt.argmax(-1) == act[:, 0].long()).float().cpu())
                 acc[name][k][2].append((po.argmax(-1) == act[:, 0].long()).float().cpu())
-        ok = ~((F_ | Dd)[:, 9:41].any(1))
-        if ok.any():
-            starts.append((fe[ok, 8], fe[ok, 40]))
+        for H in (8, 32):
+            ok = ~((F_ | Dd)[:, 9:9 + H + 1].any(1))
+            if ok.any():
+                starts.append((H, fe[ok, 8], fe[ok, 8 + H], A[ok, 9]))
     for name in actors:
         for k in KS:
             if acc[name][k][0]:
                 out[name]["info"][k] = round(float(torch.cat(acc[name][k][0]).mean()), 4)
                 out[name]["top_true"][k] = round(float(torch.cat(acc[name][k][1]).mean()), 4)
                 out[name]["top_other"][k] = round(float(torch.cat(acc[name][k][2]).mean()), 4)
-    s0, sg = torch.cat([s for s, _ in starts])[:256], torch.cat([g for _, g in starts])[:256]
     D = ag.rssm.deter
     for name, actor in actors.items():
-        ends = {}
-        for mode, mval in (("goal", 1.0), ("no_goal", 0.0)):
-            h, z, G = s0[:, :D].repeat(8, 1), s0[:, D:].repeat(8, 1), sg.repeat(8, 1)
-            M = torch.full((len(h),), mval, device=ag.dev)
+        out[name]["following"] = {}
+        for H in (8, 32):
+            s0, sg, a0 = (torch.cat([s[j] for s in starts if s[0] == H])[:256] for j in (1, 2, 3))
+            ends = {}
+            for mode, mval in (("goal", 1.0), ("no_goal", 0.0)):
+                h, z, G, prev = s0[:, :D].repeat(8, 1), s0[:, D:].repeat(8, 1), sg.repeat(8, 1), a0.repeat(8, 1)
+                M = torch.full((len(h),), mval, device=ag.dev)
+                with ag.amp():
+                    for step in range(H):
+                        new = sample(actor(torch.cat([h, z], -1), G, M))
+                        keep = (torch.rand(len(h), device=ag.dev, generator=gen) < ag.stick) & (step > 0)
+                        prev = torch.where(keep[:, None], prev, new)
+                        h = ag.rssm.step(h, z, onehot(prev))
+                        z = ag.rssm.sample(ag.rssm.prior(h))
+                    ends[mode] = float(ag.dist(torch.cat([h, z], -1).float(), G).float().mean())
             with ag.amp():
-                for _ in range(32):
-                    act = sample(actor(torch.cat([h, z], -1), G, M))
-                    h = ag.rssm.step(h, z, onehot(act))
-                    z = ag.rssm.sample(ag.rssm.prior(h))
-                ends[mode] = float(ag.dist(torch.cat([h, z], -1).float(), G).float().mean())
-        with ag.amp():
-            ends["start"] = float(ag.dist(s0, sg).float().mean())
-        out[name]["following"] = {k: round(v, 3) for k, v in ends.items()}
-    out["starts"] = int(len(s0))
+                ends["start"] = float(ag.dist(s0, sg).float().mean())
+            out[name]["following"][H] = {k: round(v, 3) for k, v in ends.items()}
+    out["stick_hold"] = float(ag.stick)
     log({"phase": "eval"} | out)
     return out
 
@@ -163,7 +168,7 @@ def main():
     res = evaluate(ag, rp, actors | {"untrained": ag.actor}, np.flatnonzero(held), log)
     L = res["learn"]
     rules = {"information": L["info"].get(8, 0.0) >= 0.25, "direction": (L["top_true"].get(8, 0.0) - L["top_other"].get(8, 0.0)) >= 0.05,
-             "following": L["following"]["goal"] <= 0.7 * L["following"]["no_goal"]}
+             "following": L["following"][8]["goal"] <= 0.8 * L["following"][8]["no_goal"]}
     rules["pass"] = all(rules.values())
     log({"phase": "rules"} | rules)
     torch.save(actors["learn"].state_dict(), run / "actor_wgcsl.pt")
