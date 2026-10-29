@@ -108,7 +108,7 @@ def audit(a, run, dev, place, rho):
     D = telemetry(a.telem_run)
     Tt = len(D["level"])
     off = tR - Tt
-    ticks = np.arange(tR - c, tR) - off
+    ticks = np.arange(tR - c, tR) - off - 1
     if ticks[0] < 0:
         raise SystemExit(f"replay rows reach before the telemetry: first tick {ticks[0]}")
     slots = np.arange(tR - c, tR) % c

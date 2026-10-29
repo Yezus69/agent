@@ -82,12 +82,12 @@ def main():
     D = telemetry(a.telem_run)
     off = tR - len(D["level"])
     rows = np.arange(a.lo, a.hi) + off
-    if rows[0] < tR - c or rows[-1] >= tR:
+    if rows[0] < tR - c or rows[-1] >= tR or rows[0] - off - 1 < 0:
         raise SystemExit("data window outside the replay")
     slots = rows % c
     x, act, f = z["x"][slots], z["a"][slots], f_all[slots].copy()
     f[0] = True
-    ticks = rows - off
+    ticks = rows - off - 1
     lv, pos, ac = D["level"][ticks], D["pos"][ticks], D["action"][ticks].astype(np.int64)
     valid = (ac != 0) & (np.abs(pos).sum(-1) > 0)
     st = stage(lv, pos)

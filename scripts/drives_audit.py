@@ -82,7 +82,7 @@ def audit(a, run, dev, places):
     c, n = f.shape
     D = telemetry(a.telem_run)
     off = tR - len(D["level"])
-    ticks = np.arange(tR - c, tR) - off
+    ticks = np.arange(tR - c, tR) - off - 1
     slots = np.arange(tR - c, tR) % c
     first = f[slots].copy()
     first[0] = True
