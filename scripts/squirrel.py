@@ -318,7 +318,7 @@ def operate(agent, run, rng, tag):
 
 def knobs(a):
     return dict(seed=a.seed, shuffle=bool(a.shuffle), beta=a.beta, ratio=a.ratio, cap=a.cap, size=a.size, old=a.old, batch=a.batch, plan=a.plan, plan_h=a.plan_h, explore=a.explore,
-                contrast=a.contrast, goal_p=a.goal_p, kappa=a.kappa, mc=a.mc, sil=a.sil, stick=a.stick, lr=a.lr, plan_q=a.plan_q, plan_prior=a.plan_prior, plan_m=a.plan_m, place=a.place)
+                contrast=a.contrast, contrast_mode=a.contrast_mode, goal_p=a.goal_p, kappa=a.kappa, mc=a.mc, sil=a.sil, stick=a.stick, lr=a.lr, plan_q=a.plan_q, plan_prior=a.plan_prior, plan_m=a.plan_m, place=a.place)
 
 
 def stores_of(a):
@@ -581,6 +581,7 @@ def main():
     ap.add_argument("--keep-min", type=float, default=0.0, help="live play: keep a checkpoint ckpt_u<updates>.pt every this many wall minutes")
     ap.add_argument("--kappa", type=float, default=0.05, help="planner penalty per unit of normalised world-model disagreement (pessimism toward imagined futures the model is unsure of)")
     ap.add_argument("--contrast", type=float, default=1.0, help="weight of the own-command loss: imagined futures under the executed pads must beat swapped pads")
+    ap.add_argument("--contrast-mode", choices=("visual", "visual_shuffled", "legacy"), default="visual")
     ap.add_argument("--goal-p", type=float, default=0.25, help="share of imagined starts given a hindsight goal (a state the same play reached 4-48 ticks later)")
     ap.add_argument("--goals", type=int, default=1, help="real play pursues remembered arrival states one scene deeper than the body's own life so far")
     ap.add_argument("--labels", default="", help="the own-sense label cache of the stores (default <run>/../labels)")

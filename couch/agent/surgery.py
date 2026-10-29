@@ -97,7 +97,12 @@ def surgery(ag, stores, rng, B=16, T=64, Tc=640, Bc=48, horizons=(1, 5, 10, 20, 
         with ag.amp():
             _, acc8 = ag.contrast(h, z, post, A, F_, k=8, n=512, M=4)
             _, acc20 = ag.contrast(h, z, post, A, F_, k=20, n=512, M=4)
-        out["own_command_acc"] = {"8": round(acc8, 4), "20": round(acc20, 4), "chance": 0.2}
+        out["legacy_command_acc"] = {"8": round(acc8, 4), "20": round(acc20, 4), "chance": 0.2, "target_contains_actions": True}
+        with ag.amp():
+            _, va8, ve8 = ag.visual_contrast(h, z, torch.as_tensor(x, device=ag.dev), A, F_, k=8)
+            _, va20, ve20 = ag.visual_contrast(h, z, torch.as_tensor(x, device=ag.dev), A, F_, k=20)
+        out["visual_command_acc"] = {"8": round(va8, 4), "20": round(va20, 4), "chance": 0.2, "target_contains_actions": False,
+                                     "future_error_8": ve8, "future_error_20": ve20}
         p_, b_ = policy(logits)
         ent = -(p_ * p_.log()).sum(-1)
         pf = p_.flatten(0, 1)
