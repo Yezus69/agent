@@ -211,8 +211,69 @@ def test_exact_returns_live_equal_offline_and_stop_at_a_restart():
     ok = np.isfinite(G)
     assert np.abs(rp.G[:R][ok] - G[ok]).max() < 1e-4
     assert G[299, 2] == -1.0 and G[200, 2] < 0 and G[310, 2] > 0 and rp.dead[300, 2] and not rp.dead[301, 2]
-    x, a, rr, ff, GG, hh = rp.sample(rng, 64, 32)
+    x, a, rr, ff, GG, hh, el, dd = rp.sample(rng, 64, 32)
     assert np.isnan(GG).any() and np.isfinite(GG).any()
+
+
+def depth_returns(d, f, dead):
+    R, n = d.shape
+    Gd, g = np.zeros((R, n), np.float32), np.zeros(n, np.float32)
+    for t in range(R - 2, -1, -1):
+        g = np.where(f[t + 1], 0.0, d[t + 1] + sq.GAMMA * g * ~dead[t + 1]).astype(np.float32)
+        Gd[t] = g
+    return Gd
+
+
+def test_depth_writes_equal_offline_returns_and_deaths_written_late_cut_them():
+    rng = np.random.default_rng(4)
+    R, n = 2200, 3
+    f = np.zeros((R, n), bool)
+    f[0], f[900, 2] = True, True
+    rp = Replay((R + 10) * n, n)
+    for t in range(R):
+        rp.add(np.zeros((n, *GRID, K), np.int8), np.zeros((n, 1 + NB), np.uint8), np.zeros(n, np.float32), f[t])
+    assert rp.el[0].tolist() == [0, 0, 0] and rp.el[899, 2] == 899 and rp.el[900, 2] == 0 and rp.el[905, 2] == 5 and rp.el[R - 1, 0] == R - 1
+    d = np.where(rng.random((R, n)) < 0.3, rng.normal(0, 0.02, (R, n)), 0.0).astype(np.float32)
+    d[0], d[900, 2] = 0.0, 0.0
+    dead = np.zeros((R, n), bool)
+    dead[700, 0], dead[1500, 1] = True, True
+    for t in range(R):
+        for i in np.flatnonzero(d[t]):
+            assert rp.depth(t, int(i), float(d[t, i]))
+        if t == 760:
+            assert rp.reward(700, 0, -1.0)
+    assert rp.reward(1500, 1, -1.0)
+    Gd = depth_returns(d, f, dead)
+    assert np.abs(rp.Gd[:R] - Gd).max() < 2e-4
+    assert abs(rp.Gd[699, 0] - d[700, 0]) < 1e-5 and rp.dead[700, 0] and rp.r[700, 0] == -1.0
+    x, a, r, ff, G, h, el, dd = rp.sample(rng, 16, 32)
+    assert el.dtype == np.int32 and dd.dtype == bool
+    k = rp.last_sample
+    rows = k[0][:, None] + np.arange(32)
+    assert np.allclose(r, rp.r[rows % rp.c, k[1][:, None]] + rp.d[rows % rp.c, k[1][:, None]])
+    path = Path(__file__).parent / "_depth_replay_tmp.npz"
+    try:
+        rp.save(path)
+        rp2 = Replay((R + 10) * n, n)
+        rp2.load(path)
+        assert np.array_equal(rp2.el, rp.el) and np.array_equal(rp2.Gd, rp.Gd) and np.array_equal(rp2.d, rp.d)
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def test_live_loop_with_the_depth_drive_writes_after_the_delay(tmp_path):
+    import squirrel as drv
+    ag = Squirrel(3, DEV, seed=7, cap=3000, warm=10 ** 9, depth=1.0)
+    with torch.no_grad():
+        ag.deep[-1].weight.normal_(0, 0.05)
+    run = tmp_path / "run"
+    run.mkdir()
+    t = drv.loop(FakeEnv(3, 0), ag, FakeSenses(3), run, 3, lambda t, w: t >= 300, telem=drv.Telem(run), log_every=1e9, arrive=False, depth=True)
+    rp = ag.replay
+    assert t == 300 and (rp.d[:300] != 0).sum() > 10 and np.abs(rp.d[:300]).sum() > 0
+    assert rp.r[59, 1] == -1.0 and (rp.r[:300] > 0).sum() == 0
+    Gd = depth_returns(rp.d[:300], rp.f[:300], rp.dead[:300])
+    assert np.abs(rp.Gd[:300] - Gd).max() < 2e-4
 
 
 def test_frequent_pays_write_back_equals_offline_returns_and_stop_at_deaths():
@@ -344,7 +405,8 @@ def test_split_learner_trains_on_the_shared_replay_and_play_loads_its_weights(tm
     run.mkdir()
     cfg = dict(learn_device=DEV, run=str(run), envs=n, old=0.0, stores="", labels="", focus=0.25, shuffle=0, seed=7, pub_every=1.0, log_every=1.0, keep_min=0.05,
                beta=0.01, ratio=64.0, cap=90000, size="S", batch=8, plan=1, plan_h=10, explore=0.2, contrast=1.0, goal_p=0.25, kappa=0.05, mc=1.0, sil=1.0, stick=0.75,
-               lr=1e-4, plan_q=0.0, plan_prior=0.02, plan_m=8, place=1.0, place_init="", store_arrivals=0)
+               lr=1e-4, plan_q=0.0, plan_prior=0.02, plan_m=8, place=1.0, place_init="", store_arrivals=0, contrast_mode=None, place_kind=None, lp=None, lp_lag=None,
+               lp_every=None, lp_pay=None, anchor=None, actor_wait=None, no_camera=None, depth=1.0, depth_q=0.1, lp_init="")
     ag = sq.load(str(src), n, DEV, learn=True, **drv.knobs(argparse.Namespace(**cfg)))
     w0 = {k: v.clone() for k, v in ag.actor.state_dict().items()}
     arrays = ag.replay.share()

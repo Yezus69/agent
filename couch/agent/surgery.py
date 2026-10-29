@@ -194,6 +194,46 @@ def surgery(ag, stores, rng, B=16, T=64, Tc=640, Bc=48, horizons=(1, 5, 10, 20, 
 
 
 @torch.no_grad()
+def depth_check(ag, rng, B=16, T=320, burn=16):
+    rp = ag.replay
+    if rp is None or not ag.depth or rp.t < T + 1:
+        return None
+    lo = max(0, rp.t - rp.c) + T
+    rows = [(int(rng.integers(lo, max(lo + 1, rp.t - 1500))), int(rng.integers(rp.n))) for _ in range(B)]
+    K = [np.arange(r - T + 1, r + 1) % rp.c for r, _ in rows]
+    I = [i for _, i in rows]
+    x, a, f = (np.stack([arr[k, i] for k, i in zip(K, I)]) for arr in (rp.x, rp.a, rp.f))
+    el, dw, dead, G = (np.stack([arr[k, i] for k, i in zip(K, I)]) for arr in (rp.el, rp.d, rp.dead, rp.G + rp.Gd))
+    ph, v = [], []
+    for k in range(0, B, 4):
+        h, z, _, _ = states(ag, x[k:k + 4], a[k:k + 4], f[k:k + 4])
+        feat = torch.cat([h, z], -1)
+        with ag.amp():
+            ph.append(ag.phi(feat.float()).float().cpu().numpy())
+            v.append(ag.value(feat).float().cpu().numpy())
+    ph, v = np.concatenate(ph), np.concatenate(v)
+    fc = np.cumsum(f, 1)
+    life = (fc == fc[:, burn:burn + 1]) & (np.arange(T)[None] >= burn)
+    ok = life & (el >= 0)
+    dphi = np.zeros_like(ph)
+    dphi[:, 1:] = np.where(life[:, 1:] & life[:, :-1], ph[:, 1:] - ph[:, :-1], np.nan)
+    cam = a[..., 4:8].any(-1) & (a[..., 0] == 12)
+    move = ~a[..., 4:8].any(-1) & (a[..., 0] != 12)
+    after = np.zeros_like(dead)
+    for k in range(1, 51):
+        after[:, k:] |= dead[:, :-k]
+    fin = ok & np.isfinite(G)
+    out = {"rows": int(ok.sum()), "spearman_phi_elapsed": spearman(ph[ok], el[ok]) if ok.sum() > 2 else None,
+           "cover": round(float((el[ok] * 0.1 / 60.0 >= ph[ok]).mean()), 4) if ok.any() else None, "phi_mean": round(float(ph[ok].mean()), 4) if ok.any() else None,
+           "abs_dphi_camera": round(float(np.nanmean(np.abs(dphi[cam & life]))), 5) if (cam & life).any() else None,
+           "abs_dphi_moving": round(float(np.nanmean(np.abs(dphi[move & life]))), 5) if (move & life).any() else None,
+           "dphi_after_death_50": round(float(np.nansum(dphi[after & life]) / max(int(dead.sum()), 1)), 4) if dead.any() else None,
+           "written_pos": round(float(dw[dw > 0].sum()), 4), "written_neg": round(float(dw[dw < 0].sum()), 4),
+           "spearman_value_return": spearman(v[fin], G[fin]) if fin.sum() > 2 else None, "spearman_value_phi": spearman(v[ok], ph[ok]) if ok.sum() > 2 else None}
+    return out
+
+
+@torch.no_grad()
 def live_credit(ag, rng, B=12, T=320, lags=(1, 5, 20, 80, 150, 300)):
     rp = ag.replay
     if rp is None or rp.t < T + 1:

@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("KMP_BLOCKTIME", "0")
 from couch.agent.drives import Frontier, Gate, Look
-from couch.agent.squirrel import NB, SCENE_C, STICK, WIN, Novelty, Stores, load, onehot, policy
+from couch.agent.squirrel import GAMMA, NB, SCENE_C, STICK, WIN, Novelty, Stores, load, onehot, policy
 
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
 LIVES = "/home/yezus/agent/runs/lab/Q2-C0b-lives/20261025-222753/lives_head.pt"
@@ -157,7 +157,9 @@ class Trace:
             g0, m0 = torch.zeros_like(f), torch.zeros(len(f), device=f.device)
             p, b = policy(a.actor(f, g0, m0))
             r, v = a.twohot.mean(a.rew(f)), a.value(f, g0, m0)
-        return {"stick": p[0].float().cpu().numpy().round(4).tolist(), "buttons": b[0].float().cpu().numpy().round(4).tolist(), "reward_pred": round(float(r[0]), 4), "value": round(float(v[0]), 4)}
+            ph = a.phi(f.float()) if a.depth else None
+        return {"stick": p[0].float().cpu().numpy().round(4).tolist(), "buttons": b[0].float().cpu().numpy().round(4).tolist(), "reward_pred": round(float(r[0]), 4), "value": round(float(v[0]), 4)} | (
+            {"phi_minutes": round(float(ph[0]), 4)} if ph is not None else {})
 
     def tick(self, t, frames, act):
         a = self.agent
@@ -183,7 +185,8 @@ class Trace:
         t0, h0, z0, a0, f0 = old[max(0, len(old) - 10)]
         slot = row % a.replay.c
         self.rec = {"body": i, "kind": e["kind"], "paid": e.get("paid"), "fade": [e["a"], e["b"]], "state_tick": int(t0), "updates_at_event": a.updates, "reward_written": value,
-                    "stored_row": {"row": int(row), "slot": int(slot), "reward": float(a.replay.r[slot, i]), "first": bool(a.replay.f[slot, i]), "prev_action": a.replay.a[slot, i].tolist()},
+                    "stored_row": {"row": int(row), "slot": int(slot), "reward": float(a.replay.r[slot, i]), "depth": float(a.replay.d[slot, i]), "return_G": float(a.replay.G[slot, i]),
+                                   "return_Gd": float(a.replay.Gd[slot, i]), "elapsed_ticks": int(a.replay.el[slot, i]), "first": bool(a.replay.f[slot, i]), "prev_action": a.replay.a[slot, i].tolist()},
                     "executed_pads": [r[3][i].tolist() for r in old], "before": self.probs(h0[i:i + 1], z0[i:i + 1])}
         self.h0, self.z0 = h0[i:i + 1], z0[i:i + 1]
         tiles = [r[4][i] for r in old[-12:]]
@@ -308,10 +311,10 @@ def effect(agent, k=512):
 
 
 def operate(agent, run, rng, tag):
-    from couch.agent.surgery import live_credit, surgery
+    from couch.agent.surgery import depth_check, live_credit, surgery
     t0 = time.time()
     rep = {"tag": tag, "updates": agent.updates, "online_updates": agent.online} | surgery(agent, agent.stores, rng)
-    rep |= {"live_credit": live_credit(agent, rng) if agent.replay is not None else None, "seconds": round(time.time() - t0, 1)}
+    rep |= {"live_credit": live_credit(agent, rng) if agent.replay is not None else None, "depth": depth_check(agent, rng), "seconds": round(time.time() - t0, 1)}
     with open(Path(run) / "surgery.jsonl", "a") as fh:
         fh.write(json.dumps(rep) + "\n")
     print("SURGERY " + json.dumps(rep), flush=True)
@@ -320,7 +323,59 @@ def operate(agent, run, rng, tag):
 
 def knobs(a):
     return dict(seed=a.seed, shuffle=bool(a.shuffle), beta=a.beta, ratio=a.ratio, cap=a.cap, size=a.size, old=a.old, batch=a.batch, plan=a.plan, plan_h=a.plan_h, explore=a.explore,
-                contrast=a.contrast, contrast_mode=a.contrast_mode, goal_p=a.goal_p, kappa=a.kappa, mc=a.mc, sil=a.sil, stick=a.stick, lr=a.lr, plan_q=a.plan_q, plan_prior=a.plan_prior, plan_m=a.plan_m, place=a.place, place_kind=a.place_kind, lp=a.lp, lp_lag=a.lp_lag, lp_every=a.lp_every, lp_pay=a.lp_pay, anchor=a.anchor, actor_wait=a.actor_wait, no_camera=a.no_camera)
+                contrast=a.contrast, contrast_mode=a.contrast_mode, goal_p=a.goal_p, kappa=a.kappa, mc=a.mc, sil=a.sil, stick=a.stick, lr=a.lr, plan_q=a.plan_q, plan_prior=a.plan_prior, plan_m=a.plan_m, place=a.place, place_kind=a.place_kind, lp=a.lp, lp_lag=a.lp_lag, lp_every=a.lp_every, lp_pay=a.lp_pay, anchor=a.anchor, actor_wait=a.actor_wait, no_camera=a.no_camera,
+                depth=a.depth, depth_q=a.depth_q)
+
+
+def depth_pre(agent, run, updates, B=32, T=64, log_every=100):
+    t0, rng = time.time(), np.random.default_rng(777)
+    for u in range(updates):
+        x, a, _, f, _, _, el, _ = agent.replay.sample(rng, B, T)
+        with torch.no_grad(), agent.amp():
+            h, z, _, _ = agent.observe_seq(torch.as_tensor(x, device=agent.dev), onehot(torch.as_tensor(a, device=agent.dev)), torch.as_tensor(f, device=agent.dev))
+        el = torch.as_tensor(el, device=agent.dev).clone()
+        el[:, :8] = -1
+        with agent.amp():
+            loss, st = agent.depth_loss(torch.cat([h, z], -1).float(), el)
+        g = agent.step_opt("deep", loss)
+        if (u + 1) % log_every == 0:
+            row = {"phase": "depth_pre", "update": u + 1, "minutes": round((time.time() - t0) / 60, 2), "g_deep": round(float(g), 4)} | {k: round(v, 5) for k, v in st.items()}
+            with open(Path(run) / "log.jsonl", "a") as fh:
+                fh.write(json.dumps(row) + "\n")
+            print(json.dumps(row), flush=True)
+
+
+@torch.no_grad()
+def depth_fill(agent, run, C=512, burn=32, bodies=16):
+    rp, t0 = agent.replay, time.time()
+    k = rp.order()
+    R = len(k)
+    ph = np.zeros((R, rp.n), np.float32)
+    for b0 in range(0, rp.n, bodies):
+        bs = np.arange(b0, min(rp.n, b0 + bodies))
+        for s in range(0, R, C):
+            lo, hi = max(0, s - burn), min(R, s + C)
+            kk = k[lo:hi][:, None]
+            x, a, f = rp.x[kk, bs[None]].swapaxes(0, 1), rp.a[kk, bs[None]].swapaxes(0, 1), rp.f[kk, bs[None]].swapaxes(0, 1).copy()
+            f[:, 0] = True
+            with agent.amp():
+                h, z, _, _ = agent.observe_seq(torch.as_tensor(x, device=agent.dev), onehot(torch.as_tensor(a, device=agent.dev)), torch.as_tensor(f, device=agent.dev))
+                p = agent.phi(torch.cat([h, z], -1).float()).float().cpu().numpy()
+            ph[s:hi, bs] = p[:, s - lo:].T
+    F_, D_ = rp.f[k], rp.dead[k]
+    d = np.zeros((R, rp.n), np.float32)
+    d[1:] = np.where(F_[1:], 0.0, (ph[1:] - ph[:-1]) * agent.depth)
+    Gd, g = np.zeros((R, rp.n), np.float32), np.zeros(rp.n, np.float32)
+    for t in range(R - 2, -1, -1):
+        g = np.where(F_[t + 1], 0.0, d[t + 1] + GAMMA * g * ~D_[t + 1]).astype(np.float32)
+        Gd[t] = g
+    rp.d[k], rp.Gd[k] = d, Gd
+    out = {"phase": "depth_fill", "rows": int(R * rp.n), "seconds": round(time.time() - t0, 1), "phi_mean": round(float(ph.mean()), 4), "phi_p90": round(float(np.percentile(ph, 90)), 4),
+           "d_pos_sum": round(float(d[d > 0].sum()), 3), "d_neg_sum": round(float(d[d < 0].sum()), 3), "Gd_mean": round(float(Gd.mean()), 4)}
+    with open(Path(run) / "log.jsonl", "a") as fh:
+        fh.write(json.dumps(out) + "\n")
+    print(json.dumps(out), flush=True)
+    return out
 
 
 def stores_of(a):
@@ -409,12 +464,14 @@ def offline(agent, run, updates, log_every=200, every=2000, keep=False):
     operate(agent, run, rng, "offline end")
 
 
-def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None, marks=(), log_every=60.0, rt=False, goals=None, keep_min=0.0, pub=None, nov=None, arrive=True, fr=None, gate=None, look=None, bored=0):
+def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None, marks=(), log_every=60.0, rt=False, goals=None, keep_min=0.0, pub=None, nov=None, arrive=True, fr=None, gate=None, look=None, bored=0, depth=False):
     import collections
     run = Path(run)
     t = agent.steps
     off = (agent.replay.t - agent.steps) if agent.learn else 0
     pend, pays = collections.deque(), Pays(run) if (nov is not None or fr is not None) else None
+    dpend, prev_ph, acc_d = collections.deque(), np.full(n, -1.0, np.float32), np.zeros(n, np.float32)
+    depth = bool(depth and agent.depth)
     if nov is not None:
         nov.refresh()
     if fr is not None:
@@ -423,7 +480,8 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
     frames = env.step(pads(np.tile(np.array([12] + [0] * NB, np.uint8), (n, 1)), n))
     t_wall, t_log, last = time.time(), time.time(), {"t": t, "u": agent.updates, "time": time.time()}
     t_op, rng_op, t_keep = time.time(), np.random.default_rng(54321), time.time()
-    fresh = lambda: {"death": 0, "arrival": 0, "paid": 0, "unread": 0, "gameover": 0, "bored": 0, "written": 0, "novel_written": 0, "late": 0, "look_ticks": 0, "press": np.zeros(NB), "ticks": 0, "lat": [], "age": [], "stick": np.zeros(STICK)}
+    fresh = lambda: {"death": 0, "arrival": 0, "paid": 0, "unread": 0, "gameover": 0, "bored": 0, "written": 0, "novel_written": 0, "late": 0, "look_ticks": 0, "press": np.zeros(NB), "ticks": 0, "lat": [], "age": [], "stick": np.zeros(STICK),
+                     "depth_pos": 0.0, "depth_neg": 0.0, "depth_writes": 0, "depth_late": 0, "phi_sum": 0.0, "phi_max": 0.0, "phi_n": 0}
     acc = fresh()
     while not stop(t, time.time() - t_wall):
         first = env.dones()
@@ -448,7 +506,24 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
                     goals.arrival(e["body"], e["b"] + off, t)
             with open(run / "events.jsonl", "a") as fh:
                 fh.write(json.dumps({"kind": "fade", "tick": int(t), "reward": v} | {k: (v_ if not isinstance(v_, np.generic) else v_.item()) for k, v_ in e.items()}) + "\n")
-        agent.observe(tok, np.zeros(n, np.float32), first)
+        row = agent.observe(tok, np.zeros(n, np.float32), first)
+        if depth:
+            ph = agent.phi_now()
+            dphi = np.where(first | (prev_ph < 0), 0.0, (ph - prev_ph) * agent.depth).astype(np.float32)
+            prev_ph = ph
+            acc["phi_sum"], acc["phi_max"], acc["phi_n"] = acc["phi_sum"] + float(ph.sum()), max(acc["phi_max"], float(ph.max())), acc["phi_n"] + n
+            if agent.learn:
+                acc_d += dphi
+                for i in np.flatnonzero(np.abs(acc_d) >= 0.005):
+                    dpend.append((row, int(i), float(acc_d[i]), t))
+                    acc_d[i] = 0.0
+                while dpend and dpend[0][0] <= row - DELAY:
+                    row_, i_, v_, tick_ = dpend.popleft()
+                    ok = agent.replay.depth(row_, i_, v_)
+                    acc["depth_writes" if ok else "depth_late"] += 1
+                    acc["depth_pos" if v_ > 0 else "depth_neg"] += v_ if ok else 0.0
+                    if trace is not None and ok and v_ >= 0.05:
+                        trace.event({"body": i_, "a": tick_, "b": tick_, "kind": "depth", "paid": True}, row_, v_)
         if nov is not None:
             _, info = nov.step(tok, first, dark)
             if info:
@@ -533,6 +608,9 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
                    "env_steps_per_s": round((t - last["t"]) * n / (now - last["time"]), 1), "updates_per_s": round((agent.updates - last["u"]) / (now - last["time"]), 2),
                    **{k: acc[k] for k in ("death", "arrival", "paid", "unread", "gameover", "bored", "written", "novel_written", "late", "look_ticks")}, "press": dict(zip(BUTTONS[:NB], (acc["press"] / max(acc["ticks"], 1)).round(4).tolist())),
                    "stick_entropy": round(float(-(p[p > 0] * np.log(p[p > 0])).sum()), 3), "lives": lives.tolist()}
+            if depth:
+                row |= {"phi_mean": round(acc["phi_sum"] / max(acc["phi_n"], 1), 4), "phi_max": round(acc["phi_max"], 4), "depth_pos": round(acc["depth_pos"], 4), "depth_neg": round(acc["depth_neg"], 4),
+                        "depth_writes": acc["depth_writes"], "depth_late": acc["depth_late"]}
             if rt and acc["lat"]:
                 row |= {"capture_to_pad_ms_p50": round(float(np.percentile(acc["lat"], 50)), 2), "capture_to_pad_ms_p99": round(float(np.percentile(acc["lat"], 99)), 2),
                         "frame_age_ms_p99": round(float(np.percentile(acc["age"], 99)), 2), "deadline": env.deadline_stats()}
@@ -559,6 +637,9 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
             t_keep = time.time()
         if (run / "STOP").exists():
             break
+    while dpend:
+        row_, i_, v_, _ = dpend.popleft()
+        agent.replay.depth(row_, i_, v_)
     if nov is not None or fr is not None:
         while pend:
             row_, i_, v_, _ = pend.popleft()
@@ -651,6 +732,9 @@ def main():
     ap.add_argument("--anchor", type=float, default=None, help="weight of KL(parent actor || actor) on real batch states, the starting policy kept as a leash")
     ap.add_argument("--actor-wait", type=int, default=None, help="updates of this process before the actor starts updating (critic and heads adapt first)")
     ap.add_argument("--lp-pay", type=float, default=None, help="the learner also writes this x the positive normalised learning progress of the freshest own rows back into the replay as a sensed reward (exact returns, critic, self-imitation)")
+    ap.add_argument("--depth", type=float, default=None, help="the depth drive: every tick a body earns this x the change of its depth (minutes), depth = the --depth-q quantile of the game time since power-on at which the lineage's own play has reached a state like this one (a learned head on the world model's state); 0 = off")
+    ap.add_argument("--depth-q", type=float, default=None, help="quantile of the remembered arrival times that defines depth (0.1: about the fastest the agent has got here)")
+    ap.add_argument("--depth-pre", type=int, default=0, help="before play, train the depth head this many updates on the loaded replay and write the replay's depth rewards with it")
     a = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     torch.backends.cudnn.benchmark = True
@@ -685,6 +769,11 @@ def main():
         if a.fresh_heads:
             agent.fresh_heads(a.seed)
         print(json.dumps({"init": a.init, "loaded": len(keep), "skipped": sorted(set(own_sd) - set(keep))[:40], "fresh_heads": a.fresh_heads}), flush=True)
+    if not a.frozen and a.depth_pre and agent.depth and agent.replay is not None and agent.replay.t > 0 and src != str(own):
+        depth_pre(agent, run, a.depth_pre)
+        depth_fill(agent, run)
+        agent.save(run / "depth0.pt")
+        src = str(run / "depth0.pt")
     json.dump(vars(a) | {"source": src, "params": sum(p.numel() for p in agent.parameters()), "steps0": agent.steps, "updates0": agent.updates}, open(run / "config.json", "a"), indent=1)
     if not a.frozen and not split and (a.offline or a.old > 0):
         agent.stores = Stores(stores_of(a), Path(a.labels or run.parent / "labels"), log=lambda s: (print(s, flush=True), open(run / "stores.jsonl", "a").write(s + "\n")), focus=a.focus,
@@ -739,7 +828,7 @@ def main():
     stop = lambda t, wall: bool((a.hours and (t - t0) * a.envs / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60))
     try:
         t = loop(env, agent, Senses(a.envs, dev), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt), goals=goals, keep_min=a.keep_min, log_every=a.log_every, pub=pub,
-                 nov=nov, arrive=bool(a.arrive), fr=fr, gate=gate, look=look, bored=round(a.bored * 600))
+                 nov=nov, arrive=bool(a.arrive), fr=fr, gate=gate, look=look, bored=round(a.bored * 600), depth=bool(agent.depth))
     finally:
         if pub is not None:
             (run / "STOP_LEARN").touch()
