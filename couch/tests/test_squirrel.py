@@ -535,3 +535,24 @@ def test_live_loop_with_practice_and_hindsight_hands_runs_end_to_end(tmp_path):
     assert (rp.r[:320] > 0).sum() > 0 and rp.r[59, 1] == -1.0
     assert any(bool(m.any()) for m in seen)
     assert ag.online > 0 and "hs_loss" in ag.stats and ag.stats["hs_pairs"] > 0
+
+
+def test_practice_gate_leaves_common_places_to_the_habit_and_round_trips(tmp_path):
+    from couch.agent.practice import DESC, Practice
+    pr = Practice(1, DEV, cap=256, every=1, cells=4, gate=0.05, refresh=10 ** 9, tau_loc=0.9)
+    basis = torch.nn.functional.normalize(torch.randn(4, DESC, device=DEV), dim=-1)
+    for life in range(6):
+        pr.new_life(0, 0)
+        for t in range(10):
+            pr.push(t, basis[0:1] if life < 5 or t < 5 else basis[1:2], t, np.array([True]))
+    pr.refresh()
+    common = int((pr.cent @ basis[0]).argmax())
+    assert pr.nl[common] == 6 and pr.gate_v < 6
+    pr.new_life(0, 100)
+    pr.until[0] = 0
+    pr.advance(200, basis[0:1], np.zeros(1, bool), np.zeros(1, bool), None)
+    assert pr.stats["gated"] == 1 and pr.mode[0] == 2
+    pr.save(tmp_path / "g.pt")
+    p2 = Practice(1, DEV, cap=256, learn=False)
+    p2.load(tmp_path / "g.pt")
+    assert p2.gate_q == 0.05 and p2.gate_v == pr.gate_v and torch.allclose(p2.cent, pr.cent)

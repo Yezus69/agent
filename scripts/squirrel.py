@@ -784,6 +784,8 @@ def main():
     ap.add_argument("--depth-pre", type=int, default=0, help="before play, train the depth head this many updates on the loaded replay and write the replay's depth rewards with it")
     ap.add_argument("--practice", type=int, default=0, help="1: every body always holds a goal from its lineage's own memory (a rarely reached moment that an earlier life reached 3-30 s after a moment that looks like this one), follows that life's route by view-matched waypoints, and pays itself per waypoint and on arrival; the actor reads the next waypoint's view")
     ap.add_argument("--practice-mem", default="", help="load the goal memory from this file (frozen reads: read-only)")
+    ap.add_argument("--practice-gate", type=float, default=0.0, help="practise only where the view's cluster was reached by no more distinct lives than this quantile of the memory (0 = everywhere); elsewhere the body acts without a goal")
+    ap.add_argument("--practice-far", type=int, default=300, help="ticks after a matched remembered moment within which its life's goal may lie")
     ap.add_argument("--hs", type=float, default=None, help="weight of weighted hindsight imitation in the actor: every fresh remembered decision is imitated toward the view the same life reached 1-48 ticks later, weighted by how much it closed the reach distance")
     ap.add_argument("--hands-pre", type=int, default=0, help="before play, train the actor's goal pathway this many updates by weighted hindsight on the loaded replay (goal-free choices held to the starting actor)")
     a = ap.parse_args()
@@ -832,7 +834,7 @@ def main():
     practice = None
     if a.practice:
         from couch.agent.practice import Practice
-        practice = Practice(a.envs, dev, learn=not a.frozen, seed=a.seed)
+        practice = Practice(a.envs, dev, learn=not a.frozen, seed=a.seed, gate=a.practice_gate, far=a.practice_far)
         mem = a.practice_mem or (str(run / "practice.pt") if a.resume and (run / "practice.pt").exists() and not a.frozen else "")
         if mem:
             practice.load(mem)

@@ -17,10 +17,11 @@ def describe(tok):
 
 class Practice:
     def __init__(self, n, device, cap=90000, every=10, tau_loc=0.93, tau_wp=0.88, tau_goal=0.93, cells=2048, spacing=20, near=30, far=300,
-                 window=3, lost=150, explore=100, w_wp=0.05, w_goal=0.5, learn=True, seed=0, refresh=1200, cands=64, temp=0.5):
+                 window=3, lost=150, explore=100, w_wp=0.05, w_goal=0.5, learn=True, seed=0, refresh=1200, cands=64, temp=0.5, gate=0.0):
         self.n, self.dev, self.cap, self.every, self.learn = n, torch.device(device), int(cap), int(every), bool(learn)
         self.tau_loc, self.tau_wp, self.tau_goal, self.K = tau_loc, tau_wp, tau_goal, int(cells)
         self.cent, self.nl, self.seen, self.cell = None, None, set(), np.zeros(self.cap, np.int64)
+        self.gate_q, self.gate_v = float(gate), np.inf
         self.spacing, self.near, self.far, self.window, self.lost_t, self.explore_t = spacing, near, far, window, lost, explore
         self.w_wp, self.w_goal, self.refresh_t, self.cands, self.temp = w_wp, w_goal, refresh, cands, temp
         self.D = torch.zeros(self.cap, DESC, dtype=torch.float16, device=self.dev)
@@ -38,7 +39,7 @@ class Practice:
 
     @staticmethod
     def fresh():
-        return {"set": 0, "none": 0, "success": 0, "lost": 0, "waypoints": 0, "paid": 0.0, "route_len": 0, "pushed": 0, "frontier_dens": 0.0, "ticks_goal": 0, "ticks_explore": 0, "ticks_idle": 0}
+        return {"set": 0, "none": 0, "success": 0, "lost": 0, "waypoints": 0, "paid": 0.0, "route_len": 0, "pushed": 0, "frontier_dens": 0.0, "ticks_goal": 0, "ticks_explore": 0, "ticks_idle": 0, "gated": 0}
 
     def new_life(self, i, t, wait=20):
         self.lives += 1
@@ -88,6 +89,8 @@ class Practice:
         self.nl = np.bincount(pairs[0], minlength=K).astype(np.float32)
         self.seen = set(zip(pairs[0].tolist(), pairs[1].tolist()))
         self.dens[:self.N] = self.nl[self.cell[:self.N]]
+        if self.gate_q > 0:
+            self.gate_v = float(np.quantile(self.dens[:self.N], self.gate_q))
 
     @torch.no_grad()
     def choose(self, i, d, t):
@@ -172,7 +175,10 @@ class Practice:
                     self.mode[i] = 0
             else:
                 self.stats["ticks_idle"] += 1
-                if t >= self.until[i] and not dark[i]:
+                if t >= self.until[i] and not dark[i] and self.gate_q > 0 and self.cent is not None and self.nl[int((self.cent @ d[i]).argmax())] > self.gate_v:
+                    self.stats["gated"] += 1
+                    self.mode[i], self.until[i] = 2, t + 50
+                elif t >= self.until[i] and not dark[i]:
                     r = self.choose(i, d[i], t)
                     if r is None:
                         self.stats["none"] += 1
@@ -217,13 +223,14 @@ class Practice:
         k = max(s["set"], 1)
         return {"set": s["set"], "none": s["none"], "success": s["success"], "lost": s["lost"], "waypoints": s["waypoints"], "paid": round(s["paid"], 3),
                 "success_per_set": round(s["success"] / k, 3), "route_len_mean": round(s["route_len"] / k, 2), "goal_dens_mean": round(s["frontier_dens"] / k, 1),
-                "memory": int(self.N), "pushed": s["pushed"], "dens_median": float(np.median(self.dens[:self.N])) if self.N else None,
+                "memory": int(self.N), "pushed": s["pushed"], "gated": s["gated"], "gate_v": None if not np.isfinite(self.gate_v) else round(self.gate_v, 1),
+                "dens_median": float(np.median(self.dens[:self.N])) if self.N else None,
                 "share_goal": round(s["ticks_goal"] / max(1, s["ticks_goal"] + s["ticks_explore"] + s["ticks_idle"]), 3)}
 
     def save(self, path):
         N = self.N
         torch.save({"D": self.D[:N].cpu(), "row": self.row[:N], "body": self.body[:N], "life": self.life[:N], "tick": self.tick[:N], "dens": self.dens[:N],
-                    "ptr": self.ptr, "lives": self.lives}, Path(path))
+                    "ptr": self.ptr, "lives": self.lives, "cent": None if self.cent is None else self.cent.cpu(), "nl": self.nl, "gate_q": self.gate_q, "gate_v": self.gate_v}, Path(path))
 
     def load(self, path):
         s = torch.load(path, map_location="cpu", weights_only=False)
@@ -231,6 +238,9 @@ class Practice:
         self.D[:N] = s["D"][:N].to(self.dev)
         self.row[:N], self.body[:N], self.life[:N], self.tick[:N], self.dens[:N] = s["row"][:N], s["body"][:N], s["life"][:N], s["tick"][:N], s["dens"][:N]
         self.N, self.ptr, self.lives = N, int(s["ptr"]) % self.cap, int(s["lives"])
+        if s.get("cent") is not None:
+            self.cent, self.nl = s["cent"].to(self.dev), s["nl"]
+            self.gate_q, self.gate_v = float(s.get("gate_q", 0.0)), float(s.get("gate_v", np.inf))
         self.index.clear()
         order = np.argsort(self.tick[:N], kind="stable")
         for j in order:
