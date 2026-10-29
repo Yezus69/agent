@@ -1,28 +1,28 @@
-# State (core, 2026-10-28): R187, causal credit and continuity revision pending
-
+# State (core, 2026-10-28): R188, real feedback-to-motor path; supply gate still fails
 Read AGENTS.md and lab/QUESTION.md first. Q3 (thinker on) is still proposed, so only instrument cards run without the owner's
 override. No learned policy has taken a star. Nothing is running. All baseline weights and experiment evidence remain.
 
-## Current work: before-star feedback and shared action sequences (R186/R187)
+## Current work: before-star feedback and shared action sequences (R186–R188)
 - Owner explicitly requested the core loop, no unrelated repairs. Added couch/agent/experience.py and scripts/experience.py.
-- Thinker commits a visible prerequisite, proposed use/next step and directed pad experiments from brief/own play. Exact
-  local outcomes train whole-sequence Q and the actual pre-success prefix in one shared goal-conditioned reactive motor.
-- R186 VN:4natural bodies×5min;61attempts,2successes,33failures,26unknown,280updates. Gate6successes fails. Both positives
-  visibly leave water. Motor credit15/35ticks, Q30/40;61actual sequences and19neural snapshots reproduce. Castle0,stars0.
-- R187 BR: fixed-reference judging admits5/58successes; two door initiations precede credited actions. Three clean outcomes
-  dismiss dialogue, descend stairs, cross door. Gate6alsofails. Only18.9percent goal-directed control, medianplanage6.4s.
-  State/ownrows persist;224moreupdates. R187 weights quarantined; clean R186 remains the continuation parent.
-- Next Q3-experience-continuous: keep currentgoal through async gaps; contiguous same-goal windows retain preceding2s
-  actual pads/frames/clocks; earlier context censors effects already underway. Fixed goalreference prevents moving-baseline
-  recounts; overlapping onsetbrackets deduplicate. Force source row into each update; save all batch IDs and prefix logp.
-- Grading bounded2pending/body; overflow windows archived and counted ungraded. Continued goals span fades. No restoration,
-  placement, telemetry label, human route or hand skill. Pending5min card uses GPUs0/1/2, cap8(lastmeter5), same6successgate.
-- Evidence: runs/lab/Q3-experience-loop/20261028-215237 and Q3-experience-anchor/20261028-220531;
-  reviewer: runs/reviewer_20261029/experience. All state retained. No baseline/failed state deleted or promoted.
-- Limits: no learned fast termination or stable skill chain; imagined30tick tapes differ from reactive pads25–30ticks.
-  Q loss proves no useful search. No programs-off frozen improvement, H5 result or star. Q3 remains proposed.
-- R185 continuation repair remains negative: castle25parent/22corrected/14shuffled of32. Best retained baseline R177 stays.
-  No continuation, prediction-only, OCR or novelty experiment is running; this work addresses the owner's core request.
+- Thinker commits visible prerequisites and directed experiments from manual/own play. Own fixed-reference observations
+  train full actual-sequence Q and the pre-success actions in one shared reactive motor; uncertainty is never a negative.
+- R186 VN:2successes/61attempts; motor path executes, six-success gate fails. R187 BR:5/58, but2door initiations omitted
+  from credit. R187 weights quarantined. All evidence/learnedstate retained; no manual labels or baseline promotion.
+- R188 VN:5clean successes/372windows in20bodymin;171graded,201ungraded retained. Directedcontrol96.73percent.
+  All372actualsequences/313neuralwindows reconstruct. All114newrows in8batches each; total149rows/1192updates.
+- Firstpositive231 raises prefixlogp0.221 and changes39/360laterpads under identical observations/goals/clocks/noise.
+  This demonstrates actual feedback→motor→pad, not better play. Six-success gate fails; no frozen gameplay read follows.
+- Continuous same-goal windows include2s actual preceding actions/frames/originalclocks; earlier context excludes already
+  triggered automatic effects. Fixed visual reference and onsetbrackets guard duplicate outcomes; max2pendinggrades/body.
+- Pending Q3-experience-actuation: explicit retain_goal preserves condition/reference across thinker paraphrases. One new
+  holdlogit restores parent's action persistence and can learn timing; preserves every oldweight/Adamcoordinate on migration.
+  Live/imagined pad draw and mixturelikelihood share the exact executedprevious, captured before fallback mutates it.
+- R188 zero-residual head omitted parent's hold process (actualneural repeats65.78percent). Newbirth holds with parent's0.75;
+  no legacy firstprevious is invented. Newrows retain all previouspads. Next5min gate still6successes/2b; cap11(lastmeter7).
+- Sources: runs/lab/Q3-experience-{loop,anchor,continuous}/ respective20261028 runs; reviewer_20261029/experience.
+  Continuous source: /home/yezus/agent/runs/lab/Q3-experience-continuous/20261028-223631/learn/experience.pt.
+- Limits: no fast learned attainment/termination, reliable skillchain, useful imagined search, H5 result or star. Q3 proposed.
+- R185 unrelated continuation repair stays negative: castle25parent/22corrected/14shuffled of32; best baseline R177 retained.
 
 ## The owner's verdict (10-28, 18:20)
 - "our agent will have to get ALL stars in sm64 with more compute, this system you have built that give reward between scene

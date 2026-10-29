@@ -43,15 +43,15 @@ class Practice:
             self.s2.close()
             raise RuntimeError("thinker meter unavailable or cap exhausted")
         self.meter0 = self.s2.weekly
-        self.learner = Learner(agent.feat, args.learn_device, args.seed, args.experience or None, not args.frozen)
+        self.learner = Learner(agent.feat, args.learn_device, args.seed, args.experience or None, not args.frozen, agent.stick)
         if args.experience:
             meta = Path(args.experience).with_suffix(".json")
             if meta.exists():
                 self.words.restore(torch.load(Path(args.experience).with_suffix(".words.pt"), weights_only=False))
         self.search_agent = load(args.ckpt, 1, args.search_device, learn=False, replay=False, plan=1)
-        self.search_net = Net(agent.feat).to(args.search_device).eval()
+        self.search_net = Net(agent.feat, agent.stick).to(args.search_device).eval()
         self.search = Search(self.search_agent, self.search_net, args.seed)
-        self.neural = [Net(agent.feat).to(agent.dev).eval() for _ in range(args.envs)]
+        self.neural = [Net(agent.feat, agent.stick).to(agent.dev).eval() for _ in range(args.envs)]
         self.work, self.planning, self.disk = ThreadPoolExecutor(2 * args.envs + 2), ThreadPoolExecutor(1), ThreadPoolExecutor(1)
         self.jobs, self.active, self.recent = [None] * args.envs, [None] * args.envs, [[] for _ in range(args.envs)]
         self.carry, self.tail, self.past = [None] * args.envs, [None] * args.envs, [[] for _ in range(args.envs)]
@@ -75,22 +75,26 @@ class Practice:
         self.base_hash = digest(agent.state_dict())
         self.t = 0
 
-    def plan(self, i, t, images):
+    def plan(self, i, t, images, current=None):
         memory = self.frozen_history[-8:] + [r for r in self.history[len(self.frozen_history):] if r["body"] == i][-3:] if self.args.frozen else [r for r in self.history[-24:] if r["body"] == i][-6:] + self.history[-8:]
         memory = [{**{k: r.get(k) for k in ("id", "skill", "condition", "why", "next", "note", "executed", "outcome")},
                    "observed": {k: r.get("answer", {}).get(k) for k in ("evidence", "next_enabled", "next_evidence", "onset_evidence")}} for r in memory]
-        prompt = PLAN + "\nBRIEF\n" + self.brief + "\nAVAILABLE BUTTONS\n" + str(BUTTONS[:NB]) + "\nOWN ATTEMPT MEMORY\n" + json.dumps(memory)
+        prompt = PLAN + "\nBRIEF\n" + self.brief + "\nAVAILABLE BUTTONS\n" + str(BUTTONS[:NB]) + "\nOWN ATTEMPT MEMORY\n" + json.dumps(memory) + "\nCURRENT COMMITTED GOAL\n" + json.dumps(current)
         answer = self.s2.ask(prompt, images, schema=PLAN_SCHEMA, key=f"plan:{i}:{t}", cap=self.args.cap).result(70)
+        if answer.get("retain_goal"):
+            if current is None:
+                raise ValueError("cannot retain a missing goal")
+            answer = dict(answer, **{k: current[k] for k in ("skill", "condition")})
         programs = compile_plan(answer, BUTTONS[:NB])
         text = answer["skill"].strip() + ": " + answer["condition"].strip()
         gid = self.words.ids([text])[0]
         return answer, programs, self.words.vectors([gid])[0].numpy(), t
 
-    def select(self, answer, programs, goal, asked, feat):
+    def select(self, answer, programs, goal, asked, feat, previous):
         states, updates = self.learner.published
         state = self.initial if self.args.arm == "parent" else states[int(self.args.arm == "shuffled")]
         self.search_net.load_state_dict(state)
-        own, noises = self.search.propose(feat, goal, self.args.trial_ticks)
+        own, noises = self.search.propose(feat, goal, self.args.trial_ticks, previous)
         own = list(own)
         candidates = (programs if self.args.programs else []) + own
         priors = np.array(([.5, .25] if self.args.programs else []) + ([.25 / len(own)] * len(own) if self.args.programs else [1 / len(own)] * len(own)))
@@ -99,7 +103,7 @@ class Practice:
         return {"plan": answer, "goal": goal, "asked": asked, "pads": candidates[pick], "candidates": candidates,
                 "pick": pick, "source": source, "scores": scores, "updates": updates,
                 "noise": None if source == "thinker" else noises[pick - (len(programs) if self.args.programs else 0)], "motor_state": state,
-                "motor_hash": digest(state), "search_feat": feat, "limit": len(candidates[pick]), "fresh": True}
+                "motor_hash": digest(state), "search_feat": feat, "search_previous": previous.copy(), "limit": len(candidates[pick]), "fresh": True}
 
     def continue_goal(self, i, feat):
         old = self.carry[i]
@@ -107,8 +111,8 @@ class Practice:
         state = self.initial if self.args.arm == "parent" else states[int(self.args.arm == "shuffled")]
         return {"plan": old["plan"], "goal": old["goal"], "asked": old["asked"], "reference": old["reference"], "pads": None, "candidates": [],
                 "pick": 0, "source": "weights", "scores": {"scores": [], "probabilities": [1.], "propensity": 1., "search": False}, "updates": updates,
-                "noise": self.rng.random((self.args.trial_ticks, 1 + NB)).astype(np.float32), "motor_state": state,
-                "motor_hash": digest(state), "search_feat": feat.copy(), "limit": self.args.trial_ticks, "fresh": False}
+                "noise": self.rng.random((self.args.trial_ticks, 2 + NB)).astype(np.float32), "motor_state": state,
+                "motor_hash": digest(state), "search_feat": feat.copy(), "search_previous": np.array([]), "limit": self.args.trial_ticks, "fresh": False}
 
     def begin(self, data, i, t, frame):
         self.seq += 1
@@ -116,7 +120,7 @@ class Practice:
         same = tail is not None and tail["end"] == t and tail["plan"]["condition"] == data["plan"]["condition"] and not tail["interrupted"]
         n = min(20, len(tail["executed"])) if same else 0
         tr = data | {"id": self.seq, "body": i, "start": t - n, "issued": t, "prefix": n,
-                     **{k: list(tail[k][-n:]) if n else [] for k in ("feat", "base", "executed", "clock")},
+                     **{k: list(tail[k][-n:]) if n else [] for k in ("feat", "base", "executed", "clock", "previous")},
                      "frames": list(tail["frames"][-n - 1:-1]) if n else []}
         old = self.carry[i]
         tr["reference"] = old["reference"] if old is not None and old["plan"]["condition"] == data["plan"]["condition"] else data.get("reference", frame.copy())
@@ -166,6 +170,7 @@ class Practice:
         self.disk.submit(np.savez_compressed, self.root / "attempts" / f"{tr['id']}.npz", feat=np.asarray(tr["feat"], np.float16), base=np.asarray(tr["base"], np.float16),
                          goal=tr["goal"], pads=np.asarray(tr["executed"], np.uint8), frames=np.asarray(tr["frames"], np.uint8), proposed=np.array([]) if tr["pads"] is None else tr["pads"],
                          clock=np.asarray(tr["clock"], np.float32), reference=tr["reference"], context=np.asarray(tr["context"], np.uint8),
+                         previous=np.asarray(tr["previous"], np.uint8), search_previous=tr["search_previous"],
                          noise=np.array([]) if tr["noise"] is None else tr["noise"], search_feat=tr["search_feat"], **{f"candidate_{j}": c for j, c in enumerate(tr["candidates"])})
         if sum(r["body"] == i for r, f in self.pending_grades.values()) < 2:
             self.pending_grades[tr["id"]] = (tr, self.work.submit(self.judge, tr))
@@ -210,10 +215,11 @@ class Practice:
                     row = {"id": rid, "body": tr["body"], "skill": tr["plan"]["skill"], "condition": tr["plan"]["condition"], "goal": tr["goal"],
                            "feat": np.asarray(tr["feat"], np.float32), "base": np.asarray(tr["base"], np.float32), "pads": np.asarray(tr["executed"], np.uint8),
                            "y": y, "motor_until": n, "horizon": tr["limit"], "clock": np.asarray(tr["clock"], np.float32),
+                           "previous": np.asarray(tr["previous"], np.uint8),
                            "evidence": result["answer"]["evidence"], "propensity": tr["scores"]["propensity"]}
                     self.stats["admitted"] += int(self.learner.add(row))
 
-    def tick(self, t, frames, feat, base, first, dark, fallback, events):
+    def tick(self, t, frames, feat, base, first, dark, fallback, events, previous):
         self.t = t
         for event in events:
             if event["kind"] == "death":
@@ -253,7 +259,7 @@ class Practice:
                     if job[2] != self.epochs[i]:
                         raise ValueError("plan crossed a natural restart")
                     if job[0] == "plan":
-                        self.jobs[i] = ("search", self.planning.submit(self.select, *data, feat[i].copy()), self.epochs[i])
+                        self.jobs[i] = ("search", self.planning.submit(self.select, *data, feat[i].copy(), previous[i].copy()), self.epochs[i])
                     else:
                         self.jobs[i] = None
                         if t - data["asked"] > 300 or data["asked"] < self.death_at[i] or first[i] or dark[i]:
@@ -275,8 +281,8 @@ class Practice:
                 if tr["source"] == "weights":
                     with torch.no_grad():
                         to = lambda x: torch.as_tensor(x, device=self.agent.dev).float()[None]
-                        logits = self.neural[i].logits(to(feat[i]), to(tr["goal"]), to(clock), to(base[i]))
-                        out[i] = draw(logits, to(tr["noise"][j]))[0].cpu().numpy()
+                        logits, keep = self.neural[i].control(to(feat[i]), to(tr["goal"]), to(clock), to(base[i]))
+                        out[i] = draw(logits, to(tr["noise"][j]), torch.as_tensor(previous[i], device=self.agent.dev)[None], keep)[0].cpu().numpy()
                 else:
                     out[i] = tr["pads"][j]
                 tr["feat"].append(feat[i].copy())
@@ -284,10 +290,12 @@ class Practice:
                 tr["frames"].append(frames[i].copy())
                 tr["executed"].append(out[i].copy())
                 tr["clock"].append(clock)
+                tr["previous"].append(previous[i].copy())
                 self.stats["directed_ticks"] += 1
             self.past[i] = (self.past[i] + [(t, frames[i].copy())])[-60:]
             if self.jobs[i] is None and self.want_plan[i] and t >= self.next_ask[i] and not dark[i]:
-                self.jobs[i] = ("plan", self.work.submit(self.plan, i, t, list(self.recent[i])), self.epochs[i])
+                current = {k: self.carry[i]["plan"][k] for k in ("skill", "condition")} if self.carry[i] is not None else None
+                self.jobs[i] = ("plan", self.work.submit(self.plan, i, t, list(self.recent[i]), current), self.epochs[i])
                 self.stats["plans"] += 1
                 self.want_plan[i] = False
         return out
@@ -360,8 +368,9 @@ def main():
             with torch.no_grad(), agent.amp():
                 feat = torch.cat([agent.h, agent.z], -1)
                 base = agent.actor(feat, torch.zeros_like(feat), torch.zeros(a.envs, device=agent.dev))
+            previous = agent.prev.copy()
             fallback = agent.act()
-            act = practice.tick(t, frames, feat.float().cpu().numpy(), base.float().cpu().numpy(), first, dark, fallback, events)
+            act = practice.tick(t, frames, feat.float().cpu().numpy(), base.float().cpu().numpy(), first, dark, fallback, events, previous)
             agent.prev, agent.held = act.copy(), np.zeros(a.envs, bool)
             archive.add(t, frames, act, lives, first)
             restart = np.zeros(a.envs, bool)

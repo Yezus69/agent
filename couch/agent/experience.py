@@ -16,6 +16,7 @@ from couch.agent.squirrel import NA, NB, STICK, logp_ent, onehot, policy, sample
 PLAN = """You are the thinking part of a continuing game-playing agent. Play toward the whole objective in the brief using its controls and your own observed experience. There are no supplied routes or game solutions.
 Choose ONE short, concrete, visible outcome that is currently useful as a prerequisite. State why it is needed and what you would try next if it succeeds. The usefulness is your hypothesis, not an observed reward. Prefer an existing skill name when it describes the same outcome, and vary the sequence after a failed attempt. Do not spend attempts on an already satisfied condition or on 'move around', novelty or a camera change. The success condition must distinguish doing the intended thing from merely moving toward it. Unknown outcomes remain unknown.
 Write the condition as an observable state or effect relative to the attempt's starting image. A judge must be able to compare that same starting image with each later observation, without interpreting a reversed movie. Prefer a condition the fast controller can attain from the situation still visible when your answer arrives. If memory says the prerequisite succeeded, proceed to what it enabled instead of repeating it by habit.
+Set retain_goal=true when continuing the current committed outcome, even if you would word it differently. Its exact condition and visual reference will be retained. Set false only when you intend a different outcome. With no current goal, use false.
 The images show recent play, oldest first. Your answer will arrive several seconds later while the fast controller keeps playing. Give two plausible short controller experiments for the SAME outcome, changing the timing or action you are uncertain about. Every step holds its listed buttons for ticks of0.1s; consecutive holds are one press, so repeated presses require a release step. Each experiment is at most50ticks, using only the controls of the brief. Do not put a different subgoal into each alternative. A learned controller also proposes experiments and learns the actual successful action sequences in its weights.
 Return skill, condition, why, next, note and two programs. Keep the goal stable until the attempt teaches you it is inappropriate, achieved or currently inaccessible. Judge your knowledge from the attempt evidence in memory, not from how confident your earlier plans sounded.
 """
@@ -35,6 +36,7 @@ TRUTH = {"type": "string", "enum": ["true", "false", "unknown"]}
 STEP = obj({"stick": {"type": "string", "enum": list(STICKS)}, "tilt": {"type": "string", "enum": ["half", "full"]},
             "buttons": {"type": "array", "items": TEXT}, "ticks": {"type": "integer"}})
 PLAN_SCHEMA = obj({**{k: TEXT for k in ("skill", "condition", "why", "next", "note")},
+                   "retain_goal": {"type": "boolean"},
                    "programs": {"type": "array", "items": {"type": "array", "items": STEP, "maxItems": 16}, "minItems": 2, "maxItems": 2}})
 JUDGE_SCHEMA = obj({"condition_by_frame": {"type": "array", "items": TRUTH}, "evidence": TEXT,
                     "interrupted": {"type": "boolean"}, "next_enabled": TRUTH, "next_evidence": TEXT,
@@ -83,12 +85,40 @@ def compile_plan(answer, buttons):
     return pads
 
 
+def actuator_state(state, stick):
+    out = dict(state)
+    for key, value in state.items():
+        if key.endswith("motor.3.weight") and value.shape[0] == NA:
+            out[key] = torch.cat([value, torch.zeros_like(value[:1])])
+        if key.endswith("motor.3.bias") and value.shape[0] == NA:
+            out[key] = torch.cat([value, value.new_tensor([np.log(stick / (1 - stick))])])
+    return out
+
+
+def motor_logp(logits, keep, actions, previous, valid=None):
+    lp, _ = logp_ent(logits, actions)
+    repeated = (actions == previous).all(-1)
+    held = torch.where(repeated, keep.log(), torch.full_like(keep, -torch.inf))
+    mixed = torch.logaddexp(torch.log1p(-keep) + lp, held)
+    return mixed if valid is None else torch.where(valid, mixed, lp)
+
+
+def previous(row, n, dev):
+    a = torch.as_tensor(row["pads"][:n], device=dev)
+    if "previous" in row:
+        return torch.as_tensor(row["previous"][:n], device=dev), torch.ones(n, dtype=torch.bool, device=dev)
+    return torch.cat([a[:1], a[:-1]]), torch.arange(n, device=dev) > 0
+
+
 class Net(nn.Module):
-    def __init__(self, feat):
+    def __init__(self, feat, stick=.75):
         super().__init__()
-        self.motor = nn.Sequential(nn.LayerNorm(feat + 258), nn.Linear(feat + 258, 512), nn.SiLU(), nn.Linear(512, NA))
+        self.stick = stick
+        self.motor = nn.Sequential(nn.LayerNorm(feat + 258), nn.Linear(feat + 258, 512), nn.SiLU(), nn.Linear(512, NA + 1))
         nn.init.zeros_(self.motor[-1].weight)
         nn.init.zeros_(self.motor[-1].bias)
+        with torch.no_grad():
+            self.motor[-1].bias[-1] = np.log(stick / (1 - stick))
         self.action = nn.GRU(NA + 1, 128, batch_first=True)
         self.context = nn.Sequential(nn.LayerNorm(feat), nn.Linear(feat, 256), nn.SiLU())
         self.goal = nn.Linear(256, 256)
@@ -98,9 +128,13 @@ class Net(nn.Module):
         nn.init.zeros_(self.score[-1].bias)
 
     def logits(self, feat, goal, phase, base):
+        return self.control(feat, goal, phase, base)[0]
+
+    def control(self, feat, goal, phase, base):
         if phase.ndim == feat.ndim - 1:
             phase = torch.stack([phase, 1 - phase], -1)
-        return base.float() + self.motor(torch.cat([feat.float(), goal.float(), phase.float()], -1))
+        out = self.motor(torch.cat([feat.float(), goal.float(), phase.float()], -1))
+        return base.float() + out[..., :NA], out[..., -1].sigmoid().clamp(1e-6, 1 - 1e-6)
 
     def q(self, feat, goal, actions, lengths):
         time = torch.arange(actions.shape[1], device=actions.device)[None].expand(len(actions), -1).float() / lengths[:, None]
@@ -111,11 +145,11 @@ class Net(nn.Module):
 
 
 class Learner:
-    def __init__(self, feat, device, seed, path=None, learn=True):
+    def __init__(self, feat, device, seed, path=None, learn=True, stick=.75):
         self.dev, self.learn, self.lock = torch.device(device), learn, threading.RLock()
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(seed)
-            self.nets = nn.ModuleList([Net(feat), Net(feat)])
+            self.nets = nn.ModuleList([Net(feat, stick), Net(feat, stick)])
         self.nets[1].load_state_dict(self.nets[0].state_dict())
         self.birth = copy.deepcopy(self.nets[0].state_dict())
         self.nets.to(self.dev)
@@ -125,11 +159,17 @@ class Learner:
         self.futures, self.pending_ids = [], set()
         if path and Path(path).exists():
             s = torch.load(path, map_location="cpu", weights_only=False)
-            self.nets.load_state_dict(s["nets"])
+            self.nets.load_state_dict(actuator_state(s["nets"], stick))
             for opt, state in zip(self.opts, s["opts"]):
                 opt.load_state_dict(state)
+                for p, values in opt.state.items():
+                    for key, value in list(values.items()):
+                        if torch.is_tensor(value) and value.ndim and value.shape != p.shape:
+                            if value.shape[0] != NA or p.shape[0] != NA + 1 or value.shape[1:] != p.shape[1:]:
+                                raise ValueError("unexpected optimizer shape during actuator migration")
+                            values[key] = torch.cat([value, torch.zeros_like(value[:1])])
             self.rows, self.ids, self.updates = s["rows"], set(s["ids"]), s["updates"]
-            self.birth = s["birth"]
+            self.birth = actuator_state(s["birth"], stick)
             self.trace = s.get("trace", [])
             self.rng.bit_generator.state = s["rng"]
         self.published = self.snapshot()
@@ -163,11 +203,12 @@ class Learner:
         n = row["motor_until"]
         ticks = torch.arange(n, device=self.dev).float()
         clocks = torch.as_tensor(row["clock"][:n], device=self.dev) if "clock" in row else torch.stack([ticks / 10, (row["horizon"] - ticks) / 10], -1)
-        logits = net.logits(torch.as_tensor(row["feat"][:n], device=self.dev).float(), g.expand(n, -1), clocks,
+        logits, keep = net.control(torch.as_tensor(row["feat"][:n], device=self.dev).float(), g.expand(n, -1), clocks,
                             torch.as_tensor(row["base"][:n], device=self.dev).float())
-        lp, _ = logp_ent(logits, torch.as_tensor(row["pads"][:n], device=self.dev))
+        prev, valid = previous(row, n, self.dev)
+        lp = motor_logp(logits, keep, torch.as_tensor(row["pads"][:n], device=self.dev), prev, valid)
         return {"stick": p[0].cpu().tolist(), "buttons": buttons[0].cpu().tolist(), "success_probability": float(q.sigmoid()[0]),
-                "goal_stick_tv": float(.5 * (p - wrong).abs().sum()), "prefix_logp": lp.cpu().tolist()}
+                "goal_stick_tv": float(.5 * (p - wrong).abs().sum()), "prefix_logp": lp.cpu().tolist(), "keep": keep.cpu().tolist()}
 
     def update(self, rid):
         with self.lock:
@@ -203,11 +244,13 @@ class Learner:
                         ticks = torch.arange(n, device=self.dev).float()
                         phase = torch.as_tensor(r["clock"][:n], device=self.dev) if "clock" in r else torch.stack([ticks / 10, (r["horizon"] - ticks) / 10], -1)
                         base = torch.as_tensor(r["base"][:n], device=self.dev).float()
-                        logits = net.logits(feat, goal, phase, base)
-                        lp, _ = logp_ent(logits, torch.as_tensor(r["pads"][:n], device=self.dev))
+                        logits, keep = net.control(feat, goal, phase, base)
+                        prev, valid = previous(r, n, self.dev)
+                        lp = motor_logp(logits, keep, torch.as_tensor(r["pads"][:n], device=self.dev), prev, valid)
                         p, b = policy(logits)
                         pp, pb = policy(base)
                         anchor = (pp * (pp.log() - p.log())).sum(-1) + (pb * (pb.log() - b.log()) + (1 - pb) * ((1 - pb).log() - (1 - b).log())).sum(-1)
+                        anchor = anchor + net.stick * (np.log(net.stick) - keep.log()) + (1 - net.stick) * (np.log(1 - net.stick) - torch.log1p(-keep))
                         imitate = imitate + (-lp + .02 * anchor).mean()
                         count += 1
                     loss = outcome + imitate / max(count, 1)
@@ -247,22 +290,25 @@ class Search:
         self.agent, self.net, self.rng = agent, net, np.random.default_rng(seed)
 
     @torch.no_grad()
-    def propose(self, feat, goal, horizon, count=4):
+    def propose(self, feat, goal, horizon, previous, count=4):
         ag, dev, D = self.agent, self.agent.dev, self.agent.rssm.deter
         f = torch.as_tensor(feat, device=dev).float().expand(count, -1)
         g = torch.as_tensor(goal, device=dev).float().expand(count, -1)
         h, z = f[:, :D], f[:, D:]
+        prev = torch.as_tensor(previous, device=dev).expand(count, -1)
         seq = []
-        noise = self.rng.random((count, horizon, 1 + NB)).astype(np.float32)
+        noise = self.rng.random((count, horizon, 2 + NB)).astype(np.float32)
         with ag.amp():
             for t in range(horizon):
                 f = torch.cat([h, z], -1)
                 base = ag.actor(f, torch.zeros_like(f), torch.zeros(count, device=dev))
                 clock = torch.tensor([t / 10, (horizon - t) / 10], device=dev).expand(count, -1)
-                a = draw(self.net.logits(f, g, clock, base), torch.as_tensor(noise[:, t], device=dev))
+                logits, keep = self.net.control(f, g, clock, base)
+                a = draw(logits, torch.as_tensor(noise[:, t], device=dev), prev, keep)
                 seq.append(a)
                 h = ag.rssm.step(h, z, onehot(a))
                 z = ag.rssm.sample(ag.rssm.prior(h))
+                prev = a
         return torch.stack(seq, 1).cpu().numpy().astype(np.uint8), noise
 
     @torch.no_grad()
@@ -291,7 +337,12 @@ def record(path, row):
         fh.write(json.dumps(row) + "\n")
 
 
-def draw(logits, noise):
+def draw(logits, noise, previous=None, keep=None):
     p, b = policy(logits)
     stick = (noise[..., :1] > p.cumsum(-1)).sum(-1).clamp(max=STICK - 1)
-    return torch.cat([stick[..., None], (noise[..., 1:] < b).long()], -1)
+    a = torch.cat([stick[..., None], (noise[..., 1:1 + NB] < b).long()], -1)
+    if keep is not None:
+        if previous is None or noise.shape[-1] != NB + 2:
+            raise ValueError("held-action draw needs previous pad and independent hold noise")
+        a = torch.where((noise[..., -1] < keep)[..., None], previous, a)
+    return a
