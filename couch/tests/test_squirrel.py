@@ -677,6 +677,22 @@ def test_chooser_shows_rare_remembered_moments_and_its_pick_steers_goal_choice(t
     assert asked and "test brief" in asked[0][0] and "lettered A-D" in asked[0][0] and asked[0][1] == (192 * 2 + 12, 256 * 4, 3) and pr.favored is not None and ch.picks == 1
     rec = json.loads(open(tmp_path / "c.jsonl").readline())
     assert (tmp_path / "sheets" / "0000.jpg").exists() and rec["sheet"] == 0
+    import cv2
+    from couch.agent.s2 import S2
+    red = np.zeros((2, 240, 320, 3), np.uint8)
+    red[..., 0] = 255
+    pr.thumb = [None] * pr.cap
+    for life in range(4):
+        pr.new_life(0, 0)
+        pr.new_life(1, 0)
+        for t in range(12):
+            pr.push(t, torch.stack([basis[t], basis[t]]), t, np.array([True, True]), red)
+    img, _ = ch.sheet()
+    assert img[100, 128, 0] > 200 and img[100, 128, 2] < 60
+    s2 = S2.__new__(S2)
+    s2.dir = tmp_path
+    seen = cv2.imread(str(S2.image(s2, img, scale=1)))
+    assert seen[100, 128, 2] > 200 and seen[100, 128, 0] < 60
     fav_entry = int(rec["entry"])
     assert torch.allclose(pr.favored, pr.D[fav_entry].float())
     pr.new_life(0, 100)

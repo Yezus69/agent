@@ -310,7 +310,7 @@ class Chooser:
             top = [self.tile(j, "ABCDEFGH"[n]) for n, j in enumerate(usual)] + [np.zeros_like(tiles[0])] * (-len(usual) % 4)
             top = np.concatenate([np.concatenate(top[r:r + 4], 1) for r in range(0, len(top), 4)], 0)
             grid = np.concatenate([top, np.full((12, grid.shape[1], 3), 255, np.uint8), grid], 0)
-        return grid[..., ::-1].copy(), out
+        return grid.copy(), out
 
     def prompt(self):
         return ("You are the slow planning mind of an agent that is learning to play a video game from its own experience; its fast hands "
