@@ -240,8 +240,17 @@ def test_frequent_pays_write_back_equals_offline_returns_and_stop_at_deaths():
 def test_place_drive_pays_once_per_place_per_session_and_habituates():
     class Holder:
         place, place_rho, dev = None, torch.tensor(0.5), torch.device("cpu")
-    nov = sq.Novelty(2, Holder(), unit=0.1, floor=0.1, habit=4.0, cap=8, ep=8, keep=False)
+    one = sq.Novelty(1, Holder(), unit=0.1, floor=0.0, habit=4.0, cap=4, ep=4, keep=False)
     e = torch.eye(sq.PD)
+    assert one.step(None, [True], [False], phi=e[[0]])[0][0] == pytest.approx(0.1)
+    for _ in range(9):
+        assert one.step(None, [False], [False], phi=e[[0]])[0][0] == 0
+    assert one.step(None, [True], [False], phi=e[[0]])[0][0] == pytest.approx(0.1 * np.exp(-10 / 4))
+    for _ in range(30):
+        one.step(None, [False], [False], phi=e[[0]])
+    pay, info = one.step(None, [True], [False], phi=e[[0]])
+    assert pay[0] == 0 and not info and float(one.c[0]) == 42.0
+    nov = sq.Novelty(2, Holder(), unit=0.1, floor=0.1, habit=4.0, cap=8, ep=8, keep=False, shape="sqrt")
     no, yes = np.zeros(2, bool), np.ones(2, bool)
     pay, _ = nov.step(None, yes, no, phi=e[[0, 0]])
     assert pay[0] == pytest.approx(0.1) and pay[1] == pytest.approx(0.1 / np.sqrt(1.25))

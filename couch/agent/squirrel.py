@@ -210,9 +210,9 @@ def place_loss(place, x, f, n=512, kmax=20, lag=10, tau=0.1):
 
 
 class Novelty:
-    def __init__(self, n, agent, unit=0.1, floor=0.05, habit=10.0, cap=65536, ep=512, keep=True):
+    def __init__(self, n, agent, unit=0.1, floor=0.0, habit=30.0, cap=65536, ep=512, keep=True, shape="exp"):
         self.n, self.ag, self.dev = n, agent, agent.dev
-        self.unit, self.floor, self.habit, self.cap, self.ep, self.keep = float(unit), float(floor), float(habit), int(cap), int(ep), bool(keep)
+        self.unit, self.floor, self.habit, self.cap, self.ep, self.keep, self.shape = float(unit), float(floor), float(habit), int(cap), int(ep), bool(keep), shape
         self.P = torch.zeros(cap, PD, device=self.dev)
         self.Pt = torch.zeros((cap, *GRID, K) if keep else (1,), dtype=torch.int8, device=self.dev)
         self.c = torch.zeros(cap, device=self.dev)
@@ -282,7 +282,9 @@ class Novelty:
                     self.acc["new_protos"] += 1
                 if not sn[q]:
                     self.c[j] += 1.0
-                v = self.unit * max(self.floor, (1.0 + c0 / self.habit) ** -0.5)
+                v = self.unit * max(self.floor, math.exp(-c0 / self.habit) if self.shape == "exp" else (1.0 + c0 / self.habit) ** -0.5)
+                if v < 1e-3 * self.unit:
+                    continue
                 pay[i] = v
                 info.append((int(i), v, c0, j))
                 self.acc["pays"] += 1

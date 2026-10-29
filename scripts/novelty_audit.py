@@ -122,7 +122,7 @@ def audit(a, run, dev, place, rho):
             phi[k:k + 128] = place(torch.as_tensor(x[slots[k:k + 128]], device=dev))
     del x
     log(run, {"phase": "replay loaded", "rows": int(c), "bodies": int(n), "first_tick": int(ticks[0]), "sessions": int(first.sum()), "seconds": round(time.time() - t0, 1)})
-    nov = Novelty(n, Holder(place, rho, dev), a.unit, a.floor, a.habit, a.cap, keep=False)
+    nov = Novelty(n, Holder(place, rho, dev), a.unit, a.floor, a.habit, a.cap, keep=False, shape=a.shape)
     pay, cnt = np.zeros((c, n), np.float32), np.full((c, n), -1.0, np.float32)
     for k in range(c):
         _, info = nov.step(None, first[k], np.zeros(n, bool), phi=phi[k])
@@ -207,8 +207,9 @@ def main():
     ap.add_argument("--updates", type=int, default=3000)
     ap.add_argument("--batch", type=int, default=32)
     ap.add_argument("--unit", type=float, default=0.1)
-    ap.add_argument("--floor", type=float, default=0.05)
-    ap.add_argument("--habit", type=float, default=10.0)
+    ap.add_argument("--floor", type=float, default=0.0)
+    ap.add_argument("--habit", type=float, default=30.0)
+    ap.add_argument("--shape", default="exp")
     ap.add_argument("--cap", type=int, default=65536)
     ap.add_argument("--own", default="", help="also pretrain on this earlier practice replay of the same lineage (learner_replay.npz), half of each batch")
     ap.add_argument("--seed", type=int, default=0)

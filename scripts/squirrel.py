@@ -572,10 +572,11 @@ def main():
     ap.add_argument("--goals", type=int, default=1, help="real play pursues remembered arrival states one scene deeper than the body's own life so far")
     ap.add_argument("--labels", default="", help="the own-sense label cache of the stores (default <run>/../labels)")
     ap.add_argument("--init", default="", help="initialise matching weights from this checkpoint (e.g. a world model pretrained by an earlier card), non-strict")
-    ap.add_argument("--novel", type=int, default=0, help="the place drive: a body pays itself unit x max(floor, 1/sqrt(1 + e/habit)) on reaching a place it has not reached this session, e = ticks any body has spent at that place before (place = the learned place sense within its own radius)")
+    ap.add_argument("--novel", type=int, default=0, help="the place drive: a body pays itself unit x exp(-e/habit) on reaching a place it has not reached this session, e = ticks any body has spent at that place before (place = the learned place sense within its own radius)")
     ap.add_argument("--novel-unit", type=float, default=0.1)
-    ap.add_argument("--novel-floor", type=float, default=0.05)
-    ap.add_argument("--habit", type=float, default=10.0, help="ticks of exposure at which a place's pay has fallen to 1/sqrt(2)")
+    ap.add_argument("--novel-floor", type=float, default=0.0)
+    ap.add_argument("--novel-shape", default="exp", help="exp: habituation exp(-e/habit); sqrt: 1/sqrt(1 + e/habit)")
+    ap.add_argument("--habit", type=float, default=30.0, help="ticks of exposure at which a place's pay has fallen to 1/e")
     ap.add_argument("--novel-cap", type=int, default=65536, help="places kept in the lifelong memory")
     ap.add_argument("--arrive", type=int, default=1, help="pay +1 for a new-scene arrival at a fade (the 10-28 drive); 0 = deaths only from the fade sense")
     ap.add_argument("--store-arrivals", type=int, default=1, help="keep the +1 arrival pays of the stored play and of a loaded replay; 0 = keep only their deaths")
@@ -646,7 +647,7 @@ def main():
         pub = {"proc": proc, "path": run / "pub.pt", "mtime": 0, "check": 0.0}
     t0 = agent.steps
     stop = lambda t, wall: bool((a.hours and (t - t0) * a.envs / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60))
-    nov = Novelty(a.envs, agent, a.novel_unit, a.novel_floor, a.habit, a.novel_cap) if a.novel and not a.frozen else None
+    nov = Novelty(a.envs, agent, a.novel_unit, a.novel_floor, a.habit, a.novel_cap, shape=a.novel_shape) if a.novel and not a.frozen else None
     if nov is not None and (run / "novelty.pt").exists() and a.resume:
         nov.load(run / "novelty.pt")
     try:
