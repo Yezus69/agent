@@ -1,30 +1,30 @@
-# State (core, 2026-10-28): R186, prerequisite feedback reaches motor but supply fails
+# State (core, 2026-10-28): R187, causal credit and continuity revision pending
 
 Read AGENTS.md and lab/QUESTION.md first. Q3 (thinker on) is still proposed, so only instrument cards run without the owner's
 override. No learned policy has taken a star. Nothing is running. All baseline weights and experiment evidence remain.
 
-## Current work: before-star feedback and shared action sequences (R186)
-
+## Current work: before-star feedback and shared action sequences (R186/R187)
 - Owner explicitly requested the core loop, no unrelated repairs. Added couch/agent/experience.py and scripts/experience.py.
-- Thinker commits a visible prerequisite, its proposed use/next step, and two directed pad experiments from brief/own play.
-  Exact local outcomes teach full-sequence Q and only the actual prefix through first success in one shared reactive motor.
-  Preserves R177 base/model; appended motor and Q, shuffled twin, optimizer, own rows and thinker memory accumulate.
-- R186 VN instrument:4natural bodies×5min;61attempts,2successes,33failures,26unknown,280updates. Gate6successes fails.
-  Both successes visibly leave water. Motor credit15/35ticks; Q30/40ticks. All61 actual pads match archive; all19neural
-  trials reconstruct from saved weights+real observations+noise. Later deployed pads reflect motor updates. Castle0,stars0.
-- Exact reversed-movie agreement rejects valid directional effects such as a refilling meter; whole-array equality also
-  rejects success because of unrelated occlusions. Next core revision uses the SAME initial reference with permuted
-  observations, then intersects observations in original time order; initialfalse and two jointtrue frames remain required.
-- Run evidence: runs/lab/Q3-experience-loop/20261028-215237; review runs/reviewer_20261029/experience. All state retained.
-- Important limits: imagined30tick policy tapes differ from reactive actual pads on25–30ticks; Q loss proves no useful search.
-  Thinker plans become stale during motion. No programs-off frozen improvement, objective chain, H5 or star established.
-- R185 continuation repairs were negative: castle25parent/22corrected/14shuffled of32. No weight promotion. Parent R177
-  stays best retained baseline. Prior prediction/continuation defects and evidence remain in FAILED.md and result ledger.
-- Q3-experience-anchor is the pending5min core-feedback revision, continuing R186 weights/own memory and same supply gate.
-  Only after supply passes may a separate frozen programs-off read compare learned/birth/shuffled execution on new bodies.
+- Thinker commits a visible prerequisite, proposed use/next step and directed pad experiments from brief/own play. Exact
+  local outcomes train whole-sequence Q and the actual pre-success prefix in one shared goal-conditioned reactive motor.
+- R186 VN:4natural bodies×5min;61attempts,2successes,33failures,26unknown,280updates. Gate6successes fails. Both positives
+  visibly leave water. Motor credit15/35ticks, Q30/40;61actual sequences and19neural snapshots reproduce. Castle0,stars0.
+- R187 BR: fixed-reference judging admits5/58successes; two door initiations precede credited actions. Three clean outcomes
+  dismiss dialogue, descend stairs, cross door. Gate6alsofails. Only18.9percent goal-directed control, medianplanage6.4s.
+  State/ownrows persist;224moreupdates. R187 weights quarantined; clean R186 remains the continuation parent.
+- Next Q3-experience-continuous: keep currentgoal through async gaps; contiguous same-goal windows retain preceding2s
+  actual pads/frames/clocks; earlier context censors effects already underway. Fixed goalreference prevents moving-baseline
+  recounts; overlapping onsetbrackets deduplicate. Force source row into each update; save all batch IDs and prefix logp.
+- Grading bounded2pending/body; overflow windows archived and counted ungraded. Continued goals span fades. No restoration,
+  placement, telemetry label, human route or hand skill. Pending5min card uses GPUs0/1/2, cap8(lastmeter5), same6successgate.
+- Evidence: runs/lab/Q3-experience-loop/20261028-215237 and Q3-experience-anchor/20261028-220531;
+  reviewer: runs/reviewer_20261029/experience. All state retained. No baseline/failed state deleted or promoted.
+- Limits: no learned fast termination or stable skill chain; imagined30tick tapes differ from reactive pads25–30ticks.
+  Q loss proves no useful search. No programs-off frozen improvement, H5 result or star. Q3 remains proposed.
+- R185 continuation repair remains negative: castle25parent/22corrected/14shuffled of32. Best retained baseline R177 stays.
+  No continuation, prediction-only, OCR or novelty experiment is running; this work addresses the owner's core request.
 
 ## The owner's verdict (10-28, 18:20)
-
 - "our agent will have to get ALL stars in sm64 with more compute, this system you have built that give reward between scene
   wont work at all on first star or other stars"; "same super-learner will need or should be able to play other games like
   fortnite battle royal, diablo, or bloodborne"; "cant have a brittle system"; "if you think more compute with current code wont

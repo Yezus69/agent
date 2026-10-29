@@ -20,8 +20,9 @@ The images show recent play, oldest first. Your answer will arrive several secon
 Return skill, condition, why, next, note and two programs. Keep the goal stable until the attempt teaches you it is inappropriate, achieved or currently inaccessible. Judge your knowledge from the attempt evidence in memory, not from how confident your earlier plans sounded.
 """
 
-JUDGE = """You are observing your own completed controller experiment. The FIRST image is the fixed reference from immediately BEFORE any action in this attempt. It is not scored. All remaining images are separate observations from the same attempt, numbered from0. They may be presented in any order: this is NOT a movie. Evaluate each observation relative to the SAME fixed reference image, never relative to its neighbor in the displayed list. The goal and success condition were committed BEFORE execution. You do not see the controller's proposed actions, arm, predictions or learning scores.
-Return one condition_by_frame entry for each observation after the reference: true, false, or unknown. For a state predicate, read whether that state holds in this observation; for a changed quantity or relation, compare this observation to the fixed reference. An unchanged copy of the reference cannot demonstrate a new effect. An already-satisfied state is still true, not a new achievement. Do not infer motion or a transition from display order. A hidden target, ambiguous contact, changed camera view or an unshown event must not be guessed. Distinguish a changed relation or completed interaction from merely moving toward it. Unknown is not failure. Report a death, reset or interruption only when directly visible. Describe concrete visible evidence and its observation numbers. Report separately whether the proposed NEXT prerequisite is enabled at the indicated final observation; this may be unknown even when the current condition holds. No reward is offered for saying yes.
+JUDGE = """You are observing your own completed controller experiment. The FIRST image is the fixed reference from when this goal was adopted, held unchanged across consecutive attempts at that goal. It is not scored. The following CONTEXT images precede the current credit window and are not scored. The remaining images are separate observations from the credit window, numbered from0. They may be presented in any order: this is NOT a movie. Evaluate each observation relative to the SAME fixed reference image, never relative to its neighbor in the displayed list. The goal and success condition were committed BEFORE execution. You do not see the controller's proposed actions, arm, predictions or learning scores.
+Return one condition_by_frame entry for each observation after the reference AND context: true, false, or unknown. For a state predicate, read whether that state holds in this observation; for a changed quantity or relation, compare this observation to the fixed reference. An unchanged copy of the reference cannot demonstrate a new effect. An already-satisfied state is still true, not a new achievement. Do not infer motion or a transition from display order. A hidden target, ambiguous contact, changed camera view or an unshown event must not be guessed. Distinguish a changed relation or completed interaction from merely moving toward it. Unknown is not failure. Report a death, reset or interruption only when directly visible. Describe concrete visible evidence and its observation numbers. Report separately whether the proposed NEXT prerequisite is enabled at the indicated final observation; this may be unknown even when the current condition holds. No reward is offered for saying yes.
+Use the earlier CONTEXT images and the indicated CREDIT START observation to check causal timing. Set began_before_credit=true if the decisive interaction or automatic transition that produces the outcome was already underway before the credit window. Continuing ordinary movement is not by itself a decisive interaction. Set false only if that contamination is visibly absent, otherwise unknown. A visibly real outcome whose initiating interaction predates the recorded actions cannot teach those actions. Explain the onset evidence. Do not count CONTEXT images in condition_by_frame.
 """
 
 
@@ -36,7 +37,8 @@ STEP = obj({"stick": {"type": "string", "enum": list(STICKS)}, "tilt": {"type": 
 PLAN_SCHEMA = obj({**{k: TEXT for k in ("skill", "condition", "why", "next", "note")},
                    "programs": {"type": "array", "items": {"type": "array", "items": STEP, "maxItems": 16}, "minItems": 2, "maxItems": 2}})
 JUDGE_SCHEMA = obj({"condition_by_frame": {"type": "array", "items": TRUTH}, "evidence": TEXT,
-                    "interrupted": {"type": "boolean"}, "next_enabled": TRUTH, "next_evidence": TEXT})
+                    "interrupted": {"type": "boolean"}, "next_enabled": TRUTH, "next_evidence": TEXT,
+                    "began_before_credit": TRUTH, "onset_evidence": TEXT})
 
 
 def label(answer, frame_ticks, interrupted=False):
@@ -61,7 +63,8 @@ def agree(answer, check, order, ticks, interrupted=False):
     aligned = [b[order.index(j)] for j in range(len(order))]
     states = [x if x == y else "unknown" for x, y in zip(a, aligned)]
     joined = dict(answer, condition_by_frame=states)
-    y, until = label(joined, ticks, interrupted or check.get("interrupted") is not False or not str(check.get("evidence", "")).strip())
+    bad = any(r.get("began_before_credit") != "false" or not str(r.get("onset_evidence", "")).strip() for r in (answer, check))
+    y, until = label(joined, ticks, interrupted or bad or check.get("interrupted") is not False or not str(check.get("evidence", "")).strip())
     return y, until, states
 
 
@@ -152,21 +155,31 @@ class Learner:
         net = self.nets[0]
         to = lambda x: torch.as_tensor(x, device=self.dev).float()[None]
         f, g, b = to(row["feat"][0]), to(row["goal"]), to(row["base"][0])
-        clock = to([0., row["horizon"] / 10])
+        clock = to(row["clock"][0] if "clock" in row else [0., row["horizon"] / 10])
         logits = net.logits(f, g, clock, b)
         p, buttons = policy(logits)
         q = net.q(f, g, torch.as_tensor(row["pads"], device=self.dev)[None], torch.tensor([len(row["pads"])], device=self.dev))
         wrong, _ = policy(net.logits(f, torch.zeros_like(g), clock, b))
+        n = row["motor_until"]
+        ticks = torch.arange(n, device=self.dev).float()
+        clocks = torch.as_tensor(row["clock"][:n], device=self.dev) if "clock" in row else torch.stack([ticks / 10, (row["horizon"] - ticks) / 10], -1)
+        logits = net.logits(torch.as_tensor(row["feat"][:n], device=self.dev).float(), g.expand(n, -1), clocks,
+                            torch.as_tensor(row["base"][:n], device=self.dev).float())
+        lp, _ = logp_ent(logits, torch.as_tensor(row["pads"][:n], device=self.dev))
         return {"stick": p[0].cpu().tolist(), "buttons": buttons[0].cpu().tolist(), "success_probability": float(q.sigmoid()[0]),
-                "goal_stick_tv": float(.5 * (p - wrong).abs().sum())}
+                "goal_stick_tv": float(.5 * (p - wrong).abs().sum()), "prefix_logp": lp.cpu().tolist()}
 
     def update(self, rid):
         with self.lock:
             row = next(r for r in self.rows if r["id"] == rid)
             before = self.probe(row)
+            batches = []
             for _ in range(8):
-                chosen = self.rng.choice(len(self.rows), min(8, len(self.rows)), replace=False)
+                source = next(j for j, r in enumerate(self.rows) if r["id"] == rid)
+                others = [j for j in range(len(self.rows)) if j != source]
+                chosen = [source] + self.rng.choice(others, min(7, len(others)), replace=False).tolist()
                 rows = [self.rows[k] for k in chosen]
+                batches.append([r["id"] for r in rows])
                 y = np.array([r["y"] for r in rows], np.float32)
                 shuffled = self.rng.permutation(len(self.rows))[:len(rows)]
                 ys = np.array([self.rows[k]["y"] for k in shuffled], np.float32)
@@ -188,7 +201,7 @@ class Learner:
                         feat = torch.as_tensor(r["feat"][:n], device=self.dev).float()
                         goal = torch.as_tensor(r["goal"], device=self.dev).float().expand(n, -1)
                         ticks = torch.arange(n, device=self.dev).float()
-                        phase = torch.stack([ticks / 10, (r["horizon"] - ticks) / 10], -1)
+                        phase = torch.as_tensor(r["clock"][:n], device=self.dev) if "clock" in r else torch.stack([ticks / 10, (r["horizon"] - ticks) / 10], -1)
                         base = torch.as_tensor(r["base"][:n], device=self.dev).float()
                         logits = net.logits(feat, goal, phase, base)
                         lp, _ = logp_ent(logits, torch.as_tensor(r["pads"][:n], device=self.dev))
@@ -211,6 +224,7 @@ class Learner:
             self.published = self.snapshot()
             self.trace.append({"id": rid, "outcome": row["y"], "full_actions": len(row["pads"]), "motor_actions": row["motor_until"],
                                "before": before, "after": self.probe(row), "updates": self.updates,
+                               "batches": batches,
                                "gradients": {k: float(p.grad.float().norm()) for k, p in self.nets[0].named_parameters() if p.grad is not None}})
             return self.updates
 
