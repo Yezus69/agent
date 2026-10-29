@@ -56,6 +56,8 @@ class Practice:
         self.jobs, self.active, self.recent = [None] * args.envs, [None] * args.envs, [[] for _ in range(args.envs)]
         self.carry, self.tail, self.past = [None] * args.envs, [None] * args.envs, [[] for _ in range(args.envs)]
         self.want_plan, self.success_spans = np.ones(args.envs, bool), {}
+        self.revisions = np.zeros(args.envs, int)
+        self.retiring = {}
         self.rng = np.random.default_rng(args.seed)
         self.epochs = np.zeros(args.envs, int)
         self.death_at = np.full(args.envs, -1)
@@ -126,18 +128,24 @@ class Practice:
 
     def begin(self, data, i, t, frame):
         self.seq += 1
+        old = self.carry[i]
+        retain = old is not None and old["plan"]["condition"] == data["plan"]["condition"]
+        if self.args.retire_completed:
+            retain = retain and (not data["fresh"] or data["plan"].get("retain_goal", False))
+            if data["fresh"] and data["plan"].get("retain_goal") and not retain:
+                raise ValueError("retained goal is no longer current")
+        goal_id = old["goal_id"] if retain else self.seq
         tail = self.tail[i]
-        same = tail is not None and tail["end"] == t and tail["plan"]["condition"] == data["plan"]["condition"] and not tail["interrupted"]
+        same = tail is not None and tail["end"] == t and tail["goal_id"] == goal_id and not tail["interrupted"]
         n = min(20, len(tail["executed"])) if same else 0
-        tr = data | {"id": self.seq, "body": i, "start": t - n, "issued": t, "prefix": n,
+        tr = data | {"id": self.seq, "goal_id": goal_id, "body": i, "start": t - n, "issued": t, "prefix": n,
                      **{k: list(tail[k][-n:]) if n else [] for k in ("feat", "base", "executed", "clock", "previous")},
                      "frames": list(tail["frames"][-n - 1:-1]) if n else []}
-        old = self.carry[i]
-        tr["reference"] = old["reference"] if old is not None and old["plan"]["condition"] == data["plan"]["condition"] else data.get("reference", frame.copy())
+        tr["reference"] = old["reference"] if retain else data.get("reference", frame.copy())
         context = [x for tick, x in self.past[i] if tick < t - n]
         context = context[-20:]
         tr["context"] = [context[j] for j in np.unique(np.rint(np.linspace(0, len(context) - 1, min(5, len(context)))).astype(int))]
-        self.carry[i] = {k: tr[k] for k in ("plan", "goal", "asked", "reference")}
+        self.carry[i] = {k: tr[k] for k in ("plan", "goal", "asked", "reference", "goal_id")}
         self.active[i] = tr
         state = tr.pop("motor_state")
         self.neural[i].load_state_dict(state)
@@ -175,7 +183,7 @@ class Practice:
         tr["frames"].append(frame.copy())
         tr["end"], tr["interrupted"] = t, why is not None
         self.tail[i] = tr if why is None else None
-        fields = {k: tr[k] for k in ("id", "body", "start", "issued", "prefix", "end", "plan", "asked", "fresh", "pick", "source", "scores", "updates", "interrupted", "motor_hash", "motor_path")}
+        fields = {k: tr[k] for k in ("id", "goal_id", "body", "start", "issued", "prefix", "end", "plan", "asked", "fresh", "pick", "source", "scores", "updates", "interrupted", "motor_hash", "motor_path")}
         record(self.root / "attempts.jsonl", fields)
         self.disk.submit(np.savez_compressed, self.root / "attempts" / f"{tr['id']}.npz", feat=np.asarray(tr["feat"], np.float16), base=np.asarray(tr["base"], np.float16),
                          goal=tr["goal"], pads=np.asarray(tr["executed"], np.uint8), frames=np.asarray(tr["frames"], np.uint8), proposed=np.array([]) if tr["pads"] is None else tr["pads"],
@@ -188,6 +196,19 @@ class Practice:
             self.stats["ungraded"] += 1
             record(self.root / "ungraded.jsonl", {"id": tr["id"], "body": i, "reason": "bounded grading backlog"})
         self.next_ask[i] = t + 10
+
+    def retire(self, tr, until):
+        i = tr["body"]
+        current = self.carry[i]
+        if not self.args.retire_completed or current is None or current["goal_id"] != tr["goal_id"]:
+            return False
+        self.revisions[i] += 1
+        self.retiring[i] = tr["goal_id"]
+        self.carry[i], self.tail[i] = None, None
+        self.want_plan[i], self.next_ask[i] = True, 0
+        record(self.root / "retired.jsonl", {"id": tr["id"], "body": i, "goal_id": tr["goal_id"], "condition": tr["plan"]["condition"],
+                                            "attained": tr["start"] + until, "received": self.t, "revision": int(self.revisions[i])})
+        return True
 
     def settle(self, final=False):
         for rid, (tr, future) in list(self.pending_grades.items()):
@@ -212,9 +233,11 @@ class Practice:
                     self.stats["duplicates"] += 1
                 else:
                     spans.append((lo, hi))
+            if y == 1. and not final:
+                self.retire(tr, until)
             self.want_plan[tr["body"]] = True
             self.stats["unknown" if y is None else "success" if y else "failure"] += 1
-            summary = {"id": rid, "body": tr["body"], "skill": tr["plan"]["skill"], "condition": tr["plan"]["condition"],
+            summary = {"id": rid, "goal_id": tr["goal_id"], "body": tr["body"], "skill": tr["plan"]["skill"], "condition": tr["plan"]["condition"],
                        "why": tr["plan"]["why"], "next": tr["plan"]["next"], "note": tr["plan"].get("note", ""),
                        "executed": describe_pads(tr["executed"], BUTTONS[:NB]), "source": tr["source"], **result}
             self.history.append(summary)
@@ -259,6 +282,11 @@ class Practice:
             if t % 10 == 0:
                 self.recent[i] = (self.recent[i] + [frames[i].copy()])[-4:]
             tr = self.active[i]
+            retired = self.retiring.pop(i, None)
+            if tr is not None and retired == tr["goal_id"]:
+                self.finish(i, t, frames[i], "goal_completed")
+                self.next_ask[i] = 0
+                tr = None
             if tr is not None and (first[i] or i in dead or len(tr["executed"]) - tr["prefix"] == tr["limit"]):
                 self.finish(i, t, frames[i], "boundary" if first[i] or i in dead else None)
                 tr = None
@@ -268,8 +296,17 @@ class Practice:
                     data = job[1].result()
                     if job[2] != self.epochs[i]:
                         raise ValueError("plan crossed a natural restart")
-                    if job[0] == "plan":
-                        self.jobs[i] = ("search", self.planning.submit(self.select, *data, feat[i].copy(), previous[i].copy()), self.epochs[i])
+                    if job[3] != self.revisions[i]:
+                        self.jobs[i] = None
+                        self.next_ask[i] = 0
+                        self.want_plan[i] = True
+                        self.stats["invalid"] += 1
+                        record(self.root / "errors.jsonl", {"body": i, "t": t, "error": "plan predates completed goal", "revision": int(job[3])})
+                        data = None
+                    if data is None:
+                        pass
+                    elif job[0] == "plan":
+                        self.jobs[i] = ("search", self.planning.submit(self.select, *data, feat[i].copy(), previous[i].copy()), self.epochs[i], int(self.revisions[i]))
                     else:
                         self.jobs[i] = None
                         if t - data["asked"] > 300 or data["asked"] < self.death_at[i] or first[i] or dark[i]:
@@ -305,7 +342,7 @@ class Practice:
             self.past[i] = (self.past[i] + [(t, frames[i].copy())])[-60:]
             if self.jobs[i] is None and self.want_plan[i] and t >= self.next_ask[i] and not dark[i]:
                 current = {k: self.carry[i]["plan"][k] for k in ("skill", "condition")} if self.carry[i] is not None else None
-                self.jobs[i] = ("plan", self.work.submit(self.plan, i, t, list(self.recent[i]), current), self.epochs[i])
+                self.jobs[i] = ("plan", self.work.submit(self.plan, i, t, list(self.recent[i]), current), self.epochs[i], int(self.revisions[i]))
                 self.stats["plans"] += 1
                 self.want_plan[i] = False
         return out
@@ -355,6 +392,7 @@ def main():
     ap.add_argument("--model", default="gpt-6.1-terra")
     ap.add_argument("--cap", type=float, default=9)
     ap.add_argument("--programs", type=int, default=1)
+    ap.add_argument("--retire-completed", type=int, choices=(0, 1), default=1)
     ap.add_argument("--frozen", type=int, default=0)
     ap.add_argument("--arm", choices=("learn", "shuffled", "parent"), default="learn")
     a = ap.parse_args()
