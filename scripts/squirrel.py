@@ -324,7 +324,7 @@ def operate(agent, run, rng, tag):
 def knobs(a):
     return dict(seed=a.seed, shuffle=bool(a.shuffle), beta=a.beta, ratio=a.ratio, cap=a.cap, size=a.size, old=a.old, batch=a.batch, plan=a.plan, plan_h=a.plan_h, explore=a.explore,
                 contrast=a.contrast, contrast_mode=a.contrast_mode, goal_p=a.goal_p, kappa=a.kappa, mc=a.mc, sil=a.sil, stick=a.stick, lr=a.lr, plan_q=a.plan_q, plan_prior=a.plan_prior, plan_m=a.plan_m, place=a.place, place_kind=a.place_kind, lp=a.lp, lp_lag=a.lp_lag, lp_every=a.lp_every, lp_pay=a.lp_pay, anchor=a.anchor, actor_wait=a.actor_wait, no_camera=a.no_camera,
-                depth=a.depth, depth_q=a.depth_q, hs=a.hs, dgoal=a.practice or None, hs_shuffle=a.hs_shuffle)
+                depth=a.depth, depth_q=a.depth_q, hs=a.hs, dgoal=a.practice or None, hs_shuffle=a.hs_shuffle, wm_freeze=a.wm_freeze)
 
 
 def hands_pre(agent, run, updates, B=32, T=64, log_every=100):
@@ -782,6 +782,7 @@ def main():
     ap.add_argument("--hs", type=float, default=None, help="weight of weighted hindsight imitation in the actor: every fresh remembered decision is imitated toward the view the same life reached 1-48 ticks later, weighted by how much it closed the reach distance")
     ap.add_argument("--hands-pre", type=int, default=0, help="before play, train the hands (a goal-conditioned copy of the actor, used only while a goal is set) this many updates by weighted hindsight on the loaded replay")
     ap.add_argument("--hs-shuffle", type=int, default=None, help="1: the control - the hands learn from goals drawn from random other rows instead of the same life's future")
+    ap.add_argument("--wm-freeze", type=int, default=None, help="1: the world model (encoder, dynamics, decoder, reward and reach heads) never updates, so a frozen actor reads the inputs it was trained on")
     a = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     torch.backends.cudnn.benchmark = True
