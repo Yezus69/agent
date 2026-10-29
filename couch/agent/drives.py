@@ -119,6 +119,27 @@ class Look:
         return act, on
 
 
+class Wander:
+    def __init__(self, n, sticks=25, alpha=1.5, lo=3, hi=60, seed=0):
+        self.n, self.sticks, self.alpha, self.lo, self.hi = n, int(sticks), float(alpha), int(lo), int(hi)
+        self.dir, self.left = np.full(n, NEUTRAL, np.int64), np.zeros(n, np.int64)
+        self.rng = np.random.default_rng([seed, 5151])
+        self.segments = 0
+
+    def apply(self, act, wild):
+        act, wild = act.copy(), np.asarray(wild, bool)
+        self.left[~wild] = 0
+        new = wild & (self.left <= 0)
+        k = int(new.sum())
+        if k:
+            self.dir[new] = self.rng.integers(0, self.sticks, k)
+            self.left[new] = np.minimum(self.hi, np.floor(self.lo * (1.0 - self.rng.random(k)) ** (-1.0 / self.alpha))).astype(np.int64)
+            self.segments += k
+        act[wild, 0] = self.dir[wild]
+        self.left[wild] -= 1
+        return act, wild & ~new
+
+
 class Frontier:
     def __init__(self, n, agent, unit=0.2, cap=65536, keep=True):
         self.n, self.ag, self.dev, self.unit, self.cap, self.keep = n, agent, agent.dev, float(unit), int(cap), bool(keep)

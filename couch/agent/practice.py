@@ -18,8 +18,9 @@ def describe(tok):
 
 class Practice:
     def __init__(self, n, device, cap=90000, every=10, tau_loc=0.93, tau_wp=0.88, tau_goal=0.93, cells=2048, spacing=20, near=30, far=300,
-                 window=3, lost=150, explore=100, w_wp=0.05, w_goal=0.5, learn=True, seed=0, refresh=1200, cands=64, temp=0.5, gate=0.0):
+                 window=3, lost=150, explore=100, w_wp=0.05, w_goal=0.5, learn=True, seed=0, refresh=1200, cands=64, temp=0.5, gate=0.0, wander=0):
         self.n, self.dev, self.cap, self.every, self.learn = n, torch.device(device), int(cap), int(every), bool(learn)
+        self.wander, self.wild = int(wander), np.zeros(n, bool)
         self.tau_loc, self.tau_wp, self.tau_goal, self.K = tau_loc, tau_wp, tau_goal, int(cells)
         self.cent, self.nl, self.seen, self.cell = None, None, set(), np.zeros(self.cap, np.int64)
         self.gate_q, self.gate_v = float(gate), np.inf
@@ -41,12 +42,22 @@ class Practice:
 
     @staticmethod
     def fresh():
-        return {"set": 0, "none": 0, "success": 0, "lost": 0, "waypoints": 0, "paid": 0.0, "route_len": 0, "pushed": 0, "frontier_dens": 0.0, "ticks_goal": 0, "ticks_explore": 0, "ticks_idle": 0, "gated": 0, "favored": 0}
+        return {"set": 0, "none": 0, "success": 0, "lost": 0, "waypoints": 0, "paid": 0.0, "route_len": 0, "pushed": 0, "frontier_dens": 0.0, "ticks_goal": 0, "ticks_explore": 0, "ticks_idle": 0, "gated": 0, "favored": 0,
+                "ticks_wander": 0, "wanders": 0}
 
     def new_life(self, i, t, wait=20):
         self.lives += 1
         self.cur_life[i] = self.lives
-        self.route[i], self.mode[i], self.until[i], self.gmask[i] = None, 0, t + wait, False
+        self.route[i], self.mode[i], self.until[i], self.gmask[i], self.wild[i] = None, 0, t + wait, False, False
+
+    def front(self, d):
+        return self.cent is not None and np.isfinite(self.gate_v) and self.nl[int((self.cent @ d).argmax())] <= self.gate_v
+
+    def rest(self, i, d, t, ticks):
+        self.mode[i], self.route[i], self.gmask[i] = 2, None, False
+        self.wild[i] = bool(self.wander and self.learn and self.front(d))
+        self.until[i] = t + (self.wander if self.wild[i] else ticks)
+        self.stats["wanders"] += int(self.wild[i])
 
     def push(self, t, d, rows, ok, frames=None):
         for i in np.flatnonzero(ok & (self.cur_life >= 0)):
@@ -168,18 +179,19 @@ class Practice:
                         if r["cur"] > last:
                             v += self.w_goal
                             self.stats["success"] += 1
-                            self.mode[i], self.until[i], self.route[i], self.gmask[i] = 2, t + self.explore_t, None, False
+                            self.rest(i, d[i], t, self.explore_t)
                         pays.append((i, v))
                 if self.mode[i] == 1 and t - r["last"] > self.lost_t:
                     self.stats["lost"] += 1
-                    self.mode[i], self.until[i], self.route[i], self.gmask[i] = 2, t + self.explore_t // 2, None, False
+                    self.rest(i, d[i], t, self.explore_t // 2)
                 if self.mode[i] == 1:
                     self.gdesc[i] = self.D[r["idx"][r["cur"]]].float()
                     self.gmask[i] = True
             elif self.mode[i] == 2:
                 self.stats["ticks_explore"] += 1
+                self.stats["ticks_wander"] += int(self.wild[i])
                 if t >= self.until[i]:
-                    self.mode[i] = 0
+                    self.mode[i], self.wild[i] = 0, False
             else:
                 self.stats["ticks_idle"] += 1
                 if t >= self.until[i] and not dark[i]:
@@ -187,7 +199,7 @@ class Practice:
                     r = self.choose(i, d[i], t, only_fav=gated)
                     if r is None:
                         self.stats["gated" if gated else "none"] += 1
-                        self.mode[i], self.until[i] = 2, t + 50
+                        self.rest(i, d[i], t, 50)
                     else:
                         self.stats["favored"] += int(gated)
                         self.stats["set"] += 1
@@ -231,7 +243,8 @@ class Practice:
                 "success_per_set": round(s["success"] / k, 3), "route_len_mean": round(s["route_len"] / k, 2), "goal_dens_mean": round(s["frontier_dens"] / k, 1),
                 "memory": int(self.N), "pushed": s["pushed"], "gated": s["gated"], "favored_set": s["favored"], "favored": self.favored is not None, "gate_v": None if not np.isfinite(self.gate_v) else round(self.gate_v, 1),
                 "dens_median": float(np.median(self.dens[:self.N])) if self.N else None,
-                "share_goal": round(s["ticks_goal"] / max(1, s["ticks_goal"] + s["ticks_explore"] + s["ticks_idle"]), 3)}
+                "share_goal": round(s["ticks_goal"] / max(1, s["ticks_goal"] + s["ticks_explore"] + s["ticks_idle"]), 3),
+                "share_wander": round(s["ticks_wander"] / max(1, s["ticks_goal"] + s["ticks_explore"] + s["ticks_idle"]), 3), "wanders": s["wanders"]}
 
     def save(self, path):
         N = self.N

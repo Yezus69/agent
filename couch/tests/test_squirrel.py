@@ -380,16 +380,16 @@ def test_positive_events_replay_their_approach_and_deaths_stay_local():
         rp.add(np.zeros((2, *GRID, K), np.int8), np.zeros((2, 1 + NB), np.uint8), np.zeros(2, np.float32), np.array([t == 0] * 2))
     rp.reward(2000, 0, 1.0)
     rng = np.random.default_rng(0)
-    x, a, r, f, G, h = rp.sample(rng, 512, 64, focus=1.0, back=sq.BACK)
+    x, a, r, f, G, h, *_ = rp.sample(rng, 512, 64, focus=1.0, back=sq.BACK)
     hit = (r != 0).any(1).mean()
     assert 0.45 < hit < 0.65, hit
-    x, a, r, f, G, h = rp.sample(rng, 64, 64, focus=1.0, back=sq.BACK, blind=True)
+    x, a, r, f, G, h, *_ = rp.sample(rng, 64, 64, focus=1.0, back=sq.BACK, blind=True)
     assert (r != 0).any(1).mean() < 0.1
     rp2 = Replay(4000 * 2, 2)
     for t in range(3500):
         rp2.add(np.zeros((2, *GRID, K), np.int8), np.zeros((2, 1 + NB), np.uint8), np.zeros(2, np.float32), np.array([t == 0] * 2))
     rp2.reward(2000, 1, -1.0)
-    x, a, r, f, G, h = rp2.sample(rng, 64, 64, focus=1.0, back=sq.BACK)
+    x, a, r, f, G, h, *_ = rp2.sample(rng, 64, 64, focus=1.0, back=sq.BACK)
     assert (r != 0).any(1).all()
 
 
@@ -451,9 +451,9 @@ def test_live_replay_focus_replays_own_events_and_the_twin_does_not():
         rp.add(np.zeros((4, *GRID, K), np.int8), np.zeros((4, 1 + NB), np.uint8), np.zeros(4, np.float32), np.array([t == 0] * 4))
     rp.reward(1500, 2, 1.0)
     rng = np.random.default_rng(0)
-    x, a, r, f, G, h = rp.sample(rng, 64, 64, focus=1.0)
+    x, a, r, f, G, h, *_ = rp.sample(rng, 64, 64, focus=1.0)
     assert (r != 0).any(1).all()
-    x, a, r, f, G, h = rp.sample(rng, 64, 64, focus=1.0, blind=True)
+    x, a, r, f, G, h, *_ = rp.sample(rng, 64, 64, focus=1.0, blind=True)
     assert (r != 0).any(1).mean() < 0.1
 
 
@@ -537,6 +537,26 @@ def test_live_loop_with_practice_and_hindsight_hands_runs_end_to_end(tmp_path):
     assert ag.online > 0 and "hs_loss" in ag.stats and ag.stats["hs_pairs"] > 0
 
 
+def test_live_loop_wanders_at_the_frontier_and_stores_segment_starts_as_fresh(tmp_path):
+    import squirrel as drv
+    from couch.agent.drives import Wander
+    from couch.agent.practice import Practice
+    ag = Squirrel(3, DEV, seed=7, cap=3000, warm=200, ratio=4, hs=1.0, dgoal=1, goal_p=0.0, batch=4, seq=64, stick=0.75)
+    pr = Practice(3, DEV, cap=4096, every=5, cells=16, gate=0.9, tau_loc=2.0, near=5, far=60, lost=40, explore=10, refresh=50, wander=40)
+    run = tmp_path / "run"
+    run.mkdir()
+    wild = []
+    orig = pr.advance
+    pr.advance = lambda *x, **k: (orig(*x, **k), wild.append(pr.wild.copy()))[0]
+    t = drv.loop(FakeEnv(3, 0), ag, FakeSenses(3), run, 3, lambda t, w: t >= 400, telem=drv.Telem(run), log_every=1e9, arrive=False, practice=pr, wander=Wander(3, STICK, seed=2))
+    wild = np.array(wild)
+    rp = ag.replay
+    assert t == 400 and wild[60:].any() and pr.stats["wanders"] > 0
+    w = np.flatnonzero(wild[100:399, 0]) + 101
+    assert len(w) and (~rp.h[w, 0]).sum() < len(w) and (~rp.h[w, 0]).sum() > 0
+    assert ag.online > 0 and ag.stats["hs_pairs"] > 0
+
+
 def test_practice_gate_leaves_common_places_to_the_habit_and_round_trips(tmp_path):
     from couch.agent.practice import DESC, Practice
     pr = Practice(1, DEV, cap=256, every=1, cells=4, gate=0.05, refresh=10 ** 9, tau_loc=0.9)
@@ -556,6 +576,42 @@ def test_practice_gate_leaves_common_places_to_the_habit_and_round_trips(tmp_pat
     p2 = Practice(1, DEV, cap=256, learn=False)
     p2.load(tmp_path / "g.pt")
     assert p2.gate_q == 0.05 and p2.gate_v == pr.gate_v and torch.allclose(p2.cent, pr.cent)
+
+
+def test_frontier_rests_wander_in_training_only_and_common_rests_stay_with_the_habit():
+    from couch.agent.drives import Wander
+    from couch.agent.practice import DESC, Practice
+    basis = torch.nn.functional.normalize(torch.randn(4, DESC, device=DEV), dim=-1)
+    mems = {}
+    for learn in (True, False):
+        pr = Practice(2, DEV, cap=256, every=1, cells=4, gate=0.05, refresh=10 ** 9, tau_loc=0.9, wander=30, learn=True)
+        for life in range(6):
+            pr.new_life(0, 0)
+            for t in range(10):
+                pr.push(t, basis[0:1] if life < 5 or t < 5 else basis[1:2], t, np.array([True, False]))
+        pr.refresh()
+        pr.learn = learn
+        for i in range(2):
+            pr.new_life(i, 100)
+        pr.until[:] = 0
+        pr.advance(200, torch.stack([basis[0], basis[1]]), np.zeros(2, bool), np.zeros(2, bool), None)
+        mems[learn] = (pr.mode.copy(), pr.wild.copy(), pr.until.copy())
+    mode, wild, until = mems[True]
+    assert mode.tolist() == [2, 2] and wild.tolist() == [False, True] and until.tolist() == [250, 230]
+    assert not mems[False][1].any() and mems[False][2].tolist() == [250, 250]
+    w = Wander(3, STICK, seed=1)
+    act = np.zeros((3, 1 + NB), np.uint8)
+    act[:, 0], act[:, 1] = 12, 1
+    held, dirs = [], []
+    for _ in range(200):
+        out, cont = w.apply(act, np.array([True, True, False]))
+        held.append(cont)
+        dirs.append(out[:, 0].copy())
+        assert out[2, 0] == 12 and (out[:, 1] == 1).all()
+    held, dirs = np.array(held), np.array(dirs)
+    starts = (~held[:, 0]).sum()
+    assert 0 < starts < 200 and not held[:, 2].any() and len(set(dirs[:, 0].tolist())) > 3
+    assert all(dirs[t, 0] == dirs[t - 1, 0] for t in range(1, 200) if held[t, 0])
 
 
 def test_hindsight_trains_only_the_hands_and_the_habit_acts_without_a_goal():

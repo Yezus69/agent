@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("KMP_BLOCKTIME", "0")
-from couch.agent.drives import Frontier, Gate, Look
+from couch.agent.drives import Frontier, Gate, Look, Wander
 from couch.agent.squirrel import GAMMA, NB, SCENE_C, STICK, WIN, Novelty, Stores, load, onehot, policy
 
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
@@ -487,7 +487,7 @@ def offline(agent, run, updates, log_every=200, every=2000, keep=False):
 
 
 def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None, marks=(), log_every=60.0, rt=False, goals=None, keep_min=0.0, pub=None, nov=None, arrive=True, fr=None, gate=None, look=None, bored=0, depth=False,
-         practice=None, chooser=None):
+         practice=None, chooser=None, wander=None):
     import collections
     run = Path(run)
     t = agent.steps
@@ -598,6 +598,10 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
             act, on = look.apply(act, first)
             agent.prev, agent.held = act.copy(), agent.held | on
             acc["look_ticks"] += int(on.sum())
+        if wander is not None:
+            wild = practice.wild & ~np.asarray(first, bool)
+            act, cont = wander.apply(act, wild)
+            agent.prev, agent.held = act.copy(), np.where(wild, cont, agent.held)
         if trace is not None:
             trace.tick(t, frames, act)
         if archive is not None:
@@ -781,6 +785,7 @@ def main():
     ap.add_argument("--practice-mem", default="", help="load the goal memory from this file (frozen reads: read-only)")
     ap.add_argument("--practice-gate", type=float, default=0.0, help="practise only where the view's cluster was reached by no more distinct lives than this quantile of the memory (0 = everywhere); elsewhere the body acts without a goal")
     ap.add_argument("--practice-far", type=int, default=300, help="ticks after a matched remembered moment within which its life's goal may lie")
+    ap.add_argument("--practice-wander", type=int, default=0, help="training only: where practice rests at the frontier (a view whose cluster is under the gate), the body wanders this many ticks instead of handing back to the habit - stick directions drawn at random and held for heavy-tailed spans (a Levy walk), buttons from its own policy; 0 = the habit acts (needs --practice-gate)")
     ap.add_argument("--hs", type=float, default=None, help="weight of weighted hindsight imitation in the actor: every fresh remembered decision is imitated toward the view the same life reached 1-48 ticks later, weighted by how much it closed the reach distance")
     ap.add_argument("--hands-pre", type=int, default=0, help="before play, train the hands (a goal-conditioned copy of the actor, used only while a goal is set) this many updates by weighted hindsight on the loaded replay")
     ap.add_argument("--hs-shuffle", type=int, default=None, help="1: the control - the hands learn from goals drawn from random other rows instead of the same life's future")
@@ -836,7 +841,7 @@ def main():
     practice = None
     if a.practice:
         from couch.agent.practice import Practice
-        practice = Practice(a.envs, dev, learn=not a.frozen, seed=a.seed, gate=a.practice_gate, far=a.practice_far)
+        practice = Practice(a.envs, dev, learn=not a.frozen, seed=a.seed, gate=a.practice_gate, far=a.practice_far, wander=a.practice_wander)
         mem = a.practice_mem or (str(run / "practice.pt") if a.resume and (run / "practice.pt").exists() and not a.frozen else "")
         if mem:
             practice.load(mem)
@@ -905,7 +910,8 @@ def main():
     stop = lambda t, wall: bool((a.hours and (t - t0) * a.envs / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60))
     try:
         t = loop(env, agent, Senses(a.envs, dev), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt), goals=goals, keep_min=a.keep_min, log_every=a.log_every, pub=pub,
-                 nov=nov, arrive=bool(a.arrive), fr=fr, gate=gate, look=look, bored=round(a.bored * 600), depth=bool(agent.depth), practice=practice, chooser=chooser)
+                 nov=nov, arrive=bool(a.arrive), fr=fr, gate=gate, look=look, bored=round(a.bored * 600), depth=bool(agent.depth), practice=practice, chooser=chooser,
+                 wander=Wander(a.envs, STICK, seed=a.seed) if practice is not None and practice.wander and practice.learn else None)
     finally:
         if pub is not None:
             (run / "STOP_LEARN").touch()
