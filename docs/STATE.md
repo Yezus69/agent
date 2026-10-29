@@ -1,80 +1,52 @@
-# State (core, 2026-10-28): R189, feedback supply passes; frozen gameplay read pending
-Read AGENTS.md and lab/QUESTION.md first. Q3 (thinker on) is still proposed, so only instrument cards run without the owner's
-override. No learned policy has taken a star. Nothing is running. All baseline weights and experiment evidence remain.
+# State (core, 2026-10-28): R190 negative; no better player demonstrated
 
-## Current work: before-star feedback and shared action sequences (R186–R189)
-- Owner requested the actual core loop. couch/agent/experience.py + scripts/experience.py now connect own local outcomes
-  to whole-sequence Q, ordered pre-success motor actions and hold/release timing in one continuing shared controller.
-- R189 PP instrument:14accepted outcomes,12clean full-window acquisitions across4bodies,371windows/166graded/205ungraded,
- 20bodymin,96newrows,1960totalupdates. Supply gate6passes. Allactual/previouspad histories and299neuralwindows reconstruct.
-- Firstclean439:50actual actions trainQ,33prefixactions trainmotor;8batches containit. Prefixlogp+.476; next180actualticks
-  have47changedpads/12changedholds underidentical observations/noise. This demonstrates learning-to-action, not better play.
-- Exclude458 from complete takeoff credit (alreadyairborne; midaircontrol stillpossible);536 is visibility change with sand
-  alreadyreached. Both remain in training evidence; no human relabel. Evaluating resultingpolicy exposes harm or benefit.
-- R1862/61 andR1885/372 missed supply; R1875/58 had2pre-triggerdoor credits and is quarantined. All state/evidence retained.
-- Samegoal continuous windows retain actual2s prefixes/originalclocks. Fixedreference, explicitretain_goal, earliercausal
-  context, onsetdedup, max2pendinggrades/body; ungraded evidence retained. Source row guaranteed in all8updates.
-- One learnedhold output migrated all oldweights/Adammoments exactly, starts fromparent0.75; exact mixturelikelihood and
-  imagination/live draw agree. Executedprevious captured BEFORE baseact mutatesit. Legacyunknownfirstprevious is masked.
-- R189source: runs/lab/Q3-experience-actuation/20261028-225904/learn/experience.pt; parentR177 bestbaseline remains.
-- Next Q3-experience-frozen:8b×5game-min/arm, start1192/mid1536/final1960 plus shuffled/birth withprogramsoff;
-  finalprogramson and originalR177navigation reference. Samefinalnotebook; no updates. Snapshot hashes/exposure preregistered.
-- Start/mid override only selectedweights; loadedcounter1960 is not their training exposure. Primarycompletioncurve plus
-  independentwaterexits/watertime,wateroccupancy,castle/painting/course/stars. Budget14points,cap23(lastmeter9).
-- Allreads are lock-step (experience paced10Hz): noH5/B1claim. No newcandidate training or weightpromotion while reading.
-- Limits: no fast termination, useful skillchain, effective imaginedsearch, star or generaltransfer. Review: runs/reviewer_20261029/experience.
+Read AGENTS.md and lab/QUESTION.md first. Q3 remains proposed; these were C0 instruments, not B1/H5 passes.
+No experiment is running. No learned policy has taken a star. No new checkpoint is promoted. All evidence/state remain.
 
-## The owner's verdict (10-28, 18:20)
-- "our agent will have to get ALL stars in sm64 with more compute, this system you have built that give reward between scene
-  wont work at all on first star or other stars"; "same super-learner will need or should be able to play other games like
-  fortnite battle royal, diablo, or bloodborne"; "cant have a brittle system"; "if you think more compute with current code wont
-  result in a star then you need to stop and put the repo in a good state for next session".
-- Agreed: more compute with this code will not take a star. Its only positive drive is +1 for a scene new to the life, sensed
-  at a screen fade; inside a course nothing pays before a star except dying, and fades are an SM64 accident, not a general sense.
+## Owner request and work done
 
-## Where things stand (facts, R174-R178)
+- Owner explicitly requested useful feedback before a star and action-sequence learning, with no unrelated repair experiments.
+- Added couch/agent/experience.py and scripts/experience.py. Thinker commits a visible prerequisite, why it may be useful,
+  the next step and two experiments from manual/own play. No developer route, placement, savestate or telemetry label.
+- Own before/after observations train one whole actually executed sequence outcome; only the prefix through confirmed
+  success teaches one shared goal-conditioned motor. A learned hold/change output learns exact executed-pad likelihood.
+- Same-goal continuous windows retain preceding2s actual pads/features/clocks. Fixed goal-reference, explicitretain_goal,
+  earlier context and onsetdedup address reversal/pre-trigger/recounting defects. Max2pendinggrades/body; overflow retained.
+- Every admitted row enters all8attributed batches. Models/optimizers/replay/notebook persist; one newhold output migrated
+  every oldweight/moment exactly. Previouspad is captured before fallback act() mutatesit; imagination/live draw agree.
+- R177 base actor/worldmodel stay frozen in this candidate. Worldmodel searches on new thinker plans; continuous windows
+  use reactive weights. The driver is paced lock-step, not H5. Same-game basic prerequisites only; no transfer demonstrated.
 
-- Best player: baseline `squirrel_practice_castle` (lab/baselines.json). From power-on within 6 game-minutes, before a first
-  death: castle 39/48, painting room 27/48, Bob-omb Battlefield 3/48 (lock-step reads, R177); its ancestor in real time (R175,
-  H5 met, p99 28 ms): castle 11/24 vs 2/24 for its start and 1/24 for the twin. About 45% of grounds time is still in the moat.
-- What made it: the agent's own practice from power-on (natural game restart every 3-6 game-minutes), self-imitation of fresh
-  decisions whose exact discounted return beat the critic (weighted mean over positive-return rows), credit cut at deaths,
-  replay of the 60 s before each own success, presses held at 0.75, half of each batch from the 13 clean stores, learner in its
-  own process. The lift-off took about 20 live minutes (R174: castle 1, 3, 12 ... 22 of 48).
-- What failed: self-imitation from near-random successes teaches randomness (R169); offline imitation of stored successes runs
-  into the moat (R170); a place-map + progress-critic navigator was unreliable (R171-R173, code removed); the new-scene sense
-  was farmed between lobby and courtyard (R177, 1.6 paid castle arrivals per life); 2-s scene snapshots only narrowed it (R178).
+## Evidence and current verdict
 
-## 10-28 night: a general place drive, and why it is not the answer (R179-R182)
+- R186 VN:2successes/61attempts; supply gate6fails. R187 BR:5/58 with2pre-triggerdoor credits; its weights quarantined.
+- R188 VN:5clean/372windows,96.73percent goalcontrol. Firstpositive update changes39/360laterpads. Supply gate stillfails.
+- R189 PP:14accepted outcomes,12clean full-window acquisitions across4bodies in20body-minutes;245totalrows/1960updates.
+  Firstclean439 trains50-step Q/33-step motor prefix; update changes47/180laterpads including12hold choices. Supply gatepasses.
+  Exclude458 from complete takeoff credit(alreadyairborne) and536 from meaningfularrival(visibility clauseonly).
+- R190 VN: frozen new bodies,8×5game-minutes/arm; same finalnotebook; no training, no thinker programs in offarms.
+  Raw judgepositive start5/mid11/final12/shuffled15/birth10/programson11. All below20eventfloor; no useful advantage.
+  Final−start completionrateCI[-.05,.375]; final−shuffled[-.3,.125] perbody-minute. Middle1158 is a definite judgefalsepositive.
+- Castle beforefirstdeath: start0/mid3/final2/shuffled2/birth5/programson1/legacy7 of8. Painting0/1/1/1/4/1/4.
+  Course entries0 andstars0 in every arm. Final fails original-navigator retention, even with teacherprograms on.
+- Water exits/hour inwater: start32.98/mid161.67/final64.53/shuffled131.12. Final−midCI[-142.59,-51.43].
+  Finalwateroccupancy51.1percent versus start40.9/shuffled20.6. Local exits often lead straight back into water.
+- All6selected/fullnetwork hashes and source notebook/checkpoint hashes unchanged; no admissions. All7gameplay sheets and
+ 32clips inspected.328sampled neuralpads/previouspads reconstruct. Legacy3001rawticks; first3000 still7castle/4painting/2exits.
+- Play exposes the remaining core failure: local attainment is not preserved or composed into useful objective progress.
+  Six of eight reviewed finalwaterexits return to water before windowend; a castlebody stays corner-pinned for3minutes.
+  Changed weights/pads do not establish a better game player. No fast attainment/termination or reliable skillchain exists.
 
-- Built a place sense learned from own frame sequences (Place, temporal InfoNCE) and a frontier drive (Novelty: pay for a place
-  new to the session, habituated by exposure). The sense works (pays fall on new places 0.81 vs base 0.62; familiar areas
-  close over time). Every graded form failed its offline audit on R177's practice (R179-R181: the grounds out-pay the castle);
-  the never-seen form, run live, was farmed by the camera within 5 minutes (R182, stopped). Navigation layer only.
-- Owner (10-28 ~20:00): "novelty is not going to get the star either. think about chain chomp star ... other boss fights".
-  Judgement: stars are decided by effects of own acts on entities (post sinks, boss reels, enemy dies, coin vanishes), sensed
-  within a second; the agent has no sense of "I changed that thing" apart from the camera and its own body. That effect sense
-  is the gate (the review's B0): measure it on real play against evaluator action codes before building a learner on it.
-- Keep what worked: one continuing learner, practice with natural restarts, exact credit, the split learner, 48-body frozen
-  reads pooled over checkpoints, a real-time read before any claim, offline audits of any new reward on recorded practice.
+## Files and retained states
 
-## Code (the tree at the end of 10-28)
-
-- couch/agent/squirrel.py: model (RSSM over DINOv3 PCA-64 tokens, own-command loss, reward, outcome and reach heads,
-  ensemble), Replay (shared memory via share(), death-cut write-back, held flags, event ring, focus half at the arrival and
-  half across the 60 s before it), self-imitation, imagination actor-critic on the outcome head, search (plan > 1, unused).
-- scripts/squirrel.py: driver. Live practice: --learn-device (split learner), --restart-every, --stick, --sil, --focus, --old.
-  Frozen reads: --frozen 1 (--rt 1 for the real-time fleet). Stop a run with a STOP file in its run dir (saves learner.pt and
-  learner_replay.npz). scripts/squirrel_watch.py reads new checkpoints; squirrel_sheet.py makes sheets; ladder.py scores.
-- couch/agent/climb.py Sense: own death (fade + lives drop) and arrival (fade + new scene) sense; every=20 keeps 2-s snapshots.
-- Tests are plumbing only (couch/tests/test_squirrel.py, test_climb.py): D028 forbids toy or synthetic learning tests.
-
-## Rules and records from 10-28
-
-- D028/D030 (owner): no toy examples; learning is judged only on SM64; now in AGENTS.md ("How progress is measured").
-  D029: the owner deleted runs/s3, rl, vrl, audit23 and five old replays (1.3 TB free).
-- Each live run saves about 17 GB of replay per arm (learner_replay.npz); delete only with the owner's override naming paths.
-## Lessons
-
-- Check every reward for farming with the evaluator's levels after each fade before trusting a practice rate.
-- Never add a Q head trained only on taken actions to an action score (R172); argmax controllers stall in dialogs (R173).
+- Best baseline R177: runs/lab/Q3-squirrel-practice5/20261028-160825/learn/learner.pt; listed in lab/baselines.json.
+- Candidate(unpromoted): runs/lab/Q3-experience-actuation/20261028-225904/learn/experience.pt plus .json/.words.pt.
+  Baseactor/worldmodel parent above;245own rows,1960updates, shuffled twin, immutable birth and notebook all retained.
+- Frozen read: runs/lab/Q3-experience-frozen/20261028-232130; core_read.json, gameplay.json and all seven arm sheets.
+  read_core.py reproduces primary body counts/bootstrap. No plot dependency installed; tables/JSON are the evidence.
+- Review: runs/reviewer_20261029/experience; frozen_review_summary.json, frozen_primary.json, frozen_pad_audit.json,
+  actuation_credit.json, actuation_runtime.json, earlier causal/continuity/hold migration checks and looked-at clips.
+- Cards Q3-experience-{loop,anchor,continuous,actuation,frozen}; frozen.trace.md records one exact real observation→pad→
+  outcome→row→update→laterpad trace. No synthetic learning task was used. No question/charter change or new queued idea.
+- Prior unrelated R183–R185 prediction/continuation repairs are negative and remain in FAILED.md/result ledger.
+  Original driver scripts/squirrel.py and retained baselines are unchanged by this candidate. Owner pushes commits.
