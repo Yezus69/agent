@@ -55,9 +55,9 @@ in lab/results.jsonl; the research is workflow wf_ff092dae-8c4 (four agents, pri
 
 ## Status
 
-- Running: Q3-practice4 (frozen habit + separate hands, frontier gate 0.25) against hands trained on shuffled goals, frozen reads
-  with each arm's goal memory. Its first read lost castle reach (16 of 48): the gate still opens on 22 percent of grounds frames.
-  A gate of 0.1 opens it on 8 percent of grounds and 89 percent of Bob-omb Battlefield frames (measured on its own memory); that is
-  the next card if this one fails.
+- Done: Q3-practice6 (frozen world model and habit, separate hands, gate 0.1), R213 VN: commute kept (castle 37-43 of 48), BoB
+  7 of 192 over the last four checkpoints (bar 12; shuffled-goal hands 6), rising over the run. The memory almost never holds
+  the painting jump (1-3 percent of painting-room moments led into the course), so direction must come from the manual:
+  Q3-chooser lets the thinker pick which remembered moment to practise (written, not launched; needs the Codex go-ahead).
 - Not built yet: the thinker as goal setter through these hands (the brief and the game's screens), and payoffs from the star and
   coin counters (the HUD reader exists; it is valuation, never the learning signal).
