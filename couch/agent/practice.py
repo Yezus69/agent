@@ -7,6 +7,7 @@ import torch
 import torch.nn.functional as F
 
 DESC = 768
+THUMB = (256, 192)
 
 
 def describe(tok):
@@ -62,7 +63,7 @@ class Practice:
     def push(self, t, d, rows, ok, frames=None):
         for i in np.flatnonzero(ok & (self.cur_life >= 0)):
             if frames is not None:
-                self.thumb[self.ptr] = cv2.imencode(".jpg", cv2.resize(np.ascontiguousarray(frames[i]), (128, 96), interpolation=cv2.INTER_AREA), [cv2.IMWRITE_JPEG_QUALITY, 80])[1].tobytes()
+                self.thumb[self.ptr] = cv2.imencode(".jpg", cv2.resize(np.ascontiguousarray(frames[i]), THUMB, interpolation=cv2.INTER_AREA), [cv2.IMWRITE_JPEG_QUALITY, 80])[1].tobytes()
             else:
                 self.thumb[self.ptr] = None
             j = self.ptr
@@ -273,45 +274,56 @@ PICK = {"type": "object", "properties": {"pick": {"type": "integer"}, "why": {"t
 
 
 class Chooser:
-    def __init__(self, practice, ask, brief, log=None, every=180.0, k=12):
-        self.p, self.ask, self.brief, self.log, self.every, self.k = practice, ask, brief, log, float(every), int(k)
+    def __init__(self, practice, ask, brief, log=None, every=180.0, k=12, ctx=4):
+        self.p, self.ask, self.brief, self.log, self.every, self.k, self.ctx = practice, ask, brief, log, float(every), int(k), min(int(ctx), 8)
         self.pending, self.last, self.calls, self.picks = None, -1e18, 0, 0
+
+    @staticmethod
+    def distinct(js, keys, cells, k):
+        out, seen = [], set()
+        for j in js[np.lexsort(keys)]:
+            if int(cells[j]) not in seen:
+                seen.add(int(cells[j]))
+                out.append(int(j))
+            if len(out) == k:
+                break
+        return out
+
+    def tile(self, j, label):
+        img = cv2.resize(cv2.imdecode(np.frombuffer(self.p.thumb[j], np.uint8), cv2.IMREAD_COLOR), THUMB)
+        cv2.rectangle(img, (0, 0), (40, 28), (0, 0, 0), -1)
+        cv2.putText(img, label, (4, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+        return img
 
     def sheet(self):
         p = self.p
-        js = [j for j in range(p.N) if p.thumb[j] is not None]
-        if len(js) < self.k:
+        js = np.array([j for j in range(p.N) if p.thumb[j] is not None])
+        if len(js) < self.k + self.ctx:
             return None, None
-        js = np.array(js)
-        order = js[np.lexsort((-p.tick[js], p.dens[js]))]
-        out, cells = [], set()
-        for j in order:
-            if int(p.cell[j]) not in cells:
-                cells.add(int(p.cell[j]))
-                out.append(int(j))
-            if len(out) == self.k:
-                break
-        tiles = []
-        for n, j in enumerate(out):
-            img = cv2.imdecode(np.frombuffer(p.thumb[j], np.uint8), cv2.IMREAD_COLOR)
-            cv2.rectangle(img, (0, 0), (22, 14), (0, 0, 0), -1)
-            cv2.putText(img, str(n + 1), (2, 12), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
-            tiles.append(img)
+        out = self.distinct(js, (-p.tick[js], p.dens[js]), p.cell, self.k)
+        usual = self.distinct(js, (-p.tick[js], -p.dens[js]), p.cell, self.ctx)
+        tiles = [self.tile(j, str(n + 1)) for n, j in enumerate(out)]
         while len(tiles) % 4:
             tiles.append(np.zeros_like(tiles[0]))
         grid = np.concatenate([np.concatenate(tiles[r:r + 4], 1) for r in range(0, len(tiles), 4)], 0)
+        if usual:
+            top = [self.tile(j, "ABCDEFGH"[n]) for n, j in enumerate(usual)] + [np.zeros_like(tiles[0])] * (-len(usual) % 4)
+            top = np.concatenate([np.concatenate(top[r:r + 4], 1) for r in range(0, len(top), 4)], 0)
+            grid = np.concatenate([top, np.full((12, grid.shape[1], 3), 255, np.uint8), grid], 0)
         return grid[..., ::-1].copy(), out
 
     def prompt(self):
         return ("You are the slow planning mind of an agent that is learning to play a video game from its own experience; its fast hands "
                 "learn to reach moments it has already reached. What the game's manual and its own screens tell a player:\n" + self.brief +
-                f"\nThe image shows {self.k} numbered moments that the agent itself has reached, among the rarest in its own memory. The agent will "
-                "practise getting back to one of them and exploring from there. Which ONE should it practise now to make the most progress toward "
-                'the game\'s objective? Answer with JSON {"pick": <number>, "why": "<one sentence>"}.')
+                (f"\nThe top row of the image (lettered A-{'ABCDEFGH'[self.ctx - 1]}) shows places the agent already reaches in most of its lives. "
+                 "Below a white line, " if self.ctx else "\nThe image shows ") +
+                f"{self.k} numbered moments that the agent itself has reached, among the rarest in its own memory. The agent will "
+                "practise getting back to one of them and exploring from there. Which ONE numbered moment should it practise now to make the most "
+                'progress toward the game\'s objective, beyond what it already does? Answer with JSON {"pick": <number>, "why": "<one sentence>"}.')
 
     def step(self, now):
         if self.pending is not None and self.pending[0].done():
-            fut, ids, t0 = self.pending
+            fut, ids, t0, sheet = self.pending
             self.pending = None
             try:
                 ans = fut.result()
@@ -325,11 +337,15 @@ class Chooser:
             if self.log:
                 with open(self.log, "a") as fh:
                     fh.write(__import__("json").dumps({"time": round(now, 1), "secs": round(now - t0, 1), "answer": ans, "ok": ok, "entry": ids[pick - 1] if ok else None,
-                                                       "dens": float(self.p.dens[ids[pick - 1]]) if ok else None, "shown": ids}) + "\n")
+                                                       "dens": float(self.p.dens[ids[pick - 1]]) if ok else None, "shown": ids, "sheet": sheet}) + "\n")
         if self.pending is None and now - self.last >= self.every:
             img, ids = self.sheet()
             if img is not None:
-                self.pending, self.last = (self.ask(self.prompt(), [img]), ids, now), now
+                if self.log:
+                    d = Path(self.log).parent / "sheets"
+                    d.mkdir(parents=True, exist_ok=True)
+                    cv2.imwrite(str(d / f"{self.calls:04d}.jpg"), img[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 85])
+                self.pending, self.last = (self.ask(self.prompt(), [img]), ids, now, self.calls), now
                 self.calls += 1
 
     def report(self):

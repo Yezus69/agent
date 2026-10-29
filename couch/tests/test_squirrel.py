@@ -671,11 +671,13 @@ def test_chooser_shows_rare_remembered_moments_and_its_pick_steers_goal_choice(t
         f.set_result({"pick": 1, "why": "test"})
         asked.append((text, imgs[0].shape))
         return f
-    ch = Chooser(pr, ask, "GAME: test brief.", log=tmp_path / "c.jsonl", every=1.0, k=4)
+    ch = Chooser(pr, ask, "GAME: test brief.", log=tmp_path / "c.jsonl", every=1.0, k=4, ctx=4)
     ch.step(10.0)
     ch.step(10.5)
-    assert asked and "test brief" in asked[0][0] and asked[0][1][2] == 3 and pr.favored is not None and ch.picks == 1
-    fav_entry = int(json.loads(open(tmp_path / "c.jsonl").readline())["entry"])
+    assert asked and "test brief" in asked[0][0] and "lettered A-D" in asked[0][0] and asked[0][1] == (192 * 2 + 12, 256 * 4, 3) and pr.favored is not None and ch.picks == 1
+    rec = json.loads(open(tmp_path / "c.jsonl").readline())
+    assert (tmp_path / "sheets" / "0000.jpg").exists() and rec["sheet"] == 0
+    fav_entry = int(rec["entry"])
     assert torch.allclose(pr.favored, pr.D[fav_entry].float())
     pr.new_life(0, 100)
     pr.until[0] = 0
