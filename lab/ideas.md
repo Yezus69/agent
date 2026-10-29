@@ -74,3 +74,11 @@ Read at R183/R184 (10-28): the biological-learning and action-effect proposals s
 Read at R186–R189 (10-28): the core prerequisite loop now sends own visually confirmed local outcomes into shared motor weights and actual later pads. R189 supplies12clean acquisitions/20body-minutes and an exact causal-prefix/hold-learning trace; this passes its instrument supply gate only. Frozen programs-off gameplay is the next test. The biological synthesis still does not establish objective utility, reliable skill chaining, general transfer or a star. No queued paper or proposal changes Q3 or the charter.
 
 Read at R190 (10-28): frozen programs-off gameplay rejects a useful final advantage despite R189 feedback-to-pad trace. Final12local judgments versus shuffled15, castle2/8 versus original7/8, allstars0; local attainment is often undone. Every condition-event arm is under20events, and one clear semantic judgment error is audited. No paper, new architecture, question change, promotion or longer run follows automatically. All evidence and learned states remain; no experiment is running.
+
+Read at R191/R192 (10-29): the owner supplied a motor-preparation/null-space video. Primary sources and the distinction
+between preparation, execution and learning are recorded in docs/BIOLOGICAL_LEARNING.md. Prior hits include R119/R120 timed
+recurrence, R152 completion sensing and R190 failed prerequisite learning. The concrete amendment is retirement of an attained
+goal plus rejection of stale prepared plans; no new learning architecture or rule follows from the analogy. A null-memory
+exception broke the first read; the clean rerun preserves all weights and has castle 3/8 versus control2/8 and navigator6/8,
+all stars0. Useful-player requirement fails; small effects unresolved. Retained-data action swaps remove no Q accuracy, and
+negative outcomes do not reach motor gradients. No queued idea authorizes more training or changes Q3/the charter.

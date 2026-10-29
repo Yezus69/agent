@@ -498,3 +498,9 @@ the judge still arrives seconds later, and useful fast termination, causal skill
 unestablished. The exact frozen comparison is registered in
 [Q3-experience-retire](/home/yezus/agent/lab/cards/Q3-experience-retire.md). It changes no learned weights and cannot demonstrate
 learning speed, a first star or a super-learner.
+
+R191 recorded a broken first comparison: a null judge reply poisoned later plan-memory formatting. The corrected complete
+comparison, R192, ended with castle entries before first death 3/8 retirement, 2/8 continuation, 3/8 programs-on and 6/8 retained
+navigator. All stars were zero. Fourteen completed-goal retirements executed correctly, but reports arrived after some
+achievements were already undone. No useful-player or learning claim follows. Small differences remain unresolved; no new
+training was launched. [Complete read](/home/yezus/agent/runs/lab/Q3-experience-retire2/20261029-024439/read.json).
