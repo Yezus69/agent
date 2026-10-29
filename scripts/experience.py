@@ -68,12 +68,22 @@ class Practice:
                 self.history, self.seq = saved["history"], saved["seq"]
         self.start_seq = self.seq
         self.initial = self.learner.birth
+        self.override = None
+        if args.motor_state:
+            if not args.frozen or args.arm != "learn":
+                raise ValueError("a motor snapshot override is for frozen learned-arm reads only")
+            self.override = torch.load(args.motor_state, map_location="cpu", weights_only=False)
         self.frozen_history = copy.deepcopy(self.history)
         self.start_hash = digest(self.learner.nets.state_dict())
-        selected = self.initial if args.arm == "parent" else self.learner.published[0][int(args.arm == "shuffled")]
+        selected = self.selected()
         self.selected_hash = digest(selected)
         self.base_hash = digest(agent.state_dict())
         self.t = 0
+
+    def selected(self):
+        if self.override is not None:
+            return self.override
+        return self.initial if self.args.arm == "parent" else self.learner.published[0][int(self.args.arm == "shuffled")]
 
     def plan(self, i, t, images, current=None):
         memory = self.frozen_history[-8:] + [r for r in self.history[len(self.frozen_history):] if r["body"] == i][-3:] if self.args.frozen else [r for r in self.history[-24:] if r["body"] == i][-6:] + self.history[-8:]
@@ -92,7 +102,7 @@ class Practice:
 
     def select(self, answer, programs, goal, asked, feat, previous):
         states, updates = self.learner.published
-        state = self.initial if self.args.arm == "parent" else states[int(self.args.arm == "shuffled")]
+        state = self.selected()
         self.search_net.load_state_dict(state)
         own, noises = self.search.propose(feat, goal, self.args.trial_ticks, previous)
         own = list(own)
@@ -108,7 +118,7 @@ class Practice:
     def continue_goal(self, i, feat):
         old = self.carry[i]
         states, updates = self.learner.published
-        state = self.initial if self.args.arm == "parent" else states[int(self.args.arm == "shuffled")]
+        state = self.selected()
         return {"plan": old["plan"], "goal": old["goal"], "asked": old["asked"], "reference": old["reference"], "pads": None, "candidates": [],
                 "pick": 0, "source": "weights", "scores": {"scores": [], "probabilities": [1.], "propensity": 1., "search": False}, "updates": updates,
                 "noise": self.rng.random((self.args.trial_ticks, 2 + NB)).astype(np.float32), "motor_state": state,
@@ -313,7 +323,7 @@ class Practice:
         else:
             self.learner.pool.shutdown(wait=True)
         end_hash = digest(self.learner.nets.state_dict())
-        selected = self.initial if self.args.arm == "parent" else self.learner.published[0][int(self.args.arm == "shuffled")]
+        selected = self.selected()
         if self.args.frozen and (end_hash != self.start_hash or digest(selected) != self.selected_hash) or digest(self.agent.state_dict()) != self.base_hash:
             raise RuntimeError("a frozen network changed")
         self.disk.shutdown(wait=True)
@@ -321,7 +331,8 @@ class Practice:
             torch.save(self.words.state(), self.root / "experience.words.pt")
         (self.root / ("read.json" if self.args.frozen else "experience.json")).write_text(json.dumps({"history": self.history, "seq": self.seq, "parent": self.args.ckpt, "stats": self.stats, "meter0": self.meter0, "meter1": self.s2.weekly}))
         (self.root / "hashes.json").write_text(json.dumps({"start": self.start_hash, "end": end_hash, "base": self.base_hash, "selected_start": self.selected_hash,
-                                                         "selected_end": digest(selected), "frozen": bool(self.args.frozen)}))
+                                                         "selected_end": digest(selected), "selected_source": self.args.motor_state or self.args.experience,
+                                                         "frozen": bool(self.args.frozen)}))
         (self.root / "learning_trace.json").write_text(json.dumps(self.learner.trace))
         self.s2.close()
 
@@ -331,6 +342,7 @@ def main():
     ap.add_argument("--run", required=True)
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--experience", default="")
+    ap.add_argument("--motor-state", default="")
     ap.add_argument("--game", default="sm64")
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--learn-device", default="cuda:1")

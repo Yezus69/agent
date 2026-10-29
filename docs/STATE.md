@@ -1,28 +1,28 @@
-# State (core, 2026-10-28): R188, real feedback-to-motor path; supply gate still fails
+# State (core, 2026-10-28): R189, feedback supply passes; frozen gameplay read pending
 Read AGENTS.md and lab/QUESTION.md first. Q3 (thinker on) is still proposed, so only instrument cards run without the owner's
 override. No learned policy has taken a star. Nothing is running. All baseline weights and experiment evidence remain.
 
-## Current work: before-star feedback and shared action sequences (R186–R188)
-- Owner explicitly requested the core loop, no unrelated repairs. Added couch/agent/experience.py and scripts/experience.py.
-- Thinker commits visible prerequisites and directed experiments from manual/own play. Own fixed-reference observations
-  train full actual-sequence Q and the pre-success actions in one shared reactive motor; uncertainty is never a negative.
-- R186 VN:2successes/61attempts; motor path executes, six-success gate fails. R187 BR:5/58, but2door initiations omitted
-  from credit. R187 weights quarantined. All evidence/learnedstate retained; no manual labels or baseline promotion.
-- R188 VN:5clean successes/372windows in20bodymin;171graded,201ungraded retained. Directedcontrol96.73percent.
-  All372actualsequences/313neuralwindows reconstruct. All114newrows in8batches each; total149rows/1192updates.
-- Firstpositive231 raises prefixlogp0.221 and changes39/360laterpads under identical observations/goals/clocks/noise.
-  This demonstrates actual feedback→motor→pad, not better play. Six-success gate fails; no frozen gameplay read follows.
-- Continuous same-goal windows include2s actual preceding actions/frames/originalclocks; earlier context excludes already
-  triggered automatic effects. Fixed visual reference and onsetbrackets guard duplicate outcomes; max2pendinggrades/body.
-- Pending Q3-experience-actuation: explicit retain_goal preserves condition/reference across thinker paraphrases. One new
-  holdlogit restores parent's action persistence and can learn timing; preserves every oldweight/Adamcoordinate on migration.
-  Live/imagined pad draw and mixturelikelihood share the exact executedprevious, captured before fallback mutates it.
-- R188 zero-residual head omitted parent's hold process (actualneural repeats65.78percent). Newbirth holds with parent's0.75;
-  no legacy firstprevious is invented. Newrows retain all previouspads. Next5min gate still6successes/2b; cap11(lastmeter7).
-- Sources: runs/lab/Q3-experience-{loop,anchor,continuous}/ respective20261028 runs; reviewer_20261029/experience.
-  Continuous source: /home/yezus/agent/runs/lab/Q3-experience-continuous/20261028-223631/learn/experience.pt.
-- Limits: no fast learned attainment/termination, reliable skillchain, useful imagined search, H5 result or star. Q3 proposed.
-- R185 unrelated continuation repair stays negative: castle25parent/22corrected/14shuffled of32; best baseline R177 retained.
+## Current work: before-star feedback and shared action sequences (R186–R189)
+- Owner requested the actual core loop. couch/agent/experience.py + scripts/experience.py now connect own local outcomes
+  to whole-sequence Q, ordered pre-success motor actions and hold/release timing in one continuing shared controller.
+- R189 PP instrument:14accepted outcomes,12clean full-window acquisitions across4bodies,371windows/166graded/205ungraded,
+ 20bodymin,96newrows,1960totalupdates. Supply gate6passes. Allactual/previouspad histories and299neuralwindows reconstruct.
+- Firstclean439:50actual actions trainQ,33prefixactions trainmotor;8batches containit. Prefixlogp+.476; next180actualticks
+  have47changedpads/12changedholds underidentical observations/noise. This demonstrates learning-to-action, not better play.
+- Exclude458 from complete takeoff credit (alreadyairborne; midaircontrol stillpossible);536 is visibility change with sand
+  alreadyreached. Both remain in training evidence; no human relabel. Evaluating resultingpolicy exposes harm or benefit.
+- R1862/61 andR1885/372 missed supply; R1875/58 had2pre-triggerdoor credits and is quarantined. All state/evidence retained.
+- Samegoal continuous windows retain actual2s prefixes/originalclocks. Fixedreference, explicitretain_goal, earliercausal
+  context, onsetdedup, max2pendinggrades/body; ungraded evidence retained. Source row guaranteed in all8updates.
+- One learnedhold output migrated all oldweights/Adammoments exactly, starts fromparent0.75; exact mixturelikelihood and
+  imagination/live draw agree. Executedprevious captured BEFORE baseact mutatesit. Legacyunknownfirstprevious is masked.
+- R189source: runs/lab/Q3-experience-actuation/20261028-225904/learn/experience.pt; parentR177 bestbaseline remains.
+- Next Q3-experience-frozen:8b×5game-min/arm, start1192/mid1536/final1960 plus shuffled/birth withprogramsoff;
+  finalprogramson and originalR177navigation reference. Samefinalnotebook; no updates. Snapshot hashes/exposure preregistered.
+- Start/mid override only selectedweights; loadedcounter1960 is not their training exposure. Primarycompletioncurve plus
+  independentwaterexits/watertime,wateroccupancy,castle/painting/course/stars. Budget14points,cap23(lastmeter9).
+- Allreads are lock-step (experience paced10Hz): noH5/B1claim. No newcandidate training or weightpromotion while reading.
+- Limits: no fast termination, useful skillchain, effective imaginedsearch, star or generaltransfer. Review: runs/reviewer_20261029/experience.
 
 ## The owner's verdict (10-28, 18:20)
 - "our agent will have to get ALL stars in sm64 with more compute, this system you have built that give reward between scene
