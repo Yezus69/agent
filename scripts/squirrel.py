@@ -320,7 +320,7 @@ def operate(agent, run, rng, tag):
 
 def knobs(a):
     return dict(seed=a.seed, shuffle=bool(a.shuffle), beta=a.beta, ratio=a.ratio, cap=a.cap, size=a.size, old=a.old, batch=a.batch, plan=a.plan, plan_h=a.plan_h, explore=a.explore,
-                contrast=a.contrast, contrast_mode=a.contrast_mode, goal_p=a.goal_p, kappa=a.kappa, mc=a.mc, sil=a.sil, stick=a.stick, lr=a.lr, plan_q=a.plan_q, plan_prior=a.plan_prior, plan_m=a.plan_m, place=a.place, place_kind=a.place_kind, lp=a.lp, lp_lag=a.lp_lag, lp_every=a.lp_every, lp_pay=a.lp_pay)
+                contrast=a.contrast, contrast_mode=a.contrast_mode, goal_p=a.goal_p, kappa=a.kappa, mc=a.mc, sil=a.sil, stick=a.stick, lr=a.lr, plan_q=a.plan_q, plan_prior=a.plan_prior, plan_m=a.plan_m, place=a.place, place_kind=a.place_kind, lp=a.lp, lp_lag=a.lp_lag, lp_every=a.lp_every, lp_pay=a.lp_pay, anchor=a.anchor, actor_wait=a.actor_wait)
 
 
 def stores_of(a):
@@ -341,6 +341,10 @@ def learner(cfg, src, arrays):
     torch.cuda.set_device(dev)
     run = Path(a.run)
     agent = load(src, a.envs, dev, learn=True, replay=False, arrays=arrays, **knobs(a))
+    if a.lp_init:
+        agent.lp_seed(a.lp_init)
+    if agent.anchor > 0:
+        agent.set_parent()
     place_init(agent, a.place_init)
     if a.old > 0:
         agent.stores = Stores(stores_of(a), Path(a.labels or run.parent / "labels"), log=lambda s: open(run / "stores.jsonl", "a").write(s + "\n"), focus=a.focus, blind=bool(a.shuffle), seed=a.seed,
@@ -642,6 +646,9 @@ def main():
     ap.add_argument("--lp", type=int, default=None, help="1: the curiosity stream pays learning progress (an older world-model snapshot's k-step prediction error minus the current one's on the freshest own play, learned by a head and paid in imagination) instead of ensemble disagreement")
     ap.add_argument("--lp-lag", type=int, default=None, help="updates between the old snapshot and the current world model")
     ap.add_argument("--lp-every", type=int, default=None, help="updates between snapshots")
+    ap.add_argument("--lp-init", default="", help="an earlier checkpoint of the lineage whose world model is the first old snapshot, so learning progress is paid from the first update")
+    ap.add_argument("--anchor", type=float, default=None, help="weight of KL(parent actor || actor) on real batch states, the starting policy kept as a leash")
+    ap.add_argument("--actor-wait", type=int, default=None, help="updates of this process before the actor starts updating (critic and heads adapt first)")
     ap.add_argument("--lp-pay", type=float, default=None, help="the learner also writes this x the positive normalised learning progress of the freshest own rows back into the replay as a sensed reward (exact returns, critic, self-imitation)")
     a = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
@@ -658,6 +665,10 @@ def main():
     if split and (a.offline or a.init or a.goals):
         raise SystemExit("--learn-device runs live learning only (no --offline, --init or --goals)")
     agent = load(src, a.envs, dev, learn=not a.frozen, replay=bool(a.load_replay), **knobs(a))
+    if not a.frozen and a.lp_init:
+        agent.lp_seed(a.lp_init)
+    if not a.frozen and agent.anchor > 0:
+        agent.set_parent()
     if a.policy_seed is not None:
         torch.manual_seed(a.policy_seed)
         agent.arng = np.random.default_rng([a.policy_seed, 99])

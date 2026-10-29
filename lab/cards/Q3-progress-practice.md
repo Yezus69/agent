@@ -17,7 +17,7 @@ max_hours: 2
 stop: The cap (90 live minutes). First window (minutes 5-12), stop as BR for - learner not updating or NaN losses; LP never ready or never written; camera presses above 1.5 times the first live minute's; a crash. Never stop on the gameplay number before minute 40 (R174 lifted off at about 20 minutes).
 arms:
   - name: learn
-    what: squirrel_practice_castle's weights and replay (R177 learn; arrival pays dropped from replay and stores; curiosity critic stream reset because its source changes), learning progress at k 8 with an 800-update lag (snapshots every 200), written back at 0.015 per positive normalised unit and paid in imagination at beta 0.2; deaths -1; 32 bodies from power-on with a game restart every 8 game-minutes, split learner on cuda:0, batch 32 x 64, 0.3 of each batch from the stores (deaths only), focus 0.2, self-imitation 0.05, presses held at 0.75, replay ratio 16 (never binding, R194)
+    what: squirrel_practice_castle's weights and replay (R177 learn; arrival pays dropped from replay and stores; curiosity critic stream reset because its source changes), learning progress at k 8, first old snapshot the lineage's own world model 2,209 updates earlier (R177 ckpt_u76124) so it is paid from the first update, then a 1,500-update lag (snapshots every 250); camera-touched windows pay none (efference copy); written back at 0.015 per positive normalised unit (the main channel, exact returns, critic, self-imitation) and paid in imagination at beta 0.05; actor waits its first 300 updates; KL leash 0.1 to the starting actor on real states (R196); deaths -1; 32 bodies from power-on with a game restart every 8 game-minutes, split learner on cuda:0, batch 32 x 64, 0.3 of each batch from the stores (deaths only), focus 0.2, self-imitation 0.05, presses held at 0.75, replay ratio 16 (never binding, R194)
   - name: control
     what: R177's twin weights and replay with the identical schedule and drive on cuda:1; its reward, return and learning-progress targets come from independent pools (outcome-blind)
   - name: frozen
@@ -27,11 +27,11 @@ command: |
   export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
   L=/home/yezus/agent/runs/lab/Q3-squirrel-sleep/20261027-205935/labels
   P=/home/yezus/agent/runs/lab/Q3-squirrel-practice5/20261028-160825
-  A="--labels $L --seed 41 --goals 0 --plan 1 --beta 0.2 --sil 0.05 --stick 0.75 --batch 32 --focus 0.2 --old 0.3 --ratio 16 --envs 32 --minutes 90 --restart-every 8 --keep-min 5 --archive 0 --cap 900000 --gpus 2 --arrive 0 --store-arrivals 0 --lp 1 --lp-lag 800 --lp-every 200 --lp-pay 0.015"
-  ~/venvs/gpu/bin/python scripts/squirrel.py --run ../learn $A --ckpt $P/learn/learner.pt --device cuda:0 --learn-device cuda:0 > ../learn.log 2>&1 &
+  A="--labels $L --seed 41 --goals 0 --plan 1 --beta 0.05 --sil 0.05 --stick 0.75 --batch 32 --focus 0.2 --old 0.3 --ratio 16 --envs 32 --minutes 90 --restart-every 8 --keep-min 5 --archive 0 --cap 900000 --gpus 2 --arrive 0 --store-arrivals 0 --lp 1 --lp-lag 1500 --lp-every 250 --lp-pay 0.015 --anchor 0.1 --actor-wait 300"
+  ~/venvs/gpu/bin/python scripts/squirrel.py --run ../learn $A --lp-init $P/learn/ckpt_u76124.pt --ckpt $P/learn/learner.pt --device cuda:0 --learn-device cuda:0 > ../learn.log 2>&1 &
   p1=$!
   sleep 60
-  ~/venvs/gpu/bin/python scripts/squirrel.py --run ../twin $A --shuffle 1 --ckpt $P/twin/learner.pt --device cuda:1 --learn-device cuda:1 > ../twin.log 2>&1 &
+  ~/venvs/gpu/bin/python scripts/squirrel.py --run ../twin $A --lp-init $P/twin/ckpt_u74863.pt --shuffle 1 --ckpt $P/twin/learner.pt --device cuda:1 --learn-device cuda:1 > ../twin.log 2>&1 &
   p2=$!
   ~/venvs/gpu/bin/python scripts/squirrel_watch.py --out ../watch --arms learn=../learn,twin=../twin --ref learn_start=$P/learn/learner.pt,twin_start=$P/twin/learner.pt,learn_start2=$P/learn/learner.pt --envs 48 --minutes 8 --device cuda:2 --gpus 2 --seed 9001 --plan 1 --stick 0.75 --delay 30 --until ../TRAINED > ../watch.log 2>&1 &
   p3=$!
