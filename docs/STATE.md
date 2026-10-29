@@ -1,52 +1,54 @@
-# State (core, 2026-10-29): R192 no useful-player pass
+# State (core, 2026-10-29 morning): general drives tested; camera named as the exploit; Q3-progress-nocam running
 
-Read AGENTS.md and lab/QUESTION.md first. Q3 remains proposed; these are C0 instruments, not B1/H5 passes.
-No experiment is running. No learned policy has taken a star. No new checkpoint is promoted. All evidence/state remain.
+Read AGENTS.md and lab/QUESTION.md first. Q3 remains proposed; everything below is a C0 instrument, not a B1 pass.
+No learned policy has taken a star. No checkpoint is promoted. All evidence and learned state remain.
 
-## Owner request and evidence
+## The owner's request (10-29 ~02:00) and the answer being tested
 
-- Owner requests a complete, sample-efficient general learner, exact learning-signal tracing, short first windows and no
-  long buggy training. Supplied motor-preparation video is a research source, not a new rule or a discovered learning rule.
-- Biological synthesis updated in docs/BIOLOGICAL_LEARNING.md with primary motor-preparation/input-driven-control sources.
-  Preparation/null-space geometry describes execution; it does not supply plasticity, useful goals or causal action credit.
-- R189's prerequisite learner retained245 rows/1960 updates;21 rows positive. Successful prefixes teach the shared motor;
-  negative outcomes train a separate Q only. On real negative row790 every motor gradient is None.
-- Retained R190 audit:868 known frozen windows/64 positives; Q AUC actual0.6676 vs action-swapped0.6696;
-  action-advantage AUC0.49595. Final647/775 windows bypass Q. More Q influence or training is not supported by this audit.
-- Goal swaps change median motor stick TV0.00324 vs0.23066 for feature swaps; this diagnoses sensitivity only.
-  The judge's fixed visual reference is still absent from motor/Q inputs. Useful causal execution remains unestablished.
+- Request: a general super-learner that learns from its own experience with dense signals, no teacher or judge, no water
+  trap, that could reach the Chain Chomp star, bosses and other games; brain surgery each run; all GPUs; better Mario in
+  frozen play, not losses. Motor-preparation video supplied (docs/BIOLOGICAL_LEARNING.md covers it).
+- Answer under test: keep the only lineage that ever improved (R174-R177: world model, exact returns written back, critic,
+  self-imitation of decisions that beat it, practice by restarts) and replace its brittle scene-fade reward with general
+  self-sensed drives. Three candidate drives were measured on R177's own recorded play before any live run.
 
-## Repairs and frozen gameplay
+## Verdicts of 10-29 (details in docs/FAILED.md and lab/results.jsonl)
 
-- scripts/experience.py gives each adopted goal an identity. An accepted matching completion retires active execution;
-  revision checks reject plans/search prepared before completion. Old same-text goals cannot retire a later adoption.
-  The retained navigator acts while the next goal is prepared. --retire-completed 0 supplies the historical comparison.
-- R191 BR: initial frozen pair exposed pre-existing null judge replies poisoning future plan-memory formatting.
-  Remaining programs-on read stopped immediately. Raw unknown replies are retained; presentation now handles non-dict
-  evidence safely. Real failure records1280/1283 reach the planner with the fix and fail with old code.
-- R192 VN instrument: clean full rerun,8 bodies x5 game-minutes/arm, seed951029; frozen weights/no admissions.
-  Arms: retire/control/programs_on/legacy. Castle before first death3/2/3/6; painting1/0/1/5; course0/0/0/1; stars0 all.
-  Local completions10/719,9/777,8/703; coverage227/719,223/777,227/703. Retire-control rateCI[-.20,.225]/body-minute.
-  Water exits/hour exposed90.65/66.33/71.74/40.74; exposure15.223/18.995/15.053/5.892 water-minutes.
-  Retire-control water-rateCI[-44.24,109.72]. Higher recovery rate does not establish reaching farther.
-- Nine/five retirements in retire/programs_on, all stop same-goal execution at consumption; no reinstatement.
-  Only8 expected stale-job rejections, no null-memory/runtime failures. Full and selected weight hashes unchanged.
-  All4 gameplay sheets and14 retired clips inspected. Program-on1314 falsely calls an outdoor courtyard an indoor room;
-  raw8 remains; sensitivity7. No human correction is fed to the learner. Some exits disappear2-3s after attainment;
-  goal retirement arrives13.5-26.6s later. Fast attainment and reliable skill chaining remain absent.
-- R192 misses the registered useful-player/retention requirement. Small effects remain unresolved in this eight-body
-  pilot; it is not a powered learning negative. Paced lock-step is not H5. No new training run is justified or queued.
-  R191 meter21to24 before stopped extra arm; R192 meter24to29. No question or charter changed. Owner pushes commits.
+- R193 VN: a never-seen place frontier pays new views of known places (about 9 in 10 pays) and water more than time, even
+  with an efference gate on own camera presses and a width-pooled reafference place sense. Single views alias places here.
+- R195 VN: button contingency (executed A/B/Z vs none, against the observed future) fires on jumps, not on grabs, dialogs,
+  doors or pound landings (AUC 0.249); a world model credits its buttons only for effects it already predicts.
+- Learning progress offline (scripts/lp_audit.py, R177 ckpts u71737 -> u73936 on fresh rows, 8 ticks): water -0.00041,
+  grounds -0.00025, castle +0.00059, door +0.0014, interactions/dialogs +0.00126. Plain prediction error is highest in water.
+- R194 BR: lowering --old shrank the replay-ratio budget below the resumed lineage's online updates; learner idle.
+- R196 BR: with the old reward removed and progress not yet ready, the actor collapsed onto the camera in two minutes.
+- R197 VN: learning progress paid from update 0 (seeded old snapshot), written back as reward: frozen castle before death
+  35 -> 23 -> 10 of 48 and deaths 7 -> 33 -> 62 by about 18 minutes; camera rose to C_LEFT 0.43 in frozen play. The drive
+  is farmed through the camera indirectly: a turned view shows content the model then learns, and that learning pays.
+- Pattern across the record: every drive computed from the screen (RND, view clusters, place novelty, learning progress)
+  was farmed through the agent's own camera, its cheapest lever over its own pixels.
 
-## Retained states and exact evidence
+## Running: Q3-progress-nocam (launched 04:33, 90 live minutes)
 
-- Best baseline R177: runs/lab/Q3-squirrel-practice5/20261028-160825/learn/learner.pt; lab/baselines.json keeps it.
-- Unpromoted R189: runs/lab/Q3-experience-actuation/20261028-225904/learn/experience.pt plus .json/.words.pt.
-  All models, optimizers, replay, immutable birth, shuffled twin, snapshots, notebook and saves remain untouched.
-- R190: runs/lab/Q3-experience-frozen/20261028-232130; earlier failed frozen learning curve.
-- R191: runs/lab/Q3-experience-retire/20261029-023457; complete pair and censored programs-on evidence.
-- R192: runs/lab/Q3-experience-retire2/20261029-024439; read_result.py/read.json, gameplay.json and four sheets.
-  read.json matches first3000 ticks for legacy; its raw3001 ticks remain. The snapshot commits are retained in git.
-- Reviewer: runs/reviewer_20261029/experience/action_dependence.json; control_path_review.json;
-  retirement_plumbing.json; null_memory_replay.json; Q3-experience-retire2_20261029-024439/review_summary.json.
-  One builder and one independent reviewer; two review rounds per verdict; no toy learning test or new model training.
+- Same as R197 with the agent's camera buttons removed in both arms (couch/agent/squirrel.py nocam: acting, search,
+  imagination; reads too) and progress pay halved to 0.008. learn on cuda:0, twin on cuda:1, frozen reads on cuda:2.
+- Read: scratchpad fw.py prints play, learner, surgery and watch rows; runs/lab/Q3-progress-nocam/<ts>/watch/watch.jsonl.
+- Falsifier: castle before death more than 8 below the start read after minute 20, deaths above twice the start's, or no
+  course gain. After the run: `~/venvs/gpu/bin/python scripts/lp_geography.py <arm dir>` maps where progress paid.
+- If progress makes a better player without the camera: the general fix is a drive computed on a camera-invariant world
+  state (not a camera ban). If it still degrades the player: pixel learning progress itself is wrong for control.
+
+## Code added 10-29 (all flags off by default)
+
+- couch/agent/drives.py: Place2, place_loss2 (reafference positives), Gate, Look, Frontier (unused after R193).
+- couch/agent/squirrel.py: --lp, --lp-lag, --lp-every, --lp-pay, --lp-init, --anchor, --actor-wait, --no-camera;
+  lp_step (fresh-row targets, camera windows pay none, write-back positive only: a negative reward means death in Replay).
+- couch/agent/surgery.py live_credit: value by lag before own deaths and pays in the live replay (learner, every 5 min).
+- scripts: drives_audit.py, lp_audit.py, lp_geography.py, contingency_audit.py. Replay audits join telemetry one tick
+  earlier now (frame x[R] shows telemetry R-off-1; novelty_audit.py fixed too).
+
+## Retained states
+
+- Best baseline R177: runs/lab/Q3-squirrel-practice5/20261028-160825/learn/learner.pt (squirrel_practice_castle).
+- R197 weights and logs: runs/lab/Q3-progress-practice/20261029-035947 (stopped; not promoted).
+- Contingency audit: runs/contingency_audit_20261029. Drives audit: runs/lab/Q3-drives-audit/20261029-033304.
