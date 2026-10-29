@@ -1,52 +1,43 @@
-# State (core, 2026-10-29 07:35): the practice engine is live (Q3-practice2); depth failed offline; hindsight hands work
+# State (core, 2026-10-29 09:30): frontier practice with a stable habit (Q3-practice6) is live; the painting jump is the limit
 
-- Running since 07:24: Q3-practice2 (learn cuda:0, twin cuda:1, frozen reads cuda:2, 100 live minutes). Read with
-  `~/venvs/gpu/bin/python <scratchpad>/fw.py runs/lab/Q3-practice2/20261029-072419` (play, learner, surgery, watch rows) or
-  runs/lab/Q3-practice2/20261029-072419/watch/watch.jsonl. Graceful stop: touch <arm>/STOP (saves the replay).
-- Falsifier: frozen BoB entries before a first death, last four checkpoints pooled, below 12 of 192 (start read 0 of 48 without
-  camera buttons); castle forgetting; deaths up.
+- Running since 08:59: Q3-practice6, 100 live minutes (learn cuda:0, control cuda:1, frozen reads cuda:2). Read with
+  `~/venvs/gpu/bin/python <scratchpad>/verdict4.py runs/lab/Q3-practice6/20261029-085922/watch/watch.jsonl` and practice-time
+  entries with `<scratchpad>/practice_rate.py <arm dir>`. Graceful stop: touch <arm>/STOP (saves the replay).
+- Falsifier: frozen BoB entries before a first death, last four checkpoints pooled, below 12 of 192 (start 0 of 48 without camera
+  buttons); castle below 4 x start - 20; deaths up. Its stop rule allows no early stop for frozen-read numbers.
 
 Read AGENTS.md and lab/QUESTION.md first. Q3 remains proposed; everything below is a C0 instrument, not a B1 pass.
 No learned policy has taken a star. No checkpoint is promoted. All evidence and learned state remain.
 
-## The owner's request (10-29, again) and the answer being tested
+## The system under test (docs/PRACTICE.md explains it)
 
-- Request: a general super-learner that learns from its own experience with dense signals, no teacher or judge, not curiosity
-  alone, no HUD reader as the answer, no long buggy runs, all GPUs, surgery each run, a better Mario in frozen play.
-- Answer under test: the dense signal is practice. Every body always holds a goal from its lineage's own memory (a moment an
-  earlier life reached 3-30 s after a moment that looks like the body's view now, in the view cluster the fewest distinct lives
-  reached), follows that life's route by view-matched waypoints (0.05 per waypoint, 0.5 on arrival, own deaths -1), and its
-  hands learn by weighted hindsight on every fresh decision. No pay for scene changes, curiosity, depth or HUD counters.
-- Research (workflow wf_ff092dae-8c4, 4 agents): bumblebees do not bridge even one unrewarded step by credit alone (two-step box
-  unopened in 36-72 h, Nature 2024); their only unscaffolded multi-step solution composes separately learned pieces by planning
-  (Science, 2026-06); insects return to places by goal vectors labelled by their own motion (Bee-Nav, Nature 2026); the only
-  restore-free Go-Explore followed waypoints of its own earlier trajectory; competence progress resists the traps that
-  prediction progress fell into (MAGELLAN). Full output: the workflow journal.
+- Habit: R177's world model and actor, both frozen, act whenever no goal is set (the commute to the castle and the painting room).
+- Hands: a separate goal-conditioned copy of the actor, trained only by weighted hindsight on every fresh decision (no reward).
+- Practice engine (couch/agent/practice.py): goal memory of the lineage's own play (90k moments), goals only where few distinct
+  lives have been (gate at the 10th percentile of distinct lives per view cluster), routes of earlier lives followed by
+  view-matched waypoints, arrival checked by the agent itself. Control: hands trained on shuffled goals.
+- First reads: castle 38-40, painting room 29-31, BoB 0-1 of 48, deaths 0-1 (start 37/27/0, 7 deaths). Commute kept for the
+  first time today; the painting jump not yet learned (practice-time BoB entries 0-1 per 5-min window in both arms).
 
-## Verdicts of 10-29 morning (details in lab/results.jsonl)
+## Verdicts of 10-29 (R200-R212, details in lab/results.jsonl)
 
-- R200 VN: learned depth (10th-percentile time since power-on at which the lineage reached a state) is direction-blind in the
-  castle hub: the painting room reads shallower than the castle's back corridor (1.6 vs 2.1 min); water pays.
-- R201 VN: as a session ratchet the same depth is mostly a clock (grounds-only sessions pay 2.76 vs BoB sessions 3.33).
-- R202 BR, R203 PP: weighted hindsight on R177's own play gives the actor 0.64 nats of goal information at 8 ticks on fresh
-  decisions (shuffled-goal control 0.001, untrained -0.27); imagined following cannot be measured (imagined states read far).
-- View matching across lives on R177's play: nearest other-body frame at cosine 0.93 lies within 300 u 90 percent of the time
-  (castle 91 percent at a median 22 u, painting room 97 percent at 15 u, grounds 82 percent).
-- R204 NR: Q3-depth-practice never launched. R205 BR: Q3-practice (stopped at 13 min) rated grounds views rarest because outdoor
-  frames never repeat; castle 34 -> 20, water 0.43 -> 0.54. Fixed in Q3-practice2 (distinct lives per view cluster).
-- The painting room, R177's last checkpoint: 29 of 48 bodies reach it, about 8 walk the far wall past the painting, 4 jump in.
+- Depth drive: direction-blind and mostly a clock (R200, R201); never launched (R204).
+- Hindsight hands: 0.64 nats of goal information on fresh decisions (R203).
+- Practice everywhere teaches the moat (R205-R207). One shared actor network let hindsight cost the commute (R208). Frontier
+  practice showed first signs (painting room 32, BoB 4 of 48 at one checkpoint) before an early stop (R209). Gate too loose (R210).
+- A frozen actor on a training world model drifts (R211, R212): freeze the world model with the habit.
+- Measured limit (practice6's memory): from painting-room views the course is among the goal candidates in only 1-3 percent of
+  cases (few lives ever jumped in), and no rarity rule (fine or coarse clusters, a dissimilarity bonus) picks it more than 2 percent
+  of the time. The memory cannot make the agent practise a jump it has almost never made.
 
-## Code added 10-29 (all flags off by default)
+## Next (owner's decision on the thinker and its Codex cap; meter 29 percent of the week on 10-29 09:25)
 
-- couch/agent/practice.py: describe (pooled tokens, 768-d), Practice (goal memory, k-means view cells, distinct-life rarity,
-  route choice, view-matched waypoints, pays, prime from a replay, save/load).
-- couch/agent/squirrel.py: --hs weighted hindsight (Squirrel.hindsight), --dgoal descriptor goals through gproj, depth head
-  (phi, depth_loss), replay fields el/d/Gd with a death-cut depth return; scripts/squirrel.py: --practice, --practice-mem,
-  --hands-pre, --depth, --depth-pre; scripts/squirrel_watch.py --practice (arm reads with a frozen goal memory).
-- scripts/depth_audit.py, ratchet_audit.py, hands_wgcsl.py (offline instruments); couch/tests/test_squirrel.py plumbing checks.
+- Thinker as goal chooser: every few minutes it sees thumbnails of the agent's own frontier moments and the brief ("jump into a
+  painting to enter its world") and picks which one to practise; the hands and the engine do the rest; it never scores outcomes.
+- Squirrel-only alternative: object-directed exploration (approach and jump at the most salient object in view) to raise the
+  painting-jump discovery rate without language.
 
 ## Retained states
 
 - Best baseline R177: runs/lab/Q3-squirrel-practice5/20261028-160825/learn/learner.pt (squirrel_practice_castle).
-- Hindsight-trained actor: runs/lab/Q3-hands-wgcsl2/20261029-065624/actor_wgcsl.pt. Depth head values: runs/lab/Q3-depth-audit.
-- Q3-practice (stopped) weights, replays and goal memories: runs/lab/Q3-practice/20261029-070915.
+- Today's runs (weights, replays, goal memories): runs/lab/Q3-practice*/; hindsight actor runs/lab/Q3-hands-wgcsl2/.
