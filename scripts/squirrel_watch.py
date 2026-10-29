@@ -88,7 +88,8 @@ def main():
     time.sleep(a.delay)
     for kv in filter(None, a.ref.split(",")):
         name, ckpt = kv.split("=", 1)
-        read(a, name, ckpt, 0)
+        ckpt, _, mem = ckpt.partition("@")
+        read(a, name, ckpt, 0, mem=mem or None)
     arms = dict(kv.split("=", 1) for kv in filter(None, a.arms.split(",")))
     done = {k: set() for k in arms}
     while arms:
