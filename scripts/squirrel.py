@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("KMP_BLOCKTIME", "0")
+from couch.agent.drives import Frontier, Gate, Look
 from couch.agent.squirrel import NB, SCENE_C, STICK, WIN, Novelty, Stores, load, onehot, policy
 
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
@@ -318,7 +319,7 @@ def operate(agent, run, rng, tag):
 
 def knobs(a):
     return dict(seed=a.seed, shuffle=bool(a.shuffle), beta=a.beta, ratio=a.ratio, cap=a.cap, size=a.size, old=a.old, batch=a.batch, plan=a.plan, plan_h=a.plan_h, explore=a.explore,
-                contrast=a.contrast, contrast_mode=a.contrast_mode, goal_p=a.goal_p, kappa=a.kappa, mc=a.mc, sil=a.sil, stick=a.stick, lr=a.lr, plan_q=a.plan_q, plan_prior=a.plan_prior, plan_m=a.plan_m, place=a.place)
+                contrast=a.contrast, contrast_mode=a.contrast_mode, goal_p=a.goal_p, kappa=a.kappa, mc=a.mc, sil=a.sil, stick=a.stick, lr=a.lr, plan_q=a.plan_q, plan_prior=a.plan_prior, plan_m=a.plan_m, place=a.place, place_kind=a.place_kind)
 
 
 def stores_of(a):
@@ -403,23 +404,26 @@ def offline(agent, run, updates, log_every=200, every=2000, keep=False):
     operate(agent, run, rng, "offline end")
 
 
-def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None, marks=(), log_every=60.0, rt=False, goals=None, keep_min=0.0, pub=None, nov=None, arrive=True):
+def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None, marks=(), log_every=60.0, rt=False, goals=None, keep_min=0.0, pub=None, nov=None, arrive=True, fr=None, gate=None, look=None, bored=0):
     import collections
     run = Path(run)
     t = agent.steps
     off = (agent.replay.t - agent.steps) if agent.learn else 0
-    pend, pays = collections.deque(), Pays(run) if nov is not None else None
+    pend, pays = collections.deque(), Pays(run) if (nov is not None or fr is not None) else None
     if nov is not None:
         nov.refresh()
+    if fr is not None:
+        fr.refresh()
+    since = np.zeros(n, int)
     frames = env.step(pads(np.tile(np.array([12] + [0] * NB, np.uint8), (n, 1)), n))
     t_wall, t_log, last = time.time(), time.time(), {"t": t, "u": agent.updates, "time": time.time()}
     t_op, rng_op, t_keep = time.time(), np.random.default_rng(54321), time.time()
-    fresh = lambda: {"death": 0, "arrival": 0, "paid": 0, "unread": 0, "gameover": 0, "written": 0, "novel_written": 0, "late": 0, "press": np.zeros(NB), "ticks": 0, "lat": [], "age": [], "stick": np.zeros(STICK)}
+    fresh = lambda: {"death": 0, "arrival": 0, "paid": 0, "unread": 0, "gameover": 0, "bored": 0, "written": 0, "novel_written": 0, "late": 0, "look_ticks": 0, "press": np.zeros(NB), "ticks": 0, "lat": [], "age": [], "stick": np.zeros(STICK)}
     acc = fresh()
     while not stop(t, time.time() - t_wall):
         first = env.dones()
         tok, lives, dark, events = senses(t, frames, first)
-        restart = np.zeros(n, bool)
+        restart, why = np.zeros(n, bool), np.zeros(n, bool)
         for e in events:
             acc[e["kind"]] = acc.get(e["kind"], 0) + 1
             v = -1.0 if e["kind"] == "death" else 1.0 if e["kind"] == "arrival" and e.get("paid") and arrive else 0.0
@@ -454,9 +458,31 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
                         trace.event({"body": i_, "a": tick_, "b": tick_, "kind": "novel", "paid": True}, row_, v_)
             if pub is None and agent.learn and t % 600 == 0:
                 nov.refresh()
+        if fr is not None:
+            since = np.where(first, 0, since + 1)
+            _, info = fr.step(tok, gate.step(agent.prev, first, dark), live=~dark)
+            if info:
+                pays.add(t, info)
+                pend.extend((t + off, i, v_, t) for i, v_, _, _ in info)
+                since[[i for i, *_ in info]] = 0
+            while pend and pend[0][0] <= t + off - DELAY:
+                row_, i_, v_, tick_ = pend.popleft()
+                if agent.learn:
+                    ok = agent.replay.reward(row_, i_, v_)
+                    acc["novel_written" if ok else "late"] += 1
+                    if trace is not None and ok:
+                        trace.event({"body": i_, "a": tick_, "b": tick_, "kind": "frontier", "paid": True}, row_, v_)
+            if bored:
+                for i in np.flatnonzero(since > bored):
+                    restart[i], since[i], why[i] = True, 0, True
+                    acc["bored"] += 1
         if goals is not None:
             goals.tick(t, first, t + off)
         act = agent.act()
+        if look is not None:
+            act, on = look.apply(act, first)
+            agent.prev, agent.held = act.copy(), agent.held | on
+            acc["look_ticks"] += int(on.sum())
         if trace is not None:
             trace.tick(t, frames, act)
         if archive is not None:
@@ -465,7 +491,7 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
             env.restart(restart)
             with open(run / "events.jsonl", "a") as fh:
                 for i in np.flatnonzero(restart):
-                    fh.write(json.dumps({"kind": "reset", "env": int(i), "tick": int(t), "why": "game over (own sense)"}) + "\n")
+                    fh.write(json.dumps({"kind": "reset", "env": int(i), "tick": int(t), "why": "no new place for the boredom limit (own drive)" if why[i] else "game over (own sense)"}) + "\n")
         frames = env.step(pads(act, n))
         if telem is not None:
             telem.add(t, env.telem())
@@ -489,6 +515,8 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
                 agent.updates, agent.online, pub["mtime"] = sd["updates"], sd["online"], m
                 if nov is not None:
                     nov.refresh()
+                if fr is not None:
+                    fr.refresh()
         t += 1
         bh = t * n / 36000
         while marks and bh >= marks[0]:
@@ -498,7 +526,7 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
             p = acc["stick"] / max(acc["stick"].sum(), 1)
             row = {"tick": t, "minutes": (now - t_wall) / 60, "body_hours": round(bh, 4), "updates": agent.updates, "online_updates": agent.online,
                    "env_steps_per_s": round((t - last["t"]) * n / (now - last["time"]), 1), "updates_per_s": round((agent.updates - last["u"]) / (now - last["time"]), 2),
-                   **{k: acc[k] for k in ("death", "arrival", "paid", "unread", "gameover", "written", "late")}, "press": dict(zip(BUTTONS[:NB], (acc["press"] / max(acc["ticks"], 1)).round(4).tolist())),
+                   **{k: acc[k] for k in ("death", "arrival", "paid", "unread", "gameover", "bored", "written", "novel_written", "late", "look_ticks")}, "press": dict(zip(BUTTONS[:NB], (acc["press"] / max(acc["ticks"], 1)).round(4).tolist())),
                    "stick_entropy": round(float(-(p[p > 0] * np.log(p[p > 0])).sum()), 3), "lives": lives.tolist()}
             if rt and acc["lat"]:
                 row |= {"capture_to_pad_ms_p50": round(float(np.percentile(acc["lat"], 50)), 2), "capture_to_pad_ms_p99": round(float(np.percentile(acc["lat"], 99)), 2),
@@ -510,6 +538,8 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
             row |= {k: round(v, 4) for k, v in agent.plan_stats.items()}
             if nov is not None:
                 row["novelty"] = nov.report()
+            if fr is not None:
+                row["frontier"] = fr.report()
             if agent.learn and agent.online and pub is None:
                 row |= {k: round(v, 5) for k, v in agent.stats.items()} | {"action_effect_kl": effect(agent)}
             with open(run / "log.jsonl", "a") as fh:
@@ -524,13 +554,16 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
             t_keep = time.time()
         if (run / "STOP").exists():
             break
-    if nov is not None:
+    if nov is not None or fr is not None:
         while pend:
             row_, i_, v_, _ = pend.popleft()
             if agent.learn:
                 agent.replay.reward(row_, i_, v_)
         pays.flush()
+    if nov is not None:
         nov.save(run / "novelty.pt")
+    if fr is not None:
+        fr.save(run / "frontier.pt")
     return t
 
 
@@ -598,6 +631,13 @@ def main():
     ap.add_argument("--place", type=float, default=None, help="weight of the place sense's temporal loss in each update (0 = not trained)")
     ap.add_argument("--place-init", default="", help="load the place sense and its radius from this file (scripts/novelty_audit.py output)")
     ap.add_argument("--prime", type=int, default=0, help="before play, build the place memory (places and exposure) from the agent's own loaded replay, its life so far")
+    ap.add_argument("--place-kind", default=None, help="v2: the width-pooled place sense trained with reafference positives (couch/agent/drives.py)")
+    ap.add_argument("--frontier", type=float, default=0.0, help="the frontier drive: pay this for a place no body of the lineage has reached, only while the efference gate is open (0 = off)")
+    ap.add_argument("--gate-window", type=int, default=20, help="the gate stays shut this many ticks after any own camera press and at a life start")
+    ap.add_argument("--gate-move", type=int, default=10, help="the gate opens only if the stick was pushed on this many of the last --gate-window ticks")
+    ap.add_argument("--look", type=float, default=0.0, help="per-tick chance to start a look-around chunk (stick neutral, three camera taps; logged as held, never imitated)")
+    ap.add_argument("--bored", type=float, default=0.0, help="restart a body's game after this many game-minutes without a frontier pay (own drive; 0 = off)")
+    ap.add_argument("--frontier-cap", type=int, default=65536)
     a = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     torch.backends.cudnn.benchmark = True
@@ -648,6 +688,15 @@ def main():
         nov.load(run / "novelty.pt")
     elif nov is not None and a.prime and agent.replay is not None and agent.replay.t > 0:
         print(json.dumps({"prime": prime(nov, agent.replay)}), flush=True)
+    fr = gate = look = None
+    if a.frontier and not a.frozen:
+        fr, gate = Frontier(a.envs, agent, a.frontier, a.frontier_cap), Gate(a.envs, a.gate_window, a.gate_move)
+        if (run / "frontier.pt").exists() and a.resume:
+            fr.load(run / "frontier.pt")
+        elif a.prime and agent.replay is not None and agent.replay.t > 0:
+            t_p = time.time()
+            print(json.dumps({"prime": fr.prime(agent.replay) | {"seconds": round(time.time() - t_p, 1)}}), flush=True)
+        look = Look(a.envs, a.look, seed=a.seed) if a.look > 0 else None
     from couch.adapter.fleet import make
     from couch.adapter.sm64_rt import RtFleet
     gpus = tuple(int(g) for g in a.gpus.split(","))
@@ -673,7 +722,7 @@ def main():
     stop = lambda t, wall: bool((a.hours and (t - t0) * a.envs / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60))
     try:
         t = loop(env, agent, Senses(a.envs, dev), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt), goals=goals, keep_min=a.keep_min, log_every=a.log_every, pub=pub,
-                 nov=nov, arrive=bool(a.arrive))
+                 nov=nov, arrive=bool(a.arrive), fr=fr, gate=gate, look=look, bored=round(a.bored * 600))
     finally:
         if pub is not None:
             (run / "STOP_LEARN").touch()
