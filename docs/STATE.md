@@ -25,15 +25,18 @@ override. No learned policy has taken a star. The owner stopped the 10-28 work t
   into the moat (R170); a place-map + progress-critic navigator was unreliable (R171-R173, code removed); the new-scene sense
   was farmed between lobby and courtyard (R177, 1.6 paid castle arrivals per life); 2-s scene snapshots only narrowed it (R178).
 
-## The open problem for the next session (judgement, not a plan)
+## 10-28 night: a general place drive, and why it is not the answer (R179-R182)
 
-- A drive that pays progress inside a level from the agent's own senses in any game: on-screen counters (coins, stars, score,
-  ammo), health and damage, and an intrinsic term that needs no fades (learning progress, habituation of familiar states).
-  Today the star counter reader is false on all 554 own rises (R038) and there is no coin reader: those senses come first.
-- Precise acts (the painting jump; three pounds on the Chomp post) need a self-sensed outcome at the act's time scale (the
-  review's B0/B1). Direction inside a course (where a star is) needs a prior or a map: the thinker (Q3) or a learned map.
+- Built a place sense learned from own frame sequences (Place, temporal InfoNCE) and a frontier drive (Novelty: pay for a place
+  new to the session, habituated by exposure). The sense works (pays fall on new places 0.81 vs base 0.62; familiar areas
+  close over time). Every graded form failed its offline audit on R177's practice (R179-R181: the grounds out-pay the castle);
+  the never-seen form, run live, was farmed by the camera within 5 minutes (R182, stopped). Navigation layer only.
+- Owner (10-28 ~20:00): "novelty is not going to get the star either. think about chain chomp star ... other boss fights".
+  Judgement: stars are decided by effects of own acts on entities (post sinks, boss reels, enemy dies, coin vanishes), sensed
+  within a second; the agent has no sense of "I changed that thing" apart from the camera and its own body. That effect sense
+  is the gate (the review's B0): measure it on real play against evaluator action codes before building a learner on it.
 - Keep what worked: one continuing learner, practice with natural restarts, exact credit, the split learner, 48-body frozen
-  reads pooled over checkpoints, a real-time read before any claim, and the evaluator's level-after-fade check for farming.
+  reads pooled over checkpoints, a real-time read before any claim, offline audits of any new reward on recorded practice.
 
 ## Code (the tree at the end of 10-28)
 
