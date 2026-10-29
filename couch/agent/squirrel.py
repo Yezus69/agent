@@ -685,7 +685,7 @@ class Stores:
 
 class Squirrel(nn.Module):
     def __init__(self, n, device="cuda", seed=0, shuffle=False, beta=0.05, ratio=64, cap=600_000, size="S", batch=16, seq=64, horizon=15,
-                 gamma=GAMMA, lam=0.95, eta=3e-4, learn=True, warm=2048, old=0.5, contrast=1.0, goal_p=0.25, plan=32, plan_h=10, explore=0.2, kappa=0.05, mc=1.0, sil=1.0, stick=0.0, lr=1e-4, plan_q=0.0, plan_prior=0.02, plan_m=8, place=0.0, arrays=None, contrast_mode="legacy", imagine_hold=True, place_kind="v1", lp=0, lp_lag=2000, lp_every=250, lp_k=8, lp_pay=0.0, anchor=0.0, actor_wait=0, no_camera=0, depth=0.0, depth_q=0.1, hs=0.0, dgoal=0):
+                 gamma=GAMMA, lam=0.95, eta=3e-4, learn=True, warm=2048, old=0.5, contrast=1.0, goal_p=0.25, plan=32, plan_h=10, explore=0.2, kappa=0.05, mc=1.0, sil=1.0, stick=0.0, lr=1e-4, plan_q=0.0, plan_prior=0.02, plan_m=8, place=0.0, arrays=None, contrast_mode="legacy", imagine_hold=True, place_kind="v1", lp=0, lp_lag=2000, lp_every=250, lp_k=8, lp_pay=0.0, anchor=0.0, actor_wait=0, no_camera=0, depth=0.0, depth_q=0.1, hs=0.0, dgoal=0, hs_shuffle=0):
         super().__init__()
         torch.manual_seed(seed)
         z = SIZES[size]
@@ -715,7 +715,9 @@ class Squirrel(nn.Module):
         self.deep = mlp(F_, DBIN, z["units"], zero=True)
         self.depth, self.depth_q = float(depth), float(depth_q)
         self.gproj = nn.Linear(DESC, F_)
-        self.hs, self.dgoal = float(hs), int(dgoal)
+        self.hands = Head(F_, NA, z["units"])
+        self.hands.load_state_dict(self.actor.state_dict())
+        self.hs, self.dgoal, self.hs_shuffle = float(hs), int(dgoal), int(hs_shuffle)
         self._snaps, self._oldwm, self.lp_pay, self._lp_last = [], None, float(lp_pay), np.full(n, -1, np.int64)
         self.anchor, self.actor_wait, self._parent_actor, self._u0, self.no_camera = float(anchor), int(actor_wait), None, None, int(no_camera)
         self.place_kind = place_kind
@@ -744,13 +746,14 @@ class Squirrel(nn.Module):
 
     def make_opt(self):
         wm = [p for m in (self.enc, self.rssm, self.dec, self.rew, self.reach) for p in m.parameters()]
-        self.groups = {"wm": wm, "actor": list(self.actor.parameters()) + list(self.gproj.parameters()), "critic": list(self.critic.parameters()) + list(self.outcome.parameters()), "ens": list(self.ens.parameters()),
+        self.groups = {"wm": wm, "actor": list(self.actor.parameters()), "hands": list(self.hands.parameters()) + list(self.gproj.parameters()),
+                       "critic": list(self.critic.parameters()) + list(self.outcome.parameters()), "ens": list(self.ens.parameters()),
                        "place": list(self.place.parameters()), "lp": list(self.lp_head.parameters()), "deep": list(self.deep.parameters())}
-        self.opt = {"wm": torch.optim.Adam(wm, 1e-4, eps=1e-8), "actor": torch.optim.Adam(self.groups["actor"], self.lr, eps=1e-5),
+        self.opt = {"wm": torch.optim.Adam(wm, 1e-4, eps=1e-8), "actor": torch.optim.Adam(self.groups["actor"], self.lr, eps=1e-5), "hands": torch.optim.Adam(self.groups["hands"], 1e-4, eps=1e-5),
                     "critic": torch.optim.Adam(self.groups["critic"], self.lr, eps=1e-5), "ens": torch.optim.Adam(self.groups["ens"], 1e-4, eps=1e-8),
                     "place": torch.optim.Adam(self.groups["place"], 3e-4, eps=1e-8), "lp": torch.optim.Adam(self.groups["lp"], 3e-4, eps=1e-8),
                     "deep": torch.optim.Adam(self.groups["deep"], 3e-4, eps=1e-8)}
-        self.clip = {"wm": 1000.0, "actor": 100.0, "critic": 100.0, "ens": 100.0, "place": 100.0, "lp": 100.0, "deep": 100.0}
+        self.clip = {"wm": 1000.0, "actor": 100.0, "hands": 100.0, "critic": 100.0, "ens": 100.0, "place": 100.0, "lp": 100.0, "deep": 100.0}
 
     def fresh_heads(self, seed=0):
         torch.manual_seed(seed)
@@ -832,8 +835,9 @@ class Squirrel(nn.Module):
             adv = (self.dist(s, gl) - self.dist(s1, gl)).float() - 1.0
             w = torch.exp((adv / adv.abs().mean().clamp(min=0.1)).clamp(-3.0, 3.0)) * (0.98 ** k.float())
             w = w / w.mean()
-        g = self.gproj(describe(x[b, t + k]))
-        lp, _ = logp_ent(self.actor(s, g, torch.ones(len(b), device=self.dev)), did[b, t])
+        xb = x[b, t + k] if not self.hs_shuffle else x[torch.randint(B, (len(b),), device=self.dev), torch.randint(BURN, T, (len(b),), device=self.dev)]
+        g = self.gproj(describe(xb))
+        lp, _ = logp_ent(self.hands(s, g, torch.ones(len(b), device=self.dev)), did[b, t])
         loss = -(w * lp.float()).mean()
         return loss, {"hs_loss": float(loss.detach()), "hs_pairs": int(len(b)), "hs_adv": float(adv.mean())}
 
@@ -879,10 +883,14 @@ class Squirrel(nn.Module):
     @torch.no_grad()
     def act(self):
         f, g, m = torch.cat([self.h, self.z], -1), self.gfeat, self.gmask
-        if self.dgoal:
-            g = self.gproj(self.gdesc) * m[:, None]
         with self.amp():
-            a = self.nocam(sample(self.actor(f, g, m)))
+            if self.dgoal:
+                zero = torch.zeros_like(m)
+                logits = torch.where(m[:, None] > 0, self.hands(f, self.gproj(self.gdesc), m), self.actor(f, torch.zeros_like(f), zero))
+                g, m = torch.zeros_like(f), zero
+            else:
+                logits = self.actor(f, g, m)
+            a = self.nocam(sample(logits))
             if self.plan > 1:
                 a = self.search(a, f, g, m)
         a = a.cpu().numpy().astype(np.uint8)
@@ -1123,12 +1131,12 @@ class Squirrel(nn.Module):
         okA = ~f[:, 1:]
         okA[:, :BURN] = False
         okA = okA & fresh
-        extra = None
         if self.hs:
             with self.amp():
                 hl, hst = self.hindsight(feat, x, did, okA, boundary)
-            extra, pstats = self.hs * hl, pstats | hst
-        ac = self.ac_step(feat.flatten(0, 1), gfeat.flatten(0, 1), gm.flatten(), log, real=(feat, torch.nan_to_num(G), ok, okA, did, v_slow), previous=previous.flatten(0, 1), extra=extra)
+            if hst:
+                pstats = pstats | hst | {"g_hands": float(self.step_opt("hands", self.hs * hl))}
+        ac = self.ac_step(feat.flatten(0, 1), gfeat.flatten(0, 1), gm.flatten(), log, real=(feat, torch.nan_to_num(G), ok, okA, did, v_slow), previous=previous.flatten(0, 1))
         with torch.no_grad():
             for s, c in zip(self.slow.parameters(), self.critic.parameters()):
                 s.mul_(0.98).add_(c, alpha=0.02)
@@ -1376,7 +1384,7 @@ class Squirrel(nn.Module):
                 "rng": self.rng.bit_generator.state, "arng": self.arng.bit_generator.state, "gen": self.gen.get_state(), "torch": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
                 "cfg": {"n": self.n, "shuffle": self.shuffle, "beta": self.beta, "ratio": self.ratio, "size": self.size, "B": self.B, "T": self.T, "Hz": self.Hz, "old": self.old,
                         "gamma": self.gamma, "lam": self.lam, "eta": self.eta, "warm": self.warm, "contrast": self.contrast_w, "contrast_mode": self.contrast_mode, "goal_p": self.goal_p, "plan": self.plan,
-                        "plan_h": self.plan_h, "explore": self.explore, "kappa": self.kappa, "mc": self.mc, "sil": self.sil, "stick": self.stick, "lr": self.lr, "plan_q": self.plan_q, "plan_prior": self.plan_prior, "plan_m": self.plan_m, "place": self.place_w, "place_kind": self.place_kind, "lp": self.lp, "lp_lag": self.lp_lag, "lp_every": self.lp_every, "lp_k": self.lp_k, "lp_pay": self.lp_pay, "anchor": self.anchor, "actor_wait": self.actor_wait, "no_camera": self.no_camera, "imagine_hold": self.imagine_hold, "depth": self.depth, "depth_q": self.depth_q, "hs": self.hs, "dgoal": self.dgoal, "cap": None if self.replay is None else self.replay.c * self.n},
+                        "plan_h": self.plan_h, "explore": self.explore, "kappa": self.kappa, "mc": self.mc, "sil": self.sil, "stick": self.stick, "lr": self.lr, "plan_q": self.plan_q, "plan_prior": self.plan_prior, "plan_m": self.plan_m, "place": self.place_w, "place_kind": self.place_kind, "lp": self.lp, "lp_lag": self.lp_lag, "lp_every": self.lp_every, "lp_k": self.lp_k, "lp_pay": self.lp_pay, "anchor": self.anchor, "actor_wait": self.actor_wait, "no_camera": self.no_camera, "imagine_hold": self.imagine_hold, "depth": self.depth, "depth_q": self.depth_q, "hs": self.hs, "dgoal": self.dgoal, "hs_shuffle": self.hs_shuffle, "cap": None if self.replay is None else self.replay.c * self.n},
                 "replay_t": None if self.replay is None else self.replay.t}
 
     def save(self, path, replay=False, replay_reference=None):
@@ -1394,6 +1402,8 @@ class Squirrel(nn.Module):
         s = torch.load(path, map_location=self.dev, weights_only=False)
         sd, legacy = adapt(s["model"], self.state_dict())
         self.load_state_dict(sd)
+        if not any(k.startswith("hands.") for k in s["model"]):
+            self.hands.load_state_dict(self.actor.state_dict())
         if opt and self.learn and not legacy:
             pk = s.get("cfg", {}).get("place_kind", "v1")
             for k, o in self.opt.items():
@@ -1440,13 +1450,13 @@ def adapt(sd, ref):
     for k in ref:
         if k not in out:
             out[k] = ref[k]
-            legacy = legacy or not k.startswith(("place.", "place_rho", "lp_head.", "lp_std", "deep.", "dbins", "gproj."))
+            legacy = legacy or not k.startswith(("place.", "place_rho", "lp_head.", "lp_std", "deep.", "dbins", "gproj.", "hands."))
     return out, legacy
 
 
 def load(path, n, device="cuda", learn=True, replay=True, **kw):
     cfg = torch.load(path, map_location="cpu", weights_only=False)["cfg"] if path and Path(path).exists() else {}
-    keep = {k: cfg[k] for k in ("beta", "size", "shuffle", "contrast", "contrast_mode", "goal_p", "plan", "plan_h", "explore", "kappa", "mc", "sil", "stick", "lr", "plan_q", "plan_prior", "plan_m", "place", "place_kind", "lp", "lp_lag", "lp_every", "lp_k", "lp_pay", "anchor", "actor_wait", "no_camera", "imagine_hold", "gamma", "lam", "eta", "warm", "old", "ratio", "cap", "depth", "depth_q", "hs", "dgoal") if cfg.get(k) is not None}
+    keep = {k: cfg[k] for k in ("beta", "size", "shuffle", "contrast", "contrast_mode", "goal_p", "plan", "plan_h", "explore", "kappa", "mc", "sil", "stick", "lr", "plan_q", "plan_prior", "plan_m", "place", "place_kind", "lp", "lp_lag", "lp_every", "lp_k", "lp_pay", "anchor", "actor_wait", "no_camera", "imagine_hold", "gamma", "lam", "eta", "warm", "old", "ratio", "cap", "depth", "depth_q", "hs", "dgoal", "hs_shuffle") if cfg.get(k) is not None}
     keep.update({new: cfg[old] for old, new in (("B", "batch"), ("T", "seq"), ("Hz", "horizon")) if old in cfg})
     agent = Squirrel(n, device, learn=learn, **(keep | {k: v for k, v in kw.items() if v is not None}))
     if path and Path(path).exists():

@@ -324,13 +324,11 @@ def operate(agent, run, rng, tag):
 def knobs(a):
     return dict(seed=a.seed, shuffle=bool(a.shuffle), beta=a.beta, ratio=a.ratio, cap=a.cap, size=a.size, old=a.old, batch=a.batch, plan=a.plan, plan_h=a.plan_h, explore=a.explore,
                 contrast=a.contrast, contrast_mode=a.contrast_mode, goal_p=a.goal_p, kappa=a.kappa, mc=a.mc, sil=a.sil, stick=a.stick, lr=a.lr, plan_q=a.plan_q, plan_prior=a.plan_prior, plan_m=a.plan_m, place=a.place, place_kind=a.place_kind, lp=a.lp, lp_lag=a.lp_lag, lp_every=a.lp_every, lp_pay=a.lp_pay, anchor=a.anchor, actor_wait=a.actor_wait, no_camera=a.no_camera,
-                depth=a.depth, depth_q=a.depth_q, hs=a.hs, dgoal=a.practice or None)
+                depth=a.depth, depth_q=a.depth_q, hs=a.hs, dgoal=a.practice or None, hs_shuffle=a.hs_shuffle)
 
 
-def hands_pre(agent, run, updates, B=32, T=64, log_every=100, keep=1.0):
-    import copy
+def hands_pre(agent, run, updates, B=32, T=64, log_every=100):
     t0, rng = time.time(), np.random.default_rng(778)
-    ref = copy.deepcopy(agent.actor).requires_grad_(False)
     hs = agent.hs or 1.0
     for u in range(updates):
         x, a, _, f, _, h, _, dead = agent.replay.sample(rng, B, T)
@@ -339,18 +337,13 @@ def hands_pre(agent, run, updates, B=32, T=64, log_every=100, keep=1.0):
         with torch.no_grad(), agent.amp():
             hh, zz, _, _ = agent.observe_seq(xt, onehot(at), ft)
         feat = torch.cat([hh, zz], -1).float()
-        did = at.float()[:, 1:]
         okA = ~ft[:, 1:] & ~torch.as_tensor(h, device=agent.dev)[:, 1:]
         okA[:, :8] = False
         with agent.amp():
-            hl, st = agent.hindsight(feat, xt, did, okA, ft | torch.as_tensor(dead, device=agent.dev))
-            fe, g0, m0 = feat[:, :-1], torch.zeros_like(feat[:, :-1]), torch.zeros(feat.shape[0], feat.shape[1] - 1, device=agent.dev)
-            pp, bp = policy(ref(fe, g0, m0))
-            pc, bc = policy(agent.actor(fe, g0, m0))
-            kls = ((pp * (pp.log() - pc.log())).sum(-1) + (bp * (bp.log() - bc.log()) + (1 - bp) * ((1 - bp).log() - (1 - bc).log())).sum(-1)).mean()
-        g = agent.step_opt("actor", hs * hl + keep * kls)
+            hl, st = agent.hindsight(feat, xt, at.float()[:, 1:], okA, ft | torch.as_tensor(dead, device=agent.dev))
+        g = agent.step_opt("hands", hs * hl)
         if (u + 1) % log_every == 0:
-            row = {"phase": "hands_pre", "update": u + 1, "minutes": round((time.time() - t0) / 60, 2), "g_actor": round(float(g), 4), "kl_no_goal": round(float(kls.detach()), 5)} | {k: round(v, 5) for k, v in st.items()}
+            row = {"phase": "hands_pre", "update": u + 1, "minutes": round((time.time() - t0) / 60, 2), "g_hands": round(float(g), 4)} | {k: round(v, 5) for k, v in st.items()}
             with open(Path(run) / "log.jsonl", "a") as fh:
                 fh.write(json.dumps(row) + "\n")
             print(json.dumps(row), flush=True)
@@ -787,7 +780,8 @@ def main():
     ap.add_argument("--practice-gate", type=float, default=0.0, help="practise only where the view's cluster was reached by no more distinct lives than this quantile of the memory (0 = everywhere); elsewhere the body acts without a goal")
     ap.add_argument("--practice-far", type=int, default=300, help="ticks after a matched remembered moment within which its life's goal may lie")
     ap.add_argument("--hs", type=float, default=None, help="weight of weighted hindsight imitation in the actor: every fresh remembered decision is imitated toward the view the same life reached 1-48 ticks later, weighted by how much it closed the reach distance")
-    ap.add_argument("--hands-pre", type=int, default=0, help="before play, train the actor's goal pathway this many updates by weighted hindsight on the loaded replay (goal-free choices held to the starting actor)")
+    ap.add_argument("--hands-pre", type=int, default=0, help="before play, train the hands (a goal-conditioned copy of the actor, used only while a goal is set) this many updates by weighted hindsight on the loaded replay")
+    ap.add_argument("--hs-shuffle", type=int, default=None, help="1: the control - the hands learn from goals drawn from random other rows instead of the same life's future")
     a = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     torch.backends.cudnn.benchmark = True

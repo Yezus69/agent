@@ -8,7 +8,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from couch.agent import squirrel as sq
-from couch.agent.squirrel import GRID, K, NB, Replay, Squirrel
+from couch.agent.squirrel import GRID, K, NB, STICK, Replay, Squirrel
 
 DEV = "cuda:0" if torch.cuda.is_available() else "cpu"
 
@@ -406,7 +406,7 @@ def test_split_learner_trains_on_the_shared_replay_and_play_loads_its_weights(tm
     cfg = dict(learn_device=DEV, run=str(run), envs=n, old=0.0, stores="", labels="", focus=0.25, shuffle=0, seed=7, pub_every=1.0, log_every=1.0, keep_min=0.05,
                beta=0.01, ratio=64.0, cap=90000, size="S", batch=8, plan=1, plan_h=10, explore=0.2, contrast=1.0, goal_p=0.25, kappa=0.05, mc=1.0, sil=1.0, stick=0.75,
                lr=1e-4, plan_q=0.0, plan_prior=0.02, plan_m=8, place=1.0, place_init="", store_arrivals=0, contrast_mode=None, place_kind=None, lp=None, lp_lag=None,
-               lp_every=None, lp_pay=None, anchor=None, actor_wait=None, no_camera=None, depth=1.0, depth_q=0.1, lp_init="", hs=None, practice=0)
+               lp_every=None, lp_pay=None, anchor=None, actor_wait=None, no_camera=None, depth=1.0, depth_q=0.1, lp_init="", hs=None, practice=0, hs_shuffle=None)
     ag = sq.load(str(src), n, DEV, learn=True, **drv.knobs(argparse.Namespace(**cfg)))
     w0 = {k: v.clone() for k, v in ag.actor.state_dict().items()}
     arrays = ag.replay.share()
@@ -556,3 +556,27 @@ def test_practice_gate_leaves_common_places_to_the_habit_and_round_trips(tmp_pat
     p2 = Practice(1, DEV, cap=256, learn=False)
     p2.load(tmp_path / "g.pt")
     assert p2.gate_q == 0.05 and p2.gate_v == pr.gate_v and torch.allclose(p2.cent, pr.cent)
+
+
+def test_hindsight_trains_only_the_hands_and_the_habit_acts_without_a_goal():
+    ag = Squirrel(4, DEV, seed=3, cap=2000, warm=10 ** 9, hs=1.0, dgoal=1, goal_p=0.0, batch=4, seq=64, actor_wait=10 ** 9, plan=1)
+    rng = np.random.default_rng(0)
+    for t in range(300):
+        ag.replay.add(rng.integers(-50, 50, (4, *GRID, K), dtype=np.int8), np.c_[rng.integers(0, 25, (4, 1)), rng.integers(0, 2, (4, NB))].astype(np.uint8), np.zeros(4, np.float32), np.full(4, t == 0))
+    a0 = {k: v.clone() for k, v in ag.actor.state_dict().items()}
+    h0 = {k: v.clone() for k, v in ag.hands.state_dict().items()}
+    for _ in range(3):
+        ag.train_step(ag.replay.sample(ag.rng, 4, 64))
+    assert all(torch.equal(v, ag.actor.state_dict()[k]) for k, v in a0.items())
+    assert any(not torch.equal(v, ag.hands.state_dict()[k]) for k, v in h0.items()) and ag.stats["hs_pairs"] > 0
+    ag.reset()
+    ag.prev[:] = 0
+    with torch.no_grad():
+        ag.hands.net[-1].bias.zero_()
+        ag.hands.net[-1].weight.zero_()
+        ag.hands.net[-1].bias[STICK + 1] = 20.0
+        ag.actor.net[-1].bias[STICK + 1] = -20.0
+    ag.stick = 0.0
+    ag.set_goal_desc(torch.zeros(4, 768, device=DEV), np.array([1, 1, 0, 0]))
+    a = ag.act()
+    assert a[:2, 2].all() and not a[2:, 2].any()
