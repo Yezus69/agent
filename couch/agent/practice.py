@@ -16,10 +16,11 @@ def describe(tok):
 
 
 class Practice:
-    def __init__(self, n, device, cap=90000, every=10, tau_loc=0.93, tau_wp=0.88, tau_goal=0.93, tau_den=0.93, spacing=20, near=30, far=300,
+    def __init__(self, n, device, cap=90000, every=10, tau_loc=0.93, tau_wp=0.88, tau_goal=0.93, cells=2048, spacing=20, near=30, far=300,
                  window=3, lost=150, explore=100, w_wp=0.05, w_goal=0.5, learn=True, seed=0, refresh=1200, cands=64, temp=0.5):
         self.n, self.dev, self.cap, self.every, self.learn = n, torch.device(device), int(cap), int(every), bool(learn)
-        self.tau_loc, self.tau_wp, self.tau_goal, self.tau_den = tau_loc, tau_wp, tau_goal, tau_den
+        self.tau_loc, self.tau_wp, self.tau_goal, self.K = tau_loc, tau_wp, tau_goal, int(cells)
+        self.cent, self.nl, self.seen, self.cell = None, None, set(), np.zeros(self.cap, np.int64)
         self.spacing, self.near, self.far, self.window, self.lost_t, self.explore_t = spacing, near, far, window, lost, explore
         self.w_wp, self.w_goal, self.refresh_t, self.cands, self.temp = w_wp, w_goal, refresh, cands, temp
         self.D = torch.zeros(self.cap, DESC, dtype=torch.float16, device=self.dev)
@@ -54,20 +55,39 @@ class Practice:
                 if not q:
                     self.index.pop(int(self.life[j]), None)
             self.D[j], self.row[j], self.body[j], self.life[j], self.tick[j] = d[i].half(), -1 if rows is None else rows, i, self.cur_life[i], t
-            self.dens[j] = 1.0
+            if self.cent is not None:
+                c = int((self.cent @ d[i].float()).argmax())
+                if (c, int(self.cur_life[i])) not in self.seen:
+                    self.seen.add((c, int(self.cur_life[i])))
+                    self.nl[c] += 1
+                self.cell[j], self.dens[j] = c, self.nl[c]
+            else:
+                self.dens[j] = 1.0
             self.index[int(self.cur_life[i])].append(j)
             self.ptr, self.N = (self.ptr + 1) % self.cap, min(self.cap, self.N + 1)
             self.stats["pushed"] += 1
 
     @torch.no_grad()
-    def refresh(self, chunk=4096):
+    def refresh(self, iters=4, chunk=16384):
         if self.N == 0:
             return
-        M = self.D[:self.N]
-        out = torch.zeros(self.N, device=self.dev)
-        for s in range(0, self.N, chunk):
-            out[s:s + chunk] = ((M[s:s + chunk] @ M.T) >= self.tau_den).float().sum(1)
-        self.dens[:self.N] = out.cpu().numpy()
+        M = self.D[:self.N].float()
+        K = min(self.K, self.N)
+        if self.cent is None or len(self.cent) != K:
+            self.cent = M[torch.as_tensor(self.rng.choice(self.N, K, replace=False), device=self.dev)].clone()
+
+        def assign():
+            return torch.cat([(M[s:s + chunk] @ self.cent.T).argmax(1) for s in range(0, self.N, chunk)])
+        for _ in range(iters):
+            a = assign()
+            sums = torch.zeros_like(self.cent).index_add_(0, a, M)
+            n = torch.bincount(a, minlength=K).float()
+            self.cent = torch.where(n[:, None] > 0, F.normalize(sums, dim=-1), self.cent)
+        self.cell[:self.N] = assign().cpu().numpy()
+        pairs = np.unique(np.stack([self.cell[:self.N], self.life[:self.N]]), axis=1)
+        self.nl = np.bincount(pairs[0], minlength=K).astype(np.float32)
+        self.seen = set(zip(pairs[0].tolist(), pairs[1].tolist()))
+        self.dens[:self.N] = self.nl[self.cell[:self.N]]
 
     @torch.no_grad()
     def choose(self, i, d, t):
