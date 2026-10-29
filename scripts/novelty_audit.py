@@ -17,7 +17,8 @@ from couch.agent.surgery import place_quality
 from ladder import stage
 from landings import telemetry
 
-CLEAN = ROOT / "runs/s5/learner/CLEAN_STORES.json"
+MAIN = Path("/home/yezus/agent")
+CLEAN = MAIN / "runs/s5/learner/CLEAN_STORES.json"
 ZONES = ("grounds", "door", "castle", "painting room", "BoB", "lawn", "other")
 
 
@@ -33,7 +34,7 @@ def log(run, row):
 
 
 def pretrain(a, run, dev):
-    stores = Stores([str(ROOT / s["store"]) for s in json.load(open(CLEAN))["clean"]], Path(a.labels), log=lambda s: None, focus=0.0, arrivals=False, seed=a.seed)
+    stores = Stores([str(MAIN / s["store"]) for s in json.load(open(CLEAN))["clean"]], Path(a.labels), log=lambda s: None, focus=0.0, arrivals=False, seed=a.seed)
     stores.start(a.seed, 64, workers=12)
     torch.manual_seed(a.seed)
     place = Place().to(dev)
