@@ -37,11 +37,17 @@ def main():
     lp = np.where((rr > 0) & (rr < 0.05), rr, 0.0)
     third = np.minimum(2, 3 * (rows - rows[0]) // max(1, len(rows)))[:, None] * np.ones((1, n), int)
     out = {"rows": int(len(rows)), "bodies": int(n), "lp_rows": int((lp > 0).sum()), "lp_sum": round(float(lp.sum()), 3), "zones": {}}
-    for name, m in {zn: zone == j for j, zn in enumerate(ZONES)} | {"water": water, "dry": valid & ~water, "object_dialog": obj, "all": valid}.items():
+    for name, m in ({zn: zone == j for j, zn in enumerate(ZONES)} | {"water": water, "dry": valid & ~water, "object_dialog": obj, "all": valid}).items():
         out["zones"][name] = {"tick_share": round(float(m.sum() / max(valid.sum(), 1)), 4), "lp_per_1000_ticks": round(1000 * float(lp[m].sum()) / max(int(m.sum()), 1), 4),
                               "by_third": [round(1000 * float(lp[m & (third == k)].sum()) / max(int((m & (third == k)).sum()), 1), 4) for k in range(3)]}
     cam = aa[..., 4:8].any(-1) & valid
     out["camera_tick_lp_per_1000"] = round(1000 * float(lp[cam].sum()) / max(int(cam.sum()), 1), 4)
+    dead = rr <= -0.5
+    near = np.zeros_like(dead)
+    for k in range(0, 51):
+        near[:len(near) - k] |= dead[k:]
+    out["before_death_50_ticks"] = {"tick_share": round(float(near.mean()), 4), "lp_per_1000_ticks": round(1000 * float(lp[near].sum()) / max(int(near.sum()), 1), 4),
+                                    "elsewhere_lp_per_1000_ticks": round(1000 * float(lp[~near].sum()) / max(int((~near).sum()), 1), 4), "deaths": int(dead.sum())}
     print(json.dumps(out))
 
 

@@ -1,4 +1,12 @@
-# State (core, 2026-10-29 morning): general drives tested; camera named as the exploit; Q3-progress-nocam running
+# State (core, 2026-10-29 05:15): curiosity-type drives hijacked live (R193-R198); nothing running
+
+- R198 VN (latest): with the camera removed, learning progress still made the lineage worse (castle 37 -> 18 -> 11 of 48,
+  drownings 6 -> 33 -> 43); its written-back pay moved into the water over the run (water 1.37 -> 4.76 vs land 1.47 -> 2.74
+  per 1000 ticks), highest just before drownings. The camera was not R197's main cause: the drive builds its own trap.
+- Conclusion for the next session: novelty, contingency and learning progress are exploration bonuses; as the only positive
+  drive each is hijacked within 15-20 minutes. A task-relevant valuation must anchor the learner (the brief's goal judged by
+  the thinker on own clips and distilled into a fast critic, or the game's own progress markers), with curiosity small and
+  gated by learned survival risk. Q3-progress-nocam's saved replays (learn and twin) hold the progress write-backs.
 
 Read AGENTS.md and lab/QUESTION.md first. Q3 remains proposed; everything below is a C0 instrument, not a B1 pass.
 No learned policy has taken a star. No checkpoint is promoted. All evidence and learned state remain.
@@ -28,7 +36,7 @@ No learned policy has taken a star. No checkpoint is promoted. All evidence and 
 - Pattern across the record: every drive computed from the screen (RND, view clusters, place novelty, learning progress)
   was farmed through the agent's own camera, its cheapest lever over its own pixels.
 
-## Running: Q3-progress-nocam (launched 04:33, 90 live minutes)
+## Stopped 04:57: Q3-progress-nocam (R198)
 
 - Same as R197 with the agent's camera buttons removed in both arms (couch/agent/squirrel.py nocam: acting, search,
   imagination; reads too) and progress pay halved to 0.008. learn on cuda:0, twin on cuda:1, frozen reads on cuda:2.
