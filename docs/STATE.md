@@ -14,8 +14,7 @@ override. No learned policy has taken a star. Nothing is running. All baseline w
   boundaries exclude invalid hindsight goals. First32 actual input sequences independently reconstructed;94 finite gradients.
 - R183 additionally discarded all successful live replay. R185 retains half live/half old replay and parent settings/optimizers;
   three complete arms each made200 updates in52.1s. Load now preserves saved batch/horizon/config and sticky RNG.
-- Checkpoints explicitly reference unchanged parent replay, retaining resumability without copying17GB per checkpoint.
-  Failed watcher retries preserve their evidence. Integration mutation checks: runs/reviewer_20261029/integration_review.json.
+- Checkpoints reference parent replay; failed retries keep evidence. Checks: runs/reviewer_20261029/integration_review.json.
 - R183/R184 remain negatives: action-conditioned future-target score leaks pads; visual prediction gains accompanied worse
   gameplay. The opt-in visual loss and replay/death-credit repairs remain, with all original evidence and weights preserved.
 - Owner challenged the priority: "why are you wasting time and not working on hard and core problem". Acknowledged the
@@ -75,7 +74,6 @@ override. No learned policy has taken a star. Nothing is running. All baseline w
 - D028/D030 (owner): no toy examples; learning is judged only on SM64; now in AGENTS.md ("How progress is measured").
   D029: the owner deleted runs/s3, rl, vrl, audit23 and five old replays (1.3 TB free).
 - Each live run saves about 17 GB of replay per arm (learner_replay.npz); delete only with the owner's override naming paths.
-
 ## Lessons
 
 - Check every reward for farming with the evaluator's levels after each fade before trusting a practice rate.
