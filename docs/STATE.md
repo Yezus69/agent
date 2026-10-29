@@ -1,7 +1,26 @@
-# State (core, 2026-10-28 evening): handoff for the next session
+# State (core, 2026-10-28): R184, no better player from the latest continuation
 
 Read AGENTS.md and lab/QUESTION.md first. Q3 (thinker on) is still proposed, so only instrument cards run without the owner's
-override. No learned policy has taken a star. The owner stopped the 10-28 work to have the repo ready for a fresh attack.
+override. No learned policy has taken a star. Nothing is running. All baseline weights and experiment evidence remain.
+
+## This session: real-data surgery and frozen gameplay (R183-R184)
+
+- R183 VN instrument: old own-command accuracy is not a sufficient action-effect measure. On 384 real held windows it is
+  0.849/0.669 at 0.8/2 s, and still 0.727/0.542 with future images clamped (top-1 chance 0.2). Its posterior target includes
+  future pads; changing only those pads changes target KL by 1.94/2.06. Some decoded motion information exists; not all is fake.
+- Added an opt-in visual target loss using actual frozen DINO tokens, open-loop factual prediction and alternative pad ranking
+  with shared rollout noise. Masked-action inference is exactly top-1 chance on real clips. Legacy score is labelled in surgery.
+- Three complete learners continued R177 for 200 updates each (~33 training seconds each, all three GPUs), with old optimizers.
+  Visual factual error fell 11.0%/16.3%, but pairwise rank gain at 0.8 s was 0.0273, below the registered 0.03; 2 s gain 0.0781.
+  Source: runs/lab/Q3-visual-credit/20261028-203632. This gate failed; no further training, no promoted weights.
+- R184 VN: frozen new-seed lock-step reads, 32 bodies x 6 game-minutes/arm. Castle before first death parent24, visual14,
+  shuffled15; painting room16/6/9; course0 and stars0 all. Both continuations regressed; cause is not isolated to the new loss.
+  All three sheets inspected. Source: runs/lab/Q3-visual-retention/20261028-204133. Not H5 or a learning-speed result.
+- Repairs retained: delayed death retracts already-propagated later-life credit; replay saves/rebuilds prioritized event history;
+  unwritten replay rows/windows are rejected. Independent real-event checks: runs/reviewer_20261028/patch_review.json.
+- Still broken: squirrel's RT observer consumes requested pads, bypassing native actual intervals repaired in R090/R106.
+  The successful driver has no thinker, disables search/goals in its cards, and no positive within-course interaction signal.
+  The requested full super-learner remains unbuilt. Visual loss is explicit opt-in; existing default training mode stays legacy.
 
 ## The owner's verdict (10-28, 18:20)
 
@@ -57,8 +76,5 @@ override. No learned policy has taken a star. The owner stopped the 10-28 work t
 
 ## Lessons
 
-- Give practice 60-90 minutes before judging it; two practice cards were stopped at 15-20 minutes, just before lift-off.
 - Check every reward for farming with the evaluator's levels after each fade before trusting a practice rate.
 - Never add a Q head trained only on taken actions to an action score (R172); argmax controllers stall in dialogs (R173).
-- One 48-body read moves 1-3 bodies by chance at low rates; pool checkpoints. Card YAML breaks on ": " inside a line.
-- Throughput: about 600 env steps/s and 3 updates/s per arm (DINOv3 and the learner share each 4090).
