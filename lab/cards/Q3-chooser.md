@@ -17,7 +17,7 @@ max_hours: 2
 stop: The cap (100 live minutes); earlier only for a crash, NaN losses, an idle learner, no goals set in the first 10 minutes, a Codex meter at the cap, or a constraint breach. Frozen-read numbers before the planned read are not a stop reason.
 arms:
   - name: learn
-    what: Q3-practice6's learn arm (R177 world model and actor frozen as the habit, separate hindsight hands, frontier gate at the 10th percentile) plus the thinker goal chooser (gpt-6.1-terra, medium effort, one call every 180 s for the whole arm, weekly cap 40 percent)
+    what: Q3-practice6's learn arm (R177 world model and actor frozen as the habit, separate hindsight hands, frontier gate at the 10th percentile) plus the thinker goal chooser (gpt-6.1-terra, medium effort, one call every 180 s for the whole arm, weekly cap 40 percent); both arms allow routes up to 90 s (practice6 30 s), since from the painting room only lives that walked to the far wall and jumped reach the course
   - name: control
     what: the same system without the chooser (goals by rarity alone), on cuda:1
   - name: frozen
@@ -27,7 +27,7 @@ command: |
   export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
   L=/home/yezus/agent/runs/lab/Q3-squirrel-sleep/20261027-205935/labels
   P=/home/yezus/agent/runs/lab/Q3-squirrel-practice5/20261028-160825
-  A="--labels $L --seed 71 --goals 0 --plan 1 --beta 0.01 --sil 0.05 --stick 0.75 --batch 32 --focus 0.25 --old 0.3 --ratio 16 --envs 32 --minutes 100 --restart-every 6 --keep-min 5 --archive 0 --cap 900000 --gpus 2 --arrive 0 --store-arrivals 0 --practice 1 --practice-gate 0.1 --wm-freeze 1 --actor-wait 1000000000 --hs 1.0 --hands-pre 3000 --goal-p 0 --no-camera 1"
+  A="--labels $L --seed 71 --goals 0 --plan 1 --beta 0.01 --sil 0.05 --stick 0.75 --batch 32 --focus 0.25 --old 0.3 --ratio 16 --envs 32 --minutes 100 --restart-every 6 --keep-min 5 --archive 0 --cap 900000 --gpus 2 --arrive 0 --store-arrivals 0 --practice 1 --practice-gate 0.1 --practice-far 900 --wm-freeze 1 --actor-wait 1000000000 --hs 1.0 --hands-pre 3000 --goal-p 0 --no-camera 1"
   ~/venvs/gpu/bin/python scripts/squirrel.py --run ../learn $A --chooser 1 --chooser-every 180 --chooser-cap 40 --ckpt $P/learn/learner.pt --device cuda:0 --learn-device cuda:0 > ../learn.log 2>&1 &
   p1=$!
   sleep 60
