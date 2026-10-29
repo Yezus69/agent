@@ -455,3 +455,46 @@ R152 also rejects the tested reuse path for completion labels. A leave-one-body-
 R151 repairs an independent objective-credit defect: a new objective claim with visible changed-frame evidence can pay even when the broader progress judgment is unknown. Nondeath fades may offer their exact preboundary images regardless of scene novelty; arrival alone never pays, and death/reset/unresolved boundaries, identical images and contradictory grades remain excluded. A first eligible objective can trigger a partial background update, and its replay survives later death and continuation. Fifty-five checks include injected ignored-event and frozen-update failures. This establishes wiring, not a reliable objective sense: no actual positive objective was observed.
 
 R153 continues the same lifetime through two natural two-minute legs with Claude, and inherits that provider on the second restart. The learner retains 54 goal observations, 43 fitted and 11 pending, while all prior navigation weights, optimizers, replay and pointer state remain exact. The 27 new readable observations are neutral. One background update changes a later goal preference and an independently traced native pad; no positive objective appears. These later weights have not had another frozen gameplay comparison. The current checkpoint, notebook, ordinary save, all earlier checkpoints and the separate motion-learning lifetime are retained. No experiment remains active; the latest Codex meter is 72% against the owner's 80% ceiling. [Continuation audit](/home/yezus/agent/runs/lab/Q3-goal-claude-resume/20261027-190102/reviewer_final.json), [current handoff](/home/yezus/agent/docs/STATE.md).
+
+## Motor preparation and the current control path, 2026-10-29
+
+The owner's supplied video explains how recurrent population activity can prepare a movement without immediately changing
+muscle output. With a linear readout `u = W h`, changes in `ker(W)` leave the instantaneous output unchanged. This is a useful
+description of internal state, not a plasticity rule or a method for deciding which skill is useful. Kaufman and colleagues
+measured preparatory population activity preferentially in output-null dimensions in trained macaques; they did not derive
+a general sample-efficient learner. [Kaufman et al., 2014](https://pmc.ncbi.nlm.nih.gov/articles/PMC3955357/).
+
+The video's fully autonomous release is a simplifying model, not a requirement to stop sensing during execution. Preparation
+can occur briefly even without an imposed delay, and computational work on sequential reaches studies successive preparation
+while executing movement. Keeping sensory feedback and allowing the next action to be prepared while the current one runs
+is the relevant engineering inference. Neither a literal null-space projection nor a new recurrent layer supplies the missing
+learning objective. [Lara et al., 2018](https://elifesciences.org/articles/31826),
+[Schimel et al., 2024](https://pmc.ncbi.nlm.nih.gov/articles/PMC11421851/).
+
+There is also direct counterevidence to treating motor cortex as an isolated generator after a go cue: in a mouse reaching
+task, inactivating thalamus disrupted cortical activity and movement during execution. The relevant dynamics were distributed
+across interacting regions. This does not invalidate output-null preparation; it limits the stronger autonomous-cortex
+interpretation. [Sauerbrei et al., 2020](https://pubmed.ncbi.nlm.nih.gov/31875851/).
+
+The concrete biological analogy is feedback without a human teacher, not learning without feedback. In this project, several
+signals must have distinct destinations: observed consequences update action-conditioned predictions; completed attempts
+teach reproducible control; failed attempts must change action choice; and observed later progress teaches which prerequisites
+were useful. Predicting an arbitrary sensory change cannot substitute for the last two. A local attainment also has to change
+the active execution state so that its own continuation does not undo it. This is a design requirement, not a solved algorithm.
+
+The retained R189/R190 audit finds three breaks in this path. Of245training rows,21are positive, and only positive sequences
+directly train the motor. A negative example has no gradient to any motor parameter; apparent motor changes on its admission
+come from replayed positives. In R190's final arm647/775windows bypass the sequence scorer. On868known new-body windows with
+64positive judgments, that scorer's AUC is0.6676 with actual actions and0.6696 with matched-length actions exchanged across
+bodies; action-advantage AUC is0.49595. This does not establish useful action discrimination. Increasing the scorer's control
+or repeating more updates is unsupported by this evidence. These are post-hoc diagnostics using own judgments, not an
+independent gameplay claim. [Audit](/home/yezus/agent/runs/reviewer_20261029/experience/action_dependence.json).
+
+Finally, confirmed local success only entered memory; it did not retire the active goal. Two visually inspected exits were
+followed by73.2s and141.4s of the same goal. The current repair assigns each adoption an identity, ends a matching goal when
+its admissible completion arrives, and invalidates plans prepared before that completion. A delayed old outcome cannot retire
+a new adoption with the same wording. The retained navigator runs while a new plan is prepared. This repairs lifecycle only:
+the judge still arrives seconds later, and useful fast termination, causal skill learning and reliable composition remain
+unestablished. The exact frozen comparison is registered in
+[Q3-experience-retire](/home/yezus/agent/lab/cards/Q3-experience-retire.md). It changes no learned weights and cannot demonstrate
+learning speed, a first star or a super-learner.

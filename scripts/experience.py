@@ -89,6 +89,7 @@ class Practice:
 
     def plan(self, i, t, images, current=None):
         memory = self.frozen_history[-8:] + [r for r in self.history[len(self.frozen_history):] if r["body"] == i][-3:] if self.args.frozen else [r for r in self.history[-24:] if r["body"] == i][-6:] + self.history[-8:]
+        memory = [dict(r, answer=r["answer"] if isinstance(r.get("answer"), dict) else {}) for r in memory]
         memory = [{**{k: r.get(k) for k in ("id", "skill", "condition", "why", "next", "note", "executed", "outcome")},
                    "observed": {k: r.get("answer", {}).get(k) for k in ("evidence", "next_enabled", "next_evidence", "onset_evidence")}} for r in memory]
         prompt = PLAN + "\nBRIEF\n" + self.brief + "\nAVAILABLE BUTTONS\n" + str(BUTTONS[:NB]) + "\nOWN ATTEMPT MEMORY\n" + json.dumps(memory) + "\nCURRENT COMMITTED GOAL\n" + json.dumps(current)
