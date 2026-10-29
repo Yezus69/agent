@@ -49,6 +49,19 @@ def place_init(agent, path):
         agent.place_rho.fill_(float(s["rho"]))
 
 
+@torch.no_grad()
+def prime(nov, rp):
+    t0, rows = time.time(), np.arange(max(0, rp.t - rp.c), rp.t)
+    dark = np.zeros(nov.n, bool)
+    for r in rows:
+        s = r % rp.c
+        nov.step(rp.x[s], rp.f[s] | (r == rows[0]), dark)
+    nov.m[:] = 0
+    nov.acc = {k: 0 for k in nov.acc} | {"pay_sum": 0.0}
+    return {"prime_rows": int(len(rows)), "protos": nov.N, "exposure_q": [round(float(x), 1) for x in torch.quantile(nov.c[:nov.N], torch.tensor([0.5, 0.9, 0.99], device=nov.dev)).tolist()] if nov.N else None,
+            "seconds": round(time.time() - t0, 1)}
+
+
 class Senses:
     def __init__(self, n, device):
         from couch.agent.climb import Sense
@@ -582,6 +595,7 @@ def main():
     ap.add_argument("--store-arrivals", type=int, default=1, help="keep the +1 arrival pays of the stored play and of a loaded replay; 0 = keep only their deaths")
     ap.add_argument("--place", type=float, default=None, help="weight of the place sense's temporal loss in each update (0 = not trained)")
     ap.add_argument("--place-init", default="", help="load the place sense and its radius from this file (scripts/novelty_audit.py output)")
+    ap.add_argument("--prime", type=int, default=0, help="before play, build the place memory (places and exposure) from the agent's own loaded replay, its life so far")
     a = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     torch.backends.cudnn.benchmark = True
@@ -624,6 +638,11 @@ def main():
         agent.save(run / "parent.pt")
     if a.hours <= 0 and a.minutes <= 0:
         return
+    nov = Novelty(a.envs, agent, a.novel_unit, a.novel_floor, a.habit, a.novel_cap, shape=a.novel_shape) if a.novel and not a.frozen else None
+    if nov is not None and (run / "novelty.pt").exists() and a.resume:
+        nov.load(run / "novelty.pt")
+    elif nov is not None and a.prime and agent.replay is not None and agent.replay.t > 0:
+        print(json.dumps({"prime": prime(nov, agent.replay)}), flush=True)
     from couch.adapter.fleet import make
     from couch.adapter.sm64_rt import RtFleet
     gpus = tuple(int(g) for g in a.gpus.split(","))
@@ -647,9 +666,6 @@ def main():
         pub = {"proc": proc, "path": run / "pub.pt", "mtime": 0, "check": 0.0}
     t0 = agent.steps
     stop = lambda t, wall: bool((a.hours and (t - t0) * a.envs / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60))
-    nov = Novelty(a.envs, agent, a.novel_unit, a.novel_floor, a.habit, a.novel_cap, shape=a.novel_shape) if a.novel and not a.frozen else None
-    if nov is not None and (run / "novelty.pt").exists() and a.resume:
-        nov.load(run / "novelty.pt")
     try:
         t = loop(env, agent, Senses(a.envs, dev), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt), goals=goals, keep_min=a.keep_min, log_every=a.log_every, pub=pub,
                  nov=nov, arrive=bool(a.arrive))

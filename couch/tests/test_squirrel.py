@@ -288,6 +288,10 @@ def test_live_loop_with_the_place_drive_writes_pays_after_the_delay(tmp_path):
     nov2 = sq.Novelty(3, ag, cap=256, ep=64)
     nov2.load(run / "novelty.pt")
     assert nov2.N == nov.N and torch.allclose(nov2.P[:nov.N], nov.P[:nov.N], atol=1e-3)
+    nov3 = sq.Novelty(3, ag, cap=512, ep=64, habit=0.01)
+    rep = drv.prime(nov3, rp)
+    assert rep["prime_rows"] == 200 and nov3.N > 0 and int(nov3.m.max()) == 0 and nov3.acc["pays"] == 0
+    assert nov3.N == 3 * 64 and float(nov3.c[:nov3.N].sum()) == 3 * 64
 
 
 def test_held_presses_repeat_at_the_set_rate_and_frozen_reads_keep_it(tmp_path):
