@@ -1,0 +1,217 @@
+import collections
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+DESC = 768
+
+
+def describe(tok):
+    x = torch.as_tensor(tok).float() / 127.0
+    s = x.shape[:-3]
+    g = x.reshape(-1, 3, 5, 4, 5, x.shape[-1]).mean((2, 4)).reshape(-1, DESC)
+    return F.normalize(g, dim=-1).reshape(*s, DESC)
+
+
+class Practice:
+    def __init__(self, n, device, cap=90000, every=10, tau_loc=0.93, tau_wp=0.88, tau_goal=0.93, tau_den=0.93, spacing=20, near=30, far=300,
+                 window=3, lost=150, explore=100, w_wp=0.05, w_goal=0.5, learn=True, seed=0, refresh=1200, cands=64, temp=0.5):
+        self.n, self.dev, self.cap, self.every, self.learn = n, torch.device(device), int(cap), int(every), bool(learn)
+        self.tau_loc, self.tau_wp, self.tau_goal, self.tau_den = tau_loc, tau_wp, tau_goal, tau_den
+        self.spacing, self.near, self.far, self.window, self.lost_t, self.explore_t = spacing, near, far, window, lost, explore
+        self.w_wp, self.w_goal, self.refresh_t, self.cands, self.temp = w_wp, w_goal, refresh, cands, temp
+        self.D = torch.zeros(self.cap, DESC, dtype=torch.float16, device=self.dev)
+        self.row, self.body, self.life, self.tick = (np.full(self.cap, -1, np.int64), np.zeros(self.cap, np.int64), np.full(self.cap, -1, np.int64), np.zeros(self.cap, np.int64))
+        self.dens = np.zeros(self.cap, np.float32)
+        self.N, self.ptr, self.lives = 0, 0, 0
+        self.index = collections.defaultdict(collections.deque)
+        self.cur_life = np.full(n, -1, np.int64)
+        self.mode, self.until = np.zeros(n, np.int8), np.zeros(n, np.int64)
+        self.route = [None] * n
+        self.gdesc, self.gmask = torch.zeros(n, DESC, device=self.dev), np.zeros(n, bool)
+        self.rng = np.random.default_rng([seed, 4242])
+        self.last_refresh = -10 ** 9
+        self.stats = self.fresh()
+
+    @staticmethod
+    def fresh():
+        return {"set": 0, "none": 0, "success": 0, "lost": 0, "waypoints": 0, "paid": 0.0, "route_len": 0, "pushed": 0, "frontier_dens": 0.0, "ticks_goal": 0, "ticks_explore": 0, "ticks_idle": 0}
+
+    def new_life(self, i, t, wait=20):
+        self.lives += 1
+        self.cur_life[i] = self.lives
+        self.route[i], self.mode[i], self.until[i], self.gmask[i] = None, 0, t + wait, False
+
+    def push(self, t, d, rows, ok):
+        for i in np.flatnonzero(ok & (self.cur_life >= 0)):
+            j = self.ptr
+            if self.life[j] >= 0:
+                q = self.index[int(self.life[j])]
+                if q and q[0] == j:
+                    q.popleft()
+                if not q:
+                    self.index.pop(int(self.life[j]), None)
+            self.D[j], self.row[j], self.body[j], self.life[j], self.tick[j] = d[i].half(), -1 if rows is None else rows, i, self.cur_life[i], t
+            self.dens[j] = 1.0
+            self.index[int(self.cur_life[i])].append(j)
+            self.ptr, self.N = (self.ptr + 1) % self.cap, min(self.cap, self.N + 1)
+            self.stats["pushed"] += 1
+
+    @torch.no_grad()
+    def refresh(self, chunk=4096):
+        if self.N == 0:
+            return
+        M = self.D[:self.N]
+        out = torch.zeros(self.N, device=self.dev)
+        for s in range(0, self.N, chunk):
+            out[s:s + chunk] = ((M[s:s + chunk] @ M.T) >= self.tau_den).float().sum(1)
+        self.dens[:self.N] = out.cpu().numpy()
+
+    @torch.no_grad()
+    def choose(self, i, d, t):
+        if self.N == 0:
+            return None
+        sims = (self.D[:self.N] @ d.half()).float()
+        m = (sims >= self.tau_loc).cpu().numpy() & (self.life[:self.N] != self.cur_life[i]) & (self.life[:self.N] >= 0)
+        E = np.flatnonzero(m)
+        if not len(E):
+            return None
+        E = self.rng.choice(E, min(self.cands, len(E)), replace=False)
+        best, score = None, -np.inf
+        for e in E:
+            q = self.index.get(int(self.life[e]))
+            if not q:
+                continue
+            idx = np.fromiter(q, np.int64)
+            dt = self.tick[idx] - self.tick[e]
+            c = idx[(dt > self.near) & (dt <= self.far)]
+            if not len(c):
+                continue
+            s = -np.log1p(self.dens[c]) + self.temp * self.rng.gumbel(size=len(c))
+            k = int(np.argmax(s))
+            if s[k] > score:
+                score, best = s[k], (e, int(c[k]), idx)
+        if best is None:
+            return None
+        e, c, idx = best
+        seg = idx[(self.tick[idx] > self.tick[e]) & (self.tick[idx] <= self.tick[c])]
+        step = max(1, self.spacing // self.every)
+        way = seg[step - 1::step]
+        if not len(way) or way[-1] != c:
+            way = np.append(way, c)
+        return {"idx": way, "cur": 0, "last": t, "start": t, "from": int(e), "goal": int(c), "dens": float(self.dens[c])}
+
+    @torch.no_grad()
+    def step(self, t, tok, first, dark, row):
+        return self.advance(t, describe(tok.to(self.dev) if torch.is_tensor(tok) else tok).to(self.dev), first, dark, row)
+
+    @torch.no_grad()
+    def advance(self, t, d, first, dark, row):
+        for i in np.flatnonzero(first):
+            self.new_life(i, t)
+        pays = []
+        if self.learn and t % self.every == 0:
+            self.push(t, d, row, ~dark)
+        if self.learn and t - self.last_refresh >= self.refresh_t:
+            self.refresh()
+            self.last_refresh = t
+        for i in range(self.n):
+            if self.cur_life[i] < 0:
+                continue
+            if self.mode[i] == 1:
+                r = self.route[i]
+                self.stats["ticks_goal"] += 1
+                if not dark[i]:
+                    ahead = r["idx"][r["cur"]:r["cur"] + self.window]
+                    sims = (self.D[ahead].float() @ d[i]).cpu().numpy()
+                    last = len(r["idx"]) - 1
+                    thr = np.where(np.arange(r["cur"], r["cur"] + len(ahead)) == last, self.tau_goal, self.tau_wp)
+                    hit = np.flatnonzero(sims >= thr)
+                    if len(hit):
+                        adv = int(hit.max()) + 1
+                        r["cur"] += adv
+                        r["last"] = t
+                        self.stats["waypoints"] += adv
+                        v = self.w_wp * adv
+                        if r["cur"] > last:
+                            v += self.w_goal
+                            self.stats["success"] += 1
+                            self.mode[i], self.until[i], self.route[i], self.gmask[i] = 2, t + self.explore_t, None, False
+                        pays.append((i, v))
+                if self.mode[i] == 1 and t - r["last"] > self.lost_t:
+                    self.stats["lost"] += 1
+                    self.mode[i], self.until[i], self.route[i], self.gmask[i] = 2, t + self.explore_t // 2, None, False
+                if self.mode[i] == 1:
+                    self.gdesc[i] = self.D[r["idx"][r["cur"]]].float()
+                    self.gmask[i] = True
+            elif self.mode[i] == 2:
+                self.stats["ticks_explore"] += 1
+                if t >= self.until[i]:
+                    self.mode[i] = 0
+            else:
+                self.stats["ticks_idle"] += 1
+                if t >= self.until[i] and not dark[i]:
+                    r = self.choose(i, d[i], t)
+                    if r is None:
+                        self.stats["none"] += 1
+                        self.mode[i], self.until[i] = 2, t + 50
+                    else:
+                        self.stats["set"] += 1
+                        self.stats["route_len"] += len(r["idx"])
+                        self.stats["frontier_dens"] += r["dens"]
+                        self.route[i], self.mode[i] = r, 1
+                        self.gdesc[i], self.gmask[i] = self.D[r["idx"][0]].float(), True
+        for i, v in pays:
+            self.stats["paid"] += v
+        return pays
+
+    @torch.no_grad()
+    def prime(self, rp):
+        k = rp.order()
+        R, life = len(k), np.full(self.n, -1, np.int64)
+        for t in range(R):
+            f, dead = rp.f[k[t]], rp.dead[k[t]]
+            for i in np.flatnonzero(f | (t == 0)):
+                self.lives += 1
+                life[i] = self.lives
+            if t % self.every == 0:
+                d = describe(torch.as_tensor(rp.x[k[t]], device=self.dev))
+                keep = self.cur_life.copy()
+                self.cur_life[:] = life
+                self.push(t - R, d, rp.t - R + t, np.ones(self.n, bool))
+                self.cur_life[:] = keep
+            for i in np.flatnonzero(dead):
+                self.lives += 1
+                life[i] = self.lives
+        self.refresh()
+        return {"prime_entries": int(self.N), "prime_lives": int(self.lives)}
+
+    def death(self, i, t):
+        if self.cur_life[i] >= 0:
+            self.new_life(i, t, wait=30)
+
+    def report(self):
+        s, self.stats = self.stats, self.fresh()
+        k = max(s["set"], 1)
+        return {"set": s["set"], "none": s["none"], "success": s["success"], "lost": s["lost"], "waypoints": s["waypoints"], "paid": round(s["paid"], 3),
+                "success_per_set": round(s["success"] / k, 3), "route_len_mean": round(s["route_len"] / k, 2), "goal_dens_mean": round(s["frontier_dens"] / k, 1),
+                "memory": int(self.N), "pushed": s["pushed"], "dens_median": float(np.median(self.dens[:self.N])) if self.N else None,
+                "share_goal": round(s["ticks_goal"] / max(1, s["ticks_goal"] + s["ticks_explore"] + s["ticks_idle"]), 3)}
+
+    def save(self, path):
+        N = self.N
+        torch.save({"D": self.D[:N].cpu(), "row": self.row[:N], "body": self.body[:N], "life": self.life[:N], "tick": self.tick[:N], "dens": self.dens[:N],
+                    "ptr": self.ptr, "lives": self.lives}, Path(path))
+
+    def load(self, path):
+        s = torch.load(path, map_location="cpu", weights_only=False)
+        N = min(len(s["row"]), self.cap)
+        self.D[:N] = s["D"][:N].to(self.dev)
+        self.row[:N], self.body[:N], self.life[:N], self.tick[:N], self.dens[:N] = s["row"][:N], s["body"][:N], s["life"][:N], s["tick"][:N], s["dens"][:N]
+        self.N, self.ptr, self.lives = N, int(s["ptr"]) % self.cap, int(s["lives"])
+        self.index.clear()
+        order = np.argsort(self.tick[:N], kind="stable")
+        for j in order:
+            self.index[int(self.life[j])].append(int(j))

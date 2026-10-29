@@ -406,7 +406,7 @@ def test_split_learner_trains_on_the_shared_replay_and_play_loads_its_weights(tm
     cfg = dict(learn_device=DEV, run=str(run), envs=n, old=0.0, stores="", labels="", focus=0.25, shuffle=0, seed=7, pub_every=1.0, log_every=1.0, keep_min=0.05,
                beta=0.01, ratio=64.0, cap=90000, size="S", batch=8, plan=1, plan_h=10, explore=0.2, contrast=1.0, goal_p=0.25, kappa=0.05, mc=1.0, sil=1.0, stick=0.75,
                lr=1e-4, plan_q=0.0, plan_prior=0.02, plan_m=8, place=1.0, place_init="", store_arrivals=0, contrast_mode=None, place_kind=None, lp=None, lp_lag=None,
-               lp_every=None, lp_pay=None, anchor=None, actor_wait=None, no_camera=None, depth=1.0, depth_q=0.1, lp_init="")
+               lp_every=None, lp_pay=None, anchor=None, actor_wait=None, no_camera=None, depth=1.0, depth_q=0.1, lp_init="", hs=None, practice=0)
     ag = sq.load(str(src), n, DEV, learn=True, **drv.knobs(argparse.Namespace(**cfg)))
     w0 = {k: v.clone() for k, v in ag.actor.state_dict().items()}
     arrays = ag.replay.share()
@@ -479,3 +479,59 @@ def test_self_imitation_ignores_held_presses_and_unpaid_rows():
     G[:] = 0.0
     ag.train_step((x, a, r, f, G, np.zeros_like(h)))
     assert ag.stats["sil_pos"] == 0.0 and ag.stats["sil"] == 0.0
+
+
+def test_practice_follows_a_remembered_route_pays_waypoints_and_resets_on_death(tmp_path):
+    from couch.agent.practice import DESC, Practice
+    pr = Practice(2, DEV, cap=64, every=1, tau_loc=0.9, tau_wp=0.9, tau_goal=0.9, spacing=2, near=2, far=8, window=3, lost=5, explore=4, refresh=1000, cands=8, temp=0.0)
+    basis = torch.nn.functional.normalize(torch.randn(12, DESC, device=DEV), dim=-1)
+    tok0 = lambda i: basis[i]
+    pr.new_life(0, 0)
+    pr.new_life(1, 0)
+    for t in range(10):
+        d = torch.stack([tok0(t), tok0(11)])
+        pr.push(t, d, t, np.array([True, False]))
+    assert pr.N == 10 and len(pr.index[int(pr.cur_life[0])]) == 10
+    pr.refresh()
+    pr.new_life(0, 100)
+    r = pr.choose(1, tok0(1), 100)
+    assert r is not None and r["from"] == 1 and pr.tick[r["goal"]] - pr.tick[r["from"]] > 2 and pr.tick[r["goal"]] - pr.tick[r["from"]] <= 8
+    assert list(pr.tick[r["idx"]]) == sorted(pr.tick[r["idx"]]) and r["idx"][-1] == r["goal"]
+    pr.route[1], pr.mode[1], pr.cur_life[1] = r, 1, 999
+    pays = []
+    goal_tick = int(pr.tick[r["goal"]])
+    for t, step in enumerate(range(2, goal_tick + 1)):
+        D = torch.stack([tok0(11), tok0(step)])
+        pays += pr.advance(100 + t, D, np.zeros(2, bool), np.zeros(2, bool), None)
+    assert pays and abs(sum(v for _, v in pays) - (pr.w_wp * len(r["idx"]) + pr.w_goal)) < 1e-6 and pr.mode[1] == 2 and not pr.gmask[1]
+    assert pr.stats["success"] == 1
+    pr.route[1], pr.mode[1] = dict(r, cur=0, last=200), 1
+    for t in range(200, 207):
+        pr.advance(t, torch.stack([tok0(11), tok0(11)]), np.zeros(2, bool), np.zeros(2, bool), None)
+    assert pr.stats["lost"] == 1 and pr.mode[1] == 2
+    pr.route[1], pr.mode[1] = dict(r, cur=0, last=300), 1
+    pr.death(1, 300)
+    assert pr.mode[1] == 0 and pr.route[1] is None and pr.until[1] == 330
+    pr.save(tmp_path / "p.pt")
+    p2 = Practice(2, DEV, cap=64, every=1, learn=False)
+    p2.load(tmp_path / "p.pt")
+    assert p2.N == pr.N and np.array_equal(p2.tick[:p2.N], pr.tick[:pr.N]) and torch.allclose(p2.D[:p2.N].float(), pr.D[:pr.N].float())
+    assert sum(len(q) for q in p2.index.values()) == p2.N
+
+
+def test_live_loop_with_practice_and_hindsight_hands_runs_end_to_end(tmp_path):
+    import squirrel as drv
+    from couch.agent.practice import Practice
+    ag = Squirrel(3, DEV, seed=7, cap=3000, warm=200, ratio=4, hs=1.0, dgoal=1, goal_p=0.0, batch=4, seq=64)
+    pr = Practice(3, DEV, cap=4096, every=5, tau_loc=-1.0, tau_wp=-1.0, tau_goal=-1.0, near=5, far=60, lost=40, explore=10, refresh=50)
+    run = tmp_path / "run"
+    run.mkdir()
+    seen = []
+    orig = ag.act
+    ag.act = lambda: (seen.append(ag.gmask.clone()), orig())[1]
+    t = drv.loop(FakeEnv(3, 0), ag, FakeSenses(3), run, 3, lambda t, w: t >= 320, telem=drv.Telem(run), log_every=1e9, arrive=False, practice=pr)
+    rp = ag.replay
+    assert t == 320 and pr.N > 50 and pr.stats["set"] + pr.stats["success"] > 0
+    assert (rp.r[:320] > 0).sum() > 0 and rp.r[59, 1] == -1.0
+    assert any(bool(m.any()) for m in seen)
+    assert ag.online > 0 and "hs_loss" in ag.stats and ag.stats["hs_pairs"] > 0
