@@ -553,6 +553,7 @@ def main():
     ap.add_argument("--cap", type=int, default=600_000)
     ap.add_argument("--size", default="S")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--policy-seed", type=int, default=None)
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--gpus", default="2", help="CUDA indices the games render on")
     ap.add_argument("--marks", default="", help="online game body-hours at which ckpt_<h>h.pt is saved")
@@ -612,6 +613,9 @@ def main():
     if split and (a.offline or a.init or a.goals):
         raise SystemExit("--learn-device runs live learning only (no --offline, --init or --goals)")
     agent = load(src, a.envs, dev, learn=not a.frozen, replay=bool(a.load_replay), **knobs(a))
+    if a.policy_seed is not None:
+        torch.manual_seed(a.policy_seed)
+        agent.arng = np.random.default_rng([a.policy_seed, 99])
     place_init(agent, a.place_init)
     if not a.frozen and not a.store_arrivals and agent.replay is not None:
         agent.replay.drop_arrivals()

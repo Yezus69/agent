@@ -38,7 +38,8 @@ def read(a, name, ckpt, updates):
     t0 = time.time()
     for attempt in range(2):
         if attempt:
-            subprocess.run(["rm", "-rf", str(run)])
+            run = Path(str(run) + "_retry")
+            cmd[cmd.index("--run") + 1] = str(run)
         with open(str(run) + ".log", "a") as fh:
             rc = subprocess.run(cmd, stdout=fh, stderr=subprocess.STDOUT).returncode
         if rc == 0:
