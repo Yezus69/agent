@@ -1,27 +1,27 @@
-# State (core, 2026-10-28): R185, repairs still do not produce a better player
+# State (core, 2026-10-28): R186, prerequisite feedback reaches motor but supply fails
 
 Read AGENTS.md and lab/QUESTION.md first. Q3 (thinker on) is still proposed, so only instrument cards run without the owner's
 override. No learned policy has taken a star. Nothing is running. All baseline weights and experiment evidence remain.
 
-## This session: continuation repair and frozen gameplay (R185)
+## Current work: before-star feedback and shared action sequences (R186)
 
-- R185 VN instrument: parent/middle/corrected/shuffled/legacy castle25/22/22/14/20 of32, painting19/20/16/9/16,
-  course1/1/1/1/0, stars0. Five frozen six-minute lock-step reads,3.2body-h each. All sheets inspected; no H5 claim.
-- Corrected water share50.55percent versus parent's40.24percent. Beating shuffled does not make it better than its parent.
-  No training extension or weight promotion. Source: runs/lab/Q3-continuation-credit/20261028-210239.
-- Actual defect: live pads held75percent of ticks, imagination changed pads95.54percent and ignored stick entirely.
-  Imagination/search now follow the deployed hold process; only fresh decisions get policy gradients. Own death/reset
-  boundaries exclude invalid hindsight goals. First32 actual input sequences independently reconstructed;94 finite gradients.
-- R183 additionally discarded all successful live replay. R185 retains half live/half old replay and parent settings/optimizers;
-  three complete arms each made200 updates in52.1s. Load now preserves saved batch/horizon/config and sticky RNG.
-- Checkpoints reference parent replay; failed retries keep evidence. Checks: runs/reviewer_20261029/integration_review.json.
-- R183/R184 remain negatives: action-conditioned future-target score leaks pads; visual prediction gains accompanied worse
-  gameplay. The opt-in visual loss and replay/death-credit repairs remain, with all original evidence and weights preserved.
-- Owner challenged the priority: "why are you wasting time and not working on hard and core problem". Acknowledged the
-  repairs did not address the missing objective signal. No new architecture or reward was claimed as a solution.
-- Still broken: squirrel's RT observer consumes requested pads, bypassing native actual intervals repaired in R090/R106.
-  The successful driver has no thinker, disables search/goals in its cards, and no positive within-course interaction signal.
-  The requested full super-learner remains unbuilt. Visual loss is explicit opt-in; existing default training mode stays legacy.
+- Owner explicitly requested the core loop, no unrelated repairs. Added couch/agent/experience.py and scripts/experience.py.
+- Thinker commits a visible prerequisite, its proposed use/next step, and two directed pad experiments from brief/own play.
+  Exact local outcomes teach full-sequence Q and only the actual prefix through first success in one shared reactive motor.
+  Preserves R177 base/model; appended motor and Q, shuffled twin, optimizer, own rows and thinker memory accumulate.
+- R186 VN instrument:4natural bodies×5min;61attempts,2successes,33failures,26unknown,280updates. Gate6successes fails.
+  Both successes visibly leave water. Motor credit15/35ticks; Q30/40ticks. All61 actual pads match archive; all19neural
+  trials reconstruct from saved weights+real observations+noise. Later deployed pads reflect motor updates. Castle0,stars0.
+- Exact reversed-movie agreement rejects valid directional effects such as a refilling meter; whole-array equality also
+  rejects success because of unrelated occlusions. Next core revision uses the SAME initial reference with permuted
+  observations, then intersects observations in original time order; initialfalse and two jointtrue frames remain required.
+- Run evidence: runs/lab/Q3-experience-loop/20261028-215237; review runs/reviewer_20261029/experience. All state retained.
+- Important limits: imagined30tick policy tapes differ from reactive actual pads on25–30ticks; Q loss proves no useful search.
+  Thinker plans become stale during motion. No programs-off frozen improvement, objective chain, H5 or star established.
+- R185 continuation repairs were negative: castle25parent/22corrected/14shuffled of32. No weight promotion. Parent R177
+  stays best retained baseline. Prior prediction/continuation defects and evidence remain in FAILED.md and result ledger.
+- Q3-experience-anchor is the pending5min core-feedback revision, continuing R186 weights/own memory and same supply gate.
+  Only after supply passes may a separate frozen programs-off read compare learned/birth/shuffled execution on new bodies.
 
 ## The owner's verdict (10-28, 18:20)
 

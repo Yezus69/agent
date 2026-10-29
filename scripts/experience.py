@@ -13,7 +13,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
-from couch.agent.experience import JUDGE, JUDGE_SCHEMA, PLAN, PLAN_SCHEMA, Learner, Net, Search, compile_plan, draw, label, record
+from couch.agent.experience import JUDGE, JUDGE_SCHEMA, PLAN, PLAN_SCHEMA, Learner, Net, Search, agree, compile_plan, draw, label, record
 from couch.agent.s2 import S2
 from couch.agent.player import words as describe_pads
 from couch.agent.squirrel import NB, load
@@ -63,6 +63,7 @@ class Practice:
             if meta.exists():
                 saved = json.loads(meta.read_text())
                 self.history, self.seq = saved["history"], saved["seq"]
+        self.start_seq = self.seq
         self.initial = self.learner.birth
         self.frozen_history = copy.deepcopy(self.history)
         self.start_hash = digest(self.learner.nets.state_dict())
@@ -100,23 +101,21 @@ class Practice:
         frames = [trial["frames"][j] for j in ids]
         ticks = [int(j) for j in ids]
         plan = trial["plan"]
-        text = JUDGE + "\nCOMMITTED CONDITION\n" + plan["condition"] + "\nPROPOSED NEXT PREREQUISITE\n" + plan["next"] + "\nFRAME TICKS (0.1s)\n" + str(ticks)
+        text = JUDGE + "\nCOMMITTED CONDITION\n" + plan["condition"] + "\nPROPOSED NEXT PREREQUISITE\n" + plan["next"]
         key = f"attempt:{trial['id']}"
-        forward = self.s2.ask(text, frames, schema=JUDGE_SCHEMA, key=key, cap=self.args.cap)
-        reverse = self.s2.ask(text, frames[::-1], schema=JUDGE_SCHEMA, key=key + ":reversed", cap=self.args.cap)
-        answer, check = forward.result(70), reverse.result(70)
-        states = answer.get("condition_by_frame", []) if isinstance(answer, dict) else []
-        other = check.get("condition_by_frame", []) if isinstance(check, dict) else []
-        consistent = states == other[::-1] and len(states) == len(frames) and bool(states) and check.get("interrupted") is False
-        y, until = label(answer, ticks, trial["interrupted"] or not consistent)
+        order = np.random.default_rng(trial["id"]).permutation(len(frames)).tolist()
+        forward = self.s2.ask(text + f"\nFINAL OBSERVATION NUMBER\n{len(frames) - 1}", [frames[0]] + frames, schema=JUDGE_SCHEMA, key=key, cap=self.args.cap)
+        shuffled = self.s2.ask(text + f"\nFINAL OBSERVATION NUMBER\n{order.index(len(frames) - 1)}", [frames[0]] + [frames[j] for j in order], schema=JUDGE_SCHEMA, key=key + ":permuted", cap=self.args.cap)
+        answer, check = forward.result(70), shuffled.result(70)
+        y, until, states = agree(answer, check, order, ticks, trial["interrupted"])
         control = None
-        if trial["id"] <= 4:
-            same = self.s2.ask(text, [frames[0]] * len(frames), schema=JUDGE_SCHEMA, key=key + ":identical", cap=self.args.cap).result(70)
+        if trial["id"] <= self.start_seq + 4:
+            same = self.s2.ask(text + f"\nFINAL OBSERVATION NUMBER\n{len(frames) - 1}", [frames[0]] * (len(frames) + 1), schema=JUDGE_SCHEMA, key=key + ":identical", cap=self.args.cap).result(70)
             control = same
             sy, _ = label(same, ticks)
             if sy == 1.:
                 y, until = None, None
-        return {"answer": answer, "reverse": check, "consistent": consistent, "identical": control, "frame_ticks": ticks, "outcome": y, "until": until}
+        return {"answer": answer, "permuted": check, "order": order, "consensus": states, "identical": control, "frame_ticks": ticks, "outcome": y, "until": until}
 
     def finish(self, i, t, frame, why=None):
         tr, self.active[i] = self.active[i], None

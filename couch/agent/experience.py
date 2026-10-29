@@ -15,12 +15,13 @@ from couch.agent.squirrel import NA, NB, STICK, logp_ent, onehot, policy, sample
 
 PLAN = """You are the thinking part of a continuing game-playing agent. Play toward the whole objective in the brief using its controls and your own observed experience. There are no supplied routes or game solutions.
 Choose ONE short, concrete, visible outcome that is currently useful as a prerequisite. State why it is needed and what you would try next if it succeeds. The usefulness is your hypothesis, not an observed reward. Prefer an existing skill name when it describes the same outcome, and vary the sequence after a failed attempt. Do not spend attempts on an already satisfied condition or on 'move around', novelty or a camera change. The success condition must distinguish doing the intended thing from merely moving toward it. Unknown outcomes remain unknown.
+Write the condition as an observable state or effect relative to the attempt's starting image. A judge must be able to compare that same starting image with each later observation, without interpreting a reversed movie. Prefer a condition the fast controller can attain from the situation still visible when your answer arrives. If memory says the prerequisite succeeded, proceed to what it enabled instead of repeating it by habit.
 The images show recent play, oldest first. Your answer will arrive several seconds later while the fast controller keeps playing. Give two plausible short controller experiments for the SAME outcome, changing the timing or action you are uncertain about. Every step holds its listed buttons for ticks of0.1s; consecutive holds are one press, so repeated presses require a release step. Each experiment is at most50ticks, using only the controls of the brief. Do not put a different subgoal into each alternative. A learned controller also proposes experiments and learns the actual successful action sequences in its weights.
 Return skill, condition, why, next, note and two programs. Keep the goal stable until the attempt teaches you it is inappropriate, achieved or currently inaccessible. Judge your knowledge from the attempt evidence in memory, not from how confident your earlier plans sounded.
 """
 
-JUDGE = """You are observing your own completed controller experiment. Only this attempt's exact frames are shown, in time order, numbered from0. The goal and success condition were committed BEFORE execution. You do not see the controller's proposed action sequence, arm, predictions or learning scores. Read what actually happened from these frames.
-Evaluate the visible condition independently in every frame: true, false, or unknown. A hidden target, ambiguous contact, changed camera view or an unshown event must not be guessed. Distinguish a changed relation or completed interaction from merely moving toward it. For a transition to count, the condition was visibly false at the beginning and becomes visibly true, with clear evidence in the frames. A condition already true at the start is not a new success. A failed visible attempt is useful feedback too; unknown is not failure. Report any death, reset or interrupted attempt. Describe concrete visible evidence, including which frames show it. Report separately whether the proposed NEXT prerequisite is now enabled; this can be unknown even when the current skill succeeded. No reward is offered for saying yes.
+JUDGE = """You are observing your own completed controller experiment. The FIRST image is the fixed reference from immediately BEFORE any action in this attempt. It is not scored. All remaining images are separate observations from the same attempt, numbered from0. They may be presented in any order: this is NOT a movie. Evaluate each observation relative to the SAME fixed reference image, never relative to its neighbor in the displayed list. The goal and success condition were committed BEFORE execution. You do not see the controller's proposed actions, arm, predictions or learning scores.
+Return one condition_by_frame entry for each observation after the reference: true, false, or unknown. For a state predicate, read whether that state holds in this observation; for a changed quantity or relation, compare this observation to the fixed reference. An unchanged copy of the reference cannot demonstrate a new effect. An already-satisfied state is still true, not a new achievement. Do not infer motion or a transition from display order. A hidden target, ambiguous contact, changed camera view or an unshown event must not be guessed. Distinguish a changed relation or completed interaction from merely moving toward it. Unknown is not failure. Report a death, reset or interruption only when directly visible. Describe concrete visible evidence and its observation numbers. Report separately whether the proposed NEXT prerequisite is enabled at the indicated final observation; this may be unknown even when the current condition holds. No reward is offered for saying yes.
 """
 
 
@@ -50,6 +51,18 @@ def label(answer, frame_ticks, interrupted=False):
     if all(s == "false" for s in states):
         return 0., int(frame_ticks[-1])
     return None, None
+
+
+def agree(answer, check, order, ticks, interrupted=False):
+    a = answer.get("condition_by_frame", []) if isinstance(answer, dict) else []
+    b = check.get("condition_by_frame", []) if isinstance(check, dict) else []
+    if len(a) != len(ticks) or len(b) != len(ticks) or sorted(order) != list(range(len(ticks))):
+        return None, None, []
+    aligned = [b[order.index(j)] for j in range(len(order))]
+    states = [x if x == y else "unknown" for x, y in zip(a, aligned)]
+    joined = dict(answer, condition_by_frame=states)
+    y, until = label(joined, ticks, interrupted or check.get("interrupted") is not False or not str(check.get("evidence", "")).strip())
+    return y, until, states
 
 
 def compile_plan(answer, buttons):
