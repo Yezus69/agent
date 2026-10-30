@@ -1,4 +1,4 @@
-# State (core, 2026-10-30 02:25): Step 2 done - R226 PP; nothing running; continuation card Q3-onelearner2 awaits the owner
+# State (core, 2026-10-30 02:40): Step 2 done - R226 PP; nothing running; R227 NR (continuation not run, curve flat)
 
 - R226 PP (Q3-onelearner, runs/lab/Q3-onelearner/20261030-002356): the bar was not met - frozen course entries before a first
   death, last four reads 26 of 192 (bar 48; reads 2, 4, 12, 8), castle 110 (line 116) - but the learner trained by Terra's
@@ -7,8 +7,13 @@
   power-on to the painting, jump, pass the select screen, play in the course. Deaths 29 of 192 (R177 7): a death forfeits only the
   life's positive progress. Closest to the Chain Chomp's post: frozen 1,122, training 713. Final sense: course above painting room
   0.947, landing area above painting room 0.971, painting room above castle 0.666; control's sense at chance.
-- Next (owner's call): Q3-onelearner2 (committed, not launched) resumes both arms for another 100 minutes to test whether the
-  rising curve reaches the bar; Step 3 (the post) only after Step 2 passes. Known weakness: deaths.
+- R227 NR: the continuation was not run. The learn arm's training curve had flattened (course entries 11-16 per 6000-tick block
+  over the last 30 min; painting-room arrivals about 30 per block from start to end); the learner learned the paid step (the jump,
+  about 5 -> 40 percent of painting-room visits) but nothing pays the walk from the lobby to the painting room (sense 0.67; Terra
+  itself 23/34, 24/34) and an early death costs nothing (forfeit rule; deaths 29/192 vs R177's 7).
+- Proposed next (owner's call, not built): a ceiling test of Terra on lobby-vs-painting-room pairs with about 30 s of history per
+  moment (bar fixed before calls, e.g. 0.85); a death that costs something before any progress (a change to the brief's rule);
+  then retrain the sense and resume the two R226 arms from their final weights. Step 3 (the post) only after Step 2 passes.
 - Launch gate passed (00:24): the learn arm's pre-trained sense on 179,808 own moments (evaluator zones, evaluation only) ranks a
   course moment above a painting-room moment 0.939, above a castle moment 0.942, castle above grounds 0.974; painting room vs
   castle 0.50 (lost; Terra is weakest there too). Bootstrap runs/lab/Q3-onelearner-boot: chunks 0-4, 4,894 judged pairs.
