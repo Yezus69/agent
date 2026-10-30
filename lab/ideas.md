@@ -82,3 +82,12 @@ goal plus rejection of stale prepared plans; no new learning architecture or rul
 exception broke the first read; the clean rerun preserves all weights and has castle 3/8 versus control2/8 and navigator6/8,
 all stars0. Useful-player requirement fails; small effects unresolved. Retained-data action swaps remove no Q accuracy, and
 negative outcomes do not reach motor gradients. No queued idea authorizes more training or changes Q3/the charter.
+
+- **2026-10-29, owner request after R218: one learner, one reward.** Proposal `lab/proposals/2026-10-29-one-learner.md`: delete the
+  add-ons built since R177 (hands, practice engine, chooser, wander, drives), rebuild R177's learner from aad2d05e, and replace the
+  farmed new-scene reward with a progress sense trained on gpt-6.1-terra's pairwise judgements of the agent's own frames (reward =
+  progress difference, so loops pay zero; the policy's own high-reward frames re-judged). Step 1 is a ceiling test of Terra's
+  in-course progress judgement on recorded own frames (bars fixed in the proposal); no build if it fails. Prior hits: A31/T43
+  (castle 263/1,401 vs 5/1,164, AWR credit defect), A33 n1 (power-on to the Chomp, 776 pounds near the post, 2 hits), FAILED.md
+  "S2 as a dense judge of clip pairs", "Potential-ranked frame goals" (0.17 inside Bob-omb), "Rewards from a learned reader or
+  verifier without guards". Awaiting the owner's decisions listed in the proposal.
