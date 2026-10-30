@@ -6,13 +6,13 @@
   shuffled-review control collapsed to 0 course entries. **The climb is not paid** (sheets/paid_check.py, training lives): 4 of
   1,740 climbed the mountain, paid median 6.2 vs 8.3 for the 815 that stopped at its foot; the sense at a climb's top is at or below
   the foot (3.65 vs 3.60, 3.21 vs 3.54, 2.10 vs 2.93, 4.90 vs 6.02). Terra ordered both reviewed climbs above the foot (42 -> 60,
-  42 -> 44), but only 2 of 701 reviews held a climb and the pool keeps the newest 200, so the sense almost never sees those labels.
+  42 -> 44), but only 2 of 701 reviews held a climb. Even 70 min in the pool did not lift it (sheets/sense_climb.py: climb vs foot
+  1.8 vs 2.4 and 3.0 vs 3.0 at the end, whole-life order 0.68 -> 0.85): a few dozen frontier labels among ~12,800 cannot move it.
 - R237 SP (Q3-review2, runs/lab/Q3-review2/20261030-095014): with Terra reviewing whole lives as the judge, the
   learner (from R232's state, 60 min) entered the course before a first death in 130/192 frozen lives over its last four reads
   (26, 31, 33, 40 of 48 - best in the record) vs 78/192 with the pairwise judge (p < 1e-6); training course entries per block
-  18 -> 44 vs 22 -> 27; course visits nearer the summit (median 8,903 vs 9,124, CI above 0). The old Step 2 bar (48/192 course,
-  116/192 castle) is passed (130, 145). Still stuck inside the course: most visits stop by the barred gate; top tenth climbs 316.
-  Best state: runs/lab/Q3-review2/20261030-095014/rev/learner.pt (+ learner_replay.npz, judged/, rubric). One seed per arm.
+  18 -> 44 vs 22 -> 27; course visits nearer the summit (median 8,903 vs 9,124, CI above 0). Its final state is q4_parent:
+  runs/lab/Q3-review2/20261030-095014/rev/learner.pt (+ learner_replay.npz, judged/, rubric). One seed per arm.
   R235 BR: the first try OOM'd (78 MB per review); reviews now store 24 anchor frames (14 MB), pool capped at 200 reviews.
 - **D035 deleted 4 of the 13 clean stores** (runs/s4/full, n1, gbN, gbR: 427,762 of 732,115 rows, 58%) listed in
   runs/s5/learner/CLEAN_STORES.json - R177's practice and the lineage's pretraining used them; --old 0 runs (R226-R240) did not.
