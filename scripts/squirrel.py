@@ -760,7 +760,7 @@ def main():
     ap.add_argument("--init", default="", help="initialise matching weights from this checkpoint (e.g. a world model pretrained by an earlier card), non-strict")
     ap.add_argument("--frames", type=int, default=0, help="1: save one frame per body per game-second at 256x192 (JPEG) under frames/, keyed by the tick of its telemetry row")
     ap.add_argument("--progress", type=int, default=0, help="1: the only reward is the change of the progress sense per tick (a head on the world model's state trained on the thinker's pair judgements); arrivals pay nothing; a death forfeits the life's positive progress")
-    ap.add_argument("--judged-boot", default="", help="a chunk of judged pairs copied into <run>/judged/c0000.npz at the start")
+    ap.add_argument("--judged-boot", default="", help="a directory of judged chunks (c*.npz) or one chunk, copied into <run>/judged/ at the start")
     ap.add_argument("--judged-shuffle", type=int, default=0, help="1: the control - the sense learns from the thinker's answers permuted across the pairs of each chunk")
     ap.add_argument("--ps-pre", type=int, default=0, help="before play, train the progress sense this many updates on the judged pairs")
     ap.add_argument("--ps-every", type=int, default=4, help="one progress-sense update every this many learner updates")
@@ -800,8 +800,10 @@ def main():
     if a.progress and not a.frozen:
         jd = run / "judged"
         jd.mkdir(parents=True, exist_ok=True)
-        if a.judged_boot and not (jd / "c0000.npz").exists():
-            shutil.copyfile(a.judged_boot, jd / "c0000.npz")
+        if a.judged_boot and not any(jd.glob("c*.npz")):
+            boot = Path(a.judged_boot)
+            for p in sorted(boot.glob("c*.npz")) if boot.is_dir() else [boot]:
+                shutil.copyfile(p, jd / (p.name if boot.is_dir() else "c0000.npz"))
         if a.clear_rewards and agent.replay is not None and src != str(own):
             agent.replay.clear_rewards()
         if a.ps_pre and src != str(own):
