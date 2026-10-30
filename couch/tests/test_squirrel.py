@@ -612,8 +612,11 @@ def test_reviews_store_anchor_ticks_and_ratings_and_soft_pairs_follow_them(tmp_p
     ta = xa[:, -1, 0, 0, 1].astype(int) * 100 + xa[:, -1, 0, 0, 0]
     tb = xb[:, -1, 0, 0, 1].astype(int) * 100 + xb[:, -1, 0, 0, 0]
     assert (np.abs(ta - tb) >= 50).all() and ((y > 0.5) == (ta > tb)).all()
-    rs = {int(t): float(r) for c in chunks for t, r in zip(*(lambda z: (z["ts"], z["rs"]))(np.load(c)))}
-    want = 1 / (1 + np.exp(-np.array([rs[a] - rs[b] for a, b in zip(ta, tb)]) / 5.0))
+    rs = {}
+    for c in chunks:
+        with np.load(c) as z:
+            rs |= {int(t): float(r) for t, r in zip(z["ts"], z["rs"], strict=True)}
+    want = 1 / (1 + np.exp(-np.array([rs[a] - rs[b] for a, b in zip(ta, tb, strict=True)]) / 5.0))
     assert np.allclose(y, want, atol=1e-5) and len(np.unique(y.round(4))) > 3
     assert jd.has_val()
     vy = jd.sample(np.random.default_rng(0), 64, val=True)[-1]
