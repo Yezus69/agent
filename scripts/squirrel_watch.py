@@ -1,7 +1,6 @@
 import argparse
 import json
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -32,14 +31,10 @@ def presses(run):
             "env_steps_per_s": round(float(np.mean([r["env_steps_per_s"] for r in rows])), 1)}
 
 
-def read(a, name, ckpt, updates, mem=None):
+def read(a, name, ckpt, updates):
     run = Path(a.out) / f"read_{name}_u{updates}"
     cmd = [sys.executable, str(Path(__file__).resolve().parent / "squirrel.py"), "--run", str(run), "--frozen", "1", "--rt", "0", "--envs", str(a.envs), "--hours", str(a.envs * a.minutes / 60),
-           "--ckpt", str(ckpt), "--device", a.device, "--gpus", a.gpus, "--seed", str(a.seed), "--goals", "0", "--archive", "1", "--size", a.size, "--kappa", str(a.kappa), "--plan", str(a.plan), "--plan-q", str(a.plan_q), "--log-every", "15"] + (["--no-camera", "1"] if a.no_camera else []) + (["--stick", str(a.stick)] if a.stick is not None else [])
-    if mem is not None and Path(mem).exists():
-        snap = Path(a.out) / f"read_{name}_u{updates}_practice.pt"
-        shutil.copyfile(mem, snap)
-        cmd += ["--practice", "1", "--practice-mem", str(snap)]
+           "--ckpt", str(ckpt), "--device", a.device, "--gpus", a.gpus, "--seed", str(a.seed), "--goals", "0", "--archive", "1", "--size", a.size, "--kappa", str(a.kappa), "--plan", str(a.plan), "--plan-q", str(a.plan_q), "--log-every", "15"] + (["--stick", str(a.stick)] if a.stick is not None else []) + (["--nav", str(a.nav)] if a.nav is not None else [])
     t0 = time.time()
     for attempt in range(2):
         if attempt:
@@ -78,18 +73,16 @@ def main():
     ap.add_argument("--kappa", type=float, default=0.01, help="the planner's pessimism weight, the same for every read")
     ap.add_argument("--plan-q", type=float, default=0.0, help="search ranks end states by this quantile of the outcome head (0 = critic mean)")
     ap.add_argument("--plan", type=int, default=1, help="imagined candidates per tick in reads (1 = the actor alone; the single-rollout planner ranks candidates by noise, R160)")
+    ap.add_argument("--nav", type=float, default=None, help="every read uses the map navigator on this share of ticks (default: each checkpoint's own)")
     ap.add_argument("--stick", type=float, default=None, help="every read holds the previous pad with this probability (the same for every checkpoint; default: each checkpoint's own)")
     ap.add_argument("--delay", type=float, default=0.0, help="seconds to wait before the first read (stagger parallel watchers: game ports are picked without cross-process locking)")
-    ap.add_argument("--no-camera", type=int, default=0, help="every read runs with no camera buttons (the same for every checkpoint and start)")
     ap.add_argument("--until", default="", help="stop once this file exists and every checkpoint present has been read")
-    ap.add_argument("--practice", type=int, default=0, help="arm reads run the agent with its goal memory (a frozen copy of <arm>/practice.pt at read time); references read without it")
     a = ap.parse_args()
     Path(a.out).mkdir(parents=True, exist_ok=True)
     time.sleep(a.delay)
     for kv in filter(None, a.ref.split(",")):
         name, ckpt = kv.split("=", 1)
-        ckpt, _, mem = ckpt.partition("@")
-        read(a, name, ckpt, 0, mem=mem or None)
+        read(a, name, ckpt, 0)
     arms = dict(kv.split("=", 1) for kv in filter(None, a.arms.split(",")))
     done = {k: set() for k in arms}
     while arms:
@@ -102,7 +95,7 @@ def main():
                 done[name] |= set(ks)
                 todo.append((name, d, ks[-1]))
         for name, d, k in todo:
-            read(a, name, Path(d) / f"ckpt_u{k}.pt", k, mem=Path(d) / "practice.pt" if a.practice else None)
+            read(a, name, Path(d) / f"ckpt_u{k}.pt", k)
         if finished and not todo:
             break
         if not todo:
