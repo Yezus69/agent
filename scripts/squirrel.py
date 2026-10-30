@@ -145,6 +145,35 @@ class Archive:
             th.join()
 
 
+class Frames:
+    def __init__(self, run, every=10, size=(256, 192), chunk=600):
+        self.dir, self.every, self.size, self.chunk, self.buf, self.threads = Path(run) / "frames", every, size, chunk, [], []
+        self.dir.mkdir(parents=True, exist_ok=True)
+
+    def add(self, t, frames):
+        if t % self.every == 0:
+            self.buf.append((t, [cv2.resize(f, self.size, interpolation=cv2.INTER_AREA) for f in frames]))
+            if len(self.buf) * self.every >= self.chunk:
+                self.flush()
+
+    def flush(self):
+        if self.buf:
+            buf, self.buf = self.buf, []
+            th = threading.Thread(target=self._write, args=(buf,), daemon=True)
+            th.start()
+            self.threads = [x for x in self.threads if x.is_alive()] + [th]
+
+    def _write(self, buf):
+        jp = [cv2.imencode(".jpg", np.ascontiguousarray(f[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 90])[1] for _, fs in buf for f in fs]
+        n = len(buf[0][1])
+        np.savez(self.dir / f"f{buf[0][0]:08d}.npz", jpg=np.concatenate(jp), off=np.cumsum([0] + [len(j) for j in jp]), tick=np.repeat([t for t, _ in buf], n), body=np.tile(np.arange(n), len(buf)))
+
+    def close(self):
+        self.flush()
+        for th in self.threads:
+            th.join()
+
+
 class Trace:
     def __init__(self, run, agent, after=200, back=200):
         self.path, self.agent, self.after, self.back, self.rec, self.done, self.ring = Path(run) / "trace.json", agent, after, back, None, False, []
@@ -487,7 +516,7 @@ def offline(agent, run, updates, log_every=200, every=2000, keep=False):
 
 
 def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None, marks=(), log_every=60.0, rt=False, goals=None, keep_min=0.0, pub=None, nov=None, arrive=True, fr=None, gate=None, look=None, bored=0, depth=False,
-         practice=None, chooser=None, wander=None):
+         practice=None, chooser=None, wander=None, capture=None):
     import collections
     run = Path(run)
     t = agent.steps
@@ -614,6 +643,8 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
         frames = env.step(pads(act, n))
         if telem is not None:
             telem.add(t, env.telem())
+        if capture is not None:
+            capture.add(t, frames)
         acc["press"] += act[:, 1:].sum(0)
         acc["stick"] += np.bincount(act[:, 0], minlength=STICK)
         acc["ticks"] += n
@@ -795,6 +826,7 @@ def main():
     ap.add_argument("--chooser-model", default="gpt-6.1-terra")
     ap.add_argument("--chooser-effort", default="medium")
     ap.add_argument("--chooser-cap", type=int, default=40, help="no thinker call once the weekly Codex meter reaches this percent")
+    ap.add_argument("--frames", type=int, default=0, help="1: save one frame per body per game-second at 256x192 (JPEG) under frames/, keyed by the tick of its telemetry row")
     a = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     torch.backends.cudnn.benchmark = True
@@ -891,7 +923,7 @@ def main():
     env = RtFleet(a.envs, run / "sims", a.seed, tick_hz=HZ, buttons=BUTTONS, gpus=gpus) if a.rt else make(a.envs, run / "sims", a.seed, shards=min(8, a.envs), buttons=BUTTONS, gpus=gpus,
                                                                                                 restart_every=round(a.restart_every * 600))
     marks = sorted(float(m) for m in a.marks.split(",") if m and float(m) * 36000 / a.envs > agent.steps)
-    telem, archive = Telem(run), Archive(run) if a.archive else None
+    telem, archive, capture = Telem(run), Archive(run) if a.archive else None, Frames(run) if a.frames else None
     trace = Trace(run, agent) if not a.frozen else None
     goals = None
     if a.goals:
@@ -911,13 +943,15 @@ def main():
     try:
         t = loop(env, agent, Senses(a.envs, dev), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt), goals=goals, keep_min=a.keep_min, log_every=a.log_every, pub=pub,
                  nov=nov, arrive=bool(a.arrive), fr=fr, gate=gate, look=look, bored=round(a.bored * 600), depth=bool(agent.depth), practice=practice, chooser=chooser,
-                 wander=Wander(a.envs, STICK, seed=a.seed) if practice is not None and practice.wander and practice.learn else None)
+                 wander=Wander(a.envs, STICK, seed=a.seed) if practice is not None and practice.wander and practice.learn else None, capture=capture)
     finally:
         if pub is not None:
             (run / "STOP_LEARN").touch()
         telem.flush()
         if archive is not None:
             archive.close()
+        if capture is not None:
+            capture.close()
         if s2 is not None:
             s2.close()
         env.close()
