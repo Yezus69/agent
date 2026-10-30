@@ -8,7 +8,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from couch.agent import squirrel as sq
-from couch.agent.squirrel import GRID, K, NB, Replay, Squirrel
+from couch.agent.squirrel import GRID, NB, K, Replay, Squirrel
 
 DEV = "cuda:0" if torch.cuda.is_available() else "cpu"
 
@@ -300,9 +300,9 @@ def test_judged_store_shuffles_labels_only_within_each_chunk(tmp_path):
         np.savez(tmp_path / f"c{k:04d}.npz", xa=np.full((m, 2, *GRID, K), k, np.int8), aa=np.zeros((m, 2, 1 + NB), np.uint8), fa=np.ones((m, 2), bool),
                  xb=np.zeros((m, 2, *GRID, K), np.int8), ab=np.zeros((m, 2, 1 + NB), np.uint8), fb=np.ones((m, 2), bool), y=y)
     real, twin = sq.Judged(tmp_path), sq.Judged(tmp_path, shuffle=True, seed=3)
-    assert len(real) == len(twin) == 7 and real.cat["y"].tolist() == [1.0, 0.0, 0.5, 1.0, 0.0, 0.0, 1.0]
-    assert sorted(twin.cat["y"][:4]) == sorted(real.cat["y"][:4]) and sorted(twin.cat["y"][4:]) == sorted(real.cat["y"][4:])
-    assert (twin.cat["xa"][:4, 0, 0, 0, 0] == 0).all() and (twin.cat["xa"][4:, 0, 0, 0, 0] == 1).all()
+    assert len(real) == len(twin) == 7 and np.concatenate([q["y"] for q in real.parts]).tolist() == [1.0, 0.0, 0.5, 1.0, 0.0, 0.0, 1.0]
+    assert all(sorted(t["y"]) == sorted(r["y"]) for t, r in zip(twin.parts, real.parts, strict=True))
+    assert (twin.parts[0]["xa"][:, 0, 0, 0, 0] == 0).all() and (twin.parts[1]["xa"][:, 0, 0, 0, 0] == 1).all()
     assert real.refresh() == 0 and len(sq.Judged(tmp_path / "none")) == 0
 
 
@@ -348,6 +348,7 @@ def test_positive_events_replay_their_approach_and_deaths_stay_local():
 def test_split_learner_trains_on_the_shared_replay_and_play_loads_its_weights(tmp_path):
     import argparse
     import time
+
     import squirrel as drv
     n = 3
     src = tmp_path / "src.pt"
@@ -509,13 +510,41 @@ def test_whole_life_reviews_judge_only_ended_lives_and_label_pairs_inside_one_li
         lo, hi = {(0, 0): (0, 690), (0, 1): (700, 1390), (1, 0): (0, 990)}[(j["body"], j["life"])]
         assert lo <= j["born"] and j["end"] <= hi and j["frames"] == 12 and j["pairs"] > 0
     chunks = sorted((run / "judged").glob("c*.npz"))
-    assert chunks
+    assert len(chunks) == len(js)
     for c in chunks:
         with np.load(c) as z:
-            ta = z["xa"][:, -1, 0, 0, 1].astype(int) * 100 + z["xa"][:, -1, 0, 0, 0]
-            tb = z["xb"][:, -1, 0, 0, 1].astype(int) * 100 + z["xb"][:, -1, 0, 0, 0]
-            assert ((z["y"] == 1.0) == (ta > tb)).all() and (z["y"] != 0.5).all() and (np.abs(ta - tb) >= 50).all() and z["fa"][:, 0].all()
+            assert len(z["xs"]) <= th.anchors and z["fs"][:, 0].all()
+            tick = z["xs"][:, -1, 0, 0, 1].astype(int) * 100 + z["xs"][:, -1, 0, 0, 0]
+            ta, tb = tick[z["ia"]], tick[z["ib"]]
+            assert ((z["y"] == 1.0) == (ta > tb)).all() and (z["y"] != 0.5).all() and (np.abs(ta - tb) >= 50).all()
+    jd = sq.Judged(run / "judged")
+    xa, aa, fa, xb, ab, fb, y = jd.sample(np.random.default_rng(0), 32)
+    ta = xa[:, -1, 0, 0, 1].astype(int) * 100 + xa[:, -1, 0, 0, 0]
+    tb = xb[:, -1, 0, 0, 1].astype(int) * 100 + xb[:, -1, 0, 0, 0]
+    assert ((y == 1.0) == (ta > tb)).all() and xa.shape[1:] == (sq.WIN, *GRID, K)
     assert all(k == 1 for k in s2.n)
+
+
+def test_judged_pool_mixes_pair_and_review_chunks_shuffles_inside_each_and_caps_reviews(tmp_path):
+    m = 4
+    np.savez(tmp_path / "c0000.npz", xa=np.full((m, 2, *GRID, K), 1, np.int8), aa=np.zeros((m, 2, 1 + NB), np.uint8), fa=np.ones((m, 2), bool),
+             xb=np.full((m, 2, *GRID, K), 2, np.int8), ab=np.zeros((m, 2, 1 + NB), np.uint8), fb=np.ones((m, 2), bool), y=np.array([1, 0, 0.5, 1], np.float32))
+    for c in (1, 2, 3):
+        xs = np.stack([np.full((2, *GRID, K), 10 * c + j, np.int8) for j in range(3)])
+        np.savez(tmp_path / f"c{c:04d}.npz", xs=xs, **{"as": np.zeros((3, 2, 1 + NB), np.uint8)}, fs=np.ones((3, 2), bool), ia=np.array([0, 1, 2, 0]), ib=np.array([1, 2, 0, 2]),
+                 y=np.array([0.0, 0.0, 1.0, 0.5], np.float32))
+    jd = sq.Judged(tmp_path, cap=2)
+    assert jd.parts[1] is None and jd.parts[2] is not None and len(jd) + len(jd.val) == 12
+    xa, aa, fa, xb, ab, fb, y = jd.sample(np.random.default_rng(1), 64)
+    va, vb = xa[:, 0, 0, 0, 0].astype(int), xb[:, 0, 0, 0, 0].astype(int)
+    old = va == 1
+    assert (vb[old] == 2).all() and not ((va >= 10) & (va < 20)).any()
+    rev = ~old
+    assert ((va[rev] // 10) == (vb[rev] // 10)).all() and (va[rev] != vb[rev]).all()
+    sh = sq.Judged(tmp_path, shuffle=True, seed=3)
+    for i, q in enumerate(sh.parts):
+        with np.load(tmp_path / f"c{i:04d}.npz") as z:
+            assert sorted(q["y"].tolist()) == sorted(z["y"].tolist())
 
 
 def test_repay_rewrites_old_flicker_and_steps_as_median_level_changes_with_death_costs_and_exact_returns():

@@ -265,12 +265,12 @@ def repay(rp, median, theta, cost, note=0.1):
 
 
 class Thinker:
-    def __init__(self, run, agent, n, every, k, s2, text, seed=0, keep=420, lo=30, hi=300, prog=None, review=0, brief="", star="", rubric=None, frames=96, margin=5.0, per=64, fine=True):
+    def __init__(self, run, agent, n, every, k, s2, text, seed=0, keep=420, lo=30, hi=300, prog=None, review=0, brief="", star="", rubric=None, frames=96, margin=5.0, per=64, fine=True, anchors=24):
         self.run, self.ag, self.n, self.every, self.k, self.s2, self.text = Path(run), agent, n, every, k, s2, text
         for d in ("judged", "judge_sheets"):
             (self.run / d).mkdir(parents=True, exist_ok=True)
         self.rng, self.keep, self.lo, self.hi, self.prog = np.random.default_rng([seed, 7]), keep, lo, hi, prog
-        self.review, self.brief, self.star, self.rubric, self.frames, self.margin, self.per, self.fine = review, brief, star, rubric, frames, margin, per, fine
+        self.review, self.brief, self.star, self.rubric, self.frames, self.margin, self.per, self.fine, self.anchors = review, brief, star, rubric, frames, margin, per, fine, anchors
         self.ring, self.paid, self.lit, self.lid, self.val, self.sum = {}, {}, {}, {}, {}, np.zeros(n, np.float32)
         self.cur, self.born, self.queue = np.full(n, -1), np.zeros(n, int), []
         self.t_next, self.pending, self.chunk = time.time() + every, [], 1 + max([int(p.stem[1:]) for p in (self.run / "judged").glob("c*.npz")], default=0)
@@ -357,19 +357,20 @@ class Thinker:
                     ans = p.pop("fut").result() or {}
                     got = {int(f["n"]): float(f["progress"]) for f in ans.get("frames", []) if isinstance(f, dict) and "n" in f and "progress" in f}
                     ks = [(k, got[n + 1]) for n, k in enumerate(p["ticks"]) if n + 1 in got]
-                    kept = 0
-                    for a_i, b_i, y in review_pairs([k for k, _ in ks], [v for _, v in ks], self.margin, self.per, self.rng):
-                        w = [rp.window(ks[a_i][0] + p["row_off"], p["body"]), rp.window(ks[b_i][0] + p["row_off"], p["body"])]
-                        if any(x is None for x in w):
-                            continue
-                        for s, (x, a_, f_) in zip("ab", w):
-                            f_ = f_.copy()
-                            f_[0] = True
-                            rows["x" + s].append(x)
-                            rows["a" + s].append(a_)
-                            rows["f" + s].append(f_)
-                        rows["y"].append(y)
-                        kept += 1
+                    anc = [ks[q] for q in sorted(set(np.linspace(0, len(ks) - 1, min(self.anchors, len(ks))).round().astype(int).tolist()))] if ks else []
+                    wins = [rp.window(k + p["row_off"], p["body"]) for k, _ in anc]
+                    anc, wins = [x for x, w in zip(anc, wins, strict=True) if w is not None], [w for w in wins if w is not None]
+                    prs = review_pairs([k for k, _ in anc], [v for _, v in anc], self.margin, self.per, self.rng)
+                    kept = len(prs)
+                    if prs:
+                        fs = np.stack([w[2] for w in wins])
+                        fs[:, 0] = True
+                        ia, ib, yy = (np.array(c) for c in zip(*prs, strict=True))
+                        tmp = self.run / "judged" / f"t{self.chunk:04d}.npz"
+                        np.savez(tmp, xs=np.stack([w[0] for w in wins]), **{"as": np.stack([w[1] for w in wins])}, fs=fs, ia=ia, ib=ib, y=yy.astype(np.float32))
+                        os.replace(tmp, self.run / "judged" / f"c{self.chunk:04d}.npz")
+                        self.chunk += 1
+                        self.stats["kept"] += kept
                     fh.write(json.dumps({k: v for k, v in p.items() if k != "ticks"} | {"frames": len(p["ticks"]), "answered": len(got), "pairs": kept,
                                                                                          "progress": [round(v, 1) for _, v in ks]}) + "\n")
                     self.stats["answered"] += bool(got)
@@ -606,7 +607,7 @@ def learner(cfg, src, arrays):
             agent.prefill()
         agent.stores.start(a.seed, agent.T, workers=12)
     rng = np.random.default_rng(54321)
-    judged, ps = (Judged(run / "judged", shuffle=bool(a.judged_shuffle), seed=a.seed) if a.progress else None), {}
+    judged, ps = (Judged(run / "judged", shuffle=bool(a.judged_shuffle), seed=a.seed, cap=a.judged_cap) if a.progress else None), {}
     set_goals(agent)
     publish(agent, run)
     t0 = t_pub = t_log = t_op = t_keep = t_jr = time.time()
@@ -907,6 +908,8 @@ def main():
     ap.add_argument("--judge-margin", type=float, default=5.0, help="review mode: two frames whose rated progress differs by at most this are labelled equal")
     ap.add_argument("--judge-per", type=int, default=64, help="review mode: labelled pairs per review, half ordered and half equal where available")
     ap.add_argument("--judge-fine", type=int, default=1, help="review mode: ask for finer ratings (the same spot the same number, nearer the way on higher inside an area, one decimal)")
+    ap.add_argument("--judged-cap", type=int, default=200, help="review chunks (one per reviewed life) kept in the learner's memory, newest first; older ones stay on disk")
+    ap.add_argument("--judge-anchors", type=int, default=24, help="review mode: frames per review whose observation windows are stored; the labelled pairs are drawn among them")
     ap.add_argument("--judge-keep", type=int, default=900, help="review mode: game-seconds of frames kept per body for reviews (a life must still be whole in it when its review is asked)")
     ap.add_argument("--ps-median", type=int, default=0, help="ticks: the paid level is the median of the smoothed sense over this many lit ticks, so a view must last about half of them to move it; its change is paid up and down in steps of at least --ps-theta, summing to the life's net change; 0 = the smoothed sense itself (R226)")
     ap.add_argument("--death-cost", type=float, default=0.0, help="a sensed death writes minus the life's paid progress minus this")
@@ -1010,7 +1013,7 @@ def main():
                     rp_ = run / "rubric.json"
                 rubric = json.load(open(rp_))["milestones"]
                 thinker = Thinker(run, agent, a.envs, a.judge_every, a.judge_pairs, s2, "", seed=a.seed, keep=a.judge_keep, prog=prog, review=a.judge_review, brief=brief,
-                                  star=a.judge_star, rubric=rubric, frames=a.judge_frames, margin=a.judge_margin, per=a.judge_per, fine=bool(a.judge_fine))
+                                  star=a.judge_star, rubric=rubric, frames=a.judge_frames, margin=a.judge_margin, per=a.judge_per, fine=bool(a.judge_fine), anchors=a.judge_anchors)
             else:
                 s2 = S2(model=a.judge_model, effort=a.judge_effort, log=run / "s2.jsonl", max_weekly=a.judge_cap)
                 thinker = Thinker(run, agent, a.envs, a.judge_every, a.judge_pairs, s2, prompt(brief, a.judge_star, 3), seed=a.seed, prog=prog)

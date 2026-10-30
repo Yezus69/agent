@@ -1056,35 +1056,47 @@ def adapt(sd, ref):
 class Judged:
     KEYS = ("xa", "aa", "fa", "xb", "ab", "fb", "y")
 
-    def __init__(self, path, shuffle=False, seed=0):
-        self.path, self.shuffle, self.seed, self.seen, self.parts, self.cat = Path(path), bool(shuffle), seed, [], [], {}
+    def __init__(self, path, shuffle=False, seed=0, cap=0):
+        self.path, self.shuffle, self.seed, self.cap, self.seen, self.parts = Path(path), bool(shuffle), seed, cap, [], []
+        self.train = self.val = np.zeros((0, 2), int)
         self.refresh()
 
     def refresh(self):
         new = [p for p in sorted(self.path.glob("c*.npz")) if p.name not in self.seen]
         for p in new:
             with np.load(p) as z:
-                part = {k: z[k] for k in self.KEYS}
+                part = {k: z[k] for k in z.files}
             if self.shuffle:
                 part["y"] = np.random.default_rng([self.seed, len(self.seen)]).permutation(part["y"])
             self.parts.append(part)
             self.seen.append(p.name)
         if new:
-            self.cat = {k: np.concatenate([q[k] for q in self.parts]) for k in self.KEYS}
-            held = np.concatenate([np.arange(len(q["y"])) % 10 == 9 for q in self.parts])
-            self.train, self.val = np.flatnonzero(~held), np.flatnonzero(held)
+            rev = [i for i, q in enumerate(self.parts) if q is not None and "xs" in q]
+            for i in rev[:max(0, len(rev) - self.cap)] if self.cap else []:
+                self.parts[i] = None
+            idx = np.array([(i, r) for i, q in enumerate(self.parts) if q is not None for r in range(len(q["y"]))], int).reshape(-1, 2)
+            held = idx[:, 1] % 10 == 9
+            self.train, self.val = idx[~held], idx[held]
         return len(new)
 
     def __len__(self):
-        return len(self.train) if self.cat else 0
+        return len(self.train)
 
     def has_val(self):
-        return bool(self.cat) and len(self.val) > 0
+        return len(self.val) > 0
+
+    def get(self, i, r):
+        q = self.parts[i]
+        if "xs" in q:
+            a, b = q["ia"][r], q["ib"][r]
+            return q["xs"][a], q["as"][a], q["fs"][a], q["xs"][b], q["as"][b], q["fs"][b], q["y"][r]
+        return tuple(q[k][r] for k in self.KEYS)
 
     def sample(self, rng, B, val=False):
         pool = self.val if val else self.train
-        i = pool[rng.integers(len(pool), size=B)] if not val else pool[:B]
-        return tuple(self.cat[k][i] for k in self.KEYS)
+        pick = pool[rng.integers(len(pool), size=B)] if not val else pool[:B]
+        items = [self.get(int(i), int(r)) for i, r in pick]
+        return tuple(np.stack([it[k] for it in items]) for k in range(len(self.KEYS)))
 
 
 def load(path, n, device="cuda", learn=True, replay=True, **kw):
