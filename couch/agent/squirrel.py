@@ -514,7 +514,7 @@ class Squirrel(nn.Module):
         self.rng, self.arng = np.random.default_rng(seed), np.random.default_rng([seed, 99])
         self.gen = torch.Generator(device="cpu").manual_seed(seed)
         self.goal_f, self.depth, self.nav_stats = torch.zeros(0, F_, device=self.dev), np.zeros(n, int), {}
-        self.steps, self.updates, self.online, self.stats, self.plan_stats = 0, 0, 0, {}, {}
+        self.steps, self.updates, self.online, self.stats, self.plan_stats, self.ps_delta = 0, 0, 0, {}, {}, 0.0
         self.reset()
 
     def make_opt(self):
@@ -587,7 +587,7 @@ class Squirrel(nn.Module):
             return self.ps(f).float().squeeze(-1)
 
     def ps_pairs(self, batch):
-        xa, aa, fa, xb, ab, fb, y = batch
+        xa, aa, fa, xb, ab, fb, y = batch[:7]
         B = len(y)
         x, f = torch.as_tensor(np.concatenate([xa, xb]), device=self.dev), torch.as_tensor(np.concatenate([fa, fb]), device=self.dev)
         with torch.no_grad(), self.amp():
@@ -596,8 +596,15 @@ class Squirrel(nn.Module):
         return p, p[:B] - p[B:], torch.as_tensor(y, device=self.dev, dtype=torch.float32)
 
     def ps_step(self, judged, B=64):
-        p, d, yt = self.ps_pairs(judged.sample(self.rng, B))
-        loss = F.binary_cross_entropy_with_logits(d, yt) + 1e-3 * (p ** 2).mean()
+        batch = judged.sample(self.rng, B)
+        p, d, yt = self.ps_pairs(batch)
+        t = torch.as_tensor(batch[7], device=self.dev, dtype=torch.float32) if len(batch) > 7 else torch.full_like(yt, float("nan"))
+        reg = torch.isfinite(t) & (self.ps_delta > 0)
+        loss = 1e-3 * (p ** 2).mean()
+        if reg.any():
+            loss = loss + F.huber_loss(d[reg], t[reg], delta=self.ps_delta, reduction="sum") / len(yt)
+        if (~reg).any():
+            loss = loss + F.binary_cross_entropy_with_logits(d[~reg], yt[~reg], reduction="sum") / len(yt)
         g = self.step_opt("ps", loss)
         sure = (yt - 0.5).abs() > 0.1
         return {"ps_loss": float(loss.detach()), "ps_acc": float(((d > 0) == (yt > 0.5))[sure].float().mean()) if sure.any() else 0.0, "ps_abs": float(p.abs().mean().detach()), "g_ps": float(g)}
@@ -1023,7 +1030,7 @@ class Squirrel(nn.Module):
                 "rng": self.rng.bit_generator.state, "gen": self.gen.get_state(), "torch": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
                 "cfg": {"n": self.n, "shuffle": self.shuffle, "beta": self.beta, "ratio": self.ratio, "size": self.size, "B": self.B, "T": self.T, "Hz": self.Hz, "old": self.old,
                         "gamma": self.gamma, "lam": self.lam, "eta": self.eta, "warm": self.warm, "contrast": self.contrast_w, "goal_p": self.goal_p, "plan": self.plan,
-                        "plan_h": self.plan_h, "explore": self.explore, "kappa": self.kappa, "mc": self.mc, "sil": self.sil, "stick": self.stick, "lr": self.lr, "plan_q": self.plan_q, "plan_prior": self.plan_prior, "plan_m": self.plan_m, "nav": self.nav, "cap": None if self.replay is None else self.replay.c * self.n},
+                        "plan_h": self.plan_h, "explore": self.explore, "kappa": self.kappa, "mc": self.mc, "sil": self.sil, "stick": self.stick, "lr": self.lr, "plan_q": self.plan_q, "plan_prior": self.plan_prior, "plan_m": self.plan_m, "nav": self.nav, "ps_delta": self.ps_delta, "cap": None if self.replay is None else self.replay.c * self.n},
                 "replay_t": None if self.replay is None else self.replay.t, "goal_f": self.goal_f.cpu()}
 
     def save(self, path, replay=False):
@@ -1145,20 +1152,21 @@ class Judged:
         for _ in range(16):
             a, b = (int(v) for v in rng.integers(len(t), size=2))
             if abs(t[a] - t[b]) >= self.gap:
-                return a, b, 1.0 / (1.0 + np.exp(-(s[a] - s[b]) / self.tau))
+                d = (s[a] - s[b]) / self.tau
+                return a, b, 1.0 / (1.0 + np.exp(-d)), d
         r = int(rng.integers(len(q["y"])))
-        return q["ia"][r], q["ib"][r], q["y"][r]
+        return q["ia"][r], q["ib"][r], q["y"][r], np.nan
 
     def get(self, i, r, rng=None):
         q = self.parts[i]
         if "xs" not in q:
-            return tuple(q[k][r] for k in self.KEYS)
+            return tuple(q[k][r] for k in self.KEYS) + (np.float32(np.nan),)
         if r < 0 and self.soft(q):
-            a, b, y = self.pair(q, rng)
+            a, b, y, d = self.pair(q, rng)
         else:
             r = r if r >= 0 else int(rng.integers(len(q["y"])))
-            a, b, y = q["ia"][r], q["ib"][r], q["y"][r]
-        return q["xs"][a], q["as"][a], q["fs"][a], q["xs"][b], q["as"][b], q["fs"][b], np.float32(y)
+            a, b, y, d = q["ia"][r], q["ib"][r], q["y"][r], np.nan
+        return q["xs"][a], q["as"][a], q["fs"][a], q["xs"][b], q["as"][b], q["fs"][b], np.float32(y), np.float32(d)
 
     def sample(self, rng, B, val=False):
         if val:
@@ -1170,7 +1178,7 @@ class Judged:
             if k:
                 pick = np.concatenate([pick, np.stack([np.array(res)[rng.integers(len(res), size=k)], -np.ones(k, int)], 1)])
         items = [self.get(int(i), int(r), rng) for i, r in pick]
-        return tuple(np.stack([it[k] for it in items]) for k in range(len(self.KEYS)))
+        return tuple(np.stack([it[k] for it in items]) for k in range(len(self.KEYS) + 1))
 
 
 def load(path, n, device="cuda", learn=True, replay=True, **kw):
@@ -1179,4 +1187,5 @@ def load(path, n, device="cuda", learn=True, replay=True, **kw):
     agent = Squirrel(n, device, learn=learn, **(keep | {k: v for k, v in kw.items() if v is not None}))
     if path and Path(path).exists():
         agent.restore(path, replay=replay and learn and cfg.get("n") == n, opt=learn)
+    agent.ps_delta = float(cfg.get("ps_delta", 0.0))
     return agent

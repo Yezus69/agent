@@ -357,7 +357,7 @@ def test_split_learner_trains_on_the_shared_replay_and_play_loads_its_weights(tm
     run.mkdir()
     cfg = dict(learn_device=DEV, run=str(run), envs=n, old=0.0, stores="", labels="", focus=0.25, shuffle=0, seed=7, pub_every=1.0, log_every=1.0, keep_min=0.05,
                beta=0.01, ratio=64.0, cap=90000, size="S", batch=8, plan=1, plan_h=10, explore=0.2, contrast=1.0, goal_p=0.25, kappa=0.05, mc=1.0, sil=1.0, stick=0.75,
-               lr=1e-4, plan_q=0.0, plan_prior=0.02, plan_m=8, nav=0.5, progress=0, judged_shuffle=0, ps_every=1)
+               lr=1e-4, plan_q=0.0, plan_prior=0.02, plan_m=8, nav=0.5, progress=0, judged_shuffle=0, ps_every=1, ps_huber=0.0)
     ag = sq.load(str(src), n, DEV, learn=True, **drv.knobs(argparse.Namespace(**cfg)))
     w0 = {k: v.clone() for k, v in ag.actor.state_dict().items()}
     arrays = ag.replay.share()
@@ -518,7 +518,8 @@ def test_whole_life_reviews_judge_only_ended_lives_and_label_pairs_inside_one_li
             ta, tb = tick[z["ia"]], tick[z["ib"]]
             assert ((z["y"] == 1.0) == (ta > tb)).all() and (z["y"] != 0.5).all() and (np.abs(ta - tb) >= 50).all()
     jd = sq.Judged(run / "judged")
-    xa, aa, fa, xb, ab, fb, y = jd.sample(np.random.default_rng(0), 32)
+    xa, aa, fa, xb, ab, fb, y, t = jd.sample(np.random.default_rng(0), 32)
+    assert np.isnan(t).all()
     ta = xa[:, -1, 0, 0, 1].astype(int) * 100 + xa[:, -1, 0, 0, 0]
     tb = xb[:, -1, 0, 0, 1].astype(int) * 100 + xb[:, -1, 0, 0, 0]
     assert ((y == 1.0) == (ta > tb)).all() and xa.shape[1:] == (sq.WIN, *GRID, K)
@@ -535,7 +536,7 @@ def test_judged_pool_mixes_pair_and_review_chunks_shuffles_inside_each_and_caps_
                  y=np.array([0.0, 0.0, 1.0, 0.5], np.float32))
     jd = sq.Judged(tmp_path, cap=2)
     assert jd.parts[1] is None and jd.parts[2] is not None and len(jd) + len(jd.val) == 12
-    xa, aa, fa, xb, ab, fb, y = jd.sample(np.random.default_rng(1), 64)
+    xa, aa, fa, xb, ab, fb, y, t = jd.sample(np.random.default_rng(1), 64)
     va, vb = xa[:, 0, 0, 0, 0].astype(int), xb[:, 0, 0, 0, 0].astype(int)
     old = va == 1
     assert (vb[old] == 2).all() and not ((va >= 10) & (va < 20)).any()
@@ -608,7 +609,8 @@ def test_reviews_store_anchor_ticks_and_ratings_and_soft_pairs_follow_them(tmp_p
             d = z["rs"][z["ia"]] - z["rs"][z["ib"]]
             assert ((z["y"] == 1.0) == (d > 5.0)).all()
     jd = sq.Judged(run / "judged", tau=5.0)
-    xa, aa, fa, xb, ab, fb, y = jd.sample(np.random.default_rng(0), 256)
+    xa, aa, fa, xb, ab, fb, y, t = jd.sample(np.random.default_rng(0), 256)
+    assert np.allclose(y, 1 / (1 + np.exp(-t)), atol=1e-5)
     ta = xa[:, -1, 0, 0, 1].astype(int) * 100 + xa[:, -1, 0, 0, 0]
     tb = xb[:, -1, 0, 0, 1].astype(int) * 100 + xb[:, -1, 0, 0, 0]
     assert (np.abs(ta - tb) >= 50).all() and ((y > 0.5) == (ta > tb)).all()
@@ -619,7 +621,7 @@ def test_reviews_store_anchor_ticks_and_ratings_and_soft_pairs_follow_them(tmp_p
     want = 1 / (1 + np.exp(-np.array([rs[a] - rs[b] for a, b in zip(ta, tb, strict=True)]) / 5.0))
     assert np.allclose(y, want, atol=1e-5) and len(np.unique(y.round(4))) > 3
     assert jd.has_val()
-    vy = jd.sample(np.random.default_rng(0), 64, val=True)[-1]
+    vy = jd.sample(np.random.default_rng(0), 64, val=True)[6]
     assert set(np.unique(vy).tolist()) <= {0.0, 0.5, 1.0}
 
 
@@ -689,3 +691,20 @@ def test_reviews_add_anchors_at_the_top_rated_frames(tmp_path):
     js = [json.loads(x) for x in open(run / "judge.jsonl")]
     sizes = {j["body"]: len(np.load(run / "judged" / f"c{c:04d}.npz")["xs"]) for c, j in enumerate(js, 1) if j["life"] == 0}
     assert sizes[0] == sizes[1] and sizes[0] >= 11
+
+
+def test_huber_sense_regresses_rating_differences_and_keeps_bradley_terry_for_unrated_pairs(tmp_path):
+    for c, top in enumerate([10, 50, 30]):
+        _review_chunk(tmp_path, c, top)
+    m = 4
+    np.savez(tmp_path / "c0003.npz", xa=np.full((m, 2, *GRID, K), 1, np.int8), aa=np.zeros((m, 2, 1 + NB), np.uint8), fa=np.ones((m, 2), bool),
+             xb=np.full((m, 2, *GRID, K), 2, np.int8), ab=np.zeros((m, 2, 1 + NB), np.uint8), fb=np.ones((m, 2), bool), y=np.array([1, 0, 0.5, 1], np.float32))
+    jd = sq.Judged(tmp_path, tau=5.0)
+    b = jd.sample(np.random.default_rng(0), 128)
+    rated = np.isfinite(b[7])
+    assert rated.any() and (~rated).any() and np.allclose(b[6][rated], 1 / (1 + np.exp(-b[7][rated])), atol=1e-5)
+    ag = Squirrel(2, DEV, seed=3, cap=1000, warm=10 ** 9)
+    ag.ps_delta = 2.0
+    before = [p.detach().clone() for p in ag.ps.parameters()]
+    st = ag.ps_step(jd, B=32)
+    assert np.isfinite(st["ps_loss"]) and any(not torch.equal(a, p) for a, p in zip(before, ag.ps.parameters(), strict=True))

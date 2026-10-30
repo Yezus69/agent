@@ -610,6 +610,7 @@ def learner(cfg, src, arrays):
             agent.prefill()
         agent.stores.start(a.seed, agent.T, workers=12)
     rng = np.random.default_rng(54321)
+    agent.ps_delta = a.ps_huber
     judged, ps = (Judged(run / "judged", shuffle=bool(a.judged_shuffle), seed=a.seed, cap=a.judged_cap, tau=a.ps_tau, front=a.judged_front, share=a.judged_share) if a.progress else None), {}
     if judged is not None and a.judged_front:
         judged.frontier(agent.novelty(judged))
@@ -921,6 +922,7 @@ def main():
     ap.add_argument("--judge-per", type=int, default=64, help="review mode: labelled pairs per review, half ordered and half equal where available")
     ap.add_argument("--judge-fine", type=int, default=1, help="review mode: ask for finer ratings (the same spot the same number, nearer the way on higher inside an area, one decimal)")
     ap.add_argument("--ps-tau", type=float, default=0.0, help="review chunks with the thinker's per-anchor ratings: the sense learns from pairs of any two anchors of one review at least 5 s apart, labelled sigmoid(rating difference / tau), so its difference fits the ratings' difference / tau (0 = the stored hard pairs with the --judge-margin band)")
+    ap.add_argument("--ps-huber", type=float, default=0.0, help="with --ps-tau: the sense regresses its difference on the two anchors' rating difference / tau with a Huber loss of this delta (big misses keep pulling, unlike the sigmoid labels' bounded pull); pairs without ratings keep the Bradley-Terry loss; 0 = Bradley-Terry on sigmoid(difference / tau)")
     ap.add_argument("--judged-front", type=int, default=0, help="the frontier reserve: review chunks whose top-rated anchors are newest to the world model (mean distance to the 10 nearest anchors of other reviews, in its state with the posterior mode; only reviews whose top rating is at least the pool median), rescored every 5 minutes and kept beyond --judged-cap")
     ap.add_argument("--judged-share", type=float, default=0.0, help="share of each sense batch drawn from the frontier reserve")
     ap.add_argument("--judged-cap", type=int, default=200, help="review chunks (one per reviewed life) kept in the learner's memory, newest first; older ones stay on disk")
@@ -972,6 +974,7 @@ def main():
             print(json.dumps({"repay": rep}), flush=True)
             open(run / "repay.json", "w").write(json.dumps(rep))
         if a.ps_pre and src != str(own):
+            agent.ps_delta = a.ps_huber
             jp = Judged(jd, shuffle=bool(a.judged_shuffle), seed=a.seed, cap=a.judged_cap, tau=a.ps_tau, front=a.judged_front, share=a.judged_share)
             if a.judged_front:
                 jp.frontier(agent.novelty(jp))

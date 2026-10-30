@@ -24,7 +24,7 @@ from landings import telemetry
 ZONES = ("climb", "slope", "foot", "base", "course_low", "course_entry", "grounds", "castle", "courtyard", "other_level", "transition", "none")
 GROUPS = {"wm": ("enc", "rssm", "dec", "rew", "reach"), "actor": ("actor",), "critic": ("critic", "outcome"), "ens": ("ens",), "map": ("phi", "prog", "qout"), "ps": ("ps",)}
 TERMS = {"wm": ("rec", "rew", "dyn", "rep", "contrast", "reach"), "ens": ("ens",), "actor": ("actor_ext", "actor_int", "actor_goal", "actor_ent", "sil"),
-         "critic": ("critic_ext_ret", "critic_ext_slow", "critic_int_ret", "critic_int_slow", "critic_goal_ret", "critic_goal_slow", "critic_mc", "outcome_mc"), "ps": ("ps_bt", "ps_l2")}
+         "critic": ("critic_ext_ret", "critic_ext_slow", "critic_int_ret", "critic_int_slow", "critic_goal_ret", "critic_goal_slow", "critic_mc", "outcome_mc"), "ps": ("ps_huber", "ps_bt", "ps_l2")}
 CLIP = {"wm": 1000.0, "actor": 100.0, "critic": 100.0, "ens": 100.0, "map": 100.0, "ps": 100.0}
 HEADS = ("ps", "v_ext", "v_int", "v_goal", "v_slow", "outcome", "rew", "ent", "disag")
 OFFS = np.arange(-300, 51, 5)
@@ -123,17 +123,27 @@ def anchors(run):
     return out
 
 
-def pool(jdir, cap, seed=None):
+def pool(jdir, cap, seed=None, tau=0.0, reserve=(), share=0.0):
     parts = []
     for j, p in enumerate(sorted(Path(jdir).glob("c*.npz"))):
         m = members(p)
-        y = np.array(mm(m["y"]), np.float32)
-        parts.append({"name": p.name, "m": m, "y": y, "ys": np.random.default_rng([seed, j]).permutation(y) if seed is not None else y, "rev": "xs" in m})
-    rev = [i for i, q in enumerate(parts) if q["rev"]]
-    drop = set(rev[:max(0, len(rev) - cap)]) if cap else set()
-    idx = np.array([(i, r) for i, q in enumerate(parts) if i not in drop for r in range(len(q["y"]))], int).reshape(-1, 2)
+        side = p.with_name("r" + p.name[1:])
+        if "xs" in m and "rs" not in m and side.exists():
+            m |= members(side)
+        y, rs = np.array(mm(m["y"]), np.float32), np.array(mm(m["rs"]), np.float64) if "rs" in m else None
+        rng = np.random.default_rng([seed, j]) if seed is not None else None
+        ys, rss = (rng.permutation(y), None if rs is None else rng.permutation(rs)) if rng is not None else (y, rs)
+        parts.append({"name": p.name, "m": m, "y": y, "ys": ys, "rs": rss, "ts": np.array(mm(m["ts"]), np.int64) if "ts" in m else None, "rev": "xs" in m})
+    res = [i for i, q in enumerate(parts) if q["name"] in set(reserve)]
+    old = [i for i, q in enumerate(parts) if q["rev"] and i not in res]
+    drop = set(old[:max(0, len(old) - cap)]) if cap else set()
+    kept = [i for i in range(len(parts)) if i not in drop]
+    idx = np.array([(i, r) for i in kept for r in range(len(parts[i]["y"]))], int).reshape(-1, 2)
     held = idx[:, 1] % 10 == 9
-    return parts, idx[~held], idx[held]
+    soft = np.array([tau > 0 and parts[i]["rs"] is not None for i in idx[:, 0]], bool)
+    rv = np.array([parts[i]["rev"] for i in idx[:, 0]], bool)
+    train = np.where(soft[:, None], np.stack([idx[:, 0], -np.ones(len(idx), int)], 1), idx)[~held]
+    return {"parts": parts, "kept": kept, "train": train, "val": idx[held & rv] if (held & rv).any() else idx[held], "reserve": res, "tau": tau, "share": share}
 
 
 def pair(q, r):
@@ -142,6 +152,19 @@ def pair(q, r):
         ia, ib = int(mm(m["ia"])[r]), int(mm(m["ib"])[r])
         return tuple(np.array(mm(m[k])[j]) for j in (ia, ib) for k in ("xs", "as", "fs"))
     return tuple(np.array(mm(m[k])[r]) for k in ("xa", "aa", "fa", "xb", "ab", "fb"))
+
+
+def draw(pl, i, r, rng, gap=50):
+    q = pl["parts"][i]
+    if r < 0 and pl["tau"] > 0 and q["rs"] is not None:
+        t, s = q["ts"], q["rs"]
+        for _ in range(16):
+            a, b = (int(v) for v in rng.integers(len(t), size=2))
+            if abs(t[a] - t[b]) >= gap:
+                d = (s[a] - s[b]) / pl["tau"]
+                return tuple(np.array(mm(q["m"][k])[j]) for j in (a, b) for k in ("xs", "as", "fs")) + (np.float32(1.0 / (1.0 + np.exp(-d))), np.float32(d))
+    r = r if r >= 0 else int(rng.integers(len(q["y"])))
+    return pair(q, r) + (np.float32(q["ys"][r]), np.float32(np.nan))
 
 
 def bce(d, y):
@@ -205,7 +228,7 @@ def weights(ag, prev):
     c = torch.cat([p.detach().float().flatten() for p in ag.critic.parameters()])
     s = torch.cat([p.detach().float().flatten() for p in ag.slow.parameters()])
     out["slow_lag"] = sig(float((s - c).norm() / c.norm()))
-    out["buffers"] = {k: np.asarray(getattr(ag, k).detach().cpu()).round(5).tolist() for k in ("int_m", "ret_lo", "ret_hi", "a_std", "lam_map")}
+    out["buffers"] = {k: [sig(v) for v in np.atleast_1d(getattr(ag, k).detach().float().cpu().numpy())] for k in ("int_m", "ret_lo", "ret_hi", "a_std", "lam_map")}
     return out
 
 
@@ -345,16 +368,26 @@ def ac_terms(ag, feat, gfeat, gm, real):
 
 
 def ps_terms(ag, pl, rng, seed, B=64):
-    parts, train, _ = pl
-    items = [pair(parts[i], r) + (parts[i]["ys"][r],) for i, r in train[rng.integers(len(train), size=B)]]
-    jb = tuple(np.stack([np.asarray(it[k]) for it in items]) for k in range(7))
-    xa, aa, fa, xb, ab, fb, y = jb
+    res = pl["reserve"]
+    k = int(round(B * pl["share"])) if res else 0
+    pick = pl["train"][rng.integers(len(pl["train"]), size=B - k)]
+    if k:
+        pick = np.concatenate([pick, np.stack([np.array(res)[rng.integers(len(res), size=k)], -np.ones(k, int)], 1)])
+    items = [draw(pl, int(i), int(r), rng) for i, r in pick]
+    jb = tuple(np.stack([np.asarray(it[k]) for it in items]) for k in range(8))
+    xa, aa, fa, xb, ab, fb, y, tt = jb
     torch.manual_seed(seed + 1)
     with torch.no_grad(), ag.amp():
         h, z, _, _ = ag.observe_seq(torch.as_tensor(np.concatenate([xa, xb]), device=ag.dev), onehot(torch.as_tensor(np.concatenate([aa, ab]), device=ag.dev)), torch.as_tensor(np.concatenate([fa, fb]), device=ag.dev))
     p = ag.ps_value(torch.cat([h[:, -1], z[:, -1]], -1).float())
-    d, yt = p[:B] - p[B:], torch.as_tensor(y, device=ag.dev, dtype=torch.float32)
-    return {"ps_bt": F.binary_cross_entropy_with_logits(d, yt), "ps_l2": 1e-3 * (p ** 2).mean()}, {"ps_batch_acc": acc(d.detach().cpu().numpy(), y), "ps_abs": sig(float(p.detach().abs().mean()))}, jb
+    d, yt, t = p[:B] - p[B:], torch.as_tensor(y, device=ag.dev, dtype=torch.float32), torch.as_tensor(tt, device=ag.dev, dtype=torch.float32)
+    reg = torch.isfinite(t) & (ag.ps_delta > 0)
+    terms = {"ps_l2": 1e-3 * (p ** 2).mean()}
+    if reg.any():
+        terms["ps_huber"] = F.huber_loss(d[reg], t[reg], delta=ag.ps_delta, reduction="sum") / B
+    if (~reg).any():
+        terms["ps_bt"] = F.binary_cross_entropy_with_logits(d[~reg], yt[~reg], reduction="sum") / B
+    return terms, {"ps_batch_acc": acc(d.detach().cpu().numpy(), y), "ps_abs": sig(float(p.detach().abs().mean())), "ps_huber_pairs": int(reg.sum())}, jb
 
 
 class Fixed:
@@ -504,29 +537,31 @@ def gradients(ag, batch, opt, pl, seed):
 @torch.no_grad()
 def sense_eval(ag, pl, seed=0, ns=4):
     torch.manual_seed(seed)
-    parts, train, val = pl
-    out = {"pool_parts": int(len({i for i, _ in np.concatenate([train, val])})), "pool_train_pairs": int(len(train)), "pool_val_pairs": int(len(val))}
-    used = sorted({int(i) for i, _ in np.concatenate([train, val]) if parts[i]["rev"]})
-    D = {"train": [], "val": []}
-    for i in used:
+    parts = pl["parts"]
+    out = {"pool_parts": len(pl["kept"]), "pool_train_entries": int(len(pl["train"])), "pool_val_pairs": int(len(pl["val"])), "reserve": [parts[i]["name"] for i in pl["reserve"]], "tau": pl["tau"]}
+    D, rho = {"train": [], "val": []}, []
+    for i in [i for i in pl["kept"] if parts[i]["rev"]]:
         m = parts[i]["m"]
         ps = mheads(ag, mm(m["xs"]), mm(m["as"]), mm(m["fs"]), ns)[0]["ps"]
         ia, ib = np.array(mm(m["ia"])), np.array(mm(m["ib"]))
         for r in range(len(ia)):
             D["val" if r % 10 == 9 else "train"].append((ps[ia[r]] - ps[ib[r]], parts[i]["y"][r], parts[i]["ys"][r]))
+        rs = parts[i]["rs"]
+        if rs is not None and len(rs) == len(ps) and rs.std() > 0 and ps.std() > 0:
+            rho.append(np.corrcoef(np.argsort(np.argsort(ps)), np.argsort(np.argsort(rs)))[0, 1])
     for k, v in D.items():
         if v:
             d, y, ys = (np.array(c, np.float32) for c in zip(*v, strict=True))
             out[f"review_{k}"] = {"pairs": len(d), "bce": sig(bce(d, y)), "acc": acc(d, y), "bce_seen": sig(bce(d, ys)), "acc_seen": acc(d, ys)}
-    for nm, sel in (("old_val_first256", val[np.array([not parts[i]["rev"] for i, _ in val], bool)][:256]), ("old_train_512", train[np.array([not parts[i]["rev"] for i, _ in train], bool)][:512])):
+    out["review_rank_corr_seen"] = sig(np.mean(rho)) if rho else None
+    olds = np.array([(i, r) for i in pl["kept"] if not parts[i]["rev"] for r in range(len(parts[i]["y"]))], int).reshape(-1, 2)
+    for nm, sel in (("old_val_first256", olds[olds[:, 1] % 10 == 9][:256]), ("old_train_512", olds[olds[:, 1] % 10 != 9][:512])):
         if len(sel):
             items = [pair(parts[i], r) for i, r in sel]
             pa = mheads(ag, np.stack([it[0] for it in items]), np.stack([it[1] for it in items]), np.stack([it[2] for it in items]), ns)[0]["ps"]
             pb = mheads(ag, np.stack([it[3] for it in items]), np.stack([it[4] for it in items]), np.stack([it[5] for it in items]), ns)[0]["ps"]
             y, ys = np.array([parts[i]["y"][r] for i, r in sel]), np.array([parts[i]["ys"][r] for i, r in sel])
             out[nm] = {"pairs": len(sel), "bce": sig(bce(pa - pb, y)), "acc": acc(pa - pb, y), "bce_seen": sig(bce(pa - pb, ys)), "acc_seen": acc(pa - pb, ys)}
-    first = val[:256]
-    out["ps_eval_first256_is_old"] = sig(float(np.mean([not parts[i]["rev"] for i, _ in first]))) if len(first) else None
     return out
 
 
@@ -536,6 +571,7 @@ def anchor_probe(ag, jdir, runs, zmaps, rep, rep_run, row_off, cap=600, seed=0, 
     rng, cand, check = np.random.default_rng(seed), [], {"chunks": 0, "label_match": 0, "replay_checked": 0, "replay_equal": 0}
     for run in runs:
         Z = zmaps[run]
+        mg = json.load(open(Path(run) / "config.json")).get("judge_margin", 5.0) if (Path(run) / "config.json").exists() else 5.0
         for an in anchors(run):
             p = Path(jdir) / an["name"]
             if not p.exists():
@@ -543,7 +579,7 @@ def anchor_probe(ag, jdir, runs, zmaps, rep, rep_run, row_off, cap=600, seed=0, 
             m = members(p)
             ia, ib, y = np.array(mm(m["ia"])), np.array(mm(m["ib"])), np.array(mm(m["y"]))
             pr = an["terra"]
-            ok = m["xs"][3][0] == len(pr) and bool((np.where(pr[ia] - pr[ib] > 1.0, 1.0, np.where(pr[ib] - pr[ia] > 1.0, 0.0, 0.5)) == y).all())
+            ok = m["xs"][3][0] == len(pr) and bool((np.where(pr[ia] - pr[ib] > mg, 1.0, np.where(pr[ib] - pr[ia] > mg, 0.0, 0.5)) == y).all())
             check["chunks"] += 1
             check["label_match"] += int(ok)
             if not ok:
@@ -577,8 +613,11 @@ def anchor_probe(ag, jdir, runs, zmaps, rep, rep_run, row_off, cap=600, seed=0, 
     out = {"check": check, "zones": {}}
     for k in sorted(set(zk.tolist())):
         msk = zk == k
-        out["zones"][ZONES[k]] = {"n": int(msk.sum()), "of": len(by[k]), "terra": sig(terra[msk].mean()), **{h: sig(np.nanmean(H[h][msk])) for h in ("ps", "v_ext", "outcome", "rew", "ent")},
-                                  "press": dict(zip(BUTTONS7, b[msk].mean(0).round(4).tolist(), strict=True))}
+        out["zones"][ZONES[k]] = {"n": int(msk.sum()), "of": len(by[k]), "terra": sig(terra[msk].mean()), "terra_median": sig(np.median(terra[msk])), "ps_median": sig(np.median(H["ps"][msk])),
+                                  **{h: sig(np.nanmean(H[h][msk])) for h in ("ps", "v_ext", "outcome", "rew", "ent")}, "press": dict(zip(BUTTONS7, b[msk].mean(0).round(4).tolist(), strict=True))}
+    top, low = zk == ZONES.index("climb"), np.isin(zk, [ZONES.index("foot"), ZONES.index("base")])
+    if top.any() and low.any():
+        out["frontier_gap"] = {h: sig(np.median(v[top]) - np.median(v[low])) for h, v in (("ps", H["ps"]), ("outcome", H["outcome"]), ("v_ext", H["v_ext"]), ("terra", terra))} | {"climb": int(top.sum()), "foot_base": int(low.sum())}
     rk = lambda v: np.argsort(np.argsort(v))
     out["rank_corr_sense_terra"] = sig(np.corrcoef(rk(H["ps"]), rk(terra))[0, 1])
     out["rank_corr_outcome_terra"] = sig(np.corrcoef(rk(H["outcome"]), rk(terra))[0, 1])
@@ -784,8 +823,6 @@ def flags(res):
     rv = sense.get("review_val", {})
     if rv and (rv.get("acc") or 0) < 0.65:
         out.append(f"SENSE fits Terra's held-out review pairs poorly: acc {rv.get('acc')} (bce {rv.get('bce')})")
-    if sense.get("ps_eval_first256_is_old"):
-        out.append(f"INSTRUMENT: the learner's logged ps_val_acc reads {sense['ps_eval_first256_is_old']:.0%} old pairwise chunks, not Terra's recent reviews")
     an = res.get("anchors", {}).get("zones", {})
     for top in ("climb", "slope"):
         if top in an and "foot" in an and an[top]["terra"] > an["foot"]["terra"] and an[top]["ps"] <= an["foot"]["ps"]:
@@ -803,6 +840,12 @@ def flags(res):
         if pre and np.mean(pre) <= 0:
             out.append(f"CREDIT: the outcome head does not rise over the 15-tick imagination horizon before positive payments (mean change {np.mean(pre):.3f} at -60..-15): imagination cannot credit the decisions that led to them")
     return out
+
+
+def first_off(run):
+    p = Path(run) / "judge.jsonl"
+    line = open(p).readline() if p.exists() else ""
+    return json.loads(line)["row_off"] if line.strip() else None
 
 
 def main():
@@ -826,9 +869,7 @@ def main():
     rep = Rep(a.replay)
     runs = [r for r in a.telem_run.split(",") if r]
     conf = json.load(open(Path(runs[0]) / "config.json")) if runs and (Path(runs[0]) / "config.json").exists() else {}
-    row_off = a.row_off
-    if row_off is None and runs and (Path(runs[0]) / "judge.jsonl").exists():
-        row_off = json.loads(open(Path(runs[0]) / "judge.jsonl").readline())["row_off"]
+    row_off = a.row_off if a.row_off is not None else first_off(runs[0]) if runs else None
     meta = json.load(open(Path(runs[0]) / "meta.json")) if runs and (Path(runs[0]) / "meta.json").exists() else {}
     if row_off is None and meta:
         row_off = rep.t - meta["ticks"]
@@ -848,8 +889,13 @@ def main():
     res["batch"] = {"B": ag.B, "T": ag.T, "r_pos": int((batch[2] > 0).sum()), "r_neg": int((batch[2] < 0).sum()), "first": int(batch[3].sum()), "G_finite": int(np.isfinite(batch[4]).sum()), "held": int(batch[5].sum())}
     res["activations"], res["rssm"] = activations(ag, batch[0], batch[1], batch[3])
     T["activations"] = time.time() - t0
-    seen = conf.get("seed") if conf.get("judged_shuffle") else None
-    pl = pool(a.judged, a.judged_cap if a.judged_cap is not None else conf.get("judged_cap", 200), seen) if a.judged else None
+    seen, reserve = conf.get("seed") if conf.get("judged_shuffle") else None, []
+    if conf.get("judged_front") and (Path(runs[0]) / "learn.jsonl").exists():
+        for line in open(Path(runs[0]) / "learn.jsonl"):
+            row = json.loads(line)
+            if "reserve_chunks" in row and row.get("updates", 0) <= ag.updates:
+                reserve = row["reserve_chunks"]
+    pl = pool(a.judged, a.judged_cap if a.judged_cap is not None else conf.get("judged_cap", 200), seen, conf.get("ps_tau") or 0.0, reserve, conf.get("judged_share") or 0.0) if a.judged else None
     if a.grad:
         res["grads"], tots, jb = gradients(ag, batch, opt, pl, a.seed)
         T["grads"] = time.time() - t0
@@ -870,10 +916,14 @@ def main():
     r, dead, f, G = rep.s["r"][k], rep.s["dead"][k], rep.s["f"][k], np.where((rows < rep.t - MC_H)[:, None], rep.s["G"][k], np.nan)
     ok = np.zeros(r.shape, bool)
     ok[a.burn:] = True
+    offs = {u: row_off if j == 0 else first_off(u) for j, u in enumerate(runs)}
     if runs and runs[0] in zmaps and row_off is not None:
-        Z = zmaps[runs[0]]
-        ti = rows - row_off - 1
-        Zr = np.where(((ti >= 0) & (ti < len(Z)))[:, None], Z[np.clip(ti, 0, len(Z) - 1)], ZONES.index("none"))
+        Zr = np.full((len(rows), rep.n), ZONES.index("none"), np.int8)
+        for u in reversed([u for u in runs if u in zmaps and offs[u] is not None]):
+            ti = rows - offs[u] - 1
+            v = (ti >= 0) & (ti < len(zmaps[u]))
+            Zr[v] = zmaps[u][ti[v]]
+        res["zone_rows_by_run"] = {Path(u).name: int(((rows - offs[u] - 1 >= 0) & (rows - offs[u] - 1 < len(zmaps[u]))).sum()) for u in runs if u in zmaps and offs[u] is not None}
         res["zones"], res["zone_auc"] = zone_stats(Zr, S, G, ok, r, dead, f)
         if a.sheet:
             contact_sheet(a.sheet, runs[0], rows, row_off, Zr, S, ok, seed=a.seed)
