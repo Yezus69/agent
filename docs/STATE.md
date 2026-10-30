@@ -1,9 +1,14 @@
-# State (core, 2026-10-30 00:30): Step 2 (Q3-onelearner) running since 00:24, ends about 02:05
+# State (core, 2026-10-30 02:25): Step 2 done - R226 PP; nothing running; continuation card Q3-onelearner2 awaits the owner
 
-- Running: Q3-onelearner (runs/lab/Q3-onelearner/20261030-002356): learn (cuda:0) and the shuffled-judgement control (cuda:1),
-  32 bodies each, 100 live minutes; frozen reads of every 5-minute checkpoint by the watcher on cuda:2 (watch/watch.jsonl).
-  Bar: course entries before a first death at least 48 of 192 over the last four reads, above the control by 6, castle kept 116.
-  First window at 10 minutes: scripts/progress_sheet.py on learn (newest frames ranked by the sense, lives' paid by zone).
+- R226 PP (Q3-onelearner, runs/lab/Q3-onelearner/20261030-002356): the bar was not met - frozen course entries before a first
+  death, last four reads 26 of 192 (bar 48; reads 2, 4, 12, 8), castle 110 (line 116) - but the learner trained by Terra's
+  progress sense learned the painting jump where the shuffled control did not: control 1 of 192, R177 5 of 192; training entries
+  per painting-room visit 16.6 vs 0.6 percent, rising per block 0 -> 11-16. Minute-85 read 12 of 48 looked at: lives walk from
+  power-on to the painting, jump, pass the select screen, play in the course. Deaths 29 of 192 (R177 7): a death forfeits only the
+  life's positive progress. Closest to the Chain Chomp's post: frozen 1,122, training 713. Final sense: course above painting room
+  0.947, landing area above painting room 0.971, painting room above castle 0.666; control's sense at chance.
+- Next (owner's call): Q3-onelearner2 (committed, not launched) resumes both arms for another 100 minutes to test whether the
+  rising curve reaches the bar; Step 3 (the post) only after Step 2 passes. Known weakness: deaths.
 - Launch gate passed (00:24): the learn arm's pre-trained sense on 179,808 own moments (evaluator zones, evaluation only) ranks a
   course moment above a painting-room moment 0.939, above a castle moment 0.942, castle above grounds 0.974; painting room vs
   castle 0.50 (lost; Terra is weakest there too). Bootstrap runs/lab/Q3-onelearner-boot: chunks 0-4, 4,894 judged pairs.
