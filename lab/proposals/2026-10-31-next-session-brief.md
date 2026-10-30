@@ -18,9 +18,11 @@ learns new skills efficiently and in the end surpasses humans. SM64 is the test 
 
 ## Recommended order (owner decides)
 
-1. **Ratify a protected question for this direction** (lab/QUESTION.md is Q3, "proposed" since 10-26; everything since is an
-   instrument). Proposed wording: does the learner paid by the thinker's whole-life reviews keep getting further from power-on as
-   its own play grows, beside a frozen copy and a shuffled-review control? Rung B1. Only the owner changes QUESTION.md.
+1. **Ratify Q4** - drafted in lab/proposals/2026-10-30-Q4-draft.md (primary: bodies climbing above y 1,600 in the course before a
+   first death, R237's last read 0 of 48; no-regression lines on course entries and castle reach against q4_parent, the baseline
+   registered from R237's final checkpoint). When the owner says "ratify Q4": copy the draft to lab/QUESTION.md with status open,
+   then run, as a plain command of its own, `python scripts/lab.py decide --ratify Q4 --who owner --quote "<his words>"`. Then C0
+   (the evaluator's depth measure, four frozen reads of q4_parent, a 10-minute trace) and C1 as the draft says.
 2. **A 3-hour learning card** from R237's rev state: learn (reviews) on cuda:0, control (--judged-shuffle 1, labels permuted inside
    each review chunk) on cuda:1, frozen copy = R237's final checkpoint (add it to lab/baselines.json), watcher on cuda:2. Primary:
    in-course depth (scripts/keeps.py --depth 1: closest summit approach and climb per course visit, by hour); beside it frozen
