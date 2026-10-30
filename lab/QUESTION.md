@@ -45,8 +45,12 @@ and a shuffled-review control - while its course entries and castle reach hold?
 ## The primary and the evaluator (telemetry for evaluation only, H1)
 
 - Frozen lock-step reads from power-on: 48 bodies x 6 game-minutes, seed 9001, plan 1, presses held at 0.75 (as R226-R237).
-- **Primary:** bodies whose highest point in Bob-omb Battlefield, after the landing (first course frame at y <= 50) and before a
-  first death, reaches y >= 1,600 - of 48 per read. R237's last read: 0 of 48.
+- **Primary (amended D036 after R238):** bodies whose highest point within 5,000 of the summit plateau (3702, 4193, -3956), after
+  the landing (first course frame at y <= 50) and before a first death, reaches y >= 1,600 - of 48 per read (scripts/ladder.py
+  `mount`, watch rows `mount_1600_before_death`). The frozen copy: 0 of 192, its highest point on the mountain 1,531 (R238). As
+  ratified the primary counted any point in the course; of 4 crossings of 1,600 in 680 landed lives (R232, R237, R238) 3 were off
+  the route - a jump on the grey rock pile 8,937 from the summit, a tree 10,478 away - and 1 on the mountain's spiral path (2,094,
+  2,941 from the summit). Above 1,600 anywhere is reported beside it (the frozen copy 2 of 192).
 - Beside it: closest 3-D approach to the summit plateau (3702, 4193, -3956) per body in the course (R237: median 5,764; 12 of 48
   within 5,000), course entries, castle and painting-room reach, deaths, closest to the Chain Chomp's post; training-time depth
   per course visit (scripts/keeps.py --depth 1); contact sheets looked at before any number is believed.
@@ -59,13 +63,15 @@ and a shuffled-review control - while its course entries and castle reach hold?
 - **learn:** the system above, continued from q4_parent.
 - **control:** identical, the judge's labels permuted within each review (--judged-shuffle 1); its thinker sees the true lives; the
   same update counts.
-- **frozen:** q4_parent, read beside them on the same seed - its four reads before C1 are the regression line.
+- **frozen:** q4_parent, read before C1 on seeds 9001-9004 (R238: reads are deterministic per checkpoint and seed, so one seed read
+  four times would be one read counted four times) - 192 distinct lives, the regression line: course 156, castle 159 of 192.
 
 ## Steps (each a card)
 
 - **C0 (instruments, no rung):** (a) the frozen reads' depth measure added to the evaluator (per-body highest point after landing
   and closest summit approach; the watcher's current "climb" counts the entry drop) and checked on R237's reads with a looked-at
-  sheet; (b) four frozen reads of q4_parent; (c) a 10-minute trace of the exact C1 command, both arms.
+  sheet; (b) four frozen reads of q4_parent on seeds 9001-9004; (c) a 10-minute trace of the exact C1 command, both arms. (a) and
+  (b): R238.
 - **C1 (learning):** learn vs control from q4_parent for 3 hours (about 160 body-h per arm), frozen reads of both every 5 minutes,
   first window at 10 minutes (learners and senses update; the judge answers with no tool items; memory bounded).
 - **C2 (only if C1's primary stays flat while course entries hold):** one judge-side change - review the course part of each life
