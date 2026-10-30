@@ -71,7 +71,7 @@ Read AGENTS.md, docs/STATE.md, lab/QUESTION.md (Q4), then this. Verify every num
 5. Which signals actually change the actor's choices (gradient attribution by reward term: progress, death, curiosity, SIL)?
 6. What would make the frontier the place where most learning signal is produced, without making the agent brittle?
 
-## Model surgery at every run (the owner's request; build it once, run it at every first window and every end)
+## Model surgery at every run (a standing rule since D038, AGENTS.md protocol 4; build it once, run it at every first window and end)
 
 - Per layer and head: gradient norm, update/weight ratio, dead and saturated units, activation scale; flag anything idle.
 - The sense on fixed probe sets drawn from the agent's own frames: castle, painting room, trench, foot, path, summit if ever seen.

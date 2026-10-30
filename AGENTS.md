@@ -148,7 +148,13 @@ anything else. The game itself refuses to start outside a launch snapshot.
    - its gradient depends on the action;
    - the decisive action can fire;
    - the sensors read true on a contact sheet someone looked at;
-   - no telemetry is in the loop.
+   - no telemetry is in the loop;
+   - **model surgery** (owner, D038), repeated at the end of every run that trains a network:
+     - per layer and head: gradient norm, update size, dead and saturated units;
+     - the reward, the progress sense and the critic on fixed probe sets of the agent's own frames, the frontier included;
+     - whether credit reaches back in time from an outcome to the decisions that caused it.
+
+     A part found idle or broken is a broken instrument.
 
    Stop early only for a broken instrument, a constraint breach or spend.
 5. **Every verdict goes to `lab/results.jsonl`** (`scripts/lab.py result`) with a class:
