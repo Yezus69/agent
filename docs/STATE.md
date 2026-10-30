@@ -1,17 +1,17 @@
-# State (core, 2026-10-29 22:40): one-learner brief - Steps 0 and 1 passed, Step 2 built; Q3-capture ends about 23:10
+# State (core, 2026-10-30 00:30): Step 2 (Q3-onelearner) running since 00:24, ends about 02:05
 
-- Running: Q3-capture (launched 21:26; 2 x 32 bodies of Q3-chooser4's learn setup on its own snapshot, capture on, 100 min).
-  Its weights are thrown away; its frames and saved replays are the data: runs/lab/Q3-capture/20261029-212652/{a,b}.
-- Step 0 done (R220 SP): R177's learner restored from aad2d05e, add-ons deleted; frozen read 34/23/0/7; smoke like R177.
-- Step 1 passed (R221 SP): Terra, three frames per moment, the brief and the star name - hub 0.92, in-course 0.89 (truth =
-  3-D distance to the summit plateau, gap 3000, on the owner's go-ahead), false preference 0.035, both orders 0.95; weakest
-  lobby vs painting room 23/34. One frame per moment was worse (dev hub 0.83).
-- Step 2 built (commit be647b28; cards Q3-onelearner-trace, Q3-onelearner): progress sense (128-unit head on the world model's
-  state, Bradley-Terry with ties on Terra's pair answers), reward = its change per tick, a death forfeits the life's positive
-  progress, arrivals pay nothing, the replay's old rewards cleared, no stores; Terra re-judges the 16 moments paid most beside
-  random own moments every 5 min; control = answers shuffled within chunks. Next when the capture ends: replication of R221 on
-  late frames (also the sense's held-out test), 1,000 bootstrap pairs of random own moments (scripts/judge_boot.py into
-  runs/lab/Q3-onelearner-boot), the 14-minute trace card, the trace file, then Q3-onelearner (100 min, first window at 10).
+- Running: Q3-onelearner (runs/lab/Q3-onelearner/20261030-002356): learn (cuda:0) and the shuffled-judgement control (cuda:1),
+  32 bodies each, 100 live minutes; frozen reads of every 5-minute checkpoint by the watcher on cuda:2 (watch/watch.jsonl).
+  Bar: course entries before a first death at least 48 of 192 over the last four reads, above the control by 6, castle kept 116.
+  First window at 10 minutes: scripts/progress_sheet.py on learn (newest frames ranked by the sense, lives' paid by zone).
+- Launch gate passed (00:24): the learn arm's pre-trained sense on 179,808 own moments (evaluator zones, evaluation only) ranks a
+  course moment above a painting-room moment 0.939, above a castle moment 0.942, castle above grounds 0.974; painting room vs
+  castle 0.50 (lost; Terra is weakest there too). Bootstrap runs/lab/Q3-onelearner-boot: chunks 0-4, 4,894 judged pairs.
+- Tonight's record: R219 SP capture; R220 SP Step 0; R221 SP Step 1 (hub 0.92, in-course 0.89, false pref 0.035, order 0.95);
+  R222 PP replication (in-course 0.796 on smaller gaps); R223 BR first trace (idle learner: ratio; per-tick jitter); R224 SP trace2
+  (path end to end; live judge fooled by overpaid grounds views -> generic HUD sentence in the prompt); R225 BR first Step 2 launch
+  stopped at its own sense gate (course vs painting room 0.68): too few course comparisons -> chunk 4 (pairs among the sense's top).
+- Codex meter 32 percent (cap 80, D031).
 
 Read AGENTS.md and lab/QUESTION.md first. Q3 remains proposed; everything below is a C0 instrument, not a B1 pass.
 No learned policy has taken a star. No checkpoint is promoted. All evidence and learned state remain.
