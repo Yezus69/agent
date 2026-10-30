@@ -77,6 +77,8 @@ def main():
     ap.add_argument("--chunk", type=int, default=0)
     ap.add_argument("--partner-ckpt", default="", help="rare mode: draw each partner from the moments this checkpoint's progress sense values highest (among 20,000 random own moments) instead of uniformly")
     ap.add_argument("--partner-top", type=float, default=0.2)
+    ap.add_argument("--rare-in-top", type=float, default=0.0, help="with --partner-ckpt: take the rare moments only among the moments the sense values in this top fraction, the rarest --rare-q of them")
+    ap.add_argument("--rare-q", type=float, default=0.05)
     ap.add_argument("--used", default="", help="comma-separated boot jsonl files whose moments are not used again")
     ap.add_argument("--exclude", default="", help="comma-separated pairs.json files (terra_pairs refs) whose moments are held out")
     ap.add_argument("--seed", type=int, default=0)
@@ -107,17 +109,22 @@ def main():
     if a.rare:
         rar = rarity(wins, cand)
         top = np.argsort(-rar)[:max(1, len(cand) // 100)]
-        rare = [cand[j] for j in rng.permutation(top) if lit(cand[j])][:a.rare]
-        seen, pool = set(rare), np.arange(len(cand))
+        pool = np.arange(len(cand))
         if a.partner_ckpt:
             from couch.agent.squirrel import load
             ag = load(a.partner_ckpt, 1, "cuda:2", learn=False, replay=False)
-            pool = rng.choice(len(cand), min(20000, len(cand)), replace=False)
+            pool = np.arange(len(cand)) if a.rare_in_top else rng.choice(len(cand), min(20000, len(cand)), replace=False)
             val = np.zeros(len(pool), np.float32)
-            for s in range(0, len(pool), 256):
-                w = [wins[cand[j][0]](cand[j][2], cand[j][1]) for j in pool[s:s + 256]]
-                val[s:s + 256] = ag.progress(ag.window_feat(*(np.stack(v) for v in zip(*w)))).cpu().numpy()
+            for s in range(0, len(pool), 512):
+                w = [wins[cand[j][0]](cand[j][2], cand[j][1]) for j in pool[s:s + 512]]
+                val[s:s + 512] = ag.progress(ag.window_feat(*(np.stack(v) for v in zip(*w)))).cpu().numpy()
+            if a.rare_in_top:
+                hi = np.flatnonzero(val >= np.quantile(val, 1 - a.rare_in_top))
+                top = hi[np.argsort(-rar[hi])[:max(1, int(len(hi) * a.rare_q))]]
             pool = pool[np.argsort(-val)[:int(len(pool) * a.partner_top)]]
+            pool = np.setdiff1d(pool, top)
+        rare = [cand[j] for j in rng.permutation(top) if lit(cand[j])][:a.rare]
+        seen = set(rare)
         for m in rare:
             r = next(cand[j] for j in rng.choice(pool, size=1000) if cand[j] not in seen and lit(cand[j]))
             seen.add(r)
