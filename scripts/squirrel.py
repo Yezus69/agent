@@ -137,10 +137,11 @@ class Frames:
 
 
 class Progress:
-    def __init__(self, run, agent, n, note=0.1, alpha=0.9, theta=0.5):
-        self.run, self.ag, self.n, self.note, self.alpha, self.theta = Path(run), agent, n, note, alpha, theta
+    def __init__(self, run, agent, n, note=0.1, alpha=0.9, theta=0.5, hold=0, cost=0.0):
+        self.run, self.ag, self.n, self.note, self.alpha, self.theta, self.hold, self.cost = Path(run), agent, n, note, alpha, theta, hold, cost
         self.sm, self.ref = np.full(n, np.nan, np.float32), np.full(n, np.nan, np.float32)
-        self.life, self.start = np.zeros(n, np.float32), np.zeros(n, int)
+        self.ring, self.pos, self.best = np.full((max(hold, 1), n), np.nan, np.float32), np.zeros(n, int), np.full(n, np.nan, np.float32)
+        self.life, self.start, self.lid = np.zeros(n, np.float32), np.zeros(n, int), np.zeros(n, int)
         self.lastf, self.rows, self.old = None, [], None
         self.acc = self.fresh()
         (self.run / "progress").mkdir(parents=True, exist_ok=True)
@@ -160,9 +161,11 @@ class Progress:
         self.acc["lives_ended"] += 1
         self.acc["life_paid_max"] = max(self.acc["life_paid_max"], float(self.life[i]))
         self.life[i], self.sm[i], self.ref[i], self.start[i] = 0.0, np.nan, np.nan, t
+        self.ring[:, i], self.pos[i], self.best[i] = np.nan, 0, np.nan
+        self.lid[i] += 1
 
     def death(self, row, i, t):
-        v = -max(float(self.life[i]), 0.0)
+        v = -max(float(self.life[i]), 0.0) - self.cost
         ok = self.ag.replay.reward(row, i, v, death=True) if self.ag.learn else True
         self.acc["forfeit"] += v
         self.acc["late"] += int(not ok)
@@ -177,10 +180,21 @@ class Progress:
         p = self.ag.progress(f).cpu().numpy()
         lit = ~dark
         self.sm = np.where(lit, np.where(np.isnan(self.sm), p, self.alpha * self.sm + (1 - self.alpha) * p), self.sm).astype(np.float32)
-        self.ref = np.where(np.isnan(self.ref), self.sm, self.ref).astype(np.float32)
-        gap = self.sm - self.ref
-        d = np.where(lit & (np.abs(gap) >= self.theta), gap, 0.0).astype(np.float32)
-        self.ref = np.where(d != 0, self.sm, self.ref).astype(np.float32)
+        if self.hold:
+            on = np.flatnonzero(lit)
+            self.ring[self.pos[on] % self.hold, on] = self.sm[on]
+            self.pos[on] += 1
+            held = self.ring.min(0)
+            ok = lit & np.isfinite(held) & (self.pos >= 2 * self.hold)
+            self.best = np.where(ok & np.isnan(self.best), held, self.best).astype(np.float32)
+            gap = held - self.best
+            d = np.where(ok & (gap >= self.theta), gap, 0.0).astype(np.float32)
+            self.best = np.where(d > 0, held, self.best).astype(np.float32)
+        else:
+            self.ref = np.where(np.isnan(self.ref), self.sm, self.ref).astype(np.float32)
+            gap = self.sm - self.ref
+            d = np.where(lit & (np.abs(gap) >= self.theta), gap, 0.0).astype(np.float32)
+            self.ref = np.where(d != 0, self.sm, self.ref).astype(np.float32)
         self.lastf = f.clone() if self.lastf is None else torch.where(torch.as_tensor(lit, device=f.device)[:, None], f, self.lastf)
         self.life += d
         for i in np.flatnonzero(np.abs(d) > 1e-4):
@@ -201,6 +215,7 @@ class Progress:
         if self.old is not None:
             shift = np.nan_to_num(self.ag.progress(self.lastf).cpu().numpy() - self.old)
             self.sm, self.ref, self.old = (self.sm + shift).astype(np.float32), (self.ref + shift).astype(np.float32), None
+            self.ring, self.best = (self.ring + shift).astype(np.float32), (self.best + shift).astype(np.float32)
 
     def report(self):
         out, self.acc = {k: round(v, 4) if isinstance(v, float) else v for k, v in self.acc.items()}, self.fresh()
@@ -208,14 +223,15 @@ class Progress:
 
 
 class Thinker:
-    def __init__(self, run, agent, n, every, k, s2, text, seed=0, keep=420, lo=30, hi=300):
+    def __init__(self, run, agent, n, every, k, s2, text, seed=0, keep=420, lo=30, hi=300, prog=None, probes=0, offsets=(2, 1, 0), span=(20, 60), front=0.75):
         self.run, self.ag, self.n, self.every, self.k, self.s2, self.text = Path(run), agent, n, every, k, s2, text
         for d in ("judged", "judge_sheets"):
             (self.run / d).mkdir(parents=True, exist_ok=True)
         self.rng, self.keep, self.lo, self.hi = np.random.default_rng([seed, 7]), keep, lo, hi
-        self.ring, self.paid, self.lit, self.sum = {}, {}, {}, np.zeros(n, np.float32)
+        self.prog, self.probes, self.offsets, self.span, self.front = prog, probes, tuple(offsets), span, front
+        self.ring, self.paid, self.lit, self.lid, self.val, self.thumb, self.sum = {}, {}, {}, {}, {}, {}, np.zeros(n, np.float32)
         self.t_next, self.pending, self.chunk = time.time() + every, [], 1 + max([int(p.stem[1:]) for p in (self.run / "judged").glob("c*.npz")], default=0)
-        self.stats = {"rounds": 0, "asked": 0, "answered": 0, "kept": 0}
+        self.stats = {"rounds": 0, "asked": 0, "answered": 0, "kept": 0, "probes": 0}
 
     def tick(self, t, frames, d, dark):
         self.sum += d
@@ -224,12 +240,64 @@ class Thinker:
         small = [cv2.resize(f, (256, 192), interpolation=cv2.INTER_AREA) for f in frames]
         self.ring[t] = [cv2.imencode(".jpg", np.ascontiguousarray(s[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 90])[1] for s in small]
         self.paid[t], self.lit[t], self.sum = self.sum.copy(), ~np.asarray(dark, bool), np.zeros(self.n, np.float32)
+        if self.prog is not None:
+            self.lid[t], self.val[t] = self.prog.lid.copy(), self.prog.sm.copy()
+            self.thumb[t] = np.stack([cv2.resize(cv2.cvtColor(s, cv2.COLOR_RGB2GRAY), (32, 24), interpolation=cv2.INTER_AREA) for s in small])
         for k in [k for k in self.ring if k < t - 10 * self.keep]:
-            del self.ring[k], self.paid[k], self.lit[k]
+            for m in (self.ring, self.paid, self.lit, self.lid, self.val, self.thumb):
+                m.pop(k, None)
 
-    def frame(self, t, i):
+    def frame(self, t, i, life=None):
         j = self.ring.get(t)
-        return cv2.imdecode(j[i], cv2.IMREAD_COLOR)[..., ::-1] if j is not None else np.zeros((192, 256, 3), np.uint8)
+        if j is None or (life is not None and t in self.lid and self.lid[t][i] != life):
+            return np.zeros((192, 256, 3), np.uint8)
+        return cv2.imdecode(j[i], cv2.IMREAD_COLOR)[..., ::-1]
+
+    def moment(self, m):
+        k, i = m
+        life = self.lid[k][i] if k in self.lid else None
+        return [self.frame(k - 10 * o, i, life) for o in self.offsets]
+
+    def stretches(self, t):
+        ks = sorted(k for k in self.ring if t - 10 * self.hi <= k <= t - 10 * self.lo and k in self.lid)
+        if len(ks) < self.span[1] + 2:
+            return []
+        lit, lid, val = (np.stack([m[k] for k in ks]) for m in (self.lit, self.lid, self.val))
+        paid = np.cumsum(np.stack([self.paid[k] for k in ks]), 0)
+        on = lit & np.isfinite(val)
+        if not on.any():
+            return []
+        cut = np.quantile(val[on], self.front)
+        K = len(ks)
+        i0, b = np.nonzero(on[:K - self.span[0]] & (val[:K - self.span[0]] >= cut))
+        if not len(i0):
+            return []
+        i1 = i0 + self.rng.integers(self.span[0], self.span[1] + 1, len(i0))
+        keep = i1 < K
+        i0, i1, b = i0[keep], i1[keep], b[keep]
+        keep = on[i1, b] & (lid[i0, b] == lid[i1, b]) & (np.abs(paid[i1, b] - paid[i0, b]) < 1e-6)
+        i0, i1, b = i0[keep], i1[keep], b[keep]
+        if not len(i0):
+            return []
+        def th(ii):
+            return np.stack([self.thumb[ks[q]][j] for q, j in zip(ii, b, strict=True)]).reshape(len(ii), -1).astype(np.float32)
+        move = np.linalg.norm(th(i0) - th(i1), axis=1)
+        out, used = [], {}
+        for q in np.argsort(-move):
+            key = (int(b[q]), int(lid[i0[q], b[q]]))
+            if used.get(key, 0) >= 2:
+                continue
+            used[key] = used.get(key, 0) + 1
+            out.append(((ks[i0[q]], int(b[q])), (ks[i1[q]], int(b[q])), float(move[q]), float(val[i0[q], b[q]])))
+            if len(out) >= 3 * self.probes:
+                break
+        return [out[j] for j in sorted(self.rng.permutation(len(out))[:self.probes])]
+
+    def post(self, a, b, info):
+        img = sheet(self.moment(a), self.moment(b))
+        key = f"r{self.stats['rounds']:03d}_{len(self.pending):02d}"
+        cv2.imwrite(str(self.run / "judge_sheets" / f"{key}.jpg"), img[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 92])
+        self.pending.append({"key": key, "a": a, "b": b} | info | {"fut": self.s2.ask(self.text, [img], schema=ANSWER, key=key, scale=1)})
 
     def ask(self, t, off):
         cand = [(k, i) for k in self.ring if t - 10 * self.hi <= k <= t - 10 * self.lo for i in range(self.n) if self.lit[k][i]]
@@ -241,13 +309,14 @@ class Thinker:
         for m in top:
             r = rest[int(self.rng.integers(len(rest)))]
             a, b = (m, r) if self.rng.random() < 0.5 else (r, m)
-            img = sheet([self.frame(a[0] - 10 * s, a[1]) for s in (2, 1, 0)], [self.frame(b[0] - 10 * s, b[1]) for s in (2, 1, 0)])
-            key = f"r{self.stats['rounds']:03d}_{len(self.pending):02d}"
-            cv2.imwrite(str(self.run / "judge_sheets" / f"{key}.jpg"), img[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 92])
-            self.pending.append({"key": key, "a": a, "b": b, "top": "A" if a == m else "B", "paid": float(self.paid[m[0]][m[1]]), "row_off": off,
-                                 "fut": self.s2.ask(self.text, [img], schema=ANSWER, key=key, scale=1)})
+            self.post(a, b, {"kind": "top", "top": "A" if a == m else "B", "paid": float(self.paid[m[0]][m[1]]), "row_off": off})
+        probes = self.stretches(t) if self.probes else []
+        for s0, s1, move, v0 in probes:
+            a, b = (s0, s1) if self.rng.random() < 0.5 else (s1, s0)
+            self.post(a, b, {"kind": "probe", "later": "B" if b == s1 else "A", "gap_s": (s1[0] - s0[0]) // 10, "move": round(move, 1), "sense0": round(v0, 3), "row_off": off})
         self.stats["rounds"] += 1
-        self.stats["asked"] += len(top)
+        self.stats["asked"] += len(top) + len(probes)
+        self.stats["probes"] += len(probes)
 
     def collect(self):
         rows, rp = {k: [] for k in Judged.KEYS}, self.ag.replay
@@ -780,6 +849,10 @@ def main():
     ap.add_argument("--ps-theta", type=float, default=0.5, help="progress is paid when the smoothed sense has moved at least this far since the last payment of the life; the payments still sum to the life's net change")
     ap.add_argument("--judge-every", type=float, default=0.0, help="seconds between the thinker's rounds: the moments the policy was paid most for, each beside a random own moment, judged and added to the sense's pairs (0 = off)")
     ap.add_argument("--judge-pairs", type=int, default=16)
+    ap.add_argument("--judge-probes", type=int, default=0, help="frontier probes per round: the start and end of a 20-60 s stretch of one recent life that paid nothing, starting at a moment the sense values in its top quarter, the stretches that changed the view most first")
+    ap.add_argument("--judge-offsets", default="", help="seconds before each judged moment of the frames shown, e.g. 30,20,10,2,1,0 (frames from before the life began are black; default the last 2 s)")
+    ap.add_argument("--ps-hold", type=int, default=0, help="ticks: progress is paid only when the smoothed sense, held for this many lit ticks (its minimum over them), exceeds the life's best held level by --ps-theta; 0 = pay every move of the smoothed sense up or down (R226)")
+    ap.add_argument("--death-cost", type=float, default=0.0, help="a sensed death writes minus the life's paid progress minus this")
     ap.add_argument("--judge-model", default="gpt-6.1-terra")
     ap.add_argument("--judge-effort", default="medium")
     ap.add_argument("--judge-cap", type=int, default=80)
@@ -822,7 +895,7 @@ def main():
             ps_pre(agent, run, Judged(jd, shuffle=bool(a.judged_shuffle), seed=a.seed), a.ps_pre)
             agent.save(run / "ps0.pt")
             src = str(run / "ps0.pt")
-        prog = Progress(run, agent, a.envs, note=a.note, alpha=a.ps_alpha, theta=a.ps_theta)
+        prog = Progress(run, agent, a.envs, note=a.note, alpha=a.ps_alpha, theta=a.ps_theta, hold=a.ps_hold, cost=a.death_cost)
     json.dump(vars(a) | {"source": src, "params": sum(p.numel() for p in agent.parameters()), "steps0": agent.steps, "updates0": agent.updates}, open(run / "config.json", "a"), indent=1)
     if not a.frozen and not split and (a.offline or a.old > 0):
         agent.stores = Stores(stores_of(a), Path(a.labels or run.parent / "labels"), log=lambda s: (print(s, flush=True), open(run / "stores.jsonl", "a").write(s + "\n")), focus=a.focus,
@@ -867,7 +940,9 @@ def main():
             from couch.agent.s2 import S2
             from couch.configs import load as game_config
             s2 = S2(model=a.judge_model, effort=a.judge_effort, log=run / "s2.jsonl", max_weekly=a.judge_cap)
-            thinker = Thinker(run, agent, a.envs, a.judge_every, a.judge_pairs, s2, prompt(game_config("sm64")["brief"], a.judge_star, 3), seed=a.seed)
+            offs = tuple(int(x) for x in a.judge_offsets.split(",")) if a.judge_offsets else (2, 1, 0)
+            text = prompt(game_config("sm64")["brief"], a.judge_star, 3, offs if a.judge_offsets else None)
+            thinker = Thinker(run, agent, a.envs, a.judge_every, a.judge_pairs, s2, text, seed=a.seed, prog=prog, probes=a.judge_probes, offsets=offs)
         t = loop(env, agent, Senses(a.envs, dev), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt), goals=goals, keep_min=a.keep_min, log_every=a.log_every, pub=pub, capture=capture,
                  progress=prog, thinker=thinker)
     finally:

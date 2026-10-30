@@ -300,7 +300,7 @@ class Replay:
         self.r[:], self.G[:], self.meta[1] = 0.0, 0.0, 0
 
     def window(self, row, i, T=WIN):
-        if not (self.t - self.c <= row - T + 1 and row < self.t):
+        if not (max(0, self.t - self.c) <= row - T + 1 and row < self.t):
             return None
         k = np.arange(row - T + 1, row + 1) % self.c
         return self.x[k, i].copy(), self.a[k, i].copy(), self.f[k, i].copy()

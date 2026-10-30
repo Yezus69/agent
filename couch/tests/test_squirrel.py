@@ -224,7 +224,7 @@ def test_progress_loop_pays_differences_forfeits_at_death_and_writes_judged_pair
     with np.load(chunks[0]) as z:
         assert z["xa"].shape[1:] == (sq.WIN, *GRID, K) and z["fa"][:, 0].all() and (z["y"] == 1.0).all() and len(z["y"]) == len(z["xb"])
     js = [json.loads(x) for x in open(run / "judge.jsonl")]
-    assert all(j["kept"] for j in js) and all(j["top"] in ("A", "B") for j in js)
+    assert all(j["kept"] == (min(j["a"][0], j["b"][0]) >= sq.WIN - 1) for j in js) and any(j["kept"] for j in js) and all(j["top"] in ("A", "B") for j in js)
     st = ag.ps_step(sq.Judged(run / "judged"), B=8)
     assert np.isfinite(st["ps_loss"]) and st["g_ps"] > 0
 
@@ -428,3 +428,71 @@ def test_self_imitation_ignores_held_presses_and_unpaid_rows():
     G[:] = 0.0
     ag.train_step((x, a, r, f, G, np.zeros_like(h)))
     assert ag.stats["sil_pos"] == 0.0 and ag.stats["sil"] == 0.0
+
+
+def test_held_best_pays_a_new_level_once_never_flicker_spikes_or_falls_and_death_costs(tmp_path):
+    import squirrel as drv
+    T = 240
+    lv = np.zeros((T, 3), np.float32)
+    lv[:, 0] = np.where((np.arange(T) // 5) % 2, 3.0, 0.0)
+    lv[60:120, 1], lv[180:, 1] = 2.0, 2.0
+    lv[80, 2] = 5.0
+    dark = np.zeros((T, 3), bool)
+    dark[100:130, 1] = True
+    lv[100:130, 1] = 9.0
+
+    def run_rule(hold, cost):
+        ag = Squirrel(3, DEV, seed=7, cap=3000, warm=10 ** 9)
+        seq = iter(lv)
+        ag.progress = lambda f: torch.as_tensor(next(seq), dtype=torch.float32)
+        run = tmp_path / f"run{hold}"
+        run.mkdir()
+        prog = drv.Progress(run, ag, 3, hold=hold, cost=cost)
+        for t in range(T):
+            row = ag.replay.add(np.zeros((3, *GRID, K), np.int8), np.zeros((3, 1 + NB), np.uint8), np.zeros(3, np.float32), np.full(3, t == 0))
+            prog.step(row, np.full(3, t == 0), dark[t], t)
+            if t == 200:
+                prog.death(row, 2, t)
+        return ag.replay.r[:T].copy(), ag.replay.dead[:T].copy(), prog
+
+    w0, _, _ = run_rule(0, 0.0)
+    assert (w0[:, 0] > 0).sum() >= 10 and (w0[:, 0] < 0).sum() >= 10
+    w, dead, prog = run_rule(20, 1.0)
+    assert (w[:, 0] == 0).all()
+    pay = w[:, 1]
+    assert (pay >= 0).all() and 1.5 < pay.sum() < 2.1 and (pay > 0).sum() <= 4 and (pay[:60] == 0).all() and (pay[100:130] == 0).all() and (pay[180:] == 0).all()
+    assert (w[:200, 2] == 0).all() and abs(w[200, 2] + 1.0) < 1e-6 and dead[200, 2] and prog.lid[2] == prog.lid[0] + 1 and np.isnan(prog.best[2])
+
+
+def test_frontier_probes_stay_in_one_unpaid_life_at_the_frontier_and_black_out_the_last_life(tmp_path):
+    import types
+
+    import squirrel as drv
+    n, T = 4, 2400
+    ag = types.SimpleNamespace(replay=None)
+    prog = types.SimpleNamespace(lid=np.zeros(n, int), sm=np.zeros(n, np.float32))
+    run = tmp_path / "run"
+    run.mkdir()
+    th = drv.Thinker(run, ag, n, 1e9, 2, StubS2("A"), "text", lo=1, hi=200, prog=prog, probes=6, offsets=(30, 20, 10, 2, 1, 0))
+    rng = np.random.default_rng(0)
+    for t in range(T):
+        prog.lid[1] = int(t >= 1500)
+        prog.sm[:] = (5.0, 5.0, 5.0, -5.0)
+        d = np.zeros(n, np.float32)
+        if t % 300 == 0:
+            d[2] = 0.7
+        frames = rng.integers(0, 255, (n, 24, 32, 3)).astype(np.uint8)
+        th.tick(t, frames, d, np.zeros(n, bool))
+    picks = []
+    for _ in range(20):
+        picks += th.stretches(T - 1)
+    assert picks
+    for (k0, i), (k1, j), move, v0 in picks:
+        assert i == j and i != 3 and 20 <= (k1 - k0) // 10 <= 60 and v0 >= 5.0
+        assert th.lid[k0][i] == th.lid[k1][i]
+        assert abs(sum(th.paid[k][i] for k in range(k0 + 10, k1 + 1, 10))) < 1e-6
+    assert any(i == 0 for (_, i), _, _, _ in picks) and any(i == 1 for (_, i), _, _, _ in picks)
+    frames = th.moment((1600, 1))
+    assert all(f.max() == 0 for f in frames[:1]) and all(f.max() > 0 for f in frames[2:])
+    frames = th.moment((1600, 0))
+    assert all(f.max() > 0 for f in frames)
