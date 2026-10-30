@@ -118,3 +118,5 @@ words; scored on a held-out climbing life and on whole-life order) before any ru
   80.8 of 112 GiB (no swap); disk 397 GB free after C1.
 - Guard traps: decide text without ; ( ) or $; card values without ": "; the launcher needs a committed trace for learning cards
   and an owner override when the base rate is 0.
+- The charter is f90421b48e25 since D038 (cards carry it). D038 used the one rule change allowed after R240: the next rule or
+  question change (including C2's content in QUESTION.md) waits for a new row in lab/results.jsonl unless the owner overrides.
