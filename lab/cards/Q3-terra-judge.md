@@ -45,3 +45,19 @@ on 10-29 21:37 show the lobby east of x = -3000 and the room with the Bob-omb pa
 
 **Order of work (the owner's order).** One real pair end to end first (the trace), then all calls; 24 answers are looked at beside
 their sheets (review24.jpg) before anything is scored; then the score. If any bar fails: record it, stop, report; nothing is built.
+
+**Amendment 10-29 22:10, before any test call (the owner, 21:55: "dont waste too much time because of [the 400-unit altitude
+gap] use your best judgement" and "given correct context and correct frames gpt-6-1-terra will be an extremely competent judge ...
+us not handicapping the model"). The bars are unchanged.**
+- In-course truth: course play stays near the ground (6 of 757 course frames above y 400 at 21:45), so the altitude rule gave
+  almost no pairs. A pair now has a clear gap when the two frames' 3-D distances to the summit plateau differ by at least 3000
+  units (the plateau: the mean of Bob-omb Battlefield's collision floor within 300 units of its highest point, (3702, 4193, -3956),
+  computed by scripts/terra_pairs.py from the level's own geometry); the frame nearer the summit is the truth. Course play spans
+  7.4-15.7 km from it; the entry is 14.6 km away.
+- Context: on a dev set (72 pairs from the frames captured by 21:58, runs/lab/Q3-terra-judge/dev, both orders, 144 calls per
+  variant, 24 answers looked at per variant) one frame per moment scored hub 0.83, course 0.94, false preference 0.00, order 0.96;
+  three frames per moment (the 2 s up to it, one per second, the moment framed) scored hub 0.96, course 0.98, false preference 0.04,
+  order 0.99. The test uses three frames per moment (`--context 3`); prompt as in the dev c3 prompt.txt, medium effort.
+- Test (the verdict): 100 hub, 100 in-course and 100 same-progress pairs built now (seed 0) from the frames captured so far, none
+  of them a dev or trace frame. Replication (reported beside the verdict, not instead of it): the same counts from the frames
+  captured after this build, once the capture ends, excluding every earlier pair's frames.
