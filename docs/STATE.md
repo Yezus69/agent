@@ -1,9 +1,10 @@
-# State (core, 2026-10-30 11:35): START HERE - this file, then lab/QUESTION.md (Q4)
+# State (core, 2026-10-30 12:00): START HERE - this file, then lab/QUESTION.md (Q4)
 
-- **Q4 is the protected question, open since 10-30 (D033 replaced Q3, D034 ratified on the owner's "ratify Q4").** Primary:
-  frozen bodies above y 1,600 in the course after the landing, before a first death (R237's last read 0 of 48); no-regression
-  lines on course entries and castle reach against q4_parent (R237's final checkpoint). Steps C0 (depth measure, four frozen reads
-  of q4_parent, a 10-minute trace) then C1 (3 h, learn vs shuffled-review control).
+- **Q4 is the protected question, open since 10-30 (D033, D034).** Primary: frozen bodies above y 1,600 in the course after the
+  landing, before a first death; frozen copy q4_parent. R238 (C0): on seeds 9001-9004 (reads are deterministic per seed) q4_parent
+  entered the course before a first death 156/192, castle 159/192, above 1,600 2/192 - both off the route (the grey rock pile, a
+  tree). Q4-C1-trace (C0 c) ran 11:54. C1 (lab/cards/Q4-C1.md) waits on the owner: disk (59 GB free, C1 writes about 112 GB),
+  the sizing override (base rate 0) and the proposed amendment to count only climbs within 5,000 of the summit plateau.
 - R237 SP (Q3-review2, runs/lab/Q3-review2/20261030-095014): with Terra reviewing whole lives as the judge, the
   learner (from R232's state, 60 min) entered the course before a first death in 130/192 frozen lives over its last four reads
   (26, 31, 33, 40 of 48 - best in the record) vs 78/192 with the pairwise judge (p < 1e-6); training course entries per block
