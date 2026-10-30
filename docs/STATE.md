@@ -3,8 +3,10 @@
 - **R240 UP (Q4-C1, runs/lab/Q4-C1/20261030-120852): Q4's primary did not move** - above y 1,600 on the mountain in the last four
   reads 0/192 learn, 0/192 control, 0/192 frozen. Mid-run u145915 climbed the spiral path to 2,701 and 2,544 (record), final
   policy stops at the mountain's foot (1,419). Moved: course 180 vs frozen 156/192 (p 0.00015), within 5,000 of the summit 79 vs 41;
-  shuffled-review control collapsed to 0 course entries. Open: the climb happens in training (5, 14, 7 visits above 1,600 by third)
-  and Terra rates it highest, but the final policy does not keep it - check whether the sense pays the climb before building C2.
+  shuffled-review control collapsed to 0 course entries. **The climb is not paid** (sheets/paid_check.py, training lives): 4 of
+  1,740 climbed the mountain, paid median 6.2 vs 8.3 for the 815 that stopped at its foot; the sense at a climb's top is at or below
+  the foot (3.65 vs 3.60, 3.21 vs 3.54, 2.10 vs 2.93, 4.90 vs 6.02). Terra ordered both reviewed climbs above the foot (42 -> 60,
+  42 -> 44), but only 2 of 701 reviews held a climb and the pool keeps the newest 200, so the sense almost never sees those labels.
 - R237 SP (Q3-review2, runs/lab/Q3-review2/20261030-095014): with Terra reviewing whole lives as the judge, the
   learner (from R232's state, 60 min) entered the course before a first death in 130/192 frozen lives over its last four reads
   (26, 31, 33, 40 of 48 - best in the record) vs 78/192 with the pairwise judge (p < 1e-6); training course entries per block
@@ -18,13 +20,10 @@
   pairs inside one review (ratings drift across reviews; R233 failed in-course across lives 0.758). Inside a life a difference
   above 1 point orders frames right 0.998+. Two short clips per call (R228) was a harness failure: 25-69 reasoning tokens,
   "equal" bias, about 117 image tokens per frame. scripts/terra_review.py is the offline harness; Thinker(review=...) the live one.
-- R232 SP (Q3-upgrade, runs/lab/Q3-upgrade/20261030-060900): the upgraded system keeps improving where R226
-  flattened. From R226's final state, 60 min: the up arm (20-s median payment, death cost 1.0, replay re-paid) entered the course
-  before a first death in 56/192 frozen lives over its last four reads (11, 11, 17, 17 - best in the record) vs 27/192 for R226's
-  rules continued (10, 9, 7, 1), p 0.0002; training course entries per block 8 -> 21 (slope +1.43) vs old 16 -> 9 (-0.77).
-  Caveats: frozen castle reach 79/192 vs R226's final 110 (old 44; both fell in the first 1,100 updates after resuming); over
-  half of up's episodes never enter the castle; closest approach to the Chain Chomp's post unchanged (1,122).
-  Best state now: runs/lab/Q3-upgrade/20261030-060900/up/learner.pt (+ learner_replay.npz, judged/). D032 item 3 is met.
+- R232 SP (Q3-upgrade, runs/lab/Q3-upgrade/20261030-060900): from R226's state, 60 min, the 20-s median payment with death cost
+  1.0 entered the course before a first death in 56/192 frozen lives (last four reads) vs 27/192 for R226's rules (p 0.0002);
+  training course entries per block 8 -> 21 vs 16 -> 9. Caveats: castle 79/192 vs R226's 110; post approach unchanged (1,122).
+  State: runs/lab/Q3-upgrade/20261030-060900/up/learner.pt (+ learner_replay.npz, judged/). D032 item 3 is met.
 ## This session (10-30, the D032 brief)
 
 - Diagnosis of R226 from its own logs (evaluation only): the reward was about 95 percent flicker (+10,451 / -9,917 over its last
