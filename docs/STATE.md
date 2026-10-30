@@ -1,12 +1,15 @@
-# State (core, 2026-10-30 11:20): START HERE - this file, then lab/proposals/2026-10-31-next-session-brief.md
+# State (core, 2026-10-30 11:35): START HERE - this file, then lab/QUESTION.md (Q4)
 
-- Nothing running. R237 SP (Q3-review2, runs/lab/Q3-review2/20261030-095014): with Terra reviewing whole lives as the judge, the
+- **Q4 is the protected question, open since 10-30 (D033 replaced Q3, D034 ratified on the owner's "ratify Q4").** Primary:
+  frozen bodies above y 1,600 in the course after the landing, before a first death (R237's last read 0 of 48); no-regression
+  lines on course entries and castle reach against q4_parent (R237's final checkpoint). Steps C0 (depth measure, four frozen reads
+  of q4_parent, a 10-minute trace) then C1 (3 h, learn vs shuffled-review control).
+- R237 SP (Q3-review2, runs/lab/Q3-review2/20261030-095014): with Terra reviewing whole lives as the judge, the
   learner (from R232's state, 60 min) entered the course before a first death in 130/192 frozen lives over its last four reads
   (26, 31, 33, 40 of 48 - best in the record) vs 78/192 with the pairwise judge (p < 1e-6); training course entries per block
   18 -> 44 vs 22 -> 27; course visits nearer the summit (median 8,903 vs 9,124, CI above 0). The old Step 2 bar (48/192 course,
   116/192 castle) is passed (130, 145). Still stuck inside the course: most visits stop by the barred gate; top tenth climbs 316.
   Best state: runs/lab/Q3-review2/20261030-095014/rev/learner.pt (+ learner_replay.npz, judged/, rubric). One seed per arm.
-  Next (owner's call): a long run of this system (the curve was still rising; D032 item 3 met), or Step 3 (the post).
   R235 BR: the first try OOM'd (78 MB per review); reviews now store 24 anchor frames (14 MB), pool capped at 200 reviews.
 - How to use Terra (the owner, 10-30; R233, R234): show it a WHOLE LIFE in time order (96 frames on 4 x 3 sheets, frame number
   and seconds on each), its own milestones toward the star (written once from the brief), reviewer base instructions (not the
@@ -57,9 +60,7 @@
   over the last 30 min; painting-room arrivals about 30 per block from start to end); the learner learned the paid step (the jump,
   about 5 -> 40 percent of painting-room visits) but nothing pays the walk from the lobby to the painting room (sense 0.67; Terra
   itself 23/34, 24/34) and an early death costs nothing (forfeit rule).
-- Codex meter 34 percent (cap 80, D031).
-
-Read AGENTS.md and lab/QUESTION.md first. Q3 remains proposed; everything below is a C0 instrument, not a B1 pass.
+- Codex meter 34 percent (cap 80, D031). Everything above is an instrument (Q3 was never ratified), not a B1 pass.
 No learned policy has taken a star. No checkpoint is promoted. All evidence and learned state remain.
 
 ## What the system is now
