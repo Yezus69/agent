@@ -44,3 +44,68 @@ def prompt(brief, star, n=1, offsets=None):
             "Answer \"equal\" when both moments are at about the same point of progress, for example "
             "in the same area; answer A or B only when one is clearly further along. "
             'Answer with JSON {"more": "A" | "B" | "equal", "why": "<one sentence>"}.')
+
+
+BASE = ("You are an expert video-game analyst. You look carefully at every image you are given, frame by frame, and reason about what each "
+        "one shows and how the frames connect in time before you answer. You answer with the requested JSON only.")
+DEV = "Review the recording you are given and answer with the requested JSON. Do not run commands and do not read or write files."
+REVIEW = {"type": "object", "properties": {"frames": {"type": "array", "items": {"type": "object", "properties": {"n": {"type": "integer"}, "place": {"type": "string"},
+          "progress": {"type": "number"}}, "required": ["n", "place", "progress"], "additionalProperties": False}}}, "required": ["frames"], "additionalProperties": False}
+RUBRIC = {"type": "object", "properties": {"milestones": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "looks": {"type": "string"}},
+          "required": ["name", "looks"], "additionalProperties": False}}}, "required": ["milestones"], "additionalProperties": False}
+
+
+def rubric_prompt(brief, star):
+    return ("What the game's manual and its own screens tell a player:\n" + brief + f"\nThe goal is the star \"{star}\", as named on the star-select "
+            "screen. From the manual and what you know, list in order the milestones a player passes on the way from the start of the game to holding "
+            "that star, each with a short name and what the screen looks like there, so that someone could tell from a screenshot which milestone "
+            "was last reached. Answer with JSON {\"milestones\": [{\"name\": ..., \"looks\": ...}, ...]}.")
+
+
+def review_prompt(brief, star, k, secs, rubric=None):
+    text = ("You are reviewing a recording of one life of an agent that is learning to play a video game from its own experience. What the game's "
+            "manual and its own screens tell a player:\n" + brief + f"\nThe agent's current goal: on the star-select screen it saw when it last "
+            f"entered a course, the star to go for was \"{star}\".\n"
+            f"The images show this life's frames in time order: {k} frames over its {secs} seconds, each labelled with its number and the seconds "
+            "since the life began. The life begins at a game restart or right after a death, and ends at the next one.\n")
+    if rubric:
+        text += ("Before this review you wrote these milestones on the way to that star, from the manual and what you know:\n" +
+                 "\n".join(f"{i}. {m['name']}: {m['looks']}" for i, m in enumerate(rubric)) + "\n")
+    text += ("For every frame, say where Mario is, in a few words of your own, and rate how far along he is toward that star, from 0 (the start of "
+             "the game) to 100 (holding the star). The rating is about where Mario is on the way to the goal - not the camera angle, his health "
+             "or his lives. Use the whole recording: what happens before and after a frame tells you where it is. Keep the scale the same for "
+             "every recording, so that the same progress gets the same number in any life" + (", consistent with your milestones" if rubric else "") +
+             ". Answer with JSON: {\"frames\": [{\"n\": <frame number>, \"place\": \"<a few words>\", \"progress\": <0-100>}, ...]}, one entry per "
+             "frame, in order.")
+    return text
+
+
+def life_sheets(frames, labels, cols=4, rows=3, size=(384, 288)):
+    tiles = []
+    for img, lab in zip(frames, labels, strict=True):
+        im = cv2.resize(np.ascontiguousarray(img), size, interpolation=cv2.INTER_NEAREST)
+        bar = np.zeros((26, size[0], 3), np.uint8)
+        cv2.putText(bar, lab, (6, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (255, 255, 255), 2, cv2.LINE_AA)
+        tiles.append(np.concatenate([bar, im], 0))
+    per, out = cols * rows, []
+    for s in range(0, len(tiles), per):
+        ts = tiles[s:s + per]
+        ts += [np.full_like(ts[0], 255)] * (per - len(ts))
+        line = [np.concatenate(sum([[t, np.full((t.shape[0], 6, 3), 255, np.uint8)] for t in ts[r * cols:(r + 1) * cols]], [])[:-1], 1) for r in range(rows)]
+        out.append(np.concatenate(sum([[x, np.full((8, x.shape[1], 3), 255, np.uint8)] for x in line], [])[:-1], 0))
+    return out
+
+
+def review_pairs(ticks, progress, margin, k, rng, gap=50):
+    t, p = np.asarray(ticks), np.asarray(progress, float)
+    i, j = np.triu_indices(len(t), 1)
+    keep = np.abs(t[j] - t[i]) >= gap
+    i, j = i[keep], j[keep]
+    d = p[i] - p[j]
+    ordered, equal = np.flatnonzero(np.abs(d) > margin), np.flatnonzero(np.abs(d) <= margin)
+    take = list(rng.permutation(ordered)[:k // 2]) + list(rng.permutation(equal)[:k - min(k // 2, len(ordered))])
+    out = []
+    for q in take:
+        a, b = (i[q], j[q]) if rng.random() < 0.5 else (j[q], i[q])
+        out.append((int(a), int(b), 1.0 if p[a] - p[b] > margin else 0.0 if p[b] - p[a] > margin else 0.5))
+    return out
