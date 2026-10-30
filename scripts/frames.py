@@ -24,7 +24,7 @@ class Shots:
         t, b, k, i = self.idx[j]
         if k not in self.cache:
             with np.load(self.files[k]) as z:
-                self.cache = {k: (z["jpg"], z["off"])}
+                self.cache[k] = (z["jpg"], z["off"])
         jpg, off = self.cache[k]
         return cv2.imdecode(jpg[off[i]:off[i + 1]], cv2.IMREAD_COLOR)[..., ::-1]
 
