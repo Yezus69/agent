@@ -1,14 +1,17 @@
-# State (core, 2026-10-29 21:50): executing the one-learner brief (D031); Q3-capture runs until about 23:10
+# State (core, 2026-10-29 22:40): one-learner brief - Steps 0 and 1 passed, Step 2 built; Q3-capture ends about 23:10
 
 - Running: Q3-capture (launched 21:26; 2 x 32 bodies of Q3-chooser4's learn setup on its own snapshot, capture on, 100 min).
-  Its weights are thrown away; its frames are Step 1's data: runs/lab/Q3-capture/20261029-212652/{a,b}/frames (one 256x192
-  JPEG per body per game-second, keyed by the tick of its telemetry row; scripts/frames.py joins and sheets them).
-- Step 0 done (commit 67e80323): R177's learner and driver restored from aad2d05e; add-ons deleted (code only). R177's
-  checkpoint loads with all 137 tensors equal; 27 tests pass; acceptance card Q3-onelearner-check (R220).
-- Step 1 next (card Q3-terra-judge, pair rules and bars committed before any call; trace runs/lab/Q3-terra-judge/trace): when
-  the capture ends, build pairs, ask 600 calls, look at 24 answers (review24.jpg), then score. If any bar fails: record, stop,
-  report; nothing is built. Risk seen at 21:45: course play stays near altitude 0 (6 of 757 course frames above y 400), so
-  pairs 400 units apart in altitude may be under 50 - the card then records the in-course bar untested and nothing is built.
+  Its weights are thrown away; its frames and saved replays are the data: runs/lab/Q3-capture/20261029-212652/{a,b}.
+- Step 0 done (R220 SP): R177's learner restored from aad2d05e, add-ons deleted; frozen read 34/23/0/7; smoke like R177.
+- Step 1 passed (R221 SP): Terra, three frames per moment, the brief and the star name - hub 0.92, in-course 0.89 (truth =
+  3-D distance to the summit plateau, gap 3000, on the owner's go-ahead), false preference 0.035, both orders 0.95; weakest
+  lobby vs painting room 23/34. One frame per moment was worse (dev hub 0.83).
+- Step 2 built (commit be647b28; cards Q3-onelearner-trace, Q3-onelearner): progress sense (128-unit head on the world model's
+  state, Bradley-Terry with ties on Terra's pair answers), reward = its change per tick, a death forfeits the life's positive
+  progress, arrivals pay nothing, the replay's old rewards cleared, no stores; Terra re-judges the 16 moments paid most beside
+  random own moments every 5 min; control = answers shuffled within chunks. Next when the capture ends: replication of R221 on
+  late frames (also the sense's held-out test), 1,000 bootstrap pairs of random own moments (scripts/judge_boot.py into
+  runs/lab/Q3-onelearner-boot), the 14-minute trace card, the trace file, then Q3-onelearner (100 min, first window at 10).
 
 Read AGENTS.md and lab/QUESTION.md first. Q3 remains proposed; everything below is a C0 instrument, not a B1 pass.
 No learned policy has taken a star. No checkpoint is promoted. All evidence and learned state remain.
