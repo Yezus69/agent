@@ -25,8 +25,15 @@ def sheet(a, b):
     return np.concatenate([rows[0], np.full((14, rows[0].shape[1], 3), 255, np.uint8), rows[1]], 0)
 
 
-def prompt(brief, star, n=1):
-    where = ("The image shows two moments of the agent's own play: A on the left and B on the right." if n == 1 else
+def history(offsets):
+    back = [o for o in offsets if o > 0]
+    return (f"The image shows two moments of the agent's own play: A in the top row and B in the bottom row. Each row shows the {max(back)} seconds up "
+            f"to that moment: frames from {', '.join(str(o) for o in back[:-1])} and {back[-1]} seconds before it, oldest on the left; the moment itself is "
+            "the rightmost frame, framed in yellow. A black frame is from before the current life began.")
+
+
+def prompt(brief, star, n=1, offsets=None):
+    where = (history(offsets) if offsets else "The image shows two moments of the agent's own play: A on the left and B on the right." if n == 1 else
              f"The image shows two moments of the agent's own play: A in the top row and B in the bottom row. Each row shows the last {n - 1} "
              "seconds up to that moment, one frame per second, oldest on the left; the moment itself is the rightmost frame, framed in yellow.")
     return ("You are judging the play of an agent that is learning to play a video game from its own experience. What the game's manual and its own "
