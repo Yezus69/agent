@@ -172,6 +172,45 @@ class EventSenses(FakeSenses):
         return tok, lives, dark, ev
 
 
+class StubS2:
+    def __init__(self, more):
+        self.more, self.calls = more, 0
+
+    def ask(self, text, frames, schema=None, key=None, scale=1):
+        from concurrent.futures import Future
+        f = Future()
+        f.set_result({"more": self.more, "why": "stub"})
+        self.calls += 1
+        return f
+
+    def stats(self):
+        return {"calls": self.calls}
+
+
+def test_progress_loop_pays_differences_forfeits_at_death_and_writes_judged_pairs(tmp_path):
+    import squirrel as drv
+    ag = Squirrel(3, DEV, seed=7, cap=3000, warm=10 ** 9)
+    run = tmp_path / "run"
+    run.mkdir()
+    prog, s2 = drv.Progress(run, ag, 3, note=0.0), StubS2("A")
+    th = drv.Thinker(run, ag, 3, 0.2, 2, s2, "text", lo=1, hi=8)
+    drv.loop(FakeEnv(3, 0), ag, EventSenses(3), run, 3, lambda t, w: t >= 300, telem=drv.Telem(run), log_every=1e9, progress=prog, thinker=th)
+    lives = [json.loads(x) for x in open(run / "lives.jsonl")]
+    assert [x["why"] for x in lives if x["body"] == 1] .count("death") == 1 and ag.replay.dead[196, 1] and ag.replay.dead[:300].sum() == 2
+    assert abs(ag.replay.r[:300, 0].sum() - prog.life[0]) < 0.05 and np.abs(ag.replay.r[:300]).max() < 50 and ag.replay.r[0].sum() == 0.0
+    assert abs(ag.replay.r[126, 0]) < 50 and ag.replay.r[126, 0] != 1.0
+    d = next(x for x in lives if x["why"] == "death" and x["body"] == 1)
+    assert abs(d["forfeit"] + max(d["paid"], 0.0)) < 1e-4
+    chunks = sorted((run / "judged").glob("c*.npz"))
+    assert chunks and s2.calls >= 2
+    with np.load(chunks[0]) as z:
+        assert z["xa"].shape[1:] == (sq.WIN, *GRID, K) and z["fa"][:, 0].all() and (z["y"] == 1.0).all() and len(z["y"]) == len(z["xb"])
+    js = [json.loads(x) for x in open(run / "judge.jsonl")]
+    assert all(j["kept"] for j in js) and all(j["top"] in ("A", "B") for j in js)
+    st = ag.ps_step(sq.Judged(run / "judged"), B=8)
+    assert np.isfinite(st["ps_loss"]) and st["g_ps"] > 0
+
+
 @pytest.mark.skipif(not torch.cuda.is_available() or not Path("/home/yezus/agent/runs/s5/pilot/first/clean/run/store").exists(), reason="needs a GPU and the pilot store")
 def test_live_loop_with_goal_memory_runs_end_to_end(tmp_path):
     import squirrel as drv
@@ -213,6 +252,40 @@ def test_exact_returns_live_equal_offline_and_stop_at_a_restart():
     assert G[299, 2] == -1.0 and G[200, 2] < 0 and G[310, 2] > 0 and rp.dead[300, 2] and not rp.dead[301, 2]
     x, a, rr, ff, GG, hh = rp.sample(rng, 64, 32)
     assert np.isnan(GG).any() and np.isfinite(GG).any()
+
+
+def test_dense_rewards_and_late_deaths_equal_offline_returns():
+    rng = np.random.default_rng(1)
+    R, n = 1500, 2
+    f = np.zeros((R, n), bool)
+    f[0], f[900, 0] = True, True
+    r = (np.sign(rng.normal(size=(R, n))) * rng.uniform(0.01, 0.1, (R, n)) * (rng.random((R, n)) < 0.3)).astype(np.float32)
+    dead = np.zeros((R, n), bool)
+    dead[500, 0] = dead[1200, 1] = True
+    r[dead] = -0.7
+    rp = Replay((R + 10) * n, n)
+    for t in range(R):
+        rp.add(np.zeros((n, *GRID, K), np.int8), np.zeros((n, 1 + NB), np.uint8), np.zeros(n, np.float32), f[t])
+    for t, i in zip(*np.nonzero((r != 0) & ~dead)):
+        assert rp.reward(int(t), int(i), float(r[t, i]), death=False, note=0.05)
+    for t, i in zip(*np.nonzero(dead)):
+        assert rp.reward(int(t), int(i), float(r[t, i]), death=True)
+    G = sq.mc_returns(r, f, tail=0, dead=dead)
+    assert np.abs(rp.G[:R - 1] - G[:R - 1]).max() < 1e-4
+    assert rp.dead[:R].sum() == 2 and (r[:R] < 0).sum() > 100
+    assert len(rp.events(0)) == ((np.abs(r) >= 0.05) | dead).sum()
+
+
+def test_judged_store_shuffles_labels_only_within_each_chunk(tmp_path):
+    for k, y in enumerate((np.array([1.0, 0.0, 0.5, 1.0], np.float32), np.array([0.0, 0.0, 1.0], np.float32))):
+        m = len(y)
+        np.savez(tmp_path / f"c{k:04d}.npz", xa=np.full((m, 2, *GRID, K), k, np.int8), aa=np.zeros((m, 2, 1 + NB), np.uint8), fa=np.ones((m, 2), bool),
+                 xb=np.zeros((m, 2, *GRID, K), np.int8), ab=np.zeros((m, 2, 1 + NB), np.uint8), fb=np.ones((m, 2), bool), y=y)
+    real, twin = sq.Judged(tmp_path), sq.Judged(tmp_path, shuffle=True, seed=3)
+    assert len(real) == len(twin) == 7 and real.cat["y"].tolist() == [1.0, 0.0, 0.5, 1.0, 0.0, 0.0, 1.0]
+    assert sorted(twin.cat["y"][:4]) == sorted(real.cat["y"][:4]) and sorted(twin.cat["y"][4:]) == sorted(real.cat["y"][4:])
+    assert (twin.cat["xa"][:4, 0, 0, 0, 0] == 0).all() and (twin.cat["xa"][4:, 0, 0, 0, 0] == 1).all()
+    assert real.refresh() == 0 and len(sq.Judged(tmp_path / "none")) == 0
 
 
 def test_held_presses_repeat_at_the_set_rate_and_frozen_reads_keep_it(tmp_path):
@@ -265,7 +338,7 @@ def test_split_learner_trains_on_the_shared_replay_and_play_loads_its_weights(tm
     run.mkdir()
     cfg = dict(learn_device=DEV, run=str(run), envs=n, old=0.0, stores="", labels="", focus=0.25, shuffle=0, seed=7, pub_every=1.0, log_every=1.0, keep_min=0.05,
                beta=0.01, ratio=64.0, cap=90000, size="S", batch=8, plan=1, plan_h=10, explore=0.2, contrast=1.0, goal_p=0.25, kappa=0.05, mc=1.0, sil=1.0, stick=0.75,
-               lr=1e-4, plan_q=0.0, plan_prior=0.02, plan_m=8, nav=0.5)
+               lr=1e-4, plan_q=0.0, plan_prior=0.02, plan_m=8, nav=0.5, progress=0, judged_shuffle=0, ps_every=1)
     ag = sq.load(str(src), n, DEV, learn=True, **drv.knobs(argparse.Namespace(**cfg)))
     w0 = {k: v.clone() for k, v in ag.actor.state_dict().items()}
     arrays = ag.replay.share()

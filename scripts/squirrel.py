@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import shutil
 import sys
 import threading
 import time
@@ -14,7 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("KMP_BLOCKTIME", "0")
-from couch.agent.squirrel import NB, SCENE_C, STICK, WIN, Stores, load, onehot, policy
+from couch.agent.judge import ANSWER, LABEL, prompt, sheet
+from couch.agent.squirrel import NB, SCENE_C, STICK, WIN, Judged, Stores, load, onehot, policy
 
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
 LIVES = "/home/yezus/agent/runs/lab/Q2-C0b-lives/20261025-222753/lives_head.pt"
@@ -134,6 +136,135 @@ class Frames:
             th.join()
 
 
+class Progress:
+    def __init__(self, run, agent, n, note=0.1):
+        self.run, self.ag, self.n, self.note = Path(run), agent, n, note
+        self.prev, self.life, self.start = np.full(n, np.nan, np.float32), np.zeros(n, np.float32), np.zeros(n, int)
+        self.lastf = None
+        self.acc = self.fresh()
+
+    @staticmethod
+    def fresh():
+        return {"paid_pos": 0.0, "paid_neg": 0.0, "forfeit": 0.0, "writes": 0, "late": 0, "lives_ended": 0, "life_paid_max": 0.0}
+
+    def end(self, i, t, why, forfeit=0.0):
+        with open(self.run / "lives.jsonl", "a") as fh:
+            fh.write(json.dumps({"body": int(i), "start": int(self.start[i]), "end": int(t), "why": why, "paid": round(float(self.life[i]), 4), "forfeit": round(forfeit, 4)}) + "\n")
+        self.acc["lives_ended"] += 1
+        self.acc["life_paid_max"] = max(self.acc["life_paid_max"], float(self.life[i]))
+        self.life[i], self.prev[i], self.start[i] = 0.0, np.nan, t
+
+    def death(self, row, i, t):
+        v = -max(float(self.life[i]), 0.0)
+        ok = self.ag.replay.reward(row, i, v, death=True) if self.ag.learn else True
+        self.acc["forfeit"] += v
+        self.acc["late"] += int(not ok)
+        self.end(i, t, "death", v)
+        return v
+
+    def step(self, row, first, dark, t):
+        first, dark = np.asarray(first, bool), np.asarray(dark, bool)
+        for i in np.flatnonzero(first):
+            self.end(i, t, "restart")
+        f = torch.cat([self.ag.h, self.ag.z], -1)
+        p = self.ag.progress(f).cpu().numpy()
+        d = np.where(~dark & ~np.isnan(self.prev), p - self.prev, 0.0).astype(np.float32)
+        self.prev = np.where(dark, self.prev, p).astype(np.float32)
+        self.lastf = f.clone() if self.lastf is None else torch.where(torch.as_tensor(~dark, device=f.device)[:, None], f, self.lastf)
+        self.life += d
+        for i in np.flatnonzero(np.abs(d) > 1e-4):
+            ok = self.ag.replay.reward(row, int(i), float(d[i]), death=False, note=self.note) if self.ag.learn else True
+            self.acc["writes" if ok else "late"] += 1
+        self.acc["paid_pos"] += float(d[d > 0].sum())
+        self.acc["paid_neg"] += float(d[d < 0].sum())
+        return d, p
+
+    def rebase(self):
+        if self.lastf is not None:
+            p = self.ag.progress(self.lastf).cpu().numpy()
+            self.prev = np.where(np.isnan(self.prev), np.nan, p).astype(np.float32)
+
+    def report(self):
+        out, self.acc = {k: round(v, 4) if isinstance(v, float) else v for k, v in self.acc.items()}, self.fresh()
+        return out | {"life_paid_mean": round(float(self.life.mean()), 4), "p_mean": round(float(np.nanmean(self.prev)), 4) if np.isfinite(self.prev).any() else None}
+
+
+class Thinker:
+    def __init__(self, run, agent, n, every, k, s2, text, seed=0, keep=420, lo=30, hi=300):
+        self.run, self.ag, self.n, self.every, self.k, self.s2, self.text = Path(run), agent, n, every, k, s2, text
+        for d in ("judged", "judge_sheets"):
+            (self.run / d).mkdir(parents=True, exist_ok=True)
+        self.rng, self.keep, self.lo, self.hi = np.random.default_rng([seed, 7]), keep, lo, hi
+        self.ring, self.paid, self.lit, self.sum = {}, {}, {}, np.zeros(n, np.float32)
+        self.t_next, self.pending, self.chunk = time.time() + every, [], 1 + max([int(p.stem[1:]) for p in (self.run / "judged").glob("c*.npz")], default=0)
+        self.stats = {"rounds": 0, "asked": 0, "answered": 0, "kept": 0}
+
+    def tick(self, t, frames, d, dark):
+        self.sum += d
+        if t % 10:
+            return
+        small = [cv2.resize(f, (256, 192), interpolation=cv2.INTER_AREA) for f in frames]
+        self.ring[t] = [cv2.imencode(".jpg", np.ascontiguousarray(s[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 90])[1] for s in small]
+        self.paid[t], self.lit[t], self.sum = self.sum.copy(), ~np.asarray(dark, bool), np.zeros(self.n, np.float32)
+        for k in [k for k in self.ring if k < t - 10 * self.keep]:
+            del self.ring[k], self.paid[k], self.lit[k]
+
+    def frame(self, t, i):
+        j = self.ring.get(t)
+        return cv2.imdecode(j[i], cv2.IMREAD_COLOR)[..., ::-1] if j is not None else np.zeros((192, 256, 3), np.uint8)
+
+    def ask(self, t, off):
+        cand = [(k, i) for k in self.ring if t - 10 * self.hi <= k <= t - 10 * self.lo for i in range(self.n) if self.lit[k][i]]
+        if len(cand) < 4 * self.k:
+            return
+        paid = np.array([self.paid[k][i] for k, i in cand])
+        top = [cand[j] for j in np.argsort(-paid)[:self.k] if paid[j] > 0]
+        rest = [c for c in cand if c not in set(top)]
+        for m in top:
+            r = rest[int(self.rng.integers(len(rest)))]
+            a, b = (m, r) if self.rng.random() < 0.5 else (r, m)
+            img = sheet([self.frame(a[0] - 10 * s, a[1]) for s in (2, 1, 0)], [self.frame(b[0] - 10 * s, b[1]) for s in (2, 1, 0)])
+            key = f"r{self.stats['rounds']:03d}_{len(self.pending):02d}"
+            cv2.imwrite(str(self.run / "judge_sheets" / f"{key}.jpg"), img[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 92])
+            self.pending.append({"key": key, "a": a, "b": b, "top": "A" if a == m else "B", "paid": float(self.paid[m[0]][m[1]]), "row_off": off,
+                                 "fut": self.s2.ask(self.text, [img], schema=ANSWER, key=key, scale=1)})
+        self.stats["rounds"] += 1
+        self.stats["asked"] += len(top)
+
+    def collect(self):
+        rows, rp = {k: [] for k in Judged.KEYS}, self.ag.replay
+        with open(self.run / "judge.jsonl", "a") as fh:
+            for p in self.pending:
+                ans = p.pop("fut").result()
+                more = (ans or {}).get("more")
+                w = [rp.window(p[s][0] + p["row_off"], p[s][1]) for s in ("a", "b")]
+                ok = more in LABEL and all(x is not None for x in w)
+                fh.write(json.dumps({k: v for k, v in p.items()} | {"more": more, "why": (ans or {}).get("why"), "kept": ok}) + "\n")
+                self.stats["answered"] += more is not None
+                if ok:
+                    for s, (x, a_, f_) in zip("ab", w):
+                        f_ = f_.copy()
+                        f_[0] = True
+                        rows["x" + s].append(x)
+                        rows["a" + s].append(a_)
+                        rows["f" + s].append(f_)
+                    rows["y"].append(LABEL[more])
+        self.pending = []
+        if rows["y"]:
+            tmp = self.run / "judged" / f"t{self.chunk:04d}.npz"
+            np.savez(tmp, **{k: np.stack(v).astype(np.float32) if k == "y" else np.stack(v) for k, v in rows.items()})
+            os.replace(tmp, self.run / "judged" / f"c{self.chunk:04d}.npz")
+            self.chunk += 1
+            self.stats["kept"] += len(rows["y"])
+
+    def step(self, t, off):
+        if self.pending and all(p["fut"].done() for p in self.pending):
+            self.collect()
+        if not self.pending and time.time() >= self.t_next:
+            self.ask(t, off)
+            self.t_next = time.time() + self.every
+
+
 class Trace:
     def __init__(self, run, agent, after=200, back=200):
         self.path, self.agent, self.after, self.back, self.rec, self.done, self.ring = Path(run) / "trace.json", agent, after, back, None, False, []
@@ -146,7 +277,8 @@ class Trace:
             g0, m0 = torch.zeros_like(f), torch.zeros(len(f), device=f.device)
             p, b = policy(a.actor(f, g0, m0))
             r, v = a.twohot.mean(a.rew(f)), a.value(f, g0, m0)
-        return {"stick": p[0].float().cpu().numpy().round(4).tolist(), "buttons": b[0].float().cpu().numpy().round(4).tolist(), "reward_pred": round(float(r[0]), 4), "value": round(float(v[0]), 4)}
+        return {"stick": p[0].float().cpu().numpy().round(4).tolist(), "buttons": b[0].float().cpu().numpy().round(4).tolist(), "reward_pred": round(float(r[0]), 4), "value": round(float(v[0]), 4),
+                "progress": round(float(a.progress(f.float())[0]), 4)}
 
     def tick(self, t, frames, act):
         a = self.agent
@@ -335,9 +467,10 @@ def learner(cfg, src, arrays):
             agent.prefill()
         agent.stores.start(a.seed, agent.T, workers=12)
     rng = np.random.default_rng(54321)
+    judged, ps = (Judged(run / "judged", shuffle=bool(a.judged_shuffle), seed=a.seed) if a.progress else None), {}
     set_goals(agent)
     publish(agent, run)
-    t0 = t_pub = t_log = t_op = t_keep = time.time()
+    t0 = t_pub = t_log = t_op = t_keep = t_jr = time.time()
     last = (agent.updates, agent.replay.t, t0)
     parent = torch.multiprocessing.parent_process()
     while not (run / "STOP_LEARN").exists() and (parent is None or parent.is_alive()):
@@ -346,9 +479,14 @@ def learner(cfg, src, arrays):
             continue
         agent.train_step(log=agent.updates % 25 == 0)
         agent.online += 1
+        if judged is not None and len(judged) and agent.online % a.ps_every == 0:
+            ps = agent.ps_step(judged)
         if agent.online % 1000 == 0:
             set_goals(agent)
         now = time.time()
+        if judged is not None and now - t_jr >= 30:
+            judged.refresh()
+            t_jr = now
         if now - t_pub >= a.pub_every:
             publish(agent, run)
             t_pub = now
@@ -356,7 +494,7 @@ def learner(cfg, src, arrays):
             u, t, w = last
             row = {"phase": "learner", "minutes": round((now - t0) / 60, 2), "updates": agent.updates, "online_updates": agent.online, "replay_t": agent.replay.t,
                    "updates_per_s": round((agent.updates - u) / (now - w), 2), "replayed_per_new_step": round((agent.updates - u) * agent.B * agent.T / max(1, (agent.replay.t - t) * agent.n), 2)}
-            row |= {k: round(v, 5) for k, v in agent.stats.items()}
+            row |= {k: round(v, 5) for k, v in agent.stats.items()} | ({k: round(v, 5) for k, v in (ps | agent.ps_eval(judged)).items()} | {"judged": len(judged)} if judged is not None and ps else {})
             with open(run / "learn.jsonl", "a") as fh:
                 fh.write(json.dumps(row) + "\n")
             last, t_log = (agent.updates, agent.replay.t, now), now
@@ -395,6 +533,17 @@ def set_goals(agent, k=512, back=30, T=32, seed=3):
     agent.goal_f = torch.cat(feats)
 
 
+def ps_pre(agent, run, judged, updates, log_every=100):
+    t0 = time.time()
+    for u in range(updates):
+        st = agent.ps_step(judged)
+        if (u + 1) % log_every == 0:
+            row = {"phase": "ps_pre", "update": u + 1, "minutes": round((time.time() - t0) / 60, 2), "judged": len(judged)} | {k: round(v, 5) for k, v in (st | agent.ps_eval(judged)).items()}
+            with open(Path(run) / "log.jsonl", "a") as fh:
+                fh.write(json.dumps(row) + "\n")
+            print(json.dumps(row), flush=True)
+
+
 def offline(agent, run, updates, log_every=200, every=2000, keep=False):
     t0, last, rng = time.time(), time.time(), np.random.default_rng(12345)
     set_goals(agent)
@@ -422,7 +571,8 @@ def offline(agent, run, updates, log_every=200, every=2000, keep=False):
     operate(agent, run, rng, "offline end")
 
 
-def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None, marks=(), log_every=60.0, rt=False, goals=None, keep_min=0.0, pub=None, capture=None):
+def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None, marks=(), log_every=60.0, rt=False, goals=None, keep_min=0.0, pub=None, capture=None, progress=None, thinker=None,
+         trace_min=0.25):
     run = Path(run)
     t = agent.steps
     off = (agent.replay.t - agent.steps) if agent.learn else 0
@@ -442,7 +592,9 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
             if e.get("gameover"):
                 restart[e["body"]] = True
                 acc["gameover"] += 1
-            if v and agent.learn:
+            if progress is not None:
+                v = progress.death(e["b"] + off, e["body"], t) if e["kind"] == "death" else 0.0
+            elif v and agent.learn:
                 ok = agent.replay.reward(e["b"] + off, e["body"], v)
                 acc["written" if ok else "late"] += 1
                 if trace is not None:
@@ -459,7 +611,15 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
             with open(run / "events.jsonl", "a") as fh:
                 fh.write(json.dumps({"kind": "fade", "tick": int(t), "reward": v} | {k: (v_ if not isinstance(v_, np.generic) else v_.item()) for k, v_ in e.items()}) + "\n")
         agent.depth[np.asarray(first, bool)] = 0
-        agent.observe(tok, np.zeros(n, np.float32), first)
+        row = agent.observe(tok, np.zeros(n, np.float32), first)
+        if progress is not None:
+            d, pnow = progress.step(row, first, dark, t)
+            if thinker is not None:
+                thinker.tick(t, frames, d, dark)
+                thinker.step(t, off)
+            if trace is not None and d.max() >= trace_min:
+                i = int(d.argmax())
+                trace.event({"body": i, "kind": "progress", "paid": True, "a": t, "b": t, "progress": float(pnow[i])}, row, float(d[i]))
         if goals is not None:
             goals.tick(t, first, t + off)
         act = agent.act()
@@ -496,6 +656,8 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
                 agent.load_state_dict(sd["model"])
                 agent.goal_f = sd.get("goal_f", agent.goal_f).to(agent.dev)
                 agent.updates, agent.online, pub["mtime"] = sd["updates"], sd["online"], m
+                if progress is not None:
+                    progress.rebase()
         t += 1
         bh = t * n / 36000
         while marks and bh >= marks[0]:
@@ -515,6 +677,8 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
                 gd = agent.goal_dist()
                 row["goal_dist_mean"] = round(float(gd[goals.goal >= 0].mean()), 3) if (goals.goal >= 0).any() else None
             row |= {k: round(v, 4) for k, v in (agent.plan_stats | agent.nav_stats).items()} | {"depth_mean": round(float(agent.depth.mean()), 3)}
+            if progress is not None:
+                row["progress"] = progress.report() | ({"judge": dict(thinker.stats) | ({"s2": thinker.s2.stats()})} if thinker is not None else {})
             if agent.learn and agent.online and pub is None:
                 row |= {k: round(v, 5) for k, v in agent.stats.items()} | {"action_effect_kl": effect(agent)}
             with open(run / "log.jsonl", "a") as fh:
@@ -585,6 +749,19 @@ def main():
     ap.add_argument("--labels", default="", help="the own-sense label cache of the stores (default <run>/../labels)")
     ap.add_argument("--init", default="", help="initialise matching weights from this checkpoint (e.g. a world model pretrained by an earlier card), non-strict")
     ap.add_argument("--frames", type=int, default=0, help="1: save one frame per body per game-second at 256x192 (JPEG) under frames/, keyed by the tick of its telemetry row")
+    ap.add_argument("--progress", type=int, default=0, help="1: the only reward is the change of the progress sense per tick (a head on the world model's state trained on the thinker's pair judgements); arrivals pay nothing; a death forfeits the life's positive progress")
+    ap.add_argument("--judged-boot", default="", help="a chunk of judged pairs copied into <run>/judged/c0000.npz at the start")
+    ap.add_argument("--judged-shuffle", type=int, default=0, help="1: the control - the sense learns from the thinker's answers permuted across the pairs of each chunk")
+    ap.add_argument("--ps-pre", type=int, default=0, help="before play, train the progress sense this many updates on the judged pairs")
+    ap.add_argument("--ps-every", type=int, default=4, help="one progress-sense update every this many learner updates")
+    ap.add_argument("--clear-rewards", type=int, default=0, help="1: the loaded replay keeps its observations but none of its old rewards")
+    ap.add_argument("--note", type=float, default=0.1, help="progress writes at least this large are replay events (focus)")
+    ap.add_argument("--judge-every", type=float, default=0.0, help="seconds between the thinker's rounds: the moments the policy was paid most for, each beside a random own moment, judged and added to the sense's pairs (0 = off)")
+    ap.add_argument("--judge-pairs", type=int, default=16)
+    ap.add_argument("--judge-model", default="gpt-6.1-terra")
+    ap.add_argument("--judge-effort", default="medium")
+    ap.add_argument("--judge-cap", type=int, default=80)
+    ap.add_argument("--judge-star", default="BIG BOB-OMB ON THE SUMMIT", help="the star name as the agent's own star-select screen showed it")
     a = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     torch.backends.cudnn.benchmark = True
@@ -609,6 +786,19 @@ def main():
         if a.fresh_heads:
             agent.fresh_heads(a.seed)
         print(json.dumps({"init": a.init, "loaded": len(keep), "skipped": sorted(set(own_sd) - set(keep))[:40], "fresh_heads": a.fresh_heads}), flush=True)
+    prog = thinker = s2 = None
+    if a.progress and not a.frozen:
+        jd = run / "judged"
+        jd.mkdir(parents=True, exist_ok=True)
+        if a.judged_boot and not (jd / "c0000.npz").exists():
+            shutil.copyfile(a.judged_boot, jd / "c0000.npz")
+        if a.clear_rewards and agent.replay is not None and src != str(own):
+            agent.replay.clear_rewards()
+        if a.ps_pre and src != str(own):
+            ps_pre(agent, run, Judged(jd, shuffle=bool(a.judged_shuffle), seed=a.seed), a.ps_pre)
+            agent.save(run / "ps0.pt")
+            src = str(run / "ps0.pt")
+        prog = Progress(run, agent, a.envs, note=a.note)
     json.dump(vars(a) | {"source": src, "params": sum(p.numel() for p in agent.parameters()), "steps0": agent.steps, "updates0": agent.updates}, open(run / "config.json", "a"), indent=1)
     if not a.frozen and not split and (a.offline or a.old > 0):
         agent.stores = Stores(stores_of(a), Path(a.labels or run.parent / "labels"), log=lambda s: (print(s, flush=True), open(run / "stores.jsonl", "a").write(s + "\n")), focus=a.focus,
@@ -649,7 +839,13 @@ def main():
     t0 = agent.steps
     stop = lambda t, wall: bool((a.hours and (t - t0) * a.envs / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60))
     try:
-        t = loop(env, agent, Senses(a.envs, dev), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt), goals=goals, keep_min=a.keep_min, log_every=a.log_every, pub=pub, capture=capture)
+        if prog is not None and a.judge_every > 0:
+            from couch.agent.s2 import S2
+            from couch.configs import load as game_config
+            s2 = S2(model=a.judge_model, effort=a.judge_effort, log=run / "s2.jsonl", max_weekly=a.judge_cap)
+            thinker = Thinker(run, agent, a.envs, a.judge_every, a.judge_pairs, s2, prompt(game_config("sm64")["brief"], a.judge_star, 3), seed=a.seed)
+        t = loop(env, agent, Senses(a.envs, dev), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt), goals=goals, keep_min=a.keep_min, log_every=a.log_every, pub=pub, capture=capture,
+                 progress=prog, thinker=thinker)
     finally:
         if pub is not None:
             (run / "STOP_LEARN").touch()
@@ -658,6 +854,8 @@ def main():
             archive.close()
         if capture is not None:
             capture.close()
+        if s2 is not None:
+            s2.close()
         env.close()
         if pub is not None:
             pub["proc"].join(900)

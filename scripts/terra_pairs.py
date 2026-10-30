@@ -9,10 +9,10 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from couch.agent.judge import ANSWER, prompt, sheet
 from frames import Shots, join
 
 STAGES = ("grounds", "castle", "painting room", "course")
-ANSWER = {"type": "object", "properties": {"more": {"type": "string", "enum": ["A", "B", "equal"]}, "why": {"type": "string"}}, "required": ["more", "why"], "additionalProperties": False}
 
 
 def stage(level, pos):
@@ -32,11 +32,15 @@ def summit():
 
 
 class Pool:
-    def __init__(self, runs):
+    def __init__(self, runs, windows=False):
+        from judge_boot import Windows
         self.shots, rows = [Shots(r) for r in runs], []
+        self.wins = [Windows(r) for r in runs] if windows else None
         for k, (r, s) in enumerate(zip(runs, self.shots)):
             info = join(r, s)
             ok = info["ok"] & (info["action"] != 0) & (np.abs(info["pos"]).sum(-1) > 0)
+            if windows:
+                ok &= np.array([self.wins[k].ok(int(t)) for t in s.idx[:, 0]])
             st = np.where(ok, stage(info["level"], info["pos"]), -1)
             rows.append(np.column_stack([np.full(len(st), k), np.arange(len(st)), s.idx[:, 1], s.idx[:, 0], info["level"], st, info["pos"]]))
         self.m = np.concatenate(rows)
@@ -114,37 +118,8 @@ def build(pool, rng, n_hub=100, n_course=100, n_same=100, gap=3000.0, near=300.0
     return out
 
 
-def letter(img, s, scale):
-    img = cv2.resize(img, (round(img.shape[1] * scale), round(img.shape[0] * scale)), interpolation=cv2.INTER_NEAREST)
-    cv2.rectangle(img, (0, 0), (44, 44), (0, 0, 0), -1)
-    cv2.putText(img, s, (8, 36), cv2.FONT_HERSHEY_SIMPLEX, 1.3, (255, 255, 255), 3, cv2.LINE_AA)
-    return img
-
-
 def pair_sheet(pool, a, b, n=1):
-    if n == 1:
-        A, B = letter(np.ascontiguousarray(pool.image(a)), "A", 2), letter(np.ascontiguousarray(pool.image(b)), "B", 2)
-        return np.concatenate([A, np.full((A.shape[0], 12, 3), 255, np.uint8), B], 1)
-    rows = []
-    for i, s in ((a, "A"), (b, "B")):
-        fs = [cv2.resize(np.ascontiguousarray(f), (384, 288), interpolation=cv2.INTER_NEAREST) for f in pool.moment(i, n)]
-        fs[-1] = cv2.copyMakeBorder(fs[-1][6:-6, 6:-6], 6, 6, 6, 6, cv2.BORDER_CONSTANT, value=(255, 210, 0))
-        fs[0] = letter(fs[0], s, 1)
-        rows.append(np.concatenate(sum([[f, np.full((288, 6, 3), 255, np.uint8)] for f in fs], [])[:-1], 1))
-    return np.concatenate([rows[0], np.full((14, rows[0].shape[1], 3), 255, np.uint8), rows[1]], 0)
-
-
-def prompt(brief, star, n=1):
-    where = ("The image shows two moments of the agent's own play: A on the left and B on the right." if n == 1 else
-             f"The image shows two moments of the agent's own play: A in the top row and B in the bottom row. Each row shows the last {n - 1} "
-             "seconds up to that moment, one frame per second, oldest on the left; the moment itself is the rightmost frame, framed in yellow.")
-    return ("You are judging the play of an agent that is learning to play a video game from its own experience. What the game's manual and its own "
-            "screens tell a player:\n" + brief + f"\nThe agent's current goal: on the star-select screen it saw when it last entered a course, the star "
-            f"to go for was \"{star}\".\n" + where + " The two moments come from different times and possibly different lives.\n"
-            "Question: at which moment has Mario made more progress toward that star and the game's objective? Judge where Mario is in the game, "
-            "not the camera angle, his health or his lives. Answer \"equal\" when both moments are at about the same point of progress, for example "
-            "in the same area; answer A or B only when one is clearly further along. "
-            'Answer with JSON {"more": "A" | "B" | "equal", "why": "<one sentence>"}.')
+    return sheet(pool.moment(a, n), pool.moment(b, n))
 
 
 def index_of(pool, ref):
@@ -221,6 +196,26 @@ def score(pairs, out):
     return res
 
 
+def sense(pool, pairs, ckpt, device):
+    from couch.agent.squirrel import load
+    ag = load(ckpt, 1, device, learn=False, replay=False)
+
+    def p(ref):
+        x, a, f = pool.wins[ref["run"]](ref["tick"], ref["body"])
+        return float(ag.progress(ag.window_feat(x[None], a[None], f[None]))[0])
+
+    res, by = {}, {}
+    for q in pairs:
+        lo, hi = p(q["low"]), p(q["high"])
+        by.setdefault(q["kind"], []).append(hi - lo)
+        if q["kind"] == "hub":
+            by.setdefault(f"hub {q['low']['stage']} < {q['high']['stage']}", []).append(hi - lo)
+    for k, d in by.items():
+        d = np.array(d)
+        res[k] = {"pairs": len(d), "higher_scores_higher": round(float((d > 0).mean()), 4), "abs_gap_median": round(float(np.median(np.abs(d))), 4)}
+    return res
+
+
 def review(pool, pairs, out, n=24, seed=5):
     rows = [json.loads(x) for x in open(Path(out) / "answers.jsonl")]
     rng = np.random.default_rng(seed)
@@ -250,7 +245,7 @@ def review(pool, pairs, out, n=24, seed=5):
 
 def main():
     ap = argparse.ArgumentParser(description="Step 1 of the one-learner plan: gpt-6.1-terra judges which of two of the agent's own moments shows more progress; pairs and truth come from the evaluator's telemetry (evaluation only; nothing reaches the agent)")
-    ap.add_argument("cmd", choices=("build", "ask", "review", "score"))
+    ap.add_argument("cmd", choices=("build", "ask", "review", "score", "sense"))
     ap.add_argument("--runs", required=True, help="comma-separated capture run dirs (frames/ and telem/)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--pairs", default="", help="pairs.json to ask, review or score (default <out>/pairs.json)")
@@ -264,8 +259,11 @@ def main():
     ap.add_argument("--cap", type=int, default=80)
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--limit", type=int, default=0, help="ask: only the first this many pairs")
+    ap.add_argument("--windows", type=int, default=0, help="1: use only frames whose observation windows are in the capture's saved replay (needed by sense)")
+    ap.add_argument("--ckpt", default="", help="sense: the checkpoint whose progress sense ranks the pairs")
+    ap.add_argument("--device", default="cuda:2")
     a = ap.parse_args()
-    pool, out = Pool([r for r in a.runs.split(",") if r]), Path(a.out)
+    pool, out = Pool([r for r in a.runs.split(",") if r], windows=bool(a.windows or a.cmd == "sense")), Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     if a.cmd == "build":
         ex = [index_of(pool, p[s]) for f in a.exclude.split(",") if f for p in json.load(open(f)) for s in ("low", "high")]
@@ -283,6 +281,8 @@ def main():
         ask(pool, pairs[:a.limit] if a.limit else pairs, out, a.star, a.model, a.effort, a.cap, a.workers, a.context)
     elif a.cmd == "review":
         review(pool, pairs, out)
+    elif a.cmd == "sense":
+        print(json.dumps(sense(pool, pairs, a.ckpt, a.device), indent=1))
     else:
         print(json.dumps(score(pairs, out), indent=1))
 

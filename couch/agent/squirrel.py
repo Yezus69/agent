@@ -212,11 +212,11 @@ def lambda_return(r, v, g, lam):
     return out
 
 
-def mc_returns(r, first, gamma=GAMMA, tail=MC_H):
+def mc_returns(r, first, gamma=GAMMA, tail=MC_H, dead=None):
     R, n = r.shape
     G, g = np.zeros((R, n), np.float32), np.zeros(n, np.float32)
     for t in range(R - 2, -1, -1):
-        g = np.where(first[t + 1], 0.0, r[t + 1] + gamma * g * (r[t + 1] >= 0)).astype(np.float32)
+        g = np.where(first[t + 1], 0.0, r[t + 1] + gamma * g * ((r[t + 1] >= 0) if dead is None else ~dead[t + 1])).astype(np.float32)
         G[t] = g
     last = np.array([np.flatnonzero(first[:, i]).max(initial=0) for i in range(n)])
     rows = np.arange(R)[:, None]
@@ -274,19 +274,30 @@ class Replay:
             self.reward(self.t - 1, int(i), float(np.asarray(r)[i]))
         return self.t - 1
 
-    def reward(self, row, i, v):
-        t = self.t
-        if not (t - self.c <= row < t):
+    def reward(self, row, i, v, death=None, note=0.0):
+        t, lo = self.t, max(0, self.t - self.c)
+        if not (lo <= row < t):
             return False
-        self.r[row % self.c, i] += v
-        if v < 0:
-            self.dead[row % self.c, i] = True
-        self.note(row, i)
-        d, j = v, row - 1
-        while j >= max(0, t - self.c) and abs(d) > 1e-4 and not self.f[(j + 1) % self.c, i] and not (j + 1 != row and self.dead[(j + 1) % self.c, i]):
-            self.G[j % self.c, i] += d
-            d, j = d * GAMMA, j - 1
+        s, death = row % self.c, v < 0 if death is None else death
+        c0 = v - (GAMMA * self.G[s, i] if death and not self.dead[s, i] else 0.0)
+        self.r[s, i] += v
+        if death:
+            self.dead[s, i] = True
+        if death or abs(v) >= note:
+            self.note(row, i)
+        L = min(row - lo, 4096)
+        if L <= 0 or abs(c0) <= 1e-4:
+            return True
+        w = c0 * GAMMA ** np.arange(L)
+        js = np.arange(row - 1, row - 1 - min(L, int(np.count_nonzero(np.abs(w) > 1e-4))), -1)
+        nxt = (js + 1) % self.c
+        stop = self.f[nxt, i] | (self.dead[nxt, i] & (js + 1 != row))
+        js = js[:int(np.argmax(stop))] if stop.any() else js
+        self.G[js % self.c, i] += w[:len(js)]
         return True
+
+    def clear_rewards(self):
+        self.r[:], self.G[:], self.meta[1] = 0.0, 0.0, 0
 
     def window(self, row, i, T=WIN):
         if not (self.t - self.c <= row - T + 1 and row < self.t):
@@ -488,6 +499,7 @@ class Squirrel(nn.Module):
         self.phi = mlp(F_, MAPD, z["units"])
         self.prog = mlp(F_ + MAPD, NC, z["units"], zero=True)
         self.qout = mlp(F_, NC, z["units"], zero=True)
+        self.ps = mlp(F_, 1, z["units"] // 4)
         self.twohot = TwoHot()
         self.register_buffer("lam_map", torch.ones(()))
         self.register_buffer("ret_lo", torch.zeros(NS))
@@ -508,11 +520,11 @@ class Squirrel(nn.Module):
     def make_opt(self):
         wm = [p for m in (self.enc, self.rssm, self.dec, self.rew, self.reach) for p in m.parameters()]
         self.groups = {"wm": wm, "actor": list(self.actor.parameters()), "critic": list(self.critic.parameters()) + list(self.outcome.parameters()), "ens": list(self.ens.parameters()),
-                       "map": list(self.phi.parameters()) + list(self.prog.parameters()) + list(self.qout.parameters())}
+                       "map": list(self.phi.parameters()) + list(self.prog.parameters()) + list(self.qout.parameters()), "ps": list(self.ps.parameters())}
         self.opt = {"wm": torch.optim.Adam(wm, 1e-4, eps=1e-8), "actor": torch.optim.Adam(self.groups["actor"], self.lr, eps=1e-5),
                     "critic": torch.optim.Adam(self.groups["critic"], self.lr, eps=1e-5), "ens": torch.optim.Adam(self.groups["ens"], 1e-4, eps=1e-8),
-                    "map": torch.optim.Adam(self.groups["map"], 3e-4, eps=1e-5)}
-        self.clip = {"wm": 1000.0, "actor": 100.0, "critic": 100.0, "ens": 100.0, "map": 100.0}
+                    "map": torch.optim.Adam(self.groups["map"], 3e-4, eps=1e-5), "ps": torch.optim.AdamW(self.groups["ps"], 3e-4, eps=1e-5, weight_decay=0.05)}
+        self.clip = {"wm": 1000.0, "actor": 100.0, "critic": 100.0, "ens": 100.0, "map": 100.0, "ps": 100.0}
 
     def fresh_heads(self, seed=0):
         torch.manual_seed(seed)
@@ -565,6 +577,38 @@ class Squirrel(nn.Module):
 
     def clear_goal(self, i):
         self.gfeat[i], self.gmask[i] = 0.0, 0.0
+
+    @torch.no_grad()
+    def progress(self, f):
+        return self.ps_value(f)
+
+    def ps_value(self, f):
+        with self.amp():
+            return self.ps(f).float().squeeze(-1)
+
+    def ps_pairs(self, batch):
+        xa, aa, fa, xb, ab, fb, y = batch
+        B = len(y)
+        x, f = torch.as_tensor(np.concatenate([xa, xb]), device=self.dev), torch.as_tensor(np.concatenate([fa, fb]), device=self.dev)
+        with torch.no_grad(), self.amp():
+            h, z, _, _ = self.observe_seq(x, onehot(torch.as_tensor(np.concatenate([aa, ab]), device=self.dev)), f)
+        p = self.ps_value(torch.cat([h[:, -1], z[:, -1]], -1).float())
+        return p, p[:B] - p[B:], torch.as_tensor(y, device=self.dev, dtype=torch.float32)
+
+    def ps_step(self, judged, B=64):
+        p, d, yt = self.ps_pairs(judged.sample(self.rng, B))
+        loss = F.binary_cross_entropy_with_logits(d, yt) + 1e-3 * (p ** 2).mean()
+        g = self.step_opt("ps", loss)
+        sure = yt != 0.5
+        return {"ps_loss": float(loss.detach()), "ps_acc": float(((d > 0) == (yt > 0.5))[sure].float().mean()) if sure.any() else 0.0, "ps_abs": float(p.abs().mean().detach()), "g_ps": float(g)}
+
+    @torch.no_grad()
+    def ps_eval(self, judged, B=256):
+        if not judged.has_val():
+            return {}
+        _, d, yt = self.ps_pairs(judged.sample(np.random.default_rng(0), B, val=True))
+        sure = yt != 0.5
+        return {"ps_val_acc": float(((d > 0) == (yt > 0.5))[sure].float().mean()) if sure.any() else 0.0, "ps_val_loss": float(F.binary_cross_entropy_with_logits(d, yt)), "ps_val_n": int(len(yt))}
 
     @torch.no_grad()
     def goal_dist(self):
@@ -1005,8 +1049,42 @@ def adapt(sd, ref):
     for k in ref:
         if k not in out:
             out[k] = ref[k]
-            legacy = legacy or not k.startswith(("phi.", "prog.", "qout.", "lam_map"))
+            legacy = legacy or not k.startswith(("phi.", "prog.", "qout.", "lam_map", "ps."))
     return out, legacy
+
+
+class Judged:
+    KEYS = ("xa", "aa", "fa", "xb", "ab", "fb", "y")
+
+    def __init__(self, path, shuffle=False, seed=0):
+        self.path, self.shuffle, self.seed, self.seen, self.parts, self.cat = Path(path), bool(shuffle), seed, [], [], {}
+        self.refresh()
+
+    def refresh(self):
+        new = [p for p in sorted(self.path.glob("c*.npz")) if p.name not in self.seen]
+        for p in new:
+            with np.load(p) as z:
+                part = {k: z[k] for k in self.KEYS}
+            if self.shuffle:
+                part["y"] = np.random.default_rng([self.seed, len(self.seen)]).permutation(part["y"])
+            self.parts.append(part)
+            self.seen.append(p.name)
+        if new:
+            self.cat = {k: np.concatenate([q[k] for q in self.parts]) for k in self.KEYS}
+            held = np.concatenate([np.arange(len(q["y"])) % 10 == 9 for q in self.parts])
+            self.train, self.val = np.flatnonzero(~held), np.flatnonzero(held)
+        return len(new)
+
+    def __len__(self):
+        return len(self.train) if self.cat else 0
+
+    def has_val(self):
+        return bool(self.cat) and len(self.val) > 0
+
+    def sample(self, rng, B, val=False):
+        pool = self.val if val else self.train
+        i = pool[rng.integers(len(pool), size=B)] if not val else pool[:B]
+        return tuple(self.cat[k][i] for k in self.KEYS)
 
 
 def load(path, n, device="cuda", learn=True, replay=True, **kw):
