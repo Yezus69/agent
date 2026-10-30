@@ -40,7 +40,7 @@ No learned policy has taken a star. No checkpoint is promoted. All evidence and 
 
 ## Next
 
-Proposal, awaiting the owner's decisions: lab/proposals/2026-10-29-one-learner.md - delete the add-ons, rebuild R177's learner
+Plan of record (owner decisions D031): lab/proposals/2026-10-29-one-learner.md - follow its "Execution brief" in order - delete the add-ons, rebuild R177's learner
 from commit aad2d05e (23 later commits changed the learner and driver), and replace the farmed new-scene reward with a progress
 sense trained on gpt-6.1-terra's pairwise judgements of the agent's own frames. Step 1 (a ceiling test of Terra's in-course
 progress judgement on recorded own frames, bars fixed in the proposal) decides; nothing is built if it fails.

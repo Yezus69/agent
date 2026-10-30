@@ -85,14 +85,68 @@ re-judged, the guard the record's leaks lacked; (5) no advice imitation: the thi
 5. Every new component runs once on real game frames before a launch (R217).
 6. Before building, write how it would reach the Chain Chomp star; if the story needs a part that does not exist, say so first.
 
-## Owner decisions needed
+## Owner decisions (made 10-29 21:12, D031 in lab/decisions.jsonl)
 
-1. The thinker as the agent's progress judge on its own frames: the charter lists "the thinker's judgement of its own clips"
-   as a general reward; the owner said on 10-29 that squirrels learn "without any feedback from teacher or judge".
-2. Codex: Step 1 about 1-2 percent of the weekly meter; Step 2 measured in Step 1 (the meter stayed at 29 percent after about
-   140 thinker calls on 10-29, prompts cached).
-3. Delete the code listed in Step 0 (code only).
-4. The bars above, fixed before anything is built; no build if Step 1 fails.
+1. "thinker is allowed to judge": the thinker may judge the agent's own frames and clips as a reward source; his earlier remark
+   about learning without feedback from a teacher or judge is withdrawn.
+2. Codex: "just dont use more than 80% of weekly meter" (set every S2 cap to 80).
+3. "Yes, you have my permission to delete the Step 0 code" - code only; never runs/, weights, stores or saves.
+4. The bars above are fixed; no build if Step 1 fails. He will hold the session to it.
+
+## Execution brief for the next session (do exactly this, in this order)
+
+**0. First reply:** the charter's six-line status, then start. Do not re-plan, re-ask the decisions above, run a workflow or
+spawn agents unless the owner asks.
+
+**1. Capture own-play frames for Step 1 (an instrument card, launched first, on the current code, before any deletion).**
+- Add a frame capture to scripts/squirrel.py: one frame per body per second at 256x192 (JPEG), tick-aligned with Telem.
+  Game frames are RGB; write with cv2 after converting to BGR. Look at 20 captured frames beside their telemetry stage
+  (scripts/ladder.py stage) before trusting the join.
+- Play that reaches the course most: Q3-chooser4's learn configuration in training mode (it made 27 course entries and 41
+  course lives in 100 minutes), 2 x 32 bodies, 60-100 minutes; the weights it learns are thrown away (the run stays on disk).
+
+**2. Step 0 while the capture runs: rebuild R177's learner, delete the add-ons (code only).**
+- Read `git diff aad2d05e HEAD -- couch/agent/squirrel.py scripts/squirrel.py couch/agent/climb.py couch/agent/surgery.py
+  scripts/squirrel_watch.py` and decide every hunk: keep only bug fixes the R177 path needs; revert the rest.
+- Delete: hands and hindsight (hs, hands_pre, dgoal, hs_shuffle, gproj), couch/agent/practice.py and the chooser, wander,
+  depth, learning progress, novelty, place, frontier, gate, look, bored, goals, and their tests and flags.
+- Acceptance, all four, then commit: ruff F,E9 and couch/tests/test_squirrel.py pass; R177's checkpoint loads (ignore only
+  the removed heads' keys); a frozen read of R177 (48 bodies x 6 game-min, seed 9001, lock-step, held presses 0.75) gives
+  castle at least 33 and painting room at least 23 of 48 (today's reads: 37 and 27, 0 course, 7 deaths); a 5-minute training
+  smoke from R177 shows the learner updating with loss magnitudes like R177's own learn log.
+
+**3. Step 1: score Terra on the captured frames (offline; card kind offline, bars fixed on the card before any call).**
+- Pairs, defined from telemetry before scoring (evaluation only): 100 hub pairs from different stages (grounds < castle <
+  painting room < course); 100 in-course pairs whose altitudes differ by at least 400 units (higher is further toward the
+  summit); 100 same-progress pairs (same stage, within 300 units, different lives); every pair asked in both orders.
+- Ask gpt-6.1-terra (medium effort) with the brief and the two frames: A, B or equal, and one sentence. Save every sheet and
+  answer. Look at 24 answers against their frames before computing anything.
+- Bars: hub accuracy at least 0.90; in-course at least 0.80; false preference on same-progress pairs at most 0.20; the same
+  answer in both orders at least 0.90. Record the verdict (R###). **If any bar fails: stop, record it, report. Do not build.**
+
+**4. Step 2 only if Step 1 passes** (the plan above): the progress sense on the world-model state from Terra's pairs; reward =
+progress difference per tick, a death forfeits the life's progress; Terra re-judges the frames the policy is paid most for every
+few minutes; R177's learner, world model and actor training together; control with shuffled judgements; trace one example end
+to end (captured frame, Terra's pair answer, progress label, sense update, written reward, critic target, actor update, changed
+choice) before the launch; first-window checks at 10 minutes with a looked-at sheet; bar 12 of 48 course entries per read.
+
+**Mistakes not to repeat (each happened on 10-29 or earlier):**
+1. A new component that never ran on real game frames (R217: the thinker saw red and blue swapped; the probe used a BGR file).
+2. A number from a join that can be stale (R218: "15 of 16" picks was really 7 of 14; the memory ring had turned over).
+3. Changing a card on a training-time number while its frozen reads disagree (R215).
+4. Launching an idea that a few minutes of thought against the record would rule out (R214: a random walk in a room with
+   camera-relative controls walks back out). Run `scripts/lab.py prior` and write how it reaches the Chomp star first.
+5. Adding a part beside the learner instead of replacing one (the whole R205-R218 stack). One learner, one reward.
+6. Freezing one network while training another, or training a second objective through one network (R211, R208).
+7. Stopping on early frozen reads (R209); not looking at sheets in the first window (how R216/R217 were found).
+8. Workflows or agent teams without the owner asking (a 2-agent review stalled 6 minutes on 10-29); writing new code while a
+   card runs without being asked.
+9. Overclaiming: nulls first, numbers with R ids, odds given and kept.
+
+**Technical traps:** the charter guard blocks inline python whose text names lab.py or AGENTS.md (use Write/Edit or a script
+file) and any `; & | $ ( ) < >` in a `scripts/lab.py decide` command; commit everything, results.jsonl included, before
+`scripts/lab.py launch`; instrument launches time out at 2 hours; wait on the launcher's PID, never `pgrep -f` from a shell
+that contains the pattern; telemetry only in evaluation tools (scripts/reads.py, scripts/supply.py, ladder.py).
 
 ## Forecast (author's judgement; kept)
 
