@@ -62,7 +62,12 @@ def rubric_prompt(brief, star):
             "was last reached. Answer with JSON {\"milestones\": [{\"name\": ..., \"looks\": ...}, ...]}.")
 
 
-def review_prompt(brief, star, k, secs, rubric=None):
+FINE = (" Rate where Mario is, not what he did before: the same spot gets the same number whether he arrives, returns or is leaving. Inside one "
+        "area, a spot nearer the way on toward the star gets a higher number than a spot farther from it; give two frames the same number only "
+        "when Mario is at about the same spot. Use one decimal place.")
+
+
+def review_prompt(brief, star, k, secs, rubric=None, fine=False):
     text = ("You are reviewing a recording of one life of an agent that is learning to play a video game from its own experience. What the game's "
             "manual and its own screens tell a player:\n" + brief + f"\nThe agent's current goal: on the star-select screen it saw when it last "
             f"entered a course, the star to go for was \"{star}\".\n"
@@ -75,7 +80,7 @@ def review_prompt(brief, star, k, secs, rubric=None):
              "the game) to 100 (holding the star). The rating is about where Mario is on the way to the goal - not the camera angle, his health "
              "or his lives. Use the whole recording: what happens before and after a frame tells you where it is. Keep the scale the same for "
              "every recording, so that the same progress gets the same number in any life" + (", consistent with your milestones" if rubric else "") +
-             ". Answer with JSON: {\"frames\": [{\"n\": <frame number>, \"place\": \"<a few words>\", \"progress\": <0-100>}, ...]}, one entry per "
+             "." + (FINE if fine else "") + " Answer with JSON: {\"frames\": [{\"n\": <frame number>, \"place\": \"<a few words>\", \"progress\": <0-100>}, ...]}, one entry per "
              "frame, in order.")
     return text
 

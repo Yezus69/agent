@@ -10,6 +10,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ladder import stage
 from supply import load
 
+POST = (260.0, 1920.0)
+
 
 def entries(run, bin_ticks):
     D = load(run)
@@ -19,6 +21,48 @@ def entries(run, bin_ticks):
     nb = T // bin_ticks
     cut = lambda m: m[:nb * bin_ticks].reshape(nb, bin_ticks, -1).sum(1)
     return cut(into(4)), cut(into(3)), S
+
+
+SUMMIT = (3702.0, 4193.0, -3956.0)
+
+
+def visits(run):
+    from landings import telemetry
+    D = telemetry(run)
+    S = stage(D["level"], D["pos"])
+    T, n = S.shape
+    ok = (D["action"] != 0) & (np.abs(D["pos"]).sum(-1) > 0)
+    out = []
+    for i in range(n):
+        on = np.flatnonzero((S[:, i] >= 4) & ok[:, i])
+        for seg in np.split(on, np.flatnonzero(np.diff(on) > 1) + 1) if len(on) else []:
+            if len(seg) < 30:
+                continue
+            p = D["pos"][seg, i]
+            out.append((int(seg[0]), float(np.hypot(p[:, 0] - p[0, 0], p[:, 2] - p[0, 2]).max()), float(np.linalg.norm(p - np.array(SUMMIT), axis=1).min()),
+                        float(np.hypot(p[:, 0] - POST[0], p[:, 2] - POST[1]).min()), float(p[:, 1].max() - p[0, 1])))
+    return np.array(out).reshape(-1, 5), T
+
+
+def depth(arms, rng):
+    res, V = {}, {}
+    for name, run in arms:
+        v, T = visits(run)
+        V[name] = (v, T)
+        th = [v[(v[:, 0] >= T * k / 3) & (v[:, 0] < T * (k + 1) / 3)] for k in range(3)]
+        q = lambda x, c, f: round(float(f(x[:, c]))) if len(x) else None
+        res[name] = {"visits_by_third": [len(x) for x in th], "from_landing_median": [q(x, 1, np.median) for x in th], "from_landing_q90": [q(x, 1, lambda y: np.quantile(y, 0.9)) for x in th],
+                     "summit_closest_median": [q(x, 2, np.median) for x in th], "summit_closest_min": [q(x, 2, np.min) for x in th],
+                     "post_closest_min": [q(x, 3, np.min) for x in th], "climb_q90": [q(x, 4, lambda y: np.quantile(y, 0.9)) for x in th]}
+    (u, _), (o, _) = arms[0], arms[1]
+    last = lambda name, c: V[name][0][V[name][0][:, 0] >= V[name][1] * 2 / 3][:, c]
+    for key, c, sign in (("D1_from_landing", 1, 1), ("D1_summit", 2, -1)):
+        a, b = last(u, c), last(o, c)
+        if len(a) and len(b):
+            d = np.array([sign * (np.median(a[rng.integers(0, len(a), len(a))]) - np.median(b[rng.integers(0, len(b), len(b))])) for _ in range(2000)])
+            res[key] = {"last_third_median": [round(float(np.median(a))), round(float(np.median(b)))], "improvement_ci90": [round(float(np.quantile(d, q_))) for q_ in (0.05, 0.95)],
+                        "pass": bool(np.quantile(d, 0.05) > 0)}
+    return res
 
 
 def slope(y):
@@ -49,6 +93,7 @@ def main():
     ap.add_argument("--watch", required=True)
     ap.add_argument("--base", type=int, default=26, help="regression line: course entries before a first death over the last four reads, of 192")
     ap.add_argument("--bin", type=int, default=6000)
+    ap.add_argument("--depth", type=int, default=0, help="1: also course depth per training visit (furthest from the entry, closest to the post, climb), by thirds, and D1 (first arm's last-third median furthest distance above the second's)")
     a = ap.parse_args()
     arms = [x.split("=") for x in a.arms.split(",")]
     out, E = {}, {}
@@ -81,6 +126,8 @@ def main():
     out["K2"] = {"last4": [out[u]["last4_course"], out[o]["last4_course"]], "bodies": [out[u]["last4_bodies"], out[o]["last4_bodies"]], "base": a.base,
                  "fisher_one_sided_p": round(p, 5) if p is not None else None, "pass": bool(k2)}
     out["pass"] = out["K1"]["pass"] and out["K2"]["pass"]
+    if a.depth:
+        out["depth"] = depth(arms, np.random.default_rng(2))
     print(json.dumps(out, indent=1))
 
 

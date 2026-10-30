@@ -73,10 +73,15 @@ def from_pairs(pool, pairs, used=()):
     return list(by.values())
 
 
+def born(pool, i):
+    b = pool.born(i)
+    return b if b >= 0 else pool.m[i, 3]
+
+
 def score_pairs(pool, out, pairs, delta=3.0):
     from terra_pairs import index_of
     got = {}
-    for x in open(Path(out) / "answers.jsonl"):
+    for x in [x for f_ in sorted(Path(out).glob("answers*.jsonl")) for x in open(f_)]:
         for f in json.loads(x)["frames"]:
             if f["progress"] is not None:
                 got[f["row"]] = f["progress"]
@@ -92,11 +97,17 @@ def score_pairs(pool, out, pairs, delta=3.0):
             res[f"{kind}_accuracy"] = round(sum(h > l_ for h, l_, _ in ok) / max(len(ok), 1), 4)
             res[f"{kind}_ties"] = sum(h == l_ for h, l_, _ in ok)
         res[f"{kind}_pairs_scored"] = len(ok)
+        if kind != "same":
+            tt = [(pool.m[index_of(pool, q["high"]), 3] - born(pool, index_of(pool, q["high"])), pool.m[index_of(pool, q["low"]), 3] - born(pool, index_of(pool, q["low"]))) for _, _, q in ok]
+            res[f"{kind}_clock_accuracy"] = round(sum(h > l_ for h, l_ in tt) / max(len(tt), 1), 4)
+            back = [(h, l_) for (h, l_, q), (th_, tl_) in zip(ok, tt, strict=True) if th_ < tl_]
+            res[f"{kind}_backward_pairs"] = len(back)
+            res[f"{kind}_backward_accuracy"] = round(sum(h > l_ for h, l_ in back) / max(len(back), 1), 4) if back else None
         if kind == "life":
             for sub in ("room", "course"):
                 o = [(h, l_) for h, l_, q in ok if q.get("sub") == sub]
                 res[f"life_{sub}_accuracy"] = round(sum(h > l_ for h, l_ in o) / max(len(o), 1), 4)
-            t = [(pool.m[index_of(pool, q["high"]), 3], pool.m[index_of(pool, q["low"]), 3]) for q in Q]
+            t = [(pool.m[index_of(pool, q["high"]), 3], pool.m[index_of(pool, q["low"]), 3]) for _, _, q in ok]
             res["life_time_baseline_accuracy"] = round(sum(h > l_ for h, l_ in t) / max(len(t), 1), 4)
     return res
 
@@ -117,12 +128,14 @@ def ask(pool, L, out, a):
             r = s2.ask(rubric_prompt(brief, a.star), [], schema=RUBRIC, key="rubric").result()
             json.dump(r, open(rp, "w"), indent=1)
         rubric = json.load(open(rp))["milestones"]
-    done = {json.loads(x)["life"] for x in open(out / "answers.jsonl")} if (out / "answers.jsonl").exists() else set()
+    done = {json.loads(x)["life"] for f in out.glob("answers*.jsonl") for x in open(f)}
+    sink = out / (f"answers.s{a.shard.split('/')[0]}.jsonl" if a.shard else "answers.jsonl")
     print(json.dumps({"meter_start": s2.weekly, "lives": len(L), "effort": a.effort, "base": a.base, "frames": a.frames, "layout": [a.cols, a.rows, a.size]}), flush=True)
     jobs = []
+    k_, n_ = (int(x) for x in a.shard.split("/")) if a.shard else (0, 1)
     for i, life in enumerate(L):
         key = f"{i:03d}_r{life['run']}_b{life['body']}_{life['start']}"
-        if key in done:
+        if key in done or i % n_ != k_:
             continue
         force = [life["rows"].index(r) for r in life.get("force", []) if r in life["rows"]]
         sel = pick(len(life["rows"]), a.frames, force)
@@ -130,24 +143,33 @@ def ask(pool, L, out, a):
         for s, im in enumerate(imgs):
             cv2.imwrite(str(out / "sheets" / f"{key}_{s}.jpg"), im[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 92])
         secs = (life["end"] - life["start"]) // 10
-        text = review_prompt(brief, a.star, len(sel), secs, rubric)
+        text = review_prompt(brief, a.star, len(sel), secs, rubric, bool(a.fine))
         jobs.append((key, life, sel, s2.ask(text, imgs, schema=REVIEW, key=key, scale=1)))
     for key, life, sel, fut in jobs:
         ans = fut.result() or {}
         got = {int(f["n"]): f for f in ans.get("frames", []) if isinstance(f, dict) and "n" in f}
         rows = [{"row": int(life["rows"][q]), "tick": int(pool.m[life["rows"][q], 3]), "progress": float(got[n + 1]["progress"]) if n + 1 in got else None,
                  "place": got[n + 1]["place"] if n + 1 in got else None} for n, q in enumerate(sel)]
-        with open(out / "answers.jsonl", "a") as fh:
+        with open(sink, "a") as fh:
             fh.write(json.dumps({"life": key, "run": life["run"], "body": life["body"], "start": life["start"], "frames": rows, "answered": len(got)}) + "\n")
     print(json.dumps({"calls": len(jobs), "meter_end": s2.meter()} | s2.stats()), flush=True)
     s2.close()
 
 
+def rankdata(v):
+    v = np.asarray(v, float)
+    o = np.argsort(v, kind="stable")
+    r = np.empty(len(v))
+    r[o] = np.arange(len(v), dtype=float)
+    _, inv, cnt = np.unique(v, return_inverse=True, return_counts=True)
+    s = np.bincount(inv, weights=r)
+    return s[inv] / cnt[inv]
+
+
 def spearman(a, b):
     if len(a) < 3 or np.std(a) == 0 or np.std(b) == 0:
         return None
-    r = lambda v: np.argsort(np.argsort(v, kind="stable"), kind="stable").astype(float)
-    return float(np.corrcoef(r(np.asarray(a)), r(np.asarray(b)))[0, 1])
+    return float(np.corrcoef(rankdata(a), rankdata(b))[0, 1])
 
 
 def auc(lo, hi):
@@ -167,7 +189,7 @@ def valid(pool, runs):
 
 
 def score(pool, out, runs, gap_lo=20, gap_hi=60, far_gap=2000.0):
-    A = [json.loads(x) for x in open(Path(out) / "answers.jsonl")]
+    A = [json.loads(x) for f in sorted(Path(out).glob("answers*.jsonl")) for x in open(f)]
     V = valid(pool, runs)
     allz, allp, lob, room, within, course_rho, pairs, tie = [], [], [], [], [], [], {"zone": [0, 0], "course": [0, 0]}, {"zone": 0, "course": 0}
     lr_within = []
@@ -237,11 +259,13 @@ def main():
     ap.add_argument("--base", type=int, default=1, help="1: replace the coding-agent base instructions with a reviewer's")
     ap.add_argument("--rubric", type=int, default=0, help="1: the reviewer first writes its own milestones toward the star from the brief and its knowledge")
     ap.add_argument("--star", default="BIG BOB-OMB ON THE SUMMIT")
+    ap.add_argument("--fine", type=int, default=0, help="1: ask for finer ratings - the same spot the same number, nearer the way on higher inside an area, one decimal")
     ap.add_argument("--model", default="gpt-6.1-terra")
     ap.add_argument("--cap", type=int, default=80)
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--timeout", type=float, default=900.0)
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--shard", default="", help="ask: i/k - only the lives whose index is i modulo k, written to answers.s<i>.jsonl (the app-server answers one review at a time, so shards run as separate processes)")
     ap.add_argument("--pairs", default="", help="build: the lives that hold these pairs' moments (terra_pairs pairs.json), the moments always shown; score: also score the pairs")
     ap.add_argument("--delta", type=float, default=3.0, help="score: two moments whose progress differs by at most this are equal")
     a = ap.parse_args()

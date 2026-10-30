@@ -59,7 +59,7 @@ class S2:
             except OSError:
                 pass
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1, env=env, start_new_session=True)
-        self.n, self.calls, self.turns, self.usage = 0, {}, {}, {}
+        self.n, self.calls, self.turns, self.usage, self.tools = 0, {}, {}, {}, {}
         threading.Thread(target=self.read, args=(self.p, self.calls, self.turns), daemon=True).start()
         self.rpc("initialize", {"clientInfo": {"name": "couch-s2", "version": "1"}}).result(60)
         self.send({"jsonrpc": "2.0", "method": "initialized"})
@@ -102,6 +102,8 @@ class S2:
                     pass
             elif m == "item/completed" and pr.get("threadId") in turns and (pr.get("item") or {}).get("type") == "agentMessage":
                 turns[pr["threadId"]][1].append(pr["item"].get("text", ""))
+            elif m == "item/completed" and pr.get("threadId") in turns and (pr.get("item") or {}).get("type") not in ("reasoning", "userMessage", None):
+                self.tools.setdefault(pr["threadId"], []).append(pr["item"]["type"])
             elif m == "thread/tokenUsage/updated" and pr.get("threadId") in turns:
                 self.usage[pr["threadId"]] = (pr.get("tokenUsage") or {}).get("last")
             elif m == "turn/completed" and pr.get("threadId") in turns:
@@ -145,7 +147,7 @@ class S2:
         return time.time() < self.until.get(model or self.model, 0.0)
 
     def call(self, text, paths, thread, schema, effort, key, model=None, cap=None, timeout=None):
-        t0, tid, turn, ans, status, lane, used = time.time(), None, None, None, "error", model or self.model, None
+        t0, tid, turn, ans, status, lane, used, tools = time.time(), None, None, None, "error", model or self.model, None, []
         sem = self.sems.setdefault(lane, threading.Semaphore(self.limit)) if self.limit else None
         if sem is not None:
             sem.acquire()
@@ -177,6 +179,7 @@ class S2:
             if tid is not None:
                 self.turns.pop(tid, None)
                 used = self.usage.pop(tid, None)
+                tools = self.tools.pop(tid, [])
                 if turn is not None and status != "completed":
                     try:
                         self.rpc("turn/interrupt", {"threadId": tid, "turnId": turn})
@@ -197,7 +200,7 @@ class S2:
         self.secs.append(dt)
         if self.log:
             with open(self.log, "a") as fh:
-                fh.write(json.dumps({"key": key, "secs": round(dt, 2), "status": status, "answer": ans} | ({"tokens": used} if used else {})) + "\n")
+                fh.write(json.dumps({"key": key, "secs": round(dt, 2), "status": status, "answer": ans} | ({"tokens": used} if used else {}) | ({"tools": tools} if tools else {})) + "\n")
         if self.streak >= 5:
             try:
                 self.restart()

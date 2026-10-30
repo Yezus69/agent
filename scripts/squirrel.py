@@ -265,12 +265,12 @@ def repay(rp, median, theta, cost, note=0.1):
 
 
 class Thinker:
-    def __init__(self, run, agent, n, every, k, s2, text, seed=0, keep=420, lo=30, hi=300, prog=None, review=0, brief="", star="", rubric=None, frames=96, margin=5.0, per=64):
+    def __init__(self, run, agent, n, every, k, s2, text, seed=0, keep=420, lo=30, hi=300, prog=None, review=0, brief="", star="", rubric=None, frames=96, margin=5.0, per=64, fine=True):
         self.run, self.ag, self.n, self.every, self.k, self.s2, self.text = Path(run), agent, n, every, k, s2, text
         for d in ("judged", "judge_sheets"):
             (self.run / d).mkdir(parents=True, exist_ok=True)
         self.rng, self.keep, self.lo, self.hi, self.prog = np.random.default_rng([seed, 7]), keep, lo, hi, prog
-        self.review, self.brief, self.star, self.rubric, self.frames, self.margin, self.per = review, brief, star, rubric, frames, margin, per
+        self.review, self.brief, self.star, self.rubric, self.frames, self.margin, self.per, self.fine = review, brief, star, rubric, frames, margin, per, fine
         self.ring, self.paid, self.lit, self.lid, self.val, self.sum = {}, {}, {}, {}, {}, np.zeros(n, np.float32)
         self.cur, self.born, self.queue = np.full(n, -1), np.zeros(n, int), []
         self.t_next, self.pending, self.chunk = time.time() + every, [], 1 + max([int(p.stem[1:]) for p in (self.run / "judged").glob("c*.npz")], default=0)
@@ -343,7 +343,7 @@ class Thinker:
             if self.stats["rounds"] < 3:
                 for s_, im in enumerate(imgs):
                     cv2.imwrite(str(self.run / "judge_sheets" / f"{key}_{s_}.jpg"), im[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 90])
-            text = review_prompt(self.brief, self.star, len(kk), (end - born) // 10, self.rubric)
+            text = review_prompt(self.brief, self.star, len(kk), (end - born) // 10, self.rubric, self.fine)
             self.pending.append({"key": key, "kind": "review", "body": i, "life": life, "born": born, "end": end, "peak": round(peak[q], 3), "ticks": kk, "row_off": off,
                                  "fut": self.s2.ask(text, imgs, schema=REVIEW, key=key, scale=1)})
         self.stats["rounds"] += 1
@@ -906,6 +906,8 @@ def main():
     ap.add_argument("--judge-frames", type=int, default=96)
     ap.add_argument("--judge-margin", type=float, default=5.0, help="review mode: two frames whose rated progress differs by at most this are labelled equal")
     ap.add_argument("--judge-per", type=int, default=64, help="review mode: labelled pairs per review, half ordered and half equal where available")
+    ap.add_argument("--judge-fine", type=int, default=1, help="review mode: ask for finer ratings (the same spot the same number, nearer the way on higher inside an area, one decimal)")
+    ap.add_argument("--judge-keep", type=int, default=900, help="review mode: game-seconds of frames kept per body for reviews (a life must still be whole in it when its review is asked)")
     ap.add_argument("--ps-median", type=int, default=0, help="ticks: the paid level is the median of the smoothed sense over this many lit ticks, so a view must last about half of them to move it; its change is paid up and down in steps of at least --ps-theta, summing to the life's net change; 0 = the smoothed sense itself (R226)")
     ap.add_argument("--death-cost", type=float, default=0.0, help="a sensed death writes minus the life's paid progress minus this")
     ap.add_argument("--repay", type=int, default=0, help="1: when starting from another run's replay, rewrite its rewards under --ps-median, --ps-theta and --death-cost from its own stored payments (within a life their running sum is the paid sense level) instead of keeping or clearing them")
@@ -1007,8 +1009,8 @@ def main():
                     json.dump(s2.ask(rubric_prompt(brief, a.judge_star), [], schema=RUBRIC, key="rubric").result(), open(run / "rubric.json", "w"), indent=1)
                     rp_ = run / "rubric.json"
                 rubric = json.load(open(rp_))["milestones"]
-                thinker = Thinker(run, agent, a.envs, a.judge_every, a.judge_pairs, s2, "", seed=a.seed, prog=prog, review=a.judge_review, brief=brief, star=a.judge_star,
-                                  rubric=rubric, frames=a.judge_frames, margin=a.judge_margin, per=a.judge_per)
+                thinker = Thinker(run, agent, a.envs, a.judge_every, a.judge_pairs, s2, "", seed=a.seed, keep=a.judge_keep, prog=prog, review=a.judge_review, brief=brief,
+                                  star=a.judge_star, rubric=rubric, frames=a.judge_frames, margin=a.judge_margin, per=a.judge_per, fine=bool(a.judge_fine))
             else:
                 s2 = S2(model=a.judge_model, effort=a.judge_effort, log=run / "s2.jsonl", max_weekly=a.judge_cap)
                 thinker = Thinker(run, agent, a.envs, a.judge_every, a.judge_pairs, s2, prompt(brief, a.judge_star, 3), seed=a.seed, prog=prog)
