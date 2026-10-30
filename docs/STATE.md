@@ -14,6 +14,8 @@
   116/192 castle) is passed (130, 145). Still stuck inside the course: most visits stop by the barred gate; top tenth climbs 316.
   Best state: runs/lab/Q3-review2/20261030-095014/rev/learner.pt (+ learner_replay.npz, judged/, rubric). One seed per arm.
   R235 BR: the first try OOM'd (78 MB per review); reviews now store 24 anchor frames (14 MB), pool capped at 200 reviews.
+- **D035 deleted 4 of the 13 clean stores** (runs/s4/full, n1, gbN, gbR: 427,762 of 732,115 rows, 58%) listed in
+  runs/s5/learner/CLEAN_STORES.json - R177's practice and the lineage's pretraining used them; --old 0 runs (R226-R240) did not.
 - How to use Terra (the owner, 10-30; R233, R234): show it a WHOLE LIFE in time order (96 frames on 4 x 3 sheets, frame number
   and seconds on each), its own milestones toward the star (written once from the brief), reviewer base instructions (not the
   Codex coding prompt), high effort, the finer wording (same spot same number, nearer the way on higher, one decimal); use only
@@ -60,8 +62,8 @@
   over the last 30 min; painting-room arrivals about 30 per block from start to end); the learner learned the paid step (the jump,
   about 5 -> 40 percent of painting-room visits) but nothing pays the walk from the lobby to the painting room (sense 0.67; Terra
   itself 23/34, 24/34) and an early death costs nothing (forfeit rule).
-- Codex meter 34 percent (cap 80, D031). Everything above is an instrument (Q3 was never ratified), not a B1 pass.
-No learned policy has taken a star. No checkpoint is promoted. All evidence and learned state remain.
+- Codex meter 36 percent (cap 80, D031). Results before R238 are instruments (Q3 was never ratified), not B1 passes.
+No learned policy has taken a star. No checkpoint is promoted. Evidence was deleted only on the owner's orders (D029, D035).
 
 ## What the system is now
 
@@ -69,8 +71,7 @@ No learned policy has taken a star. No checkpoint is promoted. All evidence and 
   progress sense (a 128-unit head on the world model's state) trained on Terra's pair judgements of the agent's own frames
   (couch/agent/judge.py; bootstrap runs/lab/Q3-onelearner-boot; live re-judging of the moments paid most beside random ones).
   Payment: R226 = the 1-s smoothed sense, up and down, steps of 0.5; Q3-upgrade's up arm = its 20-s median, plus a death cost.
-- Evaluation-only tools: scripts/keeps.py (K1/K2), supply.py, reads.py, frames.py, terra_pairs.py (now with --offsets and
-  lobby/within-life pairs), progress_sheet.py. No course life has come within 600 units of the Chain Chomp's post (closest 713).
+- Evaluation-only tools: scripts/q4.py, keeps.py (K1/K2), supply.py, reads.py, frames.py, terra_pairs.py, progress_sheet.py.
 
 ## Retained states
 
