@@ -79,6 +79,7 @@ def main():
     ap.add_argument("--partner-top", type=float, default=0.2)
     ap.add_argument("--rare-in-top", type=float, default=0.0, help="with --partner-ckpt: take the rare moments only among the moments the sense values in this top fraction, the rarest --rare-q of them")
     ap.add_argument("--rare-q", type=float, default=0.05)
+    ap.add_argument("--top-q", type=float, default=0.0, help="with --partner-ckpt and --pairs: draw both moments of every pair from the moments the sense values in this top fraction (moments may recur)")
     ap.add_argument("--used", default="", help="comma-separated boot jsonl files whose moments are not used again")
     ap.add_argument("--exclude", default="", help="comma-separated pairs.json files (terra_pairs refs) whose moments are held out")
     ap.add_argument("--seed", type=int, default=0)
@@ -130,6 +131,20 @@ def main():
             seen.add(r)
             picks += [m, r] if rng.random() < 0.5 else [r, m]
         rar = {cand[j]: float(rar[j]) for j in top}
+    elif a.top_q:
+        from couch.agent.squirrel import load
+        ag = load(a.partner_ckpt, 1, "cuda:2", learn=False, replay=False)
+        val = np.zeros(len(cand), np.float32)
+        for s in range(0, len(cand), 512):
+            w = [wins[k](t, b) for k, b, t in cand[s:s + 512]]
+            val[s:s + 512] = ag.progress(ag.window_feat(*(np.stack(v) for v in zip(*w)))).cpu().numpy()
+        top = [cand[j] for j in np.argsort(-val)[:int(len(cand) * a.top_q)] if lit(cand[j])]
+        seen = set()
+        while len(picks) < 2 * a.pairs and len(seen) < len(top) * (len(top) - 1) // 2:
+            i, j = sorted(rng.choice(len(top), 2, replace=False))
+            if (i, j) not in seen:
+                seen.add((i, j))
+                picks += [top[i], top[j]] if rng.random() < 0.5 else [top[j], top[i]]
     else:
         for j in rng.permutation(len(cand)):
             m = cand[j]

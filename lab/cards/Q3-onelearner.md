@@ -80,3 +80,9 @@ on the same images, those three are right (live pairs 13/20 -> 15/20) and the de
 course 47/48). Bootstrap labels keep the Step 1 prompt. (3) At launch, the learn arm's ps0.pt is scored on all 179,808 own moments
 of the capture with the evaluator's zones (evaluation only): the run continues if a random course moment beats a random
 painting-room moment and a random castle moment at least 0.80 of the time (the gate set in Q3-onelearner-trace2); otherwise it is stopped as a broken instrument.
+
+**Amended 10-30 00:20, before the relaunch, after R225 (stopped at the gate before play).** The sense fitted the 67 bootstrap pairs
+that compare a course moment with another stage (64 of 67; Terra put the course higher in all 67, only 10 of them against the
+painting room) but did not generalise to the 345 course moments. Chunk 4: 800 pairs drawn among the moments the R225 sense valued
+in its top 0.5 percent (moments may recur) - mostly painting-room and course scenes (by the evaluator's later check 693 and 167 of
+899), so Terra orders exactly the comparisons that were missing. Everything else, including the 0.80 gate, is unchanged.
