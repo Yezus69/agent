@@ -1,19 +1,22 @@
-# State (core, 2026-10-30 07:25): START HERE - this file, then lab/proposals/2026-10-30-next-session-brief.md (D032)
+# State (core, 2026-10-30 08:45): START HERE - this file, then lab/proposals/2026-10-30-next-session-brief.md (D032)
 
-- Nothing running. R232 SP (Q3-upgrade, runs/lab/Q3-upgrade/20261030-060900): the upgraded system keeps improving where R226
+- Running: Q3-review (launched 08:32, training ends about 09:36, last frozen reads about 09:50): from R232's up arm, 60 min,
+  rev = the live judge reviews whole lives (Terra rates every frame of a life that just ended; same-life pairs become the sense's
+  labels, 1-point equal band) vs up = the pairwise judge unchanged. Score: scripts/keeps.py --arms rev=<run>/rev,up=<run>/up
+  --watch <run>/watch --depth 1; pass = D1 (rev's course visits get nearer the summit, last third) and D2 (no frozen regression).
+- How to use Terra (the owner, 10-30; R233, R234): show it a WHOLE LIFE in time order (96 frames on 4 x 3 sheets, frame number
+  and seconds on each), its own milestones toward the star (written once from the brief), reviewer base instructions (not the
+  Codex coding prompt), high effort, the finer wording (same spot same number, nearer the way on higher, one decimal); use only
+  pairs inside one review (ratings drift across reviews; R233 failed in-course across lives 0.758). Inside a life a difference
+  above 1 point orders frames right 0.998+. Two short clips per call (R228) was a harness failure: 25-69 reasoning tokens,
+  "equal" bias, about 117 image tokens per frame. scripts/terra_review.py is the offline harness; Thinker(review=...) the live one.
+- R232 SP (Q3-upgrade, runs/lab/Q3-upgrade/20261030-060900): the upgraded system keeps improving where R226
   flattened. From R226's final state, 60 min: the up arm (20-s median payment, death cost 1.0, replay re-paid) entered the course
   before a first death in 56/192 frozen lives over its last four reads (11, 11, 17, 17 - best in the record) vs 27/192 for R226's
   rules continued (10, 9, 7, 1), p 0.0002; training course entries per block 8 -> 21 (slope +1.43) vs old 16 -> 9 (-0.77).
   Caveats: frozen castle reach 79/192 vs R226's final 110 (old 44; both fell in the first 1,100 updates after resuming); over
   half of up's episodes never enter the castle; closest approach to the Chain Chomp's post unchanged (1,122).
   Best state now: runs/lab/Q3-upgrade/20261030-060900/up/learner.pt (+ learner_replay.npz, judged/). D032 item 3 is met.
-- Next lever - inside the course (owner's call pending): the sense is non-monotone there (R226: landing 5.8-6.5, 3.5-6.5 km in
-  about 4.5), so net payment charges going deeper, and the live judge only re-judges the moments paid MOST, so undervalued states
-  are never corrected. Proposed (needs an override of R228's stop): the live judge also judges the moments paid least beside
-  random own moments (hub-type pairs, which passed), with 30 s of history and frontier probes (code off by default:
-  --judge-offsets 30,20,10,2,1,0 --judge-probes 16); a 60-min card from the up arm vs the up arm continued, primary = in-course
-  depth and frozen course entries. Without the override: continue the up arm (long run allowed by D032 item 3).
-
 ## This session (10-30, the D032 brief)
 
 - Diagnosis of R226 from its own logs (evaluation only): the reward was about 95 percent flicker (+10,451 / -9,917 over its last
@@ -32,6 +35,10 @@
   Offline on R226's logged lives: R226 rule 1.02/3.24/3.70/7.94 (grounds/castle/room/course), gross/net 38; median 20 s
   0.08/2.70/3.07/7.61, gross/net 4.
 - Fixed: Replay.window no longer wraps into unwritten rows on a fresh replay (a flaky plumbing test exposed it).
+- R233 PP (Q3-terra-review): whole-life review on R228's own pairs - lobby 37/37 (R228 0.81, clock 0.57), within-life 0.944 (R228
+  0.58, clock 0.694, every backward pair right), hub 1.0, same 0.094, repeat 0.949; failed in-course across lives 0.758 (bar 0.85).
+  Audit (workflow): dev numbers were inflated by time order and outcome-picked lives - only the held-out test counts.
+- R234 SP (Q3-review-trace): live reviews end to end, 17 reviews -> 1,088 pairs in 9 min, no tool items (s2 now logs them).
 
 ## Before this session
 
