@@ -430,38 +430,39 @@ def test_self_imitation_ignores_held_presses_and_unpaid_rows():
     assert ag.stats["sil_pos"] == 0.0 and ag.stats["sil"] == 0.0
 
 
-def test_held_best_pays_a_new_level_once_never_flicker_spikes_or_falls_and_death_costs(tmp_path):
+def test_median_level_pays_steps_both_ways_but_not_flicker_spikes_or_dark_and_death_costs(tmp_path):
     import squirrel as drv
-    T = 240
+    T = 600
     lv = np.zeros((T, 3), np.float32)
     lv[:, 0] = np.where((np.arange(T) // 5) % 2, 3.0, 0.0)
-    lv[60:120, 1], lv[180:, 1] = 2.0, 2.0
-    lv[80, 2] = 5.0
+    lv[200:400, 1] = 2.0
+    lv[150, 2] = 5.0
     dark = np.zeros((T, 3), bool)
-    dark[100:130, 1] = True
-    lv[100:130, 1] = 9.0
+    dark[300:330, 1] = True
+    lv[300:330, 1] = 9.0
 
-    def run_rule(hold, cost):
+    def run_rule(median, cost):
         ag = Squirrel(3, DEV, seed=7, cap=3000, warm=10 ** 9)
         seq = iter(lv)
         ag.progress = lambda f: torch.as_tensor(next(seq), dtype=torch.float32)
-        run = tmp_path / f"run{hold}"
+        run = tmp_path / f"run{median}"
         run.mkdir()
-        prog = drv.Progress(run, ag, 3, hold=hold, cost=cost)
+        prog = drv.Progress(run, ag, 3, median=median, cost=cost)
         for t in range(T):
             row = ag.replay.add(np.zeros((3, *GRID, K), np.int8), np.zeros((3, 1 + NB), np.uint8), np.zeros(3, np.float32), np.full(3, t == 0))
             prog.step(row, np.full(3, t == 0), dark[t], t)
-            if t == 200:
+            if t == 500:
                 prog.death(row, 2, t)
         return ag.replay.r[:T].copy(), ag.replay.dead[:T].copy(), prog
 
     w0, _, _ = run_rule(0, 0.0)
     assert (w0[:, 0] > 0).sum() >= 10 and (w0[:, 0] < 0).sum() >= 10
-    w, dead, prog = run_rule(20, 1.0)
+    w, dead, prog = run_rule(100, 1.0)
     assert (w[:, 0] == 0).all()
     pay = w[:, 1]
-    assert (pay >= 0).all() and 1.5 < pay.sum() < 2.1 and (pay > 0).sum() <= 4 and (pay[:60] == 0).all() and (pay[100:130] == 0).all() and (pay[180:] == 0).all()
-    assert (w[:200, 2] == 0).all() and abs(w[200, 2] + 1.0) < 1e-6 and dead[200, 2] and prog.lid[2] == prog.lid[0] + 1 and np.isnan(prog.best[2])
+    assert (pay[:200] == 0).all() and (pay[200:300] >= 0).all() and 1.5 < pay[200:300].sum() < 2.1 and (pay[300:330] == 0).all()
+    assert (pay[400:] <= 0).all() and -2.1 < pay[400:].sum() < -1.5 and abs(pay.sum()) < 0.3 and (pay != 0).sum() <= 8
+    assert (w[:500, 2] == 0).all() and abs(w[500, 2] + 1.0) < 1e-6 and dead[500, 2] and prog.lid[2] == prog.lid[0] + 1
 
 
 def test_frontier_probes_stay_in_one_unpaid_life_at_the_frontier_and_black_out_the_last_life(tmp_path):
@@ -498,13 +499,14 @@ def test_frontier_probes_stay_in_one_unpaid_life_at_the_frontier_and_black_out_t
     assert all(f.max() > 0 for f in frames)
 
 
-def test_repay_rewrites_old_flicker_and_steps_as_held_bests_with_death_costs_and_exact_returns():
+def test_repay_rewrites_old_flicker_and_steps_as_median_level_changes_with_death_costs_and_exact_returns():
     import squirrel as drv
     R, n = 400, 3
     f = np.zeros((R, n), bool)
     f[0], f[250, 2] = True, True
     r = np.zeros((R, n), np.float32)
-    r[10:201:10, 0] = np.tile([0.5, -0.5], 10)
+    r[10:300:10, 0] = 0.5
+    r[13:303:10, 0] = -0.5
     r[50:54, 1] = 0.5
     r[120, 1] = -2.0
     dead = np.zeros((R, n), bool)
@@ -522,8 +524,9 @@ def test_repay_rewrites_old_flicker_and_steps_as_held_bests_with_death_costs_and
     rep = drv.repay(rp, 20, 0.5, 1.0, note=0.1)
     w = rp.r[:R]
     assert (w[:, 0] == 0).all()
-    assert (w[:150, 1] >= 0).all() and abs(w[:150, 1].sum() - 2.0) < 1e-5 and (w[54:80, 1] > 0).any() and abs(w[150, 1] + 3.0) < 1e-5 and (w[151:, 1] == 0).all()
-    assert abs(w[:250, 2].sum() - 2.0) < 1e-5 and abs(w[250:, 2].sum() - 3.0) < 1e-5 and (w[:, 2] >= 0).all()
+    up, down = w[54:100, 1].sum(), w[120:150, 1].sum()
+    assert 1.5 <= up <= 2.0 and (w[54:100, 1] >= 0).all() and abs(up + down) < 1e-5 and abs(w[150, 1] + 1.0) < 1e-5 and (w[151:, 1] == 0).all()
+    assert 1.5 <= w[:250, 2].sum() <= 2.0 and 2.5 <= w[250:, 2].sum() <= 3.0 and (w[:, 2] >= 0).all()
     assert rep["deaths"] == 1 and rp.dead[150, 1] and rp.dead[:R].sum() == 1
     G = sq.mc_returns(w, f, tail=0, dead=rp.dead[:R])
     assert np.abs(rp.G[:R - 1] - G[:R - 1]).max() < 1e-4

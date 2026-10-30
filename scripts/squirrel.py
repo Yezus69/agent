@@ -137,10 +137,10 @@ class Frames:
 
 
 class Progress:
-    def __init__(self, run, agent, n, note=0.1, alpha=0.9, theta=0.5, hold=0, cost=0.0):
-        self.run, self.ag, self.n, self.note, self.alpha, self.theta, self.hold, self.cost = Path(run), agent, n, note, alpha, theta, hold, cost
+    def __init__(self, run, agent, n, note=0.1, alpha=0.9, theta=0.5, median=0, cost=0.0):
+        self.run, self.ag, self.n, self.note, self.alpha, self.theta, self.median, self.cost = Path(run), agent, n, note, alpha, theta, median, cost
         self.sm, self.ref = np.full(n, np.nan, np.float32), np.full(n, np.nan, np.float32)
-        self.ring, self.pos, self.best = np.full((max(hold, 1), n), np.nan, np.float32), np.zeros(n, int), np.full(n, np.nan, np.float32)
+        self.ring, self.pos = np.full((max(median, 1), n), np.nan, np.float32), np.zeros(n, int)
         self.life, self.start, self.lid = np.zeros(n, np.float32), np.zeros(n, int), np.zeros(n, int)
         self.lastf, self.rows, self.old = None, [], None
         self.acc = self.fresh()
@@ -161,7 +161,7 @@ class Progress:
         self.acc["lives_ended"] += 1
         self.acc["life_paid_max"] = max(self.acc["life_paid_max"], float(self.life[i]))
         self.life[i], self.sm[i], self.ref[i], self.start[i] = 0.0, np.nan, np.nan, t
-        self.ring[:, i], self.pos[i], self.best[i] = np.nan, 0, np.nan
+        self.ring[:, i], self.pos[i] = np.nan, 0
         self.lid[i] += 1
 
     def death(self, row, i, t):
@@ -180,21 +180,17 @@ class Progress:
         p = self.ag.progress(f).cpu().numpy()
         lit = ~dark
         self.sm = np.where(lit, np.where(np.isnan(self.sm), p, self.alpha * self.sm + (1 - self.alpha) * p), self.sm).astype(np.float32)
-        if self.hold:
+        lv = self.sm
+        if self.median:
             on = np.flatnonzero(lit)
-            self.ring[self.pos[on] % self.hold, on] = self.sm[on]
+            self.ring[self.pos[on] % self.median, on] = self.sm[on]
             self.pos[on] += 1
-            held = self.ring.min(0)
-            ok = lit & np.isfinite(held) & (self.pos >= 2 * self.hold)
-            self.best = np.where(ok & np.isnan(self.best), held, self.best).astype(np.float32)
-            gap = held - self.best
-            d = np.where(ok & (gap >= self.theta), gap, 0.0).astype(np.float32)
-            self.best = np.where(d > 0, held, self.best).astype(np.float32)
-        else:
-            self.ref = np.where(np.isnan(self.ref), self.sm, self.ref).astype(np.float32)
-            gap = self.sm - self.ref
-            d = np.where(lit & (np.abs(gap) >= self.theta), gap, 0.0).astype(np.float32)
-            self.ref = np.where(d != 0, self.sm, self.ref).astype(np.float32)
+            lv = np.where(self.pos >= self.median, np.median(self.ring, 0), np.nan).astype(np.float32)
+        ok = lit & np.isfinite(lv)
+        self.ref = np.where(ok & np.isnan(self.ref), lv, self.ref).astype(np.float32)
+        gap = lv - self.ref
+        d = np.where(ok & (np.abs(gap) >= self.theta), gap, 0.0).astype(np.float32)
+        self.ref = np.where(d != 0, lv, self.ref).astype(np.float32)
         self.lastf = f.clone() if self.lastf is None else torch.where(torch.as_tensor(lit, device=f.device)[:, None], f, self.lastf)
         self.life += d
         for i in np.flatnonzero(np.abs(d) > 1e-4):
@@ -215,43 +211,43 @@ class Progress:
         if self.old is not None:
             shift = np.nan_to_num(self.ag.progress(self.lastf).cpu().numpy() - self.old)
             self.sm, self.ref, self.old = (self.sm + shift).astype(np.float32), (self.ref + shift).astype(np.float32), None
-            self.ring, self.best = (self.ring + shift).astype(np.float32), (self.best + shift).astype(np.float32)
+            self.ring = (self.ring + shift).astype(np.float32)
 
     def report(self):
         out, self.acc = {k: round(v, 4) if isinstance(v, float) else v for k, v in self.acc.items()}, self.fresh()
         return out | {"life_paid_mean": round(float(self.life.mean()), 4), "p_mean": round(float(np.nanmean(self.sm)), 4) if np.isfinite(self.sm).any() else None}
 
 
-def repay(rp, hold, theta, cost, note=0.1):
+def repay(rp, median, theta, cost, note=0.1):
     lo, t = max(0, rp.t - rp.c), rp.t
     k = np.arange(lo, t) % rp.c
     r, f, dead = rp.r[k].copy(), rp.f[k].copy(), rp.dead[k].copy()
     rp.clear_rewards()
     n = rp.n
-    lvl, life, best, pos, ring = np.zeros(n), np.zeros(n), np.full(n, np.nan), np.zeros(n, int), np.full((hold, n), np.nan)
-    out = {"rows": len(k), "writes": 0, "deaths": 0, "paid": 0.0, "old_paid_pos": float(r[(r > 0) & ~dead].sum()), "old_paid_neg": float(r[(r < 0) & ~dead].sum())}
+    lvl, life, ref, pos, ring = np.zeros(n), np.zeros(n), np.full(n, np.nan), np.zeros(n, int), np.full((median, n), np.nan)
+    out = {"rows": len(k), "writes": 0, "deaths": 0, "paid_pos": 0.0, "paid_neg": 0.0, "old_paid_pos": float(r[(r > 0) & ~dead].sum()), "old_paid_neg": float(r[(r < 0) & ~dead].sum())}
     for j in range(len(k)):
         new = f[j] | (j == 0)
-        lvl[new], life[new], best[new], pos[new], ring[:, new] = 0.0, 0.0, np.nan, 0, np.nan
+        lvl[new], life[new], ref[new], pos[new], ring[:, new] = 0.0, 0.0, np.nan, 0, np.nan
         for i in np.flatnonzero(dead[j]):
             rp.reward(lo + j, int(i), -max(float(life[i]), 0.0) - cost, death=True)
             out["deaths"] += 1
         d = dead[j]
-        lvl[d], life[d], best[d], pos[d], ring[:, d] = 0.0, 0.0, np.nan, 0, np.nan
+        lvl[d], life[d], ref[d], pos[d], ring[:, d] = 0.0, 0.0, np.nan, 0, np.nan
         on = ~d
         lvl[on] += r[j, on]
-        ring[pos[on] % hold, np.flatnonzero(on)] = lvl[on]
+        ring[pos[on] % median, np.flatnonzero(on)] = lvl[on]
         pos[on] += 1
-        held = ring.min(0)
-        ok = on & np.isfinite(held) & (pos >= 2 * hold)
-        best = np.where(ok & np.isnan(best), held, best)
-        gap = np.where(ok, held - best, 0.0)
-        for i in np.flatnonzero(gap >= theta):
+        lv = np.where(pos >= median, np.median(ring, 0), np.nan)
+        ok = on & np.isfinite(lv)
+        ref = np.where(ok & np.isnan(ref), lv, ref)
+        gap = np.where(ok, lv - ref, 0.0)
+        for i in np.flatnonzero(np.abs(gap) >= theta):
             rp.reward(lo + j, int(i), float(gap[i]), death=False, note=note)
             life[i] += gap[i]
-            best[i] = held[i]
+            ref[i] = lv[i]
             out["writes"] += 1
-            out["paid"] += float(gap[i])
+            out["paid_pos" if gap[i] > 0 else "paid_neg"] += float(gap[i])
     return {k_: round(v, 3) if isinstance(v, float) else v for k_, v in out.items()}
 
 
@@ -884,9 +880,9 @@ def main():
     ap.add_argument("--judge-pairs", type=int, default=16)
     ap.add_argument("--judge-probes", type=int, default=0, help="frontier probes per round: the start and end of a 20-60 s stretch of one recent life that paid nothing, starting at a moment the sense values in its top quarter, the stretches that changed the view most first")
     ap.add_argument("--judge-offsets", default="", help="seconds before each judged moment of the frames shown, e.g. 30,20,10,2,1,0 (frames from before the life began are black; default the last 2 s)")
-    ap.add_argument("--ps-hold", type=int, default=0, help="ticks: progress is paid only when the smoothed sense, held for this many lit ticks (its minimum over them), exceeds the life's best held level by --ps-theta; 0 = pay every move of the smoothed sense up or down (R226)")
+    ap.add_argument("--ps-median", type=int, default=0, help="ticks: the paid level is the median of the smoothed sense over this many lit ticks, so a view must last about half of them to move it; its change is paid up and down in steps of at least --ps-theta, summing to the life's net change; 0 = the smoothed sense itself (R226)")
     ap.add_argument("--death-cost", type=float, default=0.0, help="a sensed death writes minus the life's paid progress minus this")
-    ap.add_argument("--repay", type=int, default=0, help="1: when starting from another run's replay, rewrite its rewards under --ps-hold, --ps-theta and --death-cost from its own stored payments (within a life their running sum is the paid sense level) instead of keeping or clearing them")
+    ap.add_argument("--repay", type=int, default=0, help="1: when starting from another run's replay, rewrite its rewards under --ps-median, --ps-theta and --death-cost from its own stored payments (within a life their running sum is the paid sense level) instead of keeping or clearing them")
     ap.add_argument("--judge-model", default="gpt-6.1-terra")
     ap.add_argument("--judge-effort", default="medium")
     ap.add_argument("--judge-cap", type=int, default=80)
@@ -926,14 +922,14 @@ def main():
         if a.clear_rewards and agent.replay is not None and src != str(own):
             agent.replay.clear_rewards()
         if a.repay and agent.replay is not None and src != str(own):
-            rep = repay(agent.replay, a.ps_hold, a.ps_theta, a.death_cost, a.note)
+            rep = repay(agent.replay, a.ps_median, a.ps_theta, a.death_cost, a.note)
             print(json.dumps({"repay": rep}), flush=True)
             open(run / "repay.json", "w").write(json.dumps(rep))
         if a.ps_pre and src != str(own):
             ps_pre(agent, run, Judged(jd, shuffle=bool(a.judged_shuffle), seed=a.seed), a.ps_pre)
             agent.save(run / "ps0.pt")
             src = str(run / "ps0.pt")
-        prog = Progress(run, agent, a.envs, note=a.note, alpha=a.ps_alpha, theta=a.ps_theta, hold=a.ps_hold, cost=a.death_cost)
+        prog = Progress(run, agent, a.envs, note=a.note, alpha=a.ps_alpha, theta=a.ps_theta, median=a.ps_median, cost=a.death_cost)
     json.dump(vars(a) | {"source": src, "params": sum(p.numel() for p in agent.parameters()), "steps0": agent.steps, "updates0": agent.updates}, open(run / "config.json", "a"), indent=1)
     if not a.frozen and not split and (a.offline or a.old > 0):
         agent.stores = Stores(stores_of(a), Path(a.labels or run.parent / "labels"), log=lambda s: (print(s, flush=True), open(run / "stores.jsonl", "a").write(s + "\n")), focus=a.focus,
