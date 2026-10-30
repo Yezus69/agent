@@ -1,4 +1,4 @@
-# State (core, 2026-10-30 15:30): START HERE - this file, then lab/QUESTION.md (Q4)
+# State (core, 2026-10-30 16:40): START HERE - this file, then lab/proposals/2026-10-30-next-session-handoff.md, then Q4
 
 - **R240 UP (Q4-C1, runs/lab/Q4-C1/20261030-120852): Q4's primary did not move** - above y 1,600 on the mountain in the last four
   reads 0/192 learn, 0/192 control, 0/192 frozen. Mid-run u145915 climbed the spiral path to 2,701 and 2,544 (record), final
