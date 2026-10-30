@@ -1,4 +1,4 @@
-# State (core, 2026-10-30 11:05): START HERE - this file, then lab/proposals/2026-10-30-next-session-brief.md (D032)
+# State (core, 2026-10-30 11:20): START HERE - this file, then lab/proposals/2026-10-31-next-session-brief.md
 
 - Nothing running. R237 SP (Q3-review2, runs/lab/Q3-review2/20261030-095014): with Terra reviewing whole lives as the judge, the
   learner (from R232's state, 60 min) entered the course before a first death in 130/192 frozen lives over its last four reads
