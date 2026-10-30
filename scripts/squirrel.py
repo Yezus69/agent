@@ -140,8 +140,14 @@ class Progress:
     def __init__(self, run, agent, n, note=0.1):
         self.run, self.ag, self.n, self.note = Path(run), agent, n, note
         self.prev, self.life, self.start = np.full(n, np.nan, np.float32), np.zeros(n, np.float32), np.zeros(n, int)
-        self.lastf = None
+        self.lastf, self.rows = None, []
         self.acc = self.fresh()
+        (self.run / "progress").mkdir(parents=True, exist_ok=True)
+
+    def flush(self):
+        if self.rows:
+            np.savez(self.run / "progress" / f"p{self.rows[0][0]:08d}.npz", tick=np.array([k for k, _ in self.rows]), p=np.stack([p for _, p in self.rows]))
+            self.rows = []
 
     @staticmethod
     def fresh():
@@ -177,6 +183,10 @@ class Progress:
             self.acc["writes" if ok else "late"] += 1
         self.acc["paid_pos"] += float(d[d > 0].sum())
         self.acc["paid_neg"] += float(d[d < 0].sum())
+        if (t - 1) % 10 == 0:
+            self.rows.append((t - 1, np.where(dark, np.nan, p).astype(np.float32)))
+            if len(self.rows) >= 60:
+                self.flush()
         return d, p
 
     def rebase(self):
@@ -856,6 +866,8 @@ def main():
             capture.close()
         if s2 is not None:
             s2.close()
+        if prog is not None:
+            prog.flush()
         env.close()
         if pub is not None:
             pub["proc"].join(900)
