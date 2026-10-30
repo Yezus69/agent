@@ -40,9 +40,12 @@ No learned policy has taken a star. No checkpoint is promoted. All evidence and 
 
 ## Next
 
-Not decided. The measured blocker for both the painting and the post is execution: hands that do not get better at reaching
-what they are sent to. Evaluation-only tools: scripts/supply.py (training course entries, painting approach), scripts/reads.py
-(frozen reads per checkpoint with training minute).
+Proposal, awaiting the owner's decisions: lab/proposals/2026-10-29-one-learner.md - delete the add-ons, rebuild R177's learner
+from commit aad2d05e (23 later commits changed the learner and driver), and replace the farmed new-scene reward with a progress
+sense trained on gpt-6.1-terra's pairwise judgements of the agent's own frames. Step 1 (a ceiling test of Terra's in-course
+progress judgement on recorded own frames, bars fixed in the proposal) decides; nothing is built if it fails.
+Evaluation-only tools: scripts/supply.py (training course entries, painting approach), scripts/reads.py (frozen reads per
+checkpoint with training minute).
 
 ## Retained states
 
