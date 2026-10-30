@@ -1,7 +1,8 @@
-# State (core, 2026-10-29 20:30): direction exists, execution does not (R218); nothing running
+# State (core, 2026-10-29 21:20): plan of record = one learner, one reward (D031); nothing running
 
-- Nothing running. Read R214-R218 (lab/results.jsonl) before proposing anything; the owner asked to see results before any new
-  code, and to think ideas through against the goal before building them.
+- Nothing running. The next session executes lab/proposals/2026-10-29-one-learner.md ("Execution brief", in order): capture
+  own frames, rebuild R177's learner and delete the add-ons, score gpt-6.1-terra as a progress judge against fixed bars, and
+  build only if it passes. The owner's decisions are made (D031); do not re-plan or re-ask them.
 - R218 VN (Q3-chooser4): the thinker picked a course moment on every pick still scorable (23/23) and doubled course entries per
   painting-room visit in training (3.1 vs 1.5 percent), but frozen reads did not move (last four 2 vs 4 of 192, bar 12). The
   hands reached 11-24 percent of the goals they were sent to and did not improve during the run, while their loss fell.
