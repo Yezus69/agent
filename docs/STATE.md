@@ -1,9 +1,13 @@
-# State (core, 2026-10-30 08:45): START HERE - this file, then lab/proposals/2026-10-30-next-session-brief.md (D032)
+# State (core, 2026-10-30 11:05): START HERE - this file, then lab/proposals/2026-10-30-next-session-brief.md (D032)
 
-- Running: Q3-review (launched 08:32, training ends about 09:36, last frozen reads about 09:50): from R232's up arm, 60 min,
-  rev = the live judge reviews whole lives (Terra rates every frame of a life that just ended; same-life pairs become the sense's
-  labels, 1-point equal band) vs up = the pairwise judge unchanged. Score: scripts/keeps.py --arms rev=<run>/rev,up=<run>/up
-  --watch <run>/watch --depth 1; pass = D1 (rev's course visits get nearer the summit, last third) and D2 (no frozen regression).
+- Nothing running. R237 SP (Q3-review2, runs/lab/Q3-review2/20261030-095014): with Terra reviewing whole lives as the judge, the
+  learner (from R232's state, 60 min) entered the course before a first death in 130/192 frozen lives over its last four reads
+  (26, 31, 33, 40 of 48 - best in the record) vs 78/192 with the pairwise judge (p < 1e-6); training course entries per block
+  18 -> 44 vs 22 -> 27; course visits nearer the summit (median 8,903 vs 9,124, CI above 0). The old Step 2 bar (48/192 course,
+  116/192 castle) is passed (130, 145). Still stuck inside the course: most visits stop by the barred gate; top tenth climbs 316.
+  Best state: runs/lab/Q3-review2/20261030-095014/rev/learner.pt (+ learner_replay.npz, judged/, rubric). One seed per arm.
+  Next (owner's call): a long run of this system (the curve was still rising; D032 item 3 met), or Step 3 (the post).
+  R235 BR: the first try OOM'd (78 MB per review); reviews now store 24 anchor frames (14 MB), pool capped at 200 reviews.
 - How to use Terra (the owner, 10-30; R233, R234): show it a WHOLE LIFE in time order (96 frames on 4 x 3 sheets, frame number
   and seconds on each), its own milestones toward the star (written once from the brief), reviewer base instructions (not the
   Codex coding prompt), high effort, the finer wording (same spot same number, nearer the way on higher, one decimal); use only
@@ -39,6 +43,7 @@
   0.58, clock 0.694, every backward pair right), hub 1.0, same 0.094, repeat 0.949; failed in-course across lives 0.758 (bar 0.85).
   Audit (workflow): dev numbers were inflated by time order and outcome-picked lives - only the held-out test counts.
 - R234 SP (Q3-review-trace): live reviews end to end, 17 reviews -> 1,088 pairs in 9 min, no tool items (s2 now logs them).
+- R236 SP (Q3-review-trace2): compact review storage. R237 above.
 
 ## Before this session
 
@@ -52,14 +57,7 @@
   over the last 30 min; painting-room arrivals about 30 per block from start to end); the learner learned the paid step (the jump,
   about 5 -> 40 percent of painting-room visits) but nothing pays the walk from the lobby to the painting room (sense 0.67; Terra
   itself 23/34, 24/34) and an early death costs nothing (forfeit rule).
-- Launch gate passed (00:24): the learn arm's pre-trained sense on 179,808 own moments (evaluator zones, evaluation only) ranks a
-  course moment above a painting-room moment 0.939, above a castle moment 0.942, castle above grounds 0.974; painting room vs
-  castle 0.50 (lost; Terra is weakest there too). Bootstrap runs/lab/Q3-onelearner-boot: chunks 0-4, 4,894 judged pairs.
-- Tonight's record: R219 SP capture; R220 SP Step 0; R221 SP Step 1 (hub 0.92, in-course 0.89, false pref 0.035, order 0.95);
-  R222 PP replication (in-course 0.796 on smaller gaps); R223 BR first trace (idle learner: ratio; per-tick jitter); R224 SP trace2
-  (path end to end; live judge fooled by overpaid grounds views -> generic HUD sentence in the prompt); R225 BR first Step 2 launch
-  stopped at its own sense gate (course vs painting room 0.68): too few course comparisons -> chunk 4 (pairs among the sense's top).
-- Codex meter 33 percent (cap 80, D031).
+- Codex meter 34 percent (cap 80, D031).
 
 Read AGENTS.md and lab/QUESTION.md first. Q3 remains proposed; everything below is a C0 instrument, not a B1 pass.
 No learned policy has taken a star. No checkpoint is promoted. All evidence and learned state remain.
