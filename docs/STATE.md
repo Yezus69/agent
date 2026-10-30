@@ -1,10 +1,10 @@
-# State (core, 2026-10-30 12:10): START HERE - this file, then lab/QUESTION.md (Q4)
+# State (core, 2026-10-30 15:30): START HERE - this file, then lab/QUESTION.md (Q4)
 
-- **Q4-C1 is running** (launched 12:08:52 under D037, runs/lab/Q4-C1/20261030-120852; ends about 15:20 with the final reads;
-  memory per minute in mem.txt). First window passed 12:22: 45 and 35 reviews, 0 failures, learn sense held-out 0.856, control at
-  chance, about 80 of 120 GB in the cgroup, flat. Score: scripts/q4.py --watch <run>/watch --frozen runs/lab/Q4-C0-reads/20261030-114148/watch
-  --primary mount. Q4 open since 10-30 (D033, D034), primary amended D036: bodies above y 1,600 within 5,000 of the summit plateau.
-  R238 frozen copy (seeds 9001-9004): course 156/192, castle 159/192, on the mountain 0, anywhere 2 (rock pile, tree); R239 trace.
+- **R240 UP (Q4-C1, runs/lab/Q4-C1/20261030-120852): Q4's primary did not move** - above y 1,600 on the mountain in the last four
+  reads 0/192 learn, 0/192 control, 0/192 frozen. Mid-run u145915 climbed the spiral path to 2,701 and 2,544 (record), final
+  policy stops at the mountain's foot (1,419). Moved: course 180 vs frozen 156/192 (p 0.00015), within 5,000 of the summit 79 vs 41;
+  shuffled-review control collapsed to 0 course entries. Open: the climb happens in training (5, 14, 7 visits above 1,600 by third)
+  and Terra rates it highest, but the final policy does not keep it - check whether the sense pays the climb before building C2.
 - R237 SP (Q3-review2, runs/lab/Q3-review2/20261030-095014): with Terra reviewing whole lives as the judge, the
   learner (from R232's state, 60 min) entered the course before a first death in 130/192 frozen lives over its last four reads
   (26, 31, 33, 40 of 48 - best in the record) vs 78/192 with the pairwise judge (p < 1e-6); training course entries per block
