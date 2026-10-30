@@ -1,7 +1,6 @@
 import argparse
 import json
 import os
-import shutil
 import sys
 import threading
 import time
@@ -949,7 +948,7 @@ def main():
         if a.judged_boot and not any(jd.glob("c*.npz")):
             boot = Path(a.judged_boot)
             for p in sorted(boot.glob("c*.npz")) if boot.is_dir() else [boot]:
-                shutil.copyfile(p, jd / (p.name if boot.is_dir() else "c0000.npz"))
+                os.link(p, jd / (p.name if boot.is_dir() else "c0000.npz"))
         if a.clear_rewards and agent.replay is not None and src != str(own):
             agent.replay.clear_rewards()
         if a.repay and agent.replay is not None and src != str(own):
