@@ -222,6 +222,39 @@ class Progress:
         return out | {"life_paid_mean": round(float(self.life.mean()), 4), "p_mean": round(float(np.nanmean(self.sm)), 4) if np.isfinite(self.sm).any() else None}
 
 
+def repay(rp, hold, theta, cost, note=0.1):
+    lo, t = max(0, rp.t - rp.c), rp.t
+    k = np.arange(lo, t) % rp.c
+    r, f, dead = rp.r[k].copy(), rp.f[k].copy(), rp.dead[k].copy()
+    rp.clear_rewards()
+    n = rp.n
+    lvl, life, best, pos, ring = np.zeros(n), np.zeros(n), np.full(n, np.nan), np.zeros(n, int), np.full((hold, n), np.nan)
+    out = {"rows": len(k), "writes": 0, "deaths": 0, "paid": 0.0, "old_paid_pos": float(r[(r > 0) & ~dead].sum()), "old_paid_neg": float(r[(r < 0) & ~dead].sum())}
+    for j in range(len(k)):
+        new = f[j] | (j == 0)
+        lvl[new], life[new], best[new], pos[new], ring[:, new] = 0.0, 0.0, np.nan, 0, np.nan
+        for i in np.flatnonzero(dead[j]):
+            rp.reward(lo + j, int(i), -max(float(life[i]), 0.0) - cost, death=True)
+            out["deaths"] += 1
+        d = dead[j]
+        lvl[d], life[d], best[d], pos[d], ring[:, d] = 0.0, 0.0, np.nan, 0, np.nan
+        on = ~d
+        lvl[on] += r[j, on]
+        ring[pos[on] % hold, np.flatnonzero(on)] = lvl[on]
+        pos[on] += 1
+        held = ring.min(0)
+        ok = on & np.isfinite(held) & (pos >= 2 * hold)
+        best = np.where(ok & np.isnan(best), held, best)
+        gap = np.where(ok, held - best, 0.0)
+        for i in np.flatnonzero(gap >= theta):
+            rp.reward(lo + j, int(i), float(gap[i]), death=False, note=note)
+            life[i] += gap[i]
+            best[i] = held[i]
+            out["writes"] += 1
+            out["paid"] += float(gap[i])
+    return {k_: round(v, 3) if isinstance(v, float) else v for k_, v in out.items()}
+
+
 class Thinker:
     def __init__(self, run, agent, n, every, k, s2, text, seed=0, keep=420, lo=30, hi=300, prog=None, probes=0, offsets=(2, 1, 0), span=(20, 60), front=0.75):
         self.run, self.ag, self.n, self.every, self.k, self.s2, self.text = Path(run), agent, n, every, k, s2, text
@@ -853,6 +886,7 @@ def main():
     ap.add_argument("--judge-offsets", default="", help="seconds before each judged moment of the frames shown, e.g. 30,20,10,2,1,0 (frames from before the life began are black; default the last 2 s)")
     ap.add_argument("--ps-hold", type=int, default=0, help="ticks: progress is paid only when the smoothed sense, held for this many lit ticks (its minimum over them), exceeds the life's best held level by --ps-theta; 0 = pay every move of the smoothed sense up or down (R226)")
     ap.add_argument("--death-cost", type=float, default=0.0, help="a sensed death writes minus the life's paid progress minus this")
+    ap.add_argument("--repay", type=int, default=0, help="1: when starting from another run's replay, rewrite its rewards under --ps-hold, --ps-theta and --death-cost from its own stored payments (within a life their running sum is the paid sense level) instead of keeping or clearing them")
     ap.add_argument("--judge-model", default="gpt-6.1-terra")
     ap.add_argument("--judge-effort", default="medium")
     ap.add_argument("--judge-cap", type=int, default=80)
@@ -891,6 +925,10 @@ def main():
                 shutil.copyfile(p, jd / (p.name if boot.is_dir() else "c0000.npz"))
         if a.clear_rewards and agent.replay is not None and src != str(own):
             agent.replay.clear_rewards()
+        if a.repay and agent.replay is not None and src != str(own):
+            rep = repay(agent.replay, a.ps_hold, a.ps_theta, a.death_cost, a.note)
+            print(json.dumps({"repay": rep}), flush=True)
+            open(run / "repay.json", "w").write(json.dumps(rep))
         if a.ps_pre and src != str(own):
             ps_pre(agent, run, Judged(jd, shuffle=bool(a.judged_shuffle), seed=a.seed), a.ps_pre)
             agent.save(run / "ps0.pt")

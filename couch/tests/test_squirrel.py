@@ -496,3 +496,34 @@ def test_frontier_probes_stay_in_one_unpaid_life_at_the_frontier_and_black_out_t
     assert all(f.max() == 0 for f in frames[:1]) and all(f.max() > 0 for f in frames[2:])
     frames = th.moment((1600, 0))
     assert all(f.max() > 0 for f in frames)
+
+
+def test_repay_rewrites_old_flicker_and_steps_as_held_bests_with_death_costs_and_exact_returns():
+    import squirrel as drv
+    R, n = 400, 3
+    f = np.zeros((R, n), bool)
+    f[0], f[250, 2] = True, True
+    r = np.zeros((R, n), np.float32)
+    r[10:201:10, 0] = np.tile([0.5, -0.5], 10)
+    r[50:54, 1] = 0.5
+    r[120, 1] = -2.0
+    dead = np.zeros((R, n), bool)
+    dead[150, 1] = True
+    r[150, 1] = -2.0
+    r[60:64, 2] = 0.5
+    r[300:306, 2] = 0.5
+    rp = Replay((R + 10) * n, n)
+    for t in range(R):
+        rp.add(np.zeros((n, *GRID, K), np.int8), np.zeros((n, 1 + NB), np.uint8), np.zeros(n, np.float32), f[t])
+    for t, i in zip(*np.nonzero((r != 0) & ~dead), strict=True):
+        rp.reward(int(t), int(i), float(r[t, i]), death=False)
+    for t, i in zip(*np.nonzero(dead), strict=True):
+        rp.reward(int(t), int(i), float(r[t, i]), death=True)
+    rep = drv.repay(rp, 20, 0.5, 1.0, note=0.1)
+    w = rp.r[:R]
+    assert (w[:, 0] == 0).all()
+    assert (w[:150, 1] >= 0).all() and abs(w[:150, 1].sum() - 2.0) < 1e-5 and (w[54:80, 1] > 0).any() and abs(w[150, 1] + 3.0) < 1e-5 and (w[151:, 1] == 0).all()
+    assert abs(w[:250, 2].sum() - 2.0) < 1e-5 and abs(w[250:, 2].sum() - 3.0) < 1e-5 and (w[:, 2] >= 0).all()
+    assert rep["deaths"] == 1 and rp.dead[150, 1] and rp.dead[:R].sum() == 1
+    G = sq.mc_returns(w, f, tail=0, dead=rp.dead[:R])
+    assert np.abs(rp.G[:R - 1] - G[:R - 1]).max() < 1e-4
