@@ -465,38 +465,57 @@ def test_median_level_pays_steps_both_ways_but_not_flicker_spikes_or_dark_and_de
     assert (w[:500, 2] == 0).all() and abs(w[500, 2] + 1.0) < 1e-6 and dead[500, 2] and prog.lid[2] == prog.lid[0] + 1
 
 
-def test_frontier_probes_stay_in_one_unpaid_life_at_the_frontier_and_black_out_the_last_life(tmp_path):
+class StubReview:
+    def __init__(self):
+        self.calls, self.n = 0, []
+
+    def ask(self, text, frames, schema=None, key=None, scale=1):
+        from concurrent.futures import Future
+        f = Future()
+        f.set_result({"frames": [{"n": k, "place": "x", "progress": 10.0 * k} for k in range(1, 200)]})
+        self.calls += 1
+        self.n.append(len(frames))
+        return f
+
+    def stats(self):
+        return {"calls": self.calls}
+
+
+def test_whole_life_reviews_judge_only_ended_lives_and_label_pairs_inside_one_life(tmp_path):
     import types
 
     import squirrel as drv
-    n, T = 4, 2400
-    ag = types.SimpleNamespace(replay=None)
+    n, T = 3, 2000
+    ag = Squirrel(n, DEV, seed=7, cap=12000, warm=10 ** 9)
     prog = types.SimpleNamespace(lid=np.zeros(n, int), sm=np.zeros(n, np.float32))
     run = tmp_path / "run"
     run.mkdir()
-    th = drv.Thinker(run, ag, n, 1e9, 2, StubS2("A"), "text", lo=1, hi=200, prog=prog, probes=6, offsets=(30, 20, 10, 2, 1, 0))
-    rng = np.random.default_rng(0)
+    s2 = StubReview()
+    th = drv.Thinker(run, ag, n, 0.0, 2, s2, "", lo=1, hi=200, prog=prog, review=4, brief="brief", star="star", frames=12, margin=5.0, per=8)
+    ends = {0: (700, 1400), 1: (1000,), 2: ()}
     for t in range(T):
-        prog.lid[1] = int(t >= 1500)
-        prog.sm[:] = (5.0, 5.0, 5.0, -5.0)
-        d = np.zeros(n, np.float32)
-        if t % 300 == 0:
-            d[2] = 0.7
-        frames = rng.integers(0, 255, (n, 24, 32, 3)).astype(np.uint8)
-        th.tick(t, frames, d, np.zeros(n, bool))
-    picks = []
-    for _ in range(20):
-        picks += th.stretches(T - 1)
-    assert picks
-    for (k0, i), (k1, j), move, v0 in picks:
-        assert i == j and i != 3 and 20 <= (k1 - k0) // 10 <= 60 and v0 >= 5.0
-        assert th.lid[k0][i] == th.lid[k1][i]
-        assert abs(sum(th.paid[k][i] for k in range(k0 + 10, k1 + 1, 10))) < 1e-6
-    assert any(i == 0 for (_, i), _, _, _ in picks) and any(i == 1 for (_, i), _, _, _ in picks)
-    frames = th.moment((1600, 1))
-    assert all(f.max() == 0 for f in frames[:1]) and all(f.max() > 0 for f in frames[2:])
-    frames = th.moment((1600, 0))
-    assert all(f.max() > 0 for f in frames)
+        for i, e in ends.items():
+            prog.lid[i] = sum(t >= x for x in e)
+        x = np.zeros((n, *GRID, K), np.int8)
+        x[:, 0, 0, 0], x[:, 0, 0, 1] = t % 100, t // 100
+        ag.replay.add(x, np.zeros((n, 1 + NB), np.uint8), np.zeros(n, np.float32), np.full(n, t == 0))
+        th.tick(t, np.full((n, 24, 32, 3), t % 255, np.uint8), np.zeros(n, np.float32), np.zeros(n, bool))
+        th.step(t, 0)
+    if th.pending:
+        th.collect()
+    js = [json.loads(x) for x in open(run / "judge.jsonl")]
+    assert js and all(j["kind"] == "review" for j in js) and {j["body"] for j in js} <= {0, 1}
+    for j in js:
+        lo, hi = {(0, 0): (0, 690), (0, 1): (700, 1390), (1, 0): (0, 990)}[(j["body"], j["life"])]
+        assert lo <= j["born"] and j["end"] <= hi and j["frames"] == 12 and j["pairs"] > 0
+    chunks = sorted((run / "judged").glob("c*.npz"))
+    assert chunks
+    for c in chunks:
+        with np.load(c) as z:
+            ta = z["xa"][:, -1, 0, 0, 1].astype(int) * 100 + z["xa"][:, -1, 0, 0, 0]
+            tb = z["xb"][:, -1, 0, 0, 1].astype(int) * 100 + z["xb"][:, -1, 0, 0, 0]
+            assert ((z["y"] == 1.0) == (ta > tb)).all() and (z["y"] != 0.5).all() and (np.abs(ta - tb) >= 50).all() and z["fa"][:, 0].all()
+    assert all(k == 1 for k in s2.n)
 
 
 def test_repay_rewrites_old_flicker_and_steps_as_median_level_changes_with_death_costs_and_exact_returns():
