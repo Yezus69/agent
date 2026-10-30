@@ -63,17 +63,20 @@ def test_a_painting_room_jump_that_reaches_bob_within_3_s_is_a_success_and_other
 def test_course_height_counts_from_the_landing_to_the_first_death_only():
     ENTRY, LANDED = (9, (-6525.0, 1000.0, 6431.0)), (9, (-6525.0, 0.0, 6431.0))
     UP, HIGHER, TOP = (9, (-4000.0, 1700.0, 0.0)), (9, (-4000.0, 1650.0, 0.0)), (9, (3702.0, 4193.0, -3956.0))
+    MOUNT = (9, (3702.0, 1700.0, -1000.0))
     bodies = [play((SELECT, 5, 0, 0), (ENTRY, 8, 0x880, WALK), (LANDED, 40, 0x880, WALK)),
               play((SELECT, 5, 0, 0), (ENTRY, 8, 0x880, WALK), (LANDED, 5, 0x880, WALK), (UP, 10, 0x880, WALK), (UP, 3, 0x180, KO), (UP, 3, 0xFF, DEAD),
                    (SELECT, 3, 0, 0), (ENTRY, 8, 0x880, WALK), (LANDED, 2, 0x880, WALK), (TOP, 5, 0x880, WALK)),
               play((SELECT, 5, 0, 0), (ENTRY, 8, 0x880, WALK), (LANDED, 5, 0x880, WALK), (HIGHER, 20, 0x880, WALK)),
               play((GROUNDS, 40, 0x880, WALK)),
-              play((SELECT, 5, 0, 0), (ENTRY, 4, 0x880, WALK), (ENTRY, 3, 0x180, KO), (ENTRY, 3, 0xFF, DEAD), (LANDED, 20, 0x880, WALK))]
+              play((SELECT, 5, 0, 0), (ENTRY, 4, 0x880, WALK), (ENTRY, 3, 0x180, KO), (ENTRY, 3, 0xFF, DEAD), (LANDED, 20, 0x880, WALK)),
+              play((SELECT, 5, 0, 0), (ENTRY, 8, 0x880, WALK), (LANDED, 5, 0x880, WALK), (MOUNT, 10, 0x880, WALK))]
     T = max(len(b[0]) for b in bodies)
     pad = lambda x, v: np.concatenate([x, np.full((T - len(x),) + x.shape[1:], v, x.dtype)])
     D = {k: np.stack([pad(b[j], 0) for b in bodies], 1) for j, k in enumerate(("level", "pos", "health", "action"))}
     rows = L.bob(D)
-    assert [None if r is None else r["high"] for r in rows] == [0.0, 1700.0, 1650.0, None, None]
-    assert rows[1]["summit"] > 5000
+    assert [None if r is None else r["high"] for r in rows] == [0.0, 1700.0, 1650.0, None, None, 1700.0]
+    assert [None if r is None else r["mount"] for r in rows] == [0.0, 0.0, 0.0, None, None, 1700.0]
+    assert rows[1]["summit"] > 5000 and rows[5]["summit"] < 5000
     S = L.bob_summary(rows)
-    assert (S["bodies_in"], S["bodies_landed"], S["bodies_high_1600"], S["high_max"], S["high_median"]) == (4, 3, 2, 1700, 1650)
+    assert (S["bodies_in"], S["bodies_landed"], S["bodies_high_1600"], S["bodies_mount_1600"], S["high_max"], S["high_median"]) == (5, 4, 3, 1, 1700, 1675)
