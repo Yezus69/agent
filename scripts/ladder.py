@@ -8,6 +8,7 @@ from landings import telemetry, wall
 
 HZ, STAGES, JUMP_IN = 10.0, {1: "door", 2: "castle", 3: "painting room", 4: "BoB", 5: "lawn"}, 30
 ENTRY, RINGS, VISIT, BAND = (-6525.0, 6431.0), (2000.0, 5000.0), 600, (0.5, 0.4)
+SUMMIT, POST, LAND, HIGH = (3702.0, 4193.0, -3956.0), (260.0, 1920.0), 50.0, 1600.0
 ZONES = ("grounds", "door", "castle", "painting room", "BoB", "BoB 2 km", "BoB 5 km", "lawn")
 
 
@@ -121,14 +122,21 @@ def painting(D, i, mesh):
 def bob(D, cell=500.0):
     out = []
     for i in range(D["level"].shape[1]):
-        on = (D["level"][:, i] == 9) & (D["action"][:, i] != 0) & (np.abs(D["pos"][:, i]).sum(-1) > 0)
+        pos, act, hp = D["pos"][:, i], D["action"][:, i].astype(np.int64), D["health"][:, i].astype(int)
+        on = (D["level"][:, i] == 9) & (act != 0) & (np.abs(pos).sum(-1) > 0)
         if not on.any():
             out.append(None)
             continue
-        p = D["pos"][on, i]
+        p = pos[on]
         far = np.hypot(p[:, 0] - ENTRY[0], p[:, 2] - ENTRY[1])
         cells = len({(int(a // cell), int(b // cell)) for a, b in zip(p[:, 0], p[:, 2])})
-        out.append({"seconds": round(float(on.sum()) / HZ, 1), "far": float(far.max()), "climb": float(p[:, 1].max() - p[:min(30, len(p)), 1].min()), "cells": cells})
+        dead = np.flatnonzero((hp[:-1] >= 0x100) & (hp[1:] < 0x100) & (act[1:] != 0)) + 1
+        pre = np.flatnonzero(on[:dead[0] if len(dead) else len(on)])
+        land = pre[pos[pre, 1] <= LAND]
+        q = pos[pre[pre >= land[0]]] if len(land) else None
+        out.append({"seconds": round(float(on.sum()) / HZ, 1), "far": float(far.max()), "cells": cells, "high": None if q is None else float(q[:, 1].max()),
+                    "summit": None if q is None else float(np.linalg.norm(q - np.array(SUMMIT), axis=1).min()),
+                    "post": None if q is None else float(np.hypot(q[:, 0] - POST[0], q[:, 2] - POST[1]).min())})
     return out
 
 
@@ -136,11 +144,13 @@ def bob_summary(rows):
     r = [x for x in rows if x is not None]
     if not r:
         return {"bodies_in": 0}
-    far, climb, cells = (np.array([x[k] for x in r]) for k in ("far", "climb", "cells"))
+    far, cells = (np.array([x[k] for x in r]) for k in ("far", "cells"))
+    high, summit, post = (np.array([x[k] for x in r if x["high"] is not None]) for k in ("high", "summit", "post"))
+    q = lambda v, f: round(float(f(v))) if len(v) else None
     return {"bodies_in": len(r), "seconds_median": round(float(np.median([x["seconds"] for x in r])), 1), "far_median": round(float(np.median(far))), "far_max": round(float(far.max())),
-            "bodies_far_2000": int((far >= 2000).sum()), "bodies_far_5000": int((far >= 5000).sum()), "climb_median": round(float(np.median(climb))), "climb_max": round(float(climb.max())),
-            "bodies_climb_1000": int((climb >= 1000).sum()), "bodies_climb_2000": int((climb >= 2000).sum()), "cells_median": float(np.median(cells)), "cells_max": int(cells.max()),
-            "cells_total": int(cells.sum())}
+            "bodies_far_2000": int((far >= 2000).sum()), "bodies_far_5000": int((far >= 5000).sum()), "cells_median": float(np.median(cells)), "cells_max": int(cells.max()),
+            "cells_total": int(cells.sum()), "bodies_landed": len(high), "high_median": q(high, np.median), "high_max": q(high, np.max), "bodies_high_1600": int((high >= HIGH).sum()),
+            "summit_median": q(summit, np.median), "summit_min": q(summit, np.min), "bodies_summit_5000": int((summit < 5000).sum()), "post_min": q(post, np.min)}
 
 
 def score(runs, hours=None, B=2000, seed=0):

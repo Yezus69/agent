@@ -7,10 +7,8 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ladder import stage
+from ladder import HIGH, LAND, POST, SUMMIT, stage
 from supply import load
-
-POST = (260.0, 1920.0)
 
 
 def entries(run, bin_ticks):
@@ -21,9 +19,6 @@ def entries(run, bin_ticks):
     nb = T // bin_ticks
     cut = lambda m: m[:nb * bin_ticks].reshape(nb, bin_ticks, -1).sum(1)
     return cut(into(4)), cut(into(3)), S
-
-
-SUMMIT = (3702.0, 4193.0, -3956.0)
 
 
 def visits(run):
@@ -39,8 +34,9 @@ def visits(run):
             if len(seg) < 30:
                 continue
             p = D["pos"][seg, i]
+            low = np.flatnonzero(p[:, 1] <= LAND)
             out.append((int(seg[0]), float(np.hypot(p[:, 0] - p[0, 0], p[:, 2] - p[0, 2]).max()), float(np.linalg.norm(p - np.array(SUMMIT), axis=1).min()),
-                        float(np.hypot(p[:, 0] - POST[0], p[:, 2] - POST[1]).min()), float(p[:, 1].max() - p[0, 1])))
+                        float(np.hypot(p[:, 0] - POST[0], p[:, 2] - POST[1]).min()), float(p[low[0]:, 1].max()) if len(low) else np.nan))
     return np.array(out).reshape(-1, 5), T
 
 
@@ -53,7 +49,8 @@ def depth(arms, rng):
         q = lambda x, c, f: round(float(f(x[:, c]))) if len(x) else None
         res[name] = {"visits_by_third": [len(x) for x in th], "from_landing_median": [q(x, 1, np.median) for x in th], "from_landing_q90": [q(x, 1, lambda y: np.quantile(y, 0.9)) for x in th],
                      "summit_closest_median": [q(x, 2, np.median) for x in th], "summit_closest_min": [q(x, 2, np.min) for x in th],
-                     "post_closest_min": [q(x, 3, np.min) for x in th], "climb_q90": [q(x, 4, lambda y: np.quantile(y, 0.9)) for x in th]}
+                     "post_closest_min": [q(x, 3, np.min) for x in th], "high_q90": [q(x[~np.isnan(x[:, 4])], 4, lambda y: np.quantile(y, 0.9)) for x in th],
+                     "high_1600": [int((x[:, 4] >= HIGH).sum()) for x in th]}
     (u, _), (o, _) = arms[0], arms[1]
     last = lambda name, c: V[name][0][V[name][0][:, 0] >= V[name][1] * 2 / 3][:, c]
     for key, c, sign in (("D1_from_landing", 1, 1), ("D1_summit", 2, -1)):

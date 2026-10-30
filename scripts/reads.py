@@ -47,7 +47,7 @@ def main():
         rows = []
         for r in (x for x in R if x["arm"] == name and x.get("rc") == 0):
             rows.append({"u": r["updates"], "min": at(pts, r["updates"]), **{k: r.get(k) for k in KEYS}, "bob_far_median": r.get("bob", {}).get("far_median"),
-                         "bob_climb_max": r.get("bob", {}).get("climb_max"), "bodies": r["bodies"]})
+                         "bob_high_max": r.get("bob", {}).get("high_max"), "bodies": r["bodies"]})
         rows.sort(key=lambda x: x["u"])
         late = [x for x in rows if x["min"] is not None and x["min"] >= a.from_min]
         last4 = rows[-4:]
