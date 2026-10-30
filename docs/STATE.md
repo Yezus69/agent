@@ -1,13 +1,18 @@
-# State (core, 2026-10-30 06:15): START HERE - this file, then lab/proposals/2026-10-30-next-session-brief.md (D032)
+# State (core, 2026-10-30 07:25): START HERE - this file, then lab/proposals/2026-10-30-next-session-brief.md (D032)
 
-- Running: Q3-upgrade (launched 06:09, training ends about 07:12, last frozen reads about 07:30). Two arms from R226's final learn
-  state for 60 min: up = the 20-s median payment + death cost 1.0 + replay re-paid; old = R226's rules unchanged (R226 continued).
-  Score: scripts/keeps.py --arms up=<run>/up,old=<run>/old --watch <run>/watch; pass = K1 (training course entries keep rising,
-  up above old over the last third) and K2 (up's last four frozen reads >= 26/192 and above old's, Fisher p < 0.05).
-- Owner's call pending: use the judge with 30 s of history and frontier probes despite R228's missed bars (code is in
-  scripts/squirrel.py, off by default: --judge-offsets 30,20,10,2,1,0 --judge-probes 16). Recommendation: yes - when Terra commits
-  it is right 96-98 percent; its misses are "equal", which only shrink a learned step (about 1.3 sense units expected on
-  within-life transitions, above the 0.5 payment step).
+- Nothing running. R232 SP (Q3-upgrade, runs/lab/Q3-upgrade/20261030-060900): the upgraded system keeps improving where R226
+  flattened. From R226's final state, 60 min: the up arm (20-s median payment, death cost 1.0, replay re-paid) entered the course
+  before a first death in 56/192 frozen lives over its last four reads (11, 11, 17, 17 - best in the record) vs 27/192 for R226's
+  rules continued (10, 9, 7, 1), p 0.0002; training course entries per block 8 -> 21 (slope +1.43) vs old 16 -> 9 (-0.77).
+  Caveats: frozen castle reach 79/192 vs R226's final 110 (old 44; both fell in the first 1,100 updates after resuming); over
+  half of up's episodes never enter the castle; closest approach to the Chain Chomp's post unchanged (1,122).
+  Best state now: runs/lab/Q3-upgrade/20261030-060900/up/learner.pt (+ learner_replay.npz, judged/). D032 item 3 is met.
+- Next lever - inside the course (owner's call pending): the sense is non-monotone there (R226: landing 5.8-6.5, 3.5-6.5 km in
+  about 4.5), so net payment charges going deeper, and the live judge only re-judges the moments paid MOST, so undervalued states
+  are never corrected. Proposed (needs an override of R228's stop): the live judge also judges the moments paid least beside
+  random own moments (hub-type pairs, which passed), with 30 s of history and frontier probes (code off by default:
+  --judge-offsets 30,20,10,2,1,0 --judge-probes 16); a 60-min card from the up arm vs the up arm continued, primary = in-course
+  depth and frozen course entries. Without the override: continue the up arm (long run allowed by D032 item 3).
 
 ## This session (10-30, the D032 brief)
 
