@@ -69,3 +69,14 @@ next 1,742 rarest own moments each beside a moment that the chunks 0-1 sense val
 scenes), because that sense ranked the course below them (R223). Live pairs are the
 16 moments with the most progress paid in the preceding second (30 s to 5 min old) beside random own moments, one order each,
 sides random.
+
+**Amended 10-30 00:15, before launch, from Q3-onelearner-trace2 (its trace file).** (1) Bootstrap chunk 3: 853 pairs of moments
+the chunks 0-2 sense valued in its top 10 percent and that look rarest within them (20 percent of those are course moments by the
+evaluator's later check, against 0.2 percent of all moments) beside common moments of the same top 10 percent; the chunks 0-2 sense
+ranked a random course moment above a random painting-room moment only 0.68 of the time. (2) The live judge's prompt adds one generic
+sentence, "Use everything the screens show to tell where Mario is, including what the HUD displays.": on the trace's live pairs the
+moments paid most were castle-grounds views that Terra took for the course 3 times in 6 against castle moments; with the sentence,
+on the same images, those three are right (live pairs 13/20 -> 15/20) and the dev set did not get worse (hub 48/48, same 48/48,
+course 47/48). Bootstrap labels keep the Step 1 prompt. (3) At launch, the learn arm's ps0.pt is scored on all 179,808 own moments
+of the capture with the evaluator's zones (evaluation only): the run continues if a random course moment beats a random
+painting-room moment and a random castle moment at least 0.80 of the time (the gate set in Q3-onelearner-trace2); otherwise it is stopped as a broken instrument.

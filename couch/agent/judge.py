@@ -33,6 +33,7 @@ def prompt(brief, star, n=1):
             "screens tell a player:\n" + brief + f"\nThe agent's current goal: on the star-select screen it saw when it last entered a course, the star "
             f"to go for was \"{star}\".\n" + where + " The two moments come from different times and possibly different lives.\n"
             "Question: at which moment has Mario made more progress toward that star and the game's objective? Judge where Mario is in the game, "
-            "not the camera angle, his health or his lives. Answer \"equal\" when both moments are at about the same point of progress, for example "
+            "not the camera angle, his health or his lives. Use everything the screens show to tell where Mario is, including what the HUD displays. "
+            "Answer \"equal\" when both moments are at about the same point of progress, for example "
             "in the same area; answer A or B only when one is clearly further along. "
             'Answer with JSON {"more": "A" | "B" | "equal", "why": "<one sentence>"}.')
