@@ -599,7 +599,7 @@ class Squirrel(nn.Module):
         p, d, yt = self.ps_pairs(judged.sample(self.rng, B))
         loss = F.binary_cross_entropy_with_logits(d, yt) + 1e-3 * (p ** 2).mean()
         g = self.step_opt("ps", loss)
-        sure = yt != 0.5
+        sure = (yt - 0.5).abs() > 0.1
         return {"ps_loss": float(loss.detach()), "ps_acc": float(((d > 0) == (yt > 0.5))[sure].float().mean()) if sure.any() else 0.0, "ps_abs": float(p.abs().mean().detach()), "g_ps": float(g)}
 
     @torch.no_grad()
@@ -607,7 +607,7 @@ class Squirrel(nn.Module):
         if not judged.has_val():
             return {}
         _, d, yt = self.ps_pairs(judged.sample(np.random.default_rng(0), B, val=True))
-        sure = yt != 0.5
+        sure = (yt - 0.5).abs() > 0.1
         return {"ps_val_acc": float(((d > 0) == (yt > 0.5))[sure].float().mean()) if sure.any() else 0.0, "ps_val_loss": float(F.binary_cross_entropy_with_logits(d, yt)), "ps_val_n": int(len(yt))}
 
     @torch.no_grad()
@@ -1056,27 +1056,45 @@ def adapt(sd, ref):
 class Judged:
     KEYS = ("xa", "aa", "fa", "xb", "ab", "fb", "y")
 
-    def __init__(self, path, shuffle=False, seed=0, cap=0):
+    def __init__(self, path, shuffle=False, seed=0, cap=0, tau=0.0, front=0, share=0.0, gap=50):
         self.path, self.shuffle, self.seed, self.cap, self.seen, self.parts = Path(path), bool(shuffle), seed, cap, [], []
+        self.tau, self.front, self.share, self.gap, self.reserve = float(tau), int(front), float(share), int(gap), []
         self.train = self.val = np.zeros((0, 2), int)
         self.refresh()
+
+    def soft(self, q):
+        return self.tau > 0 and "rs" in q
 
     def refresh(self):
         new = [p for p in sorted(self.path.glob("c*.npz")) if p.name not in self.seen]
         for p in new:
             with np.load(p) as z:
                 part = {k: z[k] for k in z.files}
+            side = p.with_name("r" + p.name[1:])
+            if "xs" in part and "rs" not in part and side.exists():
+                with np.load(side) as z:
+                    part |= {k: z[k] for k in z.files}
             if self.shuffle:
-                part["y"] = np.random.default_rng([self.seed, len(self.seen)]).permutation(part["y"])
+                rng = np.random.default_rng([self.seed, len(self.seen)])
+                part["y"] = rng.permutation(part["y"])
+                if "rs" in part:
+                    part["rs"] = rng.permutation(part["rs"])
             self.parts.append(part)
             self.seen.append(p.name)
         if new:
             rev = [i for i, q in enumerate(self.parts) if q is not None and "xs" in q]
-            for i in rev[:max(0, len(rev) - self.cap)] if self.cap else []:
+            if self.front:
+                top = {i: float(self.parts[i]["rs"].max()) for i in rev if "rs" in self.parts[i]}
+                self.reserve = sorted(top, key=lambda i: (-top[i], -i))[:self.front]
+            old = [i for i in rev if i not in self.reserve]
+            for i in old[:max(0, len(old) - self.cap)] if self.cap else []:
                 self.parts[i] = None
             idx = np.array([(i, r) for i, q in enumerate(self.parts) if q is not None for r in range(len(q["y"]))], int).reshape(-1, 2)
             held = idx[:, 1] % 10 == 9
-            self.train, self.val = idx[~held], idx[held]
+            soft = np.array([self.soft(self.parts[i]) for i in idx[:, 0]], bool)
+            rv = np.array(["xs" in self.parts[i] for i in idx[:, 0]], bool)
+            self.train = np.where(soft[:, None], np.stack([idx[:, 0], -np.ones(len(idx), int)], 1), idx)[~held]
+            self.val = idx[held & rv] if (held & rv).any() else idx[held]
         return len(new)
 
     def __len__(self):
@@ -1085,17 +1103,36 @@ class Judged:
     def has_val(self):
         return len(self.val) > 0
 
-    def get(self, i, r):
+    def pair(self, q, rng):
+        t, s = q["ts"].astype(np.int64), q["rs"].astype(np.float64)
+        for _ in range(16):
+            a, b = (int(v) for v in rng.integers(len(t), size=2))
+            if abs(t[a] - t[b]) >= self.gap:
+                return a, b, 1.0 / (1.0 + np.exp(-(s[a] - s[b]) / self.tau))
+        r = int(rng.integers(len(q["y"])))
+        return q["ia"][r], q["ib"][r], q["y"][r]
+
+    def get(self, i, r, rng=None):
         q = self.parts[i]
-        if "xs" in q:
-            a, b = q["ia"][r], q["ib"][r]
-            return q["xs"][a], q["as"][a], q["fs"][a], q["xs"][b], q["as"][b], q["fs"][b], q["y"][r]
-        return tuple(q[k][r] for k in self.KEYS)
+        if "xs" not in q:
+            return tuple(q[k][r] for k in self.KEYS)
+        if r < 0 and self.soft(q):
+            a, b, y = self.pair(q, rng)
+        else:
+            r = r if r >= 0 else int(rng.integers(len(q["y"])))
+            a, b, y = q["ia"][r], q["ib"][r], q["y"][r]
+        return q["xs"][a], q["as"][a], q["fs"][a], q["xs"][b], q["as"][b], q["fs"][b], np.float32(y)
 
     def sample(self, rng, B, val=False):
-        pool = self.val if val else self.train
-        pick = pool[rng.integers(len(pool), size=B)] if not val else pool[:B]
-        items = [self.get(int(i), int(r)) for i, r in pick]
+        if val:
+            pick = self.val[np.linspace(0, len(self.val) - 1, min(B, len(self.val))).round().astype(int)]
+        else:
+            res = [i for i in self.reserve if self.parts[i] is not None]
+            k = int(round(B * self.share)) if res else 0
+            pick = self.train[rng.integers(len(self.train), size=B - k)]
+            if k:
+                pick = np.concatenate([pick, np.stack([np.array(res)[rng.integers(len(res), size=k)], -np.ones(k, int)], 1)])
+        items = [self.get(int(i), int(r), rng) for i, r in pick]
         return tuple(np.stack([it[k] for it in items]) for k in range(len(self.KEYS)))
 
 

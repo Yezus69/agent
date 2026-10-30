@@ -578,3 +578,119 @@ def test_repay_rewrites_old_flicker_and_steps_as_median_level_changes_with_death
     assert rep["deaths"] == 1 and rp.dead[150, 1] and rp.dead[:R].sum() == 1
     G = sq.mc_returns(w, f, tail=0, dead=rp.dead[:R])
     assert np.abs(rp.G[:R - 1] - G[:R - 1]).max() < 1e-4
+
+
+def test_reviews_store_anchor_ticks_and_ratings_and_soft_pairs_follow_them(tmp_path):
+    import types
+
+    import squirrel as drv
+    n, T = 2, 1600
+    ag = Squirrel(n, DEV, seed=7, cap=12000, warm=10 ** 9)
+    prog = types.SimpleNamespace(lid=np.zeros(n, int), sm=np.zeros(n, np.float32))
+    run = tmp_path / "run"
+    run.mkdir()
+    th = drv.Thinker(run, ag, n, 0.0, 2, StubReview(), "", lo=1, hi=200, prog=prog, review=2, brief="b", star="s", frames=12, margin=5.0, per=20)
+    for t in range(T):
+        prog.lid[:] = int(t >= 800)
+        x = np.zeros((n, *GRID, K), np.int8)
+        x[:, 0, 0, 0], x[:, 0, 0, 1] = t % 100, t // 100
+        ag.replay.add(x, np.zeros((n, 1 + NB), np.uint8), np.zeros(n, np.float32), np.full(n, t == 0))
+        th.tick(t, np.full((n, 24, 32, 3), t % 255, np.uint8), np.zeros(n, np.float32), np.zeros(n, bool))
+        th.step(t, 0)
+    if th.pending:
+        th.collect()
+    chunks = sorted((run / "judged").glob("c*.npz"))
+    assert chunks
+    for c in chunks:
+        with np.load(c) as z:
+            tick = z["xs"][:, -1, 0, 0, 1].astype(int) * 100 + z["xs"][:, -1, 0, 0, 0]
+            assert (z["ts"] == tick).all() and (np.diff(z["ts"]) > 0).all() and (np.diff(z["rs"]) > 0).all()
+            d = z["rs"][z["ia"]] - z["rs"][z["ib"]]
+            assert ((z["y"] == 1.0) == (d > 5.0)).all()
+    jd = sq.Judged(run / "judged", tau=5.0)
+    xa, aa, fa, xb, ab, fb, y = jd.sample(np.random.default_rng(0), 256)
+    ta = xa[:, -1, 0, 0, 1].astype(int) * 100 + xa[:, -1, 0, 0, 0]
+    tb = xb[:, -1, 0, 0, 1].astype(int) * 100 + xb[:, -1, 0, 0, 0]
+    assert (np.abs(ta - tb) >= 50).all() and ((y > 0.5) == (ta > tb)).all()
+    rs = {int(t): float(r) for c in chunks for t, r in zip(*(lambda z: (z["ts"], z["rs"]))(np.load(c)))}
+    want = 1 / (1 + np.exp(-np.array([rs[a] - rs[b] for a, b in zip(ta, tb)]) / 5.0))
+    assert np.allclose(y, want, atol=1e-5) and len(np.unique(y.round(4))) > 3
+    assert jd.has_val()
+    vy = jd.sample(np.random.default_rng(0), 64, val=True)[-1]
+    assert set(np.unique(vy).tolist()) <= {0.0, 0.5, 1.0}
+
+
+def _review_chunk(path, c, top, m=6, side=False):
+    xs = np.stack([np.full((2, *GRID, K), (10 * c + j) % 120, np.int8) for j in range(m)])
+    rs = np.linspace(0, top, m).astype(np.float32)
+    ts = np.arange(m) * 100
+    base = {"xs": xs, "as": np.zeros((m, 2, 1 + NB), np.uint8), "fs": np.ones((m, 2), bool), "ia": np.arange(m - 1), "ib": np.arange(1, m), "y": np.zeros(m - 1, np.float32)}
+    if side:
+        np.savez(path / f"c{c:04d}.npz", **base)
+        np.savez(path / f"r{c:04d}.npz", ts=ts, rs=rs)
+    else:
+        np.savez(path / f"c{c:04d}.npz", **base, ts=ts, rs=rs)
+
+
+def test_frontier_reserve_keeps_the_top_rated_reviews_beyond_the_cap_and_fills_its_share(tmp_path):
+    tops = [10, 50, 20, 60, 30, 40]
+    for c, top in enumerate(tops):
+        _review_chunk(tmp_path, c, top, side=c % 2 == 1)
+    jd = sq.Judged(tmp_path, cap=2, tau=5.0, front=2, share=0.5)
+    assert sorted(jd.reserve) == [1, 3]
+    assert [q is not None for q in jd.parts] == [False, True, False, True, True, True]
+    xa = jd.sample(np.random.default_rng(2), 400)[0]
+    chunk = xa[:, -1, 0, 0, 0].astype(int) // 10
+    res = np.isin(chunk, [1, 3])
+    assert 0.55 < res.mean() < 0.85 and set(np.unique(chunk).tolist()) <= {1, 3, 4, 5}
+    sh = sq.Judged(tmp_path, cap=2, tau=5.0, front=2, share=0.5, shuffle=True, seed=1)
+    for i in (1, 3, 4, 5):
+        assert sorted(sh.parts[i]["rs"].tolist()) == sorted(jd.parts[i]["rs"].tolist())
+    assert any(not np.array_equal(sh.parts[i]["rs"], jd.parts[i]["rs"]) for i in (1, 3, 4, 5))
+
+
+def test_novel_lives_are_reviewed_first(tmp_path):
+    import types
+
+    import squirrel as drv
+    n, T = 3, 1300
+    ag = Squirrel(n, DEV, seed=7, cap=12000, warm=10 ** 9)
+    ag.ens.disag = lambda x, chunk=4096: torch.tensor([0.1, 5.0, 0.2], device=x.device)
+    prog = types.SimpleNamespace(lid=np.zeros(n, int), sm=np.array([3.0, -2.0, 1.0], np.float32))
+    run = tmp_path / "run"
+    run.mkdir()
+    th = drv.Thinker(run, ag, n, 0.0, 2, StubReview(), "", lo=1, hi=200, prog=prog, review=3, brief="b", star="s", frames=12, margin=5.0, per=8, novel=1)
+    for t in range(T):
+        prog.lid[:] = int(t >= 700)
+        ag.replay.add(np.zeros((n, *GRID, K), np.int8), np.zeros((n, 1 + NB), np.uint8), np.zeros(n, np.float32), np.full(n, t == 0))
+        th.tick(t, np.zeros((n, 24, 32, 3), np.uint8), np.zeros(n, np.float32), np.zeros(n, bool))
+        if t == 710:
+            th.reviews(t, 0)
+            break
+    whys = {p["body"]: p["why"] for p in th.pending}
+    assert whys == {1: "novel", 0: "peak", 2: "random"}
+
+
+def test_novel_reviews_add_anchors_at_the_top_rated_frames(tmp_path):
+    import types
+
+    import squirrel as drv
+    n, T = 2, 1600
+    ag = Squirrel(n, DEV, seed=7, cap=12000, warm=10 ** 9)
+    ag.ens.disag = lambda x, chunk=4096: torch.tensor([0.1, 5.0], device=x.device)
+    prog = types.SimpleNamespace(lid=np.zeros(n, int), sm=np.zeros(n, np.float32))
+    run = tmp_path / "run"
+    run.mkdir()
+    th = drv.Thinker(run, ag, n, 0.0, 2, StubReview(), "", lo=1, hi=200, prog=prog, review=2, brief="b", star="s", frames=40, margin=5.0, per=20, anchors=8, novel=1, top=4)
+    for t in range(T):
+        prog.lid[:] = int(t >= 800)
+        x = np.zeros((n, *GRID, K), np.int8)
+        x[:, 0, 0, 0], x[:, 0, 0, 1] = t % 100, t // 100
+        ag.replay.add(x, np.zeros((n, 1 + NB), np.uint8), np.zeros(n, np.float32), np.full(n, t == 0))
+        th.tick(t, np.full((n, 24, 32, 3), t % 255, np.uint8), np.zeros(n, np.float32), np.zeros(n, bool))
+        th.step(t, 0)
+    if th.pending:
+        th.collect()
+    js = [json.loads(x) for x in open(run / "judge.jsonl")]
+    sizes = {j["body"]: len(np.load(run / "judged" / f"c{c:04d}.npz")["xs"]) for c, j in enumerate(js, 1) if j["life"] == 0}
+    assert sizes[1] == sizes[0] + 4 and sizes[0] >= 7

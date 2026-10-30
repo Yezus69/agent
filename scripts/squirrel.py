@@ -264,8 +264,8 @@ def repay(rp, median, theta, cost, note=0.1):
 
 
 class Thinker:
-    def __init__(self, run, agent, n, every, k, s2, text, seed=0, keep=420, lo=30, hi=300, prog=None, review=0, brief="", star="", rubric=None, frames=96, margin=5.0, per=64, fine=True, anchors=24):
-        self.run, self.ag, self.n, self.every, self.k, self.s2, self.text = Path(run), agent, n, every, k, s2, text
+    def __init__(self, run, agent, n, every, k, s2, text, seed=0, keep=420, lo=30, hi=300, prog=None, review=0, brief="", star="", rubric=None, frames=96, margin=5.0, per=64, fine=True, anchors=24, novel=0, top=0):
+        self.run, self.ag, self.n, self.every, self.k, self.s2, self.text, self.novel, self.nov, self.top = Path(run), agent, n, every, k, s2, text, novel, {}, top
         for d in ("judged", "judge_sheets"):
             (self.run / d).mkdir(parents=True, exist_ok=True)
         self.rng, self.keep, self.lo, self.hi, self.prog = np.random.default_rng([seed, 7]), keep, lo, hi, prog
@@ -282,6 +282,11 @@ class Thinker:
         small = [cv2.resize(f, (256, 192), interpolation=cv2.INTER_AREA) for f in frames]
         self.ring[t] = [cv2.imencode(".jpg", np.ascontiguousarray(s[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 90])[1] for s in small]
         self.paid[t], self.lit[t], self.sum = self.sum.copy(), ~np.asarray(dark, bool), np.zeros(self.n, np.float32)
+        if self.novel:
+            ag = self.ag
+            with torch.no_grad(), ag.amp():
+                d_ = ag.ens.disag(torch.cat([ag.h, ag.z, onehot(torch.as_tensor(ag.prev, device=ag.dev))], -1)).float() / ag.int_m.clamp(min=1e-8)
+            self.nov[t] = d_.cpu().numpy()
         if self.prog is not None:
             lid = self.prog.lid.copy()
             self.lid[t], self.val[t] = lid, self.prog.sm.copy()
@@ -290,7 +295,7 @@ class Thinker:
                     self.queue.append((int(i), int(self.cur[i]), int(self.born[i]), int(t - 10)))
                 self.cur[i], self.born[i] = lid[i], t
         for k in [k for k in self.ring if k < t - 10 * self.keep]:
-            for m in (self.ring, self.paid, self.lit, self.lid, self.val):
+            for m in (self.ring, self.paid, self.lit, self.lid, self.val, self.nov):
                 m.pop(k, None)
 
     def frame(self, t, i, life=None):
@@ -329,9 +334,11 @@ class Thinker:
         if not cand:
             return
         peak = {q: max([float(self.val[k][q[0]]) for k in range(q[2], q[3] + 1, 10) if k in self.val and np.isfinite(self.val[k][q[0]])], default=-np.inf) for q in cand}
-        top = sorted(cand, key=lambda q: -peak[q])[:self.review // 2]
-        rest = [q for q in cand if q not in top]
-        pick = top + [rest[j] for j in self.rng.permutation(len(rest))[:self.review - len(top)]]
+        nov = {q: float(np.quantile([self.nov[k][q[0]] for k in range(q[2], q[3] + 1, 10) if k in self.nov and self.lit[k][q[0]]] or [0.0], 0.9)) for q in cand}
+        first = sorted(cand, key=lambda q: -nov[q])[:self.novel] if self.novel else []
+        top = sorted([q for q in cand if q not in first], key=lambda q: -peak[q])[:(self.review - len(first)) // 2]
+        rest = [q for q in cand if q not in first and q not in top]
+        pick = first + top + [rest[j] for j in self.rng.permutation(len(rest))[:self.review - len(first) - len(top)]]
         for q in pick:
             self.queue.remove(q)
             i, life, born, end = q
@@ -343,7 +350,8 @@ class Thinker:
                 for s_, im in enumerate(imgs):
                     cv2.imwrite(str(self.run / "judge_sheets" / f"{key}_{s_}.jpg"), im[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 90])
             text = review_prompt(self.brief, self.star, len(kk), (end - born) // 10, self.rubric, self.fine)
-            self.pending.append({"key": key, "kind": "review", "body": i, "life": life, "born": born, "end": end, "peak": round(peak[q], 3), "ticks": kk, "row_off": off,
+            self.pending.append({"key": key, "kind": "review", "body": i, "life": life, "born": born, "end": end, "peak": round(peak[q], 3), "nov": round(nov[q], 4),
+                                 "why": "novel" if q in first else "peak" if q in top else "random", "ticks": kk, "row_off": off,
                                  "fut": self.s2.ask(text, imgs, schema=REVIEW, key=key, scale=1)})
         self.stats["rounds"] += 1
         self.stats["asked"] += len(pick)
@@ -356,7 +364,10 @@ class Thinker:
                     ans = p.pop("fut").result() or {}
                     got = {int(f["n"]): float(f["progress"]) for f in ans.get("frames", []) if isinstance(f, dict) and "n" in f and "progress" in f}
                     ks = [(k, got[n + 1]) for n, k in enumerate(p["ticks"]) if n + 1 in got]
-                    anc = [ks[q] for q in sorted(set(np.linspace(0, len(ks) - 1, min(self.anchors, len(ks))).round().astype(int).tolist()))] if ks else []
+                    idx = set(np.linspace(0, len(ks) - 1, min(self.anchors, len(ks))).round().astype(int).tolist()) if ks else set()
+                    if self.top and p.get("why") == "novel":
+                        idx |= set([int(j) for j in np.argsort([-v for _, v in ks], kind="stable") if int(j) not in idx][:self.top])
+                    anc = [ks[q] for q in sorted(idx)]
                     wins = [rp.window(k + p["row_off"], p["body"]) for k, _ in anc]
                     anc, wins = [x for x, w in zip(anc, wins, strict=True) if w is not None], [w for w in wins if w is not None]
                     prs = review_pairs([k for k, _ in anc], [v for _, v in anc], self.margin, self.per, self.rng)
@@ -366,7 +377,8 @@ class Thinker:
                         fs[:, 0] = True
                         ia, ib, yy = (np.array(c) for c in zip(*prs, strict=True))
                         tmp = self.run / "judged" / f"t{self.chunk:04d}.npz"
-                        np.savez(tmp, xs=np.stack([w[0] for w in wins]), **{"as": np.stack([w[1] for w in wins])}, fs=fs, ia=ia, ib=ib, y=yy.astype(np.float32))
+                        np.savez(tmp, xs=np.stack([w[0] for w in wins]), **{"as": np.stack([w[1] for w in wins])}, fs=fs, ia=ia, ib=ib, y=yy.astype(np.float32),
+                                 ts=np.array([k for k, _ in anc], np.int64), rs=np.array([v for _, v in anc], np.float32))
                         os.replace(tmp, self.run / "judged" / f"c{self.chunk:04d}.npz")
                         self.chunk += 1
                         self.stats["kept"] += kept
@@ -606,7 +618,7 @@ def learner(cfg, src, arrays):
             agent.prefill()
         agent.stores.start(a.seed, agent.T, workers=12)
     rng = np.random.default_rng(54321)
-    judged, ps = (Judged(run / "judged", shuffle=bool(a.judged_shuffle), seed=a.seed, cap=a.judged_cap) if a.progress else None), {}
+    judged, ps = (Judged(run / "judged", shuffle=bool(a.judged_shuffle), seed=a.seed, cap=a.judged_cap, tau=a.ps_tau, front=a.judged_front, share=a.judged_share) if a.progress else None), {}
     set_goals(agent)
     publish(agent, run)
     t0 = t_pub = t_log = t_op = t_keep = t_jr = time.time()
@@ -903,10 +915,15 @@ def main():
     ap.add_argument("--judge-pairs", type=int, default=16)
     ap.add_argument("--judge-review", type=int, default=0, help="whole-life reviews per round instead of pairs: lives that just ended (half those whose smoothed sense peaked highest, half random), each shown as --judge-frames frames in time order; the thinker rates every frame's progress toward the star and pairs of the same life become the sense's labels")
     ap.add_argument("--judge-rubric", default="", help="review mode: the thinker's own milestones toward the star (JSON); written once by the thinker from the brief if absent")
+    ap.add_argument("--judge-novel", type=int, default=0, help="review mode: lives per round picked by how new their moments are to the world model (90th percentile over the life of its ensemble disagreement on the state and last pad, normalised), before the peak and random picks")
+    ap.add_argument("--judge-top", type=int, default=0, help="review mode: lives picked by novelty also store this many extra anchors at the frames the thinker rated highest")
     ap.add_argument("--judge-frames", type=int, default=96)
     ap.add_argument("--judge-margin", type=float, default=5.0, help="review mode: two frames whose rated progress differs by at most this are labelled equal")
     ap.add_argument("--judge-per", type=int, default=64, help="review mode: labelled pairs per review, half ordered and half equal where available")
     ap.add_argument("--judge-fine", type=int, default=1, help="review mode: ask for finer ratings (the same spot the same number, nearer the way on higher inside an area, one decimal)")
+    ap.add_argument("--ps-tau", type=float, default=0.0, help="review chunks with the thinker's per-anchor ratings: the sense learns from pairs of any two anchors of one review at least 5 s apart, labelled sigmoid(rating difference / tau), so its difference fits the ratings' difference / tau (0 = the stored hard pairs with the --judge-margin band)")
+    ap.add_argument("--judged-front", type=int, default=0, help="review chunks with the highest top rating kept beyond --judged-cap as the frontier reserve")
+    ap.add_argument("--judged-share", type=float, default=0.0, help="share of each sense batch drawn from the frontier reserve")
     ap.add_argument("--judged-cap", type=int, default=200, help="review chunks (one per reviewed life) kept in the learner's memory, newest first; older ones stay on disk")
     ap.add_argument("--judge-anchors", type=int, default=24, help="review mode: frames per review whose observation windows are stored; the labelled pairs are drawn among them")
     ap.add_argument("--judge-keep", type=int, default=900, help="review mode: game-seconds of frames kept per body for reviews (a life must still be whole in it when its review is asked)")
@@ -947,7 +964,7 @@ def main():
         jd.mkdir(parents=True, exist_ok=True)
         if a.judged_boot and not any(jd.glob("c*.npz")):
             boot = Path(a.judged_boot)
-            for p in sorted(boot.glob("c*.npz")) if boot.is_dir() else [boot]:
+            for p in sorted(list(boot.glob("c*.npz")) + list(boot.glob("r*.npz"))) if boot.is_dir() else [boot]:
                 os.link(p, jd / (p.name if boot.is_dir() else "c0000.npz"))
         if a.clear_rewards and agent.replay is not None and src != str(own):
             agent.replay.clear_rewards()
@@ -956,7 +973,7 @@ def main():
             print(json.dumps({"repay": rep}), flush=True)
             open(run / "repay.json", "w").write(json.dumps(rep))
         if a.ps_pre and src != str(own):
-            ps_pre(agent, run, Judged(jd, shuffle=bool(a.judged_shuffle), seed=a.seed), a.ps_pre)
+            ps_pre(agent, run, Judged(jd, shuffle=bool(a.judged_shuffle), seed=a.seed, cap=a.judged_cap, tau=a.ps_tau, front=a.judged_front, share=a.judged_share), a.ps_pre)
             agent.save(run / "ps0.pt")
             src = str(run / "ps0.pt")
         prog = Progress(run, agent, a.envs, note=a.note, alpha=a.ps_alpha, theta=a.ps_theta, median=a.ps_median, cost=a.death_cost)
@@ -1012,7 +1029,8 @@ def main():
                     rp_ = run / "rubric.json"
                 rubric = json.load(open(rp_))["milestones"]
                 thinker = Thinker(run, agent, a.envs, a.judge_every, a.judge_pairs, s2, "", seed=a.seed, keep=a.judge_keep, prog=prog, review=a.judge_review, brief=brief,
-                                  star=a.judge_star, rubric=rubric, frames=a.judge_frames, margin=a.judge_margin, per=a.judge_per, fine=bool(a.judge_fine), anchors=a.judge_anchors)
+                                  star=a.judge_star, rubric=rubric, frames=a.judge_frames, margin=a.judge_margin, per=a.judge_per, fine=bool(a.judge_fine), anchors=a.judge_anchors,
+                                  novel=a.judge_novel, top=a.judge_top)
             else:
                 s2 = S2(model=a.judge_model, effort=a.judge_effort, log=run / "s2.jsonl", max_weekly=a.judge_cap)
                 thinker = Thinker(run, agent, a.envs, a.judge_every, a.judge_pairs, s2, prompt(brief, a.judge_star, 3), seed=a.seed, prog=prog)
