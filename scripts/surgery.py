@@ -109,6 +109,11 @@ def anchors(run):
     names = sorted(p.name for p in (run / "judged").glob("c*.npz"))[-len(rows):] if rows else []
     out = []
     for r, nm in zip(rows, names, strict=True):
+        with np.load(run / "judged" / nm) as z:
+            own = ("ts" in z.files) and (z["ts"], z["rs"].astype(float))
+        if own:
+            out.append({"name": nm, "key": r["key"], "body": r["body"], "off": r["row_off"], "ticks": own[0], "terra": own[1]})
+            continue
         ks = list(range(r["born"], r["end"] + 1, 10))
         kk = [ks[s] for s in sorted(set(np.linspace(0, len(ks) - 1, min(96, len(ks))).round().astype(int).tolist()))]
         if r["frames"] != len(kk) or r["answered"] != len(kk):
@@ -134,9 +139,9 @@ def pool(jdir, cap, seed=None):
 def pair(q, r):
     m = q["m"]
     if q["rev"]:
-        ia, ib, xs, as_, fs = int(mm(m["ia"])[r]), int(mm(m["ib"])[r]), mm(m["xs"]), mm(m["as"]), mm(m["fs"])
-        return xs[ia], as_[ia], fs[ia], xs[ib], as_[ib], fs[ib]
-    return tuple(mm(m[k])[r] for k in ("xa", "aa", "fa", "xb", "ab", "fb"))
+        ia, ib = int(mm(m["ia"])[r]), int(mm(m["ib"])[r])
+        return tuple(np.array(mm(m[k])[j]) for j in (ia, ib) for k in ("xs", "as", "fs"))
+    return tuple(np.array(mm(m[k])[r]) for k in ("xa", "aa", "fa", "xb", "ab", "fb"))
 
 
 def bce(d, y):
@@ -169,6 +174,11 @@ def heads(ag, feat, a_next=None):
         out["ent"] = -(p * p.log()).sum(-1)
         out["disag"] = ag.ens.disag(torch.cat([feat, onehot(a_next)], -1)) / ag.int_m.clamp(min=1e-8) if a_next is not None else torch.full((len(feat),), float("nan"), device=ag.dev)
     return {k: v.float().cpu().numpy() for k, v in out.items()}, p.float().cpu().numpy(), b.float().cpu().numpy()
+
+
+def mheads(ag, x, a, f, k):
+    outs = [heads(ag, wfeat(ag, x, a, f)) for _ in range(k)]
+    return {h: np.mean([o[0][h] for o in outs], 0) for h in outs[0][0]}, np.mean([o[1] for o in outs], 0), np.mean([o[2] for o in outs], 0)
 
 
 def state_hash(ag):
@@ -344,7 +354,7 @@ def ps_terms(ag, pl, rng, seed, B=64):
         h, z, _, _ = ag.observe_seq(torch.as_tensor(np.concatenate([xa, xb]), device=ag.dev), onehot(torch.as_tensor(np.concatenate([aa, ab]), device=ag.dev)), torch.as_tensor(np.concatenate([fa, fb]), device=ag.dev))
     p = ag.ps_value(torch.cat([h[:, -1], z[:, -1]], -1).float())
     d, yt = p[:B] - p[B:], torch.as_tensor(y, device=ag.dev, dtype=torch.float32)
-    return {"ps_bt": F.binary_cross_entropy_with_logits(d, yt), "ps_l2": 1e-3 * (p ** 2).mean()}, {"ps_batch_acc": acc(d.detach().cpu().numpy(), y), "ps_abs": sig(float(p.abs().mean()))}, jb
+    return {"ps_bt": F.binary_cross_entropy_with_logits(d, yt), "ps_l2": 1e-3 * (p ** 2).mean()}, {"ps_batch_acc": acc(d.detach().cpu().numpy(), y), "ps_abs": sig(float(p.detach().abs().mean()))}, jb
 
 
 class Fixed:
@@ -381,8 +391,7 @@ def verify(ag, batch, tots, jb, seed):
         mine = tots.get(grp, {})
         rr, mm_, rm = dot(real, real), dot(mine, mine), dot(real, mine)
         out[grp] = {"cos": sig(rm / max(np.sqrt(rr * mm_), 1e-30), 6), "norm_real": sig(np.sqrt(rr)), "norm_mirror": sig(np.sqrt(mm_))}
-    del twin
-    torch.cuda.empty_cache()
+    twin.__dict__.pop("step_opt", None)
     return out
 
 
@@ -493,14 +502,15 @@ def gradients(ag, batch, opt, pl, seed):
 
 
 @torch.no_grad()
-def sense_eval(ag, pl):
+def sense_eval(ag, pl, seed=0, ns=4):
+    torch.manual_seed(seed)
     parts, train, val = pl
     out = {"pool_parts": int(len({i for i, _ in np.concatenate([train, val])})), "pool_train_pairs": int(len(train)), "pool_val_pairs": int(len(val))}
     used = sorted({int(i) for i, _ in np.concatenate([train, val]) if parts[i]["rev"]})
     D = {"train": [], "val": []}
     for i in used:
         m = parts[i]["m"]
-        ps = heads(ag, wfeat(ag, mm(m["xs"]), mm(m["as"]), mm(m["fs"])))[0]["ps"]
+        ps = mheads(ag, mm(m["xs"]), mm(m["as"]), mm(m["fs"]), ns)[0]["ps"]
         ia, ib = np.array(mm(m["ia"])), np.array(mm(m["ib"]))
         for r in range(len(ia)):
             D["val" if r % 10 == 9 else "train"].append((ps[ia[r]] - ps[ib[r]], parts[i]["y"][r], parts[i]["ys"][r]))
@@ -511,8 +521,8 @@ def sense_eval(ag, pl):
     for nm, sel in (("old_val_first256", val[np.array([not parts[i]["rev"] for i, _ in val], bool)][:256]), ("old_train_512", train[np.array([not parts[i]["rev"] for i, _ in train], bool)][:512])):
         if len(sel):
             items = [pair(parts[i], r) for i, r in sel]
-            pa = heads(ag, wfeat(ag, np.stack([it[0] for it in items]), np.stack([it[1] for it in items]), np.stack([it[2] for it in items])))[0]["ps"]
-            pb = heads(ag, wfeat(ag, np.stack([it[3] for it in items]), np.stack([it[4] for it in items]), np.stack([it[5] for it in items])))[0]["ps"]
+            pa = mheads(ag, np.stack([it[0] for it in items]), np.stack([it[1] for it in items]), np.stack([it[2] for it in items]), ns)[0]["ps"]
+            pb = mheads(ag, np.stack([it[3] for it in items]), np.stack([it[4] for it in items]), np.stack([it[5] for it in items]), ns)[0]["ps"]
             y, ys = np.array([parts[i]["y"][r] for i, r in sel]), np.array([parts[i]["ys"][r] for i, r in sel])
             out[nm] = {"pairs": len(sel), "bce": sig(bce(pa - pb, y)), "acc": acc(pa - pb, y), "bce_seen": sig(bce(pa - pb, ys)), "acc_seen": acc(pa - pb, ys)}
     first = val[:256]
@@ -521,7 +531,8 @@ def sense_eval(ag, pl):
 
 
 @torch.no_grad()
-def anchor_probe(ag, jdir, runs, zmaps, rep, rep_run, row_off, cap=600, seed=0):
+def anchor_probe(ag, jdir, runs, zmaps, rep, rep_run, row_off, cap=600, seed=0, ns=4):
+    torch.manual_seed(seed)
     rng, cand, check = np.random.default_rng(seed), [], {"chunks": 0, "label_match": 0, "replay_checked": 0, "replay_equal": 0}
     for run in runs:
         Z = zmaps[run]
@@ -558,7 +569,7 @@ def anchor_probe(ag, jdir, runs, zmaps, rep, rep_run, row_off, cap=600, seed=0):
     cache, parts = {}, []
     for j in range(0, len(sel), 256):
         w = [[np.array(mm(cache.setdefault(c[0], members(c[0]))[key])[c[1]]) for key in ("xs", "as", "fs")] for c in sel[j:j + 256]]
-        parts.append(heads(ag, wfeat(ag, *(np.stack([x[q] for x in w]) for q in range(3)))))
+        parts.append(mheads(ag, *(np.stack([x[q] for x in w]) for q in range(3)), ns))
     H = {k: np.concatenate([q[0][k] for q in parts]) for k in parts[0][0]}
     b = np.concatenate([q[2] for q in parts])
     zk = np.array([c[2] for c in sel])
@@ -579,7 +590,8 @@ def anchor_probe(ag, jdir, runs, zmaps, rep, rep_run, row_off, cap=600, seed=0):
 
 
 @torch.no_grad()
-def sweep(ag, rep, L=256):
+def sweep(ag, rep, L=256, seed=0):
+    torch.manual_seed(seed)
     dev, c, n = ag.dev, rep.c, rep.n
     rows = np.arange(max(0, rep.t - c), rep.t)
     R = len(rows)
@@ -613,7 +625,7 @@ def silw(S, G):
     return np.where(np.isfinite(G), np.clip(G - S["v_slow"], 0.0, 2.0) * (G > 0), np.nan)
 
 
-def zone_stats(Zr, S, G, ok, r, dead):
+def zone_stats(Zr, S, G, ok, r, dead, f):
     sil = silw(S, G)
     out = {}
     for k, nm in enumerate(ZONES):
@@ -627,6 +639,14 @@ def zone_stats(Zr, S, G, ok, r, dead):
                    "deaths_per_1k": sig(1000 * (m & dead).sum() / m.sum()), "forfeit_per_1k": sig(1000 * r[m & dead].sum() / m.sum()),
                    "G": sig(g.mean()) if len(g) else None, "G_rows": int(len(g)), "sil_w": sig(sw.mean()) if len(sw) else None, "sil_pos": sig((sw > 0).mean()) if len(sw) else None,
                    "press": dict(zip(BUTTONS7, S["press"][m].astype(np.float32).mean(0).round(4).tolist(), strict=True)), "stick_top3": [[int(i), round(float(st[i]), 4)] for i in np.argsort(-st)[:3]]}
+    seg = np.cumsum(f | np.vstack([np.zeros((1, r.shape[1]), bool), dead[:-1]]), 0)
+    js, bs = np.nonzero(dead & ok)
+    back = np.maximum(js - 50, 0)
+    keep = seg[back, bs] == seg[js, bs]
+    zd = np.bincount(Zr[back[keep], bs[keep]], minlength=len(ZONES))
+    for k, nm in enumerate(ZONES):
+        if nm in out:
+            out[nm]["deaths_5s_later"] = int(zd[k])
     aucs, rs = {}, np.random.default_rng(0)
     for u, v in PAIRS:
         mu, mv = (Zr == ZONES.index(u)) & ok, (Zr == ZONES.index(v)) & ok
@@ -717,7 +737,7 @@ def contact_sheet(path, run, rows, off, Zr, S, ok, per=6, seed=0):
 
 def flags(res):
     out = [f"MIRROR STALE for {k}: surgery's split no longer reproduces Squirrel's own gradient (cos {v['cos']}, norms {v['norm_mirror']} vs {v['norm_real']})"
-           for k, v in res.get("verify", {}).items() if (v["cos"] or 0) < 0.99 or abs((v["norm_mirror"] or 0) / max(v["norm_real"] or 1e-12, 1e-12) - 1) > 0.02]
+           for k, v in res.get("verify", {}).items() if (v["cos"] or 0) < 0.999 or abs((v["norm_mirror"] or 0) / max(v["norm_real"] or 1e-12, 1e-12) - 1) > 0.01]
     W, cfg = res["weights"], res["cfg"]
     unused = {"phi", "prog", "qout"} if not cfg.get("nav") else set()
     if res.get("prev"):
@@ -835,15 +855,16 @@ def main():
         T["grads"] = time.time() - t0
         res["verify"] = verify(ag, batch, tots, jb, a.seed)
         del tots
+        torch.cuda.empty_cache()
         T["verify"] = time.time() - t0
     if pl is not None:
-        res["sense"] = sense_eval(ag, pl) | {"labels_permuted_for_training": seen is not None}
+        res["sense"] = sense_eval(ag, pl, a.seed) | {"labels_permuted_for_training": seen is not None}
         T["sense"] = time.time() - t0
     zmaps = {r: zones_of(r) for r in runs if (Path(r) / "telem").exists()}
     if a.judged and runs:
         res["anchors"] = anchor_probe(ag, a.judged, [r for r in runs if r in zmaps and (Path(r) / "judge.jsonl").exists()], zmaps, rep, runs[0], row_off, seed=a.seed)
         T["anchors"] = time.time() - t0
-    rows, S = sweep(ag, rep)
+    rows, S = sweep(ag, rep, seed=a.seed)
     T["sweep"] = time.time() - t0
     k = rows % rep.c
     r, dead, f, G = rep.s["r"][k], rep.s["dead"][k], rep.s["f"][k], np.where((rows < rep.t - MC_H)[:, None], rep.s["G"][k], np.nan)
@@ -853,7 +874,7 @@ def main():
         Z = zmaps[runs[0]]
         ti = rows - row_off - 1
         Zr = np.where(((ti >= 0) & (ti < len(Z)))[:, None], Z[np.clip(ti, 0, len(Z) - 1)], ZONES.index("none"))
-        res["zones"], res["zone_auc"] = zone_stats(Zr, S, G, ok, r, dead)
+        res["zones"], res["zone_auc"] = zone_stats(Zr, S, G, ok, r, dead, f)
         if a.sheet:
             contact_sheet(a.sheet, runs[0], rows, row_off, Zr, S, ok, seed=a.seed)
     res["credit"] = credit(S, r, dead, f, G, ok)

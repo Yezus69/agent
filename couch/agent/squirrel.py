@@ -603,6 +603,31 @@ class Squirrel(nn.Module):
         return {"ps_loss": float(loss.detach()), "ps_acc": float(((d > 0) == (yt > 0.5))[sure].float().mean()) if sure.any() else 0.0, "ps_abs": float(p.abs().mean().detach()), "g_ps": float(g)}
 
     @torch.no_grad()
+    def novelty(self, judged, k=10, bs=512):
+        ids = [i for i, q in enumerate(judged.parts) if q is not None and "xs" in q and "rs" in q]
+        if len(ids) < 2:
+            return {}
+        feats, own = [], []
+        for i in ids:
+            q = judged.parts[i]
+            for s in range(0, len(q["xs"]), bs):
+                x, a, f = q["xs"][s:s + bs], q["as"][s:s + bs], q["fs"][s:s + bs].copy()
+                f[:, 0] = True
+                with self.amp():
+                    h, _, post, _ = self.observe_seq(torch.as_tensor(x, device=self.dev), onehot(torch.as_tensor(a, device=self.dev)), torch.as_tensor(f, device=self.dev))
+                zm = F.one_hot(post[:, -1].float().argmax(-1), post.shape[-1]).flatten(1).float()
+                feats.append(torch.cat([h[:, -1].float(), zm], -1))
+                own += [i] * len(x)
+        X, own = torch.cat(feats), torch.as_tensor(own, device=self.dev)
+        nov = torch.zeros(len(X), device=self.dev)
+        for s in range(0, len(X), 1024):
+            d = torch.cdist(X[s:s + 1024], X)
+            d[own[s:s + 1024, None] == own[None]] = float("inf")
+            nov[s:s + 1024] = d.topk(min(k, len(X) - 1), largest=False).values.clamp(max=1e6).mean(1)
+        nov, own = nov.cpu().numpy(), own.cpu().numpy()
+        return {i: nov[own == i] for i in ids}
+
+    @torch.no_grad()
     def ps_eval(self, judged, B=256):
         if not judged.has_val():
             return {}
@@ -1058,7 +1083,7 @@ class Judged:
 
     def __init__(self, path, shuffle=False, seed=0, cap=0, tau=0.0, front=0, share=0.0, gap=50):
         self.path, self.shuffle, self.seed, self.cap, self.seen, self.parts = Path(path), bool(shuffle), seed, cap, [], []
-        self.tau, self.front, self.share, self.gap, self.reserve = float(tau), int(front), float(share), int(gap), []
+        self.tau, self.front, self.share, self.gap, self.reserve, self.score, self.scored = float(tau), int(front), float(share), int(gap), [], {}, False
         self.train = self.val = np.zeros((0, 2), int)
         self.refresh()
 
@@ -1082,20 +1107,32 @@ class Judged:
             self.parts.append(part)
             self.seen.append(p.name)
         if new:
-            rev = [i for i, q in enumerate(self.parts) if q is not None and "xs" in q]
-            if self.front:
-                top = {i: float(self.parts[i]["rs"].max()) for i in rev if "rs" in self.parts[i]}
-                self.reserve = sorted(top, key=lambda i: (-top[i], -i))[:self.front]
+            self.trim()
+        return len(new)
+
+    def trim(self):
+        rev = [i for i, q in enumerate(self.parts) if q is not None and "xs" in q]
+        self.reserve = [i for i in self.reserve if self.parts[i] is not None]
+        if not self.front or self.scored:
             old = [i for i in rev if i not in self.reserve]
             for i in old[:max(0, len(old) - self.cap)] if self.cap else []:
                 self.parts[i] = None
-            idx = np.array([(i, r) for i, q in enumerate(self.parts) if q is not None for r in range(len(q["y"]))], int).reshape(-1, 2)
-            held = idx[:, 1] % 10 == 9
-            soft = np.array([self.soft(self.parts[i]) for i in idx[:, 0]], bool)
-            rv = np.array(["xs" in self.parts[i] for i in idx[:, 0]], bool)
-            self.train = np.where(soft[:, None], np.stack([idx[:, 0], -np.ones(len(idx), int)], 1), idx)[~held]
-            self.val = idx[held & rv] if (held & rv).any() else idx[held]
-        return len(new)
+        idx = np.array([(i, r) for i, q in enumerate(self.parts) if q is not None for r in range(len(q["y"]))], int).reshape(-1, 2)
+        held = idx[:, 1] % 10 == 9
+        soft = np.array([self.soft(self.parts[i]) for i in idx[:, 0]], bool)
+        rv = np.array(["xs" in self.parts[i] for i in idx[:, 0]], bool)
+        self.train = np.where(soft[:, None], np.stack([idx[:, 0], -np.ones(len(idx), int)], 1), idx)[~held]
+        self.val = idx[held & rv] if (held & rv).any() else idx[held]
+
+    def frontier(self, nov):
+        top = {i: float(q["rs"].max()) for i, q in enumerate(self.parts) if q is not None and "xs" in q and "rs" in q}
+        if not top:
+            return
+        floor = float(np.median(list(top.values())))
+        self.score = {i: float(nov[i][self.parts[i]["rs"] >= top[i]].max()) for i in top if i in nov and top[i] >= floor}
+        self.reserve = sorted(self.score, key=lambda i: (-self.score[i], -i))[:self.front]
+        self.scored = True
+        self.trim()
 
     def __len__(self):
         return len(self.train)

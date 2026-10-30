@@ -635,56 +635,48 @@ def _review_chunk(path, c, top, m=6, side=False):
         np.savez(path / f"c{c:04d}.npz", **base, ts=ts, rs=rs)
 
 
-def test_frontier_reserve_keeps_the_top_rated_reviews_beyond_the_cap_and_fills_its_share(tmp_path):
+def test_frontier_reserve_holds_the_reviews_whose_best_frames_are_newest_beyond_the_cap(tmp_path):
     tops = [10, 50, 20, 60, 30, 40]
     for c, top in enumerate(tops):
         _review_chunk(tmp_path, c, top, side=c % 2 == 1)
     jd = sq.Judged(tmp_path, cap=2, tau=5.0, front=2, share=0.5)
-    assert sorted(jd.reserve) == [1, 3]
+    assert all(q is not None for q in jd.parts) and jd.reserve == []
+    nov = {i: np.full(6, 1.0) for i in range(6)}
+    nov[0][-1], nov[2][-1], nov[1][-1], nov[3][0] = 9.0, 8.0, 3.0, 9.5
+    jd.frontier(nov)
+    assert sorted(jd.reserve) == [1, 5] and jd.score[3] == 1.0 and 0 not in jd.score and 2 not in jd.score
     assert [q is not None for q in jd.parts] == [False, True, False, True, True, True]
     xa = jd.sample(np.random.default_rng(2), 400)[0]
     chunk = xa[:, -1, 0, 0, 0].astype(int) // 10
-    res = np.isin(chunk, [1, 3])
+    res = np.isin(chunk, [1, 5])
     assert 0.55 < res.mean() < 0.85 and set(np.unique(chunk).tolist()) <= {1, 3, 4, 5}
     sh = sq.Judged(tmp_path, cap=2, tau=5.0, front=2, share=0.5, shuffle=True, seed=1)
-    for i in (1, 3, 4, 5):
-        assert sorted(sh.parts[i]["rs"].tolist()) == sorted(jd.parts[i]["rs"].tolist())
+    for i in range(6):
+        assert sorted(sh.parts[i]["rs"].tolist()) == sorted(jd.parts[i]["rs"].tolist()) if jd.parts[i] is not None else True
     assert any(not np.array_equal(sh.parts[i]["rs"], jd.parts[i]["rs"]) for i in (1, 3, 4, 5))
 
 
-def test_novel_lives_are_reviewed_first(tmp_path):
-    import types
-
-    import squirrel as drv
-    n, T = 3, 1300
-    ag = Squirrel(n, DEV, seed=7, cap=12000, warm=10 ** 9)
-    ag.ens.disag = lambda x, chunk=4096: torch.tensor([0.1, 5.0, 0.2], device=x.device)
-    prog = types.SimpleNamespace(lid=np.zeros(n, int), sm=np.array([3.0, -2.0, 1.0], np.float32))
-    run = tmp_path / "run"
-    run.mkdir()
-    th = drv.Thinker(run, ag, n, 0.0, 2, StubReview(), "", lo=1, hi=200, prog=prog, review=3, brief="b", star="s", frames=12, margin=5.0, per=8, novel=1)
-    for t in range(T):
-        prog.lid[:] = int(t >= 700)
-        ag.replay.add(np.zeros((n, *GRID, K), np.int8), np.zeros((n, 1 + NB), np.uint8), np.zeros(n, np.float32), np.full(n, t == 0))
-        th.tick(t, np.zeros((n, 24, 32, 3), np.uint8), np.zeros(n, np.float32), np.zeros(n, bool))
-        if t == 710:
-            th.reviews(t, 0)
-            break
-    whys = {p["body"]: p["why"] for p in th.pending}
-    assert whys == {1: "novel", 0: "peak", 2: "random"}
+def test_novelty_scores_every_anchor_against_other_reviews(tmp_path):
+    for c, top in enumerate([10, 50, 20]):
+        _review_chunk(tmp_path, c, top)
+    jd = sq.Judged(tmp_path, tau=5.0, front=1)
+    ag = Squirrel(2, DEV, seed=3, cap=1000, warm=10 ** 9)
+    nov = ag.novelty(jd)
+    assert sorted(nov) == [0, 1, 2] and all(len(v) == 6 and np.isfinite(v).all() and (v > 0).all() for v in nov.values())
+    jd.frontier(nov)
+    assert len(jd.reserve) == 1 and jd.reserve[0] in (1, 2)
 
 
-def test_novel_reviews_add_anchors_at_the_top_rated_frames(tmp_path):
+def test_reviews_add_anchors_at_the_top_rated_frames(tmp_path):
     import types
 
     import squirrel as drv
     n, T = 2, 1600
     ag = Squirrel(n, DEV, seed=7, cap=12000, warm=10 ** 9)
-    ag.ens.disag = lambda x, chunk=4096: torch.tensor([0.1, 5.0], device=x.device)
     prog = types.SimpleNamespace(lid=np.zeros(n, int), sm=np.zeros(n, np.float32))
     run = tmp_path / "run"
     run.mkdir()
-    th = drv.Thinker(run, ag, n, 0.0, 2, StubReview(), "", lo=1, hi=200, prog=prog, review=2, brief="b", star="s", frames=40, margin=5.0, per=20, anchors=8, novel=1, top=4)
+    th = drv.Thinker(run, ag, n, 0.0, 2, StubReview(), "", lo=1, hi=200, prog=prog, review=2, brief="b", star="s", frames=40, margin=5.0, per=20, anchors=8, top=4)
     for t in range(T):
         prog.lid[:] = int(t >= 800)
         x = np.zeros((n, *GRID, K), np.int8)
@@ -696,4 +688,4 @@ def test_novel_reviews_add_anchors_at_the_top_rated_frames(tmp_path):
         th.collect()
     js = [json.loads(x) for x in open(run / "judge.jsonl")]
     sizes = {j["body"]: len(np.load(run / "judged" / f"c{c:04d}.npz")["xs"]) for c, j in enumerate(js, 1) if j["life"] == 0}
-    assert sizes[1] == sizes[0] + 4 and sizes[0] >= 7
+    assert sizes[0] == sizes[1] and sizes[0] >= 11
