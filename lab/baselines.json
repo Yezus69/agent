@@ -86,5 +86,13 @@
   "measured": "R177 last checkpoint (same weights, u78333): lock-step from power-on, 48 bodies x 6 game-min, seed 9001, before a first death castle 39/48, painting room 27/48, Bob-omb Battlefield 3/48; its ancestor R174 in real time (R175, 24 x 5 min, seed 9101): castle 11/24, painting room 5, BoB 1, capture-to-pad p99 28 ms. About 45% of grounds time in the moat; no star.",
   "compliance": "own play and own stored play only, own-sense rewards (sensed deaths, scene arrivals new to the life), telemetry only in the evaluator, no restores, no thinker, no human data",
   "added": "2026-10-28"
+ },
+ "q4_parent": {
+  "path": "runs/lab/Q3-review2/20261030-095014/rev/learner.pt",
+  "sha256": "464cc35a379dacb00bee78469bf3a806db0cec4057d8ad83313545e83a11996b",
+  "what": "R237's rev arm, final checkpoint (u126874): R177's learner paid by the change of a 20-s median of its progress sense (death cost 1.0), the sense trained on gpt-6.1-terra's reviews of whole lives (96 frames in time order, its own milestones, reviewer instructions, high effort, finer wording; 64 same-life pairs per review among 24 anchor frames, 1-point band); couch/agent/squirrel.py and scripts/squirrel.py at 9f63ade7; replay learner_replay.npz and judged/ beside it; the best player of 10-30",
+  "measured": "R237 (Q3-review2) frozen reads, lock-step from power-on, 48 bodies x 6 game-min, seed 9001, before a first death: course 26, 31, 33, 40 over its last four reads (130/192), castle 34, 35, 35, 41; last read 40 of 48 in the course, highest point after landing median 681, max 1,523, none above 1,600; closest summit approach median 5,764. No star; every course life stops by the barred gate.",
+  "compliance": "own play only, reward from the thinker's reviews of the agent's own frames (D031) and own sensed deaths, telemetry only in the evaluator, no restores, no placement, no human data; the thinker's milestones are its own prior written from the brief",
+  "added": "2026-10-30"
  }
 }
