@@ -1,4 +1,8 @@
-# State (core, 2026-10-30 02:40): Step 2 done - R226 PP; nothing running; R227 NR (continuation not run, curve flat)
+# State (core, 2026-10-30 02:50): START HERE - lab/proposals/2026-10-30-next-session-brief.md (owner decisions D032)
+
+- Next session: follow that brief in order - diagnose why R226's curve flattened from its own logs, the judge test with ~30 s of
+  history, a death that costs something, frontier probes in the live judge, then a 60-minute card that must show the curve keeps
+  rising before any long run. Nothing running. Step 2 done - R226 PP; R227 NR (continuation not run, curve flat).
 
 - R226 PP (Q3-onelearner, runs/lab/Q3-onelearner/20261030-002356): the bar was not met - frozen course entries before a first
   death, last four reads 26 of 192 (bar 48; reads 2, 4, 12, 8), castle 110 (line 116) - but the learner trained by Terra's
