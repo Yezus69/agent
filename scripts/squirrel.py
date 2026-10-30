@@ -137,10 +137,11 @@ class Frames:
 
 
 class Progress:
-    def __init__(self, run, agent, n, note=0.1):
-        self.run, self.ag, self.n, self.note = Path(run), agent, n, note
-        self.prev, self.life, self.start = np.full(n, np.nan, np.float32), np.zeros(n, np.float32), np.zeros(n, int)
-        self.lastf, self.rows = None, []
+    def __init__(self, run, agent, n, note=0.1, alpha=0.9, theta=0.5):
+        self.run, self.ag, self.n, self.note, self.alpha, self.theta = Path(run), agent, n, note, alpha, theta
+        self.sm, self.ref = np.full(n, np.nan, np.float32), np.full(n, np.nan, np.float32)
+        self.life, self.start = np.zeros(n, np.float32), np.zeros(n, int)
+        self.lastf, self.rows, self.old = None, [], None
         self.acc = self.fresh()
         (self.run / "progress").mkdir(parents=True, exist_ok=True)
 
@@ -158,7 +159,7 @@ class Progress:
             fh.write(json.dumps({"body": int(i), "start": int(self.start[i]), "end": int(t), "why": why, "paid": round(float(self.life[i]), 4), "forfeit": round(forfeit, 4)}) + "\n")
         self.acc["lives_ended"] += 1
         self.acc["life_paid_max"] = max(self.acc["life_paid_max"], float(self.life[i]))
-        self.life[i], self.prev[i], self.start[i] = 0.0, np.nan, t
+        self.life[i], self.sm[i], self.ref[i], self.start[i] = 0.0, np.nan, np.nan, t
 
     def death(self, row, i, t):
         v = -max(float(self.life[i]), 0.0)
@@ -174,9 +175,13 @@ class Progress:
             self.end(i, t, "restart")
         f = torch.cat([self.ag.h, self.ag.z], -1)
         p = self.ag.progress(f).cpu().numpy()
-        d = np.where(~dark & ~np.isnan(self.prev), p - self.prev, 0.0).astype(np.float32)
-        self.prev = np.where(dark, self.prev, p).astype(np.float32)
-        self.lastf = f.clone() if self.lastf is None else torch.where(torch.as_tensor(~dark, device=f.device)[:, None], f, self.lastf)
+        lit = ~dark
+        self.sm = np.where(lit, np.where(np.isnan(self.sm), p, self.alpha * self.sm + (1 - self.alpha) * p), self.sm).astype(np.float32)
+        self.ref = np.where(np.isnan(self.ref), self.sm, self.ref).astype(np.float32)
+        gap = self.sm - self.ref
+        d = np.where(lit & (np.abs(gap) >= self.theta), gap, 0.0).astype(np.float32)
+        self.ref = np.where(d != 0, self.sm, self.ref).astype(np.float32)
+        self.lastf = f.clone() if self.lastf is None else torch.where(torch.as_tensor(lit, device=f.device)[:, None], f, self.lastf)
         self.life += d
         for i in np.flatnonzero(np.abs(d) > 1e-4):
             ok = self.ag.replay.reward(row, int(i), float(d[i]), death=False, note=self.note) if self.ag.learn else True
@@ -189,14 +194,17 @@ class Progress:
                 self.flush()
         return d, p
 
+    def pre(self):
+        self.old = self.ag.progress(self.lastf).cpu().numpy() if self.lastf is not None else None
+
     def rebase(self):
-        if self.lastf is not None:
-            p = self.ag.progress(self.lastf).cpu().numpy()
-            self.prev = np.where(np.isnan(self.prev), np.nan, p).astype(np.float32)
+        if self.old is not None:
+            shift = np.nan_to_num(self.ag.progress(self.lastf).cpu().numpy() - self.old)
+            self.sm, self.ref, self.old = (self.sm + shift).astype(np.float32), (self.ref + shift).astype(np.float32), None
 
     def report(self):
         out, self.acc = {k: round(v, 4) if isinstance(v, float) else v for k, v in self.acc.items()}, self.fresh()
-        return out | {"life_paid_mean": round(float(self.life.mean()), 4), "p_mean": round(float(np.nanmean(self.prev)), 4) if np.isfinite(self.prev).any() else None}
+        return out | {"life_paid_mean": round(float(self.life.mean()), 4), "p_mean": round(float(np.nanmean(self.sm)), 4) if np.isfinite(self.sm).any() else None}
 
 
 class Thinker:
@@ -663,6 +671,8 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
             m = pub["path"].stat().st_mtime_ns if pub["path"].exists() else 0
             if m != pub["mtime"]:
                 sd = torch.load(pub["path"], map_location=agent.dev, weights_only=False)
+                if progress is not None:
+                    progress.pre()
                 agent.load_state_dict(sd["model"])
                 agent.goal_f = sd.get("goal_f", agent.goal_f).to(agent.dev)
                 agent.updates, agent.online, pub["mtime"] = sd["updates"], sd["online"], m
@@ -766,6 +776,8 @@ def main():
     ap.add_argument("--ps-every", type=int, default=4, help="one progress-sense update every this many learner updates")
     ap.add_argument("--clear-rewards", type=int, default=0, help="1: the loaded replay keeps its observations but none of its old rewards")
     ap.add_argument("--note", type=float, default=0.1, help="progress writes at least this large are replay events (focus)")
+    ap.add_argument("--ps-alpha", type=float, default=0.9, help="the paid progress follows the sense smoothed per tick with this factor (about 1 s), so its jitter is not paid")
+    ap.add_argument("--ps-theta", type=float, default=0.5, help="progress is paid when the smoothed sense has moved at least this far since the last payment of the life; the payments still sum to the life's net change")
     ap.add_argument("--judge-every", type=float, default=0.0, help="seconds between the thinker's rounds: the moments the policy was paid most for, each beside a random own moment, judged and added to the sense's pairs (0 = off)")
     ap.add_argument("--judge-pairs", type=int, default=16)
     ap.add_argument("--judge-model", default="gpt-6.1-terra")
@@ -810,7 +822,7 @@ def main():
             ps_pre(agent, run, Judged(jd, shuffle=bool(a.judged_shuffle), seed=a.seed), a.ps_pre)
             agent.save(run / "ps0.pt")
             src = str(run / "ps0.pt")
-        prog = Progress(run, agent, a.envs, note=a.note)
+        prog = Progress(run, agent, a.envs, note=a.note, alpha=a.ps_alpha, theta=a.ps_theta)
     json.dump(vars(a) | {"source": src, "params": sum(p.numel() for p in agent.parameters()), "steps0": agent.steps, "updates0": agent.updates}, open(run / "config.json", "a"), indent=1)
     if not a.frozen and not split and (a.offline or a.old > 0):
         agent.stores = Stores(stores_of(a), Path(a.labels or run.parent / "labels"), log=lambda s: (print(s, flush=True), open(run / "stores.jsonl", "a").write(s + "\n")), focus=a.focus,

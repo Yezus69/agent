@@ -17,7 +17,7 @@ max_hours: 2
 stop: The cap (100 live minutes); earlier only for a crash, NaN losses, an idle learner, a broken first window, the Codex meter at 80 percent (D031), or a constraint breach. First window at 10 minutes - a looked-at sheet of the newest frames with their sense values ranks them sensibly; paid progress per life stays within the evaluator's net stage gain (no loop); the learner and the sense update; no telemetry in the loop. Frozen reads before the last four are not a stop reason (R209).
 arms:
   - name: learn
-    what: R177's learn command (Q3-squirrel-practice5) from R177's final weights and replay with the replay's old rewards cleared, no stored play (--old 0; the stores' labels are the old reward), the progress sense pre-trained 300 updates on the bootstrap pairs (runs/lab/Q3-onelearner-boot: 1,000 random pairs and 500 rare-beside-random pairs of own captured moments), reward = change of the sense per tick, a death forfeits the life's positive progress, arrivals pay nothing, the thinker (gpt-6.1-terra, medium, the Step 1 prompt with three frames per moment) judges 16 pairs every 5 minutes, one sense update per 4 learner updates; 32 bodies, split learner on cuda:0
+    what: R177's learn command (Q3-squirrel-practice5) from R177's final weights and replay with the replay's old rewards cleared, no stored play (--old 0; the stores' labels are the old reward), the progress sense pre-trained 400 updates on the bootstrap pairs (runs/lab/Q3-onelearner-boot - 1,000 random pairs, 500 rare-beside-random and 1,742 rare-beside-high-sense pairs of own captured moments), reward = change of the sense per tick, a death forfeits the life's positive progress, arrivals pay nothing, the thinker (gpt-6.1-terra, medium, the Step 1 prompt with three frames per moment) judges 16 pairs every 5 minutes, one sense update per 4 learner updates; 32 bodies, split learner on cuda:0
   - name: control
     what: identical, with the thinker's answers permuted across the pairs of each judged chunk (--judged-shuffle 1), on cuda:1
   - name: frozen
@@ -28,7 +28,7 @@ command: |
   L=/home/yezus/agent/runs/lab/Q3-squirrel-sleep/20261027-205935/labels
   P=/home/yezus/agent/runs/lab/Q3-squirrel-practice5/20261028-160825
   B=/home/yezus/agent/runs/lab/Q3-onelearner-boot
-  A="--labels $L --seed 21 --goals 0 --plan 1 --beta 0.01 --sil 0.05 --stick 0.75 --batch 32 --focus 0.5 --old 0 --ratio 8 --envs 32 --restart-every 6 --keep-min 5 --archive 0 --cap 900000 --gpus 2 --progress 1 --clear-rewards 1 --judged-boot $B --ps-pre 300 --ps-every 4 --judge-every 300 --judge-pairs 16 --frames 1 --ckpt $P/learn/learner.pt"
+  A="--labels $L --seed 21 --goals 0 --plan 1 --beta 0.01 --sil 0.05 --stick 0.75 --batch 32 --focus 0.5 --old 0 --ratio 16 --envs 32 --restart-every 6 --keep-min 5 --archive 0 --cap 900000 --gpus 2 --progress 1 --clear-rewards 1 --judged-boot $B --ps-pre 400 --ps-every 4 --judge-every 300 --judge-pairs 16 --frames 1 --ckpt $P/learn/learner.pt"
   ~/venvs/gpu/bin/python scripts/squirrel.py --run ../learn $A --minutes 100 --device cuda:0 --learn-device cuda:0 > ../learn.log 2>&1 &
   p1=$!
   sleep 60
@@ -55,12 +55,17 @@ and nothing here is shown to solve it.
 **Choices not spelled out in the plan (the owner, 21:55: "use your best judgement").** Sense: an MLP of 128 units on the world
 model's state (h, z) at the last of a 32-tick observation window, its own AdamW optimizer with weight decay, Bradley-Terry with ties
 (equal = 0.5), a tenth of each judged chunk held out and its accuracy logged. Its features are computed without gradient into the
-world model (R208). Rewards are written per tick when the sense changes by more than 1e-4, with returns propagated as in R177;
-dark frames pay nothing; after each weight publish the previous value is re-read with the new sense, so a retrain pays no jump. A
-death writes minus the life's positive progress at the sensed death row and stops the return there (the correction from 0b2d02d7).
-Only deaths and writes of at least 0.1 are replay focus events. Bootstrap (runs/lab/Q3-onelearner-boot, no telemetry in any
-choice): chunk 0 is 1,000 pairs of random own moments; random moments are almost never in the course (about 0.2 percent of the late
+world model (R208). The paid progress follows the sense smoothed per tick (factor 0.9, about 1 s) and is written, with returns
+propagated as in R177, when it has moved at least 0.5 since the life's last payment - the sense jitters about 0.27 per tick (R223)
+and per-tick differences paid mostly noise; payments still sum to the life's net change, so walking out and back pays nothing.
+Dark frames pay nothing; at each weight publish the smoothed value is re-anchored by the new sense's shift, so a retrain pays no
+jump. A death writes minus the life's positive progress at the sensed death row and stops the return there (the correction from
+0b2d02d7). Ratio 16 with no stored play gives R177's own update target (R223: ratio 8 left the learner idle). Only deaths and
+writes of at least 0.1 are replay focus events. Bootstrap (runs/lab/Q3-onelearner-boot, no telemetry in any choice): chunk 0 is
+1,000 pairs of random own moments; random moments are almost never in the course (about 0.2 percent of the late
 capture), so chunk 1 is 500 pairs of one of the rarest 1 percent of own moments - rarity measured on the agent's own visual tokens
-(mean distance of a moment's token mean to its 10 nearest among 20,000 own moments) - beside a random own moment. Live pairs are the
+(mean distance of a moment's token mean to its 10 nearest among 20,000 own moments) - beside a random own moment; chunk 2 is the
+next 1,742 rarest own moments each beside a moment that the chunks 0-1 sense valued in its top 20 percent (castle and painting-room
+scenes), because that sense ranked the course below them (R223). Live pairs are the
 16 moments with the most progress paid in the preceding second (30 s to 5 min old) beside random own moments, one order each,
 sides random.

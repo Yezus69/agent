@@ -187,12 +187,30 @@ class StubS2:
         return {"calls": self.calls}
 
 
+def test_progress_pays_a_step_but_not_jitter_and_sums_to_the_life(tmp_path):
+    import squirrel as drv
+    ag = Squirrel(2, DEV, seed=7, cap=3000, warm=10 ** 9)
+    level = np.r_[np.zeros(60), np.full(60, 2.0), np.zeros(60)][:, None] + np.random.default_rng(0).normal(0, 0.3, (180, 2))
+    seq = iter(level)
+    ag.progress = lambda f: torch.as_tensor(next(seq), dtype=torch.float32)
+    run = tmp_path / "run"
+    run.mkdir()
+    prog = drv.Progress(run, ag, 2)
+    for t in range(180):
+        row = ag.replay.add(np.zeros((2, *GRID, K), np.int8), np.zeros((2, 1 + NB), np.uint8), np.zeros(2, np.float32), np.full(2, t == 0))
+        prog.step(row, np.full(2, t == 0), np.zeros(2, bool), t)
+    w = ag.replay.r[:180]
+    assert ((w != 0).sum(0) <= 10).all() and (w[:60] == 0).all()
+    assert (np.where(w > 0, w, 0).sum(0) > 1.4).all() and (np.where(w < 0, w, 0).sum(0) < -1.4).all()
+    assert np.abs(w.sum(0) - prog.life).max() < 1e-5 and np.abs(prog.life).max() < 0.6 and not ag.replay.dead[:180].any()
+
+
 def test_progress_loop_pays_differences_forfeits_at_death_and_writes_judged_pairs(tmp_path):
     import squirrel as drv
     ag = Squirrel(3, DEV, seed=7, cap=3000, warm=10 ** 9)
     run = tmp_path / "run"
     run.mkdir()
-    prog, s2 = drv.Progress(run, ag, 3, note=0.0), StubS2("A")
+    prog, s2 = drv.Progress(run, ag, 3, note=0.0, alpha=0.0, theta=0.0), StubS2("A")
     th = drv.Thinker(run, ag, 3, 0.2, 2, s2, "text", lo=1, hi=8)
     drv.loop(FakeEnv(3, 0), ag, EventSenses(3), run, 3, lambda t, w: t >= 300, telem=drv.Telem(run), log_every=1e9, progress=prog, thinker=th)
     lives = [json.loads(x) for x in open(run / "lives.jsonl")]
