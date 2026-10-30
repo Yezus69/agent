@@ -94,5 +94,13 @@
   "measured": "R237 (Q3-review2) frozen reads, lock-step from power-on, 48 bodies x 6 game-min, seed 9001, before a first death: course 26, 31, 33, 40 over its last four reads (130/192), castle 34, 35, 35, 41; last read 40 of 48 in the course, highest point after landing median 681, max 1,523, none above 1,600; closest summit approach median 5,764. No star; every course life stops by the barred gate.",
   "compliance": "own play only, reward from the thinker's reviews of the agent's own frames (D031) and own sensed deaths, telemetry only in the evaluator, no restores, no placement, no human data; the thinker's milestones are its own prior written from the brief",
   "added": "2026-10-30"
+ },
+ "q4_c1_learn": {
+  "path": "runs/lab/Q4-C1/20261030-120852/learn/learner.pt",
+  "sha256": "32d1abfaee36d74bd0a51940dae1b03886476d350486bda335b07215f699d280",
+  "what": "Q4-C1's learn arm, final checkpoint (u167257): q4_parent continued 3 h with Terra's whole-life reviews as the judge (R240); couch/agent/squirrel.py and scripts/squirrel.py at the C1 launch commit; replay learner_replay.npz and judged/ beside it; Q4 names it C2's frozen parent",
+  "measured": "R240 (Q4-C1) last four frozen reads on seed 9001 (u162785-u166165): on the mountain above 1,600 0/192, course before a first death 180/192, castle 180/192; the final learner.pt itself is read by Q4-C2-reads on seeds 9001-9004",
+  "compliance": "own play only, reward from the thinker's reviews of the agent's own frames (D031) and own sensed deaths, telemetry only in the evaluator, no restores, no placement, no human data; the thinker's milestones are its own prior written from the brief",
+  "added": "2026-10-30"
  }
 }

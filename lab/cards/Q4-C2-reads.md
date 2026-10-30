@@ -17,6 +17,7 @@ max_hours: 1
 stop: a crashed read (the watcher retries once); otherwise all four reads
 arms:
   - name: frozen
+    baseline: q4_c1_learn
     what: C1's learn arm final checkpoint runs/lab/Q4-C1/20261030-120852/learn/learner.pt (u167257, sha256 32d1abfa...), read four times from power-on, 48 bodies x 6 game-minutes lock-step, plan 1, presses held at 0.75, on cuda:2 like every C1 read, seeds 9001, 9002, 9003 and 9004
 command: |
   P=/home/yezus/agent/runs/lab/Q4-C1/20261030-120852/learn/learner.pt
