@@ -5,9 +5,13 @@
   the trail, the rule took back 9.4). Terra rated that climb the best life in the course (58.8 vs hillside 38.4) and, inside a
   life, its ratings rise up the trail (35.5 at the barred gate -> 47.5 on the mountain path); levels drift across reviews, so only
   within-life rises carry it, and course-part reviews do not separate a brief trail-start touch from the hillside (R260).
-  **Proposed to the owner (waiting):** one part, the pay rule - pay Terra's own within-life rises (new highs only, F1's relabel and
-  records, traced R251) and charge a death -1.0 (D032), without forfeiting the life; then a run under an hour on dense per-life
-  numbers (trail-start reach, trail height, hillside time) against frozen and shuffled-rating controls, longer only if they rise.
+  **Run on the owner's go (R261 trace, R262 one hour, Q4-pay):** that pay rule alone - Terra's within-life rises, records, a death
+  -1.0 without forfeit - moved the frozen agent off the hillside in an hour (course time there 0.126 vs control 0.189, frozen
+  0.215; interval excludes 0) but not onto the trail (trail start 12/192 = frozen 12, control 7; no trend); deaths rose (36 vs 23);
+  learn's frozen reads climbed the spiral trail twice mid-run (2,795 and 2,864; control and frozen 0), not in the last four. The
+  hour's one training climb was paid most (8.3 -> 10.3), but climbs are 1 in 614 lives, so self-imitation (0.93 of the actor's
+  update) barely sees them. Recorded UP only for 51.4 of 52 body-hours; the frozen sample was complete. Next link: make a rare
+  climb count in learning (F1's frontier memory, choosing lives by within-life rise because levels drift, R260) - for the owner.
   Owner 10-31: the body plays in real time, the language model never makes actions; no long run without small-scale proof;
   no pointer revival (R085 is the record of Terra steering a body); R257 was a thin probe.
 - **The C2 case (queued).** The frontier is rare climbs that the thinker rates highest and the agent's own sense
