@@ -1,6 +1,15 @@
-# State (core, 2026-10-31 11:40): START HERE - this file, then result rows R267-R273
+# State (core, 2026-10-31 12:05): START HERE - this file, then result rows R267-R274
 
-- **Now: the upgraded learner is built, proven offline and traced live; the one-hour card Q4-up waits for the owner's go.**
+- **Owner 10-31 ~12:00: no hour-long run until the complete system is built and every part is proven to do its job, the hurt
+  sense included - read the weights and do model surgery as this session did.** Q4-up (lab/cards/Q4-up.md, checked) stays unrun.
+- **Hurt sense (in progress, session "Sense hits from the HUD health meter", local_10f561cf):** the owner's direction - a head inside
+  the network on the world model's full-frame state, taught by Terra, not a HUD crop reader (its crop work was reverted). R274: Terra
+  marks every second the game's health falls on full 1-fps frames (22/22, no false marks). Larger labelling pass:
+  runs/lab/Q4-hurt/labels1 (scripts/hurt.py, training bodies 0-23). Holes to close when pain becomes a negative reward: the 3-s
+  credit reads every negative reward as a death (cut = f | r < 0; carry the replay's dead flag instead) and relabel() erases every
+  non-death payment of a reviewed life (remove only positive ones). Proof before folding in: held-out detection vs telemetry,
+  surgery incl. anticipation on imagined states, and a credit_offline-style decision test against shuffled pain.
+- **Built and proven this session: the upgraded learner (offline R272, traced live R273).**
   The agent's actor barely learned which decisions work: trained 2,000 updates on its own replay, held-out decisions moved by a
   log-probability of -0.05 with no alignment to progress (R268's no-credit arm) - self-imitation of whole-life returns selects lives,
   not acts, which is why play looks like button mashing. The fix is a credit on each fresh decision: the progress sense's change over
@@ -48,8 +57,8 @@
 
 ## Known holes (next)
 
-1. Hits are not sensed (couch/configs/sm64.yaml health: ignore; the lives head never trained its health slot) - danger arrives
-   ~12 s late as a death; needed for the iron balls and every boss.
+1. Hits are not sensed yet - danger arrives ~12 s late as a death; iron balls kill the agent on the white slope (R274's sheet).
+   Being built as a Terra-taught head in the network (see Now); the HUD reader's health slot stays unused by the owner's direction.
 2. The critic cannot see the session's record (records pay is non-Markov to it); lives after a death are not relabelled.
 3. Imagination is wrong-signed at the frontier and its reward head silent (R247); the 3-s real-data credit now carries the acts.
 4. The map navigator modules (phi, prog, qout) are idle by design and still in the checkpoint.
