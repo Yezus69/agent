@@ -43,7 +43,7 @@ def group_of(src):
 
 
 def lives_set():
-    z = np.load(ROOT / LIVES / "frames.npz")
+    z = dict(np.load(ROOT / LIVES / "frames.npz"))
     meta = json.loads(str(z["meta"]))
     n = len(meta)
     rng = np.random.default_rng(1)
@@ -82,7 +82,7 @@ def lives_set():
 def fit_hud(a, out):
     items, info = lives_set()
     for fp, lp in HUD_SETS:
-        z = np.load(ROOT / fp)
+        z = dict(np.load(ROOT / fp))
         lab = json.load(open(ROOT / lp))
         for j, s in enumerate(z["src"]):
             r = lab.get(str(s))
