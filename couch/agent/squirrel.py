@@ -509,10 +509,11 @@ class Squirrel(nn.Module):
         self.register_buffer("a_std", torch.ones(()))
         self.register_buffer("dcent", torch.tensor(DCENT))
         self.register_buffer("pawr_sd", torch.zeros(()))
+        self.register_buffer("pot_n", torch.zeros((), dtype=torch.long))
         self.to(self.dev)
         self.make_opt()
         self.replay = Replay(cap, n, arrays) if learn else None
-        self.stores, self.keep, self.keep_share, self.keep_min, self.pawr, self.pawr_k = None, None, 0.0, 16, 0.0, 10
+        self.stores, self.keep, self.keep_share, self.keep_min, self.pawr, self.pawr_k, self.pawr_warm = None, None, 0.0, 16, 0.0, 10, 1000
         self.rng, self.arng = np.random.default_rng(seed), np.random.default_rng([seed, 99])
         self.gen = torch.Generator(device="cpu").manual_seed(seed)
         self.goal_f, self.depth, self.nav_stats = torch.zeros(0, F_, device=self.dev), np.zeros(n, int), {}
@@ -542,6 +543,7 @@ class Squirrel(nn.Module):
         self.outcome = mlp(self.feat, BINS, z["units"], zero=True).to(self.dev)
         self.pot = mlp(self.feat, BINS, z["units"], zero=True).to(self.dev)
         self.pawr_sd.zero_()
+        self.pot_n.zero_()
         self.ret_lo.zero_()
         self.ret_hi.zero_()
         self.a_std.fill_(1.0)
@@ -811,9 +813,10 @@ class Squirrel(nn.Module):
         A = y - vp[:, :n]
         mask = fresh[:, :n] & ~cut[:, 1:n + 1]
         mask[:, :BURN] = False
-        sd = A[mask].std() if mask.sum() > 1 else torch.ones((), device=self.dev)
+        mu = A[mask].mean() if mask.any() else torch.zeros((), device=self.dev)
+        sd = (A - mu)[mask].std() if mask.sum() > 1 else torch.ones((), device=self.dev)
         sd = torch.where(self.pawr_sd > 0, 0.99 * self.pawr_sd + 0.01 * sd, sd)
-        return y, (A / sd.clamp(min=1e-6)).clamp(-3.0, 3.0), mask, sd, A
+        return y, ((A - mu) / sd.clamp(min=1e-6)).clamp(-3.0, 3.0), mask, sd, A
 
     def imagined(self, batch, T):
         if len(batch) < 7 or not np.asarray(batch[6]).any():
@@ -983,8 +986,10 @@ class Squirrel(nn.Module):
             with self.amp():
                 lpot = self.twohot.loss(self.pot(feat[:, BURN:n]), y[:, BURN:]).mean()
             pot = {"pot_loss": float(lpot.detach()), "g_pot": float(self.step_opt("pot", lpot)), "pawr_rows": float(pmask.float().mean()), "pawr_sd": float(psd),
-                   "pawr_A_mean": float(A[pmask].mean()) if pmask.any() else 0.0}
-        ac = self.ac_step(feat.flatten(0, 1), gfeat.flatten(0, 1), gm.flatten(), log, real=(feat, torch.nan_to_num(G), ok, okA, did, v_slow) + ((padv, pmask) if pw is not None else (None, None)),
+                   "pawr_A_mean": float(A[pmask].mean()) if pmask.any() else 0.0, "pot_n": int(self.pot_n), "pawr_on": int(self.pot_n >= self.pawr_warm)}
+            self.pot_n += 1
+        on = pw is not None and int(self.pot_n) > self.pawr_warm
+        ac = self.ac_step(feat.flatten(0, 1), gfeat.flatten(0, 1), gm.flatten(), log, real=(feat, torch.nan_to_num(G), ok, okA, did, v_slow) + ((padv, pmask) if on else (None, None)),
                           trust=self.imagined(batch, T))
         with torch.no_grad():
             if pw is not None:
@@ -1096,7 +1101,7 @@ class Squirrel(nn.Module):
                 "rng": self.rng.bit_generator.state, "gen": self.gen.get_state(), "torch": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
                 "cfg": {"n": self.n, "shuffle": self.shuffle, "beta": self.beta, "ratio": self.ratio, "size": self.size, "B": self.B, "T": self.T, "Hz": self.Hz, "old": self.old,
                         "gamma": self.gamma, "lam": self.lam, "eta": self.eta, "warm": self.warm, "contrast": self.contrast_w, "goal_p": self.goal_p, "plan": self.plan,
-                        "plan_h": self.plan_h, "explore": self.explore, "kappa": self.kappa, "mc": self.mc, "sil": self.sil, "stick": self.stick, "lr": self.lr, "plan_q": self.plan_q, "plan_prior": self.plan_prior, "plan_m": self.plan_m, "nav": self.nav, "ps_delta": self.ps_delta, "imag_ps": self.imag_ps, "keep_share": self.keep_share, "pawr": self.pawr, "pawr_k": self.pawr_k, "cap": None if self.replay is None else self.replay.c * self.n},
+                        "plan_h": self.plan_h, "explore": self.explore, "kappa": self.kappa, "mc": self.mc, "sil": self.sil, "stick": self.stick, "lr": self.lr, "plan_q": self.plan_q, "plan_prior": self.plan_prior, "plan_m": self.plan_m, "nav": self.nav, "ps_delta": self.ps_delta, "imag_ps": self.imag_ps, "keep_share": self.keep_share, "pawr": self.pawr, "pawr_k": self.pawr_k, "pawr_warm": self.pawr_warm, "cap": None if self.replay is None else self.replay.c * self.n},
                 "replay_t": None if self.replay is None else self.replay.t, "goal_f": self.goal_f.cpu()}
 
     def save(self, path, replay=False):
@@ -1147,7 +1152,7 @@ def adapt(sd, ref):
     for k in ref:
         if k not in out:
             out[k] = ref[k]
-            legacy = legacy or not k.startswith(("phi.", "prog.", "qout.", "lam_map", "ps.", "pot.", "pawr_sd"))
+            legacy = legacy or not k.startswith(("phi.", "prog.", "qout.", "lam_map", "ps.", "pot.", "pawr_sd", "pot_n"))
     return out, legacy
 
 
@@ -1254,6 +1259,7 @@ def load(path, n, device="cuda", learn=True, replay=True, **kw):
     if path and Path(path).exists():
         agent.restore(path, replay=replay and learn and cfg.get("n") == n, opt=learn)
     agent.ps_delta, agent.imag_ps, agent.pawr, agent.pawr_k = float(cfg.get("ps_delta", 0.0)), float(cfg.get("imag_ps", 0.0)), float(cfg.get("pawr", 0.0)), int(cfg.get("pawr_k", 10))
+    agent.pawr_warm = int(cfg.get("pawr_warm", 1000))
     return agent
 
 

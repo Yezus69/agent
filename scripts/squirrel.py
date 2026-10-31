@@ -787,6 +787,8 @@ def wire(agent, a, run):
     agent.keep_share, agent.keep_min = float(a.mem_share), int(a.mem_min)
     if a.pawr is not None:
         agent.pawr, agent.pawr_k = float(a.pawr), int(a.pawr_k)
+    if a.pawr_warm is not None:
+        agent.pawr_warm = int(a.pawr_warm)
     if agent.pawr and not (a.pay == "records" and a.death_cost > 0 and not a.shuffle and 1 <= agent.pawr_k <= agent.T - 10):
         raise SystemExit("--pawr needs --pay records with --death-cost > 0 (it reads deaths as the replay's negative rewards), no --shuffle, and 1 <= --pawr-k <= T - 10")
     if a.mem_share > 0:
@@ -1184,6 +1186,7 @@ def main():
     ap.add_argument("--mem-best", type=int, default=0, help="1: the memory keeps personal bests only - a reviewed life enters when its thinker-rated peak beats every life admitted before, seeded with the single best life whose peak window is in the loaded replay (the control: random scores)")
     ap.add_argument("--pawr", type=float, default=None, help="weight of the actor's update on real decisions credited by how much more the progress sense rose over the next --pawr-k ticks than a baseline head (pot, regressed on that change) expects from the state - no bootstrap, so the potential cannot telescope away; deaths cost as in the replay (needs --pay records and --death-cost > 0); advantages scaled to unit variance and clipped at 3 (default: the checkpoint's, else 0 = off)")
     ap.add_argument("--pawr-k", type=int, default=10, help="ticks of the sense's change that credit a decision before the pot value takes over (10 = 1 s)")
+    ap.add_argument("--pawr-warm", type=int, default=None, help="learner updates in which the baseline head (pot) trains before the 1-s credit reaches the actor, so the credit starts at the baseline's fixed point, not its zero initialisation (default: the checkpoint's, else 1000)")
     ap.add_argument("--judge-model", default="gpt-6.1-terra")
     ap.add_argument("--judge-effort", default="medium")
     ap.add_argument("--judge-cap", type=int, default=80)

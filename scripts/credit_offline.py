@@ -132,6 +132,7 @@ def main():
     ap.add_argument("--run", required=True, help="the run whose replay the checkpoint saved (telemetry and row offset; evaluation only)")
     ap.add_argument("--arm", choices=("pawr", "base", "shuffled"), required=True)
     ap.add_argument("--pawr", type=float, default=0.2)
+    ap.add_argument("--warm", type=int, default=0, help="learner updates in which the baseline head trains before the credit reaches the actor")
     ap.add_argument("--updates", type=int, default=2000)
     ap.add_argument("--probe-every", type=int, default=1000)
     ap.add_argument("--held", default="24,25,26,27,28,29,30,31")
@@ -151,7 +152,7 @@ def main():
     held = [int(x) for x in a.held.split(",")]
     train = [i for i in range(rp.n) if i not in held]
     rp.sample = Bodies(rp, train)
-    agent.pawr, agent.pawr_k = (a.pawr if a.arm != "base" else 0.0), 10
+    agent.pawr, agent.pawr_k, agent.pawr_warm = (a.pawr if a.arm != "base" else 0.0), 10, a.warm
     if a.arm == "shuffled":
         agent.ps = TimeShuffled(agent.ps)
     picks = eval_set(rp, a.run, held, a.per, np.random.default_rng(1234))
@@ -166,7 +167,7 @@ def main():
     for u in range(1, a.updates + 1):
         st = agent.train_step(log=u % 50 == 0)
         if u % 50 == 0:
-            row = {"u": u, "min": round((time.time() - t0) / 60, 2)} | {k: round(float(st[k]), 5) for k in ("actor", "critic", "sil", "sil_w", "pawr", "pawr_rows", "pawr_sd", "pot_loss", "ent", "adv_abs", "g_actor", "rec", "rew") if k in st}
+            row = {"u": u, "min": round((time.time() - t0) / 60, 2)} | {k: round(float(st[k]), 5) for k in ("actor", "critic", "sil", "sil_w", "pawr", "pawr_rows", "pawr_sd", "pawr_A_mean", "pot_n", "pawr_on", "pot_loss", "ent", "adv_abs", "g_actor", "rec", "rew") if k in st}
             rows.append(row)
             print(json.dumps(row), flush=True)
         if u % a.probe_every == 0 or u == a.updates:
