@@ -71,9 +71,12 @@ class Rep:
         runs = np.split(k, np.flatnonzero(np.diff(k) != 1) + 1)
         return np.concatenate([np.fromfile(path, dt, len(s) * row, offset=off + int(s[0]) * row).reshape(len(s), *shape[1:]) for s in runs])
 
-    def batch(self, rng, B, T):
+    def batch(self, rng, B, T, starts=None):
         lo = max(0, self.t - self.c)
         s, e = rng.integers(lo, self.t - T + 1, B), rng.integers(0, self.n, B)[:, None]
+        if starts is not None:
+            pick = starts[rng.integers(len(starts), size=B)]
+            s, e = pick[:, 0], pick[:, 1][:, None]
         rows = s[:, None] + np.arange(T)
         k = rows % self.c
         return self.x[k, e], self.s["a"][k, e], self.s["r"][k, e], self.s["f"][k, e], np.where(rows < self.t - MC_H, self.s["G"][k, e], np.nan).astype(np.float32), self.s["h"][k, e]
@@ -863,6 +866,7 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--burn", type=int, default=300)
     ap.add_argument("--sheet", default="")
+    ap.add_argument("--batch-rows", default="", help="a .npy of (replay row, body) sequence starts for the gradient batch, e.g. chosen by evaluation-only zone; default random rows")
     a = ap.parse_args()
     t0, T = time.time(), {}
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
@@ -885,7 +889,7 @@ def main():
     res["weights"] = weights(ag, prev)
     del prev
     T["weights"] = time.time() - t0
-    batch = rep.batch(np.random.default_rng(a.seed), ag.B, ag.T)
+    batch = rep.batch(np.random.default_rng(a.seed), ag.B, ag.T, np.load(a.batch_rows) if a.batch_rows else None)
     res["batch"] = {"B": ag.B, "T": ag.T, "r_pos": int((batch[2] > 0).sum()), "r_neg": int((batch[2] < 0).sum()), "first": int(batch[3].sum()), "G_finite": int(np.isfinite(batch[4]).sum()), "held": int(batch[5].sum())}
     res["activations"], res["rssm"] = activations(ag, batch[0], batch[1], batch[3])
     T["activations"] = time.time() - t0
