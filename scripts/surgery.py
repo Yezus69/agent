@@ -26,7 +26,7 @@ GROUPS = {"wm": ("enc", "rssm", "dec", "rew", "reach"), "actor": ("actor",), "cr
 TERMS = {"wm": ("rec", "rew", "dyn", "rep", "contrast", "reach"), "ens": ("ens",), "actor": ("actor_ext", "actor_int", "actor_goal", "actor_ent", "sil", "actor_pawr"), "pot": ("pot",),
          "critic": ("critic_ext_ret", "critic_ext_slow", "critic_int_ret", "critic_int_slow", "critic_goal_ret", "critic_goal_slow", "critic_mc", "outcome_mc"), "ps": ("ps_huber", "ps_bt", "ps_l2")}
 CLIP = {"wm": 1000.0, "actor": 100.0, "critic": 100.0, "ens": 100.0, "map": 100.0, "ps": 100.0, "pot": 100.0}
-HEADS = ("ps", "v_ext", "v_int", "v_goal", "v_slow", "outcome", "rew", "ent", "disag")
+HEADS = ("ps", "v_ext", "v_int", "v_goal", "v_slow", "outcome", "rew", "ent", "disag", "pot")
 OFFS = np.arange(-300, 51, 5)
 LAGS = (1, 10, 50, 150, 300)
 PAIRS = (("climb", "foot"), ("slope", "foot"), ("foot", "base"), ("foot", "course_low"), ("base", "course_low"), ("course_low", "grounds"), ("grounds", "castle"))
@@ -195,7 +195,7 @@ def heads(ag, feat, a_next=None):
     with ag.amp():
         v = ag.values(ag.critic, feat, g0, m0)
         out = {"ps": ag.ps(feat).float().squeeze(-1), "v_ext": v[0], "v_int": v[1], "v_goal": v[2], "v_slow": ag.values(ag.slow, feat, g0, m0)[0],
-               "outcome": ag.twohot.mean(ag.outcome(feat)), "rew": ag.twohot.mean(ag.rew(feat))}
+               "outcome": ag.twohot.mean(ag.outcome(feat)), "rew": ag.twohot.mean(ag.rew(feat)), "pot": ag.twohot.mean(ag.pot(feat))}
         p, b = policy(ag.actor(feat, g0, m0))
         out["ent"] = -(p * p.log()).sum(-1)
         out["disag"] = ag.ens.disag(torch.cat([feat, onehot(a_next)], -1)) / ag.int_m.clamp(min=1e-8) if a_next is not None else torch.full((len(feat),), float("nan"), device=ag.dev)

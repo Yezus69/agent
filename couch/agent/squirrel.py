@@ -806,7 +806,7 @@ class Squirrel(nn.Module):
             c = cut[:, k:k + n].float()
             acc = acc + live * disc * (ev[:, k:k + n] + (1.0 - c) * rp[:, k:k + n])
             live, disc = live * (1.0 - c), disc * self.gamma
-        y = acc + live * disc * vp[:, K:K + n]
+        y = acc
         A = y - vp[:, :n]
         mask = fresh[:, :n] & ~cut[:, 1:n + 1]
         mask[:, :BURN] = False
