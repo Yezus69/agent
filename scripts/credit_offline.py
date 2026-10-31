@@ -49,7 +49,7 @@ class Bodies:
         e = self.bodies[rng.integers(len(self.bodies), size=B)][:, None]
         rows = s[:, None] + np.arange(T)
         k = rows % rp.c
-        return rp.x[k, e], rp.a[k, e], rp.r[k, e], rp.f[k, e], np.where(rows < t - MC_H, rp.G[k, e], np.nan).astype(np.float32), rp.h[k, e]
+        return rp.x[k, e], rp.a[k, e], rp.r[k, e], rp.f[k, e], np.where(rows < t - MC_H, rp.G[k, e], np.nan).astype(np.float32), rp.h[k, e], rp.dead[k, e]
 
 
 class TimeShuffled(torch.nn.Module):

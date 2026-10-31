@@ -79,7 +79,8 @@ class Rep:
             s, e = pick[:, 0], pick[:, 1][:, None]
         rows = s[:, None] + np.arange(T)
         k = rows % self.c
-        return self.x[k, e], self.s["a"][k, e], self.s["r"][k, e], self.s["f"][k, e], np.where(rows < self.t - MC_H, self.s["G"][k, e], np.nan).astype(np.float32), self.s["h"][k, e]
+        return (self.x[k, e], self.s["a"][k, e], self.s["r"][k, e], self.s["f"][k, e], np.where(rows < self.t - MC_H, self.s["G"][k, e], np.nan).astype(np.float32), self.s["h"][k, e],
+                self.s["dead"][k, e])
 
 
 def zones_of(run):
@@ -461,7 +462,7 @@ def dot(u, v, den=None):
 def gradients(ag, batch, opt, pl, seed):
     torch.manual_seed(seed)
     dev = ag.dev
-    x, a, r, f, G, held = batch
+    x, a, r, f, G, held, dead = batch
     fresh = ~torch.as_tensor(held, device=dev)[:, 1:]
     did = torch.as_tensor(a, device=dev)[:, 1:].float()
     X, A = torch.as_tensor(x, device=dev), onehot(torch.as_tensor(a, device=dev))
@@ -490,7 +491,7 @@ def gradients(ag, batch, opt, pl, seed):
         v_slow = ag.values(ag.slow, feat, torch.zeros_like(feat), torch.zeros(B, T, device=dev))[0].float()
     okA = ~Fl[:, 1:]
     okA[:, :BURN] = False
-    pw = ag.pawr_targets(feat, Rw, Fl, fresh)
+    pw = ag.pawr_targets(feat, Rw, Fl, fresh, torch.as_tensor(dead, device=dev, dtype=torch.bool))
     if pw is not None:
         with ag.amp():
             terms["pot"] = ag.twohot.loss(ag.pot(feat[:, BURN:pw[0].shape[1]]), pw[0][:, BURN:]).mean()

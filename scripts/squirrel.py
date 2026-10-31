@@ -28,7 +28,7 @@ from couch.agent.judge import (
     rubric_prompt,
     sheet,
 )
-from couch.agent.squirrel import NB, SCENE_C, STICK, Judged, Stores, load, onehot, policy
+from couch.agent.squirrel import NB, SCENE_C, STICK, Judged, Pain, Stores, load, onehot, policy
 
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
 LIVES = "/home/yezus/agent/runs/lab/Q2-C0b-lives/20261025-222753/lives_head.pt"
@@ -236,11 +236,44 @@ class Progress:
         return out | {"life_paid_mean": round(float(self.life.mean()), 4), "p_mean": round(float(np.nanmean(self.sm)), 4) if np.isfinite(self.sm).any() else None}
 
 
+class Hurt:
+    def __init__(self, agent, n, w):
+        self.ag, self.w, self.sense = agent, float(w), Pain(n)
+        self.acc = self.fresh()
+
+    @staticmethod
+    def fresh():
+        return {"events": 0, "units": 0, "late": 0, "heals": 0}
+
+    def step(self, row, first, dark):
+        lost, up = self.sense.step(*self.ag.sensed, first, dark)
+        for i in np.flatnonzero(lost):
+            ok = self.ag.replay.reward(row, int(i), -self.w * float(lost[i]), death=False, pain=True)
+            self.acc["late"] += int(not ok)
+        self.acc["events"] += int((lost > 0).sum())
+        self.acc["units"] += int(lost.sum())
+        self.acc["heals"] += int(up.sum())
+
+    def report(self):
+        out, self.acc = dict(self.acc), self.fresh()
+        return out
+
+
+def use_health(agent, path):
+    s = torch.load(path, map_location=agent.dev, weights_only=False)
+    agent.health.load_state_dict(s["health"])
+    agent.health_ok.fill_(True)
+    return s.get("meta", {})
+
+
 def repay(rp, median, theta, cost, note=0.1):
     lo, t = max(0, rp.t - rp.c), rp.t
     k = np.arange(lo, t) % rp.c
-    r, f, dead = rp.r[k].copy(), rp.f[k].copy(), rp.dead[k].copy()
+    pain = rp.pain[k].copy()
+    r, f, dead = rp.r[k] - pain, rp.f[k].copy(), rp.dead[k].copy()
     rp.clear_rewards()
+    for j, i in np.argwhere(pain != 0):
+        rp.reward(lo + int(j), int(i), float(pain[j, i]), death=False, pain=True)
     n = rp.n
     lvl, life, ref, pos, ring = np.zeros(n), np.zeros(n), np.full(n, np.nan), np.zeros(n, int), np.full((median, n), np.nan)
     out = {"rows": len(k), "writes": 0, "deaths": 0, "paid_pos": 0.0, "paid_neg": 0.0, "old_paid_pos": float(r[(r > 0) & ~dead].sum()), "old_paid_neg": float(r[(r < 0) & ~dead].sum())}
@@ -272,8 +305,11 @@ def repay(rp, median, theta, cost, note=0.1):
 def repay_records(rp, theta, cost, note=0.1):
     lo, t = max(0, rp.t - rp.c), rp.t
     k = np.arange(lo, t) % rp.c
-    r, f, dead = rp.r[k].copy(), rp.f[k].copy(), rp.dead[k].copy()
+    pain = rp.pain[k].copy()
+    r, f, dead = rp.r[k] - pain, rp.f[k].copy(), rp.dead[k].copy()
     rp.clear_rewards()
+    for j, i in np.argwhere(pain != 0):
+        rp.reward(lo + int(j), int(i), float(pain[j, i]), death=False, pain=True)
     n = rp.n
     lvl, top = np.zeros(n), np.zeros(n)
     out = {"rows": len(k), "writes": 0, "deaths": 0, "paid": 0.0, "old_paid_pos": float(r[(r > 0) & ~dead].sum()), "old_paid_neg": float(r[(r < 0) & ~dead].sum())}
@@ -303,7 +339,7 @@ def relabel(rp, i, lo, hi, rows, vals, theta=0.1, scale=5.0, note=0.1):
         return None
     s = np.arange(lo, hi + 1)
     sl = s % rp.c
-    old = rp.r[sl, i].copy()
+    old = rp.r[sl, i] - rp.pain[sl, i]
     dead = rp.dead[sl, i].copy()
     for j in np.flatnonzero((old != 0) & ~dead):
         rp.reward(int(s[j]), i, -float(old[j]), death=False, note=np.inf)
@@ -633,6 +669,8 @@ def learner(cfg, src, arrays):
     run = Path(a.run)
     agent = load(src, a.envs, dev, learn=True, replay=False, arrays=arrays, **knobs(a))
     wire(agent, a, run)
+    if getattr(a, "health", ""):
+        use_health(agent, a.health)
     if a.old > 0:
         agent.stores = Stores(stores_of(a), Path(a.labels or run.parent / "labels"), log=lambda s: open(run / "stores.jsonl", "a").write(s + "\n"), focus=a.focus, blind=bool(a.shuffle), seed=a.seed)
         if agent.shuffle:
@@ -753,7 +791,7 @@ def offline(agent, run, updates, log_every=200, every=2000, keep=False):
 
 
 def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None, marks=(), log_every=60.0, rt=False, keep_min=0.0, pub=None, capture=None, progress=None, thinker=None,
-         trace_min=0.25):
+         trace_min=0.25, pain=None):
     run = Path(run)
     t = agent.steps
     off = (agent.replay.t - agent.steps) if agent.learn else 0
@@ -788,6 +826,8 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
                 fh.write(json.dumps({"kind": "fade", "tick": int(t), "reward": v} | {k: (v_ if not isinstance(v_, np.generic) else v_.item()) for k, v_ in e.items()}) + "\n")
         agent.depth[np.asarray(first, bool)] = 0
         row = agent.observe(tok, np.zeros(n, np.float32), first)
+        if pain is not None:
+            pain.step(row, first, dark)
         if progress is not None:
             d, pnow = progress.step(row, first, dark, t)
             if thinker is not None:
@@ -851,6 +891,8 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
             row |= {k: round(v, 4) for k, v in (agent.plan_stats | agent.nav_stats).items()} | {"depth_mean": round(float(agent.depth.mean()), 3)}
             if progress is not None:
                 row["progress"] = progress.report() | ({"judge": dict(thinker.stats) | ({"s2": thinker.s2.stats()})} if thinker is not None else {})
+            if pain is not None:
+                row["pain"] = pain.report()
             if agent.learn and agent.online and pub is None:
                 row |= {k: round(v, 5) for k, v in agent.stats.items()} | {"action_effect_kl": effect(agent)}
             with open(run / "log.jsonl", "a") as fh:
@@ -956,6 +998,8 @@ def main():
     ap.add_argument("--pawr", type=float, default=None, help="weight of the actor's update on real decisions credited by how much more the progress sense rose over the next --pawr-k ticks than a baseline head (pot, regressed on that change) expects from the state - no bootstrap, so the potential cannot telescope away; deaths cost as in the replay (needs --pay records and --death-cost > 0); advantages scaled to unit variance and clipped at 3 (default: the checkpoint's, else 0 = off)")
     ap.add_argument("--pawr-k", type=int, default=10, help="ticks of the sense's change that credit a decision before the pot value takes over (10 = 1 s)")
     ap.add_argument("--pawr-warm", type=int, default=None, help="learner updates in which the baseline head (pot) trains before the 1-s credit reaches the actor, so the credit starts at the baseline's fixed point, not its zero initialisation (default: the checkpoint's, else 1000)")
+    ap.add_argument("--health", default="", help="a fitted health sense (scripts/hurt.py fit): a head that reads the health display's units from the frame's own tokens")
+    ap.add_argument("--pain", type=float, default=0.0, help="each sensed loss of health writes minus this x --death-cost x (units lost / the display's full units): with 1, losing the whole display costs one death; 0 = off")
     ap.add_argument("--judge-model", default="gpt-6.1-terra")
     ap.add_argument("--judge-effort", default="medium")
     ap.add_argument("--judge-cap", type=int, default=80)
@@ -977,6 +1021,10 @@ def main():
     agent = load(src, a.envs, dev, learn=not a.frozen, replay=bool(a.load_replay), **knobs(a))
     if not a.frozen:
         wire(agent, a, run)
+    if a.health:
+        use_health(agent, a.health)
+    if a.pain and not (bool(agent.health_ok) and a.death_cost > 0 and not a.frozen):
+        raise SystemExit("--pain needs a fitted health sense (--health, or a checkpoint that carries one), --death-cost > 0 and a learning run")
     if a.init and not src:
         sd = torch.load(a.init, map_location=dev, weights_only=False)["model"]
         own_sd = agent.state_dict()
@@ -1064,8 +1112,9 @@ def main():
             else:
                 s2 = S2(model=a.judge_model, effort=a.judge_effort, log=run / "s2.jsonl", max_weekly=a.judge_cap)
                 thinker = Thinker(run, agent, a.envs, a.judge_every, a.judge_pairs, s2, prompt(brief, a.judge_star, 3), seed=a.seed, prog=prog)
+        pain = Hurt(agent, a.envs, a.pain * a.death_cost / agent.health.units) if a.pain else None
         t = loop(env, agent, Senses(a.envs, dev), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt), keep_min=a.keep_min, log_every=a.log_every, pub=pub, capture=capture,
-                 progress=prog, thinker=thinker)
+                 progress=prog, thinker=thinker, pain=pain)
     finally:
         if pub is not None:
             (run / "STOP_LEARN").touch()

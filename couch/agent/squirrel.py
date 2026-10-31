@@ -168,6 +168,41 @@ class Ensemble(nn.Module):
         return torch.cat([self(x[i:i + chunk]).float().var(0).mean(-1) for i in range(0, len(x), chunk)]).reshape(s)
 
 
+class Health(nn.Module):
+    def __init__(self, units=8):
+        super().__init__()
+        self.units = units
+        self.net = nn.Sequential(nn.Conv2d(K, 32, 1), nn.SiLU(), nn.Conv2d(32, 32, 3, 1, 1), nn.SiLU(), nn.Flatten(), nn.Linear(GRID[0] * GRID[1] * 32, 128), nn.LayerNorm(128), nn.SiLU(),
+                                 nn.Linear(128, units + 2))
+
+    def forward(self, x):
+        return self.net(tokens(x).reshape(-1, *GRID, K).permute(0, 3, 1, 2)).reshape(*x.shape[:-3], self.units + 2)
+
+    @torch.no_grad()
+    def read(self, x):
+        p = self.forward(x).float().softmax(-1)
+        return p[..., :-1].argmax(-1), p[..., -1]
+
+
+class Pain:
+    def __init__(self, n, hold=3, unknown=0.5):
+        self.hold, self.unknown = hold, unknown
+        self.ring, self.ref = np.full((hold, n), -1, np.int16), np.full(n, -1, np.int16)
+
+    def step(self, lv, unk, first, dark):
+        first = np.asarray(first, bool)
+        self.ring[:, first], self.ref[first] = -1, -1
+        self.ring = np.roll(self.ring, 1, 0)
+        self.ring[0] = np.where(np.asarray(dark, bool) | (np.asarray(unk) >= self.unknown), -1, lv)
+        lvl = self.ring[0]
+        stable = (self.ring == lvl).all(0) & (lvl >= 0)
+        self.ref = np.where(stable & (self.ref < 0), lvl, self.ref).astype(np.int16)
+        drop, up = stable & (lvl < self.ref), stable & (lvl > self.ref)
+        lost = np.where(drop, self.ref - lvl, 0).astype(np.int16)
+        self.ref = np.where(drop | up, lvl, self.ref).astype(np.int16)
+        return lost, up
+
+
 class Head(nn.Module):
     def __init__(self, feat, out, units, zero=False):
         super().__init__()
@@ -229,7 +264,8 @@ def dclass(k):
     return torch.where(k <= 0, torch.zeros_like(k), (torch.floor(torch.log2(k.clamp(min=1).float())).long() + 1).clamp(max=len(DCENT) - 1))
 
 
-SPEC = {"x": ((GRID[0], GRID[1], K), torch.int8), "a": ((1 + NB,), torch.uint8), "r": ((), torch.float32), "f": ((), torch.bool), "G": ((), torch.float32), "dead": ((), torch.bool), "h": ((), torch.bool)}
+SPEC = {"x": ((GRID[0], GRID[1], K), torch.int8), "a": ((1 + NB,), torch.uint8), "r": ((), torch.float32), "f": ((), torch.bool), "G": ((), torch.float32), "dead": ((), torch.bool), "h": ((), torch.bool),
+        "pain": ((), torch.float32)}
 
 
 class Replay:
@@ -268,19 +304,21 @@ class Replay:
 
     def add(self, x, a, r, f, h=False):
         k = self.t % self.c
-        self.x[k], self.a[k], self.r[k], self.f[k], self.G[k], self.dead[k], self.h[k] = x, a, 0.0, f, 0.0, False, h
+        self.x[k], self.a[k], self.r[k], self.f[k], self.G[k], self.dead[k], self.h[k], self.pain[k] = x, a, 0.0, f, 0.0, False, h, 0.0
         self.t += 1
         for i in np.flatnonzero(np.asarray(r) != 0):
             self.reward(self.t - 1, int(i), float(np.asarray(r)[i]))
         return self.t - 1
 
-    def reward(self, row, i, v, death=None, note=0.0):
+    def reward(self, row, i, v, death=None, note=0.0, pain=False):
         t, lo = self.t, max(0, self.t - self.c)
         if not (lo <= row < t):
             return False
-        s, death = row % self.c, v < 0 if death is None else death
+        s, death = row % self.c, (v < 0 and not pain) if death is None else death
         c0 = v - (GAMMA * self.G[s, i] if death and not self.dead[s, i] else 0.0)
         self.r[s, i] += v
+        if pain:
+            self.pain[s, i] += v
         if death:
             self.dead[s, i] = True
         if death or abs(v) >= note:
@@ -297,7 +335,7 @@ class Replay:
         return True
 
     def clear_rewards(self):
-        self.r[:], self.G[:], self.meta[1] = 0.0, 0.0, 0
+        self.r[:], self.G[:], self.pain[:], self.meta[1] = 0.0, 0.0, 0.0, 0
 
     def window(self, row, i, T=WIN):
         if not (max(0, self.t - self.c) <= row - T + 1 and row < self.t):
@@ -323,10 +361,10 @@ class Replay:
         e = e[:, None]
         rows = s[:, None] + np.arange(T)
         k = rows % self.c
-        return self.x[k, e], self.a[k, e], self.r[k, e], self.f[k, e], np.where(rows < t - MC_H, self.G[k, e], np.nan).astype(np.float32), self.h[k, e]
+        return self.x[k, e], self.a[k, e], self.r[k, e], self.f[k, e], np.where(rows < t - MC_H, self.G[k, e], np.nan).astype(np.float32), self.h[k, e], self.dead[k, e]
 
     def save(self, path):
-        np.savez(path, x=self.x, a=self.a, r=self.r, f=self.f, G=self.G, dead=self.dead, h=self.h, t=self.t)
+        np.savez(path, x=self.x, a=self.a, r=self.r, f=self.f, G=self.G, dead=self.dead, h=self.h, pain=self.pain, t=self.t)
 
     def load(self, path):
         with np.load(path) as z:
@@ -336,11 +374,12 @@ class Replay:
             self.t = int(z["t"])
             self.dead[:] = z["dead"] if "dead" in z else self.r < 0
             self.h[:] = z["h"] if "h" in z else False
+            self.pain[:] = z["pain"] if "pain" in z else 0.0
             if "G" in z:
                 self.G[:] = z["G"]
             else:
                 k = np.arange(max(0, self.t - self.c), self.t) % self.c
-                self.G[k] = np.nan_to_num(mc_returns(self.r[k], self.f[k], tail=0))
+                self.G[k] = np.nan_to_num(mc_returns(self.r[k], self.f[k], tail=0, dead=self.dead[k]))
 
 
 def label(store, cache=None):
@@ -438,7 +477,7 @@ class Stores:
         it, out = self.items[j], np.empty((T, *GRID, K), np.int8)
         for k in range(T):
             out[k] = np.frombuffer(os.pread(it["fd"], self.ROW, ((s + k) * it["n"] + i) * self.ROW), np.int8).reshape(*GRID, K)
-        return out, it["prev"][s:s + T, i], it["r"][s:s + T, i], it["first"][s:s + T, i], it["G"][s:s + T, i], np.zeros(T, bool)
+        return out, it["prev"][s:s + T, i], it["r"][s:s + T, i], it["first"][s:s + T, i], it["G"][s:s + T, i], np.zeros(T, bool), it["r"][s:s + T, i] < 0
 
     def pick(self, rng, T, held=False, focus=None, back=None):
         focus = self.focus if focus is None else focus
@@ -470,7 +509,7 @@ class Stores:
             rows = [self.q.get() for _ in range(B)]
         else:
             rows = [self.seq(*self.pick(rng, T, held, focus), T) for _ in range(B)]
-        return tuple(np.stack([r[j] for r in rows]) for j in range(6))
+        return tuple(np.stack([r[j] for r in rows]) for j in range(7))
 
 
 class Squirrel(nn.Module):
@@ -511,8 +550,8 @@ class Squirrel(nn.Module):
         self.register_buffer("pawr_sd", torch.zeros(()))
         self.register_buffer("pot_n", torch.zeros((), dtype=torch.long))
         with torch.random.fork_rng(devices=[]):
-            self.hurt = mlp(F_, 1, z["units"] // 4, zero=True)
-        self.hurt_w, self.hurt_src, self.hurt_detach, self.hurt_B = 0.0, None, False, 32
+            self.health = Health()
+        self.register_buffer("health_ok", torch.zeros((), dtype=torch.bool))
         self.to(self.dev)
         self.make_opt()
         self.replay = Replay(cap, n, arrays) if learn else None
@@ -521,18 +560,19 @@ class Squirrel(nn.Module):
         self.gen = torch.Generator(device="cpu").manual_seed(seed)
         self.goal_f, self.depth, self.nav_stats = torch.zeros(0, F_, device=self.dev), np.zeros(n, int), {}
         self.steps, self.updates, self.online, self.stats, self.plan_stats, self.ps_delta, self.imag_ps = 0, 0, 0, {}, {}, 0.0, 0.0
+        self.sensed = None
         self.reset()
 
     def make_opt(self):
         wm = [p for m in (self.enc, self.rssm, self.dec, self.rew, self.reach) for p in m.parameters()]
         self.groups = {"wm": wm, "actor": list(self.actor.parameters()), "critic": list(self.critic.parameters()) + list(self.outcome.parameters()), "ens": list(self.ens.parameters()),
                        "map": list(self.phi.parameters()) + list(self.prog.parameters()) + list(self.qout.parameters()), "ps": list(self.ps.parameters()),
-                       "pot": list(self.pot.parameters()), "hurt": list(self.hurt.parameters())}
+                       "pot": list(self.pot.parameters())}
         self.opt = {"wm": torch.optim.Adam(wm, 1e-4, eps=1e-8), "actor": torch.optim.Adam(self.groups["actor"], self.lr, eps=1e-5),
                     "critic": torch.optim.Adam(self.groups["critic"], self.lr, eps=1e-5), "ens": torch.optim.Adam(self.groups["ens"], 1e-4, eps=1e-8),
                     "map": torch.optim.Adam(self.groups["map"], 3e-4, eps=1e-5), "ps": torch.optim.AdamW(self.groups["ps"], 3e-4, eps=1e-5, weight_decay=0.05),
-                    "pot": torch.optim.Adam(self.groups["pot"], self.lr, eps=1e-5), "hurt": torch.optim.AdamW(self.groups["hurt"], 3e-4, eps=1e-5, weight_decay=0.05)}
-        self.clip = {"wm": 1000.0, "actor": 100.0, "critic": 100.0, "ens": 100.0, "map": 100.0, "ps": 100.0, "pot": 100.0, "hurt": 100.0}
+                    "pot": torch.optim.Adam(self.groups["pot"], self.lr, eps=1e-5)}
+        self.clip = {"wm": 1000.0, "actor": 100.0, "critic": 100.0, "ens": 100.0, "map": 100.0, "ps": 100.0, "pot": 100.0}
 
     def fresh_heads(self, seed=0):
         torch.manual_seed(seed)
@@ -639,9 +679,13 @@ class Squirrel(nn.Module):
         row = self.replay.add(x.cpu().numpy() if torch.is_tensor(x) else x, self.prev, np.asarray(r, np.float32), first, self.held) if self.learn else None
         m = torch.as_tensor(~first, device=self.dev, dtype=torch.float32)[:, None]
         a = onehot(torch.as_tensor(self.prev, device=self.dev)) * m
+        xt = torch.as_tensor(x, device=self.dev)
         with self.amp():
             h = self.rssm.step(self.h * m, self.z * m, a)
-            self.z = self.rssm.sample(self.rssm.post(h, self.enc(torch.as_tensor(x, device=self.dev))))
+            self.z = self.rssm.sample(self.rssm.post(h, self.enc(xt)))
+            if self.health_ok:
+                lv, unk = self.health.read(xt)
+                self.sensed = (lv.cpu().numpy(), unk.cpu().numpy())
         self.h = h
         self.steps += 1
         return row
@@ -771,7 +815,7 @@ class Squirrel(nn.Module):
         want = self.replay.t * self.n * self.ratio / (self.B * self.T * fresh)
         return max(0, int(want) - self.online)
 
-    def pawr_targets(self, feat, r, f, fresh):
+    def pawr_targets(self, feat, r, f, fresh, dead):
         B, T = f.shape
         K, n = self.pawr_k, T - self.pawr_k
         if not self.pawr or n <= BURN + 1:
@@ -779,7 +823,7 @@ class Squirrel(nn.Module):
         with torch.no_grad(), self.amp():
             phi = self.ps(feat).float().squeeze(-1)
             vp = self.twohot.mean(self.pot(feat)).float()
-        cut, ev = f | (r < 0), r.clamp(max=0.0)
+        cut, ev = f | dead, r.clamp(max=0.0)
         rp = torch.zeros_like(phi)
         rp[:, 1:] = self.gamma * phi[:, 1:] - phi[:, :-1]
         acc, live, disc = torch.zeros(B, n, device=self.dev), torch.ones(B, n, device=self.dev), 1.0
@@ -806,8 +850,8 @@ class Squirrel(nn.Module):
         return tuple(np.concatenate([x, y]) for x, y in zip(a, b))
 
     @staticmethod
-    def window_returns(r, f, tail=8):
-        G = mc_returns(np.asarray(r, np.float32).T, np.asarray(f, bool).T, tail=0).T.copy()
+    def window_returns(r, f, dead=None, tail=8):
+        G = mc_returns(np.asarray(r, np.float32).T, np.asarray(f, bool).T, tail=0, dead=None if dead is None else np.asarray(dead, bool).T).T.copy()
         G[:, -tail:] = np.nan
         return G
 
@@ -821,20 +865,6 @@ class Squirrel(nn.Module):
             self.opt[k].step()
         self.opt[name].step()
         return g
-
-    def hurt_value(self, f):
-        with self.amp():
-            return torch.sigmoid(self.hurt(f).float().squeeze(-1))
-
-    def hurt_loss(self, batch):
-        x, a, f, y = (torch.as_tensor(v, device=self.dev) for v in batch)
-        with torch.set_grad_enabled(not self.hurt_detach):
-            h, z, _, _ = self.observe_seq(x, onehot(a), f.bool())
-        logit = self.hurt(torch.cat([h[:, -1], z[:, -1]], -1)).float().squeeze(-1)
-        y = y.float()
-        p = torch.sigmoid(logit.detach())
-        return F.binary_cross_entropy_with_logits(logit, y), {"hurt_acc": float(((p > 0.5) == (y > 0.5)).float().mean()), "hurt_pos": float(y.mean()),
-                                                              "hurt_p_pos": float(p[y > 0.5].mean()) if (y > 0.5).any() else 0.0, "hurt_p_neg": float(p[y < 0.5].mean()) if (y < 0.5).any() else 0.0}
 
     def observe_seq(self, x, a, f):
         B, T = f.shape
@@ -924,8 +954,10 @@ class Squirrel(nn.Module):
     def train_step(self, batch=None, log=True):
         batch = batch if batch is not None else self.batch()
         x, a, r, f = batch[:4]
-        G = batch[4] if len(batch) > 4 else self.window_returns(r, f)
+        dead_np = batch[6] if len(batch) > 6 else np.asarray(r) < 0
+        G = batch[4] if len(batch) > 4 else self.window_returns(r, f, dead_np)
         fresh = ~torch.as_tensor(batch[5] if len(batch) > 5 else np.zeros_like(f), device=self.dev)[:, 1:]
+        dead = torch.as_tensor(dead_np, device=self.dev, dtype=torch.bool)
         did = torch.as_tensor(a, device=self.dev)[:, 1:].float()
         x = torch.as_tensor(x, device=self.dev)
         a = onehot(torch.as_tensor(a, device=self.dev))
@@ -944,12 +976,7 @@ class Squirrel(nn.Module):
             con, con_acc = self.contrast(h, z, post, a, f) if self.contrast_w else (torch.zeros((), device=self.dev), 0.0)
             rch, rch_acc = self.reach_loss(feat.detach().float(), f)
             wm = (rec + rew + 0.5 * dyn.clamp(min=1.0) + 0.1 * rep.clamp(min=1.0)).mean() + self.contrast_w * con + rch
-            hs = {}
-            if self.hurt_w > 0 and self.hurt_src is not None:
-                lh, hs = self.hurt_loss(self.hurt_src.sample(self.rng, self.hurt_B))
-                hs["hurt"] = float(lh.detach())
-                wm = wm + self.hurt_w * lh
-        g_wm = self.step_opt("wm", wm, *(("hurt",) if hs else ()))
+        g_wm = self.step_opt("wm", wm)
         feat = feat.detach().float()
         ok = ~f[:, 1:]
         with self.amp():
@@ -968,7 +995,7 @@ class Squirrel(nn.Module):
         okA = ~f[:, 1:]
         okA[:, :BURN] = False
         okA = okA & fresh
-        pw, pot = self.pawr_targets(feat, r, f, fresh), {}
+        pw, pot = self.pawr_targets(feat, r, f, fresh, dead), {}
         if pw is not None:
             y, padv, pmask, psd, A = pw
             n = y.shape[1]
@@ -993,7 +1020,7 @@ class Squirrel(nn.Module):
                           "contrast": float(con.detach()), "contrast_acc": con_acc, "reach": float(rch.detach()), "reach_acc": rch_acc,
                           "g_wm": float(g_wm), "g_ens": float(g_ens), "r_batch_sum": float(r.sum()), "r_pos": int((r > 0).sum()), "r_neg": int((r < 0).sum()),
                           "G_rows": int(ok.sum()), "G_mean": float(G[ok].mean()) if ok.any() else 0.0, "G_max": float(G[ok].max()) if ok.any() else 0.0,
-                          "V_real": float(v_slow[ok].mean()) if ok.any() else 0.0, **ac, **mp, **pot, **hs}
+                          "V_real": float(v_slow[ok].mean()) if ok.any() else 0.0, "r_pain": float(r[~dead].clamp(max=0.0).sum()), **ac, **mp, **pot}
         return self.stats
 
     def ac_step(self, f0, g, m, log=True, real=None):
@@ -1139,10 +1166,12 @@ def adapt(sd, ref):
             else:
                 raise ValueError(f"{k}: checkpoint {tuple(v.shape)} vs model {tuple(w.shape)}")
             out[k], legacy = w, True
+    for k in [k for k in out if k.startswith("hurt.") and k not in ref]:
+        del out[k]
     for k in ref:
         if k not in out:
             out[k] = ref[k]
-            legacy = legacy or not k.startswith(("phi.", "prog.", "qout.", "lam_map", "ps.", "pot.", "pawr_sd", "pot_n", "hurt."))
+            legacy = legacy or not k.startswith(("phi.", "prog.", "qout.", "lam_map", "ps.", "pot.", "pawr_sd", "pot_n", "health.", "health_ok"))
     return out, legacy
 
 

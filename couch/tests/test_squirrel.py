@@ -250,7 +250,7 @@ def test_exact_returns_live_equal_offline_and_stop_at_a_restart():
     ok = np.isfinite(G)
     assert np.abs(rp.G[:R][ok] - G[ok]).max() < 1e-4
     assert G[299, 2] == -1.0 and G[200, 2] < 0 and G[310, 2] > 0 and rp.dead[300, 2] and not rp.dead[301, 2]
-    x, a, rr, ff, GG, hh = rp.sample(rng, 64, 32)
+    x, a, rr, ff, GG, hh, _ = rp.sample(rng, 64, 32)
     assert np.isnan(GG).any() and np.isfinite(GG).any()
 
 
@@ -313,16 +313,16 @@ def test_positive_events_replay_their_approach_and_deaths_stay_local():
         rp.add(np.zeros((2, *GRID, K), np.int8), np.zeros((2, 1 + NB), np.uint8), np.zeros(2, np.float32), np.array([t == 0] * 2))
     rp.reward(2000, 0, 1.0)
     rng = np.random.default_rng(0)
-    x, a, r, f, G, h = rp.sample(rng, 512, 64, focus=1.0, back=sq.BACK)
+    x, a, r, f, G, h, _ = rp.sample(rng, 512, 64, focus=1.0, back=sq.BACK)
     hit = (r != 0).any(1).mean()
     assert 0.45 < hit < 0.65, hit
-    x, a, r, f, G, h = rp.sample(rng, 64, 64, focus=1.0, back=sq.BACK, blind=True)
+    x, a, r, f, G, h, _ = rp.sample(rng, 64, 64, focus=1.0, back=sq.BACK, blind=True)
     assert (r != 0).any(1).mean() < 0.1
     rp2 = Replay(4000 * 2, 2)
     for t in range(3500):
         rp2.add(np.zeros((2, *GRID, K), np.int8), np.zeros((2, 1 + NB), np.uint8), np.zeros(2, np.float32), np.array([t == 0] * 2))
     rp2.reward(2000, 1, -1.0)
-    x, a, r, f, G, h = rp2.sample(rng, 64, 64, focus=1.0, back=sq.BACK)
+    x, a, r, f, G, h, _ = rp2.sample(rng, 64, 64, focus=1.0, back=sq.BACK)
     assert (r != 0).any(1).all()
 
 
@@ -384,9 +384,9 @@ def test_live_replay_focus_replays_own_events_and_the_twin_does_not():
         rp.add(np.zeros((4, *GRID, K), np.int8), np.zeros((4, 1 + NB), np.uint8), np.zeros(4, np.float32), np.array([t == 0] * 4))
     rp.reward(1500, 2, 1.0)
     rng = np.random.default_rng(0)
-    x, a, r, f, G, h = rp.sample(rng, 64, 64, focus=1.0)
+    x, a, r, f, G, h, _ = rp.sample(rng, 64, 64, focus=1.0)
     assert (r != 0).any(1).all()
-    x, a, r, f, G, h = rp.sample(rng, 64, 64, focus=1.0, blind=True)
+    x, a, r, f, G, h, _ = rp.sample(rng, 64, 64, focus=1.0, blind=True)
     assert (r != 0).any(1).mean() < 0.1
 
 
@@ -736,49 +736,79 @@ def test_imagination_reward_adds_the_sense_change_along_each_imagined_path(tmp_p
     assert sq.load(str(path), 2, DEV, learn=False).imag_ps == 2.5
 
 
-def test_hurt_head_is_off_by_default_starts_at_half_and_shapes_the_world_model_only_when_joint():
+def test_pain_pays_each_held_drop_once_and_never_a_heal_a_flicker_dark_or_unknown_frame():
+    pain = sq.Pain(3)
+    seq = [8, 8, 8, 7, 6, 5, 5, 5, 5, 6, 6, 6, 4, 6, 6, 6, 6, 3, 3, 3]
+    lost = [pain.step(np.array([v, 8, 8]), np.zeros(3), np.zeros(3, bool), np.zeros(3, bool))[0][0] for v in seq]
+    assert lost[7] == 3 and sum(lost) == 3 + 3 and lost[19] == 3 and sum(1 for v in lost if v) == 2
+    pain = sq.Pain(1)
+    out = []
+    for t, (v, unk, dark) in enumerate([(8, 0, 0)] * 3 + [(2, 0.9, 0)] * 4 + [(2, 0, 1)] * 4 + [(8, 0, 0)] * 3 + [(7, 0, 0)] * 3):
+        out.append(int(pain.step(np.array([v]), np.array([unk]), np.array([t == 0]), np.array([bool(dark)]))[0][0]))
+    assert out == [0] * 16 + [1]
+    pain.step(np.array([7]), np.zeros(1), np.array([True]), np.zeros(1, bool))
+    assert pain.ref[0] == -1
+
+
+def test_sense_credit_ends_at_deaths_not_at_pain():
     ag = Squirrel(2, DEV, seed=0, cap=400)
-    rng = np.random.default_rng(3)
-    x = rng.integers(-50, 50, (4, 16, *GRID, K)).astype(np.int8)
-    a = np.zeros((4, 16, 1 + NB), np.uint8)
-    a[..., 0] = rng.integers(0, 25, (4, 16))
-    r, f = np.zeros((4, 16), np.float32), np.zeros((4, 16), bool)
-    f[:, 0] = True
-    assert ag.hurt_w == 0 and ag.hurt_src is None
-    assert torch.allclose(ag.hurt_value(torch.randn(5, ag.feat, device=ag.dev)), torch.full((5,), 0.5, device=ag.dev))
-    before = [p.detach().clone() for p in ag.hurt.parameters()]
-    assert "hurt" not in ag.train_step((x, a, r, f)) and all(torch.equal(p, q) for p, q in zip(ag.hurt.parameters(), before))
-
-    class Src:
-        def sample(self, rng, B):
-            return x[:2, :8], a[:2, :8], f[:2, :8], np.array([True, False])
-
-    ag.hurt_w, ag.hurt_src = 1.0, Src()
-    st = ag.train_step((x, a, r, f))
-    assert "hurt" in st and np.isfinite(st["hurt"]) and not all(torch.equal(p, q) for p, q in zip(ag.hurt.parameters(), before))
-    for detach in (False, True):
-        ag.hurt_detach = detach
-        ag.zero_grad(set_to_none=True)
-        with ag.amp():
-            loss, _ = ag.hurt_loss(Src().sample(None, 2))
-        loss.backward()
-        enc = sum(float(p.grad.abs().sum()) for p in ag.enc.parameters() if p.grad is not None)
-        assert sum(float(p.grad.abs().sum()) for p in ag.hurt.parameters() if p.grad is not None) > 0 and ((enc == 0) if detach else (enc > 0))
+    ag.pawr, ag.pawr_k = 0.05, 10
+    B, T = 1, 40
+    feat = torch.zeros(B, T, ag.feat, device=ag.dev)
+    f = torch.zeros(B, T, dtype=torch.bool, device=ag.dev)
+    fresh = torch.ones(B, T - 1, dtype=torch.bool, device=ag.dev)
+    r = torch.zeros(B, T, device=ag.dev)
+    r[0, 20] = -0.25
+    none = torch.zeros(B, T, dtype=torch.bool, device=ag.dev)
+    y0 = ag.pawr_targets(feat, torch.zeros_like(r), f, fresh, none)[0]
+    y, _, mask, _, _ = ag.pawr_targets(feat, r, f, fresh, none)
+    d = (y - y0)[0]
+    assert mask[0, 19] and mask[0, 20] and abs(float(d[15]) + 0.25 * ag.gamma ** 4) < 1e-5 and abs(float(d[25])) < 1e-6 and abs(float(d[19]) + 0.25) < 1e-5
+    dead = none.clone()
+    dead[0, 20] = True
+    y2, _, mask2, _, _ = ag.pawr_targets(feat, r, f, fresh, dead)
+    assert not mask2[0, 19] and mask2[0, 15]
 
 
-def test_checkpoints_from_before_the_hurt_head_load_with_their_optimizer_state(tmp_path):
+def test_reviews_relabel_and_repay_keep_pain_and_deaths():
+    import squirrel as drv
+    R, n = 300, 2
+    rp = Replay((R + 10) * n, n)
+    f = np.zeros((R, n), bool)
+    f[0] = True
+    for t in range(R):
+        rp.add(np.zeros((n, *GRID, K), np.int8), np.zeros((n, 1 + NB), np.uint8), np.zeros(n, np.float32), f[t])
+    rp.reward(50, 0, 0.6, death=False)
+    rp.reward(80, 0, -0.25, death=False, pain=True)
+    rp.reward(120, 0, 0.7, death=False)
+    rp.reward(120, 0, -0.125, death=False, pain=True)
+    rp.reward(200, 0, -1.0, death=True)
+    assert not rp.dead[80, 0] and rp.dead[200, 0] and abs(rp.pain[120, 0] + 0.125) < 1e-6
+    res = drv.relabel(rp, 0, 1, 199, list(range(15, 200, 10)), np.linspace(0, 20, 19))
+    prog = rp.r[:200, 0] - rp.pain[:200, 0]
+    assert res is not None and abs(rp.r[80, 0] + 0.25) < 1e-6 and abs(rp.pain[120, 0] + 0.125) < 1e-6 and abs(rp.r[120, 0] + 0.125) < 1e-6 and abs(rp.r[50, 0]) < 1e-6
+    assert prog.min() > -1e-6 and prog.max() > 0 and abs(prog.sum() - res["new"]) < 1e-3 and abs(rp.r[200, 0] + 1.0) < 1e-6 and rp.dead[200, 0]
+    rp.reward(100, 1, -0.375, death=False, pain=True)
+    rp.reward(60, 1, 0.5, death=False)
+    drv.repay_records(rp, 0.5, 1.0, note=0.1)
+    assert abs(rp.r[100, 1] + 0.375) < 1e-6 and abs(rp.pain[100, 1] + 0.375) < 1e-6 and abs(rp.r[80, 0] + 0.25) < 1e-6 and abs(rp.r[200, 0] + 1.0) < 1e-6
+    G = sq.mc_returns(rp.r[:R], f, tail=0, dead=rp.dead[:R])
+    assert np.abs(rp.G[:R - 1] - G[:R - 1]).max() < 1e-4
+
+
+def test_health_sense_reads_tokens_and_old_checkpoints_load_without_it(tmp_path):
     ag = Squirrel(2, DEV, seed=0, cap=400)
-    rng = np.random.default_rng(4)
-    x = rng.integers(-50, 50, (4, 16, *GRID, K)).astype(np.int8)
-    a = np.zeros((4, 16, 1 + NB), np.uint8)
-    r, f = np.zeros((4, 16), np.float32), np.zeros((4, 16), bool)
-    f[:, 0] = True
-    ag.train_step((x, a, r, f))
+    assert not bool(ag.health_ok)
+    lv, unk = ag.health.read(torch.zeros(5, *GRID, K, dtype=torch.int8, device=ag.dev))
+    assert lv.shape == (5,) and unk.shape == (5,) and int(lv.max()) <= ag.health.units
+    ag.observe(np.zeros((2, *GRID, K), np.int8), np.zeros(2), np.array([True, True]))
+    assert ag.sensed is None
+    ag.health_ok.fill_(True)
+    ag.observe(np.zeros((2, *GRID, K), np.int8), np.zeros(2), np.array([False, False]))
+    assert ag.sensed is not None and ag.sensed[0].shape == (2,)
     ag.save(tmp_path / "a.pt")
     s = torch.load(tmp_path / "a.pt", map_location="cpu", weights_only=False)
-    s["model"] = {k: v for k, v in s["model"].items() if not k.startswith("hurt.")}
-    s["opt"].pop("hurt")
+    s["model"] = {k: v for k, v in s["model"].items() if not k.startswith(("health.", "health_ok"))} | {"hurt.0.weight": torch.zeros(3)}
     torch.save(s, tmp_path / "old.pt")
     bg = sq.load(str(tmp_path / "old.pt"), 2, DEV, learn=True, cap=400)
-    assert bg.opt["wm"].state and bg.updates == ag.updates
-    assert torch.allclose(bg.hurt_value(torch.randn(3, bg.feat, device=bg.dev)), torch.full((3,), 0.5, device=bg.dev))
+    assert not bool(bg.health_ok) and bg.updates == ag.updates
