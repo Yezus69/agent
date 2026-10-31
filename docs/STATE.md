@@ -1,9 +1,15 @@
-# State (core, 2026-10-30 21:45): START HERE - this file, lab/proposals/2026-10-30-frontier-engine.md, then Q4
+# State (core, 2026-10-31 00:30): START HERE - this file, lab/proposals/2026-10-30-six-links.md (link 4 at its end), then Q4
 
-- **Now: the frontier engine is built and traced; its one-hour test Q4-F1 waits for the owner's go** (it changes several parts of
-  Q4's system at once - Q4 allows one part per card). Owner's request 10-30 night: a significant improvement that solves the
-  core problem. Design and evidence: lab/proposals/2026-10-30-frontier-engine.md, runs/lab/Q4-F1-design/ (six read-only reports,
-  offline checks). Code on core 9d31eac8, 0b6d923d.
+- **Now: link 4 (the pay reaches the actor's learning) is diagnosed and a fix is built, reviewed and off by default (R252); the
+  owner decides the next run.** On 10-30 night he stopped Q4-F1 ("before wasting compute try to fix 4"). Measured: the actor's
+  credit (whole-life pay return, used by self-imitation) carries no detectable information about which choices work on the
+  slope; imagination cannot predict what actions do beyond about 0.3 s. The progress sense's change over the next second does
+  (action effects align with real height effects at 0.60-0.86). Fix: --pawr 0.2 --pawr-k 10 credits real decisions by the sense's
+  10-tick change against a baseline head pot (no bootstrap - the review showed a bootstrap telescopes the signal away); needs
+  --pay records and --death-cost > 0. Evidence and review: runs/lab/Q4-L4-design/ (review/code_review.md, review/refutation.md).
+  Q4-F1 (frontier engine, R251 trace) is ready; a run with --pawr needs a new trace of its exact command.
+- **The frontier engine is built and traced (R250, R251), not yet run for learning** (it changes several parts of Q4's system at
+  once - Q4 allows one part per card). Design lab/proposals/2026-10-30-frontier-engine.md; code on core 9d31eac8, 0b6d923d.
   - **The engine:** --pay records (only new highs of the 20-s median level per session; a death costs 1.0, no forfeit; the high
     survives deaths); --relabel 1 (Terra's review of a restart-born life rewrites its pay as records on Terra's own ratings, / 5);
     --mem-share 0.25 (the 40 s up to each top-tenth Terra peak kept in run/memory beyond eviction, a quarter of every learner batch,
