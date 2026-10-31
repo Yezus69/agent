@@ -25,7 +25,7 @@ command: |
   L=/home/yezus/agent/runs/lab/Q3-squirrel-sleep/20261027-205935/labels
   C=/home/yezus/agent/runs/lab/Q4-pay/20261031-035531/learn
   R2=/home/yezus/agent/runs/lab/Q4-C1/20261030-120852/learn
-  A="--labels $L --seed 21 --goals 0 --plan 1 --beta 0.01 --sil 0.05 --stick 0.75 --batch 32 --focus 0.5 --old 0 --ratio 16 --envs 32 --restart-every 6 --keep-min 5 --archive 0 --cap 900000 --gpus 2 --progress 1 --ps-every 4 --frames 1 --ps-median 200 --death-cost 1.0 --ckpt $C/learner.pt --judged-boot $C/judged --judge-review 20 --judge-every 120 --judge-effort high --judge-rubric /home/yezus/agent/runs/lab/Q3-terra-review/dev/rubric/rubric.json --judge-margin 1.0 --pay records --relabel 1 --repay 1 --relabel-from $C/judge.jsonl --mem-share 0.1 --mem-best 1 --mem-min 4 --minutes 12"
+  A="--labels $L --seed 21 --goals 0 --plan 1 --beta 0.01 --sil 0.05 --stick 0.75 --batch 32 --focus 0.5 --old 0 --ratio 16 --envs 32 --restart-every 6 --keep-min 5 --archive 0 --cap 900000 --gpus 2 --progress 1 --ps-every 4 --frames 1 --ps-median 200 --death-cost 1.0 --ckpt $C/learner.pt --judged-boot $C/judged --judge-review 20 --judge-every 120 --judge-effort high --judge-rubric /home/yezus/agent/runs/lab/Q3-terra-review/dev/rubric/rubric.json --judge-margin 1.0 --pay records --relabel 1 --repay 1 --relabel-from $C/judge.jsonl --mem-share 0.1 --mem-best 1 --mem-min 4 --save-replay 0 --minutes 12"
   mkdir -p ../surgery
   ~/venvs/gpu/bin/python scripts/squirrel.py --run ../learn $A --device cuda:0 --learn-device cuda:0 > ../learn.log 2>&1 &
   p1=$!
@@ -40,9 +40,9 @@ command: |
   wait $p1
   wait $p2
   touch ../TRAINED
-  ~/venvs/gpu/bin/python scripts/surgery.py --ckpt ../learn/learner.pt --prev $C/learner.pt --replay ../learn/learner_replay.npz --telem-run ../learn,$C,$R2 --judged ../learn/judged --device cuda:0 --out ../surgery/learn_end.json > ../surgery/learn_end.log 2>&1 &
+  ~/venvs/gpu/bin/python scripts/surgery.py --ckpt ../learn/learner.pt --prev $C/learner.pt --replay $C/learner_replay.npz --telem-run ../learn,$C,$R2 --judged ../learn/judged --device cuda:0 --out ../surgery/learn_end.json > ../surgery/learn_end.log 2>&1 &
   s1=$!
-  ~/venvs/gpu/bin/python scripts/surgery.py --ckpt ../control/learner.pt --prev $C/learner.pt --replay ../control/learner_replay.npz --telem-run ../control,$C,$R2 --judged ../control/judged --device cuda:1 --out ../surgery/control_end.json > ../surgery/control_end.log 2>&1 &
+  ~/venvs/gpu/bin/python scripts/surgery.py --ckpt ../control/learner.pt --prev $C/learner.pt --replay $C/learner_replay.npz --telem-run ../control,$C,$R2 --judged ../control/judged --device cuda:1 --out ../surgery/control_end.json > ../surgery/control_end.log 2>&1 &
   s2=$!
   wait $s1
   wait $s2
@@ -51,4 +51,5 @@ command: |
 
 **Re-run of Q4-mem-trace (R263, broken by its own parallel frozen reads - a port collision stalled both arms' game fleets).** Same
 command without those reads; the seed now takes the best-scoring life that yields at least --mem-min windows, so the control's
-random memory mixes as learn's does.
+random memory mixes as learn's does; --save-replay 0 keeps the trace from writing two 17 GB replays nobody resumes (disk 109 GB free
+before the one-hour card), so its end surgery probes the parent's replay like the first-window surgery.

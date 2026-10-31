@@ -1180,6 +1180,7 @@ def main():
     ap.add_argument("--mem-top", type=float, default=0.9, help="a reviewed life enters the memory when its peak rating is at least this quantile of the last 100 relabelled reviews' peaks (the control: a random tenth)")
     ap.add_argument("--mem-back", type=int, default=400, help="ticks before the peak copied into the memory")
     ap.add_argument("--mem-after", type=int, default=40)
+    ap.add_argument("--save-replay", type=int, default=1, help="0: do not write learner_replay.npz at the end (instrument runs whose replay is never resumed)")
     ap.add_argument("--mem-best", type=int, default=0, help="1: the memory keeps personal bests only - a reviewed life enters when its thinker-rated peak beats every life admitted before, seeded with the single best life whose peak window is in the loaded replay (the control: random scores)")
     ap.add_argument("--pawr", type=float, default=None, help="weight of the actor's update on real decisions credited by how much more the progress sense rose over the next --pawr-k ticks than a baseline head (pot, regressed on that change) expects from the state - no bootstrap, so the potential cannot telescope away; deaths cost as in the replay (needs --pay records and --death-cost > 0); advantages scaled to unit variance and clipped at 3 (default: the checkpoint's, else 0 = off)")
     ap.add_argument("--pawr-k", type=int, default=10, help="ticks of the sense's change that credit a decision before the pot value takes over (10 = 1 s)")
@@ -1346,10 +1347,11 @@ def main():
         if pub is not None:
             pub["proc"].join(900)
     if split:
-        agent.replay.save(run / "learner_replay.npz")
+        if a.save_replay:
+            agent.replay.save(run / "learner_replay.npz")
         agent.updates = torch.load(run / "pub.pt", map_location="cpu", weights_only=False)["updates"]
     elif not a.frozen:
-        agent.save(own, replay=True)
+        agent.save(own, replay=bool(a.save_replay))
     res = {"ticks": t - t0, "body_hours": round((t - t0) * a.envs / 36000, 4), "steps": agent.steps, "updates": agent.updates, "online_updates": agent.online} | ({"deadline": env.deadline_stats()} if a.rt else {})
     json.dump(res, open(run / "meta.json", "w"), indent=1)
     print(json.dumps(res), flush=True)
