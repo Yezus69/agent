@@ -14,7 +14,7 @@ from couch.agent.judge import BASE, HURT, hurt_prompt, life_sheets
 from couch.agent.squirrel import WIN
 from couch.configs import load
 
-LAB = Path(__file__).resolve().parents[1] / "runs" / "lab"
+LAB = Path("/home/yezus/agent/runs/lab")
 RUNS = ("Q4-C1/20261030-120852/learn", "Q4-pay/20261031-035531/learn", "Q4-mem/20261031-071347/learn", "Q3-review2/20261030-095014/rev")
 HELD = tuple(range(24, 32))
 VAL = (20, 21, 22, 23)

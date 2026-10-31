@@ -23,6 +23,7 @@ arms:
   - name: shuffled
     what: the joint arm with Terra's hurt marks permuted across the labelled windows before training (the control)
 command: |
+  set -e
   export OMP_NUM_THREADS=6 MKL_NUM_THREADS=6
   C=/home/yezus/agent/runs/lab/Q4-pay/20261031-035531/learn
   ~/venvs/gpu/bin/python scripts/hurt.py label --out ../labels --death 145 --random 145 --seed 11 > ../label.log 2>&1
