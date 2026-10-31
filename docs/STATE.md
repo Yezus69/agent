@@ -1,8 +1,12 @@
-# State (core, 2026-10-30 19:00): START HERE - this file, lab/proposals/2026-10-30-C2-frontier-labels.md, then Q4
+# State (core, 2026-10-30 20:05): START HERE - this file, lab/proposals/2026-10-30-six-links.md (status at its end), then Q4
 
-- **Now: C2 is built and traced, waiting for the owner.** Q4's text names a different C2 (course-part reviews), so the card
-  lab/cards/Q4-C2.md (4 h, learn vs shuffled control vs frozen q4_c1_learn) needs his decision to amend Q4 and launch. Its trace
-  run is Q4-C2-trace2 (runs/lab/Q4-C2-trace2/20261030-184531); the walk-through lab/cards/Q4-C2.trace.md is written from it.
+- **Now: the owner's six-link checklist governs; no run longer than an hour until links 3-6 pass; no 4.5-hour C2.** Links 1-2
+  hold (R243). **Link 3 fails** - a held-out climb is not recognised by the C2 sense (R245), by any representation in the system,
+  raw DINOv3 included (R246), or with 30 s of the life's history (R249): a climb against a cliff wall looks like the trench. The
+  in-sample sense pays a reviewed climb strongly (5.93 vs 2.72). **Link 4** - payments clean (gross/net 1.06), but at climb states
+  imagination drives the actor and favours losing progress (R247), and the world model cannot imagine the climb (R248; --imag-ps
+  built, off). Waiting on the owner: link 3's bar (longer memory vs stretch by stretch from reviews). Then link 4's next change,
+  then the one-hour run for links 5-6. C2's card (lab/cards/Q4-C2.md) and traces stay as the system under test.
 - **The diagnosis (10-30 evening, runs/lab/Q4-diag/, telemetry for evaluation only; proposal file has every number):**
   - The agent parks on a safe dead-end grass slope east of the summit (26 body-h in C1, 0 deaths), not at the path; the spiral
     path starts from the trench on the west, where Mario takes 0.85 hits a minute (deaths/, bob_topdown.jpg).
