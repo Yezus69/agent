@@ -322,6 +322,9 @@ def ac_terms(ag, feat, gfeat, gm, real):
         acts = torch.stack(acts)
         G, Mk = g.unsqueeze(0).expand(len(feats), -1, -1), m.unsqueeze(0).expand(len(feats), -1)
         r_ext = ag.twohot.mean(ag.rew(feats[1:])).float()
+        if ag.imag_ps:
+            pv = ag.ps(feats).float().squeeze(-1)
+            r_ext = r_ext + ag.imag_ps * (pv[1:] - pv[:-1])
         r_int = ag.ens.disag(torch.cat([feats[:-1], onehot(acts)], -1)).float()
         int_m = 0.99 * ag.int_m + 0.01 * r_int.mean()
         r_int = r_int / int_m.clamp(min=1e-8)

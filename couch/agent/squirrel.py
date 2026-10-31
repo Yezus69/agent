@@ -514,7 +514,7 @@ class Squirrel(nn.Module):
         self.rng, self.arng = np.random.default_rng(seed), np.random.default_rng([seed, 99])
         self.gen = torch.Generator(device="cpu").manual_seed(seed)
         self.goal_f, self.depth, self.nav_stats = torch.zeros(0, F_, device=self.dev), np.zeros(n, int), {}
-        self.steps, self.updates, self.online, self.stats, self.plan_stats, self.ps_delta = 0, 0, 0, {}, {}, 0.0
+        self.steps, self.updates, self.online, self.stats, self.plan_stats, self.ps_delta, self.imag_ps = 0, 0, 0, {}, {}, 0.0, 0.0
         self.reset()
 
     def make_opt(self):
@@ -962,6 +962,9 @@ class Squirrel(nn.Module):
             acts = torch.stack(acts)
             G, Mk = g.unsqueeze(0).expand(len(feats), -1, -1), m.unsqueeze(0).expand(len(feats), -1)
             r_ext = self.twohot.mean(self.rew(feats[1:])).float()
+            if self.imag_ps:
+                pv = self.ps(feats).float().squeeze(-1)
+                r_ext = r_ext + self.imag_ps * (pv[1:] - pv[:-1])
             if self.shuffle:
                 r_ext = self.shuffled(r_ext)
             r_int = self.ens.disag(torch.cat([feats[:-1], onehot(acts)], -1)).float()
@@ -1030,7 +1033,7 @@ class Squirrel(nn.Module):
                 "rng": self.rng.bit_generator.state, "gen": self.gen.get_state(), "torch": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
                 "cfg": {"n": self.n, "shuffle": self.shuffle, "beta": self.beta, "ratio": self.ratio, "size": self.size, "B": self.B, "T": self.T, "Hz": self.Hz, "old": self.old,
                         "gamma": self.gamma, "lam": self.lam, "eta": self.eta, "warm": self.warm, "contrast": self.contrast_w, "goal_p": self.goal_p, "plan": self.plan,
-                        "plan_h": self.plan_h, "explore": self.explore, "kappa": self.kappa, "mc": self.mc, "sil": self.sil, "stick": self.stick, "lr": self.lr, "plan_q": self.plan_q, "plan_prior": self.plan_prior, "plan_m": self.plan_m, "nav": self.nav, "ps_delta": self.ps_delta, "cap": None if self.replay is None else self.replay.c * self.n},
+                        "plan_h": self.plan_h, "explore": self.explore, "kappa": self.kappa, "mc": self.mc, "sil": self.sil, "stick": self.stick, "lr": self.lr, "plan_q": self.plan_q, "plan_prior": self.plan_prior, "plan_m": self.plan_m, "nav": self.nav, "ps_delta": self.ps_delta, "imag_ps": self.imag_ps, "cap": None if self.replay is None else self.replay.c * self.n},
                 "replay_t": None if self.replay is None else self.replay.t, "goal_f": self.goal_f.cpu()}
 
     def save(self, path, replay=False):
@@ -1187,5 +1190,5 @@ def load(path, n, device="cuda", learn=True, replay=True, **kw):
     agent = Squirrel(n, device, learn=learn, **(keep | {k: v for k, v in kw.items() if v is not None}))
     if path and Path(path).exists():
         agent.restore(path, replay=replay and learn and cfg.get("n") == n, opt=learn)
-    agent.ps_delta = float(cfg.get("ps_delta", 0.0))
+    agent.ps_delta, agent.imag_ps = float(cfg.get("ps_delta", 0.0)), float(cfg.get("imag_ps", 0.0))
     return agent

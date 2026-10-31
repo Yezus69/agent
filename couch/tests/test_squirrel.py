@@ -357,7 +357,7 @@ def test_split_learner_trains_on_the_shared_replay_and_play_loads_its_weights(tm
     run.mkdir()
     cfg = dict(learn_device=DEV, run=str(run), envs=n, old=0.0, stores="", labels="", focus=0.25, shuffle=0, seed=7, pub_every=1.0, log_every=1.0, keep_min=0.05,
                beta=0.01, ratio=64.0, cap=90000, size="S", batch=8, plan=1, plan_h=10, explore=0.2, contrast=1.0, goal_p=0.25, kappa=0.05, mc=1.0, sil=1.0, stick=0.75,
-               lr=1e-4, plan_q=0.0, plan_prior=0.02, plan_m=8, nav=0.5, progress=0, judged_shuffle=0, ps_every=1, ps_huber=0.0)
+               lr=1e-4, plan_q=0.0, plan_prior=0.02, plan_m=8, nav=0.5, progress=0, judged_shuffle=0, ps_every=1, ps_huber=0.0, imag_ps=0.0)
     ag = sq.load(str(src), n, DEV, learn=True, **drv.knobs(argparse.Namespace(**cfg)))
     w0 = {k: v.clone() for k, v in ag.actor.state_dict().items()}
     arrays = ag.replay.share()
@@ -708,3 +708,21 @@ def test_huber_sense_regresses_rating_differences_and_keeps_bradley_terry_for_un
     before = [p.detach().clone() for p in ag.ps.parameters()]
     st = ag.ps_step(jd, B=32)
     assert np.isfinite(st["ps_loss"]) and any(not torch.equal(a, p) for a, p in zip(before, ag.ps.parameters(), strict=True))
+
+
+def test_imagination_reward_adds_the_sense_change_along_each_imagined_path(tmp_path):
+    ag = Squirrel(2, DEV, seed=5, cap=1000, warm=10 ** 9)
+    with torch.no_grad():
+        ag.ps[-1].weight.normal_(0, 1.0)
+    f0 = torch.randn(16, ag.feat, device=ag.dev)
+    g, m = torch.zeros_like(f0), torch.zeros(16, device=ag.dev)
+    stats = {}
+    for w in (0.0, 1.0):
+        ag.imag_ps = w
+        torch.manual_seed(0)
+        stats[w] = ag.ac_step(f0, g, m)
+    assert abs(stats[1.0]["r_ext_max"] - stats[0.0]["r_ext_max"]) > 1e-3 or abs(stats[1.0]["r_ext_min"] - stats[0.0]["r_ext_min"]) > 1e-3
+    ag.imag_ps = 2.5
+    path = tmp_path / "imag_ps_ckpt.pt"
+    ag.save(path)
+    assert sq.load(str(path), 2, DEV, learn=False).imag_ps == 2.5
