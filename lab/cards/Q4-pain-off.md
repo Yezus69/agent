@@ -17,7 +17,7 @@ max_hours: 1
 stop: a crash or NaN losses; otherwise the three arms and the read
 arms:
   - name: pain
-    what: q4_pay_learn on its own replay with the 3-s sense credit (--pawr 0.05 --pawr-k 30, as R272) after the replay is labelled with pain by Q4-health's head and the shared rule (minus 0.125 per unit lost, telemetry-free)
+    what: q4_pay_learn on its own replay with the 3-s sense credit (--pawr 0.05 --pawr-k 30, as R272) after the replay is labelled with pain by Q4-health2's head (R284; 81 percent of its pains real, 83 percent of losses caught) and the shared rule (minus 0.125 per unit lost, telemetry-free)
   - name: shuffledpain
     what: the same pains moved to random non-death rows of the same body (the control)
   - name: base
@@ -25,7 +25,7 @@ arms:
 command: |
   export OMP_NUM_THREADS=6 MKL_NUM_THREADS=6
   C=/home/yezus/agent/runs/lab/Q4-pay/20261031-035531/learn
-  H=/home/yezus/agent/runs/lab/Q4-health/20261031-135209/health/health.pt
+  H=/home/yezus/agent/runs/lab/Q4-health2/20261031-141207/health/health.pt
   A="--ckpt $C/learner.pt --run $C --arm pawr --pawr 0.05 --k 30 --hits 1"
   ~/venvs/gpu/bin/python scripts/credit_offline.py $A --health $H --device cuda:0 --out ../pain > ../pain.log 2>&1 &
   p1=$!

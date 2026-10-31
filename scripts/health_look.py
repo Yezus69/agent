@@ -53,7 +53,7 @@ def main():
     for s in range(0, len(x), 256):
         xf = x[s:s + 256].float().requires_grad_(True)
         g, = torch.autograd.grad(expect(xf).sum(), xf)
-        sal += (g * xf).abs().sum(-1).sum(0)
+        sal += (g * xf).detach().abs().sum(-1).sum(0)
     sal = (sal / sal.sum()).cpu().numpy()
     occ = np.zeros((GRID[0] - 2, GRID[1] - 2))
     with torch.no_grad():
