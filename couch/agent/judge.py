@@ -94,6 +94,21 @@ def review_prompt(brief, star, k, secs, rubric=None, fine=False, ahead=False):
     return text
 
 
+HURT = {"type": "object", "properties": {"full": {"type": "integer"}, "frames": {"type": "array", "items": {"type": "object", "properties": {"n": {"type": "integer"},
+        "hurt": {"type": "boolean"}, "lost": {"type": "integer"}}, "required": ["n", "hurt", "lost"], "additionalProperties": False}}}, "required": ["full", "frames"],
+        "additionalProperties": False}
+
+
+def hurt_prompt(brief, avatar, k):
+    return ("What the game's manual and its own screens tell a player:\n" + brief + f"\nThe images show {k} frames of one continuous stretch of play, one per "
+            f"second, numbered in time order. The player's character is {avatar}. For every frame from 2 to {k}, say whether the character got hurt "
+            "between the previous frame and this one - hit by an enemy, a hazard or an object, knocked back, burned, shocked, crushed, hurt by a fall or "
+            "short of air - so that it lost health, and how many units of the health display it lost between the two frames (0 when it lost none). Look "
+            "at the whole screen: the character, what touches it, and the health display. A death or a fade without a loss of health is not a hurt. Also "
+            "say how many units the health display holds when health is full. Answer with JSON: {\"full\": <units>, \"frames\": [{\"n\": <frame number>, "
+            "\"hurt\": <true or false>, \"lost\": <units>}, ...]}, one entry per frame from 2 to " + f"{k}, in order.")
+
+
 def life_sheets(frames, labels, cols=4, rows=3, size=(384, 288)):
     tiles = []
     for img, lab in zip(frames, labels, strict=True):

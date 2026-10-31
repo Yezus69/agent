@@ -510,6 +510,9 @@ class Squirrel(nn.Module):
         self.register_buffer("dcent", torch.tensor(DCENT))
         self.register_buffer("pawr_sd", torch.zeros(()))
         self.register_buffer("pot_n", torch.zeros((), dtype=torch.long))
+        with torch.random.fork_rng(devices=[]):
+            self.hurt = mlp(F_, 1, z["units"] // 4, zero=True)
+        self.hurt_w, self.hurt_src, self.hurt_detach, self.hurt_B = 0.0, None, False, 32
         self.to(self.dev)
         self.make_opt()
         self.replay = Replay(cap, n, arrays) if learn else None
@@ -524,12 +527,12 @@ class Squirrel(nn.Module):
         wm = [p for m in (self.enc, self.rssm, self.dec, self.rew, self.reach) for p in m.parameters()]
         self.groups = {"wm": wm, "actor": list(self.actor.parameters()), "critic": list(self.critic.parameters()) + list(self.outcome.parameters()), "ens": list(self.ens.parameters()),
                        "map": list(self.phi.parameters()) + list(self.prog.parameters()) + list(self.qout.parameters()), "ps": list(self.ps.parameters()),
-                       "pot": list(self.pot.parameters())}
+                       "pot": list(self.pot.parameters()), "hurt": list(self.hurt.parameters())}
         self.opt = {"wm": torch.optim.Adam(wm, 1e-4, eps=1e-8), "actor": torch.optim.Adam(self.groups["actor"], self.lr, eps=1e-5),
                     "critic": torch.optim.Adam(self.groups["critic"], self.lr, eps=1e-5), "ens": torch.optim.Adam(self.groups["ens"], 1e-4, eps=1e-8),
                     "map": torch.optim.Adam(self.groups["map"], 3e-4, eps=1e-5), "ps": torch.optim.AdamW(self.groups["ps"], 3e-4, eps=1e-5, weight_decay=0.05),
-                    "pot": torch.optim.Adam(self.groups["pot"], self.lr, eps=1e-5)}
-        self.clip = {"wm": 1000.0, "actor": 100.0, "critic": 100.0, "ens": 100.0, "map": 100.0, "ps": 100.0, "pot": 100.0}
+                    "pot": torch.optim.Adam(self.groups["pot"], self.lr, eps=1e-5), "hurt": torch.optim.AdamW(self.groups["hurt"], 3e-4, eps=1e-5, weight_decay=0.05)}
+        self.clip = {"wm": 1000.0, "actor": 100.0, "critic": 100.0, "ens": 100.0, "map": 100.0, "ps": 100.0, "pot": 100.0, "hurt": 100.0}
 
     def fresh_heads(self, seed=0):
         torch.manual_seed(seed)
@@ -808,12 +811,30 @@ class Squirrel(nn.Module):
         G[:, -tail:] = np.nan
         return G
 
-    def step_opt(self, name, loss):
-        self.opt[name].zero_grad(set_to_none=True)
+    def step_opt(self, name, loss, *more):
+        for k in (name, *more):
+            self.opt[k].zero_grad(set_to_none=True)
         loss.backward()
         g = nn.utils.clip_grad_norm_(self.groups[name], self.clip[name])
+        for k in more:
+            nn.utils.clip_grad_norm_(self.groups[k], self.clip[k])
+            self.opt[k].step()
         self.opt[name].step()
         return g
+
+    def hurt_value(self, f):
+        with self.amp():
+            return torch.sigmoid(self.hurt(f).float().squeeze(-1))
+
+    def hurt_loss(self, batch):
+        x, a, f, y = (torch.as_tensor(v, device=self.dev) for v in batch)
+        with torch.set_grad_enabled(not self.hurt_detach):
+            h, z, _, _ = self.observe_seq(x, onehot(a), f.bool())
+        logit = self.hurt(torch.cat([h[:, -1], z[:, -1]], -1)).float().squeeze(-1)
+        y = y.float()
+        p = torch.sigmoid(logit.detach())
+        return F.binary_cross_entropy_with_logits(logit, y), {"hurt_acc": float(((p > 0.5) == (y > 0.5)).float().mean()), "hurt_pos": float(y.mean()),
+                                                              "hurt_p_pos": float(p[y > 0.5].mean()) if (y > 0.5).any() else 0.0, "hurt_p_neg": float(p[y < 0.5].mean()) if (y < 0.5).any() else 0.0}
 
     def observe_seq(self, x, a, f):
         B, T = f.shape
@@ -923,7 +944,12 @@ class Squirrel(nn.Module):
             con, con_acc = self.contrast(h, z, post, a, f) if self.contrast_w else (torch.zeros((), device=self.dev), 0.0)
             rch, rch_acc = self.reach_loss(feat.detach().float(), f)
             wm = (rec + rew + 0.5 * dyn.clamp(min=1.0) + 0.1 * rep.clamp(min=1.0)).mean() + self.contrast_w * con + rch
-        g_wm = self.step_opt("wm", wm)
+            hs = {}
+            if self.hurt_w > 0 and self.hurt_src is not None:
+                lh, hs = self.hurt_loss(self.hurt_src.sample(self.rng, self.hurt_B))
+                hs["hurt"] = float(lh.detach())
+                wm = wm + self.hurt_w * lh
+        g_wm = self.step_opt("wm", wm, *(("hurt",) if hs else ()))
         feat = feat.detach().float()
         ok = ~f[:, 1:]
         with self.amp():
@@ -967,7 +993,7 @@ class Squirrel(nn.Module):
                           "contrast": float(con.detach()), "contrast_acc": con_acc, "reach": float(rch.detach()), "reach_acc": rch_acc,
                           "g_wm": float(g_wm), "g_ens": float(g_ens), "r_batch_sum": float(r.sum()), "r_pos": int((r > 0).sum()), "r_neg": int((r < 0).sum()),
                           "G_rows": int(ok.sum()), "G_mean": float(G[ok].mean()) if ok.any() else 0.0, "G_max": float(G[ok].max()) if ok.any() else 0.0,
-                          "V_real": float(v_slow[ok].mean()) if ok.any() else 0.0, **ac, **mp, **pot}
+                          "V_real": float(v_slow[ok].mean()) if ok.any() else 0.0, **ac, **mp, **pot, **hs}
         return self.stats
 
     def ac_step(self, f0, g, m, log=True, real=None):
@@ -1116,7 +1142,7 @@ def adapt(sd, ref):
     for k in ref:
         if k not in out:
             out[k] = ref[k]
-            legacy = legacy or not k.startswith(("phi.", "prog.", "qout.", "lam_map", "ps.", "pot.", "pawr_sd", "pot_n"))
+            legacy = legacy or not k.startswith(("phi.", "prog.", "qout.", "lam_map", "ps.", "pot.", "pawr_sd", "pot_n", "hurt."))
     return out, legacy
 
 

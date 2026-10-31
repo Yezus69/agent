@@ -734,3 +734,51 @@ def test_imagination_reward_adds_the_sense_change_along_each_imagined_path(tmp_p
     path = tmp_path / "imag_ps_ckpt.pt"
     ag.save(path)
     assert sq.load(str(path), 2, DEV, learn=False).imag_ps == 2.5
+
+
+def test_hurt_head_is_off_by_default_starts_at_half_and_shapes_the_world_model_only_when_joint():
+    ag = Squirrel(2, DEV, seed=0, cap=400)
+    rng = np.random.default_rng(3)
+    x = rng.integers(-50, 50, (4, 16, *GRID, K)).astype(np.int8)
+    a = np.zeros((4, 16, 1 + NB), np.uint8)
+    a[..., 0] = rng.integers(0, 25, (4, 16))
+    r, f = np.zeros((4, 16), np.float32), np.zeros((4, 16), bool)
+    f[:, 0] = True
+    assert ag.hurt_w == 0 and ag.hurt_src is None
+    assert torch.allclose(ag.hurt_value(torch.randn(5, ag.feat, device=ag.dev)), torch.full((5,), 0.5, device=ag.dev))
+    before = [p.detach().clone() for p in ag.hurt.parameters()]
+    assert "hurt" not in ag.train_step((x, a, r, f)) and all(torch.equal(p, q) for p, q in zip(ag.hurt.parameters(), before))
+
+    class Src:
+        def sample(self, rng, B):
+            return x[:2, :8], a[:2, :8], f[:2, :8], np.array([True, False])
+
+    ag.hurt_w, ag.hurt_src = 1.0, Src()
+    st = ag.train_step((x, a, r, f))
+    assert "hurt" in st and np.isfinite(st["hurt"]) and not all(torch.equal(p, q) for p, q in zip(ag.hurt.parameters(), before))
+    for detach in (False, True):
+        ag.hurt_detach = detach
+        ag.zero_grad(set_to_none=True)
+        with ag.amp():
+            loss, _ = ag.hurt_loss(Src().sample(None, 2))
+        loss.backward()
+        enc = sum(float(p.grad.abs().sum()) for p in ag.enc.parameters() if p.grad is not None)
+        assert sum(float(p.grad.abs().sum()) for p in ag.hurt.parameters() if p.grad is not None) > 0 and ((enc == 0) if detach else (enc > 0))
+
+
+def test_checkpoints_from_before_the_hurt_head_load_with_their_optimizer_state(tmp_path):
+    ag = Squirrel(2, DEV, seed=0, cap=400)
+    rng = np.random.default_rng(4)
+    x = rng.integers(-50, 50, (4, 16, *GRID, K)).astype(np.int8)
+    a = np.zeros((4, 16, 1 + NB), np.uint8)
+    r, f = np.zeros((4, 16), np.float32), np.zeros((4, 16), bool)
+    f[:, 0] = True
+    ag.train_step((x, a, r, f))
+    ag.save(tmp_path / "a.pt")
+    s = torch.load(tmp_path / "a.pt", map_location="cpu", weights_only=False)
+    s["model"] = {k: v for k, v in s["model"].items() if not k.startswith("hurt.")}
+    s["opt"].pop("hurt")
+    torch.save(s, tmp_path / "old.pt")
+    bg = sq.load(str(tmp_path / "old.pt"), 2, DEV, learn=True, cap=400)
+    assert bg.opt["wm"].state and bg.updates == ag.updates
+    assert torch.allclose(bg.hurt_value(torch.randn(3, bg.feat, device=bg.dev)), torch.full((3,), 0.5, device=bg.dev))
