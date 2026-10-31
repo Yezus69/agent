@@ -8,7 +8,7 @@ number by its R id before building on it.
 "i am after results next session. i am looking for a breakthrough where agent gets its first star. we need to fix all the wholes
 before next live runs. the principle Compute should only go into a system with no known holes." Earlier the same night: "before
 wasting compute try to fix 4", "i dont want to build a brittle agent that gets stuck and doesnt get more than 1 star ... it needs to
-keep improving with more experience". Asked whether the principle should become a charter rule - not yet answered; do not write
+keep improving with more experience". Asked whether the principle should become a charter rule, he answered "Keep it as guidance" (10-31): it guides the plan; do not write
 it into the charter or memory as his rule unless he says yes.
 
 ## Where things stand (facts with ids)
