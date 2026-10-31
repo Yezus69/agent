@@ -284,6 +284,29 @@ def film(name, picks, runs, out, rng, k=12):
             cv2.imwrite(str(out / f"{name}_{kind}.jpg"), np.ascontiguousarray(np.concatenate(tiles, 0)[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 85])
 
 
+def felt(lv, first):
+    from couch.agent.squirrel import Pain
+    pain, lost = Pain(lv.shape[1]), np.zeros(lv.shape, np.int16)
+    for j in range(len(lv)):
+        got, _, back = pain.step(lv[j], first[j], np.zeros(lv.shape[1], bool))
+        for i in np.flatnonzero(got):
+            lost[max(j - back[i], 0), i] += got[i]
+    return lost
+
+
+def suspects(lv, first, within=30):
+    from couch.agent.squirrel import Pain
+    pain, out, last = Pain(lv.shape[1]), [], {}
+    for j in range(len(lv)):
+        got, up, back = pain.step(lv[j], first[j], np.zeros(lv.shape[1], bool))
+        for i in np.flatnonzero(got):
+            last[i] = j - back[i]
+        for i in np.flatnonzero(up):
+            if i in last and j - last[i] <= within:
+                out.append((last.pop(i), int(i)))
+    return out
+
+
 def pick(a):
     import torch
 
@@ -294,31 +317,38 @@ def pick(a):
     runs, rng = [Run(r) for r in RUNS], np.random.default_rng(a.seed)
     bodies = [b for b in range(32) if b not in HELD]
     taken = {(r["arm"], r["body"], r["t"]) for d in a.labels.split(",") for r in map(json.loads, open(Path(d) / "labels.jsonl"))}
-    cands = []
+    cands, sus = [], []
     for run in runs:
-        rows, P, _ = sense(head, run, bodies, dev, probs=True)
+        rows, P, first = sense(head, run, bodies, dev, probs=True)
         unsure = (P[..., -1] < 0.5) & (P[..., :UNITS + 1].max(-1) < 0.9)
         for j, b in zip(*np.nonzero(unsure), strict=True):
-            tick = int(rows[j] - run.off - 1)
-            cands.append((run, bodies[b], (tick + 60) // 10 * 10))
+            cands.append((run, bodies[b], (int(rows[j] - run.off - 1) + 60) // 10 * 10))
+        conf, lv = P[..., :UNITS + 1].max(-1), P[..., :UNITS + 1].argmax(-1)
+        lv = np.where((P[..., -1] < 0.5) & (conf >= float(head.gate)), lv, -1)
+        for j, b in suspects(lv, first):
+            sus.append((run, bodies[b], (int(rows[j] - run.off - 1) + 60) // 10 * 10))
     out = []
-    for j in rng.permutation(len(cands)):
-        if len(out) >= a.unsure:
-            break
-        run, b, end = cands[j]
-        ts = run.strip(b, end)
-        if ts and not any((run.arm, b, t) in taken for t in ts):
-            out.append(("unsure", run.arm, b, ts))
-            taken |= {(run.arm, b, t) for t in ts}
+    for why, pool, k in (("suspect", sus, a.suspect), ("unsure", cands, a.unsure)):
+        got = 0
+        for j in rng.permutation(len(pool)):
+            if got >= k:
+                break
+            run, b, end = pool[j]
+            ts = run.strip(b, end)
+            if ts and not any((run.arm, b, t) in taken for t in ts):
+                out.append((why, run.arm, b, ts))
+                taken |= {(run.arm, b, t) for t in ts}
+                got += 1
     out += random_strips(runs, a.random, rng, set(bodies), taken)
     json.dump(out, open(a.out, "w"))
-    print(json.dumps({"unsure_ticks": len(cands), "unsure": sum(x[0] == "unsure" for x in out), "random": sum(x[0] == "random" for x in out)}), flush=True)
+    print(json.dumps({"unsure_ticks": len(cands), "suspect_pains": len(sus), "suspect": sum(x[0] == "suspect" for x in out), "unsure": sum(x[0] == "unsure" for x in out),
+                      "random": sum(x[0] == "random" for x in out)}), flush=True)
 
 
 def read(a):
     import torch
 
-    from couch.agent.squirrel import Health, Pain
+    from couch.agent.squirrel import Health
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     dev = torch.device(a.device)
@@ -332,8 +362,7 @@ def read(a):
         evs, picks = [], []
         for run in runs:
             rows, lv, first = sense(head, run, HELD, dev)
-            pain = Pain(len(HELD))
-            lost = np.stack([pain.step(lv[j], first[j], np.zeros(len(HELD), bool))[0] for j in range(len(rows))])
+            lost = felt(lv, first)
             for j, b in enumerate(HELD):
                 e = events(rows - run.off - 1, lost[:, j], tels[run.arm], b)
                 evs.append(e)
@@ -400,6 +429,7 @@ def main():
     q.add_argument("--head", required=True)
     q.add_argument("--labels", required=True, help="comma-separated label dirs whose frames are not asked again")
     q.add_argument("--unsure", type=int, default=300, help="strips around ticks where the head hesitates between units (telemetry-free)")
+    q.add_argument("--suspect", type=int, default=0, help="strips around the head's pains that heal again within 3 s - what a confident misread looks like (telemetry-free)")
     q.add_argument("--random", type=int, default=100)
     q.add_argument("--seed", type=int, default=41)
     q.add_argument("--device", default="cuda:0")

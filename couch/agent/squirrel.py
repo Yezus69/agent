@@ -190,8 +190,8 @@ class Health(nn.Module):
 
 
 class Pain:
-    def __init__(self, n, hold=3):
-        self.hold = hold
+    def __init__(self, n, hold=10, need=7):
+        self.hold, self.need = hold, need
         self.ring, self.ref = np.full((hold, n), -1, np.int16), np.full(n, -1, np.int16)
 
     def step(self, lv, first, dark):
@@ -199,13 +199,16 @@ class Pain:
         self.ring[:, first], self.ref[first] = -1, -1
         self.ring = np.roll(self.ring, 1, 0)
         self.ring[0] = np.where(np.asarray(dark, bool), -1, lv)
-        lvl = self.ring[0]
-        stable = (self.ring == lvl).all(0) & (lvl >= 0)
+        known = self.ring >= 0
+        lvl = self.ring[known.argmax(0), np.arange(self.ring.shape[1])]
+        same = self.ring == lvl
+        stable = known.any(0) & (known.sum(0) >= self.need) & (same | ~known).all(0)
         self.ref = np.where(stable & (self.ref < 0), lvl, self.ref).astype(np.int16)
         drop, up = stable & (lvl < self.ref), stable & (lvl > self.ref)
         lost = np.where(drop, self.ref - lvl, 0).astype(np.int16)
+        back = np.where(drop, self.hold - 1 - same[::-1].argmax(0), 0)
         self.ref = np.where(drop | up, lvl, self.ref).astype(np.int16)
-        return lost, up
+        return lost, up, back
 
 
 class Head(nn.Module):

@@ -105,7 +105,9 @@ def label_pain(agent, w, shuffle=False, seed=0, chunk=512):
         k = rows[s:s + chunk] % rp.c
         lv = agent.health.read(torch.as_tensor(rp.x[k], device=agent.dev)).cpu().numpy()
         for j in range(len(k)):
-            lost[s + j] = pain.step(lv[j], rp.f[k[j]], np.zeros(rp.n, bool))[0]
+            got, _, back = pain.step(lv[j], rp.f[k[j]], np.zeros(rp.n, bool))
+            for i in np.flatnonzero(got):
+                lost[max(s + j - back[i], 0), i] += got[i]
     if shuffle:
         rng = np.random.default_rng([seed, 17])
         ok = ~rp.dead[rows % rp.c]

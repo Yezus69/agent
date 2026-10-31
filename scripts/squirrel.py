@@ -246,13 +246,13 @@ class Hurt:
         return {"events": 0, "units": 0, "late": 0, "heals": 0}
 
     def step(self, row, first, dark, t):
-        lost, up = self.sense.step(self.ag.sensed, first, dark)
+        lost, up, back = self.sense.step(self.ag.sensed, first, dark)
         if lost.any():
             with open(self.path, "a") as fh:
                 for i in np.flatnonzero(lost):
-                    ok = self.ag.replay.reward(row, int(i), -self.w * float(lost[i]), death=False, pain=True)
+                    ok = self.ag.replay.reward(row - int(back[i]), int(i), -self.w * float(lost[i]), death=False, pain=True)
                     self.acc["late"] += int(not ok)
-                    fh.write(json.dumps({"tick": int(t), "body": int(i), "units": int(lost[i]), "row": int(row)}) + "\n")
+                    fh.write(json.dumps({"tick": int(t - back[i]), "body": int(i), "units": int(lost[i]), "row": int(row - back[i]), "seen": int(t)}) + "\n")
         self.acc["events"] += int((lost > 0).sum())
         self.acc["units"] += int(lost.sum())
         self.acc["heals"] += int(up.sum())

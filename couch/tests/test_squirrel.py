@@ -736,16 +736,25 @@ def test_imagination_reward_adds_the_sense_change_along_each_imagined_path(tmp_p
     assert sq.load(str(path), 2, DEV, learn=False).imag_ps == 2.5
 
 
-def test_pain_pays_each_held_drop_once_and_never_a_heal_a_flicker_dark_or_unknown_frame():
-    pain = sq.Pain(3)
-    seq = [8, 8, 8, 7, 6, 5, 5, 5, 5, 6, 6, 6, 4, 6, 6, 6, 6, 3, 3, 3]
-    lost = [pain.step(np.array([v, 8, 8]), np.zeros(3, bool), np.zeros(3, bool))[0][0] for v in seq]
-    assert lost[7] == 3 and sum(lost) == 3 + 3 and lost[19] == 3 and sum(1 for v in lost if v) == 2
+def test_pain_pays_a_loss_held_most_of_a_second_once_at_its_start_and_never_a_heal_a_flicker_or_dark():
+    def run(seq, n_first=(0,), dark=()):
+        pain, out = sq.Pain(1), []
+        for t, v in enumerate(seq):
+            lost, up, back = pain.step(np.array([v]), np.array([t in n_first]), np.array([t in dark]))
+            out.append((int(lost[0]), int(back[0])))
+        return out
+    seq = [8] * 12 + [7, 6] + [5] * 12 + [6] * 12 + [5] * 4 + [6] * 12
+    out = run(seq)
+    paid = [(t, v, b) for t, (v, b) in enumerate(out) if v]
+    assert paid == [(14 + 9, 3, 9)] and 14 + 9 - 9 == 14
+    seq = [4] * 12 + [3] * 6 + [4] * 12 + [-1, 3, -1, 3, 3, 3, -1, 3, 3, 3] + [3] * 5
+    paid = [(t, v, b) for t, (v, b) in enumerate(run(seq)) if v]
+    assert len(paid) == 1 and paid[0][1] == 1 and paid[0][0] - paid[0][2] == 31
+    seq = [8] * 12 + [2] * 12
+    assert sum(v for v, _ in run(seq, dark=set(range(12, 24)))) == 0 and sum(v for v, _ in run([-1] * 30)) == 0
     pain = sq.Pain(1)
-    out = []
-    for t, (v, dark) in enumerate([(8, 0)] * 3 + [(-1, 0)] * 4 + [(2, 1)] * 4 + [(8, 0)] * 3 + [(7, 0)] * 3):
-        out.append(int(pain.step(np.array([v]), np.array([t == 0]), np.array([bool(dark)]))[0][0]))
-    assert out == [0] * 16 + [1]
+    for t in range(12):
+        pain.step(np.array([7]), np.array([t == 0]), np.zeros(1, bool))
     pain.step(np.array([7]), np.array([True]), np.zeros(1, bool))
     assert pain.ref[0] == -1
 
