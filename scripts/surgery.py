@@ -22,10 +22,10 @@ from ladder import HIGH, LAND, NEAR, SUMMIT
 from landings import telemetry
 
 ZONES = ("climb", "slope", "foot", "base", "course_low", "course_entry", "grounds", "castle", "courtyard", "other_level", "transition", "none")
-GROUPS = {"wm": ("enc", "rssm", "dec", "rew", "reach"), "actor": ("actor",), "critic": ("critic", "outcome"), "ens": ("ens",), "map": ("phi", "prog", "qout"), "ps": ("ps",)}
-TERMS = {"wm": ("rec", "rew", "dyn", "rep", "contrast", "reach"), "ens": ("ens",), "actor": ("actor_ext", "actor_int", "actor_goal", "actor_ent", "sil"),
+GROUPS = {"wm": ("enc", "rssm", "dec", "rew", "reach"), "actor": ("actor",), "critic": ("critic", "outcome"), "ens": ("ens",), "map": ("phi", "prog", "qout"), "ps": ("ps",), "pot": ("pot",)}
+TERMS = {"wm": ("rec", "rew", "dyn", "rep", "contrast", "reach"), "ens": ("ens",), "actor": ("actor_ext", "actor_int", "actor_goal", "actor_ent", "sil", "actor_pawr"), "pot": ("pot",),
          "critic": ("critic_ext_ret", "critic_ext_slow", "critic_int_ret", "critic_int_slow", "critic_goal_ret", "critic_goal_slow", "critic_mc", "outcome_mc"), "ps": ("ps_huber", "ps_bt", "ps_l2")}
-CLIP = {"wm": 1000.0, "actor": 100.0, "critic": 100.0, "ens": 100.0, "map": 100.0, "ps": 100.0}
+CLIP = {"wm": 1000.0, "actor": 100.0, "critic": 100.0, "ens": 100.0, "map": 100.0, "ps": 100.0, "pot": 100.0}
 HEADS = ("ps", "v_ext", "v_int", "v_goal", "v_slow", "outcome", "rew", "ent", "disag")
 OFFS = np.arange(-300, 51, 5)
 LAGS = (1, 10, 50, 150, 300)
@@ -305,7 +305,7 @@ def activations(ag, x, a, f):
     return layers, rssm
 
 
-def ac_terms(ag, feat, gfeat, gm, real, trust=None):
+def ac_terms(ag, feat, gfeat, gm, real, trust=None, pw=None):
     gam, D, dev = ag.gamma, ag.rssm.deter, ag.dev
     f0, g, m = feat.flatten(0, 1), gfeat.flatten(0, 1), gm.flatten()
     tw = (torch.ones(f0.shape[0], device=dev) if trust is None else trust.to(dev).float())[None]
@@ -354,6 +354,10 @@ def ac_terms(ag, feat, gfeat, gm, real, trust=None):
         if ag.sil and okS.any() and wt.sum() > 0:
             lpr, _ = logp_ent(ag.actor(fe[:, :-1], torch.zeros_like(fe[:, :-1]), torch.zeros(fe.shape[0], fe.shape[1] - 1, device=dev)), did)
             out["sil"] = ag.sil * (-(wt * lpr).sum() / wt.sum().clamp(min=1.0))
+        if pw is not None and pw[2].any():
+            n = pw[1].shape[1]
+            lpp, _ = logp_ent(ag.actor(fe[:, :n], torch.zeros_like(fe[:, :n]), torch.zeros(fe.shape[0], n, device=dev)), did[:, :n])
+            out["actor_pawr"] = ag.pawr * (-(pw[1] * lpp)[pw[2]].mean())
         cl = ag.critic(feats[:-1], G[:-1], Mk[:-1]).float()
         for k, nm in enumerate(("ext", "int", "goal")):
             c = cl[..., k * BINS:(k + 1) * BINS]
@@ -440,7 +444,7 @@ def adam_denom(ag, opt, name):
     if not opt or name not in opt or not opt[name]["state"]:
         return out
     groups = {"wm": [p for m in (ag.enc, ag.rssm, ag.dec, ag.rew, ag.reach) for p in m.parameters()], "actor": list(ag.actor.parameters()), "critic": list(ag.critic.parameters()) + list(ag.outcome.parameters()),
-              "ens": list(ag.ens.parameters()), "map": [p for m in (ag.phi, ag.prog, ag.qout) for p in m.parameters()], "ps": list(ag.ps.parameters())}
+              "ens": list(ag.ens.parameters()), "map": [p for m in (ag.phi, ag.prog, ag.qout) for p in m.parameters()], "ps": list(ag.ps.parameters()), "pot": list(ag.pot.parameters())}
     pid = {id(p): n for n, p in ag.named_parameters()}
     pg = opt[name]["param_groups"][0]
     for i, p in enumerate(groups[name]):
@@ -487,7 +491,13 @@ def gradients(ag, batch, opt, pl, seed):
         v_slow = ag.values(ag.slow, feat, torch.zeros_like(feat), torch.zeros(B, T, device=dev))[0].float()
     okA = ~Fl[:, 1:]
     okA[:, :BURN] = False
-    t_ac, stats = ac_terms(ag, feat, gfeat, gm, (feat, torch.nan_to_num(Gt), okG, okA & fresh, did, v_slow), trust=ag.imagined(batch, T))
+    pw = ag.pawr_targets(feat, Rw, Fl, fresh)
+    if pw is not None:
+        with ag.amp():
+            terms["pot"] = ag.twohot.loss(ag.pot(feat[:, BURN:pw[0].shape[1]]), pw[0][:, BURN:]).mean()
+    t_ac, stats = ac_terms(ag, feat, gfeat, gm, (feat, torch.nan_to_num(Gt), okG, okA & fresh, did, v_slow), trust=ag.imagined(batch, T), pw=pw)
+    if pw is not None:
+        stats |= {"pawr_rows": sig(float(pw[2].float().mean())), "pawr_sd": sig(float(pw[3])), "pawr_A_mean": sig(float(pw[4][pw[2]].mean())) if pw[2].any() else None}
     terms |= t_ac
     jb = None
     if pl is not None:

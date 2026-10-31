@@ -500,6 +500,7 @@ class Squirrel(nn.Module):
         self.prog = mlp(F_ + MAPD, NC, z["units"], zero=True)
         self.qout = mlp(F_, NC, z["units"], zero=True)
         self.ps = mlp(F_, 1, z["units"] // 4)
+        self.pot = mlp(F_, BINS, z["units"], zero=True)
         self.twohot = TwoHot()
         self.register_buffer("lam_map", torch.ones(()))
         self.register_buffer("ret_lo", torch.zeros(NS))
@@ -507,10 +508,11 @@ class Squirrel(nn.Module):
         self.register_buffer("int_m", torch.ones(()))
         self.register_buffer("a_std", torch.ones(()))
         self.register_buffer("dcent", torch.tensor(DCENT))
+        self.register_buffer("pawr_sd", torch.zeros(()))
         self.to(self.dev)
         self.make_opt()
         self.replay = Replay(cap, n, arrays) if learn else None
-        self.stores, self.keep, self.keep_share, self.keep_min = None, None, 0.0, 16
+        self.stores, self.keep, self.keep_share, self.keep_min, self.pawr, self.pawr_k = None, None, 0.0, 16, 0.0, 10
         self.rng, self.arng = np.random.default_rng(seed), np.random.default_rng([seed, 99])
         self.gen = torch.Generator(device="cpu").manual_seed(seed)
         self.goal_f, self.depth, self.nav_stats = torch.zeros(0, F_, device=self.dev), np.zeros(n, int), {}
@@ -520,11 +522,13 @@ class Squirrel(nn.Module):
     def make_opt(self):
         wm = [p for m in (self.enc, self.rssm, self.dec, self.rew, self.reach) for p in m.parameters()]
         self.groups = {"wm": wm, "actor": list(self.actor.parameters()), "critic": list(self.critic.parameters()) + list(self.outcome.parameters()), "ens": list(self.ens.parameters()),
-                       "map": list(self.phi.parameters()) + list(self.prog.parameters()) + list(self.qout.parameters()), "ps": list(self.ps.parameters())}
+                       "map": list(self.phi.parameters()) + list(self.prog.parameters()) + list(self.qout.parameters()), "ps": list(self.ps.parameters()),
+                       "pot": list(self.pot.parameters())}
         self.opt = {"wm": torch.optim.Adam(wm, 1e-4, eps=1e-8), "actor": torch.optim.Adam(self.groups["actor"], self.lr, eps=1e-5),
                     "critic": torch.optim.Adam(self.groups["critic"], self.lr, eps=1e-5), "ens": torch.optim.Adam(self.groups["ens"], 1e-4, eps=1e-8),
-                    "map": torch.optim.Adam(self.groups["map"], 3e-4, eps=1e-5), "ps": torch.optim.AdamW(self.groups["ps"], 3e-4, eps=1e-5, weight_decay=0.05)}
-        self.clip = {"wm": 1000.0, "actor": 100.0, "critic": 100.0, "ens": 100.0, "map": 100.0, "ps": 100.0}
+                    "map": torch.optim.Adam(self.groups["map"], 3e-4, eps=1e-5), "ps": torch.optim.AdamW(self.groups["ps"], 3e-4, eps=1e-5, weight_decay=0.05),
+                    "pot": torch.optim.Adam(self.groups["pot"], self.lr, eps=1e-5)}
+        self.clip = {"wm": 1000.0, "actor": 100.0, "critic": 100.0, "ens": 100.0, "map": 100.0, "ps": 100.0, "pot": 100.0}
 
     def fresh_heads(self, seed=0):
         torch.manual_seed(seed)
@@ -536,6 +540,8 @@ class Squirrel(nn.Module):
         self.critic = Head(self.feat, NS * BINS, z["units"], zero=True).to(self.dev)
         self.slow = copy.deepcopy(self.critic).requires_grad_(False)
         self.outcome = mlp(self.feat, BINS, z["units"], zero=True).to(self.dev)
+        self.pot = mlp(self.feat, BINS, z["units"], zero=True).to(self.dev)
+        self.pawr_sd.zero_()
         self.ret_lo.zero_()
         self.ret_hi.zero_()
         self.a_std.fill_(1.0)
@@ -784,6 +790,30 @@ class Squirrel(nn.Module):
         want = self.replay.t * self.n * self.ratio / (self.B * self.T * fresh)
         return max(0, int(want) - self.online)
 
+    def pawr_targets(self, feat, r, f, fresh):
+        B, T = f.shape
+        K, n = self.pawr_k, T - self.pawr_k
+        if not self.pawr or n <= BURN + 1:
+            return None
+        with torch.no_grad(), self.amp():
+            phi = self.ps(feat).float().squeeze(-1)
+            vp = self.twohot.mean(self.pot(feat)).float()
+        cut, ev = f | (r < 0), r.clamp(max=0.0)
+        rp = torch.zeros_like(phi)
+        rp[:, 1:] = self.gamma * phi[:, 1:] - phi[:, :-1]
+        acc, live, disc = torch.zeros(B, n, device=self.dev), torch.ones(B, n, device=self.dev), 1.0
+        for k in range(1, K + 1):
+            c = cut[:, k:k + n].float()
+            acc = acc + live * disc * (ev[:, k:k + n] + (1.0 - c) * rp[:, k:k + n])
+            live, disc = live * (1.0 - c), disc * self.gamma
+        y = acc + live * disc * vp[:, K:K + n]
+        A = y - vp[:, :n]
+        mask = fresh[:, :n] & ~cut[:, 1:n + 1]
+        mask[:, :BURN] = False
+        sd = A[mask].std() if mask.sum() > 1 else torch.ones((), device=self.dev)
+        sd = torch.where(self.pawr_sd > 0, 0.99 * self.pawr_sd + 0.01 * sd, sd)
+        return y, (A / sd.clamp(min=1e-6)).clamp(-3.0, 3.0), mask, sd, A
+
     def imagined(self, batch, T):
         if len(batch) < 7 or not np.asarray(batch[6]).any():
             return None
@@ -945,8 +975,19 @@ class Squirrel(nn.Module):
         okA = ~f[:, 1:]
         okA[:, :BURN] = False
         okA = okA & fresh
-        ac = self.ac_step(feat.flatten(0, 1), gfeat.flatten(0, 1), gm.flatten(), log, real=(feat, torch.nan_to_num(G), ok, okA, did, v_slow), trust=self.imagined(batch, T))
+        pw, pot = self.pawr_targets(feat, r, f, fresh), {}
+        if pw is not None:
+            y, padv, pmask, psd, A = pw
+            n = y.shape[1]
+            with self.amp():
+                lpot = self.twohot.loss(self.pot(feat[:, BURN:n]), y[:, BURN:]).mean()
+            pot = {"pot_loss": float(lpot.detach()), "g_pot": float(self.step_opt("pot", lpot)), "pawr_rows": float(pmask.float().mean()), "pawr_sd": float(psd),
+                   "pawr_A_mean": float(A[pmask].mean()) if pmask.any() else 0.0}
+        ac = self.ac_step(feat.flatten(0, 1), gfeat.flatten(0, 1), gm.flatten(), log, real=(feat, torch.nan_to_num(G), ok, okA, did, v_slow) + ((padv, pmask) if pw is not None else (None, None)),
+                          trust=self.imagined(batch, T))
         with torch.no_grad():
+            if pw is not None:
+                self.pawr_sd.copy_(psd)
             for s, c in zip(self.slow.parameters(), self.critic.parameters()):
                 s.mul_(0.98).add_(c, alpha=0.02)
         self.updates += 1
@@ -955,7 +996,7 @@ class Squirrel(nn.Module):
                           "contrast": float(con.detach()), "contrast_acc": con_acc, "reach": float(rch.detach()), "reach_acc": rch_acc,
                           "g_wm": float(g_wm), "g_ens": float(g_ens), "r_batch_sum": float(r.sum()), "r_pos": int((r > 0).sum()), "r_neg": int((r < 0).sum()),
                           "G_rows": int(ok.sum()), "G_mean": float(G[ok].mean()) if ok.any() else 0.0, "G_max": float(G[ok].max()) if ok.any() else 0.0,
-                          "V_real": float(v_slow[ok].mean()) if ok.any() else 0.0, **ac, **mp}
+                          "V_real": float(v_slow[ok].mean()) if ok.any() else 0.0, **ac, **mp, **pot}
         return self.stats
 
     def ac_step(self, f0, g, m, log=True, real=None, trust=None):
@@ -1002,7 +1043,7 @@ class Squirrel(nn.Module):
             lp, ent = logp_ent(self.actor(feats[:-1], G[:-1], Mk[:-1]), acts)
             actor = -(w * tw[None] * (lp * adv + self.eta * ent)).mean()
             if real is not None and self.sil:
-                fe, Gr, ok, okA, did, vs = real
+                fe, Gr, ok, okA, did, vs = real[:6]
                 okS = ok[:, :-1] & okA
                 wt = ((Gr[:, :-1] - vs[:, :-1]).clamp(0.0, 2.0) * (Gr[:, :-1] > 0) * okS).detach()
                 if okS.any() and wt.sum() > 0:
@@ -1010,6 +1051,13 @@ class Squirrel(nn.Module):
                     sil = -(wt * lpr).sum() / wt.sum().clamp(min=1.0)
                     actor = actor + self.sil * sil
                     sil_pos, sil_w = float((wt > 0).sum() / okS.sum()), float(wt.sum() / okS.sum())
+            pawr = torch.zeros((), device=self.dev)
+            if real is not None and len(real) > 7 and real[6] is not None and real[7].any():
+                fe, did, padv, pmask = real[0], real[4], real[6], real[7]
+                n = padv.shape[1]
+                lpp, _ = logp_ent(self.actor(fe[:, :n], torch.zeros_like(fe[:, :n]), torch.zeros(fe.shape[0], n, device=self.dev)), did[:, :n])
+                pawr = -(padv * lpp)[pmask].mean()
+                actor = actor + self.pawr * pawr
         g_a = self.step_opt("actor", actor)
         with self.amp():
             cl = self.critic(feats[:-1], G[:-1], Mk[:-1]).float()
@@ -1033,7 +1081,7 @@ class Squirrel(nn.Module):
                 "r_goal": float(r_goal.sum(0)[gm].mean()) if gm.any() else 0.0, "goal_d_start": float(d[0][gm].mean()) if gm.any() else 0.0,
                 "goal_d_end": float(d[-1][gm].mean()) if gm.any() else 0.0, "S_ext": float(S[0]), "S_int": float(S[1]), "S_goal": float(S[2]),
                 "g_actor": float(g_a), "g_critic": float(g_c), "sil": float(sil.detach()), "sil_pos": sil_pos, "sil_w": sil_w, "mc": float(mc.detach()),
-                "memory_starts": float((tw <= 0).float().mean())}
+                "memory_starts": float((tw <= 0).float().mean()), "pawr": float(pawr.detach())}
 
     def train(self, budget=None):
         k = self.due() if budget is None else min(budget, self.due())
@@ -1047,7 +1095,7 @@ class Squirrel(nn.Module):
                 "rng": self.rng.bit_generator.state, "gen": self.gen.get_state(), "torch": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
                 "cfg": {"n": self.n, "shuffle": self.shuffle, "beta": self.beta, "ratio": self.ratio, "size": self.size, "B": self.B, "T": self.T, "Hz": self.Hz, "old": self.old,
                         "gamma": self.gamma, "lam": self.lam, "eta": self.eta, "warm": self.warm, "contrast": self.contrast_w, "goal_p": self.goal_p, "plan": self.plan,
-                        "plan_h": self.plan_h, "explore": self.explore, "kappa": self.kappa, "mc": self.mc, "sil": self.sil, "stick": self.stick, "lr": self.lr, "plan_q": self.plan_q, "plan_prior": self.plan_prior, "plan_m": self.plan_m, "nav": self.nav, "ps_delta": self.ps_delta, "imag_ps": self.imag_ps, "keep_share": self.keep_share, "cap": None if self.replay is None else self.replay.c * self.n},
+                        "plan_h": self.plan_h, "explore": self.explore, "kappa": self.kappa, "mc": self.mc, "sil": self.sil, "stick": self.stick, "lr": self.lr, "plan_q": self.plan_q, "plan_prior": self.plan_prior, "plan_m": self.plan_m, "nav": self.nav, "ps_delta": self.ps_delta, "imag_ps": self.imag_ps, "keep_share": self.keep_share, "pawr": self.pawr, "pawr_k": self.pawr_k, "cap": None if self.replay is None else self.replay.c * self.n},
                 "replay_t": None if self.replay is None else self.replay.t, "goal_f": self.goal_f.cpu()}
 
     def save(self, path, replay=False):
@@ -1098,7 +1146,7 @@ def adapt(sd, ref):
     for k in ref:
         if k not in out:
             out[k] = ref[k]
-            legacy = legacy or not k.startswith(("phi.", "prog.", "qout.", "lam_map", "ps."))
+            legacy = legacy or not k.startswith(("phi.", "prog.", "qout.", "lam_map", "ps.", "pot.", "pawr_sd"))
     return out, legacy
 
 
@@ -1204,7 +1252,7 @@ def load(path, n, device="cuda", learn=True, replay=True, **kw):
     agent = Squirrel(n, device, learn=learn, **(keep | {k: v for k, v in kw.items() if v is not None}))
     if path and Path(path).exists():
         agent.restore(path, replay=replay and learn and cfg.get("n") == n, opt=learn)
-    agent.ps_delta, agent.imag_ps = float(cfg.get("ps_delta", 0.0)), float(cfg.get("imag_ps", 0.0))
+    agent.ps_delta, agent.imag_ps, agent.pawr, agent.pawr_k = float(cfg.get("ps_delta", 0.0)), float(cfg.get("imag_ps", 0.0)), float(cfg.get("pawr", 0.0)), int(cfg.get("pawr_k", 10))
     return agent
 
 

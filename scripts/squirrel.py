@@ -765,6 +765,8 @@ def stores_of(a):
 def wire(agent, a, run):
     from couch.agent.squirrel import Keep
     agent.keep_share, agent.keep_min = float(a.mem_share), int(a.mem_min)
+    if a.pawr is not None:
+        agent.pawr, agent.pawr_k = float(a.pawr), int(a.pawr_k)
     if a.mem_share > 0:
         agent.keep = Keep(Path(run) / "memory", cap=a.mem_cap)
 
@@ -1121,6 +1123,8 @@ def main():
     ap.add_argument("--mem-top", type=float, default=0.9, help="a reviewed life enters the memory when its peak rating is at least this quantile of the last 100 relabelled reviews' peaks (the control: a random tenth)")
     ap.add_argument("--mem-back", type=int, default=400, help="ticks before the peak copied into the memory")
     ap.add_argument("--mem-after", type=int, default=40)
+    ap.add_argument("--pawr", type=float, default=None, help="weight of the actor's update on real decisions credited by the progress sense's change over the next --pawr-k ticks plus a value head (pot) learned by TD on that change (deaths cost as in the replay); advantages scaled to unit variance and clipped at 3 (default: the checkpoint's, else 0 = off)")
+    ap.add_argument("--pawr-k", type=int, default=10, help="ticks of the sense's change that credit a decision before the pot value takes over (10 = 1 s)")
     ap.add_argument("--judge-model", default="gpt-6.1-terra")
     ap.add_argument("--judge-effort", default="medium")
     ap.add_argument("--judge-cap", type=int, default=80)
