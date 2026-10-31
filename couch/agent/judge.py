@@ -65,6 +65,41 @@ def rubric_prompt(brief, star):
             "was last reached. Answer with JSON {\"milestones\": [{\"name\": ..., \"looks\": ...}, ...]}.")
 
 
+GAME_RUBRIC = {"type": "object", "properties": {"stars": {"type": "array", "items": {"type": "object", "properties": {"star": {"type": "string"}, "milestones": {"type": "array",
+               "items": {"type": "object", "properties": {"name": {"type": "string"}, "looks": {"type": "string"}}, "required": ["name", "looks"], "additionalProperties": False}}},
+               "required": ["star", "milestones"], "additionalProperties": False}}}, "required": ["stars"], "additionalProperties": False}
+
+
+def game_rubric_prompt(brief, held, most=6):
+    return ("What the game's manual and its own screens tell a player:\n" + brief + f"\nThe player holds {held} stars. From the manual and what you know, "
+            f"name the stars this player could get next - up to {most}, the ones nearest for a player who holds that many stars and starts a fresh life - and for "
+            "each list in order the milestones a player passes from the start of a life to holding it, each with a short name and what the screen looks like "
+            "there, so that someone could tell from a screenshot which milestone was last reached. Answer with JSON {\"stars\": [{\"star\": ..., \"milestones\": "
+            "[{\"name\": ..., \"looks\": ...}, ...]}, ...]}.")
+
+
+def game_review_prompt(brief, held, k, secs, rubric, fine=True):
+    text = ("You are reviewing a recording of one life of an agent that is learning to play a video game from its own experience. What the game's "
+            "manual and its own screens tell a player:\n" + brief + f"\nThe agent's goal is the game's objective: to get every star. It holds {held} stars, "
+            "so its next goal is a new star - any star it does not hold yet.\n"
+            f"The images show this life's frames in time order: {k} frames over its {secs} seconds, each labelled with its number and the seconds "
+            "since the life began. The life begins at a game restart, right after a death or right after a new star, and ends at the next one.\n"
+            "Before this review you wrote these stars a player holding that many stars could get next, with the milestones on the way to each:\n" +
+            "\n".join(f"{chr(65 + j)}. {s['star']}: " + "; ".join(f"{i}. {m['name']}: {m['looks']}" for i, m in enumerate(s["milestones"])) for j, s in enumerate(rubric)) + "\n"
+            "For every frame, say where Mario is, in a few words of your own, and rate how far along he is toward getting a new star - toward whichever of "
+            "those stars he is nearest to getting from where he is - from 0 (the start of a life) to 100 (touching a new star). The rating is about where Mario "
+            "is and what he has done toward the star - not the camera angle, his health or his lives. Use the whole recording: what happens before and after a "
+            "frame tells you where it is and what changed. Keep the scale the same for every recording, so that the same progress gets the same number in any "
+            "life, consistent with your milestones." + (FINE_GAME if fine else "") +
+            " Answer with JSON: {\"frames\": [{\"n\": <frame number>, \"place\": \"<a few words>\", \"progress\": <0-100>}, ...]}, one entry per frame, in order.")
+    return text
+
+
+FINE_GAME = (" The same spot with the world in the same state gets the same number whether Mario arrives, returns or is leaving; something he changed "
+             "on the way to a star - a switch pressed, an enemy beaten, an object moved - counts while it lasts. Inside one area, a spot nearer the way on "
+             "toward the star gets a higher number than a spot farther from it. Use one decimal place.")
+
+
 FINE = (" Rate where Mario is, not what he did before: the same spot gets the same number whether he arrives, returns or is leaving. Inside one "
         "area, a spot nearer the way on toward the star gets a higher number than a spot farther from it; give two frames the same number only "
         "when Mario is at about the same spot. Use one decimal place.")

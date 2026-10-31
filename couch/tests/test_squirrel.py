@@ -250,7 +250,7 @@ def test_exact_returns_live_equal_offline_and_stop_at_a_restart():
     ok = np.isfinite(G)
     assert np.abs(rp.G[:R][ok] - G[ok]).max() < 1e-4
     assert G[299, 2] == -1.0 and G[200, 2] < 0 and G[310, 2] > 0 and rp.dead[300, 2] and not rp.dead[301, 2]
-    x, a, rr, ff, GG, hh, _ = rp.sample(rng, 64, 32)
+    x, a, rr, ff, GG, hh, _, _ = rp.sample(rng, 64, 32)
     assert np.isnan(GG).any() and np.isfinite(GG).any()
 
 
@@ -313,16 +313,16 @@ def test_positive_events_replay_their_approach_and_deaths_stay_local():
         rp.add(np.zeros((2, *GRID, K), np.int8), np.zeros((2, 1 + NB), np.uint8), np.zeros(2, np.float32), np.array([t == 0] * 2))
     rp.reward(2000, 0, 1.0)
     rng = np.random.default_rng(0)
-    x, a, r, f, G, h, _ = rp.sample(rng, 512, 64, focus=1.0, back=sq.BACK)
+    x, a, r, f, G, h, _, _ = rp.sample(rng, 512, 64, focus=1.0, back=sq.BACK)
     hit = (r != 0).any(1).mean()
     assert 0.45 < hit < 0.65, hit
-    x, a, r, f, G, h, _ = rp.sample(rng, 64, 64, focus=1.0, back=sq.BACK, blind=True)
+    x, a, r, f, G, h, _, _ = rp.sample(rng, 64, 64, focus=1.0, back=sq.BACK, blind=True)
     assert (r != 0).any(1).mean() < 0.1
     rp2 = Replay(4000 * 2, 2)
     for t in range(3500):
         rp2.add(np.zeros((2, *GRID, K), np.int8), np.zeros((2, 1 + NB), np.uint8), np.zeros(2, np.float32), np.array([t == 0] * 2))
     rp2.reward(2000, 1, -1.0)
-    x, a, r, f, G, h, _ = rp2.sample(rng, 64, 64, focus=1.0, back=sq.BACK)
+    x, a, r, f, G, h, _, _ = rp2.sample(rng, 64, 64, focus=1.0, back=sq.BACK)
     assert (r != 0).any(1).all()
 
 
@@ -384,9 +384,9 @@ def test_live_replay_focus_replays_own_events_and_the_twin_does_not():
         rp.add(np.zeros((4, *GRID, K), np.int8), np.zeros((4, 1 + NB), np.uint8), np.zeros(4, np.float32), np.array([t == 0] * 4))
     rp.reward(1500, 2, 1.0)
     rng = np.random.default_rng(0)
-    x, a, r, f, G, h, _ = rp.sample(rng, 64, 64, focus=1.0)
+    x, a, r, f, G, h, _, _ = rp.sample(rng, 64, 64, focus=1.0)
     assert (r != 0).any(1).all()
-    x, a, r, f, G, h, _ = rp.sample(rng, 64, 64, focus=1.0, blind=True)
+    x, a, r, f, G, h, _, _ = rp.sample(rng, 64, 64, focus=1.0, blind=True)
     assert (r != 0).any(1).mean() < 0.1
 
 
@@ -866,3 +866,74 @@ def test_live_loop_writes_pain_from_the_health_sense_without_marking_a_death(tmp
     r = rows[0]["row"]
     assert abs(ag.replay.r[r, 0] + 0.25) < 1e-6 and abs(ag.replay.pain[r, 0] + 0.25) < 1e-6 and not ag.replay.dead[r, 0]
     assert abs(ag.replay.pain[:80].sum() + 0.25) < 1e-6 and ag.replay.dead[:80, 0].sum() == 0
+
+
+def _filled(n=2, R=600):
+    rp = Replay(R * n * 2, n)
+    for t in range(R):
+        rp.add(np.zeros((n, *GRID, K), np.int8), np.zeros((n, 1 + NB), np.uint8), np.zeros(n, np.float32), np.array([t == 0] * n))
+    return rp
+
+
+def test_relabel_rewrites_progress_pay_but_keeps_coin_star_and_pain_pay():
+    import squirrel as drv
+    for pain_returns in (True, False):
+        rp = _filled()
+        rp.pain_returns = pain_returns
+        rp.reward(100, 0, 0.5, death=False)
+        rp.reward(120, 0, 0.1, death=False, counter=True)
+        rp.reward(130, 0, 20.0, death=False, counter=True)
+        rp.reward(140, 0, -0.125, death=False, pain=True)
+        res = drv.relabel(rp, 0, 50, 400, list(range(65, 400, 10)), list(np.linspace(0, 60, len(range(65, 400, 10)))))
+        assert res is not None and abs(res["old"] - 0.5) < 1e-6
+        assert abs(rp.cnt[120, 0] - 0.1) < 1e-6 and abs(rp.cnt[130, 0] - 20.0) < 1e-6
+        assert abs(rp.r[120, 0] - 0.1) < 1e-6 and abs(rp.r[130, 0] - 20.0) < 1e-6
+        assert abs(rp.pain[140, 0] + 0.125) < 1e-6
+        assert abs(rp.r[140, 0] - (-0.125 if pain_returns else 0.0)) < 1e-6
+        assert abs(rp.r[100, 0]) < 1e-6 and rp.r[50:401, 0].sum() > 20.1
+
+
+def test_pain_kept_out_of_returns_leaves_rewards_and_returns_alone():
+    rp = _filled()
+    rp.pain_returns = False
+    G0, r0 = rp.G.copy(), rp.r.copy()
+    assert rp.reward(300, 1, -0.25, death=False, pain=True)
+    assert (rp.r == r0).all() and (rp.G == G0).all() and rp.pain[300, 1] == -0.25 and not rp.dead[300, 1]
+    rp.pain_returns = True
+    assert rp.reward(310, 1, -0.25, death=False, pain=True)
+    assert rp.r[310, 1] == -0.25 and rp.G[309, 1] < 0
+
+
+def test_repay_keeps_counter_rewards():
+    import squirrel as drv
+    rp = _filled()
+    rp.reward(200, 0, 1.0, death=False)
+    rp.reward(220, 0, 0.3, death=False, counter=True)
+    drv.repay_records(rp, 0.5, 1.0)
+    assert abs(rp.cnt[220, 0] - 0.3) < 1e-6 and abs(rp.r[220, 0] - 0.3) < 1e-6 and rp.r[200, 0] > 0.9
+
+
+def test_counter_ledger_pays_each_new_coin_once_and_ignores_flicker_and_jumps():
+    from couch.agent.hud import Ledger
+    L = Ledger(1)
+    seq = [0, 0, 0, 1, 1, 1, 7, 1, 1, 1, 2, 2, 2, 40, 40, 40, 3, 3, 3]
+    ev = [e for t, c in enumerate(seq) for e in L.step(t, [c], [0], [True], [False])]
+    assert [(k, n) for _, _, k, n in ev] == [("coin", 1), ("coin", 1), ("coin", 1)]
+    assert [tick for _, tick, _, _ in ev] == [2, 9, 15]
+    S = Ledger(1)
+    stars = [0] * 6 + [1] * 6 + [3] * 6 + [2] * 6
+    ev = [e for t, s in enumerate(stars) for e in S.step(t, [-1], [s], [False], [False])]
+    assert [(k, n) for _, _, k, n in ev] == [("star", 1), ("star", 1)] and S.held(0) == 2
+
+
+def test_pain_column_reaches_the_decision_credit_only_when_kept_out(tmp_path):
+    ag = Squirrel(2, DEV, seed=0, cap=2000)
+    ag.pawr, ag.pawr_k, ag.pain_k, ag.pain_c = 0.05, 10, 10, 10.0
+    B, T = 2, 40
+    feat = torch.zeros(B, T, ag.feat, device=ag.dev)
+    r, f, fresh, dead = torch.zeros(B, T, device=ag.dev), torch.zeros(B, T, dtype=torch.bool, device=ag.dev), torch.ones(B, T, dtype=torch.bool, device=ag.dev), torch.zeros(B, T, dtype=torch.bool, device=ag.dev)
+    pain = torch.zeros(B, T, device=ag.dev)
+    pain[0, 25] = -0.125
+    y, _, _, _, _, harm = ag.pawr_targets(feat, r, f, fresh, dead, pain)
+    assert y[0, 18] < y[1, 18] and y[0, 10] == y[1, 10]
+    assert harm[0, 20] < 0 and harm[1].abs().sum() == 0

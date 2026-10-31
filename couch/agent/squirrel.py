@@ -273,12 +273,12 @@ def dclass(k):
 
 
 SPEC = {"x": ((GRID[0], GRID[1], K), torch.int8), "a": ((1 + NB,), torch.uint8), "r": ((), torch.float32), "f": ((), torch.bool), "G": ((), torch.float32), "dead": ((), torch.bool), "h": ((), torch.bool),
-        "pain": ((), torch.float32)}
+        "pain": ((), torch.float32), "cnt": ((), torch.float32)}
 
 
 class Replay:
     def __init__(self, cap, n, arrays=None):
-        self.n, self.c = n, cap // n
+        self.n, self.c, self.pain_returns = n, cap // n, True
         if arrays is None:
             arrays = {k: (torch.empty if k in ("x", "a") else torch.zeros)((self.c, n, *s), dtype=d) for k, (s, d) in SPEC.items()}
             arrays |= {"ev": torch.zeros((EVCAP, 2), dtype=torch.int64), "meta": torch.zeros(2, dtype=torch.int64)}
@@ -312,17 +312,22 @@ class Replay:
 
     def add(self, x, a, r, f, h=False):
         k = self.t % self.c
-        self.x[k], self.a[k], self.r[k], self.f[k], self.G[k], self.dead[k], self.h[k], self.pain[k] = x, a, 0.0, f, 0.0, False, h, 0.0
+        self.x[k], self.a[k], self.r[k], self.f[k], self.G[k], self.dead[k], self.h[k], self.pain[k], self.cnt[k] = x, a, 0.0, f, 0.0, False, h, 0.0, 0.0
         self.t += 1
         for i in np.flatnonzero(np.asarray(r) != 0):
             self.reward(self.t - 1, int(i), float(np.asarray(r)[i]))
         return self.t - 1
 
-    def reward(self, row, i, v, death=None, note=0.0, pain=False):
+    def reward(self, row, i, v, death=None, note=0.0, pain=False, counter=False):
         t, lo = self.t, max(0, self.t - self.c)
         if not (lo <= row < t):
             return False
         s, death = row % self.c, (v < 0 and not pain) if death is None else death
+        if pain and not self.pain_returns:
+            self.pain[s, i] += v
+            return True
+        if counter:
+            self.cnt[s, i] += v
         c0 = v - (GAMMA * self.G[s, i] if death and not self.dead[s, i] else 0.0)
         self.r[s, i] += v
         if pain:
@@ -343,7 +348,10 @@ class Replay:
         return True
 
     def clear_rewards(self):
-        self.r[:], self.G[:], self.pain[:], self.meta[1] = 0.0, 0.0, 0.0, 0
+        self.r[:], self.G[:], self.pain[:], self.cnt[:], self.meta[1] = 0.0, 0.0, 0.0, 0.0, 0
+
+    def paid(self, k, i=slice(None)):
+        return self.r[k, i] - (self.pain[k, i] if self.pain_returns else 0.0) - self.cnt[k, i]
 
     def window(self, row, i, T=WIN):
         if not (max(0, self.t - self.c) <= row - T + 1 and row < self.t):
@@ -369,10 +377,10 @@ class Replay:
         e = e[:, None]
         rows = s[:, None] + np.arange(T)
         k = rows % self.c
-        return self.x[k, e], self.a[k, e], self.r[k, e], self.f[k, e], np.where(rows < t - MC_H, self.G[k, e], np.nan).astype(np.float32), self.h[k, e], self.dead[k, e]
+        return self.x[k, e], self.a[k, e], self.r[k, e], self.f[k, e], np.where(rows < t - MC_H, self.G[k, e], np.nan).astype(np.float32), self.h[k, e], self.dead[k, e], self.pain[k, e]
 
     def save(self, path):
-        np.savez(path, x=self.x, a=self.a, r=self.r, f=self.f, G=self.G, dead=self.dead, h=self.h, pain=self.pain, t=self.t)
+        np.savez(path, x=self.x, a=self.a, r=self.r, f=self.f, G=self.G, dead=self.dead, h=self.h, pain=self.pain, cnt=self.cnt, t=self.t)
 
     def load(self, path):
         with np.load(path) as z:
@@ -383,6 +391,7 @@ class Replay:
             self.dead[:] = z["dead"] if "dead" in z else self.r < 0
             self.h[:] = z["h"] if "h" in z else False
             self.pain[:] = z["pain"] if "pain" in z else 0.0
+            self.cnt[:] = z["cnt"] if "cnt" in z else 0.0
             if "G" in z:
                 self.G[:] = z["G"]
             else:
@@ -485,7 +494,7 @@ class Stores:
         it, out = self.items[j], np.empty((T, *GRID, K), np.int8)
         for k in range(T):
             out[k] = np.frombuffer(os.pread(it["fd"], self.ROW, ((s + k) * it["n"] + i) * self.ROW), np.int8).reshape(*GRID, K)
-        return out, it["prev"][s:s + T, i], it["r"][s:s + T, i], it["first"][s:s + T, i], it["G"][s:s + T, i], np.zeros(T, bool), it["r"][s:s + T, i] < 0
+        return out, it["prev"][s:s + T, i], it["r"][s:s + T, i], it["first"][s:s + T, i], it["G"][s:s + T, i], np.zeros(T, bool), it["r"][s:s + T, i] < 0, np.zeros(T, np.float32)
 
     def pick(self, rng, T, held=False, focus=None, back=None):
         focus = self.focus if focus is None else focus
@@ -517,7 +526,7 @@ class Stores:
             rows = [self.q.get() for _ in range(B)]
         else:
             rows = [self.seq(*self.pick(rng, T, held, focus), T) for _ in range(B)]
-        return tuple(np.stack([r[j] for r in rows]) for j in range(7))
+        return tuple(np.stack([r[j] for r in rows]) for j in range(8))
 
 
 class Squirrel(nn.Module):
@@ -564,7 +573,7 @@ class Squirrel(nn.Module):
         self.to(self.dev)
         self.make_opt()
         self.replay = Replay(cap, n, arrays) if learn else None
-        self.stores, self.pawr, self.pawr_k, self.pawr_warm, self.pain_k, self.pain_c = None, 0.0, 10, 1000, None, 1.0
+        self.stores, self.pawr, self.pawr_k, self.pawr_warm, self.pain_k, self.pain_c, self.pain_out = None, 0.0, 10, 1000, None, 1.0, False
         self.rng, self.arng = np.random.default_rng(seed), np.random.default_rng([seed, 99])
         self.gen = torch.Generator(device="cpu").manual_seed(seed)
         self.goal_f, self.depth, self.nav_stats = torch.zeros(0, F_, device=self.dev), np.zeros(n, int), {}
@@ -824,7 +833,7 @@ class Squirrel(nn.Module):
         want = self.replay.t * self.n * self.ratio / (self.B * self.T * fresh)
         return max(0, int(want) - self.online)
 
-    def pawr_targets(self, feat, r, f, fresh, dead):
+    def pawr_targets(self, feat, r, f, fresh, dead, pain=None):
         B, T = f.shape
         K, n = self.pawr_k, T - self.pawr_k
         if not self.pawr or n <= BURN + 1:
@@ -832,14 +841,19 @@ class Squirrel(nn.Module):
         with torch.no_grad(), self.amp():
             phi = self.ps(feat).float().squeeze(-1)
             vp = self.twohot.mean(self.pot(feat)).float()
-        cut, ev = f | dead, r.clamp(max=0.0)
-        hurt, P = torch.where(dead, 0.0, ev), K if self.pain_k is None else self.pain_k
+        P = K if self.pain_k is None else self.pain_k
+        if pain is None:
+            cut, ev = f | dead, r.clamp(max=0.0)
+            hurt, wk = torch.where(dead, 0.0, ev), lambda k: (k <= P) * self.pain_c - 1.0
+        else:
+            cut, ev = f | dead, torch.where(dead, r, torch.zeros_like(r)).clamp(max=0.0)
+            hurt, wk = pain.clamp(max=0.0), lambda k: (k <= P) * self.pain_c
         rp = torch.zeros_like(phi)
         rp[:, 1:] = self.gamma * phi[:, 1:] - phi[:, :-1]
         acc, harm, live, disc = torch.zeros(B, n, device=self.dev), torch.zeros(B, n, device=self.dev), torch.ones(B, n, device=self.dev), 1.0
         for k in range(1, K + 1):
             c = cut[:, k:k + n].float()
-            acc = acc + live * disc * (ev[:, k:k + n] + ((k <= P) * self.pain_c - 1.0) * hurt[:, k:k + n] + (1.0 - c) * rp[:, k:k + n])
+            acc = acc + live * disc * (ev[:, k:k + n] + wk(k) * hurt[:, k:k + n] + (1.0 - c) * rp[:, k:k + n])
             harm = harm + live * disc * hurt[:, k:k + n]
             live, disc = live * (1.0 - c), disc * self.gamma
         y = acc
@@ -969,6 +983,7 @@ class Squirrel(nn.Module):
         G = batch[4] if len(batch) > 4 else self.window_returns(r, f, dead_np)
         fresh = ~torch.as_tensor(batch[5] if len(batch) > 5 else np.zeros_like(f), device=self.dev)[:, 1:]
         dead = torch.as_tensor(dead_np, device=self.dev, dtype=torch.bool)
+        pain = torch.as_tensor(batch[7], device=self.dev, dtype=torch.float32) if self.pain_out and len(batch) > 7 else None
         did = torch.as_tensor(a, device=self.dev)[:, 1:].float()
         x = torch.as_tensor(x, device=self.dev)
         a = onehot(torch.as_tensor(a, device=self.dev))
@@ -1006,7 +1021,7 @@ class Squirrel(nn.Module):
         okA = ~f[:, 1:]
         okA[:, :BURN] = False
         okA = okA & fresh
-        pw, pot = self.pawr_targets(feat, r, f, fresh, dead), {}
+        pw, pot = self.pawr_targets(feat, r, f, fresh, dead, pain), {}
         if pw is not None:
             y, padv, pmask, psd, A, harm = pw
             n = y.shape[1]
@@ -1034,7 +1049,7 @@ class Squirrel(nn.Module):
                           "contrast": float(con.detach()), "contrast_acc": con_acc, "reach": float(rch.detach()), "reach_acc": rch_acc,
                           "g_wm": float(g_wm), "g_ens": float(g_ens), "r_batch_sum": float(r.sum()), "r_pos": int((r > 0).sum()), "r_neg": int((r < 0).sum()),
                           "G_rows": int(ok.sum()), "G_mean": float(G[ok].mean()) if ok.any() else 0.0, "G_max": float(G[ok].max()) if ok.any() else 0.0,
-                          "V_real": float(v_slow[ok].mean()) if ok.any() else 0.0, "r_pain": float(r[~dead].clamp(max=0.0).sum()), **ac, **mp, **pot}
+                          "V_real": float(v_slow[ok].mean()) if ok.any() else 0.0, "r_pain": float(pain.sum()) if pain is not None else float(r[~dead].clamp(max=0.0).sum()), **ac, **mp, **pot}
         return self.stats
 
     def ac_step(self, f0, g, m, log=True, real=None):
@@ -1132,7 +1147,7 @@ class Squirrel(nn.Module):
                 "rng": self.rng.bit_generator.state, "gen": self.gen.get_state(), "torch": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
                 "cfg": {"n": self.n, "shuffle": self.shuffle, "beta": self.beta, "ratio": self.ratio, "size": self.size, "B": self.B, "T": self.T, "Hz": self.Hz, "old": self.old,
                         "gamma": self.gamma, "lam": self.lam, "eta": self.eta, "warm": self.warm, "contrast": self.contrast_w, "goal_p": self.goal_p, "plan": self.plan,
-                        "plan_h": self.plan_h, "explore": self.explore, "kappa": self.kappa, "mc": self.mc, "sil": self.sil, "stick": self.stick, "lr": self.lr, "plan_q": self.plan_q, "plan_prior": self.plan_prior, "plan_m": self.plan_m, "nav": self.nav, "ps_delta": self.ps_delta, "imag_ps": self.imag_ps, "pawr": self.pawr, "pawr_k": self.pawr_k, "pawr_warm": self.pawr_warm, "pain_k": self.pain_k, "pain_c": self.pain_c, "cap": None if self.replay is None else self.replay.c * self.n},
+                        "plan_h": self.plan_h, "explore": self.explore, "kappa": self.kappa, "mc": self.mc, "sil": self.sil, "stick": self.stick, "lr": self.lr, "plan_q": self.plan_q, "plan_prior": self.plan_prior, "plan_m": self.plan_m, "nav": self.nav, "ps_delta": self.ps_delta, "imag_ps": self.imag_ps, "pawr": self.pawr, "pawr_k": self.pawr_k, "pawr_warm": self.pawr_warm, "pain_k": self.pain_k, "pain_c": self.pain_c, "pain_out": self.pain_out, "cap": None if self.replay is None else self.replay.c * self.n},
                 "replay_t": None if self.replay is None else self.replay.t, "goal_f": self.goal_f.cpu()}
 
     def save(self, path, replay=False):
@@ -1296,5 +1311,5 @@ def load(path, n, device="cuda", learn=True, replay=True, **kw):
         agent.restore(path, replay=replay and learn and cfg.get("n") == n, opt=learn)
     agent.ps_delta, agent.imag_ps, agent.pawr, agent.pawr_k = float(cfg.get("ps_delta", 0.0)), float(cfg.get("imag_ps", 0.0)), float(cfg.get("pawr", 0.0)), int(cfg.get("pawr_k", 10))
     agent.pawr_warm = int(cfg.get("pawr_warm", 1000))
-    agent.pain_k, agent.pain_c = cfg.get("pain_k"), float(cfg.get("pain_c", 1.0))
+    agent.pain_k, agent.pain_c, agent.pain_out = cfg.get("pain_k"), float(cfg.get("pain_c", 1.0)), bool(cfg.get("pain_out", False))
     return agent

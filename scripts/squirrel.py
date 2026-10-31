@@ -18,9 +18,12 @@ from couch.agent.judge import (
     ANSWER,
     BASE,
     DEV,
+    GAME_RUBRIC,
     LABEL,
     REVIEW,
     RUBRIC,
+    game_review_prompt,
+    game_rubric_prompt,
     life_sheets,
     prompt,
     review_pairs,
@@ -38,7 +41,7 @@ HZ = 10
 
 
 class Senses:
-    def __init__(self, n, device):
+    def __init__(self, n, device, reader=""):
         from couch.agent.climb import Sense
         from couch.agent.hud import Reader
         from couch.agent.replay import Tokens
@@ -48,6 +51,7 @@ class Senses:
         self.tokens = Tokens().to(self.dev)
         self.tokens.load_state_dict({k[7:]: v for k, v in torch.load(TOKENS, map_location="cpu", weights_only=False)["net"].items() if k.startswith("tokens.")})
         self.lives = Reader(LIVES, self.dev)
+        self.counters = Reader(reader, self.dev) if reader else None
         self.sense = Sense(n, SCENE_C)
 
     @torch.no_grad()
@@ -57,6 +61,7 @@ class Senses:
         dark = (lum < 24) | (lum > 250)
         lives = np.where(dark, -1, self.lives(frames)["lives"])
         mt = tok.float().mean((1, 2)).cpu().numpy()
+        self.read = self.counters(frames) if self.counters is not None else None
         return tok, lives, dark, self.sense.step(t, dark, lives, mt, first)
 
 
@@ -272,11 +277,13 @@ def use_health(agent, path):
 def repay(rp, median, theta, cost, note=0.1):
     lo, t = max(0, rp.t - rp.c), rp.t
     k = np.arange(lo, t) % rp.c
-    pain = rp.pain[k].copy()
-    r, f, dead = rp.r[k] - pain, rp.f[k].copy(), rp.dead[k].copy()
+    pain, cnt = rp.pain[k].copy(), rp.cnt[k].copy()
+    r, f, dead = rp.paid(k), rp.f[k].copy(), rp.dead[k].copy()
     rp.clear_rewards()
     for j, i in np.argwhere(pain != 0):
         rp.reward(lo + int(j), int(i), float(pain[j, i]), death=False, pain=True)
+    for j, i in np.argwhere(cnt != 0):
+        rp.reward(lo + int(j), int(i), float(cnt[j, i]), death=False, counter=True)
     n = rp.n
     lvl, life, ref, pos, ring = np.zeros(n), np.zeros(n), np.full(n, np.nan), np.zeros(n, int), np.full((median, n), np.nan)
     out = {"rows": len(k), "writes": 0, "deaths": 0, "paid_pos": 0.0, "paid_neg": 0.0, "old_paid_pos": float(r[(r > 0) & ~dead].sum()), "old_paid_neg": float(r[(r < 0) & ~dead].sum())}
@@ -308,11 +315,13 @@ def repay(rp, median, theta, cost, note=0.1):
 def repay_records(rp, theta, cost, note=0.1):
     lo, t = max(0, rp.t - rp.c), rp.t
     k = np.arange(lo, t) % rp.c
-    pain = rp.pain[k].copy()
-    r, f, dead = rp.r[k] - pain, rp.f[k].copy(), rp.dead[k].copy()
+    pain, cnt = rp.pain[k].copy(), rp.cnt[k].copy()
+    r, f, dead = rp.paid(k), rp.f[k].copy(), rp.dead[k].copy()
     rp.clear_rewards()
     for j, i in np.argwhere(pain != 0):
         rp.reward(lo + int(j), int(i), float(pain[j, i]), death=False, pain=True)
+    for j, i in np.argwhere(cnt != 0):
+        rp.reward(lo + int(j), int(i), float(cnt[j, i]), death=False, counter=True)
     n = rp.n
     lvl, top = np.zeros(n), np.zeros(n)
     out = {"rows": len(k), "writes": 0, "deaths": 0, "paid": 0.0, "old_paid_pos": float(r[(r > 0) & ~dead].sum()), "old_paid_neg": float(r[(r < 0) & ~dead].sum())}
@@ -342,7 +351,7 @@ def relabel(rp, i, lo, hi, rows, vals, theta=0.1, scale=5.0, note=0.1):
         return None
     s = np.arange(lo, hi + 1)
     sl = s % rp.c
-    old = rp.r[sl, i] - rp.pain[sl, i]
+    old = rp.paid(sl, i)
     dead = rp.dead[sl, i].copy()
     for j in np.flatnonzero((old != 0) & ~dead):
         rp.reward(int(s[j]), i, -float(old[j]), death=False, note=np.inf)
@@ -391,7 +400,7 @@ def relabel_from(rp, path, shuffle=False, seed=0, theta=0.1):
         if not (max(0, rp.t - rp.c) <= lo and hi < rp.t):
             out["outside"] += 1
             continue
-        if prev[(i, L["start"])] != "restart":
+        if prev[(i, L["start"])] == "death":
             out["skipped_after_death"] += 1
             continue
         res = relabel(rp, i, lo, hi, [k + off for k in kk], vals, theta)
@@ -404,8 +413,10 @@ def relabel_from(rp, path, shuffle=False, seed=0, theta=0.1):
 
 class Thinker:
     def __init__(self, run, agent, n, every, k, s2, text, seed=0, keep=420, lo=30, hi=300, prog=None, review=0, brief="", star="", rubric=None, frames=96, margin=5.0, per=64, fine=True, anchors=24, top=0,
-                 relabel=False, shuffle=False):
+                 relabel=False, shuffle=False, game=False, held=None):
         self.run, self.ag, self.n, self.every, self.k, self.s2, self.text, self.top = Path(run), agent, n, every, k, s2, text, top
+        self.game, self.held, self.notes, self.asks = bool(game), held or (lambda i: 0), {}, {}
+        (self.run / "rubrics").mkdir(parents=True, exist_ok=True)
         self.relabel, self.shuffle, self.rng_sh = bool(relabel), bool(shuffle), np.random.default_rng([seed, 31])
         for d in ("judged", "judge_sheets"):
             (self.run / d).mkdir(parents=True, exist_ok=True)
@@ -483,11 +494,37 @@ class Thinker:
             if self.stats["rounds"] < 3:
                 for s_, im in enumerate(imgs):
                     cv2.imwrite(str(self.run / "judge_sheets" / f"{key}_{s_}.jpg"), im[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 90])
-            text = review_prompt(self.brief, self.star, len(kk), (end - born) // 10, self.rubric, self.fine)
+            if self.game:
+                h = self.held(i)
+                rub = self.book(h)
+                if rub is None:
+                    continue
+                text = game_review_prompt(self.brief, h, len(kk), (end - born) // 10, rub, self.fine)
+            else:
+                text = review_prompt(self.brief, self.star, len(kk), (end - born) // 10, self.rubric, self.fine)
             self.pending.append({"key": key, "kind": "review", "body": i, "life": life, "born": born, "end": end, "peak": round(peak[q], 3), "why": "peak" if q in top else "random", "ticks": kk, "row_off": off,
                                  "fut": self.s2.ask(text, imgs, schema=REVIEW, key=key, scale=1)})
         self.stats["rounds"] += 1
         self.stats["asked"] += len(pick)
+
+    def book(self, h):
+        if h in self.notes:
+            return self.notes[h]
+        p = self.run / "rubrics" / f"stars{h}.json"
+        if p.exists():
+            self.notes[h] = json.load(open(p))["stars"]
+            return self.notes[h]
+        f = self.asks.get(h)
+        if f is None:
+            self.asks[h] = self.s2.ask(game_rubric_prompt(self.brief, h), [], schema=GAME_RUBRIC, key=f"rubric{h}")
+        elif f.done():
+            ans = f.result() or {}
+            del self.asks[h]
+            if ans.get("stars"):
+                json.dump(ans, open(p, "w"), indent=1)
+                self.notes[h] = ans["stars"]
+                return self.notes[h]
+        return None
 
     def collect(self):
         rows, rp = {k: [] for k in Judged.KEYS}, self.ag.replay
@@ -545,7 +582,7 @@ class Thinker:
     def hindsight(self, p, ks, rp):
         if not self.relabel or len(ks) < 3 or self.prog is None:
             return None
-        if self.prog.began.get((int(p["body"]), int(p["life"])), "restart") != "restart":
+        if self.prog.began.get((int(p["body"]), int(p["life"])), "restart") == "death":
             self.stats["after_death"] += 1
             return {"skipped": "after_death"}
         vals = np.array([v for _, v in ks], float)
@@ -657,6 +694,10 @@ def wire(agent, a, run):
         agent.pain_k = int(a.pain_k)
     if getattr(a, "pain_c", None) is not None:
         agent.pain_c = float(a.pain_c)
+    if getattr(a, "pain_out", None) is not None:
+        agent.pain_out = bool(a.pain_out)
+    if agent.replay is not None:
+        agent.replay.pain_returns = not agent.pain_out
     if agent.pawr and not (a.pay == "records" and a.death_cost > 0 and not a.shuffle and 1 <= agent.pawr_k <= agent.T - 10):
         raise SystemExit("--pawr needs --pay records with --death-cost > 0 (it reads deaths as the replay's negative rewards), no --shuffle, and 1 <= --pawr-k <= T - 10")
 
@@ -798,14 +839,14 @@ def offline(agent, run, updates, log_every=200, every=2000, keep=False):
 
 
 def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None, marks=(), log_every=60.0, rt=False, keep_min=0.0, pub=None, capture=None, progress=None, thinker=None,
-         trace_min=0.25, pain=None):
+         trace_min=0.25, pain=None, counters=None, coin_pay=0.1, star_pay=20.0):
     run = Path(run)
     t = agent.steps
     off = (agent.replay.t - agent.steps) if agent.learn else 0
     frames = env.step(pads(np.tile(np.array([12] + [0] * NB, np.uint8), (n, 1)), n))
     t_wall, t_log, last = time.time(), time.time(), {"t": t, "u": agent.updates, "time": time.time()}
     t_op, rng_op, t_keep = time.time(), np.random.default_rng(54321), time.time()
-    fresh = lambda: {"death": 0, "arrival": 0, "paid": 0, "unread": 0, "gameover": 0, "written": 0, "late": 0, "press": np.zeros(NB), "ticks": 0, "lat": [], "age": [], "stick": np.zeros(STICK)}
+    fresh = lambda: {"death": 0, "arrival": 0, "paid": 0, "unread": 0, "gameover": 0, "written": 0, "late": 0, "press": np.zeros(NB), "ticks": 0, "lat": [], "age": [], "stick": np.zeros(STICK), "coin": 0, "star": 0}
     acc = fresh()
     while not stop(t, time.time() - t_wall):
         first = env.dones()
@@ -835,6 +876,18 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
         row = agent.observe(tok, np.zeros(n, np.float32), first)
         if pain is not None:
             pain.step(row, first, dark, t)
+        if counters is not None and senses.read is not None:
+            rd = senses.read
+            for i, tick, kind, cnt in counters.step(t, rd["coins"], rd["stars"], rd["shown"][:, 1] & ~np.asarray(dark, bool), dark):
+                v = coin_pay * cnt if kind == "coin" else star_pay
+                ok = agent.replay.reward(tick + off, int(i), float(v), death=False, note=0.1, counter=True) if agent.learn else True
+                acc[kind] += cnt
+                acc["written" if ok else "late"] += 1
+                if kind == "star":
+                    with open(run / "events.jsonl", "a") as fh:
+                        fh.write(json.dumps({"kind": "star", "tick": int(t), "body": int(i), "at": int(tick), "held": int(counters.star_ref[i]), "written": bool(ok)}) + "\n")
+                    if progress is not None:
+                        progress.end(int(i), t, "star")
         if progress is not None:
             d, pnow = progress.step(row, first, dark, t)
             if thinker is not None:
@@ -890,7 +943,7 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
             p = acc["stick"] / max(acc["stick"].sum(), 1)
             row = {"tick": t, "minutes": (now - t_wall) / 60, "body_hours": round(bh, 4), "updates": agent.updates, "online_updates": agent.online,
                    "env_steps_per_s": round((t - last["t"]) * n / (now - last["time"]), 1), "updates_per_s": round((agent.updates - last["u"]) / (now - last["time"]), 2),
-                   **{k: acc[k] for k in ("death", "arrival", "paid", "unread", "gameover", "written", "late")}, "press": dict(zip(BUTTONS[:NB], (acc["press"] / max(acc["ticks"], 1)).round(4).tolist())),
+                   **{k: acc[k] for k in ("death", "arrival", "paid", "unread", "gameover", "written", "late", "coin", "star")}, "press": dict(zip(BUTTONS[:NB], (acc["press"] / max(acc["ticks"], 1)).round(4).tolist())),
                    "stick_entropy": round(float(-(p[p > 0] * np.log(p[p > 0])).sum()), 3), "lives": lives.tolist()}
             if rt and acc["lat"]:
                 row |= {"capture_to_pad_ms_p50": round(float(np.percentile(acc["lat"], 50)), 2), "capture_to_pad_ms_p99": round(float(np.percentile(acc["lat"], 99)), 2),
@@ -1013,6 +1066,12 @@ def main():
     ap.add_argument("--judge-effort", default="medium")
     ap.add_argument("--judge-cap", type=int, default=80)
     ap.add_argument("--judge-star", default="BIG BOB-OMB ON THE SUMMIT", help="the star name as the agent's own star-select screen showed it")
+    ap.add_argument("--judge-game", type=int, default=0, help="1: the thinker rates progress toward a new star - any star the body does not hold - against its own lists of the stars open next, one list per star count (its notebook, <run>/rubrics/stars<k>.json, written by the thinker the first time that count is seen)")
+    ap.add_argument("--judge-rubric-dir", default="", help="with --judge-game: copy stars<k>.json lists from here into <run>/rubrics at the start")
+    ap.add_argument("--reader", default="", help="the coin and star counter reader (scripts/lean_fit.py --hud 2): with it, new coins and new stars are the agent's own sensed rewards")
+    ap.add_argument("--coin-pay", type=float, default=0.1, help="reward per new coin of a course visit, read from the screen (counter ratchet per visit)")
+    ap.add_argument("--star-pay", type=float, default=20.0, help="reward per new star, read from the screen's star counter (ratchet per save); a star also ends the life for records and reviews")
+    ap.add_argument("--pain-out", type=int, default=None, help="1: sensed pain stays out of the stored rewards (critic, reward head, self-imitation) and is read only by the decision credit and the danger head (default: the checkpoint's, else 0)")
     a = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     torch.backends.cudnn.benchmark = True
@@ -1104,26 +1163,38 @@ def main():
     t0 = agent.steps
     stop = lambda t, wall: bool((a.hours and (t - t0) * a.envs / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60))
     try:
+        from couch.agent.hud import Ledger
+        counters = Ledger(a.envs) if a.reader else None
         if prog is not None and a.judge_every > 0:
             from couch.agent.s2 import S2
             from couch.configs import load as game_config
             brief = game_config("sm64")["brief"]
             if a.judge_review:
                 s2 = S2(model=a.judge_model, effort=a.judge_effort, log=run / "s2.jsonl", max_weekly=a.judge_cap, base=BASE, instructions=DEV, timeout=900.0, workers=8)
-                rp_ = Path(a.judge_rubric) if a.judge_rubric else run / "rubric.json"
-                if not rp_.exists():
-                    json.dump(s2.ask(rubric_prompt(brief, a.judge_star), [], schema=RUBRIC, key="rubric").result(), open(run / "rubric.json", "w"), indent=1)
-                    rp_ = run / "rubric.json"
-                rubric = json.load(open(rp_))["milestones"]
+                rubric = None
+                if a.judge_game:
+                    (run / "rubrics").mkdir(parents=True, exist_ok=True)
+                    for q in sorted(Path(a.judge_rubric_dir).glob("stars*.json")) if a.judge_rubric_dir else []:
+                        if not (run / "rubrics" / q.name).exists():
+                            (run / "rubrics" / q.name).write_text(q.read_text())
+                    if not (run / "rubrics" / "stars0.json").exists():
+                        json.dump(s2.ask(game_rubric_prompt(brief, 0), [], schema=GAME_RUBRIC, key="rubric0").result(), open(run / "rubrics" / "stars0.json", "w"), indent=1)
+                else:
+                    rp_ = Path(a.judge_rubric) if a.judge_rubric else run / "rubric.json"
+                    if not rp_.exists():
+                        json.dump(s2.ask(rubric_prompt(brief, a.judge_star), [], schema=RUBRIC, key="rubric").result(), open(run / "rubric.json", "w"), indent=1)
+                        rp_ = run / "rubric.json"
+                    rubric = json.load(open(rp_))["milestones"]
                 thinker = Thinker(run, agent, a.envs, a.judge_every, a.judge_pairs, s2, "", seed=a.seed, keep=a.judge_keep, prog=prog, review=a.judge_review, brief=brief,
                                   star=a.judge_star, rubric=rubric, frames=a.judge_frames, margin=a.judge_margin, per=a.judge_per, fine=bool(a.judge_fine), anchors=a.judge_anchors,
-                                  top=a.judge_top, relabel=bool(a.relabel) and a.pay == "records", shuffle=bool(a.judged_shuffle))
+                                  top=a.judge_top, relabel=bool(a.relabel) and a.pay == "records", shuffle=bool(a.judged_shuffle), game=bool(a.judge_game),
+                                  held=counters.held if counters is not None else None)
             else:
                 s2 = S2(model=a.judge_model, effort=a.judge_effort, log=run / "s2.jsonl", max_weekly=a.judge_cap)
                 thinker = Thinker(run, agent, a.envs, a.judge_every, a.judge_pairs, s2, prompt(brief, a.judge_star, 3), seed=a.seed, prog=prog)
         pain = Hurt(agent, a.envs, a.pain * a.death_cost / agent.health.units, run) if a.pain else None
-        t = loop(env, agent, Senses(a.envs, dev), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt), keep_min=a.keep_min, log_every=a.log_every, pub=pub, capture=capture,
-                 progress=prog, thinker=thinker, pain=pain)
+        t = loop(env, agent, Senses(a.envs, dev, a.reader), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt), keep_min=a.keep_min, log_every=a.log_every, pub=pub, capture=capture,
+                 progress=prog, thinker=thinker, pain=pain, counters=counters, coin_pay=a.coin_pay, star_pay=a.star_pay)
     finally:
         if pub is not None:
             (run / "STOP_LEARN").touch()

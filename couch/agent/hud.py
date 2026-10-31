@@ -282,3 +282,41 @@ class Relabel:
         (self.out / "fits.json").write_text(json.dumps(self.fits))
         if ok:
             self.reader = new
+
+
+class Ledger:
+    def __init__(self, n, hold=3, star_hold=5, step=5, gap=30):
+        self.n, self.hold, self.star_hold, self.step_max, self.gap = n, hold, star_hold, step, gap
+        self.coin_ref = np.full(n, -1, np.int64)
+        self.star_ref = np.full(n, -1, np.int64)
+        self.off = np.zeros(n, np.int64)
+        self.hist = [deque(maxlen=max(hold, star_hold)) for _ in range(n)]
+
+    def step(self, t, coins, stars, shown, dark):
+        out = []
+        for i in range(self.n):
+            h = self.hist[i]
+            h.append((t, int(coins[i]) if shown[i] and not dark[i] else -1, int(stars[i]) if not dark[i] else -1))
+            self.off[i] = 0 if (shown[i] and not dark[i]) else self.off[i] + 1
+            if self.off[i] >= self.gap:
+                self.coin_ref[i] = -1
+            c = [x[1] for x in list(h)[-self.hold:]]
+            if len(c) == self.hold and c[0] >= 0 and all(v == c[0] for v in c):
+                v = c[0]
+                if self.coin_ref[i] < 0:
+                    self.coin_ref[i] = v
+                elif 1 <= v - self.coin_ref[i] <= self.step_max:
+                    out.append((i, list(h)[-self.hold][0] - 1, "coin", int(v - self.coin_ref[i])))
+                    self.coin_ref[i] = v
+            s = [x[2] for x in list(h)[-self.star_hold:]]
+            if len(s) == self.star_hold and s[0] >= 0 and all(v == s[0] for v in s):
+                v = s[0]
+                if self.star_ref[i] < 0:
+                    self.star_ref[i] = v
+                elif v == self.star_ref[i] + 1:
+                    out.append((i, list(h)[-self.star_hold][0] - 1, "star", 1))
+                    self.star_ref[i] = v
+        return out
+
+    def held(self, i):
+        return max(0, int(self.star_ref[i]))
