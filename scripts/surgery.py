@@ -24,9 +24,10 @@ from landings import telemetry
 ZONES = ("climb", "slope", "foot", "base", "course_low", "course_entry", "grounds", "castle", "courtyard", "other_level", "transition", "none")
 GROUPS = {"wm": ("enc", "rssm", "dec", "rew", "reach"), "actor": ("actor",), "critic": ("critic", "outcome"), "ens": ("ens",), "map": ("phi", "prog", "qout"), "ps": ("ps",), "pot": ("pot",), "danger": ("danger",)}
 TERMS = {"wm": ("rec", "rew", "dyn", "rep", "contrast", "reach"), "ens": ("ens",), "actor": ("actor_ext", "actor_int", "actor_goal", "actor_ent", "sil", "actor_pawr"), "pot": ("pot",),
-         "critic": ("critic_ext_ret", "critic_ext_slow", "critic_int_ret", "critic_int_slow", "critic_goal_ret", "critic_goal_slow", "critic_mc", "outcome_mc"), "ps": ("ps_huber", "ps_bt", "ps_l2")}
-CLIP = {"wm": 1000.0, "actor": 100.0, "critic": 100.0, "ens": 100.0, "map": 100.0, "ps": 100.0, "pot": 100.0}
-HEADS = ("ps", "v_ext", "v_int", "v_goal", "v_slow", "outcome", "rew", "ent", "disag", "pot")
+         "critic": ("critic_ext_ret", "critic_ext_slow", "critic_int_ret", "critic_int_slow", "critic_goal_ret", "critic_goal_slow", "critic_mc", "outcome_mc"), "ps": ("ps_huber", "ps_bt", "ps_l2"),
+         "danger": ("danger",)}
+CLIP = {"wm": 1000.0, "actor": 100.0, "critic": 100.0, "ens": 100.0, "map": 100.0, "ps": 100.0, "pot": 100.0, "danger": 100.0}
+HEADS = ("ps", "v_ext", "v_int", "v_goal", "v_slow", "outcome", "rew", "ent", "disag", "pot", "danger")
 OFFS = np.arange(-300, 51, 5)
 LAGS = (1, 10, 50, 150, 300)
 PAIRS = (("climb", "foot"), ("slope", "foot"), ("foot", "base"), ("foot", "course_low"), ("base", "course_low"), ("course_low", "grounds"), ("grounds", "castle"))
@@ -196,7 +197,7 @@ def heads(ag, feat, a_next=None):
     with ag.amp():
         v = ag.values(ag.critic, feat, g0, m0)
         out = {"ps": ag.ps(feat).float().squeeze(-1), "v_ext": v[0], "v_int": v[1], "v_goal": v[2], "v_slow": ag.values(ag.slow, feat, g0, m0)[0],
-               "outcome": ag.twohot.mean(ag.outcome(feat)), "rew": ag.twohot.mean(ag.rew(feat)), "pot": ag.twohot.mean(ag.pot(feat))}
+               "outcome": ag.twohot.mean(ag.outcome(feat)), "rew": ag.twohot.mean(ag.rew(feat)), "pot": ag.twohot.mean(ag.pot(feat)), "danger": ag.danger(feat).float().squeeze(-1)}
         p, b = policy(ag.actor(feat, g0, m0))
         out["ent"] = -(p * p.log()).sum(-1)
         out["disag"] = ag.ens.disag(torch.cat([feat, onehot(a_next)], -1)) / ag.int_m.clamp(min=1e-8) if a_next is not None else torch.full((len(feat),), float("nan"), device=ag.dev)
@@ -713,12 +714,35 @@ def zone_stats(Zr, S, G, ok, r, dead, f):
     return out, aucs
 
 
+def danger_read(S, rows, run, off, ok):
+    D = telemetry(run)
+    hp, lv, act = D["health"].astype(np.int64), D["level"], D["action"].astype(np.int64)
+    w = np.where((act != 0) & (hp >= 0x100), np.minimum(hp >> 8, 8), -1)
+    fall = np.zeros(w.shape, np.int64)
+    fall[1:] = (w[1:] >= 0) & (w[:-1] >= 0) & (lv[1:] == lv[:-1]) & (w[1:] < w[:-1])
+    cf = np.vstack([np.zeros((1, w.shape[1]), np.int64), fall.cumsum(0)])
+    gone = np.vstack([np.zeros((1, w.shape[1]), np.int64), (w < 0).cumsum(0)])
+    T = len(w)
+    t = np.clip(rows - off - 1, 0, T - 42)
+    v = ((rows - off - 1) >= 0) & ((rows - off - 1) < T - 42)
+    win = lambda c, lo, hi: c[t + hi + 1] - c[t + lo + 1]
+    pre = v[:, None] & (win(cf, 5, 25) > 0) & (win(cf, 0, 4) == 0) & (win(gone, 0, 25) == 0) & ok
+    calm = v[:, None] & (win(cf, 0, 40) == 0) & (win(gone, 0, 40) == 0) & ok
+    out, rs = {"prehit": int(pre.sum()), "calm": int(calm.sum())}, np.random.default_rng(0)
+    for h in ("danger", "v_ext", "pot", "outcome"):
+        a_, b_ = S[h][calm], S[h][pre]
+        a_, b_ = a_[np.isfinite(a_)], b_[np.isfinite(b_)]
+        out[f"{h}_auc_calm_over_prehit"] = sig(auc(a_[rs.permutation(len(a_))[:50000]], b_[rs.permutation(len(b_))[:50000]])) if len(a_) and len(b_) else None
+        out[f"{h}_prehit_minus_calm"] = sig(float(np.nanmean(b_) - np.nanmean(a_))) if len(a_) and len(b_) else None
+    return out
+
+
 def credit(S, r, dead, f, G, ok):
     R, n = r.shape
     seg = np.cumsum(f | np.vstack([np.zeros((1, n), bool), dead[:-1]]), 0)
     o15 = np.full((R, n), np.nan, np.float32)
     o15[:-15] = np.where(seg[15:] == seg[:-15], S["outcome"][15:] - S["outcome"][:-15], np.nan)
-    series = (("v_ext", S["v_ext"]), ("outcome", S["outcome"]), ("G", G), ("ps", S["ps"]), ("sil_w", silw(S, G)), ("outcome_15", o15))
+    series = (("v_ext", S["v_ext"]), ("outcome", S["outcome"]), ("G", G), ("ps", S["ps"]), ("sil_w", silw(S, G)), ("outcome_15", o15), ("danger", S["danger"]))
     out = {"offsets": OFFS.tolist(), "baseline": {k: sig(np.nanmean(np.where(ok, A, np.nan))) for k, A in series}}
     for nm, ev in (("pos", (r > 0) & ~dead), ("neg", (r < 0) & ~dead), ("death", dead)):
         js, bs = np.nonzero(ev & ok)
@@ -945,6 +969,7 @@ def main():
             Zr[v] = zmaps[u][ti[v]]
         res["zone_rows_by_run"] = {Path(u).name: int(((rows - offs[u] - 1 >= 0) & (rows - offs[u] - 1 < len(zmaps[u]))).sum()) for u in runs if u in zmaps and offs[u] is not None}
         res["zones"], res["zone_auc"] = zone_stats(Zr, S, G, ok, r, dead, f)
+        res["danger_read"] = danger_read(S, rows, runs[0], row_off, ok)
         if a.sheet:
             contact_sheet(a.sheet, runs[0], rows, row_off, Zr, S, ok, seed=a.seed)
     res["credit"] = credit(S, r, dead, f, G, ok)
