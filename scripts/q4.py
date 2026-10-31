@@ -46,6 +46,7 @@ def main():
     ap.add_argument("--learn", default="learn")
     ap.add_argument("--control", default="control")
     ap.add_argument("--boot", type=int, default=2000)
+    ap.add_argument("--min", type=int, default=8, help="the card's least count of learn's primary on the last four reads (C1 8, C2 9)")
     ap.add_argument("--primary", choices=("high", "mount"), default="high", help="high: Q4 as ratified (above y 1,600 anywhere in the course); mount: above y 1,600 within 5,000 of the summit plateau")
     a = ap.parse_args()
     L, E = arm(a.watch, a.learn, primary=a.primary)
@@ -57,11 +58,11 @@ def main():
     rng = np.random.default_rng(0)
     sl = np.array([slope(E[:, rng.integers(0, E.shape[1], E.shape[1])].sum(1)) for _ in range(a.boot)]) if len(E) > 2 else np.zeros(1)
     reg = {k: fisher_greater(F["last"][k], nf, L["last"][k], n) for k in ("BoB_before_death", "castle_before_death")}
-    t = {"learn_last4": [lp, n], "control_last4": [cp, nc], "frozen": [fp, nf], "at_least_8": lp >= 8,
+    t = {"learn_last4": [lp, n], "control_last4": [cp, nc], "frozen": [fp, nf], "at_least_min": [a.min, lp >= a.min],
          "p_vs_frozen": round(fisher_greater(lp, n, fp, nf), 5), "p_vs_control": round(fisher_greater(lp, n, cp, nc), 5),
          "slope_per_read": round(slope(E.sum(1)), 4) if len(E) > 2 else None, "slope_ci90": [round(float(np.quantile(sl, q)), 4) for q in (0.05, 0.95)],
          "regression_p": {k: round(v, 5) for k, v in reg.items()}}
-    t["pass"] = bool(t["at_least_8"] and t["p_vs_frozen"] < 0.05 and t["p_vs_control"] < 0.05 and t["slope_ci90"][0] > 0 and all(v >= 0.05 for v in reg.values()))
+    t["pass"] = bool(t["at_least_min"][1] and t["p_vs_frozen"] < 0.05 and t["p_vs_control"] < 0.05 and t["slope_ci90"][0] > 0 and all(v >= 0.05 for v in reg.values()))
     print(json.dumps({"learn": L, "control": C, "frozen": F, "exit": t}, indent=1))
 
 
