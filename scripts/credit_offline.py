@@ -199,6 +199,7 @@ def main():
     ap.add_argument("--pain-w", type=float, default=0.125)
     ap.add_argument("--pain-shuffle", type=int, default=0, help="1: the control - the same pains written at random rows of the same body")
     ap.add_argument("--pain-k", type=int, default=-1, help="ticks of decisions before a pain that the credit charges with it (0 = none; -1 = the whole --k window)")
+    ap.add_argument("--pain-c", type=float, default=1.0, help="the credit counts each pain in its --pain-k window this many times")
     ap.add_argument("--sil", type=float, default=-1.0, help="self-imitation weight for this run (-1 = the checkpoint's)")
     ap.add_argument("--hits", type=int, default=0, help="also read held-out decisions 0.5-2.5 s before a health loss and calm ones (telemetry, evaluation only)")
     ap.add_argument("--out", required=True)
@@ -216,6 +217,7 @@ def main():
     rp.sample = Bodies(rp, train)
     agent.pawr, agent.pawr_k, agent.pawr_warm = (a.pawr if a.arm != "base" else 0.0), a.k, a.warm
     agent.pain_k = None if a.pain_k < 0 else a.pain_k
+    agent.pain_c = a.pain_c
     if a.sil >= 0:
         agent.sil = a.sil
     if a.arm == "shuffled":
@@ -230,7 +232,7 @@ def main():
     if a.hits:
         picks |= hit_set(rp, a.run, held, a.per, np.random.default_rng(4321))
     json.dump({k: [list(map(float, v)) for v in vs] for k, vs in picks.items()}, open(out / "picks.json", "w"))
-    head = {"arm": a.arm, "ckpt": a.ckpt, "replay_t": rp.t, "updates0": agent.updates, "pawr": agent.pawr, "train_bodies": train, "held": held, "picks": {k: len(v) for k, v in picks.items()}, "pain": painfo, "sil_run": agent.sil, "pain_k": agent.pain_k,
+    head = {"arm": a.arm, "ckpt": a.ckpt, "replay_t": rp.t, "updates0": agent.updates, "pawr": agent.pawr, "train_bodies": train, "held": held, "picks": {k: len(v) for k, v in picks.items()}, "pain": painfo, "sil_run": agent.sil, "pain_k": agent.pain_k, "pain_c": agent.pain_c,
             "cfg": {k: cfg.get(k) for k in ("sil", "beta", "stick", "plan", "B", "T", "Hz", "lr", "ps_delta", "imag_ps")}}
     print(json.dumps(head), flush=True)
     base = probe(agent, picks)

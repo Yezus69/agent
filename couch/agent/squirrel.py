@@ -564,7 +564,7 @@ class Squirrel(nn.Module):
         self.to(self.dev)
         self.make_opt()
         self.replay = Replay(cap, n, arrays) if learn else None
-        self.stores, self.pawr, self.pawr_k, self.pawr_warm, self.pain_k = None, 0.0, 10, 1000, None
+        self.stores, self.pawr, self.pawr_k, self.pawr_warm, self.pain_k, self.pain_c = None, 0.0, 10, 1000, None, 1.0
         self.rng, self.arng = np.random.default_rng(seed), np.random.default_rng([seed, 99])
         self.gen = torch.Generator(device="cpu").manual_seed(seed)
         self.goal_f, self.depth, self.nav_stats = torch.zeros(0, F_, device=self.dev), np.zeros(n, int), {}
@@ -839,7 +839,7 @@ class Squirrel(nn.Module):
         acc, harm, live, disc = torch.zeros(B, n, device=self.dev), torch.zeros(B, n, device=self.dev), torch.ones(B, n, device=self.dev), 1.0
         for k in range(1, K + 1):
             c = cut[:, k:k + n].float()
-            acc = acc + live * disc * (ev[:, k:k + n] - (k > P) * hurt[:, k:k + n] + (1.0 - c) * rp[:, k:k + n])
+            acc = acc + live * disc * (ev[:, k:k + n] + ((k <= P) * self.pain_c - 1.0) * hurt[:, k:k + n] + (1.0 - c) * rp[:, k:k + n])
             harm = harm + live * disc * hurt[:, k:k + n]
             live, disc = live * (1.0 - c), disc * self.gamma
         y = acc
@@ -1132,7 +1132,7 @@ class Squirrel(nn.Module):
                 "rng": self.rng.bit_generator.state, "gen": self.gen.get_state(), "torch": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
                 "cfg": {"n": self.n, "shuffle": self.shuffle, "beta": self.beta, "ratio": self.ratio, "size": self.size, "B": self.B, "T": self.T, "Hz": self.Hz, "old": self.old,
                         "gamma": self.gamma, "lam": self.lam, "eta": self.eta, "warm": self.warm, "contrast": self.contrast_w, "goal_p": self.goal_p, "plan": self.plan,
-                        "plan_h": self.plan_h, "explore": self.explore, "kappa": self.kappa, "mc": self.mc, "sil": self.sil, "stick": self.stick, "lr": self.lr, "plan_q": self.plan_q, "plan_prior": self.plan_prior, "plan_m": self.plan_m, "nav": self.nav, "ps_delta": self.ps_delta, "imag_ps": self.imag_ps, "pawr": self.pawr, "pawr_k": self.pawr_k, "pawr_warm": self.pawr_warm, "pain_k": self.pain_k, "cap": None if self.replay is None else self.replay.c * self.n},
+                        "plan_h": self.plan_h, "explore": self.explore, "kappa": self.kappa, "mc": self.mc, "sil": self.sil, "stick": self.stick, "lr": self.lr, "plan_q": self.plan_q, "plan_prior": self.plan_prior, "plan_m": self.plan_m, "nav": self.nav, "ps_delta": self.ps_delta, "imag_ps": self.imag_ps, "pawr": self.pawr, "pawr_k": self.pawr_k, "pawr_warm": self.pawr_warm, "pain_k": self.pain_k, "pain_c": self.pain_c, "cap": None if self.replay is None else self.replay.c * self.n},
                 "replay_t": None if self.replay is None else self.replay.t, "goal_f": self.goal_f.cpu()}
 
     def save(self, path, replay=False):
@@ -1296,5 +1296,5 @@ def load(path, n, device="cuda", learn=True, replay=True, **kw):
         agent.restore(path, replay=replay and learn and cfg.get("n") == n, opt=learn)
     agent.ps_delta, agent.imag_ps, agent.pawr, agent.pawr_k = float(cfg.get("ps_delta", 0.0)), float(cfg.get("imag_ps", 0.0)), float(cfg.get("pawr", 0.0)), int(cfg.get("pawr_k", 10))
     agent.pawr_warm = int(cfg.get("pawr_warm", 1000))
-    agent.pain_k = cfg.get("pain_k")
+    agent.pain_k, agent.pain_c = cfg.get("pain_k"), float(cfg.get("pain_c", 1.0))
     return agent

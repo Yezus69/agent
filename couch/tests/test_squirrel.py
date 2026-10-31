@@ -788,6 +788,11 @@ def test_sense_credit_ends_at_deaths_not_at_pain():
     ag.pain_k = 3
     d3 = (ag.pawr_targets(feat, r, f, fresh, none)[0] - y0)[0]
     assert abs(float(d3[15])) < 1e-6 and abs(float(d3[18]) + 0.25 * ag.gamma) < 1e-5 and abs(float(d3[19]) + 0.25) < 1e-5
+    ag.pain_c = 4.0
+    d4 = (ag.pawr_targets(feat, r, f, fresh, none)[0] - y0)[0]
+    assert abs(float(d4[15])) < 1e-6 and abs(float(d4[19]) + 1.0) < 1e-5 and abs(float(d4[18]) + 1.0 * ag.gamma) < 1e-5
+    assert abs(float(ag.pawr_targets(feat, r, f, fresh, none)[5][0, 19]) + 0.25) < 1e-5
+    ag.pain_c = 1.0
     ag.pain_k = 0
     assert float((ag.pawr_targets(feat, r, f, fresh, none)[0] - y0).abs().max()) < 1e-6
 
