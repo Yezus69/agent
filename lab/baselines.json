@@ -102,5 +102,13 @@
   "measured": "R240 (Q4-C1) last four frozen reads on seed 9001 (u162785-u166165): on the mountain above 1,600 0/192, course before a first death 180/192, castle 180/192; the final learner.pt itself is read by Q4-C2-reads on seeds 9001-9004",
   "compliance": "own play only, reward from the thinker's reviews of the agent's own frames (D031) and own sensed deaths, telemetry only in the evaluator, no restores, no placement, no human data; the thinker's milestones are its own prior written from the brief",
   "added": "2026-10-30"
+ },
+ "q4_pay_learn": {
+  "path": "runs/lab/Q4-pay/20261031-035531/learn/learner.pt",
+  "sha256": "f1a2072559a10f04e4e3997f6c71b88f078f376febbd3e119f709f9a93f422bb",
+  "what": "Q4-pay's learn arm, final checkpoint (u180787): q4_c1_learn continued 1 h with the pay rule changed - records on Terra's within-life rises for reviewed restart-born lives, a death costs 1.0 and takes nothing back (R262); replay learner_replay.npz, judged/, judge.jsonl and lives.jsonl beside it; Q4-mem's frozen parent",
+  "measured": "R262 (Q4-pay) last four frozen reads on seed 9001 (u176295-u179683): trail start 12/192, real spiral climbs 0/192, course and castle before a first death 175/192, east-hillside share of course time 0.126; learner.pt itself read on seeds 9001-9004 by Q4-mem-trace",
+  "compliance": "own play only, reward from the thinker's reviews of the agent's own frames (D031) and own sensed deaths, telemetry only in the evaluator, no restores, no placement, no human data; the thinker's milestones are its own prior written from the brief",
+  "added": "2026-10-31"
  }
 }

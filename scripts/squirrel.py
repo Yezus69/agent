@@ -340,7 +340,7 @@ def keep_windows(rp, i, lo, hi, peak_row, out, back=400, after=40, T=64):
 
 
 def relabel_from(rp, path, shuffle=False, seed=0, theta=0.1, cands=None):
-    out = {"reviews": 0, "relabelled": 0, "skipped_after_death": 0, "outside": 0, "no_life": 0, "old": 0.0, "new": 0.0}
+    out = {"reviews": 0, "relabelled": 0, "skipped_after_death": 0, "outside": 0, "partial": 0, "no_life": 0, "old": 0.0, "new": 0.0}
     lives, prev = {}, {}
     for x in open(Path(path).with_name("lives.jsonl")):
         if x.strip():
@@ -369,6 +369,12 @@ def relabel_from(rp, path, shuffle=False, seed=0, theta=0.1, cands=None):
         lo, hi = L["start"] + off, L["end"] + off - 1
         if not (max(0, rp.t - rp.c) <= lo and hi < rp.t):
             out["outside"] += 1
+            if cands is not None and hi < rp.t and prev[(i, L["start"])] == "restart":
+                sm = np.convolve(np.pad(vals, 1, mode="edge"), np.ones(3) / 3, mode="valid")
+                pr = kk[int(np.argmax(sm))] + off
+                if pr - 64 >= max(0, rp.t - rp.c):
+                    cands.append((round(float(sm.max()), 2), i, max(0, rp.t - rp.c), hi, pr))
+                    out["partial"] += 1
             continue
         if prev[(i, L["start"])] != "restart":
             out["skipped_after_death"] += 1
@@ -383,25 +389,27 @@ def relabel_from(rp, path, shuffle=False, seed=0, theta=0.1, cands=None):
     return {k_: round(v, 3) if isinstance(v, float) else v for k_, v in out.items()}
 
 
-def seed_memory(rp, cands, memory, top=0.9, shuffle=False, seed=0, back=400, after=40):
+def seed_memory(rp, cands, memory, top=0.9, shuffle=False, seed=0, back=400, after=40, best=False):
     memory.mkdir(parents=True, exist_ok=True)
     if not cands:
         return {"lives": 0, "windows": 0}
     rng = np.random.default_rng([seed, 37])
     score = rng.random(len(cands)) if shuffle else np.array([c[0] for c in cands])
-    pick = [c for c, s_ in zip(cands, score, strict=True) if s_ >= np.quantile(score, top)]
+    pick = [cands[int(np.argmax(score))]] if best else [c for c, s_ in zip(cands, score, strict=True) if s_ >= np.quantile(score, top)]
     k, lives, wins = 1 + max([int(q.stem[1:]) for q in memory.glob("k*.npz")], default=0), 0, 0
     for _, i, lo, hi, pr in pick:
         nw = keep_windows(rp, i, lo, hi, pr, memory / f"k{k:05d}.npz", back, after)
         if nw:
             k, lives, wins = k + 1, lives + 1, wins + nw
-    return {"lives": lives, "windows": wins, "of": len(cands)}
+    out = {"lives": lives, "windows": wins, "of": len(cands), "picked": [[c[0], c[1], c[4]] for c in pick]}
+    return out | ({"best": round(float(score.max()), 4)} if best else {})
 
 
 class Thinker:
     def __init__(self, run, agent, n, every, k, s2, text, seed=0, keep=420, lo=30, hi=300, prog=None, review=0, brief="", star="", rubric=None, frames=96, margin=5.0, per=64, fine=True, anchors=24, top=0,
-                 relabel=False, memory=None, mem_top=0.9, mem_back=400, mem_after=40, shuffle=False):
+                 relabel=False, memory=None, mem_top=0.9, mem_back=400, mem_after=40, shuffle=False, mem_best=False):
         self.run, self.ag, self.n, self.every, self.k, self.s2, self.text, self.top = Path(run), agent, n, every, k, s2, text, top
+        self.mem_best, self.best = bool(mem_best), None
         self.relabel, self.memory, self.mem_top, self.mem_back, self.mem_after, self.shuffle = bool(relabel), (Path(memory) if memory else None), mem_top, mem_back, mem_after, bool(shuffle)
         if self.memory is not None:
             self.memory.mkdir(parents=True, exist_ok=True)
@@ -564,12 +572,15 @@ class Thinker:
         if self.memory is not None:
             score = float(self.rng_sh.random()) if self.shuffle else res["peak"]
             self.peaks = (self.peaks + [score])[-100:]
-            if len(self.peaks) >= 20 and score >= np.quantile(self.peaks, self.mem_top):
+            admit = (self.best is None or score > self.best) if self.mem_best else (len(self.peaks) >= 20 and score >= np.quantile(self.peaks, self.mem_top))
+            if admit:
                 nw = keep_windows(rp, i, lo, hi, ks[res["peak_k"]][0] + off, self.memory / f"k{self.mchunk:05d}.npz", self.mem_back, self.mem_after)
                 if nw:
                     self.mchunk += 1
                     self.stats["memory_lives"] += 1
                     self.stats["memory_windows"] += nw
+                    if self.mem_best:
+                        self.best = score
                 res["memory"] = nw
         return res
 
@@ -1161,6 +1172,7 @@ def main():
     ap.add_argument("--mem-top", type=float, default=0.9, help="a reviewed life enters the memory when its peak rating is at least this quantile of the last 100 relabelled reviews' peaks (the control: a random tenth)")
     ap.add_argument("--mem-back", type=int, default=400, help="ticks before the peak copied into the memory")
     ap.add_argument("--mem-after", type=int, default=40)
+    ap.add_argument("--mem-best", type=int, default=0, help="1: the memory keeps personal bests only - a reviewed life enters when its thinker-rated peak beats every life admitted before, seeded with the single best life whose peak window is in the loaded replay (the control: random scores)")
     ap.add_argument("--pawr", type=float, default=None, help="weight of the actor's update on real decisions credited by how much more the progress sense rose over the next --pawr-k ticks than a baseline head (pot, regressed on that change) expects from the state - no bootstrap, so the potential cannot telescope away; deaths cost as in the replay (needs --pay records and --death-cost > 0); advantages scaled to unit variance and clipped at 3 (default: the checkpoint's, else 0 = off)")
     ap.add_argument("--pawr-k", type=int, default=10, help="ticks of the sense's change that credit a decision before the pot value takes over (10 = 1 s)")
     ap.add_argument("--judge-model", default="gpt-6.1-terra")
@@ -1205,7 +1217,7 @@ def main():
             agent.fresh_heads(a.seed)
         print(json.dumps({"init": a.init, "loaded": len(keep), "skipped": sorted(set(own_sd) - set(keep))[:40], "fresh_heads": a.fresh_heads}), flush=True)
     prog = thinker = s2 = None
-    cands = []
+    cands, seed_best = [], None
     if a.progress and not a.frozen:
         jd = run / "judged"
         jd.mkdir(parents=True, exist_ok=True)
@@ -1220,7 +1232,8 @@ def main():
             if a.pay == "records" and a.relabel_from:
                 rep["relabel_from"] = relabel_from(agent.replay, a.relabel_from, shuffle=bool(a.judged_shuffle), seed=a.seed, cands=cands)
                 if a.mem_share > 0:
-                    rep["memory_seed"] = seed_memory(agent.replay, cands, run / "memory", a.mem_top, bool(a.judged_shuffle), a.seed, a.mem_back, a.mem_after)
+                    rep["memory_seed"] = seed_memory(agent.replay, cands, run / "memory", a.mem_top, bool(a.judged_shuffle), a.seed, a.mem_back, a.mem_after, best=bool(a.mem_best))
+                    seed_best = rep["memory_seed"].get("best")
             print(json.dumps({"repay": rep}), flush=True)
             open(run / "repay.json", "w").write(json.dumps(rep))
         if a.ps_pre and src != str(own):
@@ -1299,8 +1312,9 @@ def main():
                 thinker = Thinker(run, agent, a.envs, a.judge_every, a.judge_pairs, s2, "", seed=a.seed, keep=a.judge_keep, prog=prog, review=a.judge_review, brief=brief,
                                   star=a.judge_star, rubric=rubric, frames=a.judge_frames, margin=a.judge_margin, per=a.judge_per, fine=bool(a.judge_fine), anchors=a.judge_anchors,
                                   top=a.judge_top, relabel=bool(a.relabel) and a.pay == "records", memory=(run / "memory") if a.mem_share > 0 else None, mem_top=a.mem_top,
-                                  mem_back=a.mem_back, mem_after=a.mem_after, shuffle=bool(a.judged_shuffle))
+                                  mem_back=a.mem_back, mem_after=a.mem_after, shuffle=bool(a.judged_shuffle), mem_best=bool(a.mem_best))
                 thinker.peaks = [float(c[0]) if not a.judged_shuffle else float(thinker.rng_sh.random()) for c in cands][-100:]
+                thinker.best = seed_best
             else:
                 s2 = S2(model=a.judge_model, effort=a.judge_effort, log=run / "s2.jsonl", max_weekly=a.judge_cap)
                 thinker = Thinker(run, agent, a.envs, a.judge_every, a.judge_pairs, s2, prompt(brief, a.judge_star, 3), seed=a.seed, prog=prog)
