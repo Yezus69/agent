@@ -950,6 +950,9 @@ class Squirrel(nn.Module):
                 lpot = self.twohot.loss(self.pot(feat[:, BURN:n]), y[:, BURN:]).mean()
             pot = {"pot_loss": float(lpot.detach()), "g_pot": float(self.step_opt("pot", lpot)), "pawr_rows": float(pmask.float().mean()), "pawr_sd": float(psd),
                    "pawr_A_mean": float(A[pmask].mean()) if pmask.any() else 0.0, "pot_n": int(self.pot_n), "pawr_on": int(self.pot_n >= self.pawr_warm)}
+            cam, none = (did[:, :n, 4:8] > 0).any(-1) & pmask, (did[:, :n, 1:8] == 0).all(-1) & pmask
+            if cam.any() and none.any():
+                pot["pawr_cam_minus_none"] = float(padv[cam].mean() - padv[none].mean())
             self.pot_n += 1
         on = pw is not None and int(self.pot_n) > self.pawr_warm
         ac = self.ac_step(feat.flatten(0, 1), gfeat.flatten(0, 1), gm.flatten(), log, real=(feat, torch.nan_to_num(G), ok, okA, did, v_slow) + ((padv, pmask) if on else (None, None)))

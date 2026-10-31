@@ -423,6 +423,7 @@ def test_sense_credit_waits_for_its_baseline_then_reaches_the_actor(k):
     x = np.random.default_rng(0).integers(-50, 50, (B, T, *GRID, K)).astype(np.int8)
     a = np.zeros((B, T, 1 + NB), np.uint8)
     a[..., 0] = np.random.default_rng(1).integers(0, 25, (B, T))
+    a[:, ::5, 5] = 1
     r = np.zeros((B, T), np.float32)
     r[1, 40] = -1.0
     f = np.zeros((B, T), bool)
@@ -434,6 +435,7 @@ def test_sense_credit_waits_for_its_baseline_then_reaches_the_actor(k):
         ag.train_step((x, a, r, f, G, h))
         assert np.isfinite(ag.stats["critic"]) and np.isfinite(ag.stats["actor"])
         assert ag.stats["pot_n"] == u and (ag.stats["pawr"] == 0.0) == (u < 2), (u, ag.stats["pawr"])
+        assert np.isfinite(ag.stats["pawr_cam_minus_none"])
     assert int(ag.pot_n) == 4 and float(ag.pawr_sd) > 0
 
 
