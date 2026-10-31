@@ -197,6 +197,7 @@ def main():
     ap.add_argument("--health", default="", help="a fitted health sense: the replay is first labelled with its pain (units lost x --pain-w), telemetry-free")
     ap.add_argument("--pain-w", type=float, default=0.125)
     ap.add_argument("--pain-shuffle", type=int, default=0, help="1: the control - the same pains written at random rows of the same body")
+    ap.add_argument("--pain-k", type=int, default=-1, help="ticks of decisions before a pain that the credit charges with it (0 = none; -1 = the whole --k window)")
     ap.add_argument("--hits", type=int, default=0, help="also read held-out decisions 0.5-2.5 s before a health loss and calm ones (telemetry, evaluation only)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
@@ -212,6 +213,7 @@ def main():
     train = [i for i in range(rp.n) if i not in held]
     rp.sample = Bodies(rp, train)
     agent.pawr, agent.pawr_k, agent.pawr_warm = (a.pawr if a.arm != "base" else 0.0), a.k, a.warm
+    agent.pain_k = None if a.pain_k < 0 else a.pain_k
     if a.arm == "shuffled":
         agent.ps = TimeShuffled(agent.ps)
     painfo = {}

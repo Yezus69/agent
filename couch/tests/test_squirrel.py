@@ -738,7 +738,7 @@ def test_imagination_reward_adds_the_sense_change_along_each_imagined_path(tmp_p
 
 def test_pain_pays_a_loss_held_most_of_a_second_once_at_its_start_and_never_a_heal_a_flicker_or_dark():
     def run(seq, n_first=(0,), dark=()):
-        pain, out = sq.Pain(1), []
+        pain, out = sq.Pain(1, hold=10, need=7), []
         for t, v in enumerate(seq):
             lost, up, back = pain.step(np.array([v]), np.array([t in n_first]), np.array([t in dark]))
             out.append((int(lost[0]), int(back[0])))
@@ -757,6 +757,11 @@ def test_pain_pays_a_loss_held_most_of_a_second_once_at_its_start_and_never_a_he
         pain.step(np.array([7]), np.array([t == 0]), np.zeros(1, bool))
     pain.step(np.array([7]), np.array([True]), np.zeros(1, bool))
     assert pain.ref[0] == -1
+    pain, got = sq.Pain(1), []
+    for t, v in enumerate([8, 8, 8, 6, 7, 6, 6, 6, 6]):
+        lost, _, back = pain.step(np.array([v]), np.array([t == 0]), np.zeros(1, bool))
+        got.append((int(lost[0]), int(back[0])))
+    assert [g for g in got if g[0]] == [(2, 2)] and got.index((2, 2)) == 7
 
 
 def test_sense_credit_ends_at_deaths_not_at_pain():
@@ -777,6 +782,11 @@ def test_sense_credit_ends_at_deaths_not_at_pain():
     dead[0, 20] = True
     y2, _, mask2, _, _ = ag.pawr_targets(feat, r, f, fresh, dead)
     assert not mask2[0, 19] and mask2[0, 15]
+    ag.pain_k = 3
+    d3 = (ag.pawr_targets(feat, r, f, fresh, none)[0] - y0)[0]
+    assert abs(float(d3[15])) < 1e-6 and abs(float(d3[18]) + 0.25 * ag.gamma) < 1e-5 and abs(float(d3[19]) + 0.25) < 1e-5
+    ag.pain_k = 0
+    assert float((ag.pawr_targets(feat, r, f, fresh, none)[0] - y0).abs().max()) < 1e-6
 
 
 def test_reviews_relabel_and_repay_keep_pain_and_deaths():

@@ -653,6 +653,8 @@ def wire(agent, a, run):
         agent.pawr, agent.pawr_k = float(a.pawr), int(a.pawr_k)
     if a.pawr_warm is not None:
         agent.pawr_warm = int(a.pawr_warm)
+    if getattr(a, "pain_k", None) is not None:
+        agent.pain_k = int(a.pain_k)
     if agent.pawr and not (a.pay == "records" and a.death_cost > 0 and not a.shuffle and 1 <= agent.pawr_k <= agent.T - 10):
         raise SystemExit("--pawr needs --pay records with --death-cost > 0 (it reads deaths as the replay's negative rewards), no --shuffle, and 1 <= --pawr-k <= T - 10")
 
@@ -1003,6 +1005,7 @@ def main():
     ap.add_argument("--pawr-warm", type=int, default=None, help="learner updates in which the baseline head (pot) trains before the 1-s credit reaches the actor, so the credit starts at the baseline's fixed point, not its zero initialisation (default: the checkpoint's, else 1000)")
     ap.add_argument("--health", default="", help="a fitted health sense (scripts/hurt.py fit): a head that reads the health display's units from the frame's own tokens")
     ap.add_argument("--pain", type=float, default=0.0, help="each sensed loss of health writes minus this x --death-cost x (units lost / the display's full units): with 1, losing the whole display costs one death; 0 = off")
+    ap.add_argument("--pain-k", type=int, default=None, help="ticks of decisions before a pain that the decision credit charges with it (0 = pain reaches decisions only through the critic and the reward head; default: the checkpoint's, else the whole --pawr-k window)")
     ap.add_argument("--judge-model", default="gpt-6.1-terra")
     ap.add_argument("--judge-effort", default="medium")
     ap.add_argument("--judge-cap", type=int, default=80)
