@@ -812,3 +812,27 @@ def test_health_sense_reads_tokens_and_old_checkpoints_load_without_it(tmp_path)
     torch.save(s, tmp_path / "old.pt")
     bg = sq.load(str(tmp_path / "old.pt"), 2, DEV, learn=True, cap=400)
     assert not bool(bg.health_ok) and bg.updates == ag.updates
+
+
+def test_live_loop_writes_pain_from_the_health_sense_without_marking_a_death(tmp_path):
+    import squirrel as drv
+    ag = Squirrel(3, DEV, seed=7, cap=3000, warm=10 ** 9)
+    ag.health_ok.fill_(True)
+    ticks = {"t": 0}
+
+    def read(x):
+        ticks["t"] += 1
+        lv = torch.full((3,), 8, dtype=torch.long)
+        if ticks["t"] > 40:
+            lv[0] = 6
+        return lv, torch.zeros(3)
+    ag.health.read = read
+    run = tmp_path / "run"
+    run.mkdir()
+    pain = drv.Hurt(ag, 3, 0.125, run)
+    drv.loop(FakeEnv(3, 0), ag, FakeSenses(3), run, 3, lambda t, w: t >= 80, telem=drv.Telem(run), log_every=1e9, pain=pain)
+    rows = [json.loads(x) for x in open(run / "pain.jsonl")]
+    assert len(rows) == 1 and rows[0]["body"] == 0 and rows[0]["units"] == 2
+    r = rows[0]["row"]
+    assert abs(ag.replay.r[r, 0] + 0.25) < 1e-6 and abs(ag.replay.pain[r, 0] + 0.25) < 1e-6 and not ag.replay.dead[r, 0]
+    assert abs(ag.replay.pain[:80].sum() + 0.25) < 1e-6 and ag.replay.dead[:80, 0].sum() == 0

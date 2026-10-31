@@ -22,6 +22,24 @@ def water(run):
             "door_dist_end_median": round(float(np.median(np.where(np.isfinite(door[-1]), door[-1], 0))), 0)}
 
 
+def hurt(run):
+    D = telemetry(run)
+    hp, lv, act = D["health"].astype(np.int64), D["level"], D["action"].astype(np.int64)
+    play = (act != 0) & (hp >= 0x100)
+    w = np.where(play, np.minimum(hp >> 8, 8), -1)
+    pair = (w[1:] >= 0) & (w[:-1] >= 0) & (lv[1:] == lv[:-1])
+    drop = np.vstack([np.zeros((1, w.shape[1]), bool), pair & (w[1:] < w[:-1])])
+    units = np.vstack([np.zeros((1, w.shape[1])), np.where(pair & (w[1:] < w[:-1]), w[:-1] - w[1:], 0)])
+    wet = (act & 0x1C0) == 0x0C0
+    ev = 0
+    for i in range(w.shape[1]):
+        d = np.flatnonzero(drop[:, i])
+        ev += int((np.diff(d, prepend=-100) > 10).sum())
+    minutes = play.sum() / 600
+    return {"hurt_events_per_body_min": round(ev / max(minutes, 1e-9), 4), "units_lost_per_body_min": round(float(units.sum()) / max(minutes, 1e-9), 4),
+            "units_lost_water_per_body_min": round(float(units[wet].sum()) / max(minutes, 1e-9), 4), "play_minutes": round(float(minutes), 1)}
+
+
 def presses(run):
     rows = [json.loads(x) for x in open(Path(run) / "log.jsonl") if x.strip()] if (Path(run) / "log.jsonl").exists() else []
     rows = [r for r in rows if "press" in r]
@@ -52,7 +70,7 @@ def read(a, name, ckpt, updates):
                 **{f"{k}_before_death": st[k]["bodies_before_first_death"] for k in ("door", "castle", "painting room", "BoB")},
                 **{f"{k}_any": st[k]["bodies_any"] for k in ("castle", "BoB")}, "castle_seconds_median": st["castle"]["seconds_into_life_median"],
                 "bob_seconds_into_life_median": st["BoB"]["seconds_into_life_median"], "lawn_any": st["lawn"]["bodies_any"], "high_1600_before_death": S["bob"].get("bodies_high_1600", 0), "mount_1600_before_death": S["bob"].get("bodies_mount_1600", 0), "bob": S["bob"]}
-        row |= water(run) | presses(run)
+        row |= water(run) | presses(run) | hurt(run)
         subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "squirrel_sheet.py"), str(run), "--out", str(run) + ".jpg"], capture_output=True)
     with open(Path(a.out) / "watch.jsonl", "a") as fh:
         fh.write(json.dumps(row) + "\n")

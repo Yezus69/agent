@@ -6,7 +6,12 @@ import numpy as np
 
 from credit_offline import row_off, telem_chunks
 
+from couch.agent.land import auc
+
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN")
+
+
+
 
 
 def corr(u, v):
@@ -63,6 +68,21 @@ def main():
                     "buttons0": dict(zip(BUTTONS, p0[f"{z}_buttons"].mean(0).round(4).tolist())), "buttons1": dict(zip(BUTTONS, p1[f"{z}_buttons"].mean(0).round(4).tolist())),
                     "up_share_gain": round(float(dl[dy > 50].mean() - dl[dy <= 50].mean()), 4) if (dy > 50).any() and (dy <= 50).any() else None}
             deltas[(name, z)] = (dl, ex)
+        if "prehit_logp" in p0 and "calm_logp" in p0:
+            dh, dc = p1["prehit_logp"] - p0["prehit_logp"], p1["calm_logp"] - p0["calm_logp"]
+            units = np.array([v[2] for v in picks["prehit"]])
+            n = min(len(dh), len(dc))
+            r["hits"] = {"prehit": int(len(dh)), "calm": int(len(dc)), "dlogp_prehit": round(float(dh.mean()), 4), "dlogp_calm": round(float(dc.mean()), 4),
+                         "aversion": round(float(dh.mean() - dc.mean()), 4), "aversion_ci95": boot(lambda i: float(dh[i].mean() - dc[i].mean()), n),
+                         "align_units": round(corr(np.r_[dh, dc], -np.r_[units, np.zeros(len(dc))]), 4),
+                         "buttons_prehit0": dict(zip(BUTTONS, p0["prehit_buttons"].mean(0).round(4).tolist())), "buttons_prehit1": dict(zip(BUTTONS, p1["prehit_buttons"].mean(0).round(4).tolist()))}
+            for hd in ("value", "pot"):
+                if f"prehit_{hd}" in p1:
+                    g0, g1 = p0[f"prehit_{hd}"].mean() - p0[f"calm_{hd}"].mean(), p1[f"prehit_{hd}"].mean() - p1[f"calm_{hd}"].mean()
+                    r["hits"][f"{hd}_prehit_minus_calm"] = [round(float(g0), 4), round(float(g1), 4)]
+                    r["hits"][f"{hd}_auc_calm_over_prehit"] = [auc(np.r_[p0[f"calm_{hd}"], p0[f"prehit_{hd}"]], np.r_[np.ones(len(p0[f"calm_{hd}"]), bool), np.zeros(len(p0[f"prehit_{hd}"]), bool)]),
+                                                               auc(np.r_[p1[f"calm_{hd}"], p1[f"prehit_{hd}"]], np.r_[np.ones(len(p1[f"calm_{hd}"]), bool), np.zeros(len(p1[f"prehit_{hd}"]), bool)])]
+            deltas[(name, "hits")] = (dh, dc)
         res[name] = r
     res["contrast"] = {}
     ctl = [x for x in arms if x == "base" or x.startswith("shuffled")]
@@ -73,6 +93,11 @@ def main():
             n = min(len(dl), len(do))
             res["contrast"][f"{arm}_minus_{other}_route"] = {"diff": round(corr(dl, ex) - corr(do, eo), 4), "ci95": boot(lambda i: corr(dl[i], ex[i]) - corr(do[i], eo[i]), n)}
             res["contrast"][f"castle_kl_ratio_{arm}_over_{other}"] = round(res[arm]["castle"]["kl_mean"] / max(res[other]["castle"]["kl_mean"], 1e-9), 3)
+            if (arm, "hits") in deltas and (other, "hits") in deltas:
+                (ah, ac), (oh, oc) = deltas[(arm, "hits")], deltas[(other, "hits")]
+                m = min(len(ah), len(ac))
+                res["contrast"][f"{arm}_minus_{other}_aversion"] = {"diff": round(float((ah.mean() - ac.mean()) - (oh.mean() - oc.mean())), 4),
+                                                                   "ci95": boot(lambda i: float((ah[i].mean() - ac[i].mean()) - (oh[i].mean() - oc[i].mean())), m)}
         b0, b1 = sum(res[arm]["route"]["buttons0"].values()), sum(res[arm]["route"]["buttons1"].values())
         res["contrast"][f"{arm}_route_button_sum"] = [round(b0, 4), round(b1, 4), round(b1 / max(b0, 1e-9), 3)]
     json.dump(res, open(a.out, "w"), indent=1)

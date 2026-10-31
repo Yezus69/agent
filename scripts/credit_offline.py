@@ -9,7 +9,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from couch.agent.squirrel import MC_H, load, logp_ent, onehot, policy
+from couch.agent.squirrel import MC_H, Pain, load, logp_ent, onehot, policy
 
 WEST = 3000.0
 
@@ -97,13 +97,64 @@ def eval_set(rp, run, held, per, rng, win=64):
 
 
 @torch.no_grad()
+def label_pain(agent, w, shuffle=False, seed=0, chunk=512):
+    rp, pain = agent.replay, Pain(agent.replay.n)
+    rows = np.arange(max(0, rp.t - rp.c), rp.t)
+    lost = np.zeros((len(rows), rp.n), np.int16)
+    for s in range(0, len(rows), chunk):
+        k = rows[s:s + chunk] % rp.c
+        lv, unk = agent.health.read(torch.as_tensor(rp.x[k], device=agent.dev))
+        lv, unk = lv.cpu().numpy(), unk.cpu().numpy()
+        for j in range(len(k)):
+            lost[s + j] = pain.step(lv[j], unk[j], rp.f[k[j]], np.zeros(rp.n, bool))[0]
+    if shuffle:
+        rng = np.random.default_rng([seed, 17])
+        ok = ~rp.dead[rows % rp.c]
+        for i in range(rp.n):
+            cand = np.flatnonzero(ok[:, i])
+            v = lost[:, i][lost[:, i] > 0]
+            lost[:, i] = 0
+            lost[rng.choice(cand, len(v), replace=False), i] = v
+    for j, i in np.argwhere(lost > 0):
+        rp.reward(int(rows[j]), int(i), -w * float(lost[j, i]), death=False, pain=True)
+    return {"pain_writes": int((lost > 0).sum()), "pain_units": int(lost.sum()), "rows": int(len(rows)), "shuffled": bool(shuffle)}
+
+
+def hit_set(rp, run, held, per, rng, win=64):
+    off = row_off(run)
+    k0, lv, _, hp, act = telem_chunks(run)
+    t, c = rp.t, rp.c
+    lo = max(0, t - c)
+    picks, tries = {"prehit": [], "calm": []}, 0
+    while min(len(v) for v in picks.values()) < per and tries < 2000000:
+        tries += 1
+        b = int(held[rng.integers(len(held))])
+        r = int(rng.integers(lo + win, t - 45))
+        j = r - off - 1 - k0
+        if j < 0 or j + 41 >= len(lv) or rp.h[(r + 1) % c, b]:
+            continue
+        ws = np.arange(r - win + 1, r + 41) % c
+        if rp.f[ws[1:], b].any() or rp.dead[ws, b].any():
+            continue
+        seg, a_, L = np.minimum(hp[j:j + 41, b] >> 8, 8), act[j:j + 41, b], lv[j:j + 41, b]
+        if (a_ == 0).any() or (L != L[0]).any() or (hp[j:j + 41, b] < 0x100).any():
+            continue
+        fall = np.flatnonzero(np.diff(seg) < 0) + 1
+        if len(fall) and 5 <= fall[0] <= 25 and len(picks["prehit"]) < per:
+            picks["prehit"].append((r, b, float(seg[0] - seg[min(fall[0] + 10, 40)]), float(fall[0])))
+        elif not len(fall) and len(picks["calm"]) < per:
+            picks["calm"].append((r, b, 0.0, -1.0))
+    return picks
+
+
+@torch.no_grad()
 def probe(agent, picks, seed=0, win=64, bs=64):
     rp = agent.replay
     out = {}
     for z, items in picks.items():
         if not items:
             continue
-        lp, pa, ent, sticks = [], [], [], []
+        lp, pa, ent, sticks, val, pot = [], [], [], [], [], []
         for s in range(0, len(items), bs):
             part = items[s:s + bs]
             rows = np.array([[r - win + 1 + q for q in range(win)] for r, *_ in part]) % rp.c
@@ -115,6 +166,8 @@ def probe(agent, picks, seed=0, win=64, bs=64):
                 h, zz, _, _ = agent.observe_seq(torch.as_tensor(x, device=agent.dev), onehot(torch.as_tensor(a, device=agent.dev)), torch.as_tensor(f, device=agent.dev))
                 fe = torch.cat([h[:, -1], zz[:, -1]], -1).float()
                 logits = agent.actor(fe, torch.zeros_like(fe), torch.zeros(len(fe), device=agent.dev)).float()
+                val.append(agent.value(fe).float().cpu().numpy())
+                pot.append(agent.twohot.mean(agent.pot(fe)).float().cpu().numpy())
             did = torch.as_tensor(rp.a[(np.array([r for r, *_ in part]) + 1) % rp.c, e[:, 0]], device=agent.dev).float()
             l, en = logp_ent(logits, did)
             p, bt = policy(logits)
@@ -122,7 +175,7 @@ def probe(agent, picks, seed=0, win=64, bs=64):
             ent.append(en.cpu().numpy())
             pa.append(bt.cpu().numpy())
             sticks.append(p.cpu().numpy())
-        out[z] = {"logp": np.concatenate(lp), "ent": np.concatenate(ent), "buttons": np.concatenate(pa), "stick": np.concatenate(sticks)}
+        out[z] = {"logp": np.concatenate(lp), "ent": np.concatenate(ent), "buttons": np.concatenate(pa), "stick": np.concatenate(sticks), "value": np.concatenate(val), "pot": np.concatenate(pot)}
     return out
 
 
@@ -140,6 +193,10 @@ def main():
     ap.add_argument("--per", type=int, default=3000)
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--health", default="", help="a fitted health sense: the replay is first labelled with its pain (units lost x --pain-w), telemetry-free")
+    ap.add_argument("--pain-w", type=float, default=0.125)
+    ap.add_argument("--pain-shuffle", type=int, default=0, help="1: the control - the same pains written at random rows of the same body")
+    ap.add_argument("--hits", type=int, default=0, help="also read held-out decisions 0.5-2.5 s before a health loss and calm ones (telemetry, evaluation only)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
@@ -156,9 +213,17 @@ def main():
     agent.pawr, agent.pawr_k, agent.pawr_warm = (a.pawr if a.arm != "base" else 0.0), a.k, a.warm
     if a.arm == "shuffled":
         agent.ps = TimeShuffled(agent.ps)
+    painfo = {}
+    if a.health:
+        hs = torch.load(a.health, map_location=dev, weights_only=False)
+        agent.health.load_state_dict(hs["health"])
+        agent.health_ok.fill_(True)
+        painfo = label_pain(agent, a.pain_w, bool(a.pain_shuffle), a.seed)
     picks = eval_set(rp, a.run, held, a.per, np.random.default_rng(1234))
+    if a.hits:
+        picks |= hit_set(rp, a.run, held, a.per, np.random.default_rng(4321))
     json.dump({k: [list(map(float, v)) for v in vs] for k, vs in picks.items()}, open(out / "picks.json", "w"))
-    head = {"arm": a.arm, "ckpt": a.ckpt, "replay_t": rp.t, "updates0": agent.updates, "pawr": agent.pawr, "train_bodies": train, "held": held, "picks": {k: len(v) for k, v in picks.items()},
+    head = {"arm": a.arm, "ckpt": a.ckpt, "replay_t": rp.t, "updates0": agent.updates, "pawr": agent.pawr, "train_bodies": train, "held": held, "picks": {k: len(v) for k, v in picks.items()}, "pain": painfo,
             "cfg": {k: cfg.get(k) for k in ("sil", "beta", "stick", "plan", "B", "T", "Hz", "lr", "ps_delta", "imag_ps")}}
     print(json.dumps(head), flush=True)
     base = probe(agent, picks)
@@ -168,7 +233,7 @@ def main():
     for u in range(1, a.updates + 1):
         st = agent.train_step(log=u % 50 == 0)
         if u % 50 == 0:
-            row = {"u": u, "min": round((time.time() - t0) / 60, 2)} | {k: round(float(st[k]), 5) for k in ("actor", "critic", "sil", "sil_w", "pawr", "pawr_rows", "pawr_sd", "pawr_A_mean", "pot_n", "pawr_on", "pot_loss", "ent", "adv_abs", "g_actor", "rec", "rew") if k in st}
+            row = {"u": u, "min": round((time.time() - t0) / 60, 2)} | {k: round(float(st[k]), 5) for k in ("actor", "critic", "sil", "sil_w", "pawr", "pawr_rows", "pawr_sd", "pawr_A_mean", "pot_n", "pawr_on", "pot_loss", "ent", "adv_abs", "g_actor", "rec", "rew", "r_pain") if k in st}
             rows.append(row)
             print(json.dumps(row), flush=True)
         if u % a.probe_every == 0 or u == a.updates:

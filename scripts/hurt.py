@@ -228,8 +228,8 @@ def within(sorted_ticks, lo, hi):
     return (j < len(sorted_ticks)) & (sorted_ticks[np.minimum(j, len(sorted_ticks) - 1)] <= hi) if len(sorted_ticks) else np.zeros(np.shape(lo), bool)
 
 
-def events(rows, lost, run, tel, b):
-    w, L, water, play = truth(tel, rows - run.off - 1, b)
+def events(ticks, lost, tel, b):
+    w, L, water, play = truth(tel, ticks, b)
     pair = np.r_[False, (w[1:] >= 0) & (w[:-1] >= 0) & (L[1:] == L[:-1])]
     drop = pair & np.r_[False, w[1:] < w[:-1]]
     death = np.r_[False, play[1:] & play[:-1] & (L[1:] == L[:-1]) & (w[:-1] >= 1) & (w[1:] < 1)]
@@ -245,7 +245,7 @@ def events(rows, lost, run, tel, b):
     return {"ev": len(ev), "det": int(det.sum()), "det1": int(det1.sum()), "water": int(wat.sum()), "water_det": int((det & wat).sum()),
             "units_true": int(true_units.sum()), "units_sensed": int(lost.sum()), "units_true_water": int(true_units[wat].sum()), "units_sensed_water": int(lost[water].sum()),
             "writes": len(on), "true": int(within(dec, on - 20, on + 5).sum()), "false": int((~within(dec, on - 30, on + 30)).sum()),
-            "deaths": len(dt), "hours": len(rows) / 36000, "pick": {"det": ev[det].tolist(), "miss": ev[~det].tolist(), "false": on[~within(dec, on - 30, on + 30)].tolist()}}
+            "deaths": len(dt), "hours": len(ticks) / 36000, "pick": {"det": ev[det].tolist(), "miss": ev[~det].tolist(), "false": on[~within(dec, on - 30, on + 30)].tolist()}}
 
 
 def summary(evs):
@@ -299,7 +299,7 @@ def read(a):
             pain = Pain(len(HELD))
             lost = np.stack([pain.step(lv[j], unk[j], first[j], np.zeros(len(HELD), bool))[0] for j in range(len(rows))])
             for j, b in enumerate(HELD):
-                e = events(rows, lost[:, j], run, tels[run.arm], b)
+                e = events(rows - run.off - 1, lost[:, j], tels[run.arm], b)
                 evs.append(e)
                 picks.append((run.arm, b, e["pick"]))
         res[name] = summary(evs) | {"per_run": {run.arm: summary(evs[i * len(HELD):(i + 1) * len(HELD)]) for i, run in enumerate(runs)}}
@@ -314,6 +314,26 @@ def read(a):
     res["bar"] = BAR
     (out / "read.json").write_text(json.dumps(res, indent=1))
     print(json.dumps({"passed": res.get("passed")}), flush=True)
+
+
+def live(a):
+    from credit_offline import telem_chunks
+    out = {}
+    for d in a.runs.split(","):
+        tel = telem_chunks(d)
+        k0, T, n = tel[0], tel[3].shape[0], tel[3].shape[1]
+        lost = np.zeros((T, n), np.int16)
+        p = Path(d) / "pain.jsonl"
+        for e in map(json.loads, open(p)) if p.exists() else []:
+            j = e["tick"] - 1 - k0
+            if 0 <= j < T:
+                lost[j, e["body"]] += e["units"]
+        ticks = np.arange(k0, k0 + T)
+        evs = [events(ticks, lost[:, b], tel, b) for b in range(n)]
+        out[d] = summary(evs)
+        print(json.dumps({d: out[d]}), flush=True)
+    if a.out:
+        Path(a.out).write_text(json.dumps(out, indent=1))
 
 
 def main():
@@ -343,8 +363,13 @@ def main():
     q.add_argument("--seed", type=int, default=0)
     q.add_argument("--device", default="cuda:0")
     q.add_argument("--out", required=True)
+    q = sub.add_parser("live")
+    q.add_argument("--runs", required=True, help="comma-separated live run dirs with pain.jsonl and telem/")
+    q.add_argument("--out", default="")
     a = ap.parse_args()
     cfg = load("sm64")
+    if a.cmd == "live":
+        return live(a)
     if a.cmd == "fit":
         return fit(a)
     if a.cmd == "read":

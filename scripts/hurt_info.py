@@ -11,7 +11,9 @@ import torch.nn.functional as F
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from credit_offline import telem_chunks
-from hurt import WIN, Run, auc
+from hurt import WIN, Run
+
+from couch.agent.land import auc
 
 from couch.agent.squirrel import load, onehot
 

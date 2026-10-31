@@ -237,19 +237,22 @@ class Progress:
 
 
 class Hurt:
-    def __init__(self, agent, n, w):
-        self.ag, self.w, self.sense = agent, float(w), Pain(n)
+    def __init__(self, agent, n, w, run):
+        self.ag, self.w, self.sense, self.path = agent, float(w), Pain(n), Path(run) / "pain.jsonl"
         self.acc = self.fresh()
 
     @staticmethod
     def fresh():
         return {"events": 0, "units": 0, "late": 0, "heals": 0}
 
-    def step(self, row, first, dark):
+    def step(self, row, first, dark, t):
         lost, up = self.sense.step(*self.ag.sensed, first, dark)
-        for i in np.flatnonzero(lost):
-            ok = self.ag.replay.reward(row, int(i), -self.w * float(lost[i]), death=False, pain=True)
-            self.acc["late"] += int(not ok)
+        if lost.any():
+            with open(self.path, "a") as fh:
+                for i in np.flatnonzero(lost):
+                    ok = self.ag.replay.reward(row, int(i), -self.w * float(lost[i]), death=False, pain=True)
+                    self.acc["late"] += int(not ok)
+                    fh.write(json.dumps({"tick": int(t), "body": int(i), "units": int(lost[i]), "row": int(row)}) + "\n")
         self.acc["events"] += int((lost > 0).sum())
         self.acc["units"] += int(lost.sum())
         self.acc["heals"] += int(up.sum())
@@ -827,7 +830,7 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
         agent.depth[np.asarray(first, bool)] = 0
         row = agent.observe(tok, np.zeros(n, np.float32), first)
         if pain is not None:
-            pain.step(row, first, dark)
+            pain.step(row, first, dark, t)
         if progress is not None:
             d, pnow = progress.step(row, first, dark, t)
             if thinker is not None:
@@ -1112,7 +1115,7 @@ def main():
             else:
                 s2 = S2(model=a.judge_model, effort=a.judge_effort, log=run / "s2.jsonl", max_weekly=a.judge_cap)
                 thinker = Thinker(run, agent, a.envs, a.judge_every, a.judge_pairs, s2, prompt(brief, a.judge_star, 3), seed=a.seed, prog=prog)
-        pain = Hurt(agent, a.envs, a.pain * a.death_cost / agent.health.units) if a.pain else None
+        pain = Hurt(agent, a.envs, a.pain * a.death_cost / agent.health.units, run) if a.pain else None
         t = loop(env, agent, Senses(a.envs, dev), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt), keep_min=a.keep_min, log_every=a.log_every, pub=pub, capture=capture,
                  progress=prog, thinker=thinker, pain=pain)
     finally:
