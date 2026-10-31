@@ -119,7 +119,7 @@ def trim(pool, cap, front):
 def train(pool, reserve, a, init_sd, shuffle, seed):
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
-    head = mlp(pool[0]["fx"].shape[-1], 1, 128).cuda()
+    head = mlp(next(c["fx"].shape[-1] for c in pool if c["kind"] == "rev"), 1, 128).cuda()
     if init_sd is not None:
         head.load_state_dict(init_sd)
     opt = torch.optim.AdamW(head.parameters(), 3e-4, eps=1e-5, weight_decay=0.05)
