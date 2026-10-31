@@ -290,7 +290,7 @@ def pick(a):
     from couch.agent.squirrel import Health
     dev = torch.device(a.device)
     head = Health(UNITS).to(dev).eval()
-    head.load_state_dict(torch.load(a.head, map_location=dev, weights_only=False)["health"])
+    head.put(torch.load(a.head, map_location=dev, weights_only=False)["health"])
     runs, rng = [Run(r) for r in RUNS], np.random.default_rng(a.seed)
     bodies = [b for b in range(32) if b not in HELD]
     taken = {(r["arm"], r["body"], r["t"]) for d in a.labels.split(",") for r in map(json.loads, open(Path(d) / "labels.jsonl"))}
@@ -328,7 +328,7 @@ def read(a):
     for spec in a.arms.split(","):
         name, d = spec.split("=")
         head = Health(UNITS).to(dev).eval()
-        head.load_state_dict(torch.load(Path(d) / "health.pt", map_location=dev, weights_only=False)["health"])
+        head.put(torch.load(Path(d) / "health.pt", map_location=dev, weights_only=False)["health"])
         evs, picks = [], []
         for run in runs:
             rows, lv, first = sense(head, run, HELD, dev)

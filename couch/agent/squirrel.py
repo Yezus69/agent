@@ -179,6 +179,9 @@ class Health(nn.Module):
     def forward(self, x):
         return self.net(tokens(x).reshape(-1, *GRID, K).permute(0, 3, 1, 2)).reshape(*x.shape[:-3], self.units + 2)
 
+    def put(self, sd):
+        self.load_state_dict({"gate": torch.zeros(())} | dict(sd))
+
     @torch.no_grad()
     def read(self, x):
         p = self.forward(x).float().softmax(-1)

@@ -215,7 +215,7 @@ def main():
     painfo = {}
     if a.health:
         hs = torch.load(a.health, map_location=dev, weights_only=False)
-        agent.health.load_state_dict(hs["health"])
+        agent.health.put(hs["health"])
         agent.health_ok.fill_(True)
         painfo = label_pain(agent, a.pain_w, bool(a.pain_shuffle), a.seed)
     picks = eval_set(rp, a.run, held, a.per, np.random.default_rng(1234))

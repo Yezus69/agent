@@ -26,7 +26,7 @@ def main():
     dev, out = torch.device(a.device), Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     head = Health(UNITS).to(dev).eval()
-    head.load_state_dict(torch.load(a.head, map_location=dev, weights_only=False)["health"])
+    head.put(torch.load(a.head, map_location=dev, weights_only=False)["health"])
     run, rng = Run(a.run), np.random.default_rng(0)
     tel = telem_chunks(run.dir)
     rows, bodies, levels = [], [], []

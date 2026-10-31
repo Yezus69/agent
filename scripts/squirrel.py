@@ -264,7 +264,7 @@ class Hurt:
 
 def use_health(agent, path):
     s = torch.load(path, map_location=agent.dev, weights_only=False)
-    agent.health.load_state_dict(s["health"])
+    agent.health.put(s["health"])
     agent.health_ok.fill_(True)
     return s.get("meta", {})
 
