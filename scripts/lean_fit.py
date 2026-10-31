@@ -95,8 +95,20 @@ def fit_hud(a, out):
     info |= {"frames": len(items), "test": int(test.sum()), "coins_labelled": int((T["coins"][:, 0] >= 0).sum()), "stars_labelled": int((T["stars"][:, 0] >= 0).sum())}
     log(out, {"phase": "hud_data"} | info)
     dev = a.device
+    ct = np.array([hud.value(torch.as_tensor(d)) if (d >= 0).all() else -2 for d in T["coins"]])
+    synth = None
+    if a.hud >= 2:
+        G = Glyphs(X, ct)
+        fix = G.relabel(X, ct)
+        for i in fix:
+            T["coins"][i] = -1
+        ct = np.array([hud.value(torch.as_tensor(d)) if (d >= 0).all() else -2 for d in T["coins"]])
+        test = test | (ct >= 10)
+        synth = (G, np.flatnonzero(~test & (ct >= 1) & (ct <= 9)))
+        log(out, {"phase": "glyphs", "advance": G.adv, "box": G.box, "templates_n": G.count, "dropped_as_mislabelled": len(fix),
+                  "relabel_pairs": {f"{k}": v for k, v in sorted(__import__("collections").Counter((int(ct0), int(v)) for ct0, v in G.changes).items())}})
     tr = np.flatnonzero(~test)
-    fitted = hud.fit(X[tr], {k: v[tr] for k, v in T.items()}, steps=a.hud_steps, device=dev, seed=a.seed)
+    fitted = fit_reader(X[tr], {k: v[tr] for k, v in T.items()}, a.hud_steps, dev, a.seed, synth, tr)
     head = hud.Head().to(dev).eval()
     head.load_state_dict(fitted["head"])
     te = np.flatnonzero(test)
@@ -111,9 +123,111 @@ def fit_hud(a, out):
     for v in sorted(set(ct[shown].tolist())):
         m = ct == v
         by[int(v)] = [int(m.sum()), round(float((cv[m] == v).mean()), 3)]
-    log(out, {"phase": "hud_test", "accuracy": {k: [round(x[0], 4), x[1]] for k, x in acc.items()}, "coins_exact_when_shown": round(float((cv[shown] == ct[shown]).mean()), 4) if shown.any() else None,
-              "coins_by_value": by})
+    row = {"phase": "hud_test", "accuracy": {k: [round(x[0], 4), x[1]] for k, x in acc.items()}, "coins_exact_when_shown": round(float((cv[shown] == ct[shown]).mean()), 4) if shown.any() else None,
+           "coins_by_value": by}
+    if synth is not None:
+        G, pool = synth
+        rng = np.random.default_rng(99)
+        src = np.flatnonzero(test & (ct >= 1) & (ct <= 9))
+        xs, vs = G.make(X, ct, src[rng.integers(len(src), size=600)], rng)
+        with torch.no_grad():
+            o2 = torch.cat([head(torch.as_tensor(xs[s:s + 256], device=dev)) for s in range(0, len(xs), 256)])
+        r2 = np.array([hud.value(d) for d in hud.split(o2)["coins"].argmax(-1).cpu()])
+        row["synthetic_heldout_exact"] = round(float((r2 == vs).mean()), 4)
+        row["synthetic_heldout_2digit"] = round(float((r2 == vs)[vs < 100].mean()), 4)
+        row["synthetic_heldout_3digit"] = round(float((r2 == vs)[vs >= 100].mean()), 4)
+    log(out, row)
     torch.save(fitted | {"info": info, "accuracy": {k: x[0] for k, x in acc.items()}}, Path(out) / "reader.pt")
+
+
+class Glyphs:
+    def __init__(self, X, ct, rows=(15, 31), cols=(196, 212)):
+        self.box = [int(rows[0]), int(rows[1]), int(cols[0]), int(cols[1])]
+        r0, r1, c0, c1 = self.box
+        P = X[:, r0:r1, c0:c1].astype(np.float32)
+        self.count = {}
+        lab = ct.copy()
+        for _ in range(2):
+            self.med, self.mask = {}, {}
+            for d in range(10):
+                m = lab == d
+                if d == 1:
+                    m = m | ((ct >= 10) & (ct < 20))
+                self.med[d] = np.median(P[m], 0)
+                self.mask[d] = P[m].std(0).mean(-1) < 20
+                self.count[d] = int(m.sum())
+            near, _ = self.nearest(P)
+            lab = np.where((ct >= 0) & (ct <= 9) & (near == ct), ct, -9)
+        best = {}
+        for adv in range(8, 17):
+            errs = []
+            for i in np.flatnonzero(ct >= 10):
+                d2 = int(str(int(ct[i]))[1])
+                Q = X[i, r0:r1, c0 + adv:c1 + adv].astype(np.float32)
+                errs.append(float(((Q - self.med[d2]) ** 2).mean(-1)[self.mask[d2]].mean()))
+            best[adv] = float(np.median(errs)) if errs else 1e9
+        self.adv = int(min(best, key=best.get))
+        self.changes = []
+
+    def nearest(self, P):
+        e = np.stack([((P - self.med[d][None]) ** 2).mean(-1)[:, self.mask[d]].mean(-1) for d in range(10)], 1)
+        o = np.sort(e, 1)
+        return e.argmin(1), o[:, 1] - o[:, 0]
+
+    def relabel(self, X, ct, margin=400.0):
+        r0, r1, c0, c1 = self.box
+        near, gap = self.nearest(X[:, r0:r1, c0:c1].astype(np.float32))
+        fix = {}
+        for i in np.flatnonzero((ct >= 0) & (ct <= 9) & (near != ct) & (gap > margin)):
+            fix[int(i)] = int(near[i])
+            self.changes.append((int(ct[i]), int(near[i])))
+        return fix
+
+    def make(self, X, ct, idx, rng):
+        r0, r1, c0, c1 = self.box
+        xs, vs = X[idx].copy(), np.zeros(len(idx), np.int64)
+        for q, i in enumerate(idx):
+            k = 1 if rng.random() < 0.7 else 2
+            ds = [int(rng.integers(10)) for _ in range(k)]
+            for j, d in enumerate(ds):
+                o = self.adv * (j + 1)
+                reg = xs[q, r0:r1, c0 + o:c1 + o]
+                reg[self.mask[d]] = self.med[d][self.mask[d]].round().astype(np.uint8)
+            vs[q] = int(str(int(ct[i])) + "".join(map(str, ds)))
+        return xs, vs
+
+
+def fit_reader(X, T, steps, device, seed, synth=None, tr=None, batch=64, lr=1e-3):
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    Xg = torch.as_tensor(X, device=device)
+    Tg = {k: torch.as_tensor(v, device=device) for k, v in T.items()}
+    head = hud.Head().to(device)
+    opt = torch.optim.AdamW([{"params": [p for n, p in head.named_parameters() if n != "where"]}, {"params": [head.where], "lr": 30 * lr, "weight_decay": 0.0}], lr, weight_decay=1e-2)
+    pos = None if synth is None else {int(g): j for j, g in enumerate(tr)}
+    for s in range(steps):
+        i = torch.randint(len(Xg), (batch,), device=device)
+        x, tt = Xg[i].float(), {k: v[i] for k, v in Tg.items()}
+        if synth is not None:
+            G, pool = synth
+            src = pool[rng.integers(len(pool), size=batch // 2)]
+            gx = np.stack([X[pos[int(g)]] for g in src])
+            ctg = np.array([hud.value(torch.as_tensor(T["coins"][pos[int(g)]])) for g in src])
+            xs, vs = G.make(gx, ctg, np.arange(len(src)), rng)
+            j = torch.as_tensor([pos[int(g)] for g in src], device=device)
+            x = torch.cat([x[:batch - len(src)], torch.as_tensor(xs, device=device).float()])
+            tt = {k: torch.cat([v[:batch - len(src)], Tg[k][j]]) for k, v in tt.items()}
+            tt["coins"][batch - len(src):] = torch.as_tensor(np.array([hud.digits(int(v), 3) for v in vs]), device=device)
+        x = x * (0.85 + 0.3 * torch.rand(batch, 1, 1, 1, device=device)) + 20 * (torch.rand(batch, 1, 1, 3, device=device) - 0.5)
+        x = torch.roll(x, (int(torch.randint(-2, 3, ())), int(torch.randint(-3, 4, ()))), (1, 2))
+        loss = hud.loss(head(x.clamp(0, 255)), tt)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+        for g, base in zip(opt.param_groups, (lr, 30 * lr)):
+            g["lr"] = base * 0.5 * (1 + np.cos(np.pi * (s + 1) / steps))
+    head.eval()
+    return {"head": head.state_dict()}
 
 
 def load_replay(path):
