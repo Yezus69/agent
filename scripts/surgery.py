@@ -356,8 +356,7 @@ def ac_terms(ag, feat, gfeat, gm, real, pw=None):
         if pw is not None and pw[2].any() and int(ag.pot_n) + 1 > ag.pawr_warm:
             n = pw[1].shape[1]
             lpp, _ = logp_ent(ag.actor(fe[:, :n], torch.zeros_like(fe[:, :n]), torch.zeros(fe.shape[0], n, device=dev)), did[:, :n])
-            wp = pw[1].clamp(min=0.0) * pw[2]
-            out["actor_pawr"] = ag.pawr * (-(wp * lpp).sum() / wp.sum().clamp(min=1.0))
+            out["actor_pawr"] = ag.pawr * (-(pw[1] * lpp)[pw[2]].mean())
         cl = ag.critic(feats[:-1], G[:-1], Mk[:-1]).float()
         for k, nm in enumerate(("ext", "int", "goal")):
             c = cl[..., k * BINS:(k + 1) * BINS]

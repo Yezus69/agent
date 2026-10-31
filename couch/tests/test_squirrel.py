@@ -416,7 +416,7 @@ def test_self_imitation_ignores_held_presses_and_unpaid_rows():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 @pytest.mark.parametrize("k", [10, 30])
-def test_sense_credit_waits_for_its_baseline_then_imitates_only_decisions_above_it(k):
+def test_sense_credit_waits_for_its_baseline_then_reaches_the_actor(k):
     ag = Squirrel(2, DEV, seed=0, cap=400)
     ag.pawr, ag.pawr_k, ag.pawr_warm = 0.2, k, 2
     B, T = 4, 64

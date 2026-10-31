@@ -1023,8 +1023,7 @@ class Squirrel(nn.Module):
                 fe, did, padv, pmask = real[0], real[4], real[6], real[7]
                 n = padv.shape[1]
                 lpp, _ = logp_ent(self.actor(fe[:, :n], torch.zeros_like(fe[:, :n]), torch.zeros(fe.shape[0], n, device=self.dev)), did[:, :n])
-                wp = padv.clamp(min=0.0) * pmask
-                pawr = -(wp * lpp).sum() / wp.sum().clamp(min=1.0)
+                pawr = -(padv * lpp)[pmask].mean()
                 actor = actor + self.pawr * pawr
         g_a = self.step_opt("actor", actor)
         with self.amp():
