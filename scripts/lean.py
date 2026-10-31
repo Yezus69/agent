@@ -144,7 +144,7 @@ def learner(cfg, slots, full, free):
     run = Path(a.run)
     net = Net().to(dev)
     opt = torch.optim.Adam(net.parameters(), a.lr, eps=1e-5)
-    rms, updates, ri_run = RMS(), 0, None
+    rms, updates = RMS(), 0
     own = run / "learner.pt"
     src = own if own.exists() else Path(a.init)
     s = torch.load(src, map_location=dev, weights_only=False)
@@ -154,23 +154,25 @@ def learner(cfg, slots, full, free):
         rms.mean, rms.var, rms.count = s["rms"]
         updates = s["updates"]
     t0, t_keep, t_log = time.time(), time.time(), 0.0
-    stats = {}
+    stats, js, probe, last_w = {}, [], None, {}
     while not (run / "STOP_LEARN").exists():
         try:
-            j = full.get(timeout=1.0)
+            js.append(full.get(timeout=1.0))
         except queue.Empty:
             continue
-        B = {k: v.to(dev, non_blocking=True) for k, v in slots[j].items()}
+        if len(js) < a.seg_per_update:
+            continue
+        B = {k: torch.cat([slots[j][k] for j in js], 0 if k in ("h0", "v_boot", "first_boot") else 1).to(dev) for k in slots[js[0]]}
         torch.cuda.synchronize(dev)
-        free.put(j)
+        for j in js:
+            free.put(j)
+        js = []
         re, ri, v, first = B["re"].cpu().numpy(), B["ri"].cpu().numpy(), B["v"].cpu().numpy(), B["first"].cpu().numpy()
         vb, fb = B["v_boot"].cpu().numpy(), B["first_boot"].cpu().numpy()
-        disc = np.zeros(re.shape[1]) if ri_run is None else ri_run
-        rets = []
+        disc, rets = np.zeros(re.shape[1]), []
         for t in range(len(ri)):
             disc = disc * a.gamma_int * (~first[t]) + ri[t]
             rets.append(disc.copy())
-        ri_run = disc
         rms.update(np.array(rets))
         rin = ri / np.sqrt(rms.var + 1e-8)
         A_e = gae(re, v[..., 0], first, a.gamma, a.lam, vb[:, 0], fb)
@@ -220,14 +222,31 @@ def learner(cfg, slots, full, free):
                 break
         updates += 1
         publish(net, run / "pub.pt", updates)
+        if probe is None:
+            probe = tuple(z[:16].clone() for z in (xs, ex, h0, fst))
         if updates % a.surgery_every == 0:
             with torch.no_grad():
                 pk = float(torch.sigmoid(net.seq(xs[:8], ex[:8], h0[:8], fst[:8])[0][..., -1]).mean())
+                pl, pv, _ = net.seq(*probe)
+                ph = entropy(pl, probe[3])[0]
             idx = torch.arange(min(8, n), device=dev)
             st = surgery(net, (xs[idx], ex[idx], h0[idx], fst[idx], s_[idx], b_[idx], k_[idx]), stats)
             ev = lambda y, p: round(float(1 - np.var(y - p) / (np.var(y) + 1e-8)), 4)
-            row = {"phase": "surgery", "updates": updates, "minutes": round((time.time() - t0) / 60, 2), **gnorm, **st, "p_keep": round(pk, 4),
-                   "ev_ext": ev(R_e, v[..., 0]), "ev_int": ev(R_i, v[..., 1]), "adv_ext_std": round(float(A_e.std()), 5), "adv_int_std": round(float(A_i.std()), 5)}
+            sd_e = float(A_e.std()) + 1e-8
+
+            def before(mask, k=10):
+                ix = np.argwhere(mask)
+                return round(float(np.mean([A_e[max(0, t - k):t + 1, i].mean() for t, i in ix]) / sd_e), 3) if len(ix) else None
+            upd = {}
+            for name, mod in (("trunk", net.trunk), ("inp", net.inp), ("gru", net.gru), ("pi", net.pi), ("v", net.v)):
+                w = torch.cat([p.detach().flatten().float() for p in mod.parameters()])
+                if name in last_w:
+                    upd[f"upd_{name}"] = round(float((w - last_w[name]).norm() / (last_w[name].norm() + 1e-8)), 6)
+                last_w[name] = w.clone()
+            row = {"phase": "surgery", "updates": updates, "minutes": round((time.time() - t0) / 60, 2), **gnorm, **upd, **st, "p_keep": round(pk, 4),
+                   "ev_ext": ev(R_e, v[..., 0]), "ev_int": ev(R_i, v[..., 1]), "adv_ext_std": round(float(A_e.std()), 5), "adv_int_std": round(float(A_i.std()), 5),
+                   "probe_v_ext": round(float(pv[..., 0].mean()), 4), "probe_v_int": round(float(pv[..., 1].mean()), 4), "probe_ent_stick": round(float(ph.mean()), 4),
+                   "adv_before_coin": before(re > 0), "adv_before_death": before(re < -0.5), "coins_in_batch": int((re > 0).sum()), "deaths_in_batch": int((re < -0.5).sum())}
             with open(run / "learn.jsonl", "a") as fh:
                 fh.write(json.dumps(row) + "\n")
         if time.time() - t_log >= 30:
@@ -310,25 +329,26 @@ def main():
     ap.add_argument("--restart-every", type=float, default=10.0, help="game-minutes between game restarts (H4 power cycle, save kept)")
     ap.add_argument("--seg", type=int, default=64)
     ap.add_argument("--look", type=int, default=150, help="ticks a segment waits for late senses (deaths are read after the fade)")
-    ap.add_argument("--slots", type=int, default=4)
-    ap.add_argument("--coin", type=float, default=0.1)
-    ap.add_argument("--star", type=float, default=10.0)
-    ap.add_argument("--death", type=float, default=1.0)
-    ap.add_argument("--gamma", type=float, default=0.997)
+    ap.add_argument("--slots", type=int, default=6)
+    ap.add_argument("--seg-per-update", type=int, default=2, help="segments (each 64 ticks of every body) per PPO update")
+    ap.add_argument("--coin", type=float, default=0.2)
+    ap.add_argument("--star", type=float, default=20.0)
+    ap.add_argument("--death", type=float, default=2.0)
+    ap.add_argument("--gamma", type=float, default=0.999)
     ap.add_argument("--gamma-int", type=float, default=0.99)
     ap.add_argument("--lam", type=float, default=0.95)
     ap.add_argument("--c-ext", type=float, default=1.0)
-    ap.add_argument("--c-int", type=float, default=0.5)
-    ap.add_argument("--lr", type=float, default=2.5e-4)
+    ap.add_argument("--c-int", type=float, default=0.2)
+    ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--epochs", type=int, default=3)
     ap.add_argument("--mb", type=int, default=16, help="bodies per minibatch (each a whole segment)")
     ap.add_argument("--clip", type=float, default=0.2)
     ap.add_argument("--c-v", type=float, default=0.5)
-    ap.add_argument("--ent-s", type=float, default=0.01)
-    ap.add_argument("--ent-b", type=float, default=0.002)
-    ap.add_argument("--ent-k", type=float, default=0.002)
+    ap.add_argument("--ent-s", type=float, default=0.003)
+    ap.add_argument("--ent-b", type=float, default=0.001)
+    ap.add_argument("--ent-k", type=float, default=0.001)
     ap.add_argument("--max-grad", type=float, default=0.5)
-    ap.add_argument("--kl-stop", type=float, default=0.03)
+    ap.add_argument("--kl-stop", type=float, default=0.02)
     ap.add_argument("--warm", type=int, default=30, help="first learner updates train only the value heads")
     ap.add_argument("--surgery-every", type=int, default=25)
     ap.add_argument("--keep-min", type=float, default=0.0)

@@ -109,6 +109,7 @@ def fit_hud(a, out):
                   "relabel_pairs": {f"{k}": v for k, v in sorted(__import__("collections").Counter((int(ct0), int(v)) for ct0, v in G.changes).items())}})
     tr = np.flatnonzero(~test)
     fitted = fit_reader(X[tr], {k: v[tr] for k, v in T.items()}, a.hud_steps, dev, a.seed, synth, tr)
+    torch.save(fitted | {"info": info}, Path(out) / "reader.pt")
     head = hud.Head().to(dev).eval()
     head.load_state_dict(fitted["head"])
     te = np.flatnonzero(test)
@@ -117,13 +118,13 @@ def fit_hud(a, out):
     acc = hud.accuracy(o, {k: torch.as_tensor(v[te], device=dev) for k, v in T.items()})
     p = hud.split(o)
     cv = np.array([hud.value(d) for d in p["coins"].argmax(-1).cpu()])
-    ct = np.array([hud.value(torch.as_tensor(d)) if (d >= 0).all() else -2 for d in T["coins"][te]])
-    shown = ct >= 0
+    cte = ct[te]
+    shown = cte >= 0
     by = {}
-    for v in sorted(set(ct[shown].tolist())):
-        m = ct == v
+    for v in sorted(set(cte[shown].tolist())):
+        m = cte == v
         by[int(v)] = [int(m.sum()), round(float((cv[m] == v).mean()), 3)]
-    row = {"phase": "hud_test", "accuracy": {k: [round(x[0], 4), x[1]] for k, x in acc.items()}, "coins_exact_when_shown": round(float((cv[shown] == ct[shown]).mean()), 4) if shown.any() else None,
+    row = {"phase": "hud_test", "accuracy": {k: [round(x[0], 4), x[1]] for k, x in acc.items()}, "coins_exact_when_shown": round(float((cv[shown] == cte[shown]).mean()), 4) if shown.any() else None,
            "coins_by_value": by}
     if synth is not None:
         G, pool = synth
