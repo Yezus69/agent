@@ -775,13 +775,16 @@ def test_sense_credit_ends_at_deaths_not_at_pain():
     r[0, 20] = -0.25
     none = torch.zeros(B, T, dtype=torch.bool, device=ag.dev)
     y0 = ag.pawr_targets(feat, torch.zeros_like(r), f, fresh, none)[0]
-    y, _, mask, _, _ = ag.pawr_targets(feat, r, f, fresh, none)
+    y, _, mask, _, _, _ = ag.pawr_targets(feat, r, f, fresh, none)
     d = (y - y0)[0]
     assert mask[0, 19] and mask[0, 20] and abs(float(d[15]) + 0.25 * ag.gamma ** 4) < 1e-5 and abs(float(d[25])) < 1e-6 and abs(float(d[19]) + 0.25) < 1e-5
     dead = none.clone()
     dead[0, 20] = True
-    y2, _, mask2, _, _ = ag.pawr_targets(feat, r, f, fresh, dead)
+    y2, _, mask2, _, _, _ = ag.pawr_targets(feat, r, f, fresh, dead)
     assert not mask2[0, 19] and mask2[0, 15]
+    harm = ag.pawr_targets(feat, r, f, fresh, none)[5][0]
+    assert abs(float(harm[15]) + 0.25 * ag.gamma ** 4) < 1e-5 and abs(float(harm[25])) < 1e-6 and abs(float(harm[19]) + 0.25) < 1e-5
+    assert float(ag.pawr_targets(feat, r, f, fresh, dead)[5].abs().max()) < 1e-6
     ag.pain_k = 3
     d3 = (ag.pawr_targets(feat, r, f, fresh, none)[0] - y0)[0]
     assert abs(float(d3[15])) < 1e-6 and abs(float(d3[18]) + 0.25 * ag.gamma) < 1e-5 and abs(float(d3[19]) + 0.25) < 1e-5

@@ -559,6 +559,7 @@ class Squirrel(nn.Module):
         self.register_buffer("pot_n", torch.zeros((), dtype=torch.long))
         with torch.random.fork_rng(devices=[]):
             self.health = Health()
+            self.danger = mlp(F_, 1, z["units"] // 4, zero=True)
         self.register_buffer("health_ok", torch.zeros((), dtype=torch.bool))
         self.to(self.dev)
         self.make_opt()
@@ -575,12 +576,12 @@ class Squirrel(nn.Module):
         wm = [p for m in (self.enc, self.rssm, self.dec, self.rew, self.reach) for p in m.parameters()]
         self.groups = {"wm": wm, "actor": list(self.actor.parameters()), "critic": list(self.critic.parameters()) + list(self.outcome.parameters()), "ens": list(self.ens.parameters()),
                        "map": list(self.phi.parameters()) + list(self.prog.parameters()) + list(self.qout.parameters()), "ps": list(self.ps.parameters()),
-                       "pot": list(self.pot.parameters())}
+                       "pot": list(self.pot.parameters()), "danger": list(self.danger.parameters())}
         self.opt = {"wm": torch.optim.Adam(wm, 1e-4, eps=1e-8), "actor": torch.optim.Adam(self.groups["actor"], self.lr, eps=1e-5),
                     "critic": torch.optim.Adam(self.groups["critic"], self.lr, eps=1e-5), "ens": torch.optim.Adam(self.groups["ens"], 1e-4, eps=1e-8),
                     "map": torch.optim.Adam(self.groups["map"], 3e-4, eps=1e-5), "ps": torch.optim.AdamW(self.groups["ps"], 3e-4, eps=1e-5, weight_decay=0.05),
-                    "pot": torch.optim.Adam(self.groups["pot"], self.lr, eps=1e-5)}
-        self.clip = {"wm": 1000.0, "actor": 100.0, "critic": 100.0, "ens": 100.0, "map": 100.0, "ps": 100.0, "pot": 100.0}
+                    "pot": torch.optim.Adam(self.groups["pot"], self.lr, eps=1e-5), "danger": torch.optim.Adam(self.groups["danger"], 3e-4, eps=1e-5)}
+        self.clip = {"wm": 1000.0, "actor": 100.0, "critic": 100.0, "ens": 100.0, "map": 100.0, "ps": 100.0, "pot": 100.0, "danger": 100.0}
 
     def fresh_heads(self, seed=0):
         torch.manual_seed(seed)
@@ -593,6 +594,7 @@ class Squirrel(nn.Module):
         self.slow = copy.deepcopy(self.critic).requires_grad_(False)
         self.outcome = mlp(self.feat, BINS, z["units"], zero=True).to(self.dev)
         self.pot = mlp(self.feat, BINS, z["units"], zero=True).to(self.dev)
+        self.danger = mlp(self.feat, 1, z["units"] // 4, zero=True).to(self.dev)
         self.pawr_sd.zero_()
         self.pot_n.zero_()
         self.ret_lo.zero_()
@@ -828,16 +830,17 @@ class Squirrel(nn.Module):
         if not self.pawr or n <= BURN + 1:
             return None
         with torch.no_grad(), self.amp():
-            phi = self.ps(feat).float().squeeze(-1)
+            phi = (self.ps(feat) + self.danger(feat)).float().squeeze(-1)
             vp = self.twohot.mean(self.pot(feat)).float()
         cut, ev = f | dead, r.clamp(max=0.0)
         hurt, P = torch.where(dead, 0.0, ev), K if self.pain_k is None else self.pain_k
         rp = torch.zeros_like(phi)
         rp[:, 1:] = self.gamma * phi[:, 1:] - phi[:, :-1]
-        acc, live, disc = torch.zeros(B, n, device=self.dev), torch.ones(B, n, device=self.dev), 1.0
+        acc, harm, live, disc = torch.zeros(B, n, device=self.dev), torch.zeros(B, n, device=self.dev), torch.ones(B, n, device=self.dev), 1.0
         for k in range(1, K + 1):
             c = cut[:, k:k + n].float()
             acc = acc + live * disc * (ev[:, k:k + n] - (k > P) * hurt[:, k:k + n] + (1.0 - c) * rp[:, k:k + n])
+            harm = harm + live * disc * hurt[:, k:k + n]
             live, disc = live * (1.0 - c), disc * self.gamma
         y = acc
         A = y - vp[:, :n]
@@ -846,7 +849,7 @@ class Squirrel(nn.Module):
         mu = A[mask].mean() if mask.any() else torch.zeros((), device=self.dev)
         sd = (A - mu)[mask].std() if mask.sum() > 1 else torch.ones((), device=self.dev)
         sd = torch.where(self.pawr_sd > 0, 0.99 * self.pawr_sd + 0.01 * sd, sd)
-        return y, ((A - mu) / sd.clamp(min=1e-6)).clamp(-3.0, 3.0), mask, sd, A
+        return y, ((A - mu) / sd.clamp(min=1e-6)).clamp(-3.0, 3.0), mask, sd, A, harm
 
     def batch(self):
         if self.stores is None:
@@ -1005,11 +1008,14 @@ class Squirrel(nn.Module):
         okA = okA & fresh
         pw, pot = self.pawr_targets(feat, r, f, fresh, dead), {}
         if pw is not None:
-            y, padv, pmask, psd, A = pw
+            y, padv, pmask, psd, A, harm = pw
             n = y.shape[1]
             with self.amp():
                 lpot = self.twohot.loss(self.pot(feat[:, BURN:n]), y[:, BURN:]).mean()
-            pot = {"pot_loss": float(lpot.detach()), "g_pot": float(self.step_opt("pot", lpot)), "pawr_rows": float(pmask.float().mean()), "pawr_sd": float(psd),
+                dg = self.danger(feat[:, BURN:n]).float().squeeze(-1)
+            ldg = F.mse_loss(dg, harm[:, BURN:])
+            pot = {"pot_loss": float(lpot.detach()), "g_pot": float(self.step_opt("pot", lpot)), "danger_loss": float(ldg.detach()), "g_danger": float(self.step_opt("danger", ldg)),
+                   "danger_mean": float(dg.detach().mean()), "harm_mean": float(harm[:, BURN:].mean()), "pawr_rows": float(pmask.float().mean()), "pawr_sd": float(psd),
                    "pawr_A_mean": float(A[pmask].mean()) if pmask.any() else 0.0, "pot_n": int(self.pot_n), "pawr_on": int(self.pot_n >= self.pawr_warm)}
             cam, none = (did[:, :n, 4:8] > 0).any(-1) & pmask, (did[:, :n, 1:8] == 0).all(-1) & pmask
             if cam.any() and none.any():
@@ -1179,7 +1185,7 @@ def adapt(sd, ref):
     for k in ref:
         if k not in out:
             out[k] = ref[k]
-            legacy = legacy or not k.startswith(("phi.", "prog.", "qout.", "lam_map", "ps.", "pot.", "pawr_sd", "pot_n", "health.", "health_ok"))
+            legacy = legacy or not k.startswith(("phi.", "prog.", "qout.", "lam_map", "ps.", "pot.", "pawr_sd", "pot_n", "health.", "health_ok", "danger."))
     return out, legacy
 
 

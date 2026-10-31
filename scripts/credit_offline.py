@@ -155,7 +155,7 @@ def probe(agent, picks, seed=0, win=64, bs=64):
     for z, items in picks.items():
         if not items:
             continue
-        lp, pa, ent, sticks, val, pot = [], [], [], [], [], []
+        lp, pa, ent, sticks, val, pot, dng = [], [], [], [], [], [], []
         for s in range(0, len(items), bs):
             part = items[s:s + bs]
             rows = np.array([[r - win + 1 + q for q in range(win)] for r, *_ in part]) % rp.c
@@ -169,6 +169,7 @@ def probe(agent, picks, seed=0, win=64, bs=64):
                 logits = agent.actor(fe, torch.zeros_like(fe), torch.zeros(len(fe), device=agent.dev)).float()
                 val.append(agent.value(fe).float().cpu().numpy())
                 pot.append(agent.twohot.mean(agent.pot(fe)).float().cpu().numpy())
+                dng.append(agent.danger(fe).float().squeeze(-1).cpu().numpy())
             did = torch.as_tensor(rp.a[(np.array([r for r, *_ in part]) + 1) % rp.c, e[:, 0]], device=agent.dev).float()
             l, en = logp_ent(logits, did)
             p, bt = policy(logits)
@@ -176,7 +177,7 @@ def probe(agent, picks, seed=0, win=64, bs=64):
             ent.append(en.cpu().numpy())
             pa.append(bt.cpu().numpy())
             sticks.append(p.cpu().numpy())
-        out[z] = {"logp": np.concatenate(lp), "ent": np.concatenate(ent), "buttons": np.concatenate(pa), "stick": np.concatenate(sticks), "value": np.concatenate(val), "pot": np.concatenate(pot)}
+        out[z] = {"logp": np.concatenate(lp), "ent": np.concatenate(ent), "buttons": np.concatenate(pa), "stick": np.concatenate(sticks), "value": np.concatenate(val), "pot": np.concatenate(pot), "danger": np.concatenate(dng)}
     return out
 
 
@@ -236,7 +237,7 @@ def main():
     for u in range(1, a.updates + 1):
         st = agent.train_step(log=u % 50 == 0)
         if u % 50 == 0:
-            row = {"u": u, "min": round((time.time() - t0) / 60, 2)} | {k: round(float(st[k]), 5) for k in ("actor", "critic", "sil", "sil_w", "pawr", "pawr_rows", "pawr_sd", "pawr_A_mean", "pot_n", "pawr_on", "pot_loss", "ent", "adv_abs", "g_actor", "rec", "rew", "r_pain") if k in st}
+            row = {"u": u, "min": round((time.time() - t0) / 60, 2)} | {k: round(float(st[k]), 5) for k in ("actor", "critic", "sil", "sil_w", "pawr", "pawr_rows", "pawr_sd", "pawr_A_mean", "pot_n", "pawr_on", "pot_loss", "ent", "adv_abs", "g_actor", "rec", "rew", "r_pain", "danger_loss", "danger_mean", "harm_mean") if k in st}
             rows.append(row)
             print(json.dumps(row), flush=True)
         if u % a.probe_every == 0 or u == a.updates:

@@ -22,7 +22,7 @@ from ladder import HIGH, LAND, NEAR, SUMMIT
 from landings import telemetry
 
 ZONES = ("climb", "slope", "foot", "base", "course_low", "course_entry", "grounds", "castle", "courtyard", "other_level", "transition", "none")
-GROUPS = {"wm": ("enc", "rssm", "dec", "rew", "reach"), "actor": ("actor",), "critic": ("critic", "outcome"), "ens": ("ens",), "map": ("phi", "prog", "qout"), "ps": ("ps",), "pot": ("pot",)}
+GROUPS = {"wm": ("enc", "rssm", "dec", "rew", "reach"), "actor": ("actor",), "critic": ("critic", "outcome"), "ens": ("ens",), "map": ("phi", "prog", "qout"), "ps": ("ps",), "pot": ("pot",), "danger": ("danger",)}
 TERMS = {"wm": ("rec", "rew", "dyn", "rep", "contrast", "reach"), "ens": ("ens",), "actor": ("actor_ext", "actor_int", "actor_goal", "actor_ent", "sil", "actor_pawr"), "pot": ("pot",),
          "critic": ("critic_ext_ret", "critic_ext_slow", "critic_int_ret", "critic_int_slow", "critic_goal_ret", "critic_goal_slow", "critic_mc", "outcome_mc"), "ps": ("ps_huber", "ps_bt", "ps_l2")}
 CLIP = {"wm": 1000.0, "actor": 100.0, "critic": 100.0, "ens": 100.0, "map": 100.0, "ps": 100.0, "pot": 100.0}
@@ -444,7 +444,8 @@ def adam_denom(ag, opt, name):
     if not opt or name not in opt or not opt[name]["state"]:
         return out
     groups = {"wm": [p for m in (ag.enc, ag.rssm, ag.dec, ag.rew, ag.reach) for p in m.parameters()], "actor": list(ag.actor.parameters()), "critic": list(ag.critic.parameters()) + list(ag.outcome.parameters()),
-              "ens": list(ag.ens.parameters()), "map": [p for m in (ag.phi, ag.prog, ag.qout) for p in m.parameters()], "ps": list(ag.ps.parameters()), "pot": list(ag.pot.parameters())}
+              "ens": list(ag.ens.parameters()), "map": [p for m in (ag.phi, ag.prog, ag.qout) for p in m.parameters()], "ps": list(ag.ps.parameters()), "pot": list(ag.pot.parameters()),
+              "danger": list(ag.danger.parameters())}
     pid = {id(p): n for n, p in ag.named_parameters()}
     pg = opt[name]["param_groups"][0]
     for i, p in enumerate(groups[name]):
@@ -495,6 +496,7 @@ def gradients(ag, batch, opt, pl, seed):
     if pw is not None:
         with ag.amp():
             terms["pot"] = ag.twohot.loss(ag.pot(feat[:, BURN:pw[0].shape[1]]), pw[0][:, BURN:]).mean()
+            terms["danger"] = F.mse_loss(ag.danger(feat[:, BURN:pw[0].shape[1]]).float().squeeze(-1), pw[5][:, BURN:])
     t_ac, stats = ac_terms(ag, feat, gfeat, gm, (feat, torch.nan_to_num(Gt), okG, okA & fresh, did, v_slow), pw=pw)
     if pw is not None:
         stats |= {"pawr_rows": sig(float(pw[2].float().mean())), "pawr_sd": sig(float(pw[3])), "pawr_A_mean": sig(float(pw[4][pw[2]].mean())) if pw[2].any() else None}

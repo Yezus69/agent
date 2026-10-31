@@ -76,7 +76,7 @@ def main():
                          "aversion": round(float(dh.mean() - dc.mean()), 4), "aversion_ci95": boot(lambda i: float(dh[i].mean() - dc[i].mean()), n),
                          "align_units": round(corr(np.r_[dh, dc], -np.r_[units, np.zeros(len(dc))]), 4),
                          "buttons_prehit0": dict(zip(BUTTONS, p0["prehit_buttons"].mean(0).round(4).tolist())), "buttons_prehit1": dict(zip(BUTTONS, p1["prehit_buttons"].mean(0).round(4).tolist()))}
-            for hd in ("value", "pot"):
+            for hd in ("value", "pot", "danger"):
                 if f"prehit_{hd}" in p1:
                     g0, g1 = p0[f"prehit_{hd}"].mean() - p0[f"calm_{hd}"].mean(), p1[f"prehit_{hd}"].mean() - p1[f"calm_{hd}"].mean()
                     r["hits"][f"{hd}_prehit_minus_calm"] = [round(float(g0), 4), round(float(g1), 4)]
