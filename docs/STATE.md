@@ -1,4 +1,4 @@
-# State (core, 2026-10-31 15:45): START HERE - this file, then result rows R280-R291
+# State (core, 2026-10-31 16:10): START HERE - this file, then result rows R280-R292
 
 - **Owner 10-31 13:00: complete the hurt sense, add a danger sense, prove they work and improve play by reading the weights; no
   hour run until the complete system has no gaping holes.** Done this session except the last clause: pain is sensed and learned
@@ -23,10 +23,12 @@
 - **Live (R289, R290 correction):** both arms 15 minutes from q4_pay_learn, everything ran, no runaway, 491 pains none late. Play did
   not improve: frozen reads (seeds 9001-9002, 96 lives each) deaths 37 with pain vs 26 without, health lost 0.91 vs 0.80 units per
   body-minute, course 94 vs 95. Training-time loss was higher from the first 5 minutes (0.96 vs 0.78), before the credit was on.
-- **The hole that remains (R291 surgery):** the actor's update is 72 percent self-imitation and 4 percent imagination; pain reaches
-  decisions only through the 1-s credit term at weight 0.05. Sensed right and expected right, but it barely steers. Next candidate
-  (owner's call): an offline test with self-imitation off or down beside the 1-s pain credit (simpler, and lets the credits steer),
-  read on held-out decisions before hits and route alignment, before any hour run.
+- **The hole that remains (R291, R292):** the actor's update is 72 percent self-imitation and 4 percent imagination; pain reaches
+  decisions only through the 1-s credit term at weight 0.05. Self-imitation is the anchor, not the blocker: with it off (owner's go,
+  R292) the actor ran away to pressing buttons in every arm, pain or not (summed press probability 0.37 to 3.3-3.8, castle choices
+  changing 20-35 times more) - R268's runaway at weight 0.05. It stays. Next candidates (owner's call): a larger weight on the 1-s pain
+  credit alone with self-imitation kept (pain1s at 0.05 never churned), or a bounded step for the credits (a KL limit to the current
+  policy) - each read offline on held-out decisions before hits, presses and route alignment before any hour run.
 
 ## Before (10-31 morning, R267-R274)
 
