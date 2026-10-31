@@ -77,6 +77,7 @@ def main():
     ap.add_argument("--stick", type=float, default=None, help="every read holds the previous pad with this probability (the same for every checkpoint; default: each checkpoint's own)")
     ap.add_argument("--delay", type=float, default=0.0, help="seconds to wait before the first read (stagger parallel watchers: game ports are picked without cross-process locking)")
     ap.add_argument("--until", default="", help="stop once this file exists and every checkpoint present has been read")
+    ap.add_argument("--last", type=int, default=1, help="read this many of the newest unread checkpoints per arm on each pass (started after training: the last N, one after the other)")
     a = ap.parse_args()
     Path(a.out).mkdir(parents=True, exist_ok=True)
     time.sleep(a.delay)
@@ -93,7 +94,7 @@ def main():
             ks = [k for k in ks if k not in done[name]]
             if ks:
                 done[name] |= set(ks)
-                todo.append((name, d, ks[-1]))
+                todo += [(name, d, k) for k in ks[-max(a.last, 1):]]
         for name, d, k in todo:
             read(a, name, Path(d) / f"ckpt_u{k}.pt", k)
         if finished and not todo:
