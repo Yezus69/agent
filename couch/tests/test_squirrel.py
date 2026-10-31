@@ -229,24 +229,6 @@ def test_progress_loop_pays_differences_forfeits_at_death_and_writes_judged_pair
     assert np.isfinite(st["ps_loss"]) and st["g_ps"] > 0
 
 
-@pytest.mark.skipif(not torch.cuda.is_available() or not Path("/home/yezus/agent/runs/s5/pilot/first/clean/run/store").exists(), reason="needs a GPU and the pilot store")
-def test_live_loop_with_goal_memory_runs_end_to_end(tmp_path):
-    import squirrel as drv
-    st = sq.Stores(["/home/yezus/agent/runs/s5/pilot/first/clean/run/store", "/home/yezus/agent/runs/s5/pilot/clean/run/store"], tmp_path / "labels", log=lambda s: None)
-    ag = Squirrel(3, DEV, seed=7, cap=3000, warm=600, ratio=4, plan=8, plan_h=4)
-    ag.stores = st
-    goals = drv.Goals(ag, 3, st, per_depth=20)
-    assert goals.lib and min(e["depth"] for e in goals.lib) == 1
-    run = tmp_path / "run"
-    run.mkdir()
-    t = drv.loop(FakeEnv(3, 0), ag, EventSenses(3), run, 3, lambda t, w: t >= 300, telem=drv.Telem(run), log_every=1e9, goals=goals)
-    assert t == 300 and ag.online > 0
-    assert ag.replay.r[126, 0] == 1.0 and ag.replay.r[196, 1] == -1.0
-    assert goals.stats["added"] == 1 and goals.lib[-1]["src"] == "live" and goals.lib[-1]["depth"] == 1
-    assert goals.depth[0] == 1 and goals.depth[1] == 0
-    assert (ag.gmask[:1] == 1).all() or not any(e["depth"] == 2 for e in goals.lib)
-
-
 def test_exact_returns_live_equal_offline_and_stop_at_a_restart():
     rng = np.random.default_rng(0)
     R, n = 3000, 3
@@ -357,7 +339,8 @@ def test_split_learner_trains_on_the_shared_replay_and_play_loads_its_weights(tm
     run.mkdir()
     cfg = dict(learn_device=DEV, run=str(run), envs=n, old=0.0, stores="", labels="", focus=0.25, shuffle=0, seed=7, pub_every=1.0, log_every=1.0, keep_min=0.05,
                beta=0.01, ratio=64.0, cap=90000, size="S", batch=8, plan=1, plan_h=10, explore=0.2, contrast=1.0, goal_p=0.25, kappa=0.05, mc=1.0, sil=1.0, stick=0.75,
-               lr=1e-4, plan_q=0.0, plan_prior=0.02, plan_m=8, nav=0.5, progress=0, judged_shuffle=0, ps_every=1, ps_huber=0.0, imag_ps=0.0)
+               lr=1e-4, plan_q=0.0, plan_prior=0.02, plan_m=8, nav=0.5, progress=0, judged_shuffle=0, ps_every=1, ps_huber=0.0, imag_ps=0.0,
+               pawr=None, pawr_k=10, pawr_warm=None, pay="median", death_cost=0.0)
     ag = sq.load(str(src), n, DEV, learn=True, **drv.knobs(argparse.Namespace(**cfg)))
     w0 = {k: v.clone() for k, v in ag.actor.state_dict().items()}
     arrays = ag.replay.share()

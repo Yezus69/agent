@@ -28,8 +28,7 @@ from couch.agent.judge import (
     rubric_prompt,
     sheet,
 )
-from couch.agent.practice import Practice
-from couch.agent.squirrel import NB, SCENE_C, STICK, WIN, Judged, Stores, load, onehot, policy
+from couch.agent.squirrel import NB, SCENE_C, STICK, Judged, Stores, load, onehot, policy
 
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
 LIVES = "/home/yezus/agent/runs/lab/Q2-C0b-lives/20261025-222753/lives_head.pt"
@@ -322,27 +321,8 @@ def relabel(rp, i, lo, hi, rows, vals, theta=0.1, scale=5.0, note=0.1):
     return {"old": round(float(old[(old != 0) & ~dead].sum()), 4), "new": round(paid, 4), "writes": writes, "peak": round(float(sm.max()), 2), "peak_k": int(np.argmax(sm))}
 
 
-def keep_windows(rp, i, lo, hi, peak_row, out, back=400, after=40, T=64, min_w=1):
-    a, b = max(lo, peak_row - back), min(peak_row + after, hi, rp.t - 1)
-    d = np.flatnonzero(rp.dead[np.arange(peak_row, b + 1) % rp.c, i])
-    b = peak_row + int(d[0]) if len(d) else b
-    if b - a + 1 < T or not (max(0, rp.t - rp.c) <= a):
-        return 0
-    starts = list(range(b - T + 1, a - 1, -T))[::-1]
-    if len(starts) < min_w:
-        return 0
-    ws = []
-    for s0 in starts:
-        k = np.arange(s0, s0 + T) % rp.c
-        ws.append((rp.x[k, i].copy(), rp.a[k, i].copy(), rp.r[k, i].copy(), rp.f[k, i].copy(), rp.G[k, i].copy(), rp.h[k, i].copy()))
-    tmp = out.with_name("t" + out.name[1:])
-    np.savez(tmp, **{key: np.stack([w[j] for w in ws]) for j, key in enumerate(("x", "a", "r", "f", "G", "h"))})
-    os.replace(tmp, out)
-    return len(ws)
-
-
-def relabel_from(rp, path, shuffle=False, seed=0, theta=0.1, cands=None):
-    out = {"reviews": 0, "relabelled": 0, "skipped_after_death": 0, "outside": 0, "partial": 0, "no_life": 0, "old": 0.0, "new": 0.0}
+def relabel_from(rp, path, shuffle=False, seed=0, theta=0.1):
+    out = {"reviews": 0, "relabelled": 0, "skipped_after_death": 0, "outside": 0, "no_life": 0, "old": 0.0, "new": 0.0}
     lives, prev = {}, {}
     for x in open(Path(path).with_name("lives.jsonl")):
         if x.strip():
@@ -371,12 +351,6 @@ def relabel_from(rp, path, shuffle=False, seed=0, theta=0.1, cands=None):
         lo, hi = L["start"] + off, L["end"] + off - 1
         if not (max(0, rp.t - rp.c) <= lo and hi < rp.t):
             out["outside"] += 1
-            if cands is not None and hi < rp.t and prev[(i, L["start"])] == "restart":
-                sm = np.convolve(np.pad(vals, 1, mode="edge"), np.ones(3) / 3, mode="valid")
-                pr = kk[int(np.argmax(sm))] + off
-                if pr - 64 >= max(0, rp.t - rp.c):
-                    cands.append((round(float(sm.max()), 2), i, max(0, rp.t - rp.c), hi, pr))
-                    out["partial"] += 1
             continue
         if prev[(i, L["start"])] != "restart":
             out["skipped_after_death"] += 1
@@ -386,42 +360,14 @@ def relabel_from(rp, path, shuffle=False, seed=0, theta=0.1, cands=None):
             out["relabelled"] += 1
             out["old"] += res["old"]
             out["new"] += res["new"]
-            if cands is not None:
-                cands.append((res["peak"], i, lo, hi, kk[res["peak_k"]] + off))
     return {k_: round(v, 3) if isinstance(v, float) else v for k_, v in out.items()}
-
-
-def seed_memory(rp, cands, memory, top=0.9, shuffle=False, seed=0, back=400, after=40, best=False, min_w=1):
-    memory.mkdir(parents=True, exist_ok=True)
-    if not cands:
-        return {"lives": 0, "windows": 0}
-    rng = np.random.default_rng([seed, 37])
-    score = rng.random(len(cands)) if shuffle else np.array([c[0] for c in cands])
-    k, lives, wins = 1 + max([int(q.stem[1:]) for q in memory.glob("k*.npz")], default=0), 0, 0
-    if best:
-        for j in np.argsort(-score, kind="stable"):
-            _, i, lo, hi, pr = cands[j]
-            nw = keep_windows(rp, i, lo, hi, pr, memory / f"k{k:05d}.npz", back, after, min_w=min_w)
-            if nw:
-                return {"lives": 1, "windows": nw, "of": len(cands), "picked": [[cands[j][0], i, pr]], "best": round(float(score[j]), 4)}
-        return {"lives": 0, "windows": 0, "of": len(cands), "best": round(float(score.max()), 4)}
-    pick = [c for c, s_ in zip(cands, score, strict=True) if s_ >= np.quantile(score, top)]
-    for _, i, lo, hi, pr in pick:
-        nw = keep_windows(rp, i, lo, hi, pr, memory / f"k{k:05d}.npz", back, after)
-        if nw:
-            k, lives, wins = k + 1, lives + 1, wins + nw
-    return {"lives": lives, "windows": wins, "of": len(cands), "picked": [[c[0], c[1], c[4]] for c in pick]}
 
 
 class Thinker:
     def __init__(self, run, agent, n, every, k, s2, text, seed=0, keep=420, lo=30, hi=300, prog=None, review=0, brief="", star="", rubric=None, frames=96, margin=5.0, per=64, fine=True, anchors=24, top=0,
-                 relabel=False, memory=None, mem_top=0.9, mem_back=400, mem_after=40, shuffle=False, mem_best=False):
+                 relabel=False, shuffle=False):
         self.run, self.ag, self.n, self.every, self.k, self.s2, self.text, self.top = Path(run), agent, n, every, k, s2, text, top
-        self.mem_best, self.best = bool(mem_best), None
-        self.relabel, self.memory, self.mem_top, self.mem_back, self.mem_after, self.shuffle = bool(relabel), (Path(memory) if memory else None), mem_top, mem_back, mem_after, bool(shuffle)
-        if self.memory is not None:
-            self.memory.mkdir(parents=True, exist_ok=True)
-        self.rng_sh, self.peaks, self.mchunk = np.random.default_rng([seed, 31]), [], 1 + max([int(p.stem[1:]) for p in Path(memory).glob("k*.npz")], default=0) if memory else 0
+        self.relabel, self.shuffle, self.rng_sh = bool(relabel), bool(shuffle), np.random.default_rng([seed, 31])
         for d in ("judged", "judge_sheets"):
             (self.run / d).mkdir(parents=True, exist_ok=True)
         self.rng, self.keep, self.lo, self.hi, self.prog = np.random.default_rng([seed, 7]), keep, lo, hi, prog
@@ -429,7 +375,7 @@ class Thinker:
         self.ring, self.paid, self.lit, self.lid, self.val, self.sum = {}, {}, {}, {}, {}, np.zeros(n, np.float32)
         self.cur, self.born, self.queue = np.full(n, -1), np.zeros(n, int), []
         self.t_next, self.pending, self.chunk = time.time() + every, [], 1 + max([int(p.stem[1:]) for p in (self.run / "judged").glob("c*.npz")], default=0)
-        self.stats = {"rounds": 0, "asked": 0, "answered": 0, "kept": 0, "relabelled": 0, "relabel_old": 0.0, "relabel_new": 0.0, "after_death": 0, "memory_lives": 0, "memory_windows": 0}
+        self.stats = {"rounds": 0, "asked": 0, "answered": 0, "kept": 0, "relabelled": 0, "relabel_old": 0.0, "relabel_new": 0.0, "after_death": 0}
 
     def tick(self, t, frames, d, dark):
         self.sum += d
@@ -512,9 +458,7 @@ class Thinker:
                     ans = p.pop("fut").result() or {}
                     got = {int(f["n"]): float(f["progress"]) for f in ans.get("frames", []) if isinstance(f, dict) and "n" in f and "progress" in f}
                     ks = [(k, got[n + 1]) for n, k in enumerate(p["ticks"]) if n + 1 in got]
-                    rel, nw = self.hindsight(p, ks, rp), 0
-                    if rel is not None and rel.get("memory"):
-                        nw = rel["memory"]
+                    rel = self.hindsight(p, ks, rp)
                     idx = set(np.linspace(0, len(ks) - 1, min(self.anchors, len(ks))).round().astype(int).tolist()) if ks else set()
                     if self.top:
                         idx |= set([int(j) for j in np.argsort([-v for _, v in ks], kind="stable") if int(j) not in idx][:self.top])
@@ -534,7 +478,7 @@ class Thinker:
                         self.chunk += 1
                         self.stats["kept"] += kept
                     fh.write(json.dumps({k: v for k, v in p.items() if k != "ticks"} | {"frames": len(p["ticks"]), "answered": len(got), "pairs": kept,
-                                                                                         "progress": [round(v, 1) for _, v in ks], "relabel": rel, "memory": nw}) + "\n")
+                                                                                         "progress": [round(v, 1) for _, v in ks], "relabel": rel}) + "\n")
                     self.stats["answered"] += bool(got)
                     continue
                 ans = p.pop("fut").result()
@@ -577,19 +521,6 @@ class Thinker:
         self.stats["relabelled"] += 1
         self.stats["relabel_old"] += res["old"]
         self.stats["relabel_new"] += res["new"]
-        if self.memory is not None:
-            score = float(self.rng_sh.random()) if self.shuffle else res["peak"]
-            self.peaks = (self.peaks + [score])[-100:]
-            admit = (self.best is None or score > self.best) if self.mem_best else (len(self.peaks) >= 20 and score >= np.quantile(self.peaks, self.mem_top))
-            if admit:
-                nw = keep_windows(rp, i, lo, hi, ks[res["peak_k"]][0] + off, self.memory / f"k{self.mchunk:05d}.npz", self.mem_back, self.mem_after)
-                if nw:
-                    self.mchunk += 1
-                    self.stats["memory_lives"] += 1
-                    self.stats["memory_windows"] += nw
-                    if self.mem_best:
-                        self.best = score
-                res["memory"] = nw
         return res
 
     def step(self, t, off):
@@ -647,110 +578,6 @@ class Trace:
         cv2.imwrite(str(self.path.with_suffix(".jpg")), np.concatenate([np.concatenate(tiles[j:j + 6], 1) for j in (0, 6)], 0)[..., ::-1])
 
 
-ROUTE, STRIDE, AHEAD, NEAR, EVERY = 1200, 16, 3, 6.0, 5
-
-
-class Goals:
-    def __init__(self, agent, n, stores=None, per_depth=200, retry=150, seed=0):
-        self.ag, self.n, self.retry_t, self.rng, self.stores = agent, n, retry, np.random.default_rng(seed), stores
-        self.lib, self.depth, self.goal = [], np.zeros(n, int), np.full(n, -1)
-        self.since, self.retry, self.budget, self.anchor, self.prog = np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.full(n, -1)
-        self.route = [None] * n
-        self.stats = {"set": 0, "reached": 0, "timeout": 0, "none": 0, "added": 0, "lost": 0}
-        if stores is not None:
-            by = {}
-            for j, row, i, d in stores.arrivals():
-                by.setdefault(d, []).append((j, row, i))
-            for d, lst in sorted(by.items()):
-                for k in self.rng.permutation(len(lst))[:per_depth]:
-                    j, row, i = lst[k]
-                    it, lo = stores.items[j], max(0, row - ROUTE)
-                    back = np.flatnonzero(it["first"][lo:row, i] | (it["r"][lo:row, i] != 0))
-                    self.lib.append({"depth": int(d), "src": "store", "ref": (j, lo + int(back[-1]) if len(back) else lo, row, i)})
-
-    def feats(self, e):
-        if e["src"] == "store":
-            j, s, row, i = e["ref"]
-            x, a, _, f = self.stores.seq(j, s, i, row - s + 1)[:4]
-        else:
-            rp, (s, row, i) = self.ag.replay, e["ref"]
-            if not (rp.t - rp.c <= s and row < rp.t):
-                return None
-            k = np.arange(s, row + 1) % rp.c
-            x, a, f = rp.x[k, i], rp.a[k, i], rp.f[k, i]
-        f = f.copy()
-        f[0] = True
-        w = self.ag.window_feat(x[None], a[None], f[None]) if len(x) <= WIN else None
-        if w is None:
-            with torch.no_grad(), self.ag.amp():
-                h, z, _, _ = self.ag.observe_seq(torch.as_tensor(x[None], device=self.ag.dev), onehot(torch.as_tensor(a[None], device=self.ag.dev)), torch.as_tensor(f[None], device=self.ag.dev))
-            fe = torch.cat([h[0], z[0]], -1).float()
-            idx = sorted(set(range(0, len(fe), STRIDE)) | {len(fe) - 1})
-            return fe[idx]
-        return w
-
-    def choose(self, i, t):
-        c = [k for k, e in enumerate(self.lib) if e["depth"] == self.depth[i] + 1]
-        for k in self.rng.permutation(c)[:4] if c else []:
-            fe = self.feats(self.lib[k])
-            if fe is not None:
-                self.route[i], self.goal[i], self.since[i], self.prog[i] = fe, k, 0, -1
-                self.budget[i] = 2 * STRIDE * len(fe) + 300
-                self.steer(i)
-                self.stats["set"] += 1
-                return
-        self.goal[i], self.route[i], self.retry[i] = -1, None, t + 3 * self.retry_t
-        self.ag.clear_goal(i)
-        self.stats["none"] += 1
-
-    @torch.no_grad()
-    def steer(self, i):
-        fe = self.route[i]
-        s = torch.cat([self.ag.h[i], self.ag.z[i]], -1).float().expand(len(fe), -1)
-        with self.ag.amp():
-            d = self.ag.dist(s, fe).float().cpu().numpy()
-        near = np.flatnonzero(d <= NEAR)
-        p = int(near.max()) if len(near) else int(d.argmin())
-        self.stats["lost"] += int(not len(near))
-        self.prog[i] = p
-        self.ag.set_goal(i, fe[min(p + AHEAD, len(fe) - 1)])
-
-    def life(self, i, t, row):
-        self.depth[i], self.anchor[i] = 0, row
-        self.choose(i, t)
-
-    def arrival(self, i, row, t):
-        self.depth[i] += 1
-        if self.ag.learn:
-            self.lib.append({"depth": int(self.depth[i]), "src": "live", "ref": (max(int(self.anchor[i]), row - ROUTE), row, i)})
-            self.stats["added"] += 1
-        self.anchor[i] = row
-        self.stats["reached"] += int(self.goal[i] >= 0)
-        self.choose(i, t)
-
-    def tick(self, t, first, row):
-        for i in np.flatnonzero(first):
-            self.life(i, t, row)
-        self.since += 1
-        for i in np.flatnonzero((self.goal >= 0) & (self.since > self.budget)):
-            self.goal[i], self.route[i], self.retry[i] = -1, None, t + self.retry_t
-            self.ag.clear_goal(i)
-            self.stats["timeout"] += 1
-        for i in np.flatnonzero((self.goal < 0) & (self.retry == t)):
-            self.choose(i, t)
-        if t % EVERY == 0:
-            for i in np.flatnonzero(self.goal >= 0):
-                self.steer(i)
-
-    def report(self):
-        on = [i for i in range(self.n) if self.route[i] is not None]
-        out = dict(self.stats) | {"depth_max": int(self.depth.max()), "depth_mean": round(float(self.depth.mean()), 3), "with_goal": len(on),
-                                  "route_progress": round(float(np.mean([(self.prog[i] + 1) / len(self.route[i]) for i in on])), 3) if on else None,
-                                  "library": {int(d): sum(e["depth"] == d for e in self.lib) for d in sorted({e["depth"] for e in self.lib})}}
-        self.stats = {k: 0 for k in self.stats}
-        return out
-
-
 @torch.no_grad()
 def effect(agent, k=512):
     x, a, r, f = agent.batch()[:4]
@@ -783,16 +610,12 @@ def stores_of(a):
 
 
 def wire(agent, a, run):
-    from couch.agent.squirrel import Keep
-    agent.keep_share, agent.keep_min = float(a.mem_share), int(a.mem_min)
     if a.pawr is not None:
         agent.pawr, agent.pawr_k = float(a.pawr), int(a.pawr_k)
     if a.pawr_warm is not None:
         agent.pawr_warm = int(a.pawr_warm)
     if agent.pawr and not (a.pay == "records" and a.death_cost > 0 and not a.shuffle and 1 <= agent.pawr_k <= agent.T - 10):
         raise SystemExit("--pawr needs --pay records with --death-cost > 0 (it reads deaths as the replay's negative rewards), no --shuffle, and 1 <= --pawr-k <= T - 10")
-    if a.mem_share > 0:
-        agent.keep = Keep(Path(run) / "memory", cap=a.mem_cap)
 
 
 def publish(agent, run):
@@ -929,26 +752,8 @@ def offline(agent, run, updates, log_every=200, every=2000, keep=False):
     operate(agent, run, rng, "offline end")
 
 
-class Elig:
-    def __init__(self, path, thresh, device):
-        z = np.load(path)
-        self.W, self.b = torch.as_tensor(z["W"], device=device).float(), torch.as_tensor(z["b"], device=device).float()
-        self.mu, self.sd = torch.as_tensor(z["mu"], device=device).float(), torch.as_tensor(z["sd"], device=device).float()
-        self.front, self.linear = torch.as_tensor(z["frontier"], device=device).long(), bool(z["linear"][0]) if "linear" in z else False
-        self.thresh = float(z["thresh"][0]) if thresh is None else float(thresh)
-        self.ema = None
-
-    @torch.no_grad()
-    def __call__(self, agent, first):
-        s = ((torch.cat([agent.h, agent.z], -1).float() - self.mu) / self.sd) @ self.W + self.b
-        p = (s[:, 0] if self.linear else s.softmax(-1)[:, self.front].sum(-1)).cpu().numpy()
-        first = np.asarray(first, bool)
-        self.ema = p.copy() if self.ema is None else np.where(first, p, 0.9 * self.ema + 0.1 * p)
-        return self.ema > self.thresh, self.ema
-
-
-def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None, marks=(), log_every=60.0, rt=False, goals=None, keep_min=0.0, pub=None, capture=None, progress=None, thinker=None,
-         trace_min=0.25, drill=None, elig=None):
+def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None, marks=(), log_every=60.0, rt=False, keep_min=0.0, pub=None, capture=None, progress=None, thinker=None,
+         trace_min=0.25):
     run = Path(run)
     t = agent.steps
     off = (agent.replay.t - agent.steps) if agent.learn else 0
@@ -977,22 +782,12 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
                     trace.event(e, e["b"] + off, v)
             if e["kind"] == "death":
                 agent.depth[e["body"]] = 0
-                if drill is not None:
-                    drill.death(e["body"], t)
             elif e["kind"] == "arrival" and e.get("paid"):
                 agent.depth[e["body"]] += 1
-            if goals is not None:
-                if e["kind"] == "death":
-                    goals.life(e["body"], t, e["b"] + off)
-                elif e["kind"] == "arrival" and e.get("paid"):
-                    goals.arrival(e["body"], e["b"] + off, t)
             with open(run / "events.jsonl", "a") as fh:
                 fh.write(json.dumps({"kind": "fade", "tick": int(t), "reward": v} | {k: (v_ if not isinstance(v_, np.generic) else v_.item()) for k, v_ in e.items()}) + "\n")
         agent.depth[np.asarray(first, bool)] = 0
         row = agent.observe(tok, np.zeros(n, np.float32), first)
-        if drill is not None:
-            for i in np.flatnonzero(np.asarray(first, bool)):
-                drill.stop(i, t)
         if progress is not None:
             d, pnow = progress.step(row, first, dark, t)
             if thinker is not None:
@@ -1001,18 +796,7 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
             if trace is not None and d.max() >= trace_min:
                 i = int(d.argmax())
                 trace.event({"body": i, "kind": "progress", "paid": True, "a": t, "b": t, "progress": float(pnow[i])}, row, float(d[i]))
-            if drill is not None:
-                drill.track(progress.sm)
-                drill.settle(t)
-        if goals is not None:
-            goals.tick(t, first, t + off)
         act = agent.act()
-        if drill is not None:
-            ok, ep = elig(agent, first)
-            act, src = drill.step(t, t + off, act, agent.sampled, ok & ~np.asarray(dark, bool), ep, np.asarray(dark, bool))
-            agent.prev, agent.held = act.copy(), np.where(src == 1, False, agent.held)
-            acc["drill_ticks"] = acc.get("drill_ticks", 0) + int((src == 1).sum())
-            acc["elig_ticks"] = acc.get("elig_ticks", 0) + int(ok.sum())
         if trace is not None:
             trace.tick(t, frames, act)
         if archive is not None:
@@ -1064,16 +848,9 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
             if rt and acc["lat"]:
                 row |= {"capture_to_pad_ms_p50": round(float(np.percentile(acc["lat"], 50)), 2), "capture_to_pad_ms_p99": round(float(np.percentile(acc["lat"], 99)), 2),
                         "frame_age_ms_p99": round(float(np.percentile(acc["age"], 99)), 2), "deadline": env.deadline_stats()}
-            if goals is not None:
-                row["goals"] = goals.report()
-                gd = agent.goal_dist()
-                row["goal_dist_mean"] = round(float(gd[goals.goal >= 0].mean()), 3) if (goals.goal >= 0).any() else None
             row |= {k: round(v, 4) for k, v in (agent.plan_stats | agent.nav_stats).items()} | {"depth_mean": round(float(agent.depth.mean()), 3)}
             if progress is not None:
                 row["progress"] = progress.report() | ({"judge": dict(thinker.stats) | ({"s2": thinker.s2.stats()})} if thinker is not None else {})
-            if drill is not None:
-                row["drill"] = drill.report() | {"drill_ticks": acc.get("drill_ticks", 0), "elig_ticks": acc.get("elig_ticks", 0)}
-                drill.save(run / "practice" / "state.json")
             if agent.learn and agent.online and pub is None:
                 row |= {k: round(v, 5) for k, v in agent.stats.items()} | {"action_effect_kl": effect(agent)}
             with open(run / "log.jsonl", "a") as fh:
@@ -1140,7 +917,6 @@ def main():
     ap.add_argument("--kappa", type=float, default=0.05, help="planner penalty per unit of normalised world-model disagreement (pessimism toward imagined futures the model is unsure of)")
     ap.add_argument("--contrast", type=float, default=1.0, help="weight of the own-command loss: imagined futures under the executed pads must beat swapped pads")
     ap.add_argument("--goal-p", type=float, default=0.25, help="share of imagined starts given a hindsight goal (a state the same play reached 4-48 ticks later)")
-    ap.add_argument("--goals", type=int, default=1, help="real play pursues remembered arrival states one scene deeper than the body's own life so far")
     ap.add_argument("--labels", default="", help="the own-sense label cache of the stores (default <run>/../labels)")
     ap.add_argument("--init", default="", help="initialise matching weights from this checkpoint (e.g. a world model pretrained by an earlier card), non-strict")
     ap.add_argument("--frames", type=int, default=0, help="1: save one frame per body per game-second at 256x192 (JPEG) under frames/, keyed by the tick of its telemetry row")
@@ -1176,14 +952,7 @@ def main():
     ap.add_argument("--pay", default="median", choices=("median", "records"), help="records: pay only new highs of the paid level within a session (game restart to game restart; deaths keep the high), max(0, level - session high) in steps of at least --ps-theta, and a death costs --death-cost alone (no forfeit of the life's pay); median: the level's changes up and down (R232)")
     ap.add_argument("--relabel", type=int, default=0, help="with --pay records and review mode: when the thinker's review of a life that began at a game restart comes back, its progress payments are rewritten as records on the thinker's own ratings (3-frame smoothed, / 5) and its exact returns recomputed")
     ap.add_argument("--relabel-from", default="", help="with --repay 1 and --pay records: also relabel the loaded replay's reviewed lives from this judge.jsonl (its row_off must match the replay)")
-    ap.add_argument("--mem-share", type=float, default=0.0, help="the frontier memory: share of each learner batch drawn from protected 64-tick windows of the lives whose thinker-rated peak is in the top --mem-top of recent reviews (the 40 s up to the peak), kept beyond the replay's eviction; these windows train the world model, the critic's exact returns and self-imitation, never imagination; 0 = off")
-    ap.add_argument("--mem-min", type=int, default=16, help="windows the memory must hold before it is mixed into batches")
-    ap.add_argument("--mem-cap", type=int, default=1024)
-    ap.add_argument("--mem-top", type=float, default=0.9, help="a reviewed life enters the memory when its peak rating is at least this quantile of the last 100 relabelled reviews' peaks (the control: a random tenth)")
-    ap.add_argument("--mem-back", type=int, default=400, help="ticks before the peak copied into the memory")
-    ap.add_argument("--mem-after", type=int, default=40)
     ap.add_argument("--save-replay", type=int, default=1, help="0: do not write learner_replay.npz at the end (instrument runs whose replay is never resumed)")
-    ap.add_argument("--mem-best", type=int, default=0, help="1: the memory keeps personal bests only - a reviewed life enters when its thinker-rated peak beats every life admitted before, seeded with the single best life whose peak window is in the loaded replay (the control: random scores)")
     ap.add_argument("--pawr", type=float, default=None, help="weight of the actor's update on real decisions credited by how much more the progress sense rose over the next --pawr-k ticks than a baseline head (pot, regressed on that change) expects from the state - no bootstrap, so the potential cannot telescope away; deaths cost as in the replay (needs --pay records and --death-cost > 0); advantages scaled to unit variance and clipped at 3 (default: the checkpoint's, else 0 = off)")
     ap.add_argument("--pawr-k", type=int, default=10, help="ticks of the sense's change that credit a decision before the pot value takes over (10 = 1 s)")
     ap.add_argument("--pawr-warm", type=int, default=None, help="learner updates in which the baseline head (pot) trains before the 1-s credit reaches the actor, so the credit starts at the baseline's fixed point, not its zero initialisation (default: the checkpoint's, else 1000)")
@@ -1191,17 +960,6 @@ def main():
     ap.add_argument("--judge-effort", default="medium")
     ap.add_argument("--judge-cap", type=int, default=80)
     ap.add_argument("--judge-star", default="BIG BOB-OMB ON THE SUMMIT", help="the star name as the agent's own star-select screen showed it")
-    ap.add_argument("--drill", type=int, default=0, help="1: practice at the frontier - where the eligibility readout fires, a logged coin starts either a practice segment (a generic motor variation of the habit: committed or rotated stick, A rhythm, B/Z/C off) or a control segment (the habit as is); each is scored by the smoothed progress sense's best rise over --drill-window ticks minus a death cost, and the variations are tuned by CEM")
-    ap.add_argument("--drill-elig", default="", help="eligibility readout (npz W, b, mu, sd, frontier): softmax over place classes on the world-model state; eligible when the frontier classes' probability exceeds --drill-thresh")
-    ap.add_argument("--drill-thresh", type=float, default=None, help="default: the readout file's own threshold")
-    ap.add_argument("--drill-rho", type=float, default=0.5, help="probability that an eligible start is a practice segment (else a control segment)")
-    ap.add_argument("--drill-window", type=int, default=50, help="ticks over which a segment's outcome (the best rise of the smoothed sense) is read from its start")
-    ap.add_argument("--drill-cool", type=int, default=30, help="ticks between the end of one segment and the start of the next on a body")
-    ap.add_argument("--drill-families", default="commit,follow,runup,hop")
-    ap.add_argument("--drill-batch", type=int, default=24)
-    ap.add_argument("--drill-elite", type=int, default=6)
-    ap.add_argument("--drill-shuffle", type=int, default=0, help="1: the control - CEM and the family choice see outcome-free scores")
-    ap.add_argument("--drill-state", default="", help="start CEM and the family posteriors from this state.json")
     a = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     torch.backends.cudnn.benchmark = True
@@ -1214,8 +972,8 @@ def main():
     own = run / "learner.pt"
     src = str(own) if a.resume and own.exists() and not a.frozen else a.ckpt
     split = bool(a.learn_device) and not a.frozen
-    if split and (a.offline or a.init or a.goals):
-        raise SystemExit("--learn-device runs live learning only (no --offline, --init or --goals)")
+    if split and (a.offline or a.init):
+        raise SystemExit("--learn-device runs live learning only (no --offline or --init)")
     agent = load(src, a.envs, dev, learn=not a.frozen, replay=bool(a.load_replay), **knobs(a))
     if not a.frozen:
         wire(agent, a, run)
@@ -1229,7 +987,6 @@ def main():
             agent.fresh_heads(a.seed)
         print(json.dumps({"init": a.init, "loaded": len(keep), "skipped": sorted(set(own_sd) - set(keep))[:40], "fresh_heads": a.fresh_heads}), flush=True)
     prog = thinker = s2 = None
-    cands, seed_best = [], None
     if a.progress and not a.frozen:
         jd = run / "judged"
         jd.mkdir(parents=True, exist_ok=True)
@@ -1242,10 +999,7 @@ def main():
         if a.repay and agent.replay is not None and src != str(own):
             rep = repay(agent.replay, a.ps_median, a.ps_theta, a.death_cost, a.note) if a.pay != "records" else repay_records(agent.replay, a.ps_theta, a.death_cost, a.note)
             if a.pay == "records" and a.relabel_from:
-                rep["relabel_from"] = relabel_from(agent.replay, a.relabel_from, shuffle=bool(a.judged_shuffle), seed=a.seed, cands=cands)
-                if a.mem_share > 0:
-                    rep["memory_seed"] = seed_memory(agent.replay, cands, run / "memory", a.mem_top, bool(a.judged_shuffle), a.seed, a.mem_back, a.mem_after, best=bool(a.mem_best), min_w=a.mem_min)
-                    seed_best = rep["memory_seed"].get("best")
+                rep["relabel_from"] = relabel_from(agent.replay, a.relabel_from, shuffle=bool(a.judged_shuffle), seed=a.seed)
             print(json.dumps({"repay": rep}), flush=True)
             open(run / "repay.json", "w").write(json.dumps(rep))
         if a.ps_pre and src != str(own):
@@ -1259,17 +1013,6 @@ def main():
             agent.save(run / "ps0.pt")
             src = str(run / "ps0.pt")
         prog = Progress(run, agent, a.envs, note=a.note, alpha=a.ps_alpha, theta=a.ps_theta, median=a.ps_median, cost=a.death_cost, records=a.pay == "records")
-    drill = elig = None
-    if a.drill:
-        if not a.drill_elig:
-            raise SystemExit("--drill needs --drill-elig")
-        if prog is None:
-            prog = Progress(run, agent, a.envs, note=a.note, alpha=a.ps_alpha, theta=a.ps_theta, median=0, cost=0.0, records=False)
-        drill = Practice(a.envs, run, rho=a.drill_rho, window=a.drill_window, death_cost=1.0, cool=a.drill_cool, families=a.drill_families.split(","), seed=a.seed,
-                         shuffle=bool(a.drill_shuffle), batch=a.drill_batch, elite=a.drill_elite)
-        if a.drill_state:
-            drill.load(a.drill_state)
-        elig = Elig(a.drill_elig, a.drill_thresh, dev)
     json.dump(vars(a) | {"source": src, "params": sum(p.numel() for p in agent.parameters()), "steps0": agent.steps, "updates0": agent.updates}, open(run / "config.json", "a"), indent=1)
     if not a.frozen and not split and (a.offline or a.old > 0):
         agent.stores = Stores(stores_of(a), Path(a.labels or run.parent / "labels"), log=lambda s: (print(s, flush=True), open(run / "stores.jsonl", "a").write(s + "\n")), focus=a.focus,
@@ -1294,12 +1037,6 @@ def main():
     marks = sorted(float(m) for m in a.marks.split(",") if m and float(m) * 36000 / a.envs > agent.steps)
     telem, archive, capture = Telem(run), Archive(run) if a.archive else None, Frames(run) if a.frames else None
     trace = Trace(run, agent) if not a.frozen else None
-    goals = None
-    if a.goals:
-        if agent.stores is None:
-            agent.stores = Stores(stores_of(a), Path(a.labels or run.parent / "labels"), log=lambda s: None, focus=a.focus)
-        goals = Goals(agent, a.envs, agent.stores, seed=a.seed)
-        print(json.dumps({"goal_library": goals.report()["library"]}), flush=True)
     pub = None
     if split:
         (run / "pub.pt").unlink(missing_ok=True)
@@ -1323,15 +1060,12 @@ def main():
                 rubric = json.load(open(rp_))["milestones"]
                 thinker = Thinker(run, agent, a.envs, a.judge_every, a.judge_pairs, s2, "", seed=a.seed, keep=a.judge_keep, prog=prog, review=a.judge_review, brief=brief,
                                   star=a.judge_star, rubric=rubric, frames=a.judge_frames, margin=a.judge_margin, per=a.judge_per, fine=bool(a.judge_fine), anchors=a.judge_anchors,
-                                  top=a.judge_top, relabel=bool(a.relabel) and a.pay == "records", memory=(run / "memory") if a.mem_share > 0 else None, mem_top=a.mem_top,
-                                  mem_back=a.mem_back, mem_after=a.mem_after, shuffle=bool(a.judged_shuffle), mem_best=bool(a.mem_best))
-                thinker.peaks = [float(c[0]) if not a.judged_shuffle else float(thinker.rng_sh.random()) for c in cands][-100:]
-                thinker.best = seed_best
+                                  top=a.judge_top, relabel=bool(a.relabel) and a.pay == "records", shuffle=bool(a.judged_shuffle))
             else:
                 s2 = S2(model=a.judge_model, effort=a.judge_effort, log=run / "s2.jsonl", max_weekly=a.judge_cap)
                 thinker = Thinker(run, agent, a.envs, a.judge_every, a.judge_pairs, s2, prompt(brief, a.judge_star, 3), seed=a.seed, prog=prog)
-        t = loop(env, agent, Senses(a.envs, dev), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt), goals=goals, keep_min=a.keep_min, log_every=a.log_every, pub=pub, capture=capture,
-                 progress=prog, thinker=thinker, drill=drill, elig=elig)
+        t = loop(env, agent, Senses(a.envs, dev), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt), keep_min=a.keep_min, log_every=a.log_every, pub=pub, capture=capture,
+                 progress=prog, thinker=thinker)
     finally:
         if pub is not None:
             (run / "STOP_LEARN").touch()
@@ -1344,8 +1078,6 @@ def main():
             s2.close()
         if prog is not None:
             prog.flush()
-        if drill is not None:
-            drill.save(run / "practice" / "state.json")
         env.close()
         if pub is not None:
             pub["proc"].join(900)

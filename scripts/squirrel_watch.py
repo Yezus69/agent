@@ -34,7 +34,7 @@ def presses(run):
 def read(a, name, ckpt, updates):
     run = Path(a.out) / f"read_{name}_u{updates}"
     cmd = [sys.executable, str(Path(__file__).resolve().parent / "squirrel.py"), "--run", str(run), "--frozen", "1", "--rt", "0", "--envs", str(a.envs), "--hours", str(a.envs * a.minutes / 60),
-           "--ckpt", str(ckpt), "--device", a.device, "--gpus", a.gpus, "--seed", str(a.seed), "--goals", "0", "--archive", "1", "--size", a.size, "--kappa", str(a.kappa), "--plan", str(a.plan), "--plan-q", str(a.plan_q), "--log-every", "15"] + (["--stick", str(a.stick)] if a.stick is not None else []) + (["--nav", str(a.nav)] if a.nav is not None else [])
+           "--ckpt", str(ckpt), "--device", a.device, "--gpus", a.gpus, "--seed", str(a.seed), "--archive", "1", "--size", a.size, "--kappa", str(a.kappa), "--plan", str(a.plan), "--plan-q", str(a.plan_q), "--log-every", "15"] + (["--stick", str(a.stick)] if a.stick is not None else []) + (["--nav", str(a.nav)] if a.nav is not None else [])
     t0 = time.time()
     for attempt in range(2):
         if attempt:

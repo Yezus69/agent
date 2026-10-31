@@ -513,7 +513,7 @@ class Squirrel(nn.Module):
         self.to(self.dev)
         self.make_opt()
         self.replay = Replay(cap, n, arrays) if learn else None
-        self.stores, self.keep, self.keep_share, self.keep_min, self.pawr, self.pawr_k, self.pawr_warm = None, None, 0.0, 16, 0.0, 10, 1000
+        self.stores, self.pawr, self.pawr_k, self.pawr_warm = None, 0.0, 10, 1000
         self.rng, self.arng = np.random.default_rng(seed), np.random.default_rng([seed, 99])
         self.gen = torch.Generator(device="cpu").manual_seed(seed)
         self.goal_f, self.depth, self.nav_stats = torch.zeros(0, F_, device=self.dev), np.zeros(n, int), {}
@@ -793,20 +793,8 @@ class Squirrel(nn.Module):
         sd = torch.where(self.pawr_sd > 0, 0.99 * self.pawr_sd + 0.01 * sd, sd)
         return y, ((A - mu) / sd.clamp(min=1e-6)).clamp(-3.0, 3.0), mask, sd, A
 
-    def imagined(self, batch, T):
-        if len(batch) < 7 or not np.asarray(batch[6]).any():
-            return None
-        w = torch.as_tensor(~np.asarray(batch[6], bool), device=self.dev).float().repeat_interleave(T)
-        return w / w.mean().clamp(min=1e-6)
-
     def batch(self):
-        if self.keep is not None:
-            self.keep.refresh()
         if self.stores is None:
-            k = int(round(self.B * self.keep_share)) if self.keep is not None and len(self.keep) >= self.keep_min else 0
-            if k:
-                a, b = self.replay.sample(self.rng, self.B - k, self.T), self.keep.sample(self.rng, k)
-                return tuple(np.concatenate([x, y]) for x, y in zip(a, b, strict=True)) + (np.arange(self.B) >= self.B - k,)
             return self.replay.sample(self.rng, self.B, self.T)
         if self.replay is None or not self.replay.ready(self.T) or self.replay.t * self.n < self.warm:
             return self.stores.sample(self.rng, self.B, self.T)
@@ -964,8 +952,7 @@ class Squirrel(nn.Module):
                    "pawr_A_mean": float(A[pmask].mean()) if pmask.any() else 0.0, "pot_n": int(self.pot_n), "pawr_on": int(self.pot_n >= self.pawr_warm)}
             self.pot_n += 1
         on = pw is not None and int(self.pot_n) > self.pawr_warm
-        ac = self.ac_step(feat.flatten(0, 1), gfeat.flatten(0, 1), gm.flatten(), log, real=(feat, torch.nan_to_num(G), ok, okA, did, v_slow) + ((padv, pmask) if on else (None, None)),
-                          trust=self.imagined(batch, T))
+        ac = self.ac_step(feat.flatten(0, 1), gfeat.flatten(0, 1), gm.flatten(), log, real=(feat, torch.nan_to_num(G), ok, okA, did, v_slow) + ((padv, pmask) if on else (None, None)))
         with torch.no_grad():
             if pw is not None:
                 self.pawr_sd.copy_(psd)
@@ -980,9 +967,8 @@ class Squirrel(nn.Module):
                           "V_real": float(v_slow[ok].mean()) if ok.any() else 0.0, **ac, **mp, **pot}
         return self.stats
 
-    def ac_step(self, f0, g, m, log=True, real=None, trust=None):
+    def ac_step(self, f0, g, m, log=True, real=None):
         gam, D = self.gamma, self.rssm.deter
-        tw = torch.ones(f0.shape[0], device=self.dev) if trust is None else trust.to(self.dev).float()
         with torch.no_grad(), self.amp():
             h, z = f0[:, :D], f0[:, D:]
             hs, zs, acts = [h], [z], []
@@ -1022,7 +1008,7 @@ class Squirrel(nn.Module):
         sil, mc, sil_pos, sil_w = torch.zeros((), device=self.dev), torch.zeros((), device=self.dev), 0.0, 0.0
         with self.amp():
             lp, ent = logp_ent(self.actor(feats[:-1], G[:-1], Mk[:-1]), acts)
-            actor = -(w * tw[None] * (lp * adv + self.eta * ent)).mean()
+            actor = -(w * (lp * adv + self.eta * ent)).mean()
             if real is not None and self.sil:
                 fe, Gr, ok, okA, did, vs = real[:6]
                 okS = ok[:, :-1] & okA
@@ -1046,7 +1032,7 @@ class Squirrel(nn.Module):
             critic = 0.0
             for k in range(NS):
                 c = cl[..., k * BINS:(k + 1) * BINS]
-                critic = critic + (w * tw[None] * (self.twohot.loss(c, rets[k]) + self.twohot.loss(c, slow[k][:-1]))).mean()
+                critic = critic + (w * (self.twohot.loss(c, rets[k]) + self.twohot.loss(c, slow[k][:-1]))).mean()
             if real is not None and self.mc:
                 fe, Gr, ok = real[:3]
                 if ok.any():
@@ -1063,7 +1049,7 @@ class Squirrel(nn.Module):
                 "r_goal": float(r_goal.sum(0)[gm].mean()) if gm.any() else 0.0, "goal_d_start": float(d[0][gm].mean()) if gm.any() else 0.0,
                 "goal_d_end": float(d[-1][gm].mean()) if gm.any() else 0.0, "S_ext": float(S[0]), "S_int": float(S[1]), "S_goal": float(S[2]),
                 "g_actor": float(g_a), "g_critic": float(g_c), "sil": float(sil.detach()), "sil_pos": sil_pos, "sil_w": sil_w, "mc": float(mc.detach()),
-                "memory_starts": float((tw <= 0).float().mean()), "pawr": float(pawr.detach())}
+                "pawr": float(pawr.detach())}
 
     def train(self, budget=None):
         k = self.due() if budget is None else min(budget, self.due())
@@ -1077,7 +1063,7 @@ class Squirrel(nn.Module):
                 "rng": self.rng.bit_generator.state, "gen": self.gen.get_state(), "torch": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
                 "cfg": {"n": self.n, "shuffle": self.shuffle, "beta": self.beta, "ratio": self.ratio, "size": self.size, "B": self.B, "T": self.T, "Hz": self.Hz, "old": self.old,
                         "gamma": self.gamma, "lam": self.lam, "eta": self.eta, "warm": self.warm, "contrast": self.contrast_w, "goal_p": self.goal_p, "plan": self.plan,
-                        "plan_h": self.plan_h, "explore": self.explore, "kappa": self.kappa, "mc": self.mc, "sil": self.sil, "stick": self.stick, "lr": self.lr, "plan_q": self.plan_q, "plan_prior": self.plan_prior, "plan_m": self.plan_m, "nav": self.nav, "ps_delta": self.ps_delta, "imag_ps": self.imag_ps, "keep_share": self.keep_share, "pawr": self.pawr, "pawr_k": self.pawr_k, "pawr_warm": self.pawr_warm, "cap": None if self.replay is None else self.replay.c * self.n},
+                        "plan_h": self.plan_h, "explore": self.explore, "kappa": self.kappa, "mc": self.mc, "sil": self.sil, "stick": self.stick, "lr": self.lr, "plan_q": self.plan_q, "plan_prior": self.plan_prior, "plan_m": self.plan_m, "nav": self.nav, "ps_delta": self.ps_delta, "imag_ps": self.imag_ps, "pawr": self.pawr, "pawr_k": self.pawr_k, "pawr_warm": self.pawr_warm, "cap": None if self.replay is None else self.replay.c * self.n},
                 "replay_t": None if self.replay is None else self.replay.t, "goal_f": self.goal_f.cpu()}
 
     def save(self, path, replay=False):
@@ -1240,35 +1226,3 @@ def load(path, n, device="cuda", learn=True, replay=True, **kw):
     agent.ps_delta, agent.imag_ps, agent.pawr, agent.pawr_k = float(cfg.get("ps_delta", 0.0)), float(cfg.get("imag_ps", 0.0)), float(cfg.get("pawr", 0.0)), int(cfg.get("pawr_k", 10))
     agent.pawr_warm = int(cfg.get("pawr_warm", 1000))
     return agent
-
-
-class Keep:
-    KEYS = ("x", "a", "r", "f", "G", "h")
-
-    def __init__(self, path, cap=1024, every=30.0):
-        self.path, self.cap, self.every, self.seen, self.items, self.t = Path(path), int(cap), float(every), set(), [], -1e9
-        self.path.mkdir(parents=True, exist_ok=True)
-
-    def __len__(self):
-        return len(self.items)
-
-    def refresh(self, force=False):
-        import time
-        if not force and time.time() - self.t < self.every:
-            return 0
-        self.t, new = time.time(), 0
-        for p in sorted(self.path.glob("k*.npz")):
-            if p.name in self.seen:
-                continue
-            with np.load(p) as z:
-                d = {k: z[k] for k in self.KEYS}
-            self.items += [tuple(d[k][w] for k in self.KEYS) for w in range(len(d["x"]))]
-            self.seen.add(p.name)
-            new += 1
-        if len(self.items) > self.cap:
-            self.items = self.items[-self.cap:]
-        return new
-
-    def sample(self, rng, k):
-        idx = rng.integers(len(self.items), size=k)
-        return tuple(np.stack([self.items[i][j] for i in idx]) for j in range(len(self.KEYS)))
