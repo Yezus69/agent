@@ -15,7 +15,7 @@ import torch.nn.functional as F
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 from couch.agent import hud
-from couch.agent.lean import GRID, HID, K, NB, NH, NX, STICK, Ledger, Net, Novelty, Place, entropy, extras, gae, logp, sample
+from couch.agent.lean import GRID, HID, K, NB, NH, NX, STICK, Ledger, Net, Novelty, Place, entropy, extras, gae, kl, logp, sample
 
 PAD8 = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
 TOKENS = "/home/yezus/agent/runs/n5/start.pt"
@@ -136,6 +136,32 @@ def surgery(net, mb, stats):
     return out
 
 
+class Rehearsal:
+    def __init__(self, path, dev, seqs=2048, T=64, seed=0):
+        rng = np.random.default_rng(seed)
+        z = np.load(path)
+        f, a, t = z["f"], z["a"], int(z["t"])
+        c, n = f.shape
+        order = np.arange(max(0, t - c), t) % c
+        i = rng.integers(n, size=seqs)
+        j = rng.integers(0, len(order) - T - 1, size=seqs)
+        rows = order[(j[:, None] + np.arange(T + 1)[None]) % len(order)]
+        x = z["x"]
+        self.x = torch.as_tensor(x[rows[:, :T], i[:, None]])
+        del x
+        aa = a[rows, i[:, None]].astype(np.int64)
+        first = f[rows[:, :T], i[:, None]].copy()
+        first[:, 0] = True
+        ex = np.zeros((seqs, T, NX), np.float32)
+        for q in range(T):
+            ex[:, q] = extras(aa[:, q, 0], (aa[:, q, 1:1 + NB] > 0).astype(np.float32), np.zeros((seqs, NH), np.float32), first[:, q])
+        self.ex, self.first, self.dev, self.rng = torch.as_tensor(ex), torch.as_tensor(first), dev, rng
+
+    def sample(self, B):
+        k = torch.as_tensor(self.rng.integers(len(self.x), size=B))
+        return self.x[k].to(self.dev), self.ex[k].to(self.dev), self.first[k].to(self.dev)
+
+
 def learner(cfg, slots, full, free):
     a = argparse.Namespace(**cfg)
     dev = torch.device(a.learn_device)
@@ -153,6 +179,9 @@ def learner(cfg, slots, full, free):
         opt.load_state_dict(s["opt"])
         rms.mean, rms.var, rms.count = s["rms"]
         updates = s["updates"]
+    anchor = Net().to(dev).eval().requires_grad_(False)
+    anchor.load_state_dict(torch.load(a.anchor, map_location=dev, weights_only=False)["net"])
+    reh = Rehearsal(a.rehearse, dev) if a.rehearse and a.kl_anchor > 0 else None
     t0, t_keep, t_log = time.time(), time.time(), 0.0
     stats, js, probe, last_w = {}, [], None, {}
     while not (run / "STOP_LEARN").exists():
@@ -187,7 +216,7 @@ def learner(cfg, slots, full, free):
         h0 = B["h0"]
         n = xs.shape[0]
         warm = updates < a.warm
-        kls, clips, pgs, vls, ents = [], [], [], [], []
+        kls, clips, pgs, vls, ents, kas, krs = [], [], [], [], [], [], []
         gnorm = {}
         for ep in range(a.epochs):
             perm = torch.randperm(n, device=dev)
@@ -204,6 +233,21 @@ def learner(cfg, slots, full, free):
                 hs, hb, hk, new = entropy(logits, fst[idx])
                 ent = (a.ent_s * new * hs + a.ent_b * new * hb + a.ent_k * hk).mean()
                 loss = a.c_v * vl + (0.0 if warm else 1.0) * (pg - ent)
+                if a.kl_anchor > 0:
+                    with torch.no_grad():
+                        la = anchor.seq(xs[idx], ex[idx], h0[idx], fst[idx])[0]
+                    ka = kl(logits, la, fst[idx]).mean()
+                    loss = loss + a.kl_anchor * ka
+                    kas.append(float(ka))
+                    if reh is not None:
+                        xr, er, fr = reh.sample(a.reh_batch)
+                        zr = torch.zeros(len(xr), HID, device=dev)
+                        lr_r = net.seq(xr, er, zr, fr)[0]
+                        with torch.no_grad():
+                            la_r = anchor.seq(xr, er, zr, fr)[0]
+                        kr = kl(lr_r, la_r, fr)[:, 16:].mean()
+                        loss = loss + a.kl_anchor * kr
+                        krs.append(float(kr))
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 if ep == 0 and q == 0 and updates % a.surgery_every == 0:
@@ -251,7 +295,8 @@ def learner(cfg, slots, full, free):
                 fh.write(json.dumps(row) + "\n")
         if time.time() - t_log >= 30:
             row = {"phase": "learn", "updates": updates, "minutes": round((time.time() - t0) / 60, 2), "warm": warm, "kl": round(float(np.mean(kls)), 5), "clip": round(float(np.mean(clips)), 4),
-                   "pg": round(float(np.mean(pgs)), 5), "vloss": round(float(np.mean(vls)), 5), "ent_stick": round(float(np.mean(ents)), 4), "re_sum": round(float(re.sum()), 3),
+                   "pg": round(float(np.mean(pgs)), 5), "vloss": round(float(np.mean(vls)), 5),
+                   "kl_anchor_live": round(float(np.mean(kas)), 5) if kas else None, "kl_anchor_rehearsal": round(float(np.mean(krs)), 5) if krs else None, "ent_stick": round(float(np.mean(ents)), 4), "re_sum": round(float(re.sum()), 3),
                    "re_pos": int((re > 0).sum()), "re_neg": int((re < 0).sum()), "ri_mean": round(float(ri.mean()), 5), "ri_std_run": round(float(np.sqrt(rms.var)), 4),
                    "v_ext_mean": round(float(v[..., 0].mean()), 4), "v_int_mean": round(float(v[..., 1].mean()), 4), "ret_ext_mean": round(float(R_e.mean()), 4), "epochs_done": len(kls) * a.mb // max(n, 1)}
             with open(run / "learn.jsonl", "a") as fh:
@@ -344,12 +389,16 @@ def main():
     ap.add_argument("--mb", type=int, default=16, help="bodies per minibatch (each a whole segment)")
     ap.add_argument("--clip", type=float, default=0.2)
     ap.add_argument("--c-v", type=float, default=0.5)
-    ap.add_argument("--ent-s", type=float, default=0.003)
-    ap.add_argument("--ent-b", type=float, default=0.001)
-    ap.add_argument("--ent-k", type=float, default=0.001)
+    ap.add_argument("--ent-s", type=float, default=0.0)
+    ap.add_argument("--ent-b", type=float, default=0.0)
+    ap.add_argument("--ent-k", type=float, default=0.0)
     ap.add_argument("--max-grad", type=float, default=0.5)
     ap.add_argument("--kl-stop", type=float, default=0.02)
-    ap.add_argument("--warm", type=int, default=30, help="first learner updates train only the value heads")
+    ap.add_argument("--warm", type=int, default=40, help="first learner updates train only the value heads")
+    ap.add_argument("--anchor", default="", help="frozen policy the learner is held near by a KL penalty (default: --init)")
+    ap.add_argument("--kl-anchor", type=float, default=0.5, help="weight of KL(policy || anchor) on live batches and on rehearsal batches of stored own play")
+    ap.add_argument("--rehearse", default="/home/yezus/agent/runs/lab/Q4-pay/20261031-035531/learn/learner_replay.npz", help="stored own play whose states keep the anchor KL when live play no longer visits them")
+    ap.add_argument("--reh-batch", type=int, default=8)
     ap.add_argument("--surgery-every", type=int, default=25)
     ap.add_argument("--keep-min", type=float, default=0.0)
     ap.add_argument("--pub-check", type=float, default=2.0)
@@ -392,7 +441,7 @@ def main():
         full, free = ctx.Queue(), ctx.Queue()
         for j in range(a.slots):
             free.put(j)
-        cfg = vars(a) | {"init": str(src)}
+        cfg = vars(a) | {"init": str(src), "anchor": a.anchor or a.init}
         proc = ctx.Process(target=learner, args=(cfg, slots, full, free), daemon=True)
         proc.start()
     ring = Ring(n, a.seg + a.look + 64)

@@ -95,6 +95,17 @@ def entropy(logits, first):
     return hs, hb, hk, new
 
 
+def kl(logits, ref, first):
+    ls, lb, lk = heads(logits)
+    rs, rb, rk = heads(ref)
+    ks = (ls.exp() * (ls - rs)).sum(-1)
+    pb = torch.sigmoid(lb)
+    kb = (pb * (F.logsigmoid(lb) - F.logsigmoid(rb)) + (1 - pb) * (F.logsigmoid(-lb) - F.logsigmoid(-rb))).sum(-1)
+    pk = torch.sigmoid(lk)
+    kk = torch.where(first, torch.zeros_like(pk), pk * (F.logsigmoid(lk) - F.logsigmoid(rk)) + (1 - pk) * (F.logsigmoid(-lk) - F.logsigmoid(-rk)))
+    return kk + torch.where(first, torch.ones_like(pk), 1 - pk) * (ks + kb)
+
+
 def extras(prev_s, prev_b, hud, first):
     n = len(prev_s)
     x = np.zeros((n, NX), np.float32)
