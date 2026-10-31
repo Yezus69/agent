@@ -618,31 +618,6 @@ class Squirrel(nn.Module):
         return {"ps_loss": float(loss.detach()), "ps_acc": float(((d > 0) == (yt > 0.5))[sure].float().mean()) if sure.any() else 0.0, "ps_abs": float(p.abs().mean().detach()), "g_ps": float(g)}
 
     @torch.no_grad()
-    def novelty(self, judged, k=10, bs=512):
-        ids = [i for i, q in enumerate(judged.parts) if q is not None and "xs" in q and "rs" in q]
-        if len(ids) < 2:
-            return {}
-        feats, own = [], []
-        for i in ids:
-            q = judged.parts[i]
-            for s in range(0, len(q["xs"]), bs):
-                x, a, f = q["xs"][s:s + bs], q["as"][s:s + bs], q["fs"][s:s + bs].copy()
-                f[:, 0] = True
-                with self.amp():
-                    h, _, post, _ = self.observe_seq(torch.as_tensor(x, device=self.dev), onehot(torch.as_tensor(a, device=self.dev)), torch.as_tensor(f, device=self.dev))
-                zm = F.one_hot(post[:, -1].float().argmax(-1), post.shape[-1]).flatten(1).float()
-                feats.append(torch.cat([h[:, -1].float(), zm], -1))
-                own += [i] * len(x)
-        X, own = torch.cat(feats), torch.as_tensor(own, device=self.dev)
-        nov = torch.zeros(len(X), device=self.dev)
-        for s in range(0, len(X), 1024):
-            d = torch.cdist(X[s:s + 1024], X)
-            d[own[s:s + 1024, None] == own[None]] = float("inf")
-            nov[s:s + 1024] = d.topk(min(k, len(X) - 1), largest=False).values.clamp(max=1e6).mean(1)
-        nov, own = nov.cpu().numpy(), own.cpu().numpy()
-        return {i: nov[own == i] for i in ids}
-
-    @torch.no_grad()
     def ps_eval(self, judged, B=256):
         if not judged.has_val():
             return {}
@@ -1062,8 +1037,8 @@ class Squirrel(nn.Module):
                 fe, did, padv, pmask = real[0], real[4], real[6], real[7]
                 n = padv.shape[1]
                 lpp, _ = logp_ent(self.actor(fe[:, :n], torch.zeros_like(fe[:, :n]), torch.zeros(fe.shape[0], n, device=self.dev)), did[:, :n])
-                w = padv.clamp(min=0.0) * pmask
-                pawr = -(w * lpp).sum() / w.sum().clamp(min=1.0)
+                wp = padv.clamp(min=0.0) * pmask
+                pawr = -(wp * lpp).sum() / wp.sum().clamp(min=1.0)
                 actor = actor + self.pawr * pawr
         g_a = self.step_opt("actor", actor)
         with self.amp():
@@ -1203,13 +1178,16 @@ class Judged:
         self.train = np.where(soft[:, None], np.stack([idx[:, 0], -np.ones(len(idx), int)], 1), idx)[~held]
         self.val = idx[held & rv] if (held & rv).any() else idx[held]
 
-    def frontier(self, nov):
-        top = {i: float(q["rs"].max()) for i, q in enumerate(self.parts) if q is not None and "xs" in q and "rs" in q}
-        if not top:
+    def frontier(self):
+        rise = {}
+        for i, q in enumerate(self.parts):
+            if q is not None and "xs" in q and "rs" in q:
+                rs = q["rs"][np.argsort(q["ts"], kind="stable")].astype(np.float64)
+                rise[i] = float(rs.max() - rs[0])
+        if not rise:
             return
-        floor = float(np.median(list(top.values())))
-        self.score = {i: float(nov[i][self.parts[i]["rs"] >= top[i]].max()) for i in top if i in nov and top[i] >= floor}
-        self.reserve = sorted(self.score, key=lambda i: (-self.score[i], -i))[:self.front]
+        self.score = rise
+        self.reserve = sorted(rise, key=lambda i: (-rise[i], -i))[:self.front]
         self.scored = True
         self.trim()
 

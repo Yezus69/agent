@@ -819,7 +819,7 @@ def learner(cfg, src, arrays):
     agent.ps_delta, agent.imag_ps = a.ps_huber, a.imag_ps
     judged, ps = (Judged(run / "judged", shuffle=bool(a.judged_shuffle), seed=a.seed, cap=a.judged_cap, tau=a.ps_tau, front=a.judged_front, share=a.judged_share) if a.progress else None), {}
     if judged is not None and a.judged_front:
-        judged.frontier(agent.novelty(judged))
+        judged.frontier()
     set_goals(agent)
     publish(agent, run)
     t0 = t_pub = t_log = t_op = t_keep = t_jr = t_fr = time.time()
@@ -840,7 +840,7 @@ def learner(cfg, src, arrays):
             judged.refresh()
             t_jr = now
         if judged is not None and a.judged_front and now - t_fr >= 300:
-            judged.frontier(agent.novelty(judged))
+            judged.frontier()
             t_fr = now
         if now - t_pub >= a.pub_every:
             publish(agent, run)
@@ -1165,7 +1165,7 @@ def main():
     ap.add_argument("--ps-tau", type=float, default=0.0, help="review chunks with the thinker's per-anchor ratings: the sense learns from pairs of any two anchors of one review at least 5 s apart, labelled sigmoid(rating difference / tau), so its difference fits the ratings' difference / tau (0 = the stored hard pairs with the --judge-margin band)")
     ap.add_argument("--ps-huber", type=float, default=0.0, help="with --ps-tau: the sense regresses its difference on the two anchors' rating difference / tau with a Huber loss of this delta (big misses keep pulling, unlike the sigmoid labels' bounded pull); pairs without ratings keep the Bradley-Terry loss; 0 = Bradley-Terry on sigmoid(difference / tau)")
     ap.add_argument("--imag-ps", type=float, default=0.0, help="imagination's reward adds this weight x the progress sense's change along each imagined path, so imagined moves that lose progress cost what they will be paid (the reward head alone cannot predict payments delayed by the 20-s median, R247); 0 = the reward head alone")
-    ap.add_argument("--judged-front", type=int, default=0, help="the frontier reserve: review chunks whose top-rated anchors are newest to the world model (mean distance to the 10 nearest anchors of other reviews, in its state with the posterior mode; only reviews whose top rating is at least the pool median), rescored every 5 minutes and kept beyond --judged-cap")
+    ap.add_argument("--judged-front", type=int, default=0, help="the frontier reserve: the review chunks whose thinker ratings rise most inside the life (top anchor minus the life's first; a review's own offset cancels), rescored every 5 minutes and kept beyond --judged-cap - the furthest the agent has got, as the thinker saw it")
     ap.add_argument("--judged-share", type=float, default=0.0, help="share of each sense batch drawn from the frontier reserve")
     ap.add_argument("--judged-cap", type=int, default=200, help="review chunks (one per reviewed life) kept in the learner's memory, newest first; older ones stay on disk")
     ap.add_argument("--judge-anchors", type=int, default=24, help="review mode: frames per review whose observation windows are stored; the labelled pairs are drawn among them")
@@ -1252,7 +1252,7 @@ def main():
             agent.ps_delta = a.ps_huber
             jp = Judged(jd, shuffle=bool(a.judged_shuffle), seed=a.seed, cap=a.judged_cap, tau=a.ps_tau, front=a.judged_front, share=a.judged_share)
             if a.judged_front:
-                jp.frontier(agent.novelty(jp))
+                jp.frontier()
                 print(json.dumps({"reserve": [jp.seen[i] for i in jp.reserve], "scores": [round(jp.score[i], 3) for i in jp.reserve]}), flush=True)
             ps_pre(agent, run, jp, a.ps_pre)
             del jp
