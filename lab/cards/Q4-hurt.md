@@ -7,7 +7,7 @@ charter: f90421b48e25
 hypothesis: A hurt head on the world model's state, trained inside the world-model loss on Terra's hurt marks on consecutive full frames of the agent's own play, senses real health losses on bodies it never saw labelled within 1 s, rarely fires without one, and also sees hits that no death follows; the same head trained on shuffled marks does not.
 falsifier: On held-out bodies 24-31 of the four replays (telemetry for scoring only), the joint arm's recall of telemetry wedge-loss events within 1 s is below 0.75, or its precision below 0.80, or its false onsets above 3 per body-hour, or its recall of losses that no death follows within 10 s below 0.70, or its 1-s recall not at least 0.40 above the shuffled arm's.
 primary: none - an instrument; the joint arm's 1-s recall, precision, false onsets per body-hour and 1-s recall without a later death
-base_rate_source: R274
+base_rate_source: R275
 base_rate: 27
 effect: none - an instrument
 exposure_body_hours_per_arm: 0
@@ -26,14 +26,16 @@ command: |
   set -e
   export OMP_NUM_THREADS=6 MKL_NUM_THREADS=6
   C=/home/yezus/agent/runs/lab/Q4-pay/20261031-035531/learn
-  ~/venvs/gpu/bin/python scripts/hurt.py label --out ../labels --death 145 --random 145 --seed 11 > ../label.log 2>&1
-  ~/venvs/gpu/bin/python scripts/hurt.py fit --labels ../labels --ckpt $C/learner.pt --arm joint --device cuda:0 --out ../joint > ../joint.log 2>&1 &
+  L="/home/yezus/agent/runs/lab/Q4-hurt/labels1,../labels2,../labels3"
+  ~/venvs/gpu/bin/python scripts/hurt.py label --out ../labels2 --death 400 --random 0 --back 150 --seed 12 > ../label2.log 2>&1
+  ~/venvs/gpu/bin/python scripts/hurt.py label --out ../labels3 --death 400 --random 29 --runs Q3-review2/20261030-095014/rev --seed 13 > ../label3.log 2>&1
+  ~/venvs/gpu/bin/python scripts/hurt.py fit --labels $L --ckpt $C/learner.pt --arm joint --device cuda:0 --out ../joint > ../joint.log 2>&1 &
   p1=$!
   sleep 180
-  ~/venvs/gpu/bin/python scripts/hurt.py fit --labels ../labels --ckpt $C/learner.pt --arm detached --device cuda:1 --out ../detached > ../detached.log 2>&1 &
+  ~/venvs/gpu/bin/python scripts/hurt.py fit --labels $L --ckpt $C/learner.pt --arm detached --device cuda:1 --out ../detached > ../detached.log 2>&1 &
   p2=$!
   sleep 180
-  ~/venvs/gpu/bin/python scripts/hurt.py fit --labels ../labels --ckpt $C/learner.pt --arm shuffled --device cuda:2 --out ../shuffled > ../shuffled.log 2>&1 &
+  ~/venvs/gpu/bin/python scripts/hurt.py fit --labels $L --ckpt $C/learner.pt --arm shuffled --device cuda:2 --out ../shuffled > ../shuffled.log 2>&1 &
   p3=$!
   wait $p1
   wait $p2
@@ -51,10 +53,13 @@ the world-model loss like the reward head, so imagination can later predict hits
 
 **Teacher.** Terra (gpt-6.1-terra, high effort) sees 12 consecutive stored full frames of one body, one second apart, with the
 game's brief and a game-neutral question (`couch/agent/judge.py` `hurt_prompt`): did the character lose health between each frame
-and the one before, and how much. R274 checked it once against telemetry after the prompt was fixed by eye: 22 of 22 losses marked,
-no false marks in 261 transitions. Strips: every death the agent itself sensed (lives head) on training bodies 0-23 inside a
-replay's token range, ending 4 s before the sensed death (145), and as many random strips; no telemetry selects anything. Labels of
-bodies 20-23 train nothing: they set each arm's detection threshold (best F1 against Terra's marks) and give a label AUC.
+and the one before, and how much. Its marks were checked against telemetry after the prompt was fixed by eye (R274 22/22; R275
+145/145 on 2,899 transitions, no false marks) and are used unchanged. Labels: R275's set (runs/lab/Q4-hurt/labels1: every strip
+ending 4 s before a death the agent itself sensed, on training bodies 0-23 inside the Q4-C1, Q4-pay and Q4-mem token ranges, plus
+150 random strips; 145 hurt seconds, 138 of them just before a death), plus two telemetry-free sets made here: the 12 s before each of
+those pre-death strips in all four replays (hits that no death follows at once) and q4_parent's own pre-death and random strips
+(about 200 Terra calls). Labels of bodies 20-23 train nothing: they set each arm's detection threshold (best F1 against Terra's
+marks) and give a label AUC.
 
 **Read (evaluation only).** For each held-out body the world model runs through its whole replay range (about 47 minutes) as it
 did live, and the head's probability at every tick. An onset is a crossing of the threshold after 1 s below it. A telemetry loss

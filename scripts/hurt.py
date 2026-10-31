@@ -76,13 +76,13 @@ class Run:
         return [(int(e["tick"]), int(e["body"])) for e in map(json.loads, open(self.dir / "events.jsonl")) if e.get("kind") == "death"]
 
 
-def strips(runs, n_death, n_random, rng, bodies):
+def strips(runs, n_death, n_random, rng, bodies, back=40):
     out = []
     for run in runs:
         ds = [(t, b) for t, b in run.deaths() if b in bodies]
         for j in rng.permutation(len(ds)):
             t, b = ds[j]
-            ts = run.strip(b, (t - 1 - 40) // 10 * 10)
+            ts = run.strip(b, (t - 1 - back) // 10 * 10)
             if ts:
                 out.append(("death", run.arm, b, ts))
     death = [out[j] for j in rng.permutation(len(out))[:n_death]]
@@ -230,7 +230,8 @@ def fit(a):
     agent = load(a.ckpt, cfg["n"], dev, learn=True, replay=True, cap=cfg["cap"], batch=cfg["B"], ratio=cfg["ratio"], seed=a.seed)
     agent.replay.sample = Bodies(agent.replay, [b for b in range(agent.replay.n) if b not in HELD])
     runs = [Run(r) for r in RUNS]
-    rows = [r for r in map(json.loads, open(Path(a.labels) / "labels.jsonl")) if not r.get("missing") and r["body"] not in HELD]
+    rows = list({(r["arm"], r["body"], r["t1"]): r for d in reversed(a.labels.split(",")) for r in map(json.loads, open(Path(d) / "labels.jsonl"))
+                 if not r.get("missing") and r["body"] not in HELD}.values())
     train = Labelled([r for r in rows if r["body"] not in VAL], runs, shuffle=a.arm == "shuffled", seed=a.seed)
     val = Labelled([r for r in rows if r["body"] in VAL], runs)
     agent.hurt_src, agent.hurt_w, agent.hurt_detach = train, a.w, a.arm == "detached"
@@ -399,6 +400,8 @@ def main():
     p.add_argument("--model", default="gpt-6.1-terra")
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--cap", type=float, default=80)
+    p.add_argument("--back", type=int, default=40, help="ticks before the sensed death at which a pre-death strip ends")
+    p.add_argument("--runs", default="", help="comma-separated run arms to draw strips from (default all)")
     q = sub.add_parser("score")
     q.add_argument("--labels", required=True)
     q = sub.add_parser("fit")
@@ -428,8 +431,8 @@ def main():
         return
     if a.cmd == "label":
         from couch.agent.s2 import S2
-        runs = [Run(r) for r in RUNS]
-        items = strips(runs, a.death, a.random, np.random.default_rng(a.seed), set(range(32)) - set(HELD))
+        runs = [Run(r) for r in (a.runs.split(",") if a.runs else RUNS)]
+        items = strips(runs, a.death, a.random, np.random.default_rng(a.seed), set(range(32)) - set(HELD), a.back)
         s2 = S2(model=a.model, effort=a.effort, log=Path(a.out) / "s2.jsonl", max_weekly=a.cap, base=BASE, instructions=DEV, timeout=900.0, workers=a.workers)
         print(json.dumps({"weekly_before": s2.weekly, "strips": len(items)}), flush=True)
         rows = []
