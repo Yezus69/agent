@@ -210,10 +210,33 @@ def auc(p, y):
 
 def best_theta(p, y):
     best = (-1.0, 0.5)
-    for th in np.round(np.arange(0.05, 0.96, 0.05), 2):
+    for th in (0.01, 0.02, 0.03) + tuple(np.round(np.arange(0.05, 0.96, 0.05), 2)):
         s = p >= th
         best = max(best, (2 * float((s & y).sum()) / max(float(s.sum() + y.sum()), 1.0), float(th)))
     return best[1], round(best[0], 4)
+
+
+def told(runs, bodies, n, rng, share=0.25):
+    from credit_offline import telem_chunks
+    pos, neg = [], []
+    for run in runs:
+        k0, lv, _, hp, act = telem_chunks(run.dir)
+        for b in bodies:
+            ks = np.arange((run.t - run.c + WIN - 1 - run.off), run.t - 1 - run.off)
+            k = np.clip(ks - k0, 0, len(hp) - 1)
+            ok = (ks - k0 >= 0) & (ks - k0 < len(hp))
+            h, L, A = hp[k, b], lv[k, b], act[k, b]
+            play = ok & (A != 0)
+            alive, w = h >= 0x100, np.minimum(h >> 8, 8)
+            drop = np.r_[False, play[1:] & play[:-1] & (L[1:] == L[:-1]) & alive[1:] & alive[:-1] & (w[1:] < w[:-1])]
+            recent = np.zeros(len(drop), bool)
+            for d in range(10):
+                recent[d:] |= drop[:len(drop) - d]
+            pos += [(run.arm, b, int(t)) for t in ks[recent & play]]
+            neg += [(run.arm, b, int(t)) for t in ks[~recent & play]]
+    m = int(round(n * share))
+    pick = [pos[j] for j in rng.choice(len(pos), min(m, len(pos)), replace=False)] + [neg[j] for j in rng.choice(len(neg), n - min(m, len(pos)), replace=False)]
+    return [{"arm": arm, "body": b, "t1": t, "hurt": j < min(m, len(pos))} for j, (arm, b, t) in enumerate(pick)]
 
 
 def fit(a):
@@ -230,12 +253,16 @@ def fit(a):
     agent = load(a.ckpt, cfg["n"], dev, learn=True, replay=True, cap=cfg["cap"], batch=cfg["B"], ratio=cfg["ratio"], seed=a.seed)
     agent.replay.sample = Bodies(agent.replay, [b for b in range(agent.replay.n) if b not in HELD])
     runs = [Run(r) for r in RUNS]
-    rows = list({(r["arm"], r["body"], r["t1"]): r for d in reversed(a.labels.split(",")) for r in map(json.loads, open(Path(d) / "labels.jsonl"))
-                 if not r.get("missing") and r["body"] not in HELD}.values())
+    if a.oracle:
+        rng = np.random.default_rng([a.seed, 3])
+        rows = told(runs, [b for b in range(32) if b not in HELD + VAL], a.oracle, rng) + told(runs, list(VAL), a.oracle // 5, rng)
+    else:
+        rows = list({(r["arm"], r["body"], r["t1"]): r for d in reversed(a.labels.split(",")) for r in map(json.loads, open(Path(d) / "labels.jsonl"))
+                     if not r.get("missing") and r["body"] not in HELD}.values())
     train = Labelled([r for r in rows if r["body"] not in VAL], runs, shuffle=a.arm == "shuffled", seed=a.seed)
     val = Labelled([r for r in rows if r["body"] in VAL], runs)
     agent.hurt_src, agent.hurt_w, agent.hurt_detach = train, a.w, a.arm == "detached"
-    head = {"arm": a.arm, "ckpt": a.ckpt, "updates0": agent.updates, "w": a.w, "train": len(train.y), "train_hurt": int(train.y.sum()), "val": len(val.y), "val_hurt": int(val.y.sum()),
+    head = {"arm": a.arm, "oracle": a.oracle, "ckpt": a.ckpt, "updates0": agent.updates, "w": a.w, "train": len(train.y), "train_hurt": int(train.y.sum()), "val": len(val.y), "val_hurt": int(val.y.sum()),
             "held": list(HELD), "val_bodies": list(VAL)}
     print(json.dumps(head), flush=True)
     log, t0 = [], time.time()
@@ -354,6 +381,39 @@ def film(arm_dir, picks, runs, out, rng, k=12):
             cv2.imwrite(str(out / f"{Path(arm_dir).name}_{kind}.jpg"), np.ascontiguousarray(np.concatenate(tiles, 0)[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 85])
 
 
+def pick(a):
+    import torch
+
+    from couch.agent.squirrel import load
+    runs = [Run(r) for r in RUNS]
+    agent = load(str(Path(a.head) / "final.pt"), 32, torch.device(a.device), learn=False)
+    theta = json.load(open(Path(a.head) / "fit.json"))["theta"]
+    taken = {(r["arm"], r["body"], r["t1"]) for d in a.labels.split(",") for r in map(json.loads, open(Path(d) / "labels.jsonl"))}
+    rng, bodies, cands = np.random.default_rng(a.seed), [b for b in range(32) if b not in HELD], []
+    for run in runs:
+        rows, P = sense(agent, run, bodies, seed=a.seed)
+        for j, b in enumerate(bodies):
+            above = P[:, j] >= theta
+            prev = np.zeros(len(above), bool)
+            for d in range(1, 11):
+                prev[d:] |= above[:-d]
+            for i in np.flatnonzero(above & ~prev):
+                ts = run.strip(b, (int(run.t - run.c + i - run.off - 1) + 50) // 10 * 10)
+                if ts:
+                    cands.append(("onset", run.arm, b, ts))
+    out = []
+    for g in ([cands[j] for j in rng.permutation(len(cands))], strips(runs, 0, 4 * a.random, rng, set(bodies))):
+        k = 0
+        for why, arm, b, ts in g:
+            if k >= (a.onsets if why == "onset" else a.random) or any((arm, b, t) in taken for t in ts[1:]):
+                continue
+            out.append((why, arm, b, ts))
+            taken |= {(arm, b, t) for t in ts[1:]}
+            k += 1
+    json.dump(out, open(a.out, "w"))
+    print(json.dumps({"theta": theta, "onset_candidates": len(cands), "onset": sum(x[0] == "onset" for x in out), "random": sum(x[0] == "random" for x in out)}), flush=True)
+
+
 def read(a):
     import torch
     from credit_offline import telem_chunks
@@ -401,6 +461,7 @@ def main():
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--cap", type=float, default=80)
     p.add_argument("--back", type=int, default=40, help="ticks before the sensed death at which a pre-death strip ends")
+    p.add_argument("--strips", default="", help="a JSON list of strips from the pick step instead of drawing them here")
     p.add_argument("--runs", default="", help="comma-separated run arms to draw strips from (default all)")
     q = sub.add_parser("score")
     q.add_argument("--labels", required=True)
@@ -411,6 +472,15 @@ def main():
     q.add_argument("--w", type=float, default=1.0)
     q.add_argument("--updates", type=int, default=3000)
     q.add_argument("--seed", type=int, default=0)
+    q.add_argument("--device", default="cuda:0")
+    q.add_argument("--out", required=True)
+    q.add_argument("--oracle", type=int, default=0, help="diagnostic only, never a parent: this many training windows labelled by telemetry instead of Terra (H1 oracle arm)")
+    q = sub.add_parser("pick")
+    q.add_argument("--head", required=True, help="a fit directory whose head picks the strips Terra labels next")
+    q.add_argument("--labels", required=True, help="comma-separated label dirs whose transitions are not asked again")
+    q.add_argument("--onsets", type=int, default=200)
+    q.add_argument("--random", type=int, default=200)
+    q.add_argument("--seed", type=int, default=21)
     q.add_argument("--device", default="cuda:0")
     q.add_argument("--out", required=True)
     q = sub.add_parser("read")
@@ -424,6 +494,8 @@ def main():
         return fit(a)
     if a.cmd == "read":
         return read(a)
+    if a.cmd == "pick":
+        return pick(a)
     if a.cmd == "score":
         rows = [json.loads(x) for x in open(a.labels)]
         runs = [Run(r) for r in sorted({x["arm"] for x in rows})]
@@ -432,7 +504,7 @@ def main():
     if a.cmd == "label":
         from couch.agent.s2 import S2
         runs = [Run(r) for r in (a.runs.split(",") if a.runs else RUNS)]
-        items = strips(runs, a.death, a.random, np.random.default_rng(a.seed), set(range(32)) - set(HELD), a.back)
+        items = [tuple(x) for x in json.load(open(a.strips))] if a.strips else strips(runs, a.death, a.random, np.random.default_rng(a.seed), set(range(32)) - set(HELD), a.back)
         s2 = S2(model=a.model, effort=a.effort, log=Path(a.out) / "s2.jsonl", max_weekly=a.cap, base=BASE, instructions=DEV, timeout=900.0, workers=a.workers)
         print(json.dumps({"weekly_before": s2.weekly, "strips": len(items)}), flush=True)
         rows = []
