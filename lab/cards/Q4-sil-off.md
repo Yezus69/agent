@@ -4,7 +4,7 @@ question: Q4
 kind: instrument
 author: claude-opus-5-5
 charter: f90421b48e25
-hypothesis: Self-imitation is 72 percent of the actor's update (R291) and washes out what the decision credits teach - R287's 1-s pain credit steered held-out decisions away from hits at 1,000 offline updates and lost it by 2,000. With self-imitation off, the credits steer: decisions made 0.5-2.5 s before a real loss of health stay less likely than calm ones at 2,000 updates, while route decisions keep moving toward real height gain and presses do not churn.
+hypothesis: Self-imitation is 72 percent of the actor's update (R291) and washes out what the decision credits teach - R287's 1-s pain credit steered held-out decisions away from hits at 1,000 offline updates and lost it by 2,000. With self-imitation off the credits steer - decisions made 0.5-2.5 s before a real loss of health stay less likely than calm ones at 2,000 updates, while route decisions keep moving toward real height gain and presses do not churn.
 falsifier: After 2,000 updates on bodies 0-23 of q4_pay_learn's replay (held-out bodies 24-31, telemetry for scoring only), the nosil_pain1s arm's aversion (mean log-probability change of executed decisions 0.5-2.5 s before a loss minus that of calm decisions) has a 95 percent interval not below 0; or its aversion minus nosil_shuffled1s's has a paired interval not below 0; or its 3-s route alignment is below half of R286's no-pain arm's (0.159); or its route button probability rises more than 1.25 times R286's no-pain arm's rise (0.369 to 0.412).
 primary: none - an instrument; nosil_pain1s's aversion at 2,000 updates against its shuffled twin, its route alignment and presses
 base_rate_source: R287
