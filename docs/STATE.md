@@ -5,7 +5,8 @@
   him: R085 (PP, 10-27) - a 10 Hz pointer head trained on Terra's own points raised frozen target completion 15 -> 32 -> 40
   percent over training (shuffled twin 11) and moat exits 71 -> 124 per hour (twin 30); stopped before its thinker-off read and
   never aimed at the mountain. He rejected reviving it ("the pointer shit didnt work ... how ... is that going to get any star")
-  and wants Terra in the play loop as the live player: "i fucking told you LLM can work in real time" (I had misread him).
+  The game is played in real time by the body; the language model never makes actions ("at chain chomp at the post will it ...
+  wait for 4 sec to think when chomp is coming towards mario?"). Terra's knowledge reaches the body only through learning.
 - **The C2 case (queued).** The frontier is rare climbs that the thinker rates highest and the agent's own sense
   ranks below the safe hillside: Terra trail 49 / mountain 50 vs hillside 37 / white slope 35; the final sense 2.7 / 2.6 vs 3.4 /
   3.0 (review anchors, telemetry for evaluation only; the same as the C2 proposal's 10-30 diagnosis). Learning paid by that sense has
