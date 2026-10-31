@@ -405,13 +405,15 @@ def main():
     frames = env.step(pads)
     t, t0, t_log, t_pub, m_pub = 0, time.time(), time.time(), time.time(), pub.stat().st_mtime_ns if pub.exists() else 0
     seg0 = 0
-    fresh = lambda: {"ticks": 0, "deaths": 0, "gameovers": 0, "coins": 0, "coin_events": 0, "stars": 0, "late": 0, "ri": 0.0, "new_cells": 0, "press": np.zeros(NB), "keep": 0.0, "dark": 0, "segments": 0, "wait_s": 0.0}
+    fresh = lambda: {"ticks": 0, "deaths": 0, "gameovers": 0, "coins": 0, "coin_events": 0, "stars": 0, "late": 0, "ri": 0.0, "new_cells": 0, "press": np.zeros(NB), "keep": 0.0, "dark": 0, "segments": 0, "wait_s": 0.0, "ms": np.zeros(5)}
     acc = fresh()
     stop = lambda: (a.minutes and time.time() - t0 >= a.minutes * 60) or (a.hours and t * n / 36000 >= a.hours) or (run / "STOP").exists()
     try:
         while not stop():
             first = env.dones()
+            c0 = time.perf_counter()
             tok, rd, dark, events, e = senses(t, frames, first)
+            c1 = time.perf_counter()
             restart = np.zeros(n, bool)
             for ev in events:
                 if ev["kind"] == "death":
@@ -438,6 +440,7 @@ def main():
                         fh.write(json.dumps({"tick": t, "body": int(i), "kind": "star", "at": int(tick), "count": int(led.star_ref[i]), "written": bool(ok)}) + "\n")
             made = nov.made
             ri, cell = nov.step(e, ~dark)
+            c2 = time.perf_counter()
             acc["new_cells"] += nov.made - made
             lives = rd["lives"]
             hudf = np.stack([np.where(lives >= 0, lives / 8.0, 0.0), np.where(shown & (rd["coins"] >= 0), rd["coins"] / 100.0, 0.0), np.where(rd["stars"] >= 0, rd["stars"] / 120.0, 0.0),
@@ -476,7 +479,9 @@ def main():
             pads[:, 1 + NB:] = 0
             if restart.any():
                 env.restart(restart)
+            c3 = time.perf_counter()
             frames = env.step(pads)
+            c4 = time.perf_counter()
             tel = env.telem()
             telem.add(t, {"level": tel["level"].astype(np.int16), "pos": np.stack([tel["x"], tel["y"], tel["z"]], 1).astype(np.float32), "health": tel["health"].astype(np.int16) if "health" in tel.dtype.names else np.zeros(n, np.int16),
                           "stars": tel["stars"].astype(np.int16)})
@@ -485,6 +490,7 @@ def main():
             if frames_w is not None:
                 frames_w.add(t, frames)
             acc["ticks"] += n
+            acc["ms"] += 1000 * np.array([c1 - c0, c2 - c1, c3 - c2, c4 - c3, time.perf_counter() - c4])
             acc["ri"] += float(ri.sum())
             acc["press"] += prev_b.sum(0)
             acc["keep"] += float(keep.sum())
@@ -505,6 +511,7 @@ def main():
                        "ri_per_body_min": round(acc["ri"] / max(acc["ticks"], 1) * 600, 3), "new_cells": acc["new_cells"], "cells": nov.k,
                        "press": dict(zip(("A", "B", "Z", "CL", "CR"), (acc["press"] / max(acc["ticks"], 1)).round(4).tolist())), "keep": round(acc["keep"] / max(acc["ticks"], 1), 4),
                        "dark": round(acc["dark"] / max(acc["ticks"], 1), 4), "segments": acc["segments"], "wait_s": round(acc["wait_s"], 2),
+                       "ms_per_tick": dict(zip(("senses", "novelty_ledger", "policy_ring", "env", "logs"), (acc["ms"] / max(acc["ticks"] // n, 1)).round(2).tolist())),
                        "lives": rd["lives"].tolist(), "stars_read": rd["stars"].tolist(), "star_ref": led.star_ref.tolist(), "level": tel["level"].tolist()}
                 with open(run / "log.jsonl", "a") as fh:
                     fh.write(json.dumps(row) + "\n")
