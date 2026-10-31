@@ -4,6 +4,8 @@ from pathlib import Path
 
 import numpy as np
 
+from credit_offline import row_off, telem_chunks
+
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN")
 
 
@@ -28,8 +30,20 @@ def main():
     ap.add_argument("--arms", required=True, help="name=dir,...")
     ap.add_argument("--at", type=int, required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--run", default="", help="with --horizon: the replay's run, whose telemetry gives each pick's height change over --horizon ticks (evaluation only)")
+    ap.add_argument("--horizon", type=int, default=0, help="score by the height change over this many ticks instead of the 1-s change stored with the picks")
     a = ap.parse_args()
     arms = dict(x.split("=") for x in a.arms.split(","))
+    tel = None
+    if a.horizon:
+        off = row_off(a.run)
+        k0, lv, pos, _, _ = telem_chunks(a.run)
+
+        def tel(r, b):
+            j = r - off - 1 - k0
+            seg = pos[j:j + a.horizon + 1, b]
+            ok = j + a.horizon < len(lv) and (lv[j:j + a.horizon + 1, b] == lv[j, b]).all() and np.linalg.norm(np.diff(seg, axis=0), axis=1).max() < 500
+            return float(seg[-1, 1] - seg[0, 1]) if ok else np.nan
     res, deltas = {}, {}
     for name, d in arms.items():
         d = Path(d)
@@ -39,25 +53,28 @@ def main():
         for z in ("route", "hill", "castle"):
             if f"{z}_logp" not in p0:
                 continue
-            dy = np.array([v[2] for v in picks[z]])
-            dl = p1[f"{z}_logp"] - p0[f"{z}_logp"]
+            dy = np.array([tel(int(v[0]), int(v[1])) for v in picks[z]]) if tel else np.array([v[2] for v in picks[z]])
+            keep = np.isfinite(dy)
+            dl, dy = (p1[f"{z}_logp"] - p0[f"{z}_logp"])[keep], dy[keep]
             ex = dy - dy.mean()
-            kz = kl(p0[f"{z}_stick"], p0[f"{z}_buttons"], p1[f"{z}_stick"], p1[f"{z}_buttons"])
+            kz = kl(p0[f"{z}_stick"], p0[f"{z}_buttons"], p1[f"{z}_stick"], p1[f"{z}_buttons"])[keep]
             r[z] = {"n": int(len(dl)), "align": round(corr(dl, ex), 4), "align_ci95": boot(lambda i: corr(dl[i], ex[i]), len(dl)), "dlogp_mean": round(float(dl.mean()), 4),
                     "kl_mean": round(float(kz.mean()), 5), "ent0": round(float(p0[f"{z}_ent"].mean()), 4), "ent1": round(float(p1[f"{z}_ent"].mean()), 4),
                     "buttons0": dict(zip(BUTTONS, p0[f"{z}_buttons"].mean(0).round(4).tolist())), "buttons1": dict(zip(BUTTONS, p1[f"{z}_buttons"].mean(0).round(4).tolist())),
                     "up_share_gain": round(float(dl[dy > 50].mean() - dl[dy <= 50].mean()), 4) if (dy > 50).any() and (dy <= 50).any() else None}
             deltas[(name, z)] = (dl, ex)
         res[name] = r
-    if "pawr" in arms:
-        res["contrast"] = {}
-        for other in [x for x in arms if x != "pawr"]:
-            dl, ex = deltas[("pawr", "route")]
+    res["contrast"] = {}
+    ctl = [x for x in arms if x == "base" or x.startswith("shuffled")]
+    for arm in [x for x in arms if x not in ctl]:
+        for other in ctl:
+            dl, ex = deltas[(arm, "route")]
             do, eo = deltas[(other, "route")]
             n = min(len(dl), len(do))
-            res["contrast"][f"pawr_minus_{other}_route"] = {"diff": round(corr(dl, ex) - corr(do, eo), 4),
-                                                           "ci95": boot(lambda i: corr(dl[i], ex[i]) - corr(do[i], eo[i]), n)}
-            res["contrast"][f"castle_kl_ratio_pawr_over_{other}"] = round(res["pawr"]["castle"]["kl_mean"] / max(res[other]["castle"]["kl_mean"], 1e-9), 3)
+            res["contrast"][f"{arm}_minus_{other}_route"] = {"diff": round(corr(dl, ex) - corr(do, eo), 4), "ci95": boot(lambda i: corr(dl[i], ex[i]) - corr(do[i], eo[i]), n)}
+            res["contrast"][f"castle_kl_ratio_{arm}_over_{other}"] = round(res[arm]["castle"]["kl_mean"] / max(res[other]["castle"]["kl_mean"], 1e-9), 3)
+        b0, b1 = sum(res[arm]["route"]["buttons0"].values()), sum(res[arm]["route"]["buttons1"].values())
+        res["contrast"][f"{arm}_route_button_sum"] = [round(b0, 4), round(b1, 4), round(b1 / max(b0, 1e-9), 3)]
     json.dump(res, open(a.out, "w"), indent=1)
     print(json.dumps(res, indent=1))
 

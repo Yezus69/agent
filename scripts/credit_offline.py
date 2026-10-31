@@ -9,7 +9,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from couch.agent.squirrel import MC_H, NB, STICK, load, logp_ent, onehot, policy
+from couch.agent.squirrel import MC_H, load, logp_ent, onehot, policy
 
 WEST = 3000.0
 
@@ -132,6 +132,7 @@ def main():
     ap.add_argument("--run", required=True, help="the run whose replay the checkpoint saved (telemetry and row offset; evaluation only)")
     ap.add_argument("--arm", choices=("pawr", "base", "shuffled"), required=True)
     ap.add_argument("--pawr", type=float, default=0.2)
+    ap.add_argument("--k", type=int, default=10, help="ticks of the sense's change that credit a decision")
     ap.add_argument("--warm", type=int, default=0, help="learner updates in which the baseline head trains before the credit reaches the actor")
     ap.add_argument("--updates", type=int, default=2000)
     ap.add_argument("--probe-every", type=int, default=1000)
@@ -152,7 +153,7 @@ def main():
     held = [int(x) for x in a.held.split(",")]
     train = [i for i in range(rp.n) if i not in held]
     rp.sample = Bodies(rp, train)
-    agent.pawr, agent.pawr_k, agent.pawr_warm = (a.pawr if a.arm != "base" else 0.0), 10, a.warm
+    agent.pawr, agent.pawr_k, agent.pawr_warm = (a.pawr if a.arm != "base" else 0.0), a.k, a.warm
     if a.arm == "shuffled":
         agent.ps = TimeShuffled(agent.ps)
     picks = eval_set(rp, a.run, held, a.per, np.random.default_rng(1234))
