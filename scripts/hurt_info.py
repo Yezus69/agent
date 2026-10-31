@@ -78,7 +78,7 @@ def train_probe(net, X, y, dev, steps=4000, B=512, seed=0):
     w = torch.as_tensor(np.where(cnt[y] > 0, 1.0 / np.maximum(cnt[y], 1), 0.0))
     for _ in range(steps):
         i = torch.multinomial(w, B, replacement=True, generator=g).numpy()
-        loss = F.cross_entropy(net(torch.as_tensor(X[i], device=dev)), torch.as_tensor(y[i], device=dev))
+        loss = F.cross_entropy(net(torch.as_tensor(X[i], device=dev)), torch.as_tensor(y[i], device=dev).long())
         opt.zero_grad()
         loss.backward()
         opt.step()
