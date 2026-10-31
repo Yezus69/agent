@@ -79,6 +79,10 @@ def represent(revs, ag, dev):
                      "tokens": torch.cat([g, t.mean((1, 2)), t.std((1, 2))], -1).cpu().numpy()}
         _, fm = features(ag, rv["xs"], rv["as"], rv["fs"], 1, 0)
         rv["rep"]["world_model"] = fm.float().numpy()
+        for name in ("world_model", "dino_patch"):
+            v = rv["rep"][name]
+            prev = np.stack([v[max(0, i - 2):i].mean(0) if i else v[0] for i in range(len(v))])
+            rv["rep"][name + "+context"] = np.concatenate([v, prev], 1)
         rv["ok"] = ok
         for k in ("xs", "as", "fs"):
             rv.pop(k)
@@ -154,13 +158,14 @@ def main():
     ap.add_argument("--zones", action="append", default=[])
     ap.add_argument("--held", required=True)
     ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--reps", default="dino_cls,dino_patch,tokens,world_model")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     ag = load(a.ckpt, 2, a.device, learn=False, replay=False)
     revs = represent(anchors(a.judged, a.zones), ag, a.device)
     held_names = a.held.split(",")
     res = {"reviews": len(revs), "frames_missing": int(sum((~r["ok"]).sum() for r in revs)), "reps": {}}
-    for name in ("dino_cls", "dino_patch", "tokens", "world_model"):
+    for name in a.reps.split(","):
         R = {"folds": {}}
         for h in [r for r in revs if r["name"] in held_names]:
             pool = [r for r in revs if r is not h]
