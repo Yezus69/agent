@@ -677,6 +677,7 @@ class Squirrel(nn.Module):
             if self.nav > 0 and len(self.goal_f):
                 a, fresh_nav, hold_nav = self.navigate(a, f)
         a = a.cpu().numpy().astype(np.uint8)
+        self.sampled = a.copy()
         keep = (self.arng.random(self.n) < self.stick) & ~fresh_nav & ~hold_nav
         a[keep | hold_nav] = self.prev[keep | hold_nav]
         self.prev, self.held = a, keep | hold_nav

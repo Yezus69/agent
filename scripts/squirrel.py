@@ -28,6 +28,7 @@ from couch.agent.judge import (
     rubric_prompt,
     sheet,
 )
+from couch.agent.practice import Practice
 from couch.agent.squirrel import NB, SCENE_C, STICK, WIN, Judged, Stores, load, onehot, policy
 
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
@@ -907,8 +908,26 @@ def offline(agent, run, updates, log_every=200, every=2000, keep=False):
     operate(agent, run, rng, "offline end")
 
 
+class Elig:
+    def __init__(self, path, thresh, device):
+        z = np.load(path)
+        self.W, self.b = torch.as_tensor(z["W"], device=device).float(), torch.as_tensor(z["b"], device=device).float()
+        self.mu, self.sd = torch.as_tensor(z["mu"], device=device).float(), torch.as_tensor(z["sd"], device=device).float()
+        self.front, self.linear = torch.as_tensor(z["frontier"], device=device).long(), bool(z["linear"][0]) if "linear" in z else False
+        self.thresh = float(z["thresh"][0]) if thresh is None else float(thresh)
+        self.ema = None
+
+    @torch.no_grad()
+    def __call__(self, agent, first):
+        s = ((torch.cat([agent.h, agent.z], -1).float() - self.mu) / self.sd) @ self.W + self.b
+        p = (s[:, 0] if self.linear else s.softmax(-1)[:, self.front].sum(-1)).cpu().numpy()
+        first = np.asarray(first, bool)
+        self.ema = p.copy() if self.ema is None else np.where(first, p, 0.9 * self.ema + 0.1 * p)
+        return self.ema > self.thresh, self.ema
+
+
 def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None, marks=(), log_every=60.0, rt=False, goals=None, keep_min=0.0, pub=None, capture=None, progress=None, thinker=None,
-         trace_min=0.25):
+         trace_min=0.25, drill=None, elig=None):
     run = Path(run)
     t = agent.steps
     off = (agent.replay.t - agent.steps) if agent.learn else 0
@@ -937,6 +956,8 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
                     trace.event(e, e["b"] + off, v)
             if e["kind"] == "death":
                 agent.depth[e["body"]] = 0
+                if drill is not None:
+                    drill.death(e["body"], t)
             elif e["kind"] == "arrival" and e.get("paid"):
                 agent.depth[e["body"]] += 1
             if goals is not None:
@@ -948,6 +969,9 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
                 fh.write(json.dumps({"kind": "fade", "tick": int(t), "reward": v} | {k: (v_ if not isinstance(v_, np.generic) else v_.item()) for k, v_ in e.items()}) + "\n")
         agent.depth[np.asarray(first, bool)] = 0
         row = agent.observe(tok, np.zeros(n, np.float32), first)
+        if drill is not None:
+            for i in np.flatnonzero(np.asarray(first, bool)):
+                drill.stop(i, t)
         if progress is not None:
             d, pnow = progress.step(row, first, dark, t)
             if thinker is not None:
@@ -956,9 +980,18 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
             if trace is not None and d.max() >= trace_min:
                 i = int(d.argmax())
                 trace.event({"body": i, "kind": "progress", "paid": True, "a": t, "b": t, "progress": float(pnow[i])}, row, float(d[i]))
+            if drill is not None:
+                drill.track(progress.sm)
+                drill.settle(t)
         if goals is not None:
             goals.tick(t, first, t + off)
         act = agent.act()
+        if drill is not None:
+            ok, ep = elig(agent, first)
+            act, src = drill.step(t, t + off, act, agent.sampled, ok & ~np.asarray(dark, bool), ep, np.asarray(dark, bool))
+            agent.prev, agent.held = act.copy(), np.where(src == 1, False, agent.held)
+            acc["drill_ticks"] = acc.get("drill_ticks", 0) + int((src == 1).sum())
+            acc["elig_ticks"] = acc.get("elig_ticks", 0) + int(ok.sum())
         if trace is not None:
             trace.tick(t, frames, act)
         if archive is not None:
@@ -1017,6 +1050,9 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
             row |= {k: round(v, 4) for k, v in (agent.plan_stats | agent.nav_stats).items()} | {"depth_mean": round(float(agent.depth.mean()), 3)}
             if progress is not None:
                 row["progress"] = progress.report() | ({"judge": dict(thinker.stats) | ({"s2": thinker.s2.stats()})} if thinker is not None else {})
+            if drill is not None:
+                row["drill"] = drill.report() | {"drill_ticks": acc.get("drill_ticks", 0), "elig_ticks": acc.get("elig_ticks", 0)}
+                drill.save(run / "practice" / "state.json")
             if agent.learn and agent.online and pub is None:
                 row |= {k: round(v, 5) for k, v in agent.stats.items()} | {"action_effect_kl": effect(agent)}
             with open(run / "log.jsonl", "a") as fh:
@@ -1131,6 +1167,17 @@ def main():
     ap.add_argument("--judge-effort", default="medium")
     ap.add_argument("--judge-cap", type=int, default=80)
     ap.add_argument("--judge-star", default="BIG BOB-OMB ON THE SUMMIT", help="the star name as the agent's own star-select screen showed it")
+    ap.add_argument("--drill", type=int, default=0, help="1: practice at the frontier - where the eligibility readout fires, a logged coin starts either a practice segment (a generic motor variation of the habit: committed or rotated stick, A rhythm, B/Z/C off) or a control segment (the habit as is); each is scored by the smoothed progress sense's best rise over --drill-window ticks minus a death cost, and the variations are tuned by CEM")
+    ap.add_argument("--drill-elig", default="", help="eligibility readout (npz W, b, mu, sd, frontier): softmax over place classes on the world-model state; eligible when the frontier classes' probability exceeds --drill-thresh")
+    ap.add_argument("--drill-thresh", type=float, default=None, help="default: the readout file's own threshold")
+    ap.add_argument("--drill-rho", type=float, default=0.5, help="probability that an eligible start is a practice segment (else a control segment)")
+    ap.add_argument("--drill-window", type=int, default=50, help="ticks over which a segment's outcome (the best rise of the smoothed sense) is read from its start")
+    ap.add_argument("--drill-cool", type=int, default=30, help="ticks between the end of one segment and the start of the next on a body")
+    ap.add_argument("--drill-families", default="commit,follow,runup,hop")
+    ap.add_argument("--drill-batch", type=int, default=24)
+    ap.add_argument("--drill-elite", type=int, default=6)
+    ap.add_argument("--drill-shuffle", type=int, default=0, help="1: the control - CEM and the family choice see outcome-free scores")
+    ap.add_argument("--drill-state", default="", help="start CEM and the family posteriors from this state.json")
     a = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     torch.backends.cudnn.benchmark = True
@@ -1187,6 +1234,17 @@ def main():
             agent.save(run / "ps0.pt")
             src = str(run / "ps0.pt")
         prog = Progress(run, agent, a.envs, note=a.note, alpha=a.ps_alpha, theta=a.ps_theta, median=a.ps_median, cost=a.death_cost, records=a.pay == "records")
+    drill = elig = None
+    if a.drill:
+        if not a.drill_elig:
+            raise SystemExit("--drill needs --drill-elig")
+        if prog is None:
+            prog = Progress(run, agent, a.envs, note=a.note, alpha=a.ps_alpha, theta=a.ps_theta, median=0, cost=0.0, records=False)
+        drill = Practice(a.envs, run, rho=a.drill_rho, window=a.drill_window, death_cost=1.0, cool=a.drill_cool, families=a.drill_families.split(","), seed=a.seed,
+                         shuffle=bool(a.drill_shuffle), batch=a.drill_batch, elite=a.drill_elite)
+        if a.drill_state:
+            drill.load(a.drill_state)
+        elig = Elig(a.drill_elig, a.drill_thresh, dev)
     json.dump(vars(a) | {"source": src, "params": sum(p.numel() for p in agent.parameters()), "steps0": agent.steps, "updates0": agent.updates}, open(run / "config.json", "a"), indent=1)
     if not a.frozen and not split and (a.offline or a.old > 0):
         agent.stores = Stores(stores_of(a), Path(a.labels or run.parent / "labels"), log=lambda s: (print(s, flush=True), open(run / "stores.jsonl", "a").write(s + "\n")), focus=a.focus,
@@ -1247,7 +1305,7 @@ def main():
                 s2 = S2(model=a.judge_model, effort=a.judge_effort, log=run / "s2.jsonl", max_weekly=a.judge_cap)
                 thinker = Thinker(run, agent, a.envs, a.judge_every, a.judge_pairs, s2, prompt(brief, a.judge_star, 3), seed=a.seed, prog=prog)
         t = loop(env, agent, Senses(a.envs, dev), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt), goals=goals, keep_min=a.keep_min, log_every=a.log_every, pub=pub, capture=capture,
-                 progress=prog, thinker=thinker)
+                 progress=prog, thinker=thinker, drill=drill, elig=elig)
     finally:
         if pub is not None:
             (run / "STOP_LEARN").touch()
@@ -1260,6 +1318,8 @@ def main():
             s2.close()
         if prog is not None:
             prog.flush()
+        if drill is not None:
+            drill.save(run / "practice" / "state.json")
         env.close()
         if pub is not None:
             pub["proc"].join(900)
