@@ -1,42 +1,38 @@
-# State (core, 2026-10-30 20:05): START HERE - this file, lab/proposals/2026-10-30-six-links.md (status at its end), then Q4
+# State (core, 2026-10-30 21:45): START HERE - this file, lab/proposals/2026-10-30-frontier-engine.md, then Q4
 
-- **Now: the owner's six-link checklist governs; no run longer than an hour until links 3-6 pass; no 4.5-hour C2.** Links 1-2
-  hold (R243). **Link 3 fails** - a held-out climb is not recognised by the C2 sense (R245), by any representation in the system,
-  raw DINOv3 included (R246), or with 30 s of the life's history (R249): a climb against a cliff wall looks like the trench. The
-  in-sample sense pays a reviewed climb strongly (5.93 vs 2.72). **Link 4** - payments clean (gross/net 1.06), but at climb states
-  imagination drives the actor and favours losing progress (R247), and the world model cannot imagine the climb (R248; --imag-ps
-  built, off). Waiting on the owner: link 3's bar (longer memory vs stretch by stretch from reviews). Then link 4's next change,
-  then the one-hour run for links 5-6. C2's card (lab/cards/Q4-C2.md) and traces stay as the system under test.
-- **The diagnosis (10-30 evening, runs/lab/Q4-diag/, telemetry for evaluation only; proposal file has every number):**
-  - The agent parks on a safe dead-end grass slope east of the summit (26 body-h in C1, 0 deaths), not at the path; the spiral
-    path starts from the trench on the west, where Mario takes 0.85 hits a minute (deaths/, bob_topdown.jpg).
-  - Terra sees the way inside whole-life reviews (climb 47-58, path start 42-44, slope and white ramp 37, trench 32); C1's sense
-    copied Terra (within-review 0.87) except at the frontier, rating the climb below the hillside (2.6 vs 3.3) at all 37
-    checkpoints: 39 of 58,803 stored pairs held a climb, half the stored pairs were ties, body 24's climb review was evicted.
-  - In the world model's state, the climb looks like the trench (cliff walls); every probe fails out of sample (AUC 0.008), the
-    raw DINOv3 tokens too. Feature-distance novelty finds the climb (AUC 0.99); the curiosity ensemble does not (0.53).
-  - The critic is right about the reward it gets (value 0.06 at the hillside; corr with G 0.80); 88 percent of the actor's update
-    is self-imitation; the reward head is silent in imagination (max 0.02); credit reaches about 50-60 s back before course entry.
-  - The death forfeit plus gamma: from the hillside a climb must pay 7.4 sense above it to be worth trying; from the route ~0.1.
-- **C2's change** (one part: how Terra's reviews train the sense; all off by default, couch/agent/squirrel.py, scripts/squirrel.py):
-  --ps-tau 5 --ps-huber 2 (any two anchors of one review, Huber regression on rating difference / 5), --judged-front 32
-  --judged-share 0.25 (the learner keeps the 32 reviews whose top-rated frames are newest to its world model beyond the cap, a
-  quarter of each sense batch, rescored every 5 min), --judge-review 16 (nearly every life reviewed), --ps-pre 2000; boot pool
-  runs/lab/Q4-C2-boot/learn_sel (hard links + r*.npz ratings, scripts/judged_ratings.py). **After the pre-training the sense
-  rates the climb above the foot for the first time in the lineage: climb 4.12, slope 3.44, hillside 2.77, foot 2.68, low course
-  1.82, castle -2.39 (Terra 50, 43.5, 37, 37.5, 33, 12; rank corr 0.93)** (runs/lab/Q4-diag/c2pre/trace2_learn_ps0.json). With
-  sigmoid labels instead it stayed under the foot (R242), as the offline readouts predicted.
-- **R241 SP:** C2's frozen copy = q4_c1_learn (C1's final learner.pt, baseline added) on seeds 9001-9004: course 179/192, castle
-  179/192, on the mountain above 1,600 2/192 (both real path climbs). C2's exit line: learn at least 9/192 (p 0.031 vs 2).
-- **R242 SP (instrument):** the first C2 trace (sigmoid labels, extra top-rated anchors) ran end to end; plumbing sound, sense
-  still under the foot (2.37 vs 2.45); frozen course 47, 46 of 48 (no regression).
-- **scripts/surgery.py** is the D038 instrument (weights, update size, dead/saturated units, per-term gradients without weight
-  changes, verified against the learner's own step at cos >= 0.99999, probe sets by zone, frontier gap, credit in time). Every
-  C2 run calls it at about 10 minutes and at the end.
-- Next levers if C2 moves the route-to-climb conversion but lives keep parking: the reward rule (forfeit and discount; a session
-  high-water mark replayed on C1's logs pays the hillside no less than a climb with C1's sense - ratchet/ratchet.json), memory (the
-  state forgets in about a second, so cliff walls alias), and the silent reward head in imagination.
-- Codex meter 41 percent (cap 80, D031). Disk 391 GB free before the traces.
+- **Now: the frontier engine is built and traced; its one-hour test Q4-F1 waits for the owner's go** (it changes several parts of
+  Q4's system at once - Q4 allows one part per card). Owner's request 10-30 night: a significant improvement that solves the
+  core problem. Design and evidence: lab/proposals/2026-10-30-frontier-engine.md, runs/lab/Q4-F1-design/ (six read-only reports,
+  offline checks). Code on core 9d31eac8, 0b6d923d.
+  - **The engine:** --pay records (only new highs of the 20-s median level per session; a death costs 1.0, no forfeit; the high
+    survives deaths); --relabel 1 (Terra's review of a restart-born life rewrites its pay as records on Terra's own ratings, / 5);
+    --mem-share 0.25 (the 40 s up to each top-tenth Terra peak kept in run/memory beyond eviction, a quarter of every learner batch,
+    trained by self-imitation, the critic's exact returns and the world model, never imagination); --repay 1 --relabel-from
+    (startup repay, relabel and memory seed from the parent run). Unchanged: C2's Huber sense, the learner, the 0.75 hold.
+  - **R250 (analysis):** the real frontier is the white slope below the path (83 attempts per body-hour, 0.6 s, 65 percent slide
+    back; 2.6 percent of route visits reach the path start); Terra rates the dead-end hillside 6.6 above the route inside one
+    review; 8 of 11 counted climbs were one crevice ledge. scripts/frontier.py scores frozen reads: path start (within 5,000 of
+    the summit plateau, y < 1,600, x < 3,000) and real spiral climbs (2 s above 1,600 at 800 units or more from the ledge). The
+    frozen copy q4_c1_learn: path start 12/192, spiral 0/192. Offline: records on Terra pay climbing lives 10.2 vs hillside 7.6
+    (current rule 3.3 vs 8.3); relabel exact; memory windows carry 33 percent of self-imitation weight; a surprise gate on
+    imagination failed (0.93 kept at climb states) and was replaced by the memory rule.
+  - **R251 (instrument, Q4-F1-trace):** 15 minutes both arms, exit 0: payments only up, deaths -1.0, 86 live relabels, memory
+    grows with slope lives (looked at: memory_life_b18.jpg), 0 failed reviews, surgery clean. Too short for learning.
+  - **Q4-F1 (lab/cards/Q4-F1.md, launcher OK):** 60 minutes learn vs shuffled control, frozen reads every ~6 minutes; primary
+    path-start reach before a first death, last four reads pooled, at least 24/192 and above the frozen copy (12) and the control
+    at p < 0.05; course and castle not below 179/192. Forecast 0.3. About 1.75 wall-h, 6 Codex points (meter 43), 70 GB disk.
+- **The six-link checklist (lab/proposals/2026-10-30-six-links.md)** is answered by design rather than link by link: link 3 by
+  paying each stretch once Terra has reviewed it (relabel), link 4 by learning memory windows from real returns only, links 5-6
+  by records (no dip, no forfeit) and the protected memory - Q4-F1 measures 5 and 6.
+- **Earlier tonight (10-30 evening, runs/lab/Q4-diag/, proposal 2026-10-30-C2-frontier-labels.md):** C1's sense copied Terra
+  except at the frontier (39 of 58,803 pairs held a climb); views alias (climb vs trench, R245-R249); the reward head is silent in
+  imagination; the forfeit made a climb from the hillside worth trying only at +7.4 sense. **C2's sense change** (--ps-tau 5
+  --ps-huber 2 --judged-front 32 --judged-share 0.25 --judge-review 16 --ps-pre 2000; boot pool runs/lab/Q4-C2-boot/learn_sel)
+  is the first sense to rate the climb above the foot (4.12 vs 2.68, R243); the frontier engine keeps it. R241: the frozen copy
+  q4_c1_learn course 179, castle 179, mount 2/192 - both the crevice ledge (R250), not path climbs as R241 said.
+- **scripts/surgery.py** is the D038 instrument (weights, dead/saturated units, per-term gradients verified against the learner's
+  own step, probe sets by zone, frontier gap, credit in time), run at about 10 minutes and at the end of every run.
+- Codex meter 43 percent (cap 80, D031). Disk about 300 GB free.
 
 ## Before tonight (10-30)
 
@@ -59,7 +55,9 @@ No learned policy has taken a star. No checkpoint is promoted beyond the baselin
 - One learner (R177's world model + actor-critic, couch/agent/squirrel.py; driver scripts/squirrel.py), one reward: the change of
   the 20-s median of a progress sense (a head on the world model's state) trained on Terra's whole-life reviews of the agent's own
   lives; a sensed death writes minus the life's positive pay minus 1.0; restarts every 6 game-minutes (H4).
-- Evaluation-only tools: scripts/q4.py, ladder.py, keeps.py, surgery.py, judged_ratings.py; runs/lab/Q4-diag/pack (probe pack of
+  The frontier engine (--pay records --relabel 1 --mem-share 0.25 --repay 1 --relabel-from) is the candidate replacing that pay
+  rule; until Q4-F1's verdict Q4's system is the one above.
+- Evaluation-only tools: scripts/frontier.py (path start, real spiral climbs), q4.py, ladder.py, keeps.py, surgery.py, judged_ratings.py; runs/lab/Q4-diag/pack (probe pack of
   C1's replay and every judged anchor with features, heads and telemetry tags, README inside).
 
 ## Retained states
