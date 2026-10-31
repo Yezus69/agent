@@ -1,4 +1,4 @@
-# State (core, 2026-10-31 00:30): START HERE - this file, lab/proposals/2026-10-30-six-links.md (link 4 at its end), then Q4
+# State (core, 2026-10-31 00:45): START HERE - this file, lab/proposals/2026-10-31-next-session-handoff.md (the hole list and plan), then Q4
 
 - **Now: link 4 (the pay reaches the actor's learning) is diagnosed and a fix is built, reviewed and off by default (R252); the
   owner decides the next run.** On 10-30 night he stopped Q4-F1 ("before wasting compute try to fix 4"). Measured: the actor's
