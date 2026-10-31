@@ -66,9 +66,68 @@ supplies the direction the sense lacks. Each distilled skill is a new habit from
    arrival-scored practice if Terra's next points the right way from the hillside and the slope.
 4. **King Bob-omb:** thinker-written programs as the practice generator, same scoring, distillation and retirement.
 
+## What the night added (after the card launched)
+
+- **The one real climb was a push too.** Body 24 (C1, review v001_02_b24) was carried up the white slope's north side by a Bob-omb
+  at about 100 units per tick (frames on the climb sheet in the session scratchpad), reached a brown cobbled trail edged with grass
+  at y 1,348, then walked it normally to y 2,264 past rolling balls. The trail is walkable; the white slope below it is a steep,
+  ball-swept face the agent has only crossed when pushed.
+- **The lift is the hillside again.** Terra's "lift", "seesaw bridge" and "tilting bridge" are one checkerboard platform in the
+  ravine at x 1,742, z 4,400-4,900; it carries Mario to a fenced path and the upper field (y 770-1,000), from which every traced
+  life walks east onto the grassy outer slopes. Those slopes rise to y 1,100-1,270 under the trail, which passes about 700 units
+  higher on that side. Terra's per-place statistics rated the lift a gateway because they are built on its own hillside ratings.
+- **The thinker, asked from the agent's own frames, names a route the agent has never taken** (one call; runs/lab/
+  Q4-practice-prep/coach.json after copy): "The summit is reached by the brown, winding mountain trail, not by climbing straight
+  up the pale face ... follow the lower route past the Chain Chomp area, up the grassy rise and across the tilting wooden bridge,
+  then enter the mountain trail and follow it around and upward ... The pale slope in the images is a steep shortcut." Whether that
+  route exists in the agent's world is not established by any recorded life; the agent's own data shows only the pushed shortcut.
+- **Consequence for the design.** The frontier's identity is itself uncertain: the agent's sense, Terra's ratings, Terra's
+  per-place statistics and the previous session's R250 each point somewhere different, and only the thinker's prospective words
+  name a route. That makes the direction channel (Terra's "next" per reviewed frame, learned into a planner head, and practice
+  scored by arrival at the named next place) the first thing to build, before more practice families on any one slope.
+
+## The direction channel: specification for the next build (written before building, gates fixed now)
+
+**Why first.** At this frontier the agent's sense, Terra's ratings and Terra's per-place statistics all point at the hillside or
+the shortcut; only Terra's prospective words name a route. Practice scored by the habit's own sense cannot beat that habit (P1);
+it must be scored by information the habit never learned from.
+
+**Parts (each replaces nothing working; the frozen habit and world model stay as they are):**
+1. **Review schema** (couch/agent/judge.py REVIEW): per frame `place`, `next` (where Mario should head next, a few seconds ahead on
+   the way to the star, in the thinker's own words) and `progress`. Same call, about 1.5k more output tokens per review.
+2. **Gazetteer** (the thinker's notebook, text): every 10 minutes one text-only call merges new place and next strings into
+   canonical ids and marks which ids are the current frontier, from the agent's per-place statistics (as runs/lab/
+   Q4-practice-prep/ask_frontier.py and ask_members.py did by hand tonight). No developer vocabulary (H6).
+3. **Place readout** (ridge or a small head on the world-model state, as R255): P(place id); **planner head**: P(next id) from the
+   state and the place belief, trained on Terra's next labels; both at 10 Hz, never waiting for the thinker (H5).
+4. **Arrival-scored practice:** at frontier states the coin starts practice or control as now, but the outcome is the rise of the
+   readout's probability of the planner's next place within the window (plus a death cost), not the sense. Families widen to
+   rot -4..4 and gain the thinker's two proposals (long jump; approach-then-follow), all generic.
+5. **Distillation (learning card Q4-P2):** practice segments whose outcome beats the same-state control are imitated into a
+   zero-initialised residual head on the frozen habit, weight clamp(advantage / sd, 0, 2), with KL(habit || policy) on commute
+   states; frozen reads of the controller alone (no practice, no thinker) against the frozen copy and an outcome-shuffled control.
+
+**Gates before any learning card (bars fixed now):**
+- G1 direction (offline, about 0.3 Codex point): re-review 150 recorded C1 lives with the new schema; from frames on the east
+  grassy slopes, `next` must name a place off those slopes in at least 75 percent; place agreement with the old reviews at least
+  70 percent; p50 latency at most 30 s. Report what `next` says from the slope foot and the lift landing, without a bar (no recorded
+  route establishes the right answer).
+- G2 readout of next places: held-out (by review) recall at least 0.8 at precision 0.8 for the next ids that occur at least 50 times.
+- G3 live instrument (practice on, habit frozen, 45 min, two arms tuned vs blind as P1): practice segments must raise arrival at
+  the planner's next place over the same-state control at one-sided p below 0.05, with deaths at most 1.5 times the control's;
+  telemetry-scored trail entries reported beside it.
+- Only then Q4-P2 (owner's override), primary real spiral climbs in frozen play, no-regression lines on course and castle.
+
+## Result of the first instrument (R256, VN)
+
+Practice did not get Mario onto the path from the slope (35 vs 27 entries in about 6,400 segments each, p 0.19; stays 2 vs 7).
+What it did find is a timing the habit uses less - hops onto the moving ravine lift, which carry Mario to the upper field - and
+tuning on the sense was no better than random parameters. The machinery works (coin, families, CEM, logging, detector, scorer);
+the outcome it was scored on is the problem. Hence the direction channel above comes first.
+
 ## Odds (judgement, with basis)
 
 - P1 shows practice reaching the path region more than the habit at p < 0.05: 0.3 (supply exists; A4 shows entry speed and
-  button discipline matter; but most recorded successes were pushes and none lasted).
+  button discipline matter; but most recorded successes were pushes and none lasted). Settled: miss (R256).
 - If P1 is positive, P2 puts real spiral climbs in frozen play: 0.2.
 - A first star from this line within a week of compute: 0.05; it needs the direction channel and the King generator too.
