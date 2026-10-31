@@ -26,7 +26,7 @@
 - **Code (core):** scripts/squirrel.py --pay records --relabel (R262's rule), --mem-share/--mem-best/--mem-min (personal-best memory,
   R266), --save-replay 0 (instruments); scripts/squirrel_watch.py --last N (reads after training); couch/agent/practice.py and
   --drill (off); couch/agent/judge.py review_prompt(ahead=True) (off). Baseline q4_pay_learn added (R262's learn final).
-- Codex meter 53 percent (cap 80, D031). Disk 34 GB free after R266 - below what a two-arm hour writes (about 60 GB); freeing space needs the owner.
+- Codex meter 53 percent (cap 80, D031). Disk 948 GB free after D039 deleted 57 replays of runs nobody resumes (list in runs/lab/CLEANUP_2026-10-31_replays.txt).
 
 ## Before (10-30)
 
