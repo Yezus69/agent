@@ -1,4 +1,4 @@
-# State (core, 2026-10-31 16:10): START HERE - this file, then result rows R280-R292
+# State (core, 2026-10-31 16:30): START HERE - this file, then result rows R280-R293
 
 - **Owner 10-31 13:00: complete the hurt sense, add a danger sense, prove they work and improve play by reading the weights; no
   hour run until the complete system has no gaping holes.** Done this session except the last clause: pain is sensed and learned
@@ -26,9 +26,12 @@
 - **The hole that remains (R291, R292):** the actor's update is 72 percent self-imitation and 4 percent imagination; pain reaches
   decisions only through the 1-s credit term at weight 0.05. Self-imitation is the anchor, not the blocker: with it off (owner's go,
   R292) the actor ran away to pressing buttons in every arm, pain or not (summed press probability 0.37 to 3.3-3.8, castle choices
-  changing 20-35 times more) - R268's runaway at weight 0.05. It stays. Next candidates (owner's call): a larger weight on the 1-s pain
-  credit alone with self-imitation kept (pain1s at 0.05 never churned), or a bounded step for the credits (a KL limit to the current
-  policy) - each read offline on held-out decisions before hits, presses and route alignment before any hour run.
+  changing 20-35 times more) - R268's runaway at weight 0.05. It stays.
+- **A lead (R293, owner's go):** counting each pain more in the 1-s credit only (--pain-c; replay, critic, danger head and
+  self-imitation unchanged). 4 times fades like 1 time (the card's primary, VN). 10 times, read beside it, held through 2,000 offline
+  updates: decisions before real hits -0.19 vs calm (interval -0.24 to -0.15), beyond its shuffled twin at 1,000-2,000 updates (-0.13
+  at 2,000) and beyond no pain, presses 0.40 (no pain 0.41), route alignment 0.18 (0.16). Found in a read-beside arm, so confirm it
+  before relying on it - next (owner's call): the live 15-minute trace with --pain-c 10 against no pain, frozen reads of hits and deaths.
 
 ## Before (10-31 morning, R267-R274)
 
