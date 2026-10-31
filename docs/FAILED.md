@@ -295,6 +295,7 @@ items). Raw data before 10-02 is gone: earlier entries rest on commit-time docum
   ground error is 58% below both twins. Open: the moat holds 53% of experiment ticks; needs a longer horizon or state.
 
 ## Exploration and reward
+- **Randomized practice of generic motor variations at the thinker-chosen frontier, tuned by CEM on the progress sense (R256 VN instrument, 10-31, runs/lab/Q4-P1-supply)** - a logged coin at frontier states (a readout of Terra's own frontier places) ran practice (commit / follow / run-up / hop, buttons off except hop's A) or the frozen habit; 84 body-h per arm, tuned vs outcome-blind CEM. From white-slope starts path entries 35/6,418 vs 27/6,382 (p 0.19); pooled over both arms no family or parameter range beat the habit (0.52 vs 0.43 percent), the run-up family 3/131 the only weak lead. Tuned = blind: practice scored by the sense the habit was trained on cannot beat that habit, and these families hold no climb to find. Code kept, off by default (couch/agent/practice.py, --drill).
 - **An on-top sense distilled from Sol's labels of own clips (S5, 10-22 11:45-12:30, 561 Sol calls, runs/s5/ONTOP.md)** - 501 clips
   (64 bodies, stratified by telemetry), Sol yes/over then a visible-first confirm pass: 11 standing and 35 on-or-above positives (the first
   pass named posts that were not in the frame in 8 of 12 false yeses); a 5-member token + box classifier on them: held-out event precision
@@ -711,6 +712,7 @@ only after it agrees with it on the planner's own pools (the WM foot cost ran ag
   -0.01). Never build progress on stills (and see the thin-probe trap).
 - **S2 as a dense judge of clip pairs** (10-03, 260 pairs) — Luna coarse 48%, 68% false preferences on no-difference
   pairs, order consistency 54%; Sol right 35/36 when it commits but abstains on 38-81%. It recognises clear outcomes only.
+- **The thinker's per-frame "next" place as a direction channel (R257 VN analysis, 10-31, runs/lab/Q4-direction/g1)** - gpt-6.1-terra re-reviewed 150 whole C1 lives with place, next (within about ten seconds) and progress per frame, then grouped its 6,612 names into 49 places. From east-hillside frames next left that plateau in 20 percent (bar 75); its route graph loops (upper field -> mountain approach field -> 'mountain path entrance' 6,500 units away -> trench exit slope -> upper field); two reviews of the same frames agree on the place in 58 percent (bar 70); asking for next leaves the dead-end hillside the highest-rated place. Whole-life context does not fix layout knowledge; the planner head and arrival-scored practice were not built.
 - **S2 as navigator or global direction** (09-23, 09-24, 09-27, 10-16) — 27B: a screen-centre pointer beats it (100% vs
   85%); Luna 39% within 45 deg vs straight-ahead 46%, shuffled 32% (memory strip 42.5%); 10-16 pointing 61% correct, 24%
   wrong, layout errors (which door leads where) remain with history. Routes and layout must live in own place memory.

@@ -1,9 +1,22 @@
-# State (core, 2026-10-31 night): START HERE - this file, lab/proposals/2026-10-31-practice-engine.md, then Q4
+# State (core, 2026-10-31 02:40): START HERE - this file, then lab/cards/Q4-C2.md and lab/proposals/2026-10-30-C2-frontier-labels.md
 
-- **Now: the frontier's identity is uncertain, and only the thinker's prospective words name a route the agent has never taken.**
-  The 10-31 night session (owner: "significantly improve ... solve the core problem") read the whole record (seven readers),
-  ran four designs past two adversarial judges and four offline checks, built the practice engine and ran its first live
-  instrument (Q4-P1-supply). Findings, nulls first:
+- **Now: Q4-C2 is launch-ready and waits only for the owner's go** (`scripts/lab.py launch lab/cards/Q4-C2.md` passes its dry run
+  at 3c8c524e+; 4 h, Codex 8 percent, about 150 GB of the 256 GB free). It needs his decision because Q4's text names a different
+  C2 (course-part reviews); also his call: count real spiral climbs (scripts/frontier.py) as its primary instead of "above 1,600",
+  which counts crevice-ledge sits (both of the frozen copy's 2 of 192).
+- **Why C2, after the night's three nulls.** The frontier is rare climbs that the thinker rates highest and the agent's own sense
+  ranks below the safe hillside: Terra trail 49 / mountain 50 vs hillside 37 / white slope 35; the final sense 2.7 / 2.6 vs 3.4 /
+  3.0 (review anchors, telemetry for evaluation only; the same as the C2 proposal's 10-30 diagnosis). Learning paid by that sense has
+  no reason to keep a climb. The alternatives failed tonight:
+  - **R256** generic practice adds no supply: no family or parameter range beat the habit (path 0.52 vs 0.43 percent pooled; the
+    run-up family 3 of 131 is the only weak lead).
+  - **R257** the thinker cannot steer per frame: its "next" leaves the hillside plateau in 20 percent (bar 75), its route graph
+    loops, its places agree 58 percent between two reviews of the same frames; asking for next leaves the hillside rated highest.
+  - **R258** the one checkpoint that climbed (u145915, 2 of 48) does not hold it: 0 of 192 on new seeds, neighbours 0. Both climbs
+    were its own running (body 6 ran up the white slope in the walking state at 105 u/tick, full health; body 12 walked a ramp from
+    the trench) - real climbs are rare events of this play, 2 in 1,632 frozen C1 lives, and Terra rates them highest when it sees them.
+- **Earlier the same night** (owner: "significantly improve ... solve the core problem"): seven readers, four designs, two judges,
+  four offline checks, the practice engine built and its instrument run. Findings, nulls first:
   - **R253:** credit regressed on executed pads in closed-loop play is causal at 1 s (the actor's random draw; what --pawr uses)
     and the policy's reaction at 5-15 s - longer segments need a randomized contrast at the same states.
   - **R254:** the white slope is not a technique gap the habit could close. 1.66 percent of 5,468 slope attempts reach the path
@@ -22,14 +35,14 @@
     From slope starts: path entries 35/6,418 vs 27/6,382 (p 0.19), stays of 3 s 2 vs 7; the only real effect (+56 peak height
     in 5 s) is jump apexes and hops onto the ravine lift toward the upper field. Tuning on the sense added nothing over
     outcome-blind parameters: practice scored by the sense the habit was trained on cannot beat that habit.
-- **Next (proposal 2026-10-31-practice-engine.md):** the direction channel first - Terra's reviews add "next" per frame (where to
-  head), a planner head learns it at 10 Hz, practice is scored by arrival at the thinker's next place (the place readout), and
-  winning segments are distilled into a zero-initialised residual on the frozen habit with a KL leash (learning card Q4-P2 needs
-  the owner's override of Q4's one-part rule). Thinker-written programs are the generator for King Bob-omb.
-- **Code (core):** couch/agent/practice.py (CEM, families, coin, outcomes); scripts/squirrel.py (--drill flags, Elig detector,
-  frozen mode keeps the sense); scripts/drill_report.py (evaluation only). Off by default. The frontier engine and --pawr
-  (R250-R252) are built and traced, never run for learning; Q4-F1 waits.
-- Codex meter 43 percent (cap 80, D031). Disk about 260 GB free; a two-arm hour writes 60-130 GB.
+- **Dropped tonight:** the direction channel (R257 failed its first gate; G2/G3 not built). The practice engine stays in the tree,
+  off by default, as a supply tool if a later card needs one (the run-up lead).
+- **After C2:** if it moves climbs but lives still park on the hillside, the next lever is the reward rule - the death forfeit
+  makes a dangerous frontier expensive to try (C2 proposal, point 9) - then F1's relabel/memory and the 10-31 handoff's holes.
+- **Code (core):** couch/agent/practice.py; scripts/squirrel.py --drill/--drill-elig; scripts/drill_report.py (evaluation only);
+  couch/agent/judge.py REVIEW_NEXT / review_prompt(ahead=True) (off by default). The frontier engine and --pawr (R250-R252) are
+  built and traced, never run for learning; Q4-F1 waits. G1 tools: runs/lab/Q4-direction (g1.py, g1_score.py, g2.py unrun).
+- Codex meter 43 percent (cap 80, D031). Disk 256 GB free; a two-arm hour writes 60-130 GB.
 
 ## Before (10-30)
 

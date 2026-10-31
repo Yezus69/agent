@@ -131,3 +131,21 @@ the outcome it was scored on is the problem. Hence the direction channel above c
   button discipline matter; but most recorded successes were pushes and none lasted). Settled: miss (R256).
 - If P1 is positive, P2 puts real spiral climbs in frozen play: 0.2.
 - A first star from this line within a week of compute: 0.05; it needs the direction channel and the King generator too.
+
+## The direction channel's first gate failed; the night converges on C2 (02:40)
+
+- **G1 (R257, VN):** re-reviewing 150 C1 lives with a per-frame "next", the thinker sends Mario off the east-hillside plateau in
+  20 percent of its frames there (bar 75), mostly to other places of the same plateau; its route graph loops (lift -> upper field ->
+  mountain approach field -> "mountain path entrance" -> trench exit slope -> upper field), the path entrance it advises is about
+  6,500 units from the field it is advised from, and its places agree 58 percent between two reviews of the same frames (bar 70).
+  Asking for next does not move its ratings: the dead-end hillside stays the highest-rated place (33.1 vs white slope 30.0). G2 and
+  G3 were not built.
+- **Supply in this lineage's own play (R258, VN):** the one checkpoint that climbed (u145915) made 0 real spiral climbs in 192 new
+  lives; both of its climbs were its own running and walking (no push), and real climbs occur in 2 of 1,632 frozen C1 lives. Pooled
+  over both arms of P1, no practice family or parameter range raised path entries above the habit's (0.52 vs 0.43 percent).
+- **Where that leaves the design.** When the thinker sees a climb it rates it highest (trail 49-58 against hillside 37); the agent's
+  sense ranks the trail below the hillside (2.7 vs 3.4) because a handful of climb anchors drown among thousands and leave the
+  newest-200 pool. That is the 10-30 C2 diagnosis, measured again tonight from a different angle. Q4-C2 (soft labels, a reserve of
+  the reviews whose top-rated frames are newest to the world model, nearly every life reviewed) is built, traced and passes its
+  launch dry run; it waits for the owner because Q4's text names a different C2. Practice and the thinker's direction come back
+  only if C2 shows the value fixed but supply short.
