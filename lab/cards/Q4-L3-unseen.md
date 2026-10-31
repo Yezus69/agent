@@ -9,7 +9,7 @@ falsifier: The pass bar, fixed before any sense score is computed. Held-out live
 primary: none - an instrument; held-out lives passing the bar, of 3
 base_rate_source: R243
 base_rate: 0
-effect: none - an instrument; R243: the pre-trained C2 sense rated climb anchors it trained on at 4.12 vs 2.68 at the foot (in sample)
+effect: none - an instrument; in R243 the pre-trained C2 sense rated climb anchors it trained on at 4.12 vs 2.68 at the foot (in sample)
 exposure_body_hours_per_arm: 0
 p_success: 0.2
 codex_budget_pct: 0
