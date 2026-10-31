@@ -322,13 +322,15 @@ def relabel(rp, i, lo, hi, rows, vals, theta=0.1, scale=5.0, note=0.1):
     return {"old": round(float(old[(old != 0) & ~dead].sum()), 4), "new": round(paid, 4), "writes": writes, "peak": round(float(sm.max()), 2), "peak_k": int(np.argmax(sm))}
 
 
-def keep_windows(rp, i, lo, hi, peak_row, out, back=400, after=40, T=64):
+def keep_windows(rp, i, lo, hi, peak_row, out, back=400, after=40, T=64, min_w=1):
     a, b = max(lo, peak_row - back), min(peak_row + after, hi, rp.t - 1)
     d = np.flatnonzero(rp.dead[np.arange(peak_row, b + 1) % rp.c, i])
     b = peak_row + int(d[0]) if len(d) else b
     if b - a + 1 < T or not (max(0, rp.t - rp.c) <= a):
         return 0
     starts = list(range(b - T + 1, a - 1, -T))[::-1]
+    if len(starts) < min_w:
+        return 0
     ws = []
     for s0 in starts:
         k = np.arange(s0, s0 + T) % rp.c
@@ -389,20 +391,26 @@ def relabel_from(rp, path, shuffle=False, seed=0, theta=0.1, cands=None):
     return {k_: round(v, 3) if isinstance(v, float) else v for k_, v in out.items()}
 
 
-def seed_memory(rp, cands, memory, top=0.9, shuffle=False, seed=0, back=400, after=40, best=False):
+def seed_memory(rp, cands, memory, top=0.9, shuffle=False, seed=0, back=400, after=40, best=False, min_w=1):
     memory.mkdir(parents=True, exist_ok=True)
     if not cands:
         return {"lives": 0, "windows": 0}
     rng = np.random.default_rng([seed, 37])
     score = rng.random(len(cands)) if shuffle else np.array([c[0] for c in cands])
-    pick = [cands[int(np.argmax(score))]] if best else [c for c, s_ in zip(cands, score, strict=True) if s_ >= np.quantile(score, top)]
     k, lives, wins = 1 + max([int(q.stem[1:]) for q in memory.glob("k*.npz")], default=0), 0, 0
+    if best:
+        for j in np.argsort(-score, kind="stable"):
+            _, i, lo, hi, pr = cands[j]
+            nw = keep_windows(rp, i, lo, hi, pr, memory / f"k{k:05d}.npz", back, after, min_w=min_w)
+            if nw:
+                return {"lives": 1, "windows": nw, "of": len(cands), "picked": [[cands[j][0], i, pr]], "best": round(float(score[j]), 4)}
+        return {"lives": 0, "windows": 0, "of": len(cands), "best": round(float(score.max()), 4)}
+    pick = [c for c, s_ in zip(cands, score, strict=True) if s_ >= np.quantile(score, top)]
     for _, i, lo, hi, pr in pick:
         nw = keep_windows(rp, i, lo, hi, pr, memory / f"k{k:05d}.npz", back, after)
         if nw:
             k, lives, wins = k + 1, lives + 1, wins + nw
-    out = {"lives": lives, "windows": wins, "of": len(cands), "picked": [[c[0], c[1], c[4]] for c in pick]}
-    return out | ({"best": round(float(score.max()), 4)} if best else {})
+    return {"lives": lives, "windows": wins, "of": len(cands), "picked": [[c[0], c[1], c[4]] for c in pick]}
 
 
 class Thinker:
@@ -1232,7 +1240,7 @@ def main():
             if a.pay == "records" and a.relabel_from:
                 rep["relabel_from"] = relabel_from(agent.replay, a.relabel_from, shuffle=bool(a.judged_shuffle), seed=a.seed, cands=cands)
                 if a.mem_share > 0:
-                    rep["memory_seed"] = seed_memory(agent.replay, cands, run / "memory", a.mem_top, bool(a.judged_shuffle), a.seed, a.mem_back, a.mem_after, best=bool(a.mem_best))
+                    rep["memory_seed"] = seed_memory(agent.replay, cands, run / "memory", a.mem_top, bool(a.judged_shuffle), a.seed, a.mem_back, a.mem_after, best=bool(a.mem_best), min_w=a.mem_min)
                     seed_best = rep["memory_seed"].get("best")
             print(json.dumps({"repay": rep}), flush=True)
             open(run / "repay.json", "w").write(json.dumps(rep))
