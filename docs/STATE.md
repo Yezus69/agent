@@ -1,4 +1,4 @@
-# State (core, 2026-10-31 16:30): START HERE - this file, then result rows R280-R293
+# State (core, 2026-10-31 17:20): START HERE - this file, then result rows R280-R295
 
 - **Owner 10-31 13:00: complete the hurt sense, add a danger sense, prove they work and improve play by reading the weights; no
   hour run until the complete system has no gaping holes.** Done this session except the last clause: pain is sensed and learned
@@ -30,8 +30,14 @@
 - **A lead (R293, owner's go):** counting each pain more in the 1-s credit only (--pain-c; replay, critic, danger head and
   self-imitation unchanged). 4 times fades like 1 time (the card's primary, VN). 10 times, read beside it, held through 2,000 offline
   updates: decisions before real hits -0.19 vs calm (interval -0.24 to -0.15), beyond its shuffled twin at 1,000-2,000 updates (-0.13
-  at 2,000) and beyond no pain, presses 0.40 (no pain 0.41), route alignment 0.18 (0.16). Found in a read-beside arm, so confirm it
-  before relying on it - next (owner's call): the live 15-minute trace with --pain-c 10 against no pain, frozen reads of hits and deaths.
+  at 2,000) and beyond no pain, presses 0.40 (no pain 0.41), route alignment 0.18 (0.16). Found in a read-beside arm.
+- **Live, pain makes play worse (R294, R295 correction; R289 the same way):** with --pain-c 10, 15 live minutes, everything clean (live
+  sense 88/88 percent, surgery verifies, no runaway), but frozen play on seeds 9001-9004 (192 lives per arm): deaths 82 with pain vs 57
+  without (every seed), health lost 1.02 vs 0.81 units per body-minute (every seed), course 184 vs 178. Training-time loss was higher
+  with pain from the first 5 minutes, before the decision credit was on, in both live runs - so the harm likely enters through pain in
+  the replay's rewards (critic, self-imitation, reward head), not the 1-s credit. **Pain stays out of any long run.** Next candidates
+  (owner's call): pain kept out of the rewards and read only by the 1-s credit and the danger head (tests the path in live play), or
+  an offline diagnosis of what pain in the critic's returns does to self-imitation, or the hour run without pain.
 
 ## Before (10-31 morning, R267-R274)
 
