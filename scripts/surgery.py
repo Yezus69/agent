@@ -305,9 +305,10 @@ def activations(ag, x, a, f):
     return layers, rssm
 
 
-def ac_terms(ag, feat, gfeat, gm, real):
+def ac_terms(ag, feat, gfeat, gm, real, trust=None):
     gam, D, dev = ag.gamma, ag.rssm.deter, ag.dev
     f0, g, m = feat.flatten(0, 1), gfeat.flatten(0, 1), gm.flatten()
+    tw = (torch.ones(f0.shape[0], device=dev) if trust is None else trust.to(dev).float())[None]
     with torch.no_grad(), ag.amp():
         h, z = f0[:, :D], f0[:, D:]
         hs, zs, acts = [h], [z], []
@@ -343,10 +344,10 @@ def ac_terms(ag, feat, gfeat, gm, real):
     out = {}
     with ag.amp():
         lp, ent = logp_ent(ag.actor(feats[:-1], G[:-1], Mk[:-1]), acts)
-        out["actor_ext"] = -(w * lp * advs[0]).mean()
-        out["actor_int"] = -(w * lp * ag.beta * advs[1]).mean()
-        out["actor_goal"] = -(w * lp * Mk[:-1] * advs[2]).mean()
-        out["actor_ent"] = -(w * ag.eta * ent).mean()
+        out["actor_ext"] = -(w * tw * lp * advs[0]).mean()
+        out["actor_int"] = -(w * tw * lp * ag.beta * advs[1]).mean()
+        out["actor_goal"] = -(w * tw * lp * Mk[:-1] * advs[2]).mean()
+        out["actor_ent"] = -(w * tw * ag.eta * ent).mean()
         fe, Gr, ok, okA, did, vs = real
         okS = ok[:, :-1] & okA
         wt = ((Gr[:, :-1] - vs[:, :-1]).clamp(0.0, 2.0) * (Gr[:, :-1] > 0) * okS).detach()
@@ -356,8 +357,8 @@ def ac_terms(ag, feat, gfeat, gm, real):
         cl = ag.critic(feats[:-1], G[:-1], Mk[:-1]).float()
         for k, nm in enumerate(("ext", "int", "goal")):
             c = cl[..., k * BINS:(k + 1) * BINS]
-            out[f"critic_{nm}_ret"] = (w * ag.twohot.loss(c, rets[k])).mean()
-            out[f"critic_{nm}_slow"] = (w * ag.twohot.loss(c, slow[k][:-1])).mean()
+            out[f"critic_{nm}_ret"] = (w * tw * ag.twohot.loss(c, rets[k])).mean()
+            out[f"critic_{nm}_slow"] = (w * tw * ag.twohot.loss(c, slow[k][:-1])).mean()
         if ag.mc and ok.any():
             cr = ag.critic(fe, torch.zeros_like(fe), torch.zeros(fe.shape[:-1], device=dev)).float()[..., :BINS]
             out["critic_mc"] = ag.mc * ag.twohot.loss(cr[ok], Gr[ok]).mean()
@@ -369,7 +370,7 @@ def ac_terms(ag, feat, gfeat, gm, real):
              "ret_ext": sig(float(rets[0].mean())), "outcome_imag_mean": sig(float(slow[0].mean())), "outcome_change_over_horizon_abs": sig(float((slow[0][-1] - slow[0][0]).abs().mean())),
              "ent": sig(float(ent.detach().mean())), "ent_max": sig(float(np.log(STICK) + 7 * np.log(2))), "goal_d_start": sig(float(d[0][gmask].mean())) if gmask.any() else None,
              "goal_d_end": sig(float(d[-1][gmask].mean())) if gmask.any() else None, "sil_pos": sig(float((wt > 0).sum() / okS.sum().clamp(min=1))), "sil_w": sig(float(wt.sum() / okS.sum().clamp(min=1))),
-             "G_rows": int(ok.sum()), "int_m": sig(float(int_m))}
+             "G_rows": int(ok.sum()), "int_m": sig(float(int_m)), "trust_mean": sig(float(tw.mean())), "trust_zero": sig(float((tw <= 0).float().mean()))}
     return out, stats
 
 
@@ -486,7 +487,7 @@ def gradients(ag, batch, opt, pl, seed):
         v_slow = ag.values(ag.slow, feat, torch.zeros_like(feat), torch.zeros(B, T, device=dev))[0].float()
     okA = ~Fl[:, 1:]
     okA[:, :BURN] = False
-    t_ac, stats = ac_terms(ag, feat, gfeat, gm, (feat, torch.nan_to_num(Gt), okG, okA & fresh, did, v_slow))
+    t_ac, stats = ac_terms(ag, feat, gfeat, gm, (feat, torch.nan_to_num(Gt), okG, okA & fresh, did, v_slow), trust=ag.imagined(batch, T))
     terms |= t_ac
     jb = None
     if pl is not None:

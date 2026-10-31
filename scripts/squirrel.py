@@ -149,11 +149,12 @@ class Frames:
 
 
 class Progress:
-    def __init__(self, run, agent, n, note=0.1, alpha=0.9, theta=0.5, median=0, cost=0.0):
-        self.run, self.ag, self.n, self.note, self.alpha, self.theta, self.median, self.cost = Path(run), agent, n, note, alpha, theta, median, cost
+    def __init__(self, run, agent, n, note=0.1, alpha=0.9, theta=0.5, median=0, cost=0.0, records=False):
+        self.run, self.ag, self.n, self.note, self.alpha, self.theta, self.median, self.cost, self.records = Path(run), agent, n, note, alpha, theta, median, cost, bool(records)
         self.sm, self.ref = np.full(n, np.nan, np.float32), np.full(n, np.nan, np.float32)
         self.ring, self.pos = np.full((max(median, 1), n), np.nan, np.float32), np.zeros(n, int)
         self.life, self.start, self.lid = np.zeros(n, np.float32), np.zeros(n, int), np.zeros(n, int)
+        self.began, self.spans = {(i, 0): "restart" for i in range(n)}, {}
         self.lastf, self.rows, self.old = None, [], None
         self.acc = self.fresh()
         (self.run / "progress").mkdir(parents=True, exist_ok=True)
@@ -169,15 +170,20 @@ class Progress:
 
     def end(self, i, t, why, forfeit=0.0):
         with open(self.run / "lives.jsonl", "a") as fh:
-            fh.write(json.dumps({"body": int(i), "start": int(self.start[i]), "end": int(t), "why": why, "paid": round(float(self.life[i]), 4), "forfeit": round(forfeit, 4)}) + "\n")
+            fh.write(json.dumps({"body": int(i), "start": int(self.start[i]), "end": int(t), "why": why, "paid": round(float(self.life[i]), 4), "forfeit": round(forfeit, 4),
+                                 "began": self.began.get((int(i), int(self.lid[i])), "restart")}) + "\n")
         self.acc["lives_ended"] += 1
         self.acc["life_paid_max"] = max(self.acc["life_paid_max"], float(self.life[i]))
-        self.life[i], self.sm[i], self.ref[i], self.start[i] = 0.0, np.nan, np.nan, t
+        keep = self.records and why == "death"
+        self.spans[(int(i), int(self.lid[i]))] = (int(self.start[i]), int(t))
+        self.life[i], self.sm[i], self.start[i] = 0.0, np.nan, t
+        self.ref[i] = self.ref[i] if keep else np.nan
         self.ring[:, i], self.pos[i] = np.nan, 0
         self.lid[i] += 1
+        self.began[(int(i), int(self.lid[i]))] = why
 
     def death(self, row, i, t):
-        v = -max(float(self.life[i]), 0.0) - self.cost
+        v = -self.cost if self.records else -max(float(self.life[i]), 0.0) - self.cost
         ok = self.ag.replay.reward(row, i, v, death=True) if self.ag.learn else True
         self.acc["forfeit"] += v
         self.acc["late"] += int(not ok)
@@ -201,7 +207,7 @@ class Progress:
         ok = lit & np.isfinite(lv)
         self.ref = np.where(ok & np.isnan(self.ref), lv, self.ref).astype(np.float32)
         gap = lv - self.ref
-        d = np.where(ok & (np.abs(gap) >= self.theta), gap, 0.0).astype(np.float32)
+        d = np.where(ok & ((gap >= self.theta) if self.records else (np.abs(gap) >= self.theta)), gap, 0.0).astype(np.float32)
         self.ref = np.where(d != 0, lv, self.ref).astype(np.float32)
         self.lastf = f.clone() if self.lastf is None else torch.where(torch.as_tensor(lit, device=f.device)[:, None], f, self.lastf)
         self.life += d
@@ -263,9 +269,142 @@ def repay(rp, median, theta, cost, note=0.1):
     return {k_: round(v, 3) if isinstance(v, float) else v for k_, v in out.items()}
 
 
+def repay_records(rp, theta, cost, note=0.1):
+    lo, t = max(0, rp.t - rp.c), rp.t
+    k = np.arange(lo, t) % rp.c
+    r, f, dead = rp.r[k].copy(), rp.f[k].copy(), rp.dead[k].copy()
+    rp.clear_rewards()
+    n = rp.n
+    lvl, top = np.zeros(n), np.zeros(n)
+    out = {"rows": len(k), "writes": 0, "deaths": 0, "paid": 0.0, "old_paid_pos": float(r[(r > 0) & ~dead].sum()), "old_paid_neg": float(r[(r < 0) & ~dead].sum())}
+    for j in range(len(k)):
+        new = f[j] | (j == 0) | dead[j]
+        lvl[new], top[new] = 0.0, 0.0
+        for i in np.flatnonzero(dead[j]):
+            rp.reward(lo + j, int(i), -cost, death=True)
+            out["deaths"] += 1
+        on = ~dead[j]
+        lvl[on] += r[j, on]
+        for i in np.flatnonzero(on & (lvl - top >= theta)):
+            rp.reward(lo + j, int(i), float(lvl[i] - top[i]), death=False, note=note)
+            out["writes"] += 1
+            out["paid"] += float(lvl[i] - top[i])
+            top[i] = lvl[i]
+    return {k_: round(v, 3) if isinstance(v, float) else v for k_, v in out.items()}
+
+
+def review_ticks(born, end, frames=96):
+    ks = list(range(born, end + 1, 10))
+    return [ks[s] for s in sorted(set(np.linspace(0, len(ks) - 1, min(frames, len(ks))).round().astype(int).tolist()))]
+
+
+def relabel(rp, i, lo, hi, rows, vals, theta=0.1, scale=5.0, note=0.1):
+    if not (max(0, rp.t - rp.c) <= lo and hi < rp.t) or len(vals) < 3:
+        return None
+    s = np.arange(lo, hi + 1)
+    sl = s % rp.c
+    old = rp.r[sl, i].copy()
+    dead = rp.dead[sl, i].copy()
+    for j in np.flatnonzero((old != 0) & ~dead):
+        rp.reward(int(s[j]), i, -float(old[j]), death=False, note=np.inf)
+    v = np.asarray(vals, np.float64)
+    sm = np.convolve(np.pad(v, 1, mode="edge"), np.ones(3) / 3, mode="valid")
+    top, paid, writes = sm[0], 0.0, 0
+    for k in range(1, len(sm)):
+        g = (sm[k] - top) / scale
+        if g >= theta:
+            row = int(rows[k])
+            if lo <= row <= hi and not rp.dead[row % rp.c, i]:
+                rp.reward(row, i, float(g), death=False, note=note)
+                paid, writes = paid + g, writes + 1
+            top = sm[k]
+    return {"old": round(float(old[(old != 0) & ~dead].sum()), 4), "new": round(paid, 4), "writes": writes, "peak": round(float(sm.max()), 2), "peak_k": int(np.argmax(sm))}
+
+
+def keep_windows(rp, i, lo, hi, peak_row, out, back=400, after=40, T=64):
+    a, b = max(lo, peak_row - back), min(peak_row + after, hi, rp.t - 1)
+    d = np.flatnonzero(rp.dead[np.arange(peak_row, b + 1) % rp.c, i])
+    b = peak_row + int(d[0]) if len(d) else b
+    if b - a + 1 < T or not (max(0, rp.t - rp.c) <= a):
+        return 0
+    starts = list(range(b - T + 1, a - 1, -T))[::-1]
+    ws = []
+    for s0 in starts:
+        k = np.arange(s0, s0 + T) % rp.c
+        ws.append((rp.x[k, i].copy(), rp.a[k, i].copy(), rp.r[k, i].copy(), rp.f[k, i].copy(), rp.G[k, i].copy(), rp.h[k, i].copy()))
+    tmp = out.with_name("t" + out.name[1:])
+    np.savez(tmp, **{key: np.stack([w[j] for w in ws]) for j, key in enumerate(("x", "a", "r", "f", "G", "h"))})
+    os.replace(tmp, out)
+    return len(ws)
+
+
+def relabel_from(rp, path, shuffle=False, seed=0, theta=0.1, cands=None):
+    out = {"reviews": 0, "relabelled": 0, "skipped_after_death": 0, "outside": 0, "no_life": 0, "old": 0.0, "new": 0.0}
+    lives, prev = {}, {}
+    for x in open(Path(path).with_name("lives.jsonl")):
+        if x.strip():
+            L = json.loads(x)
+            lives.setdefault(L["body"], []).append(L)
+    for b, ls in lives.items():
+        ls.sort(key=lambda L: L["start"])
+        for j, L in enumerate(ls):
+            prev[(b, L["start"])] = ls[j - 1]["why"] if j else "restart"
+    for x in open(path):
+        p = json.loads(x)
+        if p.get("kind") != "review" or not p.get("progress"):
+            continue
+        out["reviews"] += 1
+        kk = review_ticks(p["born"], p["end"], p.get("frames", 96))
+        vals = np.array(p["progress"], float)
+        if len(vals) != len(kk):
+            continue
+        if shuffle:
+            vals = np.random.default_rng([seed, out["reviews"]]).permutation(vals)
+        off, i = p["row_off"], p["body"]
+        L = next((L for L in lives.get(i, []) if p["born"] - 10 <= L["start"] <= p["born"]), None)
+        if L is None:
+            out["no_life"] += 1
+            continue
+        lo, hi = L["start"] + off, L["end"] + off - 1
+        if not (max(0, rp.t - rp.c) <= lo and hi < rp.t):
+            out["outside"] += 1
+            continue
+        if prev[(i, L["start"])] != "restart":
+            out["skipped_after_death"] += 1
+            continue
+        res = relabel(rp, i, lo, hi, [k + off for k in kk], vals, theta)
+        if res:
+            out["relabelled"] += 1
+            out["old"] += res["old"]
+            out["new"] += res["new"]
+            if cands is not None:
+                cands.append((res["peak"], i, lo, hi, kk[res["peak_k"]] + off))
+    return {k_: round(v, 3) if isinstance(v, float) else v for k_, v in out.items()}
+
+
+def seed_memory(rp, cands, memory, top=0.9, shuffle=False, seed=0, back=400, after=40):
+    memory.mkdir(parents=True, exist_ok=True)
+    if not cands:
+        return {"lives": 0, "windows": 0}
+    rng = np.random.default_rng([seed, 37])
+    score = rng.random(len(cands)) if shuffle else np.array([c[0] for c in cands])
+    pick = [c for c, s_ in zip(cands, score, strict=True) if s_ >= np.quantile(score, top)]
+    k, lives, wins = 1 + max([int(q.stem[1:]) for q in memory.glob("k*.npz")], default=0), 0, 0
+    for _, i, lo, hi, pr in pick:
+        nw = keep_windows(rp, i, lo, hi, pr, memory / f"k{k:05d}.npz", back, after)
+        if nw:
+            k, lives, wins = k + 1, lives + 1, wins + nw
+    return {"lives": lives, "windows": wins, "of": len(cands)}
+
+
 class Thinker:
-    def __init__(self, run, agent, n, every, k, s2, text, seed=0, keep=420, lo=30, hi=300, prog=None, review=0, brief="", star="", rubric=None, frames=96, margin=5.0, per=64, fine=True, anchors=24, top=0):
+    def __init__(self, run, agent, n, every, k, s2, text, seed=0, keep=420, lo=30, hi=300, prog=None, review=0, brief="", star="", rubric=None, frames=96, margin=5.0, per=64, fine=True, anchors=24, top=0,
+                 relabel=False, memory=None, mem_top=0.9, mem_back=400, mem_after=40, shuffle=False):
         self.run, self.ag, self.n, self.every, self.k, self.s2, self.text, self.top = Path(run), agent, n, every, k, s2, text, top
+        self.relabel, self.memory, self.mem_top, self.mem_back, self.mem_after, self.shuffle = bool(relabel), (Path(memory) if memory else None), mem_top, mem_back, mem_after, bool(shuffle)
+        if self.memory is not None:
+            self.memory.mkdir(parents=True, exist_ok=True)
+        self.rng_sh, self.peaks, self.mchunk = np.random.default_rng([seed, 31]), [], 1 + max([int(p.stem[1:]) for p in Path(memory).glob("k*.npz")], default=0) if memory else 0
         for d in ("judged", "judge_sheets"):
             (self.run / d).mkdir(parents=True, exist_ok=True)
         self.rng, self.keep, self.lo, self.hi, self.prog = np.random.default_rng([seed, 7]), keep, lo, hi, prog
@@ -273,7 +412,7 @@ class Thinker:
         self.ring, self.paid, self.lit, self.lid, self.val, self.sum = {}, {}, {}, {}, {}, np.zeros(n, np.float32)
         self.cur, self.born, self.queue = np.full(n, -1), np.zeros(n, int), []
         self.t_next, self.pending, self.chunk = time.time() + every, [], 1 + max([int(p.stem[1:]) for p in (self.run / "judged").glob("c*.npz")], default=0)
-        self.stats = {"rounds": 0, "asked": 0, "answered": 0, "kept": 0}
+        self.stats = {"rounds": 0, "asked": 0, "answered": 0, "kept": 0, "relabelled": 0, "relabel_old": 0.0, "relabel_new": 0.0, "after_death": 0, "memory_lives": 0, "memory_windows": 0}
 
     def tick(self, t, frames, d, dark):
         self.sum += d
@@ -356,6 +495,9 @@ class Thinker:
                     ans = p.pop("fut").result() or {}
                     got = {int(f["n"]): float(f["progress"]) for f in ans.get("frames", []) if isinstance(f, dict) and "n" in f and "progress" in f}
                     ks = [(k, got[n + 1]) for n, k in enumerate(p["ticks"]) if n + 1 in got]
+                    rel, nw = self.hindsight(p, ks, rp), 0
+                    if rel is not None and rel.get("memory"):
+                        nw = rel["memory"]
                     idx = set(np.linspace(0, len(ks) - 1, min(self.anchors, len(ks))).round().astype(int).tolist()) if ks else set()
                     if self.top:
                         idx |= set([int(j) for j in np.argsort([-v for _, v in ks], kind="stable") if int(j) not in idx][:self.top])
@@ -375,7 +517,7 @@ class Thinker:
                         self.chunk += 1
                         self.stats["kept"] += kept
                     fh.write(json.dumps({k: v for k, v in p.items() if k != "ticks"} | {"frames": len(p["ticks"]), "answered": len(got), "pairs": kept,
-                                                                                         "progress": [round(v, 1) for _, v in ks]}) + "\n")
+                                                                                         "progress": [round(v, 1) for _, v in ks], "relabel": rel, "memory": nw}) + "\n")
                     self.stats["answered"] += bool(got)
                     continue
                 ans = p.pop("fut").result()
@@ -399,6 +541,36 @@ class Thinker:
             os.replace(tmp, self.run / "judged" / f"c{self.chunk:04d}.npz")
             self.chunk += 1
             self.stats["kept"] += len(rows["y"])
+
+    def hindsight(self, p, ks, rp):
+        if not self.relabel or len(ks) < 3 or self.prog is None:
+            return None
+        if self.prog.began.get((int(p["body"]), int(p["life"])), "restart") != "restart":
+            self.stats["after_death"] += 1
+            return {"skipped": "after_death"}
+        vals = np.array([v for _, v in ks], float)
+        if self.shuffle:
+            vals = self.rng_sh.permutation(vals)
+        off, i = p["row_off"], int(p["body"])
+        s0, s1 = self.prog.spans.get((i, int(p["life"])), (p["born"], p["end"] + 1))
+        lo, hi = s0 + off, s1 + off - 1
+        res = relabel(rp, i, lo, hi, [k + off for k, _ in ks], vals)
+        if res is None:
+            return {"skipped": "outside"}
+        self.stats["relabelled"] += 1
+        self.stats["relabel_old"] += res["old"]
+        self.stats["relabel_new"] += res["new"]
+        if self.memory is not None:
+            score = float(self.rng_sh.random()) if self.shuffle else res["peak"]
+            self.peaks = (self.peaks + [score])[-100:]
+            if len(self.peaks) >= 20 and score >= np.quantile(self.peaks, self.mem_top):
+                nw = keep_windows(rp, i, lo, hi, ks[res["peak_k"]][0] + off, self.memory / f"k{self.mchunk:05d}.npz", self.mem_back, self.mem_after)
+                if nw:
+                    self.mchunk += 1
+                    self.stats["memory_lives"] += 1
+                    self.stats["memory_windows"] += nw
+                res["memory"] = nw
+        return res
 
     def step(self, t, off):
         if self.pending and all(p["fut"].done() for p in self.pending):
@@ -590,6 +762,13 @@ def stores_of(a):
     return [s for s in a.stores.split(",") if s] or [str(Path("/home/yezus/agent") / x["store"]) for x in json.load(open(CLEAN))["clean"]]
 
 
+def wire(agent, a, run):
+    from couch.agent.squirrel import Keep
+    agent.keep_share, agent.keep_min = float(a.mem_share), int(a.mem_min)
+    if a.mem_share > 0:
+        agent.keep = Keep(Path(run) / "memory", cap=a.mem_cap)
+
+
 def publish(agent, run):
     tmp = Path(run) / "pub.tmp"
     torch.save({"model": agent.state_dict(), "updates": agent.updates, "online": agent.online, "goal_f": agent.goal_f.cpu()}, tmp)
@@ -604,6 +783,7 @@ def learner(cfg, src, arrays):
     torch.cuda.set_device(dev)
     run = Path(a.run)
     agent = load(src, a.envs, dev, learn=True, replay=False, arrays=arrays, **knobs(a))
+    wire(agent, a, run)
     if a.old > 0:
         agent.stores = Stores(stores_of(a), Path(a.labels or run.parent / "labels"), log=lambda s: open(run / "stores.jsonl", "a").write(s + "\n"), focus=a.focus, blind=bool(a.shuffle), seed=a.seed)
         if agent.shuffle:
@@ -932,6 +1112,15 @@ def main():
     ap.add_argument("--ps-median", type=int, default=0, help="ticks: the paid level is the median of the smoothed sense over this many lit ticks, so a view must last about half of them to move it; its change is paid up and down in steps of at least --ps-theta, summing to the life's net change; 0 = the smoothed sense itself (R226)")
     ap.add_argument("--death-cost", type=float, default=0.0, help="a sensed death writes minus the life's paid progress minus this")
     ap.add_argument("--repay", type=int, default=0, help="1: when starting from another run's replay, rewrite its rewards under --ps-median, --ps-theta and --death-cost from its own stored payments (within a life their running sum is the paid sense level) instead of keeping or clearing them")
+    ap.add_argument("--pay", default="median", choices=("median", "records"), help="records: pay only new highs of the paid level within a session (game restart to game restart; deaths keep the high), max(0, level - session high) in steps of at least --ps-theta, and a death costs --death-cost alone (no forfeit of the life's pay); median: the level's changes up and down (R232)")
+    ap.add_argument("--relabel", type=int, default=0, help="with --pay records and review mode: when the thinker's review of a life that began at a game restart comes back, its progress payments are rewritten as records on the thinker's own ratings (3-frame smoothed, / 5) and its exact returns recomputed")
+    ap.add_argument("--relabel-from", default="", help="with --repay 1 and --pay records: also relabel the loaded replay's reviewed lives from this judge.jsonl (its row_off must match the replay)")
+    ap.add_argument("--mem-share", type=float, default=0.0, help="the frontier memory: share of each learner batch drawn from protected 64-tick windows of the lives whose thinker-rated peak is in the top --mem-top of recent reviews (the 40 s up to the peak), kept beyond the replay's eviction; these windows train the world model, the critic's exact returns and self-imitation, never imagination; 0 = off")
+    ap.add_argument("--mem-min", type=int, default=16, help="windows the memory must hold before it is mixed into batches")
+    ap.add_argument("--mem-cap", type=int, default=1024)
+    ap.add_argument("--mem-top", type=float, default=0.9, help="a reviewed life enters the memory when its peak rating is at least this quantile of the last 100 relabelled reviews' peaks (the control: a random tenth)")
+    ap.add_argument("--mem-back", type=int, default=400, help="ticks before the peak copied into the memory")
+    ap.add_argument("--mem-after", type=int, default=40)
     ap.add_argument("--judge-model", default="gpt-6.1-terra")
     ap.add_argument("--judge-effort", default="medium")
     ap.add_argument("--judge-cap", type=int, default=80)
@@ -951,6 +1140,8 @@ def main():
     if split and (a.offline or a.init or a.goals):
         raise SystemExit("--learn-device runs live learning only (no --offline, --init or --goals)")
     agent = load(src, a.envs, dev, learn=not a.frozen, replay=bool(a.load_replay), **knobs(a))
+    if not a.frozen:
+        wire(agent, a, run)
     if a.init and not src:
         sd = torch.load(a.init, map_location=dev, weights_only=False)["model"]
         own_sd = agent.state_dict()
@@ -961,6 +1152,7 @@ def main():
             agent.fresh_heads(a.seed)
         print(json.dumps({"init": a.init, "loaded": len(keep), "skipped": sorted(set(own_sd) - set(keep))[:40], "fresh_heads": a.fresh_heads}), flush=True)
     prog = thinker = s2 = None
+    cands = []
     if a.progress and not a.frozen:
         jd = run / "judged"
         jd.mkdir(parents=True, exist_ok=True)
@@ -971,7 +1163,11 @@ def main():
         if a.clear_rewards and agent.replay is not None and src != str(own):
             agent.replay.clear_rewards()
         if a.repay and agent.replay is not None and src != str(own):
-            rep = repay(agent.replay, a.ps_median, a.ps_theta, a.death_cost, a.note)
+            rep = repay(agent.replay, a.ps_median, a.ps_theta, a.death_cost, a.note) if a.pay != "records" else repay_records(agent.replay, a.ps_theta, a.death_cost, a.note)
+            if a.pay == "records" and a.relabel_from:
+                rep["relabel_from"] = relabel_from(agent.replay, a.relabel_from, shuffle=bool(a.judged_shuffle), seed=a.seed, cands=cands)
+                if a.mem_share > 0:
+                    rep["memory_seed"] = seed_memory(agent.replay, cands, run / "memory", a.mem_top, bool(a.judged_shuffle), a.seed, a.mem_back, a.mem_after)
             print(json.dumps({"repay": rep}), flush=True)
             open(run / "repay.json", "w").write(json.dumps(rep))
         if a.ps_pre and src != str(own):
@@ -984,7 +1180,7 @@ def main():
             del jp
             agent.save(run / "ps0.pt")
             src = str(run / "ps0.pt")
-        prog = Progress(run, agent, a.envs, note=a.note, alpha=a.ps_alpha, theta=a.ps_theta, median=a.ps_median, cost=a.death_cost)
+        prog = Progress(run, agent, a.envs, note=a.note, alpha=a.ps_alpha, theta=a.ps_theta, median=a.ps_median, cost=a.death_cost, records=a.pay == "records")
     json.dump(vars(a) | {"source": src, "params": sum(p.numel() for p in agent.parameters()), "steps0": agent.steps, "updates0": agent.updates}, open(run / "config.json", "a"), indent=1)
     if not a.frozen and not split and (a.offline or a.old > 0):
         agent.stores = Stores(stores_of(a), Path(a.labels or run.parent / "labels"), log=lambda s: (print(s, flush=True), open(run / "stores.jsonl", "a").write(s + "\n")), focus=a.focus,
@@ -1038,7 +1234,9 @@ def main():
                 rubric = json.load(open(rp_))["milestones"]
                 thinker = Thinker(run, agent, a.envs, a.judge_every, a.judge_pairs, s2, "", seed=a.seed, keep=a.judge_keep, prog=prog, review=a.judge_review, brief=brief,
                                   star=a.judge_star, rubric=rubric, frames=a.judge_frames, margin=a.judge_margin, per=a.judge_per, fine=bool(a.judge_fine), anchors=a.judge_anchors,
-                                  top=a.judge_top)
+                                  top=a.judge_top, relabel=bool(a.relabel) and a.pay == "records", memory=(run / "memory") if a.mem_share > 0 else None, mem_top=a.mem_top,
+                                  mem_back=a.mem_back, mem_after=a.mem_after, shuffle=bool(a.judged_shuffle))
+                thinker.peaks = [float(c[0]) if not a.judged_shuffle else float(thinker.rng_sh.random()) for c in cands][-100:]
             else:
                 s2 = S2(model=a.judge_model, effort=a.judge_effort, log=run / "s2.jsonl", max_weekly=a.judge_cap)
                 thinker = Thinker(run, agent, a.envs, a.judge_every, a.judge_pairs, s2, prompt(brief, a.judge_star, 3), seed=a.seed, prog=prog)
