@@ -1,17 +1,19 @@
 # State (core, 2026-10-31 02:40): START HERE - this file, then lab/cards/Q4-C2.md and lab/proposals/2026-10-30-C2-frontier-labels.md
 
-- **Now: Q4-C2 is launch-ready and waits only for the owner's go** (`scripts/lab.py launch lab/cards/Q4-C2.md` passes its dry run
-  at 3c8c524e+; 4 h, Codex 8 percent, about 150 GB of the 256 GB free). It needs his decision because Q4's text names a different
-  C2 (course-part reviews); also his call: count real spiral climbs (scripts/frontier.py) as its primary instead of "above 1,600",
-  which counts crevice-ledge sits (both of the frozen copy's 2 of 192).
-- **Why C2, after the night's three nulls.** The frontier is rare climbs that the thinker rates highest and the agent's own sense
+- **Now (owner 10-31 morning): no 4-hour run without small-scale proof that more experience improves play; C2 is queued.** He
+  rejects R257's reading: "The thinker can steer frame by frame ... you didnt even allowed it to succeed" - and the record backs
+  him: R085 (PP, 10-27) - a 10 Hz pointer head trained on Terra's own points raised frozen target completion 15 -> 32 -> 40
+  percent over training (shuffled twin 11) and moat exits 71 -> 124 per hour (twin 30); stopped before its thinker-off read and
+  never aimed at the mountain (code kept: couch/agent/point.py, scripts/pointtrace.py, bodyread.py). Proposed to him, waiting.
+- **The C2 case (queued).** The frontier is rare climbs that the thinker rates highest and the agent's own sense
   ranks below the safe hillside: Terra trail 49 / mountain 50 vs hillside 37 / white slope 35; the final sense 2.7 / 2.6 vs 3.4 /
   3.0 (review anchors, telemetry for evaluation only; the same as the C2 proposal's 10-30 diagnosis). Learning paid by that sense has
   no reason to keep a climb. The alternatives failed tonight:
   - **R256** generic practice adds no supply: no family or parameter range beat the habit (path 0.52 vs 0.43 percent pooled; the
     run-up family 3 of 131 is the only weak lead).
-  - **R257** the thinker cannot steer per frame: its "next" leaves the hillside plateau in 20 percent (bar 75), its route graph
-    loops, its places agree 58 percent between two reviews of the same frames; asking for next leaves the hillside rated highest.
+  - **R257 (scoped down 10-31 morning)** place-name "next" labels from whole-life sheets (one 256x192 tile per 3.75 s, merged
+    through a 49-place name table, scored on a region rule that lumped the upper field with the dead end) did not form a usable
+    channel. A thin probe of a different label - it does not test whether Terra can steer (the R228 mistake again).
   - **R258** the one checkpoint that climbed (u145915, 2 of 48) does not hold it: 0 of 192 on new seeds, neighbours 0. Both climbs
     were its own running (body 6 ran up the white slope in the walking state at 105 u/tick, full health; body 12 walked a ramp from
     the trench) - real climbs are rare events of this play, 2 in 1,632 frozen C1 lives, and Terra rates them highest when it sees them.
@@ -35,7 +37,7 @@
     From slope starts: path entries 35/6,418 vs 27/6,382 (p 0.19), stays of 3 s 2 vs 7; the only real effect (+56 peak height
     in 5 s) is jump apexes and hops onto the ravine lift toward the upper field. Tuning on the sense added nothing over
     outcome-blind parameters: practice scored by the sense the habit was trained on cannot beat that habit.
-- **Dropped tonight:** the direction channel (R257 failed its first gate; G2/G3 not built). The practice engine stays in the tree,
+- **Dropped tonight:** the place-name direction channel as built (G2/G3 not built); steering by Terra's points is open (R085). The practice engine stays in the tree,
   off by default, as a supply tool if a later card needs one (the run-up lead).
 - **After C2:** if it moves climbs but lives still park on the hillside, the next lever is the reward rule - the death forfeit
   makes a dangerous frontier expensive to try (C2 proposal, point 9) - then F1's relabel/memory and the 10-31 handoff's holes.
