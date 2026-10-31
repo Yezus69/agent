@@ -51,6 +51,9 @@ BASE = ("You are an expert video-game analyst. You look carefully at every image
 DEV = "Review the recording you are given and answer with the requested JSON. Do not run commands and do not read or write files."
 REVIEW = {"type": "object", "properties": {"frames": {"type": "array", "items": {"type": "object", "properties": {"n": {"type": "integer"}, "place": {"type": "string"},
           "progress": {"type": "number"}}, "required": ["n", "place", "progress"], "additionalProperties": False}}}, "required": ["frames"], "additionalProperties": False}
+REVIEW_NEXT = {"type": "object", "properties": {"frames": {"type": "array", "items": {"type": "object", "properties": {"n": {"type": "integer"}, "place": {"type": "string"},
+               "next": {"type": "string"}, "progress": {"type": "number"}}, "required": ["n", "place", "next", "progress"], "additionalProperties": False}}}, "required": ["frames"],
+               "additionalProperties": False}
 RUBRIC = {"type": "object", "properties": {"milestones": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "looks": {"type": "string"}},
           "required": ["name", "looks"], "additionalProperties": False}}}, "required": ["milestones"], "additionalProperties": False}
 
@@ -67,7 +70,12 @@ FINE = (" Rate where Mario is, not what he did before: the same spot gets the sa
         "when Mario is at about the same spot. Use one decimal place.")
 
 
-def review_prompt(brief, star, k, secs, rubric=None, fine=False):
+AHEAD = (" For every frame also say where Mario should head next from there to get on toward that star: the next place on the way, one a player "
+         "could reach from there within about ten seconds, in a few words of your own. This is your advice as the player and can differ from where he "
+         "went in this recording. Name places the same way in \"place\" and \"next\", so that the same place gets the same words.")
+
+
+def review_prompt(brief, star, k, secs, rubric=None, fine=False, ahead=False):
     text = ("You are reviewing a recording of one life of an agent that is learning to play a video game from its own experience. What the game's "
             "manual and its own screens tell a player:\n" + brief + f"\nThe agent's current goal: on the star-select screen it saw when it last "
             f"entered a course, the star to go for was \"{star}\".\n"
@@ -80,7 +88,8 @@ def review_prompt(brief, star, k, secs, rubric=None, fine=False):
              "the game) to 100 (holding the star). The rating is about where Mario is on the way to the goal - not the camera angle, his health "
              "or his lives. Use the whole recording: what happens before and after a frame tells you where it is. Keep the scale the same for "
              "every recording, so that the same progress gets the same number in any life" + (", consistent with your milestones" if rubric else "") +
-             "." + (FINE if fine else "") + " Answer with JSON: {\"frames\": [{\"n\": <frame number>, \"place\": \"<a few words>\", \"progress\": <0-100>}, ...]}, one entry per "
+             "." + (FINE if fine else "") + (AHEAD if ahead else "") + " Answer with JSON: {\"frames\": [{\"n\": <frame number>, \"place\": \"<a few words>\", " +
+             ("\"next\": \"<a few words>\", " if ahead else "") + "\"progress\": <0-100>}, ...]}, one entry per "
              "frame, in order.")
     return text
 
