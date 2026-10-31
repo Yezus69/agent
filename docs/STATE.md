@@ -1,12 +1,15 @@
 # State (core, 2026-10-31 02:40): START HERE - this file, then lab/cards/Q4-C2.md and lab/proposals/2026-10-30-C2-frontier-labels.md
 
-- **Now (owner 10-31 morning): no 4-hour run without small-scale proof that more experience improves play; C2 is queued.** He
-  rejects R257's reading: "The thinker can steer frame by frame ... you didnt even allowed it to succeed" - and the record backs
-  him: R085 (PP, 10-27) - a 10 Hz pointer head trained on Terra's own points raised frozen target completion 15 -> 32 -> 40
-  percent over training (shuffled twin 11) and moat exits 71 -> 124 per hour (twin 30); stopped before its thinker-off read and
-  never aimed at the mountain. He rejected reviving it ("the pointer shit didnt work ... how ... is that going to get any star")
-  The game is played in real time by the body; the language model never makes actions ("at chain chomp at the post will it ...
-  wait for 4 sec to think when chomp is coming towards mario?"). Terra's knowledge reaches the body only through learning.
+- **Now: the agent is paid most for parking on the dead end (R259).** In C1 every hillside life netted +8.2 (783 lives, none died),
+  trail-start lives +6.0 (58; 17 percent died and the death rule took their pay), the one real climb -1.0 (it earned 8.4, died on
+  the trail, the rule took back 9.4). Terra rated that climb the best life in the course (58.8 vs hillside 38.4) and, inside a
+  life, its ratings rise up the trail (35.5 at the barred gate -> 47.5 on the mountain path); levels drift across reviews, so only
+  within-life rises carry it, and course-part reviews do not separate a brief trail-start touch from the hillside (R260).
+  **Proposed to the owner (waiting):** one part, the pay rule - pay Terra's own within-life rises (new highs only, F1's relabel and
+  records, traced R251) and charge a death -1.0 (D032), without forfeiting the life; then a run under an hour on dense per-life
+  numbers (trail-start reach, trail height, hillside time) against frozen and shuffled-rating controls, longer only if they rise.
+  Owner 10-31: the body plays in real time, the language model never makes actions; no long run without small-scale proof;
+  no pointer revival (R085 is the record of Terra steering a body); R257 was a thin probe.
 - **The C2 case (queued).** The frontier is rare climbs that the thinker rates highest and the agent's own sense
   ranks below the safe hillside: Terra trail 49 / mountain 50 vs hillside 37 / white slope 35; the final sense 2.7 / 2.6 vs 3.4 /
   3.0 (review anchors, telemetry for evaluation only; the same as the C2 proposal's 10-30 diagnosis). Learning paid by that sense has
