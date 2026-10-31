@@ -4,7 +4,7 @@ question: Q4
 kind: instrument
 author: claude-opus-5-5
 charter: f90421b48e25
-hypothesis: Q4-C1's system continued from q4_c1_learn with one part changed - the pay rule: records on the paid level within a session (only new highs; a death costs 1.0 and takes nothing back), and every reviewed life that began at a game restart paid on Terra's own ratings (relabel) with 20 reviews per round so nearly every such life is paid by Terra - runs end to end in both arms for 12 live minutes.
+hypothesis: Q4-C1's system continued from q4_c1_learn with one part changed - the pay rule, now records on the paid level within a session (only new highs; a death costs 1.0 and takes nothing back), and every reviewed life that began at a game restart paid on Terra's own ratings (relabel) with 20 reviews per round so nearly every such life is paid by Terra - runs end to end in both arms for 12 live minutes.
 falsifier: A crash, NaN losses, an idle learner or sense, a negative payment that is not a death, a death not written as exactly -1.0, no relabel written although restart-born reviews came back, the startup repay or relabel of C1's replay failing, reviews that fail or carry tool items, learner memory growing more than 2 GB per 10 minutes, or the D038 surgery failing at the first window or the end.
 primary: none - an instrument; read beside it the frozen reads' path-start reach and real spiral climbs (scripts/frontier.py), relabel counts per round, deaths per body-hour, and the surgery
 base_rate_source: R259
