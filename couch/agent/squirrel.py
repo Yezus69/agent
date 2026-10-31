@@ -1033,7 +1033,7 @@ class Squirrel(nn.Module):
                 "r_goal": float(r_goal.sum(0)[gm].mean()) if gm.any() else 0.0, "goal_d_start": float(d[0][gm].mean()) if gm.any() else 0.0,
                 "goal_d_end": float(d[-1][gm].mean()) if gm.any() else 0.0, "S_ext": float(S[0]), "S_int": float(S[1]), "S_goal": float(S[2]),
                 "g_actor": float(g_a), "g_critic": float(g_c), "sil": float(sil.detach()), "sil_pos": sil_pos, "sil_w": sil_w, "mc": float(mc.detach()),
-                "imagined_share": float(tw.mean())}
+                "memory_starts": float((tw <= 0).float().mean())}
 
     def train(self, budget=None):
         k = self.due() if budget is None else min(budget, self.due())
