@@ -58,4 +58,4 @@
 - Runs: Q4-pay runs/lab/Q4-pay/20261031-035531; Q4-up-trace runs/lab/Q4-up-trace/20261031-104827; Q4-pain-trace
   runs/lab/Q4-pain-trace/20261031-150137 (checkpoints, pain.jsonl, live_sense.json, watch/); offline cards runs/lab/Q4-pain-off*,
   Q4-danger-off; health labels and heads runs/lab/Q4-health, Q4-health2, Q4-health3; probe runs/lab/Q4-hurt-info (quarantined).
-- Codex weekly meter 57 (cap 80, D031). Disk about 925 GB free.
+- Codex weekly meter 57 (cap 80, D031). Disk 913 GB free.
