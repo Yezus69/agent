@@ -172,6 +172,7 @@ class Health(nn.Module):
     def __init__(self, units=8):
         super().__init__()
         self.units = units
+        self.register_buffer("gate", torch.zeros(()))
         self.net = nn.Sequential(nn.Conv2d(K, 32, 1), nn.SiLU(), nn.Conv2d(32, 32, 3, 1, 1), nn.SiLU(), nn.Flatten(), nn.Linear(GRID[0] * GRID[1] * 32, 128), nn.LayerNorm(128), nn.SiLU(),
                                  nn.Linear(128, units + 2))
 
@@ -181,19 +182,20 @@ class Health(nn.Module):
     @torch.no_grad()
     def read(self, x):
         p = self.forward(x).float().softmax(-1)
-        return p[..., :-1].argmax(-1), p[..., -1]
+        conf, lv = p[..., :-1].max(-1)
+        return torch.where((p[..., -1] < 0.5) & (conf >= self.gate), lv, torch.full_like(lv, -1))
 
 
 class Pain:
-    def __init__(self, n, hold=3, unknown=0.5):
-        self.hold, self.unknown = hold, unknown
+    def __init__(self, n, hold=3):
+        self.hold = hold
         self.ring, self.ref = np.full((hold, n), -1, np.int16), np.full(n, -1, np.int16)
 
-    def step(self, lv, unk, first, dark):
+    def step(self, lv, first, dark):
         first = np.asarray(first, bool)
         self.ring[:, first], self.ref[first] = -1, -1
         self.ring = np.roll(self.ring, 1, 0)
-        self.ring[0] = np.where(np.asarray(dark, bool) | (np.asarray(unk) >= self.unknown), -1, lv)
+        self.ring[0] = np.where(np.asarray(dark, bool), -1, lv)
         lvl = self.ring[0]
         stable = (self.ring == lvl).all(0) & (lvl >= 0)
         self.ref = np.where(stable & (self.ref < 0), lvl, self.ref).astype(np.int16)
@@ -684,8 +686,7 @@ class Squirrel(nn.Module):
             h = self.rssm.step(self.h * m, self.z * m, a)
             self.z = self.rssm.sample(self.rssm.post(h, self.enc(xt)))
             if self.health_ok:
-                lv, unk = self.health.read(xt)
-                self.sensed = (lv.cpu().numpy(), unk.cpu().numpy())
+                self.sensed = self.health.read(xt).cpu().numpy()
         self.h = h
         self.steps += 1
         return row

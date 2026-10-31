@@ -204,23 +204,28 @@ def fit(a):
             log.append(row)
             print(json.dumps(row), flush=True)
     head.eval()
-    meta |= log[-1]
+    with torch.no_grad():
+        pv = torch.cat([head(torch.as_tensor(xv[s:s + 1024], device=dev)).float().softmax(-1) for s in range(0, len(xv), 1024)]).cpu().numpy()
+    conf, lv, known = pv[:, :UNITS + 1].max(-1), pv[:, :UNITS + 1].argmax(-1), (pv[:, -1] < 0.5) & (yv <= UNITS)
+    gates = {}
+    for g in (0.0, 0.5, 0.7, 0.8, 0.9, 0.95, 0.99, 0.999):
+        m = known & (conf >= g)
+        gates[g] = (round(float((lv[m] == yv[m]).mean()), 4) if m.any() else None, round(float(m.sum() / max(known.sum(), 1)), 4))
+    head.gate.fill_(next((g for g, (acc, _) in gates.items() if acc is not None and acc >= a.gate_acc), 0.999))
+    meta |= log[-1] | {"gate": float(head.gate), "gate_table": {str(g): v for g, v in gates.items()}, "gate_acc": a.gate_acc}
     torch.save({"health": head.state_dict(), "meta": meta}, out / "health.pt")
     json.dump({"meta": meta, "log": log}, open(out / "fit.json", "w"))
 
 
-def sense(head, run, bodies, dev, chunk=512):
+def sense(head, run, bodies, dev, chunk=512, probs=False):
     import torch
-    rows, lv, unk = np.arange(run.t - run.c, run.t), [], []
+    rows, out = np.arange(run.t - run.c, run.t), []
     b = np.asarray(bodies)
     with torch.no_grad():
         for s in range(0, len(rows), chunk):
-            ks = rows[s:s + chunk] % run.c
-            x = torch.as_tensor(np.asarray(run.x[ks])[:, b], device=dev)
-            l_, u_ = head.read(x)
-            lv.append(l_.cpu().numpy())
-            unk.append(u_.cpu().numpy())
-    return rows, np.concatenate(lv), np.concatenate(unk), np.asarray(run.f[rows % run.c])[:, b]
+            x = torch.as_tensor(np.asarray(run.x[rows[s:s + chunk] % run.c])[:, b], device=dev)
+            out.append((head(x).float().softmax(-1) if probs else head.read(x)).cpu().numpy())
+    return rows, np.concatenate(out), np.asarray(run.f[rows % run.c])[:, b]
 
 
 def within(sorted_ticks, lo, hi):
@@ -279,6 +284,37 @@ def film(name, picks, runs, out, rng, k=12):
             cv2.imwrite(str(out / f"{name}_{kind}.jpg"), np.ascontiguousarray(np.concatenate(tiles, 0)[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 85])
 
 
+def pick(a):
+    import torch
+
+    from couch.agent.squirrel import Health
+    dev = torch.device(a.device)
+    head = Health(UNITS).to(dev).eval()
+    head.load_state_dict(torch.load(a.head, map_location=dev, weights_only=False)["health"])
+    runs, rng = [Run(r) for r in RUNS], np.random.default_rng(a.seed)
+    bodies = [b for b in range(32) if b not in HELD]
+    taken = {(r["arm"], r["body"], r["t"]) for d in a.labels.split(",") for r in map(json.loads, open(Path(d) / "labels.jsonl"))}
+    cands = []
+    for run in runs:
+        rows, P, _ = sense(head, run, bodies, dev, probs=True)
+        unsure = (P[..., -1] < 0.5) & (P[..., :UNITS + 1].max(-1) < 0.9)
+        for j, b in zip(*np.nonzero(unsure), strict=True):
+            tick = int(rows[j] - run.off - 1)
+            cands.append((run, bodies[b], (tick + 60) // 10 * 10))
+    out = []
+    for j in rng.permutation(len(cands)):
+        if len(out) >= a.unsure:
+            break
+        run, b, end = cands[j]
+        ts = run.strip(b, end)
+        if ts and not any((run.arm, b, t) in taken for t in ts):
+            out.append(("unsure", run.arm, b, ts))
+            taken |= {(run.arm, b, t) for t in ts}
+    out += random_strips(runs, a.random, rng, set(bodies), taken)
+    json.dump(out, open(a.out, "w"))
+    print(json.dumps({"unsure_ticks": len(cands), "unsure": sum(x[0] == "unsure" for x in out), "random": sum(x[0] == "random" for x in out)}), flush=True)
+
+
 def read(a):
     import torch
 
@@ -295,9 +331,9 @@ def read(a):
         head.load_state_dict(torch.load(Path(d) / "health.pt", map_location=dev, weights_only=False)["health"])
         evs, picks = [], []
         for run in runs:
-            rows, lv, unk, first = sense(head, run, HELD, dev)
+            rows, lv, first = sense(head, run, HELD, dev)
             pain = Pain(len(HELD))
-            lost = np.stack([pain.step(lv[j], unk[j], first[j], np.zeros(len(HELD), bool))[0] for j in range(len(rows))])
+            lost = np.stack([pain.step(lv[j], first[j], np.zeros(len(HELD), bool))[0] for j in range(len(rows))])
             for j, b in enumerate(HELD):
                 e = events(rows - run.off - 1, lost[:, j], tels[run.arm], b)
                 evs.append(e)
@@ -342,6 +378,7 @@ def main():
     p = sub.add_parser("label")
     p.add_argument("--out", required=True)
     p.add_argument("--from", dest="old", default="", help="comma-separated label dirs whose strips are asked again")
+    p.add_argument("--strips", default="", help="a JSON list of strips from the pick step")
     p.add_argument("--random", type=int, default=0)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--effort", default="high")
@@ -356,6 +393,15 @@ def main():
     q.add_argument("--updates", type=int, default=3000)
     q.add_argument("--batch", type=int, default=256)
     q.add_argument("--seed", type=int, default=0)
+    q.add_argument("--gate-acc", type=float, default=0.99, help="the head counts a reading only at a confidence whose validation accuracy against Terra's readings is at least this")
+    q.add_argument("--device", default="cuda:0")
+    q.add_argument("--out", required=True)
+    q = sub.add_parser("pick")
+    q.add_argument("--head", required=True)
+    q.add_argument("--labels", required=True, help="comma-separated label dirs whose frames are not asked again")
+    q.add_argument("--unsure", type=int, default=300, help="strips around ticks where the head hesitates between units (telemetry-free)")
+    q.add_argument("--random", type=int, default=100)
+    q.add_argument("--seed", type=int, default=41)
     q.add_argument("--device", default="cuda:0")
     q.add_argument("--out", required=True)
     q = sub.add_parser("read")
@@ -370,6 +416,8 @@ def main():
     cfg = load("sm64")
     if a.cmd == "live":
         return live(a)
+    if a.cmd == "pick":
+        return pick(a)
     if a.cmd == "fit":
         return fit(a)
     if a.cmd == "read":
@@ -380,7 +428,7 @@ def main():
         return
     from couch.agent.s2 import S2
     runs = [Run(r) for r in RUNS]
-    items = old_strips(a.old.split(",")) if a.old else []
+    items = (old_strips(a.old.split(",")) if a.old else []) + ([tuple(x) for x in json.load(open(a.strips))] if a.strips else [])
     taken = {(arm, b, t) for _, arm, b, ts in items for t in ts}
     items += random_strips(runs, a.random, np.random.default_rng(a.seed), set(range(32)) - set(HELD), taken)
     s2 = S2(model=a.model, effort=a.effort, log=Path(a.out) / "s2.jsonl", max_weekly=a.cap, base=BASE, instructions=DEV, timeout=900.0, workers=a.workers)

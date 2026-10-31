@@ -739,14 +739,14 @@ def test_imagination_reward_adds_the_sense_change_along_each_imagined_path(tmp_p
 def test_pain_pays_each_held_drop_once_and_never_a_heal_a_flicker_dark_or_unknown_frame():
     pain = sq.Pain(3)
     seq = [8, 8, 8, 7, 6, 5, 5, 5, 5, 6, 6, 6, 4, 6, 6, 6, 6, 3, 3, 3]
-    lost = [pain.step(np.array([v, 8, 8]), np.zeros(3), np.zeros(3, bool), np.zeros(3, bool))[0][0] for v in seq]
+    lost = [pain.step(np.array([v, 8, 8]), np.zeros(3, bool), np.zeros(3, bool))[0][0] for v in seq]
     assert lost[7] == 3 and sum(lost) == 3 + 3 and lost[19] == 3 and sum(1 for v in lost if v) == 2
     pain = sq.Pain(1)
     out = []
-    for t, (v, unk, dark) in enumerate([(8, 0, 0)] * 3 + [(2, 0.9, 0)] * 4 + [(2, 0, 1)] * 4 + [(8, 0, 0)] * 3 + [(7, 0, 0)] * 3):
-        out.append(int(pain.step(np.array([v]), np.array([unk]), np.array([t == 0]), np.array([bool(dark)]))[0][0]))
+    for t, (v, dark) in enumerate([(8, 0)] * 3 + [(-1, 0)] * 4 + [(2, 1)] * 4 + [(8, 0)] * 3 + [(7, 0)] * 3):
+        out.append(int(pain.step(np.array([v]), np.array([t == 0]), np.array([bool(dark)]))[0][0]))
     assert out == [0] * 16 + [1]
-    pain.step(np.array([7]), np.zeros(1), np.array([True]), np.zeros(1, bool))
+    pain.step(np.array([7]), np.array([True]), np.zeros(1, bool))
     assert pain.ref[0] == -1
 
 
@@ -799,13 +799,16 @@ def test_reviews_relabel_and_repay_keep_pain_and_deaths():
 def test_health_sense_reads_tokens_and_old_checkpoints_load_without_it(tmp_path):
     ag = Squirrel(2, DEV, seed=0, cap=400)
     assert not bool(ag.health_ok)
-    lv, unk = ag.health.read(torch.zeros(5, *GRID, K, dtype=torch.int8, device=ag.dev))
-    assert lv.shape == (5,) and unk.shape == (5,) and int(lv.max()) <= ag.health.units
+    lv = ag.health.read(torch.zeros(5, *GRID, K, dtype=torch.int8, device=ag.dev))
+    assert lv.shape == (5,) and int(lv.max()) <= ag.health.units and int(lv.min()) >= -1
+    ag.health.gate.fill_(1.01)
+    assert (ag.health.read(torch.zeros(5, *GRID, K, dtype=torch.int8, device=ag.dev)) == -1).all()
+    ag.health.gate.fill_(0.0)
     ag.observe(np.zeros((2, *GRID, K), np.int8), np.zeros(2), np.array([True, True]))
     assert ag.sensed is None
     ag.health_ok.fill_(True)
     ag.observe(np.zeros((2, *GRID, K), np.int8), np.zeros(2), np.array([False, False]))
-    assert ag.sensed is not None and ag.sensed[0].shape == (2,)
+    assert ag.sensed is not None and ag.sensed.shape == (2,)
     ag.save(tmp_path / "a.pt")
     s = torch.load(tmp_path / "a.pt", map_location="cpu", weights_only=False)
     s["model"] = {k: v for k, v in s["model"].items() if not k.startswith(("health.", "health_ok"))} | {"hurt.0.weight": torch.zeros(3)}
@@ -825,7 +828,7 @@ def test_live_loop_writes_pain_from_the_health_sense_without_marking_a_death(tmp
         lv = torch.full((3,), 8, dtype=torch.long)
         if ticks["t"] > 40:
             lv[0] = 6
-        return lv, torch.zeros(3)
+        return lv
     ag.health.read = read
     run = tmp_path / "run"
     run.mkdir()

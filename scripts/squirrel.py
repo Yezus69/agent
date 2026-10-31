@@ -246,7 +246,7 @@ class Hurt:
         return {"events": 0, "units": 0, "late": 0, "heals": 0}
 
     def step(self, row, first, dark, t):
-        lost, up = self.sense.step(*self.ag.sensed, first, dark)
+        lost, up = self.sense.step(self.ag.sensed, first, dark)
         if lost.any():
             with open(self.path, "a") as fh:
                 for i in np.flatnonzero(lost):
