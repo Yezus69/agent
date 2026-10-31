@@ -830,7 +830,7 @@ class Squirrel(nn.Module):
         if not self.pawr or n <= BURN + 1:
             return None
         with torch.no_grad(), self.amp():
-            phi = (self.ps(feat) + self.danger(feat)).float().squeeze(-1)
+            phi = self.ps(feat).float().squeeze(-1)
             vp = self.twohot.mean(self.pot(feat)).float()
         cut, ev = f | dead, r.clamp(max=0.0)
         hurt, P = torch.where(dead, 0.0, ev), K if self.pain_k is None else self.pain_k
