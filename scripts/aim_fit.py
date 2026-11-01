@@ -12,7 +12,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.aim import CUT, L, Lagrange, Library, Ring, World, build_library, pad9, search, world_batch, world_loss
+from couch.agent.aim import CUT, L, Lagrange, Ring, World, dark_tokens, pad9, world_batch, world_loss
 
 POST = (260.0, 1920.0)
 
@@ -53,23 +53,24 @@ def from_old(run, log=print):
     ring.x[:] = x
     for k in ("a", "f", "dead", "r", "G", "h"):
         getattr(ring, k)[:] = mm(p, k, info)
-    ring.t, ring.lit[:], ring.tg[:], ring.mode[:] = t, True, -1, 0
+    ring.t, ring.tg[:], ring.mode[:] = t, -1, 0
     rows = np.arange(max(0, t - c), t)
     k = rows % c
     seg = np.zeros(n, np.int64)
     prev = None
     for j, s in enumerate(k):
+        ring.lit[s] = ~dark_tokens(ring.x[s])
         if prev is None:
             cut = np.ones(n, bool)
         else:
             jump = np.abs(ring.x[s].astype(np.int16) - ring.x[prev].astype(np.int16)).mean((1, 2, 3)) > CUT
-            cut = ring.f[s] | ring.dead[prev] | jump
+            cut = ring.f[s] | ~ring.lit[s] | ~ring.lit[prev] | jump
         seg = seg + cut
         ring.seg[s] = seg
         prev = s
     meta = json.load(open(Path(run) / "meta.json"))
     off = t - int(meta["ticks"])
-    log(json.dumps({"replay": p, "rows": int(len(rows)), "bodies": n, "t": t, "off": off, "segments_per_body": round(float(seg.mean()), 1), "load_s": round(time.time() - t0, 1)}))
+    log(json.dumps({"replay": p, "rows": int(len(rows)), "bodies": n, "t": t, "off": off, "segments_per_body": round(float(seg.mean()), 1), "dark_share": round(float(1 - ring.lit[k].mean()), 4), "load_s": round(time.time() - t0, 1)}))
     return ring, off
 
 

@@ -1,4 +1,5 @@
 import math
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -12,8 +13,18 @@ L = 12
 GAMMA = 0.997
 BINS = 255
 NEUTRAL = 12
-CUT = 22.0
+CUT = 30.0
+DARK = 10.0
 XY = torch.tensor([[(c % 5 - 2) / 2, (c // 5 - 2) / 2] for c in range(STICK)])
+
+
+UNIFORM = np.load(Path(__file__).with_name("aim_uniform_tokens.npy")).astype(np.int16)
+
+
+def dark_tokens(x):
+    x = np.asarray(x).astype(np.int16)
+    d = np.stack([np.abs(x - u).mean((-3, -2, -1)) for u in UNIFORM])
+    return d.min(0) < DARK
 
 
 def tok(x):
@@ -430,13 +441,23 @@ def gather(src, rows, bodies, dev):
     return torch.index_select(flat, 0, idx).pin_memory().to(dev, non_blocking=True)
 
 
-def world_batch(ring, X, A, rng, B, dev, bodies=None):
+def trajectory_goals(ring, r, b, rng, horizon=300):
+    dt = np.exp(rng.uniform(0.0, np.log(horizon), len(r))).astype(np.int64)
+    g = r + dt
+    ok = (g < ring.t) & ring.same(r, np.minimum(g, ring.t - 1), b) & ring.lit[np.minimum(g, ring.t - 1) % ring.c, b]
+    return g, ok
+
+
+def world_batch(ring, X, A, rng, B, dev, bodies=None, own=0.5):
     r, b = ring.anchors(rng, B, bodies)
     if r is None:
         return None
     gr, gb = ring.lits(rng, B, bodies)
     if len(gr) < B:
         return None
+    tg, ok = trajectory_goals(ring, r, b, rng)
+    use = ok & (rng.random(B) < own)
+    gr, gb = np.where(use, tg, gr), np.where(use, b, gb)
     rows = np.concatenate([r, r + 1, r + L, gr])
     bs = np.concatenate([b, b, b, gb])
     k0, k2, k1 = ring.state_rows(rows, bs)

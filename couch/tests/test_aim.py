@@ -182,3 +182,21 @@ def test_build_library_keeps_rare_patterns():
     lib = build_library(lambda s: ring[s], starts, rng, size=40)
     keys = set(lib.keys.tolist())
     assert key_of(rare) in keys and key_of(common) in keys
+
+
+def test_dark_tokens_flag_uniform_frames_only():
+    u = aim.UNIFORM.astype(np.int8)
+    assert aim.dark_tokens(u[0]) and aim.dark_tokens(u[1])
+    rng = np.random.default_rng(0)
+    x = rng.integers(-60, 60, (15, 20, 64)).astype(np.int8)
+    assert not aim.dark_tokens(x)
+
+
+def test_trajectory_goals_stay_in_the_segment_and_ahead():
+    ring = fake_ring(T=400, first_at=(100, 250), dark_at=(180,))
+    rng = np.random.default_rng(0)
+    r, b = ring.anchors(rng, 300)
+    g, ok = aim.trajectory_goals(ring, r, b, rng)
+    assert ok.any()
+    assert np.all(g[ok] > r[ok])
+    assert np.all(ring.same(r[ok], g[ok], b[ok]))
