@@ -12,7 +12,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.aim import CUT, L, Ring, World, dark_tokens, pad9, world_batch, world_loss
+from couch.agent.aim import CUT, L, Ring, World, dark_tokens, pad9, world_batch, world_from, world_loss
 
 POST = (260.0, 1920.0)
 
@@ -217,7 +217,44 @@ def evaluate(m, rings, held, dev, seed=1, tel=None):
             res["place"]["auc_cos"] = round(auc(cs[near], cs[far]), 3) if near.sum() > 10 and far.sum() > 10 else None
             nr = m.near(zi, zj).cpu().numpy()
             res["place"]["auc_near_head"] = round(auc(nr[near], nr[far]), 3) if near.sum() > 10 and far.sum() > 10 else None
+            fine_p, fine_n = d3 < 100, (d3 > 300) & (d3 < 600)
+            if fine_p.sum() > 10 and fine_n.sum() > 10:
+                res["place"]["fine_auc_cos"] = round(auc(cs[fine_p], cs[fine_n]), 3)
+                res["place"]["fine_auc_gap"] = round(auc(-sym[fine_p], -sym[fine_n]), 3)
+        res["steer"] = steer(m, rings[-1][0], rings[-1][1], tel[-1], held, rng, dev)
     return res
+
+
+@torch.no_grad()
+def steer(m, ring, off, tel, held, rng, dev, n=3000):
+    k0, T = tel
+    r, b = ring.anchors(rng, n * 4, held)
+    t0, t1 = r - off - 1 - k0, r + L - off - 1 - k0
+    ok = (t0 >= 0) & (t1 < len(T["level"])) & (T["level"][np.clip(t0, 0, len(T["level"]) - 1), b] == 9)
+    r, b, t0, t1 = r[ok][:n], b[ok][:n], t0[ok][:n], t1[ok][:n]
+    gr = rng.integers(ring.lo() + 2, ring.t, n * 20)
+    gb = rng.integers(ring.n, size=n * 20)
+    gt = gr - off - 1 - k0
+    gok = (gt >= 0) & (gt < len(T["level"])) & ring.lit[gr % ring.c, gb] & ring.same(gr - 2, gr, gb)
+    gok &= T["level"][np.clip(gt, 0, len(T["level"]) - 1), gb] == 9
+    gr, gb, gt = gr[gok], gb[gok], gt[gok]
+    if not len(r) or not len(gr):
+        return None
+    p0, p1, gp = T["pos"][t0, b], T["pos"][t1, b], T["pos"][gt, gb]
+    pick = np.array([int(rng.choice(c)) if len(c := np.flatnonzero((np.linalg.norm(gp - p0[k], axis=1) > 300) & (np.linalg.norm(gp - p0[k], axis=1) < 3000) & (gb != b[k]))) else -1
+                     for k in range(len(r))])
+    use = pick >= 0
+    r, b, p0, p1, pick = r[use], b[use], p0[use], p1[use], pick[use]
+    z, h = encode_rows(m, ring, r, b, dev)
+    zg, _ = encode_rows(m, ring, gr[pick], gb[pick], dev)
+    with torch.autocast("cuda", torch.bfloat16):
+        zp = m.step(z, h, pad9(torch.as_tensor(ring.chunk(r, b), device=dev)))
+        dn, dp_ = m.dist(z, zg).float().cpu().numpy(), m.dist(zp, zg).float().cpu().numpy()
+    cn, cp = (z * zg).sum(-1).float().cpu().numpy(), (zp * zg).sum(-1).float().cpu().numpy()
+    tn, ta = np.linalg.norm(p0 - gp[pick], axis=1), np.linalg.norm(p1 - gp[pick], axis=1)
+    mv = np.linalg.norm(p1 - p0, axis=1) > 60
+    return {"n": int(len(r)), "change_corr_gap": round(spearman((dp_ - dn)[mv], (ta - tn)[mv]), 3), "change_corr_cos": round(spearman(-(cp - cn)[mv], (ta - tn)[mv]), 3),
+            "dist_corr_gap": round(spearman(dn, tn), 3), "dist_corr_cos": round(spearman(-cn, tn), 3)}
 
 
 def main():
@@ -234,6 +271,8 @@ def main():
     ap.add_argument("--eval-only", default="")
     ap.add_argument("--nce", default="life", choices=("life", "batch", "off"), help="contrastive negatives: same life only (life), the whole batch, or none")
     ap.add_argument("--group", type=int, default=8, help="anchors drawn per life segment, so a batch holds same-life negatives")
+    ap.add_argument("--edge-top", type=int, default=0, help="token rows at the top of the screen the world model ignores (where games keep counters)")
+    ap.add_argument("--edge-bottom", type=int, default=0)
     a = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     torch.set_num_threads(16)
@@ -247,9 +286,9 @@ def main():
     held = [int(h) for h in a.held.split(",")]
     train_b = np.array([i for i in range(rings[0][0].n) if i not in held])
     torch.manual_seed(a.seed)
-    m = World().to(dev)
+    m = World(edge_top=a.edge_top, edge_bottom=a.edge_bottom).to(dev)
     if a.eval_only:
-        m.load_state_dict(torch.load(a.eval_only, map_location=dev, weights_only=False)["net"])
+        m, _ = world_from(a.eval_only, dev)
         log(json.dumps({"eval": evaluate(m, rings, held, dev, tel=tel)}))
         return
     opt = torch.optim.AdamW(m.parameters(), a.lr, weight_decay=1e-4)

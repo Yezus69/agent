@@ -8,7 +8,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from couch.agent.aim import L, MC_H, Hands, Ring, TwoHot, World, gather, hands_loss, logp, policy, world_batch, world_loss
+from couch.agent.aim import L, MC_H, Hands, Ring, TwoHot, World, gather, hands_loss, logp, policy, world_batch, world_from, world_loss
 from aim_fit import POST, auc, evaluate, spearman, telemetry
 
 
@@ -72,10 +72,9 @@ def main():
     k0, T = telemetry(str(run))
     rep = {"run": str(run), "ring_t": ring.t, "rows": int(min(ring.t, ring.c)), "off": off}
 
-    w0, w1 = World().to(dev), World().to(dev)
-    w0.load_state_dict(torch.load(a.world0, map_location=dev, weights_only=False)["net"])
+    w0, _ = world_from(a.world0, dev)
     wsrc = next(p for p in (run / "world.pt", run / "world_pub.pt") if p.exists())
-    w1.load_state_dict(torch.load(wsrc, map_location=dev, weights_only=False)["net"])
+    w1, _ = world_from(wsrc, dev)
     rep["world_rel_change"] = rel_change(w0.state_dict(), w1.state_dict())
     X, A = torch.from_numpy(ring.x), torch.from_numpy(ring.a)
     b = world_batch(ring, X, A, rng, 256, dev)

@@ -53,9 +53,14 @@ def gap_bin(dt):
 
 
 class World(nn.Module):
-    def __init__(self, h=512, e=256):
+    def __init__(self, h=512, e=256, edge_top=0, edge_bottom=0):
         super().__init__()
-        self.cfg = {"h": h, "e": e}
+        self.cfg = {"h": h, "e": e, "edge_top": edge_top, "edge_bottom": edge_bottom}
+        rows = torch.ones(GRID[0])
+        rows[:edge_top] = 0.0
+        if edge_bottom:
+            rows[GRID[0] - edge_bottom:] = 0.0
+        self.register_buffer("rows", rows.view(1, GRID[0], 1, 1), persistent=False)
         self.conv = trunk(2 * K)
         self.pads = nn.Sequential(nn.Linear(2 * (2 + NB), 64), nn.SiLU())
         self.mix = nn.Sequential(nn.LayerNorm(FLAT + 64), nn.Linear(FLAT + 64, h), nn.SiLU())
@@ -67,7 +72,7 @@ class World(nn.Module):
         self.register_buffer("cent", CENT.clone())
 
     def encode(self, x0, x2, a0, a1):
-        img = torch.cat([tok(x0), tok(x2)], -1).permute(0, 3, 1, 2)
+        img = (torch.cat([tok(x0), tok(x2)], -1) * self.rows).permute(0, 3, 1, 2)
         hid = self.mix(torch.cat([self.conv(img), self.pads(torch.cat([pad9(a0), pad9(a1)], -1))], -1))
         return F.normalize(self.zout(hid).float(), dim=-1), hid
 
@@ -91,6 +96,13 @@ class World(nn.Module):
 
     def near(self, a, b, k=4):
         return self.logits(a, b).softmax(-1)[..., :k].sum(-1)
+
+
+def world_from(path, dev):
+    s = torch.load(path, map_location=dev, weights_only=False)
+    m = World(**s.get("cfg", {})).to(dev)
+    m.load_state_dict(s["net"])
+    return m, s
 
 
 def world_loss(m, x0, x2, a0, a1, ch, gdt, grp=None, rows=None, temp=0.1, far_w=0.3, nce_mode="life", sep=32):

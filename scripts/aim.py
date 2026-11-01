@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("KMP_BLOCKTIME", "0")
-from couch.agent.aim import L, MC_H, NB, NEUTRAL, STICK, Graph, Hands, Library, Ring, TwoHot, World, build_library, gather, hands_loss, sample, search, serve_inputs, world_batch, world_loss
+from couch.agent.aim import L, MC_H, NB, NEUTRAL, STICK, Graph, Hands, Library, Ring, TwoHot, World, build_library, gather, hands_loss, sample, search, serve_inputs, world_batch, world_from, world_loss
 from couch.agent.judge import BASE, DEV, GAME_RUBRIC, REVIEW, game_review_prompt, game_rubric_prompt, game_zoom_prompt, life_sheets
 from squirrel import BUTTONS, HZ, Archive, Frames, Senses, Telem, TerraBar, pads, smooth3
 
@@ -114,8 +114,8 @@ class Mind:
         return {"engaged": 0, "reached": 0, "paid": 0, "practice_chunks": 0, "search_chunks": 0, "gave_up": 0, "search_ms": 0.0, "decisions": 0, "d_before": [], "d_after": []}
 
     def load(self, path):
-        s = torch.load(path, map_location=self.dev, weights_only=False)
-        self.m.load_state_dict(s["net"])
+        m, s = world_from(path, self.dev)
+        self.m = m.eval()
         self.version = int(s.get("updates", 0))
         return self.version
 
@@ -514,9 +514,7 @@ def world_learner(cfg, arrays):
     torch.cuda.set_device(dev)
     run = Path(a.run)
     ring = Ring(a.cap, a.envs, arrays)
-    m = World().to(dev)
-    s = torch.load(a.world, map_location=dev, weights_only=False)
-    m.load_state_dict(s["net"])
+    m, s = world_from(a.world, dev)
     updates = int(s.get("updates", s.get("step", 0)))
     opt = torch.optim.AdamW(m.parameters(), a.world_lr, weight_decay=1e-4)
     if s.get("opt"):
