@@ -24,6 +24,7 @@ from couch.agent.judge import (
     RUBRIC,
     game_review_prompt,
     game_rubric_prompt,
+    game_zoom_prompt,
     life_sheets,
     prompt,
     review_pairs,
@@ -420,9 +421,10 @@ def relabel_from(rp, path, shuffle=False, seed=0, theta=0.1):
 
 class Thinker:
     def __init__(self, run, agent, n, every, k, s2, text, seed=0, keep=420, lo=30, hi=300, prog=None, review=0, brief="", star="", rubric=None, frames=96, margin=5.0, per=64, fine=True, anchors=24, top=0,
-                 relabel=False, shuffle=False, game=False, held=None):
+                 relabel=False, shuffle=False, game=False, held=None, zoom=0):
         self.run, self.ag, self.n, self.every, self.k, self.s2, self.text, self.top = Path(run), agent, n, every, k, s2, text, top
         self.game, self.held, self.notes, self.asks = bool(game), held or (lambda i: 0), {}, {}
+        self.zoom, self.zring = int(zoom), {}
         (self.run / "rubrics").mkdir(parents=True, exist_ok=True)
         self.relabel, self.shuffle, self.rng_sh = bool(relabel), bool(shuffle), np.random.default_rng([seed, 31])
         for d in ("judged", "judge_sheets"):
@@ -432,10 +434,15 @@ class Thinker:
         self.ring, self.paid, self.lit, self.lid, self.val, self.sum = {}, {}, {}, {}, {}, np.zeros(n, np.float32)
         self.cur, self.born, self.queue = np.full(n, -1), np.zeros(n, int), []
         self.t_next, self.pending, self.chunk = time.time() + every, [], 1 + max([int(p.stem[1:]) for p in (self.run / "judged").glob("c*.npz")], default=0)
-        self.stats = {"rounds": 0, "asked": 0, "answered": 0, "kept": 0, "relabelled": 0, "relabel_old": 0.0, "relabel_new": 0.0, "after_death": 0}
+        self.stats = {"rounds": 0, "asked": 0, "answered": 0, "kept": 0, "relabelled": 0, "relabel_old": 0.0, "relabel_new": 0.0, "after_death": 0, "zoom_asked": 0, "zoomed": 0}
 
     def tick(self, t, frames, d, dark):
         self.sum += d
+        if self.zoom and t % 3 == 0:
+            self.zring[t] = [cv2.imencode(".jpg", np.ascontiguousarray(cv2.resize(f, (256, 192), interpolation=cv2.INTER_AREA)[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 85])[1] for f in frames]
+            if t % 300 == 0:
+                for k in [k for k in self.zring if k < t - 10 * self.keep]:
+                    self.zring.pop(k)
         if t % 10:
             return
         small = [cv2.resize(f, (256, 192), interpolation=cv2.INTER_AREA) for f in frames]
@@ -533,15 +540,66 @@ class Thinker:
                 return self.notes[h]
         return None
 
+    def chunk_of(self, ks, p, gap=50):
+        rp = self.ag.replay
+        wins = [rp.window(k + p["row_off"], p["body"]) for k, _ in ks]
+        anc, wins = [x for x, w in zip(ks, wins, strict=True) if w is not None], [w for w in wins if w is not None]
+        prs = review_pairs([k for k, _ in anc], [v for _, v in anc], self.margin, self.per, self.rng, gap=gap)
+        if prs:
+            fs = np.stack([w[2] for w in wins])
+            fs[:, 0] = True
+            ia, ib, yy = (np.array(c) for c in zip(*prs, strict=True))
+            tmp = self.run / "judged" / f"t{self.chunk:04d}.npz"
+            np.savez(tmp, xs=np.stack([w[0] for w in wins]), **{"as": np.stack([w[1] for w in wins])}, fs=fs, ia=ia, ib=ib, y=yy.astype(np.float32),
+                     ts=np.array([k for k, _ in anc], np.int64), rs=np.array([v for _, v in anc], np.float32))
+            os.replace(tmp, self.run / "judged" / f"c{self.chunk:04d}.npz")
+            self.chunk += 1
+            self.stats["kept"] += len(prs)
+        return len(prs)
+
+    def zoom_on(self, cands):
+        for rise, p, k0, k1, r0, r1 in sorted(cands, key=lambda c: -c[0])[:self.zoom]:
+            lo, hi = max(int(p["born"]), k0 - 30), min(int(p["end"]), k1 + 30)
+            ks = [k for k in range(lo - lo % 3, hi + 1, 3) if k in self.zring and k >= lo]
+            if len(ks) < 8:
+                continue
+            i, rub = int(p["body"]), self.book(self.held(int(p["body"])))
+            if rub is None:
+                continue
+            imgs = life_sheets([cv2.imdecode(self.zring[k][i], cv2.IMREAD_COLOR)[..., ::-1] for k in ks], [f"#{n + 1}  t={(k - p['born']) / 10:.1f}s" for n, k in enumerate(ks)])
+            key = f"z{self.stats['rounds']:03d}_b{i}"
+            if self.stats["zoom_asked"] < 3:
+                for s_, im in enumerate(imgs):
+                    cv2.imwrite(str(self.run / "judge_sheets" / f"{key}_{s_}.jpg"), im[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 90])
+            text = game_zoom_prompt(self.brief, self.held(i), len(ks), (ks[-1] - ks[0]) / 10, rub, r0, r1)
+            self.pending.append({"key": key, "kind": "zoom", "body": i, "life": p["life"], "born": p["born"], "end": p["end"], "rise": round(rise, 2), "ticks": ks, "row_off": p["row_off"],
+                                 "fut": self.s2.ask(text, imgs, schema=REVIEW, key=key, scale=1)})
+            self.stats["zoom_asked"] += 1
+
     def collect(self):
-        rows, rp = {k: [] for k in Judged.KEYS}, self.ag.replay
+        rows, rp, cands = {k: [] for k in Judged.KEYS}, self.ag.replay, []
         with open(self.run / "judge.jsonl", "a") as fh:
             for p in self.pending:
+                if p.get("kind") == "zoom":
+                    ans = p.pop("fut").result() or {}
+                    got = {int(f["n"]): float(f["progress"]) for f in ans.get("frames", []) if isinstance(f, dict) and "n" in f and "progress" in f}
+                    ks = [(k, got[n + 1]) for n, k in enumerate(p["ticks"]) if n + 1 in got]
+                    kept = self.chunk_of(ks, p, gap=6) if len(ks) >= 4 else 0
+                    fh.write(json.dumps({k: v for k, v in p.items() if k != "ticks"} | {"frames": len(p["ticks"]), "answered": len(got), "pairs": kept,
+                                                                                         "progress": [round(v, 1) for _, v in ks]}) + "\n")
+                    self.stats["zoomed"] += bool(got)
+                    continue
                 if p.get("kind") == "review":
                     ans = p.pop("fut").result() or {}
                     got = {int(f["n"]): float(f["progress"]) for f in ans.get("frames", []) if isinstance(f, dict) and "n" in f and "progress" in f}
                     ks = [(k, got[n + 1]) for n, k in enumerate(p["ticks"]) if n + 1 in got]
                     rel = self.hindsight(p, ks, rp)
+                    if self.zoom and len(ks) >= 4:
+                        v = np.array([x for _, x in ks], float)
+                        sm = np.convolve(np.pad(v, 1, mode="edge"), np.ones(3) / 3, mode="valid")
+                        j = int(np.argmax(sm[1:] - sm[:-1]))
+                        if sm[j + 1] - sm[j] >= 2.0:
+                            cands.append((float(sm[j + 1] - sm[j]), p, int(ks[j][0]), int(ks[j + 1][0]), float(sm[j]), float(sm[j + 1])))
                     idx = set(np.linspace(0, len(ks) - 1, min(self.anchors, len(ks))).round().astype(int).tolist()) if ks else set()
                     if self.top:
                         idx |= set([int(j) for j in np.argsort([-v for _, v in ks], kind="stable") if int(j) not in idx][:self.top])
@@ -579,6 +637,8 @@ class Thinker:
                         rows["f" + s].append(f_)
                     rows["y"].append(LABEL[more])
         self.pending = []
+        if self.zoom and cands:
+            self.zoom_on(cands)
         if rows["y"]:
             tmp = self.run / "judged" / f"t{self.chunk:04d}.npz"
             np.savez(tmp, **{k: np.stack(v).astype(np.float32) if k == "y" else np.stack(v) for k, v in rows.items()})
@@ -824,7 +884,7 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
     frames = env.step(pads(np.tile(np.array([12] + [0] * NB, np.uint8), (n, 1)), n))
     t_wall, t_log, last = time.time(), time.time(), {"t": t, "u": agent.updates, "time": time.time()}
     t_op, rng_op, t_keep = time.time(), np.random.default_rng(54321), time.time()
-    fresh = lambda: {"death": 0, "arrival": 0, "paid": 0, "unread": 0, "gameover": 0, "written": 0, "late": 0, "press": np.zeros(NB), "ticks": 0, "lat": [], "age": [], "stick": np.zeros(STICK), "coin": 0, "star": 0, "novel": 0.0, "new_cells": 0}
+    fresh = lambda: {"death": 0, "arrival": 0, "paid": 0, "unread": 0, "gameover": 0, "written": 0, "late": 0, "press": np.zeros(NB), "ticks": 0, "lat": [], "age": [], "stick": np.zeros(STICK), "coin": 0, "star": 0, "novel": 0.0, "new_cells": 0, "held": 0}
     acc = fresh()
     while not stop(t, time.time() - t_wall):
         first = env.dones()
@@ -899,6 +959,7 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
         if capture is not None:
             capture.add(t, frames)
         acc["press"] += act[:, 1:].sum(0)
+        acc["held"] += int(agent.held.sum())
         acc["stick"] += np.bincount(act[:, 0], minlength=STICK)
         acc["ticks"] += n
         if rt:
@@ -930,7 +991,7 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
             row = {"tick": t, "minutes": (now - t_wall) / 60, "body_hours": round(bh, 4), "updates": agent.updates, "online_updates": agent.online,
                    "env_steps_per_s": round((t - last["t"]) * n / (now - last["time"]), 1), "updates_per_s": round((agent.updates - last["u"]) / (now - last["time"]), 2),
                    **{k: acc[k] for k in ("death", "arrival", "paid", "unread", "gameover", "written", "late", "coin", "star", "new_cells")}, "novel": round(acc["novel"], 3),
-                   "cells": novelty.k if novelty is not None else None, "press": dict(zip(BUTTONS[:NB], (acc["press"] / max(acc["ticks"], 1)).round(4).tolist())),
+                   "cells": novelty.k if novelty is not None else None, "held": round(acc["held"] / max(acc["ticks"], 1), 4), "press": dict(zip(BUTTONS[:NB], (acc["press"] / max(acc["ticks"], 1)).round(4).tolist())),
                    "stick_entropy": round(float(-(p[p > 0] * np.log(p[p > 0])).sum()), 3), "lives": lives.tolist()}
             if rt and acc["lat"]:
                 row |= {"capture_to_pad_ms_p50": round(float(np.percentile(acc["lat"], 50)), 2), "capture_to_pad_ms_p99": round(float(np.percentile(acc["lat"], 99)), 2),
@@ -1045,6 +1106,7 @@ def main():
     ap.add_argument("--judge-cap", type=int, default=80)
     ap.add_argument("--judge-star", default="BIG BOB-OMB ON THE SUMMIT", help="the star name as the agent's own star-select screen showed it")
     ap.add_argument("--judge-game", type=int, default=0, help="1: the thinker rates progress toward a new star - any star the body does not hold - against its own lists of the stars open next, one list per star count (its notebook, <run>/rubrics/stars<k>.json, written by the thinker the first time that count is seen)")
+    ap.add_argument("--judge-zoom", type=int, default=0, help="with --judge-game: per review round, this many stretches where a whole-life rating rose most are re-rated by the thinker at about 3 frames per second; their frames become act-level pairs for the progress sense")
     ap.add_argument("--judge-rubric-dir", default="", help="with --judge-game: copy stars<k>.json lists from here into <run>/rubrics at the start")
     ap.add_argument("--reader", default="", help="the coin and star counter reader (scripts/lean_fit.py --hud 2): with it, new coins and new stars are the agent's own sensed rewards")
     ap.add_argument("--place", default="", help="the place sense (scripts/lean_fit.py --place 1): frames close in time map close together, so it tells places apart, not views")
@@ -1178,7 +1240,7 @@ def main():
                 thinker = Thinker(run, agent, a.envs, a.judge_every, a.judge_pairs, s2, "", seed=a.seed, keep=a.judge_keep, prog=prog, review=a.judge_review, brief=brief,
                                   star=a.judge_star, rubric=rubric, frames=a.judge_frames, margin=a.judge_margin, per=a.judge_per, fine=bool(a.judge_fine), anchors=a.judge_anchors,
                                   top=a.judge_top, relabel=bool(a.relabel) and a.pay == "records", shuffle=bool(a.judged_shuffle), game=bool(a.judge_game),
-                                  held=counters.held if counters is not None else None)
+                                  held=counters.held if counters is not None else None, zoom=a.judge_zoom if a.judge_game else 0)
             else:
                 s2 = S2(model=a.judge_model, effort=a.judge_effort, log=run / "s2.jsonl", max_weekly=a.judge_cap)
                 thinker = Thinker(run, agent, a.envs, a.judge_every, a.judge_pairs, s2, prompt(brief, a.judge_star, 3), seed=a.seed, prog=prog)

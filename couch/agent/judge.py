@@ -95,6 +95,21 @@ def game_review_prompt(brief, held, k, secs, rubric, fine=True):
     return text
 
 
+def game_zoom_prompt(brief, held, k, secs, rubric, r0, r1):
+    return ("You are reviewing a short stretch of one life of an agent that is learning to play a video game from its own experience. What the game's "
+            "manual and its own screens tell a player:\n" + brief + f"\nThe agent's goal is the game's objective: to get every star. It holds {held} stars, "
+            "so its next goal is a new star - any star it does not hold yet.\n"
+            "Before this review you wrote these stars a player holding that many stars could get next, with the milestones on the way to each:\n" +
+            "\n".join(f"{chr(65 + j)}. {s['star']}: " + "; ".join(f"{i}. {m['name']}: {m['looks']}" for i, m in enumerate(s["milestones"])) for j, s in enumerate(rubric)) + "\n"
+            f"The images show {k} frames of a stretch of {secs:.1f} seconds in time order, about three per second, each labelled with its number and the seconds "
+            f"since the life began. In your review of the whole life you rated this stretch's first moment {r0:.1f} and its last {r1:.1f}, on your scale from 0 "
+            "(the start of a life) to 100 (touching a new star), toward whichever of those stars Mario is nearest to getting. Rate every frame on that same scale. "
+            "Look closely at what Mario does inside the stretch: a frame right after he does something that brings him nearer a star - reaching a new spot on "
+            "the way, landing a move the star needs, changing something in the world - gets a higher number than the frames before it, and a frame after he "
+            "loses ground gets a lower one. Say in a few words where Mario is and what he is doing." + FINE_GAME +
+            " Answer with JSON: {\"frames\": [{\"n\": <frame number>, \"place\": \"<a few words>\", \"progress\": <0-100>}, ...]}, one entry per frame, in order.")
+
+
 FINE_GAME = (" The same spot with the world in the same state gets the same number whether Mario arrives, returns or is leaving; something he changed "
              "on the way to a star - a switch pressed, an enemy beaten, an object moved - counts while it lasts. Inside one area, a spot nearer the way on "
              "toward the star gets a higher number than a spot farther from it. Use one decimal place.")

@@ -966,3 +966,37 @@ def test_keep_choices_get_credit_only_when_learned(tmp_path):
     assert sum(float(g.abs().sum()) for g in grads) > 0
     want = float(torch.nn.functional.logsigmoid(torch.tensor(sq.KEEP0)))
     assert torch.allclose(out[~fresh], torch.full_like(out[~fresh], want), atol=1e-5)
+
+
+def test_zoom_rerates_the_biggest_rise_at_three_frames_a_second_inside_the_life(tmp_path):
+    import types
+
+    import squirrel as drv
+    n, T = 2, 1500
+    ag = Squirrel(n, DEV, seed=7, cap=12000, warm=10 ** 9)
+    prog = types.SimpleNamespace(lid=np.zeros(n, int), sm=np.zeros(n, np.float32), began={}, spans={})
+    run = tmp_path / "run"
+    (run / "rubrics").mkdir(parents=True)
+    json.dump({"stars": [{"star": "S", "milestones": [{"name": "a", "looks": "b"}]}]}, open(run / "rubrics" / "stars0.json", "w"))
+    s2 = StubReview()
+    th = drv.Thinker(run, ag, n, 0.0, 2, s2, "", lo=1, hi=200, prog=prog, review=2, brief="brief", frames=12, margin=5.0, per=8, game=True, zoom=1)
+    for t in range(T):
+        prog.lid[0] = int(t >= 900)
+        x = np.zeros((n, *GRID, K), np.int8)
+        x[:, 0, 0, 0], x[:, 0, 0, 1] = t % 100, t // 100
+        ag.replay.add(x, np.zeros((n, 1 + NB), np.uint8), np.zeros(n, np.float32), np.full(n, t == 0))
+        th.tick(t, np.full((n, 24, 32, 3), t % 255, np.uint8), np.zeros(n, np.float32), np.zeros(n, bool))
+        th.step(t, 0)
+    for _ in range(3):
+        if th.pending:
+            th.collect()
+    js = [json.loads(x) for x in open(run / "judge.jsonl")]
+    zs = [j for j in js if j["kind"] == "zoom"]
+    assert any(j["kind"] == "review" for j in js) and zs and th.stats["zoomed"] >= 1
+    for z_ in zs:
+        assert z_["body"] == 0 and 0 <= z_["born"] and z_["end"] <= 890 and z_["frames"] >= 8 and z_["pairs"] > 0
+    chunks = sorted((run / "judged").glob("c*.npz"))
+    zc = [c for c in chunks if len(np.load(c)["ts"]) == zs[0]["frames"]]
+    assert zc
+    with np.load(zc[0]) as z:
+        assert (np.diff(z["ts"]) % 3 == 0).all() and z["ts"].min() >= zs[0]["born"] and z["ts"].max() <= zs[0]["end"]
