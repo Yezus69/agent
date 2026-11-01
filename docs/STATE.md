@@ -1,4 +1,4 @@
-# State (core, 2026-10-31 19:40): START HERE - this file, then D040, D041 and result rows R294-R300
+# State (core, 2026-10-31 20:30): START HERE - this file, then D040, D041 and result rows R294-R302
 
 - **Owner 10-31 evening (D040, corrected by D041):** build on the Q4 system, not a replacement; simpler; every sense on; Terra's priors
   used for the whole game so the complete system keeps improving toward all 120 stars. No long run unless it can plausibly get a star.
@@ -16,7 +16,17 @@
     counter flicker paid, pain missing from the credit, repay dropping counters).
 - **Counter reader v2** (runs/lab/L0-hud2/20261031-182235/fit/reader.pt, R297): the old labeller confused 1/7 and 2/3; cleaned with
   glyph templates; synthetic multi-digit counts from the game's own glyphs; coins 96.6 percent exact, real 10-15 read without training.
-- **L3-upgrade (R300):** the upgraded system ran 15 live minutes from q4_pay_learn - see R300 for the frozen reads beside the parent.
+- **L3-upgrade (R300):** clean 15 live minutes; frozen course 94 vs 91 of 96, faster in, deaths 44 vs 17 (lower battlefield).
+- **L4-explore (R301):** place novelty + learned keep vs the plain upgrade, 30 min each. Training-time climbing is new and large
+  (plain 3,179 ticks above 1,600 in 30 min vs about 25 in earlier 15-min runs; novelty climbed first, then faded), but frozen play
+  did not keep it (course 86 vs 93, deaths 29 vs 39, above 1,600 0 vs 11 ticks). Terra's whole-game ratings put the Chain Chomp
+  area (42.6) and post (49.5) above the white slope (37.1). **Diagnosis: improvements found in training do not stick** - the actor is
+  69 percent self-imitation, which raises choices that beat the critic but never lowers worse ones, so the policy drifts off a
+  behaviour once the critic expects it. Fix built: --signed (signed update on real decisions) + --kl-actor (trust region to an
+  EMA actor); L5-full (R302) tests it as one change against L4 plain on the same seeds and body-hours.
+- **Built, not yet run live:** --judge-zoom (Terra re-rates the stretch where a whole-life rating rose most at about 3 fps; act-level
+  pairs for the progress sense). Terra's budget: about 3 percent of the weekly cap per arm-hour at 20 reviews per 2 min, so a run that
+  never stops must review about 1/6 as much (about 3 per round).
 - **The core problem now, measured (evaluation-only telemetry):** Terra values the Chain Chomp's post, but in about 58 body-hours in
   Bob-omb Battlefield across L3, Q4-pain-trace2 and Q4-pay the agent spent about 30 seconds in total within 300 units of the post and
   landed 0 ground pounds near it (it pounds about 23 times per BoB body-hour elsewhere). Every life heads for the white slope, the
