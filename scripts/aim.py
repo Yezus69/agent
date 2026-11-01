@@ -15,16 +15,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("KMP_BLOCKTIME", "0")
-from couch.agent.aim import L, MC_H, NB, NEUTRAL, STICK, Graph, Hands, Library, Ring, TwoHot, World, build_library, gather, hands_loss, sample, search, serve_inputs, world_batch, world_from, world_loss
+from couch.agent.aim import L, MC_H, NB, NEUTRAL, STICK, Graph, Hands, Library, Ring, TwoHot, World, build_library, combo_masks, gather, hands_loss, merge_plans, sample, search, serve_inputs, world_batch, world_from, world_loss
 from couch.agent.judge import BASE, DEV, GAME_RUBRIC, REVIEW, game_review_prompt, game_rubric_prompt, game_zoom_prompt, life_sheets
 from squirrel import BUTTONS, HZ, Archive, Frames, Senses, Telem, TerraBar, pads, smooth3
 
 TARGET_TEXT = (" Then pick the one frame of this recording that best shows where Mario should go next to work on the next milestone toward the star he is "
                "nearest to winning: Mario standing at the spot where that milestone's move is done (for example on or right beside the thing the move is "
                "done to), with the spot clearly visible. Give its frame number as \"target\" and, in a few words, the move to practise there as \"practise\". "
+               "As \"buttons\", list one to four button combinations that perform that move, using only these controller button names: "
+               + ", ".join(BUTTONS[:NB]) + "; join buttons pressed in the same move with \"+\" (for example \"A\", \"A+Z\", \"B\"). "
                "Give target 0 if no frame shows such a spot.")
-REVIEW_T = {"type": "object", "properties": {"frames": REVIEW["properties"]["frames"], "target": {"type": "integer"}, "practise": {"type": "string"}},
-            "required": ["frames", "target", "practise"], "additionalProperties": False}
+REVIEW_T = {"type": "object", "properties": {"frames": REVIEW["properties"]["frames"], "target": {"type": "integer"}, "practise": {"type": "string"},
+                                             "buttons": {"type": "array", "items": {"type": "string"}}},
+            "required": ["frames", "target", "practise", "buttons"], "additionalProperties": False}
 NOPAD = np.array([NEUTRAL] + [0] * NB, np.uint8)
 
 
@@ -167,7 +170,8 @@ class Mind:
         if self.lib is not None and len(self.lib):
             with torch.autocast("cuda", torch.bfloat16):
                 self.lib.ce = self.m.chunks(self.lib.t)
-        if self.zl_rows is not None and len(self.zl_rows[0]):
+            self.allow = [self.lib.allow(combo_masks(self.T.items[j]["meta"].get("buttons"), BUTTONS[:NB])) for j in ids]
+        if self.zl_rows is not None and len(self.zl_rows[0]) and self.a.go:
             zl = torch.cat([self.encode(*[v[s:s + 1024] for v in self.zl_rows])[0] for s in range(0, len(self.zl_rows[0]), 1024)])
             self.graph = Graph(self.m, zl, edge=self.a.edge)
             self.graph.plan(self.zt if self.zt is not None else zl[:0])
@@ -203,6 +207,8 @@ class Mind:
             self.assign(i)
         if self.zt is None or self.lib is None or not len(self.lib):
             return {}
+        if not a.go:
+            return self.practise(t, lit)
         live = lit & (self.tgt >= 0)
         if not live.any():
             return {}
@@ -281,9 +287,38 @@ class Mind:
             self.acc["search_ms"] += (time.time() - t0) * 1000
         for i in busy:
             if self.state[i] > 0 and self.left[i] > 0:
-                out[int(i)] = (self.plan[i][self.pos[i]].copy(), int(self.pmode[i]))
+                out[int(i)] = (self.plan[i][self.pos[i]].copy(), int(self.pmode[i]), False)
                 self.pos[i] += 1
                 self.left[i] -= 1
+        return out
+
+    def practise(self, t, lit):
+        a = self.a
+        if t % 10 == 0:
+            free = np.flatnonzero(lit & (self.state == 0))
+            if len(free):
+                z = self.z[torch.as_tensor(free, device=self.dev)]
+                d = torch.stack([self.m.dist(z, self.zt[j][None].expand_as(z)).float() for j in range(len(self.ids))], 1).cpu().numpy()
+                ratio = d / np.maximum(self.th_eng, 1e-6)[None]
+                pick = ratio.argmin(1)
+                for k, i in enumerate(free):
+                    if ratio[k, pick[k]] <= 1.0:
+                        self.tgt[i], self.state[i], self.t_state[i], self.left[i] = self.ids[pick[k]], 2, t, 0
+                        self.acc["engaged"] += 1
+        out = {}
+        for i in np.flatnonzero(self.state == 2):
+            if not lit[i] or t - self.t_state[i] >= a.practice_ticks or self.tgt[i] not in self.ids:
+                self.state[i], self.tgt[i], self.left[i] = 0, -1, 0
+                continue
+            if self.left[i] <= 0:
+                c = self.lib.even(self.rng, self.allow[self.ids.index(self.tgt[i])])
+                self.plan[i], self.pos[i], self.left[i], self.pmode[i] = self.lib.pads[c], 0, L, 2
+                self.acc["practice_chunks"] += 1
+                self.acc["decisions"] += 1
+                self.dec_log[i] = (self.dec_log[i] + [{"tick": int(t), "mode": 2, "chunk": int(c), "key": int(self.lib.keys[c]), "target": int(self.tgt[i])}])[-12:]
+            out[int(i)] = (self.plan[i][self.pos[i]].copy(), 2, bool(self.plan[i][0, 0] != NEUTRAL))
+            self.pos[i] += 1
+            self.left[i] -= 1
         return out
 
     def report(self):
@@ -469,7 +504,7 @@ class Terra:
                 r = k + p["row_off"]
                 if ring.lo() + 2 <= r < ring.t and ring.lit[r % ring.c, i]:
                     k0, k2, k1 = ring.state_rows(np.array([r]), np.array([i]))
-                    meta = {"key": p["key"], "body": i, "tick": k, "row": int(r), "frame": n, "rating": got.get(n), "practise": ans.get("practise", ""),
+                    meta = {"key": p["key"], "body": i, "tick": k, "row": int(r), "frame": n, "rating": got.get(n), "practise": ans.get("practise", ""), "buttons": list(ans.get("buttons", []))[:4],
                             "place": next((f.get("place", "") for f in ans.get("frames", []) if isinstance(f, dict) and f.get("n") == n), "")}
                     tid = self.T.add(ring.x[k0[0], i], ring.x[k2[0], i], ring.a[k0[0], i], ring.a[k1[0], i], meta)
                     img = self.frame(k, i, int(p["life"]))
@@ -731,6 +766,7 @@ def main():
     ap.add_argument("--go-max", type=int, default=600)
     ap.add_argument("--practice-ticks", type=int, default=150)
     ap.add_argument("--practice", type=int, default=1)
+    ap.add_argument("--go", type=int, default=1, help="0: no search; a body practises the thinker's buttons wherever it is near one of the thinker's targets, keeping the habit's stick while moving")
     ap.add_argument("--lib", type=int, default=1024)
     ap.add_argument("--landmarks", type=int, default=1024)
     ap.add_argument("--memory-every", type=float, default=300.0)
@@ -929,10 +965,7 @@ def main():
                 (wx0, wx2), wa0, wa1 = serve_inputs(hist_x, hist_a, age, (0, 2))
                 mind.z, mind.hid = mind.encode(wx0, wx2, wa0, wa1)
                 plans = mind.step(t, lit, new_life, row, body_reward)
-                for i, (pad, md) in plans.items():
-                    if md == 2 and not a.practice:
-                        continue
-                    hp[i], held[i], mode[i] = pad, False, md
+                hp, held, mode = merge_plans(hp, held, mode, {i: p for i, p in plans.items() if a.practice or p[1] != 2})
                 tgs = np.where(mind.state > 0, mind.tgt, -1).astype(np.int16)
                 lives.engaged |= mind.state > 0
                 lives.practiced |= mind.state == 2

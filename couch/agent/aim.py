@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 import numpy as np
@@ -261,6 +262,31 @@ class Library:
         ix = self.groups[k][allowed[self.groups[k]]]
         w = 1.0 + 3.0 * self.wins[ix]
         return int(ix[rng.choice(len(ix), p=w / w.sum())])
+
+    def allow(self, masks):
+        hit = np.isin(self.keys // 4, list(masks))
+        return hit if hit.any() else np.ones(len(self.pads), bool)
+
+
+def combo_masks(texts, names):
+    idx = {n.upper().replace("-", "_"): j for j, n in enumerate(names)}
+    out = []
+    for s in texts or []:
+        parts = [p for p in re.split(r"\+|,|\bthen\b|\s+", str(s).upper().replace("-", "_")) if p]
+        bits = [idx[p] for p in parts if p in idx]
+        if bits and len(bits) == len(parts):
+            out.append(sum(1 << b for b in set(bits)))
+    return sorted(set(out))
+
+
+def merge_plans(hp, held, mode, plans):
+    for i, (pad, md, keep_stick) in plans.items():
+        if keep_stick:
+            hp[i, 1:] = pad[1:]
+        else:
+            hp[i] = pad
+        held[i], mode[i] = False, md
+    return hp, held, mode
 
     def state(self):
         return {"pads": self.pads, "keys": self.keys, "wins": self.wins}

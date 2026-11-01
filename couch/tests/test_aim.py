@@ -399,3 +399,43 @@ def test_merge_keeps_anchor_next_goal_blocks_in_order():
     assert x0[:, 0].tolist() == [1, 1, 1, 101, 101, 11, 11, 11, 111, 111, 21, 21, 21, 121, 121]
     assert gdt.tolist() == [5, 6, 7, 8, 9] and cross.tolist() == [False] * 3 + [True] * 2
     assert torch.equal(ch[3:], torch.ones(2, L, 9))
+
+
+NAMES = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN")
+
+
+def test_thinker_button_words_become_exact_button_sets():
+    assert aim.combo_masks(["A"], NAMES) == [1]
+    assert aim.combo_masks(["A+Z", "a then z", "Z + A"], NAMES) == [5]
+    assert aim.combo_masks(["B", "c-left"], NAMES) == [2, 8]
+    assert aim.combo_masks(["A+X", "jump", "", None], NAMES) == []
+    assert aim.combo_masks(None, NAMES) == []
+
+
+def chunk(stick, presses):
+    ch = np.zeros((L, 8), np.uint8)
+    ch[:, 0] = stick
+    for tick, btn in presses:
+        ch[tick, 1 + btn] = 1
+    return ch
+
+
+def test_practice_draws_only_the_thinkers_button_sets_and_falls_back_to_all():
+    lib = Library(np.stack([chunk(NEUTRAL, [(2, 0), (2, 2)]), chunk(7, [(1, 0), (5, 2)]), chunk(7, [(3, 0)]), chunk(NEUTRAL, [(4, 1)]), chunk(3, [])]))
+    rng = np.random.default_rng(0)
+    az = lib.allow(aim.combo_masks(["A+Z"], NAMES))
+    assert az.tolist() == [True, True, False, False, False]
+    assert {lib.even(rng, az) for _ in range(200)} == {0, 1}
+    assert lib.allow(aim.combo_masks(["A"], NAMES)).tolist() == [False, False, True, False, False]
+    assert lib.allow([]).all() and lib.allow(aim.combo_masks(["C_UP"], NAMES)).all()
+
+
+def test_moving_practice_keeps_the_habits_stick_and_still_practice_plays_its_own():
+    hp = np.array([[20, 0, 0, 0, 0, 0, 0, 0], [20, 1, 0, 0, 0, 0, 0, 0], [20, 0, 0, 0, 0, 0, 0, 0]], np.uint8)
+    held, mode = np.array([True, True, True]), np.zeros(3, np.uint8)
+    plans = {0: (np.array([7, 1, 0, 1, 0, 0, 0, 0], np.uint8), 2, True), 1: (np.array([NEUTRAL, 1, 0, 1, 0, 0, 0, 0], np.uint8), 2, False)}
+    hp, held, mode = aim.merge_plans(hp, held, mode, plans)
+    assert hp[0].tolist() == [20, 1, 0, 1, 0, 0, 0, 0]
+    assert hp[1].tolist() == [NEUTRAL, 1, 0, 1, 0, 0, 0, 0]
+    assert hp[2].tolist() == [20, 0, 0, 0, 0, 0, 0, 0]
+    assert held.tolist() == [False, False, True] and mode.tolist() == [2, 2, 0]
