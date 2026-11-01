@@ -50,8 +50,13 @@ Read first: this file, docs/STATE.md, results R325-R328, lab/cards/A3-run.md, an
    stake-top ticks and 23-29% of the time within 150 u of the post. Two defects found and fixed after it (not yet run):
    - CORRECTION to R331's explanation: the gate's bar on the readout's own predictions (a1fdbbb8) is 35.5, the same as on Terra's
      ratings (36.0), so shrinkage was not the cause. The gate opens on 12% of RATED frames (from reviewed lives, which over-represent
-     the frontier), about 3.6% of all ticks; practice is rarely on at the stake because the linear readout under-rates the rare
-     stake-area states (Terra rates them 38-51). Untested remedies: a wider share (--gate-share 0.25), or the target region OR the gate;
+     the frontier), about 3.6% of all ticks. Checked on the frames A5's bodies lived through (scratch gate_at_post.py: A5's saved gate,
+     world model and replay; telemetry for evaluation only): the gate opens 86% of the time within 150 u of the post, on 10 of 11
+     stake-top frames, on 13% of course frames, never outside the course. So the gate is right; practice is on only ~25% of the time
+     beside the post because practice and approach compete: practice starts anywhere in the gated frontier and, with standing chunks,
+     halts the habit's approach, so bodies reach the post mostly between practice periods (frozen: within 300 u 7/48 with practice,
+     12/48 without). Next change: practice that never takes the stick (buttons only on the habit's stick; the first pound was a running
+     double jump + Z), or a duty cycle of habit and practice chunks; standing jump+Z on the top then needs the hands to learn it;
    - the Aim driver never fed the habit its scalar senses; L9's checkpoint was trained with them (use_sc), the parent habit was not
      (89440fed restores health, lives, counters and time-in-life; the two progress slots stay zero). R332 (SP): fed them, its frozen
      walk recovers (course before a first death 35/48 vs 27, deaths 27 vs 38; its own driver 38/48).

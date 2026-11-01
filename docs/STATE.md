@@ -22,8 +22,8 @@
   the post top (1 per 29 course body-h; climb on, stand, jump, Z), practice 99.9% in the course, frozen walk unchanged by practice, but
   practice on only 29% of the time beside the post and Mario walks off after each pound. Hands alone: frontier 16/48 (habit 20).
 - **A5-run (R331, VN):** drilling each move three times: no pound on the top in 58 course body-h. Practice was on during only 13% of
-  stake-top ticks, because the linear readout under-rates the rare stake-area states (R331's "shrunk bar" explanation was wrong: the
-  bar on predictions is 35.5 vs 36.0 on ratings; see the handoff).
+  stake-top ticks, because practice halts the habit's approach (the gate itself opens 86% of the time beside the post; R331's "shrunk
+  bar" explanation was wrong: the bar on predictions is 35.5 vs 36.0 on ratings; see the handoff).
 - **R332 (A5-senses, SP):** the Aim driver never fed L9's habit its scalar senses; fed them (89440fed) its frozen walk recovers (course
   before a first death 35/48 vs 27, deaths 27 vs 38).
 - **A6-run (running since 17:35, read about 19:10):** both changes, Terra's reviews off (Codex 77/80), gate and targets from A5-run.
@@ -41,7 +41,8 @@
 
 ## Known holes (next)
 
-1. Practice is on only 13% of stake-top ticks (the readout under-rates rare stake states), and practice pulls bodies away from the post.
+1. Practice is on only 13% of stake-top ticks although the gate opens 86% of the time beside the post: practice halts the habit's
+   approach (frozen within 300 u 7/48 with practice, 12/48 without). Next: buttons-only practice on the habit's stick, or a duty cycle.
 2. After a pound the habit's stick carries Mario off the top; drilling did not help (R331); the hands must learn it by acting.
 3. The habit played without its scalar senses in A3-A5 (fixed 89440fed; R332: walk recovers).
 4. The last leg after a release (the star behind the gate) needs a learned policy at the frontier: the hands acting there.
