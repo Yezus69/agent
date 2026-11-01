@@ -121,6 +121,7 @@ def main():
     ap.add_argument("--front", default="front")
     ap.add_argument("--plain", default="plain")
     ap.add_argument("--frozen", default="front60_s9001")
+    ap.add_argument("--l8", type=int, default=0, help="score L8-run's bars (no plain arm; hillside pay share; the frozen trend from 15 to 60 minutes)")
     a = ap.parse_args()
     R = Path(a.run)
     out = {}
@@ -178,6 +179,19 @@ def main():
             fb = {k: sum(frozen_bodies(R / "watch" / f"read_{k}_u0")) for k in rows if (R / "watch" / f"read_{k}_u0" / "telem").exists()}
             out["frozen_front_bodies"] = fb
             bars["5_frozen"] = bool(fr["BoB_before_death"] >= 0.9 * par["BoB_before_death"] and fb.get(a.frozen, 0) >= fb.get("parent_s9001", 0))
+    if a.l8 and f:
+        pa, e, l_ = out[a.front]["pay_all"], out[a.front]["early_front"], out[a.front]["late_front"]
+        hill = pa["by_zone"].get("hill", 0.0) / pa["total"] if pa["total"] else 0.0
+        r_e, r_l = e[0] / max(e[1], 1), l_[0] / max(l_[1], 1)
+        p_up = fisher_greater(l_[0], l_[1], e[0], e[1]) if e[1] and l_[1] else None
+        fb = out.get("frozen_front_bodies", {})
+        rows = {r["arm"]: r for r in jl(R / "watch" / "watch.jsonl")}
+        par, f60 = rows.get("parent_s9001"), rows.get("front60_s9001")
+        bars = {"1_pay": bool(pa["frontier"] is not None and pa["frontier"] >= 0.5 and pa["commute"] <= 0.2 and hill <= 0.05),
+                "2_visits": bool(r_l >= 1.5 * r_e and p_up is not None and p_up < 0.05), "3_pound_or_climb": bars.get("3_pound_or_climb", False),
+                "4_frozen": bool(par and f60 and f60["BoB_before_death"] >= 0.9 * par["BoB_before_death"] and fb.get("front60_s9001", 0) >= fb.get("parent_s9001", 0)),
+                "5_frozen_trend": bool(fb.get("front60_s9001", 0) > fb.get("front15_s9001", 10 ** 9))}
+        out[a.front]["l8"] = {"hill_pay_share": round(hill, 4), "early_rate": round(r_e, 4), "late_rate": round(r_l, 4), "p_late_gt_early": p_up}
     out["bars"], out["held"] = bars, sum(bars.values())
     print(json.dumps(out, indent=1))
 
