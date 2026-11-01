@@ -45,30 +45,29 @@ command: |
   s1=$!
   ~/venvs/gpu/bin/python scripts/surgery.py --ckpt $LAB_RUN/plain/learner.pt --prev $C/learner.pt --replay $LAB_RUN/plain/learner_replay.npz --telem-run $LAB_RUN/plain,$C --judged $LAB_RUN/plain/judged --device cuda:1 --out $LAB_RUN/surgery/plain_end.json --sheet $LAB_RUN/surgery/plain_end.jpg > $LAB_RUN/surgery/plain_end.log 2>&1 &
   s2=$!
-  W="--envs 48 --minutes 6 --stick 0.75 --reader $RD --gpus 2"
+  W="--envs 48 --minutes 6 --stick 0.75 --reader $RD"
   touch $LAB_RUN/TRAINED
-  for seed in 9001 9002; do ~/venvs/gpu/bin/python scripts/squirrel_watch.py --out $LAB_RUN/watch_s$seed --arms full=$LAB_RUN/full,plain=$LAB_RUN/plain --until $LAB_RUN/TRAINED --last 6 --device cuda:2 --seed $seed $W > $LAB_RUN/watch_s$seed.log 2>&1; done &
+  ~/venvs/gpu/bin/python scripts/squirrel_watch.py --out $LAB_RUN/watch_curve_s9001 --arms full=$LAB_RUN/full,plain=$LAB_RUN/plain --until $LAB_RUN/TRAINED --last 6 --device cuda:2 --gpus 2 --seed 9001 $W > $LAB_RUN/watch_curve_s9001.log 2>&1 &
   w1=$!
   wait $s1
-  wait $s2
-  for seed in 9003 9004; do ~/venvs/gpu/bin/python scripts/squirrel_watch.py --out $LAB_RUN/watch_s$seed --ref full_s$seed=$LAB_RUN/full/learner.pt,plain_s$seed=$LAB_RUN/plain/learner.pt --device cuda:0 --seed $seed $W --delay 30 > $LAB_RUN/watch_s$seed.log 2>&1; done &
+  ~/venvs/gpu/bin/python scripts/squirrel_watch.py --out $LAB_RUN/watch_curve_s9002 --arms full=$LAB_RUN/full,plain=$LAB_RUN/plain --until $LAB_RUN/TRAINED --last 6 --device cuda:0 --gpus 0 --seed 9002 --delay 30 $W > $LAB_RUN/watch_curve_s9002.log 2>&1 &
   w2=$!
-  for seed in 9001 9002 9003 9004; do ~/venvs/gpu/bin/python scripts/squirrel_watch.py --out $LAB_RUN/watch_parent_s$seed --ref parent_s$seed=$C/learner.pt --device cuda:1 --seed $seed $W --delay 60 > $LAB_RUN/watch_parent_s$seed.log 2>&1; done &
+  wait $s2
+  (for seed in 9001 9002 9003 9004; do ~/venvs/gpu/bin/python scripts/squirrel_watch.py --out $LAB_RUN/watch_final_s$seed --ref parent_s$seed=$C/learner.pt,full_s$seed=$LAB_RUN/full/learner.pt,plain_s$seed=$LAB_RUN/plain/learner.pt --device cuda:1 --gpus 1 --seed $seed --delay 60 $W > $LAB_RUN/watch_final_s$seed.log 2>&1; done) &
   w3=$!
   wait $w1
   wait $w2
   wait $w3
-  for seed in 9001 9002; do ~/venvs/gpu/bin/python scripts/squirrel_watch.py --out $LAB_RUN/watch_final_s$seed --ref full_s$seed=$LAB_RUN/full/learner.pt,plain_s$seed=$LAB_RUN/plain/learner.pt --device cuda:2 --seed $seed $W > $LAB_RUN/watch_final_s$seed.log 2>&1; done
-  ~/venvs/gpu/bin/python scripts/l6_compare.py $LAB_RUN/watch_final_s9001 $LAB_RUN/watch_final_s9002 $LAB_RUN/watch_s9003 $LAB_RUN/watch_s9004 $LAB_RUN/watch_parent_s9001 $LAB_RUN/watch_parent_s9002 $LAB_RUN/watch_parent_s9003 $LAB_RUN/watch_parent_s9004 --a full@0 --b plain@0 --parent parent@0 > $LAB_RUN/compare_final.json
-  ~/venvs/gpu/bin/python scripts/l6_compare.py $LAB_RUN/watch_s9001 $LAB_RUN/watch_s9002 > $LAB_RUN/compare_curve.json
+  ~/venvs/gpu/bin/python scripts/l6_compare.py $LAB_RUN/watch_final_s9001 $LAB_RUN/watch_final_s9002 $LAB_RUN/watch_final_s9003 $LAB_RUN/watch_final_s9004 --a full@0 --b plain@0 --parent parent@0 > $LAB_RUN/compare_final.json
+  ~/venvs/gpu/bin/python scripts/l6_compare.py $LAB_RUN/watch_curve_s9001 $LAB_RUN/watch_curve_s9002 > $LAB_RUN/compare_curve.json
 ---
 Owner override D042 ("you need to complete the build in one go and then test it and run brain surgery on it after live runs").
 The commands are L6-trace's (its log is this card's trace, lab/cards/L6-run.trace.md) with 180 live minutes and a checkpoint every 30
 minutes. The plain arm is L3's system on the same budget; with every new switch off the code trains bit-identically to 68586e07.
 
-Reads (evaluation telemetry only): every 30-minute checkpoint of both arms on seeds 9001-9002 (the curve of play against hours), the
-final checkpoints (learner.pt) on all four seeds (the verdict, 192 lives per arm), the parent on all four seeds (the no-regression
-line). Both arms' end surgery: pull shares per optimiser, the sense heads before real hits and deaths, imagination drift against real
+Reads (evaluation telemetry only), spread over the three GPUs: every 30-minute checkpoint of both arms on seeds 9001 and 9002 (the
+curve of play against hours), the final checkpoints (learner.pt) and the parent on all four seeds (the verdict, 192 lives each; the
+parent is read again with this code because R305 found its read differs from R300's, not because of this build). Both arms' end surgery: pull shares per optimiser, the sense heads before real hits and deaths, imagination drift against real
 play (R248's test), dead and saturated units, credit before payments and deaths.
 
 Beside the primary, reported for both arms: health lost and hits per body-minute, climbs above 1,600 on the mountain (Q4's primary),
