@@ -703,8 +703,8 @@ def wire(agent, a, run):
         agent.pain_c = float(a.pain_c)
     if getattr(a, "pain_out", None) is not None:
         agent.pain_out = bool(a.pain_out)
-    if getattr(a, "keep", None) is not None:
-        agent.learn_keep = bool(a.keep)
+    if getattr(a, "learn_keep", None) is not None:
+        agent.learn_keep = bool(a.learn_keep)
     if agent.replay is not None:
         agent.replay.pain_returns = not agent.pain_out
     if agent.pawr and not (a.pay == "records" and a.death_cost > 0 and not a.shuffle and 1 <= agent.pawr_k <= agent.T - 10):
@@ -1052,7 +1052,7 @@ def main():
     ap.add_argument("--novelty-from", default="", help="start the novelty memory (cells and lifelong counts) from this novelty.pt")
     ap.add_argument("--coin-pay", type=float, default=0.1, help="reward per new coin of a course visit, read from the screen (counter ratchet per visit)")
     ap.add_argument("--star-pay", type=float, default=20.0, help="reward per new star, read from the screen's star counter (ratchet per save); a star also ends the life for records and reviews")
-    ap.add_argument("--keep", type=int, default=None, help="1: a learned keep-pressing head decides each tick whether to hold the previous pad (replacing the fixed --stick hold); its choices are credited by self-imitation and the decision credit (default: the checkpoint's, else 0)")
+    ap.add_argument("--learn-keep", type=int, default=None, help="1: a learned keep-pressing head decides each tick whether to hold the previous pad (replacing the fixed --stick hold); its choices are credited by self-imitation and the decision credit (default: the checkpoint's, else 0)")
     ap.add_argument("--pain-out", type=int, default=None, help="1: sensed pain stays out of the stored rewards (critic, reward head, self-imitation) and is read only by the decision credit and the danger head (default: the checkpoint's, else 0)")
     a = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True

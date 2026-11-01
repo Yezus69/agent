@@ -21,7 +21,7 @@ command: |
   PL=/home/yezus/agent/runs/lab/L0-fit/20261031-180224/fit/place.pt
   RB=/home/yezus/agent/runs/lab/L3-upgrade/20261031-185642/up/rubrics
   A="--labels $L --seed 21 --beta 0.01 --sil 0.05 --stick 0.75 --batch 32 --focus 0.5 --old 0 --ratio 16 --envs 32 --restart-every 6 --keep-min 10 --archive 0 --cap 900000 --gpus 2 --progress 1 --ps-every 4 --frames 1 --ps-median 200 --death-cost 1.0 --ckpt $C/learner.pt --judged-boot $B --judge-review 20 --judge-every 120 --judge-effort high --judge-margin 1.0 --pay records --relabel 1 --repay 1 --relabel-from $C/judge.jsonl --ps-tau 5 --ps-huber 2 --judged-front 32 --judged-share 0.25 --ps-pre 2000 --pawr 0.05 --pawr-k 30 --pawr-warm 1000 --save-replay 0 --minutes 30 --judge-game 1 --judge-rubric-dir $RB --reader $RD --coin-pay 0.1 --star-pay 20 --health $H --pain 1 --pain-out 1 --pain-k 10 --pain-c 10"
-  ~/venvs/gpu/bin/python scripts/squirrel.py --run $LAB_RUN/explore $A --place $PL --novelty-pay 0.5 --keep 1 --device cuda:0 --learn-device cuda:0 > $LAB_RUN/explore.log 2>&1 &
+  ~/venvs/gpu/bin/python scripts/squirrel.py --run $LAB_RUN/explore $A --place $PL --novelty-pay 0.5 --learn-keep 1 --device cuda:0 --learn-device cuda:0 > $LAB_RUN/explore.log 2>&1 &
   p1=$!
   sleep 60
   ~/venvs/gpu/bin/python scripts/squirrel.py --run $LAB_RUN/plain $A --device cuda:1 --learn-device cuda:1 > $LAB_RUN/plain.log 2>&1 &
