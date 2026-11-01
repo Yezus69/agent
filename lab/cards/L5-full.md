@@ -4,7 +4,7 @@ question: Q4
 kind: instrument
 author: claude-opus-5-5
 charter: f90421b48e25
-hypothesis: L4's plain arm climbed in bursts during training but its final policy did not climb in frozen play (11 ticks above 1,600 in 96 lives) because 69 percent of the actor's update is self-imitation, which only raises choices that beat the critic and never lowers worse ones. Adding a signed update on real decisions (exact return minus the critic's value, normalised) held by a trust region (KL to an EMA copy of the actor) to exactly L4's plain arm makes the climb stick: more frozen-play height and summit approach than L4 plain after the same 21.5 body-hours, without more deaths.
+hypothesis: L4's plain arm climbed in bursts during training but its final policy did not climb in frozen play (11 ticks above 1,600 in 96 lives) because 69 percent of the actor's update is self-imitation, which only raises choices that beat the critic and never lowers worse ones. Adding a signed update on real decisions (exact return minus the critic's value, normalised) held by a trust region (KL to an EMA copy of the actor) to exactly L4's plain arm makes the climb stick - more frozen-play height and summit approach than L4 plain after the same 21.5 body-hours, without more deaths.
 falsifier: Any of - a crash or NaN; press runaway (summed press rate in the last play row above 1.5 times the first); frozen ticks above 1,600 and closest summit approach on seeds 9001-9002 no better than L4 plain's (11 ticks, closest 3,934 and 4,054); frozen deaths above 1.5 times L4 plain's 39.
 primary: none - an instrument; frozen-read height, summit approach and deaths beside L4 plain on the same seeds (evaluation-only telemetry); training-time climbing per 5 game-minutes
 p_success: 0.35
