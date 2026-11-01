@@ -1509,3 +1509,23 @@ def test_dense_reviews_with_zoom_and_terra_bar_run_together_and_zoom_the_top_par
     assert zs
     zc = [c for c in sorted((run / "judged").glob("c*.npz")) if len(np.load(c)["ts"]) == zs[0]["frames"]]
     assert zc and np.load(zc[0])["ts"].min() >= 900
+
+
+def test_slow_actor_rate_sets_how_far_the_trust_region_reference_lags(tmp_path):
+    ag = Squirrel(2, DEV, seed=5, cap=4000, batch=2, seq=64, warm=10 ** 9)
+    ag.kl_actor, ag.slow_rate = 0.2, 0.999
+    rng = np.random.default_rng(0)
+    for t in range(200):
+        ag.observe(rng.integers(-40, 40, (2, *GRID, K), dtype=np.int8), np.zeros(2, np.float32), np.full(2, t == 0))
+        ag.act()
+    with torch.no_grad():
+        for p in ag.actor_slow.parameters():
+            p.add_(0.5)
+    w0 = [p.detach().clone() for p in ag.actor_slow.parameters()]
+    ag.train_step()
+    a1 = [p.detach().clone() for p in ag.actor.parameters()]
+    moved = [((s - w) - 0.001 * (a - w)).abs().max().item() for s, w, a in zip(ag.actor_slow.parameters(), w0, a1, strict=True)]
+    gap = [(a - w).abs().max().item() for w, a in zip(w0, a1, strict=True)]
+    assert max(moved) < 1e-6 and min(gap) > 0.4 and np.isfinite(ag.stats["kl_actor"])
+    ag.save(tmp_path / "c.pt")
+    assert sq.load(str(tmp_path / "c.pt"), 2, DEV).slow_rate == 0.999

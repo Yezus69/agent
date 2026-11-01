@@ -619,7 +619,7 @@ class Squirrel(nn.Module):
         self.make_opt()
         self.replay = Replay(cap, n, arrays, deter=self.rssm.deter) if learn else None
         self.stores, self.pawr, self.pawr_k, self.pawr_warm, self.pain_k, self.pain_c, self.pain_out = None, 0.0, 10, 1000, None, 1.0, False
-        self.learn_keep, self.signed, self.kl_actor = False, 0.0, 0.0
+        self.learn_keep, self.signed, self.kl_actor, self.slow_rate = False, 0.0, 0.0, 0.99
         self.use_sc, self.wm_senses, self.ps_wm, self.pain_im, self.cont_im, self.burn_in, self.live_focus, self.ps_last = False, False, 0.0, 0.0, False, 0, 0.0, {}
         self.pay_cfg, self.sense_adv, self.focus_harm, self.focus_front = None, 0.0, False, False
         self.rng, self.arng = np.random.default_rng(seed), np.random.default_rng([seed, 99])
@@ -1084,7 +1084,7 @@ class Squirrel(nn.Module):
             for s, c in zip(self.slow.parameters(), self.critic.parameters()):
                 s.mul_(0.98).add_(c, alpha=0.02)
             for s, c in zip(self.actor_slow.parameters(), self.actor.parameters()):
-                s.mul_(0.99).add_(c, alpha=0.01)
+                s.mul_(self.slow_rate).add_(c, alpha=1.0 - self.slow_rate)
         self.updates += 1
         if log:
             self.stats = {"rec": float(rec.mean().detach()), "rew": float(rew.mean().detach()), "dyn": float(dyn.mean().detach()), "rep": float(rep.mean().detach()), "ens": float(ens.detach()),
@@ -1246,7 +1246,7 @@ class Squirrel(nn.Module):
                 "rng": self.rng.bit_generator.state, "gen": self.gen.get_state(), "torch": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
                 "cfg": {"n": self.n, "shuffle": self.shuffle, "beta": self.beta, "ratio": self.ratio, "size": self.size, "B": self.B, "T": self.T, "Hz": self.Hz, "old": self.old,
                         "gamma": self.gamma, "lam": self.lam, "eta": self.eta, "warm": self.warm, "contrast": self.contrast_w, "goal_p": self.goal_p,
-                        "mc": self.mc, "sil": self.sil, "stick": self.stick, "lr": self.lr, "ps_delta": self.ps_delta, "imag_ps": self.imag_ps, "pawr": self.pawr, "pawr_k": self.pawr_k, "pawr_warm": self.pawr_warm, "pain_k": self.pain_k, "pain_c": self.pain_c, "pain_out": self.pain_out, "keep": self.learn_keep, "signed": self.signed, "kl_actor": self.kl_actor, "cap": None if self.replay is None else self.replay.c * self.n,
+                        "mc": self.mc, "sil": self.sil, "stick": self.stick, "lr": self.lr, "ps_delta": self.ps_delta, "imag_ps": self.imag_ps, "pawr": self.pawr, "pawr_k": self.pawr_k, "pawr_warm": self.pawr_warm, "pain_k": self.pain_k, "pain_c": self.pain_c, "pain_out": self.pain_out, "keep": self.learn_keep, "signed": self.signed, "kl_actor": self.kl_actor, "slow_rate": self.slow_rate, "cap": None if self.replay is None else self.replay.c * self.n,
                         "use_sc": self.use_sc, "wm_senses": self.wm_senses, "ps_wm": self.ps_wm, "pain_im": self.pain_im, "cont_im": self.cont_im, "burn_in": self.burn_in, "live_focus": self.live_focus,
                         "pay_cfg": self.pay_cfg, "sense_adv": self.sense_adv, "focus_harm": self.focus_harm, "focus_front": self.focus_front},
                 "replay_t": None if self.replay is None else self.replay.t}
@@ -1424,7 +1424,7 @@ def load(path, n, device="cuda", learn=True, replay=True, **kw):
     agent.pawr_warm = int(cfg.get("pawr_warm", 1000))
     agent.pain_k, agent.pain_c, agent.pain_out = cfg.get("pain_k"), float(cfg.get("pain_c", 1.0)), bool(cfg.get("pain_out", False))
     agent.learn_keep = bool(cfg.get("keep", False))
-    agent.signed, agent.kl_actor = float(cfg.get("signed", 0.0)), float(cfg.get("kl_actor", 0.0))
+    agent.signed, agent.kl_actor, agent.slow_rate = float(cfg.get("signed", 0.0)), float(cfg.get("kl_actor", 0.0)), float(cfg.get("slow_rate", 0.99))
     agent.use_sc, agent.wm_senses, agent.ps_wm = bool(cfg.get("use_sc", False)), bool(cfg.get("wm_senses", False)), float(cfg.get("ps_wm", 0.0))
     agent.pain_im, agent.cont_im, agent.burn_in, agent.live_focus = float(cfg.get("pain_im", 0.0)), bool(cfg.get("cont_im", False)), int(cfg.get("burn_in", 0)), float(cfg.get("live_focus", 0.0))
     agent.pay_cfg, agent.sense_adv, agent.focus_harm, agent.focus_front = cfg.get("pay_cfg"), float(cfg.get("sense_adv", 0.0)), bool(cfg.get("focus_harm", False)), bool(cfg.get("focus_front", False))
