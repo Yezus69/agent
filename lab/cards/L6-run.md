@@ -8,7 +8,7 @@ hypothesis: The full build of D042 (L6-trace), continued from q4_pay_learn for 3
 falsifier: On the final checkpoints' frozen reads (seeds 9001-9004, 192 lives per arm), fewer than 8 full-arm lives climb above 1,600 on the mountain path before a first death, or that count does not exceed both the plain arm's and the parent's at one-sided Fisher p < 0.05 (Q4's exit test); course entries before a first death below the parent's at one-sided Fisher p < 0.05 is a regression either way.
 primary: Q4's primary - frozen lives (48 bodies x 6 game-minutes from power-on, seeds 9001-9004) that climb above 1,600 on the mountain path before a first death, full against plain and the parent at the final checkpoint
 effect: about 0-2 -> at least 8 of 192 lives (Q4's bar); stars are reported but cannot be the primary while their rate is 0 (charter)
-base_rate: 0 to 2 of 192 frozen lives climb above 1,600 on the mountain path (L4, L5: 0 of 96; R262 frozen copy 0 of 192, learn 2 of 432 over all reads)
+base_rate: 0 to 2 of 192 frozen lives climb above 1,600 on the mountain path (L4 and L5 0 of 96, R262 frozen copy 0 of 192, learn 2 of 432 over all reads)
 base_rate_source: R302
 exposure_body_hours_per_arm: 150
 max_hours: 5
