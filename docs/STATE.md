@@ -1,27 +1,28 @@
-# State (core, 2026-11-01 04:30 CST): L8-run is running (replay imitation, no trust region); score it with scripts/l7_signs.py
+# State (core, 2026-11-01 05:45 CST): L9-run (3 hours, continuing L8-run's sign of life) is running; score with scripts/l7_signs.py
 
 - **11-01 early morning (D046, the owner: stop paying the commute, Terra on the frontier, zoom live, sign of life before long runs).**
   What was learned, in order:
   - **R308 (offline):** today's records paid the commute 51 percent, the frontier 2; records above the agent's own typical session peak
-    pay the commute 0 and the Chain Chomp's plateau, post and the mountain 96 percent. The progress sense resolves the course poorly
-    (Chomp area +0.5 units over the lower battlefield, Terra +1.4); near the Chomp the agent loses 23 wedges and dies 1.2 times per
-    body-minute there, so the 10-fold pain credit taught avoidance of the post.
-  - **R309 (L7-trace, BR):** with no positive reward left, self-imitation fell to 0 and imagination's biases ran the actor away.
-  - **R310 (L7-trace2, PP):** a trust region (KL to a slow actor) stopped the runaway; frontier pay was frontier-only but sparse, and the
+    pay the commute 0 and the Chain Chomp's plateau, post and the mountain 96 percent. The progress sense resolves the course poorly;
+    near the Chomp the agent loses 23 wedges and dies 1.2 times per body-minute there, so pain counts once and a death 0.5.
+  - **R309 (L7-trace, BR) / R310 (L7-trace2, PP):** with no positive reward left the actor ran away; a trust region stopped that, but the
     agent drifted onto the dead-end east hillside.
-  - **R311 (L7-run, VN, 1 hour):** no sign of life (1 of 5 bars): frontier reach per course life 0.18 to 0.02, commute 0.26 to 0.46 of
-    play, frozen course 33/48 vs the parent's 46. **Cause, measured with scripts/drift.py:** the world model's state drifts under the
-    actor - on the same windows the parent's choices and the child's differ by KL 0.74 on the commute, 0.72 of it from the state alone,
-    0.02 from the actor. L3's plain arm survives the same drift because its actor re-fits through self-imitation on commute pay (actor
-    change 0.24 cancels part of a 0.19 state drift). The trust region made it worse: it held the actor still while its inputs moved.
-  - **R312 (L8-trace, PP, 20 min):** replay imitation (`--bc`, commit ca180ff5: the actor imitates its own replayed fresh decisions on
-    the current state, no pay) keeps the walk - commute 0.31 to 0.23 of play, frozen course 47/48 with 2 deaths (parent 46, 8) - but not
-    the route: hillside 0.10 to 0.26, frozen lives near the post 1 vs 12. The progress bar at the 50th percentile paid the hillside (the
-    sense rates it 2.0 vs the plateau 2.5); Terra separates them (+7 vs -1).
-  - **Running: L8-run** (launched 04:19 CST, lab/cards/L8-run.md, runs/lab/L8-run/20261101-041921): one arm, 60 live minutes from
-    q4_pay_learn, replay imitation 0.2 and no trust region, the live progress bar at the 75th percentile, Terra's relabel bar at the 50th,
-    Terra's fine notebook, dense reviews, zoom 2, pain counted once, a death 0.5; frozen reads of the parent and the 15/30/45/60-minute
-    checkpoints on seed 9001. Score: `scripts/l7_signs.py runs/lab/L8-run/20261101-041921 --frozen front60_s9001 --plain none`.
+  - **R311 (L7-run, VN, 1 h):** frontier reach 0.18 to 0.02, the walk lost. **Cause (scripts/drift.py):** the world model's state drifts
+    under the actor (choice change on fixed commute windows 0.74, 0.72 of it from the state, 0.02 from the actor); L3's system survives
+    because self-imitation on commute pay keeps re-fitting the actor; the trust region made it worse.
+  - **R312 (L8-trace, PP):** replay imitation (`--bc`, ca180ff5: imitate own replayed decisions on the current state, no pay) keeps the
+    walk (frozen 47/48, 2 deaths); a progress bar at the 50th percentile paid the hillside (the sense rates it near the plateau).
+  - **R313 (L8-run, PP, sign of life, 4 of 5 bars):** replay imitation 0.2, no trust region, live bar 75th percentile, Terra's bar 50th:
+    frontier reach per course life 0.16 to 0.31 within the hour (p 0.0001), plateau 0.05 to 0.12 of play, hillside 0.02-0.05, commute
+    steady, pay 79 percent on the frontier and 0 in the commute, two training lives above 1,600 on the mountain; frozen frontier lives 8,
+    14, 16, 12 at 15-60 minutes against the parent's 14 (bar 4 fails), frozen deaths 17 vs 8; no pound on the post. Time within 300 units
+    of the stake did not rise (0.74 s per body-hour): the extra visits are to the Chomp's plateau, not the stake.
+  - **Running: L9-run** (launched 05:38 CST, lab/cards/L9-run.md, runs/lab/L9-run/20261101-053858): L8-run's arm continued from its own
+    end state (network, replay, Terra's notebook, judged pairs) for 180 live minutes; frozen reads after training of every 30-minute
+    checkpoint on seed 9001 and the final checkpoint with the parent on seeds 9002-9004 (the parent's 9001 read is L8-run's). Primary:
+    frozen frontier lives, final vs parent, 4 seeds pooled. Training ends about 08:42, reads about 09:30. Score:
+    `scripts/l7_signs.py runs/lab/L9-run/20261101-053858 --frozen final_s9001 --plain none --l8 1` (seed 9001; pool the other seeds from
+    watch_s9002-9004).
   - **The build (all behind switches, off = bit-identical, 68 tests):** `--pay bar`, `--relabel-bar`, `--judge-dense`,
     `--judge-rubric-fine`, `--judged-front-by peak`, `--focus-front`, `--actor-slow-rate`, `--bc`; pays.jsonl; surgery mirrors the KL and
     imitation terms; scripts/payrule.py, drift.py, l7_check.py, l7_signs.py, l7_watchdog.py.
