@@ -13,9 +13,14 @@
     bars as the reviewer (within-life order 0.71 vs Terra 0.946); Terra stays. **R305 (L6-trace, 15 min):** the progress sense drives
     19 percent of the world model's step; frontier imagination no longer drifts (+0.02 vs -2.12 sense units in 15 steps); pain head
     foresees hits at AUC 0.84; imagination still only 5.5 percent of the actor; no survival gain yet (deaths 22 vs plain 20, parent 8).
-  - **Running: L6-run** (runs/lab/L6-run/20261101-003706, launched 00:37): full vs plain (L3's system) for 3 live hours from q4_pay_learn,
-    8 Terra reviews per round each; then both surgeries and frozen reads spread over the GPUs. Primary: frozen deaths per life, full vs
-    plain on seeds 9001-9004; no regression of course entries vs the parent.
+  - **Owner 11-01 ~00:55 (D043): the goal is stars, not survival** - every L6 verdict is Q4's climb toward the King Bob-omb star, with
+    the summit, the Chain Chomp's post, coins and stars beside it; deaths only a side line.
+  - **Running: L6-run2** (runs/lab/L6-run2/20261101-005857, launched 00:58, D044 "Yes, restart now"): L6-run (R306, stopped at 25 min)
+    restarted with two corrections - its full arm's self-imitation weight tripled in 12 min because --live-focus replayed the commute's
+    payments and imagination's sense change sat in self-imitation's baseline; now --focus-harm 1 and --sense-adv 1.0. Full vs plain for 3
+    live hours from q4_pay_learn; every 30-min checkpoint read frozen on seed 9001 during training; then surgeries, curve on 9002, finals
+    and the parent on 9001-9004 (compare_final.json, compare_curve.json). Stop rules: runaway, entropy below 1.2, hack meters above 0.3,
+    crash, Codex 78 - checked by scripts/l6_watchdog.py.
   - Codex meter 61-62 of the 80 cap until 11-04 19:11 (the account shows two free full-reset credits - the owner's, untouched).
 
 - **System map (31 Oct, 68586e07):** docs/SYSTEM.md (code map with line numbers, every pay signal and loss, the measured pull,
@@ -55,10 +60,7 @@
   landed 0 ground pounds near it (it pounds about 23 times per BoB body-hour elsewhere). Every life heads for the white slope, the
   highest-rated place it has visited. The reward still knows only visited places: exploration toward targets Terra values but the
   agent has not reached is the next thing to solve, then act-level credit for the pounds.
-- **Lean side branch (D040, R296-R299, couch/agent/lean.py, scripts/lean*.py):** one recurrent PPO net on tokens. Kept as a record:
-  PPO without an anchor forgot the castle walk in 15 minutes (course 43/48 -> 0/48); with a KL anchor no collapse but no gain. Its
-  temporal-contrastive place sense (runs/lab/L0-fit/20261031-180224/fit/place.pt) orders frames by time apart and did not pay
-  camera turns - a candidate exploration sense for the system above.
+- **Lean side branch (D040, R296-R299):** one recurrent PPO net on tokens (couch/agent/lean.py); kept as a record, not the system.
 
 ## What the system is
 
