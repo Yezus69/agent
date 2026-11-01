@@ -201,3 +201,44 @@ def test_trajectory_goals_stay_in_the_segment_and_ahead():
     assert ok.any()
     assert np.all(g[ok] >= r[ok]) and (g[ok] > r[ok]).mean() > 0.8
     assert np.all(ring.same(r[ok], g[ok], b[ok]))
+
+
+def _hands_batch(n=4):
+    torch.manual_seed(0)
+    hd, th = aim.Hands(h=32, g=16), aim.TwoHot()
+    xs = [torch.zeros(n, 15, 20, 64, dtype=torch.int8) for _ in aim.Hands.STACK]
+    a0 = torch.zeros(n, 8, dtype=torch.uint8)
+    xg = torch.zeros(n, 15, 20, 64, dtype=torch.int8)
+    return hd, th, xs, a0, xg
+
+
+def test_hands_loss_keeps_every_plain_row_and_only_winning_practice_rows():
+    hd, th, xs, a0, xg = _hands_batch()
+    act = torch.zeros(4, 8, dtype=torch.uint8)
+    G = torch.tensor([1.0, -1.0, 1.0, -1.0])
+    prac = torch.tensor([False, False, True, True])
+    _, _, st = aim.hands_loss(hd, th, xs, a0, a0, xg, torch.zeros(4), act, G, prac)
+    assert abs(st["kept"] - 0.75) < 1e-6
+
+
+def test_hands_loss_pushes_harder_toward_the_better_action():
+    hd, th, xs, a0, xg = _hands_batch(2)
+    act = torch.zeros(2, 8, dtype=torch.uint8)
+    act[0, 0], act[1, 0] = 3, 17
+    G = torch.tensor([2.0, -2.0])
+    f = hd.feat(xs, a0, a0)
+    lg = hd.logits(f, hd.goal(xg), torch.zeros(2)).detach().requires_grad_(True)
+    v = th.mean(hd.v(f)).detach()
+    A = G - v
+    w = torch.exp((A / A.std()).clamp(-3, 3))
+    lp = aim.logp(lg, act)
+    g = torch.autograd.grad(-(w * lp).sum() / w.sum(), lg)[0]
+    assert g[0, 3] < g[1, 17] < 0
+
+
+def test_goal_input_is_ignored_when_no_target_is_set():
+    hd, th, xs, a0, xg = _hands_batch(2)
+    f = hd.feat(xs, a0, a0)
+    g1, g2 = torch.randn(2, 16), torch.randn(2, 16)
+    assert torch.allclose(hd.logits(f, g1, torch.zeros(2)), hd.logits(f, g2, torch.zeros(2)))
+    assert not torch.allclose(hd.logits(f, g1, torch.ones(2)), hd.logits(f, g2, torch.ones(2)))

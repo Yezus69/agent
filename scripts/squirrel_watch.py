@@ -51,8 +51,8 @@ def presses(run):
 
 def read(a, name, ckpt, updates):
     run = Path(a.out) / f"read_{name}_u{updates}"
-    cmd = [sys.executable, str(Path(__file__).resolve().parent / "squirrel.py"), "--run", str(run), "--frozen", "1", "--rt", "0", "--envs", str(a.envs), "--hours", str(a.envs * a.minutes / 60),
-           "--ckpt", str(ckpt), "--device", a.device, "--gpus", a.gpus, "--seed", str(a.seed), "--archive", "1", "--size", a.size, "--log-every", "15"] + (["--stick", str(a.stick)] if a.stick is not None else []) + (["--reader", a.reader] if a.reader else [])
+    cmd = [sys.executable, str(Path(__file__).resolve().parent / a.driver), "--run", str(run), "--frozen", "1", "--rt", "0", "--envs", str(a.envs), "--hours", str(a.envs * a.minutes / 60),
+           "--ckpt", str(ckpt), "--device", a.device, "--gpus", a.gpus, "--seed", str(a.seed), "--archive", "1", "--size", a.size, "--log-every", "15"] + (["--stick", str(a.stick)] if a.stick is not None else []) + (["--reader", a.reader] if a.reader else []) + a.extra.split()
     t0 = time.time()
     for attempt in range(2):
         if attempt:
@@ -92,6 +92,8 @@ def main():
     ap.add_argument("--stick", type=float, default=None, help="every read holds the previous pad with this probability (the same for every checkpoint; default: each checkpoint's own)")
     ap.add_argument("--delay", type=float, default=0.0, help="seconds to wait before the first read (stagger parallel watchers: game ports are picked without cross-process locking)")
     ap.add_argument("--until", default="", help="stop once this file exists and every checkpoint present has been read")
+    ap.add_argument("--driver", default="squirrel.py", help="the driver script that plays a frozen read (aim.py for the Aim system: --ckpt is then a run or snapshot directory)")
+    ap.add_argument("--extra", default="", help="extra arguments passed to the driver, space-separated")
     ap.add_argument("--last", type=int, default=1, help="read this many of the newest unread checkpoints per arm on each pass (started after training: the last N, one after the other)")
     a = ap.parse_args()
     Path(a.out).mkdir(parents=True, exist_ok=True)

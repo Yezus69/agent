@@ -189,7 +189,7 @@ class TwoHot(nn.Module):
         return -(t * logits.float().log_softmax(-1)).sum(-1)
 
 
-def hands_loss(hd, th, xs, a0, a1, xg, gm, act, G, keep, beta=1.0, wmax=20.0):
+def hands_loss(hd, th, xs, a0, a1, xg, gm, act, G, prac, beta=1.0, wmax=20.0):
     f = hd.feat(xs, a0, a1)
     gz = hd.goal(xg)
     lg = hd.logits(f, gz, gm)
@@ -198,10 +198,13 @@ def hands_loss(hd, th, xs, a0, a1, xg, gm, act, G, keep, beta=1.0, wmax=20.0):
     lv = th.loss(vl, G)
     A = G - v
     sd = A.std().clamp(min=1e-3)
-    w = torch.exp((A / sd).clamp(-3.0, 3.0) / beta).clamp(max=wmax) * keep
+    keep = (~prac | (A > 0)).float()
+    w = (torch.exp((A / sd).clamp(-3.0, 3.0) / beta).clamp(max=wmax) * keep).detach()
     lp = logp(lg, act)
-    lpi = -(w.detach() * lp).sum() / w.sum().clamp(min=1.0)
-    return lpi, lv.mean(), {"awr_w": float(w.mean()), "adv_sd": float(sd), "v": float(v.mean()), "G": float(G.mean()), "lp": float(lp.mean())}
+    lpi = -(w * lp).sum() / w.sum().clamp(min=1.0)
+    with torch.no_grad():
+        st = {"awr_w": float(w.mean()), "adv_sd": float(sd), "v": float(v.mean()), "G": float(G.mean()), "lp": float(lp.mean()), "kept": float(keep.mean())}
+    return lpi, lv.mean(), st
 
 
 def key_of(ch):
@@ -262,8 +265,9 @@ def build_library(pads_ring, starts, rng, size=1024, wins=()):
 
 
 @torch.no_grad()
-def pairwise(m, za, zb, chunk=512):
-    return torch.cat([m.dist(za[i:i + chunk, None], zb[None]) for i in range(0, len(za), chunk)])
+def pairwise(m, za, zb, chunk=64):
+    with torch.autocast("cuda", torch.bfloat16, enabled=za.is_cuda):
+        return torch.cat([m.dist(za[i:i + chunk, None], zb[None]).float() for i in range(0, len(za), chunk)])
 
 
 class Graph:
@@ -443,26 +447,26 @@ def gather(src, rows, bodies, dev):
     return torch.index_select(flat, 0, idx).pin_memory().to(dev, non_blocking=True)
 
 
-def trajectory_goals(ring, r, b, rng, horizon=300):
+def trajectory_goals(ring, r, b, rng, horizon=300, floor=L):
     dt = (np.exp(rng.uniform(0.0, np.log(horizon + 1), len(r))) - 1).astype(np.int64)
-    g = r + dt
-    ok = (g < ring.t) & ring.same(r, np.minimum(g, ring.t - 1), b) & ring.lit[np.minimum(g, ring.t - 1) % ring.c, b]
-    return g, ok
+    ok = np.zeros(len(r), bool)
+    for _ in range(6):
+        g = r + dt
+        good = (g < ring.t) & ring.same(r, np.minimum(g, ring.t - 1), b) & ring.lit[np.minimum(g, ring.t - 1) % ring.c, b]
+        ok |= good
+        dt = np.where(ok, dt, np.minimum(dt, np.maximum(dt // 4, floor)))
+    return r + dt, ok
 
 
-def world_batch(ring, X, A, rng, B, dev, bodies=None, own=0.7, horizon=600):
+def world_batch(ring, X, A, rng, B, dev, bodies=None, horizon=600):
     r, b = ring.anchors(rng, B, bodies)
     if r is None:
         return None
-    gr, gb = ring.lits(rng, B, bodies)
-    if len(gr) < B:
-        return None
     tg, ok = trajectory_goals(ring, r, b, rng, horizon)
-    use = ok & (rng.random(B) < own)
-    gr, gb = np.where(use, tg, gr), np.where(use, b, gb)
-    gdt = torch.as_tensor(np.where(use, tg - r, -1), device=dev)
+    gr = np.where(ok, tg, r + L)
+    gdt = torch.as_tensor(gr - r, device=dev)
     rows = np.concatenate([r, r + L, gr])
-    bs = np.concatenate([b, b, gb])
+    bs = np.concatenate([b, b, b])
     k0, k2, k1 = ring.state_rows(rows, bs)
     x0, x2 = gather(X, k0, bs, dev), gather(X, k2, bs, dev)
     a0, a1 = gather(A, k0, bs, dev), gather(A, k1, bs, dev)

@@ -163,7 +163,12 @@ class Mind:
         out[ok] = total.float().cpu().numpy()
         return out, j
 
-    def step(self, t, lit, first_life, ring_row, body_reward):
+    @torch.no_grad()
+    def step(self, *args):
+        with torch.autocast("cuda", torch.bfloat16):
+            return self._step(*args)
+
+    def _step(self, t, lit, first_life, ring_row, body_reward):
         a, n = self.a, self.n
         for i in np.flatnonzero(first_life):
             self.paid[i] = set()
@@ -589,6 +594,22 @@ def hands_learner(cfg, arrays):
     save(run / "hands.pt")
 
 
+def save_memory(path, memory):
+    tmp = Path(str(path) + ".tmp.npz")
+    np.savez(tmp, lib=memory["lib"], wins=memory["wins"], l0=memory["land"][0], l2=memory["land"][1], a0=memory["land"][2], a1=memory["land"][3])
+    os.replace(tmp, path)
+
+
+def snapshot(run, name):
+    import shutil
+    d = Path(run) / name
+    d.mkdir(parents=True, exist_ok=True)
+    for src, dst in (("world_pub.pt", "world.pt"), ("hands_pub.pt", "hands.pt"), ("targets.pt", "targets.pt"), ("memory.npz", "memory.npz")):
+        if (Path(run) / src).exists():
+            shutil.copy(Path(run) / src, d / dst)
+    return d
+
+
 def from_old_replay(path, ring):
     from aim_fit import from_old
     old, off = from_old(path)
@@ -715,6 +736,8 @@ def main():
                 memory = {"lib": z["lib"], "wins": z["wins"], "land": [z["l0"], z["l2"], z["a0"], z["a1"]]}
         elif learn and ring.t > 1000:
             memory = memory_from_ring(ring, mind, rng, a.lib, a.landmarks, [], dev)
+            if memory is not None:
+                save_memory(run / "memory.npz", memory)
         mind.refresh(memory)
     from couch.adapter.fleet import make
     gpus = tuple(int(g) for g in a.gpus.split(","))
@@ -743,7 +766,10 @@ def main():
     hist_x = None
     hist_a = np.tile(NOPAD, (2, n, 1))
     frames = env.step(pads(prev_pad, n))
-    t_wall = t_log = t_mem = time.time()
+    t_wall = t_log = t_mem = t_snap = time.time()
+    if learn:
+        import shutil
+        shutil.copy(a.world, snapshot(run, "snap_m000") / "world.pt")
     w_mtime, last_reload = 0, 0.0
     acc = {"death": 0, "coin": 0, "star": 0, "written": 0, "late": 0, "press": np.zeros(NB), "ticks": 0, "stick": np.zeros(STICK), "held": 0, "reach_pay": 0.0, "death_pay": 0.0, "modes": np.zeros(3)}
     wins_rows = []
@@ -823,7 +849,7 @@ def main():
                         if now - t_mem >= a.memory_every or memory is None:
                             memory = memory_from_ring(ring, mind, rng, a.lib, a.landmarks, wins_rows[-64:], dev) or memory
                             if memory is not None:
-                                np.savez(run / "memory.npz", lib=memory["lib"], wins=memory["wins"], l0=memory["land"][0], l2=memory["land"][1], a0=memory["land"][2], a1=memory["land"][3])
+                                save_memory(run / "memory.npz", memory)
                             t_mem = now
                         mind.refresh(memory)
                     last_reload = now
@@ -873,6 +899,9 @@ def main():
                 print(json.dumps(rowl), flush=True)
                 t_log = now
                 acc = {k: (np.zeros_like(v) if isinstance(v, np.ndarray) else 0 if isinstance(v, int) else 0.0) for k, v in acc.items()}
+            if learn and a.keep_min and time.time() - t_snap >= a.keep_min * 60:
+                t_snap = time.time()
+                snapshot(run, f"snap_m{round((t_snap - t_wall) / 60):03d}")
             if (run / "STOP").exists():
                 break
     finally:

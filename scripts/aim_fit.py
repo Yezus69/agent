@@ -158,21 +158,26 @@ def evaluate(m, rings, held, dev, seed=1, tel=None):
     cand = cand[rng.choice(len(cand), 63, replace=False)]
     C = pad9(torch.as_tensor(cand, device=dev))
     pct_all, pct_post = [], []
-    for (ring, off), (k0, T) in zip(rings, tel or [(None, None)] * len(rings)):
-        r, b = ring.anchors(rng, 3000, held)
+
+    def pct_of(ring, r, b):
         z, h = encode_rows(m, ring, r, b, dev)
         zk, _ = encode_rows(m, ring, r + L, b, dev)
         own = m.dist(m.step(z, h, pad9(torch.as_tensor(ring.chunk(r, b), device=dev))), zk)
         q = torch.stack([m.dist(m.step(z, h, C[c:c + 1].expand(len(z), -1, -1)), zk) for c in range(len(C))], 1)
-        pct = ((q > own[:, None]).float().mean(1) + 0.5 * (q == own[:, None]).float().mean(1)).cpu().numpy()
-        pct_all.append(pct)
+        return ((q > own[:, None]).float().mean(1) + 0.5 * (q == own[:, None]).float().mean(1)).cpu().numpy()
+
+    for (ring, off), (k0, T) in zip(rings, tel or [(None, None)] * len(rings)):
+        r, b = ring.anchors(rng, 3000, held)
+        pct_all.append(pct_of(ring, r, b))
         if T is not None:
+            r, b = ring.anchors(rng, 60000, held)
             tick = r - off - 1 - k0
             ok = (tick >= 0) & (tick < len(T["level"]))
             lv = np.where(ok, T["level"][np.clip(tick, 0, len(T["level"]) - 1), b], -1)
             pos = T["pos"][np.clip(tick, 0, len(T["level"]) - 1), b]
-            near = ok & (lv == 9) & (np.hypot(pos[:, 0] - POST[0], pos[:, 2] - POST[1]) < 1000)
-            pct_post.append(pct[near])
+            near = np.flatnonzero(ok & (lv == 9) & (np.hypot(pos[:, 0] - POST[0], pos[:, 2] - POST[1]) < 1000))[:800]
+            if len(near):
+                pct_post.append(pct_of(ring, r[near], b[near]))
     pa = np.concatenate(pct_all)
     res["chunk_pct_mean"] = round(float(pa.mean()), 3)
     res["chunk_pct_top8"] = round(float((pa >= 56 / 63).mean()), 3)
@@ -206,6 +211,11 @@ def evaluate(m, rings, held, dev, seed=1, tel=None):
         res["place"] = {"n": int(len(i)), "near": int(near.sum()), "far": int(far.sum()), "spearman": round(spearman(sym, d3), 3),
                         "auc_near_far": round(auc(-sym[near], -sym[far]), 3) if near.sum() > 10 and far.sum() > 10 else None,
                         "d_near_median": round(float(np.median(sym[near])), 1) if near.any() else None, "d_far_median": round(float(np.median(sym[far])), 1) if far.any() else None}
+        if zi.shape[-1] == getattr(m, "cfg", {}).get("e", -1):
+            cs = (zi * zj).sum(-1).cpu().numpy()
+            res["place"]["auc_cos"] = round(auc(cs[near], cs[far]), 3) if near.sum() > 10 and far.sum() > 10 else None
+            nr = m.near(zi, zj).cpu().numpy()
+            res["place"]["auc_near_head"] = round(auc(nr[near], nr[far]), 3) if near.sum() > 10 and far.sum() > 10 else None
     return res
 
 
