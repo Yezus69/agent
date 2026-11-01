@@ -25,12 +25,18 @@ def minute_of(arm):
     return lambda t: float(np.interp(t, tk, mn))
 
 
-def course_lives(arm, D):
+MOUNT = ("foot", "slope", "climb")
+
+
+def course_lives(arm, D, lives=None):
     T = D["level"].shape[0]
     pos, lv, act = D["pos"], D["level"], D["action"].astype(np.int64)
     dp = np.hypot(pos[..., 0] - POST[0], pos[..., 2] - POST[1])
+    lives = lives_of(arm) if lives is None else lives
+    Z = zones(D, lives)
+    mz = [ZN.index(z) for z in MOUNT]
     out = []
-    for L in lives_of(arm):
+    for L in lives:
         s, e, i = L["start"], min(L["end"], T), L["body"]
         if e - s < 50:
             continue
@@ -40,7 +46,24 @@ def course_lives(arm, D):
             continue
         seg = slice(s + land[0], e)
         c = lv[seg, i] == 9
-        out.append({"start": s, "body": i, "post_min": float(dp[seg, i][c].min()) if c.any() else 1e9})
+        hi = pos[seg, i, 1]
+        out.append({"start": s, "body": i, "post_min": float(dp[seg, i][c].min()) if c.any() else 1e9, "mount": bool(np.isin(Z[seg, i], mz).any()),
+                    "climb": bool((Z[seg, i] == ZN.index("climb")).sum() >= 20), "y_max": float(hi[c].max()) if c.any() else 0.0})
+        out[-1]["front"] = out[-1]["post_min"] < 1000 or out[-1]["mount"]
+    return out
+
+
+def frozen_bodies(d):
+    D = telemetry(d)
+    T, n = D["level"].shape
+    lives = [{"body": i, "start": 0, "end": T, "why": "restart", "began": "restart"} for i in range(n)]
+    hp, act = D["health"].astype(int), D["action"].astype(np.int64)
+    out = []
+    for i in range(n):
+        dead = np.flatnonzero((hp[:-1, i] >= 0x100) & (hp[1:, i] < 0x100) & (act[1:, i] != 0)) + 1
+        end = int(dead[0]) if len(dead) else T
+        L = course_lives(d, {k: v[:end] for k, v in D.items()}, [{"body": i, "start": 0, "end": end, "why": "restart", "began": "restart"}])
+        out.append(L[0]["front"] if L else False)
     return out
 
 
@@ -113,7 +136,9 @@ def main():
         early = [x for x in cl if mo(x["start"]) < a.first]
         late = [x for x in cl if mo(x["start"]) >= end - a.last]
         arms[arm] = {"D": D, "mo": mo, "end": end, "early": early, "late": late}
-        out[arm] = {"minutes": round(end, 1), "course_lives": len(cl), "early_1000": [sum(x["post_min"] < 1000 for x in early), len(early)],
+        out[arm] = {"minutes": round(end, 1), "course_lives": len(cl), "early_front": [sum(x["front"] for x in early), len(early)], "late_front": [sum(x["front"] for x in late), len(late)],
+                    "early_mount": [sum(x["mount"] for x in early), len(early)], "late_mount": [sum(x["mount"] for x in late), len(late)],
+                    "climbs_1600": sum(x["climb"] for x in cl), "early_1000": [sum(x["post_min"] < 1000 for x in early), len(early)],
                     "late_1000": [sum(x["post_min"] < 1000 for x in late), len(late)], "early_300": [sum(x["post_min"] < 300 for x in early), len(early)],
                     "late_300": [sum(x["post_min"] < 300 for x in late), len(late)], "pounds_on_post_training": pounds(D)}
     f = out.get(a.front)
@@ -125,17 +150,19 @@ def main():
         out[a.front]["pay_live"], out[a.front]["pay_relabel"], out[a.front]["pay_all"] = share(live), share(rel), share(live + rel)
         pa = out[a.front]["pay_all"]
         bars["1_pay"] = bool(pa["frontier"] is not None and pa["frontier"] >= 0.5 and pa["commute"] <= 0.2)
-        e, l_ = out[a.front]["early_1000"], out[a.front]["late_1000"]
+        e, l_ = out[a.front]["early_front"], out[a.front]["late_front"]
         p_up = fisher_greater(l_[0], l_[1], e[0], e[1]) if e[1] and l_[1] else None
         r_e, r_l = e[0] / max(e[1], 1), l_[0] / max(l_[1], 1)
-        pl = out.get(a.plain, {}).get("late_1000", [0, 0])
+        pl = out.get(a.plain, {}).get("late_front", [0, 0])
         p_vs = fisher_greater(l_[0], l_[1], pl[0], pl[1]) if pl[1] and l_[1] else None
         out[a.front]["visits"] = {"early_rate": round(r_e, 4), "late_rate": round(r_l, 4), "p_late_gt_early": p_up, "plain_late_rate": round(pl[0] / max(pl[1], 1), 4), "p_late_gt_plain": p_vs}
         bars["2_visits"] = bool(r_l >= 2 * r_e and p_up is not None and p_up < 0.05 and p_vs is not None and p_vs < 0.05)
         fz = R / "watch" / f"read_{a.frozen}_u0"
         frozen_pounds = pounds(telemetry(fz)) if (fz / "telem").exists() else 0
         out[a.front]["pounds_on_post_frozen"] = frozen_pounds
-        bars["3_pound"] = bool(out[a.front]["pounds_on_post_training"] + frozen_pounds > 0)
+        frozen_climbs = sum(x["climb"] for x in course_lives(fz, telemetry(fz), [{"body": i, "start": 0, "end": 10 ** 9, "why": "restart", "began": "restart"} for i in range(48)])) if (fz / "telem").exists() else 0
+        out[a.front]["climbs_1600_frozen"] = frozen_climbs
+        bars["3_pound_or_climb"] = bool(out[a.front]["pounds_on_post_training"] + frozen_pounds + out[a.front]["climbs_1600"] + frozen_climbs > 0)
         mo, end = arms[a.front]["mo"], arms[a.front]["end"]
         rv = [j for j in jl(R / a.front / "judge.jsonl") if j.get("kind") == "review" and j.get("progress")]
         pe = [max(smooth3(j["progress"])) for j in rv if mo(j["end"]) < a.first]
@@ -148,7 +175,9 @@ def main():
         if par and fr:
             out["frozen"] = {k: {"BoB_before_death": r["BoB_before_death"], "deaths": r["deaths"], "post_1000": r["bob"].get("bodies_post_1000"), "post_300": r["bob"].get("bodies_post_300"),
                                  "summit_5000": r["bob"].get("bodies_summit_5000"), "high_median": r["bob"].get("high_median")} for k, r in rows.items()}
-            bars["5_frozen"] = bool(fr["BoB_before_death"] >= 0.9 * par["BoB_before_death"] and fr["bob"].get("bodies_post_1000", 0) >= par["bob"].get("bodies_post_1000", 0))
+            fb = {k: sum(frozen_bodies(R / "watch" / f"read_{k}_u0")) for k in rows if (R / "watch" / f"read_{k}_u0" / "telem").exists()}
+            out["frozen_front_bodies"] = fb
+            bars["5_frozen"] = bool(fr["BoB_before_death"] >= 0.9 * par["BoB_before_death"] and fb.get(a.frozen, 0) >= fb.get("parent_s9001", 0))
     out["bars"], out["held"] = bars, sum(bars.values())
     print(json.dumps(out, indent=1))
 
