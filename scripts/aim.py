@@ -124,10 +124,38 @@ class Mind:
         return z.float(), h
 
     @torch.no_grad()
-    def refresh(self, memory=None):
+    def calibrate(self, ring, n=8192):
+        k = len(self.ids)
+        self.th_hit, self.th_eng, self.th_stay = np.full(k, self.a.hit), np.full(k, self.a.engage), np.full(k, self.a.stay)
+        if ring is None or not k or ring.t - ring.lo() < 2000:
+            return
+        r = self.rng.integers(max(ring.lo() + 2, ring.t - 36000), ring.t, n * 2)
+        b = self.rng.integers(ring.n, size=n * 2)
+        ok = ring.lit[r % ring.c, b] & ring.same(r - 2, r, b)
+        r, b = r[ok][:n], b[ok][:n]
+        k0, k2, k1 = ring.state_rows(r, b)
+        rows = [ring.x[k0, b], ring.x[k2, b], ring.a[k0, b], ring.a[k1, b]]
+        zs = torch.cat([self.encode(*[v[s:s + 1024] for v in rows])[0] for s in range(0, len(r), 1024)])
+        with torch.autocast("cuda", torch.bfloat16):
+            d = torch.stack([self.m.dist(zs, self.zt[j][None].expand_as(zs)).float() for j in range(k)]).cpu().numpy()
+        q = lambda p: np.quantile(d, p, axis=1)
+        self.th_hit = np.clip(q(self.a.q_hit), self.a.hit, None)
+        self.th_eng = np.maximum(q(self.a.q_engage), self.th_hit * 2)
+        self.th_stay = np.maximum(q(self.a.q_stay), self.th_hit)
+
+    @torch.no_grad()
+    def refresh(self, memory=None, ring=None):
         ids = self.T.active() if self.T.items else []
         self.zt = self.encode(*self.T.stack(ids))[0] if ids else None
         self.ids = ids
+        self.calibrate(ring)
+        cal = self.run / "calib.json"
+        if ring is not None and ids:
+            json.dump({"ids": ids, "th_hit": self.th_hit.tolist(), "th_eng": self.th_eng.tolist(), "th_stay": self.th_stay.tolist(), "world_v": self.version}, open(cal, "w"))
+        elif ring is None and self.a.frozen and (Path(self.a.ckpt) / "calib.json").exists():
+            c = json.load(open(Path(self.a.ckpt) / "calib.json"))
+            if c["ids"] == ids:
+                self.th_hit, self.th_eng, self.th_stay = (np.array(c[k]) for k in ("th_hit", "th_eng", "th_stay"))
         if memory is not None:
             self.lib = Library(memory["lib"], wins=memory.get("wins")).to(self.dev)
             self.zl_rows = memory["land"]
@@ -153,14 +181,9 @@ class Mind:
         ok = j >= 0
         out = np.full(len(bodies), np.inf)
         if not ok.any():
-            return out, None
-        b = bodies[ok]
-        z = self.z[torch.as_tensor(b, device=self.dev)]
-        if self.graph is not None and self.graph.ctg is not None and self.graph.ctg.shape[1] == len(self.ids):
-            _, total, _ = self.graph.waypoint(z, self.zt, j[ok], lo=self.a.lo)
-        else:
-            total = self.m.dist(z, self.zt[torch.as_tensor(j[ok], device=self.dev)])
-        out[ok] = total.float().cpu().numpy()
+            return out, j
+        z = self.z[torch.as_tensor(bodies[ok], device=self.dev)]
+        out[ok] = self.m.dist(z, self.zt[torch.as_tensor(j[ok], device=self.dev)]).float().cpu().numpy()
         return out, j
 
     @torch.no_grad()
@@ -181,9 +204,9 @@ class Mind:
         if t % 10 == 0:
             free = np.flatnonzero(live & (self.state == 0))
             if len(free):
-                c, _ = self.cost(free)
-                for i, ci in zip(free, c):
-                    if ci <= a.engage:
+                c, jf = self.cost(free)
+                for i, ci, j in zip(free, c, jf):
+                    if j >= 0 and ci <= self.th_eng[j]:
                         self.state[i], self.t_state[i], self.left[i] = 1, t, 0
                         self.acc["engaged"] += 1
         busy = np.flatnonzero(live & (self.state > 0))
@@ -198,7 +221,7 @@ class Mind:
             if jj[k] < 0:
                 self.state[i] = 0
                 continue
-            if self.state[i] == 1 and dnow[k] <= a.hit:
+            if self.state[i] == 1 and dnow[k] <= self.th_hit[jj[k]]:
                 self.acc["reached"] += 1
                 if self.tgt[i] not in self.paid[i]:
                     self.paid[i].add(int(self.tgt[i]))
@@ -223,8 +246,9 @@ class Mind:
             else:
                 wz = ztn
             q = search(self.m, z, h, self.lib, wz).float()
-            prac_rows = np.array([self.state[i] == 2 and dnow[need[k]] <= 2 * a.hit for k, i in enumerate(b)])
-            allowed = (search(self.m, z[prac_rows], h[prac_rows], self.lib, ztn[prac_rows]).float() <= a.stay).cpu().numpy() if prac_rows.any() else None
+            prac_rows = np.array([self.state[i] == 2 and dnow[need[k]] <= 2 * self.th_hit[jn[k]] for k, i in enumerate(b)])
+            stay = torch.as_tensor(self.th_stay[jn[prac_rows]], device=self.dev, dtype=torch.float32)[:, None] if prac_rows.any() else None
+            allowed = (search(self.m, z[prac_rows], h[prac_rows], self.lib, ztn[prac_rows]).float() <= stay).cpu().numpy() if prac_rows.any() else None
             noise = torch.as_tensor(self.rng.random(q.shape) * a.tie, device=self.dev, dtype=q.dtype)
             best = (q + noise).argmin(1).cpu().numpy()
             qn, top5 = q.cpu().numpy(), torch.topk(-q, 5, dim=1).values.neg().cpu().numpy()
@@ -261,7 +285,7 @@ class Mind:
         acc, self.acc = self.acc, self.fresh()
         db, da = acc.pop("d_before"), acc.pop("d_after")
         return acc | {"search_ms": round(acc["search_ms"], 1), "d_before_med": round(float(np.median(db)), 2) if db else None, "d_pred_after_med": round(float(np.median(da)), 2) if da else None,
-                      "targets": len(self.ids) if self.zt is not None else 0, "lib": len(self.lib) if self.lib is not None else 0, "landmarks": len(self.graph.zl) if self.graph is not None else 0,
+                      "targets": len(self.ids) if self.zt is not None else 0, "th_hit": [round(float(v), 1) for v in getattr(self, "th_hit", [])], "th_eng": [round(float(v), 1) for v in getattr(self, "th_eng", [])], "lib": len(self.lib) if self.lib is not None else 0, "landmarks": len(self.graph.zl) if self.graph is not None else 0,
                       "world_v": self.version, "state": {"free": int((self.state == 0).sum()), "go": int((self.state == 1).sum()), "practice": int((self.state == 2).sum())}}
 
 
@@ -606,7 +630,7 @@ def snapshot(run, name):
     import shutil
     d = Path(run) / name
     d.mkdir(parents=True, exist_ok=True)
-    for src, dst in (("world_pub.pt", "world.pt"), ("hands_pub.pt", "hands.pt"), ("targets.pt", "targets.pt"), ("memory.npz", "memory.npz")):
+    for src, dst in (("world_pub.pt", "world.pt"), ("hands_pub.pt", "hands.pt"), ("targets.pt", "targets.pt"), ("memory.npz", "memory.npz"), ("calib.json", "calib.json")):
         if (Path(run) / src).exists():
             shutil.copy(Path(run) / src, d / dst)
     return d
@@ -660,7 +684,10 @@ def main():
     ap.add_argument("--p-target", type=float, default=0.75)
     ap.add_argument("--engage", type=float, default=300.0, help="ticks: a body pursues its target once the planned cost is at most this")
     ap.add_argument("--hit", type=float, default=10.0, help="ticks: the target is reached at this world-model distance")
-    ap.add_argument("--stay", type=float, default=25.0, help="ticks: practice draws chunks predicted to end at most this far from the target")
+    ap.add_argument("--stay", type=float, default=25.0, help="ticks: practice draws chunks predicted to end at most this far from the target (floor; calibrated per target)")
+    ap.add_argument("--q-hit", type=float, default=0.003, help="a target is reached when the body is nearer it than this share of its own recent moments (at least --hit)")
+    ap.add_argument("--q-engage", type=float, default=0.05, help="a body pursues its target once it is nearer than this share of its recent moments")
+    ap.add_argument("--q-stay", type=float, default=0.01)
     ap.add_argument("--edge", type=float, default=50.0)
     ap.add_argument("--lo", type=float, default=10.0)
     ap.add_argument("--commit", type=int, default=4)
@@ -741,7 +768,7 @@ def main():
             memory = memory_from_ring(ring, mind, rng, a.lib, a.landmarks, [], dev)
             if memory is not None:
                 save_memory(run / "memory.npz", memory)
-        mind.refresh(memory)
+        mind.refresh(memory, ring if learn else None)
     from couch.adapter.fleet import make
     gpus = tuple(int(g) for g in a.gpus.split(","))
     env = make(n, run / "sims", a.seed, shards=min(8, n), buttons=BUTTONS, gpus=gpus, restart_every=round(a.restart_every * 600))
@@ -854,7 +881,7 @@ def main():
                             if memory is not None:
                                 save_memory(run / "memory.npz", memory)
                             t_mem = now
-                        mind.refresh(memory)
+                        mind.refresh(memory, ring)
                     last_reload = now
                 mind.z, mind.hid = mind.encode(hist_x[-1], hist_x[-3], hist_a[-1], hist_a[-2])
                 plans = mind.step(t, lit, new_life, row, body_reward)
