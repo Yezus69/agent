@@ -230,6 +230,37 @@ def test_same_life_contrast_masks_other_lives():
     assert st2["nce"] > 0.0
 
 
+def test_player_history_matches_what_training_gathers_across_cuts():
+    n, T = 3, 120
+    ring = Ring(T * n, n)
+    rng = np.random.default_rng(0)
+    hist_x, hist_a, age = None, np.zeros((2, n, 8), np.uint8), np.zeros(n, int)
+    for t in range(T):
+        x = rng.integers(-5, 5, (n, 15, 20, 64)).astype(np.int8)
+        x[:, 0, 0, 0] = t
+        if t in (40, 77):
+            x[:] = 100
+        a = np.zeros((n, 8), np.uint8)
+        a[:, 0] = t % 25
+        f = np.array([t == 20] * n)
+        lit = np.array([t != 60] * n)
+        row = ring.add(x, a, f, lit, np.zeros(n, bool), np.zeros(n, np.uint8), np.full(n, -1, np.int16))
+        hist_x = np.repeat(x[None], 5, 0) if hist_x is None else np.concatenate([hist_x[1:], x[None]], 0)
+        hist_a = np.concatenate([hist_a[1:], a[None]], 0)
+        cut = (ring.seg[row % ring.c] != ring.seg[(row - 1) % ring.c]) if row > ring.lo() else np.ones(n, bool)
+        age = np.where(cut, 0, age + 1)
+        if t < 6:
+            continue
+        xs, a0, a1 = aim.serve_inputs(hist_x, hist_a, age, (0, 1, 2, 4))
+        b = np.arange(n)
+        for o, xo in zip((0, 1, 2, 4), xs):
+            k = np.where(ring.same(row - o, row, b), row - o, row) % ring.c
+            assert np.array_equal(xo, ring.x[k, b]), (t, o)
+        k0, k2, k1 = ring.state_rows(np.full(n, row), b)
+        assert np.array_equal(a0, ring.a[k0, b]) and np.array_equal(a1, ring.a[k1, b]), t
+        assert np.array_equal(xs[2], ring.x[k2, b]), t
+
+
 def _hands_batch(n=4):
     torch.manual_seed(0)
     hd, th = aim.Hands(h=32, g=16), aim.TwoHot()

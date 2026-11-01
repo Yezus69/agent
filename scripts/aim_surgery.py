@@ -37,7 +37,7 @@ def activity(model, x_fn):
     acts, hooks = {}, []
     for name, mod in model.named_modules():
         if isinstance(mod, torch.nn.SiLU):
-            hooks.append(mod.register_forward_hook(lambda m_, i_, o_, name=name: acts.setdefault(name, []).append(o_.detach().float().flatten(0, -2) if o_.dim() > 2 else o_.detach().float())))
+            hooks.append(mod.register_forward_hook(lambda m_, i_, o_, name=name: acts.setdefault(name, []).append(o_.detach().float().movedim(1, -1).flatten(0, -2) if o_.dim() == 4 else o_.detach().float().flatten(0, -2) if o_.dim() > 2 else o_.detach().float())))
     with torch.no_grad():
         x_fn()
     for h in hooks:
@@ -96,8 +96,9 @@ def main():
         h1, th = Hands().to(dev), TwoHot().to(dev)
         h1.load_state_dict(torch.load(hsrc, map_location=dev, weights_only=False)["net"])
         h0 = Hands().to(dev)
-        if a.hands0 and Path(a.hands0).exists():
-            h0.load_state_dict(torch.load(a.hands0, map_location=dev, weights_only=False)["net"])
+        h0src = a.hands0 or str(run / "hands_init.pt")
+        if Path(h0src).exists():
+            h0.load_state_dict(torch.load(h0src, map_location=dev, weights_only=False)["net"])
         rep["hands_rel_change"] = rel_change(h0.state_dict(), h1.state_dict())
         hi = ring.t - MC_H - L - 2
         r = rng.integers(max(ring.lo() + 6, hi - 200000), hi, 4096)
@@ -134,7 +135,7 @@ def main():
         pos = np.argwhere((ring.r > 0.2) & ring.lit)
         rows_pos = (pos[:, 0] - (ring.t % ring.c)) % ring.c + max(0, ring.t - ring.c)
         back = {}
-        for k in (0, 10, 30, 100):
+        for k in (1, 10, 30, 100):
             rr = rows_pos - k
             keep = (rr - 4 >= lo) & ring.same(rr, rows_pos, pos[:, 1])
             if keep.sum() < 8:
@@ -142,7 +143,7 @@ def main():
             rr, bb2 = rr[keep][:1024], pos[:, 1][keep][:1024]
             ks2 = [np.where(ring.same(rr - o, rr, bb2), rr - o, rr) % ring.c for o in Hands.STACK]
             with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
-                f = h1.feat([gather(X, q, bb2, dev) for q in ks2], gather(A, ks2[0], bb2, dev), gather(A, ks2[0], bb2, dev))
+                f = h1.feat([gather(X, q, bb2, dev) for q in ks2], gather(A, ks2[0], bb2, dev), gather(A, np.where(ring.same(rr - 1, rr, bb2), rr - 1, rr) % ring.c, bb2, dev))
                 v = th.mean(h1.v(f)).float().cpu().numpy()
             Gk = ring.G[rr % ring.c, bb2]
             back[f"{k}_ticks_before_pay"] = {"n": int(len(rr)), "G": round(float(Gk.mean()), 4), "V": round(float(v.mean()), 4), "adv": round(float((Gk - v).mean()), 4)}

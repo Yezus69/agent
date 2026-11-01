@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("KMP_BLOCKTIME", "0")
-from couch.agent.aim import L, MC_H, NB, NEUTRAL, STICK, Graph, Hands, Library, Ring, TwoHot, World, build_library, gather, hands_loss, sample, search, world_batch, world_loss
+from couch.agent.aim import L, MC_H, NB, NEUTRAL, STICK, Graph, Hands, Library, Ring, TwoHot, World, build_library, gather, hands_loss, sample, search, serve_inputs, world_batch, world_loss
 from couch.agent.judge import BASE, DEV, GAME_RUBRIC, REVIEW, game_review_prompt, game_rubric_prompt, game_zoom_prompt, life_sheets
 from squirrel import BUTTONS, HZ, Archive, Frames, Senses, Telem, TerraBar, pads, smooth3
 
@@ -146,16 +146,19 @@ class Mind:
     @torch.no_grad()
     def refresh(self, memory=None, ring=None):
         ids = self.T.active() if self.T.items else []
+        cal = None
+        if ring is None and self.a.frozen and (Path(self.a.ckpt) / "calib.json").exists():
+            cal = json.load(open(Path(self.a.ckpt) / "calib.json"))
+            ids = [j for j in cal["ids"] if j < len(self.T.items)]
         self.zt = self.encode(*self.T.stack(ids))[0] if ids else None
         self.ids = ids
-        self.calibrate(ring)
-        cal = self.run / "calib.json"
+        if cal is not None and cal["ids"] == ids:
+            self.th_hit, self.th_eng, self.th_stay = (np.array(cal[k]) for k in ("th_hit", "th_eng", "th_stay"))
+        else:
+            self.calibrate(ring)
         if ring is not None and ids:
-            json.dump({"ids": ids, "th_hit": self.th_hit.tolist(), "th_eng": self.th_eng.tolist(), "th_stay": self.th_stay.tolist(), "world_v": self.version}, open(cal, "w"))
-        elif ring is None and self.a.frozen and (Path(self.a.ckpt) / "calib.json").exists():
-            c = json.load(open(Path(self.a.ckpt) / "calib.json"))
-            if c["ids"] == ids:
-                self.th_hit, self.th_eng, self.th_stay = (np.array(c[k]) for k in ("th_hit", "th_eng", "th_stay"))
+            publish({"cfg": self.m.cfg, "net": self.m.state_dict(), "updates": self.version}, self.run / "world_play.pt")
+            json.dump({"ids": ids, "th_hit": self.th_hit.tolist(), "th_eng": self.th_eng.tolist(), "th_stay": self.th_stay.tolist(), "world_v": self.version}, open(self.run / "calib.json", "w"))
         if memory is not None:
             self.lib = Library(memory["lib"], wins=memory.get("wins")).to(self.dev)
             self.zl_rows = memory["land"]
@@ -301,7 +304,7 @@ def memory_from_ring(ring, mind, rng, lib_size, land_n, wins_rows, dev):
     r, b = r[ok], b[ok]
     if len(r) < 500:
         return None
-    wins = [ring.chunk(np.array([w[0]]), np.array([w[1]]))[0] for w in wins_rows if ring.lo() <= w[0] < ring.t - L]
+    wins = [ring.chunk(np.array([w[0] - L]), np.array([w[1]]))[0] for w in wins_rows if ring.lo() + 2 <= w[0] - L and w[0] < ring.t]
     lib = build_library(lambda k: ring.chunk(np.array([r[k]]), np.array([b[k]]))[0], np.arange(len(r)), rng, size=lib_size, wins=wins)
     k = rng.choice(len(r), min(len(r), 8 * land_n), replace=False)
     lr, lb = r[k], b[k]
@@ -328,6 +331,7 @@ class Terra:
         self.ring_jpg, self.zring, self.lid, self.prac = {}, {}, {}, {}
         self.cur, self.born, self.queue, self.pending, self.notes, self.asks = np.full(lives.n, -1), np.zeros(lives.n, int), [], [], {}, {}
         self.tbar = TerraBar(a.relabel_bar, 64)
+        self.tbar_t = TerraBar(a.target_bar, 64, need=8)
         self.t_next = time.time() + a.judge_every
         self.stats = {"rounds": 0, "asked": 0, "answered": 0, "relabelled": 0, "relabel_new": 0.0, "targets": 0, "zoom_asked": 0, "zoomed": 0, "zoom_new": 0.0}
 
@@ -431,10 +435,12 @@ class Terra:
                 jsonl(self.run / "judge.jsonl", row)
                 continue
             self.stats["answered"] += bool(got)
+            tb = self.tbar_t.value()
             if len(ks) >= 3:
                 vals = np.array([v for _, v in ks], float)
                 bar = self.tbar.value()
                 self.tbar.add(vals)
+                self.tbar_t.add(vals)
                 span = self.lives.spans.get((i, int(p["life"])))
                 if bar is not None and span is not None:
                     lo, hi = span[0] + p["row_off"], span[1] + p["row_off"] - 1
@@ -449,7 +455,10 @@ class Terra:
                 else:
                     row["relabel"] = {"skipped": "warm" if bar is None else "no_span"}
             n = int(ans.get("target", 0) or 0)
-            if 1 <= n <= len(p["ticks"]):
+            if 1 <= n <= len(p["ticks"]) and (tb is None or got.get(n, -1.0) < tb):
+                row["target_refused"] = {"frame": n, "rating": got.get(n), "bar": tb}
+                self.stats["targets_refused"] = self.stats.get("targets_refused", 0) + 1
+            elif 1 <= n <= len(p["ticks"]):
                 k = int(p["ticks"][n - 1])
                 r = k + p["row_off"]
                 if ring.lo() + 2 <= r < ring.t and ring.lit[r % ring.c, i]:
@@ -481,6 +490,14 @@ class Terra:
             self.pending.append({"key": key, "kind": "zoom", "body": i, "life": p["life"], "born": p["born"], "end": p["end"], "ticks": ks, "row_off": p["row_off"], "bar": bar,
                                  "lo": span[0] + p["row_off"], "hi": span[1] + p["row_off"] - 1, "fut": self.s2.ask(text, imgs, schema=REVIEW, key=key, scale=1)})
             self.stats["zoom_asked"] += 1
+
+
+class Budget:
+    def __init__(self, ring, u0, ratio, bs, warm):
+        self.ring, self.u0, self.t0, self.ratio, self.bs, self.warm = ring, int(u0), ring.t, float(ratio), int(bs), int(warm)
+
+    def ok(self, updates):
+        return (updates - self.u0) * self.bs <= (self.ring.t - self.t0) * self.ring.n * self.ratio + self.warm * self.bs
 
 
 def world_learner(cfg, arrays):
@@ -515,8 +532,12 @@ def world_learner(cfg, arrays):
     save(run / "world_pub.pt")
     t0 = t_pub = t_log = t_keep = time.time()
     last = (updates, ring.t, t0)
+    budget = Budget(ring, updates, a.world_ratio, a.world_bs, a.warm_updates)
     parent = torch.multiprocessing.parent_process()
     while not (run / "STOP_LEARN").exists() and (parent is None or parent.is_alive()):
+        if not budget.ok(updates):
+            time.sleep(0.05)
+            continue
         try:
             x0, x2, a0, a1, ch, gdt, grp, rows, _ = q.get(timeout=5)
         except queue.Empty:
@@ -570,9 +591,13 @@ def hands_learner(cfg, arrays):
         save(run / "hands_init.pt")
     t0 = t_pub = t_log = t_keep = time.time()
     last = (updates, ring.t, t0)
+    budget = Budget(ring, updates, a.hands_ratio, a.hands_bs, a.warm_updates)
     parent = torch.multiprocessing.parent_process()
     st = {}
     while not (run / "STOP_LEARN").exists() and (parent is None or parent.is_alive()):
+        if not budget.ok(updates):
+            time.sleep(0.05)
+            continue
         if time.time() - t_tg > 60 and (run / "targets.pt").exists():
             items = torch.load(run / "targets.pt", map_location="cpu", weights_only=False)["items"]
             if len(items) != tg_n:
@@ -633,7 +658,7 @@ def snapshot(run, name):
     import shutil
     d = Path(run) / name
     d.mkdir(parents=True, exist_ok=True)
-    for src, dst in (("world_pub.pt", "world.pt"), ("hands_pub.pt", "hands.pt"), ("targets.pt", "targets.pt"), ("memory.npz", "memory.npz"), ("calib.json", "calib.json")):
+    for src, dst in (("world_play.pt" if (Path(run) / "world_play.pt").exists() else "world_pub.pt", "world.pt"), ("hands_pub.pt", "hands.pt"), ("targets.pt", "targets.pt"), ("memory.npz", "memory.npz"), ("calib.json", "calib.json")):
         if (Path(run) / src).exists():
             shutil.copy(Path(run) / src, d / dst)
     return d
@@ -683,6 +708,9 @@ def main():
     ap.add_argument("--nce", default="life", choices=("life", "batch", "off"))
     ap.add_argument("--hands-bs", type=int, default=512)
     ap.add_argument("--hands-lr", type=float, default=1e-4)
+    ap.add_argument("--world-ratio", type=float, default=48.0, help="world-model anchors trained per new ring row, at most (after --warm-updates)")
+    ap.add_argument("--hands-ratio", type=float, default=24.0, help="hands samples trained per new ring row, at most (after --warm-updates)")
+    ap.add_argument("--warm-updates", type=int, default=3000, help="updates each learner may take on the starting ring before the ratio caps apply")
     ap.add_argument("--search", type=int, default=1)
     ap.add_argument("--p-target", type=float, default=0.75)
     ap.add_argument("--engage", type=float, default=300.0, help="ticks: a body pursues its target once the planned cost is at most this")
@@ -707,6 +735,7 @@ def main():
     ap.add_argument("--coin-pay", type=float, default=0.1)
     ap.add_argument("--star-pay", type=float, default=50.0)
     ap.add_argument("--relabel-bar", type=float, default=50.0)
+    ap.add_argument("--target-bar", type=float, default=75.0, help="a named target is admitted only if Terra rated its frame at least this percentile of recent reviewed lives' peaks (its own scale), so targets sit on the frontier")
     ap.add_argument("--judge-every", type=float, default=120.0)
     ap.add_argument("--judge-review", type=int, default=12)
     ap.add_argument("--judge-frames", type=int, default=96)
@@ -737,7 +766,7 @@ def main():
     mind = None
     if a.search and not (a.frozen and a.ckpt.endswith(".pt")) and not a.hands_act:
         mind = Mind(a, n, dev, targets, run, np.random.default_rng([a.seed, 5]))
-        wsrc = next((p for p in ([aim_dir / "world.pt", aim_dir / "world_pub.pt"] if a.frozen else [Path(a.world)]) if p.exists()), None)
+        wsrc = next((p for p in ([aim_dir / "world_play.pt", aim_dir / "world.pt", aim_dir / "world_pub.pt"] if a.frozen else [Path(a.world)]) if p.exists()), None)
         if wsrc is None:
             raise SystemExit("no world model")
         mind.load(wsrc)
@@ -798,6 +827,7 @@ def main():
     prev_h, prev_mode, prev_tg = np.zeros(n, bool), np.zeros(n, np.uint8), np.full(n, -1, np.int16)
     hist_x = None
     hist_a = np.tile(NOPAD, (2, n, 1))
+    age = np.zeros(n, int)
     frames = env.step(pads(prev_pad, n))
     t_wall = t_log = t_mem = t_snap = time.time()
     if learn:
@@ -832,8 +862,9 @@ def main():
             if hist_x is None:
                 hist_x = np.repeat(tok_np[None], 5, 0)
             hist_x = np.concatenate([hist_x[1:], tok_np[None]], 0)
-            hist_x[:, np.asarray(first, bool)] = tok_np[np.asarray(first, bool)][None]
             hist_a = np.concatenate([hist_a[1:], prev_pad[None]], 0)
+            cut = (ring.seg[row % ring.c] != ring.seg[(row - 1) % ring.c]) if row > ring.lo() else np.ones(n, bool)
+            age = np.where(cut, 0, age + 1)
             restart = np.zeros(n, bool)
             for e in events:
                 if e.get("gameover"):
@@ -866,8 +897,9 @@ def main():
                 held = habit.held.copy()
             else:
                 with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
-                    xs = [torch.as_tensor(hist_x[-1 - o], device=dev) for o in Hands.STACK]
-                    f_ = hands.feat(xs, torch.as_tensor(hist_a[-1], device=dev), torch.as_tensor(hist_a[-2], device=dev))
+                    sx, sa0, sa1 = serve_inputs(hist_x, hist_a, age, Hands.STACK)
+                    xs = [torch.as_tensor(v, device=dev) for v in sx]
+                    f_ = hands.feat(xs, torch.as_tensor(sa0, device=dev), torch.as_tensor(sa1, device=dev))
                     lg = hands.logits(f_, torch.zeros(n, 256, device=dev), torch.zeros(n, device=dev))
                     hp = sample(lg).cpu().numpy()
                 held = rng.random(n) < a.stick
@@ -889,7 +921,8 @@ def main():
                             t_mem = now
                         mind.refresh(memory, ring)
                     last_reload = now
-                mind.z, mind.hid = mind.encode(hist_x[-1], hist_x[-3], hist_a[-1], hist_a[-2])
+                (wx0, wx2), wa0, wa1 = serve_inputs(hist_x, hist_a, age, (0, 2))
+                mind.z, mind.hid = mind.encode(wx0, wx2, wa0, wa1)
                 plans = mind.step(t, lit, new_life, row, body_reward)
                 for i, (pad, md) in plans.items():
                     if md == 2 and not a.practice:

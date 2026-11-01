@@ -36,7 +36,7 @@ def main():
         k = row % ring.c
         rec["stored_row"] = {"row": row, "r": float(ring.r[k, i]), "cnt": float(ring.cnt[k, i]), "G": float(ring.G[k, i]), "mode": int(ring.mode[k, i]), "tg": int(ring.tg[k, i]),
                              "lit": bool(ring.lit[k, i])}
-        rows = np.arange(row - 30, row + 1)
+        rows = np.arange(row - 31, row)
         rec["pads_before"] = [ring.a[(q + 1) % ring.c, i].tolist() for q in rows[-12:]]
         rec["modes_before"] = [int(ring.mode[(q + 1) % ring.c, i]) for q in rows[-12:]]
         rec["G_before"] = [round(float(ring.G[q % ring.c, i]), 3) for q in rows[::5]]

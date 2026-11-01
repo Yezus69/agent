@@ -447,6 +447,11 @@ class Ring:
             self.t = int(z["t"])
 
 
+def serve_inputs(hist_x, hist_a, age, offsets):
+    xs = [np.where((age >= o)[:, None, None, None], hist_x[-1 - o], hist_x[-1]) for o in offsets]
+    return xs, hist_a[-1], np.where((age >= 1)[:, None], hist_a[-2], hist_a[-1])
+
+
 def gather(src, rows, bodies, dev):
     idx = torch.as_tensor(np.asarray(rows) * src.shape[1] + np.asarray(bodies), dtype=torch.long)
     flat = src.reshape(src.shape[0] * src.shape[1], *src.shape[2:])
