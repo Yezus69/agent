@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("KMP_BLOCKTIME", "0")
-from couch.agent.aim import L, MC_H, NB, NEUTRAL, STICK, Graph, Hands, Library, Ring, TwoHot, World, build_library, combo_masks, gather, hands_loss, merge_plans, sample, search, serve_inputs, world_batch, world_from, world_loss
+from couch.agent.aim import L, MC_H, NB, NEUTRAL, STICK, Graph, Hands, Library, Ring, TwoHot, World, build_library, combo_masks, gather, hands_loss, merge_plans, ridge_above, ridge_fit, sample, search, serve_inputs, world_batch, world_from, world_loss
 from couch.agent.judge import BASE, DEV, GAME_RUBRIC, REVIEW, game_review_prompt, game_rubric_prompt, game_zoom_prompt, life_sheets
 from squirrel import BUTTONS, HZ, Archive, Frames, Senses, Telem, TerraBar, pads, smooth3
 
@@ -108,6 +108,7 @@ class Mind:
         self.tgt, self.state, self.t_state = np.full(n, -1), np.zeros(n, int), np.zeros(n, int)
         self.plan, self.pos, self.left, self.pmode = np.zeros((n, L, 1 + NB), np.uint8), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int)
         self.paid = [set() for _ in range(n)]
+        self.rated, self.bar_fn, self.gate = [], (lambda: None), None
         self.z = self.hid = None
         self.acc = self.fresh()
         self.trace, self.dec_log = None, [[] for _ in range(n)]
@@ -159,11 +160,14 @@ class Mind:
         self.ids = ids
         if cal is not None and cal["ids"] == ids:
             self.th_hit, self.th_eng, self.th_stay = (np.array(cal[k]) for k in ("th_hit", "th_eng", "th_stay"))
+            self.gate = (np.array(cal["gate_w"]), float(cal["gate_bar"])) if cal.get("gate_w") is not None and self.a.gate else None
         else:
             self.calibrate(ring)
+            self.fit_gate(ring)
         if ring is not None and ids:
             publish({"cfg": self.m.cfg, "net": self.m.state_dict(), "updates": self.version}, self.run / "world_play.pt")
-            json.dump({"ids": ids, "th_hit": self.th_hit.tolist(), "th_eng": self.th_eng.tolist(), "th_stay": self.th_stay.tolist(), "world_v": self.version}, open(self.run / "calib.json", "w"))
+            json.dump({"ids": ids, "th_hit": self.th_hit.tolist(), "th_eng": self.th_eng.tolist(), "th_stay": self.th_stay.tolist(), "world_v": self.version,
+                       "gate_w": self.gate[0].tolist() if self.gate else None, "gate_bar": self.gate[1] if self.gate else None}, open(self.run / "calib.json", "w"))
         if memory is not None:
             self.lib = Library(memory["lib"], wins=memory.get("wins")).to(self.dev)
             self.zl_rows = memory["land"]
@@ -175,6 +179,27 @@ class Mind:
             zl = torch.cat([self.encode(*[v[s:s + 1024] for v in self.zl_rows])[0] for s in range(0, len(self.zl_rows[0]), 1024)])
             self.graph = Graph(self.m, zl, edge=self.a.edge)
             self.graph.plan(self.zt if self.zt is not None else zl[:0])
+
+    @torch.no_grad()
+    def fit_gate(self, ring):
+        bar = self.bar_fn()
+        rated = self.rated_src.rated if getattr(self, "rated_src", None) is not None else self.rated
+        if not self.a.gate or ring is None or bar is None or len(rated) < 500:
+            return
+        r, b, v = (np.array(u) for u in zip(*rated))
+        ok = (r >= ring.lo() + 2) & (r < ring.t) & ring.lit[r % ring.c, b]
+        r, b, v = r[ok], b[ok], v[ok]
+        if len(r) < 500:
+            return
+        k0, k2, k1 = ring.state_rows(r, b)
+        rows = [ring.x[k0, b], ring.x[k2, b], ring.a[k0, b], ring.a[k1, b]]
+        z = torch.cat([self.encode(*[u[s:s + 1024] for u in rows])[0] for s in range(0, len(r), 1024)]).cpu().numpy().astype(np.float64)
+        self.gate = (ridge_fit(z, v), float(bar))
+
+    def gated(self, bodies):
+        if self.gate is None:
+            return np.full(len(bodies), not self.a.gate)
+        return ridge_above(self.z[torch.as_tensor(bodies, device=self.dev)].float().cpu().numpy(), *self.gate)
 
     def tindex(self, tg):
         return np.array([self.ids.index(g) if g in self.ids else -1 for g in tg])
@@ -296,6 +321,7 @@ class Mind:
         a = self.a
         if t % 10 == 0:
             free = np.flatnonzero(lit & (self.state == 0))
+            free = free[self.gated(free)] if len(free) else free
             if len(free):
                 z = self.z[torch.as_tensor(free, device=self.dev)]
                 d = torch.stack([self.m.dist(z, self.zt[j][None].expand_as(z)).float() for j in range(len(self.ids))], 1).cpu().numpy()
@@ -370,6 +396,7 @@ class Terra:
         self.tbar = TerraBar(a.relabel_bar, 64)
         self.tbar_t = TerraBar(a.target_bar, 64, need=8)
         self.wins = []
+        self.rated = []
         self.t_next = time.time() + a.judge_every
         self.stats = {"rounds": 0, "asked": 0, "answered": 0, "relabelled": 0, "relabel_new": 0.0, "targets": 0, "zoom_asked": 0, "zoomed": 0, "zoom_new": 0.0}
 
@@ -477,6 +504,7 @@ class Terra:
             tb = self.tbar_t.value()
             if len(ks) >= 3:
                 vals = np.array([v for _, v in ks], float)
+                self.rated = (self.rated + [(int(k + p["row_off"]), i, float(v)) for k, v in ks])[-self.a.gate_keep:]
                 bar = self.tbar.value()
                 self.tbar.add(vals)
                 self.tbar_t.add(vals)
@@ -766,6 +794,8 @@ def main():
     ap.add_argument("--go-max", type=int, default=600)
     ap.add_argument("--practice-ticks", type=int, default=150)
     ap.add_argument("--practice", type=int, default=1)
+    ap.add_argument("--gate", type=int, default=0, help="1: practise only where a linear readout of the world model's state on the thinker's frame ratings is at or above the thinker's median life peak")
+    ap.add_argument("--gate-keep", type=int, default=16000, help="newest rated frames the readout is fitted on")
     ap.add_argument("--go", type=int, default=1, help="0: no search; a body practises the thinker's buttons wherever it is near one of the thinker's targets, keeping the habit's stick while moving")
     ap.add_argument("--lib", type=int, default=1024)
     ap.add_argument("--landmarks", type=int, default=1024)
@@ -862,6 +892,8 @@ def main():
                 (run / "rubrics" / q.name).write_text(q.read_text())
         terra = Terra(a, run, ring, lives, targets, s2, brief, counters.held if counters is not None else (lambda i: 0))
         terra.wins = wins_rows
+        if mind is not None:
+            mind.rated_src, mind.bar_fn = terra, terra.tbar.value
     t, t0_ring = 0, ring.t
     off = ring.t - t
     stop_t = (lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60))

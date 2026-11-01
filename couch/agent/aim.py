@@ -279,6 +279,15 @@ def combo_masks(texts, names):
     return sorted(set(out))
 
 
+def ridge_fit(z, v, lam=1.0):
+    X = np.c_[np.asarray(z, np.float64), np.ones(len(z))]
+    return np.linalg.solve(X.T @ X + lam * np.eye(X.shape[1]), X.T @ np.asarray(v, np.float64))
+
+
+def ridge_above(z, w, bar):
+    return np.asarray(z, np.float64) @ w[:-1] + w[-1] >= bar
+
+
 def merge_plans(hp, held, mode, plans):
     for i, (pad, md, keep_stick) in plans.items():
         if keep_stick:

@@ -439,3 +439,16 @@ def test_moving_practice_keeps_the_habits_stick_and_still_practice_plays_its_own
     assert hp[1].tolist() == [NEUTRAL, 1, 0, 1, 0, 0, 0, 0]
     assert hp[2].tolist() == [20, 0, 0, 0, 0, 0, 0, 0]
     assert held.tolist() == [False, False, True] and mode.tolist() == [2, 2, 0]
+
+
+def test_rating_gate_recovers_the_thinkers_scale_and_opens_only_above_the_bar():
+    rng = np.random.default_rng(0)
+    z = rng.normal(size=(2000, 16))
+    true = np.zeros(16)
+    true[3], true[7] = 6.0, -4.0
+    v = 20.0 + z @ true + rng.normal(scale=0.5, size=2000)
+    w = aim.ridge_fit(z, v)
+    assert abs(w[3] - 6.0) < 0.1 and abs(w[7] + 4.0) < 0.1 and abs(w[-1] - 20.0) < 0.1
+    probe = np.zeros((3, 16))
+    probe[0, 3], probe[1, 3], probe[2, 7] = 2.0, -2.0, 2.0
+    assert aim.ridge_above(probe, w, 25.0).tolist() == [True, False, False]
