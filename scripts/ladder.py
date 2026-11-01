@@ -151,7 +151,8 @@ def bob_summary(rows):
     return {"bodies_in": len(r), "seconds_median": round(float(np.median([x["seconds"] for x in r])), 1), "far_median": round(float(np.median(far))), "far_max": round(float(far.max())),
             "bodies_far_2000": int((far >= 2000).sum()), "bodies_far_5000": int((far >= 5000).sum()), "cells_median": float(np.median(cells)), "cells_max": int(cells.max()),
             "cells_total": int(cells.sum()), "bodies_landed": len(high), "high_median": q(high, np.median), "high_max": q(high, np.max), "bodies_high_1600": int((high >= HIGH).sum()), "bodies_mount_1600": int((mount >= HIGH).sum()), "mount_max": q(mount, np.max),
-            "summit_median": q(summit, np.median), "summit_min": q(summit, np.min), "bodies_summit_5000": int((summit < 5000).sum()), "post_min": q(post, np.min)}
+            "summit_median": q(summit, np.median), "summit_min": q(summit, np.min), "bodies_summit_5000": int((summit < 5000).sum()), "post_min": q(post, np.min),
+            "bodies_post_300": int((post < 300).sum()), "bodies_post_1000": int((post < 1000).sum())}
 
 
 def score(runs, hours=None, B=2000, seed=0):

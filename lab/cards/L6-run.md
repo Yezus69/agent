@@ -4,12 +4,12 @@ question: Q4
 kind: learning
 author: claude-opus-5-5
 charter: f90421b48e25
-hypothesis: The full build of D042 (L6-trace), continued from q4_pay_learn for 3 live hours beside L3's system on the same Codex budget and GPUs, plays better from power-on - it dies less while its course entries before a first death hold - because pain, death and danger now shape its world model and steer imagination, and its memory reaches beyond 6.4 s.
-falsifier: On the final checkpoints' frozen reads (seeds 9001-9004, 192 lives per arm), the full arm's deaths are not below the plain arm's at one-sided exact p < 0.05, or its course entries before a first death fall below the parent's at one-sided Fisher p < 0.05.
-primary: frozen deaths per life (48 bodies x 6 game-minutes from power-on, seeds 9001-9004), full against plain at the final checkpoint
-effect: 0.41 -> 0.25 deaths per life; 192 lives per arm give about 79 against 48 deaths, one-sided exact p about 0.003, power about 0.85
-base_rate: 0.41 deaths per frozen life for L3's system after 30 minutes (L4 plain, 39 of 96)
-base_rate_source: R301
+hypothesis: The full build of D042 (L6-trace), continued from q4_pay_learn for 3 live hours beside L3's system on the same Codex budget and GPUs, gets further toward the stars on its thinker's list from power-on - more frozen lives climb the mountain path toward the King Bob-omb star - because its memory reaches beyond 6.4 s, the thinker's progress sense and the harm senses shape its world model, and its imagination no longer drifts at the frontier (R305).
+falsifier: On the final checkpoints' frozen reads (seeds 9001-9004, 192 lives per arm), fewer than 8 full-arm lives climb above 1,600 on the mountain path before a first death, or that count does not exceed both the plain arm's and the parent's at one-sided Fisher p < 0.05 (Q4's exit test); course entries before a first death below the parent's at one-sided Fisher p < 0.05 is a regression either way.
+primary: Q4's primary - frozen lives (48 bodies x 6 game-minutes from power-on, seeds 9001-9004) that climb above 1,600 on the mountain path before a first death, full against plain and the parent at the final checkpoint
+effect: about 0-2 -> at least 8 of 192 lives (Q4's bar); stars are reported but cannot be the primary while their rate is 0 (charter)
+base_rate: 0 to 2 of 192 frozen lives climb above 1,600 on the mountain path (L4, L5: 0 of 96; R262 frozen copy 0 of 192, learn 2 of 432 over all reads)
+base_rate_source: R302
 exposure_body_hours_per_arm: 150
 max_hours: 5
 codex_budget_pct: 8
@@ -20,7 +20,7 @@ arms:
     what: L3's system continued from q4_pay_learn with the same 8 reviews per round
   - name: frozen
     baseline: q4_pay_learn
-p_success: 0.3
+p_success: 0.1
 stop: 3 live hours, then the frozen reads and both end surgeries; earlier only for a crash, NaN, the Codex meter at 78 percent or a constraint breach
 trace: lab/cards/L6-run.trace.md
 command: |
@@ -61,7 +61,9 @@ command: |
   ~/venvs/gpu/bin/python scripts/l6_compare.py $LAB_RUN/watch_final_s9001 $LAB_RUN/watch_final_s9002 $LAB_RUN/watch_final_s9003 $LAB_RUN/watch_final_s9004 --a full@0 --b plain@0 --parent parent@0 > $LAB_RUN/compare_final.json
   ~/venvs/gpu/bin/python scripts/l6_compare.py $LAB_RUN/watch_curve_s9001 $LAB_RUN/watch_curve_s9002 > $LAB_RUN/compare_curve.json
 ---
-Owner override D042 ("you need to complete the build in one go and then test it and run brain surgery on it after live runs").
+Owner override D042 ("you need to complete the build in one go and then test it and run brain surgery on it after live runs"). Primary amended
+by D043 at about 5 live minutes, before any read ("we are after stars and beating the game and not just surviving"): the run and its
+reads are unchanged; deaths per life is now a side line.
 The commands are L6-trace's (its log is this card's trace, lab/cards/L6-run.trace.md) with 180 live minutes and a checkpoint every 30
 minutes. The plain arm is L3's system on the same budget; with every new switch off the code trains bit-identically to 68586e07.
 
@@ -70,5 +72,7 @@ curve of play against hours), the final checkpoints (learner.pt) and the parent 
 parent is read again with this code because R305 found its read differs from R300's, not because of this build). Both arms' end surgery: pull shares per optimiser, the sense heads before real hits and deaths, imagination drift against real
 play (R248's test), dead and saturated units, credit before payments and deaths.
 
-Beside the primary, reported for both arms: health lost and hits per body-minute, climbs above 1,600 on the mountain (Q4's primary),
-closest approaches to the summit and to the Chain Chomp's post, course entries before a first death, and the looked-at contact sheets.
+Beside the primary, every route to Terra's zero-star list, for both arms and the parent: stars from the counter reader (King Bob-omb on
+the summit, Chain Chomp's gate, 8 red coins, 100 coins); closest approach to the summit plateau and lives within 5,000 of it; lives
+within 300 and 1,000 units of the Chain Chomp's post; coins per life; course entries before a first death; then deaths and health
+lost per body-minute; and the looked-at contact sheets. Evaluation telemetry only.

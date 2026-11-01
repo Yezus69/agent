@@ -2,7 +2,11 @@ import argparse
 import json
 import math
 from collections import defaultdict
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ladder import score  # noqa: E402
 
 
 def rows(dirs):
@@ -13,8 +17,23 @@ def rows(dirs):
             r = json.loads(line)
             if r.get("rc") != 0:
                 continue
+            r = rescore(Path(d), r)
             arm = r["arm"].split("_s9")[0]
             yield arm, int(r.get("updates", 0)), r.get("seed", seed if "_s9" not in r["arm"] else r["arm"].rsplit("_s", 1)[1]), r
+
+
+def rescore(d, r):
+    run = next(iter(sorted(p for p in d.glob(f"read_{r['arm']}_u{r.get('updates', 0)}*") if p.is_dir())), None)
+    if run is None:
+        return r
+    S, _ = score([run])
+    r = dict(r, bob=S["bob"])
+    lg = run / "log.jsonl"
+    rows_ = [json.loads(x) for x in open(lg)] if lg.exists() else []
+    r["coins"] = sum(x.get("coin", 0) for x in rows_ if "tick" in x)
+    r["stars"] = sum(x.get("star", 0) for x in rows_ if "tick" in x)
+    r["bodies_post_300"], r["bodies_post_1000"] = S["bob"].get("bodies_post_300", 0), S["bob"].get("bodies_post_1000", 0)
+    return r
 
 
 def pool(dirs):
@@ -29,6 +48,8 @@ def pool(dirs):
         a["units_lost_x_min"] += r.get("units_lost_per_body_min", 0.0) * r["bodies"]
         a["hurt_x_min"] += r.get("hurt_events_per_body_min", 0.0) * r["bodies"]
         a["summit_5000"] += b.get("bodies_summit_5000", 0)
+        for k in ("bodies_post_300", "bodies_post_1000", "coins", "stars"):
+            a[k] += r.get(k, 0)
         a["post_min"] = min(a.get("post_min", 1e9), b.get("post_min", 1e9))
         a["summit_min"] = min(a.get("summit_min", 1e9), b.get("summit_min", 1e9))
         a["high_max"] = max(a.get("high_max", 0), b.get("high_max", 0))
@@ -40,7 +61,8 @@ def pool(dirs):
                                "course_before_death": int(a["BoB_before_death"]), "castle_before_death": int(a["castle_before_death"]),
                                "mount_1600": int(a["mount_1600_before_death"]), "high_1600": int(a["high_1600_before_death"]), "summit_within_5000": int(a["summit_5000"]),
                                "health_units_lost_per_body_min": round(a["units_lost_x_min"] / n, 3), "hits_per_body_min": round(a["hurt_x_min"] / n, 3),
-                               "post_min": a["post_min"], "summit_min": a["summit_min"], "high_max": a["high_max"], "mount_max": a["mount_max"]}
+                               "post_min": a["post_min"], "summit_min": a["summit_min"], "high_max": a["high_max"], "mount_max": a["mount_max"],
+                               "stars": int(a["stars"]), "coins_per_life": round(a["coins"] / n, 3), "post_300": int(a["bodies_post_300"]), "post_1000": int(a["bodies_post_1000"])}
     return out
 
 
