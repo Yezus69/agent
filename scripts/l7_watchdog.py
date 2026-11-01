@@ -31,9 +31,9 @@ def check(R, arm):
         if all(r["stick_entropy"] < 1.2 for r in last3):
             return f"entropy: {[r['stick_entropy'] for r in last3]}"
     if len(learn) >= 3:
-        for k in ("imag_cam_minus_none", "pawr_cam_minus_none"):
-            v = [r.get(k) for r in learn[-3:]]
-            if all(x is not None and x > 0.3 for x in v):
+        for k, on in (("imag_cam_minus_none", lambda r: True), ("pawr_cam_minus_none", lambda r: r.get("pawr_on") == 1)):
+            v = [r.get(k) for r in learn if on(r)][-5:]
+            if len(v) == 5 and all(x is not None and x > 0.3 for x in v):
                 return f"hack: {k} {v}"
         if any(isinstance(v, float) and v != v for v in learn[-1].values()):
             return "nan in a learner row"
@@ -45,7 +45,7 @@ def check(R, arm):
 
 
 def main():
-    R, arms, stopped = Path(sys.argv[1]), ("front", "plain"), set()
+    R, arms, stopped = Path(sys.argv[1]), tuple((sys.argv[2] if len(sys.argv) > 2 else "front,plain").split(",")), set()
     while not all((R / a / "meta.json").exists() or a in stopped for a in arms):
         for arm in arms:
             if arm in stopped or (R / arm / "meta.json").exists():
