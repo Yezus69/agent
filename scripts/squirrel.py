@@ -320,6 +320,9 @@ class Progress:
         for i in np.flatnonzero(np.abs(d) > 1e-4):
             ok = self.ag.replay.reward(row, int(i), float(d[i]), death=False, note=self.note) if self.ag.learn else True
             self.acc["writes" if ok else "late"] += 1
+            if self.bar is not None and self.ag.learn:
+                with open(self.run / "pays.jsonl", "a") as fh:
+                    fh.write(json.dumps({"tick": int(t), "body": int(i), "row": int(row), "pay": round(float(d[i]), 4), "level": round(float(lv[i]), 4), "bar": round(float(self.bar.value), 4)}) + "\n")
         self.acc["paid_pos"] += float(d[d > 0].sum())
         self.acc["paid_neg"] += float(d[d < 0].sum())
         if (t - 1) % 10 == 0:

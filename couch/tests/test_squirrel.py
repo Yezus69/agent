@@ -1354,6 +1354,8 @@ def test_bar_never_pays_the_commute_again_after_a_restart_and_pays_what_beats_th
     for s_ in range(T // sess):
         assert (w_old[s_ * sess:s_ * sess + 45].sum(0) > 4.0).all()
     w, prog, _ = _bar_play(tmp_path, lv, sess, drv.Bar(q=75, w=16, need=4), name="bar")
+    logged = [json.loads(x) for x in open(tmp_path / "bar" / "pays.jsonl")]
+    assert [(r["tick"], r["body"]) for r in logged] == [(int(t), int(i)) for t, i in np.argwhere(w > 0)] and all(r["level"] - r["bar"] >= 0.5 for r in logged)
     assert prog.bar.value == pytest.approx(2.0, abs=1e-3) and len(prog.bar.hist) == min(16, 4 * (T // sess - 1)) and max(h[0] for h in prog.bar.hist) == pytest.approx(4.0) and sum(h[0] > 3.0 for h in prog.bar.hist) == 1
     paid = np.argwhere(w > 0)
     assert len(paid) and all(i == 3 and 460 <= t < 495 for t, i in paid)
