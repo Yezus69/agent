@@ -108,7 +108,7 @@ class Mind:
         self.tgt, self.state, self.t_state = np.full(n, -1), np.zeros(n, int), np.zeros(n, int)
         self.plan, self.pos, self.left, self.pmode = np.zeros((n, L, 1 + NB), np.uint8), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int)
         self.paid = [set() for _ in range(n)]
-        self.rated, self.bar_fn, self.gate = [], (lambda: None), None
+        self.rated, self.gate = [], None
         self.z = self.hid = None
         self.acc = self.fresh()
         self.trace, self.dec_log = None, [[] for _ in range(n)]
@@ -182,9 +182,8 @@ class Mind:
 
     @torch.no_grad()
     def fit_gate(self, ring):
-        bar = self.bar_fn()
         rated = self.rated_src.rated if getattr(self, "rated_src", None) is not None else self.rated
-        if not self.a.gate or ring is None or bar is None or len(rated) < 500:
+        if not self.a.gate or ring is None or len(rated) < 500:
             return
         r, b, v = (np.array(u) for u in zip(*rated))
         ok = (r >= ring.lo() + 2) & (r < ring.t) & ring.lit[r % ring.c, b]
@@ -194,7 +193,7 @@ class Mind:
         k0, k2, k1 = ring.state_rows(r, b)
         rows = [ring.x[k0, b], ring.x[k2, b], ring.a[k0, b], ring.a[k1, b]]
         z = torch.cat([self.encode(*[u[s:s + 1024] for u in rows])[0] for s in range(0, len(r), 1024)]).cpu().numpy().astype(np.float64)
-        self.gate = (ridge_fit(z, v), float(bar))
+        self.gate = (ridge_fit(z, v), float(np.quantile(v, 1.0 - self.a.gate_share)))
 
     def gated(self, bodies):
         if self.gate is None:
@@ -794,7 +793,8 @@ def main():
     ap.add_argument("--go-max", type=int, default=600)
     ap.add_argument("--practice-ticks", type=int, default=150)
     ap.add_argument("--practice", type=int, default=1)
-    ap.add_argument("--gate", type=int, default=0, help="1: practise only where a linear readout of the world model's state on the thinker's frame ratings is at or above the thinker's median life peak")
+    ap.add_argument("--gate", type=int, default=0, help="1: practise only where a linear readout of the world model's state on the thinker's frame ratings is in the top --gate-share of the thinker's rated frames")
+    ap.add_argument("--gate-share", type=float, default=0.12)
     ap.add_argument("--gate-keep", type=int, default=16000, help="newest rated frames the readout is fitted on")
     ap.add_argument("--go", type=int, default=1, help="0: no search; a body practises the thinker's buttons wherever it is near one of the thinker's targets, keeping the habit's stick while moving")
     ap.add_argument("--lib", type=int, default=1024)
@@ -816,6 +816,7 @@ def main():
     ap.add_argument("--judge-cap", type=int, default=80)
     ap.add_argument("--judge-rubric-dir", default="/home/yezus/agent/runs/lab/L9-run/20261101-053858/front/rubrics")
     ap.add_argument("--targets-from", default="", help="a targets.pt to start the pool from")
+    ap.add_argument("--rated-from", default="", help="a judge.jsonl whose rated frames start the gate (rows in the --replay ring's numbering)")
     a = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     run = Path(a.run)
@@ -870,6 +871,9 @@ def main():
             memory = memory_from_ring(ring, mind, rng, a.lib, a.landmarks, [], dev)
             if memory is not None:
                 save_memory(run / "memory.npz", memory)
+        if learn and a.rated_from:
+            mind.rated = [(int(k + r["row_off"]), int(r["body"]), float(v)) for r in map(json.loads, open(a.rated_from)) if r.get("kind") == "review"
+                          for k, v in zip(r.get("tk", []), r.get("progress", []))][-a.gate_keep:]
         mind.refresh(memory, ring if learn else None)
     from couch.adapter.fleet import make
     gpus = tuple(int(g) for g in a.gpus.split(","))
@@ -893,7 +897,8 @@ def main():
         terra = Terra(a, run, ring, lives, targets, s2, brief, counters.held if counters is not None else (lambda i: 0))
         terra.wins = wins_rows
         if mind is not None:
-            mind.rated_src, mind.bar_fn = terra, terra.tbar.value
+            terra.rated = list(mind.rated)
+            mind.rated_src = terra
     t, t0_ring = 0, ring.t
     off = ring.t - t
     stop_t = (lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60))

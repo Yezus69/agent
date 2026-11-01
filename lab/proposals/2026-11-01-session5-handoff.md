@@ -30,7 +30,16 @@ Read first: this file, docs/STATE.md, results R325-R328, lab/cards/A3-run.md, an
      frontier. Not yet run live.
    - The habit can be any own checkpoint: L9's 120-minute checkpoint reaches within 300 u of the post in 16/48 frozen lives (parent
      3/48) and enters the course before a first death in 38/48 (parent 45/48).
-6. **A3-run (R328):** FILL IN.
+6. **A3-run (R328, PP): the first ground pound on the Chain Chomp's post by the learning system.** L9's 120-minute checkpoint as
+   the frozen habit, Terra's buttons practised near Terra's targets: at 23 minutes body 0 double-jumped from 404 u to 21 u above the
+   stake, pressed Z, landed on the top (y 973) and the post sank (908). Film: runs/lab/A3-run/20261101-131318/first_pound_b0_t35730.jpg.
+   Over the hour: 2.6 s per course body-hour within 150 u (A3-trace2 0.14), 21 stake-top episodes (13 s; L8+L9 had ~8 s in 290
+   body-h), 57 pounds within 300 u (L8+L9 0), 1 on the top. Limits: practice was on only 24-26% of the time beside the post (the
+   world-model region test), Mario leaves the top within 1-3 ticks, and the frozen system broke the walk (castle 28/48). The hands
+   alone (never acted in training) now reach within 300 u of the post in 7/48 frozen lives (A2's hands 0/48).
+7. **The gate, checked offline on A3-run's own reviews:** held-out rank 0.91; at Terra's median life peak it opens on 11.5% of frames,
+   all in the course, 96% at the frontier, 75-82% of the time within 150-300 u of the post (11 test frames). A4-run (launched 14:21,
+   75 live minutes, finishes about 16:05) uses it in place of the region test.
 
 ## What I believe the path to the first star is (judgement)
 
@@ -38,14 +47,15 @@ Read first: this file, docs/STATE.md, results R325-R328, lab/cards/A3-run.md, an
   Terra's relabel paying stake-top, pounds and the release. The stake films show the remaining detail: Mario climbs onto the stake and
   the habit's running stick takes him off within 2 ticks, or jumps over it with no Z at the top. Still chunks with A+Z on the top and
   running jumps with A-then-Z over the post are exactly the practice draws.
-- Then learning: the hands (AWR on everything executed) must take the act over where no practice is drawn (B2/B5; D005 does not
-  apply: practice draws the agent's own chunks, but the buttons come from the thinker, so report thinker buttons on and off).
+- Then learning: the hands (AWR on everything executed) must take the act over where no practice is drawn (B2/B5). The thinker's
+  buttons are its tool (D005): every read reports practice on and off, and only the hands' own play counts as learning.
 - Then the star: after a release the star sits behind the broken gate; Terra will name it; the habit will not walk there. That last
   leg needs the hands acting at the frontier.
 
 ## Next (for the owner to choose)
 
-1. A4-run: A3-run plus `--gate 1`, 90 minutes, then the hands' frozen read with and without Terra's buttons.
+1. Read A4-run (running): pounds on the post top per course body-hour, practice share beside the post, practice outside the course,
+   and the frozen system with practice on and off and the hands alone.
 2. Let the hands act inside the gated frontier half the time (learning compounds within the run), as the B1 card for Q4.
 3. Keep the habit frozen; never train it (R314's drift).
 
