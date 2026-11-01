@@ -4,7 +4,7 @@ question: Q4
 kind: instrument
 author: claude-opus-5-5
 charter: f90421b48e25
-hypothesis: Contrasting moments against other lives taught the HUD instead of the place while the counters were visible (R317, R318: cross-life place AUC 0.67-0.77); with the screen's top band cropped (A0-world6), the same cross-life contrast can no longer use the counters and has to separate other lives by what they show, so it lifts cross-life place resolution and steering above R319's model (fine cosine 0.766, steering 0.216 by cosine).
+hypothesis: Contrasting moments against other lives taught the HUD instead of the place while the counters were visible (R317, R318, cross-life place AUC 0.67-0.77); with the screen's top band cropped (A0-world6), the same cross-life contrast can no longer use the counters and has to separate other lives by what they show, so it lifts cross-life place resolution and steering above R319's model (fine cosine 0.766, steering 0.216 by cosine).
 falsifier: For the better arm on held-out bodies 24-31 after 20,000 updates - cross-life steering by cosine below 0.35 (rank correlation of the predicted change after the executed chunk with the true change in distance to another life's goal frame), or fine place AUC by cosine (<100 u vs 300-600 u across lives) below 0.80, or the within-life lines below R319's bars (time Spearman 0.6, chunk percentile 0.75).
 primary: none - an instrument; cross-life steering and fine place AUC
 base_rate_source: R319
