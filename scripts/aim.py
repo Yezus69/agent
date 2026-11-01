@@ -49,7 +49,7 @@ def relabel(ring, i, lo, hi, rows, vals, bar, scale=5.0, theta=0.1, remove=True)
         for j in np.flatnonzero((np.abs(old) > 0) & ~dead):
             ring.reward(int(s[j]), i, -float(old[j]))
     sm = smooth3(vals)
-    top, paid, writes = float(bar), 0.0, 0
+    top, paid, writes, at = float(bar), 0.0, 0, []
     for k in range(len(sm)):
         g = (sm[k] - top) / scale
         if g >= theta:
@@ -57,8 +57,10 @@ def relabel(ring, i, lo, hi, rows, vals, bar, scale=5.0, theta=0.1, remove=True)
             if lo <= row <= hi and not ring.dead[row % ring.c, i]:
                 ring.reward(row, i, float(g))
                 paid, writes = paid + g, writes + 1
+                at.append(row)
             top = sm[k]
-    return {"old": round(float(old[(np.abs(old) > 0) & ~dead].sum()), 4) if remove else 0.0, "new": round(paid, 4), "writes": writes, "peak": round(float(sm.max()), 2), "bar": round(float(bar), 2)}
+    return {"old": round(float(old[(np.abs(old) > 0) & ~dead].sum()), 4) if remove else 0.0, "new": round(paid, 4), "writes": writes, "peak": round(float(sm.max()), 2), "bar": round(float(bar), 2),
+            "rows": at}
 
 
 class Targets:
@@ -332,6 +334,7 @@ class Terra:
         self.cur, self.born, self.queue, self.pending, self.notes, self.asks = np.full(lives.n, -1), np.zeros(lives.n, int), [], [], {}, {}
         self.tbar = TerraBar(a.relabel_bar, 64)
         self.tbar_t = TerraBar(a.target_bar, 64, need=8)
+        self.wins = []
         self.t_next = time.time() + a.judge_every
         self.stats = {"rounds": 0, "asked": 0, "answered": 0, "relabelled": 0, "relabel_new": 0.0, "targets": 0, "zoom_asked": 0, "zoomed": 0, "zoom_new": 0.0}
 
@@ -431,6 +434,7 @@ class Terra:
                 if len(ks) >= 4 and p.get("bar") is not None:
                     res = relabel(ring, i, p["lo"], p["hi"], [k + p["row_off"] for k, _ in ks], [v for _, v in ks], p["bar"], remove=False)
                     row["relabel"] = res
+                    self.wins += [(r_, i) for r_ in (res or {}).get("rows", [])]
                     self.stats["zoom_new"] += res["new"] if res else 0.0
                 jsonl(self.run / "judge.jsonl", row)
                 continue
@@ -446,6 +450,8 @@ class Terra:
                     lo, hi = span[0] + p["row_off"], span[1] + p["row_off"] - 1
                     res = relabel(ring, i, lo, hi, [k + p["row_off"] for k, _ in ks], vals, bar)
                     row["relabel"] = res
+                    if p["practice_ticks"]:
+                        self.wins += [(r_, i) for r_ in (res or {}).get("rows", []) if ring.mode[r_ % ring.c, i] == 2 or ring.mode[(r_ - L) % ring.c, i] == 2]
                     if res:
                         self.stats["relabelled"] += 1
                         self.stats["relabel_new"] += res["new"]
@@ -809,6 +815,7 @@ def main():
     counters = Ledger(n) if a.reader else None
     telem, frames_cap, archive = Telem(run), Frames(run) if a.frames else None, Archive(run) if a.archive else None
     lives = Lives(run, n)
+    wins_rows = []
     s2 = terra = None
     if learn and a.judge_every > 0:
         from couch.agent.s2 import S2
@@ -820,6 +827,7 @@ def main():
             if not (run / "rubrics" / q.name).exists():
                 (run / "rubrics" / q.name).write_text(q.read_text())
         terra = Terra(a, run, ring, lives, targets, s2, brief, counters.held if counters is not None else (lambda i: 0))
+        terra.wins = wins_rows
     t, t0_ring = 0, ring.t
     off = ring.t - t
     stop_t = (lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60))
@@ -835,7 +843,6 @@ def main():
         shutil.copy(a.world, snapshot(run, "snap_m000") / "world.pt")
     w_mtime, last_reload = 0, 0.0
     acc = {"death": 0, "coin": 0, "star": 0, "written": 0, "late": 0, "press": np.zeros(NB), "ticks": 0, "stick": np.zeros(STICK), "held": 0, "reach_pay": 0.0, "death_pay": 0.0, "modes": np.zeros(3)}
-    wins_rows = []
     trace = {"events": []}
 
     def body_reward(i, row, v, tid, d):

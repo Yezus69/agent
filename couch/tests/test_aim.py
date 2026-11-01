@@ -261,6 +261,38 @@ def test_player_history_matches_what_training_gathers_across_cuts():
         assert np.array_equal(xs[2], ring.x[k2, b]), t
 
 
+def _driver():
+    import importlib.util
+    import sys
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(root / "scripts"))
+    spec = importlib.util.spec_from_file_location("aim_driver", root / "scripts" / "aim.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_relabel_pays_only_records_above_the_bar_and_reports_their_rows():
+    drv = _driver()
+    ring = fake_ring(T=300, n=2)
+    rows = [100, 110, 120, 130, 140, 150]
+    vals = [10.0, 20.0, 45.0, 50.0, 30.0, 60.0]
+    res = drv.relabel(ring, 1, 90, 200, rows, vals, bar=40.0)
+    assert res["writes"] == len(res["rows"]) > 0
+    assert all(ring.r[r % ring.c, 1] > 0 for r in res["rows"])
+    assert all(ring.r[r % ring.c, 1] == 0 for r in rows if r not in res["rows"])
+    assert ring.r[:, 0].sum() == 0
+
+
+def test_a_win_chunk_is_the_pads_leading_into_the_paid_row():
+    ring = fake_ring(T=200)
+    R = 150
+    ch = ring.chunk(np.array([R - L]), np.array([0]))[0]
+    assert [int(v) for v in ch[:, 0]] == [(R - L + 1 + k) % 25 for k in range(L)]
+    assert int(ch[-1, 0]) == R % 25
+
+
 def _hands_batch(n=4):
     torch.manual_seed(0)
     hd, th = aim.Hands(h=32, g=16), aim.TwoHot()
