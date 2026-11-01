@@ -93,13 +93,17 @@ class World(nn.Module):
         return self.logits(a, b).softmax(-1)[..., :k].sum(-1)
 
 
-def world_loss(m, x0, x2, a0, a1, ch, gdt, temp=0.1, far_w=0.3):
+def world_loss(m, x0, x2, a0, a1, ch, gdt, grp=None, rows=None, temp=0.1, far_w=0.3, nce_mode="life", sep=32):
     B = len(ch)
     z, hid = m.encode(x0, x2, a0, a1)
     zt, zk, zg = z.split(B)
     lg = zt @ zk.T / temp
     y = torch.arange(B, device=z.device)
-    nce = 0.5 * (F.cross_entropy(lg, y) + F.cross_entropy(lg.T, y))
+    if nce_mode == "life" and grp is not None:
+        eye = torch.eye(B, dtype=torch.bool, device=z.device)
+        keep = ((grp[:, None] == grp[None, :]) & ((rows[:, None] - rows[None, :]).abs() >= sep)) | eye
+        lg = lg.masked_fill(~keep, float("-inf"))
+    nce = 0.5 * (F.cross_entropy(lg, y) + F.cross_entropy(lg.T, y)) if nce_mode != "off" else torch.zeros((), device=z.device)
     lab = torch.where(gdt >= 0, gap_bin(gdt.clamp(min=0)), torch.full_like(gdt, FAR))
     w = torch.where(gdt >= 0, torch.ones_like(gdt, dtype=torch.float32), torch.full_like(gdt, far_w, dtype=torch.float32))
     ce_g = (F.cross_entropy(m.logits(zt, zg), lab, reduction="none") * w).sum() / w.sum()
@@ -458,9 +462,31 @@ def trajectory_goals(ring, r, b, rng, horizon=300, floor=L):
     return r + dt, ok
 
 
-def world_batch(ring, X, A, rng, B, dev, bodies=None, horizon=600):
-    r, b = ring.anchors(rng, B, bodies)
-    if r is None:
+def grouped_anchors(ring, rng, B, bodies=None, group=8, spread=300):
+    s, sb = ring.anchors(rng, max(1, B // group), bodies)
+    if s is None:
+        return None, None, None
+    G = len(s)
+    r = s[:, None] + rng.integers(-spread, spread + 1, (G, group * 3))
+    r[:, 0] = s
+    b = np.repeat(sb[:, None], group * 3, 1)
+    rr = np.clip(r, ring.lo() + 2, ring.t - L - 1)
+    ok = (rr == r) & ring.same(r - 2, r + L, b) & ring.same(r, s[:, None], b) & ring.lit[rr % ring.c, b]
+    out_r, out_b, out_g = [], [], []
+    for g in range(G):
+        k = np.flatnonzero(ok[g])[:group]
+        out_r.append(r[g, k])
+        out_b.append(b[g, k])
+        out_g.append(np.full(len(k), g))
+    return np.concatenate(out_r), np.concatenate(out_b), np.concatenate(out_g)
+
+
+def world_batch(ring, X, A, rng, B, dev, bodies=None, horizon=600, group=8):
+    if group > 1:
+        r, b, grp = grouped_anchors(ring, rng, B, bodies, group)
+    else:
+        (r, b), grp = ring.anchors(rng, B, bodies), None
+    if r is None or len(r) < 16:
         return None
     tg, ok = trajectory_goals(ring, r, b, rng, horizon)
     gr = np.where(ok, tg, r + L)
@@ -471,4 +497,5 @@ def world_batch(ring, X, A, rng, B, dev, bodies=None, horizon=600):
     x0, x2 = gather(X, k0, bs, dev), gather(X, k2, bs, dev)
     a0, a1 = gather(A, k0, bs, dev), gather(A, k1, bs, dev)
     ch = pad9(torch.as_tensor(ring.chunk(r, b), device=dev))
-    return x0, x2, a0, a1, ch, gdt, (r, b)
+    grp_t = torch.as_tensor(grp if grp is not None else np.arange(len(r)), device=dev)
+    return x0, x2, a0, a1, ch, gdt, grp_t, torch.as_tensor(r, device=dev), (r, b)

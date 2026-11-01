@@ -222,18 +222,20 @@ class Mind:
                 wz, _, use = self.graph.waypoint(z, self.zt, jn, lo=a.lo)
             else:
                 wz = ztn
-            q = search(self.m, z, h, self.lib, wz)
-            qt = search(self.m, z, h, self.lib, ztn)
+            q = search(self.m, z, h, self.lib, wz).float()
+            prac_rows = np.array([self.state[i] == 2 and dnow[need[k]] <= 2 * a.hit for k, i in enumerate(b)])
+            allowed = (search(self.m, z[prac_rows], h[prac_rows], self.lib, ztn[prac_rows]).float() <= a.stay).cpu().numpy() if prac_rows.any() else None
+            noise = torch.as_tensor(self.rng.random(q.shape) * a.tie, device=self.dev, dtype=q.dtype)
+            best = (q + noise).argmin(1).cpu().numpy()
+            qn, top5 = q.cpu().numpy(), torch.topk(-q, 5, dim=1).values.neg().cpu().numpy()
+            pi = 0
             for k, i in enumerate(b):
-                prac = self.state[i] == 2 and dnow[need[k]] <= 2 * a.hit
-                if prac:
-                    allowed = (qt[k] <= a.stay).cpu().numpy()
-                    c = self.lib.even(self.rng, allowed)
-                    if c < 0:
-                        prac = False
-                if not prac:
-                    s = q[k] + torch.as_tensor(self.rng.random(len(self.lib)) * a.tie, device=self.dev, dtype=q.dtype)
-                    c = int(s.argmin())
+                c, prac = int(best[k]), False
+                if prac_rows[k]:
+                    cp = self.lib.even(self.rng, allowed[pi])
+                    pi += 1
+                    if cp >= 0:
+                        c, prac = cp, True
                 self.plan[i], self.pos[i] = self.lib.pads[c], 0
                 if prac:
                     self.left[i], self.pmode[i] = L, 2
@@ -243,9 +245,9 @@ class Mind:
                     self.left[i], self.pmode[i] = (a.hold if early else a.commit), 1
                     self.acc["search_chunks"] += 1
                     self.acc["d_before"].append(float(dnow[need[k]]))
-                    self.acc["d_after"].append(float(q[k, c]))
-                self.dec_log[i] = (self.dec_log[i] + [{"tick": int(t), "mode": int(self.pmode[i]), "chunk": int(c), "key": int(self.lib.keys[c]), "score": round(float(q[k, c]), 2),
-                                                       "top5": [round(float(v), 2) for v in torch.topk(-q[k], 5).values.neg().tolist()], "d_target": round(float(dnow[need[k]]), 2)}])[-12:]
+                    self.acc["d_after"].append(float(qn[k, c]))
+                self.dec_log[i] = (self.dec_log[i] + [{"tick": int(t), "mode": int(self.pmode[i]), "chunk": int(c), "key": int(self.lib.keys[c]), "score": round(float(qn[k, c]), 2),
+                                                       "top5": [round(float(v), 2) for v in top5[k]], "d_target": round(float(dnow[need[k]]), 2)}])[-12:]
             self.acc["decisions"] += len(b)
             self.acc["search_ms"] += (time.time() - t0) * 1000
         for i in busy:
@@ -491,11 +493,11 @@ def world_learner(cfg, arrays):
     parent = torch.multiprocessing.parent_process()
     while not (run / "STOP_LEARN").exists() and (parent is None or parent.is_alive()):
         try:
-            x0, x2, a0, a1, ch, gdt, _ = q.get(timeout=5)
+            x0, x2, a0, a1, ch, gdt, grp, rows, _ = q.get(timeout=5)
         except queue.Empty:
             continue
         with torch.autocast("cuda", torch.bfloat16):
-            loss, st = world_loss(m, x0, x2, a0, a1, ch, gdt)
+            loss, st = world_loss(m, x0, x2, a0, a1, ch, gdt, grp, rows, nce_mode=a.nce)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         g = torch.nn.utils.clip_grad_norm_(m.parameters(), 10.0)
@@ -651,6 +653,7 @@ def main():
     ap.add_argument("--keep-min", type=float, default=30.0)
     ap.add_argument("--world-bs", type=int, default=512)
     ap.add_argument("--world-lr", type=float, default=1e-4)
+    ap.add_argument("--nce", default="life", choices=("life", "batch", "off"))
     ap.add_argument("--hands-bs", type=int, default=512)
     ap.add_argument("--hands-lr", type=float, default=1e-4)
     ap.add_argument("--search", type=int, default=1)

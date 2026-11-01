@@ -203,6 +203,33 @@ def test_trajectory_goals_stay_in_the_segment_and_ahead():
     assert np.all(ring.same(r[ok], g[ok], b[ok]))
 
 
+def test_grouped_anchors_share_a_life_segment():
+    ring = fake_ring(T=900, first_at=(300, 600), dark_at=(450,))
+    rng = np.random.default_rng(0)
+    r, b, g = aim.grouped_anchors(ring, rng, 64, group=8, spread=40)
+    assert len(r) >= 16 and np.bincount(g).max() >= 2
+    for k in np.unique(g):
+        rows, bodies = r[g == k], b[g == k]
+        assert len(set(bodies.tolist())) == 1
+        segs = {int(ring.seg[(row + d) % ring.c, bodies[0]]) for row in rows for d in (-2, 0, L)}
+        assert len(segs) == 1
+
+
+def test_same_life_contrast_masks_other_lives():
+    torch.manual_seed(0)
+    m = World(h=32, e=16)
+    B = 4
+    x = torch.randint(-40, 40, (3 * B, 15, 20, 64), dtype=torch.int8)
+    a = torch.zeros(3 * B, 8, dtype=torch.uint8)
+    ch = pad9(torch.zeros(B, L, 8, dtype=torch.uint8))
+    gdt = torch.tensor([12, 12, 12, 12])
+    alone = torch.tensor([0, 1, 2, 3])
+    loss, st = world_loss(m, x, x, a, a, ch, gdt, alone, torch.tensor([0, 100, 200, 300]), nce_mode="life")
+    assert st["nce"] == 0.0
+    loss2, st2 = world_loss(m, x, x, a, a, ch, gdt, torch.zeros(4, dtype=torch.long), torch.tensor([0, 100, 200, 300]), nce_mode="life")
+    assert st2["nce"] > 0.0
+
+
 def _hands_batch(n=4):
     torch.manual_seed(0)
     hd, th = aim.Hands(h=32, g=16), aim.TwoHot()

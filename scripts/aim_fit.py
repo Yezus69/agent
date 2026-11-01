@@ -152,7 +152,8 @@ def evaluate(m, rings, held, dev, seed=1, tel=None):
     res["spearman_d_dt"] = round(spearman(arr[:, 1], arr[:, 0]), 3)
     lib_pads = []
     for ring, off in rings:
-        r, b = ring.anchors(rng, 4096, np.arange(ring.n)[~np.isin(np.arange(ring.n), held)])
+        lib_b = np.arange(ring.n)[~np.isin(np.arange(ring.n), held)]
+        r, b = ring.anchors(rng, 4096, lib_b if len(lib_b) else np.arange(ring.n))
         lib_pads.append(ring.chunk(r, b))
     cand = np.concatenate(lib_pads)
     cand = cand[rng.choice(len(cand), 63, replace=False)]
@@ -231,6 +232,8 @@ def main():
     ap.add_argument("--eval-every", type=int, default=2500)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--eval-only", default="")
+    ap.add_argument("--nce", default="life", choices=("life", "batch", "off"), help="contrastive negatives: same life only (life), the whole batch, or none")
+    ap.add_argument("--group", type=int, default=8, help="anchors drawn per life segment, so a batch holds same-life negatives")
     a = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     torch.set_num_threads(16)
@@ -258,14 +261,14 @@ def main():
         k = ctr[0] = (ctr[0] + 1) % 4
         j = int(rngs[k].integers(len(rings)))
         rg = rings[j][0]
-        return world_batch(rg, Xs[j][0], Xs[j][1], rngs[k], a.bs, dev, train_b)
+        return world_batch(rg, Xs[j][0], Xs[j][1], rngs[k], a.bs, dev, train_b, group=a.group)
 
     pf = Prefetch(make, depth=4, workers=4)
     t0 = time.time()
     for s in range(a.steps):
-        x0, x2, a0, a1, ch, gdt, _ = pf.get()
+        x0, x2, a0, a1, ch, gdt, grp, rows, _ = pf.get()
         with torch.autocast("cuda", torch.bfloat16):
-            loss, st = world_loss(m, x0, x2, a0, a1, ch, gdt)
+            loss, st = world_loss(m, x0, x2, a0, a1, ch, gdt, grp, rows, nce_mode=a.nce)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         g = torch.nn.utils.clip_grad_norm_(m.parameters(), 10.0)
