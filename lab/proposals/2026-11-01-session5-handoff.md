@@ -45,9 +45,13 @@ Read first: this file, docs/STATE.md, results R325-R328, lab/cards/A3-run.md, an
    this driver). Short of its bar: practice on only 29% of the time within 150 u of the post, and after every pound the habit's stick
    walked Mario off, so no life had a second pound. The hands (trained in-run, never acting) reach the frontier in 16/48 frozen lives
    (habit 20/48) with 25 deaths (habit 38).
-8. **A5-run (running since 16:00, training to about 17:17, reads to about 17:40):** A4-run2 plus `--practice-repeat 3` (each drawn
-   practice move played three times in a row), continuing A4-run2's world model, hands, ring, ratings and targets. Its question: does
-   drilling turn a pound into a second and third in the same life (the release)?
+8. **A5-run (R331, VN):** drilling each practice move three times gave no release and no pound on the top in 58 course body-h (18
+   stake-top episodes, 56 pounds within 300 u). The measured reason applies to every run today: practice was on during only 13% of
+   stake-top ticks and 23-29% of the time within 150 u of the post. Two defects found and fixed after it (not yet run):
+   - the gate's bar was a quantile of Terra's true ratings compared with the readout's ridge-shrunk predictions, so it opened on 3.6% of
+     ticks instead of 12% (a1fdbbb8: the bar is now the quantile of the readout's own predictions);
+   - the Aim driver never fed the habit its scalar senses; L9's checkpoint was trained with them (use_sc), the parent habit was not
+     (89440fed restores health, lives, counters and time-in-life; the two progress slots stay zero). A5-senses (R332) reads the effect.
 
 ## What I believe the path to the first star is (judgement)
 
@@ -62,9 +66,11 @@ Read first: this file, docs/STATE.md, results R325-R328, lab/cards/A3-run.md, an
 
 ## Next (for the owner to choose)
 
-1. Read A5-run: lives with 2 and 3 pounds on the post top (scripts/stake_read.py <run>/aim: telemetry for evaluation only; scripts/stake_film.py films stake-top visits), the release
-   (Mario's height on the post top falls a notch per pound: 973, 908, ...), and the frozen hands.
-2. Let the hands act inside the gated frontier half the time (learning compounds within the run), as the B1 card for Q4.
+1. A6-run: A4-run2's system with both fixes (habit senses, gate bar on predictions), no repeat, 75 minutes; read pounds on the post top
+   per course body-hour, practice share on the stake top, lives with 2-3 pounds (scripts/stake_read.py <run>/aim; telemetry for
+   evaluation only; scripts/stake_film.py films stake-top visits; the post top falls a notch per pound: 973, 908, ...).
+2. Let the hands act inside the gated frontier half the time (learning compounds within the run), as the B1 card for Q4. The hands
+   trained only from watching (A4-run2 -> A5-run) did not improve (frontier 16/48 -> 12/48): they need to act where they learn.
 3. Keep the habit frozen; never train it (R314's drift).
 
 ## Housekeeping

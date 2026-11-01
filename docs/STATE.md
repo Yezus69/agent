@@ -1,4 +1,4 @@
-# State (core, 2026-11-01 16:10 CST): three pounds on the post (R328, R330); the thinker directs the hands' buttons; A5-run running
+# State (core, 2026-11-01 17:30 CST): three pounds on the post (R328, R330); no release yet (R331); two defects fixed for the next run
 
 - **Distance to the bar:** 0 of 120 stars; three ground pounds on the Chain Chomp's post by the learning system today (R328, R330), never
   two in one life (a release needs three). Q4 [B1], day 3,
@@ -21,8 +21,9 @@
 - **A4-run2 (R330, PP):** practice gated by a readout of Terra's own ratings (top 12% of rated frames; R329 fixed its bar): 2 pounds on
   the post top (1 per 29 course body-h; climb on, stand, jump, Z), practice 99.9% in the course, frozen walk unchanged by practice, but
   practice on only 29% of the time beside the post and Mario walks off after each pound. Hands alone: frontier 16/48 (habit 20).
-- **A5-run (running since 16:00, read about 17:40):** A4-run2 plus each practice move drilled three times in a row, continuing its
-  world model, hands, ring, ratings and targets. Question: a second and third pound in one life (the release).
+- **A5-run (R331, VN):** drilling each move three times: no pound on the top in 58 course body-h. Practice was on during only 13% of
+  stake-top ticks. Fixed after it: the gate's bar is now a quantile of the readout's own predictions (it opened 3.6% of ticks, not
+  12%), and the Aim driver now feeds the habit its scalar senses (L9's checkpoint was trained with them; A5-senses reads the effect).
 
 ## The system now (scripts/aim.py, couch/agent/aim.py; 29 tests in couch/tests/test_aim.py)
 
@@ -37,9 +38,10 @@
 
 ## Known holes (next)
 
-1. Practice is on only 26-29% of the time beside the post (region test or gate alike), and practice pulls bodies away from the post.
-2. After a pound the habit's stick carries Mario off the top; A5-run drills each move three times to try the next pound at once.
-3. The last leg after a release (the star behind the gate) needs a learned policy at the frontier: the hands acting there.
+1. Practice is on only 13% of stake-top ticks (gate bar defect, fixed a1fdbbb8), and practice pulls bodies away from the post.
+2. After a pound the habit's stick carries Mario off the top; drilling did not help (R331); the hands must learn it by acting.
+3. The habit played without its scalar senses in A3-A5 (fixed 89440fed; R332 reads the effect on the walk).
+4. The last leg after a release (the star behind the gate) needs a learned policy at the frontier: the hands acting there.
 
 ## Retained states
 
