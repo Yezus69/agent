@@ -22,11 +22,11 @@ from ladder import HIGH, LAND, NEAR, SUMMIT
 from landings import telemetry
 
 ZONES = ("climb", "slope", "foot", "base", "course_low", "course_entry", "grounds", "castle", "courtyard", "other_level", "transition", "none")
-GROUPS = {"wm": ("enc", "rssm", "dec", "rew", "reach"), "actor": ("actor",), "critic": ("critic", "outcome"), "ens": ("ens",), "map": ("phi", "prog", "qout"), "ps": ("ps",), "pot": ("pot",), "danger": ("danger",)}
+GROUPS = {"wm": ("enc", "rssm", "dec", "rew", "reach"), "actor": ("actor",), "critic": ("critic", "outcome"), "ens": ("ens",), "ps": ("ps",), "pot": ("pot",), "danger": ("danger",)}
 TERMS = {"wm": ("rec", "rew", "dyn", "rep", "contrast", "reach"), "ens": ("ens",), "actor": ("actor_ext", "actor_int", "actor_goal", "actor_ent", "sil", "actor_pawr"), "pot": ("pot",),
          "critic": ("critic_ext_ret", "critic_ext_slow", "critic_int_ret", "critic_int_slow", "critic_goal_ret", "critic_goal_slow", "critic_mc", "outcome_mc"), "ps": ("ps_huber", "ps_bt", "ps_l2"),
          "danger": ("danger",)}
-CLIP = {"wm": 1000.0, "actor": 100.0, "critic": 100.0, "ens": 100.0, "map": 100.0, "ps": 100.0, "pot": 100.0, "danger": 100.0}
+CLIP = {"wm": 1000.0, "actor": 100.0, "critic": 100.0, "ens": 100.0, "ps": 100.0, "pot": 100.0, "danger": 100.0}
 HEADS = ("ps", "v_ext", "v_int", "v_goal", "v_slow", "outcome", "rew", "ent", "disag", "pot", "danger")
 OFFS = np.arange(-300, 51, 5)
 LAGS = (1, 10, 50, 150, 300)
@@ -263,7 +263,7 @@ def activations(ag, x, a, f):
             feat = torch.cat([h, z], -1)
             ag.dec(feat)
             ft = feat.float().flatten(0, 1)
-            for mod in (ag.rew, ag.outcome, ag.ps, ag.phi, ag.qout):
+            for mod in (ag.rew, ag.outcome, ag.ps):
                 mod(ft)
             later = (torch.arange(T, device=dev)[None] + torch.randint(4, 49, (B, T), device=dev)).clamp(max=T - 1)
             gfeat = feat[torch.arange(B, device=dev)[:, None], later].float().flatten(0, 1)
@@ -272,7 +272,6 @@ def activations(ag, x, a, f):
             ag.critic(ft, gfeat, gm)
             i, j = torch.randint(len(ft), (2048,), device=dev), torch.randint(len(ft), (2048,), device=dev)
             ag.reach(torch.cat([ft[i], ft[j]], -1))
-            ag.prog(torch.cat([ft, ag.phi(ft[torch.randperm(len(ft), device=dev)]).float()], -1))
             xe = torch.cat([feat.float()[:, :-1], A[:, 1:]], -1).reshape(-1, ft.shape[-1] + NA)
             e = ag.ens
             pre1 = torch.baddbmm(e.b1, xe.unsqueeze(0).expand(len(e.w1), -1, -1), e.w1)
@@ -445,7 +444,7 @@ def adam_denom(ag, opt, name):
     if not opt or name not in opt or not opt[name]["state"]:
         return out
     groups = {"wm": [p for m in (ag.enc, ag.rssm, ag.dec, ag.rew, ag.reach) for p in m.parameters()], "actor": list(ag.actor.parameters()), "critic": list(ag.critic.parameters()) + list(ag.outcome.parameters()),
-              "ens": list(ag.ens.parameters()), "map": [p for m in (ag.phi, ag.prog, ag.qout) for p in m.parameters()], "ps": list(ag.ps.parameters()), "pot": list(ag.pot.parameters()),
+              "ens": list(ag.ens.parameters()), "ps": list(ag.ps.parameters()), "pot": list(ag.pot.parameters()),
               "danger": list(ag.danger.parameters())}
     pid = {id(p): n for n, p in ag.named_parameters()}
     pg = opt[name]["param_groups"][0]
@@ -820,20 +819,17 @@ def contact_sheet(path, run, rows, off, Zr, S, ok, per=6, seed=0):
 def flags(res):
     out = [f"MIRROR STALE for {k}: surgery's split no longer reproduces Squirrel's own gradient (cos {v['cos']}, norms {v['norm_mirror']} vs {v['norm_real']})"
            for k, v in res.get("verify", {}).items() if (v["cos"] or 0) < 0.999 or abs((v["norm_mirror"] or 0) / max(v["norm_real"] or 1e-12, 1e-12) - 1) > 0.01]
-    W, cfg = res["weights"], res["cfg"]
-    unused = {"phi", "prog", "qout"} if not cfg.get("nav") else set()
+    W = res["weights"]
     if res.get("prev"):
         for m_, v in W["modules"].items():
             if m_ in ("slow",) or v["rel_update"] is None:
                 continue
             if v["rel_update"] < 1e-5:
-                out.append(f"IDLE module {m_}: relative update {v['rel_update']} since --prev" + (" (unused by design: nav = 0)" if m_ in unused else ""))
+                out.append(f"IDLE module {m_}: relative update {v['rel_update']} since --prev")
         for l_, v in W["layers"].items():
-            if v["rel_update"] is not None and v["rel_update"] < 1e-6 and l_.split(".")[0] not in unused | {"slow"}:
+            if v["rel_update"] is not None and v["rel_update"] < 1e-6 and l_.split(".")[0] != "slow":
                 out.append(f"IDLE layer {l_}: relative update {v['rel_update']}")
     for l_, v in res["activations"].items():
-        if l_.split(".")[0] in unused:
-            continue
         if (v["dead"] or 0) > 0.1:
             out.append(f"DEAD units {l_}: {v['dead']:.0%} of {v['units']}")
         if (v["saturated"] or 0) > 0.1:

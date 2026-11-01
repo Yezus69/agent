@@ -48,7 +48,7 @@ class Practice:
             meta = Path(args.experience).with_suffix(".json")
             if meta.exists():
                 self.words.restore(torch.load(Path(args.experience).with_suffix(".words.pt"), weights_only=False))
-        self.search_agent = load(args.ckpt, 1, args.search_device, learn=False, replay=False, plan=1)
+        self.search_agent = load(args.ckpt, 1, args.search_device, learn=False, replay=False)
         self.search_net = Net(agent.feat, agent.stick).to(args.search_device).eval()
         self.search = Search(self.search_agent, self.search_net, args.seed)
         self.neural = [Net(agent.feat, agent.stick).to(agent.dev).eval() for _ in range(args.envs)]
@@ -402,7 +402,7 @@ def main():
     torch.cuda.set_device(torch.device(a.device))
     run = Path(a.run)
     run.mkdir(parents=True, exist_ok=False)
-    agent = load(a.ckpt, a.envs, a.device, learn=False, replay=False, plan=1, seed=a.seed)
+    agent = load(a.ckpt, a.envs, a.device, learn=False, replay=False, seed=a.seed)
     practice = Practice(a, agent, config(a.game)["brief"])
     senses = Senses(a.envs, a.device)
     from couch.adapter.fleet import make
