@@ -332,3 +332,70 @@ def test_goal_input_is_ignored_when_no_target_is_set():
     g1, g2 = torch.randn(2, 16), torch.randn(2, 16)
     assert torch.allclose(hd.logits(f, g1, torch.zeros(2)), hd.logits(f, g2, torch.zeros(2)))
     assert not torch.allclose(hd.logits(f, g1, torch.ones(2)), hd.logits(f, g2, torch.ones(2)))
+
+
+def id_ring(run, T=300, n=4, first_at=()):
+    ring = Ring(T * n, n)
+    for t in range(T):
+        x = np.zeros((n, 15, 20, 64), np.int8)
+        x[..., 0], x[..., 1], x[..., 3] = t // 100, t % 100, run
+        x[..., 2] = np.arange(n)[:, None, None]
+        a = np.zeros((n, 8), np.uint8)
+        a[:, 0] = (t + run) % 25
+        ring.add(x, a, np.array([t in first_at] * n), np.ones(n, bool), np.zeros(n, bool), np.zeros(n, np.uint8), np.full(n, -1, np.int16))
+    return ring
+
+
+def ident(x):
+    x = x.cpu().numpy()[:, 0, 0]
+    return x[:, 3].astype(int), x[:, 2].astype(int), x[:, 0].astype(int) * 100 + x[:, 1].astype(int)
+
+
+def test_cross_goals_come_from_the_matched_life_and_are_labelled_from_the_match():
+    rings = [id_ring(0), id_ring(1, first_at=(160,))]
+    XA = [(torch.from_numpy(r.x), torch.from_numpy(r.a)) for r in rings]
+    tab = {"run_i": np.array([0, 0, 1]), "row_i": np.array([50, 200, 30]), "body_i": np.array([1, 0, 2]),
+           "run_j": np.array([1, 1, 1]), "row_j": np.array([120, 40, 220]), "body_j": np.array([2, 3, 0])}
+    pairs = {(int(tab["run_i"][k]), int(tab["body_i"][k]), int(tab["row_i"][k])): (int(tab["run_j"][k]), int(tab["body_j"][k]), int(tab["row_j"][k])) for k in range(3)}
+    pairs |= {v: k for k, v in list(pairs.items())}
+    out = aim.cross_batch(rings, XA, tab, np.random.default_rng(0), 64, torch.device("cpu"), np.array([0, 1, 2]))
+    x0, x2, a0, a1, ch, gdt = out
+    B = len(gdt)
+    assert B >= 16
+    qa, ba, ra = ident(x0[:B])
+    qk, bk, rk = ident(x0[B:2 * B])
+    qg, bg, rg = ident(x0[2 * B:])
+    for k in range(B):
+        anchor = (qa[k], ba[k], ra[k])
+        assert anchor in pairs and 3 not in (ba[k], bg[k])
+        qp, bp, rp = pairs[anchor]
+        assert (qg[k], bg[k]) == (qp, bp) and rg[k] >= rp and int(gdt[k]) == rg[k] - rp
+        assert (qk[k], bk[k], rk[k]) == (qa[k], ba[k], ra[k] + L)
+        if (qp, rp) == (1, 120):
+            assert rg[k] < 160
+    assert {(int(q), int(b)) for q, b in zip(qa, ba)} >= {(0, 1), (1, 2)}
+
+
+def test_cross_chunk_is_the_anchor_lifes_own_pads():
+    rings = [id_ring(0), id_ring(1)]
+    XA = [(torch.from_numpy(r.x), torch.from_numpy(r.a)) for r in rings]
+    tab = {"run_i": np.array([0]), "row_i": np.array([50]), "body_i": np.array([1]), "run_j": np.array([1]), "row_j": np.array([120]), "body_j": np.array([2])}
+    x0, x2, a0, a1, ch, gdt = aim.cross_batch(rings, XA, tab, np.random.default_rng(1), 32, torch.device("cpu"), np.array([1, 2]))
+    B = len(gdt)
+    qa, ba, ra = ident(x0[:B])
+    for k in range(B):
+        want = pad9(torch.as_tensor(rings[qa[k]].chunk(np.array([ra[k]]), np.array([ba[k]]))))[0]
+        assert torch.equal(ch[k], want)
+
+
+def test_merge_keeps_anchor_next_goal_blocks_in_order():
+    s = [torch.full((9, 1), v) for v in (1, 2, 3, 4)] + [torch.zeros(3, L, 9), torch.tensor([5, 6, 7])]
+    for t in s[:4]:
+        t[3:6], t[6:] = t[3:6] + 10, t[6:] + 20
+    c = [torch.full((6, 1), v + 100) for v in (1, 2, 3, 4)] + [torch.ones(2, L, 9), torch.tensor([8, 9])]
+    for t in c[:4]:
+        t[2:4], t[4:] = t[2:4] + 10, t[4:] + 20
+    x0, x2, a0, a1, ch, gdt, cross = aim.merge_batches(s, c)
+    assert x0[:, 0].tolist() == [1, 1, 1, 101, 101, 11, 11, 11, 111, 111, 21, 21, 21, 121, 121]
+    assert gdt.tolist() == [5, 6, 7, 8, 9] and cross.tolist() == [False] * 3 + [True] * 2
+    assert torch.equal(ch[3:], torch.ones(2, L, 9))

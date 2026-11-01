@@ -12,7 +12,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.aim import CUT, L, Ring, World, dark_tokens, pad9, world_batch, world_from, world_loss
+from couch.agent.aim import CUT, L, SPEC, Ring, World, cross_batch, dark_tokens, merge_batches, pad9, world_batch, world_from, world_loss
 
 POST = (260.0, 1920.0)
 
@@ -47,10 +47,11 @@ def from_old(run, log=print):
     info = members(p)
     x = mm(p, "x", info)
     c, n = x.shape[:2]
-    ring = Ring(c * n, n)
+    arrays = {k: (torch.from_numpy(np.asarray(x)) if k == "x" else torch.zeros((c, n, *s), dtype=d)) for k, (s, d) in SPEC.items()}
+    arrays["meta"] = torch.zeros(4, dtype=torch.int64)
+    ring = Ring(c * n, n, arrays)
     t = int(mm(p, "t", info))
     t0 = time.time()
-    ring.x[:] = x
     for k in ("a", "f", "dead", "r", "G", "h"):
         getattr(ring, k)[:] = mm(p, k, info)
     ring.t, ring.tg[:], ring.mode[:] = t, -1, 0
@@ -203,26 +204,78 @@ def evaluate(m, rings, held, dev, seed=1, tel=None):
         n = min(6000, len(r) // 2)
         i, j = rng.choice(len(r), n), rng.choice(len(r), n)
         cross = b[i] != b[j]
-        i, j = i[cross], j[cross]
-        d3 = np.linalg.norm(P[i] - P[j], axis=1)
-        zi, _ = encode_rows(m, ring, r[i], b[i], dev)
-        zj, _ = encode_rows(m, ring, r[j], b[j], dev)
-        sym = torch.minimum(m.dist(zi, zj), m.dist(zj, zi)).cpu().numpy()
-        near, far = d3 < 300, d3 > 1500
-        res["place"] = {"n": int(len(i)), "near": int(near.sum()), "far": int(far.sum()), "spearman": round(spearman(sym, d3), 3),
-                        "auc_near_far": round(auc(-sym[near], -sym[far]), 3) if near.sum() > 10 and far.sum() > 10 else None,
-                        "d_near_median": round(float(np.median(sym[near])), 1) if near.any() else None, "d_far_median": round(float(np.median(sym[far])), 1) if far.any() else None}
-        if zi.shape[-1] == getattr(m, "cfg", {}).get("e", -1):
-            cs = (zi * zj).sum(-1).cpu().numpy()
-            res["place"]["auc_cos"] = round(auc(cs[near], cs[far]), 3) if near.sum() > 10 and far.sum() > 10 else None
-            nr = m.near(zi, zj).cpu().numpy()
-            res["place"]["auc_near_head"] = round(auc(nr[near], nr[far]), 3) if near.sum() > 10 and far.sum() > 10 else None
-            fine_p, fine_n = d3 < 100, (d3 > 300) & (d3 < 600)
-            if fine_p.sum() > 10 and fine_n.sum() > 10:
-                res["place"]["fine_auc_cos"] = round(auc(cs[fine_p], cs[fine_n]), 3)
-                res["place"]["fine_auc_gap"] = round(auc(-sym[fine_p], -sym[fine_n]), 3)
+        res["place"] = place_pairs(m, ring, r, b, P, i[cross], j[cross], dev)
+        hi = np.flatnonzero(np.isin(b, held))
+        i, j = hi[rng.choice(len(hi), n)], rng.choice(len(r), n)
+        cross = b[i] != b[j]
+        res["place_held"] = place_pairs(m, ring, r, b, P, i[cross], j[cross], dev)
         res["steer"] = steer(m, rings[-1][0], rings[-1][1], tel[-1], held, rng, dev)
+        res["arrive"] = arrive(m, rings[-1][0], rings[-1][1], tel[-1], held, rng, dev)
     return res
+
+
+@torch.no_grad()
+def arrive(m, ring, off, tel, held, rng, dev, n_cand=8000, n_tgt=40):
+    k0, T = tel
+    nT = len(T["level"])
+
+    def rows(bodies, n):
+        r = rng.integers(ring.lo() + 2, ring.t, n * 6)
+        b = np.asarray(bodies)[rng.integers(len(bodies), size=n * 6)]
+        tk = r - off - 1 - k0
+        ok = (tk >= 0) & (tk < nT) & ring.lit[r % ring.c, b] & ring.same(r - 2, r, b)
+        return r[ok], b[ok], np.clip(tk[ok], 0, nT - 1)
+
+    cr, cb, ct = rows(held, n_cand)
+    cr, cb, ct = cr[:n_cand], cb[:n_cand], ct[:n_cand]
+    train = [i for i in range(ring.n) if i not in held]
+    tr, tb, tt = rows(train, 4000)
+    lv = T["level"][tt, tb]
+    dpost = np.hypot(T["pos"][tt, tb, 0] - POST[0], T["pos"][tt, tb, 2] - POST[1])
+    sets = {"post": np.flatnonzero((lv == 9) & (dpost < 1000))[:n_tgt], "course": np.flatnonzero(lv == 9)[:n_tgt]}
+    zc, _ = encode_rows(m, ring, cr, cb, dev)
+    pc, lc = T["pos"][ct, cb], T["level"][ct, cb]
+    out = {}
+    for name, ix in sets.items():
+        if len(ix) < 5:
+            continue
+        zt, _ = encode_rows(m, ring, tr[ix], tb[ix], dev)
+        d = torch.stack([m.dist(zc, zt[j][None].expand_as(zc)).float() for j in range(len(zt))], 1).cpu().numpy()
+        cs = (zc @ zt.T).float().cpu().numpy()
+        pt = T["pos"][tt[ix], tb[ix]]
+        for q in (0.003, 0.05):
+            for how, score in (("gap", d), ("cos", -cs)):
+                kq = max(1, int(round(q * len(zc))))
+                pick = np.argsort(score, 0)[:kq]
+                same = lc[pick] == 9
+                dist = np.linalg.norm(pc[pick] - pt[None], axis=-1)
+                dd = dist[same]
+                out[f"{name}_{how}_q{q}"] = {"med": round(float(np.median(dd)), 1) if len(dd) else None, "p300": round(float((dd < 300).mean()), 3) if len(dd) else None,
+                                             "wrong_scene": round(float(1 - same.mean()), 3)}
+    return out
+
+
+@torch.no_grad()
+def place_pairs(m, ring, r, b, P, i, j, dev):
+    d3 = np.linalg.norm(P[i] - P[j], axis=1)
+    zi, _ = encode_rows(m, ring, r[i], b[i], dev)
+    zj, _ = encode_rows(m, ring, r[j], b[j], dev)
+    sym = torch.minimum(m.dist(zi, zj), m.dist(zj, zi)).cpu().numpy()
+    near, far = d3 < 300, d3 > 1500
+    out = {"n": int(len(i)), "near": int(near.sum()), "far": int(far.sum()), "spearman": round(spearman(sym, d3), 3),
+           "auc_near_far": round(auc(-sym[near], -sym[far]), 3) if near.sum() > 10 and far.sum() > 10 else None,
+           "d_near_median": round(float(np.median(sym[near])), 1) if near.any() else None, "d_far_median": round(float(np.median(sym[far])), 1) if far.any() else None}
+    if zi.shape[-1] == getattr(m, "cfg", {}).get("e", -1):
+        cs = (zi * zj).sum(-1).cpu().numpy()
+        out["auc_cos"] = round(auc(cs[near], cs[far]), 3) if near.sum() > 10 and far.sum() > 10 else None
+        nr = m.near(zi, zj).cpu().numpy()
+        out["auc_near_head"] = round(auc(nr[near], nr[far]), 3) if near.sum() > 10 and far.sum() > 10 else None
+        fine_p, fine_n = d3 < 100, (d3 > 300) & (d3 < 600)
+        if fine_p.sum() > 10 and fine_n.sum() > 10:
+            out["fine_auc_cos"] = round(auc(cs[fine_p], cs[fine_n]), 3)
+            out["fine_auc_gap"] = round(auc(-sym[fine_p], -sym[fine_n]), 3)
+            out["fine_n"] = [int(fine_p.sum()), int(fine_n.sum())]
+    return out
 
 
 @torch.no_grad()
@@ -273,7 +326,12 @@ def main():
     ap.add_argument("--group", type=int, default=8, help="anchors drawn per life segment, so a batch holds same-life negatives")
     ap.add_argument("--edge-top", type=int, default=0, help="token rows at the top of the screen the world model ignores (where games keep counters)")
     ap.add_argument("--edge-bottom", type=int, default=0)
+    ap.add_argument("--closures", default="", help="npz of cross-life matches mined from own play (scripts/aim_closure.py)")
+    ap.add_argument("--x-share", type=float, default=0.0, help="share of each batch whose goal comes from a matched moment's own future")
+    ap.add_argument("--x-min", type=float, default=0.9, help="lowest match score used")
+    ap.add_argument("--x-shuffle", type=int, default=0, help="control: pair each match's first side with another match's second side")
     a = ap.parse_args()
+    assert not (a.x_share and a.nce == "life"), "cross-life goals are trained without the same-life contrast"
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     torch.set_num_threads(16)
     out = Path(a.out)
@@ -295,19 +353,36 @@ def main():
     rngs = [np.random.default_rng([a.seed, k]) for k in range(4)]
     Xs = [(torch.from_numpy(rg.x), torch.from_numpy(rg.a)) for rg, _ in rings]
     ctr = [0]
+    bx = int(round(a.bs * a.x_share))
+    tab = None
+    if bx:
+        with np.load(a.closures) as z:
+            keep = z["score"] >= a.x_min
+            tab = {k: z[k][keep].astype(np.int64) for k in ("run_i", "row_i", "body_i", "run_j", "row_j", "body_j")}
+        if a.x_shuffle:
+            perm = np.random.default_rng(a.seed + 7).permutation(len(tab["run_j"]))
+            tab |= {k: tab[k][perm] for k in ("run_j", "row_j", "body_j")}
+        log(json.dumps({"closures": int(keep.sum()), "of": int(len(keep)), "x_min": a.x_min, "x_share": a.x_share, "x_shuffle": a.x_shuffle}))
 
     def make():
         k = ctr[0] = (ctr[0] + 1) % 4
         j = int(rngs[k].integers(len(rings)))
         rg = rings[j][0]
-        return world_batch(rg, Xs[j][0], Xs[j][1], rngs[k], a.bs, dev, train_b, group=a.group)
+        s = world_batch(rg, Xs[j][0], Xs[j][1], rngs[k], a.bs - bx, dev, train_b, group=a.group)
+        if s is None or not bx:
+            return None if s is None else s[:8] + (None,)
+        c = cross_batch([r for r, _ in rings], Xs, tab, rngs[k], bx, dev, train_b)
+        if c is None:
+            return None
+        x0, x2, a0, a1, ch, gdt, cross = merge_batches(s, c)
+        return x0, x2, a0, a1, ch, gdt, None, None, cross
 
     pf = Prefetch(make, depth=4, workers=4)
     t0 = time.time()
     for s in range(a.steps):
-        x0, x2, a0, a1, ch, gdt, grp, rows, _ = pf.get()
+        x0, x2, a0, a1, ch, gdt, grp, rows, cross = pf.get()
         with torch.autocast("cuda", torch.bfloat16):
-            loss, st = world_loss(m, x0, x2, a0, a1, ch, gdt, grp, rows, nce_mode=a.nce)
+            loss, st = world_loss(m, x0, x2, a0, a1, ch, gdt, grp, rows, nce_mode=a.nce, cross=cross)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         g = torch.nn.utils.clip_grad_norm_(m.parameters(), 10.0)

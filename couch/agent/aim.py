@@ -105,7 +105,7 @@ def world_from(path, dev):
     return m, s
 
 
-def world_loss(m, x0, x2, a0, a1, ch, gdt, grp=None, rows=None, temp=0.1, far_w=0.3, nce_mode="life", sep=32):
+def world_loss(m, x0, x2, a0, a1, ch, gdt, grp=None, rows=None, temp=0.1, far_w=0.3, nce_mode="life", sep=32, cross=None):
     B = len(ch)
     z, hid = m.encode(x0, x2, a0, a1)
     zt, zk, zg = z.split(B)
@@ -118,7 +118,8 @@ def world_loss(m, x0, x2, a0, a1, ch, gdt, grp=None, rows=None, temp=0.1, far_w=
     nce = 0.5 * (F.cross_entropy(lg, y) + F.cross_entropy(lg.T, y)) if nce_mode != "off" else torch.zeros((), device=z.device)
     lab = torch.where(gdt >= 0, gap_bin(gdt.clamp(min=0)), torch.full_like(gdt, FAR))
     w = torch.where(gdt >= 0, torch.ones_like(gdt, dtype=torch.float32), torch.full_like(gdt, far_w, dtype=torch.float32))
-    ce_g = (F.cross_entropy(m.logits(zt, zg), lab, reduction="none") * w).sum() / w.sum()
+    ce_all = F.cross_entropy(m.logits(zt, zg), lab, reduction="none")
+    ce_g = (ce_all * w).sum() / w.sum()
     ce_k = F.cross_entropy(m.logits(zt, zk), gap_bin(torch.full_like(gdt, L)))
     zp = m.step(zt, hid[:B], ch)
     dyn = (1 - (zp * zk.detach()).sum(-1)).mean()
@@ -128,6 +129,8 @@ def world_loss(m, x0, x2, a0, a1, ch, gdt, grp=None, rows=None, temp=0.1, far_w=
     with torch.no_grad():
         st = {"nce": float(nce), "nce_acc": float((lg.argmax(1) == y).float().mean()), "ce_g": float(ce_g), "ce_k": float(ce_k), "dyn_cos": float(1 - dyn), "ce_p": float(ce_p),
               "id_cos": float((zt * zk).sum(-1).mean())}
+        if cross is not None and cross.any():
+            st["ce_x"], st["ce_s"] = float(ce_all[cross].mean()), float(ce_all[~cross].mean()) if (~cross).any() else 0.0
     return loss, st
 
 
@@ -500,6 +503,11 @@ def grouped_anchors(ring, rng, B, bodies=None, group=8, spread=300):
     return np.concatenate(out_r), np.concatenate(out_b), np.concatenate(out_g)
 
 
+def fetch(ring, X, A, rows, bs, dev):
+    k0, k2, k1 = ring.state_rows(rows, bs)
+    return gather(X, k0, bs, dev), gather(X, k2, bs, dev), gather(A, k0, bs, dev), gather(A, k1, bs, dev)
+
+
 def world_batch(ring, X, A, rng, B, dev, bodies=None, horizon=600, group=8):
     if group > 1:
         r, b, grp = grouped_anchors(ring, rng, B, bodies, group)
@@ -510,11 +518,49 @@ def world_batch(ring, X, A, rng, B, dev, bodies=None, horizon=600, group=8):
     tg, ok = trajectory_goals(ring, r, b, rng, horizon)
     gr = np.where(ok, tg, r + L)
     gdt = torch.as_tensor(gr - r, device=dev)
-    rows = np.concatenate([r, r + L, gr])
-    bs = np.concatenate([b, b, b])
-    k0, k2, k1 = ring.state_rows(rows, bs)
-    x0, x2 = gather(X, k0, bs, dev), gather(X, k2, bs, dev)
-    a0, a1 = gather(A, k0, bs, dev), gather(A, k1, bs, dev)
+    x0, x2, a0, a1 = fetch(ring, X, A, np.concatenate([r, r + L, gr]), np.concatenate([b, b, b]), dev)
     ch = pad9(torch.as_tensor(ring.chunk(r, b), device=dev))
     grp_t = torch.as_tensor(grp if grp is not None else np.arange(len(r)), device=dev)
     return x0, x2, a0, a1, ch, gdt, grp_t, torch.as_tensor(r, device=dev), (r, b)
+
+
+def cross_batch(rings, XA, tab, rng, B, dev, bodies, horizon=600):
+    k = rng.integers(len(tab["run_i"]), size=B * 4)
+    f = rng.random(B * 4) < 0.5
+    side = lambda u, v: np.where(f, tab[v][k], tab[u][k])
+    qa, ra, ba = side("run_i", "run_j"), side("row_i", "row_j"), side("body_i", "body_j")
+    qp, rp, bp = side("run_j", "run_i"), side("row_j", "row_i"), side("body_j", "body_i")
+    ok = np.isin(ba, bodies) & np.isin(bp, bodies)
+    gr = rp.copy()
+    for q, ring in enumerate(rings):
+        s = qa == q
+        ok[s] &= ring.valid(ra[s], 2, L) & ring.same(ra[s] - 2, ra[s] + L, ba[s]) & ring.lit[ra[s] % ring.c, ba[s]]
+        s = qp == q
+        g, good = trajectory_goals(ring, rp[s], bp[s], rng, horizon)
+        gr[s], ok[s] = np.where(good, g, rp[s]), ok[s] & ring.valid(rp[s], 0, 0)
+    use = np.flatnonzero(ok)[:B]
+    if len(use) < 16:
+        return None
+    qa, ra, ba, qp, rp, bp, gr = (v[use] for v in (qa, ra, ba, qp, rp, bp, gr))
+    parts = [fetch_mixed(rings, XA, qa, ra, ba, dev), fetch_mixed(rings, XA, qa, ra + L, ba, dev), fetch_mixed(rings, XA, qp, gr, bp, dev)]
+    ch = np.zeros((len(use), L, 1 + NB), np.uint8)
+    for q, ring in enumerate(rings):
+        s = qa == q
+        if s.any():
+            ch[s] = ring.chunk(ra[s], ba[s])
+    xs = [torch.cat([p[j] for p in parts]) for j in range(4)]
+    return xs[0], xs[1], xs[2], xs[3], pad9(torch.as_tensor(ch, device=dev)), torch.as_tensor(gr - rp, device=dev)
+
+
+def fetch_mixed(rings, XA, q, rows, bs, dev):
+    order = np.argsort(q, kind="stable")
+    parts = [fetch(rings[k], XA[k][0], XA[k][1], rows[order][q[order] == k], bs[order][q[order] == k], dev) for k in np.unique(q)]
+    inv = torch.as_tensor(np.argsort(order), device=dev)
+    return [torch.cat([p[j] for p in parts])[inv] for j in range(4)]
+
+
+def merge_batches(s, c):
+    bs, bc = len(s[4]), len(c[4])
+    xs = [torch.cat([u for pair in zip(s[j].split(bs), c[j].split(bc)) for u in pair]) for j in range(4)]
+    cross = torch.cat([torch.zeros(bs, dtype=torch.bool), torch.ones(bc, dtype=torch.bool)]).to(s[4].device)
+    return xs[0], xs[1], xs[2], xs[3], torch.cat([s[4], c[4]]), torch.cat([s[5], c[5]]), cross
