@@ -244,7 +244,7 @@ def weights(ag, prev):
     c = torch.cat([p.detach().float().flatten() for p in ag.critic.parameters()])
     s = torch.cat([p.detach().float().flatten() for p in ag.slow.parameters()])
     out["slow_lag"] = sig(float((s - c).norm() / c.norm()))
-    out["buffers"] = {k: [sig(v) for v in np.atleast_1d(getattr(ag, k).detach().float().cpu().numpy())] for k in ("int_m", "ret_lo", "ret_hi", "a_std", "lam_map")}
+    out["buffers"] = {k: [sig(v) for v in np.atleast_1d(getattr(ag, k).detach().float().cpu().numpy())] for k in ("int_m", "ret_lo", "ret_hi", "a_std") if hasattr(ag, k)}
     return out
 
 
