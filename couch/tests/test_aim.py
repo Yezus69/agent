@@ -452,3 +452,14 @@ def test_rating_gate_recovers_the_thinkers_scale_and_opens_only_above_the_bar():
     probe = np.zeros((3, 16))
     probe[0, 3], probe[1, 3], probe[2, 7] = 2.0, -2.0, 2.0
     assert aim.ridge_above(probe, w, 25.0).tolist() == [True, False, False]
+
+
+def test_gate_bar_from_the_readouts_own_predictions_opens_the_set_share():
+    rng = np.random.default_rng(1)
+    z = rng.normal(size=(4000, 32))
+    v = 20.0 + 3.0 * z[:, 0] + rng.normal(scale=6.0, size=4000)
+    w = aim.ridge_fit(z, v, lam=200.0)
+    pred = z @ w[:-1] + w[-1]
+    on_truth = aim.ridge_above(z, w, float(np.quantile(v, 0.88))).mean()
+    on_pred = aim.ridge_above(z, w, float(np.quantile(pred, 0.88))).mean()
+    assert on_truth < 0.08 and abs(on_pred - 0.12) < 0.01

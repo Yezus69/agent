@@ -195,7 +195,8 @@ class Mind:
         k0, k2, k1 = ring.state_rows(r, b)
         rows = [ring.x[k0, b], ring.x[k2, b], ring.a[k0, b], ring.a[k1, b]]
         z = torch.cat([self.encode(*[u[s:s + 1024] for u in rows])[0] for s in range(0, len(r), 1024)]).cpu().numpy().astype(np.float64)
-        self.gate = (ridge_fit(z, v), float(np.quantile(v, 1.0 - self.a.gate_share)))
+        w = ridge_fit(z, v)
+        self.gate = (w, float(np.quantile(z @ w[:-1] + w[-1], 1.0 - self.a.gate_share)))
 
     def gated(self, bodies):
         if self.gate is None:
