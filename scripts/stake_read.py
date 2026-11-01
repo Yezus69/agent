@@ -62,6 +62,13 @@ res["pounds_on_post_where"] = [[int(t), int(b), round(float(dp[t, b])), round(fl
 if mode is not None:
     res["top_in_practice"] = int((top & (mode == 2)).sum())
 lives = [json.loads(l) for l in open(run / "lives.jsonl")] if (run / "lives.jsonl").exists() else []
+per_life = {}
+for t, b in zip(*np.nonzero(gpl & course & (dp < 70) & (y > 850))):
+    key = next(((int(b), l["start"]) for l in lives if l["body"] == b and l["start"] <= t < l["end"]), (int(b), -1 - int(t)))
+    per_life[key] = per_life.get(key, 0) + 1
+res["pounds_per_life_max"] = max(per_life.values()) if per_life else 0
+res["lives_with_2_pounds"] = sum(v >= 2 for v in per_life.values())
+res["lives_with_3_pounds"] = sum(v >= 3 for v in per_life.values())
 res["lives_ended"] = len(lives)
 res["deaths"] = sum(1 for l in lives if l["why"] == "death")
 first_course = 0
