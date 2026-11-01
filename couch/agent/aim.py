@@ -1,4 +1,3 @@
-import math
 from pathlib import Path
 
 import numpy as np
@@ -36,15 +35,6 @@ def pad9(p):
     return torch.cat([XY.to(p.device)[p[..., 0].long()], (p[..., 1:1 + NB] > 0).float()], -1)
 
 
-def iqe(x, y, k):
-    x, y = torch.broadcast_tensors(x.unflatten(-1, (k, -1)), y.unflatten(-1, (k, -1)))
-    lo, order = x.sort(-1)
-    hi = torch.maximum(x, y).gather(-1, order)
-    run = hi.cummax(-1).values
-    prev = torch.cat([torch.full_like(run[..., :1], -1e9), run[..., :-1]], -1)
-    return (hi - torch.maximum(lo, prev)).clamp(min=0).sum(-1)
-
-
 def trunk(c_in):
     return nn.Sequential(nn.Conv2d(c_in, 96, 3, 1, 1), nn.SiLU(), nn.Conv2d(96, 128, 3, 2, 1), nn.SiLU(), nn.Conv2d(128, 192, 3, 2, 1), nn.SiLU(), nn.Flatten())
 
@@ -52,24 +42,34 @@ def trunk(c_in):
 FLAT = 192 * 4 * 5
 
 
+EDGES = (0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512)
+CENT = torch.tensor([0.0, 1.0, 2.5, 5.5, 11.5, 23.5, 47.5, 95.5, 191.5, 383.5, 700.0, 1000.0])
+FAR = len(EDGES)
+
+
+def gap_bin(dt):
+    dt = torch.as_tensor(dt)
+    return (torch.bucketize(dt.float(), torch.tensor(EDGES[1:], dtype=torch.float32, device=dt.device), right=True)).clamp(max=FAR - 1)
+
+
 class World(nn.Module):
-    def __init__(self, h=512, k=32, m=16, scale=10.0):
+    def __init__(self, h=512, e=256):
         super().__init__()
-        self.cfg = {"h": h, "k": k, "m": m, "scale": scale}
-        z = k * m
+        self.cfg = {"h": h, "e": e}
         self.conv = trunk(2 * K)
         self.pads = nn.Sequential(nn.Linear(2 * (2 + NB), 64), nn.SiLU())
         self.mix = nn.Sequential(nn.LayerNorm(FLAT + 64), nn.Linear(FLAT + 64, h), nn.SiLU())
-        self.zout = nn.Linear(h, z)
+        self.zout = nn.Linear(h, e)
         self.cemb = nn.Sequential(nn.Linear(L * (2 + NB), h), nn.SiLU(), nn.Linear(h, h))
-        self.fz, self.fc = nn.Linear(z + h, h), nn.Linear(h, h, bias=False)
-        self.out = nn.Sequential(nn.SiLU(), nn.Linear(h, h), nn.SiLU(), nn.Linear(h, z))
-        self.alpha = nn.Parameter(torch.zeros(()))
+        self.fz, self.fc = nn.Sequential(nn.LayerNorm(e + h), nn.Linear(e + h, h)), nn.Linear(h, h, bias=False)
+        self.out = nn.Sequential(nn.SiLU(), nn.Linear(h, h), nn.SiLU(), nn.Linear(h, e))
+        self.head = nn.Sequential(nn.Linear(4 * e, h), nn.LayerNorm(h), nn.SiLU(), nn.Linear(h, h), nn.SiLU(), nn.Linear(h, FAR + 1))
+        self.register_buffer("cent", CENT.clone())
 
     def encode(self, x0, x2, a0, a1):
         img = torch.cat([tok(x0), tok(x2)], -1).permute(0, 3, 1, 2)
         hid = self.mix(torch.cat([self.conv(img), self.pads(torch.cat([pad9(a0), pad9(a1)], -1))], -1))
-        return self.zout(hid).float(), hid
+        return F.normalize(self.zout(hid).float(), dim=-1), hid
 
     def chunks(self, ch):
         return self.fc(self.cemb(ch.flatten(-2)))
@@ -78,39 +78,41 @@ class World(nn.Module):
         ce = self.chunks(ch) if ce is None else ce
         base = self.fz(torch.cat([z, hid.to(z.dtype)], -1))
         if ce.shape[0] == z.shape[0]:
-            return z + self.out(base + ce).float()
-        y = self.out(base[:, None] + ce[None])
-        return (z[:, None] + y.float()).flatten(0, 1)
+            return F.normalize(z + self.out(base + ce).float(), dim=-1)
+        y = self.out(base[:, None] + ce[None]).float()
+        return F.normalize(z[:, None] + y, dim=-1).flatten(0, 1)
+
+    def logits(self, a, b):
+        a, b = torch.broadcast_tensors(a.float(), b.float())
+        return self.head(torch.cat([a, b, a * b, b - a], -1)).float()
 
     def dist(self, a, b):
-        d = iqe(a.float(), b.float(), self.cfg["k"])
-        al = torch.sigmoid(self.alpha.float())
-        return self.cfg["scale"] * (al * d.amax(-1) + (1 - al) * d.mean(-1))
+        return (self.logits(a, b).softmax(-1) * self.cent).sum(-1)
+
+    def near(self, a, b, k=4):
+        return self.logits(a, b).softmax(-1)[..., :k].sum(-1)
 
 
-def world_loss(m, x0, x2, a0, a1, ch, cap=300.0, beta=0.02):
+def world_loss(m, x0, x2, a0, a1, ch, gdt, temp=0.1, far_w=0.3):
     B = len(ch)
     z, hid = m.encode(x0, x2, a0, a1)
-    zt, z1, zk, zg = z.split(B)
-    dl, dg = m.dist(zt, z1), m.dist(zt, zg)
+    zt, zk, zg = z.split(B)
+    lg = zt @ zk.T / temp
+    y = torch.arange(B, device=z.device)
+    nce = 0.5 * (F.cross_entropy(lg, y) + F.cross_entropy(lg.T, y))
+    lab = torch.where(gdt >= 0, gap_bin(gdt.clamp(min=0)), torch.full_like(gdt, FAR))
+    w = torch.where(gdt >= 0, torch.ones_like(gdt, dtype=torch.float32), torch.full_like(gdt, far_w, dtype=torch.float32))
+    ce_g = (F.cross_entropy(m.logits(zt, zg), lab, reduction="none") * w).sum() / w.sum()
+    ce_k = F.cross_entropy(m.logits(zt, zk), gap_bin(torch.full_like(gdt, L)))
     zp = m.step(zt, hid[:B], ch)
-    dd = m.dist(zp, zk) + m.dist(zk, zp)
-    loss_max = (F.softplus(beta * (cap - dg)) / beta).mean()
-    v = F.relu(dl - 1)
-    loss_loc = torch.where(v < 1, v.pow(2), 2 * v - 1).mean()
-    loss_dyn = (dd / L).pow(2).mean() + F.relu(m.dist(zt, zp) - L).div(L).pow(2).mean()
+    dyn = (1 - (zp * zk.detach()).sum(-1)).mean()
+    later = gdt >= L
+    ce_p = F.cross_entropy(m.logits(zp[later], zg[later].detach()), gap_bin(gdt[later] - L)) if later.any() else torch.zeros((), device=z.device)
+    loss = nce + ce_g + ce_k + dyn + 0.5 * ce_p
     with torch.no_grad():
-        st = {"d1": float(dl.mean()), "dk": float(m.dist(zt, zk).mean()), "dg": float(dg.mean()), "dpk": float(dd.mean() / 2), "alpha": float(torch.sigmoid(m.alpha))}
-    return loss_max, loss_loc, loss_dyn, st
-
-
-class Lagrange:
-    def __init__(self, lam=1.0, lr=0.01, eps=0.25):
-        self.lam, self.lr, self.eps = float(lam), float(lr), float(eps)
-
-    def update(self, loc):
-        self.lam = float(np.clip(self.lam * math.exp(self.lr * (1 if loc > self.eps ** 2 else -1)), 1e-3, 1e4))
-        return self.lam
+        st = {"nce": float(nce), "nce_acc": float((lg.argmax(1) == y).float().mean()), "ce_g": float(ce_g), "ce_k": float(ce_k), "dyn_cos": float(1 - dyn), "ce_p": float(ce_p),
+              "id_cos": float((zt * zk).sum(-1).mean())}
+    return loss, st
 
 
 class Hands(nn.Module):
@@ -442,26 +444,27 @@ def gather(src, rows, bodies, dev):
 
 
 def trajectory_goals(ring, r, b, rng, horizon=300):
-    dt = np.exp(rng.uniform(0.0, np.log(horizon), len(r))).astype(np.int64)
+    dt = (np.exp(rng.uniform(0.0, np.log(horizon + 1), len(r))) - 1).astype(np.int64)
     g = r + dt
     ok = (g < ring.t) & ring.same(r, np.minimum(g, ring.t - 1), b) & ring.lit[np.minimum(g, ring.t - 1) % ring.c, b]
     return g, ok
 
 
-def world_batch(ring, X, A, rng, B, dev, bodies=None, own=0.5):
+def world_batch(ring, X, A, rng, B, dev, bodies=None, own=0.7, horizon=600):
     r, b = ring.anchors(rng, B, bodies)
     if r is None:
         return None
     gr, gb = ring.lits(rng, B, bodies)
     if len(gr) < B:
         return None
-    tg, ok = trajectory_goals(ring, r, b, rng)
+    tg, ok = trajectory_goals(ring, r, b, rng, horizon)
     use = ok & (rng.random(B) < own)
     gr, gb = np.where(use, tg, gr), np.where(use, b, gb)
-    rows = np.concatenate([r, r + 1, r + L, gr])
-    bs = np.concatenate([b, b, b, gb])
+    gdt = torch.as_tensor(np.where(use, tg - r, -1), device=dev)
+    rows = np.concatenate([r, r + L, gr])
+    bs = np.concatenate([b, b, gb])
     k0, k2, k1 = ring.state_rows(rows, bs)
     x0, x2 = gather(X, k0, bs, dev), gather(X, k2, bs, dev)
     a0, a1 = gather(A, k0, bs, dev), gather(A, k1, bs, dev)
     ch = pad9(torch.as_tensor(ring.chunk(r, b), device=dev))
-    return x0, x2, a0, a1, ch, (r, b)
+    return x0, x2, a0, a1, ch, gdt, (r, b)

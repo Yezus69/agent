@@ -12,7 +12,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.aim import CUT, L, Lagrange, Ring, World, dark_tokens, pad9, world_batch, world_loss
+from couch.agent.aim import CUT, L, Ring, World, dark_tokens, pad9, world_batch, world_loss
 
 POST = (260.0, 1920.0)
 
@@ -240,7 +240,6 @@ def main():
         log(json.dumps({"eval": evaluate(m, rings, held, dev, tel=tel)}))
         return
     opt = torch.optim.AdamW(m.parameters(), a.lr, weight_decay=1e-4)
-    lag = Lagrange()
     rngs = [np.random.default_rng([a.seed, k]) for k in range(4)]
     Xs = [(torch.from_numpy(rg.x), torch.from_numpy(rg.a)) for rg, _ in rings]
     ctr = [0]
@@ -254,20 +253,17 @@ def main():
     pf = Prefetch(make, depth=4, workers=4)
     t0 = time.time()
     for s in range(a.steps):
-        x0, x2, a0, a1, ch, _ = pf.get()
+        x0, x2, a0, a1, ch, gdt, _ = pf.get()
         with torch.autocast("cuda", torch.bfloat16):
-            lmax, lloc, ldyn, st = world_loss(m, x0, x2, a0, a1, ch)
-        loss = lmax + lag.lam * lloc + ldyn
+            loss, st = world_loss(m, x0, x2, a0, a1, ch, gdt)
         opt.zero_grad(set_to_none=True)
         loss.backward()
-        g = torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0)
+        g = torch.nn.utils.clip_grad_norm_(m.parameters(), 10.0)
         opt.step()
-        lag.update(float(lloc.detach()))
         if s % 250 == 0 or s == a.steps - 1:
-            log(json.dumps({"step": s, "sec": round(time.time() - t0), "max": round(float(lmax), 3), "loc": round(float(lloc), 4), "dyn": round(float(ldyn), 4), "lam": round(lag.lam, 3),
-                            "g": round(float(g), 3)} | {k: round(v, 2) for k, v in st.items()}))
+            log(json.dumps({"step": s, "sec": round(time.time() - t0), "loss": round(float(loss), 4), "g": round(float(g), 3)} | {k: round(v, 3) for k, v in st.items()}))
         if (s + 1) % a.eval_every == 0 or s == a.steps - 1:
-            torch.save({"cfg": m.cfg, "net": m.state_dict(), "step": s + 1, "lam": lag.lam}, out / "world.pt")
+            torch.save({"cfg": m.cfg, "net": m.state_dict(), "step": s + 1}, out / "world.pt")
             m.eval()
             log(json.dumps({"step": s + 1, "eval": evaluate(m, rings, held, dev, tel=tel)}))
             m.train()

@@ -3,7 +3,7 @@ import pytest
 import torch
 
 from couch.agent import aim
-from couch.agent.aim import GAMMA, L, NEUTRAL, Graph, Library, Ring, World, build_library, iqe, key_of, pad9, search, world_loss
+from couch.agent.aim import GAMMA, L, NEUTRAL, Graph, Library, Ring, World, build_library, gap_bin, key_of, pad9, search, world_loss
 
 
 def fake_ring(T=200, n=3, cap=None, cut_at=(), dark_at=(), first_at=()):
@@ -83,27 +83,28 @@ def test_reward_outside_the_ring_is_refused():
     assert ring.reward(60, 0, 1.0)
 
 
-def test_iqe_is_a_quasimetric():
-    torch.manual_seed(0)
-    x, y, z = (torch.randn(64, 32 * 16) for _ in range(3))
-    dxy, dyz, dxz = iqe(x, y, 32), iqe(y, z, 32), iqe(x, z, 32)
-    assert torch.all(iqe(x, x, 32) == 0)
-    assert torch.all(dxy >= 0)
-    assert torch.all(dxz <= dxy + dyz + 1e-4)
-    assert not torch.allclose(dxy, iqe(y, x, 32))
+def test_gap_bins_are_log2_and_far_is_last():
+    assert gap_bin(torch.tensor([0, 1, 2, 3, 4, 7, 8, 12, 300, 511, 512, 5000])).tolist() == [0, 1, 2, 2, 3, 3, 4, 4, 9, 9, 10, 10]
 
 
-def test_world_loss_runs_and_dynamics_targets_the_state_after_the_chunk():
+def test_world_loss_trains_every_part_and_the_chunk_changes_the_prediction():
     torch.manual_seed(0)
-    m = World(h=64, k=8, m=8)
-    B = 4
-    x = torch.randint(-40, 40, (4 * B, 15, 20, 64), dtype=torch.int8)
-    a = torch.zeros(4 * B, 8, dtype=torch.uint8)
-    ch = pad9(torch.zeros(B, L, 8, dtype=torch.uint8))
-    lmax, lloc, ldyn, st = world_loss(m, x, x, a, a, ch)
-    (lmax + lloc + ldyn).backward()
-    assert all(torch.isfinite(t) for t in (lmax, lloc, ldyn))
-    assert m.conv[0].weight.grad.abs().sum() > 0 and m.cemb[0].weight.grad.abs().sum() > 0
+    m = World(h=64, e=32)
+    B = 6
+    x = torch.randint(-40, 40, (3 * B, 15, 20, 64), dtype=torch.int8)
+    a = torch.zeros(3 * B, 8, dtype=torch.uint8)
+    ch = pad9(torch.randint(0, 2, (B, L, 8), dtype=torch.uint8))
+    gdt = torch.tensor([0, 3, 20, 200, -1, -1])
+    loss, st = world_loss(m, x, x, a, a, ch, gdt)
+    loss.backward()
+    assert torch.isfinite(loss)
+    for p_ in (m.conv[0].weight, m.cemb[0].weight, m.head[0].weight, m.zout.weight):
+        assert p_.grad is not None and p_.grad.abs().sum() > 0
+    z, h = m.encode(x[:2], x[:2], a[:2], a[:2])
+    c1, c2 = pad9(torch.zeros(1, L, 8, dtype=torch.uint8)), pad9(torch.ones(1, L, 8, dtype=torch.uint8))
+    assert not torch.allclose(m.step(z[:1], h[:1], c1), m.step(z[:1], h[:1], c2))
+    d = m.dist(z[:, None], z[None])
+    assert d.shape == (2, 2) and torch.all(d >= 0)
 
 
 class Shift(torch.nn.Module):
@@ -198,5 +199,5 @@ def test_trajectory_goals_stay_in_the_segment_and_ahead():
     r, b = ring.anchors(rng, 300)
     g, ok = aim.trajectory_goals(ring, r, b, rng)
     assert ok.any()
-    assert np.all(g[ok] > r[ok])
+    assert np.all(g[ok] >= r[ok]) and (g[ok] > r[ok]).mean() > 0.8
     assert np.all(ring.same(r[ok], g[ok], b[ok]))
