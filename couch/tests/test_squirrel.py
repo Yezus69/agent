@@ -1274,3 +1274,37 @@ def test_a_training_step_lets_the_senses_shape_the_world_model():
         ag.train_step(b, log=False)
         grads[on] = got["g"]
     assert sum(float((x - y).norm()) for x, y in zip(grads[True], grads[False], strict=True)) > 0
+
+
+def test_the_sense_stream_keeps_the_extrinsic_value_on_stored_rewards():
+    ag = _full()
+    ag.imag_ps = 1.0
+    with torch.no_grad():
+        ag.ps[-1].weight.normal_(0, 1.0)
+    f0 = torch.randn(16, ag.feat, device=ag.dev)
+    g, m = torch.zeros_like(f0), torch.zeros(16, device=ag.dev)
+    out = {}
+    for name, (ips, sa) in {"plain_head": (0.0, 1.0), "mixed": (1.0, 0.0), "stream": (1.0, 1.0)}.items():
+        ag.imag_ps, ag.sense_adv = ips, sa
+        torch.manual_seed(0)
+        out[name] = ag.ac_step(f0, g, m)
+    assert abs(out["stream"]["r_ext_max"] - out["plain_head"]["r_ext_max"]) < 1e-6 and abs(out["stream"]["r_ext_min"] - out["plain_head"]["r_ext_min"]) < 1e-6
+    assert abs(out["mixed"]["r_ext_max"] - out["plain_head"]["r_ext_max"]) > 1e-3 and out["stream"]["r_sense_max"] > 1e-3 and out["mixed"]["r_sense_max"] == 0.0
+    assert out["stream"]["adv_sense_abs"] > 0 and np.isfinite(out["stream"]["imag_cam_minus_none"])
+
+
+def test_harm_focus_centres_windows_on_deaths_and_pain_only():
+    rp = Replay(4000, 2)
+    for t in range(1500):
+        rp.add(np.zeros((2, *GRID, K), np.int8), np.zeros((2, 1 + NB), np.uint8), np.zeros(2, np.float32), np.array([t == 0] * 2))
+    for t in range(200, 1400, 50):
+        rp.reward(t, 0, 0.6, death=False, note=0.1)
+    rp.reward(700, 1, -1.0, death=True)
+    rp.pain_returns = False
+    rp.reward(1100, 1, -0.125, death=False, pain=True)
+    rng = np.random.default_rng(0)
+    b = rp.sample(rng, 64, 80, focus=1.0, back=sq.BACK, harm=True)
+    hit = (b[6] | (b[7] < 0)).any(1)
+    assert hit.all()
+    b = rp.sample(np.random.default_rng(0), 64, 80, focus=1.0, back=sq.BACK)
+    assert not (b[6] | (b[7] < 0)).any(1).all() and (b[2] > 0).any()

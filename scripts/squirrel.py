@@ -804,7 +804,7 @@ def wire(agent, a, run):
         agent.signed = float(a.signed)
     if getattr(a, "kl_actor", None) is not None:
         agent.kl_actor = float(a.kl_actor)
-    for k, cast in (("use_sc", bool), ("wm_senses", bool), ("ps_wm", float), ("pain_im", float), ("cont_im", bool), ("burn_in", int), ("live_focus", float)):
+    for k, cast in (("use_sc", bool), ("wm_senses", bool), ("ps_wm", float), ("pain_im", float), ("cont_im", bool), ("burn_in", int), ("live_focus", float), ("sense_adv", float), ("focus_harm", bool)):
         if getattr(a, k, None) is not None:
             setattr(agent, k, cast(getattr(a, k)))
     if getattr(a, "progress", 0):
@@ -1176,6 +1176,8 @@ def main():
     ap.add_argument("--burn-in", type=int, default=None, help="ticks: training windows start from the player's stored memory state and run this many ticks without gradient first, so memory older than a window is learned and used (0 = windows start from zero memory; default: the checkpoint's, else 0)")
     ap.add_argument("--live-focus", type=float, default=None, help="share of live-replay windows centred on sensed events (deaths, pain, payments, coins) (default: the checkpoint's, else 0)")
     ap.add_argument("--death-at", default="b", choices=("a", "b"), help="a: a sensed death is booked at the fade's first dark frame instead of when the screen comes back, nearer the acts that caused it")
+    ap.add_argument("--sense-adv", type=float, default=None, help="> 0: imagination's progress-sense change and predicted pain form their own value stream (the curiosity stream, unused when --beta 0) with this advantage weight, so the extrinsic value - self-imitation's baseline - stays the value of stored rewards (default: the checkpoint's, else 0 = mixed into the extrinsic stream)")
+    ap.add_argument("--focus-harm", type=int, default=None, help="1: --live-focus centres windows on deaths and pain only, not on payments, so focus does not replay the commute that earns most payments (default: the checkpoint's, else 0)")
     a = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     torch.backends.cudnn.benchmark = True

@@ -334,14 +334,22 @@ def ac_terms(ag, feat, gfeat, gm, real, pw=None):
         acts = torch.stack(acts)
         G, Mk = g.unsqueeze(0).expand(len(feats), -1, -1), m.unsqueeze(0).expand(len(feats), -1)
         r_ext = ag.twohot.mean(ag.rew(feats[1:])).float()
-        r_rew = r_ext
+        r_rew, r_sense = r_ext, torch.zeros_like(r_ext)
         if ag.imag_ps:
             pv = ag.ps(feats).float().squeeze(-1)
-            r_ext = r_ext + ag.imag_ps * (pv[1:] - pv[:-1])
+            if ag.sense_adv:
+                r_sense = r_sense + ag.imag_ps * (pv[1:] - pv[:-1])
+            else:
+                r_ext = r_ext + ag.imag_ps * (pv[1:] - pv[:-1])
         r_pain = ag.twohot.mean(ag.pain_h(feats[1:])).float().clamp(max=0.0) if ag.pain_im else torch.zeros_like(r_ext)
-        r_ext = r_ext + ag.pain_im * r_pain
+        if ag.sense_adv:
+            r_sense = r_sense + ag.pain_im * r_pain
+        else:
+            r_ext = r_ext + ag.pain_im * r_pain
         cont = 1.0 - torch.sigmoid(ag.cont_h(feats[1:]).float().squeeze(-1)) if ag.cont_im else None
-        if ag.beta:
+        if ag.sense_adv:
+            r_int, int_m = r_sense, ag.int_m
+        elif ag.beta:
             r_int = ag.ens.disag(torch.cat([feats[:-1], onehot(acts)], -1)).float()
             int_m = 0.99 * ag.int_m + 0.01 * r_int.mean()
             r_int = r_int / int_m.clamp(min=1e-8)
@@ -368,7 +376,7 @@ def ac_terms(ag, feat, gfeat, gm, real, pw=None):
     with ag.amp():
         lp, ent = logp_ent(ag.actor(feats[:-1], G[:-1], Mk[:-1]), acts)
         out["actor_ext"] = -(w * lp * advs[0]).mean()
-        out["actor_int"] = -(w * lp * ag.beta * advs[1]).mean()
+        out["actor_int"] = -(w * lp * (ag.sense_adv if ag.sense_adv else ag.beta) * advs[1]).mean()
         out["actor_goal"] = -(w * lp * Mk[:-1] * advs[2]).mean()
         out["actor_ent"] = -(w * ag.eta * ent).mean()
         fe, Gr, ok, okA, did, vs = real
@@ -391,7 +399,7 @@ def ac_terms(ag, feat, gfeat, gm, real, pw=None):
             out["critic_mc"] = ag.mc * ag.twohot.loss(cr[ok], Gr[ok]).mean()
             out["outcome_mc"] = ag.mc * ag.twohot.loss(ag.outcome(fe[ok]).float(), Gr[ok]).mean()
     gmask = m.bool()
-    stats = {"S": S.cpu().numpy().round(4).tolist(), "adv_ext_abs": sig(float(advs[0].abs().mean())), "adv_int_abs": sig(float((ag.beta * advs[1]).abs().mean())),
+    stats = {"S": S.cpu().numpy().round(4).tolist(), "adv_ext_abs": sig(float(advs[0].abs().mean())), "adv_int_abs": sig(float(((ag.sense_adv if ag.sense_adv else ag.beta) * advs[1]).abs().mean())),
              "adv_goal_abs": sig(float((Mk[:-1] * advs[2]).abs().mean())), "r_ext_mean": sig(float(r_ext.mean())), "r_ext_max": sig(float(r_ext.max())), "r_ext_min": sig(float(r_ext.min())),
              "adv_ext_from_reward_head_abs": sig(float(((rets[0] - ret0) / S[0]).abs().mean())), "adv_ext_from_outcome_abs": sig(float(((ret0 - vals[0]) / S[0]).abs().mean())),
              "ret_ext": sig(float(rets[0].mean())), "outcome_imag_mean": sig(float(slow[0].mean())), "outcome_change_over_horizon_abs": sig(float((slow[0][-1] - slow[0][0]).abs().mean())),
