@@ -1,4 +1,4 @@
-# State (core, 2026-11-01 17:30 CST): three pounds on the post (R328, R330); no release yet (R331); two defects fixed for the next run
+# State (core, 2026-11-01 17:45 CST): three pounds on the post (R328, R330); no release yet (R331); habit senses fixed (R332); A6-run running
 
 - **Distance to the bar:** 0 of 120 stars; three ground pounds on the Chain Chomp's post by the learning system today (R328, R330), never
   two in one life (a release needs three). Q4 [B1], day 3,
@@ -22,8 +22,11 @@
   the post top (1 per 29 course body-h; climb on, stand, jump, Z), practice 99.9% in the course, frozen walk unchanged by practice, but
   practice on only 29% of the time beside the post and Mario walks off after each pound. Hands alone: frontier 16/48 (habit 20).
 - **A5-run (R331, VN):** drilling each move three times: no pound on the top in 58 course body-h. Practice was on during only 13% of
-  stake-top ticks. Fixed after it: the gate's bar is now a quantile of the readout's own predictions (it opened 3.6% of ticks, not
-  12%), and the Aim driver now feeds the habit its scalar senses (L9's checkpoint was trained with them; A5-senses reads the effect).
+  stake-top ticks, because the linear readout under-rates the rare stake-area states (R331's "shrunk bar" explanation was wrong: the
+  bar on predictions is 35.5 vs 36.0 on ratings; see the handoff).
+- **R332 (A5-senses, SP):** the Aim driver never fed L9's habit its scalar senses; fed them (89440fed) its frozen walk recovers (course
+  before a first death 35/48 vs 27, deaths 27 vs 38).
+- **A6-run (running since 17:35, read about 19:10):** both changes, Terra's reviews off (Codex 77/80), gate and targets from A5-run.
 
 ## The system now (scripts/aim.py, couch/agent/aim.py; 29 tests in couch/tests/test_aim.py)
 
@@ -38,13 +41,13 @@
 
 ## Known holes (next)
 
-1. Practice is on only 13% of stake-top ticks (gate bar defect, fixed a1fdbbb8), and practice pulls bodies away from the post.
+1. Practice is on only 13% of stake-top ticks (the readout under-rates rare stake states), and practice pulls bodies away from the post.
 2. After a pound the habit's stick carries Mario off the top; drilling did not help (R331); the hands must learn it by acting.
-3. The habit played without its scalar senses in A3-A5 (fixed 89440fed; R332 reads the effect on the walk).
+3. The habit played without its scalar senses in A3-A5 (fixed 89440fed; R332: walk recovers).
 4. The last leg after a release (the star behind the gate) needs a learned policy at the frontier: the hands acting there.
 
 ## Retained states
 
 - Baselines: q4_parent (R237), q4_c1_learn (R241), q4_pay_learn (R262), squirrel_practice_castle (R177).
 - Runs: L8-run, L9-run (ckpt_u234059.pt = the 120-minute checkpoint used as habit), A0-world*, A1-trace*, A2-run, A3-trace*, A3-run.
-- Cross-life matches: runs/lab/aim-closure/20261101/. Codex meter 76 of 80 until 11-04 19:11. Disk about 570 GB free.
+- Cross-life matches: runs/lab/aim-closure/20261101/. Codex meter 77 of 80 until 11-04 19:11. Disk about 570 GB free.

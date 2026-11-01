@@ -48,10 +48,16 @@ Read first: this file, docs/STATE.md, results R325-R328, lab/cards/A3-run.md, an
 8. **A5-run (R331, VN):** drilling each practice move three times gave no release and no pound on the top in 58 course body-h (18
    stake-top episodes, 56 pounds within 300 u). The measured reason applies to every run today: practice was on during only 13% of
    stake-top ticks and 23-29% of the time within 150 u of the post. Two defects found and fixed after it (not yet run):
-   - the gate's bar was a quantile of Terra's true ratings compared with the readout's ridge-shrunk predictions, so it opened on 3.6% of
-     ticks instead of 12% (a1fdbbb8: the bar is now the quantile of the readout's own predictions);
+   - CORRECTION to R331's explanation: the gate's bar on the readout's own predictions (a1fdbbb8) is 35.5, the same as on Terra's
+     ratings (36.0), so shrinkage was not the cause. The gate opens on 12% of RATED frames (from reviewed lives, which over-represent
+     the frontier), about 3.6% of all ticks; practice is rarely on at the stake because the linear readout under-rates the rare
+     stake-area states (Terra rates them 38-51). Untested remedies: a wider share (--gate-share 0.25), or the target region OR the gate;
    - the Aim driver never fed the habit its scalar senses; L9's checkpoint was trained with them (use_sc), the parent habit was not
-     (89440fed restores health, lives, counters and time-in-life; the two progress slots stay zero). A5-senses (R332) reads the effect.
+     (89440fed restores health, lives, counters and time-in-life; the two progress slots stay zero). R332 (SP): fed them, its frozen
+     walk recovers (course before a first death 35/48 vs 27, deaths 27 vs 38; its own driver 38/48).
+9. **A6-run (running since 17:35, training to about 18:52, reads and scripts/stake_read.py to about 19:10):** both changes, no drilling,
+   Terra's reviews off (Codex 77 of 80 until 11-04 19:11), gate and targets from A5-run's reviews, continuing A5-run's world model,
+   hands and ring. Its result goes in R333.
 
 ## What I believe the path to the first star is (judgement)
 
@@ -66,9 +72,9 @@ Read first: this file, docs/STATE.md, results R325-R328, lab/cards/A3-run.md, an
 
 ## Next (for the owner to choose)
 
-1. A6-run: A4-run2's system with both fixes (habit senses, gate bar on predictions), no repeat, 75 minutes; read pounds on the post top
-   per course body-hour, practice share on the stake top, lives with 2-3 pounds (scripts/stake_read.py <run>/aim; telemetry for
-   evaluation only; scripts/stake_film.py films stake-top visits; the post top falls a notch per pound: 973, 908, ...).
+1. Read A6-run (runs/lab/A6-run/20261101-173458; its card writes stake_read.json): pounds on the post top per course body-hour,
+   practice share on the stake top, lives with 2-3 pounds (scripts/stake_film.py films stake-top visits; the post top falls a notch per
+   pound: 973, 908, ...). Record it as R333 with the correction above.
 2. Let the hands act inside the gated frontier half the time (learning compounds within the run), as the B1 card for Q4. The hands
    trained only from watching (A4-run2 -> A5-run) did not improve (frontier 16/48 -> 12/48): they need to act where they learn.
 3. Keep the habit frozen; never train it (R314's drift).
