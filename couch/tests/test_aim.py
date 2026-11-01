@@ -1,0 +1,184 @@
+import numpy as np
+import pytest
+import torch
+
+from couch.agent import aim
+from couch.agent.aim import GAMMA, L, NEUTRAL, Graph, Library, Ring, World, build_library, iqe, key_of, pad9, search, world_loss
+
+
+def fake_ring(T=200, n=3, cap=None, cut_at=(), dark_at=(), first_at=()):
+    ring = Ring((cap or T) * n, n)
+    for t in range(T):
+        x = np.zeros((n, 15, 20, 64), np.int8)
+        x[:] = (t % 50)
+        if t in cut_at:
+            x[:] = 100
+        a = np.zeros((n, 8), np.uint8)
+        a[:, 0] = t % 25
+        a[:, 1] = t % 2
+        f = np.array([t in first_at] * n)
+        lit = np.array([t not in dark_at] * n)
+        ring.add(x, a, f, lit, np.zeros(n, bool), np.zeros(n, np.uint8), np.full(n, -1, np.int16))
+    return ring
+
+
+def naive_G(r, f, dead):
+    T = len(r)
+    G = np.zeros(T)
+    for t in range(T - 2, -1, -1):
+        G[t] = 0.0 if f[t + 1] else r[t + 1] + GAMMA * G[t + 1] * (not dead[t + 1])
+    return G
+
+
+def test_chunk_is_the_pads_after_the_state():
+    ring = fake_ring()
+    r, b = np.array([40, 77]), np.array([0, 2])
+    ch = ring.chunk(r, b)
+    assert ch.shape == (2, L, 8)
+    for j, row in enumerate(r):
+        assert [int(v) for v in ch[j, :, 0]] == [(row + 1 + k) % 25 for k in range(L)]
+
+
+def test_segments_cut_at_first_dark_and_scene_jump():
+    ring = fake_ring(first_at=(60,), dark_at=(90,), cut_at=(120,))
+    s = ring.seg[:, 0]
+    assert s[59] != s[60] and s[60] == s[61]
+    assert s[89] != s[90] and s[90] != s[91]
+    assert s[119] != s[120] and s[120] != s[121]
+    assert s[30] == s[45]
+
+
+def test_anchors_never_cross_a_segment():
+    ring = fake_ring(T=400, first_at=(60, 200), dark_at=(150,), cut_at=(300,))
+    rng = np.random.default_rng(0)
+    r, b = ring.anchors(rng, 500)
+    for row, body in zip(r, b):
+        segs = {int(ring.seg[(row + k) % ring.c, body]) for k in range(-2, L + 1)}
+        assert len(segs) == 1
+
+
+def test_state_rows_do_not_reach_into_the_previous_segment():
+    ring = fake_ring(first_at=(60,))
+    k0, k2, k1 = ring.state_rows(np.array([60, 61, 62, 63]), np.array([0, 0, 0, 0]))
+    assert list(k2) == [60, 61, 60, 61]
+    assert list(k1) == [60, 60, 61, 62]
+
+
+def test_exact_return_matches_a_naive_recompute_with_death_and_restart_cuts():
+    ring = fake_ring(T=300, first_at=(150,))
+    rng = np.random.default_rng(1)
+    for row in rng.integers(1, 299, 40):
+        ring.reward(int(row), 1, float(rng.normal()))
+    ring.reward(120, 1, -0.25, death=True)
+    ring.reward(200, 1, 1.0, counter=True)
+    k = np.arange(300)
+    G = naive_G(ring.r[k, 1], ring.f[k, 1], ring.dead[k, 1])
+    np.testing.assert_allclose(ring.G[k[:-1], 1], G[:-1], atol=1e-4)
+    assert ring.cnt[200, 1] == 1.0 and ring.paid([200], 1)[0] == 0.0
+
+
+def test_reward_outside_the_ring_is_refused():
+    ring = fake_ring(T=100, cap=50)
+    assert not ring.reward(10, 0, 1.0)
+    assert ring.reward(60, 0, 1.0)
+
+
+def test_iqe_is_a_quasimetric():
+    torch.manual_seed(0)
+    x, y, z = (torch.randn(64, 32 * 16) for _ in range(3))
+    dxy, dyz, dxz = iqe(x, y, 32), iqe(y, z, 32), iqe(x, z, 32)
+    assert torch.all(iqe(x, x, 32) == 0)
+    assert torch.all(dxy >= 0)
+    assert torch.all(dxz <= dxy + dyz + 1e-4)
+    assert not torch.allclose(dxy, iqe(y, x, 32))
+
+
+def test_world_loss_runs_and_dynamics_targets_the_state_after_the_chunk():
+    torch.manual_seed(0)
+    m = World(h=64, k=8, m=8)
+    B = 4
+    x = torch.randint(-40, 40, (4 * B, 15, 20, 64), dtype=torch.int8)
+    a = torch.zeros(4 * B, 8, dtype=torch.uint8)
+    ch = pad9(torch.zeros(B, L, 8, dtype=torch.uint8))
+    lmax, lloc, ldyn, st = world_loss(m, x, x, a, a, ch)
+    (lmax + lloc + ldyn).backward()
+    assert all(torch.isfinite(t) for t in (lmax, lloc, ldyn))
+    assert m.conv[0].weight.grad.abs().sum() > 0 and m.cemb[0].weight.grad.abs().sum() > 0
+
+
+class Shift(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.cfg = {"k": 1}
+
+    def chunks(self, ch):
+        return ch[:, :, 0:1].sum(1)
+
+    def step(self, z, hid, ch=None, ce=None):
+        ce = self.chunks(ch) if ce is None else ce
+        if ce.shape[0] == z.shape[0]:
+            return z + ce
+        return (z[:, None] + ce[None]).flatten(0, 1)
+
+    def dist(self, a, b):
+        return (a - b).abs().sum(-1)
+
+
+def test_search_picks_the_chunk_whose_outcome_is_nearest_the_waypoint():
+    pads = np.zeros((5, L, 8), np.uint8)
+    for j in range(5):
+        pads[j, :, 0] = 10 + j
+    lib = Library(pads).to("cpu")
+    m = Shift()
+    z = torch.zeros(3, 1)
+    want = torch.tensor([[-12.0], [0.0], [12.0]])
+    q = search(m, z, z, lib, want)
+    assert q.shape == (3, 5)
+    best = q.argmin(1).tolist()
+    assert best == [0, 2, 4]
+
+
+def test_graph_cost_to_go_and_waypoint_follow_a_chain():
+    class Line(torch.nn.Module):
+        def dist(self, a, b):
+            return (b[..., 0] - a[..., 0]).abs() * 10.0
+
+    zl = torch.tensor([[float(i)] for i in range(8)])
+    g = Graph(Line(), zl, edge=15.0)
+    ctg = g.plan(torch.tensor([[7.0]]))
+    assert ctg.shape == (8, 1)
+    np.testing.assert_allclose(ctg[:, 0].numpy(), [(7 - i) * 10.0 for i in range(8)], atol=0.1)
+    wz, total, use = g.waypoint(torch.tensor([[0.0]]), torch.tensor([[7.0]]), np.array([0]), lo=5.0)
+    assert bool(use[0]) and float(wz[0, 0]) == 1.0
+    assert abs(float(total[0]) - 70.0) < 0.1
+
+
+def test_library_key_and_even_draw():
+    a = np.zeros((L, 8), np.uint8)
+    a[:, 0] = NEUTRAL
+    a[3, 1] = 1
+    a[3, 3] = 1
+    k = key_of(a)
+    assert k % 2 == 1 and (k // 2) % 2 == 1
+    b = a.copy()
+    b[3, 3] = 0
+    assert key_of(b) != k
+    pads = np.stack([a] * 50 + [b] * 2)
+    lib = Library(pads)
+    rng = np.random.default_rng(0)
+    picks = [lib.even(rng, np.ones(len(lib), bool)) for _ in range(400)]
+    share_b = np.mean([p >= 50 for p in picks])
+    assert 0.35 < share_b < 0.65
+    assert lib.even(rng, np.zeros(len(lib), bool)) == -1
+
+
+def test_build_library_keeps_rare_patterns():
+    rng = np.random.default_rng(0)
+    common = np.zeros((L, 8), np.uint8)
+    rare = common.copy()
+    rare[0, 1] = rare[0, 3] = 1
+    starts = list(range(300))
+    ring = {s: (rare if s % 50 == 0 else common) for s in starts}
+    lib = build_library(lambda s: ring[s], starts, rng, size=40)
+    keys = set(lib.keys.tolist())
+    assert key_of(rare) in keys and key_of(common) in keys
