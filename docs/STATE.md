@@ -1,6 +1,7 @@
-# State (core, 2026-11-01 14:30 CST): first pound on the post (R328); the thinker directs the hands' buttons; A4-run running
+# State (core, 2026-11-01 16:10 CST): three pounds on the post (R328, R330); the thinker directs the hands' buttons; A5-run running
 
-- **Distance to the bar:** 0 of 120 stars; one ground pound on the Chain Chomp's post by the learning system (R328; a release needs 3 in a life). Q4 [B1], day 3,
+- **Distance to the bar:** 0 of 120 stars; three ground pounds on the Chain Chomp's post by the learning system today (R328, R330), never
+  two in one life (a release needs three). Q4 [B1], day 3,
   closes 11-06. Handoff: lab/proposals/2026-11-01-session5-handoff.md (session 4 of 11-01).
 - **R325 (A0-world8, VN):** the agent's own play holds precise cross-life matches (482k, 99% within 300 u; scripts/aim_closure.py), but
   as world-model labels they leave fine place (0.739) and steering (0.230) at R319's level, equal to a shuffled control. Steering is
@@ -17,27 +18,31 @@
   Z, the post sank; film runs/lab/A3-run/20261101-131318/first_pound_b0_t35730.jpg). L9's 120-minute checkpoint as habit: 2.6 s per
   course body-h within 150 u, 21 stake-top episodes, 57 pounds within 300 u (L8+L9: 0), 1 on the top. Practice was on only a quarter
   of the time beside the post; the frozen system broke the walk (castle 28/48); the hands alone reach within 300 u in 7/48 lives.
-- **A4-run (running since 14:21, read about 16:05):** the same with practice gated by Terra's own ratings (offline on A3-run: held-out
-  rank 0.91, opens 11.5% of frames, all in the course, 75-82% of the time within 150-300 u of the post).
+- **A4-run2 (R330, PP):** practice gated by a readout of Terra's own ratings (top 12% of rated frames; R329 fixed its bar): 2 pounds on
+  the post top (1 per 29 course body-h; climb on, stand, jump, Z), practice 99.9% in the course, frozen walk unchanged by practice, but
+  practice on only 29% of the time beside the post and Mario walks off after each pound. Hands alone: frontier 16/48 (habit 20).
+- **A5-run (running since 16:00, read about 17:40):** A4-run2 plus each practice move drilled three times in a row, continuing its
+  world model, hands, ring, ratings and targets. Question: a second and third pound in one life (the release).
 
 ## The system now (scripts/aim.py, couch/agent/aim.py; 29 tests in couch/tests/test_aim.py)
 
 - Frozen habit (any own checkpoint, `--habit`) plays; world model on GPU0 and hands on GPU1 learn all run; Terra reviews lives,
   relabels pay, names targets with a practise phrase and buttons.
+- `--practice-repeat N`: each drawn practice move is played N times in a row.
 - `--go 0`: no search. A body practises the buttons of the nearest of Terra's 8 newest targets; a moving chunk keeps the habit's stick.
-- `--gate 1` (running in A4-run): practise only where a ridge readout of the world model on Terra's own per-frame ratings is at or above
+- `--gate 1` (`--gate-share 0.12`, `--rated-from`): practise only where a ridge readout of the world model on Terra's own per-frame ratings is at or above
   Terra's median life peak (offline: held-out rank 0.69 on A3-trace2, 0.91 on A3-run; opens only in the course).
 - The search path (`--go 1`) is kept but off: R323 and R325 show it cannot steer.
 - Fits read replays from the file (one shared page cache), so three fits run at once (A0-world8 used all three GPUs).
 
 ## Known holes (next)
 
-1. Practice must be on when a body is beside the post (A3-run: 24-26%) - A4-run tests the rating gate.
-2. On the stake top the habit's stick carries Mario off; still A+Z chunks are the practice draws that pound.
+1. Practice is on only 26-29% of the time beside the post (region test or gate alike), and practice pulls bodies away from the post.
+2. After a pound the habit's stick carries Mario off the top; A5-run drills each move three times to try the next pound at once.
 3. The last leg after a release (the star behind the gate) needs a learned policy at the frontier: the hands acting there.
 
 ## Retained states
 
 - Baselines: q4_parent (R237), q4_c1_learn (R241), q4_pay_learn (R262), squirrel_practice_castle (R177).
 - Runs: L8-run, L9-run (ckpt_u234059.pt = the 120-minute checkpoint used as habit), A0-world*, A1-trace*, A2-run, A3-trace*, A3-run.
-- Cross-life matches: runs/lab/aim-closure/20261101/. Codex meter 75 of 80 until 11-04 19:11. Disk about 570 GB free.
+- Cross-life matches: runs/lab/aim-closure/20261101/. Codex meter 76 of 80 until 11-04 19:11. Disk about 570 GB free.

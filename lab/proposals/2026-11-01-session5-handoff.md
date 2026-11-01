@@ -1,8 +1,8 @@
-# Handoff 2026-11-01 (session 4 -> 5): the thinker now directs the hands' buttons; place is not the blocker at the post
+# Handoff 2026-11-01 (session 4 -> 5): three pounds on the Chain Chomp's post; the thinker directs the hands' buttons
 
 Read first: this file, docs/STATE.md, results R325-R328, lab/cards/A3-run.md, and the two films named below.
 
-## What this session measured (11-01 11:50-14:40 CST)
+## What this session measured (11-01 11:50-16:10 CST)
 
 1. **A learned cross-life place sense is not the way to the stake (R325, 10th place attempt since R315).**
    - The agent's own play holds precise cross-life matches: mutual nearest neighbours by token similarity whose 1-s
@@ -37,9 +37,17 @@ Read first: this file, docs/STATE.md, results R325-R328, lab/cards/A3-run.md, an
    body-h), 57 pounds within 300 u (L8+L9 0), 1 on the top. Limits: practice was on only 24-26% of the time beside the post (the
    world-model region test), Mario leaves the top within 1-3 ticks, and the frozen system broke the walk (castle 28/48). The hands
    alone (never acted in training) now reach within 300 u of the post in 7/48 frozen lives (A2's hands 0/48).
-7. **The gate, checked offline on A3-run's own reviews:** held-out rank 0.91; at Terra's median life peak it opens on 11.5% of frames,
-   all in the course, 96% at the frontier, 75-82% of the time within 150-300 u of the post (11 test frames). A4-run (launched 14:21,
-   75 live minutes, finishes about 16:05) uses it in place of the region test.
+7. **The gate (R329 broken, R330 PP):** a ridge readout of the world model on Terra's per-frame ratings; practise only in the top 12%
+   of rated frames (R329: Terra's median life peak over its first reviews was 4.75, so practice ran everywhere; fixed). A4-run2 started
+   from A3-run's ring and Terra's 32,806 rated frames (bar 35): 2 more pounds on the post top (1 per 29 course body-h vs A3-run's 1 per
+   46), both "climb on, stand two ticks, jump straight up, Z" (film runs/lab/A4-run2/20261101-143019/second_pound_b16_t38804.jpg);
+   practice 99.9% in the course; frozen walk equal with practice on or off (castle 28/48 both - the L9 checkpoint's own level through
+   this driver). Short of its bar: practice on only 29% of the time within 150 u of the post, and after every pound the habit's stick
+   walked Mario off, so no life had a second pound. The hands (trained in-run, never acting) reach the frontier in 16/48 frozen lives
+   (habit 20/48) with 25 deaths (habit 38).
+8. **A5-run (running since 16:00, training to about 17:17, reads to about 17:40):** A4-run2 plus `--practice-repeat 3` (each drawn
+   practice move played three times in a row), continuing A4-run2's world model, hands, ring, ratings and targets. Its question: does
+   drilling turn a pound into a second and third in the same life (the release)?
 
 ## What I believe the path to the first star is (judgement)
 
@@ -54,12 +62,13 @@ Read first: this file, docs/STATE.md, results R325-R328, lab/cards/A3-run.md, an
 
 ## Next (for the owner to choose)
 
-1. Read A4-run (running): pounds on the post top per course body-hour, practice share beside the post, practice outside the course,
-   and the frozen system with practice on and off and the hands alone.
+1. Read A5-run: lives with 2 and 3 pounds on the post top (scratch trace_read.py style: telemetry for evaluation only), the release
+   (Mario's height on the post top falls a notch per pound: 973, 908, ...), and the frozen hands.
 2. Let the hands act inside the gated frontier half the time (learning compounds within the run), as the B1 card for Q4.
 3. Keep the habit frozen; never train it (R314's drift).
 
 ## Housekeeping
 
 - Old L-series active-run records still need `scripts/lab.py stop` (their results exist).
-- A0-world8 matches and maps: runs/lab/aim-closure/20261101/. Codex meter 72 of 80 until 11-04 19:11.
+- A0-world8 matches and maps: runs/lab/aim-closure/20261101/. Codex meter 76 of 80 (D031 cap) until 11-04 19:11: after A5-run,
+  Terra's reviews must pause or be cut until the reset unless the owner raises the cap.
