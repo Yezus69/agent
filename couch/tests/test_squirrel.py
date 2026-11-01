@@ -1531,3 +1531,29 @@ def test_slow_actor_rate_sets_how_far_the_trust_region_reference_lags(tmp_path):
     assert max(moved) < 1e-6 and min(gap) > 0.4 and np.isfinite(ag.stats["kl_actor"])
     ag.save(tmp_path / "c.pt")
     assert sq.load(str(tmp_path / "c.pt"), 2, DEV).slow_rate == 0.999
+
+
+def test_replay_imitation_pulls_the_actor_toward_its_own_replayed_decisions():
+    def run(bc):
+        ag = Squirrel(2, DEV, seed=11, cap=4000, batch=4, seq=64, warm=10 ** 9)
+        ag.bc, ag.sil, ag.beta, ag.goal_p = bc, 0.0, 0.0, 0.0
+        rng = np.random.default_rng(0)
+        pad = np.zeros((2, 1 + NB), np.uint8)
+        pad[:, 0], pad[:, 1] = 3, 1
+        for t in range(400):
+            ag.replay.add(rng.integers(-40, 40, (2, *GRID, K), dtype=np.int8), pad, np.zeros(2, np.float32), np.full(2, t == 0))
+        x = torch.as_tensor(rng.integers(-40, 40, (8, *GRID, K), dtype=np.int8), device=ag.dev)
+        def prob():
+            with torch.no_grad(), ag.amp():
+                e = ag.embed(x)
+                h = torch.zeros(8, ag.rssm.deter, device=ag.dev)
+                z = ag.rssm.sample(ag.rssm.post(h, e))
+                p, b = sq.policy(ag.actor(torch.cat([h, z], -1), torch.zeros(8, ag.feat, device=ag.dev), torch.zeros(8, device=ag.dev)))
+            return float(p[:, 3].mean() * b[:, 0].mean())
+        p0 = prob()
+        for _ in range(30):
+            ag.train_step()
+        return p0, prob(), ag.stats["bc"]
+    p0, p1, bc1 = run(1.0)
+    q0, q1, bc0 = run(0.0)
+    assert p1 > 2 * p0 and p1 > 2 * q1 and bc1 > 0 and bc0 == 0.0

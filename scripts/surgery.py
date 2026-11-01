@@ -25,7 +25,7 @@ ZONES = ("climb", "slope", "foot", "base", "course_low", "course_entry", "ground
 GROUPS = {"wm": ("enc", "rssm", "dec", "rew", "reach"), "actor": ("actor",), "critic": ("critic", "outcome"), "ens": ("ens",), "ps": ("ps",), "pot": ("pot",), "danger": ("danger",),
           "sense": ("sc_in", "sc_dec", "pain_h", "cont_h")}
 TERMS = {"wm": ("rec", "rew", "dyn", "rep", "contrast", "reach", "sc", "pain_h", "cont_h", "danger_wm", "ps_joint"), "ens": ("ens",),
-         "actor": ("actor_ext", "actor_int", "actor_goal", "actor_ent", "sil", "actor_pawr", "actor_kl"), "pot": ("pot",),
+         "actor": ("actor_ext", "actor_int", "actor_goal", "actor_ent", "sil", "actor_pawr", "actor_kl", "actor_bc"), "pot": ("pot",),
          "critic": ("critic_ext_ret", "critic_ext_slow", "critic_int_ret", "critic_int_slow", "critic_goal_ret", "critic_goal_slow", "critic_mc", "outcome_mc"), "ps": ("ps_huber", "ps_bt", "ps_l2"),
          "danger": ("danger",)}
 CLIP = {"wm": 1000.0, "actor": 100.0, "critic": 100.0, "ens": 100.0, "ps": 100.0, "pot": 100.0, "danger": 100.0, "sense": 1000.0}
@@ -390,6 +390,9 @@ def ac_terms(ag, feat, gfeat, gm, real, pw=None):
             with torch.no_grad():
                 ls = ag.actor_slow(fe[:, :-1], g0, m0)
             out["actor_kl"] = ag.kl_actor * policy_kl(ls, ag.actor(fe[:, :-1], g0, m0))[okS].mean()
+        if ag.bc and okA.any():
+            lpb, _ = logp_ent(ag.actor(fe[:, :-1], torch.zeros_like(fe[:, :-1]), torch.zeros(fe.shape[0], fe.shape[1] - 1, device=dev)), did)
+            out["actor_bc"] = ag.bc * (-lpb[okA].mean())
         if pw is not None and pw[2].any() and int(ag.pot_n) + 1 > ag.pawr_warm:
             n = pw[1].shape[1]
             lpp, _ = logp_ent(ag.actor(fe[:, :n], torch.zeros_like(fe[:, :n]), torch.zeros(fe.shape[0], n, device=dev)), did[:, :n])

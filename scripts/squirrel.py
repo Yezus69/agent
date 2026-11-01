@@ -945,6 +945,8 @@ def wire(agent, a, run):
         agent.kl_actor = float(a.kl_actor)
     if getattr(a, "actor_slow_rate", None) is not None:
         agent.slow_rate = float(a.actor_slow_rate)
+    if getattr(a, "bc", None) is not None:
+        agent.bc = float(a.bc)
     for k, cast in (("use_sc", bool), ("wm_senses", bool), ("ps_wm", float), ("pain_im", float), ("cont_im", bool), ("burn_in", int), ("live_focus", float), ("sense_adv", float), ("focus_harm", bool),
                     ("focus_front", bool)):
         if getattr(a, k, None) is not None:
@@ -1318,6 +1320,7 @@ def main():
     ap.add_argument("--star-pay", type=float, default=20.0, help="reward per new star, read from the screen's star counter (ratchet per save); a star also ends the life for records and reviews")
     ap.add_argument("--signed", type=float, default=None, help="weight of a signed actor update on real decisions: the exact return minus the critic's value, normalised and clipped at 3, raises better and lowers worse choices (self-imitation only raises); default: the checkpoint's, else 0")
     ap.add_argument("--kl-actor", type=float, default=None, help="weight of KL(slow actor || actor) on real decisions, the slow actor an EMA (0.99 per update) of the actor - a trust region that keeps the signed update from running away; default: the checkpoint's, else 0")
+    ap.add_argument("--bc", type=float, default=None, help="weight of imitating the agent's own replayed fresh decisions on the current world-model state (no pay involved): the actor keeps doing what it recently did while its world model's state drifts under it, unless another term moves it (default: the checkpoint's, else 0)")
     ap.add_argument("--actor-slow-rate", type=float, default=None, help="the slow actor (the --kl-actor reference) moves toward the actor by 1 - this per update: 0.99 follows within about 100 updates, 0.999 within about 1,000 (default: the checkpoint's, else 0.99)")
     ap.add_argument("--learn-keep", type=int, default=None, help="1: a learned keep-pressing head decides each tick whether to hold the previous pad (replacing the fixed --stick hold); its choices are credited by self-imitation and the decision credit (default: the checkpoint's, else 0)")
     ap.add_argument("--pain-out", type=int, default=None, help="1: sensed pain stays out of the stored rewards (critic, reward head, self-imitation) and is read only by the decision credit and the danger head (default: the checkpoint's, else 0)")
