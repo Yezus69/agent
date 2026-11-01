@@ -34,12 +34,22 @@ Read first: this file, docs/STATE.md, results R308-R313, lab/cards/L8-run.md.
 - Score: `scripts/l7_signs.py <run> --frozen front60_s9001 --l8 1` (five bars; frontier = within 1,000 of the post or the mountain's
   foot, slope or climb, per course life, evaluation-only telemetry). Drift: `scripts/drift.py --run <arm> --parent <ckpt>`.
 
+## Result of the hour (R313, sign of life) and what is running
+
+- L8-run held 4 of 5 pre-set bars: frontier reach per course life 0.16 to 0.31 within the hour (p 0.0001), the walk and the route held,
+  pay 79 percent on the frontier and 0 in the commute. Frozen, the 60-minute checkpoint reached the frontier in 12 of 48 lives against the
+  parent's 14 (it was 8 at 15 minutes, 16 at 45); frozen deaths 17 vs 8. No pound on the post; time within 300 units of the stake did not
+  rise (0.74 s per body-hour) - the extra visits are to the Chomp's plateau.
+- **L9-run** (running since 05:38 CST): the same arm continued from L8-run's end state for 3 hours; its primary is frozen frontier lives
+  of the final checkpoint against the parent on seeds 9001-9004 pooled.
+
 ## Next, in order (each gated)
 
-1. Read R313 (L8-run). If the route held and frontier reach rose, a 3-hour run of the same arm with frozen reads every hour on seeds
-   9001-9004 (the owner's go; his reset credits if the Codex meter needs them - it was about 66 of 80 at 05:00).
-2. Exposure at the stake: if lives reach the post area more but no pound comes, the next lever is the act's exposure (how long lives stay
-   within reach of the stake), not more pay. Candidates to think through before building: a learned hold (`--learn-keep`, R301) so
+1. Read L9-run (R314). If frozen frontier reach beats the parent on four seeds, longer runs of the same arm (the owner's reset credits if
+   the Codex meter needs them; it was 65 of 80 at 05:40).
+2. Exposure at the stake: lives now reach the post area more but no pound comes, and Terra rates the stake only about 0.5 points above
+   the rest of the Chomp area, so pay does not pull lives the last few hundred units. The next lever is the act's exposure (how long lives
+   stay within reach of the stake), not more pay. Candidates to think through before building: a learned hold (`--learn-keep`, R301) so
    jump-then-Z can be two fresh choices 0.3-0.5 s apart; entropy only where the agent's level beats its bar.
 3. Retention beyond an hour: watch the drift (scripts/drift.py) on every long run; replay imitation should keep the total change below the
    state-only change, as in L3's system.
