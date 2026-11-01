@@ -1,4 +1,12 @@
-# State (core, 2026-11-01 05:45 CST): L9-run (3 hours, continuing L8-run's sign of life) is running; score with scripts/l7_signs.py
+# State (core, 2026-11-01 08:30 CST): build the full system before the next run (owner); handoff lab/proposals/2026-11-01-session3-handoff.md
+
+- **11-01 07:40 (owner, D047):** the next session completes the full system before any run: the thinker directs the hands, about
+  15 s of prediction and credit with search in the loop, imagination scaled, no state drift, an agent that enjoys winning far more
+  than losing, all GPUs used, kept simple. He stopped L9-run at 2 h 20 min (STOP file; its reads ran).
+- **L9-run (2 h 20 min from L8-run's end state):** frontier reach per course life 0.24 -> 0.62 (p 5e-23), within 300 units of the
+  post 0.06 -> 0.36 per course life, seconds per body-hour within 300 units 0.52 (L8 start) -> 3.8; still 0 ground pounds within 300
+  units of the post in 290 body-hours (about 11 per body-hour elsewhere), stake top about 8 s in all; Terra's peak ratings flat
+  (37.3 -> 37.8, p 0.35); the mountain dropped. Frozen reads and drift: R314.
 
 - **11-01 early morning (D046, the owner: stop paying the commute, Terra on the frontier, zoom live, sign of life before long runs).**
   What was learned, in order:
@@ -17,12 +25,9 @@
     steady, pay 79 percent on the frontier and 0 in the commute, two training lives above 1,600 on the mountain; frozen frontier lives 8,
     14, 16, 12 at 15-60 minutes against the parent's 14 (bar 4 fails), frozen deaths 17 vs 8; no pound on the post. Time within 300 units
     of the stake did not rise (0.74 s per body-hour): the extra visits are to the Chomp's plateau, not the stake.
-  - **Running: L9-run** (launched 05:38 CST, lab/cards/L9-run.md, runs/lab/L9-run/20261101-053858): L8-run's arm continued from its own
-    end state (network, replay, Terra's notebook, judged pairs) for 180 live minutes; frozen reads after training of every 30-minute
-    checkpoint on seed 9001 and the final checkpoint with the parent on seeds 9002-9004 (the parent's 9001 read is L8-run's). Primary:
-    frozen frontier lives, final vs parent, 4 seeds pooled. Training ends about 08:42, reads about 09:30. Score:
-    `scripts/l7_signs.py runs/lab/L9-run/20261101-053858 --frozen final_s9001 --plain none --l8 1` (seed 9001; pool the other seeds from
-    watch_s9002-9004).
+  - **L9-run** (05:38-08:00 CST, lab/cards/L9-run.md, runs/lab/L9-run/20261101-053858): L8-run's arm continued from its own end state;
+    stopped by the owner at 140 live minutes (D047). Score: `scripts/l7_signs.py runs/lab/L9-run/20261101-053858 --frozen final_s9001
+    --plain none --l8 1` (pool seeds 9002-9004 from watch_s900x); stake counts `scripts/stake_counts.py <arm> <parts>`.
   - **The build (all behind switches, off = bit-identical, 68 tests):** `--pay bar`, `--relabel-bar`, `--judge-dense`,
     `--judge-rubric-fine`, `--judged-front-by peak`, `--focus-front`, `--actor-slow-rate`, `--bc`; pays.jsonl; surgery mirrors the KL and
     imitation terms; scripts/payrule.py, drift.py, l7_check.py, l7_signs.py, l7_watchdog.py.
