@@ -29,32 +29,10 @@
 
 - **Owner 10-31 evening (D040, corrected by D041):** build on the Q4 system, not a replacement; simpler; every sense on; Terra's priors
   used for the whole game so the complete system keeps improving toward all 120 stars. No long run unless it can plausibly get a star.
-- **Done in place (commits 14711d3, 65cb9e4):**
-  - **Terra on the whole game** (`--judge-game 1`): Terra writes its own list of the stars open at the body's star count, once per
-    count, into the thinker's notebook `<run>/rubrics/stars<k>.json`; every life is rated 0-100 toward whichever listed star Mario is
-    nearest to. At 0 stars its list is King Bob-omb, Behind Chain Chomp's Gate (pound the post 3 times), 8 red coins, 100 coins
-    (runs/lab/L3-upgrade/.../up/rubrics/stars0.json). The old rubric paid only the summit route.
-  - **Coin and star counters are senses that pay** (`--reader`, +0.1 per new coin per visit, +20 per new star per save), in their own
-    replay column `cnt` that Terra's relabel and the repay keep. A star ends the life and resets the session's records high.
-  - **Pain on, kept out of stored rewards** (`--pain-out 1`): pain lives in the `pain` column, read only by the 1-s decision credit
-    (x10) and the danger head - R294's harm entered through pain in the stored rewards.
-  - **Simpler:** the idle map navigator and the imagined-futures planner are deleted (-211 lines); old checkpoints load.
-  - Tests: couch/tests/test_squirrel.py 40 pass, 5 new ones fail if their bug returns (relabel erasing coin/star pay, pain in returns,
-    counter flicker paid, pain missing from the credit, repay dropping counters).
-- **Counter reader v2** (runs/lab/L0-hud2/20261031-182235/fit/reader.pt, R297): the old labeller confused 1/7 and 2/3; cleaned with
-  glyph templates; synthetic multi-digit counts from the game's own glyphs; coins 96.6 percent exact, real 10-15 read without training.
-- **L3-upgrade (R300):** clean 15 live minutes; frozen course 94 vs 91 of 96, faster in, deaths 44 vs 17 (lower battlefield).
-- **L4-explore (R301) and L5-full (R302):** place novelty + learned keep (L4), and a signed actor update with a trust region (L5),
-  each beside the plain upgrade for the same body-hours: no frozen-play gain in 30 minutes (course 86-93 of 96, deaths 29-39 vs the
-  parent's 17, above 1,600 0-11 ticks). CORRECTION: the training-time "climbing" counted in ticks per hour was 4 of about 300 BoB
-  visits per run (1.3 percent), the same rate as frozen reads - a few bodies staying high, not a policy change. Terra's whole-game
-  ratings do place the Chain Chomp area (42.6) and post (49.5) above the white slope (37.1).
-- **What is left (honest):** the reward now points at every star and every sense is on, but this learner does not measurably improve
-  play within 30 minutes under any of today's actor changes; R237's gains took hours. The year question turns on whether the complete
-  system improves over hours - untested. Climbs happen in about 1 percent of visits; the post is never visited.
-- **Built, not yet run live:** --judge-zoom (Terra re-rates the stretch where a whole-life rating rose most at about 3 fps; act-level
-  pairs for the progress sense). Terra's budget: about 3 percent of the weekly cap per arm-hour at 20 reviews per 2 min, so a run that
-  never stops must review about 1/6 as much (about 3 per round).
+- **Done 10-31 (14711d3, 65cb9e4; R297, R300-R302):** Terra rates every life toward its own list of open stars (`--judge-game 1`;
+  at 0 stars King Bob-omb, Chain Chomp's gate, 8 red coins, 100 coins); coin and star counters pay (reader v2, coins 96.6 percent exact);
+  pain stays out of stored rewards (`--pain-out 1`); navigator and planner deleted. L3-L5: no frozen-play gain in 30 minutes, climbs in
+  about 1.3 percent of Bob-omb visits in training and frozen play alike. --judge-zoom built, never run live.
 - **The core problem now, measured (evaluation-only telemetry):** Terra values the Chain Chomp's post, but in about 58 body-hours in
   Bob-omb Battlefield across L3, Q4-pain-trace2 and Q4-pay the agent spent about 30 seconds in total within 300 units of the post and
   landed 0 ground pounds near it (it pounds about 23 times per BoB body-hour elsewhere). Every life heads for the white slope, the
