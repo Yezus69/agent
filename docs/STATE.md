@@ -17,13 +17,14 @@
 - **Counter reader v2** (runs/lab/L0-hud2/20261031-182235/fit/reader.pt, R297): the old labeller confused 1/7 and 2/3; cleaned with
   glyph templates; synthetic multi-digit counts from the game's own glyphs; coins 96.6 percent exact, real 10-15 read without training.
 - **L3-upgrade (R300):** clean 15 live minutes; frozen course 94 vs 91 of 96, faster in, deaths 44 vs 17 (lower battlefield).
-- **L4-explore (R301):** place novelty + learned keep vs the plain upgrade, 30 min each. Training-time climbing is new and large
-  (plain 3,179 ticks above 1,600 in 30 min vs about 25 in earlier 15-min runs; novelty climbed first, then faded), but frozen play
-  did not keep it (course 86 vs 93, deaths 29 vs 39, above 1,600 0 vs 11 ticks). Terra's whole-game ratings put the Chain Chomp
-  area (42.6) and post (49.5) above the white slope (37.1). **Diagnosis: improvements found in training do not stick** - the actor is
-  69 percent self-imitation, which raises choices that beat the critic but never lowers worse ones, so the policy drifts off a
-  behaviour once the critic expects it. Fix built: --signed (signed update on real decisions) + --kl-actor (trust region to an
-  EMA actor); L5-full (R302) tests it as one change against L4 plain on the same seeds and body-hours.
+- **L4-explore (R301) and L5-full (R302):** place novelty + learned keep (L4), and a signed actor update with a trust region (L5),
+  each beside the plain upgrade for the same body-hours: no frozen-play gain in 30 minutes (course 86-93 of 96, deaths 29-39 vs the
+  parent's 17, above 1,600 0-11 ticks). CORRECTION: the training-time "climbing" counted in ticks per hour was 4 of about 300 BoB
+  visits per run (1.3 percent), the same rate as frozen reads - a few bodies staying high, not a policy change. Terra's whole-game
+  ratings do place the Chain Chomp area (42.6) and post (49.5) above the white slope (37.1).
+- **What is left (honest):** the reward now points at every star and every sense is on, but this learner does not measurably improve
+  play within 30 minutes under any of today's actor changes; R237's gains took hours. The year question turns on whether the complete
+  system improves over hours - untested. Climbs happen in about 1 percent of visits; the post is never visited.
 - **Built, not yet run live:** --judge-zoom (Terra re-rates the stretch where a whole-life rating rose most at about 3 fps; act-level
   pairs for the progress sense). Terra's budget: about 3 percent of the weekly cap per arm-hour at 20 reviews per 2 min, so a run that
   never stops must review about 1/6 as much (about 3 per round).
