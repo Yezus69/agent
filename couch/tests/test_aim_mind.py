@@ -11,7 +11,7 @@ from couch.agent.aim import L, NEUTRAL, Library
 
 
 def mind_with(repeat, n=2):
-    a = SimpleNamespace(go=0, gate=0, practice_ticks=10 * L, practice_repeat=repeat, p_target=0.0, hit=10.0, engage=300.0, stay=25.0)
+    a = SimpleNamespace(go=0, gate=0, practice_ticks=10 * L, practice_repeat=repeat, practice_stick=1, p_target=0.0, hit=10.0, engage=300.0, stay=25.0)
     m = driver.Mind(a, n, torch.device("cpu"), driver.Targets("/nonexistent/targets.pt"), "/tmp", np.random.default_rng(0))
     pads = np.zeros((6, L, 8), np.uint8)
     for k in range(6):
@@ -73,3 +73,15 @@ def test_a_closed_gate_keeps_a_body_out_of_practice():
         out = m.practise(t, np.array([True, True]))
         assert 1 not in out
     assert m.state[0] == 2 and m.state[1] == 0
+
+
+@torch.no_grad()
+def test_buttons_only_practice_never_takes_the_stick():
+    m = mind_with(1)
+    m.a.practice_stick = 0
+    kept = []
+    for t in range(6 * L):
+        out = m.practise(t, np.array([True, False]))
+        if 0 in out:
+            kept.append(out[0][2])
+    assert kept and all(kept)

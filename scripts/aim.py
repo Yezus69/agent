@@ -349,7 +349,7 @@ class Mind:
                 self.acc["practice_chunks"] += 1
                 self.acc["decisions"] += 1
                 self.dec_log[i] = (self.dec_log[i] + [{"tick": int(t), "mode": 2, "chunk": int(c), "key": int(self.lib.keys[c]), "target": int(self.tgt[i])}])[-12:]
-            out[int(i)] = (self.plan[i][self.pos[i]].copy(), 2, bool(self.plan[i][0, 0] != NEUTRAL))
+            out[int(i)] = (self.plan[i][self.pos[i]].copy(), 2, bool(self.plan[i][0, 0] != NEUTRAL) or not a.practice_stick)
             self.pos[i] += 1
             self.left[i] -= 1
         return out
@@ -802,6 +802,7 @@ def main():
     ap.add_argument("--practice-ticks", type=int, default=150)
     ap.add_argument("--practice", type=int, default=1)
     ap.add_argument("--practice-repeat", type=int, default=1, help="each drawn practice chunk is played this many times in a row")
+    ap.add_argument("--practice-stick", type=int, default=1, help="0: practice never takes the stick (buttons only, on the habit's stick)")
     ap.add_argument("--gate", type=int, default=0, help="1: practise only where a linear readout of the world model's state on the thinker's frame ratings is in the top --gate-share of the thinker's rated frames")
     ap.add_argument("--gate-share", type=float, default=0.12)
     ap.add_argument("--gate-keep", type=int, default=16000, help="newest rated frames the readout is fitted on")
