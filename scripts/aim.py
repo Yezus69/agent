@@ -145,7 +145,7 @@ class Mind:
             d = torch.stack([self.m.dist(zs, self.zt[j][None].expand_as(zs)).float() for j in range(k)]).cpu().numpy()
         q = lambda p: np.quantile(d, p, axis=1)
         self.th_hit = np.clip(q(self.a.q_hit), self.a.hit, None)
-        self.th_eng = np.maximum(q(self.a.q_engage), self.th_hit * 2)
+        self.th_eng = np.maximum(q(self.a.q_engage), self.th_hit * 2) if self.a.go else q(self.a.q_engage)
         self.th_stay = np.maximum(q(self.a.q_stay), self.th_hit)
 
     @torch.no_grad()
