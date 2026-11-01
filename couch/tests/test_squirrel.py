@@ -955,6 +955,25 @@ def test_learned_keep_starts_at_the_old_hold_rate_and_old_checkpoints_keep_their
     assert 0.68 < np.mean(held) < 0.82
 
 
+def test_old_checkpoints_start_the_slow_actor_as_their_own_actor_and_signed_steps_run(tmp_path):
+    old = Squirrel(2, DEV, seed=3, cap=4000)
+    st = old.state()
+    st["model"] = {k: v for k, v in old.state_dict().items() if not k.startswith("actor_slow.")}
+    torch.save(st, tmp_path / "old.pt")
+    ag = sq.load(str(tmp_path / "old.pt"), 2, DEV, learn=True, cap=4000, batch=4, seq=64)
+    for k, v in ag.actor.state_dict().items():
+        assert torch.equal(v, ag.actor_slow.state_dict()[k])
+    assert float(sq.policy_kl(ag.actor_slow.net[-1].bias[None], ag.actor.net[-1].bias[None]).abs().max()) < 1e-6
+    ag.signed, ag.kl_actor, ag.sil = 0.05, 0.05, 0.05
+    rng = np.random.default_rng(0)
+    for t in range(3000):
+        ag.replay.add(rng.integers(-20, 20, (2, *GRID, K)).astype(np.int8), np.zeros((2, 1 + NB), np.uint8), np.zeros(2, np.float32), np.array([t == 0] * 2))
+    for t in range(0, 1400, 97):
+        ag.replay.reward(t, t % 2, 0.5, death=False)
+    stats = ag.train_step()
+    assert np.isfinite(stats["signed"]) and np.isfinite(stats["kl_actor"]) and stats["signed"] != 0.0
+
+
 def test_keep_choices_get_credit_only_when_learned(tmp_path):
     ag = Squirrel(2, DEV, seed=0, cap=4000)
     B, T = 2, 20

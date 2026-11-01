@@ -765,6 +765,10 @@ def wire(agent, a, run):
         agent.pain_out = bool(a.pain_out)
     if getattr(a, "learn_keep", None) is not None:
         agent.learn_keep = bool(a.learn_keep)
+    if getattr(a, "signed", None) is not None:
+        agent.signed = float(a.signed)
+    if getattr(a, "kl_actor", None) is not None:
+        agent.kl_actor = float(a.kl_actor)
     if agent.replay is not None:
         agent.replay.pain_returns = not agent.pain_out
     if agent.pawr and not (a.pay == "records" and a.death_cost > 0 and not a.shuffle and 1 <= agent.pawr_k <= agent.T - 10):
@@ -1114,6 +1118,8 @@ def main():
     ap.add_argument("--novelty-from", default="", help="start the novelty memory (cells and lifelong counts) from this novelty.pt")
     ap.add_argument("--coin-pay", type=float, default=0.1, help="reward per new coin of a course visit, read from the screen (counter ratchet per visit)")
     ap.add_argument("--star-pay", type=float, default=20.0, help="reward per new star, read from the screen's star counter (ratchet per save); a star also ends the life for records and reviews")
+    ap.add_argument("--signed", type=float, default=None, help="weight of a signed actor update on real decisions: the exact return minus the critic's value, normalised and clipped at 3, raises better and lowers worse choices (self-imitation only raises); default: the checkpoint's, else 0")
+    ap.add_argument("--kl-actor", type=float, default=None, help="weight of KL(slow actor || actor) on real decisions, the slow actor an EMA (0.99 per update) of the actor - a trust region that keeps the signed update from running away; default: the checkpoint's, else 0")
     ap.add_argument("--learn-keep", type=int, default=None, help="1: a learned keep-pressing head decides each tick whether to hold the previous pad (replacing the fixed --stick hold); its choices are credited by self-imitation and the decision credit (default: the checkpoint's, else 0)")
     ap.add_argument("--pain-out", type=int, default=None, help="1: sensed pain stays out of the stored rewards (critic, reward head, self-imitation) and is read only by the decision credit and the danger head (default: the checkpoint's, else 0)")
     a = ap.parse_args()
