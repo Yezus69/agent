@@ -36,7 +36,9 @@ Cannot:
   top for about 8 s in total. Terra's notebook names the act (above the stake, Z, three times); the hands never hear it.
 - **improve in Terra's eyes:** the median peak rating of reviewed lives 37.3 -> 37.8 over L9 (p 0.35); no new milestone in 3 h 20.
 - **widen:** it dropped the mountain (mountain reach 9/268 -> 2/405 course lives); 4 lives above 1,600 in L9.
-- frozen reads of L9's end state: R314 (see STATE; the card's reads finished after this was written).
+- **keep the walk while it learns the course (R314):** frozen from power-on, L9's end state reaches the frontier before a first death
+  in 104 of 192 lives against the parent's 55 (p 3e-7, all four seeds up), but enters the course before a first death in only 128 of
+  192 against 182, and dies 112 times against 39. Replay imitation at 0.2 slowed the forgetting; it did not stop it.
 
 ## The four gaps, measured, with the owner's target for each
 
@@ -47,8 +49,9 @@ more exposure alone does not produce the act (the last handoff's claim "exposure
 Target: the thinker's current practice target is reached often and fast enough that the first pound comes within hours, then stars.
 
 What failed here before (say what differs before building on any of it):
-- Hindsight goal imitation (GCSL) from undirected play, five times 09-05 to 10-15: goal worth 0.064 nats, the hands learned "repeat
-  the previous action"; "goals carry little information on undirected data" and "no counterfactual data, so no action ranking".
+- Hindsight goals from undirected play, about seven times 09-05 to 10-15 (GCSL, G-GOAL, goal modes n2-n4): goal worth 0.064 nats,
+  steering toward the goal 44.4 percent vs 43.6 for a decoy that repeats the previous action; "goals carry little information on
+  undirected data" and "no counterfactual data, so no action ranking".
 - Learned time-to-goal (Reach, 10-16) as a planner cost: held-out Spearman 0.42-0.71, abandoned.
 - 51 hand pad programs plus a planner (09-27/28): screen goals 26.8 vs 8.1 percent, but no pound on the post in about 100 attempts.
 - R073: Terra's step grades as credit for 1-s chunk experiments did not open the gate. R202/R203: weighted hindsight on own
@@ -83,8 +86,10 @@ Owner's target: about 15 s of prediction and credit without forgetting; imaginat
 ### 3. The world model's state drifts under everything that reads it
 
 R311 (scripts/drift.py): on fixed windows the actor's choices change by KL 0.74 in an hour, 0.72 of it from the state. Replay
-imitation (`--bc 0.2`) re-fits the actor (R312) but anchors it, which slows learning. L9's drift over 2 h 20 min: see
-runs/lab/L9-run/20261101-053858/drift.log.
+imitation (`--bc 0.2`) re-fits the actor (R312) but anchors it, which slows learning. L9 over 140 minutes against its parent
+(runs/lab/L9-run/20261101-053858/drift.log): the state alone moves choices by KL 0.71-1.14 on fixed windows in every zone; the
+actor's re-fit cancels most of it on the commute (total 0.42) while the course zones change 0.61-1.18. The model keeps moving
+under the actor at about 0.3-0.5 per hour; the actor chases it.
 Target: inputs that do not move when the model trains (a fixed space such as the frozen encoder's, or a slow copy), measured with
 drift.py: total behaviour change on fixed windows small without an anchor term, while play improves.
 
@@ -107,8 +112,8 @@ data-parallel sync; measure throughput only when nothing else runs.
 
 ## How to build it without wasting time
 
-- Simple: delete before adding. scripts/squirrel.py carries about 40 switches from earlier systems; build the new loop as one clean
-  path. Keep the fleet and adapter, DINOv3, the HUD reader, Terra and its notebook, the replay store and the lab protocol.
+- Simple: delete before adding. The driver scripts/squirrel.py has 120 switches and 1,510 lines, the learner 1,437, mostly from
+  earlier systems; build the new loop as one clean path. Keep the fleet and adapter, DINOv3, the HUD reader, Terra and its notebook, the replay store and the lab protocol.
 - Prior art first for each part (`scripts/lab.py prior goal hindsight`, `planner search`, `time-to-goal reach`, `horizon
   imagination`), and say in the card what differs.
 - Offline gates on stored SM64 play for each part (toys are not allowed, D028): L8-run and L9-run hold 290 body-hours with replay,

@@ -6,7 +6,9 @@
 - **L9-run (2 h 20 min from L8-run's end state):** frontier reach per course life 0.24 -> 0.62 (p 5e-23), within 300 units of the
   post 0.06 -> 0.36 per course life, seconds per body-hour within 300 units 0.52 (L8 start) -> 3.8; still 0 ground pounds within 300
   units of the post in 290 body-hours (about 11 per body-hour elsewhere), stake top about 8 s in all; Terra's peak ratings flat
-  (37.3 -> 37.8, p 0.35); the mountain dropped. Frozen reads and drift: R314.
+  (37.3 -> 37.8, p 0.35); the mountain dropped. **R314 (UP, stopped early):** frozen frontier lives before a first death 104/192
+  vs the parent's 55 (p 3e-7, every seed up), but course entries before a first death 128/192 vs 182 and deaths 112 vs 39: the walk
+  broke. Drift: the state alone moves choices KL 0.7-1.1 in 140 minutes; imagination moves the actor 0.3 percent (surgery).
 
 - **11-01 early morning (D046, the owner: stop paying the commute, Terra on the frontier, zoom live, sign of life before long runs).**
   What was learned, in order:
