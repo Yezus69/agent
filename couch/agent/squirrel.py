@@ -388,7 +388,7 @@ class Replay:
     def ready(self, T):
         return self.t >= T + 1
 
-    def sample(self, rng, B, T, focus=0.0, blind=False, back=None, harm=False):
+    def sample(self, rng, B, T, focus=0.0, blind=False, back=None, harm=False, front=False):
         t = self.t
         lo = max(0, t - self.c)
         s = rng.integers(lo, t - T + 1, B)
@@ -397,6 +397,9 @@ class Replay:
         if harm and len(ev):
             k_ = ev[:, 0] % self.c
             ev = ev[self.dead[k_, ev[:, 1]] | (self.pain[k_, ev[:, 1]] < 0)]
+        if front and len(ev):
+            k_ = ev[:, 0] % self.c
+            ev = ev[(self.paid(k_, ev[:, 1]) > 0) & ~self.dead[k_, ev[:, 1]]]
         for b in np.flatnonzero(rng.random(B) < focus) if len(ev) else []:
             row, i = (int(v) for v in ev[int(rng.integers(len(ev)))])
             if blind:
@@ -618,7 +621,7 @@ class Squirrel(nn.Module):
         self.stores, self.pawr, self.pawr_k, self.pawr_warm, self.pain_k, self.pain_c, self.pain_out = None, 0.0, 10, 1000, None, 1.0, False
         self.learn_keep, self.signed, self.kl_actor = False, 0.0, 0.0
         self.use_sc, self.wm_senses, self.ps_wm, self.pain_im, self.cont_im, self.burn_in, self.live_focus, self.ps_last = False, False, 0.0, 0.0, False, 0, 0.0, {}
-        self.pay_cfg, self.sense_adv, self.focus_harm = None, 0.0, False
+        self.pay_cfg, self.sense_adv, self.focus_harm, self.focus_front = None, 0.0, False, False
         self.rng, self.arng = np.random.default_rng(seed), np.random.default_rng([seed, 99])
         self.gen = torch.Generator(device="cpu").manual_seed(seed)
         self.steps, self.updates, self.online, self.stats, self.ps_delta, self.imag_ps = 0, 0, 0, {}, 0.0, 0.0
@@ -834,7 +837,7 @@ class Squirrel(nn.Module):
 
     def batch(self):
         if self.stores is None:
-            return self.replay.sample(self.rng, self.B, self.T + self.burn_in, self.live_focus, self.shuffle, BACK if self.live_focus else None, harm=self.focus_harm)
+            return self.replay.sample(self.rng, self.B, self.T + self.burn_in, self.live_focus, self.shuffle, BACK if self.live_focus else None, harm=self.focus_harm, front=self.focus_front)
         if self.replay is None or not self.replay.ready(self.T) or self.replay.t * self.n < self.warm:
             return self.stores.sample(self.rng, self.B, self.T)
         k = int(round(self.B * self.old))
@@ -1245,7 +1248,7 @@ class Squirrel(nn.Module):
                         "gamma": self.gamma, "lam": self.lam, "eta": self.eta, "warm": self.warm, "contrast": self.contrast_w, "goal_p": self.goal_p,
                         "mc": self.mc, "sil": self.sil, "stick": self.stick, "lr": self.lr, "ps_delta": self.ps_delta, "imag_ps": self.imag_ps, "pawr": self.pawr, "pawr_k": self.pawr_k, "pawr_warm": self.pawr_warm, "pain_k": self.pain_k, "pain_c": self.pain_c, "pain_out": self.pain_out, "keep": self.learn_keep, "signed": self.signed, "kl_actor": self.kl_actor, "cap": None if self.replay is None else self.replay.c * self.n,
                         "use_sc": self.use_sc, "wm_senses": self.wm_senses, "ps_wm": self.ps_wm, "pain_im": self.pain_im, "cont_im": self.cont_im, "burn_in": self.burn_in, "live_focus": self.live_focus,
-                        "pay_cfg": self.pay_cfg, "sense_adv": self.sense_adv, "focus_harm": self.focus_harm},
+                        "pay_cfg": self.pay_cfg, "sense_adv": self.sense_adv, "focus_harm": self.focus_harm, "focus_front": self.focus_front},
                 "replay_t": None if self.replay is None else self.replay.t}
 
     def save(self, path, replay=False):
@@ -1306,8 +1309,8 @@ def adapt(sd, ref):
 class Judged:
     KEYS = ("xa", "aa", "fa", "xb", "ab", "fb", "y")
 
-    def __init__(self, path, shuffle=False, seed=0, cap=0, tau=0.0, front=0, share=0.0, gap=50, deter=512):
-        self.path, self.shuffle, self.seed, self.cap, self.seen, self.parts, self.deter = Path(path), bool(shuffle), seed, cap, [], [], deter
+    def __init__(self, path, shuffle=False, seed=0, cap=0, tau=0.0, front=0, share=0.0, gap=50, deter=512, by="rise"):
+        self.path, self.shuffle, self.seed, self.cap, self.seen, self.parts, self.deter, self.by = Path(path), bool(shuffle), seed, cap, [], [], deter, by
         self.tau, self.front, self.share, self.gap, self.reserve, self.score, self.scored = float(tau), int(front), float(share), int(gap), [], {}, False
         self.train = self.val = np.zeros((0, 2), int)
         self.refresh()
@@ -1354,7 +1357,7 @@ class Judged:
         for i, q in enumerate(self.parts):
             if q is not None and "xs" in q and "rs" in q:
                 rs = q["rs"][np.argsort(q["ts"], kind="stable")].astype(np.float64)
-                rise[i] = float(rs.max() - rs[0])
+                rise[i] = float(rs.max() - rs[0]) if self.by == "rise" else float(rs.max())
         if not rise:
             return
         self.score = rise
@@ -1424,5 +1427,5 @@ def load(path, n, device="cuda", learn=True, replay=True, **kw):
     agent.signed, agent.kl_actor = float(cfg.get("signed", 0.0)), float(cfg.get("kl_actor", 0.0))
     agent.use_sc, agent.wm_senses, agent.ps_wm = bool(cfg.get("use_sc", False)), bool(cfg.get("wm_senses", False)), float(cfg.get("ps_wm", 0.0))
     agent.pain_im, agent.cont_im, agent.burn_in, agent.live_focus = float(cfg.get("pain_im", 0.0)), bool(cfg.get("cont_im", False)), int(cfg.get("burn_in", 0)), float(cfg.get("live_focus", 0.0))
-    agent.pay_cfg, agent.sense_adv, agent.focus_harm = cfg.get("pay_cfg"), float(cfg.get("sense_adv", 0.0)), bool(cfg.get("focus_harm", False))
+    agent.pay_cfg, agent.sense_adv, agent.focus_harm, agent.focus_front = cfg.get("pay_cfg"), float(cfg.get("sense_adv", 0.0)), bool(cfg.get("focus_harm", False)), bool(cfg.get("focus_front", False))
     return agent

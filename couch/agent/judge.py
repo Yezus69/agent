@@ -70,12 +70,17 @@ GAME_RUBRIC = {"type": "object", "properties": {"stars": {"type": "array", "item
                "required": ["star", "milestones"], "additionalProperties": False}}}, "required": ["stars"], "additionalProperties": False}
 
 
-def game_rubric_prompt(brief, held, most=6):
+def game_rubric_prompt(brief, held, most=6, fine=False):
     return ("What the game's manual and its own screens tell a player:\n" + brief + f"\nThe player holds {held} stars. From the manual and what you know, "
             f"name the stars this player could get next - up to {most}, the ones nearest for a player who holds that many stars and starts a fresh life - and for "
             "each list in order the milestones a player passes from the start of a life to holding it, each with a short name and what the screen looks like "
-            "there, so that someone could tell from a screenshot which milestone was last reached. Answer with JSON {\"stars\": [{\"star\": ..., \"milestones\": "
-            "[{\"name\": ..., \"looks\": ...}, ...]}, ...]}.")
+            "there, so that someone could tell from a screenshot which milestone was last reached." + (FINE_RUBRIC if fine else "") +
+            " Answer with JSON {\"stars\": [{\"star\": ..., \"milestones\": [{\"name\": ..., \"looks\": ...}, ...]}, ...]}.")
+
+
+FINE_RUBRIC = (" Be fine-grained where the play is hard. Besides the places on the way, list as its own milestone each step a player must do there - a move to make, "
+               "something to stand on, hit, carry or throw, an enemy to get past or beat - and each change in the world that the step causes, each time it must "
+               "happen, so that partial progress on a hard step can be told apart in screenshots. Keep the milestones before the hard steps short.")
 
 
 def game_review_prompt(brief, held, k, secs, rubric, fine=True):

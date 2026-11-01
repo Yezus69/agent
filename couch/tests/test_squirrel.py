@@ -1308,3 +1308,204 @@ def test_harm_focus_centres_windows_on_deaths_and_pain_only():
     assert hit.all()
     b = rp.sample(np.random.default_rng(0), 64, 80, focus=1.0, back=sq.BACK)
     assert not (b[6] | (b[7] < 0)).any(1).all() and (b[2] > 0).any()
+
+
+def _bar_play(tmp_path, lv, sess, bar, records=True, median=5, swap=None, name="run"):
+    import squirrel as drv
+    T, n = lv.shape
+    ag = Squirrel(n, DEV, seed=7, cap=(T + 10) * n, warm=10 ** 9)
+    fn = [lambda f: f[:, 0].float()]
+    ag.progress = lambda f: fn[0](f)
+    run = tmp_path / name
+    run.mkdir()
+    prog = drv.Progress(run, ag, n, note=0.0, alpha=0.0, theta=0.5, median=median, cost=1.0, records=records, bar=bar)
+    seen = {}
+    for t in range(T):
+        first = np.full(n, t % sess == 0)
+        ag.h = torch.zeros(n, ag.rssm.deter, device=ag.dev)
+        ag.h[:, 0] = torch.as_tensor(lv[t], device=ag.dev)
+        ag.z = torch.zeros(n, 32 * 32, device=ag.dev)
+        row = ag.replay.add(np.zeros((n, *GRID, K), np.int8), np.zeros((n, 1 + NB), np.uint8), np.zeros(n, np.float32), first)
+        ag.replay.set_state(row, ag.h.cpu().numpy().astype(np.float16), np.zeros((n, 32), np.int8))
+        prog.step(row, first, np.zeros(n, bool), t)
+        if swap is not None and t == swap[0]:
+            seen["before"] = prog.bar.value
+            prog.pre()
+            fn[0] = swap[1]
+            prog.rebase()
+            seen["after"] = prog.bar.value
+    return ag.replay.r[:T].copy(), prog, seen
+
+
+def _commute(T, n, sess, front_body=None, front_sess=None):
+    tau = np.arange(T) % sess
+    lv = np.repeat((-4.0 + 6.0 * np.minimum(tau / 40.0, 1.0))[:, None], n, 1).astype(np.float32)
+    if front_body is not None:
+        s0 = front_sess * sess
+        lv[s0 + 60:s0 + 90, front_body] = 4.0
+    return lv
+
+
+def test_bar_never_pays_the_commute_again_after_a_restart_and_pays_what_beats_the_typical_session_peak(tmp_path):
+    import squirrel as drv
+    T, n, sess = 700, 4, 100
+    lv = _commute(T, n, sess, front_body=3, front_sess=4)
+    w_old, _, _ = _bar_play(tmp_path, lv, sess, None, name="records")
+    for s_ in range(T // sess):
+        assert (w_old[s_ * sess:s_ * sess + 45].sum(0) > 4.0).all()
+    w, prog, _ = _bar_play(tmp_path, lv, sess, drv.Bar(q=75, w=16, need=4), name="bar")
+    assert prog.bar.value == pytest.approx(2.0, abs=1e-3) and len(prog.bar.hist) == min(16, 4 * (T // sess - 1)) and max(h[0] for h in prog.bar.hist) == pytest.approx(4.0) and sum(h[0] > 3.0 for h in prog.bar.hist) == 1
+    paid = np.argwhere(w > 0)
+    assert len(paid) and all(i == 3 and 460 <= t < 495 for t, i in paid)
+    assert w[:, 3].sum() == pytest.approx(2.0, abs=1e-3) and (w[:, :3] == 0).all() and (w < 0).sum() == 0
+
+
+def test_bar_rereads_session_peaks_on_the_current_sense_from_their_stored_states(tmp_path):
+    import squirrel as drv
+    T, n, sess = 520, 4, 100
+    lv = _commute(T, n, sess)
+    _, prog, seen = _bar_play(tmp_path, lv, sess, drv.Bar(q=75, w=16, need=4), swap=(505, lambda f: 2.0 * f[:, 0].float()))
+    assert seen["before"] == pytest.approx(2.0, abs=1e-3) and seen["after"] == pytest.approx(4.0, abs=1e-2)
+    w = _bar_play(tmp_path, lv, sess, drv.Bar(q=75, w=16, need=4), swap=(505, lambda f: 2.0 * f[:, 0].float()), name="again")[0]
+    assert np.isfinite(prog.ref).all() and (w == 0).all()
+
+
+def test_relabel_above_a_bar_pays_only_ratings_beyond_recent_peaks_and_keeps_deaths():
+    import squirrel as drv
+    rp = Replay(400 * 2, 2)
+    for t in range(300):
+        rp.add(np.zeros((2, *GRID, K), np.int8), np.zeros((2, 1 + NB), np.uint8), np.zeros(2, np.float32), np.full(2, t == 0))
+    rp.reward(40, 0, 0.7, death=False, note=0.1)
+    rp.reward(250, 0, -1.0, death=True)
+    vals = np.r_[np.linspace(0, 30, 12), np.full(4, 34.0), np.linspace(36, 46, 6), np.full(4, 41.0)]
+    rows = list(range(15, 15 + 10 * len(vals), 10))
+    res = drv.relabel(rp, 0, 1, 280, rows, vals, bar=40.0)
+    sm = drv.smooth3(vals)
+    assert res["new"] == pytest.approx((sm.max() - 40.0) / 5.0, abs=0.05) and res["bar"] == 40.0
+    paid_rows = np.flatnonzero(rp.r[:300, 0] > 0)
+    assert len(paid_rows) and paid_rows.min() >= rows[int(np.flatnonzero(sm > 40.0 + 0.5)[0])] and rp.r[40, 0] == 0.0 and rp.dead[250, 0] and rp.r[250, 0] == -1.0
+    tb = drv.TerraBar(q=90, w=64, need=16)
+    assert tb.value() is None
+    for k in range(16):
+        tb.add(np.full(5, 30.0 + k))
+    assert tb.value() == pytest.approx(np.percentile(30.0 + np.arange(16), 90), abs=1e-6)
+
+
+def test_thinker_relabels_lives_after_a_death_above_the_terra_bar_and_skips_until_warm(tmp_path):
+    import types
+
+    import squirrel as drv
+    n = 2
+    ag = Squirrel(n, DEV, seed=7, cap=4000, warm=10 ** 9)
+    for t in range(1500):
+        ag.replay.add(np.zeros((n, *GRID, K), np.int8), np.zeros((n, 1 + NB), np.uint8), np.zeros(n, np.float32), np.full(n, t == 0))
+    prog = types.SimpleNamespace(began={(0, 1): "death", (0, 2): "death"}, spans={(0, 1): (100, 700), (0, 2): (700, 1300)})
+    tb = drv.TerraBar(q=90, w=64, need=2)
+    th = drv.Thinker(tmp_path, ag, n, 0.0, 2, None, "", prog=prog, review=2, relabel=True, tbar=tb)
+    ks = [(k, v) for k, v in zip(range(110, 690, 20), np.linspace(20, 45, 29), strict=True)]
+    assert th.hindsight({"body": 0, "life": 1, "born": 100, "end": 690, "row_off": 0}, ks, ag.replay) == {"skipped": "warm"}
+    tb.hist.append(42.0)
+    res = th.hindsight({"body": 0, "life": 2, "born": 700, "end": 1290, "row_off": 0}, [(k + 600, v + 10.0 * (v > 40)) for k, v in ks], ag.replay)
+    assert res["bar"] == pytest.approx(np.percentile(tb.hist[:2], 90), abs=0.01) and res["new"] > 0 and th.stats["after_death"] == 0
+
+
+def test_dense_reviews_put_most_frames_where_the_sense_was_highest_and_relabel_from_reads_their_ticks(tmp_path):
+    import squirrel as drv
+    ks = list(range(0, 3600, 10))
+    vals = np.r_[np.full(240, -3.0), np.full(120, 2.0)]
+    vals[np.arange(0, 360, 7)] = np.nan
+    kk = drv.dense_ticks(ks, vals, 96, 24)
+    assert kk == sorted(set(kk)) and kk[0] == 0 and kk[-1] == ks[-1] and 80 <= len(kk) <= 96
+    assert sum(k >= 2400 for k in kk) >= 70
+    assert drv.dense_ticks(ks, vals, 96, 0) == drv.review_ticks(0, ks[-1], 96)
+    assert drv.dense_ticks(ks[:80], vals[:80], 96, 24) == ks[:80]
+    rp = Replay(4000 * 2, 2)
+    for t in range(3700):
+        rp.add(np.zeros((2, *GRID, K), np.int8), np.zeros((2, 1 + NB), np.uint8), np.zeros(2, np.float32), np.full(2, t == 0))
+    run = tmp_path / "r"
+    run.mkdir()
+    (run / "lives.jsonl").write_text(json.dumps({"body": 0, "start": 0, "end": 3600, "why": "restart", "began": "restart"}) + "\n")
+    prog_vals = list(np.r_[np.zeros(len(kk) - 10), np.linspace(10, 50, 10)])
+    (run / "judge.jsonl").write_text(json.dumps({"kind": "review", "body": 0, "born": 0, "end": ks[-1], "row_off": 0, "progress": prog_vals, "tk": kk}) + "\n")
+    out = drv.relabel_from(rp, run / "judge.jsonl")
+    paid = np.flatnonzero(rp.r[:3700, 0] > 0)
+    assert out["relabelled"] == 1 and len(paid) and set(paid.tolist()) <= set(kk[-11:])
+
+
+def test_repay_bar_keeps_deaths_coins_and_pain_and_clears_progress_pay():
+    import squirrel as drv
+    rp = Replay(300 * 2, 2)
+    for t in range(250):
+        rp.add(np.zeros((2, *GRID, K), np.int8), np.zeros((2, 1 + NB), np.uint8), np.zeros(2, np.float32), np.full(2, t == 0))
+    rp.reward(30, 0, 1.5, death=False, note=0.1)
+    rp.reward(60, 0, 0.1, death=False, note=0.1, counter=True)
+    rp.reward(70, 1, -0.25, death=False, pain=True)
+    rp.reward(90, 0, -1.0, death=True)
+    out = drv.repay_bar(rp, 1.0)
+    assert out["deaths"] == 1 and out["old_paid_pos"] == pytest.approx(1.5)
+    assert rp.r[30, 0] == 0.0 and rp.cnt[60, 0] == pytest.approx(0.1) and rp.r[60, 0] == pytest.approx(0.1) and rp.pain[70, 1] == pytest.approx(-0.25)
+    assert rp.dead[90, 0] and rp.r[90, 0] == pytest.approx(-1.0) and rp.G[29, 0] < 0
+
+
+def test_front_focus_centres_windows_on_progress_payments_only():
+    rp = Replay(2000 * 2, 2)
+    for t in range(1500):
+        rp.add(np.zeros((2, *GRID, K), np.int8), np.zeros((2, 1 + NB), np.uint8), np.zeros(2, np.float32), np.full(2, t == 0))
+    rp.reward(700, 0, 0.6, death=False, note=0.1)
+    rp.reward(300, 1, -1.0, death=True)
+    rp.reward(1100, 1, 0.1, death=False, note=0.1, counter=True)
+    rng = np.random.default_rng(0)
+    rows = []
+    for _ in range(40):
+        x = rp.sample(rng, 16, 64, focus=1.0, back=None, front=True)
+        rows.append(x[2])
+    r = np.concatenate(rows)
+    assert (r == 0.6).any(-1).mean() > 0.95 and not (r == -1.0).any() and not (r == 0.1).any()
+
+
+def test_dense_reviews_with_zoom_and_terra_bar_run_together_and_zoom_the_top_part(tmp_path):
+    import types
+
+    import squirrel as drv
+    n, T = 2, 2400
+    ag = Squirrel(n, DEV, seed=7, cap=12000, warm=10 ** 9)
+    prog = types.SimpleNamespace(lid=np.zeros(n, int), sm=np.zeros(n, np.float32), began={}, spans={})
+    run = tmp_path / "run"
+    (run / "rubrics").mkdir(parents=True)
+    json.dump({"stars": [{"star": "S", "milestones": [{"name": "a", "looks": "b"}]}]}, open(run / "rubrics" / "stars0.json", "w"))
+
+    class Rising(StubReview):
+        def ask(self, text, frames, schema=None, key=None, scale=1):
+            from concurrent.futures import Future
+            f = Future()
+            m = 60 if (key or "").startswith("z") else 40
+            f.set_result({"frames": [{"n": k, "place": "x", "progress": float(min(5.0 * k, 25.0) + (k > m - 10) * 3.0 * (k - m + 10))} for k in range(1, 200)]})
+            self.calls += 1
+            self.n.append(len(frames))
+            return f
+
+    s2 = Rising()
+    tb = drv.TerraBar(q=90, w=64, need=1)
+    tb.hist.append(20.0)
+    th = drv.Thinker(run, ag, n, 0.0, 2, s2, "", lo=1, hi=200, prog=prog, review=2, brief="brief", frames=40, margin=5.0, per=8, game=True, zoom=1, relabel=True, tbar=tb, dense=10)
+    for t in range(T):
+        prog.lid[0] = int(t >= 1500)
+        prog.sm[:] = -3.0 if t < 1000 else 2.0
+        x = np.zeros((n, *GRID, K), np.int8)
+        x[:, 0, 0, 0], x[:, 0, 0, 1] = t % 100, t // 100
+        ag.replay.add(x, np.zeros((n, 1 + NB), np.uint8), np.zeros(n, np.float32), np.full(n, t == 0))
+        th.tick(t, np.full((n, 24, 32, 3), t % 255, np.uint8), np.zeros(n, np.float32), np.zeros(n, bool))
+        th.step(t, 0)
+    for _ in range(3):
+        if th.pending:
+            th.collect()
+    js = [json.loads(x) for x in open(run / "judge.jsonl")]
+    rv = [j for j in js if j["kind"] == "review"]
+    zs = [j for j in js if j["kind"] == "zoom"]
+    assert rv and all("tk" in j and len(j["tk"]) == len(j["progress"]) == j["frames"] for j in rv)
+    tk = rv[0]["tk"]
+    assert sum(k >= 1000 for k in tk) > sum(k < 1000 for k in tk)
+    assert rv[0]["relabel"]["new"] > 0 and rv[0]["relabel"]["bar"] == pytest.approx(20.0)
+    assert zs
+    zc = [c for c in sorted((run / "judged").glob("c*.npz")) if len(np.load(c)["ts"]) == zs[0]["frames"]]
+    assert zc and np.load(zc[0])["ts"].min() >= 900

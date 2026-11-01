@@ -190,14 +190,61 @@ class Scalars:
         return sc
 
 
+class Bar:
+    def __init__(self, q=75.0, w=128, need=16, k=20):
+        self.q, self.w, self.need, self.k, self.hist, self.value, self.old = float(q), int(w), int(need), int(k), [], np.inf, None
+
+    def add(self, level, rows, body):
+        self.hist = (self.hist + [[float(level), np.asarray(rows, np.int64), int(body)]])[-self.w:]
+        self.update()
+
+    def update(self):
+        self.value = float(np.percentile([h[0] for h in self.hist], self.q)) if len(self.hist) >= self.need else np.inf
+
+    def levels(self, ag):
+        rp = ag.replay
+        lo = max(0, rp.t - rp.c)
+        ok = [j for j, h in enumerate(self.hist) if len(h[1]) and (h[1] >= lo).all() and (h[1] < rp.t).all() and rp.hk[h[1] % rp.c, h[2]].all()]
+        if not ok:
+            return {}
+        rows = np.concatenate([self.hist[j][1] for j in ok])
+        bodies = np.concatenate([np.full(len(self.hist[j][1]), self.hist[j][2]) for j in ok])
+        k = rows % rp.c
+        h = torch.as_tensor(rp.hs[k, bodies].astype(np.float32), device=ag.dev)
+        z = torch.nn.functional.one_hot(torch.as_tensor(rp.zs[k, bodies].astype(np.int64), device=ag.dev).clamp(min=0), 32).float().flatten(-2)
+        p = ag.progress(torch.cat([h, z], -1)).float().cpu().numpy()
+        out, o = {}, 0
+        for j in ok:
+            m = len(self.hist[j][1])
+            out[j], o = float(np.median(p[o:o + m])), o + m
+        return out
+
+    def pre(self, ag):
+        self.old = self.levels(ag) if self.hist else None
+
+    def rebase(self, ag, fallback=0.0):
+        if self.old is None:
+            return
+        new = self.levels(ag)
+        sh = {j: new[j] - v for j, v in self.old.items() if j in new}
+        mean = float(np.mean(list(sh.values()))) if sh else float(fallback)
+        for j, h in enumerate(self.hist):
+            h[0] += sh.get(j, mean)
+        self.old = None
+        self.update()
+
+
 class Progress:
-    def __init__(self, run, agent, n, note=0.1, alpha=0.9, theta=0.5, median=0, cost=0.0, records=False):
+    def __init__(self, run, agent, n, note=0.1, alpha=0.9, theta=0.5, median=0, cost=0.0, records=False, bar=None):
         self.run, self.ag, self.n, self.note, self.alpha, self.theta, self.median, self.cost, self.records = Path(run), agent, n, note, alpha, theta, median, cost, bool(records)
         self.sm, self.ref, self.lv = np.full(n, np.nan, np.float32), np.full(n, np.nan, np.float32), np.full(n, np.nan, np.float32)
         self.ring, self.pos = np.full((max(median, 1), n), np.nan, np.float32), np.zeros(n, int)
         self.life, self.start, self.lid = np.zeros(n, np.float32), np.zeros(n, int), np.zeros(n, int)
         self.began, self.spans = {(i, 0): "restart" for i in range(n)}, {}
         self.lastf, self.rows, self.old = None, [], None
+        self.bar = bar
+        if bar is not None:
+            self.rring, self.peak, self.prow = np.full((max(median, 1), n), -1, np.int64), np.full(n, -np.inf, np.float32), [np.zeros(0, np.int64) for _ in range(n)]
         self.acc = self.fresh()
         (self.run / "progress").mkdir(parents=True, exist_ok=True)
 
@@ -216,11 +263,17 @@ class Progress:
                                  "began": self.began.get((int(i), int(self.lid[i])), "restart")}) + "\n")
         self.acc["lives_ended"] += 1
         self.acc["life_paid_max"] = max(self.acc["life_paid_max"], float(self.life[i]))
-        keep = self.records and why == "death"
+        keep = self.records and why == "death" and self.bar is None
+        if self.bar is not None and why != "death":
+            if np.isfinite(self.peak[i]) and len(self.prow[i]):
+                self.bar.add(self.peak[i], self.prow[i], i)
+            self.peak[i], self.prow[i] = -np.inf, np.zeros(0, np.int64)
         self.spans[(int(i), int(self.lid[i]))] = (int(self.start[i]), int(t))
         self.life[i], self.sm[i], self.start[i], self.lv[i] = 0.0, np.nan, t, np.nan
         self.ref[i] = self.ref[i] if keep else np.nan
         self.ring[:, i], self.pos[i] = np.nan, 0
+        if self.bar is not None:
+            self.rring[:, i] = -1
         self.lid[i] += 1
         self.began[(int(i), int(self.lid[i]))] = why
 
@@ -244,12 +297,22 @@ class Progress:
         if self.median:
             on = np.flatnonzero(lit)
             self.ring[self.pos[on] % self.median, on] = self.sm[on]
+            if self.bar is not None and row is not None:
+                self.rring[self.pos[on] % self.median, on] = row
             self.pos[on] += 1
             lv = np.where(self.pos >= self.median, np.median(self.ring, 0), np.nan).astype(np.float32)
         ok = lit & np.isfinite(lv)
         self.lv = np.where(ok, lv, self.lv).astype(np.float32)
         self.ref = np.where(ok & np.isnan(self.ref), lv, self.ref).astype(np.float32)
-        gap = lv - self.ref
+        if self.bar is not None:
+            for i in np.flatnonzero(ok & (lv > self.peak)):
+                self.peak[i] = lv[i]
+                r_ = self.rring[:, i]
+                r_ = np.sort(r_[r_ >= 0])
+                self.prow[i] = r_[np.linspace(0, len(r_) - 1, min(self.bar.k, len(r_))).round().astype(int)] if len(r_) else r_
+            gap = lv - np.fmax(self.ref, np.float32(self.bar.value))
+        else:
+            gap = lv - self.ref
         d = np.where(ok & ((gap >= self.theta) if self.records else (np.abs(gap) >= self.theta)), gap, 0.0).astype(np.float32)
         self.ref = np.where(d != 0, lv, self.ref).astype(np.float32)
         self.lastf = f.clone() if self.lastf is None else torch.where(torch.as_tensor(lit, device=f.device)[:, None], f, self.lastf)
@@ -267,15 +330,22 @@ class Progress:
 
     def pre(self):
         self.old = self.ag.progress(self.lastf).cpu().numpy() if self.lastf is not None else None
+        if self.bar is not None and self.ag.learn:
+            self.bar.pre(self.ag)
 
     def rebase(self):
         if self.old is not None:
             shift = np.nan_to_num(self.ag.progress(self.lastf).cpu().numpy() - self.old)
             self.sm, self.ref, self.old = (self.sm + shift).astype(np.float32), (self.ref + shift).astype(np.float32), None
             self.ring, self.lv = (self.ring + shift).astype(np.float32), (self.lv + shift).astype(np.float32)
+            if self.bar is not None:
+                self.peak = (self.peak + shift).astype(np.float32)
+                if self.ag.learn:
+                    self.bar.rebase(self.ag, float(shift.mean()))
 
     def report(self):
         out, self.acc = {k: round(v, 4) if isinstance(v, float) else v for k, v in self.acc.items()}, self.fresh()
+        out |= {"bar": round(self.bar.value, 4) if np.isfinite(self.bar.value) else None, "bar_n": len(self.bar.hist)} if self.bar is not None else {}
         return out | {"life_paid_mean": round(float(self.life.mean()), 4), "p_mean": round(float(np.nanmean(self.sm)), 4) if np.isfinite(self.sm).any() else None}
 
 
@@ -384,7 +454,26 @@ def review_ticks(born, end, frames=96):
     return [ks[s] for s in sorted(set(np.linspace(0, len(ks) - 1, min(frames, len(ks))).round().astype(int).tolist()))]
 
 
-def relabel(rp, i, lo, hi, rows, vals, theta=0.1, scale=5.0, note=0.1):
+def dense_ticks(ks, vals, frames, uniform, top=0.3):
+    ks = list(ks)
+    if not uniform or len(ks) <= frames:
+        return [ks[j] for j in sorted(set(np.linspace(0, len(ks) - 1, min(frames, len(ks))).round().astype(int).tolist()))]
+    u = set(np.linspace(0, len(ks) - 1, min(uniform, len(ks))).round().astype(int).tolist())
+    v = np.asarray(vals, np.float64)
+    fin = np.isfinite(v)
+    if fin.sum() >= 2:
+        hi = np.flatnonzero(fin & (v >= np.percentile(v[fin], 100 * (1 - top))))
+        if len(hi) and frames > len(u):
+            u |= set(hi[np.linspace(0, len(hi) - 1, min(frames - len(u), len(hi))).round().astype(int)].tolist())
+    return [ks[j] for j in sorted(u)]
+
+
+def smooth3(v):
+    v = np.asarray(v, np.float64)
+    return np.convolve(np.pad(v, 1, mode="edge"), np.ones(3) / 3, mode="valid")
+
+
+def relabel(rp, i, lo, hi, rows, vals, theta=0.1, scale=5.0, note=0.1, bar=None):
     if not (max(0, rp.t - rp.c) <= lo and hi < rp.t) or len(vals) < 3:
         return None
     s = np.arange(lo, hi + 1)
@@ -393,10 +482,9 @@ def relabel(rp, i, lo, hi, rows, vals, theta=0.1, scale=5.0, note=0.1):
     dead = rp.dead[sl, i].copy()
     for j in np.flatnonzero((old != 0) & ~dead):
         rp.reward(int(s[j]), i, -float(old[j]), death=False, note=np.inf)
-    v = np.asarray(vals, np.float64)
-    sm = np.convolve(np.pad(v, 1, mode="edge"), np.ones(3) / 3, mode="valid")
-    top, paid, writes = sm[0], 0.0, 0
-    for k in range(1, len(sm)):
+    sm = smooth3(vals)
+    top, paid, writes = (sm[0], 0.0, 0) if bar is None else (float(bar), 0.0, 0)
+    for k in range(1 if bar is None else 0, len(sm)):
         g = (sm[k] - top) / scale
         if g >= theta:
             row = int(rows[k])
@@ -404,11 +492,38 @@ def relabel(rp, i, lo, hi, rows, vals, theta=0.1, scale=5.0, note=0.1):
                 rp.reward(row, i, float(g), death=False, note=note)
                 paid, writes = paid + g, writes + 1
             top = sm[k]
-    return {"old": round(float(old[(old != 0) & ~dead].sum()), 4), "new": round(paid, 4), "writes": writes, "peak": round(float(sm.max()), 2), "peak_k": int(np.argmax(sm))}
+    return {"old": round(float(old[(old != 0) & ~dead].sum()), 4), "new": round(paid, 4), "writes": writes, "peak": round(float(sm.max()), 2), "peak_k": int(np.argmax(sm))} | (
+        {"bar": round(float(bar), 2)} if bar is not None else {})
 
 
-def relabel_from(rp, path, shuffle=False, seed=0, theta=0.1):
-    out = {"reviews": 0, "relabelled": 0, "skipped_after_death": 0, "outside": 0, "no_life": 0, "old": 0.0, "new": 0.0}
+class TerraBar:
+    def __init__(self, q=90.0, w=64, need=16):
+        self.q, self.w, self.need, self.hist = float(q), int(w), int(need), []
+
+    def value(self):
+        return float(np.percentile(self.hist[-self.w:], self.q)) if len(self.hist) >= self.need else None
+
+    def add(self, vals):
+        self.hist.append(float(smooth3(vals).max()))
+
+
+def repay_bar(rp, cost):
+    lo, t = max(0, rp.t - rp.c), rp.t
+    k = np.arange(lo, t) % rp.c
+    pain, cnt, dead = rp.pain[k].copy(), rp.cnt[k].copy(), rp.dead[k].copy()
+    r = rp.paid(k)
+    rp.clear_rewards()
+    for j, i in np.argwhere(pain != 0):
+        rp.reward(lo + int(j), int(i), float(pain[j, i]), death=False, pain=True)
+    for j, i in np.argwhere(cnt != 0):
+        rp.reward(lo + int(j), int(i), float(cnt[j, i]), death=False, counter=True)
+    for j, i in np.argwhere(dead):
+        rp.reward(lo + int(j), int(i), -cost, death=True)
+    return {"rows": len(k), "deaths": int(dead.sum()), "old_paid_pos": round(float(r[(r > 0) & ~dead].sum()), 3), "old_paid_neg": round(float(r[(r < 0) & ~dead].sum()), 3)}
+
+
+def relabel_from(rp, path, shuffle=False, seed=0, theta=0.1, tbar=None):
+    out = {"reviews": 0, "relabelled": 0, "skipped_after_death": 0, "outside": 0, "no_life": 0, "warm": 0, "old": 0.0, "new": 0.0}
     lives, prev = {}, {}
     for x in open(Path(path).with_name("lives.jsonl")):
         if x.strip():
@@ -423,12 +538,15 @@ def relabel_from(rp, path, shuffle=False, seed=0, theta=0.1):
         if p.get("kind") != "review" or not p.get("progress"):
             continue
         out["reviews"] += 1
-        kk = review_ticks(p["born"], p["end"], p.get("frames", 96))
+        kk = p["tk"] if "tk" in p else review_ticks(p["born"], p["end"], p.get("frames", 96))
         vals = np.array(p["progress"], float)
         if len(vals) != len(kk):
             continue
         if shuffle:
             vals = np.random.default_rng([seed, out["reviews"]]).permutation(vals)
+        bar = tbar.value() if tbar is not None else None
+        if tbar is not None and len(vals) >= 3:
+            tbar.add(vals)
         off, i = p["row_off"], p["body"]
         L = next((L for L in lives.get(i, []) if p["born"] - 10 <= L["start"] <= p["born"]), None)
         if L is None:
@@ -438,10 +556,13 @@ def relabel_from(rp, path, shuffle=False, seed=0, theta=0.1):
         if not (max(0, rp.t - rp.c) <= lo and hi < rp.t):
             out["outside"] += 1
             continue
-        if prev[(i, L["start"])] == "death":
+        if tbar is None and prev[(i, L["start"])] == "death":
             out["skipped_after_death"] += 1
             continue
-        res = relabel(rp, i, lo, hi, [k + off for k in kk], vals, theta)
+        if tbar is not None and bar is None:
+            out["warm"] += 1
+            continue
+        res = relabel(rp, i, lo, hi, [k + off for k in kk], vals, theta, bar=bar)
         if res:
             out["relabelled"] += 1
             out["old"] += res["old"]
@@ -451,8 +572,9 @@ def relabel_from(rp, path, shuffle=False, seed=0, theta=0.1):
 
 class Thinker:
     def __init__(self, run, agent, n, every, k, s2, text, seed=0, keep=420, lo=30, hi=300, prog=None, review=0, brief="", star="", rubric=None, frames=96, margin=5.0, per=64, fine=True, anchors=24, top=0,
-                 relabel=False, shuffle=False, game=False, held=None, zoom=0):
+                 relabel=False, shuffle=False, game=False, held=None, zoom=0, tbar=None, dense=0, fine_rubric=False):
         self.run, self.ag, self.n, self.every, self.k, self.s2, self.text, self.top = Path(run), agent, n, every, k, s2, text, top
+        self.tbar, self.dense, self.fine_rubric = tbar, int(dense), bool(fine_rubric)
         self.game, self.held, self.notes, self.asks = bool(game), held or (lambda i: 0), {}, {}
         self.zoom, self.zring = int(zoom), {}
         (self.run / "rubrics").mkdir(parents=True, exist_ok=True)
@@ -532,7 +654,10 @@ class Thinker:
             self.queue.remove(q)
             i, life, born, end = q
             ks = [k for k in range(born, end + 1, 10) if k in self.ring]
-            kk = [ks[s] for s in sorted(set(np.linspace(0, len(ks) - 1, min(self.frames, len(ks))).round().astype(int).tolist()))]
+            if self.dense:
+                kk = dense_ticks(ks, [float(self.val[k][i]) if k in self.val else np.nan for k in ks], self.frames, self.dense)
+            else:
+                kk = [ks[s] for s in sorted(set(np.linspace(0, len(ks) - 1, min(self.frames, len(ks))).round().astype(int).tolist()))]
             imgs = life_sheets([self.frame(k, i, life) for k in kk], [f"#{n + 1}  t={(k - born) // 10}s" for n, k in enumerate(kk)])
             key = f"v{self.stats['rounds']:03d}_{len(self.pending):02d}_b{i}"
             if self.stats["rounds"] < 3:
@@ -560,7 +685,7 @@ class Thinker:
             return self.notes[h]
         f = self.asks.get(h)
         if f is None:
-            self.asks[h] = self.s2.ask(game_rubric_prompt(self.brief, h), [], schema=GAME_RUBRIC, key=f"rubric{h}")
+            self.asks[h] = self.s2.ask(game_rubric_prompt(self.brief, h, fine=self.fine_rubric), [], schema=GAME_RUBRIC, key=f"rubric{h}")
         elif f.done():
             ans = f.result() or {}
             del self.asks[h]
@@ -627,7 +752,10 @@ class Thinker:
                     if self.zoom and len(ks) >= 4:
                         v = np.array([x for _, x in ks], float)
                         sm = np.convolve(np.pad(v, 1, mode="edge"), np.ones(3) / 3, mode="valid")
-                        j = int(np.argmax(sm[1:] - sm[:-1]))
+                        up = sm[1:] - sm[:-1]
+                        if self.dense:
+                            up = np.where(sm[1:] >= np.percentile(sm, 70), up, -np.inf)
+                        j = int(np.argmax(up))
                         if sm[j + 1] - sm[j] >= 2.0:
                             cands.append((float(sm[j + 1] - sm[j]), p, int(ks[j][0]), int(ks[j + 1][0]), float(sm[j]), float(sm[j + 1])))
                     idx = set(np.linspace(0, len(ks) - 1, min(self.anchors, len(ks))).round().astype(int).tolist()) if ks else set()
@@ -654,7 +782,8 @@ class Thinker:
                         self.chunk += 1
                         self.stats["kept"] += kept
                     fh.write(json.dumps({k: v for k, v in p.items() if k != "ticks"} | {"frames": len(p["ticks"]), "answered": len(got), "pairs": kept,
-                                                                                         "progress": [round(v, 1) for _, v in ks], "relabel": rel}) + "\n")
+                                                                                         "progress": [round(v, 1) for _, v in ks], "relabel": rel} | (
+                        {"tk": [int(k) for k, _ in ks]} if self.dense else {})) + "\n")
                     self.stats["answered"] += bool(got)
                     continue
                 ans = p.pop("fut").result()
@@ -684,16 +813,23 @@ class Thinker:
     def hindsight(self, p, ks, rp):
         if not self.relabel or len(ks) < 3 or self.prog is None:
             return None
-        if self.prog.began.get((int(p["body"]), int(p["life"])), "restart") == "death":
+        if self.tbar is None and self.prog.began.get((int(p["body"]), int(p["life"])), "restart") == "death":
             self.stats["after_death"] += 1
             return {"skipped": "after_death"}
         vals = np.array([v for _, v in ks], float)
         if self.shuffle:
             vals = self.rng_sh.permutation(vals)
+        bar = None
+        if self.tbar is not None:
+            bar = self.tbar.value()
+            self.tbar.add(vals)
+            if bar is None:
+                self.stats["warm"] = self.stats.get("warm", 0) + 1
+                return {"skipped": "warm"}
         off, i = p["row_off"], int(p["body"])
         s0, s1 = self.prog.spans.get((i, int(p["life"])), (p["born"], p["end"] + 1))
         lo, hi = s0 + off, s1 + off - 1
-        res = relabel(rp, i, lo, hi, [k + off for k, _ in ks], vals)
+        res = relabel(rp, i, lo, hi, [k + off for k, _ in ks], vals, bar=bar)
         if res is None:
             return {"skipped": "outside"}
         self.stats["relabelled"] += 1
@@ -804,14 +940,16 @@ def wire(agent, a, run):
         agent.signed = float(a.signed)
     if getattr(a, "kl_actor", None) is not None:
         agent.kl_actor = float(a.kl_actor)
-    for k, cast in (("use_sc", bool), ("wm_senses", bool), ("ps_wm", float), ("pain_im", float), ("cont_im", bool), ("burn_in", int), ("live_focus", float), ("sense_adv", float), ("focus_harm", bool)):
+    for k, cast in (("use_sc", bool), ("wm_senses", bool), ("ps_wm", float), ("pain_im", float), ("cont_im", bool), ("burn_in", int), ("live_focus", float), ("sense_adv", float), ("focus_harm", bool),
+                    ("focus_front", bool)):
         if getattr(a, k, None) is not None:
             setattr(agent, k, cast(getattr(a, k)))
     if getattr(a, "progress", 0):
-        agent.pay_cfg = {"alpha": a.ps_alpha, "theta": a.ps_theta, "median": a.ps_median, "records": a.pay == "records", "cost": a.death_cost, "period": round(a.restart_every * 600)}
+        agent.pay_cfg = {"alpha": a.ps_alpha, "theta": a.ps_theta, "median": a.ps_median, "records": a.pay in ("records", "bar"), "cost": a.death_cost, "period": round(a.restart_every * 600)} | (
+            {"bar": True} if a.pay == "bar" else {})
     if agent.replay is not None:
         agent.replay.pain_returns = not agent.pain_out
-    if agent.pawr and not (a.pay == "records" and a.death_cost > 0 and not a.shuffle and 1 <= agent.pawr_k <= agent.T - 10):
+    if agent.pawr and not (a.pay in ("records", "bar") and a.death_cost > 0 and not a.shuffle and 1 <= agent.pawr_k <= agent.T - 10):
         raise SystemExit("--pawr needs --pay records with --death-cost > 0 (it reads deaths as the replay's negative rewards), no --shuffle, and 1 <= --pawr-k <= T - 10")
 
 
@@ -839,7 +977,7 @@ def learner(cfg, src, arrays):
         agent.stores.start(a.seed, agent.T, workers=12)
     rng = np.random.default_rng(54321)
     agent.ps_delta, agent.imag_ps = a.ps_huber, a.imag_ps
-    judged, ps = (Judged(run / "judged", shuffle=bool(a.judged_shuffle), seed=a.seed, cap=a.judged_cap, tau=a.ps_tau, front=a.judged_front, share=a.judged_share, deter=agent.rssm.deter)
+    judged, ps = (Judged(run / "judged", shuffle=bool(a.judged_shuffle), seed=a.seed, cap=a.judged_cap, tau=a.ps_tau, front=a.judged_front, share=a.judged_share, deter=agent.rssm.deter, by=a.judged_front_by)
                   if a.progress else None), {}
     if judged is not None and a.judged_front:
         judged.frontier()
@@ -1140,8 +1278,17 @@ def main():
     ap.add_argument("--ps-median", type=int, default=0, help="ticks: the paid level is the median of the smoothed sense over this many lit ticks, so a view must last about half of them to move it; its change is paid up and down in steps of at least --ps-theta, summing to the life's net change; 0 = the smoothed sense itself (R226)")
     ap.add_argument("--death-cost", type=float, default=0.0, help="a sensed death writes minus the life's paid progress minus this")
     ap.add_argument("--repay", type=int, default=0, help="1: when starting from another run's replay, rewrite its rewards under --ps-median, --ps-theta and --death-cost from its own stored payments (within a life their running sum is the paid sense level) instead of keeping or clearing them")
-    ap.add_argument("--pay", default="median", choices=("median", "records"), help="records: pay only new highs of the paid level within a session (game restart to game restart; deaths keep the high), max(0, level - session high) in steps of at least --ps-theta, and a death costs --death-cost alone (no forfeit of the life's pay); median: the level's changes up and down (R232)")
+    ap.add_argument("--pay", default="median", choices=("median", "records", "bar"), help="bar: records inside each life paid only above the bar - the --bar-q percentile of the last --bar-w session peaks of the paid level, pooled over bodies and re-read on the current sense from the stored states whenever new weights arrive - so what the agent already does every session (the commute) is never paid; nothing is paid until --bar-need sessions have ended; a death costs --death-cost alone. "
+                    "records: pay only new highs of the paid level within a session (game restart to game restart; deaths keep the high), max(0, level - session high) in steps of at least --ps-theta, and a death costs --death-cost alone (no forfeit of the life's pay); median: the level's changes up and down (R232)")
     ap.add_argument("--relabel", type=int, default=0, help="with --pay records and review mode: when the thinker's review of a life that began at a game restart comes back, its progress payments are rewritten as records on the thinker's own ratings (3-frame smoothed, / 5) and its exact returns recomputed")
+    ap.add_argument("--bar-q", type=float, default=75.0)
+    ap.add_argument("--bar-w", type=int, default=128)
+    ap.add_argument("--bar-need", type=int, default=16)
+    ap.add_argument("--relabel-bar", type=float, default=0.0, help="> 0: the thinker's relabel pays every reviewed life (also those after a death) only its ratings' records above this percentile of the last --relabel-bar-w reviewed lives' peak ratings (3-frame smoothed), so it pays what the agent's lives do not usually reach; no relabel until 16 reviews have come back; 0 = records from the life's first rating, restart-born lives only")
+    ap.add_argument("--relabel-bar-w", type=int, default=64)
+    ap.add_argument("--judge-dense", type=int, default=0, help="review mode: > 0 spreads this many of the --judge-frames frames evenly over the whole life and the rest evenly over the ticks where the life's smoothed sense was in its top 30 percent, so the thinker sees the furthest part of each life densely; the frames' ticks are stored in judge.jsonl")
+    ap.add_argument("--judge-rubric-fine", type=int, default=0, help="with --judge-game: the thinker's star lists name each hard step and the change it causes as its own milestone (written fresh into <run>/rubrics)")
+    ap.add_argument("--judged-front-by", default="rise", choices=("rise", "peak"), help="the frontier reserve keeps the reviews whose ratings rise most inside the life (rise) or reach the highest rating (peak)")
     ap.add_argument("--relabel-from", default="", help="with --repay 1 and --pay records: also relabel the loaded replay's reviewed lives from this judge.jsonl (its row_off must match the replay)")
     ap.add_argument("--save-replay", type=int, default=1, help="0: do not write learner_replay.npz at the end (instrument runs whose replay is never resumed)")
     ap.add_argument("--pawr", type=float, default=None, help="weight of the actor's update on real decisions credited by how much more the progress sense rose over the next --pawr-k ticks than a baseline head (pot, regressed on that change) expects from the state - no bootstrap, so the potential cannot telescope away; deaths cost as in the replay (needs --pay records and --death-cost > 0); advantages scaled to unit variance and clipped at 3 (default: the checkpoint's, else 0 = off)")
@@ -1177,6 +1324,7 @@ def main():
     ap.add_argument("--live-focus", type=float, default=None, help="share of live-replay windows centred on sensed events (deaths, pain, payments, coins) (default: the checkpoint's, else 0)")
     ap.add_argument("--death-at", default="b", choices=("a", "b"), help="a: a sensed death is booked at the fade's first dark frame instead of when the screen comes back, nearer the acts that caused it")
     ap.add_argument("--sense-adv", type=float, default=None, help="> 0: imagination's progress-sense change and predicted pain form their own value stream (the curiosity stream, unused when --beta 0) with this advantage weight, so the extrinsic value - self-imitation's baseline - stays the value of stored rewards (default: the checkpoint's, else 0 = mixed into the extrinsic stream)")
+    ap.add_argument("--focus-front", type=int, default=None, help="1: --live-focus centres windows on positive progress payments only (under --pay bar these are the frontier), not on deaths, pain or coins (default: the checkpoint's, else 0)")
     ap.add_argument("--focus-harm", type=int, default=None, help="1: --live-focus centres windows on deaths and pain only, not on payments, so focus does not replay the commute that earns most payments (default: the checkpoint's, else 0)")
     a = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
@@ -1219,14 +1367,15 @@ def main():
         if a.clear_rewards and agent.replay is not None and src != str(own):
             agent.replay.clear_rewards()
         if a.repay and agent.replay is not None and src != str(own):
-            rep = repay(agent.replay, a.ps_median, a.ps_theta, a.death_cost, a.note) if a.pay != "records" else repay_records(agent.replay, a.ps_theta, a.death_cost, a.note)
+            rep = (repay_bar(agent.replay, a.death_cost) if a.pay == "bar" else repay(agent.replay, a.ps_median, a.ps_theta, a.death_cost, a.note) if a.pay != "records" else
+                   repay_records(agent.replay, a.ps_theta, a.death_cost, a.note))
             if a.pay == "records" and a.relabel_from:
                 rep["relabel_from"] = relabel_from(agent.replay, a.relabel_from, shuffle=bool(a.judged_shuffle), seed=a.seed)
             print(json.dumps({"repay": rep}), flush=True)
             open(run / "repay.json", "w").write(json.dumps(rep))
         if a.ps_pre and src != str(own):
             agent.ps_delta = a.ps_huber
-            jp = Judged(jd, shuffle=bool(a.judged_shuffle), seed=a.seed, cap=a.judged_cap, tau=a.ps_tau, front=a.judged_front, share=a.judged_share, deter=agent.rssm.deter)
+            jp = Judged(jd, shuffle=bool(a.judged_shuffle), seed=a.seed, cap=a.judged_cap, tau=a.ps_tau, front=a.judged_front, share=a.judged_share, deter=agent.rssm.deter, by=a.judged_front_by)
             if a.judged_front:
                 jp.frontier()
                 print(json.dumps({"reserve": [jp.seen[i] for i in jp.reserve], "scores": [round(jp.score[i], 3) for i in jp.reserve]}), flush=True)
@@ -1234,12 +1383,13 @@ def main():
             del jp
             agent.save(run / "ps0.pt")
             src = str(run / "ps0.pt")
-        prog = Progress(run, agent, a.envs, note=a.note, alpha=a.ps_alpha, theta=a.ps_theta, median=a.ps_median, cost=a.death_cost, records=a.pay == "records")
+        prog = Progress(run, agent, a.envs, note=a.note, alpha=a.ps_alpha, theta=a.ps_theta, median=a.ps_median, cost=a.death_cost, records=a.pay in ("records", "bar"),
+                        bar=Bar(a.bar_q, a.bar_w, a.bar_need) if a.pay == "bar" else None)
     scal = None
     if agent.use_sc:
         pc = agent.pay_cfg or {}
         if prog is None and pc:
-            prog = Progress(run, agent, a.envs, alpha=pc["alpha"], theta=pc["theta"], median=pc["median"], cost=pc["cost"], records=pc["records"])
+            prog = Progress(run, agent, a.envs, alpha=pc["alpha"], theta=pc["theta"], median=pc["median"], cost=pc["cost"], records=pc["records"], bar=Bar() if pc.get("bar") else None)
         scal = Scalars(a.envs, pc.get("period", round(a.restart_every * 600)))
     json.dump(vars(a) | {"source": src, "params": sum(p.numel() for p in agent.parameters()), "steps0": agent.steps, "updates0": agent.updates}, open(run / "config.json", "a"), indent=1)
     if not a.frozen and not split and (a.offline or a.old > 0):
@@ -1298,7 +1448,7 @@ def main():
                         if not (run / "rubrics" / q.name).exists():
                             (run / "rubrics" / q.name).write_text(q.read_text())
                     if not (run / "rubrics" / "stars0.json").exists():
-                        json.dump(s2.ask(game_rubric_prompt(brief, 0), [], schema=GAME_RUBRIC, key="rubric0").result(), open(run / "rubrics" / "stars0.json", "w"), indent=1)
+                        json.dump(s2.ask(game_rubric_prompt(brief, 0, fine=bool(a.judge_rubric_fine)), [], schema=GAME_RUBRIC, key="rubric0").result(), open(run / "rubrics" / "stars0.json", "w"), indent=1)
                 else:
                     rp_ = Path(a.judge_rubric) if a.judge_rubric else run / "rubric.json"
                     if not rp_.exists():
@@ -1307,8 +1457,9 @@ def main():
                     rubric = json.load(open(rp_))["milestones"]
                 thinker = Thinker(run, agent, a.envs, a.judge_every, a.judge_pairs, s2, "", seed=a.seed, keep=a.judge_keep, prog=prog, review=a.judge_review, brief=brief,
                                   star=a.judge_star, rubric=rubric, frames=a.judge_frames, margin=a.judge_margin, per=a.judge_per, fine=bool(a.judge_fine), anchors=a.judge_anchors,
-                                  top=a.judge_top, relabel=bool(a.relabel) and a.pay == "records", shuffle=bool(a.judged_shuffle), game=bool(a.judge_game),
-                                  held=counters.held if counters is not None else None, zoom=a.judge_zoom if a.judge_game else 0)
+                                  top=a.judge_top, relabel=bool(a.relabel) and a.pay in ("records", "bar"), shuffle=bool(a.judged_shuffle), game=bool(a.judge_game),
+                                  held=counters.held if counters is not None else None, zoom=a.judge_zoom if a.judge_game else 0,
+                                  tbar=TerraBar(a.relabel_bar, a.relabel_bar_w) if a.relabel_bar > 0 else None, dense=a.judge_dense, fine_rubric=bool(a.judge_rubric_fine))
             else:
                 s2 = S2(model=a.judge_model, effort=a.judge_effort, log=run / "s2.jsonl", max_weekly=a.judge_cap)
                 thinker = Thinker(run, agent, a.envs, a.judge_every, a.judge_pairs, s2, prompt(brief, a.judge_star, 3), seed=a.seed, prog=prog)
