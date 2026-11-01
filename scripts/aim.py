@@ -17,7 +17,7 @@ os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("KMP_BLOCKTIME", "0")
 from couch.agent.aim import L, MC_H, NB, NEUTRAL, STICK, Graph, Hands, Library, Ring, TwoHot, World, build_library, combo_masks, gather, hands_loss, merge_plans, ridge_above, ridge_fit, sample, search, serve_inputs, world_batch, world_from, world_loss
 from couch.agent.judge import BASE, DEV, GAME_RUBRIC, REVIEW, game_review_prompt, game_rubric_prompt, game_zoom_prompt, life_sheets
-from squirrel import BUTTONS, HZ, Archive, Frames, Senses, Telem, TerraBar, pads, smooth3
+from squirrel import BUTTONS, HZ, Archive, Frames, Scalars, Senses, Telem, TerraBar, pads, smooth3
 
 TARGET_TEXT = (" Then pick the one frame of this recording that best shows where Mario should go next to work on the next milestone toward the star he is "
                "nearest to winning: Mario standing at the spot where that milestone's move is done (for example on or right beside the thing the move is "
@@ -891,6 +891,7 @@ def main():
     counters = Ledger(n) if a.reader else None
     telem, frames_cap, archive = Telem(run), Frames(run) if a.frames else None, Archive(run) if a.archive else None
     lives = Lives(run, n)
+    scal = Scalars(n, round(a.restart_every * 600)) if habit is not None and getattr(habit, "use_sc", False) else None
     wins_rows = []
     s2 = terra = None
     if learn and a.judge_every > 0:
@@ -978,7 +979,9 @@ def main():
                         new_life[int(i)] = True
                         wins_rows.append((tick + off, int(i)))
             if habit is not None:
-                habit.observe(tok, np.zeros(n, np.float32), first)
+                sensed = habit.read_health(tok) if scal is not None and bool(habit.health_ok) else None
+                sc = scal.step(t, first, dark, sensed, lives_seen, counters, None) if scal is not None else None
+                habit.observe(tok, np.zeros(n, np.float32), first, sc=sc, sensed=sensed)
                 hp = habit.act()
                 held = habit.held.copy()
             else:
