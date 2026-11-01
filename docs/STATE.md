@@ -1,7 +1,26 @@
-# State (core, 2026-10-31 20:30): START HERE - this file, then D040, D041 and result rows R294-R302
+# State (core, 2026-11-01 00:45): START HERE - this file, then D042 and result rows R303-R305 (and the L6-run verdict when it lands)
+
+- **11-01 night (D042, the owner: "complete the build in one go and then test it and run brain surgery on it after live runs"):**
+  - **The full build** (commit 36f485d2; every part behind a switch that defaults off - with all off it trains bit-identically to
+    68586e07 and plays old checkpoints bit-identically): the player's memory stored per replay row and training windows started from it
+    (`--burn-in 16`); the agent's own scalar senses (health, lives, coins, stars, paid level, gap to the session record, session
+    clock) as world-model inputs rebuilt from the state (`--use-sc`); pain, death and 3-s danger predicted from the state with gradient
+    into it (`--wm-senses`); the progress sense's loss inside the world model's (`--ps-wm`); imagination charged for predicted pain and
+    stopped at predicted deaths (`--pain-im`, `--cont-im`); event-centred replay (`--live-focus`); deaths booked at the fade's first dark
+    frame (`--death-at a`); curiosity and hindsight goals off. Surgery mirrors it all and adds sense reads before hits and deaths and
+    R248's imagination-drift test. 56 tests; 8 injected bug classes caught.
+  - **R303:** the learner runs no faster on the PRO 5000 (174 vs 178 ms; 20,554 small kernels per update). **R304:** Luna fails R233's
+    bars as the reviewer (within-life order 0.71 vs Terra 0.946); Terra stays. **R305 (L6-trace, 15 min):** the progress sense drives
+    19 percent of the world model's step; frontier imagination no longer drifts (+0.02 vs -2.12 sense units in 15 steps); pain head
+    foresees hits at AUC 0.84; imagination still only 5.5 percent of the actor; no survival gain yet (deaths 22 vs plain 20, parent 8).
+  - **Running: L6-run** (runs/lab/L6-run/20261101-003706, launched 00:37): full vs plain (L3's system) for 3 live hours from q4_pay_learn,
+    8 Terra reviews per round each; then both surgeries and frozen reads spread over the GPUs. Primary: frozen deaths per life, full vs
+    plain on seeds 9001-9004; no regression of course entries vs the parent.
+  - Codex meter 61-62 of the 80 cap until 11-04 19:11 (the account shows two free full-reset credits - the owner's, untouched).
 
 - **System map (31 Oct, 68586e07):** docs/SYSTEM.md (code map with line numbers, every pay signal and loss, the measured pull,
   priors, compute, lineage) with one figure per section in docs/system/figures/; owner's page https://claude.ai/artifact/SeP1ttpnSqkVVWm3TgSdrM.
+  Stale for the learner since 36f485d2 (the switches above); its numbers describe L3's system, which is L6-run's plain arm.
 
 - **Owner 10-31 evening (D040, corrected by D041):** build on the Q4 system, not a replacement; simpler; every sense on; Terra's priors
   used for the whole game so the complete system keeps improving toward all 120 stars. No long run unless it can plausibly get a star.
