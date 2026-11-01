@@ -17,12 +17,12 @@ p_success: 0.45
 stop: a crash, NaN, a constraint breach or the Codex meter at 78 percent; otherwise 15 live minutes, the end surgery and one frozen read
 arms:
   - name: aim
-    what: the Aim system from q4_pay_learn as the frozen habit, the A0-world4 world model, fresh hands, L9-run's last ring as the starting replay, Terra with targets
+    what: the Aim system from q4_pay_learn as the frozen habit, the A0-world5 no-contrast world model, fresh hands, L9-run's last ring as the starting replay, Terra with targets
 command: |
   export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
-  W=/home/yezus/agent/runs/lab/A0-world4/20261101-093857/world/world.pt
+  W=/home/yezus/agent/runs/lab/A0-world5/20261101-094431/off/world.pt
   R9=/home/yezus/agent/runs/lab/L9-run/20261101-053858/front
-  ~/venvs/gpu/bin/python scripts/aim.py --run $LAB_RUN/aim --envs 32 --minutes 15 --device cuda:2 --gpus 2 --world-device cuda:0 --hands-device cuda:1 --world $W --replay $R9 --seed 23 > $LAB_RUN/aim.log 2>&1
+  ~/venvs/gpu/bin/python scripts/aim.py --run $LAB_RUN/aim --envs 32 --minutes 15 --device cuda:2 --gpus 2 --world-device cuda:0 --hands-device cuda:1 --world $W --replay $R9 --seed 23 --nce off > $LAB_RUN/aim.log 2>&1
   mkdir -p $LAB_RUN/surgery
   ~/venvs/gpu/bin/python scripts/aim_surgery.py --run $LAB_RUN/aim --world0 $W --device cuda:0 --out $LAB_RUN/surgery/end.json > $LAB_RUN/surgery.log 2>&1 &
   s1=$!

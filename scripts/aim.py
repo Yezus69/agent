@@ -565,6 +565,8 @@ def hands_learner(cfg, arrays):
     rng = np.random.default_rng([a.seed, 13])
     save = lambda path: publish({"net": hd.state_dict(), "updates": updates, "opt": opt.state_dict()}, path)
     save(run / "hands_pub.pt")
+    if not (run / "hands_init.pt").exists():
+        save(run / "hands_init.pt")
     t0 = t_pub = t_log = t_keep = time.time()
     last = (updates, ring.t, t0)
     parent = torch.multiprocessing.parent_process()
@@ -831,7 +833,10 @@ def main():
             hist_x = np.concatenate([hist_x[1:], tok_np[None]], 0)
             hist_x[:, np.asarray(first, bool)] = tok_np[np.asarray(first, bool)][None]
             hist_a = np.concatenate([hist_a[1:], prev_pad[None]], 0)
+            restart = np.zeros(n, bool)
             for e in events:
+                if e.get("gameover"):
+                    restart[e["body"]] = True
                 if e["kind"] == "death":
                     acc["death"] += 1
                     r_ = e["a"] + off
@@ -899,6 +904,10 @@ def main():
                 terra.step(t, off)
             if archive is not None:
                 archive.add(t, frames, hp, lives_seen, first)
+            if restart.any():
+                env.restart(restart)
+                for i in np.flatnonzero(restart):
+                    jsonl(run / "events.jsonl", {"kind": "reset", "env": int(i), "tick": int(t), "why": "game over (own sense)"})
             frames = env.step(pads(hp, n))
             telem.add(t, env.telem())
             if frames_cap is not None:
