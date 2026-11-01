@@ -1,4 +1,4 @@
-# State (core, 2026-11-01 00:45): START HERE - this file, then D042 and result rows R303-R305 (and the L6-run verdict when it lands)
+# State (core, 2026-11-01 01:15): START HERE - this file, then D042-D045 and result rows R303-R307
 
 - **11-01 night (D042, the owner: "complete the build in one go and then test it and run brain surgery on it after live runs"):**
   - **The full build** (commit 36f485d2; every part behind a switch that defaults off - with all off it trains bit-identically to
@@ -15,12 +15,11 @@
     foresees hits at AUC 0.84; imagination still only 5.5 percent of the actor; no survival gain yet (deaths 22 vs plain 20, parent 8).
   - **Owner 11-01 ~00:55 (D043): the goal is stars, not survival** - every L6 verdict is Q4's climb toward the King Bob-omb star, with
     the summit, the Chain Chomp's post, coins and stars beside it; deaths only a side line.
-  - **Running: L6-run2** (runs/lab/L6-run2/20261101-005857, launched 00:58, D044 "Yes, restart now"): L6-run (R306, stopped at 25 min)
-    restarted with two corrections - its full arm's self-imitation weight tripled in 12 min because --live-focus replayed the commute's
-    payments and imagination's sense change sat in self-imitation's baseline; now --focus-harm 1 and --sense-adv 1.0. Full vs plain for 3
-    live hours from q4_pay_learn; every 30-min checkpoint read frozen on seed 9001 during training; then surgeries, curve on 9002, finals
-    and the parent on 9001-9004 (compare_final.json, compare_curve.json). Stop rules: runaway, entropy below 1.2, hack meters above 0.3,
-    crash, Codex 78 - checked by scripts/l6_watchdog.py.
+  - **Nothing running (11-01 ~01:15).** L6-run2 (D044 restart with --focus-harm 1 and --sense-adv 1.0) was stopped by the owner after
+    10 live minutes (D045, R307): its corrections held self-imitation at 0.17 where L6-run's climbed to 0.31, but no 3-hour run of this
+    system can reach a star (odds under 5 percent) while the pay rule pays mostly for the commute. **Waiting for the owner's next
+    instruction before any new run.** Proposed next: test offline, on stored play, a pay rule whose records do not fully reset at each
+    6-minute restart (pay where the agent has not yet succeeded - the post, the mountain), then a long run with it and --judge-zoom.
   - Codex meter 61-62 of the 80 cap until 11-04 19:11 (the account shows two free full-reset credits - the owner's, untouched).
 
 - **System map (31 Oct, 68586e07):** docs/SYSTEM.md (code map with line numbers, every pay signal and loss, the measured pull,
