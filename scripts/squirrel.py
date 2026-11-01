@@ -32,7 +32,7 @@ from couch.agent.judge import (
     rubric_prompt,
     sheet,
 )
-from couch.agent.squirrel import NB, SCENE_C, STICK, Judged, Pain, Stores, load, onehot, policy
+from couch.agent.squirrel import NB, NSC, SCENE_C, STICK, Judged, Pain, Stores, load, onehot, policy
 
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
 LIVES = "/home/yezus/agent/runs/lab/Q2-C0b-lives/20261025-222753/lives_head.pt"
@@ -161,10 +161,39 @@ class Frames:
             th.join()
 
 
+class Scalars:
+    def __init__(self, n, period):
+        self.n, self.period = n, float(period)
+        self.health, self.lives, self.t_restart, self.life0 = np.full(n, -1.0), np.full(n, -1.0), np.zeros(n), np.full(n, -1)
+
+    def step(self, t, first, dark, sensed, lives, counters, prog):
+        first, dark = np.asarray(first, bool), np.asarray(dark, bool)
+        self.t_restart[first] = t
+        start = np.where(first, t, prog.start) if prog is not None else self.t_restart
+        new = first | (start != self.life0)
+        self.health[new], self.life0 = -1.0, np.asarray(start).copy()
+        if sensed is not None:
+            s = np.asarray(sensed, float)
+            self.health = np.where((s >= 0) & ~dark, s, self.health)
+        lv = np.asarray(lives, float)
+        self.lives = np.where((lv >= 0) & ~dark, lv, self.lives)
+        sc = np.zeros((self.n, NSC), np.float32)
+        sc[:, 0], sc[:, 1] = np.clip(self.health, 0, 8) / 8.0, self.health >= 0
+        sc[:, 2], sc[:, 3] = np.clip(self.lives, 0, 8) / 8.0, self.lives >= 0
+        if counters is not None:
+            sc[:, 4], sc[:, 5] = np.clip(counters.coin_ref, 0, 100) / 100.0, np.clip(counters.star_ref, 0, 120) / 120.0
+        if prog is not None:
+            gap = np.nan_to_num(prog.lv - prog.ref) if prog.records else np.zeros(self.n)
+            sc[:, 6], sc[:, 7] = np.clip(gap, -5, 5) / 5.0, np.clip(np.nan_to_num(prog.lv), -10, 10) / 10.0
+        sc[:, 8] = np.clip(t - self.t_restart, 0, self.period) / self.period
+        sc[:, 9] = np.clip(t - np.asarray(start), 0, self.period) / self.period
+        return sc
+
+
 class Progress:
     def __init__(self, run, agent, n, note=0.1, alpha=0.9, theta=0.5, median=0, cost=0.0, records=False):
         self.run, self.ag, self.n, self.note, self.alpha, self.theta, self.median, self.cost, self.records = Path(run), agent, n, note, alpha, theta, median, cost, bool(records)
-        self.sm, self.ref = np.full(n, np.nan, np.float32), np.full(n, np.nan, np.float32)
+        self.sm, self.ref, self.lv = np.full(n, np.nan, np.float32), np.full(n, np.nan, np.float32), np.full(n, np.nan, np.float32)
         self.ring, self.pos = np.full((max(median, 1), n), np.nan, np.float32), np.zeros(n, int)
         self.life, self.start, self.lid = np.zeros(n, np.float32), np.zeros(n, int), np.zeros(n, int)
         self.began, self.spans = {(i, 0): "restart" for i in range(n)}, {}
@@ -189,7 +218,7 @@ class Progress:
         self.acc["life_paid_max"] = max(self.acc["life_paid_max"], float(self.life[i]))
         keep = self.records and why == "death"
         self.spans[(int(i), int(self.lid[i]))] = (int(self.start[i]), int(t))
-        self.life[i], self.sm[i], self.start[i] = 0.0, np.nan, t
+        self.life[i], self.sm[i], self.start[i], self.lv[i] = 0.0, np.nan, t, np.nan
         self.ref[i] = self.ref[i] if keep else np.nan
         self.ring[:, i], self.pos[i] = np.nan, 0
         self.lid[i] += 1
@@ -218,6 +247,7 @@ class Progress:
             self.pos[on] += 1
             lv = np.where(self.pos >= self.median, np.median(self.ring, 0), np.nan).astype(np.float32)
         ok = lit & np.isfinite(lv)
+        self.lv = np.where(ok, lv, self.lv).astype(np.float32)
         self.ref = np.where(ok & np.isnan(self.ref), lv, self.ref).astype(np.float32)
         gap = lv - self.ref
         d = np.where(ok & ((gap >= self.theta) if self.records else (np.abs(gap) >= self.theta)), gap, 0.0).astype(np.float32)
@@ -242,7 +272,7 @@ class Progress:
         if self.old is not None:
             shift = np.nan_to_num(self.ag.progress(self.lastf).cpu().numpy() - self.old)
             self.sm, self.ref, self.old = (self.sm + shift).astype(np.float32), (self.ref + shift).astype(np.float32), None
-            self.ring = (self.ring + shift).astype(np.float32)
+            self.ring, self.lv = (self.ring + shift).astype(np.float32), (self.lv + shift).astype(np.float32)
 
     def report(self):
         out, self.acc = {k: round(v, 4) if isinstance(v, float) else v for k, v in self.acc.items()}, self.fresh()
@@ -604,17 +634,22 @@ class Thinker:
                     if self.top:
                         idx |= set([int(j) for j in np.argsort([-v for _, v in ks], kind="stable") if int(j) not in idx][:self.top])
                     anc = [ks[q] for q in sorted(idx)]
-                    wins = [rp.window(k + p["row_off"], p["body"]) for k, _ in anc]
+                    wins = [rp.window(k + p["row_off"], p["body"], state=True) for k, _ in anc]
                     anc, wins = [x for x, w in zip(anc, wins, strict=True) if w is not None], [w for w in wins if w is not None]
                     prs = review_pairs([k for k, _ in anc], [v for _, v in anc], self.margin, self.per, self.rng)
                     kept = len(prs)
                     if prs:
                         fs = np.stack([w[2] for w in wins])
-                        fs[:, 0] = True
+                        zs0 = np.stack([w[4] for w in wins])
+                        if self.ag.burn_in:
+                            fs[:, 0] |= (zs0 < 0).any(-1)
+                        else:
+                            fs[:, 0] = True
                         ia, ib, yy = (np.array(c) for c in zip(*prs, strict=True))
                         tmp = self.run / "judged" / f"t{self.chunk:04d}.npz"
                         np.savez(tmp, xs=np.stack([w[0] for w in wins]), **{"as": np.stack([w[1] for w in wins])}, fs=fs, ia=ia, ib=ib, y=yy.astype(np.float32),
-                                 ts=np.array([k for k, _ in anc], np.int64), rs=np.array([v for _, v in anc], np.float32))
+                                 ts=np.array([k for k, _ in anc], np.int64), rs=np.array([v for _, v in anc], np.float32),
+                                 hs0=np.stack([w[3] for w in wins]), zs0=zs0, scs=np.stack([w[5] for w in wins]))
                         os.replace(tmp, self.run / "judged" / f"c{self.chunk:04d}.npz")
                         self.chunk += 1
                         self.stats["kept"] += kept
@@ -769,6 +804,11 @@ def wire(agent, a, run):
         agent.signed = float(a.signed)
     if getattr(a, "kl_actor", None) is not None:
         agent.kl_actor = float(a.kl_actor)
+    for k, cast in (("use_sc", bool), ("wm_senses", bool), ("ps_wm", float), ("pain_im", float), ("cont_im", bool), ("burn_in", int), ("live_focus", float)):
+        if getattr(a, k, None) is not None:
+            setattr(agent, k, cast(getattr(a, k)))
+    if getattr(a, "progress", 0):
+        agent.pay_cfg = {"alpha": a.ps_alpha, "theta": a.ps_theta, "median": a.ps_median, "records": a.pay == "records", "cost": a.death_cost, "period": round(a.restart_every * 600)}
     if agent.replay is not None:
         agent.replay.pain_returns = not agent.pain_out
     if agent.pawr and not (a.pay == "records" and a.death_cost > 0 and not a.shuffle and 1 <= agent.pawr_k <= agent.T - 10):
@@ -799,7 +839,8 @@ def learner(cfg, src, arrays):
         agent.stores.start(a.seed, agent.T, workers=12)
     rng = np.random.default_rng(54321)
     agent.ps_delta, agent.imag_ps = a.ps_huber, a.imag_ps
-    judged, ps = (Judged(run / "judged", shuffle=bool(a.judged_shuffle), seed=a.seed, cap=a.judged_cap, tau=a.ps_tau, front=a.judged_front, share=a.judged_share) if a.progress else None), {}
+    judged, ps = (Judged(run / "judged", shuffle=bool(a.judged_shuffle), seed=a.seed, cap=a.judged_cap, tau=a.ps_tau, front=a.judged_front, share=a.judged_share, deter=agent.rssm.deter)
+                  if a.progress else None), {}
     if judged is not None and a.judged_front:
         judged.frontier()
     publish(agent, run)
@@ -810,9 +851,12 @@ def learner(cfg, src, arrays):
         if not agent.due():
             time.sleep(0.01)
             continue
-        agent.train_step(log=agent.updates % 25 == 0)
+        jd = judged if judged is not None and agent.ps_wm > 0 and len(judged) and (agent.online + 1) % a.ps_every == 0 else None
+        agent.train_step(log=agent.updates % 25 == 0, judged=jd)
         agent.online += 1
-        if judged is not None and len(judged) and agent.online % a.ps_every == 0:
+        if jd is not None:
+            ps = dict(agent.ps_last)
+        elif judged is not None and len(judged) and agent.online % a.ps_every == 0:
             ps = agent.ps_step(judged)
         now = time.time()
         if judged is not None and now - t_jr >= 30:
@@ -881,7 +925,7 @@ def offline(agent, run, updates, log_every=200, every=2000, keep=False):
 
 
 def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None, marks=(), log_every=60.0, rt=False, keep_min=0.0, pub=None, capture=None, progress=None, thinker=None,
-         trace_min=0.25, pain=None, counters=None, coin_pay=0.1, star_pay=20.0, novelty=None, novelty_pay=0.0):
+         trace_min=0.25, pain=None, counters=None, coin_pay=0.1, star_pay=20.0, novelty=None, novelty_pay=0.0, scalars=None, death_at="b"):
     run = Path(run)
     t = agent.steps
     off = (agent.replay.t - agent.steps) if agent.learn else 0
@@ -904,7 +948,7 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
             if novelty is not None and e["kind"] == "death":
                 novelty.reset(int(e["body"]))
             if progress is not None:
-                v = progress.death(e["b"] + off, e["body"], t) if e["kind"] == "death" else 0.0
+                v = progress.death(e[death_at] + off, e["body"], t) if e["kind"] == "death" else 0.0
             elif v and agent.learn:
                 ok = agent.replay.reward(e["b"] + off, e["body"], v)
                 acc["written" if ok else "late"] += 1
@@ -912,7 +956,9 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
                     trace.event(e, e["b"] + off, v)
             with open(run / "events.jsonl", "a") as fh:
                 fh.write(json.dumps({"kind": "fade", "tick": int(t), "reward": v} | {k: (v_ if not isinstance(v_, np.generic) else v_.item()) for k, v_ in e.items()}) + "\n")
-        row = agent.observe(tok, np.zeros(n, np.float32), first)
+        sensed = agent.read_health(tok) if scalars is not None and bool(agent.health_ok) else None
+        sc = scalars.step(t, first, dark, sensed, lives, counters, progress) if scalars is not None else None
+        row = agent.observe(tok, np.zeros(n, np.float32), first, sc=sc, sensed=sensed)
         if pain is not None:
             pain.step(row, first, dark, t)
         if novelty is not None and senses.emb is not None:
@@ -1122,6 +1168,14 @@ def main():
     ap.add_argument("--kl-actor", type=float, default=None, help="weight of KL(slow actor || actor) on real decisions, the slow actor an EMA (0.99 per update) of the actor - a trust region that keeps the signed update from running away; default: the checkpoint's, else 0")
     ap.add_argument("--learn-keep", type=int, default=None, help="1: a learned keep-pressing head decides each tick whether to hold the previous pad (replacing the fixed --stick hold); its choices are credited by self-imitation and the decision credit (default: the checkpoint's, else 0)")
     ap.add_argument("--pain-out", type=int, default=None, help="1: sensed pain stays out of the stored rewards (critic, reward head, self-imitation) and is read only by the decision credit and the danger head (default: the checkpoint's, else 0)")
+    ap.add_argument("--use-sc", type=int, default=None, help="1: the agent's own sensed scalars (health, lives, coins, stars, progress level and its gap to the session record, time since restart and since the life began) enter the world model with every frame and are rebuilt from its state (default: the checkpoint's, else 0)")
+    ap.add_argument("--wm-senses", type=int, default=None, help="1: pain, death, 3-s danger (pain plus deaths) and the scalars are predicted from the world model's state with gradient into it, so its state keeps what hurts and kills (default: the checkpoint's, else 0)")
+    ap.add_argument("--ps-wm", type=float, default=None, help="weight of the progress sense's loss inside the world model's loss, so the thinker's ratings shape the state (0 = the sense reads a detached state; default: the checkpoint's, else 0)")
+    ap.add_argument("--pain-im", type=float, default=None, help="weight of the predicted pain in imagined rewards (default: the checkpoint's, else 0)")
+    ap.add_argument("--cont-im", type=int, default=None, help="1: imagined returns stop at predicted deaths (default: the checkpoint's, else 0)")
+    ap.add_argument("--burn-in", type=int, default=None, help="ticks: training windows start from the player's stored memory state and run this many ticks without gradient first, so memory older than a window is learned and used (0 = windows start from zero memory; default: the checkpoint's, else 0)")
+    ap.add_argument("--live-focus", type=float, default=None, help="share of live-replay windows centred on sensed events (deaths, pain, payments, coins) (default: the checkpoint's, else 0)")
+    ap.add_argument("--death-at", default="b", choices=("a", "b"), help="a: a sensed death is booked at the fade's first dark frame instead of when the screen comes back, nearer the acts that caused it")
     a = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     torch.backends.cudnn.benchmark = True
@@ -1170,7 +1224,7 @@ def main():
             open(run / "repay.json", "w").write(json.dumps(rep))
         if a.ps_pre and src != str(own):
             agent.ps_delta = a.ps_huber
-            jp = Judged(jd, shuffle=bool(a.judged_shuffle), seed=a.seed, cap=a.judged_cap, tau=a.ps_tau, front=a.judged_front, share=a.judged_share)
+            jp = Judged(jd, shuffle=bool(a.judged_shuffle), seed=a.seed, cap=a.judged_cap, tau=a.ps_tau, front=a.judged_front, share=a.judged_share, deter=agent.rssm.deter)
             if a.judged_front:
                 jp.frontier()
                 print(json.dumps({"reserve": [jp.seen[i] for i in jp.reserve], "scores": [round(jp.score[i], 3) for i in jp.reserve]}), flush=True)
@@ -1179,6 +1233,12 @@ def main():
             agent.save(run / "ps0.pt")
             src = str(run / "ps0.pt")
         prog = Progress(run, agent, a.envs, note=a.note, alpha=a.ps_alpha, theta=a.ps_theta, median=a.ps_median, cost=a.death_cost, records=a.pay == "records")
+    scal = None
+    if agent.use_sc:
+        pc = agent.pay_cfg or {}
+        if prog is None and pc:
+            prog = Progress(run, agent, a.envs, alpha=pc["alpha"], theta=pc["theta"], median=pc["median"], cost=pc["cost"], records=pc["records"])
+        scal = Scalars(a.envs, pc.get("period", round(a.restart_every * 600)))
     json.dump(vars(a) | {"source": src, "params": sum(p.numel() for p in agent.parameters()), "steps0": agent.steps, "updates0": agent.updates}, open(run / "config.json", "a"), indent=1)
     if not a.frozen and not split and (a.offline or a.old > 0):
         agent.stores = Stores(stores_of(a), Path(a.labels or run.parent / "labels"), log=lambda s: (print(s, flush=True), open(run / "stores.jsonl", "a").write(s + "\n")), focus=a.focus,
@@ -1252,7 +1312,8 @@ def main():
                 thinker = Thinker(run, agent, a.envs, a.judge_every, a.judge_pairs, s2, prompt(brief, a.judge_star, 3), seed=a.seed, prog=prog)
         pain = Hurt(agent, a.envs, a.pain * a.death_cost / agent.health.units, run) if a.pain else None
         t = loop(env, agent, Senses(a.envs, dev, a.reader, a.place if (a.novelty_pay > 0 and not a.frozen) else ""), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt), keep_min=a.keep_min, log_every=a.log_every, pub=pub, capture=capture,
-                 progress=prog, thinker=thinker, pain=pain, counters=counters, coin_pay=a.coin_pay, star_pay=a.star_pay, novelty=novelty, novelty_pay=a.novelty_pay)
+                 progress=prog, thinker=thinker, pain=pain, counters=counters, coin_pay=a.coin_pay, star_pay=a.star_pay, novelty=novelty, novelty_pay=a.novelty_pay, scalars=scal,
+                 death_at=a.death_at)
         if novelty is not None:
             torch.save(novelty.state(), run / "novelty.pt")
     finally:

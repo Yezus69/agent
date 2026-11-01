@@ -250,7 +250,7 @@ def test_exact_returns_live_equal_offline_and_stop_at_a_restart():
     ok = np.isfinite(G)
     assert np.abs(rp.G[:R][ok] - G[ok]).max() < 1e-4
     assert G[299, 2] == -1.0 and G[200, 2] < 0 and G[310, 2] > 0 and rp.dead[300, 2] and not rp.dead[301, 2]
-    x, a, rr, ff, GG, hh, _, _ = rp.sample(rng, 64, 32)
+    x, a, rr, ff, GG, hh, _, _ = rp.sample(rng, 64, 32)[:8]
     assert np.isnan(GG).any() and np.isfinite(GG).any()
 
 
@@ -313,16 +313,16 @@ def test_positive_events_replay_their_approach_and_deaths_stay_local():
         rp.add(np.zeros((2, *GRID, K), np.int8), np.zeros((2, 1 + NB), np.uint8), np.zeros(2, np.float32), np.array([t == 0] * 2))
     rp.reward(2000, 0, 1.0)
     rng = np.random.default_rng(0)
-    x, a, r, f, G, h, _, _ = rp.sample(rng, 512, 64, focus=1.0, back=sq.BACK)
+    x, a, r, f, G, h, _, _ = rp.sample(rng, 512, 64, focus=1.0, back=sq.BACK)[:8]
     hit = (r != 0).any(1).mean()
     assert 0.45 < hit < 0.65, hit
-    x, a, r, f, G, h, _, _ = rp.sample(rng, 64, 64, focus=1.0, back=sq.BACK, blind=True)
+    x, a, r, f, G, h, _, _ = rp.sample(rng, 64, 64, focus=1.0, back=sq.BACK, blind=True)[:8]
     assert (r != 0).any(1).mean() < 0.1
     rp2 = Replay(4000 * 2, 2)
     for t in range(3500):
         rp2.add(np.zeros((2, *GRID, K), np.int8), np.zeros((2, 1 + NB), np.uint8), np.zeros(2, np.float32), np.array([t == 0] * 2))
     rp2.reward(2000, 1, -1.0)
-    x, a, r, f, G, h, _, _ = rp2.sample(rng, 64, 64, focus=1.0, back=sq.BACK)
+    x, a, r, f, G, h, _, _ = rp2.sample(rng, 64, 64, focus=1.0, back=sq.BACK)[:8]
     assert (r != 0).any(1).all()
 
 
@@ -384,9 +384,9 @@ def test_live_replay_focus_replays_own_events_and_the_twin_does_not():
         rp.add(np.zeros((4, *GRID, K), np.int8), np.zeros((4, 1 + NB), np.uint8), np.zeros(4, np.float32), np.array([t == 0] * 4))
     rp.reward(1500, 2, 1.0)
     rng = np.random.default_rng(0)
-    x, a, r, f, G, h, _, _ = rp.sample(rng, 64, 64, focus=1.0)
+    x, a, r, f, G, h, _, _ = rp.sample(rng, 64, 64, focus=1.0)[:8]
     assert (r != 0).any(1).all()
-    x, a, r, f, G, h, _, _ = rp.sample(rng, 64, 64, focus=1.0, blind=True)
+    x, a, r, f, G, h, _, _ = rp.sample(rng, 64, 64, focus=1.0, blind=True)[:8]
     assert (r != 0).any(1).mean() < 0.1
 
 
@@ -526,7 +526,7 @@ def test_whole_life_reviews_judge_only_ended_lives_and_label_pairs_inside_one_li
             ta, tb = tick[z["ia"]], tick[z["ib"]]
             assert ((z["y"] == 1.0) == (ta > tb)).all() and (z["y"] != 0.5).all() and (np.abs(ta - tb) >= 50).all()
     jd = sq.Judged(run / "judged")
-    xa, aa, fa, xb, ab, fb, y, t = jd.sample(np.random.default_rng(0), 32)
+    xa, aa, fa, xb, ab, fb, y, t = jd.sample(np.random.default_rng(0), 32)[:8]
     assert np.isnan(t).all()
     ta = xa[:, -1, 0, 0, 1].astype(int) * 100 + xa[:, -1, 0, 0, 0]
     tb = xb[:, -1, 0, 0, 1].astype(int) * 100 + xb[:, -1, 0, 0, 0]
@@ -544,7 +544,7 @@ def test_judged_pool_mixes_pair_and_review_chunks_shuffles_inside_each_and_caps_
                  y=np.array([0.0, 0.0, 1.0, 0.5], np.float32))
     jd = sq.Judged(tmp_path, cap=2)
     assert jd.parts[1] is None and jd.parts[2] is not None and len(jd) + len(jd.val) == 12
-    xa, aa, fa, xb, ab, fb, y, t = jd.sample(np.random.default_rng(1), 64)
+    xa, aa, fa, xb, ab, fb, y, t = jd.sample(np.random.default_rng(1), 64)[:8]
     va, vb = xa[:, 0, 0, 0, 0].astype(int), xb[:, 0, 0, 0, 0].astype(int)
     old = va == 1
     assert (vb[old] == 2).all() and not ((va >= 10) & (va < 20)).any()
@@ -617,7 +617,7 @@ def test_reviews_store_anchor_ticks_and_ratings_and_soft_pairs_follow_them(tmp_p
             d = z["rs"][z["ia"]] - z["rs"][z["ib"]]
             assert ((z["y"] == 1.0) == (d > 5.0)).all()
     jd = sq.Judged(run / "judged", tau=5.0)
-    xa, aa, fa, xb, ab, fb, y, t = jd.sample(np.random.default_rng(0), 256)
+    xa, aa, fa, xb, ab, fb, y, t = jd.sample(np.random.default_rng(0), 256)[:8]
     assert np.allclose(y, 1 / (1 + np.exp(-t)), atol=1e-5)
     ta = xa[:, -1, 0, 0, 1].astype(int) * 100 + xa[:, -1, 0, 0, 0]
     tb = xb[:, -1, 0, 0, 1].astype(int) * 100 + xb[:, -1, 0, 0, 0]
@@ -1019,3 +1019,258 @@ def test_zoom_rerates_the_biggest_rise_at_three_frames_a_second_inside_the_life(
     assert zc
     with np.load(zc[0]) as z:
         assert (np.diff(z["ts"]) % 3 == 0).all() and z["ts"].min() >= zs[0]["born"] and z["ts"].max() <= zs[0]["end"]
+
+
+def _full(n=2, cap=4000, seed=3):
+    ag = Squirrel(n, DEV, seed=seed, cap=cap, batch=4, seq=64, warm=10 ** 9)
+    ag.use_sc, ag.wm_senses, ag.ps_wm, ag.pain_im, ag.cont_im, ag.burn_in, ag.live_focus = True, True, 1.0, 1.0, True, 16, 0.25
+    ag.beta, ag.goal_p = 0.0, 0.0
+    return ag
+
+
+def _play(ag, ticks, n=2, life_at=()):
+    rng = np.random.default_rng(1)
+    hs = []
+    for t in range(ticks):
+        first = np.array([t == 0 or t in life_at] * n)
+        sc = np.full((n, sq.NSC), (t % 7) / 7.0, np.float32)
+        ag.observe(rng.integers(-40, 40, (n, *GRID, K), dtype=np.int8), np.zeros(n, np.float32), first, sc=sc)
+        hs.append(ag.h.float().cpu().numpy().copy())
+        ag.act()
+    return np.stack(hs)
+
+
+def test_the_player_writes_its_memory_and_senses_into_each_replay_row():
+    ag = _full()
+    hs = _play(ag, 50)
+    rp = ag.replay
+    assert rp.hk[:50].all() and not rp.hk[50:].any()
+    assert np.abs(rp.hs[:50].astype(np.float32) - hs).max() < 2e-3
+    zi = ag.z.reshape(ag.n, 32, 32).argmax(-1).cpu().numpy()
+    assert (rp.zs[49] == zi).all()
+    assert np.abs(rp.sc[13].astype(np.float32) - (13 % 7) / 7.0).max() < 1e-3
+
+
+def test_training_windows_start_from_the_stored_memory_unless_a_life_starts_there():
+    ag = _full()
+    _play(ag, 200, life_at=(120,))
+    rp = ag.replay
+    h0, z0 = rp.start(np.array([100, 0, 120]), np.array([0, 1, 0]))
+    assert (z0[0] >= 0).all() and np.abs(h0[0].astype(np.float32) - rp.hs[99, 0].astype(np.float32)).max() == 0
+    assert (z0[1] < 0).all() and (h0[1] == 0).all()
+    x, a, f = (torch.as_tensor(v[[100, 120], [0, 0]][:, None].repeat(1, 1) if False else v) for v in (rp.x, rp.a, rp.f))
+    rows = np.arange(100, 132)
+    X = torch.as_tensor(rp.x[rows, 0][None], device=ag.dev)
+    A = sq.onehot(torch.as_tensor(rp.a[rows, 0][None], device=ag.dev))
+    Fl = torch.as_tensor(rp.f[rows, 0][None], device=ag.dev)
+    with torch.no_grad():
+        torch.manual_seed(0)
+        hs_stored = ag.observe_seq(X, A, Fl, h0[:1], z0[:1])[0]
+        torch.manual_seed(0)
+        hs_zero = ag.observe_seq(X, A, Fl)[0]
+    assert (hs_stored[0, 0] - hs_zero[0, 0]).abs().max() > 1e-3
+    rows = np.arange(120, 152)
+    X, A, Fl = torch.as_tensor(rp.x[rows, 0][None], device=ag.dev), sq.onehot(torch.as_tensor(rp.a[rows, 0][None], device=ag.dev)), torch.as_tensor(rp.f[rows, 0][None], device=ag.dev)
+    h2, z2 = rp.start(np.array([120]), np.array([0]))
+    with torch.no_grad():
+        torch.manual_seed(0)
+        a1 = ag.observe_seq(X, A, Fl, h2, z2)[0]
+        torch.manual_seed(0)
+        a2 = ag.observe_seq(X, A, Fl)[0]
+    assert Fl[0, 0] and (a1 - a2).abs().max() == 0
+
+
+def test_burn_in_trains_on_the_rows_after_it_and_logs_stored_starts():
+    ag = _full()
+    _play(ag, 400)
+    b = ag.replay.sample(np.random.default_rng(0), 4, ag.T + ag.burn_in)
+    assert b[0].shape[1] == 80 and len(b) == 11 and (b[10] >= 0).all()
+    o = ag.unpack(b)
+    assert o["burn"] == 16 and o["x"].shape[1] == 64 and o["r"].shape[1] == 64 and o["did"].shape[1] == 63 and o["sc"].shape[1] == 64
+    st = ag.train_step(b, log=True)
+    assert st["burn"] == 16 and st["stored_starts"] == 1.0 and all(np.isfinite(st[k]) for k in ("wm_pain_h", "wm_cont_h", "wm_sc"))
+
+
+def test_every_sense_reaches_the_world_model_state():
+    ag = _full()
+    B, T = 2, 64
+    x = torch.as_tensor(np.random.default_rng(0).integers(-40, 40, (B, T, *GRID, K), dtype=np.int8), device=ag.dev)
+    a = sq.onehot(torch.zeros(B, T, 8, dtype=torch.long, device=ag.dev))
+    f = torch.zeros(B, T, dtype=torch.bool, device=ag.dev)
+    dead = torch.zeros(B, T, dtype=torch.bool, device=ag.dev)
+    dead[0, 50] = True
+    pcol = torch.zeros(B, T, device=ag.dev)
+    pcol[1, 40] = -0.25
+    sc = torch.rand(B, T, sq.NSC, device=ag.dev)
+    for m in (ag.pain_h, ag.cont_h, ag.danger):
+        torch.nn.init.normal_(m[-1].weight, 0, 0.1)
+    h, z, _, _ = ag.observe_seq(x, a, f, sc=sc)
+    terms = ag.sense_terms(torch.cat([h, z], -1), f, dead, pcol, sc)
+    assert set(terms) == {"sc", "pain_h", "cont_h", "danger"}
+    for k, v in terms.items():
+        g = torch.autograd.grad(v, list(ag.rssm.parameters()), allow_unused=True, retain_graph=True)
+        assert sum(float(x_.norm()) for x_ in g if x_ is not None) > 0, k
+    g = torch.autograd.grad(terms["sc"], [ag.sc_in.weight], retain_graph=True)[0]
+    assert float(g.norm()) > 0
+
+
+def test_danger_target_charges_pain_and_death_ahead_stops_at_death_and_restarts():
+    ag = _full()
+    B, T = 3, 64
+    f = torch.zeros(B, T, dtype=torch.bool, device=ag.dev)
+    dead = torch.zeros(B, T, dtype=torch.bool, device=ag.dev)
+    pcol = torch.zeros(B, T, device=ag.dev)
+    pcol[0, 25] = -0.25
+    dead[1, 20] = True
+    pcol[1, 22] = -0.5
+    f[2, 15] = True
+    pcol[2, 16] = -0.25
+    y, mask = ag.harm_targets(f, dead, pcol, K=30)
+    assert y.shape == (B, 34) and not mask[:, :sq.BURN].any() and mask[:, sq.BURN:].all()
+    assert abs(float(y[0, 24]) + 0.25) < 1e-5 and abs(float(y[0, 10]) + 0.25 * sq.GAMMA ** 14) < 1e-5 and float(y[0, 25]) == 0.0
+    assert abs(float(y[1, 19]) + 1.0) < 1e-5 and float(y[1, 20]) < 0 and abs(float(y[1, 10]) + sq.GAMMA ** 9) < 1e-5
+    assert float(y[2, 10]) == 0.0 and abs(float(y[2, 15]) + 0.25) < 1e-5
+
+
+def test_imagination_feels_predicted_pain_and_stops_at_predicted_death():
+    v = torch.tensor([[1.0], [1.0], [1.0], [1.0]])
+    r = torch.zeros(3, 1)
+    full = sq.lambda_return(r, v, 0.9, 0.95)
+    cut = sq.lambda_return(r, v, 0.9, 0.95, torch.tensor([[1.0], [0.0], [1.0]]))
+    assert float(cut[1]) == 0.0 and float(cut[0]) < float(full[0]) and float(cut[2]) == float(full[2])
+    ag = _full()
+    torch.nn.init.zeros_(ag.pain_h[-1].weight)
+    with torch.no_grad():
+        ag.pain_h[-1].bias.zero_()
+        ag.pain_h[-1].bias[100] = 30.0
+    f0 = torch.randn(8, ag.feat, device=ag.dev)
+    g, m = torch.zeros_like(f0), torch.zeros(8, device=ag.dev)
+    torch.manual_seed(0)
+    st = ag.ac_step(f0, g, m)
+    assert st["r_pain_imag"] < -0.01 and st["cont_imag_mean"] <= 1.0
+    ag.pain_im = 0.0
+    torch.manual_seed(0)
+    assert ag.ac_step(f0, g, m)["r_pain_imag"] == 0.0
+
+
+def test_joint_progress_sense_moves_the_world_model_only_when_asked():
+    ag = _full()
+    rng = np.random.default_rng(0)
+    n = 6
+    jb = (rng.integers(-40, 40, (n, 32, *GRID, K), dtype=np.int8), np.zeros((n, 32, 8), np.uint8), np.zeros((n, 32), bool),
+          rng.integers(-40, 40, (n, 32, *GRID, K), dtype=np.int8), np.zeros((n, 32, 8), np.uint8), np.zeros((n, 32), bool), np.ones(n, np.float32), np.full(n, 2.0, np.float32))
+    jb[2][:, 0] = True
+    jb[5][:, 0] = True
+    for grad, want in ((True, True), (False, False)):
+        loss, _ = ag.ps_terms(jb, grad=grad)
+        g = torch.autograd.grad(loss, list(ag.rssm.parameters()), allow_unused=True)
+        assert (sum(float(x.norm()) for x in g if x is not None) > 0) == want
+
+
+def test_scalars_keep_the_last_reading_within_a_life_and_reset_at_its_start(tmp_path):
+    import squirrel as drv
+
+    class P:
+        records = True
+
+        def __init__(self):
+            self.start, self.lv, self.ref = np.zeros(2, int), np.array([1.0, np.nan]), np.array([0.5, np.nan])
+
+    class C:
+        coin_ref, star_ref = np.array([7, -1]), np.array([3, -1])
+    s, p = drv.Scalars(2, 3600), P()
+    sc = s.step(10, np.zeros(2, bool), np.zeros(2, bool), np.array([6, -1]), np.array([4, -1]), C(), p)
+    assert abs(sc[0, 0] - 6 / 8) < 1e-6 and sc[0, 1] == 1 and sc[1, 1] == 0 and abs(sc[0, 2] - 0.5) < 1e-6 and sc[1, 3] == 0
+    assert abs(sc[0, 4] - 0.07) < 1e-6 and abs(sc[0, 5] - 3 / 120) < 1e-6 and sc[1, 4] == 0 and abs(sc[0, 6] - 0.1) < 1e-6 and sc[1, 6] == 0
+    assert abs(sc[0, 8] - 10 / 3600) < 1e-6 and abs(sc[0, 9] - 10 / 3600) < 1e-6
+    sc = s.step(11, np.zeros(2, bool), np.array([True, False]), np.array([2, -1]), np.array([-1, -1]), C(), p)
+    assert abs(sc[0, 0] - 6 / 8) < 1e-6 and abs(sc[0, 2] - 0.5) < 1e-6
+    p.start = np.array([12, 0])
+    sc = s.step(12, np.zeros(2, bool), np.zeros(2, bool), np.array([-1, -1]), np.array([3, -1]), C(), p)
+    assert sc[0, 1] == 0 and sc[0, 9] == 0 and abs(sc[0, 8] - 12 / 3600) < 1e-6
+    sc = s.step(13, np.array([True, False]), np.zeros(2, bool), np.array([8, -1]), np.array([4, -1]), C(), p)
+    assert sc[0, 8] == 0 and sc[0, 9] == 0 and sc[0, 1] == 1
+
+
+def test_live_loop_feeds_scalars_books_deaths_at_the_fade_start_and_frozen_reads_rebuild_them(tmp_path):
+    import squirrel as drv
+    for at, row in (("a", 190), ("b", 196)):
+        ag = _full(n=3)
+        run = tmp_path / f"run_{at}"
+        run.mkdir()
+        prog = drv.Progress(run, ag, 3, note=0.0, alpha=0.0, theta=0.0, median=5, cost=1.0, records=True)
+        drv.loop(FakeEnv(3, 0), ag, EventSenses(3), run, 3, lambda t, w: t >= 240, telem=drv.Telem(run), log_every=1e9, progress=prog, scalars=drv.Scalars(3, 3600), death_at=at)
+        assert ag.replay.dead[row, 1] and ag.replay.dead[:240, 1].sum() == 1
+        assert ag.replay.hk[:240].all() and np.abs(ag.replay.sc[200, 0, 8] - 200 / 3600) < 1e-3 and np.isfinite(ag.replay.sc[:240].astype(np.float32)).all()
+    ag.pay_cfg = {"alpha": 0.0, "theta": 0.0, "median": 5, "records": True, "cost": 1.0, "period": 3600}
+    ag.save(tmp_path / "full.pt")
+    fz = sq.load(str(tmp_path / "full.pt"), 3, DEV, learn=False)
+    assert fz.use_sc and fz.burn_in == 16 and fz.wm_senses and fz.pay_cfg["median"] == 5
+    seen = []
+    orig = fz.observe
+    fz.observe = lambda x, r, first, sc=None, sensed=None: (seen.append(sc), orig(x, r, first, sc=sc, sensed=sensed))[1]
+    pc = fz.pay_cfg
+    shadow = drv.Progress(tmp_path, fz, 3, alpha=pc["alpha"], theta=pc["theta"], median=pc["median"], cost=pc["cost"], records=pc["records"])
+    t0 = fz.steps
+    drv.loop(FakeEnv(3, 0), fz, EventSenses(3), tmp_path, 3, lambda t, w: t >= t0 + 60, log_every=1e9, progress=shadow, scalars=drv.Scalars(3, pc["period"]))
+    assert all(s is not None for s in seen) and abs(seen[40][0, 8] - 40 / 3600) < 1e-6 and np.isfinite(seen[40][:, 7]).all() and (np.abs(np.stack(seen)[10:, :, 7]) > 0).any()
+
+
+def test_old_checkpoints_load_their_optimizers_beside_the_new_sense_heads(tmp_path):
+    old = Squirrel(4, DEV, seed=1, cap=400)
+    st = old.state()
+    st["model"] = {k: v for k, v in old.state_dict().items() if not k.startswith(("sc_in.", "sc_dec.", "pain_h.", "cont_h."))}
+    st["opt"] = {k: v for k, v in st["opt"].items() if k != "sense"}
+    old.opt["wm"].step()
+    torch.save(st, tmp_path / "old.pt")
+    ag = sq.load(str(tmp_path / "old.pt"), 4, DEV, learn=True, cap=400)
+    assert not ag.use_sc and not ag.wm_senses and ag.burn_in == 0
+    assert len(ag.opt["wm"].state_dict()["param_groups"][0]["params"]) > 0 and float(ag.sc_in.weight.abs().max()) == 0.0
+
+
+def test_judged_review_windows_carry_their_stored_start_and_the_sense_uses_it(tmp_path):
+    ag = _full()
+    _play(ag, 300)
+    w = ag.replay.window(200, 0, state=True)
+    assert len(w) == 6 and (w[4] >= 0).all() and w[5].shape == (sq.WIN, sq.NSC)
+    d = tmp_path / "judged"
+    d.mkdir()
+    ws = [ag.replay.window(k, 0, state=True) for k in (100, 160, 220, 280)]
+    np.savez(d / "c0001.npz", xs=np.stack([x[0] for x in ws]), **{"as": np.stack([x[1] for x in ws])}, fs=np.stack([x[2] for x in ws]), ia=np.array([0, 1]), ib=np.array([2, 3]),
+             y=np.array([1.0, 0.0], np.float32), ts=np.array([100, 160, 220, 280]), rs=np.array([1.0, 2.0, 3.0, 4.0], np.float32),
+             hs0=np.stack([x[3] for x in ws]), zs0=np.stack([x[4] for x in ws]), scs=np.stack([x[5] for x in ws]))
+    jd = sq.Judged(d, deter=ag.rssm.deter)
+    b = jd.sample(np.random.default_rng(0), 4)
+    assert len(b) == 14 and (b[9] >= 0).all() and b[8].shape == (4, ag.rssm.deter)
+    torch.manual_seed(0)
+    p1 = ag.ps_pairs(b)[0]
+    ag.burn_in = 0
+    torch.manual_seed(0)
+    p0 = ag.ps_pairs(b)[0]
+    assert (p1 - p0).abs().max() > 0
+
+
+def test_a_training_step_lets_the_senses_shape_the_world_model():
+    grads = {}
+    for on in (True, False):
+        torch.manual_seed(5)
+        ag = _full()
+        ag.wm_senses = on
+        _play(ag, 400)
+        for m in (ag.pain_h, ag.cont_h, ag.danger):
+            torch.manual_seed(9)
+            torch.nn.init.normal_(m[-1].weight, 0, 0.1)
+        b = ag.replay.sample(np.random.default_rng(0), 4, 80)
+        b[7][:, 40:42] = -0.25
+        b[6][0, 60] = True
+        got = {}
+
+        def cap(name, loss, *more):
+            if name == "wm":
+                got["g"] = [g for g in torch.autograd.grad(loss, ag.groups["wm"], allow_unused=True) if g is not None]
+            return torch.zeros(())
+        ag.step_opt = cap
+        torch.manual_seed(0)
+        ag.train_step(b, log=False)
+        grads[on] = got["g"]
+    assert sum(float((x - y).norm()) for x, y in zip(grads[True], grads[False], strict=True)) > 0

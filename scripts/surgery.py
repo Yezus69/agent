@@ -22,12 +22,14 @@ from ladder import HIGH, LAND, NEAR, SUMMIT
 from landings import telemetry
 
 ZONES = ("climb", "slope", "foot", "base", "course_low", "course_entry", "grounds", "castle", "courtyard", "other_level", "transition", "none")
-GROUPS = {"wm": ("enc", "rssm", "dec", "rew", "reach"), "actor": ("actor",), "critic": ("critic", "outcome"), "ens": ("ens",), "ps": ("ps",), "pot": ("pot",), "danger": ("danger",)}
-TERMS = {"wm": ("rec", "rew", "dyn", "rep", "contrast", "reach"), "ens": ("ens",), "actor": ("actor_ext", "actor_int", "actor_goal", "actor_ent", "sil", "actor_pawr"), "pot": ("pot",),
+GROUPS = {"wm": ("enc", "rssm", "dec", "rew", "reach"), "actor": ("actor",), "critic": ("critic", "outcome"), "ens": ("ens",), "ps": ("ps",), "pot": ("pot",), "danger": ("danger",),
+          "sense": ("sc_in", "sc_dec", "pain_h", "cont_h")}
+TERMS = {"wm": ("rec", "rew", "dyn", "rep", "contrast", "reach", "sc", "pain_h", "cont_h", "danger_wm", "ps_joint"), "ens": ("ens",),
+         "actor": ("actor_ext", "actor_int", "actor_goal", "actor_ent", "sil", "actor_pawr"), "pot": ("pot",),
          "critic": ("critic_ext_ret", "critic_ext_slow", "critic_int_ret", "critic_int_slow", "critic_goal_ret", "critic_goal_slow", "critic_mc", "outcome_mc"), "ps": ("ps_huber", "ps_bt", "ps_l2"),
          "danger": ("danger",)}
-CLIP = {"wm": 1000.0, "actor": 100.0, "critic": 100.0, "ens": 100.0, "ps": 100.0, "pot": 100.0, "danger": 100.0}
-HEADS = ("ps", "v_ext", "v_int", "v_goal", "v_slow", "outcome", "rew", "ent", "disag", "pot", "danger")
+CLIP = {"wm": 1000.0, "actor": 100.0, "critic": 100.0, "ens": 100.0, "ps": 100.0, "pot": 100.0, "danger": 100.0, "sense": 1000.0}
+HEADS = ("ps", "v_ext", "v_int", "v_goal", "v_slow", "outcome", "rew", "ent", "disag", "pot", "danger", "pain_h", "cont_h")
 OFFS = np.arange(-300, 51, 5)
 LAGS = (1, 10, 50, 150, 300)
 PAIRS = (("climb", "foot"), ("slope", "foot"), ("foot", "base"), ("foot", "course_low"), ("base", "course_low"), ("course_low", "grounds"), ("grounds", "castle"))
@@ -63,8 +65,9 @@ class Rep:
     def __init__(self, path):
         self.m = members(path)
         self.t, (self.c, self.n) = int(mm(self.m["t"])), self.m["x"][3][:2]
-        self.s = {k: np.array(mm(self.m[k])) for k in ("a", "r", "f", "G", "dead", "h")}
+        self.s = {k: np.array(mm(self.m[k])) for k in ("a", "r", "f", "G", "dead", "h", "pain", "sc", "zs", "hk") if k in self.m}
         self.x = mm(self.m["x"])
+        self.hs = mm(self.m["hs"]) if "hs" in self.m else None
 
     def slots(self, k):
         path, off, dt, shape = self.m["x"]
@@ -80,8 +83,15 @@ class Rep:
             s, e = pick[:, 0], pick[:, 1][:, None]
         rows = s[:, None] + np.arange(T)
         k = rows % self.c
-        return (self.x[k, e], self.s["a"][k, e], self.s["r"][k, e], self.s["f"][k, e], np.where(rows < self.t - MC_H, self.s["G"][k, e], np.nan).astype(np.float32), self.s["h"][k, e],
-                self.s["dead"][k, e])
+        out = (self.x[k, e], self.s["a"][k, e], self.s["r"][k, e], self.s["f"][k, e], np.where(rows < self.t - MC_H, self.s["G"][k, e], np.nan).astype(np.float32), self.s["h"][k, e],
+               self.s["dead"][k, e])
+        if "sc" not in self.s:
+            return out + ((self.s["pain"][k, e],) if "pain" in self.s else ())
+        k0, e0 = (s - 1) % self.c, e[:, 0]
+        ok0 = (s - 1 >= lo) & self.s["hk"][k0, e0]
+        h0 = np.where(ok0[:, None], np.asarray(self.hs[k0, e0]), 0).astype(np.float16)
+        z0 = np.where(ok0[:, None], self.s["zs"][k0, e0], -1).astype(np.int8)
+        return out + (self.s["pain"][k, e] if "pain" in self.s else np.zeros(k.shape, np.float32), self.s["sc"][k, e], h0, z0)
 
 
 def zones_of(run):
@@ -197,7 +207,8 @@ def heads(ag, feat, a_next=None):
     with ag.amp():
         v = ag.values(ag.critic, feat, g0, m0)
         out = {"ps": ag.ps(feat).float().squeeze(-1), "v_ext": v[0], "v_int": v[1], "v_goal": v[2], "v_slow": ag.values(ag.slow, feat, g0, m0)[0],
-               "outcome": ag.twohot.mean(ag.outcome(feat)), "rew": ag.twohot.mean(ag.rew(feat)), "pot": ag.twohot.mean(ag.pot(feat)), "danger": ag.danger(feat).float().squeeze(-1)}
+               "outcome": ag.twohot.mean(ag.outcome(feat)), "rew": ag.twohot.mean(ag.rew(feat)), "pot": ag.twohot.mean(ag.pot(feat)), "danger": ag.danger(feat).float().squeeze(-1),
+               "pain_h": ag.twohot.mean(ag.pain_h(feat)), "cont_h": torch.sigmoid(ag.cont_h(feat).float().squeeze(-1))}
         p, b = policy(ag.actor(feat, g0, m0))
         out["ent"] = -(p * p.log()).sum(-1)
         out["disag"] = ag.ens.disag(torch.cat([feat, onehot(a_next)], -1)) / ag.int_m.clamp(min=1e-8) if a_next is not None else torch.full((len(feat),), float("nan"), device=ag.dev)
@@ -238,7 +249,7 @@ def weights(ag, prev):
 
 
 @torch.no_grad()
-def activations(ag, x, a, f):
+def activations(ag, x, a, f, sc=None):
     acc_, gates, hooks = {}, [], []
 
     def add(k, pre, post, ax):
@@ -259,11 +270,11 @@ def activations(ag, x, a, f):
         X, A, Fl = torch.as_tensor(x, device=dev), onehot(torch.as_tensor(a, device=dev)), torch.as_tensor(f, device=dev)
         B, T = Fl.shape
         with ag.amp():
-            h, z, post, prior = ag.observe_seq(X, A, Fl)
+            h, z, post, prior = ag.observe_seq(X, A, Fl, sc=None if sc is None else torch.as_tensor(sc, device=dev, dtype=torch.float32))
             feat = torch.cat([h, z], -1)
             ag.dec(feat)
             ft = feat.float().flatten(0, 1)
-            for mod in (ag.rew, ag.outcome, ag.ps):
+            for mod in (ag.rew, ag.outcome, ag.ps, ag.pain_h, ag.cont_h, ag.sc_dec, ag.danger):
                 mod(ft)
             later = (torch.arange(T, device=dev)[None] + torch.randint(4, 49, (B, T), device=dev)).clamp(max=T - 1)
             gfeat = feat[torch.arange(B, device=dev)[:, None], later].float().flatten(0, 1)
@@ -323,24 +334,36 @@ def ac_terms(ag, feat, gfeat, gm, real, pw=None):
         acts = torch.stack(acts)
         G, Mk = g.unsqueeze(0).expand(len(feats), -1, -1), m.unsqueeze(0).expand(len(feats), -1)
         r_ext = ag.twohot.mean(ag.rew(feats[1:])).float()
+        r_rew = r_ext
         if ag.imag_ps:
             pv = ag.ps(feats).float().squeeze(-1)
             r_ext = r_ext + ag.imag_ps * (pv[1:] - pv[:-1])
-        r_int = ag.ens.disag(torch.cat([feats[:-1], onehot(acts)], -1)).float()
-        int_m = 0.99 * ag.int_m + 0.01 * r_int.mean()
-        r_int = r_int / int_m.clamp(min=1e-8)
-        d = ag.dist(feats, G).float()
-        r_goal = Mk[1:] * (d[:-1] - d[1:]) / 8.0
+        r_pain = ag.twohot.mean(ag.pain_h(feats[1:])).float().clamp(max=0.0) if ag.pain_im else torch.zeros_like(r_ext)
+        r_ext = r_ext + ag.pain_im * r_pain
+        cont = 1.0 - torch.sigmoid(ag.cont_h(feats[1:]).float().squeeze(-1)) if ag.cont_im else None
+        if ag.beta:
+            r_int = ag.ens.disag(torch.cat([feats[:-1], onehot(acts)], -1)).float()
+            int_m = 0.99 * ag.int_m + 0.01 * r_int.mean()
+            r_int = r_int / int_m.clamp(min=1e-8)
+        else:
+            r_int, int_m = torch.zeros_like(r_ext), ag.int_m
+        if ag.goal_p > 0:
+            d = ag.dist(feats, G).float()
+            r_goal = Mk[1:] * (d[:-1] - d[1:]) / 8.0
+        else:
+            d, r_goal = torch.zeros(len(feats), *r_ext.shape[1:], device=dev), torch.zeros_like(r_ext)
         slow = ag.values(ag.slow, feats, G, Mk)
         slow[0] = ag.twohot.mean(ag.outcome(feats)).float()
-        rets = [lambda_return(rr, vs, gam, ag.lam) for rr, vs in zip((r_ext, r_int, r_goal), slow, strict=True)]
+        rets = [lambda_return(rr, vs, gam, ag.lam, cont) for rr, vs in zip((r_ext, r_int, r_goal), slow, strict=True)]
         vals = ag.values(ag.critic, feats[:-1], G[:-1], Mk[:-1])
         vals[0] = slow[0][:-1]
         q = torch.stack([torch.quantile(x.flatten()[:65536], torch.tensor([0.05, 0.95], device=dev)) for x in rets])
         S = ((0.99 * ag.ret_hi + 0.01 * q[:, 1]) - (0.99 * ag.ret_lo + 0.01 * q[:, 0])).clamp(min=1.0)
         advs = [(R - v) / S[k] for k, (R, v) in enumerate(zip(rets, vals, strict=True))]
         w = gam ** torch.arange(ag.Hz, device=dev, dtype=torch.float32)[:, None]
-        ret0 = lambda_return(torch.zeros_like(r_ext), slow[0], gam, ag.lam)
+        if cont is not None:
+            w = w * torch.cat([torch.ones_like(cont[:1]), torch.cumprod(cont[:-1], 0)])
+        ret0 = lambda_return(torch.zeros_like(r_ext), slow[0], gam, ag.lam, cont)
     out = {}
     with ag.amp():
         lp, ent = logp_ent(ag.actor(feats[:-1], G[:-1], Mk[:-1]), acts)
@@ -374,18 +397,24 @@ def ac_terms(ag, feat, gfeat, gm, real, pw=None):
              "ret_ext": sig(float(rets[0].mean())), "outcome_imag_mean": sig(float(slow[0].mean())), "outcome_change_over_horizon_abs": sig(float((slow[0][-1] - slow[0][0]).abs().mean())),
              "ent": sig(float(ent.detach().mean())), "ent_max": sig(float(np.log(STICK) + 7 * np.log(2))), "goal_d_start": sig(float(d[0][gmask].mean())) if gmask.any() else None,
              "goal_d_end": sig(float(d[-1][gmask].mean())) if gmask.any() else None, "sil_pos": sig(float((wt > 0).sum() / okS.sum().clamp(min=1))), "sil_w": sig(float(wt.sum() / okS.sum().clamp(min=1))),
-             "G_rows": int(ok.sum()), "int_m": sig(float(int_m))}
+             "G_rows": int(ok.sum()), "int_m": sig(float(int_m)), "r_rew_max": sig(float(r_rew.max())), "r_rew_min": sig(float(r_rew.min())),
+             "r_pain_mean": sig(float(r_pain.mean())), "r_pain_min": sig(float(r_pain.min())), "cont_mean": sig(float(cont.mean())) if cont is not None else None,
+             "cont_min": sig(float(cont.min())) if cont is not None else None}
     return out, stats
 
 
-def ps_terms(ag, pl, rng, seed, B=64):
+def draw_jb(pl, rng, B=64):
     res = pl["reserve"]
     k = int(round(B * pl["share"])) if res else 0
     pick = pl["train"][rng.integers(len(pl["train"]), size=B - k)]
     if k:
         pick = np.concatenate([pick, np.stack([np.array(res)[rng.integers(len(res), size=k)], -np.ones(k, int)], 1)])
     items = [draw(pl, int(i), int(r), rng) for i, r in pick]
-    jb = tuple(np.stack([np.asarray(it[k]) for it in items]) for k in range(8))
+    return tuple(np.stack([np.asarray(it[k]) for it in items]) for k in range(8))
+
+
+def ps_terms(ag, pl, rng, seed, B=64, jb=None):
+    jb = draw_jb(pl, rng, B) if jb is None else jb
     xa, aa, fa, xb, ab, fb, y, tt = jb
     torch.manual_seed(seed + 1)
     with torch.no_grad(), ag.amp():
@@ -419,15 +448,16 @@ def verify(ag, batch, tots, jb, seed):
     names = {id(p): n for n, p in twin.named_parameters()}
     got = {}
 
-    def capture(name, loss):
+    def capture(name, loss, *more):
         params = twin.groups[name]
         gs = torch.autograd.grad(loss, params, allow_unused=True)
         got[name] = {names[id(p)]: g.float() for p, g in zip(params, gs, strict=True) if g is not None}
         return torch.sqrt(sum((g * g).sum() for g in got[name].values()))
     twin.step_opt = capture
     torch.manual_seed(seed)
-    twin.train_step(batch, log=True)
-    if jb is not None:
+    joint = jb is not None and twin.ps_wm > 0
+    twin.train_step(batch, log=True, judged=Fixed(jb) if joint else None)
+    if jb is not None and not joint:
         torch.manual_seed(seed + 1)
         twin.ps_step(Fixed(jb), B=len(jb[-1]))
     out = {}
@@ -443,9 +473,7 @@ def adam_denom(ag, opt, name):
     out = {}
     if not opt or name not in opt or not opt[name]["state"]:
         return out
-    groups = {"wm": [p for m in (ag.enc, ag.rssm, ag.dec, ag.rew, ag.reach) for p in m.parameters()], "actor": list(ag.actor.parameters()), "critic": list(ag.critic.parameters()) + list(ag.outcome.parameters()),
-              "ens": list(ag.ens.parameters()), "ps": list(ag.ps.parameters()), "pot": list(ag.pot.parameters()),
-              "danger": list(ag.danger.parameters())}
+    groups = ag.groups
     pid = {id(p): n for n, p in ag.named_parameters()}
     pg = opt[name]["param_groups"][0]
     for i, p in enumerate(groups[name]):
@@ -461,27 +489,32 @@ def dot(u, v, den=None):
 
 
 def gradients(ag, batch, opt, pl, seed):
+    jb = draw_jb(pl, np.random.default_rng([seed, 5])) if pl is not None else None
     torch.manual_seed(seed)
     dev = ag.dev
-    x, a, r, f, G, held, dead = batch
-    fresh = ~torch.as_tensor(held, device=dev)[:, 1:]
-    did = torch.as_tensor(a, device=dev)[:, 1:].float()
-    X, A = torch.as_tensor(x, device=dev), onehot(torch.as_tensor(a, device=dev))
-    Rw, Fl, Gt = torch.as_tensor(r, device=dev, dtype=torch.float32), torch.as_tensor(f, device=dev, dtype=torch.bool), torch.as_tensor(G, device=dev, dtype=torch.float32)
+    o = ag.unpack(batch)
+    X, A, Fl, Rw, Gt, dead, fresh, did = o["x"], o["a"], o["f"], o["r"], o["G"], o["dead"], o["fresh"], o["did"]
     terms = {}
     with ag.amp():
-        h, z, post, prior = ag.observe_seq(X, A, Fl)
+        h, z, post, prior = ag.observe_seq(o["xa"], o["aa"], o["fa"], o["h0"], o["z0"], o["burn"], o["sca"])
         feat = torch.cat([h, z], -1)
         dyn, rep = kl(post.detach(), prior), kl(post, prior.detach())
         con, con_acc = ag.contrast(h, z, post, A, Fl) if ag.contrast_w else (torch.zeros((), device=dev), 0.0)
-        rch, rch_acc = ag.reach_loss(feat.detach().float(), Fl)
+        rch, rch_acc = ag.reach_loss(feat.detach().float(), Fl) if ag.goal_p > 0 else (torch.zeros((), device=dev), 0.0)
         terms |= {"rec": (((ag.dec(feat).float() - tokens(X)) ** 2).sum((-3, -2, -1)) / K).mean(), "rew": ag.twohot.loss(ag.rew(feat), Rw).mean(), "dyn": 0.5 * dyn.clamp(min=1.0).mean(),
-                  "rep": 0.1 * rep.clamp(min=1.0).mean(), "contrast": ag.contrast_w * con, "reach": rch}
+                  "rep": 0.1 * rep.clamp(min=1.0).mean(), "contrast": ag.contrast_w * con}
+        if ag.goal_p > 0:
+            terms["reach"] = rch
+        if ag.wm_senses:
+            terms |= {("danger_wm" if k == "danger" else k): v for k, v in ag.sense_terms(feat, Fl, dead, o["pcol"], o["sc"]).items()}
+        if jb is not None and ag.ps_wm > 0:
+            terms["ps_joint"] = ag.ps_wm * ag.ps_terms(jb, grad=True)[0]
     feat = feat.detach().float()
     ok = ~Fl[:, 1:]
-    with ag.amp():
-        pred = ag.ens(torch.cat([feat[:, :-1], A[:, 1:]], -1)[ok])
-        terms["ens"] = ((pred.float() - post.detach().flatten(-2)[:, 1:][ok].float().unsqueeze(0)) ** 2).mean()
+    if ag.beta:
+        with ag.amp():
+            pred = ag.ens(torch.cat([feat[:, :-1], A[:, 1:]], -1)[ok])
+            terms["ens"] = ((pred.float() - post.detach().flatten(-2)[:, 1:][ok].float().unsqueeze(0)) ** 2).mean()
     B, T = Fl.shape
     later = (torch.arange(T, device=dev)[None] + torch.randint(4, 49, (B, T), device=dev)).clamp(max=T - 1)
     gfeat = feat[torch.arange(B, device=dev)[:, None], later]
@@ -492,18 +525,18 @@ def gradients(ag, batch, opt, pl, seed):
         v_slow = ag.values(ag.slow, feat, torch.zeros_like(feat), torch.zeros(B, T, device=dev))[0].float()
     okA = ~Fl[:, 1:]
     okA[:, :BURN] = False
-    pw = ag.pawr_targets(feat, Rw, Fl, fresh, torch.as_tensor(dead, device=dev, dtype=torch.bool))
+    pw = ag.pawr_targets(feat, Rw, Fl, fresh, dead, o["pain"])
     if pw is not None:
         with ag.amp():
             terms["pot"] = ag.twohot.loss(ag.pot(feat[:, BURN:pw[0].shape[1]]), pw[0][:, BURN:]).mean()
-            terms["danger"] = F.mse_loss(ag.danger(feat[:, BURN:pw[0].shape[1]]).float().squeeze(-1), pw[5][:, BURN:])
+            if not ag.wm_senses:
+                terms["danger"] = F.mse_loss(ag.danger(feat[:, BURN:pw[0].shape[1]]).float().squeeze(-1), pw[5][:, BURN:])
     t_ac, stats = ac_terms(ag, feat, gfeat, gm, (feat, torch.nan_to_num(Gt), okG, okA & fresh, did, v_slow), pw=pw)
     if pw is not None:
         stats |= {"pawr_rows": sig(float(pw[2].float().mean())), "pawr_sd": sig(float(pw[3])), "pawr_A_mean": sig(float(pw[4][pw[2]].mean())) if pw[2].any() else None}
     terms |= t_ac
-    jb = None
-    if pl is not None:
-        t_ps, s_ps, jb = ps_terms(ag, pl, np.random.default_rng([seed, 5]), seed)
+    if jb is not None and not ag.ps_wm:
+        t_ps, s_ps, jb = ps_terms(ag, pl, None, seed, jb=jb)
         terms |= t_ps
         stats |= s_ps
     stats |= {"contrast_acc": sig(con_acc), "reach_acc": sig(rch_acc), "dyn_kl": sig(float(dyn.mean())), "dyn_below_free_bits": sig(float((dyn < 1.0).float().mean())),
@@ -658,13 +691,15 @@ def sweep(ag, rep, L=256, seed=0):
     h, z = torch.zeros(n, ag.rssm.deter, device=dev), torch.zeros(n, ag.rssm.stoch * ag.rssm.classes, device=dev)
     A, Fl = rep.s["a"], rep.s["f"]
     nxt = A[np.minimum(rows + 1, rep.t - 1) % c]
+    SC = rep.s.get("sc") if ag.use_sc else None
     for j0 in range(0, R, L):
         j1 = min(R, j0 + L)
         k = rows[j0:j1] % c
         X, Ab, Fb = torch.as_tensor(rep.slots(k), device=dev), onehot(torch.as_tensor(A[k], device=dev)), torch.as_tensor(Fl[k], device=dev)
+        Sc = None if SC is None else torch.as_tensor(SC[k], device=dev, dtype=torch.float32)
         hs, zs = [], []
         with ag.amp():
-            e = torch.cat([ag.enc(X[i:i + 64]) for i in range(0, len(X), 64)])
+            e = torch.cat([ag.embed(X[i:i + 64], None if Sc is None else Sc[i:i + 64]) for i in range(0, len(X), 64)])
             for i in range(len(X)):
                 m = (~Fb[i]).float()[:, None]
                 h = ag.rssm.step(h * m, z * m, Ab[i] * m)
@@ -728,12 +763,72 @@ def danger_read(S, rows, run, off, ok):
     pre = v[:, None] & (win(cf, 5, 25) > 0) & (win(cf, 0, 4) == 0) & (win(gone, 0, 25) == 0) & ok
     calm = v[:, None] & (win(cf, 0, 40) == 0) & (win(gone, 0, 40) == 0) & ok
     out, rs = {"prehit": int(pre.sum()), "calm": int(calm.sum())}, np.random.default_rng(0)
-    for h in ("danger", "v_ext", "pot", "outcome"):
+    for h in ("danger", "v_ext", "pot", "outcome", "pain_h", "cont_h"):
         a_, b_ = S[h][calm], S[h][pre]
         a_, b_ = a_[np.isfinite(a_)], b_[np.isfinite(b_)]
         out[f"{h}_auc_calm_over_prehit"] = sig(auc(a_[rs.permutation(len(a_))[:50000]], b_[rs.permutation(len(b_))[:50000]])) if len(a_) and len(b_) else None
         out[f"{h}_prehit_minus_calm"] = sig(float(np.nanmean(b_) - np.nanmean(a_))) if len(a_) and len(b_) else None
     return out
+
+
+def sense_read(S, rep, rows, ok, lead=(5, 25)):
+    k = rows % rep.c
+    R, n = len(rows), rep.n
+    pain = rep.s["pain"][k] < 0 if "pain" in rep.s else np.zeros((R, n), bool)
+    dead = rep.s["dead"][k]
+    out, rs = {"pain_rows": int((pain & ok).sum()), "death_rows": int((dead & ok).sum())}, np.random.default_rng(0)
+
+    def ahead(ev, lo, hi):
+        c = np.vstack([np.zeros((1, n), np.int64), ev.cumsum(0)])
+        t = np.arange(R)
+        a_, b_ = np.clip(t + lo, 0, R), np.clip(t + hi + 1, 0, R)
+        return (c[b_] - c[a_]) > 0
+    calm = ~ahead(pain | dead, 0, 60) & ok
+    for nm, ev in (("pain", pain), ("death", dead)):
+        pre = ahead(ev, *lead) & ~ahead(ev, 0, lead[0] - 1) & ok
+        at = ev & ok
+        rec = {"pre_rows": int(pre.sum()), "calm_rows": int(calm.sum())}
+        for h in ("danger", "pain_h", "cont_h", "v_ext", "outcome"):
+            if h not in S:
+                continue
+            c_, p_, a_ = S[h][calm], S[h][pre], S[h][at]
+            c_, p_, a_ = c_[np.isfinite(c_)], p_[np.isfinite(p_)], a_[np.isfinite(a_)]
+            c_ = c_[rs.permutation(len(c_))[:50000]]
+            rec[f"{h}_auc_calm_over_pre"] = sig(auc(c_, p_[rs.permutation(len(p_))[:50000]])) if len(c_) and len(p_) else None
+            rec[f"{h}_auc_calm_over_at"] = sig(auc(c_, a_)) if len(c_) and len(a_) else None
+        out[nm] = rec
+    return out
+
+
+@torch.no_grad()
+def imag_drift(ag, rep, S, rows, ok, seed=0, N=512, H=None):
+    H = H or ag.Hz
+    rng = np.random.default_rng([seed, 17])
+    batch = rep.batch(rng, N, 32 + ag.burn_in)
+    o = ag.unpack(batch)
+    torch.manual_seed(seed + 3)
+    with ag.amp():
+        h, z, _, _ = ag.observe_seq(o["xa"], o["aa"], o["fa"], o["h0"], o["z0"], o["burn"], o["sca"])
+        h, z = h[:, -1].float(), z[:, -1].float()
+        g0, m0 = torch.zeros(N, ag.feat, device=ag.dev), torch.zeros(N, device=ag.dev)
+        ps = [ag.ps(torch.cat([h, z], -1)).float().squeeze(-1)]
+        for _ in range(H):
+            a = sample(ag.actor(torch.cat([h, z], -1), g0, m0))
+            h = ag.rssm.step(h, z, onehot(a))
+            z = ag.rssm.sample(ag.rssm.prior(h))
+            ps.append(ag.ps(torch.cat([h, z], -1)).float().squeeze(-1))
+    P = torch.stack(ps).cpu().numpy()
+    di = np.abs(np.diff(P, axis=0))
+    k = rows % rep.c
+    seg = np.cumsum(rep.s["f"][k] | rep.s["dead"][k], 0)
+    dr = np.abs(np.diff(S["ps"], axis=0))
+    same = (seg[1:] == seg[:-1]) & ok[1:] & ok[:-1] & np.isfinite(dr)
+    dr = dr[same]
+    top = P[0] >= np.quantile(P[0], 0.9)
+    q = lambda v: [sig(float(np.quantile(v, x))) for x in (0.5, 0.9, 0.99)] if len(v) else None
+    return {"starts": N, "steps": H, "imag_step_q50_q90_q99": q(di.ravel()), "real_step_q50_q90_q99": q(dr), "imag_share_above_1": sig(float((di > 1).mean())),
+            "real_share_above_1": sig(float((dr > 1).mean())) if len(dr) else None, "imag_path_change_mean": sig(float((P[-1] - P[0]).mean())),
+            "top_decile_imag_share_above_1": sig(float((di[:, top] > 1).mean())) if top.any() else None, "top_decile_imag_path_change_mean": sig(float((P[-1] - P[0])[top].mean())) if top.any() else None}
 
 
 def credit(S, r, dead, f, G, ok):
@@ -869,6 +964,16 @@ def flags(res):
     for top in ("climb", "slope"):
         if top in an and "foot" in an and an[top]["outcome"] is not None and an[top]["outcome"] <= an["foot"]["outcome"]:
             out.append(f"OUTCOME head values the {top} no higher than the foot: {an[top]['outcome']} vs {an['foot']['outcome']}")
+    for ev, rec in res.get("senses", {}).items():
+        if not isinstance(rec, dict):
+            continue
+        for h in ("danger", "pain_h", "cont_h"):
+            v = rec.get(f"{h}_auc_calm_over_pre")
+            if v is not None and abs(v - 0.5) < 0.1 and rec.get("pre_rows", 0) >= 20:
+                out.append(f"SENSE {h} does not anticipate {ev}: AUC {v} on {rec['pre_rows']} rows 0.5-2.5 s before")
+    dr = res.get("imag_drift", {})
+    if dr.get("imag_share_above_1") is not None and dr.get("real_share_above_1") and dr["imag_share_above_1"] > 5 * dr["real_share_above_1"]:
+        out.append(f"IMAGINATION drifts: {dr['imag_share_above_1']} of imagined steps move the progress sense by more than 1 against {dr['real_share_above_1']} of real ticks")
     cr = res.get("credit", {})
     cg = cr.get("corr_with_G", {}).get("v_ext")
     if cg is not None and cg < 0.3:
@@ -925,9 +1030,10 @@ def main():
     res["weights"] = weights(ag, prev)
     del prev
     T["weights"] = time.time() - t0
-    batch = rep.batch(np.random.default_rng(a.seed), ag.B, ag.T, np.load(a.batch_rows) if a.batch_rows else None)
-    res["batch"] = {"B": ag.B, "T": ag.T, "r_pos": int((batch[2] > 0).sum()), "r_neg": int((batch[2] < 0).sum()), "first": int(batch[3].sum()), "G_finite": int(np.isfinite(batch[4]).sum()), "held": int(batch[5].sum())}
-    res["activations"], res["rssm"] = activations(ag, batch[0], batch[1], batch[3])
+    batch = rep.batch(np.random.default_rng(a.seed), ag.B, ag.T + ag.burn_in, np.load(a.batch_rows) if a.batch_rows else None)
+    res["batch"] = {"B": ag.B, "T": ag.T, "burn_in": ag.burn_in, "r_pos": int((batch[2] > 0).sum()), "r_neg": int((batch[2] < 0).sum()), "first": int(batch[3].sum()), "G_finite": int(np.isfinite(batch[4]).sum()),
+                    "held": int(batch[5].sum()), "stored_starts": float((batch[10] >= 0).all(-1).mean()) if len(batch) > 10 else None}
+    res["activations"], res["rssm"] = activations(ag, batch[0], batch[1], batch[3], batch[8] if len(batch) > 8 and ag.use_sc else None)
     T["activations"] = time.time() - t0
     seen, reserve = conf.get("seed") if conf.get("judged_shuffle") else None, []
     if conf.get("judged_front") and (Path(runs[0]) / "learn.jsonl").exists():
@@ -969,6 +1075,9 @@ def main():
         if a.sheet:
             contact_sheet(a.sheet, runs[0], rows, row_off, Zr, S, ok, seed=a.seed)
     res["credit"] = credit(S, r, dead, f, G, ok)
+    res["senses"] = sense_read(S, rep, rows, ok)
+    res["imag_drift"] = imag_drift(ag, rep, S, rows, ok, a.seed)
+    T["senses"] = time.time() - t0
     res["sweep"] = {"rows": int(len(rows)), "burn": a.burn, "ticks": [int(rows[0] - (row_off or 0)), int(rows[-1] - (row_off or 0))], "payments_pos": int(((r > 0) & ~dead & ok).sum()),
                     "payments_neg": int(((r < 0) & ~dead & ok).sum()), "deaths": int((dead & ok).sum()), "restarts": int((f & ok).sum()),
                     **{f"{h}_mean": sig(np.nanmean(S[h][ok])) for h in HEADS}, "press": dict(zip(BUTTONS7, S["press"][ok].astype(np.float32).mean(0).round(4).tolist(), strict=True))}
