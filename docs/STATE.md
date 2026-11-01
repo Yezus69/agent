@@ -1,5 +1,8 @@
 # State (core, 2026-10-31 20:30): START HERE - this file, then D040, D041 and result rows R294-R302
 
+- **System map (31 Oct, 68586e07):** docs/SYSTEM.md (code map with line numbers, every pay signal and loss, the measured pull,
+  priors, compute, lineage) with one figure per section in docs/system/figures/; owner's page https://claude.ai/artifact/SeP1ttpnSqkVVWm3TgSdrM.
+
 - **Owner 10-31 evening (D040, corrected by D041):** build on the Q4 system, not a replacement; simpler; every sense on; Terra's priors
   used for the whole game so the complete system keeps improving toward all 120 stars. No long run unless it can plausibly get a star.
 - **Done in place (commits 14711d3, 65cb9e4):**
