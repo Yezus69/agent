@@ -937,3 +937,32 @@ def test_pain_column_reaches_the_decision_credit_only_when_kept_out(tmp_path):
     y, _, _, _, _, harm = ag.pawr_targets(feat, r, f, fresh, dead, pain)
     assert y[0, 18] < y[1, 18] and y[0, 10] == y[1, 10]
     assert harm[0, 20] < 0 and harm[1].abs().sum() == 0
+
+
+def test_learned_keep_starts_at_the_old_hold_rate_and_old_checkpoints_keep_their_optimizers(tmp_path):
+    old = Squirrel(4, DEV, seed=1, cap=400)
+    st = old.state()
+    st["model"] = {k: v for k, v in old.state_dict().items() if not k.startswith("keep.")}
+    torch.save(st, tmp_path / "old.pt")
+    ag = sq.load(str(tmp_path / "old.pt"), 4, DEV, learn=True, cap=400)
+    assert len(ag.opt["actor"].state_dict()["param_groups"][0]["params"]) > 0
+    ag.learn_keep = True
+    held = []
+    for t in range(400):
+        ag.observe(np.zeros((4, *GRID, K), np.int8), np.zeros(4, np.float32), np.array([t == 0] * 4))
+        ag.act()
+        held.append(ag.held.copy())
+    assert 0.68 < np.mean(held) < 0.82
+
+
+def test_keep_choices_get_credit_only_when_learned(tmp_path):
+    ag = Squirrel(2, DEV, seed=0, cap=4000)
+    B, T = 2, 20
+    fe = torch.randn(B, T, ag.feat, device=ag.dev)
+    fresh = torch.zeros(B, T, dtype=torch.bool, device=ag.dev)
+    fresh[:, ::4] = True
+    out = ag.keep_logp(fe, fresh, torch.zeros(B, T, device=ag.dev))
+    grads = torch.autograd.grad(out.sum(), list(ag.keep.parameters()))
+    assert sum(float(g.abs().sum()) for g in grads) > 0
+    want = float(torch.nn.functional.logsigmoid(torch.tensor(sq.KEEP0)))
+    assert torch.allclose(out[~fresh], torch.full_like(out[~fresh], want), atol=1e-5)

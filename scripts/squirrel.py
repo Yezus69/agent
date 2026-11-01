@@ -41,7 +41,7 @@ HZ = 10
 
 
 class Senses:
-    def __init__(self, n, device, reader=""):
+    def __init__(self, n, device, reader="", place=""):
         from couch.agent.climb import Sense
         from couch.agent.hud import Reader
         from couch.agent.replay import Tokens
@@ -52,6 +52,12 @@ class Senses:
         self.tokens.load_state_dict({k[7:]: v for k, v in torch.load(TOKENS, map_location="cpu", weights_only=False)["net"].items() if k.startswith("tokens.")})
         self.lives = Reader(LIVES, self.dev)
         self.counters = Reader(reader, self.dev) if reader else None
+        self.place, self.emb, self.theta = None, None, None
+        if place:
+            from couch.agent.place import Place
+            p = torch.load(place, map_location="cpu", weights_only=False)
+            self.place, self.theta = Place().to(self.dev).eval(), float(p["theta"])
+            self.place.load_state_dict(p["place"])
         self.sense = Sense(n, SCENE_C)
 
     @torch.no_grad()
@@ -62,6 +68,7 @@ class Senses:
         lives = np.where(dark, -1, self.lives(frames)["lives"])
         mt = tok.float().mean((1, 2)).cpu().numpy()
         self.read = self.counters(frames) if self.counters is not None else None
+        self.emb = self.place(tok) if self.place is not None else None
         return tok, lives, dark, self.sense.step(t, dark, lives, mt, first)
 
 
@@ -696,6 +703,8 @@ def wire(agent, a, run):
         agent.pain_c = float(a.pain_c)
     if getattr(a, "pain_out", None) is not None:
         agent.pain_out = bool(a.pain_out)
+    if getattr(a, "keep", None) is not None:
+        agent.learn_keep = bool(a.keep)
     if agent.replay is not None:
         agent.replay.pain_returns = not agent.pain_out
     if agent.pawr and not (a.pay == "records" and a.death_cost > 0 and not a.shuffle and 1 <= agent.pawr_k <= agent.T - 10):
@@ -808,14 +817,14 @@ def offline(agent, run, updates, log_every=200, every=2000, keep=False):
 
 
 def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None, marks=(), log_every=60.0, rt=False, keep_min=0.0, pub=None, capture=None, progress=None, thinker=None,
-         trace_min=0.25, pain=None, counters=None, coin_pay=0.1, star_pay=20.0):
+         trace_min=0.25, pain=None, counters=None, coin_pay=0.1, star_pay=20.0, novelty=None, novelty_pay=0.0):
     run = Path(run)
     t = agent.steps
     off = (agent.replay.t - agent.steps) if agent.learn else 0
     frames = env.step(pads(np.tile(np.array([12] + [0] * NB, np.uint8), (n, 1)), n))
     t_wall, t_log, last = time.time(), time.time(), {"t": t, "u": agent.updates, "time": time.time()}
     t_op, rng_op, t_keep = time.time(), np.random.default_rng(54321), time.time()
-    fresh = lambda: {"death": 0, "arrival": 0, "paid": 0, "unread": 0, "gameover": 0, "written": 0, "late": 0, "press": np.zeros(NB), "ticks": 0, "lat": [], "age": [], "stick": np.zeros(STICK), "coin": 0, "star": 0}
+    fresh = lambda: {"death": 0, "arrival": 0, "paid": 0, "unread": 0, "gameover": 0, "written": 0, "late": 0, "press": np.zeros(NB), "ticks": 0, "lat": [], "age": [], "stick": np.zeros(STICK), "coin": 0, "star": 0, "novel": 0.0, "new_cells": 0}
     acc = fresh()
     while not stop(t, time.time() - t_wall):
         first = env.dones()
@@ -828,6 +837,8 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
             if e.get("gameover"):
                 restart[e["body"]] = True
                 acc["gameover"] += 1
+            if novelty is not None and e["kind"] == "death":
+                novelty.reset(int(e["body"]))
             if progress is not None:
                 v = progress.death(e["b"] + off, e["body"], t) if e["kind"] == "death" else 0.0
             elif v and agent.learn:
@@ -840,6 +851,16 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
         row = agent.observe(tok, np.zeros(n, np.float32), first)
         if pain is not None:
             pain.step(row, first, dark, t)
+        if novelty is not None and senses.emb is not None:
+            for i in np.flatnonzero(np.asarray(first, bool)):
+                novelty.reset(int(i))
+            made = novelty.made
+            ri, _ = novelty.step(senses.emb, ~np.asarray(dark, bool))
+            for i in np.flatnonzero(ri > 0) if agent.learn else []:
+                ok = agent.replay.reward(row, int(i), float(novelty_pay * ri[i]), death=False, note=0.1, counter=True)
+                acc["late"] += int(not ok)
+            acc["novel"] += float(ri.sum())
+            acc["new_cells"] += novelty.made - made
         if counters is not None and senses.read is not None:
             rd = senses.read
             for i, tick, kind, cnt in counters.step(t, rd["coins"], rd["stars"], rd["shown"][:, 1] & ~np.asarray(dark, bool), dark):
@@ -852,6 +873,8 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
                         fh.write(json.dumps({"kind": "star", "tick": int(t), "body": int(i), "at": int(tick), "held": int(counters.star_ref[i]), "written": bool(ok)}) + "\n")
                     if progress is not None:
                         progress.end(int(i), t, "star")
+                    if novelty is not None:
+                        novelty.reset(int(i))
         if progress is not None:
             d, pnow = progress.step(row, first, dark, t)
             if thinker is not None:
@@ -906,7 +929,8 @@ def loop(env, agent, senses, run, n, stop, telem=None, archive=None, trace=None,
             p = acc["stick"] / max(acc["stick"].sum(), 1)
             row = {"tick": t, "minutes": (now - t_wall) / 60, "body_hours": round(bh, 4), "updates": agent.updates, "online_updates": agent.online,
                    "env_steps_per_s": round((t - last["t"]) * n / (now - last["time"]), 1), "updates_per_s": round((agent.updates - last["u"]) / (now - last["time"]), 2),
-                   **{k: acc[k] for k in ("death", "arrival", "paid", "unread", "gameover", "written", "late", "coin", "star")}, "press": dict(zip(BUTTONS[:NB], (acc["press"] / max(acc["ticks"], 1)).round(4).tolist())),
+                   **{k: acc[k] for k in ("death", "arrival", "paid", "unread", "gameover", "written", "late", "coin", "star", "new_cells")}, "novel": round(acc["novel"], 3),
+                   "cells": novelty.k if novelty is not None else None, "press": dict(zip(BUTTONS[:NB], (acc["press"] / max(acc["ticks"], 1)).round(4).tolist())),
                    "stick_entropy": round(float(-(p[p > 0] * np.log(p[p > 0])).sum()), 3), "lives": lives.tolist()}
             if rt and acc["lat"]:
                 row |= {"capture_to_pad_ms_p50": round(float(np.percentile(acc["lat"], 50)), 2), "capture_to_pad_ms_p99": round(float(np.percentile(acc["lat"], 99)), 2),
@@ -1023,8 +1047,12 @@ def main():
     ap.add_argument("--judge-game", type=int, default=0, help="1: the thinker rates progress toward a new star - any star the body does not hold - against its own lists of the stars open next, one list per star count (its notebook, <run>/rubrics/stars<k>.json, written by the thinker the first time that count is seen)")
     ap.add_argument("--judge-rubric-dir", default="", help="with --judge-game: copy stars<k>.json lists from here into <run>/rubrics at the start")
     ap.add_argument("--reader", default="", help="the coin and star counter reader (scripts/lean_fit.py --hud 2): with it, new coins and new stars are the agent's own sensed rewards")
+    ap.add_argument("--place", default="", help="the place sense (scripts/lean_fit.py --place 1): frames close in time map close together, so it tells places apart, not views")
+    ap.add_argument("--novelty-pay", type=float, default=0.0, help="reward for the first visit of a place cell in a life, times 1/sqrt(lives that ever visited it); 0 = off")
+    ap.add_argument("--novelty-from", default="", help="start the novelty memory (cells and lifelong counts) from this novelty.pt")
     ap.add_argument("--coin-pay", type=float, default=0.1, help="reward per new coin of a course visit, read from the screen (counter ratchet per visit)")
     ap.add_argument("--star-pay", type=float, default=20.0, help="reward per new star, read from the screen's star counter (ratchet per save); a star also ends the life for records and reviews")
+    ap.add_argument("--keep", type=int, default=None, help="1: a learned keep-pressing head decides each tick whether to hold the previous pad (replacing the fixed --stick hold); its choices are credited by self-imitation and the decision credit (default: the checkpoint's, else 0)")
     ap.add_argument("--pain-out", type=int, default=None, help="1: sensed pain stays out of the stored rewards (critic, reward head, self-imitation) and is read only by the decision credit and the danger head (default: the checkpoint's, else 0)")
     a = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
@@ -1118,6 +1146,15 @@ def main():
     try:
         from couch.agent.hud import Ledger
         counters = Ledger(a.envs) if a.reader else None
+        novelty = None
+        if a.novelty_pay > 0 and not a.frozen:
+            from couch.agent.place import Novelty
+            th = float(torch.load(a.place, map_location="cpu", weights_only=False)["theta"])
+            novelty = Novelty(a.envs, theta=th, device=dev)
+            if (run / "novelty.pt").exists():
+                novelty.load(torch.load(run / "novelty.pt", map_location="cpu", weights_only=False))
+            elif a.novelty_from:
+                novelty.load(torch.load(a.novelty_from, map_location="cpu", weights_only=False))
         if prog is not None and a.judge_every > 0:
             from couch.agent.s2 import S2
             from couch.configs import load as game_config
@@ -1146,8 +1183,10 @@ def main():
                 s2 = S2(model=a.judge_model, effort=a.judge_effort, log=run / "s2.jsonl", max_weekly=a.judge_cap)
                 thinker = Thinker(run, agent, a.envs, a.judge_every, a.judge_pairs, s2, prompt(brief, a.judge_star, 3), seed=a.seed, prog=prog)
         pain = Hurt(agent, a.envs, a.pain * a.death_cost / agent.health.units, run) if a.pain else None
-        t = loop(env, agent, Senses(a.envs, dev, a.reader), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt), keep_min=a.keep_min, log_every=a.log_every, pub=pub, capture=capture,
-                 progress=prog, thinker=thinker, pain=pain, counters=counters, coin_pay=a.coin_pay, star_pay=a.star_pay)
+        t = loop(env, agent, Senses(a.envs, dev, a.reader, a.place if (a.novelty_pay > 0 and not a.frozen) else ""), run, a.envs, stop, telem, archive, trace, marks, rt=bool(a.rt), keep_min=a.keep_min, log_every=a.log_every, pub=pub, capture=capture,
+                 progress=prog, thinker=thinker, pain=pain, counters=counters, coin_pay=a.coin_pay, star_pay=a.star_pay, novelty=novelty, novelty_pay=a.novelty_pay)
+        if novelty is not None:
+            torch.save(novelty.state(), run / "novelty.pt")
     finally:
         if pub is not None:
             (run / "STOP_LEARN").touch()
