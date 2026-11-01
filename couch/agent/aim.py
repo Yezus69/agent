@@ -275,10 +275,12 @@ def pairwise(m, za, zb, chunk=64):
 
 
 class Graph:
-    def __init__(self, m, zl, edge=50.0):
-        self.m, self.zl, self.edge = m, zl, float(edge)
+    def __init__(self, m, zl, edge=50.0, k=8):
+        self.m, self.zl = m, zl
         D = pairwise(m, zl, zl)
         D.fill_diagonal_(float("inf"))
+        knn = D.topk(min(k, len(D) - 1), dim=1, largest=False).values[:, -1] if len(D) > 1 else D[:, :1]
+        self.edge = max(float(edge), float(knn.median()))
         self.D = torch.where(D <= self.edge, D, torch.full_like(D, float("inf")))
         self.ctg = None
 

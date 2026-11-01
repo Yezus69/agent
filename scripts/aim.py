@@ -285,10 +285,11 @@ class Mind:
         acc, self.acc = self.acc, self.fresh()
         db, da = acc.pop("d_before"), acc.pop("d_after")
         return acc | {"search_ms": round(acc["search_ms"], 1), "d_before_med": round(float(np.median(db)), 2) if db else None, "d_pred_after_med": round(float(np.median(da)), 2) if da else None,
-                      "targets": len(self.ids) if self.zt is not None else 0, "th_hit": [round(float(v), 1) for v in getattr(self, "th_hit", [])], "th_eng": [round(float(v), 1) for v in getattr(self, "th_eng", [])], "lib": len(self.lib) if self.lib is not None else 0, "landmarks": len(self.graph.zl) if self.graph is not None else 0,
+                      "targets": len(self.ids) if self.zt is not None else 0, "th_hit": [round(float(v), 1) for v in getattr(self, "th_hit", [])], "th_eng": [round(float(v), 1) for v in getattr(self, "th_eng", [])], "lib": len(self.lib) if self.lib is not None else 0, "landmarks": len(self.graph.zl) if self.graph is not None else 0, "edge": round(self.graph.edge, 1) if self.graph is not None else None,
                       "world_v": self.version, "state": {"free": int((self.state == 0).sum()), "go": int((self.state == 1).sum()), "practice": int((self.state == 2).sum())}}
 
 
+@torch.no_grad()
 def memory_from_ring(ring, mind, rng, lib_size, land_n, wins_rows, dev):
     lo, t = ring.lo() + 4, ring.t - L - 2
     if t - lo < 200:
@@ -308,11 +309,11 @@ def memory_from_ring(ring, mind, rng, lib_size, land_n, wins_rows, dev):
     rows = [ring.x[k0, lb], ring.x[k2, lb], ring.a[k0, lb], ring.a[k1, lb]]
     z = torch.cat([mind.encode(*[v[s:s + 1024] for v in rows])[0] for s in range(0, len(lr), 1024)])
     pick = [int(rng.integers(len(z)))]
-    dmin = mind.m.dist(z, z[pick[0]][None].expand_as(z))
+    dmin = 1.0 - z @ z[pick[0]]
     for _ in range(land_n - 1):
         j = int(dmin.argmax())
         pick.append(j)
-        dmin = torch.minimum(dmin, mind.m.dist(z, z[j][None].expand_as(z)))
+        dmin = torch.minimum(dmin, 1.0 - z @ z[j])
     pick = np.array(pick)
     return {"lib": lib.pads, "wins": lib.wins, "land": [v[pick] for v in rows]}
 
@@ -699,7 +700,7 @@ def main():
     ap.add_argument("--practice-ticks", type=int, default=150)
     ap.add_argument("--practice", type=int, default=1)
     ap.add_argument("--lib", type=int, default=1024)
-    ap.add_argument("--landmarks", type=int, default=2048)
+    ap.add_argument("--landmarks", type=int, default=1024)
     ap.add_argument("--memory-every", type=float, default=300.0)
     ap.add_argument("--reach-pay", type=float, default=1.0)
     ap.add_argument("--death-cost", type=float, default=0.25)
