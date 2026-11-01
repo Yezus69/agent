@@ -1,41 +1,38 @@
-# State (core, 2026-11-01 11:45 CST): the Aim system is built, traced and read once - valid negative (R323)
+# State (core, 2026-11-01 14:00 CST): the thinker now directs the hands' buttons; place is not what stops the act at the post
 
-- **The owner's mandate (D047):** complete the full system before the next run (thinker directs the hands, ~15 s of prediction and
-  credit with search in the loop, imagination scaled, no drift, winning felt more than losing, all GPUs, simple). Done: built
-  (scripts/aim.py, couch/agent/aim.py), traced end to end (R321, lab/cards/A2-run.trace.md), first gated run read (R323, D048).
-  Design: lab/proposals/2026-11-01-aim-design.md. Handoff: lab/proposals/2026-11-01-session4-handoff.md.
-- **R323 (A2-run, VN):** 60 live minutes, 88 body-hours. Frozen from power-on (seeds 9001-9004) the final state reached the frontier
-  before a first death in 28/192 (parent habit 55, R314 104), entered the course in 155/192 (parent 182, R314 128), 0 ground pounds
-  within 300 u of the post (training or frozen). The habit alone through the same driver reproduced the parent (45/48, 15 frontier),
-  so the loss comes from the search: it engaged across scenes at power-on and steered no better than the habit (pursuits closer at
-  the end 37% vs 49% for habit stretches).
-- **Why (measured offline, R319-R324):** the world model learns place from time inside one life, so a later revisit of the same spot
-  is labelled far. It ranks chunks toward its own future at 0.89, but steers toward another life's frame at a rank correlation of
-  0.16-0.25 and resolves places across lives to about 600 u (other-life frames under 100 u from a stake frame read cosine 0.72,
-  300-600 u read 0.695). Cropping the screen's counters changes nothing (R322); contrasting across lives makes it worse (R324).
+- **Distance to the bar:** 0 of 120 stars; no pound has ever landed on the Chain Chomp's post from the learning system. Q4 [B1], day 3,
+  closes 11-06. Handoff: lab/proposals/2026-11-01-session5-handoff.md (session 4 of 11-01).
+- **R325 (A0-world8, VN):** the agent's own play holds precise cross-life matches (482k, 99% within 300 u; scripts/aim_closure.py), but
+  as world-model labels they leave fine place (0.739) and steering (0.230) at R319's level, equal to a shuffled control. Steering is
+  limited by the embedding, not the prediction: with the true next frame it is 0.27 (0.45 near the post, 0.28-0.34 inside one life).
+  The post area's frames are dominated by the moving Chomp and are sparse, so place matching fails exactly at the frontier.
+- **The act is not precise; the choice is missing:** in L8, L9 and A2 a jump started within 150 u of the post reached the stake top
+  8 times in 25 (ledge grab), but the policy jumped there once per 18 s and spent 0.3-1.6 s per course body-hour there, and never
+  pressed Z on or over the top. Films: Mario climbs on, the habit's running stick takes him off in 2 ticks.
+- **R327 (A3-trace2, VN):** Terra's reviews now return "buttons" per target (A, Z, A+Z for all 8 stake targets); with `--go 0` the
+  search is off and practice plays own library chunks with Terra's buttons near Terra's targets. Two limits: the world model's
+  region fired mostly elsewhere (1.2% of practice within 1,000 u of the post; frozen walk broke, course 24/48), and the parent habit
+  barely reaches the post (0.14 s per course body-hour within 150 u).
+- **A3-run (R328, instrument):** L9's 120-minute checkpoint as habit (16/48 frozen lives within 300 u of the post vs 3/48): FILL IN.
 
-## What the Aim system is (20+ tests in couch/tests/test_aim.py)
+## The system now (scripts/aim.py, couch/agent/aim.py; 29 tests in couch/tests/test_aim.py)
 
-- Frozen habit q4_pay_learn plays where no target is engaged. World model on fixed DINOv3 tokens (GPU0, learns all run): embedding,
-  same-life time-gap head, normalized 12-tick chunk dynamics. Terra names one target frame per review, admitted at or above its own
-  75th-percentile life peak. Search in the loop: waypoints over 1,024 landmarks, 1,024 own chunks imagined every 4 ticks, the best
-  played exactly. Practice at arrival: in-place own chunks, even over button patterns. Pay: arrival +1 once per life per target on
-  its row, Terra relabel, star +50, coin +0.1, death -0.25. Hands (GPU1): AWR on everything executed, act only in their frozen read.
-- What works: ~850-950 env steps/s with all three GPUs busy; Terra names the right spot and act ("jump onto the stake and
-  ground-pound it"); arrivals pay once on their own row; credit reaches back 100 ticks in the hands' critic; the world model keeps
-  improving within lives online (chunk ranking 0.873 -> 0.939); no drift by construction.
-- What does not: cross-life place, hence steering, arrival (fires ~1,100 u short) and engagement (fires across scenes); the hands
-  alone are not a player yet (25/48 course entries).
+- Frozen habit (any own checkpoint, `--habit`) plays; world model on GPU0 and hands on GPU1 learn all run; Terra reviews lives,
+  relabels pay, names targets with a practise phrase and buttons.
+- `--go 0`: no search. A body practises the buttons of the nearest of Terra's 8 newest targets; a moving chunk keeps the habit's stick.
+- `--gate 1` (new, not yet run): practise only where a ridge readout of the world model on Terra's own per-frame ratings is at or above
+  Terra's median life peak (offline on A3-trace2: held-out rank 0.69, opens only in the course).
+- The search path (`--go 1`) is kept but off: R323 and R325 show it cannot steer.
+- Fits read replays from the file (one shared page cache), so three fits run at once (A0-world8 used all three GPUs).
 
 ## Known holes (next)
 
-1. A place sense that holds across lives, learned without labelling revisits as far (loop closure across own lives, own odometry);
-   gate: fine cross-life place AUC and cross-life steering in scripts/aim_fit.py's evaluator (R319 0.766 and 0.216).
-2. Until then, engage the search only where its own signal is trustworthy (within the life where the target was seen, or never).
-3. Old L-series active-run records need `scripts/lab.py stop` (their results exist).
+1. Practice must be on when a body is beside the post (A3-trace2: 17% of the time within 150 u) - A4-run tests the rating gate.
+2. On the stake top the habit's stick carries Mario off; still A+Z chunks are the practice draws that pound.
+3. The last leg after a release (the star behind the gate) needs a learned policy at the frontier: the hands acting there.
 
 ## Retained states
 
 - Baselines: q4_parent (R237), q4_c1_learn (R241), q4_pay_learn (R262), squirrel_practice_castle (R177).
-- World model of record: runs/lab/A0-world5/20261101-094431/off/world.pt. Runs: L7-*, L8-*, L9-run, A0-world*, A1-trace*, A2-run.
-- Codex meter 71 of 80 until 11-04 19:11. Disk about 580 GB free.
+- Runs: L8-run, L9-run (ckpt_u234059.pt = the 120-minute checkpoint used as habit), A0-world*, A1-trace*, A2-run, A3-trace*, A3-run.
+- Cross-life matches: runs/lab/aim-closure/20261101/. Codex meter 72 of 80 until 11-04 19:11. Disk about 570 GB free.
