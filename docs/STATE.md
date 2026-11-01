@@ -1,4 +1,4 @@
-# State (core, 2026-11-01 01:15): START HERE - this file, then D042-D045 and result rows R303-R307
+# State (core, 2026-11-01 01:30): START HERE - lab/proposals/2026-11-01-next-session-handoff.md (D046), then this file, D042-D046, R303-R307
 
 - **11-01 night (D042, the owner: "complete the build in one go and then test it and run brain surgery on it after live runs"):**
   - **The full build** (commit 36f485d2; every part behind a switch that defaults off - with all off it trains bit-identically to
@@ -18,8 +18,9 @@
   - **Nothing running (11-01 ~01:15).** L6-run2 (D044 restart with --focus-harm 1 and --sense-adv 1.0) was stopped by the owner after
     10 live minutes (D045, R307): its corrections held self-imitation at 0.17 where L6-run's climbed to 0.31, but no 3-hour run of this
     system can reach a star (odds under 5 percent) while the pay rule pays mostly for the commute. **Waiting for the owner's next
-    instruction before any new run.** Proposed next: test offline, on stored play, a pay rule whose records do not fully reset at each
-    6-minute restart (pay where the agent has not yet succeeded - the post, the mountain), then a long run with it and --judge-zoom.
+    instruction before any new run.** Next (D046, the owner): no commute pay (records must not reset at every restart), Terra's budget
+    on frontier progress, --judge-zoom live, Terra's own per-star milestones, the full system, sign of life on short gated runs before
+    any long run - step by step in lab/proposals/2026-11-01-next-session-handoff.md.
   - Codex meter 61-62 of the 80 cap until 11-04 19:11 (the account shows two free full-reset credits - the owner's, untouched).
 
 - **System map (31 Oct, 68586e07):** docs/SYSTEM.md (code map with line numbers, every pay signal and loss, the measured pull,
