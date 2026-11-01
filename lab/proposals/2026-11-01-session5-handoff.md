@@ -62,7 +62,7 @@ Read first: this file, docs/STATE.md, results R325-R328, lab/cards/A3-run.md, an
 
 ## Next (for the owner to choose)
 
-1. Read A5-run: lives with 2 and 3 pounds on the post top (scratch trace_read.py style: telemetry for evaluation only), the release
+1. Read A5-run: lives with 2 and 3 pounds on the post top (scripts/stake_read.py <run>/aim: telemetry for evaluation only; scripts/stake_film.py films stake-top visits), the release
    (Mario's height on the post top falls a notch per pound: 973, 908, ...), and the frozen hands.
 2. Let the hands act inside the gated frontier half the time (learning compounds within the run), as the B1 card for Q4.
 3. Keep the habit frozen; never train it (R314's drift).
