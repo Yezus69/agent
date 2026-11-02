@@ -1,4 +1,4 @@
-# State (core, 2026-11-01 19:05 CST): four pounds on the post (R328, R330, R333); no release yet; A7-run (release test) running
+# State (core, 2026-11-01 20:20 CST): four pounds on the post (R328, R330, R333); no release yet (R334); A8-run running
 
 - **Distance to the bar:** 0 of 120 stars; four ground pounds on the Chain Chomp's post today (R328, R330, R333), never two in one
   life (a release needs three). Q4 [B1], day 3,
@@ -28,8 +28,10 @@
   before a first death 35/48 vs 27, deaths 27 vs 38).
 - **R333 (A6-run, BR):** with Terra off the gate went stale and practice never ran beside the post; the habit (senses back) pounded
   the post once by itself, then walked off and pounded the grass twice within 2.3 s - two short of a release. Fixed: --world-reload 0.
-- **A7-run (running since 18:58, read about 20:30):** stand-or-move practice periods (--practice-commit 1), gate kept valid; the
-  release test.
+- **R334 (A7-run, VN):** committed stand-or-move practice periods kept bodies away from the post (0.65 s per course body-h within
+  150 u), no pound. Practice versus approach is the open trade-off (handoff: "Practice versus approach").
+- **A8-run (running since 20:18, read about 21:45):** gate narrowed to the top 4% of predictions (on lived frames: open 70% of the
+  time beside the post, 5.6% of the course), mixed practice, gate kept valid, Terra off.
 
 ## The system now (scripts/aim.py, couch/agent/aim.py; 29 tests in couch/tests/test_aim.py)
 

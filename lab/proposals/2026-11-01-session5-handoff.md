@@ -2,7 +2,7 @@
 
 Read first: this file, docs/STATE.md, results R325-R328, lab/cards/A3-run.md, and the two films named below.
 
-## What this session measured (11-01 11:50-19:10 CST)
+## What this session measured (11-01 11:50-20:20 CST)
 
 1. **A learned cross-life place sense is not the way to the stake (R325, 10th place attempt since R315).**
    - The agent's own play holds precise cross-life matches: mutual nearest neighbours by token similarity whose 1-s
@@ -64,8 +64,10 @@ Read first: this file, docs/STATE.md, results R325-R328, lab/cards/A3-run.md, an
    player kept reloading a changing world model), so practice never ran beside the post. Its one pound on the top came from the habit
    itself (with its senses back), and the same body then pounded the grass twice within 2.3 s after walking off: two pounds short of a
    release. Fixed: `--world-reload 0` keeps the player's world model fixed so a gate fitted at the start stays valid.
-10. **A7-run (running since 18:58, training to about 20:15, read about 20:30; R334):** A6's system with `--practice-commit 1`
-   (a practice period that starts standing keeps standing) and `--world-reload 0`, Terra's reviews off. The release test.
+10. **A7-run (R334, VN):** committed stand-or-move periods kept bodies away from the post (0.65 s per course body-h within 150 u,
+   the least today), 14 stake-top episodes, no pound on the top. A standing period freezes a body wherever practice starts.
+11. **A8-run (running since 20:18, read about 21:45; R335):** the gate narrowed to the top 4% of predictions, periods mixing standing
+   and moving chunks again, the gate kept valid, Terra off.
 
 ## Practice versus approach, measured (the knob for the next run)
 
@@ -98,9 +100,8 @@ the second and third pounds. The same walk-off followed every pound today. Optio
 
 ## Next (for the owner to choose)
 
-1. Read A7-run (runs/lab/A7-run/20261101-185759; its card writes stake_read.json): lives with 2-3 pounds on the post top (3 = the
-   release), practice share on the stake top, pounds per course body-hour (scripts/stake_film.py films stake-top visits; the post top
-   falls a notch per pound: 973, 908, ...). Record it as R334.
+1. Read A8-run (runs/lab/A8-run/20261101-201802; its card writes stake_read.json): time within 150 u of the post (bar 2.0 s per course
+   body-h), pounds on the post top, lives with 2-3 pounds (3 = the release; the top falls a notch per pound: 973, 908, ...); record R335.
 2. Let the hands act inside the gated frontier half the time (learning compounds within the run), as the B1 card for Q4. The hands
    trained only from watching (A4-run2 -> A5-run) did not improve (frontier 16/48 -> 12/48): they need to act where they learn.
 3. Keep the habit frozen; never train it (R314's drift).
