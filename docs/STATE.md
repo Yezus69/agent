@@ -1,7 +1,7 @@
-# State (core, 2026-11-01 20:20 CST): four pounds on the post (R328, R330, R333); no release yet (R334); A8-run running
+# State (core, 2026-11-01 21:40 CST): five pounds on the Chain Chomp's post today (R328-R335), never two in a life; nothing running
 
-- **Distance to the bar:** 0 of 120 stars; four ground pounds on the Chain Chomp's post today (R328, R330, R333), never two in one
-  life (a release needs three). Q4 [B1], day 3,
+- **Distance to the bar:** 0 of 120 stars; five ground pounds on the Chain Chomp's post today (R328, R330, R333, R335), never two in
+  one life (a release needs three). Q4 [B1], day 3,
   closes 11-06. Handoff: lab/proposals/2026-11-01-session5-handoff.md (session 4 of 11-01).
 - **R325 (A0-world8, VN):** the agent's own play holds precise cross-life matches (482k, 99% within 300 u; scripts/aim_closure.py), but
   as world-model labels they leave fine place (0.739) and steering (0.230) at R319's level, equal to a shuffled control. Steering is
@@ -30,8 +30,10 @@
   the post once by itself, then walked off and pounded the grass twice within 2.3 s - two short of a release. Fixed: --world-reload 0.
 - **R334 (A7-run, VN):** committed stand-or-move practice periods kept bodies away from the post (0.65 s per course body-h within
   150 u), no pound. Practice versus approach is the open trade-off (handoff: "Practice versus approach").
-- **A8-run (running since 20:18, read about 21:45):** gate narrowed to the top 4% of predictions (on lived frames: open 70% of the
-  time beside the post, 5.6% of the course), mixed practice, gate kept valid, Terra off.
+- **R335 (A8-run, VN):** the gate narrowed to the top 4% restored the approach (2.1 s per course body-h within 150 u) and gave 34
+  stake-top episodes, but 1 pound on the top. Day total: 5 pounds on the post top in about 400 course body-h, never two in a life.
+- **Nothing is running.** Next (owner's choice, handoff "Next"): the hands act in the gated frontier and Terra's pay teaches them the
+  pound - needs Terra (Codex 77 of 80 until 11-04 19:11).
 
 ## The system now (scripts/aim.py, couch/agent/aim.py; 29 tests in couch/tests/test_aim.py)
 
@@ -55,5 +57,6 @@
 ## Retained states
 
 - Baselines: q4_parent (R237), q4_c1_learn (R241), q4_pay_learn (R262), squirrel_practice_castle (R177).
-- Runs: L8-run, L9-run (ckpt_u234059.pt = the 120-minute checkpoint used as habit), A0-world*, A1-trace*, A2-run, A3-trace*, A3-run.
+- Runs: L8-run, L9-run (ckpt_u234059.pt = the 120-minute checkpoint used as habit), A0-world*, A1-trace*, A2-run, A3-trace*, A3-run,
+  A4-run*, A5-run, A5-senses, A6-run, A7-run, A8-run (latest hands and world model: runs/lab/A8-run/20261101-201802/aim).
 - Cross-life matches: runs/lab/aim-closure/20261101/. Codex meter 77 of 80 until 11-04 19:11. Disk about 570 GB free.

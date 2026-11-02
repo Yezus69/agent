@@ -1,8 +1,8 @@
-# Handoff 2026-11-01 (session 4 -> 5): four pounds on the Chain Chomp's post; the thinker directs the hands' buttons
+# Handoff 2026-11-01 (session 4 -> 5): five pounds on the Chain Chomp's post; the thinker directs the hands' buttons
 
 Read first: this file, docs/STATE.md, results R325-R328, lab/cards/A3-run.md, and the two films named below.
 
-## What this session measured (11-01 11:50-20:20 CST)
+## What this session measured (11-01 11:50-21:40 CST)
 
 1. **A learned cross-life place sense is not the way to the stake (R325, 10th place attempt since R315).**
    - The agent's own play holds precise cross-life matches: mutual nearest neighbours by token similarity whose 1-s
@@ -66,8 +66,12 @@ Read first: this file, docs/STATE.md, results R325-R328, lab/cards/A3-run.md, an
    release. Fixed: `--world-reload 0` keeps the player's world model fixed so a gate fitted at the start stays valid.
 10. **A7-run (R334, VN):** committed stand-or-move periods kept bodies away from the post (0.65 s per course body-h within 150 u,
    the least today), 14 stake-top episodes, no pound on the top. A standing period freezes a body wherever practice starts.
-11. **A8-run (running since 20:18, read about 21:45; R335):** the gate narrowed to the top 4% of predictions, periods mixing standing
-   and moving chunks again, the gate kept valid, Terra off.
+11. **A8-run (R335, VN):** the gate narrowed to the top 4% restored the approach (2.1 s per course body-h within 150 u) and gave 34
+   stake-top episodes (the most today; 16 of 51 jumps within 150 u reached the top), but 1 pound on the top and no life with two:
+   with less practice everywhere, fewer jump+Z tries fall on the moments Mario stands on the top.
+
+**Tally for the day:** 5 ground pounds on the post top in about 400 course body-hours of training (A3-run 1, A4-run2 2, A6-run 1,
+A8-run 1), never two in one life; every time Mario left the top within 1-3 ticks. Before today: 0 in the record for the learning system.
 
 ## Practice versus approach, measured (the knob for the next run)
 
@@ -100,8 +104,9 @@ the second and third pounds. The same walk-off followed every pound today. Optio
 
 ## Next (for the owner to choose)
 
-1. Read A8-run (runs/lab/A8-run/20261101-201802; its card writes stake_read.json): time within 150 u of the post (bar 2.0 s per course
-   body-h), pounds on the post top, lives with 2-3 pounds (3 = the release; the top falls a notch per pound: 973, 908, ...); record R335.
+1. The release by learning, not by more random practice: a B1 card where the hands act inside the gated frontier half the time and
+   Terra's reviews pay the pounds (Terra is needed for that pay: Codex is at 77 of the 80 cap until 11-04 19:11, so either raise the
+   cap or wait). The hands have watched 5 pounds and about 120 stake-top visits; random practice draws cannot keep Mario on the top.
 2. Let the hands act inside the gated frontier half the time (learning compounds within the run), as the B1 card for Q4. The hands
    trained only from watching (A4-run2 -> A5-run) did not improve (frontier 16/48 -> 12/48): they need to act where they learn.
 3. Keep the habit frozen; never train it (R314's drift).
