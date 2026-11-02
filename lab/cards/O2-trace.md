@@ -13,7 +13,7 @@ p_success: 0.6
 stop: instrument failures only (a crash, NaN, a stalled learner); the planned read is the surgery after 20 live minutes
 command: |
   export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
-  O=/home/yezus/agent/runs/core/o1/M_net.pt
+  O=/home/yezus/agent/runs/core/o1/S_net.pt
   S=/home/yezus/agent/runs/core/saves
   C="--envs 32 --minutes 20 --ckpt $O --restart-every 20 --keep-min 10 --death-cost 0.1 --plan half"
   ~/venvs/gpu/bin/python scripts/one.py --run $LAB_RUN/learn $C --device cuda:2 --gpus 2 --learn-device cuda:1 --seed 211 --saves $S/learn > $LAB_RUN/learn.log 2>&1 &
@@ -27,7 +27,7 @@ command: |
   wait
 ---
 
-Session 1 of 11-02 (lab/proposals/2026-11-02-one.md, v2). The first live run of the whole one system, from O1-fit's M network
+Session 1 of 11-02 (lab/proposals/2026-11-02-one.md, v2). The first live run of the whole one system, from O1-fit's S network (28M; it beat the 122M one on every held-out gate at equal time, R349)
 (fitted on the agent's own L8/L9 replays, copying L9's choices). Both players and all 64 games share the RTX PRO 5000; each arm's
 learner has its own 4090. Pay: Terra's records above its bar (carried from runs/core/terra/judge.jsonl) and its named events, coins
 0.1, stars 50, deaths 0.1, pain 0.1/8 per health unit. The planning half is bodies 0, 1, 4, 5, ... (both value parities).

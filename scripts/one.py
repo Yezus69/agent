@@ -182,7 +182,7 @@ def evaluate(a):
     KMAX = max(horizons)
     for path, pp in zip(a.replays, a.pp):
         ring = Frozen(path, pp)
-        name = Path(path).parts[-3]
+        name = Path(path).stem
         auc = {k: [] for k in horizons}
         pred = {k: [] for k in horizons}
         pers = {k: [] for k in horizons}
