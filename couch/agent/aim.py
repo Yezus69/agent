@@ -265,22 +265,23 @@ def kl_ref(ref, cur):
     return (p0 * (p0.log() - p1.log())).sum(-1) + (b0 * (b0.log() - b1.log()) + (1 - b0) * ((1 - b0).log() - (1 - b1).log())).sum(-1)
 
 
-def resid_loss(net, th, xs, a0, a1, hl, act, G, lb, kl=0.1, beta=1.0, sig=0.05, wmax=20.0, rmax=5.0, pi=True):
+def resid_loss(net, th, xs, a0, a1, hl, act, G, lb, kl=0.5, beta=1.0, sig=0.5, wmax=20.0, pi=True):
     d, vl = net(xs, a0, a1)
     lg = hl.float() + d
     v = th.mean(vl).detach()
     lv = th.loss(vl, G).mean()
     A = G - v
     sd = A.std().clamp(min=sig)
-    ratio = torch.exp(logp(hl.float(), act) - lb.float()).clamp(max=rmax).detach()
-    w = (torch.exp((A / sd).clamp(-3.0, 3.0) / beta).clamp(max=wmax) * ratio).detach()
+    w = torch.exp((A / sd).clamp(-3.0, 3.0) / beta).clamp(max=wmax).detach()
+    wc = w - w.mean()
     lp = logp(lg, act)
-    lpi = -(w * lp).sum() / w.sum().clamp(min=1e-3)
+    lpi = -(wc * lp).mean()
     k = kl_ref(hl.float(), lg).mean()
     loss = lv + (lpi + kl * k if pi else 0.0)
     with torch.no_grad():
-        st = {"awr_w": float(w.mean()), "w_max": float(w.max()), "ratio": float(ratio.mean()), "ratio_lo": float((ratio < 0.5).float().mean()), "adv_sd": float(A.std()),
-              "v": float(v.mean()), "G": float(G.mean()), "lp": float(lp.mean()), "kl": float(k), "d_abs": float(d.abs().mean()), "d_max": float(d.abs().max())}
+        ratio = torch.exp(logp(hl.float(), act) - lb.float())
+        st = {"awr_w": float(w.mean()), "w_max": float(w.max()), "wc_abs": float(wc.abs().mean()), "ratio": float(ratio.mean()), "ratio_lo": float((ratio < 0.5).float().mean()),
+              "adv_sd": float(A.std()), "v": float(v.mean()), "G": float(G.mean()), "lp": float(lp.mean()), "kl": float(k), "d_abs": float(d.abs().mean()), "d_max": float(d.abs().max())}
     return loss, st
 
 

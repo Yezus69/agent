@@ -115,30 +115,29 @@ def test_paid_action_gains_and_unpaid_loses_and_value_warmup_leaves_the_correcti
     assert st["kl"] > 0.0
 
 
-def test_without_a_signal_the_correction_returns_to_the_habit_even_on_data_from_a_drifted_policy():
+def test_without_a_signal_the_correction_neither_memorizes_its_samples_nor_follows_a_drifted_behaviour():
     torch.manual_seed(1)
-    B = 2000
-    xs = [torch.zeros(B, 15, 20, 64, dtype=torch.int8) for _ in Resid.STACK]
+    B = 256
+    xs = [torch.randint(-60, 60, (B, 15, 20, 64), dtype=torch.int8) for _ in Resid.STACK]
     a = torch.zeros(B, 8, dtype=torch.uint8)
     hl = torch.zeros(B, NA)
     hl[:, STICK:] = -2.0
     played = torch.zeros(NA)
     played[5], played[STICK:] = 3.0, -2.0
-    act = sample(played.expand(B, NA).clone())
     G = torch.zeros(B)
-    out = {}
-    for name, lb in (("weighted", logp(played.expand(B, NA), act)), ("unweighted", logp(hl, act))):
+    for behaviour in (hl[0], played):
+        act = sample(behaviour.expand(B, NA).clone())
         net, th = Resid(), TwoHot()
         opt = torch.optim.Adam(net.parameters(), 3e-3)
-        for _ in range(60):
-            loss, st = resid_loss(net, th, xs, a, a, hl, act, G, lb, kl=0.0)
+        for _ in range(80):
+            loss, st = resid_loss(net, th, xs, a, a, hl, act, G, logp(behaviour.expand(B, NA), act))
             opt.zero_grad()
             loss.backward()
             opt.step()
         with torch.no_grad():
-            d = net([x[:1] for x in xs], a[:1], a[:1])[0][0, :STICK]
-        out[name] = float(d[5] - d.mean())
-    assert abs(out["weighted"]) < 0.5 < out["unweighted"]
+            lg = hl + net(xs, a, a)[0]
+            gain = float((logp(lg, act) - logp(hl, act)).mean())
+        assert abs(gain) < 0.05 and st["kl"] < 0.01
 
 
 def fake_thinker(ring, lives, run, **kw):
