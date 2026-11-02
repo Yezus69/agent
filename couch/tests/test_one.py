@@ -201,3 +201,43 @@ def test_the_planner_follows_its_own_policy_when_imagined_scores_differ_by_less_
         h = net(*seq(4))[:, -1]
         _, tgt, st = plan(net, th, h, n=64, k=3, floor=0.05, gen=torch.Generator().manual_seed(0))
     assert st["spread"] < 0.05 and st["w_max"] < 0.1
+
+
+def test_terra_reviews_relabel_zooms_pays_named_events_and_rates_rows(tmp_path):
+    import json
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+    one = drv()
+    n = 2
+    ring, _ = blank_ring(n, 420, cap=n * 600)
+    lives = one.Lives(tmp_path, n)
+    (tmp_path / "rubrics").mkdir()
+    json.dump({"stars": [{"star": "a star", "milestones": [{"name": "walk", "looks": "a field"}, {"name": "climb", "looks": "a slope"}]}]}, open(tmp_path / "rubrics" / "stars0.json", "w"))
+
+    class S2:
+        def ask(self, text, imgs, schema=None, key=None, scale=1):
+            f = Future()
+            frames = [{"n": k + 1, "place": "field", "progress": 40.0 + k} for k in range(96)]
+            f.set_result({"frames": frames, "events": [{"n": 3, "what": "a lasting step"}]} if str(key).startswith("z") else {"frames": frames, "buttons": ["A+Z"]})
+            return f
+
+    a = SimpleNamespace(seed=0, bar_need=1, bar_from="", judge_keep=1500.0, min_life=2.0, judge_review=4, judge_frames=24, judge_zoom=2, zoom_before=15.0, zoom_after=5.0,
+                        event_pay=1.0, events_max=4, judge_every=0.0)
+    th = one.Thinker(a, tmp_path, ring, lives, S2(), "a game", lambda i: 0)
+    th.tbar.hist = [30.0]
+    frames = np.zeros((n, 48, 64, 3), np.uint8)
+    for t in range(400):
+        th.tick(t, frames)
+        if t == 300:
+            lives.end(0, t, "death")
+    th.t_next = 0.0
+    for t in range(400, 404):
+        th.tick(t, frames)
+        th.step(t, 0)
+    rows = [json.loads(x) for x in open(tmp_path / "judge.jsonl")]
+    kinds = [r["kind"] for r in rows]
+    assert "review" in kinds and "zoom" in kinds, kinds
+    zoom = next(r for r in rows if r["kind"] == "zoom")
+    assert zoom["events_paid"] and float(ring.r[zoom["events_paid"][0] % ring.c, 0]) >= 1.0
+    assert ring.jd[:300, 0].all() and not ring.jd[:, 1].any()
+    assert np.isfinite(ring.rt[:300, 0].astype(np.float32)).sum() >= 8 and th.bias()[0]

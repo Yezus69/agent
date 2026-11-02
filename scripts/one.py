@@ -646,7 +646,7 @@ class Thinker:
         i, life, born, end = int(p["body"]), int(p["life"]), int(p["born"]), int(p["end"])
         sm = smooth3([v for _, v in ks])
         kpk = end if p.get("star") else ks[int(np.argmax(sm))][0]
-        zk = self.ticks(i, life, max(born, kpk - 10 * self.a.zoom_before), min(end, kpk + 10 * self.a.zoom_after))[-96:]
+        zk = self.ticks(i, life, max(born, kpk - int(10 * self.a.zoom_before)), min(end, kpk + int(10 * self.a.zoom_after)))[-96:]
         if len(zk) < 8:
             self.judged(i, lo, hi, p["coarse"][0], p["coarse"][1], star=p["star"])
             return
