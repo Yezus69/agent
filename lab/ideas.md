@@ -91,3 +91,13 @@ negative outcomes do not reach motor gradients. No queued idea authorizes more t
   (castle 263/1,401 vs 5/1,164, AWR credit defect), A33 n1 (power-on to the Chomp, 776 pounds near the post, 2 hits), FAILED.md
   "S2 as a dense judge of clip pairs", "Potential-ranked frame goals" (0.17 inside Bob-omb), "Rewards from a learned reader or
   verifier without guards". Awaiting the owner's decisions listed in the proposal.
+
+- **2026-11-02, review of one (claude-opus-5-5), after the owner restated (16:30) "Planning by search is needed ... wm should have
+  long horizon that actually helps and matters given our compute".** Search in one barely chooses: across R354/R356 the 64 imagined
+  futures differ by 0.002-0.011 pay units, under the planner's fixed 0.05 floor, so the search half mostly replays its policy
+  (R350's search gain, frontier 7 vs 5 of 32, was measured before the floor existed). Next, one change at a time after O3-run's
+  verdict: (1) search selects on the critic's own advantage scale instead of a fixed floor, read as frozen search vs policy on the
+  same checkpoint; (2) imagination as long as the world model stays accurate (executed-vs-shuffled AUC 0.89 at 5.1 s now);
+  (3) hand-set pieces cut where a learned one does the job; (4) M live (the learner is replay-ratio-bound at 4.1 of S's 11.6
+  updates/s). Prior: A32 MuZero-style search (10-04), A42 64-proposal planner without a policy (10-20), A05 imagination AC (08-18);
+  R323 search worse than habit; R351 floor added. Read at O3-run's verdict.
