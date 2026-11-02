@@ -1,4 +1,4 @@
-# State (core, 2026-11-02 07:45 CST): the policy that plays now learns (grow.py); traces R336-R337 fixed two learner defects; G0-trace3 running
+# State (core, 2026-11-02 08:35 CST): the policy that plays now learns where the thinker pays (R340); G1-run (4 h, learn vs thinker-off) running
 
 - **Distance to the bar:** 0 of 120 stars. Five ground pounds on the Chain Chomp's post on 11-01 (R328-R335), never two in one life, all
   from the thinker's button practice on a frozen habit - nothing that played ever learned from them. Q4 [B1], day 4, closes 11-06.
@@ -11,22 +11,25 @@
 - **The system now: scripts/grow.py (couch/agent/aim.py `Resid`, `resid_loss`; 14 plumbing tests in couch/tests/test_grow.py).**
   - The frozen habit (L9's 120-minute checkpoint, baseline `l9_habit`) scores every pad; a correction network on frozen DINOv3 frames adds
     a logit change (zero at the start); the pad is sampled from the sum and held with p 0.75.
-  - Learning: advantage-weighted regression on exact returns, each sample weighted by habit over played probability of its pad (stored
-    per row), plus KL 0.1 to the habit. Only lives whose pay is final train.
+  - Learning: centred advantage weights on exact returns (zero-advantage samples push nothing), advantages from two value heads
+    cross-fitted by body parity, the analytic KL 0.5 to the habit, advantage floor 0.5 pay units, replay 8 per judged row. Only lives
+    whose pay is final train.
   - Pay: star 50, coin 0.1, death 0.5, Terra's records above its median life peak, and events - in a zoom (0.3-s frames, -15 s to +5 s)
     around each above-bar life's peak Terra names lasting steps toward a star; each is paid 1.0 at its frame (at most 4 a life).
   - Exploration (training only): each review names the buttons the next step needs; where the correction's own value is in its top 10%
-    they get a 1.5 logit boost, inside the stored played probability, so the learner removes it.
+    they get a 1.5 logit boost, inside the stored played probability.
   - Games restart every 20 game-minutes or at a sensed game over. No world model, search, library, gate or targets in the loop.
-- **R336 (G0-trace, BR):** every link ran (Terra 41 calls, relabels, zooms with finer pay, judged rows), but the learner drew too few
-  judged rows (5.75 updates/s). Fixed: it draws from a list of judged, fresh, lit rows.
-- **R337 (G0-trace2, BR):** with no signal, the control's correction drifted as far as learn's (KL 0.5-0.7 within minutes; random-row
-  dlogp +1.4): the regression copied its own samples. And the row filter dropped camera decisions, so both cut C_LEFT from 8-10% to 4%.
-  Fixed: importance weights; no outcome-based filter. Frozen s9001 through grow.py: the habit 29/48 castle before a first death,
-  16/48 within 300 u of the post, 9/48 within 150 u.
-- **Running:** G0-trace3 (the exact G1-run command, 12 minutes, both arms) - instruments only. Then G1-run (lab/cards/G1-run.md): learn
-  (Terra on) and control (thinker off), 32 bodies each, 4 live hours, frozen reads after training on seeds 9001-9004; primary bodies
-  within 150 u of the post (habit 9/48), retention castle before a first death >= 0.85 of the habit's.
+- **Five traces, four learner defects found by their own controls and fixed (R336-R340):** sparse random draws (R336); the correction
+  copying its own drift and a row filter that dropped camera presses (R337); memorizing sampled pads (R338, random-row dlogp +1.6);
+  the value head memorizing each row's return so advantages vanished (R339, event advantage 0.04). R340 (SP): on the 297 paid record
+  rows the executed pads gained +0.024 to +0.055 nats, against -0.0007 on random rows and -0.0018 in the control; one example: a stick
+  the habit gave 0.027, followed by Terra's record 1.6 s later, rose to 0.434 (lab/cards/G1-run.trace.md).
+- **First thinker event (G0-trace4):** "Collects the red coin above Chain Chomp's stake", paid 1.0 at its frame.
+- **Frozen base rates through grow.py (R337, s9001):** the habit 29/48 castle before a first death, 16/48 within 300 u of the post,
+  9/48 within 150 u.
+- **Running: G1-run** (lab/cards/G1-run.md), launched 08:32: learn (Terra on, exploration on) and control (thinker off), 32 bodies each,
+  4 live hours, a checkpoint every 30 minutes; surgery and frozen reads after training (seeds 9001-9004; the whole curve on 9001),
+  read about 14:20. Primary: bodies within 150 u of the post (habit 9/48); retention: castle before a first death >= 0.85 x habit.
 
 ## Next after G1-run
 
