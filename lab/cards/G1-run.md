@@ -15,7 +15,7 @@ max_hours: 6
 codex_budget_pct: 12
 arms:
   - name: learn
-    what: G0-trace's system (L9's 120-minute checkpoint as the habit with its scalar senses, the correction on frozen DINOv3 frames with KL 0.5 to the habit, Terra's reviews 16 lives a round, zooms of the 6 highest above-bar lives with events paid 1.0, death 0.5, coin 0.1, star 50, 20-minute restarts), 32 bodies, started from G0-trace's starting correction (A8-run's hands trunk and value head, correction head at zero), 4 live hours, a checkpoint every 30 minutes
+    what: G0-trace's system (L9's 120-minute checkpoint as the habit with its scalar senses, the correction on frozen DINOv3 frames, its samples weighted by the habit over the played probability and KL 0.1 to the habit, Terra reviews 24 lives a round, zooms of the 6 highest above-bar lives with events paid 1.0, death 0.5, coin 0.1, star 50, 20-minute restarts), 32 bodies, started from G0-trace's starting correction (A8-run's hands trunk and value head, correction head at zero), 4 live hours, a checkpoint every 30 minutes
   - name: frozen
     baseline: l9_habit
     what: the habit alone through the same driver (the learn arm's ckpt_u0, a zero correction)
@@ -29,7 +29,7 @@ command: |
   R9=/home/yezus/agent/runs/lab/L9-run/20261101-053858/front
   A8=/home/yezus/agent/runs/lab/A8-run/20261101-201802/aim
   C="--envs 32 --minutes 240 --habit $R9/ckpt_u234059.pt --init $A8/hands.pt --restart-every 20 --keep-min 30"
-  ~/venvs/gpu/bin/python scripts/grow.py --run $LAB_RUN/learn $C --device cuda:2 --gpus 2 --learn-device cuda:1 --seed 81 --judge-every 120 --judge-review 16 --judge-zoom 6 --judge-cap 98 > $LAB_RUN/learn.log 2>&1 &
+  ~/venvs/gpu/bin/python scripts/grow.py --run $LAB_RUN/learn $C --device cuda:2 --gpus 2 --learn-device cuda:1 --seed 81 --judge-every 120 --judge-review 24 --judge-zoom 6 --judge-cap 98 > $LAB_RUN/learn.log 2>&1 &
   p1=$!
   sleep 90
   ~/venvs/gpu/bin/python scripts/grow.py --run $LAB_RUN/control $C --device cuda:0 --gpus 2 --learn-device cuda:0 --seed 82 --judge-every 0 > $LAB_RUN/control.log 2>&1 &

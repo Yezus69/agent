@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("KMP_BLOCKTIME", "0")
-from couch.agent.aim import NB, NEUTRAL, STICK, L, Resid, Ring, TwoHot, gather, resid_from, resid_loss, sample, serve_inputs
+from couch.agent.aim import NB, NEUTRAL, STICK, L, Resid, Ring, TwoHot, gather, logp, resid_from, resid_loss, sample, serve_inputs
 from couch.agent.judge import BASE, DEV, GAME_RUBRIC, REVIEW, ZOOM_EVENTS, game_review_prompt, game_rubric_prompt, game_zoom_events_prompt, life_sheets
 from aim import jsonl, publish, relabel
 from squirrel import BUTTONS, Archive, Scalars, Senses, Telem, TerraBar, pads, smooth3
@@ -212,7 +212,8 @@ def batch(ring, X, A, HL, r, b, dev):
     a0, a1 = gather(A, ks[0], b, dev), gather(A, np.where(ring.same(r - 1, r, b), r - 1, r) % ring.c, b, dev)
     act = torch.as_tensor(ring.a[(r + 1) % ring.c, b], device=dev)
     G = torch.as_tensor(ring.G[r % ring.c, b], device=dev, dtype=torch.float32)
-    return xs, a0, a1, gather(HL, ks[0], b, dev), act, G
+    lb = torch.as_tensor(ring.lb[r % ring.c, b], device=dev, dtype=torch.float32)
+    return xs, a0, a1, gather(HL, ks[0], b, dev), act, G, lb
 
 
 def trainable(ring):
@@ -267,9 +268,9 @@ def learner(cfg, arrays):
         if len(r) < 64:
             cand = None
             continue
-        xs, a0, a1, hl, act, G = batch(ring, X, A, HL, r, b, dev)
+        xs, a0, a1, hl, act, G, lb = batch(ring, X, A, HL, r, b, dev)
         with torch.autocast("cuda", torch.bfloat16):
-            loss, st = resid_loss(net, th, xs, a0, a1, hl, act, G, kl=a.kl, beta=a.beta, sig=a.sig, pi=updates - u_start >= a.pi_warm)
+            loss, st = resid_loss(net, th, xs, a0, a1, hl, act, G, lb, kl=a.kl, beta=a.beta, sig=a.sig, pi=updates - u_start >= a.pi_warm)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         g = torch.nn.utils.clip_grad_norm_(net.parameters(), 100.0)
@@ -319,7 +320,7 @@ def main():
     ap.add_argument("--bs", type=int, default=512)
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--ratio", type=float, default=16.0, help="samples trained per newly judged ring row, at most")
-    ap.add_argument("--kl", type=float, default=0.5, help="weight of KL(habit || played policy) in the correction's loss")
+    ap.add_argument("--kl", type=float, default=0.1, help="weight of KL(habit || played policy) in the correction's loss")
     ap.add_argument("--beta", type=float, default=1.0)
     ap.add_argument("--sig", type=float, default=0.05, help="floor of the advantage scale")
     ap.add_argument("--pi-warm", type=int, default=2000, help="updates of the value head alone before the correction learns")
@@ -449,12 +450,15 @@ def main():
                 lg = hl + d
                 vt = th.mean(vl).float().cpu().numpy()
                 acc["d"] += float(d.abs().mean())
-            hp = sample(lg).cpu().numpy()
+            hs = sample(lg)
+            lbp = logp(lg, hs).float().cpu().numpy()
+            hp = hs.cpu().numpy()
             held = rng.random(n) < a.stick
             hp[held] = prev_pad[held]
             habit.prev, habit.held = hp.copy(), held.copy()
             if learn:
                 ring.hl[row % ring.c] = hl.cpu().numpy().astype(np.float16)
+                ring.lb[row % ring.c] = lbp
             lives.vpeak = np.maximum(lives.vpeak, vt)
             acc["v"] += float(vt.mean())
             if thinker is not None:

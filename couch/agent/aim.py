@@ -265,21 +265,22 @@ def kl_ref(ref, cur):
     return (p0 * (p0.log() - p1.log())).sum(-1) + (b0 * (b0.log() - b1.log()) + (1 - b0) * ((1 - b0).log() - (1 - b1).log())).sum(-1)
 
 
-def resid_loss(net, th, xs, a0, a1, hl, act, G, kl=0.5, beta=1.0, sig=0.05, wmax=20.0, pi=True):
+def resid_loss(net, th, xs, a0, a1, hl, act, G, lb, kl=0.1, beta=1.0, sig=0.05, wmax=20.0, rmax=5.0, pi=True):
     d, vl = net(xs, a0, a1)
     lg = hl.float() + d
     v = th.mean(vl).detach()
     lv = th.loss(vl, G).mean()
     A = G - v
     sd = A.std().clamp(min=sig)
-    w = torch.exp((A / sd).clamp(-3.0, 3.0) / beta).clamp(max=wmax).detach()
+    ratio = torch.exp(logp(hl.float(), act) - lb.float()).clamp(max=rmax).detach()
+    w = (torch.exp((A / sd).clamp(-3.0, 3.0) / beta).clamp(max=wmax) * ratio).detach()
     lp = logp(lg, act)
-    lpi = -(w * lp).sum() / w.sum().clamp(min=1.0)
+    lpi = -(w * lp).sum() / w.sum().clamp(min=1e-3)
     k = kl_ref(hl.float(), lg).mean()
     loss = lv + (lpi + kl * k if pi else 0.0)
     with torch.no_grad():
-        st = {"awr_w": float(w.mean()), "w_max": float(w.max()), "adv_sd": float(A.std()), "v": float(v.mean()), "G": float(G.mean()), "lp": float(lp.mean()),
-              "kl": float(k), "d_abs": float(d.abs().mean()), "d_max": float(d.abs().max())}
+        st = {"awr_w": float(w.mean()), "w_max": float(w.max()), "ratio": float(ratio.mean()), "ratio_lo": float((ratio < 0.5).float().mean()), "adv_sd": float(A.std()),
+              "v": float(v.mean()), "G": float(G.mean()), "lp": float(lp.mean()), "kl": float(k), "d_abs": float(d.abs().mean()), "d_max": float(d.abs().max())}
     return loss, st
 
 
@@ -433,7 +434,7 @@ def search(m, z, hid, lib, wz, bodies_chunk=8):
 
 SPEC = {"x": ((GRID[0], GRID[1], K), torch.int8), "a": ((1 + NB,), torch.uint8), "r": ((), torch.float32), "G": ((), torch.float32), "cnt": ((), torch.float32),
         "f": ((), torch.bool), "dead": ((), torch.bool), "h": ((), torch.bool), "lit": ((), torch.bool), "mode": ((), torch.uint8), "tg": ((), torch.int16), "seg": ((), torch.int64),
-        "hl": ((NA,), torch.float16), "jd": ((), torch.bool)}
+        "hl": ((NA,), torch.float16), "lb": ((), torch.float32), "jd": ((), torch.bool)}
 MC_H = 1500
 
 
@@ -475,7 +476,7 @@ class Ring:
         else:
             seg = np.zeros(self.n, np.int64)
         self.x[k], self.a[k], self.f[k], self.lit[k], self.h[k], self.mode[k], self.tg[k], self.seg[k] = x, a, f, lit, h, mode, tg, seg
-        self.r[k], self.G[k], self.cnt[k], self.dead[k], self.hl[k], self.jd[k] = 0.0, 0.0, 0.0, False, 0.0, False
+        self.r[k], self.G[k], self.cnt[k], self.dead[k], self.hl[k], self.lb[k], self.jd[k] = 0.0, 0.0, 0.0, False, 0.0, 0.0, False
         self.t = t + 1
         return t
 

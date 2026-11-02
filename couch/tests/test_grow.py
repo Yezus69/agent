@@ -7,7 +7,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-from couch.agent.aim import NA, STICK, Hands, Resid, Ring, TwoHot, kl_ref, logp, resid_from, resid_loss, serve_inputs
+from couch.agent.aim import NA, STICK, Hands, Resid, Ring, TwoHot, kl_ref, logp, resid_from, resid_loss, sample, serve_inputs
 from grow import Lives, Thinker, batch
 
 
@@ -47,7 +47,7 @@ def test_the_learners_rows_pair_each_state_with_the_habit_scores_and_the_pad_cho
     ring = fake_ring()
     X, A, HL = torch.from_numpy(ring.x), torch.from_numpy(ring.a), torch.from_numpy(ring.hl)
     r, b = np.array([30, 77]), np.array([0, 1])
-    xs, a0, a1, hl, act, G = batch(ring, X, A, HL, r, b, "cpu")
+    xs, a0, a1, hl, act, G, lb = batch(ring, X, A, HL, r, b, "cpu")
     assert hl[:, 0].tolist() == [30.0, 77.0]
     assert act[:, 0].tolist() == [31 % 25, 78 % 25]
     assert a0[:, 0].tolist() == [30 % 25, 77 % 25]
@@ -60,7 +60,7 @@ def test_the_player_feeds_the_correction_what_the_learner_trains_on():
     hist_x = np.stack([ring.x[k] for k in range(55, 60)])
     hist_a = np.stack([ring.a[k] for k in range(58, 60)])
     sx, sa0, sa1 = serve_inputs(hist_x, hist_a, np.array([50]), Resid.STACK)
-    xs, a0, a1, _, _, _ = batch(ring, X, A, HL, np.array([59]), np.array([0]), "cpu")
+    xs, a0, a1, _, _, _, _ = batch(ring, X, A, HL, np.array([59]), np.array([0]), "cpu")
     for p, q in zip(sx, xs):
         assert np.array_equal(p, q.numpy())
     assert np.array_equal(sa0, a0.numpy()) and np.array_equal(sa1, a1.numpy())
@@ -98,13 +98,14 @@ def test_paid_action_gains_and_unpaid_loses_and_value_warmup_leaves_the_correcti
     act = torch.zeros(B, 8, dtype=torch.uint8)
     act[:, 0] = torch.arange(B) % STICK
     G = (act[:, 0] == 3).float() - (act[:, 0] == 7).float()
-    loss, st = resid_loss(net, th, xs, a, a, hl, act, G, kl=0.5, pi=False)
+    lb = logp(hl, act)
+    loss, st = resid_loss(net, th, xs, a, a, hl, act, G, lb, kl=0.5, pi=False)
     loss.backward()
     assert net.d[-1].weight.grad is None or float(net.d[-1].weight.grad.abs().max()) == 0.0
     net.zero_grad()
     opt = torch.optim.SGD(net.parameters(), 0.05)
     for _ in range(3):
-        loss, st = resid_loss(net, th, xs, a, a, hl, act, G, kl=0.5)
+        loss, st = resid_loss(net, th, xs, a, a, hl, act, G, lb, kl=0.5)
         opt.zero_grad()
         loss.backward()
         opt.step()
@@ -112,6 +113,32 @@ def test_paid_action_gains_and_unpaid_loses_and_value_warmup_leaves_the_correcti
         d = net(xs, a, a)[0][0, :STICK]
     assert float(d[3] - d.mean()) > 0.0 > float(d[7] - d.mean())
     assert st["kl"] > 0.0
+
+
+def test_without_a_signal_the_correction_returns_to_the_habit_even_on_data_from_a_drifted_policy():
+    torch.manual_seed(1)
+    B = 2000
+    xs = [torch.zeros(B, 15, 20, 64, dtype=torch.int8) for _ in Resid.STACK]
+    a = torch.zeros(B, 8, dtype=torch.uint8)
+    hl = torch.zeros(B, NA)
+    hl[:, STICK:] = -2.0
+    played = torch.zeros(NA)
+    played[5], played[STICK:] = 3.0, -2.0
+    act = sample(played.expand(B, NA).clone())
+    G = torch.zeros(B)
+    out = {}
+    for name, lb in (("weighted", logp(played.expand(B, NA), act)), ("unweighted", logp(hl, act))):
+        net, th = Resid(), TwoHot()
+        opt = torch.optim.Adam(net.parameters(), 3e-3)
+        for _ in range(60):
+            loss, st = resid_loss(net, th, xs, a, a, hl, act, G, lb, kl=0.0)
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+        with torch.no_grad():
+            d = net([x[:1] for x in xs], a[:1], a[:1])[0][0, :STICK]
+        out[name] = float(d[5] - d.mean())
+    assert abs(out["weighted"]) < 0.5 < out["unweighted"]
 
 
 def fake_thinker(ring, lives, run, **kw):

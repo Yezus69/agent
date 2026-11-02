@@ -27,7 +27,8 @@ def rows_batch(ring, r, b, dev):
     ks = [np.where(ring.same(r - o, r, b), r - o, r) % ring.c for o in Resid.STACK]
     k1 = np.where(ring.same(r - 1, r, b), r - 1, r) % ring.c
     t = lambda v, dt=None: torch.as_tensor(np.asarray(v), device=dev, dtype=dt)
-    return ([t(ring.x[k, b]) for k in ks], t(ring.a[ks[0], b]), t(ring.a[k1, b]), t(ring.hl[ks[0], b]), t(ring.a[(r + 1) % ring.c, b]), t(ring.G[r % ring.c, b], torch.float32))
+    return ([t(ring.x[k, b]) for k in ks], t(ring.a[ks[0], b]), t(ring.a[k1, b]), t(ring.hl[ks[0], b]), t(ring.a[(r + 1) % ring.c, b]), t(ring.G[r % ring.c, b], torch.float32),
+            t(ring.lb[r % ring.c, b], torch.float32))
 
 
 @torch.no_grad()
@@ -37,7 +38,7 @@ def probe(net, th, ring, r, b, dev):
         return out
     acc = {k: [] for k in ("V", "G", "A", "d_abs", "kl", "dlogp")}
     for s in range(0, len(r), 512):
-        xs, a0, a1, hl, act, G = rows_batch(ring, r[s:s + 512], b[s:s + 512], dev)
+        xs, a0, a1, hl, act, G, _ = rows_batch(ring, r[s:s + 512], b[s:s + 512], dev)
         d, vl = net(xs, a0, a1)
         V = th.mean(vl).float()
         lg = hl.float() + d
@@ -90,7 +91,7 @@ def main():
         keep = rows_d - 30 >= lo + 6
         res["before_deaths_30"] = probe(net, th, ring, rows_d[keep] - 30, bd[keep], dev)
     net.train()
-    xs, a0, a1, hl, act, G = rows_batch(ring, rj[:512], bj[:512], dev)
+    xs, a0, a1, hl, act, G, lb = rows_batch(ring, rj[:512], bj[:512], dev)
     grads = {}
     for part in ("pi", "v"):
         net.zero_grad()
@@ -98,9 +99,10 @@ def main():
             d, vl = net(xs, a0, a1)
             V = th.mean(vl).detach()
             A = G - V
-            w = torch.exp((A / A.std().clamp(min=0.05)).clamp(-3, 3)).clamp(max=20)
+            ratio = torch.exp(logp(hl.float(), act) - lb).clamp(max=5.0).detach()
+            w = torch.exp((A / A.std().clamp(min=0.05)).clamp(-3, 3)).clamp(max=20) * ratio
             lg = hl.float() + d
-            lpi = -(w * logp(lg, act)).sum() / w.sum() + 0.5 * kl_ref(hl.float(), lg).mean()
+            lpi = -(w * logp(lg, act)).sum() / w.sum() + 0.1 * kl_ref(hl.float(), lg).mean()
             loss = lpi if part == "pi" else th.loss(vl, G).mean()
         loss.backward()
         grads[part] = {n: round(float(p.grad.norm()), 6) for n, p in net.named_parameters() if p.grad is not None and p.dim() > 1}
