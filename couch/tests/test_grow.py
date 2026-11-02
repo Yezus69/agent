@@ -258,12 +258,28 @@ def test_a_kept_window_lands_in_the_reserve_whole_with_its_body_and_trains_with_
     m = keep(res, ring, 100, 199, 1)
     assert m == 100 and res.t == 100 and int(res.meta[2]) == 1
     assert np.array_equal(res.x[:100, 0], ring.x[np.arange(100, 200) % ring.c, 1]) and np.allclose(res.G[:100, 0], np.linspace(0, 1, 100))
-    assert (res.tg[:100, 0] == 1).all() and res.jd[:100, 0].all() and len(set(res.seg[:100, 0].tolist())) == len(set(ring.seg[100:200, 1].tolist()))
+    assert (res.tg[:100, 0] == 1).all() and res.jd[:99, 0].all() and not res.jd[99, 0] and len(set(res.seg[:100, 0].tolist())) == len(set(ring.seg[100:200, 1].tolist()))
     keep(res, ring, 150, 249, 2)
     assert res.seg[99, 0] != res.seg[100, 0] and (res.tg[100:200, 0] == 2).all()
     X, A, HL = torch.from_numpy(res.x), torch.from_numpy(res.a), torch.from_numpy(res.hl)
     xs, a0, a1, hl, act, G, lb, par = batch(res, X, A, HL, np.array([100]), np.array([0]), "cpu")
     assert xs[3][0, 0, 0, 0] == xs[0][0, 0, 0, 0]
+
+
+def test_a_saved_reserve_reloads_trainable_and_new_windows_never_share_its_segments(tmp_path):
+    from grow import keep, trainable
+    ring = fake_ring(T=300, n=2)
+    res = Ring(4000, 1)
+    keep(res, ring, 100, 199, 0)
+    keep(res, ring, 200, 280, 1)
+    res.save(tmp_path / "reserve.npz")
+    back = Ring(4000, 1)
+    back.load(tmp_path / "reserve.npz")
+    back.meta[2] = int(back.seg.max() // 10 ** 9) + 1
+    assert back.t == res.t and np.array_equal(trainable(back)[0], trainable(res)[0])
+    keep(back, ring, 0, 90, 1)
+    assert set(back.seg[181:272, 0].tolist()).isdisjoint(set(back.seg[:181, 0].tolist()))
+    assert not back.jd[180, 0] and not back.jd[99, 0]
 
 
 def test_the_thinker_keeps_lives_with_events_stars_or_top_pay_and_no_others(tmp_path):

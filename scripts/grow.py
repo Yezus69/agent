@@ -255,6 +255,7 @@ def keep(res, ring, lo, hi, i):
         getattr(res, name)[dst, 0] = getattr(ring, name)[k, i]
     res.seg[dst, 0] = (int(res.meta[2]) + 1) * 10 ** 9 + (ring.seg[k, i] - ring.seg[k[0], i])
     res.tg[dst, 0], res.jd[dst, 0], res.mode[dst, 0] = i, True, 0
+    res.jd[dst[-1], 0] = False
     res.meta[2] += 1
     res.t = res.t + m
     return m
@@ -415,6 +416,7 @@ def main():
     ap.add_argument("--explore-q", type=float, default=90.0)
     ap.add_argument("--reserve", type=int, default=200_000, help="rows of important judged lives kept beyond the ring (thinker on); 0 turns it off")
     ap.add_argument("--reserve-share", type=float, default=0.25, help="share of each batch drawn from the reserve once it holds 1,000 trainable rows")
+    ap.add_argument("--reserve-from", default="", help="a reserve.npz of an earlier run, so kept lives carry over")
     ap.add_argument("--saves", default="", help="a directory whose per-body game folders (and save files) are kept across runs; default a fresh one in the run")
     ap.add_argument("--stuck", type=int, default=600, help="ticks with the lives counter unreadable (normal play: at most about 60) before a body's game is restarted")
     ap.add_argument("--judge-effort", default="high")
@@ -438,6 +440,9 @@ def main():
     ring = Ring(a.cap if learn else n * 4000, n)
     procs = []
     reserve = Ring(a.reserve, 1) if learn and a.judge_every > 0 and a.reserve > 0 else None
+    if reserve is not None and a.reserve_from:
+        reserve.load(a.reserve_from)
+        reserve.meta[2] = int(reserve.seg.max() // 10 ** 9) + 1
     if learn:
         arrays = ring.share()
         rarrays = reserve.share() if reserve is not None else None
@@ -629,6 +634,8 @@ def main():
             p.join(900)
     if learn:
         ring.save(run / "learner_replay.npz")
+    if reserve is not None:
+        reserve.save(run / "reserve.npz")
     json.dump({"ticks": t, "body_hours": round(t * n / 36000, 4), "ring_t": ring.t, "off": off}, open(run / "meta.json", "w"), indent=1)
 
 
