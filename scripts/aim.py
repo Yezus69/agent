@@ -810,6 +810,7 @@ def main():
     ap.add_argument("--practice-repeat", type=int, default=1, help="each drawn practice chunk is played this many times in a row")
     ap.add_argument("--practice-stick", type=int, default=1, help="0: practice never takes the stick (buttons only, on the habit's stick)")
     ap.add_argument("--practice-commit", type=int, default=0, help="1: a practice period keeps the stick mode of its first chunk (stand and try, or move and try)")
+    ap.add_argument("--world-reload", type=int, default=1, help="0: the player keeps its starting world model, so a gate fitted at the start stays valid when no new ratings arrive")
     ap.add_argument("--gate", type=int, default=0, help="1: practise only where a linear readout of the world model's state on the thinker's frame ratings is in the top --gate-share of the thinker's rated frames")
     ap.add_argument("--gate-share", type=float, default=0.12)
     ap.add_argument("--gate-keep", type=int, default=16000, help="newest rated frames the readout is fitted on")
@@ -1007,7 +1008,7 @@ def main():
             if mind is not None:
                 now = time.time()
                 src = aim_dir / "world_pub.pt"
-                if learn and src.exists() and now - last_reload >= 120:
+                if learn and a.world_reload and src.exists() and now - last_reload >= 120:
                     mt = src.stat().st_mtime_ns
                     if mt != w_mtime:
                         mind.load(src)
