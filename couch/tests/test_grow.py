@@ -158,3 +158,18 @@ def test_a_reviewed_life_above_the_bar_waits_for_its_zoom_and_one_below_is_judge
     assert ring.jd[0:90, 0].all() and not ring.jd[:, 1].any()
     assert th.pending == [{"zoomed": 1}]
     assert float(ring.r[0:90, 1].sum()) > 0.0 and float(ring.r[0:90, 0].sum()) == 0.0
+
+
+def test_trainable_rows_are_judged_fresh_lit_and_absolute_after_the_ring_wraps():
+    from grow import trainable
+    ring = Ring(100 * 2, 2)
+    for t in range(260):
+        held = np.array([t % 4 != 0, False])
+        ring.add(np.zeros((2, 15, 20, 64), np.int8), np.zeros((2, 8), np.uint8), np.zeros(2, bool), np.array([True, t != 230]), held, np.zeros(2, np.uint8), np.full(2, -1, np.int16))
+    ring.judge(200, 240, 0)
+    ring.judge(200, 240, 1)
+    r, b = trainable(ring)
+    assert set(np.unique(b)) == {0, 1}
+    r0, r1 = set(r[b == 0].tolist()), set(r[b == 1].tolist())
+    assert r0 == {x for x in range(200, 241) if (x + 1) % 4 == 0}
+    assert 229 not in r1 and 230 not in r1 and 231 not in r1 and 235 in r1 and max(r1) == 240

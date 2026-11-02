@@ -110,5 +110,13 @@
   "measured": "R262 (Q4-pay) last four frozen reads on seed 9001 (u176295-u179683): trail start 12/192, real spiral climbs 0/192, course and castle before a first death 175/192, east-hillside share of course time 0.126; learner.pt itself read on seeds 9001-9004 by Q4-mem-trace",
   "compliance": "own play only, reward from the thinker's reviews of the agent's own frames (D031) and own sensed deaths, telemetry only in the evaluator, no restores, no placement, no human data; the thinker's milestones are its own prior written from the brief",
   "added": "2026-10-31"
+ },
+ "l9_habit": {
+  "path": "runs/lab/L9-run/20261101-053858/front/ckpt_u234059.pt",
+  "sha256": "dd7fd96798e10b0ccab9dc27a554b7e8c9e60b1e598d23d110a817ee70ce959f",
+  "what": "L9-run's 120-live-minute checkpoint (u234059, about 172 body-hours of L9 plus 86 of L8, frontier pay and replay imitation, R314); the frozen habit of the Aim runs A3-A8 and the base policy of grow.py, which plays it with a zero correction as its frozen copy",
+  "measured": "R332: through the Aim driver with its scalar senses on seed 9001, castle 36/48 and course 35/48 before a first death, 27 deaths, frontier 20/48, 7/48 bodies within 300 u of the post, 0 pounds on the post; its own driver (R314) course 38/48, frontier 29/48",
+  "compliance": "own play only (L8/L9 lineage from q4_pay_learn), reward from the thinker's reviews of its own frames and own sensed deaths, telemetry only in the evaluator, no restores, no placement, no human data",
+  "added": "2026-11-02"
  }
 }

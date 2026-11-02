@@ -215,6 +215,16 @@ def batch(ring, X, A, HL, r, b, dev):
     return xs, a0, a1, gather(HL, ks[0], b, dev), act, G
 
 
+def trainable(ring):
+    t, lo, c = ring.t, ring.lo(), ring.c
+    s, b = np.nonzero(ring.jd)
+    r = (t - 1) - ((t - 1 - s) % c)
+    keep = (r >= lo + 6) & (r <= t - L - 2)
+    r, b = r[keep], b[keep]
+    ok = ~ring.h[(r + 1) % c, b] & ring.lit[r % c, b] & ring.same(r - 4, r + 1, b)
+    return r[ok], b[ok]
+
+
 def learner(cfg, arrays):
     a = argparse.Namespace(**cfg)
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
@@ -237,22 +247,25 @@ def learner(cfg, arrays):
     save(run / f"ckpt_u{updates}.pt")
     t0 = t_pub = t_log = t_keep = time.time()
     last, u_start, j0 = (updates, ring.t, t0), updates, int(ring.meta[1])
+    cand, cand_at = None, -1
     parent = torch.multiprocessing.parent_process()
     st = {}
     while not (run / "STOP_LEARN").exists() and (parent is None or parent.is_alive()):
         if (updates - u_start) * a.bs > (int(ring.meta[1]) - j0) * a.ratio:
             time.sleep(0.05)
             continue
-        hi = ring.t - L - 2
-        if hi - ring.lo() < 2000:
+        if updates - cand_at >= 25 or cand is None:
+            cand, cand_at = trainable(ring), updates
+        if len(cand[0]) < 256:
+            cand = None
             time.sleep(1.0)
             continue
-        r = rng.integers(ring.lo() + 6, hi, a.bs * 16)
-        b = rng.integers(ring.n, size=a.bs * 16)
-        ok = ring.jd[r % ring.c, b] & ~ring.h[(r + 1) % ring.c, b] & ring.lit[r % ring.c, b] & ring.same(r - 4, r + 1, b)
-        r, b = r[ok][:a.bs], b[ok][:a.bs]
+        k = rng.integers(len(cand[0]), size=a.bs)
+        r, b = cand[0][k], cand[1][k]
+        ok = ring.jd[r % ring.c, b] & (r >= ring.lo() + 6)
+        r, b = r[ok], b[ok]
         if len(r) < 64:
-            time.sleep(0.5)
+            cand = None
             continue
         xs, a0, a1, hl, act, G = batch(ring, X, A, HL, r, b, dev)
         with torch.autocast("cuda", torch.bfloat16):
