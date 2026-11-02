@@ -1,4 +1,4 @@
-# State (core, 2026-11-02 15:00 CST): one is built and traced; every part learns live (R353); re-trace running, then the 4-hour run O3-run
+# State (core, 2026-11-02 15:15 CST): O3-run (4 h, learn vs Terra off) running since 15:12; verdict about 21:30
 
 - **Distance to the bar:** 0 of 120 stars. The agent walks into Bob-omb Battlefield and comes near the Chain Chomp's post in about a
   third of frozen lives (L9's habit 31/96, R342); five pounds on the post ever (R328-R335), never two in a life. Q4 [B1] closes 11-06.
@@ -49,8 +49,12 @@
   0.84->0.90, progress sense vs Terra 0.48); Terra relabelled 99 lives, 39 zooms, 5 events, 12 kept; stake-top episodes 8 vs 0 in
   the control. Fixed: zoom bounds, the surgery's part list, the planner's noise floor, and Terra's buttons leaking into the policy
   through search (A presses 0.16->0.52) - now proposals on half the candidates with importance weights.
-- Now: the re-trace of the exact command (verifies the fixes), then O3-run (lab/cards/O3-run.md: learn vs Terra off, 4 live hours
-  from one_o1_s, frozen reads from power-on vs the start, the control and L9).
+- R354 (O2-trace re-run, SP): the exact command runs clean; Terra's buttons stay proposals (A presses 0.12-0.18); the policy moves
+  with signed outcomes (corr(advantage, dlogp) 0.31; top fifth +0.46 nats, bottom fifth -0.76).
+- Running: O3-run (launched 15:12, runs/lab/O3-run/20261102-151247): learn vs Terra off, 4 live hours from one_o1_s, surgery,
+  then frozen reads from power-on (curve on s9001, finals s9001-9004 vs the start, the control and L9). Verdict:
+  scripts/grow_verdict.py <run> --learn learn --against start,control --base start (in the card's command). Codex meter 86 at 15:00;
+  the owner resets it when needed.
 
 ## Repo and data
 
