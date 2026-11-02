@@ -291,7 +291,7 @@ def batch(ring, X, A, HL, r, b, dev):
 
 def trainable(ring):
     t, lo, c = ring.t, ring.lo(), ring.c
-    s, b = np.nonzero(ring.jd)
+    s, b = np.nonzero(ring.jd.copy())
     r = (t - 1) - ((t - 1 - s) % c)
     keep = (r >= lo + 6) & (r <= t - L - 2)
     r, b = r[keep], b[keep]
@@ -668,11 +668,11 @@ def main():
         env.close()
         for p in procs:
             p.join(900)
-    if learn:
-        ring.save(run / "learner_replay.npz")
-    if reserve is not None:
-        reserve.save(run / "reserve.npz")
-    json.dump({"ticks": t, "body_hours": round(t * n / 36000, 4), "ring_t": ring.t, "off": off}, open(run / "meta.json", "w"), indent=1)
+        if learn:
+            ring.save(run / "learner_replay.npz")
+        if reserve is not None:
+            reserve.save(run / "reserve.npz")
+        json.dump({"ticks": t, "body_hours": round(t * n / 36000, 4), "ring_t": ring.t, "off": off}, open(run / "meta.json", "w"), indent=1)
 
 
 if __name__ == "__main__":

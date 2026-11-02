@@ -1,4 +1,5 @@
 import json
+import subprocess
 import sys
 from concurrent.futures import Future
 from pathlib import Path
@@ -407,3 +408,33 @@ def test_a_star_life_is_reviewed_with_the_notebook_of_the_stars_held_during_it(t
     th.s2 = SimpleNamespace(ask=lambda *a, **k: done({"frames": []}))
     th.reviews(0)
     assert [q[4] for q in th.queue] == [1] and th.stats["asked"] == 1
+
+
+RACE = """
+import sys, threading, time
+import numpy as np
+sys.path[:0] = [sys.argv[1], sys.argv[1] + "/scripts"]
+from couch.agent.aim import Ring
+from grow import trainable
+ring = Ring(32 * 60000, 32)
+ring.lit[:] = True
+ring.t = ring.c * 2
+stop = threading.Event()
+def writer():
+    rng = np.random.default_rng(0)
+    while not stop.is_set():
+        k = int(rng.integers(0, ring.c - 2000))
+        ring.jd[k:k + 2000] = ~ring.jd[k:k + 2000]
+threading.Thread(target=writer, daemon=True).start()
+t0 = time.time()
+while time.time() - t0 < 2.0:
+    r, b = trainable(ring)
+    assert len(b) == 0 or (0 <= b.min() and b.max() < ring.n and ring.lo() <= r.min() and r.max() < ring.t)
+stop.set()
+"""
+
+
+def test_the_learner_reads_judged_rows_safely_while_the_player_writes_them():
+    root = str(Path(__file__).resolve().parents[2])
+    p = subprocess.run([sys.executable, "-c", RACE, root], capture_output=True, timeout=120)
+    assert p.returncode == 0, p.stderr.decode()[-2000:]
