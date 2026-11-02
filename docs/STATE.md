@@ -1,4 +1,4 @@
-# State (core, 2026-11-02 15:20 CST): one built and traced; O3-run held for an independent review (D053) - read lab/proposals/2026-11-02-review-handoff.md first
+# State (core, 2026-11-02 16:15 CST): independent review fixed two defects (20ef4011, R356); O3-run running since 16:09, training ends about 20:10, verdict about 23:30
 
 - **Distance to the bar:** 0 of 120 stars. The agent walks into Bob-omb Battlefield and comes near the Chain Chomp's post in about a
   third of frozen lives (L9's habit 31/96, R342); five pounds on the post ever (R328-R335), never two in a life. Q4 [B1] closes 11-06.
@@ -17,16 +17,17 @@
   a cached step at play time equals training) -> heads: choice, two values cross-fitted by body parity, pay, death, pain, Terra's
   progress, senses; a dynamics that advances the state 0.3 s per step under a pad, trained by unrolling 17 steps (5.1 s) against
   what really followed; a decoder of the frame tokens. Planner: 64 candidates from the agent's own policy, imagined 3 s, scored by
-  predicted pay and the value at the end; its choice distribution is stored and the policy learns toward it. Policy: centred,
-  cross-fitted advantage on exact returns (signed: worse than expected pushes down) plus a KL to what was played. Sizes S 28M,
-  M 122M (L9 trained 21M).
+  predicted pay and the value at the end; its choice distribution is stored and the policy learns toward it. Policy: cross-fitted
+  advantage on exact returns, centred by its batch median, weight exp(A/sd) - 1 (as expected pushes nothing, better up, worse down),
+  plus a KL to what was played. The world model, critic, pay and death heads train on every row; the policy on lit frames only.
+  Sizes S 28M, M 122M (L9 trained 21M).
 - scripts/one.py: teacher / fit / eval (offline) and the live loop (default): senses (eyes, lives, coins, stars, death, health and
   pain), Terra inside the run (reviews, relabel above its carried bar, zoomed named events, buttons, notebook, ratings written into
   the replay for the progress sense), reserve of important lives, saves per body, 20-min restarts, half the bodies plan; a learner
   process trains the whole network; after each weight reload the memory is rebuilt from enough replay for every layer.
 - scripts/one_surgery.py: weight change and gradient pull per part and loss, dead units, every head on the agent's own frames,
   executed vs shuffled pads by horizon, prediction vs persistence, death AUC, credit (dlogp before pay vs random), plan/policy
-  agreement. couch/tests/test_one.py: 13 plumbing tests (serving = training, rebuild exactness, relabel keeps pain/deaths/coins,
+  agreement. couch/tests/test_one.py: 18 tests (serving = training, rebuild exactness, relabel keeps pain/deaths/coins,
   cross-fitting, centring, returns, reserve windows, every part gets a gradient).
 
 ## Today's record
@@ -51,10 +52,20 @@
   through search (A presses 0.16->0.52) - now proposals on half the candidates with importance weights.
 - R354 (O2-trace re-run, SP): the exact command runs clean; Terra's buttons stay proposals (A presses 0.12-0.18); the policy moves
   with signed outcomes (corr(advantage, dlogp) 0.31; top fifth +0.46 nats, bottom fifth -0.76).
-- Held: O3-run (stopped at 1.5 min on the owner's word, D053, R355; relaunch only after the review): learn vs Terra off, 4 live hours from one_o1_s, surgery,
-  then frozen reads from power-on (curve on s9001, finals s9001-9004 vs the start, the control and L9). Verdict:
-  scripts/grow_verdict.py <run> --learn learn --against start,control --base start (in the card's command). Codex meter 86 at 15:00;
-  the owner resets it when needed.
+- The independent review (owner, 15:30: "review ... with fresh eyes against my vision"), two defects fixed in 20ef4011, each with a
+  test that fails on the old code: (1) deaths are dated to their fade's first dark frame and every dark row was masked out of every
+  head, so the death and pay heads never saw a death live (all 69 in R354; pull 0.0) and search could not see one; (2) the outcome
+  term subtracted the batch mean of its weights, which the reserve's surprises lifted to 1.25, pushing 78% of decisions down and
+  -0.25 on every as-expected one (R354: before Terra's pay -0.17 nats vs random -0.02).
+- R356 (O2-trace on the fixed code, SP): before Terra's pay +0.32/+0.32/+0.21 nats at 3/10/30 ticks vs random +0.01; the death head
+  learns (pull 0.004 imagined, AUC 1.0 on 5 deaths); value corr 0.39->0.85, world model 5.1-s AUC 0.78->0.89. Still open: search's
+  imagined score spread (0.002-0.011) sits under its 0.05 floor, so the search half mostly follows its policy (R350's search gain
+  was measured before the floor existed); the learner is replay-ratio-bound at 4.1 updates/s while S fits at 11.6/s offline, so a
+  4090 is a third used - room for M live after its longer fit and a frozen read.
+- Running: O3-run (launched 16:09, e0402074): learn vs Terra off, 4 live hours from one_o1_s, surgery, then frozen reads from
+  power-on (curve on s9001, finals s9001-9004 vs the start, the control and L9). Verdict: scripts/grow_verdict.py <run> --learn learn
+  --against start,control --base start (in the card's command). Codex meter 87 at 16:05; the run needs about 12-15 points and
+  Terra stops at 98 - the owner resets the meter when needed.
 
 ## Repo and data
 
