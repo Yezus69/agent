@@ -52,5 +52,5 @@ command: |
   ~/venvs/gpu/bin/python scripts/grow_verdict.py $LAB_RUN --learn learn --against start,control --base start > $LAB_RUN/verdict.json 2>&1
 ---
 
-Session 1 of 11-02, the owner's unified system (lab/proposals/2026-11-02-one.md). Traced by O2-trace (R354, lab/cards/O3-run.trace.md);
+Session 1 of 11-02, the owner's unified system (lab/proposals/2026-11-02-one.md). Traced by O2-trace (R354; re-traced as R356 on the reviewed code 20ef4011, lab/cards/O3-run.trace.md);
 base rate from O2-read (R350). The planner uses the 0.05 floor and Terra's buttons as half-candidate proposals (R352-R354).
