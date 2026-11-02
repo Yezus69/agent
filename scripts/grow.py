@@ -272,6 +272,10 @@ def keep(res, ring, lo, hi, i):
     return m
 
 
+def drawable(res, rr):
+    return res.jd[rr % res.c, 0] & (rr >= res.lo() + (res.c // 4 if res.t >= res.c else 0))
+
+
 def batch(ring, X, A, HL, r, b, dev):
     ks = [np.where(ring.same(r - o, r, b), r - o, r) % ring.c for o in Resid.STACK]
     xs = [gather(X, k, b, dev) for k in ks]
@@ -346,7 +350,7 @@ def learner(cfg, arrays, rarrays=None):
         parts = [batch(ring, X, A, HL, r, b, dev)]
         if n_res:
             rr = rcand[0][rng.integers(len(rcand[0]), size=n_res)]
-            rr = rr[res.jd[rr % res.c, 0] & (rr >= res.lo() + res.c // 4)]
+            rr = rr[drawable(res, rr)]
             r_drawn += len(rr)
             if len(rr):
                 q = list(batch(res, *RX, rr, np.zeros(len(rr), int), dev))

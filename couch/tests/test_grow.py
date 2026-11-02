@@ -330,6 +330,21 @@ def test_a_body_whose_lives_are_unreadable_for_the_limit_is_restarted_once():
     assert sum(1 for _, i in stuck_at if i == 0) == 2
 
 
+def test_reserve_rows_are_drawable_before_the_reserve_wraps_and_the_oldest_quarter_is_skipped_after():
+    from grow import drawable, keep, trainable
+    ring = fake_ring(T=400, n=2)
+    res = Ring(1000, 1)
+    keep(res, ring, 100, 199, 0)
+    keep(res, ring, 200, 299, 1)
+    r, _ = trainable(res)
+    assert len(r) > 150 and drawable(res, r).all()
+    for k in range(10):
+        keep(res, ring, 100 + 20 * (k % 5), 199 + 20 * (k % 5), k % 2)
+    r, _ = trainable(res)
+    ok = drawable(res, r)
+    assert res.t >= res.c and ok.any() and not ok[r < res.lo() + res.c // 4].any()
+
+
 def test_reserve_rows_with_high_pay_do_not_push_down_the_ordinary_rows():
     from couch.agent.aim import centred
     torch.manual_seed(4)
