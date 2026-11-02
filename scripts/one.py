@@ -12,7 +12,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import CHUNK, NA, NSC, STICK, Net, TwoHot, fetch, pad32, policy, publish, symlog, train_loss, windows
+from couch.agent.one import CHUNK, NA, NSC, STICK, Net, TwoHot, fetch, pad32, policy, publish, train_loss, windows
 
 SC_KEEP = [0, 1, 2, 3, 4, 5, 8, 9]
 CORE = Path("/home/yezus/agent/runs/core")
@@ -254,7 +254,812 @@ def evaluate(a):
     json.dump(out, open(a.out, "w"), indent=1)
 
 
+BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
+NB = 7
+NOPAD = np.array([12] + [0] * NB, np.uint8)
+ZT = 3
+PERIOD = 3600.0
+
+
+def pads(act, n):
+    out = np.zeros((n, 1 + len(BUTTONS)), np.int64)
+    out[:, :1 + NB] = act
+    return out
+
+
+def smooth3(v):
+    v = np.asarray(v, np.float64)
+    return np.convolve(np.pad(v, 1, mode="edge"), np.ones(3) / 3, mode="valid")
+
+
+def combo_masks(texts, names):
+    import re
+    idx = {n.upper().replace("-", "_"): j for j, n in enumerate(names)}
+    out = []
+    for s in texts or []:
+        parts = [p for p in re.split(r"\+|,|\bthen\b|\s+", str(s).upper().replace("-", "_")) if p]
+        bits = [idx[p] for p in parts if p in idx]
+        if bits and len(bits) == len(parts):
+            out.append(sum(1 << b for b in set(bits)))
+    return sorted(set(out))
+
+
+def relabel(ring, i, lo, hi, rows, vals, bar, scale=5.0, theta=0.1):
+    if not (ring.lo() <= lo and hi < ring.t) or len(vals) < 3:
+        return None
+    s = np.arange(lo, hi + 1)
+    dead = ring.dead[s % ring.c, i].copy()
+    old = ring.paid(s, i)
+    for j in np.flatnonzero((np.abs(old) > 1e-9) & ~dead):
+        ring.reward(int(s[j]), i, -float(old[j]))
+    sm = smooth3(vals)
+    top, paid, at = float(bar), 0.0, []
+    for k in range(len(sm)):
+        g = (sm[k] - top) / scale
+        if g >= theta:
+            row = int(rows[k])
+            if lo <= row <= hi and not ring.dead[row % ring.c, i]:
+                ring.reward(row, i, float(g))
+                paid += g
+                at.append(row)
+            top = sm[k]
+    return {"old": round(float(old[(np.abs(old) > 1e-9) & ~dead].sum()), 4), "new": round(paid, 4), "writes": len(at), "peak": round(float(sm.max()), 2), "bar": round(float(bar), 2), "rows": at}
+
+
+class TerraBar:
+    def __init__(self, q=50.0, w=64, need=24):
+        self.q, self.w, self.need, self.hist = float(q), int(w), int(need), []
+
+    def value(self):
+        return float(np.percentile(self.hist[-self.w:], self.q)) if len(self.hist) >= self.need else None
+
+    def add(self, vals):
+        self.hist.append(float(smooth3(vals).max()))
+
+
+class Senses:
+    def __init__(self, n, device, reader):
+        from couch.agent.climb import Sense
+        from couch.agent.hud import Reader
+        from couch.agent.replay import Tokens
+        from couch.perception.encoder import Eyes
+        self.n, self.dev = n, torch.device(device)
+        self.eyes = Eyes(self.dev, batch_size=n)
+        self.tokens = Tokens().to(self.dev)
+        self.tokens.load_state_dict({k[7:]: v for k, v in torch.load(CORE / "senses" / "tokens_start.pt", map_location="cpu", weights_only=False)["net"].items() if k.startswith("tokens.")})
+        self.lives = Reader(str(CORE / "senses" / "lives_head.pt"), self.dev)
+        self.counters = Reader(reader, self.dev) if reader else None
+        self.sense = Sense(n, 0.1252)
+        self.read = None
+
+    @torch.no_grad()
+    def __call__(self, t, frames, first):
+        tok = self.tokens.encode(self.eyes(frames)[0])
+        lum = frames[:, ::4, ::4].reshape(self.n, -1).mean(1)
+        dark = (lum < 24) | (lum > 250)
+        lives = np.where(dark, -1, self.lives(frames)["lives"])
+        mt = tok.float().mean((1, 2)).cpu().numpy()
+        self.read = self.counters(frames) if self.counters is not None else None
+        return tok, lives, dark, self.sense.step(t, dark, lives, mt, first)
+
+
+class Scalars:
+    def __init__(self, n):
+        self.n = n
+        self.health, self.lives, self.t_restart, self.life0 = np.full(n, -1.0), np.full(n, -1.0), np.zeros(n), np.full(n, -1)
+
+    def step(self, t, first, dark, sensed, lives, counters, start):
+        first, dark = np.asarray(first, bool), np.asarray(dark, bool)
+        self.t_restart[first] = t
+        new = first | (np.asarray(start) != self.life0)
+        self.health[new], self.life0 = -1.0, np.asarray(start).copy()
+        s = np.asarray(sensed, float)
+        self.health = np.where((s >= 0) & ~dark, s, self.health)
+        lv = np.asarray(lives, float)
+        self.lives = np.where((lv >= 0) & ~dark, lv, self.lives)
+        sc = np.zeros((self.n, NSC), np.float32)
+        sc[:, 0], sc[:, 1] = np.clip(self.health, 0, 8) / 8.0, self.health >= 0
+        sc[:, 2], sc[:, 3] = np.clip(self.lives, 0, 8) / 8.0, self.lives >= 0
+        if counters is not None:
+            sc[:, 4], sc[:, 5] = np.clip(counters.coin_ref, 0, 100) / 100.0, np.clip(counters.star_ref, 0, 120) / 120.0
+        sc[:, 6] = np.clip(t - self.t_restart, 0, PERIOD) / PERIOD
+        sc[:, 7] = np.clip(t - np.asarray(start), 0, PERIOD) / PERIOD
+        return sc
+
+
+class Telem:
+    COLS = ("level", "pos", "health", "action", "stars")
+
+    def __init__(self, run):
+        self.dir, self.rows, self.k0 = Path(run) / "telem", [], 0
+        self.dir.mkdir(parents=True, exist_ok=True)
+
+    def add(self, t, tel):
+        if not self.rows:
+            self.k0 = t
+        self.rows.append((tel["level"].astype(np.int16), np.stack([tel["x"], tel["y"], tel["z"]], 1).astype(np.float32), tel["health"].astype(np.int16),
+                          tel["action"].astype(np.uint32), tel["stars"].astype(np.int16)))
+        if len(self.rows) >= 600:
+            self.flush()
+
+    def flush(self):
+        if self.rows:
+            np.savez(self.dir / f"t{self.k0:08d}.npz", **{c: np.stack([r[j] for r in self.rows]) for j, c in enumerate(self.COLS)})
+            self.rows = []
+
+
+class Archive:
+    def __init__(self, run, every=1000):
+        self.dir, self.every, self.buf, self.t0, self.threads = Path(run) / "archive", every, [], 0, []
+        self.dir.mkdir(parents=True, exist_ok=True)
+
+    def add(self, t, frames, act, lives, first):
+        import cv2
+        if not self.buf:
+            self.t0 = t
+        self.buf.append(([cv2.resize(f, (96, 72), interpolation=cv2.INTER_AREA) for f in frames], act, lives, first))
+        if len(self.buf) >= self.every:
+            self.flush()
+
+    def flush(self):
+        if not self.buf:
+            return
+        buf, t0, self.buf = self.buf, self.t0, []
+        th = threading.Thread(target=self._write, args=(buf, t0), daemon=True)
+        th.start()
+        self.threads = [x for x in self.threads if x.is_alive()] + [th]
+
+    def _write(self, buf, t0):
+        import cv2
+        jp = [cv2.imencode(".jpg", f[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 85])[1] for row in buf for f in row[0]]
+        off = np.cumsum([0] + [len(j) for j in jp])
+        np.savez(self.dir / f"a{t0:08d}.npz", jpg=np.concatenate(jp), off=off, act=np.stack([r[1] for r in buf]), lives=np.stack([r[2] for r in buf]),
+                 first=np.stack([r[3] for r in buf]), n=len(buf[0][0]))
+
+    def close(self):
+        self.flush()
+        for th in self.threads:
+            th.join()
+
+
+class Lives:
+    def __init__(self, run, n):
+        self.path, self.n = Path(run) / "lives.jsonl", n
+        self.lid, self.start, self.paid, self.vpeak = np.zeros(n, int), np.zeros(n, int), np.zeros(n), np.full(n, -1e9)
+        self.spans = {}
+
+    def end(self, i, t, why):
+        jsonl(self.path, {"body": int(i), "life": int(self.lid[i]), "start": int(self.start[i]), "end": int(t), "why": why, "paid": round(float(self.paid[i]), 4),
+                          "vpeak": round(float(self.vpeak[i]), 4)})
+        self.spans[(int(i), int(self.lid[i]))] = (int(self.start[i]), int(t), float(self.vpeak[i]) + (1e6 if why == "star" else 0.0), why)
+        self.lid[i] += 1
+        self.start[i], self.paid[i], self.vpeak[i] = t, 0.0, -1e9
+
+
+class Thinker:
+    def __init__(self, a, run, ring, lives, s2, brief, held):
+        from concurrent.futures import ThreadPoolExecutor
+        from couch.agent.judge import REVIEW
+        self.a, self.run, self.ring, self.lives, self.s2, self.brief, self.held = a, Path(run), ring, lives, s2, brief, held
+        for d in ("rubrics", "judge_sheets"):
+            (self.run / d).mkdir(parents=True, exist_ok=True)
+        self.schema = {"type": "object", "properties": {"frames": REVIEW["properties"]["frames"], "buttons": {"type": "array", "items": {"type": "string"}}},
+                       "required": ["frames", "buttons"], "additionalProperties": False}
+        self.rng = np.random.default_rng([a.seed, 7])
+        self.pool = ThreadPoolExecutor(8)
+        self.jpg, self.lid = {}, {}
+        self.cur, self.born = np.full(lives.n, -1), np.zeros(lives.n, int)
+        self.queue, self.pending, self.notes, self.asks = [], [], {}, {}
+        self.tbar = TerraBar(50.0, 64, need=a.bar_need)
+        if a.bar_from:
+            rows = [json.loads(x) for x in open(a.bar_from) if x.strip()]
+            self.tbar.hist = [float(smooth3(r["progress"]).max()) for r in rows if r.get("kind") == "review" and len(r.get("progress") or []) >= 3][-64:]
+        self.t_next = time.time() + 30.0
+        self.stats = {"rounds": 0, "asked": 0, "answered": 0, "relabelled": 0, "relabel_new": 0.0, "zoom_asked": 0, "zoomed": 0, "judged": 0, "rated_rows": 0}
+        self.combos, self.pays, self.res = [], [], None
+
+    def bias(self):
+        named = [m for m in self.combos[-32:] if m]
+        if not named:
+            return np.zeros(NB, bool)
+        share = np.mean([[any(c >> j & 1 for c in m) for j in range(NB)] for m in named], 0)
+        return share >= 0.25
+
+    def book(self, h):
+        from couch.agent.judge import GAME_RUBRIC, game_rubric_prompt
+        if h in self.notes:
+            return self.notes[h]
+        p = self.run / "rubrics" / f"stars{h}.json"
+        if p.exists():
+            self.notes[h] = json.load(open(p))["stars"]
+            return self.notes[h]
+        f = self.asks.get(h)
+        if f is None:
+            self.asks[h] = self.s2.ask(game_rubric_prompt(self.brief, h, fine=True), [], schema=GAME_RUBRIC, key=f"rubric{h}")
+        elif f.done():
+            ans = f.result() or {}
+            del self.asks[h]
+            if ans.get("stars"):
+                json.dump(ans, open(p, "w"), indent=1)
+                self.notes[h] = ans["stars"]
+                return self.notes[h]
+        return None
+
+    @staticmethod
+    def enc(f):
+        import cv2
+        return cv2.imencode(".jpg", np.ascontiguousarray(cv2.resize(f, (256, 192), interpolation=cv2.INTER_AREA)[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 85])[1]
+
+    def frame(self, k, i):
+        import cv2
+        return cv2.imdecode(self.jpg[k][i].result(), cv2.IMREAD_COLOR)[..., ::-1]
+
+    def tick(self, t, frames):
+        if t % ZT == 0:
+            self.jpg[t] = [self.pool.submit(self.enc, np.array(f)) for f in frames]
+            self.lid[t] = self.lives.lid.copy()
+        for i in np.flatnonzero(self.lives.lid != self.cur):
+            if self.cur[i] >= 0:
+                why = self.lives.spans.get((int(i), int(self.cur[i])), (0, 0, 0, ""))[3]
+                self.queue.append((int(i), int(self.cur[i]), int(self.born[i]), int(t - 1), max(0, int(self.held(i)) - (why == "star"))))
+            self.cur[i], self.born[i] = self.lives.lid[i], t
+        old = t - 10 * self.a.judge_keep
+        for k in [k for k in self.jpg if k < old]:
+            self.jpg.pop(k)
+            self.lid.pop(k, None)
+
+    def ticks(self, i, life, lo, hi):
+        return [k for k in range(lo - lo % ZT, hi + 1, ZT) if k >= lo and k in self.lid and self.lid[k][i] == life]
+
+    def step(self, t, off):
+        if self.pending and all(p["fut"].done() for p in self.pending):
+            self.collect()
+        if not self.pending and time.time() >= self.t_next:
+            self.reviews(off)
+            self.t_next = time.time() + self.a.judge_every
+
+    def reviews(self, off):
+        import cv2
+        from couch.agent.judge import game_review_prompt, life_sheets
+        lo = min(self.jpg) if self.jpg else 0
+        self.queue = [q for q in self.queue if q[2] >= lo]
+        cand = [q for q in self.queue if q[3] - q[2] >= 10 * self.a.min_life]
+        if not cand:
+            return
+        score = np.array([self.lives.spans.get((q[0], q[1]), (0, 0, -1e9))[2] for q in cand])
+        hot = [cand[j] for j in np.argsort(-score, kind="stable")[:self.a.judge_review // 2]]
+        rest = [q for q in cand if q not in hot]
+        pick = hot + [rest[j] for j in self.rng.permutation(len(rest))[:self.a.judge_review - len(hot)]]
+        sent = 0
+        for q in pick:
+            i, life, born, end, h = q
+            rub = self.book(h)
+            if rub is None:
+                continue
+            self.queue.remove(q)
+            ks = self.ticks(i, life, born, end)
+            if len(ks) < 8:
+                continue
+            sent += 1
+            secs = (end - born) // 10
+            kk = [ks[s] for s in sorted(set(np.linspace(0, len(ks) - 1, int(min(self.a.judge_frames, max(8, secs)))).round().astype(int).tolist()))]
+            imgs = life_sheets([self.frame(k, i) for k in kk], [f"#{n + 1}  t={(k - born) // 10}s" for n, k in enumerate(kk)])
+            key = f"v{self.stats['rounds']:03d}_{len(self.pending):02d}_b{i}"
+            if self.stats["rounds"] < 2:
+                for s_, im in enumerate(imgs):
+                    cv2.imwrite(str(self.run / "judge_sheets" / f"{key}_{s_}.jpg"), im[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 90])
+            text = game_review_prompt(self.brief, h, len(kk), secs, rub, True).rsplit(" Answer with JSON:", 1)[0] + (
+                " Also give, as \"buttons\", one to four controller button combinations for the next move that would get nearer the star nearest to being won, using only "
+                "these button names: " + ", ".join(BUTTONS[:NB]) + "; join buttons pressed in the same move with \"+\" (for example \"A\", \"A+Z\", \"B\"). Answer with JSON: "
+                "{\"frames\": [{\"n\": <frame number>, \"place\": \"<a few words>\", \"progress\": <0-100>}, ...], \"buttons\": [\"<combination>\", ...]}, one frames entry per frame, in order.")
+            self.pending.append({"key": key, "kind": "review", "body": i, "life": life, "born": born, "end": end, "ticks": kk, "row_off": off, "held": h,
+                                 "fut": self.s2.ask(text, imgs, schema=self.schema, key=key, scale=1)})
+        self.stats["rounds"] += 1
+        self.stats["asked"] += sent
+
+    def rate(self, i, rows, vals):
+        ring = self.ring
+        for r_, v in zip(rows, vals):
+            if ring.lo() <= r_ < ring.t:
+                ring.rt[r_ % ring.c, i] = np.float16(v)
+                self.stats["rated_rows"] += 1
+
+    def judged(self, i, lo, hi, total, rows, star=False, events=0):
+        from couch.agent.one import keep
+        self.ring.judge(lo, hi, i)
+        self.stats["judged"] += 1
+        self.pays = (self.pays + [float(total)])[-200:]
+        if self.res is None:
+            return
+        cut = np.percentile(self.pays, 80) if len(self.pays) >= 20 else np.inf
+        if star or events or (total > 0 and total >= cut):
+            rows = sorted(int(r) for r in rows)
+            r0, r1 = (rows[0], rows[-1]) if rows else (hi, hi)
+            m = keep(self.res, self.ring, max(lo, r0 - 600), min(hi, r1 + 100), i)
+            self.stats["kept"] = self.stats.get("kept", 0) + int(m > 0)
+            self.stats["kept_rows"] = self.stats.get("kept_rows", 0) + m
+
+    def collect(self):
+        ring, zooms = self.ring, []
+        for p in self.pending:
+            ans = p.pop("fut").result() or {}
+            got = {int(f["n"]): float(f["progress"]) for f in ans.get("frames", []) if isinstance(f, dict) and "n" in f and "progress" in f}
+            ks = [(k, got[n + 1]) for n, k in enumerate(p["ticks"]) if n + 1 in got]
+            i = int(p["body"])
+            row = {k: v for k, v in p.items() if k not in ("ticks", "coarse")} | {"frames": len(p["ticks"]), "answered": len(got), "progress": [round(v, 1) for _, v in ks],
+                                                                                 "tk": [int(k) for k, _ in ks]}
+            if p["kind"] == "zoom":
+                self.stats["zoomed"] += bool(got)
+                self.rate(i, [k + p["row_off"] for k, _ in ks], [v for _, v in ks])
+                res = relabel(ring, i, p["lo"], p["hi"], [k + p["row_off"] for k, _ in ks], [v for _, v in ks], p["bar"]) if len(ks) >= 4 else None
+                row["relabel"] = res
+                evs = sorted({int(e["n"]) for e in ans.get("events", []) if isinstance(e, dict) and 1 <= int(e.get("n", 0)) <= len(p["ticks"])})[:self.a.events_max]
+                paid = []
+                for n_ in evs:
+                    r_ = p["ticks"][n_ - 1] + p["row_off"]
+                    if self.a.event_pay > 0 and not ring.dead[r_ % ring.c, i] and ring.reward(r_, i, self.a.event_pay):
+                        paid.append(int(r_))
+                row["events_paid"] = paid
+                self.stats["events"] = self.stats.get("events", 0) + len(paid)
+                cnew, crows = p["coarse"]
+                if res:
+                    cnew, crows = cnew - res["old"] + res["new"], [r_ for r_ in crows if not p["lo"] <= r_ <= p["hi"]] + res["rows"]
+                self.judged(i, p["jlo"], p["jhi"], cnew + self.a.event_pay * len(paid), crows + paid, star=p.get("star", False), events=len(paid))
+                jsonl(self.run / "judge.jsonl", row)
+                continue
+            self.stats["answered"] += bool(got)
+            if got:
+                self.combos.append(combo_masks(ans.get("buttons", []), BUTTONS[:NB]))
+                row["buttons"] = list(ans.get("buttons", []))[:4]
+            span = self.lives.spans.get((i, int(p["life"])))
+            if len(ks) >= 3 and span is not None:
+                vals = np.array([v for _, v in ks], float)
+                self.rate(i, [k + p["row_off"] for k, _ in ks], vals)
+                bar = self.tbar.value()
+                self.tbar.add(vals)
+                lo, hi = span[0] + p["row_off"], span[1] + p["row_off"] - 1
+                res = relabel(ring, i, lo, hi, [k + p["row_off"] for k, _ in ks], vals, bar) if bar is not None else None
+                row["relabel"] = res if bar is not None else {"skipped": "warm"}
+                star = span[3] == "star"
+                if res is not None:
+                    self.stats["relabelled"] += 1
+                    self.stats["relabel_new"] += res["new"]
+                    if (res["peak"] >= bar or star) and self.a.judge_zoom > 0:
+                        zooms.append((res["peak"] + (1e6 if star else 0.0), p | {"star": star, "coarse": (res["new"], list(res["rows"]))}, ks, bar, lo, hi))
+                    else:
+                        self.judged(i, lo, hi, res["new"], res["rows"], star=star)
+                else:
+                    self.judged(i, lo, hi, 0.0, [], star=star)
+            jsonl(self.run / "judge.jsonl", row)
+        self.pending = []
+        zooms.sort(key=lambda z: -z[0])
+        for _, p, ks, bar, lo, hi in zooms[self.a.judge_zoom:]:
+            self.judged(int(p["body"]), lo, hi, p["coarse"][0], p["coarse"][1], star=p["star"])
+        for _, p, ks, bar, lo, hi in zooms[:self.a.judge_zoom]:
+            self.zoom(p, ks, bar, lo, hi)
+
+    def zoom(self, p, ks, bar, lo, hi):
+        from couch.agent.judge import ZOOM_EVENTS, game_zoom_events_prompt, life_sheets
+        i, life, born, end = int(p["body"]), int(p["life"]), int(p["born"]), int(p["end"])
+        sm = smooth3([v for _, v in ks])
+        kpk = end if p.get("star") else ks[int(np.argmax(sm))][0]
+        zk = self.ticks(i, life, max(born, kpk - 10 * self.a.zoom_before), min(end, kpk + 10 * self.a.zoom_after))[-96:]
+        if len(zk) < 8:
+            self.judged(i, lo, hi, p["coarse"][0], p["coarse"][1], star=p["star"])
+            return
+        zbar = max([bar] + [float(v) for (k, _), v in zip(ks, sm) if k < zk[0]])
+        near = lambda k0: min(ks, key=lambda kv: abs(kv[0] - k0))[1]
+        imgs = life_sheets([self.frame(k, i) for k in zk], [f"#{n + 1}  t={(k - born) / 10:.1f}s" for n, k in enumerate(zk)])
+        key = f"z{self.stats['rounds']:03d}_b{i}"
+        text = game_zoom_events_prompt(self.brief, p["held"], len(zk), (zk[-1] - zk[0]) / 10, self.book(p["held"]), near(zk[0]), near(zk[-1]))
+        self.pending.append({"key": key, "kind": "zoom", "body": i, "life": life, "born": born, "end": end, "ticks": zk, "row_off": p["row_off"], "bar": zbar,
+                             "lo": zk[0] + p["row_off"], "hi": zk[-1] + p["row_off"], "jlo": lo, "jhi": hi, "star": p["star"], "coarse": p["coarse"],
+                             "fut": self.s2.ask(text, imgs, schema=ZOOM_EVENTS, key=key, scale=1)})
+        self.stats["zoom_asked"] += 1
+
+    def close(self):
+        self.pool.shutdown(wait=False, cancel_futures=True)
+
+
+def ignored(e, start, t):
+    return bool(e.get("gameover")) or e.get("a", t) < start[e["body"]]
+
+
+def unstick(blind, lives_seen, first, limit):
+    blind = np.where(np.asarray(lives_seen) < 0, blind + 1, 0)
+    stuck = (blind >= limit) & ~np.asarray(first, bool)
+    return np.where(stuck, 0, blind), stuck
+
+
+def plan_mask(kind, n):
+    if kind == "all":
+        return np.ones(n, bool)
+    if kind == "half":
+        return (np.arange(n) // 2) % 2 == 0
+    return np.zeros(n, bool)
+
+
+def learner(cfg, arrays, rarrays=None):
+    from couch.agent.one import Ring, res_windows
+    a = argparse.Namespace(**cfg)
+    torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
+    torch.set_num_threads(8)
+    dev = torch.device(a.learn_device)
+    torch.cuda.set_device(dev)
+    run = Path(a.run)
+    ring = Ring(a.cap, a.envs, arrays)
+    res = Ring(a.reserve, 1, rarrays) if rarrays is not None else None
+    net, s = load_net(a.ckpt, dev)
+    net.train()
+    th = TwoHot().to(dev)
+    opt = torch.optim.AdamW(net.parameters(), lr=a.lr, betas=(0.9, 0.95), weight_decay=0.01, eps=1e-6)
+    if s.get("opt") and s.get("kind") == "one" and s.get("live"):
+        opt.load_state_dict(s["opt"])
+        for g in opt.param_groups:
+            g["lr"] = a.lr
+    updates = int(s.get("updates", 0))
+    u0, rows0 = updates, ring.t
+    rng = np.random.default_rng([a.seed, 13])
+    w = {"rec": 1.0, "cons": 1.0, "dec": 1.0, "v": 1.0, "rew": 1.0, "dead": 1.0, "pain": 1.0, "prog": a.prog_w, "imag": 1.0, "awr": a.awr, "kl": a.kl, "sig": a.sig, "beta": a.beta}
+    save = lambda path, full=False: publish({"kind": "one", "live": True, "cfg": net.cfg, "net": net.state_dict(), "updates": updates} | ({"opt": opt.state_dict()} if full else {}), path)
+    save(run / "pub.pt")
+    save(run / f"ckpt_u{updates}.pt")
+    t0 = t_pub = t_log = t_keep = time.time()
+    acc, cnt = {}, 0
+    parent = torch.multiprocessing.parent_process()
+    T = a.P + a.T
+    n_res = int(a.bs * a.reserve_share) if res is not None else 0
+    while not (run / "STOP_LEARN").exists() and (parent is None or parent.is_alive()):
+        if (updates - u0) * a.bs * a.T > max(0, ring.t - rows0) * ring.n * a.ratio:
+            time.sleep(0.05)
+            continue
+        sb = windows(ring, rng, a.bs - n_res, T)
+        if sb is None:
+            time.sleep(1.0)
+            continue
+        bt = fetch(ring, *sb, T, dev)
+        rb = res_windows(res, rng, n_res, T) if n_res and res.meta[2] >= 4 else None
+        if rb is not None:
+            bt2 = fetch(res, *rb, T, dev, vm=0.0)
+            bt = {k: torch.cat([bt[k], bt2[k]]) for k in bt}
+        with torch.autocast("cuda", torch.bfloat16):
+            loss, st = train_loss(net, th, bt, a.P, w, S=a.S, KD=a.KD, pi_on=updates - u0 >= a.pi_warm)
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        gn = torch.nn.utils.clip_grad_norm_(net.parameters(), 10.0)
+        opt.step()
+        updates += 1
+        cnt += 1
+        for k, v in (st | {"g": float(gn), "loss": float(loss.detach()), "res_rows": float(len(bt["x"]) - len(sb[0]))}).items():
+            acc[k] = acc.get(k, 0.0) + v
+        now = time.time()
+        if now - t_pub >= a.pub_every:
+            save(run / "pub.pt")
+            t_pub = now
+        if now - t_log >= a.log_every:
+            jsonl(run / "learn.jsonl", {"minutes": round((now - t0) / 60, 2), "updates": updates, "updates_per_s": round(cnt / (now - t_log), 2),
+                                        "judged_rows": int(ring.meta[1]), "reserve_lives": int(res.meta[2]) if res is not None else 0} | {k: round(v / cnt, 5) for k, v in acc.items()})
+            acc, cnt, t_log = {}, 0, now
+        if a.keep_min and now - t_keep >= a.keep_min * 60:
+            save(run / f"ckpt_u{updates}.pt")
+            t_keep = now
+    save(run / "net.pt", full=True)
+    save(run / f"ckpt_u{updates}.pt")
+
+
+@torch.no_grad()
+def rebuild(net, cache, ring, dev, group=4):
+    from couch.agent.one import Cache
+    L = min(len(net.blocks) * net.ctx, ring.t - ring.lo())
+    fresh = Cache(net, ring.n, dev, cache.k.dtype)
+    fresh.t = cache.t
+    if L <= 0:
+        return fresh
+    rows = np.arange(ring.t - L, ring.t) % ring.c
+    m = min(L, net.ctx)
+    slots = torch.arange(cache.t - m, cache.t, device=fresh.tick.device) % net.ctx
+    for b0 in range(0, ring.n, group):
+        bs = slice(b0, min(ring.n, b0 + group))
+        g = lambda k: torch.as_tensor(np.ascontiguousarray(np.swapaxes(getattr(ring, k)[rows][:, bs], 0, 1))).to(dev)
+        keep = []
+        with torch.autocast("cuda", torch.bfloat16):
+            net(g("x"), g("a"), g("sc"), g("f"), keep=keep)
+        for l, (k, v) in enumerate(keep):
+            fresh.k[l][bs][:, :, slots] = k[:, :, -m:].to(fresh.k.dtype)
+            fresh.v[l][bs][:, :, slots] = v[:, :, -m:].to(fresh.v.dtype)
+    fresh.tick[slots] = torch.arange(cache.t - m, cache.t, device=fresh.tick.device)
+    return fresh
+
+
+def play(a):
+    from couch.agent.one import Cache, Health, Pain, Ring, plan, probs, sample, step
+    torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
+    run = Path(a.run)
+    run.mkdir(parents=True, exist_ok=True)
+    n, dev = a.envs, torch.device(a.device)
+    learn = not a.frozen
+    rng = np.random.default_rng(a.seed)
+    gen = torch.Generator(device=dev).manual_seed(a.seed)
+    net, s0 = load_net(a.ckpt, dev)
+    th = TwoHot().to(dev)
+    ring = Ring(a.cap if learn else n * 512, n)
+    reserve = Ring(a.reserve, 1) if learn and a.reserve else None
+    if reserve is not None and a.reserve_from:
+        reserve.load(a.reserve_from)
+        reserve.meta[2] = int(reserve.seg.max()) + 1
+    procs = []
+    if learn:
+        arrays = ring.share()
+        rarrays = reserve.share() if reserve is not None else None
+        p = torch.multiprocessing.get_context("spawn").Process(target=learner, args=(vars(a), arrays, rarrays), daemon=True)
+        p.start()
+        procs.append(p)
+    json.dump(vars(a) | {"init_updates": s0.get("updates")}, open(run / "config.json", "w"), indent=1)
+    from couch.adapter.fleet import make
+    env = make(n, Path(a.saves) if a.saves else run / "sims", a.seed, shards=min(8, n), buttons=BUTTONS, gpus=tuple(int(g) for g in a.gpus.split(",")),
+               restart_every=round(a.restart_every * 600))
+    senses = Senses(n, dev, a.reader)
+    health = Health().to(dev).eval()
+    hs = torch.load(CORE / "senses" / "health.pt", map_location=dev, weights_only=False)
+    health.load_state_dict({"gate": torch.zeros(())} | dict(hs["health"]))
+    pain = Pain(n)
+    from couch.agent.hud import Ledger
+    counters = Ledger(n) if a.reader else None
+    telem, archive = Telem(run), Archive(run) if a.archive else None
+    lives, scal = Lives(run, n), Scalars(n)
+    s2 = thinker = None
+    if learn and a.judge_every > 0:
+        from couch.agent.s2 import S2
+        from couch.agent.judge import BASE, DEV
+        from couch.configs import load as game_config
+        s2 = S2(model=a.judge_model, effort=a.judge_effort, log=run / "s2.jsonl", max_weekly=a.judge_cap, base=BASE, instructions=DEV, timeout=900.0, workers=8)
+        (run / "rubrics").mkdir(parents=True, exist_ok=True)
+        for q in sorted(Path(a.judge_rubric_dir).glob("stars*.json")) if a.judge_rubric_dir else []:
+            if not (run / "rubrics" / q.name).exists():
+                (run / "rubrics" / q.name).write_text(q.read_text())
+        thinker = Thinker(a, run, ring, lives, s2, game_config("sm64")["brief"], counters.held if counters is not None else (lambda i: 0))
+        thinker.res = reserve
+    cache = Cache(net, n, dev)
+    mode = plan_mask(a.plan, n)
+    since = np.full(n, CHUNK)
+    blind = np.zeros(n, int)
+    t, off = 0, ring.t
+    stop_t = (lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60))
+    prev_pad, prev_h = np.tile(NOPAD, (n, 1)), np.zeros(n, bool)
+    frames = env.step(pads(prev_pad, n))
+    t_wall = t_log = t_load = time.time()
+    m_pub = 0
+    acc = {"death": 0, "coin": 0, "star": 0, "pain": 0, "late": 0, "ticks": 0, "press": np.zeros(NB), "stick": np.zeros(STICK), "held": 0, "plans": 0, "spread": 0.0,
+           "best_gap": 0.0, "v": 0.0, "stuck": 0, "ignored": 0, "explore": 0.0}
+    vbuf, vbar = [], None
+    pain_w = a.death_cost / 8.0
+
+    def end(i, why):
+        if learn and (thinker is None or t - lives.start[i] < 10 * a.min_life):
+            ring.judge(lives.start[i] + off, t + off - 1, int(i))
+        lives.end(int(i), t, why)
+
+    try:
+        while not stop_t(t, time.time() - t_wall):
+            first = env.dones()
+            tok, lives_seen, dark, events = senses(t, frames, first)
+            tok_np = tok.cpu().numpy()
+            for i in np.flatnonzero(first):
+                end(i, "restart")
+            sensed = health.read(tok).cpu().numpy()
+            sc = scal.step(t, first, dark, sensed, lives_seen, counters, lives.start).astype(np.float16)
+            row = ring.add(tok_np, prev_pad, first, ~np.asarray(dark, bool), prev_h, mode.astype(np.uint8), lives.lid.astype(np.int32), sc)
+            blind, stuck = unstick(blind, lives_seen, first, a.stuck)
+            acc["stuck"] += int(stuck.sum())
+            for e in events:
+                if ignored(e, lives.start, t):
+                    acc["ignored"] += 1
+                    continue
+                if e["kind"] == "death":
+                    acc["death"] += 1
+                    ok = ring.reward(e["a"] + off, e["body"], -a.death_cost, death=True) if learn else True
+                    acc["late"] += int(not ok)
+                    end(e["body"], "death")
+                jsonl(run / "events.jsonl", {"kind": e["kind"], "tick": int(t)} | {k: (v.item() if isinstance(v, np.generic) else v) for k, v in e.items()})
+            if counters is not None and senses.read is not None:
+                rd = senses.read
+                for i, tick, kind, c_ in counters.step(t, rd["coins"], rd["stars"], rd["shown"][:, 1] & ~np.asarray(dark, bool), dark):
+                    v = a.coin_pay * c_ if kind == "coin" else a.star_pay
+                    if learn:
+                        ring.reward(tick + off, int(i), float(v), counter=True)
+                    acc[kind] += c_
+                    lives.paid[i] += v
+                    if kind == "star":
+                        jsonl(run / "events.jsonl", {"kind": "star", "tick": int(t), "body": int(i), "at": int(tick), "held": int(counters.star_ref[i])})
+                        end(int(i), "star")
+                        if thinker is not None:
+                            thinker.book(int(counters.star_ref[i]))
+            lost, back = pain.step(sensed, first, dark)
+            for i in np.flatnonzero(lost):
+                acc["pain"] += int(lost[i])
+                if learn:
+                    ring.reward(row - int(back[i]), int(i), -pain_w * float(lost[i]), pain=True)
+            with torch.autocast("cuda", torch.bfloat16):
+                h = step(net, cache, tok.to(torch.int8), torch.as_tensor(prev_pad, device=dev), torch.as_tensor(sc, device=dev), torch.as_tensor(first, device=dev))
+                lg = net.pi(h).float()
+                vt = net.values(h, th).min(-1).values.float()
+            vt_np = vt.cpu().numpy()
+            boost = None
+            if thinker is not None and a.explore > 0:
+                m = thinker.bias()
+                if m.any():
+                    boost = torch.zeros(n, NA, device=dev)
+                    boost[:, STICK:] = torch.as_tensor(m, device=dev).float() * a.explore
+                vbuf.append(vt_np.copy())
+                if t % 50 == 0 and len(vbuf) >= 200:
+                    vbar = float(np.percentile(np.concatenate(vbuf[-3000:]), 90))
+                    vbuf[:] = vbuf[-3000:]
+            hp, held = prev_pad.copy(), np.ones(n, bool)
+            pp = np.zeros((n, NA), np.float16)
+            fresh = ~mode & (rng.random(n) >= a.stick)
+            if fresh.any():
+                lga = lg if boost is None or vbar is None else lg + boost * torch.as_tensor(vt_np >= vbar, device=dev)[:, None].float()
+                acc["explore"] += float(0 if boost is None or vbar is None else (vt_np[fresh] >= vbar).mean())
+                pa = sample(lga, gen).cpu().numpy()
+                hp[fresh], held[fresh] = pa[fresh], False
+                pp[fresh] = probs(lg).cpu().numpy()[fresh].astype(np.float16)
+            due = mode & (since >= CHUNK)
+            if due.any():
+                idx = torch.as_tensor(np.flatnonzero(due), device=dev)
+                with torch.autocast("cuda", torch.bfloat16):
+                    pad_p, tgt, pst = plan(net, th, h[idx], n=a.cands, k=a.horizon, temp=a.plan_temp, tau=a.tau, boost=None if boost is None else boost[idx], gen=gen)
+                hp[due], held[due] = pad_p.cpu().numpy(), False
+                pp[due] = tgt.cpu().numpy().astype(np.float16)
+                since[due] = 0
+                acc["plans"] += int(due.sum())
+                acc["spread"] += pst["spread"] * int(due.sum())
+                acc["best_gap"] += pst["best_gap"] * int(due.sum())
+            since += 1
+            if learn:
+                ring.pp[row % ring.c] = pp
+            lives.vpeak = np.maximum(lives.vpeak, vt_np)
+            acc["v"] += float(vt_np.mean())
+            if thinker is not None:
+                thinker.tick(t, frames)
+                thinker.step(t, off)
+            if archive is not None:
+                archive.add(t, frames, hp, lives_seen, first)
+            if stuck.any():
+                env.restart(stuck)
+                for i in np.flatnonzero(stuck):
+                    jsonl(run / "events.jsonl", {"kind": "reset", "env": int(i), "tick": int(t), "why": "lives unreadable"})
+            frames = env.step(pads(hp, n))
+            telem.add(t, env.telem())
+            prev_pad, prev_h = hp, held
+            acc["press"] += hp[:, 1:].sum(0)
+            acc["held"] += int(held.sum())
+            acc["stick"] += np.bincount(hp[:, 0], minlength=STICK)
+            acc["ticks"] += n
+            t += 1
+            for p in procs:
+                if not p.is_alive():
+                    raise RuntimeError(f"the learner exited with code {p.exitcode}")
+            if learn and time.time() - t_load >= a.pub_every and (run / "pub.pt").exists():
+                mt = (run / "pub.pt").stat().st_mtime_ns
+                if mt != m_pub:
+                    net.load_state_dict(torch.load(run / "pub.pt", map_location=dev, weights_only=False)["net"])
+                    cache = rebuild(net, cache, ring, dev)
+                    m_pub = mt
+                t_load = time.time()
+            if time.time() - t_log >= a.log_every:
+                now = time.time()
+                steps = max(acc["ticks"] // n, 1)
+                pr = acc["stick"] / max(acc["stick"].sum(), 1)
+                rowl = {"tick": t, "minutes": round((now - t_wall) / 60, 3), "body_hours": round(t * n / 36000, 4), "env_steps_per_s": round(acc["ticks"] / (now - t_log), 1),
+                        "death": acc["death"], "coin": acc["coin"], "star": acc["star"], "pain_units": acc["pain"], "late": acc["late"], "stuck": acc["stuck"], "ignored": acc["ignored"],
+                        "held": round(acc["held"] / max(acc["ticks"], 1), 4), "press": dict(zip(BUTTONS[:NB], (acc["press"] / max(acc["ticks"], 1)).round(4).tolist())),
+                        "stick_entropy": round(float(-(pr[pr > 0] * np.log(pr[pr > 0])).sum()), 3), "v": round(acc["v"] / steps, 4), "plans": acc["plans"],
+                        "plan_spread": round(acc["spread"] / max(acc["plans"], 1), 4), "plan_best_gap": round(acc["best_gap"] / max(acc["plans"], 1), 4),
+                        "explore": round(acc["explore"] / steps, 4), "lives": np.asarray(lives_seen).tolist()}
+                if thinker is not None:
+                    rowl["thinker"] = dict(thinker.stats) | {"s2": s2.stats(), "bar": thinker.tbar.value(), "queue": len(thinker.queue),
+                                                             "buttons": [BUTTONS[j] for j in np.flatnonzero(thinker.bias())]}
+                jsonl(run / "log.jsonl", rowl)
+                print(json.dumps(rowl), flush=True)
+                t_log = now
+                acc = {k: (np.zeros_like(v) if isinstance(v, np.ndarray) else 0 if isinstance(v, int) else 0.0) for k, v in acc.items()}
+            if (run / "STOP").exists():
+                break
+    finally:
+        if procs:
+            (run / "STOP_LEARN").touch()
+        telem.flush()
+        if archive is not None:
+            archive.close()
+        if thinker is not None:
+            thinker.close()
+        if s2 is not None:
+            s2.close()
+        env.close()
+        for p in procs:
+            p.join(900)
+        if learn:
+            ring.save(run / "learner_replay.npz")
+        if reserve is not None:
+            reserve.save(run / "reserve.npz")
+        json.dump({"ticks": t, "body_hours": round(t * n / 36000, 4), "ring_t": ring.t, "off": off}, open(run / "meta.json", "w"), indent=1)
+
+
+def play_args(argv):
+    ap = argparse.ArgumentParser(description="one plays: every part of the network learns together from its own lives, Terra reviews them, and the agent plans with its own world model")
+    ap.add_argument("--run", required=True)
+    ap.add_argument("--ckpt", required=True, help="a one network: net.pt of an offline fit, or pub.pt / ckpt_u<k>.pt / net.pt of a live run")
+    ap.add_argument("--envs", type=int, default=32)
+    ap.add_argument("--minutes", type=float, default=0.0)
+    ap.add_argument("--hours", type=float, default=0.0, help="game body-hours (frozen reads)")
+    ap.add_argument("--frozen", type=int, default=0)
+    ap.add_argument("--rt", type=int, default=0)
+    ap.add_argument("--size", default="")
+    ap.add_argument("--device", default="cuda:2")
+    ap.add_argument("--gpus", default="2")
+    ap.add_argument("--learn-device", default="cuda:1")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--stick", type=float, default=0.75, help="policy bodies repeat their previous pad with this probability")
+    ap.add_argument("--plan", default="half", choices=("all", "half", "off"), help="which bodies plan: all, half (bodies 0,1,4,5,...) or none")
+    ap.add_argument("--cands", type=int, default=64)
+    ap.add_argument("--horizon", type=int, default=10, help="imagined chunks of 0.3 s per plan")
+    ap.add_argument("--plan-temp", type=float, default=1.0)
+    ap.add_argument("--tau", type=float, default=0.5)
+    ap.add_argument("--restart-every", type=float, default=20.0)
+    ap.add_argument("--saves", default="")
+    ap.add_argument("--stuck", type=int, default=600)
+    ap.add_argument("--reader", default=str(CORE / "senses" / "reader.pt"))
+    ap.add_argument("--archive", type=int, default=0)
+    ap.add_argument("--log-every", type=float, default=60.0)
+    ap.add_argument("--pub-every", type=float, default=30.0)
+    ap.add_argument("--keep-min", type=float, default=30.0)
+    ap.add_argument("--cap", type=int, default=900_000)
+    ap.add_argument("--reserve", type=int, default=200_000)
+    ap.add_argument("--reserve-share", type=float, default=0.25)
+    ap.add_argument("--reserve-from", default="")
+    ap.add_argument("--bs", type=int, default=16)
+    ap.add_argument("--P", type=int, default=128)
+    ap.add_argument("--T", type=int, default=256)
+    ap.add_argument("--S", type=int, default=16)
+    ap.add_argument("--KD", type=int, default=17)
+    ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--ratio", type=float, default=16.0, help="rows trained per new row, at most")
+    ap.add_argument("--pi-warm", type=int, default=1000, help="updates before the outcome loss moves the policy (the values re-fit to the new pay first)")
+    ap.add_argument("--awr", type=float, default=1.0)
+    ap.add_argument("--kl", type=float, default=0.5)
+    ap.add_argument("--sig", type=float, default=0.5)
+    ap.add_argument("--beta", type=float, default=1.0)
+    ap.add_argument("--prog-w", type=float, default=1.0)
+    ap.add_argument("--death-cost", type=float, default=0.1)
+    ap.add_argument("--coin-pay", type=float, default=0.1)
+    ap.add_argument("--star-pay", type=float, default=50.0)
+    ap.add_argument("--min-life", type=float, default=20.0)
+    ap.add_argument("--explore", type=float, default=1.5)
+    ap.add_argument("--judge-every", type=float, default=120.0)
+    ap.add_argument("--judge-review", type=int, default=24)
+    ap.add_argument("--judge-frames", type=int, default=96)
+    ap.add_argument("--judge-keep", type=float, default=1500.0)
+    ap.add_argument("--judge-zoom", type=int, default=6)
+    ap.add_argument("--judge-model", default="gpt-6.1-terra")
+    ap.add_argument("--judge-effort", default="high")
+    ap.add_argument("--judge-cap", type=float, default=98.0)
+    ap.add_argument("--judge-rubric-dir", default=str(CORE / "terra" / "rubrics"))
+    ap.add_argument("--bar-from", default=str(CORE / "terra" / "judge.jsonl"))
+    ap.add_argument("--bar-need", type=int, default=24)
+    ap.add_argument("--zoom-before", type=float, default=15.0)
+    ap.add_argument("--zoom-after", type=float, default=5.0)
+    ap.add_argument("--event-pay", type=float, default=1.0)
+    ap.add_argument("--events-max", type=int, default=4)
+    a = ap.parse_args(argv)
+    if a.rt:
+        raise SystemExit("the real-time fleet is not wired into one yet")
+    return a
+
+
 def main():
+    if len(sys.argv) < 2 or sys.argv[1] not in ("teacher", "fit", "eval"):
+        play(play_args(sys.argv[1:]))
+        return
     ap = argparse.ArgumentParser(description="one: a single network (eyes, memory, imagination, heads) that plays, plans and learns from its own experience")
     sub = ap.add_subparsers(dest="cmd", required=True)
     t = sub.add_parser("teacher", help="the parent network's choice distribution on every row of one of its replays")

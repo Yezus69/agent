@@ -1,0 +1,244 @@
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from couch.agent.one import CHUNK, SPEC, STICK, TwoHot, fetch, logp, pad32, plan, policy, train_loss
+from one import load_net, npz_memmap
+
+PARTS = ("enc", "inp_a", "inp_s", "blocks", "norm", "dyn", "dec", "pi", "v", "rew", "dead", "pain", "prog", "sense")
+TERMS = ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "awr", "kl")
+
+
+class Saved:
+    def __init__(self, path):
+        z = np.load(path)
+        self.x = npz_memmap(path, "x")
+        self.c, self.n = self.x.shape[:2]
+        for k in SPEC:
+            if k != "x":
+                setattr(self, k, np.asarray(z[k]))
+        self.meta = np.array([int(z["t"]), 0, 0, 0])
+
+    @property
+    def t(self):
+        return int(self.meta[0])
+
+    def lo(self):
+        return max(0, self.t - self.c)
+
+
+def part_of(name):
+    return name.split(".")[0]
+
+
+def windows_at(ring, rng, B, T, bodies=None, margin=64):
+    bodies = np.arange(ring.n) if bodies is None else np.asarray(bodies)
+    s = rng.integers(ring.lo() + margin, ring.t - T - 2, B)
+    return s, bodies[rng.integers(len(bodies), size=B)]
+
+
+def weights(a, b):
+    out = {}
+    for k in a:
+        p = part_of(k)
+        d = out.setdefault(p, [0.0, 0.0])
+        d[0] += float((b[k].float() - a[k].float()).pow(2).sum())
+        d[1] += float(a[k].float().pow(2).sum())
+    return {p: round((d[0] / max(d[1], 1e-12)) ** 0.5, 5) for p, d in out.items()}
+
+
+def pulls(net, th, ring, rng, dev, P, T, batches):
+    w0 = {k: 0.0 for k in TERMS}
+    share = {p: {k: 0.0 for k in TERMS} for p in PARTS}
+    for _ in range(batches):
+        bt = fetch(ring, *windows_at(ring, rng, 8, P + T), P + T, dev)
+        for term in TERMS:
+            w = dict(w0)
+            w[term] = 1.0
+            net.zero_grad(set_to_none=True)
+            with torch.autocast("cuda", torch.bfloat16):
+                loss, _ = train_loss(net, th, bt, P, w, S=8, KD=10, pi_on=True)
+            if not loss.requires_grad:
+                continue
+            loss.backward()
+            for name, prm in net.named_parameters():
+                if prm.grad is not None:
+                    share[part_of(name)][term] += float(prm.grad.float().norm()) / batches
+    net.zero_grad(set_to_none=True)
+    return {p: {k: round(v, 5) for k, v in d.items() if v > 0} for p, d in share.items()}
+
+
+@torch.no_grad()
+def dead_units(net, ring, rng, dev, P, T):
+    acts = {}
+    hooks = []
+    for i, blk in enumerate(net.blocks):
+        hooks.append(blk.mlp[1].register_forward_hook(lambda m, inp, out, i=i: acts.setdefault(i, []).append((out.float() > 0).reshape(-1, out.shape[-1]).any(0).cpu())))
+    bt = fetch(ring, *windows_at(ring, rng, 8, P + T), P + T, dev)
+    with torch.autocast("cuda", torch.bfloat16):
+        net(bt["x"][:, :-1], bt["a"][:, :-1], bt["sc"][:, :-1], bt["f"][:, :-1])
+    for h in hooks:
+        h.remove()
+    return {f"block{i}": round(1 - float(torch.stack(v).any(0).float().mean()), 4) for i, v in acts.items()}
+
+
+@torch.no_grad()
+def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
+    out = {"value_corr": [], "auc": {3: [], 7: [], 17: []}, "pred": {3: [], 7: [], 17: []}, "pers": {3: [], 7: [], 17: []}, "death_s": [], "death_y": [], "kl_played": [], "prog": [],
+           "plan_agree": []}
+    for _ in range(batches):
+        bt = fetch(ring, *windows_at(ring, rng, 8, P + T), P + T, dev)
+        T1 = bt["x"].shape[1] - 1
+        with torch.autocast("cuda", torch.bfloat16):
+            h = net(bt["x"][:, :T1], bt["a"][:, :T1], bt["sc"][:, :T1], bt["f"][:, :T1]).float()
+        B = h.shape[0]
+        jm = bt["jd"][:, P:T1].bool()
+        v = net.values(h[:, P:], th)[..., 0]
+        if jm.sum() > 10:
+            out["value_corr"].append(torch.corrcoef(torch.stack([v[jm], bt["G"][:, P:T1][jm]]))[0, 1].item())
+        pp = bt["pp"][:, P:T1].float()
+        has = pp.sum(-1) > 0.5
+        if has.any():
+            p1, b1 = policy(net.pi(h[:, P:]).float())
+            p0, b0 = pp[..., :STICK].clamp(min=1e-6), pp[..., STICK:].clamp(1e-6, 1 - 1e-6)
+            k_ = (p0 * (p0.log() - p1.log())).sum(-1) + (b0 * (b0.log() - b1.log()) + (1 - b0) * ((1 - b0).log() - (1 - b1).log())).sum(-1)
+            out["kl_played"].append(float(k_[has].mean()))
+        rt, lid = bt["rt"][:, P:T1].float(), bt["lid"][:, P:T1]
+        phi = net.prog(h[:, P:]).float()[..., 0]
+        for b in range(B):
+            ok = torch.isfinite(rt[b])
+            for life in lid[b][ok].unique():
+                sel = ok & (lid[b] == life)
+                if int(sel.sum()) >= 4:
+                    r1 = rt[b][sel].argsort().argsort().float()
+                    r2 = phi[b][sel].argsort().argsort().float()
+                    out["prog"].append(float(torch.corrcoef(torch.stack([r1, r2]))[0, 1]))
+        act = bt["a"][:, 1:T1 + 1]
+        t0 = torch.randint(P, T1 - CHUNK * KMAX - 1, (B, 8), device=dev)
+        bi = torch.arange(B, device=dev)[:, None].expand(B, 8)
+        bb = bi.reshape(-1)
+        N = len(bb)
+        seqs = torch.stack([act[bi, t0 + j] for j in range(CHUNK * KMAX)], 2).reshape(N, CHUNK * KMAX, -1)
+        alt = seqs[torch.randint(0, N, (N, M), device=dev)]
+        allseq = torch.cat([seqs[:, None], alt], 1).reshape(N * (M + 1), CHUNK * KMAX, -1)
+        hh = h[bi, t0].reshape(N, -1).repeat_interleave(M + 1, 0)
+        alive = torch.ones(N * (M + 1), device=dev)
+        for k in range(1, KMAX + 1):
+            with torch.autocast("cuda", torch.bfloat16):
+                hh = net.dyn(hh, pad32(allseq[:, CHUNK * (k - 1):CHUNK * k]).to(dev)).float()
+            alive = alive * (1 - torch.sigmoid(net.dead(hh).float()[:, 0]))
+            if k in out["auc"]:
+                tgt = h[bb, (t0 + CHUNK * k).reshape(-1)]
+                d = (hh.view(N, M + 1, -1) - tgt[:, None]).pow(2).mean(-1)
+                out["auc"][k].append(float(((d[:, 1:] > d[:, :1]).float() + 0.5 * (d[:, 1:] == d[:, :1]).float()).mean()))
+                with torch.autocast("cuda", torch.bfloat16):
+                    xp = net.dec(hh.view(N, M + 1, -1)[:, 0]).float()
+                xt = (bt["x"][bb, (t0 + CHUNK * k).reshape(-1)].float() / 32).clamp(-4, 4)
+                x0 = (bt["x"][bb, t0.reshape(-1)].float() / 32).clamp(-4, 4)
+                out["pred"][k].append(float((xp - xt).pow(2).mean()))
+                out["pers"][k].append(float((x0 - xt).pow(2).mean()))
+            if k == 10:
+                out["death_s"].append((1 - alive.view(N, M + 1)[:, 0]).cpu())
+                out["death_y"].append(torch.stack([bt["dead"][bb, (t0.reshape(-1) + j)] for j in range(1, CHUNK * 10 + 1)], 1).any(1).cpu())
+        hs = h[bi, t0].reshape(N, -1)
+        with torch.autocast("cuda", torch.bfloat16):
+            _, tgt, _ = plan(net, th, hs, n=32, k=10)
+        pnow, _ = policy(net.pi(hs).float())
+        out["plan_agree"].append(float((tgt[:, :STICK].argmax(-1) == pnow.argmax(-1)).float().mean()))
+    r = {"value_corr": round(float(np.mean(out["value_corr"])), 4) if out["value_corr"] else None,
+         "auc_executed_vs_shuffled": {f"{k * CHUNK / 10:.1f}s": round(float(np.mean(v)), 4) for k, v in out["auc"].items()},
+         "pred_vs_persistence": {f"{k * CHUNK / 10:.1f}s": round(float(np.mean(out["pred"][k]) / max(np.mean(out["pers"][k]), 1e-9)), 4) for k in out["pred"]},
+         "kl_to_played": round(float(np.mean(out["kl_played"])), 4) if out["kl_played"] else None,
+         "progress_rank_corr_within_life": round(float(np.nanmean(out["prog"])), 4) if out["prog"] else None, "progress_lives": len(out["prog"]),
+         "plan_policy_stick_agree": round(float(np.mean(out["plan_agree"])), 4)}
+    ds, dy = torch.cat(out["death_s"]), torch.cat(out["death_y"])
+    if dy.any() and (~dy).any():
+        pos, neg = ds[dy], ds[~dy]
+        r["death_auc_3s"] = round(float((pos[:, None] > neg[None]).float().mean() + 0.5 * (pos[:, None] == neg[None]).float().mean()), 4)
+        r["deaths"] = int(dy.sum())
+    return r
+
+
+@torch.no_grad()
+def credit(start, end, ring, dev, ahead=(3, 10, 30), samples=4000, seed=0):
+    rng = np.random.default_rng(seed)
+    lo, hi = ring.lo() + 400, ring.t - 2
+    paid = np.argwhere((ring.r - ring.cnt + ring.pain) > 0.05)
+    groups = {}
+    for k in ahead:
+        sel = []
+        for s, b in paid:
+            row = ring.lo() + (s - ring.lo()) % ring.c - k
+            if lo <= row < hi and not ring.h[(row + 1) % ring.c, b]:
+                sel.append((int(row), int(b)))
+        groups[f"before_{k}"] = sel[:samples // len(ahead)]
+    rr = rng.integers(lo, hi, samples // 2)
+    bb = rng.integers(0, ring.n, samples // 2)
+    groups["random"] = [(int(r), int(b)) for r, b in zip(rr, bb) if not ring.h[(r + 1) % ring.c, b]]
+    res = {}
+    for g, sel in groups.items():
+        if not sel:
+            continue
+        dl = []
+        for j in range(0, len(sel), 16):
+            chunk = sel[j:j + 16]
+            s = np.array([r - 300 for r, _ in chunk])
+            b = np.array([b for _, b in chunk])
+            bt = fetch(ring, s, b, 301, dev)
+            act = bt["a"][:, 301]
+            lps = []
+            for net in (start, end):
+                with torch.autocast("cuda", torch.bfloat16):
+                    h = net(bt["x"][:, :301], bt["a"][:, :301], bt["sc"][:, :301], bt["f"][:, :301])
+                lps.append(logp(net.pi(h[:, -1]).float(), act))
+            dl.append((lps[1] - lps[0]).cpu())
+        d = torch.cat(dl)
+        res[g] = {"n": int(len(d)), "dlogp": round(float(d.mean()), 4)}
+    return res
+
+
+def main():
+    ap = argparse.ArgumentParser(description="model surgery for one (D038): what each part learned, what moves it, how its heads read the agent's own frames, and whether credit reaches the choices that caused pay")
+    ap.add_argument("run")
+    ap.add_argument("--start", default="", help="the checkpoint the run started from (default: the run's earliest ckpt_u*.pt)")
+    ap.add_argument("--end", default="", help="default: the run's net.pt")
+    ap.add_argument("--replay", default="", help="default: the run's learner_replay.npz")
+    ap.add_argument("--device", default="cuda:1")
+    ap.add_argument("--P", type=int, default=128)
+    ap.add_argument("--T", type=int, default=256)
+    ap.add_argument("--batches", type=int, default=6)
+    ap.add_argument("--out", required=True)
+    a = ap.parse_args()
+    run, dev = Path(a.run), torch.device(a.device)
+    cks = sorted(run.glob("ckpt_u*.pt"), key=lambda p: int(p.stem.split("_u")[1]))
+    start_p = Path(a.start) if a.start else cks[0]
+    end_p = Path(a.end) if a.end else run / "net.pt"
+    ring = Saved(a.replay or run / "learner_replay.npz")
+    start, s0 = load_net(start_p, dev)
+    end, s1 = load_net(end_p, dev)
+    th = TwoHot().to(dev)
+    rng = np.random.default_rng(0)
+    rep = {"start": str(start_p), "end": str(end_p), "updates": [s0.get("updates"), s1.get("updates")], "rows": int(ring.t - ring.lo())}
+    rep["weight_change"] = weights(s0["net"], s1["net"])
+    end.train()
+    rep["pull"] = pulls(end, th, ring, rng, dev, a.P, a.T, a.batches)
+    end.eval()
+    rep["dead_mlp_units"] = dead_units(end, ring, rng, dev, a.P, a.T)
+    rep["heads_end"] = heads(end, th, ring, rng, dev, a.P, a.T, a.batches)
+    rep["heads_start"] = heads(start, th, ring, np.random.default_rng(0), dev, a.P, a.T, a.batches)
+    rep["credit_dlogp"] = credit(start, end, ring, dev)
+    json.dump(rep, open(a.out, "w"), indent=1)
+    print(json.dumps(rep, indent=1))
+
+
+if __name__ == "__main__":
+    if not {"-h", "--help"} & set(sys.argv) and f"/runs/lab/{os.environ.get('LAB_CARD', '-')}/" not in str(Path(__file__).resolve()):
+        raise SystemExit("start this with scripts/lab.py launch <card> (AGENTS.md, protocol 2)")
+    main()

@@ -111,3 +111,85 @@ def test_one_update_reaches_every_part_of_the_network():
         g = sum(float(p.grad.abs().sum()) for p in part.parameters() if p.grad is not None)
         assert g > 0, name
     assert st["prog_pairs"] > 0 and np.isfinite(float(loss))
+
+
+def drv():
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+    import one
+    return one
+
+
+def blank_ring(n, T, cap=None):
+    ring = Ring(cap or n * (T + 8), n)
+    x, a, sc, f = seq(T, n)
+    for t in range(T):
+        ring.add(x[:, t].numpy(), a[:, t].numpy(), f[:, t].numpy(), np.ones(n, bool), np.zeros(n, bool), np.zeros(n, np.uint8), np.zeros(n, np.int32), sc[:, t].numpy().astype(np.float16))
+    return ring, (x, a, sc, f)
+
+
+def test_a_relabel_replaces_old_thinker_pay_but_keeps_pain_deaths_and_coins():
+    one = drv()
+    ring, _ = blank_ring(1, 40)
+    ring.reward(10, 0, 0.7)
+    ring.reward(12, 0, -0.05, pain=True)
+    ring.reward(14, 0, 0.1, counter=True)
+    ring.reward(30, 0, -0.1, death=True)
+    res = one.relabel(ring, 0, 5, 35, [8, 16, 24], [40.0, 50.0, 60.0], bar=30.0)
+    assert res is not None and abs(res["old"] - 0.7) < 1e-6
+    assert abs(float(ring.r[10, 0])) < 1e-6 and abs(float(ring.r[12, 0]) + 0.05) < 1e-6 and abs(float(ring.r[14, 0]) - 0.1) < 1e-6 and abs(float(ring.r[30, 0]) + 0.1) < 1e-6
+    assert res["writes"] >= 2 and float(ring.r[24, 0]) > 0
+
+
+def test_memory_rebuilt_from_the_replay_after_new_weights_matches_continuous_play():
+    one = drv()
+    net = small(ctx=8)
+    ring, (x, a, sc, f) = blank_ring(2, 20)
+    sc16 = torch.as_tensor(ring.sc[:20].swapaxes(0, 1).astype(np.float32))
+    cache = Cache(net, 2, "cpu", torch.float32)
+    with torch.no_grad():
+        for t in range(19):
+            step(net, cache, x[:, t], a[:, t], sc16[:, t], f[:, t])
+        ring.t = 19
+        rebuilt = one.rebuild(net, cache, ring, "cpu")
+        h1 = step(net, cache, x[:, 19], a[:, 19], sc16[:, 19], f[:, 19])
+        h2 = step(net, rebuilt, x[:, 19], a[:, 19], sc16[:, 19], f[:, 19])
+    assert torch.allclose(h1, h2, atol=1e-4), (h1 - h2).abs().max()
+
+
+def test_half_the_bodies_plan_and_each_half_holds_both_value_parities():
+    one = drv()
+    m = one.plan_mask("half", 32)
+    assert m.sum() == 16 and (np.arange(32)[m] % 2).sum() == 8 and (np.arange(32)[~m] % 2).sum() == 8
+
+
+def test_kept_lives_are_drawn_whole_and_keep_the_parity_of_their_body():
+    from couch.agent.one import keep, res_windows
+    ring, _ = blank_ring(3, 400, cap=3 * 500)
+    res = Ring(4000, 1)
+    assert keep(res, ring, 20, 300, 1) == 281 and keep(res, ring, 50, 350, 2) == 301
+    sb = res_windows(res, np.random.default_rng(0), 8, 200)
+    assert sb is not None
+    s, b = sb
+    assert all(res.seg[x % res.c, 0] == res.seg[(x + 200) % res.c, 0] for x in s)
+    bt = fetch(res, s, b, 200, "cpu", vm=0.0)
+    par = [int(res.tg[x % res.c, 0]) % 2 for x in s]
+    assert bt["par"].tolist() == par and set(par) <= {0, 1} and float(bt["vm"].max()) == 0.0
+
+
+def test_memory_rebuilt_from_a_long_replay_uses_enough_history_for_every_layer():
+    one = drv()
+    torch.manual_seed(0)
+    net = Net("S", ctx=4).eval()
+    ring, (x, a, sc, f) = blank_ring(2, 40)
+    sc16 = torch.as_tensor(ring.sc[:40].swapaxes(0, 1).astype(np.float32))
+    cache = Cache(net, 2, "cpu", torch.float32)
+    with torch.no_grad():
+        for t in range(39):
+            step(net, cache, x[:, t], a[:, t], sc16[:, t], f[:, t])
+        ring.t = 39
+        rebuilt = one.rebuild(net, cache, ring, "cpu")
+        h1 = step(net, cache, x[:, 39], a[:, 39], sc16[:, 39], f[:, 39])
+        h2 = step(net, rebuilt, x[:, 39], a[:, 39], sc16[:, 39], f[:, 39])
+    assert torch.allclose(h1, h2, atol=1e-4), (h1 - h2).abs().max()
