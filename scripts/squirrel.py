@@ -35,8 +35,8 @@ from couch.agent.judge import (
 from couch.agent.squirrel import NB, NSC, SCENE_C, STICK, Judged, Pain, Stores, load, onehot, policy
 
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN", "START")
-LIVES = "/home/yezus/agent/runs/lab/Q2-C0b-lives/20261025-222753/lives_head.pt"
-TOKENS = "/home/yezus/agent/runs/n5/start.pt"
+LIVES = "/home/yezus/agent/runs/core/senses/lives_head.pt"
+TOKENS = "/home/yezus/agent/runs/core/senses/tokens_start.pt"
 CLEAN = "/home/yezus/agent/runs/s5/learner/CLEAN_STORES.json"
 HZ = 10
 
