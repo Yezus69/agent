@@ -161,6 +161,9 @@ def fit(a):
 
 
 def load_net(path, dev):
+    if str(path).startswith("fresh:"):
+        net = Net(str(path)[6:]).to(dev)
+        return net.eval(), {"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "updates": 0}
     s = torch.load(path, map_location=dev, weights_only=False)
     net = Net(s["cfg"]["size"], ctx=s["cfg"]["ctx"]).to(dev)
     net.load_state_dict(s["net"])
