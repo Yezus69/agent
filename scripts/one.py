@@ -912,7 +912,7 @@ def play(a):
                 with torch.autocast("cuda", torch.bfloat16):
                     pad_p, tgt, pst = plan(net, th, h[idx], n=a.cands, k=a.horizon, temp=a.plan_temp, tau=a.tau, boost=None if boost is None else boost[idx], gen=gen)
                 hp[due], held[due] = pad_p.cpu().numpy(), False
-                pp[due] = tgt.cpu().numpy().astype(np.float16)
+                pp[due] = tgt.float().cpu().numpy().astype(np.float16)
                 since[due] = 0
                 acc["plans"] += int(due.sum())
                 acc["spread"] += pst["spread"] * int(due.sum())

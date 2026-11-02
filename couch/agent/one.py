@@ -242,7 +242,7 @@ def plan(net, th, h, n=64, k=10, temp=1.0, tau=0.5, boost=None, gen=None):
     pick = torch.multinomial(w, 1, generator=gen)[:, 0]
     first = first.view(B, n, -1)
     pad = first[torch.arange(B, device=h.device), pick]
-    target = torch.einsum("bn,bnk->bk", w, pad32(first).float())
+    target = torch.einsum("bn,bnk->bk", w.float(), pad32(first).float()).float()
     st = {"spread": float(sd.mean()), "best_gap": float((score.max(-1).values - score.mean(-1)).mean()), "w_max": float(w.max(-1).values.mean())}
     return pad, target, st
 
