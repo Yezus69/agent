@@ -249,7 +249,7 @@ def plan(net, th, h, n=64, k=10, temp=1.0, tau=0.5, boost=None, gen=None):
 
 SPEC = {"x": ((GRID[0], GRID[1], K), torch.int8), "a": ((1 + NB,), torch.uint8), "r": ((), torch.float32), "G": ((), torch.float32), "cnt": ((), torch.float32),
         "pain": ((), torch.float32), "f": ((), torch.bool), "dead": ((), torch.bool), "h": ((), torch.bool), "lit": ((), torch.bool), "mode": ((), torch.uint8),
-        "lid": ((), torch.int32), "seg": ((), torch.int64), "sc": ((NSC,), torch.float16), "pp": ((NA,), torch.float16), "rt": ((), torch.float16), "jd": ((), torch.bool)}
+        "lid": ((), torch.int32), "tg": ((), torch.int16), "seg": ((), torch.int64), "sc": ((NSC,), torch.float16), "pp": ((NA,), torch.float16), "rt": ((), torch.float16), "jd": ((), torch.bool)}
 
 
 class Ring:
@@ -290,6 +290,7 @@ class Ring:
         else:
             seg = np.zeros(self.n, np.int64)
         self.x[k], self.a[k], self.f[k], self.lit[k], self.h[k], self.mode[k], self.lid[k], self.seg[k], self.sc[k] = x, a, f, lit, h, mode, lid, seg, sc
+        self.tg[k] = np.arange(self.n)
         self.r[k], self.G[k], self.cnt[k], self.pain[k], self.dead[k], self.pp[k], self.rt[k], self.jd[k] = 0.0, 0.0, 0.0, 0.0, False, 0.0, np.nan, False
         self.t = t + 1
         return t
@@ -327,7 +328,7 @@ class Ring:
 
     def paid(self, rows, i):
         k = np.asarray(rows) % self.c
-        return self.r[k, i] - self.cnt[k, i]
+        return self.r[k, i] - self.cnt[k, i] + self.pain[k, i]
 
     def save(self, path):
         np.savez(path, **{k: getattr(self, k) for k in SPEC}, t=self.t)
@@ -351,12 +352,13 @@ def windows(ring, rng, B, T, bodies=None, margin=64, tries=8):
     return s, b
 
 
-def fetch(ring, s, b, T, dev):
+def fetch(ring, s, b, T, dev, vm=1.0):
     rows = (s[:, None] + np.arange(T + 1)) % ring.c
     bb = b[:, None]
     g = lambda k: torch.as_tensor(getattr(ring, k)[rows, bb])
     out = {k: g(k).to(dev, non_blocking=True) for k in ("x", "a", "r", "G", "pain", "f", "dead", "h", "lit", "lid", "sc", "pp", "rt", "jd")}
-    out["par"] = torch.as_tensor(b % 2, device=dev)
+    out["par"] = torch.as_tensor(getattr(ring, "tg", None)[s % ring.c, b].astype(np.int64) % 2 if hasattr(ring, "tg") else b % 2, device=dev)
+    out["vm"] = torch.full((len(b),), float(vm), device=dev)
     return out
 
 
@@ -376,6 +378,7 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
     B, dev = h.shape[0], h.device
     act, held, pp = a[:, 1:T + 1], bt["h"][:, 1:T + 1], bt["pp"][:, :T]
     jd, G, par = bt["jd"][:, :T].float(), bt["G"][:, :T], bt["par"].long()
+    vm = bt["vm"][:, None] if "vm" in bt else torch.ones(x.shape[0], 1, device=x.device)
     rew_t = chunk_sum(bt["r"][:, :T]) * jd
     dead_t = (chunk_sum(bt["dead"][:, :T].float()) > 0).float()
     pain_t = chunk_sum(bt["pain"][:, :T])
@@ -391,7 +394,7 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
     xr = tok(x[torch.arange(B, device=dev)[:, None], ri])
     l_rec = (net.dec(hr.reshape(-1, net.d)).float() - xr.reshape(-1, *GRID, K)).pow(2).mean()
     vl = net.v(hm).view(B, -1, 2, BINS)
-    jm = jd[:, P:] * msk
+    jm = jd[:, P:] * msk * vm
     own = vl[torch.arange(B, device=dev), :, par]
     l_v = (th.loss(own, G[:, P:]) * jm).sum() / jm.sum().clamp(min=1.0)
     l_rew = (th.loss(net.rew(hm), rew_t[:, P:]) * jm).sum() / jm.sum().clamp(min=1.0)
@@ -421,7 +424,7 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
         tgt = (t0 + CHUNK * k).reshape(-1)
         bb = bi.reshape(-1)
         m = pos[bb, tgt]
-        jm2 = jd[bb, tgt] * m
+        jm2 = jd[bb, tgt] * m * vm[bb, 0]
         l_cons = l_cons + ((hh.float() - h[bb, tgt].detach().float()).pow(2).mean(-1) * m).sum() / m.sum().clamp(min=1.0)
         vi = net.v(hh).view(-1, 2, BINS)[torch.arange(len(bb), device=dev), bpar]
         l_ih = l_ih + (th.loss(vi, G[bb, tgt]) * jm2).sum() / jm2.sum().clamp(min=1.0)
@@ -457,3 +460,71 @@ def publish(obj, path):
     tmp = path.with_suffix(".tmp")
     torch.save(obj, tmp)
     tmp.replace(path)
+
+
+class Health(nn.Module):
+    def __init__(self, units=8):
+        super().__init__()
+        self.units = units
+        self.register_buffer("gate", torch.zeros(()))
+        self.net = nn.Sequential(nn.Conv2d(K, 32, 1), nn.SiLU(), nn.Conv2d(32, 32, 3, 1, 1), nn.SiLU(), nn.Flatten(), nn.Linear(GRID[0] * GRID[1] * 32, 128), nn.LayerNorm(128), nn.SiLU(),
+                                 nn.Linear(128, units + 2))
+
+    @torch.no_grad()
+    def read(self, x):
+        p = self.net((x.float() / 127.0).reshape(-1, *GRID, K).permute(0, 3, 1, 2)).float().softmax(-1)
+        conf, lv = p[..., :-1].max(-1)
+        return torch.where((p[..., -1] < 0.5) & (conf >= self.gate), lv, torch.full_like(lv, -1))
+
+
+class Pain:
+    def __init__(self, n, hold=3, need=3):
+        self.hold, self.need = hold, need
+        self.ring, self.ref = np.full((hold, n), -1, np.int16), np.full(n, -1, np.int16)
+
+    def step(self, lv, first, dark):
+        first = np.asarray(first, bool)
+        self.ring[:, first], self.ref[first] = -1, -1
+        self.ring = np.roll(self.ring, 1, 0)
+        self.ring[0] = np.where(np.asarray(dark, bool), -1, lv)
+        known = self.ring >= 0
+        lvl = self.ring[known.argmax(0), np.arange(self.ring.shape[1])]
+        same = self.ring == lvl
+        stable = known.any(0) & (known.sum(0) >= self.need) & (same | ~known).all(0)
+        self.ref = np.where(stable & (self.ref < 0), lvl, self.ref).astype(np.int16)
+        drop, up = stable & (lvl < self.ref), stable & (lvl > self.ref)
+        lost = np.where(drop, self.ref - lvl, 0).astype(np.int16)
+        back = np.where(drop, self.hold - 1 - same[::-1].argmax(0), 0)
+        self.ref = np.where(drop | up, lvl, self.ref).astype(np.int16)
+        return lost, back
+
+
+def keep(res, ring, lo, hi, i):
+    lo, hi = max(int(lo), ring.lo()), min(int(hi), ring.t - 1)
+    k = np.arange(lo, hi + 1) % ring.c
+    m = len(k)
+    if m < 50 or m >= res.c // 4:
+        return 0
+    dst = (res.t + np.arange(m)) % res.c
+    res.jd[dst, 0] = False
+    for name in ("x", "a", "r", "G", "cnt", "pain", "f", "dead", "h", "lit", "mode", "lid", "tg", "sc", "pp", "rt"):
+        getattr(res, name)[dst, 0] = getattr(ring, name)[k, i]
+    res.seg[dst, 0] = int(res.meta[2]) + 1
+    res.f[dst[0], 0] = True
+    res.jd[dst[:-1], 0] = True
+    res.meta[2] += 1
+    res.t = res.t + m
+    return m
+
+
+def res_windows(res, rng, B, T, tries=16):
+    out = []
+    for _ in range(tries):
+        if res.t - res.lo() < T + 2:
+            return None
+        s = rng.integers(res.lo() + 1, res.t - T - 1, B * 2)
+        ok = res.seg[s % res.c, 0] == res.seg[(s + T) % res.c, 0]
+        out += list(s[ok])
+        if len(out) >= B:
+            break
+    return (np.array(out[:B]), np.zeros(min(B, len(out)), int)) if len(out) >= B else None

@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from couch.agent.one import CHUNK, NA, NSC, STICK, Net, TwoHot, fetch, pad32, policy, publish, symlog, train_loss, windows
 
 SC_KEEP = [0, 1, 2, 3, 4, 5, 8, 9]
-CORE = Path(__file__).resolve().parents[1] / "runs" / "core"
+CORE = Path("/home/yezus/agent/runs/core")
 
 
 def jsonl(path, row):
@@ -66,6 +66,8 @@ class Frozen:
 
 def teacher(a):
     from couch.agent.squirrel import load
+    if not Path(a.ckpt).exists():
+        raise SystemExit(f"no checkpoint at {a.ckpt}: the squirrel loader would silently build an untrained network")
     dev = torch.device(a.device)
     z = np.load(a.replay)
     x = npz_memmap(a.replay, "x")
@@ -87,7 +89,11 @@ def teacher(a):
         if j % 5000 == 0:
             print(json.dumps({"tick": j, "of": c, "s": round(time.time() - t0, 1)}), flush=True)
     np.save(a.out, out)
-    print(json.dumps({"saved": a.out, "rows": int(c), "bodies": int(n), "s": round(time.time() - t0, 1)}), flush=True)
+    on = out[..., :STICK].astype(np.float32).sum(-1) > 0.5
+    peak = float(out[..., :STICK].astype(np.float32).max(-1)[on].mean())
+    print(json.dumps({"saved": a.out, "rows": int(c), "bodies": int(n), "s": round(time.time() - t0, 1), "stick_peak_mean": round(peak, 4), "ckpt": a.ckpt}), flush=True)
+    if peak < 0.1:
+        raise SystemExit(f"teacher choices are nearly uniform (mean peak {peak:.3f}): not a trained network")
 
 
 def prefetcher(rings, weights, seed, B, T, bodies, dev, depth=3):

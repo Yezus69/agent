@@ -15,8 +15,8 @@ stop: instrument failures only (a crash, NaN, a teacher pass that fails); the pl
 command: |
   export OMP_NUM_THREADS=8 MKL_NUM_THREADS=8
   C=/home/yezus/agent/runs/core/replays
-  ~/venvs/gpu/bin/python scripts/one.py teacher --replay $C/L9.npz --out $LAB_RUN/pp_L9.npy --device cuda:0 > $LAB_RUN/teacher_L9.log 2>&1 &
-  ~/venvs/gpu/bin/python scripts/one.py teacher --replay $C/L8.npz --out $LAB_RUN/pp_L8.npy --device cuda:1 > $LAB_RUN/teacher_L8.log 2>&1 &
+  ~/venvs/gpu/bin/python scripts/one.py teacher --ckpt /home/yezus/agent/runs/core/baselines/l9_habit.pt --replay $C/L9.npz --out $LAB_RUN/pp_L9.npy --device cuda:0 > $LAB_RUN/teacher_L9.log 2>&1 &
+  ~/venvs/gpu/bin/python scripts/one.py teacher --ckpt /home/yezus/agent/runs/core/baselines/l9_habit.pt --replay $C/L8.npz --out $LAB_RUN/pp_L8.npy --device cuda:1 > $LAB_RUN/teacher_L8.log 2>&1 &
   wait
   R="--replays $C/L9.npz $C/L8.npz --pp $LAB_RUN/pp_L9.npy $LAB_RUN/pp_L8.npy"
   ~/venvs/gpu/bin/python scripts/one.py fit --run $LAB_RUN/M $R --size M --minutes 75 --device cuda:0 > $LAB_RUN/fit_M.log 2>&1 &
