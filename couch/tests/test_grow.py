@@ -202,6 +202,20 @@ def test_trainable_rows_are_judged_fresh_lit_and_absolute_after_the_ring_wraps()
     assert r1 == set(range(200, 241)) - {230}
 
 
+def test_the_exploration_boost_goes_to_buttons_the_thinker_names_in_a_quarter_of_recent_reviews(tmp_path):
+    from grow import BUTTON_TEXT
+    ring = fake_ring(T=20, n=1)
+    th = fake_thinker(ring, Lives(tmp_path, 1), tmp_path)
+    assert not th.bias().any()
+    th.pending = [{"key": f"v{k}", "kind": "review", "body": 0, "life": k, "born": 0, "end": 10, "ticks": [0, 3, 6], "row_off": 0, "held": 0,
+                   "fut": done({"frames": [{"n": j + 1, "place": "", "progress": 1.0} for j in range(3)], "buttons": b})}
+                  for k, b in enumerate((["A+Z"], ["A"], ["Z", "A"], [], ["B"], ["C_UP"], ["A"], ["jump"]))]
+    th.collect()
+    m = th.bias()
+    assert [n for n, x in zip(("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN"), m) if x] == ["A", "Z"]
+    assert '"buttons"' in BUTTON_TEXT
+
+
 def test_a_decision_is_never_dropped_for_what_its_pad_did_to_the_next_frame():
     from grow import trainable
     ring = Ring(100 * 1, 1)

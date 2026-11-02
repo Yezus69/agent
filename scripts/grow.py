@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("KMP_BLOCKTIME", "0")
-from couch.agent.aim import NB, NEUTRAL, STICK, L, Resid, Ring, TwoHot, gather, logp, resid_from, resid_loss, sample, serve_inputs
+from couch.agent.aim import NB, NEUTRAL, STICK, L, Resid, Ring, TwoHot, combo_masks, gather, logp, resid_from, resid_loss, sample, serve_inputs
 from couch.agent.judge import BASE, DEV, GAME_RUBRIC, REVIEW, ZOOM_EVENTS, game_review_prompt, game_rubric_prompt, game_zoom_events_prompt, life_sheets
 from aim import jsonl, publish, relabel
 from squirrel import BUTTONS, Archive, Scalars, Senses, Telem, TerraBar, pads, smooth3
@@ -24,6 +24,12 @@ from squirrel import BUTTONS, Archive, Scalars, Senses, Telem, TerraBar, pads, s
 NOPAD = np.array([NEUTRAL] + [0] * NB, np.uint8)
 ZT = 3
 SC_PERIOD = 3600
+REVIEW_B = {"type": "object", "properties": {"frames": REVIEW["properties"]["frames"], "buttons": {"type": "array", "items": {"type": "string"}}}, "required": ["frames", "buttons"],
+            "additionalProperties": False}
+BUTTON_TEXT = (" Also give, as \"buttons\", one to four controller button combinations for the move Mario must make next to get nearer the star he is nearest to "
+               "winning, using only these button names: " + ", ".join(BUTTONS[:NB]) + "; join buttons pressed in the same move with \"+\" (for example \"A\", \"A+Z\", "
+               "\"B\"). Answer with JSON: {\"frames\": [{\"n\": <frame number>, \"place\": \"<a few words>\", \"progress\": <0-100>}, ...], \"buttons\": [\"<combination>\", ...]}, "
+               "one frames entry per frame, in order.")
 
 
 class Lives:
@@ -53,6 +59,14 @@ class Thinker:
         self.tbar = TerraBar(a.relabel_bar, 64, need=8)
         self.t_next = time.time() + 30.0
         self.stats = {"rounds": 0, "asked": 0, "answered": 0, "relabelled": 0, "relabel_new": 0.0, "zoom_asked": 0, "zoomed": 0, "zoom_new": 0.0, "judged": 0}
+        self.combos = []
+
+    def bias(self):
+        named = [m for m in self.combos[-32:] if m]
+        if not named:
+            return np.zeros(NB, bool)
+        share = np.mean([[any(c >> j & 1 for c in m) for j in range(NB)] for m in named], 0)
+        return share >= 0.25
 
     def book(self, h):
         if h in self.notes:
@@ -128,9 +142,9 @@ class Thinker:
             if self.stats["rounds"] < 2:
                 for s_, im in enumerate(imgs):
                     cv2.imwrite(str(self.run / "judge_sheets" / f"{key}_{s_}.jpg"), im[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 90])
-            text = game_review_prompt(self.brief, h, len(kk), secs, rub, True)
+            text = game_review_prompt(self.brief, h, len(kk), secs, rub, True).rsplit(" Answer with JSON:", 1)[0] + BUTTON_TEXT
             self.pending.append({"key": key, "kind": "review", "body": i, "life": life, "born": born, "end": end, "ticks": kk, "row_off": off, "held": h,
-                                 "fut": self.s2.ask(text, imgs, schema=REVIEW, key=key, scale=1)})
+                                 "fut": self.s2.ask(text, imgs, schema=REVIEW_B, key=key, scale=1)})
         self.stats["rounds"] += 1
         self.stats["asked"] += len(pick)
 
@@ -159,6 +173,9 @@ class Thinker:
                 jsonl(self.run / "judge.jsonl", row)
                 continue
             self.stats["answered"] += bool(got)
+            if got:
+                self.combos.append(combo_masks(ans.get("buttons", []), BUTTONS[:NB]))
+                row["buttons"] = list(ans.get("buttons", []))[:4]
             span = self.lives.spans.get((i, int(p["life"])))
             if len(ks) >= 3 and span is not None:
                 vals = np.array([v for _, v in ks], float)
@@ -338,6 +355,8 @@ def main():
     ap.add_argument("--zoom-before", type=int, default=15)
     ap.add_argument("--zoom-after", type=int, default=5)
     ap.add_argument("--min-life", type=int, default=20, help="seconds: shorter lives are not reviewed")
+    ap.add_argument("--explore", type=float, default=0.0, help="training only: logit boost to the buttons the thinker names, where the correction's value is at or above the --explore-q percentile of recent values")
+    ap.add_argument("--explore-q", type=float, default=90.0)
     ap.add_argument("--judge-effort", default="high")
     ap.add_argument("--judge-model", default="gpt-6.1-terra")
     ap.add_argument("--judge-cap", type=int, default=100)
@@ -389,8 +408,9 @@ def main():
     hist_x, hist_a, age = None, np.tile(NOPAD, (2, n, 1)), np.zeros(n, int)
     frames = env.step(pads(prev_pad, n))
     t_wall = t_log = t_load = time.time()
-    m_pub = 0
-    acc = {"death": 0, "coin": 0, "star": 0, "written": 0, "late": 0, "press": np.zeros(NB), "ticks": 0, "stick": np.zeros(STICK), "held": 0, "v": 0.0, "kl": 0.0, "d": 0.0}
+    m_pub, vbuf, vbar = 0, [], None
+    acc = {"death": 0, "coin": 0, "star": 0, "written": 0, "late": 0, "press": np.zeros(NB), "ticks": 0, "stick": np.zeros(STICK), "held": 0, "v": 0.0, "kl": 0.0, "d": 0.0,
+           "explore": 0.0}
 
     def end(i, why):
         if learn and thinker is None:
@@ -450,6 +470,16 @@ def main():
                 lg = hl + d
                 vt = th.mean(vl).float().cpu().numpy()
                 acc["d"] += float(d.abs().mean())
+                if thinker is not None and a.explore > 0:
+                    vbuf.append(vt.copy())
+                    if t % 50 == 0 and len(vbuf) >= 200:
+                        vbar = float(np.percentile(np.concatenate(vbuf[-3000:]), a.explore_q))
+                        vbuf[:] = vbuf[-3000:]
+                    m = thinker.bias()
+                    if vbar is not None and m.any():
+                        gate = torch.as_tensor(vt >= vbar, device=dev)
+                        lg = lg + a.explore * (gate[:, None] & torch.as_tensor(np.r_[np.zeros(STICK, bool), m], device=dev)[None]).float()
+                        acc["explore"] += float(gate.float().mean())
             hs = sample(lg)
             lbp = logp(lg, hs).float().cpu().numpy()
             hp = hs.cpu().numpy()
@@ -491,6 +521,8 @@ def main():
                         "v": round(acc["v"] / steps, 4), "d_abs": round(acc["d"] / steps, 4), "lives": np.asarray(lives_seen).tolist()}
                 if thinker is not None:
                     rowl["thinker"] = dict(thinker.stats) | {"s2": s2.stats(), "bar": thinker.tbar.value(), "queue": len(thinker.queue)}
+                    rowl["explore"] = {"share": round(acc["explore"] / steps, 4), "vbar": None if vbar is None else round(vbar, 4),
+                                       "buttons": [BUTTONS[j] for j in np.flatnonzero(thinker.bias())]}
                 jsonl(run / "log.jsonl", rowl)
                 print(json.dumps(rowl), flush=True)
                 t_log = now
