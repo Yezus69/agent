@@ -1,4 +1,4 @@
-# State (core, 2026-11-02 08:35 CST): the policy that plays now learns where the thinker pays (R340); G1-run (4 h, learn vs thinker-off) running
+# State (core, 2026-11-02 09:30 CST): complete grow system built on the owner's D050 (no long run until complete and bug-free); G0-trace6 running
 
 - **Distance to the bar:** 0 of 120 stars. Five ground pounds on the Chain Chomp's post on 11-01 (R328-R335), never two in one life, all
   from the thinker's button practice on a frozen habit - nothing that played ever learned from them. Q4 [B1], day 4, closes 11-06.
@@ -27,16 +27,22 @@
 - **First thinker event (G0-trace4):** "Collects the red coin above Chain Chomp's stake", paid 1.0 at its frame.
 - **Frozen base rates through grow.py (R337, s9001):** the habit 29/48 castle before a first death, 16/48 within 300 u of the post,
   9/48 within 150 u.
-- **Running: G1-run** (lab/cards/G1-run.md), launched 08:32: learn (Terra on, exploration on) and control (thinker off), 32 bodies each,
-  4 live hours, a checkpoint every 30 minutes; surgery and frozen reads after training (seeds 9001-9004; the whole curve on 9001),
-  read about 14:20. Primary: bodies within 150 u of the post (habit 9/48); retention: castle before a first death >= 0.85 x habit.
+- **R341 (G1-run, UP):** stopped at 19 live minutes on the owner's instruction (D050): no long run until the complete system for all
+  stars is built and every known bug fixed. Found during it: the habit's two progress inputs were zero (unlike its training).
+- **Complete system (commits 1b661d08-51d88d46):** the habit's progress inputs from its own progress sense (as in its training); saves
+  kept per body across runs (--saves); a body with no readable lives for 600 ticks restarts; a reserve of important judged lives
+  (events, stars, top-fifth pay) feeds a quarter of each batch with its own replay budget, never the value heads, and carries over
+  (--reserve-from). A three-reviewer code review then found 13 defects, all fixed with tests (23 in couch/tests/test_grow.py): every
+  sensed game over in G1-run was false (0 lives + painting jump), stale death events ended new lives, a star life would never have
+  been reviewed, short lives never trained, the reserve broke the centring, and more (commit 51d88d46).
+- **Running: G0-trace6** (lab/cards/G0-trace6.md), launched 09:23: the complete system's exact two-arm command for 20 minutes, then
+  surgery and frozen reads (the habit with its progress inputs on s9001-9002). Read about 10:05.
 
-## Next after G1-run
+## Next
 
-- If the correction raises frontier reach and pounds: continue the learn arm (never re-initialised), then consolidation - distil habit
-  plus correction into a new habit and restart the correction at zero - so the base grows with each star.
-- Saves: every run starts on an empty save (fresh run/sims); keep each body's save across runs before the first star, and test the
-  save prompt after a star.
+- If G0-trace6's instruments hold: the long learning run (learn vs thinker-off control) from the trace's command, frozen reads after.
+- Later: consolidation (distil habit plus correction into a new base) once the correction carries real skill; a real-time frozen
+  read (H5) for any star claim.
 
 ## Retained states
 
