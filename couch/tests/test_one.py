@@ -275,3 +275,19 @@ def test_model_surgery_reads_every_part_of_a_saved_run(tmp_path):
     assert set(hd["auc_executed_vs_shuffled"]) == {"0.9s", "2.1s", "5.1s"} and hd["progress_lives"] >= 1
     cr = su.credit(start, end, saved, dev, samples=40)
     assert "random" in cr and any(k.startswith("before_") for k in cr)
+
+
+def test_terra_buttons_are_proposals_the_planner_keeps_only_when_imagined_outcomes_favour_them():
+    net, th = small(), TwoHot()
+    for m in (net.v, net.rew):
+        torch.nn.init.zeros_(m[-1].weight)
+        torch.nn.init.zeros_(m[-1].bias)
+    torch.nn.init.zeros_(net.dead[-1].weight)
+    boost = torch.zeros(2, NA)
+    boost[:, 25] = 3.0
+    with torch.no_grad():
+        h = net(*seq(4))[:, -1]
+        p0 = torch.sigmoid(net.pi(h).float()[:, 25])
+        _, tgt, _ = plan(net, th, h, n=4096, k=2, boost=boost, gen=torch.Generator().manual_seed(0))
+    pa = 0.98 * p0 + 0.01
+    assert torch.allclose(tgt[:, 25], pa, atol=0.04), (tgt[:, 25], pa)

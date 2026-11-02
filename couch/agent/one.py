@@ -223,12 +223,17 @@ def plan(net, th, h, n=64, k=10, temp=1.0, tau=0.5, floor=0.05, boost=None, gen=
     hh = h.repeat_interleave(n, 0)
     score = torch.zeros(B * n, device=h.device)
     alive = torch.ones(B * n, device=h.device)
-    disc, first = 1.0, None
+    disc, first, corr = 1.0, None, torch.zeros(B * n, device=h.device)
     for j in range(k):
-        lg = net.pi(hh).float()
+        lg = net.pi(hh).float() / temp
         if j == 0 and boost is not None:
-            lg = lg + boost.repeat_interleave(n, 0)
-        pad = sample(lg / temp, gen)
+            half = ((torch.arange(B * n, device=h.device) % n) < n // 2).float()[:, None]
+            lb = lg + boost.float().repeat_interleave(n, 0)
+            pad = sample(lg + (lb - lg) * half, gen)
+            lp, lq = logp(lg, pad), logp(lb, pad)
+            corr = lp - (torch.logaddexp(lp, lq) - np.log(2.0))
+        else:
+            pad = sample(lg, gen)
         if j == 0:
             first = pad
         hh = net.dyn(hh, pad32(pad).unsqueeze(1).expand(-1, CHUNK, -1).to(hh.dtype))
@@ -239,7 +244,7 @@ def plan(net, th, h, n=64, k=10, temp=1.0, tau=0.5, floor=0.05, boost=None, gen=
     score = (score + disc * alive * v).view(B, n)
     raw = score.std(-1, keepdim=True)
     sd = raw.clamp(min=floor)
-    w = ((score - score.max(-1, keepdim=True).values) / (tau * sd)).softmax(-1)
+    w = ((score - score.max(-1, keepdim=True).values) / (tau * sd) + corr.view(B, n)).softmax(-1)
     pick = torch.multinomial(w, 1, generator=gen)[:, 0]
     first = first.view(B, n, -1)
     pad = first[torch.arange(B, device=h.device), pick]
