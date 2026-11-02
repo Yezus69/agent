@@ -1,4 +1,4 @@
-# State (core, 2026-11-02 16:15 CST): independent review fixed two defects (20ef4011, R356); O3-run running since 16:09, training ends about 20:10, verdict about 23:30
+# State (core, 2026-11-02 17:15 CST): v3 (the completed system) built and smoke-run (28b197e2, R357); O3-run running since 16:09 as its baseline; gates from 20:10
 
 - **Distance to the bar:** 0 of 120 stars. The agent walks into Bob-omb Battlefield and comes near the Chain Chomp's post in about a
   third of frozen lives (L9's habit 31/96, R342); five pounds on the post ever (R328-R335), never two in a life. Q4 [B1] closes 11-06.
@@ -62,6 +62,16 @@
   imagined score spread (0.002-0.011) sits under its 0.05 floor, so the search half mostly follows its policy (R350's search gain
   was measured before the floor existed); the learner is replay-ratio-bound at 4.1 updates/s while S fits at 11.6/s offline, so a
   4090 is a third used - room for M live after its longer fit and a frozen read.
+- v3, the completed system (owner 16:40: "complete the system first ... beauty in simplicity and symmetry"; design
+  lab/proposals/2026-11-02-one-v3.md, 28b197e2): search on the agent's own scale (selection in units of 2x its running typical
+  imagined spread, replacing tau 0.5 and the 0.05 floor: typical / pre-death / pre-pay states move 0.09 / 3.35 / 4.1 nats from the
+  policy, was 0.002 / 0.22 / 1.0); every body plans (no policy half, no 75% holding, no p90 exploration boost); the stored lesson is
+  the policy reweighted per stick cell and button (an indifferent search teaches exactly the policy); the offline fit reads live
+  replays. The world model already holds to 15-30 s (AUC 0.90 at 15 s, 0.87 at 30 s); the planner keeps 3 s unless O4-read's 7.5 s
+  read plays better. R357 smoke: every body plans, search chooses (w_max 0.05-0.26 vs 0.016 uniform).
+- Tonight: 20:10 O4-read (cuda:1: v3 search 3 s / 7.5 s / policy alone on O3-run's final learn net, 48 x 6 min, s9001) and O4-fit
+  (cuda:0: M 100 min on L8, L9, O3-run's rings and reserve; eval vs O3-run's S on R356's unseen ring); ~23:30 O3-run's verdict;
+  then the complete system's trace (O4-trace, exact command) and long run (O4-run), start S or M by the gates.
 - Running: O3-run (launched 16:09, e0402074): learn vs Terra off, 4 live hours from one_o1_s, surgery, then frozen reads from
   power-on (curve on s9001, finals s9001-9004 vs the start, the control and L9). Verdict: scripts/grow_verdict.py <run> --learn learn
   --against start,control --base start (in the card's command). Codex meter 87 at 16:05; the run needs about 12-15 points and
