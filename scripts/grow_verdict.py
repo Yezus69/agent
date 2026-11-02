@@ -32,21 +32,27 @@ def one_sided(a, n_a, b, n_b):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="G1-run's pre-registered verdict from the frozen reads (evaluation-only telemetry)")
+    ap = argparse.ArgumentParser(description="a pre-registered verdict from frozen reads (evaluation-only telemetry): the learn arm against every other arm")
     ap.add_argument("run")
     ap.add_argument("--seeds", default="9001,9002,9003,9004")
+    ap.add_argument("--learn", default="learn")
+    ap.add_argument("--against", default="habit,control", help="arms the learn arm must beat on the primary")
+    ap.add_argument("--base", default="habit", help="the arm whose castle-before-first-death the learn arm must keep (0.85 of it)")
+    ap.add_argument("--primary", default="bodies_frontier")
     a = ap.parse_args()
     seeds = [int(s) for s in a.seeds.split(",")]
-    arms = {k: pooled(a.run, seeds, k) for k in ("habit", "learn", "control")}
+    names = [a.learn] + [x for x in a.against.split(",") if x]
+    arms = {k: pooled(a.run, seeds, k) for k in names}
     out = {"arms": arms}
-    L, H, C = arms["learn"], arms["habit"], arms["control"]
-    if L and H and C:
+    L = arms[a.learn]
+    if L and all(arms[k] for k in names):
         n = lambda x: x.get("bodies", 0)
-        out["primary"] = {k: f"{v.get('bodies_frontier', 0)}/{n(v)}" for k, v in arms.items()}
-        out["p_learn_vs_habit"] = one_sided(L["bodies_frontier"], n(L), H["bodies_frontier"], n(H))
-        out["p_learn_vs_control"] = one_sided(L["bodies_frontier"], n(L), C["bodies_frontier"], n(C))
-        out["castle_ratio_learn_vs_habit"] = round(L.get("castle_before_death", 0) / max(H.get("castle_before_death", 1), 1), 3)
-        out["verdict_primary"] = out["p_learn_vs_habit"] < 0.05 and out["p_learn_vs_control"] < 0.05 and out["castle_ratio_learn_vs_habit"] >= 0.85
+        out["primary"] = {k: f"{v.get(a.primary, 0)}/{n(v)}" for k, v in arms.items()}
+        for k in names[1:]:
+            out[f"p_{a.learn}_vs_{k}"] = one_sided(int(L.get(a.primary, 0)), n(L), int(arms[k].get(a.primary, 0)), n(arms[k]))
+        B = arms.get(a.base) or pooled(a.run, seeds, a.base)
+        out[f"castle_ratio_{a.learn}_vs_{a.base}"] = round(L.get("castle_before_death", 0) / max(B.get("castle_before_death", 1), 1), 3)
+        out["verdict_primary"] = all(out[f"p_{a.learn}_vs_{k}"] < 0.05 for k in names[1:]) and out[f"castle_ratio_{a.learn}_vs_{a.base}"] >= 0.85
     print(json.dumps(out, indent=1))
 
 
