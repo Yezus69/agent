@@ -241,3 +241,37 @@ def test_terra_reviews_relabel_zooms_pays_named_events_and_rates_rows(tmp_path):
     assert zoom["events_paid"] and float(ring.r[zoom["events_paid"][0] % ring.c, 0]) >= 1.0
     assert ring.jd[:300, 0].all() and not ring.jd[:, 1].any()
     assert np.isfinite(ring.rt[:300, 0].astype(np.float32)).sum() >= 8 and th.bias()[0]
+
+
+def test_model_surgery_reads_every_part_of_a_saved_run(tmp_path):
+    drv()
+    import one_surgery as su
+    from couch.agent.one import publish
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    ring, _ = blank_ring(2, 900)
+    ring.jd[:] = True
+    for t in range(40, 900, 37):
+        ring.reward(t, t % 2, 0.3)
+    ring.rt[100:300:9, 0] = np.float16(5.0)
+    ring.pp[:] = np.r_[np.full(25, 1 / 25), np.full(7, 0.5)].astype(np.float16)
+    ring.save(tmp_path / "learner_replay.npz")
+    torch.manual_seed(0)
+    a, b = Net("S", ctx=16), Net("S", ctx=16)
+    for p in (a, b):
+        publish({"kind": "one", "cfg": p.cfg, "net": p.state_dict(), "updates": 0}, tmp_path / ("ckpt_u0.pt" if p is a else "net.pt"))
+    saved = su.Saved(tmp_path / "learner_replay.npz")
+    start, s0 = su.load_net(tmp_path / "ckpt_u0.pt", dev)
+    end, s1 = su.load_net(tmp_path / "net.pt", dev)
+    th = TwoHot().to(dev)
+    rng = np.random.default_rng(0)
+    w = su.weights(s0["net"], s1["net"])
+    assert set(w) >= {"enc", "inp_f", "blocks", "dyn", "dec", "pi", "v"} and w["blocks"] > 0
+    end.train()
+    pull = su.pulls(end, th, saved, rng, dev, 16, 64, 1)
+    assert pull["dyn"] and pull["v"] and pull["enc"] and "inp_f" in pull
+    end.eval()
+    assert su.dead_units(end, saved, rng, dev, 16, 64)
+    hd = su.heads(end, th, saved, rng, dev, 16, 64, 1)
+    assert set(hd["auc_executed_vs_shuffled"]) == {"0.9s", "2.1s", "5.1s"} and hd["progress_lives"] >= 1
+    cr = su.credit(start, end, saved, dev, samples=40)
+    assert "random" in cr and any(k.startswith("before_") for k in cr)

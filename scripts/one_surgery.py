@@ -12,7 +12,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from couch.agent.one import CHUNK, SPEC, STICK, TwoHot, fetch, logp, pad32, plan, policy, train_loss
 from one import load_net, npz_memmap
 
-PARTS = ("enc", "inp_a", "inp_s", "blocks", "norm", "dyn", "dec", "pi", "v", "rew", "dead", "pain", "prog", "sense")
 TERMS = ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "awr", "kl")
 
 
@@ -56,7 +55,7 @@ def weights(a, b):
 
 def pulls(net, th, ring, rng, dev, P, T, batches):
     w0 = {k: 0.0 for k in TERMS}
-    share = {p: {k: 0.0 for k in TERMS} for p in PARTS}
+    share = {}
     for _ in range(batches):
         bt = fetch(ring, *windows_at(ring, rng, 8, P + T), P + T, dev)
         for term in TERMS:
@@ -70,7 +69,8 @@ def pulls(net, th, ring, rng, dev, P, T, batches):
             loss.backward()
             for name, prm in net.named_parameters():
                 if prm.grad is not None:
-                    share[part_of(name)][term] += float(prm.grad.float().norm()) / batches
+                    d = share.setdefault(part_of(name), {})
+                    d[term] = d.get(term, 0.0) + float(prm.grad.float().norm()) / batches
     net.zero_grad(set_to_none=True)
     return {p: {k: round(v, 5) for k, v in d.items() if v > 0} for p, d in share.items()}
 
