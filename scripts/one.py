@@ -882,7 +882,7 @@ def play(a):
                 acc["pain"] += int(lost[i])
                 if learn:
                     ring.reward(row - int(back[i]), int(i), -pain_w * float(lost[i]), pain=True)
-            with torch.autocast("cuda", torch.bfloat16):
+            with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
                 h = step(net, cache, tok.to(torch.int8), torch.as_tensor(prev_pad, device=dev), torch.as_tensor(sc, device=dev), torch.as_tensor(first, device=dev))
                 lg = net.pi(h).float()
                 vt = net.values(h, th).min(-1).values.float()
