@@ -1,4 +1,4 @@
-# State (core, 2026-11-02 13:00 CST): the owner's unified system ("one") is built; offline fit O1-fit running, live trace next
+# State (core, 2026-11-02 15:00 CST): one is built and traced; every part learns live (R353); re-trace running, then the 4-hour run O3-run
 
 - **Distance to the bar:** 0 of 120 stars. The agent walks into Bob-omb Battlefield and comes near the Chain Chomp's post in about a
   third of frozen lives (L9's habit 31/96, R342); five pounds on the post ever (R328-R335), never two in a life. Q4 [B1] closes 11-06.
@@ -40,10 +40,17 @@
 
 ## Running and next
 
-- O1-fit (relaunched 12:48): teacher pass on L8/L9 replays (L9's choices, mean stick peak 0.48/0.53), S and M fits 75 min, then the
-  held-out gates against the 10-24 JEPA (executed vs shuffled AUC 0.843 / 0.772 / 0.607 at 1 / 2 / 5 s). Read about 14:05.
-- O2-smoke (plumbing on 4 bodies), then O2-trace (both arms 20 min from O1's M network, surgery), then the long run (learn vs
-  Terra off, frozen reads from power-on against L9 and the fitted start).
+- R349 (O1-fit): at equal time the 28M network beat the 122M one on every held-out gate (M undertrained: 36k vs 52k updates);
+  against the 10-24 JEPA it predicts its own pads' consequences far better at 5.1 s (AUC 0.84 vs 0.61), better at 2.1 s, slightly
+  worse at 0.9 s. S (baseline one_o1_s) is the live start; M waits for more compute.
+- R350 (O2-read): the fitted S walks from power-on near L9 (castle 17-20 of 32 vs 24); search ahead of the policy alone (frontier 7
+  vs 5, within 150 u 5 vs 1, course 54 vs 64 s).
+- R351-R353 (O2-trace, O2-surgery): both arms ran 20 live minutes; every part learned (value corr 0.32->0.89, world model 5.1-s AUC
+  0.84->0.90, progress sense vs Terra 0.48); Terra relabelled 99 lives, 39 zooms, 5 events, 12 kept; stake-top episodes 8 vs 0 in
+  the control. Fixed: zoom bounds, the surgery's part list, the planner's noise floor, and Terra's buttons leaking into the policy
+  through search (A presses 0.16->0.52) - now proposals on half the candidates with importance weights.
+- Now: the re-trace of the exact command (verifies the fixes), then O3-run (lab/cards/O3-run.md: learn vs Terra off, 4 live hours
+  from one_o1_s, frozen reads from power-on vs the start, the control and L9).
 
 ## Repo and data
 
