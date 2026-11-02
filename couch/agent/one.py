@@ -82,9 +82,11 @@ class TwoHot(nn.Module):
 @torch.no_grad()
 def centred(A, m, sig=0.5, beta=1.0, wmax=20.0):
     on = m > 0
-    sd = A[on].std().clamp(min=sig) if int(on.sum()) > 1 else torch.as_tensor(sig, device=A.device)
+    sd = torch.as_tensor(sig, device=A.device)
+    if int(on.sum()) > 1:
+        A, sd = A - A[on].median(), A[on].std().clamp(min=sig)
     w = torch.exp((A / sd).clamp(-3.0, 3.0) / beta).clamp(max=wmax)
-    return w, (w - (w * m).sum() / m.sum().clamp(min=1.0)) * m
+    return w, (w - 1.0) * m
 
 
 class Block(nn.Module):
@@ -390,7 +392,6 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
     pain_t = chunk_sum(bt["pain"][:, :T])
     pos = torch.zeros(B, T, device=dev)
     pos[:, P:] = 1.0
-    pos = pos * bt["lit"][:, :T].float()
     st = {}
     hm = h[:, P:]
     msk = pos[:, P:]
@@ -443,7 +444,7 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
     l_cons, l_ih = l_cons / KD, l_ih / KD
     hd = hm.detach()
     lg = net.pi(hd).float()
-    fresh = (~held[:, P:]).float() * msk
+    fresh = (~held[:, P:]).float() * bt["lit"][:, P:T].float()
     pm = fresh * jd[:, P:]
     A = advantage(th, vl.detach(), G[:, P:], par) * pm
     wt, wc = centred(A.reshape(-1), pm.reshape(-1), w.get("sig", 0.5), w.get("beta", 1.0))

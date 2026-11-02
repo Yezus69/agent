@@ -54,12 +54,41 @@ def test_the_planner_plays_a_valid_pad_and_stores_a_valid_choice_distribution():
     assert float(target[:, 25:].min()) >= 0 and float(target[:, 25:].max()) <= 1 and st["w_max"] <= 1
 
 
-def test_zero_advantage_samples_push_nothing_and_better_ones_push_up_worse_ones_down():
-    m = torch.ones(6)
-    _, wc = centred(torch.zeros(6), m)
-    assert float(wc.abs().max()) == 0.0
-    _, wc = centred(torch.tensor([1.0, 1.0, 0.0, 0.0, -1.0, -1.0]), m)
-    assert wc[0] > 0 and abs(float(wc[2])) < float(wc[0]) and wc[4] < 0
+def test_as_expected_decisions_push_nothing_even_beside_big_surprises_and_a_biased_critic_changes_nothing():
+    m = torch.ones(16)
+    A = torch.zeros(16)
+    A[0], A[1] = 2.0, -1.0
+    _, wc = centred(A, m)
+    assert float(wc[2:].abs().max()) < 1e-6 and wc[0] > 0 and wc[1] < 0, wc
+    _, wb = centred(A + 0.3, m)
+    assert torch.allclose(wc, wb, atol=1e-5)
+
+
+def test_a_death_sensed_on_its_dark_fade_reaches_the_death_and_pay_heads_real_and_imagined():
+    torch.manual_seed(0)
+    net, th = Net("S", ctx=16), TwoHot()
+    torch.nn.init.normal_(net.rew[-1].weight, std=0.1)
+    n, T, d = 2, 41, 20
+    x, a, sc, f = seq(T, n)
+    bts = []
+    for death in (False, True):
+        ring = Ring(n * 64, n)
+        for t in range(T):
+            ring.add(x[:, t].numpy(), a[:, t].numpy(), f[:, t].numpy(), np.full(n, not d <= t < d + 6), np.zeros(n, bool), np.zeros(n, np.uint8), np.zeros(n, np.int32), sc[:, t].numpy())
+        if death:
+            ring.reward(d, 0, -0.1, death=True)
+        ring.jd[:] = True
+        bts.append(fetch(ring, np.zeros(n, int), np.arange(n), T - 1, "cpu"))
+    only = lambda k: {t: float(t == k) for t in ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "awr", "kl")}
+    for term in ("dead", "rew"):
+        l0, l1 = (float(train_loss(net, th, bt, P=8, w=only(term), S=32, KD=4, gen=torch.Generator().manual_seed(1))[0].detach()) for bt in bts)
+        assert abs(l1 - l0) > 1e-3, (term, l0, l1)
+    g = []
+    for bt in bts:
+        net.zero_grad()
+        train_loss(net, th, bt, P=8, w=only("imag"), S=32, KD=4, gen=torch.Generator().manual_seed(1))[0].backward()
+        g.append(torch.cat([p.grad.flatten() for p in net.dead.parameters()]))
+    assert float((g[1] - g[0]).abs().max()) > 1e-4
 
 
 def test_the_advantage_comes_from_the_value_head_that_never_saw_the_body():
