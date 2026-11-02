@@ -181,7 +181,7 @@ def test_a_zoom_pays_its_events_at_their_frames_and_only_then_judges_the_life(tm
     lives = Lives(tmp_path, 2)
     th = fake_thinker(ring, lives, tmp_path)
     th.pending = [{"key": "z0", "kind": "zoom", "body": 1, "life": 0, "born": 0, "end": 150, "ticks": [100, 103, 106, 109, 112, 115, 118, 121], "row_off": 0, "bar": 40.0,
-                   "lo": 100, "hi": 121, "jlo": 0, "jhi": 150, "fut": done({"frames": [{"n": k + 1, "place": "", "progress": 40.0} for k in range(8)],
+                   "lo": 100, "hi": 121, "jlo": 0, "jhi": 150, "star": False, "coarse": (0.0, []), "fut": done({"frames": [{"n": k + 1, "place": "", "progress": 40.0} for k in range(8)],
                                                                             "events": [{"n": 4, "what": "stake pounded"}, {"n": 99, "what": "bad frame"}]})}]
     th.collect()
     assert ring.r[109 % ring.c, 1] == 1.0 and float(ring.r[:, 1].sum()) == 1.0
@@ -192,8 +192,8 @@ def test_a_zoom_pays_its_events_at_their_frames_and_only_then_judges_the_life(tm
 def test_a_reviewed_life_above_the_bar_waits_for_its_zoom_and_one_below_is_judged_at_once(tmp_path):
     ring = fake_ring(T=200, n=2)
     lives = Lives(tmp_path, 2)
-    lives.spans[(0, 0)] = (0, 90, 1.0)
-    lives.spans[(1, 0)] = (0, 90, 1.0)
+    lives.spans[(0, 0)] = (0, 90, 1.0, "death")
+    lives.spans[(1, 0)] = (0, 90, 1.0, "death")
     th = fake_thinker(ring, lives, tmp_path, judge_zoom=1)
     th.tbar.hist = [30.0] * 16
     for k in range(0, 90, 3):
@@ -248,3 +248,66 @@ def test_a_decision_is_never_dropped_for_what_its_pad_did_to_the_next_frame():
     ring.judge(0, 79, 0)
     r, _ = trainable(ring)
     assert 50 in set(r.tolist())
+
+
+def test_a_kept_window_lands_in_the_reserve_whole_with_its_body_and_trains_with_that_bodys_parity():
+    from grow import keep
+    ring = fake_ring(T=300, n=3)
+    ring.G[(np.arange(100, 200)) % ring.c, 1] = np.linspace(0, 1, 100)
+    res = Ring(4000, 1)
+    m = keep(res, ring, 100, 199, 1)
+    assert m == 100 and res.t == 100 and int(res.meta[2]) == 1
+    assert np.array_equal(res.x[:100, 0], ring.x[np.arange(100, 200) % ring.c, 1]) and np.allclose(res.G[:100, 0], np.linspace(0, 1, 100))
+    assert (res.tg[:100, 0] == 1).all() and res.jd[:100, 0].all() and len(set(res.seg[:100, 0].tolist())) == len(set(ring.seg[100:200, 1].tolist()))
+    keep(res, ring, 150, 249, 2)
+    assert res.seg[99, 0] != res.seg[100, 0] and (res.tg[100:200, 0] == 2).all()
+    X, A, HL = torch.from_numpy(res.x), torch.from_numpy(res.a), torch.from_numpy(res.hl)
+    xs, a0, a1, hl, act, G, lb, par = batch(res, X, A, HL, np.array([100]), np.array([0]), "cpu")
+    assert xs[3][0, 0, 0, 0] == xs[0][0, 0, 0, 0]
+
+
+def test_the_thinker_keeps_lives_with_events_stars_or_top_pay_and_no_others(tmp_path):
+    ring = fake_ring(T=400, n=2)
+    th = fake_thinker(ring, Lives(tmp_path, 2), tmp_path)
+    th.res = Ring(20000, 1)
+    th.pays = [0.1] * 30
+    th.judged(0, 0, 300, 0.05, [200])
+    assert th.res.t == 0 and ring.jd[0:301, 0].all()
+    th.judged(1, 0, 300, 2.0, [250, 260])
+    assert th.res.t == 300 - 0 + 1
+    th.judged(0, 0, 300, 0.0, [], events=1)
+    th.judged(1, 0, 300, 0.0, [], star=True)
+    assert int(th.res.meta[2]) == 3 and th.stats["kept"] == 3
+
+
+def test_the_value_heads_ignore_reserve_rows():
+    torch.manual_seed(3)
+    B = 64
+    net, th = Resid(), TwoHot()
+    xs = [torch.zeros(B, 15, 20, 64, dtype=torch.int8) for _ in Resid.STACK]
+    a = torch.zeros(B, 8, dtype=torch.uint8)
+    hl, act, par = torch.zeros(B, NA), torch.zeros(B, 8, dtype=torch.uint8), torch.arange(B) % 2
+    G = torch.cat([torch.zeros(B // 2), torch.full((B // 2,), 5.0)])
+    vmask = torch.cat([torch.ones(B // 2), torch.zeros(B // 2)])
+    opt = torch.optim.Adam(net.parameters(), 3e-3)
+    for _ in range(100):
+        loss, st = resid_loss(net, th, xs, a, a, hl, act, G, logp(hl, act), par, pi=False, vmask=vmask)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    with torch.no_grad():
+        v = th.mean(net(xs, a, a)[1])
+    assert float(v.abs().max()) < 0.3
+
+
+def test_a_body_whose_lives_are_unreadable_for_the_limit_is_restarted_once():
+    from grow import unstick
+    blind = np.zeros(3, int)
+    stuck_at = []
+    for t in range(1300):
+        lives = np.array([-1, 4 if t % 50 else -1, -1])
+        first = np.array([False, False, t == 700])
+        blind, stuck = unstick(blind, lives, first, 600)
+        stuck_at += [(t, int(i)) for i in np.flatnonzero(stuck)]
+    assert stuck_at[0] == (599, 0) and (599, 2) in stuck_at and all(i != 1 for _, i in stuck_at)
+    assert sum(1 for _, i in stuck_at if i == 0) == 2

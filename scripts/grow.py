@@ -19,7 +19,7 @@ os.environ.setdefault("KMP_BLOCKTIME", "0")
 from couch.agent.aim import NB, NEUTRAL, STICK, L, Resid, Ring, TwoHot, combo_masks, gather, logp, resid_from, resid_loss, sample, serve_inputs
 from couch.agent.judge import BASE, DEV, GAME_RUBRIC, REVIEW, ZOOM_EVENTS, game_review_prompt, game_rubric_prompt, game_zoom_events_prompt, life_sheets
 from aim import jsonl, publish, relabel
-from squirrel import BUTTONS, Archive, Scalars, Senses, Telem, TerraBar, pads, smooth3
+from squirrel import BUTTONS, Archive, Bar, Progress, Scalars, Senses, Telem, TerraBar, pads, smooth3
 
 NOPAD = np.array([NEUTRAL] + [0] * NB, np.uint8)
 ZT = 3
@@ -41,7 +41,7 @@ class Lives:
     def end(self, i, t, why):
         jsonl(self.path, {"body": int(i), "life": int(self.lid[i]), "start": int(self.start[i]), "end": int(t), "why": why, "paid": round(float(self.paid[i]), 4),
                           "vpeak": round(float(self.vpeak[i]), 4)})
-        self.spans[(int(i), int(self.lid[i]))] = (int(self.start[i]), int(t), float(self.vpeak[i]))
+        self.spans[(int(i), int(self.lid[i]))] = (int(self.start[i]), int(t), float(self.vpeak[i]) + (1e6 if why == "star" else 0.0), why)
         self.lid[i] += 1
         self.start[i], self.paid[i], self.vpeak[i] = t, 0.0, -1e9
 
@@ -59,7 +59,7 @@ class Thinker:
         self.tbar = TerraBar(a.relabel_bar, 64, need=8)
         self.t_next = time.time() + 30.0
         self.stats = {"rounds": 0, "asked": 0, "answered": 0, "relabelled": 0, "relabel_new": 0.0, "zoom_asked": 0, "zoomed": 0, "zoom_new": 0.0, "judged": 0}
-        self.combos = []
+        self.combos, self.pays, self.res = [], [], None
 
     def bias(self):
         named = [m for m in self.combos[-32:] if m]
@@ -148,6 +148,20 @@ class Thinker:
         self.stats["rounds"] += 1
         self.stats["asked"] += len(pick)
 
+    def judged(self, i, lo, hi, total, rows, star=False, events=0):
+        self.ring.judge(lo, hi, i)
+        self.stats["judged"] += 1
+        self.pays = (self.pays + [float(total)])[-200:]
+        if self.res is None:
+            return
+        cut = np.percentile(self.pays, 80) if len(self.pays) >= 20 else np.inf
+        if star or events or (total > 0 and total >= cut):
+            rows = sorted(int(r) for r in rows)
+            r0, r1 = (rows[0], rows[-1]) if rows else (hi, hi)
+            m = keep(self.res, self.ring, max(lo, r0 - 600), min(hi, r1 + 100), i)
+            self.stats["kept"] = self.stats.get("kept", 0) + int(m > 0)
+            self.stats["kept_rows"] = self.stats.get("kept_rows", 0) + m
+
     def collect(self):
         ring, zooms = self.ring, []
         for p in self.pending:
@@ -155,7 +169,8 @@ class Thinker:
             got = {int(f["n"]): float(f["progress"]) for f in ans.get("frames", []) if isinstance(f, dict) and "n" in f and "progress" in f}
             ks = [(k, got[n + 1]) for n, k in enumerate(p["ticks"]) if n + 1 in got]
             i = int(p["body"])
-            row = {k: v for k, v in p.items() if k != "ticks"} | {"frames": len(p["ticks"]), "answered": len(got), "progress": [round(v, 1) for _, v in ks], "tk": [int(k) for k, _ in ks]}
+            row = {k: v for k, v in p.items() if k not in ("ticks", "coarse")} | {"frames": len(p["ticks"]), "answered": len(got), "progress": [round(v, 1) for _, v in ks],
+                                                                                 "tk": [int(k) for k, _ in ks]}
             if p["kind"] == "zoom":
                 self.stats["zoomed"] += bool(got)
                 res = relabel(ring, i, p["lo"], p["hi"], [k + p["row_off"] for k, _ in ks], [v for _, v in ks], p["bar"]) if len(ks) >= 4 else None
@@ -169,7 +184,9 @@ class Thinker:
                         paid.append(int(r_))
                 row["events_paid"] = paid
                 self.stats["events"] = self.stats.get("events", 0) + len(paid)
-                ring.judge(p["jlo"], p["jhi"], i)
+                cnew, crows = p["coarse"]
+                self.judged(i, p["jlo"], p["jhi"], cnew + (res["new"] if res else 0.0) + self.a.event_pay * len(paid), crows + (res["rows"] if res else []) + paid,
+                            star=p.get("star", False), events=len(paid))
                 jsonl(self.run / "judge.jsonl", row)
                 continue
             self.stats["answered"] += bool(got)
@@ -187,28 +204,26 @@ class Thinker:
                 if res is not None:
                     self.stats["relabelled"] += 1
                     self.stats["relabel_new"] += res["new"]
-                    if res["peak"] >= bar and self.a.judge_zoom > 0:
-                        zooms.append((res["peak"], p, ks, bar, lo, hi))
+                    star = span[3] == "star"
+                    if (res["peak"] >= bar or star) and self.a.judge_zoom > 0:
+                        zooms.append((res["peak"] + (1e6 if star else 0.0), p | {"star": star, "coarse": (res["new"], list(res["rows"]))}, ks, bar, lo, hi))
                     else:
-                        ring.judge(lo, hi, i)
-                        self.stats["judged"] += 1
+                        self.judged(i, lo, hi, res["new"], res["rows"], star=star)
             jsonl(self.run / "judge.jsonl", row)
         self.pending = []
         zooms.sort(key=lambda z: -z[0])
         for _, p, ks, bar, lo, hi in zooms[self.a.judge_zoom:]:
-            self.ring.judge(lo, hi, int(p["body"]))
-            self.stats["judged"] += 1
+            self.judged(int(p["body"]), lo, hi, p["coarse"][0], p["coarse"][1], star=p["star"])
         for _, p, ks, bar, lo, hi in zooms[:self.a.judge_zoom]:
             self.zoom(p, ks, bar, lo, hi)
 
     def zoom(self, p, ks, bar, lo, hi):
         i, life, born, end = int(p["body"]), int(p["life"]), int(p["born"]), int(p["end"])
         sm = smooth3([v for _, v in ks])
-        kpk = ks[int(np.argmax(sm))][0]
+        kpk = end if p.get("star") else ks[int(np.argmax(sm))][0]
         zk = self.ticks(i, life, max(born, kpk - 10 * self.a.zoom_before), min(end, kpk + 10 * self.a.zoom_after))[-96:]
-        self.stats["judged"] += 1
         if len(zk) < 8:
-            self.ring.judge(lo, hi, i)
+            self.judged(i, lo, hi, p["coarse"][0], p["coarse"][1], star=p["star"])
             return
         zbar = max([bar] + [float(v) for (k, _), v in zip(ks, sm) if k < zk[0]])
         near = lambda k0: min(ks, key=lambda kv: abs(kv[0] - k0))[1]
@@ -216,11 +231,33 @@ class Thinker:
         key = f"z{self.stats['rounds']:03d}_b{i}"
         text = game_zoom_events_prompt(self.brief, p["held"], len(zk), (zk[-1] - zk[0]) / 10, self.book(p["held"]), near(zk[0]), near(zk[-1]))
         self.pending.append({"key": key, "kind": "zoom", "body": i, "life": life, "born": born, "end": end, "ticks": zk, "row_off": p["row_off"], "bar": zbar,
-                             "lo": zk[0] + p["row_off"], "hi": zk[-1] + p["row_off"], "jlo": lo, "jhi": hi, "fut": self.s2.ask(text, imgs, schema=ZOOM_EVENTS, key=key, scale=1)})
+                             "lo": zk[0] + p["row_off"], "hi": zk[-1] + p["row_off"], "jlo": lo, "jhi": hi, "star": p["star"], "coarse": p["coarse"],
+                             "fut": self.s2.ask(text, imgs, schema=ZOOM_EVENTS, key=key, scale=1)})
         self.stats["zoom_asked"] += 1
 
     def close(self):
         self.pool.shutdown(wait=False, cancel_futures=True)
+
+
+def unstick(blind, lives_seen, first, limit):
+    blind = np.where(np.asarray(lives_seen) < 0, blind + 1, 0)
+    stuck = (blind >= limit) & ~np.asarray(first, bool)
+    return np.where(stuck, 0, blind), stuck
+
+
+def keep(res, ring, lo, hi, i):
+    k = np.arange(lo, hi + 1) % ring.c
+    m = len(k)
+    if m < 50 or m >= res.c // 4:
+        return 0
+    dst = (res.t + np.arange(m)) % res.c
+    for name in ("x", "a", "hl", "lb", "G", "h", "lit", "f", "dead", "r", "cnt"):
+        getattr(res, name)[dst, 0] = getattr(ring, name)[k, i]
+    res.seg[dst, 0] = (int(res.meta[2]) + 1) * 10 ** 9 + (ring.seg[k, i] - ring.seg[k[0], i])
+    res.tg[dst, 0], res.jd[dst, 0], res.mode[dst, 0] = i, True, 0
+    res.meta[2] += 1
+    res.t = res.t + m
+    return m
 
 
 def batch(ring, X, A, HL, r, b, dev):
@@ -243,7 +280,7 @@ def trainable(ring):
     return r[ok], b[ok]
 
 
-def learner(cfg, arrays):
+def learner(cfg, arrays, rarrays=None):
     a = argparse.Namespace(**cfg)
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     torch.set_num_threads(8)
@@ -259,6 +296,9 @@ def learner(cfg, arrays):
     if resumed and s.get("opt"):
         opt.load_state_dict(s["opt"])
     X, A, HL = torch.from_numpy(ring.x), torch.from_numpy(ring.a), torch.from_numpy(ring.hl)
+    res = Ring(a.reserve, 1, rarrays) if rarrays is not None else None
+    RX = (torch.from_numpy(res.x), torch.from_numpy(res.a), torch.from_numpy(res.hl)) if res is not None else None
+    rcand, rcand_at, n_res = None, -1, 0
     rng = np.random.default_rng([a.seed, 13])
     save = lambda path: publish({"kind": "resid", "net": net.state_dict(), "updates": updates, "opt": opt.state_dict()}, path)
     save(run / "resid_pub.pt")
@@ -278,16 +318,30 @@ def learner(cfg, arrays):
             cand = None
             time.sleep(1.0)
             continue
-        k = rng.integers(len(cand[0]), size=a.bs)
+        if res is not None and (updates - rcand_at >= 25 or rcand is None):
+            rcand, rcand_at = trainable(res), updates
+        n_res = int(a.bs * a.reserve_share) if rcand is not None and len(rcand[0]) >= 1000 else 0
+        k = rng.integers(len(cand[0]), size=a.bs - n_res)
         r, b = cand[0][k], cand[1][k]
         ok = ring.jd[r % ring.c, b] & (r >= ring.lo() + 6)
         r, b = r[ok], b[ok]
         if len(r) < 64:
             cand = None
             continue
-        xs, a0, a1, hl, act, G, lb, par = batch(ring, X, A, HL, r, b, dev)
+        parts = [batch(ring, X, A, HL, r, b, dev)]
+        if n_res:
+            rr = rcand[0][rng.integers(len(rcand[0]), size=n_res)]
+            rr = rr[res.jd[rr % res.c, 0] & (rr >= res.lo() + 6)]
+            if len(rr):
+                q = list(batch(res, *RX, rr, np.zeros(len(rr), int), dev))
+                q[7] = torch.as_tensor(res.tg[rr % res.c, 0].astype(np.int64) % 2, device=dev)
+                parts.append(q)
+        xs = [torch.cat([q[0][j] for q in parts]) for j in range(len(parts[0][0]))]
+        a0, a1, hl, act, G, lb, par = (torch.cat([q[j] for q in parts]) for j in range(1, 8))
+        vmask = torch.cat([torch.full((len(q[5]),), float(j == 0), device=dev) for j, q in enumerate(parts)])
         with torch.autocast("cuda", torch.bfloat16):
-            loss, st = resid_loss(net, th, xs, a0, a1, hl, act, G, lb, par, kl=a.kl, beta=a.beta, sig=a.sig, pi=updates - u_start >= a.pi_warm)
+            loss, st = resid_loss(net, th, xs, a0, a1, hl, act, G, lb, par, kl=a.kl, beta=a.beta, sig=a.sig, pi=updates - u_start >= a.pi_warm, vmask=vmask)
+        st["res_rows"] = float(len(G) - vmask.sum())
         opt.zero_grad(set_to_none=True)
         loss.backward()
         g = torch.nn.utils.clip_grad_norm_(net.parameters(), 100.0)
@@ -301,7 +355,9 @@ def learner(cfg, arrays):
             u, t, w = last
             jsonl(run / "learn.jsonl", {"minutes": round((now - t0) / 60, 2), "updates": updates, "updates_per_s": round((updates - u) / (now - w), 2),
                                         "replayed_per_new_step": round((updates - u) * a.bs / max(1, (ring.t - t) * ring.n), 2), "loss": round(float(loss), 4), "g": round(float(g), 3),
-                                        "judged_rows": int(ring.meta[1]) - j0, "pi": updates - u_start >= a.pi_warm} | {k: round(v, 4) for k, v in st.items()})
+                                        "judged_rows": int(ring.meta[1]) - j0, "pi": updates - u_start >= a.pi_warm,
+                                        "reserve": {"rows": int(res.t - res.lo()) if res is not None else 0, "lives": int(res.meta[2]) if res is not None else 0,
+                                                    "trainable": len(rcand[0]) if rcand is not None else 0}} | {k: round(v, 4) for k, v in st.items()})
             last, t_log = (updates, ring.t, now), now
         if a.keep_min and now - t_keep >= a.keep_min * 60:
             save(run / f"ckpt_u{updates}.pt")
@@ -357,6 +413,10 @@ def main():
     ap.add_argument("--min-life", type=int, default=20, help="seconds: shorter lives are not reviewed")
     ap.add_argument("--explore", type=float, default=0.0, help="training only: logit boost to the buttons the thinker names, where the correction's value is at or above the --explore-q percentile of recent values")
     ap.add_argument("--explore-q", type=float, default=90.0)
+    ap.add_argument("--reserve", type=int, default=200_000, help="rows of important judged lives kept beyond the ring (thinker on); 0 turns it off")
+    ap.add_argument("--reserve-share", type=float, default=0.25, help="share of each batch drawn from the reserve once it holds 1,000 trainable rows")
+    ap.add_argument("--saves", default="", help="a directory whose per-body game folders (and save files) are kept across runs; default a fresh one in the run")
+    ap.add_argument("--stuck", type=int, default=600, help="ticks with the lives counter unreadable (normal play: at most about 60) before a body's game is restarted")
     ap.add_argument("--judge-effort", default="high")
     ap.add_argument("--judge-model", default="gpt-6.1-terra")
     ap.add_argument("--judge-cap", type=int, default=100)
@@ -377,21 +437,27 @@ def main():
     th = TwoHot().to(dev)
     ring = Ring(a.cap if learn else n * 4000, n)
     procs = []
+    reserve = Ring(a.reserve, 1) if learn and a.judge_every > 0 and a.reserve > 0 else None
     if learn:
         arrays = ring.share()
-        p = torch.multiprocessing.get_context("spawn").Process(target=learner, args=(vars(a), arrays), daemon=True)
+        rarrays = reserve.share() if reserve is not None else None
+        p = torch.multiprocessing.get_context("spawn").Process(target=learner, args=(vars(a), arrays, rarrays), daemon=True)
         p.start()
         procs.append(p)
     json.dump(vars(a) | {"ring_t0": ring.t}, open(run / "config.json", "w"), indent=1)
     from couch.adapter.fleet import make
-    env = make(n, run / "sims", a.seed, shards=min(8, n), buttons=BUTTONS, gpus=tuple(int(g) for g in a.gpus.split(",")), restart_every=round(a.restart_every * 600))
+    env = make(n, Path(a.saves) if a.saves else run / "sims", a.seed, shards=min(8, n), buttons=BUTTONS, gpus=tuple(int(g) for g in a.gpus.split(",")),
+               restart_every=round(a.restart_every * 600))
     senses = Senses(n, dev, a.reader)
     from couch.agent.hud import Ledger
     counters = Ledger(n) if a.reader else None
     telem, archive = Telem(run), Archive(run) if a.archive else None
     lives = Lives(run, n)
     scal = Scalars(n, SC_PERIOD) if getattr(habit, "use_sc", False) else None
-    prog = SimpleNamespace(start=lives.start, records=False, lv=np.zeros(n))
+    pc = getattr(habit, "pay_cfg", None) or {}
+    prog = (Progress(run / "habit_sense", habit, n, alpha=pc["alpha"], theta=pc["theta"], median=pc["median"], cost=0.0, records=pc["records"], bar=Bar() if pc.get("bar") else None)
+            if scal is not None and pc else SimpleNamespace(start=lives.start, records=False, lv=np.zeros(n)))
+    blind = np.zeros(n, int)
     s2 = thinker = None
     if learn and a.judge_every > 0:
         from couch.agent.s2 import S2
@@ -402,6 +468,7 @@ def main():
             if not (run / "rubrics" / q.name).exists():
                 (run / "rubrics" / q.name).write_text(q.read_text())
         thinker = Thinker(a, run, ring, lives, s2, game_config("sm64")["brief"], counters.held if counters is not None else (lambda i: 0))
+        thinker.res = reserve
     t, off = 0, ring.t
     stop_t = (lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60))
     prev_pad, prev_h = np.tile(NOPAD, (n, 1)), np.zeros(n, bool)
@@ -410,7 +477,7 @@ def main():
     t_wall = t_log = t_load = time.time()
     m_pub, vbuf, vbar = 0, [], None
     acc = {"death": 0, "coin": 0, "star": 0, "written": 0, "late": 0, "press": np.zeros(NB), "ticks": 0, "stick": np.zeros(STICK), "held": 0, "v": 0.0, "kl": 0.0, "d": 0.0,
-           "explore": 0.0}
+           "explore": 0.0, "stuck": 0, "sense_lv": 0.0, "sense_gap": 0.0}
 
     def end(i, why):
         if learn and thinker is None:
@@ -431,6 +498,9 @@ def main():
             cut = (ring.seg[row % ring.c] != ring.seg[(row - 1) % ring.c]) if row > ring.lo() else np.ones(n, bool)
             age = np.where(cut, 0, age + 1)
             restart = np.zeros(n, bool)
+            blind, stuck = unstick(blind, lives_seen, first, a.stuck)
+            restart |= stuck
+            acc["stuck"] += int(stuck.sum())
             for e in events:
                 if e.get("gameover"):
                     restart[e["body"]] = True
@@ -439,6 +509,8 @@ def main():
                     ok = ring.reward(e["a"] + off, e["body"], -a.death_cost, death=True) if learn else True
                     acc["written" if ok else "late"] += 1
                     end(e["body"], "death")
+                    if isinstance(prog, Progress):
+                        prog.death(None, int(e["body"]), t)
                 jsonl(run / "events.jsonl", {"kind": e["kind"], "tick": int(t)} | {k: (v.item() if isinstance(v, np.generic) else v) for k, v in e.items()})
             if counters is not None and senses.read is not None:
                 rd = senses.read
@@ -449,11 +521,18 @@ def main():
                     acc["written" if ok else "late"] += 1
                     lives.paid[i] += v
                     if kind == "star":
-                        jsonl(run / "events.jsonl", {"kind": "star", "tick": int(t), "body": int(i), "at": int(tick), "written": bool(ok)})
+                        jsonl(run / "events.jsonl", {"kind": "star", "tick": int(t), "body": int(i), "at": int(tick), "written": bool(ok), "held": int(counters.star_ref[i])})
                         end(int(i), "star")
+                        if isinstance(prog, Progress):
+                            prog.end(int(i), t, "star")
             sensed = habit.read_health(tok) if scal is not None and bool(habit.health_ok) else None
             sc = scal.step(t, first, dark, sensed, lives_seen, counters, prog) if scal is not None else None
             habit.observe(tok, np.zeros(n, np.float32), first, sc=sc, sensed=sensed)
+            if sc is not None:
+                acc["sense_lv"] += float(sc[:, 7].mean())
+                acc["sense_gap"] += float(sc[:, 6].mean())
+            if isinstance(prog, Progress):
+                prog.step(t, first, dark, t)
             with torch.no_grad(), habit.amp():
                 hl = habit.actor(torch.cat([habit.h, habit.z], -1), habit.gfeat, habit.gmask).float()
             lg, vt = hl, np.zeros(n, np.float32)
@@ -518,7 +597,13 @@ def main():
                 rowl = {"tick": t, "minutes": round((now - t_wall) / 60, 3), "body_hours": round(t * n / 36000, 4), "env_steps_per_s": round(acc["ticks"] / (now - t_log), 1),
                         "death": acc["death"], "coin": acc["coin"], "star": acc["star"], "written": acc["written"], "late": acc["late"], "held": round(acc["held"] / max(acc["ticks"], 1), 4),
                         "press": dict(zip(BUTTONS[:NB], (acc["press"] / max(acc["ticks"], 1)).round(4).tolist())), "stick_entropy": round(float(-(p[p > 0] * np.log(p[p > 0])).sum()), 3),
-                        "v": round(acc["v"] / steps, 4), "d_abs": round(acc["d"] / steps, 4), "lives": np.asarray(lives_seen).tolist()}
+                        "v": round(acc["v"] / steps, 4), "d_abs": round(acc["d"] / steps, 4), "lives": np.asarray(lives_seen).tolist(), "stuck": acc["stuck"],
+                        "sc67": [round(acc["sense_gap"] / steps, 4), round(acc["sense_lv"] / steps, 4)]}
+                if isinstance(prog, Progress):
+                    ok_ = np.isfinite(prog.lv)
+                    rowl["habit_sense"] = {"lv": round(float(prog.lv[ok_].mean()), 3) if ok_.any() else None,
+                                           "gap": round(float(np.nan_to_num(prog.lv - prog.ref)[ok_].mean()), 3) if ok_.any() else None,
+                                           "bar": None if prog.bar is None or not np.isfinite(prog.bar.value) else round(float(prog.bar.value), 3)}
                 if thinker is not None:
                     rowl["thinker"] = dict(thinker.stats) | {"s2": s2.stats(), "bar": thinker.tbar.value(), "queue": len(thinker.queue)}
                     rowl["explore"] = {"share": round(acc["explore"] / steps, 4), "vbar": None if vbar is None else round(vbar, 4),

@@ -269,13 +269,14 @@ def kl_ref(ref, cur):
     return (p0 * (p0.log() - p1.log())).sum(-1) + (b0 * (b0.log() - b1.log()) + (1 - b0) * ((1 - b0).log() - (1 - b1).log())).sum(-1)
 
 
-def resid_loss(net, th, xs, a0, a1, hl, act, G, lb, par, kl=0.5, beta=1.0, sig=0.5, wmax=20.0, pi=True):
+def resid_loss(net, th, xs, a0, a1, hl, act, G, lb, par, kl=0.5, beta=1.0, sig=0.5, wmax=20.0, pi=True, vmask=None):
     d, vl = net(xs, a0, a1)
     lg = hl.float() + d
     idx = torch.arange(len(G), device=G.device)
     par = torch.as_tensor(par, device=G.device).long()
     v = th.mean(vl[idx, 1 - par]).detach()
-    lv = th.loss(vl[idx, par], G).mean()
+    lv = th.loss(vl[idx, par], G)
+    lv = (lv * vmask).sum() / vmask.sum().clamp(min=1.0) if vmask is not None else lv.mean()
     A = G - v
     sd = A.std().clamp(min=sig)
     w = torch.exp((A / sd).clamp(-3.0, 3.0) / beta).clamp(max=wmax).detach()
