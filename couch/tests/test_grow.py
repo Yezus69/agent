@@ -167,8 +167,20 @@ def test_without_a_signal_the_correction_neither_memorizes_its_samples_nor_follo
 
 def fake_thinker(ring, lives, run, **kw):
     a = SimpleNamespace(**({"seed": 0, "relabel_bar": 50.0, "judge_keep": 1500, "judge_zoom": 2, "judge_every": 120.0, "judge_review": 4, "judge_frames": 96, "min_life": 1,
-                            "zoom_before": 15, "zoom_after": 5, "event_pay": 1.0, "events_max": 4} | kw))
+                            "zoom_before": 15, "zoom_after": 5, "event_pay": 1.0, "events_max": 4, "bar_need": 8, "bar_from": ""} | kw))
     return Thinker(a, run, ring, lives, None, "", lambda i: 0)
+
+
+def test_the_thinkers_bar_starts_from_an_earlier_runs_reviews_so_the_walk_is_not_paid(tmp_path):
+    with open(tmp_path / "judge.jsonl", "w") as fh:
+        for k in range(80):
+            fh.write(json.dumps({"kind": "review", "progress": [0.0, 10.0, 30.0 + (k % 10), 20.0]}) + "\n")
+            fh.write(json.dumps({"kind": "zoom", "progress": [90.0, 90.0, 90.0]}) + "\n")
+    th = fake_thinker(fake_ring(T=20, n=1), Lives(tmp_path, 1), tmp_path, bar_from=str(tmp_path / "judge.jsonl"), bar_need=24)
+    assert len(th.tbar.hist) == 64 and 23.0 < th.tbar.value() < 27.0
+    fresh = fake_thinker(fake_ring(T=20, n=1), Lives(tmp_path, 1), tmp_path, bar_need=24)
+    fresh.tbar.hist = [5.0] * 10
+    assert fresh.tbar.value() is None
 
 
 def done(ans):

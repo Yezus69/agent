@@ -44,7 +44,8 @@ def score(d):
     dead = np.r_[np.zeros((1, n), bool), (hp[:-1] >= 0x100) & (hp[1:] < 0x100) & (act[1:] != 0)]
     return {"bodies": int(n), "ticks": int(T), "body_h": round(float(T * n / 36000), 2), "course_body_h": round(float(course.sum() / 36000), 2),
             "deaths_grounds": int((dead & (lv == 16)).sum()), "deaths_course": int((dead & course).sum()), "deaths_other": int((dead & (lv != 16) & ~course).sum()),
-            "bodies_within_300": int((dp < 300).any(0).sum()),
+            "bodies_within_300": int((dp < 300).any(0).sum()), "bodies_frontier": int(((dp < 300) | (course & (D["pos"][..., 1] > 1600))).any(0).sum()),
+            "bodies_above_1600": int((course & (D["pos"][..., 1] > 1600)).any(0).sum()),
             "bodies_within_150": int((dp < 150).any(0).sum()), "s_within_300": round(float((dp < 300).sum() / 10), 1), "s_within_150": round(float((dp < 150).sum() / 10), 1),
             "top_episodes": episodes(top), "s_on_top": round(float(top.sum() / 10), 1), "pounds_on_post": int(on_post.sum()), "pounds_within_300": int(near.sum()),
             "bodies_with_star": int((stars.max(0) > stars[0]).sum())}, (course, dp, top, on_post)

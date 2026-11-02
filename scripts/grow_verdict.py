@@ -42,9 +42,9 @@ def main():
     L, H, C = arms["learn"], arms["habit"], arms["control"]
     if L and H and C:
         n = lambda x: x.get("bodies", 0)
-        out["primary"] = {k: f"{v.get('bodies_within_300', 0)}/{n(v)}" for k, v in arms.items()}
-        out["p_learn_vs_habit"] = one_sided(L["bodies_within_300"], n(L), H["bodies_within_300"], n(H))
-        out["p_learn_vs_control"] = one_sided(L["bodies_within_300"], n(L), C["bodies_within_300"], n(C))
+        out["primary"] = {k: f"{v.get('bodies_frontier', 0)}/{n(v)}" for k, v in arms.items()}
+        out["p_learn_vs_habit"] = one_sided(L["bodies_frontier"], n(L), H["bodies_frontier"], n(H))
+        out["p_learn_vs_control"] = one_sided(L["bodies_frontier"], n(L), C["bodies_frontier"], n(C))
         out["castle_ratio_learn_vs_habit"] = round(L.get("castle_before_death", 0) / max(H.get("castle_before_death", 1), 1), 3)
         out["verdict_primary"] = out["p_learn_vs_habit"] < 0.05 and out["p_learn_vs_control"] < 0.05 and out["castle_ratio_learn_vs_habit"] >= 0.85
     print(json.dumps(out, indent=1))

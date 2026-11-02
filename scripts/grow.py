@@ -56,7 +56,10 @@ class Thinker:
         self.jpg, self.lid = {}, {}
         self.cur, self.born = np.full(lives.n, -1), np.zeros(lives.n, int)
         self.queue, self.pending, self.notes, self.asks = [], [], {}, {}
-        self.tbar = TerraBar(a.relabel_bar, 64, need=8)
+        self.tbar = TerraBar(a.relabel_bar, 64, need=a.bar_need)
+        if a.bar_from:
+            rows = [json.loads(x) for x in open(a.bar_from) if x.strip()]
+            self.tbar.hist = [float(smooth3(r["progress"]).max()) for r in rows if r.get("kind") == "review" and len(r.get("progress") or []) >= 3][-64:]
         self.t_next = time.time() + 30.0
         self.stats = {"rounds": 0, "asked": 0, "answered": 0, "relabelled": 0, "relabel_new": 0.0, "zoom_asked": 0, "zoomed": 0, "zoom_new": 0.0, "judged": 0}
         self.combos, self.pays, self.res = [], [], None
@@ -375,7 +378,7 @@ def learner(cfg, arrays, rarrays=None):
             u, t, w = last
             jsonl(run / "learn.jsonl", {"minutes": round((now - t0) / 60, 2), "updates": updates, "updates_per_s": round((updates - u) / (now - w), 2),
                                         "replayed_per_new_step": round((updates - u) * a.bs / max(1, (ring.t - t) * ring.n), 2), "loss": round(float(loss), 4), "g": round(float(g), 3),
-                                        "judged_rows": int(ring.meta[1]) - j0, "pi": updates - u_start >= a.pi_warm,
+                                        "judged_rows": int(ring.meta[1]) - j0, "pi": resumed or updates - u_start >= a.pi_warm,
                                         "reserve": {"rows": int(res.t - res.lo()) if res is not None else 0, "lives": int(res.meta[2]) if res is not None else 0,
                                                     "trainable": len(rcand[0]) if rcand is not None else 0, "drawn": int(r_drawn)}} | {k: round(v, 4) for k, v in st.items()})
             last, t_log = (updates, ring.t, now), now
@@ -425,6 +428,8 @@ def main():
     ap.add_argument("--relabel-bar", type=float, default=50.0, help="the thinker's pay counts records above this percentile of recent reviewed lives' peaks")
     ap.add_argument("--judge-every", type=float, default=120.0, help="0: no thinker; every life's rows train as soon as it ends")
     ap.add_argument("--judge-review", type=int, default=16)
+    ap.add_argument("--bar-need", type=int, default=24, help="reviewed lives before the thinker's bar pays anything (the first lives to end are short ones, so a small sample pays the walk)")
+    ap.add_argument("--bar-from", default="", help="a judge.jsonl of an earlier run whose last 64 reviewed lives' peaks start the thinker's bar")
     ap.add_argument("--judge-frames", type=int, default=96)
     ap.add_argument("--judge-keep", type=int, default=1500, help="game seconds of frames kept for reviews")
     ap.add_argument("--judge-zoom", type=int, default=4, help="reviewed lives above the bar re-rated around their peak at three frames a second, per round")
@@ -436,7 +441,7 @@ def main():
     ap.add_argument("--reserve", type=int, default=200_000, help="rows of important judged lives kept beyond the ring (thinker on); 0 turns it off")
     ap.add_argument("--reserve-share", type=float, default=0.25, help="share of each batch drawn from the reserve once it holds 1,000 trainable rows")
     ap.add_argument("--reserve-from", default="", help="a reserve.npz of an earlier run, so kept lives carry over")
-    ap.add_argument("--reserve-ratio", type=float, default=16.0, help="reserve draws per kept row, at most (main ring: about 24 per fresh decision)")
+    ap.add_argument("--reserve-ratio", type=float, default=6.0, help="reserve draws per kept row, at most; a quarter of kept rows are fresh decisions, so 6 is about 24 per decision, as in the main ring")
     ap.add_argument("--saves", default="", help="a directory whose per-body game folders (and save files) are kept across runs; default a fresh one in the run")
     ap.add_argument("--stuck", type=int, default=600, help="ticks with the lives counter unreadable (normal play: at most about 60) before a body's game is restarted")
     ap.add_argument("--judge-effort", default="high")
