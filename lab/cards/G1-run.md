@@ -5,11 +5,11 @@ kind: learning
 author: claude-opus-5-5
 charter: f90421b48e25
 hypothesis: Paid by its thinker's reviews and named events of its own judged lives, the correction on the habit's choices makes the agent's frozen play from power-on reach the Chain Chomp's post in more lives than the habit alone and than the same learner with the thinker off, without losing the walk, because the policy that plays now learns from the frontier pay while its habit holds everything the pay does not reach.
-falsifier: On the final checkpoint's frozen reads (seeds 9001-9004, 192 lives) the bodies that come within 300 u of the post in their 6 minutes do not exceed the habit alone's at one-sided Fisher p < 0.05, or do not exceed the control's; or the castle before a first death falls below 0.85 of the habit's.
-primary: frozen bodies within 300 u of the Chain Chomp's post in 6 game-minutes from power-on, final checkpoint, seeds 9001-9004 pooled (192 lives per arm)
-effect: the habit's 7 of 48 (0.15) -> at least 0.25 of 192
-base_rate: 1.46
-base_rate_source: R332
+falsifier: On the final checkpoint's frozen reads (seeds 9001-9004, 192 lives) the bodies that come within 150 u of the post in their 6 minutes do not exceed the habit alone's at one-sided Fisher p < 0.05, or do not exceed the control's; or the castle before a first death falls below 0.85 of the habit's.
+primary: frozen bodies within 150 u of the Chain Chomp's post in 6 game-minutes from power-on, final checkpoint, seeds 9001-9004 pooled (192 lives per arm); beside it within 300 u (the habit 16/48 through this driver, R337), stake-top episodes and pounds on the post
+effect: the habit's 9 of 48 (0.19, R337) -> at least 0.30 of 192
+base_rate: 1.87
+base_rate_source: R337
 exposure_body_hours_per_arm: 300
 max_hours: 6
 codex_budget_pct: 12
@@ -45,6 +45,5 @@ command: |
   ~/venvs/gpu/bin/python scripts/grow_read.py --train $LAB_RUN/control --out $LAB_RUN/train_control.json > /dev/null 2>&1
 ---
 
-Session 1 of 11-02. Design: lab/proposals/2026-11-02-grow.md. Power: 192 lives per arm detect 0.15 -> 0.25 at one-sided alpha 0.05 with
-power about 0.7 and 0.15 -> 0.30 with about 0.9 (normal approximation to Fisher). Base rate 1.46 = 7 bodies within 300 u per 4.8
-frozen body-hours (R332).
+Session 1 of 11-02. Design: lab/proposals/2026-11-02-grow.md. Power: 192 lives per arm detect 0.19 -> 0.30 at one-sided alpha 0.05 with power about 0.8 (normal approximation to Fisher). Base rate 1.87 = 9 bodies within 150 u per 4.8 frozen body-hours (R337, the habit through grow.py on seed 9001). The primary moved from 300 u to 150 u before launch, because through this driver
+the habit already comes within 300 u in 16 of 48 lives (R337), not R332's 7.
