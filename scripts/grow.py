@@ -100,7 +100,8 @@ class Thinker:
             self.lid[t] = self.lives.lid.copy()
         for i in np.flatnonzero(self.lives.lid != self.cur):
             if self.cur[i] >= 0:
-                self.queue.append((int(i), int(self.cur[i]), int(self.born[i]), int(t - 1)))
+                why = self.lives.spans.get((int(i), int(self.cur[i])), (0, 0, 0, ""))[3]
+                self.queue.append((int(i), int(self.cur[i]), int(self.born[i]), int(t - 1), max(0, int(self.held(i)) - (why == "star"))))
             self.cur[i], self.born[i] = self.lives.lid[i], t
         old = t - 10 * self.a.judge_keep
         for k in [k for k in self.jpg if k < old]:
@@ -127,14 +128,17 @@ class Thinker:
         hot = [cand[j] for j in np.argsort(-score, kind="stable")[:self.a.judge_review // 2]]
         rest = [q for q in cand if q not in hot]
         pick = hot + [rest[j] for j in self.rng.permutation(len(rest))[:self.a.judge_review - len(hot)]]
+        sent = 0
         for q in pick:
-            self.queue.remove(q)
-            i, life, born, end = q
-            ks = self.ticks(i, life, born, end)
-            h = self.held(i)
+            i, life, born, end, h = q
             rub = self.book(h)
-            if len(ks) < 8 or rub is None:
+            if rub is None:
                 continue
+            self.queue.remove(q)
+            ks = self.ticks(i, life, born, end)
+            if len(ks) < 8:
+                continue
+            sent += 1
             secs = (end - born) // 10
             kk = [ks[s] for s in sorted(set(np.linspace(0, len(ks) - 1, int(min(self.a.judge_frames, max(8, secs)))).round().astype(int).tolist()))]
             imgs = life_sheets([self.frame(k, i) for k in kk], [f"#{n + 1}  t={(k - born) // 10}s" for n, k in enumerate(kk)])
@@ -146,7 +150,7 @@ class Thinker:
             self.pending.append({"key": key, "kind": "review", "body": i, "life": life, "born": born, "end": end, "ticks": kk, "row_off": off, "held": h,
                                  "fut": self.s2.ask(text, imgs, schema=REVIEW_B, key=key, scale=1)})
         self.stats["rounds"] += 1
-        self.stats["asked"] += len(pick)
+        self.stats["asked"] += sent
 
     def judged(self, i, lo, hi, total, rows, star=False, events=0):
         self.ring.judge(lo, hi, i)
@@ -185,8 +189,9 @@ class Thinker:
                 row["events_paid"] = paid
                 self.stats["events"] = self.stats.get("events", 0) + len(paid)
                 cnew, crows = p["coarse"]
-                self.judged(i, p["jlo"], p["jhi"], cnew + (res["new"] if res else 0.0) + self.a.event_pay * len(paid), crows + (res["rows"] if res else []) + paid,
-                            star=p.get("star", False), events=len(paid))
+                if res:
+                    cnew, crows = cnew - res["old"] + res["new"], [r_ for r_ in crows if not p["lo"] <= r_ <= p["hi"]] + res["rows"]
+                self.judged(i, p["jlo"], p["jhi"], cnew + self.a.event_pay * len(paid), crows + paid, star=p.get("star", False), events=len(paid))
                 jsonl(self.run / "judge.jsonl", row)
                 continue
             self.stats["answered"] += bool(got)
@@ -239,6 +244,10 @@ class Thinker:
         self.pool.shutdown(wait=False, cancel_futures=True)
 
 
+def ignored(e, start, t):
+    return bool(e.get("gameover")) or e.get("a", t) < start[e["body"]]
+
+
 def unstick(blind, lives_seen, first, limit):
     blind = np.where(np.asarray(lives_seen) < 0, blind + 1, 0)
     stuck = (blind >= limit) & ~np.asarray(first, bool)
@@ -246,11 +255,13 @@ def unstick(blind, lives_seen, first, limit):
 
 
 def keep(res, ring, lo, hi, i):
+    lo, hi = max(int(lo), ring.lo()), min(int(hi), ring.t - 1)
     k = np.arange(lo, hi + 1) % ring.c
     m = len(k)
     if m < 50 or m >= res.c // 4:
         return 0
     dst = (res.t + np.arange(m)) % res.c
+    res.jd[dst, 0] = False
     for name in ("x", "a", "hl", "lb", "G", "h", "lit", "f", "dead", "r", "cnt"):
         getattr(res, name)[dst, 0] = getattr(ring, name)[k, i]
     res.seg[dst, 0] = (int(res.meta[2]) + 1) * 10 ** 9 + (ring.seg[k, i] - ring.seg[k[0], i])
@@ -296,10 +307,13 @@ def learner(cfg, arrays, rarrays=None):
     opt = torch.optim.Adam(net.parameters(), a.lr, eps=1e-5)
     if resumed and s.get("opt"):
         opt.load_state_dict(s["opt"])
+        for g_ in opt.param_groups:
+            g_["lr"] = a.lr
     X, A, HL = torch.from_numpy(ring.x), torch.from_numpy(ring.a), torch.from_numpy(ring.hl)
     res = Ring(a.reserve, 1, rarrays) if rarrays is not None else None
     RX = (torch.from_numpy(res.x), torch.from_numpy(res.a), torch.from_numpy(res.hl)) if res is not None else None
-    rcand, rcand_at, n_res = None, -1, 0
+    rcand, rcand_at, n_res, r_drawn, r_t0 = None, -1, 0, 0, (res.t if res is not None else 0)
+    r_base = len(trainable(res)[0]) if res is not None else 0
     rng = np.random.default_rng([a.seed, 13])
     save = lambda path: publish({"kind": "resid", "net": net.state_dict(), "updates": updates, "opt": opt.state_dict()}, path)
     save(run / "resid_pub.pt")
@@ -321,7 +335,7 @@ def learner(cfg, arrays, rarrays=None):
             continue
         if res is not None and (updates - rcand_at >= 25 or rcand is None):
             rcand, rcand_at = trainable(res), updates
-        n_res = int(a.bs * a.reserve_share) if rcand is not None and len(rcand[0]) >= 1000 else 0
+        n_res = int(a.bs * a.reserve_share) if rcand is not None and len(rcand[0]) >= 1000 and r_drawn <= (res.t - r_t0 + r_base) * a.reserve_ratio else 0
         k = rng.integers(len(cand[0]), size=a.bs - n_res)
         r, b = cand[0][k], cand[1][k]
         ok = ring.jd[r % ring.c, b] & (r >= ring.lo() + 6)
@@ -332,7 +346,8 @@ def learner(cfg, arrays, rarrays=None):
         parts = [batch(ring, X, A, HL, r, b, dev)]
         if n_res:
             rr = rcand[0][rng.integers(len(rcand[0]), size=n_res)]
-            rr = rr[res.jd[rr % res.c, 0] & (rr >= res.lo() + 6)]
+            rr = rr[res.jd[rr % res.c, 0] & (rr >= res.lo() + res.c // 4)]
+            r_drawn += len(rr)
             if len(rr):
                 q = list(batch(res, *RX, rr, np.zeros(len(rr), int), dev))
                 q[7] = torch.as_tensor(res.tg[rr % res.c, 0].astype(np.int64) % 2, device=dev)
@@ -341,7 +356,7 @@ def learner(cfg, arrays, rarrays=None):
         a0, a1, hl, act, G, lb, par = (torch.cat([q[j] for q in parts]) for j in range(1, 8))
         vmask = torch.cat([torch.full((len(q[5]),), float(j == 0), device=dev) for j, q in enumerate(parts)])
         with torch.autocast("cuda", torch.bfloat16):
-            loss, st = resid_loss(net, th, xs, a0, a1, hl, act, G, lb, par, kl=a.kl, beta=a.beta, sig=a.sig, pi=updates - u_start >= a.pi_warm, vmask=vmask)
+            loss, st = resid_loss(net, th, xs, a0, a1, hl, act, G, lb, par, kl=a.kl, beta=a.beta, sig=a.sig, pi=resumed or updates - u_start >= a.pi_warm, vmask=vmask)
         st["res_rows"] = float(len(G) - vmask.sum())
         opt.zero_grad(set_to_none=True)
         loss.backward()
@@ -358,7 +373,7 @@ def learner(cfg, arrays, rarrays=None):
                                         "replayed_per_new_step": round((updates - u) * a.bs / max(1, (ring.t - t) * ring.n), 2), "loss": round(float(loss), 4), "g": round(float(g), 3),
                                         "judged_rows": int(ring.meta[1]) - j0, "pi": updates - u_start >= a.pi_warm,
                                         "reserve": {"rows": int(res.t - res.lo()) if res is not None else 0, "lives": int(res.meta[2]) if res is not None else 0,
-                                                    "trainable": len(rcand[0]) if rcand is not None else 0}} | {k: round(v, 4) for k, v in st.items()})
+                                                    "trainable": len(rcand[0]) if rcand is not None else 0, "drawn": int(r_drawn)}} | {k: round(v, 4) for k, v in st.items()})
             last, t_log = (updates, ring.t, now), now
         if a.keep_min and now - t_keep >= a.keep_min * 60:
             save(run / f"ckpt_u{updates}.pt")
@@ -417,6 +432,7 @@ def main():
     ap.add_argument("--reserve", type=int, default=200_000, help="rows of important judged lives kept beyond the ring (thinker on); 0 turns it off")
     ap.add_argument("--reserve-share", type=float, default=0.25, help="share of each batch drawn from the reserve once it holds 1,000 trainable rows")
     ap.add_argument("--reserve-from", default="", help="a reserve.npz of an earlier run, so kept lives carry over")
+    ap.add_argument("--reserve-ratio", type=float, default=16.0, help="reserve draws per kept row, at most (main ring: about 24 per fresh decision)")
     ap.add_argument("--saves", default="", help="a directory whose per-body game folders (and save files) are kept across runs; default a fresh one in the run")
     ap.add_argument("--stuck", type=int, default=600, help="ticks with the lives counter unreadable (normal play: at most about 60) before a body's game is restarted")
     ap.add_argument("--judge-effort", default="high")
@@ -435,12 +451,17 @@ def main():
     habit = habit_load(a.habit, n, dev, learn=False, replay=False)
     habit.stick = float(a.stick)
     src = a.init if learn else ("" if a.ckpt in ("", "zero") else a.ckpt)
+    if not learn and src and (not Path(src).exists() or torch.load(src, map_location="cpu", weights_only=False).get("kind") != "resid"):
+        raise SystemExit(f"--ckpt {src} is not a correction checkpoint (pass 'zero' for the habit alone)")
     resid = resid_from(src, dev)[0].eval() if (learn or src) else None
     th = TwoHot().to(dev)
     ring = Ring(a.cap if learn else n * 4000, n)
     procs = []
     reserve = Ring(a.reserve, 1) if learn and a.judge_every > 0 and a.reserve > 0 else None
     if reserve is not None and a.reserve_from:
+        with np.load(a.reserve_from) as z:
+            if z["x"].shape != reserve.x.shape:
+                raise SystemExit(f"--reserve-from holds {z['x'].shape[0]} rows, --reserve is {reserve.x.shape[0]}")
         reserve.load(a.reserve_from)
         reserve.meta[2] = int(reserve.seg.max() // 10 ** 9) + 1
     if learn:
@@ -482,10 +503,10 @@ def main():
     t_wall = t_log = t_load = time.time()
     m_pub, vbuf, vbar = 0, [], None
     acc = {"death": 0, "coin": 0, "star": 0, "written": 0, "late": 0, "press": np.zeros(NB), "ticks": 0, "stick": np.zeros(STICK), "held": 0, "v": 0.0, "kl": 0.0, "d": 0.0,
-           "explore": 0.0, "stuck": 0, "sense_lv": 0.0, "sense_gap": 0.0}
+           "explore": 0.0, "stuck": 0, "sense_lv": 0.0, "sense_gap": 0.0, "ignored": 0}
 
     def end(i, why):
-        if learn and thinker is None:
+        if learn and (thinker is None or t - lives.start[i] < 10 * a.min_life):
             ring.judge(lives.start[i] + off, t + off - 1, int(i))
         lives.end(int(i), t, why)
 
@@ -507,8 +528,10 @@ def main():
             restart |= stuck
             acc["stuck"] += int(stuck.sum())
             for e in events:
-                if e.get("gameover"):
-                    restart[e["body"]] = True
+                if ignored(e, lives.start, t):
+                    acc["ignored"] += 1
+                    jsonl(run / "events.jsonl", {"kind": "ignored", "tick": int(t)} | {k: (v.item() if isinstance(v, np.generic) else v) for k, v in e.items()})
+                    continue
                 if e["kind"] == "death":
                     acc["death"] += 1
                     ok = ring.reward(e["a"] + off, e["body"], -a.death_cost, death=True) if learn else True
@@ -530,6 +553,8 @@ def main():
                         end(int(i), "star")
                         if isinstance(prog, Progress):
                             prog.end(int(i), t, "star")
+                        if thinker is not None:
+                            thinker.book(int(counters.star_ref[i]))
             sensed = habit.read_health(tok) if scal is not None and bool(habit.health_ok) else None
             sc = scal.step(t, first, dark, sensed, lives_seen, counters, prog) if scal is not None else None
             habit.observe(tok, np.zeros(n, np.float32), first, sc=sc, sensed=sensed)
@@ -623,6 +648,8 @@ def main():
         if procs:
             (run / "STOP_LEARN").touch()
         telem.flush()
+        if isinstance(prog, Progress):
+            prog.flush()
         if archive is not None:
             archive.close()
         if thinker is not None:

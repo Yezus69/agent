@@ -1,3 +1,4 @@
+import json
 import sys
 from concurrent.futures import Future
 from pathlib import Path
@@ -327,3 +328,55 @@ def test_a_body_whose_lives_are_unreadable_for_the_limit_is_restarted_once():
         stuck_at += [(t, int(i)) for i in np.flatnonzero(stuck)]
     assert stuck_at[0] == (599, 0) and (599, 2) in stuck_at and all(i != 1 for _, i in stuck_at)
     assert sum(1 for _, i in stuck_at if i == 0) == 2
+
+
+def test_reserve_rows_with_high_pay_do_not_push_down_the_ordinary_rows():
+    from couch.agent.aim import centred
+    torch.manual_seed(4)
+    A = torch.cat([0.02 * torch.randn(384), torch.full((128,), 1.5)])
+    m = torch.cat([torch.ones(384), torch.zeros(128)])
+    w, wc = centred(A, m)
+    assert abs(float(wc[:384].mean())) < 1e-4 and float(wc[384:].min()) > 5.0
+    w2, wc2 = centred(A, torch.ones(512))
+    assert float(wc2[:384].mean()) < -1.0
+
+
+def test_a_kept_window_never_reaches_below_the_ring():
+    from grow import keep
+    ring = Ring(100 * 2, 2)
+    for t in range(260):
+        ring.add(np.full((2, 15, 20, 64), t % 50, np.int8), np.zeros((2, 8), np.uint8), np.zeros(2, bool), np.ones(2, bool), np.zeros(2, bool), np.zeros(2, np.uint8), np.full(2, -1, np.int16))
+    res = Ring(4000, 1)
+    m = keep(res, ring, 100, 250, 0)
+    assert ring.lo() == 160 and m == 91 and res.x[0, 0, 0, 0, 0] == 160 % 50
+
+
+def test_false_game_overs_and_deaths_from_before_the_current_life_are_ignored():
+    from grow import ignored
+    start = np.array([1000, 500])
+    assert ignored({"body": 0, "a": 990, "kind": "death"}, start, 1100)
+    assert ignored({"body": 1, "a": 900, "kind": "death", "gameover": True}, start, 1100)
+    assert not ignored({"body": 1, "a": 900, "kind": "death"}, start, 1100)
+
+
+def test_a_star_life_is_reviewed_with_the_notebook_of_the_stars_held_during_it(tmp_path):
+    ring = fake_ring(T=400, n=1)
+    lives = Lives(tmp_path, 1)
+    th = fake_thinker(ring, lives, tmp_path, min_life=1)
+    (tmp_path / "rubrics").mkdir(exist_ok=True)
+    (tmp_path / "rubrics" / "stars0.json").write_text(json.dumps({"stars": [{"star": "s", "milestones": []}]}))
+    held = [0]
+    th.held = lambda i: held[0]
+    for t in range(0, 300):
+        frames = np.zeros((1, 240, 320, 3), np.uint8)
+        if t == 250:
+            lives.end(0, t, "star")
+            held[0] = 1
+        th.tick(t, frames)
+    assert th.queue[-1][4] == 0
+    pending_rubric = Future()
+    th.asks[1] = pending_rubric
+    th.queue.append((0, 7, 260, 299, 1))
+    th.s2 = SimpleNamespace(ask=lambda *a, **k: done({"frames": []}))
+    th.reviews(0)
+    assert [q[4] for q in th.queue] == [1] and th.stats["asked"] == 1

@@ -269,18 +269,24 @@ def kl_ref(ref, cur):
     return (p0 * (p0.log() - p1.log())).sum(-1) + (b0 * (b0.log() - b1.log()) + (1 - b0) * ((1 - b0).log() - (1 - b1).log())).sum(-1)
 
 
+@torch.no_grad()
+def centred(A, m, sig=0.5, beta=1.0, wmax=20.0):
+    on = m > 0
+    sd = A[on].std().clamp(min=sig) if int(on.sum()) > 1 else torch.as_tensor(sig, device=A.device)
+    w = torch.exp((A / sd).clamp(-3.0, 3.0) / beta).clamp(max=wmax)
+    return w, w - (w * m).sum() / m.sum().clamp(min=1.0)
+
+
 def resid_loss(net, th, xs, a0, a1, hl, act, G, lb, par, kl=0.5, beta=1.0, sig=0.5, wmax=20.0, pi=True, vmask=None):
     d, vl = net(xs, a0, a1)
     lg = hl.float() + d
     idx = torch.arange(len(G), device=G.device)
     par = torch.as_tensor(par, device=G.device).long()
     v = th.mean(vl[idx, 1 - par]).detach()
-    lv = th.loss(vl[idx, par], G)
-    lv = (lv * vmask).sum() / vmask.sum().clamp(min=1.0) if vmask is not None else lv.mean()
+    m = vmask if vmask is not None else torch.ones_like(G)
+    lv = (th.loss(vl[idx, par], G) * m).sum() / m.sum().clamp(min=1.0)
     A = G - v
-    sd = A.std().clamp(min=sig)
-    w = torch.exp((A / sd).clamp(-3.0, 3.0) / beta).clamp(max=wmax).detach()
-    wc = w - w.mean()
+    w, wc = centred(A, m, sig, beta, wmax)
     lp = logp(lg, act)
     lpi = -(wc * lp).mean()
     k = kl_ref(hl.float(), lg).mean()
