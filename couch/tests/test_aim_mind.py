@@ -11,7 +11,7 @@ from couch.agent.aim import L, NEUTRAL, Library
 
 
 def mind_with(repeat, n=2):
-    a = SimpleNamespace(go=0, gate=0, practice_ticks=10 * L, practice_repeat=repeat, practice_stick=1, p_target=0.0, hit=10.0, engage=300.0, stay=25.0)
+    a = SimpleNamespace(go=0, gate=0, practice_ticks=10 * L, practice_repeat=repeat, practice_stick=1, practice_commit=0, p_target=0.0, hit=10.0, engage=300.0, stay=25.0)
     m = driver.Mind(a, n, torch.device("cpu"), driver.Targets("/nonexistent/targets.pt"), "/tmp", np.random.default_rng(0))
     pads = np.zeros((6, L, 8), np.uint8)
     for k in range(6):
@@ -85,3 +85,28 @@ def test_buttons_only_practice_never_takes_the_stick():
         if 0 in out:
             kept.append(out[0][2])
     assert kept and all(kept)
+
+
+@torch.no_grad()
+def test_a_committed_practice_period_keeps_its_first_chunks_stick_mode():
+    for seed in range(6):
+        m = mind_with(1)
+        m.rng = np.random.default_rng(seed)
+        m.a.practice_commit = 1
+        modes = []
+        for t in range(9 * L):
+            out = m.practise(t, np.array([True, False]))
+            if 0 in out and m.pos[0] == 1:
+                modes.append(int(m.plan[0][0, 0] == NEUTRAL))
+        assert len(modes) >= 6 and len(set(modes)) == 1
+
+
+@torch.no_grad()
+def test_without_commit_a_period_mixes_standing_and_moving_chunks():
+    m = mind_with(1)
+    modes = []
+    for t in range(9 * L):
+        out = m.practise(t, np.array([True, False]))
+        if 0 in out and m.pos[0] == 1:
+            modes.append(int(m.plan[0][0, 0] == NEUTRAL))
+    assert len(set(modes)) == 2

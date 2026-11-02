@@ -108,7 +108,7 @@ class Mind:
         self.tgt, self.state, self.t_state = np.full(n, -1), np.zeros(n, int), np.zeros(n, int)
         self.plan, self.pos, self.left, self.pmode = np.zeros((n, L, 1 + NB), np.uint8), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int)
         self.paid = [set() for _ in range(n)]
-        self.reps, self.last = np.zeros(n, int), np.zeros(n, int)
+        self.reps, self.last, self.pmove = np.zeros(n, int), np.zeros(n, int), np.full(n, -1)
         self.rated, self.gate = [], None
         self.z = self.hid = None
         self.acc = self.fresh()
@@ -207,7 +207,7 @@ class Mind:
         return np.array([self.ids.index(g) if g in self.ids else -1 for g in tg])
 
     def assign(self, i):
-        self.reps[i] = 0
+        self.reps[i], self.pmove[i] = 0, -1
         ids = self.ids if self.zt is not None else []
         self.tgt[i] = int(ids[int(self.rng.integers(len(ids)))]) if ids and self.rng.random() < self.a.p_target else -1
         self.state[i], self.left[i] = 0, 0
@@ -337,13 +337,19 @@ class Mind:
         out = {}
         for i in np.flatnonzero(self.state == 2):
             if not lit[i] or t - self.t_state[i] >= a.practice_ticks or self.tgt[i] not in self.ids:
-                self.state[i], self.tgt[i], self.left[i], self.reps[i] = 0, -1, 0, 0
+                self.state[i], self.tgt[i], self.left[i], self.reps[i], self.pmove[i] = 0, -1, 0, 0, -1
                 continue
             if self.left[i] <= 0:
                 if self.reps[i] > 0:
                     c, self.reps[i] = self.last[i], self.reps[i] - 1
                 else:
-                    c, self.reps[i] = self.lib.even(self.rng, self.allow[self.ids.index(self.tgt[i])]), a.practice_repeat - 1
+                    ok = self.allow[self.ids.index(self.tgt[i])]
+                    if a.practice_commit and self.pmove[i] >= 0:
+                        same = ok & ((self.lib.keys % 2 == 0) == bool(self.pmove[i]))
+                        ok = same if same.any() else ok
+                    c, self.reps[i] = self.lib.even(self.rng, ok), a.practice_repeat - 1
+                    if self.pmove[i] < 0:
+                        self.pmove[i] = int(self.lib.keys[c] % 2 == 0)
                 self.last[i] = c
                 self.plan[i], self.pos[i], self.left[i], self.pmode[i] = self.lib.pads[c], 0, L, 2
                 self.acc["practice_chunks"] += 1
@@ -803,6 +809,7 @@ def main():
     ap.add_argument("--practice", type=int, default=1)
     ap.add_argument("--practice-repeat", type=int, default=1, help="each drawn practice chunk is played this many times in a row")
     ap.add_argument("--practice-stick", type=int, default=1, help="0: practice never takes the stick (buttons only, on the habit's stick)")
+    ap.add_argument("--practice-commit", type=int, default=0, help="1: a practice period keeps the stick mode of its first chunk (stand and try, or move and try)")
     ap.add_argument("--gate", type=int, default=0, help="1: practise only where a linear readout of the world model's state on the thinker's frame ratings is in the top --gate-share of the thinker's rated frames")
     ap.add_argument("--gate-share", type=float, default=0.12)
     ap.add_argument("--gate-keep", type=int, default=16000, help="newest rated frames the readout is fitted on")
