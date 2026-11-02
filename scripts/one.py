@@ -46,15 +46,21 @@ class Frozen:
         self.meta = np.array([int(z["t"]), 0, 0, 0])
         for k in ("a", "r", "G", "f", "dead", "h"):
             setattr(self, k, np.ascontiguousarray(z[k]))
-        self.pain = -np.asarray(z["pain"], np.float32) if "pain" in z.files else np.zeros((self.c, self.n), np.float32)
-        self.sc = np.asarray(z["sc"])[..., SC_KEEP].astype(np.float16) if "sc" in z.files else np.zeros((self.c, self.n, NSC), np.float16)
-        self.lit = np.ones((self.c, self.n), bool)
-        self.lid = np.zeros((self.c, self.n), np.int32)
-        self.rt = np.full((self.c, self.n), np.nan, np.float16)
-        self.pp = np.load(pp) if pp else np.zeros((self.c, self.n, NA), np.float16)
-        order = (self.t + np.arange(self.c)) % self.c
-        self.jd = np.zeros((self.c, self.n), bool)
-        self.jd[order[: self.c - final]] = True
+        live = "jd" in z.files
+        self.pain = (1.0 if live else -1.0) * np.asarray(z["pain"], np.float32) if "pain" in z.files else np.zeros((self.c, self.n), np.float32)
+        sc = np.asarray(z["sc"]) if "sc" in z.files else np.zeros((self.c, self.n, NSC), np.float16)
+        self.sc = (sc if live or sc.shape[-1] == NSC else sc[..., SC_KEEP]).astype(np.float16)
+        self.lit = np.asarray(z["lit"]) if live else np.ones((self.c, self.n), bool)
+        self.lid = np.asarray(z["lid"]) if live else np.zeros((self.c, self.n), np.int32)
+        self.rt = np.asarray(z["rt"]) if live else np.full((self.c, self.n), np.nan, np.float16)
+        self.pp = np.asarray(z["pp"]) if live else np.load(pp) if pp else np.zeros((self.c, self.n, NA), np.float16)
+        self.tg = np.asarray(z["tg"]) if live else np.tile(np.arange(self.n, dtype=np.int16), (self.c, 1))
+        if live:
+            self.jd = np.asarray(z["jd"])
+        else:
+            order = (self.t + np.arange(self.c)) % self.c
+            self.jd = np.zeros((self.c, self.n), bool)
+            self.jd[order[: self.c - final]] = True
 
     @property
     def t(self):
@@ -103,7 +109,7 @@ def prefetcher(rings, weights, seed, B, T, bodies, dev, depth=3):
         rng = np.random.default_rng([seed, k])
         while True:
             i = rng.choice(len(rings), p=weights)
-            s, b = windows(rings[i], rng, B, T, bodies=bodies)
+            s, b = windows(rings[i], rng, B, T, bodies=bodies[bodies < rings[i].n])
             q.put(fetch(rings[i], s, b, T, "cpu"))
 
     for k in range(2):
@@ -126,7 +132,7 @@ def fit(a):
     net = Net(a.size, ctx=a.ctx).to(dev).to(memory_format=torch.channels_last)
     th = TwoHot().to(dev)
     opt = torch.optim.AdamW(net.parameters(), lr=a.lr, betas=(0.9, 0.95), weight_decay=0.01, eps=1e-6)
-    w = {"rec": 1.0, "cons": 1.0, "dec": 1.0, "v": 1.0, "rew": 1.0, "dead": 1.0, "pain": 1.0, "prog": 0.0, "imag": 1.0, "kl": a.kl}
+    w = {"rec": 1.0, "cons": 1.0, "dec": 1.0, "v": 1.0, "rew": 1.0, "dead": 1.0, "pain": 1.0, "prog": 1.0, "imag": 1.0, "kl": a.kl}
     nparam = sum(p.numel() for p in net.parameters())
     json.dump(vars(a) | {"params": nparam}, open(run / "config.json", "w"), indent=1)
     batches = prefetcher(rings, weights, a.seed, a.bs, a.P + a.T, train_bodies, dev)
@@ -675,11 +681,7 @@ def unstick(blind, lives_seen, first, limit):
 
 
 def plan_mask(kind, n):
-    if kind == "all":
-        return np.ones(n, bool)
-    if kind == "half":
-        return (np.arange(n) // 2) % 2 == 0
-    return np.zeros(n, bool)
+    return np.full(n, kind == "all")
 
 
 def learner(cfg, arrays, rarrays=None):
@@ -833,8 +835,8 @@ def play(a):
     t_wall = t_log = t_load = time.time()
     m_pub = 0
     acc = {"death": 0, "coin": 0, "star": 0, "pain": 0, "late": 0, "ticks": 0, "press": np.zeros(NB), "stick": np.zeros(STICK), "held": 0, "plans": 0, "spread": 0.0,
-           "best_gap": 0.0, "v": 0.0, "stuck": 0, "ignored": 0, "explore": 0.0}
-    vbuf, vbar = [], None
+           "best_gap": 0.0, "w_max": 0.0, "v": 0.0, "stuck": 0, "ignored": 0}
+    mrun = None
     pain_w = a.death_cost / 8.0
 
     def end(i, why):
@@ -888,35 +890,28 @@ def play(a):
                 vt = net.values(h, th).min(-1).values.float()
             vt_np = vt.cpu().numpy()
             boost = None
-            if thinker is not None and a.explore > 0:
-                m = thinker.bias()
-                if m.any():
-                    boost = torch.zeros(n, NA, device=dev)
-                    boost[:, STICK:] = torch.as_tensor(m, device=dev).float() * a.explore
-                vbuf.append(vt_np.copy())
-                if t % 50 == 0 and len(vbuf) >= 200:
-                    vbar = float(np.percentile(np.concatenate(vbuf[-3000:]), 90))
-                    vbuf[:] = vbuf[-3000:]
+            if thinker is not None and a.explore > 0 and thinker.bias().any():
+                boost = torch.zeros(n, NA, device=dev)
+                boost[:, STICK:] = torch.as_tensor(thinker.bias(), device=dev).float() * a.explore
             hp, held = prev_pad.copy(), np.ones(n, bool)
             pp = np.zeros((n, NA), np.float16)
             fresh = ~mode & (rng.random(n) >= a.stick)
             if fresh.any():
-                lga = lg if boost is None or vbar is None else lg + boost * torch.as_tensor(vt_np >= vbar, device=dev)[:, None].float()
-                acc["explore"] += float(0 if boost is None or vbar is None else (vt_np[fresh] >= vbar).mean())
-                pa = sample(lga, gen).cpu().numpy()
+                pa = sample(lg, gen).cpu().numpy()
                 hp[fresh], held[fresh] = pa[fresh], False
                 pp[fresh] = probs(lg).cpu().numpy()[fresh].astype(np.float16)
             due = mode & (since >= CHUNK)
             if due.any():
                 idx = torch.as_tensor(np.flatnonzero(due), device=dev)
                 with torch.autocast("cuda", torch.bfloat16):
-                    pad_p, tgt, pst = plan(net, th, h[idx], n=a.cands, k=a.horizon, temp=a.plan_temp, tau=a.tau, boost=None if boost is None else boost[idx], gen=gen)
+                    pad_p, tgt, pst = plan(net, th, h[idx], n=a.cands, k=a.horizon, kappa=a.kappa, m=mrun, boost=None if boost is None else boost[idx], gen=gen)
+                mrun = pst["m"] if mrun is None else 0.99 * mrun + 0.01 * pst["m"]
                 hp[due], held[due] = pad_p.cpu().numpy(), False
                 pp[due] = tgt.float().cpu().numpy().astype(np.float16)
                 since[due] = 0
                 acc["plans"] += int(due.sum())
-                acc["spread"] += pst["spread"] * int(due.sum())
-                acc["best_gap"] += pst["best_gap"] * int(due.sum())
+                for key in ("spread", "best_gap", "w_max"):
+                    acc[key] += pst[key] * int(due.sum())
             since += 1
             if learn:
                 ring.pp[row % ring.c] = pp
@@ -958,7 +953,7 @@ def play(a):
                         "held": round(acc["held"] / max(acc["ticks"], 1), 4), "press": dict(zip(BUTTONS[:NB], (acc["press"] / max(acc["ticks"], 1)).round(4).tolist())),
                         "stick_entropy": round(float(-(pr[pr > 0] * np.log(pr[pr > 0])).sum()), 3), "v": round(acc["v"] / steps, 4), "plans": acc["plans"],
                         "plan_spread": round(acc["spread"] / max(acc["plans"], 1), 4), "plan_best_gap": round(acc["best_gap"] / max(acc["plans"], 1), 4),
-                        "explore": round(acc["explore"] / steps, 4), "lives": np.asarray(lives_seen).tolist()}
+                        "plan_w_max": round(acc["w_max"] / max(acc["plans"], 1), 4), "plan_m": None if mrun is None else round(mrun, 5), "lives": np.asarray(lives_seen).tolist()}
                 if thinker is not None:
                     rowl["thinker"] = dict(thinker.stats) | {"s2": s2.stats(), "bar": thinker.tbar.value(), "queue": len(thinker.queue),
                                                              "buttons": [BUTTONS[j] for j in np.flatnonzero(thinker.bias())]}
@@ -1003,11 +998,10 @@ def play_args(argv):
     ap.add_argument("--learn-device", default="cuda:1")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--stick", type=float, default=0.75, help="policy bodies repeat their previous pad with this probability")
-    ap.add_argument("--plan", default="half", choices=("all", "half", "off"), help="which bodies plan: all, half (bodies 0,1,4,5,...) or none")
+    ap.add_argument("--plan", default="all", choices=("all", "off"), help="every body plans, or none (the policy alone, for frozen reads)")
     ap.add_argument("--cands", type=int, default=64)
     ap.add_argument("--horizon", type=int, default=10, help="imagined chunks of 0.3 s per plan")
-    ap.add_argument("--plan-temp", type=float, default=1.0)
-    ap.add_argument("--tau", type=float, default=0.5)
+    ap.add_argument("--kappa", type=float, default=2.0, help="search sharpness: imagined score gaps are read in units of kappa times the agent's own typical spread")
     ap.add_argument("--restart-every", type=float, default=20.0)
     ap.add_argument("--saves", default="")
     ap.add_argument("--stuck", type=int, default=600)

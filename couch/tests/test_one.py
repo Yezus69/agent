@@ -1,7 +1,7 @@
 import numpy as np
 import torch
 
-from couch.agent.one import BINS, CHUNK, NA, NSC, Cache, Net, Ring, TwoHot, advantage, centred, chunk_sum, fetch, plan, prefill, step, train_loss
+from couch.agent.one import BINS, CHUNK, NA, NSC, Cache, Net, Ring, TwoHot, advantage, centred, chunk_sum, fetch, kl_probs, plan, prefill, probs, step, train_loss
 
 
 def small(ctx=8):
@@ -187,10 +187,10 @@ def test_memory_rebuilt_from_the_replay_after_new_weights_matches_continuous_pla
     assert torch.allclose(h1, h2, atol=1e-4), (h1 - h2).abs().max()
 
 
-def test_half_the_bodies_plan_and_each_half_holds_both_value_parities():
+def test_every_body_plans_by_default():
     one = drv()
-    m = one.plan_mask("half", 32)
-    assert m.sum() == 16 and (np.arange(32)[m] % 2).sum() == 8 and (np.arange(32)[~m] % 2).sum() == 8
+    a = one.play_args(["--run", "x", "--ckpt", "y"])
+    assert a.plan == "all" and one.plan_mask(a.plan, 32).all() and not one.plan_mask("off", 32).any()
 
 
 def test_kept_lives_are_drawn_whole_and_keep_the_parity_of_their_body():
@@ -224,12 +224,27 @@ def test_memory_rebuilt_from_a_long_replay_uses_enough_history_for_every_layer()
     assert torch.allclose(h1, h2, atol=1e-4), (h1 - h2).abs().max()
 
 
-def test_the_planner_follows_its_own_policy_when_imagined_scores_differ_by_less_than_the_floor():
+def test_an_indifferent_search_teaches_exactly_its_policy_not_the_noise_of_its_samples():
     net, th = small(), TwoHot()
+    torch.nn.init.zeros_(net.dead[-1].weight)
     with torch.no_grad():
         h = net(*seq(4))[:, -1]
-        _, tgt, st = plan(net, th, h, n=64, k=3, floor=0.05, gen=torch.Generator().manual_seed(0))
-    assert st["spread"] < 0.05 and st["w_max"] < 0.1
+        _, tgt, st = plan(net, th, h, n=64, k=3, gen=torch.Generator().manual_seed(0))
+        p = probs(net.pi(h))
+    assert st["w_max"] < 0.02 and float((tgt - p).abs().max()) < 1e-5, (tgt - p).abs().max()
+
+
+def test_search_acts_on_imagined_gaps_that_are_large_for_this_agent():
+    net, th = small(), TwoHot()
+    torch.nn.init.normal_(net.rew[-1].weight, std=0.01)
+    with torch.no_grad():
+        h = net(*seq(4))[:, -1]
+        _, _, st = plan(net, th, h, n=64, k=3, gen=torch.Generator().manual_seed(0))
+        _, t1, s1 = plan(net, th, h, n=64, k=3, m=st["m"], gen=torch.Generator().manual_seed(0))
+        _, t2, s2 = plan(net, th, h, n=64, k=3, m=st["m"] / 20, gen=torch.Generator().manual_seed(0))
+        lg = net.pi(h)
+    assert st["spread"] < 0.05 and s2["w_max"] > 3 * s1["w_max"], (st, s1, s2)
+    assert float(kl_probs(t2, lg).mean()) > 4 * float(kl_probs(t1, lg).mean())
 
 
 def test_terra_reviews_relabel_zooms_pays_named_events_and_rates_rows(tmp_path):
@@ -320,3 +335,19 @@ def test_terra_buttons_are_proposals_the_planner_keeps_only_when_imagined_outcom
         _, tgt, _ = plan(net, th, h, n=4096, k=2, boost=boost, gen=torch.Generator().manual_seed(0))
     pa = 0.98 * p0 + 0.01
     assert torch.allclose(tgt[:, 25], pa, atol=0.04), (tgt[:, 25], pa)
+
+
+def test_an_offline_fit_reads_a_live_replays_own_judged_lit_rating_and_pain_rows(tmp_path):
+    one = drv()
+    ring, _ = blank_ring(2, 300)
+    ring.lit[100:110] = False
+    ring.jd[:150] = True
+    ring.rt[50, 0] = np.float16(42.0)
+    ring.reward(120, 1, -0.05, pain=True)
+    ring.pp[:] = np.r_[np.full(25, 1 / 25), np.full(7, 0.5)].astype(np.float16)
+    ring.save(tmp_path / "r.npz")
+    fz = one.Frozen(tmp_path / "r.npz", None)
+    assert (fz.lit == ring.lit).all() and (fz.jd == ring.jd).all() and float(fz.rt[50, 0]) == 42.0 and np.isnan(float(fz.rt[51, 0]))
+    assert abs(float(fz.pain[120, 1]) - 0.05) < 1e-6 and abs(float(fz.pp[0, 0, 0]) - 1 / 25) < 1e-3
+    bt = fetch(fz, np.array([0, 10]), np.array([0, 1]), 200, "cpu")
+    assert bt["lit"][0, 100:110].sum() == 0 and bt["jd"][0, :150].all() and not bt["jd"][0, 151:].any()

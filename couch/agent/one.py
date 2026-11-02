@@ -219,15 +219,27 @@ def prefill(net, cache, x, a, sc, f):
     return h[:, -1]
 
 
+def improved(lg, first, r, e):
+    p, b = policy(lg)
+    oh = pad32(first)
+    gm = (r * e).sum(1, keepdim=True) / r.sum(1, keepdim=True)
+    mean = lambda on: torch.where(on.sum(1) > 0, ((r * e)[..., None] * on).sum(1) / (r[..., None] * on).sum(1).clamp(min=1e-30), gm)
+    ts = p * mean(oh[..., :STICK])
+    g1, g0 = mean(oh[..., STICK:]), mean(1 - oh[..., STICK:])
+    return torch.cat([ts / ts.sum(-1, keepdim=True), b * g1 / (b * g1 + (1 - b) * g0)], -1)
+
+
 @torch.no_grad()
-def plan(net, th, h, n=64, k=10, temp=1.0, tau=0.5, floor=0.05, boost=None, gen=None):
+def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, boost=None, gen=None):
     B = h.shape[0]
     hh = h.repeat_interleave(n, 0)
     score = torch.zeros(B * n, device=h.device)
     alive = torch.ones(B * n, device=h.device)
     disc, first, corr = 1.0, None, torch.zeros(B * n, device=h.device)
     for j in range(k):
-        lg = net.pi(hh).float() / temp
+        lg = net.pi(hh).float()
+        if j == 0:
+            lg0 = lg.view(B, n, -1)[:, 0]
         if j == 0 and boost is not None:
             half = ((torch.arange(B * n, device=h.device) % n) < n // 2).float()[:, None]
             lb = lg + boost.float().repeat_interleave(n, 0)
@@ -244,14 +256,15 @@ def plan(net, th, h, n=64, k=10, temp=1.0, tau=0.5, floor=0.05, boost=None, gen=
         disc *= GAMMA ** CHUNK
     v = net.values(hh, th).min(-1).values
     score = (score + disc * alive * v).view(B, n)
-    raw = score.std(-1, keepdim=True)
-    sd = raw.clamp(min=floor)
-    w = ((score - score.max(-1, keepdim=True).values) / (tau * sd) + corr.view(B, n)).softmax(-1)
+    raw = score.std(-1)
+    m = raw.median() if m is None else torch.as_tensor(float(m), device=h.device)
+    f = (score - score.max(-1, keepdim=True).values) / (kappa * m.clamp(min=1e-8))
+    w = (f + corr.view(B, n)).softmax(-1)
     pick = torch.multinomial(w, 1, generator=gen)[:, 0]
     first = first.view(B, n, -1)
     pad = first[torch.arange(B, device=h.device), pick]
-    target = torch.einsum("bn,bnk->bk", w.float(), pad32(first).float()).float()
-    st = {"spread": float(raw.mean()), "best_gap": float((score.max(-1).values - score.mean(-1)).mean()), "w_max": float(w.max(-1).values.mean())}
+    target = improved(lg0, first, corr.view(B, n).exp(), f.exp())
+    st = {"spread": float(raw.mean()), "m": float(raw.median()), "best_gap": float((score.max(-1).values - score.mean(-1)).mean()), "w_max": float(w.max(-1).values.mean())}
     return pad, target, st
 
 
