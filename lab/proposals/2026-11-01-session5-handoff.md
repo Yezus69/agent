@@ -64,6 +64,16 @@ Read first: this file, docs/STATE.md, results R325-R328, lab/cards/A3-run.md, an
    Terra's reviews off (Codex 77 of 80 until 11-04 19:11), gate and targets from A5-run's reviews, continuing A5-run's world model,
    hands and ring. Its result goes in R333.
 
+## The release is one behaviour away (A6-run, 27 minutes, body 16, tick 46,322)
+
+Mario stood on the stake top, crouched, jumped straight up, pounded, and the post sank (973 -> 908). A moving practice chunk then walked
+him off, and the same body pounded twice more, 1.3 s and 2.3 s later, on the grass 164 u and 227 u away. With a neutral stick those were
+the second and third pounds. The same walk-off followed every pound today. Options, simplest first (none run):
+- a practice period commits to one stick mode: if its first chunk starts still, every chunk in the period is a still chunk (stand and
+  try), otherwise all keep the habit's stick (move and try); on the top a standing period repeats jump+Z in place;
+- the thinker's target gets a "stand" flag beside its buttons (it already writes "jump onto the stake and ground-pound it");
+- the hands learn it from the pay (slowest; Terra pays a pound only about +3 rating points over the approach).
+
 ## What I believe the path to the first star is (judgement)
 
 - The success generator: a habit that reaches the post + the thinker's buttons practised only at the thinker's frontier (gate) +
