@@ -7,7 +7,7 @@ charter: f90421b48e25
 hypothesis: On one network (O3-run's final learn checkpoint), search on the agent's own scale with every body planning (v3, lab/proposals/2026-11-02-one-v3.md) plays better from power-on than the policy alone, and at least as well as the old fixed-floor search that O3-run's own watch reads on the same checkpoint and seed; 7.5 s of imagination plays at least as well as 3 s.
 falsifier: The new search reaches the frontier or the castle before a first death in no more bodies than the policy alone on the same checkpoint and seed; or a read fails.
 primary: bodies reaching the frontier (within 300 u of the post or above y 1,600) and castle before a first death, per read (48 bodies x 6 game-minutes, seed 9001) - new search 3 s, new search 7.5 s, policy alone; beside them deaths, within 150 u, stake-top episodes, pounds, plan w_max and typical spread; O3-run's watch_s9001 read of the same checkpoint with the old search
-max_hours: 5
+max_hours: 1.5
 codex_budget_pct: 0
 p_success: 0.5
 stop: instrument failures only; the planned read is the three scores
