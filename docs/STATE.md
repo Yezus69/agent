@@ -1,7 +1,7 @@
-# State (core, 2026-11-01 17:45 CST): three pounds on the post (R328, R330); no release yet (R331); habit senses fixed (R332); A6-run running
+# State (core, 2026-11-01 19:05 CST): four pounds on the post (R328, R330, R333); no release yet; A7-run (release test) running
 
-- **Distance to the bar:** 0 of 120 stars; three ground pounds on the Chain Chomp's post by the learning system today (R328, R330), never
-  two in one life (a release needs three). Q4 [B1], day 3,
+- **Distance to the bar:** 0 of 120 stars; four ground pounds on the Chain Chomp's post today (R328, R330, R333), never two in one
+  life (a release needs three). Q4 [B1], day 3,
   closes 11-06. Handoff: lab/proposals/2026-11-01-session5-handoff.md (session 4 of 11-01).
 - **R325 (A0-world8, VN):** the agent's own play holds precise cross-life matches (482k, 99% within 300 u; scripts/aim_closure.py), but
   as world-model labels they leave fine place (0.739) and steering (0.230) at R319's level, equal to a shuffled control. Steering is
@@ -26,7 +26,10 @@
   bar" explanation was wrong: the bar on predictions is 35.5 vs 36.0 on ratings; see the handoff).
 - **R332 (A5-senses, SP):** the Aim driver never fed L9's habit its scalar senses; fed them (89440fed) its frozen walk recovers (course
   before a first death 35/48 vs 27, deaths 27 vs 38).
-- **A6-run (running since 17:35, read about 19:10):** both changes, Terra's reviews off (Codex 77/80), gate and targets from A5-run.
+- **R333 (A6-run, BR):** with Terra off the gate went stale and practice never ran beside the post; the habit (senses back) pounded
+  the post once by itself, then walked off and pounded the grass twice within 2.3 s - two short of a release. Fixed: --world-reload 0.
+- **A7-run (running since 18:58, read about 20:30):** stand-or-move practice periods (--practice-commit 1), gate kept valid; the
+  release test.
 
 ## The system now (scripts/aim.py, couch/agent/aim.py; 29 tests in couch/tests/test_aim.py)
 

@@ -1,8 +1,8 @@
-# Handoff 2026-11-01 (session 4 -> 5): three pounds on the Chain Chomp's post; the thinker directs the hands' buttons
+# Handoff 2026-11-01 (session 4 -> 5): four pounds on the Chain Chomp's post; the thinker directs the hands' buttons
 
 Read first: this file, docs/STATE.md, results R325-R328, lab/cards/A3-run.md, and the two films named below.
 
-## What this session measured (11-01 11:50-16:10 CST)
+## What this session measured (11-01 11:50-19:10 CST)
 
 1. **A learned cross-life place sense is not the way to the stake (R325, 10th place attempt since R315).**
    - The agent's own play holds precise cross-life matches: mutual nearest neighbours by token similarity whose 1-s
@@ -60,9 +60,12 @@ Read first: this file, docs/STATE.md, results R325-R328, lab/cards/A3-run.md, an
    - the Aim driver never fed the habit its scalar senses; L9's checkpoint was trained with them (use_sc), the parent habit was not
      (89440fed restores health, lives, counters and time-in-life; the two progress slots stay zero). R332 (SP): fed them, its frozen
      walk recovers (course before a first death 35/48 vs 27, deaths 27 vs 38; its own driver 38/48).
-9. **A6-run (running since 17:35, training to about 18:52, reads and scripts/stake_read.py to about 19:10):** both changes, no drilling,
-   Terra's reviews off (Codex 77 of 80 until 11-04 19:11), gate and targets from A5-run's reviews, continuing A5-run's world model,
-   hands and ring. Its result goes in R333.
+9. **A6-run (R333, BR):** with Terra's reviews off the gate went stale (its rated rows left the ring after ~17 minutes while the
+   player kept reloading a changing world model), so practice never ran beside the post. Its one pound on the top came from the habit
+   itself (with its senses back), and the same body then pounded the grass twice within 2.3 s after walking off: two pounds short of a
+   release. Fixed: `--world-reload 0` keeps the player's world model fixed so a gate fitted at the start stays valid.
+10. **A7-run (running since 18:58, training to about 20:15, read about 20:30; R334):** A6's system with `--practice-commit 1`
+   (a practice period that starts standing keeps standing) and `--world-reload 0`, Terra's reviews off. The release test.
 
 ## The release is one behaviour away (A6-run, 27 minutes, body 16, tick 46,322)
 
@@ -87,9 +90,9 @@ the second and third pounds. The same walk-off followed every pound today. Optio
 
 ## Next (for the owner to choose)
 
-1. Read A6-run (runs/lab/A6-run/20261101-173458; its card writes stake_read.json): pounds on the post top per course body-hour,
-   practice share on the stake top, lives with 2-3 pounds (scripts/stake_film.py films stake-top visits; the post top falls a notch per
-   pound: 973, 908, ...). Record it as R333 with the correction above.
+1. Read A7-run (runs/lab/A7-run/20261101-185759; its card writes stake_read.json): lives with 2-3 pounds on the post top (3 = the
+   release), practice share on the stake top, pounds per course body-hour (scripts/stake_film.py films stake-top visits; the post top
+   falls a notch per pound: 973, 908, ...). Record it as R334.
 2. Let the hands act inside the gated frontier half the time (learning compounds within the run), as the B1 card for Q4. The hands
    trained only from watching (A4-run2 -> A5-run) did not improve (frontier 16/48 -> 12/48): they need to act where they learn.
 3. Keep the habit frozen; never train it (R314's drift).
