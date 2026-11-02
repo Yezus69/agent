@@ -67,6 +67,14 @@ Read first: this file, docs/STATE.md, results R325-R328, lab/cards/A3-run.md, an
 10. **A7-run (running since 18:58, training to about 20:15, read about 20:30; R334):** A6's system with `--practice-commit 1`
    (a practice period that starts standing keeps standing) and `--world-reload 0`, Terra's reviews off. The release test.
 
+## Practice versus approach, measured (the knob for the next run)
+
+Time within 150 u of the post per course body-hour falls as practice spreads: A3-run 2.6 (practice on 0.9% of ticks), A4-run2 1.5
+(3.8%), A5-run 1.8 (3.6%), A6-run 2.5 (practice effectively off), A7-run 0.75 at 25 minutes (standing periods committed). On A5-run's
+lived frames the world-model gate opens, by --gate-share: 0.12 -> 89% of the time within 150 u, 10/11 stake-top frames, 17% of course
+frames; 0.08 -> 85%, 10/11, 11%; 0.04 -> 70%, 8/11, 5.6%; 0.02 -> 55%, 8/11, 2.6%; never outside the course. So --gate-share 0.04
+keeps most of the practice at the post while cutting the disruption of the habit's approach elsewhere threefold.
+
 ## The release is one behaviour away (A6-run, 27 minutes, body 16, tick 46,322)
 
 Mario stood on the stake top, crouched, jumped straight up, pounded, and the post sank (973 -> 908). A moving practice chunk then walked
