@@ -7,9 +7,9 @@ charter: f90421b48e25
 hypothesis: The one system - every part of one network learning together in the run from the agent's own lives, Terra reviewing them inside the run and paying their progress, half the bodies playing by search with the agent's own world model - gets better at the game from its own experience. After 4 live hours its frozen play from power-on reaches the frontier toward the nearest star (within 300 u of the Chain Chomp's post, or above y 1,600 in Bob-omb Battlefield) in more lives than its own frozen start and than the same system with Terra off, and keeps the castle.
 falsifier: On the final checkpoint's frozen reads with search on every body (seeds 9001-9004, 192 lives) the bodies reaching the frontier do not exceed the frozen start's at one-sided Fisher p < 0.05, or do not exceed the Terra-off control's; or castle before a first death falls below 0.85 of the start's.
 primary: frozen bodies reaching the frontier in 6 game-minutes from power-on, search on every body, final checkpoint, seeds 9001-9004 pooled (192 lives per arm); beside it the learning curve on s9001 every 30 minutes, the policy alone on the final checkpoint, L9's habit, deaths, pounds on the post and stars
-effect: START_RATE -> START_RATE + 0.13 of 192
-base_rate: BASE_RATE
-base_rate_source: O2READ_R
+effect: about 0.30 -> 0.43 of 192 in 6-minute reads (the start reached the frontier in 7 of 32 bodies in a 4-minute read with search, R350; L9 31 of 96 in 6-minute reads, R342); power about 0.84 at one-sided alpha 0.05
+base_rate: 3.3
+base_rate_source: R350
 exposure_body_hours_per_arm: 300
 max_hours: 6
 codex_budget_pct: 15
