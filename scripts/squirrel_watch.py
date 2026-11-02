@@ -92,7 +92,7 @@ def main():
     ap.add_argument("--stick", type=float, default=None, help="every read holds the previous pad with this probability (the same for every checkpoint; default: each checkpoint's own)")
     ap.add_argument("--delay", type=float, default=0.0, help="seconds to wait before the first read (stagger parallel watchers: game ports are picked without cross-process locking)")
     ap.add_argument("--until", default="", help="stop once this file exists and every checkpoint present has been read")
-    ap.add_argument("--driver", default="squirrel.py", help="the driver script that plays a frozen read (aim.py for the Aim system: --ckpt is then a run or snapshot directory)")
+    ap.add_argument("--driver", default="squirrel.py", help="the driver script that plays a frozen read")
     ap.add_argument("--extra", default="", help="extra arguments passed to the driver, space-separated")
     ap.add_argument("--last", type=int, default=1, help="read this many of the newest unread checkpoints per arm on each pass (started after training: the last N, one after the other)")
     a = ap.parse_args()

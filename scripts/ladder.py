@@ -199,23 +199,11 @@ def score(runs, hours=None, B=2000, seed=0):
     return out, L
 
 
-def sheet(L, path, k=12, seed=0):
-    from senses import film
-    rows = []
-    for x in (x for b in L for x in b if x["end"] - x["start"] > 40):
-        d = x["deepest"]
-        at = x["start"] + x["first"].get(d, (x["end"] - x["start"]) // 2)
-        rows.append((x["run"], x["body"], (x["start"] + 10, at, (x["start"] + x["end"]) // 2, x["end"] - 10),
-                     f"{x['kind']} life {x['start']}-{x['end']} ends {x['why']}; deepest {STAGES.get(d, 'grounds')} at {at}" + (f"; died in level {x['death_level']}" if x["death_level"] else "")))
-    film(rows, path, k, seed)
-
-
 def main():
     p = argparse.ArgumentParser(description="Q2's ladder (evaluation only, never read by the agent): drive.py's Route stages per body and per life")
     p.add_argument("runs", nargs="+")
     p.add_argument("--hours", help="'wall' for body-hours from the run's log.jsonl (real-time fleet); default bodies x ticks / 36000")
     p.add_argument("--out")
-    p.add_argument("--sheet", help="a contact sheet of 12 random lives (start, deepest stage, middle, end)")
     p.add_argument("--q3", help="also write Q3's zones, visits per transition and the obstacle by the band rule to this file")
     p.add_argument("--room", type=float, default=None, help="the painting room as level 6 with x below this (declared for the D025 run: -3300, from R062's sheet); default the old circle-or-x<-3000 rule")
     a = p.parse_args()
@@ -226,8 +214,6 @@ def main():
         print(json.dumps(S))
     if a.out:
         Path(a.out).write_text(json.dumps(rows, indent=1))
-    if a.sheet:
-        sheet(score(a.runs, a.hours)[1], a.sheet)
 
 
 if __name__ == "__main__":

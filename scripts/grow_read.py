@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from l7_signs import GP_LAND
+GP_LAND = 0x0080023C
 from ladder import POST
 from landings import telemetry
 

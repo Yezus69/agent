@@ -615,7 +615,8 @@ def test_an_agent_restart_relaunches_only_that_lockstep_game_in_place_and_keeps_
     fleet.restart(np.array([True, False]))
     fleet.step(action)
     assert fleet.dones().tolist() == [True, False] and len(sims) == 3
-    assert sims[0].closed and not sims[1].closed and sims[2].d == sims[0].d and sims[2].booted == data[0]
+    old0, old1 = (next(s for s in sims[:2] if s.d == paths[j].parent) for j in range(2))
+    assert old0.closed and not old1.closed and sims[2].d == old0.d and sims[2].booted == data[0]
     assert len(sims[2].pads) >= 5 and not any(p[4] for p in sims[2].pads[:5])
     fleet.step(action)
     assert not fleet.dones().any() and len(sims) == 3 and [p.read_bytes() for p in paths] == data
