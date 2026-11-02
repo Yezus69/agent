@@ -6,7 +6,7 @@ author: claude-opus-5-5
 charter: f90421b48e25
 hypothesis: The frozen-read path works for one (frozen play from power-on, telemetry for evaluation only, archive, contact sheet, scores), and O1-fit's S network (28M, the better of the two sizes, R349), which copied L9's choices on L9's own replays, walks like L9 from power-on with its policy alone; with search on every body it plays at least as well.
 falsifier: A read that fails or scores nothing; or the fitted network's policy alone enters the castle before a first death in under half as many bodies as L9 on the same seed.
-primary: castle and course before a first death, bodies reaching the frontier (within 300 u of the post or above y 1,600), deaths, per read (32 bodies x 4 game-minutes, seed 9001): one policy only, one with search on every body, L9's habit
+primary: castle and course before a first death, bodies reaching the frontier (within 300 u of the post or above y 1,600), deaths, per read (32 bodies x 4 game-minutes, seed 9001) - one policy only, one with search on every body, L9's habit
 max_hours: 0.5
 codex_budget_pct: 0
 p_success: 0.5
