@@ -32,12 +32,8 @@
 
 ## Today's record
 
-- R336-R343: grow's learner defects found and fixed (the fixes live on in one: centring, cross-fitting, judged-only training,
-  reserve, race-safe reads). R344 (G2-run BR): crash at 22 min on a shared-memory race. The owner then rejected the frozen design.
-- The map of L9 (this session): its actor update was 89% copying its own recent pads (why it learned to drown, R314: deaths 112 vs
-  39); imagination 0.3% of the actor step and wrong-signed where it mattered (R247, R309); 17M of 40M parameters idle.
-- R345 (O1-fit BR): the teacher pass loaded an untrained network (snapshot-relative path + the squirrel loader's silent fallback);
-  fixed, a missing or near-uniform teacher now stops the pass. R346 (O2-smoke BR): player heads ran with gradients; fixed.
+- R336-R344: grow's learner defects fixed (centring, cross-fitting, judged-only training, reserve, race-safe reads); the owner then
+  rejected its frozen habit. R345-R348: one's teacher, player and smoke bugs fixed.
 
 ## Running and next
 
@@ -46,12 +42,8 @@
   worse at 0.9 s. S (baseline one_o1_s) is the live start; M waits for more compute.
 - R350 (O2-read): the fitted S walks from power-on near L9 (castle 17-20 of 32 vs 24); search ahead of the policy alone (frontier 7
   vs 5, within 150 u 5 vs 1, course 54 vs 64 s).
-- R351-R353 (O2-trace, O2-surgery): both arms ran 20 live minutes; every part learned (value corr 0.32->0.89, world model 5.1-s AUC
-  0.84->0.90, progress sense vs Terra 0.48); Terra relabelled 99 lives, 39 zooms, 5 events, 12 kept; stake-top episodes 8 vs 0 in
-  the control. Fixed: zoom bounds, the surgery's part list, the planner's noise floor, and Terra's buttons leaking into the policy
-  through search (A presses 0.16->0.52) - now proposals on half the candidates with importance weights.
-- R354 (O2-trace re-run, SP): the exact command runs clean; Terra's buttons stay proposals (A presses 0.12-0.18); the policy moves
-  with signed outcomes (corr(advantage, dlogp) 0.31; top fifth +0.46 nats, bottom fifth -0.76).
+- R351-R354 (O2-trace, O2-surgery): every part learns live (value corr 0.32->0.89); fixed zoom bounds, the surgery's part list,
+  the planner's noise floor and Terra's buttons leaking into the policy through search (now proposals with importance weights).
 - The independent review (owner, 15:30: "review ... with fresh eyes against my vision"), two defects fixed in 20ef4011, each with a
   test that fails on the old code: (1) deaths are dated to their fade's first dark frame and every dark row was masked out of every
   head, so the death and pay heads never saw a death live (all 69 in R354; pull 0.0) and search could not see one; (2) the outcome
