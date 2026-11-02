@@ -15,7 +15,7 @@ max_hours: 6
 codex_budget_pct: 12
 arms:
   - name: learn
-    what: G0-trace's system (L9's 120-minute checkpoint as the habit with its scalar senses, the correction on frozen DINOv3 frames, its samples weighted by the habit over the played probability and KL 0.1 to the habit, Terra reviews 24 lives a round and names the buttons its next step needs (where the correction's own value is in its top 10 percent those buttons get a 1.5 logit boost in training only, inside the stored played probability), zooms of the 6 highest above-bar lives with events paid 1.0, death 0.5, coin 0.1, star 50, 20-minute restarts), 32 bodies, started from G0-trace's starting correction (A8-run's hands trunk and value head, correction head at zero), 4 live hours, a checkpoint every 30 minutes
+    what: G0-trace5's system (L9's 120-minute checkpoint as the habit with its scalar senses, the correction on frozen DINOv3 frames trained with centred advantage weights on exact returns, advantages from value heads cross-fitted by body parity, the analytic KL 0.5 to the habit, advantage floor 0.5 pay units, replay 8 per judged row, Terra reviews 24 lives a round and names the buttons its next step needs (where the correction's own value is in its top 10 percent those buttons get a 1.5 logit boost in training only, inside the stored played probability), zooms of the 6 highest above-bar lives with events paid 1.0, death 0.5, coin 0.1, star 50, 20-minute restarts), 32 bodies, started from G0-trace's starting correction (A8-run's hands trunk and value head, correction head at zero), 4 live hours, a checkpoint every 30 minutes
   - name: frozen
     baseline: l9_habit
     what: the habit alone through the same driver (the learn arm's ckpt_u0, a zero correction)
