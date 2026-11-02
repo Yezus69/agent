@@ -222,7 +222,7 @@ def trainable(ring):
     r = (t - 1) - ((t - 1 - s) % c)
     keep = (r >= lo + 6) & (r <= t - L - 2)
     r, b = r[keep], b[keep]
-    ok = ~ring.h[(r + 1) % c, b] & ring.lit[r % c, b] & ring.same(r - 4, r + 1, b)
+    ok = ~ring.h[(r + 1) % c, b] & ring.lit[r % c, b]
     return r[ok], b[ok]
 
 

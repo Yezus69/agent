@@ -199,4 +199,15 @@ def test_trainable_rows_are_judged_fresh_lit_and_absolute_after_the_ring_wraps()
     assert set(np.unique(b)) == {0, 1}
     r0, r1 = set(r[b == 0].tolist()), set(r[b == 1].tolist())
     assert r0 == {x for x in range(200, 241) if (x + 1) % 4 == 0}
-    assert 229 not in r1 and 230 not in r1 and 231 not in r1 and 235 in r1 and max(r1) == 240
+    assert r1 == set(range(200, 241)) - {230}
+
+
+def test_a_decision_is_never_dropped_for_what_its_pad_did_to_the_next_frame():
+    from grow import trainable
+    ring = Ring(100 * 1, 1)
+    for t in range(80):
+        x = np.full((1, 15, 20, 64), 100 if t == 51 else 0, np.int8)
+        ring.add(x, np.zeros((1, 8), np.uint8), np.zeros(1, bool), np.ones(1, bool), np.zeros(1, bool), np.zeros(1, np.uint8), np.full(1, -1, np.int16))
+    ring.judge(0, 79, 0)
+    r, _ = trainable(ring)
+    assert 50 in set(r.tolist())
