@@ -230,7 +230,7 @@ def batch(ring, X, A, HL, r, b, dev):
     act = torch.as_tensor(ring.a[(r + 1) % ring.c, b], device=dev)
     G = torch.as_tensor(ring.G[r % ring.c, b], device=dev, dtype=torch.float32)
     lb = torch.as_tensor(ring.lb[r % ring.c, b], device=dev, dtype=torch.float32)
-    return xs, a0, a1, gather(HL, ks[0], b, dev), act, G, lb
+    return xs, a0, a1, gather(HL, ks[0], b, dev), act, G, lb, torch.as_tensor(np.asarray(b) % 2, device=dev)
 
 
 def trainable(ring):
@@ -285,9 +285,9 @@ def learner(cfg, arrays):
         if len(r) < 64:
             cand = None
             continue
-        xs, a0, a1, hl, act, G, lb = batch(ring, X, A, HL, r, b, dev)
+        xs, a0, a1, hl, act, G, lb, par = batch(ring, X, A, HL, r, b, dev)
         with torch.autocast("cuda", torch.bfloat16):
-            loss, st = resid_loss(net, th, xs, a0, a1, hl, act, G, lb, kl=a.kl, beta=a.beta, sig=a.sig, pi=updates - u_start >= a.pi_warm)
+            loss, st = resid_loss(net, th, xs, a0, a1, hl, act, G, lb, par, kl=a.kl, beta=a.beta, sig=a.sig, pi=updates - u_start >= a.pi_warm)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         g = torch.nn.utils.clip_grad_norm_(net.parameters(), 100.0)
@@ -468,7 +468,7 @@ def main():
                     sx, sa0, sa1 = serve_inputs(hist_x, hist_a, age, Resid.STACK)
                     d, vl = resid([torch.as_tensor(v, device=dev) for v in sx], torch.as_tensor(sa0, device=dev), torch.as_tensor(sa1, device=dev))
                 lg = hl + d
-                vt = th.mean(vl).float().cpu().numpy()
+                vt = th.mean(vl).float().mean(-1).cpu().numpy()
                 acc["d"] += float(d.abs().mean())
                 if thinker is not None and a.explore > 0:
                     vbuf.append(vt.copy())

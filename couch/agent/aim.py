@@ -236,7 +236,7 @@ class Resid(nn.Module):
         self.pads = nn.Sequential(nn.Linear(2 * (2 + NB), 64), nn.SiLU())
         self.mix = nn.Sequential(nn.LayerNorm(FLAT + 64), nn.Linear(FLAT + 64, h), nn.SiLU())
         self.d = nn.Sequential(nn.Linear(h, h), nn.LayerNorm(h), nn.SiLU(), nn.Linear(h, NA))
-        self.v = nn.Sequential(nn.Linear(h, h), nn.LayerNorm(h), nn.SiLU(), nn.Linear(h, BINS))
+        self.v = nn.Sequential(nn.Linear(h, h), nn.LayerNorm(h), nn.SiLU(), nn.Linear(h, 2 * BINS))
         for m in (self.d[-1], self.v[-1]):
             nn.init.zeros_(m.weight)
             nn.init.zeros_(m.bias)
@@ -245,7 +245,7 @@ class Resid(nn.Module):
 
     def forward(self, xs, a0, a1):
         f = self.feat(xs, a0, a1)
-        return self.d(f).float(), self.v(f)
+        return self.d(f).float(), self.v(f).view(-1, 2, BINS)
 
 
 def resid_from(path, dev):
@@ -255,7 +255,11 @@ def resid_from(path, dev):
     if s.get("kind") == "resid":
         net.load_state_dict(sd)
     elif sd:
-        net.load_state_dict({k: v for k, v in sd.items() if k.split(".")[0] in ("conv", "pads", "mix", "v")}, strict=False)
+        sd = {k: v for k, v in sd.items() if k.split(".")[0] in ("conv", "pads", "mix", "v")}
+        for k in ("v.3.weight", "v.3.bias"):
+            if k in sd:
+                sd[k] = torch.cat([sd[k], sd[k]])
+        net.load_state_dict(sd, strict=False)
     return net, s
 
 
@@ -265,11 +269,13 @@ def kl_ref(ref, cur):
     return (p0 * (p0.log() - p1.log())).sum(-1) + (b0 * (b0.log() - b1.log()) + (1 - b0) * ((1 - b0).log() - (1 - b1).log())).sum(-1)
 
 
-def resid_loss(net, th, xs, a0, a1, hl, act, G, lb, kl=0.5, beta=1.0, sig=0.5, wmax=20.0, pi=True):
+def resid_loss(net, th, xs, a0, a1, hl, act, G, lb, par, kl=0.5, beta=1.0, sig=0.5, wmax=20.0, pi=True):
     d, vl = net(xs, a0, a1)
     lg = hl.float() + d
-    v = th.mean(vl).detach()
-    lv = th.loss(vl, G).mean()
+    idx = torch.arange(len(G), device=G.device)
+    par = torch.as_tensor(par, device=G.device).long()
+    v = th.mean(vl[idx, 1 - par]).detach()
+    lv = th.loss(vl[idx, par], G).mean()
     A = G - v
     sd = A.std().clamp(min=sig)
     w = torch.exp((A / sd).clamp(-3.0, 3.0) / beta).clamp(max=wmax).detach()

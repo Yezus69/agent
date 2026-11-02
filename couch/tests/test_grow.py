@@ -7,7 +7,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-from couch.agent.aim import NA, STICK, Hands, Resid, Ring, TwoHot, kl_ref, logp, resid_from, resid_loss, sample, serve_inputs
+from couch.agent.aim import BINS, NA, STICK, Hands, Resid, Ring, TwoHot, kl_ref, logp, resid_from, resid_loss, sample, serve_inputs
 from grow import Lives, Thinker, batch
 
 
@@ -47,7 +47,7 @@ def test_the_learners_rows_pair_each_state_with_the_habit_scores_and_the_pad_cho
     ring = fake_ring()
     X, A, HL = torch.from_numpy(ring.x), torch.from_numpy(ring.a), torch.from_numpy(ring.hl)
     r, b = np.array([30, 77]), np.array([0, 1])
-    xs, a0, a1, hl, act, G, lb = batch(ring, X, A, HL, r, b, "cpu")
+    xs, a0, a1, hl, act, G, lb, par = batch(ring, X, A, HL, r, b, "cpu")
     assert hl[:, 0].tolist() == [30.0, 77.0]
     assert act[:, 0].tolist() == [31 % 25, 78 % 25]
     assert a0[:, 0].tolist() == [30 % 25, 77 % 25]
@@ -60,7 +60,7 @@ def test_the_player_feeds_the_correction_what_the_learner_trains_on():
     hist_x = np.stack([ring.x[k] for k in range(55, 60)])
     hist_a = np.stack([ring.a[k] for k in range(58, 60)])
     sx, sa0, sa1 = serve_inputs(hist_x, hist_a, np.array([50]), Resid.STACK)
-    xs, a0, a1, _, _, _, _ = batch(ring, X, A, HL, np.array([59]), np.array([0]), "cpu")
+    xs, a0, a1, _, _, _, _, _ = batch(ring, X, A, HL, np.array([59]), np.array([0]), "cpu")
     for p, q in zip(sx, xs):
         assert np.array_equal(p, q.numpy())
     assert np.array_equal(sa0, a0.numpy()) and np.array_equal(sa1, a1.numpy())
@@ -81,11 +81,35 @@ def test_the_correction_takes_its_trunk_and_value_from_hands(tmp_path):
     torch.nn.init.normal_(h.v[-1].weight)
     torch.save({"net": h.state_dict(), "updates": 7}, tmp_path / "hands.pt")
     net, s = resid_from(tmp_path / "hands.pt", "cpu")
-    assert torch.equal(net.conv[0].weight, h.conv[0].weight) and torch.equal(net.v[-1].weight, h.v[-1].weight)
+    w = net.v[-1].weight
+    assert torch.equal(net.conv[0].weight, h.conv[0].weight) and torch.equal(w[:BINS], h.v[-1].weight) and torch.equal(w[BINS:], h.v[-1].weight)
     assert float(net.d[-1].weight.abs().max()) == 0.0
     torch.save({"kind": "resid", "net": net.state_dict(), "updates": 9}, tmp_path / "resid.pt")
     net2, s2 = resid_from(tmp_path / "resid.pt", "cpu")
-    assert s2["updates"] == 9 and torch.equal(net2.v[-1].weight, h.v[-1].weight)
+    assert s2["updates"] == 9 and torch.equal(net2.v[-1].weight, w)
+
+
+def test_each_value_head_learns_one_half_of_the_bodies_and_the_advantage_comes_from_the_other():
+    torch.manual_seed(2)
+    B = 128
+    xs = [torch.zeros(B, 15, 20, 64, dtype=torch.int8) for _ in Resid.STACK]
+    a = torch.zeros(B, 8, dtype=torch.uint8)
+    hl = torch.zeros(B, NA)
+    act = torch.zeros(B, 8, dtype=torch.uint8)
+    par = torch.arange(B) % 2
+    G = (par == 0).float() * 2.0
+    net, th = Resid(), TwoHot()
+    opt = torch.optim.Adam(net.parameters(), 3e-3)
+    for _ in range(150):
+        loss, st = resid_loss(net, th, xs, a, a, hl, act, G, logp(hl, act), par, pi=False)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    with torch.no_grad():
+        v = th.mean(net(xs, a, a)[1])
+    assert abs(float(v[0, 0]) - 2.0) < 0.3 and abs(float(v[0, 1])) < 0.3
+    loss, st = resid_loss(net, th, xs, a, a, hl, act, G, logp(hl, act), par, pi=False)
+    assert st["adv_sd"] > 0.8
 
 
 def test_paid_action_gains_and_unpaid_loses_and_value_warmup_leaves_the_correction():
@@ -99,13 +123,13 @@ def test_paid_action_gains_and_unpaid_loses_and_value_warmup_leaves_the_correcti
     act[:, 0] = torch.arange(B) % STICK
     G = (act[:, 0] == 3).float() - (act[:, 0] == 7).float()
     lb = logp(hl, act)
-    loss, st = resid_loss(net, th, xs, a, a, hl, act, G, lb, kl=0.5, pi=False)
+    loss, st = resid_loss(net, th, xs, a, a, hl, act, G, lb, torch.arange(B) % 2, kl=0.5, pi=False)
     loss.backward()
     assert net.d[-1].weight.grad is None or float(net.d[-1].weight.grad.abs().max()) == 0.0
     net.zero_grad()
     opt = torch.optim.SGD(net.parameters(), 0.05)
     for _ in range(3):
-        loss, st = resid_loss(net, th, xs, a, a, hl, act, G, lb, kl=0.5)
+        loss, st = resid_loss(net, th, xs, a, a, hl, act, G, lb, torch.arange(B) % 2, kl=0.5)
         opt.zero_grad()
         loss.backward()
         opt.step()
@@ -130,7 +154,7 @@ def test_without_a_signal_the_correction_neither_memorizes_its_samples_nor_follo
         net, th = Resid(), TwoHot()
         opt = torch.optim.Adam(net.parameters(), 3e-3)
         for _ in range(80):
-            loss, st = resid_loss(net, th, xs, a, a, hl, act, G, logp(behaviour.expand(B, NA), act))
+            loss, st = resid_loss(net, th, xs, a, a, hl, act, G, logp(behaviour.expand(B, NA), act), torch.arange(B) % 2)
             opt.zero_grad()
             loss.backward()
             opt.step()

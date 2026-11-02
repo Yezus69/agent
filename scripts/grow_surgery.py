@@ -28,7 +28,7 @@ def rows_batch(ring, r, b, dev):
     k1 = np.where(ring.same(r - 1, r, b), r - 1, r) % ring.c
     t = lambda v, dt=None: torch.as_tensor(np.asarray(v), device=dev, dtype=dt)
     return ([t(ring.x[k, b]) for k in ks], t(ring.a[ks[0], b]), t(ring.a[k1, b]), t(ring.hl[ks[0], b]), t(ring.a[(r + 1) % ring.c, b]), t(ring.G[r % ring.c, b], torch.float32),
-            t(ring.lb[r % ring.c, b], torch.float32))
+            t(ring.lb[r % ring.c, b], torch.float32), t(np.asarray(b) % 2, torch.long))
 
 
 @torch.no_grad()
@@ -36,11 +36,12 @@ def probe(net, th, ring, r, b, dev):
     out = {"n": int(len(r))}
     if not len(r):
         return out
-    acc = {k: [] for k in ("V", "G", "A", "d_abs", "kl", "dlogp")}
+    acc = {k: [] for k in ("V", "V_own", "G", "A", "d_abs", "kl", "dlogp")}
     for s in range(0, len(r), 512):
-        xs, a0, a1, hl, act, G, _ = rows_batch(ring, r[s:s + 512], b[s:s + 512], dev)
+        xs, a0, a1, hl, act, G, _, par = rows_batch(ring, r[s:s + 512], b[s:s + 512], dev)
         d, vl = net(xs, a0, a1)
-        V = th.mean(vl).float()
+        V = th.mean(vl[torch.arange(len(G), device=dev), 1 - par]).float()
+        acc.setdefault("V_own", []).append(th.mean(vl[torch.arange(len(G), device=dev), par]).float())
         lg = hl.float() + d
         acc["V"].append(V)
         acc["G"].append(G)
@@ -71,10 +72,20 @@ def main():
     ok = ring.jd[r % ring.c, b] & ~ring.h[(r + 1) % ring.c, b] & ring.lit[r % ring.c, b] & ring.same(r - 4, r + 1, b)
     rj, bj = r[ok][:4096], b[ok][:4096]
     res["probe_random"] = probe(net, th, ring, rj, bj, dev)
-    ev = []
+    ev, rec = [], []
     if (run / "judge.jsonl").exists():
         for row in map(json.loads, open(run / "judge.jsonl")):
             ev += [(int(x), int(row["body"])) for x in row.get("events_paid", [])]
+            rec += [(int(x), int(row["body"])) for x in ((row.get("relabel") or {}).get("rows") or [])]
+    rec = [(x, i) for x, i in rec if lo + 110 <= x < t - 2 and ring.r[x % ring.c, i] - ring.cnt[x % ring.c, i] > 0]
+    res["records_in_ring"] = len(rec)
+    if rec:
+        rr0, rb = np.array([x for x, _ in rec]), np.array([i for _, i in rec])
+        res["before_records"] = {}
+        for k in (3, 10, 30):
+            rr = rr0 - k
+            fresh = ~ring.h[(rr + 1) % ring.c, rb] & ring.lit[rr % ring.c, rb]
+            res["before_records"][str(k)] = probe(net, th, ring, rr[fresh], rb[fresh], dev)
     ev = [(x, i) for x, i in ev if lo + 110 <= x < t - 2]
     res["events_in_ring"] = len(ev)
     if ev:
@@ -91,19 +102,18 @@ def main():
         keep = rows_d - 30 >= lo + 6
         res["before_deaths_30"] = probe(net, th, ring, rows_d[keep] - 30, bd[keep], dev)
     net.train()
-    xs, a0, a1, hl, act, G, lb = rows_batch(ring, rj[:512], bj[:512], dev)
+    xs, a0, a1, hl, act, G, lb, par = rows_batch(ring, rj[:512], bj[:512], dev)
     grads = {}
     for part in ("pi", "v"):
         net.zero_grad()
         with torch.autocast("cuda", torch.bfloat16):
             d, vl = net(xs, a0, a1)
-            V = th.mean(vl).detach()
-            A = G - V
-            ratio = torch.exp(logp(hl.float(), act) - lb).clamp(max=5.0).detach()
-            w = torch.exp((A / A.std().clamp(min=0.05)).clamp(-3, 3)).clamp(max=20) * ratio
+            ix = torch.arange(len(G), device=dev)
+            A = G - th.mean(vl[ix, 1 - par]).detach()
+            w = torch.exp((A / A.std().clamp(min=0.5)).clamp(-3, 3)).clamp(max=20)
             lg = hl.float() + d
-            lpi = -(w * logp(lg, act)).sum() / w.sum() + 0.1 * kl_ref(hl.float(), lg).mean()
-            loss = lpi if part == "pi" else th.loss(vl, G).mean()
+            lpi = -((w - w.mean()) * logp(lg, act)).mean() + 0.5 * kl_ref(hl.float(), lg).mean()
+            loss = lpi if part == "pi" else th.loss(vl[ix, par], G).mean()
         loss.backward()
         grads[part] = {n: round(float(p.grad.norm()), 6) for n, p in net.named_parameters() if p.grad is not None and p.dim() > 1}
     res["grad_norm"] = grads
