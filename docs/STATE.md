@@ -1,4 +1,4 @@
-# State (core, 2026-11-02 09:30 CST): complete grow system built on the owner's D050 (no long run until complete and bug-free); G0-trace6 running
+# State (core, 2026-11-02 10:30 CST): complete grow system traced clean (R343); G2-run (4 h, learn vs thinker-off control) running, read about 15:30
 
 - **Distance to the bar:** 0 of 120 stars. Five ground pounds on the Chain Chomp's post on 11-01 (R328-R335), never two in one life, all
   from the thinker's button practice on a frozen habit - nothing that played ever learned from them. Q4 [B1], day 4, closes 11-06.
@@ -35,12 +35,23 @@
   (--reserve-from). A three-reviewer code review then found 13 defects, all fixed with tests (23 in couch/tests/test_grow.py): every
   sensed game over in G1-run was false (0 lives + painting jump), stale death events ended new lives, a star life would never have
   been reviewed, short lives never trained, the reserve broke the centring, and more (commit 51d88d46).
-- **Running: G0-trace6** (lab/cards/G0-trace6.md), launched 09:23: the complete system's exact two-arm command for 20 minutes, then
-  surgery and frozen reads (the habit with its progress inputs on s9001-9002). Read about 10:05.
+- **R342 (G0-trace6, BR):** the complete system ran but the reserve was never drawn before it wrapped (guard bug, fixed). Its learn
+  correction walked better (castle 35 vs 30 of 48, moat deaths 13 vs 21) but came to the post less (within 150 u 3 vs 11): read as
+  timidity from a death cost of 0.5 against about 0.44 of thinker pay per reviewed life; the long run uses 0.1.
+- **R343 (G0-trace7, SP):** the long run's exact command (both arms continued, reserve and notebook carried over) runs clean: paid
+  rows +0.17/+0.26 nats, random rows +0.005, control at the habit. Found while walking its example: the thinker's bar warms up on the
+  short lives that end first (it fell to 6.33 and paid 5.87 for one walk); fixed - the bar starts from the previous run's reviews
+  (--bar-from), 24 reviewed lives before a fresh run pays.
+- **Running: G2-run** (lab/cards/G2-run.md), launched 10:19: learn (Terra, exploration, reserve) and control (thinker off), 32 bodies
+  each, 4 live hours, continued from G0-trace7 (never re-initialised), death cost 0.1, saves kept in runs/lab/saves/grow. Frozen reads
+  after training: the curve on s9001 (5 checkpoints per arm) and finals on s9001-9004 against the habit alone (--ckpt zero).
+  Primary: bodies reaching the frontier (within 300 u of the post or above y 1,600), habit 31/96 (R342). Verdict:
+  scripts/grow_verdict.py <run>. First window (10 min): bar 36-37 from the start, reserve draws within budget, control KL 0.0005.
 
 ## Next
 
-- If G0-trace6's instruments hold: the long learning run (learn vs thinker-off control) from the trace's command, frozen reads after.
+- After G2-run: if learn beats the habit and the control, continue the learn arm (never re-initialised) for longer; if flat, read
+  the surgery first (did the correction move before paid rows? where did frozen lives go?).
 - Later: consolidation (distil habit plus correction into a new base) once the correction carries real skill; a real-time frozen
   read (H5) for any star claim.
 
