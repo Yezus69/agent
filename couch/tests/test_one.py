@@ -193,3 +193,11 @@ def test_memory_rebuilt_from_a_long_replay_uses_enough_history_for_every_layer()
         h1 = step(net, cache, x[:, 39], a[:, 39], sc16[:, 39], f[:, 39])
         h2 = step(net, rebuilt, x[:, 39], a[:, 39], sc16[:, 39], f[:, 39])
     assert torch.allclose(h1, h2, atol=1e-4), (h1 - h2).abs().max()
+
+
+def test_the_planner_follows_its_own_policy_when_imagined_scores_differ_by_less_than_the_floor():
+    net, th = small(), TwoHot()
+    with torch.no_grad():
+        h = net(*seq(4))[:, -1]
+        _, tgt, st = plan(net, th, h, n=64, k=3, floor=0.05, gen=torch.Generator().manual_seed(0))
+    assert st["spread"] < 0.05 and st["w_max"] < 0.1

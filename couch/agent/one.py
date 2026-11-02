@@ -218,7 +218,7 @@ def prefill(net, cache, x, a, sc, f):
 
 
 @torch.no_grad()
-def plan(net, th, h, n=64, k=10, temp=1.0, tau=0.5, boost=None, gen=None):
+def plan(net, th, h, n=64, k=10, temp=1.0, tau=0.5, floor=0.05, boost=None, gen=None):
     B = h.shape[0]
     hh = h.repeat_interleave(n, 0)
     score = torch.zeros(B * n, device=h.device)
@@ -237,13 +237,14 @@ def plan(net, th, h, n=64, k=10, temp=1.0, tau=0.5, boost=None, gen=None):
         disc *= GAMMA ** CHUNK
     v = net.values(hh, th).min(-1).values
     score = (score + disc * alive * v).view(B, n)
-    sd = score.std(-1, keepdim=True).clamp(min=1e-3)
+    raw = score.std(-1, keepdim=True)
+    sd = raw.clamp(min=floor)
     w = ((score - score.max(-1, keepdim=True).values) / (tau * sd)).softmax(-1)
     pick = torch.multinomial(w, 1, generator=gen)[:, 0]
     first = first.view(B, n, -1)
     pad = first[torch.arange(B, device=h.device), pick]
     target = torch.einsum("bn,bnk->bk", w.float(), pad32(first).float()).float()
-    st = {"spread": float(sd.mean()), "best_gap": float((score.max(-1).values - score.mean(-1)).mean()), "w_max": float(w.max(-1).values.mean())}
+    st = {"spread": float(raw.mean()), "best_gap": float((score.max(-1).values - score.mean(-1)).mean()), "w_max": float(w.max(-1).values.mean())}
     return pad, target, st
 
 
