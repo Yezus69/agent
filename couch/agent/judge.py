@@ -100,6 +100,19 @@ def game_review_prompt(brief, held, k, secs, rubric, fine=True):
     return text
 
 
+ZOOM_EVENTS = {"type": "object", "properties": {"frames": REVIEW["properties"]["frames"], "events": {"type": "array", "items": {"type": "object", "properties": {
+               "n": {"type": "integer"}, "what": {"type": "string"}}, "required": ["n", "what"], "additionalProperties": False}}}, "required": ["frames", "events"], "additionalProperties": False}
+EVENTS = (" Also list as events the frames where Mario completes a step on the way to a star that changes the world and lasts - in your milestones' terms, something "
+          "pounded, pressed, broken, opened, freed, beaten, grabbed, thrown or collected that a star needs - each with the frame where it happens and a few words. "
+          "Do not list walking, jumping, ordinary coins, getting hurt or tries that fail. List none if nothing like that happens in the stretch.")
+
+
+def game_zoom_events_prompt(brief, held, k, secs, rubric, r0, r1):
+    head = game_zoom_prompt(brief, held, k, secs, rubric, r0, r1).rsplit(" Answer with JSON:", 1)[0]
+    return (head + EVENTS + " Answer with JSON: {\"frames\": [{\"n\": <frame number>, \"place\": \"<a few words>\", \"progress\": <0-100>}, ...], \"events\": [{\"n\": <frame number>, "
+            "\"what\": \"<a few words>\"}, ...]}, one frames entry per frame, in order.")
+
+
 def game_zoom_prompt(brief, held, k, secs, rubric, r0, r1):
     return ("You are reviewing a short stretch of one life of an agent that is learning to play a video game from its own experience. What the game's "
             "manual and its own screens tell a player:\n" + brief + f"\nThe agent's goal is the game's objective: to get every star. It holds {held} stars, "

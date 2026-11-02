@@ -227,6 +227,62 @@ def hands_loss(hd, th, xs, a0, a1, xg, gm, act, G, prac, beta=1.0, wmax=20.0):
     return lpi, lv.mean(), st
 
 
+class Resid(nn.Module):
+    STACK = Hands.STACK
+
+    def __init__(self, h=512):
+        super().__init__()
+        self.conv = trunk(len(self.STACK) * K)
+        self.pads = nn.Sequential(nn.Linear(2 * (2 + NB), 64), nn.SiLU())
+        self.mix = nn.Sequential(nn.LayerNorm(FLAT + 64), nn.Linear(FLAT + 64, h), nn.SiLU())
+        self.d = nn.Sequential(nn.Linear(h, h), nn.LayerNorm(h), nn.SiLU(), nn.Linear(h, NA))
+        self.v = nn.Sequential(nn.Linear(h, h), nn.LayerNorm(h), nn.SiLU(), nn.Linear(h, BINS))
+        for m in (self.d[-1], self.v[-1]):
+            nn.init.zeros_(m.weight)
+            nn.init.zeros_(m.bias)
+
+    feat = Hands.feat
+
+    def forward(self, xs, a0, a1):
+        f = self.feat(xs, a0, a1)
+        return self.d(f).float(), self.v(f)
+
+
+def resid_from(path, dev):
+    net = Resid().to(dev)
+    s = torch.load(path, map_location=dev, weights_only=False) if path and Path(path).exists() else {}
+    sd = s.get("net", {})
+    if s.get("kind") == "resid":
+        net.load_state_dict(sd)
+    elif sd:
+        net.load_state_dict({k: v for k, v in sd.items() if k.split(".")[0] in ("conv", "pads", "mix", "v")}, strict=False)
+    return net, s
+
+
+def kl_ref(ref, cur):
+    p0, b0 = policy(ref)
+    p1, b1 = policy(cur)
+    return (p0 * (p0.log() - p1.log())).sum(-1) + (b0 * (b0.log() - b1.log()) + (1 - b0) * ((1 - b0).log() - (1 - b1).log())).sum(-1)
+
+
+def resid_loss(net, th, xs, a0, a1, hl, act, G, kl=0.5, beta=1.0, sig=0.05, wmax=20.0, pi=True):
+    d, vl = net(xs, a0, a1)
+    lg = hl.float() + d
+    v = th.mean(vl).detach()
+    lv = th.loss(vl, G).mean()
+    A = G - v
+    sd = A.std().clamp(min=sig)
+    w = torch.exp((A / sd).clamp(-3.0, 3.0) / beta).clamp(max=wmax).detach()
+    lp = logp(lg, act)
+    lpi = -(w * lp).sum() / w.sum().clamp(min=1.0)
+    k = kl_ref(hl.float(), lg).mean()
+    loss = lv + (lpi + kl * k if pi else 0.0)
+    with torch.no_grad():
+        st = {"awr_w": float(w.mean()), "w_max": float(w.max()), "adv_sd": float(A.std()), "v": float(v.mean()), "G": float(G.mean()), "lp": float(lp.mean()),
+              "kl": float(k), "d_abs": float(d.abs().mean()), "d_max": float(d.abs().max())}
+    return loss, st
+
+
 def key_of(ch):
     ch = np.asarray(ch)
     btn = (ch[:, 1:1 + NB] > 0)
@@ -376,7 +432,8 @@ def search(m, z, hid, lib, wz, bodies_chunk=8):
 
 
 SPEC = {"x": ((GRID[0], GRID[1], K), torch.int8), "a": ((1 + NB,), torch.uint8), "r": ((), torch.float32), "G": ((), torch.float32), "cnt": ((), torch.float32),
-        "f": ((), torch.bool), "dead": ((), torch.bool), "h": ((), torch.bool), "lit": ((), torch.bool), "mode": ((), torch.uint8), "tg": ((), torch.int16), "seg": ((), torch.int64)}
+        "f": ((), torch.bool), "dead": ((), torch.bool), "h": ((), torch.bool), "lit": ((), torch.bool), "mode": ((), torch.uint8), "tg": ((), torch.int16), "seg": ((), torch.int64),
+        "hl": ((NA,), torch.float16), "jd": ((), torch.bool)}
 MC_H = 1500
 
 
@@ -418,9 +475,16 @@ class Ring:
         else:
             seg = np.zeros(self.n, np.int64)
         self.x[k], self.a[k], self.f[k], self.lit[k], self.h[k], self.mode[k], self.tg[k], self.seg[k] = x, a, f, lit, h, mode, tg, seg
-        self.r[k], self.G[k], self.cnt[k], self.dead[k] = 0.0, 0.0, 0.0, False
+        self.r[k], self.G[k], self.cnt[k], self.dead[k], self.hl[k], self.jd[k] = 0.0, 0.0, 0.0, False, 0.0, False
         self.t = t + 1
         return t
+
+    def judge(self, lo, hi, i):
+        lo, hi = max(int(lo), self.lo()), min(int(hi), self.t - 1)
+        if hi >= lo:
+            k = np.arange(lo, hi + 1) % self.c
+            self.meta[1] += int((~self.jd[k, i]).sum())
+            self.jd[k, i] = True
 
     def reward(self, row, i, v, death=False, counter=False):
         t, lo = self.t, self.lo()

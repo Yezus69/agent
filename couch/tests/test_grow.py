@@ -1,0 +1,160 @@
+import sys
+from concurrent.futures import Future
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from couch.agent.aim import NA, STICK, Hands, Resid, Ring, TwoHot, kl_ref, logp, resid_from, resid_loss, serve_inputs
+from grow import Lives, Thinker, batch
+
+
+def fake_ring(T=120, n=2, first_at=()):
+    ring = Ring(T * n * 2, n)
+    for t in range(T):
+        x = np.full((n, 15, 20, 64), t % 50, np.int8)
+        a = np.zeros((n, 8), np.uint8)
+        a[:, 0] = t % 25
+        ring.add(x, a, np.array([t in first_at] * n), np.ones(n, bool), np.zeros(n, bool), np.zeros(n, np.uint8), np.full(n, -1, np.int16))
+        ring.hl[(ring.t - 1) % ring.c] = t
+    return ring
+
+
+def test_new_rows_start_unjudged_and_judging_counts_each_row_once():
+    ring = fake_ring()
+    assert not ring.jd.any() and int(ring.meta[1]) == 0
+    ring.judge(10, 29, 1)
+    assert ring.jd[10:30, 1].all() and not ring.jd[:, 0].any() and int(ring.meta[1]) == 20
+    ring.judge(20, 39, 1)
+    assert int(ring.meta[1]) == 30
+    ring.judge(-50, 5, 0)
+    assert ring.jd[0:6, 0].all() and int(ring.meta[1]) == 36
+
+
+def test_judged_flag_is_cleared_when_the_ring_wraps():
+    ring = Ring(40, 2)
+    for t in range(20):
+        ring.add(np.zeros((2, 15, 20, 64), np.int8), np.zeros((2, 8), np.uint8), np.zeros(2, bool), np.ones(2, bool), np.zeros(2, bool), np.zeros(2, np.uint8), np.full(2, -1, np.int16))
+    ring.judge(0, 19, 0)
+    for t in range(5):
+        ring.add(np.zeros((2, 15, 20, 64), np.int8), np.zeros((2, 8), np.uint8), np.zeros(2, bool), np.ones(2, bool), np.zeros(2, bool), np.zeros(2, np.uint8), np.full(2, -1, np.int16))
+    assert int(ring.jd[:, 0].sum()) == 15
+
+
+def test_the_learners_rows_pair_each_state_with_the_habit_scores_and_the_pad_chosen_after_it():
+    ring = fake_ring()
+    X, A, HL = torch.from_numpy(ring.x), torch.from_numpy(ring.a), torch.from_numpy(ring.hl)
+    r, b = np.array([30, 77]), np.array([0, 1])
+    xs, a0, a1, hl, act, G = batch(ring, X, A, HL, r, b, "cpu")
+    assert hl[:, 0].tolist() == [30.0, 77.0]
+    assert act[:, 0].tolist() == [31 % 25, 78 % 25]
+    assert a0[:, 0].tolist() == [30 % 25, 77 % 25]
+    assert xs[0][:, 0, 0, 0].tolist() == [30 % 50, 77 % 50] and xs[3][:, 0, 0, 0].tolist() == [26 % 50, 73 % 50]
+
+
+def test_the_player_feeds_the_correction_what_the_learner_trains_on():
+    ring = fake_ring(T=60, n=1)
+    X, A, HL = torch.from_numpy(ring.x), torch.from_numpy(ring.a), torch.from_numpy(ring.hl)
+    hist_x = np.stack([ring.x[k] for k in range(55, 60)])
+    hist_a = np.stack([ring.a[k] for k in range(58, 60)])
+    sx, sa0, sa1 = serve_inputs(hist_x, hist_a, np.array([50]), Resid.STACK)
+    xs, a0, a1, _, _, _ = batch(ring, X, A, HL, np.array([59]), np.array([0]), "cpu")
+    for p, q in zip(sx, xs):
+        assert np.array_equal(p, q.numpy())
+    assert np.array_equal(sa0, a0.numpy()) and np.array_equal(sa1, a1.numpy())
+
+
+def test_the_correction_starts_at_zero_so_play_starts_as_the_habit():
+    net = Resid()
+    xs = [torch.randint(-50, 50, (4, 15, 20, 64), dtype=torch.int8) for _ in Resid.STACK]
+    a = torch.zeros(4, 8, dtype=torch.uint8)
+    d, v = net(xs, a, a)
+    assert d.shape == (4, NA) and float(d.abs().max()) == 0.0
+    hl = torch.randn(4, NA)
+    assert float(kl_ref(hl, hl + d).abs().max()) < 1e-6
+
+
+def test_the_correction_takes_its_trunk_and_value_from_hands(tmp_path):
+    h = Hands()
+    torch.nn.init.normal_(h.v[-1].weight)
+    torch.save({"net": h.state_dict(), "updates": 7}, tmp_path / "hands.pt")
+    net, s = resid_from(tmp_path / "hands.pt", "cpu")
+    assert torch.equal(net.conv[0].weight, h.conv[0].weight) and torch.equal(net.v[-1].weight, h.v[-1].weight)
+    assert float(net.d[-1].weight.abs().max()) == 0.0
+    torch.save({"kind": "resid", "net": net.state_dict(), "updates": 9}, tmp_path / "resid.pt")
+    net2, s2 = resid_from(tmp_path / "resid.pt", "cpu")
+    assert s2["updates"] == 9 and torch.equal(net2.v[-1].weight, h.v[-1].weight)
+
+
+def test_paid_action_gains_and_unpaid_loses_and_value_warmup_leaves_the_correction():
+    torch.manual_seed(0)
+    net, th = Resid(), TwoHot()
+    B = 250
+    xs = [torch.zeros(B, 15, 20, 64, dtype=torch.int8) for _ in Resid.STACK]
+    a = torch.zeros(B, 8, dtype=torch.uint8)
+    hl = torch.zeros(B, NA)
+    act = torch.zeros(B, 8, dtype=torch.uint8)
+    act[:, 0] = torch.arange(B) % STICK
+    G = (act[:, 0] == 3).float() - (act[:, 0] == 7).float()
+    loss, st = resid_loss(net, th, xs, a, a, hl, act, G, kl=0.5, pi=False)
+    loss.backward()
+    assert net.d[-1].weight.grad is None or float(net.d[-1].weight.grad.abs().max()) == 0.0
+    net.zero_grad()
+    opt = torch.optim.SGD(net.parameters(), 0.05)
+    for _ in range(3):
+        loss, st = resid_loss(net, th, xs, a, a, hl, act, G, kl=0.5)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    with torch.no_grad():
+        d = net(xs, a, a)[0][0, :STICK]
+    assert float(d[3] - d.mean()) > 0.0 > float(d[7] - d.mean())
+    assert st["kl"] > 0.0
+
+
+def fake_thinker(ring, lives, run, **kw):
+    a = SimpleNamespace(**({"seed": 0, "relabel_bar": 50.0, "judge_keep": 1500, "judge_zoom": 2, "judge_every": 120.0, "judge_review": 4, "judge_frames": 96, "min_life": 1,
+                            "zoom_before": 15, "zoom_after": 5, "event_pay": 1.0, "events_max": 4} | kw))
+    return Thinker(a, run, ring, lives, None, "", lambda i: 0)
+
+
+def done(ans):
+    f = Future()
+    f.set_result(ans)
+    return f
+
+
+def test_a_zoom_pays_its_events_at_their_frames_and_only_then_judges_the_life(tmp_path):
+    ring = fake_ring(T=200, n=2)
+    lives = Lives(tmp_path, 2)
+    th = fake_thinker(ring, lives, tmp_path)
+    th.pending = [{"key": "z0", "kind": "zoom", "body": 1, "life": 0, "born": 0, "end": 150, "ticks": [100, 103, 106, 109, 112, 115, 118, 121], "row_off": 0, "bar": 40.0,
+                   "lo": 100, "hi": 121, "jlo": 0, "jhi": 150, "fut": done({"frames": [{"n": k + 1, "place": "", "progress": 40.0} for k in range(8)],
+                                                                            "events": [{"n": 4, "what": "stake pounded"}, {"n": 99, "what": "bad frame"}]})}]
+    th.collect()
+    assert ring.r[109 % ring.c, 1] == 1.0 and float(ring.r[:, 1].sum()) == 1.0
+    assert ring.G[108 % ring.c, 1] == 1.0
+    assert ring.jd[0:151, 1].all() and not ring.jd[:, 0].any()
+
+
+def test_a_reviewed_life_above_the_bar_waits_for_its_zoom_and_one_below_is_judged_at_once(tmp_path):
+    ring = fake_ring(T=200, n=2)
+    lives = Lives(tmp_path, 2)
+    lives.spans[(0, 0)] = (0, 90, 1.0)
+    lives.spans[(1, 0)] = (0, 90, 1.0)
+    th = fake_thinker(ring, lives, tmp_path, judge_zoom=1)
+    th.tbar.hist = [30.0] * 16
+    for k in range(0, 90, 3):
+        th.lid[k] = np.zeros(2, int)
+        th.jpg[k] = [done(np.zeros(1, np.uint8))] * 2
+    th.zoom = lambda p, ks, bar, lo, hi: th.pending.append({"zoomed": int(p["body"])})
+    low = [10.0] * 10
+    high = [10.0, 20.0, 30.0, 40.0, 45.0, 50.0, 50.0, 50.0, 50.0, 50.0]
+    th.pending = [{"key": f"v{i}", "kind": "review", "body": i, "life": 0, "born": 0, "end": 90, "ticks": list(range(0, 90, 9)), "row_off": 0, "held": 0,
+                   "fut": done({"frames": [{"n": k + 1, "place": "", "progress": v} for k, v in enumerate(vals)]})} for i, vals in ((0, low), (1, high))]
+    th.collect()
+    assert ring.jd[0:90, 0].all() and not ring.jd[:, 1].any()
+    assert th.pending == [{"zoomed": 1}]
+    assert float(ring.r[0:90, 1].sum()) > 0.0 and float(ring.r[0:90, 0].sum()) == 0.0
