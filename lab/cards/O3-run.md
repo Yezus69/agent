@@ -22,7 +22,7 @@ arms:
   - name: control
     what: the same system from one_o1_s with Terra off (no reviews, no relabel, no progress pairs, no buttons)
 p_success: 0.25
-stop: 4 live hours, then surgery and the frozen reads (reads beside training stalled the fleet in R264); earlier only for a crash, NaN, the Codex meter at 98 percent, a constraint breach, or a broken walk (training course entries per life below half of the first 30 minutes for two consecutive 30-minute windows)
+stop: 4 live hours, then surgery and the frozen reads (reads beside training stalled the fleet in R264); earlier only for a crash, NaN, a constraint breach, or a broken walk (training course entries per life below half of the first 30 minutes for two consecutive 30-minute windows). The owner resets the Codex meter (11-02), so the meter does not stop the run
 trace: lab/cards/O3-run.trace.md
 command: |
   export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
@@ -52,5 +52,5 @@ command: |
   ~/venvs/gpu/bin/python scripts/grow_verdict.py $LAB_RUN --learn learn --against start,control --base start > $LAB_RUN/verdict.json 2>&1
 ---
 
-Session 1 of 11-02, the owner's unified system (lab/proposals/2026-11-02-one.md). Draft: the base rate, the effect and the trace
-are filled in from O2-read and O2-trace before launch.
+Session 1 of 11-02, the owner's unified system (lab/proposals/2026-11-02-one.md). Traced by O2-trace (R354, lab/cards/O3-run.trace.md);
+base rate from O2-read (R350). The planner uses the 0.05 floor and Terra's buttons as half-candidate proposals (R352-R354).
