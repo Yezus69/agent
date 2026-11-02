@@ -847,7 +847,7 @@ def play(a):
             first = env.dones()
             tok, lives_seen, dark, events = senses(t, frames, first)
             tok_np = tok.cpu().numpy()
-            for i in np.flatnonzero(first):
+            for i in np.flatnonzero(first if t > 0 else np.zeros(n, bool)):
                 end(i, "restart")
             sensed = health.read(tok).cpu().numpy()
             sc = scal.step(t, first, dark, sensed, lives_seen, counters, lives.start).astype(np.float16)
@@ -1026,7 +1026,7 @@ def play_args(argv):
     ap.add_argument("--S", type=int, default=16)
     ap.add_argument("--KD", type=int, default=17)
     ap.add_argument("--lr", type=float, default=1e-4)
-    ap.add_argument("--ratio", type=float, default=16.0, help="rows trained per new row, at most")
+    ap.add_argument("--ratio", type=float, default=32.0, help="rows trained per new row, at most")
     ap.add_argument("--pi-warm", type=int, default=1000, help="updates before the outcome loss moves the policy (the values re-fit to the new pay first)")
     ap.add_argument("--awr", type=float, default=1.0)
     ap.add_argument("--kl", type=float, default=0.5)
