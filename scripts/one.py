@@ -917,7 +917,7 @@ def play(a):
                 phi = net.prog(h).float()[:, 0]
             vt_np = vt.cpu().numpy()
             lit_now = ~np.asarray(dark, bool)
-            if t % 10 == 0 and lit_now.any():
+            if t % 10 == 0 and lit_now.any() and front.ready:
                 li = np.flatnonzero(lit_now)
                 front.see(e_now[li], tok_np[li], phi.cpu().numpy()[li], (np.asarray(counters.star_ref) if counters is not None else np.zeros(n))[li], t)
             late = (phase == 0) & (t - t_phase >= 10 * a.return_max)

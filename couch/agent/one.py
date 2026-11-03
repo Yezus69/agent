@@ -612,7 +612,7 @@ class Frontier:
         self.prog = np.zeros(cap, np.float32)
         self.star = np.zeros(cap, np.int16)
         self.visits, self.tries, self.hits, self.born = (np.zeros(cap, np.int64) for _ in range(4))
-        self.n, self.delta, self.e = 0, 0.9, None
+        self.n, self.delta, self.e, self.ready = 0, 0.9, None, False
 
     def score(self):
         n = self.n
@@ -658,7 +658,7 @@ class Frontier:
     @torch.no_grad()
     def refresh(self, net, dev, ring=None, rng=None, span=30):
         if self.n:
-            e = torch.cat([net.gemb(torch.as_tensor(self.x[i:i + 512], device=dev)).float() for i in range(0, self.n, 512)])
+            e = torch.cat([net.gemb(torch.as_tensor(self.x[i:min(i + 512, self.n)], device=dev)).float() for i in range(0, self.n, 512)])
             self.e = torch.zeros(self.cap, e.shape[1], device=dev)
             self.e[:self.n] = F.normalize(e, dim=-1)
         if ring is not None and rng is not None and ring.t - ring.lo() > 8 * span:
@@ -668,7 +668,7 @@ class Frontier:
             if ok.sum() >= 64:
                 e1 = F.normalize(net.gemb(torch.as_tensor(ring.x[r[ok] % ring.c, b[ok]], device=dev)).float(), dim=-1)
                 e2 = F.normalize(net.gemb(torch.as_tensor(ring.x[(r[ok] + span) % ring.c, b[ok]], device=dev)).float(), dim=-1)
-                self.delta = float((e1 * e2).sum(-1).median())
+                self.delta, self.ready = float((e1 * e2).sum(-1).median()), True
 
     def save(self, path):
         n = self.n
@@ -680,7 +680,7 @@ class Frontier:
             n = min(len(z["prog"]), self.cap)
             for k in ("x", "prog", "star", "visits", "tries", "hits", "born"):
                 getattr(self, k)[:n] = z[k][:n]
-            self.n, self.delta = n, float(z["delta"])
+            self.n, self.delta, self.ready = n, float(z["delta"]), True
 
 
 def hands(pad, on, combos, rng, eps_on=None):

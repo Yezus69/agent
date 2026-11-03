@@ -455,3 +455,11 @@ def test_surgery_reads_the_value_even_when_one_batch_holds_no_pay(tmp_path, monk
     monkeypatch.setattr(su, "windows_at", lambda ring, rng, B, T, bodies=None, margin=64: (np.full(B, next(starts)), np.zeros(B, int)))
     hd = su.heads(net, th, saved, np.random.default_rng(0), "cpu", 16, 64, 2)
     assert hd["value_corr"] is not None and np.isfinite(hd["value_corr"]), hd["value_corr"]
+
+
+def test_frontier_refresh_reads_only_the_moments_it_holds():
+    from couch.agent.one import Frontier
+    fr = Frontier(cap=600)
+    fr.n = 441
+    fr.refresh(small(), "cpu")
+    assert fr.e.shape[0] == 600 and torch.allclose(fr.e[:441].norm(dim=-1), torch.ones(441)) and float(fr.e[441:].abs().sum()) == 0 and not fr.ready
