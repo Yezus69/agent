@@ -856,7 +856,7 @@ def play(a):
     front.refresh(net, dev)
     goal, t_goal, prac, t_anc = np.full(n, -1), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int)
     anchor, level, phis = np.zeros(n, bool), np.full(n, np.inf), np.zeros(n)
-    steps = [[] for _ in range(n)]
+    seqs = [[] for _ in range(n)]
     gx = np.zeros((n, *ring.x.shape[2:]), np.int8)
     gvec = torch.zeros(n, net.d, device=dev)
     mgoal = None
@@ -979,10 +979,10 @@ def play(a):
                 combos = [q for qs in thinker.combos[-32:] for q in qs if q] if thinker is not None else []
                 hand = due & ~toward & (rng.random(n) < a.hands) if combos else np.zeros(n, bool)
                 for i in np.flatnonzero(toward | np.asarray(first, bool)):
-                    steps[i] = []
+                    seqs[i] = []
                 eps = due & (rng.random(n) < a.eps)
-                hand |= due & np.array([len(q) > 0 for q in steps])
-                hp = hands(hp, hand, combos, rng, eps, steps)
+                hand |= due & np.array([len(q) > 0 for q in seqs])
+                hp = hands(hp, hand, combos, rng, eps, seqs)
                 kind[hand], kind[eps] = 3, 4
                 acc["hands"] += int(hand.sum())
                 acc["eps"] += int(eps.sum())
