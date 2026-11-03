@@ -857,7 +857,7 @@ def play(a):
     stop_t = (lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60))
     prev_pad, prev_h = np.tile(NOPAD, (n, 1)), np.zeros(n, bool)
     frames = env.step(pads(prev_pad, n))
-    t_wall = t_log = t_load = time.time()
+    t_wall = t_log = t_load = t_front = time.time()
     m_pub = 0
     acc = {"death": 0, "coin": 0, "star": 0, "pain": 0, "late": 0, "ticks": 0, "press": np.zeros(NB), "stick": np.zeros(STICK), "held": 0, "plans": 0, "spread": 0.0,
            "best_gap": 0.0, "w_max": 0.0, "v": 0.0, "stuck": 0, "ignored": 0, "goals": 0, "reached": 0, "ret_timeout": 0, "ret_plans": 0, "hands": 0, "eps": 0}
@@ -1003,6 +1003,9 @@ def play(a):
                 with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
                     front.refresh(net, dev, ring, rng)
                     gvec = norm(net.gemb(torch.as_tensor(gx, device=dev)).float(), dim=-1)
+                if learn and time.time() - t_front >= 600:
+                    front.save(run / "frontier.npz")
+                    t_front = time.time()
                 t_load = time.time()
             if time.time() - t_log >= a.log_every:
                 now = time.time()

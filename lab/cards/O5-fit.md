@@ -17,6 +17,6 @@ command: |
   ~/venvs/gpu/bin/python scripts/one.py fit --run $LAB_RUN/fit --init /home/yezus/agent/runs/core/baselines/o3_learn.pt --minutes 30 --lr 1e-4 --warm 500 --device cuda:0 --replays $R3/learn/learner_replay.npz $R3/control/learner_replay.npz $R3/learn/reserve.npz --pp - - - --held 32 > $LAB_RUN/fit.log 2>&1
 ---
 
-Session 2 of 11-02, the owner (22:55): "complete the system in a way that given infinite compute ... it WILL get ... ALL star". The
+Session 2 of 11-02, the owner (11-02 night): "complete the system in a way that given infinite compute ... it WILL get ... ALL star". The
 goal heads start untrained; this warm start lets the live system return to its frontier from its first minute instead of spending
 the first live half hour learning to. Training on the agent's own replays, not a comparison.
