@@ -938,6 +938,7 @@ def play(a):
             for i in np.flatnonzero(arrive):
                 gx[i], gvec[i] = tok_np[i], e_now[i]
             anchor[arrive], t_anc[arrive], near[arrive] = True, t, True
+            near |= anchor & (phis >= level)
             prac[anchor & near] += 1
             late = (goal >= 0) & ~anchor & (t - t_goal >= 10 * a.return_max)
             acc["ret_timeout"] += int(late.sum())
