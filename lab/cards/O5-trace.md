@@ -16,7 +16,7 @@ command: |
   F=/home/yezus/agent/runs/lab/O5-fit/20261102-231929/fit/net.pt
   S=/home/yezus/agent/runs/core/saves
   T3=/home/yezus/agent/runs/lab/O3-run/20261102-160902/learn
-  ~/venvs/gpu/bin/python scripts/one.py --run $LAB_RUN/learn --envs 32 --minutes 20 --ckpt $F --restart-every 20 --keep-min 10 --device cuda:2 --gpus 2 --learn-device cuda:1 --seed 451 --saves $S/learn --reserve-from $T3/reserve.npz --bar-from $T3/judge.jsonl --judge-rubric-dir $T3/rubrics > $LAB_RUN/learn.log 2>&1
+  ~/venvs/gpu/bin/python scripts/one.py --run $LAB_RUN/learn --envs 32 --minutes 20 --ckpt $F --restart-every 20 --keep-min 10 --device cuda:2 --gpus 2 --learn-device cuda:1 --seed 451 --archive 1 --saves $S/learn --reserve-from $T3/reserve.npz --bar-from $T3/judge.jsonl --judge-rubric-dir $T3/rubrics > $LAB_RUN/learn.log 2>&1
   ~/venvs/gpu/bin/python scripts/one_surgery.py $LAB_RUN/learn --device cuda:1 --out $LAB_RUN/surgery_learn.json > $LAB_RUN/surgery_learn.log 2>&1
   ~/venvs/gpu/bin/python scripts/post_read.py $LAB_RUN/learn > $LAB_RUN/post_read.json 2>&1
 ---
