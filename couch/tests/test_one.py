@@ -136,7 +136,7 @@ def test_one_update_reaches_every_part_of_the_network():
     loss, st = train_loss(net, th, bt, P=8, w={}, S=4, KD=4)
     loss.backward()
     for name, part in [("enc", net.enc), ("blocks", net.blocks), ("dyn", net.dyn), ("dec", net.dec), ("pi", net.pi), ("v", net.v), ("rew", net.rew), ("dead", net.dead),
-                       ("pain", net.pain), ("prog", net.prog), ("sense", net.sense)]:
+                       ("pain", net.pain), ("prog", net.prog), ("sense", net.sense), ("gn", net.gn), ("goal", net.goal)]:
         g = sum(float(p.grad.abs().sum()) for p in part.parameters() if p.grad is not None)
         assert g > 0, name
     assert st["prog_pairs"] > 0 and np.isfinite(float(loss))
@@ -321,20 +321,71 @@ def test_model_surgery_reads_every_part_of_a_saved_run(tmp_path):
     assert "random" in cr and any(k.startswith("before_") for k in cr)
 
 
-def test_terra_buttons_are_proposals_the_planner_keeps_only_when_imagined_outcomes_favour_them():
+def test_an_indifferent_return_search_teaches_exactly_its_goal_policy():
     net, th = small(), TwoHot()
-    for m in (net.v, net.rew):
-        torch.nn.init.zeros_(m[-1].weight)
-        torch.nn.init.zeros_(m[-1].bias)
     torch.nn.init.zeros_(net.dead[-1].weight)
-    boost = torch.zeros(2, NA)
-    boost[:, 25] = 3.0
+    torch.nn.init.zeros_(net.goal[-1].weight)
     with torch.no_grad():
         h = net(*seq(4))[:, -1]
-        p0 = torch.sigmoid(net.pi(h).float()[:, 25])
-        _, tgt, _ = plan(net, th, h, n=4096, k=2, boost=boost, gen=torch.Generator().manual_seed(0))
-    pa = 0.98 * p0 + 0.01
-    assert torch.allclose(tgt[:, 25], pa, atol=0.04), (tgt[:, 25], pa)
+        g = net.gemb(seq(1, seed=3)[0][:, 0])
+        _, tgt, st = plan(net, th, h, n=64, k=3, goal=g, gen=torch.Generator().manual_seed(0))
+        p = probs(net.gout(h, g)[..., :NA])
+    assert st["w_max"] < 0.02 and float((tgt - p).abs().max()) < 1e-5, (tgt - p).abs().max()
+
+
+def test_hindsight_goals_teach_reach_only_inside_the_goals_own_life_and_body():
+    torch.manual_seed(0)
+    net, th = Net("S", ctx=16), TwoHot()
+    n, T = 2, 41
+    ring = Ring(n * 64, n)
+    x, a, sc, f = seq(T, n)
+    for t in range(T):
+        ring.add(x[:, t].numpy(), a[:, t].numpy(), f[:, t].numpy(), np.ones(n, bool), np.zeros(n, bool), np.zeros(n, np.uint8), np.full(n, t // 20, np.int32), sc[:, t].numpy())
+    ring.jd[:] = True
+    bt = fetch(ring, np.zeros(n, int), np.arange(n), T - 1, "cpu", rng=np.random.default_rng(0))
+    bt["goff"][:] = 39
+    rows = {}
+    for life, tag in ((1, None), (0, None), (7, None), (1, 5)):
+        bt["glid"][:] = life
+        bt["gtg"][:] = torch.arange(n) if tag is None else tag
+        with torch.no_grad():
+            rows[(life, tag)] = train_loss(net, th, bt, P=8, w={}, S=4, KD=4)[1]["goal_rows"]
+    assert rows[(1, None)] == 19 / 32 and rows[(0, None)] == 12 / 32 and rows[(7, None)] == 0 and rows[(1, 5)] == 0, rows
+
+
+def test_frontier_keeps_every_new_place_and_the_best_moment_of_each():
+    from couch.agent.one import Frontier
+    fr = Frontier(cap=3)
+    e, x = torch.eye(4), np.zeros((1, 15, 20, 64), np.int8)
+    for k, (j, prog, star) in enumerate([(0, 1.0, 0), (0, 2.0, 0), (0, 0.5, 0)]):
+        fr.see(e[[j]], x + k, np.array([prog]), np.array([star]), k)
+    assert fr.n == 1 and fr.prog[0] == 2.0 and fr.x[0, 0, 0, 0] == 1 and fr.visits[0] == 3
+    fr.see(e[[1]], x, np.array([0.0]), np.array([1]), 3)
+    fr.see(e[[2]], x, np.array([-1.0]), np.array([0]), 4)
+    fr.see(e[[3]], x, np.array([-2.0]), np.array([0]), 5)
+    assert fr.n == 3 and sorted(fr.prog[:3].tolist()) == [-2.0, 0.0, 2.0] and fr.star[:3].max() == 1
+
+
+def test_frontier_choice_can_reach_every_moment_and_leans_to_the_furthest():
+    from couch.agent.one import Frontier
+    fr = Frontier(cap=64)
+    fr.n = 50
+    fr.prog[:50] = np.arange(50)
+    rng = np.random.default_rng(0)
+    picks = np.bincount([fr.pick(rng) for _ in range(20000)], minlength=50)
+    assert (picks > 0).all() and picks.argmax() == 49, picks
+
+
+def test_hands_press_terra_buttons_and_random_pads_leave_no_move_out():
+    from couch.agent.one import NB, STICK, hands
+    pad = np.zeros((4, 1 + NB), np.uint8)
+    rng = np.random.default_rng(0)
+    out = hands(pad, np.array([True, False, True, False]), [0b101], rng)
+    assert out[[0, 2], 1:].tolist() == [[1, 0, 1, 0, 0, 0, 0]] * 2 and not out[[1, 3]].any()
+    seen = set()
+    for _ in range(400):
+        seen |= set(hands(pad, np.zeros(4, bool), [], rng, np.ones(4, bool))[:, 0].tolist())
+    assert seen == set(range(STICK))
 
 
 def test_an_offline_fit_reads_a_live_replays_own_judged_lit_rating_and_pain_rows(tmp_path):

@@ -55,6 +55,9 @@ class Frozen:
         self.rt = np.asarray(z["rt"]) if live else np.full((self.c, self.n), np.nan, np.float16)
         self.pp = np.asarray(z["pp"]) if live else np.load(pp) if pp else np.zeros((self.c, self.n, NA), np.float16)
         self.tg = np.asarray(z["tg"]) if live else np.tile(np.arange(self.n, dtype=np.int16), (self.c, 1))
+        if not live:
+            order = (self.t + np.arange(self.c)) % self.c
+            self.lid[order] = np.cumsum(self.f[order], 0).astype(np.int32)
         if live:
             self.jd = np.asarray(z["jd"])
         else:
@@ -110,7 +113,7 @@ def prefetcher(rings, weights, seed, B, T, bodies, dev, depth=3):
         while True:
             i = rng.choice(len(rings), p=weights)
             s, b = windows(rings[i], rng, B, T, bodies=bodies[bodies < rings[i].n])
-            q.put(fetch(rings[i], s, b, T, "cpu"))
+            q.put(fetch(rings[i], s, b, T, "cpu", rng=rng))
 
     for k in range(2):
         threading.Thread(target=work, args=(k,), daemon=True).start()
@@ -129,10 +132,10 @@ def fit(a):
     weights /= weights.sum()
     train_bodies = np.arange(a.held)
     torch.manual_seed(a.seed)
-    net = Net(a.size, ctx=a.ctx).to(dev).to(memory_format=torch.channels_last)
+    net = (load_net(a.init, dev)[0].train() if a.init else Net(a.size, ctx=a.ctx).to(dev)).to(memory_format=torch.channels_last)
     th = TwoHot().to(dev)
     opt = torch.optim.AdamW(net.parameters(), lr=a.lr, betas=(0.9, 0.95), weight_decay=0.01, eps=1e-6)
-    w = {"rec": 1.0, "cons": 1.0, "dec": 1.0, "v": 1.0, "rew": 1.0, "dead": 1.0, "pain": 1.0, "prog": 1.0, "imag": 1.0, "kl": a.kl}
+    w = {"rec": 1.0, "cons": 1.0, "dec": 1.0, "v": 1.0, "rew": 1.0, "dead": 1.0, "pain": 1.0, "prog": 1.0, "imag": 1.0, "kl": a.kl, "goal": 1.0, "gpi": 1.0}
     nparam = sum(p.numel() for p in net.parameters())
     json.dump(vars(a) | {"params": nparam}, open(run / "config.json", "w"), indent=1)
     batches = prefetcher(rings, weights, a.seed, a.bs, a.P + a.T, train_bodies, dev)
@@ -172,7 +175,9 @@ def load_net(path, dev):
         return net.eval(), {"kind": "one", "cfg": net.cfg, "net": net.state_dict(), "updates": 0}
     s = torch.load(path, map_location=dev, weights_only=False)
     net = Net(s["cfg"]["size"], ctx=s["cfg"]["ctx"]).to(dev)
-    net.load_state_dict(s["net"])
+    missing, extra = net.load_state_dict(s["net"], strict=False)
+    if extra or any(not k.startswith(("goal.", "gn.")) for k in missing):
+        raise SystemExit(f"{path} does not fit the one network: missing {missing}, unexpected {extra}")
     return net.eval(), s
 
 
@@ -708,14 +713,15 @@ def learner(cfg, arrays, rarrays=None):
     net.train()
     th = TwoHot().to(dev)
     opt = torch.optim.AdamW(net.parameters(), lr=a.lr, betas=(0.9, 0.95), weight_decay=0.01, eps=1e-6)
-    if s.get("opt") and s.get("kind") == "one" and s.get("live"):
+    if s.get("opt") and s.get("kind") == "one" and s.get("live") and len(s["opt"]["param_groups"][0]["params"]) == len(list(net.parameters())):
         opt.load_state_dict(s["opt"])
         for g in opt.param_groups:
             g["lr"] = a.lr
     updates = int(s.get("updates", 0))
     u0, rows0 = updates, ring.t
     rng = np.random.default_rng([a.seed, 13])
-    w = {"rec": 1.0, "cons": 1.0, "dec": 1.0, "v": 1.0, "rew": 1.0, "dead": 1.0, "pain": 1.0, "prog": a.prog_w, "imag": 1.0, "awr": a.awr, "kl": a.kl, "sig": a.sig, "beta": a.beta}
+    w = {"rec": 1.0, "cons": 1.0, "dec": 1.0, "v": 1.0, "rew": 1.0, "dead": 1.0, "pain": 1.0, "prog": a.prog_w, "imag": 1.0, "awr": a.awr, "kl": a.kl, "sig": a.sig, "beta": a.beta,
+         "goal": 1.0, "gpi": 1.0}
     save = lambda path, full=False: publish({"kind": "one", "live": True, "cfg": net.cfg, "net": net.state_dict(), "updates": updates} | ({"opt": opt.state_dict()} if full else {}), path)
     save(run / "pub.pt")
     save(run / f"ckpt_u{updates}.pt")
@@ -732,10 +738,10 @@ def learner(cfg, arrays, rarrays=None):
         if sb is None:
             time.sleep(1.0)
             continue
-        bt = fetch(ring, *sb, T, dev)
+        bt = fetch(ring, *sb, T, dev, rng=rng)
         rb = res_windows(res, rng, n_res, T) if n_res and res.meta[2] >= 4 else None
         if rb is not None:
-            bt2 = fetch(res, *rb, T, dev, vm=0.0)
+            bt2 = fetch(res, *rb, T, dev, vm=0.0, rng=rng)
             bt = {k: torch.cat([bt[k], bt2[k]]) for k in bt}
         with torch.autocast("cuda", torch.bfloat16):
             loss, st = train_loss(net, th, bt, a.P, w, S=a.S, KD=a.KD, pi_on=updates - u0 >= a.pi_warm)
@@ -787,7 +793,8 @@ def rebuild(net, cache, ring, dev, group=4):
 
 
 def play(a):
-    from couch.agent.one import Cache, Health, Pain, Ring, plan, probs, sample, step
+    from couch.agent.one import Cache, Frontier, Health, Pain, Ring, hands, plan, probs, sample, step
+    norm = torch.nn.functional.normalize
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     run = Path(a.run)
     run.mkdir(parents=True, exist_ok=True)
@@ -835,6 +842,14 @@ def play(a):
         thinker = Thinker(a, run, ring, lives, s2, game_config("sm64")["brief"], counters.held if counters is not None else (lambda i: 0))
         thinker.res = reserve
     cache = Cache(net, n, dev)
+    front = Frontier(a.front_cap)
+    if a.frontier_from:
+        front.load(a.frontier_from)
+    front.refresh(net, dev)
+    goal, phase, t_phase = np.full(n, -1), np.ones(n, int), np.zeros(n, int)
+    gx = np.zeros((n, *ring.x.shape[2:]), np.int8)
+    gvec = torch.zeros(n, net.d, device=dev)
+    mgoal = None
     mode = plan_mask(a.plan, n)
     since = np.full(n, CHUNK)
     blind = np.zeros(n, int)
@@ -845,7 +860,7 @@ def play(a):
     t_wall = t_log = t_load = time.time()
     m_pub = 0
     acc = {"death": 0, "coin": 0, "star": 0, "pain": 0, "late": 0, "ticks": 0, "press": np.zeros(NB), "stick": np.zeros(STICK), "held": 0, "plans": 0, "spread": 0.0,
-           "best_gap": 0.0, "w_max": 0.0, "v": 0.0, "stuck": 0, "ignored": 0}
+           "best_gap": 0.0, "w_max": 0.0, "v": 0.0, "stuck": 0, "ignored": 0, "goals": 0, "reached": 0, "ret_timeout": 0, "ret_plans": 0, "hands": 0, "eps": 0}
     mrun = None
     pain_w = a.death_cost / 8.0
 
@@ -898,11 +913,29 @@ def play(a):
                 h = step(net, cache, tok.to(torch.int8), torch.as_tensor(prev_pad, device=dev), torch.as_tensor(sc, device=dev), torch.as_tensor(first, device=dev))
                 lg = net.pi(h).float()
                 vt = net.values(h, th).min(-1).values.float()
+                e_now = norm(net.gemb(tok.to(torch.int8)).float(), dim=-1)
+                phi = net.prog(h).float()[:, 0]
             vt_np = vt.cpu().numpy()
-            boost = None
-            if thinker is not None and a.explore > 0 and thinker.bias().any():
-                boost = torch.zeros(n, NA, device=dev)
-                boost[:, STICK:] = torch.as_tensor(thinker.bias(), device=dev).float() * a.explore
+            lit_now = ~np.asarray(dark, bool)
+            if t % 10 == 0 and lit_now.any():
+                li = np.flatnonzero(lit_now)
+                front.see(e_now[li], tok_np[li], phi.cpu().numpy()[li], (np.asarray(counters.star_ref) if counters is not None else np.zeros(n))[li], t)
+            late = (phase == 0) & (t - t_phase >= 10 * a.return_max)
+            phase[late], t_phase[late] = 1, t
+            acc["ret_timeout"] += int(late.sum())
+            for i in np.flatnonzero(np.asarray(first, bool) | ((phase == 1) & (t - t_phase >= 10 * a.practise))):
+                g = front.pick(rng) if mode[i] else -1
+                goal[i], phase[i], t_phase[i] = g, int(g < 0), t
+                if g >= 0:
+                    front.tries[g] += 1
+                    gx[i], gvec[i] = front.x[g], front.e[g]
+                    acc["goals"] += 1
+            ret = np.flatnonzero(phase == 0)
+            if len(ret):
+                got = ret[((e_now[ret] * gvec[ret]).sum(-1) >= front.delta).cpu().numpy()]
+                phase[got], t_phase[got] = 1, t
+                np.add.at(front.hits, goal[got], 1)
+                acc["reached"] += len(got)
             hp, held = prev_pad.copy(), np.ones(n, bool)
             pp = np.zeros((n, NA), np.float16)
             fresh = ~mode & (rng.random(n) >= a.stick)
@@ -912,16 +945,29 @@ def play(a):
                 pp[fresh] = probs(lg).cpu().numpy()[fresh].astype(np.float16)
             due = mode & (since >= CHUNK)
             if due.any():
-                idx = torch.as_tensor(np.flatnonzero(due), device=dev)
-                with torch.autocast("cuda", torch.bfloat16):
-                    pad_p, tgt, pst = plan(net, th, h[idx], n=a.cands, k=a.horizon, kappa=a.kappa, m=mrun, boost=None if boost is None else boost[idx], gen=gen)
-                mrun = pst["m"] if mrun is None else 0.99 * mrun + 0.01 * pst["m"]
-                hp[due], held[due] = pad_p.cpu().numpy(), False
-                pp[due] = tgt.float().cpu().numpy().astype(np.float16)
+                for grp, toward in ((due & (phase == 1), False), (due & (phase == 0), True)):
+                    if not grp.any():
+                        continue
+                    idx = torch.as_tensor(np.flatnonzero(grp), device=dev)
+                    with torch.autocast("cuda", torch.bfloat16):
+                        pad_p, tgt, pst = plan(net, th, h[idx], n=a.cands, k=a.horizon, kappa=a.kappa, m=mgoal if toward else mrun, goal=gvec[idx] if toward else None, gen=gen)
+                    hp[grp], held[grp] = pad_p.cpu().numpy(), False
+                    if toward:
+                        mgoal = pst["m"] if mgoal is None else 0.99 * mgoal + 0.01 * pst["m"]
+                        acc["ret_plans"] += int(grp.sum())
+                        continue
+                    mrun = pst["m"] if mrun is None else 0.99 * mrun + 0.01 * pst["m"]
+                    pp[grp] = tgt.float().cpu().numpy().astype(np.float16)
+                    acc["plans"] += int(grp.sum())
+                    for key in ("spread", "best_gap", "w_max"):
+                        acc[key] += pst[key] * int(grp.sum())
+                combos = [m for ms in thinker.combos[-32:] for m in ms if m] if thinker is not None else []
+                hand = due & (phase == 1) & (rng.random(n) < a.hands) if combos else np.zeros(n, bool)
+                eps = due & (rng.random(n) < a.eps)
+                hp = hands(hp, hand, combos, rng, eps)
+                acc["hands"] += int(hand.sum())
+                acc["eps"] += int(eps.sum())
                 since[due] = 0
-                acc["plans"] += int(due.sum())
-                for key in ("spread", "best_gap", "w_max"):
-                    acc[key] += pst[key] * int(due.sum())
             since += 1
             if learn:
                 ring.pp[row % ring.c] = pp
@@ -947,12 +993,16 @@ def play(a):
             for p in procs:
                 if not p.is_alive():
                     raise RuntimeError(f"the learner exited with code {p.exitcode}")
-            if learn and time.time() - t_load >= a.pub_every and (run / "pub.pt").exists():
-                mt = (run / "pub.pt").stat().st_mtime_ns
-                if mt != m_pub:
-                    net.load_state_dict(torch.load(run / "pub.pt", map_location=dev, weights_only=False)["net"])
-                    cache = rebuild(net, cache, ring, dev)
-                    m_pub = mt
+            if time.time() - t_load >= a.pub_every:
+                if learn and (run / "pub.pt").exists():
+                    mt = (run / "pub.pt").stat().st_mtime_ns
+                    if mt != m_pub:
+                        net.load_state_dict(torch.load(run / "pub.pt", map_location=dev, weights_only=False)["net"])
+                        cache = rebuild(net, cache, ring, dev)
+                        m_pub = mt
+                with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
+                    front.refresh(net, dev, ring, rng)
+                    gvec = norm(net.gemb(torch.as_tensor(gx, device=dev)).float(), dim=-1)
                 t_load = time.time()
             if time.time() - t_log >= a.log_every:
                 now = time.time()
@@ -964,6 +1014,9 @@ def play(a):
                         "stick_entropy": round(float(-(pr[pr > 0] * np.log(pr[pr > 0])).sum()), 3), "v": round(acc["v"] / steps, 4), "plans": acc["plans"],
                         "plan_spread": round(acc["spread"] / max(acc["plans"], 1), 4), "plan_best_gap": round(acc["best_gap"] / max(acc["plans"], 1), 4),
                         "plan_w_max": round(acc["w_max"] / max(acc["plans"], 1), 4), "plan_m": None if mrun is None else round(mrun, 5), "lives": np.asarray(lives_seen).tolist()}
+                rowl["front"] = {"n": front.n, "delta": round(front.delta, 4), "goals": acc["goals"], "reached": acc["reached"], "ret_timeout": acc["ret_timeout"],
+                                 "returning": int((phase == 0).sum()), "ret_plans": acc["ret_plans"], "hands": acc["hands"], "eps": acc["eps"],
+                                 "top_prog": round(float(front.prog[:front.n].max()), 3) if front.n else None, "top_star": int(front.star[:front.n].max()) if front.n else 0}
                 if thinker is not None:
                     rowl["thinker"] = dict(thinker.stats) | {"s2": s2.stats(), "bar": thinker.tbar.value(), "queue": len(thinker.queue),
                                                              "buttons": [BUTTONS[j] for j in np.flatnonzero(thinker.bias())]}
@@ -986,6 +1039,7 @@ def play(a):
         env.close()
         for p in procs:
             p.join(900)
+        front.save(run / "frontier.npz")
         if learn:
             ring.save(run / "learner_replay.npz")
         if reserve is not None:
@@ -1037,11 +1091,16 @@ def play_args(argv):
     ap.add_argument("--sig", type=float, default=0.5)
     ap.add_argument("--beta", type=float, default=1.0)
     ap.add_argument("--prog-w", type=float, default=1.0)
-    ap.add_argument("--death-cost", type=float, default=0.1)
+    ap.add_argument("--death-cost", type=float, default=0.0, help="a death ends the life and its pay; no extra charge (going for a new star dies more)")
     ap.add_argument("--coin-pay", type=float, default=0.1)
     ap.add_argument("--star-pay", type=float, default=50.0)
     ap.add_argument("--min-life", type=float, default=20.0)
-    ap.add_argument("--explore", type=float, default=1.5)
+    ap.add_argument("--hands", type=float, default=0.25, help="share of practice decisions on which Terra's named buttons are pressed")
+    ap.add_argument("--eps", type=float, default=0.02, help="share of decisions that press a random pad, so no move is ever ruled out")
+    ap.add_argument("--practise", type=float, default=60.0, help="seconds of practice after reaching a frontier moment, then the next goal")
+    ap.add_argument("--return-max", type=float, default=180.0, help="seconds allowed to get back to a frontier moment before practising where the body is")
+    ap.add_argument("--front-cap", type=int, default=4096)
+    ap.add_argument("--frontier-from", default="")
     ap.add_argument("--judge-every", type=float, default=120.0)
     ap.add_argument("--judge-review", type=int, default=24)
     ap.add_argument("--judge-frames", type=int, default=96)
@@ -1085,6 +1144,7 @@ def main():
         p.add_argument("--warm", type=int, default=1000)
         p.add_argument("--kl", type=float, default=1.0)
         p.add_argument("--keep-min", type=float, default=15.0)
+        p.add_argument("--init", default="", help="continue a trained one network (its new parts start fresh)")
     e = sub.add_parser("eval", help="held-out gates: executed vs shuffled pads by horizon, prediction vs persistence, deaths, value, the parent's choices")
     e.add_argument("--ckpt", required=True)
     e.add_argument("--out", required=True)

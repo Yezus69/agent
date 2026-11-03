@@ -11,7 +11,11 @@ CHUNK = 3
 GAMMA = 0.997
 BINS = 255
 CUT = 30.0
-SIZES = {"S": dict(d=384, layers=6, heads=6, dyn=1024), "M": dict(d=768, layers=12, heads=12, dyn=2048), "L": dict(d=1024, layers=16, heads=16, dyn=3072)}
+GEDGE = torch.tensor([0, 1, 2, 3, 4, 6, 8, 11, 16, 22, 32, 45, 64, 90, 128, 181, 256, 362, 512, 724, 1024], dtype=torch.float32)
+NG = len(GEDGE)
+GGAMMA = 0.98
+GFAR = 2700
+SIZES ={"S": dict(d=384, layers=6, heads=6, dyn=1024), "M": dict(d=768, layers=12, heads=12, dyn=2048), "L": dict(d=1024, layers=16, heads=16, dyn=3072)}
 
 
 def tok(x):
@@ -50,6 +54,16 @@ def kl_probs(pp, logits):
     b0 = pp[..., STICK:].float().clamp(1e-6, 1 - 1e-6)
     p1, b1 = policy(logits)
     return (p0 * (p0.log() - p1.log())).sum(-1) + (b0 * (b0.log() - b1.log()) + (1 - b0) * ((1 - b0).log() - (1 - b1).log())).sum(-1)
+
+
+def gbin(dchunks):
+    return torch.bucketize(dchunks.float().clamp(min=0), GEDGE[1:].to(dchunks.device), right=True).clamp(max=NG - 1)
+
+
+def reach(glogits):
+    p = glogits.float().softmax(-1)
+    mid = (GEDGE[:-1] + GEDGE[1:]).to(p.device) / 2
+    return (p[..., :-1] * GGAMMA ** mid).sum(-1)
 
 
 def symlog(x):
@@ -151,10 +165,19 @@ class Net(nn.Module):
         self.dyn, self.dec = Dyn(d, c["dyn"]), Dec(d)
         mlp = lambda o, w=512: nn.Sequential(nn.Linear(d, w), nn.GELU(), nn.Linear(w, o))
         self.pi, self.v, self.rew, self.dead, self.pain, self.prog, self.sense = mlp(NA), mlp(2 * BINS), mlp(BINS), mlp(1), mlp(1), mlp(1), mlp(NSC)
+        self.gn = nn.LayerNorm(d)
+        self.goal = nn.Sequential(nn.Linear(3 * d, 512), nn.GELU(), nn.Linear(512, 512), nn.GELU(), nn.Linear(512, NA + NG))
         for m in (self.v, self.rew):
             nn.init.zeros_(m[-1].weight)
             nn.init.zeros_(m[-1].bias)
         nn.init.constant_(self.dead[-1].bias, -6.0)
+
+    def gemb(self, x):
+        return self.enc(tok(x.reshape(-1, *GRID, K)).permute(0, 3, 1, 2).contiguous(memory_format=torch.channels_last))
+
+    def gout(self, h, g):
+        g = self.gn(g.to(h.dtype))
+        return self.goal(torch.cat([h, g, h * g], -1))
 
     def embed(self, x, a, sc, f):
         B, T = x.shape[:2]
@@ -230,40 +253,38 @@ def improved(lg, first, r, e):
 
 
 @torch.no_grad()
-def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, boost=None, gen=None):
+def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None):
     B = h.shape[0]
     hh = h.repeat_interleave(n, 0)
+    gg = None if goal is None else goal.repeat_interleave(n, 0)
     score = torch.zeros(B * n, device=h.device)
     alive = torch.ones(B * n, device=h.device)
-    disc, first, corr = 1.0, None, torch.zeros(B * n, device=h.device)
+    disc, first = 1.0, None
     for j in range(k):
-        lg = net.pi(hh).float()
+        lg = (net.pi(hh) if gg is None else net.gout(hh, gg)[..., :NA]).float()
         if j == 0:
             lg0 = lg.view(B, n, -1)[:, 0]
-        if j == 0 and boost is not None:
-            half = ((torch.arange(B * n, device=h.device) % n) < n // 2).float()[:, None]
-            lb = lg + boost.float().repeat_interleave(n, 0)
-            pad = sample(lg + (lb - lg) * half, gen)
-            lp, lq = logp(lg, pad), logp(lb, pad)
-            corr = lp - (torch.logaddexp(lp, lq) - np.log(2.0))
-        else:
-            pad = sample(lg, gen)
+        pad = sample(lg, gen)
         if j == 0:
             first = pad
         hh = net.dyn(hh, pad32(pad).unsqueeze(1).expand(-1, CHUNK, -1).to(hh.dtype))
-        score += disc * alive * th.mean(net.rew(hh))
+        if gg is None:
+            score += disc * alive * th.mean(net.rew(hh))
+        else:
+            score = torch.maximum(score, alive * GGAMMA ** (j + 1) * reach(net.gout(hh, gg)[..., NA:]))
         alive = alive * (1 - torch.sigmoid(net.dead(hh).float()[:, 0]))
         disc *= GAMMA ** CHUNK
-    v = net.values(hh, th).min(-1).values
-    score = (score + disc * alive * v).view(B, n)
+    if gg is None:
+        score = score + disc * alive * net.values(hh, th).min(-1).values
+    score = score.view(B, n)
     raw = score.std(-1)
     m = raw.median() if m is None else torch.as_tensor(float(m), device=h.device)
     f = (score - score.max(-1, keepdim=True).values) / (kappa * m.clamp(min=1e-8))
-    w = (f + corr.view(B, n)).softmax(-1)
+    w = f.softmax(-1)
     pick = torch.multinomial(w, 1, generator=gen)[:, 0]
     first = first.view(B, n, -1)
     pad = first[torch.arange(B, device=h.device), pick]
-    target = improved(lg0, first, corr.view(B, n).exp(), f.exp())
+    target = improved(lg0, first, torch.ones_like(f), f.exp())
     st = {"spread": float(raw.mean()), "m": float(raw.median()), "best_gap": float((score.max(-1).values - score.mean(-1)).mean()), "w_max": float(w.max(-1).values.mean())}
     return pad, target, st
 
@@ -373,13 +394,25 @@ def windows(ring, rng, B, T, bodies=None, margin=64, tries=8):
     return s, b
 
 
-def fetch(ring, s, b, T, dev, vm=1.0):
+def goals(ring, s, b, T, rng):
+    B = len(s)
+    u = rng.integers(T // 3 + 1, T + 1, B)
+    far = T + np.exp(rng.uniform(0.0, np.log(GFAR), B)).astype(np.int64)
+    off = np.where(rng.random(B) < 0.5, u, far)
+    off = np.where(s + off <= ring.t - 1, off, u)
+    g = (s + off) % ring.c
+    ns, nb = rng.integers(ring.lo(), ring.t, B) % ring.c, rng.integers(0, ring.n, B)
+    return {"gx": ring.x[g, b], "goff": off, "glid": ring.lid[g, b], "gtg": ring.tg[g, b], "nx": ring.x[ns, nb]}
+
+
+def fetch(ring, s, b, T, dev, vm=1.0, rng=None):
     rows = (s[:, None] + np.arange(T + 1)) % ring.c
     bb = b[:, None]
     g = lambda k: torch.as_tensor(getattr(ring, k)[rows, bb])
-    out = {k: g(k).to(dev, non_blocking=True) for k in ("x", "a", "r", "G", "pain", "f", "dead", "h", "lit", "lid", "sc", "pp", "rt", "jd")}
-    out["par"] = torch.as_tensor(getattr(ring, "tg", None)[s % ring.c, b].astype(np.int64) % 2 if hasattr(ring, "tg") else b % 2, device=dev)
+    out = {k: g(k).to(dev, non_blocking=True) for k in ("x", "a", "r", "G", "pain", "f", "dead", "h", "lit", "lid", "tg", "sc", "pp", "rt", "jd")}
+    out["par"] = torch.as_tensor(ring.tg[s % ring.c, b].astype(np.int64) % 2, device=dev)
     out["vm"] = torch.full((len(b),), float(vm), device=dev)
+    out |= {k: torch.as_tensor(np.ascontiguousarray(v)).to(dev, non_blocking=True) for k, v in goals(ring, s, b, T, rng or np.random.default_rng()).items()}
     return out
 
 
@@ -408,6 +441,11 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
     st = {}
     hm = h[:, P:]
     msk = pos[:, P:]
+    eg = None
+    if "gx" in bt:
+        eg, en = net.gemb(bt["gx"]), net.gemb(bt["nx"])
+        dt = bt["goff"][:, None].float() - torch.arange(T, device=dev)[None].float()
+        gok = (dt > 0) & (bt["lid"][:, :T] == bt["glid"][:, None]) & (bt["tg"][:, :T] == bt["gtg"][:, None]) & (pos > 0)
     n_rec = max(1, int(rec_frac * hm.shape[1]))
     ri = torch.randint(P, T, (B, n_rec), device=dev, generator=gen)
     hr = h[torch.arange(B, device=dev)[:, None], ri]
@@ -451,6 +489,10 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
         l_ih = l_ih + (th.loss(net.rew(hh), rew_t[bb, tgt]) * jm2).sum() / jm2.sum().clamp(min=1.0)
         l_ih = l_ih + (F.binary_cross_entropy_with_logits(net.dead(hh).float()[:, 0], dead_t[bb, tgt], reduction="none") * m).sum() / m.sum().clamp(min=1.0)
         l_ih = l_ih + ((net.sense(hh).float() - sc[bb, tgt].float()).pow(2).mean(-1) * m).sum() / m.sum().clamp(min=1.0)
+        if eg is not None:
+            oki = gok[bb, tgt].float()
+            ce = F.cross_entropy(net.gout(hh, eg[bb]).float()[:, NA:], gbin(dt[bb, tgt] / CHUNK), reduction="none")
+            l_ih = l_ih + (ce * oki).sum() / oki.sum().clamp(min=1.0)
         if k in (1, KD // 2, KD):
             sub = torch.randperm(len(bb), device=dev, generator=gen)[: max(1, len(bb) // 4)]
             l_dec = l_dec + (net.dec(hh[sub]).float() - tok(x[bb[sub], tgt[sub]])).pow(2).mean()
@@ -466,12 +508,25 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
     has_pp = (pp[:, P:].float().sum(-1) > 0.5).float() * fresh
     kl = kl_probs(pp[:, P:], lg)
     l_kl = (kl * has_pp).sum() / has_pp.sum().clamp(min=1.0)
+    l_goal = l_gpi = torch.zeros((), device=dev)
+    if eg is not None:
+        ok = gok[:, P:].float()
+        go = net.gout(hm, eg[:, None].expand(-1, hm.shape[1], -1))
+        ce = F.cross_entropy(go[..., NA:].float().reshape(-1, NG), gbin(dt[:, P:] / CHUNK).reshape(-1), reduction="none").view(B, -1)
+        ni = torch.randint(P, T, (B, 8), device=dev, generator=gen)
+        ng_ = net.gout(h[torch.arange(B, device=dev)[:, None], ni], en[:, None].expand(-1, 8, -1))[..., NA:].float()
+        l_goal = (ce * ok).sum() / ok.sum().clamp(min=1.0) + F.cross_entropy(ng_.reshape(-1, NG), torch.full((B * 8,), NG - 1, device=dev))
+        gm = ok * fresh
+        gl = net.gout(hd, eg.detach()[:, None].expand(-1, hm.shape[1], -1))[..., :NA]
+        l_gpi = -(logp(gl, act[:, P:]) * gm).sum() / gm.sum().clamp(min=1.0)
+        with torch.no_grad():
+            st |= {"goal_rows": float(ok.mean()), "reach_pos": float(reach(go[..., NA:])[ok > 0].mean()) if int(ok.sum()) else 0.0, "reach_neg": float(reach(ng_).mean())}
     loss = (w.get("rec", 1.0) * l_rec + w.get("cons", 1.0) * l_cons + w.get("dec", 1.0) * l_dec + w.get("v", 1.0) * l_v + w.get("rew", 1.0) * l_rew
             + w.get("dead", 1.0) * l_dead + w.get("pain", 1.0) * l_pain + w.get("prog", 1.0) * l_prog + w.get("imag", 1.0) * l_ih
-            + (w.get("awr", 1.0) * l_awr if pi_on else 0.0) + w.get("kl", 0.5) * l_kl)
+            + (w.get("awr", 1.0) * l_awr if pi_on else 0.0) + w.get("kl", 0.5) * l_kl + w.get("goal", 1.0) * l_goal + w.get("gpi", 1.0) * l_gpi)
     with torch.no_grad():
         st |= {"rec": float(l_rec), "cons": float(l_cons), "dec": float(l_dec), "v": float(l_v), "rew": float(l_rew), "dead": float(l_dead), "pain": float(l_pain),
-               "prog": float(l_prog), "imag": float(l_ih), "awr": float(l_awr), "kl": float(l_kl), "adv_sd": float(A[pm > 0].std()) if int((pm > 0).sum()) > 1 else 0.0,
+               "prog": float(l_prog), "imag": float(l_ih), "awr": float(l_awr), "kl": float(l_kl), "goal": float(l_goal), "gpi": float(l_gpi), "adv_sd": float(A[pm > 0].std()) if int((pm > 0).sum()) > 1 else 0.0,
                "wc_abs": float(wc.abs().sum() / pm.sum().clamp(min=1.0)), "judged": float(jm.mean()), "fresh": float(fresh.mean())}
     return loss, st
 
@@ -548,3 +603,93 @@ def res_windows(res, rng, B, T, tries=16):
         if len(out) >= B:
             break
     return (np.array(out[:B]), np.zeros(min(B, len(out)), int)) if len(out) >= B else None
+
+
+class Frontier:
+    def __init__(self, cap=4096, q=0.1, floor=0.05):
+        self.cap, self.q, self.floor = cap, q, floor
+        self.x = np.zeros((cap, *GRID, K), np.int8)
+        self.prog = np.zeros(cap, np.float32)
+        self.star = np.zeros(cap, np.int16)
+        self.visits, self.tries, self.hits, self.born = (np.zeros(cap, np.int64) for _ in range(4))
+        self.n, self.delta, self.e = 0, 0.9, None
+
+    def score(self):
+        n = self.n
+        key = self.star[:n].astype(np.float64) * 1e6 + self.prog[:n]
+        r = (np.argsort(np.argsort(key, kind="stable"), kind="stable") + 1) / n
+        return np.exp((r - 1.0) / self.q) * (1.0 + self.hits[:n]) / (1.0 + self.tries[:n]) / np.sqrt(1.0 + self.visits[:n])
+
+    def pick(self, rng):
+        if not self.n:
+            return -1
+        s = self.score()
+        p = (1.0 - self.floor) * s / s.sum() + self.floor / self.n
+        return int(rng.choice(self.n, p=p / p.sum()))
+
+    def evict(self):
+        s = self.score()
+        key = self.star[:self.n].astype(np.float64) * 1e6 + self.prog[:self.n]
+        s[key >= np.quantile(key, 1.0 - self.q)] = np.inf
+        return int(np.argmin(s))
+
+    @torch.no_grad()
+    def see(self, e, x, prog, star, t):
+        if self.e is None or self.e.shape[1] != e.shape[1]:
+            self.e = torch.zeros(self.cap, e.shape[1], device=e.device)
+        out = np.full(len(x), -1)
+        for i in range(len(x)):
+            if self.n:
+                s = self.e[:self.n] @ e[i].float()
+                j = int(s.argmax())
+                if float(s[j]) >= self.delta:
+                    self.visits[j] += 1
+                    if (int(star[i]), float(prog[i])) > (int(self.star[j]), float(self.prog[j])):
+                        self.x[j], self.prog[j], self.star[j], self.e[j] = x[i], prog[i], star[i], e[i].float()
+                    out[i] = j
+                    continue
+            j = self.n if self.n < self.cap else self.evict()
+            self.x[j], self.prog[j], self.star[j], self.e[j] = x[i], prog[i], star[i], e[i].float()
+            self.visits[j], self.tries[j], self.hits[j], self.born[j] = 1, 0, 0, t
+            self.n = max(self.n, j + 1)
+            out[i] = j
+        return out
+
+    @torch.no_grad()
+    def refresh(self, net, dev, ring=None, rng=None, span=30):
+        if self.n:
+            e = torch.cat([net.gemb(torch.as_tensor(self.x[i:i + 512], device=dev)).float() for i in range(0, self.n, 512)])
+            self.e = torch.zeros(self.cap, e.shape[1], device=dev)
+            self.e[:self.n] = F.normalize(e, dim=-1)
+        if ring is not None and rng is not None and ring.t - ring.lo() > 8 * span:
+            r = rng.integers(ring.lo(), ring.t - span, 512)
+            b = rng.integers(0, ring.n, 512)
+            ok = (ring.lid[r % ring.c, b] == ring.lid[(r + span) % ring.c, b]) & ring.lit[r % ring.c, b] & ring.lit[(r + span) % ring.c, b]
+            if ok.sum() >= 64:
+                e1 = F.normalize(net.gemb(torch.as_tensor(ring.x[r[ok] % ring.c, b[ok]], device=dev)).float(), dim=-1)
+                e2 = F.normalize(net.gemb(torch.as_tensor(ring.x[(r[ok] + span) % ring.c, b[ok]], device=dev)).float(), dim=-1)
+                self.delta = float((e1 * e2).sum(-1).median())
+
+    def save(self, path):
+        n = self.n
+        np.savez(path, x=self.x[:n], prog=self.prog[:n], star=self.star[:n], visits=self.visits[:n], tries=self.tries[:n], hits=self.hits[:n], born=self.born[:n],
+                 delta=self.delta)
+
+    def load(self, path):
+        with np.load(path) as z:
+            n = min(len(z["prog"]), self.cap)
+            for k in ("x", "prog", "star", "visits", "tries", "hits", "born"):
+                getattr(self, k)[:n] = z[k][:n]
+            self.n, self.delta = n, float(z["delta"])
+
+
+def hands(pad, on, combos, rng, eps_on=None):
+    out = pad.copy()
+    for i in np.flatnonzero(on):
+        if combos:
+            m = combos[int(rng.integers(len(combos)))]
+            out[i, 1:1 + NB] = [(m >> j) & 1 for j in range(NB)]
+    for i in np.flatnonzero(eps_on if eps_on is not None else np.zeros(len(pad), bool)):
+        out[i, 0] = rng.integers(STICK)
+        out[i, 1:1 + NB] = rng.random(NB) < 0.25
+    return out
