@@ -140,5 +140,11 @@
   "what": "one S (28M): frozen DINOv3 tokens, conv encoder, causal transformer over 25.6 s, 0.3-s chunk dynamics, heads; fitted 75 min on the agent's own L8/L9 replays copying L9's choices (O1-fit, 51,942 updates); the start of the first live one runs",
   "measured": "R349: held-out executed-vs-shuffled AUC 0.80/0.84/0.84 at 0.9/2.1/5.1 s, L9 stick agreement 0.74",
   "compliance": "own replays only (H3); L9 is the agent's own past network; no telemetry in inputs, labels or selection (H1)"
+ },
+ "o3_learn": {
+  "path": "runs/core/baselines/o3_learn.pt",
+  "sha256": "6cc1f8c1f6fe83a38a45ed28cff8518fc35f26d3e947a36f05e612244a074aeb",
+  "what": "O3-run's learn arm, final network (u110627): one S (28M) from one_o1_s after 4 live hours with Terra inside the run, half the bodies planning with the old fixed-floor search, the R356 fixes (deaths reach every head, median-centred outcome term); copy of runs/lab/O3-run/20261102-160902/learn/net.pt with its optimizer state",
+  "measured": "O3-run surgery (pooled value read): value-return correlation 0.19 -> 0.97, executed-vs-shuffled AUC 0.78/0.83/0.82 -> 0.83/0.88/0.91 at 0.9/2.1/5.1 s, decisions before Terra's pay +0.46/+0.43/+0.42 nats vs random +0.12; frozen reads in O3-run's verdict"
  }
 }
