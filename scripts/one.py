@@ -1012,7 +1012,7 @@ def play(a):
                         F = np.zeros((len(ids) * a.cands, a.horizon, MOVE), np.uint8)
                         spots = front.nearest(e_now[idx])
                         for r_, i in enumerate(ids):
-                            tm = front.moves.get(int(spots[r_])) or terra
+                            tm = front.advice(int(spots[r_]), e_now[i]) or terra
                             c = front.choose(int(spots[r_]), move_prior(tm, b_np[i], rng, k=a.horizon), ring, rng, a.puct)
                             codes.append(c)
                             F[r_ * a.cands:(r_ + 1) * a.cands] = schedules(c, a.cands, a.horizon, rng)

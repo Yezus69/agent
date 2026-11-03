@@ -678,6 +678,17 @@ class Frontier:
         top = np.flatnonzero(s >= s.max() - 1e-9)
         return ks[int(rng.choice(top))]
 
+    @torch.no_grad()
+    def advice(self, j, e):
+        if self.moves.get(j):
+            return self.moves[j]
+        ks = [k for k in self.moves if k < self.n and self.moves[k]]
+        if not ks:
+            return []
+        s = self.e[torch.as_tensor(ks, device=self.e.device)] @ e.float()
+        k = int(s.argmax())
+        return self.moves[ks[k]] if float(s[k]) >= self.wide else []
+
     def advise(self, j, codes, most=8):
         if 0 <= j < self.n and codes:
             old = self.moves.get(j, [])

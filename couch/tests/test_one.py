@@ -494,6 +494,17 @@ def test_a_try_is_filed_under_the_remembered_spot_nearest_to_where_it_starts():
     assert fr.n == 3 and fr.nearest(q).tolist() == [2, 0]
 
 
+def test_a_spot_without_advice_borrows_the_advice_of_the_nearest_advised_spot_in_its_travel_area_only():
+    from couch.agent.one import Frontier
+    fr = Frontier(cap=4)
+    e = torch.nn.functional.normalize(torch.tensor([[1.0, 0, 0], [0.9, 0.44, 0], [0, 0, 1.0]]), dim=-1)
+    for k in range(3):
+        fr.see(e[[k]], np.zeros((1, 15, 20, 64), np.int8), np.array([float(k)]), np.array([0]), k)
+    fr.wide = 0.8
+    fr.advise(0, [5])
+    assert fr.n == 3 and fr.advice(0, e[0]) == [5] and fr.advice(1, e[1]) == [5] and fr.advice(2, e[2]) == []
+
+
 def test_the_move_prior_keeps_every_one_press_move_possible_and_leans_to_terra():
     from couch.agent.one import BASIC, move_code, move_prior
     az = move_code([1, 4])
