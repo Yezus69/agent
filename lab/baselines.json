@@ -146,5 +146,10 @@
   "sha256": "6cc1f8c1f6fe83a38a45ed28cff8518fc35f26d3e947a36f05e612244a074aeb",
   "what": "O3-run's learn arm, final network (u110627): one S (28M) from one_o1_s after 4 live hours with Terra inside the run, half the bodies planning with the old fixed-floor search, the R356 fixes (deaths reach every head, median-centred outcome term); copy of runs/lab/O3-run/20261102-160902/learn/net.pt with its optimizer state",
   "measured": "O3-run surgery (pooled value read): value-return correlation 0.19 -> 0.97, executed-vs-shuffled AUC 0.78/0.83/0.82 -> 0.83/0.88/0.91 at 0.9/2.1/5.1 s, decisions before Terra's pay +0.46/+0.43/+0.42 nats vs random +0.12; frozen reads in O3-run's verdict"
+ },
+ "o5_start": {
+  "path": "runs/core/baselines/o5_start.pt",
+  "sha256": "c2dc0bdca0a879d505efc6101be981f91f9d98dc1eb853158c1eb4105b023ce7",
+  "what": "the complete system v4 (return and practice; goal heads, frontier memory, Terra's moves pressed) after O5-fit and three 20-min traces: O5-trace3's final network (u40914), from o3_learn; its frontier memory is runs/core/baselines/o5_start_frontier.npz (sha256 85639e4f84463e44...); copy of runs/lab/O5-trace3/20261103-003945/learn/net.pt"
  }
 }
