@@ -1,0 +1,101 @@
+import json
+import sys
+
+import numpy as np
+
+sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
+from ladder import POST
+from landings import telemetry
+
+GP, GP_LAND, AIR = 0x008008A9, 0x0080023C, 0x800
+R = sys.argv[1]
+D = telemetry(R)
+lv, pos, act, hp = D["level"], D["pos"], D["action"].astype(np.int64), D["health"].astype(np.int64)
+T, B = lv.shape
+course = lv == 9
+dp = np.where(course, np.hypot(pos[..., 0] - POST[0], pos[..., 2] - POST[1]), np.inf)
+y = pos[..., 1]
+air = (act & AIR) > 0
+
+
+def starts(m):
+    return m & ~np.r_[np.zeros((1, B), bool), m[:-1]]
+
+
+def runs(m, b):
+    x = np.r_[False, m[:, b], False].astype(np.int8)
+    d = np.diff(x)
+    return list(zip(np.where(d == 1)[0], np.where(d == -1)[0]))
+
+
+cbh = course.sum() / 36000
+out = {"ticks": int(T), "bodies": int(B), "course_body_h": round(float(cbh), 2)}
+band = {}
+edges = [0, 60, 150, 300, 600, 1000, 2000, 4000, 1e9]
+for lo, hi in zip(edges[:-1], edges[1:]):
+    band[f"{int(lo)}-{int(hi) if hi < 1e9 else 'far'}"] = round(float(((dp >= lo) & (dp < hi)).sum() / course.sum() * 100), 3)
+out["course_time_pct_by_distance_to_post"] = band
+gps = starts(act == GP) & course
+out["ground_pounds_in_course"] = int(gps.sum())
+out["ground_pounds_per_course_bh"] = round(float(gps.sum() / cbh), 2)
+out["ground_pounds_by_distance"] = {f"<{r}": int((gps & (dp < r)).sum()) for r in (60, 150, 300, 1000)}
+land = starts(act == GP_LAND)
+out["pound_landings_on_post"] = int((land & (dp < 60) & (y > 800)).sum())
+top = (dp < 60) & (y > 950)
+above_air = top & air
+out["stake_top"] = {"episodes": int(starts(top).sum()), "seconds": round(float(top.sum() / 10), 1), "seconds_airborne_above": round(float(above_air.sum() / 10), 1),
+                    "pound_starts_while_above": int((gps & top).sum())}
+dur, after = [], {"pound": 0, "jump_again_above": 0, "fell_or_walked_off": 0}
+for b in range(B):
+    for s, e in runs(top, b):
+        dur.append((e - s) / 10)
+        w = slice(s, min(T, e + 20))
+        if gps[w, b].any():
+            after["pound"] += 1
+        elif (above_air[e:min(T, e + 20), b]).any():
+            after["jump_again_above"] += 1
+        else:
+            after["fell_or_walked_off"] += 1
+out["stake_top"]["median_s"] = float(np.median(dur)) if dur else None
+out["stake_top"]["then"] = after
+hit = np.r_[np.zeros((1, B), bool), (hp[1:] < hp[:-1] - 128)] & course
+out["damage_hits_in_course"] = int(hit.sum())
+out["damage_hits_by_distance"] = {f"<{r}": int((hit & (dp < r)).sum()) for r in (150, 300, 600)}
+lives = [json.loads(l) for l in open(f"{R}/lives.jsonl")]
+deaths = [L for L in lives if L.get("why") == "death" and L["end"] <= T]
+dd = []
+for L in deaths:
+    b, s0, e0 = L["body"], max(0, L["start"]), L["end"]
+    c = np.where(course[s0:e0, b])[0]
+    dd.append(dp[s0 + c[-1], b] if len(c) and e0 - (s0 + c[-1]) <= 150 else -1.0)
+dd = np.array(dd)
+out["deaths"] = {"all": len(deaths), "outside_course": int((dd < 0).sum()), "course_lt300": int(((dd >= 0) & (dd < 300)).sum()),
+                 "course_300_1000": int(((dd >= 300) & (dd < 1000)).sum()), "course_1000_2000": int(((dd >= 1000) & (dd < 2000)).sum()), "course_ge2000": int((dd >= 2000).sum())}
+vis, visit_end = [], {"death_within_10s": 0, "left": 0}
+death_at = {(L["body"], L["end"]) for L in deaths}
+dend = {}
+for L in deaths:
+    dend.setdefault(L["body"], []).append(L["end"])
+for b in range(B):
+    ends = np.array(sorted(dend.get(b, [])))
+    for s, e in runs(dp < 300, b):
+        vis.append((e - s) / 10)
+        if len(ends) and ((ends >= s) & (ends <= e + 100)).any():
+            visit_end["death_within_10s"] += 1
+        else:
+            visit_end["left"] += 1
+out["visits_within_300"] = {"count": len(vis), "median_s": float(np.median(vis)) if vis else None, "p90_s": float(np.percentile(vis, 90)) if vis else None, "ended_by": visit_end}
+commute, reach = [], 0
+for L in lives:
+    b, s, e = L["body"], max(0, L["start"]), min(T, L["end"])
+    c = np.where(course[s:e, b])[0]
+    if not len(c):
+        continue
+    f = np.where(dp[s:e, b] < 300)[0]
+    if len(f):
+        reach += 1
+        commute.append((f[0] - c[0]) / 10)
+out["lives_entering_course"] = int(sum(1 for L in lives if course[max(0, L["start"]):min(T, L["end"]), L["body"]].any()))
+out["lives_reaching_300"] = reach
+out["seconds_course_entry_to_300_median"] = float(np.median(commute)) if commute else None
+print(json.dumps(out, indent=1))
