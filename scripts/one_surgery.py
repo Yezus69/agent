@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from couch.agent.one import CHUNK, SPEC, STICK, TwoHot, fetch, logp, pad32, plan, policy, train_loss
 from one import load_net, npz_memmap
 
-TERMS = ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "awr", "kl", "goal", "gpi")
+TERMS = ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "awr", "kl", "goal", "gpi", "adv", "ev")
 
 
 class Saved:
@@ -22,7 +22,7 @@ class Saved:
         self.c, self.n = self.x.shape[:2]
         for k in SPEC:
             if k != "x":
-                setattr(self, k, np.asarray(z[k]))
+                setattr(self, k, np.asarray(z[k]) if k in z.files else np.full((self.c, self.n, *SPEC[k][0]), -1, np.int16 if k == "adv" else np.int8))
         self.meta = np.array([int(z["t"]), 0, 0, 0])
 
     @property
@@ -92,7 +92,7 @@ def dead_units(net, ring, rng, dev, P, T):
 @torch.no_grad()
 def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
     out = {"v": [], "g": [], "auc": {3: [], 7: [], 17: []}, "pred": {3: [], 7: [], 17: []}, "pers": {3: [], 7: [], 17: []}, "death_s": [], "death_y": [], "kl_played": [], "prog": [],
-           "plan_agree": []}
+           "plan_agree": [], "adv_hit": [], "ev_s": [], "ev_y": []}
     for _ in range(batches):
         bt = fetch(ring, *windows_at(ring, rng, 8, P + T), P + T, dev)
         T1 = bt["x"].shape[1] - 1
@@ -120,6 +120,17 @@ def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
                     r1 = rt[b][sel].argsort().argsort().float()
                     r2 = phi[b][sel].argsort().argsort().float()
                     out["prog"].append(float(torch.corrcoef(torch.stack([r1, r2]))[0, 1]))
+        hp_ = h[:, P:]
+        advl = bt["adv"][:, P:T1].long()
+        on = advl[..., 0] >= 0
+        if bool(on.any()):
+            top = net.adv(hp_[on]).float().argmax(-1)
+            out["adv_hit"].append(float((advl[on] == top[:, None]).any(-1).float().mean()))
+        evl = bt["ev"][:, P:T1]
+        on = evl >= 0
+        if bool(on.any()):
+            out["ev_s"].append(net.ev(hp_[on]).float()[:, 0].cpu())
+            out["ev_y"].append((evl[on] > 0).cpu())
         act = bt["a"][:, 1:T1 + 1]
         t0 = torch.randint(P, T1 - CHUNK * KMAX - 1, (B, 8), device=dev)
         bi = torch.arange(B, device=dev)[:, None].expand(B, 8)
@@ -159,6 +170,12 @@ def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
          "kl_to_played": round(float(np.mean(out["kl_played"])), 4) if out["kl_played"] else None,
          "progress_rank_corr_within_life": round(float(np.nanmean(out["prog"])), 4) if out["prog"] else None, "progress_lives": len(out["prog"]),
          "plan_policy_stick_agree": round(float(np.mean(out["plan_agree"])), 4)}
+    r["advice_top1_in_terra"] = round(float(np.mean(out["adv_hit"])), 4) if out["adv_hit"] else None
+    if out["ev_s"]:
+        es, ey = torch.cat(out["ev_s"]), torch.cat(out["ev_y"])
+        r["event_rows"], r["event_pos"] = int(len(ey)), int(ey.sum())
+        if ey.any() and (~ey).any():
+            r["event_auc"] = round(float((es[ey][:, None] > es[~ey][None]).float().mean() + 0.5 * (es[ey][:, None] == es[~ey][None]).float().mean()), 4)
     ds, dy = torch.cat(out["death_s"]), torch.cat(out["death_y"])
     if dy.any() and (~dy).any():
         pos, neg = ds[dy], ds[~dy]

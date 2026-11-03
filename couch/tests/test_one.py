@@ -132,11 +132,14 @@ def test_one_update_reaches_every_part_of_the_network():
         if t % 11 == 3:
             ring.reward(row, 1, -0.1, pain=True)
     ring.jd[:] = True
+    ring.adv[10:20, 0, :2] = [5, 1]
+    ring.ev[12:30, 1] = 0
+    ring.ev[20:23, 1] = 1
     bt = fetch(ring, np.zeros(n, int), np.arange(n), T - 1, "cpu")
     loss, st = train_loss(net, th, bt, P=8, w={}, S=4, KD=4)
     loss.backward()
     for name, part in [("enc", net.enc), ("blocks", net.blocks), ("dyn", net.dyn), ("dec", net.dec), ("pi", net.pi), ("v", net.v), ("rew", net.rew), ("dead", net.dead),
-                       ("pain", net.pain), ("prog", net.prog), ("sense", net.sense), ("gn", net.gn), ("goal", net.goal)]:
+                       ("pain", net.pain), ("prog", net.prog), ("sense", net.sense), ("gn", net.gn), ("goal", net.goal), ("adv", net.adv), ("ev", net.ev)]:
         g = sum(float(p.grad.abs().sum()) for p in part.parameters() if p.grad is not None)
         assert g > 0, name
     assert st["prog_pairs"] > 0 and np.isfinite(float(loss))
@@ -285,6 +288,90 @@ def test_terra_reviews_relabel_zooms_pays_named_events_and_rates_rows(tmp_path):
     assert zoom["events_paid"] and float(ring.r[zoom["events_paid"][0] % ring.c, 0]) >= 1.0
     assert ring.jd[:300, 0].all() and not ring.jd[:, 1].any()
     assert np.isfinite(ring.rt[:300, 0].astype(np.float32)).sum() >= 8 and th.bias()[0]
+
+
+def test_own_pay_follows_the_progress_sense_up_and_down_and_a_loop_nets_nothing():
+    one = drv()
+    pay = one.OwnPay(1, 10, 0.5, warm=3)
+    got, lit = [], np.ones(1, bool)
+    for v in [1.0] * 5 + [2.2] * 10 + [1.0] * 10:
+        got += [p for _, p in pay(np.array([v]), lit)]
+    assert sum(p for p in got if p > 0) == 1.0 and sum(got) == 0.0 and abs(pay.claim[0] - 1.2) < 1e-9
+    pay.reset(0)
+    assert pay(np.array([5.0]), lit) == [] and pay.claim[0] == 0.0
+    quiet = one.OwnPay(1, 10, 0.5, warm=3)
+    assert not any(quiet(np.array([1.0 + 0.2 * (-1) ** k]), lit) for k in range(40))
+
+
+def test_terra_audits_the_lives_that_claim_most_progress_then_the_ones_that_found_new_places():
+    one = drv()
+    cand = [(b, 0, 0, 100, 0) for b in range(6)]
+    spans = {(b, 0): (0, 100, 0.0, "death", c, nw) for b, c, nw in zip(range(6), [0.1, 3.0, 0.2, 2.0, 0.0, 0.0], [0, 0, 0, 0, 5, 0])}
+    hot, nov, pick = one.pick_reviews(cand, spans, 4, True, np.random.default_rng(0))
+    assert [q[0] for q in hot] == [1, 3] and [q[0] for q in nov] == [4] and len(pick) == 4 and {1, 3, 4} <= {q[0] for q in pick}
+
+
+def test_with_own_pay_terra_rates_and_labels_events_and_advice_but_pays_no_progress(tmp_path):
+    import json
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+    one = drv()
+    n = 2
+    ring, _ = blank_ring(n, 420, cap=n * 600)
+    lives = one.Lives(tmp_path, n)
+    (tmp_path / "rubrics").mkdir()
+    json.dump({"stars": [{"star": "a star", "milestones": [{"name": "walk", "looks": "a field"}]}]}, open(tmp_path / "rubrics" / "stars0.json", "w"))
+
+    class S2:
+        def ask(self, text, imgs, schema=None, key=None, scale=1):
+            f = Future()
+            frames = [{"n": k + 1, "place": "field", "progress": 40.0 + k} for k in range(96)]
+            f.set_result({"frames": frames, "buttons": ["A+Z", "A then Z"], "events": [{"n": 5, "what": "a stake pounded"}]})
+            return f
+
+    a = SimpleNamespace(seed=0, bar_need=1, bar_from="", judge_keep=1500.0, min_life=2.0, judge_review=4, judge_frames=24, judge_zoom=0, zoom_before=15.0, zoom_after=5.0,
+                        event_pay=1.0, events_max=4, judge_every=0.0, own_pay=1)
+    th = one.Thinker(a, tmp_path, ring, lives, S2(), "a game", lambda i: 0)
+    th.tbar.hist = [30.0]
+    frames = np.zeros((n, 48, 64, 3), np.uint8)
+    for t in range(400):
+        th.tick(t, frames)
+        if t == 300:
+            lives.end(0, t, "death")
+    th.t_next = 0.0
+    for t in range(400, 404):
+        th.tick(t, frames)
+        th.step(t, 0)
+    row = next(json.loads(x) for x in open(tmp_path / "judge.jsonl") if json.loads(x)["kind"] == "review")
+    paid = row["events_paid"]
+    assert len(paid) == 1 and abs(float(ring.r[:300, 0].sum()) - 1.0) < 1e-6 and float(ring.r[paid[0] % ring.c, 0]) == 1.0
+    assert np.isfinite(ring.rt[:300, 0].astype(np.float32)).sum() >= 8
+    assert (ring.ev[:300, 0] == 1).sum() == 7 and (ring.ev[:300, 0] == 0).sum() >= 15 and ring.ev[paid[0] % ring.c, 0] == 1
+    assert th.advice and th.advice[0][3] == sorted({5, one.move_code([1, 4])})
+
+
+def test_terra_advice_labels_teach_the_advice_head_its_moves():
+    torch.manual_seed(0)
+    net, th = Net("S", ctx=16), TwoHot()
+    n, T = 2, 41
+    ring = Ring(n * 64, n)
+    x, a, sc, f = seq(T, n)
+    for t in range(T):
+        ring.add(x[:, t].numpy(), a[:, t].numpy(), f[:, t].numpy(), np.ones(n, bool), np.zeros(n, bool), np.zeros(n, np.uint8), np.zeros(n, np.int32), sc[:, t].numpy())
+    ring.adv[:, :, :2] = [5, 12]
+    bt = fetch(ring, np.zeros(n, int), np.arange(n), T - 1, "cpu")
+    sgd = torch.optim.SGD(net.adv.parameters(), lr=0.05)
+    with torch.no_grad():
+        h = net(bt["x"][:, :T - 1], bt["a"][:, :T - 1], bt["sc"][:, :T - 1], bt["f"][:, :T - 1])
+    before = net.adv(h).log_softmax(-1)[..., [5, 12]].mean()
+    only = {k: 0.0 for k in ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "awr", "kl", "goal", "gpi", "ev")} | {"adv": 1.0}
+    for _ in range(5):
+        loss, st = train_loss(net, th, bt, P=8, w=only, S=4, KD=4)
+        sgd.zero_grad()
+        loss.backward()
+        sgd.step()
+    after = net.adv(h).log_softmax(-1)[..., [5, 12]].mean()
+    assert st["adv_rows"] > 0 and float(after) > float(before) + 0.5
 
 
 def test_model_surgery_reads_every_part_of_a_saved_run(tmp_path):
