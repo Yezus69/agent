@@ -484,6 +484,16 @@ def test_terra_advice_and_tries_at_a_spot_survive_save_and_load_and_show_in_its_
     assert sorted(g.outcomes(later, 0, az)) == [3.0, 3.4]
 
 
+def test_a_try_is_filed_under_the_remembered_spot_nearest_to_where_it_starts():
+    from couch.agent.one import Frontier
+    fr = Frontier(cap=4)
+    e = torch.nn.functional.normalize(torch.randn(3, 8), dim=-1)
+    for k in range(3):
+        fr.see(e[[k]], np.zeros((1, 15, 20, 64), np.int8), np.array([float(k)]), np.array([0]), k)
+    q = torch.nn.functional.normalize(e[[2, 0]] + 0.05 * torch.randn(2, 8), dim=-1)
+    assert fr.n == 3 and fr.nearest(q).tolist() == [2, 0]
+
+
 def test_the_move_prior_keeps_every_one_press_move_possible_and_leans_to_terra():
     from couch.agent.one import BASIC, move_code, move_prior
     az = move_code([1, 4])

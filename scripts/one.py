@@ -955,18 +955,22 @@ def play(a):
             a_peak[live] = np.maximum(a_peak[live], phis[live])
             with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
                 close = net.gout(h, gvec)[..., NA:].float().softmax(-1)[:, :7].sum(-1)
-            near = (((e_now * gvec).sum(-1) >= front.delta) | (close >= 0.5)).cpu().numpy()
+            cos = (e_now * gvec).sum(-1)
+            near, wide = ((cos >= front.delta) | (close >= 0.5)).cpu().numpy(), ((cos >= front.wide) | (close >= 0.5)).cpu().numpy()
             arrive = (goal >= 0) & ~anchor & (near | (phis >= level))
             np.add.at(front.hits, goal[arrive], 1)
             acc["reached"] += int(arrive.sum())
             for i in np.flatnonzero(arrive):
                 gx[i], gvec[i] = tok_np[i], e_now[i]
             anchor[arrive], t_anc[arrive], near[arrive] = True, t, True
-            near |= anchor & (phis >= level)
-            prac[anchor & near] += 1
             late = (goal >= 0) & ~anchor & (t - t_goal >= 10 * a.return_max)
             acc["ret_timeout"] += int(late.sum())
-            done = np.asarray(first, bool) | late | (anchor & ((prac >= 10 * a.practise) | (t - t_anc >= 20 * a.practise))) | ((goal < 0) & (t - t_goal >= 10 * a.practise))
+            for i in np.flatnonzero(late):
+                gx[i], gvec[i] = tok_np[i], e_now[i]
+            anchor[late], t_anc[late], level[late], near[late], wide[late] = True, t, phis[late], True, True
+            near |= anchor & (wide | (phis >= level - 1.0))
+            prac[anchor & near] += 1
+            done = np.asarray(first, bool) | (anchor & ((prac >= 10 * a.practise) | (t - t_anc >= 20 * a.practise))) | ((goal < 0) & (t - t_goal >= 10 * a.practise))
             for i in np.flatnonzero((done | (lost > 0)) & live):
                 finish(i, row, "hit" if lost[i] > 0 and not done[i] else "cut")
             for i in np.flatnonzero(done):
@@ -974,7 +978,7 @@ def play(a):
                 if mode[i] and front.n:
                     with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
                         r_ = reach(net.gout(h[i:i + 1].expand(front.n, -1), front.e[:front.n])[..., NA:]).float().cpu().numpy()
-                    w_ = np.sqrt(r_ / max(float(r_.max()), 1e-9)) + 1e-3
+                    w_ = r_ / max(float(r_.max()), 1e-9) + 1e-3
                 g = front.pick(rng, w_) if mode[i] else -1
                 goal[i], t_goal[i], prac[i], anchor[i], level[i] = g, t, 0, False, front.prog[g] - 0.5 if g >= 0 else np.inf
                 if g >= 0:
@@ -1006,9 +1010,10 @@ def play(a):
                     F, codes = None, []
                     if how == "start":
                         F = np.zeros((len(ids) * a.cands, a.horizon, MOVE), np.uint8)
+                        spots = front.nearest(e_now[idx])
                         for r_, i in enumerate(ids):
-                            tm = front.moves.get(int(goal[i])) or terra
-                            c = front.choose(int(goal[i]), move_prior(tm, b_np[i], rng, k=a.horizon), ring, rng, a.puct)
+                            tm = front.moves.get(int(spots[r_])) or terra
+                            c = front.choose(int(spots[r_]), move_prior(tm, b_np[i], rng, k=a.horizon), ring, rng, a.puct)
                             codes.append(c)
                             F[r_ * a.cands:(r_ + 1) * a.cands] = schedules(c, a.cands, a.horizon, rng)
                             acc["att"] += 1
@@ -1041,9 +1046,9 @@ def play(a):
                             a_s[i] = F[r_ * a.cands + pick[r_]]
                             pressed = np.flatnonzero(a_s[i].any(-1))
                             a_len[i] = min(a.horizon, (int(pressed[-1]) + 1 if len(pressed) else 0) + a.tail)
-                            a_code[i], a_j[i], a_row[i], a_spot[i], a_born[i] = codes[r_], 0, row, goal[i], front.born[goal[i]]
+                            a_code[i], a_j[i], a_row[i], a_spot[i], a_born[i] = codes[r_], 0, row, spots[r_], front.born[spots[r_]]
                             a_phi0[i] = a_peak[i] = phis[i]
-                            prac_life[(int(i), int(lives.lid[i]))] = int(goal[i])
+                            prac_life[(int(i), int(lives.lid[i]))] = int(spots[r_])
                 a_j[start | cont] += 1
                 since[due] = 0
             since += 1

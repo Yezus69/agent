@@ -626,7 +626,7 @@ class Frontier:
         self.prog = np.zeros(cap, np.float32)
         self.star = np.zeros(cap, np.int16)
         self.visits, self.tries, self.hits, self.born = (np.zeros(cap, np.int64) for _ in range(4))
-        self.n, self.delta, self.e, self.ready = 0, 0.9, None, False
+        self.n, self.delta, self.wide, self.e, self.ready = 0, 0.9, 0.8, None, False
         self.att, self.kinds, self.moves = {}, {}, {}
 
     def score(self):
@@ -731,13 +731,16 @@ class Frontier:
             self.e = torch.zeros(self.cap, e.shape[1], device=dev)
             self.e[:self.n] = F.normalize(e, dim=-1)
         if ring is not None and rng is not None and ring.t - ring.lo() > 8 * span:
-            r = rng.integers(ring.lo(), ring.t - span, 512)
+            r = rng.integers(ring.lo(), ring.t - 2 * span, 512)
             b = rng.integers(0, ring.n, 512)
-            ok = (ring.lid[r % ring.c, b] == ring.lid[(r + span) % ring.c, b]) & ring.lit[r % ring.c, b] & ring.lit[(r + span) % ring.c, b]
+            ok = (ring.lid[r % ring.c, b] == ring.lid[(r + 2 * span) % ring.c, b]) & ring.lit[r % ring.c, b] & ring.lit[(r + span) % ring.c, b] & ring.lit[(r + 2 * span) % ring.c, b]
             if ok.sum() >= 64:
-                e1 = F.normalize(net.gemb(torch.as_tensor(ring.x[r[ok] % ring.c, b[ok]], device=dev)).float(), dim=-1)
-                e2 = F.normalize(net.gemb(torch.as_tensor(ring.x[(r[ok] + span) % ring.c, b[ok]], device=dev)).float(), dim=-1)
-                self.delta, self.ready = float((e1 * e2).sum(-1).median()), True
+                e0, e1, e2 = (F.normalize(net.gemb(torch.as_tensor(ring.x[(r[ok] + d) % ring.c, b[ok]], device=dev)).float(), dim=-1) for d in (0, span, 2 * span))
+                self.delta, self.wide, self.ready = float((e0 * e1).sum(-1).median()), float((e0 * e2).sum(-1).median()), True
+
+    @torch.no_grad()
+    def nearest(self, e):
+        return (self.e[:self.n] @ e.float().T).argmax(0).cpu().numpy() if self.n else np.full(len(e), -1)
 
     def save(self, path, ring=None):
         n = self.n
@@ -745,7 +748,7 @@ class Frontier:
         att = [[j, c, a[0], [(r[0], far, far, v) for r, v in zip(a[1], self.outcomes(ring, j, c))] if ring is not None else [(r[0], far, far, r[3]) for r in a[1]]]
                for (j, c), a in self.att.items()]
         np.savez(path, x=self.x[:n], prog=self.prog[:n], star=self.star[:n], visits=self.visits[:n], tries=self.tries[:n], hits=self.hits[:n], born=self.born[:n],
-                 delta=self.delta, att=json.dumps(att), moves=json.dumps({str(j): m for j, m in self.moves.items()}))
+                 delta=self.delta, wide=self.wide, att=json.dumps(att), moves=json.dumps({str(j): m for j, m in self.moves.items()}))
 
     def load(self, path):
         with np.load(path) as z:
@@ -753,6 +756,7 @@ class Frontier:
             for k in ("x", "prog", "star", "visits", "tries", "hits", "born"):
                 getattr(self, k)[:n] = z[k][:n]
             self.n, self.delta, self.ready = n, float(z["delta"]), True
+            self.wide = float(z["wide"]) if "wide" in z.files else self.delta - 0.1
             self.att, self.kinds, self.moves = {}, {}, {}
             for j, c, cnt, rows in json.loads(str(z["att"])) if "att" in z.files else []:
                 if j < n:
