@@ -1,78 +1,60 @@
-# State (core, 2026-11-02 17:15 CST): v3 (the completed system) built and smoke-run (28b197e2, R357); O3-run running since 16:09 as its baseline; gates from 20:10
+# State (core, 2026-11-02 22:40 CST): 4 live hours learned survival, not progress (R359, R361); no long runs (owner 22:24)
 
-- **Distance to the bar:** 0 of 120 stars. The agent walks into Bob-omb Battlefield and comes near the Chain Chomp's post in about a
-  third of frozen lives (L9's habit 31/96, R342); five pounds on the post ever (R328-R335), never two in a life. Q4 [B1] closes 11-06.
+- **Distance to the bar:** 0 of 120 stars. Frozen Mario walks into Bob-omb Battlefield and reaches the Chain Chomp's area (frontier)
+  in about a third of lives from power-on; no pound on the post in any frozen read or in 420 body-hours of O3-run's training play
+  (five ever, R328-R335, via Terra's buttons on L9's habit). Q4 [B1] closes 11-06.
 
-## The owner's direction (11-02, after rejecting grow's frozen habit)
+## The owner's direction (11-02)
 
 - A complete system is every part learning together by backprop inside the run; only DINOv3 stays frozen (a prior). Terra runs
   inside every long run. Simpler and unified; it must keep getting better at the game and carry to harder games (Diablo).
 - Scale ("scaling laws are real"), planning by search ("we all plan and search"), a world model whose horizon helps.
-- Trim the repo to its core, including old runs; no pointless tests; keep model surgery. Digit readers may stay fixed. He resets the
-  Codex meter when needed. Memory: feedback-unified-learning-system-2026-11-02.
+- Evening: "if frozen run doesn't demonstrate better game play or even training of 4 hrs then we will have to stop the long run".
+  22:24: "no long runs! i want to see the results". No long run starts without his word. Memory:
+  feedback-unified-learning-system-2026-11-02.
 
-## The system: one (lab/proposals/2026-11-02-one.md)
+## The system: one (lab/proposals/2026-11-02-one.md, v3 in lab/proposals/2026-11-02-one-v3.md)
 
-- couch/agent/one.py: frozen DINOv3 tokens -> conv encoder -> causal transformer over 25.6 s of frames, pads and senses (ALiBi, so
-  a cached step at play time equals training) -> heads: choice, two values cross-fitted by body parity, pay, death, pain, Terra's
-  progress, senses; a dynamics that advances the state 0.3 s per step under a pad, trained by unrolling 17 steps (5.1 s) against
-  what really followed; a decoder of the frame tokens. Planner: 64 candidates from the agent's own policy, imagined 3 s, scored by
-  predicted pay and the value at the end; its choice distribution is stored and the policy learns toward it. Policy: cross-fitted
-  advantage on exact returns, centred by its batch median, weight exp(A/sd) - 1 (as expected pushes nothing, better up, worse down),
-  plus a KL to what was played. The world model, critic, pay and death heads train on every row; the policy on lit frames only.
-  Sizes S 28M, M 122M (L9 trained 21M).
-- scripts/one.py: teacher / fit / eval (offline) and the live loop (default): senses (eyes, lives, coins, stars, death, health and
-  pain), Terra inside the run (reviews, relabel above its carried bar, zoomed named events, buttons, notebook, ratings written into
-  the replay for the progress sense), reserve of important lives, saves per body, 20-min restarts, half the bodies plan; a learner
-  process trains the whole network; after each weight reload the memory is rebuilt from enough replay for every layer.
-- scripts/one_surgery.py: weight change and gradient pull per part and loss, dead units, every head on the agent's own frames,
-  executed vs shuffled pads by horizon, prediction vs persistence, death AUC, credit (dlogp before pay vs random), plan/policy
-  agreement. couch/tests/test_one.py: 18 tests (serving = training, rebuild exactness, relabel keeps pain/deaths/coins,
-  cross-fitting, centring, returns, reserve windows, every part gets a gradient).
+- couch/agent/one.py: frozen DINOv3 tokens -> conv encoder -> causal transformer over 25.6 s (ALiBi) -> heads: choice, two values
+  cross-fitted by body parity, pay, death, pain, Terra's progress, senses; 0.3-s dynamics trained by unrolling 5.1 s; decoder.
+  Planner (v3): 64 candidates from the policy, imagined 3 s, scored by pay and end value, selected in units of 2x the agent's own
+  running typical imagined spread; every body plans; the stored lesson is the policy reweighted per stick cell and button.
+  Policy: cross-fitted advantage on exact returns, median-centred, weight exp(A/sd) - 1, plus a KL to the stored lesson.
+- scripts/one.py: teacher / fit / eval (offline) and the live loop: senses, Terra inside the run (reviews, relabel above its carried
+  bar, zoomed events, buttons as planner proposals, notebook, ratings), reserve, saves per body, 20-min restarts, a learner process.
+- scripts/one_surgery.py: per-part weight change and gradient pull, heads on own frames, executed-vs-shuffled AUC by horizon,
+  credit before pay vs random. couch/tests/test_one.py: 140 passed, 3 skipped (each fix has a test that fails on the old code).
 
-## Today's record
+## Tonight's record
 
-- R336-R344: grow's learner defects fixed (centring, cross-fitting, judged-only training, reserve, race-safe reads); the owner then
-  rejected its frozen habit. R345-R348: one's teacher, player and smoke bugs fixed.
+- R356 (fixed learner re-trace SP), R357 (v3 smoke SP).
+- R358 (O4-read SP): on O3-run's final network, v3 search reaches the frontier in 25 of 48 lives (s9001) against 14 with the
+  policy alone (p 0.02) and 13-18 with the old search; 7.5 s of imagination no better than 3 s.
+- R359 (O3-run UP: 209 of 300 planned body-hours, read in full, old search on every body, 4 seeds x 48 lives):
+  frontier learn 66 / start 71 / Terra off 32 / L9 habit 79; deaths 48 / 100 / 30 / 119; castle before death 135 / 122 / 136 / 135;
+  pounds on the post 0 everywhere. Learning bought survival (grounds deaths 60 -> 20), not progress. Without Terra the same learning
+  left the frontier (training course deaths per course body-hour 2.7 -> 0.6, time near the post halved); with Terra it kept going
+  there and kept dying there (course deaths flat at about 2.5). The s9001 curve is flat within read noise (12-24 of 48).
+- R360 (O4-fit VN): the 122M network fitted 96 min (48k updates) loses to the live 28M (110k updates) on every gate (5.1-s AUC
+  0.79 vs 0.89, value 0.26 vs 0.32). Not compute-matched; S stays.
+- Surgery on O3-run (pooled): value correlation 0.97 (control 0.91), credit before Terra's pay +0.42-0.46 vs random +0.12.
+- Film: runs/lab/O3-run/20261102-160902/film_s9001_bodies0-3.mp4 (start | after 4 h old search | after 4 h new search).
 
 ## Running and next
 
-- R349 (O1-fit): at equal time the 28M network beat the 122M one on every held-out gate (M undertrained: 36k vs 52k updates);
-  against the 10-24 JEPA it predicts its own pads' consequences far better at 5.1 s (AUC 0.84 vs 0.61), better at 2.1 s, slightly
-  worse at 0.9 s. S (baseline one_o1_s) is the live start; M waits for more compute.
-- R350 (O2-read): the fitted S walks from power-on near L9 (castle 17-20 of 32 vs 24); search ahead of the policy alone (frontier 7
-  vs 5, within 150 u 5 vs 1, course 54 vs 64 s).
-- R351-R354 (O2-trace, O2-surgery): every part learns live (value corr 0.32->0.89); fixed zoom bounds, the surgery's part list,
-  the planner's noise floor and Terra's buttons leaking into the policy through search (now proposals with importance weights).
-- The independent review (owner, 15:30: "review ... with fresh eyes against my vision"), two defects fixed in 20ef4011, each with a
-  test that fails on the old code: (1) deaths are dated to their fade's first dark frame and every dark row was masked out of every
-  head, so the death and pay heads never saw a death live (all 69 in R354; pull 0.0) and search could not see one; (2) the outcome
-  term subtracted the batch mean of its weights, which the reserve's surprises lifted to 1.25, pushing 78% of decisions down and
-  -0.25 on every as-expected one (R354: before Terra's pay -0.17 nats vs random -0.02).
-- R356 (O2-trace on the fixed code, SP): before Terra's pay +0.32/+0.32/+0.21 nats at 3/10/30 ticks vs random +0.01; the death head
-  learns (pull 0.004 imagined, AUC 1.0 on 5 deaths); value corr 0.39->0.85, world model 5.1-s AUC 0.78->0.89. Still open: search's
-  imagined score spread (0.002-0.011) sits under its 0.05 floor, so the search half mostly follows its policy (R350's search gain
-  was measured before the floor existed); the learner is replay-ratio-bound at 4.1 updates/s while S fits at 11.6/s offline, so a
-  4090 is a third used - room for M live after its longer fit and a frozen read.
-- v3, the completed system (owner 16:40: "complete the system first ... beauty in simplicity and symmetry"; design
-  lab/proposals/2026-11-02-one-v3.md, 28b197e2): search on the agent's own scale (selection in units of 2x its running typical
-  imagined spread, replacing tau 0.5 and the 0.05 floor: typical / pre-death / pre-pay states move 0.09 / 3.35 / 4.1 nats from the
-  policy, was 0.002 / 0.22 / 1.0); every body plans (no policy half, no 75% holding, no p90 exploration boost); the stored lesson is
-  the policy reweighted per stick cell and button (an indifferent search teaches exactly the policy); the offline fit reads live
-  replays. The world model already holds to 15-30 s (AUC 0.90 at 15 s, 0.87 at 30 s); the planner keeps 3 s unless O4-read's 7.5 s
-  read plays better. R357 smoke: every body plans, search chooses (w_max 0.05-0.26 vs 0.016 uniform).
-- Tonight: 20:10 O4-read (cuda:1: v3 search 3 s / 7.5 s / policy alone on O3-run's final learn net, 48 x 6 min, s9001) and O4-fit
-  (cuda:0: M 100 min on L8, L9, O3-run's rings and reserve; eval vs O3-run's S on R356's unseen ring); ~23:30 O3-run's verdict;
-  then the complete system's trace (O4-trace, exact command) and long run (O4-run), start S or M by the gates.
-- Running: O3-run (launched 16:09, e0402074): learn vs Terra off, 4 live hours from one_o1_s, surgery, then frozen reads from
-  power-on (curve on s9001, finals s9001-9004 vs the start, the control and L9). Verdict: scripts/grow_verdict.py <run> --learn learn
-  --against start,control --base start (in the card's command). Codex meter 87 at 16:05; the run needs about 12-15 points and
-  Terra stops at 98 - the owner resets the meter when needed.
+- R361 (O4-seeds PP): v3 search on o3_learn reaches the frontier in 84 of 192 vs 66 with the old search (p 0.038), but on the
+  three seeds after the discovery seed only 59 vs 53 of 144 (p 0.27). With v3 on both, 4 h of learning vs the start: castle before
+  death 162 vs 106, deaths 34 vs 111, stake tops 10 vs 1, frontier 84 vs 79 (p 0.34). Survival learned; progress not; no pounds.
+  Parallel squirrel_watch reads must be staggered (--delay): started together they pick the same game ports and hang.
+- Nothing running (22:35).
+- Built and traced but not run: O4-trace (the complete system's long-run command for 20 min; dry run passed). The Codex meter was
+  94 at O3-run's end; Terra stops at 98, so any run with Terra needs the owner's reset first.
+- Open question for the owner: what runs next (no long runs).
 
 ## Repo and data
 
-- Python trimmed 49,312 -> about 13,500 lines (tag pre-core-trim-2026-11-02 holds everything removed). squirrel stays until one
-  runs clean (it hosts L9 for the teacher pass and the baseline reads).
+- Python trimmed 49,312 -> about 13,500 lines (tag pre-core-trim-2026-11-02 holds everything removed). squirrel stays (it hosts
+  L9 for the teacher pass and the baseline reads).
 - runs/core holds what the system loads and the record keeps: baselines (hash-verified; lab/baselines.json points here), L8/L9
   replays, sense readers, token projection, Terra's notebook and bar, game saves, lab state. Deleting the rest of runs/ (about
   2.9 TB) waits for the owner's override naming the paths (charter protocol 7).
