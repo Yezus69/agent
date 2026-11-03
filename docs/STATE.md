@@ -1,4 +1,4 @@
-# State (core, 2026-11-02 22:40 CST): 4 live hours learned survival, not progress (R359, R361); no long runs (owner 22:24)
+# State (core, 2026-11-02 23:30 CST): one v4 (return and practise) built; warm-start fit and 20-min trace tonight; no long run without the owner's word
 
 - **Distance to the bar:** 0 of 120 stars. Frozen Mario walks into Bob-omb Battlefield and reaches the Chain Chomp's area (frontier)
   in about a third of lives from power-on; no pound on the post in any frozen read or in 420 body-hours of O3-run's training play
@@ -23,7 +23,7 @@
 - scripts/one.py: teacher / fit / eval (offline) and the live loop: senses, Terra inside the run (reviews, relabel above its carried
   bar, zoomed events, buttons as planner proposals, notebook, ratings), reserve, saves per body, 20-min restarts, a learner process.
 - scripts/one_surgery.py: per-part weight change and gradient pull, heads on own frames, executed-vs-shuffled AUC by horizon,
-  credit before pay vs random. couch/tests/test_one.py: 140 passed, 3 skipped (each fix has a test that fails on the old code).
+  credit before pay vs random. couch/tests: 145 passed, 3 skipped (each fix has a test that fails on the old code).
 
 ## Tonight's record
 
@@ -37,23 +37,29 @@
   there and kept dying there (course deaths flat at about 2.5). The s9001 curve is flat within read noise (12-24 of 48).
 - R360 (O4-fit VN): the 122M network fitted 96 min (48k updates) loses to the live 28M (110k updates) on every gate (5.1-s AUC
   0.79 vs 0.89, value 0.26 vs 0.32). Not compute-matched; S stays.
-- Dig (owner 22:45, recorded play only; post_dig_*.json in O3-run's dir): Mario spends 0.11% of his course time within 300 u of
+- Dig (owner, 11-02 night, recorded play only; post_dig_*.json in O3-run's dir): Mario spends 0.11% of his course time within 300 u of
   the post; visits last 0.6 s and end by walking away (657 of 681), not by the chomp (3 of 412 course deaths there); 109 s from
   course entry to the post; 48 ground pounds per course-hour, none on the post (1 within 150 u); Terra names Z in 38% of its button
   answers, but the planner's importance weights cancel its suggestions while the world model is indifferent (R354's fix).
+- R361 (O4-seeds PP): v3 search on o3_learn reaches the frontier in 84 of 192 vs 66 with the old search (p 0.038), but 59 vs
+  53 of 144 on the three seeds after the discovery seed; with v3 on both, 4 h of learning vs its start: frontier 84 vs 79
+  (p 0.34), stake tops 10 vs 1, no pounds. Parallel squirrel_watch reads must be staggered (--delay) or they hang on game ports.
 - Surgery on O3-run (pooled): value correlation 0.97 (control 0.91), credit before Terra's pay +0.42-0.46 vs random +0.12.
 - Film: runs/lab/O3-run/20261102-160902/film_s9001_bodies0-3.mp4 (start | after 4 h old search | after 4 h new search).
 
-## Running and next
+## v4: return and practise (owner, 11-02 night: "complete the system ... given infinite compute ... it WILL get ... ALL star")
 
-- R361 (O4-seeds PP): v3 search on o3_learn reaches the frontier in 84 of 192 vs 66 with the old search (p 0.038), but on the
-  three seeds after the discovery seed only 59 vs 53 of 144 (p 0.27). With v3 on both, 4 h of learning vs the start: castle before
-  death 162 vs 106, deaths 34 vs 111, stake tops 10 vs 1, frontier 84 vs 79 (p 0.34). Survival learned; progress not; no pounds.
-  Parallel squirrel_watch reads must be staggered (--delay): started together they pick the same game ports and hang.
-- Nothing running (22:35).
-- Built and traced but not run: O4-trace (the complete system's long-run command for 20 min; dry run passed). The Codex meter was
-  94 at O3-run's end; Terra stops at 98, so any run with Terra needs the owner's reset first.
-- Open question for the owner: what runs next (no long runs).
+- Design and all-stars argument: lab/proposals/2026-11-02-one-v4.md (e2bc911f, a19a4eb2). Goal heads on (state, goal frame):
+  time-to-goal in 21 log bins and a goal policy, trained by hindsight on own play (same life and body only) and on imagined
+  states. Frontier memory (Frontier in couch/agent/one.py): every new place (cosine below the agent's own 3-s travel similarity)
+  and the best moment per place (stars, then progress sense); choice by rank / sqrt(visits) x returns per try, 5% floor.
+  Each body returns to a chosen moment (search from the goal policy, scored by discounted reach), then practises 60 s with the
+  task search, Terra's named buttons pressed on 25% of decisions and a random pad on 2%. No death charge. Planner's
+  button-proposal correction removed. scripts/post_read.py reads time at the post, pounds, stake tops, commute (evaluation only).
+- R362 (O5-smoke SP): the loop runs end to end on 4 bodies (memory 42 -> 188 places, returns reached 10-19 per 30 s).
+- Running: O5-fit (23:19, cuda:0) - goal heads warm-started from o3_learn on O3-run's own replays, 30 min (reached goals 0.36 vs
+  other lives' frames 0.04 at 7 min). Next: O5-trace (exact long-run command, 20 live min, Terra on, surgery, post read).
+- Codex meter 94 at 23:30 (Terra stops at 98); a long run with Terra needs the owner's reset and his word (22:24 "no long runs").
 
 ## Repo and data
 
