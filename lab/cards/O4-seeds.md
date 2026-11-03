@@ -4,7 +4,7 @@ question: Q4
 kind: instrument
 author: claude-opus-5-5
 charter: f90421b48e25
-hypothesis: The v3 search's lift is not one seed's luck. On O3-run's final learn network (o3_learn) it reaches the frontier from power-on in more of 192 lives (seeds 9001-9004, s9001 from R358) than the old fixed-floor search did on the same network and seeds (66 of 192, R359). Read beside it, with v3 search on both: does the trained network beat O3-run's start network (one_o1_s), so that 4 hours of learning shows in play with the search the long run would use?
+hypothesis: The v3 search's lift is not one seed's luck. On O3-run's final learn network (o3_learn) it reaches the frontier from power-on in more of 192 lives (seeds 9001-9004, s9001 from R358) than the old fixed-floor search did on the same network and seeds (66 of 192, R359). Read beside it, with v3 search on both - does the trained network beat O3-run's start network (one_o1_s), so that 4 hours of learning shows in play with the search the long run would use?
 falsifier: Pooled over seeds 9001-9004, v3 search on o3_learn does not exceed 66 of 192 at one-sided Fisher p < 0.05; or a read fails.
 primary: bodies reaching the frontier (within 300 u of the Chain Chomp's post or above y 1,600) in 6 game-minutes from power-on, 48 bodies per seed, seeds 9001-9004 pooled - o3_learn with v3 search against R359's old-search reads of the same network; o3_learn against one_o1_s, both with v3 search; beside them castle before a first death, deaths, within 150 u, stake-top episodes, pounds on the post
 max_hours: 0.5
