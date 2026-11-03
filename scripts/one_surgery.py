@@ -91,7 +91,7 @@ def dead_units(net, ring, rng, dev, P, T):
 
 @torch.no_grad()
 def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
-    out = {"value_corr": [], "auc": {3: [], 7: [], 17: []}, "pred": {3: [], 7: [], 17: []}, "pers": {3: [], 7: [], 17: []}, "death_s": [], "death_y": [], "kl_played": [], "prog": [],
+    out = {"v": [], "g": [], "auc": {3: [], 7: [], 17: []}, "pred": {3: [], 7: [], 17: []}, "pers": {3: [], 7: [], 17: []}, "death_s": [], "death_y": [], "kl_played": [], "prog": [],
            "plan_agree": []}
     for _ in range(batches):
         bt = fetch(ring, *windows_at(ring, rng, 8, P + T), P + T, dev)
@@ -101,8 +101,8 @@ def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
         B = h.shape[0]
         jm = bt["jd"][:, P:T1].bool()
         v = net.values(h[:, P:], th)[..., 0]
-        if jm.sum() > 10:
-            out["value_corr"].append(torch.corrcoef(torch.stack([v[jm], bt["G"][:, P:T1][jm]]))[0, 1].item())
+        out["v"].append(v[jm].float().cpu())
+        out["g"].append(bt["G"][:, P:T1][jm].float().cpu())
         pp = bt["pp"][:, P:T1].float()
         has = pp.sum(-1) > 0.5
         if has.any():
@@ -152,7 +152,8 @@ def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
             _, tgt, _ = plan(net, th, hs, n=32, k=10)
         pnow, _ = policy(net.pi(hs).float())
         out["plan_agree"].append(float((tgt[:, :STICK].argmax(-1) == pnow.argmax(-1)).float().mean()))
-    r = {"value_corr": round(float(np.mean(out["value_corr"])), 4) if out["value_corr"] else None,
+    vg = torch.stack([torch.cat(out["v"]), torch.cat(out["g"])])
+    r = {"value_corr": round(float(torch.corrcoef(vg)[0, 1]), 4) if vg.shape[1] > 10 else None,
          "auc_executed_vs_shuffled": {f"{k * CHUNK / 10:.1f}s": round(float(np.mean(v)), 4) for k, v in out["auc"].items()},
          "pred_vs_persistence": {f"{k * CHUNK / 10:.1f}s": round(float(np.mean(out["pred"][k]) / max(np.mean(out["pers"][k]), 1e-9)), 4) for k in out["pred"]},
          "kl_to_played": round(float(np.mean(out["kl_played"])), 4) if out["kl_played"] else None,

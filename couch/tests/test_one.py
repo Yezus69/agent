@@ -385,3 +385,22 @@ def test_a_life_terra_cannot_answer_still_trains_with_the_pay_it_has(tmp_path):
         th.tick(t, frames)
         th.step(t, 0)
     assert ring.jd[:300, 0].all() and not ring.jd[:, 1].any() and abs(float(ring.r[100, 0]) - 0.1) < 1e-6
+
+
+def test_surgery_reads_the_value_even_when_one_batch_holds_no_pay(tmp_path, monkeypatch):
+    drv()
+    import one_surgery as su
+    ring, _ = blank_ring(1, 900)
+    ring.f[300, 0] = True
+    ring.jd[:] = True
+    for t in range(600, 900, 37):
+        ring.reward(t, 0, 0.3)
+    ring.save(tmp_path / "learner_replay.npz")
+    saved = su.Saved(tmp_path / "learner_replay.npz")
+    torch.manual_seed(0)
+    net, th = Net("S", ctx=16).eval(), TwoHot()
+    torch.nn.init.normal_(net.v[-1].weight, std=0.1)
+    starts = iter([0, 400] * 4)
+    monkeypatch.setattr(su, "windows_at", lambda ring, rng, B, T, bodies=None, margin=64: (np.full(B, next(starts)), np.zeros(B, int)))
+    hd = su.heads(net, th, saved, np.random.default_rng(0), "cpu", 16, 64, 2)
+    assert hd["value_corr"] is not None and np.isfinite(hd["value_corr"]), hd["value_corr"]
