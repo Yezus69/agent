@@ -855,7 +855,7 @@ def play(a):
     blind = np.zeros(n, int)
     t, off = 0, ring.t
     stop_t = (lambda tt, wall: (a.hours and tt * n / 36000 >= a.hours) or (a.minutes and wall >= a.minutes * 60))
-    prev_pad, prev_h = np.tile(NOPAD, (n, 1)), np.zeros(n, bool)
+    prev_pad, prev_h, prev_kind = np.tile(NOPAD, (n, 1)), np.zeros(n, bool), np.zeros(n, np.uint8)
     frames = env.step(pads(prev_pad, n))
     t_wall = t_log = t_load = t_front = time.time()
     m_pub = 0
@@ -878,7 +878,7 @@ def play(a):
                 end(i, "restart")
             sensed = health.read(tok).cpu().numpy()
             sc = scal.step(t, first, dark, sensed, lives_seen, counters, lives.start).astype(np.float16)
-            row = ring.add(tok_np, prev_pad, first, ~np.asarray(dark, bool), prev_h, mode.astype(np.uint8), lives.lid.astype(np.int32), sc)
+            row = ring.add(tok_np, prev_pad, first, ~np.asarray(dark, bool), prev_h, prev_kind, lives.lid.astype(np.int32), sc)
             blind, stuck = unstick(blind, lives_seen, first, a.stuck)
             acc["stuck"] += int(stuck.sum())
             for e in events:
@@ -936,12 +936,12 @@ def play(a):
                 phase[got], t_phase[got] = 1, t
                 np.add.at(front.hits, goal[got], 1)
                 acc["reached"] += len(got)
-            hp, held = prev_pad.copy(), np.ones(n, bool)
+            hp, held, kind = prev_pad.copy(), np.ones(n, bool), np.zeros(n, np.uint8)
             pp = np.zeros((n, NA), np.float16)
             fresh = ~mode & (rng.random(n) >= a.stick)
             if fresh.any():
                 pa = sample(lg, gen).cpu().numpy()
-                hp[fresh], held[fresh] = pa[fresh], False
+                hp[fresh], held[fresh], kind[fresh] = pa[fresh], False, 5
                 pp[fresh] = probs(lg).cpu().numpy()[fresh].astype(np.float16)
             due = mode & (since >= CHUNK)
             if due.any():
@@ -951,7 +951,7 @@ def play(a):
                     idx = torch.as_tensor(np.flatnonzero(grp), device=dev)
                     with torch.autocast("cuda", torch.bfloat16):
                         pad_p, tgt, pst = plan(net, th, h[idx], n=a.cands, k=a.horizon, kappa=a.kappa, m=mgoal if toward else mrun, goal=gvec[idx] if toward else None, gen=gen)
-                    hp[grp], held[grp] = pad_p.cpu().numpy(), False
+                    hp[grp], held[grp], kind[grp] = pad_p.cpu().numpy(), False, 2 if toward else 1
                     if toward:
                         mgoal = pst["m"] if mgoal is None else 0.99 * mgoal + 0.01 * pst["m"]
                         acc["ret_plans"] += int(grp.sum())
@@ -965,6 +965,7 @@ def play(a):
                 hand = due & (phase == 1) & (rng.random(n) < a.hands) if combos else np.zeros(n, bool)
                 eps = due & (rng.random(n) < a.eps)
                 hp = hands(hp, hand, combos, rng, eps)
+                kind[hand], kind[eps] = 3, 4
                 acc["hands"] += int(hand.sum())
                 acc["eps"] += int(eps.sum())
                 since[due] = 0
@@ -984,7 +985,7 @@ def play(a):
                     jsonl(run / "events.jsonl", {"kind": "reset", "env": int(i), "tick": int(t), "why": "lives unreadable"})
             frames = env.step(pads(hp, n))
             telem.add(t, env.telem())
-            prev_pad, prev_h = hp, held
+            prev_pad, prev_h, prev_kind = hp, held, kind
             acc["press"] += hp[:, 1:].sum(0)
             acc["held"] += int(held.sum())
             acc["stick"] += np.bincount(hp[:, 0], minlength=STICK)
