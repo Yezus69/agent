@@ -15,10 +15,10 @@ command: |
   export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
   L=/home/yezus/agent/runs/core/baselines/o3_learn.pt
   O=/home/yezus/agent/runs/core/o1/S_net.pt
-  r() { ~/venvs/gpu/bin/python scripts/squirrel_watch.py --envs 48 --minutes 6 --stick 0.75 --reader /home/yezus/agent/runs/core/senses/reader.pt --driver one.py --extra "--plan all --horizon 10" --device cuda:$1 --gpus $1 --seed $2 --ref "$3=$4" --out $LAB_RUN/s$2 > $LAB_RUN/$3_s$2.log 2>&1; }
-  ( r 0 9002 learn $L; r 0 9002 start $O; r 0 9001 start $O ) &
-  ( r 1 9003 learn $L; r 1 9003 start $O ) &
-  ( r 2 9004 learn $L; r 2 9004 start $O ) &
+  r() { ~/venvs/gpu/bin/python scripts/squirrel_watch.py --envs 48 --minutes 6 --stick 0.75 --reader /home/yezus/agent/runs/core/senses/reader.pt --driver one.py --extra "--plan all --horizon 10" --delay $5 --device cuda:$1 --gpus $1 --seed $2 --ref "$3=$4" --out $LAB_RUN/s$2 > $LAB_RUN/$3_s$2.log 2>&1; }
+  ( r 0 9002 learn $L 0; r 0 9002 start $O 0; r 0 9001 start $O 0 ) &
+  ( r 1 9003 learn $L 60; r 1 9003 start $O 0 ) &
+  ( r 2 9004 learn $L 120; r 2 9004 start $O 0 ) &
   wait
   for s in 9001 9002 9003 9004; do ~/venvs/gpu/bin/python scripts/grow_read.py --watch $LAB_RUN/s$s --out $LAB_RUN/s$s/grow_read.json > /dev/null 2>&1; done
 ---
@@ -26,4 +26,5 @@ command: |
 Session 2 of 11-02. O3-run's 4 live hours did not raise the frontier with the old search (R359, 66 vs 71 of 192); on s9001 the v3
 search on the same network reached 25 of 48 against 13 (R358). Before any long run of the complete system (v3), this read says
 whether the lift holds across seeds and whether the trained network beats its start once both plan with v3. Three GPUs, two or
-three reads each, about 10 minutes.
+three reads each, about 11 minutes. The lanes start a minute apart: the first launch (22:22) started three reads at once, they
+picked the same game ports (squirrel_watch.py --delay warns of this) and two hung; stopped at 2 minutes, nothing read.
