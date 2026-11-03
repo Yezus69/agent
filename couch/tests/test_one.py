@@ -463,3 +463,33 @@ def test_frontier_refresh_reads_only_the_moments_it_holds():
     fr.n = 441
     fr.refresh(small(), "cpu")
     assert fr.e.shape[0] == 600 and torch.allclose(fr.e[:441].norm(dim=-1), torch.ones(441)) and float(fr.e[441:].abs().sum()) == 0 and not fr.ready
+
+
+def test_a_life_terra_rates_flat_still_anchors_the_progress_sense_to_its_scale():
+    torch.manual_seed(0)
+    net, th = Net("S", ctx=16), TwoHot()
+    n, T = 2, 41
+    ring = Ring(n * 64, n)
+    x, a, sc, f = seq(T, n)
+    for t in range(T):
+        row = ring.add(x[:, t].numpy(), a[:, t].numpy(), f[:, t].numpy(), np.ones(n, bool), np.zeros(n, bool), np.zeros(n, np.uint8), np.zeros(n, np.int32), sc[:, t].numpy())
+        ring.rt[row % ring.c] = np.float16(50.0)
+    ring.jd[:] = True
+    bt = fetch(ring, np.zeros(n, int), np.arange(n), T - 1, "cpu", rng=np.random.default_rng(0))
+    with torch.no_grad():
+        st = train_loss(net, th, bt, P=8, w={}, S=4, KD=4)[1]
+    assert st["prog"] > 1.0, st["prog"]
+
+
+def test_the_frontier_forgets_old_failed_returns_and_terra_rated_frames_do_not_count_as_visits():
+    from couch.agent.one import Frontier
+    fr = Frontier(cap=4)
+    fr.see(torch.eye(2)[[0]], np.zeros((1, 15, 20, 64), np.int8), np.array([1.0]), np.array([0]), 0)
+    fr.see(torch.eye(2)[[0]], np.zeros((1, 15, 20, 64), np.int8), np.array([9.0]), np.array([0]), 1, count=False)
+    assert fr.visits[0] == 1 and fr.prog[0] == 9.0
+    for _ in range(16):
+        fr.tried(0)
+    assert fr.tries[0] == 16
+    fr.hits[0] = 4
+    fr.tried(0)
+    assert fr.tries[0] == 9 and fr.hits[0] == 2

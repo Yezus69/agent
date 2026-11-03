@@ -257,11 +257,12 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None):
     B = h.shape[0]
     hh = h.repeat_interleave(n, 0)
     gg = None if goal is None else goal.repeat_interleave(n, 0)
+    half = ((torch.arange(B * n, device=h.device) % n) < n // 2)[:, None]
     score = torch.zeros(B * n, device=h.device)
     alive = torch.ones(B * n, device=h.device)
     disc, first = 1.0, None
     for j in range(k):
-        lg = (net.pi(hh) if gg is None else net.gout(hh, gg)[..., :NA]).float()
+        lg = net.pi(hh).float() if gg is None else torch.where(half, net.gout(hh, gg)[..., :NA].float(), net.pi(hh).float())
         if j == 0:
             lg0 = lg.view(B, n, -1)[:, 0]
         pad = sample(lg, gen)
@@ -462,13 +463,15 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
     phi = net.prog(h).float()[..., 0]
     l_prog = torch.zeros((), device=dev)
     rated = torch.isfinite(rt) & (pos > 0)
+    if int(rated.sum()) >= 1:
+        l_prog = 0.5 * F.huber_loss(phi[rated], torch.nan_to_num(rt)[rated] / 5.0, delta=2.0)
     if int(rated.sum()) >= 2:
         same = (lid[:, :, None] == lid[:, None, :]) & rated[:, :, None] & rated[:, None, :]
         same = same & torch.triu(torch.ones(T, T, dtype=torch.bool, device=dev), 1)[None]
         if int(same.sum()) > 0:
             d_phi = phi[:, None, :] - phi[:, :, None]
             d_rt = (torch.nan_to_num(rt)[:, None, :] - torch.nan_to_num(rt)[:, :, None]) / 5.0
-            l_prog = F.huber_loss(d_phi[same], d_rt[same], delta=2.0) + 1e-3 * phi[rated].pow(2).mean()
+            l_prog = l_prog + F.huber_loss(d_phi[same], d_rt[same], delta=2.0)
             st["prog_pairs"] = float(same.sum())
     t0 = torch.randint(P, T - CHUNK * KD - 1, (B, S), device=dev, generator=gen)
     bi = torch.arange(B, device=dev)[:, None].expand(B, S)
@@ -618,7 +621,7 @@ class Frontier:
         n = self.n
         key = self.star[:n].astype(np.float64) * 1e6 + self.prog[:n]
         r = (np.argsort(np.argsort(key, kind="stable"), kind="stable") + 1) / n
-        return np.exp((r - 1.0) / self.q) * (1.0 + self.hits[:n]) / (1.0 + self.tries[:n]) / np.sqrt(1.0 + self.visits[:n])
+        return np.exp((r - 1.0) / self.q) * (1.0 + self.hits[:n]) / (2.0 + self.tries[:n]) / np.sqrt(1.0 + self.visits[:n])
 
     def pick(self, rng):
         if not self.n:
@@ -633,8 +636,14 @@ class Frontier:
         s[key >= np.quantile(key, 1.0 - self.q)] = np.inf
         return int(np.argmin(s))
 
+    def tried(self, g):
+        if self.tries[g] >= 16:
+            self.tries[g] //= 2
+            self.hits[g] //= 2
+        self.tries[g] += 1
+
     @torch.no_grad()
-    def see(self, e, x, prog, star, t):
+    def see(self, e, x, prog, star, t, count=True):
         if self.e is None or self.e.shape[1] != e.shape[1]:
             self.e = torch.zeros(self.cap, e.shape[1], device=e.device)
         out = np.full(len(x), -1)
@@ -643,7 +652,7 @@ class Frontier:
                 s = self.e[:self.n] @ e[i].float()
                 j = int(s.argmax())
                 if float(s[j]) >= self.delta:
-                    self.visits[j] += 1
+                    self.visits[j] += int(count)
                     if (int(star[i]), float(prog[i])) > (int(self.star[j]), float(self.prog[j])):
                         self.x[j], self.prog[j], self.star[j], self.e[j] = x[i], prog[i], star[i], e[i].float()
                     out[i] = j
@@ -656,7 +665,7 @@ class Frontier:
         return out
 
     @torch.no_grad()
-    def refresh(self, net, dev, ring=None, rng=None, span=30):
+    def refresh(self, net, dev, ring=None, rng=None, span=50):
         if self.n:
             e = torch.cat([net.gemb(torch.as_tensor(self.x[i:min(i + 512, self.n)], device=dev)).float() for i in range(0, self.n, 512)])
             self.e = torch.zeros(self.cap, e.shape[1], device=dev)

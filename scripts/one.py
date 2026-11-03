@@ -470,7 +470,7 @@ class Thinker:
             self.tbar.hist = [float(smooth3(r["progress"]).max()) for r in rows if r.get("kind") == "review" and len(r.get("progress") or []) >= 3][-64:]
         self.t_next = time.time() + 30.0
         self.stats = {"rounds": 0, "asked": 0, "answered": 0, "relabelled": 0, "relabel_new": 0.0, "zoom_asked": 0, "zoomed": 0, "judged": 0, "rated_rows": 0}
-        self.combos, self.pays, self.res = [], [], None
+        self.combos, self.pays, self.res, self.rated = [], [], None, []
 
     def bias(self):
         named = [m for m in self.combos[-32:] if m]
@@ -585,6 +585,7 @@ class Thinker:
             if ring.lo() <= r_ < ring.t:
                 ring.rt[r_ % ring.c, i] = np.float16(v)
                 self.stats["rated_rows"] += 1
+        self.rated.append((int(i), [int(r) for r in rows], [float(v) for v in vals]))
 
     def judged(self, i, lo, hi, total, rows, star=False, events=0):
         from couch.agent.one import keep
@@ -846,7 +847,7 @@ def play(a):
     if a.frontier_from:
         front.load(a.frontier_from)
     front.refresh(net, dev)
-    goal, phase, t_phase = np.full(n, -1), np.ones(n, int), np.zeros(n, int)
+    goal, t_goal, prac = np.full(n, -1), np.zeros(n, int), np.zeros(n, int)
     gx = np.zeros((n, *ring.x.shape[2:]), np.int8)
     gvec = torch.zeros(n, net.d, device=dev)
     mgoal = None
@@ -860,7 +861,7 @@ def play(a):
     t_wall = t_log = t_load = t_front = time.time()
     m_pub = 0
     acc = {"death": 0, "coin": 0, "star": 0, "pain": 0, "late": 0, "ticks": 0, "press": np.zeros(NB), "stick": np.zeros(STICK), "held": 0, "plans": 0, "spread": 0.0,
-           "best_gap": 0.0, "w_max": 0.0, "v": 0.0, "stuck": 0, "ignored": 0, "goals": 0, "reached": 0, "ret_timeout": 0, "ret_plans": 0, "hands": 0, "eps": 0}
+           "best_gap": 0.0, "w_max": 0.0, "v": 0.0, "stuck": 0, "ignored": 0, "goals": 0, "reached": 0, "ret_timeout": 0, "ret_plans": 0, "hands": 0, "eps": 0, "rated_in": 0}
     mrun = None
     pain_w = a.death_cost / 8.0
 
@@ -920,22 +921,22 @@ def play(a):
             if t % 10 == 0 and lit_now.any() and front.ready:
                 li = np.flatnonzero(lit_now)
                 front.see(e_now[li], tok_np[li], phi.cpu().numpy()[li], (np.asarray(counters.star_ref) if counters is not None else np.zeros(n))[li], t)
-            late = (phase == 0) & (t - t_phase >= 10 * a.return_max)
-            phase[late], t_phase[late] = 1, t
+            at = (goal >= 0) & ((e_now * gvec).sum(-1) >= front.delta).cpu().numpy()
+            new_hit = at & (prac == 0)
+            np.add.at(front.hits, goal[new_hit], 1)
+            acc["reached"] += int(new_hit.sum())
+            prac[at] += 1
+            late = (goal >= 0) & (prac == 0) & (t - t_goal >= 10 * a.return_max)
             acc["ret_timeout"] += int(late.sum())
-            for i in np.flatnonzero(np.asarray(first, bool) | ((phase == 1) & (t - t_phase >= 10 * a.practise))):
+            done = np.asarray(first, bool) | late | (prac >= 10 * a.practise) | (t - t_goal >= 10 * (a.return_max + 2 * a.practise)) | ((goal < 0) & (t - t_goal >= 10 * a.practise))
+            for i in np.flatnonzero(done):
                 g = front.pick(rng) if mode[i] else -1
-                goal[i], phase[i], t_phase[i] = g, int(g < 0), t
+                goal[i], t_goal[i], prac[i], at[i] = g, t, 0, False
                 if g >= 0:
-                    front.tries[g] += 1
+                    front.tried(g)
                     gx[i], gvec[i] = front.x[g], front.e[g]
                     acc["goals"] += 1
-            ret = np.flatnonzero(phase == 0)
-            if len(ret):
-                got = ret[((e_now[ret] * gvec[ret]).sum(-1) >= front.delta).cpu().numpy()]
-                phase[got], t_phase[got] = 1, t
-                np.add.at(front.hits, goal[got], 1)
-                acc["reached"] += len(got)
+            toward = (goal >= 0) & ~at
             hp, held, kind = prev_pad.copy(), np.ones(n, bool), np.zeros(n, np.uint8)
             pp = np.zeros((n, NA), np.float16)
             fresh = ~mode & (rng.random(n) >= a.stick)
@@ -945,14 +946,14 @@ def play(a):
                 pp[fresh] = probs(lg).cpu().numpy()[fresh].astype(np.float16)
             due = mode & (since >= CHUNK)
             if due.any():
-                for grp, toward in ((due & (phase == 1), False), (due & (phase == 0), True)):
+                for grp, back in ((due & ~toward, False), (due & toward, True)):
                     if not grp.any():
                         continue
                     idx = torch.as_tensor(np.flatnonzero(grp), device=dev)
                     with torch.autocast("cuda", torch.bfloat16):
-                        pad_p, tgt, pst = plan(net, th, h[idx], n=a.cands, k=a.horizon, kappa=a.kappa, m=mgoal if toward else mrun, goal=gvec[idx] if toward else None, gen=gen)
-                    hp[grp], held[grp], kind[grp] = pad_p.cpu().numpy(), False, 2 if toward else 1
-                    if toward:
+                        pad_p, tgt, pst = plan(net, th, h[idx], n=a.cands, k=a.horizon, kappa=a.kappa, m=mgoal if back else mrun, goal=gvec[idx] if back else None, gen=gen)
+                    hp[grp], held[grp], kind[grp] = pad_p.cpu().numpy(), False, 2 if back else 1
+                    if back:
                         mgoal = pst["m"] if mgoal is None else 0.99 * mgoal + 0.01 * pst["m"]
                         acc["ret_plans"] += int(grp.sum())
                         continue
@@ -962,7 +963,7 @@ def play(a):
                     for key in ("spread", "best_gap", "w_max"):
                         acc[key] += pst[key] * int(grp.sum())
                 combos = [m for ms in thinker.combos[-32:] for m in ms if m] if thinker is not None else []
-                hand = due & (phase == 1) & (rng.random(n) < a.hands) if combos else np.zeros(n, bool)
+                hand = due & ~toward & (rng.random(n) < a.hands) if combos else np.zeros(n, bool)
                 eps = due & (rng.random(n) < a.eps)
                 hp = hands(hp, hand, combos, rng, eps)
                 kind[hand], kind[eps] = 3, 4
@@ -977,6 +978,16 @@ def play(a):
             if thinker is not None:
                 thinker.tick(t, frames)
                 thinker.step(t, off)
+                while thinker.rated:
+                    i, rws, vls = thinker.rated.pop()
+                    ok = [k for k, r_ in enumerate(rws) if ring.lo() <= r_ < ring.t and ring.lit[r_ % ring.c, i]]
+                    if ok and front.ready:
+                        rr = np.array([rws[k] for k in ok]) % ring.c
+                        xs = np.ascontiguousarray(ring.x[rr, i])
+                        with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
+                            ee = norm(net.gemb(torch.as_tensor(xs, device=dev)).float(), dim=-1)
+                        front.see(ee, xs, np.array([vls[k] for k in ok]) / 5.0, np.round(ring.sc[rr, i, 5].astype(np.float32) * 120), t, count=False)
+                        acc["rated_in"] += len(ok)
             if archive is not None:
                 archive.add(t, frames, hp, lives_seen, first)
             if stuck.any():
@@ -1019,7 +1030,7 @@ def play(a):
                         "plan_spread": round(acc["spread"] / max(acc["plans"], 1), 4), "plan_best_gap": round(acc["best_gap"] / max(acc["plans"], 1), 4),
                         "plan_w_max": round(acc["w_max"] / max(acc["plans"], 1), 4), "plan_m": None if mrun is None else round(mrun, 5), "lives": np.asarray(lives_seen).tolist()}
                 rowl["front"] = {"n": front.n, "delta": round(front.delta, 4), "goals": acc["goals"], "reached": acc["reached"], "ret_timeout": acc["ret_timeout"],
-                                 "returning": int((phase == 0).sum()), "ret_plans": acc["ret_plans"], "hands": acc["hands"], "eps": acc["eps"],
+                                 "returning": int(toward.sum()), "at_goal": int(at.sum()), "ret_plans": acc["ret_plans"], "hands": acc["hands"], "eps": acc["eps"], "rated_in": acc["rated_in"],
                                  "top_prog": round(float(front.prog[:front.n].max()), 3) if front.n else None, "top_star": int(front.star[:front.n].max()) if front.n else 0}
                 if thinker is not None:
                     rowl["thinker"] = dict(thinker.stats) | {"s2": s2.stats(), "bar": thinker.tbar.value(), "queue": len(thinker.queue),
