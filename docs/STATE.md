@@ -1,8 +1,14 @@
-# State (core, 2026-11-03 06:45 CST): one v5 (deliberate practice) built and traced twice (R368, R369); no long run without the owner's word
+# State (core, 2026-11-03 08:15 CST): one v6 (Terra teaches, the agent pays itself) built and traced (R370); O7-learn (1 h, Terra on vs off) ready, waiting on the owner's go
 
 - **Distance to the bar:** 0 of 120 stars. Frozen Mario walks into Bob-omb Battlefield and reaches the Chain Chomp's area in about a
   third of lives from power-on; no pound on the post and no climb above 1,600 on the mountain in any recent read. Q4 [B1] closes 11-06.
-- **Codex meter 99 at 06:30** (the owner allowed the full meter, D049). Any further run with Terra needs his reset.
+- **Codex meter reset by the owner at 11:20 (0%)**; a 20-min trace costs about 1%.
+- **v6 (lab/proposals/2026-11-03-one-v6.md, ff181d83):** the agent pays itself by its own progress sense's change (10-s median, steps of
+  0.5); Terra pays no progress, rates frames, labels events in every review and advises moves; an event sense (weight 0.1) and an advice
+  head learn Terra's answers; Terra reviews the lives that claimed most progress, then new places, then random; finished lives train at
+  once. R370 (O7-trace SP): judged rows 90% (66%), rows with pay 0.40% (0.12%), value corr 0.35 -> 0.96, progress rank 0.29 -> 0.60,
+  credit before own pay +0.140 vs +0.029; stake tops 13, pounds within 1,000 u 81, none on the post. O7-learn (lab/cards/O7-learn.md,
+  baseline o7_start): 1 live hour, learn (Terra on) vs control (Terra off), 24 bodies each, frozen reads from power-on after.
 
 ## The owner's direction
 
