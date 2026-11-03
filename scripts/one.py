@@ -527,10 +527,17 @@ class Thinker:
             self.reviews(off)
             self.t_next = time.time() + self.a.judge_every
 
+    def unpaid(self, q, off):
+        span = self.lives.spans.get((q[0], q[1]))
+        if span is not None:
+            self.judged(q[0], span[0] + off, span[1] + off - 1, 0.0, [], star=span[3] == "star")
+
     def reviews(self, off):
         import cv2
         from couch.agent.judge import game_review_prompt, life_sheets
         lo = min(self.jpg) if self.jpg else 0
+        for q in [q for q in self.queue if q[2] < lo]:
+            self.unpaid(q, off)
         self.queue = [q for q in self.queue if q[2] >= lo]
         cand = [q for q in self.queue if q[3] - q[2] >= 10 * self.a.min_life]
         if not cand:
@@ -548,6 +555,7 @@ class Thinker:
             self.queue.remove(q)
             ks = self.ticks(i, life, born, end)
             if len(ks) < 8:
+                self.unpaid(q, off)
                 continue
             sent += 1
             secs = (end - born) // 10
@@ -639,6 +647,8 @@ class Thinker:
                         self.judged(i, lo, hi, res["new"], res["rows"], star=star)
                 else:
                     self.judged(i, lo, hi, 0.0, [], star=star)
+            else:
+                self.unpaid((i, int(p["life"])), p["row_off"])
             jsonl(self.run / "judge.jsonl", row)
         self.pending = []
         zooms.sort(key=lambda z: -z[0])

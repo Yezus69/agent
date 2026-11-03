@@ -351,3 +351,37 @@ def test_an_offline_fit_reads_a_live_replays_own_judged_lit_rating_and_pain_rows
     assert abs(float(fz.pain[120, 1]) - 0.05) < 1e-6 and abs(float(fz.pp[0, 0, 0]) - 1 / 25) < 1e-3
     bt = fetch(fz, np.array([0, 10]), np.array([0, 1]), 200, "cpu")
     assert bt["lit"][0, 100:110].sum() == 0 and bt["jd"][0, :150].all() and not bt["jd"][0, 151:].any()
+
+
+def test_a_life_terra_cannot_answer_still_trains_with_the_pay_it_has(tmp_path):
+    import json
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+    one = drv()
+    n = 2
+    ring, _ = blank_ring(n, 420, cap=n * 600)
+    ring.reward(100, 0, 0.1, counter=True)
+    lives = one.Lives(tmp_path, n)
+    (tmp_path / "rubrics").mkdir()
+    json.dump({"stars": [{"star": "a star", "milestones": [{"name": "walk", "looks": "a field"}]}]}, open(tmp_path / "rubrics" / "stars0.json", "w"))
+
+    class S2:
+        def ask(self, text, imgs, schema=None, key=None, scale=1):
+            f = Future()
+            f.set_result(None)
+            return f
+
+    a = SimpleNamespace(seed=0, bar_need=1, bar_from="", judge_keep=1500.0, min_life=2.0, judge_review=4, judge_frames=24, judge_zoom=2, zoom_before=15.0, zoom_after=5.0,
+                        event_pay=1.0, events_max=4, judge_every=0.0)
+    th = one.Thinker(a, tmp_path, ring, lives, S2(), "a game", lambda i: 0)
+    th.tbar.hist = [30.0]
+    frames = np.zeros((n, 48, 64, 3), np.uint8)
+    for t in range(400):
+        th.tick(t, frames)
+        if t == 300:
+            lives.end(0, t, "death")
+    th.t_next = 0.0
+    for t in range(400, 404):
+        th.tick(t, frames)
+        th.step(t, 0)
+    assert ring.jd[:300, 0].all() and not ring.jd[:, 1].any() and abs(float(ring.r[100, 0]) - 0.1) < 1e-6
