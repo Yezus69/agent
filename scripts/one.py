@@ -12,7 +12,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import CHUNK, NA, NSC, STICK, Net, TwoHot, fetch, pad32, policy, publish, train_loss, windows
+from couch.agent.one import CHUNK, NA, NSC, STICK, Net, TwoHot, fetch, move_code, pad32, policy, publish, train_loss, windows
 
 SC_KEEP = [0, 1, 2, 3, 4, 5, 8, 9]
 CORE = Path("/home/yezus/agent/runs/core")
@@ -477,7 +477,7 @@ class Thinker:
             self.tbar.hist = [float(smooth3(r["progress"]).max()) for r in rows if r.get("kind") == "review" and len(r.get("progress") or []) >= 3][-64:]
         self.t_next = time.time() + 30.0
         self.stats = {"rounds": 0, "asked": 0, "answered": 0, "relabelled": 0, "relabel_new": 0.0, "zoom_asked": 0, "zoomed": 0, "judged": 0, "rated_rows": 0}
-        self.combos, self.pays, self.res, self.rated = [], [], None, []
+        self.combos, self.pays, self.res, self.rated, self.advice, self.note = [], [], None, [], [], None
 
     def bias(self):
         named = [m for m in self.combos[-32:] if m]
@@ -577,8 +577,12 @@ class Thinker:
             if self.stats["rounds"] < 2:
                 for s_, im in enumerate(imgs):
                     cv2.imwrite(str(self.run / "judge_sheets" / f"{key}_{s_}.jpg"), im[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 90])
-            text = game_review_prompt(self.brief, h, len(kk), secs, rub, True).rsplit(" Answer with JSON:", 1)[0] + (
-                " Also give, as \"buttons\", one to four controller button combinations for the next move that would get nearer the star nearest to being won, using only "
+            note = self.note(i, life) if self.note is not None else ""
+            tried = (" In this life the agent also practised at one spot of its frontier, trying a move there again and again. Over all its lives it has tried these "
+                     "moves at that spot (tries, and the largest rise of your rating that followed each, in points): " + note + ".") if note else ""
+            text = game_review_prompt(self.brief, h, len(kk), secs, rub, True).rsplit(" Answer with JSON:", 1)[0] + tried + (
+                " Also give, as \"buttons\", one to four controller button combinations for the next move that would get nearer the star nearest to being won"
+                + (" - moves it has not tried enough at that spot, or the ones that raised your rating" if note else "") + ", using only "
                 "these button names: " + ", ".join(BUTTONS[:NB]) + "; join buttons pressed together with \"+\" (for example \"A\", \"A+Z\", \"B\") and the steps of a move made of several presses in a row with \" then \" (for example \"A then Z\"). Answer with JSON: "
                 "{\"frames\": [{\"n\": <frame number>, \"place\": \"<a few words>\", \"progress\": <0-100>}, ...], \"buttons\": [\"<combination>\", ...]}, one frames entry per frame, in order.")
             self.pending.append({"key": key, "kind": "review", "body": i, "life": life, "born": born, "end": end, "ticks": kk, "row_off": off, "held": h,
@@ -641,6 +645,10 @@ class Thinker:
             if got:
                 self.combos.append(combo_masks(ans.get("buttons", []), BUTTONS[:NB]))
                 row["buttons"] = list(ans.get("buttons", []))[:4]
+                codes = sorted({move_code(m) for m in self.combos[-1]} - {0})
+                if codes and ks:
+                    sm = smooth3([v for _, v in ks])
+                    self.advice.append((i, int(p["life"]), int(ks[int(np.argmax(sm))][0] + p["row_off"]), codes))
             span = self.lives.spans.get((i, int(p["life"])))
             if len(ks) >= 3 and span is not None:
                 vals = np.array([v for _, v in ks], float)
@@ -801,7 +809,7 @@ def rebuild(net, cache, ring, dev, group=4):
 
 
 def play(a):
-    from couch.agent.one import Cache, Frontier, Health, Pain, Ring, hands, plan, probs, sample, step
+    from couch.agent.one import MOVE, Cache, Frontier, Health, Pain, Ring, move_name, move_prior, plan, probs, reach, sample, schedules, step
     norm = torch.nn.functional.normalize
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     run = Path(a.run)
@@ -856,7 +864,11 @@ def play(a):
     front.refresh(net, dev)
     goal, t_goal, prac, t_anc = np.full(n, -1), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int)
     anchor, level, phis = np.zeros(n, bool), np.full(n, np.inf), np.zeros(n)
-    seqs = [[] for _ in range(n)]
+    a_code, a_j, a_len, a_row, a_spot, a_born = np.full(n, -1), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.full(n, -1), np.zeros(n, int)
+    a_phi0, a_peak, a_s = np.zeros(n), np.zeros(n), np.zeros((n, a.horizon, MOVE), np.uint8)
+    prac_life, kinds_seen = {}, {}
+    if thinker is not None:
+        thinker.note = lambda i, life: front.note(prac_life.get((i, life)), ring)
     gx = np.zeros((n, *ring.x.shape[2:]), np.int8)
     gvec = torch.zeros(n, net.d, device=dev)
     mgoal = None
@@ -870,9 +882,17 @@ def play(a):
     t_wall = t_log = t_load = t_front = time.time()
     m_pub = 0
     acc = {"death": 0, "coin": 0, "star": 0, "pain": 0, "late": 0, "ticks": 0, "press": np.zeros(NB), "stick": np.zeros(STICK), "held": 0, "plans": 0, "spread": 0.0,
-           "best_gap": 0.0, "w_max": 0.0, "v": 0.0, "stuck": 0, "ignored": 0, "goals": 0, "reached": 0, "ret_timeout": 0, "ret_plans": 0, "hands": 0, "eps": 0, "rated_in": 0}
+           "best_gap": 0.0, "w_max": 0.0, "gain": 0.0, "v": 0.0, "stuck": 0, "ignored": 0, "goals": 0, "reached": 0, "ret_timeout": 0, "ret_plans": 0, "rated_in": 0,
+           "att": 0, "att_end": 0, "att_hit": 0, "att_terra": 0, "att_gain": 0.0, "advised": 0}
     mrun = None
     pain_w = a.death_cost / 8.0
+
+    def finish(i, r1, why):
+        front.record(int(a_spot[i]), int(a_code[i]), int(i), int(a_row[i]), int(r1), float(a_peak[i] - a_phi0[i]), int(a_born[i]))
+        acc["att_end"] += 1
+        acc["att_hit"] += int(why == "hit")
+        acc["att_gain"] += float(a_peak[i] - a_phi0[i])
+        a_code[i] = -1
 
     def end(i, why):
         if learn and (thinker is None or t - lives.start[i] < 10 * a.min_life):
@@ -931,7 +951,11 @@ def play(a):
                 li = np.flatnonzero(lit_now)
                 front.see(e_now[li], tok_np[li], phi_np[li], (np.asarray(counters.star_ref) if counters is not None else np.zeros(n))[li], t)
             phis = np.where(np.asarray(first, bool), phi_np, 0.9 * phis + 0.1 * phi_np)
-            near = ((e_now * gvec).sum(-1) >= front.delta).cpu().numpy()
+            live = a_code >= 0
+            a_peak[live] = np.maximum(a_peak[live], phis[live])
+            with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
+                close = net.gout(h, gvec)[..., NA:].float().softmax(-1)[:, :7].sum(-1)
+            near = (((e_now * gvec).sum(-1) >= front.delta) | (close >= 0.5)).cpu().numpy()
             arrive = (goal >= 0) & ~anchor & (near | (phis >= level))
             np.add.at(front.hits, goal[arrive], 1)
             acc["reached"] += int(arrive.sum())
@@ -943,8 +967,15 @@ def play(a):
             late = (goal >= 0) & ~anchor & (t - t_goal >= 10 * a.return_max)
             acc["ret_timeout"] += int(late.sum())
             done = np.asarray(first, bool) | late | (anchor & ((prac >= 10 * a.practise) | (t - t_anc >= 20 * a.practise))) | ((goal < 0) & (t - t_goal >= 10 * a.practise))
+            for i in np.flatnonzero((done | (lost > 0)) & live):
+                finish(i, row, "hit" if lost[i] > 0 and not done[i] else "cut")
             for i in np.flatnonzero(done):
-                g = front.pick(rng) if mode[i] else -1
+                w_ = None
+                if mode[i] and front.n:
+                    with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
+                        r_ = reach(net.gout(h[i:i + 1].expand(front.n, -1), front.e[:front.n])[..., NA:]).float().cpu().numpy()
+                    w_ = np.sqrt(r_ / max(float(r_.max()), 1e-9)) + 1e-3
+                g = front.pick(rng, w_) if mode[i] else -1
                 goal[i], t_goal[i], prac[i], anchor[i], level[i] = g, t, 0, False, front.prog[g] - 0.5 if g >= 0 else np.inf
                 if g >= 0:
                     front.tried(g)
@@ -961,32 +992,59 @@ def play(a):
                 pp[fresh] = probs(lg).cpu().numpy()[fresh].astype(np.float16)
             due = mode & (since >= CHUNK)
             if due.any():
-                for grp, back in ((due & ~toward, False), (due & toward, True)):
+                for i in np.flatnonzero(due & (a_code >= 0) & (a_j >= a_len)):
+                    finish(i, row, "end")
+                live = a_code >= 0
+                start, cont = due & at & ~live, due & live
+                b_np = probs(lg).cpu().numpy()[:, STICK:] if start.any() else None
+                terra = sorted({move_code(q) for qs in thinker.combos[-8:] for q in qs} - {0}) if thinker is not None else []
+                for grp, how in ((start, "start"), (cont, "cont"), (due & toward & ~live, "back"), (due & (goal < 0) & ~live, "free")):
                     if not grp.any():
                         continue
-                    idx = torch.as_tensor(np.flatnonzero(grp), device=dev)
+                    ids = np.flatnonzero(grp)
+                    idx = torch.as_tensor(ids, device=dev)
+                    F, codes = None, []
+                    if how == "start":
+                        F = np.zeros((len(ids) * a.cands, a.horizon, MOVE), np.uint8)
+                        for r_, i in enumerate(ids):
+                            tm = front.moves.get(int(goal[i])) or terra
+                            c = front.choose(int(goal[i]), move_prior(tm, b_np[i], rng, k=a.horizon), ring, rng, a.puct)
+                            codes.append(c)
+                            F[r_ * a.cands:(r_ + 1) * a.cands] = schedules(c, a.cands, a.horizon, rng)
+                            acc["att"] += 1
+                            acc["att_terra"] += int(c in tm)
+                            kinds_seen[c] = kinds_seen.get(c, 0) + 1
+                    elif how == "cont":
+                        F = np.zeros((len(ids) * a.cands, a.horizon, MOVE), np.uint8)
+                        for r_, i in enumerate(ids):
+                            seg = a_s[i, a_j[i]:]
+                            F[r_ * a.cands:(r_ + 1) * a.cands, :len(seg)] = seg
                     with torch.autocast("cuda", torch.bfloat16):
-                        pad_p, tgt, pst = plan(net, th, h[idx], n=a.cands, k=a.horizon, kappa=a.kappa, m=mgoal if back else mrun, goal=gvec[idx] if back else None, gen=gen)
-                    hp[grp], held[grp], kind[grp] = pad_p.cpu().numpy(), False, 2 if back else 1
-                    if back:
+                        pad_p, tgt, pst = plan(net, th, h[idx], n=a.cands, k=a.horizon, kappa=a.kappa, m=mgoal if how == "back" else mrun, goal=gvec[idx] if how == "back" else None,
+                                               gen=gen, force=None if F is None else torch.as_tensor(F, device=dev), pw=0.0 if how == "back" else a.pw)
+                    hp[grp], held[grp], kind[grp] = pad_p.cpu().numpy(), False, {"start": 3, "cont": 3, "back": 2, "free": 1}[how]
+                    if how == "back":
                         mgoal = pst["m"] if mgoal is None else 0.99 * mgoal + 0.01 * pst["m"]
                         acc["ret_plans"] += int(grp.sum())
                         continue
                     mrun = pst["m"] if mrun is None else 0.99 * mrun + 0.01 * pst["m"]
-                    pp[grp] = tgt.float().cpu().numpy().astype(np.float16)
+                    tg = tgt.float().cpu().numpy()
+                    if F is not None:
+                        tg[:, STICK:STICK + MOVE] = 0.05 + 0.9 * hp[grp][:, 1:1 + MOVE]
+                    pp[grp] = tg.astype(np.float16)
                     acc["plans"] += int(grp.sum())
-                    for key in ("spread", "best_gap", "w_max"):
+                    for key in ("spread", "best_gap", "w_max", "gain"):
                         acc[key] += pst[key] * int(grp.sum())
-                combos = [q for qs in thinker.combos[-32:] for q in qs if q] if thinker is not None else []
-                hand = due & ~toward & (rng.random(n) < a.hands) if combos else np.zeros(n, bool)
-                for i in np.flatnonzero(toward | np.asarray(first, bool)):
-                    seqs[i] = []
-                eps = due & (rng.random(n) < a.eps)
-                hand |= due & np.array([len(q) > 0 for q in seqs])
-                hp = hands(hp, hand, combos, rng, eps, seqs)
-                kind[hand], kind[eps] = 3, 4
-                acc["hands"] += int(hand.sum())
-                acc["eps"] += int(eps.sum())
+                    if how == "start":
+                        pick = pst["pick"].cpu().numpy()
+                        for r_, i in enumerate(ids):
+                            a_s[i] = F[r_ * a.cands + pick[r_]]
+                            pressed = np.flatnonzero(a_s[i].any(-1))
+                            a_len[i] = min(a.horizon, (int(pressed[-1]) + 1 if len(pressed) else 0) + a.tail)
+                            a_code[i], a_j[i], a_row[i], a_spot[i], a_born[i] = codes[r_], 0, row, goal[i], front.born[goal[i]]
+                            a_phi0[i] = a_peak[i] = phis[i]
+                            prac_life[(int(i), int(lives.lid[i]))] = int(goal[i])
+                a_j[start | cont] += 1
                 since[due] = 0
             since += 1
             if learn:
@@ -1006,6 +1064,18 @@ def play(a):
                             ee = norm(net.gemb(torch.as_tensor(xs, device=dev)).float(), dim=-1)
                         front.see(ee, xs, np.array([vls[k] for k in ok]) / 5.0, np.round(ring.sc[rr, i, 5].astype(np.float32) * 120), t, count=False)
                         acc["rated_in"] += len(ok)
+                while thinker.advice:
+                    i, life, r_, codes = thinker.advice.pop()
+                    j = prac_life.get((i, life))
+                    if j is None and front.ready and ring.lo() <= r_ < ring.t:
+                        xs = np.ascontiguousarray(ring.x[r_ % ring.c, i][None])
+                        rt_ = float(ring.rt[r_ % ring.c, i])
+                        with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
+                            ee = norm(net.gemb(torch.as_tensor(xs, device=dev)).float(), dim=-1)
+                        j = int(front.see(ee, xs, np.array([rt_ / 5.0 if np.isfinite(rt_) else 0.0]), np.round(ring.sc[r_ % ring.c, i, 5:6].astype(np.float32) * 120), t, count=False)[0])
+                    if j is not None:
+                        front.advise(j, codes)
+                        acc["advised"] += 1
             if archive is not None:
                 archive.add(t, frames, hp, lives_seen, first)
             if stuck.any():
@@ -1034,7 +1104,7 @@ def play(a):
                     front.refresh(net, dev, ring, rng)
                     gvec = norm(net.gemb(torch.as_tensor(gx, device=dev)).float(), dim=-1)
                 if learn and time.time() - t_front >= 600:
-                    front.save(run / "frontier.npz")
+                    front.save(run / "frontier.npz", ring)
                     t_front = time.time()
                 t_load = time.time()
             if time.time() - t_log >= a.log_every:
@@ -1046,9 +1116,11 @@ def play(a):
                         "held": round(acc["held"] / max(acc["ticks"], 1), 4), "press": dict(zip(BUTTONS[:NB], (acc["press"] / max(acc["ticks"], 1)).round(4).tolist())),
                         "stick_entropy": round(float(-(pr[pr > 0] * np.log(pr[pr > 0])).sum()), 3), "v": round(acc["v"] / steps, 4), "plans": acc["plans"],
                         "plan_spread": round(acc["spread"] / max(acc["plans"], 1), 4), "plan_best_gap": round(acc["best_gap"] / max(acc["plans"], 1), 4),
-                        "plan_w_max": round(acc["w_max"] / max(acc["plans"], 1), 4), "plan_m": None if mrun is None else round(mrun, 5), "lives": np.asarray(lives_seen).tolist()}
+                        "plan_w_max": round(acc["w_max"] / max(acc["plans"], 1), 4), "plan_gain": round(acc["gain"] / max(acc["plans"], 1), 4), "plan_m": None if mrun is None else round(mrun, 5), "lives": np.asarray(lives_seen).tolist()}
                 rowl["front"] = {"n": front.n, "delta": round(front.delta, 4), "goals": acc["goals"], "reached": acc["reached"], "ret_timeout": acc["ret_timeout"],
-                                 "returning": int(toward.sum()), "at_goal": int(at.sum()), "anchored": int(anchor.sum()), "ret_plans": acc["ret_plans"], "hands": acc["hands"], "eps": acc["eps"], "rated_in": acc["rated_in"],
+                                 "returning": int(toward.sum()), "at_goal": int(at.sum()), "anchored": int(anchor.sum()), "ret_plans": acc["ret_plans"], "rated_in": acc["rated_in"], "advised": acc["advised"], "attempts": acc["att"], "att_ended": acc["att_end"],
+                                 "att_hit": acc["att_hit"], "att_terra": acc["att_terra"], "att_gain": round(acc["att_gain"] / max(acc["att_end"], 1), 4),
+                                 "moves": {move_name(c): k for c, k in sorted(kinds_seen.items(), key=lambda kv: -kv[1])[:6]}, "spots_tried": len(front.kinds), "spots_advised": len(front.moves),
                                  "top_prog": round(float(front.prog[:front.n].max()), 3) if front.n else None, "top_star": int(front.star[:front.n].max()) if front.n else 0}
                 if thinker is not None:
                     rowl["thinker"] = dict(thinker.stats) | {"s2": s2.stats(), "bar": thinker.tbar.value(), "queue": len(thinker.queue),
@@ -1057,6 +1129,7 @@ def play(a):
                 print(json.dumps(rowl), flush=True)
                 t_log = now
                 acc = {k: (np.zeros_like(v) if isinstance(v, np.ndarray) else 0 if isinstance(v, int) else 0.0) for k, v in acc.items()}
+                kinds_seen = {}
             if (run / "STOP").exists():
                 break
     finally:
@@ -1072,7 +1145,7 @@ def play(a):
         env.close()
         for p in procs:
             p.join(900)
-        front.save(run / "frontier.npz")
+        front.save(run / "frontier.npz", ring)
         if learn:
             ring.save(run / "learner_replay.npz")
         if reserve is not None:
@@ -1128,8 +1201,9 @@ def play_args(argv):
     ap.add_argument("--coin-pay", type=float, default=0.1)
     ap.add_argument("--star-pay", type=float, default=50.0)
     ap.add_argument("--min-life", type=float, default=20.0)
-    ap.add_argument("--hands", type=float, default=0.25, help="share of practice decisions on which Terra's named buttons are pressed")
-    ap.add_argument("--eps", type=float, default=0.02, help="share of decisions that press a random pad, so no move is ever ruled out")
+    ap.add_argument("--tail", type=int, default=3, help="chunks of 0.3 s a practice move runs on after its last press, to see what it did")
+    ap.add_argument("--puct", type=float, default=1.0, help="weight of the prior and count term when practice chooses its next move at a spot")
+    ap.add_argument("--pw", type=float, default=1.0, help="weight of the imagined rise of the progress sense in the planner's score")
     ap.add_argument("--practise", type=float, default=60.0, help="seconds of practice after reaching a frontier moment, then the next goal")
     ap.add_argument("--return-max", type=float, default=180.0, help="seconds allowed to get back to a frontier moment before practising where the body is")
     ap.add_argument("--front-cap", type=int, default=4096)

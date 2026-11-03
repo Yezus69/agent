@@ -1,3 +1,5 @@
+import json
+
 import numpy as np
 import torch
 import torch.nn as nn
@@ -15,6 +17,8 @@ GEDGE = torch.tensor([0, 1, 2, 3, 4, 6, 8, 11, 16, 22, 32, 45, 64, 90, 128, 181,
 NG = len(GEDGE)
 GGAMMA = 0.98
 GFAR = 2700
+MOVE = 3
+BASIC = tuple(range(8))
 SIZES ={"S": dict(d=384, layers=6, heads=6, dyn=1024), "M": dict(d=768, layers=12, heads=12, dyn=2048), "L": dict(d=1024, layers=16, heads=16, dyn=3072)}
 
 
@@ -253,30 +257,36 @@ def improved(lg, first, r, e):
 
 
 @torch.no_grad()
-def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None):
+def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=None, pw=0.0):
     B = h.shape[0]
     hh = h.repeat_interleave(n, 0)
     gg = None if goal is None else goal.repeat_interleave(n, 0)
     half = ((torch.arange(B * n, device=h.device) % n) < n // 2)[:, None]
     score = torch.zeros(B * n, device=h.device)
     alive = torch.ones(B * n, device=h.device)
+    gain = torch.zeros(B * n, device=h.device)
+    p0 = net.prog(hh).float()[:, 0] if pw and gg is None else None
     disc, first = 1.0, None
     for j in range(k):
         lg = net.pi(hh).float() if gg is None else torch.where(half, net.gout(hh, gg)[..., :NA].float(), net.pi(hh).float())
         if j == 0:
             lg0 = lg.view(B, n, -1)[:, 0]
         pad = sample(lg, gen)
+        if force is not None:
+            pad[:, 1:1 + MOVE] = force[:, j].to(pad.device, pad.dtype)
         if j == 0:
             first = pad
         hh = net.dyn(hh, pad32(pad).unsqueeze(1).expand(-1, CHUNK, -1).to(hh.dtype))
         if gg is None:
             score += disc * alive * th.mean(net.rew(hh))
+            if p0 is not None:
+                gain = torch.maximum(gain, alive * (net.prog(hh).float()[:, 0] - p0))
         else:
             score = torch.maximum(score, alive * GGAMMA ** (j + 1) * reach(net.gout(hh, gg)[..., NA:]))
         alive = alive * (1 - torch.sigmoid(net.dead(hh).float()[:, 0]))
         disc *= GAMMA ** CHUNK
     if gg is None:
-        score = score + disc * alive * net.values(hh, th).min(-1).values
+        score = score + disc * alive * net.values(hh, th).min(-1).values + pw * gain
     score = score.view(B, n)
     raw = score.std(-1)
     m = raw.median() if m is None else torch.as_tensor(float(m), device=h.device)
@@ -286,7 +296,8 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None):
     first = first.view(B, n, -1)
     pad = first[torch.arange(B, device=h.device), pick]
     target = improved(lg0, first, torch.ones_like(f), f.exp())
-    st = {"spread": float(raw.mean()), "m": float(raw.median()), "best_gap": float((score.max(-1).values - score.mean(-1)).mean()), "w_max": float(w.max(-1).values.mean())}
+    st = {"spread": float(raw.mean()), "m": float(raw.median()), "best_gap": float((score.max(-1).values - score.mean(-1)).mean()), "w_max": float(w.max(-1).values.mean()),
+          "pick": pick, "gain": float(gain.view(B, n)[torch.arange(B, device=h.device), pick].mean())}
     return pad, target, st
 
 
@@ -616,6 +627,7 @@ class Frontier:
         self.star = np.zeros(cap, np.int16)
         self.visits, self.tries, self.hits, self.born = (np.zeros(cap, np.int64) for _ in range(4))
         self.n, self.delta, self.e, self.ready = 0, 0.9, None, False
+        self.att, self.kinds, self.moves = {}, {}, {}
 
     def score(self):
         n = self.n
@@ -623,12 +635,59 @@ class Frontier:
         r = (np.argsort(np.argsort(key, kind="stable"), kind="stable") + 1) / n
         return np.exp((r - 1.0) / self.q) * (1.0 + self.hits[:n]) / (2.0 + self.tries[:n]) / np.sqrt(1.0 + self.visits[:n])
 
-    def pick(self, rng):
+    def pick(self, rng, w=None):
         if not self.n:
             return -1
-        s = self.score()
+        s = self.score() * (1.0 if w is None else np.asarray(w, np.float64)[:self.n])
         p = (1.0 - self.floor) * s / s.sum() + self.floor / self.n
         return int(rng.choice(self.n, p=p / p.sum()))
+
+    def forget(self, j):
+        for c in self.kinds.pop(j, set()):
+            self.att.pop((j, c), None)
+        self.moves.pop(j, None)
+
+    def record(self, j, c, body, r0, r1, gain, born, cap=256):
+        if j < 0 or j >= self.n or int(self.born[j]) != int(born):
+            return False
+        a = self.att.setdefault((j, int(c)), [0, []])
+        a[0] += 1
+        a[1] = (a[1] + [(int(body), int(r0), int(r1), float(gain))])[-16:]
+        ks = self.kinds.setdefault(j, set())
+        ks.add(int(c))
+        if sum(self.att[(j, k)][0] for k in ks) >= cap:
+            for k in ks:
+                self.att[(j, k)][0] //= 2
+        return True
+
+    def outcomes(self, ring, j, c, after=10):
+        out = []
+        for b, r0, r1, g in self.att.get((j, int(c)), [0, []])[1]:
+            lo, hi = max(r0, ring.lo()), min(r1 + after, ring.t - 1)
+            out.append(g + (float(ring.r[np.arange(lo, hi + 1) % ring.c, b].sum()) if hi >= lo else 0.0))
+        return out
+
+    def choose(self, j, prior, ring, rng, c=1.0):
+        ks = sorted(prior)
+        n = np.array([self.att.get((j, k), [0])[0] for k in ks], np.float64)
+        qs = [self.outcomes(ring, j, k) for k in ks]
+        seen = [np.mean(v) for v in qs if v]
+        base = float(np.mean(seen)) if seen else 0.0
+        q = np.array([np.mean(v) if v else base for v in qs])
+        s = q + c * np.array([prior[k] for k in ks]) * np.sqrt(n.sum() + 1.0) / (1.0 + n)
+        top = np.flatnonzero(s >= s.max() - 1e-9)
+        return ks[int(rng.choice(top))]
+
+    def advise(self, j, codes, most=8):
+        if 0 <= j < self.n and codes:
+            old = self.moves.get(j, [])
+            self.moves[j] = (list(dict.fromkeys([int(c) for c in codes] + old)))[:most]
+
+    def note(self, j, ring, most=8):
+        if j is None or not 0 <= j < self.n:
+            return ""
+        rows = sorted(((self.att[(j, c)][0], c, max(self.outcomes(ring, j, c) or [0.0])) for c in self.kinds.get(j, ())), reverse=True)[:most]
+        return "; ".join(f"{move_name(c)}: {n} tries, best rise {5.0 * b:+.1f}" for n, c, b in rows)
 
     def evict(self):
         s = self.score()
@@ -658,6 +717,7 @@ class Frontier:
                     out[i] = j
                     continue
             j = self.n if self.n < self.cap else self.evict()
+            self.forget(j)
             self.x[j], self.prog[j], self.star[j], self.e[j] = x[i], prog[i], star[i], e[i].float()
             self.visits[j], self.tries[j], self.hits[j], self.born[j] = 1, 0, 0, t
             self.n = max(self.n, j + 1)
@@ -679,10 +739,13 @@ class Frontier:
                 e2 = F.normalize(net.gemb(torch.as_tensor(ring.x[(r[ok] + span) % ring.c, b[ok]], device=dev)).float(), dim=-1)
                 self.delta, self.ready = float((e1 * e2).sum(-1).median()), True
 
-    def save(self, path):
+    def save(self, path, ring=None):
         n = self.n
+        far = -10 ** 12
+        att = [[j, c, a[0], [(r[0], far, far, v) for r, v in zip(a[1], self.outcomes(ring, j, c))] if ring is not None else [(r[0], far, far, r[3]) for r in a[1]]]
+               for (j, c), a in self.att.items()]
         np.savez(path, x=self.x[:n], prog=self.prog[:n], star=self.star[:n], visits=self.visits[:n], tries=self.tries[:n], hits=self.hits[:n], born=self.born[:n],
-                 delta=self.delta)
+                 delta=self.delta, att=json.dumps(att), moves=json.dumps({str(j): m for j, m in self.moves.items()}))
 
     def load(self, path):
         with np.load(path) as z:
@@ -690,18 +753,68 @@ class Frontier:
             for k in ("x", "prog", "star", "visits", "tries", "hits", "born"):
                 getattr(self, k)[:n] = z[k][:n]
             self.n, self.delta, self.ready = n, float(z["delta"]), True
+            self.att, self.kinds, self.moves = {}, {}, {}
+            for j, c, cnt, rows in json.loads(str(z["att"])) if "att" in z.files else []:
+                if j < n:
+                    self.att[(j, c)] = [cnt, [tuple(r) for r in rows]]
+                    self.kinds.setdefault(j, set()).add(c)
+            self.moves = {int(j): m for j, m in json.loads(str(z["moves"])).items() if int(j) < n} if "moves" in z.files else {}
 
 
-def hands(pad, on, combos, rng, eps_on=None, steps=None):
-    out = pad.copy()
-    steps = steps if steps is not None else [[] for _ in range(len(pad))]
-    for i in np.flatnonzero(on):
-        if not steps[i] and combos:
-            steps[i] = list(combos[int(rng.integers(len(combos)))])
-        if steps[i]:
-            m = steps[i].pop(0)
-            out[i, 1:1 + NB] = [(m >> j) & 1 for j in range(NB)]
-    for i in np.flatnonzero(eps_on if eps_on is not None else np.zeros(len(pad), bool)):
-        out[i, 0] = rng.integers(STICK)
-        out[i, 1:1 + NB] = rng.random(NB) < 0.25
+def move_code(steps):
+    steps = [int(s) & 7 for s in steps if int(s) & 7][:3]
+    return sum(s << (3 * i) for i, s in enumerate(steps))
+
+
+def move_steps(c):
+    out = []
+    while c:
+        out.append(c & 7)
+        c >>= 3
     return out
+
+
+def move_name(c):
+    return " then ".join("+".join(b for j, b in enumerate("ABZ") if s >> j & 1) for s in move_steps(c)) or "no press"
+
+
+def move_of(bits):
+    b = np.asarray(bits).astype(np.int64).reshape(-1, MOVE)
+    steps, prev = [], 0
+    for v in (b[:, 0] | b[:, 1] << 1 | b[:, 2] << 2).tolist():
+        if v and v != prev:
+            steps.append(v)
+        prev = v
+    return move_code(steps)
+
+
+def schedules(c, n, k, rng):
+    st = move_steps(c)
+    out = np.zeros((n, k, MOVE), np.uint8)
+    for r in range(n):
+        for tries in range(2):
+            t, at = (int(rng.integers(0, 3)), []) if tries == 0 else (0, [])
+            for i, s in enumerate(st):
+                hold = int(rng.integers(1, 3)) if tries == 0 else 1
+                at.append((t, hold, s))
+                same = i + 1 < len(st) and st[i + 1] == s
+                t += hold + (int(rng.integers(0, 3)) if tries == 0 else 0) + same
+            if not at or at[-1][0] + at[-1][1] <= k:
+                break
+        for t, hold, s in at:
+            out[r, t:min(k, t + hold)] = [(s >> j) & 1 for j in range(MOVE)]
+    return out
+
+
+def move_prior(terra, b, rng, k=10, n=64, floor=0.02):
+    pr = {}
+    for c in terra:
+        pr[c] = pr.get(c, 0.0) + 0.5 / len(terra)
+    bits = rng.random((n, k, MOVE)) < np.asarray(b, np.float64)[:MOVE]
+    for r in range(n):
+        c = move_of(bits[r])
+        pr[c] = pr.get(c, 0.0) + (0.5 if terra else 1.0) / n
+    for c in BASIC:
+        pr[c] = pr.get(c, 0.0) + floor
+    s = sum(pr.values())
+    return {c: v / s for c, v in pr.items()}

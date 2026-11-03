@@ -376,20 +376,119 @@ def test_frontier_choice_can_reach_every_moment_and_leans_to_the_furthest():
     assert (picks > 0).all() and picks.argmax() == 49, picks
 
 
-def test_hands_press_terra_buttons_step_by_step_and_random_pads_leave_no_move_out():
-    from couch.agent.one import NB, STICK, hands
-    pad = np.zeros((4, 1 + NB), np.uint8)
+def test_a_move_is_its_presses_held_presses_merge_and_a_gap_splits_two():
+    from couch.agent.one import move_code, move_name, move_of
+    a, z = [1, 0, 0], [0, 0, 1]
+    assert move_name(move_of([a, a, [0, 0, 0], z, [0, 0, 0]])) == "A then Z"
+    assert move_name(move_of([a, [0, 0, 0], a])) == "A then A" and move_name(move_of([a, a])) == "A"
+    assert move_name(move_of([[1, 0, 1]])) == "A+Z" and move_of(np.zeros((10, 3))) == 0 and move_name(0) == "no press"
+    assert move_of([a, z]) == move_code([1, 4]) == move_code([1 | 8, 4 | 16])
+
+
+def test_every_timing_a_practice_move_is_tried_with_is_that_move_and_the_timings_differ():
+    from couch.agent.one import move_code, move_of, schedules
     rng = np.random.default_rng(0)
-    out = hands(pad, np.array([True, False, True, False]), [(0b101,)], rng)
-    assert out[[0, 2], 1:].tolist() == [[1, 0, 1, 0, 0, 0, 0]] * 2 and not out[[1, 3]].any()
-    steps = [[] for _ in range(4)]
-    first = hands(pad, np.array([True, False, False, False]), [(0b001, 0b100)], rng, steps=steps)
-    second = hands(pad, np.array([True, False, False, False]), [(0b001, 0b100)], rng, steps=steps)
-    assert first[0, 1:4].tolist() == [1, 0, 0] and second[0, 1:4].tolist() == [0, 0, 1] and steps[0] == []
-    seen = set()
-    for _ in range(400):
-        seen |= set(hands(pad, np.zeros(4, bool), [], rng, np.ones(4, bool))[:, 0].tolist())
-    assert seen == set(range(STICK))
+    for steps in ([1, 4], [1, 1, 1], [4, 1], [2], [5]):
+        c = move_code(steps)
+        sc = schedules(c, 64, 10, rng)
+        assert all(move_of(x) == c for x in sc), steps
+        assert len({x.tobytes() for x in sc}) > 4, steps
+
+
+def test_the_planner_keeps_forced_presses_on_every_candidate_and_returns_its_pick():
+    from couch.agent.one import MOVE, schedules, move_code
+    net, th = small(), TwoHot()
+    rng = np.random.default_rng(1)
+    h = torch.randn(2, net.d)
+    F = torch.as_tensor(np.concatenate([schedules(move_code([1, 4]), 16, 10, rng), schedules(move_code([2]), 16, 10, rng)]))
+    with torch.no_grad():
+        pad, tgt, st = plan(net, th, h, n=16, k=10, force=F, pw=1.0)
+    pick = st["pick"].numpy()
+    for b in range(2):
+        assert pad[b, 1:1 + MOVE].tolist() == F[b * 16 + pick[b], 0].tolist()
+    assert torch.allclose(tgt[:, :25].sum(-1), torch.ones(2), atol=1e-4) and np.isfinite(st["gain"])
+
+
+def test_practice_tries_every_move_at_a_spot_then_keeps_to_the_one_that_paid():
+    from couch.agent.one import Frontier
+    fr = Frontier(cap=4)
+    fr.n = 1
+    ring = Ring(64 * 2, 2)
+    rng = np.random.default_rng(0)
+    prior = {c: 0.25 for c in (0, 1, 2, 4)}
+    picks = []
+    for k in range(60):
+        c = fr.choose(0, prior, ring, rng)
+        picks.append(c)
+        fr.record(0, c, 0, 0, 3, 1.0 if c == 4 else 0.0, 0)
+    assert set(picks) == {0, 1, 2, 4} and picks[20:].count(4) > 30, picks
+
+
+def test_a_pay_that_reaches_the_rows_of_a_try_after_it_ended_counts_for_its_move():
+    from couch.agent.one import Frontier
+    fr = Frontier(cap=4)
+    fr.n = 1
+    ring = Ring(64 * 2, 2)
+    for _ in range(40):
+        ring.add(np.zeros((2, 15, 20, 64), np.int8), np.zeros((2, 8), np.uint8), np.zeros(2, bool), np.ones(2, bool), np.zeros(2, bool), np.zeros(2, np.uint8),
+                 np.zeros(2, np.int32), np.zeros((2, NSC), np.float16))
+    fr.record(0, 1, 0, 10, 15, 0.0, 0)
+    fr.record(0, 2, 0, 20, 25, 0.0, 0)
+    rng = np.random.default_rng(0)
+    assert fr.outcomes(ring, 0, 1) == [0.0]
+    ring.reward(16, 0, 2.0)
+    assert fr.outcomes(ring, 0, 1) == [2.0] and fr.outcomes(ring, 0, 2) == [0.0]
+    assert all(fr.choose(0, {1: 0.5, 2: 0.5}, ring, rng, c=0.1) == 1 for _ in range(10))
+
+
+def test_a_spot_taken_over_by_a_new_place_forgets_its_tries_and_its_advice():
+    from couch.agent.one import Frontier
+    fr = Frontier(cap=2)
+    e, x = torch.eye(3), np.zeros((1, 15, 20, 64), np.int8)
+    fr.see(e[[0]], x, np.array([5.0]), np.array([0]), 0)
+    fr.see(e[[1]], x, np.array([1.0]), np.array([0]), 1)
+    low = int(np.argmin(fr.prog[:2]))
+    assert fr.record(low, 1, 0, 0, 3, 0.5, fr.born[low])
+    fr.advise(low, [1])
+    old = int(fr.born[low])
+    fr.see(e[[2]], x, np.array([3.0]), np.array([0]), 9)
+    assert int(fr.born[low]) == 9 and (low, 1) not in fr.att and low not in fr.moves
+    assert not fr.record(low, 1, 0, 0, 3, 0.5, old)
+
+
+def test_terra_advice_and_tries_at_a_spot_survive_save_and_load_and_show_in_its_notebook(tmp_path):
+    from couch.agent.one import Frontier, move_code
+    fr = Frontier(cap=4)
+    fr.see(torch.eye(2)[[0]], np.zeros((1, 15, 20, 64), np.int8), np.array([1.0]), np.array([0]), 0)
+    az = move_code([1, 4])
+    fr.advise(0, [az])
+    fr.record(0, az, 0, 0, 3, 0.4, 0)
+    fr.save(tmp_path / "f.npz")
+    g = Frontier(cap=4)
+    g.load(tmp_path / "f.npz")
+    ring = Ring(64 * 2, 2)
+    assert g.moves == {0: [az]} and g.att[(0, az)][0] == 1 and "A then Z: 1 tries, best rise +2.0" in g.note(0, ring)
+    live = Ring(64 * 2, 2)
+    for _ in range(40):
+        live.add(np.zeros((2, 15, 20, 64), np.int8), np.zeros((2, 8), np.uint8), np.zeros(2, bool), np.ones(2, bool), np.zeros(2, bool), np.zeros(2, np.uint8),
+                 np.zeros(2, np.int32), np.zeros((2, NSC), np.float16))
+    fr.record(0, az, 0, 5, 8, 0.0, 0)
+    live.reward(9, 0, 3.0)
+    fr.save(tmp_path / "f2.npz", live)
+    g.load(tmp_path / "f2.npz")
+    later = Ring(64 * 2, 2)
+    for _ in range(40):
+        later.add(np.zeros((2, 15, 20, 64), np.int8), np.zeros((2, 8), np.uint8), np.zeros(2, bool), np.ones(2, bool), np.zeros(2, bool), np.zeros(2, np.uint8),
+                  np.zeros(2, np.int32), np.zeros((2, NSC), np.float16))
+    later.reward(6, 0, 50.0)
+    assert sorted(g.outcomes(later, 0, az)) == [3.0, 3.4]
+
+
+def test_the_move_prior_keeps_every_one_press_move_possible_and_leans_to_terra():
+    from couch.agent.one import BASIC, move_code, move_prior
+    az = move_code([1, 4])
+    pr = move_prior([az], [0.05, 0.05, 0.05], np.random.default_rng(0))
+    assert all(pr.get(c, 0) > 0 for c in BASIC) and pr[az] > 0.4 and abs(sum(pr.values()) - 1) < 1e-9
 
 
 def test_terra_buttons_parse_chords_and_moves_of_several_steps():
