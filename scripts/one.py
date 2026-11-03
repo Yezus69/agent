@@ -847,7 +847,8 @@ def play(a):
     if a.frontier_from:
         front.load(a.frontier_from)
     front.refresh(net, dev)
-    goal, t_goal, prac = np.full(n, -1), np.zeros(n, int), np.zeros(n, int)
+    goal, t_goal, prac, t_anc = np.full(n, -1), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int)
+    anchor, level, phis = np.zeros(n, bool), np.full(n, np.inf), np.zeros(n)
     gx = np.zeros((n, *ring.x.shape[2:]), np.int8)
     gvec = torch.zeros(n, net.d, device=dev)
     mgoal = None
@@ -916,26 +917,31 @@ def play(a):
                 vt = net.values(h, th).min(-1).values.float()
                 e_now = norm(net.gemb(tok.to(torch.int8)).float(), dim=-1)
                 phi = net.prog(h).float()[:, 0]
-            vt_np = vt.cpu().numpy()
+            vt_np, phi_np = vt.cpu().numpy(), phi.cpu().numpy()
             lit_now = ~np.asarray(dark, bool)
             if t % 10 == 0 and lit_now.any() and front.ready:
                 li = np.flatnonzero(lit_now)
-                front.see(e_now[li], tok_np[li], phi.cpu().numpy()[li], (np.asarray(counters.star_ref) if counters is not None else np.zeros(n))[li], t)
-            at = (goal >= 0) & ((e_now * gvec).sum(-1) >= front.delta).cpu().numpy()
-            new_hit = at & (prac == 0)
-            np.add.at(front.hits, goal[new_hit], 1)
-            acc["reached"] += int(new_hit.sum())
-            prac[at] += 1
-            late = (goal >= 0) & (prac == 0) & (t - t_goal >= 10 * a.return_max)
+                front.see(e_now[li], tok_np[li], phi_np[li], (np.asarray(counters.star_ref) if counters is not None else np.zeros(n))[li], t)
+            phis = np.where(np.asarray(first, bool), phi_np, 0.9 * phis + 0.1 * phi_np)
+            near = ((e_now * gvec).sum(-1) >= front.delta).cpu().numpy()
+            arrive = (goal >= 0) & ~anchor & (near | (phis >= level))
+            np.add.at(front.hits, goal[arrive], 1)
+            acc["reached"] += int(arrive.sum())
+            for i in np.flatnonzero(arrive):
+                gx[i], gvec[i] = tok_np[i], e_now[i]
+            anchor[arrive], t_anc[arrive], near[arrive] = True, t, True
+            prac[anchor & near] += 1
+            late = (goal >= 0) & ~anchor & (t - t_goal >= 10 * a.return_max)
             acc["ret_timeout"] += int(late.sum())
-            done = np.asarray(first, bool) | late | (prac >= 10 * a.practise) | (t - t_goal >= 10 * (a.return_max + 2 * a.practise)) | ((goal < 0) & (t - t_goal >= 10 * a.practise))
+            done = np.asarray(first, bool) | late | (anchor & ((prac >= 10 * a.practise) | (t - t_anc >= 20 * a.practise))) | ((goal < 0) & (t - t_goal >= 10 * a.practise))
             for i in np.flatnonzero(done):
                 g = front.pick(rng) if mode[i] else -1
-                goal[i], t_goal[i], prac[i], at[i] = g, t, 0, False
+                goal[i], t_goal[i], prac[i], anchor[i], level[i] = g, t, 0, False, front.prog[g] - 0.5 if g >= 0 else np.inf
                 if g >= 0:
                     front.tried(g)
                     gx[i], gvec[i] = front.x[g], front.e[g]
                     acc["goals"] += 1
+            at = anchor & near
             toward = (goal >= 0) & ~at
             hp, held, kind = prev_pad.copy(), np.ones(n, bool), np.zeros(n, np.uint8)
             pp = np.zeros((n, NA), np.float16)
@@ -1030,7 +1036,7 @@ def play(a):
                         "plan_spread": round(acc["spread"] / max(acc["plans"], 1), 4), "plan_best_gap": round(acc["best_gap"] / max(acc["plans"], 1), 4),
                         "plan_w_max": round(acc["w_max"] / max(acc["plans"], 1), 4), "plan_m": None if mrun is None else round(mrun, 5), "lives": np.asarray(lives_seen).tolist()}
                 rowl["front"] = {"n": front.n, "delta": round(front.delta, 4), "goals": acc["goals"], "reached": acc["reached"], "ret_timeout": acc["ret_timeout"],
-                                 "returning": int(toward.sum()), "at_goal": int(at.sum()), "ret_plans": acc["ret_plans"], "hands": acc["hands"], "eps": acc["eps"], "rated_in": acc["rated_in"],
+                                 "returning": int(toward.sum()), "at_goal": int(at.sum()), "anchored": int(anchor.sum()), "ret_plans": acc["ret_plans"], "hands": acc["hands"], "eps": acc["eps"], "rated_in": acc["rated_in"],
                                  "top_prog": round(float(front.prog[:front.n].max()), 3) if front.n else None, "top_star": int(front.star[:front.n].max()) if front.n else 0}
                 if thinker is not None:
                     rowl["thinker"] = dict(thinker.stats) | {"s2": s2.stats(), "bar": thinker.tbar.value(), "queue": len(thinker.queue),
