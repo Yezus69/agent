@@ -101,3 +101,19 @@ negative outcomes do not reach motor gradients. No queued idea authorizes more t
   (3) hand-set pieces cut where a learned one does the job; (4) M live (the learner is replay-ratio-bound at 4.1 of S's 11.6
   updates/s). Prior: A32 MuZero-style search (10-04), A42 64-proposal planner without a policy (10-20), A05 imagination AC (08-18);
   R323 search worse than habit; R351 floor added. Read at O3-run's verdict.
+
+- **2026-11-02 night, owner (after R359/R361): search inside training as in AlphaZero/MuZero; practice at the frontier; precise
+  acts; past and future information; all stars; the infinite-compute bar.** His words: "planning and search needs to be part of
+  the training. search improves results, look at muzero or alpha zero"; "death going down is not a good metric"; "for chomp star
+  you need to do precise actions and you need to plan for that. our agent needs to learn fast and practice at frontier as much as
+  possible. planning needs past info and future info"; "Given infinite compute to our system, it should get all stars". Dig on
+  O3-run's recorded play (runs/lab/O3-run/20261102-160902/post_dig_{learn,control}.json, telemetry for evaluation only): 0.11% of
+  course time within 300 u of the post (control 0.07%); visits 0.6 s median, 657 of 681 end by walking away; 3 of 412 course
+  deaths within 300 u; 109 s from course entry to the post; ground pounds 48 per course-hour but none within 60 u of the post and
+  one within 150 u; 30 stake-top landings of 0.2 s, 28 fell or walked off; Terra named Z in 468 of 1,243 button answers, but one's
+  planner cancels its suggestions by importance weights unless the world model already scores them higher (plan(): w = softmax(f
+  + corr)), and the model has never seen a pound on the post. Prior: T45/A32 MuZero-style slice (10-04, killed at 30 min on a
+  model gate, code lost); v3 already searches every move and trains the policy toward the search's choice (AlphaZero's loop
+  without a tree, reanalyse or search-bootstrapped values), 20 live minutes so far; R328-R335, the only five pounds on the post,
+  came from Terra's buttons carried out at the post on a frozen habit; T03/T23/R214 return-then-explore variants. Bears on Q4
+  directly: the frontier cannot climb while practice there is 0.1% of play. Discussed 11-02 night.

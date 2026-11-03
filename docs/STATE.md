@@ -37,6 +37,10 @@
   there and kept dying there (course deaths flat at about 2.5). The s9001 curve is flat within read noise (12-24 of 48).
 - R360 (O4-fit VN): the 122M network fitted 96 min (48k updates) loses to the live 28M (110k updates) on every gate (5.1-s AUC
   0.79 vs 0.89, value 0.26 vs 0.32). Not compute-matched; S stays.
+- Dig (owner 22:45, recorded play only; post_dig_*.json in O3-run's dir): Mario spends 0.11% of his course time within 300 u of
+  the post; visits last 0.6 s and end by walking away (657 of 681), not by the chomp (3 of 412 course deaths there); 109 s from
+  course entry to the post; 48 ground pounds per course-hour, none on the post (1 within 150 u); Terra names Z in 38% of its button
+  answers, but the planner's importance weights cancel its suggestions while the world model is indifferent (R354's fix).
 - Surgery on O3-run (pooled): value correlation 0.97 (control 0.91), credit before Terra's pay +0.42-0.46 vs random +0.12.
 - Film: runs/lab/O3-run/20261102-160902/film_s9001_bodies0-3.mp4 (start | after 4 h old search | after 4 h new search).
 
