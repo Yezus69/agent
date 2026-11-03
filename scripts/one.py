@@ -291,10 +291,17 @@ def combo_masks(texts, names):
     idx = {n.upper().replace("-", "_"): j for j, n in enumerate(names)}
     out = []
     for s in texts or []:
-        parts = [p for p in re.split(r"\+|,|\bthen\b|\s+", str(s).upper().replace("-", "_")) if p]
-        bits = [idx[p] for p in parts if p in idx]
-        if bits and len(bits) == len(parts):
-            out.append(sum(1 << b for b in set(bits)))
+        steps = []
+        for step in re.split(r",|\bTHEN\b|;|->", str(s).upper().replace("-", "_")):
+            parts = [p for p in re.split(r"\+|\s+", step) if p]
+            bits = [idx[p] for p in parts if p in idx]
+            if parts and bits and len(bits) == len(parts):
+                steps.append(sum(1 << b for b in set(bits)))
+            elif parts:
+                steps = []
+                break
+        if steps:
+            out.append(tuple(steps[:4]))
     return sorted(set(out))
 
 
@@ -476,7 +483,7 @@ class Thinker:
         named = [m for m in self.combos[-32:] if m]
         if not named:
             return np.zeros(NB, bool)
-        share = np.mean([[any(c >> j & 1 for c in m) for j in range(NB)] for m in named], 0)
+        share = np.mean([[any(c >> j & 1 for q in m for c in q) for j in range(NB)] for m in named], 0)
         return share >= 0.25
 
     def book(self, h):
@@ -572,7 +579,7 @@ class Thinker:
                     cv2.imwrite(str(self.run / "judge_sheets" / f"{key}_{s_}.jpg"), im[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 90])
             text = game_review_prompt(self.brief, h, len(kk), secs, rub, True).rsplit(" Answer with JSON:", 1)[0] + (
                 " Also give, as \"buttons\", one to four controller button combinations for the next move that would get nearer the star nearest to being won, using only "
-                "these button names: " + ", ".join(BUTTONS[:NB]) + "; join buttons pressed in the same move with \"+\" (for example \"A\", \"A+Z\", \"B\"). Answer with JSON: "
+                "these button names: " + ", ".join(BUTTONS[:NB]) + "; join buttons pressed together with \"+\" (for example \"A\", \"A+Z\", \"B\") and the steps of a move made of several presses in a row with \" then \" (for example \"A then Z\"). Answer with JSON: "
                 "{\"frames\": [{\"n\": <frame number>, \"place\": \"<a few words>\", \"progress\": <0-100>}, ...], \"buttons\": [\"<combination>\", ...]}, one frames entry per frame, in order.")
             self.pending.append({"key": key, "kind": "review", "body": i, "life": life, "born": born, "end": end, "ticks": kk, "row_off": off, "held": h,
                                  "fut": self.s2.ask(text, imgs, schema=self.schema, key=key, scale=1)})
@@ -849,6 +856,7 @@ def play(a):
     front.refresh(net, dev)
     goal, t_goal, prac, t_anc = np.full(n, -1), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int)
     anchor, level, phis = np.zeros(n, bool), np.full(n, np.inf), np.zeros(n)
+    steps = [[] for _ in range(n)]
     gx = np.zeros((n, *ring.x.shape[2:]), np.int8)
     gvec = torch.zeros(n, net.d, device=dev)
     mgoal = None
@@ -968,10 +976,13 @@ def play(a):
                     acc["plans"] += int(grp.sum())
                     for key in ("spread", "best_gap", "w_max"):
                         acc[key] += pst[key] * int(grp.sum())
-                combos = [m for ms in thinker.combos[-32:] for m in ms if m] if thinker is not None else []
+                combos = [q for qs in thinker.combos[-32:] for q in qs if q] if thinker is not None else []
                 hand = due & ~toward & (rng.random(n) < a.hands) if combos else np.zeros(n, bool)
+                for i in np.flatnonzero(toward | np.asarray(first, bool)):
+                    steps[i] = []
                 eps = due & (rng.random(n) < a.eps)
-                hp = hands(hp, hand, combos, rng, eps)
+                hand |= due & np.array([len(q) > 0 for q in steps])
+                hp = hands(hp, hand, combos, rng, eps, steps)
                 kind[hand], kind[eps] = 3, 4
                 acc["hands"] += int(hand.sum())
                 acc["eps"] += int(eps.sum())

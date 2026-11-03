@@ -692,11 +692,14 @@ class Frontier:
             self.n, self.delta, self.ready = n, float(z["delta"]), True
 
 
-def hands(pad, on, combos, rng, eps_on=None):
+def hands(pad, on, combos, rng, eps_on=None, steps=None):
     out = pad.copy()
+    steps = steps if steps is not None else [[] for _ in range(len(pad))]
     for i in np.flatnonzero(on):
-        if combos:
-            m = combos[int(rng.integers(len(combos)))]
+        if not steps[i] and combos:
+            steps[i] = list(combos[int(rng.integers(len(combos)))])
+        if steps[i]:
+            m = steps[i].pop(0)
             out[i, 1:1 + NB] = [(m >> j) & 1 for j in range(NB)]
     for i in np.flatnonzero(eps_on if eps_on is not None else np.zeros(len(pad), bool)):
         out[i, 0] = rng.integers(STICK)

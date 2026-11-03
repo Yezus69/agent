@@ -376,16 +376,28 @@ def test_frontier_choice_can_reach_every_moment_and_leans_to_the_furthest():
     assert (picks > 0).all() and picks.argmax() == 49, picks
 
 
-def test_hands_press_terra_buttons_and_random_pads_leave_no_move_out():
+def test_hands_press_terra_buttons_step_by_step_and_random_pads_leave_no_move_out():
     from couch.agent.one import NB, STICK, hands
     pad = np.zeros((4, 1 + NB), np.uint8)
     rng = np.random.default_rng(0)
-    out = hands(pad, np.array([True, False, True, False]), [0b101], rng)
+    out = hands(pad, np.array([True, False, True, False]), [(0b101,)], rng)
     assert out[[0, 2], 1:].tolist() == [[1, 0, 1, 0, 0, 0, 0]] * 2 and not out[[1, 3]].any()
+    steps = [[] for _ in range(4)]
+    first = hands(pad, np.array([True, False, False, False]), [(0b001, 0b100)], rng, steps=steps)
+    second = hands(pad, np.array([True, False, False, False]), [(0b001, 0b100)], rng, steps=steps)
+    assert first[0, 1:4].tolist() == [1, 0, 0] and second[0, 1:4].tolist() == [0, 0, 1] and steps[0] == []
     seen = set()
     for _ in range(400):
         seen |= set(hands(pad, np.zeros(4, bool), [], rng, np.ones(4, bool))[:, 0].tolist())
     assert seen == set(range(STICK))
+
+
+def test_terra_buttons_parse_chords_and_moves_of_several_steps():
+    one = drv()
+    names = one.BUTTONS[:7]
+    m = {n: 1 << j for j, n in enumerate(names)}
+    got = one.combo_masks(["A then Z", "A+Z", "B", "A then Q", "a, z"], names)
+    assert got == sorted({(m["A"], m["Z"]), (m["A"] | m["Z"],), (m["B"],)}), got
 
 
 def test_an_offline_fit_reads_a_live_replays_own_judged_lit_rating_and_pain_rows(tmp_path):
