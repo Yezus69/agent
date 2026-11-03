@@ -1,4 +1,4 @@
-# State (core, 2026-11-02 23:30 CST): one v4 (return and practise) built; warm-start fit and 20-min trace tonight; no long run without the owner's word
+# State (core, 2026-11-03 01:15 CST): one v4 complete and traced (R362-R366); O5-run ready, waiting on the owner's go, Codex reset and control-arm override
 
 - **Distance to the bar:** 0 of 120 stars. Frozen Mario walks into Bob-omb Battlefield and reaches the Chain Chomp's area (frontier)
   in about a third of lives from power-on; no pound on the post in any frozen read or in 420 body-hours of O3-run's training play
@@ -56,10 +56,18 @@
   Each body returns to a chosen moment (search from the goal policy, scored by discounted reach), then practises 60 s with the
   task search, Terra's named buttons pressed on 25% of decisions and a random pad on 2%. No death charge. Planner's
   button-proposal correction removed. scripts/post_read.py reads time at the post, pounds, stake tops, commute (evaluation only).
-- R362 (O5-smoke SP): the loop runs end to end on 4 bodies (memory 42 -> 188 places, returns reached 10-19 per 30 s).
-- Running: O5-fit (23:19, cuda:0) - goal heads warm-started from o3_learn on O3-run's own replays, 30 min (reached goals 0.36 vs
-  other lives' frames 0.04 at 7 min). Next: O5-trace (exact long-run command, 20 live min, Terra on, surgery, post read).
-- Codex meter 94 at 23:30 (Terra stops at 98); a long run with Terra needs the owner's reset and his word (22:24 "no long runs").
+- R362 (O5-smoke SP) plumbing; R363 (O5-fit SP) goal heads warm-started on O3-run's replays (reached goals 0.37 vs other frames 0.03).
+- R364 (O5-trace SP, behaviour short): ran clean, but the memory was ranked by an unanchored progress sense and practice waited for an
+  exact view - course time within 300 u of the post 0.059% (O3-run 0.114%). R365 (O5-trace2 PP): frontier ranked by Terra's own
+  ratings, progress sense anchored to them, returns from both policies - 0.173%, visits still 0.6 s.
+- R366 (O5-trace3 SP): practice starts when progress reaches the goal moment's level and holds the frame there; Terra's moves of
+  several presses play step by step - 0.365% within 300 u (3.2x O3-run), 3.9% within 300-1,000 u (5.6x), commute 73 s (109 s), no
+  pound on the post; credit before Terra's pay +0.19 vs random +0.01; Terra-pressed moves before pay +0.10 nats (O5-run.trace.md).
+  Film: runs/lab/O5-trace3/20261103-003945/film_at_post.mp4. dc12eeb3 (held spot counts while progress stays at frontier level)
+  is untraced; O5-run's first window checks it.
+- O5-run (lab/cards/O5-run.md, baseline o5_start + o5_start_frontier.npz): 4 live hours, single arm, frozen reads final vs start
+  (lives within 150 u, pounds on the post). The launcher refuses without a control arm: needs the owner's logged override of the
+  shuffled control. Codex meter 97 at 01:05; Terra stops at 98, so the owner resets first.
 
 ## Repo and data
 
