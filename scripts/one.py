@@ -2024,7 +2024,7 @@ def play(a):
                 t_hot[hot] = t
                 if learn:
                     ring.hot[row % ring.c] = (t - t_hot) <= 100
-                aim = (phis >= np.quantile(fpay.ref, a.check_q)) & lit_now if fpay.ref is not None else hot
+                aim = (np.maximum(phi_np, phis) >= np.quantile(fpay.ref, a.check_q)) & lit_now if fpay.ref is not None else hot
                 for i in np.flatnonzero(aim & press):
                     thinker.anchor(int(i), t, 0, float(phis[i]))
             if thinker is not None:
@@ -2285,14 +2285,14 @@ def play_args(argv):
     ap.add_argument("--reach-frac", type=float, default=0.05, help="a body takes a Terra-picked goal only when the best one is at least this fraction as reachable (by the goal head) and promising as the best frontier spot; else the best reachable step")
     ap.add_argument("--try-q", type=float, default=0.9, help="a body whose own progress sense is at least this quantile of recent lives' peaks is at the frontier and tries Terra's moves there, wherever its goal is")
     ap.add_argument("--try-p", type=float, default=0.7, help="chance per decision that a body at the frontier starts a try")
-    ap.add_argument("--check-q", type=float, default=0.25, help="Terra checks a body's presses only while its progress sense is at least this quantile of recent lives' peaks")
+    ap.add_argument("--check-q", type=float, default=0.75, help="Terra checks a body's presses only while its progress sense, raw or smoothed, is at least this quantile of recent lives' peaks")
     ap.add_argument("--lost-q", type=float, default=0.1, help="a body below this quantile of recent lives' peaks that has not passed its own life's best for --lost-s is lost: the game restarts, costing a death")
     ap.add_argument("--lost-s", type=float, default=180.0)
     ap.add_argument("--far-close", type=float, default=0.3, help="returns travel by their own progress and value (which knows the moat) while the goal head gives the goal less than this chance of being within 3.3 s; a body whose view barely changes for 20 s gives up the goal")
     ap.add_argument("--front-cap", type=int, default=4096)
     ap.add_argument("--frontier-from", default="")
     ap.add_argument("--places-from", default="", help="Terra's canonical places (places.json) to start the place book with")
-    ap.add_argument("--judge-every", type=float, default=120.0)
+    ap.add_argument("--judge-every", type=float, default=240.0)
     ap.add_argument("--judge-review", type=int, default=16)
     ap.add_argument("--judge-frames", type=int, default=64)
     ap.add_argument("--judge-keep", type=float, default=1500.0)
