@@ -634,12 +634,26 @@ def test_a_spot_without_advice_borrows_the_advice_of_the_nearest_advised_spot_in
 
 
 def test_the_move_prior_keeps_every_one_press_move_possible_with_the_stick_still_or_not_and_leans_to_terra():
-    from couch.agent.one import BASIC, STILLBIT, move_code, move_prior
+    from couch.agent.one import BASIC, STILLBIT, TEMPO, move_code, move_prior
     az = move_code([1, 4])
     pr = move_prior([az], [0.05, 0.05, 0.05], np.random.default_rng(0))
-    assert all(pr.get(c, 0) > 0 and pr.get(c | STILLBIT, 0) > 0 for c in BASIC) and pr[az] + pr[az | STILLBIT] > 0.4 and abs(sum(pr.values()) - 1) < 1e-9
+    assert all(pr.get(c, 0) > 0 and pr.get(c | STILLBIT, 0) > 0 for c in BASIC) and abs(sum(pr.values()) - 1) < 1e-9
+    assert sum(pr[v] for v in (az, az | STILLBIT, az | TEMPO, az | STILLBIT | TEMPO)) > 0.4 and pr[az | STILLBIT | TEMPO] > 0.08
     told = move_prior([move_code([1, 4], True)], [0.05, 0.05, 0.05], np.random.default_rng(0))
-    assert told[az | STILLBIT] > 0.4 and told.get(az, 0) < 0.05
+    assert told[az | STILLBIT] + told[az | STILLBIT | TEMPO] > 0.4 and told.get(az, 0) < 0.05 and told.get(az | TEMPO, 0) < 0.05
+
+
+def test_a_quick_move_presses_each_step_one_chunk_after_the_last_and_only_moves_of_several_steps_have_a_tempo():
+    from couch.agent.one import STILLBIT, TEMPO, move_code, move_name, move_quick, schedules
+    az = move_code([1, 4], True) | TEMPO
+    s = schedules(az, 64, 10, np.random.default_rng(0))
+    for r in range(64):
+        a, z = np.flatnonzero(s[r, :, 0]), np.flatnonzero(s[r, :, 2])
+        assert len(a) == 1 and len(z) == 1 and z[0] == a[0] + 1 and s[r, a[0], 3] == 1
+    slow = schedules(az & ~TEMPO, 256, 10, np.random.default_rng(0))
+    gaps = {int(np.flatnonzero(slow[r, :, 2])[0] - np.flatnonzero(slow[r, :, 0])[0]) for r in range(256)}
+    assert gaps == {1, 2, 3, 4}
+    assert move_name(az) == "A then Z, stick still, quick" and not move_quick(move_code([1]) | TEMPO) and move_name(move_code([1]) | TEMPO | STILLBIT) == "A, stick still"
 
 
 def test_terra_buttons_parse_chords_and_moves_of_several_steps():

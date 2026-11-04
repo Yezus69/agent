@@ -22,6 +22,7 @@ STILL = 12
 STILLBIT = 1 << 9
 BASIC = tuple(range(8))
 NMOVE = 2 * STILLBIT
+TEMPO = NMOVE
 NPLACE = 128
 HAZ = 60
 NEW = ("goal.", "gn.", "adv.", "ev.", "dyn.", "dyn2.", "inv.", "place.")
@@ -1093,9 +1094,13 @@ def move_still(c):
     return bool(int(c) & STILLBIT)
 
 
+def move_quick(c):
+    return bool(int(c) & TEMPO) and len(move_steps(c)) > 1
+
+
 def move_name(c):
     s = " then ".join("+".join(b for j, b in enumerate("ABZ") if s >> j & 1) for s in move_steps(c)) or "no press"
-    return s + (", stick still" if move_still(c) else "")
+    return s + (", stick still" if move_still(c) else "") + (", quick" if move_quick(c) else "")
 
 
 def move_of(bits):
@@ -1109,16 +1114,16 @@ def move_of(bits):
 
 
 def schedules(c, n, k, rng, tail=3):
-    st, still = move_steps(c), move_still(c)
+    st, still, quick = move_steps(c), move_still(c), move_quick(c)
     out = np.zeros((n, k, MOVE + 1), np.uint8)
     for r in range(n):
         for tries in range(2):
             t, at = (int(rng.integers(0, 3)), []) if tries == 0 else (0, [])
             for i, s in enumerate(st):
-                hold = int(rng.integers(1, 3)) if tries == 0 else 1
+                hold = int(rng.integers(1, 3)) if tries == 0 and not quick else 1
                 at.append((t, hold, s))
                 same = i + 1 < len(st) and st[i + 1] == s
-                t += hold + (int(rng.integers(0, 3)) if tries == 0 else 0) + same
+                t += hold + (int(rng.integers(0, 3)) if tries == 0 and not quick else 0) + same
             if not at or at[-1][0] + at[-1][1] <= k:
                 break
         end = 0
@@ -1131,18 +1136,17 @@ def schedules(c, n, k, rng, tail=3):
     return out
 
 
-def move_prior(terra, b, rng, k=10, n=64, floor=0.02):
+def move_prior(terra, b, rng, k=10, n=64, floor=0.02, trust=0.8):
     pr = {}
     add = lambda c, v: pr.__setitem__(c, pr.get(c, 0.0) + v)
     for c in terra:
-        if move_still(c) or not move_steps(c):
-            add(c, 0.5 / len(terra))
-        else:
-            add(c, 0.25 / len(terra))
-            add(c | STILLBIT, 0.25 / len(terra))
+        vs = [c] if move_still(c) or not move_steps(c) else [c, c | STILLBIT]
+        vs = vs + [v | TEMPO for v in vs] if len(move_steps(c)) > 1 else vs
+        for v in vs:
+            add(v, trust / len(terra) / len(vs))
     bits = rng.random((n, k, MOVE)) < np.asarray(b, np.float64)[:MOVE]
     for r in range(n):
-        add(move_of(bits[r]), (0.5 if terra else 1.0) / n)
+        add(move_of(bits[r]), ((1.0 - trust) if terra else 1.0) / n)
     for c in BASIC:
         add(c, floor)
         add(c | STILLBIT, floor / 2)

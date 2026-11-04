@@ -851,12 +851,17 @@ class Thinker:
         else:
             a["last"], a["kind"], a["near"] = int(t), max(a["kind"], int(kind)), max(a["near"], float(near))
 
+    def clog(self, c, what, **kw):
+        jsonl(self.run / "clips.jsonl", {"what": what, "body": c["body"], "life": c["life"], "first": c["first"], "last": c["last"], "kind": c["kind"], "near": round(float(c["near"]), 3),
+                                         "mile": c["mile"]} | kw)
+
     def clip(self, i, a):
         own = [(k, f) for k, lf, f in self.clipbuf[i] if lf == a["life"]]
         buf = [(k, f) for k, f in own if a["first"] - 10 <= k <= a["last"] + 20]
         ctx = [(k, f) for k, f in own if a["first"] - 40 <= k <= a["first"] - 20][:1]
         if len(buf) < 6 or a["mile"] not in self.mile_text:
             self.stats["check_dropped"] += 1
+            self.clog(a | {"body": int(i)}, "dropped", why="frames" if len(buf) < 6 else "milestone")
             return
         m = int(self.a.check_frames)
         if len(buf) > m:
@@ -864,9 +869,12 @@ class Thinker:
         self.cq.append({"body": int(i), "life": a["life"], "ticks": [k for k, _ in ctx + buf], "jpg": [f for _, f in ctx + buf], "first": a["first"], "last": a["last"], "kind": a["kind"],
                         "near": a["near"], "mile": a["mile"], "held": int(self.held(i)), "ctx": len(ctx), "born": time.time()})
         self.stats["clips"] += 1
+        self.clog(self.cq[-1], "made", frames=len(self.cq[-1]["ticks"]))
         if len(self.cq) > 48:
             self.cq.sort(key=lambda c: (c["kind"], c["near"], c["born"]))
             self.stats["check_dropped"] += len(self.cq) - 40
+            for c in self.cq[:-40]:
+                self.clog(c, "dropped", why="queue")
             self.cq = self.cq[-40:]
 
     def ladder(self, m, held, most=4):
@@ -904,6 +912,9 @@ class Thinker:
                 ans = {}
             self.verdict(c, ans)
         now = time.time()
+        for c in [c for c in self.cq if now - c["born"] > 180.0]:
+            self.stats["check_dropped"] += 1
+            self.clog(c, "dropped", why="age")
         self.cq = [c for c in self.cq if now - c["born"] <= 180.0]
         if self.s2 is None or not self.cq or len(self.checking) >= int(self.a.check_inflight) or now < self.t_check or self.stats.get("capped"):
             return
@@ -917,7 +928,9 @@ class Thinker:
         if self.stats["checks"] < 6:
             for s_, im in enumerate(imgs):
                 cv2.imwrite(str(self.run / "judge_sheets" / f"{c['key']}_{s_}.jpg"), im[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 90])
+        c["sheet"] = cv2.imencode(".jpg", np.ascontiguousarray(imgs[0][..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 88])[1]
         c.pop("jpg")
+        self.clog(c, "checked", key=c["key"])
         c["fut"] = self.s2.ask(self.check_text(c), imgs, schema=CHECK, key=c["key"], scale=1)
         self.checking.append(c)
         self.stats["checks"] += 1
@@ -956,6 +969,8 @@ class Thinker:
                     self.stats["vaulted"] = self.stats.get("vaulted", 0) + int(keep(self.vault, ring, r_ - 300, r_ + 120, i) > 0)
                 if ladder:
                     self.pins_out.append((i, r_ + 3, c["mile"]))
+                    if c.get("sheet") is not None:
+                        (self.run / "judge_sheets" / f"{c.get('key')}_done.jpg").write_bytes(c["sheet"].tobytes())
                 self.stats["check_done" if ladder else "check_other"] = self.stats.get("check_done" if ladder else "check_other", 0) + 1
                 self.stats["check_paid"] += pay
             else:
@@ -1499,7 +1514,7 @@ def seed_pay(fpay, path):
 
 
 def play(a):
-    from couch.agent.one import MOVE, NA as NA_, Cache, Frontier, Health, Pain, Ring, move_name, move_prior, plan, probs, reach, sample, schedules, step
+    from couch.agent.one import MOVE, NA as NA_, STILLBIT, TEMPO, Cache, Frontier, Health, Pain, Ring, move_name, move_prior, move_quick, move_still, plan, probs, reach, sample, schedules, step
     norm = torch.nn.functional.normalize
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     run = Path(a.run)
@@ -1611,7 +1626,7 @@ def play(a):
                         "best_gap": 0.0, "w_max": 0.0, "gain": 0.0, "unc": 0.0, "v": 0.0, "stuck": 0, "ignored": 0, "goals": 0, "mile_goals": 0, "reached": 0, "ret_timeout": 0,
                         "anchor_lost": 0, "ret_plans": 0, "far_plans": 0, "rated_in": 0, "att": 0, "att_end": 0, "att_hit": 0, "att_terra": 0, "att_good": 0, "att_still": 0,
                         "att_gain": 0.0, "advised": 0, "own_up": 0.0, "ev_fires": 0, "adv_head": 0, "adv_rows": 0, "still_pick": 0.0, "tg_goals": 0, "pinned": 0, "moved": 0, "arrive_ahead": 0,
-                        "hot": 0, "check_pins": 0}
+                        "hot": 0, "check_pins": 0, "att_quick": 0, "waypoints": 0}
     acc = zero_acc()
 
     def layer(i):
@@ -1773,7 +1788,9 @@ def play(a):
             mult = np.where(named, a.mile_practise, 1.0)
             moved = anchor & (goal >= 0) & (phis > p_anc + a.moved)
             acc["moved"] += int(moved.sum())
-            done = np.asarray(first, bool) | late | gone | moved | (anchor & ((prac >= 10 * a.practise * mult) | (t - t_anc >= 20 * a.practise * mult))) | ((goal < 0) & (t - t_goal >= 10 * a.practise))
+            wayp = anchor & (goal >= 0) & (front.tgw[gi] > 0) & (front.mile[gi] != cm) & (cm >= 0)
+            acc["waypoints"] += int(wayp.sum())
+            done = np.asarray(first, bool) | late | gone | moved | wayp | (anchor & ((prac >= 10 * a.practise * mult) | (t - t_anc >= 20 * a.practise * mult))) | ((goal < 0) & (t - t_goal >= 10 * a.practise))
             for i in np.flatnonzero((done | (lost > 0)) & live):
                 finish(i, row, "hit" if lost[i] > 0 and not done[i] else "cut")
             for i in np.flatnonzero(done):
@@ -1782,6 +1799,8 @@ def play(a):
                     with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
                         r_ = reach(net.gout(h[i:i + 1].expand(front.n, -1), front.e[:front.n])[..., NA_:]).float().cpu().numpy()
                     w_ = front.gains(phis[i], r_ / max(float(r_.max()), 1e-9) + 1e-3)
+                    if wayp[i]:
+                        w_[goal[i]] = 0.0
                 g = front.pick(rng, w_, mile=cur_mile, share=a.mile_share, layer=lay_now[i], places=mile_places, rank=False) if mode[i] else -1
                 goal[i], t_goal[i], prac[i], anchor[i] = g, t, 0, False
                 if g >= 0:
@@ -1831,8 +1850,9 @@ def play(a):
                             codes.append(c)
                             F[r_ * a.cands:(r_ + 1) * a.cands] = schedules(c, a.cands, a.horizon, rng, a.tail)
                             acc["att"] += 1
-                            acc["att_terra"] += int(c in tm)
-                            acc["att_still"] += int(c >= 512)
+                            acc["att_terra"] += int((c & ~TEMPO) in tm or (c & ~(TEMPO | STILLBIT)) in tm)
+                            acc["att_still"] += int(move_still(c))
+                            acc["att_quick"] += int(move_quick(c))
                             kinds_seen[c] = kinds_seen.get(c, 0) + 1
                             if thinker is not None and 0 <= sp < front.n and (front.tgw[sp] > 0 or int(front.pl[sp]) in mile_places):
                                 thinker.mtry[(int(i), int(lives.lid[i]))] = t
@@ -1996,10 +2016,10 @@ def play(a):
                 rowl["front"] = {"n": front.n, "delta": round(front.delta, 4), "fine": round(front.fine, 4), "goals": acc["goals"], "mile_goals": acc["mile_goals"], "reached": acc["reached"],
                                  "ret_timeout": acc["ret_timeout"], "anchor_lost": acc["anchor_lost"], "returning": int(toward.sum()), "at_goal": int(at.sum()), "anchored": int(anchor.sum()),
                                  "ret_plans": acc["ret_plans"], "far_plans": acc["far_plans"], "rated_in": acc["rated_in"], "advised": acc["advised"], "attempts": acc["att"], "att_ended": acc["att_end"],
-                                 "att_hit": acc["att_hit"], "att_good": acc["att_good"], "att_still": acc["att_still"], "att_terra": acc["att_terra"], "att_pay": round(acc["att_gain"] / max(acc["att_end"], 1), 4),
+                                 "att_hit": acc["att_hit"], "att_good": acc["att_good"], "att_still": acc["att_still"], "att_quick": acc["att_quick"], "att_terra": acc["att_terra"], "att_pay": round(acc["att_gain"] / max(acc["att_end"], 1), 4),
                                  "moves": {move_name(c): k for c, k in sorted(kinds_seen.items(), key=lambda kv: -kv[1])[:6]}, "spots_tried": len(front.kinds), "spots_advised": len(front.moves),
                                  "mile_spots": int((front.mile[:front.n] >= 0).sum()), "adv_head": acc["adv_head"], "adv_rows": acc["adv_rows"], "tg_spots": int((front.tgw[:front.n] > 0).sum()),
-                                 "tg_goals": acc["tg_goals"], "pinned": acc["pinned"], "moved": acc["moved"], "arrive_ahead": acc["arrive_ahead"], "hot": acc["hot"], "check_pins": acc["check_pins"],
+                                 "tg_goals": acc["tg_goals"], "pinned": acc["pinned"], "moved": acc["moved"], "arrive_ahead": acc["arrive_ahead"], "hot": acc["hot"], "check_pins": acc["check_pins"], "waypoints": acc["waypoints"],
                                  "tg_by_mile": {int(q): int(((front.tgw[:front.n] > 0) & (front.mile[:front.n] == q)).sum()) for q in set(front.mile[:front.n][front.tgw[:front.n] > 0].tolist())},
                                  "top_prog": round(float(front.prog[:front.n].max()), 3) if front.n else None}
                 if thinker is not None:
@@ -2119,7 +2139,7 @@ def play_args(argv):
     ap.add_argument("--ev-gap", type=int, default=30, help="ticks between two pays of the event head in one body")
     ap.add_argument("--ev-cap", type=int, default=3, help="event-head pays per life at most")
     ap.add_argument("--adv-min", type=float, default=0.15, help="the advice head proposes a move at a spot without Terra's advice when it gives the move at least this probability")
-    ap.add_argument("--practise", type=float, default=60.0, help="seconds of practice after reaching a frontier moment, then the next goal")
+    ap.add_argument("--practise", type=float, default=30.0, help="seconds of practice after reaching a frontier moment, then the next goal; a moment Terra picked for a step on the way is a waypoint, left on arrival")
     ap.add_argument("--mile-practise", type=float, default=3.0, help="practice lasts this many times longer at a spot Terra named for the next milestone")
     ap.add_argument("--mile-share", type=float, default=0.8, help="share of goals drawn from the moments Terra picked for the current milestone (else the spots at its named place), by reach")
     ap.add_argument("--goal-every", type=float, default=240.0, help="seconds between Terra's picks of the remembered moments closest to where the next milestone's move is made")
@@ -2139,11 +2159,11 @@ def play_args(argv):
     ap.add_argument("--judge-review", type=int, default=16)
     ap.add_argument("--judge-frames", type=int, default=64)
     ap.add_argument("--judge-keep", type=float, default=1500.0)
-    ap.add_argument("--judge-zoom", type=int, default=6)
-    ap.add_argument("--judge-workers", type=int, default=14)
+    ap.add_argument("--judge-zoom", type=int, default=3)
+    ap.add_argument("--judge-workers", type=int, default=20)
     ap.add_argument("--check-pay", type=float, default=3.0, help="pay of a try that Terra's close-up check finds completed one of its next milestones toward the star")
-    ap.add_argument("--check-rate", type=float, default=10.0, help="close-up checks of tries at Terra's frontier spots per live minute at most")
-    ap.add_argument("--check-inflight", type=int, default=8)
+    ap.add_argument("--check-rate", type=float, default=24.0, help="close-up checks of tries at Terra's frontier spots per live minute at most")
+    ap.add_argument("--check-inflight", type=int, default=14)
     ap.add_argument("--check-frames", type=int, default=15, help="frames of a try shown at full resolution, 0.2 s apart, after one frame from before it")
     ap.add_argument("--judge-model", default="gpt-6.1-terra")
     ap.add_argument("--judge-effort", default="high")
