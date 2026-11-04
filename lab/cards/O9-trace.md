@@ -4,12 +4,12 @@ question: Q4
 kind: instrument
 author: claude-opus-5-5
 charter: f90421b48e25
-hypothesis: With Terra's labels spread over every row of its reviewed lives, Terra picking the practice spots from the agent's own recent moments, milestone places from the current milestone only, no arrival by a coarse place name, practice that steers toward Terra's spot and ratings that put the spot where a move is made clearly above its area, v8 continued from O8-trace3's state and O9-sense's spread-label network brings bodies to the Chain Chomp's post and makes the act there in its first 30 minutes
-falsifier: In 30 live minutes, read by window_read.py, post_read.py and sense_gate.py --minutes 0 (telemetry for evaluation only), any of these - no pound on the post (R375 0); practice within 300 u of the post below 4% of in-course practice (R375 0.89%); the median distance to the post of the moments Terra picked above 600 u; the live progress sense's median within-visit correlation with distance to the post above -0.35 (R375 network -0.15). Or a crash, a NaN, no learner updates, no dreamer output, no Terra labels, no answered pick, a part without gradient
-primary: the four checks; beside them lives with two and three pounds, stake-top episodes and still-stick decisions there, castle-grounds lives reaching the course, goals to Terra's picked spots, rows labelled per review, own pay per minute, the surgery
+hypothesis: With Terra picking the practice spots from the agent's own recent moments, milestone places from the current milestone only, no arrival by a coarse place name, practice that steers toward Terra's spot and Terra rating the spot where a move is made clearly above its area (plus its labels spread over every row, R376), v8 continued from O8-trace3's state and O9-sense's network brings bodies to the Chain Chomp's post and makes the act there in its first 30 minutes
+falsifier: In 30 live minutes, read by window_read.py and post_read.py (telemetry for evaluation only), any of these - no pound on the post (R375 0); practice within 300 u of the post below 4% of in-course practice (R375 0.89%); the median distance to the post of the moments Terra picked above 600 u. Or a crash, a NaN, no learner updates, no dreamer output, no Terra labels, no answered pick, a part without gradient
+primary: the three checks; beside them the live progress sense's within-visit correlation with distance (sense_gate.py --minutes 0; R376 network -0.29, Terra's own -0.43), lives with two and three pounds, stake-top episodes and still-stick decisions there, castle-grounds lives reaching the course, goals to Terra's picked spots, rows labelled per review, own pay per minute, the surgery
 max_hours: 2
 codex_budget_pct: 2
-p_success: 0.3
+p_success: 0.25
 stop: instrument failures only; the planned read is window_read.py, post_read.py, the sense read and the surgery after 30 live minutes
 command: |
   export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4

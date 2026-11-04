@@ -1385,7 +1385,7 @@ def play(a):
         front.load(a.frontier_from)
     front.refresh(net, dev)
     goal, t_goal, prac, t_anc, t_near = np.full(n, -1), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int)
-    anchor, phis = np.zeros(n, bool), np.zeros(n)
+    anchor, phis, p_anc = np.zeros(n, bool), np.zeros(n), np.zeros(n)
     a_code, a_j, a_len, a_row, a_spot, a_born = np.full(n, -1), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.full(n, -1), np.zeros(n, int)
     a_s = np.zeros((n, a.horizon, MOVE + 1), np.uint8)
     prac_life, kinds_seen = {}, {}
@@ -1549,7 +1549,7 @@ def play(a):
             arrive, near = arrived(goal, anchor, cos, close1, close3, pmatch, front.fine, front.wide)
             np.add.at(front.hits, goal[arrive], 1)
             acc["reached"] += int(arrive.sum())
-            anchor[arrive], t_anc[arrive], t_near[arrive] = True, t, t
+            anchor[arrive], t_anc[arrive], t_near[arrive], p_anc[arrive] = True, t, t, phis[arrive]
             t_near[near] = t
             late = (goal >= 0) & ~anchor & (t - t_goal >= 10 * a.return_max)
             gone = anchor & ~near & (t - t_near >= 10 * a.away_max)
@@ -1563,7 +1563,7 @@ def play(a):
             gi = np.clip(goal, 0, None)
             named = (goal >= 0) & ((front.tgw[gi] > 0) | np.isin(front.pl[gi], list(mile_places)))
             mult = np.where(named, a.mile_practise, 1.0)
-            moved = anchor & (goal >= 0) & (phis > front.prog[gi] + a.moved)
+            moved = anchor & (goal >= 0) & (phis > p_anc + a.moved)
             acc["moved"] += int(moved.sum())
             done = np.asarray(first, bool) | late | gone | moved | (anchor & ((prac >= 10 * a.practise * mult) | (t - t_anc >= 20 * a.practise * mult))) | ((goal < 0) & (t - t_goal >= 10 * a.practise))
             for i in np.flatnonzero((done | (lost > 0)) & live):
@@ -1891,7 +1891,7 @@ def play_args(argv):
     ap.add_argument("--goal-k", type=int, default=24, help="moments Terra compares in one pick")
     ap.add_argument("--goal-min", type=int, default=6, help="moments needed before Terra picks")
     ap.add_argument("--goal-pool", type=int, default=96, help="recent candidate moments kept: the peaks and advised frames of reviewed lives")
-    ap.add_argument("--moved", type=float, default=2.0, help="practice at a spot ends once the body's progress sense is this far above the spot's own level (the milestone moved on)")
+    ap.add_argument("--moved", type=float, default=2.0, help="practice at a spot ends once the body's progress sense has risen this far since it arrived there (the milestone moved on)")
     ap.add_argument("--densify", type=int, default=1, help="spread the resumed replay's Terra ratings over the rows between them, as new reviews do")
     ap.add_argument("--return-max", type=float, default=180.0, help="seconds allowed to reach a goal; then a new goal")
     ap.add_argument("--away-max", type=float, default=20.0, help="seconds a body may stay away from the spot it practises at; then a new goal")
