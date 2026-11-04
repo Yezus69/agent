@@ -784,7 +784,7 @@ class Thinker:
             self.stats["tour_won"] += len(won)
         jsonl(self.run / "judge.jsonl", {"key": q["key"], "kind": "goal", "mile": q["mile"], "cands": [[c["body"], c["tick"], round(c["v"], 1)] for c in q["pick"]], "best": best})
 
-    def milestone(self, star, name):
+    def milestone(self, star, name, peak=0.0):
         key = (str(star or "").strip().upper()[:2], " ".join(str(name or "").lower().split()))
         if not key[1]:
             return self.cur_mile
@@ -792,8 +792,11 @@ class Thinker:
             self.miles[key] = len(self.miles)
             json.dump({f"{k[0]}|{k[1]}": v for k, v in self.miles.items()}, open(self.run / "milestones.json", "w"), indent=1)
         mid = self.miles[key]
-        self.mile_hist = (self.mile_hist + [mid])[-12:]
-        self.cur_mile = max(set(self.mile_hist), key=self.mile_hist.count)
+        self.mile_hist = (self.mile_hist + [(mid, max(float(peak), 0.0))])[-24:]
+        w = collections.Counter()
+        for m, q in self.mile_hist:
+            w[m] += 1.0 + q
+        self.cur_mile = max(w, key=w.get)
         return mid
 
     @staticmethod
@@ -1010,7 +1013,7 @@ class Thinker:
                 self.combos.append(combo_masks(ans.get("buttons", []), BUTTONS[:NB]))
                 row |= {"buttons": list(ans.get("buttons", []))[:4], "star": ans.get("star"), "milestone": ans.get("milestone"), "at": ans.get("at"), "still": still}
                 codes = sorted({move_code(m, still) for m in self.combos[-1]})
-                mile = self.milestone(ans.get("star"), ans.get("milestone"))
+                mile = self.milestone(ans.get("star"), ans.get("milestone"), float(smooth3([v for _, v in ks]).max()) if ks else 0.0)
                 row["mile"] = mile
                 if mile >= 0:
                     self.name_mile(mile, ans.get("star"), ans.get("milestone"), p["held"])

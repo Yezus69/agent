@@ -1207,3 +1207,18 @@ def test_saves_land_whole_or_not_at_all(tmp_path):
     except OSError:
         pass
     assert int(np.load(tmp_path / "r.npz")["t"]) == 40
+
+
+def test_the_current_milestone_is_the_one_the_furthest_lives_work_on_not_the_most_common(tmp_path):
+    from types import SimpleNamespace
+    one = drv()
+    ring, _ = blank_ring(1, 20)
+    th = one.Thinker(SimpleNamespace(seed=0, bar_need=1, bar_from="", judge_keep=1500.0), tmp_path, ring, one.Lives(tmp_path, 1), None, "a game", lambda i: 0)
+    for _ in range(7):
+        th.milestone("A", "Enter the castle", 5.0)
+    for _ in range(3):
+        th.milestone("B", "First stake pound", 40.0)
+    assert th.cur_mile == th.miles[("B", "first stake pound")]
+    for _ in range(24):
+        th.milestone("A", "Enter the castle", 5.0)
+    assert th.cur_mile == th.miles[("A", "enter the castle")]
