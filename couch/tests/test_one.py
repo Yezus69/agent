@@ -1662,3 +1662,34 @@ def test_a_body_far_below_the_frontier_that_stops_improving_is_lost():
     assert t_best[0] == 1800
     lost, _, _ = lost_bodies(np.array([0.4, 0.5, 5.0]), best, t_best, 1801, ref, lit, np.array([True, False, False]), 0.1, 1800)
     assert not lost[0]
+
+
+def test_the_pads_before_a_verified_step_are_imitated_and_nothing_else():
+    from couch.agent.one import SIL, logp
+    torch.manual_seed(0)
+    net, th = Net("S", ctx=16), TwoHot()
+    n, T = 1, 121
+    ring = Ring(n * 128, n)
+    x, a, sc, f = seq(T, n)
+    for t in range(T):
+        ring.add(x[:, t].numpy(), a[:, t].numpy(), f[:, t].numpy(), np.ones(n, bool), np.zeros(n, bool), np.zeros(n, np.uint8), np.zeros(n, np.int32), sc[:, t].numpy())
+    ring.jd[:] = True
+    ring.ev[90:94, 0] = 1
+    bt = fetch(ring, np.zeros(n, int), np.arange(n), T - 1, "cpu", rng=np.random.default_rng(0))
+    w = {k: 0.0 for k in ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "place", "inv", "awr", "kl", "kr", "goal", "gpi", "adv", "ev")} | {"sil": 1.0}
+    loss, st = train_loss(net, th, bt, P=8, w=w, S=4, KD=4)
+    assert st["sil_rows"] == SIL + 3
+    loss.backward()
+    assert sum(float(p.grad.abs().sum()) for p in net.pi.parameters() if p.grad is not None) > 0
+    act = bt["a"][:, 1:T]
+    with torch.no_grad():
+        h = net(bt["x"][:, :T - 1], bt["a"][:, :T - 1], bt["sc"][:, :T - 1], bt["f"][:, :T - 1])
+        before = logp(net.pi(h).float(), act)[0]
+        for p in net.pi.parameters():
+            p -= 1e-3 * p.grad
+        after = logp(net.pi(h).float(), act)[0]
+    d = (after - before).numpy()
+    assert (d[90 - SIL:93] > 0).mean() > 0.75 and d[90 - SIL:93].mean() > 3 * abs(d[8:90 - SIL - 5].mean())
+    ring.ev[90:94, 0] = 0
+    _, st = train_loss(net, th, fetch(ring, np.zeros(n, int), np.arange(n), T - 1, "cpu", rng=np.random.default_rng(0)), P=8, w=w, S=4, KD=4)
+    assert st["sil_rows"] == 0

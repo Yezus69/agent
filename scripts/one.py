@@ -157,7 +157,8 @@ def prefetcher(rings, weights, seed, B, T, bodies, dev, depth=3):
 
 def weights_for(a):
     return {"rec": 1.0, "cons": a.cons_w, "dec": 0.25, "v": 1.0, "rew": 1.0, "dead": 1.0, "pain": 1.0, "prog": getattr(a, "prog_w", 1.0), "imag": 0.25, "awr": getattr(a, "awr", 1.0),
-            "kl": a.kl, "kr": getattr(a, "kr", 0.5), "sig": getattr(a, "sig", 0.5), "beta": getattr(a, "beta", 1.0), "goal": 1.0, "gpi": 1.0, "place": 0.5, "inv": 0.5}
+            "kl": a.kl, "kr": getattr(a, "kr", 0.5), "sig": getattr(a, "sig", 0.5), "beta": getattr(a, "beta", 1.0), "goal": 1.0, "gpi": 1.0, "place": 0.5, "inv": 0.5,
+            "sil": getattr(a, "sil", 1.0)}
 
 
 def finite_step(net, opt, loss, clip=10.0):
@@ -2230,6 +2231,7 @@ def play_args(argv):
     ap.add_argument("--reserve-from", default="")
     ap.add_argument("--vault", type=int, default=100_000, help="rows of the success store: lives with events or stars, never overwritten by ordinary kept lives")
     ap.add_argument("--vault-share", type=float, default=0.1)
+    ap.add_argument("--sil", type=float, default=1.0, help="weight of imitating the pads pressed in the 3 s before each step Terra verified, averaged over those rows alone")
     ap.add_argument("--bs", type=int, default=16)
     ap.add_argument("--P", type=int, default=128)
     ap.add_argument("--T", type=int, default=256)
