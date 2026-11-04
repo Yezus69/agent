@@ -461,6 +461,27 @@ def windows(ring, rng, B, T, bodies=None, margin=64, tries=8):
     return s, b
 
 
+def front_rows(ring, q=0.9, least=100):
+    rows = np.arange(ring.lo(), ring.t)
+    rt = ring.rt[rows % ring.c].astype(np.float32)
+    ok = np.isfinite(rt)
+    if int(ok.sum()) < least:
+        return None
+    r, b = np.nonzero(ok)
+    k = max(1, int(round((1.0 - q) * len(r))))
+    top = np.argpartition(-rt[r, b], k - 1)[:k]
+    return np.stack([rows[r[top]], b[top]], 1)
+
+
+def front_windows(ring, rng, B, T, P, rows, margin=64):
+    if rows is None or not len(rows) or B <= 0:
+        return None
+    pick = rows[rng.integers(len(rows), size=4 * B)]
+    s = pick[:, 0] - rng.integers(P, T, size=len(pick))
+    ok = (s >= ring.lo() + margin) & (s <= ring.t - T - 2)
+    return (s[ok][:B], pick[ok][:B, 1]) if int(ok.sum()) >= B else None
+
+
 def goals(ring, s, b, T, rng):
     B = len(s)
     u = rng.integers(T // 3 + 1, T + 1, B)
@@ -591,7 +612,7 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
         if evl is not None:
             e_on = (evl[bb, tgt] >= 0).float() * m
             if int(e_on.sum()):
-                l_ih = l_ih + (F.binary_cross_entropy_with_logits(net.ev(hx).float()[:, 0], evl[bb, tgt].clamp(min=0), pos_weight=torch.tensor(2.0, device=dev), reduction="none") * e_on).sum() / e_on.sum()
+                l_ih = l_ih + (F.binary_cross_entropy_with_logits(net.ev(hx).float()[:, 0], evl[bb, tgt].clamp(0, 1), pos_weight=torch.tensor(2.0, device=dev), reduction="none") * e_on).sum() / e_on.sum()
         if pl is not None:
             p_on = (pl[bb, tgt] >= 0) & (m > 0)
             if int(p_on.sum()):
@@ -623,10 +644,12 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
     l_awr = -(wc.view(B, -1) * lp).sum() / pm.sum().clamp(min=1.0)
     l_sil = zero
     if evl is not None:
-        cause = (ahead((evl > 0.5).float(), SIL)[:, P:] > 0).float() * fresh
-        if int(cause.sum()):
-            l_sil = -(cause * lp).sum() / cause.sum()
-        st["sil_rows"] = float(cause.sum())
+        main = (ahead((evl > 1.5).float(), SIL)[:, P:] > 0).float() * fresh
+        side = (ahead(((evl > 0.5) & (evl < 1.5)).float(), SIL)[:, P:] > 0).float() * fresh * (1 - main)
+        n_sil = main.sum() + side.sum()
+        if int(n_sil):
+            l_sil = -((main + w.get("sil_other", 0.1) * side) * lp).sum() / n_sil
+        st["sil_rows"], st["sil_other_rows"] = float(main.sum()), float(side.sum())
     kw = bt["kw"][:, P:T].float() if "kw" in bt else torch.ones_like(fresh)
     has_pp = (pp[:, P:].float().sum(-1) > 0.5).float() * fresh * kw
     l_kl = (kl_probs(pp[:, P:], lg) * has_pp).sum() / has_pp.sum().clamp(min=1.0)
@@ -650,7 +673,7 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
     if evl is not None:
         on = (evl >= 0) & (pos > 0)
         if int(on.sum()):
-            l_ev = F.binary_cross_entropy_with_logits(net.ev(h[on]).float()[:, 0], evl[on], pos_weight=torch.tensor(2.0, device=dev))
+            l_ev = F.binary_cross_entropy_with_logits(net.ev(h[on]).float()[:, 0], evl[on].clamp(0, 1), pos_weight=torch.tensor(2.0, device=dev))
         st |= {"ev_rows": float(on.sum()), "ev_pos": float(((evl > 0.5) & (pos > 0)).sum())}
     l_goal = l_gpi = zero
     if eg is not None:

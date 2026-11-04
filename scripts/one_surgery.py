@@ -197,13 +197,14 @@ def credit(start, end, ring, dev, ahead=(3, 10, 30), samples=4000, seed=0):
             if lo <= row < hi and not ring.h[(row + 1) % ring.c, b]:
                 sel.append((int(row), int(b)))
         groups[f"before_{k}"] = sel[:samples // len(ahead)]
-    sel = []
-    for s, b in np.argwhere(ring.ev == 1):
-        if ring.ev[(s - 1) % ring.c, b] == 1:
-            continue
-        base = ring.lo() + (s - ring.lo()) % ring.c
-        sel += [(int(base - k), int(b)) for k in range(1, SIL + 1) if lo <= base - k < hi and not ring.h[(base - k + 1) % ring.c, b]]
-    groups["before_verified"] = sel[:samples // len(ahead)]
+    for g, lab in (("before_verified", 2), ("before_other_step", 1)):
+        sel = []
+        for s, b in np.argwhere(ring.ev == lab):
+            if ring.ev[(s - 1) % ring.c, b] == lab:
+                continue
+            base = ring.lo() + (s - ring.lo()) % ring.c
+            sel += [(int(base - k), int(b)) for k in range(1, SIL + 1) if lo <= base - k < hi and not ring.h[(base - k + 1) % ring.c, b]]
+        groups[g] = sel[:samples // len(ahead)]
     rr = rng.integers(lo, hi, samples // 2)
     bb = rng.integers(0, ring.n, samples // 2)
     groups["random"] = [(int(r), int(b)) for r, b in zip(rr, bb) if not ring.h[(r + 1) % ring.c, b]]

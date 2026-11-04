@@ -1392,7 +1392,7 @@ def test_a_try_terra_finds_done_pays_once_labels_the_event_sense_and_pins_the_sp
     ring.kw[np.arange(90, 133), 0] = 0.0
     n = c["ticks"].index(110) + 1
     th.verdict(c, {"done": True, "milestone": "hit it", "frame": n, "what": "it sank"})
-    assert float(ring.r[110, 0]) == 3.0 and int(ring.ev[110, 0]) == 1 and int(ring.ev[100, 0]) == 0 and int(ring.ev[120, 0]) == 0
+    assert float(ring.r[110, 0]) == 3.0 and int(ring.ev[110, 0]) == 2 and int(ring.ev[100, 0]) == 0 and int(ring.ev[120, 0]) == 0
     assert float(ring.kw[95, 0]) == 1.0 and th.pins_out == [(0, 113, 0)] and th.stats["check_done"] == 1
     th.verdict(c, {"done": True, "milestone": "Hit it", "frame": n, "what": "it sank"})
     assert float(ring.r[110, 0]) == 3.0
@@ -1420,7 +1420,7 @@ def test_a_confirmed_event_sense_pay_is_topped_up_to_the_check_pay_not_paid_twic
     th.step(150, 0)
     c = th.cq.pop()
     th.verdict(c, {"done": True, "milestone": "Hit it again", "frame": c["ticks"].index(110) + 1, "what": "it sank"})
-    assert float(ring.r[108, 0]) + float(ring.r[110, 0]) == 3.0 and th.ev_rows[(0, 0)] == set()
+    assert float(ring.r[108, 0]) + float(ring.r[110, 0]) == 3.0 and th.ev_rows[(0, 0)] == set() and int(ring.ev[110, 0]) == 2
 
 
 def test_old_deaths_are_charged_once_when_a_free_death_replay_is_resumed():
@@ -1674,11 +1674,15 @@ def test_the_pads_before_a_verified_step_are_imitated_and_nothing_else():
     for t in range(T):
         ring.add(x[:, t].numpy(), a[:, t].numpy(), f[:, t].numpy(), np.ones(n, bool), np.zeros(n, bool), np.zeros(n, np.uint8), np.zeros(n, np.int32), sc[:, t].numpy())
     ring.jd[:] = True
-    ring.ev[90:94, 0] = 1
+    ring.ev[90:94, 0] = 2
     bt = fetch(ring, np.zeros(n, int), np.arange(n), T - 1, "cpu", rng=np.random.default_rng(0))
-    w = {k: 0.0 for k in ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "place", "inv", "awr", "kl", "kr", "goal", "gpi", "adv", "ev")} | {"sil": 1.0}
+    w = {k: 0.0 for k in ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "place", "inv", "awr", "kl", "kr", "goal", "gpi", "adv", "ev")} | {"sil": 1.0, "sil_other": 0.1}
     loss, st = train_loss(net, th, bt, P=8, w=w, S=4, KD=4)
-    assert st["sil_rows"] == SIL + 3
+    assert st["sil_rows"] == SIL + 3 and st["sil_other_rows"] == 0
+    ring.ev[90:94, 0] = 1
+    side, st1 = train_loss(net, th, fetch(ring, np.zeros(n, int), np.arange(n), T - 1, "cpu", rng=np.random.default_rng(0)), P=8, w=w, S=4, KD=4)
+    assert st1["sil_rows"] == 0 and st1["sil_other_rows"] == SIL + 3 and abs(float(side) - 0.1 * float(loss)) < 1e-3 * abs(float(loss))
+    ring.ev[90:94, 0] = 2
     loss.backward()
     assert sum(float(p.grad.abs().sum()) for p in net.pi.parameters() if p.grad is not None) > 0
     act = bt["a"][:, 1:T]
@@ -1693,3 +1697,31 @@ def test_the_pads_before_a_verified_step_are_imitated_and_nothing_else():
     ring.ev[90:94, 0] = 0
     _, st = train_loss(net, th, fetch(ring, np.zeros(n, int), np.arange(n), T - 1, "cpu", rng=np.random.default_rng(0)), P=8, w=w, S=4, KD=4)
     assert st["sil_rows"] == 0
+
+
+def test_old_steps_paid_as_the_current_stars_are_relabelled_and_other_steps_are_not():
+    one = drv()
+    ring, _ = blank_ring(1, 80)
+    ring.ev[20:24, 0] = 1
+    ring.reward(21, 0, 3.0)
+    ring.ev[50:54, 0] = 1
+    ring.reward(51, 0, 1.0)
+    ring.ev[60:62, 0] = 1
+    ring.reward(65, 0, 2.0)
+    assert one.relabel_steps(ring, 3.0) == 6
+    assert (ring.ev[20:24, 0] == 2).all() and (ring.ev[50:54, 0] == 1).all() and (ring.ev[60:62, 0] == 2).all()
+    assert one.relabel_steps(ring, 3.0) == 0
+
+
+def test_frontier_windows_put_the_highest_rated_moments_in_the_trained_part():
+    from couch.agent.one import front_rows, front_windows
+    ring, _ = blank_ring(2, 600, cap=2 * 600)
+    ring.rt[:, :] = np.float16(np.nan)
+    ring.rt[100:500, :] = np.float16(10.0)
+    ring.rt[300:303, 1] = np.float16(90.0)
+    rows = front_rows(ring, 1.0 - 3 / 800)
+    assert {tuple(r) for r in rows.tolist()} == {(300, 1), (301, 1), (302, 1)}
+    assert len(front_rows(ring, 0.9)) == 80
+    s, b = front_windows(ring, np.random.default_rng(0), 8, 200, 50, rows)
+    assert (b == 1).all() and ((300 - s >= 50) & (302 - s < 200)).all()
+    assert front_rows(Ring(1200, 2), 0.9) is None

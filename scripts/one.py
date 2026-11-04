@@ -158,7 +158,7 @@ def prefetcher(rings, weights, seed, B, T, bodies, dev, depth=3):
 def weights_for(a):
     return {"rec": 1.0, "cons": a.cons_w, "dec": 0.25, "v": 1.0, "rew": 1.0, "dead": 1.0, "pain": 1.0, "prog": getattr(a, "prog_w", 1.0), "imag": 0.25, "awr": getattr(a, "awr", 1.0),
             "kl": a.kl, "kr": getattr(a, "kr", 0.5), "sig": getattr(a, "sig", 0.5), "beta": getattr(a, "beta", 1.0), "goal": 1.0, "gpi": 1.0, "place": 0.5, "inv": 0.5,
-            "sil": getattr(a, "sil", 1.0)}
+            "sil": getattr(a, "sil", 1.0), "sil_other": getattr(a, "sil_other", 0.1)}
 
 
 def finite_step(net, opt, loss, clip=10.0):
@@ -1017,11 +1017,12 @@ class Thinker:
                         pay = 0.0
                 hit = np.arange(r_ - 2, r_ + 4)
                 hit = hit[(hit >= ring.lo()) & (hit < ring.t)]
-                ring.ev[hit % ring.c, i] = 1
+                ring.ev[hit % ring.c, i] = 2 if ladder else 1
                 if len(rows):
                     ring.kw[rows % ring.c, i] = 1.0
-                if self.vault is not None:
-                    self.stats["vaulted"] = self.stats.get("vaulted", 0) + int(keep(self.vault, ring, r_ - 300, r_ + 120, i) > 0)
+                store = self.vault if ladder else self.res
+                if store is not None:
+                    self.stats["vaulted" if ladder else "kept"] = self.stats.get("vaulted" if ladder else "kept", 0) + int(keep(store, ring, r_ - 300, r_ + 120, i) > 0)
                 if ladder:
                     self.pins_out.append((i, r_ + 3, c["mile"]))
                     if c.get("sheet") is not None:
@@ -1184,7 +1185,7 @@ class Thinker:
         self.ring.judge(lo, hi, i)
         self.stats["judged"] += 1
         self.pays = (self.pays + [float(total)])[-200:]
-        if self.vault is not None and (star or events):
+        if self.vault is not None and star:
             ev_rows = sorted({int(r) for r in rows}) or [hi]
             for r0 in ev_rows[:4]:
                 m = keep(self.vault, self.ring, max(lo, r0 - 300), min(hi, r0 + 120), i)
@@ -1386,7 +1387,7 @@ def arrived(goal, anchor, cos, close1, close3, pmatch, fine, wide, ahead=None, h
 
 
 def learner(cfg, arrays, rarrays=None, varrays=None, dbuf=None):
-    from couch.agent.one import Ring, res_windows
+    from couch.agent.one import Ring, front_rows, front_windows, res_windows
     a = argparse.Namespace(**cfg)
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     torch.set_num_threads(8)
@@ -1417,18 +1418,22 @@ def learner(cfg, arrays, rarrays=None, varrays=None, dbuf=None):
     T = a.P + a.T
     n_res = int(a.bs * a.reserve_share) if res is not None else 0
     n_vlt = max(1, int(round(a.bs * a.vault_share))) if vault is not None and a.vault_share > 0 else 0
+    n_fr, frows = int(round(a.bs * a.front_share)), None
     while not (run / "STOP_LEARN").exists() and (parent is None or parent.is_alive()):
         if (updates - u0) * a.bs * a.T > max(0, ring.t - rows0) * ring.n * a.ratio:
             time.sleep(0.05)
             continue
+        if n_fr and (frows is None or updates % 500 == 0):
+            frows = front_rows(ring, a.front_q)
         rb = res_windows(res, rng, n_res, T) if n_res and res.meta[2] >= 4 else None
         vb = res_windows(vault, rng, n_vlt, T) if n_vlt and vault.meta[2] >= 1 else None
-        sb = windows(ring, rng, a.bs - (len(rb[0]) if rb else 0) - (len(vb[0]) if vb else 0), T)
+        fb = front_windows(ring, rng, n_fr, T, a.P, frows) if n_fr else None
+        sb = windows(ring, rng, a.bs - sum(len(x[0]) for x in (rb, vb, fb) if x), T)
         if sb is None:
             time.sleep(1.0)
             continue
         bt = fetch(ring, *sb, T, dev, rng=rng)
-        for src, wb in ((res, rb), (vault, vb)):
+        for src, wb in ((ring, fb), (res, rb), (vault, vb)):
             if wb is not None:
                 b2 = fetch(src, *wb, T, dev, vm=1.0, rng=rng)
                 bt = {k: torch.cat([bt[k], b2[k]]) for k in bt}
@@ -1579,6 +1584,19 @@ def frontier_deaths(ring, bar, full, front, back=100):
     return n
 
 
+def relabel_steps(ring, check_pay, near=5):
+    n = 0
+    for b in range(ring.n):
+        r = ring.r[:, b].astype(np.float32)
+        big = np.flatnonzero(r >= check_pay - 1.05)
+        for k in big:
+            w = np.arange(k - near, k + near + 1) % ring.c
+            hit = w[ring.ev[w, b] == 1]
+            ring.ev[hit, b] = 2
+            n += len(hit)
+    return n
+
+
 def reprice(ring, cost, floor=None):
     rows = np.arange(ring.lo(), ring.t)
     k, n = rows % ring.c, 0
@@ -1626,6 +1644,8 @@ def play(a):
     if learn and a.densify:
         filled = {name: densify(r_, by_seg=r_ is not ring) for r_, name in ((ring, "replay"), (reserve, "reserve"), (vault, "vault")) if r_ is not None}
         print(json.dumps({"densified": filled}), flush=True)
+    if learn and src is not None:
+        print(json.dumps({"star_steps_relabelled": {name: relabel_steps(r_, a.check_pay) for r_, name in ((ring, "replay"), (reserve, "reserve"), (vault, "vault")) if r_ is not None}}), flush=True)
     if learn and a.death_cost > 0:
         print(json.dumps({"repriced_deaths": {name: reprice(r_, a.death_cost, a.front_death_cost) for r_, name in ((ring, "replay"), (reserve, "reserve"), (vault, "vault")) if r_ is not None}}),
               flush=True)
@@ -2231,7 +2251,10 @@ def play_args(argv):
     ap.add_argument("--reserve-from", default="")
     ap.add_argument("--vault", type=int, default=100_000, help="rows of the success store: lives with events or stars, never overwritten by ordinary kept lives")
     ap.add_argument("--vault-share", type=float, default=0.1)
+    ap.add_argument("--front-share", type=float, default=0.25, help="share of each training batch drawn from windows around moments Terra rated in the top of its progress scale")
+    ap.add_argument("--front-q", type=float, default=0.9)
     ap.add_argument("--sil", type=float, default=1.0, help="weight of imitating the pads pressed in the 3 s before each step Terra verified, averaged over those rows alone")
+    ap.add_argument("--sil-other", type=float, default=0.1, help="weight of imitating the pads before a verified step toward another star, relative to the current star's steps")
     ap.add_argument("--bs", type=int, default=16)
     ap.add_argument("--P", type=int, default=128)
     ap.add_argument("--T", type=int, default=256)
@@ -2266,7 +2289,7 @@ def play_args(argv):
     ap.add_argument("--pay-need", type=int, default=20, help="lives before own pay starts: each new step of a life's progress pays the share of recent lives that never reached it")
     ap.add_argument("--pay-from", default="", help="a lives.jsonl whose peaks seed the frontier level")
     ap.add_argument("--ev-fire", type=float, default=0.95, help="the event head pays when its probability crosses this")
-    ap.add_argument("--ev-pay", type=float, default=1.0, help="provisional pay of one event-head firing; Terra's close-up check of the try tops it up to --check-pay or takes it back")
+    ap.add_argument("--ev-pay", type=float, default=0.3, help="provisional pay of one event-head firing; Terra's close-up check of the try tops it up to --check-pay or takes it back")
     ap.add_argument("--ev-gap", type=int, default=30, help="ticks between two pays of the event head in one body")
     ap.add_argument("--ev-cap", type=int, default=3, help="event-head pays per life at most")
     ap.add_argument("--adv-min", type=float, default=0.15, help="the advice head proposes a move at a spot without Terra's advice when it gives the move at least this probability")
@@ -2285,7 +2308,7 @@ def play_args(argv):
     ap.add_argument("--reach-frac", type=float, default=0.05, help="a body takes a Terra-picked goal only when the best one is at least this fraction as reachable (by the goal head) and promising as the best frontier spot; else the best reachable step")
     ap.add_argument("--try-q", type=float, default=0.9, help="a body whose own progress sense is at least this quantile of recent lives' peaks is at the frontier and tries Terra's moves there, wherever its goal is")
     ap.add_argument("--try-p", type=float, default=0.7, help="chance per decision that a body at the frontier starts a try")
-    ap.add_argument("--check-q", type=float, default=0.75, help="Terra checks a body's presses only while its progress sense, raw or smoothed, is at least this quantile of recent lives' peaks")
+    ap.add_argument("--check-q", type=float, default=0.5, help="Terra checks a body's presses only while its progress sense, raw or smoothed, is at least this quantile of recent lives' peaks")
     ap.add_argument("--lost-q", type=float, default=0.1, help="a body below this quantile of recent lives' peaks that has not passed its own life's best for --lost-s is lost: the game restarts, costing a death")
     ap.add_argument("--lost-s", type=float, default=180.0)
     ap.add_argument("--far-close", type=float, default=0.3, help="returns travel by their own progress and value (which knows the moat) while the goal head gives the goal less than this chance of being within 3.3 s; a body whose view barely changes for 20 s gives up the goal")
@@ -2310,7 +2333,7 @@ def play_args(argv):
     ap.add_argument("--bar-need", type=int, default=24)
     ap.add_argument("--zoom-before", type=float, default=15.0)
     ap.add_argument("--zoom-after", type=float, default=5.0)
-    ap.add_argument("--event-pay", type=float, default=1.0)
+    ap.add_argument("--event-pay", type=float, default=0.3, help="pay of a step toward another star (Terra's check or review); the current star's steps pay --check-pay")
     ap.add_argument("--events-max", type=int, default=4)
     a = ap.parse_args(argv)
     if a.rt:
