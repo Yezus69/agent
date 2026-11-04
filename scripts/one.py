@@ -733,8 +733,8 @@ class Thinker:
         return [c for c, _ in cnt.most_common(4)]
 
     def candidate(self, i, life, k, row, v, mile):
-        f = self.jpg.get(k)
-        if f is None or mile < 0:
+        f, ring = self.jpg.get(k), self.ring
+        if f is None or mile < 0 or v <= 0 or not (ring.lo() <= row < ring.t) or not ring.lit[row % ring.c, i]:
             return
         self.cands = (self.cands + [{"body": int(i), "life": int(life), "tick": int(k), "row": int(row), "v": float(v), "mile": int(mile), "jpg": f[i].result()}])[-int(getattr(self.a, "goal_pool", 96)):]
 
@@ -750,15 +750,15 @@ class Thinker:
         from couch.agent.judge import life_sheets
         self.t_tour = time.time() + float(getattr(self.a, "goal_every", 240.0))
         m = self.cur_mile
-        pool = [c for c in self.cands if c["mile"] == m]
+        pool = sorted((c for c in self.cands if c["mile"] == m), key=lambda c: -c["v"])
         if m < 0 or m not in self.mile_text or len(pool) < int(getattr(self.a, "goal_min", 6)):
             return
         seen, pick = set(), []
-        for c in reversed(pool):
+        for c in pool:
             if (c["body"], c["life"]) not in seen:
                 seen.add((c["body"], c["life"]))
                 pick.append(c)
-        pick += [c for c in reversed(pool) if all(c is not q for q in pick)]
+        pick += [c for c in pool if all(c is not q for q in pick)]
         pick = pick[:int(getattr(self.a, "goal_k", 24))]
         star, name, looks = self.mile_text[m]
         imgs = life_sheets([cv2.imdecode(c["jpg"], cv2.IMREAD_COLOR)[..., ::-1] for c in pick], [f"#{n + 1}" for n in range(len(pick))])
