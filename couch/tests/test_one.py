@@ -649,7 +649,7 @@ def test_a_quick_move_presses_each_step_one_chunk_after_the_last_and_only_moves_
     s = schedules(az, 64, 10, np.random.default_rng(0))
     for r in range(64):
         a, z = np.flatnonzero(s[r, :, 0]), np.flatnonzero(s[r, :, 2])
-        assert len(a) == 1 and len(z) == 1 and z[0] == a[0] + 1 and s[r, a[0], 3] == 1
+        assert len(a) == 1 and len(z) == 1 and a[0] == 0 and z[0] == 1 and s[r, a[0], 3] == 1
     slow = schedules(az & ~TEMPO, 256, 10, np.random.default_rng(0))
     gaps = {int(np.flatnonzero(slow[r, :, 2])[0] - np.flatnonzero(slow[r, :, 0])[0]) for r in range(256)}
     assert gaps == {1, 2, 3, 4}
@@ -1604,3 +1604,19 @@ def test_a_death_already_priced_at_the_frontier_is_never_charged_again_on_resume
     ring.reward(10, 0, 0.0, death=True)
     assert one.reprice(ring, 1.0, 0.2) == 1
     assert abs(float(ring.r[50, 0]) + 0.2) < 1e-6 and abs(float(ring.r[30, 0]) + 0.2) < 1e-6 and abs(float(ring.r[10, 0]) + 1.0) < 1e-6
+
+
+def test_a_move_verified_to_complete_the_milestone_comes_first_in_its_advice(tmp_path):
+    from couch.agent.one import STILLBIT, TEMPO, move_code
+    one, ring, th = check_thinker(tmp_path)
+    th.mile_codes[0] = [[move_code([1, 1, 4])], [move_code([1, 1, 4]), move_code([4, 1])]]
+    pc = move_code([1, 4], True) | TEMPO
+    th.proven[0] = pc
+    assert th.codes(0)[0] == pc and len(th.codes(0)) <= 4 and move_code([1, 1, 4]) in th.codes(0)
+
+
+def test_a_proven_move_takes_most_of_practice_and_every_other_move_stays_possible():
+    from couch.agent.one import BASIC, STILLBIT, TEMPO, move_code, move_prior
+    pc = move_code([1, 4], True) | TEMPO
+    pr = move_prior([move_code([1, 4]), move_code([1, 1, 4])], [0.05, 0.05, 0.05], np.random.default_rng(0), proven=pc)
+    assert pr[pc] > 0.6 and all(pr.get(c, 0) > 0 for c in BASIC) and abs(sum(pr.values()) - 1) < 1e-9

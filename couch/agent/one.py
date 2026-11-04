@@ -1122,7 +1122,7 @@ def schedules(c, n, k, rng, tail=3):
     out = np.zeros((n, k, MOVE + 1), np.uint8)
     for r in range(n):
         for tries in range(2):
-            t, at = (int(rng.integers(0, 3)), []) if tries == 0 else (0, [])
+            t, at = (int(rng.integers(0, 3)) if not quick else 0, []) if tries == 0 else (0, [])
             for i, s in enumerate(st):
                 hold = int(rng.integers(1, 3)) if tries == 0 and not quick else 1
                 at.append((t, hold, s))
@@ -1140,9 +1140,11 @@ def schedules(c, n, k, rng, tail=3):
     return out
 
 
-def move_prior(terra, b, rng, k=10, n=64, floor=0.02, trust=0.8):
+def move_prior(terra, b, rng, k=10, n=64, floor=0.02, trust=0.8, proven=None, exploit=2.0):
     pr = {}
     add = lambda c, v: pr.__setitem__(c, pr.get(c, 0.0) + v)
+    if proven is not None and int(proven) >= 0:
+        add(int(proven), exploit)
     rk = [1.0 / (1 + r) for r in range(len(terra))]
     for c, wr in zip(terra, rk):
         vs = [c] if move_still(c) or not move_steps(c) else [c, c | STILLBIT]
