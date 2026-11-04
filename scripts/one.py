@@ -694,7 +694,7 @@ class Thinker:
         self.combos, self.pays, self.res, self.vault, self.rated, self.advice, self.note = [], [], None, None, [], [], None
         self.paid_rows, self.mtry, self.miles, self.mile_hist, self.cur_mile, self.place_hist = {}, {}, {}, [], -1, []
         self.cands, self.tour, self.t_tour, self.goals_out, self.mile_codes, self.mile_text = [], None, time.time() + 60.0, [], {}, {}
-        self.last_tour, self.tour_t = -1, {}
+        self.last_tour, self.tour_t, self.ptry = -1, {}, {}
         mp = self.run / "milestones.json"
         if mp.exists():
             self.miles = {tuple(k.split("|", 1)): int(v) for k, v in json.load(open(mp)).items()}
@@ -733,6 +733,17 @@ class Thinker:
         cnt = collections.Counter(c for cs in self.mile_codes.get(m, [])[-16:] for c in cs)
         return [c for c, _ in cnt.most_common(4)]
 
+    @staticmethod
+    def frames_for(ks, k, tries, span=30):
+        if not ks:
+            return []
+        even = lambda q, m: [q[s] for s in sorted(set(np.linspace(0, len(q) - 1, m).round().astype(int).tolist()))] if q and m > 0 else []
+        near = [t for t in ks if any(0 <= t - s <= span for s in tries)]
+        if not near:
+            return even(ks, k)
+        m = min(k // 2, len(near))
+        return sorted(set(even(ks, k - m)) | set(even(near, m)))
+
     def candidate(self, i, life, k, row, v, mile):
         f, ring = self.jpg.get(k), self.ring
         if f is None or mile < 0 or v <= 0 or not (ring.lo() <= row < ring.t) or not ring.lit[row % ring.c, i]:
@@ -752,7 +763,8 @@ class Thinker:
         self.t_tour = time.time() + float(getattr(self.a, "goal_every", 240.0))
         cnt = collections.Counter(c["mile"] for c in self.cands if c["mile"] in self.mile_text)
         ok = [q for q, k in cnt.items() if k >= int(getattr(self.a, "goal_min", 6))]
-        rest = [q for q in ok if q != self.cur_mile]
+        lvl = lambda q: float(np.median([c["v"] for c in self.cands if c["mile"] == q]))
+        rest = [q for q in ok if q != self.cur_mile and (self.cur_mile not in cnt or lvl(q) < 0.75 * lvl(self.cur_mile))]
         if self.cur_mile in ok and (self.last_tour != self.cur_mile or not rest):
             m = self.cur_mile
         elif rest:
@@ -831,6 +843,8 @@ class Thinker:
             self.lid.pop(k, None)
         for q in [q for q in self.mtry if q not in self.lives.spans and q[1] < self.lives.lid[q[0]] - 64]:
             self.mtry.pop(q)
+        for q in [q for q in self.ptry if q[1] < self.lives.lid[q[0]] - 64]:
+            self.ptry.pop(q)
         for q in [q for q in self.paid_rows if q[1] < self.lives.lid[q[0]] - 64]:
             self.paid_rows.pop(q)
 
@@ -883,7 +897,7 @@ class Thinker:
                 continue
             sent += 1
             secs = (end - born) // 10
-            kk = [ks[s] for s in sorted(set(np.linspace(0, len(ks) - 1, int(min(self.a.judge_frames, max(8, secs)))).round().astype(int).tolist()))]
+            kk = self.frames_for(ks, int(min(self.a.judge_frames, max(8, secs))), self.ptry.get((i, life), []))
             imgs = life_sheets([self.frame(k, i) for k in kk], [f"#{n + 1}  t={(k - born) // 10}s" for n, k in enumerate(kk)])
             key = f"v{self.stats['rounds']:03d}_{len(self.pending):02d}_b{i}"
             if self.stats["rounds"] < 2:
@@ -1648,6 +1662,8 @@ def play(a):
                             kinds_seen[c] = kinds_seen.get(c, 0) + 1
                             if thinker is not None and 0 <= sp < front.n and (front.tgw[sp] > 0 or int(front.pl[sp]) in mile_places):
                                 thinker.mtry[(int(i), int(lives.lid[i]))] = t
+                                if front.tgw[sp] > 0:
+                                    thinker.ptry.setdefault((int(i), int(lives.lid[i])), []).append(int(t))
                     elif how == "cont":
                         F = np.zeros((len(ids) * a.cands, a.horizon, MOVE + 1), np.uint8)
                         for r_, i in enumerate(ids):

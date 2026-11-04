@@ -1258,16 +1258,27 @@ def test_terra_picks_the_frontier_milestone_every_other_round_and_the_steps_on_t
     th = one.Thinker(SimpleNamespace(seed=0, bar_need=1, bar_from="", judge_keep=1500.0, goal_every=0.0, goal_min=1, goal_k=24, goal_pool=96), tmp_path, ring, one.Lives(tmp_path, 1),
                      S2(), "a game", lambda i: 0)
     jpg = one.Thinker.enc(np.zeros((48, 64, 3), np.uint8))
-    th.cands = [{"body": 0, "life": k, "tick": 3 * k, "row": 3 * k, "v": 10.0 + k, "mile": m, "jpg": jpg} for k, m in enumerate([0, 0, 1, 2, 2])]
-    th.mile_text = {0: ("Behind the Gate", "First stake pound", ""), 1: ("Big Bob-omb", "Enter the castle", ""), 2: ("Behind the Gate", "Enter the course", "")}
+    th.cands = [{"body": 0, "life": k, "tick": 3 * k, "row": 3 * k, "v": v, "mile": m, "jpg": jpg} for k, (m, v) in enumerate([(0, 40.0), (0, 42.0), (1, 5.0), (2, 12.0), (2, 14.0), (3, 38.0)])]
+    th.mile_text = {0: ("Behind the Gate", "First stake pound", ""), 1: ("Big Bob-omb", "Enter the castle", ""), 2: ("Behind the Gate", "Enter the course", ""),
+                    3: ("Red Coins", "Elevator red coin", "")}
     th.cur_mile = 0
     order = []
-    for _ in range(4):
+    for _ in range(6):
         th.tournament()
         order.append(th.tour["mile"])
         th.crown()
-    assert order[0] == 0 and order[2] == 0 and {order[1], order[3]} == {1, 2}, order
+    assert order[0::2] == [0, 0, 0] and set(order[1::2]) == {1, 2} and 3 not in order, order
     assert [m for m, _ in th.goals_out] == order and "Enter the castle" in "".join(asked)
+
+
+def test_a_review_of_a_life_that_practised_at_terras_spot_looks_closely_at_the_practice():
+    one = drv()
+    ks = list(range(0, 3000, 3))
+    kk = one.Thinker.frames_for(ks, 64, [2400, 2700])
+    near = [k for k in kk if 2400 <= k <= 2430 or 2700 <= k <= 2730]
+    assert len(kk) >= 56 and len(near) >= 20 and min(kk) == 0 and max(kk) == 2997
+    flat = one.Thinker.frames_for(ks, 64, [])
+    assert len(flat) == 64 and sum(2400 <= k <= 2430 or 2700 <= k <= 2730 for k in flat) <= 2
 
 
 def test_practice_at_terras_frontier_spot_starts_where_the_body_is_as_far_along_as_a_typical_life():
