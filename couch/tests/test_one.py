@@ -1589,6 +1589,18 @@ def test_old_deaths_terra_rated_at_the_frontier_are_charged_the_frontier_price_o
     ring, _ = blank_ring(1, 80)
     ring.reward(50, 0, -1.0, death=True)
     ring.reward(20, 0, -1.0, death=True)
-    ring.rt[40:51, 0], ring.rt[10:21, 0] = 48.0, 12.0
+    ring.rt[40:50, 0], ring.rt[10:20, 0] = 48.0, 12.0
+    assert not np.isfinite(float(ring.rt[50, 0]))
     assert one.frontier_deaths(ring, 43.0, 1.0, 0.2) == 1 and one.frontier_deaths(ring, 43.0, 1.0, 0.2) == 0
     assert abs(float(ring.r[50, 0]) + 0.2) < 1e-6 and float(ring.r[20, 0]) == -1.0 and bool(ring.hot[50, 0]) and abs(float(ring.G[49, 0]) + 0.2) < 1e-6
+
+
+def test_a_death_already_priced_at_the_frontier_is_never_charged_again_on_resume():
+    one = drv()
+    ring, _ = blank_ring(1, 80)
+    ring.reward(50, 0, -0.2, death=True)
+    ring.hot[50, 0] = True
+    ring.reward(30, 0, -0.2, death=True)
+    ring.reward(10, 0, 0.0, death=True)
+    assert one.reprice(ring, 1.0, 0.2) == 1
+    assert abs(float(ring.r[50, 0]) + 0.2) < 1e-6 and abs(float(ring.r[30, 0]) + 0.2) < 1e-6 and abs(float(ring.r[10, 0]) + 1.0) < 1e-6

@@ -1549,24 +1549,25 @@ def atomic(save, path):
     os.replace(tmp, path)
 
 
-def frontier_deaths(ring, bar, full, front):
+def frontier_deaths(ring, bar, full, front, back=100):
     rows = np.arange(ring.lo(), ring.t)
     k, n = rows % ring.c, 0
     for b in range(ring.n):
-        rt = ring.rt[k, b].astype(np.float32)
-        m = ring.dead[k, b] & ~ring.hot[k, b] & np.isfinite(rt) & (rt >= bar) & (ring.r[k, b] <= -0.5 * full)
-        for q in rows[m]:
-            if ring.reward(int(q), b, float(full - front)):
+        for q in rows[ring.dead[k, b] & ~ring.hot[k, b] & (ring.r[k, b] <= -0.5 * full)]:
+            w = np.arange(max(ring.lo(), q - back), q + 1)
+            w = w[(ring.lid[w % ring.c, b] == ring.lid[q % ring.c, b]) & np.isfinite(ring.rt[w % ring.c, b].astype(np.float32))]
+            if len(w) and float(ring.rt[w[-1] % ring.c, b]) >= bar and ring.reward(int(q), b, float(full - front)):
                 ring.hot[q % ring.c, b] = True
                 n += 1
     return n
 
 
-def reprice(ring, cost):
+def reprice(ring, cost, floor=None):
     rows = np.arange(ring.lo(), ring.t)
     k, n = rows % ring.c, 0
+    lim = -0.5 * float(cost if floor is None else min(cost, floor))
     for b in range(ring.n):
-        for q in rows[ring.dead[k, b] & (ring.r[k, b] > -0.5 * cost)]:
+        for q in rows[ring.dead[k, b] & ~ring.hot[k, b] & (ring.r[k, b] > lim)]:
             n += int(ring.reward(int(q), b, -float(cost)))
     return n
 
@@ -1609,7 +1610,8 @@ def play(a):
         filled = {name: densify(r_, by_seg=r_ is not ring) for r_, name in ((ring, "replay"), (reserve, "reserve"), (vault, "vault")) if r_ is not None}
         print(json.dumps({"densified": filled}), flush=True)
     if learn and a.death_cost > 0:
-        print(json.dumps({"repriced_deaths": {name: reprice(r_, a.death_cost) for r_, name in ((ring, "replay"), (reserve, "reserve"), (vault, "vault")) if r_ is not None}}), flush=True)
+        print(json.dumps({"repriced_deaths": {name: reprice(r_, a.death_cost, a.front_death_cost) for r_, name in ((ring, "replay"), (reserve, "reserve"), (vault, "vault")) if r_ is not None}}),
+              flush=True)
         bars = [float(smooth3(r["progress"]).max()) for r in (json.loads(x) for x in open(a.bar_from) if x.strip()) if r.get("kind") == "review" and len(r.get("progress") or []) >= 3][-64:] \
             if a.bar_from and Path(a.bar_from).exists() else []
         if len(bars) >= 8 and a.front_death_cost < a.death_cost:
