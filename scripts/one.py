@@ -1387,7 +1387,7 @@ def arrived(goal, anchor, cos, close1, close3, pmatch, fine, wide, ahead=None, h
 
 
 def learner(cfg, arrays, rarrays=None, varrays=None, dbuf=None):
-    from couch.agent.one import Ring, front_rows, front_windows, res_windows
+    from couch.agent.one import Ring, front_rows, front_windows, res_windows, step_rows, step_windows
     a = argparse.Namespace(**cfg)
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     torch.set_num_threads(8)
@@ -1418,15 +1418,16 @@ def learner(cfg, arrays, rarrays=None, varrays=None, dbuf=None):
     T = a.P + a.T
     n_res = int(a.bs * a.reserve_share) if res is not None else 0
     n_vlt = max(1, int(round(a.bs * a.vault_share))) if vault is not None and a.vault_share > 0 else 0
-    n_fr, frows = int(round(a.bs * a.front_share)), None
+    n_fr, frows, vrows = int(round(a.bs * a.front_share)), None, None
     while not (run / "STOP_LEARN").exists() and (parent is None or parent.is_alive()):
         if (updates - u0) * a.bs * a.T > max(0, ring.t - rows0) * ring.n * a.ratio:
             time.sleep(0.05)
             continue
-        if n_fr and (frows is None or updates % 500 == 0):
-            frows = front_rows(ring, a.front_q)
+        if frows is None or updates % 500 == 0:
+            frows = front_rows(ring, a.front_q) if n_fr else None
+            vrows = step_rows(vault) if n_vlt else None
         rb = res_windows(res, rng, n_res, T) if n_res and res.meta[2] >= 4 else None
-        vb = res_windows(vault, rng, n_vlt, T) if n_vlt and vault.meta[2] >= 1 else None
+        vb = (step_windows(vault, rng, n_vlt, T, a.P, vrows) or res_windows(vault, rng, n_vlt, T)) if n_vlt and vault.meta[2] >= 1 else None
         fb = front_windows(ring, rng, n_fr, T, a.P, frows) if n_fr else None
         sb = windows(ring, rng, a.bs - sum(len(x[0]) for x in (rb, vb, fb) if x), T)
         if sb is None:

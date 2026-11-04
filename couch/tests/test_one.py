@@ -1713,6 +1713,22 @@ def test_old_steps_paid_as_the_current_stars_are_relabelled_and_other_steps_are_
     assert one.relabel_steps(ring, 3.0) == 0
 
 
+def test_vault_windows_hold_a_current_star_step_in_the_trained_part_within_one_kept_life():
+    from couch.agent.one import keep, step_rows, step_windows
+    ring, _ = blank_ring(1, 900)
+    vault = Ring(4000, 1)
+    ring.ev[150:154, 0] = 1
+    assert keep(vault, ring, 0, 419, 0) == 420
+    ring.ev[600:604, 0] = 2
+    assert keep(vault, ring, 300, 719, 0) == 420
+    rows = step_rows(vault)
+    assert rows.tolist() == [720]
+    s, b = step_windows(vault, np.random.default_rng(0), 4, 200, 50, rows)
+    assert (b == 0).all() and ((720 - s >= 50) & (720 - s < 200)).all()
+    assert (vault.seg[s % vault.c, 0] == vault.seg[(s + 200) % vault.c, 0]).all()
+    assert step_windows(Ring(4000, 1), np.random.default_rng(0), 4, 200, 50, step_rows(Ring(4000, 1))) is None
+
+
 def test_frontier_windows_put_the_highest_rated_moments_in_the_trained_part():
     from couch.agent.one import front_rows, front_windows
     ring, _ = blank_ring(2, 600, cap=2 * 600)

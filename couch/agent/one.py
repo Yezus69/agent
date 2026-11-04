@@ -482,6 +482,21 @@ def front_windows(ring, rng, B, T, P, rows, margin=64):
     return (s[ok][:B], pick[ok][:B, 1]) if int(ok.sum()) >= B else None
 
 
+def step_rows(res, label=2):
+    rows = np.arange(res.lo(), res.t)
+    e = res.ev[rows % res.c, 0]
+    return rows[(e == label) & (np.r_[0, e[:-1]] != label)]
+
+
+def step_windows(res, rng, B, T, P, rows, tries=16):
+    if rows is None or not len(rows) or B <= 0:
+        return None
+    s = rows[rng.integers(len(rows), size=tries * B)] - rng.integers(P, T, size=tries * B)
+    s = s[(s >= res.lo() + 1) & (s <= res.t - T - 1)]
+    s = s[res.seg[s % res.c, 0] == res.seg[(s + T) % res.c, 0]][:B]
+    return (s, np.zeros(len(s), int)) if len(s) >= B else None
+
+
 def goals(ring, s, b, T, rng):
     B = len(s)
     u = rng.integers(T // 3 + 1, T + 1, B)
