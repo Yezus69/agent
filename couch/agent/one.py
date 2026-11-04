@@ -279,7 +279,7 @@ def improved(lg, first, r, e):
 
 
 @torch.no_grad()
-def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=None, pw=0.0, score_goal=None, still=0.25, cdmg=0.05, path=False):
+def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=None, pw=0.0, score_goal=None, still=0.25, cdmg=0.05, path=False, death=0.0):
     B, dev = h.shape[0], h.device
     by_goal = goal is not None if score_goal is None else bool(score_goal)
     hh = h.repeat_interleave(n, 0)
@@ -321,8 +321,8 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
         disc *= GAMMA ** CHUNK
     if not by_goal:
         rise = 0.5 * gain + 0.5 * last
-        s1 = s1 + disc * (1 - d1) * net.values(hh, th).min(-1).values + pw * rise
-        s2 = s2 + disc * (1 - d2) * net.values(h2, th).min(-1).values + pw * rise
+        s1 = s1 + disc * ((1 - d1) * net.values(hh, th).min(-1).values - d1 * death) + pw * rise
+        s2 = s2 + disc * ((1 - d2) * net.values(h2, th).min(-1).values - d2 * death) + pw * rise
     score = torch.minimum(s1, s2).view(B, n)
     raw = score.std(-1)
     m = raw.median() if m is None else torch.as_tensor(float(m), device=dev)
@@ -669,7 +669,7 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
 
 
 @torch.no_grad()
-def dream(net, th, bt, P, picks=16, n=64, k=10, kappa=2.0, m=None, pw=1.0, depth=3, gen=None, rng=None):
+def dream(net, th, bt, P, picks=16, n=64, k=10, kappa=2.0, m=None, pw=1.0, depth=3, gen=None, rng=None, death=0.0):
     x, a, sc, f = bt["x"], bt["a"], bt["sc"], bt["f"]
     T = x.shape[1] - 1
     h = net(x[:, :T], a[:, :T], sc[:, :T], f[:, :T])
@@ -687,11 +687,11 @@ def dream(net, th, bt, P, picks=16, n=64, k=10, kappa=2.0, m=None, pw=1.0, depth
         return None
     bi, ti = torch.as_tensor(bs, device=h.device), torch.as_tensor(ts, device=h.device)
     hp = h[bi, ti]
-    _, tgt, st = plan(net, th, hp, n=n, k=k, kappa=kappa, m=m, gen=gen, pw=pw, path=True)
+    _, tgt, st = plan(net, th, hp, n=n, k=k, kappa=kappa, m=m, gen=gen, pw=pw, path=True, death=death)
     zs, zt = [], []
     for j in range(min(depth, k)):
         zj = st["path"][:, j].to(hp.dtype)
-        _, tj, _ = plan(net, th, zj, n=n, k=k, kappa=kappa, m=m, gen=gen, pw=pw)
+        _, tj, _ = plan(net, th, zj, n=n, k=k, kappa=kappa, m=m, gen=gen, pw=pw, death=death)
         zs.append(zj.float())
         zt.append(tj)
     return np.asarray(bs), np.asarray(ts), tgt, torch.cat(zs), torch.cat(zt), st

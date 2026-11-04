@@ -1288,3 +1288,143 @@ def test_practice_at_terras_frontier_spot_starts_where_the_body_is_as_far_along_
     ahead = np.array([True, False, True, True])
     arrive, near = one.arrived(goal, anchor, cos, c1, c3, np.zeros(4, bool), 0.97, 0.7, ahead, np.array([True, True, True, False]))
     assert arrive.tolist() == [True, False, False, True] and near.tolist() == [True, False, False, False]
+
+
+def test_a_death_the_planner_foresees_costs_it_even_where_every_value_is_negative():
+    from couch.agent.one import BINS, STICK
+
+    class Pit:
+        def __init__(self):
+            self.d = 4
+
+        def pi(self, h):
+            lg = torch.full((h.shape[0], NA), -30.0)
+            lg[:, [0, 24]] = 0.0
+            return lg
+
+        def dyn(self, h, ach):
+            out = h.clone()
+            out[:, 0] += (ach[:, 0, :STICK].argmax(-1) == 0).float()
+            return out
+
+        dyn2 = dyn
+
+        def prog(self, h):
+            return torch.zeros(h.shape[0], 1)
+
+        def rew(self, h):
+            return torch.zeros(h.shape[0], BINS)
+
+        def dead(self, h):
+            return 60.0 * h[:, :1] - 30.0
+
+        def pain(self, h):
+            return torch.zeros(h.shape[0], 1)
+
+        def values(self, h, th):
+            return torch.full((h.shape[0], 2), -0.5)
+
+    th = TwoHot()
+    with torch.no_grad():
+        _, old, _ = plan(Pit(), th, torch.zeros(1, 4), n=96, k=3, still=0.0, m=0.1, gen=torch.Generator().manual_seed(0))
+        _, new, _ = plan(Pit(), th, torch.zeros(1, 4), n=96, k=3, still=0.0, m=0.1, gen=torch.Generator().manual_seed(0), death=1.0)
+    assert float(old[0, 0]) > float(old[0, 24]), old[0, [0, 24]]
+    assert float(new[0, 24]) > 2 * float(new[0, 0]), new[0, [0, 24]]
+
+
+def check_thinker(tmp_path, n=1, T=200):
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+    one = drv()
+    ring, _ = blank_ring(n, T)
+    lives = one.Lives(tmp_path, n)
+    a = SimpleNamespace(seed=0, bar_need=1, bar_from="", judge_keep=1500.0, min_life=2.0, judge_review=4, judge_frames=24, judge_zoom=0, zoom_before=15.0, zoom_after=5.0,
+                        event_pay=1.0, events_max=4, judge_every=0.0, own_pay=1, check_pay=3.0, ev_pay=1.0, check_frames=15, check_rate=10.0, check_inflight=8)
+    th = one.Thinker(a, tmp_path, ring, lives, None, "a game", lambda i: 0)
+    th.notes[0] = [{"star": "S", "milestones": [{"name": "Reach it", "looks": "near"}, {"name": "Hit it", "looks": "it sinks"}, {"name": "Hit it again", "looks": "it sinks more"}]}]
+    th.mile_text[0], th.cur_mile = ("S", "Hit it", "it sinks"), 0
+    jpg = __import__("cv2").imencode(".jpg", np.zeros((24, 32, 3), np.uint8))[1]
+    for t in range(0, T, 2):
+        f = Future()
+        f.set_result(jpg)
+        for i in range(n):
+            th.clipbuf[i].append((t, 0, f))
+    return one, ring, th
+
+
+def test_presses_within_two_seconds_make_one_try_shown_with_a_frame_from_before_it(tmp_path):
+    one, ring, th = check_thinker(tmp_path)
+    th.anchor(0, 100, 0, 0.9)
+    th.anchor(0, 112, 0, 0.95)
+    th.step(150, 0)
+    assert len(th.cq) == 1
+    c = th.cq[0]
+    assert c["ctx"] == 1 and c["ticks"][0] <= 80 and c["ticks"][1] >= 90 and c["ticks"][-1] <= 132 and len(c["ticks"]) <= 16 and c["near"] == 0.95
+    th.anchor(0, 196, 0)
+    th.step(199, 0)
+    assert th.stats["check_dropped"] == 0 and len(th.cq) == 1
+    th.anchors.clear()
+    th.clipbuf[0].clear()
+    th.anchor(0, 100, 0)
+    th.step(150, 0)
+    assert th.stats["check_dropped"] == 1 and len(th.cq) == 1
+
+
+def test_a_try_terra_finds_done_pays_once_labels_the_event_sense_and_pins_the_spot(tmp_path):
+    one, ring, th = check_thinker(tmp_path)
+    th.anchor(0, 100, 0, 0.9)
+    th.step(150, 0)
+    c = th.cq.pop()
+    ring.kw[np.arange(90, 133), 0] = 0.0
+    n = c["ticks"].index(110) + 1
+    th.verdict(c, {"done": True, "milestone": "hit it", "frame": n, "what": "it sank"})
+    assert float(ring.r[110, 0]) == 3.0 and int(ring.ev[110, 0]) == 1 and int(ring.ev[100, 0]) == 0 and int(ring.ev[120, 0]) == 0
+    assert float(ring.kw[95, 0]) == 1.0 and th.pins_out == [(0, 113, 0)] and th.stats["check_done"] == 1
+    th.verdict(c, {"done": True, "milestone": "Hit it", "frame": n, "what": "it sank"})
+    assert float(ring.r[110, 0]) == 3.0
+    th.verdict(dict(c), {"done": True, "milestone": "Fly away", "frame": n, "what": "?"})
+    assert th.stats["check_done"] == 2
+
+
+def test_a_try_terra_finds_not_done_takes_back_the_event_senses_pay_inside_it_only(tmp_path):
+    one, ring, th = check_thinker(tmp_path)
+    for q in (104, 170):
+        ring.reward(q, 0, 1.0)
+        th.ev_rows.setdefault((0, 0), set()).add(q)
+    th.anchor(0, 100, 1, 1.0)
+    th.step(150, 0)
+    th.verdict(th.cq.pop(), {"done": False, "milestone": "", "frame": 0, "what": "missed"})
+    assert float(ring.r[104, 0]) == 0.0 and float(ring.r[170, 0]) == 1.0 and th.ev_rows[(0, 0)] == {170} and th.stats["check_reverted"] == 1
+    assert int(ring.ev[104, 0]) == 0
+
+
+def test_a_confirmed_event_sense_pay_is_topped_up_to_the_check_pay_not_paid_twice(tmp_path):
+    one, ring, th = check_thinker(tmp_path)
+    ring.reward(108, 0, 1.0)
+    th.ev_rows.setdefault((0, 0), set()).add(108)
+    th.anchor(0, 100, 1, 1.0)
+    th.step(150, 0)
+    c = th.cq.pop()
+    th.verdict(c, {"done": True, "milestone": "Hit it again", "frame": c["ticks"].index(110) + 1, "what": "it sank"})
+    assert float(ring.r[108, 0]) + float(ring.r[110, 0]) == 3.0 and th.ev_rows[(0, 0)] == set()
+
+
+def test_old_deaths_are_charged_once_when_a_free_death_replay_is_resumed():
+    one = drv()
+    ring, _ = blank_ring(1, 80)
+    ring.reward(50, 0, 0.0, death=True)
+    ring.reward(40, 0, 0.5)
+    assert one.reprice(ring, 1.0) == 1 and one.reprice(ring, 1.0) == 0
+    assert float(ring.r[50, 0]) == -1.0 and abs(float(ring.G[49, 0]) + 1.0) < 1e-6 and abs(float(ring.G[39, 0]) - (0.5 - 0.997 ** 10)) < 1e-4
+
+
+def test_a_step_toward_another_star_keeps_the_event_senses_pay_without_the_milestone_pay(tmp_path):
+    one, ring, th = check_thinker(tmp_path)
+    ring.reward(108, 0, 1.0)
+    th.ev_rows.setdefault((0, 0), set()).add(108)
+    th.anchor(0, 100, 1, 1.0)
+    th.step(150, 0)
+    c = th.cq.pop()
+    th.verdict(c, {"done": False, "milestone": "", "other": True, "frame": c["ticks"].index(110) + 1, "what": "took a coin"})
+    assert float(ring.r[108, 0]) == 1.0 and float(ring.r[110, 0]) == 0.0 and th.pins_out == [] and th.stats["check_reverted"] == 0 and th.stats.get("check_other") == 1
+    assert 108 in th.paid_rows[(0, 0)] and int(ring.ev[110, 0]) == 1

@@ -66,11 +66,20 @@ deaths = [L for L in lives if L.get("why") == "death" and L["end"] <= T]
 dd = []
 for L in deaths:
     b, s0, e0 = L["body"], max(0, L["start"]), L["end"]
-    c = np.where(course[s0:e0, b])[0]
-    dd.append(dp[s0 + c[-1], b] if len(c) and e0 - (s0 + c[-1]) <= 150 else -1.0)
+    c = np.where(course[s0:e0, b] & (np.abs(pos[s0:e0, b]).sum(-1) > 1))[0]
+    dd.append(dp[s0 + c[-1], b] if len(c) and e0 - (s0 + c[-1]) <= 200 else -1.0)
 dd = np.array(dd)
 out["deaths"] = {"all": len(deaths), "outside_course": int((dd < 0).sum()), "course_lt300": int(((dd >= 0) & (dd < 300)).sum()),
-                 "course_300_1000": int(((dd >= 300) & (dd < 1000)).sum()), "course_1000_2000": int(((dd >= 1000) & (dd < 2000)).sum()), "course_ge2000": int((dd >= 2000).sum())}
+                 "course_300_1200": int(((dd >= 300) & (dd < 1200)).sum()), "course_1200_2000": int(((dd >= 1200) & (dd < 2000)).sum()), "course_ge2000": int((dd >= 2000).sum())}
+pound_ticks = [(int(t), int(b)) for t, b in zip(*np.nonzero(land & (dp < 60) & (y > 800)))]
+per_life = {}
+for t_, b in pound_ticks:
+    L = next((L for L in lives if L["body"] == b and L["start"] <= t_ < L["end"]), None)
+    per_life[(b, L["life"] if L else -1)] = per_life.get((b, L["life"] if L else -1), 0) + 1
+out["pounds"] = {"ticks": pound_ticks, "lives_with_2": sum(v >= 2 for v in per_life.values()), "lives_with_3": sum(v >= 3 for v in per_life.values()),
+                 "per_life": sorted(per_life.values(), reverse=True)[:8]}
+level_share = {int(k): round(float((lv == k).mean()), 4) for k in np.unique(lv)}
+out["level_share"] = level_share
 vis, visit_end = [], {"death_within_10s": 0, "left": 0}
 death_at = {(L["body"], L["end"]) for L in deaths}
 dend = {}
