@@ -157,5 +157,11 @@
   "sha256": "fcc8700159e435c928362ef6a49acd816b4977b122f862a1b4c59cfcdcdad137",
   "what": "one v6 (Terra teaches, the agent pays itself) after O7-trace's 20 live minutes: its final network (u61548), from O6-trace2's end; its frontier memory with practice tries and Terra's spot advice is runs/core/baselines/o7_start_frontier.npz (sha256 662087f9e3ce1439...); copy of runs/lab/O7-trace/20261103-071659/learn/net.pt",
   "measured": "R370: value corr 0.35 -> 0.96, progress sense rank within lives 0.29 -> 0.60, credit before own pay +0.140 vs random +0.029; practice 46.8% of in-course decisions"
+ },
+ "o8_start": {
+  "path": "runs/core/baselines/o8_start.pt",
+  "sha256": "774098b4646d05b39d6d72e6d881e9591da395e1320cf3863d365c9ee66a3e10",
+  "what": "one v7 (2cdc4664, the complete build of the 11-03 audit's fixes) warm start: O7-trace's network continued 60 minutes (24,642 updates) on the agent's own O5-trace3, O6-trace2 and O7-trace replays with the rebuilt world model and the new heads; copy of runs/lab/O8-fit/20261103-212857/fit/net.pt",
+  "measured": "O8-fit held-out (bodies 28-31): imagined latent vs persistence 0.85/0.73/0.66/0.56 at 0.3/0.9/2.1/5.1 s; button-edit AUC 0.71/0.74/0.76/0.74; executed vs shuffled 0.74/0.79/0.82/0.81; death AUC 0.99"
  }
 }
