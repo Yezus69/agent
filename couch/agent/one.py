@@ -587,7 +587,7 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
         if evl is not None:
             e_on = (evl[bb, tgt] >= 0).float() * m
             if int(e_on.sum()):
-                l_ih = l_ih + (F.binary_cross_entropy_with_logits(net.ev(hx).float()[:, 0], evl[bb, tgt].clamp(min=0), pos_weight=torch.tensor(5.0, device=dev), reduction="none") * e_on).sum() / e_on.sum()
+                l_ih = l_ih + (F.binary_cross_entropy_with_logits(net.ev(hx).float()[:, 0], evl[bb, tgt].clamp(min=0), pos_weight=torch.tensor(2.0, device=dev), reduction="none") * e_on).sum() / e_on.sum()
         if pl is not None:
             p_on = (pl[bb, tgt] >= 0) & (m > 0)
             if int(p_on.sum()):
@@ -640,7 +640,7 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
     if evl is not None:
         on = (evl >= 0) & (pos > 0)
         if int(on.sum()):
-            l_ev = F.binary_cross_entropy_with_logits(net.ev(h[on]).float()[:, 0], evl[on], pos_weight=torch.tensor(5.0, device=dev))
+            l_ev = F.binary_cross_entropy_with_logits(net.ev(h[on]).float()[:, 0], evl[on], pos_weight=torch.tensor(2.0, device=dev))
         st |= {"ev_rows": float(on.sum()), "ev_pos": float(((evl > 0.5) & (pos > 0)).sum())}
     l_goal = l_gpi = zero
     if eg is not None:
@@ -782,18 +782,21 @@ class Frontier:
         self.yld = np.zeros(cap, np.float32)
         self.visits, self.tries, self.hits, self.born, self.ntry = (np.zeros(cap, np.int64) for _ in range(5))
         self.n, self.delta, self.wide, self.fine, self.e, self.ready = 0, 0.9, 0.8, 0.95, None, False
-        self.att, self.kinds, self.moves, self.pmoves = {}, {}, {}, {}
+        self.att, self.kinds, self.moves, self.pmoves, self.mplaces = {}, {}, {}, {}, []
 
-    def score(self):
+    def score(self, rank=True):
         n = self.n
         r = (np.argsort(np.argsort(self.prog[:n], kind="stable"), kind="stable") + 1) / n
-        return (np.exp((r - 1.0) / self.q) * (1.0 + self.hits[:n]) / (2.0 + self.tries[:n]) / np.sqrt(1.0 + self.visits[:n])
+        return ((np.exp((r - 1.0) / self.q) if rank else 1.0) * (1.0 + self.hits[:n]) / (2.0 + self.tries[:n]) / np.sqrt(1.0 + self.visits[:n])
                 * (1.0 + 4.0 * np.maximum(self.yld[:n], 0.0)) / np.sqrt(1.0 + self.ntry[:n] / 50.0))
 
-    def pick(self, rng, w=None, mile=None, share=0.0, layer=None, places=()):
+    def gains(self, now, reach, floor=0.05):
+        return np.asarray(reach, np.float64)[:self.n] * (np.maximum(self.prog[:self.n] - float(now), 0.0) + floor)
+
+    def pick(self, rng, w=None, mile=None, share=0.0, layer=None, places=(), rank=True):
         if not self.n:
             return -1
-        s = self.score() * (1.0 if w is None else np.asarray(w, np.float64)[:self.n])
+        s = self.score(rank) * (1.0 if w is None else np.asarray(w, np.float64)[:self.n])
         on = np.ones(self.n, bool) if layer is None else self.lay[:self.n] == int(layer)
         if not on.any():
             return -1
@@ -966,7 +969,7 @@ class Frontier:
                for (j, c), a in self.att.items()]
         np.savez(path, x=self.x[:n], prog=self.prog[:n], rt=self.rt[:n], star=self.star[:n], lay=self.lay[:n], pl=self.pl[:n], mile=self.mile[:n], yld=self.yld[:n], visits=self.visits[:n],
                  tries=self.tries[:n], hits=self.hits[:n], born=self.born[:n], ntry=self.ntry[:n], delta=self.delta, wide=self.wide, fine=self.fine, att=json.dumps(att),
-                 moves=json.dumps({str(j): m for j, m in self.moves.items()}), pmoves=json.dumps({str(p): m for p, m in self.pmoves.items()}))
+                 moves=json.dumps({str(j): m for j, m in self.moves.items()}), pmoves=json.dumps({str(p): m for p, m in self.pmoves.items()}), mplaces=json.dumps([int(p) for p in self.mplaces]))
 
     def load(self, path):
         with np.load(path) as z:
@@ -984,6 +987,7 @@ class Frontier:
                     self.kinds.setdefault(j, set()).add(c)
             self.moves = {int(j): m for j, m in json.loads(str(z["moves"])).items() if int(j) < n} if "moves" in z.files else {}
             self.pmoves = {int(p): m for p, m in json.loads(str(z["pmoves"])).items()} if "pmoves" in z.files else {}
+            self.mplaces = [int(p) for p in json.loads(str(z["mplaces"]))] if "mplaces" in z.files else []
 
 
 def move_code(steps, still=False):

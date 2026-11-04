@@ -1422,15 +1422,15 @@ def play(a):
                 acc["own_up"] += v
                 if learn:
                     ring.reward(row, i, v)
-            if a.event_pay > 0:
+            if a.ev_pay > 0:
                 fire = lit_now & (ev_np >= a.ev_fire) & (t - last_fire >= a.ev_gap) & (lives.fires < a.ev_cap)
                 for i in np.flatnonzero(fire):
                     last_fire[i] = t
                     lives.fires[i] += 1
                     acc["ev_fires"] += 1
                     if learn:
-                        ring.reward(row, int(i), a.event_pay)
-                        lives.paid[i] += a.event_pay
+                        ring.reward(row, int(i), a.ev_pay)
+                        lives.paid[i] += a.ev_pay
                     if thinker is not None:
                         thinker.paid_rows.setdefault((int(i), int(lives.lid[i])), set()).add(int(row))
             lives.claim[:] = fpay.claim + lives.fires
@@ -1449,24 +1449,26 @@ def play(a):
             acc["ret_timeout"] += int(late.sum())
             acc["anchor_lost"] += int(gone.sum())
             prac[anchor & near] += 1
-            mult = np.where((goal >= 0) & (front.mile[np.clip(goal, 0, None)] >= 0), a.mile_practise, 1.0)
+            mile_places = thinker.mile_places() if thinker is not None else set(front.mplaces)
+            if thinker is not None and mile_places:
+                front.mplaces = sorted(mile_places)
+            mult = np.where((goal >= 0) & np.isin(front.pl[np.clip(goal, 0, None)], list(mile_places)), a.mile_practise, 1.0)
             done = np.asarray(first, bool) | late | gone | (anchor & ((prac >= 10 * a.practise * mult) | (t - t_anc >= 20 * a.practise * mult))) | ((goal < 0) & (t - t_goal >= 10 * a.practise))
             for i in np.flatnonzero((done | (lost > 0)) & live):
                 finish(i, row, "hit" if lost[i] > 0 and not done[i] else "cut")
-            mile_places = thinker.mile_places() if thinker is not None else {int(p) for p in front.pl[:front.n][(front.mile[:front.n] >= 0) & (front.pl[:front.n] >= 0)]}
             for i in np.flatnonzero(done):
                 w_ = None
                 if mode[i] and front.n:
                     with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
                         r_ = reach(net.gout(h[i:i + 1].expand(front.n, -1), front.e[:front.n])[..., NA_:]).float().cpu().numpy()
-                    w_ = r_ / max(float(r_.max()), 1e-9) + 1e-3
-                g = front.pick(rng, w_, mile="any", share=a.mile_share, layer=lay_now[i], places=mile_places) if mode[i] else -1
+                    w_ = front.gains(phis[i], r_ / max(float(r_.max()), 1e-9) + 1e-3)
+                g = front.pick(rng, w_, mile="any", share=a.mile_share, layer=lay_now[i], places=mile_places, rank=False) if mode[i] else -1
                 goal[i], t_goal[i], prac[i], anchor[i] = g, t, 0, False
                 if g >= 0:
                     front.tried(g)
                     gx[i], gvec[i] = front.x[g], front.e[g]
                     acc["goals"] += 1
-                    acc["mile_goals"] += int(front.mile[g] >= 0)
+                    acc["mile_goals"] += int(int(front.pl[g]) in mile_places)
             at = anchor & near
             toward = (goal >= 0) & ~at
             hp, held, kind = prev_pad.copy(), np.ones(n, bool), np.zeros(n, np.uint8)
@@ -1511,7 +1513,7 @@ def play(a):
                             acc["att_terra"] += int(c in tm)
                             acc["att_still"] += int(c >= 512)
                             kinds_seen[c] = kinds_seen.get(c, 0) + 1
-                            if thinker is not None and 0 <= sp < front.n and front.mile[sp] >= 0:
+                            if thinker is not None and 0 <= sp < front.n and int(front.pl[sp]) in mile_places:
                                 thinker.mtry[(int(i), int(lives.lid[i]))] = t
                     elif how == "cont":
                         F = np.zeros((len(ids) * a.cands, a.horizon, MOVE + 1), np.uint8)
@@ -1579,7 +1581,7 @@ def play(a):
                             ee = norm(net.gemb(torch.as_tensor(xs, device=dev)).float(), dim=-1)
                         j = int(front.see(ee, xs, np.array([rt_ / 5.0 if np.isfinite(rt_) else phis[i]]), np.round(ring.sc[rs:rs + 1, i, 5].astype(np.float32) * 120), t, count=False,
                                           layer=layer(i), place=ring.pl[rs:rs + 1, i])[0])
-                        front.advise(j, codes, place=int(ring.pl[rs, i]), mile=mile)
+                        front.advise(j, codes, place=int(ring.pl[rs, i]))
                         acc["advised"] += 1
                         rows_ = np.arange(max(ring.lo(), r_ - 30), min(ring.t, r_ + 31))
                         rows_ = rows_[ring.lid[rows_ % ring.c, i] == ring.lid[rs, i]]
@@ -1747,9 +1749,10 @@ def play_args(argv):
     ap.add_argument("--own-pay", type=int, default=1, help="Terra rates progress and does not pay it; the agent pays itself")
     ap.add_argument("--pay-need", type=int, default=20, help="lives before own pay starts: each new step of a life's progress pays the share of recent lives that never reached it")
     ap.add_argument("--pay-from", default="", help="a lives.jsonl whose peaks seed the frontier level")
-    ap.add_argument("--ev-fire", type=float, default=0.5, help="the event head pays when its probability crosses this")
+    ap.add_argument("--ev-fire", type=float, default=0.95, help="the event head pays when its probability crosses this")
+    ap.add_argument("--ev-pay", type=float, default=0.5, help="pay of one event-head firing (Terra's named events pay --event-pay)")
     ap.add_argument("--ev-gap", type=int, default=30, help="ticks between two pays of the event head in one body")
-    ap.add_argument("--ev-cap", type=int, default=8, help="event-head pays per life at most")
+    ap.add_argument("--ev-cap", type=int, default=3, help="event-head pays per life at most")
     ap.add_argument("--adv-min", type=float, default=0.15, help="the advice head proposes a move at a spot without Terra's advice when it gives the move at least this probability")
     ap.add_argument("--practise", type=float, default=60.0, help="seconds of practice after reaching a frontier moment, then the next goal")
     ap.add_argument("--mile-practise", type=float, default=3.0, help="practice lasts this many times longer at a spot Terra named for the next milestone")

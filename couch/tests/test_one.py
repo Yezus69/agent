@@ -1024,6 +1024,25 @@ def test_milestone_goals_go_to_the_furthest_terra_named_step_this_body_can_reach
     assert int(seen.pl[0]) == 8
 
 
+def test_a_goal_is_the_best_next_step_from_here_not_the_highest_spot_out_of_reach(tmp_path):
+    from couch.agent.one import Frontier
+    fr = Frontier(cap=8)
+    fr.n = 4
+    fr.prog[:4] = [0.6, 7.0, 7.6, 3.5]
+    reach = np.array([0.6, 0.002, 0.002, 0.05])
+    rng = np.random.default_rng(0)
+    on_grounds = np.bincount([fr.pick(rng, fr.gains(0.05, reach), rank=False) for _ in range(400)], minlength=4)
+    assert on_grounds[0] > on_grounds[1] + on_grounds[2] and on_grounds[0] > 0.5 * 400, on_grounds
+    at_gate = np.bincount([fr.pick(rng, fr.gains(7.0, np.array([0.001, 0.6, 0.6, 0.01])), rank=False) for _ in range(400)], minlength=4)
+    assert at_gate[2] > 3 * at_gate[1] and at_gate[2] > 0.6 * 400, at_gate
+    fr.mplaces = [41, 13]
+    fr.e = torch.zeros(8, 4)
+    fr.save(tmp_path / "f.npz")
+    g = Frontier(cap=8)
+    g.load(tmp_path / "f.npz")
+    assert g.mplaces == [41, 13]
+
+
 def test_imagined_progress_that_falls_costs_the_planner_more_than_standing_level():
     from couch.agent.one import BINS, STICK
 
