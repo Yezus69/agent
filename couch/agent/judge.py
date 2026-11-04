@@ -130,7 +130,9 @@ def game_zoom_prompt(brief, held, k, secs, rubric, r0, r1):
 
 FINE_GAME = (" The same spot with the world in the same state gets the same number whether Mario arrives, returns or is leaving; something he changed "
              "on the way to a star - a switch pressed, an enemy beaten, an object moved - counts while it lasts. Inside one area, a spot nearer the way on "
-             "toward the star gets a higher number than a spot farther from it. Use one decimal place.")
+             "toward the star gets a higher number than a spot farther from it. Where the next step needs a move made at one spot - on, beside or at "
+             "something - a frame with Mario right at that spot, ready to make the move, gets a clearly higher number than frames with him only in the same "
+             "area. Use one decimal place.")
 
 
 FINE = (" Rate where Mario is, not what he did before: the same spot gets the same number whether he arrives, returns or is leaving. Inside one "

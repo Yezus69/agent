@@ -63,7 +63,7 @@ def main():
     ap.add_argument("--replay", required=True)
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--telem-run", required=True)
-    ap.add_argument("--off", type=int, required=True)
+    ap.add_argument("--off", type=int, default=-1, help="the replay row of the telemetry's first tick; -1 reads it from the run's meta.json")
     ap.add_argument("--dense", type=int, default=1)
     ap.add_argument("--minutes", type=float, default=20.0)
     ap.add_argument("--device", default="cuda:0")
@@ -77,6 +77,8 @@ def main():
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     dev = torch.device(a.device)
     torch.manual_seed(a.seed)
+    if a.off < 0:
+        a.off = int(json.load(open(Path(a.telem_run) / "meta.json"))["off"])
     ring = Frozen(a.replay, "-")
     terra_rt = ring.rt.copy()
     filled = densify(ring) if a.dense else 0
@@ -88,6 +90,9 @@ def main():
     o0 = senses(net, th, ring, D, a.off, bodies, dev)
     out = {"dense": a.dense, "filled_rows": int(filled), "rated_rows": int(np.isfinite(terra_rt.astype(np.float32)).sum()), "before": read(o0, terra(o0))}
     print(json.dumps(out), flush=True)
+    if a.minutes <= 0:
+        json.dump(out, open(a.out, "w"), indent=1)
+        return
     net.train()
     opt = torch.optim.AdamW(net.parameters(), lr=a.lr, betas=(0.9, 0.95), weight_decay=0.01, eps=1e-6)
     w = weights_for(argparse.Namespace(cons_w=20.0, kl=0.5))

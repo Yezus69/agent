@@ -1636,7 +1636,7 @@ def play(a):
                     by_goal = how == "back"
                     with torch.autocast("cuda", torch.bfloat16):
                         pad_p, tgt, pst = plan(net, th, h[idx], n=a.cands, k=a.horizon, kappa=a.kappa, m=mgoal if by_goal else mrun,
-                                               goal=gvec[idx] if how in ("back", "far") else None, score_goal=by_goal, gen=gen,
+                                               goal=gvec[idx] if how != "free" else None, score_goal=by_goal, gen=gen,
                                                force=None if F is None else torch.as_tensor(F, device=dev), pw=0.0 if by_goal else a.pw,
                                                still=a.still if how in ("start", "cont") else a.still_travel, cdmg=a.cdmg)
                     hp[grp], held[grp], kind[grp] = pad_p.cpu().numpy(), False, {"start": 3, "cont": 3, "back": 2, "far": 2, "free": 1}[how]

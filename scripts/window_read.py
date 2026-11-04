@@ -45,6 +45,14 @@ out["lives_with_2_pounds"] = sum(v >= 2 for v in per_life.values())
 out["lives_with_3_pounds"] = sum(v >= 3 for v in per_life.values())
 out["stake_top_s"] = round(float(top.sum() / 10), 1)
 out["stake_top_episodes"] = int(starts(top).sum())
+jp = R / "judge.jsonl"
+tours = [json.loads(x) for x in open(jp) if '"kind": "goal"' in x] if jp.exists() else []
+at_ = lambda q: [float(dp[t, b]) for b, t in q if 0 <= t < T and np.isfinite(dp[t, b])]
+won = at_([(g["cands"][k - 1][0], g["cands"][k - 1][1]) for g in tours for k in g["best"]])
+cand = at_([(c[0], c[1]) for g in tours for c in g["cands"]])
+out["terra_picks"] = {"tournaments": len(tours), "picked": len(won), "picked_median_u": round(float(np.median(won)), 0) if won else None,
+                      "picked_within_300": round(float(np.mean(np.array(won) < 300)), 3) if won else None, "candidates_median_u": round(float(np.median(cand)), 0) if cand else None,
+                      "candidates_within_300": round(float(np.mean(np.array(cand) < 300)), 3) if cand else None}
 rp = R / "learner_replay.npz"
 if rp.exists():
     z = np.load(rp)
