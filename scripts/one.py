@@ -1361,6 +1361,19 @@ def plan_mask(kind, n):
     return np.full(n, kind == "all")
 
 
+def frontier_tries(phis, ref, lit, busy, q, p, rng):
+    if ref is None or p <= 0:
+        return np.zeros(len(phis), bool)
+    return np.asarray(lit, bool) & (phis >= np.quantile(ref, q)) & ~np.asarray(busy, bool) & (rng.random(len(phis)) < p)
+
+
+def lost_bodies(phis, best, t_best, t, ref, lit, first, q, limit):
+    up = np.asarray(lit, bool) & (phis > best)
+    best, t_best = np.where(first, phis, np.where(up, phis, best)), np.where(first | up, t, t_best)
+    lost = np.zeros(len(phis), bool) if ref is None else np.asarray(lit, bool) & ~np.asarray(first, bool) & (t - t_best >= limit) & (phis < np.quantile(ref, q))
+    return lost, np.where(lost, phis, best), np.where(lost, t, t_best)
+
+
 def arrived(goal, anchor, cos, close1, close3, pmatch, fine, wide, ahead=None, hold=None, loose=None):
     vic = (cos >= wide) | (close3 >= 0.5)
     ahead = np.zeros(len(goal), bool) if ahead is None else np.asarray(ahead, bool)
@@ -1682,7 +1695,8 @@ def play(a):
     prac_life, kinds_seen = {}, {}
     fpay = FrontierPay(n, need=a.pay_need)
     seed_pay(fpay, a.pay_from or (str(src / "lives.jsonl") if src is not None else ""))
-    last_fire, t_hot, n_still, last_att, esc_t = np.full(n, -10 ** 9), np.full(n, -10 ** 9), np.zeros(n, int), {}, np.zeros(n, int)
+    last_fire, t_hot, n_still, last_att = np.full(n, -10 ** 9), np.full(n, -10 ** 9), np.zeros(n, int), {}
+    best_phi, t_best = np.full(n, -np.inf), np.zeros(n, int)
     e_old = None
     if thinker is not None:
         thinker.note = lambda i, life: front.note(prac_life.get((i, life)), ring)
@@ -1703,7 +1717,7 @@ def play(a):
                         "best_gap": 0.0, "w_max": 0.0, "gain": 0.0, "unc": 0.0, "v": 0.0, "stuck": 0, "ignored": 0, "goals": 0, "mile_goals": 0, "reached": 0, "ret_timeout": 0,
                         "anchor_lost": 0, "ret_plans": 0, "far_plans": 0, "rated_in": 0, "att": 0, "att_end": 0, "att_hit": 0, "att_terra": 0, "att_good": 0, "att_still": 0,
                         "att_gain": 0.0, "advised": 0, "own_up": 0.0, "ev_fires": 0, "adv_head": 0, "adv_rows": 0, "still_pick": 0.0, "tg_goals": 0, "pinned": 0, "moved": 0, "arrive_ahead": 0,
-                        "hot": 0, "check_pins": 0, "att_quick": 0, "waypoints": 0, "front_deaths": 0, "jammed": 0, "proven": 0, "att_proven": 0, "escapes": 0}
+                        "hot": 0, "check_pins": 0, "att_quick": 0, "waypoints": 0, "front_deaths": 0, "jammed": 0, "proven": 0, "att_proven": 0, "att_front": 0, "lost": 0}
     acc = zero_acc()
 
     def layer(i):
@@ -1825,6 +1839,13 @@ def play(a):
                 acc["own_up"] += v
                 if learn:
                     ring.reward(row, i, v)
+            astray, best_phi, t_best = lost_bodies(phis, best_phi, t_best, t, fpay.ref, lit_now, np.asarray(first, bool), a.lost_q, 10 * a.lost_s)
+            for i in np.flatnonzero(astray):
+                acc["lost"] += 1
+                if learn:
+                    ring.reward(row, int(i), -a.death_cost)
+                    lives.paid[i] -= a.death_cost
+                jsonl(run / "events.jsonl", {"kind": "reset", "env": int(i), "tick": int(t), "why": "lost", "phi": round(float(phis[i]), 3)})
             if a.ev_pay > 0:
                 fire = lit_now & (ev_np >= a.ev_fire) & (t - last_fire >= a.ev_gap) & (lives.fires < a.ev_cap)
                 for i in np.flatnonzero(fire):
@@ -1898,7 +1919,9 @@ def play(a):
                     acc["goals"] += 1
                     acc["mile_goals"] += int(front.tgw[g] > 0 or int(front.pl[g]) in mile_places)
                     acc["tg_goals"] += int(front.tgw[g] > 0)
-            at = anchor & near
+            at0 = anchor & near
+            tries = frontier_tries(phis, fpay.ref, lit_now, at0 | ((a_code >= 0) & (a_j < a_len)), a.try_q, a.try_p, rng)
+            at = at0 | tries
             toward = (goal >= 0) & ~at
             hp, held, kind = prev_pad.copy(), np.ones(n, bool), np.zeros(n, np.uint8)
             pp = np.zeros((n, NA_), np.float16)
@@ -1916,7 +1939,7 @@ def play(a):
                 b_np = probs(lg).cpu().numpy()[:, STICK:] if start.any() else None
                 terra = sorted({move_code(q) for qs in thinker.combos[-8:] for q in qs} - {0}) if thinker is not None else []
                 far = close3 < a.far_close
-                groups = ((start, "start"), (cont, "cont"), (due & toward & ~live & ~far, "back"), (due & toward & ~live & far, "far"), (due & (goal < 0) & ~live, "free"))
+                groups = ((start, "start"), (cont, "cont"), (due & toward & ~live & ~far, "back"), (due & toward & ~live & far, "far"), (due & (goal < 0) & ~live & ~at, "free"))
                 for grp, how in groups:
                     if not grp.any():
                         continue
@@ -1925,7 +1948,8 @@ def play(a):
                     F, codes, spots = None, [], None
                     if how == "start":
                         F = np.zeros((len(ids) * a.cands, a.horizon, MOVE + 1), np.uint8)
-                        spots = np.where(goal[ids] >= 0, goal[ids], front.nearest(e_now[idx], layer=lay_now[ids]))
+                        spots = np.where((goal[ids] >= 0) & ~tries[ids], goal[ids], front.nearest(e_now[idx], layer=lay_now[ids]))
+                        acc["att_front"] += int(tries[ids].sum())
                         with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
                             ap = net.adv(h[idx]).float().softmax(-1).cpu().numpy()
                         for r_, i in enumerate(ids):
@@ -1960,7 +1984,7 @@ def play(a):
                         pad_p, tgt, pst = plan(net, th, h[idx], n=a.cands, k=a.horizon, kappa=a.kappa, m=mgoal if by_goal else mrun,
                                                goal=gvec[idx] if how != "free" else None, score_goal=by_goal, gen=gen,
                                                force=None if F is None else torch.as_tensor(F, device=dev), pw=0.0 if by_goal else a.pw,
-                                               still=a.still if how in ("start", "cont") else a.still_travel, cdmg=a.cdmg, death=dvec, gw=a.goal_pull if how == "far" else 0.0)
+                                               still=a.still if how in ("start", "cont") else a.still_travel, cdmg=a.cdmg, death=dvec)
                     hp[grp], held[grp], kind[grp] = pad_p.cpu().numpy(), False, {"start": 3, "cont": 3, "back": 2, "far": 2, "free": 1}[how]
                     acc["still_pick"] += pst["still"] * len(ids)
                     if by_goal:
@@ -1987,32 +2011,21 @@ def play(a):
                 a_j[start | cont] += 1
                 since[due] = 0
             since += 1
-            esc_t[jam] = t + a.escape
-            esc = (t < esc_t) & ~np.asarray(first, bool)
-            if esc.any():
-                ids = np.flatnonzero(esc)
-                new = ids[(rng.random(len(ids)) < 0.2) | (esc_t[ids] - t == a.escape)]
-                rp = np.tile(NOPAD, (len(new), 1))
-                rp[:, 0] = rng.integers(0, STICK, len(new))
-                rp[:, 1:4] = rng.random((len(new), 3)) < np.array([0.3, 0.1, 0.1])
-                old = np.setdiff1d(ids, new)
-                hp[new], hp[old] = rp, prev_pad[old]
-                held[new], held[old], kind[esc], pp[esc] = False, True, 4, 0.0
-                acc["escapes"] += len(new)
             if learn:
                 ring.pp[row % ring.c] = pp
             lives.vpeak = np.maximum(lives.vpeak, vt_np)
             acc["v"] += float(vt_np.mean())
             if thinker is not None and thinker.cur_mile >= 0 and front.n:
                 g2 = np.clip(goal, 0, None)
-                hot = (goal >= 0) & (front.tgw[g2] > 0) & (front.mile[g2] == thinker.cur_mile) & (at | (close3 >= 0.5) | (cos >= front.wide)) & lit_now
+                hot = (goal >= 0) & (front.tgw[g2] > 0) & (front.mile[g2] == thinker.cur_mile) & (at0 | (close3 >= 0.5) | (cos >= front.wide)) & lit_now
                 press = ((hp[:, 1:1 + MOVE] > 0) & (prev_pad[:, 1:1 + MOVE] == 0)).any(-1)
                 acc["hot"] += int(hot.sum())
                 t_hot[hot] = t
                 if learn:
                     ring.hot[row % ring.c] = (t - t_hot) <= 100
-                for i in np.flatnonzero(hot & press):
-                    thinker.anchor(int(i), t, 0, float(cos[i]))
+                aim = (phis >= np.quantile(fpay.ref, a.check_q)) & lit_now if fpay.ref is not None else hot
+                for i in np.flatnonzero(aim & press):
+                    thinker.anchor(int(i), t, 0, float(phis[i]))
             if thinker is not None:
                 thinker.tick(t, frames)
                 thinker.step(t, off)
@@ -2086,8 +2099,8 @@ def play(a):
                     acc["check_pins"] += 1
             if archive is not None:
                 archive.add(t + off, frames, hp, lives_seen, first)
-            if stuck.any():
-                env.restart(stuck)
+            if (stuck | astray).any():
+                env.restart(stuck | astray)
                 for i in np.flatnonzero(stuck):
                     jsonl(run / "events.jsonl", {"kind": "reset", "env": int(i), "tick": int(t), "why": "lives unreadable"})
             frames = env.step(pads(hp, n))
@@ -2134,7 +2147,7 @@ def play(a):
                                  "att_hit": acc["att_hit"], "att_good": acc["att_good"], "att_still": acc["att_still"], "att_quick": acc["att_quick"], "att_terra": acc["att_terra"], "att_pay": round(acc["att_gain"] / max(acc["att_end"], 1), 4),
                                  "moves": {move_name(c): k for c, k in sorted(kinds_seen.items(), key=lambda kv: -kv[1])[:6]}, "spots_tried": len(front.kinds), "spots_advised": len(front.moves),
                                  "mile_spots": int((front.mile[:front.n] >= 0).sum()), "adv_head": acc["adv_head"], "adv_rows": acc["adv_rows"], "tg_spots": int((front.tgw[:front.n] > 0).sum()),
-                                 "tg_goals": acc["tg_goals"], "pinned": acc["pinned"], "moved": acc["moved"], "arrive_ahead": acc["arrive_ahead"], "hot": acc["hot"], "check_pins": acc["check_pins"], "waypoints": acc["waypoints"], "jammed": acc["jammed"], "proven": acc["proven"], "att_proven": acc["att_proven"], "escapes": acc["escapes"],
+                                 "tg_goals": acc["tg_goals"], "pinned": acc["pinned"], "moved": acc["moved"], "arrive_ahead": acc["arrive_ahead"], "hot": acc["hot"], "check_pins": acc["check_pins"], "waypoints": acc["waypoints"], "jammed": acc["jammed"], "proven": acc["proven"], "att_proven": acc["att_proven"], "att_front": acc["att_front"], "lost": acc["lost"],
                                  "tg_by_mile": {int(q): int(((front.tgw[:front.n] > 0) & (front.mile[:front.n] == q)).sum()) for q in set(front.mile[:front.n][front.tgw[:front.n] > 0].tolist())},
                                  "top_prog": round(float(front.prog[:front.n].max()), 3) if front.n else None}
                 if thinker is not None:
@@ -2268,8 +2281,11 @@ def play_args(argv):
     ap.add_argument("--return-max", type=float, default=180.0, help="seconds allowed to reach a goal; then a new goal")
     ap.add_argument("--away-max", type=float, default=20.0, help="seconds a body may stay away from the spot it practises at; then a new goal")
     ap.add_argument("--reach-frac", type=float, default=0.05, help="a body takes a Terra-picked goal only when the best one is at least this fraction as reachable (by the goal head) and promising as the best frontier spot; else the best reachable step")
-    ap.add_argument("--escape", type=int, default=30, help="ticks of random stick and presses after a body gives up a goal it was stuck on (its view unchanged for 20 s)")
-    ap.add_argument("--goal-pull", type=float, default=3.0, help="far travel adds this times the goal head's reach to the goal at the end of each imagined path to the critic's score")
+    ap.add_argument("--try-q", type=float, default=0.75, help="a body whose own progress sense is at least this quantile of recent lives' peaks is at the frontier and tries Terra's moves there, wherever its goal is")
+    ap.add_argument("--try-p", type=float, default=0.7, help="chance per decision that a body at the frontier starts a try")
+    ap.add_argument("--check-q", type=float, default=0.25, help="Terra checks a body's presses only while its progress sense is at least this quantile of recent lives' peaks")
+    ap.add_argument("--lost-q", type=float, default=0.1, help="a body below this quantile of recent lives' peaks that has not passed its own life's best for --lost-s is lost: the game restarts, costing a death")
+    ap.add_argument("--lost-s", type=float, default=180.0)
     ap.add_argument("--far-close", type=float, default=0.3, help="returns travel by their own progress and value (which knows the moat) while the goal head gives the goal less than this chance of being within 3.3 s; a body whose view barely changes for 20 s gives up the goal")
     ap.add_argument("--front-cap", type=int, default=4096)
     ap.add_argument("--frontier-from", default="")
@@ -2281,7 +2297,7 @@ def play_args(argv):
     ap.add_argument("--judge-zoom", type=int, default=3)
     ap.add_argument("--judge-workers", type=int, default=20)
     ap.add_argument("--check-pay", type=float, default=3.0, help="pay of a try that Terra's close-up check finds completed one of its next milestones toward the star")
-    ap.add_argument("--check-rate", type=float, default=60.0, help="close-up checks of tries at Terra's frontier spots per live minute at most")
+    ap.add_argument("--check-rate", type=float, default=30.0, help="close-up checks of tries at Terra's frontier spots per live minute at most")
     ap.add_argument("--check-inflight", type=int, default=16)
     ap.add_argument("--check-frames", type=int, default=15, help="frames of a try shown at full resolution, 0.2 s apart, after one frame from before it")
     ap.add_argument("--judge-model", default="gpt-6.1-terra")

@@ -1622,54 +1622,6 @@ def test_a_proven_move_takes_most_of_practice_and_every_other_move_stays_possibl
     assert pr[pc] > 0.6 and all(pr.get(c, 0) > 0 for c in BASIC) and abs(sum(pr.values()) - 1) < 1e-9
 
 
-def test_far_travel_weighs_the_way_to_the_goal_beside_the_critics_safety():
-    from couch.agent.one import BINS, NG, STICK
-
-    class Field:
-        def __init__(self):
-            self.d = 4
-
-        def pi(self, h):
-            lg = torch.full((h.shape[0], NA), -30.0)
-            lg[:, [0, 24]] = 0.0
-            return lg
-
-        def dyn(self, h, ach):
-            out = h.clone()
-            s = ach[:, 0, :STICK].argmax(-1)
-            out[:, 0] += (s == 0).float() - (s == 24).float()
-            return out
-
-        dyn2 = dyn
-
-        def gout(self, h, g):
-            lg = torch.zeros(h.shape[0], NA + NG)
-            lg[:, NA + 4] = 4.0 * h[:, 0]
-            lg[:, NA + NG - 1] = -4.0 * h[:, 0]
-            return lg
-
-        def prog(self, h):
-            return torch.zeros(h.shape[0], 1)
-
-        def rew(self, h):
-            return torch.zeros(h.shape[0], BINS)
-
-        def dead(self, h):
-            return torch.full((h.shape[0], 1), -30.0)
-
-        def pain(self, h):
-            return torch.zeros(h.shape[0], 1)
-
-        def values(self, h, th):
-            return (-0.01 * h[:, :1]).expand(-1, 2)
-
-    g = torch.zeros(1, 4)
-    with torch.no_grad():
-        _, safe, _ = plan(Field(), TwoHot(), torch.zeros(1, 4), n=96, k=3, still=0.0, m=0.05, goal=g, score_goal=False, gen=torch.Generator().manual_seed(0))
-        _, pull, _ = plan(Field(), TwoHot(), torch.zeros(1, 4), n=96, k=3, still=0.0, m=0.05, goal=g, score_goal=False, gen=torch.Generator().manual_seed(0), gw=3.0)
-    assert float(safe[0, 24]) > float(safe[0, 0]) and float(pull[0, 0]) > float(pull[0, 24])
-
-
 def test_a_terra_goal_out_of_reach_gives_way_to_the_best_reachable_step():
     from couch.agent.one import Frontier
     fr = Frontier(cap=16)
@@ -1681,3 +1633,32 @@ def test_a_terra_goal_out_of_reach_gives_way_to_the_best_reachable_step():
     assert np.mean(np.array(got) == 2) > 0.8
     near = np.array([0.5, 0.4, 1.0, 0.01])
     assert {fr.pick(rng, w=near, mile=0, share=1.0, rank=False, reach_frac=0.05) for _ in range(200)} <= {0, 1}
+
+
+def test_a_body_at_its_own_frontier_tries_moves_wherever_its_goal_is():
+    from one import frontier_tries
+    ref = np.linspace(0.0, 10.0, 101)
+    phis = np.array([9.0, 9.0, 9.0, 5.0, 9.0])
+    lit = np.array([True, True, False, True, True])
+    busy = np.array([False, True, False, False, False])
+    got = np.mean([frontier_tries(phis, ref, lit, busy, 0.75, 0.7, np.random.default_rng(s)) for s in range(400)], 0)
+    assert abs(got[0] - 0.7) < 0.08 and abs(got[4] - 0.7) < 0.08
+    assert got[1] == 0 and got[2] == 0 and got[3] == 0
+    assert not frontier_tries(phis, None, lit, busy, 0.75, 0.7, np.random.default_rng(0)).any()
+
+
+def test_a_body_far_below_the_frontier_that_stops_improving_is_lost():
+    from one import lost_bodies
+    ref = np.linspace(0.0, 10.0, 101)
+    best, t_best = np.full(3, -np.inf), np.zeros(3, int)
+    lit, first = np.ones(3, bool), np.zeros(3, bool)
+    lost, best, t_best = lost_bodies(np.array([0.5, 0.5, 6.0]), best, t_best, 0, ref, lit, first, 0.1, 1800)
+    assert not lost.any()
+    for t in range(1, 1800, 100):
+        lost, best, t_best = lost_bodies(np.array([0.4, 0.5 + t / 1000, 5.0]), best, t_best, t, ref, lit, first, 0.1, 1800)
+        assert not lost.any()
+    lost, best, t_best = lost_bodies(np.array([0.4, 0.5, 5.0]), best, t_best, 1800, ref, lit, first, 0.1, 1800)
+    assert lost.tolist() == [True, False, False]
+    assert t_best[0] == 1800
+    lost, _, _ = lost_bodies(np.array([0.4, 0.5, 5.0]), best, t_best, 1801, ref, lit, np.array([True, False, False]), 0.1, 1800)
+    assert not lost[0]

@@ -130,4 +130,9 @@ if rp.exists():
     out["in_course_decisions_pct"] = {k: round(float((dec & (m == v)).sum() / max(dec.sum(), 1) * 100), 1) for k, v in (("free", 1), ("return", 2), ("practice", 3), ("random", 4))}
     near = dp[ts] < 1000
     out["practice_decisions_within_1000_pct"] = round(float((dec & near & (m == 3)).sum() / max((dec & (m == 3)).sum(), 1) * 100), 1)
+    on = dec & top[ts]
+    out["stake_top_decisions"] = {"rows": int(on.sum()), "practice_pct": round(float((on & (m == 3)).sum() / max(on.sum(), 1) * 100), 1)}
+out["grounds_share_by_window"] = [round(float((lv[a0:a0 + W] == 16).mean()), 3) for a0 in range(0, T, W)]
+ev_ = [json.loads(l) for l in open(f"{R}/events.jsonl")]
+out["lost_restarts"] = sum(1 for e in ev_ if e.get("kind") == "reset" and e.get("why") == "lost")
 print(json.dumps(out, indent=1))
