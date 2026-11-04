@@ -1682,7 +1682,7 @@ def play(a):
     prac_life, kinds_seen = {}, {}
     fpay = FrontierPay(n, need=a.pay_need)
     seed_pay(fpay, a.pay_from or (str(src / "lives.jsonl") if src is not None else ""))
-    last_fire, t_hot, n_still, last_att = np.full(n, -10 ** 9), np.full(n, -10 ** 9), np.zeros(n, int), {}
+    last_fire, t_hot, n_still, last_att, esc_t = np.full(n, -10 ** 9), np.full(n, -10 ** 9), np.zeros(n, int), {}, np.zeros(n, int)
     e_old = None
     if thinker is not None:
         thinker.note = lambda i, life: front.note(prac_life.get((i, life)), ring)
@@ -1703,7 +1703,7 @@ def play(a):
                         "best_gap": 0.0, "w_max": 0.0, "gain": 0.0, "unc": 0.0, "v": 0.0, "stuck": 0, "ignored": 0, "goals": 0, "mile_goals": 0, "reached": 0, "ret_timeout": 0,
                         "anchor_lost": 0, "ret_plans": 0, "far_plans": 0, "rated_in": 0, "att": 0, "att_end": 0, "att_hit": 0, "att_terra": 0, "att_good": 0, "att_still": 0,
                         "att_gain": 0.0, "advised": 0, "own_up": 0.0, "ev_fires": 0, "adv_head": 0, "adv_rows": 0, "still_pick": 0.0, "tg_goals": 0, "pinned": 0, "moved": 0, "arrive_ahead": 0,
-                        "hot": 0, "check_pins": 0, "att_quick": 0, "waypoints": 0, "front_deaths": 0, "jammed": 0, "proven": 0, "att_proven": 0}
+                        "hot": 0, "check_pins": 0, "att_quick": 0, "waypoints": 0, "front_deaths": 0, "jammed": 0, "proven": 0, "att_proven": 0, "escapes": 0}
     acc = zero_acc()
 
     def layer(i):
@@ -1987,6 +1987,18 @@ def play(a):
                 a_j[start | cont] += 1
                 since[due] = 0
             since += 1
+            esc_t[jam] = t + a.escape
+            esc = (t < esc_t) & ~np.asarray(first, bool)
+            if esc.any():
+                ids = np.flatnonzero(esc)
+                new = ids[(rng.random(len(ids)) < 0.2) | (esc_t[ids] - t == a.escape)]
+                rp = np.tile(NOPAD, (len(new), 1))
+                rp[:, 0] = rng.integers(0, STICK, len(new))
+                rp[:, 1:4] = rng.random((len(new), 3)) < np.array([0.3, 0.1, 0.1])
+                old = np.setdiff1d(ids, new)
+                hp[new], hp[old] = rp, prev_pad[old]
+                held[new], held[old], kind[esc], pp[esc] = False, True, 4, 0.0
+                acc["escapes"] += len(new)
             if learn:
                 ring.pp[row % ring.c] = pp
             lives.vpeak = np.maximum(lives.vpeak, vt_np)
@@ -2122,7 +2134,7 @@ def play(a):
                                  "att_hit": acc["att_hit"], "att_good": acc["att_good"], "att_still": acc["att_still"], "att_quick": acc["att_quick"], "att_terra": acc["att_terra"], "att_pay": round(acc["att_gain"] / max(acc["att_end"], 1), 4),
                                  "moves": {move_name(c): k for c, k in sorted(kinds_seen.items(), key=lambda kv: -kv[1])[:6]}, "spots_tried": len(front.kinds), "spots_advised": len(front.moves),
                                  "mile_spots": int((front.mile[:front.n] >= 0).sum()), "adv_head": acc["adv_head"], "adv_rows": acc["adv_rows"], "tg_spots": int((front.tgw[:front.n] > 0).sum()),
-                                 "tg_goals": acc["tg_goals"], "pinned": acc["pinned"], "moved": acc["moved"], "arrive_ahead": acc["arrive_ahead"], "hot": acc["hot"], "check_pins": acc["check_pins"], "waypoints": acc["waypoints"], "jammed": acc["jammed"], "proven": acc["proven"], "att_proven": acc["att_proven"],
+                                 "tg_goals": acc["tg_goals"], "pinned": acc["pinned"], "moved": acc["moved"], "arrive_ahead": acc["arrive_ahead"], "hot": acc["hot"], "check_pins": acc["check_pins"], "waypoints": acc["waypoints"], "jammed": acc["jammed"], "proven": acc["proven"], "att_proven": acc["att_proven"], "escapes": acc["escapes"],
                                  "tg_by_mile": {int(q): int(((front.tgw[:front.n] > 0) & (front.mile[:front.n] == q)).sum()) for q in set(front.mile[:front.n][front.tgw[:front.n] > 0].tolist())},
                                  "top_prog": round(float(front.prog[:front.n].max()), 3) if front.n else None}
                 if thinker is not None:
@@ -2255,6 +2267,7 @@ def play_args(argv):
     ap.add_argument("--densify", type=int, default=1, help="spread the resumed replay's Terra ratings over the rows between them, as new reviews do")
     ap.add_argument("--return-max", type=float, default=180.0, help="seconds allowed to reach a goal; then a new goal")
     ap.add_argument("--away-max", type=float, default=20.0, help="seconds a body may stay away from the spot it practises at; then a new goal")
+    ap.add_argument("--escape", type=int, default=30, help="ticks of random stick and presses after a body gives up a goal it was stuck on (its view unchanged for 20 s)")
     ap.add_argument("--goal-pull", type=float, default=3.0, help="far travel adds this times the goal head's reach to the goal at the end of each imagined path to the critic's score")
     ap.add_argument("--far-close", type=float, default=0.3, help="returns travel by their own progress and value (which knows the moat) while the goal head gives the goal less than this chance of being within 3.3 s; a body whose view barely changes for 20 s gives up the goal")
     ap.add_argument("--front-cap", type=int, default=4096)
