@@ -43,7 +43,7 @@ class S2:
         self.limit, self.sems, self.cool, self.until, self.recent = limit, {}, cool, {}, {}
         self.lock, self.boot, self.closed = threading.Lock(), threading.Lock(), False
         self.dir = Path(tempfile.mkdtemp(prefix="s2_"))
-        self.count, self.fails, self.streak, self.restarts, self.secs, self.weekly = 0, 0, 0, 0, [], None
+        self.count, self.fails, self.streak, self.restarts, self.secs, self.weekly, self.capped = 0, 0, 0, 0, [], None, False
         self.pool = ThreadPoolExecutor(workers)
         self.start()
         self.meter()
@@ -155,6 +155,7 @@ class S2:
             if self.count and self.count % 100 == 0:
                 self.meter()
             if (self.weekly or 0) >= (self.max_weekly if cap is None else cap):
+                self.capped = True
                 raise RuntimeError(f"codex weekly {self.weekly}% >= {self.max_weekly if cap is None else cap}%")
             tid = thread or self.thread(model=model)
             f = Future()
@@ -193,7 +194,7 @@ class S2:
         dt = time.time() - t0
         self.count += 1
         self.fails += ans is None
-        self.streak = 0 if status == "completed" else self.streak + ("TimeoutError" not in status)
+        self.streak = 0 if status == "completed" else self.streak + ("TimeoutError" not in status and "codex weekly" not in status)
         self.recent[lane] = (self.recent.get(lane, []) + ["TimeoutError" in status])[-8:]
         if sum(self.recent[lane]) >= 4:
             self.until[lane], self.recent[lane] = time.time() + self.cool, []
@@ -210,7 +211,8 @@ class S2:
 
     def stats(self):
         s = np.array(self.secs[-500:]) if self.secs else np.zeros(1)
-        return {"s2_calls": self.count, "s2_fails": self.fails, "s2_restarts": self.restarts, "s2_p50": round(float(np.median(s)), 2), "s2_p90": round(float(np.percentile(s, 90)), 2), "s2_weekly": self.weekly}
+        return {"s2_calls": self.count, "s2_fails": self.fails, "s2_restarts": self.restarts, "s2_p50": round(float(np.median(s)), 2), "s2_p90": round(float(np.percentile(s, 90)), 2), "s2_weekly": self.weekly,
+                "s2_capped": self.capped}
 
     def close(self, final=True):
         self.closed = final

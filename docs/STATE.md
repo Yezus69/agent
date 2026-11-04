@@ -1,14 +1,53 @@
-# State (core, 2026-11-03 08:15 CST): one v6 (Terra teaches, the agent pays itself) built and traced (R370); O7-learn (1 h, Terra on vs off) ready, waiting on the owner's go
+# State (core, 2026-11-03 night): one v7 = the complete build of every 11-03 audit fix (owner: "Build it all"); next O8-fit (warm start), then O8-trace (30-min go/no-go), then the long run
+
+## v7 (the code is the source of truth: couch/agent/one.py, scripts/one.py; tests couch/tests/test_one.py 58 pass)
+
+- World model: consistency is the main dynamics loss (weight 20, discounted over 5.1 s); the presses enter every dynamics block;
+  a fresh model predicts no change; two dynamics models, and the planner reads the worse; an inverse-dynamics head on the frame
+  encoder. Progress, policy, event, damage and place heads also train on imagined states.
+- Pay (D046): only progress above the agent's own frontier level (the 0.8 quantile of recent lives' peaks) pays, once per life.
+  The event head pays at the frame it fires, and Terra never pays the same moment twice. Damage is a label, never pay. Death is
+  learned as "within 6 s".
+- Credit and memory: a practice try that does no better than its spot's baseline teaches no presses. A try scores its own rows'
+  pay. The replay is 1.8M rows. A success store (events, stars) trains the value. A dreamer on cuda:0 re-analyses stored decisions
+  and rehearses from imagined states.
+- Getting there: far returns travel by progress. Arrival is by the goal's frame, the goal head or Terra's place, never by progress
+  level. The anchor stays at the goal, and timeouts pick a new goal.
+- Practice: moves carry a stick mode (still or the planner's), tails hold still, and a quarter of the candidates hold still. Goals
+  favour spots whose tries pay, and spots Terra names for its milestone get half the goals and 3x the practice time.
+- Terra: reviews also return the star, its next milestone, the frames where the advised move belongs ("at") and "still". Advice is
+  filed there. Place names train a place head through Terra's own canonical places (scripts/places.py, runs/core/places).
+  Close-ups go to milestone practice.
+- Run safety: saves before shutdown, atomic periodic saves, --resume-from, retry of a game that fails to restart, non-finite
+  updates skipped, an alert at Terra's weekly cap.
+- First-window reader: scripts/window_read.py. Baseline O7: grounds lives reaching the course 33.9%, practice within 300 u 0.4%,
+  stake-top still decisions 0, pounds on the post 0.
+
+## Audit 11-03 (read first; data and scripts in runs/lab/audit-2026-11-03, audit.json)
+
+- Verdict: do not start a long run on v6. Six lenses plus three skeptics; 33 blocker/major findings, none refuted. O7-learn as
+  carded would test a system that cannot make the act, and its Terra-off arm still trains on the reserve's Terra labels.
+- The moat: 26% of all time is spent swimming. Of grounds lives, 34% reach the course and 61% drown first (O3-run's free play: 66%
+  reach). Cause: v4's long returns planned 3 s ahead. The fix is to travel by progress and arrive by goal.
+- The gate: 69% of in-course practice is 1,000-2,000 u from the post, at the barred star gate; 0.4% is within 300 u. Arrival by
+  progress level, practice anywhere within 1.0 of it and practice after a timeout all put it there (scripts/one.py:1038-1061).
+- The act: on the stake top (median 0.1 s), 0 of 16 decisions held the stick still and 0 pressed Z in the air above it. Practice
+  fixes only A/B/Z.
+- Sense: own pay (0.5 steps of a 10-s median) cannot see a pound or the gate-to-post rise. The event head is read nowhere at play
+  time. All 42 of Terra's events were red coins.
+- Credit: the practice button target copies the presses whatever the outcome. Try outcomes are lag-contaminated. 46% of the AWR
+  weight sits on reserve rows paid under old pay schemes.
+- Search: prog and pi are never trained on imagined states (one.py:270-285 vs 507-515). The imagined latent is worse than
+  "nothing changes" for the first ~1 s.
+- D046: v6's own pay re-pays the commute (67.5% of up-pay), against the owner's D046.
+- The previous session's pieces: imagination practice and re-analysis come after the act exists. A place sense from Terra's names,
+  plus Terra's "where and what", come now.
+- Odds of a first star: about 0.5% in 10 h now. About 10% in 10 h and 25% in 30 h after stages A-C, if stage A's trace shows
+  pounds on the post.
 
 - **Distance to the bar:** 0 of 120 stars. Frozen Mario walks into Bob-omb Battlefield and reaches the Chain Chomp's area in about a
   third of lives from power-on; no pound on the post and no climb above 1,600 on the mountain in any recent read. Q4 [B1] closes 11-06.
-- **Codex meter reset by the owner at 11:20 (0%)**; a 20-min trace costs about 1%.
-- **v6 (lab/proposals/2026-11-03-one-v6.md, ff181d83):** the agent pays itself by its own progress sense's change (10-s median, steps of
-  0.5); Terra pays no progress, rates frames, labels events in every review and advises moves; an event sense (weight 0.1) and an advice
-  head learn Terra's answers; Terra reviews the lives that claimed most progress, then new places, then random; finished lives train at
-  once. R370 (O7-trace SP): judged rows 90% (66%), rows with pay 0.40% (0.12%), value corr 0.35 -> 0.96, progress rank 0.29 -> 0.60,
-  credit before own pay +0.140 vs +0.029; stake tops 13, pounds within 1,000 u 81, none on the post. O7-learn (lab/cards/O7-learn.md,
-  baseline o7_start): 1 live hour, learn (Terra on) vs control (Terra off), 24 bodies each, frozen reads from power-on after.
+- **Codex meter about 1% (11-03 night)**; a 20-min trace costs about 1%. v6's record: R370 (O7-trace SP); O7-learn retired as R371 NR.
 
 ## The owner's direction
 
@@ -18,43 +57,9 @@
   and just make random action at frontier, a human would never do that"; read the whole code, think from first principles, complete
   the system for every star; judge by gameplay, not losses or deaths. Memory: feedback-unified-learning-system-2026-11-02.
 
-## The system: one v5 (lab/proposals/2026-11-03-one-v5.md; v4 and v3 proposals beside it)
+## Record since 11-03 morning (details in lab/results.jsonl)
 
-- couch/agent/one.py: frozen DINOv3 tokens -> conv encoder -> causal transformer over 25.6 s (ALiBi) -> heads: choice, two values
-  cross-fitted by body parity, pay, death, pain, Terra's progress, senses, goal heads (time-to-goal + goal policy by hindsight);
-  0.3-s dynamics trained by unrolling 5.1 s; decoder. Frontier memory of places (best moment per place by stars then progress).
-- Planner: 64 candidates imagined 3 s, scored by imagined pay + end value + the largest imagined rise of the progress sense (Terra's
-  judgment in the weights, --pw 1); returns score discounted reach to the goal frame.
-- Practice (v5): at a spot (the remembered place nearest to where a try starts) a move of up to three presses of A, B, Z is chosen
-  by PUCT - Q = real outcome of the last tries of that move there (progress rise + every pay the rows got, late Terra pay included),
-  P = half Terra's advice for the spot (or the nearest advised spot within 10 s of travel, else its latest advice), half the network's
-  own habit, floor on one-press moves; the timing comes from imagination, the stick is re-planned every 0.3 s with the presses fixed;
-  a hit ends a try. The policy's stored lesson at try rows presses what was pressed, so the habit takes up the practised moves.
-- Getting there: goals weighted by predicted reach; practice anywhere in the spot's 10-s travel area; a return that times out
-  practises where it ends; no random pads. Terra's button answer is attached to the spot its life practised at, and each review shows
-  Terra what was tried there (tries, best rise) - its notebook.
-- scripts/one.py live loop, learner process, Terra reviews/relabel/zoom/events; scripts/post_read.py (evaluation only) now also gives
-  in-course decision shares by kind. Tests: couch/tests 39 in test_one.py; whole suite 320+ passed, 3 skipped.
-
-## Record since 11-03 morning
-
-- Dig of O5-trace3 (R367 NR on the 4-h run): life 164 s median (77% end in death); 88% of in-course decisions steered toward a
-  remembered moment or back to it, 8% practised; returns arrived within 3 min 42% of the time; the frontier's best moments sit about
-  970 u from the post, so post visits were pass-throughs (0.7 s; 73% walk away, 20% Chomp hit).
-- R368 (O6-trace SP, v5 first cut): practice 23.7% of in-course decisions (10.1%), no random pads; 4,581 tries at 240 spots, Terra
-  advised 155, ~72% of tries took its move; pounds within 300 u of the post 5 (2), none on it. Bodies walked back to an exact view
-  after every try and half the returns timed out into a new far goal.
-- R369 (O6-trace2 PP): area practice + nearest-spot filing + timeouts that practise: practice 47.6% (target >50%), 16,686 tries at
-  2,386 spots, 250 advised, 85-95% of tries per minute from Terra's advice once it answered; pounds within 300 u 8, on the post 0; no
-  life above 1,600 on the mountain; practice sits 1,000-2,000 u from the post where Terra rates highest. 20 min shows no new skill;
-  47.6% is near the ceiling a 164-s life with a 65-s walk allows. Credit before Terra's pay +0.139 vs random +0.025.
-- After R369, untraced: a spot without advice borrows the nearest advised spot's within its 10-s travel area.
-
-## Open
-
-- A learning test of v5 (does a new act appear and repeat - a climb above 1,600, a pound on the post - in frozen play from power-on
-  with Terra off, against its start) needs Terra's budget and the owner's word on run length.
-- Lives (164 s) and the walk back (65 s) cap practice near half the course time; both improve only as the network learns.
+- R367 NR (the 4-h run declined); R368 SP and R369 PP (v5 practice share 23.7% -> 47.6%, 0 pounds on the post); R370 SP (v6 traced).
 - Courses reset on death, so chains inside one visit (three pounds, three throws) must be done in one life.
 
 ## Repo and data

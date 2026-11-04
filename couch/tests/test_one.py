@@ -64,22 +64,31 @@ def test_as_expected_decisions_push_nothing_even_beside_big_surprises_and_a_bias
     assert torch.allclose(wc, wb, atol=1e-5)
 
 
-def test_a_death_sensed_on_its_dark_fade_reaches_the_death_and_pay_heads_real_and_imagined():
+TERMS = ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "awr", "kl", "kr", "place", "inv", "goal", "gpi", "adv", "ev")
+
+
+def only(k):
+    return {t: float(t == k) for t in TERMS}
+
+
+def test_a_death_reaches_the_death_head_in_the_six_seconds_before_it_real_and_imagined():
+    from couch.agent.one import HAZ, ahead
     torch.manual_seed(0)
     net, th = Net("S", ctx=16), TwoHot()
     torch.nn.init.normal_(net.rew[-1].weight, std=0.1)
-    n, T, d = 2, 41, 20
+    n, T, d = 2, 121, 90
     x, a, sc, f = seq(T, n)
     bts = []
     for death in (False, True):
-        ring = Ring(n * 64, n)
+        ring = Ring(n * 128, n)
         for t in range(T):
             ring.add(x[:, t].numpy(), a[:, t].numpy(), f[:, t].numpy(), np.full(n, not d <= t < d + 6), np.zeros(n, bool), np.zeros(n, np.uint8), np.zeros(n, np.int32), sc[:, t].numpy())
         if death:
             ring.reward(d, 0, -0.1, death=True)
         ring.jd[:] = True
-        bts.append(fetch(ring, np.zeros(n, int), np.arange(n), T - 1, "cpu"))
-    only = lambda k: {t: float(t == k) for t in ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "awr", "kl")}
+        bts.append(fetch(ring, np.zeros(n, int), np.arange(n), T - 1, "cpu", rng=np.random.default_rng(0)))
+    lab = (ahead(bts[1]["dead"].float(), HAZ) > 0)[0]
+    assert lab[d - HAZ:d].all() and not lab[:d - HAZ].any() and not lab[d:].any()
     for term in ("dead", "rew"):
         l0, l1 = (float(train_loss(net, th, bt, P=8, w=only(term), S=32, KD=4, gen=torch.Generator().manual_seed(1))[0].detach()) for bt in bts)
         assert abs(l1 - l0) > 1e-3, (term, l0, l1)
@@ -119,30 +128,33 @@ def test_returns_flow_back_to_earlier_rows_and_stop_at_a_new_life():
 def test_one_update_reaches_every_part_of_the_network():
     torch.manual_seed(0)
     net, th = Net("S", ctx=16), TwoHot()
-    n, T = 2, 41
-    ring = Ring(n * 64, n)
+    n, T = 2, 121
+    ring = Ring(n * 128, n)
     x, a, sc, f = seq(T, n)
     for t in range(T):
         row = ring.add(x[:, t].numpy(), a[:, t].numpy(), f[:, t].numpy(), np.ones(n, bool), np.zeros(n, bool), np.zeros(n, np.uint8), np.zeros(n, np.int32), sc[:, t].numpy())
         ring.pp[row % ring.c] = np.r_[np.full(25, 1 / 25), np.full(7, 0.5)].astype(np.float16)
+        ring.pr[row % ring.c] = np.r_[np.full(25, 1 / 25), np.full(7, 0.4)].astype(np.float16)
         ring.rt[row % ring.c] = np.float16(t % 7)
+        ring.pl[row % ring.c] = t % 5
         if t % 9 == 4:
             ring.reward(row, 0, 1.0)
             ring.reward(row, 1, -0.5, death=True)
         if t % 11 == 3:
-            ring.reward(row, 1, -0.1, pain=True)
+            ring.hurt(row, 1, 2)
     ring.jd[:] = True
-    ring.adv[10:20, 0, :2] = [5, 1]
+    ring.adv[10:20, 0, :2] = [5, 1 | 512]
     ring.ev[12:30, 1] = 0
     ring.ev[20:23, 1] = 1
-    bt = fetch(ring, np.zeros(n, int), np.arange(n), T - 1, "cpu")
+    bt = fetch(ring, np.zeros(n, int), np.arange(n), T - 1, "cpu", rng=np.random.default_rng(0))
     loss, st = train_loss(net, th, bt, P=8, w={}, S=4, KD=4)
     loss.backward()
-    for name, part in [("enc", net.enc), ("blocks", net.blocks), ("dyn", net.dyn), ("dec", net.dec), ("pi", net.pi), ("v", net.v), ("rew", net.rew), ("dead", net.dead),
-                       ("pain", net.pain), ("prog", net.prog), ("sense", net.sense), ("gn", net.gn), ("goal", net.goal), ("adv", net.adv), ("ev", net.ev)]:
+    for name, part in [("enc", net.enc), ("blocks", net.blocks), ("dyn", net.dyn), ("dyn2", net.dyn2), ("dec", net.dec), ("pi", net.pi), ("v", net.v), ("rew", net.rew),
+                       ("dead", net.dead), ("pain", net.pain), ("prog", net.prog), ("sense", net.sense), ("gn", net.gn), ("goal", net.goal), ("adv", net.adv), ("ev", net.ev),
+                       ("place", net.place), ("inv", net.inv)]:
         g = sum(float(p.grad.abs().sum()) for p in part.parameters() if p.grad is not None)
         assert g > 0, name
-    assert st["prog_pairs"] > 0 and np.isfinite(float(loss))
+    assert st["prog_pairs"] > 0 and st["place_rows"] > 0 and st["pr_rows"] > 0 and np.isfinite(float(loss))
 
 
 def drv():
@@ -161,17 +173,18 @@ def blank_ring(n, T, cap=None):
     return ring, (x, a, sc, f)
 
 
-def test_a_relabel_replaces_old_thinker_pay_but_keeps_pain_deaths_and_coins():
+def test_a_relabel_replaces_old_thinker_pay_but_keeps_deaths_and_coins_and_damage_is_a_label_never_pay():
     one = drv()
     ring, _ = blank_ring(1, 40)
     ring.reward(10, 0, 0.7)
-    ring.reward(12, 0, -0.05, pain=True)
+    assert ring.hurt(12, 0, 3)
     ring.reward(14, 0, 0.1, counter=True)
     ring.reward(30, 0, -0.1, death=True)
+    assert float(ring.pain[12, 0]) == 3.0 and float(ring.r[12, 0]) == 0.0 and float(ring.G[11, 0]) > 0.0
     res = one.relabel(ring, 0, 5, 35, [8, 16, 24], [40.0, 50.0, 60.0], bar=30.0)
     assert res is not None and abs(res["old"] - 0.7) < 1e-6
-    assert abs(float(ring.r[10, 0])) < 1e-6 and abs(float(ring.r[12, 0]) + 0.05) < 1e-6 and abs(float(ring.r[14, 0]) - 0.1) < 1e-6 and abs(float(ring.r[30, 0]) + 0.1) < 1e-6
-    assert res["writes"] >= 2 and float(ring.r[24, 0]) > 0
+    assert abs(float(ring.r[10, 0])) < 1e-6 and float(ring.r[12, 0]) == 0.0 and abs(float(ring.r[14, 0]) - 0.1) < 1e-6 and abs(float(ring.r[30, 0]) + 0.1) < 1e-6
+    assert res["writes"] >= 2 and float(ring.r[24, 0]) > 0 and float(ring.pain[12, 0]) == 3.0
 
 
 def test_memory_rebuilt_from_the_replay_after_new_weights_matches_continuous_play():
@@ -237,8 +250,16 @@ def test_an_indifferent_search_teaches_exactly_its_policy_not_the_noise_of_its_s
     assert st["w_max"] < 0.02 and float((tgt - p).abs().max()) < 1e-5, (tgt - p).abs().max()
 
 
+def learned_dynamics(net, std=0.02, seed=5):
+    torch.manual_seed(seed)
+    for o in net.dyn.outs:
+        torch.nn.init.normal_(o.weight, std=std)
+    net.dyn2.load_state_dict(net.dyn.state_dict())
+    return net
+
+
 def test_search_acts_on_imagined_gaps_that_are_large_for_this_agent():
-    net, th = small(), TwoHot()
+    net, th = learned_dynamics(small()), TwoHot()
     torch.nn.init.normal_(net.rew[-1].weight, std=0.01)
     with torch.no_grad():
         h = net(*seq(4))[:, -1]
@@ -290,17 +311,23 @@ def test_terra_reviews_relabel_zooms_pays_named_events_and_rates_rows(tmp_path):
     assert np.isfinite(ring.rt[:300, 0].astype(np.float32)).sum() >= 8 and th.bias()[0]
 
 
-def test_own_pay_follows_the_progress_sense_up_and_down_and_a_loop_nets_nothing():
+def test_own_pay_pays_only_progress_beyond_the_agents_own_frontier_once_per_life_and_never_the_commute():
     one = drv()
-    pay = one.OwnPay(1, 10, 0.5, warm=3)
-    got, lit = [], np.ones(1, bool)
-    for v in [1.0] * 5 + [2.2] * 10 + [1.0] * 10:
+    pay = one.FrontierPay(1, q=0.5, need=3)
+    lit = np.ones(1, bool)
+    for peak in (1.0, 2.0, 3.0):
+        assert pay(np.array([peak]), lit) == []
+        pay.reset(0)
+    assert pay.level() == 2.0
+    got = []
+    for v in [0.5, 1.9, 2.5, 3.0, 2.0, 3.0, 2.8, 3.0]:
         got += [p for _, p in pay(np.array([v]), lit)]
-    assert sum(p for p in got if p > 0) == 1.0 and sum(got) == 0.0 and abs(pay.claim[0] - 1.2) < 1e-9
+    assert abs(sum(got) - 1.0) < 1e-9 and all(p > 0 for p in got) and abs(pay.claim[0] - 1.0) < 1e-9
     pay.reset(0)
-    assert pay(np.array([5.0]), lit) == [] and pay.claim[0] == 0.0
-    quiet = one.OwnPay(1, 10, 0.5, warm=3)
-    assert not any(quiet(np.array([1.0 + 0.2 * (-1) ** k]), lit) for k in range(40))
+    assert pay.level() == 2.5 and pay(np.array([1.9]), lit) == [] and pay(np.array([2.4]), lit) == []
+    quiet = one.FrontierPay(1, q=0.5, need=1)
+    quiet.hist = [2.0]
+    assert sum(p for k in range(40) for _, p in quiet(np.array([2.5 + 0.2 * (-1) ** k]), lit)) <= 0.7 + 1e-9
 
 
 def test_terra_audits_the_lives_that_claim_most_progress_then_the_ones_that_found_new_places():
@@ -408,7 +435,7 @@ def test_model_surgery_reads_every_part_of_a_saved_run(tmp_path):
     assert "random" in cr and any(k.startswith("before_") for k in cr)
 
 
-def test_an_indifferent_return_search_teaches_exactly_its_goal_policy():
+def test_an_indifferent_search_toward_a_goal_teaches_exactly_its_policy_even_with_goal_and_still_candidates():
     net, th = small(), TwoHot()
     torch.nn.init.zeros_(net.dead[-1].weight)
     torch.nn.init.zeros_(net.goal[-1].weight)
@@ -416,7 +443,7 @@ def test_an_indifferent_return_search_teaches_exactly_its_goal_policy():
         h = net(*seq(4))[:, -1]
         g = net.gemb(seq(1, seed=3)[0][:, 0])
         _, tgt, st = plan(net, th, h, n=64, k=3, goal=g, gen=torch.Generator().manual_seed(0))
-        p = probs(net.gout(h, g)[..., :NA])
+        p = probs(net.pi(h))
     assert st["w_max"] < 0.02 and float((tgt - p).abs().max()) < 1e-5, (tgt - p).abs().max()
 
 
@@ -440,17 +467,21 @@ def test_hindsight_goals_teach_reach_only_inside_the_goals_own_life_and_body():
     assert rows[(1, None)] == 19 / 32 and rows[(0, None)] == 12 / 32 and rows[(7, None)] == 0 and rows[(1, 5)] == 0, rows
 
 
-def test_frontier_keeps_every_new_place_and_the_best_moment_of_each():
+def test_frontier_keeps_every_new_place_with_its_average_progress_and_terras_best_rated_moment():
     from couch.agent.one import Frontier
     fr = Frontier(cap=3)
     e, x = torch.eye(4), np.zeros((1, 15, 20, 64), np.int8)
-    for k, (j, prog, star) in enumerate([(0, 1.0, 0), (0, 2.0, 0), (0, 0.5, 0)]):
-        fr.see(e[[j]], x + k, np.array([prog]), np.array([star]), k)
-    assert fr.n == 1 and fr.prog[0] == 2.0 and fr.x[0, 0, 0, 0] == 1 and fr.visits[0] == 3
-    fr.see(e[[1]], x, np.array([0.0]), np.array([1]), 3)
-    fr.see(e[[2]], x, np.array([-1.0]), np.array([0]), 4)
-    fr.see(e[[3]], x, np.array([-2.0]), np.array([0]), 5)
-    assert fr.n == 3 and sorted(fr.prog[:3].tolist()) == [-2.0, 0.0, 2.0] and fr.star[:3].max() == 1
+    for k, prog in enumerate([1.0, 2.0, 0.5]):
+        fr.see(e[[0]], x + k, np.array([prog]), np.array([0]), k)
+    assert fr.n == 1 and abs(fr.prog[0] - (0.9 * (0.9 * 1.0 + 0.1 * 2.0) + 0.1 * 0.5)) < 1e-5 and fr.x[0, 0, 0, 0] == 0 and fr.visits[0] == 3
+    fr.see(e[[0]], x + 7, np.array([6.0]), np.array([0]), 3, count=False)
+    assert fr.x[0, 0, 0, 0] == 7 and fr.visits[0] == 3 and fr.rt[0] == 6.0
+    fr.see(e[[0]], x + 9, np.array([4.0]), np.array([0]), 4, count=False)
+    assert fr.x[0, 0, 0, 0] == 7 and fr.rt[0] == 6.0
+    fr.see(e[[1]], x, np.array([0.0]), np.array([1]), 5)
+    fr.see(e[[2]], x, np.array([-1.0]), np.array([0]), 6)
+    fr.see(e[[3]], x, np.array([-2.0]), np.array([0]), 7)
+    assert fr.n == 3 and fr.star[:3].max() == 1 and fr.x[0, 0, 0, 0] == 7
 
 
 def test_frontier_choice_can_reach_every_moment_and_leans_to_the_furthest():
@@ -472,27 +503,35 @@ def test_a_move_is_its_presses_held_presses_merge_and_a_gap_splits_two():
     assert move_of([a, z]) == move_code([1, 4]) == move_code([1 | 8, 4 | 16])
 
 
-def test_every_timing_a_practice_move_is_tried_with_is_that_move_and_the_timings_differ():
-    from couch.agent.one import move_code, move_of, schedules
+def test_every_timing_a_practice_move_is_tried_with_is_that_move_the_timings_differ_and_the_stick_holds_still_as_asked():
+    from couch.agent.one import MOVE, move_code, move_of, move_still, schedules
     rng = np.random.default_rng(0)
     for steps in ([1, 4], [1, 1, 1], [4, 1], [2], [5]):
-        c = move_code(steps)
-        sc = schedules(c, 64, 10, rng)
-        assert all(move_of(x) == c for x in sc), steps
-        assert len({x.tobytes() for x in sc}) > 4, steps
+        for still in (False, True):
+            c = move_code(steps, still)
+            sc = schedules(c, 64, 10, rng, tail=3)
+            assert sc.shape == (64, 10, MOVE + 1) and move_still(c) == still
+            assert all(move_of(x[:, :MOVE]) == move_code(steps) for x in sc), steps
+            assert len({x.tobytes() for x in sc}) > 4, steps
+            for x in sc:
+                pressed = np.flatnonzero(x[:, :MOVE].any(-1))
+                tail = x[pressed[-1] + 1:pressed[-1] + 4, MOVE]
+                assert tail.all() and (x[pressed, MOVE].all() if still else not x[pressed, MOVE].any())
 
 
-def test_the_planner_keeps_forced_presses_on_every_candidate_and_returns_its_pick():
-    from couch.agent.one import MOVE, schedules, move_code
+def test_the_planner_keeps_forced_presses_and_still_steps_on_every_candidate_and_returns_its_pick():
+    from couch.agent.one import MOVE, STILL, schedules, move_code
     net, th = small(), TwoHot()
     rng = np.random.default_rng(1)
     h = torch.randn(2, net.d)
-    F = torch.as_tensor(np.concatenate([schedules(move_code([1, 4]), 16, 10, rng), schedules(move_code([2]), 16, 10, rng)]))
+    F = torch.as_tensor(np.concatenate([schedules(move_code([1, 4], True), 16, 10, rng), schedules(move_code([2]), 16, 10, rng)]))
     with torch.no_grad():
-        pad, tgt, st = plan(net, th, h, n=16, k=10, force=F, pw=1.0)
+        pad, tgt, st = plan(net, th, h, n=16, k=10, force=F, pw=1.0, still=0.0)
     pick = st["pick"].numpy()
     for b in range(2):
-        assert pad[b, 1:1 + MOVE].tolist() == F[b * 16 + pick[b], 0].tolist()
+        assert pad[b, 1:1 + MOVE].tolist() == F[b * 16 + pick[b], 0, :MOVE].tolist()
+        if F[b * 16 + pick[b], 0, MOVE]:
+            assert int(pad[b, 0]) == STILL
     assert torch.allclose(tgt[:, :25].sum(-1), torch.ones(2), atol=1e-4) and np.isfinite(st["gain"])
 
 
@@ -554,7 +593,7 @@ def test_terra_advice_and_tries_at_a_spot_survive_save_and_load_and_show_in_its_
     g = Frontier(cap=4)
     g.load(tmp_path / "f.npz")
     ring = Ring(64 * 2, 2)
-    assert g.moves == {0: [az]} and g.att[(0, az)][0] == 1 and "A then Z: 1 tries, best rise +2.0" in g.note(0, ring)
+    assert g.moves == {0: [az]} and g.att[(0, az)][0] == 1 and "A then Z: 1 tries, best pay +0.40" in g.note(0, ring)
     live = Ring(64 * 2, 2)
     for _ in range(40):
         live.add(np.zeros((2, 15, 20, 64), np.int8), np.zeros((2, 8), np.uint8), np.zeros(2, bool), np.ones(2, bool), np.zeros(2, bool), np.zeros(2, np.uint8),
@@ -568,7 +607,7 @@ def test_terra_advice_and_tries_at_a_spot_survive_save_and_load_and_show_in_its_
         later.add(np.zeros((2, 15, 20, 64), np.int8), np.zeros((2, 8), np.uint8), np.zeros(2, bool), np.ones(2, bool), np.zeros(2, bool), np.zeros(2, np.uint8),
                   np.zeros(2, np.int32), np.zeros((2, NSC), np.float16))
     later.reward(6, 0, 50.0)
-    assert sorted(g.outcomes(later, 0, az)) == [3.0, 3.4]
+    assert sorted(g.outcomes(later, 0, az)) == [0.0, 3.0]
 
 
 def test_a_try_is_filed_under_the_remembered_spot_nearest_to_where_it_starts():
@@ -592,11 +631,13 @@ def test_a_spot_without_advice_borrows_the_advice_of_the_nearest_advised_spot_in
     assert fr.n == 3 and fr.advice(0, e[0]) == [5] and fr.advice(1, e[1]) == [5] and fr.advice(2, e[2]) == []
 
 
-def test_the_move_prior_keeps_every_one_press_move_possible_and_leans_to_terra():
-    from couch.agent.one import BASIC, move_code, move_prior
+def test_the_move_prior_keeps_every_one_press_move_possible_with_the_stick_still_or_not_and_leans_to_terra():
+    from couch.agent.one import BASIC, STILLBIT, move_code, move_prior
     az = move_code([1, 4])
     pr = move_prior([az], [0.05, 0.05, 0.05], np.random.default_rng(0))
-    assert all(pr.get(c, 0) > 0 for c in BASIC) and pr[az] > 0.4 and abs(sum(pr.values()) - 1) < 1e-9
+    assert all(pr.get(c, 0) > 0 and pr.get(c | STILLBIT, 0) > 0 for c in BASIC) and pr[az] + pr[az | STILLBIT] > 0.4 and abs(sum(pr.values()) - 1) < 1e-9
+    told = move_prior([move_code([1, 4], True)], [0.05, 0.05, 0.05], np.random.default_rng(0))
+    assert told[az | STILLBIT] > 0.4 and told.get(az, 0) < 0.05
 
 
 def test_terra_buttons_parse_chords_and_moves_of_several_steps():
@@ -613,12 +654,13 @@ def test_an_offline_fit_reads_a_live_replays_own_judged_lit_rating_and_pain_rows
     ring.lit[100:110] = False
     ring.jd[:150] = True
     ring.rt[50, 0] = np.float16(42.0)
-    ring.reward(120, 1, -0.05, pain=True)
+    ring.hurt(120, 1, 2)
+    ring.pl[60, 0] = 7
     ring.pp[:] = np.r_[np.full(25, 1 / 25), np.full(7, 0.5)].astype(np.float16)
     ring.save(tmp_path / "r.npz")
     fz = one.Frozen(tmp_path / "r.npz", None)
     assert (fz.lit == ring.lit).all() and (fz.jd == ring.jd).all() and float(fz.rt[50, 0]) == 42.0 and np.isnan(float(fz.rt[51, 0]))
-    assert abs(float(fz.pain[120, 1]) - 0.05) < 1e-6 and abs(float(fz.pp[0, 0, 0]) - 1 / 25) < 1e-3
+    assert float(fz.pain[120, 1]) == 2.0 and abs(float(fz.pp[0, 0, 0]) - 1 / 25) < 1e-3 and int(fz.pl[60, 0]) == 7 and float(fz.kw.min()) == 1.0
     bt = fetch(fz, np.array([0, 10]), np.array([0, 1]), 200, "cpu")
     assert bt["lit"][0, 100:110].sum() == 0 and bt["jd"][0, :150].all() and not bt["jd"][0, 151:].any()
 
@@ -705,10 +747,246 @@ def test_the_frontier_forgets_old_failed_returns_and_terra_rated_frames_do_not_c
     fr = Frontier(cap=4)
     fr.see(torch.eye(2)[[0]], np.zeros((1, 15, 20, 64), np.int8), np.array([1.0]), np.array([0]), 0)
     fr.see(torch.eye(2)[[0]], np.zeros((1, 15, 20, 64), np.int8), np.array([9.0]), np.array([0]), 1, count=False)
-    assert fr.visits[0] == 1 and fr.prog[0] == 9.0
+    assert fr.visits[0] == 1 and fr.prog[0] == 5.0 and fr.rt[0] == 9.0
     for _ in range(16):
         fr.tried(0)
     assert fr.tries[0] == 16
     fr.hits[0] = 4
     fr.tried(0)
     assert fr.tries[0] == 9 and fr.hits[0] == 2
+
+
+def test_a_fresh_world_model_predicts_no_change_and_once_trained_every_block_hears_the_presses():
+    from couch.agent.one import Dyn
+    torch.manual_seed(0)
+    dyn = Dyn(16, 32)
+    h = torch.randn(4, 16)
+    a0, a1 = torch.zeros(4, CHUNK, NA), torch.zeros(4, CHUNK, NA)
+    a1[:, :, 25] = 1.0
+    assert torch.equal(dyn(h, a0), h) and torch.equal(dyn(h, a1), h)
+    for o in dyn.outs:
+        torch.nn.init.normal_(o.weight, std=0.1)
+    for k in range(len(dyn.outs)):
+        one_block = Dyn(16, 32)
+        one_block.load_state_dict(dyn.state_dict())
+        for j, o in enumerate(one_block.outs):
+            if j != k:
+                torch.nn.init.zeros_(o.weight)
+                torch.nn.init.zeros_(o.bias)
+        assert float((one_block(h, a1) - one_block(h, a0)).abs().max()) > 1e-4, k
+
+
+def test_the_planners_progress_and_policy_heads_learn_on_imagined_states_without_any_rating_or_plan():
+    torch.manual_seed(0)
+    net, th = learned_dynamics(Net("S", ctx=16)), TwoHot()
+    ring, _ = blank_ring(2, 121, cap=2 * 128)
+    ring.jd[:] = True
+    bt = fetch(ring, np.zeros(2, int), np.arange(2), 120, "cpu", rng=np.random.default_rng(0))
+    assert not torch.isfinite(bt["rt"].float()).any() and float(bt["pp"].float().sum()) == 0.0
+    net.zero_grad()
+    train_loss(net, th, bt, P=8, w=only("imag"), S=8, KD=4, gen=torch.Generator().manual_seed(1))[0].backward()
+    for part in (net.prog, net.pi):
+        assert sum(float(p.grad.abs().sum()) for p in part.parameters() if p.grad is not None) > 0
+
+
+def test_the_planner_can_hold_the_stick_still_and_reads_the_worse_of_its_two_world_models():
+    from couch.agent.one import STILL
+    net, th = learned_dynamics(small()), TwoHot()
+    with torch.no_grad():
+        h = net(*seq(4))[:, -1]
+        pad, _, st = plan(net, th, h, n=64, k=3, gen=torch.Generator().manual_seed(0), path=True)
+        assert st["unc"] == 0.0 and st["path"].shape == (2, 3, net.d)
+        p1, _, _ = plan(net, th, h, n=16, k=3, still=1.0, gen=torch.Generator().manual_seed(0))
+        assert (p1[:, 0] == STILL).all()
+        for o in net.dyn2.outs:
+            torch.nn.init.normal_(o.weight, std=0.05)
+        _, _, st2 = plan(net, th, h, n=64, k=3, gen=torch.Generator().manual_seed(0))
+    assert st2["unc"] > 0.0
+
+
+def test_a_try_that_did_no_better_than_its_spot_teaches_its_presses_nothing():
+    torch.manual_seed(0)
+    net, th = Net("S", ctx=16), TwoHot()
+    ring, _ = blank_ring(2, 121, cap=2 * 128)
+    ring.jd[:] = True
+    ring.h[:] = False
+    tg = np.r_[np.full(25, 1 / 25), np.full(7, 0.05)].astype(np.float16)
+    tg[25] = 0.95
+    ring.pp[:] = tg
+    g = []
+    for kw in (1.0, 0.0):
+        ring.kw[:] = kw
+        bt = fetch(ring, np.zeros(2, int), np.arange(2), 120, "cpu", rng=np.random.default_rng(0))
+        net.zero_grad()
+        train_loss(net, th, bt, P=8, w=only("kl"), S=4, KD=4, gen=torch.Generator().manual_seed(1))[0].backward()
+        g.append(sum(float(p.grad.abs().sum()) for p in net.pi.parameters() if p.grad is not None))
+    assert g[0] > 0 and g[1] == 0.0, g
+
+
+def test_practice_scores_a_move_by_the_pay_its_own_rows_got_against_the_spots_baseline():
+    from couch.agent.one import Frontier
+    fr = Frontier(cap=4)
+    fr.n = 1
+    ring = Ring(64 * 2, 2)
+    for _ in range(60):
+        ring.add(np.zeros((2, 15, 20, 64), np.int8), np.zeros((2, 8), np.uint8), np.zeros(2, bool), np.ones(2, bool), np.zeros(2, bool), np.zeros(2, np.uint8),
+                 np.zeros(2, np.int32), np.zeros((2, NSC), np.float16))
+    fr.record(0, 0, 0, 10, 14, 0.0, 0)
+    fr.record(0, 1, 0, 30, 34, 0.0, 0)
+    ring.reward(32, 0, 0.5)
+    assert fr.outcomes(ring, 0, 0) == [0.0] and fr.outcomes(ring, 0, 1) == [0.5] and abs(fr.baseline(ring, 0) - 0.25) < 1e-9
+    rng = np.random.default_rng(0)
+    assert all(fr.choose(0, {0: 0.5, 1: 0.5}, ring, rng, c=0.1) == 1 for _ in range(10))
+
+
+def test_a_body_arrives_only_at_its_goals_place_never_by_reaching_a_progress_level():
+    one = drv()
+    goal, anchor = np.array([3, 3, 3, 3, -1]), np.zeros(5, bool)
+    cos, c1, c3 = np.array([0.99, 0.5, 0.5, 0.85, 0.99]), np.array([0.0, 0.9, 0.0, 0.0, 0.9]), np.array([0.0, 0.9, 0.0, 0.0, 0.9])
+    pm = np.array([False, False, False, True, False])
+    arrive, near = one.arrived(goal, anchor, cos, c1, c3, pm, fine=0.97, wide=0.8)
+    assert arrive.tolist() == [True, True, False, True, False] and near.tolist() == [True, True, False, True, False]
+    anchor = np.array([True, True, True, False, False])
+    _, near = one.arrived(goal, anchor, np.array([0.5, 0.85, 0.5, 0.5, 0.5]), np.zeros(5), np.array([0.0, 0.0, 0.6, 0.0, 0.0]), np.zeros(5, bool), 0.97, 0.8)
+    assert near.tolist() == [False, True, True, False, False]
+
+
+def test_terra_files_its_advice_where_it_points_with_the_stick_still_and_names_the_milestone(tmp_path):
+    import json
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+    from couch.agent.one import move_code
+    one = drv()
+    n = 2
+    ring, _ = blank_ring(n, 420, cap=n * 600)
+    lives = one.Lives(tmp_path, n)
+    (tmp_path / "rubrics").mkdir()
+    json.dump({"stars": [{"star": "a star", "milestones": [{"name": "walk", "looks": "a field"}]}]}, open(tmp_path / "rubrics" / "stars0.json", "w"))
+
+    class S2:
+        def ask(self, text, imgs, schema=None, key=None, scale=1):
+            f = Future()
+            frames = [{"n": k + 1, "place": "beside the stake", "progress": 40.0 + k} for k in range(96)]
+            f.set_result({"frames": frames, "buttons": ["A then Z"], "events": [], "star": "B", "milestone": "First stake pound", "at": [5, 6], "still": True})
+            return f
+
+    a = SimpleNamespace(seed=0, bar_need=1, bar_from="", judge_keep=1500.0, min_life=2.0, judge_review=4, judge_frames=24, judge_zoom=0, zoom_before=15.0, zoom_after=5.0,
+                        event_pay=1.0, events_max=4, judge_every=0.0, own_pay=1)
+    places = one.Places(tmp_path)
+    th = one.Thinker(a, tmp_path, ring, lives, S2(), "a game", lambda i: 0, places)
+    th.tbar.hist = [30.0]
+    frames = np.zeros((n, 48, 64, 3), np.uint8)
+    for t in range(400):
+        th.tick(t, frames)
+        if t == 300:
+            lives.end(0, t, "death")
+    th.t_next = 0.0
+    for t in range(400, 404):
+        th.tick(t, frames)
+        th.step(t, 0)
+    row = next(json.loads(x) for x in open(tmp_path / "judge.jsonl") if json.loads(x)["kind"] == "review")
+    i, life, rows_at, codes, mile = th.advice[0]
+    assert rows_at == [row["tk"][4], row["tk"][5]] and codes == [move_code([1, 4], True)] and mile == 0 and th.cur_mile == 0
+    assert th.miles == {("B", "first stake pound"): 0} and "beside the stake" in places.pending and len(places.pending["beside the stake"]) >= 8
+
+
+def test_terra_place_names_become_place_labels_of_the_rows_through_its_own_canonical_places(tmp_path):
+    import json
+    one = drv()
+    ring, _ = blank_ring(1, 60)
+    pl = one.Places(tmp_path)
+    assert pl.add(0, 10, "Beside the Chain Chomp!", ring) == -1 and pl.add(0, 11, "beside the chain chomp", ring) == -1 and int(ring.pl[10, 0]) == -1
+    assert pl.apply({"canon": ["the chain chomp's stake"], "map": [{"name": "beside the chain chomp", "index": 0}]}, ring) == 1
+    assert int(ring.pl[10, 0]) == 0 and int(ring.pl[11, 0]) == 0 and pl.add(0, 20, "Beside the chain chomp", ring) == 0 and int(ring.pl[20, 0]) == 0
+    assert json.load(open(tmp_path / "places.json"))["canon"] == ["the chain chomp's stake"]
+    assert pl.apply({"canon": ["something else"], "map": [{"name": "x", "index": 0}]}, ring) == 1 and pl.canon == ["the chain chomp's stake"]
+
+
+def test_the_event_head_and_terra_never_pay_one_moment_twice(tmp_path):
+    from types import SimpleNamespace
+    one = drv()
+    ring, _ = blank_ring(1, 120)
+    lives = one.Lives(tmp_path, 1)
+    a = SimpleNamespace(seed=0, bar_need=1, bar_from="", judge_keep=1500.0, min_life=2.0, judge_review=4, judge_frames=24, judge_zoom=0, zoom_before=15.0, zoom_after=5.0,
+                        event_pay=1.0, events_max=4, judge_every=0.0, own_pay=1)
+    th = one.Thinker(a, tmp_path, ring, lives, None, "a game", lambda i: 0)
+    th.paid_rows[(0, 0)] = {50}
+    p = {"ticks": list(range(0, 120, 3)), "row_off": 0, "life": 0}
+    paid, named = th.events(0, p, {"events": [{"n": 17, "what": "x"}, {"n": 30, "what": "y"}]}, 2)
+    assert named == [48, 87] and paid == [87] and float(ring.r[48, 0]) == 0.0 and float(ring.r[87, 0]) == 1.0 and int(ring.ev[48, 0]) == 1
+    paid2, _ = th.events(0, p, {"events": [{"n": 30, "what": "y"}]}, 2)
+    assert paid2 == [] and float(ring.r[87, 0]) == 1.0
+
+
+def test_the_dreamer_refreshes_targets_of_real_decisions_and_rehearses_from_imagined_states():
+    from couch.agent.one import dream
+    torch.manual_seed(0)
+    net, th = learned_dynamics(Net("S", ctx=16)), TwoHot()
+    ring, _ = blank_ring(2, 121, cap=2 * 128)
+    ring.h[:] = False
+    bt = fetch(ring, np.zeros(2, int), np.arange(2), 120, "cpu", rng=np.random.default_rng(0))
+    bs, ts, tgt, z, zt, st = dream(net, th, bt, 8, picks=4, n=8, k=4, depth=2, rng=np.random.default_rng(0))
+    assert len(bs) == 8 and (ts >= 8).all() and tgt.shape == (8, NA) and z.shape == (16, net.d) and zt.shape == (16, NA)
+    assert torch.allclose(zt[:, :25].sum(-1), torch.ones(16), atol=1e-4) and torch.isfinite(z).all()
+
+
+def test_a_non_finite_loss_never_reaches_the_weights():
+    one = drv()
+    net = torch.nn.Linear(3, 1)
+    opt = torch.optim.SGD(net.parameters(), lr=0.1)
+    w0 = net.weight.detach().clone()
+    assert one.finite_step(net, opt, net(torch.ones(1, 3)).sum() * float("nan")) is None and torch.equal(net.weight, w0)
+    assert one.finite_step(net, opt, net(torch.ones(1, 3)).sum()) is not None and not torch.equal(net.weight, w0)
+
+
+def test_frontier_layers_keep_star_holders_apart_and_milestone_spots_get_their_share_of_goals():
+    from couch.agent.one import Frontier
+    fr = Frontier(cap=8)
+    e, x = torch.eye(8), np.zeros((1, 15, 20, 64), np.int8)
+    for k in range(4):
+        fr.see(e[[k]], x, np.array([float(k)]), np.array([0]), k, layer=0)
+    fr.see(e[[0]], x, np.array([9.0]), np.array([1]), 5, layer=1)
+    assert fr.n == 5 and fr.lay[:5].tolist() == [0, 0, 0, 0, 1] and fr.prog[0] < 1.0
+    rng = np.random.default_rng(0)
+    assert {fr.pick(rng, layer=1) for _ in range(50)} == {4} and 4 not in {fr.pick(rng, layer=0) for _ in range(200)}
+    fr.mile[1] = 3
+    assert {fr.pick(rng, mile=3, share=1.0, layer=0) for _ in range(50)} == {1}
+    assert fr.nearest(e[[0]], layer=[1]).tolist() == [4]
+
+
+def test_a_spot_whose_tries_never_pay_loses_goals_to_one_whose_tries_do():
+    from couch.agent.one import Frontier
+    fr = Frontier(cap=128)
+    fr.n = 100
+    fr.prog[:100] = np.arange(100)
+    for _ in range(200):
+        fr.record(99, 1, 0, -10 ** 12, -10 ** 12, 0.0, 0)
+    for _ in range(10):
+        fr.record(98, 1, 0, -10 ** 12, -10 ** 12, 0.5, 0)
+    s = fr.score()
+    assert s[98] > 3 * s[99], (s[98], s[99])
+
+
+def test_sensed_health_drops_become_damage_labels_for_recorded_play():
+    one = drv()
+    T = 12
+    sc = np.zeros((T, 1, 8), np.float16)
+    sc[:, 0, 1] = 1.0
+    sc[:, 0, 0] = np.array([8, 8, 8, 8, 5, 5, 5, 5, 5, 2, 2, 2]) / 8.0
+    out = one.sensed_pain(sc, np.zeros((T, 1), np.int32), np.arange(T))
+    assert out[:, 0].tolist() == [0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 3]
+
+
+def test_saves_land_whole_or_not_at_all(tmp_path):
+    one = drv()
+    ring, _ = blank_ring(1, 40)
+    one.atomic(ring.save, tmp_path / "r.npz")
+    assert (tmp_path / "r.npz").exists() and not list(tmp_path.glob("*.tmp.npz"))
+
+    def broken(p):
+        raise OSError("disk full")
+    try:
+        one.atomic(broken, tmp_path / "r.npz")
+    except OSError:
+        pass
+    assert int(np.load(tmp_path / "r.npz")["t"]) == 40

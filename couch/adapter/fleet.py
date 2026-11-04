@@ -140,7 +140,16 @@ def _work(k, lo, hi, n, run_dir, seed, framebuffer, gpus, exe, prefix, cols, fac
     def one(j):
         alone[j] += 1
         fleet.sims[j].close()
-        sim = Sm64(Path(run_dir) / f"sim{lo + j}", seed + ((lo + j) << 16) + restarts + 7919 * int(alone[j]), exe, framebuffer=framebuffer, exclusive=False, gpu=gpus[j % len(gpus)])
+        for attempt in range(6):
+            try:
+                sim = Sm64(Path(run_dir) / f"sim{lo + j}", seed + ((lo + j) << 16) + restarts + 7919 * int(alone[j]) + 104729 * attempt, exe, framebuffer=framebuffer, exclusive=False,
+                           gpu=gpus[j % len(gpus)])
+                break
+            except sm64_process.Sm64BridgeError as error:
+                if attempt == 5:
+                    raise
+                print(f"shard {k}: game {lo + j} failed to start ({error!r}); retrying", flush=True)
+                time.sleep(1 + attempt)
         a = np.zeros((int(rng.integers(prefix[0], prefix[1] + 1)), 15), np.int64)
         a[:, cols] = rng.integers(0, factors, (len(a), len(factors)))
         a[:, cols[1:]] *= 2
@@ -180,11 +189,20 @@ def _work(k, lo, hi, n, run_dir, seed, framebuffer, gpus, exe, prefix, cols, fac
                 dones[lo:hi] = True
                 want[lo:hi] = False
             elif want[lo:hi].any():
-                for j in np.flatnonzero(want[lo:hi]):
-                    print(f"shard {k}: game {lo + j} restarts in place on the agent's request", flush=True)
-                    one(j)
-                    dones[lo + j], want[lo + j] = True, False
-                emit()
+                try:
+                    for j in np.flatnonzero(want[lo:hi]):
+                        print(f"shard {k}: game {lo + j} restarts in place on the agent's request", flush=True)
+                        one(j)
+                        dones[lo + j], want[lo + j] = True, False
+                    emit()
+                except (OSError, EOFError, sm64_process.Sm64BridgeError) as error:
+                    print(f"shard {k}: a game failed to restart ({error!r}); restarting the shard", flush=True)
+                    fleet.close()
+                    restarts, since = restarts + 1, 0
+                    fleet, _ = boot(restarts)
+                    emit()
+                    dones[lo:hi] = True
+                    want[lo:hi] = False
             conn.send(time.perf_counter() - now)
     finally:
         fleet.close()
