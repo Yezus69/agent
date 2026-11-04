@@ -1,12 +1,21 @@
-# State (core, 2026-11-04 16:20): R394 - v10's learner learns its verified successes and made the first two-pound life; 3 of 4 pounds went unchecked; v10.1 fixes the check gate; O10-trace14 (60 min) measuring
+# State (core, 2026-11-04 17:30): R395 - v10.1 pounded the post 11 times in 60 minutes (4 then 7), two two-pound lives; v10.2 aims the learning at the current star's step; O10-trace16 (60 min) measuring
 
-- **Distance to the bar:** 0 of 120 stars. v10 (R394): 4 pounds in 60 live minutes (1, 3 per 30 minutes), the first life with
-  two pounds (body 10, twice from the post top with A+Z and the stick still, 1.2 s apart; the Chain Chomp knocked it off before
-  a third). Q4 [B1] closes 11-06. Codex weekly meter 24% used, about 4 points per running hour.
-- **Running:** O10-trace14 (v10.1, 60 live minutes from O10-trace13's state), launched 16:19, read about 17:30.
-- **Odds of a first star in a 10-h run as built: about 10-15%.** Basis: 2 pounds per 30 minutes, one two-pound life, the
-  imitation of verified steps works (+0.733 against -0.023 for random actions), but 3 of 4 pounds were never verified, so never
-  imitated. A 10-h run only if O10-trace14 shows at least 5 pounds in its second 30-minute window, most of them verified.
+- **Distance to the bar:** 0 of 120 stars. v10.1 (R395): 11 pounds in 60 live minutes (4, 7 per 30 minutes), two lives with
+  two pounds, none with three; only 4 of 11 pounds inside a checked clip. Q4 [B1] closes 11-06. Codex weekly meter 26% used,
+  about 2 points per running hour since v10.1.
+- **Running:** O10-trace16 (v10.2, 60 live minutes from O10-trace14's state), launched 17:27, read about 18:40.
+- **Odds of a first star in a 10-h run as built: about 10-15%** until O10-trace16 is read. A 10-h run only if it shows at least
+  6 pounds rising across windows, most of them verified and imitated.
+
+## What the agent was learning (11-04 17:00, read on all of today's runs)
+
+- Of 525 steps Terra verified today, 507 were the red coin above the post (collected on any jump at it) and 11 were pounds;
+  each coin was paid 1.0, vaulted and imitated like a pound. The vault was first in, first out, so the coins pushed the pounds
+  out within about 80 minutes. About 98% of training rows were commuting and dying, about 2% near the post.
+- v10.2 (commits 6694d118, b91adce0): current-star steps labelled 2, kept in the vault, vault windows drawn around them,
+  imitated at full weight; other stars' steps labelled 1, kept in the reserve, imitated at 0.1, paid 0.3; a quarter of each
+  batch from the top 10% of Terra-rated moments; checks at the median of lives' peaks; old current-star steps relabelled at
+  load. R396: the first try (O10-trace15) was stopped at 4 minutes because the vault served old red coins.
 
 ## What R394 showed (O10-trace13, v10, 61 body-hours)
 
