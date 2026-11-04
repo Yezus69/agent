@@ -1,9 +1,25 @@
-# State (core, 2026-11-04 07:00): one v8 built on v7; offline gate R376 VN; O9-trace (30 live min) running; no long run yet
+# State (core, 2026-11-04 07:50): v8 landed the first pound on the Chain Chomp's post in four traces (R378); no long run yet
 
-- **Distance to the bar:** 0 of 120 stars. No learned pound on the Chain Chomp's post in v7's three traces (R373-R375). Q4 [B1] closes 11-06.
-- **Running:** O9-trace (launched 06:46, read about 07:35). Codex meter about 5%; a 30-min trace costs about 1%.
+- **Distance to the bar:** 0 of 120 stars. One learned pound on the post in O9-trace2's 30 live minutes (14.6 course body-hours),
+  none twice in a life. A star needs three in one life, then the grab behind the gate. Q4 [B1] closes 11-06.
+- **Nothing is running.** Codex meter about 6%; a 30-min trace costs about 1%.
+- **O9-trace2 (R378 PP), against R375:** pounds on the post 1 vs 0; Terra's 28 picks a median 231 u from the post (54% within
+  300 u) - it chose Mario standing on or jumping above the stake; stake-top episodes 11 (8.8 s) vs 2 (4.9 s); Z in the air above
+  the top 6 vs 1; in-course practice within 300 u 2.84% vs 0.89% (bar 4%); castle-grounds lives reaching the course 47.5% vs 39.7%.
+  The pound (tick 32409, body 26, in the run's archive) was Terra's practice move "Z then A then Z, stick still": a crouch-slide, a
+  long jump from 307 u, Z above the post (top 973 -> 928); the Chomp then bit Mario off.
+- **Next blockers, measured on O9-trace2:**
+  - Practice near the stake: within 150 u of the post 73.5% of decisions were travel. Neither the goal head nor the frame embedding
+    can tell "beside the stake" from 500 u away (for Terra's spots: goal head within 3 s 10% at 0-150 u and at 300-600 u; frame
+    similarity over its bar 36% vs 36%); the progress sense is the only local gradient (8.3 within 150 u, 7.7 at 600-1,000, 7.3 at
+    1,000-1,500). A looser arrival would start practice 1,000 u away and teach the bandit that the move fails.
+  - Getting there alive: 326 of 480 deaths are 1,000-2,000 u from the post (Chomp bites, falls off the raised field); after a pound
+    the Chomp knocks Mario off, so a second pound needs a return between lunges.
+  - The moat: 39% of castle-grounds lives drown (stick forward under water dives).
+- **Odds of a first star in a 10-h run of v8 as it is: about 8% (5-15%).** Basis: about 1 pound per 15 course body-hours, so
+  about 17 in 10 h if flat; three in one life is rare today (bitten off after each); then the walk to the star.
 
-## What this session found under R373-R375 (O8-trace3's recorded play; telemetry for evaluation only)
+## What 11-04's session found under R373-R375 (O8-trace3's recorded play; telemetry for evaluation only)
 
 - The progress sense memorised Terra's sampled frames: it matched them at corr 0.98 (also inside one review), but over all frames of a
   visit to the Chomp's area it barely rose toward the post (-0.15; Terra's own -0.67 on the same visits). Pay, the planner's progress
@@ -27,6 +43,8 @@
 - Milestone places only from the current milestone; a place-name match alone is no longer arrival; practice proposes half its sticks
   from the goal-conditioned policy toward the spot; practice ends after a 2.0 rise of the sense since arriving (--moved).
 - Terra's rating wording: a frame with Mario right at the spot where the next step's move is made rates clearly above its area.
+- The current milestone is the one the furthest-reaching reviewed lives work on (R377 BR: the most common one sent the picks to
+  the castle door); Terra compares the best-rated lit moment of each life.
 - Readers: scripts/sense_gate.py (sense vs distance, held-out), window_read.py terra_picks (where Terra's picks really are).
 
 ## v7's three traces (30 live min each, 32 bodies, about 31 body-hours each)
@@ -53,13 +71,11 @@
 ## Record since 11-03 morning (details in lab/results.jsonl)
 
 - R367 NR (the 4-h run declined); R368 SP and R369 PP (v5 practice share 23.7% -> 47.6%, 0 pounds on the post); R370 SP (v6 traced);
-  R371 NR (O7-learn retired); R372 SP (v7's world model); R373-R375 PP (v7's three traces, above); R376 VN (O9-sense, above).
+  R371 NR (O7-learn retired); R372 SP (v7's world model); R373-R375 PP (v7's three traces, above); R376 VN (O9-sense), R377 BR (O9-trace), R378 PP (O9-trace2), above.
 - Courses reset on death, so chains inside one visit (three pounds, three throws) must be done in one life.
 
 ## Repo and data
 
-- Python about 13,500 lines without tests (tag pre-core-trim-2026-11-02 holds what was removed). squirrel stays (L9 teacher pass,
-  baseline reads).
+- Python about 13,600 lines without tests (tag pre-core-trim-2026-11-02 holds what was removed); squirrel stays (L9 teacher, reads).
 - runs/core holds what the system loads and the record keeps (baselines hash-verified in lab/baselines.json, L8/L9 replays, readers,
   token projection, Terra's notebook, bar and places, saves). Deleting the rest of runs/ waits for the owner's override naming the paths.
-- Films: runs/lab/O3-run/20261102-160902/film_s9001_bodies0-3.mp4; runs/lab/O5-trace3/20261103-003945/film_at_post.mp4.
