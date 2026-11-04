@@ -1890,7 +1890,7 @@ def play(a):
                     if wayp[i] or jam[i]:
                         w_[goal[i]] = 0.0
                 n_still[i] = 0
-                g = front.pick(rng, w_, mile=cur_mile, share=a.mile_share, layer=lay_now[i], places=mile_places, rank=False, allow=star_now) if mode[i] else -1
+                g = front.pick(rng, w_, mile=cur_mile, share=a.mile_share, layer=lay_now[i], places=mile_places, rank=False, allow=star_now, reach_frac=a.reach_frac) if mode[i] else -1
                 goal[i], t_goal[i], prac[i], anchor[i] = g, t, 0, False
                 if g >= 0:
                     front.tried(g)
@@ -2267,6 +2267,7 @@ def play_args(argv):
     ap.add_argument("--densify", type=int, default=1, help="spread the resumed replay's Terra ratings over the rows between them, as new reviews do")
     ap.add_argument("--return-max", type=float, default=180.0, help="seconds allowed to reach a goal; then a new goal")
     ap.add_argument("--away-max", type=float, default=20.0, help="seconds a body may stay away from the spot it practises at; then a new goal")
+    ap.add_argument("--reach-frac", type=float, default=0.05, help="a body takes a Terra-picked goal only when the best one is at least this fraction as reachable (by the goal head) and promising as the best frontier spot; else the best reachable step")
     ap.add_argument("--escape", type=int, default=30, help="ticks of random stick and presses after a body gives up a goal it was stuck on (its view unchanged for 20 s)")
     ap.add_argument("--goal-pull", type=float, default=3.0, help="far travel adds this times the goal head's reach to the goal at the end of each imagined path to the critic's score")
     ap.add_argument("--far-close", type=float, default=0.3, help="returns travel by their own progress and value (which knows the moat) while the goal head gives the goal less than this chance of being within 3.3 s; a body whose view barely changes for 20 s gives up the goal")

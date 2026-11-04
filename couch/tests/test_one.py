@@ -1668,3 +1668,16 @@ def test_far_travel_weighs_the_way_to_the_goal_beside_the_critics_safety():
         _, safe, _ = plan(Field(), TwoHot(), torch.zeros(1, 4), n=96, k=3, still=0.0, m=0.05, goal=g, score_goal=False, gen=torch.Generator().manual_seed(0))
         _, pull, _ = plan(Field(), TwoHot(), torch.zeros(1, 4), n=96, k=3, still=0.0, m=0.05, goal=g, score_goal=False, gen=torch.Generator().manual_seed(0), gw=3.0)
     assert float(safe[0, 24]) > float(safe[0, 0]) and float(pull[0, 0]) > float(pull[0, 24])
+
+
+def test_a_terra_goal_out_of_reach_gives_way_to_the_best_reachable_step():
+    from couch.agent.one import Frontier
+    fr = Frontier(cap=16)
+    fr.n = 4
+    fr.tgw[:4], fr.mile[:4] = [1.0, 1.0, 0.0, 0.0], 0
+    rng = np.random.default_rng(0)
+    far = np.array([0.001, 0.001, 1.0, 0.01])
+    got = [fr.pick(rng, w=far, mile=0, share=1.0, rank=False, reach_frac=0.05) for _ in range(300)]
+    assert np.mean(np.array(got) == 2) > 0.8
+    near = np.array([0.5, 0.4, 1.0, 0.01])
+    assert {fr.pick(rng, w=near, mile=0, share=1.0, rank=False, reach_frac=0.05) for _ in range(200)} <= {0, 1}

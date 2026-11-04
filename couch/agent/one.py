@@ -856,7 +856,7 @@ class Frontier:
     def gains(self, now, reach, floor=0.05):
         return np.asarray(reach, np.float64)[:self.n] * (np.maximum(self.prog[:self.n] - float(now), 0.0) + floor)
 
-    def pick(self, rng, w=None, mile=None, share=0.0, layer=None, places=(), rank=True, allow=None):
+    def pick(self, rng, w=None, mile=None, share=0.0, layer=None, places=(), rank=True, allow=None, reach_frac=0.0):
         if not self.n:
             return -1
         s = self.score(rank) * (1.0 if w is None else np.asarray(w, np.float64)[:self.n])
@@ -866,7 +866,7 @@ class Frontier:
         if mile is not None and (mile == "any" or int(mile) >= 0) and share > 0 and rng.random() < share:
             named = (self.mile[:self.n] >= 0) if mile == "any" else (self.mile[:self.n] == int(mile))
             tg = on & (self.tgw[:self.n] > 0) & (np.isin(self.mile[:self.n], list(allow)) if allow else True)
-            if tg.any() and (s * self.tgw[:self.n])[tg].sum() > 0:
+            if tg.any() and (s * self.tgw[:self.n])[tg].sum() > 0 and s[tg].max() >= reach_frac * s[on].max():
                 p = np.where(tg, s * self.tgw[:self.n], 0.0)
                 return int(rng.choice(self.n, p=p / p.sum()))
             if places:
