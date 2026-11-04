@@ -524,28 +524,40 @@ def pick_reviews(cand, spans, k, own, rng):
 
 
 class FrontierPay:
-    def __init__(self, n, q=0.8, need=20, keep=400):
-        self.q, self.need, self.keep = q, need, keep
-        self.best, self.peak, self.claim, self.hist = np.zeros(n), np.full(n, -np.inf), np.zeros(n), []
+    def __init__(self, n, need=20, keep=400):
+        self.need, self.keep = need, keep
+        self.best, self.peak, self.claim, self.hist, self.ref = np.zeros(n), np.full(n, -np.inf), np.zeros(n), [], None
 
     def level(self):
-        return float(np.quantile(self.hist[-self.keep:], self.q)) if len(self.hist) >= self.need else None
+        return float(np.median(self.ref)) if self.ref is not None else None
+
+    def phi(self, p):
+        return float(np.maximum(0.0, p - self.ref).mean())
 
     def reset(self, i):
         if np.isfinite(self.peak[i]):
             self.hist.append(float(self.peak[i]))
         self.best[i], self.peak[i], self.claim[i] = 0.0, -np.inf, 0.0
+        if len(self.hist) >= self.need:
+            self.ref = np.asarray(self.hist[-self.keep:], np.float64)
+            for j in np.flatnonzero(np.isfinite(self.peak)):
+                self.best[j] = self.phi(self.peak[j])
 
     def __call__(self, phis, lit):
-        top, out = self.level(), []
+        out = []
         for i in np.flatnonzero(lit):
-            self.peak[i] = max(self.peak[i], float(phis[i]))
-            if top is None:
+            p = float(phis[i])
+            if p <= self.peak[i]:
                 continue
-            g = max(0.0, float(phis[i]) - top) - self.best[i]
-            if g > 1e-3:
-                self.best[i] += g
-                self.claim[i] = self.best[i]
+            first = not np.isfinite(self.peak[i])
+            self.peak[i] = p
+            if self.ref is None:
+                continue
+            v = self.phi(p)
+            g = 0.0 if first else v - self.best[i]
+            self.best[i] = v
+            if g > 1e-4:
+                self.claim[i] += g
                 out.append((int(i), g))
         return out
 
@@ -654,7 +666,8 @@ class Thinker:
             (self.run / d).mkdir(parents=True, exist_ok=True)
         self.schema = {"type": "object", "properties": {"frames": REVIEW["properties"]["frames"], "buttons": {"type": "array", "items": {"type": "string"}},
                        "events": ZOOM_EVENTS["properties"]["events"], "star": {"type": "string"}, "milestone": {"type": "string"}, "at": {"type": "array", "items": {"type": "integer"}},
-                       "still": {"type": "boolean"}}, "required": ["frames", "buttons", "events", "star", "milestone", "at", "still"], "additionalProperties": False}
+                       "still": {"type": "boolean"}, "place": {"type": "integer"}}, "required": ["frames", "buttons", "events", "star", "milestone", "at", "still", "place"],
+                       "additionalProperties": False}
         self.own = bool(getattr(a, "own_pay", 1))
         self.rng = np.random.default_rng([a.seed, 7])
         self.pool = ThreadPoolExecutor(8)
@@ -668,7 +681,7 @@ class Thinker:
         self.t_next = time.time() + 30.0
         self.stats = {"rounds": 0, "asked": 0, "answered": 0, "relabelled": 0, "relabel_new": 0.0, "zoom_asked": 0, "zoomed": 0, "judged": 0, "rated_rows": 0}
         self.combos, self.pays, self.res, self.vault, self.rated, self.advice, self.note = [], [], None, None, [], [], None
-        self.paid_rows, self.mtry, self.miles, self.mile_hist, self.cur_mile = {}, {}, {}, [], -1
+        self.paid_rows, self.mtry, self.miles, self.mile_hist, self.cur_mile, self.place_hist = {}, {}, {}, [], -1, []
         mp = self.run / "milestones.json"
         if mp.exists():
             self.miles = {tuple(k.split("|", 1)): int(v) for k, v in json.load(open(mp)).items()}
@@ -699,6 +712,9 @@ class Thinker:
                 self.notes[h] = ans["stars"]
                 return self.notes[h]
         return None
+
+    def mile_places(self):
+        return set(self.place_hist)
 
     def milestone(self, star, name):
         key = (str(star or "").strip().upper()[:2], " ".join(str(name or "").lower().split()))
@@ -791,6 +807,8 @@ class Thinker:
                 for s_, im in enumerate(imgs):
                     cv2.imwrite(str(self.run / "judge_sheets" / f"{key}_{s_}.jpg"), im[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 90])
             note = self.note(i, life) if self.note is not None else ""
+            canon = self.places.canon if self.places is not None else []
+            where = ("; ".join(f"{j}: {c}" for j, c in enumerate(canon)) + "; -1: none of these") if canon else "-1: no list yet"
             tried = (" In this life the agent also practised at one spot of its frontier, trying a move there again and again. Over all its lives it has tried these "
                      "moves at that spot (tries, and the best pay that followed a try - the agent pays itself for new progress and for steps a star needs): " + note + ".") if note else ""
             text = game_review_prompt(self.brief, h, len(kk), secs, rub, True).rsplit(" Answer with JSON:", 1)[0] + tried + EVENTS.replace("in the stretch", "in this life") + (
@@ -799,10 +817,11 @@ class Thinker:
                 "these button names: " + ", ".join(BUTTONS[:NB]) + "; join buttons pressed together with \"+\" (for example \"A\", \"A+Z\", \"B\") and the steps of a move made of "
                 "several presses in a row with \" then \" (for example \"A then Z\"). Say also which star you would go for next, as \"star\" (its letter in your list above); the name "
                 "of its next milestone - the next step this agent has not done yet - as \"milestone\"; the numbers of one to four frames of this recording that show where Mario "
-                "should be when he makes that move, as \"at\"; and as \"still\" whether he should hold the stick still (no direction) while pressing the buttons. Answer with JSON: "
+                "should be when he makes that move, as \"at\"; as \"still\" whether he should hold the stick still (no direction) while pressing the buttons; and as \"place\" the place "
+                "where that move must be made, whether or not this recording reaches it, as the index of one of these places: " + where + ". Answer with JSON: "
                 "{\"frames\": [{\"n\": <frame number>, \"place\": \"<a few words>\", \"progress\": <0-100>}, ...], \"buttons\": [\"<combination>\", ...], \"events\": [{\"n\": <frame number>, "
-                "\"what\": \"<a few words>\"}, ...], \"star\": \"<letter>\", \"milestone\": \"<name>\", \"at\": [<frame number>, ...], \"still\": <true or false>}, one frames entry per "
-                "frame, in order.")
+                "\"what\": \"<a few words>\"}, ...], \"star\": \"<letter>\", \"milestone\": \"<name>\", \"at\": [<frame number>, ...], \"still\": <true or false>, \"place\": <index>}, one "
+                "frames entry per frame, in order.")
             self.pending.append({"key": key, "kind": "review", "body": i, "life": life, "born": born, "end": end, "ticks": kk, "row_off": off, "held": h,
                                  "fut": self.s2.ask(text, imgs, schema=self.schema, key=key, scale=1)})
         self.stats["rounds"] += 1
@@ -898,6 +917,10 @@ class Thinker:
                 codes = sorted({move_code(m, still) for m in self.combos[-1]})
                 mile = self.milestone(ans.get("star"), ans.get("milestone"))
                 row["mile"] = mile
+                plc = ans.get("place")
+                if isinstance(plc, int) and self.places is not None and 0 <= plc < len(self.places.canon):
+                    self.place_hist = (self.place_hist + [plc])[-16:]
+                    row["place"] = plc
                 at = sorted({int(q) for q in ans.get("at") or [] if isinstance(q, (int, float)) and 1 <= int(q) <= len(p["ticks"])})[:4]
                 if codes and ks:
                     rows_at = [int(p["ticks"][q - 1] + p["row_off"]) for q in at]
@@ -979,15 +1002,8 @@ def plan_mask(kind, n):
     return np.full(n, kind == "all")
 
 
-def current_mile(thinker, front):
-    if thinker is not None:
-        return thinker.cur_mile
-    named = front.mile[:front.n]
-    return int(named.max()) if front.n and (named >= 0).any() else -1
-
-
 def arrived(goal, anchor, cos, close1, close3, pmatch, fine, wide):
-    arrive = (goal >= 0) & ~anchor & ((cos >= fine) | (close1 >= 0.5) | (pmatch & (cos >= wide)))
+    arrive = (goal >= 0) & ~anchor & ((cos >= fine) | (close1 >= 0.5) | pmatch)
     near = (anchor | arrive) & ((cos >= wide) | (close3 >= 0.5) | pmatch | arrive)
     return arrive, near
 
@@ -1176,6 +1192,8 @@ def atomic(save, path):
 def seed_pay(fpay, path):
     if path and Path(path).exists():
         fpay.hist = [float(r["peak"]) for r in (json.loads(x) for x in open(path) if x.strip()) if float(r.get("peak", -1.0)) > -1.0][-fpay.keep:]
+        if len(fpay.hist) >= fpay.need:
+            fpay.ref = np.asarray(fpay.hist, np.float64)
 
 
 def play(a):
@@ -1264,7 +1282,7 @@ def play(a):
     a_code, a_j, a_len, a_row, a_spot, a_born = np.full(n, -1), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.full(n, -1), np.zeros(n, int)
     a_s = np.zeros((n, a.horizon, MOVE + 1), np.uint8)
     prac_life, kinds_seen = {}, {}
-    fpay = FrontierPay(n, a.pay_q, need=a.pay_need)
+    fpay = FrontierPay(n, need=a.pay_need)
     seed_pay(fpay, a.pay_from or (str(src / "lives.jsonl") if src is not None else ""))
     last_fire = np.full(n, -10 ** 9)
     if thinker is not None:
@@ -1396,7 +1414,7 @@ def play(a):
             stars_now = np.asarray(counters.star_ref) if counters is not None else np.zeros(n)
             if t % 10 == 0 and lit_now.any() and front.ready:
                 li = np.flatnonzero(lit_now)
-                got = front.see(e_now[li], tok_np[li], phi_np[li], stars_now[li], t, layer=lay_now[li])
+                got = front.see(e_now[li], tok_np[li], phi_np[li], stars_now[li], t, layer=lay_now[li], place=place_now[li])
                 np.add.at(lives.new, li[front.born[got] == t], 1)
             phis = np.where(np.asarray(first, bool), phi_np, 0.9 * phis + 0.1 * phi_np)
             for i, v in fpay(phis, lit_now):
@@ -1435,13 +1453,14 @@ def play(a):
             done = np.asarray(first, bool) | late | gone | (anchor & ((prac >= 10 * a.practise * mult) | (t - t_anc >= 20 * a.practise * mult))) | ((goal < 0) & (t - t_goal >= 10 * a.practise))
             for i in np.flatnonzero((done | (lost > 0)) & live):
                 finish(i, row, "hit" if lost[i] > 0 and not done[i] else "cut")
+            mile_places = thinker.mile_places() if thinker is not None else {int(p) for p in front.pl[:front.n][(front.mile[:front.n] >= 0) & (front.pl[:front.n] >= 0)]}
             for i in np.flatnonzero(done):
                 w_ = None
                 if mode[i] and front.n:
                     with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
                         r_ = reach(net.gout(h[i:i + 1].expand(front.n, -1), front.e[:front.n])[..., NA_:]).float().cpu().numpy()
                     w_ = r_ / max(float(r_.max()), 1e-9) + 1e-3
-                g = front.pick(rng, w_, mile=current_mile(thinker, front), share=a.mile_share, layer=lay_now[i]) if mode[i] else -1
+                g = front.pick(rng, w_, mile="any", share=a.mile_share, layer=lay_now[i], places=mile_places) if mode[i] else -1
                 goal[i], t_goal[i], prac[i], anchor[i] = g, t, 0, False
                 if g >= 0:
                     front.tried(g)
@@ -1503,7 +1522,8 @@ def play(a):
                     with torch.autocast("cuda", torch.bfloat16):
                         pad_p, tgt, pst = plan(net, th, h[idx], n=a.cands, k=a.horizon, kappa=a.kappa, m=mgoal if by_goal else mrun,
                                                goal=gvec[idx] if how in ("back", "far") else None, score_goal=by_goal, gen=gen,
-                                               force=None if F is None else torch.as_tensor(F, device=dev), pw=0.0 if by_goal else a.pw, still=a.still, cdmg=a.cdmg)
+                                               force=None if F is None else torch.as_tensor(F, device=dev), pw=0.0 if by_goal else a.pw,
+                                               still=a.still if how in ("start", "cont") else a.still_travel, cdmg=a.cdmg)
                     hp[grp], held[grp], kind[grp] = pad_p.cpu().numpy(), False, {"start": 3, "cont": 3, "back": 2, "far": 2, "free": 1}[how]
                     acc["still_pick"] += pst["still"] * len(ids)
                     if by_goal:
@@ -1617,7 +1637,7 @@ def play(a):
                                  "mile_spots": int((front.mile[:front.n] >= 0).sum()), "adv_head": acc["adv_head"], "adv_rows": acc["adv_rows"],
                                  "top_prog": round(float(front.prog[:front.n].max()), 3) if front.n else None}
                 if thinker is not None:
-                    rowl["thinker"] = dict(thinker.stats) | {"s2": s2.stats(), "bar": thinker.tbar.value(), "queue": len(thinker.queue), "cur_mile": thinker.cur_mile,
+                    rowl["thinker"] = dict(thinker.stats) | {"s2": s2.stats(), "bar": thinker.tbar.value(), "queue": len(thinker.queue), "cur_mile": thinker.cur_mile, "mile_places": sorted(mile_places),
                                                              "miles": len(thinker.miles), "buttons": [BUTTONS[j] for j in np.flatnonzero(thinker.bias())]}
                     if places is not None:
                         rowl["places"] = dict(places.stats) | {"canon": len(places.canon), "pending": len(places.pending)}
@@ -1674,7 +1694,8 @@ def play_args(argv):
     ap.add_argument("--cands", type=int, default=64)
     ap.add_argument("--horizon", type=int, default=10, help="imagined chunks of 0.3 s per plan")
     ap.add_argument("--kappa", type=float, default=2.0, help="search sharpness: imagined score gaps are read in units of kappa times the agent's own typical spread")
-    ap.add_argument("--still", type=float, default=0.25, help="share of the planner's candidates that hold the stick still")
+    ap.add_argument("--still", type=float, default=0.25, help="share of the planner's candidates that hold the stick still during practice")
+    ap.add_argument("--still-travel", type=float, default=0.1, help="the same while travelling")
     ap.add_argument("--cdmg", type=float, default=0.05, help="the planner's cost per wedge of imagined damage (damage is never paid)")
     ap.add_argument("--restart-every", type=float, default=20.0)
     ap.add_argument("--saves", default="")
@@ -1724,8 +1745,7 @@ def play_args(argv):
     ap.add_argument("--puct", type=float, default=1.0, help="weight of the prior and count term when practice chooses its next move at a spot")
     ap.add_argument("--pw", type=float, default=1.0, help="weight of the imagined rise of the progress sense in the planner's score")
     ap.add_argument("--own-pay", type=int, default=1, help="Terra rates progress and does not pay it; the agent pays itself")
-    ap.add_argument("--pay-q", type=float, default=0.8, help="the agent's frontier level: this quantile of its recent lives' peak progress; only progress above it pays")
-    ap.add_argument("--pay-need", type=int, default=20)
+    ap.add_argument("--pay-need", type=int, default=20, help="lives before own pay starts: each new step of a life's progress pays the share of recent lives that never reached it")
     ap.add_argument("--pay-from", default="", help="a lives.jsonl whose peaks seed the frontier level")
     ap.add_argument("--ev-fire", type=float, default=0.5, help="the event head pays when its probability crosses this")
     ap.add_argument("--ev-gap", type=int, default=30, help="ticks between two pays of the event head in one body")
@@ -1733,7 +1753,7 @@ def play_args(argv):
     ap.add_argument("--adv-min", type=float, default=0.15, help="the advice head proposes a move at a spot without Terra's advice when it gives the move at least this probability")
     ap.add_argument("--practise", type=float, default=60.0, help="seconds of practice after reaching a frontier moment, then the next goal")
     ap.add_argument("--mile-practise", type=float, default=3.0, help="practice lasts this many times longer at a spot Terra named for the next milestone")
-    ap.add_argument("--mile-share", type=float, default=0.5, help="share of goals drawn from the spots Terra named for its current milestone")
+    ap.add_argument("--mile-share", type=float, default=0.5, help="share of goals drawn from the spots Terra named for a milestone, by rank and reach")
     ap.add_argument("--return-max", type=float, default=180.0, help="seconds allowed to reach a goal; then a new goal")
     ap.add_argument("--away-max", type=float, default=20.0, help="seconds a body may stay away from the spot it practises at; then a new goal")
     ap.add_argument("--far-close", type=float, default=0.3, help="returns travel by progress while the goal head gives the goal less than this chance of being within 3.3 s")

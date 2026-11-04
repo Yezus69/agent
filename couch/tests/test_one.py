@@ -311,23 +311,25 @@ def test_terra_reviews_relabel_zooms_pays_named_events_and_rates_rows(tmp_path):
     assert np.isfinite(ring.rt[:300, 0].astype(np.float32)).sum() >= 8 and th.bias()[0]
 
 
-def test_own_pay_pays_only_progress_beyond_the_agents_own_frontier_once_per_life_and_never_the_commute():
+def test_own_pay_pays_each_new_step_of_a_life_by_the_share_of_recent_lives_that_never_reached_it():
     one = drv()
-    pay = one.FrontierPay(1, q=0.5, need=3)
+    pay = one.FrontierPay(1, need=3)
     lit = np.ones(1, bool)
     for peak in (1.0, 2.0, 3.0):
-        assert pay(np.array([peak]), lit) == []
+        assert pay(np.array([0.0]), lit) == [] and pay(np.array([peak]), lit) == []
         pay.reset(0)
     assert pay.level() == 2.0
     got = []
-    for v in [0.5, 1.9, 2.5, 3.0, 2.0, 3.0, 2.8, 3.0]:
-        got += [p for _, p in pay(np.array([v]), lit)]
-    assert abs(sum(got) - 1.0) < 1e-9 and all(p > 0 for p in got) and abs(pay.claim[0] - 1.0) < 1e-9
+    for v in [0.0, 1.5, 2.5, 2.0, 4.0, 3.0, 4.0]:
+        got.append(sum(p for _, p in pay(np.array([v]), lit)))
+    assert np.allclose(got, [0.0, 0.5 / 3, 0.5, 0.0, 4 / 3, 0.0, 0.0]) and abs(pay.claim[0] - 2.0) < 1e-9
     pay.reset(0)
-    assert pay.level() == 2.5 and pay(np.array([1.9]), lit) == [] and pay(np.array([2.4]), lit) == []
-    quiet = one.FrontierPay(1, q=0.5, need=1)
-    quiet.hist = [2.0]
-    assert sum(p for k in range(40) for _, p in quiet(np.array([2.5 + 0.2 * (-1) ** k]), lit)) <= 0.7 + 1e-9
+    assert pay(np.array([0.0]), lit) == [] and pay(np.array([1.0]), lit) == []
+    for _ in range(40):
+        for v in (0.0, 3.5):
+            pay(np.array([v]), lit)
+        pay.reset(0)
+    assert pay(np.array([0.0]), lit) == [] and sum(p for _, p in pay(np.array([3.4]), lit)) < 0.15
 
 
 def test_terra_audits_the_lives_that_claim_most_progress_then_the_ones_that_found_new_places():
@@ -804,6 +806,25 @@ def test_the_planner_can_hold_the_stick_still_and_reads_the_worse_of_its_two_wor
     assert st2["unc"] > 0.0
 
 
+def test_the_heads_that_only_read_imagined_states_do_not_pull_the_world_model():
+    torch.manual_seed(0)
+    net, th = learned_dynamics(Net("S", ctx=16)), TwoHot()
+    ring, _ = blank_ring(2, 121, cap=2 * 128)
+    ring.jd[:] = True
+    ring.pl[:] = 3
+    ring.ev[:] = 0
+    ring.hurt(60, 0, 2)
+    bt = fetch(ring, np.zeros(2, int), np.arange(2), 120, "cpu", rng=np.random.default_rng(0))
+    w = {t: 0.0 for t in TERMS}
+    w["imag"] = 1.0
+    net.zero_grad()
+    for m in (net.v, net.rew, net.dead, net.sense, net.goal):
+        torch.nn.init.zeros_(m[-1].weight)
+    train_loss(net, th, bt, P=8, w=w, S=8, KD=4, gen=torch.Generator().manual_seed(1))[0].backward()
+    assert all(p.grad is None or float(p.grad.abs().sum()) == 0.0 for p in net.dyn.parameters())
+    assert sum(float(p.grad.abs().sum()) for m in (net.prog, net.place, net.ev, net.pain) for p in m.parameters() if p.grad is not None) > 0
+
+
 def test_a_try_that_did_no_better_than_its_spot_teaches_its_presses_nothing():
     torch.manual_seed(0)
     net, th = Net("S", ctx=16), TwoHot()
@@ -841,11 +862,12 @@ def test_practice_scores_a_move_by_the_pay_its_own_rows_got_against_the_spots_ba
 
 def test_a_body_arrives_only_at_its_goals_place_never_by_reaching_a_progress_level():
     one = drv()
-    goal, anchor = np.array([3, 3, 3, 3, -1]), np.zeros(5, bool)
-    cos, c1, c3 = np.array([0.99, 0.5, 0.5, 0.85, 0.99]), np.array([0.0, 0.9, 0.0, 0.0, 0.9]), np.array([0.0, 0.9, 0.0, 0.0, 0.9])
-    pm = np.array([False, False, False, True, False])
+    goal, anchor = np.array([3, 3, 3, 3, -1, 3]), np.zeros(6, bool)
+    cos, c1, c3 = np.array([0.99, 0.5, 0.5, 0.85, 0.99, 0.3]), np.array([0.0, 0.9, 0.0, 0.0, 0.9, 0.0]), np.array([0.0, 0.9, 0.0, 0.0, 0.9, 0.0])
+    pm = np.array([False, False, False, True, False, True])
     arrive, near = one.arrived(goal, anchor, cos, c1, c3, pm, fine=0.97, wide=0.8)
-    assert arrive.tolist() == [True, True, False, True, False] and near.tolist() == [True, True, False, True, False]
+    assert arrive.tolist() == [True, True, False, True, False, True] and near.tolist() == [True, True, False, True, False, True]
+    goal, anchor, cos, c1, c3, pm = goal[:5], anchor[:5], cos[:5], c1[:5], c3[:5], pm[:5]
     anchor = np.array([True, True, True, False, False])
     _, near = one.arrived(goal, anchor, np.array([0.5, 0.85, 0.5, 0.5, 0.5]), np.zeros(5), np.array([0.0, 0.0, 0.6, 0.0, 0.0]), np.zeros(5, bool), 0.97, 0.8)
     assert near.tolist() == [False, True, True, False, False]
@@ -867,12 +889,13 @@ def test_terra_files_its_advice_where_it_points_with_the_stick_still_and_names_t
         def ask(self, text, imgs, schema=None, key=None, scale=1):
             f = Future()
             frames = [{"n": k + 1, "place": "beside the stake", "progress": 40.0 + k} for k in range(96)]
-            f.set_result({"frames": frames, "buttons": ["A then Z"], "events": [], "star": "B", "milestone": "First stake pound", "at": [5, 6], "still": True})
+            f.set_result({"frames": frames, "buttons": ["A then Z"], "events": [], "star": "B", "milestone": "First stake pound", "at": [5, 6], "still": True, "place": 1})
             return f
 
     a = SimpleNamespace(seed=0, bar_need=1, bar_from="", judge_keep=1500.0, min_life=2.0, judge_review=4, judge_frames=24, judge_zoom=0, zoom_before=15.0, zoom_after=5.0,
                         event_pay=1.0, events_max=4, judge_every=0.0, own_pay=1)
     places = one.Places(tmp_path)
+    places.canon = ["castle grounds", "chain chomp enclosure", "barred gate"]
     th = one.Thinker(a, tmp_path, ring, lives, S2(), "a game", lambda i: 0, places)
     th.tbar.hist = [30.0]
     frames = np.zeros((n, 48, 64, 3), np.uint8)
@@ -888,6 +911,7 @@ def test_terra_files_its_advice_where_it_points_with_the_stick_still_and_names_t
     i, life, rows_at, codes, mile = th.advice[0]
     assert rows_at == [row["tk"][4], row["tk"][5]] and codes == [move_code([1, 4], True)] and mile == 0 and th.cur_mile == 0
     assert th.miles == {("B", "first stake pound"): 0} and "beside the stake" in places.pending and len(places.pending["beside the stake"]) >= 8
+    assert th.mile_places() == {1} and row["place"] == 1
 
 
 def test_terra_place_names_become_place_labels_of_the_rows_through_its_own_canonical_places(tmp_path):
@@ -977,18 +1001,68 @@ def test_sensed_health_drops_become_damage_labels_for_recorded_play():
     assert out[:, 0].tolist() == [0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 3]
 
 
-def test_frozen_play_without_terra_still_aims_at_the_milestone_terra_named_last():
+def test_milestone_goals_go_to_the_furthest_terra_named_step_this_body_can_reach():
     from couch.agent.one import Frontier
-    one = drv()
     fr = Frontier(cap=8)
     fr.n = 4
-    assert one.current_mile(None, fr) == -1
-    fr.mile[:4] = [-1, 0, 2, 2]
-    assert one.current_mile(None, fr) == 2
+    fr.prog[:4] = [1.0, 2.0, 7.0, 8.0]
+    fr.mile[:4] = [1, -1, 0, -1]
+    rng = np.random.default_rng(0)
+    far = np.bincount([fr.pick(rng, mile="any", share=1.0) for _ in range(400)], minlength=4)
+    assert far[1] == far[3] == 0 and far[2] > 0.9 * 400, far
+    near_castle = np.array([1.0, 1.0, 1e-3, 1e-3])
+    near = np.bincount([fr.pick(rng, w=near_castle, mile="any", share=1.0) for _ in range(400)], minlength=4)
+    assert near[1] == near[3] == 0 and near[0] > 0.7 * 400, near
+    assert {fr.pick(rng, mile=None, share=1.0) for _ in range(400)} == {0, 1, 2, 3}
+    fr.pl[:4] = [5, 9, -1, 9]
+    named = np.bincount([fr.pick(rng, mile="any", share=1.0, places={9}) for _ in range(400)], minlength=4)
+    assert named[3] > named[1] > 0 and named[3] + named[1] + named[0] + named[2] == 400 and named[3] > named[2]
+    e, x = torch.eye(4), np.zeros((1, 15, 20, 64), np.int8)
+    seen = Frontier(cap=4)
+    seen.see(e[[0]], x, np.array([1.0]), np.array([0]), 0, place=np.array([7]))
+    seen.see(e[[0]], x, np.array([1.0]), np.array([0]), 1, place=np.array([8]))
+    assert int(seen.pl[0]) == 8
 
-    class T:
-        cur_mile = 0
-    assert one.current_mile(T(), fr) == 0
+
+def test_imagined_progress_that_falls_costs_the_planner_more_than_standing_level():
+    from couch.agent.one import BINS, STICK
+
+    class Line:
+        def __init__(self):
+            self.d = 4
+
+        def pi(self, h):
+            lg = torch.full((h.shape[0], NA), -30.0)
+            lg[:, [0, 12, 24]] = 0.0
+            return lg
+
+        def dyn(self, h, ach):
+            s = ach[:, 0, :STICK].argmax(-1)
+            out = h.clone()
+            out[:, 0] += (s == 0).float() - (s == 24).float()
+            return out
+
+        dyn2 = dyn
+
+        def prog(self, h):
+            return h[:, :1]
+
+        def rew(self, h):
+            return torch.zeros(h.shape[0], BINS)
+
+        def dead(self, h):
+            return torch.full((h.shape[0], 1), -30.0)
+
+        def pain(self, h):
+            return torch.zeros(h.shape[0], 1)
+
+        def values(self, h, th):
+            return torch.zeros(h.shape[0], 2)
+
+    th = TwoHot()
+    with torch.no_grad():
+        _, tgt, _ = plan(Line(), th, torch.zeros(1, 4), n=96, k=3, pw=1.0, still=0.0, m=0.5, gen=torch.Generator().manual_seed(0))
+    assert float(tgt[0, 0]) > float(tgt[0, 12]) > float(tgt[0, 24]) * 1.5, tgt[0, [0, 12, 24]]
 
 
 def test_saves_land_whole_or_not_at_all(tmp_path):

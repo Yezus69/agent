@@ -288,7 +288,7 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
     idx = torch.arange(B * n, device=dev) % n
     half = (idx < n // 2)[:, None]
     calm = idx >= n - int(round(still * n))
-    s1, s2, d1, d2, gain = (torch.zeros(B * n, device=dev) for _ in range(5))
+    s1, s2, d1, d2, gain, last = (torch.zeros(B * n, device=dev) for _ in range(6))
     p0 = net.prog(hh).float()[:, 0] if pw and not by_goal else None
     lg0 = net.pi(h).float()
     disc, first, keep = 1.0, None, []
@@ -314,13 +314,15 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
             s1 = s1 + disc * (1 - d1) * (th.mean(net.rew(hh)) - cdmg * symexp(net.pain(hh).float()[:, 0]).clamp(min=0))
             s2 = s2 + disc * (1 - d2) * (th.mean(net.rew(h2)) - cdmg * symexp(net.pain(h2).float()[:, 0]).clamp(min=0))
             if p0 is not None:
-                gain = torch.maximum(gain, (1 - d1) * (net.prog(hh).float()[:, 0] - p0))
+                last = (1 - d1) * (net.prog(hh).float()[:, 0] - p0)
+                gain = torch.maximum(gain, last)
         if path:
             keep.append(hh.float())
         disc *= GAMMA ** CHUNK
     if not by_goal:
-        s1 = s1 + disc * (1 - d1) * net.values(hh, th).min(-1).values + pw * gain
-        s2 = s2 + disc * (1 - d2) * net.values(h2, th).min(-1).values + pw * gain
+        rise = 0.5 * gain + 0.5 * last
+        s1 = s1 + disc * (1 - d1) * net.values(hh, th).min(-1).values + pw * rise
+        s2 = s2 + disc * (1 - d2) * net.values(h2, th).min(-1).values + pw * rise
     score = torch.minimum(s1, s2).view(B, n)
     raw = score.std(-1)
     m = raw.median() if m is None else torch.as_tensor(float(m), device=dev)
@@ -573,22 +575,23 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
         l_ih = l_ih + (th.loss(net.rew(hh), rew_t[bb, tgt]) * jm2).sum() / jm2.sum().clamp(min=1.0)
         mk = m * full[bb, tgt]
         l_ih = l_ih + (F.binary_cross_entropy_with_logits(net.dead(hh).float()[:, 0], haz[bb, tgt], reduction="none") * mk).sum() / mk.sum().clamp(min=1.0)
-        l_ih = l_ih + ((net.pain(hh).float()[:, 0] - symlog(pain_t[bb, tgt])).pow(2) * m).sum() / ms
+        hx = hh.detach()
+        l_ih = l_ih + ((net.pain(hx).float()[:, 0] - symlog(pain_t[bb, tgt])).pow(2) * m).sum() / ms
         l_ih = l_ih + ((net.sense(hh).float() - sc[bb, tgt].float()).pow(2).mean(-1) * m).sum() / ms
-        pg = net.prog(hh).float()[:, 0]
+        pg = net.prog(hx).float()[:, 0]
         l_ih = l_ih + (F.huber_loss(pg, phi[bb, tgt].detach(), delta=2.0, reduction="none") * m).sum() / ms
         rk = rated[bb, tgt].float() * m
         if int(rk.sum()):
             l_ih = l_ih + (F.huber_loss(pg, torch.nan_to_num(rt)[bb, tgt] / 5.0, delta=2.0, reduction="none") * rk).sum() / rk.sum()
-        l_ih = l_ih + (kl_probs(probs(net.pi(ht).float()).detach(), net.pi(hh.detach()).float()) * m).sum() / ms
+        l_ih = l_ih + (kl_probs(probs(net.pi(ht).float()).detach(), net.pi(hx).float()) * m).sum() / ms
         if evl is not None:
             e_on = (evl[bb, tgt] >= 0).float() * m
             if int(e_on.sum()):
-                l_ih = l_ih + (F.binary_cross_entropy_with_logits(net.ev(hh).float()[:, 0], evl[bb, tgt].clamp(min=0), pos_weight=torch.tensor(5.0, device=dev), reduction="none") * e_on).sum() / e_on.sum()
+                l_ih = l_ih + (F.binary_cross_entropy_with_logits(net.ev(hx).float()[:, 0], evl[bb, tgt].clamp(min=0), pos_weight=torch.tensor(5.0, device=dev), reduction="none") * e_on).sum() / e_on.sum()
         if pl is not None:
             p_on = (pl[bb, tgt] >= 0) & (m > 0)
             if int(p_on.sum()):
-                l_ih = l_ih + F.cross_entropy(net.place(hh[p_on]).float(), pl[bb, tgt][p_on].clamp(0, NPLACE - 1))
+                l_ih = l_ih + F.cross_entropy(net.place(hx[p_on]).float(), pl[bb, tgt][p_on].clamp(0, NPLACE - 1))
         if eg is not None:
             oki = gok[bb, tgt].float()
             ce = F.cross_entropy(net.gout(hh, eg[bb]).float()[:, NA:], gbin(dt[bb, tgt] / CHUNK), reduction="none")
@@ -787,15 +790,18 @@ class Frontier:
         return (np.exp((r - 1.0) / self.q) * (1.0 + self.hits[:n]) / (2.0 + self.tries[:n]) / np.sqrt(1.0 + self.visits[:n])
                 * (1.0 + 4.0 * np.maximum(self.yld[:n], 0.0)) / np.sqrt(1.0 + self.ntry[:n] / 50.0))
 
-    def pick(self, rng, w=None, mile=-1, share=0.0, layer=None):
+    def pick(self, rng, w=None, mile=None, share=0.0, layer=None, places=()):
         if not self.n:
             return -1
         s = self.score() * (1.0 if w is None else np.asarray(w, np.float64)[:self.n])
         on = np.ones(self.n, bool) if layer is None else self.lay[:self.n] == int(layer)
         if not on.any():
             return -1
-        if mile >= 0 and share > 0 and rng.random() < share:
-            mm = on & (self.mile[:self.n] == mile)
+        if mile is not None and share > 0 and rng.random() < share:
+            named = (self.mile[:self.n] >= 0) if mile == "any" else (self.mile[:self.n] == int(mile))
+            if places:
+                named = named | np.isin(self.pl[:self.n], list(places))
+            mm = on & named
             if mm.any() and s[mm].sum() > 0:
                 p = np.where(mm, s, 0.0)
                 return int(rng.choice(self.n, p=p / p.sum()))
@@ -908,6 +914,8 @@ class Frontier:
                     if count:
                         self.visits[j] += 1
                         self.prog[j] = 0.9 * self.prog[j] + 0.1 * p
+                        if plc >= 0:
+                            self.pl[j] = plc
                     else:
                         self.prog[j] = 0.5 * self.prog[j] + 0.5 * p
                         if p > self.rt[j]:
