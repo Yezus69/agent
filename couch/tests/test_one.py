@@ -1620,3 +1620,51 @@ def test_a_proven_move_takes_most_of_practice_and_every_other_move_stays_possibl
     pc = move_code([1, 4], True) | TEMPO
     pr = move_prior([move_code([1, 4]), move_code([1, 1, 4])], [0.05, 0.05, 0.05], np.random.default_rng(0), proven=pc)
     assert pr[pc] > 0.6 and all(pr.get(c, 0) > 0 for c in BASIC) and abs(sum(pr.values()) - 1) < 1e-9
+
+
+def test_far_travel_weighs_the_way_to_the_goal_beside_the_critics_safety():
+    from couch.agent.one import BINS, NG, STICK
+
+    class Field:
+        def __init__(self):
+            self.d = 4
+
+        def pi(self, h):
+            lg = torch.full((h.shape[0], NA), -30.0)
+            lg[:, [0, 24]] = 0.0
+            return lg
+
+        def dyn(self, h, ach):
+            out = h.clone()
+            s = ach[:, 0, :STICK].argmax(-1)
+            out[:, 0] += (s == 0).float() - (s == 24).float()
+            return out
+
+        dyn2 = dyn
+
+        def gout(self, h, g):
+            lg = torch.zeros(h.shape[0], NA + NG)
+            lg[:, NA + 4] = 4.0 * h[:, 0]
+            lg[:, NA + NG - 1] = -4.0 * h[:, 0]
+            return lg
+
+        def prog(self, h):
+            return torch.zeros(h.shape[0], 1)
+
+        def rew(self, h):
+            return torch.zeros(h.shape[0], BINS)
+
+        def dead(self, h):
+            return torch.full((h.shape[0], 1), -30.0)
+
+        def pain(self, h):
+            return torch.zeros(h.shape[0], 1)
+
+        def values(self, h, th):
+            return (-0.01 * h[:, :1]).expand(-1, 2)
+
+    g = torch.zeros(1, 4)
+    with torch.no_grad():
+        _, safe, _ = plan(Field(), TwoHot(), torch.zeros(1, 4), n=96, k=3, still=0.0, m=0.05, goal=g, score_goal=False, gen=torch.Generator().manual_seed(0))
+        _, pull, _ = plan(Field(), TwoHot(), torch.zeros(1, 4), n=96, k=3, still=0.0, m=0.05, goal=g, score_goal=False, gen=torch.Generator().manual_seed(0), gw=3.0)
+    assert float(safe[0, 24]) > float(safe[0, 0]) and float(pull[0, 0]) > float(pull[0, 24])

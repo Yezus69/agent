@@ -1960,7 +1960,7 @@ def play(a):
                         pad_p, tgt, pst = plan(net, th, h[idx], n=a.cands, k=a.horizon, kappa=a.kappa, m=mgoal if by_goal else mrun,
                                                goal=gvec[idx] if how != "free" else None, score_goal=by_goal, gen=gen,
                                                force=None if F is None else torch.as_tensor(F, device=dev), pw=0.0 if by_goal else a.pw,
-                                               still=a.still if how in ("start", "cont") else a.still_travel, cdmg=a.cdmg, death=dvec)
+                                               still=a.still if how in ("start", "cont") else a.still_travel, cdmg=a.cdmg, death=dvec, gw=a.goal_pull if how == "far" else 0.0)
                     hp[grp], held[grp], kind[grp] = pad_p.cpu().numpy(), False, {"start": 3, "cont": 3, "back": 2, "far": 2, "free": 1}[how]
                     acc["still_pick"] += pst["still"] * len(ids)
                     if by_goal:
@@ -2255,6 +2255,7 @@ def play_args(argv):
     ap.add_argument("--densify", type=int, default=1, help="spread the resumed replay's Terra ratings over the rows between them, as new reviews do")
     ap.add_argument("--return-max", type=float, default=180.0, help="seconds allowed to reach a goal; then a new goal")
     ap.add_argument("--away-max", type=float, default=20.0, help="seconds a body may stay away from the spot it practises at; then a new goal")
+    ap.add_argument("--goal-pull", type=float, default=3.0, help="far travel adds this times the goal head's reach to the goal at the end of each imagined path to the critic's score")
     ap.add_argument("--far-close", type=float, default=0.3, help="returns travel by their own progress and value (which knows the moat) while the goal head gives the goal less than this chance of being within 3.3 s; a body whose view barely changes for 20 s gives up the goal")
     ap.add_argument("--front-cap", type=int, default=4096)
     ap.add_argument("--frontier-from", default="")
