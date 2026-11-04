@@ -2,7 +2,7 @@
 
 - **Distance to the bar:** 0 of 120 stars. One learned pound on the post in O9-trace2's 30 live minutes (14.6 course body-hours),
   none twice in a life. A star needs three in one life, then the grab behind the gate. Q4 [B1] closes 11-06.
-- **Nothing is running.** Codex meter about 6%; a 30-min trace costs about 1%.
+- **Nothing is running.** Codex meter about 6% (a 30-min trace costs about 1%).
 - **O9-trace2 (R378 PP), against R375:** pounds on the post 1 vs 0; Terra's 28 picks a median 231 u from the post (54% within
   300 u) - it chose Mario standing on or jumping above the stake; stake-top episodes 11 (8.8 s) vs 2 (4.9 s); Z in the air above
   the top 6 vs 1; in-course practice within 300 u 2.84% vs 0.89% (bar 4%); castle-grounds lives reaching the course 47.5% vs 39.7%.
@@ -71,8 +71,7 @@
 ## Record since 11-03 morning (details in lab/results.jsonl)
 
 - R367 NR (the 4-h run declined); R368 SP and R369 PP (v5 practice share 23.7% -> 47.6%, 0 pounds on the post); R370 SP (v6 traced);
-  R371 NR (O7-learn retired); R372 SP (v7's world model); R373-R375 PP (v7's three traces, above); R376 VN (O9-sense), R377 BR (O9-trace), R378 PP (O9-trace2), above.
-- Courses reset on death, so chains inside one visit (three pounds, three throws) must be done in one life.
+  R371 NR (O7-learn retired); R372 SP (v7's world model); R373-R375 PP (v7's three traces, above); R376 VN (O9-sense), R377 BR (O9-trace), R378 PP (O9-trace2), above. Courses reset on death: three pounds must come in one life.
 
 ## Repo and data
 
