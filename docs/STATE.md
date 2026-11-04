@@ -1,23 +1,22 @@
-# State (core, 2026-11-04 07:50): v8 landed the first pound on the Chain Chomp's post in four traces (R378); no long run yet
+# State (core, 2026-11-04 08:25): v8's first window passes all three checks (R379); no star, no pound twice in a life; no long run yet
 
-- **Distance to the bar:** 0 of 120 stars. One learned pound on the post in O9-trace2's 30 live minutes (14.6 course body-hours),
-  none twice in a life. A star needs three in one life, then the grab behind the gate. Q4 [B1] closes 11-06.
-- **Nothing is running.** Codex meter about 6% (a 30-min trace costs about 1%).
-- **O9-trace2 (R378 PP), against R375:** pounds on the post 1 vs 0; Terra's 28 picks a median 231 u from the post (54% within
-  300 u) - it chose Mario standing on or jumping above the stake; stake-top episodes 11 (8.8 s) vs 2 (4.9 s); Z in the air above
-  the top 6 vs 1; in-course practice within 300 u 2.84% vs 0.89% (bar 4%); castle-grounds lives reaching the course 47.5% vs 39.7%.
-  The pound (tick 32409, body 26, in the run's archive) was Terra's practice move "Z then A then Z, stick still": a crouch-slide, a
-  long jump from 307 u, Z above the post (top 973 -> 928); the Chomp then bit Mario off.
-- **Next blockers, measured on O9-trace2:**
-  - Practice near the stake: within 150 u of the post 73.5% of decisions were travel. Neither the goal head nor the frame embedding
-    can tell "beside the stake" from 500 u away (for Terra's spots: goal head within 3 s 10% at 0-150 u and at 300-600 u; frame
-    similarity over its bar 36% vs 36%); the progress sense is the only local gradient (8.3 within 150 u, 7.7 at 600-1,000, 7.3 at
-    1,000-1,500). A looser arrival would start practice 1,000 u away and teach the bandit that the move fails.
-  - Getting there alive: 326 of 480 deaths are 1,000-2,000 u from the post (Chomp bites, falls off the raised field); after a pound
-    the Chomp knocks Mario off, so a second pound needs a return between lunges.
-  - The moat: 39% of castle-grounds lives drown (stick forward under water dives).
-- **Odds of a first star in a 10-h run of v8 as it is: about 8% (5-15%).** Basis: about 1 pound per 15 course body-hours, so
-  about 17 in 10 h if flat; three in one life is rare today (bitten off after each); then the walk to the star.
+- **Distance to the bar:** 0 of 120 stars. 3 learned pounds on the Chain Chomp's post in two 30-min traces (R378 1, R379 2), each in a
+  different life; a star needs three in one life, then the grab behind the gate. Q4 [B1] closes 11-06. **Nothing is running.**
+- **R379 (O9-trace3, from O9-trace2's state):** pounds 2; in-course practice within 300 u of the post 4.91% (bar 4%; R378 2.84%,
+  R375 0.89%); Terra's frontier picks a median 280 u from the post (67% within 300 u); stake-top episodes 19 (12.1 s); Z in the air
+  above the top 12; course lives reaching 300 u 32.6%. Castle-grounds lives reaching the course 47.8% (drowned 38.2%), unchanged.
+- **The pounds** are Terra's practice moves at Terra's picked spot: "Z then A then Z, stick still" = crouch-slide, long jump from
+  about 300 u, Z above the post (R378: tick 32409 body 26; R379: ticks 13385 body 20, 29607 body 3, in each run's archive).
+- **Next blockers, measured:**
+  - Nothing senses the pound: Terra reviewed one of the two pound lives and named only "collected the red coin above the stake";
+    the other was never reviewed. So no pay, no event label, no credit; the pound rate can only stay flat. Fix: Terra looks closely
+    at practice at the frontier spot (review frames and a close-up placed on the practice stretches, not uniform over the life).
+  - Repetition: after a pound the Chomp bites Mario off; the lives went on 43 s and 73 s without a second pound. It needs the
+    pound sensed at once (event head trained on Terra's named pounds, then the bandit repeats the move that paid).
+  - The commute: the pick rotation spent picks on other stars' steps (elevator red coin, mountain) and never on the castle door.
+    Rotate only over the frontier star's own milestones.
+- **Odds of a first star in a 10-h run of v8 as it is: about 12% (8-20%).** Basis: about 1 pound per 7 course body-hours, about 40
+  in 10 h if flat; 0 of 3 pound lives made a second; the pound is never credited; the walk to the star is untested.
 
 ## What 11-04's session found under R373-R375 (O8-trace3's recorded play; telemetry for evaluation only)
 
@@ -33,13 +32,14 @@
 - R376 (O9-sense, offline, VN): spreading Terra's ratings over every row of its reviewed lives lifts the held-out sense only to -0.29
   (sampled ratings -0.26); Terra's own ceiling on those visits is -0.43, about 4 rating points over the last 2,000 u.
 
-## v8 (code is the source of truth: couch/agent/one.py, scripts/one.py; tests couch/tests/test_one.py 66 pass)
+## v8 (code is the source of truth: couch/agent/one.py, scripts/one.py; tests couch/tests/test_one.py 70 pass)
 
 - Terra's labels cover every row of a reviewed life (spread/densify; place names label the rows nearest each frame; close-ups label
   event negatives on every row); the resumed replay is densified at load.
-- Terra picks practice spots: every 4 min it compares up to 24 recent peak and advised moments of reviewed lives at the current
-  milestone and names the ones where the move must be made (Thinker.tournament/crown); the picks become the milestone's goals with 3x
-  practice (Frontier.pin, tgw, decaying by half per pick).
+- Terra picks practice spots: every 4 min it compares up to 24 recent best-rated moments of reviewed lives for one milestone (the
+  frontier one every other round) and names where the move must be made (Thinker.tournament/crown); picks become goals with 3x
+  practice and keep Terra's level (Frontier.pin, tgw, halved per newer pick of the same milestone); each body heads for the next
+  picked step by reach and progress gain; at the frontier spot practice starts once the sense reaches a typical life's peak.
 - Milestone places only from the current milestone; a place-name match alone is no longer arrival; practice proposes half its sticks
   from the goal-conditioned policy toward the spot; practice ends after a 2.0 rise of the sense since arriving (--moved).
 - Terra's rating wording: a frame with Mario right at the spot where the next step's move is made rates clearly above its area.
@@ -71,7 +71,7 @@
 ## Record since 11-03 morning (details in lab/results.jsonl)
 
 - R367 NR (the 4-h run declined); R368 SP and R369 PP (v5 practice share 23.7% -> 47.6%, 0 pounds on the post); R370 SP (v6 traced);
-  R371 NR (O7-learn retired); R372 SP (v7's world model); R373-R375 PP (v7's three traces, above); R376 VN (O9-sense), R377 BR (O9-trace), R378 PP (O9-trace2), above. Courses reset on death: three pounds must come in one life.
+  R371 NR (O7-learn retired); R372 SP (v7's world model); R373-R375 PP (v7's three traces, above); R376 VN (O9-sense), R377 BR (O9-trace), R378 PP (O9-trace2), R379 SP (O9-trace3), above. Courses reset on death: three pounds must come in one life.
 
 ## Repo and data
 
