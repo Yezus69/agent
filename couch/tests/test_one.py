@@ -860,17 +860,127 @@ def test_practice_scores_a_move_by_the_pay_its_own_rows_got_against_the_spots_ba
     assert all(fr.choose(0, {0: 0.5, 1: 0.5}, ring, rng, c=0.1) == 1 for _ in range(10))
 
 
-def test_a_body_arrives_only_at_its_goals_place_never_by_reaching_a_progress_level():
+def test_a_body_arrives_only_at_its_goal_never_by_a_coarse_place_name_alone():
     one = drv()
     goal, anchor = np.array([3, 3, 3, 3, -1, 3]), np.zeros(6, bool)
     cos, c1, c3 = np.array([0.99, 0.5, 0.5, 0.85, 0.99, 0.3]), np.array([0.0, 0.9, 0.0, 0.0, 0.9, 0.0]), np.array([0.0, 0.9, 0.0, 0.0, 0.9, 0.0])
     pm = np.array([False, False, False, True, False, True])
     arrive, near = one.arrived(goal, anchor, cos, c1, c3, pm, fine=0.97, wide=0.8)
-    assert arrive.tolist() == [True, True, False, True, False, True] and near.tolist() == [True, True, False, True, False, True]
-    goal, anchor, cos, c1, c3, pm = goal[:5], anchor[:5], cos[:5], c1[:5], c3[:5], pm[:5]
-    anchor = np.array([True, True, True, False, False])
-    _, near = one.arrived(goal, anchor, np.array([0.5, 0.85, 0.5, 0.5, 0.5]), np.zeros(5), np.array([0.0, 0.0, 0.6, 0.0, 0.0]), np.zeros(5, bool), 0.97, 0.8)
-    assert near.tolist() == [False, True, True, False, False]
+    assert arrive.tolist() == [True, True, False, True, False, False] and near.tolist() == [True, True, False, True, False, False]
+    anchor = np.array([True, True, True, False, False, True])
+    _, near = one.arrived(goal, anchor, np.array([0.5, 0.85, 0.5, 0.5, 0.5, 0.3]), np.zeros(6), np.array([0.0, 0.0, 0.6, 0.0, 0.0, 0.0]), pm, 0.97, 0.8)
+    assert near.tolist() == [False, True, True, False, False, False]
+
+
+def test_terra_ratings_spread_over_the_rows_between_them_inside_one_lit_stretch_of_one_life():
+    from couch.agent.one import spread
+    lit = np.ones(200, bool)
+    lit[150:160] = False
+    key = np.zeros(200, np.int64)
+    key[170:] = 1
+    pos, val = spread([10, 40, 100, 140, 165, 180], [10.0, 16.0, 40.0, 41.0, 50.0, 60.0], lit, key, gap=60, near=5, jump=12.0)
+    got = dict(zip(pos.tolist(), val.tolist()))
+    assert abs(got[25] - 13.0) < 1e-4 and abs(got[120] - 40.5) < 1e-4 and abs(got[145] - 42.8) < 1e-4
+    assert got[45] == 16.0 and 46 not in got and got[95] == 40.0 and 94 not in got
+    assert not any(150 <= p < 160 for p in got) and got[169] == 50.0 and 170 not in got and 174 not in got and got[175] == 60.0 and got[185] == 60.0 and 186 not in got
+    assert got[5] == 10.0 and 4 not in got and not {10, 40, 100, 140, 165, 180} & set(got)
+
+
+def test_a_resumed_replay_spreads_its_old_ratings_the_same_way_and_never_across_lives():
+    from couch.agent.one import densify
+    ring, _ = blank_ring(2, 120)
+    ring.lid[60:, 0] = 1
+    ring.rt[10, 0], ring.rt[30, 0], ring.rt[70, 0] = 20.0, 26.0, 50.0
+    assert densify(ring) > 50
+    rt = ring.rt[:, 0].astype(np.float32)
+    assert abs(rt[20] - 23.0) < 0.05 and rt[50] == 26.0 and np.isnan(rt[51:60]).all() and rt[60] == 50.0 and rt[95] == 50.0 and np.isnan(rt[96])
+    assert rt[0] == 20.0 and np.isnan(ring.rt[:, 1].astype(np.float32)).all()
+
+
+def test_terra_labels_every_row_of_a_reviewed_life_and_picks_where_the_next_move_is_made(tmp_path):
+    import json
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+    one = drv()
+    n = 2
+    ring, _ = blank_ring(n, 420, cap=n * 600)
+    lives = one.Lives(tmp_path, n)
+    (tmp_path / "rubrics").mkdir()
+    json.dump({"stars": [{"star": "Big Bob-omb", "milestones": [{"name": "climb", "looks": "a slope"}]},
+                         {"star": "Behind Chain Chomp's Gate", "milestones": [{"name": "Reach Chain Chomp", "looks": "a chomp"}, {"name": "First stake pound", "looks": "the stake sinks"}]}]},
+              open(tmp_path / "rubrics" / "stars0.json", "w"))
+    asks = []
+
+    class S2:
+        def ask(self, text, imgs, schema=None, key=None, scale=1):
+            f, k = Future(), str(key)
+            if k.startswith("places"):
+                f.set_result({"canon": ["castle grounds", "chain chomp enclosure", "barred gate", "beside the stake"], "map": [{"name": "beside the stake", "index": 3}]})
+            elif k.startswith("g"):
+                asks.append((k, len(imgs), text))
+                f.set_result({"best": [2, 1, 99]})
+            else:
+                frames = [{"n": j + 1, "place": "beside the stake", "progress": 40.0 + j} for j in range(96)]
+                f.set_result({"frames": frames, "buttons": ["A then Z"], "events": [{"n": 3, "what": "the stake sank"}] if k.startswith("z") else [], "star": "B",
+                              "milestone": "First stake pound", "at": [5, 6], "still": True, "place": 1})
+            return f
+
+    a = SimpleNamespace(seed=0, bar_need=1, bar_from="", judge_keep=1500.0, min_life=2.0, judge_review=4, judge_frames=24, judge_zoom=1, zoom_before=15.0, zoom_after=5.0,
+                        event_pay=1.0, events_max=4, judge_every=0.0, own_pay=1, goal_every=0.0, goal_k=24, goal_min=1, goal_pool=96)
+    places = one.Places(tmp_path)
+    places.canon = ["castle grounds", "chain chomp enclosure", "barred gate"]
+    th = one.Thinker(a, tmp_path, ring, lives, S2(), "a game", lambda i: 0, places)
+    th.tbar.hist = [30.0]
+    th.t_tour = 0.0
+    frames = np.zeros((n, 48, 64, 3), np.uint8)
+    for t in range(400):
+        th.tick(t, frames)
+        if t == 300:
+            lives.end(0, t, "death")
+    th.t_next = 0.0
+    for t in range(400, 406):
+        th.tick(t, frames)
+        th.step(t, 0)
+    rt = ring.rt[:, 0].astype(np.float32)
+    assert np.isfinite(rt[:301]).all() and np.isnan(rt[301:]).all() and np.isnan(ring.rt[:, 1].astype(np.float32)).all()
+    assert th.stats["filled_rows"] > 250 and (ring.pl[:298, 0] == 3).mean() > 0.95 and (ring.pl[:, 1] == -1).all()
+    zoom = next(json.loads(x) for x in open(tmp_path / "judge.jsonl") if json.loads(x)["kind"] == "zoom")
+    lo, hi = zoom["lo"], zoom["hi"]
+    ev = ring.ev[lo:hi + 1, 0]
+    assert (ev >= 0).all() and ev.sum() == 5 and (ev == 0).sum() == hi - lo + 1 - 5
+    assert th.mile_places() == {1} and th.mile_text[0][0] == "Behind Chain Chomp's Gate" and th.codes(0) == [one.move_code([1, 4], True)]
+    th.place_hist.append((7, 2))
+    assert th.mile_places() == {1}
+    assert asks and asks[0][1] >= 1 and "First stake pound" in asks[0][2]
+    goal_row = next(json.loads(x) for x in open(tmp_path / "judge.jsonl") if json.loads(x)["kind"] == "goal")
+    m_, won = th.goals_out[0]
+    cands = [c for c in th.cands if c["mile"] == 0]
+    assert m_ == 0 and goal_row["best"] == [2, 1] and len(won) == 2 and {w[1] for w in won} <= {c["row"] for c in cands}
+
+
+def test_terras_picked_moments_become_the_goals_of_their_milestone_and_survive_save_and_load(tmp_path):
+    from couch.agent.one import Frontier
+    fr = Frontier(cap=16)
+    e, x = torch.eye(8), np.zeros((1, 15, 20, 64), np.int8)
+    for k in range(4):
+        fr.see(e[[k]], x, np.array([float(k)]), np.array([0]), k)
+    fr.mile[1] = 0
+    j = fr.pin(e[5], x[0], 8.8, 0, 10, w=1.0, mile=0)
+    assert j == 4 and fr.tgw[4] == 1.0 and fr.mile[4] == 0 and abs(fr.prog[4] - 8.8) < 1e-5
+    assert fr.pin(e[5], x[0], 9.0, 0, 11, w=0.5, mile=0) == 4 and fr.tgw[4] == 1.0 and fr.n == 5
+    rng = np.random.default_rng(0)
+    assert {fr.pick(rng, mile=0, share=1.0) for _ in range(100)} == {4}
+    assert len({fr.pick(rng, mile=1, share=1.0) for _ in range(300)}) > 2
+    fr.save(tmp_path / "f.npz")
+    g = Frontier(cap=16)
+    g.load(tmp_path / "f.npz")
+    assert g.tgw[4] == 1.0 and g.mile[4] == 0 and g.mile[1] == 0
+    z = dict(np.load(tmp_path / "f.npz"))
+    z.pop("tgw")
+    np.savez(tmp_path / "old.npz", **z)
+    old = Frontier(cap=16)
+    old.load(tmp_path / "old.npz")
+    assert (old.mile[:old.n] == -1).all() and (old.tgw == 0).all()
 
 
 def test_terra_files_its_advice_where_it_points_with_the_stick_still_and_names_the_milestone(tmp_path):

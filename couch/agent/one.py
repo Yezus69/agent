@@ -740,6 +740,61 @@ class Pain:
         return lost, back
 
 
+def spread(pos, vals, lit, key, gap=120, near=25, jump=12.0):
+    p, v = np.asarray(pos, np.int64), np.asarray(vals, np.float32)
+    o = np.argsort(p, kind="stable")
+    p, v = p[o], v[o]
+    lit, key = np.asarray(lit, bool), np.asarray(key)
+    L = len(lit)
+    cut = np.r_[0, np.cumsum(key[1:] != key[:-1])]
+    out_p, out_v = [], []
+
+    def hold(a, lo, hi):
+        m = np.arange(max(lo, 0), min(hi, L - 1) + 1)
+        m = m[lit[m] & (cut[m] == cut[a]) & (m != a)]
+        out_p.append(m)
+        out_v.append(np.full(len(m), v[k_of[a]], np.float32))
+
+    k_of = {int(a): k for k, a in enumerate(p)}
+    for k, a in enumerate(p):
+        if not (0 <= a < L) or not lit[a]:
+            continue
+        prev = p[k - 1] if k > 0 else None
+        nxt = p[k + 1] if k + 1 < len(p) else None
+        if nxt is not None and 0 <= nxt < L and lit[nxt] and cut[nxt] == cut[a] and nxt - a <= gap and abs(float(v[k + 1] - v[k])) <= jump:
+            m = np.arange(a + 1, nxt)
+            m = m[lit[m]]
+            out_p.append(m)
+            out_v.append((v[k] + (v[k + 1] - v[k]) * (m - a) / (nxt - a)).astype(np.float32))
+        else:
+            hold(a, a + 1, min(a + near, (a + nxt) // 2 if nxt is not None else a + near))
+        linked = prev is not None and 0 <= prev < L and lit[prev] and cut[prev] == cut[a] and a - prev <= gap and abs(float(v[k] - v[k - 1])) <= jump
+        if not linked:
+            hold(a, max(a - near, (prev + a) // 2 + 1 if prev is not None else a - near), a - 1)
+    if not out_p:
+        return np.zeros(0, np.int64), np.zeros(0, np.float32)
+    return np.concatenate(out_p).astype(np.int64), np.concatenate(out_v).astype(np.float32)
+
+
+def densify(ring, by_seg=False):
+    n_fill = 0
+    lo = ring.lo()
+    rows = np.arange(lo, ring.t)
+    if not len(rows):
+        return 0
+    k = rows % ring.c
+    for b in range(ring.n):
+        rt = ring.rt[k, b].astype(np.float32)
+        on = np.flatnonzero(np.isfinite(rt))
+        if not len(on):
+            continue
+        key = ring.lid[k, b].astype(np.int64) * (1 << 20) + (ring.seg[k, b].astype(np.int64) if by_seg else 0)
+        pos, val = spread(on, rt[on], ring.lit[k, b], key)
+        ring.rt[k[pos], b] = val.astype(np.float16)
+        n_fill += len(pos)
+    return n_fill
+
+
 def keep(res, ring, lo, hi, i):
     lo, hi = max(int(lo), ring.lo()), min(int(hi), ring.t - 1)
     k = np.arange(lo, hi + 1) % ring.c
@@ -779,7 +834,7 @@ class Frontier:
         self.rt = np.full(cap, -np.inf, np.float32)
         self.star, self.lay, self.pl = np.zeros(cap, np.int16), np.zeros(cap, np.int16), np.full(cap, -1, np.int16)
         self.mile = np.full(cap, -1, np.int32)
-        self.yld = np.zeros(cap, np.float32)
+        self.yld, self.tgw = np.zeros(cap, np.float32), np.zeros(cap, np.float32)
         self.visits, self.tries, self.hits, self.born, self.ntry = (np.zeros(cap, np.int64) for _ in range(5))
         self.n, self.delta, self.wide, self.fine, self.e, self.ready = 0, 0.9, 0.8, 0.95, None, False
         self.att, self.kinds, self.moves, self.pmoves, self.mplaces = {}, {}, {}, {}, []
@@ -800,8 +855,12 @@ class Frontier:
         on = np.ones(self.n, bool) if layer is None else self.lay[:self.n] == int(layer)
         if not on.any():
             return -1
-        if mile is not None and share > 0 and rng.random() < share:
+        if mile is not None and (mile == "any" or int(mile) >= 0) and share > 0 and rng.random() < share:
             named = (self.mile[:self.n] >= 0) if mile == "any" else (self.mile[:self.n] == int(mile))
+            tg = on & named & (self.tgw[:self.n] > 0)
+            if tg.any() and (s * self.tgw[:self.n])[tg].sum() > 0:
+                p = np.where(tg, s * self.tgw[:self.n], 0.0)
+                return int(rng.choice(self.n, p=p / p.sum()))
             if places:
                 named = named | np.isin(self.pl[:self.n], list(places))
             mm = on & named
@@ -817,7 +876,7 @@ class Frontier:
         for c in self.kinds.pop(j, set()):
             self.att.pop((j, c), None)
         self.moves.pop(j, None)
-        self.mile[j], self.pl[j], self.yld[j], self.ntry[j], self.rt[j] = -1, -1, 0.0, 0, -np.inf
+        self.mile[j], self.pl[j], self.yld[j], self.ntry[j], self.rt[j], self.tgw[j] = -1, -1, 0.0, 0, -np.inf, 0.0
 
     def record(self, j, c, body, r0, r1, o, born, cap=256):
         if j < 0 or j >= self.n or int(self.born[j]) != int(born):
@@ -891,8 +950,31 @@ class Frontier:
         s = self.score()
         key = self.prog[:self.n]
         s[key >= np.quantile(key, 1.0 - self.q)] = np.inf
-        s[self.mile[:self.n] >= 0] = np.inf
+        s[(self.mile[:self.n] >= 0) | (self.tgw[:self.n] > 0)] = np.inf
         return int(np.argmin(s))
+
+    @torch.no_grad()
+    def pin(self, e, x, prog, star, t, layer=0, place=-1, w=1.0, mile=-1):
+        if self.e is None or self.e.shape[1] != e.shape[-1]:
+            self.e = torch.zeros(self.cap, e.shape[-1], device=e.device)
+        e = e.reshape(-1).float()
+        j = -1
+        if self.n:
+            s = self.e[:self.n] @ e
+            s = torch.where(torch.as_tensor(self.lay[:self.n] == int(layer), device=s.device), s, torch.full_like(s, -2.0))
+            k = int(s.argmax())
+            if float(s[k]) >= self.fine:
+                j = k
+        if j < 0:
+            j = self.n if self.n < self.cap else self.evict()
+            self.forget(j)
+            self.visits[j], self.tries[j], self.hits[j], self.born[j], self.ntry[j] = 0, 0, 0, t, 0
+            self.n = max(self.n, j + 1)
+        self.x[j], self.e[j], self.prog[j], self.rt[j], self.star[j], self.lay[j] = x, e, float(prog), float(prog), int(star), int(layer)
+        if place is not None and int(place) >= 0:
+            self.pl[j] = int(place)
+        self.tgw[j], self.mile[j] = max(float(self.tgw[j]), float(w)), int(mile)
+        return int(j)
 
     def tried(self, g):
         if self.tries[g] >= 16:
@@ -967,16 +1049,18 @@ class Frontier:
         far = -10 ** 12
         att = [[j, c, a[0], [(r[0], far, far, v) for r, v in zip(a[1], self.outcomes(ring, j, c))] if ring is not None else [(r[0], far, far, r[3]) for r in a[1]]]
                for (j, c), a in self.att.items()]
-        np.savez(path, x=self.x[:n], prog=self.prog[:n], rt=self.rt[:n], star=self.star[:n], lay=self.lay[:n], pl=self.pl[:n], mile=self.mile[:n], yld=self.yld[:n], visits=self.visits[:n],
+        np.savez(path, x=self.x[:n], prog=self.prog[:n], rt=self.rt[:n], star=self.star[:n], lay=self.lay[:n], pl=self.pl[:n], mile=self.mile[:n], yld=self.yld[:n], tgw=self.tgw[:n], visits=self.visits[:n],
                  tries=self.tries[:n], hits=self.hits[:n], born=self.born[:n], ntry=self.ntry[:n], delta=self.delta, wide=self.wide, fine=self.fine, att=json.dumps(att),
                  moves=json.dumps({str(j): m for j, m in self.moves.items()}), pmoves=json.dumps({str(p): m for p, m in self.pmoves.items()}), mplaces=json.dumps([int(p) for p in self.mplaces]))
 
     def load(self, path):
         with np.load(path) as z:
             n = min(len(z["prog"]), self.cap)
-            for k in ("x", "prog", "rt", "star", "lay", "pl", "mile", "yld", "visits", "tries", "hits", "born", "ntry"):
+            for k in ("x", "prog", "rt", "star", "lay", "pl", "mile", "yld", "tgw", "visits", "tries", "hits", "born", "ntry"):
                 if k in z.files:
                     getattr(self, k)[:n] = z[k][:n]
+            if "tgw" not in z.files:
+                self.mile[:n] = -1
             self.n, self.delta, self.ready = n, float(z["delta"]), True
             self.wide = float(z["wide"]) if "wide" in z.files else self.delta - 0.1
             self.fine = float(z["fine"]) if "fine" in z.files else min(0.99, self.delta + 0.05)

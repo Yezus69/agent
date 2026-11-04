@@ -15,7 +15,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import CHUNK, NA, NPLACE, NSC, STICK, Net, TwoHot, fetch, fit_state, kl_probs, move_code, pad32, policy, publish, train_loss, windows
+from couch.agent.one import CHUNK, NA, NPLACE, NSC, STICK, Net, TwoHot, densify, fetch, fit_state, kl_probs, move_code, pad32, policy, publish, spread, train_loss, windows
 
 SC_KEEP = [0, 1, 2, 3, 4, 5, 8, 9]
 CORE = Path("/home/yezus/agent/runs/core")
@@ -579,6 +579,19 @@ class Lives:
         self.start[i], self.paid[i], self.vpeak[i], self.claim[i], self.new[i], self.fires[i], self.peak[i] = t, 0.0, -1e9, 0.0, 0, 0, -1.0
 
 
+def label(ring, i, row, lo, hi, j):
+    if ring is None or not (ring.lo() <= row < ring.t):
+        return 0
+    rs = np.arange(max(int(lo), ring.lo()), min(int(hi), ring.t - 1) + 1)
+    k, r0 = rs % ring.c, row % ring.c
+    m = (ring.lit[k, i] == ring.lit[r0, i]) & (ring.lid[k, i] == ring.lid[r0, i])
+    ring.pl[k[m], i] = j
+    return int(m.sum())
+
+
+TOUR = {"type": "object", "properties": {"best": {"type": "array", "items": {"type": "integer"}}}, "required": ["best"], "additionalProperties": False}
+
+
 class Places:
     SCHEMA = {"type": "object", "properties": {"canon": {"type": "array", "items": {"type": "string"}}, "map": {"type": "array", "items": {"type": "object", "properties": {
               "name": {"type": "string"}, "index": {"type": "integer"}}, "required": ["name", "index"], "additionalProperties": False}}}, "required": ["canon", "map"], "additionalProperties": False}
@@ -595,23 +608,22 @@ class Places:
     def key(name):
         return " ".join(re.findall(r"[a-z0-9']+", str(name).lower()))
 
-    def add(self, i, row, name, ring):
+    def add(self, i, row, name, ring, lo=None, hi=None):
         k = self.key(name)
         if not k:
             return -1
         self.stats["named"] += 1
+        lo, hi = (row, row) if lo is None else (lo, hi)
         j = self.map.get(k)
         if j is None:
             rows = self.pending.setdefault(k, [])
             if len(rows) < 200:
-                rows.append((int(i), int(row)))
+                rows.append((int(i), int(row), int(lo), int(hi)))
             if len(self.pending) > 20000:
                 for q in sorted(self.pending, key=lambda q: len(self.pending[q]))[:5000]:
                     self.pending.pop(q)
             return -1
-        if ring is not None and ring.lo() <= row < ring.t:
-            ring.pl[row % ring.c, i] = j
-            self.stats["labelled"] += 1
+        self.stats["labelled"] += label(ring, i, row, lo, hi, j)
         return j
 
     def prompt(self, names, fixed=False):
@@ -632,10 +644,8 @@ class Places:
             k, j = self.key(m.get("name", "")), m.get("index")
             if k and isinstance(j, int) and 0 <= j < len(self.canon):
                 self.map[k] = j
-                for i, row in self.pending.pop(k, []):
-                    if ring is not None and ring.lo() <= row < ring.t:
-                        ring.pl[row % ring.c, i] = j
-                        self.stats["labelled"] += 1
+                for q in self.pending.pop(k, []):
+                    self.stats["labelled"] += label(ring, q[0], q[1], q[2] if len(q) > 2 else q[1], q[3] if len(q) > 3 else q[1], j)
                 n += 1
         self.stats["mapped"] += n
         self.save()
@@ -679,9 +689,11 @@ class Thinker:
             rows = [json.loads(x) for x in open(a.bar_from) if x.strip()]
             self.tbar.hist = [float(smooth3(r["progress"]).max()) for r in rows if r.get("kind") == "review" and len(r.get("progress") or []) >= 3][-64:]
         self.t_next = time.time() + 30.0
-        self.stats = {"rounds": 0, "asked": 0, "answered": 0, "relabelled": 0, "relabel_new": 0.0, "zoom_asked": 0, "zoomed": 0, "judged": 0, "rated_rows": 0}
+        self.stats = {"rounds": 0, "asked": 0, "answered": 0, "relabelled": 0, "relabel_new": 0.0, "zoom_asked": 0, "zoomed": 0, "judged": 0, "rated_rows": 0, "filled_rows": 0,
+                      "tours": 0, "tour_won": 0}
         self.combos, self.pays, self.res, self.vault, self.rated, self.advice, self.note = [], [], None, None, [], [], None
         self.paid_rows, self.mtry, self.miles, self.mile_hist, self.cur_mile, self.place_hist = {}, {}, {}, [], -1, []
+        self.cands, self.tour, self.t_tour, self.goals_out, self.mile_codes, self.mile_text = [], None, time.time() + 60.0, [], {}, {}
         mp = self.run / "milestones.json"
         if mp.exists():
             self.miles = {tuple(k.split("|", 1)): int(v) for k, v in json.load(open(mp)).items()}
@@ -714,7 +726,63 @@ class Thinker:
         return None
 
     def mile_places(self):
-        return set(self.place_hist)
+        return {q for m, q in self.place_hist if m == self.cur_mile}
+
+    def codes(self, m):
+        cnt = collections.Counter(c for cs in self.mile_codes.get(m, [])[-16:] for c in cs)
+        return [c for c, _ in cnt.most_common(4)]
+
+    def candidate(self, i, life, k, row, v, mile):
+        f = self.jpg.get(k)
+        if f is None or mile < 0:
+            return
+        self.cands = (self.cands + [{"body": int(i), "life": int(life), "tick": int(k), "row": int(row), "v": float(v), "mile": int(mile), "jpg": f[i].result()}])[-int(getattr(self.a, "goal_pool", 96)):]
+
+    def name_mile(self, mid, star, name, held):
+        rub = self.book(held) or []
+        j = ord(str(star or "?").strip().upper()[:1] or "?") - 65
+        if 0 <= j < len(rub):
+            looks = next((m.get("looks", "") for m in rub[j].get("milestones", []) if " ".join(str(m.get("name", "")).lower().split()) == " ".join(str(name).lower().split())), "")
+            self.mile_text[mid] = (rub[j].get("star", ""), str(name), looks)
+
+    def tournament(self):
+        import cv2
+        from couch.agent.judge import life_sheets
+        self.t_tour = time.time() + float(getattr(self.a, "goal_every", 240.0))
+        m = self.cur_mile
+        pool = [c for c in self.cands if c["mile"] == m]
+        if m < 0 or m not in self.mile_text or len(pool) < int(getattr(self.a, "goal_min", 6)):
+            return
+        seen, pick = set(), []
+        for c in reversed(pool):
+            if (c["body"], c["life"]) not in seen:
+                seen.add((c["body"], c["life"]))
+                pick.append(c)
+        pick += [c for c in reversed(pool) if all(c is not q for q in pick)]
+        pick = pick[:int(getattr(self.a, "goal_k", 24))]
+        star, name, looks = self.mile_text[m]
+        imgs = life_sheets([cv2.imdecode(c["jpg"], cv2.IMREAD_COLOR)[..., ::-1] for c in pick], [f"#{n + 1}" for n in range(len(pick))])
+        text = ("What the game's manual and its own screens tell a player:\n" + self.brief + "\n"
+                f"An agent learning to play this game from its own experience is going for the star \"{star}\". Its next milestone is \"{name}\"" + (f": {looks}" if looks else "") + "\n"
+                f"The images show {len(pick)} moments from the agent's own recent lives, each labelled with its number. Which of them show Mario closest to where he must be to "
+                "make the move this milestone needs - where a player would stand to make it? Judge by where Mario is next to the thing the move is made on or at, not by the "
+                "camera angle or by what happened before. Answer with JSON {\"best\": [<one to four moment numbers, best first>]}.")
+        key = f"g{self.stats['tours']:03d}"
+        if self.stats["tours"] < 2:
+            for s_, im in enumerate(imgs):
+                cv2.imwrite(str(self.run / "judge_sheets" / f"{key}_{s_}.jpg"), im[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 90])
+        self.tour = {"key": key, "mile": m, "pick": pick, "fut": self.s2.ask(text, imgs, schema=TOUR, key=key, scale=1)}
+        self.stats["tours"] += 1
+
+    def crown(self):
+        q, self.tour = self.tour, None
+        ans = q["fut"].result() or {}
+        best = list(dict.fromkeys(int(b) for b in ans.get("best") or [] if isinstance(b, (int, float)) and 1 <= int(b) <= len(q["pick"])))[:4]
+        won = [q["pick"][b - 1] for b in best]
+        if won:
+            self.goals_out.append((q["mile"], [(c["body"], c["row"], c["v"]) for c in won]))
+            self.stats["tour_won"] += len(won)
+        jsonl(self.run / "judge.jsonl", {"key": q["key"], "kind": "goal", "mile": q["mile"], "cands": [[c["body"], c["tick"], round(c["v"], 1)] for c in q["pick"]], "best": best})
 
     def milestone(self, star, name):
         key = (str(star or "").strip().upper()[:2], " ".join(str(name or "").lower().split()))
@@ -766,6 +834,10 @@ class Thinker:
         if not self.pending and time.time() >= self.t_next and not self.stats.get("capped"):
             self.reviews(off)
             self.t_next = time.time() + self.a.judge_every
+        if self.tour is not None and self.tour["fut"].done():
+            self.crown()
+        if self.tour is None and time.time() >= self.t_tour and not self.stats.get("capped"):
+            self.tournament()
         if self.places is not None:
             self.places.step(self.s2, self.ring)
 
@@ -827,20 +899,35 @@ class Thinker:
         self.stats["rounds"] += 1
         self.stats["asked"] += sent
 
-    def rate(self, i, rows, vals):
+    def rate(self, i, rows, vals, lo=None, hi=None):
         ring = self.ring
         for r_, v in zip(rows, vals):
             if ring.lo() <= r_ < ring.t:
                 ring.rt[r_ % ring.c, i] = np.float16(v)
                 self.stats["rated_rows"] += 1
         self.rated.append((int(i), [int(r) for r in rows], [float(v) for v in vals]))
+        if lo is None:
+            return
+        lo, hi = max(int(lo), ring.lo()), min(int(hi), ring.t - 1)
+        keep_ = [(int(r_) - lo, float(v)) for r_, v in zip(rows, vals) if lo <= r_ <= hi]
+        if hi <= lo or not keep_:
+            return
+        k = np.arange(lo, hi + 1) % ring.c
+        pos, val = spread([q[0] for q in keep_], [q[1] for q in keep_], ring.lit[k, i], ring.lid[k, i])
+        ring.rt[k[pos], i] = val.astype(np.float16)
+        self.stats["filled_rows"] += len(pos)
 
-    def name(self, i, p, ans):
+    def name(self, i, p, ans, near=25):
         if self.places is None:
             return
+        tk, off = p["ticks"], p["row_off"]
         for fr in ans.get("frames", []) or []:
-            if isinstance(fr, dict) and isinstance(fr.get("n"), (int, float)) and "place" in fr and 1 <= int(fr["n"]) <= len(p["ticks"]):
-                self.places.add(i, p["ticks"][int(fr["n"]) - 1] + p["row_off"], str(fr["place"]), self.ring)
+            if isinstance(fr, dict) and isinstance(fr.get("n"), (int, float)) and "place" in fr and 1 <= int(fr["n"]) <= len(tk):
+                n_ = int(fr["n"]) - 1
+                k = tk[n_]
+                lo = max(k - near, (tk[n_ - 1] + k) // 2 + 1) if n_ > 0 else k - near
+                hi = min(k + near, (k + tk[n_ + 1]) // 2) if n_ + 1 < len(tk) else k + near
+                self.places.add(i, k + off, str(fr["place"]), self.ring, lo + off, hi + off)
 
     def judged(self, i, lo, hi, total, rows, star=False, events=0):
         from couch.agent.one import keep
@@ -862,9 +949,13 @@ class Thinker:
             self.stats["kept"] = self.stats.get("kept", 0) + int(m > 0)
             self.stats["kept_rows"] = self.stats.get("kept_rows", 0) + m
 
-    def events(self, i, p, ans, wide):
+    def events(self, i, p, ans, wide, dense=False):
         ring, off = self.ring, p["row_off"]
         evs = sorted({int(e["n"]) for e in ans.get("events") or [] if isinstance(e, dict) and isinstance(e.get("n"), (int, float)) and 1 <= int(e["n"]) <= len(p["ticks"])})
+        if dense:
+            k = np.arange(max(int(p["lo"]), ring.lo()), min(int(p["hi"]), ring.t - 1) + 1) % ring.c
+            k = k[ring.lit[k, i] & (ring.ev[k, i] < 1)]
+            ring.ev[k, i] = 0
         for k in p["ticks"]:
             r_ = k + off
             if ring.lo() <= r_ < ring.t and ring.ev[r_ % ring.c, i] < 1:
@@ -898,10 +989,13 @@ class Thinker:
             self.name(i, p, ans)
             if p["kind"] == "zoom":
                 self.stats["zoomed"] += bool(got)
-                self.rate(i, [k + p["row_off"] for k, _ in ks], [v for _, v in ks])
+                self.rate(i, [k + p["row_off"] for k, _ in ks], [v for _, v in ks], p["lo"], p["hi"])
+                if ks:
+                    kp = int(np.argmax(smooth3([v for _, v in ks])))
+                    self.candidate(i, int(p["life"]), int(ks[kp][0]), int(ks[kp][0] + p["row_off"]), ks[kp][1], int(p.get("mile", -1)))
                 res = relabel(ring, i, p["lo"], p["hi"], [k + p["row_off"] for k, _ in ks], [v for _, v in ks], p["bar"]) if len(ks) >= 4 and not self.own else None
                 row["relabel"] = res
-                paid, named = self.events(i, p, ans, 2) if got else ([], [])
+                paid, named = self.events(i, p, ans, 2, dense=True) if got else ([], [])
                 row["events_paid"], row["events_named"] = paid, named
                 cnew, crows = p["coarse"]
                 if res:
@@ -910,6 +1004,7 @@ class Thinker:
                 jsonl(self.run / "judge.jsonl", row)
                 continue
             self.stats["answered"] += bool(got)
+            mile = -1
             if got:
                 still = bool(ans.get("still")) or says_still(ans.get("buttons", []))
                 self.combos.append(combo_masks(ans.get("buttons", []), BUTTONS[:NB]))
@@ -917,11 +1012,20 @@ class Thinker:
                 codes = sorted({move_code(m, still) for m in self.combos[-1]})
                 mile = self.milestone(ans.get("star"), ans.get("milestone"))
                 row["mile"] = mile
+                if mile >= 0:
+                    self.name_mile(mile, ans.get("star"), ans.get("milestone"), p["held"])
+                    if codes:
+                        self.mile_codes[mile] = (self.mile_codes.get(mile, []) + [codes])[-16:]
                 plc = ans.get("place")
                 if isinstance(plc, int) and self.places is not None and 0 <= plc < len(self.places.canon):
-                    self.place_hist = (self.place_hist + [plc])[-16:]
+                    self.place_hist = (self.place_hist + [(mile, plc)])[-32:]
                     row["place"] = plc
                 at = sorted({int(q) for q in ans.get("at") or [] if isinstance(q, (int, float)) and 1 <= int(q) <= len(p["ticks"])})[:4]
+                if ks:
+                    sm = smooth3([v for _, v in ks])
+                    kp = int(np.argmax(sm))
+                    for k, v in ({int(ks[kp][0]): float(ks[kp][1])} | {int(p["ticks"][q - 1]): got.get(q, float(ks[kp][1])) for q in at}).items():
+                        self.candidate(i, int(p["life"]), k, k + p["row_off"], v, mile)
                 if codes and ks:
                     rows_at = [int(p["ticks"][q - 1] + p["row_off"]) for q in at]
                     if not rows_at:
@@ -931,12 +1035,12 @@ class Thinker:
             span = self.lives.spans.get((i, int(p["life"])))
             if len(ks) >= 3 and span is not None:
                 vals = np.array([v for _, v in ks], float)
-                self.rate(i, [k + p["row_off"] for k, _ in ks], vals)
+                lo, hi = span[0] + p["row_off"], span[1] + p["row_off"] - 1
+                self.rate(i, [k + p["row_off"] for k, _ in ks], vals, lo, hi)
                 ev_paid, ev_named = self.events(i, p, ans, 3)
                 row["events_paid"], row["events_named"] = ev_paid, ev_named
                 bar = self.tbar.value()
                 self.tbar.add(vals)
-                lo, hi = span[0] + p["row_off"], span[1] + p["row_off"] - 1
                 if self.own and bar is not None:
                     sm = smooth3(vals)
                     res = {"old": 0.0, "new": round(max(0.0, float(sm.max()) - bar) / 5.0, 4), "writes": 0, "peak": round(float(sm.max()), 2), "bar": round(float(bar), 2),
@@ -950,7 +1054,7 @@ class Thinker:
                     self.stats["relabelled"] += 1
                     self.stats["relabel_new"] += res["new"]
                     if (res["peak"] >= bar or star or practised) and self.a.judge_zoom > 0:
-                        zooms.append((res["peak"] + (1e6 if star else 0.0) + (100.0 if practised else 0.0), p | {"star": star, "coarse": (res["new"], list(res["rows"]))}, ks, bar, lo, hi))
+                        zooms.append((res["peak"] + (1e6 if star else 0.0) + (100.0 if practised else 0.0), p | {"star": star, "coarse": (res["new"], list(res["rows"])), "mile": mile}, ks, bar, lo, hi))
                     else:
                         self.judged(i, lo, hi, res["new"], res["rows"], star=star, events=len(ev_named))
                 else:
@@ -980,7 +1084,7 @@ class Thinker:
         key = f"z{self.stats['rounds']:03d}_{self.stats['zoom_asked']:04d}_b{i}"
         text = game_zoom_events_prompt(self.brief, p["held"], len(zk), (zk[-1] - zk[0]) / 10, self.book(p["held"]), near(zk[0]), near(zk[-1]))
         self.pending.append({"key": key, "kind": "zoom", "body": i, "life": life, "born": born, "end": end, "ticks": zk, "row_off": p["row_off"], "bar": zbar,
-                             "lo": zk[0] + p["row_off"], "hi": zk[-1] + p["row_off"], "jlo": lo, "jhi": hi, "star": p["star"], "coarse": p["coarse"],
+                             "lo": zk[0] + p["row_off"], "hi": zk[-1] + p["row_off"], "jlo": lo, "jhi": hi, "star": p["star"], "coarse": p["coarse"], "mile": p.get("mile", -1),
                              "fut": self.s2.ask(text, imgs, schema=ZOOM_EVENTS, key=key, scale=1)})
         self.stats["zoom_asked"] += 1
 
@@ -1003,8 +1107,8 @@ def plan_mask(kind, n):
 
 
 def arrived(goal, anchor, cos, close1, close3, pmatch, fine, wide):
-    arrive = (goal >= 0) & ~anchor & ((cos >= fine) | (close1 >= 0.5) | pmatch)
-    near = (anchor | arrive) & ((cos >= wide) | (close3 >= 0.5) | pmatch | arrive)
+    arrive = (goal >= 0) & ~anchor & ((cos >= fine) | (close1 >= 0.5) | (pmatch & (cos >= wide)))
+    near = (anchor | arrive) & ((cos >= wide) | (close3 >= 0.5) | arrive)
     return arrive, near
 
 
@@ -1223,6 +1327,9 @@ def play(a):
                 r_.load(src / name)
                 if r_ is not ring:
                     r_.meta[2] = int(r_.seg.max()) + 1
+    if learn and a.densify:
+        filled = {name: densify(r_, by_seg=r_ is not ring) for r_, name in ((ring, "replay"), (reserve, "reserve"), (vault, "vault")) if r_ is not None}
+        print(json.dumps({"densified": filled}), flush=True)
     procs, dbuf = [], None
     if learn:
         arrays = ring.share()
@@ -1303,7 +1410,7 @@ def play(a):
     zero_acc = lambda: {"death": 0, "coin": 0, "star": 0, "pain": 0, "late": 0, "ticks": 0, "press": np.zeros(NB), "stick": np.zeros(STICK), "held": 0, "plans": 0, "spread": 0.0,
                         "best_gap": 0.0, "w_max": 0.0, "gain": 0.0, "unc": 0.0, "v": 0.0, "stuck": 0, "ignored": 0, "goals": 0, "mile_goals": 0, "reached": 0, "ret_timeout": 0,
                         "anchor_lost": 0, "ret_plans": 0, "far_plans": 0, "rated_in": 0, "att": 0, "att_end": 0, "att_hit": 0, "att_terra": 0, "att_good": 0, "att_still": 0,
-                        "att_gain": 0.0, "advised": 0, "own_up": 0.0, "ev_fires": 0, "adv_head": 0, "adv_rows": 0, "still_pick": 0.0}
+                        "att_gain": 0.0, "advised": 0, "own_up": 0.0, "ev_fires": 0, "adv_head": 0, "adv_rows": 0, "still_pick": 0.0, "tg_goals": 0, "pinned": 0, "moved": 0}
     acc = zero_acc()
 
     def layer(i):
@@ -1452,8 +1559,13 @@ def play(a):
             mile_places = thinker.mile_places() if thinker is not None else set(front.mplaces)
             if thinker is not None and mile_places:
                 front.mplaces = sorted(mile_places)
-            mult = np.where((goal >= 0) & np.isin(front.pl[np.clip(goal, 0, None)], list(mile_places)), a.mile_practise, 1.0)
-            done = np.asarray(first, bool) | late | gone | (anchor & ((prac >= 10 * a.practise * mult) | (t - t_anc >= 20 * a.practise * mult))) | ((goal < 0) & (t - t_goal >= 10 * a.practise))
+            cur_mile = thinker.cur_mile if thinker is not None else "any"
+            gi = np.clip(goal, 0, None)
+            named = (goal >= 0) & ((front.tgw[gi] > 0) | np.isin(front.pl[gi], list(mile_places)))
+            mult = np.where(named, a.mile_practise, 1.0)
+            moved = anchor & (goal >= 0) & (phis > front.prog[gi] + a.moved)
+            acc["moved"] += int(moved.sum())
+            done = np.asarray(first, bool) | late | gone | moved | (anchor & ((prac >= 10 * a.practise * mult) | (t - t_anc >= 20 * a.practise * mult))) | ((goal < 0) & (t - t_goal >= 10 * a.practise))
             for i in np.flatnonzero((done | (lost > 0)) & live):
                 finish(i, row, "hit" if lost[i] > 0 and not done[i] else "cut")
             for i in np.flatnonzero(done):
@@ -1462,13 +1574,14 @@ def play(a):
                     with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
                         r_ = reach(net.gout(h[i:i + 1].expand(front.n, -1), front.e[:front.n])[..., NA_:]).float().cpu().numpy()
                     w_ = front.gains(phis[i], r_ / max(float(r_.max()), 1e-9) + 1e-3)
-                g = front.pick(rng, w_, mile="any", share=a.mile_share, layer=lay_now[i], places=mile_places, rank=False) if mode[i] else -1
+                g = front.pick(rng, w_, mile=cur_mile, share=a.mile_share, layer=lay_now[i], places=mile_places, rank=False) if mode[i] else -1
                 goal[i], t_goal[i], prac[i], anchor[i] = g, t, 0, False
                 if g >= 0:
                     front.tried(g)
                     gx[i], gvec[i] = front.x[g], front.e[g]
                     acc["goals"] += 1
-                    acc["mile_goals"] += int(int(front.pl[g]) in mile_places)
+                    acc["mile_goals"] += int(front.tgw[g] > 0 or int(front.pl[g]) in mile_places)
+                    acc["tg_goals"] += int(front.tgw[g] > 0)
             at = anchor & near
             toward = (goal >= 0) & ~at
             hp, held, kind = prev_pad.copy(), np.ones(n, bool), np.zeros(n, np.uint8)
@@ -1513,7 +1626,7 @@ def play(a):
                             acc["att_terra"] += int(c in tm)
                             acc["att_still"] += int(c >= 512)
                             kinds_seen[c] = kinds_seen.get(c, 0) + 1
-                            if thinker is not None and 0 <= sp < front.n and int(front.pl[sp]) in mile_places:
+                            if thinker is not None and 0 <= sp < front.n and (front.tgw[sp] > 0 or int(front.pl[sp]) in mile_places):
                                 thinker.mtry[(int(i), int(lives.lid[i]))] = t
                     elif how == "cont":
                         F = np.zeros((len(ids) * a.cands, a.horizon, MOVE + 1), np.uint8)
@@ -1587,6 +1700,22 @@ def play(a):
                         rows_ = rows_[ring.lid[rows_ % ring.c, i] == ring.lid[rs, i]]
                         ring.adv[rows_ % ring.c, i] = (list(codes) + [-1] * 4)[:4]
                         acc["adv_rows"] += len(rows_)
+                while thinker.goals_out and front.ready:
+                    m_, won = thinker.goals_out.pop(0)
+                    front.tgw[:front.n] *= 0.5
+                    front.tgw[:front.n][front.tgw[:front.n] < 0.06] = 0.0
+                    codes = thinker.codes(m_)
+                    for rank, (i, r_, v) in enumerate(won):
+                        if not ring.lo() <= r_ < ring.t:
+                            continue
+                        rs = r_ % ring.c
+                        xs = np.ascontiguousarray(ring.x[rs, i])
+                        with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
+                            ee = norm(net.gemb(torch.as_tensor(xs[None], device=dev)).float(), dim=-1)
+                        j = front.pin(ee[0], xs, v / 5.0, int(round(float(ring.sc[rs, i, 5]) * 120)), t, layer=layer(i), place=int(ring.pl[rs, i]), w=1.0 / (1 + rank), mile=m_)
+                        if codes:
+                            front.advise(j, codes, mile=m_)
+                        acc["pinned"] += 1
             if archive is not None:
                 archive.add(t + off, frames, hp, lives_seen, first)
             if stuck.any():
@@ -1636,7 +1765,8 @@ def play(a):
                                  "ret_plans": acc["ret_plans"], "far_plans": acc["far_plans"], "rated_in": acc["rated_in"], "advised": acc["advised"], "attempts": acc["att"], "att_ended": acc["att_end"],
                                  "att_hit": acc["att_hit"], "att_good": acc["att_good"], "att_still": acc["att_still"], "att_terra": acc["att_terra"], "att_pay": round(acc["att_gain"] / max(acc["att_end"], 1), 4),
                                  "moves": {move_name(c): k for c, k in sorted(kinds_seen.items(), key=lambda kv: -kv[1])[:6]}, "spots_tried": len(front.kinds), "spots_advised": len(front.moves),
-                                 "mile_spots": int((front.mile[:front.n] >= 0).sum()), "adv_head": acc["adv_head"], "adv_rows": acc["adv_rows"],
+                                 "mile_spots": int((front.mile[:front.n] >= 0).sum()), "adv_head": acc["adv_head"], "adv_rows": acc["adv_rows"], "tg_spots": int((front.tgw[:front.n] > 0).sum()),
+                                 "tg_goals": acc["tg_goals"], "pinned": acc["pinned"], "moved": acc["moved"],
                                  "top_prog": round(float(front.prog[:front.n].max()), 3) if front.n else None}
                 if thinker is not None:
                     rowl["thinker"] = dict(thinker.stats) | {"s2": s2.stats(), "bar": thinker.tbar.value(), "queue": len(thinker.queue), "cur_mile": thinker.cur_mile, "mile_places": sorted(mile_places),
@@ -1756,7 +1886,13 @@ def play_args(argv):
     ap.add_argument("--adv-min", type=float, default=0.15, help="the advice head proposes a move at a spot without Terra's advice when it gives the move at least this probability")
     ap.add_argument("--practise", type=float, default=60.0, help="seconds of practice after reaching a frontier moment, then the next goal")
     ap.add_argument("--mile-practise", type=float, default=3.0, help="practice lasts this many times longer at a spot Terra named for the next milestone")
-    ap.add_argument("--mile-share", type=float, default=0.5, help="share of goals drawn from the spots Terra named for a milestone, by rank and reach")
+    ap.add_argument("--mile-share", type=float, default=0.5, help="share of goals drawn from the moments Terra picked for the current milestone (else the spots at its named place), by reach")
+    ap.add_argument("--goal-every", type=float, default=240.0, help="seconds between Terra's picks of the remembered moments closest to where the next milestone's move is made")
+    ap.add_argument("--goal-k", type=int, default=24, help="moments Terra compares in one pick")
+    ap.add_argument("--goal-min", type=int, default=6, help="moments needed before Terra picks")
+    ap.add_argument("--goal-pool", type=int, default=96, help="recent candidate moments kept: the peaks and advised frames of reviewed lives")
+    ap.add_argument("--moved", type=float, default=2.0, help="practice at a spot ends once the body's progress sense is this far above the spot's own level (the milestone moved on)")
+    ap.add_argument("--densify", type=int, default=1, help="spread the resumed replay's Terra ratings over the rows between them, as new reviews do")
     ap.add_argument("--return-max", type=float, default=180.0, help="seconds allowed to reach a goal; then a new goal")
     ap.add_argument("--away-max", type=float, default=20.0, help="seconds a body may stay away from the spot it practises at; then a new goal")
     ap.add_argument("--far-close", type=float, default=0.3, help="returns travel by progress while the goal head gives the goal less than this chance of being within 3.3 s")
