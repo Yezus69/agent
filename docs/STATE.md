@@ -1,11 +1,21 @@
-# State (core, 2026-11-04 15:15): R392 read - v9.10 flat at about one pound per 30 minutes; v10 imitates verified steps, tries moves at the frontier, restarts lost bodies; O10-trace13 (60 min) measuring
+# State (core, 2026-11-04 16:20): R394 - v10's learner learns its verified successes and made the first two-pound life; 3 of 4 pounds went unchecked; v10.1 fixes the check gate; O10-trace14 (60 min) measuring
 
-- **Distance to the bar:** 0 of 120 stars. Pounds on the Chain Chomp's post: 4 in 90 live minutes of v9.10 (1, 2, 1 per 30
-  minutes), none from its top, never two in one life. Q4 [B1] closes 11-06. Codex weekly meter 18% (9% this morning).
-- **Running:** O10-trace13 (v10, 60 live minutes from O10-trace12's state), launched 15:13, read about 16:30 by post_read.py,
-  check_read.py, window_read.py and the surgery, beside the surgery of its parent as the measure without the imitation term.
-- **Odds of a first star in a 10-h run as built: about 5-10%** (v10 unmeasured). A 10-h run only if O10-trace13 shows at least
-  5 pounds per 30 minutes, pounds from the post top and a two-pound life; then about 30-40%.
+- **Distance to the bar:** 0 of 120 stars. v10 (R394): 4 pounds in 60 live minutes (1, 3 per 30 minutes), the first life with
+  two pounds (body 10, twice from the post top with A+Z and the stick still, 1.2 s apart; the Chain Chomp knocked it off before
+  a third). Q4 [B1] closes 11-06. Codex weekly meter 24% used, about 4 points per running hour.
+- **Running:** O10-trace14 (v10.1, 60 live minutes from O10-trace13's state), launched 16:19, read about 17:30.
+- **Odds of a first star in a 10-h run as built: about 10-15%.** Basis: 2 pounds per 30 minutes, one two-pound life, the
+  imitation of verified steps works (+0.733 against -0.023 for random actions), but 3 of 4 pounds were never verified, so never
+  imitated. A 10-h run only if O10-trace14 shows at least 5 pounds in its second 30-minute window, most of them verified.
+
+## What R394 showed (O10-trace13, v10, 61 body-hours)
+
+- Course share 0.50 (R392 0.31); castle-grounds share 0.31-0.34 per window (R392 0.52-0.67), with 377 lost restarts.
+- 140 decisions on the post top (R392 45), 66% practice; 69 stake-top episodes in 60 minutes.
+- Checks: 4,442 clips for 30 checks a minute, 2,649 dropped; the smoothed progress sense lagged 1 s behind the landing, so the
+  double pound got no clip. v10.1 gates by the larger of the raw and smoothed sense at the 75th percentile, and reviews every
+  4 minutes instead of 2.
+- R393: Luna recognised none of 4 verified pounds in Terra's check sheets; Terra stays the checker.
 
 ## What R392 showed (O10-trace12, 99 body-hours; telemetry for evaluation only)
 
