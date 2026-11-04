@@ -977,6 +977,20 @@ def test_sensed_health_drops_become_damage_labels_for_recorded_play():
     assert out[:, 0].tolist() == [0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 3]
 
 
+def test_frozen_play_without_terra_still_aims_at_the_milestone_terra_named_last():
+    from couch.agent.one import Frontier
+    one = drv()
+    fr = Frontier(cap=8)
+    fr.n = 4
+    assert one.current_mile(None, fr) == -1
+    fr.mile[:4] = [-1, 0, 2, 2]
+    assert one.current_mile(None, fr) == 2
+
+    class T:
+        cur_mile = 0
+    assert one.current_mile(T(), fr) == 0
+
+
 def test_saves_land_whole_or_not_at_all(tmp_path):
     one = drv()
     ring, _ = blank_ring(1, 40)

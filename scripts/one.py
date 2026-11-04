@@ -979,6 +979,13 @@ def plan_mask(kind, n):
     return np.full(n, kind == "all")
 
 
+def current_mile(thinker, front):
+    if thinker is not None:
+        return thinker.cur_mile
+    named = front.mile[:front.n]
+    return int(named.max()) if front.n and (named >= 0).any() else -1
+
+
 def arrived(goal, anchor, cos, close1, close3, pmatch, fine, wide):
     arrive = (goal >= 0) & ~anchor & ((cos >= fine) | (close1 >= 0.5) | (pmatch & (cos >= wide)))
     near = (anchor | arrive) & ((cos >= wide) | (close3 >= 0.5) | pmatch | arrive)
@@ -1433,7 +1440,7 @@ def play(a):
                     with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
                         r_ = reach(net.gout(h[i:i + 1].expand(front.n, -1), front.e[:front.n])[..., NA_:]).float().cpu().numpy()
                     w_ = r_ / max(float(r_.max()), 1e-9) + 1e-3
-                g = front.pick(rng, w_, mile=thinker.cur_mile if thinker is not None else -1, share=a.mile_share, layer=lay_now[i]) if mode[i] else -1
+                g = front.pick(rng, w_, mile=current_mile(thinker, front), share=a.mile_share, layer=lay_now[i]) if mode[i] else -1
                 goal[i], t_goal[i], prac[i], anchor[i] = g, t, 0, False
                 if g >= 0:
                     front.tried(g)
