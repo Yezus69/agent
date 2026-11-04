@@ -849,7 +849,7 @@ class Frontier:
     def gains(self, now, reach, floor=0.05):
         return np.asarray(reach, np.float64)[:self.n] * (np.maximum(self.prog[:self.n] - float(now), 0.0) + floor)
 
-    def pick(self, rng, w=None, mile=None, share=0.0, layer=None, places=(), rank=True):
+    def pick(self, rng, w=None, mile=None, share=0.0, layer=None, places=(), rank=True, allow=None):
         if not self.n:
             return -1
         s = self.score(rank) * (1.0 if w is None else np.asarray(w, np.float64)[:self.n])
@@ -858,7 +858,7 @@ class Frontier:
             return -1
         if mile is not None and (mile == "any" or int(mile) >= 0) and share > 0 and rng.random() < share:
             named = (self.mile[:self.n] >= 0) if mile == "any" else (self.mile[:self.n] == int(mile))
-            tg = on & (self.tgw[:self.n] > 0)
+            tg = on & (self.tgw[:self.n] > 0) & (np.isin(self.mile[:self.n], list(allow)) if allow else True)
             if tg.any() and (s * self.tgw[:self.n])[tg].sum() > 0:
                 p = np.where(tg, s * self.tgw[:self.n], 0.0)
                 return int(rng.choice(self.n, p=p / p.sum()))
@@ -1139,11 +1139,12 @@ def schedules(c, n, k, rng, tail=3):
 def move_prior(terra, b, rng, k=10, n=64, floor=0.02, trust=0.8):
     pr = {}
     add = lambda c, v: pr.__setitem__(c, pr.get(c, 0.0) + v)
-    for c in terra:
+    rk = [1.0 / (1 + r) for r in range(len(terra))]
+    for c, wr in zip(terra, rk):
         vs = [c] if move_still(c) or not move_steps(c) else [c, c | STILLBIT]
         vs = vs + [v | TEMPO for v in vs] if len(move_steps(c)) > 1 else vs
         for v in vs:
-            add(v, trust / len(terra) / len(vs))
+            add(v, trust * wr / sum(rk) / len(vs))
     bits = rng.random((n, k, MOVE)) < np.asarray(b, np.float64)[:MOVE]
     for r in range(n):
         add(move_of(bits[r]), ((1.0 - trust) if terra else 1.0) / n)

@@ -80,6 +80,16 @@ out["pounds"] = {"ticks": pound_ticks, "lives_with_2": sum(v >= 2 for v in per_l
                  "per_life": sorted(per_life.values(), reverse=True)[:8]}
 level_share = {int(k): round(float((lv == k).mean()), 4) for k in np.unique(lv)}
 out["level_share"] = level_share
+W = int(float(sys.argv[2]) * 600) if len(sys.argv) > 2 else 36000
+win = []
+for a0 in range(0, T, W):
+    w = slice(a0, min(T, a0 + W))
+    cw = course[w]
+    win.append({"from_tick": a0, "course_bh": round(float(cw.sum() / 36000), 2), "course_share": round(float(cw.mean()), 3),
+                "within_300_pct_of_course": round(float(((dp[w] < 300) & cw).sum() / max(cw.sum(), 1) * 100), 3),
+                "pounds": int(sum(1 for t_, _ in pound_ticks if a0 <= t_ < a0 + W)), "stake_top_episodes": int(starts(top)[w].sum()),
+                "deaths": int(sum(1 for L in deaths if a0 <= L["end"] < a0 + W))})
+out["windows"] = win
 vis, visit_end = [], {"death_within_10s": 0, "left": 0}
 death_at = {(L["body"], L["end"]) for L in deaths}
 dend = {}

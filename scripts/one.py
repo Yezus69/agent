@@ -590,8 +590,9 @@ def label(ring, i, row, lo, hi, j):
 
 
 TOUR = {"type": "object", "properties": {"best": {"type": "array", "items": {"type": "integer"}}}, "required": ["best"], "additionalProperties": False}
-CHECK = {"type": "object", "properties": {"done": {"type": "boolean"}, "milestone": {"type": "string"}, "other": {"type": "boolean"}, "frame": {"type": "integer"}, "what": {"type": "string"}},
-         "required": ["done", "milestone", "other", "frame", "what"], "additionalProperties": False}
+CHECK = {"type": "object", "properties": {"frames": {"type": "array", "items": {"type": "object", "properties": {"n": {"type": "integer"}, "progress": {"type": "number"}},
+         "required": ["n", "progress"], "additionalProperties": False}}, "done": {"type": "boolean"}, "milestone": {"type": "string"}, "other": {"type": "boolean"},
+         "frame": {"type": "integer"}, "what": {"type": "string"}}, "required": ["frames", "done", "milestone", "other", "frame", "what"], "additionalProperties": False}
 
 
 def key_of(s):
@@ -783,7 +784,8 @@ class Thinker:
         cnt = collections.Counter(c["mile"] for c in self.cands if c["mile"] in self.mile_text)
         ok = [q for q, k in cnt.items() if k >= int(getattr(self.a, "goal_min", 6))]
         lvl = lambda q: float(np.median([c["v"] for c in self.cands if c["mile"] == q]))
-        rest = [q for q in ok if q != self.cur_mile and (self.cur_mile not in cnt or lvl(q) < 0.75 * lvl(self.cur_mile))]
+        mine = self.star_miles()
+        rest = [q for q in ok if q != self.cur_mile and (not mine or q in mine) and (self.cur_mile not in cnt or lvl(q) < 0.75 * lvl(self.cur_mile))]
         if self.cur_mile in ok and (self.last_tour != self.cur_mile or not rest):
             m = self.cur_mile
         elif rest:
@@ -845,6 +847,10 @@ class Thinker:
         j = ord(str(key[0])[:1].upper() or "?") - 65
         ms = rub[j].get("milestones", []) if 0 <= j < len(rub) else []
         return key, next((q for q, x in enumerate(ms) if key_of(x.get("name")) == key_of(key[1])), -1)
+
+    def star_miles(self):
+        st = self.rank(self.cur_mile)[0] if self.cur_mile >= 0 else None
+        return {v for k, v in self.miles.items() if st is not None and k[0] == st[0]}
 
     def vote(self, need=3):
         if not self.mile_hist:
@@ -923,7 +929,7 @@ class Thinker:
 
     def check_text(self, c):
         star, name, _ = self.mile_text[c["mile"]]
-        lad = self.ladder(c["mile"], c["held"])
+        lad, bar = self.ladder(c["mile"], c["held"]), self.tbar.value()
         return ("What the game's manual and its own screens tell a player:\n" + self.brief + "\n"
                 f"An agent learning to play this game from its own experience is going for the star \"{star}\". Its next milestones toward that star, starting with the one it works on now: "
                 + "; ".join(f"{j + 1}. {n}: {lk}" for j, (n, lk) in enumerate(lad)) + "\n"
@@ -932,8 +938,12 @@ class Thinker:
                 "Mario's move does to the world. Did this try complete one of those milestones - did the move do what the milestone needs, so that the world changed and stays changed? A move that "
                 "misses, lands beside the thing it should be made on, or is cut short does not count, and neither does only getting near. If it completed none of them, say as \"other\" whether it "
                 "completed a step toward some other star that changes the world and lasts - something pounded, pressed, broken, opened, freed, beaten, grabbed, thrown or collected that a star needs. "
-                "Answer with JSON {\"done\": <true or false>, \"milestone\": \"<the furthest of those milestones completed in these frames, named exactly as above, or empty>\", \"other\": <true or "
-                "false>, \"frame\": <the number of the first frame that shows the step completed, or 0>, \"what\": \"<a few words: what Mario did and what changed in the world>\"}.")
+                "Also rate every frame, as \"frames\", from 0 (the start of a life) to 100 (touching a new star) on the same scale as your reviews of whole lives" + (f" (lives that get this far "
+                f"usually peak near {bar:.0f})" if bar is not None else "") + ": a frame with Mario right where the move must be made, ready to make it, gets a clearly higher number than frames with "
+                "him only nearby, and a frame after the move did what the milestone needs gets a higher number still. Use one decimal place. Answer with JSON {\"frames\": [{\"n\": <frame number>, "
+                "\"progress\": <0-100>}, ...], \"done\": <true or false>, \"milestone\": \"<the furthest of those milestones completed in these frames, named exactly as above, or empty>\", "
+                "\"other\": <true or false>, \"frame\": <the number of the first frame that shows the step completed, or 0>, \"what\": \"<a few words: what Mario did and what changed in the "
+                "world>\"}, one frames entry per frame, in order.")
 
     def checks(self):
         import cv2
@@ -982,6 +992,12 @@ class Thinker:
         rows = rows[ring.lid[rows % ring.c, i] == life] if len(rows) else rows
         evr, full = self.ev_rows.setdefault((i, life), set()), self.paid_rows.setdefault((i, life), set())
         pay, rev, r_ = 0.0, 0, None
+        got = sorted((int(f["n"]), float(f["progress"])) for f in ans.get("frames") or [] if isinstance(f, dict) and isinstance(f.get("n"), (int, float))
+                     and isinstance(f.get("progress"), (int, float)) and 1 <= int(f["n"]) <= len(c["ticks"]))
+        ks = [(int(c["ticks"][n - 1] + off), v) for n, v in got if ring.lo() <= c["ticks"][n - 1] + off < ring.t and ring.lid[(c["ticks"][n - 1] + off) % ring.c, i] == life]
+        if len(ks) >= 3 and len(rows):
+            self.rate(i, [r for r, _ in ks], [v for _, v in ks], rows[0], rows[-1])
+            self.stats["check_rated"] = self.stats.get("check_rated", 0) + len(ks)
         if done:
             r_ = int(c["ticks"][fr - 1] + off)
             if ring.lo() <= r_ < ring.t and ring.lid[r_ % ring.c, i] == life:
@@ -1341,11 +1357,12 @@ def plan_mask(kind, n):
     return np.full(n, kind == "all")
 
 
-def arrived(goal, anchor, cos, close1, close3, pmatch, fine, wide, ahead=None, hold=None):
+def arrived(goal, anchor, cos, close1, close3, pmatch, fine, wide, ahead=None, hold=None, loose=None):
     vic = (cos >= wide) | (close3 >= 0.5)
     ahead = np.zeros(len(goal), bool) if ahead is None else np.asarray(ahead, bool)
     hold = np.ones(len(goal), bool) if hold is None else np.asarray(hold, bool)
-    arrive = (goal >= 0) & ~anchor & ((cos >= fine) | (close1 >= 0.5) | (pmatch & (cos >= wide)) | (ahead & vic))
+    loose = np.zeros(len(goal), bool) if loose is None else np.asarray(loose, bool)
+    arrive = (goal >= 0) & ~anchor & ((cos >= fine) | (close1 >= 0.5) | (pmatch & (cos >= wide)) | ((ahead | loose) & vic))
     near = (anchor | arrive) & (vic | arrive) & hold
     return arrive, near
 
@@ -1803,7 +1820,7 @@ def play(a):
             lvl = fpay.level()
             ahead = ftg & (phis >= lvl) if lvl is not None else np.zeros(n, bool)
             hold = ~ftg | (phis >= lvl - a.tg_margin) if lvl is not None else np.ones(n, bool)
-            arrive, near = arrived(goal, anchor, cos, close1, close3, pmatch, front.fine, front.wide, ahead, hold)
+            arrive, near = arrived(goal, anchor, cos, close1, close3, pmatch, front.fine, front.wide, ahead, hold, ftg & (cm >= 0))
             acc["arrive_ahead"] += int((arrive & ahead & ~((cos >= front.fine) | (close1 >= 0.5))).sum())
             np.add.at(front.hits, goal[arrive], 1)
             acc["reached"] += int(arrive.sum())
@@ -1827,6 +1844,7 @@ def play(a):
             done = np.asarray(first, bool) | late | gone | moved | wayp | (anchor & ((prac >= 10 * a.practise * mult) | (t - t_anc >= 20 * a.practise * mult))) | ((goal < 0) & (t - t_goal >= 10 * a.practise))
             for i in np.flatnonzero((done | (lost > 0)) & live):
                 finish(i, row, "hit" if lost[i] > 0 and not done[i] else "cut")
+            star_now = thinker.star_miles() if thinker is not None else set()
             for i in np.flatnonzero(done):
                 w_ = None
                 if mode[i] and front.n:
@@ -1835,7 +1853,7 @@ def play(a):
                     w_ = front.gains(phis[i], r_ / max(float(r_.max()), 1e-9) + 1e-3)
                     if wayp[i]:
                         w_[goal[i]] = 0.0
-                g = front.pick(rng, w_, mile=cur_mile, share=a.mile_share, layer=lay_now[i], places=mile_places, rank=False) if mode[i] else -1
+                g = front.pick(rng, w_, mile=cur_mile, share=a.mile_share, layer=lay_now[i], places=mile_places, rank=False, allow=star_now) if mode[i] else -1
                 goal[i], t_goal[i], prac[i], anchor[i] = g, t, 0, False
                 if g >= 0:
                     front.tried(g)
@@ -2175,7 +2193,7 @@ def play_args(argv):
     ap.add_argument("--adv-min", type=float, default=0.15, help="the advice head proposes a move at a spot without Terra's advice when it gives the move at least this probability")
     ap.add_argument("--practise", type=float, default=30.0, help="seconds of practice after reaching a frontier moment, then the next goal; a moment Terra picked for a step on the way is a waypoint, left on arrival")
     ap.add_argument("--mile-practise", type=float, default=3.0, help="practice lasts this many times longer at a spot Terra named for the next milestone")
-    ap.add_argument("--mile-share", type=float, default=0.8, help="share of goals drawn from the moments Terra picked for the current milestone (else the spots at its named place), by reach")
+    ap.add_argument("--mile-share", type=float, default=0.9, help="share of goals drawn from the moments Terra picked for the current milestone (else the spots at its named place), by reach")
     ap.add_argument("--goal-every", type=float, default=240.0, help="seconds between Terra's picks of the remembered moments closest to where the next milestone's move is made")
     ap.add_argument("--goal-k", type=int, default=24, help="moments Terra compares in one pick")
     ap.add_argument("--goal-min", type=int, default=6, help="moments needed before Terra picks")
@@ -2196,8 +2214,8 @@ def play_args(argv):
     ap.add_argument("--judge-zoom", type=int, default=3)
     ap.add_argument("--judge-workers", type=int, default=20)
     ap.add_argument("--check-pay", type=float, default=3.0, help="pay of a try that Terra's close-up check finds completed one of its next milestones toward the star")
-    ap.add_argument("--check-rate", type=float, default=24.0, help="close-up checks of tries at Terra's frontier spots per live minute at most")
-    ap.add_argument("--check-inflight", type=int, default=14)
+    ap.add_argument("--check-rate", type=float, default=60.0, help="close-up checks of tries at Terra's frontier spots per live minute at most")
+    ap.add_argument("--check-inflight", type=int, default=16)
     ap.add_argument("--check-frames", type=int, default=15, help="frames of a try shown at full resolution, 0.2 s apart, after one frame from before it")
     ap.add_argument("--judge-model", default="gpt-6.1-terra")
     ap.add_argument("--judge-effort", default="high")

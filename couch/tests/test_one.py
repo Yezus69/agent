@@ -1503,3 +1503,43 @@ def test_the_frontier_milestone_is_the_furthest_step_several_lives_work_on_even_
     for _ in range(2):
         th.milestone("B", "Second stake pound", 60.0)
     assert th.cur_mile == 3
+
+
+def test_terras_most_advised_move_gets_the_largest_share_of_practice():
+    from couch.agent.one import STILLBIT, TEMPO, move_code, move_prior
+    az, aaz = move_code([1, 4]), move_code([1, 1, 4])
+    pr = move_prior([az, aaz], [0.05, 0.05, 0.05], np.random.default_rng(0))
+    fam = lambda c: sum(pr.get(v, 0.0) for v in (c, c | STILLBIT, c | TEMPO, c | STILLBIT | TEMPO))
+    assert fam(az) > 1.8 * fam(aaz) and fam(az) + fam(aaz) > 0.6
+
+
+def test_terras_ratings_of_a_checked_try_label_and_fill_its_rows_inside_its_own_life(tmp_path):
+    one, ring, th = check_thinker(tmp_path)
+    th.anchor(0, 100, 0, 0.9)
+    th.step(150, 0)
+    c = th.cq.pop()
+    fr = [{"n": n + 1, "progress": 40.0 + n} for n in range(len(c["ticks"]))]
+    th.verdict(c, {"frames": fr, "done": False, "milestone": "", "other": False, "frame": 0, "what": "missed"})
+    t1, t2 = c["ticks"][1], c["ticks"][2]
+    assert abs(float(ring.rt[t1, 0]) - 41.0) < 0.1 and abs(float(ring.rt[t2, 0]) - 42.0) < 0.1 and np.isfinite(float(ring.rt[t1 + 1, 0]))
+    assert th.stats["check_rated"] == len(c["ticks"]) and th.rated[-1][0] == 0
+
+
+def test_goals_picked_for_terras_milestones_stay_with_the_star_it_works_on():
+    from couch.agent.one import Frontier
+    fr = Frontier(cap=16)
+    fr.n = 4
+    fr.tgw[:4], fr.mile[:4] = 1.0, [0, 2, 5, 6]
+    rng = np.random.default_rng(0)
+    got = {fr.pick(rng, mile=0, share=1.0, rank=False, allow={0, 2}) for _ in range(200)}
+    assert got == {0, 1}
+    assert {fr.pick(rng, mile=0, share=1.0, rank=False) for _ in range(200)} == {0, 1, 2, 3}
+
+
+def test_a_body_near_terras_spot_for_the_frontier_milestone_starts_practice_there_without_a_close_view_match():
+    one = drv()
+    z = lambda v: np.array(v, float)
+    goal, anchor = np.array([3, 3, 3]), np.zeros(3, bool)
+    cos, close1, close3 = z([0.82, 0.82, 0.5]), z([0.1, 0.1, 0.1]), z([0.2, 0.2, 0.2])
+    arrive, near = one.arrived(goal, anchor, cos, close1, close3, np.zeros(3, bool), 0.9, 0.8, None, None, np.array([True, False, True]))
+    assert arrive.tolist() == [True, False, False] and near.tolist() == [True, False, False]
