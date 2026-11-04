@@ -1481,3 +1481,25 @@ def test_a_resumed_thinker_knows_its_milestones_words_and_ladder_before_any_new_
     th = one.Thinker(a, tmp_path, ring, lives, None, "a game", lambda i: 0)
     assert th.cur_mile == 0 and th.mile_text[0] == ("Gate", "first pound", "it sinks")
     assert [n for n, _ in th.ladder(0, 0)] == ["First pound", "Second pound"]
+
+
+def test_the_frontier_milestone_is_the_furthest_step_several_lives_work_on_even_when_dying_lives_name_an_earlier_one(tmp_path):
+    import json
+    from types import SimpleNamespace
+    one = drv()
+    ring, _ = blank_ring(1, 40)
+    lives = one.Lives(tmp_path, 1)
+    (tmp_path / "rubrics").mkdir()
+    ms = [{"name": n, "looks": ""} for n in ("Enter Bob-omb Battlefield", "Start the course", "Reach Chain Chomp", "First stake pound", "Second stake pound")]
+    (tmp_path / "rubrics" / "stars0.json").write_text(json.dumps({"stars": [{"star": "Summit", "milestones": [{"name": "Enter the castle", "looks": ""}]}, {"star": "Gate", "milestones": ms}]}))
+    (tmp_path / "milestones.json").write_text(json.dumps({"B|first stake pound": 0, "A|enter the castle": 1, "B|enter bob-omb battlefield": 2, "B|second stake pound": 3}))
+    (tmp_path / "mile_hist.json").write_text(json.dumps([[2, 43.7], [0, 43.0], [2, 56.0], [2, 50.0], [0, 40.3], [2, 49.7], [0, 47.3], [0, 41.0], [2, 41.0], [0, 43.0], [0, 46.3], [0, 47.3], [0, 45.7], [2, 50.0], [0, 46.7], [2, 53.0], [2, 40.3], [2, 42.3], [2, 42.3], [0, 40.3], [2, 46.7], [0, 47.0], [2, 49.3], [1, 5.7]]))
+    a = SimpleNamespace(seed=0, bar_need=1, bar_from="", judge_keep=1500.0, min_life=2.0, judge_review=4, judge_frames=24, judge_zoom=0, zoom_before=15.0, zoom_after=5.0,
+                        event_pay=1.0, events_max=4, judge_every=0.0, own_pay=1)
+    th = one.Thinker(a, tmp_path, ring, lives, None, "a game", lambda i: 0)
+    assert th.cur_mile == 0
+    th.milestone("B", "Second stake pound", 60.0)
+    assert th.cur_mile == 0
+    for _ in range(2):
+        th.milestone("B", "Second stake pound", 60.0)
+    assert th.cur_mile == 3

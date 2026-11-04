@@ -836,11 +836,30 @@ class Thinker:
         self.cur_mile = self.vote()
         return mid
 
-    def vote(self):
-        w = collections.Counter()
+    def rank(self, m):
+        key = next((k for k, v in self.miles.items() if v == m), None)
+        p = self.run / "rubrics" / "stars0.json"
+        if key is None or not p.exists():
+            return key, -1
+        rub = self.notes.get(0) or json.load(open(p)).get("stars", [])
+        j = ord(str(key[0])[:1].upper() or "?") - 65
+        ms = rub[j].get("milestones", []) if 0 <= j < len(rub) else []
+        return key, next((q for q, x in enumerate(ms) if key_of(x.get("name")) == key_of(key[1])), -1)
+
+    def vote(self, need=3):
+        if not self.mile_hist:
+            return -1
+        star = collections.Counter()
         for m, q in self.mile_hist:
-            w[m] += (1.0 + q) ** 2
-        return max(w, key=w.get) if w else -1
+            star[(self.rank(m)[0] or ("?",))[0]] += (1.0 + q) ** 2
+        s = max(star, key=star.get)
+        cnt, wt = collections.Counter(), collections.Counter()
+        for m, q in self.mile_hist:
+            if (self.rank(m)[0] or ("?",))[0] == s:
+                cnt[m] += 1
+                wt[m] += (1.0 + q) ** 2
+        ok = [m for m, k in cnt.items() if k >= need] or list(cnt)
+        return max(ok, key=lambda m: (self.rank(m)[1], wt[m]))
 
     @staticmethod
     def enc(f):
