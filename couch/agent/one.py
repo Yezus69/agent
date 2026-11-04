@@ -857,7 +857,7 @@ class Frontier:
             return -1
         if mile is not None and (mile == "any" or int(mile) >= 0) and share > 0 and rng.random() < share:
             named = (self.mile[:self.n] >= 0) if mile == "any" else (self.mile[:self.n] == int(mile))
-            tg = on & named & (self.tgw[:self.n] > 0)
+            tg = on & (self.tgw[:self.n] > 0)
             if tg.any() and (s * self.tgw[:self.n])[tg].sum() > 0:
                 p = np.where(tg, s * self.tgw[:self.n], 0.0)
                 return int(rng.choice(self.n, p=p / p.sum()))
@@ -996,7 +996,9 @@ class Frontier:
                 s = torch.where(torch.as_tensor(self.lay[:self.n] == lay[i], device=s.device), s, torch.full_like(s, -2.0))
                 j = int(s.argmax())
                 if float(s[j]) >= self.delta:
-                    if count:
+                    if self.tgw[j] > 0:
+                        self.visits[j] += int(count)
+                    elif count:
                         self.visits[j] += 1
                         self.prog[j] = 0.9 * self.prog[j] + 0.1 * p
                         if plc >= 0:

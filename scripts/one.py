@@ -694,6 +694,7 @@ class Thinker:
         self.combos, self.pays, self.res, self.vault, self.rated, self.advice, self.note = [], [], None, None, [], [], None
         self.paid_rows, self.mtry, self.miles, self.mile_hist, self.cur_mile, self.place_hist = {}, {}, {}, [], -1, []
         self.cands, self.tour, self.t_tour, self.goals_out, self.mile_codes, self.mile_text = [], None, time.time() + 60.0, [], {}, {}
+        self.last_tour, self.tour_t = -1, {}
         mp = self.run / "milestones.json"
         if mp.exists():
             self.miles = {tuple(k.split("|", 1)): int(v) for k, v in json.load(open(mp)).items()}
@@ -749,10 +750,17 @@ class Thinker:
         import cv2
         from couch.agent.judge import life_sheets
         self.t_tour = time.time() + float(getattr(self.a, "goal_every", 240.0))
-        m = self.cur_mile
-        pool = sorted((c for c in self.cands if c["mile"] == m), key=lambda c: -c["v"])
-        if m < 0 or m not in self.mile_text or len(pool) < int(getattr(self.a, "goal_min", 6)):
+        cnt = collections.Counter(c["mile"] for c in self.cands if c["mile"] in self.mile_text)
+        ok = [q for q, k in cnt.items() if k >= int(getattr(self.a, "goal_min", 6))]
+        rest = [q for q in ok if q != self.cur_mile]
+        if self.cur_mile in ok and (self.last_tour != self.cur_mile or not rest):
+            m = self.cur_mile
+        elif rest:
+            m = min(rest, key=lambda q: self.tour_t.get(q, 0.0))
+        else:
             return
+        self.last_tour, self.tour_t[m] = m, time.time()
+        pool = sorted((c for c in self.cands if c["mile"] == m), key=lambda c: -c["v"])
         seen, pick = set(), []
         for c in pool:
             if (c["body"], c["life"]) not in seen:
@@ -1109,9 +1117,12 @@ def plan_mask(kind, n):
     return np.full(n, kind == "all")
 
 
-def arrived(goal, anchor, cos, close1, close3, pmatch, fine, wide):
-    arrive = (goal >= 0) & ~anchor & ((cos >= fine) | (close1 >= 0.5) | (pmatch & (cos >= wide)))
-    near = (anchor | arrive) & ((cos >= wide) | (close3 >= 0.5) | arrive)
+def arrived(goal, anchor, cos, close1, close3, pmatch, fine, wide, ahead=None, hold=None):
+    vic = (cos >= wide) | (close3 >= 0.5)
+    ahead = np.zeros(len(goal), bool) if ahead is None else np.asarray(ahead, bool)
+    hold = np.ones(len(goal), bool) if hold is None else np.asarray(hold, bool)
+    arrive = (goal >= 0) & ~anchor & ((cos >= fine) | (close1 >= 0.5) | (pmatch & (cos >= wide)) | (ahead & vic))
+    near = (anchor | arrive) & (vic | arrive) & hold
     return arrive, near
 
 
@@ -1413,7 +1424,7 @@ def play(a):
     zero_acc = lambda: {"death": 0, "coin": 0, "star": 0, "pain": 0, "late": 0, "ticks": 0, "press": np.zeros(NB), "stick": np.zeros(STICK), "held": 0, "plans": 0, "spread": 0.0,
                         "best_gap": 0.0, "w_max": 0.0, "gain": 0.0, "unc": 0.0, "v": 0.0, "stuck": 0, "ignored": 0, "goals": 0, "mile_goals": 0, "reached": 0, "ret_timeout": 0,
                         "anchor_lost": 0, "ret_plans": 0, "far_plans": 0, "rated_in": 0, "att": 0, "att_end": 0, "att_hit": 0, "att_terra": 0, "att_good": 0, "att_still": 0,
-                        "att_gain": 0.0, "advised": 0, "own_up": 0.0, "ev_fires": 0, "adv_head": 0, "adv_rows": 0, "still_pick": 0.0, "tg_goals": 0, "pinned": 0, "moved": 0}
+                        "att_gain": 0.0, "advised": 0, "own_up": 0.0, "ev_fires": 0, "adv_head": 0, "adv_rows": 0, "still_pick": 0.0, "tg_goals": 0, "pinned": 0, "moved": 0, "arrive_ahead": 0}
     acc = zero_acc()
 
     def layer(i):
@@ -1547,9 +1558,16 @@ def play(a):
             live = a_code >= 0
             close3, close1 = gp[:, :7].sum(-1).cpu().numpy(), gp[:, :2].sum(-1).cpu().numpy()
             cos = (e_now * gvec).sum(-1).cpu().numpy()
-            gpl = np.where(goal >= 0, front.pl[np.clip(goal, 0, None)], -1)
+            gi = np.clip(goal, 0, None)
+            gpl = np.where(goal >= 0, front.pl[gi], -1)
             pmatch = (gpl >= 0) & (place_now == gpl)
-            arrive, near = arrived(goal, anchor, cos, close1, close3, pmatch, front.fine, front.wide)
+            cm = thinker.cur_mile if thinker is not None else -1
+            ftg = (goal >= 0) & (front.tgw[gi] > 0) & ((front.mile[gi] == cm) if cm >= 0 else True)
+            lvl = fpay.level()
+            ahead = ftg & (phis >= lvl) if lvl is not None else np.zeros(n, bool)
+            hold = ~ftg | (phis >= lvl - a.tg_margin) if lvl is not None else np.ones(n, bool)
+            arrive, near = arrived(goal, anchor, cos, close1, close3, pmatch, front.fine, front.wide, ahead, hold)
+            acc["arrive_ahead"] += int((arrive & ahead & ~((cos >= front.fine) | (close1 >= 0.5))).sum())
             np.add.at(front.hits, goal[arrive], 1)
             acc["reached"] += int(arrive.sum())
             anchor[arrive], t_anc[arrive], t_near[arrive], p_anc[arrive] = True, t, t, phis[arrive]
@@ -1563,7 +1581,6 @@ def play(a):
             if thinker is not None and mile_places:
                 front.mplaces = sorted(mile_places)
             cur_mile = thinker.cur_mile if thinker is not None else "any"
-            gi = np.clip(goal, 0, None)
             named = (goal >= 0) & ((front.tgw[gi] > 0) | np.isin(front.pl[gi], list(mile_places)))
             mult = np.where(named, a.mile_practise, 1.0)
             moved = anchor & (goal >= 0) & (phis > p_anc + a.moved)
@@ -1705,8 +1722,9 @@ def play(a):
                         acc["adv_rows"] += len(rows_)
                 while thinker.goals_out and front.ready:
                     m_, won = thinker.goals_out.pop(0)
-                    front.tgw[:front.n] *= 0.5
-                    front.tgw[:front.n][front.tgw[:front.n] < 0.06] = 0.0
+                    same = front.mile[:front.n] == m_
+                    front.tgw[:front.n][same] *= 0.5
+                    front.tgw[:front.n][same & (front.tgw[:front.n] < 0.06)] = 0.0
                     codes = thinker.codes(m_)
                     for rank, (i, r_, v) in enumerate(won):
                         if not ring.lo() <= r_ < ring.t:
@@ -1769,7 +1787,8 @@ def play(a):
                                  "att_hit": acc["att_hit"], "att_good": acc["att_good"], "att_still": acc["att_still"], "att_terra": acc["att_terra"], "att_pay": round(acc["att_gain"] / max(acc["att_end"], 1), 4),
                                  "moves": {move_name(c): k for c, k in sorted(kinds_seen.items(), key=lambda kv: -kv[1])[:6]}, "spots_tried": len(front.kinds), "spots_advised": len(front.moves),
                                  "mile_spots": int((front.mile[:front.n] >= 0).sum()), "adv_head": acc["adv_head"], "adv_rows": acc["adv_rows"], "tg_spots": int((front.tgw[:front.n] > 0).sum()),
-                                 "tg_goals": acc["tg_goals"], "pinned": acc["pinned"], "moved": acc["moved"],
+                                 "tg_goals": acc["tg_goals"], "pinned": acc["pinned"], "moved": acc["moved"], "arrive_ahead": acc["arrive_ahead"],
+                                 "tg_by_mile": {int(q): int(((front.tgw[:front.n] > 0) & (front.mile[:front.n] == q)).sum()) for q in set(front.mile[:front.n][front.tgw[:front.n] > 0].tolist())},
                                  "top_prog": round(float(front.prog[:front.n].max()), 3) if front.n else None}
                 if thinker is not None:
                     rowl["thinker"] = dict(thinker.stats) | {"s2": s2.stats(), "bar": thinker.tbar.value(), "queue": len(thinker.queue), "cur_mile": thinker.cur_mile, "mile_places": sorted(mile_places),
@@ -1894,6 +1913,7 @@ def play_args(argv):
     ap.add_argument("--goal-k", type=int, default=24, help="moments Terra compares in one pick")
     ap.add_argument("--goal-min", type=int, default=6, help="moments needed before Terra picks")
     ap.add_argument("--goal-pool", type=int, default=96, help="recent candidate moments kept: the peaks and advised frames of reviewed lives")
+    ap.add_argument("--tg-margin", type=float, default=0.5, help="practice at Terra's spot for the frontier milestone continues while the body's progress sense stays within this of the level a typical life reaches")
     ap.add_argument("--moved", type=float, default=2.0, help="practice at a spot ends once the body's progress sense has risen this far since it arrived there (the milestone moved on)")
     ap.add_argument("--densify", type=int, default=1, help="spread the resumed replay's Terra ratings over the rows between them, as new reviews do")
     ap.add_argument("--return-max", type=float, default=180.0, help="seconds allowed to reach a goal; then a new goal")

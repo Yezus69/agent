@@ -970,7 +970,7 @@ def test_terras_picked_moments_become_the_goals_of_their_milestone_and_survive_s
     assert fr.pin(e[5], x[0], 9.0, 0, 11, w=0.5, mile=0) == 4 and fr.tgw[4] == 1.0 and fr.n == 5
     rng = np.random.default_rng(0)
     assert {fr.pick(rng, mile=0, share=1.0) for _ in range(100)} == {4}
-    assert len({fr.pick(rng, mile=1, share=1.0) for _ in range(300)}) > 2
+    assert len({fr.pick(rng, mile=0, share=0.0) for _ in range(300)}) > 2
     fr.save(tmp_path / "f.npz")
     g = Frontier(cap=16)
     g.load(tmp_path / "f.npz")
@@ -1222,3 +1222,58 @@ def test_the_current_milestone_is_the_one_the_furthest_lives_work_on_not_the_mos
     for _ in range(24):
         th.milestone("A", "Enter the castle", 5.0)
     assert th.cur_mile == th.miles[("A", "enter the castle")]
+
+
+def test_each_body_heads_for_the_next_step_terra_picked_and_terras_picks_keep_their_level():
+    from couch.agent.one import Frontier
+    fr = Frontier(cap=16)
+    e, x = torch.eye(8), np.zeros((1, 15, 20, 64), np.int8)
+    for k in range(3):
+        fr.see(e[[k]], x, np.array([float(k)]), np.array([0]), k)
+    door = fr.pin(e[5], x[0], 1.5, 0, 10, w=1.0, mile=1)
+    stake = fr.pin(e[6], x[0], 10.0, 0, 11, w=1.0, mile=0)
+    rng = np.random.default_rng(0)
+    on_grounds = np.bincount([fr.pick(rng, fr.gains(0.3, np.r_[np.full(3, 0.5), 1.0, 0.01]), mile=0, share=1.0, rank=False) for _ in range(400)], minlength=5)
+    in_course = np.bincount([fr.pick(rng, fr.gains(7.5, np.r_[np.full(3, 0.5), 0.001, 1.0]), mile=0, share=1.0, rank=False) for _ in range(400)], minlength=5)
+    assert on_grounds[door] > 0.85 * 400 and in_course[stake] > 0.95 * 400, (on_grounds, in_course)
+    fr.see(e[[6]], x, np.array([3.0]), np.array([0]), 12)
+    fr.see(e[[6]], x + 1, np.array([30.0]), np.array([0]), 13, count=False)
+    assert abs(fr.prog[stake] - 10.0) < 1e-5 and fr.visits[stake] == 1 and (fr.x[stake] == 0).all()
+
+
+def test_terra_picks_the_frontier_milestone_every_other_round_and_the_steps_on_the_way_between(tmp_path):
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+    one = drv()
+    ring, _ = blank_ring(1, 40)
+    asked = []
+
+    class S2:
+        def ask(self, text, imgs, schema=None, key=None, scale=1):
+            asked.append(text)
+            f = Future()
+            f.set_result({"best": [1]})
+            return f
+
+    th = one.Thinker(SimpleNamespace(seed=0, bar_need=1, bar_from="", judge_keep=1500.0, goal_every=0.0, goal_min=1, goal_k=24, goal_pool=96), tmp_path, ring, one.Lives(tmp_path, 1),
+                     S2(), "a game", lambda i: 0)
+    jpg = one.Thinker.enc(np.zeros((48, 64, 3), np.uint8))
+    th.cands = [{"body": 0, "life": k, "tick": 3 * k, "row": 3 * k, "v": 10.0 + k, "mile": m, "jpg": jpg} for k, m in enumerate([0, 0, 1, 2, 2])]
+    th.mile_text = {0: ("Behind the Gate", "First stake pound", ""), 1: ("Big Bob-omb", "Enter the castle", ""), 2: ("Behind the Gate", "Enter the course", "")}
+    th.cur_mile = 0
+    order = []
+    for _ in range(4):
+        th.tournament()
+        order.append(th.tour["mile"])
+        th.crown()
+    assert order[0] == 0 and order[2] == 0 and {order[1], order[3]} == {1, 2}, order
+    assert [m for m, _ in th.goals_out] == order and "Enter the castle" in "".join(asked)
+
+
+def test_practice_at_terras_frontier_spot_starts_where_the_body_is_as_far_along_as_a_typical_life():
+    one = drv()
+    goal, anchor = np.array([4, 4, 4, 4]), np.zeros(4, bool)
+    cos, c1, c3 = np.array([0.75, 0.75, 0.3, 0.75]), np.zeros(4), np.zeros(4)
+    ahead = np.array([True, False, True, True])
+    arrive, near = one.arrived(goal, anchor, cos, c1, c3, np.zeros(4, bool), 0.97, 0.7, ahead, np.array([True, True, True, False]))
+    assert arrive.tolist() == [True, False, False, True] and near.tolist() == [True, False, False, False]
