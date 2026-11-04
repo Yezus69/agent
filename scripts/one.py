@@ -1281,7 +1281,7 @@ def play(a):
     frames = env.step(pads(prev_pad, n))
     t_wall = t_log = t_load = t_front = t_save = t_ring = time.time()
     m_pub = 0
-    saver = None
+    saver, t_star = None, None
     zero_acc = lambda: {"death": 0, "coin": 0, "star": 0, "pain": 0, "late": 0, "ticks": 0, "press": np.zeros(NB), "stick": np.zeros(STICK), "held": 0, "plans": 0, "spread": 0.0,
                         "best_gap": 0.0, "w_max": 0.0, "gain": 0.0, "unc": 0.0, "v": 0.0, "stuck": 0, "ignored": 0, "goals": 0, "mile_goals": 0, "reached": 0, "ret_timeout": 0,
                         "anchor_lost": 0, "ret_plans": 0, "far_plans": 0, "rated_in": 0, "att": 0, "att_end": 0, "att_hit": 0, "att_terra": 0, "att_good": 0, "att_still": 0,
@@ -1370,6 +1370,7 @@ def play(a):
                     acc[kind] += c_
                     lives.paid[i] += v
                     if kind == "star":
+                        t_star = t_star or time.time()
                         jsonl(run / "events.jsonl", {"kind": "star", "tick": int(t), "body": int(i), "at": int(tick), "held": int(counters.star_ref[i])})
                         end(int(i), "star")
                         if thinker is not None:
@@ -1625,7 +1626,7 @@ def play(a):
                 t_log = now
                 acc = zero_acc()
                 kinds_seen = {}
-            if (run / "STOP").exists():
+            if (run / "STOP").exists() or (a.after_star and t_star is not None and time.time() - t_star >= a.after_star * 60):
                 break
     finally:
         if procs:
@@ -1686,6 +1687,7 @@ def play_args(argv):
     ap.add_argument("--save-every", type=float, default=15.0, help="minutes between saves of the frontier, the reserve and the success store")
     ap.add_argument("--ring-every", type=float, default=60.0, help="minutes between saves of the whole replay")
     ap.add_argument("--resume-from", default="", help="a run directory whose replay, reserve, success store, frontier, places and lives this run continues")
+    ap.add_argument("--after-star", type=float, default=0.0, help="live minutes to keep playing after the first star, then stop (0: no stop)")
     ap.add_argument("--cap", type=int, default=1_800_000)
     ap.add_argument("--reserve", type=int, default=200_000)
     ap.add_argument("--reserve-share", type=float, default=0.25)
