@@ -1442,3 +1442,42 @@ def test_a_step_toward_another_star_keeps_the_event_senses_pay_without_the_miles
     th.verdict(c, {"done": False, "milestone": "", "other": True, "frame": c["ticks"].index(110) + 1, "what": "took a coin"})
     assert float(ring.r[108, 0]) == 1.0 and float(ring.r[110, 0]) == 0.0 and th.pins_out == [] and th.stats["check_reverted"] == 0 and th.stats.get("check_other") == 1
     assert 108 in th.paid_rows[(0, 0)] and int(ring.ev[110, 0]) == 1
+
+
+def test_the_current_milestone_survives_a_resume_and_the_furthest_lives_outvote_many_shallow_ones(tmp_path):
+    import json
+    from types import SimpleNamespace
+    one = drv()
+    ring, _ = blank_ring(1, 40)
+    lives = one.Lives(tmp_path, 1)
+    old = tmp_path / "old.jsonl"
+    old.write_text("".join(json.dumps({"kind": "review", "mile": m, "progress": [p, p, p]}) + "\n" for m, p in [(0, 50.0)] * 3 + [(2, 20.0)] * 6))
+    a = SimpleNamespace(seed=0, bar_need=1, bar_from=str(old), judge_keep=1500.0, min_life=2.0, judge_review=4, judge_frames=24, judge_zoom=0, zoom_before=15.0, zoom_after=5.0,
+                        event_pay=1.0, events_max=4, judge_every=0.0, own_pay=1)
+    th = one.Thinker(a, tmp_path, ring, lives, None, "a game", lambda i: 0)
+    assert th.cur_mile == 0
+    th.miles = {("B", "first stake pound"): 0, ("B", "enter bob-omb battlefield"): 2}
+    for _ in range(4):
+        th.milestone("B", "Enter Bob-omb Battlefield", 20.0)
+    assert th.cur_mile == 0
+    th2 = one.Thinker(a, tmp_path, ring, lives, None, "a game", lambda i: 0)
+    assert th2.mile_hist == th.mile_hist and th2.cur_mile == 0
+
+
+def test_a_resumed_thinker_knows_its_milestones_words_and_ladder_before_any_new_review(tmp_path):
+    import json
+    from types import SimpleNamespace
+    one = drv()
+    ring, _ = blank_ring(1, 40)
+    lives = one.Lives(tmp_path, 1)
+    (tmp_path / "rubrics").mkdir()
+    (tmp_path / "rubrics" / "stars0.json").write_text(json.dumps({"stars": [{"star": "Summit", "milestones": [{"name": "Climb", "looks": "path"}]},
+                                                                            {"star": "Gate", "milestones": [{"name": "Reach it", "looks": "near"}, {"name": "First pound", "looks": "it sinks"},
+                                                                                                             {"name": "Second pound", "looks": "lower"}]}]}))
+    (tmp_path / "milestones.json").write_text(json.dumps({"B|first pound": 0, "B|reach it": 1}))
+    (tmp_path / "mile_hist.json").write_text(json.dumps([[0, 50.0], [1, 20.0], [1, 20.0]]))
+    a = SimpleNamespace(seed=0, bar_need=1, bar_from="", judge_keep=1500.0, min_life=2.0, judge_review=4, judge_frames=24, judge_zoom=0, zoom_before=15.0, zoom_after=5.0,
+                        event_pay=1.0, events_max=4, judge_every=0.0, own_pay=1)
+    th = one.Thinker(a, tmp_path, ring, lives, None, "a game", lambda i: 0)
+    assert th.cur_mile == 0 and th.mile_text[0] == ("Gate", "first pound", "it sinks")
+    assert [n for n, _ in th.ladder(0, 0)] == ["First pound", "Second pound"]

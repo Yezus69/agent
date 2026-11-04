@@ -706,6 +706,17 @@ class Thinker:
         mp = self.run / "milestones.json"
         if mp.exists():
             self.miles = {tuple(k.split("|", 1)): int(v) for k, v in json.load(open(mp)).items()}
+        hp = self.run / "mile_hist.json"
+        if hp.exists():
+            self.mile_hist = [(int(m), float(q)) for m, q in json.load(open(hp))][-24:]
+        elif a.bar_from and Path(a.bar_from).exists():
+            rows = [json.loads(x) for x in open(a.bar_from) if x.strip()]
+            self.mile_hist = [(int(r["mile"]), float(smooth3(r["progress"]).max())) for r in rows if r.get("kind") == "review" and int(r.get("mile", -1)) >= 0
+                              and len(r.get("progress") or []) >= 3][-24:]
+        self.cur_mile = self.vote()
+        if (self.run / "rubrics" / "stars0.json").exists():
+            for (st, nm), mid in self.miles.items():
+                self.name_mile(mid, st, nm, 0)
 
     def bias(self):
         named = [m for m in self.combos[-32:] if m]
@@ -821,11 +832,15 @@ class Thinker:
             json.dump({f"{k[0]}|{k[1]}": v for k, v in self.miles.items()}, open(self.run / "milestones.json", "w"), indent=1)
         mid = self.miles[key]
         self.mile_hist = (self.mile_hist + [(mid, max(float(peak), 0.0))])[-24:]
+        json.dump(self.mile_hist, open(self.run / "mile_hist.json", "w"))
+        self.cur_mile = self.vote()
+        return mid
+
+    def vote(self):
         w = collections.Counter()
         for m, q in self.mile_hist:
-            w[m] += 1.0 + q
-        self.cur_mile = max(w, key=w.get)
-        return mid
+            w[m] += (1.0 + q) ** 2
+        return max(w, key=w.get) if w else -1
 
     @staticmethod
     def enc(f):
@@ -1586,7 +1601,7 @@ def play(a):
         for q in sorted(rub_dir.glob("stars*.json")) if rub_dir else []:
             if not (run / "rubrics" / q.name).exists():
                 (run / "rubrics" / q.name).write_text(q.read_text())
-        for name in ("milestones.json",):
+        for name in ("milestones.json", "mile_hist.json"):
             if src is not None and (src / name).exists() and not (run / name).exists():
                 (run / name).write_text((src / name).read_text())
         places = Places(run, str(src / "places.json") if src is not None and (src / "places.json").exists() else a.places_from)
