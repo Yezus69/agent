@@ -84,6 +84,7 @@ class Frozen:
         mode = np.asarray(z["mode"]) if "mode" in z.files else None
         self.kw = np.where(mode == 3, 0.0, 1.0).astype(np.float16) if mode is not None and "kw" not in z.files else np.asarray(z["kw"]) if "kw" in z.files else np.ones((self.c, self.n), np.float16)
         self.pr = np.zeros((self.c, self.n, NA), np.float16)
+        self.hot = np.asarray(z["hot"]) if "hot" in z.files else np.zeros((self.c, self.n), bool)
         order = (self.t + np.arange(self.c)) % self.c if self.t >= self.c else np.arange(self.t)
         if not live:
             o2 = (self.t + np.arange(self.c)) % self.c
@@ -1491,7 +1492,7 @@ def dreamer(cfg, arrays, varrays=None, dbuf=None):
             continue
         bt = fetch(src, *sb, T, dev, rng=rng)
         with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
-            out = dream(net, th, bt, a.P, picks=a.dream_picks, n=a.cands, k=a.horizon, kappa=a.kappa, m=m, pw=a.pw, depth=a.dream_depth, gen=gen, rng=rng, death=a.death_cost)
+            out = dream(net, th, bt, a.P, picks=a.dream_picks, n=a.cands, k=a.horizon, kappa=a.kappa, m=m, pw=a.pw, depth=a.dream_depth, gen=gen, rng=rng, death=a.death_cost, front=a.front_death_cost)
         if out is None:
             continue
         bs, ts, tgt, z, zt, st = out
@@ -1657,7 +1658,7 @@ def play(a):
     prac_life, kinds_seen = {}, {}
     fpay = FrontierPay(n, need=a.pay_need)
     seed_pay(fpay, a.pay_from or (str(src / "lives.jsonl") if src is not None else ""))
-    last_fire = np.full(n, -10 ** 9)
+    last_fire, t_hot = np.full(n, -10 ** 9), np.full(n, -10 ** 9)
     if thinker is not None:
         thinker.note = lambda i, life: front.note(prac_life.get((i, life)), ring)
     gx = np.zeros((n, *ring.x.shape[2:]), np.int8)
@@ -1677,7 +1678,7 @@ def play(a):
                         "best_gap": 0.0, "w_max": 0.0, "gain": 0.0, "unc": 0.0, "v": 0.0, "stuck": 0, "ignored": 0, "goals": 0, "mile_goals": 0, "reached": 0, "ret_timeout": 0,
                         "anchor_lost": 0, "ret_plans": 0, "far_plans": 0, "rated_in": 0, "att": 0, "att_end": 0, "att_hit": 0, "att_terra": 0, "att_good": 0, "att_still": 0,
                         "att_gain": 0.0, "advised": 0, "own_up": 0.0, "ev_fires": 0, "adv_head": 0, "adv_rows": 0, "still_pick": 0.0, "tg_goals": 0, "pinned": 0, "moved": 0, "arrive_ahead": 0,
-                        "hot": 0, "check_pins": 0, "att_quick": 0, "waypoints": 0}
+                        "hot": 0, "check_pins": 0, "att_quick": 0, "waypoints": 0, "front_deaths": 0}
     acc = zero_acc()
 
     def layer(i):
@@ -1749,7 +1750,9 @@ def play(a):
                     continue
                 if e["kind"] == "death":
                     acc["death"] += 1
-                    ok = ring.reward(e["a"] + off, e["body"], -a.death_cost, death=True) if learn else True
+                    fd = bool(t_hot[e["body"]] >= e["a"] - 100)
+                    acc["front_deaths"] += int(fd)
+                    ok = ring.reward(e["a"] + off, e["body"], -(a.front_death_cost if fd else a.death_cost), death=True) if learn else True
                     acc["late"] += int(not ok)
                     end(e["body"], "death")
                 jsonl(run / "events.jsonl", {"kind": e["kind"], "tick": int(t)} | {k: (v.item() if isinstance(v, np.generic) else v) for k, v in e.items()})
@@ -1916,11 +1919,12 @@ def play(a):
                             seg = a_s[i, a_j[i]:]
                             F[r_ * a.cands:(r_ + 1) * a.cands, :len(seg)] = seg
                     by_goal = how == "back"
+                    dvec = torch.as_tensor(np.where(t - t_hot[ids] <= 100, a.front_death_cost, a.death_cost), device=dev, dtype=torch.float32)
                     with torch.autocast("cuda", torch.bfloat16):
                         pad_p, tgt, pst = plan(net, th, h[idx], n=a.cands, k=a.horizon, kappa=a.kappa, m=mgoal if by_goal else mrun,
                                                goal=gvec[idx] if how != "free" else None, score_goal=by_goal, gen=gen,
                                                force=None if F is None else torch.as_tensor(F, device=dev), pw=0.0 if by_goal else a.pw,
-                                               still=a.still if how in ("start", "cont") else a.still_travel, cdmg=a.cdmg, death=a.death_cost)
+                                               still=a.still if how in ("start", "cont") else a.still_travel, cdmg=a.cdmg, death=dvec)
                     hp[grp], held[grp], kind[grp] = pad_p.cpu().numpy(), False, {"start": 3, "cont": 3, "back": 2, "far": 2, "free": 1}[how]
                     acc["still_pick"] += pst["still"] * len(ids)
                     if by_goal:
@@ -1956,6 +1960,9 @@ def play(a):
                 hot = (goal >= 0) & (front.tgw[g2] > 0) & (front.mile[g2] == thinker.cur_mile) & (at | (close3 >= 0.5) | (cos >= front.wide)) & lit_now
                 press = ((hp[:, 1:1 + MOVE] > 0) & (prev_pad[:, 1:1 + MOVE] == 0)).any(-1)
                 acc["hot"] += int(hot.sum())
+                t_hot[hot] = t
+                if learn:
+                    ring.hot[row % ring.c] = (t - t_hot) <= 100
                 for i in np.flatnonzero(hot & press):
                     thinker.anchor(int(i), t, 0, float(cos[i]))
             if thinker is not None:
@@ -2058,7 +2065,7 @@ def play(a):
                 steps = max(acc["ticks"] // n, 1)
                 pr = acc["stick"] / max(acc["stick"].sum(), 1)
                 rowl = {"tick": t, "row": t + off, "minutes": round((now - t_wall) / 60, 3), "body_hours": round(t * n / 36000, 4), "env_steps_per_s": round(acc["ticks"] / (now - t_log), 1),
-                        "death": acc["death"], "coin": acc["coin"], "star": acc["star"], "pain_units": acc["pain"], "late": acc["late"], "stuck": acc["stuck"], "ignored": acc["ignored"],
+                        "death": acc["death"], "front_deaths": acc["front_deaths"], "coin": acc["coin"], "star": acc["star"], "pain_units": acc["pain"], "late": acc["late"], "stuck": acc["stuck"], "ignored": acc["ignored"],
                         "held": round(acc["held"] / max(acc["ticks"], 1), 4), "press": dict(zip(BUTTONS[:NB], (acc["press"] / max(acc["ticks"], 1)).round(4).tolist())),
                         "stick_entropy": round(float(-(pr[pr > 0] * np.log(pr[pr > 0])).sum()), 3), "still_share": round(float(pr[12]), 4), "v": round(acc["v"] / steps, 4),
                         "plans": acc["plans"], "plan_spread": round(acc["spread"] / max(acc["plans"], 1), 4), "plan_best_gap": round(acc["best_gap"] / max(acc["plans"], 1), 4),
@@ -2177,6 +2184,7 @@ def play_args(argv):
     ap.add_argument("--dream-depth", type=int, default=3)
     ap.add_argument("--dream-vault", type=float, default=0.5, help="share of dream batches drawn from the success store once it holds a life")
     ap.add_argument("--death-cost", type=float, default=1.0, help="a sensed death costs this much (owner D032: a death costs something even before any progress)")
+    ap.add_argument("--front-death-cost", type=float, default=0.2, help="cost of a death within 10 s of being near Terra's spot for the frontier milestone: going for a new star dies more")
     ap.add_argument("--coin-pay", type=float, default=0.1)
     ap.add_argument("--star-pay", type=float, default=50.0)
     ap.add_argument("--min-life", type=float, default=20.0)

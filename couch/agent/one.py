@@ -293,6 +293,8 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
     p0 = net.prog(hh).float()[:, 0] if pw and not by_goal else None
     lg0 = net.pi(h).float()
     disc, first, keep = 1.0, None, []
+    death = torch.as_tensor(death, device=dev, dtype=torch.float32)
+    death = death.repeat_interleave(n) if death.dim() == 1 else death
     for j in range(k):
         lg = net.pi(hh).float() if gg is None else torch.where(half, net.gout(hh, gg)[..., :NA].float(), net.pi(hh).float())
         pad = sample(lg, gen)
@@ -343,9 +345,9 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
 
 SPEC = {"x": ((GRID[0], GRID[1], K), torch.int8), "a": ((1 + NB,), torch.uint8), "r": ((), torch.float32), "G": ((), torch.float32), "cnt": ((), torch.float32),
         "pain": ((), torch.float32), "f": ((), torch.bool), "dead": ((), torch.bool), "h": ((), torch.bool), "lit": ((), torch.bool), "mode": ((), torch.uint8),
-        "lid": ((), torch.int32), "tg": ((), torch.int16), "seg": ((), torch.int64), "sc": ((NSC,), torch.float16), "pp": ((NA,), torch.float16), "rt": ((), torch.float16), "jd": ((), torch.bool),
+        "lid": ((), torch.int32), "tg": ((), torch.int16), "seg": ((), torch.int64), "sc": ((NSC,), torch.float16), "pp": ((NA,), torch.float16), "rt": ((), torch.float16), "jd": ((), torch.bool), "hot": ((), torch.bool),
         "adv": ((4,), torch.int16), "ev": ((), torch.int8), "pl": ((), torch.int16), "kw": ((), torch.float16), "pr": ((NA,), torch.float16)}
-FIELDS = ("x", "a", "r", "G", "pain", "f", "dead", "h", "lit", "lid", "tg", "sc", "pp", "rt", "jd", "adv", "ev", "pl", "kw", "pr")
+FIELDS = ("x", "a", "r", "G", "pain", "f", "dead", "h", "lit", "lid", "tg", "sc", "pp", "rt", "jd", "adv", "ev", "pl", "kw", "pr", "hot")
 
 
 class Ring:
@@ -391,7 +393,7 @@ class Ring:
         self.x[k], self.a[k], self.f[k], self.lit[k], self.h[k], self.mode[k], self.lid[k], self.seg[k], self.sc[k] = x, a, f, lit, h, mode, lid, seg, sc
         self.tg[k] = np.arange(self.n)
         self.r[k], self.G[k], self.cnt[k], self.pain[k], self.dead[k], self.pp[k], self.rt[k], self.jd[k] = 0.0, 0.0, 0.0, 0.0, False, 0.0, np.nan, False
-        self.adv[k], self.ev[k], self.pl[k], self.kw[k], self.pr[k] = -1, -1, -1, 1.0, 0.0
+        self.adv[k], self.ev[k], self.pl[k], self.kw[k], self.pr[k], self.hot[k] = -1, -1, -1, 1.0, 0.0, False
         self.t = t + 1
         return t
 
@@ -670,7 +672,7 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
 
 
 @torch.no_grad()
-def dream(net, th, bt, P, picks=16, n=64, k=10, kappa=2.0, m=None, pw=1.0, depth=3, gen=None, rng=None, death=0.0):
+def dream(net, th, bt, P, picks=16, n=64, k=10, kappa=2.0, m=None, pw=1.0, depth=3, gen=None, rng=None, death=0.0, front=None):
     x, a, sc, f = bt["x"], bt["a"], bt["sc"], bt["f"]
     T = x.shape[1] - 1
     h = net(x[:, :T], a[:, :T], sc[:, :T], f[:, :T])
@@ -688,6 +690,8 @@ def dream(net, th, bt, P, picks=16, n=64, k=10, kappa=2.0, m=None, pw=1.0, depth
         return None
     bi, ti = torch.as_tensor(bs, device=h.device), torch.as_tensor(ts, device=h.device)
     hp = h[bi, ti]
+    if front is not None and "hot" in bt:
+        death = torch.where(bt["hot"][bi, ti].bool(), torch.tensor(float(front), device=h.device), torch.tensor(float(death), device=h.device))
     _, tgt, st = plan(net, th, hp, n=n, k=k, kappa=kappa, m=m, gen=gen, pw=pw, path=True, death=death)
     zs, zt = [], []
     for j in range(min(depth, k)):
@@ -804,7 +808,7 @@ def keep(res, ring, lo, hi, i):
         return 0
     dst = (res.t + np.arange(m)) % res.c
     res.jd[dst, 0] = False
-    for name in ("x", "a", "r", "G", "cnt", "pain", "f", "dead", "h", "lit", "mode", "lid", "tg", "sc", "pp", "rt", "adv", "ev", "pl", "kw", "pr"):
+    for name in ("x", "a", "r", "G", "cnt", "pain", "f", "dead", "h", "lit", "mode", "lid", "tg", "sc", "pp", "rt", "adv", "ev", "pl", "kw", "pr", "hot"):
         getattr(res, name)[dst, 0] = getattr(ring, name)[k, i]
     res.seg[dst, 0] = int(res.meta[2]) + 1
     res.f[dst[0], 0] = True
