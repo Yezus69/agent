@@ -1582,3 +1582,13 @@ def test_each_body_plans_with_its_own_price_of_death():
     with torch.no_grad():
         _, tgt, _ = plan(Pit(), TwoHot(), torch.zeros(2, 4), n=96, k=3, still=0.0, m=0.1, gen=torch.Generator().manual_seed(0), death=torch.tensor([2.0, 0.0]))
     assert float(tgt[0, 24]) > 2 * float(tgt[0, 0]) and float(tgt[0, 24]) / float(tgt[0, 0]) > float(tgt[1, 24]) / float(tgt[1, 0])
+
+
+def test_old_deaths_terra_rated_at_the_frontier_are_charged_the_frontier_price_once():
+    one = drv()
+    ring, _ = blank_ring(1, 80)
+    ring.reward(50, 0, -1.0, death=True)
+    ring.reward(20, 0, -1.0, death=True)
+    ring.rt[40:51, 0], ring.rt[10:21, 0] = 48.0, 12.0
+    assert one.frontier_deaths(ring, 43.0, 1.0, 0.2) == 1 and one.frontier_deaths(ring, 43.0, 1.0, 0.2) == 0
+    assert abs(float(ring.r[50, 0]) + 0.2) < 1e-6 and float(ring.r[20, 0]) == -1.0 and bool(ring.hot[50, 0]) and abs(float(ring.G[49, 0]) + 0.2) < 1e-6

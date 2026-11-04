@@ -1549,6 +1549,19 @@ def atomic(save, path):
     os.replace(tmp, path)
 
 
+def frontier_deaths(ring, bar, full, front):
+    rows = np.arange(ring.lo(), ring.t)
+    k, n = rows % ring.c, 0
+    for b in range(ring.n):
+        rt = ring.rt[k, b].astype(np.float32)
+        m = ring.dead[k, b] & ~ring.hot[k, b] & np.isfinite(rt) & (rt >= bar) & (ring.r[k, b] <= -0.5 * full)
+        for q in rows[m]:
+            if ring.reward(int(q), b, float(full - front)):
+                ring.hot[q % ring.c, b] = True
+                n += 1
+    return n
+
+
 def reprice(ring, cost):
     rows = np.arange(ring.lo(), ring.t)
     k, n = rows % ring.c, 0
@@ -1597,6 +1610,12 @@ def play(a):
         print(json.dumps({"densified": filled}), flush=True)
     if learn and a.death_cost > 0:
         print(json.dumps({"repriced_deaths": {name: reprice(r_, a.death_cost) for r_, name in ((ring, "replay"), (reserve, "reserve"), (vault, "vault")) if r_ is not None}}), flush=True)
+        bars = [float(smooth3(r["progress"]).max()) for r in (json.loads(x) for x in open(a.bar_from) if x.strip()) if r.get("kind") == "review" and len(r.get("progress") or []) >= 3][-64:] \
+            if a.bar_from and Path(a.bar_from).exists() else []
+        if len(bars) >= 8 and a.front_death_cost < a.death_cost:
+            fb = float(np.percentile(bars, 50)) - 5.0
+            print(json.dumps({"frontier_deaths": {name: frontier_deaths(r_, fb, a.death_cost, a.front_death_cost) for r_, name in ((ring, "replay"), (reserve, "reserve"), (vault, "vault"))
+                                                  if r_ is not None}, "bar": round(fb, 1)}), flush=True)
     procs, dbuf = [], None
     if learn:
         arrays = ring.share()
@@ -1658,7 +1677,8 @@ def play(a):
     prac_life, kinds_seen = {}, {}
     fpay = FrontierPay(n, need=a.pay_need)
     seed_pay(fpay, a.pay_from or (str(src / "lives.jsonl") if src is not None else ""))
-    last_fire, t_hot = np.full(n, -10 ** 9), np.full(n, -10 ** 9)
+    last_fire, t_hot, n_still = np.full(n, -10 ** 9), np.full(n, -10 ** 9), np.zeros(n, int)
+    e_old = None
     if thinker is not None:
         thinker.note = lambda i, life: front.note(prac_life.get((i, life)), ring)
     gx = np.zeros((n, *ring.x.shape[2:]), np.int8)
@@ -1678,7 +1698,7 @@ def play(a):
                         "best_gap": 0.0, "w_max": 0.0, "gain": 0.0, "unc": 0.0, "v": 0.0, "stuck": 0, "ignored": 0, "goals": 0, "mile_goals": 0, "reached": 0, "ret_timeout": 0,
                         "anchor_lost": 0, "ret_plans": 0, "far_plans": 0, "rated_in": 0, "att": 0, "att_end": 0, "att_hit": 0, "att_terra": 0, "att_good": 0, "att_still": 0,
                         "att_gain": 0.0, "advised": 0, "own_up": 0.0, "ev_fires": 0, "adv_head": 0, "adv_rows": 0, "still_pick": 0.0, "tg_goals": 0, "pinned": 0, "moved": 0, "arrive_ahead": 0,
-                        "hot": 0, "check_pins": 0, "att_quick": 0, "waypoints": 0, "front_deaths": 0}
+                        "hot": 0, "check_pins": 0, "att_quick": 0, "waypoints": 0, "front_deaths": 0, "jammed": 0}
     acc = zero_acc()
 
     def layer(i):
@@ -1783,7 +1803,8 @@ def play(a):
                 phi = net.prog(h).float()[:, 0]
                 evp = torch.sigmoid(net.ev(h).float()[:, 0])
                 plq, pli = net.place(h).float().softmax(-1).max(-1)
-                gp = net.gout(h, gvec)[..., NA_:].float().softmax(-1)
+                gl_ = net.gout(h, gvec)[..., NA_:]
+                gp, rch = gl_.float().softmax(-1), reach(gl_).float().cpu().numpy()
             vt_np, phi_np, ev_np = vt.cpu().numpy(), phi.cpu().numpy(), evp.cpu().numpy()
             place_now = np.where(plq.cpu().numpy() >= 0.5, pli.cpu().numpy(), -1)
             lit_now = ~np.asarray(dark, bool)
@@ -1829,7 +1850,14 @@ def play(a):
             acc["reached"] += int(arrive.sum())
             anchor[arrive], t_anc[arrive], t_near[arrive], p_anc[arrive] = True, t, t, phis[arrive]
             t_near[near] = t
-            late = (goal >= 0) & ~anchor & (t - t_goal >= 10 * a.return_max)
+            if t % 100 == 0:
+                if e_old is not None:
+                    sim = (e_now * e_old).sum(-1).cpu().numpy()
+                    n_still = np.where((sim >= front.fine) & (goal >= 0) & ~anchor, n_still + 1, 0)
+                e_old = e_now.clone()
+            jam = (n_still >= 2) & (goal >= 0) & ~anchor
+            acc["jammed"] += int(jam.sum())
+            late = ((goal >= 0) & ~anchor & (t - t_goal >= 10 * a.return_max)) | jam
             gone = anchor & ~near & (t - t_near >= 10 * a.away_max)
             acc["ret_timeout"] += int(late.sum())
             acc["anchor_lost"] += int(gone.sum())
@@ -1854,8 +1882,9 @@ def play(a):
                     with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
                         r_ = reach(net.gout(h[i:i + 1].expand(front.n, -1), front.e[:front.n])[..., NA_:]).float().cpu().numpy()
                     w_ = front.gains(phis[i], r_ / max(float(r_.max()), 1e-9) + 1e-3)
-                    if wayp[i]:
+                    if wayp[i] or jam[i]:
                         w_[goal[i]] = 0.0
+                n_still[i] = 0
                 g = front.pick(rng, w_, mile=cur_mile, share=a.mile_share, layer=lay_now[i], places=mile_places, rank=False, allow=star_now) if mode[i] else -1
                 goal[i], t_goal[i], prac[i], anchor[i] = g, t, 0, False
                 if g >= 0:
@@ -1881,7 +1910,7 @@ def play(a):
                 start, cont = due & at & ~live, due & live
                 b_np = probs(lg).cpu().numpy()[:, STICK:] if start.any() else None
                 terra = sorted({move_code(q) for qs in thinker.combos[-8:] for q in qs} - {0}) if thinker is not None else []
-                far = close3 < a.far_close
+                far = rch < a.far_reach
                 groups = ((start, "start"), (cont, "cont"), (due & toward & ~live & ~far, "back"), (due & toward & ~live & far, "far"), (due & (goal < 0) & ~live, "free"))
                 for grp, how in groups:
                     if not grp.any():
@@ -2078,7 +2107,7 @@ def play(a):
                                  "att_hit": acc["att_hit"], "att_good": acc["att_good"], "att_still": acc["att_still"], "att_quick": acc["att_quick"], "att_terra": acc["att_terra"], "att_pay": round(acc["att_gain"] / max(acc["att_end"], 1), 4),
                                  "moves": {move_name(c): k for c, k in sorted(kinds_seen.items(), key=lambda kv: -kv[1])[:6]}, "spots_tried": len(front.kinds), "spots_advised": len(front.moves),
                                  "mile_spots": int((front.mile[:front.n] >= 0).sum()), "adv_head": acc["adv_head"], "adv_rows": acc["adv_rows"], "tg_spots": int((front.tgw[:front.n] > 0).sum()),
-                                 "tg_goals": acc["tg_goals"], "pinned": acc["pinned"], "moved": acc["moved"], "arrive_ahead": acc["arrive_ahead"], "hot": acc["hot"], "check_pins": acc["check_pins"], "waypoints": acc["waypoints"],
+                                 "tg_goals": acc["tg_goals"], "pinned": acc["pinned"], "moved": acc["moved"], "arrive_ahead": acc["arrive_ahead"], "hot": acc["hot"], "check_pins": acc["check_pins"], "waypoints": acc["waypoints"], "jammed": acc["jammed"],
                                  "tg_by_mile": {int(q): int(((front.tgw[:front.n] > 0) & (front.mile[:front.n] == q)).sum()) for q in set(front.mile[:front.n][front.tgw[:front.n] > 0].tolist())},
                                  "top_prog": round(float(front.prog[:front.n].max()), 3) if front.n else None}
                 if thinker is not None:
@@ -2211,7 +2240,7 @@ def play_args(argv):
     ap.add_argument("--densify", type=int, default=1, help="spread the resumed replay's Terra ratings over the rows between them, as new reviews do")
     ap.add_argument("--return-max", type=float, default=180.0, help="seconds allowed to reach a goal; then a new goal")
     ap.add_argument("--away-max", type=float, default=20.0, help="seconds a body may stay away from the spot it practises at; then a new goal")
-    ap.add_argument("--far-close", type=float, default=0.3, help="returns travel by progress while the goal head gives the goal less than this chance of being within 3.3 s")
+    ap.add_argument("--far-reach", type=float, default=0.02, help="returns travel by their own progress and value only while the goal head's reach to the goal is below this (about a minute away); nearer, by reach")
     ap.add_argument("--front-cap", type=int, default=4096)
     ap.add_argument("--frontier-from", default="")
     ap.add_argument("--places-from", default="", help="Terra's canonical places (places.json) to start the place book with")
