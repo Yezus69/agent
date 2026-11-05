@@ -1,9 +1,12 @@
-# State (core, 2026-11-04 21:00): R399 - v11.1 doubled the pound rate (6.8 per 30 min against 3); O11-1 (v11.6, first of six chained 2-hour cards toward 10 hours) running since 20:54, read about 22:55
+# State (core, 2026-11-04 22:50): R400 - O11-1 released the Chain Chomp three times (39 pounds in 105 min) but no released body came within 1,200 u of the star; O11-2 (v11.11, the fixes for the post-release goals) running since 22:45, read about 00:45
 
 - **Distance to the bar:** 0 of 120 stars, one step short of the first. Two releases of the Chain Chomp so far (R397 body 8,
   R398 body 4); neither body reached the star (closest 492 u). Q4 [B1] closes 11-06. Codex weekly meter 32% used,
   about 2.7 points per running hour.
-- **Running:** O11-1 (v11.6, 105 live minutes from O10-trace18's state), launched 20:54, read about 22:55. Then O11-2..6:
+- **R400 (O11-1, v11.6):** 39 pounds (5.6 per 30 min, 13 in the sixth window), 3 releases (bodies 3, 8, 21), 10 lives with
+  2+ pounds, win-stay 120 wins / 90 repeats; after release the closest approach to the star 1,223 u - Terra's picks for
+  collecting the star took post frames (pool mixing, live-look place reorder), fixed in v11.10-v11.11.
+- **Running:** O11-2 (v11.11, 105 live minutes from O11-1's state), launched 22:45, read about 00:45. Then O11-3..6:
   2-hour instrument cards chained from each other's state toward 10 hours (charter: instrument cards <= 2 h); each read and
   recorded before the next; v11.7 (event-lifted checks) waits for O11-2.
 - **R399 (O10-trace18, v11.1):** 9 pounds in 40 min, one two-pound life; within-300-u course time 4.5-5.3% (R398 3.2-4.0%),
