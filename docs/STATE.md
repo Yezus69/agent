@@ -1,6 +1,7 @@
-# State (core, 2026-11-05 00:40): R401 - body 14 released the Chain Chomp (Terra confirmed it) and reached 101 u of the star, hopping in place with the stick still; O11-3 (v11.14, wander tries for a body ahead) running since 00:35, read about 02:35
+# State (core, 2026-11-05 01:15): THE FIRST STAR - in O11-3 (v11.14) body 9 pounded the post three times, released the Chain Chomp (Terra confirmed it), went to the star and touched it at tick 58,694 (life 998, 4.5 minutes from respawn; telemetry for evaluation only); O11-3 runs to about 02:22, read about 02:35
 
-- **Distance to the bar:** 0 of 120 stars, one step short of the first. Two releases of the Chain Chomp so far (R397 body 8,
+- **Distance to the bar:** 1 of 120 stars - 'Behind Chain Chomp's Gate', taken by body 9 in O11-3 at 01:13 (to be recorded as R402).
+  Before it: Two releases of the Chain Chomp so far (R397 body 8,
   R398 body 4); neither body reached the star (closest 492 u). Q4 [B1] closes 11-06. Codex weekly meter 32% used,
   about 2.7 points per running hour.
 - **R400 (O11-1, v11.6):** 39 pounds (5.6 per 30 min, 13 in the sixth window), 3 releases (bodies 3, 8, 21), 10 lives with
