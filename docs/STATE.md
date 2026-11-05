@@ -1,75 +1,60 @@
-# State (core, 2026-11-05 12:30): v12 makes credit land in the agent's own progress sense (R409); frozen weights with own pay pound 4x more than R407 showed and v12 took a star (R410); O13-train running (v12 in-run, Terra screened by the agent)
+# State (core, 2026-11-05 15:00): why the agent does not get better from its own pounds is found - its policy cannot tell standing on the post top (Z crouches) from flying above it (Z pounds), and learning raised Z in both; v13 (the trunk learns the difference) is built and tested; O13-curve (frozen learning curve, no LLM) reads about 16:00
 
 ## Where the system stands (the truth, with sources)
 
-- **Distance to the bar:** 1 of 120 stars ('Behind Chain Chomp's Gate'). Taken 4 times in training with Terra in the loop
-  (R402-R405, bodies 9/12/20/14, 20:54-06:52, about 370 game body-h) and 2 times by frozen weights with no LLM (R407).
-- **No rung passed.** Every run so far is an instrument card. Rule H7 (D054, 11-05): every claim of skill is read from frozen
-  weights, from power-on, with no LLM and nothing carried over that holds an LLM's labels; LLM calls must fall in training.
-- **Legitimate (audit 11-05, 6 runs, 16,900 lives, telemetry for evaluation only):** all 5,520 restarts are power-ons that began
-  on the castle grounds; every course death went back to the castle (5 sensed deaths were HUD misfires); all 14,445 course entries
-  came through the painting and 14,424 began at the course start, 8,192 u from the post. Stars and deaths are read from the screen.
-  Differences from one player at a TV: 32 consoles and saves sharing one network; training ran lock-step at about 1.8x; Terra's
+- **Distance to the bar:** 1 of 120 stars ('Behind Chain Chomp's Gate'). Taken 5 times in training with Terra in the loop
+  (R402-R405, R411) and 3 times by frozen weights with no LLM (R407 2, R410 1). No rung passed; every run is an instrument card.
+- **H7 (D054, 11-05):** every claim of skill is read from frozen weights, from power-on, no LLM, nothing carried over that holds
+  an LLM's labels; LLM calls per body-hour must fall in training.
+- **Legitimate (audit 11-05, 6 runs, 16,900 lives, telemetry for evaluation only):** every restart is a power-on on the castle
+  grounds, every course death goes back to the castle, every course entry is through the painting. Stars are read from the screen.
+  Differences from one player at a TV: 32 consoles and saves sharing one network; training runs lock-step at about 1.8x; Terra's
   steps for the star come from what the language model knows of SM64 (a prior, H2).
 
-## R407 - what the frozen weights do alone (O12-frozen, 11-05 07:34-09:20)
+## Frozen reads today (no LLM, real time, power-on, new saves, 32 bodies x 100 min per arm)
 
-Three frozen networks (final O11-6 06:52, mid O11-3 02:22, start O10-trace18 20:52), 32 consoles each, 100 real-time minutes
-from power-on on new saves, no LLM, no learner, no memory from training; about 52 game body-h each (R406 traced the path).
+- **R407:** final 5 pounds, mid 16, start 17; practice was blind (frozen play wrote no pay), so this under-read the weights.
+- **R410:** with own pay reaching practice: v12 refit 24 pounds and a star, final 21, control continuation 11 (v12 > control p 0.02;
+  v12 vs final p 0.41). The same final weights: 21 pounds vs 5 in R407 (p 0.001).
+- **R411 (O13-train, v12 in-run, Terra on, 105 min):** 45 pounds (13 per 30 min, no trend across windows), 5 releases, 1 star.
+  The end network's progress sense rises 1.41 across this run's steps (in sample) but the start's only 0.27 (out of sample).
+  Terra calls did not fall: 23.9 per body-h vs 24.0 (O11-6) - the check-rate cap (20 per live minute) binds, so screening 3,533
+  tries only shortened the queue. Screening missed 1 step in 571 audited tries; the live rise separates steps from nothing at AUC 0.80.
+- **Running (14:15):** O13-curve - start (20:52) / final (06:52) / O13-train end, same seed 9104, own pay on. Reads about 16:00.
 
-| per arm (final / mid / start)        | final | mid  | start |
-|--------------------------------------|-------|------|-------|
-| lives reaching the castle, per body-h | 22.6  | 23.3 | 20.6  |
-| within 300 u of the post, per body-h  | 12.3  | 13.2 | 11.5  |
-| lives on the post top, per body-h     | 1.33  | 1.40 | 1.32  |
-| times on the post top                 | 78    | 99   | 135   |
-| pounds on the post                    | 5     | 16   | 17    |
-| releases (3 pounds in a life)         | 1     | 0    | 3     |
-| stars                                 | 1     | 0    | 1     |
+## Why the agent does not get better from its own successes (11-05 afternoon; O13-train telemetry and pads, evaluation only)
 
-- Both stars are 'Behind Chain Chomp's Gate'; after the release the bodies spent 10 and 37 minutes jumping in the star's pen
-  before touching it - a slow search, not a learned jump.
-- Primary failed: post-top lives equal (final vs start p 0.51); the start network pounded more (17 vs 5, p 0.01). Caveat found
-  later (R410): frozen play wrote no pay, so practice was blind in every arm; with own pay the final pounds 21 times (p 0.001).
-- 2 stars in 158 frozen body-h without an LLM vs 4 in about 370 training body-h with Terra.
+- **The decisive act is rare:** 130 stays on the post top in 65 course body-h (2 per course body-h), 28 landed a pound.
+- **The first press decides the stay:** A first 83 (25 landed), Z first 31 (3 - Z on the ground crouches), stick or none 16 (0).
+  After A, most misses press Z too early or too late (35 of 58; landed: Z 0.3 s after A, misses 0.6 s). Speed is 0 in both.
+- **The policy head makes these presses** (58 of 74 first presses in the replay window) and cannot tell standing from airborne on
+  the top: P(Z) standing 0.25, airborne 0.27, AUC 0.49 (O13-train end). Learning raised Z in both: P(Z) standing 0.18 (start of
+  last night), 0.19 (final), 0.17 (v12 refit), 0.25 (O13-train end). Credit from each pound spreads to the look-alike state where Z fails.
+- **What it imitates is right:** before verified steps Z is in 41% of airborne rows and 9% of standing rows. But every policy loss
+  reads a detached trunk, and the trunk barely holds the difference (held-out centroid AUC 0.63, best unit 0.80; frame encoder 0.74).
+  No trunk loss needs it: the world model, value and advice heads are the same for both states.
+- **Retries are cut by the Chomp:** after a failed try 77% of the time Mario is beyond 300 u before trying again, median 0.7 s,
+  68% of those after a hit or knockback; 20% retry within 1.7 s.
+- **v13 (ebefa41f):** --sil-trunk 0.5 lets self-imitation of own verified steps shape the trunk; --inv-trunk 0.25 makes the
+  inverse-dynamics loss read the trunk state (which never sees the pads it must name). Both off = the system unchanged (tests, suite
+  242 pass). scripts/top_read.py reads post-top stays and the policy's Z wish.
+- **Next:** O14-refit (v13 vs control, 40 min each on O13-train's state, read on O11-6's replay: P(Z) AUC airborne vs standing must
+  rise by 0.10, no damage to the world model), then O14-frozen (gameplay, no LLM). Then Terra calls by need, not by the clock.
 
-## The core problem: the agent does not get better from its own successes (diagnosed 11-05, R408)
+## Earlier today (R408-R409)
 
-About 214 pounds, 17 releases and 4 star touches in last night's play did not make the frozen weights pound, release or touch the
-star more often. Offline reads of the three networks on the same post-top moments of O11-6's replay show why - credit for a
-success landed in Terra-dependent places and in memorised moments, not in the agent's own sense of progress:
-- **What was learned:** the advice head names "jump then pound" on the post top in 100% of moments (all three networks); the
-  final reward head predicts the pay of the night's exact pound pads (1.26 vs 0.53 standing), in sample only; imitation raised the
-  exact pads before Terra-verified steps by 2.5 nats (surgery).
-- **Its own reward is blind to the step:** the progress sense reads 8.8 on an unsunk post top and 8.75 on a sunk one, +0.08 after a
-  real pound (it learns Terra's frame ratings, which barely change). Goals, own pay and practice outcomes all use it, so nothing
-  but Terra's checks (3 points, only while Terra watched) ever paid a pound.
-- **Its imagination cannot see the pound:** from a post-top moment, imagined "jump then pound" and "stand" score within 0.003-0.037;
-  no head separates a sunk post from an unsunk one (AUC 0.41-0.54).
-- **Its state barely holds the change:** a linear probe reads the post's state at AUC 0.74 from the final network's state, 0.70
-  from the start's, 0.78 from the raw DINOv3 tokens (R408) - the trunk never had to encode it.
-- **The frozen read's practice was blind:** with learning off no reward is written, so practice chose moves by prior alone (R407).
-- **v12 (e28479f1, 119 tests):** steps Terra verifies rank the agent's own progress sense (within 6 s, after > before in the life;
-  the last 10 s before a step rise), half the imagined roll-outs start in the 3 s before an event, frozen play writes its own pay,
-  LLM calls per body-hour logged; one_surgery.py reads the progress rise across steps (night: start -0.13, final +0.78 in sample).
-- **R409 (O13-refit):** 40 min of the live learner on the night's stored play: progress rise across verified steps 1.80 with v12 vs
-  0.95 control vs 0.78 before (in sample). **R410 (O13-frozen, no LLM, own pay on):** pounds v12 24 / final 21 / control 11 (v12 >
-  control p 0.02, v12 vs final p 0.41), a star for v12; the same final weights pounded 21 vs 5 in R407 (p 0.001) - R407's blind
-  practice under-read the weights, so its start-vs-final verdict needs a re-read with own pay.
-- **Running (12:25):** O13-train - v12 in-run training from the v12 refit, Terra on, checks screened by the agent's own progress rise
-  (0.5, audit 0.2; calibration: 58% screened, all 12 steps kept); last night 24-25 LLM calls per body-h. Read about 14:30.
+- Credit for last night's ~214 pounds landed in Terra-dependent places and memorised moments: the progress sense read +0.08 after a
+  real pound; imagination could not see it; the post's state is weakly in the trunk (AUC 0.74 vs 0.78 raw tokens, R408).
+- v12 (e28479f1): verified steps rank the progress sense, half the imagined roll-outs start before events, frozen play writes its own
+  pay, LLM calls per body-hour logged. R409: rise across steps 1.80 vs 0.95 control (in sample).
 
 ## Last night's chain (O11-1..O11-6, instrument cards, Terra in the loop)
 
-- Pounds 39/27/40/50/40/18, releases 3/1/5/4/2/2, stars 0/0/1/1/1/1 (R400-R405); stars per release 0/4 then 4/13; Codex weekly
-  meter 34 -> 64%. What made it work in training: no proven move (v11.1), win-stay repeats, per-body steps confirmed by Terra
-  with live looks, lost/scheduled-restart exemptions for bodies ahead, gate-only picks, wander tries, event-burst checks, won
-  spots from star touches. v11.8 (survival-weighted approach) cut pounds and was reverted.
-- Credit: the value discounts 0.997 a tick, so a reward halves every 23 s; a star touched 147 s after the release was worth 0.6
-  of its 50 at the release, nothing at the pounds; steps were paid only by Terra's checks (3 each); its ratings were flat (R401).
-
-- Tools today: one.py --frozen 1 --rt 1, frozen_read.py, ceiling.py, refit.py; late pads come from the planner (one ~11-ms call
-  per mode group, all plans on one tick). Learned state: runs/lab/O11-6/20261105-060124/learn.
+- Pounds 39/27/40/50/40/18, releases 3/1/5/4/2/2, stars 0/0/1/1/1/1 (R400-R405); Codex weekly meter 34 -> 64% (67% after R411).
+- Credit: the value discounts 0.997 a tick (a reward halves every 23 s); a star touched 147 s after the release was worth 0.6 of its
+  50 at the release, nothing at the pounds; steps were paid only by Terra's checks (3 each).
+- Tools: one.py --frozen 1 --rt 1, frozen_read.py, post_read.py, top_read.py, ceiling.py, refit.py, one_surgery.py (steps read).
+  Learned state: runs/lab/O13-train/20261105-122530/learn (latest), runs/lab/O11-6/20261105-060124/learn.
 
 ## The owner's direction (11-05)
 
