@@ -1,4 +1,4 @@
-# State (core, 2026-11-05 07:40): four stars overnight (R402-R405, instrument cards); audit clean - no restores, no placement, telemetry out of the loop; O12-frozen running (3 frozen networks, no LLM, real time, new saves), read about 09:20
+# State (core, 2026-11-05 09:30): R407 - frozen weights alone (no LLM, no training memory, new saves, real time) took the star twice (final and start-of-night networks), but the night did not improve the post (start pounds more); rule H7 (D054)
 
 - **Distance to the bar:** 1 of 120 stars - 'Behind Chain Chomp's Gate', taken four times by different bodies (each its own save):
   body 9 in O11-3 at 01:13 (R402), body 12 in O11-4 at about 02:47 (R403), body 20 in O11-5 at about 04:40 (R404),
@@ -19,7 +19,11 @@
 - **R405 (O11-6, v11.16, SP):** the fourth star, body 14, 147 s after its release, led by the won spot from body 20's touch;
   Codex 2 points. Chain O11-1..6 (20:54-06:52): pounds 39/27/40/50/40/18, releases 3/1/5/4/2/2, stars 0/0/1/1/1/1;
   stars per release 0/4 then 4/13; Codex weekly meter 34 -> 64.
-- **Running:** O12-frozen (07:34, R406 traced it; listed by D054 but already meets H7): the final, first-star and start-of-night networks, 32 bodies each, frozen, Terra off, no memory from training, new saves, 100 real-time minutes; primary = lives reaching the post top per body-hour, final vs start.
+- **Running:** nothing.
+- **R407 (O12-frozen VN, frozen weights, no LLM, 3 x 32 bodies x 100 real-time min from power-on):** stars 1/0/1 (final body 28,
+  start body 26; both after releases, then 10-37 min jumping in the star's pen); post top 1.33/1.40/1.32 per bh (primary, final vs
+  start p 0.51); post-top episodes 78/99/135 and pounds 5/16/17 (start > final p 0.01); castle 22.6/23.3/20.6 per bh (p 0.013);
+  late pads 3.3/1.0/0.6%. Training with Terra had about the same star rate (4 in 370 bh) as frozen play without it (2 in 158).
 - **Audit 11-05 (telemetry for evaluation only, 6 runs, 16,900 lives):** all 5,520 restarts are power-ons that began on the castle
   grounds; every death in the course went back to the castle (5 sensed deaths were not deaths); all 14,445 course entries came
   through the painting, 14,424 at the course start 8,192 u from the post (21 restarted before Mario appeared). Star lives: body 9
@@ -30,9 +34,6 @@
   network, paced in real time (H5), against a frozen earlier network; B1 (Q4) still needs its frozen-copy curve.
   2-hour instrument cards chained from each other's state toward 10 hours (charter: instrument cards <= 2 h); each read and
   recorded before the next; v11.7 (event-lifted checks) waits for O11-2.
-- **R399 (O10-trace18, v11.1):** 9 pounds in 40 min, one two-pound life; within-300-u course time 4.5-5.3% (R398 3.2-4.0%),
-  grounds 0.18-0.22 (0.26-0.35); deaths unchanged; the per-body ladder never acted (bodies die about 25 s after a first
-  pound, confirmation takes 20-40 s); the star's first picks were by the post (fixed v11.3/v11.5); own move 0 pays in 839.
 - **Odds of a star by 08:00 as built: about 40-50%** (basis: about 1 release an hour; P(star | release) unmeasured - both
   releases failed for reasons v10.4/v11 remove; the pound rate fell within R398 because of the proven-move defect). Not
   above 50% until a release ends at the star or the pound rate doubles. Several stars: most likely the same star by
