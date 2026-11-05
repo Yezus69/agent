@@ -50,7 +50,6 @@ def read(run):
     for L in lives:
         ends.setdefault(L["body"], []).append(L)
     rows = [(L["body"], max(0, L["start"]), min(T, L["end"]), L["why"]) for L in lives]
-    seen = {L["body"] for L in lives}
     for b in range(B):
         last = max((L["end"] for L in ends.get(b, [])), default=0)
         if last < T - 1:
@@ -75,7 +74,7 @@ def read(run):
            "star_events": sum(1 for x in open(run / "events.jsonl") if '"kind": "star"' in x), "telemetry_star_increases": int((np.diff(stars.astype(np.int64), axis=0) > 0).sum()),
            "first_lives": firsts}
     logs = [json.loads(x) for x in open(run / "log.jsonl")] if (run / "log.jsonl").exists() else []
-    rt = [r["rt"] for r in logs if "rt" in r]
+    rt = [r["rt"] for r in logs if r.get("rt") and r["rt"]["frame_to_pad_ms"]]
     if rt:
         out["real_time"] = {"windows": len(rt), "frame_to_pad_ms_p50_median": float(np.median([r["frame_to_pad_ms"]["p50"] for r in rt])),
                             "frame_to_pad_ms_p95_max": max(r["frame_to_pad_ms"]["p95"] for r in rt), "frame_to_pad_ms_max": max(r["frame_to_pad_ms"]["max"] for r in rt),
