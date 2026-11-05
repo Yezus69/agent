@@ -1908,6 +1908,22 @@ def test_a_body_ahead_takes_only_spots_of_its_next_milestone_or_its_place_and_ot
     assert fr.pick(rng, w, mile=2, share=1.0, rank=False, allow={2}, places={9}, strict=True) == -1
 
 
+def test_a_body_ahead_chooses_only_among_the_spots_it_is_given():
+    from couch.agent.one import Frontier
+    fr = Frontier(cap=16)
+    e, x = torch.eye(8), np.zeros((1, 15, 20, 64), np.int8)
+    a = fr.pin(e[0], x[0], 9.0, 0, 1, w=1.0, mile=21, place=1)
+    b = fr.pin(e[1], x[0], 6.0, 0, 2, w=1.0, mile=21, place=6)
+    c = fr.see(e[[2]], x, np.array([6.5]), np.array([0]), 3, place=np.array([6]))[0]
+    fr.pin(e[3], x[0], 9.0, 0, 4, w=1.0, mile=20, place=41)
+    rng, w = np.random.default_rng(0), np.ones(fr.n)
+    tg, mm, pl = fr.tgw[:fr.n] > 0, fr.mile[:fr.n], fr.pl[:fr.n]
+    assert {fr.choose_in(rng, w, tg & (mm == 21) & np.isin(pl, [6])) for _ in range(40)} == {b}
+    assert {fr.choose_in(rng, w, np.isin(pl, [6])) for _ in range(80)} == {b, c}
+    assert {fr.choose_in(rng, w, tg & (mm == 21)) for _ in range(80)} == {a, b}
+    assert fr.choose_in(rng, w, np.zeros(fr.n, bool)) == -1
+
+
 def test_terras_pick_for_a_later_step_at_the_same_place_gets_its_own_spot_and_leaves_the_earlier_ones_alone():
     from couch.agent.one import Frontier
     fr = Frontier(cap=16)

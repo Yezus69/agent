@@ -2191,9 +2191,13 @@ def play(a):
                 n_still[i] = 0
                 g = -1
                 if mode[i] and aheads[i] and front.n:
+                    on_, tg_, mm_, pl_ = front.lay[:front.n] == lay_now[i], front.tgw[:front.n] > 0, front.mile[:front.n], front.pl[:front.n]
                     for m_ in dict.fromkeys((int(cmv[i]), int(cdv[i]))):
-                        if m_ >= 0 and g < 0:
-                            g = front.pick(rng, w_, mile=m_, share=1.0, layer=lay_now[i], places=set(thinker.place_order(m_)[:1]), rank=False, allow={m_}, strict=True)
+                        p1 = thinker.place_order(m_)[:1] if m_ >= 0 else []
+                        at_ = np.isin(pl_, p1) if p1 else np.zeros(front.n, bool)
+                        for mask in (on_ & tg_ & (mm_ == m_) & at_, on_ & at_, on_ & tg_ & (mm_ == m_)):
+                            if m_ >= 0 and g < 0:
+                                g = front.choose_in(rng, w_, mask)
                     acc["bm_goals"] += int(g >= 0)
                 if mode[i] and g < 0:
                     g = front.pick(rng, w_, mile=cur_mile, share=a.mile_share, layer=lay_now[i], places=mile_places, rank=False, allow=allow_now, reach_frac=a.reach_frac)

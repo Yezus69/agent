@@ -939,6 +939,16 @@ class Frontier:
         p = ((1.0 - self.floor) * s / tot if tot > 0 else np.zeros(self.n)) + self.floor * on / on.sum()
         return int(rng.choice(self.n, p=p / p.sum()))
 
+    def choose_in(self, rng, w, mask):
+        if not self.n:
+            return -1
+        s = self.score(False) * (1.0 if w is None else np.asarray(w, np.float64)[:self.n])
+        m = np.asarray(mask, bool)[:self.n] & (s > 0)
+        if not m.any():
+            return -1
+        p = np.where(m, s * np.where(self.tgw[:self.n] > 0, self.tgw[:self.n], 1.0), 0.0)
+        return int(rng.choice(self.n, p=p / p.sum()))
+
     def forget(self, j):
         for c in self.kinds.pop(j, set()):
             self.att.pop((j, c), None)

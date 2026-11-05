@@ -72,10 +72,11 @@ dd = np.array(dd)
 out["deaths"] = {"all": len(deaths), "outside_course": int((dd < 0).sum()), "course_lt300": int(((dd >= 0) & (dd < 300)).sum()),
                  "course_300_1200": int(((dd >= 300) & (dd < 1200)).sum()), "course_1200_2000": int(((dd >= 1200) & (dd < 2000)).sum()), "course_ge2000": int((dd >= 2000).sum())}
 pound_ticks = [(int(t), int(b)) for t, b in zip(*np.nonzero(land & (dp < 60) & (y > 800)))]
-per_life = {}
+per_life, life_ticks = {}, {}
 for t_, b in pound_ticks:
     L = next((L for L in lives if L["body"] == b and L["start"] <= t_ < L["end"]), None)
     per_life[(b, L["life"] if L else -1)] = per_life.get((b, L["life"] if L else -1), 0) + 1
+    life_ticks.setdefault((b, L["life"] if L else -1), []).append(t_)
 out["pounds"] = {"ticks": pound_ticks, "lives_with_2": sum(v >= 2 for v in per_life.values()), "lives_with_3": sum(v >= 3 for v in per_life.values()),
                  "per_life": sorted(per_life.values(), reverse=True)[:8]}
 level_share = {int(k): round(float((lv == k).mean()), 4) for k in np.unique(lv)}
@@ -140,7 +141,7 @@ rel = []
 for (b, life), k in per_life.items():
     if k < 3:
         continue
-    t3 = sorted(t_ for t_, bb in pound_ticks if bb == b and any(L["body"] == b and L["life"] == life and L["start"] <= t_ < L["end"] for L in lives))[2]
+    t3 = sorted(life_ticks[(b, life)])[2]
     L = next((L for L in lives if L["body"] == b and L["life"] == life), {"end": T, "why": "running"})
     e = min(T, L["end"])
     q = pos[t3:e, b]
