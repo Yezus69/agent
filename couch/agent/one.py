@@ -329,6 +329,8 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
         rise = 0.5 * gain + 0.5 * last
         s1 = s1 + disc * ((1 - d1) * net.values(hh, th).min(-1).values - d1 * death) + pw * rise
         s2 = s2 + disc * ((1 - d2) * net.values(h2, th).min(-1).values - d2 * death) + pw * rise
+    else:
+        s1, s2 = s1 * (1 - d1), s2 * (1 - d2)
     score = torch.minimum(s1, s2).view(B, n)
     raw = score.std(-1)
     m = raw.median() if m is None else torch.as_tensor(float(m), device=dev)
