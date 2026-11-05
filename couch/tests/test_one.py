@@ -1514,6 +1514,29 @@ def test_each_try_logs_how_far_the_agents_own_progress_sense_rose_across_it(tmp_
     assert len(made) == 1 and abs(made[0]["rise"] - 1.5) < 1e-6
 
 
+def test_a_try_the_agent_itself_sees_as_nothing_skips_terra_unless_it_is_an_audit(tmp_path):
+    one, ring, th = check_thinker(tmp_path, n=2)
+    for k in range(60, 200, 3):
+        th.phit[k] = np.array([1.0, 2.0 if k >= 132 else 1.0], np.float32)
+        th.lid[k] = np.zeros(2, np.int64)
+    th.a.screen, th.a.audit = 0.5, 0.0
+    th.anchor(0, 100, 0, 0.9)
+    th.anchor(1, 120, 0, 0.9)
+    th.step(160, 0)
+    assert len(th.cq) == 1 and th.cq[0]["body"] == 1 and th.stats["screened"] == 1
+    th.anchor(0, 168, 1, 0.9)
+    th.step(199, 0)
+    assert len(th.cq) == 2 and th.stats["screened"] == 1
+    one, ring, th = check_thinker(tmp_path / "audit")
+    for k in range(60, 200, 3):
+        th.phit[k], th.lid[k] = np.ones(1, np.float32), np.zeros(1, np.int64)
+    th.a.screen, th.a.audit = 0.5, 1.0
+    th.anchor(0, 100, 0, 0.9)
+    th.step(150, 0)
+    made = [json.loads(x) for x in open(tmp_path / "audit" / "clips.jsonl") if '"made"' in x]
+    assert len(th.cq) == 1 and made[-1]["audit"] is True
+
+
 def test_presses_within_two_seconds_make_one_try_shown_with_a_frame_from_before_it_and_3_s_after(tmp_path):
     one, ring, th = check_thinker(tmp_path)
     th.anchor(0, 100, 0, 0.9)

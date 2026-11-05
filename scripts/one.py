@@ -1050,12 +1050,18 @@ class Thinker:
         m = int(self.a.check_frames)
         if len(buf) > m:
             buf = [buf[j] for j in sorted(set(np.linspace(0, len(buf) - 1, m).round().astype(int).tolist()))]
+        pre = [float(v[i]) for k, v in self.phit.items() if a["first"] - 30 <= k < a["first"] and self.lid.get(k, [None] * (i + 1))[i] == a["life"]]
+        post = [float(v[i]) for k, v in self.phit.items() if a["last"] <= k <= a["last"] + 30 and self.lid.get(k, [None] * (i + 1))[i] == a["life"]]
+        rise = round(max(post) - float(np.mean(pre)), 3) if pre and post else None
+        screen = getattr(self.a, "screen", 0.0)
+        if screen > 0 and a["kind"] == 0 and rise is not None and rise < screen and self.rng.random() >= getattr(self.a, "audit", 0.1):
+            self.stats["screened"] = self.stats.get("screened", 0) + 1
+            self.clog(a | {"body": int(i)}, "screened", rise=rise)
+            return
         self.cq.append({"body": int(i), "life": a["life"], "ticks": [k for k, _ in ctx + buf], "jpg": [f for _, f in ctx + buf], "first": a["first"], "last": a["last"], "kind": a["kind"],
                         "near": a["near"], "mile": a["mile"], "held": int(self.held(i)), "ctx": len(ctx), "born": time.time()})
         self.stats["clips"] += 1
-        pre = [float(v[i]) for k, v in self.phit.items() if a["first"] - 30 <= k < a["first"] and self.lid.get(k, [None] * (i + 1))[i] == a["life"]]
-        post = [float(v[i]) for k, v in self.phit.items() if a["last"] <= k <= a["last"] + 30 and self.lid.get(k, [None] * (i + 1))[i] == a["life"]]
-        self.clog(self.cq[-1], "made", frames=len(self.cq[-1]["ticks"]), rise=round(max(post) - float(np.mean(pre)), 3) if pre and post else None)
+        self.clog(self.cq[-1], "made", frames=len(self.cq[-1]["ticks"]), rise=rise, audit=bool(screen > 0 and a["kind"] == 0 and rise is not None and rise < screen))
         if len(self.cq) > 48:
             self.cq.sort(key=lambda c: (c["kind"], c["near"], c["born"]))
             self.stats["check_dropped"] += len(self.cq) - 40
@@ -2663,6 +2669,8 @@ def play_args(argv):
     ap.add_argument("--judge-workers", type=int, default=20)
     ap.add_argument("--check-pay", type=float, default=3.0, help="pay of a try that Terra's close-up check finds completed one of its next milestones toward the star")
     ap.add_argument("--check-rate", type=float, default=30.0, help="close-up checks of tries at Terra's frontier spots per live minute at most")
+    ap.add_argument("--screen", type=float, default=0.0, help="a try whose event sense never fired and across which the agent's own progress sense rose less than this is not sent to Terra (0: every try is sent)")
+    ap.add_argument("--audit", type=float, default=0.1, help="share of screened tries still sent to Terra, to measure the steps screening misses")
     ap.add_argument("--check-inflight", type=int, default=16)
     ap.add_argument("--check-frames", type=int, default=15, help="frames of a try shown at full resolution, 0.2 s apart, after one frame from before it")
     ap.add_argument("--judge-model", default="gpt-6.1-terra")
