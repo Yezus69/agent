@@ -64,8 +64,8 @@ success landed in Terra-dependent places and in memorised moments, not in the ag
   meter 34 -> 64%. What made it work in training: no proven move (v11.1), win-stay repeats, per-body steps confirmed by Terra
   with live looks, lost/scheduled-restart exemptions for bodies ahead, gate-only picks, wander tries, event-burst checks, won
   spots from star touches. v11.8 (survival-weighted approach) cut pounds and was reverted.
-- Terra's picks for collecting the star stayed 1,500-2,300 u from it; its ratings were flat after the release (R401). Credit: the value discounts 0.997 a tick (0.1 s), so a reward halves every 23 s; a star touched 147 s after the release was
-  worth 0.6 of its 50 at the release, and almost nothing at the pounds. Steps were paid by Terra's checks (3 each).
+- Credit: the value discounts 0.997 a tick, so a reward halves every 23 s; a star touched 147 s after the release was worth 0.6
+  of its 50 at the release, nothing at the pounds; steps were paid only by Terra's checks (3 each); its ratings were flat (R401).
 
 ## Built today and running
 
