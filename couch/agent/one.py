@@ -23,6 +23,7 @@ STILLBIT = 1 << 9
 BASIC = tuple(range(8))
 NMOVE = 2 * STILLBIT
 TEMPO = NMOVE
+OWN = 4 * NMOVE
 NPLACE = 128
 HAZ = 60
 SIL = 30
@@ -281,7 +282,7 @@ def improved(lg, first, r, e):
 
 
 @torch.no_grad()
-def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=None, pw=0.0, score_goal=None, still=0.25, cdmg=0.05, path=False, death=0.0):
+def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=None, pw=0.0, score_goal=None, still=0.25, cdmg=0.05, path=False, death=0.0, free=None):
     B, dev = h.shape[0], h.device
     by_goal = goal is not None if score_goal is None else bool(score_goal)
     hh = h.repeat_interleave(n, 0)
@@ -302,9 +303,10 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
         pad[calm, 0] = STILL
         if force is not None:
             fj = torch.as_tensor(force[:, j], device=dev)
-            pad[:, 1:1 + MOVE] = fj[:, :MOVE].to(pad.dtype)
+            keep = torch.ones(len(pad), dtype=torch.bool, device=dev) if free is None else ~torch.as_tensor(free, device=dev)
+            pad[keep, 1:1 + MOVE] = fj[keep, :MOVE].to(pad.dtype)
             if fj.shape[-1] > MOVE:
-                pad[fj[:, MOVE] > 0, 0] = STILL
+                pad[(fj[:, MOVE] > 0) & keep, 0] = STILL
         if j == 0:
             first = pad
         ach = pad32(pad).unsqueeze(1).expand(-1, CHUNK, -1).to(hh.dtype)
@@ -478,10 +480,16 @@ def front_rows(ring, q=0.9, least=100):
     return np.stack([rows[r[top]], b[top]], 1)
 
 
-def front_windows(ring, rng, B, T, P, rows, margin=64):
+def front_windows(ring, rng, B, T, P, rows, margin=64, tau=0.0):
     if rows is None or not len(rows) or B <= 0:
         return None
-    pick = rows[rng.integers(len(rows), size=4 * B)]
+    w = None
+    if tau > 0:
+        v = np.nan_to_num(ring.rt[rows[:, 0] % ring.c, rows[:, 1]].astype(np.float32), nan=-np.inf)
+        if np.isfinite(v).any():
+            w = np.exp((v - v.max()) / tau)
+            w = w / w.sum()
+    pick = rows[rng.choice(len(rows), size=4 * B, p=w)]
     s = pick[:, 0] - rng.integers(P, T, size=len(pick))
     ok = (s >= ring.lo() + margin) & (s <= ring.t - T - 2)
     return (s[ok][:B], pick[ok][:B, 1]) if int(ok.sum()) >= B else None
@@ -1155,6 +1163,8 @@ def move_quick(c):
 
 
 def move_name(c):
+    if int(c) == OWN:
+        return "own"
     s = " then ".join("+".join(b for j, b in enumerate("ABZ") if s >> j & 1) for s in move_steps(c)) or "no press"
     return s + (", stick still" if move_still(c) else "") + (", quick" if move_quick(c) else "")
 
@@ -1185,14 +1195,13 @@ def schedules(c, n, k, rng, tail=3):
         end = 0
         for t, hold, s in at:
             out[r, t:min(k, t + hold), :MOVE] = [(s >> j) & 1 for j in range(MOVE)]
-            if still:
-                out[r, t:min(k, t + hold), MOVE] = 1
             end = max(end, min(k, t + hold))
+        out[r, :end if still else 0, MOVE] = 1
         out[r, end:min(k, end + tail), MOVE] = 1
     return out
 
 
-def move_prior(terra, b, rng, k=10, n=64, floor=0.02, trust=0.8, proven=None, exploit=2.0):
+def move_prior(terra, floor=0.02, trust=0.8, proven=None, exploit=2.0):
     pr = {}
     add = lambda c, v: pr.__setitem__(c, pr.get(c, 0.0) + v)
     if proven is not None and int(proven) >= 0:
@@ -1203,9 +1212,7 @@ def move_prior(terra, b, rng, k=10, n=64, floor=0.02, trust=0.8, proven=None, ex
         vs = vs + [v | TEMPO for v in vs] if len(move_steps(c)) > 1 else vs
         for v in vs:
             add(v, trust * wr / sum(rk) / len(vs))
-    bits = rng.random((n, k, MOVE)) < np.asarray(b, np.float64)[:MOVE]
-    for r in range(n):
-        add(move_of(bits[r]), ((1.0 - trust) if terra else 1.0) / n)
+    add(OWN, (1.0 - trust) if terra else 1.0)
     for c in BASIC:
         add(c, floor)
         add(c | STILLBIT, floor / 2)

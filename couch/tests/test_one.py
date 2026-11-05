@@ -518,7 +518,7 @@ def test_every_timing_a_practice_move_is_tried_with_is_that_move_the_timings_dif
             for x in sc:
                 pressed = np.flatnonzero(x[:, :MOVE].any(-1))
                 tail = x[pressed[-1] + 1:pressed[-1] + 4, MOVE]
-                assert tail.all() and (x[pressed, MOVE].all() if still else not x[pressed, MOVE].any())
+                assert tail.all() and (x[:pressed[-1] + 1, MOVE].all() if still else not x[pressed, MOVE].any())
 
 
 def test_the_planner_keeps_forced_presses_and_still_steps_on_every_candidate_and_returns_its_pick():
@@ -535,6 +535,22 @@ def test_the_planner_keeps_forced_presses_and_still_steps_on_every_candidate_and
         if F[b * 16 + pick[b], 0, MOVE]:
             assert int(pad[b, 0]) == STILL
     assert torch.allclose(tgt[:, :25].sum(-1), torch.ones(2), atol=1e-4) and np.isfinite(st["gain"])
+
+
+def test_the_policys_own_move_presses_what_the_policy_presses_while_other_moves_stay_forced():
+    from couch.agent.one import MOVE, OWN, move_name
+    net, th = small(), TwoHot()
+    h = torch.randn(2, net.d)
+    F = torch.ones(32, 10, MOVE + 1, dtype=torch.uint8)
+    F[..., MOVE] = 0
+    free = torch.zeros(32, dtype=torch.bool)
+    free[16:] = True
+    got = []
+    for s in range(24):
+        with torch.no_grad():
+            pad, _, _ = plan(net, th, h, n=16, k=10, force=F, pw=1.0, still=0.0, free=free, gen=torch.Generator().manual_seed(s))
+        got.append(pad[:, 1:1 + MOVE].tolist())
+    assert all(x[0] == [1, 1, 1] for x in got) and any(x[1] != [1, 1, 1] for x in got) and move_name(OWN) == "own"
 
 
 def test_practice_tries_every_move_at_a_spot_then_keeps_to_the_one_that_paid():
@@ -634,12 +650,13 @@ def test_a_spot_without_advice_borrows_the_advice_of_the_nearest_advised_spot_in
 
 
 def test_the_move_prior_keeps_every_one_press_move_possible_with_the_stick_still_or_not_and_leans_to_terra():
-    from couch.agent.one import BASIC, STILLBIT, TEMPO, move_code, move_prior
+    from couch.agent.one import BASIC, OWN, STILLBIT, TEMPO, move_code, move_prior
     az = move_code([1, 4])
-    pr = move_prior([az], [0.05, 0.05, 0.05], np.random.default_rng(0))
+    pr = move_prior([az])
     assert all(pr.get(c, 0) > 0 and pr.get(c | STILLBIT, 0) > 0 for c in BASIC) and abs(sum(pr.values()) - 1) < 1e-9
+    assert 0.1 < pr[OWN] < 0.25 and move_prior([])[OWN] > 0.5
     assert sum(pr[v] for v in (az, az | STILLBIT, az | TEMPO, az | STILLBIT | TEMPO)) > 0.4 and pr[az | STILLBIT | TEMPO] > 0.08
-    told = move_prior([move_code([1, 4], True)], [0.05, 0.05, 0.05], np.random.default_rng(0))
+    told = move_prior([move_code([1, 4], True)])
     assert told[az | STILLBIT] + told[az | STILLBIT | TEMPO] > 0.4 and told.get(az, 0) < 0.05 and told.get(az | TEMPO, 0) < 0.05
 
 
@@ -1508,7 +1525,7 @@ def test_the_frontier_milestone_is_the_furthest_step_several_lives_work_on_even_
 def test_terras_most_advised_move_gets_the_largest_share_of_practice():
     from couch.agent.one import STILLBIT, TEMPO, move_code, move_prior
     az, aaz = move_code([1, 4]), move_code([1, 1, 4])
-    pr = move_prior([az, aaz], [0.05, 0.05, 0.05], np.random.default_rng(0))
+    pr = move_prior([az, aaz])
     fam = lambda c: sum(pr.get(v, 0.0) for v in (c, c | STILLBIT, c | TEMPO, c | STILLBIT | TEMPO))
     assert fam(az) > 1.8 * fam(aaz) and fam(az) + fam(aaz) > 0.6
 
@@ -1618,7 +1635,7 @@ def test_a_move_verified_to_complete_the_milestone_comes_first_in_its_advice(tmp
 def test_a_proven_move_takes_most_of_practice_and_every_other_move_stays_possible():
     from couch.agent.one import BASIC, STILLBIT, TEMPO, move_code, move_prior
     pc = move_code([1, 4], True) | TEMPO
-    pr = move_prior([move_code([1, 4]), move_code([1, 1, 4])], [0.05, 0.05, 0.05], np.random.default_rng(0), proven=pc)
+    pr = move_prior([move_code([1, 4]), move_code([1, 1, 4])], proven=pc)
     assert pr[pc] > 0.6 and all(pr.get(c, 0) > 0 for c in BASIC) and abs(sum(pr.values()) - 1) < 1e-9
 
 
@@ -1757,6 +1774,11 @@ def test_frontier_windows_put_the_highest_rated_moments_in_the_trained_part():
     s, b = front_windows(ring, np.random.default_rng(0), 8, 200, 50, rows)
     assert (b == 1).all() and ((300 - s >= 50) & (302 - s < 200)).all()
     assert front_rows(Ring(1200, 2), 0.9) is None
+    wide = front_rows(ring, 0.9)
+    s, b = front_windows(ring, np.random.default_rng(0), 16, 200, 50, wide)
+    assert (b == 0).sum() >= 4
+    s, b = front_windows(ring, np.random.default_rng(0), 16, 200, 50, wide, tau=5.0)
+    assert (b == 1).all() and ((300 - s >= 50) & (302 - s < 200)).all()
 
 
 def ladder_thinker(tmp_path, n=2, T=400):
