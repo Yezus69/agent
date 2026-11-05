@@ -1,3 +1,5 @@
+import json
+
 import pytest
 import numpy as np
 import torch
@@ -1495,6 +1497,21 @@ def check_thinker(tmp_path, n=1, T=200):
         for i in range(n):
             th.clipbuf[i].append((t, 0, f))
     return one, ring, th
+
+
+def test_each_try_logs_how_far_the_agents_own_progress_sense_rose_across_it(tmp_path):
+    one, ring, th = check_thinker(tmp_path)
+    n = len(th.clipbuf)
+    for k in range(60, 160, 3):
+        th.phit[k] = np.full(n, 1.0 if k < 100 else 2.5 if k >= 112 else 1.7, np.float32)
+        th.lid[k] = np.zeros(n, np.int64)
+    th.phit[99][0] = 5.0
+    th.lid[99][0] = 7
+    th.anchor(0, 100, 0, 0.9)
+    th.anchor(0, 112, 0, 0.95)
+    th.step(150, 0)
+    made = [json.loads(x) for x in open(tmp_path / "clips.jsonl") if '"made"' in x]
+    assert len(made) == 1 and abs(made[0]["rise"] - 1.5) < 1e-6
 
 
 def test_presses_within_two_seconds_make_one_try_shown_with_a_frame_from_before_it_and_3_s_after(tmp_path):

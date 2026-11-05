@@ -1053,7 +1053,9 @@ class Thinker:
         self.cq.append({"body": int(i), "life": a["life"], "ticks": [k for k, _ in ctx + buf], "jpg": [f for _, f in ctx + buf], "first": a["first"], "last": a["last"], "kind": a["kind"],
                         "near": a["near"], "mile": a["mile"], "held": int(self.held(i)), "ctx": len(ctx), "born": time.time()})
         self.stats["clips"] += 1
-        self.clog(self.cq[-1], "made", frames=len(self.cq[-1]["ticks"]))
+        pre = [float(v[i]) for k, v in self.phit.items() if a["first"] - 30 <= k < a["first"] and self.lid.get(k, [None] * (i + 1))[i] == a["life"]]
+        post = [float(v[i]) for k, v in self.phit.items() if a["last"] <= k <= a["last"] + 30 and self.lid.get(k, [None] * (i + 1))[i] == a["life"]]
+        self.clog(self.cq[-1], "made", frames=len(self.cq[-1]["ticks"]), rise=round(max(post) - float(np.mean(pre)), 3) if pre and post else None)
         if len(self.cq) > 48:
             self.cq.sort(key=lambda c: (c["kind"], c["near"], c["born"]))
             self.stats["check_dropped"] += len(self.cq) - 40
