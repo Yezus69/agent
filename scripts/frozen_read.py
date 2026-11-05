@@ -1,4 +1,5 @@
 import glob
+import math
 import json
 import sys
 from pathlib import Path
@@ -83,8 +84,20 @@ def read(run):
     return out
 
 
+def above(k1, h1, k2, h2):
+    n, p = k1 + k2, h1 / (h1 + h2)
+    if not n:
+        return 1.0
+    c = math.lgamma(n + 1)
+    return min(1.0, sum(math.exp(c - math.lgamma(k + 1) - math.lgamma(n - k + 1) + k * math.log(p) + (n - k) * math.log1p(-p)) for k in range(k1, n + 1)))
+
+
 if __name__ == "__main__":
     res = [read(r) for r in sys.argv[1:]]
+    if len(res) > 1:
+        a, b = res[0], res[-1]
+        res[0]["vs_last"] = {k: {"rate_ratio": round(a["per_body_hour"][k] / b["per_body_hour"][k], 3) if b["per_body_hour"][k] else None,
+                                 "p_one_sided": round(above(a["lives_reaching"][k], a["body_hours"], b["lives_reaching"][k], b["body_hours"]), 5)} for k in STAGES}
     for r in res:
         print(json.dumps({k: v for k, v in r.items() if k != "first_lives"}))
     print(f"{'stage':<12}" + "".join(f"{Path(r['run']).name:>22}" for r in res))
