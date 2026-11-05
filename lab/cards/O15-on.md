@@ -24,7 +24,7 @@ command: |
   ~/venvs/gpu/bin/python scripts/top_read.py $LAB_RUN/learn --nets $NET $LAB_RUN/learn/net.pt --device cuda:1 > $LAB_RUN/top_read.json 2>&1
 ---
 
-11-05 evening. The complete system as built today: v12 (credit in the agent's own progress sense), the memory (D055), the goal build (each body's star enters the network; the agent learns to name it), Terra's audits cut
+11-05 evening. The complete system as built today: v12 (credit in the agent's own progress sense), the memory (D055), star progression (D056: stars by canonical name, held stars per body left out of what Terra sees and never checked), the goal build (each body's star enters the network; the agent learns to name it), Terra's audits cut
 from 20 to 5 percent and checks only for tries whose own progress rose by 0.8 or more or whose event sense fired (O13-train's log:
 about 25 percent fewer checks for 15 of 18 steps). The saves are the lineage in runs/core/saves/o8; a copy taken at launch is
 O15-off's starting saves, so both arms start from the same game state.
