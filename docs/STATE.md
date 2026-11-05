@@ -67,11 +67,8 @@ success landed in Terra-dependent places and in memorised moments, not in the ag
 - Credit: the value discounts 0.997 a tick, so a reward halves every 23 s; a star touched 147 s after the release was worth 0.6
   of its 50 at the release, nothing at the pounds; steps were paid only by Terra's checks (3 each); its ratings were flat (R401).
 
-## Built today and running
-
-- one.py --frozen 1 --rt 1 (real-time frozen reads, latency logged), scripts/frozen_read.py (stage per life), scripts/ceiling.py
-  (state probes). Late pads come from the planner (one ~11-ms call per mode group, all plans on the same tick).
-- Learned state: runs/lab/O11-6/20261105-060124/learn; start-of-night net runs/lab/O10-trace18/20261104-201145.
+- Tools today: one.py --frozen 1 --rt 1, frozen_read.py, ceiling.py, refit.py; late pads come from the planner (one ~11-ms call
+  per mode group, all plans on one tick). Learned state: runs/lab/O11-6/20261105-060124/learn.
 
 ## The owner's direction (11-05)
 
