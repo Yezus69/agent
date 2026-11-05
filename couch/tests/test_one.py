@@ -1,3 +1,4 @@
+import pytest
 import numpy as np
 import torch
 
@@ -207,6 +208,14 @@ def test_every_body_plans_by_default():
     one = drv()
     a = one.play_args(["--run", "x", "--ckpt", "y"])
     assert a.plan == "all" and one.plan_mask(a.plan, 32).all() and not one.plan_mask("off", 32).any()
+
+
+def test_real_time_play_is_frozen_only():
+    one = drv()
+    a = one.play_args(["--run", "x", "--ckpt", "y", "--rt", "1", "--frozen", "1"])
+    assert a.rt and a.frozen
+    with pytest.raises(SystemExit):
+        one.play_args(["--run", "x", "--ckpt", "y", "--rt", "1"])
 
 
 def test_kept_lives_are_drawn_whole_and_keep_the_parity_of_their_body():

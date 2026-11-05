@@ -1897,9 +1897,13 @@ def play(a):
             q.start()
             procs.append(q)
     json.dump(vars(a) | {"init_updates": s0.get("updates")}, open(run / "config.json", "w"), indent=1)
-    from couch.adapter.fleet import make
-    env = make(n, Path(a.saves) if a.saves else run / "sims", a.seed, shards=min(8, n), buttons=BUTTONS, gpus=tuple(int(g) for g in a.gpus.split(",")),
-               restart_every=round(a.restart_every * 600))
+    if a.rt:
+        from couch.adapter.sm64_rt import RtFleet
+        env = RtFleet(n, Path(a.saves) if a.saves else run / "sims", a.seed, gpus=tuple(int(g) for g in a.gpus.split(",")), buttons=BUTTONS)
+    else:
+        from couch.adapter.fleet import make
+        env = make(n, Path(a.saves) if a.saves else run / "sims", a.seed, shards=min(8, n), buttons=BUTTONS, gpus=tuple(int(g) for g in a.gpus.split(",")),
+                   restart_every=round(a.restart_every * 600))
     senses = Senses(n, dev, a.reader)
     health = Health().to(dev).eval()
     hs = torch.load(CORE / "senses" / "health.pt", map_location=dev, weights_only=False)
@@ -1965,7 +1969,8 @@ def play(a):
                         "best_gap": 0.0, "w_max": 0.0, "gain": 0.0, "unc": 0.0, "v": 0.0, "stuck": 0, "ignored": 0, "goals": 0, "mile_goals": 0, "reached": 0, "ret_timeout": 0,
                         "anchor_lost": 0, "ret_plans": 0, "far_plans": 0, "rated_in": 0, "att": 0, "att_end": 0, "att_hit": 0, "att_terra": 0, "att_good": 0, "att_still": 0,
                         "att_gain": 0.0, "advised": 0, "own_up": 0.0, "ev_fires": 0, "adv_head": 0, "adv_rows": 0, "still_pick": 0.0, "tg_goals": 0, "pinned": 0, "moved": 0, "arrive_ahead": 0,
-                        "hot": 0, "check_pins": 0, "att_quick": 0, "waypoints": 0, "front_deaths": 0, "jammed": 0, "att_front": 0, "lost": 0, "bm_goals": 0, "live_pins": 0, "moved_on": 0, "att_own": 0, "att_wins": 0, "att_stay": 0, "att_wander": 0}
+                        "hot": 0, "check_pins": 0, "att_quick": 0, "waypoints": 0, "front_deaths": 0, "jammed": 0, "att_front": 0, "lost": 0, "bm_goals": 0, "live_pins": 0, "moved_on": 0, "att_own": 0, "att_wins": 0, "att_stay": 0, "att_wander": 0,
+                        "pad_ms": [], "late_pads": 0, "down": 0}
     acc = zero_acc()
     secs = collections.Counter()
 
@@ -2439,6 +2444,11 @@ def play(a):
             secs["think"] += c5 - c4
             frames = env.step(pads(hp, n))
             secs["env"] += time.perf_counter() - c5
+            if a.rt:
+                lat = env.latency_ms()
+                acc["pad_ms"].append(lat[np.isfinite(lat)])
+                acc["late_pads"] += int(env.late_actions().sum())
+                acc["down"] += int((~env.live()).sum())
             telem.add(t + off, env.telem())
             prev_pad, prev_h, prev_kind = hp, held, kind
             acc["press"] += hp[:, 1:].sum(0)
@@ -2485,6 +2495,11 @@ def play(a):
                                  "tg_goals": acc["tg_goals"], "pinned": acc["pinned"], "moved": acc["moved"], "arrive_ahead": acc["arrive_ahead"], "hot": acc["hot"], "check_pins": acc["check_pins"], "waypoints": acc["waypoints"], "jammed": acc["jammed"], "att_front": acc["att_front"], "lost": acc["lost"], "bm_goals": acc["bm_goals"], "live_pins": acc["live_pins"], "moved_on": acc["moved_on"], "ahead": int(aheads.sum()), "att_own": acc["att_own"], "att_wins": acc["att_wins"], "att_stay": acc["att_stay"], "att_wander": acc["att_wander"],
                                  "tg_by_mile": {int(q): int(((front.tgw[:front.n] > 0) & (front.mile[:front.n] == q)).sum()) for q in set(front.mile[:front.n][front.tgw[:front.n] > 0].tolist())},
                                  "top_prog": round(float(front.prog[:front.n].max()), 3) if front.n else None}
+                if a.rt:
+                    ms = np.concatenate(acc["pad_ms"]) if acc["pad_ms"] else np.zeros(1)
+                    rowl["rt"] = {"frame_to_pad_ms": {q: round(float(np.percentile(ms, p)), 1) for q, p in (("p50", 50), ("p95", 95), ("max", 100))},
+                                  "late_pads": round(acc["late_pads"] / max(acc["ticks"], 1), 4), "booting": round(acc["down"] / max(acc["ticks"], 1), 4),
+                                  "dropped_frames": int(env.stats()["dropped_frames"].sum()), "deadlines": env.deadline_stats()}
                 if thinker is not None:
                     rowl["thinker"] = dict(thinker.stats) | {"s2": s2.stats(), "bar": thinker.tbar.value(), "queue": len(thinker.queue), "cur_mile": thinker.cur_mile, "mile_places": sorted(mile_places),
                                                              "check_queue": len(thinker.cq), "checking": len(thinker.checking),
@@ -2658,8 +2673,8 @@ def play_args(argv):
     ap.add_argument("--event-pay", type=float, default=0.3, help="pay of a step toward another star (Terra's check or review); the current star's steps pay --check-pay")
     ap.add_argument("--events-max", type=int, default=4)
     a = ap.parse_args(argv)
-    if a.rt:
-        raise SystemExit("the real-time fleet is not wired into one yet")
+    if a.rt and not a.frozen:
+        raise SystemExit("real-time play is for frozen reads (H5); training runs lock-step")
     return a
 
 

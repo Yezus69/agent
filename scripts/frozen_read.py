@@ -1,0 +1,95 @@
+import glob
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ladder import POST
+
+GP_LAND = 0x0080023C
+STAGES = ("castle", "course", "chomp_1200", "post_300", "post_top", "pound", "release", "star")
+
+
+def load(run):
+    zs, nxt = [], None
+    for f in sorted(glob.glob(str(Path(run) / "telem" / "t*.npz"))):
+        k = int(Path(f).stem[1:])
+        if nxt is not None and k != nxt:
+            break
+        with np.load(f) as z:
+            zs.append({c: z[c] for c in ("level", "pos", "action", "stars")})
+        nxt = k + len(zs[-1]["level"])
+    return {c: np.concatenate([z[c] for z in zs]) for c in zs[0]}
+
+
+def stage(lv, pos, act, stars, b, s, e):
+    if e <= s:
+        return -1, {}
+    l, p, a, st = lv[s:e, b], pos[s:e, b], act[s:e, b].astype(np.int64), stars[s:e, b].astype(np.int64)
+    course = l == 9
+    dp = np.where(course, np.hypot(p[:, 0] - POST[0], p[:, 2] - POST[1]), np.inf)
+    land = np.r_[False, (a[1:] == GP_LAND) & (a[:-1] != GP_LAND)] & (dp < 60) & (p[:, 1] > 800)
+    hit = [bool((l == 6).any()), bool(course.any()), bool((dp < 1200).any()), bool((dp < 300).any()), bool(((dp < 60) & (p[:, 1] > 950)).any()),
+           bool(land.any()), int(land.sum()) >= 3, bool((st[1:] > st[:-1]).any() if len(st) > 1 else False)]
+    first = {}
+    for name, m in zip(STAGES[:5], ((l == 6), course, dp < 1200, dp < 300, (dp < 60) & (p[:, 1] > 950))):
+        if m.any():
+            first[name] = round(float(np.argmax(m)) / 10, 1)
+    return max([k for k, h in enumerate(hit) if h], default=-1), first | {"pounds": int(land.sum())}
+
+
+def read(run):
+    run = Path(run)
+    D = load(run)
+    lv, pos, act, stars = D["level"], D["pos"], D["action"], D["stars"]
+    T, B = lv.shape
+    lives = [json.loads(x) for x in open(run / "lives.jsonl")]
+    ends = {}
+    for L in lives:
+        ends.setdefault(L["body"], []).append(L)
+    rows = [(L["body"], max(0, L["start"]), min(T, L["end"]), L["why"]) for L in lives]
+    seen = {L["body"] for L in lives}
+    for b in range(B):
+        last = max((L["end"] for L in ends.get(b, [])), default=0)
+        if last < T - 1:
+            rows.append((b, last, T, "running"))
+    reach = np.zeros(len(STAGES), int)
+    pounds = releases = star_lives = 0
+    for b, s, e, why in rows:
+        k, f = stage(lv, pos, act, stars, b, s, e)
+        reach[:k + 1] += 1
+        pounds += f.get("pounds", 0)
+    first_reach, firsts = np.zeros(len(STAGES), int), []
+    for b in range(B):
+        L = sorted(ends.get(b, []), key=lambda x: x["start"])
+        e = min(T, L[0]["end"]) if L else T
+        k, f = stage(lv, pos, act, stars, b, 0, e)
+        first_reach[:k + 1] += 1
+        firsts.append(f | {"body": b, "life_s": round(e / 10, 1), "ended": L[0]["why"] if L else "running"})
+    bh = T * B / 36000
+    out = {"run": str(run), "bodies": int(B), "ticks": int(T), "body_hours": round(bh, 2), "lives": len(rows),
+           "lives_reaching": dict(zip(STAGES, reach.tolist())), "per_body_hour": {k: round(v / bh, 3) for k, v in zip(STAGES, reach.tolist())},
+           "first_life_from_power_on": dict(zip(STAGES, first_reach.tolist())), "pounds_on_post": int(pounds), "pounds_per_body_hour": round(pounds / bh, 3),
+           "star_events": sum(1 for x in open(run / "events.jsonl") if '"kind": "star"' in x), "telemetry_star_increases": int((np.diff(stars.astype(np.int64), axis=0) > 0).sum()),
+           "first_lives": firsts}
+    logs = [json.loads(x) for x in open(run / "log.jsonl")] if (run / "log.jsonl").exists() else []
+    rt = [r["rt"] for r in logs if "rt" in r]
+    if rt:
+        out["real_time"] = {"windows": len(rt), "frame_to_pad_ms_p50_median": float(np.median([r["frame_to_pad_ms"]["p50"] for r in rt])),
+                            "frame_to_pad_ms_p95_max": max(r["frame_to_pad_ms"]["p95"] for r in rt), "frame_to_pad_ms_max": max(r["frame_to_pad_ms"]["max"] for r in rt),
+                            "late_pads_mean": round(float(np.mean([r["late_pads"] for r in rt])), 4), "late_pads_max": max(r["late_pads"] for r in rt),
+                            "booting_mean": round(float(np.mean([r["booting"] for r in rt])), 4), "dropped_frames": rt[-1]["dropped_frames"]}
+    return out
+
+
+if __name__ == "__main__":
+    res = [read(r) for r in sys.argv[1:]]
+    for r in res:
+        print(json.dumps({k: v for k, v in r.items() if k != "first_lives"}))
+    print(f"{'stage':<12}" + "".join(f"{Path(r['run']).name:>22}" for r in res))
+    for k in STAGES:
+        print(f"{k:<12}" + "".join(f"{r['lives_reaching'][k]:>8} lives {r['per_body_hour'][k]:>6.2f}/bh" for r in res))
+    print(f"{'first life':<12}" + "".join(f"{'  '.join(str(r['first_life_from_power_on'][k]) for k in STAGES):>22}" for r in res))
+    json.dump(res, open(Path(sys.argv[1]).parent / "frozen_read.json", "w"), indent=1)
