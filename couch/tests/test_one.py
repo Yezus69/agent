@@ -1984,6 +1984,83 @@ def test_replays_saved_before_tasks_existed_load_with_no_task(tmp_path):
     assert (back.tk[:120, 0] == 3).all()
 
 
+def test_memory_changes_nothing_until_its_read_out_learns():
+    from couch.agent.one import NMEM, state, with_mem
+    torch.manual_seed(0)
+    net = Net("S", ctx=16)
+    h = torch.randn(2, 7, net.d)
+    assert torch.equal(with_mem(net, h, torch.randn(2, NMEM)), h)
+    _, bt = task_batch()
+    with torch.no_grad():
+        assert torch.equal(state(net, bt, 120), net(bt["x"][:, :120], bt["a"][:, :120], bt["sc"][:, :120], bt["f"][:, :120]))
+
+
+def test_the_memory_played_tick_by_tick_is_the_memory_the_learner_unrolls():
+    from couch.agent.one import NMEM, mem_tick, with_mem
+    torch.manual_seed(0)
+    net = Net("S", ctx=16)
+    with torch.no_grad():
+        net.mem_out.weight.normal_(std=0.1)
+    h, m0 = torch.randn(3, 9, net.d), torch.randn(3, NMEM)
+    m, played, stored = m0, [], []
+    with torch.no_grad():
+        for t in range(9):
+            stored.append(m)
+            o, m = mem_tick(net, h[:, t], m)
+            played.append(o)
+        unrolled = with_mem(net, h, m0)
+    assert torch.allclose(torch.stack(played, 1), unrolled, atol=1e-5)
+    with torch.no_grad():
+        later = with_mem(net, h[:, 4:], stored[4])
+    assert torch.allclose(later, unrolled[:, 4:], atol=1e-5)
+
+
+def test_the_memory_at_a_tick_holds_only_earlier_ticks():
+    from couch.agent.one import NMEM, with_mem
+    torch.manual_seed(0)
+    net = Net("S", ctx=16)
+    with torch.no_grad():
+        net.mem_out.weight.normal_(std=0.1)
+    h, m0 = torch.randn(2, 12, net.d), torch.zeros(2, NMEM)
+    h2 = h.clone()
+    h2[:, 6:] += 5.0
+    with torch.no_grad():
+        a, b = with_mem(net, h, m0) - h, with_mem(net, h2, m0) - h2
+    assert torch.allclose(a[:, :7], b[:, :7], atol=1e-6) and not torch.allclose(a[:, 7:], b[:, 7:])
+
+
+def test_the_learner_trains_the_memory_only_when_asked_and_its_read_out_can_start_learning():
+    torch.manual_seed(0)
+    _, bt = task_batch()
+    bt["mem"] = torch.randn_like(bt["mem"].float()).to(bt["mem"].dtype)
+    out = []
+    for m in (0.0, 1.0):
+        torch.manual_seed(0)
+        net, th = Net("S", ctx=16), TwoHot()
+        loss, _ = train_loss(net, th, bt, P=8, w={t: 0.0 for t in TERMS} | {"rec": 1.0, "dead": 1.0, "mem": m}, S=4, KD=4, gen=torch.Generator().manual_seed(1))
+        loss.backward()
+        out.append((float(loss), float(net.mem_out.weight.grad.abs().sum()) if net.mem_out.weight.grad is not None else 0.0))
+    assert out[0][0] == out[1][0] and out[0][1] == 0.0 and out[1][1] > 0
+
+
+def test_replays_keep_the_memory_and_old_replays_start_it_empty(tmp_path):
+    from couch.agent.one import keep
+    from scripts.one import Frozen
+    ring, _ = task_batch()
+    ring.mem[:120, 0] = 0.5
+    res = Ring(1024, 1)
+    assert keep(res, ring, 0, 100, 0) == 101 and (res.mem[:101, 0] == 0.5).all()
+    ring.add(*[np.zeros_like(v) for v in (ring.x[0], ring.a[0])], np.zeros(2, bool), np.ones(2, bool), np.zeros(2, bool), np.zeros(2, np.uint8), np.zeros(2, np.int32), np.zeros_like(ring.sc[0]))
+    assert (ring.mem[(ring.t - 1) % ring.c] == 0).all()
+    ring.save(tmp_path / "new.npz")
+    with np.load(tmp_path / "new.npz") as z:
+        np.savez(tmp_path / "old.npz", **{k: z[k] for k in z.files if k != "mem"})
+    assert (Frozen(str(tmp_path / "old.npz")).mem == 0).all()
+    back = Ring(2 * 128, 2)
+    back.load(tmp_path / "new.npz")
+    assert (back.mem[:120, 0] == 0.5).all()
+
+
 def test_kept_lives_carry_their_task():
     from couch.agent.one import keep
     ring, _ = task_batch()

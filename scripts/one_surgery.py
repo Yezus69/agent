@@ -9,7 +9,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from couch.agent.one import CHUNK, SIL, SPEC, STICK, TwoHot, fetch, logp, pad32, plan, policy, train_loss
+from couch.agent.one import CHUNK, SIL, SPEC, STICK, TwoHot, fetch, live, logp, pad32, plan, policy, state, train_loss
 from one import load_net, npz_memmap
 
 TERMS = ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "awr", "kl", "kr", "place", "inv", "goal", "gpi", "adv", "ev", "sil")
@@ -22,7 +22,7 @@ class Saved:
         self.c, self.n = self.x.shape[:2]
         for k in SPEC:
             if k != "x":
-                setattr(self, k, np.asarray(z[k]) if k in z.files else np.full((self.c, self.n, *SPEC[k][0]), -1, np.int16 if k == "adv" else np.int8))
+                setattr(self, k, np.asarray(z[k]) if k in z.files else np.zeros((self.c, self.n, *SPEC[k][0]), np.float16) if k == "mem" else np.full((self.c, self.n, *SPEC[k][0]), -1, np.int16 if k == "adv" else np.int8))
         self.meta = np.array([int(z["t"]), 0, 0, 0])
 
     @property
@@ -54,7 +54,7 @@ def weights(a, b):
 
 
 def pulls(net, th, ring, rng, dev, P, T, batches):
-    w0 = {k: 0.0 for k in TERMS}
+    w0 = {k: 0.0 for k in TERMS} | ({"mem": 1.0} if live(net.mem_out) else {})
     share = {}
     for _ in range(batches):
         bt = fetch(ring, *windows_at(ring, rng, 8, P + T), P + T, dev)
@@ -97,7 +97,7 @@ def heads(net, th, ring, rng, dev, P, T, batches, KMAX=17, M=15):
         bt = fetch(ring, *windows_at(ring, rng, 8, P + T), P + T, dev)
         T1 = bt["x"].shape[1] - 1
         with torch.autocast("cuda", torch.bfloat16):
-            h = net(bt["x"][:, :T1], bt["a"][:, :T1], bt["sc"][:, :T1], bt["f"][:, :T1]).float()
+            h = state(net, bt, T1).float()
         B = h.shape[0]
         jm = bt["jd"][:, P:T1].bool()
         v = net.values(h[:, P:], th)[..., 0]
@@ -222,7 +222,7 @@ def credit(start, end, ring, dev, ahead=(3, 10, 30), samples=4000, seed=0):
             lps = []
             for net in (start, end):
                 with torch.autocast("cuda", torch.bfloat16):
-                    h = net(bt["x"][:, :301], bt["a"][:, :301], bt["sc"][:, :301], bt["f"][:, :301])
+                    h = state(net, bt, 301)
                 lps.append(logp(net.pi(h[:, -1]).float(), act))
             dl.append((lps[1] - lps[0]).cpu())
         d = torch.cat(dl)
@@ -242,7 +242,7 @@ def steps(net, th, ring, dev, P, before=15, after=30, K=10, most=256):
         r_, b_ = rr[i:i + 32], bb[i:i + 32]
         bt = fetch(ring, r_ - before - P, b_, P + before + after, dev)
         with torch.autocast("cuda", torch.bfloat16):
-            h = net(bt["x"], bt["a"], bt["sc"], bt["f"])
+            h = state(net, bt, bt["x"].shape[1])
             phi = net.prog(h).float()[..., 0]
             rise.append((phi[:, P + before + after] - phi[:, P]).cpu())
             h0 = h[:, P]

@@ -11,7 +11,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import one as drv
-from couch.agent.one import SIL, STICK, fetch
+from couch.agent.one import SIL, STICK, fetch, state
 from ladder import POST
 from landings import telemetry
 
@@ -106,7 +106,7 @@ def body_sense(net, ring, S, off, lo, hi, dev, P=128, L=128, n=64, seed=0):
     for i in range(0, n, 16):
         bt = fetch(ring, s0[i:i + 16] + off - P, bb[i:i + 16], P + L, dev)
         with torch.no_grad(), torch.autocast(dev.type, torch.bfloat16, enabled=dev.type == "cuda"):
-            h = net(bt["x"], bt["a"], bt["sc"], bt["f"]).float().cpu().numpy()
+            h = state(net, bt, bt["x"].shape[1]).float().cpu().numpy()
         for j in range(len(bt["x"])):
             t = s0[i + j] + np.arange(L)
             ok = S["lit"][t, bb[i + j]]
@@ -130,7 +130,7 @@ def policy(run, S, nets, dev):
             L = max(e - s for _, s, e in ch) + 1
             bt = fetch(ring, np.array([s + off - P for _, s, _ in ch]), np.array([b for b, _, _ in ch]), P + L, dev)
             with torch.no_grad(), torch.autocast(dev.type, torch.bfloat16, enabled=dev.type == "cuda"):
-                h = net(bt["x"], bt["a"], bt["sc"], bt["f"]).float()
+                h = state(net, bt, bt["x"].shape[1]).float()
                 z = torch.sigmoid(net.pi(h).float()[..., STICK + 2]).cpu().numpy()
             h = h.cpu().numpy()
             for j, (b, s, e) in enumerate(ch):

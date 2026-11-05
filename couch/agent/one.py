@@ -28,9 +28,10 @@ WANDER = 8 * NMOVE
 EDGE = tuple(c for c in range(25) if c // 5 in (0, 4) or c % 5 in (0, 4))
 NPLACE = 128
 NTASK = 160
+NMEM = 256
 HAZ = 60
 SIL = 30
-NEW = ("goal.", "gn.", "adv.", "ev.", "dyn.", "dyn2.", "inv.", "place.", "task.", "task_in.")
+NEW = ("goal.", "gn.", "adv.", "ev.", "dyn.", "dyn2.", "inv.", "place.", "task.", "task_in.", "mem_ih.", "mem_hh.", "mem_out.")
 SIZES = {"S": dict(d=384, layers=6, heads=6, dyn=1024), "M": dict(d=768, layers=12, heads=12, dyn=2048), "L": dict(d=1024, layers=16, heads=16, dyn=3072)}
 
 
@@ -189,7 +190,10 @@ class Net(nn.Module):
         self.pi, self.v, self.rew, self.dead, self.pain, self.prog, self.sense = mlp(NA), mlp(2 * BINS), mlp(BINS), mlp(1), mlp(1), mlp(1), mlp(NSC)
         self.adv, self.ev, self.place, self.task = mlp(NMOVE), mlp(1), mlp(NPLACE), mlp(NTASK)
         self.task_in = nn.Embedding(NTASK, d)
-        nn.init.zeros_(self.task_in.weight)
+        self.mem_ih, self.mem_hh, self.mem_out = nn.Linear(d, 3 * NMEM), nn.Linear(NMEM, 3 * NMEM), nn.Linear(NMEM, d)
+        for m in (self.task_in, self.mem_out):
+            nn.init.zeros_(m.weight)
+        nn.init.zeros_(self.mem_out.bias)
         self.inv = nn.Sequential(nn.Linear(2 * d, 512), nn.GELU(), nn.Linear(512, CHUNK * NA))
         self.gn = nn.LayerNorm(d)
         self.goal = nn.Sequential(nn.Linear(3 * d, 512), nn.GELU(), nn.Linear(512, 512), nn.GELU(), nn.Linear(512, NA + NG))
@@ -357,8 +361,8 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
 SPEC = {"x": ((GRID[0], GRID[1], K), torch.int8), "a": ((1 + NB,), torch.uint8), "r": ((), torch.float32), "G": ((), torch.float32), "cnt": ((), torch.float32),
         "pain": ((), torch.float32), "f": ((), torch.bool), "dead": ((), torch.bool), "h": ((), torch.bool), "lit": ((), torch.bool), "mode": ((), torch.uint8),
         "lid": ((), torch.int32), "tg": ((), torch.int16), "seg": ((), torch.int64), "sc": ((NSC,), torch.float16), "pp": ((NA,), torch.float16), "rt": ((), torch.float16), "jd": ((), torch.bool), "hot": ((), torch.bool),
-        "adv": ((4,), torch.int16), "ev": ((), torch.int8), "pl": ((), torch.int16), "kw": ((), torch.float16), "pr": ((NA,), torch.float16), "tk": ((), torch.int16)}
-FIELDS = ("x", "a", "r", "G", "pain", "f", "dead", "h", "lit", "lid", "tg", "sc", "pp", "rt", "jd", "adv", "ev", "pl", "kw", "pr", "hot", "tk")
+        "adv": ((4,), torch.int16), "ev": ((), torch.int8), "pl": ((), torch.int16), "kw": ((), torch.float16), "pr": ((NA,), torch.float16), "tk": ((), torch.int16), "mem": ((NMEM,), torch.float16)}
+FIELDS = ("x", "a", "r", "G", "pain", "f", "dead", "h", "lit", "lid", "tg", "sc", "pp", "rt", "jd", "adv", "ev", "pl", "kw", "pr", "hot", "tk", "mem")
 
 
 class Ring:
@@ -404,7 +408,7 @@ class Ring:
         self.x[k], self.a[k], self.f[k], self.lit[k], self.h[k], self.mode[k], self.lid[k], self.seg[k], self.sc[k] = x, a, f, lit, h, mode, lid, seg, sc
         self.tg[k] = np.arange(self.n)
         self.r[k], self.G[k], self.cnt[k], self.pain[k], self.dead[k], self.pp[k], self.rt[k], self.jd[k] = 0.0, 0.0, 0.0, 0.0, False, 0.0, np.nan, False
-        self.adv[k], self.ev[k], self.pl[k], self.tk[k], self.kw[k], self.pr[k], self.hot[k] = -1, -1, -1, -1, 1.0, 0.0, False
+        self.adv[k], self.ev[k], self.pl[k], self.tk[k], self.kw[k], self.pr[k], self.hot[k], self.mem[k] = -1, -1, -1, -1, 1.0, 0.0, False, 0.0
         self.t = t + 1
         return t
 
@@ -558,6 +562,37 @@ def with_task(net, h, tk):
     return h + net.task_in(tk.clamp(min=0).long()).to(h.dtype) * (tk >= 0).unsqueeze(-1).to(h.dtype)
 
 
+def live(m):
+    return bool(m.weight.abs().sum() > 0)
+
+
+def mem_cell(net, h, m):
+    gi, gh = net.mem_ih(h).float(), net.mem_hh(m.to(h.dtype)).float()
+    r, z = torch.sigmoid(gi[..., :NMEM] + gh[..., :NMEM]), torch.sigmoid(gi[..., NMEM:2 * NMEM] + gh[..., NMEM:2 * NMEM])
+    return (1 - z) * torch.tanh(gi[..., 2 * NMEM:] + r * gh[..., 2 * NMEM:]) + z * m.float()
+
+
+def mem_tick(net, h, m):
+    return h + net.mem_out(m.to(h.dtype)).to(h.dtype), mem_cell(net, h, m)
+
+
+def with_mem(net, h, m0):
+    m, out = m0.float(), []
+    for t in range(h.shape[1]):
+        o, m = mem_tick(net, h[:, t], m)
+        out.append(o)
+    return torch.stack(out, 1)
+
+
+def state(net, bt, T):
+    h = net(bt["x"][:, :T], bt["a"][:, :T], bt["sc"][:, :T], bt["f"][:, :T])
+    if "mem" in bt and live(net.mem_out):
+        h = with_mem(net, h, bt["mem"][:, 0])
+    if "tk" in bt and live(net.task_in):
+        h = with_task(net, h, bt["tk"][:, :T])
+    return h
+
+
 def advantage(th, vl, G, par):
     return G - th.mean(vl[torch.arange(len(par), device=vl.device), :, 1 - par])
 
@@ -603,8 +638,9 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
     x, a, sc, f = bt["x"], bt["a"], bt["sc"], bt["f"]
     T = x.shape[1] - 1
     h_raw = net(x[:, :T], a[:, :T], sc[:, :T], f[:, :T])
+    h_mem = with_mem(net, h_raw, bt["mem"][:, 0]) if w.get("mem", 0.0) > 0 and "mem" in bt else h_raw
     tk = bt["tk"][:, :T] if "tk" in bt else None
-    h = with_task(net, h_raw, tk) if w.get("task", 0.0) > 0 and tk is not None else h_raw
+    h = with_task(net, h_mem, tk) if w.get("task", 0.0) > 0 and tk is not None else h_mem
     B, dev = h.shape[0], h.device
     zero = torch.zeros((), device=dev)
     act, held, pp = a[:, 1:T + 1], bt["h"][:, 1:T + 1], bt["pp"][:, :T]
@@ -774,7 +810,7 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
     if w.get("task", 0.0) > 0 and tk is not None:
         on = (tk >= 0) & (pos > 0)
         if int(on.sum()):
-            l_task = F.cross_entropy(net.task(h_raw[on]).float(), tk[on].long())
+            l_task = F.cross_entropy(net.task(h_mem[on]).float(), tk[on].long())
         st["task_rows"] = float(on.sum())
     l_goal = l_gpi = zero
     if eg is not None:
@@ -806,9 +842,7 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
 def dream(net, th, bt, P, picks=16, n=64, k=10, kappa=2.0, m=None, pw=1.0, depth=3, gen=None, rng=None, death=0.0, front=None):
     x, a, sc, f = bt["x"], bt["a"], bt["sc"], bt["f"]
     T = x.shape[1] - 1
-    h = net(x[:, :T], a[:, :T], sc[:, :T], f[:, :T])
-    if "tk" in bt:
-        h = with_task(net, h, bt["tk"][:, :T])
+    h = state(net, bt, T)
     ok = (~bt["h"][:, 1:T + 1]) & bt["lit"][:, :T]
     ok[:, :P] = False
     rng = rng or np.random.default_rng()
@@ -941,7 +975,7 @@ def keep(res, ring, lo, hi, i):
         return 0
     dst = (res.t + np.arange(m)) % res.c
     res.jd[dst, 0] = False
-    for name in ("x", "a", "r", "G", "cnt", "pain", "f", "dead", "h", "lit", "mode", "lid", "tg", "sc", "pp", "rt", "adv", "ev", "pl", "kw", "pr", "hot", "tk"):
+    for name in ("x", "a", "r", "G", "cnt", "pain", "f", "dead", "h", "lit", "mode", "lid", "tg", "sc", "pp", "rt", "adv", "ev", "pl", "kw", "pr", "hot", "tk", "mem"):
         getattr(res, name)[dst, 0] = getattr(ring, name)[k, i]
     res.seg[dst, 0] = int(res.meta[2]) + 1
     res.f[dst[0], 0] = True

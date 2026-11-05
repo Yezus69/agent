@@ -15,7 +15,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import CHUNK, NA, NPLACE, NSC, NTASK, STICK, Net, TwoHot, densify, fetch, fit_state, kl_probs, move_code, own_pay, pad32, policy, publish, spread, train_loss, windows, with_task
+from couch.agent.one import CHUNK, NA, NMEM, NPLACE, NSC, NTASK, STICK, Net, TwoHot, densify, fetch, fit_state, kl_probs, live, mem_tick, move_code, own_pay, pad32, policy, publish, spread, train_loss, windows, with_task
 
 SC_KEEP = [0, 1, 2, 3, 4, 5, 8, 9]
 CORE = Path("/home/yezus/agent/runs/core")
@@ -81,6 +81,7 @@ class Frozen:
         self.adv = np.asarray(z["adv"]) if "adv" in z.files else np.full((self.c, self.n, 4), -1, np.int16)
         self.ev = np.asarray(z["ev"]) if "ev" in z.files else np.full((self.c, self.n), -1, np.int8)
         self.tk = np.asarray(z["tk"]) if "tk" in z.files else np.full((self.c, self.n), -1, np.int16)
+        self.mem = np.asarray(z["mem"]) if "mem" in z.files else np.zeros((self.c, self.n, NMEM), np.float16)
         self.pl = np.load(pl).astype(np.int16) if pl and pl != "-" else np.asarray(z["pl"]) if "pl" in z.files else np.full((self.c, self.n), -1, np.int16)
         mode = np.asarray(z["mode"]) if "mode" in z.files else None
         self.kw = np.where(mode == 3, 0.0, 1.0).astype(np.float16) if mode is not None and "kw" not in z.files else np.asarray(z["kw"]) if "kw" in z.files else np.ones((self.c, self.n), np.float16)
@@ -160,7 +161,7 @@ def weights_for(a):
     return {"rec": 1.0, "cons": a.cons_w, "dec": 0.25, "v": 1.0, "rew": 1.0, "dead": 1.0, "pain": 1.0, "prog": getattr(a, "prog_w", 1.0), "imag": 0.25, "awr": getattr(a, "awr", 1.0),
             "kl": a.kl, "kr": getattr(a, "kr", 0.5), "sig": getattr(a, "sig", 0.5), "beta": getattr(a, "beta", 1.0), "goal": 1.0, "gpi": 1.0, "place": 0.5, "inv": 0.5,
             "sil": getattr(a, "sil", 1.0), "sil_other": getattr(a, "sil_other", 0.1), "step": getattr(a, "step_w", 0.0), "estart": float(getattr(a, "event_starts", 0)),
-            "sil_trunk": getattr(a, "sil_trunk", 0.0), "inv_trunk": getattr(a, "inv_trunk", 0.0), "task": getattr(a, "task", 0.0)}
+            "sil_trunk": getattr(a, "sil_trunk", 0.0), "inv_trunk": getattr(a, "inv_trunk", 0.0), "task": getattr(a, "task", 0.0), "mem": getattr(a, "mem", 0.0)}
 
 
 def finite_step(net, opt, loss, clip=10.0):
@@ -1946,7 +1947,9 @@ def play(a):
         thinker = Thinker(a, run, ring, lives, s2, game_config("sm64")["brief"], counters.held if counters is not None else (lambda i: 0), places)
         thinker.res, thinker.vault = reserve, vault
     cache = Cache(net, n, dev)
-    task_on = a.task > 0 or bool(net.task_in.weight.abs().sum() > 0)
+    task_on = a.task > 0 or live(net.task_in)
+    mem_on = a.mem > 0 or live(net.mem_out)
+    mem_now = torch.zeros(n, NMEM, device=dev)
     teach_task = task_on and learn and thinker is not None and a.task > 0
     task_q = torch.full((n, NTASK), 1.0 / NTASK, device=dev)
     own_task = task_q.argmax(-1)
@@ -2102,6 +2105,9 @@ def play(a):
                     ring.hurt(row - int(back[i]), int(i), int(lost[i]))
             with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
                 h = step(net, cache, tok.to(torch.int8), torch.as_tensor(prev_pad, device=dev), torch.as_tensor(sc, device=dev), torch.as_tensor(first, device=dev))
+                if mem_on:
+                    ring.mem[row % ring.c] = mem_now.cpu().numpy()
+                    h, mem_now = mem_tick(net, h, mem_now)
                 if task_on:
                     q = net.task(h).float().softmax(-1)
                     task_q = torch.where(torch.as_tensor(first, device=dev)[:, None], q, 0.995 * task_q + 0.005 * q)
@@ -2618,6 +2624,7 @@ def play_args(argv):
     ap.add_argument("--sil-other", type=float, default=0.1, help="weight of imitating the pads before a verified step toward another star, relative to the current star's steps")
     ap.add_argument("--sil-trunk", type=float, default=0.0, help="scale of the self-imitation gradient that also reaches the shared trunk, so the state learns what separates a successful press from a look-alike one (0: the policy head alone)")
     ap.add_argument("--task", type=float, default=0.0, help="weight of learning which star the body is working toward (the thinker's milestone's star in training) from the agent's own state; the star enters the state through an embedding that starts at zero, so one network can hold every star; frozen play uses the agent's own estimate (0: off)")
+    ap.add_argument("--mem", type=float, default=0.0, help="give each body a recurrent memory the network reads every tick, beyond its 25.6-s attention window: a gated state updated from the network's own state, stored in the replay so the learner unrolls it through each window; its read-out starts at zero (0: off)")
     ap.add_argument("--inv-trunk", type=float, default=0.0, help="scale of the inverse-dynamics gradient taken from the trunk state at the chunk's start instead of the frame encoder, so the state must hold the body's condition that decides what a press does (0: frame encoder)")
     ap.add_argument("--step-w", type=float, default=1.0, help="weight of ranking the progress sense by verified steps: within a life, moments after a step rank above those before it, and the last seconds before a step rise")
     ap.add_argument("--event-starts", type=int, default=1, help="half of the imagined roll-outs in a window with an event start in the 3 s before it")
