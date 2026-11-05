@@ -1428,6 +1428,18 @@ def test_presses_within_two_seconds_make_one_try_shown_with_a_frame_from_before_
     assert th.stats["check_dropped"] == 1 and len(th.cq) == 1
 
 
+def test_a_try_during_which_the_event_sense_rose_is_checked_before_plain_presses(tmp_path):
+    one, ring, th = check_thinker(tmp_path, n=2)
+    th.anchor(0, 100, 0, 9.0)
+    th.anchor(1, 100, 0, 5.0)
+    th.lift(1, 0.8)
+    th.step(150, 0)
+    kinds = sorted((c["kind"], c["body"]) for c in th.cq)
+    assert kinds == [(0, 0), (1, 1)]
+    th.cq.sort(key=lambda c: (c["kind"], c["near"], c["born"]))
+    assert th.cq[-1]["body"] == 1
+
+
 def test_a_try_terra_finds_done_pays_once_labels_the_event_sense_and_pins_the_spot(tmp_path):
     one, ring, th = check_thinker(tmp_path)
     th.anchor(0, 100, 0, 0.9)

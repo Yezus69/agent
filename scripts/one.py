@@ -1025,6 +1025,11 @@ class Thinker:
         else:
             a["last"], a["kind"], a["near"] = int(t), max(a["kind"], int(kind)), max(a["near"], float(near))
 
+    def lift(self, i, v):
+        a = self.anchors.get(int(i))
+        if a is not None and a["life"] == int(self.lives.lid[i]):
+            a["kind"], a["ev"] = max(a["kind"], 1), max(a.get("ev", 0.0), float(v))
+
     def clog(self, c, what, **kw):
         jsonl(self.run / "clips.jsonl", {"what": what, "body": c["body"], "life": c["life"], "first": c["first"], "last": c["last"], "kind": c["kind"], "near": round(float(c["near"]), 3),
                                          "mile": c["mile"]} | kw)
@@ -2069,6 +2074,9 @@ def play(a):
                 gp = net.gout(h, gvec)[..., NA_:].float().softmax(-1)
             vt_np, phi_np, ev_np = vt.cpu().numpy(), phi.cpu().numpy(), evp.cpu().numpy()
             a_ev[:] = np.where(a_code >= 0, np.maximum(a_ev, ev_np), 0.0)
+            if thinker is not None:
+                for i in np.flatnonzero(ev_np >= a.win_ev):
+                    thinker.lift(i, ev_np[i])
             c2 = time.perf_counter()
             secs["net"] += c2 - c1
             place_now = np.where(plq.cpu().numpy() >= 0.5, pli.cpu().numpy(), -1)
