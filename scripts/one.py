@@ -15,7 +15,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import CHUNK, NA, NMEM, NPLACE, NSC, NTASK, STICK, Net, TwoHot, densify, fetch, fit_state, kl_probs, live, mem_tick, move_code, own_pay, pad32, policy, publish, spread, train_loss, windows, with_task
+from couch.agent.one import CHUNK, NA, NMEM, NPLACE, NSC, STICK, Net, TwoHot, densify, fetch, fit_state, kl_probs, live, mem_tick, move_code, own_pay, pad32, policy, publish, spread, train_loss, windows
 
 SC_KEEP = [0, 1, 2, 3, 4, 5, 8, 9]
 CORE = Path("/home/yezus/agent/runs/core")
@@ -1947,12 +1947,9 @@ def play(a):
         thinker = Thinker(a, run, ring, lives, s2, game_config("sm64")["brief"], counters.held if counters is not None else (lambda i: 0), places)
         thinker.res, thinker.vault = reserve, vault
     cache = Cache(net, n, dev)
-    task_on = a.task > 0 or live(net.task_in)
     mem_on = a.mem > 0 or live(net.mem_out)
     mem_now = torch.zeros(n, NMEM, device=dev)
-    teach_task = task_on and learn and thinker is not None and a.task > 0
-    task_q = torch.full((n, NTASK), 1.0 / NTASK, device=dev)
-    own_task = task_q.argmax(-1)
+    teach_task = learn and thinker is not None and a.task > 0
     front = Frontier(a.front_cap)
     if src is not None and (src / "frontier.npz").exists():
         front.load(src / "frontier.npz")
@@ -2108,16 +2105,12 @@ def play(a):
                 if mem_on:
                     ring.mem[row % ring.c] = mem_now.cpu().numpy()
                     h, mem_now = mem_tick(net, h, mem_now)
-                if task_on:
-                    q = net.task(h).float().softmax(-1)
-                    task_q = torch.where(torch.as_tensor(first, device=dev)[:, None], q, 0.995 * task_q + 0.005 * q)
-                    own_task = task_q.argmax(-1)
-                    tk_now = torch.as_tensor(thinker.tasks(), device=dev) if teach_task else own_task
-                    h = with_task(net, h, tk_now)
-                    if teach_task:
-                        ring.tk[row % ring.c] = tk_now.cpu().numpy()
-                        acc["task_n"] += int((tk_now >= 0).sum())
-                        acc["task_agree"] += int(((own_task == tk_now) & (tk_now >= 0)).sum())
+                if teach_task:
+                    tk_now = thinker.tasks()
+                    ring.tk[row % ring.c] = tk_now
+                    own = net.task(h).float().argmax(-1).cpu().numpy()
+                    acc["task_n"] += int((tk_now >= 0).sum())
+                    acc["task_agree"] += int(((own == tk_now) & (tk_now >= 0)).sum())
                 lg = net.pi(h).float()
                 vt = net.values(h, th).min(-1).values.float()
                 e_now = norm(net.gemb(tok.to(torch.int8)).float(), dim=-1)
@@ -2530,9 +2523,8 @@ def play(a):
                     rowl["rt"] = {"frame_to_pad_ms": {q: round(float(np.percentile(ms, p)), 1) for q, p in (("p50", 50), ("p95", 95), ("max", 100))} if ms.size else None,
                                   "late_pads": round(acc["late_pads"] / max(acc["ticks"], 1), 4), "booting": round(acc["down"] / max(acc["ticks"], 1), 4),
                                   "dropped_frames": int(env.stats()["dropped_frames"].sum()), "deadlines": env.deadline_stats()}
-                if task_on:
-                    rowl["task"] = {"own": np.bincount(own_task.cpu().numpy(), minlength=NTASK).nonzero()[0].tolist(),
-                                    "agree_with_teacher": round(acc["task_agree"] / acc["task_n"], 3) if acc["task_n"] else None}
+                if teach_task:
+                    rowl["task_agree_with_teacher"] = round(acc["task_agree"] / acc["task_n"], 3) if acc["task_n"] else None
                 if s2 is not None:
                     rowl["llm_calls_per_body_hour"] = round((s2.count - llm0) / max(acc["ticks"] / 36000, 1e-9), 1)
                     llm0 = s2.count
@@ -2623,7 +2615,7 @@ def play_args(argv):
     ap.add_argument("--sil", type=float, default=1.0, help="weight of imitating the pads pressed in the 3 s before each step Terra verified, averaged over those rows alone")
     ap.add_argument("--sil-other", type=float, default=0.1, help="weight of imitating the pads before a verified step toward another star, relative to the current star's steps")
     ap.add_argument("--sil-trunk", type=float, default=0.0, help="scale of the self-imitation gradient that also reaches the shared trunk, so the state learns what separates a successful press from a look-alike one (0: the policy head alone)")
-    ap.add_argument("--task", type=float, default=0.0, help="weight of learning which star the body is working toward (the thinker's milestone's star in training) from the agent's own state; the star enters the state through an embedding that starts at zero, so one network can hold every star; frozen play uses the agent's own estimate (0: off)")
+    ap.add_argument("--task", type=float, default=0.0, help="weight of learning, from the agent's own state and memory, which star the body is working toward - a head taught by the star of the thinker's milestone for the body, so the shared state holds the goal and every head can use it (0: off)")
     ap.add_argument("--mem", type=float, default=0.0, help="give each body a recurrent memory the network reads every tick, beyond its 25.6-s attention window: a gated state updated from the network's own state, stored in the replay so the learner unrolls it through each window; its read-out starts at zero (0: off)")
     ap.add_argument("--inv-trunk", type=float, default=0.0, help="scale of the inverse-dynamics gradient taken from the trunk state at the chunk's start instead of the frame encoder, so the state must hold the body's condition that decides what a press does (0: frame encoder)")
     ap.add_argument("--step-w", type=float, default=1.0, help="weight of ranking the progress sense by verified steps: within a life, moments after a step rank above those before it, and the last seconds before a step rise")

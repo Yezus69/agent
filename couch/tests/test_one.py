@@ -1928,28 +1928,18 @@ def task_batch(T=121):
     return ring, fetch(ring, np.zeros(2, int), np.arange(2), T - 1, "cpu", rng=np.random.default_rng(0))
 
 
-def test_the_task_changes_nothing_until_it_is_learned_and_an_unknown_task_never_does():
-    from couch.agent.one import with_task
-    torch.manual_seed(0)
-    net = Net("S", ctx=16)
-    h = torch.randn(2, 5, net.d)
-    assert torch.equal(with_task(net, h, torch.tensor([[3] * 5, [-1] * 5])), h)
-    with torch.no_grad():
-        net.task_in.weight.normal_()
-    out = with_task(net, h, torch.tensor([[3] * 5, [-1] * 5]))
-    assert not torch.allclose(out[0], h[0]) and torch.equal(out[1], h[1])
+def test_the_task_label_only_adds_its_own_loss_and_off_means_off():
     ring, bt = task_batch()
     assert (ring.tk[:120, 1] == -1).all() and (bt["tk"][1] == -1).all() and (bt["tk"][0, :120] == 3).all()
     torch.manual_seed(0)
-    net = Net("S", ctx=16)
-    th = TwoHot()
-    w = {t: 0.0 for t in TERMS}
-    l0, _ = train_loss(net, th, bt, P=8, w=w | {"rec": 1.0}, S=4, KD=4, gen=torch.Generator().manual_seed(1))
-    l1, _ = train_loss(net, th, bt, P=8, w=w | {"rec": 1.0, "task": 0.0}, S=4, KD=4, gen=torch.Generator().manual_seed(1))
-    assert float(l0) == float(l1)
+    net, th = Net("S", ctx=16), TwoHot()
+    w = {t: 0.0 for t in TERMS} | {"rec": 1.0}
+    l0, s0 = train_loss(net, th, bt, P=8, w=w, S=4, KD=4, gen=torch.Generator().manual_seed(1))
+    l1, s1 = train_loss(net, th, bt, P=8, w=w | {"task": 1.0}, S=4, KD=4, gen=torch.Generator().manual_seed(1))
+    assert abs(float(l1) - float(l0) - float(s1["task"])) < 1e-4 and "task_rows" not in s0 and s1["task_rows"] > 0
 
 
-def test_the_task_head_learns_the_known_task_and_only_known_rows_train_the_task_embedding():
+def test_the_task_head_learns_the_known_task_from_known_rows_only():
     torch.manual_seed(0)
     net, th = Net("S", ctx=16), TwoHot()
     _, bt = task_batch()
@@ -1957,8 +1947,8 @@ def test_the_task_head_learns_the_known_task_and_only_known_rows_train_the_task_
     loss, st = train_loss(net, th, bt, P=8, w=w, S=4, KD=4, gen=torch.Generator().manual_seed(1))
     assert st["task_rows"] == 120 - 8 and float(st["task"]) > 0
     loss.backward()
-    g = net.task_in.weight.grad
-    assert float(g[3].abs().sum()) > 0 and float(g[torch.arange(g.shape[0]) != 3].abs().sum()) == 0.0
+    g = net.task[-1].bias.grad
+    assert float(g[3]) < 0 and float(g.sum().abs()) < 1e-4
     opt = torch.optim.Adam(net.parameters(), lr=1e-3)
     first = float(st["task"])
     for _ in range(30):

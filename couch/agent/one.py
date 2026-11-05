@@ -31,7 +31,7 @@ NTASK = 160
 NMEM = 256
 HAZ = 60
 SIL = 30
-NEW = ("goal.", "gn.", "adv.", "ev.", "dyn.", "dyn2.", "inv.", "place.", "task.", "task_in.", "mem_ih.", "mem_hh.", "mem_out.")
+NEW = ("goal.", "gn.", "adv.", "ev.", "dyn.", "dyn2.", "inv.", "place.", "task.", "mem_ih.", "mem_hh.", "mem_out.")
 SIZES = {"S": dict(d=384, layers=6, heads=6, dyn=1024), "M": dict(d=768, layers=12, heads=12, dyn=2048), "L": dict(d=1024, layers=16, heads=16, dyn=3072)}
 
 
@@ -189,10 +189,8 @@ class Net(nn.Module):
         mlp = lambda o, w=512: nn.Sequential(nn.Linear(d, w), nn.GELU(), nn.Linear(w, o))
         self.pi, self.v, self.rew, self.dead, self.pain, self.prog, self.sense = mlp(NA), mlp(2 * BINS), mlp(BINS), mlp(1), mlp(1), mlp(1), mlp(NSC)
         self.adv, self.ev, self.place, self.task = mlp(NMOVE), mlp(1), mlp(NPLACE), mlp(NTASK)
-        self.task_in = nn.Embedding(NTASK, d)
         self.mem_ih, self.mem_hh, self.mem_out = nn.Linear(d, 3 * NMEM), nn.Linear(NMEM, 3 * NMEM), nn.Linear(NMEM, d)
-        for m in (self.task_in, self.mem_out):
-            nn.init.zeros_(m.weight)
+        nn.init.zeros_(self.mem_out.weight)
         nn.init.zeros_(self.mem_out.bias)
         self.inv = nn.Sequential(nn.Linear(2 * d, 512), nn.GELU(), nn.Linear(512, CHUNK * NA))
         self.gn = nn.LayerNorm(d)
@@ -558,10 +556,6 @@ def grad_scale(z, g):
     return z.detach() + g * (z - z.detach())
 
 
-def with_task(net, h, tk):
-    return h + net.task_in(tk.clamp(min=0).long()).to(h.dtype) * (tk >= 0).unsqueeze(-1).to(h.dtype)
-
-
 def live(m):
     return bool(m.weight.abs().sum() > 0)
 
@@ -588,8 +582,6 @@ def state(net, bt, T):
     h = net(bt["x"][:, :T], bt["a"][:, :T], bt["sc"][:, :T], bt["f"][:, :T])
     if "mem" in bt and live(net.mem_out):
         h = with_mem(net, h, bt["mem"][:, 0])
-    if "tk" in bt and live(net.task_in):
-        h = with_task(net, h, bt["tk"][:, :T])
     return h
 
 
@@ -638,9 +630,8 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
     x, a, sc, f = bt["x"], bt["a"], bt["sc"], bt["f"]
     T = x.shape[1] - 1
     h_raw = net(x[:, :T], a[:, :T], sc[:, :T], f[:, :T])
-    h_mem = with_mem(net, h_raw, bt["mem"][:, 0]) if w.get("mem", 0.0) > 0 and "mem" in bt else h_raw
+    h = with_mem(net, h_raw, bt["mem"][:, 0]) if w.get("mem", 0.0) > 0 and "mem" in bt else h_raw
     tk = bt["tk"][:, :T] if "tk" in bt else None
-    h = with_task(net, h_mem, tk) if w.get("task", 0.0) > 0 and tk is not None else h_mem
     B, dev = h.shape[0], h.device
     zero = torch.zeros((), device=dev)
     act, held, pp = a[:, 1:T + 1], bt["h"][:, 1:T + 1], bt["pp"][:, :T]
@@ -810,7 +801,7 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
     if w.get("task", 0.0) > 0 and tk is not None:
         on = (tk >= 0) & (pos > 0)
         if int(on.sum()):
-            l_task = F.cross_entropy(net.task(h_mem[on]).float(), tk[on].long())
+            l_task = F.cross_entropy(net.task(h[on]).float(), tk[on].long())
         st["task_rows"] = float(on.sum())
     l_goal = l_gpi = zero
     if eg is not None:
