@@ -1030,10 +1030,10 @@ class Thinker:
         else:
             a["last"], a["kind"], a["near"] = int(t), max(a["kind"], int(kind)), max(a["near"], float(near))
 
-    def lift(self, i, v):
+    def lift(self, i, v, kind=1):
         a = self.anchors.get(int(i))
         if a is not None and a["life"] == int(self.lives.lid[i]):
-            a["kind"], a["ev"] = max(a["kind"], 1), max(a.get("ev", 0.0), float(v))
+            a["kind"], a["ev"] = max(a["kind"], int(kind)), max(a.get("ev", 0.0), float(v))
 
     def clog(self, c, what, **kw):
         jsonl(self.run / "clips.jsonl", {"what": what, "body": c["body"], "life": c["life"], "first": c["first"], "last": c["last"], "kind": c["kind"], "near": round(float(c["near"]), 3),
@@ -1943,6 +1943,7 @@ def play(a):
     seed_pay(fpay, a.pay_from or (str(src / "lives.jsonl") if src is not None else ""))
     last_fire, t_hot, n_still, last_att = np.full(n, -10 ** 9), np.full(n, -10 ** 9), np.zeros(n, int), {}
     repick, a_ev, win, streak = np.zeros(n, bool), np.zeros(n), [None] * n, np.zeros(n, int)
+    ev_hi, ev_rise = np.zeros(n, bool), [[] for _ in range(n)]
     best_phi, t_best = np.full(n, -np.inf), np.zeros(n, int)
     e_old = None
     if thinker is not None:
@@ -2082,9 +2083,13 @@ def play(a):
                 gp = net.gout(h, gvec)[..., NA_:].float().softmax(-1)
             vt_np, phi_np, ev_np = vt.cpu().numpy(), phi.cpu().numpy(), evp.cpu().numpy()
             a_ev[:] = np.where(a_code >= 0, np.maximum(a_ev, ev_np), 0.0)
+            hi = ev_np >= a.win_ev
+            for i in np.flatnonzero(hi & ~ev_hi):
+                ev_rise[i] = [t] + [x for x in ev_rise[i] if t - x <= 100]
+            ev_hi = hi
             if thinker is not None:
-                for i in np.flatnonzero(ev_np >= a.win_ev):
-                    thinker.lift(i, ev_np[i])
+                for i in np.flatnonzero(hi):
+                    thinker.lift(i, ev_np[i], 2 if len(ev_rise[i]) >= 2 else 1)
             c2 = time.perf_counter()
             secs["net"] += c2 - c1
             pconf = plq.cpu().numpy()

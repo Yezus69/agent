@@ -1454,6 +1454,10 @@ def test_a_try_during_which_the_event_sense_rose_is_checked_before_plain_presses
     assert kinds == [(0, 0), (1, 1)]
     th.cq.sort(key=lambda c: (c["kind"], c["near"], c["born"]))
     assert th.cq[-1]["body"] == 1
+    th.anchor(0, 160, 0, 9.0)
+    th.lift(0, 0.9, 2)
+    th.step(200, 0)
+    assert max(c["kind"] for c in th.cq if c["body"] == 0) == 2
 
 
 def test_a_try_terra_finds_done_pays_once_labels_the_event_sense_and_pins_the_spot(tmp_path):
