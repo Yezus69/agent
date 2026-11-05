@@ -1,11 +1,11 @@
-# State (core, 2026-11-04 17:30): R395 - v10.1 pounded the post 11 times in 60 minutes (4 then 7), two two-pound lives; v10.2 aims the learning at the current star's step; O10-trace16 (60 min) measuring
+# State (core, 2026-11-04 18:35): R397 - the first three-pound life released the Chain Chomp (v10.2); no star yet - the body never entered the opened enclosure; O10-trace17 (v10.3, 90 min) measuring
 
-- **Distance to the bar:** 0 of 120 stars. v10.1 (R395): 11 pounds in 60 live minutes (4, 7 per 30 minutes), two lives with
-  two pounds, none with three; only 4 of 11 pounds inside a checked clip. Q4 [B1] closes 11-06. Codex weekly meter 26% used,
-  about 2 points per running hour since v10.1.
-- **Running:** O10-trace16 (v10.2, 60 live minutes from O10-trace14's state), launched 17:27, read about 18:40.
-- **Odds of a first star in a 10-h run as built: about 10-15%** until O10-trace16 is read. A 10-h run only if it shows at least
-  6 pounds rising across windows, most of them verified and imitated.
+- **Distance to the bar:** 0 of 120 stars, one step short of the first: in R397 body 8 pounded the post three times in 4 s
+  and released the Chain Chomp, then lived 38 game-minutes without entering the opened enclosure. R395 (v10.1): 11 pounds in
+  60 minutes. Q4 [B1] closes 11-06. Codex weekly meter 28% used, about 2 points per running hour.
+- **Running:** O10-trace17 (v10.3, 90 live minutes from O10-trace16's state), launched 18:32, read about 20:15.
+- **Odds of a first star in a 10-h run as built: about 25-35%.** Basis: one release in 60 minutes, pounds rising, but the
+  star step was never taken after the release and Terra missed the third pound in its check. Not enough for a long run.
 
 ## What the agent was learning (11-04 17:00, read on all of today's runs)
 
