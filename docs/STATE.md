@@ -1,4 +1,4 @@
-# State (core, 2026-11-05 01:15): THE FIRST STAR - in O11-3 (v11.14) body 9 pounded the post three times, released the Chain Chomp (Terra confirmed it), went to the star and touched it at tick 58,694 (life 998, 4.5 minutes from respawn; telemetry for evaluation only); O11-3 runs to about 02:22, read about 02:35
+# State (core, 2026-11-05 02:30): R402 (SP) - the first star, taken by body 9 in O11-3 (v11.14); 5 releases, 40 pounds; four releases went unconfirmed (clips dropped); O11-4 (v11.15: event bursts checked first) running since 02:24, read about 04:25
 
 - **Distance to the bar:** 1 of 120 stars - 'Behind Chain Chomp's Gate', taken by body 9 in O11-3 at 01:13 (to be recorded as R402).
   Before it: Two releases of the Chain Chomp so far (R397 body 8,
@@ -10,7 +10,10 @@
 - **R401 (O11-2, v11.11 + v11.8):** 27 pounds (v11.8's survival-weighted approach cut them early; reverted), one confirmed
   release; body 14 went for the star, 236 s within 600 u, 13.5 s within 200 u, closest 101 u, never touched it; Terra's picks
   for the milestone kept choosing frames 1,440-2,263 u from it; its ratings were flat across the post-release area.
-- **Running:** O11-3 (v11.14, 105 live minutes from O11-2's state), launched 00:35, read about 02:35. Then O11-4..6:
+- **R402 (O11-3, v11.14, SP):** the first star (body 9, 86 s after its confirmed release); 40 pounds, 5 releases; the other
+  four releases were never confirmed (release clips dropped from the check queue or never checked), so those bodies were
+  never moved on to the star and three ended in restarts 546-1,025 u from it.
+- **Running:** O11-4 (v11.15, 105 live minutes from O11-3's state), launched 02:24, read about 04:25. Then O11-5..6:
   2-hour instrument cards chained from each other's state toward 10 hours (charter: instrument cards <= 2 h); each read and
   recorded before the next; v11.7 (event-lifted checks) waits for O11-2.
 - **R399 (O10-trace18, v11.1):** 9 pounds in 40 min, one two-pound life; within-300-u course time 4.5-5.3% (R398 3.2-4.0%),
