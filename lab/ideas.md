@@ -128,3 +128,11 @@ negative outcomes do not reach motor gradients. No queued idea authorizes more t
   First check (11-05 14:50, O13-train's replay, evaluation only): own pay is not paid for camera turns - 3.9 camera presses in
   the 1 s before own-pay rows vs 4.9 before any row (own pay is small and frequent: 20 percent of rows). The turns look like
   unsuppressed noise, not a hack; the open question is what they cost precise control.
+
+- **2026-11-05, claude-opus-5-5 (after R413): give the policy its own recent presses (an efference copy).** The policy cannot
+  tell standing on the post top from flying above it (P(Z) AUC 0.49), and letting self-imitation and inverse dynamics shape the
+  trunk did not change that in 40 minutes (R413): the trunk memorised the vault's ~120 step windows. "A was pressed 0.2-0.5 s ago"
+  is the same cue in every instance, so a rule learned from rare successes would carry to new moments instead of being memorised;
+  every game with jumps, combos or dodge timing has the same need. Cost: the policy head is called in 12 places, so this is a
+  deliberate change with its own offline test (P(Z) AUC on never-imitated moments, as R413), not a run-night edit. Prior hits:
+  R052 (chunk critic memorised), R413, R168-R170 (self-imitation of own randomness).
