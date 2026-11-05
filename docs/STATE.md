@@ -1,4 +1,4 @@
-# State (core, 2026-11-05 17:00): the agent gets better from its own play (R412: frozen, no LLM, pounds 6 -> 13 -> 17); v13 failed (R413) - the policy still cannot tell standing on the post top from flying above it; the complete system (memory, a learned star head, cheaper Terra checks) is in its trace, then Terra-on and Terra-off runs tonight
+# State (core, 2026-11-05 18:00): the agent gets better from its own play (R412); v13 failed and is removed (R413); the complete system - memory, a learned star head, per-body star progression, cheaper Terra checks - is built and traced (R414, R415; star progression's trace next); O15-off (no LLM) runs, then O15-on and the frozen read
 
 ## Where the system stands (the truth, with sources)
 
@@ -40,17 +40,20 @@
 - **R413 (O14-refit VN):** letting self-imitation and inverse dynamics shape the trunk (v13) left the Z read at AUC 0.494 vs 0.493
   on never-imitated moments and cost the world model 20% consistency - the trunk memorised the vault's ~120 step windows. Queued:
   an efference copy of the agent's own presses as a policy input (the same cue in every instance; 12 call sites, its own test).
-- **Built today, all off by default (suite 252 pass):** --mem (D055, the owner: "Build memory first") - each body's gated
-  recurrent memory beyond the 25.6-s window, stored in the replay and unrolled by the learner in one fused GRU call per window,
-  read out through a layer that starts at zero; --task - a head that learns from the agent's own state and memory which star the
-  body works toward, taught by the thinker's milestone star (a training signal only, no star input, so training and frozen play
-  read the same state); v13's flags (failed).
+- **Built today (suite 258 pass):** --mem (D055) - each body's gated recurrent memory beyond the 25.6-s window, stored in the
+  replay and unrolled by one fused GRU call per learner window (learner 294 updates/min, R415), read out through a layer that
+  starts at zero; --task - a head that learns from the agent's own state and memory which star the body works toward, taught by
+  the thinker's milestone star (a training signal only); star progression (D056, no flag) - milestones keyed by canonical star
+  names (Terra names one star differently in different plans, and O13-train's file mixed two plans' letters), each body's held
+  stars (runs/core/saves/o8/held.json: bodies 9, 12, 14, 20, 28 hold the Chomp star) left out of what Terra is shown and named in
+  its plan requests, and tries toward a held star never sent to Terra. v13 removed (R413).
 - **Other games (not built, the B4 port):** the 64-d token compressor and the HUD readers were trained on SM64 frames; the pad is
   a 25-way stick + 7 buttons and practice moves use A/B/Z; time constants are in 0.1-s ticks; the world model is deterministic (it
   averages random futures); the runner is wired to the SM64 fleet and brief. The learning parts (own progress sense, inverse
   dynamics, memory, star head) are game-agnostic.
-- **Tonight:** O15-trace (16:41) and O15-retrace (fused memory), then O15-on (Terra on, audits 5%, checks only where the own
-  progress rose 0.8 or the event sense fired) and O15-off (no LLM at all), 105 min each, then O15-curve (frozen, both ends vs start).
+- **Tonight:** O15-off (Terra off, 17:21, reads ~19:10), O15-trace2 (star progression in play, 12 min), O15-on (Terra on, cheaper
+  checks, 100 min), O15-curve (frozen, no LLM, both ends vs O13-train's end). Terra checks: audits 5%, only tries whose own progress
+  rose 0.8 or whose event sense fired, never toward a held star (trace: 12-18 calls per body-h vs 23.9).
 
 ## Earlier today (R408-R409)
 
