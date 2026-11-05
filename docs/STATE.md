@@ -1,4 +1,4 @@
-# State (core, 2026-11-05 16:05): the agent gets better from its own play - frozen, no LLM, pounds 6 -> 13 -> 17 from last night's start to today's end (R412, p 0.017); the policy still cannot tell standing on the post top from flying above it (v13 refit reading 16:45); the goal build (one network for every star) is built and tested
+# State (core, 2026-11-05 17:00): the agent gets better from its own play (R412: frozen, no LLM, pounds 6 -> 13 -> 17); v13 failed (R413) - the policy still cannot tell standing on the post top from flying above it; the complete system (memory, a learned star head, cheaper Terra checks) is in its trace, then Terra-on and Terra-off runs tonight
 
 ## Where the system stands (the truth, with sources)
 
@@ -31,23 +31,26 @@
 - **The first press decides the stay:** A first 83 (25 landed), Z first 31 (3 - Z on the ground crouches), stick or none 16 (0).
   After A, most misses press Z too early or too late (35 of 58; landed: Z 0.3 s after A, misses 0.6 s). Speed is 0 in both.
 - **The policy head makes these presses** (58 of 74 first presses in the replay window) and cannot tell standing from airborne on
-  the top: P(Z) standing 0.25, airborne 0.27, AUC 0.49 (O13-train end). Learning raised Z in both: P(Z) standing 0.18 (start of
-  last night), 0.19 (final), 0.17 (v12 refit), 0.25 (O13-train end). Credit from each pound spreads to the look-alike state where Z fails.
-- **What it imitates is right:** before verified steps Z is in 41% of airborne rows and 9% of standing rows. But every policy loss
-  reads a detached trunk, and the trunk barely holds the difference (held-out centroid AUC 0.63, best unit 0.80; frame encoder 0.74).
-  No trunk loss needs it: the world model, value and advice heads are the same for both states.
+  the top: P(Z) standing 0.25, airborne 0.27, AUC 0.49 (O13-train end). Its per-tick Z rose with training on its own replay
+  (0.17-0.19 to 0.25), but in frozen play the whole agent crouched first less after the night (29% to 15% of stays, small numbers).
+- **What it imitates is right:** before verified steps Z is in 41% of airborne rows and 9% of standing rows; every policy loss reads
+  a detached trunk that barely holds the difference (held-out centroid AUC 0.63 on the top, 0.73 on random moments of all play).
 - **Retries are cut by the Chomp:** after a failed try 77% of the time Mario is beyond 300 u before trying again, median 0.7 s,
   68% of those after a hit or knockback; 20% retry within 1.7 s.
-- **v13 (ebefa41f):** --sil-trunk 0.5 lets self-imitation of own verified steps shape the trunk; --inv-trunk 0.25 makes the
-  inverse-dynamics loss read the trunk state (which never sees the pads it must name). Both off = the system unchanged (tests, suite
-  242 pass). scripts/top_read.py reads post-top stays and the policy's Z wish.
-- **Goal build (e3378eec, --task):** each body's star (the thinker's milestone's star in training) enters the network through an
-  embedding that starts at zero, and a head learns to name the star from the agent's own state - one network can hold every star,
-  and frozen play uses its own estimate (H7). Only a teacher's star is written to the replay. Suite 247 pass; the play loop is not
-  yet traced. Not built: memory beyond the 25.6-s context, practice statistics that transfer across places, a runner that is not
-  wired to SM64 (B4).
-- **Next:** O14-refit (v13 vs control, 40 min each on O13-train's state, read on O11-6's replay: P(Z) AUC airborne vs standing must
-  rise by 0.10, no damage to the world model), then O14-frozen (gameplay, no LLM). Then Terra calls by need, not by the clock.
+- **R413 (O14-refit VN):** letting self-imitation and inverse dynamics shape the trunk (v13) left the Z read at AUC 0.494 vs 0.493
+  on never-imitated moments and cost the world model 20% consistency - the trunk memorised the vault's ~120 step windows. Queued:
+  an efference copy of the agent's own presses as a policy input (the same cue in every instance; 12 call sites, its own test).
+- **Built today, all off by default (suite 252 pass):** --mem (D055, the owner: "Build memory first") - each body's gated
+  recurrent memory beyond the 25.6-s window, stored in the replay and unrolled by the learner in one fused GRU call per window,
+  read out through a layer that starts at zero; --task - a head that learns from the agent's own state and memory which star the
+  body works toward, taught by the thinker's milestone star (a training signal only, no star input, so training and frozen play
+  read the same state); v13's flags (failed).
+- **Other games (not built, the B4 port):** the 64-d token compressor and the HUD readers were trained on SM64 frames; the pad is
+  a 25-way stick + 7 buttons and practice moves use A/B/Z; time constants are in 0.1-s ticks; the world model is deterministic (it
+  averages random futures); the runner is wired to the SM64 fleet and brief. The learning parts (own progress sense, inverse
+  dynamics, memory, star head) are game-agnostic.
+- **Tonight:** O15-trace (16:41) and O15-retrace (fused memory), then O15-on (Terra on, audits 5%, checks only where the own
+  progress rose 0.8 or the event sense fired) and O15-off (no LLM at all), 105 min each, then O15-curve (frozen, both ends vs start).
 
 ## Earlier today (R408-R409)
 
