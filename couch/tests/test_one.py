@@ -2060,11 +2060,16 @@ def test_kept_lives_carry_their_task():
     assert keep(res, ring, 0, 100, 1) == 101 and (res.tk[101:202, 0] == -1).all()
 
 
-def test_each_body_works_toward_the_star_of_its_milestone():
+def test_each_body_works_toward_the_star_of_its_milestone_by_the_stars_name_whatever_letter_a_plan_gives_it(tmp_path):
     from types import SimpleNamespace
     from scripts.one import Thinker
-    me = SimpleNamespace(miles={("B", "first stake pound"): 0, ("A", "enter the castle"): 1, ("?", "odd"): 2}, body_miles=lambda: np.array([0, 1, 2, -1, 7]))
-    assert Thinker.tasks(me).tolist() == [1, 0, -1, -1, -1]
+    text = {0: ("Behind Chain Chomp's Gate", "first stake pound", ""), 1: ("Big Bob-omb on the Summit", "enter the castle", ""), 2: ("", "odd", ""),
+            5: ("behind  chain chomp's gate", "pound again", "")}
+    me = SimpleNamespace(mile_text=text, task_ids={}, run=tmp_path, body_miles=lambda: np.array([0, 1, 2, -1, 7, 5]))
+    assert Thinker.tasks(me).tolist() == [0, 1, -1, -1, -1, 0]
+    assert json.load(open(tmp_path / "task_ids.json")) == {"behind chain chomp's gate": 0, "big bob-omb on the summit": 1}
+    again = SimpleNamespace(mile_text={3: ("Big Bob-omb on the Summit", "climb", "")}, task_ids=json.load(open(tmp_path / "task_ids.json")), run=tmp_path, body_miles=lambda: np.array([3]))
+    assert Thinker.tasks(again).tolist() == [1]
 
 
 def test_old_steps_paid_as_the_current_stars_are_relabelled_and_other_steps_are_not():

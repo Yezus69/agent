@@ -15,7 +15,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import CHUNK, NA, NMEM, NPLACE, NSC, STICK, Net, TwoHot, densify, fetch, fit_state, kl_probs, live, mem_tick, move_code, own_pay, pad32, policy, publish, spread, train_loss, windows
+from couch.agent.one import CHUNK, NA, NMEM, NPLACE, NSC, NTASK, STICK, Net, TwoHot, densify, fetch, fit_state, kl_probs, live, mem_tick, move_code, own_pay, pad32, policy, publish, spread, train_loss, windows
 
 SC_KEEP = [0, 1, 2, 3, 4, 5, 8, 9]
 CORE = Path("/home/yezus/agent/runs/core")
@@ -711,6 +711,7 @@ class Thinker:
         self.paid_rows, self.mtry, self.miles, self.mile_hist, self.cur_mile, self.place_hist = {}, {}, {}, [], -1, []
         self.cands, self.tour, self.t_tour, self.goals_out, self.mile_codes, self.mile_text = [], None, time.time() + 60.0, [], {}, {}
         self.last_tour, self.tour_t, self.ptry = -1, {}, {}
+        self.task_ids = json.load(open(self.run / "task_ids.json")) if (self.run / "task_ids.json").exists() else {}
         self.bm, self.bm_done, self.bm_life, self.t_live = np.full(lives.n, -1), np.full(lives.n, -1), np.full(lives.n, -1), np.zeros(lives.n)
         self.moved_on, self.live, self.goals_now, self.plc, self.phit, self.pcf, self.mplace, self.pfut, self.t_plan = [], {}, [], {}, {}, {}, {}, None, 0.0
         if (self.run / "mile_places.json").exists():
@@ -806,8 +807,14 @@ class Thinker:
         return np.where(self.aheads(), np.where(self.bm >= 0, self.bm, self.bm_done), self.cur_mile)
 
     def tasks(self):
-        star = {v: k[0][:1] for k, v in self.miles.items()}
-        return np.array([ord(star[m]) - 65 if m in star and "A" <= star[m] <= "Z" else -1 for m in self.body_miles().tolist()], np.int64)
+        out = []
+        for m in self.body_miles().tolist():
+            name = " ".join(str(self.mile_text.get(m, ("",))[0]).lower().split())
+            if name and name not in self.task_ids and len(self.task_ids) < NTASK:
+                self.task_ids[name] = len(self.task_ids)
+                json.dump(self.task_ids, open(self.run / "task_ids.json", "w"), indent=1)
+            out.append(self.task_ids.get(name, -1) if name else -1)
+        return np.array(out, np.int64)
 
     def step_done(self, i, life, c, ans):
         k = self.mkey(c["mile"])
@@ -1940,7 +1947,7 @@ def play(a):
         for q in sorted(rub_dir.glob("stars*.json")) if rub_dir else []:
             if not (run / "rubrics" / q.name).exists():
                 (run / "rubrics" / q.name).write_text(q.read_text())
-        for name in ("milestones.json", "mile_hist.json", "mile_places.json"):
+        for name in ("milestones.json", "mile_hist.json", "mile_places.json", "task_ids.json"):
             if src is not None and (src / name).exists() and not (run / name).exists():
                 (run / name).write_text((src / name).read_text())
         places = Places(run, str(src / "places.json") if src is not None and (src / "places.json").exists() else a.places_from)
