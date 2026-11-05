@@ -64,20 +64,14 @@ success landed in Terra-dependent places and in memorised moments, not in the ag
   meter 34 -> 64%. What made it work in training: no proven move (v11.1), win-stay repeats, per-body steps confirmed by Terra
   with live looks, lost/scheduled-restart exemptions for bodies ahead, gate-only picks, wander tries, event-burst checks, won
   spots from star touches. v11.8 (survival-weighted approach) cut pounds and was reverted.
-- Terra's spatial picks for collecting the star stayed 1,500-2,300 u from it; its ratings were flat after the release (R401).
-- Credit: the value discounts 0.997 a tick (0.1 s), so a reward halves every 23 s; a star touched 147 s after the release was
+- Terra's picks for collecting the star stayed 1,500-2,300 u from it; its ratings were flat after the release (R401). Credit: the value discounts 0.997 a tick (0.1 s), so a reward halves every 23 s; a star touched 147 s after the release was
   worth 0.6 of its 50 at the release, and almost nothing at the pounds. Steps were paid by Terra's checks (3 each).
 
-## Built today (core)
+## Built today and running
 
-- 3161a091 / 04a1c74c: real-time fleet in one.py for frozen reads (--frozen 1 --rt 1), frame-to-pad latency and late pads in
-  the log. scripts/frozen_read.py: the stage of every life (castle ... star) and a one-sided Poisson test between arms.
-- Late pads come from the planner: one call per mode group (about 11 ms each) and every body's plan falls on the same tick.
-
-## Running
-
-- Nothing. Learned state: runs/lab/O11-6/20261105-060124/learn (net.pt, replay, frontier); start-of-night net in
-  runs/lab/O10-trace18/20261104-201145/learn.
+- one.py --frozen 1 --rt 1 (real-time frozen reads, latency logged), scripts/frozen_read.py (stage per life), scripts/ceiling.py
+  (state probes). Late pads come from the planner (one ~11-ms call per mode group, all plans on the same tick).
+- Running: nothing. Learned state: runs/lab/O11-6/20261105-060124/learn; start-of-night net runs/lab/O10-trace18/20261104-201145.
 
 ## The owner's direction (11-05)
 
