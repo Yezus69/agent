@@ -125,3 +125,6 @@ negative outcomes do not reach motor gradients. No queued idea authorizes more t
   made by turning. Test before any fix: credit to C presses minus no press in the advantage and own pay (R273's hack meter) on
   O13-train's replay; then, if camera presses are paid, an effort prior on presses for every button (general, no per-game rule).
   Prior hits: R182 (view-turning hijacked novelty), R195 (button-contingency sense), R273 (hack meter stayed negative in squirrel).
+  First check (11-05 14:50, O13-train's replay, evaluation only): own pay is not paid for camera turns - 3.9 camera presses in
+  the 1 s before own-pay rows vs 4.9 before any row (own pay is small and frequent: 20 percent of rows). The turns look like
+  unsuppressed noise, not a hack; the open question is what they cost precise control.
