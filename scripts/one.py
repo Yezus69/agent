@@ -606,7 +606,19 @@ def key_of(s):
     return " ".join(str(s or "").lower().split())
 
 
-def by_name(miles, rubrics):
+def star_key(s):
+    return " ".join(re.sub(r"[^a-z0-9 ]", "", str(s or "").lower().replace("\u2019", "'")).split())
+
+
+def same_star(a, b):
+    a, b = star_key(a), star_key(b)
+    if not a or not b:
+        return False
+    short, long_ = sorted((a, b), key=len)
+    return a == b or (len(short.split()) >= 2 and long_.endswith(" " + short))
+
+
+def by_name(miles, rubrics, canon=star_key):
     plans = [json.load(open(f)).get("stars", []) for f in sorted(Path(rubrics).glob("stars*.json"), key=lambda f: int(f.stem[5:]) if f.stem[5:].isdigit() else 10 ** 6)]
     out = {}
     for (st, nm), mid in sorted(miles.items(), key=lambda kv: kv[1]):
@@ -614,8 +626,8 @@ def by_name(miles, rubrics):
             j = ord((st.upper() or "?")[0]) - 65
             hit = [pl[j]["star"] for pl in plans if 0 <= j < len(pl) and any(key_of(x.get("name")) == key_of(nm) for x in pl[j].get("milestones", []))]
             first = [pl[j]["star"] for pl in plans[:1] if 0 <= j < len(pl)]
-            st = key_of((hit or first or [st])[0])
-        out.setdefault((st, key_of(nm)), mid)
+            st = (hit or first or [st])[0]
+        out.setdefault((canon(st), key_of(nm)), mid)
     return out
 
 
@@ -727,7 +739,7 @@ class Thinker:
         self.task_ids = json.load(open(self.run / "task_ids.json")) if (self.run / "task_ids.json").exists() else {}
         p0 = self.run / "rubrics" / "stars0.json"
         for st in json.load(open(p0)).get("stars", []) if p0.exists() else []:
-            self.task_ids.setdefault(key_of(st.get("star")), len(self.task_ids))
+            self.canon(st.get("star"))
         self.saves = Path(getattr(a, "saves", "") or self.run / "sims")
         self.held_names = {int(k): list(v) for k, v in json.load(open(self.saves / "held.json")).items()} if (self.saves / "held.json").exists() else {}
         self.bm, self.bm_done, self.bm_life, self.t_live = np.full(lives.n, -1), np.full(lives.n, -1), np.full(lives.n, -1), np.zeros(lives.n)
@@ -736,7 +748,7 @@ class Thinker:
             self.mplace = {int(k): [int(p) for p in v] for k, v in json.load(open(self.run / "mile_places.json")).items()}
         mp = self.run / "milestones.json"
         if mp.exists():
-            self.miles = by_name({tuple(k.split("|", 1)): int(v) for k, v in json.load(open(mp)).items()}, self.run / "rubrics")
+            self.miles = by_name({tuple(k.split("|", 1)): int(v) for k, v in json.load(open(mp)).items()}, self.run / "rubrics", self.canon)
             json.dump({f"{k[0]}|{k[1]}": v for k, v in self.miles.items()}, open(mp, "w"), indent=1)
         hp = self.run / "mile_hist.json"
         if hp.exists():
@@ -790,7 +802,7 @@ class Thinker:
         return next((k for k, v in self.miles.items() if v == m), None)
 
     def mile_id(self, star, name, held):
-        key = (key_of(star), key_of(name))
+        key = (self.canon(star), key_of(name))
         if not key[1] or not key[0]:
             return -1
         if key not in self.miles:
@@ -829,26 +841,34 @@ class Thinker:
         return np.array([self.task_id(self.mile_text.get(m, ("",))[0]) for m in self.body_miles().tolist()], np.int64)
 
     def task_id(self, name):
-        k = key_of(name)
-        if k and k not in self.task_ids and len(self.task_ids) < NTASK:
+        k = self.canon(name)
+        return self.task_ids.get(k, -1) if k else -1
+
+    def canon(self, name):
+        k = star_key(name)
+        if not k:
+            return ""
+        known = next((q for q in self.task_ids if same_star(q, k)), None)
+        if known is None and len(self.task_ids) < NTASK:
             self.task_ids[k] = len(self.task_ids)
             json.dump(self.task_ids, open(self.run / "task_ids.json", "w"), indent=1)
-        return self.task_ids.get(k, -1) if k else -1
+            known = k
+        return known or k
 
     def star_of(self, letter, plan):
         j = ord((str(letter or "?").strip().upper() or "?")[0]) - 65
-        return key_of(plan[j].get("star")) if 0 <= j < len(plan) else ""
+        return self.canon(plan[j].get("star")) if 0 <= j < len(plan) else ""
 
     def plan_for(self, i, h):
         mine = self.held_names.get(int(i), [])
         rub = self.book(h, mine)
         if rub is None:
             return None
-        return [x for x in rub if key_of(x.get("star")) not in mine] or rub
+        return [x for x in rub if not any(same_star(x.get("star"), q) for q in mine)] or rub
 
     def took(self, i):
-        name = key_of(self.mile_text.get(int(self.body_miles()[i]), ("",))[0])
-        if name and name not in self.held_names.setdefault(int(i), []):
+        name = self.canon(self.mile_text.get(int(self.body_miles()[i]), ("",))[0])
+        if name and not any(same_star(name, q) for q in self.held_names.setdefault(int(i), [])):
             self.held_names[int(i)].append(name)
             json.dump({str(k): v for k, v in self.held_names.items()}, open(self.saves / "held.json", "w"), indent=1)
 
@@ -938,9 +958,9 @@ class Thinker:
         self.cands = (self.cands + [{"body": int(i), "life": int(life), "tick": int(k), "row": int(row), "v": float(v), "mile": int(mile), "jpg": f[i].result()}])[-int(getattr(self.a, "goal_pool", 96)):]
 
     def name_mile(self, mid, star, name, held):
-        sname = key_of(star)
+        sname = star
         for st in (self.book(held) or []) + [x for v in self.notes.values() for x in v]:
-            if sname and key_of(st.get("star")) == sname:
+            if same_star(st.get("star"), sname):
                 looks = next((m.get("looks", "") for m in st.get("milestones", []) if key_of(m.get("name")) == key_of(name)), "")
                 self.mile_text[mid] = (st.get("star", ""), str(name), looks)
                 return
@@ -1016,7 +1036,7 @@ class Thinker:
         jsonl(self.run / "judge.jsonl", {"key": q["key"], "kind": "goal", "mile": q["mile"], "cands": [[c["body"], c["tick"], round(c["v"], 1)] for c in q["pick"]], "best": best})
 
     def milestone(self, star, name, peak=0.0):
-        key = (key_of(star), key_of(name))
+        key = (self.canon(star), key_of(name))
         if not key[1] or not key[0]:
             return self.cur_mile
         if key not in self.miles:
@@ -1035,7 +1055,7 @@ class Thinker:
             return key, -1
         sname = key[0]
         for st in (self.notes.get(0) or json.load(open(p)).get("stars", [])) + [x for v in self.notes.values() for x in v]:
-            if sname and key_of(st.get("star")) == sname:
+            if same_star(st.get("star"), sname):
                 return key, next((q for q, x in enumerate(st.get("milestones", [])) if key_of(x.get("name")) == key_of(key[1])), -1)
         return key, -1
 
@@ -1105,7 +1125,7 @@ class Thinker:
         pre = [float(v[i]) for k, v in self.phit.items() if a["first"] - 30 <= k < a["first"] and self.lid.get(k, [None] * (i + 1))[i] == a["life"]]
         post = [float(v[i]) for k, v in self.phit.items() if a["last"] <= k <= a["last"] + 30 and self.lid.get(k, [None] * (i + 1))[i] == a["life"]]
         rise = round(max(post) - float(np.mean(pre)), 3) if pre and post else None
-        if a["kind"] == 0 and key_of(self.mile_text.get(a["mile"], ("",))[0]) in self.held_names.get(int(i), []):
+        if a["kind"] == 0 and any(same_star(self.mile_text.get(a["mile"], ("",))[0], q) for q in self.held_names.get(int(i), [])):
             self.stats["held_skip"] = self.stats.get("held_skip", 0) + 1
             self.clog(a | {"body": int(i)}, "screened", rise=rise, why="held")
             return

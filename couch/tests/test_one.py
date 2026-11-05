@@ -2067,14 +2067,14 @@ def thinker_stub(tmp_path, held=None):
     from scripts.one import Thinker
     plan0 = [{"star": "Big Bob-omb on the Summit", "milestones": [{"name": "climb", "looks": "path"}]},
              {"star": "Behind Chain Chomp's Gate", "milestones": [{"name": "first stake pound", "looks": "post sinks"}]}]
-    plan1 = [{"star": "Behind Chain Chomp's Gate", "milestones": [{"name": "first stake pound", "looks": "post sinks"}]},
+    plan1 = [{"star": "Bob-omb Battlefield: Behind Chain Chomp\u2019s Gate", "milestones": [{"name": "first stake pound", "looks": "post sinks"}]},
              {"star": "Find the 8 Red Coins", "milestones": [{"name": "first red coin", "looks": "a red coin"}]}]
     (tmp_path / "rubrics").mkdir(exist_ok=True)
     json.dump({"stars": plan0}, open(tmp_path / "rubrics" / "stars0.json", "w"))
     json.dump({"stars": plan1}, open(tmp_path / "rubrics" / "stars1.json", "w"))
-    me = SimpleNamespace(run=tmp_path, saves=tmp_path, task_ids={"big bob-omb on the summit": 0, "behind chain chomp's gate": 1}, held_names=held or {},
+    me = SimpleNamespace(run=tmp_path, saves=tmp_path, task_ids={"big bobomb on the summit": 0, "behind chain chomps gate": 1}, held_names=held or {},
                          notes={0: plan0, 1: plan1}, mile_text={}, miles={}, stats={})
-    for f in ("task_id", "star_of", "plan_for", "took", "name_mile", "rank", "tasks", "mkey"):
+    for f in ("task_id", "canon", "star_of", "plan_for", "took", "name_mile", "rank", "tasks", "mkey"):
         setattr(me, f, getattr(Thinker, f).__get__(me))
     me.book = lambda h, names=(): me.notes.get(h)
     return me, plan0, plan1
@@ -2082,7 +2082,7 @@ def thinker_stub(tmp_path, held=None):
 
 def test_terras_letter_becomes_the_stars_name_through_the_list_it_was_shown(tmp_path):
     me, plan0, plan1 = thinker_stub(tmp_path)
-    chomp, coins = "behind chain chomp's gate", "find the 8 red coins"
+    chomp, coins = "behind chain chomps gate", "find the 8 red coins"
     assert me.star_of("B", plan0) == chomp and me.star_of("A", plan1) == chomp and me.star_of("b", plan1) == coins and me.star_of("?", plan1) == "" and me.star_of("C", plan1) == ""
     assert me.task_id(chomp) == 1 and me.task_id("Find the 8  Red Coins") == 2 and json.load(open(tmp_path / "task_ids.json"))[coins] == 2
 
@@ -2091,32 +2091,37 @@ def test_old_letter_keys_move_to_the_star_whose_plan_lists_that_milestone_and_mo
     from scripts.one import by_name
     thinker_stub(tmp_path)
     old = {("B", "first stake pound"): 0, ("A", "first stake pound"): 3, ("B", "first red coin"): 1, ("A", "climb"): 2, ("E", "odd"): 4}
-    new = by_name(old, tmp_path / "rubrics")
-    chomp = "behind chain chomp's gate"
-    assert new == {(chomp, "first stake pound"): 0, ("find the 8 red coins", "first red coin"): 1, ("big bob-omb on the summit", "climb"): 2, ("e", "odd"): 4}
-    assert by_name(new, tmp_path / "rubrics") == new
+    me, _, _ = thinker_stub(tmp_path)
+    new = by_name(old, tmp_path / "rubrics", me.canon)
+    chomp = "behind chain chomps gate"
+    assert new == {(chomp, "first stake pound"): 0, ("find the 8 red coins", "first red coin"): 1, ("big bobomb on the summit", "climb"): 2, ("e", "odd"): 4}
+    assert by_name(new, tmp_path / "rubrics", me.canon) == new
 
 
 def test_a_milestone_finds_its_star_by_name_in_any_plan_and_ranks_by_name(tmp_path):
     me, plan0, plan1 = thinker_stub(tmp_path)
     me.name_mile(7, "find the 8 red coins", "first red coin", 1)
     assert me.mile_text[7] == ("Find the 8 Red Coins", "first red coin", "a red coin")
-    me.name_mile(8, "behind chain chomp's gate", "first stake pound", 0)
+    me.name_mile(8, "behind chain chomps gate", "first stake pound", 0)
     assert me.mile_text[8] == ("Behind Chain Chomp's Gate", "first stake pound", "post sinks")
-    me.miles = {("behind chain chomp's gate", "first stake pound"): 8, ("big bob-omb on the summit", "climb"): 9, ("q", "nothing"): 10}
+    me.name_mile(11, "behind chain chomps gate", "first stake pound", 1)
+    assert me.mile_text[11][0] == "Bob-omb Battlefield: Behind Chain Chomp\u2019s Gate"
+    me.miles = {("behind chain chomps gate", "first stake pound"): 8, ("big bobomb on the summit", "climb"): 9, ("q", "nothing"): 10}
     assert me.rank(8)[1] == 0 and me.rank(9)[1] == 0 and me.rank(10)[1] == -1
 
 
 def test_a_body_is_shown_only_stars_it_does_not_hold_and_records_the_star_it_takes(tmp_path):
-    me, plan0, plan1 = thinker_stub(tmp_path, held={9: ["behind chain chomp's gate"]})
-    assert [s["star"] for s in me.plan_for(9, 1)] == ["Find the 8 Red Coins"] and [s["star"] for s in me.plan_for(3, 1)] == ["Behind Chain Chomp's Gate", "Find the 8 Red Coins"]
-    me.held_names[4] = ["behind chain chomp's gate", "find the 8 red coins"]
+    me, plan0, plan1 = thinker_stub(tmp_path, held={9: ["Behind Chain Chomp's Gate"]})
+    assert [s["star"] for s in me.plan_for(9, 1)] == ["Find the 8 Red Coins"] and len(me.plan_for(3, 1)) == 2 and [s["star"] for s in me.plan_for(9, 0)] == ["Big Bob-omb on the Summit"]
+    me.held_names[4] = ["behind chain chomps gate", "find the 8 red coins"]
     assert len(me.plan_for(4, 1)) == 2
     me.mile_text = {5: ("Big Bob-omb on the Summit", "climb", "")}
     me.body_miles = lambda: np.array([5] * 10)
     me.took(2)
     me.took(2)
-    assert me.held_names[2] == ["big bob-omb on the summit"] and json.load(open(tmp_path / "held.json"))["2"] == ["big bob-omb on the summit"]
+    me.mile_text = {5: ("Bob-omb Battlefield: Big Bob-omb on the Summit", "climb", "")}
+    me.took(2)
+    assert me.held_names[2] == ["big bobomb on the summit"] and json.load(open(tmp_path / "held.json"))["2"] == ["big bobomb on the summit"]
 
 
 def test_the_plan_prompt_names_the_stars_held():
@@ -2131,7 +2136,7 @@ def test_each_body_works_toward_the_star_of_its_milestone_by_the_stars_name_what
                     5: ("behind  chain chomp's gate", "pound again", ""), 6: ("Find the 8 Red Coins", "first red coin", "")}
     me.body_miles = lambda: np.array([0, 1, 2, -1, 7, 5, 6])
     assert me.tasks().tolist() == [1, 0, -1, -1, -1, 1, 2]
-    assert json.load(open(tmp_path / "task_ids.json")) == {"big bob-omb on the summit": 0, "behind chain chomp's gate": 1, "find the 8 red coins": 2}
+    assert json.load(open(tmp_path / "task_ids.json")) == {"big bobomb on the summit": 0, "behind chain chomps gate": 1, "find the 8 red coins": 2}
 
 
 def test_old_steps_paid_as_the_current_stars_are_relabelled_and_other_steps_are_not():
