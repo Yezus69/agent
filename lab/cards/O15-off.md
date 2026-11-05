@@ -15,8 +15,7 @@ command: |
   export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
   TR=/home/yezus/agent/runs/lab/O13-train/20261105-122530/learn
   NET=/home/yezus/agent/runs/lab/O13-train/20261105-122530/learn/net.pt
-  ON=$(ls -d /home/yezus/agent/runs/lab/O15-on/*/ | tail -1)
-  cp -r ${ON}saves_for_off $LAB_RUN/saves
+  cp -r /home/yezus/agent/runs/core/saves/o8 $LAB_RUN/saves
   ~/venvs/gpu/bin/python scripts/one.py --run $LAB_RUN/learn --envs 32 --minutes 105 --ckpt $NET --resume-from $TR --keep-min 15 --device cuda:2 --gpus 2 --learn-device cuda:1 --dream-device cuda:0 --seed 661 --judge-every 0 --mem 1 --archive 1 --saves $LAB_RUN/saves > $LAB_RUN/learn.log 2>&1
   ~/venvs/gpu/bin/python scripts/post_read.py $LAB_RUN/learn 30 > $LAB_RUN/post_read.json 2>&1
   ~/venvs/gpu/bin/python scripts/window_read.py $LAB_RUN/learn > $LAB_RUN/window_read.json 2>&1
@@ -24,6 +23,6 @@ command: |
   ~/venvs/gpu/bin/python scripts/top_read.py $LAB_RUN/learn --nets $NET $LAB_RUN/learn/net.pt --device cuda:1 > $LAB_RUN/top_read.json 2>&1
 ---
 
-11-05 evening, after O15-on. The thinker-off arm H7 asks for: the same command as O15-on without Terra (--judge-every 0 starts no
+11-05 evening, run before O15-on while the owner decides the next build (it spends no Codex). The thinker-off arm H7 asks for: the same command as O15-on without Terra (--judge-every 0 starts no
 thinker and no Codex client) and without the goal build's teacher (no star labels, so --task stays 0). Same seed, starting
-weights, state and saves (the copy O15-on took at its launch).
+weights and state; its saves are a copy of runs/core/saves/o8 taken at launch, and no run touches o8 before O15-on starts from it.

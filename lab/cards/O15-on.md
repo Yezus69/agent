@@ -16,7 +16,6 @@ command: |
   B=/home/yezus/agent/runs/core
   TR=/home/yezus/agent/runs/lab/O13-train/20261105-122530/learn
   NET=/home/yezus/agent/runs/lab/O13-train/20261105-122530/learn/net.pt
-  cp -r $B/saves/o8 $LAB_RUN/saves_for_off
   ~/venvs/gpu/bin/python scripts/one.py --run $LAB_RUN/learn --envs 32 --minutes 105 --ckpt $NET --resume-from $TR --keep-min 15 --device cuda:2 --gpus 2 --learn-device cuda:1 --dream-device cuda:0 --seed 661 --check-rate 20 --screen 0.8 --audit 0.05 --mem 1 --task 1 --archive 1 --saves $B/saves/o8 --bar-from $TR/judge.jsonl > $LAB_RUN/learn.log 2>&1
   ~/venvs/gpu/bin/python scripts/post_read.py $LAB_RUN/learn 30 > $LAB_RUN/post_read.json 2>&1
   ~/venvs/gpu/bin/python scripts/check_read.py $LAB_RUN/learn > $LAB_RUN/check_read.json 2>&1
