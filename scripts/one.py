@@ -1926,7 +1926,7 @@ def play(a):
     fpay = FrontierPay(n, need=a.pay_need)
     seed_pay(fpay, a.pay_from or (str(src / "lives.jsonl") if src is not None else ""))
     last_fire, t_hot, n_still, last_att = np.full(n, -10 ** 9), np.full(n, -10 ** 9), np.zeros(n, int), {}
-    repick, a_ev, win = np.zeros(n, bool), np.zeros(n), [None] * n
+    repick, a_ev, win, streak = np.zeros(n, bool), np.zeros(n), [None] * n, np.zeros(n, int)
     best_phi, t_best = np.full(n, -np.inf), np.zeros(n, int)
     e_old = None
     if thinker is not None:
@@ -2226,11 +2226,13 @@ def play(a):
                                 acc["adv_head"] += int(bool(tm))
                             tm = tm or terra
                             w, win[i] = win[i], None
-                            if w is not None and w[3] == int(lives.lid[i]) and w[2] == sp:
+                            if w is not None and w[3] == int(lives.lid[i]) and w[2] == sp and streak[i] < 4:
                                 c = w[0]
                                 F[r_ * a.cands:(r_ + 1) * a.cands] = w[1]
+                                streak[i] += 1
                                 acc["att_stay"] += 1
                             else:
+                                streak[i] = 0
                                 c = front.choose(sp, move_prior(tm), ring, rng, a.puct)
                                 F[r_ * a.cands:(r_ + 1) * a.cands] = schedules(c, a.cands, a.horizon, rng, a.tail)
                             codes.append(c)
@@ -2562,7 +2564,7 @@ def play_args(argv):
     ap.add_argument("--own-pay", type=int, default=1, help="Terra rates progress and does not pay it; the agent pays itself")
     ap.add_argument("--pay-need", type=int, default=20, help="lives before own pay starts: each new step of a life's progress pays the share of recent lives that never reached it")
     ap.add_argument("--pay-from", default="", help="a lives.jsonl whose peaks seed the frontier level")
-    ap.add_argument("--win-ev", type=float, default=0.6, help="a practice try during which the event sense reached this, not ended by a hit, is played again at once at the same spot with the same timing (win-stay); else the next move is chosen as usual")
+    ap.add_argument("--win-ev", type=float, default=0.7, help="a practice try during which the event sense reached this, not ended by a hit, is played again at once at the same spot with the same timing (win-stay); else the next move is chosen as usual")
     ap.add_argument("--ev-fire", type=float, default=0.95, help="the event head pays when its probability crosses this")
     ap.add_argument("--ev-pay", type=float, default=0.3, help="provisional pay of one event-head firing; Terra's close-up check of the try tops it up to --check-pay or takes it back")
     ap.add_argument("--ev-gap", type=int, default=30, help="ticks between two pays of the event head in one body")
