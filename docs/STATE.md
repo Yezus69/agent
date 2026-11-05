@@ -14,9 +14,8 @@
 
 ## R407 - what the frozen weights do alone (O12-frozen, 11-05 07:34-09:20)
 
-Three frozen networks, 32 consoles each, 100 real-time minutes from power-on on new saves, no LLM, no learner, no memory from
-training (the agent builds its own spot list in the read). Final = O11-6 (06:52), mid = O11-3 (02:22, after the first star),
-start = O10-trace18 (20:52, before the night). About 52 game body-h each. Telemetry for evaluation only.
+Three frozen networks (final O11-6 06:52, mid O11-3 02:22, start O10-trace18 20:52), 32 consoles each, 100 real-time minutes
+from power-on on new saves, no LLM, no learner, no memory from training; about 52 game body-h each (R406 traced the path).
 
 | per arm (final / mid / start)        | final | mid  | start |
 |--------------------------------------|-------|------|-------|
@@ -36,7 +35,6 @@ start = O10-trace18 (20:52, before the night). About 52 game body-h each. Teleme
   p 0.013). Confound: the final arm had more late pads (3.3% vs 0.6%), its spot list grew to 2,947.
 - Rates: 2 stars in 158 frozen body-h without an LLM; 4 in about 370 training body-h with Terra and learning. Terra in the loop
   did not raise the star rate measurably, and the night's learning did not raise the frozen rate of any step at the post.
-- R406 (O12-trace): the frozen real-time path (one.py --frozen 1 --rt 1) runs 96 games at once; late pads 0.4-1.5% a minute.
 
 ## The core problem: the agent does not get better from its own successes (diagnosed 11-05, R408)
 
