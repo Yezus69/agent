@@ -1713,6 +1713,22 @@ def test_old_steps_paid_as_the_current_stars_are_relabelled_and_other_steps_are_
     assert one.relabel_steps(ring, 3.0) == 0
 
 
+def test_a_tries_score_counts_the_current_stars_step_and_deaths_but_not_other_stars_steps():
+    from couch.agent.one import Frontier, own_pay
+    ring, _ = blank_ring(1, 80)
+    ring.reward(20, 0, 0.3)
+    ring.ev[18:24, 0] = 1
+    ring.reward(30, 0, 3.0)
+    ring.ev[28:34, 0] = 2
+    ring.reward(40, 0, -0.2, death=True)
+    assert abs(own_pay(ring, 15, 45, 0) - 2.8) < 1e-5
+    assert own_pay(ring, 15, 25, 0) == 0.0
+    fr = Frontier(cap=8)
+    fr.n, fr.born[0] = 1, 0
+    assert fr.record(0, 9, 0, 15, 22, 0.3, 0) and fr.outcomes(ring, 0, 9) == [0.0]
+    assert fr.record(0, 9, 0, 15, 26, 0.3, 0) and fr.outcomes(ring, 0, 9) == [0.0, 3.0]
+
+
 def test_vault_windows_hold_a_current_star_step_in_the_trained_part_within_one_kept_life():
     from couch.agent.one import keep, step_rows, step_windows
     ring, _ = blank_ring(1, 900)

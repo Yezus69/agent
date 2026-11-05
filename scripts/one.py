@@ -15,7 +15,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from couch.agent.one import CHUNK, NA, NPLACE, NSC, STICK, Net, TwoHot, densify, fetch, fit_state, kl_probs, move_code, pad32, policy, publish, spread, train_loss, windows
+from couch.agent.one import CHUNK, NA, NPLACE, NSC, STICK, Net, TwoHot, densify, fetch, fit_state, kl_probs, move_code, own_pay, pad32, policy, publish, spread, train_loss, windows
 
 SC_KEEP = [0, 1, 2, 3, 4, 5, 8, 9]
 CORE = Path("/home/yezus/agent/runs/core")
@@ -1748,7 +1748,7 @@ def play(a):
     def finish(i, r1, why):
         r0, j = int(a_row[i]), int(a_spot[i])
         lo_ = max(r0, ring.lo())
-        o = float(ring.r[np.arange(lo_, r1 + 1) % ring.c, i].sum()) if r1 >= lo_ else 0.0
+        o = own_pay(ring, lo_, r1, i) if r1 >= lo_ else 0.0
         base = front.baseline(ring, j) if 0 <= j < front.n else 0.0
         front.record(j, int(a_code[i]), int(i), r0, int(r1), o, int(a_born[i]))
         good = o > base + 1e-3

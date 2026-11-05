@@ -461,6 +461,11 @@ def windows(ring, rng, B, T, bodies=None, margin=64, tries=8):
     return s, b
 
 
+def own_pay(ring, lo, hi, b):
+    k = np.arange(lo, hi + 1) % ring.c
+    return float((ring.r[k, b] * (ring.ev[k, b] != 1)).sum()) if len(k) else 0.0
+
+
 def front_rows(ring, q=0.9, least=100):
     rows = np.arange(ring.lo(), ring.t)
     rt = ring.rt[rows % ring.c].astype(np.float32)
@@ -947,8 +952,7 @@ class Frontier:
         out = []
         for b, r0, r1, o in self.att.get((j, int(c)), [0, []])[1]:
             if ring is not None and ring.lo() <= r0 < ring.t:
-                hi = min(r1 + after, ring.t - 1)
-                out.append(float(ring.r[np.arange(r0, hi + 1) % ring.c, b].sum()))
+                out.append(own_pay(ring, r0, min(r1 + after, ring.t - 1), b))
             else:
                 out.append(float(o))
         return out
