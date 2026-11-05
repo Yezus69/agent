@@ -537,6 +537,22 @@ def test_the_planner_keeps_forced_presses_and_still_steps_on_every_candidate_and
     assert torch.allclose(tgt[:, :25].sum(-1), torch.ones(2), atol=1e-4) and np.isfinite(st["gain"])
 
 
+def test_a_wander_try_holds_its_stick_direction_on_every_candidate_and_leaves_the_buttons_to_the_policy():
+    from couch.agent.one import EDGE, MOVE, WANDER, move_name
+    net, th = small(), TwoHot()
+    h = torch.randn(1, net.d)
+    F = torch.zeros(16, 10, MOVE + 2, dtype=torch.uint8)
+    F[..., MOVE + 1] = EDGE[3] + 1
+    free = torch.ones(16, dtype=torch.bool)
+    sticks, presses = set(), set()
+    for s in range(24):
+        with torch.no_grad():
+            pad, _, _ = plan(net, th, h, n=16, k=10, force=F, pw=1.0, still=0.25, free=free, gen=torch.Generator().manual_seed(s))
+        sticks.add(int(pad[0, 0]))
+        presses.add(tuple(pad[0, 1:1 + MOVE].tolist()))
+    assert sticks == {EDGE[3]} and len(presses) > 1 and len(EDGE) == 16 and 12 not in EDGE and move_name(WANDER) == "wander"
+
+
 def test_the_policys_own_move_presses_what_the_policy_presses_while_other_moves_stay_forced():
     from couch.agent.one import MOVE, OWN, move_name
     net, th = small(), TwoHot()

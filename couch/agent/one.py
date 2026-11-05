@@ -24,6 +24,8 @@ BASIC = tuple(range(8))
 NMOVE = 2 * STILLBIT
 TEMPO = NMOVE
 OWN = 4 * NMOVE
+WANDER = 8 * NMOVE
+EDGE = tuple(c for c in range(25) if c // 5 in (0, 4) or c % 5 in (0, 4))
 NPLACE = 128
 HAZ = 60
 SIL = 30
@@ -307,6 +309,9 @@ def plan(net, th, h, n=64, k=10, kappa=2.0, m=None, goal=None, gen=None, force=N
             pad[keep, 1:1 + MOVE] = fj[keep, :MOVE].to(pad.dtype)
             if fj.shape[-1] > MOVE:
                 pad[(fj[:, MOVE] > 0) & keep, 0] = STILL
+            if fj.shape[-1] > MOVE + 1:
+                sk = fj[:, MOVE + 1].long()
+                pad[sk > 0, 0] = (sk[sk > 0] - 1).to(pad.dtype)
         if j == 0:
             first = pad
         ach = pad32(pad).unsqueeze(1).expand(-1, CHUNK, -1).to(hh.dtype)
@@ -1175,6 +1180,8 @@ def move_quick(c):
 def move_name(c):
     if int(c) == OWN:
         return "own"
+    if int(c) == WANDER:
+        return "wander"
     s = " then ".join("+".join(b for j, b in enumerate("ABZ") if s >> j & 1) for s in move_steps(c)) or "no press"
     return s + (", stick still" if move_still(c) else "") + (", quick" if move_quick(c) else "")
 

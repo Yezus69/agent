@@ -1840,7 +1840,7 @@ def seed_pay(fpay, path):
 
 
 def play(a):
-    from couch.agent.one import MOVE, NA as NA_, OWN, STILLBIT, TEMPO, Cache, Frontier, Health, Pain, Ring, move_name, move_prior, move_quick, move_still, plan, probs, reach, sample, schedules, step
+    from couch.agent.one import EDGE, MOVE, NA as NA_, OWN, STILLBIT, TEMPO, WANDER, Cache, Frontier, Health, Pain, Ring, move_name, move_prior, move_quick, move_still, plan, probs, reach, sample, schedules, step
     norm = torch.nn.functional.normalize
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     run = Path(a.run)
@@ -1937,7 +1937,7 @@ def play(a):
     goal, t_goal, prac, t_anc, t_near = np.full(n, -1), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int)
     anchor, phis, p_anc = np.zeros(n, bool), np.zeros(n), np.zeros(n)
     a_code, a_j, a_len, a_row, a_spot, a_born = np.full(n, -1), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.full(n, -1), np.zeros(n, int)
-    a_s = np.zeros((n, a.horizon, MOVE + 1), np.uint8)
+    a_s = np.zeros((n, a.horizon, MOVE + 2), np.uint8)
     prac_life, kinds_seen = {}, {}
     fpay = FrontierPay(n, need=a.pay_need)
     seed_pay(fpay, a.pay_from or (str(src / "lives.jsonl") if src is not None else ""))
@@ -1964,7 +1964,7 @@ def play(a):
                         "best_gap": 0.0, "w_max": 0.0, "gain": 0.0, "unc": 0.0, "v": 0.0, "stuck": 0, "ignored": 0, "goals": 0, "mile_goals": 0, "reached": 0, "ret_timeout": 0,
                         "anchor_lost": 0, "ret_plans": 0, "far_plans": 0, "rated_in": 0, "att": 0, "att_end": 0, "att_hit": 0, "att_terra": 0, "att_good": 0, "att_still": 0,
                         "att_gain": 0.0, "advised": 0, "own_up": 0.0, "ev_fires": 0, "adv_head": 0, "adv_rows": 0, "still_pick": 0.0, "tg_goals": 0, "pinned": 0, "moved": 0, "arrive_ahead": 0,
-                        "hot": 0, "check_pins": 0, "att_quick": 0, "waypoints": 0, "front_deaths": 0, "jammed": 0, "att_front": 0, "lost": 0, "bm_goals": 0, "live_pins": 0, "moved_on": 0, "att_own": 0, "att_wins": 0, "att_stay": 0}
+                        "hot": 0, "check_pins": 0, "att_quick": 0, "waypoints": 0, "front_deaths": 0, "jammed": 0, "att_front": 0, "lost": 0, "bm_goals": 0, "live_pins": 0, "moved_on": 0, "att_own": 0, "att_wins": 0, "att_stay": 0, "att_wander": 0}
     acc = zero_acc()
     secs = collections.Counter()
 
@@ -2237,7 +2237,7 @@ def play(a):
                     idx = torch.as_tensor(ids, device=dev)
                     F, codes, spots, own = None, [], None, np.zeros(len(ids), bool)
                     if how == "start":
-                        F = np.zeros((len(ids) * a.cands, a.horizon, MOVE + 1), np.uint8)
+                        F = np.zeros((len(ids) * a.cands, a.horizon, MOVE + 2), np.uint8)
                         spots = np.where((goal[ids] >= 0) & ~tries[ids], goal[ids], front.nearest(e_now[idx], layer=lay_now[ids]))
                         acc["att_front"] += int(tries[ids].sum())
                         with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
@@ -2255,12 +2255,17 @@ def play(a):
                                 F[r_ * a.cands:(r_ + 1) * a.cands] = w[1]
                                 streak[i] += 1
                                 acc["att_stay"] += 1
+                            elif aheads[i] and rng.random() < a.wander:
+                                streak[i] = 0
+                                c = WANDER
+                                F[r_ * a.cands:(r_ + 1) * a.cands, :, MOVE + 1] = int(rng.choice(EDGE)) + 1
+                                acc["att_wander"] += 1
                             else:
                                 streak[i] = 0
                                 c = front.choose(sp, move_prior(tm), ring, rng, a.puct)
-                                F[r_ * a.cands:(r_ + 1) * a.cands] = schedules(c, a.cands, a.horizon, rng, a.tail)
+                                F[r_ * a.cands:(r_ + 1) * a.cands, :, :MOVE + 1] = schedules(c, a.cands, a.horizon, rng, a.tail)
                             codes.append(c)
-                            own[r_] = c == OWN
+                            own[r_] = c in (OWN, WANDER)
                             acc["att"] += 1
                             acc["att_own"] += int(own[r_])
                             acc["att_terra"] += int((c & ~TEMPO) in tm or (c & ~(TEMPO | STILLBIT)) in tm)
@@ -2272,8 +2277,8 @@ def play(a):
                                 if front.tgw[sp] > 0:
                                     thinker.ptry.setdefault((int(i), int(lives.lid[i])), []).append(int(t))
                     elif how == "cont":
-                        F = np.zeros((len(ids) * a.cands, a.horizon, MOVE + 1), np.uint8)
-                        own = a_code[ids] == OWN
+                        F = np.zeros((len(ids) * a.cands, a.horizon, MOVE + 2), np.uint8)
+                        own = np.isin(a_code[ids], (OWN, WANDER))
                         for r_, i in enumerate(ids):
                             seg = a_s[i, a_j[i]:]
                             F[r_ * a.cands:(r_ + 1) * a.cands, :len(seg)] = seg
@@ -2466,7 +2471,7 @@ def play(a):
                                  "att_hit": acc["att_hit"], "att_good": acc["att_good"], "att_still": acc["att_still"], "att_quick": acc["att_quick"], "att_terra": acc["att_terra"], "att_pay": round(acc["att_gain"] / max(acc["att_end"], 1), 4),
                                  "moves": {move_name(c): k for c, k in sorted(kinds_seen.items(), key=lambda kv: -kv[1])[:6]}, "spots_tried": len(front.kinds), "spots_advised": len(front.moves),
                                  "mile_spots": int((front.mile[:front.n] >= 0).sum()), "adv_head": acc["adv_head"], "adv_rows": acc["adv_rows"], "tg_spots": int((front.tgw[:front.n] > 0).sum()),
-                                 "tg_goals": acc["tg_goals"], "pinned": acc["pinned"], "moved": acc["moved"], "arrive_ahead": acc["arrive_ahead"], "hot": acc["hot"], "check_pins": acc["check_pins"], "waypoints": acc["waypoints"], "jammed": acc["jammed"], "att_front": acc["att_front"], "lost": acc["lost"], "bm_goals": acc["bm_goals"], "live_pins": acc["live_pins"], "moved_on": acc["moved_on"], "ahead": int(aheads.sum()), "att_own": acc["att_own"], "att_wins": acc["att_wins"], "att_stay": acc["att_stay"],
+                                 "tg_goals": acc["tg_goals"], "pinned": acc["pinned"], "moved": acc["moved"], "arrive_ahead": acc["arrive_ahead"], "hot": acc["hot"], "check_pins": acc["check_pins"], "waypoints": acc["waypoints"], "jammed": acc["jammed"], "att_front": acc["att_front"], "lost": acc["lost"], "bm_goals": acc["bm_goals"], "live_pins": acc["live_pins"], "moved_on": acc["moved_on"], "ahead": int(aheads.sum()), "att_own": acc["att_own"], "att_wins": acc["att_wins"], "att_stay": acc["att_stay"], "att_wander": acc["att_wander"],
                                  "tg_by_mile": {int(q): int(((front.tgw[:front.n] > 0) & (front.mile[:front.n] == q)).sum()) for q in set(front.mile[:front.n][front.tgw[:front.n] > 0].tolist())},
                                  "top_prog": round(float(front.prog[:front.n].max()), 3) if front.n else None}
                 if thinker is not None:
@@ -2589,6 +2594,7 @@ def play_args(argv):
     ap.add_argument("--own-pay", type=int, default=1, help="Terra rates progress and does not pay it; the agent pays itself")
     ap.add_argument("--pay-need", type=int, default=20, help="lives before own pay starts: each new step of a life's progress pays the share of recent lives that never reached it")
     ap.add_argument("--pay-from", default="", help="a lives.jsonl whose peaks seed the frontier level")
+    ap.add_argument("--wander", type=float, default=0.5, help="share of a body-ahead's tries at its spot that hold a random full stick direction for the whole try (buttons from its policy), exploring the changed world near its next step")
     ap.add_argument("--win-ev", type=float, default=0.7, help="a practice try during which the event sense reached this, not ended by a hit, is played again at once at the same spot with the same timing (win-stay); else the next move is chosen as usual")
     ap.add_argument("--ev-fire", type=float, default=0.95, help="the event head pays when its probability crosses this")
     ap.add_argument("--ev-pay", type=float, default=0.3, help="provisional pay of one event-head firing; Terra's close-up check of the try tops it up to --check-pay or takes it back")
