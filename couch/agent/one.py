@@ -551,6 +551,43 @@ def advantage(th, vl, G, par):
     return G - th.mean(vl[torch.arange(len(par), device=vl.device), :, 1 - par])
 
 
+def step_count(evl):
+    hit = evl > 1.5
+    onset = hit & ~torch.cat([torch.zeros_like(hit[:, :1]), hit[:, :-1]], 1)
+    return hit, onset, torch.cumsum(onset.long(), -1)
+
+
+def step_rank(phi, evl, lid, ok, m=1.0, lift=0.25, near=60, lead=100, gap=20):
+    hit, onset, cnt = step_count(evl)
+    B, T = phi.shape
+    idx = torch.arange(T, device=phi.device).expand(B, T)
+    big = torch.full_like(idx, 10 ** 6)
+    nxt = torch.flip(torch.cummin(torch.flip(torch.where(onset, idx, big), [1]), 1).values, [1]) - idx
+    since = idx - torch.cummax(torch.where(onset, idx, -big), 1).values
+    good = ok & ~hit
+    pair = torch.triu(torch.ones(T, T, dtype=torch.bool, device=phi.device), 1)[None] & (lid[:, :, None] == lid[:, None, :]) & good[:, :, None] & good[:, None, :]
+    dc = cnt[:, None, :] - cnt[:, :, None]
+    d = phi[:, None, :] - phi[:, :, None]
+    cross = pair & (dc > 0) & (nxt[:, :, None] <= near) & (since[:, None, :] <= near)
+    gaps = idx[:, None, :] - idx[:, :, None]
+    lead_ = pair & (dc == 0) & (nxt[:, :, None] <= lead) & (nxt[:, None, :] <= lead) & (gaps >= gap)
+    loss = torch.zeros((), device=phi.device)
+    if int(cross.sum()):
+        loss = loss + F.relu(m * dc[cross].float() - d[cross]).mean()
+    if int(lead_.sum()):
+        loss = loss + 0.5 * F.relu(lift - d[lead_]).mean()
+    return loss, cnt, float(cross.sum()), float(lead_.sum())
+
+
+def event_starts(evl, P, hi, S, k, gen=None):
+    t0 = torch.randint(P, hi, (evl.shape[0], S), device=evl.device, generator=gen)
+    near = ahead((evl >= 0.5).float(), k)[:, P:hi] > 0
+    has = near.any(-1)
+    if bool(has.any()):
+        t0[has, :S // 2] = torch.multinomial(near[has].float(), S // 2, replacement=True, generator=gen) + P
+    return t0
+
+
 def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=None, rho=0.95, NI=32):
     x, a, sc, f = bt["x"], bt["a"], bt["sc"], bt["f"]
     T = x.shape[1] - 1
@@ -588,27 +625,35 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
     l_pain = ((net.pain(hm).float()[..., 0] - symlog(pain_t[:, P:])).pow(2) * msk).sum() / msk.sum().clamp(min=1.0)
     rt, lid = bt["rt"][:, :T].float(), bt["lid"][:, :T]
     phi = net.prog(h).float()[..., 0]
-    l_prog = zero
+    evl = bt["ev"][:, :T].float() if "ev" in bt else None
+    l_prog = l_step = zero
     rated = torch.isfinite(rt) & (pos > 0)
     if int(rated.sum()) >= 1:
         l_prog = 0.5 * F.huber_loss(phi[rated], torch.nan_to_num(rt)[rated] / 5.0, delta=2.0)
     if int(rated.sum()) >= 2:
         same = (lid[:, :, None] == lid[:, None, :]) & rated[:, :, None] & rated[:, None, :]
         same = same & torch.triu(torch.ones(T, T, dtype=torch.bool, device=dev), 1)[None]
+        if evl is not None and w.get("step", 0.0) > 0:
+            cnt = step_count(evl)[2]
+            same = same & (cnt[:, None, :] == cnt[:, :, None])
         if int(same.sum()) > 0:
             d_phi = phi[:, None, :] - phi[:, :, None]
             d_rt = (torch.nan_to_num(rt)[:, None, :] - torch.nan_to_num(rt)[:, :, None]) / 5.0
             l_prog = l_prog + F.huber_loss(d_phi[same], d_rt[same], delta=2.0)
             st["prog_pairs"] = float(same.sum())
+    if evl is not None and w.get("step", 0.0) > 0:
+        l_step, _, st["step_pairs"], st["lead_pairs"] = step_rank(phi, evl, lid, bt["lit"][:, :T] & (pos > 0))
     pl = bt["pl"][:, :T].long() if "pl" in bt else None
-    evl = bt["ev"][:, :T].float() if "ev" in bt else None
     l_place = zero
     if pl is not None:
         on = (pl >= 0) & (pos > 0)
         if int(on.sum()):
             l_place = F.cross_entropy(net.place(h[on]).float(), pl[on].clamp(0, NPLACE - 1))
         st["place_rows"] = float(on.sum())
-    t0 = torch.randint(P, T - CHUNK * KD - 1, (B, S), device=dev, generator=gen)
+    if evl is not None and w.get("estart", 0.0) > 0:
+        t0 = event_starts(evl, P, T - CHUNK * KD - 1, S, CHUNK * KD, gen)
+    else:
+        t0 = torch.randint(P, T - CHUNK * KD - 1, (B, S), device=dev, generator=gen)
     bi = torch.arange(B, device=dev)[:, None].expand(B, S)
     hh = h[bi, t0].reshape(B * S, -1)
     h2 = hh
@@ -724,10 +769,10 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
     loss = (w.get("rec", 1.0) * l_rec + w.get("cons", 20.0) * l_cons + w.get("dec", 0.25) * l_dec + w.get("v", 1.0) * l_v + w.get("rew", 1.0) * l_rew
             + w.get("dead", 1.0) * l_dead + w.get("pain", 1.0) * l_pain + w.get("prog", 1.0) * l_prog + w.get("imag", 0.25) * l_ih + w.get("place", 0.5) * l_place
             + w.get("inv", 0.5) * l_inv + (w.get("awr", 1.0) * l_awr if pi_on else 0.0) + w.get("kl", 0.5) * l_kl + w.get("kr", 0.5) * l_kr + w.get("goal", 1.0) * l_goal
-            + w.get("gpi", 1.0) * l_gpi + w.get("adv", 0.5) * l_adv + w.get("ev", 0.1) * l_ev + w.get("sil", 0.0) * l_sil)
+            + w.get("gpi", 1.0) * l_gpi + w.get("adv", 0.5) * l_adv + w.get("ev", 0.1) * l_ev + w.get("sil", 0.0) * l_sil + w.get("step", 0.0) * l_step)
     with torch.no_grad():
         st |= {"rec": float(l_rec), "cons": float(l_cons), "dec": float(l_dec), "v": float(l_v), "rew": float(l_rew), "dead": float(l_dead), "pain": float(l_pain),
-               "prog": float(l_prog), "imag": float(l_ih), "place": float(l_place), "inv": float(l_inv), "awr": float(l_awr), "kl": float(l_kl), "kr": float(l_kr),
+               "prog": float(l_prog), "step": float(l_step), "imag": float(l_ih), "place": float(l_place), "inv": float(l_inv), "awr": float(l_awr), "kl": float(l_kl), "kr": float(l_kr),
                "goal": float(l_goal), "gpi": float(l_gpi), "adv": float(l_adv), "ev": float(l_ev), "sil": float(l_sil), "adv_sd":float(A[pm > 0].std()) if int((pm > 0).sum()) > 1 else 0.0,
                "wc_abs": float(wc.abs().sum() / pm.sum().clamp(min=1.0)), "judged": float(jm.mean()), "fresh": float(fresh.mean()), "haz": float(haz[:, P:].mean()),
                "kw_off": float(((kw < 0.5).float() * (pp[:, P:].float().sum(-1) > 0.5).float() * fresh).sum())}

@@ -65,7 +65,7 @@ def test_as_expected_decisions_push_nothing_even_beside_big_surprises_and_a_bias
     assert torch.allclose(wc, wb, atol=1e-5)
 
 
-TERMS = ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "awr", "kl", "kr", "place", "inv", "goal", "gpi", "adv", "ev")
+TERMS = ("rec", "cons", "dec", "v", "rew", "dead", "pain", "prog", "imag", "awr", "kl", "kr", "place", "inv", "goal", "gpi", "adv", "ev", "step")
 
 
 def only(k):
@@ -156,6 +156,68 @@ def test_one_update_reaches_every_part_of_the_network():
         g = sum(float(p.grad.abs().sum()) for p in part.parameters() if p.grad is not None)
         assert g > 0, name
     assert st["prog_pairs"] > 0 and st["place_rows"] > 0 and st["pr_rows"] > 0 and np.isfinite(float(loss))
+
+
+def step_case(T=300, s=150):
+    from couch.agent.one import step_rank
+    evl = torch.full((1, T), -1.0)
+    evl[0, s:s + 4] = 2.0
+    return step_rank, evl, torch.zeros(1, T, dtype=torch.long), torch.ones(1, T, dtype=torch.bool)
+
+
+def test_a_verified_step_ranks_the_progress_after_it_above_the_progress_before_it():
+    step_rank, evl, lid, ok = step_case()
+    flat = torch.zeros(1, 300)
+    loss, cnt, n_cross, n_lead = step_rank(flat, evl, lid, ok)
+    assert float(loss) > 0.9 and n_cross > 0 and n_lead > 0 and cnt[0, 149] == 0 and cnt[0, 150] == 1
+    good = torch.zeros(1, 300)
+    good[0, 50:150] = torch.linspace(0.0, 2.0, 100)
+    good[0, 150:] = 3.5
+    assert float(step_rank(good, evl, lid, ok)[0]) < 1e-6
+    wrong = good.flip(-1)
+    assert float(step_rank(wrong, evl, lid, ok)[0]) > float(loss)
+
+
+def test_progress_that_only_grows_with_time_alive_does_not_satisfy_the_step_rank():
+    step_rank, evl, lid, ok = step_case()
+    clock = torch.arange(300, dtype=torch.float32)[None] * 0.002
+    assert float(step_rank(clock, evl, lid, ok)[0]) > 0.5
+
+
+def test_a_step_never_ranks_moments_of_another_life():
+    step_rank, evl, lid, ok = step_case()
+    lid[0, 154:] = 1
+    _, _, n_cross, _ = step_rank(torch.zeros(1, 300), evl, lid, ok)
+    assert n_cross == 0
+
+
+def test_half_the_imagined_rollouts_start_in_the_seconds_before_an_event():
+    from couch.agent.one import event_starts
+    evl = torch.full((2, 300), -1.0)
+    evl[0, 200] = 1.0
+    t0 = event_starts(evl, 10, 250, 16, 30, torch.Generator().manual_seed(0))
+    assert ((t0[0, :8] >= 170) & (t0[0, :8] < 200)).all() and ((t0 >= 10) & (t0 < 250)).all()
+    assert not ((t0[1] >= 170) & (t0[1] < 200)).all()
+
+
+def test_rating_pairs_across_a_verified_step_are_dropped_and_the_step_trains_the_progress_sense():
+    torch.manual_seed(0)
+    net, th = Net("S", ctx=16), TwoHot()
+    n, T = 2, 121
+    ring = Ring(n * 128, n)
+    x, a, sc, f = seq(T, n)
+    for t in range(T):
+        row = ring.add(x[:, t].numpy(), a[:, t].numpy(), f[:, t].numpy() & False, np.ones(n, bool), np.zeros(n, bool), np.zeros(n, np.uint8), np.zeros(n, np.int32), sc[:, t].numpy())
+        ring.rt[row % ring.c] = np.float16(t % 7)
+    ring.jd[:] = True
+    ring.ev[60:63, 0] = 2
+    bt = fetch(ring, np.zeros(n, int), np.arange(n), T - 1, "cpu", rng=np.random.default_rng(0))
+    off = train_loss(net, th, bt, P=8, w={}, S=4, KD=4)[1]
+    on = train_loss(net, th, bt, P=8, w={"step": 1.0}, S=4, KD=4)[1]
+    assert on["step_pairs"] > 0 and on["lead_pairs"] > 0 and on["prog_pairs"] < off["prog_pairs"] and "step_pairs" not in off
+    net.zero_grad()
+    train_loss(net, th, bt, P=8, w=only("step"), S=4, KD=4)[0].backward()
+    assert sum(float(p.grad.abs().sum()) for p in net.prog.parameters() if p.grad is not None) > 0
 
 
 def drv():

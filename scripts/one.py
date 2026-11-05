@@ -158,7 +158,7 @@ def prefetcher(rings, weights, seed, B, T, bodies, dev, depth=3):
 def weights_for(a):
     return {"rec": 1.0, "cons": a.cons_w, "dec": 0.25, "v": 1.0, "rew": 1.0, "dead": 1.0, "pain": 1.0, "prog": getattr(a, "prog_w", 1.0), "imag": 0.25, "awr": getattr(a, "awr", 1.0),
             "kl": a.kl, "kr": getattr(a, "kr", 0.5), "sig": getattr(a, "sig", 0.5), "beta": getattr(a, "beta", 1.0), "goal": 1.0, "gpi": 1.0, "place": 0.5, "inv": 0.5,
-            "sil": getattr(a, "sil", 1.0), "sil_other": getattr(a, "sil_other", 0.1)}
+            "sil": getattr(a, "sil", 1.0), "sil_other": getattr(a, "sil_other", 0.1), "step": getattr(a, "step_w", 0.0), "estart": float(getattr(a, "event_starts", 0))}
 
 
 def finite_step(net, opt, loss, clip=10.0):
@@ -1644,7 +1644,7 @@ def learner(cfg, arrays, rarrays=None, varrays=None, dbuf=None):
     n_vlt = max(1, int(round(a.bs * a.vault_share))) if vault is not None and a.vault_share > 0 else 0
     n_fr, frows, vrows = int(round(a.bs * a.front_share)), None, None
     while not (run / "STOP_LEARN").exists() and (parent is None or parent.is_alive()):
-        if (updates - u0) * a.bs * a.T > max(0, ring.t - rows0) * ring.n * a.ratio:
+        if a.ratio > 0 and (updates - u0) * a.bs * a.T > max(0, ring.t - rows0) * ring.n * a.ratio:
             time.sleep(0.05)
             continue
         if frows is None or updates % 500 == 0:
@@ -1963,7 +1963,7 @@ def play(a):
     prev_pad, prev_h, prev_kind = np.tile(NOPAD, (n, 1)), np.zeros(n, bool), np.zeros(n, np.uint8)
     frames = env.step(pads(prev_pad, n))
     t_wall = t_log = t_load = t_front = t_save = t_ring = time.time()
-    m_pub = 0
+    m_pub = llm0 = 0
     saver, t_star = None, None
     zero_acc = lambda: {"death": 0, "coin": 0, "star": 0, "pain": 0, "late": 0, "ticks": 0, "press": np.zeros(NB), "stick": np.zeros(STICK), "held": 0, "plans": 0, "spread": 0.0,
                         "best_gap": 0.0, "w_max": 0.0, "gain": 0.0, "unc": 0.0, "v": 0.0, "stuck": 0, "ignored": 0, "goals": 0, "mile_goals": 0, "reached": 0, "ret_timeout": 0,
@@ -2051,7 +2051,7 @@ def play(a):
                     acc["death"] += 1
                     fd = bool(t_hot[e["body"]] >= e["a"] - 100)
                     acc["front_deaths"] += int(fd)
-                    ok = ring.reward(e["a"] + off, e["body"], -(a.front_death_cost if fd else a.death_cost), death=True) if learn else True
+                    ok = ring.reward(e["a"] + off, e["body"], -(a.front_death_cost if fd else a.death_cost), death=True)
                     acc["late"] += int(not ok)
                     end(e["body"], "death")
                 jsonl(run / "events.jsonl", {"kind": e["kind"], "tick": int(t)} | {k: (v.item() if isinstance(v, np.generic) else v) for k, v in e.items()})
@@ -2059,8 +2059,7 @@ def play(a):
                 rd = senses.read
                 for i, tick, kind, c_ in counters.step(t, rd["coins"], rd["stars"], rd["shown"][:, 1] & ~np.asarray(dark, bool), dark):
                     v = a.coin_pay * c_ if kind == "coin" else a.star_pay
-                    if learn:
-                        ring.reward(tick + off, int(i), float(v), counter=True)
+                    ring.reward(tick + off, int(i), float(v), counter=True)
                     acc[kind] += c_
                     lives.paid[i] += v
                     if kind == "star":
@@ -2116,8 +2115,7 @@ def play(a):
             for i, v in fpay(phis, lit_now):
                 lives.paid[i] += v
                 acc["own_up"] += v
-                if learn:
-                    ring.reward(row, i, v)
+                ring.reward(row, i, v)
             aheads = thinker.aheads() if thinker is not None else np.zeros(n, bool)
             astray, best_phi, t_best = lost_bodies(phis, best_phi, t_best, t, fpay.ref, lit_now, np.asarray(first, bool), a.lost_q, 10 * a.lost_s)
             astray &= ~aheads
@@ -2125,9 +2123,8 @@ def play(a):
                 env.hold(aheads)
             for i in np.flatnonzero(astray):
                 acc["lost"] += 1
-                if learn:
-                    ring.reward(row, int(i), -a.death_cost)
-                    lives.paid[i] -= a.death_cost
+                ring.reward(row, int(i), -a.death_cost)
+                lives.paid[i] -= a.death_cost
                 jsonl(run / "events.jsonl", {"kind": "reset", "env": int(i), "tick": int(t), "why": "lost", "phi": round(float(phis[i]), 3)})
             if a.ev_pay > 0:
                 fire = lit_now & (ev_np >= a.ev_fire) & (t - last_fire >= a.ev_gap) & (lives.fires < a.ev_cap)
@@ -2135,9 +2132,8 @@ def play(a):
                     last_fire[i] = t
                     lives.fires[i] += 1
                     acc["ev_fires"] += 1
-                    if learn:
-                        ring.reward(row, int(i), a.ev_pay)
-                        lives.paid[i] += a.ev_pay
+                    ring.reward(row, int(i), a.ev_pay)
+                    lives.paid[i] += a.ev_pay
                     if thinker is not None:
                         thinker.ev_rows.setdefault((int(i), int(lives.lid[i])), set()).add(int(row))
                         thinker.anchor(int(i), t, 1, 1.0)
@@ -2500,6 +2496,9 @@ def play(a):
                     rowl["rt"] = {"frame_to_pad_ms": {q: round(float(np.percentile(ms, p)), 1) for q, p in (("p50", 50), ("p95", 95), ("max", 100))} if ms.size else None,
                                   "late_pads": round(acc["late_pads"] / max(acc["ticks"], 1), 4), "booting": round(acc["down"] / max(acc["ticks"], 1), 4),
                                   "dropped_frames": int(env.stats()["dropped_frames"].sum()), "deadlines": env.deadline_stats()}
+                if s2 is not None:
+                    rowl["llm_calls_per_body_hour"] = round((s2.count - llm0) / max(acc["ticks"] / 36000, 1e-9), 1)
+                    llm0 = s2.count
                 if thinker is not None:
                     rowl["thinker"] = dict(thinker.stats) | {"s2": s2.stats(), "bar": thinker.tbar.value(), "queue": len(thinker.queue), "cur_mile": thinker.cur_mile, "mile_places": sorted(mile_places),
                                                              "check_queue": len(thinker.cq), "checking": len(thinker.checking),
@@ -2586,6 +2585,8 @@ def play_args(argv):
     ap.add_argument("--front-tau", type=float, default=5.0, help="those windows favour the highest ratings: a moment rated this many points higher on Terra's 0-100 scale is drawn e times as often, so a new best-rated situation is learned within minutes")
     ap.add_argument("--sil", type=float, default=1.0, help="weight of imitating the pads pressed in the 3 s before each step Terra verified, averaged over those rows alone")
     ap.add_argument("--sil-other", type=float, default=0.1, help="weight of imitating the pads before a verified step toward another star, relative to the current star's steps")
+    ap.add_argument("--step-w", type=float, default=1.0, help="weight of ranking the progress sense by verified steps: within a life, moments after a step rank above those before it, and the last seconds before a step rise")
+    ap.add_argument("--event-starts", type=int, default=1, help="half of the imagined roll-outs in a window with an event start in the 3 s before it")
     ap.add_argument("--bs", type=int, default=16)
     ap.add_argument("--P", type=int, default=128)
     ap.add_argument("--T", type=int, default=256)
