@@ -1,4 +1,4 @@
-# State (core, 2026-11-05 06:30): FOUR STARS in the 10-hour chain (bodies 9, 12, 20, 14); body 14 in O11-6 took it 147 s after its release, led by the won spot from body 20's star; O11-6 read about 07:05
+# State (core, 2026-11-05 07:00): the 10-hour chain is done - FOUR STARS ('Behind Chain Chomp's Gate' by bodies 9, 12, 20, 14, each its own save; R402-R405); nothing running; next: a pre-registered frozen, real-time-paced star test (B5) and per-holding plans for a second, different star
 
 - **Distance to the bar:** 1 of 120 stars - 'Behind Chain Chomp's Gate', taken four times by different bodies (each its own save):
   body 9 in O11-3 at 01:13 (R402), body 12 in O11-4 at about 02:47 (R403), body 20 in O11-5 at about 04:40 (R404),
@@ -19,7 +19,12 @@
   the other three released bodies 124-370 u from the star then died; falsified on Codex (8 points against 6).
 - **R404 (O11-5, v11.16, PP):** the third star (body 20, the full chain; its touch left the first won spot for collecting the
   star); 40 pounds, 2 releases; falsified on Codex (7 points against 6, with checks at 20 a minute).
-- **Running:** O11-6 (v11.16, 50 live minutes from O11-5's state), launched 06:01, read about 07:05; then the morning report.
+- **R405 (O11-6, v11.16, SP):** the fourth star, body 14, 147 s after its release, led by the won spot from body 20's touch;
+  Codex 2 points. Chain O11-1..6 (20:54-06:52): pounds 39/27/40/50/40/18, releases 3/1/5/4/2/2, stars 0/0/1/1/1/1;
+  stars per release 0/4 then 4/13; Codex weekly meter 34 -> 64.
+- **Running:** nothing. The learned state is runs/lab/O11-6/20261105-060124/learn (network, replay, frontier with won spots).
+- **Not yet shown:** these are instrument cards, so no rung passes - B5 needs a pre-registered frozen read of the final
+  network, paced in real time (H5), against a frozen earlier network; B1 (Q4) still needs its frozen-copy curve.
   2-hour instrument cards chained from each other's state toward 10 hours (charter: instrument cards <= 2 h); each read and
   recorded before the next; v11.7 (event-lifted checks) waits for O11-2.
 - **R399 (O10-trace18, v11.1):** 9 pounds in 40 min, one two-pound life; within-300-u course time 4.5-5.3% (R398 3.2-4.0%),
