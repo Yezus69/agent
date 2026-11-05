@@ -1201,7 +1201,7 @@ def schedules(c, n, k, rng, tail=3):
     return out
 
 
-def move_prior(terra, floor=0.02, trust=0.8):
+def move_prior(terra, floor=0.02, trust=0.9):
     pr = {}
     add = lambda c, v: pr.__setitem__(c, pr.get(c, 0.0) + v)
     rk = [1.0 / (1 + r) for r in range(len(terra))]

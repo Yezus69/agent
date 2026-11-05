@@ -654,7 +654,7 @@ def test_the_move_prior_keeps_every_one_press_move_possible_with_the_stick_still
     az = move_code([1, 4])
     pr = move_prior([az])
     assert all(pr.get(c, 0) > 0 and pr.get(c | STILLBIT, 0) > 0 for c in BASIC) and abs(sum(pr.values()) - 1) < 1e-9
-    assert 0.1 < pr[OWN] < 0.25 and move_prior([])[OWN] > 0.5
+    assert 0.05 < pr[OWN] < 0.15 and move_prior([])[OWN] > 0.5
     assert sum(pr[v] for v in (az, az | STILLBIT, az | TEMPO, az | STILLBIT | TEMPO)) > 0.4 and pr[az | STILLBIT | TEMPO] > 0.08
     told = move_prior([move_code([1, 4], True)])
     assert told[az | STILLBIT] + told[az | STILLBIT | TEMPO] > 0.4 and told.get(az, 0) < 0.05 and told.get(az | TEMPO, 0) < 0.05
