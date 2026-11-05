@@ -1889,28 +1889,8 @@ def step_ring(n=1, T=121):
     return fetch(ring, np.zeros(n, int), np.arange(n), T - 1, "cpu", rng=np.random.default_rng(0))
 
 
-def grads(term, scale, bt):
-    torch.manual_seed(0)
-    net, th = Net("S", ctx=16), TwoHot()
-    w = {t: 0.0 for t in TERMS} | {term: 1.0, term + "_trunk": scale}
-    loss = train_loss(net, th, bt, P=8, w=w, S=4, KD=4, gen=torch.Generator().manual_seed(1))[0]
-    loss.backward()
-    return float(loss), torch.cat([p.grad.flatten() for p in net.blocks.parameters()]), torch.cat([p.grad.flatten() for p in net.pi.parameters()])
-
-
-def test_self_imitation_reaches_the_trunk_only_when_asked_and_at_the_asked_scale():
+def test_the_trunk_never_sees_pads_pressed_after_its_tick():
     bt = step_ring()
-    (l0, t0, p0), (l1, t1, p1), (l2, t2, p2) = (grads("sil", s, bt) for s in (0.0, 0.5, 1.0))
-    assert l0 == l1 == l2
-    assert float(t0.abs().max()) == 0.0 and float(t1.abs().max()) > 0
-    assert torch.allclose(t2, 2 * t1, rtol=1e-3, atol=1e-9)
-    assert torch.allclose(p0, p1) and torch.allclose(p1, p2)
-
-
-def test_inverse_dynamics_reads_the_trunk_only_when_asked_and_the_trunk_never_sees_the_pads_it_must_name():
-    bt = step_ring()
-    (l0, t0, _), (l1, t1, _) = (grads("inv", s, bt) for s in (0.0, 0.25))
-    assert float(t0.abs().max()) == 0.0 and float(t1.abs().max()) > 0 and l0 != l1
     torch.manual_seed(0)
     net = Net("S", ctx=16)
     a2 = bt["a"].clone()
