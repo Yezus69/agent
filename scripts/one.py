@@ -758,7 +758,10 @@ class Thinker:
         return self.places_of(self.cur_mile)
 
     def places_of(self, m):
-        return set(self.mplace.get(int(m), [])) | {q for mm, q in self.place_hist if mm == m}
+        return set(self.place_order(m))
+
+    def place_order(self, m):
+        return list(dict.fromkeys(list(self.mplace.get(int(m), [])) + [q for mm, q in reversed(self.place_hist) if mm == m]))
 
     def mkey(self, m):
         return next((k for k, v in self.miles.items() if v == m), None)
@@ -813,7 +816,7 @@ class Thinker:
         return dm
 
     def at_place(self, q, most=24, need=2):
-        order = list(dict.fromkeys(list(self.mplace.get(int(q), [])) + sorted({p for mm, p in self.place_hist if mm == q})))
+        order = self.place_order(q)
         out = []
         for p in order:
             best = {}
@@ -2173,7 +2176,7 @@ def play(a):
                 if mode[i] and aheads[i] and front.n:
                     for m_ in dict.fromkeys((int(cmv[i]), int(cdv[i]))):
                         if m_ >= 0 and g < 0:
-                            g = front.pick(rng, w_, mile=m_, share=1.0, layer=lay_now[i], places=thinker.places_of(m_), rank=False, allow={m_}, strict=True)
+                            g = front.pick(rng, w_, mile=m_, share=1.0, layer=lay_now[i], places=set(thinker.place_order(m_)[:1]), rank=False, allow={m_}, strict=True)
                     acc["bm_goals"] += int(g >= 0)
                 if mode[i] and g < 0:
                     g = front.pick(rng, w_, mile=cur_mile, share=a.mile_share, layer=lay_now[i], places=mile_places, rank=False, allow=allow_now, reach_frac=a.reach_frac)
