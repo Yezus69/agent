@@ -1366,14 +1366,14 @@ def check_thinker(tmp_path, n=1, T=200):
     return one, ring, th
 
 
-def test_presses_within_two_seconds_make_one_try_shown_with_a_frame_from_before_it(tmp_path):
+def test_presses_within_two_seconds_make_one_try_shown_with_a_frame_from_before_it_and_3_s_after(tmp_path):
     one, ring, th = check_thinker(tmp_path)
     th.anchor(0, 100, 0, 0.9)
     th.anchor(0, 112, 0, 0.95)
     th.step(150, 0)
     assert len(th.cq) == 1
     c = th.cq[0]
-    assert c["ctx"] == 1 and c["ticks"][0] <= 80 and c["ticks"][1] >= 90 and c["ticks"][-1] <= 132 and len(c["ticks"]) <= 16 and c["near"] == 0.95
+    assert c["ctx"] == 1 and c["ticks"][0] <= 80 and c["ticks"][1] >= 90 and c["ticks"][-1] <= 142 and len(c["ticks"]) <= 16 and c["near"] == 0.95
     th.anchor(0, 196, 0)
     th.step(199, 0)
     assert th.stats["check_dropped"] == 0 and len(th.cq) == 1

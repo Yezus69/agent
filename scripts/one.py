@@ -902,7 +902,7 @@ class Thinker:
 
     def clip(self, i, a):
         own = [(k, f) for k, lf, f in self.clipbuf[i] if lf == a["life"]]
-        buf = [(k, f) for k, f in own if a["first"] - 10 <= k <= a["last"] + 20]
+        buf = [(k, f) for k, f in own if a["first"] - 10 <= k <= a["last"] + 30]
         ctx = [(k, f) for k, f in own if a["first"] - 40 <= k <= a["first"] - 20][:1]
         if len(buf) < 6 or a["mile"] not in self.mile_text:
             self.stats["check_dropped"] += 1
@@ -1075,7 +1075,7 @@ class Thinker:
 
     def step(self, t, off):
         self.off = off
-        for i in [i for i, a in self.anchors.items() if t - a["last"] >= 20 or a["life"] != int(self.lives.lid[i])]:
+        for i in [i for i, a in self.anchors.items() if t - a["last"] >= 30 or a["life"] != int(self.lives.lid[i])]:
             self.clip(i, self.anchors.pop(i))
         self.checks()
         if getattr(self.s2, "capped", False):
