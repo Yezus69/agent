@@ -230,6 +230,41 @@ def credit(start, end, ring, dev, ahead=(3, 10, 30), samples=4000, seed=0):
     return res
 
 
+@torch.no_grad()
+def steps(net, th, ring, dev, P, before=15, after=30, K=10, most=256):
+    on = [(r, b) for b in range(ring.n) for r in range(ring.lo() + P + before + 2, ring.t - K * CHUNK - after - 2)
+          if ring.ev[r % ring.c, b] >= 1.5 > ring.ev[(r - 1) % ring.c, b] and ring.lid[(r - before) % ring.c, b] == ring.lid[(r + after) % ring.c, b]][:most]
+    if not on:
+        return {"steps": 0}
+    rr, bb = np.array([r for r, _ in on]), np.array([b for _, b in on])
+    rise, gap_phi, gap_score = [], [], []
+    for i in range(0, len(rr), 32):
+        r_, b_ = rr[i:i + 32], bb[i:i + 32]
+        bt = fetch(ring, r_ - before - P, b_, P + before + after, dev)
+        with torch.autocast("cuda", torch.bfloat16):
+            h = net(bt["x"], bt["a"], bt["sc"], bt["f"])
+            phi = net.prog(h).float()[..., 0]
+            rise.append((phi[:, P + before + after] - phi[:, P]).cpu())
+            h0 = h[:, P]
+            out = {}
+            for nm in ("executed", "stand"):
+                acts = bt["a"][:, P + 1:P + 1 + K * CHUNK].clone()
+                if nm == "stand":
+                    acts[..., 0], acts[..., 1:] = 12, 0
+                hh, s = h0, torch.zeros(len(r_), device=dev)
+                for k in range(K):
+                    hh = net.dyn(hh, torch.stack([pad32(acts[:, CHUNK * k + j]) for j in range(CHUNK)], 1).to(hh.dtype))
+                    s = s + th.mean(net.rew(hh)).float()
+                ph = net.prog(hh).float()[:, 0]
+                out[nm] = (ph, s + net.values(hh, th).min(-1).values.float() + ph - net.prog(h0).float()[:, 0])
+            gap_phi.append((out["executed"][0] - out["stand"][0]).cpu())
+            gap_score.append((out["executed"][1] - out["stand"][1]).cpu())
+    rise, gap_phi, gap_score = (torch.cat(x).numpy() for x in (rise, gap_phi, gap_score))
+    return {"steps": len(on), "progress_rise_3s": round(float(rise.mean()), 4), "share_rise_ge_0_5": round(float((rise >= 0.5).mean()), 4),
+            "imagined_progress_gap_vs_stand": round(float(gap_phi.mean()), 4), "imagined_score_gap_vs_stand": round(float(gap_score.mean()), 4),
+            "share_score_prefers_executed": round(float((gap_score > 0).mean()), 4)}
+
+
 def main():
     ap = argparse.ArgumentParser(description="model surgery for one (D038): what each part learned, what moves it, how its heads read the agent's own frames, and whether credit reaches the choices that caused pay")
     ap.add_argument("run")
@@ -260,6 +295,7 @@ def main():
     rep["heads_end"] = heads(end, th, ring, rng, dev, a.P, a.T, a.batches)
     rep["heads_start"] = heads(start, th, ring, np.random.default_rng(0), dev, a.P, a.T, a.batches)
     rep["credit_dlogp"] = credit(start, end, ring, dev)
+    rep["steps_end"], rep["steps_start"] = steps(end, th, ring, dev, a.P), steps(start, th, ring, dev, a.P)
     json.dump(rep, open(a.out, "w"), indent=1)
     print(json.dumps(rep, indent=1))
 
