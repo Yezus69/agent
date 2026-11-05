@@ -709,7 +709,7 @@ class Thinker:
         self.cands, self.tour, self.t_tour, self.goals_out, self.mile_codes, self.mile_text = [], None, time.time() + 60.0, [], {}, {}
         self.last_tour, self.tour_t, self.ptry = -1, {}, {}
         self.bm, self.bm_done, self.bm_life, self.t_live = np.full(lives.n, -1), np.full(lives.n, -1), np.full(lives.n, -1), np.zeros(lives.n)
-        self.moved_on, self.live, self.goals_now, self.plc, self.phit, self.mplace, self.pfut, self.t_plan = [], {}, [], {}, {}, {}, None, 0.0
+        self.moved_on, self.live, self.goals_now, self.plc, self.phit, self.pcf, self.mplace, self.pfut, self.t_plan = [], {}, [], {}, {}, {}, {}, None, 0.0
         if (self.run / "mile_places.json").exists():
             self.mplace = {int(k): [int(p) for p in v] for k, v in json.load(open(self.run / "mile_places.json")).items()}
         mp = self.run / "milestones.json"
@@ -825,10 +825,11 @@ class Thinker:
                     continue
                 for i in np.flatnonzero(self.plc[t] == p):
                     key, v = (int(i), int(self.lid[t][i])), 5.0 * float(self.phit[t][i]) if t in self.phit else 0.0
-                    if key not in best and all((c["body"], c["life"]) != key for c in out):
-                        best[key] = (v, t)
+                    cf = float(self.pcf[t][i]) if t in self.pcf else 0.0
+                    if all((c["body"], c["life"]) != key for c in out) and (key not in best or cf > best[key][2]):
+                        best[key] = (v, t, cf)
             out += [{"body": b, "life": lf, "tick": int(t), "row": int(t + self.off), "v": float(v), "mile": int(q), "jpg": self.jpg[t][b].result()}
-                    for (b, lf), (v, t) in sorted(best.items(), key=lambda kv: -kv[1][1])[:most - len(out)]]
+                    for (b, lf), (v, t, cf) in sorted(best.items(), key=lambda kv: -kv[1][1])[:most - len(out)]]
             if len(out) >= need:
                 break
         return out
@@ -1180,7 +1181,7 @@ class Thinker:
                                          "anchor": c["kind"], "near": round(c["near"], 3), "mile": c["mile"], "row_off": off, "done": done, "ladder": ladder, "answer": ans, "row": r_, "paid": round(pay, 3),
                                          "reverted": rev})
 
-    def tick(self, t, frames, place=None, phi=None):
+    def tick(self, t, frames, place=None, phi=None, conf=None):
         if t % 2 == 0:
             for i, f in enumerate(frames):
                 self.clipbuf[i].append((int(t), int(self.lives.lid[i]), self.pool.submit(self.raw, np.array(f))))
@@ -1191,6 +1192,8 @@ class Thinker:
                 self.plc[t] = np.asarray(place).copy()
             if phi is not None:
                 self.phit[t] = np.asarray(phi, np.float32).copy()
+            if conf is not None:
+                self.pcf[t] = np.asarray(conf, np.float32).copy()
         for i in np.flatnonzero(self.lives.lid != self.cur):
             if self.cur[i] >= 0:
                 why = self.lives.spans.get((int(i), int(self.cur[i])), (0, 0, 0, ""))[3]
@@ -1202,6 +1205,7 @@ class Thinker:
             self.lid.pop(k, None)
             self.plc.pop(k, None)
             self.phit.pop(k, None)
+            self.pcf.pop(k, None)
         for q in [q for q in self.mtry if q not in self.lives.spans and q[1] < self.lives.lid[q[0]] - 64]:
             self.mtry.pop(q)
         for q in [q for q in self.ptry if q[1] < self.lives.lid[q[0]] - 64]:
@@ -2079,7 +2083,8 @@ def play(a):
                     thinker.lift(i, ev_np[i])
             c2 = time.perf_counter()
             secs["net"] += c2 - c1
-            place_now = np.where(plq.cpu().numpy() >= 0.5, pli.cpu().numpy(), -1)
+            pconf = plq.cpu().numpy()
+            place_now = np.where(pconf >= 0.5, pli.cpu().numpy(), -1)
             lit_now = ~np.asarray(dark, bool)
             lay_now = np.array([layer(i) for i in range(n)])
             stars_now = np.asarray(counters.star_ref) if counters is not None else np.zeros(n)
@@ -2316,7 +2321,7 @@ def play(a):
                 for i in np.flatnonzero(aim & press):
                     thinker.anchor(int(i), t, 2 if aheads[i] else 0, float(phis[i]))
             if thinker is not None:
-                thinker.tick(t, frames, place_now, phi_np)
+                thinker.tick(t, frames, place_now, phi_np, pconf)
                 thinker.step(t, off)
                 while thinker.moved_on:
                     i = thinker.moved_on.pop(0)

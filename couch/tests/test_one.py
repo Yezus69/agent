@@ -1958,6 +1958,16 @@ def test_terra_looks_again_at_a_body_that_completed_a_step_and_its_answer_sets_g
     assert len(asked) == 2 and not th.goals_now and th.stats["live_answered"] == 2
 
 
+def test_each_life_offers_terra_its_frame_where_the_place_sense_is_surest_of_the_place(tmp_path):
+    one, ring, th = ladder_thinker(tmp_path, n=2)
+    frames = np.zeros((2, 48, 64, 3), np.uint8)
+    for t in range(0, 90):
+        th.tick(t, frames, place=np.array([6, 6]), phi=np.array([3.0, 3.0]), conf=np.array([0.95 if t == 30 else 0.6, 0.7]))
+    th.mplace[5] = [6]
+    got = {c["body"]: c["tick"] for c in th.at_place(5, need=2)}
+    assert got[0] == 30 and got[1] == 87
+
+
 def test_an_empty_pick_still_reaches_the_play_loop_so_the_milestones_old_spots_fade(tmp_path):
     from concurrent.futures import Future
     one, ring, th = ladder_thinker(tmp_path)
