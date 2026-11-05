@@ -19,7 +19,7 @@
 - **R405 (O11-6, v11.16, SP):** the fourth star, body 14, 147 s after its release, led by the won spot from body 20's touch;
   Codex 2 points. Chain O11-1..6 (20:54-06:52): pounds 39/27/40/50/40/18, releases 3/1/5/4/2/2, stars 0/0/1/1/1/1;
   stars per release 0/4 then 4/13; Codex weekly meter 34 -> 64.
-- **Running:** O12-frozen (07:34, R406 traced it): the final, first-star and start-of-night networks, 32 bodies each, frozen, Terra off, no memory from training, new saves, 100 real-time minutes; primary = lives reaching the post top per body-hour, final vs start.
+- **Running:** O12-frozen (07:34, R406 traced it; listed by D054 but already meets H7): the final, first-star and start-of-night networks, 32 bodies each, frozen, Terra off, no memory from training, new saves, 100 real-time minutes; primary = lives reaching the post top per body-hour, final vs start.
 - **Audit 11-05 (telemetry for evaluation only, 6 runs, 16,900 lives):** all 5,520 restarts are power-ons that began on the castle
   grounds; every death in the course went back to the castle (5 sensed deaths were not deaths); all 14,445 course entries came
   through the painting, 14,424 at the course start 8,192 u from the post (21 restarted before Mario appeared). Star lives: body 9
@@ -70,10 +70,10 @@
 - Throughput: the play loop runs on one core at about 53 ms a tick; search is about 11 ms a call, bound by launches.
 - Checks: about 30 a minute, mostly red-coin clips (431 other steps, 7 ladder steps, 1,135 dropped in R398).
 
-## Record 11-04: R381-R398 in lab/results.jsonl. Memory project-v10-frontier-2026-11-04.
-
-## The owner's direction (unchanged)
+## The owner's direction (11-05: H7, D054)
 
 - One complete system learning together in the run, only DINOv3 frozen, Terra inside; no staged builds; code not documents;
   first-star odds over 50% before a long run; judge by gameplay; no brittle per-scene logic. 11-04 night: full autonomy,
   solve every problem in the way of several stars in 10 hours, think as an expert; spend Codex only where it buys gameplay.
+- 11-05 rule H7 (D054): the trained agent plays every star without any LLM; Terra teaches in training, its calls must fall.
+  Next build after O12-frozen: step sense, next-goal head and own step reward in the weights; LLM calls per body-hour reported.
