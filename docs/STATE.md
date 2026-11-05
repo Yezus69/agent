@@ -1,11 +1,8 @@
-# State (core, 2026-11-05 07:00): the 10-hour chain is done - FOUR STARS ('Behind Chain Chomp's Gate' by bodies 9, 12, 20, 14, each its own save; R402-R405); nothing running; next: a pre-registered frozen, real-time-paced star test (B5) and per-holding plans for a second, different star
+# State (core, 2026-11-05 07:40): four stars overnight (R402-R405, instrument cards); audit clean - no restores, no placement, telemetry out of the loop; O12-frozen running (3 frozen networks, no LLM, real time, new saves), read about 09:20
 
 - **Distance to the bar:** 1 of 120 stars - 'Behind Chain Chomp's Gate', taken four times by different bodies (each its own save):
   body 9 in O11-3 at 01:13 (R402), body 12 in O11-4 at about 02:47 (R403), body 20 in O11-5 at about 04:40 (R404),
   body 14 in O11-6 at about 06:25 (147 s after its release).
-  Before it: Two releases of the Chain Chomp so far (R397 body 8,
-  R398 body 4); neither body reached the star (closest 492 u). Q4 [B1] closes 11-06. Codex weekly meter 32% used,
-  about 2.7 points per running hour.
 - **R400 (O11-1, v11.6):** 39 pounds (5.6 per 30 min, 13 in the sixth window), 3 releases (bodies 3, 8, 21), 10 lives with
   2+ pounds, win-stay 120 wins / 90 repeats; after release the closest approach to the star 1,223 u - Terra's picks for
   collecting the star took post frames (pool mixing, live-look place reorder), fixed in v11.10-v11.11.
@@ -22,7 +19,13 @@
 - **R405 (O11-6, v11.16, SP):** the fourth star, body 14, 147 s after its release, led by the won spot from body 20's touch;
   Codex 2 points. Chain O11-1..6 (20:54-06:52): pounds 39/27/40/50/40/18, releases 3/1/5/4/2/2, stars 0/0/1/1/1/1;
   stars per release 0/4 then 4/13; Codex weekly meter 34 -> 64.
-- **Running:** nothing. The learned state is runs/lab/O11-6/20261105-060124/learn (network, replay, frontier with won spots).
+- **Running:** O12-frozen (07:34, R406 traced it): the final, first-star and start-of-night networks, 32 bodies each, frozen, Terra off, no memory from training, new saves, 100 real-time minutes; primary = lives reaching the post top per body-hour, final vs start.
+- **Audit 11-05 (telemetry for evaluation only, 6 runs, 16,900 lives):** all 5,520 restarts are power-ons that began on the castle
+  grounds; every death in the course went back to the castle (5 sensed deaths were not deaths); all 14,445 course entries came
+  through the painting, 14,424 at the course start 8,192 u from the post (21 restarted before Mario appeared). Star lives: body 9
+  from a power-on (course at 86 s, post 167 s, star 272 s); bodies 12, 20, 14 after deaths (castle -> course, post at 34-56 s).
+  Unlike one player at a TV: 32 consoles and saves, one network; training ran lock-step at about 1.8x; Terra's step list for the
+  star comes from what the language model knows of SM64 (a prior, H2) - no evidence for a game an LLM does not know.
 - **Not yet shown:** these are instrument cards, so no rung passes - B5 needs a pre-registered frozen read of the final
   network, paced in real time (H5), against a frozen earlier network; B1 (Q4) still needs its frozen-copy curve.
   2-hour instrument cards chained from each other's state toward 10 hours (charter: instrument cards <= 2 h); each read and
