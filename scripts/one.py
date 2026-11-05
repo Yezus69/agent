@@ -812,20 +812,23 @@ class Thinker:
         jsonl(self.run / "judge.jsonl", {"kind": "moved_on", "body": int(i), "life": int(life), "done": int(dm), "next": int(self.bm[i])})
         return dm
 
-    def at_place(self, q, most=24):
-        pl = list(self.places_of(q))
-        if not pl:
-            return []
-        best = {}
-        for t in sorted(self.plc, reverse=True):
-            if t not in self.jpg or t not in self.lid:
-                continue
-            for i in np.flatnonzero(np.isin(self.plc[t], pl)):
-                key, v = (int(i), int(self.lid[t][i])), 5.0 * float(self.phit[t][i]) if t in self.phit else 0.0
-                if key not in best or v > best[key][0]:
-                    best[key] = (v, t)
-        out = sorted(best.items(), key=lambda kv: -kv[1][0])[:most]
-        return [{"body": b, "life": lf, "tick": int(t), "row": int(t + self.off), "v": float(v), "mile": int(q), "jpg": self.jpg[t][b].result()} for (b, lf), (v, t) in out]
+    def at_place(self, q, most=24, need=2):
+        order = list(dict.fromkeys(list(self.mplace.get(int(q), [])) + sorted({p for mm, p in self.place_hist if mm == q})))
+        out = []
+        for p in order:
+            best = {}
+            for t in sorted(self.plc, reverse=True):
+                if t not in self.jpg or t not in self.lid:
+                    continue
+                for i in np.flatnonzero(self.plc[t] == p):
+                    key, v = (int(i), int(self.lid[t][i])), 5.0 * float(self.phit[t][i]) if t in self.phit else 0.0
+                    if key not in best and all((c["body"], c["life"]) != key for c in out):
+                        best[key] = (v, t)
+            out += [{"body": b, "life": lf, "tick": int(t), "row": int(t + self.off), "v": float(v), "mile": int(q), "jpg": self.jpg[t][b].result()}
+                    for (b, lf), (v, t) in sorted(best.items(), key=lambda kv: -kv[1][1])[:most - len(out)]]
+            if len(out) >= need:
+                break
+        return out
 
     def plan_places(self):
         if self.pfut is not None:
@@ -892,6 +895,7 @@ class Thinker:
         from couch.agent.judge import life_sheets
         self.t_tour = time.time() + float(getattr(self.a, "goal_every", 240.0))
         need, later = int(getattr(self.a, "goal_min", 6)), self.upcoming(99)
+        need_l = min(need, 2)
         mine_bm = {int(self.bm[i]) for i in np.flatnonzero(self.aheads()) if self.bm[i] >= 0}
         own = lambda q: [c for c in self.cands if c["mile"] == q]
         pools = {q: own(q) + self.at_place(q) for q in dict.fromkeys(sorted(mine_bm) + self.upcoming()) if q in self.mile_text}
@@ -901,7 +905,7 @@ class Thinker:
         mine = self.star_miles()
         low = (lambda q: lvl(q) < 0.5 * lvl(self.cur_mile)) if self.cur_mile in cnt else (lambda q: False)
         steps = [q for q in ok if q != self.cur_mile and (not mine or q in mine or low(q)) and (self.cur_mile not in cnt or lvl(q) < 0.75 * lvl(self.cur_mile))]
-        rest = [q for q, p in pools.items() if len(p) >= need and q != self.cur_mile]
+        rest = [q for q, p in pools.items() if len(p) >= need_l and q != self.cur_mile]
         rest += [q for q in steps if q not in rest]
         urgent = [q for q in rest if q in mine_bm and time.time() - self.tour_t.get(q, 0.0) >= 60.0]
         if urgent:
@@ -931,7 +935,9 @@ class Thinker:
                 f"An agent learning to play this game from its own experience is going for the star \"{star}\". " + what +
                 f"The images show {len(pick)} moments from the agent's own recent lives, each labelled with its number. Which of them show Mario closest to where he must be to "
                 "make the move this milestone needs - where a player would stand to make it? Judge by where Mario is next to the thing the move is made on or at, not by the "
-                "camera angle or by what happened before." + (" If none of them shows Mario anywhere near that place, give an empty list." if first is not None else "") +
+                "camera angle or by what happened before." + (" Pick only moments that show Mario at that place itself, within a few steps of where the move is made - a moment "
+                                                              "where it is only in view, or where Mario is somewhere else nearby, does not count; give an empty list if none does."
+                                                              if first is not None else "") +
                 " Answer with JSON {\"best\": [<one to four moment numbers, best first>]}.")
         key = f"g{self.stats['tours']:03d}"
         if self.stats["tours"] < 2:
@@ -945,9 +951,9 @@ class Thinker:
         ans = q["fut"].result() or {}
         best = list(dict.fromkeys(int(b) for b in ans.get("best") or [] if isinstance(b, (int, float)) and 1 <= int(b) <= len(q["pick"])))[:4]
         won = [q["pick"][b - 1] for b in best]
-        if won:
-            self.goals_out.append((q["mile"], [(c["body"], c["row"], c["v"]) for c in won]))
-            self.stats["tour_won"] += len(won)
+        self.goals_out.append((q["mile"], [(c["body"], c["row"], c["v"]) for c in won]))
+        self.stats["tour_won"] += len(won)
+        self.stats["tour_empty"] = self.stats.get("tour_empty", 0) + (not won)
         jsonl(self.run / "judge.jsonl", {"key": q["key"], "kind": "goal", "mile": q["mile"], "cands": [[c["body"], c["tick"], round(c["v"], 1)] for c in q["pick"]], "best": best})
 
     def milestone(self, star, name, peak=0.0):

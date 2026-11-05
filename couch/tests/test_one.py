@@ -1909,6 +1909,29 @@ def test_terra_looks_again_at_a_body_that_completed_a_step_and_its_answer_sets_g
     assert len(asked) == 2 and not th.goals_now and th.stats["live_answered"] == 2
 
 
+def test_an_empty_pick_still_reaches_the_play_loop_so_the_milestones_old_spots_fade(tmp_path):
+    from concurrent.futures import Future
+    one, ring, th = ladder_thinker(tmp_path)
+    f = Future()
+    f.set_result({"best": []})
+    th.tour = {"key": "g000", "mile": 0, "pick": [{"body": 0, "tick": 3, "row": 3, "v": 4.0}], "fut": f}
+    th.crown()
+    assert th.goals_out == [(0, [])] and th.stats["tour_empty"] == 1
+
+
+def test_frames_for_a_later_milestone_come_from_the_first_place_terra_named_and_the_next_only_when_too_few(tmp_path):
+    one, ring, th = ladder_thinker(tmp_path, n=4)
+    frames = np.zeros((4, 48, 64, 3), np.uint8)
+    for t in range(0, 60):
+        th.tick(t, frames, place=np.array([6, 1, 1, 1]), phi=np.array([3.0, 8.0, 8.0, 8.0]))
+    th.mplace[5] = [6, 1]
+    assert sorted(c["body"] for c in th.at_place(5, need=2)) == [0, 1, 2, 3]
+    for t in range(60, 120):
+        th.tick(t, frames, place=np.array([6, 6, 1, 1]), phi=np.array([3.0, 3.0, 8.0, 8.0]))
+    got = th.at_place(5, need=2)
+    assert sorted(c["body"] for c in got) == [0, 1] and all(c["tick"] >= 60 for c in got)
+
+
 def test_terra_prepares_goals_for_the_milestones_after_the_current_one_from_frames_at_their_places(tmp_path):
     from concurrent.futures import Future
     one, ring, th = ladder_thinker(tmp_path)
