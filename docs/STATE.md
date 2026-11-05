@@ -1,70 +1,51 @@
-# State (core, 2026-11-04 18:35): R397 - the first three-pound life released the Chain Chomp (v10.2); no star yet - the body never entered the opened enclosure; O10-trace17 (v10.3, 90 min) measuring
+# State (core, 2026-11-04 20:15): R398 - the first release Terra confirmed, then a lost restart; v11.1 built (each body follows its own step of Terra's plan, the policy's own move at the spot, a 1.0 price on imagined deaths, no proven move); O10-trace18 (40 min trace) running, then 2-hour cards chained toward 10 hours
 
-- **Distance to the bar:** 0 of 120 stars, one step short of the first: in R397 body 8 pounded the post three times in 4 s
-  and released the Chain Chomp, then lived 38 game-minutes without entering the opened enclosure. R395 (v10.1): 11 pounds in
-  60 minutes. Q4 [B1] closes 11-06. Codex weekly meter 28% used, about 2 points per running hour.
-- **Running:** O10-trace17 (v10.3, 90 live minutes from O10-trace16's state), launched 18:32, read about 20:15.
-- **Odds of a first star in a 10-h run as built: about 25-35%.** Basis: one release in 60 minutes, pounds rising, but the
-  star step was never taken after the release and Terra missed the third pound in its check. Not enough for a long run.
+- **Distance to the bar:** 0 of 120 stars, one step short of the first. Two releases of the Chain Chomp so far (R397 body 8,
+  R398 body 4); neither body reached the star (closest 492 u). Q4 [B1] closes 11-06. Codex weekly meter 32% used,
+  about 2.7 points per running hour.
+- **Running:** O10-trace18 (v11.1, 40 live minutes from O10-trace17's state), launched 20:11, read about 21:05. Then O11-1..6:
+  2-hour instrument cards chained from each other's state toward 10 hours of learning (charter: instrument cards <= 2 h).
+- **Odds of a star by 08:00 as built: about 40-50%** (basis: about 1 release an hour; P(star | release) unmeasured - both
+  releases failed for reasons v10.4/v11 remove; the pound rate fell within R398 because of the proven-move defect). Not
+  above 50% until a release ends at the star or the pound rate doubles. Several stars: most likely the same star by
+  several bodies (each body has its own save); a second, different star needs per-holding milestone votes (not built).
 
-## What the agent was learning (11-04 17:00, read on all of today's runs)
+## What R398 showed (O10-trace17, v10.3, 92 body-hours; telemetry for evaluation only)
 
-- Of 525 steps Terra verified today, 507 were the red coin above the post (collected on any jump at it) and 11 were pounds;
-  each coin was paid 1.0, vaulted and imitated like a pound. The vault was first in, first out, so the coins pushed the pounds
-  out within about 80 minutes. About 98% of training rows were commuting and dying, about 2% near the post.
-- v10.2 (commits 6694d118, b91adce0): current-star steps labelled 2, kept in the vault, vault windows drawn around them,
-  imitated at full weight; other stars' steps labelled 1, kept in the reserve, imitated at 0.1, paid 0.3; a quarter of each
-  batch from the top 10% of Terra-rated moments; checks at the median of lives' peaks; old current-star steps relabelled at
-  load. R396: the first try (O10-trace15) was stopped at 4 minutes because the vault served old red coins.
+- 9 pounds (5, 2, 2 per 30 min), one three-pound life; all 9 pounds inside checked clips; Terra confirmed the release.
+- After the release body 4 came within 492 u of the star in 2 minutes; its progress sense fell to 0.9 in the changed world
+  and the lost restart ended the life at 6.4 minutes (R397's body 8 kept old goals and wandered 38 minutes).
+- The proven move for the first stake pound was 'A then A' (no Z), set in O10-trace14 from the try running when Terra's
+  frame showed the stake sunk 1-3 s after the pound; 46% of tries since then used it.
+- The death head separates a death within 6 s in the Chomp's zone at AUC 0.992, but a death near the frontier cost 0.2
+  in search against a critic of -0.22 on the post top, so dying and living cost the planner the same.
+- On the post top: stick still 89%, p(Z after A) 0.14; the world model imagines the same reward for every move (0.12-0.13).
+- 1,587 visits within 300 u of the post, median 2 s; 78% of 1,831 deaths in the Chomp's reach; grounds share 0.26-0.35,
+  half of it in the moat; credit before confirmed steps +2.55 vs random +0.17.
 
-## What R394 showed (O10-trace13, v10, 61 body-hours)
+## v10.4 + v11.1 (521749ad, f1d08575, 30cb1c91; 104 + 28 tests)
 
-- Course share 0.50 (R392 0.31); castle-grounds share 0.31-0.34 per window (R392 0.52-0.67), with 377 lost restarts.
-- 140 decisions on the post top (R392 45), 66% practice; 69 stake-top episodes in 60 minutes.
-- Checks: 4,442 clips for 30 checks a minute, 2,649 dropped; the smoothed progress sense lagged 1 s behind the landing, so the
-  double pound got no clip. v10.1 gates by the larger of the raw and smoothed sense at the 75th percentile, and reviews every
-  4 minutes instead of 2.
-- R393: Luna recognised none of 4 verified pounds in Terra's check sheets; Terra stays the checker.
+- Per-body steps: a confirmed ladder step moves that body to the plan's next milestone for the rest of its life (never
+  backwards). A body ahead takes goals only for that milestone (Terra-picked spots, else spots at the place Terra names,
+  else where its last step was made), is never restarted as lost, holds its shard's scheduled restart, gets its presses
+  near the target checked first and a live look from Terra every 60 s (rated frames; Terra's chosen frames become goals).
+- Terra names the places of the milestones after the current one (text only) and picks spots at them first, every 120 s;
+  a pick for one milestone never relabels another's spot.
+- Practice: the policy's own move competes with Terra's moves on outcomes; still moves hold the stick from their start;
+  no proven move. Search and dreams price an imagined death at 1.0 everywhere (the pay keeps 0.2 near the frontier, R385).
+- A quarter of each batch comes from the top tenth of Terra-rated moments, drawn e times as often per 5 rating points.
+- Lost restarts after 90 s; star touches labelled as current-star steps; ms per tick by loop part in the log.
 
-## What R392 showed (O10-trace12, 99 body-hours; telemetry for evaluation only)
+## Still open (measured)
 
-- Time: 48% of all body time went to castle-grounds visits over 10 game-minutes, swimming in the moat until the hourly
-  restart (since deaths cost, drowning no longer ends a lost life); course share 0.31; 3% of course time within 300 u of the
-  post; 63% of course deaths at 300-1,200 u, the Chain Chomp's reach.
-- The act: 61 stake-top episodes, 32.5 s in all (median 0.3 s); 45 decisions on the top, 62% practice, none pounded (hanging
-  on the ledge: Z drops off; standing: a moving stick, or A without Z). 3 of the 4 pounds came from one learned habit: knocked
-  back beside the post, then crouch, backflip and pound onto it.
-- The weights (probe of 32 post-top moments, u60453 against u142737): the progress sense ranks places right (grounds 0.2-0.8,
-  castle 3.0, course start 5.3, Chomp's reach 7.1, beside the post 8.35, top 8.9); the model predicts the same outcome on the
-  top for A then Z, a backflip and doing nothing; the critic rates the top below zero (-0.22).
-- The learner: the outcome-weighted term is 8% of the policy's pull; actions 0.3 s before a pay gained +0.022 in
-  log-probability, random played actions +0.091 - the policy sharpens its habits more than what paid.
-- Terra's checks: precision and recall 1.0 on pounds (3 of 3, none false in 2,120); 72% of checked clips were more than 300 u
-  from the post.
+- The Chain Chomp: 78% of deaths; whether the 1.0 price in search cuts them is O10-trace18's read.
+- Throughput: the play loop runs on one core at about 53 ms a tick; search is about 11 ms a call, bound by launches.
+- Checks: about 30 a minute, mostly red-coin clips (431 other steps, 7 ladder steps, 1,135 dropped in R398).
 
-## v10 (commits 794bc674, 2fdaf5a3, 8d2952a3; couch/tests/test_one.py 95 pass)
-
-- Imitation of the pads pressed in the 3 s before each step Terra verified, averaged over those rows alone (--sil 1.0);
-  the surgery reports the credit to those actions (before_verified) and the term's pull.
-- Frontier tries: a body at or above the 90th percentile of recent lives' peaks of its own progress sense tries Terra's moves
-  on 70% of its decisions, at the nearest frontier spot, whatever its goal (frontier_tries).
-- Lost restarts: below the 10th percentile with no new best in its life for 3 game-minutes, the game restarts, costing a
-  death (lost_bodies).
-- Checks: presses at or above the 25th percentile, ranked by the progress sense, 30 a minute at most.
-- Removed: the far-travel goal pull (R390) and the random escapes (R391).
-
-## What still blocks (measured)
-
-- The pit in the course (x -2500..-1000, z -3250..-1000, exit ramp at its south-east); lost restarts do not cover it
-  (progress sense 5.8 there).
-- The Chain Chomp ends most visits to the post; the critic has learned the post top as dangerous.
-- Terra's moves at the post mix moves for beside it (backflip) and on top (A then Z); practice learns per spot slowly.
-
-## Record 11-04: R381-R392 in lab/results.jsonl (R392 VN: v9.10's full 90-minute read). docs/STATE.md, memory
-project-v10-frontier-2026-11-04.
+## Record 11-04: R381-R398 in lab/results.jsonl. Memory project-v10-frontier-2026-11-04.
 
 ## The owner's direction (unchanged)
 
 - One complete system learning together in the run, only DINOv3 frozen, Terra inside; no staged builds; code not documents;
-  first-star odds over 50% before a long run; judge by gameplay; no brittle per-scene logic. 11-04: spend tokens and Codex
-  credits only where they buy gameplay; Luna is his suggestion for cheaper calls.
+  first-star odds over 50% before a long run; judge by gameplay; no brittle per-scene logic. 11-04 night: full autonomy,
+  solve every problem in the way of several stars in 10 hours, think as an expert; spend Codex only where it buys gameplay.

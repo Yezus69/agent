@@ -1302,6 +1302,33 @@ def test_terra_picks_the_frontier_milestone_every_other_round_and_the_steps_on_t
     assert [m for m, _ in th.goals_out] == order and "Enter the castle" in "".join(asked)
 
 
+def test_a_low_step_of_another_stars_plan_gets_terras_picks_as_a_step_on_the_way_and_a_high_one_does_not(tmp_path):
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+    one = drv()
+    ring, _ = blank_ring(1, 40)
+
+    class S2:
+        def ask(self, text, imgs, schema=None, key=None, scale=1):
+            f = Future()
+            f.set_result({"best": [1]})
+            return f
+
+    th = one.Thinker(SimpleNamespace(seed=0, bar_need=1, bar_from="", judge_keep=1500.0, goal_every=0.0, goal_min=1, goal_k=24, goal_pool=96), tmp_path, ring, one.Lives(tmp_path, 1),
+                     S2(), "a game", lambda i: 0)
+    jpg = one.Thinker.enc(np.zeros((48, 64, 3), np.uint8))
+    th.miles = {("B", "first stake pound"): 0, ("A", "enter the castle"): 1, ("A", "climb the mountain"): 2}
+    th.mile_text = {0: ("Gate", "First stake pound", ""), 1: ("Summit", "Enter the castle", ""), 2: ("Summit", "Climb the mountain", "")}
+    th.cands = [{"body": 0, "life": k, "tick": 3 * k, "row": 3 * k, "v": v, "mile": m, "jpg": jpg} for k, (m, v) in enumerate([(0, 40.0), (1, 12.0), (2, 35.0)])]
+    th.cur_mile = 0
+    order = []
+    for _ in range(6):
+        th.tournament()
+        order.append(th.tour["mile"])
+        th.crown()
+    assert order == [0, 1, 0, 1, 0, 1], order
+
+
 def test_a_review_of_a_life_that_practised_at_terras_spot_looks_closely_at_the_practice():
     one = drv()
     ks = list(range(0, 3000, 3))

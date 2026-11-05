@@ -899,7 +899,8 @@ class Thinker:
         ok = [q for q, k in cnt.items() if k >= need and q not in later]
         lvl = lambda q: float(np.median([c["v"] for c in self.cands if c["mile"] == q]))
         mine = self.star_miles()
-        steps = [q for q in ok if q != self.cur_mile and (not mine or q in mine) and (self.cur_mile not in cnt or lvl(q) < 0.75 * lvl(self.cur_mile))]
+        low = (lambda q: lvl(q) < 0.5 * lvl(self.cur_mile)) if self.cur_mile in cnt else (lambda q: False)
+        steps = [q for q in ok if q != self.cur_mile and (not mine or q in mine or low(q)) and (self.cur_mile not in cnt or lvl(q) < 0.75 * lvl(self.cur_mile))]
         rest = [q for q, p in pools.items() if len(p) >= need and q != self.cur_mile]
         rest += [q for q in steps if q not in rest]
         urgent = [q for q in rest if q in mine_bm and time.time() - self.tour_t.get(q, 0.0) >= 60.0]
@@ -2143,7 +2144,13 @@ def play(a):
                 finish(i, row, "hit" if lost[i] > 0 and not done[i] else "cut")
             repick[:] = False
             star_now = thinker.star_miles() if thinker is not None else set()
-            allow_now = star_now - set(thinker.upcoming(99)) if thinker is not None and done.any() else star_now
+            allow_now = star_now
+            if thinker is not None and done.any() and front.n:
+                tgm, mm, pg = front.tgw[:front.n] > 0, front.mile[:front.n], front.prog[:front.n]
+                cur_p = pg[tgm & (mm == thinker.cur_mile)]
+                lim = 0.5 * float(cur_p.max()) if len(cur_p) else -np.inf
+                way = {int(q) for q in np.unique(mm[tgm]) if q >= 0 and int(q) not in star_now and float(pg[tgm & (mm == q)].max()) < lim}
+                allow_now = (star_now - set(thinker.upcoming(99))) | way
             for i in np.flatnonzero(done):
                 w_ = None
                 if mode[i] and front.n:
