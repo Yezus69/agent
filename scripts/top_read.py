@@ -37,7 +37,7 @@ def states(run):
     course = lv == 9
     dp = np.where(course, np.hypot(pos[..., 0] - POST[0], pos[..., 2] - POST[1]), np.inf)
     air = (act & AIR) > 0
-    return {"dp": dp, "y": pos[..., 1], "air": air, "act": act, "top": (dp < 60) & (pos[..., 1] > 950), "ground_top": (dp < 60) & (pos[..., 1] > 900) & ~air,
+    return {"dp": dp, "y": pos[..., 1], "air": air, "act": act, "lit": lv > 0, "top": (dp < 60) & (pos[..., 1] > 950), "ground_top": (dp < 60) & (pos[..., 1] > 900) & ~air,
             "land": (act == GP_LAND) & (dp < 60) & (pos[..., 1] > 800), "gp": act == GP}
 
 
@@ -87,6 +87,33 @@ def behaviour(run, S):
             "first_press": dict(first), "after_a_first": dict(after), "a_to_z_s_median": {("landed" if k else "missed"): (round(float(np.median(v)), 2) if v else None) for k, v in delay.items()}}
 
 
+def centroid_auc(hs, lab, bd):
+    tr = bd < 24
+    if not (tr & lab).any() or not (tr & ~lab).any():
+        return None
+    mu, sd = hs[tr].mean(0), hs[tr].std(0) + 1e-4
+    zs = (hs - mu) / sd
+    score = zs[~tr] @ (zs[tr & lab].mean(0) - zs[tr & ~lab].mean(0))
+    return auc(score[lab[~tr]], score[~lab[~tr]])
+
+
+def body_sense(net, ring, S, off, lo, hi, dev, P=128, L=128, n=64, seed=0):
+    rng = np.random.default_rng(seed)
+    B = S["air"].shape[1]
+    s0 = rng.integers(lo, hi - L, n)
+    bb = rng.integers(0, B, n)
+    hs, lab, bd = [], [], []
+    for i in range(0, n, 16):
+        bt = fetch(ring, s0[i:i + 16] + off - P, bb[i:i + 16], P + L, dev)
+        with torch.no_grad(), torch.autocast(dev.type, torch.bfloat16, enabled=dev.type == "cuda"):
+            h = net(bt["x"], bt["a"], bt["sc"], bt["f"]).float().cpu().numpy()
+        for j in range(len(bt["x"])):
+            t = s0[i + j] + np.arange(L)
+            ok = S["lit"][t, bb[i + j]]
+            hs.append(h[j, P:P + L][ok]); lab.append(S["air"][t, bb[i + j]][ok]); bd.append(np.full(int(ok.sum()), bb[i + j]))
+    return centroid_auc(np.concatenate(hs), np.concatenate(lab), np.concatenate(bd))
+
+
 def policy(run, S, nets, dev):
     ring = drv.Frozen(str(run / "learner_replay.npz"))
     off = json.load(open(run / "meta.json"))["off"]
@@ -96,6 +123,7 @@ def policy(run, S, nets, dev):
     out, P = {"episodes": len(eps)}, 128
     for path in nets:
         net, _ = drv.load_net(path, dev)
+        everywhere = body_sense(net, ring, S, off, lo, hi, dev)
         pz, air, hs, bd, imit = [], [], [], [], []
         for i in range(0, len(eps), 16):
             ch = eps[i:i + 16]
@@ -110,15 +138,11 @@ def policy(run, S, nets, dev):
                     pz.append(z[j, P + t - s]); air.append(bool(S["air"][t, b])); hs.append(h[j, P + t - s]); bd.append(b)
                     imit.append(bool((ring.ev[(t + off + 1 + np.arange(SIL)) % ring.c, b] > 1.5).any()))
         pz, air, hs, bd, im = np.array(pz), np.array(air), np.array(hs), np.array(bd), np.array(imit)
-        tr = bd < 24
-        mu, sd = hs[tr].mean(0), hs[tr].std(0) + 1e-4
-        zs = (hs - mu) / sd
-        score = zs[~tr] @ (zs[tr & air].mean(0) - zs[tr & ~air].mean(0))
         nt = ~im
         out[str(path)] = {"ticks": int(len(pz)), "ticks_not_imitated": int(nt.sum()), "p_z_airborne": round(float(pz[air].mean()), 3), "p_z_standing": round(float(pz[~air].mean()), 3),
                           "p_z_auc_airborne_vs_standing": auc(pz[air], pz[~air]), "p_z_auc_not_imitated": auc(pz[air & nt], pz[~air & nt]),
                           "p_z_standing_not_imitated": round(float(pz[~air & nt].mean()), 3), "p_z_airborne_not_imitated": round(float(pz[air & nt].mean()), 3),
-                          "trunk_centroid_auc_held_out": auc(score[air[~tr]], score[~air[~tr]])}
+                          "trunk_centroid_auc_held_out": centroid_auc(hs, air, bd), "trunk_airborne_auc_everywhere_held_out": everywhere}
     return out
 
 
