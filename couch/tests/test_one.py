@@ -1918,6 +1918,88 @@ def test_inverse_dynamics_reads_the_trunk_only_when_asked_and_the_trunk_never_se
     assert torch.allclose(h1[:, :61], h2[:, :61]) and not torch.allclose(h1[:, 61:], h2[:, 61:])
 
 
+def task_batch(T=121):
+    ring = Ring(2 * 128, 2)
+    x, a, sc, f = seq(T, 2)
+    for t in range(T):
+        ring.add(x[:, t].numpy(), a[:, t].numpy(), f[:, t].numpy(), np.ones(2, bool), np.zeros(2, bool), np.zeros(2, np.uint8), np.zeros(2, np.int32), sc[:, t].numpy())
+    ring.jd[:] = True
+    ring.tk[:T, 0] = 3
+    return ring, fetch(ring, np.zeros(2, int), np.arange(2), T - 1, "cpu", rng=np.random.default_rng(0))
+
+
+def test_the_task_changes_nothing_until_it_is_learned_and_an_unknown_task_never_does():
+    from couch.agent.one import with_task
+    torch.manual_seed(0)
+    net = Net("S", ctx=16)
+    h = torch.randn(2, 5, net.d)
+    assert torch.equal(with_task(net, h, torch.tensor([[3] * 5, [-1] * 5])), h)
+    with torch.no_grad():
+        net.task_in.weight.normal_()
+    out = with_task(net, h, torch.tensor([[3] * 5, [-1] * 5]))
+    assert not torch.allclose(out[0], h[0]) and torch.equal(out[1], h[1])
+    ring, bt = task_batch()
+    assert (ring.tk[:120, 1] == -1).all() and (bt["tk"][1] == -1).all() and (bt["tk"][0, :120] == 3).all()
+    torch.manual_seed(0)
+    net = Net("S", ctx=16)
+    th = TwoHot()
+    w = {t: 0.0 for t in TERMS}
+    l0, _ = train_loss(net, th, bt, P=8, w=w | {"rec": 1.0}, S=4, KD=4, gen=torch.Generator().manual_seed(1))
+    l1, _ = train_loss(net, th, bt, P=8, w=w | {"rec": 1.0, "task": 0.0}, S=4, KD=4, gen=torch.Generator().manual_seed(1))
+    assert float(l0) == float(l1)
+
+
+def test_the_task_head_learns_the_known_task_and_only_known_rows_train_the_task_embedding():
+    torch.manual_seed(0)
+    net, th = Net("S", ctx=16), TwoHot()
+    _, bt = task_batch()
+    w = {t: 0.0 for t in TERMS} | {"task": 1.0, "rec": 1.0}
+    loss, st = train_loss(net, th, bt, P=8, w=w, S=4, KD=4, gen=torch.Generator().manual_seed(1))
+    assert st["task_rows"] == 120 - 8 and float(st["task"]) > 0
+    loss.backward()
+    g = net.task_in.weight.grad
+    assert float(g[3].abs().sum()) > 0 and float(g[torch.arange(g.shape[0]) != 3].abs().sum()) == 0.0
+    opt = torch.optim.Adam(net.parameters(), lr=1e-3)
+    first = float(st["task"])
+    for _ in range(30):
+        opt.zero_grad()
+        loss, st = train_loss(net, th, bt, P=8, w=w, S=4, KD=4, gen=torch.Generator().manual_seed(1))
+        loss.backward()
+        opt.step()
+    assert float(st["task"]) < 0.5 * first
+
+
+def test_replays_saved_before_tasks_existed_load_with_no_task(tmp_path):
+    from scripts.one import Frozen
+    ring, _ = task_batch()
+    ring.save(tmp_path / "new.npz")
+    with np.load(tmp_path / "new.npz") as z:
+        np.savez(tmp_path / "old.npz", **{k: z[k] for k in z.files if k != "tk"})
+    back = Ring(2 * 128, 2)
+    back.load(tmp_path / "old.npz")
+    assert (back.tk == -1).all()
+    fr = Frozen(str(tmp_path / "old.npz"))
+    assert (fr.tk == -1).all()
+    back.load(tmp_path / "new.npz")
+    assert (back.tk[:120, 0] == 3).all()
+
+
+def test_kept_lives_carry_their_task():
+    from couch.agent.one import keep
+    ring, _ = task_batch()
+    res = Ring(1024, 1)
+    res.tk[:] = 7
+    assert keep(res, ring, 0, 100, 0) == 101 and (res.tk[:101, 0] == 3).all()
+    assert keep(res, ring, 0, 100, 1) == 101 and (res.tk[101:202, 0] == -1).all()
+
+
+def test_each_body_works_toward_the_star_of_its_milestone():
+    from types import SimpleNamespace
+    from scripts.one import Thinker
+    me = SimpleNamespace(miles={("B", "first stake pound"): 0, ("A", "enter the castle"): 1, ("?", "odd"): 2}, body_miles=lambda: np.array([0, 1, 2, -1, 7]))
+    assert Thinker.tasks(me).tolist() == [1, 0, -1, -1, -1]
+
+
 def test_old_steps_paid_as_the_current_stars_are_relabelled_and_other_steps_are_not():
     one = drv()
     ring, _ = blank_ring(1, 80)
