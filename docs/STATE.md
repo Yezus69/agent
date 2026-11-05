@@ -1,6 +1,7 @@
-# State (core, 2026-11-05 02:30): R402 (SP) - the first star, taken by body 9 in O11-3 (v11.14); 5 releases, 40 pounds; four releases went unconfirmed (clips dropped); O11-4 (v11.15: event bursts checked first) running since 02:24, read about 04:25
+# State (core, 2026-11-05 02:55): TWO STARS - body 9 in O11-3 (R402) and body 12 in O11-4 (about 02:47, its own save's first, reached with no confirmed step); O11-4 (v11.15) runs to about 04:11, read about 04:25; v11.16 (success spots) waits for O11-5
 
-- **Distance to the bar:** 1 of 120 stars - 'Behind Chain Chomp's Gate', taken by body 9 in O11-3 at 01:13 (to be recorded as R402).
+- **Distance to the bar:** 1 of 120 stars - 'Behind Chain Chomp's Gate', taken twice by different bodies (each its own save):
+  body 9 in O11-3 at 01:13 (R402) and body 12 in O11-4 at about 02:47.
   Before it: Two releases of the Chain Chomp so far (R397 body 8,
   R398 body 4); neither body reached the star (closest 492 u). Q4 [B1] closes 11-06. Codex weekly meter 32% used,
   about 2.7 points per running hour.
