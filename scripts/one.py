@@ -707,7 +707,7 @@ class Thinker:
         self.combos, self.pays, self.res, self.vault, self.rated, self.advice, self.note = [], [], None, None, [], [], None
         self.paid_rows, self.mtry, self.miles, self.mile_hist, self.cur_mile, self.place_hist = {}, {}, {}, [], -1, []
         self.cands, self.tour, self.t_tour, self.goals_out, self.mile_codes, self.mile_text = [], None, time.time() + 60.0, [], {}, {}
-        self.last_tour, self.tour_t, self.ptry, self.proven = -1, {}, {}, {}
+        self.last_tour, self.tour_t, self.ptry = -1, {}, {}
         self.bm, self.bm_done, self.bm_life, self.t_live = np.full(lives.n, -1), np.full(lives.n, -1), np.full(lives.n, -1), np.zeros(lives.n)
         self.moved_on, self.live, self.goals_now, self.plc, self.phit, self.mplace, self.pfut, self.t_plan = [], {}, [], {}, {}, {}, None, 0.0
         if (self.run / "mile_places.json").exists():
@@ -723,9 +723,6 @@ class Thinker:
             self.mile_hist = [(int(r["mile"]), float(smooth3(r["progress"]).max())) for r in rows if r.get("kind") == "review" and int(r.get("mile", -1)) >= 0
                               and len(r.get("progress") or []) >= 3][-24:]
         self.cur_mile = self.vote()
-        pp_ = self.run / "proven.json"
-        if pp_.exists():
-            self.proven = {int(k): int(v) for k, v in json.load(open(pp_)).items()}
         if (self.run / "rubrics" / "stars0.json").exists():
             for (st, nm), mid in self.miles.items():
                 self.name_mile(mid, st, nm, 0)
@@ -864,7 +861,7 @@ class Thinker:
 
     def codes(self, m):
         cnt = collections.Counter(c for cs in self.mile_codes.get(m, [])[-16:] for c in cs)
-        return list(dict.fromkeys(([self.proven[m]] if m in self.proven else []) + [c for c, _ in cnt.most_common(4)]))[:4]
+        return [c for c, _ in cnt.most_common(4)]
 
     @staticmethod
     def frames_for(ks, k, tries, span=30):
@@ -1901,7 +1898,7 @@ def play(a):
         for q in sorted(rub_dir.glob("stars*.json")) if rub_dir else []:
             if not (run / "rubrics" / q.name).exists():
                 (run / "rubrics" / q.name).write_text(q.read_text())
-        for name in ("milestones.json", "mile_hist.json", "proven.json", "mile_places.json"):
+        for name in ("milestones.json", "mile_hist.json", "mile_places.json"):
             if src is not None and (src / name).exists() and not (run / name).exists():
                 (run / name).write_text((src / name).read_text())
         places = Places(run, str(src / "places.json") if src is not None and (src / "places.json").exists() else a.places_from)
@@ -1944,8 +1941,9 @@ def play(a):
                         "best_gap": 0.0, "w_max": 0.0, "gain": 0.0, "unc": 0.0, "v": 0.0, "stuck": 0, "ignored": 0, "goals": 0, "mile_goals": 0, "reached": 0, "ret_timeout": 0,
                         "anchor_lost": 0, "ret_plans": 0, "far_plans": 0, "rated_in": 0, "att": 0, "att_end": 0, "att_hit": 0, "att_terra": 0, "att_good": 0, "att_still": 0,
                         "att_gain": 0.0, "advised": 0, "own_up": 0.0, "ev_fires": 0, "adv_head": 0, "adv_rows": 0, "still_pick": 0.0, "tg_goals": 0, "pinned": 0, "moved": 0, "arrive_ahead": 0,
-                        "hot": 0, "check_pins": 0, "att_quick": 0, "waypoints": 0, "front_deaths": 0, "jammed": 0, "proven": 0, "att_proven": 0, "att_front": 0, "lost": 0, "bm_goals": 0, "live_pins": 0, "moved_on": 0, "att_own": 0}
+                        "hot": 0, "check_pins": 0, "att_quick": 0, "waypoints": 0, "front_deaths": 0, "jammed": 0, "att_front": 0, "lost": 0, "bm_goals": 0, "live_pins": 0, "moved_on": 0, "att_own": 0}
     acc = zero_acc()
+    secs = collections.Counter()
 
     def layer(i):
         return int(counters.held(i)) if counters is not None else 0
@@ -2001,9 +1999,12 @@ def play(a):
 
     try:
         while not stop_t(t, time.time() - t_wall):
+            c0 = time.perf_counter()
             first = env.dones()
             tok, lives_seen, dark, events = senses(t, frames, first)
             tok_np = tok.cpu().numpy()
+            c1 = time.perf_counter()
+            secs["sense"] += c1 - c0
             for i in np.flatnonzero(first if t > 0 else np.zeros(n, bool)):
                 end(i, "restart")
             sensed = health.read(tok).cpu().numpy()
@@ -2032,6 +2033,9 @@ def play(a):
                     acc[kind] += c_
                     lives.paid[i] += v
                     if kind == "star":
+                        if learn:
+                            hit = np.arange(tick + off - 2, tick + off + 4)
+                            ring.ev[hit[(hit >= ring.lo()) & (hit < ring.t)] % ring.c, int(i)] = 2
                         t_star = t_star or time.time()
                         jsonl(run / "events.jsonl", {"kind": "star", "tick": int(t), "body": int(i), "at": int(tick), "held": int(counters.star_ref[i])})
                         end(int(i), "star")
@@ -2052,6 +2056,8 @@ def play(a):
                 plq, pli = net.place(h).float().softmax(-1).max(-1)
                 gp = net.gout(h, gvec)[..., NA_:].float().softmax(-1)
             vt_np, phi_np, ev_np = vt.cpu().numpy(), phi.cpu().numpy(), evp.cpu().numpy()
+            c2 = time.perf_counter()
+            secs["net"] += c2 - c1
             place_now = np.where(plq.cpu().numpy() >= 0.5, pli.cpu().numpy(), -1)
             lit_now = ~np.asarray(dark, bool)
             lay_now = np.array([layer(i) for i in range(n)])
@@ -2174,6 +2180,8 @@ def play(a):
                 hp[fresh], held[fresh], kind[fresh] = pa[fresh], False, 5
                 pp[fresh] = probs(lg).cpu().numpy()[fresh].astype(np.float16)
             due = mode & (since >= CHUNK)
+            c3 = time.perf_counter()
+            secs["decide"] += c3 - c2
             if due.any():
                 for i in np.flatnonzero(due & (a_code >= 0) & (a_j >= a_len)):
                     finish(i, row, "end")
@@ -2201,9 +2209,7 @@ def play(a):
                                 tm = [int(c) for c in np.argsort(-ap[r_])[:4] if c and ap[r_, c] >= a.adv_min]
                                 acc["adv_head"] += int(bool(tm))
                             tm = tm or terra
-                            pv = thinker.proven.get(int(front.mile[sp])) if thinker is not None and 0 <= sp < front.n and front.mile[sp] >= 0 else None
-                            c = front.choose(sp, move_prior(tm, proven=pv), ring, rng, a.puct)
-                            acc["att_proven"] += int(pv is not None and c == pv)
+                            c = front.choose(sp, move_prior(tm), ring, rng, a.puct)
                             codes.append(c)
                             own[r_] = c == OWN
                             F[r_ * a.cands:(r_ + 1) * a.cands] = schedules(c, a.cands, a.horizon, rng, a.tail)
@@ -2257,6 +2263,8 @@ def play(a):
                 a_j[start | cont] += 1
                 since[due] = 0
             since += 1
+            c4 = time.perf_counter()
+            secs["plan"] += c4 - c3
             if learn:
                 ring.pp[row % ring.c] = pp
             lives.vpeak = np.maximum(lives.vpeak, vt_np)
@@ -2345,14 +2353,6 @@ def play(a):
                     i, r_, m_ = thinker.pins_out.pop(0)
                     if not ring.lo() <= r_ < ring.t:
                         continue
-                    la = last_att.get(int(i))
-                    pc = int(a_code[i]) if a_code[i] >= 0 and a_row[i] <= r_ - 3 else la[2] if la and la[0] <= r_ - 3 <= la[1] + 30 else -1
-                    if pc >= 0:
-                        thinker.proven[m_] = pc
-                        json.dump({str(k): v for k, v in thinker.proven.items()}, open(run / "proven.json", "w"))
-                        for k in np.flatnonzero((front.mile[:front.n] == m_) & (front.tgw[:front.n] > 0)):
-                            front.advise(int(k), [pc], mile=m_)
-                        acc["proven"] += 1
                     rs = r_ % ring.c
                     xs = np.ascontiguousarray(ring.x[rs, i])
                     with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
@@ -2370,7 +2370,10 @@ def play(a):
                 env.restart(stuck | astray)
                 for i in np.flatnonzero(stuck):
                     jsonl(run / "events.jsonl", {"kind": "reset", "env": int(i), "tick": int(t), "why": "lives unreadable"})
+            c5 = time.perf_counter()
+            secs["think"] += c5 - c4
             frames = env.step(pads(hp, n))
+            secs["env"] += time.perf_counter() - c5
             telem.add(t + off, env.telem())
             prev_pad, prev_h, prev_kind = hp, held, kind
             acc["press"] += hp[:, 1:].sum(0)
@@ -2407,14 +2410,14 @@ def play(a):
                         "plans": acc["plans"], "plan_spread": round(acc["spread"] / max(acc["plans"], 1), 4), "plan_best_gap": round(acc["best_gap"] / max(acc["plans"], 1), 4),
                         "plan_w_max": round(acc["w_max"] / max(acc["plans"], 1), 4), "plan_gain": round(acc["gain"] / max(acc["plans"], 1), 4), "plan_unc": round(acc["unc"] / max(acc["plans"], 1), 5),
                         "pay": {"level": fpay.level(), "up": round(acc["own_up"], 3), "ev_fires": acc["ev_fires"]}, "plan_m": None if mrun is None else round(mrun, 5),
-                        "lives": np.asarray(lives_seen).tolist()}
+                        "lives": np.asarray(lives_seen).tolist(), "ms_per_tick": {k: round(1000 * v / steps, 2) for k, v in secs.items()}}
                 rowl["front"] = {"n": front.n, "delta": round(front.delta, 4), "fine": round(front.fine, 4), "goals": acc["goals"], "mile_goals": acc["mile_goals"], "reached": acc["reached"],
                                  "ret_timeout": acc["ret_timeout"], "anchor_lost": acc["anchor_lost"], "returning": int(toward.sum()), "at_goal": int(at.sum()), "anchored": int(anchor.sum()),
                                  "ret_plans": acc["ret_plans"], "far_plans": acc["far_plans"], "rated_in": acc["rated_in"], "advised": acc["advised"], "attempts": acc["att"], "att_ended": acc["att_end"],
                                  "att_hit": acc["att_hit"], "att_good": acc["att_good"], "att_still": acc["att_still"], "att_quick": acc["att_quick"], "att_terra": acc["att_terra"], "att_pay": round(acc["att_gain"] / max(acc["att_end"], 1), 4),
                                  "moves": {move_name(c): k for c, k in sorted(kinds_seen.items(), key=lambda kv: -kv[1])[:6]}, "spots_tried": len(front.kinds), "spots_advised": len(front.moves),
                                  "mile_spots": int((front.mile[:front.n] >= 0).sum()), "adv_head": acc["adv_head"], "adv_rows": acc["adv_rows"], "tg_spots": int((front.tgw[:front.n] > 0).sum()),
-                                 "tg_goals": acc["tg_goals"], "pinned": acc["pinned"], "moved": acc["moved"], "arrive_ahead": acc["arrive_ahead"], "hot": acc["hot"], "check_pins": acc["check_pins"], "waypoints": acc["waypoints"], "jammed": acc["jammed"], "proven": acc["proven"], "att_proven": acc["att_proven"], "att_front": acc["att_front"], "lost": acc["lost"], "bm_goals": acc["bm_goals"], "live_pins": acc["live_pins"], "moved_on": acc["moved_on"], "ahead": int(aheads.sum()), "att_own": acc["att_own"],
+                                 "tg_goals": acc["tg_goals"], "pinned": acc["pinned"], "moved": acc["moved"], "arrive_ahead": acc["arrive_ahead"], "hot": acc["hot"], "check_pins": acc["check_pins"], "waypoints": acc["waypoints"], "jammed": acc["jammed"], "att_front": acc["att_front"], "lost": acc["lost"], "bm_goals": acc["bm_goals"], "live_pins": acc["live_pins"], "moved_on": acc["moved_on"], "ahead": int(aheads.sum()), "att_own": acc["att_own"],
                                  "tg_by_mile": {int(q): int(((front.tgw[:front.n] > 0) & (front.mile[:front.n] == q)).sum()) for q in set(front.mile[:front.n][front.tgw[:front.n] > 0].tolist())},
                                  "top_prog": round(float(front.prog[:front.n].max()), 3) if front.n else None}
                 if thinker is not None:
@@ -2427,6 +2430,7 @@ def play(a):
                 print(json.dumps(rowl), flush=True)
                 t_log = now
                 acc = zero_acc()
+                secs = collections.Counter()
                 kinds_seen = {}
             if (run / "STOP").exists() or (a.after_star and t_star is not None and time.time() - t_star >= a.after_star * 60):
                 break

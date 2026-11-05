@@ -1623,20 +1623,11 @@ def test_a_death_already_priced_at_the_frontier_is_never_charged_again_on_resume
     assert abs(float(ring.r[50, 0]) + 0.2) < 1e-6 and abs(float(ring.r[30, 0]) + 0.2) < 1e-6 and abs(float(ring.r[10, 0]) + 1.0) < 1e-6
 
 
-def test_a_move_verified_to_complete_the_milestone_comes_first_in_its_advice(tmp_path):
-    from couch.agent.one import STILLBIT, TEMPO, move_code
+def test_terras_most_named_moves_for_a_milestone_lead_its_advice_and_a_confirmed_step_installs_no_move_of_its_own(tmp_path):
+    from couch.agent.one import move_code
     one, ring, th = check_thinker(tmp_path)
     th.mile_codes[0] = [[move_code([1, 1, 4])], [move_code([1, 1, 4]), move_code([4, 1])]]
-    pc = move_code([1, 4], True) | TEMPO
-    th.proven[0] = pc
-    assert th.codes(0)[0] == pc and len(th.codes(0)) <= 4 and move_code([1, 1, 4]) in th.codes(0)
-
-
-def test_a_proven_move_takes_most_of_practice_and_every_other_move_stays_possible():
-    from couch.agent.one import BASIC, STILLBIT, TEMPO, move_code, move_prior
-    pc = move_code([1, 4], True) | TEMPO
-    pr = move_prior([move_code([1, 4]), move_code([1, 1, 4])], proven=pc)
-    assert pr[pc] > 0.6 and all(pr.get(c, 0) > 0 for c in BASIC) and abs(sum(pr.values()) - 1) < 1e-9
+    assert th.codes(0) == [move_code([1, 1, 4]), move_code([4, 1])] and not hasattr(th, "proven")
 
 
 def test_a_terra_goal_out_of_reach_gives_way_to_the_best_reachable_step():

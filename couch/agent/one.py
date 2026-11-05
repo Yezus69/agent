@@ -1201,11 +1201,9 @@ def schedules(c, n, k, rng, tail=3):
     return out
 
 
-def move_prior(terra, floor=0.02, trust=0.8, proven=None, exploit=2.0):
+def move_prior(terra, floor=0.02, trust=0.8):
     pr = {}
     add = lambda c, v: pr.__setitem__(c, pr.get(c, 0.0) + v)
-    if proven is not None and int(proven) >= 0:
-        add(int(proven), exploit)
     rk = [1.0 / (1 + r) for r in range(len(terra))]
     for c, wr in zip(terra, rk):
         vs = [c] if move_still(c) or not move_steps(c) else [c, c | STILLBIT]
