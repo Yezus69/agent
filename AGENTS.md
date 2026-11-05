@@ -67,6 +67,12 @@ the primary of an A/B while its rate cannot be measured.
   game's manual and its own screens tell a player. That covers the goal, the controls and full move set, what the HUD shows,
   items, the kinds of enemies and how they behave in general, and rules that hold on every level. It never contains a
   walkthrough, a route, coordinates, or how to get a particular star (H2, D010).
+- **H7 The trained agent plays without any LLM** (D054, 11-05). An LLM such as Terra may teach during training: its ratings,
+  checks, plans and picks may train the agent's own weights. The trained agent never needs it. Every claim of the agent's skill
+  is read from its frozen weights, from power-on, with no LLM in the loop and nothing carried over from training that holds an
+  LLM's labels (notes, plans, picked or labelled spots). The same trained network must take every star and beat the game alone.
+  The agent learns from the LLM and does not copy or lean on it: every training card reports LLM calls per body-hour, and they
+  must fall as the agent learns.
 
 **Rewards may be general** (10-22): own deaths and hits, HUD counter changes, contact, novelty, the thinker's judgement of its own
 clips. A reward that names a game, object, place or star is per-game logic (H6). Test every hand-set piece: with 100x compute,
@@ -104,7 +110,7 @@ shuffled control, on new seeds.
 - Each point is a frozen checkpoint of the learning arm. Training-time rates are diagnostics.
 - Report the rate's denominator (attempts, time alive, distance), so a curve cannot rise by changing exposure.
 - Report one earlier skill's rate as a retention check.
-- Run the thinker on and off whenever it can act on the primary.
+- Run the thinker on and off whenever it can act on the primary; the claim is the off arm (H7).
 - Losses, AUCs, green tests and review verdicts are diagnostics, never the claim.
 - Look at the play (contact sheets) before believing a number.
 - **No toy examples** (owner, D028/D030). Learning is tested and judged only on SM64 itself, never on a synthetic or toy task,
