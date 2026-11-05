@@ -1,4 +1,4 @@
-# State (core, 2026-11-05 10:05): frozen weights alone take the star rarely (R407: 2 in 158 body-h, no LLM); the night did not make them better because credit never reached the agent's own progress sense or imagination (R408); building v12
+# State (core, 2026-11-05 12:30): v12 makes credit land in the agent's own progress sense (R409); frozen weights with own pay pound 4x more than R407 showed and v12 took a star (R410); O13-train running (v12 in-run, Terra screened by the agent)
 
 ## Where the system stands (the truth, with sources)
 
@@ -27,14 +27,11 @@ from power-on on new saves, no LLM, no learner, no memory from training; about 5
 | releases (3 pounds in a life)         | 1     | 0    | 3     |
 | stars                                 | 1     | 0    | 1     |
 
-- Both stars are 'Behind Chain Chomp's Gate' (73 and 63 u from its spot), lives that began with the game's own respawn. After the
-  release both bodies spent 10 and 37 minutes jumping in the star's pen before touching the floating star: they got into the pen,
-  but touching the star was a slow search, not a learned jump.
-- The pre-registered primary failed: lives on the post top equal (final vs start ratio 1.01, p 0.51). The start network gets
-  onto the top more (135 vs 78, p 0.0001) and pounds more (17 vs 5, p 0.01). The final network reaches the castle more (+10%,
-  p 0.013). Confound: the final arm had more late pads (3.3% vs 0.6%), its spot list grew to 2,947.
-- Rates: 2 stars in 158 frozen body-h without an LLM; 4 in about 370 training body-h with Terra and learning. Terra in the loop
-  did not raise the star rate measurably, and the night's learning did not raise the frozen rate of any step at the post.
+- Both stars are 'Behind Chain Chomp's Gate'; after the release the bodies spent 10 and 37 minutes jumping in the star's pen
+  before touching it - a slow search, not a learned jump.
+- Primary failed: post-top lives equal (final vs start p 0.51); the start network pounded more (17 vs 5, p 0.01). Caveat found
+  later (R410): frozen play wrote no pay, so practice was blind in every arm; with own pay the final pounds 21 times (p 0.001).
+- 2 stars in 158 frozen body-h without an LLM vs 4 in about 370 training body-h with Terra.
 
 ## The core problem: the agent does not get better from its own successes (diagnosed 11-05, R408)
 
@@ -55,8 +52,12 @@ success landed in Terra-dependent places and in memorised moments, not in the ag
 - **v12 (e28479f1, 119 tests):** steps Terra verifies rank the agent's own progress sense (within 6 s, after > before in the life;
   the last 10 s before a step rise), half the imagined roll-outs start in the 3 s before an event, frozen play writes its own pay,
   LLM calls per body-hour logged; one_surgery.py reads the progress rise across steps (night: start -0.13, final +0.78 in sample).
-- **Running (10:00):** O13-refit - the live learner continues O11-6's network on the night's stored play for 40 min, v12 vs control
-  (same data, weights, seed; no game, no Codex). Then O13-frozen: v12 vs control vs final, frozen, no LLM, real time, new saves.
+- **R409 (O13-refit):** 40 min of the live learner on the night's stored play: progress rise across verified steps 1.80 with v12 vs
+  0.95 control vs 0.78 before (in sample). **R410 (O13-frozen, no LLM, own pay on):** pounds v12 24 / final 21 / control 11 (v12 >
+  control p 0.02, v12 vs final p 0.41), a star for v12; the same final weights pounded 21 vs 5 in R407 (p 0.001) - R407's blind
+  practice under-read the weights, so its start-vs-final verdict needs a re-read with own pay.
+- **Running (12:25):** O13-train - v12 in-run training from the v12 refit, Terra on, checks screened by the agent's own progress rise
+  (0.5, audit 0.2; calibration: 58% screened, all 12 steps kept); last night 24-25 LLM calls per body-h. Read about 14:30.
 
 ## Last night's chain (O11-1..O11-6, instrument cards, Terra in the loop)
 
