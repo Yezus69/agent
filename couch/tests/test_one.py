@@ -2104,6 +2104,15 @@ def test_a_body_is_shown_only_stars_it_does_not_hold_and_records_the_star_it_tak
     assert me.held_names[2] == ["big bobomb on the summit"] and json.load(open(tmp_path / "held.json"))["2"] == ["big bobomb on the summit"]
 
 
+def test_the_next_milestones_come_from_a_plan_that_names_the_star_differently(tmp_path):
+    from scripts.one import Thinker
+    me, plan0, plan1 = thinker_stub(tmp_path)
+    plan1[0]["milestones"].append({"name": "second stake pound", "looks": "post sinks more"})
+    me.ladder = Thinker.ladder.__get__(me)
+    me.mile_text = {4: ("Behind Chain Chomp's Gate", "first stake pound", "post sinks")}
+    assert [n for n, _ in me.ladder(4, 1)] == ["first stake pound", "second stake pound"]
+
+
 def test_the_plan_prompt_names_the_stars_held():
     from couch.agent.judge import game_rubric_prompt
     assert "holds 1 stars - among them behind chain chomp's gate - so leave those out. From the manual" in game_rubric_prompt("brief", 1, names=["behind chain chomp's gate"])

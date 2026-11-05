@@ -1147,8 +1147,8 @@ class Thinker:
 
     def ladder(self, m, held, most=4):
         star, name, looks = self.mile_text[m]
-        for s in self.book(held) or []:
-            if s.get("star") == star:
+        for s in (self.book(held) or []) + [x for v in self.notes.values() for x in v]:
+            if same_star(s.get("star"), star):
                 ms = s.get("milestones", [])
                 j = next((q for q, x in enumerate(ms) if key_of(x.get("name")) == key_of(name)), None)
                 if j is not None:
