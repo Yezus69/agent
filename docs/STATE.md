@@ -1,7 +1,7 @@
-# State (core, 2026-11-05 04:15): two stars (R402 body 9, R403 body 12); O11-4 made 50 pounds and 4 releases; O11-5 (v11.16, won spots, checks 20/min) running since 04:12, read about 06:15
+# State (core, 2026-11-05 04:45): THREE STARS - body 9 (O11-3, R402), body 12 (O11-4, R403), body 20 (O11-5, about 04:40, through the full chain: confirmed release, goals for the star, wander tries); O11-5 runs to about 06:00, read about 06:15
 
-- **Distance to the bar:** 1 of 120 stars - 'Behind Chain Chomp's Gate', taken twice by different bodies (each its own save):
-  body 9 in O11-3 at 01:13 (R402) and body 12 in O11-4 at about 02:47.
+- **Distance to the bar:** 1 of 120 stars - 'Behind Chain Chomp's Gate', taken three times by different bodies (each its own save):
+  body 9 in O11-3 at 01:13 (R402), body 12 in O11-4 at about 02:47 (R403), body 20 in O11-5 at about 04:40.
   Before it: Two releases of the Chain Chomp so far (R397 body 8,
   R398 body 4); neither body reached the star (closest 492 u). Q4 [B1] closes 11-06. Codex weekly meter 32% used,
   about 2.7 points per running hour.
