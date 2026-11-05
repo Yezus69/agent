@@ -816,7 +816,7 @@ class Thinker:
         return dm
 
     def at_place(self, q, most=24, need=2):
-        order = self.place_order(q)
+        order = self.place_order(q)[:1]
         out = []
         for p in order:
             best = {}
@@ -828,7 +828,7 @@ class Thinker:
                     cf = float(self.pcf[t][i]) if t in self.pcf else 0.0
                     if all((c["body"], c["life"]) != key for c in out) and (key not in best or cf > best[key][2]):
                         best[key] = (v, t, cf)
-            out += [{"body": b, "life": lf, "tick": int(t), "row": int(t + self.off), "v": float(v), "mile": int(q), "jpg": self.jpg[t][b].result()}
+            out += [{"body": b, "life": lf, "tick": int(t), "row": int(t + self.off), "v": float(v), "mile": int(q), "place": int(p), "jpg": self.jpg[t][b].result()}
                     for (b, lf), (v, t, cf) in sorted(best.items(), key=lambda kv: -kv[1][1])[:most - len(out)]]
             if len(out) >= need:
                 break
@@ -959,7 +959,7 @@ class Thinker:
         ans = q["fut"].result() or {}
         best = list(dict.fromkeys(int(b) for b in ans.get("best") or [] if isinstance(b, (int, float)) and 1 <= int(b) <= len(q["pick"])))[:4]
         won = [q["pick"][b - 1] for b in best]
-        self.goals_out.append((q["mile"], [(c["body"], c["row"], c["v"]) for c in won]))
+        self.goals_out.append((q["mile"], [(c["body"], c["row"], c["v"], c.get("place", -1)) for c in won]))
         self.stats["tour_won"] += len(won)
         self.stats["tour_empty"] = self.stats.get("tour_empty", 0) + (not won)
         jsonl(self.run / "judge.jsonl", {"key": q["key"], "kind": "goal", "mile": q["mile"], "cands": [[c["body"], c["tick"], round(c["v"], 1)] for c in q["pick"]], "best": best})
@@ -2369,14 +2369,15 @@ def play(a):
                     front.tgw[:front.n][same] *= 0.5
                     front.tgw[:front.n][same & (front.tgw[:front.n] < 0.06)] = 0.0
                     codes = thinker.codes(m_)
-                    for rank, (i, r_, v) in enumerate(won):
+                    for rank, (i, r_, v, plc_) in enumerate(won):
                         if not ring.lo() <= r_ < ring.t:
                             continue
                         rs = r_ % ring.c
                         xs = np.ascontiguousarray(ring.x[rs, i])
                         with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
                             ee = norm(net.gemb(torch.as_tensor(xs[None], device=dev)).float(), dim=-1)
-                        j = front.pin(ee[0], xs, v / 5.0, int(round(float(ring.sc[rs, i, 5]) * 120)), t, layer=layer(i), place=int(ring.pl[rs, i]), w=1.0 / (1 + rank), mile=m_)
+                        j = front.pin(ee[0], xs, v / 5.0, int(round(float(ring.sc[rs, i, 5]) * 120)), t, layer=layer(i), place=plc_ if plc_ >= 0 else int(ring.pl[rs, i]),
+                                      w=1.0 / (1 + rank), mile=m_)
                         if codes:
                             front.advise(j, codes, mile=m_)
                         acc["pinned"] += 1

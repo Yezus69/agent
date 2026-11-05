@@ -2032,13 +2032,14 @@ def test_an_empty_pick_still_reaches_the_play_loop_so_the_milestones_old_spots_f
     assert th.goals_out == [(0, [])] and th.stats["tour_empty"] == 1
 
 
-def test_frames_for_a_later_milestone_come_from_the_first_place_terra_named_and_the_next_only_when_too_few(tmp_path):
+def test_frames_for_a_later_milestone_come_only_from_the_first_place_terra_named_and_carry_it(tmp_path):
     one, ring, th = ladder_thinker(tmp_path, n=4)
     frames = np.zeros((4, 48, 64, 3), np.uint8)
     for t in range(0, 60):
         th.tick(t, frames, place=np.array([6, 1, 1, 1]), phi=np.array([3.0, 8.0, 8.0, 8.0]))
     th.mplace[5] = [6, 1]
-    assert sorted(c["body"] for c in th.at_place(5, need=2)) == [0, 1, 2, 3]
+    got = th.at_place(5, need=2)
+    assert [c["body"] for c in got] == [0] and got[0]["place"] == 6
     for t in range(60, 120):
         th.tick(t, frames, place=np.array([6, 6, 1, 1]), phi=np.array([3.0, 3.0, 8.0, 8.0]))
     got = th.at_place(5, need=2)
