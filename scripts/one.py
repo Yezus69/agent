@@ -606,6 +606,19 @@ def key_of(s):
     return " ".join(str(s or "").lower().split())
 
 
+def by_name(miles, rubrics):
+    plans = [json.load(open(f)).get("stars", []) for f in sorted(Path(rubrics).glob("stars*.json"), key=lambda f: int(f.stem[5:]) if f.stem[5:].isdigit() else 10 ** 6)]
+    out = {}
+    for (st, nm), mid in sorted(miles.items(), key=lambda kv: kv[1]):
+        if len(st) <= 2:
+            j = ord((st.upper() or "?")[0]) - 65
+            hit = [pl[j]["star"] for pl in plans if 0 <= j < len(pl) and any(key_of(x.get("name")) == key_of(nm) for x in pl[j].get("milestones", []))]
+            first = [pl[j]["star"] for pl in plans[:1] if 0 <= j < len(pl)]
+            st = key_of((hit or first or [st])[0])
+        out.setdefault((st, key_of(nm)), mid)
+    return out
+
+
 class Places:
     SCHEMA = {"type": "object", "properties": {"canon": {"type": "array", "items": {"type": "string"}}, "map": {"type": "array", "items": {"type": "object", "properties": {
               "name": {"type": "string"}, "index": {"type": "integer"}}, "required": ["name", "index"], "additionalProperties": False}}}, "required": ["canon", "map"], "additionalProperties": False}
@@ -712,13 +725,19 @@ class Thinker:
         self.cands, self.tour, self.t_tour, self.goals_out, self.mile_codes, self.mile_text = [], None, time.time() + 60.0, [], {}, {}
         self.last_tour, self.tour_t, self.ptry = -1, {}, {}
         self.task_ids = json.load(open(self.run / "task_ids.json")) if (self.run / "task_ids.json").exists() else {}
+        p0 = self.run / "rubrics" / "stars0.json"
+        for st in json.load(open(p0)).get("stars", []) if p0.exists() else []:
+            self.task_ids.setdefault(key_of(st.get("star")), len(self.task_ids))
+        self.saves = Path(getattr(a, "saves", "") or self.run / "sims")
+        self.held_names = {int(k): list(v) for k, v in json.load(open(self.saves / "held.json")).items()} if (self.saves / "held.json").exists() else {}
         self.bm, self.bm_done, self.bm_life, self.t_live = np.full(lives.n, -1), np.full(lives.n, -1), np.full(lives.n, -1), np.zeros(lives.n)
         self.moved_on, self.live, self.goals_now, self.plc, self.phit, self.pcf, self.mplace, self.pfut, self.t_plan = [], {}, [], {}, {}, {}, {}, None, 0.0
         if (self.run / "mile_places.json").exists():
             self.mplace = {int(k): [int(p) for p in v] for k, v in json.load(open(self.run / "mile_places.json")).items()}
         mp = self.run / "milestones.json"
         if mp.exists():
-            self.miles = {tuple(k.split("|", 1)): int(v) for k, v in json.load(open(mp)).items()}
+            self.miles = by_name({tuple(k.split("|", 1)): int(v) for k, v in json.load(open(mp)).items()}, self.run / "rubrics")
+            json.dump({f"{k[0]}|{k[1]}": v for k, v in self.miles.items()}, open(mp, "w"), indent=1)
         hp = self.run / "mile_hist.json"
         if hp.exists():
             self.mile_hist = [(int(m), float(q)) for m, q in json.load(open(hp))][-24:]
@@ -738,7 +757,7 @@ class Thinker:
         share = np.mean([[any(c >> j & 1 for q in m for c in q) for j in range(NB)] for m in named], 0)
         return share >= 0.25
 
-    def book(self, h):
+    def book(self, h, names=()):
         from couch.agent.judge import GAME_RUBRIC, game_rubric_prompt
         if h in self.notes:
             return self.notes[h]
@@ -748,7 +767,7 @@ class Thinker:
             return self.notes[h]
         f = self.asks.get(h)
         if f is None:
-            self.asks[h] = self.s2.ask(game_rubric_prompt(self.brief, h, fine=True), [], schema=GAME_RUBRIC, key=f"rubric{h}")
+            self.asks[h] = self.s2.ask(game_rubric_prompt(self.brief, h, fine=True, names=names), [], schema=GAME_RUBRIC, key=f"rubric{h}")
         elif f.done():
             ans = f.result() or {}
             del self.asks[h]
@@ -771,7 +790,7 @@ class Thinker:
         return next((k for k, v in self.miles.items() if v == m), None)
 
     def mile_id(self, star, name, held):
-        key = (str(star or "").strip().upper()[:2], key_of(name))
+        key = (key_of(star), key_of(name))
         if not key[1] or not key[0]:
             return -1
         if key not in self.miles:
@@ -807,14 +826,31 @@ class Thinker:
         return np.where(self.aheads(), np.where(self.bm >= 0, self.bm, self.bm_done), self.cur_mile)
 
     def tasks(self):
-        out = []
-        for m in self.body_miles().tolist():
-            name = " ".join(str(self.mile_text.get(m, ("",))[0]).lower().split())
-            if name and name not in self.task_ids and len(self.task_ids) < NTASK:
-                self.task_ids[name] = len(self.task_ids)
-                json.dump(self.task_ids, open(self.run / "task_ids.json", "w"), indent=1)
-            out.append(self.task_ids.get(name, -1) if name else -1)
-        return np.array(out, np.int64)
+        return np.array([self.task_id(self.mile_text.get(m, ("",))[0]) for m in self.body_miles().tolist()], np.int64)
+
+    def task_id(self, name):
+        k = key_of(name)
+        if k and k not in self.task_ids and len(self.task_ids) < NTASK:
+            self.task_ids[k] = len(self.task_ids)
+            json.dump(self.task_ids, open(self.run / "task_ids.json", "w"), indent=1)
+        return self.task_ids.get(k, -1) if k else -1
+
+    def star_of(self, letter, plan):
+        j = ord((str(letter or "?").strip().upper() or "?")[0]) - 65
+        return key_of(plan[j].get("star")) if 0 <= j < len(plan) else ""
+
+    def plan_for(self, i, h):
+        mine = self.held_names.get(int(i), [])
+        rub = self.book(h, mine)
+        if rub is None:
+            return None
+        return [x for x in rub if key_of(x.get("star")) not in mine] or rub
+
+    def took(self, i):
+        name = key_of(self.mile_text.get(int(self.body_miles()[i]), ("",))[0])
+        if name and name not in self.held_names.setdefault(int(i), []):
+            self.held_names[int(i)].append(name)
+            json.dump({str(k): v for k, v in self.held_names.items()}, open(self.saves / "held.json", "w"), indent=1)
 
     def step_done(self, i, life, c, ans):
         k = self.mkey(c["mile"])
@@ -902,11 +938,12 @@ class Thinker:
         self.cands = (self.cands + [{"body": int(i), "life": int(life), "tick": int(k), "row": int(row), "v": float(v), "mile": int(mile), "jpg": f[i].result()}])[-int(getattr(self.a, "goal_pool", 96)):]
 
     def name_mile(self, mid, star, name, held):
-        rub = self.book(held) or []
-        j = ord(str(star or "?").strip().upper()[:1] or "?") - 65
-        if 0 <= j < len(rub):
-            looks = next((m.get("looks", "") for m in rub[j].get("milestones", []) if " ".join(str(m.get("name", "")).lower().split()) == " ".join(str(name).lower().split())), "")
-            self.mile_text[mid] = (rub[j].get("star", ""), str(name), looks)
+        sname = key_of(star)
+        for st in (self.book(held) or []) + [x for v in self.notes.values() for x in v]:
+            if sname and key_of(st.get("star")) == sname:
+                looks = next((m.get("looks", "") for m in st.get("milestones", []) if key_of(m.get("name")) == key_of(name)), "")
+                self.mile_text[mid] = (st.get("star", ""), str(name), looks)
+                return
 
     def tournament(self):
         import cv2
@@ -979,8 +1016,8 @@ class Thinker:
         jsonl(self.run / "judge.jsonl", {"key": q["key"], "kind": "goal", "mile": q["mile"], "cands": [[c["body"], c["tick"], round(c["v"], 1)] for c in q["pick"]], "best": best})
 
     def milestone(self, star, name, peak=0.0):
-        key = (str(star or "").strip().upper()[:2], " ".join(str(name or "").lower().split()))
-        if not key[1]:
+        key = (key_of(star), key_of(name))
+        if not key[1] or not key[0]:
             return self.cur_mile
         if key not in self.miles:
             self.miles[key] = len(self.miles)
@@ -996,10 +1033,11 @@ class Thinker:
         p = self.run / "rubrics" / "stars0.json"
         if key is None or not p.exists():
             return key, -1
-        rub = self.notes.get(0) or json.load(open(p)).get("stars", [])
-        j = ord(str(key[0])[:1].upper() or "?") - 65
-        ms = rub[j].get("milestones", []) if 0 <= j < len(rub) else []
-        return key, next((q for q, x in enumerate(ms) if key_of(x.get("name")) == key_of(key[1])), -1)
+        sname = key[0]
+        for st in (self.notes.get(0) or json.load(open(p)).get("stars", [])) + [x for v in self.notes.values() for x in v]:
+            if sname and key_of(st.get("star")) == sname:
+                return key, next((q for q, x in enumerate(st.get("milestones", [])) if key_of(x.get("name")) == key_of(key[1])), -1)
+        return key, -1
 
     def star_miles(self):
         st = self.rank(self.cur_mile)[0] if self.cur_mile >= 0 else None
@@ -1067,6 +1105,10 @@ class Thinker:
         pre = [float(v[i]) for k, v in self.phit.items() if a["first"] - 30 <= k < a["first"] and self.lid.get(k, [None] * (i + 1))[i] == a["life"]]
         post = [float(v[i]) for k, v in self.phit.items() if a["last"] <= k <= a["last"] + 30 and self.lid.get(k, [None] * (i + 1))[i] == a["life"]]
         rise = round(max(post) - float(np.mean(pre)), 3) if pre and post else None
+        if a["kind"] == 0 and key_of(self.mile_text.get(a["mile"], ("",))[0]) in self.held_names.get(int(i), []):
+            self.stats["held_skip"] = self.stats.get("held_skip", 0) + 1
+            self.clog(a | {"body": int(i)}, "screened", rise=rise, why="held")
+            return
         screen = getattr(self.a, "screen", 0.0)
         if screen > 0 and a["kind"] == 0 and rise is not None and rise < screen and self.rng.random() >= getattr(self.a, "audit", 0.1):
             self.stats["screened"] = self.stats.get("screened", 0) + 1
@@ -1287,7 +1329,7 @@ class Thinker:
         sent = 0
         for q in pick:
             i, life, born, end, h = q
-            rub = self.book(h)
+            rub = self.plan_for(i, h)
             if rub is None:
                 continue
             self.queue.remove(q)
@@ -1307,7 +1349,7 @@ class Thinker:
             tried = (" In this life the agent also practised at one spot of its frontier, trying a move there again and again. Over all its lives it has tried these "
                      "moves at that spot (tries, and the best pay that followed a try - the agent pays itself for new progress and for steps a star needs): " + note + ".") if note else ""
             text = game_review_prompt(self.brief, h, len(kk), secs, rub, True).rsplit(" Answer with JSON:", 1)[0] + tried + EVENTS.replace("in the stretch", "in this life") + self.advice_text(bool(note))
-            self.pending.append({"key": key, "kind": "review", "body": i, "life": life, "born": born, "end": end, "ticks": kk, "row_off": off, "held": h,
+            self.pending.append({"key": key, "kind": "review", "body": i, "life": life, "born": born, "end": end, "ticks": kk, "row_off": off, "held": h, "plan": rub,
                                  "fut": self.s2.ask(text, imgs, schema=self.schema, key=key, scale=1)})
         self.stats["rounds"] += 1
         self.stats["asked"] += sent
@@ -1345,7 +1387,7 @@ class Thinker:
                 continue
             life, born, h = int(self.lives.lid[i]), int(self.born[i]), int(self.held(i))
             ks = self.ticks(i, life, max(born, t - int(10 * float(getattr(self.a, "live_span", 90.0)))), t)
-            rub = self.book(h)
+            rub = self.plan_for(i, h)
             if len(ks) < 8 or rub is None:
                 continue
             kk = [ks[j] for j in sorted(set(np.linspace(0, len(ks) - 1, int(getattr(self.a, "live_frames", 24))).round().astype(int).tolist()))]
@@ -1358,7 +1400,7 @@ class Thinker:
                     f"it - so the world may have changed since the life began, and its next milestone is \"{name}\"" + (f": {looks}" if looks else "") + "."
                     + EVENTS.replace("in the stretch", "in these frames") + self.advice_text(False).replace("as \"at\";", "as \"at\" - an empty list if none of these frames shows Mario at the place where that move is made;"))
             key = f"l{self.stats.get('live_asked', 0):04d}_b{i}"
-            self.live[i] = {"key": key, "body": i, "life": life, "ticks": kk, "row_off": off, "mile": m, "done": d, "held": h, "fut": self.s2.ask(text, imgs, schema=self.schema, key=key, scale=1)}
+            self.live[i] = {"key": key, "body": i, "life": life, "ticks": kk, "row_off": off, "mile": m, "done": d, "held": h, "plan": rub, "fut": self.s2.ask(text, imgs, schema=self.schema, key=key, scale=1)}
             self.t_live[i] = now + float(getattr(self.a, "live_every", 60.0))
             self.stats["live_asked"] = self.stats.get("live_asked", 0) + 1
 
@@ -1375,7 +1417,7 @@ class Thinker:
         self.name(i, q, ans)
         self.rate(i, [k + off for k, _ in ks], [v for _, v in ks])
         k_ = self.mkey(q["done"])
-        said = self.mile_id(k_[0], ans.get("milestone"), q["held"]) if k_ and str(ans.get("star") or "").strip().upper()[:1] == k_[0][:1] else -1
+        said = self.mile_id(k_[0], ans.get("milestone"), q["held"]) if k_ and self.star_of(ans.get("star"), q.get("plan") or []) == k_[0] else -1
         alive = self.bm_life[i] == life and int(self.lives.lid[i]) == life
         if alive and said >= 0 and said != m and self.later(m, said, q["held"]):
             m = self.bm[i] = said
@@ -1513,10 +1555,11 @@ class Thinker:
                 self.combos.append(combo_masks(ans.get("buttons", []), BUTTONS[:NB]))
                 row |= {"buttons": list(ans.get("buttons", []))[:4], "star": ans.get("star"), "milestone": ans.get("milestone"), "at": ans.get("at"), "still": still}
                 codes = sorted({move_code(m, still) for m in self.combos[-1]})
-                mile = self.milestone(ans.get("star"), ans.get("milestone"), float(smooth3([v for _, v in ks]).max()) if ks else 0.0)
+                star = self.star_of(ans.get("star"), p.get("plan") or self.book(p["held"]) or [])
+                mile = self.milestone(star, ans.get("milestone"), float(smooth3([v for _, v in ks]).max()) if ks else 0.0) if star else -1
                 row["mile"] = mile
                 if mile >= 0:
-                    self.name_mile(mile, ans.get("star"), ans.get("milestone"), p["held"])
+                    self.name_mile(mile, star, ans.get("milestone"), p["held"])
                     if codes:
                         self.mile_codes[mile] = (self.mile_codes.get(mile, []) + [codes])[-16:]
                 plc = ans.get("place")
@@ -1585,7 +1628,7 @@ class Thinker:
         near = lambda k0: min(ks, key=lambda kv: abs(kv[0] - k0))[1]
         imgs = life_sheets([self.frame(k, i) for k in zk], [f"#{n + 1}  t={(k - born) / 10:.1f}s" for n, k in enumerate(zk)])
         key = f"z{self.stats['rounds']:03d}_{self.stats['zoom_asked']:04d}_b{i}"
-        text = game_zoom_events_prompt(self.brief, p["held"], len(zk), (zk[-1] - zk[0]) / 10, self.book(p["held"]), near(zk[0]), near(zk[-1]))
+        text = game_zoom_events_prompt(self.brief, p["held"], len(zk), (zk[-1] - zk[0]) / 10, self.plan_for(i, p["held"]) or [], near(zk[0]), near(zk[-1]))
         self.pending.append({"key": key, "kind": "zoom", "body": i, "life": life, "born": born, "end": end, "ticks": zk, "row_off": p["row_off"], "bar": zbar,
                              "lo": zk[0] + p["row_off"], "hi": zk[-1] + p["row_off"], "jlo": lo, "jhi": hi, "star": p["star"], "coarse": p["coarse"], "mile": p.get("mile", -1),
                              "fut": self.s2.ask(text, imgs, schema=ZOOM_EVENTS, key=key, scale=1)})
@@ -2092,6 +2135,7 @@ def play(a):
                             hit = np.arange(tick + off - 2, tick + off + 4)
                             ring.ev[hit[(hit >= ring.lo()) & (hit < ring.t)] % ring.c, int(i)] = 2
                         if thinker is not None:
+                            thinker.took(int(i))
                             m0 = int(thinker.body_miles()[i])
                             chain = [m0] + thinker.after(m0, int(counters.star_ref[i]) - 1, 99) if m0 >= 0 else []
                             if chain:

@@ -70,8 +70,9 @@ GAME_RUBRIC = {"type": "object", "properties": {"stars": {"type": "array", "item
                "required": ["star", "milestones"], "additionalProperties": False}}}, "required": ["stars"], "additionalProperties": False}
 
 
-def game_rubric_prompt(brief, held, most=6, fine=False):
-    return ("What the game's manual and its own screens tell a player:\n" + brief + f"\nThe player holds {held} stars. From the manual and what you know, "
+def game_rubric_prompt(brief, held, most=6, fine=False, names=()):
+    return ("What the game's manual and its own screens tell a player:\n" + brief + f"\nThe player holds {held} stars"
+            + (" - among them " + "; ".join(names) + " - so leave those out" if names else "") + ". From the manual and what you know, "
             f"name the stars this player could get next - up to {most}, the ones nearest for a player who holds that many stars and starts a fresh life - and for "
             "each list in order the milestones a player passes from the start of a life to holding it, each with a short name and what the screen looks like "
             "there, so that someone could tell from a screenshot which milestone was last reached." + (FINE_RUBRIC if fine else "") +

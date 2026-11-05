@@ -1119,7 +1119,7 @@ def test_terra_files_its_advice_where_it_points_with_the_stick_still_and_names_t
         def ask(self, text, imgs, schema=None, key=None, scale=1):
             f = Future()
             frames = [{"n": k + 1, "place": "beside the stake", "progress": 40.0 + k} for k in range(96)]
-            f.set_result({"frames": frames, "buttons": ["A then Z"], "events": [], "star": "B", "milestone": "First stake pound", "at": [5, 6], "still": True, "place": 1})
+            f.set_result({"frames": frames, "buttons": ["A then Z"], "events": [], "star": "A", "milestone": "First stake pound", "at": [5, 6], "still": True, "place": 1})
             return f
 
     a = SimpleNamespace(seed=0, bar_need=1, bar_from="", judge_keep=1500.0, min_life=2.0, judge_review=4, judge_frames=24, judge_zoom=0, zoom_before=15.0, zoom_after=5.0,
@@ -1140,7 +1140,7 @@ def test_terra_files_its_advice_where_it_points_with_the_stick_still_and_names_t
     row = next(json.loads(x) for x in open(tmp_path / "judge.jsonl") if json.loads(x)["kind"] == "review")
     i, life, rows_at, codes, mile = th.advice[0]
     assert rows_at == [row["tk"][4], row["tk"][5]] and codes == [move_code([1, 4], True)] and mile == 0 and th.cur_mile == 0
-    assert th.miles == {("B", "first stake pound"): 0} and "beside the stake" in places.pending and len(places.pending["beside the stake"]) >= 8
+    assert th.miles == {("a star", "first stake pound"): 0} and "beside the stake" in places.pending and len(places.pending["beside the stake"]) >= 8
     assert th.mile_places() == {1} and row["place"] == 1
 
 
@@ -1335,13 +1335,13 @@ def test_the_current_milestone_is_the_one_the_furthest_lives_work_on_not_the_mos
     ring, _ = blank_ring(1, 20)
     th = one.Thinker(SimpleNamespace(seed=0, bar_need=1, bar_from="", judge_keep=1500.0), tmp_path, ring, one.Lives(tmp_path, 1), None, "a game", lambda i: 0)
     for _ in range(7):
-        th.milestone("A", "Enter the castle", 5.0)
+        th.milestone("Summit", "Enter the castle", 5.0)
     for _ in range(3):
-        th.milestone("B", "First stake pound", 40.0)
-    assert th.cur_mile == th.miles[("B", "first stake pound")]
+        th.milestone("Gate", "First stake pound", 40.0)
+    assert th.cur_mile == th.miles[("gate", "first stake pound")]
     for _ in range(24):
-        th.milestone("A", "Enter the castle", 5.0)
-    assert th.cur_mile == th.miles[("A", "enter the castle")]
+        th.milestone("Summit", "Enter the castle", 5.0)
+    assert th.cur_mile == th.miles[("summit", "enter the castle")]
 
 
 def test_each_body_heads_for_the_next_step_terra_picked_and_terras_picks_keep_their_level():
@@ -1684,11 +1684,13 @@ def test_the_frontier_milestone_is_the_furthest_step_several_lives_work_on_even_
     a = SimpleNamespace(seed=0, bar_need=1, bar_from="", judge_keep=1500.0, min_life=2.0, judge_review=4, judge_frames=24, judge_zoom=0, zoom_before=15.0, zoom_after=5.0,
                         event_pay=1.0, events_max=4, judge_every=0.0, own_pay=1)
     th = one.Thinker(a, tmp_path, ring, lives, None, "a game", lambda i: 0)
+    assert th.miles == {("gate", "first stake pound"): 0, ("summit", "enter the castle"): 1, ("gate", "enter bob-omb battlefield"): 2, ("gate", "second stake pound"): 3}
+    assert json.load(open(tmp_path / "milestones.json"))["gate|second stake pound"] == 3
     assert th.cur_mile == 0
-    th.milestone("B", "Second stake pound", 60.0)
+    th.milestone("Gate", "Second stake pound", 60.0)
     assert th.cur_mile == 0
     for _ in range(2):
-        th.milestone("B", "Second stake pound", 60.0)
+        th.milestone("Gate", "Second stake pound", 60.0)
     assert th.cur_mile == 3
 
 
@@ -2060,16 +2062,76 @@ def test_kept_lives_carry_their_task():
     assert keep(res, ring, 0, 100, 1) == 101 and (res.tk[101:202, 0] == -1).all()
 
 
-def test_each_body_works_toward_the_star_of_its_milestone_by_the_stars_name_whatever_letter_a_plan_gives_it(tmp_path):
+def thinker_stub(tmp_path, held=None):
     from types import SimpleNamespace
     from scripts.one import Thinker
-    text = {0: ("Behind Chain Chomp's Gate", "first stake pound", ""), 1: ("Big Bob-omb on the Summit", "enter the castle", ""), 2: ("", "odd", ""),
-            5: ("behind  chain chomp's gate", "pound again", "")}
-    me = SimpleNamespace(mile_text=text, task_ids={}, run=tmp_path, body_miles=lambda: np.array([0, 1, 2, -1, 7, 5]))
-    assert Thinker.tasks(me).tolist() == [0, 1, -1, -1, -1, 0]
-    assert json.load(open(tmp_path / "task_ids.json")) == {"behind chain chomp's gate": 0, "big bob-omb on the summit": 1}
-    again = SimpleNamespace(mile_text={3: ("Big Bob-omb on the Summit", "climb", "")}, task_ids=json.load(open(tmp_path / "task_ids.json")), run=tmp_path, body_miles=lambda: np.array([3]))
-    assert Thinker.tasks(again).tolist() == [1]
+    plan0 = [{"star": "Big Bob-omb on the Summit", "milestones": [{"name": "climb", "looks": "path"}]},
+             {"star": "Behind Chain Chomp's Gate", "milestones": [{"name": "first stake pound", "looks": "post sinks"}]}]
+    plan1 = [{"star": "Behind Chain Chomp's Gate", "milestones": [{"name": "first stake pound", "looks": "post sinks"}]},
+             {"star": "Find the 8 Red Coins", "milestones": [{"name": "first red coin", "looks": "a red coin"}]}]
+    (tmp_path / "rubrics").mkdir(exist_ok=True)
+    json.dump({"stars": plan0}, open(tmp_path / "rubrics" / "stars0.json", "w"))
+    json.dump({"stars": plan1}, open(tmp_path / "rubrics" / "stars1.json", "w"))
+    me = SimpleNamespace(run=tmp_path, saves=tmp_path, task_ids={"big bob-omb on the summit": 0, "behind chain chomp's gate": 1}, held_names=held or {},
+                         notes={0: plan0, 1: plan1}, mile_text={}, miles={}, stats={})
+    for f in ("task_id", "star_of", "plan_for", "took", "name_mile", "rank", "tasks", "mkey"):
+        setattr(me, f, getattr(Thinker, f).__get__(me))
+    me.book = lambda h, names=(): me.notes.get(h)
+    return me, plan0, plan1
+
+
+def test_terras_letter_becomes_the_stars_name_through_the_list_it_was_shown(tmp_path):
+    me, plan0, plan1 = thinker_stub(tmp_path)
+    chomp, coins = "behind chain chomp's gate", "find the 8 red coins"
+    assert me.star_of("B", plan0) == chomp and me.star_of("A", plan1) == chomp and me.star_of("b", plan1) == coins and me.star_of("?", plan1) == "" and me.star_of("C", plan1) == ""
+    assert me.task_id(chomp) == 1 and me.task_id("Find the 8  Red Coins") == 2 and json.load(open(tmp_path / "task_ids.json"))[coins] == 2
+
+
+def test_old_letter_keys_move_to_the_star_whose_plan_lists_that_milestone_and_moving_twice_changes_nothing(tmp_path):
+    from scripts.one import by_name
+    thinker_stub(tmp_path)
+    old = {("B", "first stake pound"): 0, ("A", "first stake pound"): 3, ("B", "first red coin"): 1, ("A", "climb"): 2, ("E", "odd"): 4}
+    new = by_name(old, tmp_path / "rubrics")
+    chomp = "behind chain chomp's gate"
+    assert new == {(chomp, "first stake pound"): 0, ("find the 8 red coins", "first red coin"): 1, ("big bob-omb on the summit", "climb"): 2, ("e", "odd"): 4}
+    assert by_name(new, tmp_path / "rubrics") == new
+
+
+def test_a_milestone_finds_its_star_by_name_in_any_plan_and_ranks_by_name(tmp_path):
+    me, plan0, plan1 = thinker_stub(tmp_path)
+    me.name_mile(7, "find the 8 red coins", "first red coin", 1)
+    assert me.mile_text[7] == ("Find the 8 Red Coins", "first red coin", "a red coin")
+    me.name_mile(8, "behind chain chomp's gate", "first stake pound", 0)
+    assert me.mile_text[8] == ("Behind Chain Chomp's Gate", "first stake pound", "post sinks")
+    me.miles = {("behind chain chomp's gate", "first stake pound"): 8, ("big bob-omb on the summit", "climb"): 9, ("q", "nothing"): 10}
+    assert me.rank(8)[1] == 0 and me.rank(9)[1] == 0 and me.rank(10)[1] == -1
+
+
+def test_a_body_is_shown_only_stars_it_does_not_hold_and_records_the_star_it_takes(tmp_path):
+    me, plan0, plan1 = thinker_stub(tmp_path, held={9: ["behind chain chomp's gate"]})
+    assert [s["star"] for s in me.plan_for(9, 1)] == ["Find the 8 Red Coins"] and [s["star"] for s in me.plan_for(3, 1)] == ["Behind Chain Chomp's Gate", "Find the 8 Red Coins"]
+    me.held_names[4] = ["behind chain chomp's gate", "find the 8 red coins"]
+    assert len(me.plan_for(4, 1)) == 2
+    me.mile_text = {5: ("Big Bob-omb on the Summit", "climb", "")}
+    me.body_miles = lambda: np.array([5] * 10)
+    me.took(2)
+    me.took(2)
+    assert me.held_names[2] == ["big bob-omb on the summit"] and json.load(open(tmp_path / "held.json"))["2"] == ["big bob-omb on the summit"]
+
+
+def test_the_plan_prompt_names_the_stars_held():
+    from couch.agent.judge import game_rubric_prompt
+    assert "holds 1 stars - among them behind chain chomp's gate - so leave those out. From the manual" in game_rubric_prompt("brief", 1, names=["behind chain chomp's gate"])
+    assert "holds 0 stars. From the manual" in game_rubric_prompt("brief", 0)
+
+
+def test_each_body_works_toward_the_star_of_its_milestone_by_the_stars_name_whatever_letter_a_plan_gives_it(tmp_path):
+    me, _, _ = thinker_stub(tmp_path)
+    me.mile_text = {0: ("Behind Chain Chomp's Gate", "first stake pound", ""), 1: ("Big Bob-omb on the Summit", "enter the castle", ""), 2: ("", "odd", ""),
+                    5: ("behind  chain chomp's gate", "pound again", ""), 6: ("Find the 8 Red Coins", "first red coin", "")}
+    me.body_miles = lambda: np.array([0, 1, 2, -1, 7, 5, 6])
+    assert me.tasks().tolist() == [1, 0, -1, -1, -1, 1, 2]
+    assert json.load(open(tmp_path / "task_ids.json")) == {"big bob-omb on the summit": 0, "behind chain chomp's gate": 1, "find the 8 red coins": 2}
 
 
 def test_old_steps_paid_as_the_current_stars_are_relabelled_and_other_steps_are_not():
@@ -2141,7 +2203,7 @@ def ladder_thinker(tmp_path, n=2, T=400):
     one, ring, th = check_thinker(tmp_path, n=n, T=T)
     th.notes[0] = [{"star": "S", "milestones": [{"name": "Reach it", "looks": "near"}, {"name": "Hit it", "looks": "it sinks"}, {"name": "Hit it again", "looks": "it sinks more"},
                                                 {"name": "Take it", "looks": "a star"}]}]
-    th.miles = {("A", "hit it"): 0}
+    th.miles = {("s", "hit it"): 0}
     return one, ring, th
 
 
@@ -2162,14 +2224,23 @@ def verify(th, i, t, name, c=None):
     return c
 
 
+def test_a_try_toward_a_star_the_body_already_holds_never_reaches_terra(tmp_path):
+    one, ring, th = ladder_thinker(tmp_path)
+    th.held_names[0] = ["s"]
+    with pytest.raises(IndexError):
+        clip_at(th, 0, 100)
+    assert th.stats["held_skip"] == 1 and any(json.loads(x).get("why") == "held" for x in open(tmp_path / "clips.jsonl"))
+    assert clip_at(th, 1, 100)["body"] == 1
+
+
 def test_a_verified_step_moves_only_that_body_on_to_the_next_milestone_and_only_for_the_rest_of_its_life(tmp_path):
     one, ring, th = ladder_thinker(tmp_path)
     late = clip_at(th, 0, 100)
     verify(th, 0, 200, "Hit it")
-    again = th.miles[("A", "hit it again")]
+    again = th.miles[("s", "hit it again")]
     assert th.aheads().tolist() == [True, False] and th.body_miles().tolist() == [again, 0] and th.moved_on == [0] and th.mile_text[again][1] == "Hit it again"
     c = verify(th, 0, 300, "Hit it again")
-    take = th.miles[("A", "take it")]
+    take = th.miles[("s", "take it")]
     assert c["mile"] == again and th.body_miles().tolist() == [take, 0] and int(th.bm_done[0]) == again
     verify(th, 0, 100, "Hit it", late)
     assert th.body_miles().tolist() == [take, 0] and int(th.bm_done[0]) == again and th.moved_on == [0, 0] and th.stats["check_done"] == 3
@@ -2263,7 +2334,7 @@ def test_terra_looks_again_at_a_body_that_completed_a_step_and_its_answer_sets_g
     assert [k for k, _ in asked] == ["l0000_b0"] and "\"Hit it\"" in asked[0][1] and "next milestone is \"Hit it again\"" in asked[0][1]
     assert "as \"at\" - an empty list if none of these frames shows Mario at the place" in asked[0][1]
     th.live_step(391, 0)
-    take = th.miles[("A", "take it")]
+    take = th.miles[("s", "take it")]
     assert len(asked) == 1 and th.stats["live_answered"] == 1 and int(th.bm[0]) == take and th.mplace[take] == [2] and th.mile_codes[take] == [[one.move_code([1])]]
     i, life, rv, m, codes = th.goals_now.pop()
     rated = np.isfinite(ring.rt[:, 0].astype(np.float32))
@@ -2372,7 +2443,7 @@ def test_terra_prepares_goals_for_the_milestones_after_the_current_one_from_fram
     th.plan_places()
     th.plan_places()
     assert th.mplace == {again: [1], take: [2]} and "1. Hit it again: it sinks more; 2. Take it: a star" in asked[0][1]
-    reach = th.mile_id("A", "Reach it", 0)
+    reach = th.mile_id("S", "Reach it", 0)
     th.cands = [{"body": 1, "life": 0, "tick": 3, "row": 3, "v": 40.0, "mile": 0, "jpg": th.jpg[3][1].result()},
                 {"body": 0, "life": 0, "tick": 6, "row": 6, "v": 5.0, "mile": reach, "jpg": th.jpg[6][0].result()}]
     order = []
