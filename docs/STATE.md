@@ -1,7 +1,8 @@
-# State (core, 2026-11-05 06:05): THREE STARS in the 10-hour chain (R402 body 9, R403 body 12, R404 body 20); O11-6 (50 min, closing the window) running since 06:01, read about 07:05
+# State (core, 2026-11-05 06:30): FOUR STARS in the 10-hour chain (bodies 9, 12, 20, 14); body 14 in O11-6 took it 147 s after its release, led by the won spot from body 20's star; O11-6 read about 07:05
 
-- **Distance to the bar:** 1 of 120 stars - 'Behind Chain Chomp's Gate', taken three times by different bodies (each its own save):
-  body 9 in O11-3 at 01:13 (R402), body 12 in O11-4 at about 02:47 (R403), body 20 in O11-5 at about 04:40.
+- **Distance to the bar:** 1 of 120 stars - 'Behind Chain Chomp's Gate', taken four times by different bodies (each its own save):
+  body 9 in O11-3 at 01:13 (R402), body 12 in O11-4 at about 02:47 (R403), body 20 in O11-5 at about 04:40 (R404),
+  body 14 in O11-6 at about 06:25 (147 s after its release).
   Before it: Two releases of the Chain Chomp so far (R397 body 8,
   R398 body 4); neither body reached the star (closest 492 u). Q4 [B1] closes 11-06. Codex weekly meter 32% used,
   about 2.7 points per running hour.
