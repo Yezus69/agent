@@ -1469,7 +1469,7 @@ def test_a_try_terra_finds_done_pays_once_labels_the_event_sense_and_pins_the_sp
     n = c["ticks"].index(110) + 1
     th.verdict(c, {"done": True, "milestone": "hit it", "frame": n, "what": "it sank"})
     assert float(ring.r[110, 0]) == 3.0 and int(ring.ev[110, 0]) == 2 and int(ring.ev[100, 0]) == 0 and int(ring.ev[120, 0]) == 0
-    assert float(ring.kw[95, 0]) == 1.0 and th.pins_out == [(0, 113, 0)] and th.stats["check_done"] == 1
+    assert float(ring.kw[95, 0]) == 1.0 and th.pins_out == [(0, 113, 0, -1)] and th.stats["check_done"] == 1
     th.verdict(c, {"done": True, "milestone": "Hit it", "frame": n, "what": "it sank"})
     assert float(ring.r[110, 0]) == 3.0
     th.verdict(dict(c), {"done": True, "milestone": "Fly away", "frame": n, "what": "?"})
@@ -1889,6 +1889,20 @@ def test_a_body_ahead_takes_only_spots_of_its_next_milestone_or_its_place_and_ot
     fr.pl[1] = 4
     assert {fr.pick(rng, w, mile=2, share=1.0, rank=False, allow={2}, places={4}, strict=True) for _ in range(50)} == {1}
     assert fr.pick(rng, w, mile=2, share=1.0, rank=False, allow={2}, places={9}, strict=True) == -1
+
+
+def test_a_spot_where_a_step_succeeded_stays_marked_through_save_and_load_until_its_slot_is_reused(tmp_path):
+    from couch.agent.one import Frontier
+    fr = Frontier(cap=4)
+    e, x = torch.eye(8), np.zeros((1, 15, 20, 64), np.int8)
+    j = fr.pin(e[0], x[0], 9.0, 0, 1, w=1.0, mile=21, place=6, won=True)
+    k = fr.pin(e[1], x[0], 9.0, 0, 2, w=1.0, mile=21, place=6)
+    fr.save(tmp_path / "f.npz")
+    g = Frontier(cap=4)
+    g.load(tmp_path / "f.npz")
+    assert g.won[j] and not g.won[k] and g.mile[j] == 21
+    g.forget(j)
+    assert not g.won[j]
 
 
 def test_a_body_ahead_chooses_only_among_the_spots_it_is_given():

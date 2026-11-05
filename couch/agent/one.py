@@ -903,6 +903,7 @@ class Frontier:
         self.star, self.lay, self.pl = np.zeros(cap, np.int16), np.zeros(cap, np.int16), np.full(cap, -1, np.int16)
         self.mile = np.full(cap, -1, np.int32)
         self.yld, self.tgw = np.zeros(cap, np.float32), np.zeros(cap, np.float32)
+        self.won = np.zeros(cap, bool)
         self.visits, self.tries, self.hits, self.born, self.ntry = (np.zeros(cap, np.int64) for _ in range(5))
         self.n, self.delta, self.wide, self.fine, self.e, self.ready = 0, 0.9, 0.8, 0.95, None, False
         self.att, self.kinds, self.moves, self.pmoves, self.mplaces = {}, {}, {}, {}, []
@@ -956,7 +957,7 @@ class Frontier:
         for c in self.kinds.pop(j, set()):
             self.att.pop((j, c), None)
         self.moves.pop(j, None)
-        self.mile[j], self.pl[j], self.yld[j], self.ntry[j], self.rt[j], self.tgw[j] = -1, -1, 0.0, 0, -np.inf, 0.0
+        self.mile[j], self.pl[j], self.yld[j], self.ntry[j], self.rt[j], self.tgw[j], self.won[j] = -1, -1, 0.0, 0, -np.inf, 0.0, False
 
     def record(self, j, c, body, r0, r1, o, born, cap=256):
         if j < 0 or j >= self.n or int(self.born[j]) != int(born):
@@ -1033,7 +1034,7 @@ class Frontier:
         return int(np.argmin(s))
 
     @torch.no_grad()
-    def pin(self, e, x, prog, star, t, layer=0, place=-1, w=1.0, mile=-1):
+    def pin(self, e, x, prog, star, t, layer=0, place=-1, w=1.0, mile=-1, won=False):
         if self.e is None or self.e.shape[1] != e.shape[-1]:
             self.e = torch.zeros(self.cap, e.shape[-1], device=e.device)
         e = e.reshape(-1).float()
@@ -1054,6 +1055,7 @@ class Frontier:
         if place is not None and int(place) >= 0:
             self.pl[j] = int(place)
         self.tgw[j], self.mile[j] = max(float(self.tgw[j]), float(w)), int(mile)
+        self.won[j] = self.won[j] or bool(won)
         return int(j)
 
     def tried(self, g):
@@ -1131,14 +1133,14 @@ class Frontier:
         far = -10 ** 12
         att = [[j, c, a[0], [(r[0], far, far, v) for r, v in zip(a[1], self.outcomes(ring, j, c))] if ring is not None else [(r[0], far, far, r[3]) for r in a[1]]]
                for (j, c), a in self.att.items()]
-        np.savez(path, x=self.x[:n], prog=self.prog[:n], rt=self.rt[:n], star=self.star[:n], lay=self.lay[:n], pl=self.pl[:n], mile=self.mile[:n], yld=self.yld[:n], tgw=self.tgw[:n], visits=self.visits[:n],
+        np.savez(path, x=self.x[:n], prog=self.prog[:n], rt=self.rt[:n], star=self.star[:n], lay=self.lay[:n], pl=self.pl[:n], mile=self.mile[:n], yld=self.yld[:n], tgw=self.tgw[:n], won=self.won[:n], visits=self.visits[:n],
                  tries=self.tries[:n], hits=self.hits[:n], born=self.born[:n], ntry=self.ntry[:n], delta=self.delta, wide=self.wide, fine=self.fine, att=json.dumps(att),
                  moves=json.dumps({str(j): m for j, m in self.moves.items()}), pmoves=json.dumps({str(p): m for p, m in self.pmoves.items()}), mplaces=json.dumps([int(p) for p in self.mplaces]))
 
     def load(self, path):
         with np.load(path) as z:
             n = min(len(z["prog"]), self.cap)
-            for k in ("x", "prog", "rt", "star", "lay", "pl", "mile", "yld", "tgw", "visits", "tries", "hits", "born", "ntry"):
+            for k in ("x", "prog", "rt", "star", "lay", "pl", "mile", "yld", "tgw", "won", "visits", "tries", "hits", "born", "ntry"):
                 if k in z.files:
                     getattr(self, k)[:n] = z[k][:n]
             if "tgw" not in z.files:

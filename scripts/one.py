@@ -1164,7 +1164,7 @@ class Thinker:
                     self.stats["vaulted" if ladder else "kept"] = self.stats.get("vaulted" if ladder else "kept", 0) + int(keep(store, ring, r_ - 300, r_ + 120, i) > 0)
                 if ladder:
                     dm = self.step_done(i, life, c, ans)
-                    self.pins_out.append((i, r_ + 3, dm if dm >= 0 else c["mile"]))
+                    self.pins_out.append((i, r_ + 3, dm if dm >= 0 else c["mile"], -1))
                     if c.get("sheet") is not None:
                         (self.run / "judge_sheets" / f"{c.get('key')}_done.jpg").write_bytes(c["sheet"].tobytes())
                 self.stats["check_done" if ladder else "check_other"] = self.stats.get("check_done" if ladder else "check_other", 0) + 1
@@ -2062,6 +2062,12 @@ def play(a):
                         if learn:
                             hit = np.arange(tick + off - 2, tick + off + 4)
                             ring.ev[hit[(hit >= ring.lo()) & (hit < ring.t)] % ring.c, int(i)] = 2
+                        if thinker is not None:
+                            m0 = int(thinker.body_miles()[i])
+                            chain = [m0] + thinker.after(m0, int(counters.star_ref[i]) - 1, 99) if m0 >= 0 else []
+                            if chain:
+                                po = thinker.place_order(chain[-1])[:1]
+                                thinker.pins_out.append((int(i), int(tick + off - 10), int(chain[-1]), int(po[0]) if po else -1))
                         t_star = t_star or time.time()
                         jsonl(run / "events.jsonl", {"kind": "star", "tick": int(t), "body": int(i), "at": int(tick), "held": int(counters.star_ref[i])})
                         end(int(i), "star")
@@ -2196,11 +2202,11 @@ def play(a):
                 n_still[i] = 0
                 g = -1
                 if mode[i] and aheads[i] and front.n:
-                    on_, tg_, mm_, pl_ = front.lay[:front.n] == lay_now[i], front.tgw[:front.n] > 0, front.mile[:front.n], front.pl[:front.n]
+                    on_, tg_, mm_, pl_, won_ = front.lay[:front.n] == lay_now[i], front.tgw[:front.n] > 0, front.mile[:front.n], front.pl[:front.n], front.won[:front.n]
                     for m_ in dict.fromkeys((int(cmv[i]), int(cdv[i]))):
                         p1 = thinker.place_order(m_)[:1] if m_ >= 0 else []
                         at_ = np.isin(pl_, p1) if p1 else np.zeros(front.n, bool)
-                        for mask in (on_ & tg_ & (mm_ == m_) & at_, on_ & at_, on_ & tg_ & (mm_ == m_)):
+                        for mask in (on_ & won_ & (mm_ == m_), on_ & tg_ & (mm_ == m_) & at_, on_ & at_, on_ & tg_ & (mm_ == m_)):
                             if m_ >= 0 and g < 0:
                                 g = front.choose_in(rng, w_, mask)
                     acc["bm_goals"] += int(g >= 0)
@@ -2409,7 +2415,7 @@ def play(a):
                     if js and int(lives.lid[i]) == life_ and (goal[i] < 0 or int(front.mile[goal[i]]) != m_):
                         repick[i] = True
                 while thinker.pins_out and front.ready:
-                    i, r_, m_ = thinker.pins_out.pop(0)
+                    i, r_, m_, plc_ = thinker.pins_out.pop(0)
                     if not ring.lo() <= r_ < ring.t:
                         continue
                     rs = r_ % ring.c
@@ -2418,7 +2424,7 @@ def play(a):
                         ee = norm(net.gemb(torch.as_tensor(xs[None], device=dev)).float(), dim=-1)
                     rt_ = float(ring.rt[rs, i])
                     j = front.pin(ee[0], xs, max(rt_ / 5.0 if np.isfinite(rt_) else 0.0, (fpay.level() or 0.0) + 0.5), int(round(float(ring.sc[rs, i, 5]) * 120)), t, layer=layer(i),
-                                  place=int(ring.pl[rs, i]), w=1.0, mile=m_)
+                                  place=plc_ if plc_ >= 0 else int(ring.pl[rs, i]), w=1.0, mile=m_, won=True)
                     codes = thinker.codes(m_)
                     if codes:
                         front.advise(j, codes, mile=m_)
