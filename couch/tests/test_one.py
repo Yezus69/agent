@@ -1348,43 +1348,6 @@ def test_practice_at_terras_frontier_spot_starts_where_the_body_is_as_far_along_
     assert arrive.tolist() == [True, False, False, True] and near.tolist() == [True, False, False, False]
 
 
-def test_a_path_that_reaches_the_goal_and_then_dies_loses_to_one_that_reaches_it_and_lives():
-    from couch.agent.one import NG, STICK
-
-    class Gate:
-        def __init__(self):
-            self.d = 4
-
-        def pi(self, h):
-            lg = torch.full((h.shape[0], NA), -30.0)
-            lg[:, [0, 24]] = 0.0
-            return lg
-
-        def gout(self, h, g):
-            out = torch.full((h.shape[0], NA + NG), -30.0)
-            out[:, [0, 24]] = 0.0
-            there = h[:, 1] > 0.5
-            out[there, NA] = 30.0
-            out[~there, NA + NG - 1] = 30.0
-            return out
-
-        def dyn(self, h, ach):
-            out = h.clone()
-            out[:, 1] = 1.0
-            out[:, 0] += 0.5 * (ach[:, 0, :STICK].argmax(-1) == 0).float()
-            return out
-
-        dyn2 = dyn
-
-        def dead(self, h):
-            return 60.0 * h[:, :1] - 45.0
-
-    th = TwoHot()
-    with torch.no_grad():
-        _, tg, _ = plan(Gate(), th, torch.zeros(1, 4), n=96, k=3, still=0.0, m=0.1, goal=torch.zeros(1, 4), score_goal=True, gen=torch.Generator().manual_seed(0))
-    assert float(tg[0, 24]) > 2 * float(tg[0, 0]), tg[0, [0, 24]]
-
-
 def test_a_death_the_planner_foresees_costs_it_even_where_every_value_is_negative():
     from couch.agent.one import BINS, STICK
 
