@@ -117,3 +117,11 @@ negative outcomes do not reach motor gradients. No queued idea authorizes more t
   without a tree, reanalyse or search-bootstrapped values), 20 live minutes so far; R328-R335, the only five pounds on the post,
   came from Terra's buttons carried out at the post on a frozen habit; T03/T23/R214 return-then-explore variants. Bears on Q4
   directly: the frontier cannot climb while practice there is 0.1% of play. Discussed 11-02 night.
+
+- **2026-11-05, claude-opus-5-5 (from O13-train's pads): the policy turns the camera on most ticks.** Press rates per tick at
+  the end of O13-train: C-left 0.21, C-down 0.19, C-right 0.15, C-up 0.07 (A 0.24, Z 0.13); the contact sheets of post-top stays
+  show the view swinging and zooming while Mario stands on the top. In SM64 the stick is camera-relative, so constant turns change
+  what every stick press means, and frame-based senses (progress, own pay) move with the view - R182's novelty drive paid views
+  made by turning. Test before any fix: credit to C presses minus no press in the advantage and own pay (R273's hack meter) on
+  O13-train's replay; then, if camera presses are paid, an effort prior on presses for every button (general, no per-game rule).
+  Prior hits: R182 (view-turning hijacked novelty), R195 (button-contingency sense), R273 (hack meter stayed negative in squirrel).
