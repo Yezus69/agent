@@ -11,7 +11,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import one as drv
-from couch.agent.one import STICK, fetch
+from couch.agent.one import SIL, STICK, fetch
 from ladder import POST
 from landings import telemetry
 
@@ -96,7 +96,7 @@ def policy(run, S, nets, dev):
     out, P = {"episodes": len(eps)}, 128
     for path in nets:
         net, _ = drv.load_net(path, dev)
-        pz, air, hs, bd = [], [], [], []
+        pz, air, hs, bd, imit = [], [], [], [], []
         for i in range(0, len(eps), 16):
             ch = eps[i:i + 16]
             L = max(e - s for _, s, e in ch) + 1
@@ -108,13 +108,17 @@ def policy(run, S, nets, dev):
             for j, (b, s, e) in enumerate(ch):
                 for t in range(s, e):
                     pz.append(z[j, P + t - s]); air.append(bool(S["air"][t, b])); hs.append(h[j, P + t - s]); bd.append(b)
-        pz, air, hs, bd = np.array(pz), np.array(air), np.array(hs), np.array(bd)
+                    imit.append(bool((ring.ev[(t + off + 1 + np.arange(SIL)) % ring.c, b] > 1.5).any()))
+        pz, air, hs, bd, im = np.array(pz), np.array(air), np.array(hs), np.array(bd), np.array(imit)
         tr = bd < 24
         mu, sd = hs[tr].mean(0), hs[tr].std(0) + 1e-4
         zs = (hs - mu) / sd
         score = zs[~tr] @ (zs[tr & air].mean(0) - zs[tr & ~air].mean(0))
-        out[str(path)] = {"ticks": int(len(pz)), "p_z_airborne": round(float(pz[air].mean()), 3), "p_z_standing": round(float(pz[~air].mean()), 3),
-                          "p_z_auc_airborne_vs_standing": auc(pz[air], pz[~air]), "trunk_centroid_auc_held_out": auc(score[air[~tr]], score[~air[~tr]])}
+        nt = ~im
+        out[str(path)] = {"ticks": int(len(pz)), "ticks_not_imitated": int(nt.sum()), "p_z_airborne": round(float(pz[air].mean()), 3), "p_z_standing": round(float(pz[~air].mean()), 3),
+                          "p_z_auc_airborne_vs_standing": auc(pz[air], pz[~air]), "p_z_auc_not_imitated": auc(pz[air & nt], pz[~air & nt]),
+                          "p_z_standing_not_imitated": round(float(pz[~air & nt].mean()), 3), "p_z_airborne_not_imitated": round(float(pz[air & nt].mean()), 3),
+                          "trunk_centroid_auc_held_out": auc(score[air[~tr]], score[~air[~tr]])}
     return out
 
 
