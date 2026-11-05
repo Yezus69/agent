@@ -158,7 +158,8 @@ def prefetcher(rings, weights, seed, B, T, bodies, dev, depth=3):
 def weights_for(a):
     return {"rec": 1.0, "cons": a.cons_w, "dec": 0.25, "v": 1.0, "rew": 1.0, "dead": 1.0, "pain": 1.0, "prog": getattr(a, "prog_w", 1.0), "imag": 0.25, "awr": getattr(a, "awr", 1.0),
             "kl": a.kl, "kr": getattr(a, "kr", 0.5), "sig": getattr(a, "sig", 0.5), "beta": getattr(a, "beta", 1.0), "goal": 1.0, "gpi": 1.0, "place": 0.5, "inv": 0.5,
-            "sil": getattr(a, "sil", 1.0), "sil_other": getattr(a, "sil_other", 0.1), "step": getattr(a, "step_w", 0.0), "estart": float(getattr(a, "event_starts", 0))}
+            "sil": getattr(a, "sil", 1.0), "sil_other": getattr(a, "sil_other", 0.1), "step": getattr(a, "step_w", 0.0), "estart": float(getattr(a, "event_starts", 0)),
+            "sil_trunk": getattr(a, "sil_trunk", 0.0), "inv_trunk": getattr(a, "inv_trunk", 0.0)}
 
 
 def finite_step(net, opt, loss, clip=10.0):
@@ -2593,6 +2594,8 @@ def play_args(argv):
     ap.add_argument("--front-tau", type=float, default=5.0, help="those windows favour the highest ratings: a moment rated this many points higher on Terra's 0-100 scale is drawn e times as often, so a new best-rated situation is learned within minutes")
     ap.add_argument("--sil", type=float, default=1.0, help="weight of imitating the pads pressed in the 3 s before each step Terra verified, averaged over those rows alone")
     ap.add_argument("--sil-other", type=float, default=0.1, help="weight of imitating the pads before a verified step toward another star, relative to the current star's steps")
+    ap.add_argument("--sil-trunk", type=float, default=0.0, help="scale of the self-imitation gradient that also reaches the shared trunk, so the state learns what separates a successful press from a look-alike one (0: the policy head alone)")
+    ap.add_argument("--inv-trunk", type=float, default=0.0, help="scale of the inverse-dynamics gradient taken from the trunk state at the chunk's start instead of the frame encoder, so the state must hold the body's condition that decides what a press does (0: frame encoder)")
     ap.add_argument("--step-w", type=float, default=1.0, help="weight of ranking the progress sense by verified steps: within a life, moments after a step rank above those before it, and the last seconds before a step rise")
     ap.add_argument("--event-starts", type=int, default=1, help="half of the imagined roll-outs in a window with an event start in the 3 s before it")
     ap.add_argument("--bs", type=int, default=16)

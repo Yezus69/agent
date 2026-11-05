@@ -547,6 +547,10 @@ def ahead(x, k):
     return c[..., k + 1:] - c[..., 1:-k]
 
 
+def grad_scale(z, g):
+    return z.detach() + g * (z - z.detach())
+
+
 def advantage(th, vl, G, par):
     return G - th.mean(vl[torch.arange(len(par), device=vl.device), :, 1 - par])
 
@@ -706,7 +710,9 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
     ti = torch.randint(P, T - CHUNK, (B, NI), device=dev, generator=gen)
     bix = torch.arange(B, device=dev)[:, None].expand(B, NI)
     ok = (bt["lit"][bix, ti] & bt["lit"][bix, ti + CHUNK]).float().reshape(-1)
-    e0, e1 = net.gemb(x[bix, ti]), net.gemb(x[bix, ti + CHUNK])
+    gi = w.get("inv_trunk", 0.0)
+    e0 = grad_scale(h[bix, ti].reshape(B * NI, -1), gi) if gi > 0 else net.gemb(x[bix, ti])
+    e1 = net.gemb(x[bix, ti + CHUNK])
     lo_ = net.inv(torch.cat([e0, e1], -1)).float().view(B * NI, CHUNK, NA)
     pads = torch.stack([act[bix, ti + j] for j in range(CHUNK)], 2).reshape(B * NI, CHUNK, -1)
     ce = F.cross_entropy(lo_[..., :STICK].reshape(-1, STICK), pads[..., 0].long().reshape(-1), reduction="none").view(B * NI, CHUNK).mean(-1)
@@ -726,7 +732,9 @@ def train_loss(net, th, bt, P, w, S=16, KD=10, rec_frac=0.125, pi_on=True, gen=N
         side = (ahead(((evl > 0.5) & (evl < 1.5)).float(), SIL)[:, P:] > 0).float() * fresh * (1 - main)
         n_sil = main.sum() + side.sum()
         if int(n_sil):
-            l_sil = -((main + w.get("sil_other", 0.1) * side) * lp).sum() / n_sil
+            gs = w.get("sil_trunk", 0.0)
+            lps = logp(net.pi(grad_scale(hm, gs)).float(), act[:, P:]) if gs > 0 else lp
+            l_sil = -((main + w.get("sil_other", 0.1) * side) * lps).sum() / n_sil
         st["sil_rows"], st["sil_other_rows"] = float(main.sum()), float(side.sum())
     kw = bt["kw"][:, P:T].float() if "kw" in bt else torch.ones_like(fresh)
     has_pp = (pp[:, P:].float().sum(-1) > 0.5).float() * fresh * kw
