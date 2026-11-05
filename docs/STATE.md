@@ -1,10 +1,14 @@
-# State (core, 2026-11-04 20:15): R398 - the first release Terra confirmed, then a lost restart; v11.1 built (each body follows its own step of Terra's plan, the policy's own move at the spot, a 1.0 price on imagined deaths, no proven move); O10-trace18 (40 min trace) running, then 2-hour cards chained toward 10 hours
+# State (core, 2026-11-04 21:00): R399 - v11.1 doubled the pound rate (6.8 per 30 min against 3); O11-1 (v11.6, first of six chained 2-hour cards toward 10 hours) running since 20:54, read about 22:55
 
 - **Distance to the bar:** 0 of 120 stars, one step short of the first. Two releases of the Chain Chomp so far (R397 body 8,
   R398 body 4); neither body reached the star (closest 492 u). Q4 [B1] closes 11-06. Codex weekly meter 32% used,
   about 2.7 points per running hour.
-- **Running:** O10-trace18 (v11.1, 40 live minutes from O10-trace17's state), launched 20:11, read about 21:05. Then O11-1..6:
-  2-hour instrument cards chained from each other's state toward 10 hours of learning (charter: instrument cards <= 2 h).
+- **Running:** O11-1 (v11.6, 105 live minutes from O10-trace18's state), launched 20:54, read about 22:55. Then O11-2..6:
+  2-hour instrument cards chained from each other's state toward 10 hours (charter: instrument cards <= 2 h); each read and
+  recorded before the next; v11.7 (event-lifted checks) waits for O11-2.
+- **R399 (O10-trace18, v11.1):** 9 pounds in 40 min, one two-pound life; within-300-u course time 4.5-5.3% (R398 3.2-4.0%),
+  grounds 0.18-0.22 (0.26-0.35); deaths unchanged; the per-body ladder never acted (bodies die about 25 s after a first
+  pound, confirmation takes 20-40 s); the star's first picks were by the post (fixed v11.3/v11.5); own move 0 pays in 839.
 - **Odds of a star by 08:00 as built: about 40-50%** (basis: about 1 release an hour; P(star | release) unmeasured - both
   releases failed for reasons v10.4/v11 remove; the pound rate fell within R398 because of the proven-move defect). Not
   above 50% until a release ends at the star or the pound rate doubles. Several stars: most likely the same star by
