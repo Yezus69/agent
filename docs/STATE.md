@@ -52,9 +52,11 @@ success landed in Terra-dependent places and in memorised moments, not in the ag
 - **Its state barely holds the change:** a linear probe reads the post's state at AUC 0.74 from the final network's state, 0.70
   from the start's, 0.78 from the raw DINOv3 tokens (R408) - the trunk never had to encode it.
 - **The frozen read's practice was blind:** with learning off no reward is written, so practice chose moves by prior alone (R407).
-- **Fix being built (v12):** steps Terra verifies train the agent's own progress sense (after a step > before, within the life;
-  the last seconds before a step rise), half the world model's imagined roll-outs start just before steps and events, frozen play
-  keeps its own pay, and LLM calls per body-hour are logged (H7).
+- **v12 (e28479f1, 119 tests):** steps Terra verifies rank the agent's own progress sense (within 6 s, after > before in the life;
+  the last 10 s before a step rise), half the imagined roll-outs start in the 3 s before an event, frozen play writes its own pay,
+  LLM calls per body-hour logged; one_surgery.py reads the progress rise across steps (night: start -0.13, final +0.78 in sample).
+- **Running (10:00):** O13-refit - the live learner continues O11-6's network on the night's stored play for 40 min, v12 vs control
+  (same data, weights, seed; no game, no Codex). Then O13-frozen: v12 vs control vs final, frozen, no LLM, real time, new saves.
 
 ## Last night's chain (O11-1..O11-6, instrument cards, Terra in the loop)
 
@@ -69,7 +71,7 @@ success landed in Terra-dependent places and in memorised moments, not in the ag
 
 - one.py --frozen 1 --rt 1 (real-time frozen reads, latency logged), scripts/frozen_read.py (stage per life), scripts/ceiling.py
   (state probes). Late pads come from the planner (one ~11-ms call per mode group, all plans on the same tick).
-- Running: nothing. Learned state: runs/lab/O11-6/20261105-060124/learn; start-of-night net runs/lab/O10-trace18/20261104-201145.
+- Learned state: runs/lab/O11-6/20261105-060124/learn; start-of-night net runs/lab/O10-trace18/20261104-201145.
 
 ## The owner's direction (11-05)
 
