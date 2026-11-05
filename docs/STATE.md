@@ -1,4 +1,4 @@
-# State (core, 2026-11-05 09:45): frozen weights alone take the star rarely (R407: 2 in 158 body-h, no LLM), but 10 hours of training did not make them better at it - the agent does not learn from its own successes; that is the problem now
+# State (core, 2026-11-05 10:05): frozen weights alone take the star rarely (R407: 2 in 158 body-h, no LLM); the night did not make them better because credit never reached the agent's own progress sense or imagination (R408); building v12
 
 ## Where the system stands (the truth, with sources)
 
@@ -38,12 +38,25 @@ start = O10-trace18 (20:52, before the night). About 52 game body-h each. Teleme
   did not raise the star rate measurably, and the night's learning did not raise the frozen rate of any step at the post.
 - R406 (O12-trace): the frozen real-time path (one.py --frozen 1 --rt 1) runs 96 games at once; late pads 0.4-1.5% a minute.
 
-## The core problem now: the agent does not get better from its own successes
+## The core problem: the agent does not get better from its own successes (diagnosed 11-05, R408)
 
-About 214 pounds, 17 releases and 4 star touches in last night's own play did not make the weights pound, release or touch the
-star more often. A learner that works would. Being found now (offline, no game time, no Codex): which part fails to learn - the
-policy, the advice head, the value and progress senses, the world model or the practice-move search - by giving the three
-networks the same post-top moments from the night's replay and reading what each one would do and expects.
+About 214 pounds, 17 releases and 4 star touches in last night's play did not make the frozen weights pound, release or touch the
+star more often. Offline reads of the three networks on the same post-top moments of O11-6's replay show why - credit for a
+success landed in Terra-dependent places and in memorised moments, not in the agent's own sense of progress:
+- **What was learned:** the advice head names "jump then pound" on the post top in 100% of moments (all three networks); the
+  final reward head predicts the pay of the night's exact pound pads (1.26 vs 0.53 standing), in sample only; imitation raised the
+  exact pads before Terra-verified steps by 2.5 nats (surgery).
+- **Its own reward is blind to the step:** the progress sense reads 8.8 on an unsunk post top and 8.75 on a sunk one, +0.08 after a
+  real pound (it learns Terra's frame ratings, which barely change). Goals, own pay and practice outcomes all use it, so nothing
+  but Terra's checks (3 points, only while Terra watched) ever paid a pound.
+- **Its imagination cannot see the pound:** from a post-top moment, imagined "jump then pound" and "stand" score within 0.003-0.037;
+  no head separates a sunk post from an unsunk one (AUC 0.41-0.54).
+- **Its state barely holds the change:** a linear probe reads the post's state at AUC 0.74 from the final network's state, 0.70
+  from the start's, 0.78 from the raw DINOv3 tokens (R408) - the trunk never had to encode it.
+- **The frozen read's practice was blind:** with learning off no reward is written, so practice chose moves by prior alone (R407).
+- **Fix being built (v12):** steps Terra verifies train the agent's own progress sense (after a step > before, within the life;
+  the last seconds before a step rise), half the world model's imagined roll-outs start just before steps and events, frozen play
+  keeps its own pay, and LLM calls per body-hour are logged (H7).
 
 ## Last night's chain (O11-1..O11-6, instrument cards, Terra in the loop)
 
