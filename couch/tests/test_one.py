@@ -1958,6 +1958,44 @@ def test_terra_looks_again_at_a_body_that_completed_a_step_and_its_answer_sets_g
     assert len(asked) == 2 and not th.goals_now and th.stats["live_answered"] == 2
 
 
+def test_a_later_milestones_pick_shows_terra_only_frames_at_its_place_when_there_are_enough(tmp_path):
+    from concurrent.futures import Future
+    one, ring, th = ladder_thinker(tmp_path, n=3)
+    shown = []
+
+    class S2:
+        def ask(self, text, imgs, schema=None, key=None, scale=1):
+            f = Future()
+            f.set_result({"best": [1]} if str(key).startswith("g") else {"steps": []})
+            if str(key).startswith("g"):
+                shown.append(text)
+            return f
+
+    th.s2 = S2()
+    th.a.goal_every, th.a.goal_min, th.a.goal_k, th.a.goal_pool = 0.0, 1, 24, 96
+    th.mile_text[0], th.cur_mile = ("S", "Hit it", "it sinks"), 0
+    frames = np.zeros((3, 48, 64, 3), np.uint8)
+    for t in range(0, 60):
+        th.tick(t, frames, place=np.array([6, 6, 1]), phi=np.array([3.0, 3.0, 9.0]))
+    again, take = th.upcoming()
+    th.mplace[take] = [6, 1]
+    th.cands = [{"body": 2, "life": 0, "tick": 3, "row": 3, "v": 90.0, "mile": take, "jpg": th.jpg[3][2].result()},
+                {"body": 2, "life": 0, "tick": 6, "row": 6, "v": 40.0, "mile": 0, "jpg": th.jpg[6][2].result()}]
+    th.tour_t = {0: 1e12, again: 1e12}
+    th.last_tour = 0
+    th.tournament()
+    assert th.tour["mile"] == take and sorted(c["body"] for c in th.tour["pick"]) == [0, 1]
+    th.places = one.Places(tmp_path)
+    th.places.canon = [f"p{j}" for j in range(8)]
+    look = lambda plc: th.live_answer({"body": 0, "life": 0, "ticks": list(range(0, 60, 3)), "row_off": 0, "mile": take, "done": 0, "held": 0, "key": "l0"},
+                                      {"frames": [{"n": 1, "place": "x", "progress": 50.0}], "buttons": [], "events": [], "star": "A", "milestone": "Take it", "at": [],
+                                       "still": False, "place": plc})
+    look(1)
+    assert th.mplace[take] == [6, 1]
+    look(3)
+    assert th.mplace[take] == [6, 1, 3] and th.place_order(take)[0] == 6
+
+
 def test_each_life_offers_terra_its_frame_where_the_place_sense_is_surest_of_the_place(tmp_path):
     one, ring, th = ladder_thinker(tmp_path, n=2)
     frames = np.zeros((2, 48, 64, 3), np.uint8)

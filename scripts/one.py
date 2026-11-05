@@ -902,7 +902,11 @@ class Thinker:
         need_l = min(need, 2)
         mine_bm = {int(self.bm[i]) for i in np.flatnonzero(self.aheads()) if self.bm[i] >= 0}
         own = lambda q: [c for c in self.cands if c["mile"] == q]
-        pools = {q: own(q) + self.at_place(q) for q in dict.fromkeys(sorted(mine_bm) + self.upcoming()) if q in self.mile_text}
+        pools = {}
+        for q in dict.fromkeys(sorted(mine_bm) + self.upcoming()):
+            if q in self.mile_text:
+                at = self.at_place(q)
+                pools[q] = at if len(at) >= 2 else own(q) + at
         cnt = collections.Counter(c["mile"] for c in self.cands if c["mile"] in self.mile_text)
         ok = [q for q, k in cnt.items() if k >= need and q not in later]
         lvl = lambda q: float(np.median([c["v"] for c in self.cands if c["mile"] == q]))
@@ -1360,7 +1364,7 @@ class Thinker:
             self.mile_codes[filed] = (self.mile_codes.get(filed, []) + [codes])[-16:]
         plc = ans.get("place")
         if isinstance(plc, int) and self.places is not None and 0 <= plc < len(self.places.canon):
-            self.mplace[filed] = list(dict.fromkeys([plc] + self.mplace.get(filed, [])))[:3]
+            self.mplace[filed] = list(dict.fromkeys(self.mplace.get(filed, []) + [plc]))[:3]
         at = sorted({int(x) for x in ans.get("at") or [] if isinstance(x, (int, float)) and 1 <= int(x) <= len(kk)})[:4]
         kp = int(np.argmax(smooth3([v for _, v in ks])))
         picks = {int(kk[x - 1]): got.get(x, float(ks[kp][1])) for x in at}
