@@ -1,4 +1,4 @@
-# State (core, 2026-11-05 04:45): THREE STARS - body 9 (O11-3, R402), body 12 (O11-4, R403), body 20 (O11-5, about 04:40, through the full chain: confirmed release, goals for the star, wander tries); O11-5 runs to about 06:00, read about 06:15
+# State (core, 2026-11-05 06:05): THREE STARS in the 10-hour chain (R402 body 9, R403 body 12, R404 body 20); O11-6 (50 min, closing the window) running since 06:01, read about 07:05
 
 - **Distance to the bar:** 1 of 120 stars - 'Behind Chain Chomp's Gate', taken three times by different bodies (each its own save):
   body 9 in O11-3 at 01:13 (R402), body 12 in O11-4 at about 02:47 (R403), body 20 in O11-5 at about 04:40.
@@ -16,7 +16,9 @@
   never moved on to the star and three ended in restarts 546-1,025 u from it.
 - **R403 (O11-4, v11.15, PP):** the second star (body 12, own save, never moved on), 50 pounds (7.1 per 30 min), 4 releases,
   the other three released bodies 124-370 u from the star then died; falsified on Codex (8 points against 6).
-- **Running:** O11-5 (v11.16, checks 20/min, 105 live minutes from O11-4's state), launched 04:12, read about 06:15. Then O11-6:
+- **R404 (O11-5, v11.16, PP):** the third star (body 20, the full chain; its touch left the first won spot for collecting the
+  star); 40 pounds, 2 releases; falsified on Codex (7 points against 6, with checks at 20 a minute).
+- **Running:** O11-6 (v11.16, 50 live minutes from O11-5's state), launched 06:01, read about 07:05; then the morning report.
   2-hour instrument cards chained from each other's state toward 10 hours (charter: instrument cards <= 2 h); each read and
   recorded before the next; v11.7 (event-lifted checks) waits for O11-2.
 - **R399 (O10-trace18, v11.1):** 9 pounds in 40 min, one two-pound life; within-300-u course time 4.5-5.3% (R398 3.2-4.0%),
