@@ -31,7 +31,7 @@ NTASK = 160
 NMEM = 256
 HAZ = 60
 SIL = 30
-NEW = ("goal.", "gn.", "adv.", "ev.", "dyn.", "dyn2.", "inv.", "place.", "task.", "mem_ih.", "mem_hh.", "mem_out.")
+NEW = ("goal.", "gn.", "adv.", "ev.", "dyn.", "dyn2.", "inv.", "place.", "task.", "mem.", "mem_out.")
 SIZES = {"S": dict(d=384, layers=6, heads=6, dyn=1024), "M": dict(d=768, layers=12, heads=12, dyn=2048), "L": dict(d=1024, layers=16, heads=16, dyn=3072)}
 
 
@@ -189,7 +189,7 @@ class Net(nn.Module):
         mlp = lambda o, w=512: nn.Sequential(nn.Linear(d, w), nn.GELU(), nn.Linear(w, o))
         self.pi, self.v, self.rew, self.dead, self.pain, self.prog, self.sense = mlp(NA), mlp(2 * BINS), mlp(BINS), mlp(1), mlp(1), mlp(1), mlp(NSC)
         self.adv, self.ev, self.place, self.task = mlp(NMOVE), mlp(1), mlp(NPLACE), mlp(NTASK)
-        self.mem_ih, self.mem_hh, self.mem_out = nn.Linear(d, 3 * NMEM), nn.Linear(NMEM, 3 * NMEM), nn.Linear(NMEM, d)
+        self.mem, self.mem_out = nn.GRU(d, NMEM, batch_first=True), nn.Linear(NMEM, d)
         nn.init.zeros_(self.mem_out.weight)
         nn.init.zeros_(self.mem_out.bias)
         self.inv = nn.Sequential(nn.Linear(2 * d, 512), nn.GELU(), nn.Linear(512, CHUNK * NA))
@@ -561,9 +561,11 @@ def live(m):
 
 
 def mem_cell(net, h, m):
-    gi, gh = net.mem_ih(h).float(), net.mem_hh(m.to(h.dtype)).float()
-    r, z = torch.sigmoid(gi[..., :NMEM] + gh[..., :NMEM]), torch.sigmoid(gi[..., NMEM:2 * NMEM] + gh[..., NMEM:2 * NMEM])
-    return (1 - z) * torch.tanh(gi[..., 2 * NMEM:] + r * gh[..., 2 * NMEM:]) + z * m.float()
+    g = net.mem
+    with torch.autocast(h.device.type, enabled=False):
+        gi, gh = F.linear(h.float(), g.weight_ih_l0, g.bias_ih_l0), F.linear(m.float(), g.weight_hh_l0, g.bias_hh_l0)
+        r, z = torch.sigmoid(gi[..., :NMEM] + gh[..., :NMEM]), torch.sigmoid(gi[..., NMEM:2 * NMEM] + gh[..., NMEM:2 * NMEM])
+        return (1 - z) * torch.tanh(gi[..., 2 * NMEM:] + r * gh[..., 2 * NMEM:]) + z * m.float()
 
 
 def mem_tick(net, h, m):
@@ -571,11 +573,10 @@ def mem_tick(net, h, m):
 
 
 def with_mem(net, h, m0):
-    m, out = m0.float(), []
-    for t in range(h.shape[1]):
-        o, m = mem_tick(net, h[:, t], m)
-        out.append(o)
-    return torch.stack(out, 1)
+    with torch.autocast(h.device.type, enabled=False):
+        seq = net.mem(h.float(), m0.float()[None].contiguous())[0]
+    prev = torch.cat([m0.float()[:, None], seq[:, :-1]], 1)
+    return h + net.mem_out(prev.to(h.dtype)).to(h.dtype)
 
 
 def state(net, bt, T):
