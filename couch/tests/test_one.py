@@ -1757,3 +1757,151 @@ def test_frontier_windows_put_the_highest_rated_moments_in_the_trained_part():
     s, b = front_windows(ring, np.random.default_rng(0), 8, 200, 50, rows)
     assert (b == 1).all() and ((300 - s >= 50) & (302 - s < 200)).all()
     assert front_rows(Ring(1200, 2), 0.9) is None
+
+
+def ladder_thinker(tmp_path, n=2, T=400):
+    one, ring, th = check_thinker(tmp_path, n=n, T=T)
+    th.notes[0] = [{"star": "S", "milestones": [{"name": "Reach it", "looks": "near"}, {"name": "Hit it", "looks": "it sinks"}, {"name": "Hit it again", "looks": "it sinks more"},
+                                                {"name": "Take it", "looks": "a star"}]}]
+    th.miles = {("A", "hit it"): 0}
+    return one, ring, th
+
+
+def clip_at(th, i, t):
+    from concurrent.futures import Future
+    f = Future()
+    f.set_result(__import__("cv2").imencode(".jpg", np.zeros((24, 32, 3), np.uint8))[1])
+    th.clipbuf[i].clear()
+    th.clipbuf[i].extend((k, int(th.lives.lid[i]), f) for k in range(t - 50, t + 60, 2))
+    th.anchor(i, t, 0, 0.9)
+    th.step(t + 50, 0)
+    return th.cq.pop()
+
+
+def verify(th, i, t, name, c=None):
+    c = c or clip_at(th, i, t)
+    th.verdict(c, {"done": True, "milestone": name, "frame": c["ticks"].index(t + 10) + 1, "what": "it sank"})
+    return c
+
+
+def test_a_verified_step_moves_only_that_body_on_to_the_next_milestone_and_only_for_the_rest_of_its_life(tmp_path):
+    one, ring, th = ladder_thinker(tmp_path)
+    late = clip_at(th, 0, 100)
+    verify(th, 0, 200, "Hit it")
+    again = th.miles[("A", "hit it again")]
+    assert th.aheads().tolist() == [True, False] and th.body_miles().tolist() == [again, 0] and th.moved_on == [0] and th.mile_text[again][1] == "Hit it again"
+    c = verify(th, 0, 300, "Hit it again")
+    take = th.miles[("A", "take it")]
+    assert c["mile"] == again and th.body_miles().tolist() == [take, 0] and int(th.bm_done[0]) == again
+    verify(th, 0, 100, "Hit it", late)
+    assert th.body_miles().tolist() == [take, 0] and int(th.bm_done[0]) == again and th.moved_on == [0, 0] and th.stats["check_done"] == 3
+    th.lives.lid[0] = 7
+    assert th.aheads().tolist() == [False, False] and th.body_miles().tolist() == [0, 0]
+
+
+def test_a_body_ahead_takes_only_spots_of_its_next_milestone_or_its_place_and_otherwise_nothing():
+    from couch.agent.one import Frontier
+    fr = Frontier(cap=16)
+    e, x = torch.eye(8), np.zeros((1, 15, 20, 64), np.int8)
+    for k in range(3):
+        fr.see(e[[k]], x, np.array([float(k) + 5.0]), np.array([0]), k)
+    post = fr.pin(e[6], x[0], 9.0, 0, 11, w=1.0, mile=0)
+    rng = np.random.default_rng(0)
+    w = fr.gains(1.0, np.ones(fr.n))
+    assert fr.pick(rng, w, mile=1, share=1.0, rank=False, allow={1}, strict=True) == -1
+    assert fr.pick(rng, w, mile=1, share=1.0, rank=False, allow={1}) >= 0
+    assert {fr.pick(rng, w, mile=0, share=1.0, rank=False, allow={0}, strict=True) for _ in range(50)} == {post}
+    gate = fr.pin(e[5], x[0], 3.0, 0, 12, w=1.0, mile=1)
+    w = fr.gains(1.0, np.ones(fr.n))
+    assert {fr.pick(rng, w, mile=1, share=1.0, rank=False, allow={1}, strict=True) for _ in range(50)} == {gate}
+    fr.pl[1] = 4
+    assert {fr.pick(rng, w, mile=2, share=1.0, rank=False, allow={2}, places={4}, strict=True) for _ in range(50)} == {1}
+    assert fr.pick(rng, w, mile=2, share=1.0, rank=False, allow={2}, places={9}, strict=True) == -1
+
+
+def test_terras_pick_for_a_later_step_at_the_same_place_gets_its_own_spot_and_leaves_the_earlier_ones_alone():
+    from couch.agent.one import Frontier
+    fr = Frontier(cap=16)
+    e, x = torch.eye(8), np.zeros((1, 15, 20, 64), np.int8)
+    first = fr.pin(e[6], x[0], 9.0, 0, 11, w=1.0, mile=0)
+    second = fr.pin(e[6], x[0], 9.5, 0, 12, w=1.0, mile=1)
+    assert second != first and fr.mile[first] == 0 and fr.mile[second] == 1 and fr.tgw[first] == 1.0
+    assert fr.pin(e[6], x[0], 9.7, 0, 13, w=0.5, mile=1) == second and fr.pin(e[6], x[0], 9.1, 0, 14, w=0.5, mile=0) == first
+    fr.tgw[first] = 0.0
+    assert fr.pin(e[6], x[0], 9.2, 0, 15, w=1.0, mile=2) == first and fr.mile[first] == 2
+
+
+def test_terra_looks_again_at_a_body_that_completed_a_step_and_its_answer_sets_goals_for_its_next_one(tmp_path):
+    from concurrent.futures import Future
+    one, ring, th = ladder_thinker(tmp_path)
+    asked = []
+
+    class S2:
+        def ask(self, text, imgs, schema=None, key=None, scale=1):
+            asked.append((str(key), text))
+            f = Future()
+            f.set_result({"frames": [{"n": j + 1, "place": "by the gate", "progress": 50.0 + (j == 2) * 30.0} for j in range(24)], "buttons": ["A"], "events": [], "star": "A",
+                          "milestone": "Take it", "at": [3], "still": False, "place": 2})
+            return f
+
+    th.places = one.Places(tmp_path)
+    th.places.canon = ["grounds", "stake", "gate"]
+    frames = np.zeros((2, 48, 64, 3), np.uint8)
+    for t in range(0, 390):
+        th.tick(t, frames)
+    verify(th, 0, 100, "Hit it")
+    th.s2 = S2()
+    th.live_step(390, 0)
+    assert [k for k, _ in asked] == ["l0000_b0"] and "\"Hit it\"" in asked[0][1] and "next milestone is \"Hit it again\"" in asked[0][1]
+    assert "as \"at\" - an empty list if none of these frames shows Mario at the place" in asked[0][1]
+    th.live_step(391, 0)
+    take = th.miles[("A", "take it")]
+    assert len(asked) == 1 and th.stats["live_answered"] == 1 and int(th.bm[0]) == take and th.mplace[take] == [2] and th.mile_codes[take] == [[one.move_code([1])]]
+    i, life, rv, m, codes = th.goals_now.pop()
+    rated = np.isfinite(ring.rt[:, 0].astype(np.float32))
+    assert (i, life, m) == (0, 0, take) and rv[0][1] == 80.0 and rated.sum() == 24 and not np.isfinite(ring.rt[:, 1].astype(np.float32)).any()
+    assert any(c["mile"] == take and c["row"] == rv[0][0] for c in th.cands)
+    th.t_live[0] = 0.0
+    th.live_step(392, 0)
+    assert len(asked) == 2
+    th.lives.lid[0] = 3
+    th.live_step(393, 0)
+    assert len(asked) == 2 and not th.goals_now and th.stats["live_answered"] == 2
+
+
+def test_terra_prepares_goals_for_the_milestones_after_the_current_one_from_frames_at_their_places(tmp_path):
+    from concurrent.futures import Future
+    one, ring, th = ladder_thinker(tmp_path)
+    asked = []
+
+    class S2:
+        def ask(self, text, imgs, schema=None, key=None, scale=1):
+            asked.append((str(key), text))
+            f = Future()
+            f.set_result({"best": [1]} if str(key).startswith("g") else {"steps": [{"n": 1, "places": [1]}, {"n": 2, "places": [2, 9]}]})
+            return f
+
+    th.s2, th.places = S2(), one.Places(tmp_path)
+    th.places.canon = ["grounds", "stake", "gate"]
+    th.a.goal_every, th.a.goal_min, th.a.goal_k, th.a.goal_pool = 0.0, 1, 24, 96
+    th.mile_text[0], th.cur_mile = ("S", "Hit it", "it sinks"), 0
+    frames = np.zeros((2, 48, 64, 3), np.uint8)
+    for t in range(0, 300):
+        th.tick(t, frames, place=np.array([2, 1]) if t >= 150 else np.array([0, 0]), phi=np.array([3.0, 8.0]))
+    again, take = th.upcoming()
+    th.plan_places()
+    th.plan_places()
+    assert th.mplace == {again: [1], take: [2]} and "1. Hit it again: it sinks more; 2. Take it: a star" in asked[0][1]
+    reach = th.mile_id("A", "Reach it", 0)
+    th.cands = [{"body": 1, "life": 0, "tick": 3, "row": 3, "v": 40.0, "mile": 0, "jpg": th.jpg[3][1].result()},
+                {"body": 0, "life": 0, "tick": 6, "row": 6, "v": 5.0, "mile": reach, "jpg": th.jpg[6][0].result()}]
+    order = []
+    for _ in range(6):
+        th.tournament()
+        order.append(th.tour["mile"])
+        th.crown()
+    assert order == [0, again, 0, take, 0, reach], order
+    texts = [x for k, x in asked if k.startswith("g")]
+    assert "a later milestone on the way is \"Hit it again\"" in texts[1] and "empty list" in texts[1] and "later milestone" not in texts[0]
+    (m1, won1), (m3, won3) = th.goals_out[1], th.goals_out[3]
+    assert (m1, won1[0][0]) == (again, 1) and (m3, won3[0][0]) == (take, 0) and won3[0][1] >= 150 and won3[0][2] == 15.0

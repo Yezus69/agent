@@ -903,7 +903,7 @@ class Frontier:
     def gains(self, now, reach, floor=0.05):
         return np.asarray(reach, np.float64)[:self.n] * (np.maximum(self.prog[:self.n] - float(now), 0.0) + floor)
 
-    def pick(self, rng, w=None, mile=None, share=0.0, layer=None, places=(), rank=True, allow=None, reach_frac=0.0):
+    def pick(self, rng, w=None, mile=None, share=0.0, layer=None, places=(), rank=True, allow=None, reach_frac=0.0, strict=False):
         if not self.n:
             return -1
         s = self.score(rank) * (1.0 if w is None else np.asarray(w, np.float64)[:self.n])
@@ -922,6 +922,8 @@ class Frontier:
             if mm.any() and s[mm].sum() > 0:
                 p = np.where(mm, s, 0.0)
                 return int(rng.choice(self.n, p=p / p.sum()))
+        if strict:
+            return -1
         s = np.where(on, s, 0.0)
         tot = s.sum()
         p = ((1.0 - self.floor) * s / tot if tot > 0 else np.zeros(self.n)) + self.floor * on / on.sum()
@@ -1015,7 +1017,8 @@ class Frontier:
         j = -1
         if self.n:
             s = self.e[:self.n] @ e
-            s = torch.where(torch.as_tensor(self.lay[:self.n] == int(layer), device=s.device), s, torch.full_like(s, -2.0))
+            other = (self.tgw[:self.n] > 0) & (self.mile[:self.n] >= 0) & (self.mile[:self.n] != int(mile))
+            s = torch.where(torch.as_tensor((self.lay[:self.n] == int(layer)) & ~other, device=s.device), s, torch.full_like(s, -2.0))
             k = int(s.argmax())
             if float(s[k]) >= self.fine:
                 j = k

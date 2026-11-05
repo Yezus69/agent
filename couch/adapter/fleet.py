@@ -84,20 +84,21 @@ class Fleet:
         self.pool.shutdown()
 
 
-def _views(fb, tb, ab, db, wb, n, hw):
+def _views(fb, tb, ab, db, wb, hb, n, hw):
     return (
         np.frombuffer(fb, np.uint8).reshape(n, *hw, 3),
         np.frombuffer(tb, TELEMS[len(tb) // n]),
         np.frombuffer(ab, np.int32).reshape(n, -1),
         np.frombuffer(db, np.bool_),
         np.frombuffer(wb, np.bool_),
+        np.frombuffer(hb, np.bool_),
     )
 
 
 def _work(k, lo, hi, n, run_dir, seed, framebuffer, gpus, exe, prefix, cols, factors, bufs, conn, every=0):
     sm64_process.kill_children_with_parent()
     sm64_process.PORTS = itertools.cycle([20000 + 1000 * ((k + os.getppid()) % 12) + (os.getpid() + j) % 1000 for j in range(1000)])
-    frames, telem, acts, dones, want = _views(*bufs, n, framebuffer[::-1])
+    frames, telem, acts, dones, want, hold = _views(*bufs, n, framebuffer[::-1])
     rng, m = np.random.default_rng([seed, k]), hi - lo
     gpus = tuple(gpus[(lo + j) % len(gpus)] for j in range(len(gpus)))
     full = np.zeros((m, 15), np.int64)
@@ -177,7 +178,7 @@ def _work(k, lo, hi, n, run_dir, seed, framebuffer, gpus, exe, prefix, cols, fac
                 fleet.send(full)
                 emit()
                 since += 1
-                why = "scheduled" if every and since >= every else None
+                why = "scheduled" if every and since >= every and not hold[lo:hi].any() else None
             except (OSError, EOFError, sm64_process.Sm64BridgeError) as error:
                 why = f"failed ({error!r})"
             if why:
@@ -233,8 +234,9 @@ class ShardedFleet:
             mp.RawArray("i", n * len(cols)),
             mp.RawArray("B", n),
             mp.RawArray("B", n),
+            mp.RawArray("B", n),
         )
-        self.frames, self._telem, self._acts, self._dones, self._want = _views(*bufs, n, self.frame_hw)
+        self.frames, self._telem, self._acts, self._dones, self._want, self._hold = _views(*bufs, n, self.frame_hw)
         self.cuts = np.linspace(0, n, shards + 1).astype(int)
         self.conns, self.procs = [], []
         for k, (lo, hi) in enumerate(zip(self.cuts[:-1], self.cuts[1:])):
@@ -272,6 +274,9 @@ class ShardedFleet:
 
     def restart(self, mask):
         self._want[np.asarray(mask, bool)] = True
+
+    def hold(self, mask):
+        self._hold[:] = np.asarray(mask, bool)
 
     def live(self):
         return np.ones(self.n, bool)

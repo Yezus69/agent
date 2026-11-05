@@ -390,6 +390,19 @@ def test_scheduled_restart_relaunches_every_game_in_place_and_keeps_saves(lockst
     assert [s.booted for s in sorted(sims[4:], key=lambda s: s.d)] == data
 
 
+def test_a_held_game_keeps_playing_past_its_scheduled_restart_until_the_agent_lets_go(lockstep):
+    make, sims = lockstep
+    fleet = make(shards=2, restart_every=3)
+    action = np.zeros((2, len(fleet.factors)), np.int32)
+    action[:, 0] = 12
+    flags = []
+    for k in range(8):
+        fleet.hold(np.array([k < 5, False]))
+        fleet.step(action)
+        flags.append(fleet.dones().tolist())
+    assert flags == [[True, True], [False, False], [False, True], [False, False], [False, False], [True, True], [False, False], [False, False]], flags
+
+
 def test_second_fleet_reuses_directories_across_shards_and_start_factor(lockstep, tmp_path):
     from couch.adapter.fleet import SAVE
 

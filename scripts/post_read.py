@@ -135,4 +135,18 @@ if rp.exists():
 out["grounds_share_by_window"] = [round(float((lv[a0:a0 + W] == 16).mean()), 3) for a0 in range(0, T, W)]
 ev_ = [json.loads(l) for l in open(f"{R}/events.jsonl")]
 out["lost_restarts"] = sum(1 for e in ev_ if e.get("kind") == "reset" and e.get("why") == "lost")
+STAR6 = (1550.0, 300.0)
+rel = []
+for (b, life), k in per_life.items():
+    if k < 3:
+        continue
+    t3 = sorted(t_ for t_, bb in pound_ticks if bb == b and any(L["body"] == b and L["life"] == life and L["start"] <= t_ < L["end"] for L in lives))[2]
+    L = next((L for L in lives if L["body"] == b and L["life"] == life), {"end": T, "why": "running"})
+    e = min(T, L["end"])
+    q = pos[t3:e, b]
+    ds = np.where(course[t3:e, b], np.hypot(q[:, 0] - STAR6[0], q[:, 2] - STAR6[1]), np.inf)
+    rel.append({"body": int(b), "life": int(life), "tick": int(t3), "seconds_after": round((e - t3) / 10, 1), "ended_by": L.get("why"),
+                "min_to_star": round(float(ds.min()), 1), "min_to_star_5min": round(float(ds[:3000].min()), 1) if len(ds) else None,
+                "s_within_600": round(float((ds < 600).sum() / 10), 1), "s_within_200": round(float((ds < 200).sum() / 10), 1)})
+out["after_release"] = rel
 print(json.dumps(out, indent=1))
